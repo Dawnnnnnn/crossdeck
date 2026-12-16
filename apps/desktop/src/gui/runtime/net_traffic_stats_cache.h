@@ -23,6 +23,8 @@ namespace crossdesk::gui_detail {
 // codec names and the selected endpoint pair are copied under one mutex.
 class NetTrafficStatsCache {
   static_assert(std::atomic<uint32_t>::is_always_lock_free &&
+                    std::atomic<int32_t>::is_always_lock_free &&
+                    std::atomic<MiniRtcRoutePreference>::is_always_lock_free &&
                     std::atomic<float>::is_always_lock_free &&
                     std::atomic<double>::is_always_lock_free &&
                     std::atomic<bool>::is_always_lock_free,
@@ -53,18 +55,18 @@ class NetTrafficStatsCache {
   void Store(const MiniRtcNetTrafficStats& stats) {
     {
       std::lock_guard lock(text_mutex_);
-      relay_protocol_.assign(stats.relay_protocol,
-          strnlen(stats.relay_protocol, sizeof(stats.relay_protocol)));
-      local_endpoint_.assign(stats.local_endpoint,
-          strnlen(stats.local_endpoint, sizeof(stats.local_endpoint)));
-      remote_endpoint_.assign(stats.remote_endpoint,
-          strnlen(stats.remote_endpoint, sizeof(stats.remote_endpoint)));
-      local_encoder_.assign(
-          stats.video_encoder,
-          strnlen(stats.video_encoder, sizeof(stats.video_encoder)));
-      codecs_.local_decoder.assign(
-          stats.video_decoder,
-          strnlen(stats.video_decoder, sizeof(stats.video_decoder)));
+      AssignBounded(relay_protocol_, stats.relay_protocol);
+      AssignBounded(local_endpoint_, stats.local_endpoint);
+      AssignBounded(remote_endpoint_, stats.remote_endpoint);
+      AssignBounded(local_encoder_, stats.video_encoder);
+      AssignBounded(codecs_.local_decoder, stats.video_decoder);
+      AssignBounded(local_nat_type_, stats.local_nat_type);
+      AssignBounded(remote_nat_type_, stats.remote_nat_type);
+      AssignBounded(punch_strategy_, stats.punch_strategy);
+      AssignBounded(punch_stage_, stats.punch_stage);
+      AssignBounded(port_mapping_protocol_, stats.port_mapping_protocol);
+      AssignBounded(port_mapping_endpoint_, stats.port_mapping_endpoint);
+      AssignBounded(route_degrade_reason_, stats.route_degrade_reason);
     }
     video_inbound_stats_.Store(stats.video_inbound_stats);
     video_outbound_stats_.Store(stats.video_outbound_stats);
@@ -76,6 +78,15 @@ class NetTrafficStatsCache {
     total_outbound_stats_.Store(stats.total_outbound_stats);
     srtp_active_.store(stats.srtp_active, std::memory_order_relaxed);
     rtt_ms_.store(stats.rtt_ms, std::memory_order_relaxed);
+    local_nat_step_.store(stats.local_nat_step, std::memory_order_relaxed);
+    remote_nat_step_.store(stats.remote_nat_step, std::memory_order_relaxed);
+    punch_epoch_.store(stats.punch_epoch, std::memory_order_relaxed);
+    punch_elapsed_ms_.store(stats.punch_elapsed_ms, std::memory_order_relaxed);
+    punch_firewall_blocked_.store(stats.punch_firewall_blocked,
+                                  std::memory_order_relaxed);
+    route_degrade_count_.store(stats.route_degrade_count,
+                               std::memory_order_relaxed);
+    route_preference_.store(stats.route_preference, std::memory_order_relaxed);
     connection_latency_.Update(stats.rtt_ms);
     last_report_ms_.store(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -83,15 +94,26 @@ class NetTrafficStatsCache {
         std::memory_order_relaxed);
   }
 
+  void StoreRoutePreference(MiniRtcRoutePreference preference) {
+    route_preference_.store(preference, std::memory_order_relaxed);
+  }
+
   MiniRtcNetTrafficStats Load() const {
     MiniRtcNetTrafficStats stats{};
     {
       std::lock_guard lock(text_mutex_);
-      relay_protocol_.copy(stats.relay_protocol, sizeof(stats.relay_protocol) - 1);
-      local_endpoint_.copy(stats.local_endpoint, sizeof(stats.local_endpoint) - 1);
-      remote_endpoint_.copy(stats.remote_endpoint, sizeof(stats.remote_endpoint) - 1);
-      local_encoder_.copy(stats.video_encoder, sizeof(stats.video_encoder) - 1);
-      codecs_.local_decoder.copy(stats.video_decoder, sizeof(stats.video_decoder) - 1);
+      CopyBounded(relay_protocol_, stats.relay_protocol);
+      CopyBounded(local_endpoint_, stats.local_endpoint);
+      CopyBounded(remote_endpoint_, stats.remote_endpoint);
+      CopyBounded(local_encoder_, stats.video_encoder);
+      CopyBounded(codecs_.local_decoder, stats.video_decoder);
+      CopyBounded(local_nat_type_, stats.local_nat_type);
+      CopyBounded(remote_nat_type_, stats.remote_nat_type);
+      CopyBounded(punch_strategy_, stats.punch_strategy);
+      CopyBounded(punch_stage_, stats.punch_stage);
+      CopyBounded(port_mapping_protocol_, stats.port_mapping_protocol);
+      CopyBounded(port_mapping_endpoint_, stats.port_mapping_endpoint);
+      CopyBounded(route_degrade_reason_, stats.route_degrade_reason);
     }
     stats.video_inbound_stats = video_inbound_stats_.Load();
     stats.video_outbound_stats = video_outbound_stats_.Load();
@@ -103,6 +125,15 @@ class NetTrafficStatsCache {
     stats.total_outbound_stats = total_outbound_stats_.Load();
     stats.srtp_active = srtp_active_.load(std::memory_order_relaxed);
     stats.rtt_ms = rtt_ms_.load(std::memory_order_relaxed);
+    stats.local_nat_step = local_nat_step_.load(std::memory_order_relaxed);
+    stats.remote_nat_step = remote_nat_step_.load(std::memory_order_relaxed);
+    stats.punch_epoch = punch_epoch_.load(std::memory_order_relaxed);
+    stats.punch_elapsed_ms = punch_elapsed_ms_.load(std::memory_order_relaxed);
+    stats.punch_firewall_blocked =
+        punch_firewall_blocked_.load(std::memory_order_relaxed);
+    stats.route_degrade_count =
+        route_degrade_count_.load(std::memory_order_relaxed);
+    stats.route_preference = route_preference_.load(std::memory_order_relaxed);
     return stats;
   }
 
@@ -136,6 +167,18 @@ class NetTrafficStatsCache {
   }
 
  private:
+  template <size_t N>
+  static void AssignBounded(std::string& dst, const char (&src)[N]) {
+    dst.assign(src, strnlen(src, N));
+  }
+
+  template <size_t N>
+  static void CopyBounded(const std::string& src, char (&dst)[N]) {
+    static_assert(N > 0, "Fixed-size string buffer must have positive capacity");
+    const size_t len = src.copy(dst, N - 1);
+    dst[len] = '\0';
+  }
+
   struct InboundStats {
     void Store(const MiniRtcInboundStats& stats) {
       bitrate.store(stats.bitrate, std::memory_order_relaxed);
@@ -179,6 +222,13 @@ class NetTrafficStatsCache {
   OutboundStats total_outbound_stats_;
   std::atomic<bool> srtp_active_{false};
   std::atomic<double> rtt_ms_{-1};
+  std::atomic<int32_t> local_nat_step_{0};
+  std::atomic<int32_t> remote_nat_step_{0};
+  std::atomic<uint32_t> punch_epoch_{0};
+  std::atomic<uint32_t> punch_elapsed_ms_{0};
+  std::atomic<bool> punch_firewall_blocked_{false};
+  std::atomic<uint32_t> route_degrade_count_{0};
+  std::atomic<MiniRtcRoutePreference> route_preference_{MiniRtcRouteAuto};
   std::atomic<int64_t> last_report_ms_{0};
   ConnectionLatencyStats connection_latency_;
   mutable std::mutex text_mutex_;
@@ -186,6 +236,13 @@ class NetTrafficStatsCache {
   std::string local_endpoint_;
   std::string relay_protocol_;
   std::string remote_endpoint_;
+  std::string local_nat_type_;
+  std::string remote_nat_type_;
+  std::string punch_strategy_;
+  std::string punch_stage_;
+  std::string port_mapping_protocol_;
+  std::string port_mapping_endpoint_;
+  std::string route_degrade_reason_;
   VideoCodecNames codecs_;
 };
 

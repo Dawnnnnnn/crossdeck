@@ -1,0 +1,216 @@
+/*
+ * @Author: DI JUNKUN
+ * @Date: 2026-09-14
+ * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
+ */
+
+#ifndef _PUNCH_RUNTIME_H_
+#define _PUNCH_RUNTIME_H_
+
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "nice/agent.h"
+#include "punch_budget.h"
+#include "punch_coordinator.h"
+#include "punch_firewall.h"
+
+namespace minirtc {
+
+struct PunchDiagnostics {
+  std::string local_nat_type;
+  std::string remote_nat_type;
+  int32_t local_nat_step = 0;
+  int32_t remote_nat_step = 0;
+  std::string strategy;
+  std::string stage = "idle";
+  uint32_t epoch = 0;
+  uint32_t elapsed_ms = 0;
+  bool firewall_blocked = false;
+  bool standalone = false;
+};
+
+struct PunchRuntimeOptions {
+  bool offer = false;
+  uint64_t epoch = 1;
+  int64_t deadline_ms = 0;
+  uint64_t log_id = 0;
+  bool retry_enabled = false;
+  bool allow_stable_pair = false;
+  bool v2_enabled = false;
+  bool standalone = false;
+  std::string selected_local_ip;
+  std::vector<PunchMappingSnapshot> snapshots;
+  // Optional out-of-band control packet sender (e.g. signaling channel for
+  // standalone no-TURN mode). When empty, control packets use nice_agent_send.
+  std::function<bool(const punch::Bytes&)> control_sender;
+};
+
+// Owned by IceAgent; constructed/used/stopped only on its Nice main context.
+// Holds opaque backend handles, never owns or reads a socket independently.
+class PunchRuntime {
+ public:
+  PunchRuntime(NiceAgent*, guint stream, bool offer, uint64_t epoch,
+               const PunchConfig&, const punch::Keys&, punch::Id,
+               PunchMappingSnapshot snapshot, int64_t deadline_ms,
+               uint64_t log_id, bool retry_enabled = false,
+               bool allow_stable_pair = false);
+  PunchRuntime(NiceAgent*, guint stream, const PunchConfig&,
+               const punch::Keys&, punch::Id, PunchRuntimeOptions options);
+  ~PunchRuntime();
+
+  bool Begin(int64_t now_ms);
+  bool Tick(int64_t now_ms);
+  void Control(const uint8_t*, size_t, int64_t now_ms);
+  void Direct(uint64_t epoch, uint64_t handle, const NiceCandidate*,
+              const uint8_t*, size_t, int64_t now_ms);
+  void Stop(const std::string& reason, bool notify = true,
+            bool prune_checks = true);
+
+  // Thread-safe snapshot of current NAT & hole-punching diagnostics.
+  PunchDiagnostics Diagnostics(int64_t now_ms) const;
+
+ private:
+  void InitNegotiation();
+  bool Prepare(const punch::Json&);
+  bool PrepareV2(const punch::Json&);
+  PunchNegotiation::Preparation PrepareBatch();
+  void Start(const punch::Id&, int64_t now_ms);
+  void Drain();
+  bool StartRetry(int64_t now_ms);
+  bool Emit(uint64_t, const NiceAddress&, const punch::Bytes&, int64_t,
+            bool ack);
+  bool Promote(uint64_t);
+  bool PromotePeer(uint64_t, const NiceAddress& remote);
+  bool DirectSelected();
+  guint QueryBaseInterface();
+  bool BaseAlive(bool refresh_interface = false);
+  void TriggerLinearFallback(int64_t now_ms);
+  void RotateEphemeralPool(int64_t now_ms);
+  void RerollRandomPorts(int64_t now_ms);
+  void AdvanceV2Epoch(int64_t now_ms, bool swap_cone_roles);
+  void OpenIncrementalV2Sockets(int64_t now_ms);
+  void RefreshDiagnosticsStage(const std::string& stage);
+  void StartFirewallProbeIfEnabled();
+
+  struct Endpoint {
+    uint64_t id = 0;
+    NiceAddress bound{};
+    bool extra = false;
+    bool promoted = false;
+  };
+  struct Outstanding {
+    uint64_t handle = 0;
+    NiceAddress destination{};
+  };
+  struct Ack {
+    uint64_t handle = 0;
+    NiceAddress to{};
+    punch::Bytes bytes;
+  };
+
+  uint32_t prepare_socket_count_ = 0;
+  int64_t last_interface_query_us_ = 0;
+  bool base_interface_alive_ = false;
+  NiceAgent* agent_;
+  guint stream_;
+  bool offer_ = false;
+  bool pool_ = false;
+  bool stopped_ = false;
+  bool draining_ = false;
+  const bool retry_enabled_ = false;
+  const bool allow_stable_pair_ = false;
+  const bool v2_enabled_ = false;
+  const bool standalone_ = false;
+  bool v2_plan_ = false;
+  bool stable_pair_ = false;
+  uint32_t attempt_ = 0;
+  uint64_t epoch_ = 1;
+  const uint64_t log_id_ = 0;
+  uint32_t control_tx_ = 0, control_rx_ = 0, control_tx_errors_ = 0;
+  uint32_t control_tx_bytes_ = 0;
+  uint32_t probes_tx_ = 0, probes_rx_ = 0, acks_tx_ = 0, acks_matched_ = 0;
+  uint32_t direct_rx_ = 0, send_errors_ = 0, promotion_failures_ = 0;
+  const PunchConfig local_config_;
+  PunchConfig agreed_;
+  punch::Keys keys_;
+  punch::Id generation_{}, round_{};
+  std::string selected_local_ip_;
+  PunchMappingSnapshot snapshot_;
+  std::vector<PunchMappingSnapshot> snapshots_;
+  std::function<bool(const punch::Bytes&)> control_sender_;
+  int64_t original_deadline_ = 0;
+  int64_t remote_snapshot_deadline_ = 0;
+  int64_t started_at_ms_ = 0;
+  guint base_interface_ = 0;
+  PunchDeadlines deadlines_;
+  NiceAddress base_{}, anchor_{}, peer_endpoint_{};
+  std::string base_foundation_;
+  std::string peer_ip_;
+  std::vector<Endpoint> endpoints_;
+  std::vector<uint16_t> ports_;
+  std::set<uint16_t> excluded_ports_;
+  std::set<uint16_t> known_remote_ports_;
+  std::map<std::string, Outstanding> outstanding_;
+  std::deque<Ack> acks_;
+  std::map<uint32_t, Ack> ack_cache_;
+  punch::ReplayWindow probe_replay_;
+  uint32_t sequence_ = 1, promoted_ = 0;
+  std::unique_ptr<PunchRoundLease> lease_;
+  std::unique_ptr<PunchProbeBudget> budget_;
+  std::unique_ptr<PunchRoundRobin> schedule_;
+  std::unique_ptr<PunchNegotiation> negotiation_;
+
+  // v2 strategy runtime state
+  PunchStrategy strategy_ = PunchStrategy::None;
+  std::string local_role_;  // "direct", "anchor", "pool", "dual-linear", "dual-random"
+  bool dual_pool_ = false;
+  bool allow_new_remote_ = false;
+  bool in_linear_phase_ = false;
+  int peer_port_step_ = 0;
+  int peer_port_jitter_ = 0;
+  uint32_t v2_pool_size_ = 150;
+  uint32_t v2_target_port_count_ = 500;
+  uint32_t v2_linear_port_count_ = 50;
+  uint32_t v2_probe_pps_ = 100;
+  uint32_t v2_epoch_ms_ = 20000;
+  uint32_t v2_pool_rotate_ms_ = 6000;
+  uint32_t v2_port_reroll_ms_ = 60000;
+  uint32_t v2_linear_fallback_ms_ = 5000;
+  uint32_t v2_stagger_ms_ = 2000;
+  uint32_t v2_swap_epochs_ = 5;
+  uint32_t v2_verify_timeout_ms_ = 5000;
+  uint32_t v2_probe_packet_budget_ = 30000;
+  uint32_t v2_promoted_limit_ = 8;
+  uint32_t v2_epoch_index_ = 0;
+  uint32_t v2_desired_sockets_ = 1;
+  uint32_t v2_dual_round_offset_ = 0;
+  size_t v2_cursor_ = 0;
+  int64_t probe_start_at_ms_ = 0;
+  int64_t phase_started_ms_ = 0;
+  int64_t epoch_started_ms_ = 0;
+  int64_t last_pool_rotate_ms_ = 0;
+  int64_t last_port_reroll_ms_ = 0;
+  int64_t last_direct_probe_ms_ = 0;
+  int64_t first_promoted_ms_ = 0;
+
+  // Firewall / NAT table exhaustion circuit breaker
+  std::unique_ptr<PunchFirewallProbe> firewall_probe_;
+  std::atomic<bool> firewall_blocked_atomic_{false};
+
+  // Thread-safe diagnostics snapshot
+  mutable std::mutex diag_mutex_;
+  PunchDiagnostics diag_;
+};
+
+}  // namespace minirtc
+
+#endif

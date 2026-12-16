@@ -112,6 +112,15 @@ export global StreamStrings {
     in-out property <string> stats-encryption: "Encryption";
     in-out property <string> stats-encryption-enabled: "Enabled";
     in-out property <string> stats-encryption-disabled: "Disabled";
+    in-out property <string> stats-nat: "NAT";
+    in-out property <string> stats-punch: "Punch";
+    in-out property <string> stats-port-mapping-label: "Port map";
+    in-out property <string> stats-degrade: "Degrade";
+    in-out property <string> stats-firewall-blocked: "Firewall blocked";
+    in-out property <string> stats-route-auto: "Auto";
+    in-out property <string> stats-route-relay-udp: "UDP Relay";
+    in-out property <string> stats-route-relay-tcp: "TCP Relay";
+    in-out property <string> stats-route-repunch: "Re-punch";
 }
 
 struct ControlBarTooltip {
@@ -428,6 +437,41 @@ component VideoSettingRow inherits StreamSettingRow {
                 scroll-event(event) => { accept }
             }
         }
+    }
+}
+
+component StatsRouteButton inherits FlatSurface {
+    in property <string> label;
+    in property <bool> selected: false;
+    callback clicked;
+    height: 24px;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    border-radius: UiRadius.control;
+    background: root.selected
+        ? (touch.pressed ? ButtonStyle.selected-pressed : touch.has-hover ? ButtonStyle.selected-hover : ButtonStyle.selected)
+        : touch.pressed ? ButtonStyle.pressed
+        : touch.has-hover ? ButtonStyle.hover : ButtonStyle.surface;
+    outline-color: root.selected ? ButtonStyle.selected-pressed
+        : touch.pressed ? ButtonStyle.pressed-border
+        : touch.has-hover ? ButtonStyle.hover-border : ButtonStyle.border;
+    animate background, outline-color { duration: 120ms; }
+    Text {
+        x: 4px;
+        width: max(0px, parent.width - 8px);
+        height: parent.height;
+        text: root.label;
+        color: root.selected ? white : UiTheme.text;
+        font-size: ImGuiFontStyle.small;
+        font-weight: root.selected ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        scroll-event(event) => { accept }
     }
 }
 
@@ -1272,6 +1316,15 @@ export component StreamWindow inherits Window {
     in property <string> stats-encoder: "—";
     in property <string> stats-decoder: "—";
     in property <bool> stats-encryption-enabled: false;
+    in property <string> stats-nat-summary: "";
+    in property <string> stats-punch-summary: "";
+    in property <bool> stats-punch-firewall-blocked: false;
+    in property <string> stats-port-mapping: "";
+    in property <string> stats-degrade-summary: "";
+    in property <int> stats-route-preference: 0;
+    in property <bool> stats-route-controls-visible: false;
+    callback switch-network-route(int);
+    callback restart-p2p-punch();
     in property <bool> file-transfer-visible: false;
     in property <[FileTransferEntry]> file-transfers;
 
@@ -1379,8 +1432,28 @@ export component StreamWindow inherits Window {
     private property <length> stats-header-height: 18px;
     private property <length> stats-device-row-height: 21px;
     private property <length> stats-device-height: 3 * root.stats-device-row-height + 2px;
+    private property <bool> stats-has-nat: root.stats-nat-summary != "";
+    private property <bool> stats-has-punch:
+        root.stats-punch-summary != "" || root.stats-punch-firewall-blocked;
+    private property <bool> stats-has-port-mapping: root.stats-port-mapping != "";
+    private property <bool> stats-has-degrade: root.stats-degrade-summary != "";
+    private property <int> stats-p2p-diag-count:
+        (root.stats-has-nat ? 1 : 0)
+        + (root.stats-has-punch ? 1 : 0)
+        + (root.stats-has-port-mapping ? 1 : 0)
+        + (root.stats-has-degrade ? 1 : 0);
+    private property <length> stats-diag-row-height: 20px;
+    private property <length> stats-p2p-diag-height:
+        root.stats-p2p-diag-count > 0 ? root.stats-p2p-diag-count * root.stats-diag-row-height + 4px : 0px;
+    private property <bool> stats-show-route-bar:
+        root.stats-route-controls-visible || root.stats-p2p-diag-count > 0;
+    private property <length> stats-route-bar-height: root.stats-show-route-bar ? 24px : 0px;
+    private property <length> stats-p2p-section-height:
+        (root.stats-p2p-diag-height > 0px ? 6px + root.stats-p2p-diag-height : 0px)
+        + (root.stats-route-bar-height > 0px ? 6px + root.stats-route-bar-height : 0px);
     private property <length> stats-content-height:
-        root.stats-header-height + root.stats-rows.length * root.stats-row-height + 70px + root.stats-device-height;
+        root.stats-header-height + root.stats-rows.length * root.stats-row-height + 70px
+        + root.stats-device-height + root.stats-p2p-section-height;
     private property <length> stats-panel-height:
         min(root.stats-content-height + 16px, max(0px, video.height - root.control-toolbar-height - root.control-panel-gap));
     private property <length> stats-panel-y: root.control-panel-y(root.stats-panel-height);
@@ -2418,6 +2491,13 @@ export component StreamWindow inherits Window {
                     private property <length> details-left-width: self.details-right-x - 18px;
                     private property <length> details-y:
                         root.stats-header-height + root.stats-rows.length * self.row-height + 4px;
+                    private property <length> device-y:
+                        root.stats-header-height + root.stats-rows.length * self.row-height + 70px;
+                    private property <length> p2p-diag-y:
+                        self.device-y + root.stats-device-height + 6px;
+                    private property <length> route-bar-y:
+                        self.device-y + root.stats-device-height
+                        + (root.stats-p2p-diag-height > 0px ? 6px + root.stats-p2p-diag-height : 0px) + 6px;
 
                     Rectangle {
                         x: 0px;
@@ -2516,7 +2596,7 @@ export component StreamWindow inherits Window {
 
                     FlatSurface {
                         x: 0px;
-                        y: root.stats-content-height - self.height;
+                        y: stats-table.device-y;
                         width: parent.width; height: root.stats-device-height;
                         background: UiTheme.neutral-fill(#f7f9fc); border-radius: UiRadius.control;
                         outline-color: UiSurface.edge;
@@ -2556,6 +2636,177 @@ export component StreamWindow inherits Window {
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    if root.stats-p2p-diag-count > 0: FlatSurface {
+                        x: 0px;
+                        y: stats-table.p2p-diag-y;
+                        width: parent.width;
+                        height: root.stats-p2p-diag-height;
+                        background: UiTheme.neutral-fill(#f7f9fc);
+                        border-radius: UiRadius.control;
+                        outline-color: UiSurface.edge;
+                        VerticalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            padding-top: 2px;
+                            padding-bottom: 2px;
+                            if root.stats-has-nat: Rectangle {
+                                height: root.stats-diag-row-height;
+                                nat-label := Text {
+                                    x: 0px;
+                                    width: self.preferred-width;
+                                    height: parent.height;
+                                    text: StreamStrings.stats-nat;
+                                    color: UiTheme.secondary-text(#667085);
+                                    font-size: ImGuiFontStyle.small;
+                                    vertical-alignment: center;
+                                }
+                                ScrollingText {
+                                    x: nat-label.width + 8px;
+                                    width: max(0px, parent.width - self.x);
+                                    height: parent.height;
+                                    text: root.stats-nat-summary;
+                                    text-color: UiTheme.primary-text(#344054);
+                                    font-size: ImGuiFontStyle.body;
+                                    font-weight: 500;
+                                    align-right: true;
+                                }
+                            }
+                            if root.stats-has-punch: punch-row := Rectangle {
+                                height: root.stats-diag-row-height;
+                                private property <length> badge-width: root.stats-punch-firewall-blocked
+                                    ? min(max(0px, self.width - punch-label.width - 8px),
+                                          firewall-badge-probe.preferred-width + 10px)
+                                    : 0px;
+                                if root.stats-has-nat: SurfaceSeparator {
+                                    y: 0px; width: parent.width; height: 1px; outline-color: UiSurface.separator;
+                                }
+                                punch-label := Text {
+                                    x: 0px;
+                                    width: self.preferred-width;
+                                    height: parent.height;
+                                    text: StreamStrings.stats-punch;
+                                    color: UiTheme.secondary-text(#667085);
+                                    font-size: ImGuiFontStyle.small;
+                                    vertical-alignment: center;
+                                }
+                                firewall-badge-probe := Text {
+                                    visible: false;
+                                    text: StreamStrings.stats-firewall-blocked;
+                                    font-size: ImGuiFontStyle.small;
+                                    font-weight: 600;
+                                }
+                                if root.stats-punch-summary != "": ScrollingText {
+                                    x: punch-label.width + 8px;
+                                    width: max(0px, parent.width - self.x
+                                        - (punch-row.badge-width > 0px ? punch-row.badge-width + 6px : 0px));
+                                    height: parent.height;
+                                    text: root.stats-punch-summary;
+                                    text-color: UiTheme.primary-text(#344054);
+                                    font-size: ImGuiFontStyle.body;
+                                    font-weight: 500;
+                                    align-right: true;
+                                }
+                                if root.stats-punch-firewall-blocked: Rectangle {
+                                    x: parent.width - punch-row.badge-width;
+                                    y: (parent.height - self.height) / 2;
+                                    width: punch-row.badge-width;
+                                    height: 15px;
+                                    border-radius: 4px;
+                                    background: UiTheme.error-fill(#fee4e2);
+                                    Text {
+                                        x: 5px;
+                                        width: max(0px, parent.width - 10px);
+                                        height: parent.height;
+                                        text: StreamStrings.stats-firewall-blocked;
+                                        color: UiTheme.error-text(#b42318);
+                                        font-size: ImGuiFontStyle.small;
+                                        font-weight: 600;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                            if root.stats-has-port-mapping: Rectangle {
+                                height: root.stats-diag-row-height;
+                                if root.stats-has-nat || root.stats-has-punch: SurfaceSeparator {
+                                    y: 0px; width: parent.width; height: 1px; outline-color: UiSurface.separator;
+                                }
+                                port-map-label := Text {
+                                    x: 0px;
+                                    width: self.preferred-width;
+                                    height: parent.height;
+                                    text: StreamStrings.stats-port-mapping-label;
+                                    color: UiTheme.secondary-text(#667085);
+                                    font-size: ImGuiFontStyle.small;
+                                    vertical-alignment: center;
+                                }
+                                ScrollingText {
+                                    x: port-map-label.width + 8px;
+                                    width: max(0px, parent.width - self.x);
+                                    height: parent.height;
+                                    text: root.stats-port-mapping;
+                                    text-color: UiTheme.primary-text(#344054);
+                                    font-size: ImGuiFontStyle.body;
+                                    font-weight: 500;
+                                    align-right: true;
+                                }
+                            }
+                            if root.stats-has-degrade: Rectangle {
+                                height: root.stats-diag-row-height;
+                                if root.stats-has-nat || root.stats-has-punch || root.stats-has-port-mapping: SurfaceSeparator {
+                                    y: 0px; width: parent.width; height: 1px; outline-color: UiSurface.separator;
+                                }
+                                degrade-label := Text {
+                                    x: 0px;
+                                    width: self.preferred-width;
+                                    height: parent.height;
+                                    text: StreamStrings.stats-degrade;
+                                    color: UiTheme.secondary-text(#667085);
+                                    font-size: ImGuiFontStyle.small;
+                                    vertical-alignment: center;
+                                }
+                                ScrollingText {
+                                    x: degrade-label.width + 8px;
+                                    width: max(0px, parent.width - self.x);
+                                    height: parent.height;
+                                    text: root.stats-degrade-summary;
+                                    text-color: UiTheme.warning-text(#946015);
+                                    font-size: ImGuiFontStyle.body;
+                                    font-weight: 500;
+                                    align-right: true;
+                                }
+                            }
+                        }
+                    }
+
+                    if root.stats-show-route-bar: HorizontalLayout {
+                        x: 0px;
+                        y: stats-table.route-bar-y;
+                        width: parent.width;
+                        height: root.stats-route-bar-height;
+                        spacing: 4px;
+                        StatsRouteButton {
+                            label: StreamStrings.stats-route-auto;
+                            selected: root.stats-route-preference == 0;
+                            clicked => { root.close-control-menus(); root.switch-network-route(0); }
+                        }
+                        StatsRouteButton {
+                            label: StreamStrings.stats-route-relay-udp;
+                            selected: root.stats-route-preference == 2;
+                            clicked => { root.close-control-menus(); root.switch-network-route(2); }
+                        }
+                        StatsRouteButton {
+                            label: StreamStrings.stats-route-relay-tcp;
+                            selected: root.stats-route-preference == 3;
+                            clicked => { root.close-control-menus(); root.switch-network-route(3); }
+                        }
+                        StatsRouteButton {
+                            label: StreamStrings.stats-route-repunch;
+                            clicked => { root.close-control-menus(); root.restart-p2p-punch(); }
                         }
                     }
 

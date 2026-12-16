@@ -68,6 +68,7 @@
 #include "rendering/slint_video_presenter.h"
 #include "rendering/video_geometry.h"
 #include "rendering/video_frame_diagnostics.h"
+#include "runtime/peer_transport.h"
 #include "runtime/privacy_control_state.h"
 #include "runtime/display_window_frame.h"
 #if _WIN32
@@ -673,6 +674,105 @@ std::string FormatLossRate(float loss_rate) {
   char text[24];
   std::snprintf(text, sizeof(text), "%.0f%%", loss_rate * 100.0f);
   return text;
+}
+
+template <size_t N>
+std::string_view BoundedStringView(const char (&buffer)[N]) {
+  return std::string_view(buffer, strnlen(buffer, N));
+}
+
+std::string FormatNatStep(int32_t step) {
+  if (step == 0) return {};
+  return "(" + std::string(step > 0 ? "+" : "") + std::to_string(step) + ")";
+}
+
+std::string FormatNatEndpoint(std::string_view nat_type, int32_t step) {
+  if (nat_type.empty()) return {};
+  if (nat_type == "none") return "None";
+  if (nat_type == "cone") return "Cone";
+  if (nat_type == "linear-symmetric") return "Linear" + FormatNatStep(step);
+  if (nat_type == "random-symmetric") return "Random";
+  if (nat_type == "unknown") return "Unknown";
+  std::string formatted(nat_type);
+  if (step != 0) formatted += FormatNatStep(step);
+  return formatted;
+}
+
+std::string FormatNatSummary(const MiniRtcNetTrafficStats& stats) {
+  const std::string local = FormatNatEndpoint(
+      BoundedStringView(stats.local_nat_type), stats.local_nat_step);
+  const std::string remote = FormatNatEndpoint(
+      BoundedStringView(stats.remote_nat_type), stats.remote_nat_step);
+  if (local.empty() && remote.empty()) return {};
+  return (local.empty() ? "?" : local) + " ↔ " +
+         (remote.empty() ? "?" : remote);
+}
+
+std::string FormatPunchSummary(const MiniRtcNetTrafficStats& stats) {
+  const std::string_view strategy = BoundedStringView(stats.punch_strategy);
+  const std::string_view stage = BoundedStringView(stats.punch_stage);
+  std::string summary;
+  if (!strategy.empty()) summary.assign(strategy.data(), strategy.size());
+  if (!stage.empty()) {
+    if (!summary.empty()) summary += " · ";
+    summary.append(stage.data(), stage.size());
+  }
+  std::string detail;
+  if (stats.punch_epoch > 0) {
+    detail = "E" + std::to_string(stats.punch_epoch);
+  }
+  if (stats.punch_elapsed_ms > 0) {
+    if (!detail.empty()) detail += " · ";
+    if (stats.punch_elapsed_ms >= 1000) {
+      detail += std::to_string(stats.punch_elapsed_ms / 1000) + "s";
+    } else {
+      detail += std::to_string(stats.punch_elapsed_ms) + "ms";
+    }
+  }
+  if (!detail.empty()) {
+    if (!summary.empty()) {
+      summary += " (" + detail + ")";
+    } else {
+      summary = std::move(detail);
+    }
+  }
+  return summary;
+}
+
+std::string FormatPortMapping(const MiniRtcNetTrafficStats& stats) {
+  const std::string_view protocol =
+      BoundedStringView(stats.port_mapping_protocol);
+  const std::string_view endpoint =
+      BoundedStringView(stats.port_mapping_endpoint);
+  if (protocol.empty() && endpoint.empty()) return {};
+  if (protocol.empty()) return std::string(endpoint);
+  if (endpoint.empty()) return std::string(protocol);
+  std::string result(protocol);
+  result.push_back(' ');
+  result.append(endpoint.data(), endpoint.size());
+  return result;
+}
+
+std::string FormatDegradeSummary(const MiniRtcNetTrafficStats& stats,
+                                 int language_index) {
+  if (stats.route_degrade_count == 0) return {};
+  const int lang = localization::detail::ClampLanguageIndex(language_index);
+  std::string summary;
+  if (lang == 0) {
+    summary = "自动降级 " + std::to_string(stats.route_degrade_count) + " 次";
+  } else if (lang == 3) {
+    summary = "自動降級 " + std::to_string(stats.route_degrade_count) + " 次";
+  } else {
+    summary =
+        "Auto-downgraded " + std::to_string(stats.route_degrade_count) + "x";
+  }
+  const std::string_view reason = BoundedStringView(stats.route_degrade_reason);
+  if (!reason.empty()) {
+    summary += " (";
+    summary.append(reason.data(), reason.size());
+    summary.push_back(')');
+  }
+  return summary;
 }
 
 std::string FormatFileSize(uint64_t bytes) {
@@ -3809,6 +3909,44 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     view.session->net_traffic_stats_button_pressed_ =
         !view.session->net_traffic_stats_button_pressed_;
   });
+  stream->on_switch_network_route([this, &view](int preference) {
+    const auto props = view.session;
+    if (!props || props->closing_ || props->lan_session_ || !props->peer_ ||
+        FindRemoteSession(props->remote_id_) != props) {
+      return;
+    }
+    if (preference < MiniRtcRouteAuto ||
+        preference > MiniRtcRouteForceRelayTcpTls) {
+      LOG_WARN("Ignored invalid network route preference {} for {}", preference,
+               props->remote_id_);
+      return;
+    }
+    const auto pref = static_cast<MiniRtcRoutePreference>(preference);
+    const int ret = PeerSwitchNetworkRoute(props->peer_, pref);
+    if (ret == 0) {
+      props->net_traffic_stats_.StoreRoutePreference(pref);
+      view.window->set_stats_route_preference(preference);
+      LOG_INFO("Switched network route preference to {} for {}", preference,
+               props->remote_id_);
+    } else {
+      LOG_WARN("Failed to switch network route preference to {} for {} (ret={})",
+               preference, props->remote_id_, ret);
+    }
+  });
+  stream->on_restart_p2p_punch([this, &view] {
+    const auto props = view.session;
+    if (!props || props->closing_ || props->lan_session_ || !props->peer_ ||
+        FindRemoteSession(props->remote_id_) != props) {
+      return;
+    }
+    const int ret = PeerRestartP2pPunch(props->peer_);
+    if (ret == 0) {
+      LOG_INFO("Triggered P2P hole-punch restart for {}", props->remote_id_);
+    } else {
+      LOG_WARN("Failed to restart P2P hole-punch for {} (ret={})",
+               props->remote_id_, ret);
+    }
+  });
   stream->on_toggle_fullscreen([this, &view] {
 #if defined(__APPLE__)
     if (IsStreamWindowFullscreenTransitioning(view.window->window().appkit_view())) return;
@@ -6921,6 +7059,26 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
         lan::FormatEndpoint(session->target.address, session->target.port) +
         " → " + remote_endpoint;
   stream->set_stats_remote_endpoint(UiText(remote_endpoint));
+  const bool is_lan_session = static_cast<bool>(session);
+  const bool route_controls_visible =
+      !is_lan_session && props->peer_ != nullptr && !props->closing_;
+  stream->set_stats_route_controls_visible(route_controls_visible);
+  if (is_lan_session) {
+    stream->set_stats_nat_summary(UiText(""));
+    stream->set_stats_punch_summary(UiText(""));
+    stream->set_stats_punch_firewall_blocked(false);
+    stream->set_stats_port_mapping(UiText(""));
+    stream->set_stats_degrade_summary(UiText(""));
+    stream->set_stats_route_preference(MiniRtcRouteAuto);
+  } else {
+    stream->set_stats_nat_summary(UiText(FormatNatSummary(net)));
+    stream->set_stats_punch_summary(UiText(FormatPunchSummary(net)));
+    stream->set_stats_punch_firewall_blocked(net.punch_firewall_blocked);
+    stream->set_stats_port_mapping(UiText(FormatPortMapping(net)));
+    stream->set_stats_degrade_summary(
+        UiText(FormatDegradeSummary(net, localization_language_index_)));
+    stream->set_stats_route_preference(static_cast<int>(net.route_preference));
+  }
 
   stream->set_stats_fps(UiText(std::to_string(props->fps_)));
   if (props->net_traffic_stats_button_pressed_) {
