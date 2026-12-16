@@ -250,9 +250,11 @@ class MockUdpStunServer {
 class MockTcpStunServer {
  public:
   MockTcpStunServer(std::string mapped_ip, uint16_t mapped_port,
-                    bool silent = false, bool split_response = false)
+                    bool silent = false, bool split_response = false,
+                    std::vector<uint16_t> mapped_ports_seq = {})
       : mapped_ip_(std::move(mapped_ip)),
         mapped_port_(mapped_port),
+        mapped_ports_seq_(std::move(mapped_ports_seq)),
         silent_(silent),
         split_response_(split_response) {
     listen_fd_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -336,8 +338,15 @@ class MockTcpStunServer {
       bool cip = false, cport = false;
       if (recvd == 20 &&
           ParseMockStunRequest(req_buf, recvd, tx_id, cip, cport)) {
+        uint16_t reply_port = mapped_port_;
+        if (!mapped_ports_seq_.empty()) {
+          const size_t call_idx =
+              reply_seq_idx_.fetch_add(1, std::memory_order_relaxed);
+          reply_port =
+              mapped_ports_seq_[std::min(call_idx, mapped_ports_seq_.size() - 1)];
+        }
         const auto resp = BuildMockStunResponse(
-            tx_id, mapped_ip_, mapped_port_, true, split_response_);
+            tx_id, mapped_ip_, reply_port, true, split_response_);
         if (split_response_) {
           // Send in 3 fragmented chunks to verify partial TCP read handling.
           (void)send(client_fd, resp.data(), 7, 0);
@@ -357,6 +366,8 @@ class MockTcpStunServer {
   uint16_t port_ = 0;
   std::string mapped_ip_;
   uint16_t mapped_port_ = 0;
+  std::vector<uint16_t> mapped_ports_seq_;
+  std::atomic<size_t> reply_seq_idx_{0};
   bool silent_ = false;
   bool split_response_ = false;
   std::atomic<bool> stop_{false};
@@ -399,11 +410,20 @@ void TestStunCodec() {
   assert(std::string(TcpNatTypeName(TcpNatType::Cone)) == "cone");
   assert(std::string(TcpNatTypeName(TcpNatType::Symmetric)) == "symmetric");
   assert(std::string(TcpNatTypeName(TcpNatType::Blocked)) == "blocked");
+  assert(std::string(TcpNatTypeName(TcpNatType::LinearSymmetric)) ==
+         "linear-symmetric");
   assert(ParseTcpNatType("none") == TcpNatType::None);
   assert(ParseTcpNatType("Cone") == TcpNatType::Cone);
   assert(ParseTcpNatType("symmetric") == TcpNatType::Symmetric);
   assert(ParseTcpNatType("blocked") == TcpNatType::Blocked);
+  assert(ParseTcpNatType("linear-symmetric") == TcpNatType::LinearSymmetric);
+  assert(ParseTcpNatType(" LINEAR-SYMMETRIC ") == TcpNatType::LinearSymmetric);
   assert(ParseTcpNatType("invalid") == TcpNatType::Unknown);
+
+  assert(std::string(HairpinStateName(HairpinState::Unknown)) == "unknown");
+  assert(std::string(HairpinStateName(HairpinState::Unsupported)) ==
+         "unsupported");
+  assert(std::string(HairpinStateName(HairpinState::Supported)) == "supported");
 
   const std::array<uint8_t, 12> tx_id = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
                                          0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C};
@@ -881,6 +901,236 @@ void TestProbeTcpStun() {
   std::cout << "[PASS] TestProbeTcpStun\n";
 }
 
+void TestProbeTcpStunLinearSymmetric() {
+  // 1. 3x TCP STUN servers returning linear +2 ports -> LinearSymmetric,
+  //    port_step == 2, port_jitter == 0, mapped_port updated to fresh cursor.
+  {
+    MockTcpStunServer s1("203.0.113.10", 40000);
+    MockTcpStunServer s2("203.0.113.10", 40002);
+    MockTcpStunServer s3("203.0.113.10", 40004);
+
+    const auto res = ProbeTcpStun(
+        {{"127.0.0.1", s1.port()},
+         {"127.0.0.1", s2.port()},
+         {"127.0.0.1", s3.port()}},
+        "127.0.0.1", 0, 1200);
+    assert(res.nat_type == TcpNatType::LinearSymmetric);
+    assert(res.successful_servers == 3);
+    assert(res.port_step == 2);
+    assert(res.port_jitter == 0);
+    assert(res.mapped_ip == "203.0.113.10");
+    assert(res.mapped_port == 40004);
+    assert(res.extra_ips.empty());
+  }
+
+  // 2. 3x TCP STUN servers returning linear decreasing -3 ports.
+  {
+    MockTcpStunServer s1("203.0.113.11", 50000);
+    MockTcpStunServer s2("203.0.113.11", 49997);
+    MockTcpStunServer s3("203.0.113.11", 49994);
+
+    const auto res = ProbeTcpStun(
+        {{"127.0.0.1", s1.port()},
+         {"127.0.0.1", s2.port()},
+         {"127.0.0.1", s3.port()}},
+        "127.0.0.1", 0, 1200);
+    assert(res.nat_type == TcpNatType::LinearSymmetric);
+    assert(res.port_step == -3);
+    assert(res.port_jitter == 0);
+    assert(res.mapped_port == 49994);
+  }
+
+  // 3. 3x TCP STUN servers returning quasi-linear (+2, +3 -> step=2, jitter=1).
+  {
+    MockTcpStunServer s1("203.0.113.12", 41000);
+    MockTcpStunServer s2("203.0.113.12", 41002);
+    MockTcpStunServer s3("203.0.113.12", 41005);
+
+    const auto res = ProbeTcpStun(
+        {{"127.0.0.1", s1.port()},
+         {"127.0.0.1", s2.port()},
+         {"127.0.0.1", s3.port()}},
+        "127.0.0.1", 0, 1200);
+    assert(res.nat_type == TcpNatType::LinearSymmetric);
+    assert(res.port_step == 2);
+    assert(res.port_jitter == 1);
+    assert(res.mapped_port == 41005);
+  }
+
+  // 4. Only 2 TCP STUN servers available: ProbeTcpStun performs 1 quick extra
+  //    query to server 1 on a fresh ephemeral local port to confirm +2 step.
+  {
+    MockTcpStunServer s1("203.0.113.13", 42000, false, false, {42000, 42004});
+    MockTcpStunServer s2("203.0.113.13", 42002);
+
+    const auto res = ProbeTcpStun(
+        {{"127.0.0.1", s1.port()}, {"127.0.0.1", s2.port()}}, "127.0.0.1", 0,
+        1200);
+    assert(res.nat_type == TcpNatType::LinearSymmetric);
+    assert(res.successful_servers == 2);
+    assert(res.port_step == 2);
+    assert(res.port_jitter == 0);
+    assert(res.mapped_port == 42004);
+    const auto p1 = s1.observed_client_ports();
+    assert(p1.size() == 2);
+    assert(p1[0] != p1[1]);
+  }
+
+  // 5. 3x TCP STUN servers returning random ports on same IP -> Symmetric.
+  {
+    MockTcpStunServer s1("203.0.113.14", 40000);
+    MockTcpStunServer s2("203.0.113.14", 52111);
+    MockTcpStunServer s3("203.0.113.14", 33009);
+
+    const auto res = ProbeTcpStun(
+        {{"127.0.0.1", s1.port()},
+         {"127.0.0.1", s2.port()},
+         {"127.0.0.1", s3.port()}},
+        "127.0.0.1", 0, 1200);
+    assert(res.nat_type == TcpNatType::Symmetric);
+    assert(res.port_step == 0);
+    assert(res.port_jitter == 0);
+  }
+
+  std::cout << "[PASS] TestProbeTcpStunLinearSymmetric\n";
+}
+
+void TestProbeNatHairpinning() {
+  // 1. Hairpin Supported: STUN server reflects client's actual loopback
+  //    endpoint so self-sent 20-byte 'CDHP'+nonce packet loops back to socket.
+  {
+    MockUdpStunServer srv([](const MockUdpStunServer::Request& req) {
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = req.peer_ip;
+      rep.mapped_port = req.peer_port;
+      return rep;
+    });
+
+    const auto res = ProbeNatHairpinning(
+        {{"127.0.0.1", srv.primary_port()}}, "127.0.0.1", 250);
+    assert(res.state == HairpinState::Supported);
+    assert(res.mapped.valid());
+    assert(res.mapped.ip == "127.0.0.1");
+    assert(res.mapped.port != 0);
+    assert(res.rtt_ms < 200);
+  }
+
+  // 2. Hairpin Unsupported: STUN server maps to a sink socket that drops self
+  //    probes (and sends a wrong-nonce packet to verify strict payload check).
+  {
+    int sink_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(sink_fd >= 0);
+    sockaddr_in sink_addr{};
+    sink_addr.sin_family = AF_INET;
+    sink_addr.sin_port = 0;
+    assert(inet_pton(AF_INET, "127.0.0.1", &sink_addr.sin_addr) == 1);
+    assert(bind(sink_fd, reinterpret_cast<sockaddr*>(&sink_addr),
+                sizeof(sink_addr)) == 0);
+    socklen_t sink_len = sizeof(sink_addr);
+    assert(getsockname(sink_fd, reinterpret_cast<sockaddr*>(&sink_addr),
+                       &sink_len) == 0);
+    const uint16_t sink_port = ntohs(sink_addr.sin_port);
+
+    std::atomic<bool> stop_sink{false};
+    std::atomic<int> valid_magic_seen{0};
+    std::thread sink_thread([&]() {
+      std::array<uint8_t, 64> buf{};
+      while (!stop_sink.load()) {
+        struct pollfd pfd {};
+        pfd.fd = sink_fd;
+        pfd.events = POLLIN;
+        if (poll(&pfd, 1, 15) <= 0) continue;
+        sockaddr_in from{};
+        socklen_t from_len = sizeof(from);
+        const ssize_t n =
+            recvfrom(sink_fd, buf.data(), buf.size(), 0,
+                     reinterpret_cast<sockaddr*>(&from), &from_len);
+        if (n == 20 && buf[0] == 'C' && buf[1] == 'D' && buf[2] == 'H' &&
+            buf[3] == 'P') {
+          valid_magic_seen.fetch_add(1);
+          // Send back a tampered nonce to confirm ProbeNatHairpinning rejects it.
+          buf[4] ^= 0xFFu;
+          (void)sendto(sink_fd, buf.data(), 20, 0,
+                       reinterpret_cast<const sockaddr*>(&from), from_len);
+        }
+      }
+    });
+
+    MockUdpStunServer srv([sink_port](const MockUdpStunServer::Request&) {
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = "127.0.0.1";
+      rep.mapped_port = sink_port;
+      return rep;
+    });
+
+    const auto res = ProbeNatHairpinning(
+        {{"127.0.0.1", srv.primary_port()}}, "127.0.0.1", 120);
+    stop_sink.store(true);
+    sink_thread.join();
+    close(sink_fd);
+
+    assert(res.state == HairpinState::Unsupported);
+    assert(res.mapped.ip == "127.0.0.1");
+    assert(res.mapped.port == sink_port);
+    assert(valid_magic_seen.load() >= 2);
+  }
+
+  // 3. Hairpin Unknown when no STUN server responds + fast cancellation.
+  {
+    MockUdpStunServer silent([](const MockUdpStunServer::Request&) {
+      return MockUdpStunServer::Reply{};
+    });
+    const auto res = ProbeNatHairpinning(
+        {{"127.0.0.1", silent.primary_port()}}, "127.0.0.1", 100);
+    assert(res.state == HairpinState::Unknown);
+    assert(!res.mapped.valid());
+
+    // Fast cancellation during hairpin wait phase.
+    int sink_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(sink_fd >= 0);
+    sockaddr_in sink_addr{};
+    sink_addr.sin_family = AF_INET;
+    sink_addr.sin_port = 0;
+    assert(inet_pton(AF_INET, "127.0.0.1", &sink_addr.sin_addr) == 1);
+    assert(bind(sink_fd, reinterpret_cast<sockaddr*>(&sink_addr),
+                sizeof(sink_addr)) == 0);
+    socklen_t sink_len = sizeof(sink_addr);
+    assert(getsockname(sink_fd, reinterpret_cast<sockaddr*>(&sink_addr),
+                       &sink_len) == 0);
+    const uint16_t sink_port = ntohs(sink_addr.sin_port);
+
+    MockUdpStunServer srv([sink_port](const MockUdpStunServer::Request&) {
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = "127.0.0.1";
+      rep.mapped_port = sink_port;
+      return rep;
+    });
+
+    std::atomic<bool> cancel{false};
+    std::thread canceller([&]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      cancel.store(true, std::memory_order_release);
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto cancelled = ProbeNatHairpinning(
+        {{"127.0.0.1", srv.primary_port()}}, "127.0.0.1", 2000, &cancel);
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    canceller.join();
+    close(sink_fd);
+
+    assert(cancelled.state == HairpinState::Unknown);
+    assert(elapsed_ms < 250);
+  }
+
+  std::cout << "[PASS] TestProbeNatHairpinning\n";
+}
+
 // Local loopback TCP HTTP mock server for Captive Portal testing.
 class MockHttpServer {
  public:
@@ -1244,6 +1494,8 @@ int main() {
   TestProbeCrossSocketStep();
   TestRefreshFreshMappedEndpoint();
   TestProbeTcpStun();
+  TestProbeTcpStunLinearSymmetric();
+  TestProbeNatHairpinning();
   TestProbeStunConcurrentEarlyStop();
   TestProbeCaptivePortal();
   std::cout << "ALL STUN PROBE TESTS PASSED!\n";

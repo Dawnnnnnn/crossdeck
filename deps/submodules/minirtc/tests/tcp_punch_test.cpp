@@ -886,6 +886,407 @@ void TestAllowPeerIpWhitelistAndPromotePeer() {
   std::cout << "[PASS] TestAllowPeerIpWhitelistAndPromotePeer" << std::endl;
 }
 
+void TestStartDelayTimingAndCancellation() {
+  punch::Keys keys;
+  punch::Id gen{};
+  FillKeys(keys, gen);
+
+  // 1. Verify start_delay_ms delays outbound SYN launch by ~140ms while still
+  //    connecting cleanly afterwards.
+  {
+    const uint16_t port_offer = ReserveLoopbackPort();
+    const uint16_t port_answer = ReserveLoopbackPort();
+
+    TcpPunchConfig cfg_answer;
+    cfg_answer.offer = false;
+    cfg_answer.local_ip = "127.0.0.1";
+    cfg_answer.local_port = port_answer;
+    cfg_answer.enable_listener = true;
+    CopyProbeKeys(keys, cfg_answer.keys);
+    cfg_answer.generation = gen;
+    cfg_answer.timeout_ms = 4000;
+
+    TcpPunchConfig cfg_offer;
+    cfg_offer.offer = true;
+    cfg_offer.local_ip = "127.0.0.1";
+    cfg_offer.local_port = port_offer;
+    cfg_offer.enable_listener = false;
+    cfg_offer.peer_endpoints = {{"127.0.0.1", port_answer}};
+    CopyProbeKeys(keys, cfg_offer.keys);
+    cfg_offer.generation = gen;
+    cfg_offer.timeout_ms = 4000;
+    cfg_offer.retry_interval_ms = 30;
+    cfg_offer.start_delay_ms = 140;
+
+    TcpPunchEngine answer_engine;
+    std::promise<TcpPunchResult> answer_prom;
+    auto answer_fut = answer_prom.get_future();
+    assert(answer_engine.Start(cfg_answer, [&](TcpPunchResult r) {
+      answer_prom.set_value(std::move(r));
+    }));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    TcpPunchEngine offer_engine;
+    const auto t0 = std::chrono::steady_clock::now();
+    TcpPunchResult res_offer = offer_engine.Run(cfg_offer);
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    TcpPunchResult res_answer = answer_fut.get();
+
+    assert(res_offer.connected && res_offer.fd >= 0);
+    assert(res_answer.connected && res_answer.fd >= 0);
+    assert(elapsed_ms >= 125);
+
+    CloseTcpPunchFd(res_offer.fd);
+    CloseTcpPunchFd(res_answer.fd);
+  }
+
+  // 2. Verify listener binds immediately BEFORE start_delay_ms sleep so early
+  //    incoming peer connections are never dropped.
+  {
+    const uint16_t port_offer = ReserveLoopbackPort();
+    const uint16_t port_answer = ReserveLoopbackPort();
+
+    TcpPunchConfig cfg_answer;
+    cfg_answer.offer = false;
+    cfg_answer.local_ip = "127.0.0.1";
+    cfg_answer.local_port = port_answer;
+    cfg_answer.enable_listener = true;
+    cfg_answer.start_delay_ms = 120;
+    CopyProbeKeys(keys, cfg_answer.keys);
+    cfg_answer.generation = gen;
+    cfg_answer.timeout_ms = 4000;
+
+    TcpPunchConfig cfg_offer;
+    cfg_offer.offer = true;
+    cfg_offer.local_ip = "127.0.0.1";
+    cfg_offer.local_port = port_offer;
+    cfg_offer.enable_listener = false;
+    cfg_offer.peer_endpoints = {{"127.0.0.1", port_answer}};
+    cfg_offer.max_connect_attempts = 2;
+    CopyProbeKeys(keys, cfg_offer.keys);
+    cfg_offer.generation = gen;
+    cfg_offer.timeout_ms = 4000;
+    cfg_offer.retry_interval_ms = 500;
+
+    TcpPunchEngine answer_engine;
+    std::promise<TcpPunchResult> answer_prom;
+    auto answer_fut = answer_prom.get_future();
+    assert(answer_engine.Start(cfg_answer, [&](TcpPunchResult r) {
+      answer_prom.set_value(std::move(r));
+    }));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    TcpPunchEngine offer_engine;
+    TcpPunchResult res_offer = offer_engine.Run(cfg_offer);
+    TcpPunchResult res_answer = answer_fut.get();
+
+    assert(res_offer.connected && res_offer.fd >= 0);
+    assert(res_answer.connected && res_answer.fd >= 0);
+    assert(res_answer.via_accept);
+
+    CloseTcpPunchFd(res_offer.fd);
+    CloseTcpPunchFd(res_answer.fd);
+  }
+
+  // 3. Verify cancellation during start_delay_ms aborts quickly (<100ms).
+  {
+    const uint16_t unused_port = ReserveLoopbackPort();
+    TcpPunchConfig cfg;
+    cfg.offer = true;
+    cfg.local_ip = "127.0.0.1";
+    cfg.local_port = ReserveLoopbackPort();
+    cfg.peer_endpoints = {{"127.0.0.1", unused_port}};
+    CopyProbeKeys(keys, cfg.keys);
+    cfg.generation = gen;
+    cfg.timeout_ms = 6000;
+    cfg.start_delay_ms = 3000;
+
+    TcpPunchEngine engine;
+    std::promise<TcpPunchResult> prom;
+    auto fut = prom.get_future();
+    assert(engine.Start(cfg, [&](TcpPunchResult r) {
+      prom.set_value(std::move(r));
+    }));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    assert(engine.running());
+
+    const auto t0 = std::chrono::steady_clock::now();
+    engine.Stop();
+    TcpPunchResult res = fut.get();
+    const auto stop_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+
+    assert(!res.connected);
+    assert(res.fd == -1);
+    assert(stop_ms < 100);
+  }
+
+  std::cout << "[PASS] TestStartDelayTimingAndCancellation" << std::endl;
+}
+
+void TestPeerPortStepPrediction() {
+  punch::Keys keys;
+  punch::Id gen{};
+  FillKeys(keys, gen);
+
+  // 1. Positive step (+2): peer actually listens at base + 2*step.
+  {
+    uint16_t target_port = 0;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+      const uint16_t p = ReserveLoopbackPort();
+      if (p >= 2048 && p <= 64000) {
+        target_port = p;
+        break;
+      }
+    }
+    assert(target_port != 0);
+    const int32_t step = 2;
+    const uint16_t stale_base_port =
+        static_cast<uint16_t>(target_port - 2 * step);
+    const uint16_t offer_port = ReserveLoopbackPort();
+
+    TcpPunchConfig cfg_answer;
+    cfg_answer.offer = false;
+    cfg_answer.local_ip = "127.0.0.1";
+    cfg_answer.local_port = target_port;
+    cfg_answer.enable_listener = true;
+    CopyProbeKeys(keys, cfg_answer.keys);
+    cfg_answer.generation = gen;
+    cfg_answer.timeout_ms = 4000;
+
+    TcpPunchConfig cfg_offer;
+    cfg_offer.offer = true;
+    cfg_offer.local_ip = "127.0.0.1";
+    cfg_offer.local_port = offer_port;
+    cfg_offer.enable_listener = false;
+    cfg_offer.peer_endpoints = {{"127.0.0.1", stale_base_port}};
+    cfg_offer.peer_port_step = step;
+    CopyProbeKeys(keys, cfg_offer.keys);
+    cfg_offer.generation = gen;
+    cfg_offer.timeout_ms = 4000;
+    cfg_offer.retry_interval_ms = 25;
+
+    TcpPunchEngine answer_engine;
+    std::promise<TcpPunchResult> answer_prom;
+    auto answer_fut = answer_prom.get_future();
+    assert(answer_engine.Start(cfg_answer, [&](TcpPunchResult r) {
+      answer_prom.set_value(std::move(r));
+    }));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    TcpPunchEngine offer_engine;
+    TcpPunchResult res_offer = offer_engine.Run(cfg_offer);
+    TcpPunchResult res_answer = answer_fut.get();
+
+    assert(res_offer.connected && res_offer.fd >= 0);
+    assert(res_answer.connected && res_answer.fd >= 0);
+    assert(res_offer.remote_port == target_port);
+    assert(res_answer.local_port == target_port);
+
+    const std::string ping = "LINEAR_SYM_PREDICTED_PORT_OK";
+    std::vector<uint8_t> recv_buf(ping.size(), 0);
+    assert(SendAll(res_offer.fd, reinterpret_cast<const uint8_t*>(ping.data()),
+                   ping.size()));
+    assert(RecvExact(res_answer.fd, recv_buf.data(), recv_buf.size()));
+    assert(std::string(recv_buf.begin(), recv_buf.end()) == ping);
+
+    CloseTcpPunchFd(res_offer.fd);
+    CloseTcpPunchFd(res_answer.fd);
+  }
+
+  // 2. Negative step (-3): peer actually listens at base + 2*step (= base - 6).
+  {
+    uint16_t target_port = 0;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+      const uint16_t p = ReserveLoopbackPort();
+      if (p >= 2048 && p <= 64000) {
+        target_port = p;
+        break;
+      }
+    }
+    assert(target_port != 0);
+    const int32_t step = -3;
+    const uint16_t stale_base_port =
+        static_cast<uint16_t>(target_port - 2 * step);
+    const uint16_t offer_port = ReserveLoopbackPort();
+
+    TcpPunchConfig cfg_answer;
+    cfg_answer.offer = false;
+    cfg_answer.local_ip = "127.0.0.1";
+    cfg_answer.local_port = target_port;
+    cfg_answer.enable_listener = true;
+    CopyProbeKeys(keys, cfg_answer.keys);
+    cfg_answer.generation = gen;
+    cfg_answer.timeout_ms = 4000;
+
+    TcpPunchConfig cfg_offer;
+    cfg_offer.offer = true;
+    cfg_offer.local_ip = "127.0.0.1";
+    cfg_offer.local_port = offer_port;
+    cfg_offer.enable_listener = false;
+    cfg_offer.peer_endpoints = {{"127.0.0.1", stale_base_port}};
+    cfg_offer.peer_port_step = step;
+    CopyProbeKeys(keys, cfg_offer.keys);
+    cfg_offer.generation = gen;
+    cfg_offer.timeout_ms = 4000;
+    cfg_offer.retry_interval_ms = 25;
+
+    TcpPunchEngine answer_engine;
+    std::promise<TcpPunchResult> answer_prom;
+    auto answer_fut = answer_prom.get_future();
+    assert(answer_engine.Start(cfg_answer, [&](TcpPunchResult r) {
+      answer_prom.set_value(std::move(r));
+    }));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    TcpPunchEngine offer_engine;
+    TcpPunchResult res_offer = offer_engine.Run(cfg_offer);
+    TcpPunchResult res_answer = answer_fut.get();
+
+    assert(res_offer.connected && res_offer.fd >= 0);
+    assert(res_answer.connected && res_answer.fd >= 0);
+    assert(res_offer.remote_port == target_port);
+
+    CloseTcpPunchFd(res_offer.fd);
+    CloseTcpPunchFd(res_answer.fd);
+  }
+
+  std::cout << "[PASS] TestPeerPortStepPrediction" << std::endl;
+}
+
+void TestLowTtlPrewarm() {
+  punch::Keys keys;
+  punch::Id gen{};
+  FillKeys(keys, gen);
+
+  // 1. Loopback target with enable_low_ttl_prewarm=true skips prewarm cleanly
+  //    and establishes P2P without breaking loopback.
+  {
+    const uint16_t port_a = ReserveLoopbackPort();
+    const uint16_t port_b = ReserveLoopbackPort();
+
+    TcpPunchConfig cfg_a;
+    cfg_a.offer = true;
+    cfg_a.local_ip = "127.0.0.1";
+    cfg_a.local_port = port_a;
+    cfg_a.peer_endpoints = {{"127.0.0.1", port_b}};
+    cfg_a.enable_low_ttl_prewarm = true;
+    cfg_a.low_ttl_hops = 3;
+    CopyProbeKeys(keys, cfg_a.keys);
+    cfg_a.generation = gen;
+    cfg_a.timeout_ms = 4000;
+    cfg_a.retry_interval_ms = 30;
+
+    TcpPunchConfig cfg_b;
+    cfg_b.offer = false;
+    cfg_b.local_ip = "127.0.0.1";
+    cfg_b.local_port = port_b;
+    cfg_b.peer_endpoints = {{"127.0.0.1", port_a}};
+    cfg_b.enable_low_ttl_prewarm = true;
+    cfg_b.low_ttl_hops = 3;
+    CopyProbeKeys(keys, cfg_b.keys);
+    cfg_b.generation = gen;
+    cfg_b.timeout_ms = 4000;
+    cfg_b.retry_interval_ms = 30;
+
+    TcpPunchEngine engine_a;
+    TcpPunchEngine engine_b;
+    std::promise<TcpPunchResult> prom_a;
+    auto fut_a = prom_a.get_future();
+    assert(engine_a.Start(cfg_a, [&](TcpPunchResult r) {
+      prom_a.set_value(std::move(r));
+    }));
+
+    TcpPunchResult res_b = engine_b.Run(cfg_b);
+    TcpPunchResult res_a = fut_a.get();
+    assert(res_a.connected && res_a.fd >= 0);
+    assert(res_b.connected && res_b.fd >= 0);
+    assert(!res_a.low_ttl_prewarmed);
+    assert(!res_b.low_ttl_prewarmed);
+
+    CloseTcpPunchFd(res_a.fd);
+    CloseTcpPunchFd(res_b.fd);
+  }
+
+  // 2. Non-loopback target: disabled or low_ttl_hops==0 skips prewarm.
+  {
+    TcpPunchConfig cfg;
+    cfg.offer = true;
+    cfg.local_port = ReserveLoopbackPort();
+    cfg.enable_listener = false;
+    cfg.peer_endpoints = {{"198.51.100.200", 44444}};
+    CopyProbeKeys(keys, cfg.keys);
+    cfg.generation = gen;
+    cfg.timeout_ms = 80;
+    cfg.retry_interval_ms = 50;
+
+    cfg.enable_low_ttl_prewarm = false;
+    cfg.low_ttl_hops = 3;
+    TcpPunchEngine engine1;
+    TcpPunchResult res1 = engine1.Run(cfg);
+    assert(!res1.connected && res1.fd == -1);
+    assert(!res1.low_ttl_prewarmed);
+
+    cfg.enable_low_ttl_prewarm = true;
+    cfg.low_ttl_hops = 0;
+    TcpPunchEngine engine2;
+    TcpPunchResult res2 = engine2.Run(cfg);
+    assert(!res2.connected && res2.fd == -1);
+    assert(!res2.low_ttl_prewarmed);
+  }
+
+  // 3. Non-loopback target with enable_low_ttl_prewarm=true and low_ttl_hops=3
+  //    executes low-TTL SYN prewarm cleanly when a route exists.
+  {
+    TcpPunchConfig cfg;
+    cfg.offer = true;
+    cfg.local_port = ReserveLoopbackPort();
+    cfg.enable_listener = false;
+    cfg.peer_endpoints = {{"198.51.100.200", 44444}};
+    cfg.enable_low_ttl_prewarm = true;
+    cfg.low_ttl_hops = 3;
+    CopyProbeKeys(keys, cfg.keys);
+    cfg.generation = gen;
+    cfg.timeout_ms = 120;
+    cfg.retry_interval_ms = 60;
+
+    // Check whether host has a route to TEST-NET-2 so offline sandboxes don't flake.
+    bool has_default_route = false;
+    {
+      int probe_fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+      if (probe_fd >= 0) {
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(44444);
+        inet_pton(AF_INET, "198.51.100.200", &dst.sin_addr);
+        has_default_route =
+            (::connect(probe_fd, reinterpret_cast<const sockaddr*>(&dst),
+                       sizeof(dst)) == 0);
+        CloseTcpPunchFd(probe_fd);
+      }
+    }
+
+    TcpPunchEngine engine;
+    TcpPunchResult res = engine.Run(cfg);
+    assert(!res.connected && res.fd == -1);
+    if (has_default_route) {
+      assert(res.low_ttl_prewarmed);
+    }
+  }
+
+  std::cout << "[PASS] TestLowTtlPrewarm" << std::endl;
+}
+
 }  // namespace
 
 int main() {
@@ -896,6 +1297,9 @@ int main() {
   TestListenerPortInUseFallback();
   TestLibniceTcpPunchEndToEnd();
   TestAllowPeerIpWhitelistAndPromotePeer();
+  TestStartDelayTimingAndCancellation();
+  TestPeerPortStepPrediction();
+  TestLowTtlPrewarm();
   std::cout << "ALL TCP PUNCH & LIBNICE TESTS PASSED!" << std::endl;
   return 0;
 }

@@ -261,8 +261,8 @@ struct MainContextPeer {
 };
 
 void TestPunchV2AbiVersion() {
-  assert(NICE_PUNCH_V2_ABI == 4);
-  assert(nice_agent_punch_get_v2_abi() == 4);
+  assert(NICE_PUNCH_V2_ABI >= 4);
+  assert(nice_agent_punch_get_v2_abi() == NICE_PUNCH_V2_ABI);
   assert(nice_agent_punch_get_v1_abi() == NICE_PUNCH_V1_ABI);
   std::cout << "[PASS] TestPunchV2AbiVersion (ABI=" << nice_agent_punch_get_v2_abi()
             << ")" << std::endl;

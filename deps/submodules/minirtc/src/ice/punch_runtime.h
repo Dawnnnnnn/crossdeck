@@ -41,6 +41,9 @@ struct PunchDiagnostics {
   uint32_t multi_egress_ip_count = 0;
   bool fullcone_short_circuit_used = false;
   uint32_t rewrite_replies_sent = 0;
+  uint32_t low_ttl_prewarm_packets = 0;
+  uint32_t rtt_sync_ms = 0;
+  std::string port_band_hint;
 };
 
 struct PunchRuntimeOptions {
@@ -91,6 +94,9 @@ class PunchRuntime {
 
   // Thread-safe snapshot of current NAT & hole-punching diagnostics.
   PunchDiagnostics Diagnostics(int64_t now_ms) const;
+  uint32_t control_rtt_ms() const {
+    return negotiation_ ? negotiation_->control_rtt_ms() : 0u;
+  }
 
  private:
   void InitNegotiation();
@@ -102,6 +108,10 @@ class PunchRuntime {
   bool StartRetry(int64_t now_ms);
   bool Emit(uint64_t, const NiceAddress&, const punch::Bytes&, int64_t,
             bool ack);
+  bool EmitWithTtl(uint64_t handle, const NiceAddress& to,
+                   const punch::Bytes& bytes, int64_t now, bool ack, int ttl);
+  bool SupportsLowTtl() const;
+  std::vector<uint16_t> SampleV2Ports(size_t count);
   bool Promote(uint64_t);
   bool PromotePeer(uint64_t, const NiceAddress& remote);
   bool DirectSelected();
@@ -178,6 +188,7 @@ class PunchRuntime {
   std::vector<uint16_t> ports_;
   std::set<uint16_t> excluded_ports_;
   std::set<uint16_t> known_remote_ports_;
+  std::vector<uint16_t> peer_observed_ports_;
   std::map<std::string, Outstanding> outstanding_;
   std::deque<Ack> acks_;
   std::map<uint32_t, Ack> ack_cache_;
@@ -213,6 +224,7 @@ class PunchRuntime {
   uint32_t v2_desired_sockets_ = 1;
   uint32_t v2_pool_target_sockets_ = 1;
   uint32_t v2_dual_round_offset_ = 0;
+  size_t v2_pba_core_ports_ = 0;
   size_t v2_cursor_ = 0;
   NatFilterType local_nat_filter_ = NatFilterType::Unknown;
   NatFilterType peer_nat_filter_ = NatFilterType::Unknown;
@@ -220,6 +232,9 @@ class PunchRuntime {
   uint32_t fullcone_probe_window_ms_ = 350;
   int64_t last_fullcone_probe_ms_ = 0;
   uint32_t rewrite_replies_sent_ = 0;
+  size_t prewarm_remaining_ = 0;
+  int64_t prewarm_deadline_ms_ = 0;
+  uint32_t low_ttl_prewarm_packets_ = 0;
   int64_t probe_start_at_ms_ = 0;
   int64_t phase_started_ms_ = 0;
   int64_t epoch_started_ms_ = 0;

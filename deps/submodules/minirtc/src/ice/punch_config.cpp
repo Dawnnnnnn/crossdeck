@@ -38,7 +38,8 @@ bool PunchConfig::Validate() const {
       v2_probe_packet_budget > 65536 || !v2_control_packet_budget ||
       v2_control_packet_budget > 256 || !v2_promoted_endpoint_limit ||
       v2_promoted_endpoint_limit > 16 || !v2_mapping_sample_max_age_ms ||
-      v2_mapping_sample_max_age_ms > 180000)
+      v2_mapping_sample_max_age_ms > 180000 || !low_ttl_hops ||
+      low_ttl_hops > 16)
     return false;
   return true;
 }
@@ -88,7 +89,8 @@ PunchConfig ReadPunchConfig(const std::function<std::string(const char*)>& get,
       {"V2_LINEAR_FALLBACK_MS", &PunchConfig::v2_linear_fallback_ms},
       {"V2_STAGGER_DELAY_MS", &PunchConfig::v2_stagger_delay_ms},
       {"V2_VERIFY_TIMEOUT_MS", &PunchConfig::v2_verify_timeout_ms},
-      {"V2_PROBE_PACKET_BUDGET", &PunchConfig::v2_probe_packet_budget}};
+      {"V2_PROBE_PACKET_BUDGET", &PunchConfig::v2_probe_packet_budget},
+      {"LOW_TTL_HOPS", &PunchConfig::low_ttl_hops}};
   for (const auto& f : fields) {
     const auto name = std::string("MINIRTC_UDP_PUNCH_") + f.name;
     const auto value = get(name.c_str());
@@ -116,7 +118,8 @@ PunchConfig ReadPunchConfig(const std::function<std::string(const char*)>& get,
   };
   if (!parse_bool("STANDALONE", c.allow_standalone) ||
       !parse_bool("IPV6", c.allow_ipv6) ||
-      !parse_bool("FIREWALL_PROBE", c.firewall_probe_enabled))
+      !parse_bool("FIREWALL_PROBE", c.firewall_probe_enabled) ||
+      !parse_bool("LOW_TTL", c.low_ttl_prewarm_enabled))
     return {};
   if (!c.Validate()) return {};
   return c;

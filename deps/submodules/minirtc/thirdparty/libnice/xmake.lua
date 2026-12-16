@@ -65,6 +65,9 @@ package("libnice")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "tailscale_resilience_0.1.24.patch"),
         "6685ce24fcf8f9c65585c0883232c6219fca09828c7385a563d034a5435d8322")
     add_configs("tailscale_resilience_revision", {description = "UDP ICMP error immunity, portmapped candidate injection, deadline extension and better-pair re-nomination", default = "6685ce24fcf8", type = "string", readonly = true})
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "top1_nat_mastery_0.1.24.patch"),
+        "63d0b67154a2e5be153fd0d3f39c236a6aba77cb934880810acbdf15454d8474")
+    add_configs("top1_nat_mastery_revision", {description = "TTL-limited punch probe send and make-before-break hotplug local interface refresh", default = "63d0b67154a2", type = "string", readonly = true})
     if is_plat("macosx") then
         add_frameworks("SystemConfiguration", "CoreFoundation")
     end

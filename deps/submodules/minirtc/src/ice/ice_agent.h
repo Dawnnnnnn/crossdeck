@@ -63,6 +63,12 @@ struct IceP2pDiagnostics {
   uint32_t path_mtu = 1200;
   uint32_t roam_rebind_count = 0;
   bool port_mapping_injected = false;
+  uint32_t low_ttl_prewarm_packets = 0;
+  uint32_t punch_rtt_sync_ms = 0;
+  std::string port_band_hint;
+  int8_t hairpin_supported = -1;  // -1=unknown, 0=unsupported, 1=supported
+  uint32_t hotplug_interfaces_added = 0;
+  int32_t tcp_nat_step = 0;
 };
 
 typedef enum {
@@ -334,6 +340,9 @@ class IceAgent {
   int64_t last_roam_rebind_ms_ = 0;
   int64_t last_better_path_eval_ms_ = 0;
   std::atomic<uint32_t> roam_rebind_count_{0};
+  std::atomic<int8_t> hairpin_state_{-1};
+  std::atomic<uint32_t> last_punch_control_rtt_ms_{0};
+  std::atomic<uint32_t> hotplug_interfaces_added_{0};
   void TryStartPortMapping(const std::string& local_ip, uint16_t local_port);
   void InjectPortMappedEndpoint(const std::string& local_ip,
                                 uint16_t local_port,

@@ -35,6 +35,7 @@ enum class TcpNatType : uint8_t {
   Cone = 2,
   Symmetric = 3,
   Blocked = 4,
+  LinearSymmetric = 5,
 };
 
 const char* TcpNatTypeName(TcpNatType type);
@@ -68,9 +69,30 @@ struct TcpStunProbeResult {
   uint16_t local_port = 0;
   std::string mapped_ip;
   uint16_t mapped_port = 0;
+  int32_t port_step = 0;
+  int32_t port_jitter = 0;
   std::vector<std::string> extra_ips;
   size_t successful_servers = 0;
 };
+
+enum class HairpinState : uint8_t {
+  Unknown = 0,
+  Unsupported = 1,
+  Supported = 2,
+};
+const char* HairpinStateName(HairpinState state);
+
+struct HairpinProbeResult {
+  HairpinState state = HairpinState::Unknown;
+  StunMappedAddress mapped;
+  uint32_t rtt_ms = 0;
+};
+
+HairpinProbeResult ProbeNatHairpinning(
+    const std::vector<StunEndpoint>& servers,
+    const std::string& local_ip = {},
+    uint32_t timeout_ms = 250,
+    const std::atomic<bool>* cancel = nullptr);
 
 // RFC 5389 / 5780 STUN Binding Request / Response codec.
 std::vector<uint8_t> BuildStunBindingRequest(

@@ -46,6 +46,7 @@ struct PunchTcpHelloInfo {
   std::string ip;
   uint16_t port = 0;
   std::vector<std::string> extra_ips;
+  int32_t port_step = 0;
   bool valid() const { return !ip.empty() && port != 0; }
 };
 enum class PunchMapping { Unknown, StableObserved, DependentObserved };
@@ -135,11 +136,32 @@ std::optional<punch::Json> MakePunchPlanV2(const punch::Json& offer,
                                            size_t pair_index = 0,
                                            uint32_t epoch_index = 0);
 using PunchRandom = std::function<bool(uint32_t&)>;
+enum class PortAllocationBand : uint8_t {
+  Unknown = 0,
+  CgnatPba = 1,        // Observed samples clustered within <= 4096 port span (ISP PBA block)
+  LinuxEphemeral = 2,  // All observed samples in [32768, 60999]
+  IanaEphemeral = 3,   // All observed samples in [49152, 65535]
+  FullRange = 4,       // Spread across [1024, 65535]
+};
+const char* PortAllocationBandName(PortAllocationBand band);
+PortAllocationBand InferPortAllocationBand(
+    const std::vector<uint16_t>& observed_ports,
+    uint16_t* out_center = nullptr,
+    uint16_t* out_span = nullptr);
 // Uniform sampling without replacement from unexcluded ports in 1024..65535;
 // return the randomly chosen subset in ascending order for probe scheduling.
 std::vector<uint16_t> SamplePunchPorts(size_t count,
                                        const std::set<uint16_t>& exclude,
                                        const PunchRandom& random);
+// Stratified adaptive sampling prioritizing observed CGNAT PBA clusters and
+// OS/NAT ephemeral port bands before falling back to full range [1024, 65535].
+// Preserves priority ordering (Tier 1 cluster -> Tier 2 band -> Tier 3 full).
+std::vector<uint16_t> SamplePunchPortsStratified(
+    size_t count,
+    const std::vector<uint16_t>& observed_ports,
+    const std::set<uint16_t>& exclude,
+    const PunchRandom& random,
+    PortAllocationBand* out_band = nullptr);
 // Linear port prediction for LinearSymmetric NATs: last + k * step (+ jitter neighbors).
 std::vector<uint16_t> GenerateLinearPredictedPorts(
     uint16_t base_port, int step, int jitter, size_t count,

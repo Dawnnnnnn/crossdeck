@@ -1,0 +1,428 @@
+diff --git a/agent/agent-priv.h b/agent/agent-priv.h
+index 4600d14..13cf11d 100644
+--- a/agent/agent-priv.h
++++ b/agent/agent-priv.h
+@@ -297,6 +297,9 @@ NiceTurnSocketCompatibility agent_to_turn_socket_compatibility (NiceAgent *agent
+ void agent_remove_local_candidate (NiceAgent *agent, NiceStream *stream,
+     NiceCandidate *candidate);
+ 
++void agent_trigger_stun_discovery_for_socket (NiceAgent *agent,
++    NiceStream *stream, guint component_id, NiceSocket *nicesock);
++
+ void nice_agent_init_stun_agent (NiceAgent *agent, StunAgent *stun_agent);
+ 
+ void _priv_set_socket_tos (NiceAgent *agent, NiceSocket *sock, gint tos);
+diff --git a/agent/agent.c b/agent/agent.c
+index 52500d6..83dd7a5 100644
+--- a/agent/agent.c
++++ b/agent/agent.c
+@@ -2939,6 +2939,9 @@ struct StunResolverData {
+   guint stream_id;
+   gchar *hostname;
+   guint port;
++  gboolean filter_host;
++  guint filter_component_id;
++  NiceAddress filter_host_addr;
+ };
+ 
+ static void
+@@ -3015,10 +3018,13 @@ stun_server_resolved_cb (GObject *src, GAsyncResult *result,
+     nice_address_set_port (&stun_server, data->port);
+ 
+     for (cid = 1; cid <= stream->n_components; cid++) {
+-      NiceComponent *component = nice_stream_find_component_by_id (stream,
+-          cid);
++      NiceComponent *component;
+       GSList *citem;
+ 
++      if (data->filter_host && cid != data->filter_component_id)
++        continue;
++
++      component = nice_stream_find_component_by_id (stream, cid);
+       if (component == NULL)
+         continue;
+ 
+@@ -3028,6 +3034,10 @@ stun_server_resolved_cb (GObject *src, GAsyncResult *result,
+         if (host_candidate->c.type != NICE_CANDIDATE_TYPE_HOST)
+           continue;
+ 
++        if (data->filter_host &&
++            !nice_address_equal (&host_candidate->c.addr, &data->filter_host_addr))
++          continue;
++
+         if (nice_address_is_linklocal (&host_candidate->c.addr))
+           continue;
+ 
+@@ -3060,6 +3070,84 @@ stun_server_resolved_cb (GObject *src, GAsyncResult *result,
+   g_object_unref (agent);
+ }
+ 
++static gboolean resolve_stun_in_context (NiceAgent *agent, gpointer data);
++
++void
++agent_trigger_stun_discovery_for_socket (NiceAgent *agent,
++    NiceStream *stream, guint component_id, NiceSocket *nicesock)
++{
++  const gchar *spec;
++  gchar **endpoints;
++  guint endpoint_index;
++  guint added = 0;
++
++  if (!agent || !stream || !nicesock || !agent->full_mode || agent->force_relay)
++    return;
++  if (nice_address_is_linklocal (&nicesock->addr))
++    return;
++
++  spec = agent->stun_servers ? agent->stun_servers : agent->stun_server_ip;
++  if (!spec || !*spec)
++    return;
++
++  endpoints = g_strsplit_set (spec, ",;", 9);
++  for (endpoint_index = 0; endpoints[endpoint_index] && endpoint_index < 8;
++      endpoint_index++) {
++    GError *error = NULL;
++    GSocketConnectable *endpoint;
++    const gchar *hostname;
++    guint port;
++    NiceAddress stun_server;
++    gchar *text = g_strstrip (endpoints[endpoint_index]);
++
++    if (!*text)
++      continue;
++    endpoint = g_network_address_parse (text, agent->stun_server_port, &error);
++    if (!endpoint) {
++      nice_debug ("Invalid STUN endpoint: %s", error->message);
++      g_clear_error (&error);
++      continue;
++    }
++    hostname = g_network_address_get_hostname (G_NETWORK_ADDRESS (endpoint));
++    port = g_network_address_get_port (G_NETWORK_ADDRESS (endpoint));
++
++    nice_address_init (&stun_server);
++    if (hostname && nice_address_set_from_string (&stun_server, hostname)) {
++      if (port > 0 &&
++          nice_address_ip_version (&nicesock->addr) ==
++          nice_address_ip_version (&stun_server)) {
++        nice_address_set_port (&stun_server, port);
++        priv_add_new_candidate_discovery_stun (agent, nicesock, stun_server,
++            stream, component_id);
++        ++added;
++      }
++    } else if (hostname && *hostname && port > 0 &&
++        !agent->close_task && agent->stun_resolving_cancellable &&
++        !g_cancellable_is_cancelled (agent->stun_resolving_cancellable)) {
++      struct StunResolverData *rd = g_slice_new0 (struct StunResolverData);
++      GSource *source = NULL;
++
++      g_weak_ref_init (&rd->agent_ref, agent);
++      rd->stream_id = stream->id;
++      rd->hostname = g_strdup (hostname);
++      rd->port = port;
++      rd->filter_host = TRUE;
++      rd->filter_component_id = component_id;
++      rd->filter_host_addr = nicesock->addr;
++
++      agent->stun_resolving_list = g_slist_prepend (agent->stun_resolving_list, rd);
++      agent_timeout_add_with_context (agent, &source, "STUN resolution", 0,
++          resolve_stun_in_context, rd);
++      g_source_unref (source);
++    }
++    g_object_unref (endpoint);
++  }
++  g_strfreev (endpoints);
++
++  if (added > 0 && agent->discovery_unsched_items > 0)
++    discovery_schedule (agent);
++}
++
+ 
+ NiceSocket *
+ agent_create_tcp_turn_socket (NiceAgent *agent, NiceStream *stream,
+diff --git a/agent/punch.c b/agent/punch.c
+index ae13cb9..88031bf 100644
+--- a/agent/punch.c
++++ b/agent/punch.c
+@@ -3,6 +3,7 @@
+ #include "punch.h"
+ #include "punch-priv.h"
+ #include "conncheck.h"
++#include "interfaces.h"
+ #include "udp-bsd.h"
+ #include "tcp-bsd.h"
+ #ifndef G_OS_WIN32
+@@ -227,6 +228,94 @@ gint nice_agent_punch_send (NiceAgent *a, guint sid, guint cid,
+     result = nice_socket_send (e->socket, to, len, (const gchar *) bytes);
+   agent_unlock_and_emit (a); return result;
+ }
++NICEAPI_EXPORT gint nice_agent_punch_send_ttl (NiceAgent *agent,
++    guint stream_id, guint component_id, guint64 generation, guint64 handle,
++    const NiceAddress *to, const guint8 *bytes, gsize len, gint ttl) {
++  NiceComponent *c;
++  PunchEndpoint *e;
++  gint result = -1;
++
++  g_return_val_if_fail (NICE_IS_AGENT (agent), -1);
++  g_return_val_if_fail (g_main_context_is_owner (agent->main_context), -1);
++  if (!to || !supported_ip_version (to) ||
++      !nice_address_get_port (to) || !probe_shape (bytes, len))
++    return -1;
++
++  agent_lock (agent);
++  if (!agent_find_component (agent, stream_id, component_id, NULL, &c) ||
++      !active (agent, c) ||
++      !(e = lookup (c, generation, handle)) ||
++      !e->receiving || !e->socket ||
++      nice_address_ip_version (&e->socket->addr) != nice_address_ip_version (to))
++    goto done;
++
++  if (ttl <= 0 || ttl > 255) {
++    result = (gint) nice_socket_send (e->socket, to, len, (const gchar *) bytes);
++  } else if (e->socket->fileno != NULL) {
++    int ver = nice_address_ip_version (to);
++    int level = (ver == 6) ? IPPROTO_IPV6 : IPPROTO_IP;
++    int optname = (ver == 6) ? IPV6_UNICAST_HOPS : IP_TTL;
++#ifdef G_OS_WIN32
++    SOCKET fd = (SOCKET) g_socket_get_fd (e->socket->fileno);
++    if (fd != INVALID_SOCKET) {
++      DWORD orig_ttl = 64;
++      int orig_len = (int) sizeof (orig_ttl);
++      DWORD req_ttl = (DWORD) ttl;
++      if (getsockopt (fd, level, optname, (char *) &orig_ttl, &orig_len) != 0) {
++        orig_ttl = 64;
++      } else if (ver == 4) {
++        if (orig_ttl == 0 || orig_ttl > 255)
++          orig_ttl = 64;
++      } else {
++        if (orig_ttl != (DWORD) -1 && (orig_ttl == 0 || orig_ttl > 255))
++          orig_ttl = 64;
++      }
++      if (setsockopt (fd, level, optname, (const char *) &req_ttl,
++              (int) sizeof (req_ttl)) == 0) {
++        result = (gint) nice_socket_send (e->socket, to, len,
++            (const gchar *) bytes);
++        if (setsockopt (fd, level, optname, (const char *) &orig_ttl,
++                (int) sizeof (orig_ttl)) != 0 && orig_ttl != 64) {
++          DWORD fallback_ttl = 64;
++          (void) setsockopt (fd, level, optname, (const char *) &fallback_ttl,
++              (int) sizeof (fallback_ttl));
++        }
++      }
++    }
++#else
++    int fd = g_socket_get_fd (e->socket->fileno);
++    if (fd >= 0) {
++      int orig_ttl = 64;
++      socklen_t orig_len = (socklen_t) sizeof (orig_ttl);
++      int req_ttl = (int) ttl;
++      if (getsockopt (fd, level, optname, &orig_ttl, &orig_len) != 0) {
++        orig_ttl = 64;
++      } else if (ver == 4) {
++        if (orig_ttl <= 0 || orig_ttl > 255)
++          orig_ttl = 64;
++      } else {
++        if (orig_ttl != -1 && (orig_ttl <= 0 || orig_ttl > 255))
++          orig_ttl = 64;
++      }
++      if (setsockopt (fd, level, optname, &req_ttl,
++              (socklen_t) sizeof (req_ttl)) == 0) {
++        result = (gint) nice_socket_send (e->socket, to, len,
++            (const gchar *) bytes);
++        if (setsockopt (fd, level, optname, &orig_ttl,
++                (socklen_t) sizeof (orig_ttl)) != 0 && orig_ttl != 64) {
++          int fallback_ttl = 64;
++          (void) setsockopt (fd, level, optname, &fallback_ttl,
++              (socklen_t) sizeof (fallback_ttl));
++        }
++      }
++    }
++#endif
++  }
++
++done:
++  agent_unlock_and_emit (agent);
++  return result;
++}
+ NICEAPI_EXPORT gboolean nice_agent_punch_close_endpoint (NiceAgent *agent,
+     guint stream_id, guint component_id, guint64 generation, guint64 handle) {
+   NiceComponent *c; PunchEndpoint *e; gboolean result = FALSE;
+@@ -1012,6 +1101,127 @@ done:
+   agent_unlock_and_emit (agent);
+   return result;
+ }
++
++static gboolean address_is_loopback (const NiceAddress *addr) {
++  if (!addr)
++    return TRUE;
++  if (addr->s.addr.sa_family == AF_INET)
++    return (ntohl (addr->s.ip4.sin_addr.s_addr) & 0xff000000u) == 0x7f000000u;
++  if (addr->s.addr.sa_family == AF_INET6)
++    return IN6_IS_ADDR_LOOPBACK (&addr->s.ip6.sin6_addr) != 0;
++  return TRUE;
++}
++
++NICEAPI_EXPORT guint nice_agent_refresh_local_interfaces (NiceAgent *agent,
++    guint stream_id, guint component_id) {
++  NiceStream *stream = NULL;
++  NiceComponent *c = NULL;
++  GList *ips = NULL;
++  guint added = 0;
++  guint total_cands = 0;
++
++  g_return_val_if_fail (NICE_IS_AGENT (agent), 0);
++  g_return_val_if_fail (g_main_context_is_owner (agent->main_context), 0);
++
++  agent_lock (agent);
++  if (!agent_find_component (agent, stream_id, component_id, &stream, &c))
++    goto done;
++  if (!agent->use_ice_udp || agent->force_relay || agent->close_task ||
++      c->state == NICE_COMPONENT_STATE_FAILED)
++    goto done;
++
++  total_cands = g_slist_length (c->local_candidates);
++  if (total_cands >= 64)
++    goto done;
++
++  ips = nice_interfaces_get_local_ips (FALSE);
++  for (GList *it = ips; it && added < 4 && total_cands < 64; it = it->next) {
++    const gchar *ip_str = it->data;
++    NiceAddress addr;
++    gboolean already_present = FALSE;
++    GError *error = NULL;
++    NiceSocket *s = NULL;
++    NiceCandidateImpl *lc = NULL;
++
++    if (!ip_str || !*ip_str)
++      continue;
++    nice_address_init (&addr);
++    if (!nice_address_set_from_string (&addr, ip_str))
++      continue;
++    if (!nice_address_is_valid (&addr) || !supported_ip_version (&addr) ||
++        address_is_unspecified (&addr) || address_is_loopback (&addr) ||
++        nice_address_is_linklocal (&addr))
++      continue;
++
++    for (GSList *j = c->local_candidates; j; j = j->next) {
++      NiceCandidateImpl *cand = j->data;
++      if (!cand->punch_internal &&
++          cand->c.type == NICE_CANDIDATE_TYPE_HOST &&
++          cand->c.transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++          nice_address_equal_no_port (&cand->c.addr, &addr)) {
++        already_present = TRUE;
++        break;
++      }
++    }
++    if (already_present)
++      continue;
++    if (agent->punch_next_id == G_MAXUINT64)
++      break;
++
++    nice_address_set_port (&addr, 0);
++    s = nice_udp_bsd_socket_new (agent->main_context, &addr, agent->recv_tos,
++        &error);
++    if (!s) {
++      g_clear_error (&error);
++      continue;
++    }
++    _priv_set_socket_tos (agent, s, stream->tos);
++    nice_socket_set_writable_callback (s, _tcp_sock_is_writable, c);
++    nice_component_attach_socket (c, s);
++
++    lc = (NiceCandidateImpl *) nice_candidate_new (NICE_CANDIDATE_TYPE_HOST);
++    lc->c.stream_id = stream_id;
++    lc->c.component_id = component_id;
++    lc->c.transport = NICE_CANDIDATE_TRANSPORT_UDP;
++    lc->c.addr = lc->c.base_addr = s->addr;
++    lc->sockptr = s;
++    lc->punch_internal = FALSE;
++    lc->c.priority = nice_candidate_ice_priority (&lc->c, agent->reliable, FALSE);
++    g_snprintf (lc->c.foundation, NICE_CANDIDATE_MAX_FOUNDATION,
++        "hotplug-%" G_GUINT64_FORMAT, ++agent->punch_next_id);
++    if (stream->local_ufrag[0])
++      lc->c.username = g_strdup (stream->local_ufrag);
++    if (stream->local_password[0])
++      lc->c.password = g_strdup (stream->local_password);
++
++    c->local_candidates = g_slist_append (c->local_candidates, lc);
++    ++total_cands;
++    agent_signal_new_candidate (agent, &lc->c);
++
++    for (GSList *r = c->remote_candidates; r; r = r->next) {
++      NiceCandidate *rc = r->data;
++      if (rc->type != NICE_CANDIDATE_TYPE_RELAYED &&
++          rc->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++          nice_address_ip_version (&rc->addr) ==
++          nice_address_ip_version (&lc->c.addr)) {
++        conn_check_add_for_candidate_pair (agent, stream_id, c, &lc->c, rc);
++      }
++    }
++
++    if (agent->full_mode && (agent->stun_servers || agent->stun_server_ip))
++      agent_trigger_stun_discovery_for_socket (agent, stream, component_id, s);
++
++    ++added;
++  }
++  g_list_free_full (ips, g_free);
++
++  if (added > 0)
++    conn_check_schedule_next (agent);
++
++done:
++  agent_unlock_and_emit (agent);
++  return added;
++}
+ gboolean nice_punch_recv (NiceAgent *a, NiceComponent *c, NiceSocket *s,
+     const NiceAddress *from, const guint8 *bytes, gsize len) {
+   GSList *i;
+diff --git a/agent/punch.h b/agent/punch.h
+index e542ecd..15f2162 100644
+--- a/agent/punch.h
++++ b/agent/punch.h
+@@ -8,7 +8,7 @@
+ #include "agent.h"
+ G_BEGIN_DECLS
+ #define NICE_PUNCH_V1_ABI 2
+-#define NICE_PUNCH_V2_ABI 4
++#define NICE_PUNCH_V2_ABI 5
+ /* Identifies the bounded pool backend required by the v1/v2 protocols. */
+ guint nice_agent_punch_get_v1_abi (void);
+ guint nice_agent_punch_get_v2_abi (void);
+@@ -19,6 +19,13 @@ guint64 nice_agent_punch_open_v1 (NiceAgent *, guint, guint, guint64 generation,
+ gint64 nice_agent_punch_get_deadline (NiceAgent *, guint, guint);
+ gint nice_agent_punch_send (NiceAgent *, guint, guint, guint64 generation,
+     guint64 handle, const NiceAddress *to, const guint8 *, gsize);
++/* Send a punch probe with an explicit IPv4 IP_TTL / IPv6 IPV6_UNICAST_HOPS
++ * (1..255) for TTL-limited NAT pinhole priming, immediately restoring the
++ * original socket TTL before returning. ttl <= 0 or > 255 sends normally.
++ * Must be called on agent->main_context. */
++gint nice_agent_punch_send_ttl (NiceAgent *agent, guint stream_id,
++    guint component_id, guint64 generation, guint64 handle,
++    const NiceAddress *to, const guint8 *bytes, gsize len, gint ttl);
+ gboolean nice_agent_punch_close_endpoint (NiceAgent *agent, guint stream_id,
+     guint component_id, guint64 generation, guint64 handle);
+ gboolean nice_agent_punch_promote (NiceAgent *, guint, guint, guint64 generation,
+@@ -59,6 +66,15 @@ gboolean nice_agent_punch_extend_deadline (NiceAgent *agent, guint stream_id,
+ gboolean nice_agent_select_better_direct_pair (NiceAgent *agent,
+     guint stream_id, guint component_id, const NiceAddress *local_addr,
+     const NiceAddress *remote_addr);
++/* Make-before-break hotplug NIC discovery: scan current OS local interfaces
++ * and attach UDP HOST candidates for up to 4 newly appeared non-loopback,
++ * non-linklocal IPs without disrupting existing sockets or selected pairs.
++ * Emits new-candidate-full/new-candidate, pairs with existing direct UDP
++ * remote candidates, and triggers STUN discovery when configured.
++ * Returns the number of newly added local host candidates.
++ * Must be called on agent->main_context. */
++guint nice_agent_refresh_local_interfaces (NiceAgent *agent, guint stream_id,
++    guint component_id);
+ /* finish=FALSE stops discovery, preserving checks. TRUE prunes unselected
+  * checks before closing. Selected sockets survive both operations. */
+ void nice_agent_punch_stop (NiceAgent *, guint, guint, guint64 generation,
+diff --git a/nice/libnice.sym b/nice/libnice.sym
+index 43dda3b..d1f86c8 100644
+--- a/nice/libnice.sym
++++ b/nice/libnice.sym
+@@ -196,3 +196,5 @@ nice_agent_set_relay_fallback
+ nice_agent_add_portmapped_candidate
+ nice_agent_punch_extend_deadline
+ nice_agent_select_better_direct_pair
++nice_agent_punch_send_ttl
++nice_agent_refresh_local_interfaces

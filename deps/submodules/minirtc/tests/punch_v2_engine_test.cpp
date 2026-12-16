@@ -176,7 +176,7 @@ void TestAllNineNatMatrixAndRoleSwap() {
   auto p_lr = MakePunchPlanV2(h_lin_a, h_rand_b);
   assert(p_lr && (*p_lr)["strategy"] == "linear-random");
   assert((*p_lr)["dual_pool"] == true && (*p_lr)["allow_new_remote"] == true);
-  assert((*p_lr)["pool_size"] == 100 && (*p_lr)["target_port_count"] == 100);
+  assert((*p_lr)["pool_size"] == 180 && (*p_lr)["target_port_count"] == 180);
 
   // 7. Random <-> Random (Symmetric <-> Symmetric!)
   auto p_rr = MakePunchPlanV2(h_rand_a, h_rand_b);
@@ -345,6 +345,373 @@ void TestMultiEgressIpFilterTcpAndCrossSocketCursor() {
   assert(!compat_plan->contains("answer_filter"));
 }
 
+void TestPortAllocationBandAndStratifiedSampling() {
+  uint32_t rng_state = 0x12345678u;
+  auto deterministic_rng = [&](uint32_t& out) -> bool {
+    // xorshift32
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 17;
+    rng_state ^= rng_state << 5;
+    out = rng_state;
+    return true;
+  };
+
+  // 1. CGNAT PBA cluster detection: [41000, 41250, 41500]
+  uint16_t center = 0, span = 0;
+  const std::vector<uint16_t> pba_obs = {41000, 41250, 41500};
+  const auto pba_band = InferPortAllocationBand(pba_obs, &center, &span);
+  assert(pba_band == PortAllocationBand::CgnatPba);
+  assert(std::string(PortAllocationBandName(pba_band)) == "cgnat-pba");
+  assert(center == 41250 && span == 500);
+
+  PortAllocationBand sampled_band = PortAllocationBand::Unknown;
+  const std::set<uint16_t> excl = {41000, 41250};
+  auto pba_ports = SamplePunchPortsStratified(180, pba_obs, excl,
+                                              deterministic_rng, &sampled_band);
+  assert(sampled_band == PortAllocationBand::CgnatPba);
+  assert(pba_ports.size() == 180);
+  std::set<uint16_t> unique_pba(pba_ports.begin(), pba_ports.end());
+  assert(unique_pba.size() == 180);
+  assert(!unique_pba.count(41000) && !unique_pba.count(41250));
+
+  size_t in_pba_window = 0;
+  for (uint16_t p : pba_ports) {
+    if (p >= 41250 - 512 && p <= 41250 + 512) ++in_pba_window;
+  }
+  // >= 55% sampled ports must lie in the PBA window (target is 60% = 108/180).
+  assert(in_pba_window * 100 >= pba_ports.size() * 55);
+  // Tier 1 comes FIRST: first 108 ports must all be inside PBA window,
+  // and the first 54 ports must all be inside the tight ±256 core.
+  for (size_t i = 0; i < 54; ++i) {
+    assert(pba_ports[i] >= 41250 - 256 && pba_ports[i] <= 41250 + 256);
+  }
+  for (size_t i = 0; i < 108; ++i) {
+    assert(pba_ports[i] >= 41250 - 512 && pba_ports[i] <= 41250 + 512);
+  }
+  // Tier 2 (25% = 45 ports) lies in Linux ephemeral band [32768, 60999].
+  for (size_t i = 108; i < 153; ++i) {
+    assert(pba_ports[i] >= 32768 && pba_ports[i] <= 60999);
+  }
+
+  // 2. Linux ephemeral detection: [35000, 52000]
+  const std::vector<uint16_t> linux_obs = {35000, 52000};
+  assert(InferPortAllocationBand(linux_obs, &center, &span) ==
+         PortAllocationBand::LinuxEphemeral);
+  assert(std::string(PortAllocationBandName(PortAllocationBand::LinuxEphemeral)) ==
+         "linux-ephemeral");
+  assert(center == 43500 && span == 17000);
+  auto linux_ports = SamplePunchPortsStratified(100, linux_obs, {},
+                                                deterministic_rng, &sampled_band);
+  assert(sampled_band == PortAllocationBand::LinuxEphemeral);
+  assert(linux_ports.size() == 100);
+  assert(std::set<uint16_t>(linux_ports.begin(), linux_ports.end()).size() == 100);
+  for (size_t i = 0; i < 30; ++i) {
+    assert(linux_ports[i] >= 43500 - 1024 && linux_ports[i] <= 43500 + 1024);
+  }
+  for (size_t i = 30; i < 80; ++i) {
+    assert(linux_ports[i] >= 32768 && linux_ports[i] <= 60999);
+  }
+
+  // 3. IANA ephemeral detection: [51000, 62000]
+  const std::vector<uint16_t> iana_obs = {51000, 62000};
+  assert(InferPortAllocationBand(iana_obs, &center, &span) ==
+         PortAllocationBand::IanaEphemeral);
+  assert(std::string(PortAllocationBandName(PortAllocationBand::IanaEphemeral)) ==
+         "iana-ephemeral");
+  assert(center == 56500 && span == 11000);
+  auto iana_ports = SamplePunchPortsStratified(100, iana_obs, {},
+                                               deterministic_rng, &sampled_band);
+  assert(sampled_band == PortAllocationBand::IanaEphemeral);
+  assert(iana_ports.size() == 100);
+  assert(std::set<uint16_t>(iana_ports.begin(), iana_ports.end()).size() == 100);
+  for (size_t i = 0; i < 30; ++i) {
+    assert(iana_ports[i] >= 56500 - 1024 && iana_ports[i] <= 56500 + 1024);
+  }
+  for (size_t i = 30; i < 80; ++i) {
+    assert(iana_ports[i] >= 49152 && iana_ports[i] <= 65535);
+  }
+
+  // 4. Full-range & empty observation fallback
+  assert(InferPortAllocationBand({12000, 54000}) == PortAllocationBand::FullRange);
+  assert(InferPortAllocationBand({}) == PortAllocationBand::Unknown);
+  auto empty_ports = SamplePunchPortsStratified(64, {}, {}, deterministic_rng,
+                                                &sampled_band);
+  assert(sampled_band == PortAllocationBand::FullRange);
+  assert(empty_ports.size() == 64);
+}
+
+void TestProtocolSyncMsAndTcpLinearStep() {
+  const std::string digest(64, 'a');
+
+  // Kind::Start backward compatibility without sync_ms + with valid sync_ms
+  const auto start_legacy = ControlPayload(Kind::Start, {{"digest", digest}});
+  assert(!start_legacy.empty());
+  assert(ParseControl(Kind::Start, start_legacy).has_value());
+
+  const auto start_sync =
+      ControlPayload(Kind::Start, {{"digest", digest}, {"sync_ms", 60}});
+  assert(!start_sync.empty());
+  const auto parsed_sync = ParseControl(Kind::Start, start_sync);
+  assert(parsed_sync && (*parsed_sync)["sync_ms"] == 60);
+
+  assert(!ControlPayload(Kind::Start, {{"digest", digest}, {"sync_ms", 0}}).empty());
+  assert(!ControlPayload(Kind::Start, {{"digest", digest}, {"sync_ms", 1000}}).empty());
+  assert(ControlPayload(Kind::Start, {{"digest", digest}, {"sync_ms", 1001}}).empty());
+  assert(ControlPayload(Kind::Start, {{"digest", digest}, {"sync_ms", -1}}).empty());
+  assert(ControlPayload(Kind::Started, {{"digest", digest}, {"sync_ms", 50}}).empty());
+
+  // HELLO["tcp"] with "linear-symmetric" and "step": 2 (plus boundary & negative checks)
+  const int64_t now = 20000;
+  const auto cfg = MakeV2Config();
+  auto snap = MakeSnap(30, "192.168.1.30", 53000, "f30", "198.51.100.30",
+                       {{"192.0.2.1", 53000}, {"192.0.2.2", 53000}}, now);
+  PunchTcpHelloInfo tcp;
+  tcp.nat_type = TcpNatType::Symmetric;
+  tcp.ip = "198.51.100.30";
+  tcp.port = 53001;
+  tcp.port_step = 2;
+
+  auto hello = PunchHelloV2({snap}, cfg, 1, now, 180000, snap.local_ip, &tcp);
+  assert(hello.has_value());
+  assert((*hello)["tcp"]["step"] == 2);
+  assert(!ControlPayload(Kind::Hello, *hello).empty());
+
+  // Explicitly validate "linear-symmetric" wire string with "step": 2
+  Json linear_tcp_hello = *hello;
+  linear_tcp_hello["tcp"]["nat"] = "linear-symmetric";
+  linear_tcp_hello["tcp"]["step"] = 2;
+  const auto wire = ControlPayload(Kind::Hello, linear_tcp_hello);
+  assert(!wire.empty());
+  const auto decoded_hello = ParseControl(Kind::Hello, wire);
+  assert(decoded_hello && (*decoded_hello)["tcp"]["nat"] == "linear-symmetric" &&
+         (*decoded_hello)["tcp"]["step"] == 2);
+
+  // Valid negative step and boundary values; reject out-of-range steps
+  linear_tcp_hello["tcp"]["step"] = -64;
+  assert(!ControlPayload(Kind::Hello, linear_tcp_hello).empty());
+  linear_tcp_hello["tcp"]["step"] = 64;
+  assert(!ControlPayload(Kind::Hello, linear_tcp_hello).empty());
+  linear_tcp_hello["tcp"]["step"] = 65;
+  assert(ControlPayload(Kind::Hello, linear_tcp_hello).empty());
+  linear_tcp_hello["tcp"]["step"] = -65;
+  assert(ControlPayload(Kind::Hello, linear_tcp_hello).empty());
+
+  // Zero port_step omits "step" field for backward compatibility
+  tcp.port_step = 0;
+  auto hello_no_step =
+      PunchHelloV2({snap}, cfg, 1, now, 180000, snap.local_ip, &tcp);
+  assert(hello_no_step && !(*hello_no_step)["tcp"].contains("step"));
+
+  // TCP-only fallback HELLO also serializes "step" when port_step != 0
+  tcp.port_step = -2;
+  auto tcp_only_hello = PunchHelloV2({}, cfg, 1, now, 180000, {}, &tcp);
+  assert(tcp_only_hello && (*tcp_only_hello)["tcp"]["step"] == -2);
+  assert(!ControlPayload(Kind::Hello, *tcp_only_hello).empty());
+}
+
+void TestNegotiationRttMeasurementAndSync() {
+  const int64_t now = 10000;
+  const int64_t deadline = now + 180000;
+  const auto cfg = MakeV2Config();
+
+  auto offer_snap = MakeSnap(40, "192.168.1.40", 51000, "f40", "198.51.100.40",
+                             {{"192.0.2.1", 51000}, {"192.0.2.2", 51000}}, now);
+  auto answer_snap = MakeSnap(41, "10.0.0.41", 52000, "f41", "203.0.113.41",
+                              {{"192.0.2.1", 40000},
+                               {"192.0.2.2", 40002},
+                               {"192.0.2.3", 40004}},
+                              now);
+
+  auto offer_hello = PunchHelloV2({offer_snap}, cfg, 1, now, 180000, offer_snap.local_ip);
+  auto answer_hello = PunchHelloV2({answer_snap}, cfg, 1, now, 180000, answer_snap.local_ip);
+  assert(offer_hello && answer_hello);
+
+  Keys keys{};
+  for (size_t i = 0; i < 32; ++i) {
+    keys.offer_control[i] = static_cast<uint8_t>(i + 1);
+    keys.answer_control[i] = static_cast<uint8_t>(i + 33);
+    keys.offer_probe[i] = static_cast<uint8_t>(i + 65);
+    keys.answer_probe[i] = static_cast<uint8_t>(i + 97);
+  }
+  const Id gen = GenerationId(GenerationContext("offerU40", "ansU41"));
+
+  auto run_simulated_rtt = [&](int64_t one_way_ms, uint32_t expected_rtt,
+                               uint32_t expected_sync) {
+    struct InFlight {
+      int64_t deliver_ms;
+      Bytes bytes;
+    };
+    std::vector<InFlight> to_answer, to_offer;
+    bool offer_started = false, answer_started = false;
+    int64_t current_t = now;
+    std::optional<uint32_t> observed_start_sync_ms;
+
+    PunchNegotiation::Hooks offer_hooks;
+    offer_hooks.send = [&](const Bytes& b) {
+      if (auto pkt = Decode(b.data(), b.size(), keys.offer_control,
+                            Domain::Control, gen)) {
+        if (pkt->kind == Kind::Start) {
+          auto j = ParseControl(Kind::Start, pkt->payload);
+          if (j && j->contains("sync_ms")) {
+            observed_start_sync_ms = (*j)["sync_ms"].get<uint32_t>();
+          }
+        }
+      }
+      to_answer.push_back({current_t + one_way_ms, b});
+    };
+    offer_hooks.plan = [](const Json& l, const Json& r) {
+      return MakePunchPlanV2(l, r, 0, 0);
+    };
+    offer_hooks.prepare = [](const Json&) { return true; };
+    offer_hooks.start = [&](const Id&, const Json&, int64_t) {
+      offer_started = true;
+    };
+    offer_hooks.random_round = [](Id& r) {
+      r.fill(0x55);
+      return true;
+    };
+
+    PunchNegotiation::Hooks answer_hooks;
+    answer_hooks.send = [&](const Bytes& b) {
+      to_offer.push_back({current_t + one_way_ms, b});
+    };
+    answer_hooks.plan = [](const Json& l, const Json& r) {
+      return MakePunchPlanV2(r, l, 0, 0);
+    };
+    answer_hooks.prepare = [](const Json&) { return true; };
+    answer_hooks.start = [&](const Id&, const Json&, int64_t) {
+      answer_started = true;
+    };
+    answer_hooks.random_round = [](Id& r) {
+      r.fill(0xaa);
+      return true;
+    };
+
+    PunchNegotiation offer_neg(true, gen, keys, std::move(offer_hooks));
+    PunchNegotiation answer_neg(false, gen, keys, std::move(answer_hooks));
+    assert(offer_neg.Begin(*offer_hello, now, deadline));
+    assert(answer_neg.Begin(*answer_hello, now, deadline));
+
+    for (current_t = now;
+         current_t < now + 10000 && !(offer_started && answer_started);
+         current_t += 5) {
+      offer_neg.Tick(current_t);
+      answer_neg.Tick(current_t);
+
+      std::vector<InFlight> pending_a;
+      auto cur_a = std::move(to_answer);
+      to_answer.clear();
+      for (auto& msg : cur_a) {
+        if (msg.deliver_ms <= current_t)
+          answer_neg.Receive(msg.bytes.data(), msg.bytes.size(), current_t);
+        else
+          pending_a.push_back(std::move(msg));
+      }
+      for (auto& msg : pending_a) to_answer.push_back(std::move(msg));
+
+      std::vector<InFlight> pending_o;
+      auto cur_o = std::move(to_offer);
+      to_offer.clear();
+      for (auto& msg : cur_o) {
+        if (msg.deliver_ms <= current_t)
+          offer_neg.Receive(msg.bytes.data(), msg.bytes.size(), current_t);
+        else
+          pending_o.push_back(std::move(msg));
+      }
+      for (auto& msg : pending_o) to_offer.push_back(std::move(msg));
+    }
+
+    assert(offer_started && answer_started);
+    assert(offer_neg.control_rtt_ms() == expected_rtt);
+    assert(offer_neg.local_sync_delay_ms() == expected_sync);
+    assert(answer_neg.control_rtt_ms() == expected_rtt);
+    assert(answer_neg.local_sync_delay_ms() == 0);
+    assert(observed_start_sync_ms.has_value() &&
+           *observed_start_sync_ms == expected_sync);
+  };
+
+  // Standard WAN RTT = 120ms (one-way 60ms) -> Offer sync delay = 60ms, Answer = 0
+  run_simulated_rtt(60, 120, 60);
+  // High-latency WAN RTT = 1500ms -> Offer sync delay capped at 500ms, Answer = 0
+  run_simulated_rtt(750, 1500, 500);
+
+  // TCP-fallback path (no PREPARE): Offer measures RTT from HELLO -> HELLO
+  PunchTcpHelloInfo tcp_a, tcp_b;
+  tcp_a.nat_type = TcpNatType::Cone;
+  tcp_a.ip = "198.51.100.40";
+  tcp_a.port = 51001;
+  tcp_b.nat_type = TcpNatType::Cone;
+  tcp_b.ip = "203.0.113.41";
+  tcp_b.port = 52001;
+  auto tcp_offer_hello = PunchHelloV2({}, cfg, 1, now, 180000, {}, &tcp_a);
+  auto tcp_answer_hello = PunchHelloV2({}, cfg, 1, now, 180000, {}, &tcp_b);
+  assert(tcp_offer_hello && tcp_answer_hello);
+
+  std::string offer_stop_reason;
+  Bytes ans_hello_pkt;
+  PunchNegotiation::Hooks o_hooks;
+  o_hooks.send = [](const Bytes&) {};
+  o_hooks.plan = [](const Json& l, const Json& r) { return MakePunchPlanV2(l, r); };
+  o_hooks.prepare = [](const Json&) { return true; };
+  o_hooks.stop = [&](const std::string& r) { offer_stop_reason = r; };
+  o_hooks.random_round = [](Id& r) { r.fill(0x11); return true; };
+
+  PunchNegotiation::Hooks a_hooks;
+  a_hooks.send = [&](const Bytes& b) { if (ans_hello_pkt.empty()) ans_hello_pkt = b; };
+  a_hooks.plan = [](const Json& l, const Json& r) { return MakePunchPlanV2(r, l); };
+  a_hooks.prepare = [](const Json&) { return true; };
+  a_hooks.random_round = [](Id& r) { r.fill(0x22); return true; };
+
+  PunchNegotiation tcp_offer_neg(true, gen, keys, std::move(o_hooks));
+  PunchNegotiation tcp_answer_neg(false, gen, keys, std::move(a_hooks));
+  assert(tcp_offer_neg.Begin(*tcp_offer_hello, now, deadline));
+  assert(tcp_answer_neg.Begin(*tcp_answer_hello, now + 50, deadline));
+  assert(!ans_hello_pkt.empty());
+  tcp_offer_neg.Receive(ans_hello_pkt.data(), ans_hello_pkt.size(), now + 100);
+  assert(offer_stop_reason == "tcp-fallback");
+  assert(tcp_offer_neg.control_rtt_ms() == 100);
+  assert(tcp_offer_neg.local_sync_delay_ms() == 50);
+  assert(tcp_answer_neg.local_sync_delay_ms() == 0);
+}
+
+void TestLowTtlAndSymSymConfigParsing() {
+  auto read_with = [](const std::map<std::string, std::string>& env) {
+    return ReadPunchConfig(
+        [&](const char* key) -> std::string {
+          auto it = env.find(key);
+          return it == env.end() ? std::string{} : it->second;
+        },
+        /*platform_supported=*/true);
+  };
+
+  // Defaults
+  auto def = read_with({});
+  assert(def.enabled() && def.v2_enabled() && def.Validate());
+  assert(def.v2_sym_sym_ports == 180);
+  assert(def.low_ttl_prewarm_enabled == true);
+  assert(def.low_ttl_hops == 3);
+
+  // Explicit bool + hops overrides
+  auto disabled = read_with({{"MINIRTC_UDP_PUNCH_LOW_TTL", "0"},
+                             {"MINIRTC_UDP_PUNCH_LOW_TTL_HOPS", "5"}});
+  assert(disabled.enabled() && !disabled.low_ttl_prewarm_enabled &&
+         disabled.low_ttl_hops == 5);
+
+  auto enabled_str = read_with({{"MINIRTC_UDP_PUNCH_LOW_TTL", "true"},
+                                {"MINIRTC_UDP_PUNCH_LOW_TTL_HOPS", "16"}});
+  assert(enabled_str.enabled() && enabled_str.low_ttl_prewarm_enabled &&
+         enabled_str.low_ttl_hops == 16);
+
+  auto min_hops = read_with({{"MINIRTC_UDP_PUNCH_LOW_TTL_HOPS", "1"}});
+  assert(min_hops.enabled() && min_hops.low_ttl_hops == 1);
+
+  // Invalid values fail closed
+  assert(!read_with({{"MINIRTC_UDP_PUNCH_LOW_TTL", "invalid"}}).enabled());
+  assert(!read_with({{"MINIRTC_UDP_PUNCH_LOW_TTL_HOPS", "0"}}).enabled());
+  assert(!read_with({{"MINIRTC_UDP_PUNCH_LOW_TTL_HOPS", "17"}}).enabled());
+  assert(!read_with({{"MINIRTC_UDP_PUNCH_LOW_TTL_HOPS", "abc"}}).enabled());
+}
+
 }  // namespace
 
 int main() {
@@ -353,6 +720,10 @@ int main() {
   TestMultiNicVpnDeterministicPairing();
   TestLinearPredictionAndStandaloneKeysAndSignalingCodec();
   TestMultiEgressIpFilterTcpAndCrossSocketCursor();
+  TestPortAllocationBandAndStratifiedSampling();
+  TestProtocolSyncMsAndTcpLinearStep();
+  TestNegotiationRttMeasurementAndSync();
+  TestLowTtlAndSymSymConfigParsing();
   std::cout << "punch_v2_engine_test: ALL PASSED\n";
   return 0;
 }

@@ -235,6 +235,29 @@ std::array<uint8_t, 12> GenerateTxId() {
   return tx_id;
 }
 
+std::array<uint8_t, 20> GenerateHairpinPayload() {
+  static std::atomic<uint64_t> counter{1};
+  std::array<uint8_t, 20> payload{};
+  payload[0] = static_cast<uint8_t>('C');
+  payload[1] = static_cast<uint8_t>('D');
+  payload[2] = static_cast<uint8_t>('H');
+  payload[3] = static_cast<uint8_t>('P');
+  std::random_device rd;
+  const uint64_t seed =
+      (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd()) ^
+      static_cast<uint64_t>(
+          std::chrono::steady_clock::now().time_since_epoch().count()) ^
+      (counter.fetch_add(1, std::memory_order_relaxed) * 0x9E3779B97F4A7C15ULL);
+  std::mt19937_64 gen(seed);
+  const uint64_t hi = gen();
+  const uint64_t lo = gen();
+  for (size_t i = 0; i < 8; ++i) {
+    payload[4 + i] = static_cast<uint8_t>((hi >> (56 - i * 8)) & 0xFFu);
+    payload[12 + i] = static_cast<uint8_t>((lo >> (56 - i * 8)) & 0xFFu);
+  }
+  return payload;
+}
+
 bool SockAddrToIpPort(const sockaddr* sa, std::string& ip_out,
                       uint16_t& port_out) {
   if (!sa) return false;
@@ -464,7 +487,7 @@ bool UdpStunExchange(SocketHandle sock, const ResolvedAddr& server,
         req.size(),
 #endif
         0, reinterpret_cast<const sockaddr*>(&server.addr), server.len);
-    return sent == static_cast<decltype(sent)>(req.size());
+    return sent >= 0 && static_cast<size_t>(sent) == req.size();
   };
 
   if (!send_once()) return false;
@@ -860,6 +883,8 @@ const char* TcpNatTypeName(TcpNatType type) {
       return "symmetric";
     case TcpNatType::Blocked:
       return "blocked";
+    case TcpNatType::LinearSymmetric:
+      return "linear-symmetric";
     case TcpNatType::Unknown:
     default:
       return "unknown";
@@ -872,7 +897,20 @@ TcpNatType ParseTcpNatType(const std::string& name) {
   if (lower == "cone") return TcpNatType::Cone;
   if (lower == "symmetric") return TcpNatType::Symmetric;
   if (lower == "blocked") return TcpNatType::Blocked;
+  if (lower == "linear-symmetric") return TcpNatType::LinearSymmetric;
   return TcpNatType::Unknown;
+}
+
+const char* HairpinStateName(HairpinState state) {
+  switch (state) {
+    case HairpinState::Supported:
+      return "supported";
+    case HairpinState::Unsupported:
+      return "unsupported";
+    case HairpinState::Unknown:
+    default:
+      return "unknown";
+  }
 }
 
 std::vector<uint8_t> BuildStunBindingRequest(
@@ -1299,6 +1337,7 @@ TcpStunProbeResult ProbeTcpStun(const std::vector<StunEndpoint>& servers,
 
   uint16_t selected_local_port = preferred_local_port;
   size_t attempted_servers = 0;
+  size_t first_success_target_idx = targets.size();
   std::vector<StunMappedAddress> observed;
   std::unordered_set<std::string> seen_ips;
 
@@ -1327,6 +1366,9 @@ TcpStunProbeResult ProbeTcpStun(const std::vector<StunEndpoint>& servers,
       continue;
     }
 
+    if (first_success_target_idx == targets.size()) {
+      first_success_target_idx = idx;
+    }
     if (selected_local_port == 0 && probe_local_port != 0) {
       selected_local_port = probe_local_port;
     }
@@ -1358,11 +1400,13 @@ TcpStunProbeResult ProbeTcpStun(const std::vector<StunEndpoint>& servers,
   }
 
   bool all_same_endpoint = true;
+  bool all_same_ip = true;
   for (size_t i = 1; i < observed.size(); ++i) {
-    if (observed[i].ip != observed[0].ip ||
-        observed[i].port != observed[0].port) {
+    if (observed[i].ip != observed[0].ip) {
+      all_same_ip = false;
       all_same_endpoint = false;
-      break;
+    } else if (observed[i].port != observed[0].port) {
+      all_same_endpoint = false;
     }
   }
 
@@ -1375,12 +1419,255 @@ TcpStunProbeResult ProbeTcpStun(const std::vector<StunEndpoint>& servers,
   }
 
   if (result.successful_servers >= 2) {
-    result.nat_type =
-        all_same_endpoint ? TcpNatType::Cone : TcpNatType::Symmetric;
+    if (all_same_endpoint) {
+      result.nat_type = TcpNatType::Cone;
+      return result;
+    }
+
+    result.nat_type = TcpNatType::Symmetric;
+
+    if (all_same_ip && !IsCancelled(cancel)) {
+      std::vector<uint16_t> ordered_ports;
+      ordered_ports.reserve(observed.size() + 1);
+      for (const auto& obs : observed) {
+        ordered_ports.push_back(obs.port);
+      }
+
+      // If only 2 servers responded with the same public IP but different
+      // ports, run 1 quick extra TCP STUN query to the first server on a fresh
+      // ephemeral local port to collect a 3rd ordered sample when budget allows.
+      if (ordered_ports.size() == 2 &&
+          first_success_target_idx < targets.size()) {
+        const auto now = Clock::now();
+        if (now < total_deadline) {
+          const auto rem_ms =
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  total_deadline - now)
+                  .count();
+          if (rem_ms >= 20) {
+            const auto extra_deadline =
+                std::min(total_deadline,
+                         now + std::chrono::milliseconds(
+                                   std::min<int64_t>(rem_ms, 350)));
+            std::string extra_local_ip;
+            uint16_t extra_local_port = 0;
+            StunMappedAddress extra_mapped;
+            if (TcpStunSingleProbe(targets[first_success_target_idx], local_ip,
+                                   0, extra_deadline, cancel, extra_local_ip,
+                                   extra_local_port, extra_mapped)) {
+              if (extra_mapped.ip == observed[0].ip) {
+                ordered_ports.push_back(extra_mapped.port);
+              } else {
+                all_same_ip = false;
+                if (seen_ips.insert(extra_mapped.ip).second) {
+                  result.extra_ips.push_back(extra_mapped.ip);
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (all_same_ip && ordered_ports.size() >= 3) {
+        const int32_t d1 = static_cast<int32_t>(ordered_ports[1]) -
+                           static_cast<int32_t>(ordered_ports[0]);
+        const int32_t d2 = static_cast<int32_t>(ordered_ports[2]) -
+                           static_cast<int32_t>(ordered_ports[1]);
+        const bool same_sign = (d1 > 0 && d2 > 0) || (d1 < 0 && d2 < 0);
+        const int32_t diff = std::abs(d2 - d1);
+        const int32_t avg_step = (d1 + d2) / 2;
+
+        if (d1 != 0 && d2 != 0 && same_sign) {
+          if (diff <= 4 && std::abs(avg_step) >= 1 &&
+              std::abs(avg_step) <= 64) {
+            result.nat_type = TcpNatType::LinearSymmetric;
+            result.port_step = avg_step;
+            result.port_jitter = diff;
+            result.mapped_port = ordered_ports.back();
+          } else if (std::abs(d1) >= 1 && std::abs(d1) <= 16 &&
+                     std::abs(d2) >= 1 && std::abs(d2) <= 64) {
+            result.nat_type = TcpNatType::LinearSymmetric;
+            result.port_step = (std::abs(d1) <= std::abs(d2)) ? d1 : d2;
+            result.port_jitter =
+                std::max<int32_t>(2, std::min<int32_t>(diff, 8));
+            result.mapped_port = ordered_ports.back();
+          }
+        }
+      }
+    }
   } else {
     result.nat_type = TcpNatType::Unknown;
   }
 
+  return result;
+}
+
+HairpinProbeResult ProbeNatHairpinning(
+    const std::vector<StunEndpoint>& servers, const std::string& local_ip,
+    uint32_t timeout_ms, const std::atomic<bool>* cancel) {
+  HairpinProbeResult result;
+  if (servers.empty() || IsCancelled(cancel)) return result;
+
+  ScopedWsa wsa;
+  if (!wsa.ok()) return result;
+
+  const int local_family = DetectLocalIpFamily(local_ip);
+  if (local_family < 0 || local_family == AF_INET6) return result;
+
+  ScopedSocket sock = CreateBoundUdpSocket(AF_INET, local_ip, 0);
+  if (!sock.valid()) return result;
+
+  std::vector<ResolvedAddr> resolved_servers;
+  std::unordered_set<std::string> seen_servers;
+  for (const auto& ep : servers) {
+    if (IsCancelled(cancel) || resolved_servers.size() >= 3) break;
+    std::vector<ResolvedAddr> addrs;
+    if (!ResolveEndpoint(ep, AF_INET, SOCK_DGRAM, addrs, 1)) {
+      continue;
+    }
+    for (auto& a : addrs) {
+      if (resolved_servers.size() >= 3) break;
+      if (seen_servers.insert(a.Key()).second) {
+        resolved_servers.push_back(std::move(a));
+      }
+    }
+  }
+  if (resolved_servers.empty() || IsCancelled(cancel)) return result;
+
+  using Clock = std::chrono::steady_clock;
+  const uint32_t effective_timeout = (timeout_ms > 0) ? timeout_ms : 250u;
+  const uint32_t stun_budget_ms = std::min<uint32_t>(effective_timeout, 400u);
+  const auto stun_deadline =
+      Clock::now() + std::chrono::milliseconds(stun_budget_ms);
+
+  for (size_t i = 0; i < resolved_servers.size() && !IsCancelled(cancel); ++i) {
+    const auto now = Clock::now();
+    if (now >= stun_deadline) break;
+    const auto rem_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(stun_deadline -
+                                                              now)
+            .count();
+    if (rem_ms <= 0) break;
+    const size_t left = resolved_servers.size() - i;
+    const uint32_t per_server_ms = static_cast<uint32_t>(
+        std::min<int64_t>(rem_ms, std::max<int64_t>(50, rem_ms /
+                                                            static_cast<int64_t>(
+                                                                left))));
+    StunMappedAddress mapped;
+    std::string from_ip;
+    uint16_t from_port = 0;
+    if (UdpStunExchange(sock.get(), resolved_servers[i], false, false,
+                        per_server_ms, per_server_ms >= 100u, cancel, mapped,
+                        from_ip, from_port)) {
+      result.mapped = std::move(mapped);
+      break;
+    }
+  }
+
+  if (!result.mapped.valid() || IsCancelled(cancel)) {
+    return result;
+  }
+
+  sockaddr_in target_addr{};
+  target_addr.sin_family = AF_INET;
+  target_addr.sin_port = htons(result.mapped.port);
+  if (inet_pton(AF_INET, result.mapped.ip.c_str(), &target_addr.sin_addr) !=
+      1) {
+    return result;
+  }
+
+  const auto payload = GenerateHairpinPayload();
+  auto send_probe = [&]() -> bool {
+    const auto sent = sendto(
+        sock.get(), reinterpret_cast<const char*>(payload.data()),
+#ifdef _WIN32
+        static_cast<int>(payload.size()),
+#else
+        payload.size(),
+#endif
+        0, reinterpret_cast<const sockaddr*>(&target_addr),
+        static_cast<socklen_t>(sizeof(target_addr)));
+    return sent >= 0 && static_cast<size_t>(sent) == payload.size();
+  };
+
+  const auto hairpin_start = Clock::now();
+  const auto hairpin_deadline =
+      hairpin_start + std::chrono::milliseconds(effective_timeout);
+  const auto second_send_at = hairpin_start + std::chrono::milliseconds(25);
+
+  (void)send_probe();
+  bool sent_second = false;
+
+  std::array<uint8_t, 1500> recv_buf{};
+  while (!IsCancelled(cancel)) {
+    const auto now = Clock::now();
+    if (now >= hairpin_deadline) break;
+
+    if (!sent_second && now >= second_send_at) {
+      (void)send_probe();
+      sent_second = true;
+    }
+
+    const auto after_send = Clock::now();
+    if (after_send >= hairpin_deadline) break;
+
+    auto wake_at = hairpin_deadline;
+    if (!sent_second && second_send_at < wake_at) {
+      wake_at = second_send_at;
+    }
+    const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            wake_at - after_send)
+                            .count();
+    const int wait_ms =
+        static_cast<int>(std::min<int64_t>(std::max<int64_t>(rem_ms, 1), 25));
+
+    const int ready = PollSocket(sock.get(), POLLIN, wait_ms);
+    if (ready < 0) {
+#ifndef _WIN32
+      if (LastSocketError() == EINTR) continue;
+#endif
+      break;
+    }
+    if (ready == 0) continue;
+
+    while (!IsCancelled(cancel)) {
+      sockaddr_storage from{};
+      socklen_t from_len = static_cast<socklen_t>(sizeof(from));
+      const auto n = recvfrom(
+          sock.get(), reinterpret_cast<char*>(recv_buf.data()),
+#ifdef _WIN32
+          static_cast<int>(recv_buf.size()),
+#else
+          recv_buf.size(),
+#endif
+          0, reinterpret_cast<sockaddr*>(&from), &from_len);
+      if (n < 0) {
+        const int err = LastSocketError();
+        if (IsWouldBlock(err)) break;
+        if (IsTransientUdpRecvError(err)) continue;
+        break;
+      }
+      if (static_cast<size_t>(n) == payload.size() &&
+          std::memcmp(recv_buf.data(), payload.data(), payload.size()) == 0) {
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                Clock::now() - hairpin_start)
+                .count();
+        result.state = HairpinState::Supported;
+        result.rtt_ms =
+            static_cast<uint32_t>(std::max<int64_t>(0, elapsed));
+        return result;
+      }
+    }
+  }
+
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           Clock::now() - hairpin_start)
+                           .count();
+  result.rtt_ms = static_cast<uint32_t>(std::max<int64_t>(0, elapsed));
+  if (!IsCancelled(cancel)) {
+    result.state = HairpinState::Unsupported;
+  }
   return result;
 }
 
@@ -1512,7 +1799,7 @@ ConcurrentStunProbeResult ProbeStunConcurrent(
 #endif
               0, reinterpret_cast<const sockaddr*>(&t.resolved.addr),
               t.resolved.len);
-          if (sent == static_cast<decltype(sent)>(req.size())) {
+          if (sent >= 0 && static_cast<size_t>(sent) == req.size()) {
             in_flight.emplace(tx_id, InFlightProbe{i, send_time});
           }
         }
@@ -1563,7 +1850,7 @@ ConcurrentStunProbeResult ProbeStunConcurrent(
         if (IsTransientUdpRecvError(err)) continue;
         break;
       }
-      if (n < static_cast<decltype(n)>(kStunHeaderSize)) continue;
+      if (static_cast<size_t>(n) < kStunHeaderSize) continue;
 
       std::array<uint8_t, 12> resp_tx_id{};
       std::memcpy(resp_tx_id.data(), recv_buf.data() + 8, resp_tx_id.size());

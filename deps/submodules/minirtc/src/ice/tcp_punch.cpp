@@ -13,8 +13,10 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <random>
+#include <unordered_set>
 #include <utility>
 
 #ifdef _WIN32
@@ -49,9 +51,11 @@ constexpr uint8_t kHandshakeDomain[4] = {0x54, 0x43, 0x50, 0x31};  // "TCP1"
 constexpr size_t kHandshakeHeaderSize = 44;
 constexpr size_t kHandshakeTagSize = 16;
 
-constexpr size_t kMaxConcurrentConnects = 8;
+constexpr size_t kMaxExpandedTargets = 24;
+constexpr size_t kMaxMultiTargetConcurrentConnects = 10;
 constexpr size_t kMaxConcurrentHandshakes = 16;
 constexpr int kPollStepMs = 20;
+constexpr int kDefaultSocketTtl = 64;
 
 #ifdef _WIN32
 using NativeSocket = SOCKET;
@@ -313,6 +317,31 @@ bool SockAddrToIpPort(const sockaddr_storage& ss, std::string& ip_out,
   return false;
 }
 
+bool IsLoopbackSockAddr(const sockaddr_storage& ss) {
+  if (ss.ss_family == AF_INET) {
+    const auto* sa = reinterpret_cast<const sockaddr_in*>(&ss);
+    const uint32_t host_ip = ntohl(sa->sin_addr.s_addr);
+    return ((host_ip >> 24) & 0xFFu) == 127u;
+  }
+  if (ss.ss_family == AF_INET6) {
+    const auto* sa6 = reinterpret_cast<const sockaddr_in6*>(&ss);
+    return IN6_IS_ADDR_LOOPBACK(&sa6->sin6_addr) != 0;
+  }
+  return false;
+}
+
+bool SetSocketTtl(NativeSocket sock, int family, int ttl) {
+  if (family == AF_INET) {
+    return ::setsockopt(sock, IPPROTO_IP, IP_TTL,
+                        reinterpret_cast<const char*>(&ttl), sizeof(ttl)) == 0;
+  }
+  if (family == AF_INET6) {
+    return ::setsockopt(sock, IPPROTO_IPV6, IPV6_UNICAST_HOPS,
+                        reinterpret_cast<const char*>(&ttl), sizeof(ttl)) == 0;
+  }
+  return false;
+}
+
 void ConfigureCommonSocketOptions(NativeSocket sock, int family,
                                   bool set_reuse) {
   int one = 1;
@@ -385,6 +414,7 @@ struct ConnectingConn {
   NativeSocket fd = kInvalidNativeSocket;
   std::string target_ip;
   uint16_t target_port = 0;
+  bool low_ttl_prewarm = false;
   std::chrono::steady_clock::time_point deadline;
 };
 
@@ -416,6 +446,10 @@ struct TcpPunchEngine::RunParams {
   uint32_t max_connect_attempts = 64;
   bool enable_listener = true;
   uint32_t handshake_timeout_ms = 1500;
+  uint32_t start_delay_ms = 0;
+  bool enable_low_ttl_prewarm = true;
+  uint8_t low_ttl_hops = 3;
+  int32_t peer_port_step = 0;
 
   static RunParams FromConfig(const TcpPunchConfig& cfg) {
     RunParams p;
@@ -431,6 +465,10 @@ struct TcpPunchEngine::RunParams {
     p.max_connect_attempts = cfg.max_connect_attempts;
     p.enable_listener = cfg.enable_listener;
     p.handshake_timeout_ms = cfg.handshake_timeout_ms;
+    p.start_delay_ms = cfg.start_delay_ms;
+    p.enable_low_ttl_prewarm = cfg.enable_low_ttl_prewarm;
+    p.low_ttl_hops = cfg.low_ttl_hops;
+    p.peer_port_step = cfg.peer_port_step;
     return p;
   }
 
@@ -574,13 +612,69 @@ TcpPunchResult TcpPunchEngine::RunInternal(const RunParams& params) {
   }
 
   std::vector<PeerTarget> targets;
-  targets.reserve(params.peer_endpoints.size());
+  std::vector<PeerTarget> base_targets;
+  std::unordered_set<std::string> seen_targets;
+  auto append_target = [&](const std::string& ip, uint16_t port) -> bool {
+    if (targets.size() >= kMaxExpandedTargets) return false;
+    ParsedSockAddr parsed{};
+    if (!ParseIpPort(ip, port, parsed)) return false;
+    if (has_local_ip && parsed.family != explicit_local.family) return false;
+    const std::string key = ip + "#" + std::to_string(port);
+    if (!seen_targets.insert(key).second) return false;
+    targets.push_back(PeerTarget{ip, port, parsed});
+    return true;
+  };
+
+  targets.reserve(std::min<size_t>(kMaxExpandedTargets,
+                                   params.peer_endpoints.size() * 9));
   for (const auto& ep : params.peer_endpoints) {
     if (!ep.valid()) continue;
-    ParsedSockAddr parsed{};
-    if (!ParseIpPort(ep.ip, ep.port, parsed)) continue;
-    if (has_local_ip && parsed.family != explicit_local.family) continue;
-    targets.push_back(PeerTarget{ep.ip, ep.port, parsed});
+    if (append_target(ep.ip, ep.port)) {
+      base_targets.push_back(targets.back());
+    }
+  }
+
+  // Expand predicted peer ports when peer is behind a TCP LinearSymmetric NAT.
+  // Include both exact multiples (+k*step) and a dense jitter band around +step
+  // so real-world NAT port allocation jitter (±1..±3) still hits on first pass.
+  if (params.peer_port_step != 0 && std::abs(params.peer_port_step) <= 64 &&
+      !base_targets.empty() && targets.size() < kMaxExpandedTargets) {
+    const int32_t step = params.peer_port_step;
+    const int32_t dir = (step > 0) ? 1 : -1;
+    std::vector<int32_t> offsets = {
+        step,       // k = 1
+        step - dir, // jitter -1 toward base
+        step + dir, // jitter +1
+        step - 2 * dir,
+        step + 2 * dir,
+        step - 3 * dir,
+        step + 3 * dir,
+    };
+    const int32_t abs_step = std::abs(step);
+    if (abs_step <= 12) {
+      const int32_t dense_max =
+          std::max<int32_t>(8, std::min<int32_t>(abs_step + 3, 12));
+      for (int32_t d = 1; d <= dense_max; ++d) {
+        offsets.push_back(dir * d);
+      }
+    }
+    offsets.push_back(2 * step);
+    offsets.push_back(2 * step - dir);
+    offsets.push_back(2 * step + dir);
+    offsets.push_back(3 * step);
+    offsets.push_back(4 * step);
+    offsets.push_back(-step);
+    offsets.push_back(-2 * step);
+    for (int32_t off : offsets) {
+      if (targets.size() >= kMaxExpandedTargets) break;
+      for (const auto& base : base_targets) {
+        if (targets.size() >= kMaxExpandedTargets) break;
+        const int32_t clamped =
+            std::clamp<int32_t>(static_cast<int32_t>(base.port) + off, 1024,
+                                65535);
+        (void)append_target(base.ip, static_cast<uint16_t>(clamped));
+      }
+    }
   }
 
   if (targets.empty() && (!params.enable_listener || params.local_port == 0)) {
@@ -651,24 +745,44 @@ TcpPunchResult TcpPunchEngine::RunInternal(const RunParams& params) {
   const uint32_t retry_ms = std::max<uint32_t>(params.retry_interval_ms, 10);
   const uint32_t hs_timeout_ms =
       std::max<uint32_t>(params.handshake_timeout_ms, 100);
-  const uint32_t connect_timeout_ms = std::min<uint32_t>(timeout_ms, 2500);
+  const uint32_t connect_timeout_ms =
+      std::min<uint32_t>(timeout_ms, targets.size() > 4 ? 600u : 2500u);
+  const size_t max_concurrent_connects =
+      (targets.size() > 1)
+          ? std::min<size_t>(kMaxMultiTargetConcurrentConnects, targets.size())
+          : 1u;
 
-  const auto start_time = Clock::now();
+  const auto launch_start = Clock::now();
   const auto overall_deadline =
-      start_time + std::chrono::milliseconds(timeout_ms);
+      launch_start + std::chrono::milliseconds(timeout_ms);
 
-  // When both peers listen and dial simultaneously, give the offer side a
-  // tiny head start (40ms) so loopback/cone NATs avoid redundant races while
-  // still launching simultaneous-open SYNs well inside NAT SYN timeouts.
-  auto next_connect_at = start_time;
-  if (!params.offer && !listeners.empty()) {
-    next_connect_at +=
-        std::chrono::milliseconds(std::min<uint32_t>(retry_ms, 40));
+  // DCUtR RTT/2 synchronized launch delay (listeners are already bound above
+  // so early incoming peer SYNs are never missed).
+  if (params.start_delay_ms > 0) {
+    const auto delay_deadline = std::min(
+        overall_deadline,
+        launch_start + std::chrono::milliseconds(params.start_delay_ms));
+    while (!stopped_.load(std::memory_order_acquire)) {
+      const auto now = Clock::now();
+      if (now >= delay_deadline) break;
+      const auto rem_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(delay_deadline -
+                                                                now)
+              .count();
+      const auto slice_ms = std::min<int64_t>(5, std::max<int64_t>(1, rem_ms));
+      std::this_thread::sleep_for(std::chrono::milliseconds(slice_ms));
+    }
+    if (stopped_.load(std::memory_order_acquire)) {
+      cleanup_all();
+      result.error = "stopped";
+      return result;
+    }
+    if (Clock::now() >= overall_deadline) {
+      cleanup_all();
+      result.error = "tcp punch timed out";
+      return result;
+    }
   }
-
-  std::mt19937 jitter_rng(std::random_device{}());
-  const uint32_t max_jitter = std::min<uint32_t>(15, std::max<uint32_t>(1, retry_ms / 4));
-  std::uniform_int_distribution<uint32_t> jitter_dist(0, max_jitter);
 
   auto begin_handshake = [&](NativeSocket sock, bool via_accept,
                              const std::string& target_ip,
@@ -707,6 +821,98 @@ TcpPunchResult TcpPunchEngine::RunInternal(const RunParams& params) {
     handshaking.push_back(std::move(hc));
   };
 
+  auto bind_outbound_socket = [&](NativeSocket sock, int family) -> bool {
+    if (!has_local_ip && params.local_port == 0) return true;
+    ParsedSockAddr bind_sa{};
+    if (has_local_ip) {
+      bind_sa = explicit_local;
+    } else if (!MakeAnySockAddr(family, params.local_port, bind_sa)) {
+      return false;
+    }
+    return ::bind(sock, reinterpret_cast<const sockaddr*>(&bind_sa.storage),
+                  bind_sa.length) == 0;
+  };
+
+  // Low-TTL SYN pre-warm across the entire first concurrent batch: send initial
+  // SYN with IP_TTL=low_ttl_hops to open local NAT TCP pinholes without hitting
+  // the peer router (preventing Linux nf_conntrack poisoning & premature RST!),
+  // then IMMEDIATELY restore default TTL (64) and keep the SAME sockets in
+  // `connecting` so simultaneous-open SYN-ACKs use TTL=64 and TCP SYN
+  // retransmits reuse the exact same ISN matching local NAT nf_conntrack_tcp.
+  bool low_ttl_prewarmed = false;
+  size_t next_target_idx = 0;
+  if (params.enable_low_ttl_prewarm && params.low_ttl_hops > 0 &&
+      !targets.empty() && !IsLoopbackSockAddr(targets[0].addr.storage) &&
+      !stopped_.load(std::memory_order_acquire)) {
+    const size_t prewarm_count =
+        std::min<size_t>(targets.size(), max_concurrent_connects);
+    const uint32_t prewarm_hold_ms = std::min<uint32_t>(
+        timeout_ms, std::max<uint32_t>(connect_timeout_ms, 2600u));
+    for (size_t i = 0;
+         i < prewarm_count && !stopped_.load(std::memory_order_acquire); ++i) {
+      const auto& tgt = targets[i];
+      if (IsLoopbackSockAddr(tgt.addr.storage)) continue;
+      NativeSocket prewarm_sock =
+          ::socket(tgt.addr.family, SOCK_STREAM, IPPROTO_TCP);
+      if (prewarm_sock == kInvalidNativeSocket) continue;
+      ConfigureCommonSocketOptions(prewarm_sock, tgt.addr.family, true);
+      const bool ttl_ok = SetSocketTtl(
+          prewarm_sock, tgt.addr.family, static_cast<int>(params.low_ttl_hops));
+      const bool bind_ok =
+          ttl_ok && bind_outbound_socket(prewarm_sock, tgt.addr.family);
+      if (bind_ok) {
+        const int rc = ::connect(
+            prewarm_sock,
+            reinterpret_cast<const sockaddr*>(&tgt.addr.storage),
+            tgt.addr.length);
+        // Immediately restore normal TTL=64 so any simultaneous-open SYN-ACK or
+        // subsequent SYN retransmission traverses the full path.
+        (void)SetSocketTtl(prewarm_sock, tgt.addr.family, kDefaultSocketTtl);
+        if (rc == 0) {
+          low_ttl_prewarmed = true;
+          begin_handshake(prewarm_sock, false, tgt.ip, tgt.port, Clock::now());
+          prewarm_sock = kInvalidNativeSocket;
+        } else if (IsConnectInProgress(LastSocketError())) {
+          low_ttl_prewarmed = true;
+          ConnectingConn cc;
+          cc.fd = prewarm_sock;
+          cc.target_ip = tgt.ip;
+          cc.target_port = tgt.port;
+          cc.low_ttl_prewarm = true;
+          cc.deadline =
+              Clock::now() + std::chrono::milliseconds(prewarm_hold_ms);
+          connecting.push_back(std::move(cc));
+          prewarm_sock = kInvalidNativeSocket;
+        }
+      }
+      CloseNativeSocket(prewarm_sock);
+    }
+    if (low_ttl_prewarmed) {
+      next_target_idx = prewarm_count;
+    }
+    if (stopped_.load(std::memory_order_acquire)) {
+      cleanup_all();
+      result.low_ttl_prewarmed = low_ttl_prewarmed;
+      result.error = "stopped";
+      return result;
+    }
+  }
+
+  const auto start_time = Clock::now();
+  // When both peers listen and dial simultaneously without DCUtR delay, give
+  // the offer side a tiny head start (40ms) so loopback/cone NATs avoid
+  // redundant races while still launching simultaneous-open SYNs well inside
+  // NAT SYN timeouts.
+  auto next_connect_at = start_time;
+  if (!params.offer && !listeners.empty() && params.start_delay_ms == 0) {
+    next_connect_at +=
+        std::chrono::milliseconds(std::min<uint32_t>(retry_ms, 40));
+  }
+
+  std::mt19937 jitter_rng(std::random_device{}());
+  const uint32_t max_jitter = std::min<uint32_t>(15, std::max<uint32_t>(1, retry_ms / 4));
+  std::uniform_int_distribution<uint32_t> jitter_dist(0, max_jitter);
+
   auto has_active_target = [&](const PeerTarget& target) {
     for (const auto& c : connecting) {
       if (c.target_port == target.port && c.target_ip == target.ip) return true;
@@ -720,7 +926,6 @@ TcpPunchResult TcpPunchEngine::RunInternal(const RunParams& params) {
   };
 
   uint32_t connect_attempts = 0;
-  size_t next_target_idx = 0;
 
   while (!stopped_.load(std::memory_order_acquire)) {
     const auto now = Clock::now();
@@ -747,35 +952,30 @@ TcpPunchResult TcpPunchEngine::RunInternal(const RunParams& params) {
       }
     }
 
-    // Spawn periodic outbound non-blocking simultaneous-open connect().
+    // Spawn periodic outbound non-blocking simultaneous-open connect()
+    // attempts (up to 4 concurrent across distinct targets when multiple
+    // targets exist, all sharing SO_REUSEADDR/SO_REUSEPORT).
     if (!targets.empty() &&
         connect_attempts < params.max_connect_attempts &&
-        connecting.size() < kMaxConcurrentConnects && now >= next_connect_at) {
-      for (size_t tried = 0; tried < targets.size(); ++tried) {
+        connecting.size() < max_concurrent_connects && now >= next_connect_at) {
+      size_t spawned_this_tick = 0;
+      for (size_t tried = 0;
+           tried < targets.size() &&
+           connecting.size() < max_concurrent_connects &&
+           connect_attempts < params.max_connect_attempts &&
+           spawned_this_tick < max_concurrent_connects;
+           ++tried) {
         const auto& target = targets[next_target_idx % targets.size()];
         ++next_target_idx;
         if (has_active_target(target)) continue;
 
         ++connect_attempts;
+        ++spawned_this_tick;
         NativeSocket sock =
             ::socket(target.addr.family, SOCK_STREAM, IPPROTO_TCP);
         if (sock != kInvalidNativeSocket) {
           ConfigureCommonSocketOptions(sock, target.addr.family, true);
-          bool bind_ok = true;
-          if (has_local_ip || params.local_port != 0) {
-            ParsedSockAddr bind_sa{};
-            if (has_local_ip) {
-              bind_sa = explicit_local;
-            } else {
-              bind_ok =
-                  MakeAnySockAddr(target.addr.family, params.local_port, bind_sa);
-            }
-            if (bind_ok &&
-                ::bind(sock, reinterpret_cast<const sockaddr*>(&bind_sa.storage),
-                       bind_sa.length) != 0) {
-              bind_ok = false;
-            }
-          }
+          const bool bind_ok = bind_outbound_socket(sock, target.addr.family);
 
           if (!bind_ok) {
             CloseNativeSocket(sock);
@@ -801,10 +1001,11 @@ TcpPunchResult TcpPunchEngine::RunInternal(const RunParams& params) {
             }
           }
         }
-        break;
       }
-      next_connect_at =
-          now + std::chrono::milliseconds(retry_ms + jitter_dist(jitter_rng));
+      if (spawned_this_tick > 0) {
+        next_connect_at =
+            now + std::chrono::milliseconds(retry_ms + jitter_dist(jitter_rng));
+      }
     }
 
     // Build pollfd table.
@@ -899,6 +1100,21 @@ TcpPunchResult TcpPunchEngine::RunInternal(const RunParams& params) {
         cc.fd = kInvalidNativeSocket;
         begin_handshake(connected_fd, false, cc.target_ip, cc.target_port,
                         after_poll);
+      } else if (cc.low_ttl_prewarm && !(revents & POLLHUP) &&
+                 (so_err == 0 ||
+#ifdef _WIN32
+                  so_err == WSAEHOSTUNREACH || so_err == WSAENETUNREACH
+#else
+                  so_err == EHOSTUNREACH || so_err == ENETUNREACH
+#endif
+                  )) {
+        // Soft ICMP Time Exceeded from our own low-TTL pre-warm SYN (often
+        // returned ONLY for the exact matching peer port on short-hop NATs!).
+        // getsockopt(SO_ERROR) has already cleared the pending soft error;
+        // keep this socket alive in SYN_SENT (now with TTL=64) so it completes
+        // simultaneous open on the peer's SYN or its own 1s SYN retransmit.
+        cc.low_ttl_prewarm = false;
+        still_connecting.push_back(std::move(cc));
       } else {
         CloseNativeSocket(cc.fd);
       }
@@ -986,6 +1202,7 @@ TcpPunchResult TcpPunchEngine::RunInternal(const RunParams& params) {
         result.connected = true;
         result.fd = NativeToPublicFd(winner);
         result.via_accept = via_accept;
+        result.low_ttl_prewarmed = low_ttl_prewarmed;
         result.error.clear();
         return result;
       }
@@ -1003,6 +1220,7 @@ TcpPunchResult TcpPunchEngine::RunInternal(const RunParams& params) {
   }
 
   cleanup_all();
+  result.low_ttl_prewarmed = low_ttl_prewarmed;
   if (stopped_.load(std::memory_order_acquire) && result.error.empty()) {
     result.error = "stopped";
   }

@@ -129,19 +129,42 @@ void PunchRuntime::InitNegotiation() {
     LOG_DEBUG("ICE punch session={:016x} event=peer-hello v2={}", log_id_,
               IsV2Hello(hello));
     int64_t age = 0;
-    for (const auto& sample : hello["samples"])
+    peer_observed_ports_.clear();
+    for (const auto& sample : hello["samples"]) {
       age = std::max(age, sample["age_ms"].get<int64_t>());
+      if (sample.contains("port") && sample["port"].is_number_integer()) {
+        const int64_t sp = sample["port"].get<int64_t>();
+        if (sp >= 1024 && sp <= 65535) {
+          peer_observed_ports_.push_back(static_cast<uint16_t>(sp));
+        }
+      }
+    }
     const int64_t max_age = IsV2Hello(hello)
                                 ? local_config_.v2_mapping_sample_max_age_ms
                                 : local_config_.mapping_sample_max_age_ms;
     remote_snapshot_deadline_ = now + max_age - age;
     if (IsV2Hello(hello) && !hello["candidates"].empty()) {
+      for (const auto& cand : hello["candidates"]) {
+        if (cand.contains("port") && cand["port"].is_number_integer()) {
+          const int64_t cp = cand["port"].get<int64_t>();
+          if (cp >= 1024 && cp <= 65535) {
+            peer_observed_ports_.push_back(static_cast<uint16_t>(cp));
+          }
+        }
+      }
       const auto& primary = hello["candidates"][0];
       std::lock_guard<std::mutex> lock(diag_mutex_);
       diag_.remote_nat_type = primary.value("nat", "unknown");
       diag_.remote_nat_step = primary.value("step", 0);
       if (primary.contains("filter") && primary["filter"].is_string()) {
         diag_.remote_nat_filter = primary["filter"].get<std::string>();
+      }
+    }
+    if (!peer_observed_ports_.empty()) {
+      const auto band = InferPortAllocationBand(peer_observed_ports_);
+      if (band != PortAllocationBand::Unknown) {
+        std::lock_guard<std::mutex> lock(diag_mutex_);
+        diag_.port_band_hint = PortAllocationBandName(band);
       }
     }
     if (IsV2Hello(hello) && hello.contains("tcp") && hello["tcp"].is_object() &&
@@ -151,6 +174,9 @@ void PunchRuntime::InitNegotiation() {
       info.ip = tcp.value("ip", "");
       info.port = tcp.value("port", static_cast<uint16_t>(0));
       info.nat_type = ParseTcpNatType(tcp.value("nat", "unknown"));
+      if (tcp.contains("step") && tcp["step"].is_number_integer()) {
+        info.port_step = tcp["step"].get<int32_t>();
+      }
       if (tcp.contains("extra_ips") && tcp["extra_ips"].is_array()) {
         for (const auto& eip : tcp["extra_ips"]) {
           if (eip.is_string() && info.extra_ips.size() < 3) {
@@ -518,12 +544,10 @@ bool PunchRuntime::PrepareV2(const Json& p) {
                                             known_remote_ports_);
       if (ports_.empty()) {
         in_linear_phase_ = false;
-        ports_ = SamplePunchPorts(v2_target_port_count_, known_remote_ports_,
-                                  SecurePunchRandom);
+        ports_ = SampleV2Ports(v2_target_port_count_);
       }
     } else {
-      ports_ = SamplePunchPorts(v2_target_port_count_, known_remote_ports_,
-                                SecurePunchRandom);
+      ports_ = SampleV2Ports(v2_target_port_count_);
     }
     if (ports_.empty()) return reject("port-sampling");
   } else if (local_role_ == "pool") {
@@ -558,15 +582,33 @@ bool PunchRuntime::PrepareV2(const Json& p) {
       in_linear_phase_ = false;
       local_role_ = "dual-random";
       v2_desired_sockets_ = v2_target_port_count_;
-      ports_ = SamplePunchPorts(v2_target_port_count_, known_remote_ports_,
-                                SecurePunchRandom);
+      ports_ = SampleV2Ports(v2_target_port_count_);
     }
     if (ports_.empty()) return reject("port-sampling");
   } else if (local_role_ == "dual-random") {
     v2_desired_sockets_ = v2_pool_size_;
-    ports_ = SamplePunchPorts(v2_target_port_count_, known_remote_ports_,
-                              SecurePunchRandom);
+    const bool pba_band =
+        InferPortAllocationBand(peer_observed_ports_) ==
+        PortAllocationBand::CgnatPba;
+    const uint32_t sample_cnt =
+        pba_band ? std::min<uint32_t>(512u,
+                                      std::max<uint32_t>(v2_target_port_count_,
+                                                         420u))
+                 : v2_target_port_count_;
+    ports_ = SampleV2Ports(sample_cnt);
     if (ports_.empty()) return reject("port-sampling");
+    // Under dual-random (Sym <-> Sym), each (socket, dest_port) creates an
+    // independent symmetric NAT mapping. Keep sockets alive across an 18s
+    // window instead of tearing down live pinholes at 6s, and focus the first
+    // 10s of each epoch on the dense Tier-1 CGNAT PBA core at 320 pps.
+    v2_pool_rotate_ms_ = std::max<uint32_t>(v2_pool_rotate_ms_, 18000u);
+    if (pba_band) {
+      v2_pba_core_ports_ =
+          std::min<size_t>(ports_.size(), (ports_.size() * 60 + 50) / 100);
+      v2_probe_pps_ = std::min<uint32_t>(400u, std::max<uint32_t>(v2_probe_pps_, 320u));
+    } else {
+      v2_pba_core_ports_ = 0;
+    }
   }
 
   prepare_socket_count_ = v2_desired_sockets_;
@@ -704,7 +746,32 @@ void PunchRuntime::Start(const Id& round, int64_t now) {
     // EXCEPT when peer is confirmed FullCone (0ms immediate single-packet hit).
     const bool apply_stagger = (local_role_ == "pool" && v2_stagger_ms_ > 0 &&
                                 peer_nat_filter_ != NatFilterType::FullCone);
-    probe_start_at_ms_ = apply_stagger ? now + v2_stagger_ms_ : now;
+    // DCUtR-style RTT/2 synchronized simultaneous open: delay Offer's first
+    // probe by RTT/2 when not already staggered so Offer & Answer probes cross
+    // mid-air even on high-latency WAN links.
+    const uint32_t sync_delay =
+        negotiation_ ? negotiation_->local_sync_delay_ms() : 0u;
+    const uint32_t applied_sync_ms =
+        (!apply_stagger && sync_delay > 0) ? sync_delay : 0u;
+    probe_start_at_ms_ = apply_stagger
+                             ? (now + v2_stagger_ms_)
+                             : (now + static_cast<int64_t>(applied_sync_ms));
+    prewarm_remaining_ = 0;
+    prewarm_deadline_ms_ = 0;
+    if (local_config_.low_ttl_prewarm_enabled && SupportsLowTtl() &&
+        !fullcone_probe_active_ &&
+        (local_role_ == "anchor" || local_role_ == "pool" ||
+         local_role_ == "dual-linear" || local_role_ == "dual-random")) {
+      const size_t target = (local_role_ == "anchor")
+                                ? ports_.size()
+                                : std::max<size_t>(endpoints_.size(), size_t{1});
+      prewarm_remaining_ = std::min<size_t>(target, size_t{16});
+      prewarm_deadline_ms_ = probe_start_at_ms_ + 200;
+    }
+    {
+      std::lock_guard<std::mutex> lock(diag_mutex_);
+      diag_.rtt_sync_ms = applied_sync_ms;
+    }
     budget_ = std::make_unique<PunchProbeBudget>(
         v2_probe_pps_, std::max<uint32_t>(8u, agreed_.burst_packets),
         v2_probe_packet_budget_, now, /*max_rounds=*/16, kAckReserve);
@@ -780,14 +847,14 @@ bool PunchRuntime::StartRetry(int64_t now) {
 
 void PunchRuntime::TriggerLinearFallback(int64_t now) {
   in_linear_phase_ = false;
+  prewarm_remaining_ = 0;
   phase_started_ms_ = now;
   v2_cursor_ = 0;
   RefreshDiagnosticsStage("random-fallback");
   LOG_INFO("ICE punch v2 session={:016x} event=linear-to-random-fallback role={}",
            log_id_, local_role_);
   if (local_role_ == "anchor") {
-    auto random_ports = SamplePunchPorts(v2_target_port_count_,
-                                         known_remote_ports_, SecurePunchRandom);
+    auto random_ports = SampleV2Ports(v2_target_port_count_);
     if (!random_ports.empty()) ports_ = std::move(random_ports);
     last_port_reroll_ms_ = now;
   } else if (local_role_ == "pool") {
@@ -798,8 +865,7 @@ void PunchRuntime::TriggerLinearFallback(int64_t now) {
   } else if (local_role_ == "dual-linear") {
     local_role_ = "dual-random";
     v2_desired_sockets_ = v2_target_port_count_;
-    auto random_ports = SamplePunchPorts(v2_target_port_count_,
-                                         known_remote_ports_, SecurePunchRandom);
+    auto random_ports = SampleV2Ports(v2_target_port_count_);
     if (!random_ports.empty()) ports_ = std::move(random_ports);
     last_pool_rotate_ms_ = now;
     last_port_reroll_ms_ = now;
@@ -828,10 +894,8 @@ void PunchRuntime::RotateEphemeralPool(int64_t now) {
 
 void PunchRuntime::RerollRandomPorts(int64_t now) {
   last_port_reroll_ms_ = now;
-  const uint32_t count = (local_role_ == "dual-random") ? v2_target_port_count_
-                                                        : v2_target_port_count_;
-  auto random_ports =
-      SamplePunchPorts(count, known_remote_ports_, SecurePunchRandom);
+  const uint32_t count = v2_target_port_count_;
+  auto random_ports = SampleV2Ports(count);
   if (!random_ports.empty()) {
     ports_ = std::move(random_ports);
     v2_cursor_ = 0;
@@ -861,6 +925,7 @@ void PunchRuntime::OpenIncrementalV2Sockets(int64_t now) {
 
 void PunchRuntime::AdvanceV2Epoch(int64_t now, bool swap_cone_roles) {
   ++v2_epoch_index_;
+  prewarm_remaining_ = 0;
   epoch_started_ms_ = now;
   first_promoted_ms_ = 0;
   v2_cursor_ = 0;
@@ -945,6 +1010,7 @@ void PunchRuntime::Stop(const std::string& reason, bool notify,
     }
     diag_.firewall_blocked = fw_blocked;
     diag_.rewrite_replies_sent = rewrite_replies_sent_;
+    diag_.low_ttl_prewarm_packets = low_ttl_prewarm_packets_;
     if (reason == "direct_selected") {
       diag_.stage = "direct";
     } else if (fw_blocked) {
@@ -1090,6 +1156,14 @@ bool PunchRuntime::Tick(int64_t now) {
       }
       if (draining_ || now < probe_start_at_ms_ || endpoints_.empty()) break;
 
+      if (prewarm_remaining_ > 0 && now >= prewarm_deadline_ms_) {
+        prewarm_remaining_ = 0;
+        v2_cursor_ = 0;
+        v2_dual_round_offset_ = 0;
+      }
+      const bool in_prewarm =
+          prewarm_remaining_ > 0 && now < prewarm_deadline_ms_;
+
       Endpoint* chosen_ep = nullptr;
       NiceAddress to{};
       if (local_role_ == "direct") {
@@ -1133,10 +1207,16 @@ bool PunchRuntime::Tick(int64_t now) {
         // dual-linear or dual-random: pair each socket with a target port and
         // cycle across all peer multi-egress public IPs.
         if (ports_.empty()) break;
+        const size_t active_ports =
+            (local_role_ == "dual-random" && v2_pba_core_ports_ > 0 &&
+             v2_pba_core_ports_ < ports_.size() &&
+             now < epoch_started_ms_ + 10000)
+                ? v2_pba_core_ports_
+                : ports_.size();
         const size_t ep_idx = v2_cursor_ % endpoints_.size();
         const size_t ip_idx = (v2_cursor_ / endpoints_.size()) % ip_count;
         const size_t port_idx =
-            (ep_idx + v2_dual_round_offset_) % ports_.size();
+            (ep_idx + v2_dual_round_offset_) % active_ports;
         chosen_ep = &endpoints_[ep_idx];
         to = Address(peer_ip_at(ip_idx), ports_[port_idx]);
         ++v2_cursor_;
@@ -1156,9 +1236,17 @@ bool PunchRuntime::Tick(int64_t now) {
       auto bytes = Encode(
           {Kind::Probe, generation_, round_, sequence_, ProbePayload(probe)},
           offer_ ? keys_.offer_probe : keys_.answer_probe);
-      if (!Emit(chosen_ep->id, to, bytes, now, false)) break;
+      const int send_ttl =
+          in_prewarm ? static_cast<int>(local_config_.low_ttl_hops) : 0;
+      if (!EmitWithTtl(chosen_ep->id, to, bytes, now, false, send_ttl)) break;
       ++sequence_;
-      if (outstanding_.size() > 4096) outstanding_.clear();
+      if (in_prewarm) {
+        if (--prewarm_remaining_ == 0) {
+          v2_cursor_ = 0;
+          v2_dual_round_offset_ = 0;
+        }
+      }
+      if (outstanding_.size() > 8192) outstanding_.clear();
       outstanding_.emplace(Nonce(probe), Outstanding{chosen_ep->id, to});
     }
     return !stopped_;
@@ -1211,8 +1299,34 @@ bool PunchRuntime::Tick(int64_t now) {
   return !stopped_;
 }
 
+bool PunchRuntime::SupportsLowTtl() const {
+#if defined(NICE_PUNCH_V2_ABI) && NICE_PUNCH_V2_ABI >= 5
+  return nice_agent_punch_get_v2_abi() >= 5;
+#else
+  return false;
+#endif
+}
+
+std::vector<uint16_t> PunchRuntime::SampleV2Ports(size_t count) {
+  PortAllocationBand band = PortAllocationBand::Unknown;
+  auto sampled = SamplePunchPortsStratified(count, peer_observed_ports_,
+                                            known_remote_ports_,
+                                            SecurePunchRandom, &band);
+  if (band != PortAllocationBand::Unknown) {
+    std::lock_guard<std::mutex> lock(diag_mutex_);
+    diag_.port_band_hint = PortAllocationBandName(band);
+  }
+  return sampled;
+}
+
 bool PunchRuntime::Emit(uint64_t handle, const NiceAddress& to,
                         const Bytes& bytes, int64_t now, bool ack) {
+  return EmitWithTtl(handle, to, bytes, now, ack, 0);
+}
+
+bool PunchRuntime::EmitWithTtl(uint64_t handle, const NiceAddress& to,
+                               const Bytes& bytes, int64_t now, bool ack,
+                               int ttl) {
   if (stopped_ || !lease_ || !lease_->id() || !budget_ || bytes.empty() ||
       now >= deadlines_.finish ||
       (!ack && (draining_ || now >= deadlines_.probe)))
@@ -1220,14 +1334,34 @@ bool PunchRuntime::Emit(uint64_t handle, const NiceAddress& to,
   if (!budget_->Ready(now, ack)) return false;
   if (!PunchProcessBudget::Shared().Take(lease_->id(), ack, now)) return false;
   if (!budget_->Take(now, ack)) return false;
-  const int sent = nice_agent_punch_send(agent_, stream_, 1, epoch_, handle,
-                                         &to, bytes.data(), bytes.size());
+  int sent = -1;
+  bool used_low_ttl = false;
+#if defined(NICE_PUNCH_V2_ABI) && NICE_PUNCH_V2_ABI >= 5
+  if (ttl > 0 && nice_agent_punch_get_v2_abi() >= 5) {
+    used_low_ttl = true;
+    sent = nice_agent_punch_send_ttl(agent_, stream_, 1, epoch_, handle, &to,
+                                     bytes.data(), bytes.size(),
+                                     static_cast<gint>(ttl));
+  } else {
+    sent = nice_agent_punch_send(agent_, stream_, 1, epoch_, handle, &to,
+                                 bytes.data(), bytes.size());
+  }
+#else
+  (void)ttl;
+  sent = nice_agent_punch_send(agent_, stream_, 1, epoch_, handle, &to,
+                               bytes.data(), bytes.size());
+#endif
   if (sent != static_cast<int>(bytes.size())) {
     ++send_errors_;
   } else if (ack) {
     ++acks_tx_;
   } else {
     ++probes_tx_;
+    if (used_low_ttl) {
+      ++low_ttl_prewarm_packets_;
+      std::lock_guard<std::mutex> lock(diag_mutex_);
+      diag_.low_ttl_prewarm_packets = low_ttl_prewarm_packets_;
+    }
   }
   return true;
 }

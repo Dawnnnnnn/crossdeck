@@ -410,6 +410,10 @@ std::optional<Json> PunchHelloV2(
     Json tcp = {{"ip", tcp_info->ip},
                 {"port", tcp_info->port},
                 {"nat", TcpNatTypeName(tcp_info->nat_type)}};
+    if (tcp_info->port_step != 0 && tcp_info->port_step >= -64 &&
+        tcp_info->port_step <= 64) {
+      tcp["step"] = tcp_info->port_step;
+    }
     if (!tcp_info->extra_ips.empty()) {
       Json extras = Json::array();
       for (const auto& eip : tcp_info->extra_ips) {
@@ -517,6 +521,10 @@ std::optional<Json> PunchHelloV2(
     Json tcp = {{"ip", tcp_info->ip},
                 {"port", tcp_info->port},
                 {"nat", TcpNatTypeName(tcp_info->nat_type)}};
+    if (tcp_info->port_step != 0 && tcp_info->port_step >= -64 &&
+        tcp_info->port_step <= 64) {
+      tcp["step"] = tcp_info->port_step;
+    }
     if (!tcp_info->extra_ips.empty()) {
       Json extras = Json::array();
       for (const auto& eip : tcp_info->extra_ips) {
@@ -939,6 +947,188 @@ std::vector<uint16_t> SamplePunchPorts(size_t count,
   // while probing its discrete ports in ascending order.
   std::sort(ports.begin(), ports.end());
   return ports;
+}
+const char* PortAllocationBandName(PortAllocationBand band) {
+  switch (band) {
+    case PortAllocationBand::CgnatPba:
+      return "cgnat-pba";
+    case PortAllocationBand::LinuxEphemeral:
+      return "linux-ephemeral";
+    case PortAllocationBand::IanaEphemeral:
+      return "iana-ephemeral";
+    case PortAllocationBand::FullRange:
+      return "full-range";
+    case PortAllocationBand::Unknown:
+    default:
+      return "unknown";
+  }
+}
+PortAllocationBand InferPortAllocationBand(
+    const std::vector<uint16_t>& observed_ports, uint16_t* out_center,
+    uint16_t* out_span) {
+  std::set<uint16_t> unique_ports;
+  for (uint16_t p : observed_ports) {
+    if (p >= 1024) unique_ports.insert(p);
+  }
+  if (unique_ports.empty()) {
+    if (out_center) *out_center = 0;
+    if (out_span) *out_span = 0;
+    return PortAllocationBand::Unknown;
+  }
+  const uint16_t min_p = *unique_ports.begin();
+  const uint16_t max_p = *unique_ports.rbegin();
+  const uint16_t span = static_cast<uint16_t>(max_p - min_p);
+  uint64_t sum = 0;
+  for (uint16_t p : unique_ports) sum += p;
+  const uint16_t avg = static_cast<uint16_t>(sum / unique_ports.size());
+  if (unique_ports.size() >= 2 && span <= 4096) {
+    if (out_center) {
+      *out_center =
+          static_cast<uint16_t>((uint32_t(min_p) + uint32_t(max_p)) / 2u);
+    }
+    if (out_span) *out_span = span;
+    return PortAllocationBand::CgnatPba;
+  }
+  if (out_center) *out_center = avg;
+  if (out_span) *out_span = span;
+  if (min_p >= 49152) {
+    return PortAllocationBand::IanaEphemeral;
+  }
+  if (min_p >= 32768 && max_p <= 60999) {
+    return PortAllocationBand::LinuxEphemeral;
+  }
+  return PortAllocationBand::FullRange;
+}
+namespace {
+bool SampleFromPortRange(uint16_t lo, uint16_t hi, size_t want,
+                         std::set<uint16_t>& used, const PunchRandom& random,
+                         std::vector<uint16_t>& out) {
+  if (!want || lo > hi) return true;
+  const uint16_t clamped_lo = std::max<uint16_t>(1024, lo);
+  if (clamped_lo > hi) return true;
+  std::vector<uint16_t> pool;
+  pool.reserve(static_cast<size_t>(hi - clamped_lo) + 1u);
+  for (uint32_t p = clamped_lo; p <= hi; ++p) {
+    const auto port = static_cast<uint16_t>(p);
+    if (!used.count(port)) pool.push_back(port);
+  }
+  const size_t take = std::min(want, pool.size());
+  for (size_t i = 0; i < take; ++i) {
+    const uint64_t bound = pool.size() - i;
+    const uint64_t range = uint64_t{1} << 32;
+    const uint64_t limit = range - range % bound;
+    uint32_t value = 0;
+    bool accepted = false;
+    for (unsigned attempt = 0; attempt < 32; ++attempt) {
+      if (!random(value)) return false;
+      if (value < limit) {
+        accepted = true;
+        break;
+      }
+    }
+    if (!accepted) return false;
+    std::swap(pool[i], pool[i + value % bound]);
+    out.push_back(pool[i]);
+    used.insert(pool[i]);
+  }
+  return true;
+}
+}  // namespace
+std::vector<uint16_t> SamplePunchPortsStratified(
+    size_t count, const std::vector<uint16_t>& observed_ports,
+    const std::set<uint16_t>& exclude, const PunchRandom& random,
+    PortAllocationBand* out_band) {
+  if (!count || count > 1024 || !random) {
+    if (out_band) *out_band = PortAllocationBand::Unknown;
+    return {};
+  }
+  if (observed_ports.empty()) {
+    if (out_band) *out_band = PortAllocationBand::FullRange;
+    return SamplePunchPorts(count, exclude, random);
+  }
+  uint16_t center = 0;
+  uint16_t span = 0;
+  const PortAllocationBand band =
+      InferPortAllocationBand(observed_ports, &center, &span);
+  if (band == PortAllocationBand::Unknown) {
+    if (out_band) *out_band = PortAllocationBand::FullRange;
+    return SamplePunchPorts(count, exclude, random);
+  }
+  if (out_band) *out_band = band;
+
+  auto clamp_port = [](int32_t p) -> uint16_t {
+    return static_cast<uint16_t>(
+        std::max<int32_t>(1024, std::min<int32_t>(65535, p)));
+  };
+
+  std::set<uint16_t> used = exclude;
+  std::vector<uint16_t> out;
+  out.reserve(count);
+
+  // Tier 1 (CGNAT PBA / Local Cluster): placed first so probes hit high-density
+  // ISP PBA windows before expanding to wider ephemeral/full bands.
+  if (band == PortAllocationBand::CgnatPba) {
+    const size_t tier1_budget = std::min(count, (count * 60 + 50) / 100);
+    const size_t tight_budget = (tier1_budget + 1) / 2;
+    const size_t before_t1 = out.size();
+    if (!SampleFromPortRange(clamp_port(int32_t(center) - 256),
+                             clamp_port(int32_t(center) + 256), tight_budget,
+                             used, random, out))
+      return {};
+    const int32_t pba_radius = std::max<int32_t>(512, span);
+    const size_t rem_pba =
+        (out.size() - before_t1 < tier1_budget)
+            ? (tier1_budget - (out.size() - before_t1))
+            : 0;
+    if (!SampleFromPortRange(clamp_port(int32_t(center) - pba_radius),
+                             clamp_port(int32_t(center) + pba_radius), rem_pba,
+                             used, random, out))
+      return {};
+    const int32_t wide_radius = std::max<int32_t>(1024, span);
+    const size_t rem_wide =
+        (out.size() - before_t1 < tier1_budget)
+            ? (tier1_budget - (out.size() - before_t1))
+            : 0;
+    if (!SampleFromPortRange(clamp_port(int32_t(center) - wide_radius),
+                             clamp_port(int32_t(center) + wide_radius),
+                             rem_wide, used, random, out))
+      return {};
+  } else {
+    const size_t tier1_budget = std::min(count, (count * 30 + 50) / 100);
+    if (!SampleFromPortRange(clamp_port(int32_t(center) - 1024),
+                             clamp_port(int32_t(center) + 1024), tier1_budget,
+                             used, random, out))
+      return {};
+  }
+
+  // Tier 2 (OS/NAT Ephemeral Band)
+  if (out.size() < count) {
+    const size_t remaining = count - out.size();
+    if (band == PortAllocationBand::LinuxEphemeral ||
+        (band == PortAllocationBand::CgnatPba && center >= 32768 &&
+         center <= 60999)) {
+      const size_t pct = (band == PortAllocationBand::LinuxEphemeral) ? 50 : 25;
+      const size_t tier2_budget = std::min(remaining, (count * pct) / 100);
+      if (!SampleFromPortRange(32768, 60999, tier2_budget, used, random, out))
+        return {};
+    } else if (band == PortAllocationBand::IanaEphemeral ||
+               (band == PortAllocationBand::CgnatPba && center >= 49152)) {
+      const size_t pct = (band == PortAllocationBand::IanaEphemeral) ? 50 : 25;
+      const size_t tier2_budget = std::min(remaining, (count * pct) / 100);
+      if (!SampleFromPortRange(49152, 65535, tier2_budget, used, random, out))
+        return {};
+    }
+  }
+
+  // Tier 3 (Full Range Fallback)
+  if (out.size() < count) {
+    const size_t remaining = count - out.size();
+    if (!SampleFromPortRange(1024, 65535, remaining, used, random, out))
+      return {};
+  }
+
+  if (out.size() != count) return {};
+  return out;
 }
 PunchDeadlines MakePunchDeadlines(int64_t now, int64_t original,
                                   uint32_t duration, uint32_t reserve) {

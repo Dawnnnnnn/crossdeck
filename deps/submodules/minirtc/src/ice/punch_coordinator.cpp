@@ -68,6 +68,7 @@ bool PunchNegotiation::Begin(const Json& hello, int64_t now, int64_t deadline) {
                ? hello["v2_budget"]["ctrl"].get<uint32_t>()
                : hello["budget"]["control_packet_budget"].get<uint32_t>();
   hello_ = Make(Kind::Hello, hello);
+  hello_sent_ms_ = now;
   Pending(Kind::Hello, hello_, now);
   return state_ != State::Stopped;
 }
@@ -138,6 +139,7 @@ void PunchNegotiation::FinishPreparation(int64_t now) {
   digest_ = Digest(ControlPayload(Kind::Prepare, plan_));
   if (offer_) {
     prepare_ = Make(Kind::Prepare, plan_);
+    prepare_sent_ms_ = now;
     SetState(State::Preparing);
     Emit(hello_);
     Pending(Kind::Prepare, prepare_, now);
@@ -147,6 +149,7 @@ void PunchNegotiation::FinishPreparation(int64_t now) {
       ready_payload["budget"] = plan_["budget"];
     }
     ready_ = Make(Kind::Ready, ready_payload);
+    ready_sent_ms_ = now;
     SetState(State::Ready);
     Pending(Kind::Ready, ready_, now);
   }
@@ -187,6 +190,12 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
     }
     remote_hello_ = value;
     remote_hello_payload_ = packet->payload;
+    if (offer_ && control_rtt_ms_.load(std::memory_order_relaxed) == 0 &&
+        hello_sent_ms_ >= 0 && now >= hello_sent_ms_) {
+      const uint32_t rtt = static_cast<uint32_t>(
+          std::min<int64_t>(2000, now - hello_sent_ms_));
+      control_rtt_ms_.store(rtt, std::memory_order_release);
+    }
     if (hooks_.remote_hello) hooks_.remote_hello(value, now);
     if (!offer_) {
       // Both endpoints send HELLO on entry. Avoid reflecting a simultaneous
@@ -265,7 +274,17 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
       return;
     }
     if (state_ == State::Preparing) {
-      start_ = Make(Kind::Start, {{"digest", digest_}});
+      if (prepare_sent_ms_ >= 0 && now >= prepare_sent_ms_) {
+        const uint32_t rtt = static_cast<uint32_t>(
+            std::min<int64_t>(2000, now - prepare_sent_ms_));
+        control_rtt_ms_.store(rtt, std::memory_order_release);
+      }
+      const uint32_t rtt = control_rtt_ms_.load(std::memory_order_relaxed);
+      Json start_payload = {{"digest", digest_}};
+      if (rtt >= 4) {
+        start_payload["sync_ms"] = std::min<uint32_t>(rtt / 2u, 500u);
+      }
+      start_ = Make(Kind::Start, start_payload);
       Start(now);
       Pending(Kind::Start, start_, now);
     } else if (state_ == State::Probing && !start_.empty())
@@ -275,6 +294,16 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
   if (kind == Kind::Start && !offer_) {
     if (value["digest"] != digest_) return;
     if (state_ == State::Ready) {
+      if (ready_sent_ms_ >= 0 && now >= ready_sent_ms_) {
+        const uint32_t rtt = static_cast<uint32_t>(
+            std::min<int64_t>(2000, now - ready_sent_ms_));
+        control_rtt_ms_.store(rtt, std::memory_order_release);
+      } else if (value.contains("sync_ms") &&
+                 value["sync_ms"].is_number_integer()) {
+        const uint32_t rtt = std::min<uint32_t>(
+            value["sync_ms"].get<uint32_t>() * 2u, 2000u);
+        control_rtt_ms_.store(rtt, std::memory_order_release);
+      }
       pending_.clear();
       started_ = Make(Kind::Started, {{"digest", digest_}});
       Start(now);

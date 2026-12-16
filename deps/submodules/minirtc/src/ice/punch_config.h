@@ -36,7 +36,7 @@ struct PunchConfig {
   uint32_t v2_cone_cone_sockets = 300;       // Cone<->Cone fallback socket side
   uint32_t v2_cone_cone_ports = 250;         // Cone<->Cone fallback port side
   uint32_t v2_linear_linear_sockets = 30;    // Linear<->Linear predicted socket count
-  uint32_t v2_sym_sym_ports = 100;           // Linear<->Random / Random<->Random port/socket count
+  uint32_t v2_sym_sym_ports = 180;           // Linear<->Random / Random<->Random port/socket count
   uint32_t v2_target_port_count = 500;       // Cone->Random random port sample size
   uint32_t v2_linear_port_count = 50;        // Cone->Linear predicted port count
   uint32_t v2_probe_pps = 100;               // 10ms pacing (100 pkt/s, up to 400)
@@ -56,6 +56,8 @@ struct PunchConfig {
   bool allow_standalone = true;              // Enable punching without TURN relay
   bool allow_ipv6 = true;                    // Enable global IPv6 UDP hole punching
   bool firewall_probe_enabled = true;        // T+10s dual TCP:53 circuit breaker
+  bool low_ttl_prewarm_enabled = true;       // Low-TTL anti-poisoning NAT pre-warm
+  uint32_t low_ttl_hops = 3;                 // Low-TTL hop count (1..16)
 
   bool enabled() const { return mode != PunchMode::Off; }
   bool v2_enabled() const { return mode == PunchMode::EnhancedV2; }

@@ -140,11 +140,12 @@ bool FilterName(const Json& j) {
 }
 bool V2TcpInfo(const Json& t) {
   static const std::set<std::string> kTcpNats{
-      "none", "cone", "symmetric", "blocked", "unknown"};
-  return FieldsWithOptional(t, {"ip", "port", "nat"}, {"extra_ips"}) &&
+      "none", "cone", "linear-symmetric", "symmetric", "blocked", "unknown"};
+  return FieldsWithOptional(t, {"ip", "port", "nat"}, {"extra_ips", "step"}) &&
          AnyIp(t["ip"]) && Number(t["port"], 1, 65535) &&
          t["nat"].is_string() && kTcpNats.count(t["nat"].get<std::string>()) &&
-         (!t.contains("extra_ips") || ExtraIpList(t["extra_ips"]));
+         (!t.contains("extra_ips") || ExtraIpList(t["extra_ips"])) &&
+         (!t.contains("step") || SignedRange(t["step"], -64, 64));
 }
 bool V2CandidateGroup(const Json& g) {
   return FieldsWithOptional(g,
@@ -308,6 +309,9 @@ bool Schema(Kind kind, const Json& j) {
              HexDigest(j["digest"]) &&
              (!j.contains("budget") || Budget(j["budget"]));
     case Kind::Start:
+      return FieldsWithOptional(j, {"digest"}, {"sync_ms"}) &&
+             HexDigest(j["digest"]) &&
+             (!j.contains("sync_ms") || Number(j["sync_ms"], 0, 1000));
     case Kind::Started:
       return Fields(j, {"digest"}) && HexDigest(j["digest"]);
     case Kind::Cancel:

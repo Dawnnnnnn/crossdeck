@@ -40,6 +40,14 @@ struct TcpPunchConfig {
   uint32_t max_connect_attempts = 64;
   bool enable_listener = true;  // Also bind/listen on same local_ip:local_port to accept peer connect()
   uint32_t handshake_timeout_ms = 1500;
+  uint32_t start_delay_ms = 0;          // DCUtR RTT/2 synchronized launch delay
+  // Opt-in only: on stateful Linux nf_conntrack_tcp NATs, a low-TTL SYN that
+  // triggers ICMP Time Exceeded followed by a new socket with a different ISN
+  // causes nf_conntrack to mark subsequent ACK/PSH packets INVALID (bypassing
+  // SNAT). Keep disabled by default for TCP; UDP low-TTL pre-warm stays on.
+  bool enable_low_ttl_prewarm = false;
+  uint8_t low_ttl_hops = 3;
+  int32_t peer_port_step = 0;          // Non-zero when peer is TCP LinearSymmetric: expand predicted target ports
 };
 
 struct TcpPunchResult {
@@ -50,6 +58,7 @@ struct TcpPunchResult {
   std::string remote_ip;
   uint16_t remote_port = 0;
   bool via_accept = false;
+  bool low_ttl_prewarmed = false;
   std::string error;
 };
 

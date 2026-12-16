@@ -7,6 +7,8 @@
 #ifndef _PUNCH_COORDINATOR_H_
 #define _PUNCH_COORDINATOR_H_
 
+#include <algorithm>
+#include <atomic>
 #include <functional>
 
 #include "punch_protocol.h"
@@ -53,6 +55,13 @@ class PunchNegotiation {
   void Tick(int64_t now_ms);
   void Stop(const std::string& reason, bool notify = true);
   const punch::Id& round() const { return round_; }
+  uint32_t control_rtt_ms() const {
+    return control_rtt_ms_.load(std::memory_order_acquire);
+  }
+  uint32_t local_sync_delay_ms() const {
+    const uint32_t rtt = control_rtt_ms();
+    return offer_ ? std::min<uint32_t>(rtt / 2u, 500u) : 0u;
+  }
  private:
   void SetState(State next);
   bool Emit(const punch::Bytes& bytes);
@@ -75,6 +84,10 @@ class PunchNegotiation {
   uint32_t next_sequence_ = 1, attempts_ = 0, limit_ = 48, retries_ = 0;
   int64_t deadline_ = 0, retry_at_ = 0;
   int64_t stable_prepare_after_ms_ = 0;
+  int64_t hello_sent_ms_ = -1;
+  int64_t prepare_sent_ms_ = -1;
+  int64_t ready_sent_ms_ = -1;
+  std::atomic<uint32_t> control_rtt_ms_{0};
 };
 }  // namespace minirtc
 
