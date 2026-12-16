@@ -199,9 +199,8 @@ bool Schema(Kind kind, const Json& j) {
               !Number(s["sequence"], 0, UINT32_MAX))
             return false;
         const auto& candidates = j["candidates"];
-        if (!candidates.is_array() || candidates.empty() ||
-            candidates.size() > 4)
-          return false;
+        if (!candidates.is_array() || candidates.size() > 4) return false;
+        if (candidates.empty() && !j.contains("tcp")) return false;
         for (const auto& c : candidates)
           if (!V2CandidateGroup(c)) return false;
         return true;

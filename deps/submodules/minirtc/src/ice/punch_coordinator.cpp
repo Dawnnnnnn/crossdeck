@@ -191,6 +191,14 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
     if (!offer_) {
       // Both endpoints send HELLO on entry. Avoid reflecting a simultaneous
       // first packet over TURN. A late peer may have missed all our sends.
+      const bool both_tcp_only_fallback =
+          local_hello_.contains("tcp") && remote_hello_.contains("tcp") &&
+          !hooks_.plan(local_hello_, remote_hello_).has_value();
+      if (both_tcp_only_fallback) {
+        Emit(hello_);
+        Stop("tcp-fallback", false);
+        return;
+      }
       if (pending_.empty() || retries_ || now >= retry_at_) Emit(hello_);
       return;
     }
@@ -201,7 +209,14 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
       (*proposal)["answer_hello"] = Digest(remote_hello_payload_);
     }
     if (!proposal || ControlPayload(Kind::Prepare, *proposal).empty()) {
-      Stop("ineligible", false);
+      const bool tcp_fallback =
+          local_hello_.contains("tcp") && remote_hello_.contains("tcp");
+      if (tcp_fallback) {
+        Emit(hello_);
+        Stop("tcp-fallback", false);
+      } else {
+        Stop("ineligible", false);
+      }
       return;
     }
     plan_ = *proposal;

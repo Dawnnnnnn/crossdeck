@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <optional>
+#include <set>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -19,6 +20,7 @@
 #include "nice/interfaces.h"
 #include "nice/punch.h"
 #include "punch_budget.h"
+#include "punch_firewall.h"
 
 // Keep g_networking_init's Windows resolver macros out of public headers.
 #include <gio/gnetworking.h>
@@ -1586,6 +1588,19 @@ int IceAgent::GatherCandidates(bool before_answer) {
   awaiting_answer_ = before_answer;
   ConfigureSocketBuffers();
   if (!before_answer) ScheduleBackupTurn();
+  if (!aux_probe_started_.load(std::memory_order_acquire)) {
+    std::string probe_local_ip;
+    GList* ips = nice_interfaces_get_local_ips(FALSE);
+    for (GList* it = ips; it; it = it->next) {
+      const char* s = static_cast<const char*>(it->data);
+      if (s && DetectIpFamily(s) == 4) {
+        probe_local_ip = s;
+        break;
+      }
+    }
+    g_list_free_full(ips, g_free);
+    StartAuxNatProbes(probe_local_ip, 0, NatType::Unknown);
+  }
   return 0;
 }
 
@@ -2893,18 +2908,45 @@ void IceAgent::StartAuxNatProbes(const std::string& local_ip,
       return;
     }
     // 0. Tailscale Gap 6: staggered concurrent early-stop STUN probe +
-    // Captive Portal detection when UDP is completely blocked.
+    // Captive Portal & firewall detection when UDP is completely blocked.
     bool udp_ok = true;
+    bool conc_varies = false;
+    uint16_t conc_ref_port = reference_port;
     if (!udp_servers.empty()) {
       const auto conc = ProbeStunConcurrent(udp_servers, local_ip, 1500, 3,
                                             &aux_probe_cancelled_);
       udp_ok = conc.udp_reachable;
+      conc_varies = conc.mapping_varies_by_dest;
       if (!aux_probe_cancelled_.load(std::memory_order_acquire) &&
           !destroyed_) {
         if (conc.udp_reachable) {
           if (conc.best_mapped.valid()) {
             fresh_mapped_port_.store(conc.best_mapped.port,
                                      std::memory_order_release);
+            if (!conc_ref_port) conc_ref_port = conc.best_mapped.port;
+          }
+          std::set<std::string> distinct_public_ips;
+          if (conc.best_mapped.valid() &&
+              IsPublicIpv4ForPrediction(conc.best_mapped.ip)) {
+            distinct_public_ips.insert(conc.best_mapped.ip);
+          }
+          for (const auto& obs : conc.observations) {
+            if (obs.mapped.valid() && IsPublicIpv4ForPrediction(obs.mapped.ip)) {
+              distinct_public_ips.insert(obs.mapped.ip);
+            }
+          }
+          for (const auto& eip : conc.extra_ips) {
+            if (IsPublicIpv4ForPrediction(eip)) {
+              distinct_public_ips.insert(eip);
+            }
+          }
+          if (!distinct_public_ips.empty()) {
+            std::lock_guard<std::mutex> lock(p2p_diag_mutex_);
+            const uint32_t cnt =
+                static_cast<uint32_t>(distinct_public_ips.size());
+            if (cnt > cached_p2p_diag_.multi_egress_ip_count) {
+              cached_p2p_diag_.multi_egress_ip_count = cnt;
+            }
           }
           std::vector<TrackedEndpoint> observed;
           for (const auto& sm : conc.stable_mapped) {
@@ -2914,7 +2956,7 @@ void IceAgent::StartAuxNatProbes(const std::string& local_ip,
               observed, g_get_monotonic_time() / 1000);
           std::lock_guard<std::mutex> lock(nat_mutex_);
           for (auto& [_, snap] : punch_snapshots_) {
-            if (snap.local_ip != local_ip) continue;
+            if (!local_ip.empty() && snap.local_ip != local_ip) continue;
             for (const auto& eip : conc.extra_ips) {
               if (std::find(snap.extra_ips.begin(), snap.extra_ips.end(),
                             eip) == snap.extra_ips.end() &&
@@ -2936,27 +2978,98 @@ void IceAgent::StartAuxNatProbes(const std::string& local_ip,
               "varies={} elapsed_ms={} extra_ips={}",
               conc.observations.size(), conc.mapping_varies_by_dest,
               conc.elapsed_ms, conc.extra_ips.size());
-        } else {
-          // UDP completely blocked: check for Captive Portal (hotel/airport WiFi).
-          const auto cp = ProbeCaptivePortal({}, 1500, &aux_probe_cancelled_);
-          if (!aux_probe_cancelled_.load(std::memory_order_acquire) &&
-              !destroyed_ && cp.state == CaptivePortalState::Detected) {
-            {
-              std::lock_guard<std::mutex> lock(p2p_diag_mutex_);
-              cached_p2p_diag_.captive_portal_detected = true;
-            }
-            LOG_WARN(
-                "ICE Captive Portal detected (HTTP {} redirect='{}'): UDP P2P "
-                "likely intercepted by portal authentication",
-                cp.http_status, cp.redirect_location);
-          }
         }
       }
     }
     if (aux_probe_cancelled_.load(std::memory_order_acquire) || destroyed_) {
       return;
     }
-    // 1. Gap 5: RFC 5780 CHANGE-REQUEST filtering detection.
+    // 1. Gap 1: TCP STUN probe (SO_REUSEADDR/SO_REUSEPORT) — run BEFORE
+    // slower captive-portal / DNS checks so TCP simultaneous open is ready
+    // immediately whenever UDP is blocked.
+    if (!tcp_servers.empty()) {
+      const auto tcp_res = ProbeTcpStun(tcp_servers, local_ip, 0, 1000,
+                                        &aux_probe_cancelled_);
+      if (!aux_probe_cancelled_.load(std::memory_order_acquire) &&
+          !destroyed_) {
+        {
+          std::lock_guard<std::mutex> lock(tcp_punch_mutex_);
+          local_tcp_stun_ = tcp_res;
+        }
+        {
+          std::lock_guard<std::mutex> lock(p2p_diag_mutex_);
+          cached_p2p_diag_.tcp_nat_type = TcpNatTypeName(tcp_res.nat_type);
+        }
+        LOG_INFO(
+            "ICE TCP STUN probe: nat={} local={}:{} mapped={}:{} extra_ips={}",
+            TcpNatTypeName(tcp_res.nat_type), tcp_res.local_ip,
+            tcp_res.local_port, tcp_res.mapped_ip, tcp_res.mapped_port,
+            tcp_res.extra_ips.size());
+        if (tcp_res.mapped_port != 0 &&
+            tcp_res.nat_type != TcpNatType::Blocked) {
+          DispatchIceCallback([this] { MaybeStartPunch(); });
+        }
+      }
+    }
+    if (aux_probe_cancelled_.load(std::memory_order_acquire) || destroyed_) {
+      return;
+    }
+    // 1b. When UDP is completely unreachable, probe for Captive Portal
+    // (hotel/airport WiFi) and strict egress firewall (TCP:53 circuit breaker).
+    if (!udp_ok) {
+      const auto cp = ProbeCaptivePortal({}, 1500, &aux_probe_cancelled_);
+      if (!aux_probe_cancelled_.load(std::memory_order_acquire) &&
+          !destroyed_ && cp.state == CaptivePortalState::Detected) {
+        {
+          std::lock_guard<std::mutex> lock(p2p_diag_mutex_);
+          cached_p2p_diag_.captive_portal_detected = true;
+        }
+        LOG_WARN(
+            "ICE Captive Portal detected (HTTP {} redirect='{}'): UDP P2P "
+            "likely intercepted by portal authentication",
+            cp.http_status, cp.redirect_location);
+      }
+      const auto fw_cfg = FirewallProbeConfig::FromEnvironment();
+      if (punch_config_.firewall_probe_enabled && fw_cfg.enabled &&
+          !fw_cfg.targets.empty() &&
+          !aux_probe_cancelled_.load(std::memory_order_acquire) &&
+          !destroyed_) {
+        size_t reachable = 0;
+        size_t timed_out = 0;
+        const uint32_t probe_to = std::min<uint32_t>(fw_cfg.timeout_ms, 1500u);
+        for (const auto& target : fw_cfg.targets) {
+          if (aux_probe_cancelled_.load(std::memory_order_acquire) ||
+              destroyed_)
+            break;
+          bool refused = false;
+          if (PunchFirewallProbe::ProbeSingleTarget(local_ip, target, probe_to,
+                                                    nullptr, &refused)) {
+            ++reachable;
+          } else if (!refused) {
+            ++timed_out;
+          }
+        }
+        if (!aux_probe_cancelled_.load(std::memory_order_acquire) &&
+            !destroyed_ && reachable == 0 &&
+            timed_out == fw_cfg.targets.size()) {
+          {
+            std::lock_guard<std::mutex> lock(p2p_diag_mutex_);
+            cached_p2p_diag_.punch_firewall_blocked = true;
+            if (cached_p2p_diag_.punch_stage.empty()) {
+              cached_p2p_diag_.punch_stage = "firewall-blocked";
+            }
+          }
+          LOG_WARN(
+              "ICE firewall probe (UDP-blocked path): all {} TCP:53 targets "
+              "timed out",
+              fw_cfg.targets.size());
+        }
+      }
+    }
+    if (aux_probe_cancelled_.load(std::memory_order_acquire) || destroyed_) {
+      return;
+    }
+    // 2. Gap 5: RFC 5780 CHANGE-REQUEST filtering detection.
     if (udp_ok && !udp_servers.empty()) {
       const auto filter_res =
           ProbeNatFilter(udp_servers, local_ip, 500, &aux_probe_cancelled_);
@@ -2970,7 +3083,7 @@ void IceAgent::StartAuxNatProbes(const std::string& local_ip,
           {
             std::lock_guard<std::mutex> lock(nat_mutex_);
             for (auto& [_, snap] : punch_snapshots_) {
-              if (snap.local_ip == local_ip) {
+              if (local_ip.empty() || snap.local_ip == local_ip) {
                 snap.nat_filter = filter_res.filter;
               }
             }
@@ -2988,28 +3101,28 @@ void IceAgent::StartAuxNatProbes(const std::string& local_ip,
     if (aux_probe_cancelled_.load(std::memory_order_acquire) || destroyed_) {
       return;
     }
-    // 2. Gap 3: Cross-socket port increment/decrement confirmation when behind
+    // 3. Gap 3: Cross-socket port increment/decrement confirmation when behind
     // symmetric NAT, plus extra multi-egress public IP collection.
     if (udp_ok && !udp_servers.empty() &&
         (observed_nat == NatType::RandomSymmetric ||
-         observed_nat == NatType::LinearSymmetric)) {
+         observed_nat == NatType::LinearSymmetric || conc_varies)) {
       const auto step_res = ProbeCrossSocketStep(
-          udp_servers, reference_port, local_ip, 450, &aux_probe_cancelled_);
+          udp_servers, conc_ref_port, local_ip, 450, &aux_probe_cancelled_);
       if (!aux_probe_cancelled_.load(std::memory_order_acquire) &&
           !destroyed_ && step_res.confirmed) {
-          if (step_res.confirmed && !step_res.samples.empty() &&
-              step_res.samples.back().valid()) {
-            fresh_mapped_port_.store(step_res.samples.back().port,
-                                     std::memory_order_release);
-          } else if (const auto fresh = RefreshFreshMappedEndpoint(
-                         udp_servers, local_ip, 400, &aux_probe_cancelled_);
-                     fresh && fresh->valid()) {
-            fresh_mapped_port_.store(fresh->port, std::memory_order_release);
-          }
+        if (step_res.confirmed && !step_res.samples.empty() &&
+            step_res.samples.back().valid()) {
+          fresh_mapped_port_.store(step_res.samples.back().port,
+                                   std::memory_order_release);
+        } else if (const auto fresh = RefreshFreshMappedEndpoint(
+                       udp_servers, local_ip, 400, &aux_probe_cancelled_);
+                   fresh && fresh->valid()) {
+          fresh_mapped_port_.store(fresh->port, std::memory_order_release);
+        }
         {
           std::lock_guard<std::mutex> lock(nat_mutex_);
           for (auto& [_, snap] : punch_snapshots_) {
-            if (snap.local_ip != local_ip) continue;
+            if (!local_ip.empty() && snap.local_ip != local_ip) continue;
             if (step_res.linear && step_res.port_step != 0) {
               snap.cross_socket_linear_confirmed = true;
               snap.cross_socket_step = step_res.port_step;
@@ -3035,31 +3148,6 @@ void IceAgent::StartAuxNatProbes(const std::string& local_ip,
             "jitter={} samples={}",
             step_res.confirmed, step_res.linear, step_res.port_step,
             step_res.port_jitter, step_res.samples.size());
-      }
-    }
-    if (aux_probe_cancelled_.load(std::memory_order_acquire) || destroyed_) {
-      return;
-    }
-    // 3. Gap 1: TCP STUN probe (SO_REUSEADDR/SO_REUSEPORT) to detect TCP NAT
-    // type and discover external TCP mapped endpoint for simultaneous open.
-    if (!tcp_servers.empty()) {
-      const auto tcp_res = ProbeTcpStun(tcp_servers, local_ip, 0, 1000,
-                                        &aux_probe_cancelled_);
-      if (!aux_probe_cancelled_.load(std::memory_order_acquire) &&
-          !destroyed_) {
-        {
-          std::lock_guard<std::mutex> lock(tcp_punch_mutex_);
-          local_tcp_stun_ = tcp_res;
-        }
-        {
-          std::lock_guard<std::mutex> lock(p2p_diag_mutex_);
-          cached_p2p_diag_.tcp_nat_type = TcpNatTypeName(tcp_res.nat_type);
-        }
-        LOG_INFO(
-            "ICE TCP STUN probe: nat={} local={}:{} mapped={}:{} extra_ips={}",
-            TcpNatTypeName(tcp_res.nat_type), tcp_res.local_ip,
-            tcp_res.local_port, tcp_res.mapped_ip, tcp_res.mapped_port,
-            tcp_res.extra_ips.size());
       }
     }
   });
@@ -3201,7 +3289,7 @@ void IceAgent::RefreshCachedPunchDiagnosticsLocked() {
   if (diag.epoch > 0) cached_p2p_diag_.punch_epoch = diag.epoch;
   cached_p2p_diag_.punch_elapsed_ms = diag.elapsed_ms;
   cached_p2p_diag_.punch_firewall_blocked = diag.firewall_blocked;
-  if (diag.multi_egress_ip_count > 0)
+  if (diag.multi_egress_ip_count > cached_p2p_diag_.multi_egress_ip_count)
     cached_p2p_diag_.multi_egress_ip_count = diag.multi_egress_ip_count;
 }
 
@@ -3302,8 +3390,15 @@ void IceAgent::MaybeStartPunch() {
 
   const bool standalone = ShouldStartStandalonePunch();
   if (!standalone) {
-    if (!punch_mapping_updated_ || !punch_relay_ready_ms_ ||
-        !dtls_peer_verified_ || !is_relay_pair)
+    bool has_tcp_mapping = false;
+    if (!punch_mapping_updated_ && punch_v2_supported_.load()) {
+      std::lock_guard<std::mutex> lock(tcp_punch_mutex_);
+      has_tcp_mapping = !local_tcp_stun_.mapped_ip.empty() &&
+                        local_tcp_stun_.mapped_port != 0 &&
+                        local_tcp_stun_.nat_type != TcpNatType::Blocked;
+    }
+    if ((!punch_mapping_updated_ && !has_tcp_mapping) ||
+        !punch_relay_ready_ms_ || !dtls_peer_verified_ || !is_relay_pair)
       return;
     if (punch_original_deadline_ms_ &&
         g_get_monotonic_time() / 1000 >= punch_original_deadline_ms_) {
@@ -3445,6 +3540,22 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
             self->punch_config_.v2_mapping_sample_max_age_ms,
             self->punch_config_.allow_ipv6, 4);
         has_usable = !groups.empty();
+        if (!has_usable) {
+          bool tcp_ready = false;
+          {
+            std::lock_guard<std::mutex> lock(self->tcp_punch_mutex_);
+            tcp_ready = !self->local_tcp_stun_.mapped_ip.empty() &&
+                        self->local_tcp_stun_.mapped_port != 0 &&
+                        self->local_tcp_stun_.nat_type != TcpNatType::Blocked;
+          }
+          if (tcp_ready) {
+            has_usable = true;
+          } else if (!self->aux_probe_done_.load(std::memory_order_acquire) &&
+                     self->relay_selected_ms_ > 0 &&
+                     now - self->relay_selected_ms_ < 4500) {
+            return G_SOURCE_CONTINUE;
+          }
+        }
       } else {
         chosen_v1 = SelectPunchMapping(
             snapshots, selected_ip, selected_port, self->punch_epoch_, now,
@@ -3488,7 +3599,7 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
           };
           opts.on_stopped = [self](const std::string& reason) {
             if (reason == "firewall" || reason == "timeout" ||
-                reason == "round-complete") {
+                reason == "round-complete" || reason == "tcp-fallback") {
               self->MaybeStartTcpPunchFallback();
             }
           };

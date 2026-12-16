@@ -405,7 +405,38 @@ std::optional<Json> PunchHelloV2(
   const auto groups = CollectPunchCandidateGroups(
       snapshots, selected_local_ip, gen, now, c.v2_mapping_sample_max_age_ms,
       c.allow_ipv6, 4);
-  if (groups.empty()) return {};
+  if (groups.empty()) {
+    if (!tcp_info || !tcp_info->valid() || !ValidIp(tcp_info->ip)) return {};
+    Json tcp = {{"ip", tcp_info->ip},
+                {"port", tcp_info->port},
+                {"nat", TcpNatTypeName(tcp_info->nat_type)}};
+    if (!tcp_info->extra_ips.empty()) {
+      Json extras = Json::array();
+      for (const auto& eip : tcp_info->extra_ips) {
+        if (extras.size() >= 3) break;
+        if (ValidIp(eip) && eip != tcp_info->ip) extras.push_back(eip);
+      }
+      if (!extras.empty()) tcp["extra_ips"] = std::move(extras);
+    }
+    Json hello = {{"base",
+                   {{"ip", tcp_info->ip},
+                    {"port", tcp_info->port},
+                    {"socket", static_cast<uint64_t>(1)},
+                    {"foundation", "tcp-only"},
+                    {"component", 1}}},
+                  {"samples", Json::array()},
+                  {"budget", PunchBudgetJson(c)},
+                  {"v2_budget", PunchV2BudgetJson(c)},
+                  {"remaining_ms", remaining},
+                  {"mode", "enhanced-v2"},
+                  {"candidates", Json::array()},
+                  {"tcp", std::move(tcp)}};
+    if (ControlPayload(Kind::Hello, hello).empty()) {
+      hello["tcp"].erase("extra_ips");
+      if (ControlPayload(Kind::Hello, hello).empty()) return {};
+    }
+    return hello;
+  }
   const auto& primary = groups.front();
   const PunchMappingSnapshot* primary_snap = nullptr;
   for (const auto& s : snapshots) {
