@@ -521,6 +521,46 @@ void TestConcurrentAccess() {
   ui_thread.join();
 }
 
+void TestSilentBlackhole6500msFastFallback() {
+  RouteQualityMonitor monitor(DefaultConfig());
+  monitor.OnRouteChanged(RouteTier::P2P, 0, true, true);
+  // Establish healthy bidirectional traffic after grace period.
+  assert(monitor.OnSample(MakeSample(5000, 20.0, 0.0, 10, 10)).type ==
+         RouteActionType::None);
+  // Outbound continues, inbound drops to 0 for 6000ms (< 6500ms): not yet.
+  assert(monitor.OnSample(MakeSample(11000, -1.0, 0.0, 0, 10)).type ==
+         RouteActionType::None);
+  // At 6500ms silence -> immediate failover to RelayUdp without waiting 15 samples!
+  const RouteAction act = monitor.OnSample(MakeSample(11500, -1.0, 0.0, 0, 10));
+  assert(act.type == RouteActionType::SwitchToRelayUdp);
+  assert(act.target_tier == RouteTier::RelayUdp);
+  assert(act.reason == "silent-blackhole");
+  assert(monitor.Snapshot().degrade_count == 1);
+  assert(monitor.Snapshot().last_degrade_reason == "silent-blackhole");
+}
+
+void TestPeriodicRelayUpgradeWithoutPriorDegrade() {
+  RouteQualityConfig cfg = DefaultConfig();
+  cfg.relay_periodic_upgrade_ms = 60000;
+  RouteQualityMonitor monitor(cfg);
+  // Session starts directly on relay (degrade_count == 0).
+  monitor.OnRouteChanged(RouteTier::RelayUdp, 10000, true, true);
+  assert(monitor.OnSample(MakeSample(69999, 30.0, 0.0, 10, 10)).type ==
+         RouteActionType::None);
+  const RouteAction probe1 =
+      monitor.OnSample(MakeSample(70000, 30.0, 0.0, 10, 10));
+  assert(probe1.type == RouteActionType::ProbeUpgradeToP2P);
+  assert(probe1.reason == "periodic-upgrade");
+  // Next periodic probe arrives 60s later.
+  assert(monitor.OnSample(MakeSample(129999, 30.0, 0.0, 10, 10)).type ==
+         RouteActionType::None);
+  const RouteAction probe2 =
+      monitor.OnSample(MakeSample(130000, 30.0, 0.0, 10, 10));
+  assert(probe2.type == RouteActionType::ProbeUpgradeToP2P);
+  assert(probe2.reason == "periodic-upgrade");
+  assert(monitor.Snapshot().recovery_probe_count == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -535,6 +575,8 @@ int main() {
   TestDisabledConfigAndReset();
   TestFromEnvironment();
   TestConcurrentAccess();
+  TestSilentBlackhole6500msFastFallback();
+  TestPeriodicRelayUpgradeWithoutPriorDegrade();
   std::cout << "All route_quality_monitor tests passed!" << std::endl;
   return 0;
 }

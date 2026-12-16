@@ -31,6 +31,7 @@
 #include "minirtc_types.h"
 #include "nat_traversal.h"
 #include "nice/agent.h"
+#include "path_intelligence.h"
 #include "port_mapping.h"
 #include "punch_config.h"
 #include "punch_protocol.h"
@@ -58,6 +59,10 @@ struct IceP2pDiagnostics {
   std::string port_mapping_endpoint;
   uint32_t port_mapping_renew_count = 0;
   uint32_t multi_egress_ip_count = 0;
+  bool captive_portal_detected = false;
+  uint32_t path_mtu = 1200;
+  uint32_t roam_rebind_count = 0;
+  bool port_mapping_injected = false;
 };
 
 typedef enum {
@@ -147,6 +152,7 @@ class IceAgent {
   void OnPunchSignalingControl(const std::string& wire_candidate);
   int SetRelayFallbackMode(uint8_t mode);
   int RestartP2pPunch();
+  void MaybeEvaluateBetterDirectPath(double current_rtt_ms);
   bool HasUdpRelayCandidate() const { return has_udp_relay_.load(); }
   bool HasTcpTlsRelayCandidate() const { return has_tcp_tls_relay_.load(); }
   IceP2pDiagnostics GetP2pDiagnostics() const;
@@ -307,17 +313,40 @@ class IceAgent {
   std::vector<StunEndpoint> udp_stun_endpoints_;
   std::vector<StunEndpoint> tcp_stun_endpoints_;
   std::atomic<bool> aux_probe_started_{false};
+  std::atomic<bool> aux_probe_done_{true};
   std::atomic<bool> aux_probe_cancelled_{false};
   std::thread aux_probe_thread_;
   std::atomic<uint16_t> fresh_mapped_port_{0};
+  std::atomic<uint16_t> fixed_host_udp_port_{0};
   std::mutex tcp_punch_mutex_;
   TcpStunProbeResult local_tcp_stun_;
   std::optional<PunchTcpHelloInfo> remote_tcp_info_;
   std::unique_ptr<TcpPunchEngine> tcp_punch_engine_;
   std::atomic<bool> tcp_punch_attempted_{false};
+  EndpointStabilityTracker endpoint_tracker_;
+  PathMtuProber path_mtu_prober_;
+  NatLifetimeProber nat_lifetime_prober_;
+  std::atomic<uint32_t> confirmed_payload_mtu_{1200};
+  uint32_t next_pmtu_probe_id_ = 1;
+  bool pmtu_df_applied_ = false;
+  GSource* roam_watch_source_ = nullptr;
+  std::string local_ip_fingerprint_;
+  int64_t last_roam_rebind_ms_ = 0;
+  int64_t last_better_path_eval_ms_ = 0;
+  std::atomic<uint32_t> roam_rebind_count_{0};
   void TryStartPortMapping(const std::string& local_ip, uint16_t local_port);
+  void InjectPortMappedEndpoint(const std::string& local_ip,
+                                uint16_t local_port,
+                                const PortMappingLease& lease);
   void StartAuxNatProbes(const std::string& local_ip, uint16_t reference_port,
                          NatType observed_nat);
+  void StartRoamWatch();
+  void StopRoamWatch();
+  static gboolean RoamWatchTickStatic(gpointer data);
+  void OnNetworkInterfaceChanged(const std::string& new_fingerprint,
+                                 int64_t now_ms);
+  void TickPathMtuProber(int64_t now_ms);
+  bool HandleInBandPmtuPacket(const uint8_t* data, size_t len);
   void MaybeStartTcpPunchFallback();
   void RefreshCachedPunchDiagnosticsLocked();
   // Only the owning Nice/DTLS context can export. No keys before fingerprint

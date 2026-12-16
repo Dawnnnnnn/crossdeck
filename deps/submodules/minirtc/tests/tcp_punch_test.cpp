@@ -566,7 +566,7 @@ struct MainContextPeer {
 
 void TestLibniceTcpPunchEndToEnd() {
   assert(nice_agent_punch_get_v2_abi() == NICE_PUNCH_V2_ABI);
-  assert(NICE_PUNCH_V2_ABI == 3);
+  assert(NICE_PUNCH_V2_ABI >= 3);
 
   MainContextPeer offer_peer(true);
   MainContextPeer answer_peer(false);

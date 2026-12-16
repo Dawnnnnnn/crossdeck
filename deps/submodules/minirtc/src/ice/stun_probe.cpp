@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "nat_traversal.h"
@@ -26,6 +27,10 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
 #ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
 #endif
@@ -397,6 +402,27 @@ bool BuildBindAddress(int family, const std::string& local_ip,
   return false;
 }
 
+void ApplyUdpIcmpImmunity(SocketHandle s) {
+#ifdef _WIN32
+  BOOL new_behavior = FALSE;
+  DWORD bytes_returned = 0;
+  (void)WSAIoctl(s, SIO_UDP_CONNRESET, &new_behavior, sizeof(new_behavior),
+                 nullptr, 0, &bytes_returned, nullptr, nullptr);
+#else
+  (void)s;
+#endif
+}
+
+bool IsTransientUdpRecvError(int err) {
+#ifdef _WIN32
+  return err == WSAECONNRESET || err == WSAENETRESET ||
+         err == WSAEHOSTUNREACH || err == WSAENETUNREACH;
+#else
+  return err == EINTR || err == ECONNREFUSED || err == ECONNRESET ||
+         err == EHOSTUNREACH || err == ENETUNREACH;
+#endif
+}
+
 ScopedSocket CreateBoundUdpSocket(int family, const std::string& local_ip,
                                   uint16_t local_port) {
   sockaddr_storage bind_addr{};
@@ -409,6 +435,7 @@ ScopedSocket CreateBoundUdpSocket(int family, const std::string& local_ip,
   if (!sock.valid() || !SetNonBlocking(sock.get())) {
     return ScopedSocket{};
   }
+  ApplyUdpIcmpImmunity(sock.get());
 
   if (bind(sock.get(), reinterpret_cast<const sockaddr*>(&bind_addr),
            bind_len) != 0) {
@@ -496,7 +523,9 @@ bool UdpStunExchange(SocketHandle sock, const ResolvedAddr& server,
 #endif
           0, reinterpret_cast<sockaddr*>(&from), &from_len);
       if (n < 0) {
-        if (IsWouldBlock(LastSocketError())) break;
+        const int err = LastSocketError();
+        if (IsWouldBlock(err)) break;
+        if (IsTransientUdpRecvError(err)) continue;
         return false;
       }
       if (n == 0) break;
@@ -1350,6 +1379,643 @@ TcpStunProbeResult ProbeTcpStun(const std::vector<StunEndpoint>& servers,
         all_same_endpoint ? TcpNatType::Cone : TcpNatType::Symmetric;
   } else {
     result.nat_type = TcpNatType::Unknown;
+  }
+
+  return result;
+}
+
+ConcurrentStunProbeResult ProbeStunConcurrent(
+    const std::vector<StunEndpoint>& servers, const std::string& local_ip,
+    uint32_t timeout_ms, size_t enough_servers,
+    const std::atomic<bool>* cancel) {
+  using Clock = std::chrono::steady_clock;
+  const auto probe_start = Clock::now();
+  ConcurrentStunProbeResult result;
+
+  auto finish = [&]() -> ConcurrentStunProbeResult {
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() -
+                                                              probe_start)
+            .count();
+    result.elapsed_ms = static_cast<uint32_t>(std::max<int64_t>(0, elapsed));
+    return result;
+  };
+
+  if (servers.empty() || IsCancelled(cancel)) return finish();
+
+  ScopedWsa wsa;
+  if (!wsa.ok()) return finish();
+
+  const int local_family = DetectLocalIpFamily(local_ip);
+  if (local_family < 0) return finish();
+
+  struct ConcurrentTarget {
+    StunEndpoint endpoint;
+    ResolvedAddr resolved;
+    bool responded = false;
+    size_t next_try = 0;
+  };
+
+  constexpr size_t kMaxServers = 6;
+  constexpr size_t kMaxTries = 3;
+  constexpr uint32_t kTryDelaysMs[kMaxTries] = {0u, 100u, 200u};
+
+  int socket_family = local_family;
+  std::vector<ConcurrentTarget> targets;
+  targets.reserve(kMaxServers);
+  std::unordered_set<std::string> seen_targets;
+
+  for (const auto& ep : servers) {
+    if (targets.size() >= kMaxServers || IsCancelled(cancel)) break;
+    std::vector<ResolvedAddr> resolved;
+    if (!ResolveEndpoint(ep, socket_family, SOCK_DGRAM, resolved, 1)) {
+      continue;
+    }
+    for (auto& r : resolved) {
+      if (targets.size() >= kMaxServers) break;
+      if (socket_family == AF_UNSPEC) {
+        socket_family = r.addr.ss_family;
+      } else if (r.addr.ss_family != socket_family) {
+        continue;
+      }
+      if (!seen_targets.insert(r.Key()).second) continue;
+      ConcurrentTarget ct;
+      ct.endpoint = ep;
+      ct.resolved = std::move(r);
+      targets.push_back(std::move(ct));
+    }
+  }
+
+  if (targets.empty() || socket_family == AF_UNSPEC || IsCancelled(cancel)) {
+    return finish();
+  }
+
+  ScopedSocket sock = CreateBoundUdpSocket(socket_family, local_ip, 0);
+  if (!sock.valid()) return finish();
+
+  struct TxIdHash {
+    size_t operator()(const std::array<uint8_t, 12>& tx) const noexcept {
+      uint64_t h1 = 14695981039346656037ULL;
+      for (uint8_t b : tx) {
+        h1 ^= static_cast<uint64_t>(b);
+        h1 *= 1099511628211ULL;
+      }
+      return static_cast<size_t>(h1);
+    }
+  };
+
+  struct InFlightProbe {
+    size_t target_idx = 0;
+    Clock::time_point sent_at;
+  };
+
+  std::unordered_map<std::array<uint8_t, 12>, InFlightProbe, TxIdHash>
+      in_flight;
+  in_flight.reserve(targets.size() * kMaxTries);
+
+  const uint32_t effective_timeout = timeout_ms > 0 ? timeout_ms : 1500u;
+  const size_t effective_enough =
+      (enough_servers == 0) ? targets.size()
+                            : std::min(enough_servers, targets.size());
+
+  const auto loop_start = Clock::now();
+  auto deadline = loop_start + std::chrono::milliseconds(effective_timeout);
+  bool early_stop_armed = false;
+  size_t distinct_responded = 0;
+  uint32_t max_observed_rtt_ms = 0;
+  uint32_t seq_counter = 0;
+
+  std::array<uint8_t, 1500> recv_buf{};
+
+  while (!IsCancelled(cancel)) {
+    const auto now = Clock::now();
+    if (now >= deadline || distinct_responded >= targets.size()) break;
+
+    // Transmit any scheduled staggered probes whose send time has arrived.
+    auto next_send_at = deadline;
+    for (size_t i = 0; i < targets.size(); ++i) {
+      auto& t = targets[i];
+      if (t.responded || t.next_try >= kMaxTries) continue;
+      const auto scheduled_at =
+          loop_start + std::chrono::milliseconds(kTryDelaysMs[t.next_try]);
+      if (now >= scheduled_at) {
+        const auto tx_id = GenerateTxId();
+        const auto req = BuildStunBindingRequest(tx_id, false, false);
+        const auto send_time = Clock::now();
+        if (!req.empty()) {
+          const auto sent = sendto(
+              sock.get(), reinterpret_cast<const char*>(req.data()),
+#ifdef _WIN32
+              static_cast<int>(req.size()),
+#else
+              req.size(),
+#endif
+              0, reinterpret_cast<const sockaddr*>(&t.resolved.addr),
+              t.resolved.len);
+          if (sent == static_cast<decltype(sent)>(req.size())) {
+            in_flight.emplace(tx_id, InFlightProbe{i, send_time});
+          }
+        }
+        ++t.next_try;
+        if (t.next_try < kMaxTries) {
+          const auto following_at =
+              loop_start + std::chrono::milliseconds(kTryDelaysMs[t.next_try]);
+          if (following_at < next_send_at) next_send_at = following_at;
+        }
+      } else if (scheduled_at < next_send_at) {
+        next_send_at = scheduled_at;
+      }
+    }
+
+    const auto after_send = Clock::now();
+    if (after_send >= deadline) break;
+
+    const auto wake_target = std::min(deadline, next_send_at);
+    const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            wake_target - after_send)
+                            .count();
+    const int wait_ms =
+        static_cast<int>(std::min<int64_t>(std::max<int64_t>(rem_ms, 1), 50));
+
+    const int ready = PollSocket(sock.get(), POLLIN, wait_ms);
+    if (ready < 0) {
+#ifndef _WIN32
+      if (LastSocketError() == EINTR) continue;
+#endif
+      break;
+    }
+    if (ready == 0) continue;
+
+    while (!IsCancelled(cancel)) {
+      sockaddr_storage from{};
+      socklen_t from_len = static_cast<socklen_t>(sizeof(from));
+      const auto n = recvfrom(
+          sock.get(), reinterpret_cast<char*>(recv_buf.data()),
+#ifdef _WIN32
+          static_cast<int>(recv_buf.size()),
+#else
+          recv_buf.size(),
+#endif
+          0, reinterpret_cast<sockaddr*>(&from), &from_len);
+      if (n < 0) {
+        const int err = LastSocketError();
+        if (IsWouldBlock(err)) break;
+        if (IsTransientUdpRecvError(err)) continue;
+        break;
+      }
+      if (n < static_cast<decltype(n)>(kStunHeaderSize)) continue;
+
+      std::array<uint8_t, 12> resp_tx_id{};
+      std::memcpy(resp_tx_id.data(), recv_buf.data() + 8, resp_tx_id.size());
+      const auto it = in_flight.find(resp_tx_id);
+      if (it == in_flight.end()) continue;
+
+      StunMappedAddress mapped;
+      if (!ParseStunBindingResponse(recv_buf.data(), static_cast<size_t>(n),
+                                    resp_tx_id, mapped)) {
+        continue;
+      }
+
+      const size_t target_idx = it->second.target_idx;
+      const auto sent_at = it->second.sent_at;
+      in_flight.erase(it);
+
+      if (targets[target_idx].responded) continue;
+      targets[target_idx].responded = true;
+      ++distinct_responded;
+
+      const auto recv_time = Clock::now();
+      const auto rtt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           recv_time - sent_at)
+                           .count();
+      const uint32_t rtt_ms = static_cast<uint32_t>(std::max<int64_t>(0, rtt));
+      if (rtt_ms > max_observed_rtt_ms) {
+        max_observed_rtt_ms = rtt_ms;
+      }
+
+      StunServerObservation obs;
+      obs.server = targets[target_idx].endpoint;
+      obs.server_ip = targets[target_idx].resolved.ip;
+      obs.mapped = std::move(mapped);
+      obs.rtt_ms = rtt_ms;
+      obs.sequence = ++seq_counter;
+      result.observations.push_back(std::move(obs));
+
+      if (distinct_responded >= targets.size()) {
+        break;
+      }
+      if (!early_stop_armed && distinct_responded >= effective_enough) {
+        const uint32_t tail_ms = std::clamp<uint32_t>(
+            max_observed_rtt_ms * 2u, 50u, 300u);
+        const auto early_deadline =
+            recv_time + std::chrono::milliseconds(tail_ms);
+        if (early_deadline < deadline) {
+          deadline = early_deadline;
+        }
+        early_stop_armed = true;
+      }
+    }
+  }
+
+  result.udp_reachable = !result.observations.empty();
+  if (!result.observations.empty()) {
+    size_t best_idx = 0;
+    for (size_t i = 1; i < result.observations.size(); ++i) {
+      if (result.observations[i].rtt_ms < result.observations[best_idx].rtt_ms) {
+        best_idx = i;
+      }
+      if (result.observations[i].mapped.ip !=
+              result.observations[0].mapped.ip ||
+          result.observations[i].mapped.port !=
+              result.observations[0].mapped.port) {
+        result.mapping_varies_by_dest = true;
+      }
+    }
+
+    result.best_mapped = result.observations[best_idx].mapped;
+
+    auto make_mapped_key = [](const StunMappedAddress& m) {
+      return m.ip + "#" + std::to_string(m.port);
+    };
+
+    std::unordered_map<std::string, size_t> counts;
+    std::vector<StunMappedAddress> unique_in_order;
+    for (const auto& obs : result.observations) {
+      const std::string key = make_mapped_key(obs.mapped);
+      auto [it, inserted] = counts.emplace(key, 0u);
+      if (inserted) {
+        unique_in_order.push_back(obs.mapped);
+      }
+      ++it->second;
+    }
+
+    const std::string best_key = make_mapped_key(result.best_mapped);
+    result.stable_mapped.push_back(result.best_mapped);
+    for (const auto& m : unique_in_order) {
+      const std::string key = make_mapped_key(m);
+      if (key == best_key) continue;
+      if (counts[key] > 1u) {
+        result.stable_mapped.push_back(m);
+      }
+    }
+
+    std::unordered_set<std::string> seen_ips;
+    seen_ips.insert(result.best_mapped.ip);
+    for (const auto& obs : result.observations) {
+      if (result.extra_ips.size() >= 3u) break;
+      if (obs.mapped.ip.empty()) continue;
+      if (!IsPublicAddressForPunch(obs.mapped.ip)) continue;
+      if (seen_ips.insert(obs.mapped.ip).second) {
+        result.extra_ips.push_back(obs.mapped.ip);
+      }
+    }
+  }
+
+  return finish();
+}
+
+const char* CaptivePortalStateName(CaptivePortalState state) {
+  switch (state) {
+    case CaptivePortalState::Clear:
+      return "clear";
+    case CaptivePortalState::Detected:
+      return "detected";
+    case CaptivePortalState::Unknown:
+    default:
+      return "unknown";
+  }
+}
+
+std::vector<CaptivePortalProbeTarget> DefaultCaptivePortalTargets() {
+  return {
+      {"connect.rom.miui.com", 80, "/generate_204"},
+      {"connectivitycheck.gstatic.com", 80, "/generate_204"},
+  };
+}
+
+namespace {
+
+bool ParseHttpStatusCode(const std::string& status_line, int& out_status) {
+  if (status_line.compare(0, 5, "HTTP/") != 0) return false;
+  const size_t sp = status_line.find(' ');
+  if (sp == std::string::npos) return false;
+  size_t pos = sp;
+  while (pos < status_line.size() && status_line[pos] == ' ') ++pos;
+  if (pos + 3 > status_line.size()) return false;
+  if (!std::isdigit(static_cast<unsigned char>(status_line[pos])) ||
+      !std::isdigit(static_cast<unsigned char>(status_line[pos + 1])) ||
+      !std::isdigit(static_cast<unsigned char>(status_line[pos + 2]))) {
+    return false;
+  }
+  out_status = (status_line[pos] - '0') * 100 +
+               (status_line[pos + 1] - '0') * 10 +
+               (status_line[pos + 2] - '0');
+  return out_status >= 100 && out_status <= 599;
+}
+
+bool FindHttpHeaderEnd(const std::string& buf, size_t& out_hdr_end,
+                       size_t& out_body_start) {
+  const size_t crlfcrlf = buf.find("\r\n\r\n");
+  const size_t lflf = buf.find("\n\n");
+  if (crlfcrlf == std::string::npos && lflf == std::string::npos) {
+    return false;
+  }
+  if (crlfcrlf != std::string::npos &&
+      (lflf == std::string::npos || crlfcrlf < lflf)) {
+    out_hdr_end = crlfcrlf;
+    out_body_start = crlfcrlf + 4;
+  } else {
+    out_hdr_end = lflf;
+    out_body_start = lflf + 2;
+  }
+  return true;
+}
+
+bool IsRedirectStatus(int status) {
+  return status == 301 || status == 302 || status == 303 || status == 307 ||
+         status == 308;
+}
+
+bool ProbeSingleCaptivePortalTarget(
+    const CaptivePortalProbeTarget& target,
+    std::chrono::steady_clock::time_point deadline,
+    const std::atomic<bool>* cancel, CaptivePortalProbeResult& out) {
+  using Clock = std::chrono::steady_clock;
+  if (IsCancelled(cancel) || Clock::now() >= deadline) return false;
+  if (target.host.empty() || target.port == 0) return false;
+
+  std::vector<ResolvedAddr> addrs;
+  StunEndpoint ep{target.host, target.port};
+  if (!ResolveEndpoint(ep, AF_UNSPEC, SOCK_STREAM, addrs, 2)) {
+    return false;
+  }
+
+  for (const auto& addr : addrs) {
+    if (IsCancelled(cancel) || Clock::now() >= deadline) return false;
+
+    ScopedSocket sock(socket(addr.addr.ss_family, SOCK_STREAM, IPPROTO_TCP));
+    if (!sock.valid() || !SetNonBlocking(sock.get())) {
+      continue;
+    }
+
+    int opt = 1;
+#ifdef SO_NOSIGPIPE
+    (void)setsockopt(sock.get(), SOL_SOCKET, SO_NOSIGPIPE,
+                     reinterpret_cast<const char*>(&opt), sizeof(opt));
+#endif
+    (void)setsockopt(sock.get(), IPPROTO_TCP, TCP_NODELAY,
+                     reinterpret_cast<const char*>(&opt), sizeof(opt));
+
+    const int cr = connect(
+        sock.get(), reinterpret_cast<const sockaddr*>(&addr.addr), addr.len);
+    if (cr != 0) {
+      const int err = LastSocketError();
+      if (!IsInProgress(err)) continue;
+
+      bool connected = false;
+      while (!IsCancelled(cancel)) {
+        const auto now = Clock::now();
+        if (now >= deadline) return false;
+        const auto rem_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
+                                                                  now)
+                .count();
+        const int slice_ms = static_cast<int>(
+            std::min<int64_t>(std::max<int64_t>(rem_ms, 1), 50));
+        short revents = 0;
+        const int ready = PollSocket(sock.get(), POLLOUT, slice_ms, &revents);
+        if (ready < 0) {
+#ifndef _WIN32
+          if (LastSocketError() == EINTR) continue;
+#endif
+          break;
+        }
+        if (ready == 0) continue;
+
+        int so_err = 0;
+        socklen_t so_len = static_cast<socklen_t>(sizeof(so_err));
+        if (getsockopt(sock.get(), SOL_SOCKET, SO_ERROR,
+                       reinterpret_cast<char*>(&so_err), &so_len) != 0 ||
+            so_err != 0) {
+          break;
+        }
+        connected = true;
+        break;
+      }
+      if (!connected) continue;
+    }
+
+    const std::string clean_host = StripBrackets(target.host);
+    const std::string host_header =
+        (clean_host.find(':') != std::string::npos ? ("[" + clean_host + "]")
+                                                   : clean_host) +
+        (target.port == 80 ? std::string()
+                           : (":" + std::to_string(target.port)));
+    std::string path = target.path.empty() ? "/" : target.path;
+    if (path[0] != '/') path.insert(path.begin(), '/');
+
+    const std::string req = "GET " + path + " HTTP/1.1\r\nHost: " +
+                            host_header + "\r\nConnection: close\r\n\r\n";
+    if (!TcpSendAll(sock.get(), reinterpret_cast<const uint8_t*>(req.data()),
+                    req.size(), deadline, cancel)) {
+      continue;
+    }
+
+    constexpr size_t kMaxHttpRead = 4096;
+    std::string resp;
+    resp.reserve(1024);
+
+    bool headers_parsed = false;
+    size_t body_start = 0;
+    int http_status = 0;
+    std::string location;
+    bool has_content_length = false;
+    size_t content_length = 0;
+    bool peer_closed = false;
+
+    while (!IsCancelled(cancel) && resp.size() < kMaxHttpRead) {
+      const auto now = Clock::now();
+      if (now >= deadline) break;
+
+      char tmp[512];
+      const size_t to_read =
+          std::min<size_t>(sizeof(tmp), kMaxHttpRead - resp.size());
+      const auto n = recv(sock.get(), tmp,
+#ifdef _WIN32
+                          static_cast<int>(to_read),
+#else
+                          to_read,
+#endif
+                          0);
+      if (n > 0) {
+        resp.append(tmp, static_cast<size_t>(n));
+      } else if (n == 0) {
+        peer_closed = true;
+      } else {
+        const int err = LastSocketError();
+#ifndef _WIN32
+        if (err == EINTR) continue;
+#endif
+        if (!IsWouldBlock(err)) {
+          peer_closed = true;
+        } else {
+          const auto rem_ms =
+              std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
+                                                                    now)
+                  .count();
+          const int slice_ms = static_cast<int>(
+              std::min<int64_t>(std::max<int64_t>(rem_ms, 1), 50));
+          short revents = 0;
+          const int ready = PollSocket(sock.get(), POLLIN, slice_ms, &revents);
+          if (ready < 0) {
+#ifndef _WIN32
+            if (LastSocketError() == EINTR) continue;
+#endif
+            peer_closed = true;
+          } else if (ready > 0 &&
+                     (revents & (POLLERR | POLLNVAL)) != 0 &&
+                     (revents & POLLIN) == 0) {
+            peer_closed = true;
+          }
+          if (!peer_closed) continue;
+        }
+      }
+
+      if (!headers_parsed) {
+        size_t hdr_end = 0;
+        if (FindHttpHeaderEnd(resp, hdr_end, body_start)) {
+          headers_parsed = true;
+          const std::string header_block = resp.substr(0, hdr_end);
+          size_t line_start = 0;
+          bool first_line = true;
+          while (line_start <= header_block.size()) {
+            size_t nl = header_block.find('\n', line_start);
+            std::string line = (nl == std::string::npos)
+                                   ? header_block.substr(line_start)
+                                   : header_block.substr(line_start,
+                                                         nl - line_start);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (first_line) {
+              first_line = false;
+              if (!ParseHttpStatusCode(line, http_status)) {
+                http_status = 0;
+                break;
+              }
+            } else {
+              const size_t colon = line.find(':');
+              if (colon != std::string::npos) {
+                const std::string name = ToLowerTrimmed(line.substr(0, colon));
+                const std::string value =
+                    TrimIceWhitespace(line.substr(colon + 1));
+                if (name == "location" && location.empty()) {
+                  location = value;
+                } else if (name == "content-length" && !value.empty()) {
+                  char* end_ptr = nullptr;
+                  const unsigned long long parsed =
+                      std::strtoull(value.c_str(), &end_ptr, 10);
+                  if (end_ptr != value.c_str() && *end_ptr == '\0') {
+                    has_content_length = true;
+                    content_length = static_cast<size_t>(parsed);
+                  }
+                }
+              }
+            }
+            if (nl == std::string::npos) break;
+            line_start = nl + 1;
+          }
+        }
+      }
+
+      if (headers_parsed) {
+        if (http_status == 204) {
+          out.state = CaptivePortalState::Clear;
+          out.http_status = 204;
+          out.redirect_location.clear();
+          out.detail = "http-204-clear";
+          return true;
+        }
+        if (IsRedirectStatus(http_status)) {
+          out.state = CaptivePortalState::Detected;
+          out.http_status = http_status;
+          out.redirect_location = location;
+          out.detail = "http-redirect";
+          return true;
+        }
+        if (http_status == 200) {
+          const size_t body_bytes =
+              resp.size() > body_start ? (resp.size() - body_start) : 0u;
+          if (body_bytes > 0 || (has_content_length && content_length > 0)) {
+            out.state = CaptivePortalState::Detected;
+            out.http_status = 200;
+            out.redirect_location.clear();
+            out.detail = "http-200-body";
+            return true;
+          }
+          if (has_content_length && content_length == 0) {
+            out.http_status = 200;
+            out.detail = "http-200-empty";
+            break;
+          }
+        } else if (http_status != 0) {
+          out.http_status = http_status;
+          out.detail = "http-unexpected-status";
+          break;
+        } else {
+          break;
+        }
+      }
+
+      if (peer_closed) break;
+    }
+  }
+
+  return false;
+}
+
+}  // namespace
+
+CaptivePortalProbeResult ProbeCaptivePortal(
+    const std::vector<CaptivePortalProbeTarget>& targets, uint32_t timeout_ms,
+    const std::atomic<bool>* cancel) {
+  CaptivePortalProbeResult result;
+  if (IsCancelled(cancel)) return result;
+
+  ScopedWsa wsa;
+  if (!wsa.ok()) return result;
+
+  const auto effective_targets =
+      targets.empty() ? DefaultCaptivePortalTargets() : targets;
+  if (effective_targets.empty()) return result;
+
+  using Clock = std::chrono::steady_clock;
+  const uint32_t total_budget = timeout_ms > 0 ? timeout_ms : 1500u;
+  const auto total_deadline =
+      Clock::now() + std::chrono::milliseconds(total_budget);
+
+  for (size_t i = 0; i < effective_targets.size(); ++i) {
+    if (IsCancelled(cancel)) break;
+    const auto now = Clock::now();
+    if (now >= total_deadline) break;
+
+    const auto rem_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(total_deadline -
+                                                              now)
+            .count();
+    const size_t left = effective_targets.size() - i;
+    const int64_t slice_ms = std::max<int64_t>(
+        100, std::min<int64_t>(rem_ms, rem_ms / static_cast<int64_t>(left)));
+    const auto target_deadline =
+        std::min(total_deadline, now + std::chrono::milliseconds(slice_ms));
+
+    CaptivePortalProbeResult single;
+    if (ProbeSingleCaptivePortalTarget(effective_targets[i], target_deadline,
+                                       cancel, single)) {
+      return single;
+    }
+    if (result.http_status == 0 && single.http_status != 0) {
+      result.http_status = single.http_status;
+      result.detail = single.detail;
+    }
   }
 
   return result;

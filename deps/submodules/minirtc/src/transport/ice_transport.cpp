@@ -386,6 +386,8 @@ int IceTransport::InitIceTransmission(
           const auto action = route_quality_monitor_.OnSample(sample);
           if (action.type != RouteActionType::None) {
             ApplyRouteAction(action);
+          } else if (rtt_ms && *rtt_ms > 30.0) {
+            ice_agent_->MaybeEvaluateBetterDirectPath(*rtt_ms);
           }
         }
         if (on_receive_net_status_report_) {
@@ -783,6 +785,10 @@ void IceTransport::ReportNetworkStats(MiniRtcNetTrafficStats& stats) {
                   diag.p2p_transport.c_str());
     stats.port_mapping_renew_count = diag.port_mapping_renew_count;
     stats.multi_egress_ip_count = diag.multi_egress_ip_count;
+    stats.captive_portal_detected = diag.captive_portal_detected;
+    stats.path_mtu = diag.path_mtu;
+    stats.roam_rebind_count = diag.roam_rebind_count;
+    stats.port_mapping_injected = diag.port_mapping_injected;
   }
   const auto mon = route_quality_monitor_.Snapshot();
   stats.route_degrade_count = mon.degrade_count;

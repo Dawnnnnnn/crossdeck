@@ -62,6 +62,9 @@ package("libnice")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "tcp_punch_0.1.24.patch"),
         "f583278341ba352143d587b6a213c85649f025724a948f0bc80791e7c2a85763")
     add_configs("tcp_punch_revision", {description = "TCP simultaneous open P2P injection and multi-egress peer IP whitelist", default = "f583278341ba", type = "string", readonly = true})
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "tailscale_resilience_0.1.24.patch"),
+        "6685ce24fcf8f9c65585c0883232c6219fca09828c7385a563d034a5435d8322")
+    add_configs("tailscale_resilience_revision", {description = "UDP ICMP error immunity, portmapped candidate injection, deadline extension and better-pair re-nomination", default = "6685ce24fcf8", type = "string", readonly = true})
     if is_plat("macosx") then
         add_frameworks("SystemConfiguration", "CoreFoundation")
     end

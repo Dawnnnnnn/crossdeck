@@ -37,6 +37,14 @@ struct RouteQualityConfig {
   int64_t upgrade_cooldown_ms = 120000;
   int64_t max_upgrade_cooldown_ms = 300000;
   uint32_t min_packets_for_loss = 5;
+  // Tailscale-inspired 6.5s silent blackhole protection: if P2P is actively
+  // transmitting after having received packets, but receives 0 packets for >=
+  // silent_blackhole_ms, immediately fail over to relay without waiting for the
+  // 15-sample loss/RTT window. Set to 0 to disable.
+  int64_t silent_blackhole_ms = 6500;
+  // Continuous periodic P2P upgrade interval while on relay even when no prior
+  // degradation occurred (0 disables periodic probing without prior degrade).
+  int64_t relay_periodic_upgrade_ms = 0;
 
   static RouteQualityConfig FromEnvironment();
 };
@@ -105,6 +113,9 @@ class RouteQualityMonitor {
   int64_t route_entered_ms_ = 0;
   int64_t p2p_stable_since_ms_ = 0;
   bool has_p2p_stable_since_ = false;
+  bool seen_rx_on_current_route_ = false;
+  int64_t last_rx_activity_ms_ = 0;
+  int64_t next_periodic_relay_upgrade_ms_ = 0;
 
   std::deque<SampleFlags> window_;
   uint32_t bad_samples_in_window_ = 0;

@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -1125,6 +1126,968 @@ void TestPortMappingAutoRenewLifecycle() {
   std::cout << "[PASS] TestPortMappingAutoRenewLifecycle\n";
 }
 
+// ============================================================================
+// 6. UPnP IGD v1/v2, 3-Protocol Concurrent Probe & Network Down Tests
+// ============================================================================
+uint16_t FindClosedLoopbackUdpPort() {
+  int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  assert(fd >= 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = 0;
+  assert(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+  assert(bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+  socklen_t len = sizeof(addr);
+  assert(getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+  const uint16_t port = ntohs(addr.sin_port);
+  close(fd);
+  return port;
+}
+
+class MockHttpSoapServer {
+ public:
+  struct Request {
+    std::string method;
+    std::string path;
+    std::string soap_action;
+    std::string body;
+  };
+  struct Response {
+    int status_code = 200;
+    std::string body;
+  };
+  using Handler = std::function<Response(const Request&)>;
+
+  explicit MockHttpSoapServer(Handler handler) : handler_(std::move(handler)) {
+    auto [fd, p] = CreateLoopbackTcpListener();
+    listen_fd_ = fd;
+    port_ = p;
+    thread_ = std::thread([this]() { Serve(); });
+  }
+
+  ~MockHttpSoapServer() {
+    stop_.store(true, std::memory_order_release);
+    if (thread_.joinable()) thread_.join();
+    if (listen_fd_ >= 0) close(listen_fd_);
+  }
+
+  uint16_t port() const { return port_; }
+
+ private:
+  static std::string ToLower(std::string s) {
+    for (char& ch : s) {
+      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return s;
+  }
+
+  void HandleClient(int client_fd) {
+    std::string raw;
+    char buf[2048];
+    size_t hdr_end = std::string::npos;
+    size_t content_len = 0;
+
+    for (int iter = 0; iter < 100 && !stop_.load(std::memory_order_acquire);
+         ++iter) {
+      struct pollfd pfd {};
+      pfd.fd = client_fd;
+      pfd.events = POLLIN;
+      const int r = poll(&pfd, 1, 20);
+      if (r < 0) break;
+      if (r == 0) continue;
+      const ssize_t n = recv(client_fd, buf, sizeof(buf), 0);
+      if (n <= 0) break;
+      raw.append(buf, static_cast<size_t>(n));
+
+      if (hdr_end == std::string::npos) {
+        hdr_end = raw.find("\r\n\r\n");
+        if (hdr_end != std::string::npos) {
+          const std::string hdrs = raw.substr(0, hdr_end);
+          const std::string lower = ToLower(hdrs);
+          const size_t cl_pos = lower.find("content-length:");
+          if (cl_pos != std::string::npos) {
+            size_t vstart = cl_pos + 15;
+            while (vstart < hdrs.size() && hdrs[vstart] == ' ') ++vstart;
+            size_t vend = hdrs.find('\r', vstart);
+            if (vend == std::string::npos) vend = hdrs.size();
+            content_len = static_cast<size_t>(
+                std::stoul(hdrs.substr(vstart, vend - vstart)));
+          }
+        }
+      }
+      if (hdr_end != std::string::npos &&
+          raw.size() >= hdr_end + 4 + content_len) {
+        break;
+      }
+    }
+
+    if (hdr_end == std::string::npos) {
+      close(client_fd);
+      return;
+    }
+
+    Request req;
+    const std::string header_block = raw.substr(0, hdr_end);
+    const size_t first_nl = header_block.find("\r\n");
+    const std::string req_line =
+        first_nl == std::string::npos ? header_block
+                                      : header_block.substr(0, first_nl);
+    {
+      const size_t sp1 = req_line.find(' ');
+      const size_t sp2 =
+          sp1 == std::string::npos ? std::string::npos
+                                   : req_line.find(' ', sp1 + 1);
+      if (sp1 != std::string::npos && sp2 != std::string::npos) {
+        req.method = req_line.substr(0, sp1);
+        req.path = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+      }
+    }
+
+    size_t pos = first_nl == std::string::npos ? header_block.size()
+                                               : first_nl + 2;
+    while (pos < header_block.size()) {
+      size_t nl = header_block.find("\r\n", pos);
+      std::string line = nl == std::string::npos
+                             ? header_block.substr(pos)
+                             : header_block.substr(pos, nl - pos);
+      pos = nl == std::string::npos ? header_block.size() : nl + 2;
+      const size_t colon = line.find(':');
+      if (colon == std::string::npos) continue;
+      if (ToLower(line.substr(0, colon)) == "soapaction") {
+        std::string val = line.substr(colon + 1);
+        while (!val.empty() && (val.front() == ' ' || val.front() == '"')) {
+          val.erase(val.begin());
+        }
+        while (!val.empty() && (val.back() == ' ' || val.back() == '"')) {
+          val.pop_back();
+        }
+        req.soap_action = val;
+      }
+    }
+
+    req.body = raw.substr(hdr_end + 4, content_len);
+    const Response resp = handler_(req);
+    const char* reason = (resp.status_code == 200) ? "OK" : "Internal Server Error";
+    std::string wire =
+        "HTTP/1.1 " + std::to_string(resp.status_code) + " " + reason +
+        "\r\nContent-Type: text/xml; charset=\"utf-8\"\r\n"
+        "Content-Length: " +
+        std::to_string(resp.body.size()) +
+        "\r\nConnection: close\r\n\r\n" + resp.body;
+
+    size_t sent = 0;
+    while (sent < wire.size()) {
+      const ssize_t w =
+          send(client_fd, wire.data() + sent, wire.size() - sent, 0);
+      if (w <= 0) break;
+      sent += static_cast<size_t>(w);
+    }
+    close(client_fd);
+  }
+
+  void Serve() {
+    while (!stop_.load(std::memory_order_acquire)) {
+      struct pollfd pfd {};
+      pfd.fd = listen_fd_;
+      pfd.events = POLLIN;
+      const int r = poll(&pfd, 1, 20);
+      if (r <= 0) continue;
+      sockaddr_in peer{};
+      socklen_t peer_len = sizeof(peer);
+      int cfd = accept(listen_fd_, reinterpret_cast<sockaddr*>(&peer),
+                       &peer_len);
+      if (cfd >= 0) {
+        HandleClient(cfd);
+      }
+    }
+  }
+
+  int listen_fd_ = -1;
+  uint16_t port_ = 0;
+  std::atomic<bool> stop_{false};
+  Handler handler_;
+  std::thread thread_;
+};
+
+class MockMultiReplyUdpServer {
+ public:
+  using Callback =
+      std::function<void(int fd, const sockaddr_in& peer, socklen_t peer_len,
+                         const uint8_t* data, size_t len)>;
+
+  explicit MockMultiReplyUdpServer(Callback cb) : cb_(std::move(cb)) {
+    fd_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(fd_ >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    assert(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+    assert(bind(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t len = sizeof(addr);
+    assert(getsockname(fd_, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    port_ = ntohs(addr.sin_port);
+    thread_ = std::thread([this]() { Serve(); });
+  }
+
+  ~MockMultiReplyUdpServer() {
+    stop_.store(true, std::memory_order_release);
+    if (thread_.joinable()) thread_.join();
+    if (fd_ >= 0) close(fd_);
+  }
+
+  uint16_t port() const { return port_; }
+
+ private:
+  void Serve() {
+    std::array<uint8_t, 2048> buf{};
+    while (!stop_.load(std::memory_order_acquire)) {
+      struct pollfd pfd {};
+      pfd.fd = fd_;
+      pfd.events = POLLIN;
+      const int r = poll(&pfd, 1, 20);
+      if (r <= 0) continue;
+      sockaddr_in peer{};
+      socklen_t peer_len = sizeof(peer);
+      const ssize_t n =
+          recvfrom(fd_, buf.data(), buf.size(), 0,
+                   reinterpret_cast<sockaddr*>(&peer), &peer_len);
+      if (n <= 0) continue;
+      cb_(fd_, peer, peer_len, buf.data(), static_cast<size_t>(n));
+    }
+  }
+
+  int fd_ = -1;
+  uint16_t port_ = 0;
+  std::atomic<bool> stop_{false};
+  Callback cb_;
+  std::thread thread_;
+};
+
+void TestUpnpXmlAndUrlHelpers() {
+  assert(std::string(PortMappingProtocolName(PortMappingProtocol::Upnp)) ==
+         "UPnP");
+
+  // DisableUdpConnReset sanity test on a real UDP socket.
+  {
+    int udp_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(udp_fd >= 0);
+    DisableUdpConnReset(static_cast<intptr_t>(udp_fd));
+    close(udp_fd);
+  }
+
+  // PCP ANNOUNCE request wire layout (24 bytes).
+  {
+    const auto ann = BuildPcpAnnounceRequest("192.168.1.42");
+    assert(ann.size() == 24);
+    assert(ann[0] == 2 && ann[1] == 0);
+    for (size_t i = 2; i < 18; ++i) assert(ann[i] == 0);
+    assert(ann[18] == 0xFF && ann[19] == 0xFF);
+    assert(ann[20] == 192 && ann[21] == 168 && ann[22] == 1 && ann[23] == 42);
+  }
+
+  // ExtractXmlTagValue: namespaces, case-insensitivity, comments, entities.
+  {
+    const std::string soap =
+        "<!-- <NewExternalIPAddress>0.0.0.0</NewExternalIPAddress> -->"
+        "<s:Envelope><s:Body>"
+        "<u:GetExternalIPAddressResponse xmlns:u=\"urn:test\">"
+        "<u:NewExternalIPAddress> 198.51.100.77 </u:NewExternalIPAddress>"
+        "<NewReservedPort>54321</NewReservedPort>"
+        "<errorCode>725</errorCode>"
+        "<desc>a &amp; b</desc>"
+        "</u:GetExternalIPAddressResponse>"
+        "</s:Body></s:Envelope>";
+    assert(ExtractXmlTagValue(soap, "NewExternalIPAddress") == "198.51.100.77");
+    assert(ExtractXmlTagValue(soap, "newexternalipaddress") == "198.51.100.77");
+    assert(ExtractXmlTagValue(soap, "NewReservedPort") == "54321");
+    assert(ExtractXmlTagValue(soap, "errorCode") == "725");
+    assert(ExtractXmlTagValue(soap, "desc") == "a & b");
+    assert(ExtractXmlTagValue(soap, "NewExternalIP").empty());
+  }
+
+  // 5-tier UPnP service priority parsing + relative URL resolution.
+  {
+    const std::string xml = R"(
+      <root xmlns="urn:schemas-upnp-org:device-1-0">
+        <device>
+          <serviceList>
+            <service>
+              <serviceType>urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1</serviceType>
+              <controlURL>/ctl/CmnIf</controlURL>
+            </service>
+            <service>
+              <serviceType>urn:schemas-upnp-org:service:WANIPConnection:0</serviceType>
+              <controlURL>ctl/legacy_ip0</controlURL>
+            </service>
+            <service>
+              <serviceType>urn:upnp-org:service:WANPPPConnection:1</serviceType>
+              <controlURL>/ctl/legacy_ppp</controlURL>
+            </service>
+            <service>
+              <serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</serviceType>
+              <controlURL>/ctl/ppp1</controlURL>
+            </service>
+            <service>
+              <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+              <controlURL>ctl/ip1</controlURL>
+            </service>
+            <service>
+              <serviceType>urn:schemas-upnp-org:service:WANIPConnection:2</serviceType>
+              <controlURL>/ctl/ip2</controlURL>
+            </service>
+          </serviceList>
+        </device>
+      </root>
+    )";
+
+    const auto svcs = ParseUpnpServicesFromDeviceXml(
+        xml, "http://192.168.1.1:5000/igd/rootDesc.xml");
+    assert(svcs.size() == 5);
+    assert(svcs[0].service_type ==
+           "urn:schemas-upnp-org:service:WANIPConnection:2");
+    assert(svcs[0].priority_rank == 0);
+    assert(svcs[0].control_url == "http://192.168.1.1:5000/ctl/ip2");
+
+    assert(svcs[1].service_type ==
+           "urn:schemas-upnp-org:service:WANIPConnection:1");
+    assert(svcs[1].priority_rank == 1);
+    assert(svcs[1].control_url == "http://192.168.1.1:5000/igd/ctl/ip1");
+
+    assert(svcs[2].service_type ==
+           "urn:schemas-upnp-org:service:WANPPPConnection:1");
+    assert(svcs[2].priority_rank == 2);
+    assert(svcs[2].control_url == "http://192.168.1.1:5000/ctl/ppp1");
+
+    assert(svcs[3].service_type == "urn:upnp-org:service:WANPPPConnection:1");
+    assert(svcs[3].priority_rank == 3);
+    assert(svcs[3].control_url == "http://192.168.1.1:5000/ctl/legacy_ppp");
+
+    assert(svcs[4].service_type ==
+           "urn:schemas-upnp-org:service:WANIPConnection:0");
+    assert(svcs[4].priority_rank == 4);
+    assert(svcs[4].control_url == "http://192.168.1.1:5000/igd/ctl/legacy_ip0");
+  }
+
+  // Floating-gateway host rewrite.
+  {
+    assert(RewriteUrlHostIfDifferent("http://192.168.1.254:5000/rootDesc.xml",
+                                     "192.168.1.1") ==
+           "http://192.168.1.1:5000/rootDesc.xml");
+    assert(RewriteUrlHostIfDifferent("http://192.168.1.1:5000/rootDesc.xml",
+                                     "192.168.1.1") ==
+           "http://192.168.1.1:5000/rootDesc.xml");
+    assert(RewriteUrlHostIfDifferent("http://10.0.0.2/igd/desc.xml?v=2",
+                                     "10.0.0.1") ==
+           "http://10.0.0.1/igd/desc.xml?v=2");
+    // Loopback gateway must NOT rewrite non-loopback URL host.
+    assert(RewriteUrlHostIfDifferent("http://192.168.1.254:5000/rootDesc.xml",
+                                     "127.0.0.1") ==
+           "http://192.168.1.254:5000/rootDesc.xml");
+    // Loopback gateway DOES rewrite another loopback URL host.
+    assert(RewriteUrlHostIfDifferent("http://127.0.0.2:5000/rootDesc.xml",
+                                     "127.0.0.1") ==
+           "http://127.0.0.1:5000/rootDesc.xml");
+  }
+
+  // <1024 privileged & wildcard (0) port protection.
+  {
+    for (uint16_t bad : {uint16_t{0}, uint16_t{1}, uint16_t{80}, uint16_t{443},
+                         uint16_t{1023}}) {
+      const uint16_t safe = SanitizeUpnpExternalPort(bad);
+      assert(safe >= 1024 && safe <= 65534);
+    }
+    assert(SanitizeUpnpExternalPort(1024) == 1024);
+    assert(SanitizeUpnpExternalPort(54321) == 54321);
+    assert(SanitizeUpnpExternalPort(65535) == 65535);
+  }
+
+  std::cout << "[PASS] TestUpnpXmlAndUrlHelpers\n";
+}
+
+void TestConcurrentThreeProtocolProbe() {
+  // Mock PCP ANNOUNCE + NAT-PMP PublicAddr gateway.
+  std::atomic<bool> force_pcp_addr_mismatch{false};
+  MockUdpGateway pxp_gw(
+      [&](const uint8_t* data, size_t len) -> std::vector<uint8_t> {
+        // PCP ANNOUNCE request (24 bytes, ver=2, op=0).
+        if (len >= 24 && data[0] == 2 && data[1] == 0) {
+          std::vector<uint8_t> resp(24, 0);
+          resp[0] = 2;
+          resp[1] = 0x80;
+          resp[3] = force_pcp_addr_mismatch.load(std::memory_order_acquire)
+                        ? 12
+                        : 0;
+          WriteBe32(resp.data() + 8, 12345);
+          return resp;
+        }
+        // NAT-PMP Public Address request (2 bytes, ver=0, op=0).
+        if (len == 2 && data[0] == 0 && data[1] == 0) {
+          std::vector<uint8_t> resp(12, 0);
+          resp[0] = 0;
+          resp[1] = 0x80;
+          WriteBe16(resp.data() + 2, 0);
+          WriteBe32(resp.data() + 4, 5678);
+          resp[8] = 203;
+          resp[9] = 0;
+          resp[10] = 113;
+          resp[11] = 10;
+          return resp;
+        }
+        return {};
+      });
+
+  // Mock UPnP SSDP server sending IGD:1 immediately, then IGD:2 after 15ms
+  // from an alternate ephemeral UDP source port (validating 50ms aggregation
+  // window, alternate source port demux, IGD:2 > IGD:1 sorting, and dedup).
+  MockMultiReplyUdpServer ssdp_gw(
+      [](int fd, const sockaddr_in& peer, socklen_t peer_len,
+         const uint8_t* data, size_t len) {
+        const std::string req(reinterpret_cast<const char*>(data), len);
+        if (req.find("M-SEARCH") == std::string::npos) return;
+
+        const std::string reply_igd1 =
+            "HTTP/1.1 200 OK\r\n"
+            "LOCATION: http://127.0.0.1:5001/igd1.xml\r\n"
+            "SERVER: MockRouter/1.0 UPnP/1.0\r\n"
+            "USN: uuid:router-a::urn:schemas-upnp-org:device:"
+            "InternetGatewayDevice:1\r\n\r\n";
+        (void)sendto(fd, reply_igd1.data(), reply_igd1.size(), 0,
+                     reinterpret_cast<const sockaddr*>(&peer), peer_len);
+
+        // Delayed second reply (15ms) from an alternate UDP source port with
+        // IGD:2 plus a duplicate (location, server) carrying IGD:1.
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        int alt_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (alt_fd >= 0) {
+          const std::string reply_igd2 =
+              "HTTP/1.1 200 OK\r\n"
+              "location: http://127.0.0.1:5002/igd2.xml\r\n"
+              "server: MockRouter/2.0 UPnP/1.1\r\n"
+              "usn: uuid:router-a::urn:schemas-upnp-org:device:"
+              "InternetGatewayDevice:2\r\n\r\n";
+          const std::string reply_igd2_dup =
+              "HTTP/1.1 200 OK\r\n"
+              "LOCATION: http://127.0.0.1:5002/igd2.xml\r\n"
+              "SERVER: MockRouter/2.0 UPnP/1.1\r\n"
+              "USN: uuid:router-a::urn:schemas-upnp-org:device:"
+              "InternetGatewayDevice:1\r\n\r\n";
+          (void)sendto(alt_fd, reply_igd2.data(), reply_igd2.size(), 0,
+                       reinterpret_cast<const sockaddr*>(&peer), peer_len);
+          (void)sendto(alt_fd, reply_igd2_dup.data(), reply_igd2_dup.size(), 0,
+                       reinterpret_cast<const sockaddr*>(&peer), peer_len);
+          close(alt_fd);
+        }
+      });
+
+  {
+    PortMappingClient client("127.0.0.1", pxp_gw.port(), 400, ssdp_gw.port());
+    const auto res = client.ProbeServices("127.0.0.1", 250);
+    assert(res.gateway_ip == "127.0.0.1");
+    assert(res.pcp == true);
+    assert(res.pmp == true);
+    assert(res.upnp == true);
+    assert(res.upnp_devices.size() == 2);
+    assert(res.upnp_devices[0].usn.find("InternetGatewayDevice:2") !=
+           std::string::npos);
+    assert(res.upnp_devices[0].location == "http://127.0.0.1:5002/igd2.xml");
+    assert(res.upnp_devices[1].usn.find("InternetGatewayDevice:1") !=
+           std::string::npos);
+    assert(res.upnp_devices[1].location == "http://127.0.0.1:5001/igd1.xml");
+  }
+
+  // Verify PCP ADDRESS_MISMATCH (12) keeps res.pcp == false.
+  {
+    force_pcp_addr_mismatch.store(true, std::memory_order_release);
+    PortMappingClient client("127.0.0.1", pxp_gw.port(), 400, ssdp_gw.port());
+    const auto res = client.ProbeServices("127.0.0.1", 120);
+    assert(res.pcp == false);
+    assert(res.pmp == true);
+    assert(res.upnp == true);
+  }
+
+  std::cout << "[PASS] TestConcurrentThreeProtocolProbe\n";
+}
+
+void TestMockUpnpIgdV2AddAnyAndRelease() {
+  std::atomic<int> call_seq{0};
+  std::atomic<int> status_calls{0};
+  std::atomic<int> ext_ip_seq{0};
+  std::atomic<int> add_any_seq{0};
+  std::atomic<int> delete_calls{0};
+  std::atomic<int> renew_preserved_port_calls{0};
+
+  MockHttpSoapServer soap_server(
+      [&](const MockHttpSoapServer::Request& req)
+          -> MockHttpSoapServer::Response {
+        if (req.method == "GET" && req.path == "/rootDesc.xml") {
+          const std::string xml = R"(<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:2</deviceType>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:WANIPConnection:2</serviceType>
+        <controlURL>/ctl/IPConn2</controlURL>
+      </service>
+    </serviceList>
+  </device>
+</root>)";
+          return {200, xml};
+        }
+        if (req.method == "POST" && req.path == "/ctl/IPConn2") {
+          if (req.soap_action.find("#GetStatusInfo") != std::string::npos) {
+            ++status_calls;
+            return {200,
+                    "<s:Envelope><s:Body><u:GetStatusInfoResponse>"
+                    "<NewConnectionStatus>Connected</NewConnectionStatus>"
+                    "<NewLastConnectionError>ERROR_NONE</NewLastConnectionError>"
+                    "<NewUptime>999</NewUptime>"
+                    "</u:GetStatusInfoResponse></s:Body></s:Envelope>"};
+          }
+          if (req.soap_action.find("#GetExternalIPAddress") !=
+              std::string::npos) {
+            const int seq = ++call_seq;
+            if (ext_ip_seq.load() == 0) ext_ip_seq.store(seq);
+            return {200,
+                    "<s:Envelope><s:Body><u:GetExternalIPAddressResponse>"
+                    "<NewExternalIPAddress>198.51.100.77</NewExternalIPAddress>"
+                    "</u:GetExternalIPAddressResponse></s:Body></s:Envelope>"};
+          }
+          if (req.soap_action.find("#AddAnyPortMapping") != std::string::npos) {
+            const int seq = ++call_seq;
+            if (add_any_seq.load() == 0) add_any_seq.store(seq);
+            assert(req.body.find("<NewProtocol>UDP</NewProtocol>") !=
+                   std::string::npos);
+            assert(req.body.find(
+                       "<NewPortMappingDescription>crossdesk-portmap"
+                       "</NewPortMappingDescription>") != std::string::npos);
+            if (ExtractXmlTagValue(req.body, "NewExternalPort") == "54321") {
+              ++renew_preserved_port_calls;
+            }
+            return {200,
+                    "<s:Envelope><s:Body><u:AddAnyPortMappingResponse>"
+                    "<NewReservedPort>54321</NewReservedPort>"
+                    "</u:AddAnyPortMappingResponse></s:Body></s:Envelope>"};
+          }
+          if (req.soap_action.find("#DeletePortMapping") != std::string::npos) {
+            assert(ExtractXmlTagValue(req.body, "NewExternalPort") == "54321");
+            assert(ExtractXmlTagValue(req.body, "NewProtocol") == "UDP");
+            ++delete_calls;
+            return {200,
+                    "<s:Envelope><s:Body><u:DeletePortMappingResponse/>"
+                    "</s:Body></s:Envelope>"};
+          }
+        }
+        return {404, ""};
+      });
+
+  const std::string location =
+      "http://127.0.0.1:" + std::to_string(soap_server.port()) +
+      "/rootDesc.xml";
+  MockMultiReplyUdpServer ssdp_gw(
+      [location](int fd, const sockaddr_in& peer, socklen_t peer_len,
+                 const uint8_t* data, size_t len) {
+        const std::string req(reinterpret_cast<const char*>(data), len);
+        if (req.find("M-SEARCH") == std::string::npos) return;
+        const std::string reply =
+            "HTTP/1.1 200 OK\r\n"
+            "LOCATION: " +
+            location +
+            "\r\n"
+            "SERVER: MockIGDv2/2.0\r\n"
+            "USN: uuid:mock-igd2::urn:schemas-upnp-org:device:"
+            "InternetGatewayDevice:2\r\n\r\n";
+        (void)sendto(fd, reply.data(), reply.size(), 0,
+                     reinterpret_cast<const sockaddr*>(&peer), peer_len);
+      });
+
+  // Closed port for PCP/NAT-PMP so MapUdpPort falls back to UPnP.
+  const uint16_t closed_pxp_port = FindClosedLoopbackUdpPort();
+  PortMappingClient client("127.0.0.1", closed_pxp_port, 200, ssdp_gw.port());
+
+  auto lease = client.MapUdpPort("127.0.0.1", 51234, 300);
+  assert(lease.has_value());
+  assert(lease->valid());
+  assert(lease->protocol == PortMappingProtocol::Upnp);
+  assert(lease->gateway_ip == "127.0.0.1");
+  assert(lease->external_ip == "198.51.100.77");
+  assert(lease->external_port == 54321);
+  assert(lease->internal_port == 51234);
+  assert(lease->external_is_public == true);
+  assert(lease->upnp_service_type ==
+         "urn:schemas-upnp-org:service:WANIPConnection:2");
+  assert(lease->upnp_control_url.find("/ctl/IPConn2") != std::string::npos);
+  assert(status_calls.load() >= 1);
+  // GetExternalIPAddress MUST happen before AddAnyPortMapping.
+  assert(ext_ip_seq.load() > 0 && add_any_seq.load() > ext_ip_seq.load());
+
+  // Verify UPnP auto-renew preserves prev_external_port (54321).
+  {
+    std::promise<void> renewed_once;
+    auto fut = renewed_once.get_future();
+    std::atomic<bool> done{false};
+    client.StartAutoRenew("127.0.0.1", 51234, *lease, 40,
+                          [&](const PortMappingLease& updated, uint32_t count) {
+                            assert(updated.protocol == PortMappingProtocol::Upnp);
+                            assert(updated.external_port == 54321);
+                            if (count >= 1 && !done.exchange(true)) {
+                              renewed_once.set_value();
+                            }
+                          });
+    assert(fut.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    client.StopAutoRenew();
+    assert(renew_preserved_port_calls.load() >= 1);
+  }
+
+  // ReleaseMapping sends SOAP DeletePortMapping.
+  assert(client.ReleaseMapping(*lease, "127.0.0.1") == true);
+  assert(delete_calls.load() == 1);
+
+  std::cout << "[PASS] TestMockUpnpIgdV2AddAnyAndRelease\n";
+}
+
+void TestMockUpnpError725PermanentLeaseFallback() {
+  std::atomic<int> non_zero_attempts{0};
+  std::atomic<int> zero_lease_attempts{0};
+
+  MockHttpSoapServer soap_server(
+      [&](const MockHttpSoapServer::Request& req)
+          -> MockHttpSoapServer::Response {
+        if (req.method == "GET" && req.path == "/rootDesc.xml") {
+          const std::string xml = R"(<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+        <controlURL>/ctl/IPConn1</controlURL>
+      </service>
+    </serviceList>
+  </device>
+</root>)";
+          return {200, xml};
+        }
+        if (req.method == "POST" && req.path == "/ctl/IPConn1") {
+          if (req.soap_action.find("#GetStatusInfo") != std::string::npos) {
+            return {200,
+                    "<s:Envelope><s:Body><u:GetStatusInfoResponse>"
+                    "<NewConnectionStatus>Up</NewConnectionStatus>"
+                    "</u:GetStatusInfoResponse></s:Body></s:Envelope>"};
+          }
+          if (req.soap_action.find("#GetExternalIPAddress") !=
+              std::string::npos) {
+            // Return CGNAT 100.64.x.x to also verify CGNAT is allowed with
+            // external_is_public == false.
+            return {200,
+                    "<s:Envelope><s:Body><u:GetExternalIPAddressResponse>"
+                    "<NewExternalIPAddress>100.64.22.33</NewExternalIPAddress>"
+                    "</u:GetExternalIPAddressResponse></s:Body></s:Envelope>"};
+          }
+          if (req.soap_action.find("#AddPortMapping") != std::string::npos) {
+            const std::string dur =
+                ExtractXmlTagValue(req.body, "NewLeaseDuration");
+            if (dur != "0") {
+              ++non_zero_attempts;
+              return {500,
+                      "<s:Envelope><s:Body><s:Fault>"
+                      "<detail><UPnPError>"
+                      "<errorCode>725</errorCode>"
+                      "<errorDescription>OnlyPermanentLeasesSupported"
+                      "</errorDescription>"
+                      "</UPnPError></detail>"
+                      "</s:Fault></s:Body></s:Envelope>"};
+            }
+            ++zero_lease_attempts;
+            return {200,
+                    "<s:Envelope><s:Body><u:AddPortMappingResponse/>"
+                    "</s:Body></s:Envelope>"};
+          }
+        }
+        return {404, ""};
+      });
+
+  const std::string location =
+      "http://127.0.0.1:" + std::to_string(soap_server.port()) +
+      "/rootDesc.xml";
+  MockMultiReplyUdpServer ssdp_gw(
+      [location](int fd, const sockaddr_in& peer, socklen_t peer_len,
+                 const uint8_t* data, size_t len) {
+        const std::string req(reinterpret_cast<const char*>(data), len);
+        if (req.find("M-SEARCH") == std::string::npos) return;
+        const std::string reply =
+            "HTTP/1.1 200 OK\r\n"
+            "LOCATION: " +
+            location +
+            "\r\n"
+            "SERVER: MikroTik-Mock/1.0\r\n"
+            "USN: uuid:mikrotik::urn:schemas-upnp-org:device:"
+            "InternetGatewayDevice:1\r\n\r\n";
+        (void)sendto(fd, reply.data(), reply.size(), 0,
+                     reinterpret_cast<const sockaddr*>(&peer), peer_len);
+      });
+
+  const uint16_t closed_pxp_port = FindClosedLoopbackUdpPort();
+  PortMappingClient client("127.0.0.1", closed_pxp_port, 200, ssdp_gw.port());
+
+  // Probe first so MapUdpPort exercises the 5s negative PCP/PMP fast-skip path!
+  const auto probe = client.ProbeServices("127.0.0.1", 120);
+  assert(!probe.pcp && !probe.pmp && probe.upnp);
+
+  auto lease = client.MapUdpPort("127.0.0.1", 52345, 300);
+  assert(lease.has_value());
+  assert(lease->valid());
+  assert(lease->protocol == PortMappingProtocol::Upnp);
+  assert(lease->external_ip == "100.64.22.33");
+  assert(lease->external_is_public == false);
+  assert(lease->external_port == 52345);
+  assert(lease->lifetime_sec == 300);
+  assert(non_zero_attempts.load() == 1);
+  assert(zero_lease_attempts.load() == 1);
+
+  // Also verify 4-tier UPnP service selection (prefer Connected + public IP
+  // over Connected + private IP) and rejection of 0.0.0.0 before AddPortMapping.
+  {
+    std::atomic<int> private_add_calls{0};
+    std::atomic<int> public_add_calls{0};
+    std::atomic<int> zero_ip_add_calls{0};
+
+    MockHttpSoapServer multi_svc_server(
+        [&](const MockHttpSoapServer::Request& req)
+            -> MockHttpSoapServer::Response {
+          if (req.method == "GET" && req.path == "/multi.xml") {
+            const std::string xml = R"(<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:WANIPConnection:2</serviceType>
+        <controlURL>/ctl/priv</controlURL>
+      </service>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+        <controlURL>/ctl/pub</controlURL>
+      </service>
+    </serviceList>
+  </device>
+</root>)";
+            return {200, xml};
+          }
+          if (req.method == "GET" && req.path == "/zeroip.xml") {
+            const std::string xml = R"(<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <device>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>
+        <controlURL>/ctl/zero</controlURL>
+      </service>
+    </serviceList>
+  </device>
+</root>)";
+            return {200, xml};
+          }
+          if (req.path == "/ctl/priv") {
+            if (req.soap_action.find("#GetStatusInfo") != std::string::npos) {
+              return {200,
+                      "<s:Envelope><s:Body><u:GetStatusInfoResponse>"
+                      "<NewConnectionStatus>Connected</NewConnectionStatus>"
+                      "</u:GetStatusInfoResponse></s:Body></s:Envelope>"};
+            }
+            if (req.soap_action.find("#GetExternalIPAddress") !=
+                std::string::npos) {
+              return {200,
+                      "<s:Envelope><s:Body><u:GetExternalIPAddressResponse>"
+                      "<NewExternalIPAddress>192.168.10.2</NewExternalIPAddress>"
+                      "</u:GetExternalIPAddressResponse></s:Body></s:Envelope>"};
+            }
+            ++private_add_calls;
+            return {200, "<s:Envelope><s:Body/></s:Envelope>"};
+          }
+          if (req.path == "/ctl/pub") {
+            if (req.soap_action.find("#GetStatusInfo") != std::string::npos) {
+              return {200,
+                      "<s:Envelope><s:Body><u:GetStatusInfoResponse>"
+                      "<NewConnectionStatus>Connected</NewConnectionStatus>"
+                      "</u:GetStatusInfoResponse></s:Body></s:Envelope>"};
+            }
+            if (req.soap_action.find("#GetExternalIPAddress") !=
+                std::string::npos) {
+              return {200,
+                      "<s:Envelope><s:Body><u:GetExternalIPAddressResponse>"
+                      "<NewExternalIPAddress>203.0.113.88</NewExternalIPAddress>"
+                      "</u:GetExternalIPAddressResponse></s:Body></s:Envelope>"};
+            }
+            if (req.soap_action.find("#AddPortMapping") != std::string::npos) {
+              ++public_add_calls;
+              // Also exercise SOAP fault 402 permanent lease fallback.
+              if (ExtractXmlTagValue(req.body, "NewLeaseDuration") != "0") {
+                return {500,
+                        "<s:Envelope><s:Body><s:Fault><detail><UPnPError>"
+                        "<errorCode>402</errorCode>"
+                        "</UPnPError></detail></s:Fault></s:Body></s:Envelope>"};
+              }
+              return {200,
+                      "<s:Envelope><s:Body><u:AddPortMappingResponse/>"
+                      "</s:Body></s:Envelope>"};
+            }
+          }
+          if (req.path == "/ctl/zero") {
+            if (req.soap_action.find("#GetStatusInfo") != std::string::npos) {
+              return {200,
+                      "<s:Envelope><s:Body><u:GetStatusInfoResponse>"
+                      "<NewConnectionStatus>Connected</NewConnectionStatus>"
+                      "</u:GetStatusInfoResponse></s:Body></s:Envelope>"};
+            }
+            if (req.soap_action.find("#GetExternalIPAddress") !=
+                std::string::npos) {
+              return {200,
+                      "<s:Envelope><s:Body><u:GetExternalIPAddressResponse>"
+                      "<NewExternalIPAddress>0.0.0.0</NewExternalIPAddress>"
+                      "</u:GetExternalIPAddressResponse></s:Body></s:Envelope>"};
+            }
+            ++zero_ip_add_calls;
+            return {200, "<s:Envelope><s:Body/></s:Envelope>"};
+          }
+          return {404, ""};
+        });
+
+    std::atomic<bool> serve_zero_ip{false};
+    const std::string base_http =
+        "http://127.0.0.1:" + std::to_string(multi_svc_server.port());
+    MockMultiReplyUdpServer multi_ssdp(
+        [&](int fd, const sockaddr_in& peer, socklen_t peer_len,
+            const uint8_t* data, size_t len) {
+          const std::string req(reinterpret_cast<const char*>(data), len);
+          if (req.find("M-SEARCH") == std::string::npos) return;
+          const std::string loc =
+              base_http +
+              (serve_zero_ip.load(std::memory_order_acquire) ? "/zeroip.xml"
+                                                             : "/multi.xml");
+          const std::string reply =
+              "HTTP/1.1 200 OK\r\nLOCATION: " + loc +
+              "\r\nSERVER: MultiSvc/1.0\r\n"
+              "USN: uuid:multi::urn:schemas-upnp-org:device:"
+              "InternetGatewayDevice:2\r\n\r\n";
+          (void)sendto(fd, reply.data(), reply.size(), 0,
+                       reinterpret_cast<const sockaddr*>(&peer), peer_len);
+        });
+
+    PortMappingClient multi_client("127.0.0.1", closed_pxp_port, 200,
+                                   multi_ssdp.port());
+    auto multi_lease = multi_client.MapUdpPort("127.0.0.1", 53456, 300);
+    assert(multi_lease.has_value() && multi_lease->valid());
+    assert(multi_lease->protocol == PortMappingProtocol::Upnp);
+    assert(multi_lease->external_ip == "203.0.113.88");
+    assert(multi_lease->external_is_public == true);
+    assert(private_add_calls.load() == 0);
+    assert(public_add_calls.load() == 2);  // 1st failed with 402, 2nd succeeded
+
+    // Zero external IP (0.0.0.0) must be rejected BEFORE AddPortMapping.
+    serve_zero_ip.store(true, std::memory_order_release);
+    multi_client.NoteNetworkDown();
+    auto zero_lease = multi_client.MapUdpPort("127.0.0.1", 53457, 300);
+    assert(!zero_lease.has_value());
+    assert(zero_ip_add_calls.load() == 0);
+  }
+
+  std::cout << "[PASS] TestMockUpnpError725PermanentLeaseFallback\n";
+}
+
+void TestPortMappingNoteNetworkDown() {
+  std::atomic<int> pcp_probe_packets{0};
+  std::atomic<int> pmp_probe_packets{0};
+  std::atomic<int> release_packets{0};
+
+  MockUdpGateway pxp_gw(
+      [&](const uint8_t* data, size_t len) -> std::vector<uint8_t> {
+        if (len >= 24 && data[0] == 2 && data[1] == 0) {
+          ++pcp_probe_packets;
+          std::vector<uint8_t> resp(24, 0);
+          resp[0] = 2;
+          resp[1] = 0x80;
+          resp[3] = 0;
+          WriteBe32(resp.data() + 8, 900);
+          return resp;
+        }
+        if (len == 2 && data[0] == 0 && data[1] == 0) {
+          ++pmp_probe_packets;
+          std::vector<uint8_t> resp(12, 0);
+          resp[0] = 0;
+          resp[1] = 0x80;
+          WriteBe16(resp.data() + 2, 0);
+          WriteBe32(resp.data() + 4, 900);
+          resp[8] = 198;
+          resp[9] = 51;
+          resp[10] = 100;
+          resp[11] = 44;
+          return resp;
+        }
+        if (len >= 60 && data[0] == 2 && data[1] == 1 &&
+            ReadBe32(data + 4) == 0) {
+          ++release_packets;
+        }
+        return {};
+      });
+
+  std::atomic<int> ssdp_probe_packets{0};
+  MockMultiReplyUdpServer ssdp_gw(
+      [&](int fd, const sockaddr_in& peer, socklen_t peer_len,
+          const uint8_t* data, size_t len) {
+        const std::string req(reinterpret_cast<const char*>(data), len);
+        if (req.find("M-SEARCH") == std::string::npos) return;
+        ++ssdp_probe_packets;
+        const std::string reply =
+            "HTTP/1.1 200 OK\r\n"
+            "LOCATION: http://127.0.0.1:5999/rootDesc.xml\r\n"
+            "SERVER: MockRouter/1.0\r\n"
+            "USN: uuid:netdown::urn:schemas-upnp-org:device:"
+            "InternetGatewayDevice:2\r\n\r\n";
+        (void)sendto(fd, reply.data(), reply.size(), 0,
+                     reinterpret_cast<const sockaddr*>(&peer), peer_len);
+      });
+
+  PortMappingClient client("127.0.0.1", pxp_gw.port(), 400, ssdp_gw.port());
+
+  // First probe populates 10-minute positive service caches.
+  const auto p1 = client.ProbeServices("127.0.0.1", 250);
+  assert(p1.pcp && p1.pmp && p1.upnp);
+  assert(pcp_probe_packets.load() == 1);
+  assert(pmp_probe_packets.load() == 1);
+  assert(ssdp_probe_packets.load() == 1);
+
+  // Second probe immediately serves from cache without sending packets.
+  const auto t_cached = std::chrono::steady_clock::now();
+  const auto p2 = client.ProbeServices("127.0.0.1", 250);
+  const auto cached_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - t_cached)
+          .count();
+  assert(p2.pcp && p2.pmp && p2.upnp);
+  assert(cached_ms < 50);
+  assert(pcp_probe_packets.load() == 1);
+  assert(pmp_probe_packets.load() == 1);
+  assert(ssdp_probe_packets.load() == 1);
+
+  // NoteNetworkDown() clears caches cleanly without hanging or sending release.
+  const auto t_down = std::chrono::steady_clock::now();
+  client.NoteNetworkDown();
+  const auto down_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - t_down)
+          .count();
+  assert(down_ms < 50);
+  assert(release_packets.load() == 0);
+
+  // Next probe after NoteNetworkDown() must re-probe over the network.
+  const auto p3 = client.ProbeServices("127.0.0.1", 250);
+  assert(p3.pcp && p3.pmp && p3.upnp);
+  assert(pcp_probe_packets.load() == 2);
+  assert(pmp_probe_packets.load() == 2);
+  assert(ssdp_probe_packets.load() == 2);
+
+  std::cout << "[PASS] TestPortMappingNoteNetworkDown\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1138,6 +2101,11 @@ int main() {
   TestMockPcpWrongNonceRejected();
   TestDnsTxtDiscovery();
   TestPortMappingAutoRenewLifecycle();
+  TestUpnpXmlAndUrlHelpers();
+  TestConcurrentThreeProtocolProbe();
+  TestMockUpnpIgdV2AddAnyAndRelease();
+  TestMockUpnpError725PermanentLeaseFallback();
+  TestPortMappingNoteNetworkDown();
   std::cout << "ALL P2P INFRA TESTS PASSED!\n";
   return 0;
 }

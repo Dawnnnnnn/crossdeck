@@ -94,6 +94,13 @@ class NetTrafficStatsCache {
                                     std::memory_order_relaxed);
     multi_egress_ip_count_.store(stats.multi_egress_ip_count,
                                  std::memory_order_relaxed);
+    captive_portal_detected_.store(stats.captive_portal_detected,
+                                   std::memory_order_relaxed);
+    path_mtu_.store(stats.path_mtu, std::memory_order_relaxed);
+    roam_rebind_count_.store(stats.roam_rebind_count,
+                             std::memory_order_relaxed);
+    port_mapping_injected_.store(stats.port_mapping_injected,
+                                 std::memory_order_relaxed);
     connection_latency_.Update(stats.rtt_ms);
     last_report_ms_.store(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -148,6 +155,13 @@ class NetTrafficStatsCache {
         port_mapping_renew_count_.load(std::memory_order_relaxed);
     stats.multi_egress_ip_count =
         multi_egress_ip_count_.load(std::memory_order_relaxed);
+    stats.captive_portal_detected =
+        captive_portal_detected_.load(std::memory_order_relaxed);
+    stats.path_mtu = path_mtu_.load(std::memory_order_relaxed);
+    stats.roam_rebind_count =
+        roam_rebind_count_.load(std::memory_order_relaxed);
+    stats.port_mapping_injected =
+        port_mapping_injected_.load(std::memory_order_relaxed);
     return stats;
   }
 
@@ -245,6 +259,10 @@ class NetTrafficStatsCache {
   std::atomic<MiniRtcRoutePreference> route_preference_{MiniRtcRouteAuto};
   std::atomic<uint32_t> port_mapping_renew_count_{0};
   std::atomic<uint32_t> multi_egress_ip_count_{0};
+  std::atomic<bool> captive_portal_detected_{false};
+  std::atomic<uint32_t> path_mtu_{0};
+  std::atomic<uint32_t> roam_rebind_count_{0};
+  std::atomic<bool> port_mapping_injected_{false};
   std::atomic<int64_t> last_report_ms_{0};
   ConnectionLatencyStats connection_latency_;
   mutable std::mutex text_mutex_;

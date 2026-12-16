@@ -1,0 +1,430 @@
+/*
+ * @Author: DI JUNKUN
+ * @Date: 2026-12-16
+ * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
+ */
+
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+#include "path_intelligence.h"
+
+namespace {
+
+using namespace minirtc;
+
+bool HasEndpoint(const std::vector<TrackedEndpoint>& eps, const std::string& ip,
+                 uint16_t port) {
+  return std::any_of(eps.begin(), eps.end(), [&](const TrackedEndpoint& e) {
+    return e.ip == ip && e.port == port;
+  });
+}
+
+void TestEndpointStabilityTracker() {
+  EndpointStabilityTracker tracker;
+  assert(tracker.Size() == 0);
+
+  // 1. Retention across transient STUN drops.
+  auto active = tracker.Update({{"203.0.113.10", 40001, "stun"}}, 1000);
+  assert(tracker.Size() == 1);
+  assert(active.size() == 1);
+  assert(HasEndpoint(active, "203.0.113.10", 40001));
+
+  // Transient drop (empty current list) still retains cached endpoint.
+  active = tracker.Update({}, 50000);
+  assert(tracker.Size() == 1);
+  assert(active.size() == 1);
+  assert(HasEndpoint(active, "203.0.113.10", 40001));
+
+  // Refresh extends lifetime past original expiry (1000 + 310000 = 311000).
+  active = tracker.Update({{"203.0.113.10", 40001, "stun"}}, 200000);
+  assert(tracker.Size() == 1);
+  active = tracker.Update({}, 400000);
+  assert(tracker.Size() == 1);
+  assert(HasEndpoint(active, "203.0.113.10", 40001));
+
+  // Just before 5m10s expiry (200000 + 310000 - 1 = 509999) -> still alive.
+  active = tracker.Update({}, 509999);
+  assert(tracker.Size() == 1);
+  assert(HasEndpoint(active, "203.0.113.10", 40001));
+
+  // At 5m10s expiry (200000 + 310000 = 510000) -> evicted.
+  active = tracker.Update({}, 510000);
+  assert(tracker.Size() == 0);
+  assert(active.empty());
+
+  // 2. Max-6-per-IP oldest eviction.
+  tracker.Clear();
+  for (uint16_t i = 0; i < 6; ++i) {
+    active = tracker.Update(
+        {{"203.0.113.5", static_cast<uint16_t>(40001 + i), "stun"}},
+        1000 + static_cast<int64_t>(i) * 100);
+    assert(tracker.Size() == static_cast<size_t>(i + 1));
+  }
+  assert(tracker.Size() == EndpointStabilityTracker::kDefaultMaxPortsPerIp);
+
+  // Inserting 7th port for the same IP evicts oldest (40001).
+  active = tracker.Update({{"203.0.113.5", 40007, "portmap"}}, 2000);
+  assert(tracker.Size() == 6);
+  assert(!HasEndpoint(active, "203.0.113.5", 40001));
+  for (uint16_t p = 40002; p <= 40007; ++p) {
+    assert(HasEndpoint(active, "203.0.113.5", p));
+  }
+
+  // Another IP has its own independent 6-port budget.
+  active = tracker.Update({{"198.51.100.9", 50001, "static-hint"}}, 2100);
+  assert(tracker.Size() == 7);
+  assert(HasEndpoint(active, "198.51.100.9", 50001));
+  assert(HasEndpoint(active, "203.0.113.5", 40002));
+
+  tracker.Clear();
+  assert(tracker.Size() == 0);
+
+  std::cout << "[PASS] TestEndpointStabilityTracker\n";
+}
+
+void TestIsBetterPathScoring() {
+  // Address scope classification (IPv4 & IPv6).
+  assert(ClassifyAddressScope("127.0.0.1") == AddressScope::Loopback);
+  assert(ClassifyAddressScope("::1") == AddressScope::Loopback);
+  assert(ClassifyAddressScope("169.254.12.34") == AddressScope::LinkLocal);
+  assert(ClassifyAddressScope("fe80::1%en0") == AddressScope::LinkLocal);
+  assert(ClassifyAddressScope("10.0.0.5") == AddressScope::Private);
+  assert(ClassifyAddressScope("172.16.20.1") == AddressScope::Private);
+  assert(ClassifyAddressScope("192.168.1.42") == AddressScope::Private);
+  assert(ClassifyAddressScope("fd12:3456:789a::1") == AddressScope::Private);
+  assert(ClassifyAddressScope("::ffff:192.168.1.42") == AddressScope::Private);
+  assert(ClassifyAddressScope("203.0.113.10") == AddressScope::Public);
+  assert(ClassifyAddressScope("2001:db8::1") == AddressScope::Public);
+
+  // 1. Direct always beats Relay (even if relay RTT is lower).
+  {
+    PathCandidateQuality direct{"203.0.113.1", 40000, false, false, 4, 80.0,
+                                1200};
+    PathCandidateQuality relay{"198.51.100.1", 3478, true, false, 4, 10.0,
+                               1200};
+    assert(IsBetterPath(direct, relay));
+    assert(!IsBetterPath(relay, direct));
+  }
+
+  // 2. Direct UDP beats Direct TCP unless UDP RTT is unknown or >3x TCP.
+  {
+    PathCandidateQuality udp_ok{"203.0.113.1", 40000, false, false, 4, 45.0,
+                                1200};
+    PathCandidateQuality tcp_ok{"203.0.113.1", 40000, false, true, 4, 20.0,
+                                1200};
+    assert(IsBetterPath(udp_ok, tcp_ok));
+    assert(!IsBetterPath(tcp_ok, udp_ok));
+
+    PathCandidateQuality udp_bad{"203.0.113.1", 40000, false, false, 4, 70.0,
+                                 1200};
+    assert(!IsBetterPath(udp_bad, tcp_ok));
+    assert(IsBetterPath(tcp_ok, udp_bad));
+
+    PathCandidateQuality udp_unknown{"203.0.113.1", 40000, false, false, 4,
+                                     -1.0, 1200};
+    assert(!IsBetterPath(udp_unknown, tcp_ok));
+    assert(IsBetterPath(tcp_ok, udp_unknown));
+  }
+
+  // 3. LAN Private (+20) beats Public Hairpin when latencies are close.
+  {
+    PathCandidateQuality lan{"192.168.1.20", 40000, false, false, 4, 6.0, 1200};
+    PathCandidateQuality pub_hairpin{"203.0.113.20", 40000, false, false, 4,
+                                     5.0, 1200};
+    assert(IsBetterPath(lan, pub_hairpin));
+    assert(!IsBetterPath(pub_hairpin, lan));
+  }
+
+  // 4. IPv6 (+10) wins when RTT is close (22ms vs 20ms).
+  {
+    PathCandidateQuality v6{"2001:db8::1", 40000, false, false, 6, 22.0, 1200};
+    PathCandidateQuality v4{"203.0.113.1", 40000, false, false, 4, 20.0, 1200};
+    assert(IsBetterPath(v6, v4));
+    assert(!IsBetterPath(v4, v6));
+  }
+
+  // 5. Fast IPv4 (20ms) beats detour IPv6 (180ms).
+  {
+    PathCandidateQuality fast_v4{"203.0.113.1", 40000, false, false, 4, 20.0,
+                                 1200};
+    PathCandidateQuality slow_v6{"2001:db8::1", 40000, false, false, 6, 180.0,
+                                 1200};
+    assert(IsBetterPath(fast_v4, slow_v6));
+    assert(!IsBetterPath(slow_v6, fast_v4));
+  }
+
+  // 6. Hysteresis (2% relative AND >=3ms absolute) prevents flapping on tie.
+  {
+    PathCandidateQuality cur{"203.0.113.1", 40000, false, false, 4, 20.0, 1200};
+    PathCandidateQuality tiny_gain{"203.0.113.2", 40001, false, false, 4, 19.7,
+                                   1200};
+    PathCandidateQuality real_gain{"203.0.113.2", 40001, false, false, 4, 15.0,
+                                   1200};
+    assert(!IsBetterPath(tiny_gain, cur));
+    assert(IsBetterPath(real_gain, cur));
+
+    // >= 3ms absolute but < 2% relative (200ms -> 196.5ms = 1.75%) -> rejected.
+    PathCandidateQuality high_rtt{"203.0.113.1", 40000, false, false, 4, 200.0,
+                                  1200};
+    PathCandidateQuality sub_2pct{"203.0.113.2", 40001, false, false, 4, 196.5,
+                                  1200};
+    assert(!IsBetterPath(sub_2pct, high_rtt));
+
+    // >= 2% relative but < 3ms absolute (10ms -> 8ms = 20%, 2ms) -> rejected.
+    PathCandidateQuality low_rtt{"203.0.113.1", 40000, false, false, 4, 10.0,
+                                 1200};
+    PathCandidateQuality sub_3ms{"203.0.113.2", 40001, false, false, 4, 8.0,
+                                 1200};
+    assert(!IsBetterPath(sub_3ms, low_rtt));
+  }
+
+  // 7. Same-address higher MTU upgrade.
+  {
+    PathCandidateQuality base{"203.0.113.1", 40000, false, false, 4, 20.0,
+                              1200};
+    PathCandidateQuality higher_mtu{"203.0.113.1", 40000, false, false, 4, 20.0,
+                                    1440};
+    assert(IsBetterPath(higher_mtu, base));
+    assert(!IsBetterPath(base, higher_mtu));
+    assert(!IsBetterPath(base, base));
+  }
+
+  std::cout << "[PASS] TestIsBetterPathScoring\n";
+}
+
+void TestPathMtuProberAndDfFlag() {
+  // 1. Real UDP socket DF flag test.
+  {
+    assert(!SetSocketDontFragment(-1, false, true));
+
+    int fd4 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(fd4 >= 0);
+    assert(SetSocketDontFragment(static_cast<intptr_t>(fd4), false, true));
+    assert(SetSocketDontFragment(static_cast<intptr_t>(fd4), false, false));
+#ifdef _WIN32
+    closesocket(fd4);
+#else
+    close(fd4);
+#endif
+
+    int fd6 = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd6 >= 0) {
+      assert(SetSocketDontFragment(static_cast<intptr_t>(fd6), true, true));
+      assert(SetSocketDontFragment(static_cast<intptr_t>(fd6), true, false));
+#ifdef _WIN32
+      closesocket(fd6);
+#else
+      close(fd6);
+#endif
+    }
+  }
+
+  // 2. PathMtuProber state machine: 1200 -> 1440 on ACKs, immediate ceiling
+  //    clamp on EMSGSIZE(1472), payload MTU math.
+  {
+    const auto& std_sizes = PathMtuProber::StandardProbeSizes();
+    assert((std_sizes == std::vector<uint32_t>{1200, 1280, 1360, 1400, 1440,
+                                               1472}));
+
+    PathMtuProber prober;
+    assert(prober.confirmed_mtu() == 1200);
+    assert(!prober.completed());
+    const uint32_t base_v4_payload = prober.recommended_payload_mtu(false);
+    const uint32_t base_v6_payload = prober.recommended_payload_mtu(true);
+    assert(base_v4_payload < 1200 && base_v6_payload < base_v4_payload);
+    assert(base_v4_payload - base_v6_payload == 20);
+
+    auto batch1 = prober.NextProbes(0, 3);
+    assert((batch1 == std::vector<uint32_t>{1280, 1360, 1400}));
+    prober.OnProbeSent(1280, 1, 0);
+    prober.OnProbeSent(1360, 2, 0);
+    prober.OnProbeSent(1400, 3, 0);
+
+    // Next batch yields remaining sizes while batch1 is in-flight.
+    auto batch2 = prober.NextProbes(10, 3);
+    assert((batch2 == std::vector<uint32_t>{1440, 1472}));
+    prober.OnProbeSent(1440, 4, 10);
+    prober.OnProbeSent(1472, 5, 10);
+
+    // No further probes while all are in-flight.
+    assert(prober.NextProbes(20, 3).empty());
+
+    // EMSGSIZE on 1472 immediately clamps ceiling below 1472.
+    prober.OnProbeErrorMsgSize(1472);
+    assert(!prober.OnProbeAcked(5, 25));  // Erased by ceiling clamp.
+
+    // ACK 1440 directly jumps confirmed_mtu to 1440 and completes probing!
+    assert(prober.OnProbeAcked(4, 30));
+    assert(prober.confirmed_mtu() == 1440);
+    assert(prober.completed());
+    assert(prober.NextProbes(40, 3).empty());
+
+    // Older/smaller ACKs do not regress confirmed_mtu.
+    assert(!prober.OnProbeAcked(1, 35));
+    assert(prober.confirmed_mtu() == 1440);
+
+    const uint32_t up_v4_payload = prober.recommended_payload_mtu(false);
+    const uint32_t up_v6_payload = prober.recommended_payload_mtu(true);
+    assert(up_v4_payload > base_v4_payload);
+    assert(up_v4_payload < 1440);
+    assert(up_v4_payload - up_v6_payload == 20);
+
+    // Timeout & retry exhaustion path.
+    prober.Reset();
+    assert(prober.confirmed_mtu() == 1200);
+    assert(!prober.completed());
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      const int64_t t = static_cast<int64_t>(attempt) * 2000;
+      auto probes = prober.NextProbes(t, 10);
+      assert(probes.size() == 5);  // 1280, 1360, 1400, 1440, 1472
+      uint32_t pid = static_cast<uint32_t>(100 + attempt * 10);
+      for (uint32_t sz : probes) {
+        prober.OnProbeSent(sz, pid++, t);
+      }
+      prober.OnTick(t + 1600);
+    }
+    assert(prober.completed());
+    assert(prober.confirmed_mtu() == 1200);
+  }
+
+  std::cout << "[PASS] TestPathMtuProberAndDfFlag\n";
+}
+
+void TestNatLifetimeProberAndStaticHint() {
+  // 1. NatLifetimeProber gradient progression: 10s ACK -> 30s ACK -> 60s timeout.
+  {
+    const auto& def_sec = NatLifetimeProber::DefaultIntervalsSec();
+    assert((def_sec == std::vector<uint32_t>{10, 30, 60, 120}));
+
+    NatLifetimeProber prober;
+    assert(!prober.active());
+    assert(!prober.finished());
+
+    prober.Start(0);
+    assert(prober.active());
+    assert(!prober.finished());
+    assert(!prober.ShouldSendProbe(9999));
+    assert(prober.ShouldSendProbe(10000));
+
+    // Step 1: 10s succeeds.
+    prober.OnProbeSent(10000);
+    assert(!prober.ShouldSendProbe(10000));
+    prober.OnProbeAcked(10050);
+    assert(prober.observed_alive_ms() == 10000);
+    assert(prober.active());
+
+    // Step 2: 30s succeeds.
+    assert(!prober.ShouldSendProbe(40049));
+    assert(prober.ShouldSendProbe(40050));
+    prober.OnProbeSent(40050);
+    prober.OnProbeAcked(40100);
+    assert(prober.observed_alive_ms() == 30000);
+    assert(prober.active());
+
+    // Step 3: 60s times out -> locks alive=30s, recommended keepalive = 18s.
+    assert(!prober.ShouldSendProbe(100099));
+    assert(prober.ShouldSendProbe(100100));
+    prober.OnProbeSent(100100);
+    prober.OnProbeTimeout(102000);
+    assert(prober.finished());
+    assert(!prober.active());
+    assert(prober.observed_alive_ms() == 30000);
+    assert(prober.recommended_keepalive_ms() == 18000);
+
+    // Clamp upper bound (all 4 ACKed -> alive=120s, keepalive clamped to 45s).
+    prober.Reset();
+    prober.Start(0);
+    int64_t t = 0;
+    for (uint32_t iv : {10000u, 30000u, 60000u, 120000u}) {
+      t += iv;
+      assert(prober.ShouldSendProbe(t));
+      prober.OnProbeSent(t);
+      t += 20;
+      prober.OnProbeAcked(t);
+    }
+    assert(prober.finished());
+    assert(prober.observed_alive_ms() == 120000);
+    assert(prober.recommended_keepalive_ms() == 45000);
+
+    // Clamp lower bound (10s immediate timeout -> alive=0, keepalive=10s).
+    prober.Reset();
+    prober.Start(0);
+    prober.OnProbeSent(10000);
+    prober.OnProbeTimeout(12000);
+    assert(prober.finished());
+    assert(prober.observed_alive_ms() == 0);
+    assert(prober.recommended_keepalive_ms() == 10000);
+  }
+
+  // 2. BuildStaticPortForwardHint.
+  {
+    const auto h1 = BuildStaticPortForwardHint(NatType::LinearSymmetric,
+                                               "203.0.113.5", 52000, 51820);
+    assert(h1.has_value());
+    assert(h1->ip == "203.0.113.5");
+    assert(h1->port == 51820);
+
+    const auto h2 = BuildStaticPortForwardHint(NatType::RandomSymmetric,
+                                               "198.51.100.8", 41234, 40000);
+    assert(h2.has_value());
+    assert(h2->ip == "198.51.100.8");
+    assert(h2->port == 40000);
+
+    // Non-symmetric NAT -> nullopt.
+    assert(!BuildStaticPortForwardHint(NatType::Cone, "203.0.113.5", 52000,
+                                       51820)
+                .has_value());
+    assert(!BuildStaticPortForwardHint(NatType::None, "203.0.113.5", 52000,
+                                       51820)
+                .has_value());
+    assert(!BuildStaticPortForwardHint(NatType::Unknown, "203.0.113.5", 52000,
+                                       51820)
+                .has_value());
+
+    // Private / CGNAT IP -> nullopt.
+    assert(!BuildStaticPortForwardHint(NatType::LinearSymmetric, "192.168.1.5",
+                                       52000, 51820)
+                .has_value());
+    assert(!BuildStaticPortForwardHint(NatType::RandomSymmetric, "100.64.0.1",
+                                       52000, 51820)
+                .has_value());
+
+    // Zero or identical local port -> nullopt.
+    assert(!BuildStaticPortForwardHint(NatType::LinearSymmetric, "203.0.113.5",
+                                       52000, 0)
+                .has_value());
+    assert(!BuildStaticPortForwardHint(NatType::LinearSymmetric, "203.0.113.5",
+                                       51820, 51820)
+                .has_value());
+  }
+
+  std::cout << "[PASS] TestNatLifetimeProberAndStaticHint\n";
+}
+
+}  // namespace
+
+int main() {
+  TestEndpointStabilityTracker();
+  TestIsBetterPathScoring();
+  TestPathMtuProberAndDfFlag();
+  TestNatLifetimeProberAndStaticHint();
+  std::cout << "ALL PATH INTELLIGENCE TESTS PASSED!\n";
+  return 0;
+}

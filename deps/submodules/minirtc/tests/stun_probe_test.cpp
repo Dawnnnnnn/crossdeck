@@ -881,6 +881,361 @@ void TestProbeTcpStun() {
   std::cout << "[PASS] TestProbeTcpStun\n";
 }
 
+// Local loopback TCP HTTP mock server for Captive Portal testing.
+class MockHttpServer {
+ public:
+  MockHttpServer(std::string response, bool silent = false,
+                 bool split_body = false)
+      : response_(std::move(response)),
+        silent_(silent),
+        split_body_(split_body) {
+    listen_fd_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert(listen_fd_ >= 0);
+    int opt = 1;
+    setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    assert(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+    assert(bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) ==
+           0);
+    assert(listen(listen_fd_, 8) == 0);
+    socklen_t len = sizeof(addr);
+    assert(getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len) ==
+           0);
+    port_ = ntohs(addr.sin_port);
+    thread_ = std::thread([this]() { Serve(); });
+  }
+
+  ~MockHttpServer() {
+    stop_.store(true);
+    if (thread_.joinable()) thread_.join();
+    if (listen_fd_ >= 0) close(listen_fd_);
+  }
+
+  uint16_t port() const { return port_; }
+
+ private:
+  void Serve() {
+    while (!stop_.load()) {
+      struct pollfd pfd {};
+      pfd.fd = listen_fd_;
+      pfd.events = POLLIN;
+      if (poll(&pfd, 1, 20) <= 0) continue;
+
+      sockaddr_in peer{};
+      socklen_t peer_len = sizeof(peer);
+      int client_fd =
+          accept(listen_fd_, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+      if (client_fd < 0) continue;
+
+      if (silent_) {
+        while (!stop_.load()) {
+          struct pollfd cpfd {};
+          cpfd.fd = client_fd;
+          cpfd.events = POLLIN;
+          if (poll(&cpfd, 1, 20) > 0) {
+            char sink[128];
+            if (recv(client_fd, sink, sizeof(sink), 0) <= 0) break;
+          }
+        }
+        close(client_fd);
+        continue;
+      }
+
+      std::string req;
+      char buf[256];
+      while (!stop_.load() && req.find("\r\n\r\n") == std::string::npos &&
+             req.size() < 2048) {
+        struct pollfd cpfd {};
+        cpfd.fd = client_fd;
+        cpfd.events = POLLIN;
+        if (poll(&cpfd, 1, 20) <= 0) continue;
+        const ssize_t n = recv(client_fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        req.append(buf, static_cast<size_t>(n));
+      }
+
+      if (req.find("GET ") == 0) {
+        if (split_body_) {
+          const size_t split = response_.find("\r\n\r\n");
+          if (split != std::string::npos) {
+            const size_t hdr_len = split + 4;
+            (void)send(client_fd, response_.data(), hdr_len, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (hdr_len < response_.size()) {
+              (void)send(client_fd, response_.data() + hdr_len,
+                         response_.size() - hdr_len, 0);
+            }
+          } else {
+            (void)send(client_fd, response_.data(), response_.size(), 0);
+          }
+        } else {
+          (void)send(client_fd, response_.data(), response_.size(), 0);
+        }
+      }
+      close(client_fd);
+    }
+  }
+
+  int listen_fd_ = -1;
+  uint16_t port_ = 0;
+  std::string response_;
+  bool silent_ = false;
+  bool split_body_ = false;
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+};
+
+void TestProbeStunConcurrentEarlyStop() {
+  // 1. 4 servers (3 fast <10ms, 1 blackhole) with timeout=2000ms,
+  //    enough_servers=3 -> early-stop returns in <600ms, collects all 3 fast
+  //    responses, detects mapping_varies_by_dest, filters count==1 noise in
+  //    stable_mapped, and populates extra_ips.
+  {
+    MockUdpStunServer s1([](const MockUdpStunServer::Request&) {
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = "203.0.113.10";
+      rep.mapped_port = 41000;
+      return rep;
+    });
+    MockUdpStunServer s2([](const MockUdpStunServer::Request&) {
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = "203.0.113.10";
+      rep.mapped_port = 41000;
+      return rep;
+    });
+    MockUdpStunServer s3([](const MockUdpStunServer::Request&) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(6));
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = "198.51.100.20";
+      rep.mapped_port = 51234;
+      return rep;
+    });
+    MockUdpStunServer blackhole([](const MockUdpStunServer::Request&) {
+      return MockUdpStunServer::Reply{};
+    });
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto res = ProbeStunConcurrent(
+        {{"127.0.0.1", s1.primary_port()},
+         {"127.0.0.1", s2.primary_port()},
+         {"127.0.0.1", s3.primary_port()},
+         {"127.0.0.1", blackhole.primary_port()}},
+        "127.0.0.1", 2000, 3);
+    const auto wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+
+    assert(res.udp_reachable);
+    assert(wall_ms < 600);
+    assert(res.elapsed_ms < 600);
+    assert(res.observations.size() == 3);
+    assert(res.observations[0].sequence == 1);
+    assert(res.observations[1].sequence == 2);
+    assert(res.observations[2].sequence == 3);
+    assert(res.mapping_varies_by_dest);
+    assert(res.best_mapped.ip == "203.0.113.10");
+    assert(res.best_mapped.port == 41000);
+    // Count==1 noise (198.51.100.20:51234) is excluded from stable_mapped.
+    assert(res.stable_mapped.size() == 1);
+    assert(res.stable_mapped[0].ip == "203.0.113.10");
+    assert(res.stable_mapped[0].port == 41000);
+    assert(res.extra_ips.size() == 1);
+    assert(res.extra_ips[0] == "198.51.100.20");
+  }
+
+  // 2. Multi-egress stable pool preserved (2 distinct endpoints seen count==2,
+  //    plus 1 noise seen count==1).
+  {
+    MockUdpStunServer s1([](const MockUdpStunServer::Request&) {
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = "203.0.113.10";
+      rep.mapped_port = 41000;
+      return rep;
+    });
+    MockUdpStunServer s2([](const MockUdpStunServer::Request&) {
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = "203.0.113.10";
+      rep.mapped_port = 41000;
+      return rep;
+    });
+    MockUdpStunServer s3([](const MockUdpStunServer::Request&) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = "198.51.100.30";
+      rep.mapped_port = 42000;
+      return rep;
+    });
+    MockUdpStunServer s4([](const MockUdpStunServer::Request&) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(6));
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = "198.51.100.30";
+      rep.mapped_port = 42000;
+      return rep;
+    });
+    MockUdpStunServer s5([](const MockUdpStunServer::Request&) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = "203.0.113.99";
+      rep.mapped_port = 55555;
+      return rep;
+    });
+
+    const auto res = ProbeStunConcurrent(
+        {{"127.0.0.1", s1.primary_port()},
+         {"127.0.0.1", s2.primary_port()},
+         {"127.0.0.1", s3.primary_port()},
+         {"127.0.0.1", s4.primary_port()},
+         {"127.0.0.1", s5.primary_port()}},
+        "127.0.0.1", 1500, 5);
+    assert(res.udp_reachable);
+    assert(res.observations.size() == 5);
+    assert(res.best_mapped.ip == "203.0.113.10");
+    assert(res.best_mapped.port == 41000);
+    assert(res.stable_mapped.size() == 2);
+    assert(res.stable_mapped[0].ip == "203.0.113.10");
+    assert(res.stable_mapped[1].ip == "198.51.100.30");
+    assert(res.stable_mapped[1].port == 42000);
+    assert(res.extra_ips.size() == 2);
+  }
+
+  // 3. Staggered retry recovers from initial packet drop + fast cancellation.
+  {
+    std::atomic<int> hits{0};
+    MockUdpStunServer flaky([&](const MockUdpStunServer::Request&) {
+      MockUdpStunServer::Reply rep;
+      if (hits.fetch_add(1) >= 1) {
+        rep.send = true;
+        rep.mapped_ip = "203.0.113.55";
+        rep.mapped_port = 44000;
+      }
+      return rep;
+    });
+
+    const auto res = ProbeStunConcurrent(
+        {{"127.0.0.1", flaky.primary_port()}}, "127.0.0.1", 800, 1);
+    assert(res.udp_reachable);
+    assert(res.observations.size() == 1);
+    assert(res.best_mapped.ip == "203.0.113.55");
+    assert(res.best_mapped.port == 44000);
+    assert(!res.mapping_varies_by_dest);
+
+    MockUdpStunServer silent([](const MockUdpStunServer::Request&) {
+      return MockUdpStunServer::Reply{};
+    });
+    std::atomic<bool> cancel{false};
+    std::thread canceller([&]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      cancel.store(true, std::memory_order_release);
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto cancelled = ProbeStunConcurrent(
+        {{"127.0.0.1", silent.primary_port()}}, "127.0.0.1", 2000, 1, &cancel);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+    canceller.join();
+    assert(!cancelled.udp_reachable);
+    assert(elapsed < 250);
+  }
+
+  std::cout << "[PASS] TestProbeStunConcurrentEarlyStop\n";
+}
+
+void TestProbeCaptivePortal() {
+  const auto defaults = DefaultCaptivePortalTargets();
+  assert(defaults.size() >= 2);
+  assert(std::string(CaptivePortalStateName(CaptivePortalState::Unknown)) ==
+         "unknown");
+  assert(std::string(CaptivePortalStateName(CaptivePortalState::Clear)) ==
+         "clear");
+  assert(std::string(CaptivePortalStateName(CaptivePortalState::Detected)) ==
+         "detected");
+
+  // 1. HTTP 204 No Content -> Clear.
+  {
+    MockHttpServer srv("HTTP/1.1 204 No Content\r\n\r\n");
+    const auto res =
+        ProbeCaptivePortal({{"127.0.0.1", srv.port(), "/generate_204"}}, 1000);
+    assert(res.state == CaptivePortalState::Clear);
+    assert(res.http_status == 204);
+  }
+
+  // 2. HTTP 302 Redirect -> Detected + redirect_location extracted.
+  {
+    MockHttpServer srv(
+        "HTTP/1.1 302 Found\r\n"
+        "Location: http://portal.hotel.local/login\r\n\r\n");
+    const auto res =
+        ProbeCaptivePortal({{"127.0.0.1", srv.port(), "/generate_204"}}, 1000);
+    assert(res.state == CaptivePortalState::Detected);
+    assert(res.http_status == 302);
+    assert(res.redirect_location == "http://portal.hotel.local/login");
+  }
+
+  // 3. HTTP 200 with HTML body (split headers + body) -> Detected.
+  {
+    MockHttpServer srv(
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 18\r\n\r\n"
+        "<html>Login</html>",
+        false, true);
+    const auto res =
+        ProbeCaptivePortal({{"127.0.0.1", srv.port(), "/generate_204"}}, 1000);
+    assert(res.state == CaptivePortalState::Detected);
+    assert(res.http_status == 200);
+  }
+
+  // 4. HTTP 200 without Content-Length but with split HTML body -> Detected.
+  {
+    MockHttpServer srv("HTTP/1.1 200 OK\r\n\r\n<html>Portal</html>", false,
+                       true);
+    const auto res =
+        ProbeCaptivePortal({{"127.0.0.1", srv.port(), "/generate_204"}}, 1000);
+    assert(res.state == CaptivePortalState::Detected);
+    assert(res.http_status == 200);
+  }
+
+  // 5. Fallback from closed port to clear target + fast cancellation.
+  {
+    const uint16_t closed_port = FindClosedLoopbackTcpPort();
+    MockHttpServer clear_srv("HTTP/1.1 204 No Content\r\n\r\n");
+    const auto res = ProbeCaptivePortal(
+        {{"127.0.0.1", closed_port, "/generate_204"},
+         {"127.0.0.1", clear_srv.port(), "/generate_204"}},
+        1000);
+    assert(res.state == CaptivePortalState::Clear);
+    assert(res.http_status == 204);
+
+    MockHttpServer silent("", true);
+    std::atomic<bool> cancel{false};
+    std::thread canceller([&]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      cancel.store(true, std::memory_order_release);
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto cancelled = ProbeCaptivePortal(
+        {{"127.0.0.1", silent.port(), "/generate_204"}}, 2000, &cancel);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+    canceller.join();
+    assert(cancelled.state == CaptivePortalState::Unknown);
+    assert(elapsed < 250);
+  }
+
+  std::cout << "[PASS] TestProbeCaptivePortal\n";
+}
+
 }  // namespace
 
 int main() {
@@ -889,6 +1244,8 @@ int main() {
   TestProbeCrossSocketStep();
   TestRefreshFreshMappedEndpoint();
   TestProbeTcpStun();
+  TestProbeStunConcurrentEarlyStop();
+  TestProbeCaptivePortal();
   std::cout << "ALL STUN PROBE TESTS PASSED!\n";
   return 0;
 }

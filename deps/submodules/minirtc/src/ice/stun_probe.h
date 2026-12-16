@@ -101,6 +101,58 @@ TcpStunProbeResult ProbeTcpStun(const std::vector<StunEndpoint>& servers,
                                 uint32_t timeout_ms = 1200,
                                 const std::atomic<bool>* cancel = nullptr);
 
+struct StunServerObservation {
+  StunEndpoint server;
+  std::string server_ip;
+  StunMappedAddress mapped;
+  uint32_t rtt_ms = 0;
+  uint32_t sequence = 0;
+};
+
+struct ConcurrentStunProbeResult {
+  bool udp_reachable = false;
+  bool mapping_varies_by_dest = false;
+  StunMappedAddress best_mapped;                 // Lowest-RTT valid mapped address
+  std::vector<StunMappedAddress> stable_mapped;  // best_mapped + others seen count > 1
+  std::vector<std::string> extra_ips;
+  std::vector<StunServerObservation> observations;  // Ordered by arrival sequence
+  uint32_t elapsed_ms = 0;
+};
+
+ConcurrentStunProbeResult ProbeStunConcurrent(
+    const std::vector<StunEndpoint>& servers,
+    const std::string& local_ip = {},
+    uint32_t timeout_ms = 1500,
+    size_t enough_servers = 3,
+    const std::atomic<bool>* cancel = nullptr);
+
+enum class CaptivePortalState : uint8_t {
+  Unknown = 0,
+  Clear = 1,     // Got expected HTTP 204 No Content
+  Detected = 2,  // Intercepted (3xx redirect or 200 HTML portal page)
+};
+
+const char* CaptivePortalStateName(CaptivePortalState state);
+
+struct CaptivePortalProbeTarget {
+  std::string host;
+  uint16_t port = 80;
+  std::string path = "/generate_204";
+};
+
+struct CaptivePortalProbeResult {
+  CaptivePortalState state = CaptivePortalState::Unknown;
+  int http_status = 0;
+  std::string redirect_location;
+  std::string detail;
+};
+
+std::vector<CaptivePortalProbeTarget> DefaultCaptivePortalTargets();
+CaptivePortalProbeResult ProbeCaptivePortal(
+    const std::vector<CaptivePortalProbeTarget>& targets = {},
+    uint32_t timeout_ms = 1500,
+    const std::atomic<bool>* cancel = nullptr);
+
 }  // namespace minirtc
 
 #endif

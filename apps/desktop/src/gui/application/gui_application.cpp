@@ -749,6 +749,18 @@ std::string FormatPunchSummary(const MiniRtcNetTrafficStats& stats) {
     if (!detail.empty()) detail += " · ";
     detail += std::to_string(stats.multi_egress_ip_count) + "IP";
   }
+  if (stats.path_mtu > 1200) {
+    if (!detail.empty()) detail += " · ";
+    detail += "MTU " + std::to_string(stats.path_mtu);
+  }
+  if (stats.roam_rebind_count > 0) {
+    if (!detail.empty()) detail += " · ";
+    detail += "Roam×" + std::to_string(stats.roam_rebind_count);
+  }
+  if (stats.captive_portal_detected) {
+    if (!detail.empty()) detail += " · ";
+    detail += "CaptivePortal";
+  }
   if (stats.punch_elapsed_ms > 0) {
     if (!detail.empty()) detail += " · ";
     if (stats.punch_elapsed_ms >= 1000) {
@@ -782,6 +794,9 @@ std::string FormatPortMapping(const MiniRtcNetTrafficStats& stats) {
     result.assign(protocol.data(), protocol.size());
     result.push_back(' ');
     result.append(endpoint.data(), endpoint.size());
+  }
+  if (stats.port_mapping_injected) {
+    result += " ✓";
   }
   if (stats.port_mapping_renew_count > 0) {
     result += " (↻" + std::to_string(stats.port_mapping_renew_count) + ")";

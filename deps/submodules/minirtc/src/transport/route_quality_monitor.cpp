@@ -127,6 +127,12 @@ RouteQualityConfig SanitizeConfig(RouteQualityConfig config) {
   if (config.max_upgrade_cooldown_ms < config.upgrade_cooldown_ms) {
     config.max_upgrade_cooldown_ms = config.upgrade_cooldown_ms;
   }
+  if (config.silent_blackhole_ms < 0) {
+    config.silent_blackhole_ms = 0;
+  }
+  if (config.relay_periodic_upgrade_ms < 0) {
+    config.relay_periodic_upgrade_ms = 0;
+  }
   return config;
 }
 
@@ -167,6 +173,8 @@ const char* RoutePreferenceName(RoutePreference pref) {
 
 RouteQualityConfig RouteQualityConfig::FromEnvironment() {
   RouteQualityConfig config;
+  // Enable continuous 60s relay-to-P2P upgrade probing in production sessions.
+  config.relay_periodic_upgrade_ms = 60000;
 
   if (const auto raw = ReadEnvString("MINIRTC_ROUTE_AUTO_DEGRADE")) {
     if (const auto parsed = ParseEnvBool(*raw)) {
@@ -200,6 +208,16 @@ RouteQualityConfig RouteQualityConfig::FromEnvironment() {
       }
     }
   }
+  if (const auto raw = ReadEnvString("MINIRTC_ROUTE_SILENT_BLACKHOLE_MS")) {
+    if (const auto parsed = ParseEnvInt64(*raw); parsed && *parsed >= 0) {
+      config.silent_blackhole_ms = *parsed;
+    }
+  }
+  if (const auto raw = ReadEnvString("MINIRTC_ROUTE_RELAY_UPGRADE_MS")) {
+    if (const auto parsed = ParseEnvInt64(*raw); parsed && *parsed >= 0) {
+      config.relay_periodic_upgrade_ms = *parsed;
+    }
+  }
 
   return SanitizeConfig(config);
 }
@@ -221,9 +239,16 @@ void RouteQualityMonitor::OnRouteChanged(RouteTier actual_tier, int64_t now_ms,
     p2p_stable_since_ms_ = now_ms;
     has_p2p_stable_since_ = true;
     next_upgrade_probe_ms_ = 0;
+    next_periodic_relay_upgrade_ms_ = 0;
   } else {
     has_p2p_stable_since_ = false;
+    next_periodic_relay_upgrade_ms_ =
+        config_.relay_periodic_upgrade_ms > 0
+            ? (now_ms + config_.relay_periodic_upgrade_ms)
+            : 0;
   }
+  seen_rx_on_current_route_ = false;
+  last_rx_activity_ms_ = now_ms;
 }
 
 void RouteQualityMonitor::SetAvailableRelays(bool has_udp_relay,
@@ -331,6 +356,37 @@ RouteAction RouteQualityMonitor::OnSample(const RouteQualitySample& sample) {
       (sample.now_ms < route_entered_ms_ ||
        sample.now_ms - route_entered_ms_ < config_.grace_period_ms);
 
+  // Track inbound activity for 6.5s silent blackhole detection on P2P paths.
+  if (sample.packets_rx > 0) {
+    seen_rx_on_current_route_ = true;
+    last_rx_activity_ms_ = sample.now_ms;
+  }
+  if (!in_grace_period && current_tier_ == RouteTier::P2P &&
+      config_.silent_blackhole_ms > 0 && seen_rx_on_current_route_ &&
+      sample.packets_rx == 0 && sample.packets_tx > 0 &&
+      sample.now_ms >= last_rx_activity_ms_ &&
+      sample.now_ms - last_rx_activity_ms_ >= config_.silent_blackhole_ms) {
+    RouteActionType action_type = RouteActionType::None;
+    RouteTier target_tier = current_tier_;
+    if (has_udp_relay_) {
+      action_type = RouteActionType::SwitchToRelayUdp;
+      target_tier = RouteTier::RelayUdp;
+    } else if (has_tcp_tls_relay_) {
+      action_type = RouteActionType::SwitchToRelayTcpTls;
+      target_tier = RouteTier::RelayTcpTls;
+    }
+    if (action_type != RouteActionType::None) {
+      ClearWindowLocked();
+      seen_rx_on_current_route_ = false;
+      ++degrade_count_;
+      ++backoff_count_;
+      const int64_t cooldown = ComputeCooldownMsLocked(backoff_count_);
+      next_upgrade_probe_ms_ = cooldown > 0 ? (sample.now_ms + cooldown) : 0;
+      last_degrade_reason_ = "silent-blackhole";
+      return {action_type, target_tier, "silent-blackhole"};
+    }
+  }
+
   if (!in_grace_period) {
     if (window_.size() >= config_.window_size) {
       const SampleFlags evicted = window_.front();
@@ -401,6 +457,20 @@ RouteAction RouteQualityMonitor::OnSample(const RouteQualitySample& sample) {
             "cooldown-recovery"};
   }
 
+  // Continuous periodic relay-to-P2P upgrade probing even when the session
+  // started on relay without a prior degradation event.
+  if ((current_tier_ == RouteTier::RelayUdp ||
+       current_tier_ == RouteTier::RelayTcpTls) &&
+      degrade_count_ == 0 && config_.relay_periodic_upgrade_ms > 0 &&
+      next_periodic_relay_upgrade_ms_ > 0 &&
+      sample.now_ms >= next_periodic_relay_upgrade_ms_) {
+    ++recovery_probe_count_;
+    next_periodic_relay_upgrade_ms_ =
+        sample.now_ms + config_.relay_periodic_upgrade_ms;
+    return {RouteActionType::ProbeUpgradeToP2P, RouteTier::P2P,
+            "periodic-upgrade"};
+  }
+
   return {RouteActionType::None, current_tier_, ""};
 }
 
@@ -411,6 +481,9 @@ void RouteQualityMonitor::Reset(int64_t now_ms) {
   route_entered_ms_ = now_ms;
   p2p_stable_since_ms_ = now_ms;
   has_p2p_stable_since_ = true;
+  seen_rx_on_current_route_ = false;
+  last_rx_activity_ms_ = now_ms;
+  next_periodic_relay_upgrade_ms_ = 0;
   ClearWindowLocked();
   degrade_count_ = 0;
   backoff_count_ = 0;

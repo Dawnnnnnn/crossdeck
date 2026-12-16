@@ -533,6 +533,14 @@ typedef struct MiniRtcNetTrafficStats {
   uint32_t port_mapping_renew_count;
   /// Number of distinct public egress IPs discovered for multi-egress CGNAT punching.
   uint32_t multi_egress_ip_count;
+  /// True when UDP STUN is blocked and HTTP 204 probe detected a Captive Portal.
+  bool captive_portal_detected;
+  /// Confirmed Path MTU (wire bytes) measured by DF PMTUD probing (baseline 1200).
+  uint32_t path_mtu;
+  /// Number of seamless network-interface roam rebinds triggered without dropping the session.
+  uint32_t roam_rebind_count;
+  /// True when PCP/NAT-PMP/UPnP external mapping was injected into ICE candidates.
+  bool port_mapping_injected;
 } MiniRtcNetTrafficStats;
 
 /// Zero counters with unavailable RTT, for initial reports and cache resets.
