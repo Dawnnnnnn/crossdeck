@@ -142,8 +142,11 @@ void PunchNegotiation::FinishPreparation(int64_t now) {
     Emit(hello_);
     Pending(Kind::Prepare, prepare_, now);
   } else {
-    ready_ =
-        Make(Kind::Ready, {{"digest", digest_}, {"budget", plan_["budget"]}});
+    Json ready_payload = {{"digest", digest_}};
+    if (plan_.contains("budget")) {
+      ready_payload["budget"] = plan_["budget"];
+    }
+    ready_ = Make(Kind::Ready, ready_payload);
     SetState(State::Ready);
     Pending(Kind::Ready, ready_, now);
   }
@@ -239,8 +242,13 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
     return;
   }
   if (kind == Kind::Ready && offer_) {
-    if (value["digest"] != digest_ || value["budget"] != plan_["budget"])
+    if (value["digest"] != digest_) return;
+    if (plan_.contains("budget")) {
+      if (!value.contains("budget") || value["budget"] != plan_["budget"])
+        return;
+    } else if (value.contains("budget")) {
       return;
+    }
     if (state_ == State::Preparing) {
       start_ = Make(Kind::Start, {{"digest", digest_}});
       Start(now);

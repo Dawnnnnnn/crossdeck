@@ -59,6 +59,9 @@ package("libnice")
             "a3db449ffda669536c5d96e4f86738cf2545e0ea847c6047e647dd23c04cefbb")
         add_configs("desktop_vpn_dual_stack_revision", {description = "Desktop dual-stack IPv6 preference and VPN interface deprioritization", default = "a3db449ffda6", type = "string", readonly = true})
     end
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "tcp_punch_0.1.24.patch"),
+        "f583278341ba352143d587b6a213c85649f025724a948f0bc80791e7c2a85763")
+    add_configs("tcp_punch_revision", {description = "TCP simultaneous open P2P injection and multi-egress peer IP whitelist", default = "f583278341ba", type = "string", readonly = true})
     if is_plat("macosx") then
         add_frameworks("SystemConfiguration", "CoreFoundation")
     end

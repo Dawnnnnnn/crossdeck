@@ -9,6 +9,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -98,15 +99,42 @@ class PortMappingClient {
   bool ReleaseMapping(const PortMappingLease& lease,
                       const std::string& local_ip);
 
+  void StartAutoRenew(
+      const std::string& local_ip, uint16_t internal_port,
+      const PortMappingLease& initial_lease, uint32_t renew_interval_ms = 0,
+      std::function<void(const PortMappingLease&, uint32_t renew_count)>
+          on_renewed = nullptr);
+
+  void StopAutoRenew();
+
+  uint32_t renew_count() const {
+    return renew_count_.load(std::memory_order_acquire);
+  }
+
   void Cancel();
 
  private:
+  std::optional<PortMappingLease> MapUdpPortInternal(
+      const std::string& local_ip, uint16_t internal_port,
+      uint32_t lifetime_sec, const std::atomic<bool>* extra_cancel);
+
+  std::optional<PortMappingLease> RenewMappingOnce(
+      const std::string& local_ip, uint16_t internal_port,
+      const PortMappingLease& current_lease, uint32_t lifetime_sec,
+      const std::atomic<bool>* extra_cancel);
+
   std::string gateway_ip_;
   uint16_t gateway_port_ = 5351;
   uint32_t timeout_ms_ = 1200;
   std::atomic<bool> cancelled_{false};
   std::mutex threads_mutex_;
   std::vector<std::thread> workers_;
+  std::mutex renew_lifecycle_mutex_;
+  std::mutex renew_mutex_;
+  std::condition_variable renew_cv_;
+  std::atomic<bool> renew_stop_{false};
+  std::atomic<uint32_t> renew_count_{0};
+  std::thread renew_thread_;
 };
 
 }  // namespace minirtc

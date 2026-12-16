@@ -8,6 +8,8 @@
 #define _STUN_FALLBACK_H_
 
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -24,7 +26,33 @@ struct StunAugmentResult {
 
 std::vector<StunEndpoint> DefaultFallbackStunServers();
 
+std::vector<StunEndpoint> DefaultFallbackTcpStunServers();
+
 bool StunFallbackEnabledByEnvironment();
+
+using DnsTxtResolver = std::function<std::vector<std::string>(
+    const std::string& domain, uint32_t timeout_ms)>;
+
+std::vector<uint8_t> BuildDnsTxtQuery(const std::string& domain,
+                                      uint16_t tx_id);
+
+std::vector<std::string> ParseDnsTxtResponse(const uint8_t* data, size_t len,
+                                             uint16_t expected_tx_id);
+
+std::vector<std::string> QueryDnsTxtRecords(
+    const std::string& domain, uint32_t timeout_ms = 1200,
+    const std::vector<std::string>& dns_servers = {});
+
+std::vector<StunEndpoint> ParseStunEndpointsFromTxtRecords(
+    const std::vector<std::string>& txt_records, uint16_t default_port = 3478);
+
+std::vector<StunEndpoint> ResolveStunTxtDomain(
+    const std::string& domain, uint32_t timeout_ms = 1200,
+    const DnsTxtResolver& custom_resolver = nullptr);
+
+std::vector<StunEndpoint> ExpandStunEndpointSpecs(
+    const std::vector<StunEndpoint>& configured, uint32_t txt_timeout_ms = 1200,
+    const DnsTxtResolver& custom_resolver = nullptr);
 
 StunAugmentResult AugmentStunServers(
     const std::vector<StunEndpoint>& configured,

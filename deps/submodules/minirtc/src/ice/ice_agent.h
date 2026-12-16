@@ -36,6 +36,8 @@
 #include "punch_protocol.h"
 #include "punch_runtime.h"
 #include "stun_fallback.h"
+#include "stun_probe.h"
+#include "tcp_punch.h"
 
 namespace minirtc {
 
@@ -44,6 +46,9 @@ struct IceP2pDiagnostics {
   std::string remote_nat_type;
   int32_t local_nat_step = 0;
   int32_t remote_nat_step = 0;
+  std::string local_nat_filter;
+  std::string tcp_nat_type;
+  std::string p2p_transport;
   std::string punch_strategy;
   std::string punch_stage;
   uint32_t punch_epoch = 0;
@@ -51,6 +56,8 @@ struct IceP2pDiagnostics {
   bool punch_firewall_blocked = false;
   std::string port_mapping_protocol;
   std::string port_mapping_endpoint;
+  uint32_t port_mapping_renew_count = 0;
+  uint32_t multi_egress_ip_count = 0;
 };
 
 typedef enum {
@@ -297,7 +304,21 @@ class IceAgent {
   std::optional<PortMappingLease> port_mapping_lease_;
   std::string port_mapping_local_ip_;
   std::atomic<bool> port_mapping_started_{false};
+  std::vector<StunEndpoint> udp_stun_endpoints_;
+  std::vector<StunEndpoint> tcp_stun_endpoints_;
+  std::atomic<bool> aux_probe_started_{false};
+  std::atomic<bool> aux_probe_cancelled_{false};
+  std::thread aux_probe_thread_;
+  std::atomic<uint16_t> fresh_mapped_port_{0};
+  std::mutex tcp_punch_mutex_;
+  TcpStunProbeResult local_tcp_stun_;
+  std::optional<PunchTcpHelloInfo> remote_tcp_info_;
+  std::unique_ptr<TcpPunchEngine> tcp_punch_engine_;
+  std::atomic<bool> tcp_punch_attempted_{false};
   void TryStartPortMapping(const std::string& local_ip, uint16_t local_port);
+  void StartAuxNatProbes(const std::string& local_ip, uint16_t reference_port,
+                         NatType observed_nat);
+  void MaybeStartTcpPunchFallback();
   void RefreshCachedPunchDiagnosticsLocked();
   // Only the owning Nice/DTLS context can export. No keys before fingerprint
   // verification; output is cleared even on failure.

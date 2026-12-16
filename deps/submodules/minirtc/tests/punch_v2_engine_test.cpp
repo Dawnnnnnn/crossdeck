@@ -260,6 +260,91 @@ void TestLinearPredictionAndStandaloneKeysAndSignalingCodec() {
   assert(decoded.has_value() && *decoded == raw);
 }
 
+void TestMultiEgressIpFilterTcpAndCrossSocketCursor() {
+  const int64_t now = 20000;
+  const auto cfg = MakeV2Config();
+
+  // 1. Multi-egress CGNAT public IPs + FullCone filter + TCP STUN info in HELLO/PREPARE
+  auto snap_cone = MakeSnap(20, "192.168.10.2", 51000, "fc1", "198.51.100.10",
+                            {{"192.0.2.1", 51000}, {"192.0.2.2", 51000}}, now);
+  snap_cone.nat_filter = NatFilterType::FullCone;
+  snap_cone.extra_ips = {"198.51.100.11", "198.51.100.12"};
+
+  // 2. Symmetric NAT with only 2 same-socket samples (insufficient for linear alone)
+  // promoted via cross-socket decrement confirmation (-2, jitter=1) + fresh base cursor!
+  auto snap_sym = MakeSnap(21, "10.20.0.2", 52000, "sym1", "203.0.113.20",
+                           {{"192.0.2.1", 40000}, {"192.0.2.2", 40005}}, now);
+  snap_sym.nat_filter = NatFilterType::PortRestricted;
+  snap_sym.cross_socket_linear_confirmed = true;
+  snap_sym.cross_socket_step = -2;
+  snap_sym.cross_socket_jitter = 1;
+  snap_sym.fresh_mapped_port = 39800;
+  snap_sym.extra_ips = {"203.0.113.21"};
+
+  const auto analyzed = AnalyzePunchSnapshot(snap_sym, 1, now, 60000, true);
+  assert(analyzed.nat_type == NatType::LinearSymmetric);
+  assert(analyzed.port_step == -2);
+  assert(analyzed.port_jitter == 1);
+
+  PunchTcpHelloInfo tcp_offer;
+  tcp_offer.nat_type = TcpNatType::Cone;
+  tcp_offer.ip = "198.51.100.10";
+  tcp_offer.port = 51001;
+  tcp_offer.extra_ips = {"198.51.100.11"};
+
+  PunchTcpHelloInfo tcp_answer;
+  tcp_answer.nat_type = TcpNatType::Cone;
+  tcp_answer.ip = "203.0.113.20";
+  tcp_answer.port = 52001;
+
+  auto h_offer = PunchHelloV2({snap_cone}, cfg, 1, now, 180000, snap_cone.local_ip, &tcp_offer);
+  auto h_answer = PunchHelloV2({snap_sym}, cfg, 1, now, 180000, snap_sym.local_ip, &tcp_answer);
+  assert(h_offer && h_answer);
+
+  const auto p_offer_bytes = ControlPayload(Kind::Hello, *h_offer);
+  const auto p_answer_bytes = ControlPayload(Kind::Hello, *h_answer);
+  assert(!p_offer_bytes.empty() && p_offer_bytes.size() < kControlMax);
+  assert(!p_answer_bytes.empty() && p_answer_bytes.size() < kControlMax);
+  assert((*h_offer)["candidates"][0]["filter"] == "full-cone");
+  assert((*h_offer)["candidates"][0]["extra_ips"].size() == 2);
+  assert((*h_offer)["tcp"]["port"] == 51001);
+  assert((*h_answer)["candidates"][0]["nat"] == "linear-symmetric");
+  assert((*h_answer)["candidates"][0]["step"] == -2);
+  assert((*h_answer)["candidates"][0]["port"] == 39800);  // refreshed cursor!
+
+  auto plan = MakePunchPlanV2(*h_offer, *h_answer);
+  assert(plan.has_value());
+  assert(!ControlPayload(Kind::Prepare, *plan).empty());
+  assert((*plan)["strategy"] == "cone-linear");
+  assert((*plan)["offer_filter"] == "full-cone");
+  assert((*plan)["answer_filter"] == "port-restricted");
+  assert((*plan)["offer_extra_ips"].size() == 2);
+  assert((*plan)["answer_extra_ips"].size() == 1);
+  assert((*plan)["answer_endpoint"]["port"] == 39800);
+  assert((*plan)["answer_port_step"] == -2);
+
+  // Negative schema checks: reject >3 extra_ips or invalid filter names
+  Json bad_hello = *h_offer;
+  bad_hello["candidates"][0]["extra_ips"] = {"198.51.100.1", "198.51.100.2",
+                                             "198.51.100.3", "198.51.100.4"};
+  assert(ControlPayload(Kind::Hello, bad_hello).empty());
+
+  Json bad_filter = *h_offer;
+  bad_filter["candidates"][0]["filter"] = "invalid-filter";
+  assert(ControlPayload(Kind::Hello, bad_filter).empty());
+
+  // Backward compatibility: legacy v2 HELLO without optional fields still negotiates cleanly
+  Json legacy_v2_answer = *h_answer;
+  legacy_v2_answer.erase("tcp");
+  legacy_v2_answer["candidates"][0].erase("filter");
+  legacy_v2_answer["candidates"][0].erase("extra_ips");
+  assert(!ControlPayload(Kind::Hello, legacy_v2_answer).empty());
+  auto compat_plan = MakePunchPlanV2(*h_offer, legacy_v2_answer);
+  assert(compat_plan.has_value());
+  assert((*compat_plan)["offer_filter"] == "full-cone");
+  assert(!compat_plan->contains("answer_filter"));
+}
+
 }  // namespace
 
 int main() {
@@ -267,6 +352,7 @@ int main() {
   TestAllNineNatMatrixAndRoleSwap();
   TestMultiNicVpnDeterministicPairing();
   TestLinearPredictionAndStandaloneKeysAndSignalingCodec();
+  TestMultiEgressIpFilterTcpAndCrossSocketCursor();
   std::cout << "punch_v2_engine_test: ALL PASSED\n";
   return 0;
 }

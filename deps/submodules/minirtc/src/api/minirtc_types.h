@@ -523,6 +523,16 @@ typedef struct MiniRtcNetTrafficStats {
   uint32_t route_degrade_count;
   char route_degrade_reason[32];
   MiniRtcRoutePreference route_preference;
+  /// RFC 5780 NAT filtering type ("full-cone", "restricted", "port-restricted", "unknown").
+  char local_nat_filter[24];
+  /// Observed TCP NAT type ("none", "cone", "symmetric", "blocked", "unknown").
+  char tcp_nat_type[16];
+  /// Active direct P2P transport ("UDP", "TCP", or "" when relayed/unknown).
+  char p2p_transport[8];
+  /// Number of completed background PCP/NAT-PMP lease renewals.
+  uint32_t port_mapping_renew_count;
+  /// Number of distinct public egress IPs discovered for multi-egress CGNAT punching.
+  uint32_t multi_egress_ip_count;
 } MiniRtcNetTrafficStats;
 
 /// Zero counters with unavailable RTT, for initial reports and cache resets.

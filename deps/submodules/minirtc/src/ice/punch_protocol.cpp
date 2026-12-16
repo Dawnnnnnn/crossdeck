@@ -45,6 +45,17 @@ bool Fields(const Json& j, std::initializer_list<const char*> fields,
     if (!j.contains(f)) return false;
   return true;
 }
+bool FieldsWithOptional(const Json& j,
+                        std::initializer_list<const char*> required,
+                        std::initializer_list<const char*> optional) {
+  if (!j.is_object()) return false;
+  for (auto f : required)
+    if (!j.contains(f)) return false;
+  size_t allowed = required.size();
+  for (auto f : optional)
+    if (j.contains(f)) ++allowed;
+  return j.size() == allowed;
+}
 bool Number(const Json& j, uint64_t low, uint64_t high) {
   if (!j.is_number_integer() ||
       (!j.is_number_unsigned() && j.get<int64_t>() < 0))
@@ -115,10 +126,32 @@ bool V2Budget(const Json& j) {
          Number(j["sver"], 2000, 180000) && Number(j["pkts"], 1, 65536) &&
          Number(j["ctrl"], 1, 256) && Number(j["prom"], 1, 16);
 }
+bool ExtraIpList(const Json& j) {
+  if (!j.is_array() || j.size() > 3) return false;
+  for (const auto& item : j) {
+    if (!AnyIp(item)) return false;
+  }
+  return true;
+}
+bool FilterName(const Json& j) {
+  static const std::set<std::string> kFilters{
+      "full-cone", "restricted", "port-restricted", "unknown"};
+  return j.is_string() && kFilters.count(j.get<std::string>()) > 0;
+}
+bool V2TcpInfo(const Json& t) {
+  static const std::set<std::string> kTcpNats{
+      "none", "cone", "symmetric", "blocked", "unknown"};
+  return FieldsWithOptional(t, {"ip", "port", "nat"}, {"extra_ips"}) &&
+         AnyIp(t["ip"]) && Number(t["port"], 1, 65535) &&
+         t["nat"].is_string() && kTcpNats.count(t["nat"].get<std::string>()) &&
+         (!t.contains("extra_ips") || ExtraIpList(t["extra_ips"]));
+}
 bool V2CandidateGroup(const Json& g) {
-  return Fields(g, {"ip", "port", "local_ip", "local_port", "socket",
-                    "foundation", "nat", "step", "jitter", "family",
-                    "cost"}) &&
+  return FieldsWithOptional(g,
+                            {"ip", "port", "local_ip", "local_port", "socket",
+                             "foundation", "nat", "step", "jitter", "family",
+                             "cost"},
+                            {"extra_ips", "filter"}) &&
          AnyIp(g["ip"]) && Number(g["port"], 1, 65535) &&
          AnyIp(g["local_ip"]) && Number(g["local_port"], 1, 65535) &&
          Number(g["socket"], 1, std::numeric_limits<uint64_t>::max()) &&
@@ -129,7 +162,9 @@ bool V2CandidateGroup(const Json& g) {
          SignedRange(g["step"], -1024, 1024) &&
          SignedRange(g["jitter"], 0, 64) &&
          (g["family"] == 4 || g["family"] == 6) &&
-         Number(g["cost"], 0, 1000);
+         Number(g["cost"], 0, 1000) &&
+         (!g.contains("extra_ips") || ExtraIpList(g["extra_ips"])) &&
+         (!g.contains("filter") || FilterName(g["filter"]));
 }
 bool Schema(Kind kind, const Json& j) {
   switch (kind) {
@@ -138,10 +173,13 @@ bool Schema(Kind kind, const Json& j) {
         return false;
       const auto mode = j["mode"].get<std::string>();
       if (mode == "enhanced-v2") {
-        if (!Fields(j, {"base", "samples", "budget", "v2_budget",
-                        "remaining_ms", "mode", "candidates"}) ||
+        if (!FieldsWithOptional(j,
+                                {"base", "samples", "budget", "v2_budget",
+                                 "remaining_ms", "mode", "candidates"},
+                                {"tcp"}) ||
             !Budget(j["budget"]) || !V2Budget(j["v2_budget"]) ||
-            !Number(j["remaining_ms"], 1, 300000))
+            !Number(j["remaining_ms"], 1, 300000) ||
+            (j.contains("tcp") && !V2TcpInfo(j["tcp"])))
           return false;
         const auto& base = j["base"];
         if (!Fields(base, {"ip", "port", "socket", "foundation", "component"}) ||
@@ -198,18 +236,21 @@ bool Schema(Kind kind, const Json& j) {
             "cone-cone",     "linear-linear", "linear-random", "random-random"};
         static const std::set<std::string> kRoles{
             "anchor", "pool", "dual-linear", "dual-random", "direct"};
-        return Fields(j, {"strategy", "anchor", "anchor_endpoint", "peer_ip",
-                          "offer_endpoint", "answer_endpoint", "offer_local",
-                          "answer_local", "offer_role", "answer_role",
-                          "dual_pool", "allow_new_remote", "offer_port_step",
-                          "answer_port_step", "offer_port_jitter",
-                          "answer_port_jitter", "pool_size",
-                          "target_port_count", "linear_port_count", "probe_pps",
-                          "epoch_ms", "pool_rotate_ms", "port_reroll_ms",
-                          "linear_fallback_ms", "stagger_ms", "swap_epochs",
-                          "verify_timeout_ms", "probe_packet_budget",
-                          "promoted_endpoint_limit", "addr_family", "budget",
-                          "duration_ms", "offer_hello", "answer_hello"}) &&
+        return FieldsWithOptional(
+                   j,
+                   {"strategy", "anchor", "anchor_endpoint", "peer_ip",
+                    "offer_endpoint", "answer_endpoint", "offer_local",
+                    "answer_local", "offer_role", "answer_role", "dual_pool",
+                    "allow_new_remote", "offer_port_step", "answer_port_step",
+                    "offer_port_jitter", "answer_port_jitter", "pool_size",
+                    "target_port_count", "linear_port_count", "probe_pps",
+                    "epoch_ms", "pool_rotate_ms", "port_reroll_ms",
+                    "linear_fallback_ms", "stagger_ms", "swap_epochs",
+                    "verify_timeout_ms", "probe_packet_budget",
+                    "promoted_endpoint_limit", "addr_family", "reserve_ms",
+                    "burst", "duration_ms", "offer_hello", "answer_hello"},
+                   {"offer_extra_ips", "answer_extra_ips", "offer_filter",
+                    "answer_filter"}) &&
                j["strategy"].is_string() &&
                kStrategies.count(j["strategy"].get<std::string>()) &&
                (j["anchor"] == "offer" || j["anchor"] == "answer" ||
@@ -243,8 +284,16 @@ bool Schema(Kind kind, const Json& j) {
                Number(j["probe_packet_budget"], 1, 65536) &&
                Number(j["promoted_endpoint_limit"], 1, 16) &&
                (j["addr_family"] == 4 || j["addr_family"] == 6) &&
-               Budget(j["budget"]) && Number(j["duration_ms"], 1, 300000) &&
-               HexDigest(j["offer_hello"]) && HexDigest(j["answer_hello"]);
+               Number(j["reserve_ms"], 1000, 15000) &&
+               Number(j["burst"], 1, 16) &&
+               Number(j["duration_ms"], 1, 300000) &&
+               HexDigest(j["offer_hello"]) && HexDigest(j["answer_hello"]) &&
+               (!j.contains("offer_extra_ips") ||
+                ExtraIpList(j["offer_extra_ips"])) &&
+               (!j.contains("answer_extra_ips") ||
+                ExtraIpList(j["answer_extra_ips"])) &&
+               (!j.contains("offer_filter") || FilterName(j["offer_filter"])) &&
+               (!j.contains("answer_filter") || FilterName(j["answer_filter"]));
       }
       return Fields(j, {"anchor", "anchor_endpoint", "peer_ip", "budget",
                         "duration_ms", "offer_hello", "answer_hello"},
@@ -256,8 +305,9 @@ bool Schema(Kind kind, const Json& j) {
              HexDigest(j["offer_hello"]) && HexDigest(j["answer_hello"]);
     }
     case Kind::Ready:
-      return Fields(j, {"digest", "budget"}) && HexDigest(j["digest"]) &&
-             Budget(j["budget"]);
+      return FieldsWithOptional(j, {"digest"}, {"budget"}) &&
+             HexDigest(j["digest"]) &&
+             (!j.contains("budget") || Budget(j["budget"]));
     case Kind::Start:
     case Kind::Started:
       return Fields(j, {"digest"}) && HexDigest(j["digest"]);

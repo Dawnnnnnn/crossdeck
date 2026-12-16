@@ -775,6 +775,14 @@ void IceTransport::ReportNetworkStats(MiniRtcNetTrafficStats& stats) {
     std::snprintf(stats.port_mapping_endpoint,
                   sizeof(stats.port_mapping_endpoint), "%s",
                   diag.port_mapping_endpoint.c_str());
+    std::snprintf(stats.local_nat_filter, sizeof(stats.local_nat_filter), "%s",
+                  diag.local_nat_filter.c_str());
+    std::snprintf(stats.tcp_nat_type, sizeof(stats.tcp_nat_type), "%s",
+                  diag.tcp_nat_type.c_str());
+    std::snprintf(stats.p2p_transport, sizeof(stats.p2p_transport), "%s",
+                  diag.p2p_transport.c_str());
+    stats.port_mapping_renew_count = diag.port_mapping_renew_count;
+    stats.multi_egress_ip_count = diag.multi_egress_ip_count;
   }
   const auto mon = route_quality_monitor_.Snapshot();
   stats.route_degrade_count = mon.degrade_count;

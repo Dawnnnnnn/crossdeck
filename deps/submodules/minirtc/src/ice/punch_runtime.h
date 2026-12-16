@@ -30,12 +30,17 @@ struct PunchDiagnostics {
   std::string remote_nat_type;
   int32_t local_nat_step = 0;
   int32_t remote_nat_step = 0;
+  std::string local_nat_filter;
+  std::string remote_nat_filter;
   std::string strategy;
   std::string stage = "idle";
   uint32_t epoch = 0;
   uint32_t elapsed_ms = 0;
   bool firewall_blocked = false;
   bool standalone = false;
+  uint32_t multi_egress_ip_count = 0;
+  bool fullcone_short_circuit_used = false;
+  uint32_t rewrite_replies_sent = 0;
 };
 
 struct PunchRuntimeOptions {
@@ -49,6 +54,15 @@ struct PunchRuntimeOptions {
   bool standalone = false;
   std::string selected_local_ip;
   std::vector<PunchMappingSnapshot> snapshots;
+  // Optional local TCP STUN mapping info carried inside v2 HELLO.
+  PunchTcpHelloInfo local_tcp_info;
+  // Optional callback invoked when peer's v2 HELLO carries TCP mapping info.
+  std::function<void(const PunchTcpHelloInfo&)> on_remote_tcp_info;
+  // Optional hook to refresh the linear prediction base port right before
+  // starting linear probing or advancing an epoch.
+  std::function<std::optional<uint16_t>()> refresh_base_port_hook;
+  // Optional callback invoked when the runtime stops (except from destructor).
+  std::function<void(const std::string& reason)> on_stopped;
   // Optional out-of-band control packet sender (e.g. signaling channel for
   // standalone no-TURN mode). When empty, control packets use nice_agent_send.
   std::function<bool(const punch::Bytes&)> control_sender;
@@ -73,7 +87,7 @@ class PunchRuntime {
   void Direct(uint64_t epoch, uint64_t handle, const NiceCandidate*,
               const uint8_t*, size_t, int64_t now_ms);
   void Stop(const std::string& reason, bool notify = true,
-            bool prune_checks = true);
+            bool prune_checks = true, bool invoke_stopped_cb = true);
 
   // Thread-safe snapshot of current NAT & hole-punching diagnostics.
   PunchDiagnostics Diagnostics(int64_t now_ms) const;
@@ -146,6 +160,10 @@ class PunchRuntime {
   std::string selected_local_ip_;
   PunchMappingSnapshot snapshot_;
   std::vector<PunchMappingSnapshot> snapshots_;
+  PunchTcpHelloInfo local_tcp_info_;
+  std::function<void(const PunchTcpHelloInfo&)> on_remote_tcp_info_;
+  std::function<std::optional<uint16_t>()> refresh_base_port_hook_;
+  std::function<void(const std::string&)> on_stopped_;
   std::function<bool(const punch::Bytes&)> control_sender_;
   int64_t original_deadline_ = 0;
   int64_t remote_snapshot_deadline_ = 0;
@@ -155,6 +173,7 @@ class PunchRuntime {
   NiceAddress base_{}, anchor_{}, peer_endpoint_{};
   std::string base_foundation_;
   std::string peer_ip_;
+  std::vector<std::string> peer_ips_;
   std::vector<Endpoint> endpoints_;
   std::vector<uint16_t> ports_;
   std::set<uint16_t> excluded_ports_;
@@ -192,8 +211,15 @@ class PunchRuntime {
   uint32_t v2_promoted_limit_ = 8;
   uint32_t v2_epoch_index_ = 0;
   uint32_t v2_desired_sockets_ = 1;
+  uint32_t v2_pool_target_sockets_ = 1;
   uint32_t v2_dual_round_offset_ = 0;
   size_t v2_cursor_ = 0;
+  NatFilterType local_nat_filter_ = NatFilterType::Unknown;
+  NatFilterType peer_nat_filter_ = NatFilterType::Unknown;
+  bool fullcone_probe_active_ = false;
+  uint32_t fullcone_probe_window_ms_ = 350;
+  int64_t last_fullcone_probe_ms_ = 0;
+  uint32_t rewrite_replies_sent_ = 0;
   int64_t probe_start_at_ms_ = 0;
   int64_t phase_started_ms_ = 0;
   int64_t epoch_started_ms_ = 0;

@@ -107,7 +107,22 @@ NatMappingAnalysis AnalyzePunchSnapshot(const PunchMappingSnapshot& s,
     fresh.push_back({sample.server_ip, sample.server_port, sample.mapped_ip,
                      sample.mapped_port, sample.sequence});
   }
-  return AnalyzeNatMappings(std::move(fresh), s.local_ip, s.local_port);
+  auto analysis = AnalyzeNatMappings(std::move(fresh), s.local_ip, s.local_port);
+  // Cross-socket port increment/decrement confirmation (Gap 3):
+  // If same-socket probing saw symmetric/destination-dependent NAT with too few
+  // samples or multi-egress noise, promote to LinearSymmetric when cross-socket
+  // extra-bind testing confirmed a consistent monotonic port step.
+  if (s.cross_socket_linear_confirmed && s.cross_socket_step != 0 &&
+      std::abs(s.cross_socket_step) <= 1024 &&
+      (analysis.nat_type == NatType::RandomSymmetric ||
+       (analysis.nat_type == NatType::LinearSymmetric &&
+        analysis.port_step == 0))) {
+    analysis.nat_type = NatType::LinearSymmetric;
+    analysis.port_step = s.cross_socket_step;
+    analysis.port_jitter = std::max(0, std::min(64, s.cross_socket_jitter));
+    analysis.port_pattern = "cross-socket-linear";
+  }
+  return analysis;
 }
 
 std::vector<PunchCandidateGroup> CollectPunchCandidateGroups(
@@ -154,6 +169,10 @@ std::vector<PunchCandidateGroup> CollectPunchCandidateGroups(
         newest_ms = ordered.back().received_ms;
       }
     }
+    if (analysis.nat_type == NatType::LinearSymmetric &&
+        s.fresh_mapped_port != 0) {
+      mapped_port = s.fresh_mapped_port;
+    }
     if (!IsPublicAddressForPunch(mapped_ip) || !mapped_port) continue;
     PunchCandidateGroup g;
     g.socket = s.socket;
@@ -163,10 +182,27 @@ std::vector<PunchCandidateGroup> CollectPunchCandidateGroups(
     g.mapped_ip = mapped_ip;
     g.mapped_port = mapped_port;
     g.nat_type = analysis.nat_type;
+    g.nat_filter = s.nat_filter;
     g.port_step = analysis.port_step;
     g.port_jitter = analysis.port_jitter;
     g.addr_family = family;
     g.nic_cost = s.nic_cost;
+    // Collect distinct multi-egress public IPs observed for this socket (CGNAT pool).
+    std::set<std::string> seen_ips{mapped_ip};
+    auto add_extra_ip = [&](const std::string& ip) {
+      if (g.extra_ips.size() >= 3) return;
+      if (ip.empty() || !IsPublicAddressForPunch(ip) ||
+          DetectIpFamily(ip) != family)
+        return;
+      if (seen_ips.insert(ip).second) g.extra_ips.push_back(ip);
+    };
+    for (const auto& sample : s.samples) {
+      if (sample.socket == s.socket && sample.generation == gen &&
+          sample.received_ms <= now && now - sample.received_ms <= age) {
+        add_extra_ip(sample.mapped_ip);
+      }
+    }
+    for (const auto& extra : s.extra_ips) add_extra_ip(extra);
     const int affinity = (!selected_local_ip.empty() && s.local_ip == selected_local_ip) ? 0 : 1;
     const int nat_rank = static_cast<int>(analysis.nat_type);
     ranked.push_back({affinity, g.nic_cost, nat_rank, -newest_ms, std::move(g)});
@@ -362,7 +398,8 @@ Json PunchV2BudgetJson(const PunchConfig& c) {
 std::optional<Json> PunchHelloV2(
     const std::vector<PunchMappingSnapshot>& snapshots, const PunchConfig& c,
     uint64_t gen, int64_t now, int64_t remaining,
-    const std::string& selected_local_ip) {
+    const std::string& selected_local_ip,
+    const PunchTcpHelloInfo* tcp_info) {
   if (!c.v2_enabled() || !c.Validate() || remaining <= 0 || remaining > 300000)
     return {};
   const auto groups = CollectPunchCandidateGroups(
@@ -409,17 +446,29 @@ std::optional<Json> PunchHelloV2(
   }
   Json candidates = Json::array();
   for (const auto& g : groups) {
-    candidates.push_back({{"ip", g.mapped_ip},
-                          {"port", g.mapped_port},
-                          {"local_ip", g.local_ip},
-                          {"local_port", g.local_port},
-                          {"socket", g.socket},
-                          {"foundation", g.foundation},
-                          {"nat", NatTypeName(g.nat_type)},
-                          {"step", g.port_step},
-                          {"jitter", g.port_jitter},
-                          {"family", g.addr_family},
-                          {"cost", g.nic_cost}});
+    Json entry = {{"ip", g.mapped_ip},
+                  {"port", g.mapped_port},
+                  {"local_ip", g.local_ip},
+                  {"local_port", g.local_port},
+                  {"socket", g.socket},
+                  {"foundation", g.foundation},
+                  {"nat", NatTypeName(g.nat_type)},
+                  {"step", g.port_step},
+                  {"jitter", g.port_jitter},
+                  {"family", g.addr_family},
+                  {"cost", g.nic_cost}};
+    if (!g.extra_ips.empty()) {
+      Json extras = Json::array();
+      for (const auto& eip : g.extra_ips) {
+        if (extras.size() >= 3) break;
+        extras.push_back(eip);
+      }
+      entry["extra_ips"] = std::move(extras);
+    }
+    if (g.nat_filter != NatFilterType::Unknown) {
+      entry["filter"] = NatFilterTypeName(g.nat_filter);
+    }
+    candidates.push_back(std::move(entry));
   }
   Json hello = {{"base",
                  {{"ip", primary.local_ip},
@@ -433,14 +482,37 @@ std::optional<Json> PunchHelloV2(
                 {"remaining_ms", remaining},
                 {"mode", "enhanced-v2"},
                 {"candidates", candidates}};
+  if (tcp_info && tcp_info->valid() && ValidIp(tcp_info->ip)) {
+    Json tcp = {{"ip", tcp_info->ip},
+                {"port", tcp_info->port},
+                {"nat", TcpNatTypeName(tcp_info->nat_type)}};
+    if (!tcp_info->extra_ips.empty()) {
+      Json extras = Json::array();
+      for (const auto& eip : tcp_info->extra_ips) {
+        if (extras.size() >= 3) break;
+        if (ValidIp(eip) && eip != tcp_info->ip) extras.push_back(eip);
+      }
+      if (!extras.empty()) tcp["extra_ips"] = std::move(extras);
+    }
+    hello["tcp"] = std::move(tcp);
+  }
   if (ControlPayload(Kind::Hello, hello).empty()) {
-    // Trim samples/candidates gracefully if close to control MTU cap.
+    // Trim optional metadata gracefully if close to control MTU cap.
     while (hello["samples"].size() > 2 &&
            ControlPayload(Kind::Hello, hello).empty())
       hello["samples"].erase(hello["samples"].end() - 1);
     while (hello["candidates"].size() > 1 &&
            ControlPayload(Kind::Hello, hello).empty())
       hello["candidates"].erase(hello["candidates"].end() - 1);
+    if (ControlPayload(Kind::Hello, hello).empty()) {
+      for (auto& cand : hello["candidates"]) cand.erase("extra_ips");
+    }
+    if (ControlPayload(Kind::Hello, hello).empty() && hello.contains("tcp")) {
+      hello["tcp"].erase("extra_ips");
+    }
+    if (ControlPayload(Kind::Hello, hello).empty()) {
+      hello.erase("tcp");
+    }
     if (ControlPayload(Kind::Hello, hello).empty()) return {};
   }
   return hello;
@@ -569,6 +641,16 @@ std::vector<PunchCandidateGroup> ParseHelloGroups(const Json& h) {
     g.socket = c["socket"].get<uint64_t>();
     g.foundation = c["foundation"].get<std::string>();
     g.nat_type = ParseNatType(c["nat"].get<std::string>());
+    if (c.contains("filter") && c["filter"].is_string()) {
+      g.nat_filter = ParseNatFilterType(c["filter"].get<std::string>());
+    }
+    if (c.contains("extra_ips") && c["extra_ips"].is_array()) {
+      for (const auto& eip : c["extra_ips"]) {
+        if (eip.is_string() && g.extra_ips.size() < 3) {
+          g.extra_ips.push_back(eip.get<std::string>());
+        }
+      }
+    }
     g.port_step = c["step"].get<int>();
     g.port_jitter = c["jitter"].get<int>();
     g.addr_family = c["family"].get<uint8_t>();
@@ -742,10 +824,27 @@ std::optional<Json> MakePunchPlanV2(const Json& offer, const Json& answer,
       {"probe_packet_budget", min_v2("pkts")},
       {"promoted_endpoint_limit", min_v2("prom")},
       {"addr_family", chosen.offer.addr_family},
-      {"budget", budget},
+      {"reserve_ms", reserve},
+      {"burst", budget["burst_packets"].get<uint32_t>()},
       {"duration_ms", duration},
       {"offer_hello", Digest(ControlPayload(Kind::Hello, offer))},
       {"answer_hello", Digest(ControlPayload(Kind::Hello, answer))}};
+  if (!chosen.offer.extra_ips.empty()) {
+    plan["offer_extra_ips"] = chosen.offer.extra_ips;
+  }
+  if (!chosen.answer.extra_ips.empty()) {
+    plan["answer_extra_ips"] = chosen.answer.extra_ips;
+  }
+  if (chosen.offer.nat_filter != NatFilterType::Unknown) {
+    plan["offer_filter"] = NatFilterTypeName(chosen.offer.nat_filter);
+  }
+  if (chosen.answer.nat_filter != NatFilterType::Unknown) {
+    plan["answer_filter"] = NatFilterTypeName(chosen.answer.nat_filter);
+  }
+  if (ControlPayload(Kind::Prepare, plan).empty()) {
+    plan.erase("offer_extra_ips");
+    plan.erase("answer_extra_ips");
+  }
   return ControlPayload(Kind::Prepare, plan).empty()
              ? std::nullopt
              : std::optional<Json>(plan);

@@ -495,6 +495,9 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
       }
     }
     if (!direct_policy_.enabled() && !MiniRtcIsRelayOnly(turn_mode_)) {
+      // Gap 6: expand any "txt:<domain>" DNS TXT dynamic STUN entries before
+      // augmenting with domestic low-latency fallback STUN servers.
+      stun_endpoints = ExpandStunEndpointSpecs(stun_endpoints, 1200);
       const bool allow_fallback =
           !ice_config_.proxy && StunFallbackEnabledByEnvironment();
       const auto augmented = AugmentStunServers(stun_endpoints, turn_hosts,
@@ -507,6 +510,8 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
             augmented.endpoints.size(), augmented.turn_isolated);
       }
       stun_endpoints = augmented.endpoints;
+      udp_stun_endpoints_ = stun_endpoints;
+      tcp_stun_endpoints_ = DefaultFallbackTcpStunServers();
     }
     if (!direct_policy_.enabled() && !stun_endpoints.empty() &&
         !MiniRtcIsRelayOnly(turn_mode_)) {
@@ -779,6 +784,15 @@ int IceAgent::DestroyIceAgent() {
   if (destroyed_.exchange(true)) {
     return 0;
   }
+
+  aux_probe_cancelled_.store(true, std::memory_order_release);
+  if (tcp_punch_engine_) {
+    tcp_punch_engine_->Stop();
+  }
+  if (aux_probe_thread_.joinable()) {
+    aux_probe_thread_.join();
+  }
+  tcp_punch_engine_.reset();
 
   if (port_mapping_client_) {
     port_mapping_client_->Cancel();
@@ -1205,6 +1219,10 @@ void IceAgent::OnStunMappingStatic(NiceAgent*, NiceCandidate* sample,
   }
   if (DetectIpFamily(base) == 4 && !IsPublicIpv4ForPrediction(base)) {
     self->TryStartPortMapping(base, nice_address_get_port(&sample->base_addr));
+  }
+  if (DetectIpFamily(base) == 4 && analysis.samples >= 2) {
+    self->StartAuxNatProbes(base, nice_address_get_port(&sample->addr),
+                            analysis.nat_type);
   }
   if (self->punch_config_.enabled() && analysis.samples >= 2) {
     self->DispatchIceCallback([self] {
@@ -2165,7 +2183,28 @@ void IceAgent::OnNiceSelectedPairStatic(NiceAgent* agent, guint stream,
             if (!relay) {
               self->CancelLateCheck();
               self->RememberDirectPath();
+              const bool is_tcp_p2p =
+                  selected_local->transport == NICE_CANDIDATE_TRANSPORT_TCP_SO ||
+                  selected_local->transport ==
+                      NICE_CANDIDATE_TRANSPORT_TCP_ACTIVE ||
+                  selected_local->transport ==
+                      NICE_CANDIDATE_TRANSPORT_TCP_PASSIVE;
+              {
+                std::lock_guard<std::mutex> lock(self->p2p_diag_mutex_);
+                self->cached_p2p_diag_.p2p_transport =
+                    is_tcp_p2p ? "TCP" : "UDP";
+                if (is_tcp_p2p) {
+                  self->cached_p2p_diag_.punch_stage = "tcp-direct";
+                }
+              }
+              if (is_tcp_p2p) {
+                LOG_INFO("ICE direct P2P selected over TCP simultaneous open");
+              }
             } else {
+              {
+                std::lock_guard<std::mutex> lock(self->p2p_diag_mutex_);
+                self->cached_p2p_diag_.p2p_transport.clear();
+              }
               self->CancelHistoryCheckpoint();
               // Anchor all timers to first relay selection, never to a recheck.
               if (!self->relay_selected_ms_) {
@@ -2292,6 +2331,8 @@ int IceAgent::RestartP2pPunch() {
       }
     }
     punch_attempted_ = false;
+    tcp_punch_attempted_.store(false, std::memory_order_release);
+    if (tcp_punch_engine_) tcp_punch_engine_->Stop();
     punch_mapping_updated_ = true;
     const int64_t window_ms = punch_v2_supported_
                                   ? punch_config_.v2_total_duration_ms
@@ -2322,18 +2363,283 @@ void IceAgent::TryStartPortMapping(const std::string& local_ip,
   }
   port_mapping_client_->MapUdpPortAsync(
       local_ip, local_port, 300,
-      [this](std::optional<PortMappingLease> lease) {
+      [this, local_ip, local_port](std::optional<PortMappingLease> lease) {
         if (!lease || !lease->valid() || destroyed_) return;
         const std::string proto = PortMappingProtocolName(lease->protocol);
         const std::string endpoint =
             lease->external_ip + ":" + std::to_string(lease->external_port);
         LOG_INFO("ICE port mapping acquired: protocol={} external={} lifetime={}s",
                  proto, endpoint, lease->lifetime_sec);
-        std::lock_guard<std::mutex> lock(p2p_diag_mutex_);
-        port_mapping_lease_ = std::move(*lease);
-        cached_p2p_diag_.port_mapping_protocol = proto;
-        cached_p2p_diag_.port_mapping_endpoint = endpoint;
+        {
+          std::lock_guard<std::mutex> lock(p2p_diag_mutex_);
+          port_mapping_lease_ = *lease;
+          cached_p2p_diag_.port_mapping_protocol = proto;
+          cached_p2p_diag_.port_mapping_endpoint = endpoint;
+        }
+        // Gap 4: start cancellable background auto-renew loop (default 240s /
+        // 80% of lease lifetime) so long remote-desktop sessions keep their
+        // router port mapping alive indefinitely.
+        if (!destroyed_ && port_mapping_client_) {
+          port_mapping_client_->StartAutoRenew(
+              local_ip, local_port, *lease, /*renew_interval_ms=*/0,
+              [this](const PortMappingLease& renewed, uint32_t renew_count) {
+                if (destroyed_) return;
+                const std::string ep = renewed.external_ip + ":" +
+                                       std::to_string(renewed.external_port);
+                LOG_DEBUG(
+                    "ICE port mapping renewed: protocol={} external={} count={}",
+                    PortMappingProtocolName(renewed.protocol), ep, renew_count);
+                std::lock_guard<std::mutex> lock(p2p_diag_mutex_);
+                port_mapping_lease_ = renewed;
+                cached_p2p_diag_.port_mapping_protocol =
+                    PortMappingProtocolName(renewed.protocol);
+                cached_p2p_diag_.port_mapping_endpoint = ep;
+                cached_p2p_diag_.port_mapping_renew_count = renew_count;
+              });
+        }
       });
+}
+
+void IceAgent::StartAuxNatProbes(const std::string& local_ip,
+                                 uint16_t reference_port,
+                                 NatType observed_nat) {
+  if (direct_policy_.enabled() || ice_config_.proxy ||
+      MiniRtcIsRelayOnly(turn_mode_) || destroyed_ ||
+      !EnabledByDefault("MINIRTC_AUX_STUN_PROBES"))
+    return;
+  if (udp_stun_endpoints_.empty() && tcp_stun_endpoints_.empty()) return;
+  if (aux_probe_started_.exchange(true)) return;
+  const auto udp_servers = udp_stun_endpoints_;
+  const auto tcp_servers = tcp_stun_endpoints_;
+  aux_probe_thread_ = std::thread([this, local_ip, reference_port, observed_nat,
+                                   udp_servers, tcp_servers]() {
+    if (aux_probe_cancelled_.load(std::memory_order_acquire) || destroyed_) {
+      return;
+    }
+    // 1. Gap 5: RFC 5780 CHANGE-REQUEST filtering detection.
+    if (!udp_servers.empty()) {
+      const auto filter_res =
+          ProbeNatFilter(udp_servers, local_ip, 500, &aux_probe_cancelled_);
+      if (!aux_probe_cancelled_.load(std::memory_order_acquire) &&
+          !destroyed_) {
+        if (filter_res.mapped.valid()) {
+          fresh_mapped_port_.store(filter_res.mapped.port,
+                                   std::memory_order_release);
+        }
+        if (filter_res.filter != NatFilterType::Unknown) {
+          {
+            std::lock_guard<std::mutex> lock(nat_mutex_);
+            for (auto& [_, snap] : punch_snapshots_) {
+              if (snap.local_ip == local_ip) {
+                snap.nat_filter = filter_res.filter;
+              }
+            }
+          }
+          {
+            std::lock_guard<std::mutex> lock(p2p_diag_mutex_);
+            cached_p2p_diag_.local_nat_filter =
+                NatFilterTypeName(filter_res.filter);
+          }
+          LOG_INFO("ICE NAT filter probe: local_ip={} filter={}", local_ip,
+                   NatFilterTypeName(filter_res.filter));
+        }
+      }
+    }
+    if (aux_probe_cancelled_.load(std::memory_order_acquire) || destroyed_) {
+      return;
+    }
+    // 2. Gap 3: Cross-socket port increment/decrement confirmation when behind
+    // symmetric NAT, plus extra multi-egress public IP collection.
+    if (!udp_servers.empty() &&
+        (observed_nat == NatType::RandomSymmetric ||
+         observed_nat == NatType::LinearSymmetric)) {
+      const auto step_res = ProbeCrossSocketStep(
+          udp_servers, reference_port, local_ip, 450, &aux_probe_cancelled_);
+      if (!aux_probe_cancelled_.load(std::memory_order_acquire) &&
+          !destroyed_ && step_res.confirmed) {
+          if (step_res.confirmed && !step_res.samples.empty() &&
+              step_res.samples.back().valid()) {
+            fresh_mapped_port_.store(step_res.samples.back().port,
+                                     std::memory_order_release);
+          } else if (const auto fresh = RefreshFreshMappedEndpoint(
+                         udp_servers, local_ip, 400, &aux_probe_cancelled_);
+                     fresh && fresh->valid()) {
+            fresh_mapped_port_.store(fresh->port, std::memory_order_release);
+          }
+        {
+          std::lock_guard<std::mutex> lock(nat_mutex_);
+          for (auto& [_, snap] : punch_snapshots_) {
+            if (snap.local_ip != local_ip) continue;
+            if (step_res.linear && step_res.port_step != 0) {
+              snap.cross_socket_linear_confirmed = true;
+              snap.cross_socket_step = step_res.port_step;
+              snap.cross_socket_jitter = step_res.port_jitter;
+            }
+            for (const auto& sample : step_res.samples) {
+              if (!sample.valid()) continue;
+              if (std::find(snap.extra_ips.begin(), snap.extra_ips.end(),
+                            sample.ip) == snap.extra_ips.end() &&
+                  snap.extra_ips.size() < 4) {
+                snap.extra_ips.push_back(sample.ip);
+              }
+            }
+          }
+        }
+        if (step_res.linear && step_res.port_step != 0) {
+          std::lock_guard<std::mutex> lock(p2p_diag_mutex_);
+          cached_p2p_diag_.local_nat_type = "linear-symmetric";
+          cached_p2p_diag_.local_nat_step = step_res.port_step;
+        }
+        LOG_INFO(
+            "ICE cross-socket step probe: confirmed={} linear={} step={} "
+            "jitter={} samples={}",
+            step_res.confirmed, step_res.linear, step_res.port_step,
+            step_res.port_jitter, step_res.samples.size());
+      }
+    }
+    if (aux_probe_cancelled_.load(std::memory_order_acquire) || destroyed_) {
+      return;
+    }
+    // 3. Gap 1: TCP STUN probe (SO_REUSEADDR/SO_REUSEPORT) to detect TCP NAT
+    // type and discover external TCP mapped endpoint for simultaneous open.
+    if (!tcp_servers.empty()) {
+      const auto tcp_res = ProbeTcpStun(tcp_servers, local_ip, 0, 1000,
+                                        &aux_probe_cancelled_);
+      if (!aux_probe_cancelled_.load(std::memory_order_acquire) &&
+          !destroyed_) {
+        {
+          std::lock_guard<std::mutex> lock(tcp_punch_mutex_);
+          local_tcp_stun_ = tcp_res;
+        }
+        {
+          std::lock_guard<std::mutex> lock(p2p_diag_mutex_);
+          cached_p2p_diag_.tcp_nat_type = TcpNatTypeName(tcp_res.nat_type);
+        }
+        LOG_INFO(
+            "ICE TCP STUN probe: nat={} local={}:{} mapped={}:{} extra_ips={}",
+            TcpNatTypeName(tcp_res.nat_type), tcp_res.local_ip,
+            tcp_res.local_port, tcp_res.mapped_ip, tcp_res.mapped_port,
+            tcp_res.extra_ips.size());
+      }
+    }
+  });
+}
+
+void IceAgent::MaybeStartTcpPunchFallback() {
+  if (!gcontext_ || !g_main_context_is_owner(gcontext_)) return;
+  if (destroyed_ || send_disabled_ || !agent_ || !stream_id_ ||
+      relay_fallback_mode_.load(std::memory_order_acquire) != 0 ||
+      nice_agent_punch_get_v2_abi() < 3)
+    return;
+  // Never start TCP P2P fallback if direct P2P is already selected.
+  NiceCandidate *local = nullptr, *remote = nullptr;
+  if (nice_agent_get_selected_pair(agent_, stream_id_, 1, &local, &remote) &&
+      local && remote && local->type != NICE_CANDIDATE_TYPE_RELAYED &&
+      remote->type != NICE_CANDIDATE_TYPE_RELAYED) {
+    return;
+  }
+  TcpStunProbeResult local_tcp;
+  std::optional<PunchTcpHelloInfo> remote_tcp;
+  {
+    std::lock_guard<std::mutex> lock(tcp_punch_mutex_);
+    local_tcp = local_tcp_stun_;
+    remote_tcp = remote_tcp_info_;
+  }
+  if (!remote_tcp || !remote_tcp->valid() || local_tcp.local_port == 0 ||
+      local_tcp.nat_type == TcpNatType::Blocked) {
+    return;
+  }
+  if (tcp_punch_attempted_.exchange(true)) return;
+
+  punch::Keys keys;
+  punch::Id generation{};
+  const bool standalone = ShouldStartStandalonePunch();
+  const bool keys_ok = standalone ? ExportStandalonePunchKeys(keys, generation)
+                                  : ExportPunchKeys(keys, generation);
+  if (!keys_ok) {
+    tcp_punch_attempted_.store(false, std::memory_order_release);
+    return;
+  }
+
+  TcpPunchConfig cfg;
+  cfg.offer = punch_offer_peer_;
+  cfg.local_ip = local_tcp.local_ip;
+  cfg.local_port = local_tcp.local_port;
+  cfg.peer_endpoints.push_back({remote_tcp->ip, remote_tcp->port});
+  for (const auto& eip : remote_tcp->extra_ips) {
+    if (!eip.empty() && eip != remote_tcp->ip) {
+      cfg.peer_endpoints.push_back({eip, remote_tcp->port});
+    }
+  }
+  cfg.keys = keys;
+  cfg.generation = generation;
+  cfg.timeout_ms = 8000;
+  cfg.retry_interval_ms = 80;
+  cfg.enable_listener = true;
+
+  {
+    std::lock_guard<std::mutex> lock(p2p_diag_mutex_);
+    cached_p2p_diag_.punch_stage = "tcp-punching";
+  }
+  LOG_INFO(
+      "ICE TCP P2P fallback start: session={:016x} local={}:{} "
+      "peer={}:{} peer_endpoints={}",
+      punch_log_id_.load(), cfg.local_ip, cfg.local_port, remote_tcp->ip,
+      remote_tcp->port, cfg.peer_endpoints.size());
+
+  if (!tcp_punch_engine_) {
+    tcp_punch_engine_ = std::make_unique<TcpPunchEngine>();
+  }
+  const bool started = tcp_punch_engine_->Start(
+      cfg, [this](TcpPunchResult res) {
+        if (!res.connected || res.fd < 0) {
+          LOG_DEBUG("ICE TCP P2P fallback finished without connection: {}",
+                    res.error);
+          if (res.fd >= 0) CloseTcpPunchFd(res.fd);
+          return;
+        }
+        if (destroyed_ || send_disabled_) {
+          CloseTcpPunchFd(res.fd);
+          return;
+        }
+        const int fd = res.fd;
+        const std::string remote_ip = res.remote_ip;
+        const uint16_t remote_port = res.remote_port;
+        const bool via_accept = res.via_accept;
+        DispatchIceCallback([this, fd, remote_ip, remote_port, via_accept]() {
+          int owned_fd = fd;
+          if (destroyed_ || send_disabled_ || !agent_ || !stream_id_ ||
+              relay_fallback_mode_.load(std::memory_order_acquire) != 0) {
+            CloseTcpPunchFd(owned_fd);
+            return;
+          }
+          NiceAddress raddr{};
+          nice_address_init(&raddr);
+          if (!nice_address_set_from_string(&raddr, remote_ip.c_str())) {
+            CloseTcpPunchFd(owned_fd);
+            return;
+          }
+          nice_address_set_port(&raddr, remote_port);
+          const gboolean promoted = nice_agent_punch_promote_tcp_fd(
+              agent_, stream_id_, 1, owned_fd, &raddr);
+          if (!promoted) {
+            LOG_WARN(
+                "ICE TCP P2P promote_tcp_fd rejected for {}:{} (via_accept={})",
+                remote_ip, remote_port, via_accept);
+            CloseTcpPunchFd(owned_fd);
+            return;
+          }
+          LOG_INFO(
+              "ICE TCP P2P promoted socket to libnice TCP_SO: peer={}:{} "
+              "via_accept={}",
+              remote_ip, remote_port, via_accept);
+          std::lock_guard<std::mutex> lock(p2p_diag_mutex_);
+          cached_p2p_diag_.punch_stage = "tcp-promoted";
+        });
+      });
+  if (!started) {
+    tcp_punch_attempted_.store(false, std::memory_order_release);
+  }
 }
 
 void IceAgent::RefreshCachedPunchDiagnosticsLocked() {
@@ -2348,11 +2654,15 @@ void IceAgent::RefreshCachedPunchDiagnosticsLocked() {
     cached_p2p_diag_.local_nat_step = diag.local_nat_step;
   if (diag.remote_nat_step != 0)
     cached_p2p_diag_.remote_nat_step = diag.remote_nat_step;
+  if (!diag.local_nat_filter.empty())
+    cached_p2p_diag_.local_nat_filter = diag.local_nat_filter;
   if (!diag.strategy.empty()) cached_p2p_diag_.punch_strategy = diag.strategy;
   if (!diag.stage.empty()) cached_p2p_diag_.punch_stage = diag.stage;
   if (diag.epoch > 0) cached_p2p_diag_.punch_epoch = diag.epoch;
   cached_p2p_diag_.punch_elapsed_ms = diag.elapsed_ms;
   cached_p2p_diag_.punch_firewall_blocked = diag.firewall_blocked;
+  if (diag.multi_egress_ip_count > 0)
+    cached_p2p_diag_.multi_egress_ip_count = diag.multi_egress_ip_count;
 }
 
 IceP2pDiagnostics IceAgent::GetP2pDiagnostics() const {
@@ -2571,10 +2881,17 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
       }
       std::vector<PunchMappingSnapshot> snapshots;
       self->punch_mapping_updated_ = false;
+      const uint16_t fresh_port =
+          self->fresh_mapped_port_.load(std::memory_order_acquire);
       {
         std::lock_guard<std::mutex> lock(self->nat_mutex_);
-        for (const auto& entry : self->punch_snapshots_)
-          snapshots.push_back(entry.second);
+        for (const auto& entry : self->punch_snapshots_) {
+          auto snap = entry.second;
+          if (snap.addr_family == 4 && fresh_port != 0) {
+            snap.fresh_mapped_port = fresh_port;
+          }
+          snapshots.push_back(std::move(snap));
+        }
       }
       const bool use_v2 = self->punch_v2_supported_.load();
       if (use_v2) {
@@ -2611,6 +2928,30 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
         opts.selected_local_ip = selected_ip;
         if (use_v2) {
           opts.snapshots = std::move(snapshots);
+          {
+            std::lock_guard<std::mutex> lock(self->tcp_punch_mutex_);
+            if (!self->local_tcp_stun_.mapped_ip.empty() &&
+                self->local_tcp_stun_.mapped_port != 0) {
+              opts.local_tcp_info.nat_type = self->local_tcp_stun_.nat_type;
+              opts.local_tcp_info.ip = self->local_tcp_stun_.mapped_ip;
+              opts.local_tcp_info.port = self->local_tcp_stun_.mapped_port;
+              opts.local_tcp_info.extra_ips = self->local_tcp_stun_.extra_ips;
+            }
+          }
+          opts.on_remote_tcp_info = [self](const PunchTcpHelloInfo& info) {
+            {
+              std::lock_guard<std::mutex> lock(self->tcp_punch_mutex_);
+              self->remote_tcp_info_ = info;
+            }
+            LOG_INFO("ICE peer advertised TCP P2P endpoint: {}:{} nat={}",
+                     info.ip, info.port, TcpNatTypeName(info.nat_type));
+          };
+          opts.on_stopped = [self](const std::string& reason) {
+            if (reason == "firewall" || reason == "timeout" ||
+                reason == "round-complete") {
+              self->MaybeStartTcpPunchFallback();
+            }
+          };
         } else {
           opts.snapshots.push_back(std::move(*chosen_v1));
         }

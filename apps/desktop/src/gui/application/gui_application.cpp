@@ -698,21 +698,45 @@ std::string FormatNatEndpoint(std::string_view nat_type, int32_t step) {
   return formatted;
 }
 
+std::string FormatNatFilterBadge(std::string_view filter) {
+  if (filter == "full-cone") return "(FC)";
+  if (filter == "restricted") return "(AR)";
+  if (filter == "port-restricted") return "(PR)";
+  return {};
+}
+
 std::string FormatNatSummary(const MiniRtcNetTrafficStats& stats) {
-  const std::string local = FormatNatEndpoint(
+  std::string local = FormatNatEndpoint(
       BoundedStringView(stats.local_nat_type), stats.local_nat_step);
+  const std::string filter_badge =
+      FormatNatFilterBadge(BoundedStringView(stats.local_nat_filter));
+  if (!local.empty() && !filter_badge.empty()) {
+    local += filter_badge;
+  }
   const std::string remote = FormatNatEndpoint(
       BoundedStringView(stats.remote_nat_type), stats.remote_nat_step);
   if (local.empty() && remote.empty()) return {};
-  return (local.empty() ? "?" : local) + " ↔ " +
-         (remote.empty() ? "?" : remote);
+  std::string out = (local.empty() ? "?" : local) + " ↔ " +
+                    (remote.empty() ? "?" : remote);
+  const std::string_view tcp_nat = BoundedStringView(stats.tcp_nat_type);
+  if (!tcp_nat.empty() && tcp_nat != "unknown") {
+    out += " · TCP:" + FormatNatEndpoint(tcp_nat, 0);
+  }
+  return out;
 }
 
 std::string FormatPunchSummary(const MiniRtcNetTrafficStats& stats) {
   const std::string_view strategy = BoundedStringView(stats.punch_strategy);
   const std::string_view stage = BoundedStringView(stats.punch_stage);
+  const std::string_view transport = BoundedStringView(stats.p2p_transport);
   std::string summary;
-  if (!strategy.empty()) summary.assign(strategy.data(), strategy.size());
+  if (transport == "TCP") {
+    summary = "[TCP P2P]";
+  }
+  if (!strategy.empty()) {
+    if (!summary.empty()) summary += " ";
+    summary.append(strategy.data(), strategy.size());
+  }
   if (!stage.empty()) {
     if (!summary.empty()) summary += " · ";
     summary.append(stage.data(), stage.size());
@@ -720,6 +744,10 @@ std::string FormatPunchSummary(const MiniRtcNetTrafficStats& stats) {
   std::string detail;
   if (stats.punch_epoch > 0) {
     detail = "E" + std::to_string(stats.punch_epoch);
+  }
+  if (stats.multi_egress_ip_count > 1) {
+    if (!detail.empty()) detail += " · ";
+    detail += std::to_string(stats.multi_egress_ip_count) + "IP";
   }
   if (stats.punch_elapsed_ms > 0) {
     if (!detail.empty()) detail += " · ";
@@ -745,11 +773,19 @@ std::string FormatPortMapping(const MiniRtcNetTrafficStats& stats) {
   const std::string_view endpoint =
       BoundedStringView(stats.port_mapping_endpoint);
   if (protocol.empty() && endpoint.empty()) return {};
-  if (protocol.empty()) return std::string(endpoint);
-  if (endpoint.empty()) return std::string(protocol);
-  std::string result(protocol);
-  result.push_back(' ');
-  result.append(endpoint.data(), endpoint.size());
+  std::string result;
+  if (protocol.empty()) {
+    result.assign(endpoint.data(), endpoint.size());
+  } else if (endpoint.empty()) {
+    result.assign(protocol.data(), protocol.size());
+  } else {
+    result.assign(protocol.data(), protocol.size());
+    result.push_back(' ');
+    result.append(endpoint.data(), endpoint.size());
+  }
+  if (stats.port_mapping_renew_count > 0) {
+    result += " (↻" + std::to_string(stats.port_mapping_renew_count) + ")";
+  }
   return result;
 }
 

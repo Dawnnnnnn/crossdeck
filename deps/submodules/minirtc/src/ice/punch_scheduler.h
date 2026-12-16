@@ -13,6 +13,7 @@
 #include "nat_traversal.h"
 #include "punch_config.h"
 #include "punch_protocol.h"
+#include "stun_probe.h"
 
 namespace minirtc {
 struct PunchMappingSample {
@@ -32,6 +33,20 @@ struct PunchMappingSnapshot {
   NicKind nic_kind = NicKind::Unknown;
   uint32_t nic_cost = 30;
   uint8_t addr_family = 4;
+  NatFilterType nat_filter = NatFilterType::Unknown;
+  bool cross_socket_linear_confirmed = false;
+  int cross_socket_step = 0;
+  int cross_socket_jitter = 0;
+  uint16_t fresh_mapped_port = 0;
+  std::vector<std::string> extra_ips;
+};
+
+struct PunchTcpHelloInfo {
+  TcpNatType nat_type = TcpNatType::Unknown;
+  std::string ip;
+  uint16_t port = 0;
+  std::vector<std::string> extra_ips;
+  bool valid() const { return !ip.empty() && port != 0; }
 };
 enum class PunchMapping { Unknown, StableObserved, DependentObserved };
 
@@ -58,10 +73,12 @@ struct PunchCandidateGroup {
   std::string mapped_ip;
   uint16_t mapped_port = 0;
   NatType nat_type = NatType::Unknown;
+  NatFilterType nat_filter = NatFilterType::Unknown;
   int port_step = 0;
   int port_jitter = 0;
   uint8_t addr_family = 4;
   uint32_t nic_cost = 30;
+  std::vector<std::string> extra_ips;
 };
 
 struct RankedPunchPair {
@@ -106,7 +123,8 @@ std::optional<punch::Json> PunchHello(const PunchMappingSnapshot&,
 std::optional<punch::Json> PunchHelloV2(
     const std::vector<PunchMappingSnapshot>& snapshots, const PunchConfig&,
     uint64_t generation, int64_t now_ms, int64_t remaining_ms,
-    const std::string& selected_local_ip = {});
+    const std::string& selected_local_ip = {},
+    const PunchTcpHelloInfo* tcp_info = nullptr);
 // Inputs are already schema/authentication checked. Agreement is deterministic
 // from both HELLOs; each endpoint still enforces its own actual deadline.
 std::optional<punch::Json> MakePunchPlan(const punch::Json& offer,

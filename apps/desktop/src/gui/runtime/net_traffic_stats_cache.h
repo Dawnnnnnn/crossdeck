@@ -67,6 +67,9 @@ class NetTrafficStatsCache {
       AssignBounded(port_mapping_protocol_, stats.port_mapping_protocol);
       AssignBounded(port_mapping_endpoint_, stats.port_mapping_endpoint);
       AssignBounded(route_degrade_reason_, stats.route_degrade_reason);
+      AssignBounded(local_nat_filter_, stats.local_nat_filter);
+      AssignBounded(tcp_nat_type_, stats.tcp_nat_type);
+      AssignBounded(p2p_transport_, stats.p2p_transport);
     }
     video_inbound_stats_.Store(stats.video_inbound_stats);
     video_outbound_stats_.Store(stats.video_outbound_stats);
@@ -87,6 +90,10 @@ class NetTrafficStatsCache {
     route_degrade_count_.store(stats.route_degrade_count,
                                std::memory_order_relaxed);
     route_preference_.store(stats.route_preference, std::memory_order_relaxed);
+    port_mapping_renew_count_.store(stats.port_mapping_renew_count,
+                                    std::memory_order_relaxed);
+    multi_egress_ip_count_.store(stats.multi_egress_ip_count,
+                                 std::memory_order_relaxed);
     connection_latency_.Update(stats.rtt_ms);
     last_report_ms_.store(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -114,6 +121,9 @@ class NetTrafficStatsCache {
       CopyBounded(port_mapping_protocol_, stats.port_mapping_protocol);
       CopyBounded(port_mapping_endpoint_, stats.port_mapping_endpoint);
       CopyBounded(route_degrade_reason_, stats.route_degrade_reason);
+      CopyBounded(local_nat_filter_, stats.local_nat_filter);
+      CopyBounded(tcp_nat_type_, stats.tcp_nat_type);
+      CopyBounded(p2p_transport_, stats.p2p_transport);
     }
     stats.video_inbound_stats = video_inbound_stats_.Load();
     stats.video_outbound_stats = video_outbound_stats_.Load();
@@ -134,6 +144,10 @@ class NetTrafficStatsCache {
     stats.route_degrade_count =
         route_degrade_count_.load(std::memory_order_relaxed);
     stats.route_preference = route_preference_.load(std::memory_order_relaxed);
+    stats.port_mapping_renew_count =
+        port_mapping_renew_count_.load(std::memory_order_relaxed);
+    stats.multi_egress_ip_count =
+        multi_egress_ip_count_.load(std::memory_order_relaxed);
     return stats;
   }
 
@@ -229,6 +243,8 @@ class NetTrafficStatsCache {
   std::atomic<bool> punch_firewall_blocked_{false};
   std::atomic<uint32_t> route_degrade_count_{0};
   std::atomic<MiniRtcRoutePreference> route_preference_{MiniRtcRouteAuto};
+  std::atomic<uint32_t> port_mapping_renew_count_{0};
+  std::atomic<uint32_t> multi_egress_ip_count_{0};
   std::atomic<int64_t> last_report_ms_{0};
   ConnectionLatencyStats connection_latency_;
   mutable std::mutex text_mutex_;
@@ -243,6 +259,9 @@ class NetTrafficStatsCache {
   std::string port_mapping_protocol_;
   std::string port_mapping_endpoint_;
   std::string route_degrade_reason_;
+  std::string local_nat_filter_;
+  std::string tcp_nat_type_;
+  std::string p2p_transport_;
   VideoCodecNames codecs_;
 };
 

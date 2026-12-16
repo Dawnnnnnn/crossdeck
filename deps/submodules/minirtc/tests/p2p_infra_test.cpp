@@ -290,27 +290,51 @@ void TestStunFallback() {
   {
     ScopedEnv e1("MINIRTC_FALLBACK_STUN_SERVERS", nullptr);
     ScopedEnv e2("MINIRTC_STUN_FALLBACK", nullptr);
+    ScopedEnv e3("MINIRTC_FALLBACK_TCP_STUN_SERVERS", nullptr);
     const auto defaults = DefaultFallbackStunServers();
-    assert(defaults.size() == 5);
+    assert(defaults.size() == 6);
     assert(defaults[0].host == "stun.miwifi.com" && defaults[0].port == 3478);
-    assert(defaults[1].host == "stun.qq.com" && defaults[1].port == 3478);
-    assert(defaults[2].host == "stun.cloudflare.com" &&
-           defaults[2].port == 3478);
-    assert(defaults[3].host == "stun.l.google.com" &&
-           defaults[3].port == 19302);
-    assert(defaults[4].host == "stun1.l.google.com" &&
-           defaults[4].port == 19302);
+    assert(defaults[1].host == "stun.chat.bilibili.com" &&
+           defaults[1].port == 3478);
+    assert(defaults[2].host == "stun.hitv.com" && defaults[2].port == 3478);
+    assert(defaults[3].host == "stun.qq.com" && defaults[3].port == 3478);
+    assert(defaults[4].host == "stun.cloudflare.com" &&
+           defaults[4].port == 3478);
+    assert(defaults[5].host == "stun.l.google.com" &&
+           defaults[5].port == 19302);
     assert(StunFallbackEnabledByEnvironment() == true);
+
+    const auto tcp_defaults = DefaultFallbackTcpStunServers();
+    assert(tcp_defaults.size() == 5);
+    assert(tcp_defaults[0].host == "stun.hot-chilli.net" &&
+           tcp_defaults[0].port == 3478);
+    assert(tcp_defaults[1].host == "stun.fitauto.ru" &&
+           tcp_defaults[1].port == 3478);
+    assert(tcp_defaults[2].host == "turn.cloudflare.com" &&
+           tcp_defaults[2].port == 3478);
+    assert(tcp_defaults[3].host == "fwa.lifesizecloud.com" &&
+           tcp_defaults[3].port == 3478);
+    assert(tcp_defaults[4].host == "global.turn.twilio.com" &&
+           tcp_defaults[4].port == 3478);
   }
   {
     ScopedEnv e1("MINIRTC_FALLBACK_STUN_SERVERS",
                  "stun.a.test:3478, stun.b.test:19302, stun.a.test:3478");
     ScopedEnv e2("MINIRTC_STUN_FALLBACK", "0");
+    ScopedEnv e3("MINIRTC_FALLBACK_TCP_STUN_SERVERS",
+                 "tcp1.stun.test:3478, tcp2.stun.test:5349");
     const auto env_pool = DefaultFallbackStunServers();
     assert(env_pool.size() == 2);
     assert(env_pool[0].host == "stun.a.test" && env_pool[0].port == 3478);
     assert(env_pool[1].host == "stun.b.test" && env_pool[1].port == 19302);
     assert(StunFallbackEnabledByEnvironment() == false);
+
+    const auto tcp_env_pool = DefaultFallbackTcpStunServers();
+    assert(tcp_env_pool.size() == 2);
+    assert(tcp_env_pool[0].host == "tcp1.stun.test" &&
+           tcp_env_pool[0].port == 3478);
+    assert(tcp_env_pool[1].host == "tcp2.stun.test" &&
+           tcp_env_pool[1].port == 5349);
   }
 
   ScopedEnv clear_pool("MINIRTC_FALLBACK_STUN_SERVERS", nullptr);
@@ -323,8 +347,8 @@ void TestStunFallback() {
     assert(res.turn_isolated == false);
     assert(res.endpoints.size() == 3);
     assert(res.endpoints[0].host == "stun.miwifi.com");
-    assert(res.endpoints[1].host == "stun.qq.com");
-    assert(res.endpoints[2].host == "stun.cloudflare.com");
+    assert(res.endpoints[1].host == "stun.chat.bilibili.com");
+    assert(res.endpoints[2].host == "stun.hitv.com");
   }
 
   // 2b. Single TURN-colocated STUN -> turn_isolated=true and pads 3 independent
@@ -797,6 +821,310 @@ void TestMockPcpWrongNonceRejected() {
   std::cout << "[PASS] TestMockPcpWrongNonceRejected\n";
 }
 
+// ============================================================================
+// 4. DNS TXT Discovery & Expansion Tests
+// ============================================================================
+std::vector<uint8_t> BuildMockDnsTxtResponse(
+    const uint8_t* query, size_t query_len,
+    const std::vector<std::vector<std::string>>& txt_rr_chunks) {
+  assert(query_len >= 12);
+  std::vector<uint8_t> resp(query, query + query_len);
+  // Set QR=1, AA=1, RD=1, RA=1, RCODE=0.
+  WriteBe16(resp.data() + 2, 0x8580u);
+  WriteBe16(resp.data() + 6, static_cast<uint16_t>(txt_rr_chunks.size()));
+  WriteBe16(resp.data() + 8, 0u);
+  WriteBe16(resp.data() + 10, 0u);
+
+  for (const auto& chunks : txt_rr_chunks) {
+    // Use RFC 1035 compression pointer to QNAME at offset 12 (0xC00C).
+    resp.push_back(0xC0u);
+    resp.push_back(0x0Cu);
+    // TYPE = TXT (16), CLASS = IN (1), TTL = 60.
+    resp.push_back(0x00u);
+    resp.push_back(0x10u);
+    resp.push_back(0x00u);
+    resp.push_back(0x01u);
+    resp.push_back(0x00u);
+    resp.push_back(0x00u);
+    resp.push_back(0x00u);
+    resp.push_back(0x3Cu);
+
+    std::vector<uint8_t> rdata;
+    for (const auto& s : chunks) {
+      assert(s.size() <= 255);
+      rdata.push_back(static_cast<uint8_t>(s.size()));
+      rdata.insert(rdata.end(), s.begin(), s.end());
+    }
+    resp.push_back(static_cast<uint8_t>((rdata.size() >> 8) & 0xFFu));
+    resp.push_back(static_cast<uint8_t>(rdata.size() & 0xFFu));
+    resp.insert(resp.end(), rdata.begin(), rdata.end());
+  }
+  return resp;
+}
+
+void TestDnsTxtDiscovery() {
+  // 4a. BuildDnsTxtQuery & ParseDnsTxtResponse (compression pointers +
+  // multi-chunk TXT concatenation + corrupt loop rejection).
+  const uint16_t tx_id = 0xBEEFu;
+  const auto query = BuildDnsTxtQuery("stun.test.local.", tx_id);
+  assert(query.size() == 12 + (1 + 4 + 1 + 4 + 1 + 5 + 1) + 4);
+  assert(ReadBe16(query.data()) == tx_id);
+  assert(ReadBe16(query.data() + 4) == 1u);
+  assert(ReadBe16(query.data() + query.size() - 4) == 16u);  // TXT
+  assert(ReadBe16(query.data() + query.size() - 2) == 1u);   // IN
+
+  assert(BuildDnsTxtQuery("", tx_id).empty());
+  assert(BuildDnsTxtQuery("bad..domain", tx_id).empty());
+
+  const auto resp = BuildMockDnsTxtResponse(
+      query.data(), query.size(),
+      {{"stun.alpha.", "example:3478 stun://stun.beta.example:19302"},
+       {"stun:stun.gamma.example; [2001:db8::1]:3479, bare.example"}});
+  const auto parsed_txts =
+      ParseDnsTxtResponse(resp.data(), resp.size(), tx_id);
+  assert(parsed_txts.size() == 2);
+  assert(parsed_txts[0] ==
+         "stun.alpha.example:3478 stun://stun.beta.example:19302");
+  assert(parsed_txts[1] ==
+         "stun:stun.gamma.example; [2001:db8::1]:3479, bare.example");
+
+  // Wrong tx_id rejected.
+  assert(ParseDnsTxtResponse(resp.data(), resp.size(), 0x1234u).empty());
+
+  // Malicious compression pointer loop must terminate safely and return empty.
+  std::vector<uint8_t> loop_pkt(20, 0);
+  WriteBe16(loop_pkt.data() + 0, tx_id);
+  WriteBe16(loop_pkt.data() + 2, 0x8180u);
+  WriteBe16(loop_pkt.data() + 4, 1u);
+  loop_pkt[12] = 0xC0u;
+  loop_pkt[13] = 0x0Cu;  // Points directly back to itself!
+  assert(ParseDnsTxtResponse(loop_pkt.data(), loop_pkt.size(), tx_id).empty());
+
+  // 4b. ParseStunEndpointsFromTxtRecords formats.
+  const auto parsed_eps = ParseStunEndpointsFromTxtRecords(parsed_txts, 3478);
+  assert(parsed_eps.size() == 5);
+  assert(parsed_eps[0].host == "stun.alpha.example" &&
+         parsed_eps[0].port == 3478);
+  assert(parsed_eps[1].host == "stun.beta.example" &&
+         parsed_eps[1].port == 19302);
+  assert(parsed_eps[2].host == "stun.gamma.example" &&
+         parsed_eps[2].port == 3478);
+  assert(parsed_eps[3].host == "2001:db8::1" && parsed_eps[3].port == 3479);
+  assert(parsed_eps[4].host == "bare.example" && parsed_eps[4].port == 3478);
+
+  // 4c. Real loopback UDP Mock DNS server answering TXT query.
+  MockUdpGateway mock_dns(
+      [&](const uint8_t* data, size_t len) -> std::vector<uint8_t> {
+        if (len < 16) return {};
+        return BuildMockDnsTxtResponse(
+            data, len,
+            {{"stun1.mock.cn:3478", " stun2.mock.cn:19302"}});
+      });
+
+  const std::string dns_srv = "127.0.0.1:" + std::to_string(mock_dns.port());
+  const auto live_txts = QueryDnsTxtRecords("stun.test.local", 500, {dns_srv});
+  assert(live_txts.size() == 1);
+  assert(live_txts[0] == "stun1.mock.cn:3478 stun2.mock.cn:19302");
+
+  // 4d. ExpandStunEndpointSpecs expanding txt: entries via custom resolver.
+  const DnsTxtResolver custom_resolver =
+      [](const std::string& domain, uint32_t) -> std::vector<std::string> {
+    if (domain == "stun.example.com") {
+      return {"stun.one.net:3478, stun://stun.two.net:5349"};
+    }
+    return {};
+  };
+  const std::vector<StunEndpoint> specs = {
+      {"static.first.net", 3478},
+      {"txt:stun.example.com", 0},
+      {"TXT:stun.example.com", 0},  // Duplicate expansion should deduplicate.
+      {"static.last.net", 19302},
+  };
+  const auto expanded = ExpandStunEndpointSpecs(specs, 500, custom_resolver);
+  assert(expanded.size() == 4);
+  assert(expanded[0].host == "static.first.net" && expanded[0].port == 3478);
+  assert(expanded[1].host == "stun.one.net" && expanded[1].port == 3478);
+  assert(expanded[2].host == "stun.two.net" && expanded[2].port == 5349);
+  assert(expanded[3].host == "static.last.net" && expanded[3].port == 19302);
+
+  std::cout << "[PASS] TestDnsTxtDiscovery\n";
+}
+
+// ============================================================================
+// 5. PCP / NAT-PMP Auto-Renew Lifecycle Tests
+// ============================================================================
+void TestPortMappingAutoRenewLifecycle() {
+  std::atomic<int> pcp_requests{0};
+  std::atomic<int> matching_nonce_renews{0};
+  std::array<uint8_t, 12> initial_nonce{};
+  std::atomic<bool> initial_nonce_set{false};
+
+  MockUdpGateway gw([&](const uint8_t* data, size_t len) -> std::vector<uint8_t> {
+    if (len < 60 || data[0] != 2 || data[1] != 1) return {};
+    const int req_num = ++pcp_requests;
+    const uint32_t req_lifetime = ReadBe32(data + 4);
+    const uint16_t int_port = ReadBe16(data + 40);
+    const uint16_t suggested_ext = ReadBe16(data + 42);
+
+    if (initial_nonce_set.load(std::memory_order_acquire) &&
+        std::memcmp(data + 24, initial_nonce.data(), 12) == 0 &&
+        suggested_ext == 52500) {
+      ++matching_nonce_renews;
+    }
+
+    std::vector<uint8_t> resp(60, 0);
+    resp[0] = 2;
+    resp[1] = 0x80 | 1;
+    resp[3] = 0;  // SUCCESS
+    WriteBe32(resp.data() + 4, req_lifetime);
+    WriteBe32(resp.data() + 8, static_cast<uint32_t>(1000 + req_num));
+    std::memcpy(resp.data() + 24, data + 24, 12);
+    resp[36] = 17;
+    WriteBe16(resp.data() + 40, int_port);
+    WriteBe16(resp.data() + 42, 52500);
+    resp[54] = 0xFF;
+    resp[55] = 0xFF;
+    resp[56] = 203;
+    resp[57] = 0;
+    resp[58] = 113;
+    resp[59] = 66;
+    return resp;
+  });
+
+  // 5a. Periodic auto-renew fires >= 2 times, preserves nonce & preferred port,
+  // and Cancel() / destructor exits cleanly in < 200ms.
+  {
+    PortMappingClient client("127.0.0.1", gw.port(), 400);
+    auto lease = client.MapUdpPort("127.0.0.1", 51500, 300);
+    assert(lease.has_value() && lease->valid());
+    initial_nonce = lease->pcp_nonce;
+    initial_nonce_set.store(true, std::memory_order_release);
+
+    std::atomic<uint32_t> cb_last_count{0};
+    std::promise<void> reached_two;
+    auto fut = reached_two.get_future();
+    std::atomic<bool> promised{false};
+
+    client.StartAutoRenew(
+        "127.0.0.1", 51500, *lease, 60,
+        [&](const PortMappingLease& updated, uint32_t count) {
+          assert(updated.valid());
+          assert(updated.external_port == 52500);
+          cb_last_count.store(count, std::memory_order_release);
+          if (count >= 2 && !promised.exchange(true)) {
+            reached_two.set_value();
+          }
+        });
+
+    assert(fut.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    assert(client.renew_count() >= 2);
+    assert(cb_last_count.load(std::memory_order_acquire) >= 2);
+    assert(matching_nonce_renews.load() >= 2);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    client.Cancel();
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    assert(elapsed_ms < 200);
+  }
+
+  // 5b. Calling StopAutoRenew() from inside on_renewed callback must not
+  // deadlock, and destructor must exit promptly.
+  {
+    PortMappingClient client("127.0.0.1", gw.port(), 400);
+    auto lease = client.MapUdpPort("127.0.0.1", 51501, 300);
+    assert(lease.has_value() && lease->valid());
+
+    std::promise<void> stopped_inside;
+    auto fut = stopped_inside.get_future();
+    client.StartAutoRenew(
+        "127.0.0.1", 51501, *lease, 50,
+        [&](const PortMappingLease&, uint32_t count) {
+          if (count == 1) {
+            client.StopAutoRenew();
+            stopped_inside.set_value();
+          }
+        });
+
+    assert(fut.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    assert(client.renew_count() == 1);
+  }
+
+  // 5c. Default 80%-of-lifetime interval (240s) wakes immediately on
+  // StopAutoRenew() (< 50ms).
+  {
+    PortMappingClient client("127.0.0.1", gw.port(), 400);
+    auto lease = client.MapUdpPort("127.0.0.1", 51502, 300);
+    assert(lease.has_value() && lease->valid());
+
+    client.StartAutoRenew("127.0.0.1", 51502, *lease, 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto t0 = std::chrono::steady_clock::now();
+    client.StopAutoRenew();
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0)
+            .count();
+    assert(elapsed_ms < 50);
+  }
+
+  // 5d. Gateway epoch rollback during renew triggers fallback to full
+  // MapUdpPort with a fresh nonce.
+  {
+    std::atomic<int> req_idx{0};
+    MockUdpGateway reboot_gw(
+        [&](const uint8_t* data, size_t len) -> std::vector<uint8_t> {
+          if (len < 60 || data[0] != 2 || data[1] != 1) return {};
+          const int n = ++req_idx;
+          std::vector<uint8_t> resp(60, 0);
+          resp[0] = 2;
+          resp[1] = 0x80 | 1;
+          resp[3] = 0;
+          WriteBe32(resp.data() + 4, ReadBe32(data + 4));
+          // Req 1 (initial): epoch 5000; Req 2 (renew): epoch 10 (rebooted!);
+          // Req 3 (fallback MapUdpPort): epoch 11.
+          const uint32_t epoch = (n == 1) ? 5000u : static_cast<uint32_t>(8 + n);
+          WriteBe32(resp.data() + 8, epoch);
+          std::memcpy(resp.data() + 24, data + 24, 12);
+          resp[36] = 17;
+          WriteBe16(resp.data() + 40, ReadBe16(data + 40));
+          WriteBe16(resp.data() + 42, (n >= 3) ? 53000 : 52600);
+          resp[54] = 0xFF;
+          resp[55] = 0xFF;
+          resp[56] = 203;
+          resp[57] = 0;
+          resp[58] = 113;
+          resp[59] = 67;
+          return resp;
+        });
+
+    PortMappingClient client("127.0.0.1", reboot_gw.port(), 400);
+    auto lease = client.MapUdpPort("127.0.0.1", 51503, 300);
+    assert(lease.has_value() && lease->valid());
+    const auto old_nonce = lease->pcp_nonce;
+
+    std::promise<PortMappingLease> renewed_p;
+    auto fut = renewed_p.get_future();
+    std::atomic<bool> done{false};
+    client.StartAutoRenew(
+        "127.0.0.1", 51503, *lease, 50,
+        [&](const PortMappingLease& updated, uint32_t count) {
+          if (count == 1 && !done.exchange(true)) {
+            renewed_p.set_value(updated);
+          }
+        });
+    assert(fut.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    const auto updated = fut.get();
+    assert(updated.external_port == 53000);
+    assert(updated.pcp_nonce != old_nonce);
+    client.Cancel();
+  }
+
+  std::cout << "[PASS] TestPortMappingAutoRenewLifecycle\n";
+}
+
 }  // namespace
 
 int main() {
@@ -808,6 +1136,8 @@ int main() {
   TestMockPcpServerSuccessAndRelease();
   TestMockPcpFallbackToNatPmp();
   TestMockPcpWrongNonceRejected();
+  TestDnsTxtDiscovery();
+  TestPortMappingAutoRenewLifecycle();
   std::cout << "ALL P2P INFRA TESTS PASSED!\n";
   return 0;
 }

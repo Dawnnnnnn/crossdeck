@@ -1,0 +1,585 @@
+diff --git a/agent/component.c b/agent/component.c
+index 28ed7a9..1f23288 100644
+--- a/agent/component.c
++++ b/agent/component.c
+@@ -527,6 +527,7 @@ nice_component_restart (NiceComponent *cmp, NiceAgent *agent)
+   cmp->selected_pair.priority = 0;
+   cmp->punch_standalone = FALSE;
+   cmp->punch_standalone_deadline = 0;
++  cmp->n_punch_allowed_ips = 0;
+   cmp->relay_fallback_mode = 0;
+   cmp->relay_upgrade_deadline = 0;
+   cmp->relay_upgrade_next_retry = 0;
+@@ -1219,6 +1220,7 @@ nice_component_init (NiceComponent *component)
+   g_queue_init (&component->incoming_checks);
+ 
+   component->have_local_consent = TRUE;
++  component->n_punch_allowed_ips = 0;
+ 
+ /* Maximum size of a UDP packet’s payload, as the packet’s length field is 16b
+  * wide. */
+diff --git a/agent/component.h b/agent/component.h
+index bbf4d79..0c3bf4a 100644
+--- a/agent/component.h
++++ b/agent/component.h
+@@ -177,6 +177,8 @@ struct _NiceComponent {
+   GSList *punch_endpoints; /* owned registry, sockets owned by sources */
+   gboolean punch_standalone;
+   gint64 punch_standalone_deadline;
++  NiceAddress punch_allowed_ips[8];
++  guint n_punch_allowed_ips;
+   guint8 relay_fallback_mode; /* 0=Auto(P2P), 1=PreferUdpRelay, 2=PreferTcpTlsRelay */
+   gint64 relay_upgrade_deadline; /* zero until first relay selection */
+   gint64 relay_upgrade_next_retry;
+diff --git a/agent/conncheck.c b/agent/conncheck.c
+index 8f53efa..0b5ad2d 100644
+--- a/agent/conncheck.c
++++ b/agent/conncheck.c
+@@ -1471,7 +1471,8 @@ priv_conn_check_tick_stream_nominate (NiceAgent *agent, NiceStream *stream)
+                nice_punch_standalone_active (agent, component)) &&
+               !agent->force_relay && !agent->reliable &&
+               stream->n_components == 1 &&
+-              this_component_pair->local->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++              (this_component_pair->local->transport == NICE_CANDIDATE_TRANSPORT_UDP ||
++               this_component_pair->local->transport == NICE_CANDIDATE_TRANSPORT_TCP_SO) &&
+               priv_is_direct_upgrade (component, this_component_pair)) {
+             /* A validated direct UDP path, including srflx/prflx, can be
+              * nominated without waiting for a second pair or TURN timeout. */
+@@ -2221,7 +2222,9 @@ nice_socket_has_compatible_transport (NiceSocket *socket,
+ 
+   switch (socket->type) {
+     case NICE_SOCKET_TYPE_TCP_BSD:
+-      if (nice_tcp_bsd_socket_get_passive_parent (socket))
++      if (nice_tcp_bsd_socket_is_so (socket))
++        *transport = NICE_CANDIDATE_TRANSPORT_TCP_SO;
++      else if (nice_tcp_bsd_socket_get_passive_parent (socket))
+         *transport = NICE_CANDIDATE_TRANSPORT_TCP_PASSIVE;
+       else
+         *transport = NICE_CANDIDATE_TRANSPORT_TCP_ACTIVE;
+@@ -2267,6 +2270,8 @@ local_candidate_and_socket_compatible (NiceAgent *agent,
+     if (ret && transport == NICE_CANDIDATE_TRANSPORT_TCP_ACTIVE &&
+         nice_address_get_port (&lcand->addr) > 0)
+       ret = (lc->sockptr == socket);
++    else if (ret && transport == NICE_CANDIDATE_TRANSPORT_TCP_SO)
++      ret = (lc->sockptr == socket);
+   } else if (socket->type == NICE_SOCKET_TYPE_UDP_TURN)
+     /* Socket of type udp-turn will match a unique local candidate
+      * by its sockptr value. An an udp-turn socket doesn't carry enough
+@@ -2773,11 +2778,14 @@ void conn_check_update_check_list_state_for_ready (NiceAgent *agent,
+         agent->nomination_mode == NICE_NOMINATION_MODE_REGULAR &&
+         !agent->force_relay && stream->n_components == 1 &&
+         local && remote && local->sockptr &&
+-        local->c.transport == NICE_CANDIDATE_TRANSPORT_UDP &&
+-        local->sockptr->type == NICE_SOCKET_TYPE_UDP_BSD &&
++        ((local->c.transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++          local->sockptr->type == NICE_SOCKET_TYPE_UDP_BSD &&
++          remote->c.transport == NICE_CANDIDATE_TRANSPORT_UDP) ||
++         (local->c.transport == NICE_CANDIDATE_TRANSPORT_TCP_SO &&
++          local->sockptr->type == NICE_SOCKET_TYPE_TCP_BSD &&
++          remote->c.transport == NICE_CANDIDATE_TRANSPORT_TCP_SO)) &&
+         local->c.type != NICE_CANDIDATE_TYPE_RELAYED &&
+-        remote->c.type != NICE_CANDIDATE_TYPE_RELAYED &&
+-        remote->c.transport == NICE_CANDIDATE_TRANSPORT_UDP;
++        remote->c.type != NICE_CANDIDATE_TYPE_RELAYED;
+ 
+     priv_report_ready_status (agent, stream, component, valid, nominated,
+         pending, pending == 0 ? READY_STATUS_COMPLETE :
+@@ -3035,7 +3043,8 @@ static CandidateCheckPair *priv_conn_check_add_for_candidate_pair_matched (
+   pair = priv_add_new_check_pair (agent, stream_id, component,
+       (NiceCandidateImpl *) local, (NiceCandidateImpl *) remote, initial_state);
+   if (pair && !(component->state == NICE_COMPONENT_STATE_READY &&
+-      ((component->punch_endpoints &&
++      (((component->punch_endpoints ||
++         pair->local->transport == NICE_CANDIDATE_TRANSPORT_TCP_SO) &&
+         (priv_relay_upgrade_active (agent, component) ||
+          nice_punch_standalone_active (agent, component))) ||
+        (priv_can_recheck (agent, component) && priv_is_direct_upgrade (component, pair))))) {
+@@ -3140,19 +3149,27 @@ gboolean conn_check_trigger_candidate_pair (NiceAgent *agent,
+     return TRUE;
+   }
+ 
+-  if (!conn_check_add_for_candidate_pair (agent, stream_id, component, local, remote))
++  if (agent->force_relay && local->type != NICE_CANDIDATE_TYPE_RELAYED)
++    return FALSE;
++  if ((agent->compatibility == NICE_COMPATIBILITY_RFC5245 ||
++      agent->compatibility == NICE_COMPATIBILITY_WLM2009 ||
++      agent->compatibility == NICE_COMPATIBILITY_OC2007R2) &&
++      (local->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE ||
++      local->type == NICE_CANDIDATE_TYPE_PEER_REFLEXIVE))
++    return FALSE;
++  if (local->transport == NICE_CANDIDATE_TRANSPORT_TCP_PASSIVE)
++    return FALSE;
++  if (local->transport != conn_check_match_transport (remote->transport) ||
++      local->addr.s.addr.sa_family != remote->addr.s.addr.sa_family ||
++      _is_linklocal_to_non_linklocal (&local->addr, &remote->addr))
+     return FALSE;
+ 
+-  for (i = stream->conncheck_list; i; i = i->next) {
+-    CandidateCheckPair *cand = i->data;
+-    if (cand->component_id == component->id && !cand->succeeded_pair &&
+-        cand->local == local && cand->remote == remote) {
+-      if (cand->state == NICE_CHECK_FROZEN)
+-        SET_PAIR_STATE (agent, cand, NICE_CHECK_WAITING);
+-      priv_add_pair_to_triggered_check_queue (agent, cand);
+-      break;
+-    }
+-  }
++  p = priv_conn_check_add_for_candidate_pair_matched (agent, stream_id,
++      component, local, remote, NICE_CHECK_WAITING);
++  if (!p)
++    return FALSE;
++
++  priv_add_pair_to_triggered_check_queue (agent, p);
+   return TRUE;
+ }
+ 
+@@ -3222,8 +3239,12 @@ nice_agent_set_relay_fallback (NiceAgent *agent, guint stream_id,
+       for (i = stream->conncheck_list; i; i = i->next) {
+         CandidateCheckPair *p = i->data;
+         if (priv_is_direct_upgrade (component, p) && !p->succeeded_pair &&
+-            p->local->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
+-            p->remote->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++            ((p->local->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
++              p->remote->transport == NICE_CANDIDATE_TRANSPORT_UDP) ||
++             (p->local->transport == NICE_CANDIDATE_TRANSPORT_TCP_SO &&
++              p->remote->transport == NICE_CANDIDATE_TRANSPORT_TCP_SO &&
++              p->sockptr && p->sockptr->fileno &&
++              g_socket_is_connected (p->sockptr->fileno))) &&
+             (p->state == NICE_CHECK_FAILED || p->state == NICE_CHECK_FROZEN ||
+              p->state == NICE_CHECK_SUCCEEDED)) {
+           priv_free_all_stun_transactions (p, component);
+diff --git a/agent/punch.c b/agent/punch.c
+index 1aeacc0..144bdca 100644
+--- a/agent/punch.c
++++ b/agent/punch.c
+@@ -4,6 +4,10 @@
+ #include "punch-priv.h"
+ #include "conncheck.h"
+ #include "udp-bsd.h"
++#include "tcp-bsd.h"
++#ifndef G_OS_WIN32
++#include <netinet/tcp.h>
++#endif
+ 
+ #define NICE_PUNCH_MAX_LIVE_SOCKETS 1024
+ #define NICE_PUNCH_MAX_EXTRA_ENDPOINTS 384
+@@ -329,6 +333,10 @@ NICEAPI_EXPORT gboolean nice_agent_punch_promote_peer (NiceAgent *a, guint sid,
+   }
+   if (!rc && allow_new_remote) {
+     NiceCandidate *known_remote = NULL;
++    NiceCandidate *any_non_relayed = NULL;
++    gboolean ip_whitelisted = FALSE;
++    const gchar *ufrag = NULL;
++    const gchar *pwd = NULL;
+     for (GList *t = c->turn_servers; t; t = t->next) {
+       TurnServer *server = t->data;
+       if (nice_address_equal (&server->server, remote))
+@@ -341,12 +349,38 @@ NICEAPI_EXPORT gboolean nice_agent_punch_promote_peer (NiceAgent *a, guint sid,
+           goto done;
+         continue;
+       }
++      if (!any_non_relayed && candidate->username && candidate->password)
++        any_non_relayed = candidate;
+       if (!known_remote &&
+           candidate->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
+           nice_address_equal_no_port (&candidate->addr, remote))
+         known_remote = candidate;
+     }
+-    if (!known_remote) goto done;
++    if (!known_remote) {
++      for (guint w = 0; w < c->n_punch_allowed_ips; ++w) {
++        if (nice_address_equal_no_port (&c->punch_allowed_ips[w], remote)) {
++          ip_whitelisted = TRUE;
++          break;
++        }
++      }
++    }
++    if (known_remote) {
++      ufrag = known_remote->username;
++      pwd = known_remote->password;
++    } else if (ip_whitelisted) {
++      if (any_non_relayed) {
++        ufrag = any_non_relayed->username;
++        pwd = any_non_relayed->password;
++      }
++    } else {
++      goto done;
++    }
++    if ((!ufrag || !ufrag[0]) && stream && stream->remote_ufrag[0])
++      ufrag = stream->remote_ufrag;
++    if ((!pwd || !pwd[0]) && stream && stream->remote_password[0])
++      pwd = stream->remote_password;
++    if (ip_whitelisted && (!ufrag || !ufrag[0] || !pwd || !pwd[0]))
++      goto done;
+     created_remote = nice_candidate_new (NICE_CANDIDATE_TYPE_PEER_REFLEXIVE);
+     created_remote->stream_id = sid;
+     created_remote->component_id = cid;
+@@ -354,8 +388,8 @@ NICEAPI_EXPORT gboolean nice_agent_punch_promote_peer (NiceAgent *a, guint sid,
+     created_remote->addr = *remote;
+     created_remote->base_addr = *remote;
+     created_remote->priority = nice_candidate_ice_priority (created_remote, FALSE, FALSE);
+-    created_remote->username = g_strdup (known_remote->username);
+-    created_remote->password = g_strdup (known_remote->password);
++    created_remote->username = g_strdup (ufrag);
++    created_remote->password = g_strdup (pwd);
+     g_snprintf (created_remote->foundation, NICE_CANDIDATE_MAX_FOUNDATION,
+         "punch-r-%u", nice_address_get_port (remote));
+     c->remote_candidates = g_slist_append (c->remote_candidates, created_remote);
+@@ -420,6 +454,256 @@ void nice_agent_punch_stop (NiceAgent *a, guint sid, guint cid,
+     nice_punch_stop_unlocked (a, c, generation, finish);
+   agent_unlock_and_emit (a);
+ }
++
++NICEAPI_EXPORT gboolean nice_agent_punch_allow_peer_ip (NiceAgent *agent,
++    guint stream_id, guint component_id, const NiceAddress *ip) {
++  NiceComponent *c;
++  gboolean result = FALSE;
++  g_return_val_if_fail (NICE_IS_AGENT (agent), FALSE);
++  g_return_val_if_fail (g_main_context_is_owner (agent->main_context), FALSE);
++  if (!ip || !nice_address_is_valid (ip) || !supported_ip_version (ip))
++    return FALSE;
++  agent_lock (agent);
++  if (!agent_find_component (agent, stream_id, component_id, NULL, &c))
++    goto done;
++  for (GList *t = c->turn_servers; t; t = t->next) {
++    TurnServer *server = t->data;
++    if (nice_address_is_valid (&server->server) &&
++        nice_address_equal_no_port (&server->server, ip))
++      goto done;
++  }
++  for (GSList *i = c->remote_candidates; i; i = i->next) {
++    NiceCandidate *cand = i->data;
++    if (cand->type == NICE_CANDIDATE_TYPE_RELAYED &&
++        nice_address_equal_no_port (&cand->addr, ip))
++      goto done;
++  }
++  for (guint w = 0; w < c->n_punch_allowed_ips; ++w) {
++    if (nice_address_equal_no_port (&c->punch_allowed_ips[w], ip)) {
++      result = TRUE;
++      goto done;
++    }
++  }
++  if (c->n_punch_allowed_ips >= G_N_ELEMENTS (c->punch_allowed_ips))
++    goto done;
++  {
++    NiceAddress entry = *ip;
++    nice_address_set_port (&entry, 0);
++    c->punch_allowed_ips[c->n_punch_allowed_ips++] = entry;
++    result = TRUE;
++  }
++done:
++  agent_unlock_and_emit (agent);
++  return result;
++}
++
++NICEAPI_EXPORT gboolean nice_agent_punch_promote_tcp_fd (NiceAgent *agent,
++    guint stream_id, guint component_id, gint tcp_fd, const NiceAddress *remote) {
++  NiceStream *stream = NULL;
++  NiceComponent *c = NULL;
++  NiceAddress local_addr, peer_addr;
++  union {
++    struct sockaddr_storage storage;
++    struct sockaddr addr;
++  } local_sa, peer_sa;
++  socklen_t local_len = sizeof (local_sa);
++  socklen_t peer_len = sizeof (peer_sa);
++  const gchar *ufrag = NULL;
++  const gchar *pwd = NULL;
++  NiceCandidate *rc = NULL;
++  NiceCandidate *created_remote = NULL;
++  NiceCandidateImpl *lc = NULL;
++  GSocket *gsock = NULL;
++  NiceSocket *tcp_sock = NULL;
++  GError *err = NULL;
++  guint32 tcp_so_prio;
++  guint32 remote_prio;
++  guint64 pair_prio;
++  gboolean result = FALSE;
++
++  g_return_val_if_fail (NICE_IS_AGENT (agent), FALSE);
++  g_return_val_if_fail (g_main_context_is_owner (agent->main_context), FALSE);
++  if (tcp_fd < 0 || component_id == 0 || component_id > 256)
++    return FALSE;
++
++  /* Pre-validate socket state and addresses BEFORE g_socket_new_from_fd so
++   * returning FALSE never closes tcp_fd (caller keeps ownership on failure). */
++  {
++    int sock_type = 0;
++    socklen_t sock_type_len = sizeof (sock_type);
++#ifdef G_OS_WIN32
++    if (getsockopt ((SOCKET) tcp_fd, SOL_SOCKET, SO_TYPE,
++            (char *) &sock_type, &sock_type_len) != 0 ||
++        sock_type != SOCK_STREAM)
++      return FALSE;
++#else
++    if (getsockopt (tcp_fd, SOL_SOCKET, SO_TYPE,
++            &sock_type, &sock_type_len) != 0 ||
++        sock_type != SOCK_STREAM)
++      return FALSE;
++#endif
++  }
++  memset (&local_sa, 0, sizeof (local_sa));
++  memset (&peer_sa, 0, sizeof (peer_sa));
++#ifdef G_OS_WIN32
++  if (getsockname ((SOCKET) tcp_fd, &local_sa.addr, &local_len) != 0 ||
++      getpeername ((SOCKET) tcp_fd, &peer_sa.addr, &peer_len) != 0)
++    return FALSE;
++#else
++  if (getsockname (tcp_fd, &local_sa.addr, &local_len) != 0 ||
++      getpeername (tcp_fd, &peer_sa.addr, &peer_len) != 0)
++    return FALSE;
++#endif
++  nice_address_init (&local_addr);
++  nice_address_init (&peer_addr);
++  nice_address_set_from_sockaddr (&local_addr, &local_sa.addr);
++  nice_address_set_from_sockaddr (&peer_addr, &peer_sa.addr);
++  if (!supported_ip_version (&local_addr) || !nice_address_get_port (&local_addr) ||
++      !supported_ip_version (&peer_addr) || !nice_address_get_port (&peer_addr))
++    return FALSE;
++  if (remote != NULL) {
++    if (!nice_address_is_valid (remote) || !supported_ip_version (remote) ||
++        !nice_address_get_port (remote) ||
++        nice_address_ip_version (remote) != nice_address_ip_version (&local_addr))
++      return FALSE;
++    peer_addr = *remote;
++  }
++  if (nice_address_ip_version (&local_addr) != nice_address_ip_version (&peer_addr) ||
++      nice_address_is_linklocal (&local_addr) != nice_address_is_linklocal (&peer_addr))
++    return FALSE;
++
++  agent_lock (agent);
++  if (!agent_find_component (agent, stream_id, component_id, &stream, &c))
++    goto done;
++  if (agent->force_relay || c->relay_fallback_mode != 0 ||
++      agent->punch_next_id == G_MAXUINT64)
++    goto done;
++  for (GList *t = c->turn_servers; t; t = t->next) {
++    TurnServer *server = t->data;
++    if (nice_address_is_valid (&server->server) &&
++        nice_address_equal (&server->server, &peer_addr))
++      goto done;
++  }
++  for (GSList *i = c->remote_candidates; i; i = i->next) {
++    NiceCandidate *cand = i->data;
++    if (cand->type == NICE_CANDIDATE_TYPE_RELAYED) {
++      if (nice_address_equal (&cand->addr, &peer_addr))
++        goto done;
++      continue;
++    }
++    if (!ufrag && cand->username && cand->username[0] &&
++        cand->password && cand->password[0]) {
++      ufrag = cand->username;
++      pwd = cand->password;
++    }
++    if (!rc && cand->transport == NICE_CANDIDATE_TRANSPORT_TCP_SO &&
++        nice_address_equal (&cand->addr, &peer_addr))
++      rc = cand;
++  }
++  if ((!ufrag || !ufrag[0]) && stream->remote_ufrag[0])
++    ufrag = stream->remote_ufrag;
++  if ((!pwd || !pwd[0]) && stream->remote_password[0])
++    pwd = stream->remote_password;
++  if (!ufrag || !ufrag[0] || !pwd || !pwd[0] || !stream->local_ufrag[0])
++    goto done;
++
++  /* Place TCP_SO priority (type_pref=50) below UDP srflx (100) and above TURN
++   * relays (30/20), so UDP direct always wins when available while TCP_SO
++   * reliably upgrades over TURN relay. */
++  tcp_so_prio = (50u << 24) | (65535u << 8) | (256u - component_id);
++  remote_prio = rc ? rc->priority : tcp_so_prio;
++  pair_prio = nice_candidate_pair_priority (
++      agent->controlling_mode ? tcp_so_prio : remote_prio,
++      agent->controlling_mode ? remote_prio : tcp_so_prio);
++  if (c->selected_pair.priority && pair_prio < c->selected_pair.priority)
++    goto done;
++
++  gsock = g_socket_new_from_fd (tcp_fd, &err);
++  if (!gsock) {
++    g_clear_error (&err);
++    goto done;
++  }
++  g_socket_set_blocking (gsock, FALSE);
++  g_socket_set_option (gsock, IPPROTO_TCP, TCP_NODELAY, TRUE, NULL);
++
++  tcp_sock = nice_tcp_bsd_socket_new_from_gsock (agent->main_context, gsock,
++      &local_addr, &peer_addr, TRUE);
++  g_object_unref (gsock);
++  if (!tcp_sock)
++    goto done;
++
++  nice_tcp_bsd_socket_set_so (tcp_sock, TRUE);
++  nice_socket_set_writable_callback (tcp_sock, _tcp_sock_is_writable, c);
++  _priv_set_socket_tos (agent, tcp_sock, stream->tos);
++
++  /* Clear any stale RFC 4571 framing state only if no other TCP_BSD socket is
++   * currently selected on this component. */
++  if (!c->selected_pair.local || !c->selected_pair.local->sockptr ||
++      c->selected_pair.local->sockptr->type != NICE_SOCKET_TYPE_TCP_BSD) {
++    c->rfc4571_buffer_offset = 0;
++    c->rfc4571_frame_offset = 0;
++    c->rfc4571_frame_size = 0;
++    c->rfc4571_consumed_size = 0;
++    c->rfc4571_wakeup_needed = FALSE;
++  }
++
++  if (!rc) {
++    created_remote = nice_candidate_new (NICE_CANDIDATE_TYPE_PEER_REFLEXIVE);
++    created_remote->stream_id = stream_id;
++    created_remote->component_id = component_id;
++    created_remote->transport = NICE_CANDIDATE_TRANSPORT_TCP_SO;
++    created_remote->addr = peer_addr;
++    created_remote->base_addr = peer_addr;
++    created_remote->priority = tcp_so_prio;
++    created_remote->username = g_strdup (ufrag);
++    created_remote->password = g_strdup (pwd);
++    g_snprintf (created_remote->foundation, NICE_CANDIDATE_MAX_FOUNDATION,
++        "tcp-so-r-%u", nice_address_get_port (&peer_addr));
++    c->remote_candidates = g_slist_append (c->remote_candidates, created_remote);
++    rc = created_remote;
++  }
++
++  lc = (NiceCandidateImpl *) nice_candidate_new (NICE_CANDIDATE_TYPE_HOST);
++  lc->c.stream_id = stream_id;
++  lc->c.component_id = component_id;
++  lc->c.transport = NICE_CANDIDATE_TRANSPORT_TCP_SO;
++  lc->c.addr = lc->c.base_addr = tcp_sock->addr;
++  lc->sockptr = tcp_sock;
++  lc->punch_internal = TRUE;
++  lc->c.priority = tcp_so_prio;
++  g_snprintf (lc->c.foundation, NICE_CANDIDATE_MAX_FOUNDATION,
++      "tcp-so-%" G_GUINT64_FORMAT, ++agent->punch_next_id);
++  c->local_candidates = g_slist_append (c->local_candidates, lc);
++
++  nice_component_attach_socket (c, tcp_sock);
++  /* If upgrading over an already-selected relay after UDP punch exhausted the
++   * initial relay-upgrade window, grant a bounded 5s window so the freshly
++   * promoted TCP_SO pair can complete its ICE check and nomination. */
++  if (agent->relay_upgrade_timeout > 0 && agent->support_renomination &&
++      agent->nomination_mode == NICE_NOMINATION_MODE_REGULAR &&
++      c->selected_pair.local && c->selected_pair.remote &&
++      (c->selected_pair.local->c.type == NICE_CANDIDATE_TYPE_RELAYED ||
++       c->selected_pair.remote->c.type == NICE_CANDIDATE_TYPE_RELAYED)) {
++    gint64 min_deadline = g_get_monotonic_time () + 5 * G_USEC_PER_SEC;
++    if (c->relay_upgrade_deadline < min_deadline)
++      c->relay_upgrade_deadline = min_deadline;
++  }
++  if (!conn_check_trigger_candidate_pair (agent, stream_id, c, &lc->c, rc)) {
++    c->local_candidates = g_slist_remove (c->local_candidates, lc);
++    nice_candidate_free (&lc->c);
++    if (created_remote) {
++      c->remote_candidates = g_slist_remove (c->remote_candidates, created_remote);
++      nice_candidate_free (created_remote);
++    }
++    nice_component_remove_socket (agent, c, tcp_sock);
++    goto done;
++  }
++
++  result = TRUE;
++done:
++  agent_unlock_and_emit (agent);
++  return result;
++}
+ gboolean nice_punch_recv (NiceAgent *a, NiceComponent *c, NiceSocket *s,
+     const NiceAddress *from, const guint8 *bytes, gsize len) {
+   GSList *i;
+diff --git a/agent/punch.h b/agent/punch.h
+index b40ef85..31c1c04 100644
+--- a/agent/punch.h
++++ b/agent/punch.h
+@@ -8,7 +8,7 @@
+ #include "agent.h"
+ G_BEGIN_DECLS
+ #define NICE_PUNCH_V1_ABI 2
+-#define NICE_PUNCH_V2_ABI 2
++#define NICE_PUNCH_V2_ABI 3
+ /* Identifies the bounded pool backend required by the v1/v2 protocols. */
+ guint nice_agent_punch_get_v1_abi (void);
+ guint nice_agent_punch_get_v2_abi (void);
+@@ -26,6 +26,18 @@ gboolean nice_agent_punch_promote (NiceAgent *, guint, guint, guint64 generation
+ gboolean nice_agent_punch_promote_peer (NiceAgent *agent, guint stream_id,
+     guint component_id, guint64 generation, guint64 handle,
+     const NiceAddress *remote, gboolean allow_new_remote);
++/* Whitelist up to 8 additional peer egress IPs (port ignored) for
++ * nice_agent_punch_promote_peer(..., allow_new_remote=TRUE). Rejects TURN and
++ * RELAYED addresses. Must be called on agent->main_context. */
++gboolean nice_agent_punch_allow_peer_ip (NiceAgent *agent, guint stream_id,
++    guint component_id, const NiceAddress *ip);
++/* Inject a pre-connected TCP socket as a TCP_SO direct P2P candidate pair and
++ * trigger an immediate ICE connectivity check over RFC 4571 framing.
++ * Ownership contract: returns TRUE when libnice has taken ownership of tcp_fd;
++ * returns FALSE without closing tcp_fd (caller retains ownership).
++ * Must be called on agent->main_context. */
++gboolean nice_agent_punch_promote_tcp_fd (NiceAgent *agent, guint stream_id,
++    guint component_id, gint tcp_fd, const NiceAddress *remote);
+ /* Runtime relay fallback control: 0=Auto(P2P), 1=PreferUdpRelay, 2=PreferTcpTlsRelay. */
+ gboolean nice_agent_set_relay_fallback (NiceAgent *agent, guint stream_id,
+     guint component_id, guint8 mode);
+diff --git a/nice/libnice.sym b/nice/libnice.sym
+index 28b8d46..5a3316e 100644
+--- a/nice/libnice.sym
++++ b/nice/libnice.sym
+@@ -190,4 +190,6 @@ nice_agent_punch_set_standalone
+ nice_agent_punch_open_v1
+ nice_agent_punch_close_endpoint
+ nice_agent_punch_promote_peer
++nice_agent_punch_allow_peer_ip
++nice_agent_punch_promote_tcp_fd
+ nice_agent_set_relay_fallback
+diff --git a/socket/tcp-bsd.c b/socket/tcp-bsd.c
+index d3e03cb..36f5e19 100644
+--- a/socket/tcp-bsd.c
++++ b/socket/tcp-bsd.c
+@@ -74,6 +74,7 @@ typedef struct {
+   NiceSocketWritableCb writable_cb;
+   gpointer writable_data;
+   NiceSocket *passive_parent;
++  gboolean tcp_so;
+ } TcpPriv;
+ 
+ static void socket_close (NiceSocket *sock);
+@@ -491,3 +492,28 @@ nice_tcp_bsd_socket_get_passive_parent (NiceSocket *sock)
+ 
+   return priv->passive_parent;
+ }
++
++void
++nice_tcp_bsd_socket_set_so (NiceSocket *sock, gboolean is_so)
++{
++  TcpPriv *priv;
++
++  g_return_if_fail (sock != NULL);
++  g_return_if_fail (sock->type == NICE_SOCKET_TYPE_TCP_BSD);
++  g_return_if_fail (sock->priv != NULL);
++
++  priv = sock->priv;
++  priv->tcp_so = is_so;
++}
++
++gboolean
++nice_tcp_bsd_socket_is_so (NiceSocket *sock)
++{
++  TcpPriv *priv;
++
++  if (!sock || sock->type != NICE_SOCKET_TYPE_TCP_BSD || !sock->priv)
++    return FALSE;
++
++  priv = sock->priv;
++  return priv->tcp_so;
++}
+diff --git a/socket/tcp-bsd.h b/socket/tcp-bsd.h
+index 7c42ed3..3501cca 100644
+--- a/socket/tcp-bsd.h
++++ b/socket/tcp-bsd.h
+@@ -55,6 +55,12 @@ nice_tcp_bsd_socket_set_passive_parent (NiceSocket *socket, NiceSocket *passive_
+ NiceSocket *
+ nice_tcp_bsd_socket_get_passive_parent (NiceSocket *socket);
+ 
++void
++nice_tcp_bsd_socket_set_so (NiceSocket *socket, gboolean is_so);
++
++gboolean
++nice_tcp_bsd_socket_is_so (NiceSocket *socket);
++
+ G_END_DECLS
+ 
+ #endif /* _TCP_BSD_H */

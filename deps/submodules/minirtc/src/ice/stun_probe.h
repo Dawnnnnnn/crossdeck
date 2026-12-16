@@ -1,0 +1,106 @@
+/*
+ * @Author: DI JUNKUN
+ * @Date: 2026-12-16
+ * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
+ */
+
+#ifndef _STUN_PROBE_H_
+#define _STUN_PROBE_H_
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "ice_utils.h"
+
+namespace minirtc {
+
+enum class NatFilterType : uint8_t {
+  Unknown = 0,
+  FullCone = 1,
+  Restricted = 2,
+  PortRestricted = 3,
+};
+
+const char* NatFilterTypeName(NatFilterType type);
+NatFilterType ParseNatFilterType(const std::string& name);
+
+enum class TcpNatType : uint8_t {
+  Unknown = 0,
+  None = 1,
+  Cone = 2,
+  Symmetric = 3,
+  Blocked = 4,
+};
+
+const char* TcpNatTypeName(TcpNatType type);
+TcpNatType ParseTcpNatType(const std::string& name);
+
+struct StunMappedAddress {
+  std::string ip;
+  uint16_t port = 0;
+  bool valid() const { return !ip.empty() && port != 0; }
+};
+
+struct NatFilterProbeResult {
+  NatFilterType filter = NatFilterType::Unknown;
+  StunMappedAddress mapped;
+  bool change_both_ok = false;
+  bool change_port_ok = false;
+  bool baseline_ok = false;
+};
+
+struct CrossSocketStepResult {
+  bool confirmed = false;
+  bool linear = false;
+  int port_step = 0;
+  int port_jitter = 0;
+  std::vector<StunMappedAddress> samples;
+};
+
+struct TcpStunProbeResult {
+  TcpNatType nat_type = TcpNatType::Unknown;
+  std::string local_ip;
+  uint16_t local_port = 0;
+  std::string mapped_ip;
+  uint16_t mapped_port = 0;
+  std::vector<std::string> extra_ips;
+  size_t successful_servers = 0;
+};
+
+// RFC 5389 / 5780 STUN Binding Request / Response codec.
+std::vector<uint8_t> BuildStunBindingRequest(
+    const std::array<uint8_t, 12>& tx_id, bool change_ip = false,
+    bool change_port = false);
+
+bool ParseStunBindingResponse(const uint8_t* data, size_t len,
+                              const std::array<uint8_t, 12>& expected_tx_id,
+                              StunMappedAddress& out);
+
+NatFilterProbeResult ProbeNatFilter(const std::vector<StunEndpoint>& servers,
+                                    const std::string& local_ip = {},
+                                    uint32_t timeout_ms = 600,
+                                    const std::atomic<bool>* cancel = nullptr);
+
+CrossSocketStepResult ProbeCrossSocketStep(
+    const std::vector<StunEndpoint>& servers, uint16_t reference_port,
+    const std::string& local_ip = {}, uint32_t timeout_ms = 500,
+    const std::atomic<bool>* cancel = nullptr);
+
+std::optional<StunMappedAddress> RefreshFreshMappedEndpoint(
+    const std::vector<StunEndpoint>& servers, const std::string& local_ip = {},
+    uint32_t timeout_ms = 450, const std::atomic<bool>* cancel = nullptr);
+
+TcpStunProbeResult ProbeTcpStun(const std::vector<StunEndpoint>& servers,
+                                const std::string& local_ip = {},
+                                uint16_t preferred_local_port = 0,
+                                uint32_t timeout_ms = 1200,
+                                const std::atomic<bool>* cancel = nullptr);
+
+}  // namespace minirtc
+
+#endif

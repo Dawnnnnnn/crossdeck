@@ -304,11 +304,18 @@ std::string QuerySocketLocalIp(SocketHandle sock, int family) {
 // Sends a UDP request on a connected non-blocking socket and invokes
 // `handle_packet` for each received datagram until `handle_packet` returns
 // true (finished, either success or terminal error), timeout expires, or
-// `cancelled` becomes true.
+// `cancelled` / `extra_cancel` becomes true.
 bool ExchangeUdp(SocketHandle sock, const std::vector<uint8_t>& request,
                  uint32_t timeout_ms, const std::atomic<bool>& cancelled,
-                 const std::function<bool(const uint8_t*, size_t)>& on_packet) {
-  if (request.empty() || cancelled.load(std::memory_order_acquire)) {
+                 const std::function<bool(const uint8_t*, size_t)>& on_packet,
+                 const std::atomic<bool>* extra_cancel = nullptr) {
+  auto is_stopped = [&]() -> bool {
+    return cancelled.load(std::memory_order_acquire) ||
+           (extra_cancel != nullptr &&
+            extra_cancel->load(std::memory_order_acquire));
+  };
+
+  if (request.empty() || is_stopped()) {
     return false;
   }
 
@@ -328,7 +335,7 @@ bool ExchangeUdp(SocketHandle sock, const std::vector<uint8_t>& request,
   const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
   std::array<uint8_t, 1200> recv_buf{};
 
-  while (!cancelled.load(std::memory_order_acquire)) {
+  while (!is_stopped()) {
     const auto now = Clock::now();
     if (now >= deadline) break;
 
@@ -347,7 +354,7 @@ bool ExchangeUdp(SocketHandle sock, const std::vector<uint8_t>& request,
     }
     if (ready == 0) continue;
 
-    while (!cancelled.load(std::memory_order_acquire)) {
+    while (!is_stopped()) {
       const auto n =
           recv(sock, reinterpret_cast<char*>(recv_buf.data()),
 #ifdef _WIN32
@@ -704,7 +711,19 @@ PortMappingClient::~PortMappingClient() { Cancel(); }
 std::optional<PortMappingLease> PortMappingClient::MapUdpPort(
     const std::string& local_ip, uint16_t internal_port,
     uint32_t lifetime_sec) {
-  if (internal_port == 0 || cancelled_.load(std::memory_order_acquire)) {
+  return MapUdpPortInternal(local_ip, internal_port, lifetime_sec, nullptr);
+}
+
+std::optional<PortMappingLease> PortMappingClient::MapUdpPortInternal(
+    const std::string& local_ip, uint16_t internal_port, uint32_t lifetime_sec,
+    const std::atomic<bool>* extra_cancel) {
+  auto is_stopped = [&]() -> bool {
+    return cancelled_.load(std::memory_order_acquire) ||
+           (extra_cancel != nullptr &&
+            extra_cancel->load(std::memory_order_acquire));
+  };
+
+  if (internal_port == 0 || is_stopped()) {
     return std::nullopt;
   }
 
@@ -771,18 +790,19 @@ std::optional<PortMappingLease> PortMappingClient::MapUdpPort(
           // Otherwise (e.g., mismatched nonce): ignore per RFC 6887 and keep
           // waiting until deadline.
           return false;
-        });
+        },
+        extra_cancel);
 
     if (pcp_succeeded && (lifetime_sec == 0 || pcp_lease.valid())) {
       return pcp_lease;
     }
-    if (!should_fallback || cancelled_.load(std::memory_order_acquire)) {
+    if (!should_fallback || is_stopped()) {
       return std::nullopt;
     }
   }
 
   // Step 2: Automatic fallback to NAT-PMP v0 (RFC 6886, IPv4 gateways only).
-  if (!gw_is_ipv4 || cancelled_.load(std::memory_order_acquire)) {
+  if (!gw_is_ipv4 || is_stopped()) {
     return std::nullopt;
   }
 
@@ -801,10 +821,10 @@ std::optional<PortMappingLease> PortMappingClient::MapUdpPort(
           return true;
         }
         return rc != 0xFFFF && rc != kNatPmpResultSuccess;
-      });
+      },
+      extra_cancel);
 
-  if (!got_public_addr || external_ip.empty() ||
-      cancelled_.load(std::memory_order_acquire)) {
+  if (!got_public_addr || external_ip.empty() || is_stopped()) {
     return std::nullopt;
   }
 
@@ -823,11 +843,103 @@ std::optional<PortMappingLease> PortMappingClient::MapUdpPort(
           return true;
         }
         return rc != 0xFFFF && rc != kNatPmpResultSuccess;
-      });
+      },
+      extra_cancel);
 
   if (!mapped) return std::nullopt;
   if (lifetime_sec > 0 && !natpmp_lease.valid()) return std::nullopt;
   return natpmp_lease;
+}
+
+std::optional<PortMappingLease> PortMappingClient::RenewMappingOnce(
+    const std::string& local_ip, uint16_t internal_port,
+    const PortMappingLease& current_lease, uint32_t lifetime_sec,
+    const std::atomic<bool>* extra_cancel) {
+  auto is_stopped = [&]() -> bool {
+    return cancelled_.load(std::memory_order_acquire) ||
+           (extra_cancel != nullptr &&
+            extra_cancel->load(std::memory_order_acquire));
+  };
+
+  if (internal_port == 0 || is_stopped()) return std::nullopt;
+
+  const std::string gw =
+      !current_lease.gateway_ip.empty()
+          ? current_lease.gateway_ip
+          : (!gateway_ip_.empty() ? gateway_ip_ : DiscoverDefaultGatewayIpv4());
+  if (!gw.empty()) {
+    ScopedWsa wsa;
+    sockaddr_storage gw_addr{};
+    socklen_t gw_len = 0;
+    bool gw_is_ipv4 = true;
+
+    if (wsa.ok() &&
+        ParseGatewayAddress(gw, gateway_port_, gw_addr, gw_len, gw_is_ipv4)) {
+      ScopedSocket sock(socket(gw_addr.ss_family, SOCK_DGRAM, IPPROTO_UDP));
+      if (sock.valid() && SetNonBlocking(sock.get()) &&
+          connect(sock.get(), reinterpret_cast<const sockaddr*>(&gw_addr),
+                  gw_len) == 0) {
+        if (current_lease.protocol == PortMappingProtocol::Pcp) {
+          std::string effective_local_ip = local_ip;
+          if (effective_local_ip.empty()) {
+            effective_local_ip =
+                QuerySocketLocalIp(sock.get(), gw_addr.ss_family);
+          }
+          const auto pcp_req = BuildPcpMapRequest(
+              effective_local_ip, internal_port, current_lease.external_port,
+              lifetime_sec, current_lease.pcp_nonce);
+          if (!pcp_req.empty()) {
+            PortMappingLease renewed;
+            bool ok = false;
+            ExchangeUdp(
+                sock.get(), pcp_req, timeout_ms_, cancelled_,
+                [&](const uint8_t* data, size_t len) -> bool {
+                  uint8_t rc = 0xFF;
+                  if (ParsePcpMapResponse(data, len, current_lease.pcp_nonce,
+                                          renewed, &rc)) {
+                    renewed.gateway_ip = gw;
+                    ok = true;
+                    return true;
+                  }
+                  return rc != 0xFF && rc != kPcpResultSuccess;
+                },
+                extra_cancel);
+            if (ok && renewed.valid() &&
+                renewed.gateway_epoch >= current_lease.gateway_epoch) {
+              return renewed;
+            }
+          }
+        } else if (current_lease.protocol == PortMappingProtocol::NatPmp &&
+                   gw_is_ipv4) {
+          const auto map_req = BuildNatPmpMapRequest(
+              internal_port, current_lease.external_port, lifetime_sec);
+          PortMappingLease renewed;
+          bool ok = false;
+          ExchangeUdp(
+              sock.get(), map_req, timeout_ms_, cancelled_,
+              [&](const uint8_t* data, size_t len) -> bool {
+                uint16_t rc = 0xFFFF;
+                if (ParseNatPmpMapResponse(data, len, renewed, &rc)) {
+                  renewed.gateway_ip = gw;
+                  renewed.external_ip = current_lease.external_ip;
+                  ok = true;
+                  return true;
+                }
+                return rc != 0xFFFF && rc != kNatPmpResultSuccess;
+              },
+              extra_cancel);
+          if (ok && renewed.valid() &&
+              renewed.gateway_epoch >= current_lease.gateway_epoch) {
+            return renewed;
+          }
+        }
+      }
+    }
+  }
+
+  if (is_stopped()) return std::nullopt;
+  return MapUdpPortInternal(local_ip, internal_port, lifetime_sec,
+                            extra_cancel);
 }
 
 void PortMappingClient::MapUdpPortAsync(
@@ -924,8 +1036,121 @@ bool PortMappingClient::ReleaseMapping(const PortMappingLease& lease,
   return false;
 }
 
+void PortMappingClient::StartAutoRenew(
+    const std::string& local_ip, uint16_t internal_port,
+    const PortMappingLease& initial_lease, uint32_t renew_interval_ms,
+    std::function<void(const PortMappingLease&, uint32_t renew_count)>
+        on_renewed) {
+  if (internal_port == 0 || !initial_lease.valid() ||
+      cancelled_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  const uint32_t interval_ms =
+      renew_interval_ms > 0
+          ? renew_interval_ms
+          : static_cast<uint32_t>(std::min<uint64_t>(
+                240000ULL,
+                std::max<uint64_t>(
+                    30000ULL,
+                    static_cast<uint64_t>(initial_lease.lifetime_sec) *
+                        800ULL)));
+
+  std::unique_lock<std::mutex> lifecycle_lock(renew_lifecycle_mutex_);
+  while (renew_thread_.joinable()) {
+    if (renew_thread_.get_id() == std::this_thread::get_id()) {
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(renew_mutex_);
+      renew_stop_.store(true, std::memory_order_release);
+    }
+    renew_cv_.notify_all();
+    std::thread prev = std::move(renew_thread_);
+    lifecycle_lock.unlock();
+    prev.join();
+    lifecycle_lock.lock();
+  }
+
+  if (cancelled_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(renew_mutex_);
+    renew_stop_.store(false, std::memory_order_release);
+  }
+  renew_count_.store(0, std::memory_order_release);
+
+  renew_thread_ = std::thread([this, local_ip, internal_port, initial_lease,
+                               interval_ms,
+                               cb = std::move(on_renewed)]() mutable {
+    PortMappingLease current_lease = initial_lease;
+    const uint32_t target_lifetime =
+        initial_lease.lifetime_sec > 0 ? initial_lease.lifetime_sec : 300u;
+
+    while (true) {
+      {
+        std::unique_lock<std::mutex> lock(renew_mutex_);
+        renew_cv_.wait_for(
+            lock, std::chrono::milliseconds(interval_ms), [this]() {
+              return renew_stop_.load(std::memory_order_acquire) ||
+                     cancelled_.load(std::memory_order_acquire);
+            });
+        if (renew_stop_.load(std::memory_order_acquire) ||
+            cancelled_.load(std::memory_order_acquire)) {
+          break;
+        }
+      }
+
+      auto renewed = RenewMappingOnce(local_ip, internal_port, current_lease,
+                                      target_lifetime, &renew_stop_);
+      if (renew_stop_.load(std::memory_order_acquire) ||
+          cancelled_.load(std::memory_order_acquire)) {
+        break;
+      }
+
+      if (renewed.has_value() && renewed->valid()) {
+        current_lease = std::move(*renewed);
+        const uint32_t count =
+            renew_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (cb) {
+          cb(current_lease, count);
+        }
+      }
+    }
+  });
+}
+
+void PortMappingClient::StopAutoRenew() {
+  {
+    std::lock_guard<std::mutex> lock(renew_mutex_);
+    renew_stop_.store(true, std::memory_order_release);
+  }
+  renew_cv_.notify_all();
+
+  std::thread to_join;
+  {
+    std::lock_guard<std::mutex> lifecycle_lock(renew_lifecycle_mutex_);
+    if (renew_thread_.joinable() &&
+        renew_thread_.get_id() != std::this_thread::get_id()) {
+      to_join = std::move(renew_thread_);
+    }
+  }
+  if (to_join.joinable()) {
+    to_join.join();
+  }
+}
+
 void PortMappingClient::Cancel() {
-  cancelled_.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(renew_mutex_);
+    cancelled_.store(true, std::memory_order_release);
+    renew_stop_.store(true, std::memory_order_release);
+  }
+  renew_cv_.notify_all();
+
+  StopAutoRenew();
 
   std::vector<std::thread> to_join;
   const auto self = std::this_thread::get_id();
