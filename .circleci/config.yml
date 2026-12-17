@@ -439,15 +439,15 @@ jobs:
             pkg-config --exists "${desktop_modules[@]}"
       - restore_cache:
           keys:
-            - linux-amd64-ccache-v1-{{ .Revision }}
-            - linux-amd64-ccache-v1-
+            - linux-amd64-ccache-v2-{{ .Revision }}
+            - linux-amd64-ccache-v2-
       - run:
           name: Configure and install Linux amd64 dependencies
           no_output_timeout: 30m
           command: |
             set -euo pipefail
             mkdir -p /tmp/xmake-ccache
-            xmake f -v --ccache=y --ccachedir=/tmp/xmake-ccache \
+            xmake f -v --policies=build.ccache:y --ccache=y --ccachedir=/tmp/xmake-ccache \
               --CROSSDESK_VERSION="${LEGAL_VERSION}" --USE_CUDA=true --USE_WAYLAND=true \
               --cc=gcc-10 --cxx=g++-10 --root -y
       - save_cache:
@@ -459,17 +459,19 @@ jobs:
           no_output_timeout: 30m
           command: |
             set -euo pipefail
-            xmake b -vy -j2 --root crossdesk
+            # Build heavy 6 MB Slint UI translation units at -j2 to stay within 8 GiB RAM,
+            # then use all 4 vCPUs on large for MiniRTC, GUI and linking.
+            xmake b -vy -j2 --root crossdesk_ui
+            xmake b -vy -j4 --root crossdesk
+            du -sh /tmp/xmake-ccache || true
       - save_cache:
-          key: linux-amd64-ccache-v1-{{ .Revision }}
+          key: linux-amd64-ccache-v2-{{ .Revision }}
           paths:
             - /tmp/xmake-ccache
       - run:
-          name: Install headless runtime deps and package .deb
+          name: Package Linux amd64 .deb artifacts
           command: |
             set -euo pipefail
-            apt-get update
-            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb xfce4 dbus
             chmod +x ./apps/desktop/scripts/linux/pkg_amd64.sh
             ./apps/desktop/scripts/linux/pkg_amd64.sh "${LEGAL_VERSION}"
       - run:
@@ -519,6 +521,22 @@ jobs:
       - checkout
       - attach_workspace:
           at: release-workspace
+      - run:
+          name: Exclude build and cache paths from Windows Defender
+          command: |
+            try {
+              $exclusions = @(
+                (Get-Location).Path,
+                "C:\xmake",
+                "C:\xmake_global",
+                "C:\xmake_ccache",
+                $env:TEMP
+              )
+              Add-MpPreference -ExclusionPath $exclusions -ErrorAction SilentlyContinue
+              Write-Host "Configured Windows Defender exclusions: $($exclusions -join ', ')"
+            } catch {
+              Write-Host "Skipping Windows Defender exclusions (non-fatal): $_"
+            }
       - restore_cache:
           keys:
             - windows-x64-tools-v1-xmake3.1.1-amf-ba07d1b
@@ -530,8 +548,8 @@ jobs:
             - windows-x64-xmake-v1-
       - restore_cache:
           keys:
-            - windows-x64-ccache-v1-{{ .Revision }}
-            - windows-x64-ccache-v1-
+            - windows-x64-ccache-v2-{{ .Revision }}
+            - windows-x64-ccache-v2-
       - run:
           name: Install Xmake 3.1.1 and NSIS (cached)
           command: |
@@ -637,7 +655,6 @@ jobs:
           paths:
             - C:\xmake
             - C:\Program Files (x86)\NSIS
-            - C:\Program Files\NSIS
             - build\amf-sdk
       - run:
           name: Configure and build Windows x64 dependencies
@@ -665,7 +682,7 @@ jobs:
             [System.IO.File]::WriteAllText((Join-Path (Get-Location) "build\vs_args.txt"), $vs2022Arg)
             $xmakeArgs = @(
               "f", "-v", "-p", "windows", "-a", "x64", "-m", "release",
-              "--ccache=y", "--ccachedir=C:\xmake_ccache",
+              "--policies=build.ccache:y", "--ccache=y", "--ccachedir=C:\xmake_ccache",
               "--CROSSDESK_VERSION=$version", "--CROSSDESK_PORTABLE=false",
               "--USE_CUDA=true", "--AMD_AMF_SDK_DIR=$amfDir", "-y"
             )
@@ -703,7 +720,7 @@ jobs:
             Write-Host "Building CrossDesk Windows x64 portable ZIP (${version})..."
             $portableArgs = @(
               "f", "-v", "-p", "windows", "-a", "x64", "-m", "release",
-              "--ccache=y", "--ccachedir=C:\xmake_ccache",
+              "--policies=build.ccache:y", "--ccache=y", "--ccachedir=C:\xmake_ccache",
               "--CROSSDESK_VERSION=$version", "--CROSSDESK_PORTABLE=true",
               "--USE_CUDA=true", "--AMD_AMF_SDK_DIR=$amfDir", "-y"
             )
@@ -715,6 +732,11 @@ jobs:
             ./apps/desktop/scripts/windows/pkg.ps1 -Version $version -Arch x64 -Portable
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+            $cacheFiles = Get-ChildItem -Path "C:\xmake_ccache" -Recurse -File -ErrorAction SilentlyContinue
+            $cacheBytes = ($cacheFiles | Measure-Object -Property Length -Sum).Sum
+            if (-not $cacheBytes) { $cacheBytes = 0 }
+            Write-Host ("Xmake build cache stats: files={0}, size={1:N1} MiB" -f ($cacheFiles | Measure-Object).Count, ($cacheBytes / 1MB))
+
             $artifactDir = "release-workspace\artifacts"
             New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
             $installer = "apps\desktop\scripts\windows\crossdesk-win-x64-$version.exe"
@@ -725,7 +747,7 @@ jobs:
             Copy-Item -LiteralPath $portable -Destination $artifactDir -Force
             Get-ChildItem $artifactDir
       - save_cache:
-          key: windows-x64-ccache-v1-{{ .Revision }}
+          key: windows-x64-ccache-v2-{{ .Revision }}
           paths:
             - C:\xmake_ccache
       - persist_to_workspace:
@@ -762,8 +784,8 @@ jobs:
           min_version: "3.1.1"
       - restore_cache:
           keys:
-            - macos-arm64-ccache-v1-{{ .Revision }}
-            - macos-arm64-ccache-v1-
+            - macos-arm64-ccache-v2-{{ .Revision }}
+            - macos-arm64-ccache-v2-
       - run:
           name: Build CrossDesk macOS arm64
           no_output_timeout: 30m
@@ -773,15 +795,16 @@ jobs:
             if [[ ! -d "$HOME/.xmake/packages" ]]; then
               xmake repo -u
             fi
-            xmake f --ccache=y --ccachedir=/tmp/xmake-ccache \
+            xmake f --policies=build.ccache:y --ccache=y --ccachedir=/tmp/xmake-ccache \
               --target_minver="${MACOSX_DEPLOYMENT_TARGET}" --CROSSDESK_VERSION="${VERSION_NUM}" --USE_CUDA=false -vyD
             xmake b -vy crossdesk
+            du -sh /tmp/xmake-ccache || true
       - save_cache:
           key: macos-arm64-xmake-v1-{{ checksum "xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
           paths:
             - ~/.xmake/packages
       - save_cache:
-          key: macos-arm64-ccache-v1-{{ .Revision }}
+          key: macos-arm64-ccache-v2-{{ .Revision }}
           paths:
             - /tmp/xmake-ccache
       - run:

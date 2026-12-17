@@ -753,6 +753,12 @@ function setup_targets()
         set_kind("object")
         add_rules("crossdesk.about_resources")
         set_languages("c++20")
+        if is_os("linux") and is_mode("release") then
+            -- Keep video/codec targets at -O3; use -O2 for GUI glue code so GCC 10
+            -- avoids pathological template inlining compile-time/RAM spikes on the
+            -- 6.7 MB generated Slint UI header.
+            set_optimize("fast")
+        end
         -- spdlog 1.14 bundles fmt 10, whose consteval parser is rejected by
         -- current Apple Clang in C++20 mode. Keep the established dependency
         -- version and use fmt's supported runtime-parser fallback here.
