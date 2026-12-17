@@ -264,7 +264,7 @@ jobs:
               wait "${pid}"
             done
 
-            python3 - "${BUILD_DIR}/bin" "${RESULTS_DIR}/results.xml" "${TESTS[@]}" <<'PY'
+            python3 - "${BUILD_DIR}/bin" "${RESULTS_DIR}/results.xml" "${TESTS[@]}" \<<'PY'
             import subprocess
             import sys
             import time
@@ -354,7 +354,7 @@ jobs:
 
             mkdir -p /tmp/release-workspace/meta
             printf '%s\n' "${VERSION_NUM}" > /tmp/release-workspace/meta/version.txt
-            cat > /tmp/release-workspace/meta/version.env <<EOF
+            cat > /tmp/release-workspace/meta/version.env \<<EOF
             export VERSION_NUM="${VERSION_NUM}"
             export LEGAL_VERSION="${VERSION_NUM}"
             export RELEASE_TAG="${CIRCLE_TAG}"
@@ -918,7 +918,7 @@ jobs:
               printf '## Release %s\n\n' "${VERSION_NUM}" > "${NOTES_FILE}"
             fi
 
-            cat >> "${NOTES_FILE}" <<EOF
+            cat >> "${NOTES_FILE}" \<<EOF
 
             ## Artifacts (${VERSION_NUM})
 
@@ -936,7 +936,7 @@ jobs:
               exit 1
             fi
 
-            python3 - "${ARTIFACT_DIR}" "${NOTES_FILE}" <<'PY'
+            python3 - "${ARTIFACT_DIR}" "${NOTES_FILE}" \<<'PY'
             import json
             import mimetypes
             import os
