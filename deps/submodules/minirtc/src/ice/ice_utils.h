@@ -115,9 +115,17 @@ inline bool SupportsUdpPunchStandalone(const std::string& sdp) {
                                     kUdpPunchStandaloneAttribute);
 }
 
+inline std::string TrimIceWhitespace(const std::string& value) {
+  const auto start = value.find_first_not_of(" \t\r\n");
+  if (start == std::string::npos) return {};
+  const auto end = value.find_last_not_of(" \t\r\n");
+  return value.substr(start, end - start + 1);
+}
+
 inline bool IsPunchSignalingCandidate(const std::string& candidate_sdp) {
-  return candidate_sdp.rfind(kPunchSignalingCandidatePrefix, 0) == 0 ||
-         candidate_sdp.rfind("x-minirtc-punch-ctrl:", 0) == 0;
+  const std::string trimmed = TrimIceWhitespace(candidate_sdp);
+  return trimmed.rfind(kPunchSignalingCandidatePrefix, 0) == 0 ||
+         trimmed.rfind("x-minirtc-punch-ctrl:", 0) == 0;
 }
 
 inline bool SupportsLateCheck(const std::string& sdp) {
@@ -183,13 +191,6 @@ inline bool SupportsRelayUpgrade(const std::string& sdp) {
 
 inline bool SupportsP2pEnhancement(const std::string& sdp) {
   return HasIceAttribute(sdp, kP2pEnhancementAttribute);
-}
-
-inline std::string TrimIceWhitespace(const std::string& value) {
-  const auto start = value.find_first_not_of(" \t\r\n");
-  if (start == std::string::npos) return {};
-  const auto end = value.find_last_not_of(" \t\r\n");
-  return value.substr(start, end - start + 1);
 }
 
 inline std::string GetIceUsername(const std::string& sdp) {
@@ -306,6 +307,37 @@ inline std::optional<IceCandidateSignal> ParseIceCandidateSignal(
     }
   }
   return signal;
+}
+
+// Validate and normalize an authenticated punch control message carried over
+// the candidate signaling channel (a=x-minirtc-punch-ctrl:<base64url>).
+inline std::optional<IceCandidateSignal> ParsePunchSignalingCandidate(
+    const std::string& candidate_sdp, const std::string& ufrag = {}) {
+  if (candidate_sdp.size() > 4096 || ufrag.size() > 256 ||
+      candidate_sdp.find('\0') != std::string::npos ||
+      ufrag.find('\0') != std::string::npos ||
+      ufrag.find_first_of(" \t\r\n") != std::string::npos)
+    return std::nullopt;
+  std::string sdp = TrimIceWhitespace(candidate_sdp);
+  if (sdp.find_first_of("\r\n") != std::string::npos) return std::nullopt;
+  std::string payload;
+  if (sdp.rfind(kPunchSignalingCandidatePrefix, 0) == 0) {
+    payload = sdp.substr(
+        std::char_traits<char>::length(kPunchSignalingCandidatePrefix));
+  } else if (sdp.rfind("x-minirtc-punch-ctrl:", 0) == 0) {
+    payload = sdp.substr(21);
+  } else {
+    return std::nullopt;
+  }
+  if (payload.empty() || payload.size() > 2048) return std::nullopt;
+  for (char c : payload) {
+    const bool valid = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                       (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                       c == '+' || c == '/' || c == '=';
+    if (!valid) return std::nullopt;
+  }
+  return IceCandidateSignal{
+      std::string(kPunchSignalingCandidatePrefix) + payload, ufrag};
 }
 
 }  // namespace minirtc

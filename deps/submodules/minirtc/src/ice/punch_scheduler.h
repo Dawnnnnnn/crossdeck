@@ -37,6 +37,7 @@ struct PunchMappingSnapshot {
   bool cross_socket_linear_confirmed = false;
   int cross_socket_step = 0;
   int cross_socket_jitter = 0;
+  bool single_sample_fallback = false;
   uint16_t fresh_mapped_port = 0;
   std::vector<std::string> extra_ips;
 };

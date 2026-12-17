@@ -1136,6 +1136,7 @@ CrossSocketStepResult ProbeCrossSocketStep(
   // distinct ephemeral local ports instead of reusing a recently closed port.
   std::vector<ScopedSocket> held_sockets;
   held_sockets.reserve(need_sockets);
+  bool all_port_preserving = true;
 
   size_t preferred_server_idx = candidates.size();
 
@@ -1148,12 +1149,27 @@ CrossSocketStepResult ProbeCrossSocketStep(
       ScopedSocket sock = CreateBoundUdpSocket(srv.addr.ss_family, local_ip, 0);
       if (!sock.valid()) return false;
 
+      uint16_t bound_port = 0;
+      sockaddr_storage local_ss{};
+      socklen_t local_len = sizeof(local_ss);
+      if (getsockname(sock.get(), reinterpret_cast<sockaddr*>(&local_ss),
+                      &local_len) == 0) {
+        if (local_ss.ss_family == AF_INET) {
+          bound_port = ntohs(reinterpret_cast<const sockaddr_in*>(&local_ss)->sin_port);
+        } else if (local_ss.ss_family == AF_INET6) {
+          bound_port = ntohs(reinterpret_cast<const sockaddr_in6*>(&local_ss)->sin6_port);
+        }
+      }
+
       StunMappedAddress mapped;
       std::string from_ip;
       uint16_t from_port = 0;
       if (!UdpStunExchange(sock.get(), srv, false, false, step_timeout, true,
                            cancel, mapped, from_ip, from_port)) {
         return false;
+      }
+      if (bound_port == 0 || mapped.port != bound_port) {
+        all_port_preserving = false;
       }
       result.samples.push_back(std::move(mapped));
       held_sockets.push_back(std::move(sock));
@@ -1191,6 +1207,7 @@ CrossSocketStepResult ProbeCrossSocketStep(
   }
 
   result.confirmed = true;
+  result.port_preserving = !result.samples.empty() && all_port_preserving;
 
   // Detect multi-egress (different external IPs across sockets).
   const std::string& first_ip = result.samples.front().ip;
@@ -1703,7 +1720,7 @@ ConcurrentStunProbeResult ProbeStunConcurrent(
     size_t next_try = 0;
   };
 
-  constexpr size_t kMaxServers = 6;
+  constexpr size_t kMaxServers = 8;
   constexpr size_t kMaxTries = 3;
   constexpr uint32_t kTryDelaysMs[kMaxTries] = {0u, 100u, 200u};
 

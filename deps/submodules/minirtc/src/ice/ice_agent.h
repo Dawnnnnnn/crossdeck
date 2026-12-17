@@ -310,6 +310,8 @@ class IceAgent {
   bool punch_early_control_seen_ = false;
   std::function<void(const std::string&)> punch_signaling_sender_;
   std::vector<punch::Bytes> pending_signaling_controls_;
+  std::vector<punch::Bytes> pending_inband_controls_;
+  int64_t last_punch_stop_ms_ = 0;
   mutable std::mutex p2p_diag_mutex_;
   IceP2pDiagnostics cached_p2p_diag_;
   std::unique_ptr<PortMappingClient> port_mapping_client_;
@@ -384,6 +386,9 @@ class IceAgent {
   static gboolean CloseNiceAgentStatic(gpointer data);
   static void OnNiceAgentClosedStatic(GObject* source, GAsyncResult* result,
                                       gpointer data);
+  static void OnNewRemoteCandidateStatic(NiceAgent* agent,
+                                         NiceCandidate* candidate,
+                                         gpointer data);
   void OnNiceStateChanged(guint stream_id, guint component_id,
                           NiceComponentState state);
   void OnNiceRecv(NiceAgent* agent, guint stream_id, guint component_id,

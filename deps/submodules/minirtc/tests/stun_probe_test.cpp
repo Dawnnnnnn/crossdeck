@@ -781,6 +781,40 @@ void TestProbeCrossSocketStep() {
     assert(res.linear == false);
   }
 
+  // 6. Port-preserving detection: echoing real client socket port ->
+  // port_preserving=true; remapped symmetric ports -> port_preserving=false.
+  {
+    MockUdpStunServer srv([](const MockUdpStunServer::Request& req) {
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = "203.0.113.25";
+      rep.mapped_port = req.peer_port;
+      return rep;
+    });
+    const auto res = ProbeCrossSocketStep({{"127.0.0.1", srv.primary_port()}},
+                                          0, "127.0.0.1", 300);
+    assert(res.confirmed == true);
+    assert(res.port_preserving == true);
+  }
+  {
+    std::atomic<int> seq{0};
+    MockUdpStunServer srv([&](const MockUdpStunServer::Request&) {
+      const int idx = seq.fetch_add(1);
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = "203.0.113.26";
+      rep.mapped_port = static_cast<uint16_t>(43429 + idx * 2);
+      return rep;
+    });
+    const auto res = ProbeCrossSocketStep({{"127.0.0.1", srv.primary_port()}},
+                                          0, "127.0.0.1", 300);
+    assert(res.confirmed == true);
+    assert(res.linear == true);
+    assert(res.port_preserving == false);
+    assert(res.port_step == 2);
+    assert(res.port_jitter == 0);
+  }
+
   std::cout << "[PASS] TestProbeCrossSocketStep\n";
 }
 

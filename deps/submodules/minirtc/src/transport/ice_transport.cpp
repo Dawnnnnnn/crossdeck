@@ -1221,6 +1221,10 @@ int IceTransport::SetRemoteSdp(const std::string& remote_sdp) {
 
 int IceTransport::AddRemoteCandidate(const std::string& candidate_sdp,
                                      const std::string& candidate_ufrag) {
+  if (IsPunchSignalingCandidate(candidate_sdp)) {
+    OnPunchSignalingControl(candidate_sdp, candidate_ufrag);
+    return 0;
+  }
   auto signal = ParseIceCandidateSignal(candidate_sdp, candidate_ufrag);
   if (!signal) {
     LOG_WARN("Reject malformed ICE candidate signal");

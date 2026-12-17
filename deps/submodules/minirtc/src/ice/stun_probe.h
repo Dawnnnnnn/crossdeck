@@ -58,6 +58,7 @@ struct NatFilterProbeResult {
 struct CrossSocketStepResult {
   bool confirmed = false;
   bool linear = false;
+  bool port_preserving = false;
   int port_step = 0;
   int port_jitter = 0;
   std::vector<StunMappedAddress> samples;

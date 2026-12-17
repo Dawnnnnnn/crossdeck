@@ -110,17 +110,29 @@ NatMappingAnalysis AnalyzePunchSnapshot(const PunchMappingSnapshot& s,
   auto analysis = AnalyzeNatMappings(std::move(fresh), s.local_ip, s.local_port);
   // Cross-socket port increment/decrement confirmation (Gap 3):
   // If same-socket probing saw symmetric/destination-dependent NAT with too few
-  // samples or multi-egress noise, promote to LinearSymmetric when cross-socket
+  // samples, multi-egress noise, or only 1 reachable STUN server in an
+  // enterprise firewall, promote to LinearSymmetric when cross-socket
   // extra-bind testing confirmed a consistent monotonic port step.
   if (s.cross_socket_linear_confirmed && s.cross_socket_step != 0 &&
-      std::abs(s.cross_socket_step) <= 1024 &&
-      (analysis.nat_type == NatType::RandomSymmetric ||
+      std::abs(s.cross_socket_step) <= 1024 && analysis.samples >= 1 &&
+      (analysis.nat_type == NatType::Unknown ||
+       analysis.nat_type == NatType::RandomSymmetric ||
        (analysis.nat_type == NatType::LinearSymmetric &&
         analysis.port_step == 0))) {
     analysis.nat_type = NatType::LinearSymmetric;
     analysis.port_step = s.cross_socket_step;
     analysis.port_jitter = std::max(0, std::min(64, s.cross_socket_jitter));
+    analysis.mapping = "destination-dependent";
     analysis.port_pattern = "cross-socket-linear";
+  } else if (analysis.nat_type == NatType::Unknown && analysis.samples >= 1 &&
+             s.single_sample_fallback) {
+    // Enterprise firewall blocked all but 1 STUN server and cross-socket step
+    // did not prove linearity: participate conservatively as RandomSymmetric
+    // so Punch v2 can still coordinate with a Cone/Linear peer instead of
+    // silently skipping hole-punching altogether.
+    analysis.nat_type = NatType::RandomSymmetric;
+    analysis.mapping = "single-sample-conservative";
+    analysis.port_pattern = "unknown";
   }
   return analysis;
 }

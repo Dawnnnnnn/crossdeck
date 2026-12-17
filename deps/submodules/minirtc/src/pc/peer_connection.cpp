@@ -1088,8 +1088,11 @@ void PeerConnection::ProcessSignal(const json& j) {
       std::string transmission_id = j.at("transmission_id").get<std::string>();
       std::string new_candidate = j["sdp"].get<std::string>();
       std::string remote_user_id = j.at("remote_user_id").get<std::string>();
-      const auto candidate =
-          ParseIceCandidateSignal(new_candidate, j.value("ufrag", ""));
+      const std::string ufrag = j.value("ufrag", "");
+      auto candidate = ParsePunchSignalingCandidate(new_candidate, ufrag);
+      if (!candidate) {
+        candidate = ParseIceCandidateSignal(new_candidate, ufrag);
+      }
       if (!candidate) {
         LOG_WARN("Reject malformed ICE candidate before queueing");
         break;
@@ -1121,8 +1124,11 @@ void PeerConnection::ProcessSignal(const json& j) {
       std::string remote_user_id = j.at("remote_user_id").get<std::string>();
       std::string candidate = j["candidate"].get<std::string>();
       std::string mid = j["mid"].get<std::string>();
-      const auto parsed_candidate =
-          ParseIceCandidateSignal(candidate, j.value("ufrag", ""));
+      const std::string ufrag = j.value("ufrag", "");
+      auto parsed_candidate = ParsePunchSignalingCandidate(candidate, ufrag);
+      if (!parsed_candidate) {
+        parsed_candidate = ParseIceCandidateSignal(candidate, ufrag);
+      }
       if (!parsed_candidate || mid.size() > 256 ||
           mid.find('\0') != std::string::npos ||
           mid.find_first_of(" \t\r\n") != std::string::npos) {

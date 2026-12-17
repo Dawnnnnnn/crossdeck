@@ -299,10 +299,15 @@ void DataChannelConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
 }
 
 void DataChannelConnection::ApplyRemoteIceCandidate(const IceWorkMsg& msg) {
-  const auto signal = ParseIceCandidateSignal(
+  const std::string& raw_candidate =
       msg.type == IceWorkMsg::Type::NewCandidateMid ? msg.candidate
-                                                   : msg.new_candidate,
-      msg.candidate_ufrag);
+                                                    : msg.new_candidate;
+  if (IsPunchSignalingCandidate(raw_candidate)) {
+    // MiniRTC UDP punch control frames are not applicable to DataChannel mode.
+    return;
+  }
+  const auto signal =
+      ParseIceCandidateSignal(raw_candidate, msg.candidate_ufrag);
   if (!signal) {
     LOG_WARN("Reject malformed DataChannel ICE candidate");
     return;

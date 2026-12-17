@@ -712,6 +712,166 @@ void TestLowTtlAndSymSymConfigParsing() {
   assert(!read_with({{"MINIRTC_UDP_PUNCH_LOW_TTL_HOPS", "abc"}}).enabled());
 }
 
+void TestPunchSignalingCandidateValidation() {
+  // Real encoded Punch v2 signaling control packet (as produced by IceAgent
+  // standalone mode and sent through WebSocket "new_candidate" JSON).
+  Bytes raw_ctrl = {0x4d, 0x52, 0x50, 0x31, 0x01, 0x02, 0xaa, 0xbb, 0xcc};
+  const std::string wire = EncodeSignalingControlCandidate(raw_ctrl);
+  assert(IsPunchSignalingCandidate(wire));
+
+  // ParseIceCandidateSignal must remain strictly RFC 5245/8838 for real ICE
+  // candidates (rejecting punch control frames).
+  assert(!ParseIceCandidateSignal(wire, "ufragA").has_value());
+
+  // ParsePunchSignalingCandidate must accept & normalize valid punch control
+  // frames so PeerConnection::OnMessage queues them to MiniRtcConnection.
+  const auto parsed = ParsePunchSignalingCandidate(wire, "ufragA");
+  assert(parsed.has_value());
+  assert(parsed->sdp == wire);
+  assert(parsed->ufrag == "ufragA");
+  const auto decoded = DecodeSignalingControlCandidate(parsed->sdp);
+  assert(decoded.has_value() && *decoded == raw_ctrl);
+
+  // Also normalize trimmed form without leading "a=".
+  assert(wire.rfind("a=", 0) == 0);
+  const std::string bare = "  " + wire.substr(2) + " \t";
+  assert(IsPunchSignalingCandidate(bare));
+  const auto parsed_bare = ParsePunchSignalingCandidate(bare, "ufragB");
+  assert(parsed_bare.has_value());
+  assert(parsed_bare->sdp == wire);
+  assert(parsed_bare->ufrag == "ufragB");
+
+  // Standard ICE candidates and EOC must NOT match ParsePunchSignalingCandidate.
+  assert(!ParsePunchSignalingCandidate(
+      "a=candidate:1 1 UDP 2122252543 192.168.1.104 50001 typ host", "ufragA"));
+  assert(!ParsePunchSignalingCandidate("a=end-of-candidates", "ufragA"));
+
+  // Malformed punch control candidates must fail closed.
+  assert(!ParsePunchSignalingCandidate("a=x-minirtc-punch-ctrl:", "ufragA"));
+  assert(!ParsePunchSignalingCandidate("a=x-minirtc-punch-ctrl:bad payload!",
+                                       "ufragA"));
+  assert(!ParsePunchSignalingCandidate("a=x-minirtc-punch-ctrl:AAAA\r\n",
+                                       "bad ufrag"));
+  assert(!ParsePunchSignalingCandidate(
+      "a=x-minirtc-punch-ctrl:AAAA\nEXTRA", "ufragA"));
+  assert(!ParsePunchSignalingCandidate(
+      std::string("a=x-minirtc-punch-ctrl:") + std::string(2100, 'A'),
+      "ufragA"));
+}
+
+void TestEnterpriseSingleStunAndCrossSocketFallback() {
+  const int64_t now = 200000;
+  auto cfg = MakeV2Config();
+
+  // Cone peer (2+ STUN samples, stable port 26126).
+  PunchMappingSnapshot win_cone;
+  win_cone.socket = 1;
+  win_cone.generation = 1;
+  win_cone.local_ip = "192.168.1.104";
+  win_cone.local_port = 60373;
+  win_cone.foundation = "fwin";
+  win_cone.samples = {
+      {1, 1, "192.0.2.10", "198.51.100.166", 3478, 26126, now - 100, 1},
+      {1, 1, "192.0.2.20", "198.51.100.166", 3478, 26126, now - 50, 2},
+  };
+
+  // Enterprise NAT peer: only 1 STUN server responded (firewall blocked extra STUNs).
+  PunchMappingSnapshot mac_single;
+  mac_single.socket = 2;
+  mac_single.generation = 1;
+  mac_single.local_ip = "10.10.0.69";
+  mac_single.local_port = 54810;
+  mac_single.foundation = "fmac";
+  mac_single.samples = {
+      {2, 1, "192.0.2.10", "203.0.113.213", 3478, 43429, now - 100, 3},
+  };
+
+  // Case 1: Without cross-socket confirmation or fallback flag, stays Unknown
+  // (backwards-compatible with strict multi-STUN expectation).
+  {
+    const auto a = AnalyzePunchSnapshot(mac_single, 1, now, 60000, true);
+    assert(a.nat_type == NatType::Unknown);
+    assert(!PunchHelloV2({mac_single}, cfg, 1, now, 180000, mac_single.local_ip)
+                .has_value());
+  }
+
+  // Case 2: Single-STUN cross-socket probe confirms linear step +2 (jitter 1).
+  {
+    auto snap = mac_single;
+    snap.cross_socket_linear_confirmed = true;
+    snap.cross_socket_step = 2;
+    snap.cross_socket_jitter = 1;
+    snap.single_sample_fallback = true;
+
+    const auto a = AnalyzePunchSnapshot(snap, 1, now, 60000, true);
+    assert(a.nat_type == NatType::LinearSymmetric);
+    assert(a.port_step == 2);
+    assert(a.port_jitter == 1);
+    assert(a.port_pattern == "cross-socket-linear");
+
+    auto offer_h = PunchHelloV2({win_cone}, cfg, 1, now, 180000,
+                                win_cone.local_ip);
+    auto answer_h = PunchHelloV2({snap}, cfg, 1, now, 180000, snap.local_ip);
+    assert(offer_h && answer_h);
+    auto plan = MakePunchPlanV2(*offer_h, *answer_h);
+    assert(plan.has_value());
+    assert((*plan)["strategy"].get<std::string>() == "cone-linear");
+    assert((*plan)["offer_role"].get<std::string>() == "anchor");
+    assert((*plan)["answer_role"].get<std::string>() == "pool");
+    assert((*plan)["answer_port_step"].get<int>() == 2);
+  }
+
+  // Case 3: Single-STUN without confirmed linearity falls back conservatively
+  // to RandomSymmetric when single_sample_fallback=true, still producing a
+  // working ConeRandom plan against Windows Cone.
+  {
+    auto snap = mac_single;
+    snap.single_sample_fallback = true;
+
+    const auto a = AnalyzePunchSnapshot(snap, 1, now, 60000, true);
+    assert(a.nat_type == NatType::RandomSymmetric);
+    assert(a.mapping == "single-sample-conservative");
+
+    auto offer_h = PunchHelloV2({win_cone}, cfg, 1, now, 180000,
+                                win_cone.local_ip);
+    auto answer_h = PunchHelloV2({snap}, cfg, 1, now, 180000, snap.local_ip);
+    assert(offer_h && answer_h);
+    auto plan = MakePunchPlanV2(*offer_h, *answer_h);
+    assert(plan.has_value());
+    assert((*plan)["strategy"].get<std::string>() == "cone-random");
+  }
+}
+
+void TestPrflxDeltaPortPrediction() {
+  RemotePortPredictor predictor;
+  // Linear symmetric NAT PRFLX port delta scenarios (+2 and +1).
+  const auto pred1 =
+      predictor.ObservePeerReflexive("203.0.113.213", 43429, 43431);
+  assert(!pred1.empty());
+  assert(std::find(pred1.begin(), pred1.end(), 43433) != pred1.end());
+  assert(std::find(pred1.begin(), pred1.end(), 43435) != pred1.end());
+  assert(std::find(pred1.begin(), pred1.end(), 43432) != pred1.end());
+  assert(std::find(pred1.begin(), pred1.end(), 43429) == pred1.end());
+  assert(std::find(pred1.begin(), pred1.end(), 43431) == pred1.end());
+
+  // Duplicate observation produces no redundant hypotheses.
+  assert(predictor.ObservePeerReflexive("203.0.113.213", 43429, 43431)
+             .empty());
+
+  const auto pred2 =
+      predictor.ObservePeerReflexive("203.0.113.213", 12361, 12362);
+  assert(!pred2.empty());
+  assert(std::find(pred2.begin(), pred2.end(), 12363) != pred2.end());
+  assert(std::find(pred2.begin(), pred2.end(), 12364) != pred2.end());
+
+  // Zero delta and excessive delta (>64) are ignored.
+  assert(predictor.ObservePeerReflexive("203.0.113.213", 20000, 20000)
+             .empty());
+  assert(predictor.ObservePeerReflexive("203.0.113.213", 20000, 20500)
+             .empty());
+  assert(predictor.predictions() <= RemotePortPredictor::kMaxPredictions);
+}
+
 }  // namespace
 
 int main() {
@@ -724,6 +884,9 @@ int main() {
   TestProtocolSyncMsAndTcpLinearStep();
   TestNegotiationRttMeasurementAndSync();
   TestLowTtlAndSymSymConfigParsing();
+  TestPunchSignalingCandidateValidation();
+  TestEnterpriseSingleStunAndCrossSocketFallback();
+  TestPrflxDeltaPortPrediction();
   std::cout << "punch_v2_engine_test: ALL PASSED\n";
   return 0;
 }

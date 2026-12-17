@@ -439,6 +439,61 @@ class RemotePortPredictor {
     }
     return result;
   }
+
+  // Predict bounded remote ports when a peer-reflexive (PRFLX) packet arrives
+  // from the same public IP as an advertised SRFLX candidate with a small port
+  // delta (e.g., enterprise linear symmetric NAT +1/+2).
+  std::vector<uint16_t> ObservePeerReflexive(const std::string& public_ip,
+                                             uint16_t srflx_port,
+                                             uint16_t prflx_port) {
+    if (public_ip.empty() || !srflx_port || !prflx_port ||
+        srflx_port == prflx_port || predictions_ >= kMaxPredictions) {
+      return {};
+    }
+    const int delta = int(prflx_port) - int(srflx_port);
+    if (std::abs(delta) > 64) return {};
+    const std::string group =
+        "prflx/" + public_ip + ":" + std::to_string(srflx_port);
+    if (groups_.count(group) == 0 && groups_.size() >= 8) return {};
+    auto& state = groups_[group];
+    if (std::find(state.observed.begin(), state.observed.end(), srflx_port) ==
+        state.observed.end()) {
+      state.observed.push_back(srflx_port);
+    }
+    if (std::find(state.observed.begin(), state.observed.end(), prflx_port) !=
+            state.observed.end() ||
+        state.observed.size() >= 8) {
+      return {};
+    }
+    state.observed.push_back(prflx_port);
+
+    std::vector<uint16_t> result;
+    auto push_candidate = [&](int candidate) {
+      if (predictions_ >= kMaxPredictions) return;
+      if (candidate < 1024 || candidate > 65535) return;
+      const auto p = static_cast<uint16_t>(candidate);
+      if (std::find(state.observed.begin(), state.observed.end(), p) !=
+              state.observed.end() ||
+          !state.predicted.insert(p).second) {
+        return;
+      }
+      result.push_back(p);
+      ++predictions_;
+    };
+
+    // Prioritize exact linear extrapolations along delta, then tight neighbors
+    // in the same direction to absorb +1/+2 jitter from concurrent NAT flows.
+    for (int i = 1; i <= 6 && predictions_ < kMaxPredictions; ++i) {
+      push_candidate(int(prflx_port) + delta * i);
+    }
+    const int dir = delta > 0 ? 1 : -1;
+    if (std::abs(delta) > 1) {
+      for (int off = 1; off <= 4 && predictions_ < kMaxPredictions; ++off) {
+        push_candidate(int(prflx_port) + dir * off);
+      }
+    }
+    return result;
+  }
   size_t predictions() const { return predictions_; }
 
  private:
