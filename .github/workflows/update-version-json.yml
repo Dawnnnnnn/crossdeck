@@ -6,24 +6,29 @@ on:
   workflow_dispatch:
     inputs:
       source_tag:
-        description: "Existing version tag whose assets and metadata should be uploaded to the server."
+        description: "Existing version tag whose assets and metadata should be published to update-channel."
         required: true
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   update-version-json:
-    name: Upload release downloads and update version.json
+    name: Sign and publish update-channel version.json
     if: github.event_name == 'workflow_dispatch' || (github.event.release.tag_name != 'latest' && !github.event.release.prerelease)
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
     concurrency:
       group: publish-release-metadata
       cancel-in-progress: false
     env:
-      GH_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       RELEASE_TAG: ${{ inputs.source_tag || github.event.release.tag_name }}
+      CROSSDESK_UPDATE_PUBLIC_KEY: ${{ vars.CROSSDESK_UPDATE_PUBLIC_KEY }}
+      CROSSDESK_UPDATE_PRIVATE_KEY: ${{ secrets.CROSSDESK_UPDATE_PRIVATE_KEY }}
     steps:
       - name: Checkout publishing scripts
         uses: actions/checkout@v5
@@ -33,6 +38,7 @@ jobs:
       - name: Download release information and assets
         shell: bash
         run: |
+          set -euo pipefail
           python3 - <<'PY'
           import os
           import re
@@ -48,42 +54,50 @@ jobs:
           if release['isDraft'] or release['isPrerelease']:
               raise ValueError('Only published stable releases update version.json')
           PY
+          mkdir -p release
           gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
             --pattern 'crossdesk-*' --dir release
+          ls -lh release/
 
-      - name: Upload release assets to download server
-        uses: burnett01/rsync-deployments@5.2
-        with:
-          switches: -avzr --progress --exclude=*.ipa
-          path: release/
-          remote_path: /var/www/html/downloads/
-          remote_host: ${{ secrets.SERVER_HOST }}
-          remote_user: ${{ secrets.SERVER_USER }}
-          remote_key: ${{ secrets.SERVER_KEY }}
-
-      - name: Download current version.json
+      - name: Sign and publish update-channel version.json
         shell: bash
         run: |
-          curl --fail --silent --show-error --retry 3 --max-time 30 \
-            -H 'Cache-Control: no-cache' \
-            https://version.crossdesk.cn/version.json -o current-version.json
+          set -euo pipefail
+          CHANNEL_DIR="${RUNNER_TEMP}/update-channel-repo"
+          rm -rf "${CHANNEL_DIR}"
 
-      - name: Verify public downloads and merge release metadata
-        shell: bash
-        env:
-          CROSSDESK_UPDATE_PUBLIC_KEY: ${{ vars.CROSSDESK_UPDATE_PUBLIC_KEY }}
-          CROSSDESK_UPDATE_PRIVATE_KEY: ${{ secrets.CROSSDESK_UPDATE_PRIVATE_KEY }}
-        run: |
-          python3 .github/scripts/update_version_manifest.py \
-            --current current-version.json --output version.json --artifacts release --verify-downloads \
+          if git ls-remote --exit-code --heads "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" update-channel >/dev/null 2>&1; then
+            git clone --branch update-channel --single-branch --depth 1 \
+              "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "${CHANNEL_DIR}"
+          else
+            git init -b update-channel "${CHANNEL_DIR}"
+            git -C "${CHANNEL_DIR}" remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            printf '{\n  "downloads": {}\n}\n' > "${CHANNEL_DIR}/version.json"
+          fi
+
+          CURRENT_MANIFEST="${RUNNER_TEMP}/current-version.json"
+          if [[ -f "${CHANNEL_DIR}/version.json" ]]; then
+            cp "${CHANNEL_DIR}/version.json" "${CURRENT_MANIFEST}"
+          else
+            printf '{\n  "downloads": {}\n}\n' > "${CURRENT_MANIFEST}"
+          fi
+
+          python3 -B .github/scripts/update_version_manifest.py \
+            --current "${CURRENT_MANIFEST}" \
+            --output "${CHANNEL_DIR}/version.json" \
+            --artifacts release \
+            --verify-downloads \
             --release-json release.json
 
-      - name: Upload version.json to server
-        uses: burnett01/rsync-deployments@5.2
-        with:
-          switches: -avzr
-          path: version.json
-          remote_path: /var/www/html/version/
-          remote_host: ${{ secrets.SERVER_HOST }}
-          remote_user: ${{ secrets.SERVER_USER }}
-          remote_key: ${{ secrets.SERVER_KEY }}
+          gh release upload "${RELEASE_TAG}" "${CHANNEL_DIR}/version.json" --repo "${GITHUB_REPOSITORY}" --clobber || true
+
+          git -C "${CHANNEL_DIR}" config user.name "Dawnnnnnn"
+          git -C "${CHANNEL_DIR}" config user.email "24506421+Dawnnnnnn@users.noreply.github.com"
+          git -C "${CHANNEL_DIR}" add version.json
+          if ! git -C "${CHANNEL_DIR}" diff --cached --quiet; then
+            git -C "${CHANNEL_DIR}" commit -m "chore(release): publish update manifest for ${RELEASE_TAG}"
+            git -C "${CHANNEL_DIR}" push -u origin update-channel
+            echo "Published signed version.json to update-channel branch!"
+          else
+            echo "version.json unchanged; skipping push"
+          fi

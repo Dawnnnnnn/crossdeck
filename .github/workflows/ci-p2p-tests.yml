@@ -1,0 +1,279 @@
+name: P2P Unit Tests CI
+
+on:
+  push:
+    branches:
+      - dev
+      - main
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p2p-unit-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  p2p-unit-tests:
+    name: P2P/NAT C++ Unit Tests (10 suites)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Verify client version consistency
+        run: python3 scripts/version.py check client
+
+      - name: Install C++ build and test dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            g++ ccache meson ninja-build pkg-config patch \
+            libglib2.0-dev libssl-dev libspdlog-dev libfmt-dev \
+            nlohmann-json3-dev libasio-dev
+
+      - name: Restore patched ABI=5 libnice cache
+        id: libnice-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.cache/crossdesk-ci/nice-install
+          key: ubuntu24-libnice-0.1.24-abi5-v1-${{ hashFiles('deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/patches/**') }}
+
+      - name: Build patched ABI=5 static libnice 0.1.24
+        if: steps.libnice-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          NICE_PREFIX="$HOME/.cache/crossdesk-ci/nice-install"
+          WORK_DIR="$(mktemp -d /tmp/libnice-build.XXXXXX)"
+          trap 'rm -rf "${WORK_DIR}"' EXIT
+
+          TARBALL="${WORK_DIR}/libnice-0.1.24.tar.gz"
+          EXPECTED_SHA="1da5ac13ed5d4e175e0d2d46ad3748c6635244f8f3eb2b8e31578ef59aa2ddce"
+          curl -fsSL --retry 3 --retry-delay 5 \
+            "https://gitlab.freedesktop.org/libnice/libnice/-/archive/0.1.24/libnice-0.1.24.tar.gz" \
+            -o "${TARBALL}"
+          echo "${EXPECTED_SHA}  ${TARBALL}" | sha256sum -c -
+
+          tar -xzf "${TARBALL}" -C "${WORK_DIR}"
+          SRC_DIR="${WORK_DIR}/libnice-0.1.24"
+          PATCH_DIR="${PWD}/deps/submodules/minirtc/thirdparty/libnice/patches"
+
+          PATCHES=(
+            relay_upgrade_0.1.24.patch
+            turn_close_receive_0.1.24.patch
+            multi_stun_0.1.24.patch
+            udp_punch_0.1.24.patch
+            direct_peer_0.1.24.patch
+            relay_ready_0.1.24.patch
+            relay_diagnostics_0.1.24.patch
+            turn_udp_route_0.1.24.patch
+            relay_protocol_0.1.24.patch
+            turn_channel_bind_0.1.24.patch
+            proxy_turn_0.1.24.patch
+            direct_recheck_0.1.24.patch
+            reconnect_path_0.1.24.patch
+            ice_startup_0.1.24.patch
+            relay_retry_0.1.24.patch
+            desktop_wired_preference_0.1.24.patch
+            p2p_enhanced_0.1.24.patch
+            desktop_vpn_dual_stack_0.1.24.patch
+            tcp_punch_0.1.24.patch
+            nat_resilience_0.1.24.patch
+            top1_nat_mastery_0.1.24.patch
+          )
+
+          pushd "${SRC_DIR}" >/dev/null
+          for p in "${PATCHES[@]}"; do
+            echo "Applying ${p}..."
+            patch -p1 --fuzz=0 < "${PATCH_DIR}/${p}"
+          done
+          mkdir -p "${NICE_PREFIX}"
+          meson setup build \
+            --prefix="${NICE_PREFIX}" \
+            --libdir=lib \
+            -Ddefault_library=static \
+            -Dgstreamer=disabled \
+            -Dexamples=disabled \
+            -Dtests=disabled \
+            -Dgtk_doc=disabled \
+            -Dcrypto-library=openssl \
+            -Dintrospection=disabled \
+            -Dgupnp=disabled \
+            -Dignored-network-interface-prefix="docker,veth,virbr,vnet"
+          ninja -C build install
+          popd >/dev/null
+
+          test -f "${NICE_PREFIX}/lib/libnice.a"
+          test -f "${NICE_PREFIX}/include/nice/punch.h"
+
+      - name: Save patched ABI=5 libnice cache
+        if: steps.libnice-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.cache/crossdesk-ci/nice-install
+          key: ${{ steps.libnice-cache.outputs.cache-primary-key }}
+
+      - name: Restore unit-test ccache
+        id: unit-ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.cache/crossdesk-p2p-ccache
+          key: ubuntu24-p2p-ccache-v1-${{ github.sha }}
+          restore-keys: |
+            ubuntu24-p2p-ccache-v1-
+
+      - name: Compile and run all 10 P2P/NAT C++ unit test suites
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/dummy
+        run: |
+          set -euo pipefail
+          export CCACHE_DIR="$HOME/.cache/crossdesk-p2p-ccache"
+          mkdir -p "${CCACHE_DIR}"
+          ccache -M 500M
+          ccache -z
+
+          NICE_PREFIX="$HOME/.cache/crossdesk-ci/nice-install"
+          MINIRTC_DIR="${PWD}/deps/submodules/minirtc"
+          BUILD_DIR="/tmp/p2p-unit-tests"
+          rm -rf "${BUILD_DIR}"
+          mkdir -p "${BUILD_DIR}/obj" "${BUILD_DIR}/bin"
+
+          PKG_CFLAGS="$(PKG_CONFIG_PATH="${NICE_PREFIX}/lib/pkgconfig" pkg-config --cflags glib-2.0 gio-2.0 gobject-2.0 openssl)"
+          PKG_LIBS="$(PKG_CONFIG_PATH="${NICE_PREFIX}/lib/pkgconfig" pkg-config --libs glib-2.0 gio-2.0 gobject-2.0 openssl)"
+
+          COMMON_CXXFLAGS=(
+            -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable
+            -DSPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_WARN
+            -DSPDLOG_FMT_EXTERNAL
+            -DASIO_STANDALONE
+            -I"${NICE_PREFIX}/include"
+            -I"${MINIRTC_DIR}/src/api"
+            -I"${MINIRTC_DIR}/src/common"
+            -I"${MINIRTC_DIR}/src/log"
+            -I"${MINIRTC_DIR}/src/ice"
+            -I"${MINIRTC_DIR}/src/transport"
+            -I"${MINIRTC_DIR}/src/ws"
+            ${PKG_CFLAGS}
+          )
+
+          CORE_SOURCES=(
+            "${MINIRTC_DIR}/src/ice/ice_agent.cpp"
+            "${MINIRTC_DIR}/src/ice/ice_path_cache.cpp"
+            "${MINIRTC_DIR}/src/ice/ice_route.cpp"
+            "${MINIRTC_DIR}/src/ice/path_intelligence.cpp"
+            "${MINIRTC_DIR}/src/ice/port_mapping.cpp"
+            "${MINIRTC_DIR}/src/ice/punch_budget.cpp"
+            "${MINIRTC_DIR}/src/ice/punch_config.cpp"
+            "${MINIRTC_DIR}/src/ice/punch_coordinator.cpp"
+            "${MINIRTC_DIR}/src/ice/punch_firewall.cpp"
+            "${MINIRTC_DIR}/src/ice/punch_protocol.cpp"
+            "${MINIRTC_DIR}/src/ice/punch_runtime.cpp"
+            "${MINIRTC_DIR}/src/ice/punch_scheduler.cpp"
+            "${MINIRTC_DIR}/src/ice/stun_fallback.cpp"
+            "${MINIRTC_DIR}/src/ice/stun_probe.cpp"
+            "${MINIRTC_DIR}/src/ice/tcp_punch.cpp"
+            "${MINIRTC_DIR}/src/transport/route_quality_monitor.cpp"
+            "${MINIRTC_DIR}/src/log/log.cpp"
+            "${MINIRTC_DIR}/src/common/common.cpp"
+          )
+
+          echo "Compiling MiniRTC ICE/P2P core objects with ccache..."
+          OBJ_FILES=()
+          PIDS=()
+          for src in "${CORE_SOURCES[@]}"; do
+            base="$(basename "${src}" .cpp)"
+            obj="${BUILD_DIR}/obj/${base}.o"
+            OBJ_FILES+=("${obj}")
+            ccache g++ "${COMMON_CXXFLAGS[@]}" -c "${src}" -o "${obj}" &
+            PIDS+=($!)
+            if (( ${#PIDS[@]} >= $(nproc) )); then
+              wait "${PIDS[0]}"
+              PIDS=("${PIDS[@]:1}")
+            fi
+          done
+          for pid in "${PIDS[@]}"; do
+            wait "${pid}"
+          done
+          ar rcs "${BUILD_DIR}/libice_p2p.a" "${OBJ_FILES[@]}"
+
+          TESTS=(
+            libnice_top1_test
+            libnice_resilience_test
+            stun_probe_test
+            tcp_punch_test
+            punch_v2_engine_test
+            udp_punch_fallback_test
+            p2p_e2e_simulation_test
+            p2p_infra_test
+            path_intelligence_test
+            route_quality_monitor_test
+          )
+
+          echo "Compiling 10 P2P test binaries..."
+          PIDS=()
+          for t in "${TESTS[@]}"; do
+            ccache g++ "${COMMON_CXXFLAGS[@]}" \
+              "${MINIRTC_DIR}/tests/${t}.cpp" \
+              "${BUILD_DIR}/libice_p2p.a" \
+              "${NICE_PREFIX}/lib/libnice.a" \
+              ${PKG_LIBS} -lspdlog -lfmt -lpthread \
+              -o "${BUILD_DIR}/bin/${t}" &
+            PIDS+=($!)
+            if (( ${#PIDS[@]} >= $(nproc) )); then
+              wait "${PIDS[0]}"
+              PIDS=("${PIDS[@]:1}")
+            fi
+          done
+          for pid in "${PIDS[@]}"; do
+            wait "${pid}"
+          done
+
+          ccache -s || true
+
+          python3 - "${BUILD_DIR}/bin" "${TESTS[@]}" <<'PY'
+          import os, subprocess, sys, time
+          bin_dir = sys.argv[1]
+          tests = sys.argv[2:]
+          failures = 0
+          total_time = 0.0
+          rows = []
+          for name in tests:
+              exe = f"{bin_dir}/{name}"
+              print(f"\n=== Running {name} ===", flush=True)
+              t0 = time.monotonic()
+              proc = subprocess.run([exe], capture_output=True, text=True)
+              elapsed = time.monotonic() - t0
+              total_time += elapsed
+              if proc.stdout:
+                  print(proc.stdout.rstrip(), flush=True)
+              if proc.stderr:
+                  print(proc.stderr.rstrip(), file=sys.stderr, flush=True)
+              ok = (proc.returncode == 0)
+              if not ok:
+                  failures += 1
+              rows.append((name, "PASS" if ok else f"FAIL ({proc.returncode})", f"{elapsed:.2f}s"))
+              print(f"[{'PASS' if ok else 'FAIL'}] {name} ({elapsed:.2f}s)", flush=True)
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write("## P2P/NAT Unit Tests Summary\n\n| Suite | Status | Duration |\n|---|---|---|\n")
+                  for n, st, dur in rows:
+                      f.write(f"| `{n}` | {st} | {dur} |\n")
+                  f.write(f"\n**Total:** {len(tests) - failures}/{len(tests)} passed in {total_time:.2f}s\n")
+
+          print(f"\nSummary: {len(tests) - failures}/{len(tests)} suites passed in {total_time:.2f}s")
+          sys.exit(1 if failures else 0)
+          PY
+
+      - name: Save unit-test ccache
+        if: always() && steps.unit-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.cache/crossdesk-p2p-ccache
+          key: ${{ steps.unit-ccache.outputs.cache-primary-key }}

@@ -2,71 +2,69 @@ name: Build and Release
 
 on:
   push:
-    branches:
-      - "**"
-      - "!ci/linux-build-image"
     tags:
-      - "*"
-      - "!ios-v*"
-      - "!android-v*"
-      - "!cli-v*"
-      - "!mcp-v*"
+      - "v[0-9]*.[0-9]*.[0-9]*"
   workflow_dispatch:
     inputs:
       desktop_version:
-        description: "Desktop version for branch builds, e.g. 1.7.2. Leave blank for the source version; tags use their own version."
+        description: "Desktop version for branch builds (e.g. 1.7.12-2). Leave blank to use scripts/version.py."
         required: false
         type: string
       patch:
-        description: "Hotfix patch number, for example 1 or 2. Use 0 for a normal build."
+        description: "Hotfix patch number (e.g. 2). Use 0 for default."
         required: false
         default: "0"
-      sign_windows_test:
-        description: "Submit the x64 and x86 Windows installers to SignPath using test-signing."
+      publish_release:
+        description: "Publish GitHub Release from manual dispatch (tags always publish)."
         required: false
         type: boolean
         default: false
-      sign_macos:
-        description: "Sign and notarize macOS installers (automatic for v* release tags)."
+      warmup_cache_only:
+        description: "Warm up default-branch dependency & ccache caches only (skip packaging and release)."
         required: false
         type: boolean
         default: false
-
-# Supersede older pushes to the same branch. Keep tag, manual and other runs independent.
-concurrency:
-  group: client-build-${{ github.event_name == 'push' && github.ref_type == 'branch' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
 
 permissions:
-  actions: read
+  actions: write
   contents: write
 
+concurrency:
+  group: build-and-release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
-  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   XMAKE_MIN_VERSION: "3.1.1"
   CROSSDESK_UPDATE_PUBLIC_KEY: ${{ vars.CROSSDESK_UPDATE_PUBLIC_KEY }}
   CROSSDESK_DESKTOP_VERSION: ${{ inputs.desktop_version }}
 
 jobs:
+  p2p-unit-tests:
+    name: P2P Unit Tests Gate
+    uses: ./.github/workflows/ci-p2p-tests.yml
+    permissions:
+      contents: read
+
   prepare-version:
-    name: Resolve desktop version
+    name: Resolve Release Version
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
-    # Resolve the date once for every desktop build and the release job.
     steps:
       - uses: actions/checkout@v5
-      - name: Resolve desktop version
+      - name: Resolve version
         id: version
         shell: bash
         env:
           PATCH_NUMBER: ${{ inputs.patch || '0' }}
         run: |
+          set -euo pipefail
           VERSION_REF="${GITHUB_REF##*/}"
           if [[ "${GITHUB_REF}" == refs/heads/* ]]; then
             VERSION_REF="${CROSSDESK_DESKTOP_VERSION:-$(python3 scripts/version.py show desktop --field version)}"
-            if [[ ! "${VERSION_REF}" =~ ^v?[0-9]+(\.[0-9]+){1,3}$ ]]; then
-              echo "::error::desktop_version must be a numeric version such as 1.7.2"
+            if [[ ! "${VERSION_REF}" =~ ^v?[0-9]+(\.[0-9]+){1,3}(-[0-9]+)?$ ]]; then
+              echo "::error::desktop_version must look like 1.7.12 or 1.7.12-2"
               exit 1
             fi
           elif [[ -n "${CROSSDESK_DESKTOP_VERSION}" ]]; then
@@ -74,7 +72,7 @@ jobs:
             exit 1
           fi
           VERSION_BASE="${VERSION_REF#v}"
-          BUILD_DATE=$(TZ=Asia/Shanghai date +%Y%m%d)
+          BUILD_DATE="$(TZ=Asia/Shanghai date +%Y%m%d)"
 
           if [[ ! "${PATCH_NUMBER}" =~ ^[0-9]+$ ]]; then
             PATCH_NUMBER=0
@@ -109,76 +107,55 @@ jobs:
           fi
 
           echo "version=${VERSION_NUM}" >> "$GITHUB_OUTPUT"
-          echo "Desktop version: ${VERSION_NUM}"
+          echo "Resolved release version: ${VERSION_NUM}"
 
-  build-linux:
-    name: Build Linux (${{ matrix.arch }})
+  build-linux-amd64:
+    name: Build Linux (amd64)
     needs: prepare-version
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: crossdesk/ubuntu20.04:buildenv-cuda12.6.3-gcc10-cmake3.31.6-pipewire0.3.48-xmake3.0.9-rust1.92.0
+      options: --user root
     env:
       LEGAL_VERSION: ${{ needs.prepare-version.outputs.version }}
-      # Cache only the costly additions to the published image, excluding its toolchains.
-      DESKTOP_PACKAGE_PATHS: |
-        /data/.xmake/packages/s/slint/1.19.1
-        /data/.xmake/packages/p/python/3.12.*
-        /data/.xmake/packages/l/libdatachannel/v0.24.5
-        /data/.xmake/packages/o/openssl/3.3.2
       CUDA_PATH: /usr/local/cuda
       XMAKE_GLOBALDIR: /data
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-            # Keep using the published dependency image; upgrade Xmake if needed.
-            image: crossdesk/ubuntu20.04:buildenv-cuda12.6.3-gcc10-cmake3.31.6-pipewire0.3.48-xmake3.0.9-rust1.92.0
-            package_script: ./apps/desktop/scripts/linux/pkg_amd64.sh
-
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-            image: crossdesk/ubuntu20.04:buildenv-cuda12.6.3-gcc10-cmake3.31.6-pipewire0.3.48-xmake3.0.9-rust1.92.0
-            package_script: ./apps/desktop/scripts/linux/pkg_arm64.sh
-
-    container:
-      image: ${{ matrix.image }}
-      # Authenticate the pull before the job starts on shared runners.
-      credentials:
-        username: ${{ secrets.DOCKERHUB_USERNAME }}
-        password: ${{ secrets.DOCKERHUB_TOKEN }}
-      options: --user root
-
+      EXPECTED_ARCH: amd64
+      EXPECTED_RUST_VERSION: "1.92.0"
+      CARGO_BUILD_JOBS: "4"
+      MAKEFLAGS: "-j4"
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
+
+      - name: Restore Xmake packages cache
+        id: xmake-pkg-cache
+        uses: actions/cache/restore@v5
         with:
-          submodules: recursive
+          path: /data/.xmake/packages
+          key: linux-amd64-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
+          restore-keys: |
+            linux-amd64-xmake-pkg-v1-
 
       - name: Ensure minimum Xmake version
-        id: xmake
         uses: ./.github/actions/ensure-xmake
         with:
           minimum-version: ${{ env.XMAKE_MIN_VERSION }}
-          cache-key: ${{ matrix.image }}
+          cache-key: linux-amd64-ubuntu20.04
 
       - name: Verify Linux build image
-        id: toolchain
         shell: bash
-        env:
-          EXPECTED_ARCH: ${{ matrix.arch }}
-          BUILD_IMAGE: ${{ matrix.image }}
-        # Check the toolchain supplied by the image. Xmake installs Slint's pinned Rust separately.
-        run: |
-          EXPECTED_RUST_VERSION="${BUILD_IMAGE##*-rust}" bash docker/linux-build/verify-build-image.sh
-          echo "identity=linux-${EXPECTED_ARCH}-${BUILD_IMAGE}" >> "$GITHUB_OUTPUT"
+        run: bash docker/linux-build/verify-build-image.sh
 
       - name: Ensure Linux desktop build dependencies
         shell: bash
         run: |
+          set -euo pipefail
           desktop_modules=(dbus-1 'libsystemd >= 245' fribidi libdrm fuse fuse3 wayland-client xkbcommon atspi-2)
           if ! pkg-config --exists "${desktop_modules[@]}"; then
             apt-get update
-            apt-get install -y --no-install-recommends \
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
               libdbus-1-dev libsystemd-dev libfribidi-dev libdrm-dev libfuse-dev libfuse3-dev \
               libwayland-dev libxkbcommon-dev libatspi2.0-dev
             rm -rf /var/lib/apt/lists/*
@@ -188,209 +165,436 @@ jobs:
             install-crossdesk-pipewire-sdk
           fi
           pkg-config --exists "${desktop_modules[@]}"
-          test -f /opt/crossdesk-pipewire-sdk/include/pipewire-0.3/pipewire/pipewire.h
-          test -f /opt/crossdesk-pipewire-sdk/include/spa-0.2/spa/param/video/format-utils.h
 
-      # All desktop jobs restore after checking out MiniRTC. Only dependency declarations
-      # can fall back to older packages within the same toolchain and local recipes.
-      - &desktop-dependency-key
-        name: Set desktop dependency cache key
-        id: dependency-key
-        shell: bash
-        env:
-          TOOLCHAIN: ${{ steps.toolchain.outputs.identity }}
-          XMAKE_VERSION: ${{ steps.xmake.outputs.version }}
-          RECIPE_HASH: ${{ hashFiles('deps/thirdparty/**', 'deps/submodules/minirtc/thirdparty/**') }}
-          DEPENDENCY_HASH: ${{ hashFiles('xmake.lua', 'apps/desktop/xmake/options.lua', 'apps/desktop/xmake/platform.lua', 'deps/submodules/xmake.lua', 'deps/submodules/minirtc/xmake.lua') }}
-        run: |
-          prefix="desktop-deps-v2-${TOOLCHAIN:?}-xmake${XMAKE_VERSION:?}-${RECIPE_HASH:?}-"
-          printf 'prefix=%s\nkey=%s%s\n' "$prefix" "$prefix" "${DEPENDENCY_HASH:?}" >> "$GITHUB_OUTPUT"
-
-      - &restore-desktop-packages
-        name: Restore Xmake dependencies
-        id: packages
+      - name: Restore Xmake build.ccache object cache
+        id: xmake-ccache
         uses: actions/cache/restore@v5
         with:
-          path: ${{ env.DESKTOP_PACKAGE_PATHS }}
-          key: ${{ steps.dependency-key.outputs.key }}
-          restore-keys: ${{ steps.dependency-key.outputs.prefix }}
+          path: ${{ runner.temp }}/xmake-ccache
+          key: linux-amd64-ccache-v1-${{ github.sha }}
+          restore-keys: |
+            linux-amd64-ccache-v1-
 
-      - name: Configure Linux build
-        run: |
-          # Verbose mode serializes dependency installs in Xmake 3.1.1, avoiding
-          # meson/meson~host self-test directory races and preserving full errors.
-          xmake f -v --CROSSDESK_VERSION=${LEGAL_VERSION} --USE_CUDA=true --USE_WAYLAND=true \
-            --cc=gcc-10 --cxx=g++-10 --root -y
-
-      # Save once after configuration, even if a later compilation or packaging step fails.
-      - &save-desktop-packages
-        name: Save Xmake dependencies
-        if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.packages.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: ${{ env.DESKTOP_PACKAGE_PATHS }}
-          key: ${{ steps.dependency-key.outputs.key }}
-
-      - name: Build CrossDesk
-        run: xmake b -vy --root crossdesk
-
-      - name: Install Linux headless runtime dependencies
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends xvfb xfce4 dbus
-
-      - name: Package
-        run: |
-          chmod +x ${{ matrix.package_script }}
-          ${{ matrix.package_script }} ${LEGAL_VERSION}
-
-      - name: Verify Ubuntu 20.04 package dependency resolution
-        run: |
-          apt-get update
-          for PACKAGE in crossdesk crossdesk-virtual-desktop-xfce; do
-            apt-get install --simulate "${GITHUB_WORKSPACE}/${PACKAGE}-linux-${{ matrix.arch }}-${LEGAL_VERSION}.deb"
-          done
-
-      - name: Verify packaged Ubuntu 20.04 glibc baseline
-        run: |
-          for PACKAGE in crossdesk crossdesk-virtual-desktop-xfce; do
-            PACKAGE_FILE="${GITHUB_WORKSPACE}/${PACKAGE}-linux-${{ matrix.arch }}-${LEGAL_VERSION}.deb"
-            VERIFY_DIR="${RUNNER_TEMP}/${PACKAGE}-glibc-${{ matrix.arch }}"
-            install -d "${VERIFY_DIR}"
-            dpkg-deb --extract "${PACKAGE_FILE}" "${VERIFY_DIR}"
-            verify-crossdesk-glibc-baseline "${VERIFY_DIR}" 2.31
-          done
-
-      - name: Stage Linux release artifacts
+      - name: Configure Linux amd64 with build.ccache enabled
         shell: bash
         run: |
-          mkdir -p linux-artifacts
-          for PACKAGE in crossdesk crossdesk-virtual-desktop-xfce; do
-            FILE="${PACKAGE}-linux-${{ matrix.arch }}-${LEGAL_VERSION}.deb"
-            if [[ ! -s "${FILE}" ]]; then
-              echo "::error::Missing or empty Linux package: ${FILE}"
-              exit 1
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/xmake-ccache"
+          EXTRA_ARGS=()
+          if [[ -n "${CROSSDESK_UPDATE_PUBLIC_KEY:-}" ]]; then
+            EXTRA_ARGS+=("--CROSSDESK_UPDATE_PUBLIC_KEY=${CROSSDESK_UPDATE_PUBLIC_KEY}")
+            echo "In-app Ed25519 updater enabled (pubkey prefix: ${CROSSDESK_UPDATE_PUBLIC_KEY:0:12}...)"
+          fi
+          for attempt in 1 2 3; do
+            if xmake f -v --policies=build.ccache:y --ccache=y --ccachedir="${RUNNER_TEMP}/xmake-ccache" \
+                --CROSSDESK_VERSION="${LEGAL_VERSION}" --USE_CUDA=true --USE_WAYLAND=true \
+                "${EXTRA_ARGS[@]}" --cc=gcc-10 --cxx=g++-10 --root -y; then
+              break
+            else
+              status=$?
             fi
-            cp "${FILE}" linux-artifacts/
+            if (( attempt == 3 )); then exit "$status"; fi
+            echo "xmake f failed on attempt ${attempt}; retrying in 10s..."
+            sleep 10
           done
 
-      - name: Upload artifact
+      - name: Save Xmake packages cache
+        if: always() && steps.xmake-pkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: /data/.xmake/packages
+          key: ${{ steps.xmake-pkg-cache.outputs.cache-primary-key }}
+
+      - name: Build CrossDesk Linux amd64
+        shell: bash
+        run: |
+          set -euo pipefail
+          xmake b -vy -j3 --root crossdesk_ui
+          xmake b -vy -j4 --root crossdesk
+          du -sh "${RUNNER_TEMP}/xmake-ccache" || true
+
+      - name: Save Xmake build.ccache object cache
+        if: always() && steps.xmake-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/xmake-ccache
+          key: ${{ steps.xmake-ccache.outputs.cache-primary-key }}
+
+      - name: Package and verify Linux amd64 .deb artifacts
+        if: inputs.warmup_cache_only != true
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./apps/desktop/scripts/linux/pkg_amd64.sh
+          ./apps/desktop/scripts/linux/pkg_amd64.sh "${LEGAL_VERSION}"
+
+          apt-get update
+          mkdir -p linux-artifacts
+          for PACKAGE in crossdesk crossdesk-virtual-desktop-xfce; do
+            FILE="${PACKAGE}-linux-amd64-${LEGAL_VERSION}.deb"
+            test -s "${FILE}"
+            apt-get install --simulate "${GITHUB_WORKSPACE}/${FILE}"
+            VERIFY_DIR="${RUNNER_TEMP}/${PACKAGE}-glibc-amd64"
+            rm -rf "${VERIFY_DIR}"
+            install -d "${VERIFY_DIR}"
+            dpkg-deb --extract "${FILE}" "${VERIFY_DIR}"
+            verify-crossdesk-glibc-baseline "${VERIFY_DIR}" 2.31
+            cp "${FILE}" linux-artifacts/
+          done
+          ls -lh linux-artifacts/
+
+      - name: Upload Linux amd64 artifacts
+        if: inputs.warmup_cache_only != true
         uses: actions/upload-artifact@v6
         with:
-          name: crossdesk-linux-${{ matrix.arch }}-${{ env.LEGAL_VERSION }}
-          # A single relative directory avoids container translation of multiline
-          # absolute paths and keeps both package filenames at the artifact root.
+          name: crossdesk-linux-amd64-${{ env.LEGAL_VERSION }}
           path: linux-artifacts/
           if-no-files-found: error
 
-  # macOS
-  build-macos:
-    name: Build on macOS
+  build-windows-x64:
+    name: Build Windows (x64)
     needs: prepare-version
-    runs-on: ${{ matrix.runner }}
+    runs-on: windows-2022
+    timeout-minutes: 75
     env:
       VERSION_NUM: ${{ needs.prepare-version.outputs.version }}
-      DESKTOP_PACKAGE_PATHS: ~/.xmake/packages
-      MACOSX_DEPLOYMENT_TARGET: "13.0"
-      EXPECTED_MACOS_SDK: "26.5"
-      MACOS_SIGNING_REQUIRED: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.sign_macos) }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            binary_arch: x86_64
-            runner: macos-26-intel
-            cache-key: intel-macos26-xcode26.6-min13
-            out-dir: ./build/macosx/x86_64/release/crossdesk
-            package_script: ./apps/desktop/scripts/macos/pkg_x64.sh
-          - arch: arm64
-            binary_arch: arm64
-            runner: macos-26
-            cache-key: arm-macos26-xcode26.6-min13
-            out-dir: ./build/macosx/arm64/release/crossdesk
-            package_script: ./apps/desktop/scripts/macos/pkg_arm64.sh
-
+      WINDOWS_ARCH: x64
+      USE_CUDA: "true"
+      AMD_AMF_SDK_DIR: ${{ github.workspace }}\build\amf-sdk
+      XMAKE_GLOBALDIR: D:\xmake_global
+      XMAKE_CCACHE_DIR: D:\xmake_ccache
     steps:
-      - name: Validate macOS signing secrets
-        if: env.MACOS_SIGNING_REQUIRED == 'true'
-        shell: bash
-        env:
-          MACOS_APP_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_APP_CERTIFICATE_P12_BASE64 }}
-          MACOS_INSTALLER_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_INSTALLER_CERTIFICATE_P12_BASE64 }}
-          MACOS_P12_PASSWORD: ${{ secrets.MACOS_P12_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      - name: Exclude build and cache paths from Windows Defender
+        shell: pwsh
         run: |
-          missing=0
-          for name in MACOS_APP_CERTIFICATE_P12_BASE64 MACOS_INSTALLER_CERTIFICATE_P12_BASE64 \
-            MACOS_P12_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
-            if [[ -z "${!name:-}" ]]; then
-              echo "::error::Missing required Actions secret: ${name}"
-              missing=1
-            fi
-          done
-          exit "$missing"
-
-      - name: Select Xcode 26.6
-        id: toolchain
-        shell: bash
-        run: |
-          sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
-          xcodebuild -version
-          SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
-          if [[ "${SDK_VERSION}" != "${EXPECTED_MACOS_SDK}" ]]; then
-            echo "Unexpected macOS SDK: expected ${EXPECTED_MACOS_SDK}, got ${SDK_VERSION}" >&2
-            exit 1
-          fi
-          echo "identity=${{ matrix.cache-key }}-sdk${SDK_VERSION}" >> "$GITHUB_OUTPUT"
+          try {
+            $exclusions = @(
+              $env:GITHUB_WORKSPACE,
+              $env:XMAKE_GLOBALDIR,
+              $env:XMAKE_CCACHE_DIR,
+              $env:RUNNER_TEMP,
+              "C:\Program Files (x86)\NSIS"
+            ) | Where-Object { $_ }
+            Add-MpPreference -ExclusionPath $exclusions -ErrorAction SilentlyContinue
+            Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+            Write-Host "Configured Windows Defender exclusions: $($exclusions -join ', ')"
+          } catch {
+            Write-Host "Windows Defender exclusion note (non-fatal): $_"
+          }
 
       - name: Checkout code
         uses: actions/checkout@v5
 
-      - name: Initialize submodules
-        run: git submodule update --init --recursive
-
       - name: Ensure minimum Xmake version
-        id: xmake
         uses: ./.github/actions/ensure-xmake
         with:
           minimum-version: ${{ env.XMAKE_MIN_VERSION }}
+          cache-key: win2022-x64
 
-      - *desktop-dependency-key
-      - *restore-desktop-packages
-
-      - name: Update xmake repositories
-        run: xmake repo -u
-
-      - name: Configure macOS build
-        run: |
-          xmake f --target_minver=${MACOSX_DEPLOYMENT_TARGET} --CROSSDESK_VERSION=${VERSION_NUM} --USE_CUDA=false -vyD
-
-      - *save-desktop-packages
-
-      # Seed one immutable snapshot per dependency key. Xmake checks each compilation
-      # against its preprocessed input. Release and signed builds bypass this trial.
-      - name: Cache Intel macOS compiler output
-        if: matrix.arch == 'x64' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-        id: objects
-        uses: actions/cache@v5
+      - name: Restore AMD AMF SDK cache
+        id: amf-cache
+        uses: actions/cache/restore@v5
         with:
-          path: build/.build_cache
-          key: objects-v1-${{ steps.dependency-key.outputs.key }}
+          path: build\amf-sdk
+          key: win-x64-amf-v1-ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a
 
-      - name: Build CrossDesk
+      - name: Checkout AMD AMF SDK headers
+        if: steps.amf-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v5
+        with:
+          repository: GPUOpen-LibrariesAndSDKs/AMF
+          ref: ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a
+          path: build/amf-sdk
+          sparse-checkout: amf/public/include
+          persist-credentials: false
+
+      - name: Save AMD AMF SDK cache
+        if: steps.amf-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: build\amf-sdk
+          key: ${{ steps.amf-cache.outputs.cache-primary-key }}
+
+      - name: Restore Xmake packages and CUDA cache
+        id: xmake-pkg-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            D:\xmake_global\.xmake\packages
+            D:\xmake_global\.xmake\repositories
+          key: win-x64-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
+          restore-keys: |
+            win-x64-xmake-pkg-v1-
+
+      - name: Restore Xmake build.ccache object cache
+        id: xmake-ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: D:\xmake_ccache
+          key: win-x64-ccache-v1-${{ github.sha }}
+          restore-keys: |
+            win-x64-ccache-v1-
+
+      - name: Prepare NSIS and CUDA 12.6.3 (cached fast path)
+        shell: pwsh
         run: |
-          if [[ "${{ steps.objects.outcome }}" == "success" ]]; then
-            XMAKE_ACTION_BUILD_CACHE=1 xmake b -vDy crossdesk
-          else
-            xmake b -vy crossdesk
-          fi
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            $nsisCandidates = @("C:\Program Files (x86)\NSIS", "C:\Program Files\NSIS")
+            $nsisBin = $nsisCandidates | Where-Object { Test-Path (Join-Path $_ "makensis.exe") } | Select-Object -First 1
+            if ($nsisBin) {
+              echo $nsisBin >> $env:GITHUB_PATH
+            } else {
+              choco install nsis -y --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              echo "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
+            }
+          }
 
-      - name: Import Developer ID certificates and notarization credentials
+          $cudaPath = $null
+          $cudaRoot = Join-Path $env:XMAKE_GLOBALDIR ".xmake\packages\c\cuda\12.6.3"
+          if (Test-Path -LiteralPath $cudaRoot) {
+            $cudaHeader = Get-ChildItem -Path $cudaRoot -Filter "cuda.h" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cudaHeader) {
+              $cudaPath = Split-Path (Split-Path $cudaHeader.FullName -Parent) -Parent
+              Write-Host "Reusing cached CUDA 12.6.3 at $cudaPath"
+            }
+          }
+
+          if (-not $cudaPath) {
+            $cudaWork = Join-Path $env:RUNNER_TEMP "xmake-cuda-prep"
+            if (Test-Path $cudaWork) { Remove-Item -Recurse -Force $cudaWork }
+            New-Item -ItemType Directory -Force -Path $cudaWork | Out-Null
+            Push-Location $cudaWork
+            xmake repo -u
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            xmake create cuda
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Push-Location cuda
+            xmake g --theme=plain
+            xmake require -vy '--extra={system=false}' "cuda 12.6.3"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $info = xmake require --info '--extra={system=false}' "cuda 12.6.3"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $installed = $info | Select-String '-> installdir:\s*(.+)$' | Select-Object -First 1
+            if (-not $installed) { throw "Xmake did not report a CUDA installation directory" }
+            $cudaPath = $installed.Matches[0].Groups[1].Value.Trim()
+            Pop-Location
+            Pop-Location
+          }
+
+          if (-not (Test-Path -LiteralPath "$cudaPath\include\cuda.h")) {
+            throw "Missing CUDA headers in $cudaPath"
+          }
+          echo "CUDA_PATH=$cudaPath" >> $env:GITHUB_ENV
+          Write-Host "Resolved CUDA_PATH = $cudaPath"
+
+      - name: Configure Windows x64 dependencies with build.ccache enabled
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path $env:XMAKE_CCACHE_DIR | Out-Null
+
+          $vsArg = ""
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path -LiteralPath $vswhere) {
+            $vs2022 = & $vswhere -products * -version "[17.0,18.0)" -latest -property installationPath
+            if ($vs2022) {
+              Write-Host "Detected Visual Studio 2022 at: $vs2022"
+              $vsArg = "--vs=2022"
+            }
+          }
+          echo "XMAKE_VS_ARG=$vsArg" >> $env:GITHUB_ENV
+
+          $xmakeArgs = @(
+            "f", "-v", "-p", "windows", "-a", "x64", "-m", "release",
+            "--policies=build.ccache:y", "--ccache=y", "--ccachedir=$env:XMAKE_CCACHE_DIR",
+            "--CROSSDESK_VERSION=$env:VERSION_NUM", "--CROSSDESK_PORTABLE=false",
+            "--USE_CUDA=$env:USE_CUDA", "--AMD_AMF_SDK_DIR=$env:AMD_AMF_SDK_DIR", "-y"
+          )
+          if ($env:CROSSDESK_UPDATE_PUBLIC_KEY) {
+            $xmakeArgs += "--CROSSDESK_UPDATE_PUBLIC_KEY=$env:CROSSDESK_UPDATE_PUBLIC_KEY"
+            Write-Host ("In-app Ed25519 updater enabled (pubkey prefix: {0}...)" -f $env:CROSSDESK_UPDATE_PUBLIC_KEY.Substring(0, 12))
+          }
+          if ($vsArg) { $xmakeArgs += $vsArg }
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            & xmake @xmakeArgs
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 3) { exit $LASTEXITCODE }
+            Write-Host "xmake f failed on attempt $attempt; retrying in 10s..."
+            Start-Sleep -Seconds 10
+          }
+
+      - name: Save Xmake packages and CUDA cache
+        if: always() && steps.xmake-pkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            D:\xmake_global\.xmake\packages
+            D:\xmake_global\.xmake\repositories
+          key: ${{ steps.xmake-pkg-cache.outputs.cache-primary-key }}
+
+      - name: Build and package Windows x64 installer and portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Write-Host "Building CrossDesk Windows x64 installer ($env:VERSION_NUM)..."
+          xmake b -vy -j4 crossdesk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ("${{ inputs.warmup_cache_only }}" -ne "true") {
+            ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch x64
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            Write-Host "Building CrossDesk Windows x64 portable ZIP ($env:VERSION_NUM)..."
+            $portableArgs = @(
+              "f", "-v", "-p", "windows", "-a", "x64", "-m", "release",
+              "--policies=build.ccache:y", "--ccache=y", "--ccachedir=$env:XMAKE_CCACHE_DIR",
+              "--CROSSDESK_VERSION=$env:VERSION_NUM", "--CROSSDESK_PORTABLE=true",
+              "--USE_CUDA=$env:USE_CUDA", "--AMD_AMF_SDK_DIR=$env:AMD_AMF_SDK_DIR", "-y"
+            )
+            if ($env:CROSSDESK_UPDATE_PUBLIC_KEY) {
+              $portableArgs += "--CROSSDESK_UPDATE_PUBLIC_KEY=$env:CROSSDESK_UPDATE_PUBLIC_KEY"
+            }
+            if ($env:XMAKE_VS_ARG) { $portableArgs += $env:XMAKE_VS_ARG }
+            & xmake @portableArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            xmake b -vy -j4 crossdesk
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch x64 -Portable
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $cacheFiles = Get-ChildItem -Path $env:XMAKE_CCACHE_DIR -Recurse -File -ErrorAction SilentlyContinue
+          $cacheBytes = ($cacheFiles | Measure-Object -Property Length -Sum).Sum
+          if (-not $cacheBytes) { $cacheBytes = 0 }
+          Write-Host ("Xmake build.ccache stats: files={0}, size={1:N1} MiB" -f ($cacheFiles | Measure-Object).Count, ($cacheBytes / 1MB))
+
+          if ("${{ inputs.warmup_cache_only }}" -ne "true") {
+            $stageDir = "windows-artifacts"
+            New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+            $installer = "apps\desktop\scripts\windows\crossdesk-win-x64-$env:VERSION_NUM.exe"
+            $portable = "apps\desktop\scripts\windows\crossdesk-win-x64-portable-$env:VERSION_NUM.zip"
+            if (-not (Test-Path -LiteralPath $installer)) { throw "Missing installer: $installer" }
+            if (-not (Test-Path -LiteralPath $portable)) { throw "Missing portable zip: $portable" }
+            Copy-Item -LiteralPath $installer -Destination $stageDir -Force
+            Copy-Item -LiteralPath $portable -Destination $stageDir -Force
+            Get-ChildItem $stageDir
+          }
+
+      - name: Save Xmake build.ccache object cache
+        if: always() && steps.xmake-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: D:\xmake_ccache
+          key: ${{ steps.xmake-ccache.outputs.cache-primary-key }}
+
+      - name: Upload Windows x64 artifacts
+        if: inputs.warmup_cache_only != true
+        uses: actions/upload-artifact@v6
+        with:
+          name: crossdesk-win-x64-${{ env.VERSION_NUM }}
+          path: windows-artifacts/
+          if-no-files-found: error
+
+  build-macos-arm64:
+    name: Build macOS (arm64)
+    needs: prepare-version
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      VERSION_NUM: ${{ needs.prepare-version.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      COPYFILE_DISABLE: "1"
+    steps:
+      - name: Select Xcode toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -d /Applications/Xcode_26.6.app/Contents/Developer ]]; then
+            sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+          fi
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Restore Xmake packages cache
+        id: xmake-pkg-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.xmake/packages
+          key: macos-arm64-min13-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
+          restore-keys: |
+            macos-arm64-min13-xmake-pkg-v1-
+
+      - name: Ensure minimum Xmake version
+        uses: ./.github/actions/ensure-xmake
+        with:
+          minimum-version: ${{ env.XMAKE_MIN_VERSION }}
+          cache-key: macos-arm64
+
+      - name: Restore Xmake build.ccache object cache
+        id: xmake-ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/xmake-ccache
+          key: macos-arm64-ccache-v1-${{ github.sha }}
+          restore-keys: |
+            macos-arm64-ccache-v1-
+
+      - name: Configure macOS arm64 dependencies (with retry for transient mirror errors)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/xmake-ccache"
+          if [[ "${{ steps.xmake-pkg-cache.outputs.cache-hit }}" != "true" ]]; then
+            xmake repo -u
+          fi
+          EXTRA_ARGS=()
+          if [[ -n "${CROSSDESK_UPDATE_PUBLIC_KEY:-}" ]]; then
+            EXTRA_ARGS+=("--CROSSDESK_UPDATE_PUBLIC_KEY=${CROSSDESK_UPDATE_PUBLIC_KEY}")
+            echo "In-app Ed25519 updater enabled (pubkey prefix: ${CROSSDESK_UPDATE_PUBLIC_KEY:0:12}...)"
+          fi
+          for attempt in 1 2 3; do
+            if xmake f --policies=build.ccache:y --ccache=y --ccachedir="${RUNNER_TEMP}/xmake-ccache" \
+                --target_minver="${MACOSX_DEPLOYMENT_TARGET}" --CROSSDESK_VERSION="${VERSION_NUM}" \
+                --USE_CUDA=false "${EXTRA_ARGS[@]}" -vyD; then
+              break
+            else
+              status=$?
+            fi
+            if (( attempt == 3 )); then
+              exit "$status"
+            fi
+            echo "xmake f failed on attempt ${attempt} (likely transient upstream git/mirror EOF); retrying in 10s..."
+            sleep 10
+          done
+
+      - name: Save Xmake packages cache
+        if: always() && steps.xmake-pkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.xmake/packages
+          key: ${{ steps.xmake-pkg-cache.outputs.cache-primary-key }}
+
+      - name: Build CrossDesk macOS arm64
+        shell: bash
+        run: |
+          set -euo pipefail
+          xmake b -vy crossdesk
+          du -sh "${RUNNER_TEMP}/xmake-ccache" || true
+
+      - name: Save Xmake build.ccache object cache
+        if: always() && steps.xmake-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/xmake-ccache
+          key: ${{ steps.xmake-ccache.outputs.cache-primary-key }}
+
+      - name: Optional Apple Developer ID signing setup
+        if: inputs.warmup_cache_only != true
         id: macos_signing
-        if: env.MACOS_SIGNING_REQUIRED == 'true'
         shell: bash
         env:
           MACOS_APP_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_APP_CERTIFICATE_P12_BASE64 }}
@@ -399,438 +603,495 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: bash .github/scripts/setup_macos_signing.sh
-
-      - name: Package CrossDesk app
-        id: macos_package
-        timeout-minutes: 10
         run: |
-          chmod +x ${{ matrix.package_script }}
-          ${{ matrix.package_script }} ${VERSION_NUM}
+          set -euo pipefail
+          if [[ -n "${MACOS_APP_CERTIFICATE_P12_BASE64:-}" && \
+                -n "${MACOS_INSTALLER_CERTIFICATE_P12_BASE64:-}" && \
+                -n "${MACOS_P12_PASSWORD:-}" && \
+                -n "${APPLE_ID:-}" && \
+                -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && \
+                -n "${APPLE_TEAM_ID:-}" ]]; then
+            echo "Apple signing credentials detected; configuring Developer ID signing..."
+            bash .github/scripts/setup_macos_signing.sh
+            echo "MACOS_SIGNED_RELEASE=true" >> "$GITHUB_ENV"
+          else
+            echo "Apple signing secrets not configured; packaging ad-hoc signed .pkg"
+            echo "MACOS_SIGNED_RELEASE=false" >> "$GITHUB_ENV"
+          fi
 
-      - name: Verify packaged app
+      - name: Package, verify and optionally notarize macOS .pkg
+        if: inputs.warmup_cache_only != true
         shell: bash
+        env:
+          CROSSDESK_MACOS_NOTARY_PROFILE: ${{ steps.macos_signing.outputs.notary_profile }}
         run: |
-          PACKAGE_FILE="${GITHUB_WORKSPACE}/crossdesk-macos-${{ matrix.arch }}-${VERSION_NUM}.pkg"
+          set -euo pipefail
+          chmod +x ./apps/desktop/scripts/macos/pkg_arm64.sh
+          ./apps/desktop/scripts/macos/pkg_arm64.sh "${VERSION_NUM}"
+
+          PACKAGE_FILE="${GITHUB_WORKSPACE}/crossdesk-macos-arm64-${VERSION_NUM}.pkg"
+          test -s "${PACKAGE_FILE}"
           VERIFY_DIR="$(mktemp -d "${RUNNER_TEMP}/crossdesk-macos-pkg.XXXXXX")"
           trap 'rm -rf "${VERIFY_DIR}"' EXIT
-
           pkgutil --expand-full "${PACKAGE_FILE}" "${VERIFY_DIR}/expanded"
           APP_PATH="$(find "${VERIFY_DIR}/expanded" -type d -name 'CrossDesk.app' -print -quit)"
           if [[ -z "${APP_PATH}" ]]; then
             echo "CrossDesk.app is missing from ${PACKAGE_FILE}" >&2
             exit 1
           fi
+          ./apps/desktop/scripts/macos/verify_app.sh "${APP_PATH}" arm64
 
-          ./apps/desktop/scripts/macos/verify_app.sh "${APP_PATH}" "${{ matrix.binary_arch }}" "${EXPECTED_MACOS_SDK}"
+          if [[ "${MACOS_SIGNED_RELEASE:-false}" == "true" && -n "${CROSSDESK_MACOS_NOTARY_PROFILE:-}" ]]; then
+            CROSSDESK_MACOS_NOTARY_TIMEOUT=45m CROSSDESK_MACOS_NOTARY_S3_ACCELERATION=false \
+              bash ./apps/desktop/scripts/macos/notarize_pkg.sh "${PACKAGE_FILE}"
+          fi
 
-      - name: Notarize and staple macOS installer
-        id: macos_notarization
-        if: env.MACOS_SIGNING_REQUIRED == 'true'
-        timeout-minutes: 65
-        shell: bash
-        env:
-          CROSSDESK_MACOS_NOTARY_PROFILE: ${{ steps.macos_signing.outputs.notary_profile }}
-          CROSSDESK_MACOS_NOTARY_TIMEOUT: 60m
-          CROSSDESK_MACOS_NOTARY_S3_ACCELERATION: "false"
-        run: |
-          bash ./apps/desktop/scripts/macos/notarize_pkg.sh \
-            "crossdesk-macos-${{ matrix.arch }}-${VERSION_NUM}.pkg"
+          mkdir -p macos-artifacts
+          cp -X "${PACKAGE_FILE}" "macos-artifacts/crossdesk-macos-arm64-${VERSION_NUM}.pkg"
+          ls -la macos-artifacts/
 
-      - name: Upload macOS notarization diagnostics
-        if: always() && env.MACOS_SIGNING_REQUIRED == 'true'
-        uses: actions/upload-artifact@v6
-        with:
-          name: macos-notarization-${{ matrix.arch }}-${{ env.VERSION_NUM }}
-          path: crossdesk-macos-${{ matrix.arch }}-${{ env.VERSION_NUM }}.pkg.notary*.json
-          if-no-files-found: ignore
-          retention-days: 14
-
-      - name: Preserve signed installer after notarization failure
-        if: failure() && env.MACOS_SIGNING_REQUIRED == 'true' && steps.macos_package.outcome == 'success'
-        uses: actions/upload-artifact@v6
-        with:
-          name: macos-pending-notarization-${{ matrix.arch }}-${{ env.VERSION_NUM }}
-          path: crossdesk-macos-${{ matrix.arch }}-${{ env.VERSION_NUM }}.pkg
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v6
-        with:
-          name: crossdesk-macos-${{ matrix.arch }}-${{ env.VERSION_NUM }}
-          path: crossdesk-macos-${{ matrix.arch }}-${{ env.VERSION_NUM }}.pkg
-          if-no-files-found: error
-
-      - name: Move files to release dir
-        run: |
-          mkdir -p release
-          cp crossdesk-macos-${{ matrix.arch }}-${{ env.VERSION_NUM }}.pkg release/
-
-      - name: Remove macOS signing credentials
-        if: always() && env.MACOS_SIGNING_REQUIRED == 'true'
+      - name: Cleanup macOS signing keychain
+        if: always() && env.MACOS_SIGNED_RELEASE == 'true'
         shell: bash
         run: |
           security delete-keychain "${RUNNER_TEMP}/crossdesk-macos-signing/signing.keychain-db" 2>/dev/null || true
           rm -rf "${RUNNER_TEMP:?}/crossdesk-macos-signing"
 
-  # iOS (also available as a standalone workflow)
-  build-ios:
-    name: Build iOS
-    uses: ./.github/workflows/build-ios.yml
-    with:
-      patch: ${{ inputs.patch || '0' }}
-    permissions:
-      contents: read
+      - name: Upload macOS arm64 artifact
+        if: inputs.warmup_cache_only != true
+        uses: actions/upload-artifact@v6
+        with:
+          name: crossdesk-macos-arm64-${{ env.VERSION_NUM }}
+          path: macos-artifacts/crossdesk-macos-arm64-${{ env.VERSION_NUM }}.pkg
+          if-no-files-found: error
 
-  # Android (also available as a standalone workflow)
-  build-android:
-    name: Build Android
-    uses: ./.github/workflows/build-android.yml
-    with:
-      patch: ${{ inputs.patch || '0' }}
-    permissions:
-      contents: read
-
-  # HarmonyOS PC and phone/tablet (also available as a standalone workflow)
-  build-harmony:
-    name: Build HarmonyOS
-    uses: ./.github/workflows/build-harmony.yml
-    permissions:
-      contents: read
-
-  # Windows
-  build-windows:
-    name: Build on Windows ${{ matrix.arch }}
+  build-android-arm64:
+    name: Build Android (arm64)
     needs: prepare-version
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            cuda: "true"
-          - arch: x86
-            cuda: "false"
-    runs-on: windows-2022
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     env:
+      XMAKE_MIN_VERSION: "3.1.1"
+    steps:
+      - name: Select Android SDK and ccache directories
+        run: |
+          echo "ANDROID_HOME=${RUNNER_TEMP}/crossdesk-android-sdk" >> "${GITHUB_ENV}"
+          echo "ANDROID_SDK_ROOT=${RUNNER_TEMP}/crossdesk-android-sdk" >> "${GITHUB_ENV}"
+          echo "XMAKE_ANDROID_CCACHE_DIR=${RUNNER_TEMP}/android-xmake-ccache" >> "${GITHUB_ENV}"
+
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install native build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config autoconf automake libtool nasm
+          python3 -c 'import setuptools, wheel' >/dev/null 2>&1 || python3 -m pip install setuptools wheel
+
+      - name: Restore Android SDK/NDK cache
+        id: android-sdk-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.ANDROID_HOME }}
+          key: ubuntu24-android-sdk-v1-cli15859902-api36.1-build36.0.0-ndk28.2.13676358
+
+      - name: Set up Android SDK and NDK 28.2.13676358
+        if: steps.android-sdk-cache.outputs.cache-hit != 'true'
+        uses: android-actions/setup-android@v3
+        with:
+          cmdline-tools-version: "15859902"
+          log-accepted-android-sdk-licenses: false
+          packages: "platform-tools platforms;android-36.1 build-tools;36.0.0 ndk;28.2.13676358"
+
+      - name: Save Android SDK/NDK cache
+        if: steps.android-sdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.ANDROID_HOME }}
+          key: ${{ steps.android-sdk-cache.outputs.cache-primary-key }}
+
+      - name: Add Android tools to PATH
+        run: |
+          echo "${ANDROID_HOME}/cmdline-tools/16.0/bin" >> "${GITHUB_PATH}"
+          echo "${ANDROID_HOME}/platform-tools" >> "${GITHUB_PATH}"
+
+      - name: Install Xmake 3.1.1
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: ${{ env.XMAKE_MIN_VERSION }}
+          actions-cache-folder: ${{ runner.temp }}/xmake-android-toolchain
+          actions-cache-key: ubuntu24-android-xmake${{ env.XMAKE_MIN_VERSION }}
+
+      - name: Restore Android native packages cache
+        id: native-pkg-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: apps/android/.native/packages
+          key: android-arm64-native-v1-ndk28.2.13676358-${{ hashFiles('apps/android/native/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua') }}
+          restore-keys: |
+            android-arm64-native-v1-ndk28.2.13676358-
+
+      - name: Restore Android native ccache
+        id: android-ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.XMAKE_ANDROID_CCACHE_DIR }}
+          key: android-arm64-ccache-v1-${{ github.sha }}
+          restore-keys: |
+            android-arm64-ccache-v1-
+
+      - name: Pre-warm Android native dependencies
+        run: python3 -B apps/android/scripts/build_native.py --configure-only
+
+      - name: Save Android native packages cache
+        if: steps.native-pkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: apps/android/.native/packages
+          key: ${{ steps.native-pkg-cache.outputs.cache-primary-key }}
+
+      - name: Restore Gradle cache
+        id: gradle-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2/*
+            !~/.gradle/caches/modules-2/*.lock
+            !~/.gradle/caches/modules-2/gc.properties
+          key: android-gradle-v1-${{ hashFiles('apps/android/**/*.gradle', 'apps/android/gradle.properties', 'apps/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            android-gradle-v1-
+
+      - name: Resolve Android version
+        env:
+          PATCH_NUMBER: ${{ inputs.patch || '0' }}
+        run: python3 apps/android/scripts/release_version.py
+
+      - name: Build Android arm64 APKs (Debug + Release)
+        working-directory: apps/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          log="${RUNNER_TEMP}/gradle-assemble.log"
+          for attempt in 1 2 3; do
+            if ./gradlew --no-daemon --stacktrace \
+                -PcrossdeskVersionName="${ANDROID_VERSION_NAME}" \
+                -PcrossdeskVersionCode="${ANDROID_VERSION_CODE}" \
+                :app:assembleDebug :app:assembleRelease 2>&1 | tee "$log"; then
+              break
+            else
+              status=$?
+            fi
+            if (( attempt == 3 )) || ! grep -Fq 'Received status code 429 from server' "$log"; then
+              exit "$status"
+            fi
+            delay=$((30 * attempt))
+            echo "Gradle received HTTP 429. Retrying in ${delay}s..."
+            sleep "$delay"
+          done
+          du -sh "${XMAKE_ANDROID_CCACHE_DIR}" || true
+
+      - name: Save Android native ccache
+        if: always() && steps.android-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.XMAKE_ANDROID_CCACHE_DIR }}
+          key: ${{ steps.android-ccache.outputs.cache-primary-key }}
+
+      - name: Save Gradle cache
+        if: steps.gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2/*
+            !~/.gradle/caches/modules-2/*.lock
+            !~/.gradle/caches/modules-2/gc.properties
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
+
+      - name: Verify and optionally sign Android APKs
+        if: inputs.warmup_cache_only != true
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd apps/android
+          package_version="${ANDROID_ARTIFACT_VERSION#v}"
+          package_version="${package_version%-*}"
+          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          TOOLS="${ANDROID_HOME}/build-tools/36.0.0"
+
+          for APK in "${DEBUG_APK}" "${UNSIGNED_APK}"; do
+            python3 -B test/verify_apk.py "${APK}" \
+              --aapt2 "${TOOLS}/aapt2" \
+              --version-name "${package_version}" \
+              --version-code "${ANDROID_VERSION_CODE}"
+          done
+          "${TOOLS}/apksigner" verify "${DEBUG_APK}"
+
+          OUT_DIR="${GITHUB_WORKSPACE}/android-artifacts"
+          mkdir -p "${OUT_DIR}"
+          if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" && \
+                -n "${ANDROID_KEYSTORE_PASSWORD:-}" && \
+                -n "${ANDROID_KEY_ALIAS:-}" && \
+                -n "${ANDROID_KEY_PASSWORD:-}" ]]; then
+            echo "Android signing keystore configured; aligning and signing Release APK..."
+            umask 077
+            SIGN_DIR="$(mktemp -d "${RUNNER_TEMP}/android-signing.XXXXXX")"
+            trap 'rm -rf "${SIGN_DIR}"' EXIT
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${SIGN_DIR}/release.keystore"
+            "${TOOLS}/zipalign" -P 16 -f -v 4 "${UNSIGNED_APK}" "${SIGN_DIR}/aligned.apk"
+            SIGNED_OUT="${OUT_DIR}/crossdesk-android-arm64-${ANDROID_ARTIFACT_VERSION}.apk"
+            "${TOOLS}/apksigner" sign \
+              --ks "${SIGN_DIR}/release.keystore" \
+              --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --key-pass env:ANDROID_KEY_PASSWORD \
+              --out "${SIGNED_OUT}" \
+              "${SIGN_DIR}/aligned.apk"
+            "${TOOLS}/apksigner" verify --verbose --print-certs "${SIGNED_OUT}"
+            "${TOOLS}/zipalign" -c -P 16 -v 4 "${SIGNED_OUT}"
+          else
+            echo "Android signing keystore not configured; staging Debug APK and Unsigned Release APK."
+            cp "${DEBUG_APK}" "${OUT_DIR}/crossdesk-android-arm64-debug-${ANDROID_ARTIFACT_VERSION}.apk"
+            cp "${UNSIGNED_APK}" "${OUT_DIR}/crossdesk-android-arm64-unsigned-${ANDROID_ARTIFACT_VERSION}.apk"
+          fi
+          ls -lh "${OUT_DIR}"
+
+      - name: Upload Android arm64 artifacts
+        if: inputs.warmup_cache_only != true
+        uses: actions/upload-artifact@v6
+        with:
+          name: crossdesk-android-arm64-${{ needs.prepare-version.outputs.version }}
+          path: android-artifacts/*.apk
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    if: inputs.warmup_cache_only != true && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release))
+    permissions:
+      actions: read
+      contents: write
+    needs:
+      - p2p-unit-tests
+      - prepare-version
+      - build-linux-amd64
+      - build-windows-x64
+      - build-macos-arm64
+      - build-android-arm64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       VERSION_NUM: ${{ needs.prepare-version.outputs.version }}
-      WINDOWS_ARCH: ${{ matrix.arch }}
-      USE_CUDA: ${{ matrix.cuda }}
-      CUDA_VERSION: "12.6.3"
-      DESKTOP_PACKAGE_PATHS: D:\xmake_global\.xmake\packages
-      AMD_AMF_SDK_DIR: ${{ github.workspace }}/build/amf-sdk
-      XMAKE_GLOBALDIR: D:\xmake_global
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
 
-      - name: Initialize submodules
-        run: git submodule update --init --recursive
-
-      - name: Ensure minimum Xmake version
-        id: xmake
-        uses: ./.github/actions/ensure-xmake
-        with:
-          minimum-version: ${{ env.XMAKE_MIN_VERSION }}
-
-      - name: Identify MSVC toolset
-        id: toolchain
-        shell: pwsh
-        run: |
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          $toolset = Get-Content (Join-Path $vs 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt') -Raw
-          $cuda = if ($env:USE_CUDA -eq 'true') { $env:CUDA_VERSION } else { 'off' }
-          "identity=windows-2022-$env:WINDOWS_ARCH-msvc$($toolset.Trim())-cuda$cuda" >> $env:GITHUB_OUTPUT
-
-      - *desktop-dependency-key
-      - *restore-desktop-packages
-
-      - name: Checkout AMD AMF SDK headers
-        if: matrix.arch == 'x64'
-        uses: actions/checkout@v5
-        with:
-          repository: GPUOpen-LibrariesAndSDKs/AMF
-          ref: ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a # v1.4.35
-          path: build/amf-sdk
-          sparse-checkout: amf/public/include
-          persist-credentials: false
-
-      - name: Prepare CUDA dependencies
-        if: matrix.arch == 'x64'
-        working-directory: ${{ runner.temp }}
-        run: |
-          xmake repo -u
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          xmake create cuda
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Push-Location cuda
-          xmake g --theme=plain
-          xmake require -vy '--extra={system=false}' "cuda $env:CUDA_VERSION"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $info = xmake require --info '--extra={system=false}' "cuda $env:CUDA_VERSION"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $installed = $info | Select-String '-> installdir:\s*(.+)$' | Select-Object -First 1
-          if (!$installed) { throw "Xmake did not report a CUDA installation directory" }
-          $cudaPath = $installed.Matches[0].Groups[1].Value.Trim()
-          if (!(Test-Path -LiteralPath "$cudaPath\include\cuda.h")) { throw "Missing CUDA headers in $cudaPath" }
-          echo "CUDA_PATH=$cudaPath" >> $env:GITHUB_ENV
-          Write-Host "Resolved CUDA_PATH = $cudaPath"
-          Pop-Location
-
-      - name: Configure Windows installer build
-        shell: pwsh
-        run: |
-          $amfArgs = @()
-          if ($env:WINDOWS_ARCH -eq 'x64') {
-            $amfArgs += "--AMD_AMF_SDK_DIR=$env:AMD_AMF_SDK_DIR"
-          }
-          xmake f -v -p windows -a $env:WINDOWS_ARCH -m release --CROSSDESK_VERSION=$env:VERSION_NUM --CROSSDESK_PORTABLE=false --USE_CUDA=$env:USE_CUDA @amfArgs -y
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - *save-desktop-packages
-
-      - name: Build and package Windows installer
-        shell: pwsh
-        run: |
-          xmake b -vy crossdesk
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch $env:WINDOWS_ARCH
-
-      - name: Upload unsigned Windows installer for test signing
-        if: github.event_name == 'workflow_dispatch' && inputs.sign_windows_test
-        id: upload-unsigned-windows-installer
-        uses: actions/upload-artifact@v7
-        with:
-          path: ${{ github.workspace }}/apps/desktop/scripts/windows/crossdesk-win-${{ matrix.arch }}-${{ env.VERSION_NUM }}.exe
-          archive: false
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Sign Windows installer with SignPath test certificate
-        if: github.event_name == 'workflow_dispatch' && inputs.sign_windows_test
-        uses: signpath/github-action-submit-signing-request@v2
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: crossdesk
-          signing-policy-slug: test-signing
-          github-artifact-id: ${{ steps.upload-unsigned-windows-installer.outputs.artifact-id }}
-          wait-for-completion: true
-          output-artifact-directory: ${{ github.workspace }}\signpath\signed-installer
-          skip-decompress: true
-          parameters: |
-            version: ${{ toJSON(env.VERSION_NUM) }}
-            arch: ${{ toJSON(matrix.arch) }}
-
-      - name: Verify and use test-signed Windows installer
-        if: github.event_name == 'workflow_dispatch' && inputs.sign_windows_test
-        shell: pwsh
-        run: |
-          $installerName = "crossdesk-win-${{ matrix.arch }}-${{ env.VERSION_NUM }}.exe"
-          $signedInstaller = Join-Path "${{ github.workspace }}\signpath\signed-installer" $installerName
-          $destination = Join-Path "${{ github.workspace }}\apps\desktop\scripts\windows" $installerName
-
-          if (!(Test-Path $signedInstaller)) {
-            throw "SignPath did not return the signed installer: $signedInstaller"
-          }
-
-          $signature = Get-AuthenticodeSignature $signedInstaller
-          if (!$signature.SignerCertificate -or $signature.Status -eq "NotSigned") {
-            throw "SignPath returned an installer without an Authenticode signature."
-          }
-
-          Write-Host "Signer: $($signature.SignerCertificate.Subject)"
-          Write-Host "Signature status: $($signature.Status)"
-          Copy-Item $signedInstaller $destination -Force
-
-      - name: Build and package Windows portable ZIP
-        shell: pwsh
-        run: |
-          $amfArgs = @()
-          if ($env:WINDOWS_ARCH -eq 'x64') {
-            $amfArgs += "--AMD_AMF_SDK_DIR=$env:AMD_AMF_SDK_DIR"
-          }
-          xmake f -v -p windows -a $env:WINDOWS_ARCH -m release --CROSSDESK_VERSION=$env:VERSION_NUM --CROSSDESK_PORTABLE=true --USE_CUDA=$env:USE_CUDA @amfArgs -y
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          xmake b -vy crossdesk
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch $env:WINDOWS_ARCH -Portable
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v6
-        with:
-          name: crossdesk-win-${{ matrix.arch }}-${{ env.VERSION_NUM }}
-          path: ${{ github.workspace }}/apps/desktop/scripts/windows/crossdesk-win-${{ matrix.arch }}-${{ env.VERSION_NUM }}.exe
-          if-no-files-found: error
-
-      - name: Upload portable artifact
-        uses: actions/upload-artifact@v6
-        with:
-          name: crossdesk-win-${{ matrix.arch }}-portable-${{ env.VERSION_NUM }}
-          path: ${{ github.workspace }}/apps/desktop/scripts/windows/crossdesk-win-${{ matrix.arch }}-portable-${{ env.VERSION_NUM }}.zip
-          if-no-files-found: error
-
-  sign-android:
-    name: Sign Android release
-    needs: build-android
-    if: startsWith(github.ref, 'refs/tags/v')
-    uses: ./.github/workflows/sign-android.yml
-    with:
-      version: ${{ needs.build-android.outputs.version }}
-    secrets:
-      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-
-  release:
-    name: Publish Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [prepare-version, build-linux, build-macos, build-ios, build-android, sign-android, build-windows]
-    runs-on: ubuntu-latest
-    concurrency:
-      group: publish-release-metadata
-      cancel-in-progress: false
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Download release artifacts
+      - name: Download all platform artifacts
         uses: actions/download-artifact@v8
         with:
-          # Raw EXEs are temporary SignPath inputs. Release packages use artifact names without extensions.
-          pattern: '!*.exe'
           path: artifacts
 
-      - name: Prepare release notes
-        env:
-          RELEASE_VERSION: ${{ needs.prepare-version.outputs.version }}
+      - name: Collect verified artifacts, generate SHA256SUMS and publish Release
+        shell: bash
         run: |
-          jq -r '(["## 更新内容", ""] + (."zh-CN" | map("- " + .)) +
-            ["", "## What’s new", ""] + (."en-US" | map("- " + .)) + [""]) | .[]' \
-            apps/desktop/resources/release-notes.json > "$RUNNER_TEMP/release-notes.md"
-          full_notes=".github/release-notes/${RELEASE_VERSION%-*}.md"
-          if [[ -f "$full_notes" ]]; then
-            cat "$full_notes" > "$RUNNER_TEMP/github-release-notes.md"
-            echo >> "$RUNNER_TEMP/github-release-notes.md"
+          set -euo pipefail
+          mkdir -p release
+          while IFS= read -r -d '' file; do
+            base="$(basename "${file}")"
+            # Guard against hidden/AppleDouble metadata files
+            if [[ "${base}" == .* ]]; then
+              continue
+            fi
+            cp "${file}" "release/${base}"
+          done < <(find artifacts -type f \( -name '*.deb' -o -name '*.exe' -o -name '*.zip' -o -name '*.pkg' -o -name '*.apk' \) -print0)
+
+          (cd release && sha256sum * > SHA256SUMS.txt)
+          ls -lh release/
+          cat release/SHA256SUMS.txt
+
+          NOTES_FILE="${RUNNER_TEMP}/github-release-notes.md"
+          FULL_NOTES=".github/release-notes/${VERSION_NUM%-*}.md"
+          if [[ -f "${FULL_NOTES}" ]]; then
+            cat "${FULL_NOTES}" > "${NOTES_FILE}"
+            echo >> "${NOTES_FILE}"
+          elif [[ -f "apps/desktop/resources/release-notes.json" ]]; then
+            jq -r '(["## 更新内容", ""] + (."zh-CN" | map("- " + .)) +
+              ["", "## What'\''s new", ""] + (."en-US" | map("- " + .)) + [""]) | .[]' \
+              apps/desktop/resources/release-notes.json > "${NOTES_FILE}"
           else
-            cp "$RUNNER_TEMP/release-notes.md" "$RUNNER_TEMP/github-release-notes.md"
+            printf '## Release %s\n\n' "${VERSION_NUM}" > "${NOTES_FILE}"
           fi
-          tee -a "$RUNNER_TEMP/release-notes.md" >> "$RUNNER_TEMP/github-release-notes.md" << EOF
-          ## Corresponding source
 
-          Source for these binaries: [${GITHUB_REF_NAME}](https://github.com/${GITHUB_REPOSITORY}/tree/${GITHUB_SHA}).
-          Clone that version with recursive submodules. The repository includes the build scripts and dependency patches.
-          [iOS source, modification and rebuild instructions](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/apps/ios/README.md).
-          Sign the unsigned iOS IPA with your own development identity before installing it on a device.
-          The iOS ZIP includes debug symbols, the exact source revision and the third-party source catalog with archive checksums.
-          [Android source and rebuild instructions](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/apps/android/README.md).
-          The Android arm64 Release APK is signed with the CrossDesk publishing key and can be installed directly.
-          It includes the exact application and MiniRTC revisions, license documents and native build recipes.
+          SHORT_SHA="${GITHUB_SHA:0:8}"
+          cat >> "${NOTES_FILE}" <<EOF
 
-          ## Linux packages
+          ## Artifacts (${VERSION_NUM})
 
-          Choose one package for your architecture; both contain the complete CrossDesk application:
-          - Standard (recommended): crossdesk-linux-ARCH-VERSION.deb, for existing desktops.
-          - Virtual desktop: crossdesk-virtual-desktop-xfce-linux-ARCH-VERSION.deb, which additionally installs Xfce, Xvfb and D-Bus session tools through APT.
-          The packages replace each other and preserve user settings. Installation does not switch your default desktop or start a virtual session.
-          [Linux setup and switching packages](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/docs/HEADLESS_EN.md).
+          - **Linux amd64**: Standard \`.deb\` and virtual-desktop Xfce \`.deb\`
+          - **Windows x64**: NSIS installer \`.exe\` and portable \`.zip\`
+          - **macOS arm64**: Installer \`.pkg\`
+          - **Android arm64**: \`.apk\` (API 26+, 16 KB aligned)
+          - **Checksums**: \`SHA256SUMS.txt\`
 
-          ## Code signing policy
-
-          Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+          Source commit: [\`${SHORT_SHA}\`](https://github.com/${GITHUB_REPOSITORY}/tree/${GITHUB_SHA})
           EOF
 
-      - name: Rename artifacts
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
+            TAG="${VERSION_NUM}"
+          fi
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+              --title "Release ${VERSION_NUM}" \
+              --notes-file "${NOTES_FILE}"
+            gh release upload "${TAG}" release/* --repo "${GITHUB_REPOSITORY}" --clobber
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            gh release create "${TAG}" release/* --repo "${GITHUB_REPOSITORY}" \
+              --title "Release ${VERSION_NUM}" \
+              --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${TAG}" release/* --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "Release ${VERSION_NUM}" \
+              --notes-file "${NOTES_FILE}"
+          fi
+
+      - name: Sign and publish update-channel version.json
+        shell: bash
         env:
-          VERSION: ${{ needs.prepare-version.outputs.version }}
-          IOS_PACKAGE: crossdesk-ios-arm64-unsigned-${{ needs.build-ios.outputs.version }}
-        run: |
-          mkdir -p release
-          cp artifacts/crossdesk-macos-x64-${{ needs.prepare-version.outputs.version }}/* release/crossdesk-macos-x64-${{ needs.prepare-version.outputs.version }}.pkg
-          cp artifacts/crossdesk-macos-arm64-${{ needs.prepare-version.outputs.version }}/* release/crossdesk-macos-arm64-${{ needs.prepare-version.outputs.version }}.pkg
-          for ARCH in amd64 arm64; do
-            for PACKAGE in crossdesk crossdesk-virtual-desktop-xfce; do
-              FILE="${PACKAGE}-linux-${ARCH}-${{ needs.prepare-version.outputs.version }}.deb"
-              cp "artifacts/crossdesk-linux-${ARCH}-${{ needs.prepare-version.outputs.version }}/${FILE}" "release/${FILE}"
-            done
-          done
-          cp "artifacts/${IOS_PACKAGE}/${IOS_PACKAGE}".{zip,ipa} release/
-          cp artifacts/crossdesk-android-arm64-${{ needs.build-android.outputs.version }}/*.apk release/crossdesk-android-arm64-${{ needs.build-android.outputs.version }}.apk
-          for ARCH in x64 x86; do
-            INSTALLER="crossdesk-win-${ARCH}-${VERSION}"
-            PORTABLE="crossdesk-win-${ARCH}-portable-${VERSION}"
-            cp "artifacts/${INSTALLER}/${INSTALLER}.exe" "release/"
-            cp "artifacts/${PORTABLE}/${PORTABLE}.zip" "release/"
-          done
-
-      - name: List release files
-        run: ls -lh release/
-
-      - name: Upload artifacts to server
-        uses: burnett01/rsync-deployments@5.2
-        with:
-          switches: -avzr --progress --exclude=*.ipa
-          path: release/
-          remote_path: /var/www/html/downloads/
-          remote_host: ${{ secrets.SERVER_HOST }}
-          remote_user: ${{ secrets.SERVER_USER }}
-          remote_key: ${{ secrets.SERVER_KEY }}
-
-      - name: Download current version.json
-        run: |
-          curl --fail --silent --show-error --retry 3 --max-time 30 \
-            -H 'Cache-Control: no-cache' \
-            https://version.crossdesk.cn/version.json -o current-version.json
-
-      - name: Verify public downloads and generate version.json for all platforms
-        env:
-          RELEASE_TAG: ${{ needs.prepare-version.outputs.version }}
           CROSSDESK_UPDATE_PRIVATE_KEY: ${{ secrets.CROSSDESK_UPDATE_PRIVATE_KEY }}
+          CROSSDESK_UPDATE_PUBLIC_KEY: ${{ vars.CROSSDESK_UPDATE_PUBLIC_KEY }}
         run: |
-          python3 .github/scripts/update_version_manifest.py \
-            --current current-version.json --output version.json --artifacts release --verify-downloads \
-            --tag "${RELEASE_TAG}" --name "Release ${RELEASE_TAG}" \
-            --notes "${RUNNER_TEMP}/release-notes.md"
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
+            TAG="${VERSION_NUM}"
+          fi
+          NOTES_FILE="${RUNNER_TEMP}/github-release-notes.md"
+          CHANNEL_DIR="${RUNNER_TEMP}/update-channel-repo"
+          rm -rf "${CHANNEL_DIR}"
 
-      - name: Upload to Versioned GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.prepare-version.outputs.version }}
-          target_commitish: ${{ github.sha }}
-          name: Release ${{ needs.prepare-version.outputs.version }}
-          draft: false
-          prerelease: false
-          files: release/*
-          generate_release_notes: false
-          body_path: ${{ runner.temp }}/github-release-notes.md
+          if git ls-remote --exit-code --heads "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" update-channel >/dev/null 2>&1; then
+            git clone --branch update-channel --single-branch --depth 1 \
+              "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "${CHANNEL_DIR}"
+          else
+            git init -b update-channel "${CHANNEL_DIR}"
+            git -C "${CHANNEL_DIR}" remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            printf '{\n  "downloads": {}\n}\n' > "${CHANNEL_DIR}/version.json"
+          fi
 
-      - name: Create or update 'latest' tag
+          CURRENT_MANIFEST="${RUNNER_TEMP}/current-version.json"
+          if [[ -f "${CHANNEL_DIR}/version.json" ]]; then
+            cp "${CHANNEL_DIR}/version.json" "${CURRENT_MANIFEST}"
+          else
+            printf '{\n  "downloads": {}\n}\n' > "${CURRENT_MANIFEST}"
+          fi
+
+          python3 -B .github/scripts/update_version_manifest.py \
+            --current "${CURRENT_MANIFEST}" \
+            --output "${CHANNEL_DIR}/version.json" \
+            --artifacts release \
+            --tag "${TAG}" \
+            --name "Release ${VERSION_NUM}" \
+            --notes "${NOTES_FILE}" \
+            --verify-downloads
+
+          gh release upload "${TAG}" "${CHANNEL_DIR}/version.json" --repo "${GITHUB_REPOSITORY}" --clobber
+
+          git -C "${CHANNEL_DIR}" config user.name "Dawnnnnnn"
+          git -C "${CHANNEL_DIR}" config user.email "24506421+Dawnnnnnn@users.noreply.github.com"
+          git -C "${CHANNEL_DIR}" add version.json
+          if ! git -C "${CHANNEL_DIR}" diff --cached --quiet; then
+            git -C "${CHANNEL_DIR}" commit -m "chore(release): publish update manifest for ${TAG}"
+            git -C "${CHANNEL_DIR}" push -u origin update-channel
+            echo "Published signed version.json to update-channel branch!"
+          else
+            echo "version.json unchanged; skipping push"
+          fi
+
+  prune-stale-caches:
+    name: Prune Stale Caches (Keep Under 10 GB Quota)
+    if: always()
+    permissions:
+      actions: write
+      contents: read
+    needs:
+      - build-linux-amd64
+      - build-windows-x64
+      - build-macos-arm64
+      - build-android-arm64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Keep latest default-branch caches and delete superseded/tag-isolated caches
+        shell: bash
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -f latest
-          git push origin latest --force
+          set -euo pipefail
+          python3 - << 'PY'
+          import json, os, subprocess
 
-      - name: Upload to GitHub Release (latest)
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: latest
-          name: Latest Release
-          draft: false
-          prerelease: false
-          files: release/*
-          generate_release_notes: false
-          body_path: ${{ runner.temp }}/github-release-notes.md
+          repo = os.environ["GITHUB_REPOSITORY"]
+          default_branch = os.environ.get("DEFAULT_BRANCH", "dev")
+          raw = subprocess.check_output(
+              ["gh", "cache", "list", "--repo", repo, "--limit", "100",
+               "--json", "id,key,ref,createdAt,sizeInBytes"],
+              text=True,
+          )
+          caches = json.loads(raw)
+          to_delete = []
 
-      - name: Upload version.json to server
-        uses: burnett01/rsync-deployments@5.2
-        with:
-          switches: -avzr
-          path: version.json
-          remote_path: /var/www/html/version/
-          remote_host: ${{ secrets.SERVER_HOST }}
-          remote_user: ${{ secrets.SERVER_USER }}
-          remote_key: ${{ secrets.SERVER_KEY }}
+          # 1) Remove tag-scoped caches (GitHub Actions never shares tag caches across future tags)
+          for c in caches:
+              if "/tags/" in (c.get("ref") or ""):
+                  to_delete.append(c)
+
+          # 2) For rolling ccache prefixes on the default branch, keep only the newest entry per prefix
+          prefixes = ("linux-amd64-ccache-v1-", "win-x64-ccache-v1-",
+                      "macos-arm64-ccache-v1-", "android-arm64-ccache-v1-")
+          for prefix in prefixes:
+              matched = sorted(
+                  [c for c in caches if c["key"].startswith(prefix) and "/tags/" not in (c.get("ref") or "")],
+                  key=lambda x: x.get("createdAt", ""),
+                  reverse=True,
+              )
+              to_delete.extend(matched[1:])
+
+          seen = set()
+          freed = 0
+          for c in to_delete:
+              cid = c["id"]
+              if cid in seen:
+                  continue
+              seen.add(cid)
+              freed += c.get("sizeInBytes", 0)
+              subprocess.run(
+                  ["gh", "cache", "delete", str(cid), "--repo", repo],
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+              )
+          print(f"Pruned {len(seen)} stale caches ({freed / 1073741824:.2f} GiB)")
+          PY

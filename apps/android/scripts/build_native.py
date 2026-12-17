@@ -44,11 +44,19 @@ def main(configure_only=False):
     work = ANDROID / 'native'
     # Use the desktop repository policy; Xmake manages recipe initialization
     # and updates. Only installed Android packages/build products are isolated.
-    subprocess.run([xmake, 'f', '-P', str(work), '-y', '-p', 'android', '-a', 'arm64-v8a',
-                    '-m', 'release', '--ndk=' + str(ndk), '--ndk_sdkver=26',
-                    '--runtimes=c++_static',
-                    '--policies=package.precompiled:n,package.librarydeps.strict_compatibility',
-                    '-o', str(CACHE / 'build')], cwd=work, env=env, check=True)
+    policies = 'package.precompiled:n,package.librarydeps.strict_compatibility'
+    ccache_dir = os.environ.get('XMAKE_ANDROID_CCACHE_DIR', '').strip()
+    configure_cmd = [
+        xmake, 'f', '-P', str(work), '-y', '-p', 'android', '-a', 'arm64-v8a',
+        '-m', 'release', '--ndk=' + str(ndk), '--ndk_sdkver=26',
+        '--runtimes=c++_static',
+    ]
+    if ccache_dir:
+        Path(ccache_dir).mkdir(parents=True, exist_ok=True)
+        policies += ',build.ccache:y'
+        configure_cmd += ['--ccache=y', '--ccachedir=' + ccache_dir]
+    configure_cmd += ['--policies=' + policies, '-o', str(CACHE / 'build')]
+    subprocess.run(configure_cmd, cwd=work, env=env, check=True)
     if configure_only:
         return
     subprocess.run([xmake, '-P', str(work), '-y', 'crossdesk_android'], cwd=work, env=env, check=True)

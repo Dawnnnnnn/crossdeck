@@ -1,0 +1,105 @@
+name: Keep CI Caches Alive
+
+on:
+  schedule:
+    # Touch default-branch dependency & ccache caches every 5 days so GitHub's 7-day TTL never expires them.
+    - cron: "0 4 */5 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  touch-caches:
+    name: Refresh Default-Branch Cache TTL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            xmake.lua
+            deps/submodules/minirtc/xmake.lua
+            deps/submodules/minirtc/thirdparty/libnice/xmake.lua
+            apps/desktop/xmake
+            apps/android/native/xmake.lua
+            apps/android/gradle.properties
+            apps/android/gradle/wrapper/gradle-wrapper.properties
+            apps/android/build.gradle
+            apps/android/app/build.gradle
+
+      - name: Touch Linux xmake packages cache
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-linux-pkg
+          key: linux-amd64-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
+          restore-keys: |
+            linux-amd64-xmake-pkg-v1-
+
+      - name: Touch Windows xmake packages & CUDA cache
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-win-pkg
+          key: win-x64-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
+          restore-keys: |
+            win-x64-xmake-pkg-v1-
+
+      - name: Touch macOS xmake packages cache
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-macos-pkg
+          key: macos-arm64-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
+          restore-keys: |
+            macos-arm64-xmake-pkg-v1-
+
+      - name: Touch Android SDK/native/gradle caches
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-android-sdk
+          key: ubuntu24-android-sdk-v1-cli15859902-api36.1-build36.0.0-ndk28.2.13676358
+
+      - name: Touch Android native packages cache
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-android-native
+          key: android-arm64-native-v1-ndk28.2.13676358-${{ hashFiles('apps/android/native/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua') }}
+          restore-keys: |
+            android-arm64-native-v1-ndk28.2.13676358-
+
+      - name: Touch Android Gradle cache
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-android-gradle
+          key: android-gradle-v1-${{ hashFiles('apps/android/**/*.gradle', 'apps/android/gradle.properties', 'apps/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            android-gradle-v1-
+
+      - name: Free disk before touching ccache caches
+        run: rm -rf /tmp/keepalive-*
+
+      - name: Touch rolling ccache caches
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-win-ccache
+          key: win-x64-ccache-v1-keepalive
+          restore-keys: |
+            win-x64-ccache-v1-
+
+      - name: Touch Linux & macOS ccache caches
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-linux-ccache
+          key: linux-amd64-ccache-v1-keepalive
+          restore-keys: |
+            linux-amd64-ccache-v1-
+
+      - name: Touch macOS ccache cache
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-macos-ccache
+          key: macos-arm64-ccache-v1-keepalive
+          restore-keys: |
+            macos-arm64-ccache-v1-
+
+      - name: Cleanup temporary restore dirs
+        run: rm -rf /tmp/keepalive-*

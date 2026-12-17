@@ -150,7 +150,7 @@ jobs:
         run: |
           curl --fail --silent --show-error --retry 3 --max-time 30 \
             -H 'Cache-Control: no-cache' \
-            https://version.crossdesk.cn/version.json -o current-version.json
+            https://raw.githubusercontent.com/Dawnnnnnn/crossdesk-enhance/update-channel/version.json -o current-version.json
 
       - name: Verify public download and update mobile version.json
         shell: bash
