@@ -9,67 +9,67 @@
       "sha256": "bc546ba105df4cc569e7b1b47ae2cd180df4c730f350cbbbffdfaa1cf2937e06"
     },
     "linux-amd64": {
-      "url": "https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v1.7.12-3-20261217/crossdesk-linux-amd64-v1.7.12-3-20261217.deb",
-      "filename": "crossdesk-linux-amd64-v1.7.12-3-20261217.deb",
-      "version": "1.7.12-3-20261217",
+      "url": "https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v1.7.12-4-20261217/crossdesk-linux-amd64-v1.7.12-4-20261217.deb",
+      "filename": "crossdesk-linux-amd64-v1.7.12-4-20261217.deb",
+      "version": "1.7.12-4-20261217",
       "releaseDate": "2026-12-17",
-      "size": 24496232,
-      "sha256": "6bfeb03441c2843609cd44f158b290218cb4e564454929cc44966656dce2b3c4",
+      "size": 24529800,
+      "sha256": "d789775d3f7a6f14c40d485c3b29c54cd84b05fdf2effa70f6b7ad7b61c9720f",
       "update": {
-        "payload": "{\"filename\":\"crossdesk-linux-amd64-v1.7.12-3-20261217.deb\",\"platform\":\"linux-amd64\",\"schema\":1,\"sha256\":\"6bfeb03441c2843609cd44f158b290218cb4e564454929cc44966656dce2b3c4\",\"size\":24496232,\"url\":\"https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v1.7.12-3-20261217/crossdesk-linux-amd64-v1.7.12-3-20261217.deb\",\"version\":\"1.7.12-3-20261217\"}",
-        "signature": "ebc4e5bac598193317749115e56dd2c85cf08def16491c91604a638a6a93a2dd02ff1fd9fe4f7d3f2c38f3b3bf970f14d852b28fc4133ffe97e697a69260a407"
+        "payload": "{\"filename\":\"crossdesk-linux-amd64-v1.7.12-4-20261217.deb\",\"platform\":\"linux-amd64\",\"schema\":1,\"sha256\":\"d789775d3f7a6f14c40d485c3b29c54cd84b05fdf2effa70f6b7ad7b61c9720f\",\"size\":24529800,\"url\":\"https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v1.7.12-4-20261217/crossdesk-linux-amd64-v1.7.12-4-20261217.deb\",\"version\":\"1.7.12-4-20261217\"}",
+        "signature": "24d93d840ac797133723c954e8beccc000b7775f1277d81a50e6a7840bc6caaeccd095a8384ef990400a377bdda63ac367e8a7e6a740381230176066f0fb2c0a"
       }
     },
     "macos-arm64": {
-      "url": "https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v1.7.12-3-20261217/crossdesk-macos-arm64-v1.7.12-3-20261217.pkg",
-      "filename": "crossdesk-macos-arm64-v1.7.12-3-20261217.pkg",
-      "version": "1.7.12-3-20261217",
+      "url": "https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v1.7.12-4-20261217/crossdesk-macos-arm64-v1.7.12-4-20261217.pkg",
+      "filename": "crossdesk-macos-arm64-v1.7.12-4-20261217.pkg",
+      "version": "1.7.12-4-20261217",
       "releaseDate": "2026-12-17",
-      "size": 26912533,
-      "sha256": "542e1139782766327e7b5f5961aa5b4f50bd14cc17713be0af2935dfa04e143d",
+      "size": 26937384,
+      "sha256": "b0c9f71ded3a95387bed122f687b34357c4b4ac771a544cef591d5f3db83344c",
       "update": {
-        "payload": "{\"filename\":\"crossdesk-macos-arm64-v1.7.12-3-20261217.pkg\",\"platform\":\"macos-arm64\",\"schema\":1,\"sha256\":\"542e1139782766327e7b5f5961aa5b4f50bd14cc17713be0af2935dfa04e143d\",\"size\":26912533,\"url\":\"https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v1.7.12-3-20261217/crossdesk-macos-arm64-v1.7.12-3-20261217.pkg\",\"version\":\"1.7.12-3-20261217\"}",
-        "signature": "17761291defb490d1492e276e480a4c702043d97e1d64ca6a40d1e23fdf5bd307dcd3d626c6b6629b4b530df7586299862f2dd8a7c2723d65f0f8fa2c79da301"
+        "payload": "{\"filename\":\"crossdesk-macos-arm64-v1.7.12-4-20261217.pkg\",\"platform\":\"macos-arm64\",\"schema\":1,\"sha256\":\"b0c9f71ded3a95387bed122f687b34357c4b4ac771a544cef591d5f3db83344c\",\"size\":26937384,\"url\":\"https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v1.7.12-4-20261217/crossdesk-macos-arm64-v1.7.12-4-20261217.pkg\",\"version\":\"1.7.12-4-20261217\"}",
+        "signature": "4a7507cddadf7ff67f72cc0b41ae20494a7b5ade46f223a445d780c608e3af0349022d3c79e5fb1f9238ecb6c5c33e84024f18ed0d3c8adc0a91f1df1ec0c504"
       }
     },
     "linux-amd64-virtual-desktop-xfce": {
-      "url": "https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v1.7.12-3-20261217/crossdesk-virtual-desktop-xfce-linux-amd64-v1.7.12-3-20261217.deb",
-      "filename": "crossdesk-virtual-desktop-xfce-linux-amd64-v1.7.12-3-20261217.deb",
-      "version": "1.7.12-3-20261217",
+      "url": "https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v1.7.12-4-20261217/crossdesk-virtual-desktop-xfce-linux-amd64-v1.7.12-4-20261217.deb",
+      "filename": "crossdesk-virtual-desktop-xfce-linux-amd64-v1.7.12-4-20261217.deb",
+      "version": "1.7.12-4-20261217",
       "releaseDate": "2026-12-17",
-      "size": 24496280,
-      "sha256": "a71af7ef99b7a45176898d2514a0aead34116216c3dedc13f71e6f8a4d049ca3",
+      "size": 24529840,
+      "sha256": "26d0da1fcfdb8c37fa48802425ec81707cde954e47f8c27dd6597c1e7bd88419",
       "update": {
-        "payload": "{\"filename\":\"crossdesk-virtual-desktop-xfce-linux-amd64-v1.7.12-3-20261217.deb\",\"platform\":\"linux-amd64-virtual-desktop-xfce\",\"schema\":1,\"sha256\":\"a71af7ef99b7a45176898d2514a0aead34116216c3dedc13f71e6f8a4d049ca3\",\"size\":24496280,\"url\":\"https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v1.7.12-3-20261217/crossdesk-virtual-desktop-xfce-linux-amd64-v1.7.12-3-20261217.deb\",\"version\":\"1.7.12-3-20261217\"}",
-        "signature": "76c05b008424e511f818135cbc5dbde56b9a7bed711fb0796b08df6b4e64e8c6efc2a0ae5b2073b2e9017ed9358c3aded97cbc3529ef4a979933abe647237c09"
+        "payload": "{\"filename\":\"crossdesk-virtual-desktop-xfce-linux-amd64-v1.7.12-4-20261217.deb\",\"platform\":\"linux-amd64-virtual-desktop-xfce\",\"schema\":1,\"sha256\":\"26d0da1fcfdb8c37fa48802425ec81707cde954e47f8c27dd6597c1e7bd88419\",\"size\":24529840,\"url\":\"https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v1.7.12-4-20261217/crossdesk-virtual-desktop-xfce-linux-amd64-v1.7.12-4-20261217.deb\",\"version\":\"1.7.12-4-20261217\"}",
+        "signature": "42d0c444b41f1da5411123344b840a80232e65d723f359776d5bda35a5a0872c19cc075eca63e997bf7a58b1b72886437efc720ce694cd907fca75fb6dcbff01"
       }
     },
     "windows-x64-portable": {
-      "url": "https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v1.7.12-3-20261217/crossdesk-win-x64-portable-v1.7.12-3-20261217.zip",
-      "filename": "crossdesk-win-x64-portable-v1.7.12-3-20261217.zip",
-      "version": "1.7.12-3-20261217",
+      "url": "https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v1.7.12-4-20261217/crossdesk-win-x64-portable-v1.7.12-4-20261217.zip",
+      "filename": "crossdesk-win-x64-portable-v1.7.12-4-20261217.zip",
+      "version": "1.7.12-4-20261217",
       "releaseDate": "2026-12-17",
-      "size": 31947651,
-      "sha256": "a5b6a5dfaffec0fbce908524570abc487c3bf7d93ec2272147af9ae0811e12f9"
+      "size": 31970798,
+      "sha256": "cc701c93b58f523ba913aa2ee987c4635cb78ea5123b09c191ce4917c2b319d0"
     },
     "windows-x64": {
-      "url": "https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v1.7.12-3-20261217/crossdesk-win-x64-v1.7.12-3-20261217.exe",
-      "filename": "crossdesk-win-x64-v1.7.12-3-20261217.exe",
-      "version": "1.7.12-3-20261217",
+      "url": "https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v1.7.12-4-20261217/crossdesk-win-x64-v1.7.12-4-20261217.exe",
+      "filename": "crossdesk-win-x64-v1.7.12-4-20261217.exe",
+      "version": "1.7.12-4-20261217",
       "releaseDate": "2026-12-17",
-      "size": 22994204,
-      "sha256": "c751221db618ed3801afd19c7ccc9008955fa98fdcca1b5cbb386bccffa5ae69",
+      "size": 23008922,
+      "sha256": "2f812591f7cec77a5f91cafc59b63d73b00038d97bbabb2acb9a7f061534e57f",
       "update": {
-        "payload": "{\"filename\":\"crossdesk-win-x64-v1.7.12-3-20261217.exe\",\"platform\":\"windows-x64\",\"schema\":1,\"sha256\":\"c751221db618ed3801afd19c7ccc9008955fa98fdcca1b5cbb386bccffa5ae69\",\"size\":22994204,\"url\":\"https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v1.7.12-3-20261217/crossdesk-win-x64-v1.7.12-3-20261217.exe\",\"version\":\"1.7.12-3-20261217\"}",
-        "signature": "005f6525c9df2c055aa66709135b2226b643a312ff87de025428a850c9553cef16cd237ee9b093f5621416cdedf11264d0e9c16408e34502082b87e044cbfe04"
+        "payload": "{\"filename\":\"crossdesk-win-x64-v1.7.12-4-20261217.exe\",\"platform\":\"windows-x64\",\"schema\":1,\"sha256\":\"2f812591f7cec77a5f91cafc59b63d73b00038d97bbabb2acb9a7f061534e57f\",\"size\":23008922,\"url\":\"https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v1.7.12-4-20261217/crossdesk-win-x64-v1.7.12-4-20261217.exe\",\"version\":\"1.7.12-4-20261217\"}",
+        "signature": "c1c3d99b4248015cd6f3c4d4339b368163e91b9f8c5144ed5b5668297d68afe14ba7a8bd8aca49f932d8639473d34b37fb1642e687523c5a430e1de8b87c6d08"
       }
     }
   },
-  "latest_version": "1.7.12-3-20261217",
-  "version": "1.7.12-3-20261217",
+  "latest_version": "1.7.12-4-20261217",
+  "version": "1.7.12-4-20261217",
   "releaseDate": "2026-12-17",
-  "patch": 3,
-  "releaseName": "Release v1.7.12-3-20261217",
-  "releaseNotes": "## 更新内容 (v1.7.12-3-20261217)\n\n- **纯 IPv4 复杂 NAT 打洞深度加固**：\n  - 支持企业大出口 NAT 池的「先验密后动态学习未知出口 IP」，不再因新出口 IP 未在 STUN 出现而被静默丢包。\n  - 新增黄金邻域端口优先探测（`+1/+2/+3/+4/-1..+8`）与家用路由器 Conntrack 安全预算（多出口下单波封顶防爆表），准线性偏移 NAT 可在 1 秒级命中直连。\n  - 支持双层 NAT（家用路由器 + 运营商 CGNAT）自动检测与阶梯低 TTL 预热（`[4,5,6,7]`）。\n  - 增强多网卡场景下的 V2 轮转切换与虚拟/代理网卡（`vmnet`/`clash`/`bridge` 等）降权，同时修复非 RFC1918 企业内网地址端口映射判断。\n  - 优先使用已配置 STUN/TURN 服务器的 TCP STUN 探测并结合 libnice `srflx/tcp` 候选兜底，解决外部公共 TCP STUN 被封锁时无法升级 TCP P2P 的问题。\n- **独立在线更新通道（Ed25519 应用内验签升级）**：\n  - Windows / macOS / Linux / Android / iOS / HarmonyOS 全平台切换至 `Dawnnnnnn/crossdesk-enhance` 专属更新通道，支持在线检查更新、应用内验签自动下载安装及 GitHub Releases 安全白名单跳转。\n\n## What's New (v1.7.12-3-20261217)\n\n- Hardened pure-IPv4 P2P traversal across double-NAT (home router + ISP CGNAT), multi-egress enterprise symmetric NAT pools, dual-NIC setups with virtual/VPN adapters, and restricted firewalls blocking external TCP STUN servers.\n- Migrated all platforms to the `Dawnnnnnn/crossdesk-enhance` auto-update channel with Ed25519-signed manifests and verified GitHub Releases redirects.\n\n## Artifacts (v1.7.12-3-20261217)\n\n- **Windows x64**: NSIS installer `.exe` and portable `.zip`\n- **macOS arm64**: Installer `.pkg`\n- **Linux amd64**: Standard `.deb` and virtual-desktop Xfce `.deb`\n- **Android arm64**: `.apk` (API 26+, 16 KB aligned)\n- **Checksums**: `SHA256SUMS.txt`\n\nSource commit: [`098aca94`](https://github.com/Dawnnnnnn/crossdesk-enhance/tree/098aca94)\n",
-  "tagName": "v1.7.12-3-20261217"
+  "patch": 4,
+  "releaseName": "Release v1.7.12-4-20261217",
+  "releaseNotes": "## 更新内容\n\n- 1.7.12 更新内容\n- 桌面墙接管单台电脑后，切换应用再回来即可继续操控。两端开启剪贴板同步后，可将本机复制的文件和文件夹粘贴到远端。\n- 多人连接同一台支持多屏分窗的电脑时，可各自选择显示器。桌面端会按设备记住隐私屏、声音、全屏和断开时锁定远端的选择。\n- iPhone、iPad 和 Android 设备可与电脑双向自动同步剪贴板文本。默认关闭，仅本次会话有效，切换到「仅观看」或断开后自动关闭。\n- 手机可锁定竖屏。虚拟鼠标按键可跟随指针，支持中键单击和拖动。游戏模式从空白布局开始，可按需添加摇杆和按键。\n- 在低带宽网络上传输文件时，远程画面更流畅。修复部分 Mac 黑屏、Windows 切换播放设备后远端无声的问题。\n- 修复粘贴截图时出现临时文件、听写时漏字和远程操作 Mac 时中文标点输入错误的问题。从 Mac 控制 Windows 时，键位和快捷键也更准确。\n- 电脑需要设置其他日期时，可选用第三方网络时间校验证书，无需改动系统时钟。ID/IP 双模式下的直连也可使用。\n- 支持应用内更新的桌面安装版默认在后台下载更新。只有 Windows 可选空闲 5 分钟后自动安装，默认关闭。macOS 和 Linux 需手动确认安装。\n\n## What's new\n\n- What’s New in 1.7.12\n- Switch apps and return to DeskHub without losing control of an individual computer. With clipboard sync enabled on both computers, you can paste local files and folders into a remote folder.\n- On hosts that support separate display windows, each person can choose a monitor independently. The desktop app remembers privacy screen, audio, full-screen and lock-on-disconnect settings for each device.\n- On iPhone, iPad and Android, you can sync clipboard text both ways with a computer. Sync is off by default, lasts for one session and turns off in view-only mode.\n- Phones respect portrait lock. Virtual mouse buttons can follow the pointer and support middle-clicks and drags. In game mode, you can add a stick and buttons to a blank layout.\n- File transfers cause fewer video stalls on slow connections. Fixed black screens on some Macs and lost audio when a Windows host switches playback devices.\n- Fixed screenshots pasting as temporary files, missing characters during dictation and incorrect Chinese punctuation on remote Macs. Key mappings and shortcuts work more reliably from Mac to Windows.\n- If your computer needs a different date, you can use network time to verify certificates without changing the system clock. This includes direct IP connections in dual mode.\n- Supported desktop installations download updates in the background by default. Only Windows can install after five idle minutes, and the option is off by default. On macOS and Linux, confirm installation manually.\n\n\n## Artifacts (v1.7.12-4-20261217)\n\n- **Linux amd64**: Standard `.deb` and virtual-desktop Xfce `.deb`\n- **Windows x64**: NSIS installer `.exe` and portable `.zip`\n- **macOS arm64**: Installer `.pkg`\n- **Android arm64**: `.apk` (API 26+, 16 KB aligned)\n- **Checksums**: `SHA256SUMS.txt`\n\nSource commit: [`715d8071`](https://github.com/Dawnnnnnn/crossdesk-enhance/tree/715d8071387c680555bbd65fb4a40aa155e2b03f)\n",
+  "tagName": "v1.7.12-4-20261217"
 }
