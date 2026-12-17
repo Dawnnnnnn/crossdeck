@@ -652,18 +652,25 @@ jobs:
             $amfDir = Join-Path (Get-Location) "build\amf-sdk"
             New-Item -ItemType Directory -Force -Path "C:\xmake_ccache" | Out-Null
 
-            $vsArgs = @()
+            $vs2022Arg = ""
             $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
             if (Test-Path -LiteralPath $vswhere) {
               $vs2022 = & $vswhere -products * -version "[17.0,18.0)" -latest -property installationPath
               if ($vs2022) {
                 Write-Host "Detected Visual Studio 2022 at: $vs2022"
-                $vsArgs += "--vs=2022"
+                $vs2022Arg = "--vs=2022"
               }
             }
 
-            [System.IO.File]::WriteAllText((Join-Path (Get-Location) "build\vs_args.txt"), ($vsArgs -join " "))
-            xmake f -v -p windows -a x64 -m release @vsArgs --ccache=y "--ccachedir=C:\xmake_ccache" --CROSSDESK_VERSION=$version --CROSSDESK_PORTABLE=false --USE_CUDA=true "--AMD_AMF_SDK_DIR=$amfDir" -y
+            [System.IO.File]::WriteAllText((Join-Path (Get-Location) "build\vs_args.txt"), $vs2022Arg)
+            $xmakeArgs = @(
+              "f", "-v", "-p", "windows", "-a", "x64", "-m", "release",
+              "--ccache=y", "--ccachedir=C:\xmake_ccache",
+              "--CROSSDESK_VERSION=$version", "--CROSSDESK_PORTABLE=false",
+              "--USE_CUDA=true", "--AMD_AMF_SDK_DIR=$amfDir", "-y"
+            )
+            if ($vs2022Arg) { $xmakeArgs += $vs2022Arg }
+            & xmake @xmakeArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - save_cache:
           key: windows-x64-xmake-v2-{{ checksum "xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
@@ -681,8 +688,11 @@ jobs:
             $version = (Get-Content -LiteralPath "release-workspace\meta\version.txt" -Raw).Trim()
             $env:CUDA_PATH = (Get-Content -LiteralPath "build\cuda_path.txt" -Raw).Trim()
             $amfDir = Join-Path (Get-Location) "build\amf-sdk"
-            $vsArgsText = (Get-Content -LiteralPath "build\vs_args.txt" -Raw).Trim()
-            $vsArgs = if ($vsArgsText) { $vsArgsText.Split(" ") } else { @() }
+            $vs2022Arg = ""
+            if (Test-Path -LiteralPath "build\vs_args.txt") {
+              $rawVs = Get-Content -LiteralPath "build\vs_args.txt" -Raw
+              if ($rawVs) { $vs2022Arg = $rawVs.Trim() }
+            }
 
             Write-Host "Building CrossDesk Windows x64 installer (${version})..."
             xmake b -vy crossdesk
@@ -691,7 +701,14 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
             Write-Host "Building CrossDesk Windows x64 portable ZIP (${version})..."
-            xmake f -v -p windows -a x64 -m release @vsArgs --ccache=y "--ccachedir=C:\xmake_ccache" --CROSSDESK_VERSION=$version --CROSSDESK_PORTABLE=true --USE_CUDA=true "--AMD_AMF_SDK_DIR=$amfDir" -y
+            $portableArgs = @(
+              "f", "-v", "-p", "windows", "-a", "x64", "-m", "release",
+              "--ccache=y", "--ccachedir=C:\xmake_ccache",
+              "--CROSSDESK_VERSION=$version", "--CROSSDESK_PORTABLE=true",
+              "--USE_CUDA=true", "--AMD_AMF_SDK_DIR=$amfDir", "-y"
+            )
+            if ($vs2022Arg) { $portableArgs += $vs2022Arg }
+            & xmake @portableArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             xmake b -vy crossdesk
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
