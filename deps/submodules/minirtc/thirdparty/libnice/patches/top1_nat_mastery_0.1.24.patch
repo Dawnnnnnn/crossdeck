@@ -13,7 +13,7 @@ index 4600d14..13cf11d 100644
  
  void _priv_set_socket_tos (NiceAgent *agent, NiceSocket *sock, gint tos);
 diff --git a/agent/agent.c b/agent/agent.c
-index 52500d6..83dd7a5 100644
+index 1cbadf3..25f5202 100644
 --- a/agent/agent.c
 +++ b/agent/agent.c
 @@ -2939,6 +2939,9 @@ struct StunResolverData {
@@ -77,8 +77,8 @@ index 52500d6..83dd7a5 100644
 +  if (!spec || !*spec)
 +    return;
 +
-+  endpoints = g_strsplit_set (spec, ",;", 9);
-+  for (endpoint_index = 0; endpoints[endpoint_index] && endpoint_index < 8;
++  endpoints = g_strsplit_set (spec, ",;", 17);
++  for (endpoint_index = 0; endpoints[endpoint_index] && endpoint_index < 16;
 +      endpoint_index++) {
 +    GError *error = NULL;
 +    GSocketConnectable *endpoint;
@@ -139,7 +139,7 @@ index 52500d6..83dd7a5 100644
  NiceSocket *
  agent_create_tcp_turn_socket (NiceAgent *agent, NiceStream *stream,
 diff --git a/agent/punch.c b/agent/punch.c
-index ae13cb9..88031bf 100644
+index dafc675..7689437 100644
 --- a/agent/punch.c
 +++ b/agent/punch.c
 @@ -3,6 +3,7 @@
@@ -245,7 +245,7 @@ index ae13cb9..88031bf 100644
  NICEAPI_EXPORT gboolean nice_agent_punch_close_endpoint (NiceAgent *agent,
      guint stream_id, guint component_id, guint64 generation, guint64 handle) {
    NiceComponent *c; PunchEndpoint *e; gboolean result = FALSE;
-@@ -1012,6 +1101,127 @@ done:
+@@ -1034,6 +1123,132 @@ done:
    agent_unlock_and_emit (agent);
    return result;
  }
@@ -277,6 +277,11 @@ index ae13cb9..88031bf 100644
 +  if (!agent->use_ice_udp || agent->force_relay || agent->close_task ||
 +      c->state == NICE_COMPONENT_STATE_FAILED)
 +    goto done;
++
++  /* Interface refresh indicates roam/hotplug/recovery; allow fresh
++   * Relay->P2P direct rechecks without being blocked by prior attempt caps. */
++  c->direct_recheck_count = 0;
++  c->direct_recheck_next = 0;
 +
 +  total_cands = g_slist_length (c->local_candidates);
 +  if (total_cands >= 64)
@@ -374,7 +379,7 @@ index ae13cb9..88031bf 100644
      const NiceAddress *from, const guint8 *bytes, gsize len) {
    GSList *i;
 diff --git a/agent/punch.h b/agent/punch.h
-index e542ecd..15f2162 100644
+index 5d31277..606eacb 100644
 --- a/agent/punch.h
 +++ b/agent/punch.h
 @@ -8,7 +8,7 @@
@@ -417,10 +422,10 @@ index e542ecd..15f2162 100644
   * checks before closing. Selected sockets survive both operations. */
  void nice_agent_punch_stop (NiceAgent *, guint, guint, guint64 generation,
 diff --git a/nice/libnice.sym b/nice/libnice.sym
-index 43dda3b..d1f86c8 100644
+index 115cfe6..1220aea 100644
 --- a/nice/libnice.sym
 +++ b/nice/libnice.sym
-@@ -196,3 +196,5 @@ nice_agent_set_relay_fallback
+@@ -200,3 +200,5 @@ nice_agent_set_relay_fallback
  nice_agent_add_portmapped_candidate
  nice_agent_punch_extend_deadline
  nice_agent_select_better_direct_pair

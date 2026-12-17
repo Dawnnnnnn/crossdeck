@@ -96,7 +96,8 @@ struct MainContextPeer {
   std::vector<EmittedCandidate> emitted_candidates;
   std::vector<std::vector<uint8_t>> received;
 
-  explicit MainContextPeer(bool controlling) {
+  explicit MainContextPeer(bool controlling,
+                           guint relay_upgrade_timeout_ms = 15000) {
     nice_address_init(&selected_local_addr);
     nice_address_init(&selected_remote_addr);
     ctx = g_main_context_new();
@@ -106,14 +107,14 @@ struct MainContextPeer {
       g_main_loop_run(loop);
       g_main_context_pop_thread_default(ctx);
     });
-    Invoke([this, controlling]() {
+    Invoke([this, controlling, relay_upgrade_timeout_ms]() {
       agent = static_cast<NiceAgent*>(g_object_new(
           NICE_TYPE_AGENT,
           "main-context", ctx,
           "compatibility", NICE_COMPATIBILITY_RFC5245,
           "controlling-mode", controlling ? TRUE : FALSE,
           "nomination-mode", NICE_NOMINATION_MODE_REGULAR,
-          "relay-upgrade-timeout", 15000,
+          "relay-upgrade-timeout", relay_upgrade_timeout_ms,
           "support-renomination", TRUE,
           "upnp", FALSE,
           nullptr));
@@ -782,6 +783,830 @@ void TestSelectBetterDirectPairEndToEnd() {
             << std::endl;
 }
 
+void TestEcmp16IpWhitelist() {
+  MainContextPeer peer(true);
+
+  NiceAddress loopback = MakeAddress("127.0.0.1", 0);
+  peer.Invoke([&]() {
+    assert(nice_agent_add_local_address(peer.agent, &loopback));
+    assert(nice_agent_set_relay_info(peer.agent, peer.stream_id, 1,
+                                     "198.51.100.10", 3478, "turnuser",
+                                     "turnpass", NICE_RELAY_TYPE_TURN_UDP));
+    assert(nice_agent_set_remote_credentials(peer.agent, peer.stream_id,
+                                             "remUfragEcmp", "remPwd1234567890123456"));
+    assert(nice_agent_gather_candidates(peer.agent, peer.stream_id));
+  });
+  assert(peer.WaitGatheringDone(5000));
+
+  peer.Invoke([&]() {
+    // Register a RELAYED remote candidate to confirm relay IPs remain blocked.
+    NiceCandidate* relay = nice_candidate_new(NICE_CANDIDATE_TYPE_RELAYED);
+    relay->stream_id = peer.stream_id;
+    relay->component_id = 1;
+    relay->transport = NICE_CANDIDATE_TRANSPORT_UDP;
+    relay->addr = MakeAddress("198.51.100.20", 49152);
+    relay->base_addr = relay->addr;
+    relay->priority = 1000;
+    g_strlcpy(relay->foundation, "relay-ecmp", NICE_CANDIDATE_MAX_FOUNDATION);
+    relay->username = g_strdup("remUfragEcmp");
+    relay->password = g_strdup("remPwd1234567890123456");
+    GSList* list = g_slist_append(nullptr, relay);
+    assert(nice_agent_set_remote_candidates(peer.agent, peer.stream_id, 1, list) == 1);
+    g_slist_free_full(list, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+
+    // TURN server and RELAYED peer IPs must always be rejected.
+    NiceAddress turn_ip = MakeAddress("198.51.100.10", 0);
+    NiceAddress relay_ip = MakeAddress("198.51.100.20", 0);
+    assert(!nice_agent_punch_allow_peer_ip(peer.agent, peer.stream_id, 1, &turn_ip));
+    assert(!nice_agent_punch_allow_peer_ip(peer.agent, peer.stream_id, 1, &relay_ip));
+
+    // Exactly 16 distinct peer egress IPs must be accepted (enterprise ECMP pool).
+    for (int i = 1; i <= 16; ++i) {
+      std::string ip = "203.0.113." + std::to_string(i);
+      NiceAddress addr = MakeAddress(ip.c_str(), 0);
+      assert(nice_agent_punch_allow_peer_ip(peer.agent, peer.stream_id, 1, &addr));
+    }
+
+    // Re-adding existing whitelisted IPs must be idempotent.
+    NiceAddress first_ip = MakeAddress("203.0.113.1", 5555);
+    NiceAddress sixteenth_ip = MakeAddress("203.0.113.16", 6666);
+    assert(nice_agent_punch_allow_peer_ip(peer.agent, peer.stream_id, 1, &first_ip));
+    assert(nice_agent_punch_allow_peer_ip(peer.agent, peer.stream_id, 1, &sixteenth_ip));
+
+    // 17th distinct IP must be rejected at the 16-IP capacity ceiling.
+    NiceAddress seventeenth_ip = MakeAddress("203.0.113.17", 0);
+    assert(!nice_agent_punch_allow_peer_ip(peer.agent, peer.stream_id, 1, &seventeenth_ip));
+
+    // Promote a punch endpoint toward the 16th whitelisted IP; reject the 17th.
+    gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    assert(nice_agent_punch_set_standalone(peer.agent, peer.stream_id, 1, TRUE, deadline));
+    GSList* locals = nice_agent_get_local_candidates(peer.agent, peer.stream_id, 1);
+    assert(locals != nullptr);
+    NiceAddress base = static_cast<NiceCandidate*>(locals->data)->addr;
+    g_slist_free_full(locals, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+
+    NiceAddress bound{};
+    nice_address_init(&bound);
+    guint64 h = nice_agent_punch_open_v1(peer.agent, peer.stream_id, 1, 1, &base, TRUE, &bound);
+    assert(h != 0);
+
+    NiceAddress peer17 = MakeAddress("203.0.113.17", 45017);
+    NiceAddress peer16 = MakeAddress("203.0.113.16", 45016);
+    assert(!nice_agent_punch_promote_peer(peer.agent, peer.stream_id, 1, 1, h, &peer17, TRUE));
+    assert(nice_agent_punch_promote_peer(peer.agent, peer.stream_id, 1, 1, h, &peer16, TRUE));
+    nice_agent_punch_stop(peer.agent, peer.stream_id, 1, 1, TRUE);
+  });
+
+  std::cout << "[PASS] TestEcmp16IpWhitelist (16 accepted, 17th rejected, promote #16 OK)"
+            << std::endl;
+}
+
+// Minimal two-port loopback UDP relay forwarder (no external daemon needed).
+// Endpoint A sends to port_a() -> forwarded out of port_b() to peer B, and vice versa.
+class LoopbackUdpRelay {
+ public:
+  LoopbackUdpRelay(uint16_t peer_a_port, uint16_t peer_b_port)
+      : peer_a_port_(peer_a_port), peer_b_port_(peer_b_port) {
+    fd_a_ = BindLoopback(port_a_);
+    fd_b_ = BindLoopback(port_b_);
+    running_.store(true);
+    worker_ = std::thread([this]() { Run(); });
+  }
+
+  ~LoopbackUdpRelay() {
+    running_.store(false);
+    if (worker_.joinable()) worker_.join();
+#ifdef _WIN32
+    ::closesocket(fd_a_);
+    ::closesocket(fd_b_);
+#else
+    ::close(fd_a_);
+    ::close(fd_b_);
+#endif
+  }
+
+  uint16_t port_for_a() const { return port_a_; }
+  uint16_t port_for_b() const { return port_b_; }
+
+ private:
+#ifdef _WIN32
+  using Sock = SOCKET;
+#else
+  using Sock = int;
+#endif
+
+  static Sock BindLoopback(uint16_t& out_port) {
+    Sock s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+#ifdef _WIN32
+    assert(s != INVALID_SOCKET);
+#else
+    assert(s >= 0);
+#endif
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    assert(::bind(s, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0);
+    socklen_t len = sizeof(sa);
+    assert(::getsockname(s, reinterpret_cast<sockaddr*>(&sa), &len) == 0);
+    out_port = ntohs(sa.sin_port);
+    return s;
+  }
+
+  void Run() {
+    sockaddr_in dst_a{};
+    dst_a.sin_family = AF_INET;
+    dst_a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dst_a.sin_port = htons(peer_a_port_);
+
+    sockaddr_in dst_b{};
+    dst_b.sin_family = AF_INET;
+    dst_b.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dst_b.sin_port = htons(peer_b_port_);
+
+    char buf[2048];
+    while (running_.load()) {
+      fd_set rfds;
+      FD_ZERO(&rfds);
+      FD_SET(fd_a_, &rfds);
+      FD_SET(fd_b_, &rfds);
+      timeval tv{};
+      tv.tv_usec = 20000;
+#ifdef _WIN32
+      int nfds = 0;
+#else
+      int nfds = (fd_a_ > fd_b_ ? fd_a_ : fd_b_) + 1;
+#endif
+      int rc = ::select(nfds, &rfds, nullptr, nullptr, &tv);
+      if (rc <= 0) continue;
+      if (FD_ISSET(fd_a_, &rfds)) {
+        sockaddr_in from{};
+        socklen_t flen = sizeof(from);
+        auto n = ::recvfrom(fd_a_, buf, sizeof(buf), 0,
+                            reinterpret_cast<sockaddr*>(&from), &flen);
+        if (n > 0) {
+          (void)::sendto(fd_b_, buf, static_cast<size_t>(n), 0,
+                         reinterpret_cast<const sockaddr*>(&dst_b), sizeof(dst_b));
+        }
+      }
+      if (FD_ISSET(fd_b_, &rfds)) {
+        sockaddr_in from{};
+        socklen_t flen = sizeof(from);
+        auto n = ::recvfrom(fd_b_, buf, sizeof(buf), 0,
+                            reinterpret_cast<sockaddr*>(&from), &flen);
+        if (n > 0) {
+          (void)::sendto(fd_a_, buf, static_cast<size_t>(n), 0,
+                         reinterpret_cast<const sockaddr*>(&dst_a), sizeof(dst_a));
+        }
+      }
+    }
+  }
+
+  uint16_t peer_a_port_ = 0;
+  uint16_t peer_b_port_ = 0;
+  uint16_t port_a_ = 0;
+  uint16_t port_b_ = 0;
+  Sock fd_a_{};
+  Sock fd_b_{};
+  std::atomic<bool> running_{false};
+  std::thread worker_;
+};
+
+void TestFastBoundedRelayNominationAndUpgrade() {
+  MainContextPeer offer(true, 15000);
+  MainContextPeer answer(false, 15000);
+
+  NiceAddress lo = MakeAddress("127.0.0.1", 0);
+  offer.Invoke([&]() {
+    assert(nice_agent_add_local_address(offer.agent, &lo));
+    assert(nice_agent_gather_candidates(offer.agent, offer.stream_id));
+  });
+  answer.Invoke([&]() {
+    assert(nice_agent_add_local_address(answer.agent, &lo));
+    assert(nice_agent_gather_candidates(answer.agent, answer.stream_id));
+  });
+  assert(offer.WaitGatheringDone(5000));
+  assert(answer.WaitGatheringDone(5000));
+
+  std::string offer_ufrag, offer_pwd, answer_ufrag, answer_pwd;
+  NiceCandidate* offer_host = nullptr;
+  NiceCandidate* answer_host = nullptr;
+  offer.Invoke([&]() {
+    gchar *u = nullptr, *p = nullptr;
+    assert(nice_agent_get_local_credentials(offer.agent, offer.stream_id, &u, &p));
+    offer_ufrag = u; offer_pwd = p; g_free(u); g_free(p);
+    GSList* locals = nice_agent_get_local_candidates(offer.agent, offer.stream_id, 1);
+    assert(locals != nullptr);
+    offer_host = nice_candidate_copy(static_cast<NiceCandidate*>(locals->data));
+    g_slist_free_full(locals, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+  answer.Invoke([&]() {
+    gchar *u = nullptr, *p = nullptr;
+    assert(nice_agent_get_local_credentials(answer.agent, answer.stream_id, &u, &p));
+    answer_ufrag = u; answer_pwd = p; g_free(u); g_free(p);
+    GSList* locals = nice_agent_get_local_candidates(answer.agent, answer.stream_id, 1);
+    assert(locals != nullptr);
+    answer_host = nice_candidate_copy(static_cast<NiceCandidate*>(locals->data));
+    g_slist_free_full(locals, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+
+  LoopbackUdpRelay relay(static_cast<uint16_t>(nice_address_get_port(&offer_host->addr)),
+                         static_cast<uint16_t>(nice_address_get_port(&answer_host->addr)));
+  const NiceAddress relay_for_offer = MakeAddress("127.0.0.1", relay.port_for_a());
+  const NiceAddress relay_for_answer = MakeAddress("127.0.0.1", relay.port_for_b());
+  const uint16_t dead_port = ReserveUnusedUdpLoopbackPort();
+  const auto t0 = std::chrono::steady_clock::now();
+
+  // Phase 1: Offer gets 1 unreachable direct HOST (keeps direct_possible=TRUE for 5-10s!)
+  //          + 1 reachable RELAYED candidate (via LoopbackUdpRelay -> exact p_valid == 1!).
+  offer.Invoke([&]() {
+    assert(nice_agent_set_remote_credentials(offer.agent, offer.stream_id,
+                                             answer_ufrag.c_str(), answer_pwd.c_str()));
+    NiceCandidate* dead_direct = nice_candidate_new(NICE_CANDIDATE_TYPE_HOST);
+    dead_direct->stream_id = offer.stream_id;
+    dead_direct->component_id = 1;
+    dead_direct->transport = NICE_CANDIDATE_TRANSPORT_UDP;
+    dead_direct->addr = dead_direct->base_addr = MakeAddress("127.0.0.1", dead_port);
+    dead_direct->priority = 2130706431u;
+    g_strlcpy(dead_direct->foundation, "dead-dir", NICE_CANDIDATE_MAX_FOUNDATION);
+    dead_direct->username = g_strdup(answer_ufrag.c_str());
+    dead_direct->password = g_strdup(answer_pwd.c_str());
+
+    NiceCandidate* rel = nice_candidate_new(NICE_CANDIDATE_TYPE_RELAYED);
+    rel->stream_id = offer.stream_id;
+    rel->component_id = 1;
+    rel->transport = NICE_CANDIDATE_TRANSPORT_UDP;
+    rel->addr = rel->base_addr = relay_for_offer;
+    rel->priority = 16777215u;
+    g_strlcpy(rel->foundation, "rel-fast", NICE_CANDIDATE_MAX_FOUNDATION);
+    rel->username = g_strdup(answer_ufrag.c_str());
+    rel->password = g_strdup(answer_pwd.c_str());
+
+    GSList* list = g_slist_append(g_slist_append(nullptr, dead_direct), rel);
+    assert(nice_agent_set_remote_candidates(offer.agent, offer.stream_id, 1, list) == 2);
+    g_slist_free_full(list, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+  answer.Invoke([&]() {
+    assert(nice_agent_set_remote_credentials(answer.agent, answer.stream_id,
+                                             offer_ufrag.c_str(), offer_pwd.c_str()));
+    NiceCandidate* rel = nice_candidate_new(NICE_CANDIDATE_TYPE_RELAYED);
+    rel->stream_id = answer.stream_id;
+    rel->component_id = 1;
+    rel->transport = NICE_CANDIDATE_TRANSPORT_UDP;
+    rel->addr = rel->base_addr = relay_for_answer;
+    rel->priority = 16777215u;
+    g_strlcpy(rel->foundation, "rel-offer", NICE_CANDIDATE_MAX_FOUNDATION);
+    rel->username = g_strdup(offer_ufrag.c_str());
+    rel->password = g_strdup(offer_pwd.c_str());
+    GSList* list = g_slist_append(nullptr, rel);
+    assert(nice_agent_set_remote_candidates(answer.agent, answer.stream_id, 1, list) == 1);
+    g_slist_free_full(list, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+
+  // Must nominate relay within bounded ~1500ms direct grace window (well under 3.0s),
+  // NOT wait 5-10s for unreachable direct check to time out!
+  assert(offer.WaitReady(3200));
+  assert(answer.WaitReady(3200));
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - t0).count();
+  assert(elapsed_ms >= 1300 && elapsed_ms <= 3000);
+
+  offer.Invoke([&]() {
+    NiceCandidate *sel_l = nullptr, *sel_r = nullptr;
+    assert(nice_agent_get_selected_pair(offer.agent, offer.stream_id, 1, &sel_l, &sel_r));
+    assert(sel_l && sel_r);
+    assert(sel_r->type == NICE_CANDIDATE_TYPE_RELAYED);
+    assert(nice_address_equal(&sel_r->addr, &relay_for_offer));
+  });
+  SendAndVerifyBidirectional(offer, answer, "FAST_RELAY_INITIAL");
+
+  // Phase 2 (CRITICAL INVARIANT): Introduce the real direct P2P HOST pair.
+  // Background direct checks & relay_upgrade MUST seamlessly upgrade Relay -> Direct P2P!
+  offer.Invoke([&]() {
+    NiceCandidate* direct = nice_candidate_copy(answer_host);
+    direct->username = g_strdup(answer_ufrag.c_str());
+    direct->password = g_strdup(answer_pwd.c_str());
+    GSList* list = g_slist_append(nullptr, direct);
+    assert(nice_agent_set_remote_candidates(offer.agent, offer.stream_id, 1, list) == 1);
+    g_slist_free_full(list, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+  answer.Invoke([&]() {
+    NiceCandidate* direct = nice_candidate_copy(offer_host);
+    direct->username = g_strdup(offer_ufrag.c_str());
+    direct->password = g_strdup(offer_pwd.c_str());
+    GSList* list = g_slist_append(nullptr, direct);
+    assert(nice_agent_set_remote_candidates(answer.agent, answer.stream_id, 1, list) == 1);
+    g_slist_free_full(list, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+
+  assert(offer.WaitSelectedPair(offer_host->addr, answer_host->addr, 5000));
+  assert(answer.WaitSelectedPair(answer_host->addr, offer_host->addr, 5000));
+  SendAndVerifyBidirectional(offer, answer, "SEAMLESS_DIRECT_UPGRADE");
+
+  {
+    std::lock_guard<std::mutex> lk(offer.mu);
+    assert(!offer.ever_failed);
+  }
+  {
+    std::lock_guard<std::mutex> lk(answer.mu);
+    assert(!answer.ever_failed);
+  }
+  nice_candidate_free(offer_host);
+  nice_candidate_free(answer_host);
+
+  std::cout << "[PASS] TestFastBoundedRelayNominationAndUpgrade (grace=" << elapsed_ms
+            << "ms, relay -> direct P2P upgrade OK)" << std::endl;
+}
+
+void TestMultiRelayFailoverEndToEnd() {
+  MainContextPeer offer(true, 15000);
+  MainContextPeer answer(false, 15000);
+
+  // Opt in both peers to multi-relay failover before nomination.
+  offer.Invoke([&]() {
+    nice_agent_set_relay_retry(offer.agent, offer.stream_id, 1, TRUE);
+    NiceAddress lo = MakeAddress("127.0.0.1", 0);
+    assert(nice_agent_add_local_address(offer.agent, &lo));
+    assert(nice_agent_gather_candidates(offer.agent, offer.stream_id));
+  });
+  answer.Invoke([&]() {
+    nice_agent_set_relay_retry(answer.agent, answer.stream_id, 1, TRUE);
+    NiceAddress lo = MakeAddress("127.0.0.1", 0);
+    assert(nice_agent_add_local_address(answer.agent, &lo));
+    assert(nice_agent_gather_candidates(answer.agent, answer.stream_id));
+  });
+  assert(offer.WaitGatheringDone(5000));
+  assert(answer.WaitGatheringDone(5000));
+
+  std::string offer_ufrag, offer_pwd, answer_ufrag, answer_pwd;
+  NiceAddress offer_addr{}, answer_addr{};
+  offer.Invoke([&]() {
+    gchar *u = nullptr, *p = nullptr;
+    assert(nice_agent_get_local_credentials(offer.agent, offer.stream_id, &u, &p));
+    offer_ufrag = u; offer_pwd = p; g_free(u); g_free(p);
+    GSList* l = nice_agent_get_local_candidates(offer.agent, offer.stream_id, 1);
+    assert(l != nullptr);
+    offer_addr = static_cast<NiceCandidate*>(l->data)->addr;
+    g_slist_free_full(l, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+  answer.Invoke([&]() {
+    gchar *u = nullptr, *p = nullptr;
+    assert(nice_agent_get_local_credentials(answer.agent, answer.stream_id, &u, &p));
+    answer_ufrag = u; answer_pwd = p; g_free(u); g_free(p);
+    GSList* l = nice_agent_get_local_candidates(answer.agent, answer.stream_id, 1);
+    assert(l != nullptr);
+    answer_addr = static_cast<NiceCandidate*>(l->data)->addr;
+    g_slist_free_full(l, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+
+  // 3 completely independent relay legs (modeling UDP / TCP / TLS TURN relays).
+  const uint16_t oa_port = static_cast<uint16_t>(nice_address_get_port(&offer_addr));
+  const uint16_t aa_port = static_cast<uint16_t>(nice_address_get_port(&answer_addr));
+  LoopbackUdpRelay r1(oa_port, aa_port);
+  LoopbackUdpRelay r2(oa_port, aa_port);
+  LoopbackUdpRelay r3(oa_port, aa_port);
+  const NiceAddress offer_relays[3] = {
+      MakeAddress("127.0.0.1", r1.port_for_a()),
+      MakeAddress("127.0.0.1", r2.port_for_a()),
+      MakeAddress("127.0.0.1", r3.port_for_a()),
+  };
+  const NiceAddress answer_relays[3] = {
+      MakeAddress("127.0.0.1", r1.port_for_b()),
+      MakeAddress("127.0.0.1", r2.port_for_b()),
+      MakeAddress("127.0.0.1", r3.port_for_b()),
+  };
+
+  offer.Invoke([&]() {
+    assert(nice_agent_set_remote_credentials(offer.agent, offer.stream_id,
+                                             answer_ufrag.c_str(), answer_pwd.c_str()));
+    GSList* list = nullptr;
+    for (size_t idx = 0; idx < 3; ++idx) {
+      NiceCandidate* rel = nice_candidate_new(NICE_CANDIDATE_TYPE_RELAYED);
+      rel->stream_id = offer.stream_id;
+      rel->component_id = 1;
+      rel->transport = NICE_CANDIDATE_TRANSPORT_UDP;
+      rel->addr = rel->base_addr = offer_relays[idx];
+      rel->priority = static_cast<guint32>(30000 - idx * 5000);
+      g_snprintf(rel->foundation, NICE_CANDIDATE_MAX_FOUNDATION, "rel-o-%zu", idx);
+      rel->username = g_strdup(answer_ufrag.c_str());
+      rel->password = g_strdup(answer_pwd.c_str());
+      list = g_slist_append(list, rel);
+    }
+    assert(nice_agent_set_remote_candidates(offer.agent, offer.stream_id, 1, list) == 3);
+    g_slist_free_full(list, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+  answer.Invoke([&]() {
+    assert(nice_agent_set_remote_credentials(answer.agent, answer.stream_id,
+                                             offer_ufrag.c_str(), offer_pwd.c_str()));
+    GSList* list = nullptr;
+    for (size_t idx = 0; idx < 3; ++idx) {
+      NiceCandidate* rel = nice_candidate_new(NICE_CANDIDATE_TYPE_RELAYED);
+      rel->stream_id = answer.stream_id;
+      rel->component_id = 1;
+      rel->transport = NICE_CANDIDATE_TRANSPORT_UDP;
+      rel->addr = rel->base_addr = answer_relays[idx];
+      rel->priority = static_cast<guint32>(30000 - idx * 5000);
+      g_snprintf(rel->foundation, NICE_CANDIDATE_MAX_FOUNDATION, "rel-a-%zu", idx);
+      rel->username = g_strdup(offer_ufrag.c_str());
+      rel->password = g_strdup(offer_pwd.c_str());
+      list = g_slist_append(list, rel);
+    }
+    assert(nice_agent_set_remote_candidates(answer.agent, answer.stream_id, 1, list) == 3);
+    g_slist_free_full(list, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+
+  assert(offer.WaitReady(5000));
+  assert(answer.WaitReady(5000));
+  // Let background checks on all 3 distinct relays complete validation.
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+  NiceAddress hop1{};
+  offer.Invoke([&]() {
+    NiceCandidate *sl = nullptr, *sr = nullptr;
+    assert(nice_agent_get_selected_pair(offer.agent, offer.stream_id, 1, &sl, &sr));
+    assert(sl && sr);
+    hop1 = sr->addr;
+  });
+  SendAndVerifyBidirectional(offer, answer, "RELAY_HOP1");
+
+  // Retry #1: must switch both peers from hop1 -> hop2.
+  size_t offer_sel_before = 0;
+  size_t answer_sel_before = 0;
+  {
+    std::lock_guard<std::mutex> lk(offer.mu);
+    offer_sel_before = offer.selected_pair_count;
+  }
+  {
+    std::lock_guard<std::mutex> lk(answer.mu);
+    answer_sel_before = answer.selected_pair_count;
+  }
+  offer.Invoke([&]() {
+    assert(nice_agent_retry_relay(offer.agent, offer.stream_id, 1));
+  });
+  {
+    std::unique_lock<std::mutex> lk(offer.mu);
+    assert(offer.cv.wait_for(lk, std::chrono::milliseconds(5000),
+                             [&]() { return offer.selected_pair_count > offer_sel_before; }));
+  }
+  {
+    std::unique_lock<std::mutex> lk(answer.mu);
+    assert(answer.cv.wait_for(lk, std::chrono::milliseconds(5000),
+                              [&]() { return answer.selected_pair_count > answer_sel_before; }));
+  }
+  NiceAddress hop2{};
+  offer.Invoke([&]() {
+    NiceCandidate *sl = nullptr, *sr = nullptr;
+    assert(nice_agent_get_selected_pair(offer.agent, offer.stream_id, 1, &sl, &sr));
+    assert(sl && sr);
+    hop2 = sr->addr;
+  });
+  assert(!nice_address_equal(&hop2, &hop1));
+  SendAndVerifyBidirectional(offer, answer, "RELAY_HOP2");
+
+  // Retry #2: must cycle to hop3 (proving multi-relay > 1 retry works!).
+  {
+    std::lock_guard<std::mutex> lk(offer.mu);
+    offer_sel_before = offer.selected_pair_count;
+  }
+  {
+    std::lock_guard<std::mutex> lk(answer.mu);
+    answer_sel_before = answer.selected_pair_count;
+  }
+  offer.Invoke([&]() {
+    assert(nice_agent_retry_relay(offer.agent, offer.stream_id, 1));
+  });
+  {
+    std::unique_lock<std::mutex> lk(offer.mu);
+    assert(offer.cv.wait_for(lk, std::chrono::milliseconds(5000),
+                             [&]() { return offer.selected_pair_count > offer_sel_before; }));
+  }
+  {
+    std::unique_lock<std::mutex> lk(answer.mu);
+    assert(answer.cv.wait_for(lk, std::chrono::milliseconds(5000),
+                              [&]() { return answer.selected_pair_count > answer_sel_before; }));
+  }
+  NiceAddress hop3{};
+  offer.Invoke([&]() {
+    NiceCandidate *sl = nullptr, *sr = nullptr;
+    assert(nice_agent_get_selected_pair(offer.agent, offer.stream_id, 1, &sl, &sr));
+    assert(sl && sr);
+    hop3 = sr->addr;
+  });
+  assert(!nice_address_equal(&hop3, &hop1));
+  assert(!nice_address_equal(&hop3, &hop2));
+  SendAndVerifyBidirectional(offer, answer, "RELAY_HOP3");
+
+  // Retry #3: all 3 distinct relays exhausted -> must return FALSE (never loops back).
+  offer.Invoke([&]() {
+    assert(!nice_agent_retry_relay(offer.agent, offer.stream_id, 1));
+  });
+  SendAndVerifyBidirectional(offer, answer, "RELAY_HOP3_STABLE");
+
+  {
+    std::lock_guard<std::mutex> lk(offer.mu);
+    assert(!offer.ever_failed);
+  }
+  {
+    std::lock_guard<std::mutex> lk(answer.mu);
+    assert(!answer.ever_failed);
+  }
+  std::cout << "[PASS] TestMultiRelayFailoverEndToEnd (hop1 -> hop2 -> hop3 -> bounded exhaustion)"
+            << std::endl;
+}
+
+void TestResetDirectRecheck() {
+#ifndef NICE_AGENT_HAS_RESET_DIRECT_RECHECK
+#error "NICE_AGENT_HAS_RESET_DIRECT_RECHECK must be defined"
+#endif
+  static_assert(NICE_AGENT_HAS_RESET_DIRECT_RECHECK == 1,
+                "NICE_AGENT_HAS_RESET_DIRECT_RECHECK must equal 1");
+
+  // Short 250ms relay-upgrade window so direct_recheck becomes active quickly.
+  MainContextPeer offer(true, 250);
+  MainContextPeer answer(false, 250);
+
+  NiceAddress lo = MakeAddress("127.0.0.1", 0);
+  offer.Invoke([&]() {
+    assert(nice_agent_add_local_address(offer.agent, &lo));
+    assert(nice_agent_gather_candidates(offer.agent, offer.stream_id));
+  });
+  answer.Invoke([&]() {
+    assert(nice_agent_add_local_address(answer.agent, &lo));
+    assert(nice_agent_gather_candidates(answer.agent, answer.stream_id));
+  });
+  assert(offer.WaitGatheringDone(5000));
+  assert(answer.WaitGatheringDone(5000));
+
+  std::string ou, op, au, ap;
+  NiceAddress oaddr{}, aaddr{};
+  offer.Invoke([&]() {
+    gchar *u = nullptr, *p = nullptr;
+    assert(nice_agent_get_local_credentials(offer.agent, offer.stream_id, &u, &p));
+    ou = u; op = p; g_free(u); g_free(p);
+    GSList* l = nice_agent_get_local_candidates(offer.agent, offer.stream_id, 1);
+    oaddr = static_cast<NiceCandidate*>(l->data)->addr;
+    g_slist_free_full(l, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+  answer.Invoke([&]() {
+    gchar *u = nullptr, *p = nullptr;
+    assert(nice_agent_get_local_credentials(answer.agent, answer.stream_id, &u, &p));
+    au = u; ap = p; g_free(u); g_free(p);
+    GSList* l = nice_agent_get_local_candidates(answer.agent, answer.stream_id, 1);
+    aaddr = static_cast<NiceCandidate*>(l->data)->addr;
+    g_slist_free_full(l, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+
+  const uint16_t dead_port = ReserveUnusedUdpLoopbackPort();
+  offer.Invoke([&]() {
+    assert(nice_agent_set_remote_credentials(offer.agent, offer.stream_id, au.c_str(), ap.c_str()));
+    NiceCandidate* dead = nice_candidate_new(NICE_CANDIDATE_TYPE_HOST);
+    dead->stream_id = offer.stream_id; dead->component_id = 1;
+    dead->transport = NICE_CANDIDATE_TRANSPORT_UDP;
+    dead->addr = dead->base_addr = MakeAddress("127.0.0.1", dead_port);
+    dead->priority = 2130706431u;
+    g_strlcpy(dead->foundation, "dead-rechk", NICE_CANDIDATE_MAX_FOUNDATION);
+    dead->username = g_strdup(au.c_str()); dead->password = g_strdup(ap.c_str());
+
+    NiceCandidate* rel = nice_candidate_new(NICE_CANDIDATE_TYPE_RELAYED);
+    rel->stream_id = offer.stream_id; rel->component_id = 1;
+    rel->transport = NICE_CANDIDATE_TRANSPORT_UDP;
+    rel->addr = rel->base_addr = aaddr;
+    rel->priority = 16777215u;
+    g_strlcpy(rel->foundation, "rel-rechk", NICE_CANDIDATE_MAX_FOUNDATION);
+    rel->username = g_strdup(au.c_str()); rel->password = g_strdup(ap.c_str());
+
+    GSList* list = g_slist_append(g_slist_append(nullptr, dead), rel);
+    assert(nice_agent_set_remote_candidates(offer.agent, offer.stream_id, 1, list) == 2);
+    g_slist_free_full(list, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+  answer.Invoke([&]() {
+    assert(nice_agent_set_remote_credentials(answer.agent, answer.stream_id, ou.c_str(), op.c_str()));
+    NiceCandidate* rel = nice_candidate_new(NICE_CANDIDATE_TYPE_RELAYED);
+    rel->stream_id = answer.stream_id; rel->component_id = 1;
+    rel->transport = NICE_CANDIDATE_TRANSPORT_UDP;
+    rel->addr = rel->base_addr = oaddr;
+    rel->priority = 16777215u;
+    g_strlcpy(rel->foundation, "rel-o-rechk", NICE_CANDIDATE_MAX_FOUNDATION);
+    rel->username = g_strdup(ou.c_str()); rel->password = g_strdup(op.c_str());
+    GSList* list = g_slist_append(nullptr, rel);
+    assert(nice_agent_set_remote_candidates(answer.agent, answer.stream_id, 1, list) == 1);
+    g_slist_free_full(list, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+
+  assert(offer.WaitReady(3500));
+  assert(answer.WaitReady(3500));
+
+  // Wait for initial 250ms relay_upgrade_deadline to expire and for the dead direct
+  // pair to settle into FAILED so direct_recheck can schedule it.
+  // First call nice_agent_reset_direct_recheck with an invalid stream ID (safe no-op).
+  nice_agent_reset_direct_recheck(offer.agent, 9999);
+
+  // Wait until the initial dead direct pair finishes failing or recheck admits it.
+  bool first_recheck_ok = false;
+  for (int attempt = 0; attempt < 40 && !first_recheck_ok; ++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    offer.Invoke([&]() {
+      if (nice_agent_recheck_direct(offer.agent, offer.stream_id, 1, FALSE) >= 1)
+        first_recheck_ok = true;
+    });
+  }
+  assert(first_recheck_ok);
+
+  // Immediate back-to-back recheck must be blocked by active window/cooldown.
+  offer.Invoke([&]() {
+    assert(nice_agent_recheck_direct(offer.agent, offer.stream_id, 1, FALSE) == 0);
+  });
+
+  // Reset + recheck 3 more times (4 total attempts > old lifetime cap of 2!).
+  for (int cycle = 0; cycle < 3; ++cycle) {
+    nice_agent_reset_direct_recheck(offer.agent, offer.stream_id);
+    guint scheduled = 0;
+    offer.Invoke([&]() {
+      scheduled = nice_agent_recheck_direct(offer.agent, offer.stream_id, 1, FALSE);
+    });
+    assert(scheduled >= 1);
+  }
+
+  std::cout << "[PASS] TestResetDirectRecheck (4 reset+recheck cycles > prior 2-attempt cap)"
+            << std::endl;
+}
+
+void TestStandalonePromoteReplacesDirectAndRemoteRelayFallback() {
+  MainContextPeer offer(true, 15000);
+  MainContextPeer answer(false, 15000);
+
+  // Answer gathers two local UDP HOST sockets: [0] initial direct, [1] post-rebind direct.
+  NiceAddress lo = MakeAddress("127.0.0.1", 0);
+  offer.Invoke([&]() {
+    assert(nice_agent_add_local_address(offer.agent, &lo));
+    assert(nice_agent_gather_candidates(offer.agent, offer.stream_id));
+  });
+  answer.Invoke([&]() {
+    assert(nice_agent_add_local_address(answer.agent, &lo));
+    assert(nice_agent_add_local_address(answer.agent, &lo));
+    assert(nice_agent_gather_candidates(answer.agent, answer.stream_id));
+  });
+  assert(offer.WaitGatheringDone(5000));
+  assert(answer.WaitGatheringDone(5000));
+
+  std::string ou, op, au, ap;
+  NiceCandidate* offer_host = nullptr;
+  std::vector<NiceCandidate*> answer_hosts;
+  offer.Invoke([&]() {
+    gchar *u = nullptr, *p = nullptr;
+    assert(nice_agent_get_local_credentials(offer.agent, offer.stream_id, &u, &p));
+    ou = u; op = p; g_free(u); g_free(p);
+    GSList* l = nice_agent_get_local_candidates(offer.agent, offer.stream_id, 1);
+    offer_host = nice_candidate_copy(static_cast<NiceCandidate*>(l->data));
+    g_slist_free_full(l, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+  answer.Invoke([&]() {
+    gchar *u = nullptr, *p = nullptr;
+    assert(nice_agent_get_local_credentials(answer.agent, answer.stream_id, &u, &p));
+    au = u; ap = p; g_free(u); g_free(p);
+    GSList* l = nice_agent_get_local_candidates(answer.agent, answer.stream_id, 1);
+    for (GSList* i = l; i; i = i->next) {
+      auto* c = static_cast<NiceCandidate*>(i->data);
+      if (c->type == NICE_CANDIDATE_TYPE_HOST && c->transport == NICE_CANDIDATE_TRANSPORT_UDP)
+        answer_hosts.push_back(nice_candidate_copy(c));
+    }
+    g_slist_free_full(l, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+  assert(answer_hosts.size() >= 2);
+
+  // Set up an alive peer-side relay via LoopbackUdpRelay (offer has NO local TURN!).
+  LoopbackUdpRelay peer_turn(
+      static_cast<uint16_t>(nice_address_get_port(&offer_host->addr)),
+      static_cast<uint16_t>(nice_address_get_port(&answer_hosts[0]->addr)));
+  const NiceAddress peer_relay_for_offer = MakeAddress("127.0.0.1", peer_turn.port_for_a());
+  const NiceAddress peer_relay_for_answer = MakeAddress("127.0.0.1", peer_turn.port_for_b());
+
+  // Phase 1: Establish direct P2P on (offer_host <-> answer_hosts[0]) with peer relay present.
+  offer.Invoke([&]() {
+    assert(nice_agent_set_remote_credentials(offer.agent, offer.stream_id, au.c_str(), ap.c_str()));
+    NiceCandidate* dir = nice_candidate_copy(answer_hosts[0]);
+    dir->username = g_strdup(au.c_str()); dir->password = g_strdup(ap.c_str());
+    NiceCandidate* rel = nice_candidate_new(NICE_CANDIDATE_TYPE_RELAYED);
+    rel->stream_id = offer.stream_id; rel->component_id = 1;
+    rel->transport = NICE_CANDIDATE_TRANSPORT_UDP;
+    rel->addr = rel->base_addr = peer_relay_for_offer;
+    rel->priority = 16777215u;
+    g_strlcpy(rel->foundation, "peer-turn", NICE_CANDIDATE_MAX_FOUNDATION);
+    rel->username = g_strdup(au.c_str()); rel->password = g_strdup(ap.c_str());
+    GSList* list = g_slist_append(g_slist_append(nullptr, dir), rel);
+    assert(nice_agent_set_remote_candidates(offer.agent, offer.stream_id, 1, list) == 2);
+    g_slist_free_full(list, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+  answer.Invoke([&]() {
+    assert(nice_agent_set_remote_credentials(answer.agent, answer.stream_id, ou.c_str(), op.c_str()));
+    NiceCandidate* dir = nice_candidate_copy(offer_host);
+    dir->username = g_strdup(ou.c_str()); dir->password = g_strdup(op.c_str());
+    NiceCandidate* rel = nice_candidate_new(NICE_CANDIDATE_TYPE_RELAYED);
+    rel->stream_id = answer.stream_id; rel->component_id = 1;
+    rel->transport = NICE_CANDIDATE_TRANSPORT_UDP;
+    rel->addr = rel->base_addr = peer_relay_for_answer;
+    rel->priority = 16777215u;
+    g_strlcpy(rel->foundation, "peer-turn-a", NICE_CANDIDATE_MAX_FOUNDATION);
+    rel->username = g_strdup(ou.c_str()); rel->password = g_strdup(op.c_str());
+    GSList* list = g_slist_append(g_slist_append(nullptr, dir), rel);
+    assert(nice_agent_set_remote_candidates(answer.agent, answer.stream_id, 1, list) == 2);
+    g_slist_free_full(list, reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  });
+  assert(offer.WaitReady(5000));
+  assert(answer.WaitReady(5000));
+  NiceAddress initial_answer_addr{};
+  nice_address_init(&initial_answer_addr);
+  offer.Invoke([&]() {
+    NiceCandidate *sl = nullptr, *sr = nullptr;
+    assert(nice_agent_get_selected_pair(offer.agent, offer.stream_id, 1, &sl, &sr));
+    assert(sl && sr);
+    assert(sl->type == NICE_CANDIDATE_TYPE_HOST && sr->type != NICE_CANDIDATE_TYPE_RELAYED);
+    assert(nice_address_equal(&sl->addr, &offer_host->addr));
+    initial_answer_addr = sr->addr;
+  });
+  const NiceAddress replacement_answer_addr =
+      nice_address_equal(&initial_answer_addr, &answer_hosts[0]->addr)
+          ? answer_hosts[1]->addr
+          : answer_hosts[0]->addr;
+  SendAndVerifyBidirectional(offer, answer, "BEFORE_CONTRACK_WIPE");
+
+  // Phase 2 (Hook 1): Trigger PreferUdpRelay fallback with NO local TURN on offer.
+  // Must activate (local=HOST, remote=RELAYED), switch BOTH offer AND answer
+  // (even though controlled answer still has relay_fallback_mode == 0!), and
+  // preserve answer's low relay priority so Phase 3 upgrades cleanly back to P2P!
+  offer.Invoke([&]() {
+    assert(nice_agent_set_relay_fallback(offer.agent, offer.stream_id, 1, 1));
+  });
+  assert(offer.WaitSelectedPair(peer_relay_for_answer, peer_relay_for_offer, 5000));
+  {
+    std::unique_lock<std::mutex> lk(answer.mu);
+    assert(answer.cv.wait_for(lk, std::chrono::milliseconds(5000), [&]() {
+      return nice_address_equal(&answer.selected_remote_addr, &peer_relay_for_answer);
+    }));
+  }
+  offer.Invoke([&]() {
+    NiceCandidate *sl = nullptr, *sr = nullptr;
+    assert(nice_agent_get_selected_pair(offer.agent, offer.stream_id, 1, &sl, &sr));
+    assert(sl && sr);
+    assert(sr->type == NICE_CANDIDATE_TYPE_RELAYED);
+    assert(nice_address_equal(&sl->base_addr, &offer_host->addr));
+    assert(nice_address_equal(&sr->addr, &peer_relay_for_offer));
+  });
+  SendAndVerifyBidirectional(offer, answer, "REMOTE_RELAY_FALLBACK_ALIVE");
+
+  // Phase 3 (Hook 2): Return to Auto (mode=0) so a direct pair is selected again,
+  // then simulate mid-session standalone re-punch replacing the existing direct pair
+  // with a brand-new extra punch socket -> replacement_answer_addr!
+  offer.Invoke([&]() {
+    assert(nice_agent_set_relay_fallback(offer.agent, offer.stream_id, 1, 0));
+  });
+  {
+    std::unique_lock<std::mutex> lk(offer.mu);
+    assert(offer.cv.wait_for(lk, std::chrono::milliseconds(5000), [&]() {
+      return !nice_address_equal(&offer.selected_remote_addr, &peer_relay_for_offer);
+    }));
+  }
+  NiceAddress direct_before_replace{};
+  nice_address_init(&direct_before_replace);
+  offer.Invoke([&]() {
+    NiceCandidate *sl = nullptr, *sr = nullptr;
+    assert(nice_agent_get_selected_pair(offer.agent, offer.stream_id, 1, &sl, &sr));
+    assert(sl && sr);
+    assert(sr->type != NICE_CANDIDATE_TYPE_RELAYED);
+    direct_before_replace = sr->addr;
+  });
+  const NiceAddress target_answer_addr =
+      nice_address_equal(&direct_before_replace, &answer_hosts[0]->addr)
+          ? answer_hosts[1]->addr
+          : answer_hosts[0]->addr;
+  (void)replacement_answer_addr;
+
+  NiceAddress promoted_local{};
+  nice_address_init(&promoted_local);
+  offer.Invoke([&]() {
+    gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+    assert(nice_agent_punch_set_standalone(offer.agent, offer.stream_id, 1, TRUE, deadline));
+    guint64 h = nice_agent_punch_open_v1(offer.agent, offer.stream_id, 1, 7,
+                                         &offer_host->addr, TRUE, &promoted_local);
+    assert(h != 0);
+    assert(nice_agent_punch_promote_peer(offer.agent, offer.stream_id, 1, 7, h,
+                                         &target_answer_addr, TRUE));
+  });
+  assert(offer.WaitSelectedPair(promoted_local, target_answer_addr, 5000));
+  assert(answer.WaitSelectedPair(target_answer_addr, promoted_local, 5000));
+  SendAndVerifyBidirectional(offer, answer, "STANDALONE_DIRECT_REPLACED");
+
+  offer.Invoke([&]() {
+    nice_agent_punch_stop(offer.agent, offer.stream_id, 1, 7, TRUE);
+  });
+  nice_candidate_free(offer_host);
+  for (auto* c : answer_hosts) nice_candidate_free(c);
+
+  std::cout << "[PASS] TestStandalonePromoteReplacesDirectAndRemoteRelayFallback "
+               "(remote-relay fallback + standalone direct-to-direct replacement OK)"
+            << std::endl;
+}
+
 }  // namespace
 
 int main() {
@@ -789,6 +1614,11 @@ int main() {
   TestAddPortmappedCandidate();
   TestPunchExtendDeadline();
   TestSelectBetterDirectPairEndToEnd();
+  TestEcmp16IpWhitelist();
+  TestFastBoundedRelayNominationAndUpgrade();
+  TestMultiRelayFailoverEndToEnd();
+  TestResetDirectRecheck();
+  TestStandalonePromoteReplacesDirectAndRemoteRelayFallback();
   std::cout << "ALL LIBNICE RESILIENCE TESTS PASSED!" << std::endl;
   return 0;
 }

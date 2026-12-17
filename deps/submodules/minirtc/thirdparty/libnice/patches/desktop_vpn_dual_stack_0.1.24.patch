@@ -87,10 +87,10 @@ index 7427e0e..52500d6 100644
      length = 0;
      for (i = local_addresses;
 diff --git a/agent/component.c b/agent/component.c
-index 0ba83b4..28ed7a9 100644
+index 300f191..55fbc7f 100644
 --- a/agent/component.c
 +++ b/agent/component.c
-@@ -534,8 +534,8 @@ nice_component_restart (NiceComponent *cmp, NiceAgent *agent)
+@@ -539,8 +539,8 @@ nice_component_restart (NiceComponent *cmp, NiceAgent *agent)
    cmp->direct_recheck_next = 0;
    cmp->direct_recheck_remaining = 0;
    cmp->direct_recheck_count = 0;
@@ -102,10 +102,10 @@ index 0ba83b4..28ed7a9 100644
    cmp->direct_check_valid = FALSE;
    cmp->path_preference = NICE_PATH_NONE;
 diff --git a/agent/component.h b/agent/component.h
-index cd8189f..bbf4d79 100644
+index f54d215..24445e1 100644
 --- a/agent/component.h
 +++ b/agent/component.h
-@@ -188,8 +188,8 @@ struct _NiceComponent {
+@@ -193,8 +193,8 @@ struct _NiceComponent {
    NiceDirectPath path_hint;
    NicePathPreference path_preference;
    gboolean path_check_used;
@@ -117,7 +117,7 @@ index cd8189f..bbf4d79 100644
    gint64 ready_wait_started;
    gint64 ready_status_last_log;
 diff --git a/agent/conncheck.c b/agent/conncheck.c
-index 3c0c7c9..8f53efa 100644
+index 2adc618..64a7ac6 100644
 --- a/agent/conncheck.c
 +++ b/agent/conncheck.c
 @@ -797,47 +797,66 @@ priv_prefer_reconnect_path (NiceAgent *agent, NiceStream *stream,
@@ -209,10 +209,59 @@ index 3c0c7c9..8f53efa 100644
      stun_sent = priv_conn_check_initiate (agent, pair);
      priv_print_conn_check_lists (agent, G_STRFUNC,
 diff --git a/agent/interfaces.c b/agent/interfaces.c
-index a0256f1..60e5f08 100644
+index a0256f1..9a06e95 100644
 --- a/agent/interfaces.c
 +++ b/agent/interfaces.c
-@@ -986,6 +986,211 @@ linux_interface_is_wired (int sock, const char *name)
+@@ -242,6 +242,22 @@ add_ip_to_list (GList *list, gchar *ip, gboolean append)
+     return g_list_prepend (list, ip);
+ }
+ 
++#ifdef IGNORED_IFACE_PREFIX
++static gboolean
++unix_is_benchmark_address (const struct sockaddr *addr)
++{
++  const struct sockaddr_in *ipv4;
++
++  if (!addr || addr->sa_family != AF_INET)
++    return FALSE;
++
++  /* RFC 2544 198.18.0.0/15, also used by synthetic proxy TUN interfaces.
++   * Keep RFC 5737 (192.0.2/24, 198.51.100/24, 203.0.113/24) untouched. */
++  ipv4 = (const struct sockaddr_in *) addr;
++  return (ntohl (ipv4->sin_addr.s_addr) & 0xfffe0000u) == 0xc6120000u;
++}
++#endif
++
+ static GList *
+ get_local_ips_ioctl (gboolean include_loopback)
+ {
+@@ -335,6 +351,12 @@ get_local_ips_ioctl (gboolean include_loopback)
+ 
+     if (ignored)
+       continue;
++    if (unix_is_benchmark_address (&ifr->ifr_addr)) {
++      nice_debug ("Ignoring RFC 2544 benchmark address %s on interface %s",
++          addr_string, ifr->ifr_name);
++      g_free (addr_string);
++      continue;
++    }
+ #endif
+ 
+     if (nice_interfaces_is_private_ip (&ifr->ifr_addr)) {
+@@ -536,6 +558,12 @@ nice_interfaces_get_local_ips (gboolean include_loopback)
+ 
+     if (ignored)
+       continue;
++    if (unix_is_benchmark_address (ifa->ifa_addr)) {
++      nice_debug ("Ignoring RFC 2544 benchmark address %s on interface %s",
++          addr_string, ifa->ifa_name);
++      g_free (addr_string);
++      continue;
++    }
+ #endif
+ 
+     if (nice_interfaces_is_private_ip (ifa->ifa_addr))
+@@ -986,6 +1014,211 @@ linux_interface_is_wired (int sock, const char *name)
  }
  #endif
  
@@ -446,10 +495,10 @@ index 69ca1ec..1aeacc0 100644
    return result;
  }
 diff --git a/agent/stream.c b/agent/stream.c
-index 82857f6..ed8c055 100644
+index 82857f6..8d79f16 100644
 --- a/agent/stream.c
 +++ b/agent/stream.c
-@@ -46,47 +46,88 @@
+@@ -46,47 +46,117 @@
  #include "stream.h"
  
  static gboolean
@@ -463,11 +512,26 @@ index 82857f6..ed8c055 100644
    return FALSE;
  }
  
++static gboolean
++address_is_benchmark_v4 (const NiceAddress *address)
++{
++  const guint8 *b;
++
++  if (!address || nice_address_ip_version (address) != 4)
++    return FALSE;
++
++  /* RFC 2544 198.18.0.0/15, also used by synthetic proxy TUN interfaces. */
++  b = (const guint8 *) &address->s.ip4.sin_addr.s_addr;
++  return b[0] == 198 && (b[1] & 0xfe) == 18;
++}
++
 +static guint
 +address_interface_tier (const NiceStream *stream, const NiceAddress *address)
 +{
 +  if (!stream || !address)
 +    return 1;
++  if (address_is_benchmark_v4 (address))
++    return 0; /* RFC 2544 synthetic proxy TUN */
 +  if (is_address_in_list (stream->wired_addresses, address))
 +    return 3; /* Physical Wired Ethernet */
 +  if (is_address_in_list (stream->wifi_addresses, address))
@@ -480,7 +544,9 @@ index 82857f6..ed8c055 100644
 +gboolean
 +nice_stream_is_vpn_address (const NiceStream *stream, const NiceAddress *address)
 +{
-+  return stream && address && is_address_in_list (stream->vpn_addresses, address);
++  return stream && address &&
++      (address_is_benchmark_v4 (address) ||
++       is_address_in_list (stream->vpn_addresses, address));
 +}
 +
  static gint
@@ -501,18 +567,26 @@ index 82857f6..ed8c055 100644
  
    g_slist_free_full (stream->wired_addresses, (GDestroyNotify) nice_address_free);
    stream->wired_addresses = NULL;
--  nice_interfaces_add_wired_indices (wired_indices);
 +  g_slist_free_full (stream->wifi_addresses, (GDestroyNotify) nice_address_free);
 +  stream->wifi_addresses = NULL;
 +  g_slist_free_full (stream->vpn_addresses, (GDestroyNotify) nice_address_free);
 +  stream->vpn_addresses = NULL;
- 
-+  nice_interfaces_add_wired_indices (wired_indices);
++
+   nice_interfaces_add_wired_indices (wired_indices);
 +  nice_interfaces_add_wifi_and_vpn_indices (wifi_indices, vpn_indices);
+ 
++  gboolean has_benchmark = FALSE;
++  for (GSList *i = addresses; i; i = i->next) {
++    if (address_is_benchmark_v4 (i->data)) {
++      has_benchmark = TRUE;
++      break;
++    }
++  }
  
    /* If no interface could be classified, retain the original gather order. */
 -  if (g_hash_table_size (wired_indices) == 0) {
-+  if (g_hash_table_size (wired_indices) == 0 &&
++  if (!has_benchmark &&
++      g_hash_table_size (wired_indices) == 0 &&
 +      g_hash_table_size (wifi_indices) == 0 &&
 +      g_hash_table_size (vpn_indices) == 0) {
      g_hash_table_unref (wired_indices);
@@ -524,7 +598,10 @@ index 82857f6..ed8c055 100644
      guint index = nice_interfaces_get_if_index_by_addr (i->data);
 -    if (g_hash_table_contains (wired_indices, GUINT_TO_POINTER (index)))
 +    gpointer key = GUINT_TO_POINTER (index);
-+    if (g_hash_table_contains (wired_indices, key))
++    if (address_is_benchmark_v4 (i->data))
++      stream->vpn_addresses = g_slist_prepend (stream->vpn_addresses,
++          nice_address_dup (i->data));
++    else if (g_hash_table_contains (wired_indices, key))
        stream->wired_addresses = g_slist_prepend (stream->wired_addresses,
            nice_address_dup (i->data));
 +    else if (g_hash_table_contains (wifi_indices, key))
@@ -549,7 +626,7 @@ index 82857f6..ed8c055 100644
  }
  
  guint32
-@@ -94,11 +135,20 @@ nice_stream_ice_priority (NiceStream *stream, const NiceCandidate *candidate,
+@@ -94,11 +164,20 @@ nice_stream_ice_priority (NiceStream *stream, const NiceCandidate *candidate,
      gboolean reliable, gboolean nat_assisted)
  {
    guint32 priority = nice_candidate_ice_priority (candidate, reliable, nat_assisted);
@@ -575,7 +652,7 @@ index 82857f6..ed8c055 100644
    return priority;
  }
  
-@@ -251,6 +301,8 @@ nice_stream_finalize (GObject *obj)
+@@ -251,6 +330,8 @@ nice_stream_finalize (GObject *obj)
  
    g_free (stream->name);
    g_slist_free_full (stream->wired_addresses, (GDestroyNotify) nice_address_free);

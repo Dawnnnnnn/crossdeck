@@ -867,6 +867,33 @@ void TestRefreshLocalInterfacesHotplugAndGuards() {
             << ", mock_stun_served=" << stun_srv.requests_served() << ")" << std::endl;
 }
 
+void TestRfc2544BenchmarkFilterAndResetHook() {
+#ifndef NICE_AGENT_HAS_RESET_DIRECT_RECHECK
+#error "NICE_AGENT_HAS_RESET_DIRECT_RECHECK must be defined"
+#endif
+  // Verify nice_interfaces_get_local_ips(FALSE) never leaks RFC 2544 198.18.0.0/15
+  // synthetic proxy TUN addresses when virtual-interface filtering is active.
+  GList* os_ips = nice_interfaces_get_local_ips(FALSE);
+  for (GList* it = os_ips; it != nullptr; it = it->next) {
+    const char* s = static_cast<const char*>(it->data);
+    if (!s || !*s) continue;
+    NiceAddress a;
+    nice_address_init(&a);
+    if (!nice_address_set_from_string(&a, s)) continue;
+    if (nice_address_ip_version(&a) == 4) {
+      const uint32_t ip = ntohl(a.s.ip4.sin_addr.s_addr);
+      assert((ip & 0xfffe0000u) != 0xc6120000u);
+    }
+  }
+  g_list_free_full(os_ips, g_free);
+
+  // Verify nice_agent_reset_direct_recheck safely accepts valid & invalid streams.
+  MainContextPeer peer(true);
+  nice_agent_reset_direct_recheck(peer.agent, peer.stream_id);
+  nice_agent_reset_direct_recheck(peer.agent, 99999);
+  std::cout << "[PASS] TestRfc2544BenchmarkFilterAndResetHook" << std::endl;
+}
+
 }  // namespace
 
 int main() {
@@ -875,6 +902,7 @@ int main() {
   TestPunchSendTtlIpv6();
   TestRefreshLocalInterfacesAlreadyGathered();
   TestRefreshLocalInterfacesHotplugAndGuards();
+  TestRfc2544BenchmarkFilterAndResetHook();
   std::cout << "ALL libnice_top1_test PASSED" << std::endl;
   return 0;
 }

@@ -1,5 +1,5 @@
 diff --git a/agent/component.c b/agent/component.c
-index 28ed7a9..1f23288 100644
+index 55fbc7f..6292ca3 100644
 --- a/agent/component.c
 +++ b/agent/component.c
 @@ -527,6 +527,7 @@ nice_component_restart (NiceComponent *cmp, NiceAgent *agent)
@@ -10,7 +10,7 @@ index 28ed7a9..1f23288 100644
    cmp->relay_fallback_mode = 0;
    cmp->relay_upgrade_deadline = 0;
    cmp->relay_upgrade_next_retry = 0;
-@@ -1219,6 +1220,7 @@ nice_component_init (NiceComponent *component)
+@@ -1224,6 +1225,7 @@ nice_component_init (NiceComponent *component)
    g_queue_init (&component->incoming_checks);
  
    component->have_local_consent = TRUE;
@@ -19,23 +19,23 @@ index 28ed7a9..1f23288 100644
  /* Maximum size of a UDP packet’s payload, as the packet’s length field is 16b
   * wide. */
 diff --git a/agent/component.h b/agent/component.h
-index bbf4d79..0c3bf4a 100644
+index 24445e1..67c7894 100644
 --- a/agent/component.h
 +++ b/agent/component.h
 @@ -177,6 +177,8 @@ struct _NiceComponent {
    GSList *punch_endpoints; /* owned registry, sockets owned by sources */
    gboolean punch_standalone;
    gint64 punch_standalone_deadline;
-+  NiceAddress punch_allowed_ips[8];
++  NiceAddress punch_allowed_ips[16];
 +  guint n_punch_allowed_ips;
    guint8 relay_fallback_mode; /* 0=Auto(P2P), 1=PreferUdpRelay, 2=PreferTcpTlsRelay */
    gint64 relay_upgrade_deadline; /* zero until first relay selection */
    gint64 relay_upgrade_next_retry;
 diff --git a/agent/conncheck.c b/agent/conncheck.c
-index 8f53efa..0b5ad2d 100644
+index 64a7ac6..1d9dc14 100644
 --- a/agent/conncheck.c
 +++ b/agent/conncheck.c
-@@ -1471,7 +1471,8 @@ priv_conn_check_tick_stream_nominate (NiceAgent *agent, NiceStream *stream)
+@@ -1567,7 +1567,8 @@ priv_conn_check_tick_stream_nominate (NiceAgent *agent, NiceStream *stream)
                 nice_punch_standalone_active (agent, component)) &&
                !agent->force_relay && !agent->reliable &&
                stream->n_components == 1 &&
@@ -45,7 +45,7 @@ index 8f53efa..0b5ad2d 100644
                priv_is_direct_upgrade (component, this_component_pair)) {
              /* A validated direct UDP path, including srflx/prflx, can be
               * nominated without waiting for a second pair or TURN timeout. */
-@@ -2221,7 +2222,9 @@ nice_socket_has_compatible_transport (NiceSocket *socket,
+@@ -2317,7 +2318,9 @@ nice_socket_has_compatible_transport (NiceSocket *socket,
  
    switch (socket->type) {
      case NICE_SOCKET_TYPE_TCP_BSD:
@@ -56,7 +56,7 @@ index 8f53efa..0b5ad2d 100644
          *transport = NICE_CANDIDATE_TRANSPORT_TCP_PASSIVE;
        else
          *transport = NICE_CANDIDATE_TRANSPORT_TCP_ACTIVE;
-@@ -2267,6 +2270,8 @@ local_candidate_and_socket_compatible (NiceAgent *agent,
+@@ -2363,6 +2366,8 @@ local_candidate_and_socket_compatible (NiceAgent *agent,
      if (ret && transport == NICE_CANDIDATE_TRANSPORT_TCP_ACTIVE &&
          nice_address_get_port (&lcand->addr) > 0)
        ret = (lc->sockptr == socket);
@@ -65,7 +65,7 @@ index 8f53efa..0b5ad2d 100644
    } else if (socket->type == NICE_SOCKET_TYPE_UDP_TURN)
      /* Socket of type udp-turn will match a unique local candidate
       * by its sockptr value. An an udp-turn socket doesn't carry enough
-@@ -2773,11 +2778,14 @@ void conn_check_update_check_list_state_for_ready (NiceAgent *agent,
+@@ -2890,11 +2895,14 @@ void conn_check_update_check_list_state_for_ready (NiceAgent *agent,
          agent->nomination_mode == NICE_NOMINATION_MODE_REGULAR &&
          !agent->force_relay && stream->n_components == 1 &&
          local && remote && local->sockptr &&
@@ -84,7 +84,7 @@ index 8f53efa..0b5ad2d 100644
  
      priv_report_ready_status (agent, stream, component, valid, nominated,
          pending, pending == 0 ? READY_STATUS_COMPLETE :
-@@ -3035,7 +3043,8 @@ static CandidateCheckPair *priv_conn_check_add_for_candidate_pair_matched (
+@@ -3153,7 +3161,8 @@ static CandidateCheckPair *priv_conn_check_add_for_candidate_pair_matched (
    pair = priv_add_new_check_pair (agent, stream_id, component,
        (NiceCandidateImpl *) local, (NiceCandidateImpl *) remote, initial_state);
    if (pair && !(component->state == NICE_COMPONENT_STATE_READY &&
@@ -94,7 +94,7 @@ index 8f53efa..0b5ad2d 100644
          (priv_relay_upgrade_active (agent, component) ||
           nice_punch_standalone_active (agent, component))) ||
         (priv_can_recheck (agent, component) && priv_is_direct_upgrade (component, pair))))) {
-@@ -3140,19 +3149,27 @@ gboolean conn_check_trigger_candidate_pair (NiceAgent *agent,
+@@ -3258,19 +3267,27 @@ gboolean conn_check_trigger_candidate_pair (NiceAgent *agent,
      return TRUE;
    }
  
@@ -133,7 +133,7 @@ index 8f53efa..0b5ad2d 100644
    return TRUE;
  }
  
-@@ -3222,8 +3239,12 @@ nice_agent_set_relay_fallback (NiceAgent *agent, guint stream_id,
+@@ -3340,8 +3357,12 @@ nice_agent_set_relay_fallback (NiceAgent *agent, guint stream_id,
        for (i = stream->conncheck_list; i; i = i->next) {
          CandidateCheckPair *p = i->data;
          if (priv_is_direct_upgrade (component, p) && !p->succeeded_pair &&
@@ -483,7 +483,7 @@ index 1aeacc0..144bdca 100644
      const NiceAddress *from, const guint8 *bytes, gsize len) {
    GSList *i;
 diff --git a/agent/punch.h b/agent/punch.h
-index b40ef85..31c1c04 100644
+index 9e2f7c7..1cc310e 100644
 --- a/agent/punch.h
 +++ b/agent/punch.h
 @@ -8,7 +8,7 @@
@@ -499,7 +499,7 @@ index b40ef85..31c1c04 100644
  gboolean nice_agent_punch_promote_peer (NiceAgent *agent, guint stream_id,
      guint component_id, guint64 generation, guint64 handle,
      const NiceAddress *remote, gboolean allow_new_remote);
-+/* Whitelist up to 8 additional peer egress IPs (port ignored) for
++/* Whitelist up to 16 additional peer egress IPs (port ignored) for
 + * nice_agent_punch_promote_peer(..., allow_new_remote=TRUE). Rejects TURN and
 + * RELAYED addresses. Must be called on agent->main_context. */
 +gboolean nice_agent_punch_allow_peer_ip (NiceAgent *agent, guint stream_id,
@@ -515,10 +515,10 @@ index b40ef85..31c1c04 100644
  gboolean nice_agent_set_relay_fallback (NiceAgent *agent, guint stream_id,
      guint component_id, guint8 mode);
 diff --git a/nice/libnice.sym b/nice/libnice.sym
-index 28b8d46..5a3316e 100644
+index 9072fd2..25fdb6a 100644
 --- a/nice/libnice.sym
 +++ b/nice/libnice.sym
-@@ -190,4 +190,6 @@ nice_agent_punch_set_standalone
+@@ -193,4 +193,6 @@ nice_agent_punch_set_standalone
  nice_agent_punch_open_v1
  nice_agent_punch_close_endpoint
  nice_agent_punch_promote_peer

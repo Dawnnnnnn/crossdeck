@@ -59,18 +59,18 @@ package("libnice")
     add_configs("p2p_enhanced_revision", {description = "Enhanced P2P v2 punch, standalone IPv6 and runtime relay fallback", default = "bbbda5cd69f4", type = "string", readonly = true})
     if is_plat("windows", "linux", "macosx") then
         add_patches("0.1.24", path.join(os.scriptdir(), "patches", "desktop_vpn_dual_stack_0.1.24.patch"),
-            "a3db449ffda669536c5d96e4f86738cf2545e0ea847c6047e647dd23c04cefbb")
-        add_configs("desktop_vpn_dual_stack_revision", {description = "Desktop dual-stack IPv6 preference and VPN interface deprioritization", default = "a3db449ffda6", type = "string", readonly = true})
+            "10dac6816444774f2c1786e6b64496dfad63b7ff32a2002721152181d418e1cc")
+        add_configs("desktop_vpn_dual_stack_revision", {description = "Desktop dual-stack IPv6 preference, VPN deprioritization and RFC 2544 benchmark filter", default = "10dac6816444", type = "string", readonly = true})
     end
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "tcp_punch_0.1.24.patch"),
-        "f583278341ba352143d587b6a213c85649f025724a948f0bc80791e7c2a85763")
-    add_configs("tcp_punch_revision", {description = "TCP simultaneous open P2P injection and multi-egress peer IP whitelist", default = "f583278341ba", type = "string", readonly = true})
+        "72608cdda6b7c2a39eff4cbc49254e8c6df5bed1e5d5d62e19b4078b4fb3bbeb")
+    add_configs("tcp_punch_revision", {description = "TCP simultaneous open P2P injection and 16-IP multi-egress peer whitelist", default = "72608cdda6b7", type = "string", readonly = true})
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "nat_resilience_0.1.24.patch"),
-        "370385e71d731df72714b03b3ffcc5ac20d24fc9a9b031e986de7ccef97e863a")
-    add_configs("nat_resilience_revision", {description = "UDP ICMP error immunity, portmapped candidate injection, deadline extension and better-pair re-nomination", default = "370385e71d73", type = "string", readonly = true})
+        "dcbe45301dde96ad280d9d469ffe68f021e8217f477529379fb1b951dd0fed03")
+    add_configs("nat_resilience_revision", {description = "UDP ICMP error immunity, bounded initial relay nomination, multi-relay failover, direct recheck reset and better-pair re-nomination", default = "dcbe45301dde", type = "string", readonly = true})
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "top1_nat_mastery_0.1.24.patch"),
-        "63d0b67154a2e5be153fd0d3f39c236a6aba77cb934880810acbdf15454d8474")
-    add_configs("top1_nat_mastery_revision", {description = "TTL-limited punch probe send and make-before-break hotplug local interface refresh", default = "63d0b67154a2", type = "string", readonly = true})
+        "1534d4c3747efc60ca50d7c0d54455885ff396d28ac0561ec6118170efc2fd26")
+    add_configs("top1_nat_mastery_revision", {description = "TTL-limited punch probe send and make-before-break hotplug local interface refresh", default = "1534d4c3747e", type = "string", readonly = true})
     if is_plat("macosx") then
         add_frameworks("SystemConfiguration", "CoreFoundation")
     end
