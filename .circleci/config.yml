@@ -46,11 +46,19 @@ commands:
 
             if [[ ! -x "${INSTALL_BIN}" ]]; then
               RUN_URL="https://github.com/xmake-io/xmake/releases/download/v${XMAKE_MIN_VERSION}/xmake-v${XMAKE_MIN_VERSION}.gz.run"
-              TMP_RUN="$(mktemp /tmp/xmake-install.XXXXXX.run)"
-              curl -fsSL --retry 3 --retry-delay 5 "${RUN_URL}" -o "${TMP_RUN}"
-              chmod +x "${TMP_RUN}"
-              XMAKE_ROOT=y bash "${TMP_RUN}" --yes
-              rm -f "${TMP_RUN}"
+              XMAKE_WORK="$(mktemp -d /tmp/xmake-install.XXXXXX)"
+              trap 'rm -rf "${XMAKE_WORK}"' EXIT
+              curl -fsSL --retry 3 --retry-delay 5 "${RUN_URL}" -o "${XMAKE_WORK}/xmake.run"
+              sh "${XMAKE_WORK}/xmake.run" --noexec --quiet --target "${XMAKE_WORK}/src"
+              if ! command -v gcc >/dev/null 2>&1 && command -v gcc-10 >/dev/null 2>&1; then
+                export CC=gcc-10
+              fi
+              (
+                cd "${XMAKE_WORK}/src"
+                ./configure
+                make --no-print-directory -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)"
+                make --no-print-directory install PREFIX="$HOME/.local"
+              )
             fi
 
             echo 'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"' >> "$BASH_ENV"
@@ -571,8 +579,8 @@ jobs:
             [System.IO.File]::WriteAllText((Join-Path (Get-Location) "build\cuda_path.txt"), $cudaPath)
             Write-Host "Resolved CUDA_PATH = $cudaPath"
       - run:
-          name: Build and package Windows x64 installer and portable ZIP
-          no_output_timeout: 40m
+          name: Configure and build Windows x64 dependencies
+          no_output_timeout: 35m
           command: |
             $ErrorActionPreference = "Stop"
             $xmakeExe = Get-ChildItem -Path "C:\xmake" -Filter "xmake.exe" -Recurse | Select-Object -First 1
@@ -582,16 +590,59 @@ jobs:
             $env:CUDA_PATH = (Get-Content -LiteralPath "build\cuda_path.txt" -Raw).Trim()
             $amfDir = Join-Path (Get-Location) "build\amf-sdk"
 
-            Write-Host "Building CrossDesk Windows x64 installer (${version})..."
-            xmake f -v -p windows -a x64 -m release --CROSSDESK_VERSION=$version --CROSSDESK_PORTABLE=false --USE_CUDA=true "--AMD_AMF_SDK_DIR=$amfDir" -y
+            $vsArgs = @()
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            if (Test-Path -LiteralPath $vswhere) {
+              $vs2022 = & $vswhere -products * -version "[17.0,18.0)" -latest -property installationPath
+              if ($vs2022) {
+                Write-Host "Detected Visual Studio 2022 at: $vs2022"
+                $vsArgs += "--vs=2022"
+              }
+            }
+
+            if ($vsArgs.Count -eq 0) {
+              # MSVC 19.52+ (VS 18) triggers C7780 on dav1d 1.4.3 compat/msvc/stdatomic.h.
+              New-Item -ItemType Directory -Force -Path "C:\xmake_global" | Out-Null
+              $compatHeader = "C:\xmake_global\msvc_compat.h"
+              $compatCode = @(
+                "#if defined(_MSC_VER) && !defined(__clang__) && !defined(__has_include_next)",
+                "#define __has_include_next(header) 0",
+                "#endif"
+              ) -join "`r`n"
+              [System.IO.File]::WriteAllText($compatHeader, $compatCode + "`r`n", [System.Text.UTF8Encoding]::new($false))
+              $env:CL = "/FI$compatHeader"
+              Write-Host "VS 2022 not present; enabled MSVC 19.52+ compat header via CL=$env:CL"
+            }
+
+            [System.IO.File]::WriteAllText((Join-Path (Get-Location) "build\vs_args.txt"), ($vsArgs -join " "))
+            xmake f -v -p windows -a x64 -m release @vsArgs --CROSSDESK_VERSION=$version --CROSSDESK_PORTABLE=false --USE_CUDA=true "--AMD_AMF_SDK_DIR=$amfDir" -y
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - save_cache:
+          key: windows-x64-xmake-v1-{{ checksum "xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
+          paths:
+            - C:\xmake_global\.xmake\packages
+      - run:
+          name: Build and package Windows x64 installer and portable ZIP
+          no_output_timeout: 30m
+          command: |
+            $ErrorActionPreference = "Stop"
+            $xmakeExe = Get-ChildItem -Path "C:\xmake" -Filter "xmake.exe" -Recurse | Select-Object -First 1
+            $env:Path = "$($xmakeExe.DirectoryName);C:\Program Files (x86)\NSIS;C:\Program Files\NSIS;" + $env:Path
+
+            $version = (Get-Content -LiteralPath "release-workspace\meta\version.txt" -Raw).Trim()
+            $env:CUDA_PATH = (Get-Content -LiteralPath "build\cuda_path.txt" -Raw).Trim()
+            $amfDir = Join-Path (Get-Location) "build\amf-sdk"
+            $vsArgsText = (Get-Content -LiteralPath "build\vs_args.txt" -Raw).Trim()
+            $vsArgs = if ($vsArgsText) { $vsArgsText.Split(" ") } else { @() }
+
+            Write-Host "Building CrossDesk Windows x64 installer (${version})..."
             xmake b -vy crossdesk
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             ./apps/desktop/scripts/windows/pkg.ps1 -Version $version -Arch x64
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
             Write-Host "Building CrossDesk Windows x64 portable ZIP (${version})..."
-            xmake f -v -p windows -a x64 -m release --CROSSDESK_VERSION=$version --CROSSDESK_PORTABLE=true --USE_CUDA=true "--AMD_AMF_SDK_DIR=$amfDir" -y
+            xmake f -v -p windows -a x64 -m release @vsArgs --CROSSDESK_VERSION=$version --CROSSDESK_PORTABLE=true --USE_CUDA=true "--AMD_AMF_SDK_DIR=$amfDir" -y
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             xmake b -vy crossdesk
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -607,10 +658,6 @@ jobs:
             Copy-Item -LiteralPath $installer -Destination $artifactDir -Force
             Copy-Item -LiteralPath $portable -Destination $artifactDir -Force
             Get-ChildItem $artifactDir
-      - save_cache:
-          key: windows-x64-xmake-v1-{{ checksum "xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
-          paths:
-            - C:\xmake_global\.xmake\packages
       - persist_to_workspace:
           root: release-workspace
           paths:
