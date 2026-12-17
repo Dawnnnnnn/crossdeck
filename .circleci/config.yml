@@ -377,13 +377,14 @@ jobs:
     docker:
       - image: crossdesk/ubuntu20.04:buildenv-cuda12.6.3-gcc10-cmake3.31.6-pipewire0.3.48-xmake3.0.9-rust1.92.0
         user: root
-    resource_class: xlarge
+    resource_class: large
     environment:
       CUDA_PATH: /usr/local/cuda
       XMAKE_GLOBALDIR: /data
       EXPECTED_ARCH: amd64
       EXPECTED_RUST_VERSION: "1.92.0"
-      CARGO_BUILD_JOBS: "3"
+      CARGO_BUILD_JOBS: "2"
+      MAKEFLAGS: "-j2"
     steps:
       - run:
           name: Ensure git and ssh client for checkout
@@ -441,7 +442,7 @@ jobs:
           no_output_timeout: 30m
           command: |
             set -euo pipefail
-            xmake b -vy -j4 --root crossdesk
+            xmake b -vy -j2 --root crossdesk
       - run:
           name: Install headless runtime deps and package .deb
           command: |
@@ -606,17 +607,21 @@ jobs:
               }
             }
 
-            if ($vsArgs.Count -eq 0) {
-              # Patch xmake-repo dav1d recipe directly so Meson builds cleanly under MSVC 19.52+ (VS 18),
-              # which rejects undefined __has_include_next in dav1d 1.4.3 include/compat/msvc/stdatomic.h (C7780).
-              $dav1dRecipe = Get-ChildItem -Path $env:XMAKE_GLOBALDIR -Filter "xmake.lua" -Recurse -ErrorAction SilentlyContinue |
-                Where-Object { $_.FullName -like '*\packages\d\dav1d\xmake.lua' } | Select-Object -First 1
-              if (-not $dav1dRecipe) {
-                throw "Failed to locate xmake-repo dav1d/xmake.lua under $env:XMAKE_GLOBALDIR"
-              }
-              $recipeText = [System.IO.File]::ReadAllText($dav1dRecipe.FullName)
-              $marker = 'meson.install(package, configs, opt)'
-              if ($recipeText -notlike '*MSCVER_STDATOMIC_PATCH*' -and $recipeText.Contains($marker)) {
+            # Unconditionally patch xmake-repo dav1d recipe because Meson --vsenv can auto-select
+            # MSVC 19.52+ (VS 18) even when VS 2022 is also installed, triggering C7780 in stdatomic.h.
+            $searchRoots = @($env:XMAKE_GLOBALDIR, (Join-Path $env:USERPROFILE ".xmake")) | Where-Object { $_ -and (Test-Path $_) }
+            $dav1dRecipes = foreach ($root in $searchRoots) {
+              Get-ChildItem -Path $root -Filter "xmake.lua" -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -like '*\packages\d\dav1d\xmake.lua' }
+            }
+            $patchedCount = 0
+            $marker = 'meson.install(package, configs, opt)'
+            foreach ($recipe in ($dav1dRecipes | Sort-Object FullName -Unique)) {
+              $recipeText = [System.IO.File]::ReadAllText($recipe.FullName)
+              if ($recipeText -like '*MSCVER_STDATOMIC_PATCH*') {
+                Write-Host "dav1d recipe already patched: $($recipe.FullName)"
+                $patchedCount++
+              } elseif ($recipeText.Contains($marker)) {
                 $patchSnippet = @(
                   '        -- MSCVER_STDATOMIC_PATCH: MSVC 19.52+ (VS 18) C7780 compat for dav1d 1.4.3',
                   '        if package:is_plat("windows") and os.isfile("include/compat/msvc/stdatomic.h") then',
@@ -627,11 +632,13 @@ jobs:
                   '        meson.install(package, configs, opt)'
                 ) -join "`n"
                 $recipeText = $recipeText.Replace($marker, $patchSnippet)
-                [System.IO.File]::WriteAllText($dav1dRecipe.FullName, $recipeText, [System.Text.UTF8Encoding]::new($false))
-                Write-Host "Patched dav1d xmake recipe for MSVC 19.52+: $($dav1dRecipe.FullName)"
-              } else {
-                Write-Host "dav1d recipe status checked: $($dav1dRecipe.FullName)"
+                [System.IO.File]::WriteAllText($recipe.FullName, $recipeText, [System.Text.UTF8Encoding]::new($false))
+                Write-Host "Patched dav1d xmake recipe for MSVC 19.52+: $($recipe.FullName)"
+                $patchedCount++
               }
+            }
+            if ($patchedCount -eq 0) {
+              throw "Failed to locate or patch xmake-repo dav1d/xmake.lua under: $($searchRoots -join ', ')"
             }
 
             [System.IO.File]::WriteAllText((Join-Path (Get-Location) "build\vs_args.txt"), ($vsArgs -join " "))
