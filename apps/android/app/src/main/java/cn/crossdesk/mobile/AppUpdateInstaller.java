@@ -193,14 +193,44 @@ final class AppUpdateInstaller {
             }
         }
 
+        private boolean isTrustedDownloadHost(String host) {
+            if (host == null) return false;
+            String h = host.toLowerCase(java.util.Locale.ROOT);
+            return "github.com".equals(h)
+                    || "objects.githubusercontent.com".equals(h)
+                    || "release-assets.githubusercontent.com".equals(h);
+        }
+
+        private HttpsURLConnection openFollowingTrustedRedirects(String initialUrl) throws Exception {
+            String current = initialUrl;
+            for (int hop = 0; hop <= 3; ++hop) {
+                URL parsed = new URL(current);
+                if (!"https".equalsIgnoreCase(parsed.getProtocol()) || !isTrustedDownloadHost(parsed.getHost())) {
+                    throw new IOException("Untrusted update download host");
+                }
+                HttpsURLConnection conn = (HttpsURLConnection) parsed.openConnection();
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(10000);
+                conn.setUseCaches(false);
+                conn.setInstanceFollowRedirects(false);
+                int status = conn.getResponseCode();
+                if (status == 200) return conn;
+                if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && hop < 3) {
+                    String location = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    if (location == null || location.isEmpty()) throw new IOException("Missing redirect location");
+                    current = new URL(parsed, location).toString();
+                    continue;
+                }
+                conn.disconnect();
+                throw new IOException("Unexpected update HTTP status: " + status);
+            }
+            throw new IOException("Too many redirects");
+        }
+
         private boolean fetch() throws Exception {
-            HttpsURLConnection connection = (HttpsURLConnection) new URL(release.url()).openConnection();
+            HttpsURLConnection connection = openFollowingTrustedRedirects(release.url());
             try {
-                connection.setConnectTimeout(5000);
-                connection.setReadTimeout(10000);
-                connection.setUseCaches(false);
-                connection.setInstanceFollowRedirects(false);
-                if (connection.getResponseCode() != 200) throw new IOException("Unexpected update HTTP status");
                 long length = connection.getContentLengthLong();
                 if (length != -1 && length != release.size()) return false;
                 MessageDigest sha256 = MessageDigest.getInstance("SHA-256");

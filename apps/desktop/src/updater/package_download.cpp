@@ -58,6 +58,28 @@ struct Part {
   unsigned retries = 0;
 };
 
+bool AllowedEffectiveUrl(CURL* handle) {
+  char* raw = nullptr;
+  if (curl_easy_getinfo(handle, CURLINFO_EFFECTIVE_URL, &raw) != CURLE_OK || !raw) return false;
+  std::string_view url(raw);
+  constexpr std::string_view scheme = "https://";
+  if (url.size() <= scheme.size() || !curl_strnequal(url.data(), scheme.data(), scheme.size()))
+    return false;
+  url.remove_prefix(scheme.size());
+  const auto authority_end = url.find_first_of("/?#");
+  const auto authority = url.substr(0, authority_end);
+  if (authority.empty() || authority.find('@') != authority.npos) return false;
+  const auto host_end = authority.find(':');
+  const auto host = authority.substr(0, host_end);
+  if (host.empty()) return false;
+  if (host.size() == 10 && curl_strnequal(host.data(), "github.com", 10)) return true;
+  constexpr std::string_view suffix = ".githubusercontent.com";
+  if (host.size() > suffix.size() &&
+      curl_strnequal(host.data() + host.size() - suffix.size(), suffix.data(), suffix.size()))
+    return true;
+  return false;
+}
+
 struct Transfer {
   HttpsRequest request;
   Part part;
@@ -91,7 +113,9 @@ struct Transfer {
     const size_t length = size * count;
     long status = 0;
     curl_easy_getinfo(t.request.get(), CURLINFO_RESPONSE_CODE, &status);
-    if (t.cancel || length > t.part.length - t.received) return 0;
+    if (t.cancel || length > t.part.length - t.received ||
+        !AllowedEffectiveUrl(t.request.get()))
+      return 0;
     if (t.expected_range.empty()) {
       if (status != 200) return 0;
     } else if (status != 206 || !t.range_verified) {
@@ -196,7 +220,7 @@ class Download {
  private:
   void Start(Part part, bool ranges) {
     auto request =
-        MakeHttpsRequest(proxy_, artifact_.url, false, static_cast<long>(kTimeout.count()));
+        MakeHttpsRequest(proxy_, artifact_.url, true, static_cast<long>(kTimeout.count()));
     auto* c = request.get();
     if (!c) throw std::runtime_error("Cannot initialize update request");
     auto& t =
@@ -237,7 +261,8 @@ class Download {
     if (cancel_) throw std::runtime_error("Update cancelled");
     if (ranges && (status == 200 || status == 416)) return false;
     const bool valid =
-        result == CURLE_OK && status == (ranges ? 206 : 200) && (!ranges || t.range_verified);
+        result == CURLE_OK && AllowedEffectiveUrl(handle) &&
+        status == (ranges ? 206 : 200) && (!ranges || t.range_verified);
     if (valid && t.received == t.part.length) {
       completed_ += t.received;
     } else if (valid || Transient(result, status)) {
@@ -299,7 +324,7 @@ void DownloadPackage(const Artifact& artifact, const fs::path& destination,
                      const HttpProxyRoute& proxy) {
   if (!proxy.valid) throw std::runtime_error("Update proxy configuration unavailable");
   if (!artifact.size || artifact.size > kMaxPackageSize ||
-      artifact.url != std::string(kDownloadOrigin) + "/" + artifact.filename)
+      artifact.url != ExpectedDownloadUrl(artifact.version, artifact.filename))
     throw std::runtime_error("Invalid update request");
   if (!InitializeCurl()) throw std::runtime_error("Cannot initialize update download");
   const auto deadline = Clock::now() + kTimeout;

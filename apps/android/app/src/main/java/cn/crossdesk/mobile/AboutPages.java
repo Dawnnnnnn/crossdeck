@@ -65,7 +65,7 @@ final class AboutPages {
         LinearLayout content=activity.formPage("about",L10n.tr("关于 CrossDesk"),settings);
         LinearLayout version=activity.section(content,"");value(version,L10n.tr("版本"),applicationVersion());
         updateRow=ui.row();updateRow.setPadding(ui.dp(16),0,ui.dp(16),0);updateRow.addView(activity.updateDot(),ui.size(8,8));
-        updateLink=ui.action("",ui.blue,()->open("https://crossdesk.cn"));updateLink.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);updateLink.setPadding(ui.dp(8),ui.dp(12),0,ui.dp(12));updateRow.addView(updateLink,new LinearLayout.LayoutParams(0,-2,1));version.addView(updateRow);
+        updateLink=ui.action("",ui.blue,()->open("https://github.com/Dawnnnnnn/crossdesk-enhance/releases"));updateLink.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);updateLink.setPadding(ui.dp(8),ui.dp(12),0,ui.dp(12));updateRow.addView(updateLink,new LinearLayout.LayoutParams(0,-2,1));version.addView(updateRow);
         updateStatus=ui.text("",13,false);updateStatus.setPadding(ui.dp(16),ui.dp(8),ui.dp(16),ui.dp(8));version.addView(updateStatus);
         updateProgress = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
         updateProgress.setPadding(ui.dp(16), 0, ui.dp(16), 0);

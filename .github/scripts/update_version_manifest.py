@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 
 
-DOWNLOAD_BASE = "https://downloads.crossdesk.cn/"
+DOWNLOAD_BASE = "https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/"
 ARTIFACTS = {
     "windows-x64": ("win-x64", "exe"),
     "windows-x86": ("win-x86", "exe"),
@@ -101,7 +101,7 @@ def release_order(metadata):
     return numbers + (0,) * (4 - len(numbers)) + (patch,)
 
 
-def artifact_downloads(directory):
+def artifact_downloads(directory, release_tag=None):
     downloads = {}
     private_key = os.environ.get("CROSSDESK_UPDATE_PRIVATE_KEY", "")
     public_key = os.environ.get("CROSSDESK_UPDATE_PUBLIC_KEY", "")
@@ -121,7 +121,9 @@ def artifact_downloads(directory):
                 # Older releases may retain their unsigned APK after adding a signed one.
                 if "-unsigned-" in path.name:
                     continue
-            downloads[key] = {"url": DOWNLOAD_BASE + path.name, "filename": path.name,
+            asset_tag = release_tag or f"v{metadata['version']}"
+            asset_url = f"{DOWNLOAD_BASE}{asset_tag}/{path.name}"
+            downloads[key] = {"url": asset_url, "filename": path.name,
                               "version": metadata["version"], "releaseDate": metadata["releaseDate"]}
             with path.open("rb") as artifact:
                 hasher = hashlib.sha256()
@@ -132,7 +134,7 @@ def artifact_downloads(directory):
             if private_key and key.startswith(("windows-", "macos-", "linux-")) and "portable" not in key:
                 payload = json.dumps({
                     "schema": 1, "platform": key, "version": metadata["version"],
-                    "url": DOWNLOAD_BASE + path.name, "filename": path.name,
+                    "url": asset_url, "filename": path.name,
                     "size": path.stat().st_size, "sha256": digest,
                 }, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
                 downloads[key]["update"] = sign_update(payload, private_key, public_key)
@@ -145,20 +147,43 @@ def artifact_downloads(directory):
 def verify_downloads(downloads):
     """Check that the public download URLs serve the staged files' full sizes."""
     for download in downloads.values():
-        request = urllib.request.Request(download["url"], method="HEAD")
+        url = download["url"]
+        expected_size = download["size"]
         for attempt in range(3):
             try:
-                with urllib.request.urlopen(request, timeout=20) as response:
-                    length = response.headers.get("Content-Length")
-                    if response.status != 200 or length != str(download["size"]):
-                        raise ValueError(f"HTTP {response.status}, Content-Length {length!r}, "
-                                         f"expected HTTP 200 and {download['size']} bytes")
+                head_req = urllib.request.Request(
+                    url, method="HEAD", headers={"User-Agent": "CrossDesk-Updater-Verify/1.0"})
+                try:
+                    with urllib.request.urlopen(head_req, timeout=20) as response:
+                        length = response.headers.get("Content-Length")
+                        if response.status != 200 or length != str(expected_size):
+                            raise ValueError(f"HTTP {response.status}, Content-Length {length!r}, "
+                                             f"expected HTTP 200 and {expected_size} bytes")
+                except urllib.error.HTTPError as head_err:
+                    head_err.close()
+                    if head_err.code not in (403, 405):
+                        raise
+                    range_req = urllib.request.Request(
+                        url,
+                        method="GET",
+                        headers={
+                            "User-Agent": "CrossDesk-Updater-Verify/1.0",
+                            "Range": "bytes=0-0",
+                        },
+                    )
+                    with urllib.request.urlopen(range_req, timeout=20) as response:
+                        content_range = response.headers.get("Content-Range", "")
+                        expected_range = f"bytes 0-0/{expected_size}"
+                        if response.status != 206 or content_range != expected_range:
+                            raise ValueError(
+                                f"HTTP {response.status}, Content-Range {content_range!r}, "
+                                f"expected HTTP 206 and {expected_range!r}")
                 break
             except (OSError, http.client.HTTPException, ValueError) as error:
                 if isinstance(error, urllib.error.HTTPError):
                     error.close()
                 if attempt == 2:
-                    raise RuntimeError(f"Download not ready: {request.full_url}: {error}") from error
+                    raise RuntimeError(f"Download not ready: {url}: {error}") from error
                 time.sleep(2 ** (attempt + 1))
 
 
@@ -236,7 +261,7 @@ def main():
         published_date = None
     current_text = args.current.read_text(encoding="utf-8")
     current = json.loads(current_text)
-    downloads = artifact_downloads(args.artifacts)
+    downloads = artifact_downloads(args.artifacts, release_tag=tag)
     result = merge_release(current, tag, name, notes, downloads, published_date)
     if args.verify_downloads:
         verify_downloads(downloads)

@@ -68,6 +68,14 @@ std::string PublicKey() { return CROSSDESK_UPDATE_PUBLIC_KEY; }
 std::string BuildVersion() { return CROSSDESK_VERSION; }
 std::string PathUtf8(const fs::path& path) { return path.u8string(); }
 
+std::string ExpectedDownloadUrl(const std::string& version, const std::string& filename) {
+  if (version.empty() || version.find_first_not_of("0123456789.-") != std::string::npos ||
+      filename.empty() || filename.find('/') != std::string::npos ||
+      filename.find('\\') != std::string::npos || filename.find("..") != std::string::npos)
+    throw std::runtime_error("Invalid release download coordinates");
+  return std::string(kDownloadOrigin) + "/v" + version + "/" + filename;
+}
+
 Artifact VerifyEnvelope(const std::string& envelope, const std::string& public_key,
                         const std::string& platform, const std::string& current_version) {
   if (envelope.size() > 65536) throw std::runtime_error("Update envelope is too large");
@@ -99,7 +107,7 @@ Artifact VerifyEnvelope(const std::string& envelope, const std::string& public_k
     throw std::runtime_error("Update platform/version does not match this installation");
   if (!artifact.size || artifact.size > kMaxPackageSize ||
       artifact.filename != ExpectedFilename(platform, artifact.version) ||
-      artifact.url != std::string(kDownloadOrigin) + "/" + artifact.filename)
+      artifact.url != ExpectedDownloadUrl(artifact.version, artifact.filename))
     throw std::runtime_error("Invalid update package metadata");
   Unhex(artifact.sha256, 32);
   return artifact;
@@ -145,11 +153,11 @@ std::string DownloadUrl(const std::string& manifest, const std::string& platform
   try {
     const auto download = nlohmann::json::parse(manifest).at("downloads").at(platform);
     const auto filename = ExpectedFilename(platform, version);
-    const auto url = std::string(kDownloadOrigin) + "/" + filename;
+    const auto url = ExpectedDownloadUrl(version, filename);
     if (download.at("version") == version && download.at("filename") == filename &&
         download.at("url") == url) return url;
   } catch (const std::exception&) {}
-  return "https://crossdesk.cn";
+  return kReleasesPageUrl;
 }
 
 std::string SignedDownload(const std::string& manifest, const std::string& platform) {

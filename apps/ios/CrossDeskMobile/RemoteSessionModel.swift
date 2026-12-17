@@ -1212,7 +1212,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
         let generation = remoteVersionCheckGeneration
         let appVersion = remoteAppVersion
         // Only public release metadata is fetched; no peer ID or version is sent.
-        let url = URL(string: "https://version.crossdesk.cn/version.json")!
+        let url = URL(string: "https://raw.githubusercontent.com/Dawnnnnnn/crossdesk-enhance/update-channel/version.json")!
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
                                  timeoutInterval: 15)
         remoteVersionCheckTask = URLSession.shared.dataTask(with: request) {
