@@ -444,6 +444,9 @@ PathMtuProber::PathMtuProber(uint32_t baseline_mtu,
 void PathMtuProber::InitStates() {
   confirmed_mtu_ = baseline_mtu_;
   ceiling_mtu_ = UINT32_MAX;
+  consecutive_blackhole_timeouts_ = 0;
+  blackhole_detected_ = false;
+  last_blackhole_check_ms_ = -1;
   in_flight_probes_.clear();
   sizes_.clear();
   sizes_.reserve(probe_sizes_.size());
@@ -493,6 +496,22 @@ std::vector<uint32_t> PathMtuProber::NextProbes(int64_t now_ms,
   return out;
 }
 
+uint32_t PathMtuProber::NextBlackholeCheckProbe(int64_t now_ms,
+                                                int64_t interval_ms) {
+  OnTick(now_ms);
+  if (confirmed_mtu_ <= kBlackholeFallbackMtu) return 0;
+  for (const auto& kv : in_flight_probes_) {
+    if (kv.second.wire_mtu <= confirmed_mtu_) return 0;
+  }
+  const int64_t eff_interval = std::max<int64_t>(kRetryCooldownMs, interval_ms);
+  if (last_blackhole_check_ms_ >= 0 &&
+      (now_ms - last_blackhole_check_ms_) < eff_interval) {
+    return 0;
+  }
+  last_blackhole_check_ms_ = now_ms;
+  return confirmed_mtu_;
+}
+
 void PathMtuProber::OnProbeSent(uint32_t wire_mtu, uint32_t probe_id,
                                 int64_t now_ms) {
   if (wire_mtu == 0) return;
@@ -515,6 +534,10 @@ bool PathMtuProber::OnProbeAcked(uint32_t probe_id, int64_t now_ms) {
   const uint32_t acked_mtu = it->second.wire_mtu;
   in_flight_probes_.erase(it);
 
+  if (acked_mtu >= confirmed_mtu_) {
+    consecutive_blackhole_timeouts_ = 0;
+  }
+
   for (auto& st : sizes_) {
     if (st.wire_mtu <= acked_mtu) {
       st.acked = true;
@@ -524,6 +547,7 @@ bool PathMtuProber::OnProbeAcked(uint32_t probe_id, int64_t now_ms) {
 
   if (acked_mtu > confirmed_mtu_) {
     confirmed_mtu_ = acked_mtu;
+    blackhole_detected_ = false;
     return true;
   }
   return false;
@@ -533,6 +557,21 @@ void PathMtuProber::OnProbeErrorMsgSize(uint32_t wire_mtu) {
   if (wire_mtu == 0) return;
   if (wire_mtu < ceiling_mtu_) {
     ceiling_mtu_ = wire_mtu;
+  }
+  if (wire_mtu <= confirmed_mtu_) {
+    uint32_t fallback = kBlackholeFallbackMtu;
+    for (const auto& st : sizes_) {
+      if (st.acked && st.wire_mtu < ceiling_mtu_ && st.wire_mtu > fallback) {
+        fallback = st.wire_mtu;
+      }
+    }
+    if (fallback >= ceiling_mtu_) {
+      fallback = ceiling_mtu_ > kBlackholeFallbackMtu
+                     ? std::min<uint32_t>(ceiling_mtu_ - 1u, kSafeBaselineMtu)
+                     : kBlackholeFallbackMtu;
+    }
+    confirmed_mtu_ = std::max<uint32_t>(kBlackholeFallbackMtu, fallback);
+    blackhole_detected_ = true;
   }
   for (auto& st : sizes_) {
     if (st.wire_mtu >= ceiling_mtu_) {
@@ -550,12 +589,59 @@ void PathMtuProber::OnProbeErrorMsgSize(uint32_t wire_mtu) {
   RefreshInFlightFlags();
 }
 
-void PathMtuProber::OnTick(int64_t now_ms) {
+bool PathMtuProber::RecordCurrentMtuProbeResult(bool acked) {
+  if (acked) {
+    consecutive_blackhole_timeouts_ = 0;
+    return false;
+  }
+  ++consecutive_blackhole_timeouts_;
+  if (consecutive_blackhole_timeouts_ < kBlackholeConsecutiveTimeouts) {
+    return false;
+  }
+  consecutive_blackhole_timeouts_ = 0;
+  blackhole_detected_ = true;
+  if (confirmed_mtu_ <= kBlackholeFallbackMtu) {
+    return false;
+  }
+  if (confirmed_mtu_ < ceiling_mtu_) {
+    ceiling_mtu_ = confirmed_mtu_;
+  }
+  const uint32_t next_mtu =
+      confirmed_mtu_ > kSafeBaselineMtu ? kSafeBaselineMtu
+                                        : kBlackholeFallbackMtu;
+  confirmed_mtu_ = next_mtu;
+  for (auto& st : sizes_) {
+    if (st.wire_mtu >= ceiling_mtu_) {
+      st.failed = true;
+      st.acked = false;
+      st.in_flight = false;
+    }
+  }
+  for (auto it = in_flight_probes_.begin(); it != in_flight_probes_.end();) {
+    if (it->second.wire_mtu >= ceiling_mtu_) {
+      it = in_flight_probes_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  RefreshInFlightFlags();
+  return true;
+}
+
+bool PathMtuProber::OnTick(int64_t now_ms) {
   bool erased = false;
+  bool mtu_reduced = false;
   for (auto it = in_flight_probes_.begin(); it != in_flight_probes_.end();) {
     if ((now_ms - it->second.sent_ms) >= kProbeTimeoutMs) {
+      const uint32_t timed_out_mtu = it->second.wire_mtu;
       it = in_flight_probes_.erase(it);
       erased = true;
+      if (timed_out_mtu <= confirmed_mtu_) {
+        if (RecordCurrentMtuProbeResult(false)) {
+          mtu_reduced = true;
+          break;
+        }
+      }
     } else {
       ++it;
     }
@@ -568,6 +654,7 @@ void PathMtuProber::OnTick(int64_t now_ms) {
       st.failed = true;
     }
   }
+  return mtu_reduced;
 }
 
 void PathMtuProber::Reset() { InitStates(); }
@@ -598,7 +685,7 @@ bool PathMtuProber::completed() const {
 // ---------------------------------------------------------------------------
 
 const std::vector<uint32_t>& NatLifetimeProber::DefaultIntervalsSec() {
-  static const std::vector<uint32_t> kSec = {10u, 30u, 60u, 120u};
+  static const std::vector<uint32_t> kSec = {8u, 12u, 15u, 20u, 30u, 60u};
   return kSec;
 }
 
@@ -607,7 +694,7 @@ NatLifetimeProber::NatLifetimeProber(std::vector<uint32_t> intervals_ms) {
     if (v > 0u) intervals_ms_.push_back(v);
   }
   if (intervals_ms_.empty()) {
-    intervals_ms_ = {10000u, 30000u, 60000u, 120000u};
+    intervals_ms_ = {8000u, 12000u, 15000u, 20000u, 30000u, 60000u};
   } else {
     std::sort(intervals_ms_.begin(), intervals_ms_.end());
     intervals_ms_.erase(std::unique(intervals_ms_.begin(), intervals_ms_.end()),
@@ -629,6 +716,12 @@ bool NatLifetimeProber::ShouldSendProbe(int64_t now_ms) const {
   }
   return (now_ms - wait_start_ms_) >=
          static_cast<int64_t>(intervals_ms_[current_idx_]);
+}
+
+bool NatLifetimeProber::IsProbeTimedOut(int64_t now_ms,
+                                        int64_t timeout_ms) const {
+  if (state_ != State::InFlight) return false;
+  return (now_ms - probe_sent_ms_) >= std::max<int64_t>(1, timeout_ms);
 }
 
 void NatLifetimeProber::OnProbeSent(int64_t now_ms) {
@@ -664,16 +757,25 @@ void NatLifetimeProber::Reset() {
 }
 
 uint32_t NatLifetimeProber::recommended_keepalive_ms() const {
-  constexpr uint32_t kMinKeepaliveMs = 10000u;
+  constexpr uint32_t kMinKeepaliveMs = 8000u;
   constexpr uint32_t kMaxKeepaliveMs = 45000u;
-  constexpr uint32_t kDefaultKeepaliveMs = 20000u;
+  constexpr uint32_t kDefaultKeepaliveMs = 10000u;
   if (last_alive_ms_ == 0u) {
     return state_ == State::Finished ? kMinKeepaliveMs : kDefaultKeepaliveMs;
   }
   const uint32_t scaled =
-      static_cast<uint32_t>((static_cast<uint64_t>(last_alive_ms_) * 60u) /
+      static_cast<uint32_t>((static_cast<uint64_t>(last_alive_ms_) * 70u) /
                             100u);
   return std::clamp<uint32_t>(scaled, kMinKeepaliveMs, kMaxKeepaliveMs);
+}
+
+bool DetectSystemSleepWake(int64_t delta_mono_ms, int64_t delta_wall_ms,
+                           int64_t mono_jump_threshold_ms,
+                           int64_t clock_skew_threshold_ms) {
+  if (delta_mono_ms < 0) return false;
+  const int64_t skew = std::llabs(delta_wall_ms - delta_mono_ms);
+  return delta_mono_ms > mono_jump_threshold_ms ||
+         skew > clock_skew_threshold_ms;
 }
 
 // ---------------------------------------------------------------------------
@@ -864,7 +966,7 @@ void NatProfileCache::LoadLocked(int64_t now_ms) {
       if (item.contains("egress_ips") && item["egress_ips"].is_array()) {
         for (const auto& ip : item["egress_ips"]) {
           if (ip.is_string() && IsPublicIpv4ForPrediction(ip.get<std::string>())) {
-            AppendUniqueBounded(p.known_egress_ips, ip.get<std::string>(), 6);
+            AppendUniqueBounded(p.known_egress_ips, ip.get<std::string>(), 16);
           }
         }
       }
@@ -973,14 +1075,14 @@ void NatProfileCache::MergeAndStore(const NatGatewayProfile& update,
     dst.detected_nat_hops = update.detected_nat_hops;
     if (update.detected_nat_hops >= 2) dst.double_nat = true;
   }
-  // Keep newest observed egress IPs at the front, bounded to 6 public IPv4s.
+  // Keep newest observed egress IPs at the front, bounded to 16 public IPv4s.
   if (!update.known_egress_ips.empty()) {
     std::vector<std::string> merged;
     for (const auto& ip : update.known_egress_ips) {
-      if (IsPublicIpv4ForPrediction(ip)) AppendUniqueBounded(merged, ip, 6);
+      if (IsPublicIpv4ForPrediction(ip)) AppendUniqueBounded(merged, ip, 16);
     }
     for (const auto& ip : dst.known_egress_ips) {
-      if (IsPublicIpv4ForPrediction(ip)) AppendUniqueBounded(merged, ip, 6);
+      if (IsPublicIpv4ForPrediction(ip)) AppendUniqueBounded(merged, ip, 16);
     }
     dst.known_egress_ips = std::move(merged);
   }

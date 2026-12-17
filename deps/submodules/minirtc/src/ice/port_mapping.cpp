@@ -16,6 +16,7 @@
 #include <random>
 #include <set>
 #include <sstream>
+#include <type_traits>
 #include <utility>
 
 #include "nat_traversal.h"
@@ -398,7 +399,8 @@ bool ExchangeUdp(SocketHandle sock, const std::vector<uint8_t>& request,
            request.size(),
 #endif
            0);
-  if (sent != static_cast<decltype(sent)>(request.size())) {
+  if (sent !=
+      static_cast<std::remove_const_t<decltype(sent)>>(request.size())) {
     return false;
   }
 
@@ -2466,7 +2468,7 @@ std::optional<PortMappingLease> PortMappingClient::MapUdpPortViaUpnp(
       if (!IsUsableExternalIp(ext_ip)) continue;
 
       ext_ips[i] = ext_ip;
-      if (IsPublicIpv4ForPrediction(ext_ip)) {
+      if (IsPublicPortMappingIp(ext_ip)) {
         selected_idx = i;
         selected_ext_ip = ext_ip;
         found_tier1 = true;
@@ -2522,7 +2524,7 @@ std::optional<PortMappingLease> PortMappingClient::MapUdpPortViaUpnp(
     lease.protocol = PortMappingProtocol::Upnp;
     lease.gateway_ip = gw;
     lease.external_ip = selected_ext_ip;
-    lease.external_is_public = IsPublicIpv4ForPrediction(selected_ext_ip);
+    lease.external_is_public = IsPublicPortMappingIp(selected_ext_ip);
     lease.internal_port = internal_port;
     lease.external_port = mapped_port;
     lease.lifetime_sec = (lifetime_sec > 0 ? lifetime_sec : 3600u);
@@ -2620,7 +2622,7 @@ std::optional<PortMappingLease> PortMappingClient::MapUdpPortInternal(
               if (ParsePcpMapResponse(data, len, nonce, pcp_lease, &pcp_rc)) {
                 pcp_lease.gateway_ip = gw;
                 pcp_lease.external_is_public =
-                    IsPublicIpv4ForPrediction(pcp_lease.external_ip);
+                    IsPublicPortMappingIp(pcp_lease.external_ip);
                 pcp_succeeded = true;
                 return true;
               }
@@ -2695,7 +2697,7 @@ std::optional<PortMappingLease> PortMappingClient::MapUdpPortInternal(
                   natpmp_lease.gateway_ip = gw;
                   natpmp_lease.external_ip = external_ip;
                   natpmp_lease.external_is_public =
-                      IsPublicIpv4ForPrediction(external_ip);
+                      IsPublicPortMappingIp(external_ip);
                   mapped = true;
                   return true;
                 }
@@ -2767,7 +2769,7 @@ std::optional<PortMappingLease> PortMappingClient::RenewMappingOnce(
             renewed.protocol = PortMappingProtocol::Upnp;
             renewed.gateway_ip = gw;
             renewed.external_ip = ext_ip;
-            renewed.external_is_public = IsPublicIpv4ForPrediction(ext_ip);
+            renewed.external_is_public = IsPublicPortMappingIp(ext_ip);
             renewed.internal_port = internal_port;
             renewed.external_port = mapped_port;
             renewed.lifetime_sec = (lifetime_sec > 0 ? lifetime_sec : 3600u);
@@ -2814,7 +2816,7 @@ std::optional<PortMappingLease> PortMappingClient::RenewMappingOnce(
                                           renewed, &rc)) {
                     renewed.gateway_ip = gw;
                     renewed.external_is_public =
-                        IsPublicIpv4ForPrediction(renewed.external_ip);
+                        IsPublicPortMappingIp(renewed.external_ip);
                     ok = true;
                     return true;
                   }
@@ -2843,7 +2845,7 @@ std::optional<PortMappingLease> PortMappingClient::RenewMappingOnce(
                   renewed.gateway_ip = gw;
                   renewed.external_ip = current_lease.external_ip;
                   renewed.external_is_public =
-                      IsPublicIpv4ForPrediction(renewed.external_ip);
+                      IsPublicPortMappingIp(renewed.external_ip);
                   ok = true;
                   return true;
                 }
@@ -3114,6 +3116,49 @@ void PortMappingClient::Cancel() {
   for (auto& t : to_join) {
     if (t.joinable()) t.join();
   }
+}
+
+bool IsPublicPortMappingIp(const std::string& ip) {
+  const std::string clean = StripBrackets(TrimAscii(ip));
+  if (clean.empty()) return false;
+  in_addr v4{};
+  if (inet_pton(AF_INET, clean.c_str(), &v4) != 1) return false;
+  const uint32_t host_order = ntohl(v4.s_addr);
+  const uint8_t b0 = static_cast<uint8_t>((host_order >> 24) & 0xFFu);
+  const uint8_t b1 = static_cast<uint8_t>((host_order >> 16) & 0xFFu);
+  // Reject 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10 (CGNAT), 127.0.0.0/8,
+  // 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15 (RFC 2544),
+  // 224.0.0.0/4 (multicast), and 240.0.0.0/4 (reserved).
+  if (b0 == 0u || b0 == 10u || b0 == 127u || b0 >= 224u) return false;
+  if (b0 == 100u && (b1 & 0xC0u) == 64u) return false;
+  if (b0 == 169u && b1 == 254u) return false;
+  if (b0 == 172u && b1 >= 16u && b1 <= 31u) return false;
+  if (b0 == 192u && b1 == 168u) return false;
+  if (b0 == 198u && (b1 == 18u || b1 == 19u)) return false;
+  return IsPublicIpv4ForPrediction(clean);
+}
+
+bool IsPortMappingLeaseSafeForInjection(
+    const PortMappingLease& lease,
+    const std::vector<std::string>& stun_public_ips) {
+  if (!lease.valid() || !lease.external_is_public ||
+      !IsPublicPortMappingIp(lease.external_ip)) {
+    return false;
+  }
+  bool has_stun_ip = false;
+  bool matched = false;
+  for (const auto& ip : stun_public_ips) {
+    if (ip.empty()) continue;
+    has_stun_ip = true;
+    if (ip == lease.external_ip) {
+      matched = true;
+      break;
+    }
+  }
+  if (has_stun_ip && !matched) {
+    return false;
+  }
+  return true;
 }
 
 }  // namespace minirtc

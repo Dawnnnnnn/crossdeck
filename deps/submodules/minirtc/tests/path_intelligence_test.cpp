@@ -24,6 +24,7 @@
 #endif
 
 #include "path_intelligence.h"
+#include "port_mapping.h"
 
 namespace {
 
@@ -302,57 +303,106 @@ void TestPathMtuProberAndDfFlag() {
     }
     assert(prober.completed());
     assert(prober.confirmed_mtu() == 1200);
+
+    // B7: Blackhole detection & safe step-down (1440 -> 1200 -> 1100) +
+    // kMinPayloadMtu floor of 1024.
+    static_assert(PathMtuProber::kMinPayloadMtu == 1024u,
+                  "payload MTU floor must be 1024");
+    prober.Reset();
+    prober.OnProbeSent(1440, 500, 0);
+    assert(prober.OnProbeAcked(500, 20));
+    assert(prober.confirmed_mtu() == 1440);
+    assert(!prober.blackhole_detected());
+
+    // 3 consecutive timeouts at confirmed_mtu (1440) -> step down to 1200.
+    for (int i = 0; i < 3; ++i) {
+      const int64_t t = 10000 + static_cast<int64_t>(i) * 20000;
+      const uint32_t check_sz = prober.NextBlackholeCheckProbe(t, 10000);
+      assert(check_sz == 1440u);
+      prober.OnProbeSent(check_sz, static_cast<uint32_t>(600 + i), t);
+      const bool stepped = prober.OnTick(t + 1600);
+      assert(stepped == (i == 2));
+    }
+    assert(prober.blackhole_detected());
+    assert(prober.confirmed_mtu() == 1200u);
+
+    // 3 more consecutive timeouts at 1200 -> step down safely to 1100.
+    for (int i = 0; i < 3; ++i) {
+      const bool stepped = prober.RecordCurrentMtuProbeResult(false);
+      assert(stepped == (i == 2));
+    }
+    assert(prober.confirmed_mtu() == PathMtuProber::kBlackholeFallbackMtu);
+    assert(prober.recommended_payload_mtu(false) == 1032u);
+
+    // EMSGSIZE below confirmed_mtu immediately lowers confirmed_mtu safely.
+    prober.Reset();
+    prober.OnProbeSent(1280, 700, 0);
+    assert(prober.OnProbeAcked(700, 10));
+    prober.OnProbeSent(1440, 701, 20);
+    assert(prober.OnProbeAcked(701, 30));
+    assert(prober.confirmed_mtu() == 1440u);
+    prober.OnProbeErrorMsgSize(1300u);
+    assert(prober.confirmed_mtu() == 1280u);
+    assert(prober.blackhole_detected());
   }
 
   std::cout << "[PASS] TestPathMtuProberAndDfFlag\n";
 }
 
 void TestNatLifetimeProberAndStaticHint() {
-  // 1. NatLifetimeProber gradient progression: 10s ACK -> 30s ACK -> 60s timeout.
+  // 1. B1: NatLifetimeProber finer CGNAT gradient {8, 12, 15, 20, 30, 60}s
+  //    and 0.7 * observed keepalive clamped to [8s, 45s].
   {
     const auto& def_sec = NatLifetimeProber::DefaultIntervalsSec();
-    assert((def_sec == std::vector<uint32_t>{10, 30, 60, 120}));
+    assert((def_sec == std::vector<uint32_t>{8, 12, 15, 20, 30, 60}));
 
     NatLifetimeProber prober;
     assert(!prober.active());
     assert(!prober.finished());
+    assert(prober.recommended_keepalive_ms() == 10000u);
 
     prober.Start(0);
     assert(prober.active());
     assert(!prober.finished());
-    assert(!prober.ShouldSendProbe(9999));
-    assert(prober.ShouldSendProbe(10000));
+    assert(!prober.ShouldSendProbe(7999));
+    assert(prober.ShouldSendProbe(8000));
 
-    // Step 1: 10s succeeds.
-    prober.OnProbeSent(10000);
-    assert(!prober.ShouldSendProbe(10000));
-    prober.OnProbeAcked(10050);
-    assert(prober.observed_alive_ms() == 10000);
+    // Step 1: 8s succeeds -> 0.7 * 8000 = 5600 clamped to 8000 floor.
+    prober.OnProbeSent(8000);
+    assert(prober.in_flight());
+    assert(!prober.IsProbeTimedOut(10499, 2500));
+    assert(prober.IsProbeTimedOut(10500, 2500));
+    assert(!prober.ShouldSendProbe(8000));
+    prober.OnProbeAcked(8050);
+    assert(prober.observed_alive_ms() == 8000u);
+    assert(prober.recommended_keepalive_ms() == 8000u);
     assert(prober.active());
 
-    // Step 2: 30s succeeds.
-    assert(!prober.ShouldSendProbe(40049));
-    assert(prober.ShouldSendProbe(40050));
-    prober.OnProbeSent(40050);
-    prober.OnProbeAcked(40100);
-    assert(prober.observed_alive_ms() == 30000);
+    // Step 2: 12s succeeds -> 0.7 * 12000 = 8400ms.
+    assert(!prober.ShouldSendProbe(20049));
+    assert(prober.ShouldSendProbe(20050));
+    prober.OnProbeSent(20050);
+    prober.OnProbeAcked(20100);
+    assert(prober.observed_alive_ms() == 12000u);
+    assert(prober.recommended_keepalive_ms() == 8400u);
     assert(prober.active());
 
-    // Step 3: 60s times out -> locks alive=30s, recommended keepalive = 18s.
-    assert(!prober.ShouldSendProbe(100099));
-    assert(prober.ShouldSendProbe(100100));
-    prober.OnProbeSent(100100);
-    prober.OnProbeTimeout(102000);
+    // Step 3: 15s times out -> locks alive=12s, recommended keepalive = 8.4s.
+    assert(!prober.ShouldSendProbe(35099));
+    assert(prober.ShouldSendProbe(35100));
+    prober.OnProbeSent(35100);
+    assert(prober.IsProbeTimedOut(37600, 2500));
+    prober.OnProbeTimeout(37600);
     assert(prober.finished());
     assert(!prober.active());
-    assert(prober.observed_alive_ms() == 30000);
-    assert(prober.recommended_keepalive_ms() == 18000);
+    assert(prober.observed_alive_ms() == 12000u);
+    assert(prober.recommended_keepalive_ms() == 8400u);
 
-    // Clamp upper bound (all 4 ACKed -> alive=120s, keepalive clamped to 45s).
+    // Full default gradient ACKed (max 60s -> 0.7 * 60000 = 42000ms).
     prober.Reset();
     prober.Start(0);
     int64_t t = 0;
-    for (uint32_t iv : {10000u, 30000u, 60000u, 120000u}) {
+    for (uint32_t iv : {8000u, 12000u, 15000u, 20000u, 30000u, 60000u}) {
       t += iv;
       assert(prober.ShouldSendProbe(t));
       prober.OnProbeSent(t);
@@ -360,17 +410,24 @@ void TestNatLifetimeProberAndStaticHint() {
       prober.OnProbeAcked(t);
     }
     assert(prober.finished());
-    assert(prober.observed_alive_ms() == 120000);
-    assert(prober.recommended_keepalive_ms() == 45000);
+    assert(prober.observed_alive_ms() == 60000u);
+    assert(prober.recommended_keepalive_ms() == 42000u);
 
-    // Clamp lower bound (10s immediate timeout -> alive=0, keepalive=10s).
+    // Upper clamp (custom 120s -> 0.7 * 120s = 84s clamped to 45s).
+    NatLifetimeProber long_prober({120000u});
+    long_prober.Start(0);
+    long_prober.OnProbeSent(120000);
+    long_prober.OnProbeAcked(120020);
+    assert(long_prober.recommended_keepalive_ms() == 45000u);
+
+    // Clamp lower bound (8s immediate timeout -> alive=0, keepalive=8s).
     prober.Reset();
     prober.Start(0);
-    prober.OnProbeSent(10000);
-    prober.OnProbeTimeout(12000);
+    prober.OnProbeSent(8000);
+    prober.OnProbeTimeout(10500);
     assert(prober.finished());
-    assert(prober.observed_alive_ms() == 0);
-    assert(prober.recommended_keepalive_ms() == 10000);
+    assert(prober.observed_alive_ms() == 0u);
+    assert(prober.recommended_keepalive_ms() == 8000u);
   }
 
   // 2. BuildStaticPortForwardHint.
@@ -517,6 +574,89 @@ void TestNatProfileCachePersistenceAndStunPrioritization() {
   std::cout << "[PASS] TestNatProfileCachePersistenceAndStunPrioritization\n";
 }
 
+void TestSleepWakeAndPortMappingSafetyAndD1() {
+  // D5: OS sleep/wake and SIGSTOP/SIGCONT suspend detection.
+  assert(!DetectSystemSleepWake(1000, 1005));
+  assert(!DetectSystemSleepWake(1000, 1500));   // Small NTP jitter <= 3000ms
+  assert(DetectSystemSleepWake(4000, 4000));    // 4s SIGSTOP/SIGCONT (> 3500ms)
+  assert(DetectSystemSleepWake(1000, 6500));    // OS suspend (wall skew > 3000ms)
+  assert(DetectSystemSleepWake(1000, -3000));   // Large negative clock step
+  assert(!DetectSystemSleepWake(-100, 100));
+
+  // D1: Unverified IPv6 (unknown RTT <= 0) must NEVER beat measured IPv4.
+  {
+    PathCandidateQuality measured_v4{"203.0.113.10", 40000, false, false, 4,
+                                     50.0, 1200};
+    PathCandidateQuality unverified_v6{"2001:db8::10", 40000, false, false, 6,
+                                       -1.0, 1200};
+    assert(!IsBetterPath(unverified_v6, measured_v4));
+    assert(IsBetterPath(measured_v4, unverified_v6));
+  }
+
+  // D6: Strict private/CGNAT/RFC2544 UPnP rejection + live STUN cross-check.
+  assert(!IsPublicPortMappingIp(""));
+  assert(!IsPublicPortMappingIp("0.0.0.0"));
+  assert(!IsPublicPortMappingIp("127.0.0.1"));
+  assert(!IsPublicPortMappingIp("10.0.0.1"));
+  assert(!IsPublicPortMappingIp("172.16.0.1"));
+  assert(!IsPublicPortMappingIp("192.168.1.1"));
+  assert(!IsPublicPortMappingIp("100.64.0.1"));
+  assert(!IsPublicPortMappingIp("100.127.255.254"));
+  assert(!IsPublicPortMappingIp("169.254.10.20"));
+  assert(!IsPublicPortMappingIp("198.18.0.1"));
+  assert(!IsPublicPortMappingIp("198.19.255.254"));
+  assert(IsPublicPortMappingIp("203.0.113.10"));
+  assert(IsPublicPortMappingIp("8.8.8.8"));
+
+  PortMappingLease private_lease;
+  private_lease.protocol = PortMappingProtocol::Upnp;
+  private_lease.external_ip = "100.64.1.2";
+  private_lease.external_port = 50000;
+  private_lease.internal_port = 50000;
+  private_lease.lifetime_sec = 300;
+  private_lease.external_is_public = false;
+  assert(!IsPortMappingLeaseSafeForInjection(private_lease, {"203.0.113.10"}));
+  // Even if caller mistakenly set external_is_public=true on RFC1918/CGNAT,
+  // IsPortMappingLeaseSafeForInjection still strictly rejects it!
+  private_lease.external_is_public = true;
+  assert(!IsPortMappingLeaseSafeForInjection(private_lease, {}));
+
+  PortMappingLease bogus_public_lease;
+  bogus_public_lease.protocol = PortMappingProtocol::Upnp;
+  bogus_public_lease.external_ip = "203.0.113.250";
+  bogus_public_lease.external_port = 50000;
+  bogus_public_lease.internal_port = 50000;
+  bogus_public_lease.lifetime_sec = 300;
+  bogus_public_lease.external_is_public = true;
+  // Mismatches live STUN IP -> rejected!
+  assert(!IsPortMappingLeaseSafeForInjection(bogus_public_lease,
+                                             {"203.0.113.10"}));
+  // Matches live STUN IP -> accepted!
+  assert(IsPortMappingLeaseSafeForInjection(
+      bogus_public_lease, {"203.0.113.10", "203.0.113.250"}));
+
+  // C8: NatProfileCache retains up to 16 public ECMP egress IPs.
+  {
+    const std::string tmp_path = "/tmp/minirtc_nat_profile_ecmp16_test.json";
+    NatProfileCache cache(tmp_path);
+    cache.Clear();
+    const std::string fp =
+        ComputeGatewayFingerprint("10.1.0.2", "10.1.0.1", {});
+    NatGatewayProfile p;
+    p.fingerprint = fp;
+    for (int i = 1; i <= 12; ++i) {
+      p.known_egress_ips.push_back("203.0.113." + std::to_string(i));
+    }
+    cache.MergeAndStore(p, 1700000000000LL);
+    const auto hit = cache.Lookup(fp, 1700000005000LL);
+    assert(hit.has_value());
+    assert(hit->known_egress_ips.size() == 12u);
+    cache.Clear();
+  }
+
+  std::cout << "[PASS] TestSleepWakeAndPortMappingSafetyAndD1\n";
+}
+
 }  // namespace
 
 int main() {
@@ -525,6 +665,7 @@ int main() {
   TestPathMtuProberAndDfFlag();
   TestNatLifetimeProberAndStaticHint();
   TestNatProfileCachePersistenceAndStunPrioritization();
+  TestSleepWakeAndPortMappingSafetyAndD1();
   std::cout << "ALL PATH INTELLIGENCE TESTS PASSED!\n";
   return 0;
 }

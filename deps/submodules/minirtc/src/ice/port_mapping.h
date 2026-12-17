@@ -118,6 +118,18 @@ std::string ExtractXmlTagValue(const std::string& xml, const std::string& tag);
 // returns suggested_port if >= 1024, otherwise a random port in [1024, 65534].
 uint16_t SanitizeUpnpExternalPort(uint16_t suggested_port);
 
+// Returns true iff `ip` is a routable public IPv4 address suitable for SRFLX
+// port-mapping candidate injection (strictly rejects RFC1918, CGNAT 100.64/10,
+// RFC 2544 198.18/15, loopback, link-local, unspecified, and reserved ranges).
+bool IsPublicPortMappingIp(const std::string& ip);
+
+// Validates that a port-mapping lease is valid, has a verified public external
+// IPv4, and (when live STUN public IP(s) are known) matches at least one STUN
+// observed public IP so bogus/fake-success UPnP devices cannot inject dead IPs.
+bool IsPortMappingLeaseSafeForInjection(
+    const PortMappingLease& lease,
+    const std::vector<std::string>& stun_public_ips = {});
+
 // Cross-platform default IPv4 gateway discovery.
 std::string DiscoverDefaultGatewayIpv4();
 

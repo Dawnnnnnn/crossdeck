@@ -112,9 +112,13 @@ void TestLowTrafficLossImmunityAndClamping() {
   assert(std::fabs(monitor.Snapshot().last_loss_rate - 0.0) < 1e-9);
   assert(monitor.Snapshot().last_rtt_ms == -1.0);
 
-  // Valid RTT >= max_rtt_ms still counts as bad even when packets == 0.
+  // Valid RTT >= max_rtt_ms after low-RTT baseline still counts as bad even
+  // when packets == 0.
   monitor.Reset(0);
   monitor.OnRouteChanged(RouteTier::P2P, 0, true, true);
+  // Establish low healthy baseline (20ms) during grace period.
+  assert(monitor.OnSample(MakeSample(1000, 20.0, 0.0, 10, 10)).type ==
+         RouteActionType::None);
   RouteAction last_action;
   for (int i = 0; i < 15; ++i) {
     last_action =
@@ -170,9 +174,12 @@ void TestThreshold14Vs15AndSlidingWindowEviction() {
   assert(snap.last_degrade_reason == "high-loss");
   assert(snap.next_upgrade_probe_ms == 19000 + 120000);
 
-  // Non-consecutive window eviction: 10 bad + 6 good + 14 bad -> [6 good, 14 bad].
+  // Non-consecutive window eviction: low baseline (20ms), then 10 bad + 6 good
+  // + 14 bad -> [6 good, 14 bad].
   monitor.Reset(0);
   monitor.OnRouteChanged(RouteTier::P2P, 0, true, true);
+  assert(monitor.OnSample(MakeSample(1000, 20.0, 0.0, 10, 10)).type ==
+         RouteActionType::None);
   int64_t t = 5000;
   for (int i = 0; i < 10; ++i, t += 1000) {
     assert(monitor.OnSample(MakeSample(t, 250.0, 0.0, 10, 10)).type ==
@@ -230,6 +237,9 @@ void TestDirectFallbackWithoutUdpRelayAndNoRelay() {
 void TestTwoTierDegradationAndTerminalTier() {
   RouteQualityMonitor monitor(DefaultConfig());
   monitor.OnRouteChanged(RouteTier::P2P, 0, true, true);
+  // Establish low healthy baseline RTT (20ms) during grace period.
+  assert(monitor.OnSample(MakeSample(1000, 20.0, 0.0, 10, 10)).type ==
+         RouteActionType::None);
 
   // Tier 1: P2P -> RelayUdp (mixed high-loss and high-rtt in the same window).
   RouteAction action;
@@ -260,26 +270,35 @@ void TestTwoTierDegradationAndTerminalTier() {
   }
   assert(monitor.Snapshot().window_samples == 0);
 
-  // Tier 2: RelayUdp -> RelayTcpTls after grace period.
+  // B3: On RelayUdp, steady high RTT with 0% loss must NOT blindly cascade to
+  // RelayTcpTls!
+  for (int i = 0; i < 20; ++i) {
+    assert(monitor.OnSample(MakeSample(25000 + i * 1000, 320.0, 0.0, 10, 10))
+               .type == RouteActionType::None);
+  }
+  assert(monitor.Snapshot().degrade_count == 1);
+
+  // Tier 2: RelayUdp -> RelayTcpTls triggers cleanly when RelayUdp suffers
+  // packet loss >= 10%.
   for (int i = 0; i < 15; ++i) {
     action =
-        monitor.OnSample(MakeSample(25000 + i * 1000, 220.0, 0.0, 10, 10));
+        monitor.OnSample(MakeSample(45000 + i * 1000, 220.0, 0.15, 10, 10));
     if (i < 14) {
       assert(action.type == RouteActionType::None);
     }
   }
   assert(action.type == RouteActionType::SwitchToRelayTcpTls);
   assert(action.target_tier == RouteTier::RelayTcpTls);
-  assert(action.reason == "high-rtt");
+  assert(action.reason == "high-loss");
   assert(monitor.Snapshot().degrade_count == 2);
-  assert(monitor.Snapshot().last_degrade_reason == "high-rtt");
-  assert(monitor.Snapshot().next_upgrade_probe_ms == 39000 + 240000);
+  assert(monitor.Snapshot().last_degrade_reason == "high-loss");
+  assert(monitor.Snapshot().next_upgrade_probe_ms == 59000 + 240000);
 
   // Terminal tier: RelayTcpTls cannot degrade further.
-  monitor.OnRouteChanged(RouteTier::RelayTcpTls, 40000, true, true);
+  monitor.OnRouteChanged(RouteTier::RelayTcpTls, 60000, true, true);
   for (int i = 0; i < 20; ++i) {
     action =
-        monitor.OnSample(MakeSample(45000 + i * 1000, 400.0, 0.50, 10, 10));
+        monitor.OnSample(MakeSample(65000 + i * 1000, 400.0, 0.50, 10, 10));
     assert(action.type == RouteActionType::None);
   }
   assert(monitor.Snapshot().degrade_count == 2);
@@ -288,6 +307,8 @@ void TestTwoTierDegradationAndTerminalTier() {
 void TestCooldownRecoveryExponentialBackoffAndStabilityReset() {
   RouteQualityMonitor monitor(DefaultConfig());
   monitor.OnRouteChanged(RouteTier::P2P, 0, true, true);
+  assert(monitor.OnSample(MakeSample(1000, 20.0, 0.0, 10, 10)).type ==
+         RouteActionType::None);
 
   // 1st degrade at t=19000 -> cooldown 120s -> next probe at 139000.
   for (int i = 0; i < 15; ++i) {
@@ -315,6 +336,8 @@ void TestCooldownRecoveryExponentialBackoffAndStabilityReset() {
   // Probe succeeds -> back to P2P at t=141000.
   monitor.OnRouteChanged(RouteTier::P2P, 141000, true, true);
   assert(monitor.Snapshot().next_upgrade_probe_ms == 0);
+  assert(monitor.OnSample(MakeSample(142000, 20.0, 0.0, 10, 10)).type ==
+         RouteActionType::None);
 
   // Ping-pong: degrades again within < 60s -> 2nd degrade backoff = 240s.
   RouteAction deg2;
@@ -327,6 +350,8 @@ void TestCooldownRecoveryExponentialBackoffAndStabilityReset() {
 
   // Back to P2P and ping-pong again -> 3rd degrade backoff capped at 300s.
   monitor.OnRouteChanged(RouteTier::P2P, 400000, true, true);
+  assert(monitor.OnSample(MakeSample(401000, 20.0, 0.0, 10, 10)).type ==
+         RouteActionType::None);
   RouteAction deg3;
   for (int i = 0; i < 15; ++i) {
     deg3 = monitor.OnSample(MakeSample(405000 + i * 1000, 300.0, 0.0, 10, 10));
@@ -402,6 +427,8 @@ void TestManualPreferenceLockingAndPriority() {
 
   // Restoring Auto while already on P2P returns None and re-enables auto degrade.
   assert(monitor.SetManualPreference(RoutePreference::Auto, 65000).type ==
+         RouteActionType::None);
+  assert(monitor.OnSample(MakeSample(66000, 20.0, 0.0, 10, 10)).type ==
          RouteActionType::None);
   RouteAction auto_deg;
   for (int i = 0; i < 15; ++i) {
@@ -491,6 +518,9 @@ void TestFromEnvironment() {
   assert(defaults.bad_samples_threshold == 15);
   assert(defaults.window_size == 20);
   assert(defaults.upgrade_cooldown_ms == 120000);
+  assert(defaults.silent_blackhole_ms == 4000);
+  assert(defaults.relay_periodic_upgrade_ms == 15000);
+  assert(defaults.max_relay_periodic_upgrade_ms == 120000);
 }
 
 void TestConcurrentAccess() {
@@ -521,17 +551,17 @@ void TestConcurrentAccess() {
   ui_thread.join();
 }
 
-void TestSilentBlackhole6500msFastFallback() {
+void TestSilentBlackhole4000msFastFallback() {
   RouteQualityMonitor monitor(DefaultConfig());
   monitor.OnRouteChanged(RouteTier::P2P, 0, true, true);
   // Establish healthy bidirectional traffic after grace period.
   assert(monitor.OnSample(MakeSample(5000, 20.0, 0.0, 10, 10)).type ==
          RouteActionType::None);
-  // Outbound continues, inbound drops to 0 for 6000ms (< 6500ms): not yet.
-  assert(monitor.OnSample(MakeSample(11000, -1.0, 0.0, 0, 10)).type ==
+  // Outbound continues, inbound drops to 0 for 3500ms (< 4000ms): not yet.
+  assert(monitor.OnSample(MakeSample(8500, -1.0, 0.0, 0, 10)).type ==
          RouteActionType::None);
-  // At 6500ms silence -> immediate failover to RelayUdp without waiting 15 samples!
-  const RouteAction act = monitor.OnSample(MakeSample(11500, -1.0, 0.0, 0, 10));
+  // At 4000ms silence -> immediate failover to RelayUdp without waiting 15 samples!
+  const RouteAction act = monitor.OnSample(MakeSample(9000, -1.0, 0.0, 0, 10));
   assert(act.type == RouteActionType::SwitchToRelayUdp);
   assert(act.target_tier == RouteTier::RelayUdp);
   assert(act.reason == "silent-blackhole");
@@ -539,26 +569,111 @@ void TestSilentBlackhole6500msFastFallback() {
   assert(monitor.Snapshot().last_degrade_reason == "silent-blackhole");
 }
 
-void TestPeriodicRelayUpgradeWithoutPriorDegrade() {
-  RouteQualityConfig cfg = DefaultConfig();
-  cfg.relay_periodic_upgrade_ms = 60000;
-  RouteQualityMonitor monitor(cfg);
-  // Session starts directly on relay (degrade_count == 0).
+void TestPeriodicRelayUpgradeDefaultExponentialBackoff() {
+  RouteQualityMonitor monitor(DefaultConfig());
+  // Session starts directly on relay (degrade_count == 0) with default 15s base
+  // and 15s -> 30s -> 60s -> 120s exponential backoff.
   monitor.OnRouteChanged(RouteTier::RelayUdp, 10000, true, true);
-  assert(monitor.OnSample(MakeSample(69999, 30.0, 0.0, 10, 10)).type ==
+  // 1st probe at +15s (t=25000).
+  assert(monitor.OnSample(MakeSample(24999, 30.0, 0.0, 10, 10)).type ==
          RouteActionType::None);
   const RouteAction probe1 =
-      monitor.OnSample(MakeSample(70000, 30.0, 0.0, 10, 10));
+      monitor.OnSample(MakeSample(25000, 30.0, 0.0, 10, 10));
   assert(probe1.type == RouteActionType::ProbeUpgradeToP2P);
   assert(probe1.reason == "periodic-upgrade");
-  // Next periodic probe arrives 60s later.
-  assert(monitor.OnSample(MakeSample(129999, 30.0, 0.0, 10, 10)).type ==
+
+  // 2nd probe at +30s (t=55000).
+  assert(monitor.OnSample(MakeSample(54999, 30.0, 0.0, 10, 10)).type ==
          RouteActionType::None);
   const RouteAction probe2 =
-      monitor.OnSample(MakeSample(130000, 30.0, 0.0, 10, 10));
+      monitor.OnSample(MakeSample(55000, 30.0, 0.0, 10, 10));
   assert(probe2.type == RouteActionType::ProbeUpgradeToP2P);
   assert(probe2.reason == "periodic-upgrade");
-  assert(monitor.Snapshot().recovery_probe_count == 2);
+
+  // 3rd probe at +60s (t=115000).
+  assert(monitor.OnSample(MakeSample(114999, 30.0, 0.0, 10, 10)).type ==
+         RouteActionType::None);
+  const RouteAction probe3 =
+      monitor.OnSample(MakeSample(115000, 30.0, 0.0, 10, 10));
+  assert(probe3.type == RouteActionType::ProbeUpgradeToP2P);
+
+  // 4th probe capped at +120s (t=235000).
+  assert(monitor.OnSample(MakeSample(234999, 30.0, 0.0, 10, 10)).type ==
+         RouteActionType::None);
+  const RouteAction probe4 =
+      monitor.OnSample(MakeSample(235000, 30.0, 0.0, 10, 10));
+  assert(probe4.type == RouteActionType::ProbeUpgradeToP2P);
+  assert(monitor.Snapshot().recovery_probe_count == 4);
+
+  // Returning to P2P resets periodic upgrade backoff back to 15s.
+  monitor.OnRouteChanged(RouteTier::P2P, 240000, true, true);
+  monitor.OnRouteChanged(RouteTier::RelayUdp, 250000, true, true);
+  assert(monitor.OnSample(MakeSample(264999, 30.0, 0.0, 10, 10)).type ==
+         RouteActionType::None);
+  assert(monitor.OnSample(MakeSample(265000, 30.0, 0.0, 10, 10)).type ==
+         RouteActionType::ProbeUpgradeToP2P);
+}
+
+void TestB3SteadyHighLatencyWanAndS8SpikeRegression() {
+  // 1. S37: Steady-state 280ms 0%-loss WAN P2P must NEVER false-downgrade.
+  {
+    RouteQualityMonitor monitor(DefaultConfig());
+    monitor.OnRouteChanged(RouteTier::P2P, 0, true, true);
+    for (int i = 0; i < 30; ++i) {
+      const RouteAction act =
+          monitor.OnSample(MakeSample(1000 + i * 1000, 280.0, 0.0, 20, 20));
+      assert(act.type == RouteActionType::None);
+    }
+    const auto snap = monitor.Snapshot();
+    assert(snap.degrade_count == 0);
+    assert(snap.baseline_rtt_ms > 270.0 && snap.baseline_rtt_ms < 290.0);
+
+    // Sudden RTT spike (> baseline + 150 = 430ms) MUST degrade!
+    RouteAction spike_act;
+    for (int i = 0; i < 15; ++i) {
+      spike_act =
+          monitor.OnSample(MakeSample(35000 + i * 1000, 460.0, 0.0, 20, 20));
+    }
+    assert(spike_act.type == RouteActionType::SwitchToRelayUdp);
+    assert(spike_act.reason == "high-rtt");
+  }
+
+  // 2. Steady-state 380ms 0%-loss WAN stays P2P; extreme >600ms spike degrades.
+  {
+    RouteQualityMonitor monitor(DefaultConfig());
+    monitor.OnRouteChanged(RouteTier::P2P, 0, true, true);
+    for (int i = 0; i < 25; ++i) {
+      assert(monitor.OnSample(MakeSample(1000 + i * 1000, 380.0, 0.0, 20, 20))
+                 .type == RouteActionType::None);
+    }
+    assert(monitor.Snapshot().degrade_count == 0);
+    RouteAction extreme;
+    for (int i = 0; i < 15; ++i) {
+      extreme =
+          monitor.OnSample(MakeSample(30000 + i * 1000, 650.0, 0.0, 20, 20));
+    }
+    assert(extreme.type == RouteActionType::SwitchToRelayUdp);
+    assert(extreme.reason == "high-rtt");
+  }
+
+  // 3. S8 regression: starts healthy at ~2ms RTT, then at t=5s injects
+  //    280ms + 20% loss -> MUST degrade cleanly!
+  {
+    RouteQualityMonitor monitor(DefaultConfig());
+    monitor.OnRouteChanged(RouteTier::P2P, 0, true, true);
+    for (int i = 0; i < 5; ++i) {
+      assert(monitor.OnSample(MakeSample(i * 1000, 2.0, 0.0, 20, 20)).type ==
+             RouteActionType::None);
+    }
+    assert(monitor.Snapshot().baseline_rtt_ms < 5.0);
+    RouteAction s8_act;
+    for (int i = 0; i < 15; ++i) {
+      s8_act =
+          monitor.OnSample(MakeSample(5000 + i * 1000, 280.0, 0.20, 20, 20));
+    }
+    assert(s8_act.type == RouteActionType::SwitchToRelayUdp);
+    assert(s8_act.reason == "high-loss-and-rtt");
+  }
 }
 
 }  // namespace
@@ -575,8 +690,9 @@ int main() {
   TestDisabledConfigAndReset();
   TestFromEnvironment();
   TestConcurrentAccess();
-  TestSilentBlackhole6500msFastFallback();
-  TestPeriodicRelayUpgradeWithoutPriorDegrade();
+  TestSilentBlackhole4000msFastFallback();
+  TestPeriodicRelayUpgradeDefaultExponentialBackoff();
+  TestB3SteadyHighLatencyWanAndS8SpikeRegression();
   std::cout << "All route_quality_monitor tests passed!" << std::endl;
   return 0;
 }

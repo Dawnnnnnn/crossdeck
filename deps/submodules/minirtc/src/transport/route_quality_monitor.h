@@ -37,14 +37,16 @@ struct RouteQualityConfig {
   int64_t upgrade_cooldown_ms = 120000;
   int64_t max_upgrade_cooldown_ms = 300000;
   uint32_t min_packets_for_loss = 5;
-  // 6.5s silent blackhole protection: if P2P is actively
+  // 4.0s silent blackhole protection: if P2P is actively
   // transmitting after having received packets, but receives 0 packets for >=
   // silent_blackhole_ms, immediately fail over to relay without waiting for the
   // 15-sample loss/RTT window. Set to 0 to disable.
-  int64_t silent_blackhole_ms = 6500;
-  // Continuous periodic P2P upgrade interval while on relay even when no prior
-  // degradation occurred (0 disables periodic probing without prior degrade).
-  int64_t relay_periodic_upgrade_ms = 0;
+  int64_t silent_blackhole_ms = 4000;
+  // Continuous periodic P2P upgrade base interval while on relay without active
+  // degradation lock, with exponential backoff (15s -> 30s -> 60s -> 120s).
+  // Set to 0 to disable periodic probing without prior degrade.
+  int64_t relay_periodic_upgrade_ms = 15000;
+  int64_t max_relay_periodic_upgrade_ms = 120000;
 
   static RouteQualityConfig FromEnvironment();
 };
@@ -71,6 +73,7 @@ struct RouteMonitorSnapshot {
   uint32_t degrade_count = 0;
   uint32_t recovery_probe_count = 0;
   double last_rtt_ms = -1.0;
+  double baseline_rtt_ms = -1.0;
   double last_loss_rate = 0.0;
   std::string last_degrade_reason;
   int64_t next_upgrade_probe_ms = 0;
@@ -101,6 +104,7 @@ class RouteQualityMonitor {
 
   void ClearWindowLocked();
   int64_t ComputeCooldownMsLocked(uint32_t backoff_count) const;
+  int64_t ComputePeriodicUpgradeDelayMsLocked(uint32_t backoff_count) const;
   std::string ResolveDegradeReasonLocked() const;
 
   mutable std::mutex mutex_;
@@ -116,6 +120,9 @@ class RouteQualityMonitor {
   bool seen_rx_on_current_route_ = false;
   int64_t last_rx_activity_ms_ = 0;
   int64_t next_periodic_relay_upgrade_ms_ = 0;
+  uint32_t periodic_upgrade_backoff_count_ = 0;
+  double baseline_rtt_ms_ = -1.0;
+  uint32_t baseline_rtt_samples_ = 0;
 
   std::deque<SampleFlags> window_;
   uint32_t bad_samples_in_window_ = 0;

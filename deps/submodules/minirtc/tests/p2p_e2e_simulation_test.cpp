@@ -14,6 +14,7 @@
 #include "nat_traversal.h"
 #include "nice/agent.h"
 #include "nice/punch.h"
+#include "path_intelligence.h"
 #include "punch_config.h"
 #include "punch_protocol.h"
 #include "punch_runtime.h"
@@ -343,11 +344,52 @@ void TestPunchRuntimeFirewallCircuitBreaker() {
   unsetenv("MINIRTC_PUNCH_FIREWALL_TIMEOUT_MS");
 }
 
+// Test 3: B7 per-packet DF=1/0 socket toggle leaves normal data sockets with
+// DF=0 after probing, and E4 direct_recheck reset hook works cleanly.
+void TestPerPacketDontFragmentAndDirectRecheckReset() {
+  std::cout << "[E2E 3] Per-packet DF=1/0 socket reset & direct_recheck hook\n";
+  GMainContext* ctx = g_main_context_new();
+  g_main_context_push_thread_default(ctx);
+
+  PeerNode a, b;
+  a.name = "offer-df";
+  b.name = "answer-df";
+  InitNode(a, ctx, "127.0.0.1", true);
+  InitNode(b, ctx, "127.0.0.1", false);
+  WaitGather(ctx, a, b);
+
+  // Toggle DF=1 then immediately DF=0 on every real libnice datagram socket
+  // using each socket's actual address family (B7 invariant).
+  auto* sockets = nice_agent_get_sockets(a.agent, a.stream_id, 1);
+  assert(sockets != nullptr && sockets->len > 0);
+  for (guint i = 0; i < sockets->len; ++i) {
+    auto* sock = G_SOCKET(g_ptr_array_index(sockets, i));
+    if (g_socket_get_socket_type(sock) != G_SOCKET_TYPE_DATAGRAM) continue;
+    const GSocketFamily fam = g_socket_get_family(sock);
+    const bool is_v6 = (fam == G_SOCKET_FAMILY_IPV6);
+    const intptr_t fd = static_cast<intptr_t>(g_socket_get_fd(sock));
+    assert(SetSocketDontFragment(fd, is_v6, true));
+    assert(SetSocketDontFragment(fd, is_v6, false));
+  }
+  g_ptr_array_unref(sockets);
+
+#ifdef NICE_AGENT_HAS_RESET_DIRECT_RECHECK
+  nice_agent_reset_direct_recheck(a.agent, a.stream_id);
+#endif
+
+  CleanupNode(a);
+  CleanupNode(b);
+  g_main_context_pop_thread_default(ctx);
+  g_main_context_unref(ctx);
+  std::cout << "  [PASS] Per-packet DF toggle and direct_recheck hook verified!\n";
+}
+
 }  // namespace
 
 int main() {
   TestStandaloneDualSymmetricPunchE2E();
   TestPunchRuntimeFirewallCircuitBreaker();
+  TestPerPacketDontFragmentAndDirectRecheckReset();
   std::cout << "p2p_e2e_simulation_test: ALL PASSED\n";
   return 0;
 }

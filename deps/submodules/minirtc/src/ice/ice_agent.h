@@ -18,9 +18,13 @@
 #include <functional>
 #include <future>
 #include <iostream>
+#include <map>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 #include "direct_ice_policy.h"
@@ -332,12 +336,24 @@ class IceAgent {
   std::atomic<bool> aux_probe_started_{false};
   std::atomic<bool> aux_probe_done_{true};
   std::atomic<bool> aux_probe_cancelled_{false};
+  std::mutex aux_thread_mutex_;
   std::thread aux_probe_thread_;
   std::atomic<uint16_t> fresh_mapped_port_{0};
   std::atomic<uint16_t> fixed_host_udp_port_{0};
   std::atomic<bool> double_nat_detected_{false};
   std::atomic<uint8_t> detected_nat_hops_{0};
   std::atomic<bool> aux_udp_stun_ok_{true};
+  std::atomic<bool> local_udp_blocked_{false};
+  std::atomic<bool> peer_udp_blocked_{false};
+  std::atomic<bool> ipv6_stun_verified_{false};
+  int64_t udp_blocked_tcp_trigger_ms_ = 0;
+  bool advertised_tcp_info_in_punch_ = false;
+  std::map<std::string, uint16_t> fresh_mapped_ports_by_ip_;
+  std::map<std::string, std::pair<std::string, uint16_t>>
+      last_known_ext_by_ip_;
+  std::map<std::string, std::vector<std::string>> aux_extra_ips_by_ip_;
+  std::optional<std::tuple<std::string, uint16_t, PortMappingLease>>
+      pending_port_mapping_;
   std::mutex nat_profile_mutex_;
   std::string gateway_fingerprint_;
   std::optional<NatGatewayProfile> cached_nat_profile_;
@@ -349,12 +365,37 @@ class IceAgent {
   EndpointStabilityTracker endpoint_tracker_;
   PathMtuProber path_mtu_prober_;
   NatLifetimeProber nat_lifetime_prober_;
-  std::atomic<uint32_t> confirmed_payload_mtu_{1200};
+  std::atomic<uint32_t> confirmed_payload_mtu_{1132};
   uint32_t next_pmtu_probe_id_ = 1;
-  bool pmtu_df_applied_ = false;
+  uint16_t next_keepalive_seq_ = 1;
+  int64_t last_keepalive_sent_ms_ = 0;
+  std::atomic<int64_t> last_app_tx_ms_{0};
+  std::atomic<int64_t> last_app_rx_ms_{0};
+  std::atomic<uint64_t> app_tx_count_{0};
+  std::atomic<uint64_t> app_rx_count_{0};
+  bool on_direct_p2p_ = false;
+  int64_t last_p2p_rx_ms_ = 0;
+  std::string active_direct_pair_key_;
+  std::map<std::string, double> verified_direct_pair_rtts_;
+  std::atomic<bool> rebind_probe_in_flight_{false};
+  std::mutex rebind_thread_mutex_;
+  std::thread rebind_probe_thread_;
+  int64_t last_rebind_check_ms_ = 0;
+  int64_t last_rebind_recovery_ms_ = 0;
+  bool rebind_mbb_pending_ = false;
+  int64_t rebind_mbb_start_ms_ = 0;
+  bool repunch_override_direct_ = false;
+  bool repunch_pending_ = false;
+  std::string repunch_pending_reason_;
+  bool repunch_pending_force_mbb_ = false;
+  int64_t repunch_pending_triggered_ms_ = 0;
+  std::atomic<int64_t> recovery_protection_until_ms_{0};
   GSource* roam_watch_source_ = nullptr;
   std::string local_ip_fingerprint_;
   int64_t last_roam_rebind_ms_ = 0;
+  int64_t last_roam_mono_ms_ = 0;
+  int64_t last_roam_wall_ms_ = 0;
+  int64_t last_wake_recovery_ms_ = 0;
   int64_t last_better_path_eval_ms_ = 0;
   std::atomic<uint32_t> roam_rebind_count_{0};
   std::atomic<int8_t> hairpin_state_{-1};
@@ -364,15 +405,33 @@ class IceAgent {
   void InjectPortMappedEndpoint(const std::string& local_ip,
                                 uint16_t local_port,
                                 const PortMappingLease& lease);
+  void MaybeFlushPendingPortMapping();
   void StartAuxNatProbes(const std::string& local_ip, uint16_t reference_port,
                          NatType observed_nat);
+  void StartAuxNatProbesMultiNic(const std::vector<std::string>& local_ips,
+                                 uint16_t reference_port,
+                                 NatType observed_nat);
   void StartRoamWatch();
   void StopRoamWatch();
   static gboolean RoamWatchTickStatic(gpointer data);
+  void OnSystemWakeDetected(int64_t now_mono_ms, int64_t delta_mono_ms,
+                            int64_t delta_wall_ms);
   void OnNetworkInterfaceChanged(const std::string& new_fingerprint,
                                  int64_t now_ms);
+  void TickNatLifetimeAndKeepalive(int64_t now_ms);
+  void CheckMidSessionRebind(int64_t now_ms);
+  void TriggerFreshStunAndRepunch(const std::string& reason,
+                                  bool force_mbb_relay_bridge,
+                                  int64_t triggered_at_ms = 0);
+  void LaunchRepunchWithCurrentSnapshots(const std::string& reason,
+                                         bool force_standalone = false);
+  void JoinAuxProbeThread();
+  void JoinRebindProbeThread();
+  void SetComponentSocketsDontFragment(bool enable);
   void TickPathMtuProber(int64_t now_ms);
   bool HandleInBandPmtuPacket(const uint8_t* data, size_t len);
+  void ArmUdpBlockedTcpFallback(int64_t now_ms, bool immediate);
+  void MaybeTickUdpBlockedTcpFallback(int64_t now_ms);
   void MaybeStartTcpPunchFallback();
   void RefreshCachedPunchDiagnosticsLocked();
   // Only the owning Nice/DTLS context can export. No keys before fingerprint

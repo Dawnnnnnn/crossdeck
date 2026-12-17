@@ -208,6 +208,75 @@ void TestNegotiationHandshakeStableStable() {
   assert(offer_anchor == "offer" && answer_anchor == "offer");
 }
 
+void TestMultiNicPromotionAndRebindSnapshotRefresh() {
+  const int64_t now = 20000;
+  PunchConfig cfg;
+  cfg.mode = PunchMode::EnhancedV2;
+
+  // D3: Full-Tunnel VPN promotion — reachable VPN tunnel (nic_cost=0) must
+  // outrank penalized dead physical NIC (nic_cost=250).
+  auto dead_phys = MakeSnapshot(10, "10.1.0.2", 51000, "f-eth", "198.51.100.1",
+                                {{"192.0.2.1", 51000}, {"192.0.2.2", 51000}},
+                                now);
+  dead_phys.nic_kind = NicKind::Wired;
+  dead_phys.nic_cost = 250;
+
+  auto live_vpn = MakeSnapshot(11, "10.200.0.2", 52000, "f-tun", "203.0.113.55",
+                               {{"192.0.2.1", 52000}, {"192.0.2.2", 52000}},
+                               now);
+  live_vpn.nic_kind = NicKind::VpnOverlay;
+  live_vpn.nic_cost = 0;
+
+  auto peer_cone = MakeSnapshot(12, "10.9.0.2", 53000, "f-peer", "203.0.113.99",
+                                {{"192.0.2.1", 53000}, {"192.0.2.2", 53000}},
+                                now);
+
+  const auto offer_groups = CollectPunchCandidateGroups(
+      {dead_phys, live_vpn}, "", 1, now, 60000, false, 4);
+  const auto answer_groups =
+      CollectPunchCandidateGroups({peer_cone}, "", 1, now, 60000, false, 4);
+  const auto ranked = RankPunchPairs(offer_groups, answer_groups, false);
+  assert(!ranked.empty());
+  assert(ranked.front().offer.local_ip == "10.200.0.2");
+  assert(ranked.front().offer.mapped_ip == "203.0.113.55");
+
+  // D6: Secondary parallel UPnP snapshot (nic_cost + 80) must NOT outrank
+  // live STUN snapshot on the same interface.
+  auto live_stun = MakeSnapshot(20, "192.168.1.10", 54000, "f-wifi",
+                                "203.0.113.70",
+                                {{"192.0.2.1", 54000}, {"192.0.2.2", 54000}},
+                                now);
+  live_stun.nic_kind = NicKind::Wifi;
+  live_stun.nic_cost = NicKindCost(NicKind::Wifi);
+
+  auto upnp_secondary = MakeSnapshot(
+      21, "192.168.1.10", 54000, "f-wifi", "203.0.113.70",
+      {{"192.0.2.251", 54999}, {"192.0.2.252", 54999}}, now);
+  upnp_secondary.nic_kind = NicKind::Wifi;
+  upnp_secondary.nic_cost = NicKindCost(NicKind::Wifi) + 80;
+
+  const auto upnp_groups = CollectPunchCandidateGroups(
+      {upnp_secondary, live_stun}, "192.168.1.10", 1, now, 60000, false, 4);
+  const auto ranked_upnp = RankPunchPairs(upnp_groups, answer_groups, false);
+  assert(!ranked_upnp.empty());
+  assert(ranked_upnp.front().offer.mapped_port == 54000);
+
+  // B2/E4: Mid-session CGNAT port rebinding refreshes generation & mapped port
+  // and advertises the brand-new external port in PunchHelloV2.
+  auto rebound = MakeSnapshot(30, "10.2.0.5", 48000, "f-5g", "203.0.113.88",
+                              {{"192.0.2.1", 58123}, {"192.0.2.2", 58123}},
+                              now + 5000);
+  rebound.generation = 2;
+  for (auto& s : rebound.samples) s.generation = 2;
+  const auto hello =
+      PunchHelloV2({rebound}, cfg, 2, now + 5000, 30000, "10.2.0.5");
+  assert(hello.has_value());
+  const auto parsed = ParseHelloCandidateGroups(*hello);
+  assert(parsed.size() == 1);
+  assert(parsed[0].mapped_ip == "203.0.113.88");
+  assert(parsed[0].mapped_port == 58123);
+}
+
 }  // namespace
 
 int main() {
@@ -215,6 +284,7 @@ int main() {
   TestClassificationAndSelection();
   TestPlanMatrix();
   TestNegotiationHandshakeStableStable();
+  TestMultiNicPromotionAndRebindSnapshotRefresh();
   std::cout << "udp_punch_fallback_test: ALL PASSED\n";
   return 0;
 }

@@ -14,6 +14,9 @@ namespace minirtc {
 namespace {
 
 constexpr int64_t kP2PStableResetMs = 60000;
+constexpr double kRttBaselineSpikeMarginMs = 150.0;
+constexpr double kExtremeRttMs = 600.0;
+constexpr double kMaxHealthyBaselineRttMs = 450.0;
 
 std::string TrimAscii(const std::string& input) {
   size_t begin = 0;
@@ -133,6 +136,9 @@ RouteQualityConfig SanitizeConfig(RouteQualityConfig config) {
   if (config.relay_periodic_upgrade_ms < 0) {
     config.relay_periodic_upgrade_ms = 0;
   }
+  if (config.max_relay_periodic_upgrade_ms < config.relay_periodic_upgrade_ms) {
+    config.max_relay_periodic_upgrade_ms = config.relay_periodic_upgrade_ms;
+  }
   return config;
 }
 
@@ -173,8 +179,6 @@ const char* RoutePreferenceName(RoutePreference pref) {
 
 RouteQualityConfig RouteQualityConfig::FromEnvironment() {
   RouteQualityConfig config;
-  // Enable continuous 60s relay-to-P2P upgrade probing in production sessions.
-  config.relay_periodic_upgrade_ms = 60000;
 
   if (const auto raw = ReadEnvString("MINIRTC_ROUTE_AUTO_DEGRADE")) {
     if (const auto parsed = ParseEnvBool(*raw)) {
@@ -216,6 +220,11 @@ RouteQualityConfig RouteQualityConfig::FromEnvironment() {
   if (const auto raw = ReadEnvString("MINIRTC_ROUTE_RELAY_UPGRADE_MS")) {
     if (const auto parsed = ParseEnvInt64(*raw); parsed && *parsed >= 0) {
       config.relay_periodic_upgrade_ms = *parsed;
+      if (config.max_relay_periodic_upgrade_ms <
+          config.relay_periodic_upgrade_ms) {
+        config.max_relay_periodic_upgrade_ms =
+            config.relay_periodic_upgrade_ms;
+      }
     }
   }
 
@@ -233,6 +242,8 @@ void RouteQualityMonitor::OnRouteChanged(RouteTier actual_tier, int64_t now_ms,
   has_udp_relay_ = has_udp_relay;
   has_tcp_tls_relay_ = has_tcp_tls_relay;
   route_entered_ms_ = now_ms;
+  baseline_rtt_ms_ = -1.0;
+  baseline_rtt_samples_ = 0;
   ClearWindowLocked();
 
   if (actual_tier == RouteTier::P2P) {
@@ -240,8 +251,10 @@ void RouteQualityMonitor::OnRouteChanged(RouteTier actual_tier, int64_t now_ms,
     has_p2p_stable_since_ = true;
     next_upgrade_probe_ms_ = 0;
     next_periodic_relay_upgrade_ms_ = 0;
+    periodic_upgrade_backoff_count_ = 0;
   } else {
     has_p2p_stable_since_ = false;
+    periodic_upgrade_backoff_count_ = 0;
     next_periodic_relay_upgrade_ms_ =
         config_.relay_periodic_upgrade_ms > 0
             ? (now_ms + config_.relay_periodic_upgrade_ms)
@@ -328,12 +341,46 @@ RouteAction RouteQualityMonitor::OnSample(const RouteQualitySample& sample) {
     return {RouteActionType::None, current_tier_, ""};
   }
 
+  const bool in_grace_period =
+      config_.grace_period_ms > 0 &&
+      (sample.now_ms < route_entered_ms_ ||
+       sample.now_ms - route_entered_ms_ < config_.grace_period_ms);
+
   const uint64_t min_packets = config_.min_packets_for_loss;
   const bool enough_packets =
       sample.packets_rx >= min_packets || sample.packets_tx >= min_packets ||
       (sample.packets_rx + sample.packets_tx) >= min_packets;
   const bool loss_bad = enough_packets && loss_rate >= config_.max_loss_rate;
-  const bool rtt_bad = rtt_ms >= 0.0 && rtt_ms >= config_.max_rtt_ms;
+
+  // Learn rolling healthy baseline RTT on P2P so steady-state 250-400ms
+  // 0%-loss WAN links are never falsely downgraded to relay, while sudden RTT
+  // spikes (e.g., 2ms -> 280ms) or extreme >600ms spikes still degrade.
+  if (current_tier_ == RouteTier::P2P && rtt_ms > 0.0 &&
+      rtt_ms <= kMaxHealthyBaselineRttMs && !loss_bad) {
+    if (baseline_rtt_samples_ == 0) {
+      baseline_rtt_ms_ = rtt_ms;
+      baseline_rtt_samples_ = 1;
+    } else if ((in_grace_period || baseline_rtt_samples_ < 3) &&
+               rtt_ms <= baseline_rtt_ms_ + kRttBaselineSpikeMarginMs) {
+      baseline_rtt_ms_ = 0.7 * baseline_rtt_ms_ + 0.3 * rtt_ms;
+      ++baseline_rtt_samples_;
+    } else if (!in_grace_period && rtt_ms < baseline_rtt_ms_) {
+      baseline_rtt_ms_ = 0.9 * baseline_rtt_ms_ + 0.1 * rtt_ms;
+    }
+  }
+
+  const double effective_rtt_threshold =
+      (baseline_rtt_samples_ > 0)
+          ? (std::max)(config_.max_rtt_ms,
+                       baseline_rtt_ms_ + kRttBaselineSpikeMarginMs)
+          : config_.max_rtt_ms;
+  const bool raw_rtt_bad =
+      rtt_ms >= 0.0 &&
+      (rtt_ms > kExtremeRttMs || rtt_ms >= effective_rtt_threshold);
+  // Avoid blind RelayUdp -> RelayTcpTls cascade when RelayUdp is not losing
+  // packets (switching steady high-RTT UDP relay to TCP/TLS only adds HoL).
+  const bool rtt_bad =
+      (current_tier_ == RouteTier::RelayUdp) ? false : raw_rtt_bad;
   const bool bad = loss_bad || rtt_bad;
 
   if (current_tier_ == RouteTier::P2P) {
@@ -351,12 +398,7 @@ RouteAction RouteQualityMonitor::OnSample(const RouteQualitySample& sample) {
     }
   }
 
-  const bool in_grace_period =
-      config_.grace_period_ms > 0 &&
-      (sample.now_ms < route_entered_ms_ ||
-       sample.now_ms - route_entered_ms_ < config_.grace_period_ms);
-
-  // Track inbound activity for 6.5s silent blackhole detection on P2P paths.
+  // Track inbound activity for silent blackhole detection on P2P paths.
   if (sample.packets_rx > 0) {
     seen_rx_on_current_route_ = true;
     last_rx_activity_ms_ = sample.now_ms;
@@ -457,16 +499,19 @@ RouteAction RouteQualityMonitor::OnSample(const RouteQualitySample& sample) {
             "cooldown-recovery"};
   }
 
-  // Continuous periodic relay-to-P2P upgrade probing even when the session
-  // started on relay without a prior degradation event.
+  // Continuous periodic relay-to-P2P upgrade probing with exponential backoff
+  // (e.g. 15s -> 30s -> 60s -> 120s) when on relay without active degrade lock.
   if ((current_tier_ == RouteTier::RelayUdp ||
        current_tier_ == RouteTier::RelayTcpTls) &&
       degrade_count_ == 0 && config_.relay_periodic_upgrade_ms > 0 &&
       next_periodic_relay_upgrade_ms_ > 0 &&
       sample.now_ms >= next_periodic_relay_upgrade_ms_) {
     ++recovery_probe_count_;
+    ++periodic_upgrade_backoff_count_;
+    const int64_t next_delay =
+        ComputePeriodicUpgradeDelayMsLocked(periodic_upgrade_backoff_count_);
     next_periodic_relay_upgrade_ms_ =
-        sample.now_ms + config_.relay_periodic_upgrade_ms;
+        next_delay > 0 ? (sample.now_ms + next_delay) : 0;
     return {RouteActionType::ProbeUpgradeToP2P, RouteTier::P2P,
             "periodic-upgrade"};
   }
@@ -484,6 +529,9 @@ void RouteQualityMonitor::Reset(int64_t now_ms) {
   seen_rx_on_current_route_ = false;
   last_rx_activity_ms_ = now_ms;
   next_periodic_relay_upgrade_ms_ = 0;
+  periodic_upgrade_backoff_count_ = 0;
+  baseline_rtt_ms_ = -1.0;
+  baseline_rtt_samples_ = 0;
   ClearWindowLocked();
   degrade_count_ = 0;
   backoff_count_ = 0;
@@ -504,6 +552,7 @@ RouteMonitorSnapshot RouteQualityMonitor::Snapshot() const {
   snap.degrade_count = degrade_count_;
   snap.recovery_probe_count = recovery_probe_count_;
   snap.last_rtt_ms = last_rtt_ms_;
+  snap.baseline_rtt_ms = baseline_rtt_ms_;
   snap.last_loss_rate = last_loss_rate_;
   snap.last_degrade_reason = last_degrade_reason_;
   snap.next_upgrade_probe_ms = next_upgrade_probe_ms_;
@@ -537,6 +586,27 @@ int64_t RouteQualityMonitor::ComputeCooldownMsLocked(
     }
   }
   return (std::min)(cooldown, cap);
+}
+
+int64_t RouteQualityMonitor::ComputePeriodicUpgradeDelayMsLocked(
+    uint32_t backoff_count) const {
+  if (config_.relay_periodic_upgrade_ms <= 0) {
+    return 0;
+  }
+  const int64_t cap = (std::max)(config_.relay_periodic_upgrade_ms,
+                                 config_.max_relay_periodic_upgrade_ms);
+  const uint32_t shift = (std::min<uint32_t>)(backoff_count, 4u);
+  int64_t delay = config_.relay_periodic_upgrade_ms;
+  for (uint32_t i = 0; i < shift; ++i) {
+    if (delay > cap / 2) {
+      return cap;
+    }
+    delay *= 2;
+    if (delay >= cap) {
+      return cap;
+    }
+  }
+  return (std::min)(delay, cap);
 }
 
 std::string RouteQualityMonitor::ResolveDegradeReasonLocked() const {

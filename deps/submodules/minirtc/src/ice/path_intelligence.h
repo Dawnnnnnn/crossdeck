@@ -99,6 +99,9 @@ bool SetSocketDontFragment(intptr_t sock_fd, bool is_ipv6, bool enable);
 class PathMtuProber {
  public:
   static constexpr uint32_t kSafeBaselineMtu = 1200;
+  static constexpr uint32_t kBlackholeFallbackMtu = 1100;
+  static constexpr uint32_t kMinPayloadMtu = 1024;
+  static constexpr uint32_t kBlackholeConsecutiveTimeouts = 3;
   static const std::vector<uint32_t>& StandardProbeSizes();
 
   explicit PathMtuProber(
@@ -108,14 +111,27 @@ class PathMtuProber {
   // Returns next MTU sizes to probe (up to max_batch) respecting
   // cooldown/retries.
   std::vector<uint32_t> NextProbes(int64_t now_ms, size_t max_batch = 3);
+  // Returns confirmed_mtu_ when a periodic blackhole verification probe is due.
+  uint32_t NextBlackholeCheckProbe(int64_t now_ms,
+                                   int64_t interval_ms = 10000);
   void OnProbeSent(uint32_t wire_mtu, uint32_t probe_id, int64_t now_ms);
   // Returns true if confirmed_mtu increased.
   bool OnProbeAcked(uint32_t probe_id, int64_t now_ms);
-  void OnProbeErrorMsgSize(uint32_t wire_mtu);  // EMSGSIZE immediate ceiling clamp
-  void OnTick(int64_t now_ms);                  // Expires timed-out probes
+  // EMSGSIZE immediate ceiling clamp; also lowers confirmed_mtu if needed.
+  void OnProbeErrorMsgSize(uint32_t wire_mtu);
+  // Records result of a probe at current confirmed_mtu_; 3 consecutive
+  // timeouts trigger safe blackhole step-down (<= 1200 / 1100). Returns true
+  // if confirmed_mtu_ was reduced.
+  bool RecordCurrentMtuProbeResult(bool acked);
+  // Expires timed-out probes; returns true if blackhole fallback lowered MTU.
+  bool OnTick(int64_t now_ms);
   void Reset();
 
   uint32_t confirmed_mtu() const { return confirmed_mtu_; }
+  bool blackhole_detected() const { return blackhole_detected_; }
+  uint32_t consecutive_blackhole_timeouts() const {
+    return consecutive_blackhole_timeouts_;
+  }
   // Safe DTLS/RTP payload MTU subtracting IP/UDP/overhead margin.
   uint32_t recommended_payload_mtu(bool is_ipv6 = false) const;
   bool completed() const;
@@ -145,6 +161,9 @@ class PathMtuProber {
   uint32_t baseline_mtu_ = kSafeBaselineMtu;
   uint32_t confirmed_mtu_ = kSafeBaselineMtu;
   uint32_t ceiling_mtu_ = UINT32_MAX;
+  uint32_t consecutive_blackhole_timeouts_ = 0;
+  bool blackhole_detected_ = false;
+  int64_t last_blackhole_check_ms_ = -1;
   std::vector<uint32_t> probe_sizes_;
   std::vector<SizeState> sizes_;
   std::unordered_map<uint32_t, InFlightProbe> in_flight_probes_;
@@ -159,11 +178,14 @@ class NatLifetimeProber {
   static const std::vector<uint32_t>& DefaultIntervalsSec();
 
   explicit NatLifetimeProber(
-      std::vector<uint32_t> intervals_ms = {10000, 30000, 60000, 120000});
+      std::vector<uint32_t> intervals_ms = {8000, 12000, 15000, 20000, 30000,
+                                            60000});
 
   void Start(int64_t now_ms);
   // Returns true when it is time to send the current gradient keepalive probe.
   bool ShouldSendProbe(int64_t now_ms) const;
+  // Returns true when an in-flight probe has waited >= timeout_ms without ACK.
+  bool IsProbeTimedOut(int64_t now_ms, int64_t timeout_ms = 2500) const;
   void OnProbeSent(int64_t now_ms);
   void OnProbeAcked(int64_t now_ms);    // Advances to next longer interval
   void OnProbeTimeout(int64_t now_ms);  // Locks observed_max_alive_ms & finishes
@@ -172,10 +194,11 @@ class NatLifetimeProber {
   bool active() const {
     return state_ == State::Waiting || state_ == State::InFlight;
   }
+  bool in_flight() const { return state_ == State::InFlight; }
   bool finished() const { return state_ == State::Finished; }
   uint32_t observed_alive_ms() const { return last_alive_ms_; }
-  // Recommended keepalive interval (~60% of observed alive window, clamped to
-  // [10s, 45s]).
+  // Recommended keepalive interval (70% of observed alive window, clamped to
+  // [8s, 45s]).
   uint32_t recommended_keepalive_ms() const;
 
  private:
@@ -193,6 +216,12 @@ class NatLifetimeProber {
   int64_t probe_sent_ms_ = 0;
   uint32_t last_alive_ms_ = 0;
 };
+
+// Detects OS sleep/wake or process suspend/resume from monotonic & wall clock
+// tick deltas.
+bool DetectSystemSleepWake(int64_t delta_mono_ms, int64_t delta_wall_ms,
+                           int64_t mono_jump_threshold_ms = 3500,
+                           int64_t clock_skew_threshold_ms = 3000);
 
 // ---------------------------------------------------------------------------
 // 5. Static Port Forward Heuristic Helper
@@ -219,7 +248,7 @@ struct NatGatewayProfile {
   std::string port_band;
   bool double_nat = false;
   uint8_t detected_nat_hops = 0;  // 0 = unknown, >= 1 = measured NAT hops
-  std::vector<std::string> known_egress_ips;      // Up to 6 public IPv4s
+  std::vector<std::string> known_egress_ips;      // Up to 16 public IPv4s
   std::vector<std::string> working_stun_servers;  // Up to 4 "host:port"
   int64_t updated_at_ms = 0;
   uint32_t hit_count = 0;
