@@ -1,0 +1,1077 @@
+version: 2.1
+
+commands:
+  ensure-xmake-unix:
+    description: "Ensure Xmake >= 3.1.1 is installed on Linux or macOS"
+    parameters:
+      platform:
+        type: enum
+        enum: ["linux-x86_64", "macos-arm64"]
+      min_version:
+        type: string
+        default: "3.1.1"
+    steps:
+      - run:
+          name: Ensure Xmake >= << parameters.min_version >>
+          environment:
+            XMAKE_MIN_VERSION: << parameters.min_version >>
+          command: |
+            set -euo pipefail
+            export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+            if bash .github/actions/ensure-xmake/check-version.sh --verify 2>/dev/null; then
+              echo 'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"' >> "$BASH_ENV"
+              exit 0
+            fi
+
+            mkdir -p "$HOME/.local/bin"
+            INSTALL_BIN="$HOME/.local/bin/xmake"
+            if [[ "<< parameters.platform >>" == "linux-x86_64" ]]; then
+              BUNDLE_URL="https://github.com/xmake-io/xmake/releases/download/v${XMAKE_MIN_VERSION}/xmake-bundle-v${XMAKE_MIN_VERSION}.linux.x86_64"
+            else
+              BUNDLE_URL="https://github.com/xmake-io/xmake/releases/download/v${XMAKE_MIN_VERSION}/xmake-bundle-v${XMAKE_MIN_VERSION}.macos.arm64"
+            fi
+
+            echo "Attempting fast bundle install from ${BUNDLE_URL}"
+            if curl -fsSL --retry 3 --retry-delay 5 "${BUNDLE_URL}" -o "${INSTALL_BIN}"; then
+              chmod +x "${INSTALL_BIN}"
+              if "${INSTALL_BIN}" --root --version >/dev/null 2>&1; then
+                echo "Installed xmake bundle to ${INSTALL_BIN}"
+              else
+                echo "Bundle binary incompatible with host runtime; falling back to source installer"
+                rm -f "${INSTALL_BIN}"
+              fi
+            else
+              rm -f "${INSTALL_BIN}"
+            fi
+
+            if [[ ! -x "${INSTALL_BIN}" ]]; then
+              RUN_URL="https://github.com/xmake-io/xmake/releases/download/v${XMAKE_MIN_VERSION}/xmake-v${XMAKE_MIN_VERSION}.gz.run"
+              TMP_RUN="$(mktemp /tmp/xmake-install.XXXXXX.run)"
+              curl -fsSL --retry 3 --retry-delay 5 "${RUN_URL}" -o "${TMP_RUN}"
+              chmod +x "${TMP_RUN}"
+              XMAKE_ROOT=y bash "${TMP_RUN}" --yes
+              rm -f "${TMP_RUN}"
+            fi
+
+            echo 'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"' >> "$BASH_ENV"
+            export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+            bash .github/actions/ensure-xmake/check-version.sh --verify
+
+  build-patched-libnice:
+    description: "Build and cache patched ABI=5 static libnice 0.1.24 for P2P unit tests"
+    steps:
+      - restore_cache:
+          keys:
+            - libnice-0.1.24-abi5-v1-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
+      - run:
+          name: Build patched libnice 0.1.24 (if not cached)
+          command: |
+            set -euo pipefail
+            NICE_PREFIX="$HOME/.cache/crossdesk-ci/nice-install"
+            if [[ -f "${NICE_PREFIX}/lib/libnice.a" && -f "${NICE_PREFIX}/include/nice/punch.h" ]]; then
+              echo "Reusing cached patched libnice from ${NICE_PREFIX}"
+              exit 0
+            fi
+
+            WORK_DIR="$(mktemp -d /tmp/libnice-build.XXXXXX)"
+            trap 'rm -rf "${WORK_DIR}"' EXIT
+
+            TARBALL="${WORK_DIR}/libnice-0.1.24.tar.gz"
+            EXPECTED_SHA="1da5ac13ed5d4e175e0d2d46ad3748c6635244f8f3eb2b8e31578ef59aa2ddce"
+            curl -fsSL --retry 3 --retry-delay 5 \
+              "https://gitlab.freedesktop.org/libnice/libnice/-/archive/0.1.24/libnice-0.1.24.tar.gz" \
+              -o "${TARBALL}"
+            echo "${EXPECTED_SHA}  ${TARBALL}" | sha256sum -c -
+
+            tar -xzf "${TARBALL}" -C "${WORK_DIR}"
+            SRC_DIR="${WORK_DIR}/libnice-0.1.24"
+            PATCH_DIR="${PWD}/deps/submodules/minirtc/thirdparty/libnice/patches"
+
+            PATCHES=(
+              relay_upgrade_0.1.24.patch
+              turn_close_receive_0.1.24.patch
+              multi_stun_0.1.24.patch
+              udp_punch_0.1.24.patch
+              direct_peer_0.1.24.patch
+              relay_ready_0.1.24.patch
+              relay_diagnostics_0.1.24.patch
+              turn_udp_route_0.1.24.patch
+              relay_protocol_0.1.24.patch
+              turn_channel_bind_0.1.24.patch
+              proxy_turn_0.1.24.patch
+              direct_recheck_0.1.24.patch
+              reconnect_path_0.1.24.patch
+              ice_startup_0.1.24.patch
+              desktop_wired_preference_0.1.24.patch
+              p2p_enhanced_0.1.24.patch
+              desktop_vpn_dual_stack_0.1.24.patch
+              tcp_punch_0.1.24.patch
+              tailscale_resilience_0.1.24.patch
+              top1_nat_mastery_0.1.24.patch
+            )
+
+            pushd "${SRC_DIR}" >/dev/null
+            for p in "${PATCHES[@]}"; do
+              echo "Applying patch: ${p}"
+              patch -p1 --fuzz=0 < "${PATCH_DIR}/${p}"
+            done
+            sed -i "s/dependency('gupnp-igd-1.0',/dependency('gupnp-igd-1.6',/g" meson.build
+
+            rm -rf "${NICE_PREFIX}"
+            mkdir -p "${NICE_PREFIX}"
+            meson setup build \
+              --prefix="${NICE_PREFIX}" \
+              --libdir=lib \
+              --buildtype=release \
+              -Ddefault_library=static \
+              -Dgstreamer=disabled \
+              -Dexamples=disabled \
+              -Dtests=disabled \
+              -Dgtk_doc=disabled \
+              -Dcrypto-library=openssl \
+              -Dintrospection=disabled \
+              -Dgupnp=disabled \
+              -Dignored-network-interface-prefix="docker,veth,virbr,vnet"
+            ninja -C build -j"$(nproc)" install
+            popd >/dev/null
+
+            test -f "${NICE_PREFIX}/lib/libnice.a"
+            test -f "${NICE_PREFIX}/include/nice/punch.h"
+            echo "Built and installed patched libnice 0.1.24 to ${NICE_PREFIX}"
+      - save_cache:
+          key: libnice-0.1.24-abi5-v1-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
+          paths:
+            - /home/circleci/.cache/crossdesk-ci/nice-install
+
+jobs:
+  ci-p2p-tests:
+    docker:
+      - image: cimg/base:2024.04
+    resource_class: medium
+    steps:
+      - checkout
+      - run:
+          name: Verify client version consistency
+          command: python3 scripts/version.py check client
+      - run:
+          name: Install C++ build & test dependencies
+          command: |
+            set -euo pipefail
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              g++ meson ninja-build pkg-config patch \
+              libglib2.0-dev libssl-dev libspdlog-dev libfmt-dev \
+              nlohmann-json3-dev libasio-dev
+      - build-patched-libnice
+      - run:
+          name: Compile and run all 10 P2P/NAT C++ unit test suites
+          command: |
+            set -euo pipefail
+            NICE_PREFIX="$HOME/.cache/crossdesk-ci/nice-install"
+            MINIRTC_DIR="${PWD}/deps/submodules/minirtc"
+            BUILD_DIR="/tmp/p2p-unit-tests"
+            RESULTS_DIR="/tmp/test-results/p2p"
+            rm -rf "${BUILD_DIR}" "${RESULTS_DIR}"
+            mkdir -p "${BUILD_DIR}/obj" "${BUILD_DIR}/bin" "${RESULTS_DIR}"
+
+            PKG_CFLAGS="$(PKG_CONFIG_PATH="${NICE_PREFIX}/lib/pkgconfig" pkg-config --cflags glib-2.0 gio-2.0 gobject-2.0 openssl)"
+            PKG_LIBS="$(PKG_CONFIG_PATH="${NICE_PREFIX}/lib/pkgconfig" pkg-config --libs glib-2.0 gio-2.0 gobject-2.0 openssl)"
+
+            COMMON_CXXFLAGS=(
+              -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable
+              -DSPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_WARN
+              -DSPDLOG_FMT_EXTERNAL
+              -DASIO_STANDALONE
+              -I"${NICE_PREFIX}/include"
+              -I"${MINIRTC_DIR}/src/api"
+              -I"${MINIRTC_DIR}/src/common"
+              -I"${MINIRTC_DIR}/src/log"
+              -I"${MINIRTC_DIR}/src/ice"
+              -I"${MINIRTC_DIR}/src/transport"
+              -I"${MINIRTC_DIR}/src/ws"
+              ${PKG_CFLAGS}
+            )
+
+            CORE_SOURCES=(
+              "${MINIRTC_DIR}/src/ice/ice_agent.cpp"
+              "${MINIRTC_DIR}/src/ice/ice_path_cache.cpp"
+              "${MINIRTC_DIR}/src/ice/ice_route.cpp"
+              "${MINIRTC_DIR}/src/ice/path_intelligence.cpp"
+              "${MINIRTC_DIR}/src/ice/port_mapping.cpp"
+              "${MINIRTC_DIR}/src/ice/punch_budget.cpp"
+              "${MINIRTC_DIR}/src/ice/punch_config.cpp"
+              "${MINIRTC_DIR}/src/ice/punch_coordinator.cpp"
+              "${MINIRTC_DIR}/src/ice/punch_firewall.cpp"
+              "${MINIRTC_DIR}/src/ice/punch_protocol.cpp"
+              "${MINIRTC_DIR}/src/ice/punch_runtime.cpp"
+              "${MINIRTC_DIR}/src/ice/punch_scheduler.cpp"
+              "${MINIRTC_DIR}/src/ice/stun_fallback.cpp"
+              "${MINIRTC_DIR}/src/ice/stun_probe.cpp"
+              "${MINIRTC_DIR}/src/ice/tcp_punch.cpp"
+              "${MINIRTC_DIR}/src/transport/route_quality_monitor.cpp"
+              "${MINIRTC_DIR}/src/log/log.cpp"
+              "${MINIRTC_DIR}/src/common/common.cpp"
+            )
+
+            echo "Compiling MiniRTC ICE/P2P core objects..."
+            OBJ_FILES=()
+            PIDS=()
+            for src in "${CORE_SOURCES[@]}"; do
+              base="$(basename "${src}" .cpp)"
+              obj="${BUILD_DIR}/obj/${base}.o"
+              OBJ_FILES+=("${obj}")
+              g++ "${COMMON_CXXFLAGS[@]}" -c "${src}" -o "${obj}" &
+              PIDS+=($!)
+              if (( ${#PIDS[@]} >= $(nproc) )); then
+                wait "${PIDS[0]}"
+                PIDS=("${PIDS[@]:1}")
+              fi
+            done
+            for pid in "${PIDS[@]}"; do
+              wait "${pid}"
+            done
+            ar rcs "${BUILD_DIR}/libice_p2p.a" "${OBJ_FILES[@]}"
+
+            TESTS=(
+              libnice_top1_test
+              libnice_resilience_test
+              stun_probe_test
+              tcp_punch_test
+              punch_v2_engine_test
+              udp_punch_fallback_test
+              p2p_e2e_simulation_test
+              route_quality_monitor_test
+              path_intelligence_test
+              p2p_infra_test
+            )
+
+            echo "Compiling 10 unit test suites..."
+            PIDS=()
+            for t in "${TESTS[@]}"; do
+              g++ "${COMMON_CXXFLAGS[@]}" \
+                "${MINIRTC_DIR}/tests/${t}.cpp" \
+                "${BUILD_DIR}/libice_p2p.a" \
+                "${NICE_PREFIX}/lib/libnice.a" \
+                ${PKG_LIBS} -lspdlog -lfmt -lpthread \
+                -o "${BUILD_DIR}/bin/${t}" &
+              PIDS+=($!)
+              if (( ${#PIDS[@]} >= $(nproc) )); then
+                wait "${PIDS[0]}"
+                PIDS=("${PIDS[@]:1}")
+              fi
+            done
+            for pid in "${PIDS[@]}"; do
+              wait "${pid}"
+            done
+
+            python3 - "${BUILD_DIR}/bin" "${RESULTS_DIR}/results.xml" "${TESTS[@]}" <<'PY'
+            import subprocess
+            import sys
+            import time
+            import xml.etree.ElementTree as ET
+            from pathlib import Path
+
+            bin_dir = Path(sys.argv[1])
+            xml_path = Path(sys.argv[2])
+            tests = sys.argv[3:]
+
+            suite = ET.Element("testsuite", name="minirtc-p2p-unit-tests", tests=str(len(tests)))
+            failures = 0
+            total_time = 0.0
+
+            for name in tests:
+                exe = bin_dir / name
+                print(f"=== Running {name} ===", flush=True)
+                start = time.monotonic()
+                proc = subprocess.run(
+                    [str(exe)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=120,
+                )
+                elapsed = time.monotonic() - start
+                total_time += elapsed
+                print(proc.stdout, end="", flush=True)
+
+                tc = ET.SubElement(suite, "testcase", classname="minirtc.p2p", name=name, time=f"{elapsed:.3f}")
+                if proc.returncode != 0:
+                    failures += 1
+                    fail = ET.SubElement(tc, "failure", message=f"exit code {proc.returncode}")
+                    fail.text = proc.stdout[-4000:]
+                    print(f"[FAIL] {name} (exit={proc.returncode}, {elapsed:.2f}s)", flush=True)
+                else:
+                    print(f"[PASS] {name} ({elapsed:.2f}s)", flush=True)
+
+            suite.set("failures", str(failures))
+            suite.set("time", f"{total_time:.3f}")
+            ET.ElementTree(suite).write(xml_path, encoding="utf-8", xml_declaration=True)
+
+            print(f"\nSummary: {len(tests) - failures}/{len(tests)} suites passed in {total_time:.2f}s")
+            sys.exit(1 if failures else 0)
+            PY
+      - store_test_results:
+          path: /tmp/test-results
+
+  prepare-version:
+    docker:
+      - image: cimg/base:2024.04
+    resource_class: small
+    steps:
+      - checkout
+      - run:
+          name: Resolve release version from tag
+          command: |
+            set -euo pipefail
+            VERSION_REF="${CIRCLE_TAG:?CIRCLE_TAG is required for release workflow}"
+            VERSION_BASE="${VERSION_REF#v}"
+            BUILD_DATE="$(TZ=Asia/Shanghai date +%Y%m%d)"
+            PATCH_NUMBER="0"
+
+            if [[ "${VERSION_BASE}" =~ ^([0-9]+(\.[0-9]+){1,3})-([0-9]+)-([0-9]{8})$ ]]; then
+              VERSION_BASE="${BASH_REMATCH[1]}"
+              PATCH_NUMBER="${BASH_REMATCH[3]}"
+              BUILD_DATE="${BASH_REMATCH[4]}"
+            elif [[ "${VERSION_BASE}" =~ ^([0-9]+(\.[0-9]+){1,3})-([0-9]{8})-([0-9]+)$ ]]; then
+              VERSION_BASE="${BASH_REMATCH[1]}"
+              BUILD_DATE="${BASH_REMATCH[3]}"
+              PATCH_NUMBER="${BASH_REMATCH[4]}"
+            elif [[ "${VERSION_BASE}" =~ ^([0-9]+(\.[0-9]+){1,3})-([0-9]{8})$ ]]; then
+              VERSION_BASE="${BASH_REMATCH[1]}"
+              BUILD_DATE="${BASH_REMATCH[3]}"
+            elif [[ "${VERSION_BASE}" =~ ^([0-9]+(\.[0-9]+){1,3})-([0-9]+)$ ]]; then
+              VERSION_BASE="${BASH_REMATCH[1]}"
+              PATCH_NUMBER="${BASH_REMATCH[3]}"
+            fi
+
+            if [[ "${PATCH_NUMBER}" != "0" ]]; then
+              VERSION_NUM="v${VERSION_BASE}-${PATCH_NUMBER}-${BUILD_DATE}"
+            else
+              VERSION_NUM="v${VERSION_BASE}-${BUILD_DATE}"
+            fi
+
+            python3 scripts/version.py check client --release "${VERSION_NUM}"
+
+            mkdir -p /tmp/release-workspace/meta
+            printf '%s\n' "${VERSION_NUM}" > /tmp/release-workspace/meta/version.txt
+            cat > /tmp/release-workspace/meta/version.env <<EOF
+            export VERSION_NUM="${VERSION_NUM}"
+            export LEGAL_VERSION="${VERSION_NUM}"
+            export RELEASE_TAG="${CIRCLE_TAG}"
+            EOF
+            echo "Resolved release version: ${VERSION_NUM} (tag: ${CIRCLE_TAG})"
+      - persist_to_workspace:
+          root: /tmp/release-workspace
+          paths:
+            - meta
+
+  release-linux-amd64:
+    docker:
+      - image: crossdesk/ubuntu20.04:buildenv-cuda12.6.3-gcc10-cmake3.31.6-pipewire0.3.48-xmake3.0.9-rust1.92.0
+        user: root
+    resource_class: large
+    environment:
+      CUDA_PATH: /usr/local/cuda
+      XMAKE_GLOBALDIR: /data
+      EXPECTED_ARCH: amd64
+      EXPECTED_RUST_VERSION: "1.92.0"
+    steps:
+      - run:
+          name: Ensure git and ssh client for checkout
+          command: |
+            if ! command -v ssh >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git openssh-client ca-certificates
+            fi
+      - checkout
+      - attach_workspace:
+          at: /tmp/release-workspace
+      - run:
+          name: Load release version
+          command: cat /tmp/release-workspace/meta/version.env >> "$BASH_ENV"
+      - restore_cache:
+          keys:
+            - linux-amd64-xmake-v1-{{ checksum "xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
+            - linux-amd64-xmake-v1-
+      - ensure-xmake-unix:
+          platform: linux-x86_64
+          min_version: "3.1.1"
+      - run:
+          name: Verify Linux build image
+          command: bash docker/linux-build/verify-build-image.sh
+      - run:
+          name: Ensure Linux desktop build dependencies
+          command: |
+            set -euo pipefail
+            desktop_modules=(dbus-1 'libsystemd >= 245' fribidi libdrm fuse fuse3 wayland-client xkbcommon atspi-2)
+            if ! pkg-config --exists "${desktop_modules[@]}"; then
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                libdbus-1-dev libsystemd-dev libfribidi-dev libdrm-dev libfuse-dev libfuse3-dev \
+                libwayland-dev libxkbcommon-dev libatspi2.0-dev
+              rm -rf /var/lib/apt/lists/*
+            fi
+            if [[ ! -f /opt/crossdesk-pipewire-sdk/include/pipewire-0.3/pipewire/pipewire.h ||
+                  ! -f /opt/crossdesk-pipewire-sdk/include/spa-0.2/spa/param/video/format-utils.h ]]; then
+              install-crossdesk-pipewire-sdk
+            fi
+            pkg-config --exists "${desktop_modules[@]}"
+      - run:
+          name: Build CrossDesk Linux amd64
+          no_output_timeout: 30m
+          command: |
+            set -euo pipefail
+            xmake f -v --CROSSDESK_VERSION="${LEGAL_VERSION}" --USE_CUDA=true --USE_WAYLAND=true \
+              --cc=gcc-10 --cxx=g++-10 --root -y
+            xmake b -vy --root crossdesk
+      - save_cache:
+          key: linux-amd64-xmake-v1-{{ checksum "xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
+          paths:
+            - /data/.xmake/packages
+      - run:
+          name: Install headless runtime deps and package .deb
+          command: |
+            set -euo pipefail
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb xfce4 dbus
+            chmod +x ./apps/desktop/scripts/linux/pkg_amd64.sh
+            ./apps/desktop/scripts/linux/pkg_amd64.sh "${LEGAL_VERSION}"
+      - run:
+          name: Verify Ubuntu 20.04 .deb dependencies and glibc 2.31 baseline
+          command: |
+            set -euo pipefail
+            apt-get update
+            for PACKAGE in crossdesk crossdesk-virtual-desktop-xfce; do
+              PACKAGE_FILE="${PWD}/${PACKAGE}-linux-amd64-${LEGAL_VERSION}.deb"
+              apt-get install --simulate "${PACKAGE_FILE}"
+              VERIFY_DIR="/tmp/${PACKAGE}-glibc-amd64"
+              rm -rf "${VERIFY_DIR}"
+              install -d "${VERIFY_DIR}"
+              dpkg-deb --extract "${PACKAGE_FILE}" "${VERIFY_DIR}"
+              verify-crossdesk-glibc-baseline "${VERIFY_DIR}" 2.31
+            done
+      - run:
+          name: Stage Linux artifacts
+          command: |
+            set -euo pipefail
+            mkdir -p /tmp/release-workspace/artifacts
+            for PACKAGE in crossdesk crossdesk-virtual-desktop-xfce; do
+              FILE="${PACKAGE}-linux-amd64-${LEGAL_VERSION}.deb"
+              test -s "${FILE}"
+              cp "${FILE}" /tmp/release-workspace/artifacts/
+            done
+            ls -lh /tmp/release-workspace/artifacts/
+      - persist_to_workspace:
+          root: /tmp/release-workspace
+          paths:
+            - artifacts
+      - store_artifacts:
+          path: /tmp/release-workspace/artifacts
+          destination: linux-amd64
+
+  release-windows-x64:
+    machine:
+      image: windows-server-2022-gui:current
+    resource_class: windows.medium
+    shell: powershell.exe -ExecutionPolicy Bypass
+    environment:
+      XMAKE_GLOBALDIR: C:\xmake_global
+      WINDOWS_ARCH: x64
+      USE_CUDA: "true"
+      XMAKE_MIN_VERSION: "3.1.1"
+    steps:
+      - checkout
+      - attach_workspace:
+          at: release-workspace
+      - restore_cache:
+          keys:
+            - windows-x64-xmake-v1-{{ checksum "xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
+            - windows-x64-xmake-v1-
+      - run:
+          name: Install Xmake 3.1.1 and NSIS
+          command: |
+            $ErrorActionPreference = "Stop"
+            $xmakeRoot = "C:\xmake"
+            $xmakeExe = Get-ChildItem -Path $xmakeRoot -Filter "xmake.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $xmakeExe) {
+              $zipPath = Join-Path $env:TEMP "xmake-v$env:XMAKE_MIN_VERSION.win64.zip"
+              $url = "https://github.com/xmake-io/xmake/releases/download/v$env:XMAKE_MIN_VERSION/xmake-v$env:XMAKE_MIN_VERSION.win64.zip"
+              Write-Host "Downloading $url"
+              Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+              Expand-Archive -Path $zipPath -DestinationPath $xmakeRoot -Force
+              Remove-Item -LiteralPath $zipPath -Force
+              $xmakeExe = Get-ChildItem -Path $xmakeRoot -Filter "xmake.exe" -Recurse | Select-Object -First 1
+            }
+            if (-not $xmakeExe) { throw "Failed to locate xmake.exe under $xmakeRoot" }
+            $xmakeBin = $xmakeExe.DirectoryName
+            Write-Host "Using xmake at $xmakeBin"
+
+            if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+              $nsisCandidates = @("C:\Program Files (x86)\NSIS", "C:\Program Files\NSIS")
+              $nsisBin = $nsisCandidates | Where-Object { Test-Path (Join-Path $_ "makensis.exe") } | Select-Object -First 1
+              if (-not $nsisBin) {
+                choco install nsis -y --no-progress
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                $nsisBin = $nsisCandidates | Where-Object { Test-Path (Join-Path $_ "makensis.exe") } | Select-Object -First 1
+              }
+              if ($nsisBin) {
+                [Environment]::SetEnvironmentVariable("Path", "$xmakeBin;$nsisBin;" + [Environment]::GetEnvironmentVariable("Path", "Machine"), "Machine")
+              } else {
+                [Environment]::SetEnvironmentVariable("Path", "$xmakeBin;" + [Environment]::GetEnvironmentVariable("Path", "Machine"), "Machine")
+              }
+            } else {
+              [Environment]::SetEnvironmentVariable("Path", "$xmakeBin;" + [Environment]::GetEnvironmentVariable("Path", "Machine"), "Machine")
+            }
+
+            $env:Path = "$xmakeBin;C:\Program Files (x86)\NSIS;C:\Program Files\NSIS;" + $env:Path
+            & xmake --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & makensis /VERSION
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run:
+          name: Checkout AMD AMF SDK headers and prepare CUDA 12.6.3
+          command: |
+            $ErrorActionPreference = "Stop"
+            $xmakeExe = Get-ChildItem -Path "C:\xmake" -Filter "xmake.exe" -Recurse | Select-Object -First 1
+            $env:Path = "$($xmakeExe.DirectoryName);" + $env:Path
+
+            $amfDir = Join-Path (Get-Location) "build\amf-sdk"
+            if (Test-Path $amfDir) { Remove-Item -Recurse -Force $amfDir }
+            New-Item -ItemType Directory -Force -Path $amfDir | Out-Null
+            git clone --filter=blob:none --no-checkout https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git $amfDir
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Push-Location $amfDir
+            git sparse-checkout set amf/public/include
+            git checkout ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Pop-Location
+
+            $cudaWork = Join-Path $env:TEMP "xmake-cuda-prep"
+            if (Test-Path $cudaWork) { Remove-Item -Recurse -Force $cudaWork }
+            New-Item -ItemType Directory -Force -Path $cudaWork | Out-Null
+            Push-Location $cudaWork
+            xmake repo -u
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            xmake create cuda
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Push-Location cuda
+            xmake g --theme=plain
+            xmake require -vy '--extra={system=false}' "cuda 12.6.3"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $info = xmake require --info '--extra={system=false}' "cuda 12.6.3"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $installed = $info | Select-String '-> installdir:\s*(.+)$' | Select-Object -First 1
+            if (-not $installed) { throw "Xmake did not report a CUDA installation directory" }
+            $cudaPath = $installed.Matches[0].Groups[1].Value.Trim()
+            if (-not (Test-Path -LiteralPath "$cudaPath\include\cuda.h")) { throw "Missing CUDA headers in $cudaPath" }
+            Pop-Location
+            Pop-Location
+
+            New-Item -ItemType Directory -Force -Path "build" | Out-Null
+            [System.IO.File]::WriteAllText((Join-Path (Get-Location) "build\cuda_path.txt"), $cudaPath)
+            Write-Host "Resolved CUDA_PATH = $cudaPath"
+      - run:
+          name: Build and package Windows x64 installer and portable ZIP
+          no_output_timeout: 40m
+          command: |
+            $ErrorActionPreference = "Stop"
+            $xmakeExe = Get-ChildItem -Path "C:\xmake" -Filter "xmake.exe" -Recurse | Select-Object -First 1
+            $env:Path = "$($xmakeExe.DirectoryName);C:\Program Files (x86)\NSIS;C:\Program Files\NSIS;" + $env:Path
+
+            $version = (Get-Content -LiteralPath "release-workspace\meta\version.txt" -Raw).Trim()
+            $env:CUDA_PATH = (Get-Content -LiteralPath "build\cuda_path.txt" -Raw).Trim()
+            $amfDir = Join-Path (Get-Location) "build\amf-sdk"
+
+            Write-Host "Building CrossDesk Windows x64 installer (${version})..."
+            xmake f -v -p windows -a x64 -m release --CROSSDESK_VERSION=$version --CROSSDESK_PORTABLE=false --USE_CUDA=true "--AMD_AMF_SDK_DIR=$amfDir" -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            xmake b -vy crossdesk
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            ./apps/desktop/scripts/windows/pkg.ps1 -Version $version -Arch x64
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            Write-Host "Building CrossDesk Windows x64 portable ZIP (${version})..."
+            xmake f -v -p windows -a x64 -m release --CROSSDESK_VERSION=$version --CROSSDESK_PORTABLE=true --USE_CUDA=true "--AMD_AMF_SDK_DIR=$amfDir" -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            xmake b -vy crossdesk
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            ./apps/desktop/scripts/windows/pkg.ps1 -Version $version -Arch x64 -Portable
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $artifactDir = "release-workspace\artifacts"
+            New-Item -ItemType Directory -Force -Path $artifactDir | Out-Null
+            $installer = "apps\desktop\scripts\windows\crossdesk-win-x64-$version.exe"
+            $portable = "apps\desktop\scripts\windows\crossdesk-win-x64-portable-$version.zip"
+            if (-not (Test-Path -LiteralPath $installer)) { throw "Missing installer: $installer" }
+            if (-not (Test-Path -LiteralPath $portable)) { throw "Missing portable zip: $portable" }
+            Copy-Item -LiteralPath $installer -Destination $artifactDir -Force
+            Copy-Item -LiteralPath $portable -Destination $artifactDir -Force
+            Get-ChildItem $artifactDir
+      - save_cache:
+          key: windows-x64-xmake-v1-{{ checksum "xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
+          paths:
+            - C:\xmake_global\.xmake\packages
+      - persist_to_workspace:
+          root: release-workspace
+          paths:
+            - artifacts
+      - store_artifacts:
+          path: release-workspace\artifacts
+          destination: windows-x64
+
+  release-macos-arm64:
+    macos:
+      xcode: "26.6.0"
+    resource_class: m4pro.medium
+    environment:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - checkout
+      - attach_workspace:
+          at: /tmp/release-workspace
+      - run:
+          name: Load release version
+          command: |
+            cat /tmp/release-workspace/meta/version.env >> "$BASH_ENV"
+            xcodebuild -version
+            xcrun --sdk macosx --show-sdk-version
+      - restore_cache:
+          keys:
+            - macos-arm64-xmake-v1-{{ checksum "xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
+            - macos-arm64-xmake-v1-
+      - ensure-xmake-unix:
+          platform: macos-arm64
+          min_version: "3.1.1"
+      - run:
+          name: Build CrossDesk macOS arm64
+          no_output_timeout: 30m
+          command: |
+            set -euo pipefail
+            xmake repo -u
+            xmake f --target_minver="${MACOSX_DEPLOYMENT_TARGET}" --CROSSDESK_VERSION="${VERSION_NUM}" --USE_CUDA=false -vyD
+            xmake b -vy crossdesk
+      - save_cache:
+          key: macos-arm64-xmake-v1-{{ checksum "xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
+          paths:
+            - ~/.xmake/packages
+      - run:
+          name: Optional Apple Developer ID signing setup
+          command: |
+            set -euo pipefail
+            if [[ -n "${MACOS_APP_CERTIFICATE_P12_BASE64:-}" && \
+                  -n "${MACOS_INSTALLER_CERTIFICATE_P12_BASE64:-}" && \
+                  -n "${MACOS_P12_PASSWORD:-}" && \
+                  -n "${APPLE_ID:-}" && \
+                  -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && \
+                  -n "${APPLE_TEAM_ID:-}" ]]; then
+              echo "Apple signing credentials detected; configuring Developer ID signing..."
+              mkdir -p /tmp/macos-signing-tmp
+              export RUNNER_TEMP=/tmp/macos-signing-tmp
+              export GITHUB_ENV="$BASH_ENV"
+              export GITHUB_OUTPUT=/tmp/macos-signing.out
+              : > "${GITHUB_OUTPUT}"
+              bash .github/scripts/setup_macos_signing.sh
+              if grep -q '^notary_profile=' "${GITHUB_OUTPUT}"; then
+                PROFILE="$(sed -n 's/^notary_profile=//p' "${GITHUB_OUTPUT}" | tail -n 1)"
+                echo "export CROSSDESK_MACOS_NOTARY_PROFILE=\"${PROFILE}\"" >> "$BASH_ENV"
+              fi
+              echo 'export MACOS_SIGNED_RELEASE=true' >> "$BASH_ENV"
+            else
+              echo "Apple signing secrets not configured; packaging ad-hoc signed .pkg"
+              echo 'export MACOS_SIGNED_RELEASE=false' >> "$BASH_ENV"
+            fi
+      - run:
+          name: Package, verify and optionally notarize macOS .pkg
+          command: |
+            set -euo pipefail
+            chmod +x ./apps/desktop/scripts/macos/pkg_arm64.sh
+            ./apps/desktop/scripts/macos/pkg_arm64.sh "${VERSION_NUM}"
+
+            PACKAGE_FILE="${PWD}/crossdesk-macos-arm64-${VERSION_NUM}.pkg"
+            test -s "${PACKAGE_FILE}"
+            VERIFY_DIR="$(mktemp -d /tmp/crossdesk-macos-pkg.XXXXXX)"
+            trap 'rm -rf "${VERIFY_DIR}"' EXIT
+            pkgutil --expand-full "${PACKAGE_FILE}" "${VERIFY_DIR}/expanded"
+            APP_PATH="$(find "${VERIFY_DIR}/expanded" -type d -name 'CrossDesk.app' -print -quit)"
+            if [[ -z "${APP_PATH}" ]]; then
+              echo "CrossDesk.app is missing from ${PACKAGE_FILE}" >&2
+              exit 1
+            fi
+            ./apps/desktop/scripts/macos/verify_app.sh "${APP_PATH}" arm64
+
+            if [[ "${MACOS_SIGNED_RELEASE:-false}" == "true" && -n "${CROSSDESK_MACOS_NOTARY_PROFILE:-}" ]]; then
+              CROSSDESK_MACOS_NOTARY_TIMEOUT=45m CROSSDESK_MACOS_NOTARY_S3_ACCELERATION=false \
+                bash ./apps/desktop/scripts/macos/notarize_pkg.sh "${PACKAGE_FILE}"
+            fi
+
+            mkdir -p /tmp/release-workspace/artifacts
+            cp "${PACKAGE_FILE}" /tmp/release-workspace/artifacts/
+            ls -lh /tmp/release-workspace/artifacts/
+      - run:
+          name: Cleanup macOS signing keychain
+          when: always
+          command: |
+            if [[ -d /tmp/macos-signing-tmp/crossdesk-macos-signing ]]; then
+              security delete-keychain /tmp/macos-signing-tmp/crossdesk-macos-signing/signing.keychain-db 2>/dev/null || true
+              rm -rf /tmp/macos-signing-tmp/crossdesk-macos-signing
+            fi
+      - persist_to_workspace:
+          root: /tmp/release-workspace
+          paths:
+            - artifacts
+      - store_artifacts:
+          path: /tmp/release-workspace/artifacts
+          destination: macos-arm64
+
+  release-android-arm64:
+    docker:
+      - image: cimg/openjdk:17.0
+    resource_class: large
+    environment:
+      ANDROID_HOME: /home/circleci/android-sdk
+      ANDROID_SDK_ROOT: /home/circleci/android-sdk
+      XMAKE_MIN_VERSION: "3.1.1"
+    steps:
+      - checkout
+      - attach_workspace:
+          at: /tmp/release-workspace
+      - run:
+          name: Install Android native build tools
+          command: |
+            set -euo pipefail
+            sudo apt-get update
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              build-essential cmake ninja-build pkg-config autoconf automake libtool nasm \
+              python3 python3-pip python3-setuptools python3-wheel unzip
+      - restore_cache:
+          keys:
+            - android-sdk-v1-cli15859902-api36.1-build36.0.0-ndk28.2.13676358
+      - run:
+          name: Set up Android SDK & NDK 28.2.13676358
+          command: |
+            set -euo pipefail
+            if [[ ! -d "${ANDROID_HOME}/ndk/28.2.13676358" || ! -d "${ANDROID_HOME}/build-tools/36.0.0" || ! -d "${ANDROID_HOME}/platforms/android-36.1" ]]; then
+              mkdir -p "${ANDROID_HOME}/cmdline-tools"
+              TMP_ZIP="$(mktemp /tmp/android-cmdline-tools.XXXXXX.zip)"
+              curl -fsSL --retry 3 --retry-delay 5 \
+                "https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip" \
+                -o "${TMP_ZIP}"
+              rm -rf "${ANDROID_HOME}/cmdline-tools/latest" "${ANDROID_HOME}/cmdline-tools/cmdline-tools"
+              unzip -q "${TMP_ZIP}" -d "${ANDROID_HOME}/cmdline-tools"
+              mv "${ANDROID_HOME}/cmdline-tools/cmdline-tools" "${ANDROID_HOME}/cmdline-tools/latest"
+              rm -f "${TMP_ZIP}"
+              yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --sdk_root="${ANDROID_HOME}" --licenses >/dev/null || true
+              "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --sdk_root="${ANDROID_HOME}" \
+                "platform-tools" "platforms;android-36.1" "build-tools;36.0.0" "ndk;28.2.13676358"
+            else
+              echo "Reusing cached Android SDK/NDK at ${ANDROID_HOME}"
+            fi
+            echo 'export PATH="${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools:$PATH"' >> "$BASH_ENV"
+      - save_cache:
+          key: android-sdk-v1-cli15859902-api36.1-build36.0.0-ndk28.2.13676358
+          paths:
+            - /home/circleci/android-sdk
+      - ensure-xmake-unix:
+          platform: linux-x86_64
+          min_version: "3.1.1"
+      - restore_cache:
+          keys:
+            - android-native-v1-ndk28.2.13676358-{{ checksum "apps/android/native/xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
+            - android-native-v1-ndk28.2.13676358-
+      - run:
+          name: Pre-warm Android native dependencies
+          no_output_timeout: 30m
+          command: |
+            set -euo pipefail
+            if grep -q -- '--configure-only' apps/android/scripts/build_native.py; then
+              python3 -B apps/android/scripts/build_native.py --configure-only
+            fi
+      - save_cache:
+          key: android-native-v1-ndk28.2.13676358-{{ checksum "apps/android/native/xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
+          paths:
+            - apps/android/.native/packages
+      - restore_cache:
+          keys:
+            - android-gradle-v1-{{ checksum "apps/android/gradle/wrapper/gradle-wrapper.properties" }}-{{ checksum "apps/android/app/build.gradle" }}
+            - android-gradle-v1-
+      - run:
+          name: Resolve Android version
+          command: |
+            set -euo pipefail
+            GITHUB_REF_TYPE=tag GITHUB_REF_NAME="${CIRCLE_TAG}" \
+              python3 apps/android/scripts/release_version.py | while IFS='=' read -r k v; do
+                echo "export ${k}=\"${v}\"" >> "$BASH_ENV"
+                echo "${k}=${v}"
+              done
+      - run:
+          name: Build Android arm64 APKs (Debug + Release)
+          no_output_timeout: 30m
+          command: |
+            set -euo pipefail
+            cd apps/android
+            chmod +x ./gradlew
+            log="/tmp/gradle-assemble.log"
+            for attempt in 1 2 3; do
+              if ./gradlew --no-daemon --stacktrace \
+                  -PcrossdeskVersionName="${ANDROID_VERSION_NAME}" \
+                  -PcrossdeskVersionCode="${ANDROID_VERSION_CODE}" \
+                  :app:assembleDebug :app:assembleRelease 2>&1 | tee "$log"; then
+                break
+              else
+                status=$?
+              fi
+              if (( attempt == 3 )) || ! grep -Fq 'Received status code 429 from server' "$log"; then
+                exit "$status"
+              fi
+              delay=$((30 * attempt))
+              echo "Gradle received HTTP 429. Retrying in ${delay}s..."
+              sleep "$delay"
+            done
+      - save_cache:
+          key: android-gradle-v1-{{ checksum "apps/android/gradle/wrapper/gradle-wrapper.properties" }}-{{ checksum "apps/android/app/build.gradle" }}
+          paths:
+            - /home/circleci/.gradle/wrapper/dists
+            - /home/circleci/.gradle/caches/modules-2
+      - run:
+          name: Verify and optionally sign Android APKs
+          command: |
+            set -euo pipefail
+            cd apps/android
+            package_version="${ANDROID_ARTIFACT_VERSION#v}"
+            package_version="${package_version%-*}"
+            DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
+            UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+            TOOLS="${ANDROID_HOME}/build-tools/36.0.0"
+
+            for APK in "${DEBUG_APK}" "${UNSIGNED_APK}"; do
+              python3 -B test/verify_apk.py "${APK}" \
+                --aapt2 "${TOOLS}/aapt2" \
+                --version-name "${package_version}" \
+                --version-code "${ANDROID_VERSION_CODE}"
+            done
+            "${TOOLS}/apksigner" verify "${DEBUG_APK}"
+
+            mkdir -p /tmp/release-workspace/artifacts
+            if [[ -n "${ANDROID_KEYSTORE_BASE64:-}" && \
+                  -n "${ANDROID_KEYSTORE_PASSWORD:-}" && \
+                  -n "${ANDROID_KEY_ALIAS:-}" && \
+                  -n "${ANDROID_KEY_PASSWORD:-}" ]]; then
+              echo "Android signing keystore configured; aligning and signing Release APK..."
+              umask 077
+              SIGN_DIR="$(mktemp -d /tmp/android-signing.XXXXXX)"
+              trap 'rm -rf "${SIGN_DIR}"' EXIT
+              printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${SIGN_DIR}/release.keystore"
+              "${TOOLS}/zipalign" -P 16 -f -v 4 "${UNSIGNED_APK}" "${SIGN_DIR}/aligned.apk"
+              SIGNED_OUT="/tmp/release-workspace/artifacts/crossdesk-android-arm64-${ANDROID_ARTIFACT_VERSION}.apk"
+              "${TOOLS}/apksigner" sign \
+                --ks "${SIGN_DIR}/release.keystore" \
+                --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+                --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+                --key-pass env:ANDROID_KEY_PASSWORD \
+                --out "${SIGNED_OUT}" \
+                "${SIGN_DIR}/aligned.apk"
+              "${TOOLS}/apksigner" verify --verbose --print-certs "${SIGNED_OUT}"
+              "${TOOLS}/zipalign" -c -P 16 -v 4 "${SIGNED_OUT}"
+            else
+              echo "Android signing keystore not configured; staging Debug APK (directly installable) and Unsigned Release APK."
+              cp "${DEBUG_APK}" "/tmp/release-workspace/artifacts/crossdesk-android-arm64-debug-${ANDROID_ARTIFACT_VERSION}.apk"
+              cp "${UNSIGNED_APK}" "/tmp/release-workspace/artifacts/crossdesk-android-arm64-unsigned-${ANDROID_ARTIFACT_VERSION}.apk"
+            fi
+            ls -lh /tmp/release-workspace/artifacts/
+      - persist_to_workspace:
+          root: /tmp/release-workspace
+          paths:
+            - artifacts
+      - store_artifacts:
+          path: /tmp/release-workspace/artifacts
+          destination: android-arm64
+
+  publish-github-release:
+    docker:
+      - image: cimg/base:2024.04
+    resource_class: small
+    steps:
+      - checkout
+      - attach_workspace:
+          at: /tmp/release-workspace
+      - run:
+          name: Generate checksums, release notes and publish GitHub Release
+          command: |
+            set -euo pipefail
+            source /tmp/release-workspace/meta/version.env
+            ARTIFACT_DIR="/tmp/release-workspace/artifacts"
+            ls -lh "${ARTIFACT_DIR}"
+
+            (cd "${ARTIFACT_DIR}" && sha256sum * > SHA256SUMS.txt)
+            cat "${ARTIFACT_DIR}/SHA256SUMS.txt"
+
+            NOTES_FILE="/tmp/github-release-notes.md"
+            FULL_NOTES=".github/release-notes/${VERSION_NUM%-*}.md"
+            if [[ -f "${FULL_NOTES}" ]]; then
+              cat "${FULL_NOTES}" > "${NOTES_FILE}"
+              echo >> "${NOTES_FILE}"
+            elif [[ -f "apps/desktop/resources/release-notes.json" ]]; then
+              jq -r '(["## 更新内容", ""] + (."zh-CN" | map("- " + .)) +
+                ["", "## What'\''s new", ""] + (."en-US" | map("- " + .)) + [""]) | .[]' \
+                apps/desktop/resources/release-notes.json > "${NOTES_FILE}"
+            else
+              printf '## Release %s\n\n' "${VERSION_NUM}" > "${NOTES_FILE}"
+            fi
+
+            cat >> "${NOTES_FILE}" <<EOF
+
+            ## Artifacts (${VERSION_NUM})
+
+            - **Linux amd64**: Standard \`.deb\` and virtual-desktop Xfce \`.deb\`
+            - **Windows x64**: NSIS installer \`.exe\` and portable \`.zip\`
+            - **macOS arm64**: Installer \`.pkg\`
+            - **Android arm64**: \`.apk\` (API 26+, 16 KB aligned)
+            - **Checksums**: \`SHA256SUMS.txt\`
+
+            Source commit: [\`${CIRCLE_SHA1:0:8}\`](https://github.com/${CIRCLE_PROJECT_USERNAME}/${CIRCLE_PROJECT_REPONAME}/tree/${CIRCLE_SHA1})
+            EOF
+
+            if [[ -z "${GITHUB_TOKEN:-}" ]]; then
+              echo "ERROR: GITHUB_TOKEN is not set in CircleCI project environment variables." >&2
+              exit 1
+            fi
+
+            python3 - "${ARTIFACT_DIR}" "${NOTES_FILE}" <<'PY'
+            import json
+            import mimetypes
+            import os
+            import sys
+            import urllib.error
+            import urllib.parse
+            import urllib.request
+            from pathlib import Path
+
+            artifact_dir = Path(sys.argv[1])
+            notes_text = Path(sys.argv[2]).read_text(encoding="utf-8")
+            token = os.environ["GITHUB_TOKEN"]
+            owner = os.environ["CIRCLE_PROJECT_USERNAME"]
+            repo = os.environ["CIRCLE_PROJECT_REPONAME"]
+            tag = os.environ["CIRCLE_TAG"]
+            version_num = os.environ["VERSION_NUM"]
+            commit_sha = os.environ["CIRCLE_SHA1"]
+
+            api_base = f"https://api.github.com/repos/{owner}/{repo}"
+            common_headers = {
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "crossdesk-circleci-release",
+            }
+
+            def gh_json(method, url, payload=None):
+                data = json.dumps(payload).encode("utf-8") if payload is not None else None
+                headers = dict(common_headers)
+                if data is not None:
+                    headers["Content-Type"] = "application/json"
+                req = urllib.request.Request(url, data=data, headers=headers, method=method)
+                try:
+                    with urllib.request.urlopen(req, timeout=60) as resp:
+                        body = resp.read().decode("utf-8")
+                        return resp.status, (json.loads(body) if body else None)
+                except urllib.error.HTTPError as exc:
+                    err_body = exc.read().decode("utf-8", errors="replace")
+                    return exc.code, err_body
+
+            status, release = gh_json("GET", f"{api_base}/releases/tags/{urllib.parse.quote(tag)}")
+            release_payload = {
+                "tag_name": tag,
+                "target_commitish": commit_sha,
+                "name": f"Release {version_num}",
+                "body": notes_text,
+                "draft": False,
+                "prerelease": False,
+            }
+            if status == 200:
+                print(f"Updating existing GitHub Release id={release['id']} for tag {tag}")
+                status, release = gh_json("PATCH", f"{api_base}/releases/{release['id']}", release_payload)
+                if status != 200:
+                    raise SystemExit(f"Failed to update release: HTTP {status}: {release}")
+            elif status == 404:
+                print(f"Creating GitHub Release for tag {tag}")
+                status, release = gh_json("POST", f"{api_base}/releases", release_payload)
+                if status not in (200, 201):
+                    raise SystemExit(f"Failed to create release: HTTP {status}: {release}")
+            else:
+                raise SystemExit(f"Failed to query release for tag {tag}: HTTP {status}: {release}")
+
+            existing_assets = {a["name"]: a["id"] for a in release.get("assets", [])}
+            upload_base = release["upload_url"].split("{", 1)[0]
+
+            files = sorted(p for p in artifact_dir.iterdir() if p.is_file())
+            if not files:
+                raise SystemExit("No release artifacts found to upload.")
+
+            for file_path in files:
+                if file_path.name in existing_assets:
+                    print(f"Deleting stale asset {file_path.name}")
+                    del_status, del_resp = gh_json("DELETE", f"{api_base}/releases/assets/{existing_assets[file_path.name]}")
+                    if del_status not in (200, 204):
+                        raise SystemExit(f"Failed deleting asset {file_path.name}: HTTP {del_status}: {del_resp}")
+
+                content_type = mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+                upload_url = f"{upload_base}?name={urllib.parse.quote(file_path.name)}"
+                data = file_path.read_bytes()
+                print(f"Uploading {file_path.name} ({len(data)} bytes)...")
+                headers = dict(common_headers)
+                headers["Content-Type"] = content_type
+                headers["Content-Length"] = str(len(data))
+                req = urllib.request.Request(upload_url, data=data, headers=headers, method="POST")
+                try:
+                    with urllib.request.urlopen(req, timeout=300) as resp:
+                        print(f"  -> Uploaded {file_path.name} (HTTP {resp.status})")
+                except urllib.error.HTTPError as exc:
+                    raise SystemExit(f"Upload failed for {file_path.name}: HTTP {exc.code}: {exc.read().decode('utf-8', errors='replace')}")
+
+            print(f"Published GitHub Release: {release.get('html_url')}")
+            PY
+      - store_artifacts:
+          path: /tmp/release-workspace/artifacts
+          destination: release-artifacts
+
+workflows:
+  ci:
+    jobs:
+      - ci-p2p-tests:
+          filters:
+            branches:
+              only: /.*/
+            tags:
+              ignore: /.*/
+
+  release:
+    jobs:
+      - prepare-version:
+          filters: &release_tag_filters
+            tags:
+              only: /^v[0-9]+\.[0-9]+\.[0-9]+.*/
+            branches:
+              ignore: /.*/
+      - release-linux-amd64:
+          requires:
+            - prepare-version
+          filters: *release_tag_filters
+      - release-windows-x64:
+          requires:
+            - prepare-version
+          filters: *release_tag_filters
+      - release-macos-arm64:
+          requires:
+            - prepare-version
+          filters: *release_tag_filters
+      - release-android-arm64:
+          requires:
+            - prepare-version
+          filters: *release_tag_filters
+      - publish-github-release:
+          requires:
+            - prepare-version
+            - release-linux-amd64
+            - release-windows-x64
+            - release-macos-arm64
+            - release-android-arm64
+          filters: *release_tag_filters
