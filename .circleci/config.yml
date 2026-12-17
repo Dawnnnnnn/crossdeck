@@ -7,10 +7,16 @@ commands:
       platform:
         type: enum
         enum: ["linux-x86_64", "macos-arm64"]
+      cache_tag:
+        type: string
+        default: "default"
       min_version:
         type: string
         default: "3.1.1"
     steps:
+      - restore_cache:
+          keys:
+            - xmake-bin-v<< parameters.min_version >>-<< parameters.platform >>-<< parameters.cache_tag >>
       - run:
           name: Ensure Xmake >= << parameters.min_version >>
           environment:
@@ -64,6 +70,10 @@ commands:
             echo 'export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"' >> "$BASH_ENV"
             export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
             bash .github/actions/ensure-xmake/check-version.sh --verify
+      - save_cache:
+          key: xmake-bin-v<< parameters.min_version >>-<< parameters.platform >>-<< parameters.cache_tag >>
+          paths:
+            - ~/.local
 
   build-patched-libnice:
     description: "Build and cache patched ABI=5 static libnice 0.1.24 for P2P unit tests"
@@ -405,6 +415,7 @@ jobs:
             - linux-amd64-xmake-v1-
       - ensure-xmake-unix:
           platform: linux-x86_64
+          cache_tag: ubuntu20.04-root
           min_version: "3.1.1"
       - run:
           name: Verify Linux build image
@@ -426,12 +437,18 @@ jobs:
               install-crossdesk-pipewire-sdk
             fi
             pkg-config --exists "${desktop_modules[@]}"
+      - restore_cache:
+          keys:
+            - linux-amd64-ccache-v1-{{ .Revision }}
+            - linux-amd64-ccache-v1-
       - run:
           name: Configure and install Linux amd64 dependencies
           no_output_timeout: 30m
           command: |
             set -euo pipefail
-            xmake f -v --CROSSDESK_VERSION="${LEGAL_VERSION}" --USE_CUDA=true --USE_WAYLAND=true \
+            mkdir -p /tmp/xmake-ccache
+            xmake f -v --ccache=y --ccachedir=/tmp/xmake-ccache \
+              --CROSSDESK_VERSION="${LEGAL_VERSION}" --USE_CUDA=true --USE_WAYLAND=true \
               --cc=gcc-10 --cxx=g++-10 --root -y
       - save_cache:
           key: linux-amd64-xmake-v1-{{ checksum "xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
@@ -443,6 +460,10 @@ jobs:
           command: |
             set -euo pipefail
             xmake b -vy -j2 --root crossdesk
+      - save_cache:
+          key: linux-amd64-ccache-v1-{{ .Revision }}
+          paths:
+            - /tmp/xmake-ccache
       - run:
           name: Install headless runtime deps and package .deb
           command: |
@@ -500,10 +521,19 @@ jobs:
           at: release-workspace
       - restore_cache:
           keys:
+            - windows-x64-tools-v1-xmake3.1.1-amf-ba07d1b
+      - restore_cache:
+          keys:
+            - windows-x64-xmake-v2-{{ checksum "xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
             - windows-x64-xmake-v1-{{ checksum "xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
+            - windows-x64-xmake-v2-
             - windows-x64-xmake-v1-
+      - restore_cache:
+          keys:
+            - windows-x64-ccache-v1-{{ .Revision }}
+            - windows-x64-ccache-v1-
       - run:
-          name: Install Xmake 3.1.1 and NSIS
+          name: Install Xmake 3.1.1 and NSIS (cached)
           command: |
             $ErrorActionPreference = "Stop"
             $xmakeRoot = "C:\xmake"
@@ -516,24 +546,25 @@ jobs:
               Expand-Archive -Path $zipPath -DestinationPath $xmakeRoot -Force
               Remove-Item -LiteralPath $zipPath -Force
               $xmakeExe = Get-ChildItem -Path $xmakeRoot -Filter "xmake.exe" -Recurse | Select-Object -First 1
+            } else {
+              Write-Host "Reusing cached Xmake from $xmakeRoot"
             }
             if (-not $xmakeExe) { throw "Failed to locate xmake.exe under $xmakeRoot" }
             $xmakeBin = $xmakeExe.DirectoryName
             Write-Host "Using xmake at $xmakeBin"
 
-            if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
-              $nsisCandidates = @("C:\Program Files (x86)\NSIS", "C:\Program Files\NSIS")
+            $nsisCandidates = @("C:\Program Files (x86)\NSIS", "C:\Program Files\NSIS")
+            $nsisBin = $nsisCandidates | Where-Object { Test-Path (Join-Path $_ "makensis.exe") } | Select-Object -First 1
+            if (-not $nsisBin -and -not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+              choco install nsis -y --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               $nsisBin = $nsisCandidates | Where-Object { Test-Path (Join-Path $_ "makensis.exe") } | Select-Object -First 1
-              if (-not $nsisBin) {
-                choco install nsis -y --no-progress
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                $nsisBin = $nsisCandidates | Where-Object { Test-Path (Join-Path $_ "makensis.exe") } | Select-Object -First 1
-              }
-              if ($nsisBin) {
-                [Environment]::SetEnvironmentVariable("Path", "$xmakeBin;$nsisBin;" + [Environment]::GetEnvironmentVariable("Path", "Machine"), "Machine")
-              } else {
-                [Environment]::SetEnvironmentVariable("Path", "$xmakeBin;" + [Environment]::GetEnvironmentVariable("Path", "Machine"), "Machine")
-              }
+            } else {
+              Write-Host "Reusing cached NSIS at $nsisBin"
+            }
+
+            if ($nsisBin) {
+              [Environment]::SetEnvironmentVariable("Path", "$xmakeBin;$nsisBin;" + [Environment]::GetEnvironmentVariable("Path", "Machine"), "Machine")
             } else {
               [Environment]::SetEnvironmentVariable("Path", "$xmakeBin;" + [Environment]::GetEnvironmentVariable("Path", "Machine"), "Machine")
             }
@@ -544,47 +575,70 @@ jobs:
             & makensis /VERSION
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - run:
-          name: Checkout AMD AMF SDK headers and prepare CUDA 12.6.3
+          name: Prepare AMD AMF SDK headers and CUDA 12.6.3 (cached)
           command: |
             $ErrorActionPreference = "Stop"
             $xmakeExe = Get-ChildItem -Path "C:\xmake" -Filter "xmake.exe" -Recurse | Select-Object -First 1
             $env:Path = "$($xmakeExe.DirectoryName);" + $env:Path
 
             $amfDir = Join-Path (Get-Location) "build\amf-sdk"
-            if (Test-Path $amfDir) { Remove-Item -Recurse -Force $amfDir }
-            New-Item -ItemType Directory -Force -Path $amfDir | Out-Null
-            git clone --filter=blob:none --no-checkout https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git $amfDir
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Push-Location $amfDir
-            git sparse-checkout set amf/public/include
-            git checkout ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Pop-Location
+            if (-not (Test-Path -LiteralPath "$amfDir\amf\public\include\components\VideoEncoderAV1.h")) {
+              if (Test-Path $amfDir) { Remove-Item -Recurse -Force $amfDir }
+              New-Item -ItemType Directory -Force -Path $amfDir | Out-Null
+              git clone --filter=blob:none --no-checkout https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git $amfDir
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              Push-Location $amfDir
+              git sparse-checkout set amf/public/include
+              git checkout ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              Pop-Location
+            } else {
+              Write-Host "Reusing cached AMD AMF SDK headers at $amfDir"
+            }
 
-            $cudaWork = Join-Path $env:TEMP "xmake-cuda-prep"
-            if (Test-Path $cudaWork) { Remove-Item -Recurse -Force $cudaWork }
-            New-Item -ItemType Directory -Force -Path $cudaWork | Out-Null
-            Push-Location $cudaWork
-            xmake repo -u
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            xmake create cuda
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Push-Location cuda
-            xmake g --theme=plain
-            xmake require -vy '--extra={system=false}' "cuda 12.6.3"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $info = xmake require --info '--extra={system=false}' "cuda 12.6.3"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $installed = $info | Select-String '-> installdir:\s*(.+)$' | Select-Object -First 1
-            if (-not $installed) { throw "Xmake did not report a CUDA installation directory" }
-            $cudaPath = $installed.Matches[0].Groups[1].Value.Trim()
+            $cudaPath = $null
+            $cudaRoot = Join-Path $env:XMAKE_GLOBALDIR ".xmake\packages\c\cuda\12.6.3"
+            if (Test-Path -LiteralPath $cudaRoot) {
+              $cudaHeader = Get-ChildItem -Path $cudaRoot -Filter "cuda.h" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($cudaHeader) {
+                $cudaPath = Split-Path (Split-Path $cudaHeader.FullName -Parent) -Parent
+                Write-Host "Reusing cached CUDA 12.6.3 at $cudaPath"
+              }
+            }
+
+            if (-not $cudaPath) {
+              $cudaWork = Join-Path $env:TEMP "xmake-cuda-prep"
+              if (Test-Path $cudaWork) { Remove-Item -Recurse -Force $cudaWork }
+              New-Item -ItemType Directory -Force -Path $cudaWork | Out-Null
+              Push-Location $cudaWork
+              xmake repo -u
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              xmake create cuda
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              Push-Location cuda
+              xmake g --theme=plain
+              xmake require -vy '--extra={system=false}' "cuda 12.6.3"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $info = xmake require --info '--extra={system=false}' "cuda 12.6.3"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $installed = $info | Select-String '-> installdir:\s*(.+)$' | Select-Object -First 1
+              if (-not $installed) { throw "Xmake did not report a CUDA installation directory" }
+              $cudaPath = $installed.Matches[0].Groups[1].Value.Trim()
+              Pop-Location
+              Pop-Location
+            }
+
             if (-not (Test-Path -LiteralPath "$cudaPath\include\cuda.h")) { throw "Missing CUDA headers in $cudaPath" }
-            Pop-Location
-            Pop-Location
-
             New-Item -ItemType Directory -Force -Path "build" | Out-Null
             [System.IO.File]::WriteAllText((Join-Path (Get-Location) "build\cuda_path.txt"), $cudaPath)
             Write-Host "Resolved CUDA_PATH = $cudaPath"
+      - save_cache:
+          key: windows-x64-tools-v1-xmake3.1.1-amf-ba07d1b
+          paths:
+            - C:\xmake
+            - C:\Program Files (x86)\NSIS
+            - C:\Program Files\NSIS
+            - build\amf-sdk
       - run:
           name: Configure and build Windows x64 dependencies
           no_output_timeout: 35m
@@ -596,6 +650,7 @@ jobs:
             $version = (Get-Content -LiteralPath "release-workspace\meta\version.txt" -Raw).Trim()
             $env:CUDA_PATH = (Get-Content -LiteralPath "build\cuda_path.txt" -Raw).Trim()
             $amfDir = Join-Path (Get-Location) "build\amf-sdk"
+            New-Item -ItemType Directory -Force -Path "C:\xmake_ccache" | Out-Null
 
             $vsArgs = @()
             $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -608,12 +663,13 @@ jobs:
             }
 
             [System.IO.File]::WriteAllText((Join-Path (Get-Location) "build\vs_args.txt"), ($vsArgs -join " "))
-            xmake f -v -p windows -a x64 -m release @vsArgs --CROSSDESK_VERSION=$version --CROSSDESK_PORTABLE=false --USE_CUDA=true "--AMD_AMF_SDK_DIR=$amfDir" -y
+            xmake f -v -p windows -a x64 -m release @vsArgs --ccache=y "--ccachedir=C:\xmake_ccache" --CROSSDESK_VERSION=$version --CROSSDESK_PORTABLE=false --USE_CUDA=true "--AMD_AMF_SDK_DIR=$amfDir" -y
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - save_cache:
-          key: windows-x64-xmake-v1-{{ checksum "xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
+          key: windows-x64-xmake-v2-{{ checksum "xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
           paths:
             - C:\xmake_global\.xmake\packages
+            - C:\xmake_global\.xmake\repositories
       - run:
           name: Build and package Windows x64 installer and portable ZIP
           no_output_timeout: 30m
@@ -635,7 +691,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
             Write-Host "Building CrossDesk Windows x64 portable ZIP (${version})..."
-            xmake f -v -p windows -a x64 -m release @vsArgs --CROSSDESK_VERSION=$version --CROSSDESK_PORTABLE=true --USE_CUDA=true "--AMD_AMF_SDK_DIR=$amfDir" -y
+            xmake f -v -p windows -a x64 -m release @vsArgs --ccache=y "--ccachedir=C:\xmake_ccache" --CROSSDESK_VERSION=$version --CROSSDESK_PORTABLE=true --USE_CUDA=true "--AMD_AMF_SDK_DIR=$amfDir" -y
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             xmake b -vy crossdesk
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -651,6 +707,10 @@ jobs:
             Copy-Item -LiteralPath $installer -Destination $artifactDir -Force
             Copy-Item -LiteralPath $portable -Destination $artifactDir -Force
             Get-ChildItem $artifactDir
+      - save_cache:
+          key: windows-x64-ccache-v1-{{ .Revision }}
+          paths:
+            - C:\xmake_ccache
       - persist_to_workspace:
           root: release-workspace
           paths:
@@ -681,19 +741,32 @@ jobs:
             - macos-arm64-xmake-v1-
       - ensure-xmake-unix:
           platform: macos-arm64
+          cache_tag: macos-arm64
           min_version: "3.1.1"
+      - restore_cache:
+          keys:
+            - macos-arm64-ccache-v1-{{ .Revision }}
+            - macos-arm64-ccache-v1-
       - run:
           name: Build CrossDesk macOS arm64
           no_output_timeout: 30m
           command: |
             set -euo pipefail
-            xmake repo -u
-            xmake f --target_minver="${MACOSX_DEPLOYMENT_TARGET}" --CROSSDESK_VERSION="${VERSION_NUM}" --USE_CUDA=false -vyD
+            mkdir -p /tmp/xmake-ccache
+            if [[ ! -d "$HOME/.xmake/packages" ]]; then
+              xmake repo -u
+            fi
+            xmake f --ccache=y --ccachedir=/tmp/xmake-ccache \
+              --target_minver="${MACOSX_DEPLOYMENT_TARGET}" --CROSSDESK_VERSION="${VERSION_NUM}" --USE_CUDA=false -vyD
             xmake b -vy crossdesk
       - save_cache:
           key: macos-arm64-xmake-v1-{{ checksum "xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
           paths:
             - ~/.xmake/packages
+      - save_cache:
+          key: macos-arm64-ccache-v1-{{ .Revision }}
+          paths:
+            - /tmp/xmake-ccache
       - run:
           name: Optional Apple Developer ID signing setup
           command: |
@@ -813,6 +886,7 @@ jobs:
             - /home/circleci/android-sdk
       - ensure-xmake-unix:
           platform: linux-x86_64
+          cache_tag: ubuntu24.04-circleci
           min_version: "3.1.1"
       - restore_cache:
           keys:
