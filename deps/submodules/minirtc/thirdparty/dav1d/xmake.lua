@@ -40,6 +40,12 @@ package("dav1d")
         if package:is_plat("windows") and package:is_arch("arm.*") then
             opt.envs.PATH = path.join(os.programdir(), "scripts") .. path.envsep() .. opt.envs.PATH
         end
+        if package:is_plat("windows") and os.isfile("include/compat/msvc/stdatomic.h") then
+            -- MSVC 19.52+ (VS 18) rejects undefined __has_include_next in #if expressions (C7780).
+            io.replace("include/compat/msvc/stdatomic.h",
+                "#if defined(__clang__) && __has_include_next(<stdatomic.h>)",
+                "#if 0", {plain = true})
+        end
         meson.install(package, configs, opt)
     end)
 

@@ -607,40 +607,6 @@ jobs:
               }
             }
 
-            # Unconditionally patch xmake-repo dav1d recipe because Meson --vsenv can auto-select
-            # MSVC 19.52+ (VS 18) even when VS 2022 is also installed, triggering C7780 in stdatomic.h.
-            $searchRoots = @($env:XMAKE_GLOBALDIR, (Join-Path $env:USERPROFILE ".xmake")) | Where-Object { $_ -and (Test-Path $_) }
-            $dav1dRecipes = foreach ($root in $searchRoots) {
-              Get-ChildItem -Path $root -Filter "xmake.lua" -Recurse -ErrorAction SilentlyContinue |
-                Where-Object { $_.FullName -like '*\packages\d\dav1d\xmake.lua' }
-            }
-            $patchedCount = 0
-            $marker = 'meson.install(package, configs, opt)'
-            foreach ($recipe in ($dav1dRecipes | Sort-Object FullName -Unique)) {
-              $recipeText = [System.IO.File]::ReadAllText($recipe.FullName)
-              if ($recipeText -like '*MSCVER_STDATOMIC_PATCH*') {
-                Write-Host "dav1d recipe already patched: $($recipe.FullName)"
-                $patchedCount++
-              } elseif ($recipeText.Contains($marker)) {
-                $patchSnippet = @(
-                  '        -- MSCVER_STDATOMIC_PATCH: MSVC 19.52+ (VS 18) C7780 compat for dav1d 1.4.3',
-                  '        if package:is_plat("windows") and os.isfile("include/compat/msvc/stdatomic.h") then',
-                  '            io.replace("include/compat/msvc/stdatomic.h",',
-                  '                "#if defined(__clang__) && __has_include_next(<stdatomic.h>)",',
-                  '                "#if 0", {plain = true})',
-                  '        end',
-                  '        meson.install(package, configs, opt)'
-                ) -join "`n"
-                $recipeText = $recipeText.Replace($marker, $patchSnippet)
-                [System.IO.File]::WriteAllText($recipe.FullName, $recipeText, [System.Text.UTF8Encoding]::new($false))
-                Write-Host "Patched dav1d xmake recipe for MSVC 19.52+: $($recipe.FullName)"
-                $patchedCount++
-              }
-            }
-            if ($patchedCount -eq 0) {
-              throw "Failed to locate or patch xmake-repo dav1d/xmake.lua under: $($searchRoots -join ', ')"
-            }
-
             [System.IO.File]::WriteAllText((Join-Path (Get-Location) "build\vs_args.txt"), ($vsArgs -join " "))
             xmake f -v -p windows -a x64 -m release @vsArgs --CROSSDESK_VERSION=$version --CROSSDESK_PORTABLE=false --USE_CUDA=true "--AMD_AMF_SDK_DIR=$amfDir" -y
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
