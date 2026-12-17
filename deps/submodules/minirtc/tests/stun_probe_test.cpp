@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -54,7 +56,8 @@ uint32_t ReadBe32(const uint8_t* src) {
 
 std::vector<uint8_t> BuildMockStunResponse(
     const std::array<uint8_t, 12>& tx_id, const std::string& ip, uint16_t port,
-    bool use_xor = true, bool include_software_attr = false) {
+    bool use_xor = true, bool include_software_attr = false,
+    const std::string& other_ip = {}, uint16_t other_port = 0) {
   constexpr uint32_t kCookie = 0x2112A442u;
   std::vector<uint8_t> attrs;
 
@@ -112,6 +115,20 @@ std::vector<uint8_t> BuildMockStunResponse(
     assert(false && "invalid mock IP");
   }
 
+  if (!other_ip.empty() && other_port != 0) {
+    in_addr ov4{};
+    if (inet_pton(AF_INET, other_ip.c_str(), &ov4) == 1) {
+      uint8_t oattr[12] = {};
+      WriteBe16(oattr + 0, 0x802cu);  // RFC 5780 OTHER-ADDRESS
+      WriteBe16(oattr + 2, 8u);
+      oattr[4] = 0;
+      oattr[5] = 0x01u;
+      WriteBe16(oattr + 6, other_port);
+      std::memcpy(oattr + 8, &ov4, 4);
+      attrs.insert(attrs.end(), oattr, oattr + sizeof(oattr));
+    }
+  }
+
   std::vector<uint8_t> pkt(20 + attrs.size(), 0);
   WriteBe16(pkt.data() + 0, 0x0101u);
   WriteBe16(pkt.data() + 2, static_cast<uint16_t>(attrs.size()));
@@ -166,6 +183,9 @@ class MockUdpStunServer {
     std::string mapped_ip;
     uint16_t mapped_port = 0;
     bool use_xor = true;
+    bool include_other_address = false;
+    std::string other_ip;
+    uint16_t other_port = 0;
   };
   using Handler = std::function<Reply(const Request&)>;
 
@@ -228,9 +248,18 @@ class MockUdpStunServer {
       const Reply rep = handler_(req);
       if (!rep.send) continue;
 
+      const std::string other_ip =
+          rep.include_other_address
+              ? (rep.other_ip.empty() ? std::string("127.0.0.1") : rep.other_ip)
+              : std::string();
+      const uint16_t other_port =
+          rep.include_other_address
+              ? (rep.other_port ? rep.other_port : alt_port_)
+              : uint16_t{0};
       const auto pkt = BuildMockStunResponse(
           req.tx_id, rep.mapped_ip.empty() ? req.peer_ip : rep.mapped_ip,
-          rep.mapped_port ? rep.mapped_port : req.peer_port, rep.use_xor);
+          rep.mapped_port ? rep.mapped_port : req.peer_port, rep.use_xor, false,
+          other_ip, other_port);
       const int send_fd = rep.from_alt_socket ? alt_fd_ : primary_fd_;
       (void)sendto(send_fd, pkt.data(), pkt.size(), 0,
                    reinterpret_cast<const sockaddr*>(&peer), peer_len);
@@ -534,12 +563,14 @@ void TestStunCodec() {
 }
 
 void TestProbeNatFilter() {
-  // 1. FullCone: replies from alt port on change_ip + change_port.
+  // 1. FullCone: advertises RFC 5780 OTHER-ADDRESS and replies from alt port on
+  // change_ip + change_port.
   {
     MockUdpStunServer srv([](const MockUdpStunServer::Request& req) {
       MockUdpStunServer::Reply rep;
       rep.mapped_ip = "203.0.113.10";
       rep.mapped_port = 41000;
+      rep.include_other_address = true;
       if (!req.change_ip && !req.change_port) {
         rep.send = true;
         rep.from_alt_socket = false;
@@ -554,17 +585,19 @@ void TestProbeNatFilter() {
         ProbeNatFilter({{"127.0.0.1", srv.primary_port()}}, "127.0.0.1", 250);
     assert(res.filter == NatFilterType::FullCone);
     assert(res.baseline_ok);
+    assert(res.rfc5780_supported);
     assert(res.change_both_ok);
     assert(res.mapped.ip == "203.0.113.10" && res.mapped.port == 41000);
   }
 
-  // 2. Restricted: drops change_ip+change_port, replies from alt port on
-  // change_port.
+  // 2. Restricted: advertises OTHER-ADDRESS, drops change_ip+change_port,
+  // replies from alt port on change_port.
   {
     MockUdpStunServer srv([](const MockUdpStunServer::Request& req) {
       MockUdpStunServer::Reply rep;
       rep.mapped_ip = "203.0.113.11";
       rep.mapped_port = 41001;
+      rep.include_other_address = true;
       if (!req.change_ip && !req.change_port) {
         rep.send = true;
         rep.from_alt_socket = false;
@@ -579,17 +612,20 @@ void TestProbeNatFilter() {
         ProbeNatFilter({{"127.0.0.1", srv.primary_port()}}, "127.0.0.1", 150);
     assert(res.filter == NatFilterType::Restricted);
     assert(res.baseline_ok);
+    assert(res.rfc5780_supported);
     assert(!res.change_both_ok);
     assert(res.change_port_ok);
     assert(res.mapped.ip == "203.0.113.11" && res.mapped.port == 41001);
   }
 
-  // 3. PortRestricted: replies only on baseline.
+  // 3. PortRestricted: advertises OTHER-ADDRESS (RFC 5780) and replies only on
+  // baseline (drops CHANGE-REQUEST).
   {
     MockUdpStunServer srv([](const MockUdpStunServer::Request& req) {
       MockUdpStunServer::Reply rep;
       rep.mapped_ip = "203.0.113.12";
       rep.mapped_port = 41002;
+      rep.include_other_address = true;
       if (!req.change_ip && !req.change_port) {
         rep.send = true;
         rep.from_alt_socket = false;
@@ -601,9 +637,55 @@ void TestProbeNatFilter() {
         ProbeNatFilter({{"127.0.0.1", srv.primary_port()}}, "127.0.0.1", 120);
     assert(res.filter == NatFilterType::PortRestricted);
     assert(res.baseline_ok);
+    assert(res.rfc5780_supported);
     assert(!res.change_both_ok);
     assert(!res.change_port_ok);
     assert(res.mapped.ip == "203.0.113.12" && res.mapped.port == 41002);
+  }
+
+  // 3b. A4 RFC 5389-only STUN server (NO OTHER-ADDRESS attribute): dropping
+  // CHANGE-REQUEST must NOT misclassify FullCone as PortRestricted -> Unknown!
+  {
+    MockUdpStunServer rfc5389_only([](const MockUdpStunServer::Request& req) {
+      MockUdpStunServer::Reply rep;
+      rep.mapped_ip = "203.0.113.19";
+      rep.mapped_port = 41019;
+      rep.include_other_address = false;
+      if (!req.change_ip && !req.change_port) {
+        rep.send = true;
+        rep.from_alt_socket = false;
+      }
+      return rep;
+    });
+    const auto res = ProbeNatFilter(
+        {{"127.0.0.1", rfc5389_only.primary_port()}}, "127.0.0.1", 120);
+    assert(res.baseline_ok);
+    assert(!res.rfc5780_supported);
+    assert(res.filter == NatFilterType::Unknown);
+    assert(res.mapped.ip == "203.0.113.19" && res.mapped.port == 41019);
+
+    // When paired with a 2nd RFC 5780 server, ProbeNatFilter skips the RFC 5389
+    // server cleanly and classifies FullCone on the 2nd server!
+    MockUdpStunServer rfc5780_fc([](const MockUdpStunServer::Request& req) {
+      MockUdpStunServer::Reply rep;
+      rep.mapped_ip = "203.0.113.19";
+      rep.mapped_port = 41019;
+      rep.include_other_address = true;
+      if (!req.change_ip && !req.change_port) {
+        rep.send = true;
+        rep.from_alt_socket = false;
+      } else if (req.change_ip && req.change_port) {
+        rep.send = true;
+        rep.from_alt_socket = true;
+      }
+      return rep;
+    });
+    const auto res2 = ProbeNatFilter(
+        {{"127.0.0.1", rfc5389_only.primary_port()},
+         {"127.0.0.1", rfc5780_fc.primary_port()}},
+        "127.0.0.1", 150);
+    assert(res2.rfc5780_supported);
+    assert(res2.filter == NatFilterType::FullCone);
   }
 
   // 4. Server ignoring CHANGE-REQUEST (replies from same port) must NOT cause
@@ -615,12 +697,14 @@ void TestProbeNatFilter() {
       rep.from_alt_socket = false;  // Always replies from primary port!
       rep.mapped_ip = "203.0.113.13";
       rep.mapped_port = 41003;
+      rep.include_other_address = true;
       return rep;
     });
     MockUdpStunServer restricted_srv([](const MockUdpStunServer::Request& req) {
       MockUdpStunServer::Reply rep;
       rep.mapped_ip = "203.0.113.13";
       rep.mapped_port = 41003;
+      rep.include_other_address = true;
       if (!req.change_ip && !req.change_port) {
         rep.send = true;
         rep.from_alt_socket = false;
@@ -666,7 +750,8 @@ void TestProbeNatFilter() {
 }
 
 void TestProbeCrossSocketStep() {
-  // 1. Linear increasing: 40000 -> 40002 -> 40004 (step +2).
+  // 1. Linear increasing across 3 sequential fresh sockets: 40000 -> 40002 ->
+  //    40004 (step +2), ignoring a stale bogus reference_port (A3).
   {
     std::atomic<int> seq{0};
     MockUdpStunServer srv([&](const MockUdpStunServer::Request&) {
@@ -674,16 +759,16 @@ void TestProbeCrossSocketStep() {
       MockUdpStunServer::Reply rep;
       rep.send = true;
       rep.mapped_ip = "203.0.113.20";
-      rep.mapped_port = static_cast<uint16_t>(idx == 0 ? 40002 : 40004);
+      rep.mapped_port = static_cast<uint16_t>(40000 + idx * 2);
       return rep;
     });
     const auto res = ProbeCrossSocketStep({{"127.0.0.1", srv.primary_port()}},
-                                          40000, "127.0.0.1", 300);
+                                          12345, "127.0.0.1", 300);
     assert(res.confirmed == true);
     assert(res.linear == true);
     assert(res.port_step == 2);
     assert(res.port_jitter == 0);
-    assert(res.samples.size() == 2);
+    assert(res.samples.size() == 3);
   }
 
   // 2. Linear decreasing: 50000 -> 49999 -> 49998 (step -1).
@@ -694,7 +779,7 @@ void TestProbeCrossSocketStep() {
       MockUdpStunServer::Reply rep;
       rep.send = true;
       rep.mapped_ip = "203.0.113.21";
-      rep.mapped_port = static_cast<uint16_t>(idx == 0 ? 49999 : 49998);
+      rep.mapped_port = static_cast<uint16_t>(50000 - idx);
       return rep;
     });
     const auto res = ProbeCrossSocketStep({{"127.0.0.1", srv.primary_port()}},
@@ -703,10 +788,10 @@ void TestProbeCrossSocketStep() {
     assert(res.linear == true);
     assert(res.port_step == -1);
     assert(res.port_jitter == 0);
-    assert(res.samples.size() == 2);
+    assert(res.samples.size() == 3);
   }
 
-  // 3. No reference_port (uses 3 fresh sockets): 31000 -> 31003 -> 31006.
+  // 3. No reference_port (3 fresh sockets): 31000 -> 31003 -> 31006.
   {
     std::atomic<int> seq{0};
     MockUdpStunServer srv([&](const MockUdpStunServer::Request&) {
@@ -732,10 +817,11 @@ void TestProbeCrossSocketStep() {
     std::atomic<int> seq{0};
     MockUdpStunServer srv([&](const MockUdpStunServer::Request&) {
       const int idx = seq.fetch_add(1);
+      static constexpr uint16_t kPorts[3] = {40000, 40001, 40003};
       MockUdpStunServer::Reply rep;
       rep.send = true;
       rep.mapped_ip = "203.0.113.25";
-      rep.mapped_port = static_cast<uint16_t>(idx == 0 ? 40001 : 40003);
+      rep.mapped_port = kPorts[idx < 3 ? idx : 2];
       return rep;
     });
     const auto res = ProbeCrossSocketStep({{"127.0.0.1", srv.primary_port()}},
@@ -746,15 +832,54 @@ void TestProbeCrossSocketStep() {
     assert(res.port_jitter == 1);
   }
 
+  // 4b. A3: Large step (+128 with jitter) + wraparound across 65535 -> 1024.
+  {
+    std::atomic<int> seq{0};
+    MockUdpStunServer srv([&](const MockUdpStunServer::Request&) {
+      const int idx = seq.fetch_add(1);
+      static constexpr uint16_t kPorts[3] = {40000, 40128, 40258};
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = "203.0.113.27";
+      rep.mapped_port = kPorts[idx < 3 ? idx : 2];
+      return rep;
+    });
+    const auto res = ProbeCrossSocketStep({{"127.0.0.1", srv.primary_port()}},
+                                          0, "127.0.0.1", 300);
+    assert(res.confirmed == true);
+    assert(res.linear == true);
+    assert(res.port_step == 129);
+    assert(res.port_jitter == 1);
+  }
+  {
+    std::atomic<int> seq{0};
+    MockUdpStunServer srv([&](const MockUdpStunServer::Request&) {
+      const int idx = seq.fetch_add(1);
+      static constexpr uint16_t kPorts[3] = {65500, 65532, 1052};
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = "203.0.113.28";
+      rep.mapped_port = kPorts[idx < 3 ? idx : 2];
+      return rep;
+    });
+    const auto res = ProbeCrossSocketStep({{"127.0.0.1", srv.primary_port()}},
+                                          0, "127.0.0.1", 300);
+    assert(res.confirmed == true);
+    assert(res.linear == true);
+    assert(res.port_step == 32);
+    assert(res.port_jitter == 0);
+  }
+
   // 5. Random ports: 40000 -> 52111 -> 33009.
   {
     std::atomic<int> seq{0};
     MockUdpStunServer srv([&](const MockUdpStunServer::Request&) {
       const int idx = seq.fetch_add(1);
+      static constexpr uint16_t kPorts[3] = {40000, 52111, 33009};
       MockUdpStunServer::Reply rep;
       rep.send = true;
       rep.mapped_ip = "203.0.113.23";
-      rep.mapped_port = static_cast<uint16_t>(idx == 0 ? 52111 : 33009);
+      rep.mapped_port = kPorts[idx < 3 ? idx : 2];
       return rep;
     });
     const auto res = ProbeCrossSocketStep({{"127.0.0.1", srv.primary_port()}},
@@ -1030,10 +1155,19 @@ void TestProbeTcpStunLinearSymmetric() {
 }
 
 void TestProbeNatHairpinning() {
-  // 1. Hairpin Supported: STUN server reflects client's actual loopback
-  //    endpoint so self-sent 20-byte 'CDHP'+nonce packet loops back to socket.
+  // 1. Cross-socket Hairpin Supported: STUN server reflects each socket's real
+  //    loopback endpoint and verifies TWO distinct sockets queried STUN (A5).
   {
-    MockUdpStunServer srv([](const MockUdpStunServer::Request& req) {
+    std::mutex mu;
+    std::vector<uint16_t> seen_client_ports;
+    MockUdpStunServer srv([&](const MockUdpStunServer::Request& req) {
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        if (std::find(seen_client_ports.begin(), seen_client_ports.end(),
+                      req.peer_port) == seen_client_ports.end()) {
+          seen_client_ports.push_back(req.peer_port);
+        }
+      }
       MockUdpStunServer::Reply rep;
       rep.send = true;
       rep.mapped_ip = req.peer_ip;
@@ -1048,6 +1182,7 @@ void TestProbeNatHairpinning() {
     assert(res.mapped.ip == "127.0.0.1");
     assert(res.mapped.port != 0);
     assert(res.rtt_ms < 200);
+    assert(seen_client_ports.size() == 2);
   }
 
   // 2. Hairpin Unsupported: STUN server maps to a sink socket that drops self
@@ -1570,6 +1705,78 @@ void TestComputeNatDepthFromHops() {
   std::cout << "[PASS] TestComputeNatDepthFromHops\n";
 }
 
+void TestDnsPoisoningAndEcmp16Pool() {
+  // C7: DNS poisoning filter rejects loopback, unspecified, RFC1918, link-local,
+  // ULA, while permitting public IPv4, RFC 5737 TEST-NET, and global IPv6.
+  assert(!IsSafeDnsResolvedIp("127.0.0.1"));
+  assert(!IsSafeDnsResolvedIp("127.255.0.1"));
+  assert(!IsSafeDnsResolvedIp("0.0.0.0"));
+  assert(!IsSafeDnsResolvedIp("::1"));
+  assert(!IsSafeDnsResolvedIp("::"));
+  assert(!IsSafeDnsResolvedIp("10.0.0.1"));
+  assert(!IsSafeDnsResolvedIp("172.16.0.1"));
+  assert(!IsSafeDnsResolvedIp("192.168.1.1"));
+  assert(!IsSafeDnsResolvedIp("169.254.1.1"));
+  assert(!IsSafeDnsResolvedIp("fe80::1"));
+  assert(!IsSafeDnsResolvedIp("fc00::1"));
+  assert(IsSafeDnsResolvedIp("192.0.2.1"));
+  assert(IsSafeDnsResolvedIp("198.51.100.1"));
+  assert(IsSafeDnsResolvedIp("203.0.113.1"));
+  assert(IsSafeDnsResolvedIp("8.8.8.8"));
+  assert(IsSafeDnsResolvedIp("2001:db8::1"));
+
+  // C8: 10-IP ECMP pool via ProbeStunConcurrent discovers all 10 IPs (1 best +
+  // 9 extra_ips, no longer capped at 3!).
+  std::vector<std::unique_ptr<MockUdpStunServer>> servers;
+  std::vector<StunEndpoint> eps;
+  for (int i = 0; i < 10; ++i) {
+    const std::string ip = "198.51.100." + std::to_string(10 + i);
+    const uint16_t port = static_cast<uint16_t>(41000 + i);
+    servers.push_back(std::make_unique<MockUdpStunServer>(
+        [ip, port](const MockUdpStunServer::Request&) {
+          MockUdpStunServer::Reply rep;
+          rep.send = true;
+          rep.mapped_ip = ip;
+          rep.mapped_port = port;
+          return rep;
+        }));
+    eps.push_back({"127.0.0.1", servers.back()->primary_port()});
+  }
+  const auto ecmp_res = ProbeStunConcurrent(eps, "127.0.0.1", 1500, 10);
+  assert(ecmp_res.udp_reachable);
+  assert(ecmp_res.observations.size() == 10);
+  assert(ecmp_res.extra_ips.size() == 9);
+
+  // B5: Concurrent ProbeTcpStun succeeds when 4 silent servers sit ahead of 2
+  // responsive servers (previously sequential timeout division starved them!).
+  {
+    MockTcpStunServer silent1("203.0.113.91", 55001, true);
+    MockTcpStunServer silent2("203.0.113.92", 55002, true);
+    MockTcpStunServer silent3("203.0.113.93", 55003, true);
+    MockTcpStunServer silent4("203.0.113.94", 55004, true);
+    MockTcpStunServer live1("203.0.113.70", 54700);
+    MockTcpStunServer live2("203.0.113.70", 54700);
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto tcp_res = ProbeTcpStun(
+        {{"127.0.0.1", silent1.port()},
+         {"127.0.0.1", silent2.port()},
+         {"127.0.0.1", silent3.port()},
+         {"127.0.0.1", silent4.port()},
+         {"127.0.0.1", live1.port()},
+         {"127.0.0.1", live2.port()}},
+        "127.0.0.1", 0, 1000);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+    assert(tcp_res.nat_type == TcpNatType::Cone);
+    assert(tcp_res.successful_servers == 2);
+    assert(tcp_res.mapped_ip == "203.0.113.70" && tcp_res.mapped_port == 54700);
+    assert(elapsed < 1200);
+  }
+
+  std::cout << "[PASS] TestDnsPoisoningAndEcmp16Pool\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1583,6 +1790,7 @@ int main() {
   TestProbeStunConcurrentEarlyStop();
   TestProbeCaptivePortal();
   TestComputeNatDepthFromHops();
+  TestDnsPoisoningAndEcmp16Pool();
   std::cout << "ALL STUN PROBE TESTS PASSED!\n";
   return 0;
 }

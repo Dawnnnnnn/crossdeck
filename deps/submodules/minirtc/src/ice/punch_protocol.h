@@ -74,6 +74,9 @@ inline bool IsV2Plan(const Json& plan) {
 inline bool IsV2Hello(const Json& hello) {
   return hello.is_object() && hello.value("mode", "") == "enhanced-v2";
 }
+inline bool IsPeerUdpBlocked(const Json& hello) {
+  return hello.is_object() && hello.value("udp_blocked", false);
+}
 Bytes ProbePayload(const Probe& probe);
 std::optional<Probe> ParseProbe(const Bytes& payload);
 Bytes ObservedAddrPayload(const ObservedAddr& obs);
@@ -100,13 +103,14 @@ std::optional<Bytes> DecodeSignalingControlCandidate(const std::string& wire);
 // contents is a conflict, not an idempotent retransmission. No sequence wrap.
 class ReplayWindow {
  public:
+  static constexpr uint32_t kWindowSize = 2048;
   enum class Result { Fresh, Duplicate, TooOld, Conflict };
   Result Accept(uint32_t sequence, const Bytes& authenticated_packet);
 
  private:
   uint32_t high_ = 0;
-  std::bitset<256> seen_;
-  std::array<Key, 256> digests_{};
+  std::bitset<kWindowSize> seen_;
+  std::vector<Key> digests_{kWindowSize};
 };
 }  // namespace minirtc::punch
 

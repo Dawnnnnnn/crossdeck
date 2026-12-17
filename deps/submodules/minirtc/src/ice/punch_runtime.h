@@ -46,6 +46,8 @@ struct PunchDiagnostics {
   std::string port_band_hint;
   uint32_t inband_addr_echo_rx = 0;
   std::string inband_observed_endpoint;
+  bool local_udp_blocked = false;
+  bool peer_udp_blocked = false;
 };
 
 struct PunchRuntimeOptions {
@@ -78,6 +80,15 @@ struct PunchRuntimeOptions {
   std::function<void(uint64_t socket_id, const std::string& public_ip,
                      uint16_t public_port)>
       on_inband_observed_addr;
+  // C1: Local UDP blocked flag (serialized in v2 HELLO only when true) and
+  // callback invoked when peer reports udp_blocked == true.
+  bool local_udp_blocked = false;
+  std::function<void(bool)> on_remote_udp_blocked;
+  // C2: Optional configured STUN/TURN endpoints for family-matched firewall probe.
+  std::vector<FirewallProbeTarget> firewall_probe_targets;
+  // Mid-session dead direct-pair recovery: ignore the initial selected direct
+  // pair snapshot until a fresh replacement direct pair is promoted.
+  bool ignore_existing_direct_pair = false;
 };
 
 // Owned by IceAgent; constructed/used/stopped only on its Nice main context.
@@ -106,6 +117,9 @@ class PunchRuntime {
   uint32_t control_rtt_ms() const {
     return negotiation_ ? negotiation_->control_rtt_ms() : 0u;
   }
+  void SetLocalUdpBlocked(bool blocked);
+  bool local_udp_blocked() const;
+  bool peer_udp_blocked() const;
 
  private:
   void InitNegotiation();
@@ -135,6 +149,12 @@ class PunchRuntime {
   void OpenIncrementalV2Sockets(int64_t now_ms);
   void RefreshDiagnosticsStage(const std::string& stage);
   void StartFirewallProbeIfEnabled();
+  void RecordOutstanding(const std::string& nonce, uint64_t handle,
+                         const NiceAddress& destination, int64_t now_ms);
+  void EvictExpiredOutstanding(int64_t now_ms);
+  void UpdateAimdPacing(int64_t now_ms, bool send_ok);
+  std::vector<uint16_t> BuildLinearRandomTargetPorts();
+  void RefreshLinearLinearWindow(int64_t now_ms, bool advance_cursor);
 
   struct Endpoint {
     uint64_t id = 0;
@@ -145,6 +165,7 @@ class PunchRuntime {
   struct Outstanding {
     uint64_t handle = 0;
     NiceAddress destination{};
+    int64_t sent_ms = 0;
   };
   struct Ack {
     uint64_t handle = 0;
@@ -190,6 +211,10 @@ class PunchRuntime {
   std::function<bool(const punch::Bytes&)> control_sender_;
   std::function<void(uint64_t, const std::string&, uint16_t)>
       on_inband_observed_addr_;
+  std::atomic<bool> local_udp_blocked_{false};
+  std::atomic<bool> peer_udp_blocked_{false};
+  std::function<void(bool)> on_remote_udp_blocked_;
+  std::vector<FirewallProbeTarget> firewall_probe_targets_;
   uint32_t inband_addr_echo_rx_ = 0;
   std::set<std::string> echoed_observed_endpoints_;
   int64_t original_deadline_ = 0;
@@ -207,6 +232,7 @@ class PunchRuntime {
   std::set<uint16_t> known_remote_ports_;
   std::vector<uint16_t> peer_observed_ports_;
   std::map<std::string, Outstanding> outstanding_;
+  std::deque<std::pair<std::string, int64_t>> outstanding_order_;
   std::deque<Ack> acks_;
   std::map<uint32_t, Ack> ack_cache_;
   punch::ReplayWindow probe_replay_;
@@ -245,8 +271,22 @@ class PunchRuntime {
   uint32_t v2_desired_sockets_ = 1;
   uint32_t v2_pool_target_sockets_ = 1;
   uint32_t v2_dual_round_offset_ = 0;
+  uint32_t v2_linear_round_ = 0;
+  size_t v2_linear_cross_wave_ = 0;
   size_t v2_pba_core_ports_ = 0;
   size_t v2_cursor_ = 0;
+  uint32_t current_aimd_pps_ = 200;
+  uint32_t consecutive_send_errors_ = 0;
+  uint32_t aimd_probes_mark_ = 0;
+  uint32_t aimd_rx_mark_ = 0;
+  int64_t last_aimd_check_ms_ = 0;
+  bool local_ipv6_verified_ = false;
+  bool has_ipv4_fallback_pair_ = false;
+  bool ipv6_blackholed_ = false;
+  bool ignore_existing_direct_pair_ = false;
+  bool has_ignored_direct_pair_ = false;
+  NiceAddress ignored_direct_local_{};
+  NiceAddress ignored_direct_remote_{};
   NatFilterType local_nat_filter_ = NatFilterType::Unknown;
   NatFilterType peer_nat_filter_ = NatFilterType::Unknown;
   bool fullcone_probe_active_ = false;

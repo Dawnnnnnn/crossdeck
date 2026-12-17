@@ -51,7 +51,7 @@ void PunchNegotiation::Pending(Kind kind, const Bytes& bytes, int64_t now) {
   pending_ = bytes;
   pending_kind_ = kind;
   retries_ = 0;
-  retry_at_ = now + 200;
+  retry_at_ = now + 250;
   Emit(bytes);
 }
 bool PunchNegotiation::Begin(const Json& hello, int64_t now, int64_t deadline) {
@@ -102,7 +102,10 @@ void PunchNegotiation::Tick(int64_t now) {
     return;
   }
   if (pending_.empty() || now < retry_at_) return;
-  if (retries_ == 3) {
+  constexpr int waits[] = {450, 800, 1200, 1800, 2000};
+  constexpr uint32_t kMaxRetries =
+      static_cast<uint32_t>(sizeof(waits) / sizeof(waits[0])) + 1u;
+  if (retries_ >= kMaxRetries) {
     // Exhausting HELLO sends is not the ICE upgrade deadline. A peer may
     // still be finishing normal checks before it can begin negotiation.
     // Keep receiving authenticated messages, with the same snapshot, replay
@@ -117,8 +120,10 @@ void PunchNegotiation::Tick(int64_t now) {
   // can strand the responder without the snapshot whose digest PREPARE names.
   if (pending_kind_ == Kind::Prepare && !Emit(hello_)) return;
   if (!Emit(pending_)) return;
-  constexpr int waits[] = {400, 800, 800};
-  retry_at_ = now + waits[retries_++];
+  const uint32_t idx =
+      std::min<uint32_t>(retries_, static_cast<uint32_t>(sizeof(waits) / sizeof(waits[0])) - 1u);
+  retry_at_ = now + waits[idx];
+  ++retries_;
 }
 void PunchNegotiation::Start(int64_t now) {
   if (state_ == State::Probing || state_ == State::Stopped) return;
@@ -275,8 +280,14 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
     }
     if (state_ == State::Preparing) {
       if (prepare_sent_ms_ >= 0 && now >= prepare_sent_ms_) {
+        int64_t elapsed = now - prepare_sent_ms_;
+        if (value.contains("prep_ms") && value["prep_ms"].is_number_integer()) {
+          const int64_t remote_prep =
+              std::max<int64_t>(0, value["prep_ms"].get<int64_t>());
+          if (elapsed > remote_prep) elapsed -= remote_prep;
+        }
         const uint32_t rtt = static_cast<uint32_t>(
-            std::min<int64_t>(2000, now - prepare_sent_ms_));
+            std::min<int64_t>(2000, std::max<int64_t>(0, elapsed)));
         control_rtt_ms_.store(rtt, std::memory_order_release);
       }
       const uint32_t rtt = control_rtt_ms_.load(std::memory_order_relaxed);
@@ -285,6 +296,7 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
         start_payload["sync_ms"] = std::min<uint32_t>(rtt / 2u, 500u);
       }
       start_ = Make(Kind::Start, start_payload);
+      start_sent_ms_ = now;
       Start(now);
       Pending(Kind::Start, start_, now);
     } else if (state_ == State::Probing && !start_.empty())
@@ -314,6 +326,14 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
   }
   if (kind == Kind::Started && offer_ && state_ == State::Probing &&
       value["digest"] == digest_) {
+    if (start_sent_ms_ >= 0 && now >= start_sent_ms_ && retries_ == 0) {
+      const uint32_t pure_rtt =
+          static_cast<uint32_t>(std::min<int64_t>(2000, now - start_sent_ms_));
+      const uint32_t prev = control_rtt_ms_.load(std::memory_order_relaxed);
+      if (prev == 0 || pure_rtt < prev) {
+        control_rtt_ms_.store(pure_rtt, std::memory_order_release);
+      }
+    }
     pending_.clear();
     return;
   }

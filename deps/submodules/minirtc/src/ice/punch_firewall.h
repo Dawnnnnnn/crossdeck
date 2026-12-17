@@ -23,15 +23,17 @@ enum class FirewallProbeState { Idle, Probing, Healthy, Blocked };
 
 struct FirewallProbeTarget {
   std::string host;
-  uint16_t port = 53;
+  uint16_t port = 3478;
 };
 
 struct FirewallProbeConfig {
   bool enabled = true;
   uint32_t delay_ms = 10000;
   uint32_t timeout_ms = 5000;
-  std::vector<FirewallProbeTarget> targets = {{"119.29.29.29", 53},
-                                              {"223.5.5.5", 53}};
+  // Populated dynamically from configured STUN/TURN endpoints matching the
+  // active address family (IPv4/IPv6) or via MINIRTC_PUNCH_FIREWALL_PROBES.
+  // Never hardcode external IPv4 DNS servers (breaks IPv6-only & enterprise LANs).
+  std::vector<FirewallProbeTarget> targets;
 
   static FirewallProbeConfig FromEnvironment();
 };

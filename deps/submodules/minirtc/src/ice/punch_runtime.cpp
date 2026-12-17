@@ -92,7 +92,11 @@ PunchRuntime::PunchRuntime(NiceAgent* a, guint stream,
       on_stopped_(std::move(options.on_stopped)),
       control_sender_(std::move(options.control_sender)),
       on_inband_observed_addr_(std::move(options.on_inband_observed_addr)),
-      original_deadline_(options.deadline_ms) {
+      local_udp_blocked_(options.local_udp_blocked),
+      on_remote_udp_blocked_(std::move(options.on_remote_udp_blocked)),
+      firewall_probe_targets_(std::move(options.firewall_probe_targets)),
+      original_deadline_(options.deadline_ms),
+      ignore_existing_direct_pair_(options.ignore_existing_direct_pair) {
   if (!snapshots_.empty()) {
     snapshot_ = snapshots_.front();
     base_ = Address(snapshot_.local_ip, snapshot_.local_port);
@@ -104,8 +108,23 @@ PunchRuntime::PunchRuntime(NiceAgent* a, guint stream,
     std::lock_guard<std::mutex> lock(diag_mutex_);
     diag_.standalone = standalone_;
     diag_.stage = "idle";
+    diag_.local_udp_blocked = options.local_udp_blocked;
   }
   InitNegotiation();
+}
+
+void PunchRuntime::SetLocalUdpBlocked(bool blocked) {
+  local_udp_blocked_.store(blocked, std::memory_order_release);
+  std::lock_guard<std::mutex> lock(diag_mutex_);
+  diag_.local_udp_blocked = blocked;
+}
+
+bool PunchRuntime::local_udp_blocked() const {
+  return local_udp_blocked_.load(std::memory_order_acquire);
+}
+
+bool PunchRuntime::peer_udp_blocked() const {
+  return peer_udp_blocked_.load(std::memory_order_acquire);
 }
 
 void PunchRuntime::InitNegotiation() {
@@ -202,13 +221,24 @@ void PunchRuntime::InitNegotiation() {
       }
       if (tcp.contains("extra_ips") && tcp["extra_ips"].is_array()) {
         for (const auto& eip : tcp["extra_ips"]) {
-          if (eip.is_string() && info.extra_ips.size() < 3) {
+          if (eip.is_string() && info.extra_ips.size() < 15) {
             info.extra_ips.push_back(eip.get<std::string>());
           }
         }
       }
       if (info.valid()) {
         on_remote_tcp_info_(info);
+      }
+    }
+    if (IsV2Hello(hello) && IsPeerUdpBlocked(hello)) {
+      peer_udp_blocked_.store(true, std::memory_order_release);
+      {
+        std::lock_guard<std::mutex> lock(diag_mutex_);
+        diag_.peer_udp_blocked = true;
+      }
+      LOG_INFO("ICE punch session={:016x} event=peer-udp-blocked", log_id_);
+      if (on_remote_udp_blocked_) {
+        on_remote_udp_blocked_(true);
       }
     }
   };
@@ -255,6 +285,17 @@ void PunchRuntime::RefreshDiagnosticsStage(const std::string& stage) {
 
 bool PunchRuntime::Begin(int64_t now) {
   started_at_ms_ = now;
+  has_ignored_direct_pair_ = false;
+  if (ignore_existing_direct_pair_) {
+    NiceCandidate *local = nullptr, *remote = nullptr;
+    if (nice_agent_get_selected_pair(agent_, stream_, 1, &local, &remote) &&
+        local && remote && local->type != NICE_CANDIDATE_TYPE_RELAYED &&
+        remote->type != NICE_CANDIDATE_TYPE_RELAYED) {
+      ignored_direct_local_ = local->addr;
+      ignored_direct_remote_ = remote->addr;
+      has_ignored_direct_pair_ = true;
+    }
+  }
   const int64_t remaining = original_deadline_ - now;
   LOG_DEBUG(
       "ICE punch session={:016x} event=begin sdp_role={} v2={} standalone={} "
@@ -267,7 +308,8 @@ bool PunchRuntime::Begin(int64_t now) {
     const PunchTcpHelloInfo* tcp_ptr =
         local_tcp_info_.valid() ? &local_tcp_info_ : nullptr;
     hello = PunchHelloV2(snapshots_, local_config_, epoch_, now,
-                         clamped_remaining, selected_local_ip_, tcp_ptr);
+                         clamped_remaining, selected_local_ip_, tcp_ptr,
+                         local_udp_blocked_.load(std::memory_order_acquire));
     if (hello && !(*hello)["candidates"].empty()) {
       const auto& primary = (*hello)["candidates"][0];
       std::lock_guard<std::mutex> lock(diag_mutex_);
@@ -493,7 +535,7 @@ bool PunchRuntime::PrepareV2(const Json& p) {
       offer_ ? "answer_extra_ips" : "offer_extra_ips";
   if (p.contains(peer_extra_key) && p[peer_extra_key].is_array()) {
     for (const auto& item : p[peer_extra_key]) {
-      if (!item.is_string() || peer_ips_.size() >= 4) continue;
+      if (!item.is_string() || peer_ips_.size() >= 16) continue;
       const auto eip = item.get<std::string>();
       if (DetectIpFamily(eip) == peer_family &&
           std::find(peer_ips_.begin(), peer_ips_.end(), eip) ==
@@ -562,14 +604,14 @@ bool PunchRuntime::PrepareV2(const Json& p) {
   }
   if (!known_ip) return reject("peer-ip-missing");
   for (const auto& dip : discovered_remote_ips) {
-    if (peer_ips_.size() >= 8) break;
+    if (peer_ips_.size() >= 16) break;
     if (std::find(peer_ips_.begin(), peer_ips_.end(), dip) == peer_ips_.end()) {
       peer_ips_.push_back(dip);
     }
   }
   if (nice_agent_punch_get_v2_abi() >= 3) {
     for (const auto& pip : peer_ips_) {
-      // Only consume libnice's 8-slot dynamic allowlist for IPs not already
+      // Only consume libnice's 16-slot dynamic allowlist for IPs not already
       // present as non-relayed UDP remote candidates.
       if (udp_remote_candidate_ips.count(pip) != 0) continue;
       NiceAddress allow_addr = Address(pip, 0);
@@ -605,6 +647,24 @@ bool PunchRuntime::PrepareV2(const Json& p) {
 
   in_linear_phase_ = false;
   fullcone_probe_active_ = false;
+  v2_linear_round_ = 0;
+  v2_linear_cross_wave_ = 0;
+  local_ipv6_verified_ =
+      (snapshot_.addr_family == 6) &&
+      (snapshot_.ipv6_verified || !snapshot_.samples.empty());
+  has_ipv4_fallback_pair_ = false;
+  if (IsV2Hello(local_hello_) && IsV2Hello(remote_hello_)) {
+    const Json& offer_h = offer_ ? local_hello_ : remote_hello_;
+    const Json& answer_h = offer_ ? remote_hello_ : local_hello_;
+    const auto ranked = RankPunchPairs(ParseHelloCandidateGroups(offer_h),
+                                       ParseHelloCandidateGroups(answer_h), true);
+    for (const auto& rp : ranked) {
+      if (rp.offer.addr_family == 4) {
+        has_ipv4_fallback_pair_ = true;
+        break;
+      }
+    }
+  }
   ports_.clear();
   uint16_t peer_base_port = nice_address_get_port(&peer_endpoint_);
 
@@ -656,10 +716,31 @@ bool PunchRuntime::PrepareV2(const Json& p) {
         peer_base_port = *fresh;
       }
     }
-    v2_desired_sockets_ = v2_pool_size_;
-    ports_ = GenerateLinearPredictedPorts(peer_base_port, peer_port_step_,
-                                          peer_port_jitter_, v2_desired_sockets_,
-                                          known_remote_ports_);
+    if (strategy_ == PunchStrategy::LinearRandom) {
+      // A1 (Random side in Linear <-> Random): multi-socket burst focused on
+      // the Linear peer's base + k*step +/- jitter prediction window.
+      v2_desired_sockets_ = v2_pool_size_;
+      const size_t pred_cnt = std::max<size_t>(
+          static_cast<size_t>(v2_linear_port_count_), size_t{64});
+      ports_ = GenerateLinearPredictedPorts(peer_base_port, peer_port_step_,
+                                            peer_port_jitter_, pred_cnt,
+                                            known_remote_ports_);
+      if (peer_base_port >= 1024 &&
+          std::find(ports_.begin(), ports_.end(), peer_base_port) ==
+              ports_.end()) {
+        ports_.insert(ports_.begin(), peer_base_port);
+      }
+    } else {
+      // A2 (Linear <-> Linear): allocate wider linear target window so
+      // sliding-window cross-matrix (+/- [0..3] offsets) absorbs drift.
+      v2_desired_sockets_ = v2_pool_size_;
+      const size_t pred_cnt = std::max<size_t>(
+          static_cast<size_t>(v2_linear_port_count_),
+          static_cast<size_t>(v2_desired_sockets_) + 16u);
+      ports_ = GenerateLinearPredictedPorts(peer_base_port, peer_port_step_,
+                                            peer_port_jitter_, pred_cnt,
+                                            known_remote_ports_);
+    }
     if (ports_.empty()) {
       in_linear_phase_ = false;
       local_role_ = "dual-random";
@@ -668,30 +749,43 @@ bool PunchRuntime::PrepareV2(const Json& p) {
     }
     if (ports_.empty()) return reject("port-sampling");
   } else if (local_role_ == "dual-random") {
-    v2_desired_sockets_ = v2_pool_size_;
-    const bool pba_band =
-        InferPortAllocationBand(peer_observed_ports_) ==
-        PortAllocationBand::CgnatPba;
-    const uint32_t sample_cnt =
-        pba_band ? std::min<uint32_t>(512u,
-                                      std::max<uint32_t>(v2_target_port_count_,
-                                                         420u))
-                 : v2_target_port_count_;
-    ports_ = SampleV2Ports(sample_cnt);
-    if (ports_.empty()) return reject("port-sampling");
-    // Under dual-random (Sym <-> Sym), each (socket, dest_port) creates an
-    // independent symmetric NAT mapping. Keep sockets alive across an 18s
-    // window instead of tearing down live pinholes at 6s, and focus the first
-    // 10s of each epoch on the dense Tier-1 CGNAT PBA core at 320 pps.
-    v2_pool_rotate_ms_ = std::max<uint32_t>(v2_pool_rotate_ms_, 18000u);
-    if (pba_band) {
-      v2_pba_core_ports_ =
-          std::min<size_t>(ports_.size(), (ports_.size() * 60 + 50) / 100);
-      v2_probe_pps_ = std::min<uint32_t>(400u, std::max<uint32_t>(v2_probe_pps_, 320u));
-    } else {
+    if (strategy_ == PunchStrategy::LinearRandom) {
+      // A1 (Linear side in Linear <-> Random): keep bounded sequential socket
+      // count so our own linear allocations remain within the Random peer's
+      // prediction window while probing Random peer's observed + adjacent +
+      // birthday band.
+      v2_desired_sockets_ = std::min<uint32_t>(v2_pool_size_, 64u);
+      ports_ = BuildLinearRandomTargetPorts();
+      if (ports_.empty()) return reject("port-sampling");
+      v2_pool_rotate_ms_ = std::max<uint32_t>(v2_pool_rotate_ms_, 15000u);
       v2_pba_core_ports_ = 0;
+    } else {
+      v2_desired_sockets_ = v2_pool_size_;
+      const bool pba_band =
+          InferPortAllocationBand(peer_observed_ports_) ==
+          PortAllocationBand::CgnatPba;
+      const uint32_t sample_cnt =
+          pba_band ? std::min<uint32_t>(512u,
+                                        std::max<uint32_t>(v2_target_port_count_,
+                                                           420u))
+                   : v2_target_port_count_;
+      ports_ = SampleV2Ports(sample_cnt);
+      if (ports_.empty()) return reject("port-sampling");
+      v2_pool_rotate_ms_ = std::max<uint32_t>(v2_pool_rotate_ms_, 18000u);
+      if (pba_band) {
+        v2_pba_core_ports_ =
+            std::min<size_t>(ports_.size(), (ports_.size() * 60 + 50) / 100);
+        v2_probe_pps_ = std::min<uint32_t>(400u, std::max<uint32_t>(v2_probe_pps_, 320u));
+      } else {
+        v2_pba_core_ports_ = 0;
+      }
     }
   }
+  current_aimd_pps_ = v2_probe_pps_;
+  consecutive_send_errors_ = 0;
+  aimd_probes_mark_ = 0;
+  aimd_rx_mark_ = 0;
+  last_aimd_check_ms_ = now;
 
   prepare_socket_count_ = v2_desired_sockets_;
   {
@@ -740,9 +834,10 @@ PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
     if (now >= remote_snapshot_deadline_ || !observation_valid) {
       return Result::Failed;
     }
-    if (nice_agent_get_component_state(agent_, stream_, 1) ==
-        NICE_COMPONENT_STATE_CONNECTED)
-      return Result::Pending;
+  }
+  if (!standalone_ && nice_agent_get_component_state(agent_, stream_, 1) ==
+                          NICE_COMPONENT_STATE_CONNECTED) {
+    return Result::Pending;
   }
   uint32_t opened = 0;
   const bool open_extra = pool_;
@@ -779,10 +874,39 @@ PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
 
 void PunchRuntime::StartFirewallProbeIfEnabled() {
   if (!local_config_.firewall_probe_enabled || firewall_probe_) return;
+  const std::string local_ip = Ip(base_);
+  const uint8_t active_family = DetectIpFamily(local_ip);
+  // C2: Never cancel IPv6-only or DirectIpv6 P2P based on external TCP probes.
+  if (active_family == 6 || strategy_ == PunchStrategy::DirectIpv6) return;
+
   auto cfg = FirewallProbeConfig::FromEnvironment();
   if (!cfg.enabled) return;
+
+  if (cfg.targets.empty()) {
+    std::set<std::string> seen;
+    auto push_target = [&](const std::string& host, uint16_t port) {
+      if (host.empty() || port == 0 || cfg.targets.size() >= 3) return;
+      const uint8_t tfam = DetectIpFamily(host);
+      if (tfam != 0 && active_family != 0 && tfam != active_family) return;
+      const std::string key = host + ":" + std::to_string(port);
+      if (seen.insert(key).second) {
+        cfg.targets.push_back(FirewallProbeTarget{host, port});
+      }
+    };
+    for (const auto& t : firewall_probe_targets_) {
+      push_target(t.host, t.port);
+    }
+    if (cfg.targets.empty()) {
+      for (const auto& snap : snapshots_) {
+        for (const auto& sample : snap.samples) {
+          push_target(sample.server_ip, sample.server_port);
+        }
+      }
+    }
+  }
+  if (cfg.targets.empty()) return;
+
   firewall_probe_ = std::make_unique<PunchFirewallProbe>(cfg);
-  const std::string local_ip = Ip(base_);
   firewall_probe_->Start(
       local_ip,
       [this](const FirewallProbeResult& res) {
@@ -1020,6 +1144,12 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
 
   for (size_t step = 1; step < ranked.size(); ++step) {
     const size_t cand_idx = (v2_pair_index_ + step) % ranked.size();
+    // D1: If unverified IPv6 already proved blackholed and an IPv4 fallback
+    // pair exists, skip dead DirectIpv6 pairs on subsequent rotations.
+    if (ipv6_blackholed_ && has_ipv4_fallback_pair_ &&
+        ranked[cand_idx].strategy == PunchStrategy::DirectIpv6) {
+      continue;
+    }
     const auto next_plan =
         MakePunchPlanV2(offer_h, answer_h, cand_idx, v2_epoch_index_);
     if (!next_plan) continue;
@@ -1075,6 +1205,39 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
              local_role_ == "dual-random");
     in_linear_phase_ = false;
     fullcone_probe_active_ = false;
+    v2_linear_round_ = 0;
+    v2_linear_cross_wave_ = 0;
+    local_ipv6_verified_ =
+        (snapshot_.addr_family == 6) &&
+        (snapshot_.ipv6_verified || !snapshot_.samples.empty());
+
+    // Reload strategy-specific parameters from next_plan (critical when
+    // rotating from short-lead DirectIpv6 to an IPv4 ConeLinear/LinearLinear
+    // pair, and preserves in_linear_phase_ across candidate pair rotation).
+    v2_pool_size_ = p["pool_size"].get<uint32_t>();
+    v2_target_port_count_ = p["target_port_count"].get<uint32_t>();
+    v2_linear_port_count_ = p["linear_port_count"].get<uint32_t>();
+    v2_probe_pps_ = p["probe_pps"].get<uint32_t>();
+    v2_epoch_ms_ = p["epoch_ms"].get<uint32_t>();
+    v2_pool_rotate_ms_ = p["pool_rotate_ms"].get<uint32_t>();
+    v2_port_reroll_ms_ = p["port_reroll_ms"].get<uint32_t>();
+    v2_linear_fallback_ms_ = p["linear_fallback_ms"].get<uint32_t>();
+    v2_stagger_ms_ = p["stagger_ms"].get<uint32_t>();
+    v2_verify_timeout_ms_ = p["verify_timeout_ms"].get<uint32_t>();
+    peer_port_step_ =
+        p[offer_ ? "answer_port_step" : "offer_port_step"].get<int>();
+    peer_port_jitter_ =
+        p[offer_ ? "answer_port_jitter" : "offer_port_jitter"].get<int>();
+    const char* peer_filter_key = offer_ ? "answer_filter" : "offer_filter";
+    const char* local_filter_key = offer_ ? "offer_filter" : "answer_filter";
+    peer_nat_filter_ =
+        p.contains(peer_filter_key) && p[peer_filter_key].is_string()
+            ? ParseNatFilterType(p[peer_filter_key].get<std::string>())
+            : NatFilterType::Unknown;
+    local_nat_filter_ =
+        p.contains(local_filter_key) && p[local_filter_key].is_string()
+            ? ParseNatFilterType(p[local_filter_key].get<std::string>())
+            : NatFilterType::Unknown;
 
     const auto& remote_ep = p[offer_ ? "answer_endpoint" : "offer_endpoint"];
     peer_endpoint_ = Address(remote_ep["ip"].get<std::string>(),
@@ -1089,7 +1252,7 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
         offer_ ? "answer_extra_ips" : "offer_extra_ips";
     if (p.contains(peer_extra_key) && p[peer_extra_key].is_array()) {
       for (const auto& item : p[peer_extra_key]) {
-        if (!item.is_string() || peer_ips_.size() >= 8) continue;
+        if (!item.is_string() || peer_ips_.size() >= 16) continue;
         const auto eip = item.get<std::string>();
         if (DetectIpFamily(eip) == peer_family &&
             std::find(peer_ips_.begin(), peer_ips_.end(), eip) ==
@@ -1110,7 +1273,7 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
       if ((c->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE ||
            c->type == NICE_CANDIDATE_TYPE_PEER_REFLEXIVE) &&
           IsPublicAddressForPunch(cip) && DetectIpFamily(cip) == peer_family &&
-          peer_ips_.size() < 8 &&
+          peer_ips_.size() < 16 &&
           std::find(peer_ips_.begin(), peer_ips_.end(), cip) ==
               peer_ips_.end()) {
         peer_ips_.push_back(cip);
@@ -1127,18 +1290,75 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
     }
 
     ports_.clear();
+    uint16_t peer_base_port = nice_address_get_port(&peer_endpoint_);
     if (local_role_ == "direct") {
-      ports_.push_back(nice_address_get_port(&peer_endpoint_));
+      ports_.push_back(peer_base_port);
       v2_desired_sockets_ = 1;
     } else if (local_role_ == "anchor") {
       v2_desired_sockets_ = 1;
-      ports_ = SampleV2AnchorPorts();
+      if (strategy_ == PunchStrategy::ConeLinear && v2_linear_port_count_ > 0) {
+        in_linear_phase_ = true;
+        if (refresh_base_port_hook_) {
+          if (const auto fresh = refresh_base_port_hook_(); fresh && *fresh) {
+            peer_base_port = *fresh;
+          }
+        }
+        ports_ = GenerateLinearPredictedPorts(peer_base_port, peer_port_step_,
+                                              peer_port_jitter_,
+                                              v2_linear_port_count_,
+                                              known_remote_ports_);
+        if (ports_.empty()) {
+          in_linear_phase_ = false;
+          ports_ = SampleV2AnchorPorts();
+        }
+      } else {
+        ports_ = SampleV2AnchorPorts();
+      }
     } else if (local_role_ == "pool") {
-      v2_pool_target_sockets_ = p["pool_size"].get<uint32_t>();
+      if (strategy_ == PunchStrategy::ConeLinear && v2_linear_port_count_ > 0) {
+        in_linear_phase_ = true;
+        v2_pool_target_sockets_ = std::min<uint32_t>(30u, v2_pool_size_);
+      } else {
+        v2_pool_target_sockets_ = v2_pool_size_;
+      }
       v2_desired_sockets_ = v2_pool_target_sockets_;
+    } else if (local_role_ == "dual-linear") {
+      in_linear_phase_ = true;
+      if (refresh_base_port_hook_) {
+        if (const auto fresh = refresh_base_port_hook_(); fresh && *fresh) {
+          peer_base_port = *fresh;
+        }
+      }
+      v2_desired_sockets_ = v2_pool_size_;
+      const size_t pred_cnt =
+          (strategy_ == PunchStrategy::LinearRandom)
+              ? std::max<size_t>(static_cast<size_t>(v2_linear_port_count_),
+                                 size_t{64})
+              : std::max<size_t>(
+                    static_cast<size_t>(v2_linear_port_count_),
+                    static_cast<size_t>(v2_desired_sockets_) + 16u);
+      ports_ = GenerateLinearPredictedPorts(peer_base_port, peer_port_step_,
+                                            peer_port_jitter_, pred_cnt,
+                                            known_remote_ports_);
+      if (strategy_ == PunchStrategy::LinearRandom && peer_base_port >= 1024 &&
+          std::find(ports_.begin(), ports_.end(), peer_base_port) ==
+              ports_.end()) {
+        ports_.insert(ports_.begin(), peer_base_port);
+      }
+      if (ports_.empty()) {
+        in_linear_phase_ = false;
+        local_role_ = "dual-random";
+        v2_desired_sockets_ = v2_target_port_count_;
+        ports_ = SampleV2Ports(v2_target_port_count_);
+      }
     } else {
-      v2_desired_sockets_ = p["pool_size"].get<uint32_t>();
-      ports_ = SampleV2Ports(p["target_port_count"].get<uint32_t>());
+      if (strategy_ == PunchStrategy::LinearRandom) {
+        v2_desired_sockets_ = std::min<uint32_t>(v2_pool_size_, 64u);
+        ports_ = BuildLinearRandomTargetPorts();
+      } else {
+        v2_desired_sockets_ = v2_pool_size_;
+        ports_ = SampleV2Ports(v2_target_port_count_);
+      }
     }
 
     if (!pool_) {
@@ -1149,19 +1369,24 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
       if (base_ep.id) endpoints_.push_back(base_ep);
     }
     v2_cursor_ = 0;
+    phase_started_ms_ = now;
     last_pool_rotate_ms_ = now;
     last_port_reroll_ms_ = now;
+    current_aimd_pps_ = v2_probe_pps_;
+    if (budget_) budget_->SetRate(current_aimd_pps_);
     {
       std::lock_guard<std::mutex> lock(diag_mutex_);
       diag_.strategy = PunchStrategyName(strategy_);
+      diag_.stage = in_linear_phase_ ? "linear" : "probing";
       diag_.multi_egress_ip_count = static_cast<uint32_t>(peer_ips_.size());
     }
     LOG_INFO(
         "ICE punch v2 session={:016x} event=pair-rotate pair_idx={}/{} "
-        "strategy={} role={} base={}:{} peer={}:{} peer_ips={}",
+        "strategy={} role={} base={}:{} peer={}:{} peer_ips={} linear={}",
         log_id_, cand_idx, ranked.size(), PunchStrategyName(strategy_),
         local_role_, next_local_ip, next_local_port, peer_ip_,
-        nice_address_get_port(&peer_endpoint_), peer_ips_.size());
+        nice_address_get_port(&peer_endpoint_), peer_ips_.size(),
+        in_linear_phase_);
     return true;
   }
   return false;
@@ -1300,6 +1525,7 @@ void PunchRuntime::Stop(const std::string& reason, bool notify,
   acks_.clear();
   ack_cache_.clear();
   outstanding_.clear();
+  outstanding_order_.clear();
   schedule_.reset();
   keys_.Clear();
   if (invoke_stopped_cb && on_stopped_) {
@@ -1314,13 +1540,21 @@ bool PunchRuntime::DirectSelected() {
       !local || !remote || local->type == NICE_CANDIDATE_TYPE_RELAYED ||
       remote->type == NICE_CANDIDATE_TYPE_RELAYED)
     return false;
+  if (has_ignored_direct_pair_ &&
+      nice_address_equal(&local->addr, &ignored_direct_local_) &&
+      nice_address_equal(&remote->addr, &ignored_direct_remote_)) {
+    return false;
+  }
   Stop("direct_selected", false);
   return true;
 }
 
 bool PunchRuntime::Tick(int64_t now) {
   if (stopped_) return false;
-  if (firewall_blocked_atomic_.load(std::memory_order_acquire)) {
+  // C2: Never cancel IPv6 P2P or an already-hearing session via firewall probe.
+  if (firewall_blocked_atomic_.load(std::memory_order_acquire) &&
+      probes_rx_ == 0 && acks_matched_ == 0 && promoted_ == 0 &&
+      strategy_ != PunchStrategy::DirectIpv6) {
     Stop("firewall", /*notify=*/true, /*prune_checks=*/true);
     return false;
   }
@@ -1400,16 +1634,60 @@ bool PunchRuntime::Tick(int64_t now) {
           now >= last_port_reroll_ms_ + v2_port_reroll_ms_) {
         RerollRandomPorts(now);
       }
-      // 6. 20s epoch rotation (including Cone<->Cone 5-epoch role swap)
-      if (now >= epoch_started_ms_ + v2_epoch_ms_) {
+      // 6. Epoch rotation with Happy-Eyeballs DirectIpv6 short lead cap (D1):
+      // Unverified IPv6 (no IPv6 STUN confirmation) is capped to <= 1500ms so a
+      // broken IPv6 blackhole falls through to IPv4 P2P in <= 3s.
+      uint32_t effective_epoch_ms = v2_epoch_ms_;
+      if (strategy_ == PunchStrategy::DirectIpv6) {
+        if (!local_ipv6_verified_) {
+          effective_epoch_ms = std::min<uint32_t>(effective_epoch_ms, 1500u);
+        } else if (has_ipv4_fallback_pair_) {
+          effective_epoch_ms = std::min<uint32_t>(effective_epoch_ms, 3000u);
+        }
+      }
+      if (now >= epoch_started_ms_ + effective_epoch_ms) {
+        if (strategy_ == PunchStrategy::DirectIpv6 && probes_rx_ == 0 &&
+            acks_matched_ == 0 && promoted_ == 0) {
+          ipv6_blackholed_ = true;
+        }
         AdvanceV2Epoch(now, /*swap_cone_roles=*/true);
+      }
+      // Periodic B6 AIMD zero-ACK rate step-down on high-rate bursts & recovery
+      if (last_aimd_check_ms_ == 0) {
+        last_aimd_check_ms_ = now;
+        aimd_probes_mark_ = probes_tx_;
+        aimd_rx_mark_ = probes_rx_ + acks_matched_;
+      } else if (now - last_aimd_check_ms_ >= 3500) {
+        const uint32_t sent_delta = probes_tx_ - aimd_probes_mark_;
+        const uint32_t rx_delta = (probes_rx_ + acks_matched_) - aimd_rx_mark_;
+        if (rx_delta > 0 && current_aimd_pps_ < v2_probe_pps_) {
+          current_aimd_pps_ = std::min<uint32_t>(
+              v2_probe_pps_, current_aimd_pps_ + 40u);
+          if (budget_) budget_->SetRate(current_aimd_pps_);
+        } else if (rx_delta == 0 && sent_delta >= 700u &&
+                   current_aimd_pps_ > 120u) {
+          current_aimd_pps_ = std::max<uint32_t>(
+              120u, (current_aimd_pps_ * 2u) / 3u);
+          if (budget_) budget_->SetRate(current_aimd_pps_);
+        } else if (consecutive_send_errors_ == 0 &&
+                   current_aimd_pps_ < std::min<uint32_t>(v2_probe_pps_, 200u)) {
+          current_aimd_pps_ = std::min<uint32_t>(
+              std::min<uint32_t>(v2_probe_pps_, 200u),
+              current_aimd_pps_ + 20u);
+          if (budget_) budget_->SetRate(current_aimd_pps_);
+        }
+        last_aimd_check_ms_ = now;
+        aimd_probes_mark_ = probes_tx_;
+        aimd_rx_mark_ = probes_rx_ + acks_matched_;
       }
       if (budget_->exhausted()) {
         budget_->NextAttempt();
       }
     }
 
-    const uint32_t max_burst = std::max<uint32_t>(8u, agreed_.burst_packets);
+    const uint32_t max_burst = std::min<uint32_t>(
+        std::max<uint32_t>(8u, agreed_.burst_packets),
+        std::max<uint32_t>(2u, current_aimd_pps_ / 40u));
     const size_t ip_count = std::max<size_t>(1u, peer_ips_.size());
     const auto peer_ip_at = [&](size_t idx) -> const std::string& {
       return peer_ips_.empty() ? peer_ip_ : peer_ips_[idx % peer_ips_.size()];
@@ -1473,13 +1751,47 @@ bool PunchRuntime::Tick(int64_t now) {
           to = Address(peer_ip_at(ip_idx), nice_address_get_port(&anchor_));
           ++v2_cursor_;
         }
+      } else if (strategy_ == PunchStrategy::LinearLinear &&
+                 local_role_ == "dual-linear") {
+        // A2: Sliding-window cross-matrix for Linear <-> Linear:
+        // Multiple sockets cross-probe +/- [0..3] offsets to absorb background
+        // NAT port drift; on round 2+, rotate to FRESH sockets instead of
+        // reusing already-mapped symmetric sockets.
+        if (ports_.empty()) break;
+        static constexpr int kCrossOffsets[] = {0, 1, -1, 2, -2, 3, -3};
+        constexpr size_t kCrossWaves =
+            sizeof(kCrossOffsets) / sizeof(kCrossOffsets[0]);
+        const size_t ep_idx = v2_cursor_ % endpoints_.size();
+        const size_t ip_idx = (v2_cursor_ / endpoints_.size()) % ip_count;
+        const int off = kCrossOffsets[v2_linear_cross_wave_ % kCrossWaves];
+        const int64_t n_ports = static_cast<int64_t>(ports_.size());
+        int64_t raw_idx = static_cast<int64_t>(ep_idx) + off;
+        raw_idx = ((raw_idx % n_ports) + n_ports) % n_ports;
+        chosen_ep = &endpoints_[ep_idx];
+        to = Address(peer_ip_at(ip_idx),
+                     ports_[static_cast<size_t>(raw_idx)]);
+        ++v2_cursor_;
+        if (v2_cursor_ % (endpoints_.size() * ip_count) == 0) {
+          ++v2_linear_cross_wave_;
+          if (v2_linear_cross_wave_ >= kCrossWaves) {
+            v2_linear_cross_wave_ = 0;
+            ++v2_linear_round_;
+            if (promoted_ == 0) {
+              // Round 2+: allocate fresh symmetric sockets & advance linear window.
+              RotateEphemeralPool(now);
+              RefreshLinearLinearWindow(now, /*advance_cursor=*/true);
+              break;
+            }
+          }
+        }
       } else {
-        // dual-linear or dual-random: pair each socket with a target port and
-        // cycle across all peer multi-egress public IPs.
+        // LinearRandom (asymmetric dual-linear / dual-random) or RandomRandom:
+        // pair each socket with a target port and cycle across all peer ECMP IPs.
         if (ports_.empty()) break;
         const size_t active_ports =
-            (local_role_ == "dual-random" && v2_pba_core_ports_ > 0 &&
-             v2_pba_core_ports_ < ports_.size() &&
+            (local_role_ == "dual-random" &&
+             strategy_ == PunchStrategy::RandomRandom &&
+             v2_pba_core_ports_ > 0 && v2_pba_core_ports_ < ports_.size() &&
              now < epoch_started_ms_ + 10000)
                 ? v2_pba_core_ports_
                 : ports_.size();
@@ -1511,7 +1823,6 @@ bool PunchRuntime::Tick(int64_t now) {
         const size_t sent_so_far = (prewarm_total_ >= prewarm_remaining_)
                                        ? (prewarm_total_ - prewarm_remaining_)
                                        : 0;
-        static constexpr int kNormalStep[4] = {0, 0, 1, 2};
         static constexpr int kDoubleNatStep[4] = {0, 1, 2, 3};
         const size_t tier = std::min<size_t>(
             3, (prewarm_total_ > 0) ? (sent_so_far * 4 / prewarm_total_) : 0);
@@ -1523,12 +1834,15 @@ bool PunchRuntime::Tick(int64_t now) {
               std::clamp<int>(static_cast<int>(detected_nat_hops_) + 1, 2, 10);
           send_ttl = std::min<int>(16, calibrated_base + kDoubleNatStep[tier]);
         } else {
+          // A6: When ICMP Time-Exceeded is dropped (nat_hops == 0), sweep
+          // stepped low-TTL tiers (TTL = 3, 5, 7 by default) so single, double,
+          // and triple NAT layers all get pre-warmed cleanly.
+          static constexpr int kSilentIcmpOffsets[3] = {0, 2, 4};
           const int base_ttl = std::max<int>(
               1, static_cast<int>(local_config_.low_ttl_hops) +
                      (double_nat_detected_ ? 1 : 0));
-          send_ttl = std::min<int>(
-              16, base_ttl + (double_nat_detected_ ? kDoubleNatStep[tier]
-                                                   : kNormalStep[tier]));
+          send_ttl =
+              std::min<int>(16, base_ttl + kSilentIcmpOffsets[sent_so_far % 3]);
         }
       }
       if (!EmitWithTtl(chosen_ep->id, to, bytes, now, false, send_ttl)) break;
@@ -1539,8 +1853,7 @@ bool PunchRuntime::Tick(int64_t now) {
           v2_dual_round_offset_ = 0;
         }
       }
-      if (outstanding_.size() > 8192) outstanding_.clear();
-      outstanding_.emplace(Nonce(probe), Outstanding{chosen_ep->id, to});
+      RecordOutstanding(Nonce(probe), chosen_ep->id, to, now);
     }
     return !stopped_;
   }
@@ -1586,7 +1899,7 @@ bool PunchRuntime::Tick(int64_t now) {
         offer_ ? keys_.offer_probe : keys_.answer_probe);
     if (!Emit(endpoint.id, to, bytes, now, false)) break;
     ++sequence_;
-    outstanding_.emplace(Nonce(probe), Outstanding{endpoint.id, to});
+    RecordOutstanding(Nonce(probe), endpoint.id, to, now);
     schedule_->Commit(now);
   }
   return !stopped_;
@@ -1601,15 +1914,154 @@ bool PunchRuntime::SupportsLowTtl() const {
 }
 
 std::vector<uint16_t> PunchRuntime::SampleV2Ports(size_t count) {
-  PortAllocationBand band = PortAllocationBand::Unknown;
-  auto sampled = SamplePunchPortsStratified(count, peer_observed_ports_,
-                                            known_remote_ports_,
-                                            SecurePunchRandom, &band);
-  if (band != PortAllocationBand::Unknown) {
-    std::lock_guard<std::mutex> lock(diag_mutex_);
-    diag_.port_band_hint = PortAllocationBandName(band);
+  std::vector<uint16_t> out;
+  std::set<uint16_t> exclude = known_remote_ports_;
+  // A3: Seed 2-sample candidate step into initial probes even when NAT fell
+  // back to RandomSymmetric so 2-sample linear NATs hit on the first burst.
+  const uint16_t peer_base = nice_address_get_port(&peer_endpoint_);
+  if (peer_port_step_ != 0 && peer_base >= 1024 && count > 0) {
+    auto seeded = GenerateLinearPredictedPorts(
+        peer_base, peer_port_step_, peer_port_jitter_,
+        std::min<size_t>(count, size_t{16}), exclude);
+    for (uint16_t p : seeded) {
+      if (exclude.insert(p).second) out.push_back(p);
+    }
   }
-  return sampled;
+  const size_t need = (count > out.size()) ? (count - out.size()) : 0;
+  if (need > 0) {
+    PortAllocationBand band = PortAllocationBand::Unknown;
+    auto sampled = SamplePunchPortsStratified(need, peer_observed_ports_,
+                                              exclude, SecurePunchRandom,
+                                              &band);
+    if (band != PortAllocationBand::Unknown) {
+      std::lock_guard<std::mutex> lock(diag_mutex_);
+      diag_.port_band_hint = PortAllocationBandName(band);
+    }
+    out.insert(out.end(), sampled.begin(), sampled.end());
+  }
+  return out;
+}
+
+std::vector<uint16_t> PunchRuntime::BuildLinearRandomTargetPorts() {
+  std::vector<uint16_t> out;
+  std::set<uint16_t> seen = known_remote_ports_;
+  const uint16_t peer_base = nice_address_get_port(&peer_endpoint_);
+  auto push_unique = [&](uint16_t p) {
+    if (p >= 1024 && seen.insert(p).second) out.push_back(p);
+  };
+  // 1. Observed ports of Random peer first.
+  if (peer_base >= 1024) {
+    seen.erase(peer_base);
+    push_unique(peer_base);
+  }
+  for (uint16_t op : peer_observed_ports_) {
+    push_unique(op);
+  }
+  // 2. Adjacent golden neighborhood around observed ports.
+  std::vector<uint16_t> bases;
+  if (peer_base >= 1024) bases.push_back(peer_base);
+  for (uint16_t op : peer_observed_ports_) {
+    if (op >= 1024) bases.push_back(op);
+  }
+  auto neigh = BuildGoldenNeighborhoodPorts(bases, seen, 64);
+  for (uint16_t p : neigh) push_unique(p);
+  // 3. Stratified birthday / PBA band tail.
+  const size_t target_total = std::max<size_t>(
+      static_cast<size_t>(v2_target_port_count_), size_t{180});
+  if (out.size() < target_total) {
+    PortAllocationBand band = PortAllocationBand::Unknown;
+    auto tail = SamplePunchPortsStratified(target_total - out.size(),
+                                           peer_observed_ports_, seen,
+                                           SecurePunchRandom, &band);
+    if (band != PortAllocationBand::Unknown) {
+      std::lock_guard<std::mutex> lock(diag_mutex_);
+      diag_.port_band_hint = PortAllocationBandName(band);
+    }
+    out.insert(out.end(), tail.begin(), tail.end());
+  }
+  return out;
+}
+
+void PunchRuntime::RefreshLinearLinearWindow(int64_t /*now_ms*/,
+                                             bool advance_cursor) {
+  uint16_t base_port = nice_address_get_port(&peer_endpoint_);
+  bool refreshed = false;
+  if (refresh_base_port_hook_) {
+    if (const auto fresh = refresh_base_port_hook_(); fresh && *fresh) {
+      base_port = *fresh;
+      refreshed = true;
+    }
+  }
+  if (!refreshed && advance_cursor && v2_linear_round_ > 0) {
+    const int eff_step =
+        (peer_port_step_ != 0 && std::abs(peer_port_step_) <= 1024)
+            ? peer_port_step_
+            : 1;
+    const int64_t advance =
+        static_cast<int64_t>(v2_desired_sockets_) *
+        static_cast<int64_t>(v2_linear_round_) * eff_step;
+    base_port =
+        WrapPredictedPort(static_cast<int64_t>(base_port) + advance, 1024, 65535);
+  }
+  const size_t pred_cnt = std::max<size_t>(
+      static_cast<size_t>(v2_linear_port_count_),
+      static_cast<size_t>(v2_desired_sockets_) + 16u);
+  auto refreshed_ports = GenerateLinearPredictedPorts(
+      base_port, peer_port_step_, peer_port_jitter_, pred_cnt,
+      known_remote_ports_);
+  if (!refreshed_ports.empty()) {
+    ports_ = std::move(refreshed_ports);
+  }
+}
+
+void PunchRuntime::EvictExpiredOutstanding(int64_t now_ms) {
+  const int64_t ttl_ms = std::max<int64_t>(
+      2500, static_cast<int64_t>(control_rtt_ms()) * 4);
+  while (!outstanding_order_.empty() &&
+         now_ms - outstanding_order_.front().second > ttl_ms) {
+    const auto it = outstanding_.find(outstanding_order_.front().first);
+    if (it != outstanding_.end() &&
+        it->second.sent_ms == outstanding_order_.front().second) {
+      outstanding_.erase(it);
+    }
+    outstanding_order_.pop_front();
+  }
+}
+
+void PunchRuntime::RecordOutstanding(const std::string& nonce, uint64_t handle,
+                                     const NiceAddress& destination,
+                                     int64_t now_ms) {
+  constexpr size_t kMaxOutstanding = 8192;
+  EvictExpiredOutstanding(now_ms);
+  if (outstanding_.size() >= kMaxOutstanding) {
+    // Bounded FIFO eviction of oldest 25% — NEVER nuke fresh in-flight nonces!
+    size_t evict_target = kMaxOutstanding / 4;
+    while (evict_target > 0 && !outstanding_order_.empty()) {
+      const auto it = outstanding_.find(outstanding_order_.front().first);
+      if (it != outstanding_.end() &&
+          it->second.sent_ms == outstanding_order_.front().second) {
+        outstanding_.erase(it);
+        --evict_target;
+      }
+      outstanding_order_.pop_front();
+    }
+  }
+  outstanding_[nonce] = Outstanding{handle, destination, now_ms};
+  outstanding_order_.emplace_back(nonce, now_ms);
+}
+
+void PunchRuntime::UpdateAimdPacing(int64_t /*now_ms*/, bool send_ok) {
+  if (!v2_plan_ || !budget_) return;
+  if (!send_ok) {
+    ++consecutive_send_errors_;
+    if (consecutive_send_errors_ >= 3) {
+      current_aimd_pps_ = std::max<uint32_t>(40u, current_aimd_pps_ / 2u);
+      consecutive_send_errors_ = 0;
+      budget_->SetRate(current_aimd_pps_);
+    }
+  } else {
+    consecutive_send_errors_ = 0;
+  }
 }
 
 std::vector<uint16_t> PunchRuntime::SampleV2AnchorPorts() {
@@ -1622,7 +2074,20 @@ std::vector<uint16_t> PunchRuntime::SampleV2AnchorPorts() {
   for (uint16_t op : peer_observed_ports_) {
     if (op >= 1024) base_ports.push_back(op);
   }
-  auto out = BuildGoldenNeighborhoodPorts(base_ports, known_remote_ports_, 80);
+  std::vector<uint16_t> out;
+  std::set<uint16_t> seeded_set = known_remote_ports_;
+  // A3: Seed 2-sample candidate step into initial probes first when available.
+  if (peer_port_step_ != 0 && peer_base >= 1024) {
+    auto step_seed = GenerateLinearPredictedPorts(
+        peer_base, peer_port_step_, peer_port_jitter_, 16, seeded_set);
+    for (uint16_t p : step_seed) {
+      if (seeded_set.insert(p).second) out.push_back(p);
+    }
+  }
+  auto neigh = BuildGoldenNeighborhoodPorts(base_ports, seeded_set, 80);
+  for (uint16_t p : neigh) {
+    if (seeded_set.insert(p).second) out.push_back(p);
+  }
   // Always probe peer's advertised base port first (1 packet, ~5ms): gives
   // instant sub-second P2P when a single-STUN or 0-STUN port-preserving NAT
   // conservatively fell back to RandomSymmetric, with zero cost to true
@@ -1693,10 +2158,13 @@ bool PunchRuntime::EmitWithTtl(uint64_t handle, const NiceAddress& to,
 #endif
   if (sent != static_cast<int>(bytes.size())) {
     ++send_errors_;
+    UpdateAimdPacing(now, false);
   } else if (ack) {
     ++acks_tx_;
+    UpdateAimdPacing(now, true);
   } else {
     ++probes_tx_;
+    UpdateAimdPacing(now, true);
     if (used_low_ttl) {
       ++low_ttl_prewarm_packets_;
       std::lock_guard<std::mutex> lock(diag_mutex_);
@@ -1847,8 +2315,20 @@ void PunchRuntime::Direct(uint64_t epoch, uint64_t handle,
   if (p->kind == Kind::Ack) {
     auto found = outstanding_.find(Nonce(probe));
     if (found != outstanding_.end()) {
+      const bool exact_dest =
+          nice_address_equal(&found->second.destination, &packet->addr);
+      // C8: Accept HMAC-authenticated Ack (matching secret 96-bit nonce +
+      // generation + round + handle) returning from ANY IP in the peer's known
+      // ECMP egress IP set (per-packet ECMP NATs rewrite egress IP per packet).
+      const bool ecmp_peer_ip =
+          v2_plan_ && !exact_dest &&
+          (std::find(peer_ips_.begin(), peer_ips_.end(), src_ip) !=
+           peer_ips_.end()) &&
+          (nice_address_get_port(&found->second.destination) ==
+               nice_address_get_port(&packet->addr) ||
+           allow_new_remote_);
       if (found->second.handle != handle || probe.socket != handle ||
-          !nice_address_equal(&found->second.destination, &packet->addr))
+          (!exact_dest && !ecmp_peer_ip))
         return;
       outstanding_.erase(found);
       ++acks_matched_;
@@ -1942,9 +2422,7 @@ void PunchRuntime::Direct(uint64_t epoch, uint64_t handle,
             Encode({Kind::Probe, generation_, round_, sequence_++,
                     ProbePayload(reply_probe)},
                    offer_ ? keys_.offer_probe : keys_.answer_probe);
-        if (outstanding_.size() > 4096) outstanding_.clear();
-        outstanding_.emplace(Nonce(reply_probe),
-                             Outstanding{handle, packet->addr});
+        RecordOutstanding(Nonce(reply_probe), handle, packet->addr, now);
         acks_.push_back(Ack{handle, packet->addr, std::move(reply_bytes)});
       }
       std::lock_guard<std::mutex> lock(diag_mutex_);

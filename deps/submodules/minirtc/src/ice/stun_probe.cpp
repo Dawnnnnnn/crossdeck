@@ -10,9 +10,14 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <random>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -63,8 +68,11 @@ constexpr uint32_t kStunMagicCookie = 0x2112A442u;
 constexpr uint16_t kStunAttrMappedAddress = 0x0001u;
 constexpr uint16_t kStunAttrChangeRequest = 0x0003u;
 constexpr uint16_t kStunAttrXorMappedAddress = 0x0020u;
+constexpr uint16_t kStunAttrOtherAddress = 0x802cu;
 constexpr size_t kStunHeaderSize = 20;
 constexpr size_t kMaxStunMessageSize = 4096;
+constexpr uint32_t kMaxDnsResolveTimeoutMs = 1500u;
+constexpr int kMaxActiveDnsWorkers = 16;
 
 #ifdef _WIN32
 using SocketHandle = SOCKET;
@@ -241,13 +249,61 @@ std::array<uint8_t, 12> GenerateTxId() {
   return tx_id;
 }
 
-std::array<uint8_t, 20> GenerateHairpinPayload() {
+uint64_t Rotl64(uint64_t x, int b) {
+  return (x << b) | (x >> (64 - b));
+}
+
+void SipRound(uint64_t& v0, uint64_t& v1, uint64_t& v2, uint64_t& v3) {
+  v0 += v1;
+  v1 = Rotl64(v1, 13);
+  v1 ^= v0;
+  v0 = Rotl64(v0, 32);
+  v2 += v3;
+  v3 = Rotl64(v3, 16);
+  v3 ^= v2;
+  v0 += v3;
+  v3 = Rotl64(v3, 21);
+  v3 ^= v0;
+  v2 += v1;
+  v1 = Rotl64(v1, 17);
+  v1 ^= v2;
+  v2 = Rotl64(v2, 32);
+}
+
+// Compact SipHash-2-4 (64-bit keyed MAC) for signed cross-socket hairpin tokens.
+uint64_t SipHash24(uint64_t k0, uint64_t k1, const uint8_t* data, size_t len) {
+  uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
+  uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
+  uint64_t v2 = 0x6c7967656e657261ULL ^ k0;
+  uint64_t v3 = 0x7465646279746573ULL ^ k1;
+  const size_t blocks = len / 8;
+  for (size_t i = 0; i < blocks; ++i) {
+    uint64_t m = 0;
+    for (size_t j = 0; j < 8; ++j) {
+      m |= static_cast<uint64_t>(data[i * 8 + j]) << (j * 8);
+    }
+    v3 ^= m;
+    SipRound(v0, v1, v2, v3);
+    SipRound(v0, v1, v2, v3);
+    v0 ^= m;
+  }
+  uint64_t b = static_cast<uint64_t>(len & 0xffu) << 56;
+  const size_t tail = len & 7u;
+  const uint8_t* t = data + blocks * 8;
+  for (size_t j = 0; j < tail; ++j) {
+    b |= static_cast<uint64_t>(t[j]) << (j * 8);
+  }
+  v3 ^= b;
+  SipRound(v0, v1, v2, v3);
+  SipRound(v0, v1, v2, v3);
+  v0 ^= b;
+  v2 ^= 0xffULL;
+  for (int r = 0; r < 4; ++r) SipRound(v0, v1, v2, v3);
+  return v0 ^ v1 ^ v2 ^ v3;
+}
+
+uint64_t NextRandomU64() {
   static std::atomic<uint64_t> counter{1};
-  std::array<uint8_t, 20> payload{};
-  payload[0] = static_cast<uint8_t>('C');
-  payload[1] = static_cast<uint8_t>('D');
-  payload[2] = static_cast<uint8_t>('H');
-  payload[3] = static_cast<uint8_t>('P');
   std::random_device rd;
   const uint64_t seed =
       (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd()) ^
@@ -255,13 +311,48 @@ std::array<uint8_t, 20> GenerateHairpinPayload() {
           std::chrono::steady_clock::now().time_since_epoch().count()) ^
       (counter.fetch_add(1, std::memory_order_relaxed) * 0x9E3779B97F4A7C15ULL);
   std::mt19937_64 gen(seed);
-  const uint64_t hi = gen();
-  const uint64_t lo = gen();
+  return gen();
+}
+
+std::array<uint8_t, 20> GenerateSignedHairpinPayload(uint64_t k0, uint64_t k1,
+                                                     uint8_t direction) {
+  std::array<uint8_t, 20> payload{};
+  payload[0] = static_cast<uint8_t>('C');
+  payload[1] = static_cast<uint8_t>('D');
+  payload[2] = static_cast<uint8_t>('H');
+  payload[3] = static_cast<uint8_t>('P');
+  const uint64_t nonce = NextRandomU64();
   for (size_t i = 0; i < 8; ++i) {
-    payload[4 + i] = static_cast<uint8_t>((hi >> (56 - i * 8)) & 0xFFu);
-    payload[12 + i] = static_cast<uint8_t>((lo >> (56 - i * 8)) & 0xFFu);
+    payload[4 + i] = static_cast<uint8_t>((nonce >> (56 - i * 8)) & 0xFFu);
+  }
+  uint8_t mac_in[13] = {};
+  std::memcpy(mac_in, payload.data(), 12);
+  mac_in[12] = direction;
+  const uint64_t tag = SipHash24(k0, k1, mac_in, sizeof(mac_in));
+  for (size_t i = 0; i < 8; ++i) {
+    payload[12 + i] = static_cast<uint8_t>((tag >> (56 - i * 8)) & 0xFFu);
   }
   return payload;
+}
+
+bool VerifySignedHairpinPayload(const uint8_t* data, size_t len,
+                                const std::array<uint8_t, 20>& expected,
+                                uint64_t k0, uint64_t k1, uint8_t direction) {
+  if (!data || len != expected.size()) return false;
+  uint8_t diff = 0;
+  for (size_t i = 0; i < expected.size(); ++i) {
+    diff |= static_cast<uint8_t>(data[i] ^ expected[i]);
+  }
+  if (diff != 0) return false;
+  uint8_t mac_in[13] = {};
+  std::memcpy(mac_in, data, 12);
+  mac_in[12] = direction;
+  const uint64_t expected_tag = SipHash24(k0, k1, mac_in, sizeof(mac_in));
+  uint64_t got_tag = 0;
+  for (size_t i = 0; i < 8; ++i) {
+    got_tag = (got_tag << 8) | data[12 + i];
+  }
+  return got_tag == expected_tag;
 }
 
 bool SockAddrToIpPort(const sockaddr* sa, std::string& ip_out,
@@ -320,83 +411,289 @@ int DetectLocalIpFamily(const std::string& local_ip) {
   return -1;  // Invalid literal IP.
 }
 
-bool ResolveEndpoint(const StunEndpoint& ep, int preferred_family, int socktype,
-                     std::vector<ResolvedAddr>& out, size_t max_addrs = 2) {
-  if (ep.port == 0) return false;
-  const std::string clean = StripBrackets(ep.host);
-  if (clean.empty()) return false;
+std::atomic<int> g_active_dns_workers{0};
 
-  // Literal IPv4 fast path.
+bool TryParseLiteralEndpoint(const StunEndpoint& ep, int preferred_family,
+                             ResolvedAddr& out) {
+  const std::string clean = StripBrackets(ep.host);
+  if (clean.empty() || ep.port == 0) return false;
+
   in_addr v4{};
   if (inet_pton(AF_INET, clean.c_str(), &v4) == 1) {
     if (preferred_family != AF_UNSPEC && preferred_family != AF_INET) {
       return false;
     }
-    ResolvedAddr r{};
-    auto* sin = reinterpret_cast<sockaddr_in*>(&r.addr);
+    auto* sin = reinterpret_cast<sockaddr_in*>(&out.addr);
     sin->sin_family = AF_INET;
     sin->sin_port = htons(ep.port);
     sin->sin_addr = v4;
-    r.len = static_cast<socklen_t>(sizeof(sockaddr_in));
-    if (!SockAddrToIpPort(reinterpret_cast<const sockaddr*>(&r.addr), r.ip,
-                          r.port)) {
-      return false;
-    }
-    out.push_back(std::move(r));
-    return true;
+    out.len = static_cast<socklen_t>(sizeof(sockaddr_in));
+    return SockAddrToIpPort(reinterpret_cast<const sockaddr*>(&out.addr),
+                            out.ip, out.port);
   }
 
-  // Literal IPv6 fast path.
   in6_addr v6{};
   if (inet_pton(AF_INET6, clean.c_str(), &v6) == 1) {
     if (preferred_family != AF_UNSPEC && preferred_family != AF_INET6) {
       return false;
     }
-    ResolvedAddr r{};
-    auto* sin6 = reinterpret_cast<sockaddr_in6*>(&r.addr);
+    auto* sin6 = reinterpret_cast<sockaddr_in6*>(&out.addr);
     sin6->sin6_family = AF_INET6;
     sin6->sin6_port = htons(ep.port);
     sin6->sin6_addr = v6;
-    r.len = static_cast<socklen_t>(sizeof(sockaddr_in6));
-    if (!SockAddrToIpPort(reinterpret_cast<const sockaddr*>(&r.addr), r.ip,
-                          r.port)) {
-      return false;
-    }
-    out.push_back(std::move(r));
+    out.len = static_cast<socklen_t>(sizeof(sockaddr_in6));
+    return SockAddrToIpPort(reinterpret_cast<const sockaddr*>(&out.addr),
+                            out.ip, out.port);
+  }
+  return false;
+}
+
+bool IsLiteralIpHost(const std::string& host) {
+  const std::string clean = StripBrackets(host);
+  if (clean.empty()) return false;
+  in_addr v4{};
+  if (inet_pton(AF_INET, clean.c_str(), &v4) == 1) return true;
+  in6_addr v6{};
+  return inet_pton(AF_INET6, clean.c_str(), &v6) == 1;
+}
+
+bool ResolveEndpoint(const StunEndpoint& ep, int preferred_family, int socktype,
+                     std::vector<ResolvedAddr>& out, size_t max_addrs = 2,
+                     uint32_t dns_timeout_ms = kMaxDnsResolveTimeoutMs,
+                     const std::atomic<bool>* cancel = nullptr) {
+  if (ep.port == 0 || IsCancelled(cancel)) return false;
+  const std::string clean = StripBrackets(ep.host);
+  if (clean.empty()) return false;
+
+  // Explicit IP literal fast path (always allowed for local tests and
+  // enterprise internal STUN servers).
+  if (IsLiteralIpHost(clean)) {
+    ResolvedAddr literal{};
+    if (!TryParseLiteralEndpoint(ep, preferred_family, literal)) return false;
+    out.push_back(std::move(literal));
     return true;
   }
 
-  addrinfo hints{};
-  hints.ai_family = preferred_family;
-  hints.ai_socktype = socktype;
-  hints.ai_protocol = (socktype == SOCK_STREAM) ? IPPROTO_TCP : IPPROTO_UDP;
-
-  addrinfo* res = nullptr;
-  const std::string port_str = std::to_string(ep.port);
-  if (getaddrinfo(clean.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
+  // Bounded non-blocking hostname DNS resolution (<= 1500ms) with DNS
+  // poisoning filtering (reject loopback / unspecified / RFC1918 / link-local).
+  if (g_active_dns_workers.load(std::memory_order_acquire) >=
+      kMaxActiveDnsWorkers) {
     return false;
   }
 
-  std::unordered_set<std::string> seen;
-  size_t added = 0;
-  for (addrinfo* cur = res; cur != nullptr && added < max_addrs;
-       cur = cur->ai_next) {
-    if (cur->ai_family != AF_INET && cur->ai_family != AF_INET6) continue;
-    if (cur->ai_addrlen > sizeof(sockaddr_storage)) continue;
-    ResolvedAddr r{};
-    std::memcpy(&r.addr, cur->ai_addr, cur->ai_addrlen);
-    r.len = static_cast<socklen_t>(cur->ai_addrlen);
-    if (!SockAddrToIpPort(reinterpret_cast<const sockaddr*>(&r.addr), r.ip,
-                          r.port)) {
-      continue;
+  struct DnsJob {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    std::vector<ResolvedAddr> results;
+  };
+  auto job = std::make_shared<DnsJob>();
+  g_active_dns_workers.fetch_add(1, std::memory_order_acq_rel);
+
+  const uint16_t port = ep.port;
+  std::thread([job, clean, port, preferred_family, socktype, max_addrs]() {
+    struct WorkerGuard {
+      ~WorkerGuard() {
+        g_active_dns_workers.fetch_sub(1, std::memory_order_acq_rel);
+      }
+    } guard;
+
+    addrinfo hints{};
+    hints.ai_family = preferred_family;
+    hints.ai_socktype = socktype;
+    hints.ai_protocol = (socktype == SOCK_STREAM) ? IPPROTO_TCP : IPPROTO_UDP;
+
+    addrinfo* res = nullptr;
+    const std::string port_str = std::to_string(port);
+    std::vector<ResolvedAddr> local_out;
+    if (getaddrinfo(clean.c_str(), port_str.c_str(), &hints, &res) == 0 &&
+        res) {
+      std::unordered_set<std::string> seen;
+      for (addrinfo* cur = res;
+           cur != nullptr && local_out.size() < max_addrs; cur = cur->ai_next) {
+        if (cur->ai_family != AF_INET && cur->ai_family != AF_INET6) continue;
+        if (cur->ai_addrlen > sizeof(sockaddr_storage)) continue;
+        ResolvedAddr r{};
+        std::memcpy(&r.addr, cur->ai_addr, cur->ai_addrlen);
+        r.len = static_cast<socklen_t>(cur->ai_addrlen);
+        if (!SockAddrToIpPort(reinterpret_cast<const sockaddr*>(&r.addr), r.ip,
+                              r.port)) {
+          continue;
+        }
+        // Reject poisoned DNS replies (127/8, 0/8, ::1, RFC1918, link-local,
+        // CGNAT, multicast) when resolving public STUN hostnames.
+        if (!IsSafeDnsResolvedIp(r.ip)) continue;
+        if (seen.insert(r.Key()).second) {
+          local_out.push_back(std::move(r));
+        }
+      }
+      freeaddrinfo(res);
     }
-    if (seen.insert(r.Key()).second) {
-      out.push_back(std::move(r));
-      ++added;
+
+    {
+      std::lock_guard<std::mutex> lock(job->mu);
+      job->results = std::move(local_out);
+      job->done = true;
+    }
+    job->cv.notify_one();
+  }).detach();
+
+  using Clock = std::chrono::steady_clock;
+  const uint32_t bounded_ms = std::min<uint32_t>(
+      dns_timeout_ms > 0 ? dns_timeout_ms : kMaxDnsResolveTimeoutMs,
+      kMaxDnsResolveTimeoutMs);
+  const auto deadline = Clock::now() + std::chrono::milliseconds(bounded_ms);
+
+  std::unique_lock<std::mutex> lock(job->mu);
+  while (!job->done && !IsCancelled(cancel)) {
+    const auto now = Clock::now();
+    if (now >= deadline) break;
+    const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            deadline - now)
+                            .count();
+    const auto slice = std::chrono::milliseconds(
+        std::min<int64_t>(std::max<int64_t>(rem_ms, 1), 25));
+    job->cv.wait_for(lock, slice, [&]() { return job->done; });
+  }
+  if (!job->done || job->results.empty()) return false;
+  for (auto& r : job->results) {
+    out.push_back(std::move(r));
+  }
+  return true;
+}
+
+// Resolve a batch of endpoints concurrently under a single bounded DNS deadline
+// (<= 1500ms) so multiple dead hostnames never compound into multi-second hangs.
+void ResolveEndpointsBatch(
+    const std::vector<StunEndpoint>& endpoints, int preferred_family,
+    int socktype, size_t max_total, uint32_t dns_timeout_ms,
+    const std::atomic<bool>* cancel,
+    std::vector<std::pair<StunEndpoint, ResolvedAddr>>& out) {
+  out.clear();
+  if (endpoints.empty() || max_total == 0 || IsCancelled(cancel)) return;
+
+  const size_t scan_limit = std::min<size_t>(endpoints.size(), max_total * 2);
+  struct SlotResult {
+    bool is_literal = false;
+    bool ready = false;
+    StunEndpoint ep;
+    ResolvedAddr addr;
+  };
+  std::vector<SlotResult> slots(scan_limit);
+  std::vector<size_t> dns_indices;
+
+  for (size_t i = 0; i < scan_limit; ++i) {
+    slots[i].ep = endpoints[i];
+    if (IsLiteralIpHost(endpoints[i].host)) {
+      slots[i].is_literal = true;
+      slots[i].ready =
+          TryParseLiteralEndpoint(endpoints[i], preferred_family, slots[i].addr);
+    } else if (endpoints[i].port != 0 && !StripBrackets(endpoints[i].host).empty()) {
+      dns_indices.push_back(i);
     }
   }
-  freeaddrinfo(res);
-  return added > 0;
+
+  if (!dns_indices.empty() && !IsCancelled(cancel)) {
+    struct BatchJob {
+      std::mutex mu;
+      std::condition_variable cv;
+      size_t pending = 0;
+      std::vector<std::pair<size_t, std::optional<ResolvedAddr>>> resolved;
+    };
+    auto batch = std::make_shared<BatchJob>();
+    size_t launched = 0;
+    for (size_t idx : dns_indices) {
+      if (g_active_dns_workers.load(std::memory_order_acquire) >=
+          kMaxActiveDnsWorkers) {
+        break;
+      }
+      g_active_dns_workers.fetch_add(1, std::memory_order_acq_rel);
+      {
+        std::lock_guard<std::mutex> lock(batch->mu);
+        ++batch->pending;
+      }
+      ++launched;
+      const std::string host = StripBrackets(endpoints[idx].host);
+      const uint16_t port = endpoints[idx].port;
+      std::thread([batch, idx, host, port, preferred_family, socktype]() {
+        struct WorkerGuard {
+          ~WorkerGuard() {
+            g_active_dns_workers.fetch_sub(1, std::memory_order_acq_rel);
+          }
+        } guard;
+
+        addrinfo hints{};
+        hints.ai_family = preferred_family;
+        hints.ai_socktype = socktype;
+        hints.ai_protocol =
+            (socktype == SOCK_STREAM) ? IPPROTO_TCP : IPPROTO_UDP;
+        addrinfo* res = nullptr;
+        const std::string port_str = std::to_string(port);
+        std::optional<ResolvedAddr> found;
+        if (getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res) == 0 &&
+            res) {
+          for (addrinfo* cur = res; cur != nullptr; cur = cur->ai_next) {
+            if (cur->ai_family != AF_INET && cur->ai_family != AF_INET6)
+              continue;
+            if (cur->ai_addrlen > sizeof(sockaddr_storage)) continue;
+            ResolvedAddr r{};
+            std::memcpy(&r.addr, cur->ai_addr, cur->ai_addrlen);
+            r.len = static_cast<socklen_t>(cur->ai_addrlen);
+            if (!SockAddrToIpPort(reinterpret_cast<const sockaddr*>(&r.addr),
+                                  r.ip, r.port)) {
+              continue;
+            }
+            if (!IsSafeDnsResolvedIp(r.ip)) continue;
+            found = std::move(r);
+            break;
+          }
+          freeaddrinfo(res);
+        }
+        {
+          std::lock_guard<std::mutex> lock(batch->mu);
+          batch->resolved.emplace_back(idx, std::move(found));
+          if (batch->pending > 0) --batch->pending;
+        }
+        batch->cv.notify_one();
+      }).detach();
+    }
+
+    if (launched > 0) {
+      using Clock = std::chrono::steady_clock;
+      const uint32_t bounded_ms = std::min<uint32_t>(
+          dns_timeout_ms > 0 ? dns_timeout_ms : kMaxDnsResolveTimeoutMs,
+          kMaxDnsResolveTimeoutMs);
+      const auto deadline =
+          Clock::now() + std::chrono::milliseconds(bounded_ms);
+      std::unique_lock<std::mutex> lock(batch->mu);
+      while (batch->pending > 0 && !IsCancelled(cancel)) {
+        const auto now = Clock::now();
+        if (now >= deadline) break;
+        const auto rem_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
+                                                                  now)
+                .count();
+        const auto slice = std::chrono::milliseconds(
+            std::min<int64_t>(std::max<int64_t>(rem_ms, 1), 25));
+        batch->cv.wait_for(lock, slice, [&]() { return batch->pending == 0; });
+      }
+      for (auto& [idx, res] : batch->resolved) {
+        if (res.has_value()) {
+          slots[idx].addr = std::move(*res);
+          slots[idx].ready = true;
+        }
+      }
+    }
+  }
+
+  std::unordered_set<std::string> seen;
+  for (auto& slot : slots) {
+    if (!slot.ready) continue;
+    if (seen.insert(slot.addr.Key()).second) {
+      out.emplace_back(std::move(slot.ep), std::move(slot.addr));
+      if (out.size() >= max_total) break;
+    }
+  }
 }
 
 bool BuildBindAddress(int family, const std::string& local_ip,
@@ -477,7 +774,8 @@ bool UdpStunExchange(SocketHandle sock, const ResolvedAddr& server,
                      bool change_ip, bool change_port, uint32_t timeout_ms,
                      bool allow_retransmit, const std::atomic<bool>* cancel,
                      StunMappedAddress& out_mapped, std::string& out_from_ip,
-                     uint16_t& out_from_port) {
+                     uint16_t& out_from_port,
+                     StunMappedAddress* out_other_addr = nullptr) {
   if (IsCancelled(cancel)) return false;
 
   const auto tx_id = GenerateTxId();
@@ -560,9 +858,12 @@ bool UdpStunExchange(SocketHandle sock, const ResolvedAddr& server,
       if (n == 0) break;
 
       StunMappedAddress mapped;
+      StunMappedAddress other_addr;
       if (ParseStunBindingResponse(recv_buf.data(), static_cast<size_t>(n),
-                                   tx_id, mapped)) {
+                                   tx_id, mapped,
+                                   out_other_addr ? &other_addr : nullptr)) {
         out_mapped = std::move(mapped);
+        if (out_other_addr) *out_other_addr = std::move(other_addr);
         out_from_ip.clear();
         out_from_port = 0;
         (void)SockAddrToIpPort(reinterpret_cast<const sockaddr*>(&from),
@@ -940,9 +1241,21 @@ std::vector<uint8_t> BuildStunBindingRequest(
   return pkt;
 }
 
+bool IsSafeDnsResolvedIp(const std::string& ip) {
+  return IsPublicAddressForPunch(ip);
+}
+
 bool ParseStunBindingResponse(const uint8_t* data, size_t len,
                               const std::array<uint8_t, 12>& expected_tx_id,
                               StunMappedAddress& out) {
+  return ParseStunBindingResponse(data, len, expected_tx_id, out, nullptr);
+}
+
+bool ParseStunBindingResponse(const uint8_t* data, size_t len,
+                              const std::array<uint8_t, 12>& expected_tx_id,
+                              StunMappedAddress& out,
+                              StunMappedAddress* out_other_address) {
+  if (out_other_address) *out_other_address = StunMappedAddress{};
   if (!data || len < kStunHeaderSize) return false;
   if (ReadBe16(data + 0) != kStunBindingSuccessResponse) return false;
 
@@ -960,6 +1273,7 @@ bool ParseStunBindingResponse(const uint8_t* data, size_t len,
 
   StunMappedAddress xor_mapped;
   StunMappedAddress plain_mapped;
+  StunMappedAddress other_addr;
 
   while (offset < msg_end) {
     if (offset + 4 > msg_end) return false;
@@ -983,11 +1297,21 @@ bool ParseStunBindingResponse(const uint8_t* data, size_t len,
                                     candidate)) {
         plain_mapped = std::move(candidate);
       }
+    } else if (attr_type == kStunAttrOtherAddress && out_other_address &&
+               !other_addr.valid()) {
+      StunMappedAddress candidate;
+      if (DecodeStunMappedAttribute(data + offset, attr_len, false, data,
+                                    candidate)) {
+        other_addr = std::move(candidate);
+      }
     }
 
     offset += padded_len;
   }
 
+  if (out_other_address && other_addr.valid()) {
+    *out_other_address = std::move(other_addr);
+  }
   if (xor_mapped.valid()) {
     out = std::move(xor_mapped);
     return true;
@@ -1018,85 +1342,96 @@ NatFilterProbeResult ProbeNatFilter(const std::vector<StunEndpoint>& servers,
   if (!sock.valid()) return result;
 
   const uint32_t step_timeout = timeout_ms > 0 ? timeout_ms : 600u;
-  std::unordered_set<std::string> seen_servers;
-  size_t reachable_servers = 0;
+  std::vector<std::pair<StunEndpoint, ResolvedAddr>> resolved_batch;
+  ResolveEndpointsBatch(servers, preferred_family, SOCK_DGRAM, 8,
+                        std::min<uint32_t>(step_timeout * 2,
+                                           kMaxDnsResolveTimeoutMs),
+                        cancel, resolved_batch);
 
-  for (const auto& ep : servers) {
-    if (reachable_servers >= 3 || IsCancelled(cancel)) break;
+  size_t rfc5780_tested = 0;
+  bool saw_rfc5780_server = false;
 
-    std::vector<ResolvedAddr> resolved;
-    if (!ResolveEndpoint(ep, preferred_family, SOCK_DGRAM, resolved, 1)) {
+  for (const auto& [ep, srv] : resolved_batch) {
+    (void)ep;
+    if (rfc5780_tested >= 3 || IsCancelled(cancel)) break;
+
+    // Step 1: Baseline Binding Request (change_ip=false, change_port=false).
+    // Check RFC 5780 OTHER-ADDRESS (0x802c): if absent, the server is RFC 5389
+    // only and cannot answer CHANGE-REQUEST, so never misclassify timeout as
+    // PortRestricted — move on to another server that advertises OTHER-ADDRESS.
+    StunMappedAddress mapped;
+    StunMappedAddress other_addr;
+    std::string from_ip;
+    uint16_t from_port = 0;
+    if (!UdpStunExchange(sock.get(), srv, false, false, step_timeout, true,
+                         cancel, mapped, from_ip, from_port, &other_addr)) {
       continue;
     }
 
-    for (const auto& srv : resolved) {
-      if (reachable_servers >= 3 || IsCancelled(cancel)) break;
-      if (!seen_servers.insert(srv.Key()).second) continue;
+    result.baseline_ok = true;
+    if (!result.mapped.valid()) {
+      result.mapped = mapped;
+    }
 
-      // Step 1: Baseline Binding Request (change_ip=false, change_port=false).
-      StunMappedAddress mapped;
-      std::string from_ip;
-      uint16_t from_port = 0;
-      if (!UdpStunExchange(sock.get(), srv, false, false, step_timeout, true,
-                           cancel, mapped, from_ip, from_port)) {
+    const bool has_valid_other_addr =
+        other_addr.valid() &&
+        (other_addr.ip != srv.ip ||
+         (IsLoopbackSockAddr(srv.addr) && other_addr.port != srv.port));
+    if (!has_valid_other_addr) {
+      continue;
+    }
+
+    saw_rfc5780_server = true;
+    result.rfc5780_supported = true;
+    ++rfc5780_tested;
+
+    if (IsCancelled(cancel)) break;
+
+    // Step 2: CHANGE-REQUEST (change_ip=true, change_port=true) with 1 retry.
+    StunMappedAddress both_mapped;
+    std::string both_from_ip;
+    uint16_t both_from_port = 0;
+    if (UdpStunExchange(sock.get(), srv, true, true, step_timeout, true,
+                        cancel, both_mapped, both_from_ip, both_from_port)) {
+      const bool ip_changed = (both_from_ip != srv.ip);
+      const bool port_changed = (both_from_port != srv.port);
+      if (ip_changed || (IsLoopbackSockAddr(srv.addr) && port_changed)) {
+        result.change_both_ok = true;
+        result.filter = NatFilterType::FullCone;
+        return result;
+      }
+      if (!ip_changed && !port_changed) {
+        // Server ignored CHANGE-REQUEST despite advertising OTHER-ADDRESS.
         continue;
       }
+      // Non-loopback server only changed port (no secondary IP available).
+      result.change_port_ok = true;
+      continue;
+    }
 
-      ++reachable_servers;
-      result.baseline_ok = true;
-      if (!result.mapped.valid()) {
-        result.mapped = mapped;
-      }
+    if (IsCancelled(cancel)) break;
 
-      if (IsCancelled(cancel)) break;
-
-      // Step 2: CHANGE-REQUEST (change_ip=true, change_port=true) with 1 retry.
-      StunMappedAddress both_mapped;
-      std::string both_from_ip;
-      uint16_t both_from_port = 0;
-      if (UdpStunExchange(sock.get(), srv, true, true, step_timeout, true,
-                          cancel, both_mapped, both_from_ip, both_from_port)) {
-        const bool ip_changed = (both_from_ip != srv.ip);
-        const bool port_changed = (both_from_port != srv.port);
-        if (ip_changed || (IsLoopbackSockAddr(srv.addr) && port_changed)) {
-          result.change_both_ok = true;
-          result.filter = NatFilterType::FullCone;
-          return result;
-        }
-        if (!ip_changed && !port_changed) {
-          // Server ignored CHANGE-REQUEST (RFC 5389 only); try next server.
-          continue;
-        }
-        // Non-loopback server only changed port (no secondary IP available).
+    // Step 3: CHANGE-REQUEST (change_ip=false, change_port=true) with 1 retry.
+    StunMappedAddress port_mapped;
+    std::string port_from_ip;
+    uint16_t port_from_port = 0;
+    if (UdpStunExchange(sock.get(), srv, false, true, step_timeout, true,
+                        cancel, port_mapped, port_from_ip, port_from_port)) {
+      const bool ip_changed = (port_from_ip != srv.ip);
+      const bool port_changed = (port_from_port != srv.port);
+      if (port_changed || ip_changed) {
         result.change_port_ok = true;
-        continue;
+        result.filter = NatFilterType::Restricted;
+        return result;
       }
-
-      if (IsCancelled(cancel)) break;
-
-      // Step 3: CHANGE-REQUEST (change_ip=false, change_port=true) with 1 retry.
-      StunMappedAddress port_mapped;
-      std::string port_from_ip;
-      uint16_t port_from_port = 0;
-      if (UdpStunExchange(sock.get(), srv, false, true, step_timeout, true,
-                          cancel, port_mapped, port_from_ip, port_from_port)) {
-        const bool ip_changed = (port_from_ip != srv.ip);
-        const bool port_changed = (port_from_port != srv.port);
-        if (port_changed || ip_changed) {
-          result.change_port_ok = true;
-          result.filter = NatFilterType::Restricted;
-          return result;
-        }
-        // Server ignored CHANGE-REQUEST; move on to next server.
-        continue;
-      }
+      continue;
     }
   }
 
   if (result.filter == NatFilterType::Unknown && !IsCancelled(cancel)) {
     if (result.change_port_ok) {
       result.filter = NatFilterType::Restricted;
-    } else if (result.baseline_ok) {
+    } else if (saw_rfc5780_server) {
       result.filter = NatFilterType::PortRestricted;
     }
   }
@@ -1107,6 +1442,7 @@ CrossSocketStepResult ProbeCrossSocketStep(
     const std::vector<StunEndpoint>& servers, uint16_t reference_port,
     const std::string& local_ip, uint32_t timeout_ms,
     const std::atomic<bool>* cancel) {
+  (void)reference_port;  // Never mix stale reference_port into sequential deltas.
   CrossSocketStepResult result;
   if (servers.empty() || IsCancelled(cancel)) return result;
 
@@ -1118,35 +1454,31 @@ CrossSocketStepResult ProbeCrossSocketStep(
   const int preferred_family =
       (local_family == AF_UNSPEC) ? AF_UNSPEC : local_family;
 
+  const uint32_t step_timeout = timeout_ms > 0 ? timeout_ms : 500u;
+  std::vector<std::pair<StunEndpoint, ResolvedAddr>> resolved_batch;
+  ResolveEndpointsBatch(servers, preferred_family, SOCK_DGRAM, 4,
+                        std::min<uint32_t>(step_timeout * 2,
+                                           kMaxDnsResolveTimeoutMs),
+                        cancel, resolved_batch);
   std::vector<ResolvedAddr> candidates;
-  std::unordered_set<std::string> seen;
-  for (const auto& ep : servers) {
-    if (IsCancelled(cancel)) return result;
-    std::vector<ResolvedAddr> resolved;
-    if (!ResolveEndpoint(ep, preferred_family, SOCK_DGRAM, resolved, 1)) {
-      continue;
-    }
-    for (auto& r : resolved) {
-      if (seen.insert(r.Key()).second) {
-        candidates.push_back(std::move(r));
-      }
-    }
-    if (candidates.size() >= 4) break;
+  candidates.reserve(resolved_batch.size());
+  for (auto& [ep, r] : resolved_batch) {
+    (void)ep;
+    candidates.push_back(std::move(r));
   }
   if (candidates.empty()) return result;
 
-  const uint32_t step_timeout = timeout_ms > 0 ? timeout_ms : 500u;
-  const size_t need_sockets = (reference_port != 0) ? 2u : 3u;
+  // Always allocate 3 fresh sequential sockets held open simultaneously so OS
+  // gives distinct ephemeral ports and deltas are uncontaminated by stale state.
+  constexpr size_t kNeedSockets = 3u;
 
-  // Keep opened sockets alive until all probes complete so the OS allocates
-  // distinct ephemeral local ports instead of reusing a recently closed port.
   std::vector<ScopedSocket> held_sockets;
-  held_sockets.reserve(need_sockets);
+  held_sockets.reserve(kNeedSockets);
   bool all_port_preserving = true;
 
   size_t preferred_server_idx = candidates.size();
 
-  for (size_t s_idx = 0; s_idx < need_sockets; ++s_idx) {
+  for (size_t s_idx = 0; s_idx < kNeedSockets; ++s_idx) {
     if (IsCancelled(cancel)) return result;
 
     bool got_sample = false;
@@ -1161,9 +1493,11 @@ CrossSocketStepResult ProbeCrossSocketStep(
       if (getsockname(sock.get(), reinterpret_cast<sockaddr*>(&local_ss),
                       &local_len) == 0) {
         if (local_ss.ss_family == AF_INET) {
-          bound_port = ntohs(reinterpret_cast<const sockaddr_in*>(&local_ss)->sin_port);
+          bound_port =
+              ntohs(reinterpret_cast<const sockaddr_in*>(&local_ss)->sin_port);
         } else if (local_ss.ss_family == AF_INET6) {
-          bound_port = ntohs(reinterpret_cast<const sockaddr_in6*>(&local_ss)->sin6_port);
+          bound_port = ntohs(
+              reinterpret_cast<const sockaddr_in6*>(&local_ss)->sin6_port);
         }
       }
 
@@ -1201,10 +1535,7 @@ CrossSocketStepResult ProbeCrossSocketStep(
   }
 
   std::vector<uint16_t> ordered_ports;
-  ordered_ports.reserve(need_sockets + (reference_port != 0 ? 1u : 0u));
-  if (reference_port != 0) {
-    ordered_ports.push_back(reference_port);
-  }
+  ordered_ports.reserve(result.samples.size());
   for (const auto& sample : result.samples) {
     ordered_ports.push_back(sample.port);
   }
@@ -1226,26 +1557,11 @@ CrossSocketStepResult ProbeCrossSocketStep(
     }
   }
 
-  bool all_pos = true;
-  bool all_neg = true;
-  int min_abs = 100000;
-  int max_abs = 0;
-
-  for (size_t i = 1; i < ordered_ports.size(); ++i) {
-    const int d = static_cast<int>(ordered_ports[i]) -
-                  static_cast<int>(ordered_ports[i - 1]);
-    all_pos &= (d >= 1 && d <= 100);
-    all_neg &= (d <= -1 && d >= -100);
-    const int ad = std::abs(d);
-    if (ad < min_abs) min_abs = ad;
-    if (ad > max_abs) max_abs = ad;
-  }
-
-  const int jitter = max_abs - min_abs;
-  if ((all_pos || all_neg) && jitter <= 4) {
+  const auto est = EstimateRobustPortStep(ordered_ports, 512, 512);
+  if (est.linear) {
     result.linear = true;
-    result.port_step = all_pos ? min_abs : -min_abs;
-    result.port_jitter = jitter;
+    result.port_step = est.step;
+    result.port_jitter = est.jitter;
   } else {
     result.linear = false;
     result.port_step = 0;
@@ -1280,7 +1596,11 @@ std::optional<StunMappedAddress> RefreshFreshMappedEndpoint(
     if (now >= deadline) break;
 
     std::vector<ResolvedAddr> resolved;
-    if (!ResolveEndpoint(servers[i], local_family, SOCK_DGRAM, resolved, 1)) {
+    if (!ResolveEndpoint(servers[i], local_family, SOCK_DGRAM, resolved, 1,
+                         static_cast<uint32_t>(std::min<int64_t>(
+                             std::max<int64_t>(100, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()),
+                             kMaxDnsResolveTimeoutMs)),
+                         cancel)) {
       continue;
     }
 
@@ -1330,20 +1650,21 @@ TcpStunProbeResult ProbeTcpStun(const std::vector<StunEndpoint>& servers,
   const int local_family = DetectLocalIpFamily(local_ip);
   if (local_family < 0) return result;
 
+  using Clock = std::chrono::steady_clock;
+  const uint32_t requested_budget = timeout_ms > 0 ? timeout_ms : 1500u;
+
+  std::vector<std::pair<StunEndpoint, ResolvedAddr>> resolved_batch;
+  ResolveEndpointsBatch(servers, local_family, SOCK_STREAM, 16,
+                        std::min<uint32_t>(requested_budget,
+                                           kMaxDnsResolveTimeoutMs),
+                        cancel, resolved_batch);
   std::vector<ResolvedAddr> targets;
-  std::unordered_set<std::string> seen_targets;
-  for (const auto& ep : servers) {
-    if (IsCancelled(cancel)) return result;
-    std::vector<ResolvedAddr> resolved;
-    if (!ResolveEndpoint(ep, local_family, SOCK_STREAM, resolved, 1)) {
-      continue;
-    }
-    for (auto& r : resolved) {
-      if (seen_targets.insert(r.Key()).second) {
-        targets.push_back(std::move(r));
-      }
-    }
-    if (targets.size() >= 6) break;
+  targets.reserve(resolved_batch.size());
+  bool all_loopback = !resolved_batch.empty();
+  for (auto& [ep, r] : resolved_batch) {
+    (void)ep;
+    all_loopback &= IsLoopbackSockAddr(r.addr);
+    targets.push_back(std::move(r));
   }
 
   if (targets.empty()) {
@@ -1353,64 +1674,371 @@ TcpStunProbeResult ProbeTcpStun(const std::vector<StunEndpoint>& servers,
     return result;
   }
 
-  using Clock = std::chrono::steady_clock;
-  const uint32_t total_budget = timeout_ms > 0 ? timeout_ms : 1200u;
+  // On real WAN links (non-loopback), guarantee >= 1500ms per-probe concurrent
+  // budget so 250-400ms RTT links are never falsely classified as TcpNatType::Blocked.
+  const uint32_t total_budget =
+      all_loopback ? requested_budget : std::max<uint32_t>(requested_budget, 1500u);
   const auto total_deadline =
       Clock::now() + std::chrono::milliseconds(total_budget);
 
+  enum class SlotState {
+    Connecting,
+    Sending,
+    ReadingHeader,
+    ReadingBody,
+    Succeeded,
+    Failed
+  };
+
+  struct TcpProbeSlot {
+    size_t target_idx = 0;
+    ScopedSocket sock;
+    SlotState state = SlotState::Connecting;
+    std::array<uint8_t, 12> tx_id{};
+    std::vector<uint8_t> req;
+    size_t send_off = 0;
+    std::array<uint8_t, kStunHeaderSize> hdr{};
+    size_t hdr_off = 0;
+    std::vector<uint8_t> pkt;
+    size_t body_off = 0;
+    std::string local_ip;
+    uint16_t local_port = 0;
+    StunMappedAddress mapped;
+  };
+
   uint16_t selected_local_port = preferred_local_port;
   size_t attempted_servers = 0;
+  std::vector<TcpProbeSlot> active;
+  std::vector<size_t> deferred;
+  std::vector<std::optional<StunMappedAddress>> ordered_results(targets.size());
+  std::vector<std::pair<std::string, uint16_t>> ordered_locals(targets.size());
+
+  auto start_slot = [&](size_t idx, bool allow_defer) -> bool {
+    const auto& srv = targets[idx];
+    const int family = srv.addr.ss_family;
+    sockaddr_storage bind_addr{};
+    socklen_t bind_len = 0;
+    if (!BuildBindAddress(family, local_ip, selected_local_port, bind_addr,
+                          bind_len)) {
+      return false;
+    }
+    ScopedSocket sock(socket(family, SOCK_STREAM, IPPROTO_TCP));
+    if (!sock.valid() || !SetNonBlocking(sock.get())) {
+      return false;
+    }
+    int opt = 1;
+    (void)setsockopt(sock.get(), SOL_SOCKET, SO_REUSEADDR,
+                     reinterpret_cast<const char*>(&opt), sizeof(opt));
+#ifdef SO_REUSEPORT
+    (void)setsockopt(sock.get(), SOL_SOCKET, SO_REUSEPORT,
+                     reinterpret_cast<const char*>(&opt), sizeof(opt));
+#endif
+#ifdef SO_NOSIGPIPE
+    (void)setsockopt(sock.get(), SOL_SOCKET, SO_NOSIGPIPE,
+                     reinterpret_cast<const char*>(&opt), sizeof(opt));
+#endif
+    (void)setsockopt(sock.get(), IPPROTO_TCP, TCP_NODELAY,
+                     reinterpret_cast<const char*>(&opt), sizeof(opt));
+
+    if (bind(sock.get(), reinterpret_cast<const sockaddr*>(&bind_addr),
+             bind_len) != 0) {
+      if (allow_defer && selected_local_port != 0) {
+        deferred.push_back(idx);
+      }
+      return false;
+    }
+
+    std::string bound_ip;
+    uint16_t bound_port = 0;
+    sockaddr_storage actual_local{};
+    socklen_t actual_len = static_cast<socklen_t>(sizeof(actual_local));
+    if (getsockname(sock.get(), reinterpret_cast<sockaddr*>(&actual_local),
+                    &actual_len) == 0) {
+      (void)SockAddrToIpPort(reinterpret_cast<const sockaddr*>(&actual_local),
+                             bound_ip, bound_port);
+      if (selected_local_port == 0 && bound_port != 0) {
+        selected_local_port = bound_port;
+      }
+    }
+
+    ++attempted_servers;
+    const int cr = connect(
+        sock.get(), reinterpret_cast<const sockaddr*>(&srv.addr), srv.len);
+    SlotState init_state = SlotState::Connecting;
+    if (cr == 0) {
+      init_state = SlotState::Sending;
+    } else if (!IsInProgress(LastSocketError())) {
+      return false;
+    }
+
+    TcpProbeSlot slot;
+    slot.target_idx = idx;
+    slot.sock = std::move(sock);
+    slot.state = init_state;
+    slot.tx_id = GenerateTxId();
+    slot.req = BuildStunBindingRequest(slot.tx_id, false, false);
+    slot.local_ip = std::move(bound_ip);
+    slot.local_port = bound_port;
+    active.push_back(std::move(slot));
+    return true;
+  };
+
+  for (size_t idx = 0; idx < targets.size() && !IsCancelled(cancel); ++idx) {
+    (void)start_slot(idx, /*allow_defer=*/idx > 0);
+  }
+
+  int send_flags = 0;
+#ifdef MSG_NOSIGNAL
+  send_flags |= MSG_NOSIGNAL;
+#endif
+
+  size_t succeeded_count = 0;
+  bool early_tail_armed = false;
+  auto loop_deadline = total_deadline;
+
+  while ((!active.empty() || !deferred.empty()) && !IsCancelled(cancel)) {
+    if (active.empty() && !deferred.empty()) {
+      const size_t next_idx = deferred.front();
+      deferred.erase(deferred.begin());
+      (void)start_slot(next_idx, /*allow_defer=*/false);
+    }
+    if (active.empty()) {
+      if (!deferred.empty()) continue;
+      break;
+    }
+
+    const auto now = Clock::now();
+    if (now >= loop_deadline) break;
+
+    const auto rem_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(loop_deadline -
+                                                              now)
+            .count();
+    const int slice_ms =
+        static_cast<int>(std::min<int64_t>(std::max<int64_t>(rem_ms, 1), 50));
+
+#ifdef _WIN32
+    std::vector<WSAPOLLFD> pfds(active.size());
+#else
+    std::vector<struct pollfd> pfds(active.size());
+#endif
+    for (size_t i = 0; i < active.size(); ++i) {
+      pfds[i].fd = active[i].sock.get();
+      pfds[i].events =
+          (active[i].state == SlotState::Connecting ||
+           active[i].state == SlotState::Sending)
+              ? POLLOUT
+              : POLLIN;
+      pfds[i].revents = 0;
+    }
+
+#ifdef _WIN32
+    const int ready =
+        WSAPoll(pfds.data(), static_cast<ULONG>(pfds.size()), slice_ms);
+#else
+    const int ready =
+        poll(pfds.data(), static_cast<nfds_t>(pfds.size()), slice_ms);
+#endif
+    if (ready < 0) {
+#ifndef _WIN32
+      if (LastSocketError() == EINTR) continue;
+#endif
+      break;
+    }
+    if (ready == 0) continue;
+
+    for (size_t i = 0; i < active.size();) {
+      auto& slot = active[i];
+      const short revents = pfds[i].revents;
+      if (revents == 0) {
+        ++i;
+        continue;
+      }
+
+      if (slot.state == SlotState::Connecting) {
+        int so_err = 0;
+        socklen_t so_len = static_cast<socklen_t>(sizeof(so_err));
+        if ((revents & POLLNVAL) != 0 ||
+            getsockopt(slot.sock.get(), SOL_SOCKET, SO_ERROR,
+                       reinterpret_cast<char*>(&so_err), &so_len) != 0 ||
+            so_err != 0) {
+          slot.state = SlotState::Failed;
+        } else {
+          sockaddr_storage actual_local{};
+          socklen_t actual_len = static_cast<socklen_t>(sizeof(actual_local));
+          if (getsockname(slot.sock.get(),
+                          reinterpret_cast<sockaddr*>(&actual_local),
+                          &actual_len) == 0) {
+            (void)SockAddrToIpPort(
+                reinterpret_cast<const sockaddr*>(&actual_local), slot.local_ip,
+                slot.local_port);
+          }
+          slot.state = SlotState::Sending;
+        }
+      }
+
+      if (slot.state == SlotState::Sending) {
+        while (slot.send_off < slot.req.size()) {
+          const auto n = send(
+              slot.sock.get(),
+              reinterpret_cast<const char*>(slot.req.data() + slot.send_off),
+#ifdef _WIN32
+              static_cast<int>(slot.req.size() - slot.send_off),
+#else
+              slot.req.size() - slot.send_off,
+#endif
+              send_flags);
+          if (n > 0) {
+            slot.send_off += static_cast<size_t>(n);
+          } else if (n == 0) {
+            slot.state = SlotState::Failed;
+            break;
+          } else {
+            const int err = LastSocketError();
+#ifndef _WIN32
+            if (err == EINTR) continue;
+#endif
+            if (IsWouldBlock(err)) break;
+            slot.state = SlotState::Failed;
+            break;
+          }
+        }
+        if (slot.state == SlotState::Sending &&
+            slot.send_off == slot.req.size()) {
+          slot.state = SlotState::ReadingHeader;
+        }
+      }
+
+      if (slot.state == SlotState::ReadingHeader) {
+        while (slot.hdr_off < kStunHeaderSize) {
+          const auto n = recv(
+              slot.sock.get(),
+              reinterpret_cast<char*>(slot.hdr.data() + slot.hdr_off),
+#ifdef _WIN32
+              static_cast<int>(kStunHeaderSize - slot.hdr_off),
+#else
+              kStunHeaderSize - slot.hdr_off,
+#endif
+              0);
+          if (n > 0) {
+            slot.hdr_off += static_cast<size_t>(n);
+          } else if (n == 0) {
+            slot.state = SlotState::Failed;
+            break;
+          } else {
+            const int err = LastSocketError();
+#ifndef _WIN32
+            if (err == EINTR) continue;
+#endif
+            if (IsWouldBlock(err)) break;
+            slot.state = SlotState::Failed;
+            break;
+          }
+        }
+        if (slot.state == SlotState::ReadingHeader &&
+            slot.hdr_off == kStunHeaderSize) {
+          const uint16_t msg_type = ReadBe16(slot.hdr.data() + 0);
+          const uint16_t msg_len = ReadBe16(slot.hdr.data() + 2);
+          const uint32_t cookie = ReadBe32(slot.hdr.data() + 4);
+          if ((slot.hdr[0] & 0xC0u) != 0 ||
+              msg_type != kStunBindingSuccessResponse ||
+              cookie != kStunMagicCookie || (msg_len & 3u) != 0 ||
+              kStunHeaderSize + static_cast<size_t>(msg_len) >
+                  kMaxStunMessageSize) {
+            slot.state = SlotState::Failed;
+          } else {
+            slot.pkt.assign(kStunHeaderSize + static_cast<size_t>(msg_len), 0);
+            std::memcpy(slot.pkt.data(), slot.hdr.data(), kStunHeaderSize);
+            slot.body_off = kStunHeaderSize;
+            slot.state = SlotState::ReadingBody;
+          }
+        }
+      }
+
+      if (slot.state == SlotState::ReadingBody) {
+        while (slot.body_off < slot.pkt.size()) {
+          const auto n = recv(
+              slot.sock.get(),
+              reinterpret_cast<char*>(slot.pkt.data() + slot.body_off),
+#ifdef _WIN32
+              static_cast<int>(slot.pkt.size() - slot.body_off),
+#else
+              slot.pkt.size() - slot.body_off,
+#endif
+              0);
+          if (n > 0) {
+            slot.body_off += static_cast<size_t>(n);
+          } else if (n == 0) {
+            slot.state = SlotState::Failed;
+            break;
+          } else {
+            const int err = LastSocketError();
+#ifndef _WIN32
+            if (err == EINTR) continue;
+#endif
+            if (IsWouldBlock(err)) break;
+            slot.state = SlotState::Failed;
+            break;
+          }
+        }
+        if (slot.state == SlotState::ReadingBody &&
+            slot.body_off == slot.pkt.size()) {
+          StunMappedAddress mapped;
+          if (ParseStunBindingResponse(slot.pkt.data(), slot.pkt.size(),
+                                       slot.tx_id, mapped)) {
+            slot.mapped = std::move(mapped);
+            slot.state = SlotState::Succeeded;
+          } else {
+            slot.state = SlotState::Failed;
+          }
+        }
+      }
+
+      if (slot.state == SlotState::Succeeded ||
+          slot.state == SlotState::Failed) {
+        if (slot.state == SlotState::Succeeded) {
+          ordered_results[slot.target_idx] = std::move(slot.mapped);
+          ordered_locals[slot.target_idx] = {std::move(slot.local_ip),
+                                             slot.local_port};
+          ++succeeded_count;
+          if (!early_tail_armed && succeeded_count >= 3 && deferred.empty()) {
+            const auto tail_dl = Clock::now() + std::chrono::milliseconds(150);
+            if (tail_dl < loop_deadline) loop_deadline = tail_dl;
+            early_tail_armed = true;
+          }
+        }
+        active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
+        pfds.erase(pfds.begin() + static_cast<std::ptrdiff_t>(i));
+      } else {
+        ++i;
+      }
+    }
+  }
+
   size_t first_success_target_idx = targets.size();
   std::vector<StunMappedAddress> observed;
   std::unordered_set<std::string> seen_ips;
-
   for (size_t idx = 0; idx < targets.size(); ++idx) {
-    if (result.successful_servers >= 3 || IsCancelled(cancel)) break;
-    const auto now = Clock::now();
-    if (now >= total_deadline) break;
-
-    const auto rem_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(total_deadline -
-                                                              now)
-            .count();
-    const size_t left = targets.size() - idx;
-    const int64_t slice_ms = std::max<int64_t>(
-        80, std::min<int64_t>(rem_ms, rem_ms / static_cast<int64_t>(left)));
-    const auto srv_deadline =
-        std::min(total_deadline, now + std::chrono::milliseconds(slice_ms));
-
-    ++attempted_servers;
-    std::string probe_local_ip;
-    uint16_t probe_local_port = 0;
-    StunMappedAddress mapped;
-    if (!TcpStunSingleProbe(targets[idx], local_ip, selected_local_port,
-                            srv_deadline, cancel, probe_local_ip,
-                            probe_local_port, mapped)) {
-      continue;
-    }
-
+    if (!ordered_results[idx].has_value()) continue;
     if (first_success_target_idx == targets.size()) {
       first_success_target_idx = idx;
     }
-    if (selected_local_port == 0 && probe_local_port != 0) {
-      selected_local_port = probe_local_port;
+    if (result.local_ip.empty() && !ordered_locals[idx].first.empty()) {
+      result.local_ip = ordered_locals[idx].first;
     }
-    if (result.local_ip.empty() && !probe_local_ip.empty()) {
-      result.local_ip = probe_local_ip;
+    if (result.local_port == 0 && ordered_locals[idx].second != 0) {
+      result.local_port = ordered_locals[idx].second;
     }
-    if (result.local_port == 0 && probe_local_port != 0) {
-      result.local_port = probe_local_port;
-    }
-
     ++result.successful_servers;
+    const auto& mapped = *ordered_results[idx];
     if (result.mapped_ip.empty()) {
       result.mapped_ip = mapped.ip;
       result.mapped_port = mapped.port;
       seen_ips.insert(mapped.ip);
-    } else if (seen_ips.insert(mapped.ip).second) {
+    } else if (result.extra_ips.size() < 15u && seen_ips.insert(mapped.ip).second) {
       result.extra_ips.push_back(mapped.ip);
     }
-    observed.push_back(std::move(mapped));
+    observed.push_back(mapped);
   }
 
   if (result.successful_servers == 0) {
@@ -1449,6 +2077,40 @@ TcpStunProbeResult ProbeTcpStun(const std::vector<StunEndpoint>& servers,
 
     result.nat_type = TcpNatType::Symmetric;
 
+    if (!all_same_ip) {
+      // Multi-egress ECMP TCP NAT: classify per egress IP when any egress IP
+      // has >= 2 observations (preserving Cone or LinearSymmetric per egress).
+      std::map<std::string, std::vector<uint16_t>> by_ip;
+      for (const auto& obs : observed) {
+        by_ip[obs.ip].push_back(obs.port);
+      }
+      for (const auto& [ip, ports] : by_ip) {
+        if (ports.size() < 2) continue;
+        bool ip_stable = true;
+        for (size_t i = 1; i < ports.size(); ++i) {
+          ip_stable &= (ports[i] == ports[0]);
+        }
+        if (ip_stable) {
+          result.nat_type = TcpNatType::Cone;
+          result.mapped_ip = ip;
+          result.mapped_port = ports[0];
+          return result;
+        }
+        if (ports.size() >= 3) {
+          const auto est = EstimateRobustPortStep(ports, 64, 64);
+          if (est.linear) {
+            result.nat_type = TcpNatType::LinearSymmetric;
+            result.mapped_ip = ip;
+            result.mapped_port = ports.back();
+            result.port_step = est.step;
+            result.port_jitter = est.jitter;
+            return result;
+          }
+        }
+      }
+      return result;
+    }
+
     if (all_same_ip && !IsCancelled(cancel)) {
       std::vector<uint16_t> ordered_ports;
       ordered_ports.reserve(observed.size() + 1);
@@ -1471,7 +2133,7 @@ TcpStunProbeResult ProbeTcpStun(const std::vector<StunEndpoint>& servers,
             const auto extra_deadline =
                 std::min(total_deadline,
                          now + std::chrono::milliseconds(
-                                   std::min<int64_t>(rem_ms, 350)));
+                                   std::min<int64_t>(rem_ms, 500)));
             std::string extra_local_ip;
             uint16_t extra_local_port = 0;
             StunMappedAddress extra_mapped;
@@ -1482,7 +2144,8 @@ TcpStunProbeResult ProbeTcpStun(const std::vector<StunEndpoint>& servers,
                 ordered_ports.push_back(extra_mapped.port);
               } else {
                 all_same_ip = false;
-                if (seen_ips.insert(extra_mapped.ip).second) {
+                if (result.extra_ips.size() < 15u &&
+                    seen_ips.insert(extra_mapped.ip).second) {
                   result.extra_ips.push_back(extra_mapped.ip);
                 }
               }
@@ -1492,29 +2155,12 @@ TcpStunProbeResult ProbeTcpStun(const std::vector<StunEndpoint>& servers,
       }
 
       if (all_same_ip && ordered_ports.size() >= 3) {
-        const int32_t d1 = static_cast<int32_t>(ordered_ports[1]) -
-                           static_cast<int32_t>(ordered_ports[0]);
-        const int32_t d2 = static_cast<int32_t>(ordered_ports[2]) -
-                           static_cast<int32_t>(ordered_ports[1]);
-        const bool same_sign = (d1 > 0 && d2 > 0) || (d1 < 0 && d2 < 0);
-        const int32_t diff = std::abs(d2 - d1);
-        const int32_t avg_step = (d1 + d2) / 2;
-
-        if (d1 != 0 && d2 != 0 && same_sign) {
-          if (diff <= 4 && std::abs(avg_step) >= 1 &&
-              std::abs(avg_step) <= 64) {
-            result.nat_type = TcpNatType::LinearSymmetric;
-            result.port_step = avg_step;
-            result.port_jitter = diff;
-            result.mapped_port = ordered_ports.back();
-          } else if (std::abs(d1) >= 1 && std::abs(d1) <= 16 &&
-                     std::abs(d2) >= 1 && std::abs(d2) <= 64) {
-            result.nat_type = TcpNatType::LinearSymmetric;
-            result.port_step = (std::abs(d1) <= std::abs(d2)) ? d1 : d2;
-            result.port_jitter =
-                std::max<int32_t>(2, std::min<int32_t>(diff, 8));
-            result.mapped_port = ordered_ports.back();
-          }
+        const auto est = EstimateRobustPortStep(ordered_ports, 64, 64);
+        if (est.linear) {
+          result.nat_type = TcpNatType::LinearSymmetric;
+          result.port_step = est.step;
+          result.port_jitter = est.jitter;
+          result.mapped_port = ordered_ports.back();
         }
       }
     }
@@ -1537,114 +2183,119 @@ HairpinProbeResult ProbeNatHairpinning(
   const int local_family = DetectLocalIpFamily(local_ip);
   if (local_family < 0 || local_family == AF_INET6) return result;
 
-  ScopedSocket sock = CreateBoundUdpSocket(AF_INET, local_ip, 0);
-  if (!sock.valid()) return result;
-
-  std::vector<ResolvedAddr> resolved_servers;
-  std::unordered_set<std::string> seen_servers;
-  for (const auto& ep : servers) {
-    if (IsCancelled(cancel) || resolved_servers.size() >= 3) break;
-    std::vector<ResolvedAddr> addrs;
-    if (!ResolveEndpoint(ep, AF_INET, SOCK_DGRAM, addrs, 1)) {
-      continue;
-    }
-    for (auto& a : addrs) {
-      if (resolved_servers.size() >= 3) break;
-      if (seen_servers.insert(a.Key()).second) {
-        resolved_servers.push_back(std::move(a));
-      }
-    }
-  }
-  if (resolved_servers.empty() || IsCancelled(cancel)) return result;
+  // Cross-socket hairpin test (RFC 4787 REQ-9 / endpoint-dependent hairpin):
+  // allocate TWO distinct local UDP sockets and probe each other's external
+  // srflx mapping using distinct SipHash-signed tokens.
+  ScopedSocket sock_a = CreateBoundUdpSocket(AF_INET, local_ip, 0);
+  ScopedSocket sock_b = CreateBoundUdpSocket(AF_INET, local_ip, 0);
+  if (!sock_a.valid() || !sock_b.valid()) return result;
 
   using Clock = std::chrono::steady_clock;
-  const uint32_t effective_timeout = (timeout_ms > 0) ? timeout_ms : 250u;
-  const uint32_t stun_budget_ms = std::min<uint32_t>(effective_timeout, 400u);
-  const auto stun_deadline =
-      Clock::now() + std::chrono::milliseconds(stun_budget_ms);
+  const uint32_t effective_timeout = (timeout_ms > 0) ? timeout_ms : 400u;
 
-  for (size_t i = 0; i < resolved_servers.size() && !IsCancelled(cancel); ++i) {
+  std::vector<std::pair<StunEndpoint, ResolvedAddr>> resolved_batch;
+  ResolveEndpointsBatch(servers, AF_INET, SOCK_DGRAM, 3,
+                        std::min<uint32_t>(std::max<uint32_t>(effective_timeout, 500u),
+                                           kMaxDnsResolveTimeoutMs),
+                        cancel, resolved_batch);
+  if (resolved_batch.empty() || IsCancelled(cancel)) return result;
+
+  bool all_loopback = true;
+  for (const auto& [ep, srv] : resolved_batch) {
+    (void)ep;
+    all_loopback &= IsLoopbackSockAddr(srv.addr);
+  }
+  const uint32_t stun_budget_ms =
+      all_loopback ? std::max<uint32_t>(effective_timeout, 250u)
+                   : std::max<uint32_t>(effective_timeout, 800u);
+
+  const auto stun_start = Clock::now();
+  const auto stun_deadline =
+      stun_start + std::chrono::milliseconds(stun_budget_ms);
+
+  struct StunInFlight {
+    int sock_idx = 0;
+    Clock::time_point sent_at;
+  };
+  struct HairpinTxHash {
+    size_t operator()(const std::array<uint8_t, 12>& tx) const noexcept {
+      uint64_t h = 14695981039346656037ULL;
+      for (uint8_t b : tx) {
+        h ^= static_cast<uint64_t>(b);
+        h *= 1099511628211ULL;
+      }
+      return static_cast<size_t>(h);
+    }
+  };
+  std::unordered_map<std::array<uint8_t, 12>, StunInFlight, HairpinTxHash>
+      stun_inflight;
+  StunMappedAddress mapped_a;
+  StunMappedAddress mapped_b;
+  uint32_t max_stun_rtt_ms = 0;
+
+  SocketHandle socks[2] = {sock_a.get(), sock_b.get()};
+  auto send_stun_wave = [&]() {
+    for (int s_idx = 0; s_idx < 2; ++s_idx) {
+      if ((s_idx == 0 && mapped_a.valid()) ||
+          (s_idx == 1 && mapped_b.valid())) {
+        continue;
+      }
+      for (const auto& [ep, srv] : resolved_batch) {
+        (void)ep;
+        const auto tx_id = GenerateTxId();
+        const auto req = BuildStunBindingRequest(tx_id, false, false);
+        if (req.empty()) continue;
+        const auto now = Clock::now();
+        const auto sent = sendto(
+            socks[s_idx], reinterpret_cast<const char*>(req.data()),
+#ifdef _WIN32
+            static_cast<int>(req.size()),
+#else
+            req.size(),
+#endif
+            0, reinterpret_cast<const sockaddr*>(&srv.addr), srv.len);
+        if (sent >= 0 && static_cast<size_t>(sent) == req.size()) {
+          stun_inflight.emplace(tx_id, StunInFlight{s_idx, now});
+        }
+      }
+    }
+  };
+
+  send_stun_wave();
+  const auto stun_retry_at =
+      stun_start + std::chrono::milliseconds(std::min<uint32_t>(200u, stun_budget_ms / 2));
+  bool stun_retried = false;
+
+  std::array<uint8_t, 1500> recv_buf{};
+  while (!IsCancelled(cancel) && (!mapped_a.valid() || !mapped_b.valid())) {
     const auto now = Clock::now();
     if (now >= stun_deadline) break;
+    if (!stun_retried && now >= stun_retry_at) {
+      send_stun_wave();
+      stun_retried = true;
+    }
     const auto rem_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(stun_deadline -
                                                               now)
             .count();
-    if (rem_ms <= 0) break;
-    const size_t left = resolved_servers.size() - i;
-    const uint32_t per_server_ms = static_cast<uint32_t>(
-        std::min<int64_t>(rem_ms, std::max<int64_t>(50, rem_ms /
-                                                            static_cast<int64_t>(
-                                                                left))));
-    StunMappedAddress mapped;
-    std::string from_ip;
-    uint16_t from_port = 0;
-    if (UdpStunExchange(sock.get(), resolved_servers[i], false, false,
-                        per_server_ms, per_server_ms >= 100u, cancel, mapped,
-                        from_ip, from_port)) {
-      result.mapped = std::move(mapped);
-      break;
-    }
-  }
-
-  if (!result.mapped.valid() || IsCancelled(cancel)) {
-    return result;
-  }
-
-  sockaddr_in target_addr{};
-  target_addr.sin_family = AF_INET;
-  target_addr.sin_port = htons(result.mapped.port);
-  if (inet_pton(AF_INET, result.mapped.ip.c_str(), &target_addr.sin_addr) !=
-      1) {
-    return result;
-  }
-
-  const auto payload = GenerateHairpinPayload();
-  auto send_probe = [&]() -> bool {
-    const auto sent = sendto(
-        sock.get(), reinterpret_cast<const char*>(payload.data()),
-#ifdef _WIN32
-        static_cast<int>(payload.size()),
-#else
-        payload.size(),
-#endif
-        0, reinterpret_cast<const sockaddr*>(&target_addr),
-        static_cast<socklen_t>(sizeof(target_addr)));
-    return sent >= 0 && static_cast<size_t>(sent) == payload.size();
-  };
-
-  const auto hairpin_start = Clock::now();
-  const auto hairpin_deadline =
-      hairpin_start + std::chrono::milliseconds(effective_timeout);
-  const auto second_send_at = hairpin_start + std::chrono::milliseconds(25);
-
-  (void)send_probe();
-  bool sent_second = false;
-
-  std::array<uint8_t, 1500> recv_buf{};
-  while (!IsCancelled(cancel)) {
-    const auto now = Clock::now();
-    if (now >= hairpin_deadline) break;
-
-    if (!sent_second && now >= second_send_at) {
-      (void)send_probe();
-      sent_second = true;
-    }
-
-    const auto after_send = Clock::now();
-    if (after_send >= hairpin_deadline) break;
-
-    auto wake_at = hairpin_deadline;
-    if (!sent_second && second_send_at < wake_at) {
-      wake_at = second_send_at;
-    }
-    const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            wake_at - after_send)
-                            .count();
     const int wait_ms =
         static_cast<int>(std::min<int64_t>(std::max<int64_t>(rem_ms, 1), 25));
 
-    const int ready = PollSocket(sock.get(), POLLIN, wait_ms);
+#ifdef _WIN32
+    WSAPOLLFD pfds[2] = {};
+    pfds[0].fd = socks[0];
+    pfds[0].events = POLLIN;
+    pfds[1].fd = socks[1];
+    pfds[1].events = POLLIN;
+    const int ready = WSAPoll(pfds, 2, wait_ms);
+#else
+    struct pollfd pfds[2] = {};
+    pfds[0].fd = socks[0];
+    pfds[0].events = POLLIN;
+    pfds[1].fd = socks[1];
+    pfds[1].events = POLLIN;
+    const int ready = poll(pfds, 2, wait_ms);
+#endif
     if (ready < 0) {
 #ifndef _WIN32
       if (LastSocketError() == EINTR) continue;
@@ -1653,33 +2304,195 @@ HairpinProbeResult ProbeNatHairpinning(
     }
     if (ready == 0) continue;
 
-    while (!IsCancelled(cancel)) {
-      sockaddr_storage from{};
-      socklen_t from_len = static_cast<socklen_t>(sizeof(from));
-      const auto n = recvfrom(
-          sock.get(), reinterpret_cast<char*>(recv_buf.data()),
+    for (int s_idx = 0; s_idx < 2; ++s_idx) {
+      if ((pfds[s_idx].revents & POLLIN) == 0) continue;
+      while (!IsCancelled(cancel)) {
+        sockaddr_storage from{};
+        socklen_t from_len = static_cast<socklen_t>(sizeof(from));
+        const auto n = recvfrom(
+            socks[s_idx], reinterpret_cast<char*>(recv_buf.data()),
 #ifdef _WIN32
-          static_cast<int>(recv_buf.size()),
+            static_cast<int>(recv_buf.size()),
 #else
-          recv_buf.size(),
+            recv_buf.size(),
 #endif
-          0, reinterpret_cast<sockaddr*>(&from), &from_len);
-      if (n < 0) {
-        const int err = LastSocketError();
-        if (IsWouldBlock(err)) break;
-        if (IsTransientUdpRecvError(err)) continue;
-        break;
+            0, reinterpret_cast<sockaddr*>(&from), &from_len);
+        if (n < 0) {
+          const int err = LastSocketError();
+          if (IsWouldBlock(err)) break;
+          if (IsTransientUdpRecvError(err)) continue;
+          break;
+        }
+        if (static_cast<size_t>(n) < kStunHeaderSize) continue;
+        std::array<uint8_t, 12> resp_tx{};
+        std::memcpy(resp_tx.data(), recv_buf.data() + 8, resp_tx.size());
+        auto it = stun_inflight.find(resp_tx);
+        if (it == stun_inflight.end() || it->second.sock_idx != s_idx) continue;
+        StunMappedAddress m;
+        if (ParseStunBindingResponse(recv_buf.data(), static_cast<size_t>(n),
+                                     resp_tx, m)) {
+          const auto rtt =
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  Clock::now() - it->second.sent_at)
+                  .count();
+          max_stun_rtt_ms = std::max<uint32_t>(
+              max_stun_rtt_ms,
+              static_cast<uint32_t>(std::max<int64_t>(0, rtt)));
+          if (s_idx == 0 && !mapped_a.valid()) mapped_a = std::move(m);
+          if (s_idx == 1 && !mapped_b.valid()) mapped_b = std::move(m);
+          stun_inflight.erase(it);
+        }
       }
-      if (static_cast<size_t>(n) == payload.size() &&
-          std::memcmp(recv_buf.data(), payload.data(), payload.size()) == 0) {
-        const auto elapsed =
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                Clock::now() - hairpin_start)
-                .count();
-        result.state = HairpinState::Supported;
-        result.rtt_ms =
-            static_cast<uint32_t>(std::max<int64_t>(0, elapsed));
-        return result;
+    }
+  }
+
+  if (mapped_a.valid()) result.mapped = mapped_a;
+  if (!mapped_a.valid() || !mapped_b.valid() || IsCancelled(cancel)) {
+    return result;
+  }
+
+  sockaddr_in target_a{};
+  target_a.sin_family = AF_INET;
+  target_a.sin_port = htons(mapped_a.port);
+  sockaddr_in target_b{};
+  target_b.sin_family = AF_INET;
+  target_b.sin_port = htons(mapped_b.port);
+  if (inet_pton(AF_INET, mapped_a.ip.c_str(), &target_a.sin_addr) != 1 ||
+      inet_pton(AF_INET, mapped_b.ip.c_str(), &target_b.sin_addr) != 1) {
+    return result;
+  }
+
+  const uint64_t mac_k0 = NextRandomU64();
+  const uint64_t mac_k1 = NextRandomU64();
+  const auto token_a_to_b = GenerateSignedHairpinPayload(mac_k0, mac_k1, 1);
+  const auto token_b_to_a = GenerateSignedHairpinPayload(mac_k0, mac_k1, 2);
+
+  auto send_pair = [&]() {
+    (void)sendto(
+        sock_a.get(), reinterpret_cast<const char*>(token_a_to_b.data()),
+#ifdef _WIN32
+        static_cast<int>(token_a_to_b.size()),
+#else
+        token_a_to_b.size(),
+#endif
+        0, reinterpret_cast<const sockaddr*>(&target_b),
+        static_cast<socklen_t>(sizeof(target_b)));
+    (void)sendto(
+        sock_b.get(), reinterpret_cast<const char*>(token_b_to_a.data()),
+#ifdef _WIN32
+        static_cast<int>(token_b_to_a.size()),
+#else
+        token_b_to_a.size(),
+#endif
+        0, reinterpret_cast<const sockaddr*>(&target_a),
+        static_cast<socklen_t>(sizeof(target_a)));
+  };
+
+  // Dynamic hairpin timeout: >= max(400ms, 3 * stun_rtt) to avoid false
+  // Unsupported on high-latency WAN links while respecting caller cancellation.
+  const uint32_t dynamic_wait_ms = std::min<uint32_t>(
+      2500u,
+      std::max<uint32_t>({effective_timeout, 400u, max_stun_rtt_ms * 3u}));
+  const auto hairpin_start = Clock::now();
+  const auto hairpin_deadline =
+      hairpin_start + std::chrono::milliseconds(dynamic_wait_ms);
+  constexpr uint32_t kRetransmitMs[] = {25u, 120u, 260u};
+  size_t next_retransmit = 0;
+
+  send_pair();
+  bool b_received_from_a = false;
+  bool a_received_from_b = false;
+
+  while (!IsCancelled(cancel)) {
+    const auto now = Clock::now();
+    if (now >= hairpin_deadline) break;
+
+    if (next_retransmit < 3 &&
+        now >= hairpin_start +
+                   std::chrono::milliseconds(kRetransmitMs[next_retransmit])) {
+      send_pair();
+      ++next_retransmit;
+    }
+
+    const auto after_send = Clock::now();
+    if (after_send >= hairpin_deadline) break;
+
+    auto wake_at = hairpin_deadline;
+    if (next_retransmit < 3) {
+      const auto rt =
+          hairpin_start +
+          std::chrono::milliseconds(kRetransmitMs[next_retransmit]);
+      if (rt < wake_at) wake_at = rt;
+    }
+    const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            wake_at - after_send)
+                            .count();
+    const int wait_ms =
+        static_cast<int>(std::min<int64_t>(std::max<int64_t>(rem_ms, 1), 25));
+
+#ifdef _WIN32
+    WSAPOLLFD pfds[2] = {};
+    pfds[0].fd = sock_a.get();
+    pfds[0].events = POLLIN;
+    pfds[1].fd = sock_b.get();
+    pfds[1].events = POLLIN;
+    const int ready = WSAPoll(pfds, 2, wait_ms);
+#else
+    struct pollfd pfds[2] = {};
+    pfds[0].fd = sock_a.get();
+    pfds[0].events = POLLIN;
+    pfds[1].fd = sock_b.get();
+    pfds[1].events = POLLIN;
+    const int ready = poll(pfds, 2, wait_ms);
+#endif
+    if (ready < 0) {
+#ifndef _WIN32
+      if (LastSocketError() == EINTR) continue;
+#endif
+      break;
+    }
+    if (ready == 0) continue;
+
+    for (int s_idx = 0; s_idx < 2; ++s_idx) {
+      if ((pfds[s_idx].revents & POLLIN) == 0) continue;
+      while (!IsCancelled(cancel)) {
+        sockaddr_storage from{};
+        socklen_t from_len = static_cast<socklen_t>(sizeof(from));
+        const auto n = recvfrom(
+            socks[s_idx], reinterpret_cast<char*>(recv_buf.data()),
+#ifdef _WIN32
+            static_cast<int>(recv_buf.size()),
+#else
+            recv_buf.size(),
+#endif
+            0, reinterpret_cast<sockaddr*>(&from), &from_len);
+        if (n < 0) {
+          const int err = LastSocketError();
+          if (IsWouldBlock(err)) break;
+          if (IsTransientUdpRecvError(err)) continue;
+          break;
+        }
+        if (s_idx == 0 &&
+            VerifySignedHairpinPayload(recv_buf.data(), static_cast<size_t>(n),
+                                       token_b_to_a, mac_k0, mac_k1, 2)) {
+          a_received_from_b = true;
+        } else if (s_idx == 1 &&
+                   VerifySignedHairpinPayload(recv_buf.data(),
+                                              static_cast<size_t>(n),
+                                              token_a_to_b, mac_k0, mac_k1,
+                                              1)) {
+          b_received_from_a = true;
+        }
+        if (a_received_from_b && b_received_from_a) {
+          const auto elapsed =
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  Clock::now() - hairpin_start)
+                  .count();
+          result.state = HairpinState::Supported;
+          result.rtt_ms =
+              static_cast<uint32_t>(std::max<int64_t>(0, elapsed));
+          return result;
+        }
       }
     }
   }
@@ -1726,34 +2539,32 @@ ConcurrentStunProbeResult ProbeStunConcurrent(
     size_t next_try = 0;
   };
 
-  constexpr size_t kMaxServers = 8;
-  constexpr size_t kMaxTries = 3;
-  constexpr uint32_t kTryDelaysMs[kMaxTries] = {0u, 100u, 200u};
+  constexpr size_t kMaxServers = 16;
+  constexpr size_t kMaxTries = 4;
+  constexpr uint32_t kTryDelaysMs[kMaxTries] = {0u, 250u, 750u, 1500u};
+
+  const uint32_t effective_timeout = timeout_ms > 0 ? timeout_ms : 1500u;
+
+  std::vector<std::pair<StunEndpoint, ResolvedAddr>> resolved_batch;
+  ResolveEndpointsBatch(servers, local_family, SOCK_DGRAM, kMaxServers,
+                        std::min<uint32_t>(effective_timeout,
+                                           kMaxDnsResolveTimeoutMs),
+                        cancel, resolved_batch);
 
   int socket_family = local_family;
   std::vector<ConcurrentTarget> targets;
-  targets.reserve(kMaxServers);
-  std::unordered_set<std::string> seen_targets;
-
-  for (const auto& ep : servers) {
-    if (targets.size() >= kMaxServers || IsCancelled(cancel)) break;
-    std::vector<ResolvedAddr> resolved;
-    if (!ResolveEndpoint(ep, socket_family, SOCK_DGRAM, resolved, 1)) {
+  targets.reserve(std::min<size_t>(kMaxServers, resolved_batch.size()));
+  for (auto& [ep, r] : resolved_batch) {
+    if (targets.size() >= kMaxServers) break;
+    if (socket_family == AF_UNSPEC) {
+      socket_family = r.addr.ss_family;
+    } else if (r.addr.ss_family != socket_family) {
       continue;
     }
-    for (auto& r : resolved) {
-      if (targets.size() >= kMaxServers) break;
-      if (socket_family == AF_UNSPEC) {
-        socket_family = r.addr.ss_family;
-      } else if (r.addr.ss_family != socket_family) {
-        continue;
-      }
-      if (!seen_targets.insert(r.Key()).second) continue;
-      ConcurrentTarget ct;
-      ct.endpoint = ep;
-      ct.resolved = std::move(r);
-      targets.push_back(std::move(ct));
-    }
+    ConcurrentTarget ct;
+    ct.endpoint = std::move(ep);
+    ct.resolved = std::move(r);
+    targets.push_back(std::move(ct));
   }
 
   if (targets.empty() || socket_family == AF_UNSPEC || IsCancelled(cancel)) {
@@ -1783,7 +2594,6 @@ ConcurrentStunProbeResult ProbeStunConcurrent(
       in_flight;
   in_flight.reserve(targets.size() * kMaxTries);
 
-  const uint32_t effective_timeout = timeout_ms > 0 ? timeout_ms : 1500u;
   const size_t effective_enough =
       (enough_servers == 0) ? targets.size()
                             : std::min(enough_servers, targets.size());
@@ -1794,6 +2604,7 @@ ConcurrentStunProbeResult ProbeStunConcurrent(
   size_t distinct_responded = 0;
   uint32_t max_observed_rtt_ms = 0;
   uint32_t seq_counter = 0;
+  std::unordered_set<std::string> observed_ip_set;
 
   std::array<uint8_t, 1500> recv_buf{};
 
@@ -1801,7 +2612,7 @@ ConcurrentStunProbeResult ProbeStunConcurrent(
     const auto now = Clock::now();
     if (now >= deadline || distinct_responded >= targets.size()) break;
 
-    // Transmit any scheduled staggered probes whose send time has arrived.
+    // Transmit any scheduled exponential backoff probes whose send time arrived.
     auto next_send_at = deadline;
     for (size_t i = 0; i < targets.size(); ++i) {
       auto& t = targets[i];
@@ -1903,6 +2714,7 @@ ConcurrentStunProbeResult ProbeStunConcurrent(
         max_observed_rtt_ms = rtt_ms;
       }
 
+      observed_ip_set.insert(mapped.ip);
       StunServerObservation obs;
       obs.server = targets[target_idx].endpoint;
       obs.server_ip = targets[target_idx].resolved.ip;
@@ -1915,8 +2727,9 @@ ConcurrentStunProbeResult ProbeStunConcurrent(
         break;
       }
       if (!early_stop_armed && distinct_responded >= effective_enough) {
+        const uint32_t min_tail = (observed_ip_set.size() > 1) ? 100u : 50u;
         const uint32_t tail_ms = std::clamp<uint32_t>(
-            max_observed_rtt_ms * 2u, 50u, 300u);
+            max_observed_rtt_ms * 2u, min_tail, 350u);
         const auto early_deadline =
             recv_time + std::chrono::milliseconds(tail_ms);
         if (early_deadline < deadline) {
@@ -1972,7 +2785,7 @@ ConcurrentStunProbeResult ProbeStunConcurrent(
     std::unordered_set<std::string> seen_ips;
     seen_ips.insert(result.best_mapped.ip);
     for (const auto& obs : result.observations) {
-      if (result.extra_ips.size() >= 3u) break;
+      if (result.extra_ips.size() >= 15u) break;
       if (obs.mapped.ip.empty()) continue;
       if (!IsPublicAddressForPunch(obs.mapped.ip)) continue;
       if (seen_ips.insert(obs.mapped.ip).second) {
@@ -2056,7 +2869,15 @@ bool ProbeSingleCaptivePortalTarget(
 
   std::vector<ResolvedAddr> addrs;
   StunEndpoint ep{target.host, target.port};
-  if (!ResolveEndpoint(ep, AF_UNSPEC, SOCK_STREAM, addrs, 2)) {
+  const auto dns_rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              deadline - Clock::now())
+                              .count();
+  if (dns_rem_ms <= 0 ||
+      !ResolveEndpoint(
+          ep, AF_UNSPEC, SOCK_STREAM, addrs, 2,
+          static_cast<uint32_t>(std::min<int64_t>(dns_rem_ms,
+                                                  kMaxDnsResolveTimeoutMs)),
+          cancel)) {
     return false;
   }
 
@@ -2393,27 +3214,27 @@ NatDepthProbeResult ProbeNatDepth(
     const std::atomic<bool>* cancel) {
   NatDepthProbeResult empty_res;
   if (servers.empty() || max_hops == 0 || IsCancelled(cancel)) return empty_res;
-  const uint8_t bounded_hops = std::clamp<uint8_t>(max_hops, 1, 8);
-  const uint32_t total_budget = timeout_ms > 0 ? timeout_ms : 450u;
+  const uint8_t bounded_hops = std::clamp<uint8_t>(max_hops, 1, 10);
+  const uint32_t total_budget = timeout_ms > 0 ? timeout_ms : 600u;
 
   ScopedWsa wsa;
   if (!wsa.ok()) return empty_res;
 
-  // Resolve the first public IPv4 target from our STUN endpoints.
+  // Resolve the first public IPv4 target from our STUN endpoints with bounded DNS.
   ResolvedAddr target{};
   bool have_target = false;
-  for (const auto& ep : servers) {
-    if (IsCancelled(cancel)) return empty_res;
-    std::vector<ResolvedAddr> resolved;
-    if (!ResolveEndpoint(ep, AF_INET, SOCK_DGRAM, resolved, 1)) continue;
-    for (const auto& r : resolved) {
-      if (r.addr.ss_family == AF_INET) {
-        target = r;
-        have_target = true;
-        break;
-      }
+  std::vector<std::pair<StunEndpoint, ResolvedAddr>> resolved_batch;
+  ResolveEndpointsBatch(servers, AF_INET, SOCK_DGRAM, 2,
+                        std::min<uint32_t>(total_budget,
+                                           kMaxDnsResolveTimeoutMs),
+                        cancel, resolved_batch);
+  for (const auto& [ep, r] : resolved_batch) {
+    (void)ep;
+    if (r.addr.ss_family == AF_INET) {
+      target = r;
+      have_target = true;
+      break;
     }
-    if (have_target) break;
   }
   if (!have_target) return empty_res;
 
@@ -2422,52 +3243,88 @@ NatDepthProbeResult ProbeNatDepth(
   std::vector<std::string> hops(bounded_hops);
 
 #if defined(__linux__)
-  ScopedSocket sock = CreateBoundUdpSocket(AF_INET, local_ip, 0);
-  if (!sock.valid()) return empty_res;
-  int recverr = 1;
-  if (setsockopt(sock.get(), IPPROTO_IP, IP_RECVERR, &recverr,
-                 sizeof(recverr)) != 0) {
-    return empty_res;
-  }
+  // Parallel/staggered IP_RECVERR sockets (one per TTL 1..bounded_hops) so
+  // up to 10 hops resolve in ~1 RTT instead of sequential per-hop timeouts.
+  std::vector<ScopedSocket> hop_socks;
+  hop_socks.reserve(bounded_hops);
+  std::vector<uint8_t> hop_ttls;
+  hop_ttls.reserve(bounded_hops);
   const uint8_t probe_bytes[12] = {0x7a, 0x11, 0x4d, 0x52, 0x4e, 0x44,
                                    0x01, 0x02, 0x03, 0x04, 0x05, 0x06};
   for (uint8_t ttl = 1; ttl <= bounded_hops; ++ttl) {
     if (IsCancelled(cancel)) break;
-    const auto now = Clock::now();
-    if (now >= deadline) break;
-    const int64_t rem_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
-            .count();
-    const uint8_t left = static_cast<uint8_t>(bounded_hops - ttl + 1);
-    const int hop_wait_ms = static_cast<int>(
-        std::clamp<int64_t>(rem_ms / left, 35, 160));
-
+    ScopedSocket sock = CreateBoundUdpSocket(AF_INET, local_ip, 0);
+    if (!sock.valid()) continue;
+    int recverr = 1;
     int ttl_val = static_cast<int>(ttl);
-    if (setsockopt(sock.get(), IPPROTO_IP, IP_TTL, &ttl_val,
-                   sizeof(ttl_val)) != 0) {
-      break;
+    if (setsockopt(sock.get(), IPPROTO_IP, IP_RECVERR, &recverr,
+                   sizeof(recverr)) != 0 ||
+        setsockopt(sock.get(), IPPROTO_IP, IP_TTL, &ttl_val, sizeof(ttl_val)) !=
+            0) {
+      continue;
     }
     sockaddr_in dst = *reinterpret_cast<const sockaddr_in*>(&target.addr);
     dst.sin_port = htons(static_cast<uint16_t>(33434u + ttl));
     (void)sendto(sock.get(), probe_bytes, sizeof(probe_bytes), 0,
                  reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+    hop_socks.push_back(std::move(sock));
+    hop_ttls.push_back(ttl);
+  }
+  if (hop_socks.empty()) return empty_res;
 
-    const auto hop_deadline =
-        Clock::now() + std::chrono::milliseconds(hop_wait_ms);
-    bool reached_public = false;
-    while (!IsCancelled(cancel)) {
-      const auto cur = Clock::now();
-      if (cur >= hop_deadline) break;
-      const int wait = static_cast<int>(
-          std::chrono::duration_cast<std::chrono::milliseconds>(
-              hop_deadline - cur)
-              .count());
+  std::vector<bool> hop_done(hop_socks.size(), false);
+  uint8_t public_hop_ttl = static_cast<uint8_t>(bounded_hops + 1);
+  const auto retry_at =
+      Clock::now() +
+      std::chrono::milliseconds(std::min<uint32_t>(160u, total_budget / 3u));
+  bool retried_missing = false;
+
+  while (!IsCancelled(cancel)) {
+    const auto now = Clock::now();
+    if (now >= deadline) break;
+
+    if (!retried_missing && now >= retry_at) {
+      retried_missing = true;
+      for (size_t i = 0; i < hop_socks.size(); ++i) {
+        if (hop_done[i] || hop_ttls[i] >= public_hop_ttl) continue;
+        sockaddr_in dst = *reinterpret_cast<const sockaddr_in*>(&target.addr);
+        dst.sin_port = htons(static_cast<uint16_t>(33434u + hop_ttls[i]));
+        (void)sendto(hop_socks[i].get(), probe_bytes, sizeof(probe_bytes), 0,
+                     reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+      }
+    }
+
+    std::vector<pollfd> pfds;
+    std::vector<size_t> pfd_idx;
+    pfds.reserve(hop_socks.size());
+    pfd_idx.reserve(hop_socks.size());
+    for (size_t i = 0; i < hop_socks.size(); ++i) {
+      if (hop_done[i] || hop_ttls[i] >= public_hop_ttl) continue;
       pollfd pfd{};
-      pfd.fd = sock.get();
+      pfd.fd = hop_socks[i].get();
       pfd.events = POLLERR | POLLIN;
-      const int pr = poll(&pfd, 1, std::max(1, wait));
-      if (pr <= 0) break;
-      if (pfd.revents & POLLERR) {
+      pfds.push_back(pfd);
+      pfd_idx.push_back(i);
+    }
+    if (pfds.empty()) break;
+
+    const int64_t rem_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+            .count();
+    const int wait_ms =
+        static_cast<int>(std::clamp<int64_t>(rem_ms, 1, 50));
+    const int pr = poll(pfds.data(), static_cast<nfds_t>(pfds.size()), wait_ms);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (pr == 0) continue;
+
+    for (size_t k = 0; k < pfds.size(); ++k) {
+      if (pfds[k].revents == 0) continue;
+      const size_t i = pfd_idx[k];
+      const uint8_t ttl = hop_ttls[i];
+      if (pfds[k].revents & POLLERR) {
         uint8_t err_data[64] = {};
         uint8_t cbuf[512] = {};
         iovec iov{};
@@ -2478,38 +3335,38 @@ NatDepthProbeResult ProbeNatDepth(
         msg.msg_iovlen = 1;
         msg.msg_control = cbuf;
         msg.msg_controllen = sizeof(cbuf);
-        const ssize_t rn = recvmsg(sock.get(), &msg, MSG_ERRQUEUE);
-        if (rn < 0) break;
-        for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
-             cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-          if (cmsg->cmsg_level == IPPROTO_IP &&
-              cmsg->cmsg_type == IP_RECVERR) {
-            const auto* ee =
-                reinterpret_cast<const sock_extended_err*>(CMSG_DATA(cmsg));
-            if (ee->ee_origin == SO_EE_ORIGIN_ICMP) {
-              const auto* off =
-                  reinterpret_cast<const sockaddr_in*>(SO_EE_OFFENDER(ee));
-              char ip_buf[INET_ADDRSTRLEN] = {};
-              if (off && off->sin_family == AF_INET &&
-                  inet_ntop(AF_INET, &off->sin_addr, ip_buf, sizeof(ip_buf))) {
-                hops[ttl - 1] = ip_buf;
-                if (IsPublicIpv4ForPrediction(hops[ttl - 1]) ||
-                    ee->ee_type == 3) {
-                  reached_public = true;
+        const ssize_t rn = recvmsg(hop_socks[i].get(), &msg, MSG_ERRQUEUE);
+        if (rn >= 0) {
+          for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
+               cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            if (cmsg->cmsg_level == IPPROTO_IP &&
+                cmsg->cmsg_type == IP_RECVERR) {
+              const auto* ee =
+                  reinterpret_cast<const sock_extended_err*>(CMSG_DATA(cmsg));
+              if (ee->ee_origin == SO_EE_ORIGIN_ICMP) {
+                const auto* off =
+                    reinterpret_cast<const sockaddr_in*>(SO_EE_OFFENDER(ee));
+                char ip_buf[INET_ADDRSTRLEN] = {};
+                if (off && off->sin_family == AF_INET &&
+                    inet_ntop(AF_INET, &off->sin_addr, ip_buf, sizeof(ip_buf))) {
+                  hops[ttl - 1] = ip_buf;
+                  hop_done[i] = true;
+                  if (IsPublicIpv4ForPrediction(hops[ttl - 1]) ||
+                      ee->ee_type == 3) {
+                    if (ttl < public_hop_ttl) public_hop_ttl = ttl;
+                  }
                 }
               }
             }
           }
         }
-        if (!hops[ttl - 1].empty()) break;
-      } else if (pfd.revents & POLLIN) {
+      } else if (pfds[k].revents & POLLIN) {
         uint8_t drain[64];
-        (void)recv(sock.get(), drain, sizeof(drain), 0);
-        reached_public = true;
-        break;
+        (void)recv(hop_socks[i].get(), drain, sizeof(drain), 0);
+        hop_done[i] = true;
+        if (ttl < public_hop_ttl) public_hop_ttl = ttl;
       }
     }
-    if (reached_public) break;
   }
 #elif defined(__APPLE__)
   int fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
@@ -2526,17 +3383,8 @@ NatDepthProbeResult ProbeNatDepth(
   }
   const uint16_t echo_ident =
       static_cast<uint16_t>(::getpid() & 0xffffu);
-  for (uint8_t ttl = 1; ttl <= bounded_hops; ++ttl) {
-    if (IsCancelled(cancel)) break;
-    const auto now = Clock::now();
-    if (now >= deadline) break;
-    const int64_t rem_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
-            .count();
-    const uint8_t left = static_cast<uint8_t>(bounded_hops - ttl + 1);
-    const int hop_wait_ms = static_cast<int>(
-        std::clamp<int64_t>(rem_ms / left, 35, 160));
-
+  // Staggered/parallel ICMP Echo Requests with seq = ttl (1..bounded_hops).
+  for (uint8_t ttl = 1; ttl <= bounded_hops && !IsCancelled(cancel); ++ttl) {
     int ttl_val = static_cast<int>(ttl);
     if (setsockopt(sock.get(), IPPROTO_IP, IP_TTL, &ttl_val,
                    sizeof(ttl_val)) != 0) {
@@ -2557,21 +3405,60 @@ NatDepthProbeResult ProbeNatDepth(
     dst.sin_port = 0;
     (void)sendto(sock.get(), pkt, sizeof(pkt), 0,
                  reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+  }
 
-    const auto hop_deadline =
-        Clock::now() + std::chrono::milliseconds(hop_wait_ms);
-    bool reached_public = false;
+  uint8_t public_hop_ttl = static_cast<uint8_t>(bounded_hops + 1);
+  const auto retry_at =
+      Clock::now() +
+      std::chrono::milliseconds(std::min<uint32_t>(160u, total_budget / 3u));
+  bool retried_missing = false;
+  while (!IsCancelled(cancel)) {
+    const auto cur = Clock::now();
+    if (cur >= deadline) break;
+    bool all_prior_done = (public_hop_ttl <= bounded_hops);
+    for (uint8_t t = 1; all_prior_done && t < public_hop_ttl; ++t) {
+      if (hops[t - 1].empty()) all_prior_done = false;
+    }
+    if (all_prior_done) break;
+
+    if (!retried_missing && cur >= retry_at) {
+      retried_missing = true;
+      for (uint8_t ttl = 1; ttl <= bounded_hops && ttl < public_hop_ttl &&
+                            !IsCancelled(cancel);
+           ++ttl) {
+        if (!hops[ttl - 1].empty()) continue;
+        int ttl_val = static_cast<int>(ttl);
+        if (setsockopt(sock.get(), IPPROTO_IP, IP_TTL, &ttl_val,
+                       sizeof(ttl_val)) != 0) {
+          break;
+        }
+        uint8_t pkt[16] = {};
+        pkt[0] = 8;  // ICMP Echo Request
+        pkt[1] = 0;
+        pkt[4] = static_cast<uint8_t>(echo_ident >> 8);
+        pkt[5] = static_cast<uint8_t>(echo_ident & 0xffu);
+        pkt[6] = 0;
+        pkt[7] = ttl;
+        const uint16_t csum = IcmpChecksum(pkt, sizeof(pkt));
+        pkt[2] = static_cast<uint8_t>(csum >> 8);
+        pkt[3] = static_cast<uint8_t>(csum & 0xffu);
+        sockaddr_in dst = *reinterpret_cast<const sockaddr_in*>(&target.addr);
+        dst.sin_port = 0;
+        (void)sendto(sock.get(), pkt, sizeof(pkt), 0,
+                     reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+      }
+    }
+
+    const int wait = static_cast<int>(std::clamp<int64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - cur)
+            .count(),
+        1, 50));
+    pollfd pfd{};
+    pfd.fd = sock.get();
+    pfd.events = POLLIN;
+    if (poll(&pfd, 1, wait) <= 0) continue;
+
     while (!IsCancelled(cancel)) {
-      const auto cur = Clock::now();
-      if (cur >= hop_deadline) break;
-      const int wait = static_cast<int>(
-          std::chrono::duration_cast<std::chrono::milliseconds>(
-              hop_deadline - cur)
-              .count());
-      pollfd pfd{};
-      pfd.fd = sock.get();
-      pfd.events = POLLIN;
-      if (poll(&pfd, 1, std::max(1, wait)) <= 0) break;
       uint8_t rbuf[256] = {};
       sockaddr_in from{};
       socklen_t from_len = sizeof(from);
@@ -2585,18 +3472,33 @@ NatDepthProbeResult ProbeNatDepth(
         if (ihl >= 20 && ihl + 8 <= static_cast<size_t>(rn)) off = ihl;
       }
       const uint8_t icmp_type = rbuf[off];
-      if (icmp_type == 11 || icmp_type == 0) {
+      uint8_t matched_ttl = 0;
+      if (icmp_type == 0) {
+        matched_ttl = rbuf[off + 7];
+      } else if (icmp_type == 11) {
+        // ICMP Time-Exceeded embeds outer IP header + 8 bytes of quoted ICMP.
+        const size_t inner_ip_off = off + 8;
+        if (inner_ip_off + 20 <= static_cast<size_t>(rn)) {
+          const size_t inner_ihl =
+              static_cast<size_t>(rbuf[inner_ip_off] & 0x0fu) * 4u;
+          const size_t inner_icmp_off = inner_ip_off + inner_ihl;
+          if (inner_ihl >= 20 &&
+              inner_icmp_off + 8 <= static_cast<size_t>(rn)) {
+            matched_ttl = rbuf[inner_icmp_off + 7];
+          }
+        }
+      }
+      if (matched_ttl >= 1 && matched_ttl <= bounded_hops) {
         char ip_buf[INET_ADDRSTRLEN] = {};
         if (inet_ntop(AF_INET, &from.sin_addr, ip_buf, sizeof(ip_buf))) {
-          hops[ttl - 1] = ip_buf;
-          if (icmp_type == 0 || IsPublicIpv4ForPrediction(hops[ttl - 1])) {
-            reached_public = true;
+          hops[matched_ttl - 1] = ip_buf;
+          if (icmp_type == 0 ||
+              IsPublicIpv4ForPrediction(hops[matched_ttl - 1])) {
+            if (matched_ttl < public_hop_ttl) public_hop_ttl = matched_ttl;
           }
-          break;
         }
       }
     }
-    if (reached_public) break;
   }
 #elif defined(_WIN32)
   (void)local_ip;

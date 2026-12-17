@@ -8,10 +8,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <sstream>
 
 #ifdef _WIN32
@@ -162,7 +164,7 @@ bool ParseTargetEntry(const std::string& raw, FirewallProbeTarget& out) {
   if (token.empty()) return false;
 
   std::string host;
-  uint16_t port = 53;
+  uint16_t port = 3478;
 
   if (token.front() == '[') {
     const auto close_bracket = token.find(']');
@@ -205,9 +207,22 @@ bool ParseTargetEntry(const std::string& raw, FirewallProbeTarget& out) {
   return true;
 }
 
+int DetectIpAddressFamily(const std::string& ip) {
+  const std::string clean = StripBrackets(TrimWhitespace(ip));
+  if (clean.empty()) return AF_UNSPEC;
+  in_addr v4{};
+  if (inet_pton(AF_INET, clean.c_str(), &v4) == 1) return AF_INET;
+  in6_addr v6{};
+  if (inet_pton(AF_INET6, clean.c_str(), &v6) == 1) return AF_INET6;
+  return AF_UNSPEC;
+}
+
 bool ResolveTargetAddress(const FirewallProbeTarget& target,
+                          int preferred_family,
                           sockaddr_storage& out_addr,
-                          socklen_t& out_len) {
+                          socklen_t& out_len,
+                          bool* out_family_mismatch = nullptr) {
+  if (out_family_mismatch) *out_family_mismatch = false;
   if (target.host.empty() || target.port == 0) return false;
   const std::string host = StripBrackets(TrimWhitespace(target.host));
   if (host.empty()) return false;
@@ -217,6 +232,10 @@ bool ResolveTargetAddress(const FirewallProbeTarget& target,
   // Fast path: IPv4 literal.
   in_addr ipv4{};
   if (inet_pton(AF_INET, host.c_str(), &ipv4) == 1) {
+    if (preferred_family != AF_UNSPEC && preferred_family != AF_INET) {
+      if (out_family_mismatch) *out_family_mismatch = true;
+      return false;
+    }
     auto* sin = reinterpret_cast<sockaddr_in*>(&out_addr);
     sin->sin_family = AF_INET;
     sin->sin_port = htons(target.port);
@@ -228,6 +247,10 @@ bool ResolveTargetAddress(const FirewallProbeTarget& target,
   // Fast path: IPv6 literal.
   in6_addr ipv6{};
   if (inet_pton(AF_INET6, host.c_str(), &ipv6) == 1) {
+    if (preferred_family != AF_UNSPEC && preferred_family != AF_INET6) {
+      if (out_family_mismatch) *out_family_mismatch = true;
+      return false;
+    }
     auto* sin6 = reinterpret_cast<sockaddr_in6*>(&out_addr);
     sin6->sin6_family = AF_INET6;
     sin6->sin6_port = htons(target.port);
@@ -236,30 +259,71 @@ bool ResolveTargetAddress(const FirewallProbeTarget& target,
     return true;
   }
 
-  // Fallback: DNS resolution.
-  addrinfo hints{};
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  hints.ai_protocol = IPPROTO_TCP;
+  // Fallback: bounded DNS resolution matching preferred_family.
+  struct ResolveState {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool found = false;
+    bool family_mismatch = false;
+    sockaddr_storage addr{};
+    socklen_t len = 0;
+  };
+  auto st = std::make_shared<ResolveState>();
+  const uint16_t port = target.port;
+  std::thread([st, host, port, preferred_family]() {
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
 
-  addrinfo* res = nullptr;
-  const std::string port_str = std::to_string(target.port);
-  if (getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
+    addrinfo* res = nullptr;
+    const std::string port_str = std::to_string(port);
+    bool found = false;
+    bool saw_other_family = false;
+    sockaddr_storage addr{};
+    socklen_t len = 0;
+    if (getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res) == 0 && res) {
+      for (addrinfo* cur = res; cur != nullptr; cur = cur->ai_next) {
+        if ((cur->ai_family != AF_INET && cur->ai_family != AF_INET6) ||
+            !cur->ai_addr || cur->ai_addrlen > sizeof(addr)) {
+          continue;
+        }
+        if (preferred_family != AF_UNSPEC &&
+            cur->ai_family != preferred_family) {
+          saw_other_family = true;
+          continue;
+        }
+        std::memcpy(&addr, cur->ai_addr, cur->ai_addrlen);
+        len = static_cast<socklen_t>(cur->ai_addrlen);
+        found = true;
+        break;
+      }
+      freeaddrinfo(res);
+    }
+    {
+      std::lock_guard<std::mutex> lock(st->mu);
+      st->found = found;
+      st->family_mismatch = (!found && saw_other_family);
+      st->addr = addr;
+      st->len = len;
+      st->done = true;
+    }
+    st->cv.notify_one();
+  }).detach();
+
+  std::unique_lock<std::mutex> lock(st->mu);
+  st->cv.wait_for(lock, std::chrono::milliseconds(1500),
+                  [&]() { return st->done; });
+  if (!st->done || !st->found) {
+    if (out_family_mismatch && st->done && st->family_mismatch) {
+      *out_family_mismatch = true;
+    }
     return false;
   }
-
-  bool found = false;
-  for (addrinfo* cur = res; cur != nullptr; cur = cur->ai_next) {
-    if ((cur->ai_family == AF_INET || cur->ai_family == AF_INET6) &&
-        cur->ai_addr && cur->ai_addrlen <= sizeof(out_addr)) {
-      std::memcpy(&out_addr, cur->ai_addr, cur->ai_addrlen);
-      out_len = static_cast<socklen_t>(cur->ai_addrlen);
-      found = true;
-      break;
-    }
-  }
-  freeaddrinfo(res);
-  return found;
+  out_addr = st->addr;
+  out_len = st->len;
+  return true;
 }
 
 void TryBindLocalSource(SocketHandle sock, int family,
@@ -293,6 +357,7 @@ struct TargetProbeOutcome {
   bool healthy = false;
   bool refused = false;
   bool timed_out = false;
+  bool skipped_family = false;
   int err = 0;
 };
 
@@ -328,6 +393,7 @@ void ProbeTargetsConcurrent(const std::string& local_ip,
     pending.clear();
   };
 
+  const int preferred_family = DetectIpAddressFamily(local_ip);
   for (size_t i = 0; i < targets.size(); ++i) {
     if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
       cleanup_all();
@@ -336,9 +402,12 @@ void ProbeTargetsConcurrent(const std::string& local_ip,
 
     sockaddr_storage addr{};
     socklen_t addr_len = 0;
-    if (!ResolveTargetAddress(targets[i], addr, addr_len)) {
+    bool family_mismatch = false;
+    if (!ResolveTargetAddress(targets[i], preferred_family, addr, addr_len,
+                              &family_mismatch)) {
       outcomes[i].done = true;
-      outcomes[i].err = EINVAL;
+      outcomes[i].skipped_family = family_mismatch;
+      outcomes[i].err = family_mismatch ? 0 : EINVAL;
       continue;
     }
 
@@ -648,7 +717,7 @@ void PunchFirewallProbe::RunProbe(
   if (cancelled_.load(std::memory_order_acquire)) return;
 
   FirewallProbeResult final_result;
-  final_result.total_targets = config_.targets.size();
+  size_t tested_targets = 0;
   std::ostringstream detail;
 
   for (size_t i = 0; i < config_.targets.size(); ++i) {
@@ -656,6 +725,11 @@ void PunchFirewallProbe::RunProbe(
     const auto& t = config_.targets[i];
     const auto& o = outcomes[i];
     detail << t.host << ":" << t.port << "=";
+    if (o.skipped_family) {
+      detail << "skipped-family";
+      continue;
+    }
+    ++tested_targets;
     if (o.healthy && !o.refused) {
       ++final_result.reachable_targets;
       detail << "connected";
@@ -670,10 +744,18 @@ void PunchFirewallProbe::RunProbe(
     }
   }
 
-  final_result.state =
-      (final_result.reachable_targets == 0 && final_result.refused_targets == 0)
-          ? FirewallProbeState::Blocked
-          : FirewallProbeState::Healthy;
+  final_result.total_targets = tested_targets;
+  // Never falsely classify as Blocked when zero targets matched the active
+  // address family (e.g., IPv6-only host with IPv4-only targets).
+  if (tested_targets == 0) {
+    final_result.state = FirewallProbeState::Healthy;
+  } else {
+    final_result.state =
+        (final_result.reachable_targets == 0 &&
+         final_result.refused_targets == 0)
+            ? FirewallProbeState::Blocked
+            : FirewallProbeState::Healthy;
+  }
   final_result.detail = detail.str();
 
   {

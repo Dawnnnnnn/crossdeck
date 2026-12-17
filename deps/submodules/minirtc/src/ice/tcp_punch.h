@@ -48,6 +48,7 @@ struct TcpPunchConfig {
   bool enable_low_ttl_prewarm = false;
   uint8_t low_ttl_hops = 3;
   int32_t peer_port_step = 0;          // Non-zero when peer is TCP LinearSymmetric: expand predicted target ports
+  uint32_t estimated_rtt_ms = 0;       // Optional control/path RTT hint for sizing connect_timeout_ms >= max(1800ms, 4*rtt)
 };
 
 struct TcpPunchResult {
@@ -59,6 +60,8 @@ struct TcpPunchResult {
   uint16_t remote_port = 0;
   bool via_accept = false;
   bool low_ttl_prewarmed = false;
+  uint32_t rst_backoffs = 0;
+  uint32_t connect_attempts = 0;
   std::string error;
 };
 

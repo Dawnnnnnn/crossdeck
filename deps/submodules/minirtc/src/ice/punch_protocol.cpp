@@ -139,7 +139,7 @@ bool V2Budget(const Json& j) {
          Number(j["ctrl"], 1, 256) && Number(j["prom"], 1, 16);
 }
 bool ExtraIpList(const Json& j) {
-  if (!j.is_array() || j.size() > 3) return false;
+  if (!j.is_array() || j.size() > 15) return false;
   for (const auto& item : j) {
     if (!AnyIp(item)) return false;
   }
@@ -189,10 +189,11 @@ bool Schema(Kind kind, const Json& j) {
         if (!FieldsWithOptional(j,
                                 {"base", "samples", "budget", "v2_budget",
                                  "remaining_ms", "mode", "candidates"},
-                                {"tcp"}) ||
+                                {"tcp", "udp_blocked"}) ||
             !Budget(j["budget"]) || !V2Budget(j["v2_budget"]) ||
             !Number(j["remaining_ms"], 1, 300000) ||
-            (j.contains("tcp") && !V2TcpInfo(j["tcp"])))
+            (j.contains("tcp") && !V2TcpInfo(j["tcp"])) ||
+            (j.contains("udp_blocked") && !BoolField(j["udp_blocked"])))
           return false;
         const auto& base = j["base"];
         if (!Fields(base, {"ip", "port", "socket", "foundation", "component"}) ||
@@ -213,7 +214,9 @@ bool Schema(Kind kind, const Json& j) {
             return false;
         const auto& candidates = j["candidates"];
         if (!candidates.is_array() || candidates.size() > 4) return false;
-        if (candidates.empty() && !j.contains("tcp")) return false;
+        if (candidates.empty() && !j.contains("tcp") &&
+            !j.value("udp_blocked", false))
+          return false;
         for (const auto& c : candidates)
           if (!V2CandidateGroup(c)) return false;
         return true;
@@ -286,7 +289,7 @@ bool Schema(Kind kind, const Json& j) {
                Number(j["target_port_count"], 1, 1024) &&
                Number(j["linear_port_count"], 0, 256) &&
                Number(j["probe_pps"], 1, 400) &&
-               Number(j["epoch_ms"], 2000, 60000) &&
+               Number(j["epoch_ms"], 500, 60000) &&
                Number(j["pool_rotate_ms"], 1000, 60000) &&
                Number(j["port_reroll_ms"], 5000, 180000) &&
                Number(j["linear_fallback_ms"], 1000, 30000) &&
@@ -317,9 +320,10 @@ bool Schema(Kind kind, const Json& j) {
              HexDigest(j["offer_hello"]) && HexDigest(j["answer_hello"]);
     }
     case Kind::Ready:
-      return FieldsWithOptional(j, {"digest"}, {"budget"}) &&
+      return FieldsWithOptional(j, {"digest"}, {"budget", "prep_ms"}) &&
              HexDigest(j["digest"]) &&
-             (!j.contains("budget") || Budget(j["budget"]));
+             (!j.contains("budget") || Budget(j["budget"])) &&
+             (!j.contains("prep_ms") || Number(j["prep_ms"], 0, 60000));
     case Kind::Start:
       return FieldsWithOptional(j, {"digest"}, {"sync_ms"}) &&
              HexDigest(j["digest"]) &&
@@ -703,11 +707,12 @@ std::optional<Packet> Decode(const uint8_t* data, size_t size, const Key& key,
 }
 ReplayWindow::Result ReplayWindow::Accept(uint32_t sequence,
                                           const Bytes& bytes) {
-  if (!sequence || (sequence <= high_ && high_ - sequence >= 256))
+  if (!sequence || (sequence <= high_ && high_ - sequence >= kWindowSize))
     return Result::TooOld;
+  if (digests_.size() != kWindowSize) digests_.resize(kWindowSize);
   if (sequence > high_) {
     const uint32_t shift = sequence - high_;
-    if (shift >= 256)
+    if (shift >= kWindowSize)
       seen_.reset();
     else
       seen_ <<= shift;
@@ -716,12 +721,12 @@ ReplayWindow::Result ReplayWindow::Accept(uint32_t sequence,
   const auto offset = high_ - sequence;
   const auto hash = Sha(bytes);
   if (seen_[offset])
-    return CRYPTO_memcmp(hash.data(), digests_[sequence % 256].data(),
+    return CRYPTO_memcmp(hash.data(), digests_[sequence % kWindowSize].data(),
                          hash.size()) == 0
                ? Result::Duplicate
                : Result::Conflict;
   seen_.set(offset);
-  digests_[sequence % 256] = hash;
+  digests_[sequence % kWindowSize] = hash;
   return Result::Fresh;
 }
 }  // namespace minirtc::punch

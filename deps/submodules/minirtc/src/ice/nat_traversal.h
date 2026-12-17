@@ -138,7 +138,146 @@ struct NatMappingAnalysis {
   int port_step = 0;
   int port_jitter = 0;
   size_t samples = 0;
+  std::string dominant_mapped_ip;
 };
+
+inline uint16_t WrapPredictedPort(int64_t port, uint16_t min_port = 1024,
+                                  uint16_t max_port = 65535) {
+  const int64_t span =
+      static_cast<int64_t>(max_port) - static_cast<int64_t>(min_port) + 1;
+  if (span <= 0) return min_port;
+  int64_t offset = (port - static_cast<int64_t>(min_port)) % span;
+  if (offset < 0) offset += span;
+  return static_cast<uint16_t>(static_cast<int64_t>(min_port) + offset);
+}
+
+inline int WrappedPortDelta(uint16_t prev, uint16_t next,
+                            uint16_t min_port = 1024,
+                            uint16_t max_port = 65535) {
+  const int raw = static_cast<int>(next) - static_cast<int>(prev);
+  const int span =
+      static_cast<int>(max_port) - static_cast<int>(min_port) + 1;
+  if (span <= 0) return raw;
+  int best = raw;
+  const int wrap_up = raw + span;
+  const int wrap_down = raw - span;
+  if (std::abs(wrap_up) < std::abs(best)) best = wrap_up;
+  if (std::abs(wrap_down) < std::abs(best)) best = wrap_down;
+  return best;
+}
+
+struct RobustStepEstimate {
+  bool linear = false;
+  bool strict = false;
+  int step = 0;
+  int jitter = 0;
+  size_t inliers = 0;
+};
+
+inline RobustStepEstimate EstimateRobustPortStep(
+    const std::vector<uint16_t>& ordered_ports, int max_abs_step = 512,
+    int max_strict_step = 1024) {
+  RobustStepEstimate out;
+  if (ordered_ports.size() < 3) return out;
+  std::vector<int> diffs;
+  diffs.reserve(ordered_ports.size() - 1);
+  for (size_t i = 1; i < ordered_ports.size(); ++i) {
+    diffs.push_back(WrappedPortDelta(ordered_ports[i - 1], ordered_ports[i]));
+  }
+  const int first_step = diffs[0];
+  bool strict_linear =
+      first_step != 0 && std::abs(first_step) <= max_strict_step;
+  for (size_t i = 1; i < diffs.size(); ++i) {
+    strict_linear &= (diffs[i] == first_step);
+  }
+  if (strict_linear) {
+    out.linear = true;
+    out.strict = true;
+    out.step = first_step;
+    out.jitter = 0;
+    out.inliers = diffs.size();
+    return out;
+  }
+
+  const size_t m = diffs.size();
+  auto rel_tol = [](int step) -> int {
+    return std::max(4, std::abs(step) / 8);
+  };
+
+  if (m == 2) {
+    const int d0 = diffs[0];
+    const int d1 = diffs[1];
+    const bool same_sign = (d0 > 0 && d1 > 0) || (d0 < 0 && d1 < 0);
+    if (same_sign && std::abs(d0) <= max_abs_step &&
+        std::abs(d1) <= max_abs_step) {
+      int step = (d0 + d1) / 2;
+      if (step == 0) step = (std::abs(d0) <= std::abs(d1)) ? d0 : d1;
+      const int max_dev = std::max(std::abs(d0 - step), std::abs(d1 - step));
+      const int m2_tol = std::max(3, std::abs(step) / 8);
+      if (max_dev <= m2_tol) {
+        out.linear = true;
+        out.strict = false;
+        out.step = step;
+        out.jitter = std::min(64, std::max(1, max_dev));
+        out.inliers = 2;
+      }
+    }
+    return out;
+  }
+
+  // m >= 3: RANSAC / median consensus resistant to background port-drift spikes.
+  std::vector<int> candidates = diffs;
+  {
+    auto sorted = diffs;
+    std::sort(sorted.begin(), sorted.end());
+    candidates.push_back(sorted[sorted.size() / 2]);
+  }
+  const size_t min_inliers = std::max<size_t>(2u, (m + 1u) / 2u);
+  size_t best_inliers = 0;
+  int best_max_dev = 100000;
+  int best_step = 0;
+
+  for (int cand : candidates) {
+    if (cand == 0 || std::abs(cand) > max_abs_step) continue;
+    const int tol = rel_tol(cand);
+    std::vector<int> inlier_vals;
+    inlier_vals.reserve(m);
+    for (int d : diffs) {
+      const bool same_sign = (d > 0 && cand > 0) || (d < 0 && cand < 0);
+      if (same_sign && std::abs(d) <= max_abs_step + tol &&
+          std::abs(d - cand) <= tol) {
+        inlier_vals.push_back(d);
+      }
+    }
+    if (inlier_vals.size() < min_inliers) continue;
+    std::sort(inlier_vals.begin(), inlier_vals.end());
+    const int med = inlier_vals[inlier_vals.size() / 2];
+    if (med == 0 || std::abs(med) > max_abs_step) continue;
+    int max_dev = 0;
+    for (int v : inlier_vals) {
+      const int dev = std::abs(v - med);
+      if (dev > max_dev) max_dev = dev;
+    }
+    if (max_dev > rel_tol(med)) continue;
+    if (inlier_vals.size() > best_inliers ||
+        (inlier_vals.size() == best_inliers && max_dev < best_max_dev) ||
+        (inlier_vals.size() == best_inliers && max_dev == best_max_dev &&
+         std::abs(med) < std::abs(best_step))) {
+      best_inliers = inlier_vals.size();
+      best_max_dev = max_dev;
+      best_step = med;
+    }
+  }
+
+  if (best_inliers >= min_inliers) {
+    out.linear = true;
+    out.strict = (best_max_dev == 0 && best_inliers == m);
+    out.step = best_step;
+    out.jitter = std::min(64, best_max_dev);
+    out.inliers = best_inliers;
+  }
+  return out;
+}
 
 inline NatMappingAnalysis AnalyzeNatMappings(
     std::vector<NatMappingSample> samples,
@@ -163,6 +302,7 @@ inline NatMappingAnalysis AnalyzeNatMappings(
     result.mapping = "endpoint-independent";
     result.port_pattern = "stable";
     result.nat_type = NatType::None;
+    result.dominant_mapped_ip = samples[0].mapped_ip;
     return result;
   }
   if (samples.size() < 2) return result;
@@ -183,6 +323,7 @@ inline NatMappingAnalysis AnalyzeNatMappings(
              : "destination-dependent";
   result.port_pattern = stable ? "stable" : "unknown";
   if (stable) {
+    result.dominant_mapped_ip = first.mapped_ip;
     if (different_servers) {
       const bool direct_public = !local_ip.empty() && local_port != 0 &&
                                  local_ip == first.mapped_ip &&
@@ -195,55 +336,116 @@ inline NatMappingAnalysis AnalyzeNatMappings(
     return result;
   }
   if (!same_ip) {
-    result.nat_type = NatType::RandomSymmetric;
-    result.port_pattern = "irregular-observed";
-    return result;
+    // ECMP / multi-egress NAT pool: classify NAT behavior per egress IP rather
+    // than flattening immediately to RandomSymmetric whenever multiple egress
+    // IPs appear across STUN probes.
+    std::map<std::string, std::vector<NatMappingSample>> by_ip;
+    for (const auto& s : samples) {
+      by_ip[s.mapped_ip].push_back(s);
+    }
+    NatMappingAnalysis best;
+    best.samples = samples.size();
+    best.mapping = "destination-dependent";
+    best.port_pattern = "irregular-observed";
+    best.nat_type = NatType::RandomSymmetric;
+    int best_rank = 100;
+    size_t best_count = 0;
+    uint32_t best_last_seq = 0;
+
+    for (const auto& [ip, grp] : by_ip) {
+      if (grp.size() < 2) continue;
+      bool grp_stable = true;
+      bool grp_diff_srv = false;
+      bool grp_ordered = true;
+      std::vector<uint16_t> grp_ports;
+      grp_ports.reserve(grp.size());
+      for (size_t i = 0; i < grp.size(); ++i) {
+        grp_ports.push_back(grp[i].mapped_port);
+        grp_stable &= (grp[i].mapped_port == grp[0].mapped_port);
+        grp_diff_srv |= (grp[i].server_ip != grp[0].server_ip);
+        if (i > 0) grp_ordered &= (grp[i].sequence > grp[i - 1].sequence);
+      }
+      NatMappingAnalysis cand;
+      cand.samples = samples.size();
+      cand.dominant_mapped_ip = ip;
+      int rank = 30;
+      if (grp_stable && grp_diff_srv) {
+        cand.mapping = "endpoint-independent-per-ip";
+        cand.port_pattern = "stable";
+        cand.nat_type = NatType::Cone;
+        rank = 10;
+      } else if (grp_ordered && grp_ports.size() >= 3) {
+        const auto est = EstimateRobustPortStep(grp_ports, 512, 1024);
+        if (est.linear) {
+          cand.mapping = "destination-dependent-per-ip";
+          cand.port_pattern =
+              est.strict ? "linear-observed" : "quasi-linear-observed";
+          cand.nat_type = NatType::LinearSymmetric;
+          cand.port_step = est.step;
+          cand.port_jitter = est.jitter;
+          rank = 20;
+        } else {
+          cand.mapping = "destination-dependent";
+          cand.port_pattern = "irregular-observed";
+          cand.nat_type = NatType::RandomSymmetric;
+          rank = 30;
+        }
+      } else if (grp_ordered && grp_ports.size() == 2) {
+        const int delta = WrappedPortDelta(grp_ports[0], grp_ports[1]);
+        cand.mapping = "destination-dependent";
+        cand.port_pattern = "unknown";
+        cand.nat_type = NatType::RandomSymmetric;
+        if (delta != 0 && std::abs(delta) <= 512) {
+          cand.port_step = delta;
+        }
+        rank = 25;
+      } else {
+        continue;
+      }
+      const uint32_t last_seq = grp.back().sequence;
+      if (rank < best_rank ||
+          (rank == best_rank && grp.size() > best_count) ||
+          (rank == best_rank && grp.size() == best_count &&
+           last_seq > best_last_seq)) {
+        best_rank = rank;
+        best_count = grp.size();
+        best_last_seq = last_seq;
+        best = std::move(cand);
+      }
+    }
+    return best;
   }
+  result.dominant_mapped_ip = first.mapped_ip;
   if (samples.size() < 3) {
     // Two distinct mapped ports on different servers confirm destination-dependent NAT.
-    // Cannot prove strict linearity with 2 samples; record small delta as hint but classify Random.
-    const int delta = int(samples[1].mapped_port) - int(first.mapped_port);
+    // Cannot prove strict linearity with 2 samples; record candidate delta hint
+    // (|delta| <= 512, modularly unwrapped) so initial probes seed it first.
+    const int delta =
+        WrappedPortDelta(first.mapped_port, samples[1].mapped_port);
     result.nat_type = NatType::RandomSymmetric;
     result.port_pattern = "unknown";
-    if (delta != 0 && std::abs(delta) <= 16) {
+    if (delta != 0 && std::abs(delta) <= 512) {
       result.port_step = delta;
     }
     return result;
   }
-  const int step = int(samples[1].mapped_port) - int(first.mapped_port);
-  bool strict_linear = step != 0 && step >= -1024 && step <= 1024;
-  std::vector<int> diffs;
-  diffs.reserve(samples.size() - 1);
   bool strictly_ordered = true;
-  for (size_t i = 1; i < samples.size(); ++i) {
-    strictly_ordered &= samples[i].sequence > samples[i - 1].sequence;
-    const int d = int(samples[i].mapped_port) - int(samples[i - 1].mapped_port);
-    diffs.push_back(d);
-    strict_linear &= strictly_ordered && d == step;
-  }
-  if (strict_linear) {
-    result.port_pattern = "linear-observed";
-    result.nat_type = NatType::LinearSymmetric;
-    result.port_step = step;
-    result.port_jitter = 0;
-    return result;
-  }
-  // Quasi-linear detection: monotonic small steps (e.g., +1, +2 due to concurrent traffic).
-  if (strictly_ordered && !diffs.empty()) {
-    bool all_pos = true, all_neg = true;
-    int min_abs = 100000, max_abs = 0;
-    for (int d : diffs) {
-      all_pos &= (d > 0 && d <= 32);
-      all_neg &= (d < 0 && d >= -32);
-      const int ad = std::abs(d);
-      if (ad < min_abs) min_abs = ad;
-      if (ad > max_abs) max_abs = ad;
+  std::vector<uint16_t> ordered_ports;
+  ordered_ports.reserve(samples.size());
+  for (size_t i = 0; i < samples.size(); ++i) {
+    if (i > 0) {
+      strictly_ordered &= samples[i].sequence > samples[i - 1].sequence;
     }
-    if ((all_pos || all_neg) && (max_abs - min_abs) <= 4) {
-      result.port_pattern = "quasi-linear-observed";
+    ordered_ports.push_back(samples[i].mapped_port);
+  }
+  if (strictly_ordered) {
+    const auto est = EstimateRobustPortStep(ordered_ports, 512, 1024);
+    if (est.linear) {
+      result.port_pattern =
+          est.strict ? "linear-observed" : "quasi-linear-observed";
       result.nat_type = NatType::LinearSymmetric;
-      result.port_step = all_pos ? min_abs : -min_abs;
-      result.port_jitter = max_abs - min_abs;
+      result.port_step = est.step;
+      result.port_jitter = est.jitter;
       return result;
     }
   }
@@ -419,24 +621,25 @@ class RemotePortPredictor {
     int step = 0;
     const auto& observed = state.observed;
     if (observed.size() >= 3) {
-      step = int(observed[1]) - int(observed[0]);
-      for (size_t i = 2; i < observed.size(); ++i)
-        if (int(observed[i]) - int(observed[i - 1]) != step) {
-          step = 0;
-          break;
+      const int delta = WrappedPortDelta(observed[0], observed[1]);
+      bool linear = (delta != 0 && std::abs(delta) <= 64);
+      for (size_t i = 2; linear && i < observed.size(); ++i) {
+        if (WrappedPortDelta(observed[i - 1], observed[i]) != delta) {
+          linear = false;
         }
-      if (step < -64 || step > 64) step = 0;
+      }
+      if (linear) step = delta;
     }
     std::vector<uint16_t> result;
     for (int i = 1; i <= 8 && predictions_ < kMaxPredictions; ++i) {
       const int offset = step ? step * i : ((i + 1) / 2) * (i % 2 ? 1 : -1);
-      const int candidate = int(port) + offset;
-      if (candidate < 1024 || candidate > 65535 ||
-          std::find(observed.begin(), observed.end(), candidate) !=
+      const uint16_t candidate =
+          WrapPredictedPort(static_cast<int64_t>(port) + offset);
+      if (std::find(observed.begin(), observed.end(), candidate) !=
               observed.end() ||
-          !state.predicted.insert(static_cast<uint16_t>(candidate)).second)
+          !state.predicted.insert(candidate).second)
         continue;
-      result.push_back(static_cast<uint16_t>(candidate));
+      result.push_back(candidate);
       ++predictions_;
     }
     return result;
@@ -452,7 +655,7 @@ class RemotePortPredictor {
         srflx_port == prflx_port || predictions_ >= kMaxPredictions) {
       return {};
     }
-    const int delta = int(prflx_port) - int(srflx_port);
+    const int delta = WrappedPortDelta(srflx_port, prflx_port);
     if (std::abs(delta) > 64) return {};
     const std::string group =
         "prflx/" + public_ip + ":" + std::to_string(srflx_port);
@@ -470,10 +673,9 @@ class RemotePortPredictor {
     state.observed.push_back(prflx_port);
 
     std::vector<uint16_t> result;
-    auto push_candidate = [&](int candidate) {
+    auto push_candidate = [&](int64_t candidate) {
       if (predictions_ >= kMaxPredictions) return;
-      if (candidate < 1024 || candidate > 65535) return;
-      const auto p = static_cast<uint16_t>(candidate);
+      const uint16_t p = WrapPredictedPort(candidate);
       if (std::find(state.observed.begin(), state.observed.end(), p) !=
               state.observed.end() ||
           !state.predicted.insert(p).second) {
@@ -486,12 +688,13 @@ class RemotePortPredictor {
     // Prioritize exact linear extrapolations along delta, then tight neighbors
     // in the same direction to absorb +1/+2 jitter from concurrent NAT flows.
     for (int i = 1; i <= 6 && predictions_ < kMaxPredictions; ++i) {
-      push_candidate(int(prflx_port) + delta * i);
+      push_candidate(static_cast<int64_t>(prflx_port) +
+                     static_cast<int64_t>(delta) * i);
     }
     const int dir = delta > 0 ? 1 : -1;
     if (std::abs(delta) > 1) {
       for (int off = 1; off <= 4 && predictions_ < kMaxPredictions; ++off) {
-        push_candidate(int(prflx_port) + dir * off);
+        push_candidate(static_cast<int64_t>(prflx_port) + dir * off);
       }
     }
     return result;

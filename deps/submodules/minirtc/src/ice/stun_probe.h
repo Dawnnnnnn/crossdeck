@@ -53,6 +53,7 @@ struct NatFilterProbeResult {
   bool change_both_ok = false;
   bool change_port_ok = false;
   bool baseline_ok = false;
+  bool rfc5780_supported = false;
 };
 
 struct CrossSocketStepResult {
@@ -103,6 +104,16 @@ std::vector<uint8_t> BuildStunBindingRequest(
 bool ParseStunBindingResponse(const uint8_t* data, size_t len,
                               const std::array<uint8_t, 12>& expected_tx_id,
                               StunMappedAddress& out);
+
+bool ParseStunBindingResponse(const uint8_t* data, size_t len,
+                              const std::array<uint8_t, 12>& expected_tx_id,
+                              StunMappedAddress& out,
+                              StunMappedAddress* out_other_address);
+
+// Validates that an IP returned by DNS resolution for a public STUN hostname is
+// not a poisoned loopback, unspecified, link-local, RFC1918, or reserved IP.
+// Explicit IP literals configured directly by callers bypass this filter.
+bool IsSafeDnsResolvedIp(const std::string& ip);
 
 NatFilterProbeResult ProbeNatFilter(const std::vector<StunEndpoint>& servers,
                                     const std::string& local_ip = {},
@@ -192,8 +203,8 @@ NatDepthProbeResult ComputeNatDepthFromHops(
 NatDepthProbeResult ProbeNatDepth(
     const std::vector<StunEndpoint>& servers,
     const std::string& local_ip = {},
-    uint8_t max_hops = 5,
-    uint32_t timeout_ms = 450,
+    uint8_t max_hops = 10,
+    uint32_t timeout_ms = 600,
     const std::atomic<bool>* cancel = nullptr);
 
 }  // namespace minirtc

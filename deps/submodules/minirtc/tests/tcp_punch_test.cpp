@@ -867,18 +867,19 @@ void TestAllowPeerIpWhitelistAndPromotePeer() {
     assert(!nice_agent_punch_promote_peer(peer.agent, peer.stream_id, 1, 42,
                                           handle, &other_peer, TRUE));
 
-    // Verify 8-entry whitelist cap (1 already added -> add 7 more -> 9th rejected).
-    for (int k = 1; k <= 7; ++k) {
+    // Verify 16-entry ECMP whitelist cap (1 already added -> add 15 more -> 17th rejected).
+    for (int k = 1; k <= 15; ++k) {
       NiceAddress a;
       nice_address_init(&a);
       std::string ip = "203.0.113." + std::to_string(100 + k);
       assert(nice_address_set_from_string(&a, ip.c_str()));
       assert(nice_agent_punch_allow_peer_ip(peer.agent, peer.stream_id, 1, &a));
     }
-    NiceAddress ninth;
-    nice_address_init(&ninth);
-    assert(nice_address_set_from_string(&ninth, "203.0.113.200"));
-    assert(!nice_agent_punch_allow_peer_ip(peer.agent, peer.stream_id, 1, &ninth));
+    NiceAddress seventeenth;
+    nice_address_init(&seventeenth);
+    assert(nice_address_set_from_string(&seventeenth, "203.0.113.200"));
+    assert(!nice_agent_punch_allow_peer_ip(peer.agent, peer.stream_id, 1,
+                                            &seventeenth));
 
     nice_agent_punch_stop(peer.agent, peer.stream_id, 1, 42, TRUE);
   });
@@ -1287,6 +1288,88 @@ void TestLowTtlPrewarm() {
   std::cout << "[PASS] TestLowTtlPrewarm" << std::endl;
 }
 
+void TestRstBackoffAndLinearWindowWraparound() {
+  punch::Keys keys;
+  punch::Id gen{};
+  FillKeys(keys, gen);
+
+  // C4: Closed port returns immediate ECONNREFUSED (simulating firewall RST).
+  // Engine must apply 200-400ms jittered backoff instead of burning all 64
+  // connect attempts in < 500ms!
+  {
+    const uint16_t closed_port = ReserveLoopbackPort();
+    TcpPunchConfig cfg;
+    cfg.offer = true;
+    cfg.local_ip = "127.0.0.1";
+    cfg.local_port = ReserveLoopbackPort();
+    cfg.enable_listener = false;
+    cfg.peer_endpoints = {{"127.0.0.1", closed_port}};
+    CopyProbeKeys(keys, cfg.keys);
+    cfg.generation = gen;
+    cfg.timeout_ms = 650;
+    cfg.retry_interval_ms = 10;
+    cfg.max_connect_attempts = 64;
+
+    TcpPunchEngine engine;
+    const TcpPunchResult res = engine.Run(cfg);
+    assert(!res.connected && res.fd == -1);
+    assert(res.rst_backoffs >= 1);
+    // With 200-400ms backoff over 650ms, attempts must be throttled (<= 6),
+    // never burning all 64 retries!
+    assert(res.connect_attempts >= 1 && res.connect_attempts <= 6);
+  }
+
+  // A3 + C4: Linear prediction window reaches up to k=10*step (window 48) and
+  // wraps modularly across 65535 -> 1024.
+  {
+    const uint16_t actual_port = ReserveLoopbackPort();
+    const int32_t step = 4;
+    const uint16_t base_port = static_cast<uint16_t>(
+        1024 + ((static_cast<int>(actual_port) - 1024 - 10 * step + 64512) %
+                64512));
+
+    const uint16_t offer_port = ReserveLoopbackPort();
+    TcpPunchConfig cfg_ans;
+    cfg_ans.offer = false;
+    cfg_ans.local_ip = "127.0.0.1";
+    cfg_ans.local_port = actual_port;
+    cfg_ans.enable_listener = true;
+    CopyProbeKeys(keys, cfg_ans.keys);
+    cfg_ans.generation = gen;
+    cfg_ans.timeout_ms = 4000;
+
+    TcpPunchConfig cfg_off;
+    cfg_off.offer = true;
+    cfg_off.local_ip = "127.0.0.1";
+    cfg_off.local_port = offer_port;
+    cfg_off.enable_listener = false;
+    cfg_off.peer_endpoints = {{"127.0.0.1", base_port}};
+    cfg_off.peer_port_step = step;
+    CopyProbeKeys(keys, cfg_off.keys);
+    cfg_off.generation = gen;
+    cfg_off.timeout_ms = 4000;
+    cfg_off.retry_interval_ms = 20;
+
+    TcpPunchEngine ans_engine, off_engine;
+    std::promise<TcpPunchResult> ans_prom;
+    auto ans_fut = ans_prom.get_future();
+    assert(ans_engine.Start(cfg_ans, [&](TcpPunchResult r) {
+      ans_prom.set_value(std::move(r));
+    }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    TcpPunchResult off_res = off_engine.Run(cfg_off);
+    TcpPunchResult ans_res = ans_fut.get();
+    assert(off_res.connected && off_res.fd >= 0);
+    assert(ans_res.connected && ans_res.fd >= 0);
+    assert(off_res.remote_port == actual_port);
+    CloseTcpPunchFd(off_res.fd);
+    CloseTcpPunchFd(ans_res.fd);
+  }
+
+  std::cout << "[PASS] TestRstBackoffAndLinearWindowWraparound" << std::endl;
+}
+
 }  // namespace
 
 int main() {
@@ -1300,6 +1383,7 @@ int main() {
   TestStartDelayTimingAndCancellation();
   TestPeerPortStepPrediction();
   TestLowTtlPrewarm();
+  TestRstBackoffAndLinearWindowWraparound();
   std::cout << "ALL TCP PUNCH & LIBNICE TESTS PASSED!" << std::endl;
   return 0;
 }

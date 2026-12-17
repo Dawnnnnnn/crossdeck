@@ -133,9 +133,26 @@ void TestFirewallProbeConfigEnv() {
     assert(cfg.enabled == true);
     assert(cfg.delay_ms == 10000);
     assert(cfg.timeout_ms == 5000);
-    assert(cfg.targets.size() == 2);
-    assert(cfg.targets[0].host == "119.29.29.29" && cfg.targets[0].port == 53);
-    assert(cfg.targets[1].host == "223.5.5.5" && cfg.targets[1].port == 53);
+    // C2: No hardcoded external DNS IPv4 targets (119.29.29.29:53 / 223.5.5.5:53).
+    assert(cfg.targets.empty());
+  }
+  {
+    // C2: IPv6-only local_ip with IPv4-only targets must skip mismatched family
+    // and report Healthy (NEVER falsely cancel IPv6-only P2P as Blocked!).
+    FirewallProbeConfig cfg;
+    cfg.enabled = true;
+    cfg.delay_ms = 0;
+    cfg.timeout_ms = 200;
+    cfg.targets = {{"192.0.2.1", 3478}, {"198.51.100.1", 3478}};
+    PunchFirewallProbe probe(cfg);
+    std::promise<FirewallProbeResult> done;
+    auto fut = done.get_future();
+    assert(probe.Start(
+        "::1", [&](const FirewallProbeResult& r) { done.set_value(r); }, true));
+    assert(fut.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    const auto res = fut.get();
+    assert(res.state == FirewallProbeState::Healthy);
+    assert(res.total_targets == 0);
   }
   {
     ScopedEnv e1("MINIRTC_PUNCH_FIREWALL_PROBE", "0");
@@ -901,7 +918,7 @@ void TestDnsTxtDiscovery() {
   loop_pkt[13] = 0x0Cu;  // Points directly back to itself!
   assert(ParseDnsTxtResponse(loop_pkt.data(), loop_pkt.size(), tx_id).empty());
 
-  // 4b. ParseStunEndpointsFromTxtRecords formats.
+  // 4b. ParseStunEndpointsFromTxtRecords formats + C7 DNS poisoning filter.
   const auto parsed_eps = ParseStunEndpointsFromTxtRecords(parsed_txts, 3478);
   assert(parsed_eps.size() == 5);
   assert(parsed_eps[0].host == "stun.alpha.example" &&
@@ -912,6 +929,14 @@ void TestDnsTxtDiscovery() {
          parsed_eps[2].port == 3478);
   assert(parsed_eps[3].host == "2001:db8::1" && parsed_eps[3].port == 3479);
   assert(parsed_eps[4].host == "bare.example" && parsed_eps[4].port == 3478);
+
+  const auto poisoned_filtered = ParseStunEndpointsFromTxtRecords(
+      {"127.0.0.1:3478 0.0.0.0:3478 [::1]:3478 10.0.0.1:3478 "
+       "192.168.1.1:3478 203.0.113.5:3478"},
+      3478);
+  assert(poisoned_filtered.size() == 1);
+  assert(poisoned_filtered[0].host == "203.0.113.5" &&
+         poisoned_filtered[0].port == 3478);
 
   // 4c. Real loopback UDP Mock DNS server answering TXT query.
   MockUdpGateway mock_dns(

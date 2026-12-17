@@ -175,10 +175,20 @@ std::vector<PunchCandidateGroup> CollectPunchCandidateGroups(
                          [](const auto& a, const auto& b) {
                            return a.sequence < b.sequence;
                          });
-        // Use the most recent observed port as the base for linear prediction.
-        mapped_ip = ordered.back().mapped_ip;
-        mapped_port = ordered.back().mapped_port;
-        newest_ms = ordered.back().received_ms;
+        // Use the most recent observed port on the dominant classified egress IP
+        // (important for ECMP multi-egress NAT pools classified per egress IP).
+        const auto* chosen_sample = &ordered.back();
+        if (!analysis.dominant_mapped_ip.empty()) {
+          for (auto it = ordered.rbegin(); it != ordered.rend(); ++it) {
+            if (it->mapped_ip == analysis.dominant_mapped_ip) {
+              chosen_sample = &(*it);
+              break;
+            }
+          }
+        }
+        mapped_ip = chosen_sample->mapped_ip;
+        mapped_port = chosen_sample->mapped_port;
+        newest_ms = chosen_sample->received_ms;
       }
     }
     if (analysis.nat_type == NatType::LinearSymmetric &&
@@ -199,10 +209,12 @@ std::vector<PunchCandidateGroup> CollectPunchCandidateGroups(
     g.port_jitter = analysis.port_jitter;
     g.addr_family = family;
     g.nic_cost = s.nic_cost;
-    // Collect distinct multi-egress public IPs observed for this socket (CGNAT pool).
+    g.ipv6_verified = (family == 6) ? (s.ipv6_verified || !s.samples.empty())
+                                    : false;
+    // Collect up to 15 distinct multi-egress public IPs (16 total ECMP pool).
     std::set<std::string> seen_ips{mapped_ip};
     auto add_extra_ip = [&](const std::string& ip) {
-      if (g.extra_ips.size() >= 3) return;
+      if (g.extra_ips.size() >= 15) return;
       if (ip.empty() || !IsPublicAddressForPunch(ip) ||
           DetectIpFamily(ip) != family)
         return;
@@ -444,46 +456,60 @@ std::optional<Json> PunchHelloV2(
     const std::vector<PunchMappingSnapshot>& snapshots, const PunchConfig& c,
     uint64_t gen, int64_t now, int64_t remaining,
     const std::string& selected_local_ip,
-    const PunchTcpHelloInfo* tcp_info) {
+    const PunchTcpHelloInfo* tcp_info, bool local_udp_blocked) {
   if (!c.v2_enabled() || !c.Validate() || remaining <= 0 || remaining > 300000)
     return {};
   const auto groups = CollectPunchCandidateGroups(
       snapshots, selected_local_ip, gen, now, c.v2_mapping_sample_max_age_ms,
       c.allow_ipv6, 4);
   if (groups.empty()) {
-    if (!tcp_info || !tcp_info->valid() || !ValidIp(tcp_info->ip)) return {};
-    Json tcp = {{"ip", tcp_info->ip},
-                {"port", tcp_info->port},
-                {"nat", TcpNatTypeName(tcp_info->nat_type)}};
-    if (tcp_info->port_step != 0 && tcp_info->port_step >= -64 &&
-        tcp_info->port_step <= 64) {
-      tcp["step"] = tcp_info->port_step;
-    }
-    if (!tcp_info->extra_ips.empty()) {
-      Json extras = Json::array();
-      for (const auto& eip : tcp_info->extra_ips) {
-        if (extras.size() >= 3) break;
-        if (ValidIp(eip) && eip != tcp_info->ip) extras.push_back(eip);
-      }
-      if (!extras.empty()) tcp["extra_ips"] = std::move(extras);
-    }
+    const bool has_valid_tcp =
+        tcp_info && tcp_info->valid() && ValidIp(tcp_info->ip);
+    if (!has_valid_tcp && !local_udp_blocked) return {};
+    const std::string base_ip =
+        has_valid_tcp
+            ? tcp_info->ip
+            : ((!selected_local_ip.empty() && ValidIp(selected_local_ip))
+                   ? selected_local_ip
+                   : std::string("127.0.0.1"));
+    const uint16_t base_port = has_valid_tcp ? tcp_info->port : uint16_t{1};
     Json hello = {{"base",
-                   {{"ip", tcp_info->ip},
-                    {"port", tcp_info->port},
+                   {{"ip", base_ip},
+                    {"port", base_port},
                     {"socket", static_cast<uint64_t>(1)},
-                    {"foundation", "tcp-only"},
+                    {"foundation", has_valid_tcp ? "tcp-only" : "udp-blocked"},
                     {"component", 1}}},
                   {"samples", Json::array()},
                   {"budget", PunchBudgetJson(c)},
                   {"v2_budget", PunchV2BudgetJson(c)},
                   {"remaining_ms", remaining},
                   {"mode", "enhanced-v2"},
-                  {"candidates", Json::array()},
-                  {"tcp", std::move(tcp)}};
-    if (ControlPayload(Kind::Hello, hello).empty()) {
-      hello["tcp"].erase("extra_ips");
-      if (ControlPayload(Kind::Hello, hello).empty()) return {};
+                  {"candidates", Json::array()}};
+    if (local_udp_blocked) {
+      hello["udp_blocked"] = true;
     }
+    if (has_valid_tcp) {
+      Json tcp = {{"ip", tcp_info->ip},
+                  {"port", tcp_info->port},
+                  {"nat", TcpNatTypeName(tcp_info->nat_type)}};
+      if (tcp_info->port_step != 0 && tcp_info->port_step >= -64 &&
+          tcp_info->port_step <= 64) {
+        tcp["step"] = tcp_info->port_step;
+      }
+      if (!tcp_info->extra_ips.empty()) {
+        Json extras = Json::array();
+        for (const auto& eip : tcp_info->extra_ips) {
+          if (extras.size() >= 15) break;
+          if (ValidIp(eip) && eip != tcp_info->ip) extras.push_back(eip);
+        }
+        if (!extras.empty()) tcp["extra_ips"] = std::move(extras);
+      }
+      hello["tcp"] = std::move(tcp);
+    }
+    if (ControlPayload(Kind::Hello, hello).empty() && hello.contains("tcp")) {
+      hello["tcp"].erase("extra_ips");
+    }
+    if (ControlPayload(Kind::Hello, hello).empty()) return {};
     return hello;
   }
   const auto& primary = groups.front();
@@ -540,7 +566,7 @@ std::optional<Json> PunchHelloV2(
     if (!g.extra_ips.empty()) {
       Json extras = Json::array();
       for (const auto& eip : g.extra_ips) {
-        if (extras.size() >= 3) break;
+        if (extras.size() >= 15) break;
         extras.push_back(eip);
       }
       entry["extra_ips"] = std::move(extras);
@@ -562,6 +588,9 @@ std::optional<Json> PunchHelloV2(
                 {"remaining_ms", remaining},
                 {"mode", "enhanced-v2"},
                 {"candidates", candidates}};
+  if (local_udp_blocked) {
+    hello["udp_blocked"] = true;
+  }
   if (tcp_info && tcp_info->valid() && ValidIp(tcp_info->ip)) {
     Json tcp = {{"ip", tcp_info->ip},
                 {"port", tcp_info->port},
@@ -573,7 +602,7 @@ std::optional<Json> PunchHelloV2(
     if (!tcp_info->extra_ips.empty()) {
       Json extras = Json::array();
       for (const auto& eip : tcp_info->extra_ips) {
-        if (extras.size() >= 3) break;
+        if (extras.size() >= 15) break;
         if (ValidIp(eip) && eip != tcp_info->ip) extras.push_back(eip);
       }
       if (!extras.empty()) tcp["extra_ips"] = std::move(extras);
@@ -582,10 +611,31 @@ std::optional<Json> PunchHelloV2(
   }
   if (ControlPayload(Kind::Hello, hello).empty()) {
     // Trim optional metadata gracefully if close to control MTU cap while
-    // preserving at least one candidate per present address family (IPv4/IPv6).
-    while (hello["samples"].size() > 2 &&
+    // preserving at least one candidate per present address family (IPv4/IPv6)
+    // and as many ECMP extra_ips as fit (trimming legacy samples down to 0
+    // first since candidates already carry the primary mapped endpoint).
+    while (!hello["samples"].empty() &&
            ControlPayload(Kind::Hello, hello).empty())
       hello["samples"].erase(hello["samples"].end() - 1);
+    for (size_t cap : {size_t{12}, size_t{8}, size_t{3}}) {
+      if (!ControlPayload(Kind::Hello, hello).empty()) break;
+      for (auto& cand : hello["candidates"]) {
+        if (cand.contains("extra_ips") && cand["extra_ips"].is_array() &&
+            cand["extra_ips"].size() > cap) {
+          cand["extra_ips"].erase(cand["extra_ips"].begin() +
+                                      static_cast<std::ptrdiff_t>(cap),
+                                  cand["extra_ips"].end());
+        }
+      }
+      if (hello.contains("tcp") && hello["tcp"].contains("extra_ips") &&
+          hello["tcp"]["extra_ips"].is_array() &&
+          hello["tcp"]["extra_ips"].size() > cap) {
+        hello["tcp"]["extra_ips"].erase(
+            hello["tcp"]["extra_ips"].begin() +
+                static_cast<std::ptrdiff_t>(cap),
+            hello["tcp"]["extra_ips"].end());
+      }
+    }
     while (hello["candidates"].size() > 1 &&
            ControlPayload(Kind::Hello, hello).empty()) {
       size_t v4_cnt = 0;
@@ -740,6 +790,15 @@ std::optional<Json> MakePunchPlan(const Json& offer, const Json& answer,
 }
 namespace {
 std::vector<PunchCandidateGroup> ParseHelloGroups(const Json& h) {
+  std::set<std::string> stun_verified_v6_ips;
+  if (h.contains("samples") && h["samples"].is_array()) {
+    for (const auto& s : h["samples"]) {
+      if (s.contains("ip") && s["ip"].is_string()) {
+        const std::string sip = s["ip"].get<std::string>();
+        if (DetectIpFamily(sip) == 6) stun_verified_v6_ips.insert(sip);
+      }
+    }
+  }
   std::vector<PunchCandidateGroup> groups;
   for (const auto& c : h["candidates"]) {
     PunchCandidateGroup g;
@@ -755,7 +814,7 @@ std::vector<PunchCandidateGroup> ParseHelloGroups(const Json& h) {
     }
     if (c.contains("extra_ips") && c["extra_ips"].is_array()) {
       for (const auto& eip : c["extra_ips"]) {
-        if (eip.is_string() && g.extra_ips.size() < 3) {
+        if (eip.is_string() && g.extra_ips.size() < 15) {
           g.extra_ips.push_back(eip.get<std::string>());
         }
       }
@@ -764,6 +823,8 @@ std::vector<PunchCandidateGroup> ParseHelloGroups(const Json& h) {
     g.port_jitter = c["jitter"].get<int>();
     g.addr_family = c["family"].get<uint8_t>();
     g.nic_cost = c["cost"].get<uint32_t>();
+    g.ipv6_verified =
+        (g.addr_family == 6 && stun_verified_v6_ips.count(g.mapped_ip) > 0);
     groups.push_back(std::move(g));
   }
   return groups;
@@ -817,9 +878,38 @@ std::optional<Json> MakePunchPlanV2(const Json& offer, const Json& answer,
   uint32_t port_reroll_ms = min_v2("reroll");
   uint32_t stagger_ms = min_v2("stag");
   uint32_t verify_timeout_ms = min_v2("ver");
+  uint32_t epoch_ms = min_v2("epoch");
+
+  bool has_ipv4_pair = false;
+  for (const auto& rp : ranked) {
+    if (rp.offer.addr_family == 4) {
+      has_ipv4_pair = true;
+      break;
+    }
+  }
 
   switch (chosen.strategy) {
     case PunchStrategy::DirectIpv6:
+      anchor = chosen.offer_is_anchor ? "offer" : "answer";
+      offer_role = "direct";
+      answer_role = "direct";
+      dual_pool = false;
+      allow_new_remote = true;
+      pool_size = 1;
+      target_ports = 1;
+      linear_ports = 0;
+      stagger_ms = 0;
+      // Happy-Eyeballs dual-stack protection (D1): never starve IPv4 for 20s
+      // behind an unverified global IPv6 candidate blackhole. Keep wire
+      // epoch_ms >= 2000 for strict backward compatibility with older peers'
+      // Kind::Prepare schema [2000, 60000]; PunchRuntime locally caps
+      // unverified DirectIpv6 lead epoch at 1500ms in Tick().
+      if (!chosen.offer.ipv6_verified || !chosen.answer.ipv6_verified) {
+        epoch_ms = std::min<uint32_t>(epoch_ms, 2000u);
+      } else if (has_ipv4_pair) {
+        epoch_ms = std::min<uint32_t>(epoch_ms, 3000u);
+      }
+      break;
     case PunchStrategy::NoneAny:
       anchor = chosen.offer_is_anchor ? "offer" : "answer";
       offer_role = "direct";
@@ -876,11 +966,32 @@ std::optional<Json> MakePunchPlanV2(const Json& offer, const Json& answer,
       allow_new_remote = true;
       pool_size = min_v2("ll_sock");
       target_ports = min_v2("sym_port");
-      linear_ports = min_v2("ll_sock");
+      // Provide wider predicted target window for sliding-window cross-matrix
+      // (+/- [0..W] offsets) to absorb background NAT port drift.
+      linear_ports = std::min<uint32_t>(
+          256u, std::max<uint32_t>(min_v2("ll_sock") + 16u, min_v2("lin")));
       stagger_ms = 0;
       verify_timeout_ms = min_v2("sver");
       break;
-    case PunchStrategy::LinearRandom:
+    case PunchStrategy::LinearRandom: {
+      // Asymmetric Linear <-> Random roles (A1):
+      // - Random side ("dual-linear") runs multi-socket burst against Linear
+      //   peer's base + k*step +/- jitter prediction window.
+      // - Linear side ("dual-random") probes Random peer's observed ports +
+      //   adjacent golden neighborhood + stratified birthday band.
+      anchor = "dual";
+      const bool offer_is_linear = chosen.offer_is_anchor;
+      offer_role = offer_is_linear ? "dual-random" : "dual-linear";
+      answer_role = offer_is_linear ? "dual-linear" : "dual-random";
+      dual_pool = true;
+      allow_new_remote = true;
+      pool_size = min_v2("sym_port");
+      target_ports = min_v2("sym_port");
+      linear_ports = std::min<uint32_t>(256u, std::max<uint32_t>(min_v2("lin"), 64u));
+      stagger_ms = 0;
+      verify_timeout_ms = min_v2("sver");
+      break;
+    }
     case PunchStrategy::RandomRandom:
       anchor = "dual";
       offer_role = "dual-random";
@@ -928,7 +1039,7 @@ std::optional<Json> MakePunchPlanV2(const Json& offer, const Json& answer,
       {"target_port_count", target_ports},
       {"linear_port_count", linear_ports},
       {"probe_pps", min_v2("pps")},
-      {"epoch_ms", min_v2("epoch")},
+      {"epoch_ms", epoch_ms},
       {"pool_rotate_ms", pool_rotate_ms},
       {"port_reroll_ms", port_reroll_ms},
       {"linear_fallback_ms", min_v2("fb")},
@@ -956,8 +1067,19 @@ std::optional<Json> MakePunchPlanV2(const Json& offer, const Json& answer,
     plan["answer_filter"] = NatFilterTypeName(chosen.answer.nat_filter);
   }
   if (ControlPayload(Kind::Prepare, plan).empty()) {
-    plan.erase("offer_extra_ips");
-    plan.erase("answer_extra_ips");
+    for (size_t cap : {size_t{12}, size_t{8}, size_t{3}}) {
+      if (!ControlPayload(Kind::Prepare, plan).empty()) break;
+      for (const char* k : {"offer_extra_ips", "answer_extra_ips"}) {
+        if (plan.contains(k) && plan[k].is_array() && plan[k].size() > cap) {
+          plan[k].erase(plan[k].begin() + static_cast<std::ptrdiff_t>(cap),
+                        plan[k].end());
+        }
+      }
+    }
+    if (ControlPayload(Kind::Prepare, plan).empty()) {
+      plan.erase("offer_extra_ips");
+      plan.erase("answer_extra_ips");
+    }
   }
   return ControlPayload(Kind::Prepare, plan).empty()
              ? std::nullopt
@@ -970,14 +1092,15 @@ std::vector<uint16_t> GenerateLinearPredictedPorts(
   if (!base_port || !count) return out;
   const int effective_step = (step != 0 && std::abs(step) <= 1024) ? step : 1;
   std::set<uint16_t> seen = exclude;
-  auto push_if_valid = [&](int port) {
+  auto push_if_valid = [&](int64_t port) {
     if (out.size() >= count) return;
-    if (port < 1024 || port > 65535) return;
-    const auto p = static_cast<uint16_t>(port);
+    const uint16_t p = WrapPredictedPort(port, 1024, 65535);
     if (seen.insert(p).second) out.push_back(p);
   };
   for (size_t k = 1; k <= count * 2 && out.size() < count; ++k) {
-    const int predicted = int(base_port) + effective_step * static_cast<int>(k);
+    const int64_t predicted = static_cast<int64_t>(base_port) +
+                              static_cast<int64_t>(effective_step) *
+                                  static_cast<int64_t>(k);
     push_if_valid(predicted);
     // When quasi-linear jitter was observed, include tight neighbors around early predictions.
     if (jitter > 0 && k <= 12) {
@@ -1008,9 +1131,8 @@ std::vector<uint16_t> BuildGoldenNeighborhoodPorts(
   auto emit_offset = [&](int offset) {
     for (uint16_t base : unique_bases) {
       if (out.size() >= max_ports) return;
-      const int cand = static_cast<int>(base) + offset;
-      if (cand < 1024 || cand > 65535) continue;
-      const uint16_t port = static_cast<uint16_t>(cand);
+      const uint16_t port =
+          WrapPredictedPort(static_cast<int64_t>(base) + offset, 1024, 65535);
       if (seen.insert(port).second) {
         out.push_back(port);
       }

@@ -4,6 +4,7 @@
  * Copyright (c) 2026 by DI JUNKUN, All Rights Reserved.
  */
 
+#include "nat_traversal.h"
 #include "stun_fallback.h"
 
 #include <algorithm>
@@ -187,13 +188,6 @@ bool SetDnsSocketNonBlocking(DnsSocketHandle s) {
 int LastDnsSocketError() { return WSAGetLastError(); }
 
 bool IsDnsWouldBlock(int err) { return err == WSAEWOULDBLOCK; }
-
-int PollDnsReadable(DnsSocketHandle s, int timeout_ms) {
-  WSAPOLLFD pfd{};
-  pfd.fd = s;
-  pfd.events = POLLIN;
-  return WSAPoll(&pfd, 1, timeout_ms);
-}
 #else
 using DnsSocketHandle = int;
 constexpr DnsSocketHandle kInvalidDnsSocket = -1;
@@ -218,13 +212,6 @@ bool SetDnsSocketNonBlocking(DnsSocketHandle s) {
 int LastDnsSocketError() { return errno; }
 
 bool IsDnsWouldBlock(int err) { return err == EAGAIN || err == EWOULDBLOCK; }
-
-int PollDnsReadable(DnsSocketHandle s, int timeout_ms) {
-  struct pollfd pfd {};
-  pfd.fd = s;
-  pfd.events = POLLIN;
-  return poll(&pfd, 1, timeout_ms);
-}
 #endif
 
 class ScopedDnsSocket {
@@ -233,6 +220,17 @@ class ScopedDnsSocket {
   ~ScopedDnsSocket() { CloseDnsSocket(sock_); }
   ScopedDnsSocket(const ScopedDnsSocket&) = delete;
   ScopedDnsSocket& operator=(const ScopedDnsSocket&) = delete;
+  ScopedDnsSocket(ScopedDnsSocket&& other) noexcept : sock_(other.sock_) {
+    other.sock_ = kInvalidDnsSocket;
+  }
+  ScopedDnsSocket& operator=(ScopedDnsSocket&& other) noexcept {
+    if (this != &other) {
+      CloseDnsSocket(sock_);
+      sock_ = other.sock_;
+      other.sock_ = kInvalidDnsSocket;
+    }
+    return *this;
+  }
   DnsSocketHandle get() const { return sock_; }
   bool valid() const { return sock_ != kInvalidDnsSocket; }
 
@@ -609,22 +607,35 @@ std::vector<std::string> QueryDnsTxtRecords(
   if (server_list.empty()) return {};
 
   using Clock = std::chrono::steady_clock;
-  const uint32_t effective_timeout = timeout_ms > 0 ? timeout_ms : 1200u;
+  const uint32_t effective_timeout =
+      std::min<uint32_t>(timeout_ms > 0 ? timeout_ms : 1200u, 1500u);
   const auto total_deadline =
       Clock::now() + std::chrono::milliseconds(effective_timeout);
 
-  std::array<uint8_t, 2048> recv_buf{};
+  struct PendingDnsQuery {
+    ScopedDnsSocket sock;
+    bool retransmitted = false;
+  };
+  std::vector<PendingDnsQuery> pending;
+  pending.reserve(server_list.size());
 
-  for (size_t idx = 0; idx < server_list.size(); ++idx) {
-    const auto now = Clock::now();
-    if (now >= total_deadline) break;
+  auto send_query = [&](DnsSocketHandle s) -> bool {
+    const auto sent = send(s, reinterpret_cast<const char*>(query.data()),
+#ifdef _WIN32
+                           static_cast<int>(query.size()),
+#else
+                           query.size(),
+#endif
+                           0);
+    return sent >= 0 && static_cast<size_t>(sent) == query.size();
+  };
 
+  for (size_t idx = 0; idx < server_list.size() && pending.size() < 4; ++idx) {
     sockaddr_storage srv_addr{};
     socklen_t srv_len = 0;
     if (!ParseDnsServerSockaddr(server_list[idx], srv_addr, srv_len)) {
       continue;
     }
-
     ScopedDnsSocket sock(socket(srv_addr.ss_family, SOCK_DGRAM, IPPROTO_UDP));
     if (!sock.valid() || !SetDnsSocketNonBlocking(sock.get())) {
       continue;
@@ -633,63 +644,71 @@ std::vector<std::string> QueryDnsTxtRecords(
                 srv_len) != 0) {
       continue;
     }
+    if (!send_query(sock.get())) continue;
+    pending.push_back(PendingDnsQuery{std::move(sock), false});
+  }
+  if (pending.empty()) return {};
 
-    const auto remaining_ms =
+  const auto retry_at =
+      Clock::now() +
+      std::chrono::milliseconds(std::max<uint32_t>(150u, effective_timeout / 3));
+  std::array<uint8_t, 2048> recv_buf{};
+
+  while (!pending.empty()) {
+    const auto cur = Clock::now();
+    if (cur >= total_deadline) break;
+
+    if (cur >= retry_at) {
+      for (auto& q : pending) {
+        if (!q.retransmitted) {
+          (void)send_query(q.sock.get());
+          q.retransmitted = true;
+        }
+      }
+    }
+
+    const auto rem =
         std::chrono::duration_cast<std::chrono::milliseconds>(total_deadline -
-                                                              now)
+                                                              cur)
             .count();
-    const size_t servers_left = server_list.size() - idx;
-    const int64_t server_budget_ms = std::max<int64_t>(
-        100, std::min<int64_t>(remaining_ms,
-                               remaining_ms / static_cast<int64_t>(servers_left)));
-    const auto server_deadline =
-        std::min(total_deadline,
-                 now + std::chrono::milliseconds(server_budget_ms));
-    const auto retry_at =
-        now + std::chrono::milliseconds(std::max<int64_t>(50, server_budget_ms / 2));
+    const int slice_ms =
+        static_cast<int>(std::min<int64_t>(rem > 0 ? rem : 1, 50));
 
-    auto send_query = [&]() -> bool {
-      const auto sent =
-          send(sock.get(), reinterpret_cast<const char*>(query.data()),
 #ifdef _WIN32
-               static_cast<int>(query.size()),
+    std::vector<WSAPOLLFD> pfds(pending.size());
 #else
-               query.size(),
+    std::vector<struct pollfd> pfds(pending.size());
 #endif
-               0);
-      return sent == static_cast<decltype(sent)>(query.size());
-    };
-
-    if (!send_query()) continue;
-    bool retransmitted = false;
-
-    while (true) {
-      const auto cur = Clock::now();
-      if (cur >= server_deadline) break;
-      if (!retransmitted && cur >= retry_at) {
-        (void)send_query();
-        retransmitted = true;
-      }
-
-      const auto rem =
-          std::chrono::duration_cast<std::chrono::milliseconds>(server_deadline -
-                                                                cur)
-              .count();
-      const int slice_ms = static_cast<int>(
-          std::min<int64_t>(rem > 0 ? rem : 1, 50));
-      const int ready = PollDnsReadable(sock.get(), slice_ms);
-      if (ready < 0) {
+    for (size_t i = 0; i < pending.size(); ++i) {
+      pfds[i].fd = pending[i].sock.get();
+      pfds[i].events = POLLIN;
+      pfds[i].revents = 0;
+    }
+#ifdef _WIN32
+    const int ready =
+        WSAPoll(pfds.data(), static_cast<ULONG>(pfds.size()), slice_ms);
+#else
+    const int ready =
+        poll(pfds.data(), static_cast<nfds_t>(pfds.size()), slice_ms);
+#endif
+    if (ready < 0) {
 #ifndef _WIN32
-        if (LastDnsSocketError() == EINTR) continue;
+      if (LastDnsSocketError() == EINTR) continue;
 #endif
-        break;
-      }
-      if (ready == 0) continue;
+      break;
+    }
+    if (ready == 0) continue;
 
-      bool server_done = false;
+    for (size_t i = 0; i < pending.size();) {
+      if ((pfds[i].revents & (POLLIN | POLLERR | POLLHUP)) == 0) {
+        ++i;
+        continue;
+      }
+      bool drop_socket = false;
       while (true) {
         const auto n =
-            recv(sock.get(), reinterpret_cast<char*>(recv_buf.data()),
+            recv(pending[i].sock.get(),
+                 reinterpret_cast<char*>(recv_buf.data()),
 #ifdef _WIN32
                  static_cast<int>(recv_buf.size()),
 #else
@@ -698,11 +717,11 @@ std::vector<std::string> QueryDnsTxtRecords(
                  0);
         if (n < 0) {
           if (IsDnsWouldBlock(LastDnsSocketError())) break;
-          server_done = true;
+          drop_socket = true;
           break;
         }
         if (n == 0) {
-          server_done = true;
+          drop_socket = true;
           break;
         }
         const size_t pkt_len = static_cast<size_t>(n);
@@ -713,11 +732,16 @@ std::vector<std::string> QueryDnsTxtRecords(
           if (!records.empty()) {
             return records;
           }
-          server_done = true;
+          drop_socket = true;
           break;
         }
       }
-      if (server_done) break;
+      if (drop_socket) {
+        pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(i));
+        pfds.erase(pfds.begin() + static_cast<std::ptrdiff_t>(i));
+      } else {
+        ++i;
+      }
     }
   }
 
@@ -741,6 +765,14 @@ std::vector<StunEndpoint> ParseStunEndpointsFromTxtRecords(
                                     : record.substr(start, end - start);
       StunEndpoint ep;
       if (ParseStunEntry(token, ep, default_port)) {
+        // Reject poisoned loopback / unspecified / RFC1918 / link-local IPs
+        // returned inside DNS TXT records while keeping hostnames and valid
+        // public IP literals (including RFC 5737 & global IPv6).
+        if (DetectIpFamily(ep.host) != 0 && !IsPublicAddressForPunch(ep.host)) {
+          if (end == std::string::npos) break;
+          pos = end + 1;
+          continue;
+        }
         const std::string key = ep.ToString();
         if (seen.insert(key).second) {
           endpoints.push_back(std::move(ep));

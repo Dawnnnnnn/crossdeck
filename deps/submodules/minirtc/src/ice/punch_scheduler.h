@@ -40,6 +40,7 @@ struct PunchMappingSnapshot {
   bool single_sample_fallback = false;
   uint16_t fresh_mapped_port = 0;
   std::vector<std::string> extra_ips;
+  bool ipv6_verified = false;
 };
 
 struct PunchTcpHelloInfo {
@@ -81,6 +82,7 @@ struct PunchCandidateGroup {
   uint8_t addr_family = 4;
   uint32_t nic_cost = 30;
   std::vector<std::string> extra_ips;
+  bool ipv6_verified = false;
 };
 
 struct RankedPunchPair {
@@ -129,7 +131,8 @@ std::optional<punch::Json> PunchHelloV2(
     const std::vector<PunchMappingSnapshot>& snapshots, const PunchConfig&,
     uint64_t generation, int64_t now_ms, int64_t remaining_ms,
     const std::string& selected_local_ip = {},
-    const PunchTcpHelloInfo* tcp_info = nullptr);
+    const PunchTcpHelloInfo* tcp_info = nullptr,
+    bool local_udp_blocked = false);
 // Inputs are already schema/authentication checked. Agreement is deterministic
 // from both HELLOs; each endpoint still enforces its own actual deadline.
 std::optional<punch::Json> MakePunchPlan(const punch::Json& offer,
@@ -189,6 +192,10 @@ class PunchTokenBucket {
   PunchTokenBucket(uint32_t rate, uint32_t burst, int64_t now_ms);
   bool Available(int64_t now_ms);
   bool Take(int64_t now_ms);
+  void SetRate(uint32_t rate) {
+    if (rate > 0) rate_ = rate;
+  }
+  uint32_t rate() const { return rate_; }
 
  private:
   uint32_t rate_, burst_;
@@ -235,6 +242,8 @@ class PunchProbeBudget {
     return true;
   }
   uint32_t probe_limit() const { return probe_limit_; }
+  void SetRate(uint32_t pps) { bucket_.SetRate(pps); }
+  uint32_t rate() const { return bucket_.rate(); }
 
  private:
   PunchTokenBucket bucket_;

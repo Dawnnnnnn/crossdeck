@@ -173,11 +173,20 @@ void TestAllNineNatMatrixAndRoleSwap() {
   assert((*p_ll)["offer_role"] == "dual-linear" && (*p_ll)["answer_role"] == "dual-linear");
   assert((*p_ll)["pool_size"] == 30);
 
-  // 6. Linear <-> Random (Symmetric <-> Symmetric!)
+  // 6. Linear <-> Random (A1: asymmetric roles — Random side sweeps Linear window!)
   auto p_lr = MakePunchPlanV2(h_lin_a, h_rand_b);
   assert(p_lr && (*p_lr)["strategy"] == "linear-random");
   assert((*p_lr)["dual_pool"] == true && (*p_lr)["allow_new_remote"] == true);
+  assert((*p_lr)["offer_role"] == "dual-random" &&
+         (*p_lr)["answer_role"] == "dual-linear");
   assert((*p_lr)["pool_size"] == 180 && (*p_lr)["target_port_count"] == 180);
+  assert((*p_lr)["linear_port_count"].get<uint32_t>() >= 64);
+
+  auto p_rl = MakePunchPlanV2(h_rand_a, h_lin_b);
+  assert(p_rl && (*p_rl)["strategy"] == "linear-random");
+  assert((*p_rl)["offer_role"] == "dual-linear" &&
+         (*p_rl)["answer_role"] == "dual-random");
+  assert((*p_rl)["linear_port_count"].get<uint32_t>() >= 64);
 
   // 7. Random <-> Random (Symmetric <-> Symmetric!)
   auto p_rr = MakePunchPlanV2(h_rand_a, h_rand_b);
@@ -324,10 +333,24 @@ void TestMultiEgressIpFilterTcpAndCrossSocketCursor() {
   assert((*plan)["answer_endpoint"]["port"] == 39800);
   assert((*plan)["answer_port_step"] == -2);
 
-  // Negative schema checks: reject >3 extra_ips or invalid filter names
-  Json bad_hello = *h_offer;
-  bad_hello["candidates"][0]["extra_ips"] = {"198.51.100.1", "198.51.100.2",
-                                             "198.51.100.3", "198.51.100.4"};
+  // Negative schema checks: accept up to 15 extra_ips (16-IP ECMP pool),
+  // reject >15 extra_ips or invalid filter names (C8).
+  PunchMappingSnapshot ecmp16_snap = snap_cone;
+  ecmp16_snap.extra_ips.clear();
+  for (int i = 1; i <= 15; ++i) {
+    ecmp16_snap.extra_ips.push_back("198.51.100." + std::to_string(100 + i));
+  }
+  auto h_ecmp16 = PunchHelloV2({ecmp16_snap}, cfg, 1, now, 180000,
+                               ecmp16_snap.local_ip, &tcp_offer);
+  assert(h_ecmp16.has_value());
+  assert((*h_ecmp16)["candidates"][0]["extra_ips"].size() == 15);
+  assert(!ControlPayload(Kind::Hello, *h_ecmp16).empty());
+
+  Json bad_hello = *h_ecmp16;
+  bad_hello["samples"] = Json::array();
+  bad_hello["candidates"][0]["extra_ips"].push_back("198.51.100.200");
+  // Keep well under MTU cap so rejection proves the 15-item ExtraIpList schema limit.
+  bad_hello.erase("tcp");
   assert(ControlPayload(Kind::Hello, bad_hello).empty());
 
   Json bad_filter = *h_offer;
@@ -429,7 +452,7 @@ void TestPortAllocationBandAndStratifiedSampling() {
     assert(iana_ports[i] >= 56500 - 1024 && iana_ports[i] <= 56500 + 1024);
   }
   for (size_t i = 30; i < 80; ++i) {
-    assert(iana_ports[i] >= 49152 && iana_ports[i] <= 65535);
+    assert(iana_ports[i] >= 49152);
   }
 
   // 4. Full-range & empty observation fallback
@@ -1169,6 +1192,262 @@ void TestObservedAddrCodecAndBackwardCompat() {
   assert(!ParseObservedAddrAck(bad_tag).has_value());
 }
 
+void TestPhase2RealWorldHardening() {
+  const int64_t now = 50000;
+  const auto cfg = MakeV2Config();
+
+  // 1. A3: Large positive/negative steps (|step| <= 512) with relative jitter,
+  //    RANSAC outlier tolerance, 2-sample step hint, and modular wraparound.
+  {
+    auto a_big = AnalyzeNatMappings(
+        {{"192.0.2.1", 3478, "198.51.100.10", 40000, 1},
+         {"192.0.2.2", 3478, "198.51.100.10", 40128, 2},
+         {"192.0.2.3", 3478, "198.51.100.10", 40258, 3},
+         {"192.0.2.4", 3478, "198.51.100.10", 40384, 4}},
+        "10.0.0.2", 50000);
+    assert(a_big.nat_type == NatType::LinearSymmetric);
+    assert(a_big.port_step >= 126 && a_big.port_step <= 130);
+
+    // Negative large step + modular wraparound across 1024 -> 65535.
+    auto a_neg_wrap = AnalyzeNatMappings(
+        {{"192.0.2.1", 3478, "198.51.100.10", 1100, 1},
+         {"192.0.2.2", 3478, "198.51.100.10", 1036, 2},
+         {"192.0.2.3", 3478, "198.51.100.10", 65484, 3}},
+        "10.0.0.2", 50000);
+    assert(a_neg_wrap.nat_type == NatType::LinearSymmetric);
+    assert(a_neg_wrap.port_step == -64);
+    assert(a_neg_wrap.port_jitter == 0);
+
+    // Positive wraparound in GenerateLinearPredictedPorts (65530 + 10 -> 1028).
+    auto wrapped_pos = GenerateLinearPredictedPorts(65530, 10, 0, 3, {});
+    assert(wrapped_pos.size() == 3);
+    assert(wrapped_pos[0] == 1028);
+    assert(wrapped_pos[1] == 1038);
+    assert(wrapped_pos[2] == 1048);
+
+    // 2-sample candidate step hint records delta up to +/- 512.
+    auto a_two = AnalyzeNatMappings(
+        {{"192.0.2.1", 3478, "198.51.100.10", 40000, 1},
+         {"192.0.2.2", 3478, "198.51.100.10", 40064, 2}},
+        "10.0.0.2", 50000);
+    assert(a_two.nat_type == NatType::RandomSymmetric);
+    assert(a_two.port_step == 64);
+  }
+
+  // 2. B4: 2048-bit ReplayWindow tolerates 1500-packet reorder without drops
+  //    and rejects >= 2048-old sequences, duplicates, and conflicts.
+  {
+    ReplayWindow rw;
+    const Bytes p_hi = {1, 2, 3, 4};
+    const Bytes p_mid = {5, 6, 7, 8};
+    const Bytes p_bad = {9, 9, 9, 9};
+    assert(rw.Accept(2500, p_hi) == ReplayWindow::Result::Fresh);
+    assert(rw.Accept(1000, p_mid) == ReplayWindow::Result::Fresh);
+    assert(rw.Accept(1000, p_mid) == ReplayWindow::Result::Duplicate);
+    assert(rw.Accept(1000, p_bad) == ReplayWindow::Result::Conflict);
+    assert(rw.Accept(452, p_mid) == ReplayWindow::Result::TooOld);
+  }
+
+  // 3. B5: Coordinator backoff >= 6s survives multi-second loss AND strips
+  //    Answer's local socket-prep latency from Offer's control_rtt_ms_!
+  {
+    auto offer_snap = MakeSnap(90, "192.168.1.90", 51000, "f90", "198.51.100.90",
+                               {{"192.0.2.1", 51000}, {"192.0.2.2", 51000}}, now);
+    auto answer_snap = MakeSnap(91, "10.0.0.91", 52000, "f91", "203.0.113.91",
+                                {{"192.0.2.1", 40000},
+                                 {"192.0.2.2", 40002},
+                                 {"192.0.2.3", 40004}},
+                                now);
+    auto oh = PunchHelloV2({offer_snap}, cfg, 1, now, 180000, offer_snap.local_ip);
+    auto ah = PunchHelloV2({answer_snap}, cfg, 1, now, 180000, answer_snap.local_ip);
+    assert(oh && ah);
+
+    Keys keys{};
+    for (size_t i = 0; i < 32; ++i) {
+      keys.offer_control[i] = static_cast<uint8_t>(i + 11);
+      keys.answer_control[i] = static_cast<uint8_t>(i + 43);
+      keys.offer_probe[i] = static_cast<uint8_t>(i + 75);
+      keys.answer_probe[i] = static_cast<uint8_t>(i + 107);
+    }
+    const Id gen = GenerationId(GenerationContext("b5Offer", "b5Ans"));
+
+    struct Msg {
+      int64_t at;
+      Bytes bytes;
+    };
+    std::vector<Msg> to_ans, to_off;
+    int64_t t = now;
+    bool off_started = false, ans_started = false;
+    int64_t ans_prep_ready_at = -1;
+    int dropped_prepares = 0;
+
+    PunchNegotiation::Hooks o_hooks;
+    o_hooks.send = [&](const Bytes& b) {
+      if (auto pkt = Decode(b.data(), b.size(), keys.offer_control,
+                            Domain::Control, gen)) {
+        // Drop first 4 PREPARE packets (~3.0s of total loss!) to verify >=6s backoff.
+        if (pkt->kind == Kind::Prepare && dropped_prepares < 4) {
+          ++dropped_prepares;
+          return;
+        }
+      }
+      to_ans.push_back({t + 50, b});  // 50ms one-way => 100ms RTT
+    };
+    o_hooks.plan = [](const Json& l, const Json& r) {
+      return MakePunchPlanV2(l, r, 0, 0);
+    };
+    o_hooks.prepare = [](const Json&) { return true; };
+    o_hooks.start = [&](const Id&, const Json&, int64_t) { off_started = true; };
+    o_hooks.random_round = [](Id& r) { r.fill(0x33); return true; };
+
+    PunchNegotiation::Hooks a_hooks;
+    bool saw_ready_wire = false;
+    a_hooks.send = [&](const Bytes& b) {
+      if (auto pkt = Decode(b.data(), b.size(), keys.answer_control,
+                            Domain::Control, gen)) {
+        if (pkt->kind == Kind::Ready) {
+          saw_ready_wire = true;
+          auto j = ParseControl(Kind::Ready, pkt->payload);
+          assert(j.has_value());
+          // Backward compatibility: never emit unknown fields on Kind::Ready
+          // to legacy Offer peers.
+          assert(!j->contains("prep_ms"));
+        }
+      }
+      to_off.push_back({t + 50, b});
+    };
+    a_hooks.plan = [](const Json& l, const Json& r) {
+      return MakePunchPlanV2(r, l, 0, 0);
+    };
+    a_hooks.prepare = [&](const Json&) {
+      // Simulate 300ms local socket allocation delay on Answer!
+      ans_prep_ready_at = t + 300;
+      return true;
+    };
+    a_hooks.poll_prepare = [&]() {
+      return (t >= ans_prep_ready_at) ? PunchNegotiation::Preparation::Ready
+                                      : PunchNegotiation::Preparation::Pending;
+    };
+    a_hooks.start = [&](const Id&, const Json&, int64_t) { ans_started = true; };
+    a_hooks.random_round = [](Id& r) { r.fill(0x44); return true; };
+
+    PunchNegotiation o_neg(true, gen, keys, std::move(o_hooks));
+    PunchNegotiation a_neg(false, gen, keys, std::move(a_hooks));
+    assert(o_neg.Begin(*oh, now, now + 180000));
+    assert(a_neg.Begin(*ah, now, now + 180000));
+
+    for (t = now; t < now + 10000 && !(off_started && ans_started && to_off.empty()); t += 10) {
+      o_neg.Tick(t);
+      a_neg.Tick(t);
+      auto qa = std::move(to_ans);
+      to_ans.clear();
+      for (auto& m : qa) {
+        if (m.at <= t) a_neg.Receive(m.bytes.data(), m.bytes.size(), t);
+        else to_ans.push_back(std::move(m));
+      }
+      auto qo = std::move(to_off);
+      to_off.clear();
+      for (auto& m : qo) {
+        if (m.at <= t) o_neg.Receive(m.bytes.data(), m.bytes.size(), t);
+        else to_off.push_back(std::move(m));
+      }
+    }
+    assert(off_started && ans_started && saw_ready_wire);
+    assert(dropped_prepares == 4);
+    // Answer's Ready -> Start RTT and Offer's Start -> Started RTT are pure 100ms
+    // (stripped of local 300ms socket setup delay without wire schema changes).
+    assert(a_neg.control_rtt_ms() == 100);
+    assert(o_neg.control_rtt_ms() == 100);
+  }
+
+  // 4. C1: udp_blocked optional field serialized ONLY when true.
+  {
+    auto snap = MakeSnap(92, "192.168.1.92", 51092, "f92", "198.51.100.92",
+                         {{"192.0.2.1", 51092}, {"192.0.2.2", 51092}}, now);
+    auto h_normal = PunchHelloV2({snap}, cfg, 1, now, 180000, snap.local_ip, nullptr, false);
+    assert(h_normal && !h_normal->contains("udp_blocked"));
+    assert(!IsPeerUdpBlocked(*h_normal));
+
+    auto h_blocked = PunchHelloV2({}, cfg, 1, now, 180000, "192.168.1.92", nullptr, true);
+    assert(h_blocked && (*h_blocked)["udp_blocked"] == true);
+    assert(IsPeerUdpBlocked(*h_blocked));
+    assert(!ControlPayload(Kind::Hello, *h_blocked).empty());
+  }
+
+  // 5. C8: Per-egress-IP NAT classification preserves Cone/Linear per IP
+  //    instead of flattening ECMP immediately to RandomSymmetric.
+  {
+    auto ecmp_cone = AnalyzeNatMappings(
+        {{"192.0.2.1", 3478, "198.51.100.1", 50000, 1},
+         {"192.0.2.2", 3478, "198.51.100.1", 50000, 2},
+         {"192.0.2.3", 3478, "198.51.100.2", 50000, 3},
+         {"192.0.2.4", 3478, "198.51.100.2", 50000, 4}},
+        "10.0.0.5", 50000);
+    assert(ecmp_cone.nat_type == NatType::Cone);
+    assert(ecmp_cone.dominant_mapped_ip == "198.51.100.1" ||
+           ecmp_cone.dominant_mapped_ip == "198.51.100.2");
+
+    auto ecmp_lin = AnalyzeNatMappings(
+        {{"192.0.2.1", 3478, "198.51.100.10", 40000, 1},
+         {"192.0.2.2", 3478, "198.51.100.11", 31000, 2},
+         {"192.0.2.3", 3478, "198.51.100.10", 40004, 3},
+         {"192.0.2.4", 3478, "198.51.100.10", 40008, 4}},
+        "10.0.0.5", 50000);
+    assert(ecmp_lin.nat_type == NatType::LinearSymmetric);
+    assert(ecmp_lin.port_step == 4);
+    assert(ecmp_lin.dominant_mapped_ip == "198.51.100.10");
+  }
+
+  // 6. D1: Happy-Eyeballs Dual-Stack — unverified DirectIpv6 lead epoch <= 1500ms,
+  //    while IPv4 fallback pair keeps full 20000ms epoch!
+  {
+    auto offer_v6 = MakeSnap(95, "2409:8a1e:1::95", 57095, "fv6a",
+                             "2409:8a1e:1::95", {}, now, NicKind::Wired, 6);
+    auto offer_v4 = MakeSnap(96, "192.168.1.95", 57096, "fv4a", "198.51.100.95",
+                             {{"192.0.2.1", 57096}, {"192.0.2.2", 57096}}, now,
+                             NicKind::Wired, 4);
+    auto ans_v6 = MakeSnap(97, "2409:8a1e:2::97", 58097, "fv6b",
+                           "2409:8a1e:2::97", {}, now, NicKind::Wifi, 6);
+    auto ans_v4 = MakeSnap(98, "192.168.2.97", 58098, "fv4b", "203.0.113.97",
+                           {{"192.0.2.1", 58098}, {"192.0.2.2", 58098}}, now,
+                           NicKind::Wifi, 4);
+    auto oh = PunchHelloV2({offer_v6, offer_v4}, cfg, 1, now, 180000);
+    auto ah = PunchHelloV2({ans_v6, ans_v4}, cfg, 1, now, 180000);
+    assert(oh && ah);
+    auto p0 = MakePunchPlanV2(*oh, *ah, 0, 0);
+    auto p1 = MakePunchPlanV2(*oh, *ah, 1, 0);
+    assert(p0 && (*p0)["strategy"] == "direct-ipv6");
+    // Wire epoch_ms stays >= 2000 for strict backward compatibility with older
+    // peers' Prepare schema while PunchRuntime locally caps unverified IPv6
+    // lead epoch to <= 1500ms.
+    assert((*p0)["epoch_ms"].get<uint32_t>() == 2000u);
+    assert(!ControlPayload(Kind::Prepare, *p0).empty());
+    assert(p1 && (*p1)["addr_family"] == 4);
+    assert((*p1)["epoch_ms"].get<uint32_t>() == 20000u);
+  }
+
+  // 7. A3 (m==2 quasi-linear jitter tolerance): +4 bucketed NAT yielding
+  //    diffs (+6, +1) has max_dev=3 <= 3 -> LinearSymmetric; (+1, +9) has
+  //    max_dev=4 > 3 -> stays RandomSymmetric.
+  {
+    auto quasi = AnalyzeNatMappings(
+        {{"192.0.2.10", 3478, "198.51.100.10", 40001, 1},
+         {"192.0.2.20", 3478, "198.51.100.10", 40007, 2},
+         {"192.0.2.30", 3478, "198.51.100.10", 40008, 3}},
+        "10.10.0.2", 45000);
+    assert(quasi.nat_type == NatType::LinearSymmetric);
+    assert(quasi.port_step >= 3 && quasi.port_step <= 4);
+    assert(quasi.port_jitter == 3);
+
+    auto random_wide = AnalyzeNatMappings(
+        {{"192.0.2.10", 3478, "198.51.100.10", 40000, 1},
+         {"192.0.2.20", 3478, "198.51.100.10", 40001, 2},
+         {"192.0.2.30", 3478, "198.51.100.10", 40010, 3}},
+        "10.10.0.2", 45000);
+    assert(random_wide.nat_type == NatType::RandomSymmetric);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1187,6 +1466,7 @@ int main() {
   TestDualStackIpv6DoesNotStarveIpv4();
   TestGoldenNeighborhoodAndMultiNicPairRotation();
   TestObservedAddrCodecAndBackwardCompat();
+  TestPhase2RealWorldHardening();
   std::cout << "punch_v2_engine_test: ALL PASSED\n";
   return 0;
 }

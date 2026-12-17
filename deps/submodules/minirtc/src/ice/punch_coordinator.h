@@ -87,6 +87,7 @@ class PunchNegotiation {
   int64_t hello_sent_ms_ = -1;
   int64_t prepare_sent_ms_ = -1;
   int64_t ready_sent_ms_ = -1;
+  int64_t start_sent_ms_ = -1;
   std::atomic<uint32_t> control_rtt_ms_{0};
 };
 }  // namespace minirtc
