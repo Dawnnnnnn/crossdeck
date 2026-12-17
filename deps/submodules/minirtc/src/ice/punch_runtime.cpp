@@ -1,0 +1,1955 @@
+#include "punch_runtime.h"
+
+#include <openssl/rand.h>
+
+#include <algorithm>
+#include <utility>
+
+#include "log.h"
+#include "nice/interfaces.h"
+#include "nice/punch.h"
+
+namespace minirtc {
+using namespace punch;
+namespace {
+constexpr uint32_t kAckReserve = 32;
+constexpr int64_t kInterfaceCheckIntervalUs = 100000;
+constexpr int64_t kDirectProbeIntervalMs = 200;
+
+NiceAddress Address(const std::string& ip, uint16_t port) {
+  NiceAddress a;
+  nice_address_init(&a);
+  if (nice_address_set_from_string(&a, ip.c_str()))
+    nice_address_set_port(&a, port);
+  return a;
+}
+
+std::string Ip(const NiceAddress& a) {
+  char ip[NICE_ADDRESS_STRING_LEN] = {};
+  nice_address_to_string(&a, ip);
+  return ip;
+}
+
+std::string Nonce(const Probe& p) {
+  return std::string(reinterpret_cast<const char*>(p.nonce.data()),
+                     p.nonce.size());
+}
+
+PunchRuntimeOptions MakeLegacyOptions(bool offer, uint64_t epoch,
+                                      PunchMappingSnapshot snapshot,
+                                      int64_t deadline_ms, uint64_t log_id,
+                                      bool retry_enabled,
+                                      bool allow_stable_pair) {
+  PunchRuntimeOptions opts;
+  opts.offer = offer;
+  opts.epoch = epoch;
+  opts.deadline_ms = deadline_ms;
+  opts.log_id = log_id;
+  opts.retry_enabled = retry_enabled;
+  opts.allow_stable_pair = allow_stable_pair;
+  opts.v2_enabled = false;
+  opts.standalone = false;
+  opts.selected_local_ip = snapshot.local_ip;
+  opts.snapshots.push_back(std::move(snapshot));
+  return opts;
+}
+}  // namespace
+
+PunchRuntime::PunchRuntime(NiceAgent* a, guint stream, bool offer,
+                           uint64_t epoch, const PunchConfig& config,
+                           const Keys& keys, Id generation,
+                           PunchMappingSnapshot snapshot, int64_t deadline,
+                           uint64_t log_id, bool retry_enabled,
+                           bool allow_stable_pair)
+    : PunchRuntime(a, stream, config, keys, generation,
+                   MakeLegacyOptions(offer, epoch, std::move(snapshot),
+                                     deadline, log_id, retry_enabled,
+                                     allow_stable_pair)) {}
+
+PunchRuntime::PunchRuntime(NiceAgent* a, guint stream,
+                           const PunchConfig& config, const Keys& keys,
+                           Id generation, PunchRuntimeOptions options)
+    : agent_(a),
+      stream_(stream),
+      offer_(options.offer),
+      retry_enabled_(options.retry_enabled),
+      allow_stable_pair_(options.allow_stable_pair),
+      v2_enabled_(options.v2_enabled && config.v2_enabled()),
+      standalone_(options.standalone),
+      double_nat_detected_(options.double_nat_detected),
+      detected_nat_hops_(options.detected_nat_hops),
+      epoch_(options.epoch),
+      log_id_(options.log_id),
+      local_config_(config),
+      agreed_(config),
+      keys_(keys),
+      generation_(generation),
+      selected_local_ip_(std::move(options.selected_local_ip)),
+      snapshots_(std::move(options.snapshots)),
+      local_tcp_info_(std::move(options.local_tcp_info)),
+      on_remote_tcp_info_(std::move(options.on_remote_tcp_info)),
+      refresh_base_port_hook_(std::move(options.refresh_base_port_hook)),
+      on_stopped_(std::move(options.on_stopped)),
+      control_sender_(std::move(options.control_sender)),
+      on_inband_observed_addr_(std::move(options.on_inband_observed_addr)),
+      original_deadline_(options.deadline_ms) {
+  if (!snapshots_.empty()) {
+    snapshot_ = snapshots_.front();
+    base_ = Address(snapshot_.local_ip, snapshot_.local_port);
+    base_foundation_ = snapshot_.foundation;
+    base_interface_ = QueryBaseInterface();
+    base_interface_alive_ = base_interface_ != 0;
+  }
+  {
+    std::lock_guard<std::mutex> lock(diag_mutex_);
+    diag_.standalone = standalone_;
+    diag_.stage = "idle";
+  }
+  InitNegotiation();
+}
+
+void PunchRuntime::InitNegotiation() {
+  PunchNegotiation::Hooks hooks;
+  hooks.send = [this](const Bytes& b) {
+    ++control_tx_;
+    if (control_sender_) {
+      if (!control_sender_(b)) {
+        ++control_tx_errors_;
+      } else {
+        control_tx_bytes_ += static_cast<uint32_t>(b.size());
+      }
+      return;
+    }
+    const int sent =
+        nice_agent_send(agent_, stream_, 1, static_cast<guint>(b.size()),
+                        reinterpret_cast<const gchar*>(b.data()));
+    if (sent != static_cast<int>(b.size()))
+      ++control_tx_errors_;
+    else
+      control_tx_bytes_ += static_cast<uint32_t>(b.size());
+  };
+  hooks.remote_hello = [this](const Json& hello, int64_t now) {
+    remote_hello_ = hello;
+    size_t remote_v4 = 0;
+    size_t remote_v6 = 0;
+    std::string remote_primary_nat = "unknown";
+    if (IsV2Hello(hello) && hello.contains("candidates") &&
+        hello["candidates"].is_array()) {
+      for (const auto& cand : hello["candidates"]) {
+        if (cand.value("family", 4) == 6) {
+          ++remote_v6;
+        } else {
+          ++remote_v4;
+        }
+      }
+      if (!hello["candidates"].empty()) {
+        remote_primary_nat = hello["candidates"][0].value("nat", "unknown");
+      }
+    }
+    LOG_INFO(
+        "ICE punch session={:016x} event=peer-hello v2={} v4={} v6={} "
+        "primary_nat={} has_tcp={}",
+        log_id_, IsV2Hello(hello), remote_v4, remote_v6, remote_primary_nat,
+        hello.contains("tcp"));
+    int64_t age = 0;
+    peer_observed_ports_.clear();
+    for (const auto& sample : hello["samples"]) {
+      age = std::max(age, sample["age_ms"].get<int64_t>());
+      if (sample.contains("port") && sample["port"].is_number_integer()) {
+        const int64_t sp = sample["port"].get<int64_t>();
+        if (sp >= 1024 && sp <= 65535) {
+          peer_observed_ports_.push_back(static_cast<uint16_t>(sp));
+        }
+      }
+    }
+    const int64_t max_age = IsV2Hello(hello)
+                                ? local_config_.v2_mapping_sample_max_age_ms
+                                : local_config_.mapping_sample_max_age_ms;
+    remote_snapshot_deadline_ = now + max_age - age;
+    if (IsV2Hello(hello) && !hello["candidates"].empty()) {
+      for (const auto& cand : hello["candidates"]) {
+        if (cand.contains("port") && cand["port"].is_number_integer()) {
+          const int64_t cp = cand["port"].get<int64_t>();
+          if (cp >= 1024 && cp <= 65535) {
+            peer_observed_ports_.push_back(static_cast<uint16_t>(cp));
+          }
+        }
+      }
+      const auto& primary = hello["candidates"][0];
+      std::lock_guard<std::mutex> lock(diag_mutex_);
+      diag_.remote_nat_type = primary.value("nat", "unknown");
+      diag_.remote_nat_step = primary.value("step", 0);
+      if (primary.contains("filter") && primary["filter"].is_string()) {
+        diag_.remote_nat_filter = primary["filter"].get<std::string>();
+      }
+    }
+    if (!peer_observed_ports_.empty()) {
+      const auto band = InferPortAllocationBand(peer_observed_ports_);
+      if (band != PortAllocationBand::Unknown) {
+        std::lock_guard<std::mutex> lock(diag_mutex_);
+        diag_.port_band_hint = PortAllocationBandName(band);
+      }
+    }
+    if (IsV2Hello(hello) && hello.contains("tcp") && hello["tcp"].is_object() &&
+        on_remote_tcp_info_) {
+      const auto& tcp = hello["tcp"];
+      PunchTcpHelloInfo info;
+      info.ip = tcp.value("ip", "");
+      info.port = tcp.value("port", static_cast<uint16_t>(0));
+      info.nat_type = ParseTcpNatType(tcp.value("nat", "unknown"));
+      if (tcp.contains("step") && tcp["step"].is_number_integer()) {
+        info.port_step = tcp["step"].get<int32_t>();
+      }
+      if (tcp.contains("extra_ips") && tcp["extra_ips"].is_array()) {
+        for (const auto& eip : tcp["extra_ips"]) {
+          if (eip.is_string() && info.extra_ips.size() < 3) {
+            info.extra_ips.push_back(eip.get<std::string>());
+          }
+        }
+      }
+      if (info.valid()) {
+        on_remote_tcp_info_(info);
+      }
+    }
+  };
+  hooks.plan = [this](const Json& local, const Json& remote) {
+    const Json& offer_h = offer_ ? local : remote;
+    const Json& answer_h = offer_ ? remote : local;
+    if (v2_enabled_ && IsV2Hello(offer_h) && IsV2Hello(answer_h)) {
+      return MakePunchPlanV2(offer_h, answer_h, /*pair_index=*/0,
+                             /*epoch_index=*/0);
+    }
+    return MakePunchPlan(offer_h, answer_h, allow_stable_pair_);
+  };
+  hooks.prepare = [this](const Json& p) { return Prepare(p); };
+  hooks.poll_prepare = [this]() { return PrepareBatch(); };
+  hooks.start = [this](const Id& id, const Json&, int64_t t) { Start(id, t); };
+  hooks.stage_changed = [this](const char* stage) {
+    LOG_DEBUG("ICE punch session={:016x} event=stage stage={}", log_id_, stage);
+    if (stage) RefreshDiagnosticsStage(stage);
+  };
+  hooks.stop = [this](const std::string& reason) { Stop(reason, false); };
+  hooks.random_round = [](Id& r) {
+    return RAND_bytes(r.data(), static_cast<int>(r.size())) == 1;
+  };
+  negotiation_ = std::make_unique<PunchNegotiation>(offer_, generation_, keys_,
+                                                    std::move(hooks));
+}
+
+PunchRuntime::~PunchRuntime() { Stop("disconnect", false, true, false); }
+
+PunchDiagnostics PunchRuntime::Diagnostics(int64_t now_ms) const {
+  std::lock_guard<std::mutex> lock(diag_mutex_);
+  auto copy = diag_;
+  if (started_at_ms_ > 0 && now_ms >= started_at_ms_ && !stopped_) {
+    copy.elapsed_ms = static_cast<uint32_t>(
+        std::min<int64_t>(UINT32_MAX, now_ms - started_at_ms_));
+  }
+  return copy;
+}
+
+void PunchRuntime::RefreshDiagnosticsStage(const std::string& stage) {
+  std::lock_guard<std::mutex> lock(diag_mutex_);
+  diag_.stage = stage;
+}
+
+bool PunchRuntime::Begin(int64_t now) {
+  started_at_ms_ = now;
+  const int64_t remaining = original_deadline_ - now;
+  LOG_DEBUG(
+      "ICE punch session={:016x} event=begin sdp_role={} v2={} standalone={} "
+      "snapshots={} remaining_ms={} retry={}",
+      log_id_, offer_ ? "offer" : "answer", v2_enabled_, standalone_,
+      snapshots_.size(), remaining, retry_enabled_);
+  std::optional<Json> hello;
+  if (v2_enabled_) {
+    const int64_t clamped_remaining = std::min<int64_t>(remaining, 300000);
+    const PunchTcpHelloInfo* tcp_ptr =
+        local_tcp_info_.valid() ? &local_tcp_info_ : nullptr;
+    hello = PunchHelloV2(snapshots_, local_config_, epoch_, now,
+                         clamped_remaining, selected_local_ip_, tcp_ptr);
+    if (hello && !(*hello)["candidates"].empty()) {
+      const auto& primary = (*hello)["candidates"][0];
+      std::lock_guard<std::mutex> lock(diag_mutex_);
+      diag_.local_nat_type = primary.value("nat", "unknown");
+      diag_.local_nat_step = primary.value("step", 0);
+      if (primary.contains("filter") && primary["filter"].is_string()) {
+        diag_.local_nat_filter = primary["filter"].get<std::string>();
+      }
+    }
+  }
+  if (!hello) {
+    const int64_t clamped_remaining = std::min<int64_t>(remaining, 30000);
+    hello = PunchHello(snapshot_, local_config_, epoch_, now, clamped_remaining,
+                       retry_enabled_);
+    if (hello) {
+      const auto mapping = ClassifyPunchMapping(
+          snapshot_, epoch_, now, local_config_.mapping_sample_max_age_ms);
+      std::lock_guard<std::mutex> lock(diag_mutex_);
+      diag_.local_nat_type = mapping == PunchMapping::StableObserved
+                                 ? "cone"
+                                 : mapping == PunchMapping::DependentObserved
+                                       ? "random-symmetric"
+                                       : "unknown";
+    }
+  }
+  if (!hello) {
+    LOG_INFO(
+        "ICE punch session={:016x} event=begin-ineligible sdp_role={} v2={} "
+        "standalone={} snapshots={} remaining_ms={}",
+        log_id_, offer_ ? "offer" : "answer", v2_enabled_, standalone_,
+        snapshots_.size(), remaining);
+    Stop("ineligible", false);
+    return false;
+  }
+  size_t local_v4 = 0;
+  size_t local_v6 = 0;
+  std::string local_primary_nat = "unknown";
+  if (IsV2Hello(*hello) && hello->contains("candidates") &&
+      (*hello)["candidates"].is_array()) {
+    for (const auto& cand : (*hello)["candidates"]) {
+      if (cand.value("family", 4) == 6) {
+        ++local_v6;
+      } else {
+        ++local_v4;
+      }
+    }
+    if (!(*hello)["candidates"].empty()) {
+      local_primary_nat = (*hello)["candidates"][0].value("nat", "unknown");
+    }
+  }
+  LOG_INFO(
+      "ICE punch session={:016x} event=begin sdp_role={} v2={} standalone={} "
+      "v4={} v6={} primary_nat={} has_tcp={} remaining_ms={}",
+      log_id_, offer_ ? "offer" : "answer", IsV2Hello(*hello), standalone_,
+      local_v4, local_v6, local_primary_nat, hello->contains("tcp"), remaining);
+  local_hello_ = *hello;
+  return negotiation_->Begin(*hello, now, original_deadline_);
+}
+
+guint PunchRuntime::QueryBaseInterface() {
+  const auto started = g_get_monotonic_time();
+  const auto index = nice_interfaces_get_if_index_by_addr(&base_);
+  last_interface_query_us_ = started;
+  return index;
+}
+
+bool PunchRuntime::BaseAlive(bool refresh_interface) {
+  const auto started = g_get_monotonic_time();
+  if (refresh_interface ||
+      started - last_interface_query_us_ >= kInterfaceCheckIntervalUs) {
+    base_interface_alive_ = QueryBaseInterface() == base_interface_;
+  }
+  bool found = false;
+  if (base_interface_ && base_interface_alive_) {
+    GSList* candidates = nice_agent_get_local_candidates(agent_, stream_, 1);
+    for (auto* i = candidates; i; i = i->next) {
+      const auto* c = static_cast<NiceCandidate*>(i->data);
+      if (c->type == NICE_CANDIDATE_TYPE_HOST &&
+          c->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
+          nice_address_equal(&c->addr, &base_) &&
+          (base_foundation_.empty() || c->foundation == base_foundation_))
+        found = true;
+    }
+    g_slist_free_full(candidates,
+                      reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  }
+  return found;
+}
+
+bool PunchRuntime::Prepare(const Json& p) {
+  if (IsV2Plan(p)) return PrepareV2(p);
+
+  const auto now = g_get_monotonic_time() / 1000;
+  const bool observation_valid =
+      ClassifyPunchMapping(snapshot_, epoch_, now,
+                           local_config_.mapping_sample_max_age_ms) !=
+      PunchMapping::Unknown;
+  const auto reject = [this](const char* reason) {
+    (void)this;
+    (void)reason;
+    LOG_DEBUG("ICE punch session={:016x} event=prepare-failed reason={}",
+              log_id_, reason);
+    return false;
+  };
+  if (stopped_ || prepare_socket_count_ || !endpoints_.empty())
+    return reject("already-prepared");
+  if (!BaseAlive(true)) return reject("base-unavailable");
+  if (!observation_valid) return reject("local-mapping-unusable");
+  if (now >= remote_snapshot_deadline_) return reject("peer-mapping-expired");
+  v2_plan_ = false;
+  stable_pair_ = IsStablePairPlan(p);
+  pool_ = (p["anchor"] == "offer") != offer_;
+  anchor_ = Address(p["anchor_endpoint"]["ip"], p["anchor_endpoint"]["port"]);
+  peer_ip_ = pool_ ? Ip(anchor_) : p["peer_ip"].get<std::string>();
+  peer_ips_.clear();
+  peer_ips_.push_back(peer_ip_);
+  bool known_ip = false, known_anchor = !pool_;
+  GSList* remote = nice_agent_get_remote_candidates(agent_, stream_, 1);
+  for (auto* i = remote; i; i = i->next) {
+    const auto* c = static_cast<NiceCandidate*>(i->data);
+    if (c->type == NICE_CANDIDATE_TYPE_RELAYED ||
+        c->transport != NICE_CANDIDATE_TRANSPORT_UDP)
+      continue;
+    if (Ip(c->addr) == peer_ip_) {
+      known_ip = true;
+      excluded_ports_.insert(nice_address_get_port(&c->addr));
+    }
+    if (nice_address_equal(&c->addr, &anchor_)) known_anchor = true;
+  }
+  g_slist_free_full(remote,
+                    reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  if (!known_ip) return reject("peer-ip-missing");
+  if (!known_anchor) return reject("anchor-candidate-missing");
+  round_ = negotiation_->round();
+  const auto& b = p["budget"];
+  agreed_.pool_size = b["pool_size"];
+  agreed_.target_port_count = b["target_port_count"];
+  agreed_.probe_pps = b["probe_pps"];
+  agreed_.burst_packets = b["burst_packets"];
+  agreed_.pool_probe_rounds = b["pool_probe_rounds"];
+  agreed_.round_duration_ms = p["duration_ms"];
+  agreed_.ice_finish_reserve_ms = b["ice_finish_reserve_ms"];
+  agreed_.probe_packet_budget = b["probe_packet_budget"];
+  agreed_.control_packet_budget = b["control_packet_budget"];
+  agreed_.promoted_endpoint_limit = b["promoted_endpoint_limit"];
+  if (!agreed_.Validate() ||
+      !MakePunchDeadlines(now, original_deadline_, agreed_.round_duration_ms,
+                          agreed_.ice_finish_reserve_ms)
+           .probe)
+    return reject("budget-or-window");
+  lease_ = std::make_unique<PunchRoundLease>(PunchProcessBudget::Shared());
+  if (!lease_->id()) return reject("process-budget");
+  if (!pool_) {
+    const auto count =
+        std::min(agreed_.target_port_count,
+                 PunchProbeBudget::ProbeLimit(agreed_, kAckReserve));
+    ports_ = SamplePunchPorts(count, excluded_ports_, SecurePunchRandom);
+    if (ports_.size() != count) return reject("port-sampling");
+    excluded_ports_.insert(ports_.begin(), ports_.end());
+  }
+  prepare_socket_count_ = pool_ ? agreed_.sockets() : 1;
+  {
+    std::lock_guard<std::mutex> lock(diag_mutex_);
+    diag_.strategy = stable_pair_ ? "cone-cone-v1" : "cone-sym-v1";
+  }
+  LOG_DEBUG(
+      "ICE punch session={:016x} event=prepare role={} anchor={}:{} "
+      "socket_target={} sampled_ports={} stable_pair={}",
+      log_id_, pool_ ? "pool" : "anchor", Ip(anchor_),
+      nice_address_get_port(&anchor_), prepare_socket_count_, ports_.size(),
+      stable_pair_);
+  return true;
+}
+
+bool PunchRuntime::PrepareV2(const Json& p) {
+  const auto now = g_get_monotonic_time() / 1000;
+  const auto reject = [this](const char* reason) {
+    (void)this;
+    (void)reason;
+    LOG_INFO("ICE punch v2 session={:016x} event=prepare-failed reason={}",
+             log_id_, reason);
+    return false;
+  };
+  if (stopped_ || prepare_socket_count_ || !endpoints_.empty())
+    return reject("already-prepared");
+
+  v2_plan_ = true;
+  strategy_ = ParsePunchStrategy(p["strategy"].get<std::string>());
+  if (strategy_ == PunchStrategy::None) return reject("unknown-strategy");
+  local_role_ = p[offer_ ? "offer_role" : "answer_role"].get<std::string>();
+  dual_pool_ = p["dual_pool"].get<bool>();
+  allow_new_remote_ = p["allow_new_remote"].get<bool>();
+  pool_ = (local_role_ == "pool" || local_role_ == "dual-linear" ||
+           local_role_ == "dual-random");
+
+  // Switch active local base to the deterministically selected NIC/family group.
+  const auto& local_ep = p[offer_ ? "offer_local" : "answer_local"];
+  const std::string local_ip = local_ep["ip"].get<std::string>();
+  const uint16_t local_port = local_ep["port"].get<uint16_t>();
+  base_ = Address(local_ip, local_port);
+  base_foundation_.clear();
+  for (const auto& s : snapshots_) {
+    if (s.local_ip == local_ip && s.local_port == local_port) {
+      snapshot_ = s;
+      base_foundation_ = s.foundation;
+      break;
+    }
+  }
+  base_interface_ = QueryBaseInterface();
+  base_interface_alive_ = base_interface_ != 0;
+  if (!BaseAlive(true)) return reject("base-unavailable");
+
+  const auto& remote_ep = p[offer_ ? "answer_endpoint" : "offer_endpoint"];
+  peer_endpoint_ =
+      Address(remote_ep["ip"].get<std::string>(), remote_ep["port"].get<uint16_t>());
+  anchor_ = Address(p["anchor_endpoint"]["ip"].get<std::string>(),
+                    p["anchor_endpoint"]["port"].get<uint16_t>());
+  peer_ip_ = Ip(peer_endpoint_);
+  peer_ips_.clear();
+  peer_ips_.push_back(peer_ip_);
+  const uint8_t peer_family = DetectIpFamily(peer_ip_);
+  const char* peer_extra_key =
+      offer_ ? "answer_extra_ips" : "offer_extra_ips";
+  if (p.contains(peer_extra_key) && p[peer_extra_key].is_array()) {
+    for (const auto& item : p[peer_extra_key]) {
+      if (!item.is_string() || peer_ips_.size() >= 4) continue;
+      const auto eip = item.get<std::string>();
+      if (DetectIpFamily(eip) == peer_family &&
+          std::find(peer_ips_.begin(), peer_ips_.end(), eip) ==
+              peer_ips_.end()) {
+        peer_ips_.push_back(eip);
+      }
+    }
+  }
+  const char* peer_filter_key = offer_ ? "answer_filter" : "offer_filter";
+  const char* local_filter_key = offer_ ? "offer_filter" : "answer_filter";
+  peer_nat_filter_ = p.contains(peer_filter_key) && p[peer_filter_key].is_string()
+                         ? ParseNatFilterType(p[peer_filter_key].get<std::string>())
+                         : NatFilterType::Unknown;
+  local_nat_filter_ =
+      p.contains(local_filter_key) && p[local_filter_key].is_string()
+          ? ParseNatFilterType(p[local_filter_key].get<std::string>())
+          : NatFilterType::Unknown;
+
+  peer_port_step_ =
+      p[offer_ ? "answer_port_step" : "offer_port_step"].get<int>();
+  peer_port_jitter_ =
+      p[offer_ ? "answer_port_jitter" : "offer_port_jitter"].get<int>();
+
+  // Security check: prefer matching a known non-relayed UDP remote candidate;
+  // also merge additional public same-family egress IPs already learned via ICE
+  // remote candidates (UDP & TCP srflx/prflx). If an authenticated PunchHelloV2
+  // arrived slightly ahead of a trickled SRFLX candidate, accept a verified
+  // public peer_ip_ via libnice's TURN-rejecting allowlist instead of aborting.
+  bool known_ip = false;
+  bool has_any_remote_candidate = false;
+  std::set<std::string> udp_remote_candidate_ips;
+  std::vector<std::string> discovered_remote_ips;
+  GSList* remote = nice_agent_get_remote_candidates(agent_, stream_, 1);
+  for (auto* i = remote; i; i = i->next) {
+    has_any_remote_candidate = true;
+    const auto* c = static_cast<NiceCandidate*>(i->data);
+    if (c->type == NICE_CANDIDATE_TYPE_RELAYED) continue;
+    const std::string cip = Ip(c->addr);
+    if (c->transport == NICE_CANDIDATE_TRANSPORT_UDP) {
+      udp_remote_candidate_ips.insert(cip);
+      if (std::find(peer_ips_.begin(), peer_ips_.end(), cip) !=
+          peer_ips_.end()) {
+        known_ip = true;
+        const uint16_t rp = nice_address_get_port(&c->addr);
+        known_remote_ports_.insert(rp);
+        excluded_ports_.insert(rp);
+      }
+    }
+    if ((c->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE ||
+         c->type == NICE_CANDIDATE_TYPE_PEER_REFLEXIVE) &&
+        IsPublicAddressForPunch(cip) && DetectIpFamily(cip) == peer_family &&
+        std::find(discovered_remote_ips.begin(), discovered_remote_ips.end(),
+                  cip) == discovered_remote_ips.end()) {
+      discovered_remote_ips.push_back(cip);
+    }
+  }
+  g_slist_free_full(remote,
+                    reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+  if (!known_ip && allow_new_remote_ && has_any_remote_candidate &&
+      IsPublicAddressForPunch(peer_ip_) &&
+      nice_agent_punch_get_v2_abi() >= 3) {
+    NiceAddress allow_addr = Address(peer_ip_, 0);
+    if (nice_agent_punch_allow_peer_ip(agent_, stream_, 1, &allow_addr)) {
+      known_ip = true;
+    }
+  }
+  if (!known_ip) return reject("peer-ip-missing");
+  for (const auto& dip : discovered_remote_ips) {
+    if (peer_ips_.size() >= 8) break;
+    if (std::find(peer_ips_.begin(), peer_ips_.end(), dip) == peer_ips_.end()) {
+      peer_ips_.push_back(dip);
+    }
+  }
+  if (nice_agent_punch_get_v2_abi() >= 3) {
+    for (const auto& pip : peer_ips_) {
+      // Only consume libnice's 8-slot dynamic allowlist for IPs not already
+      // present as non-relayed UDP remote candidates.
+      if (udp_remote_candidate_ips.count(pip) != 0) continue;
+      NiceAddress allow_addr = Address(pip, 0);
+      nice_agent_punch_allow_peer_ip(agent_, stream_, 1, &allow_addr);
+    }
+  }
+
+  round_ = negotiation_->round();
+  v2_pool_size_ = p["pool_size"].get<uint32_t>();
+  v2_target_port_count_ = p["target_port_count"].get<uint32_t>();
+  v2_linear_port_count_ = p["linear_port_count"].get<uint32_t>();
+  v2_probe_pps_ = p["probe_pps"].get<uint32_t>();
+  v2_epoch_ms_ = p["epoch_ms"].get<uint32_t>();
+  v2_pool_rotate_ms_ = p["pool_rotate_ms"].get<uint32_t>();
+  v2_port_reroll_ms_ = p["port_reroll_ms"].get<uint32_t>();
+  v2_linear_fallback_ms_ = p["linear_fallback_ms"].get<uint32_t>();
+  v2_stagger_ms_ = p["stagger_ms"].get<uint32_t>();
+  v2_swap_epochs_ = p["swap_epochs"].get<uint32_t>();
+  v2_verify_timeout_ms_ = p["verify_timeout_ms"].get<uint32_t>();
+  v2_probe_packet_budget_ = p["probe_packet_budget"].get<uint32_t>();
+  v2_promoted_limit_ = p["promoted_endpoint_limit"].get<uint32_t>();
+  agreed_.ice_finish_reserve_ms = p["reserve_ms"].get<uint32_t>();
+  agreed_.round_duration_ms = p["duration_ms"].get<uint32_t>();
+  agreed_.burst_packets = p["burst"].get<uint32_t>();
+
+  if (!MakePunchDeadlinesV2(now, original_deadline_, agreed_.round_duration_ms,
+                            agreed_.ice_finish_reserve_ms)
+           .probe)
+    return reject("budget-or-window");
+
+  lease_ = std::make_unique<PunchRoundLease>(PunchProcessBudget::Shared());
+  if (!lease_->id()) return reject("process-budget");
+
+  in_linear_phase_ = false;
+  fullcone_probe_active_ = false;
+  ports_.clear();
+  uint16_t peer_base_port = nice_address_get_port(&peer_endpoint_);
+
+  if (local_role_ == "direct") {
+    ports_.push_back(peer_base_port);
+    v2_desired_sockets_ = 1;
+  } else if (local_role_ == "anchor") {
+    v2_desired_sockets_ = 1;
+    if (strategy_ == PunchStrategy::ConeLinear && v2_linear_port_count_ > 0) {
+      in_linear_phase_ = true;
+      if (refresh_base_port_hook_) {
+        if (const auto fresh = refresh_base_port_hook_(); fresh && *fresh) {
+          peer_base_port = *fresh;
+        }
+      }
+      ports_ = GenerateLinearPredictedPorts(peer_base_port, peer_port_step_,
+                                            peer_port_jitter_,
+                                            v2_linear_port_count_,
+                                            known_remote_ports_);
+      if (ports_.empty()) {
+        in_linear_phase_ = false;
+        ports_ = SampleV2AnchorPorts();
+      }
+    } else {
+      ports_ = SampleV2AnchorPorts();
+    }
+    if (ports_.empty()) return reject("port-sampling");
+  } else if (local_role_ == "pool") {
+    if (strategy_ == PunchStrategy::ConeLinear && v2_linear_port_count_ > 0) {
+      in_linear_phase_ = true;
+      v2_pool_target_sockets_ = std::min<uint32_t>(30u, v2_pool_size_);
+    } else {
+      v2_pool_target_sockets_ = v2_pool_size_;
+    }
+    // Gap 5 (FullCone single-packet short-circuit): start with 1 socket for a
+    // brief direct-probe window before spinning up 30-150 ephemeral sockets.
+    if (v2_pool_target_sockets_ > 1) {
+      fullcone_probe_active_ = true;
+      fullcone_probe_window_ms_ =
+          (peer_nat_filter_ == NatFilterType::FullCone) ? 400u : 350u;
+      v2_desired_sockets_ = 1;
+    } else {
+      v2_desired_sockets_ = v2_pool_target_sockets_;
+    }
+  } else if (local_role_ == "dual-linear") {
+    in_linear_phase_ = true;
+    if (refresh_base_port_hook_) {
+      if (const auto fresh = refresh_base_port_hook_(); fresh && *fresh) {
+        peer_base_port = *fresh;
+      }
+    }
+    v2_desired_sockets_ = v2_pool_size_;
+    ports_ = GenerateLinearPredictedPorts(peer_base_port, peer_port_step_,
+                                          peer_port_jitter_, v2_desired_sockets_,
+                                          known_remote_ports_);
+    if (ports_.empty()) {
+      in_linear_phase_ = false;
+      local_role_ = "dual-random";
+      v2_desired_sockets_ = v2_target_port_count_;
+      ports_ = SampleV2Ports(v2_target_port_count_);
+    }
+    if (ports_.empty()) return reject("port-sampling");
+  } else if (local_role_ == "dual-random") {
+    v2_desired_sockets_ = v2_pool_size_;
+    const bool pba_band =
+        InferPortAllocationBand(peer_observed_ports_) ==
+        PortAllocationBand::CgnatPba;
+    const uint32_t sample_cnt =
+        pba_band ? std::min<uint32_t>(512u,
+                                      std::max<uint32_t>(v2_target_port_count_,
+                                                         420u))
+                 : v2_target_port_count_;
+    ports_ = SampleV2Ports(sample_cnt);
+    if (ports_.empty()) return reject("port-sampling");
+    // Under dual-random (Sym <-> Sym), each (socket, dest_port) creates an
+    // independent symmetric NAT mapping. Keep sockets alive across an 18s
+    // window instead of tearing down live pinholes at 6s, and focus the first
+    // 10s of each epoch on the dense Tier-1 CGNAT PBA core at 320 pps.
+    v2_pool_rotate_ms_ = std::max<uint32_t>(v2_pool_rotate_ms_, 18000u);
+    if (pba_band) {
+      v2_pba_core_ports_ =
+          std::min<size_t>(ports_.size(), (ports_.size() * 60 + 50) / 100);
+      v2_probe_pps_ = std::min<uint32_t>(400u, std::max<uint32_t>(v2_probe_pps_, 320u));
+    } else {
+      v2_pba_core_ports_ = 0;
+    }
+  }
+
+  prepare_socket_count_ = v2_desired_sockets_;
+  {
+    std::lock_guard<std::mutex> lock(diag_mutex_);
+    diag_.strategy = PunchStrategyName(strategy_);
+    diag_.stage = fullcone_probe_active_
+                      ? "fullcone-probe"
+                      : (in_linear_phase_ ? "linear" : "allocating");
+    diag_.epoch = 1;
+    diag_.multi_egress_ip_count = static_cast<uint32_t>(peer_ips_.size());
+    if (local_nat_filter_ != NatFilterType::Unknown) {
+      diag_.local_nat_filter = NatFilterTypeName(local_nat_filter_);
+    }
+    if (peer_nat_filter_ != NatFilterType::Unknown) {
+      diag_.remote_nat_filter = NatFilterTypeName(peer_nat_filter_);
+    }
+  }
+  LOG_INFO(
+      "ICE punch v2 session={:016x} event=prepare strategy={} role={} "
+      "base={}:{} peer={}:{} peer_ips={} peer_filter={} sockets={} "
+      "pool_target={} ports={} linear={}",
+      log_id_, PunchStrategyName(strategy_), local_role_, local_ip, local_port,
+      peer_ip_, peer_base_port, peer_ips_.size(),
+      NatFilterTypeName(peer_nat_filter_), prepare_socket_count_,
+      v2_pool_target_sockets_, ports_.size(), in_linear_phase_);
+  return true;
+}
+
+PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
+  using Result = PunchNegotiation::Preparation;
+  constexpr int64_t kBatchBudgetUs = 4000;
+  constexpr uint32_t kBatchSocketLimit = 16;
+  const int64_t started = g_get_monotonic_time();
+  const int64_t now = started / 1000;
+  if (stopped_) return Result::Failed;
+  if (now >= original_deadline_) {
+    LOG_DEBUG("ICE punch session={:016x} event=prepare-failed reason=expired",
+              log_id_);
+    return Result::Failed;
+  }
+  if (!v2_plan_) {
+    const bool observation_valid =
+        ClassifyPunchMapping(snapshot_, epoch_, now,
+                             local_config_.mapping_sample_max_age_ms) !=
+        PunchMapping::Unknown;
+    if (now >= remote_snapshot_deadline_ || !observation_valid) {
+      return Result::Failed;
+    }
+    if (nice_agent_get_component_state(agent_, stream_, 1) ==
+        NICE_COMPONENT_STATE_CONNECTED)
+      return Result::Pending;
+  }
+  uint32_t opened = 0;
+  const bool open_extra = pool_;
+  while (endpoints_.size() < prepare_socket_count_ &&
+         opened < kBatchSocketLimit) {
+    Endpoint e{};
+    e.extra = open_extra;
+    e.id = nice_agent_punch_open_v1(agent_, stream_, 1, epoch_, &base_,
+                                    open_extra, &e.bound);
+    if (!e.id) {
+      LOG_DEBUG(
+          "ICE punch session={:016x} event=prepare-failed reason=socket-open "
+          "opened={} target={}",
+          log_id_, endpoints_.size(), prepare_socket_count_);
+      // In v2, gracefully proceed with partial socket pool if at least 8 opened.
+      if (v2_plan_ && open_extra && endpoints_.size() >= 8) {
+        prepare_socket_count_ = static_cast<uint32_t>(endpoints_.size());
+        v2_desired_sockets_ = prepare_socket_count_;
+        break;
+      }
+      return Result::Failed;
+    }
+    endpoints_.push_back(e);
+    ++opened;
+    const int64_t finished = g_get_monotonic_time();
+    if (finished - started >= kBatchBudgetUs) break;
+  }
+  if (g_get_monotonic_time() / 1000 >= original_deadline_) {
+    return Result::Failed;
+  }
+  return endpoints_.size() < prepare_socket_count_ ? Result::Pending
+                                                   : Result::Ready;
+}
+
+void PunchRuntime::StartFirewallProbeIfEnabled() {
+  if (!local_config_.firewall_probe_enabled || firewall_probe_) return;
+  auto cfg = FirewallProbeConfig::FromEnvironment();
+  if (!cfg.enabled) return;
+  firewall_probe_ = std::make_unique<PunchFirewallProbe>(cfg);
+  const std::string local_ip = Ip(base_);
+  firewall_probe_->Start(
+      local_ip,
+      [this](const FirewallProbeResult& res) {
+        if (res.state == FirewallProbeState::Blocked) {
+          firewall_blocked_atomic_.store(true, std::memory_order_release);
+          LOG_WARN(
+              "ICE punch session={:016x} event=firewall-blocked detail={}",
+              log_id_, res.detail);
+        } else {
+          LOG_DEBUG("ICE punch session={:016x} event=firewall-healthy detail={}",
+                    log_id_, res.detail);
+        }
+      },
+      /*immediate=*/false);
+}
+
+void PunchRuntime::Start(const Id& round, int64_t now) {
+  if (stopped_ || budget_) return;
+  if (!BaseAlive(true)) {
+    Stop("ineligible");
+    return;
+  }
+  round_ = round;
+  if (v2_plan_) {
+    deadlines_ = MakePunchDeadlinesV2(now, original_deadline_,
+                                      agreed_.round_duration_ms,
+                                      agreed_.ice_finish_reserve_ms);
+    if (!deadlines_.probe) {
+      Stop("timeout");
+      return;
+    }
+    attempt_ = 1;
+    v2_epoch_index_ = 0;
+    v2_cursor_ = 0;
+    epoch_started_ms_ = now;
+    phase_started_ms_ = now;
+    last_pool_rotate_ms_ = now;
+    last_port_reroll_ms_ = now;
+    last_direct_probe_ms_ = 0;
+    last_fullcone_probe_ms_ = 0;
+    first_promoted_ms_ = 0;
+    // Apply stagger delay on symmetric/pool side so Cone opens pinholes first,
+    // EXCEPT when peer is confirmed FullCone (0ms immediate single-packet hit).
+    const bool apply_stagger = (local_role_ == "pool" && v2_stagger_ms_ > 0 &&
+                                peer_nat_filter_ != NatFilterType::FullCone);
+    // RTT/2 synchronized simultaneous open: delay Offer's first
+    // probe by RTT/2 when not already staggered so Offer & Answer probes cross
+    // mid-air even on high-latency WAN links.
+    const uint32_t sync_delay =
+        negotiation_ ? negotiation_->local_sync_delay_ms() : 0u;
+    const uint32_t applied_sync_ms =
+        (!apply_stagger && sync_delay > 0) ? sync_delay : 0u;
+    probe_start_at_ms_ = apply_stagger
+                             ? (now + v2_stagger_ms_)
+                             : (now + static_cast<int64_t>(applied_sync_ms));
+    prewarm_remaining_ = 0;
+    prewarm_total_ = 0;
+    prewarm_deadline_ms_ = 0;
+    if (local_config_.low_ttl_prewarm_enabled && SupportsLowTtl() &&
+        !fullcone_probe_active_ &&
+        (local_role_ == "anchor" || local_role_ == "pool" ||
+         local_role_ == "dual-linear" || local_role_ == "dual-random")) {
+      const size_t target = (local_role_ == "anchor")
+                                ? ports_.size()
+                                : std::max<size_t>(endpoints_.size(), size_t{1});
+      prewarm_remaining_ = std::min<size_t>(target, size_t{16});
+      prewarm_total_ = prewarm_remaining_;
+      prewarm_deadline_ms_ = probe_start_at_ms_ + 200;
+    }
+    {
+      std::lock_guard<std::mutex> lock(diag_mutex_);
+      diag_.rtt_sync_ms = applied_sync_ms;
+    }
+    budget_ = std::make_unique<PunchProbeBudget>(
+        v2_probe_pps_, std::max<uint32_t>(8u, agreed_.burst_packets),
+        v2_probe_packet_budget_, now, /*max_rounds=*/16, kAckReserve);
+    RefreshDiagnosticsStage(fullcone_probe_active_
+                                ? "fullcone-probe"
+                                : (in_linear_phase_ ? "linear" : "probing"));
+    StartFirewallProbeIfEnabled();
+    return;
+  }
+
+  const bool observation_valid =
+      ClassifyPunchMapping(snapshot_, epoch_, now,
+                           local_config_.mapping_sample_max_age_ms) !=
+      PunchMapping::Unknown;
+  if (!observation_valid || now >= remote_snapshot_deadline_) {
+    Stop("ineligible");
+    return;
+  }
+  deadlines_ =
+      MakePunchDeadlines(now, original_deadline_, agreed_.round_duration_ms,
+                         agreed_.ice_finish_reserve_ms);
+  if (!deadlines_.probe) {
+    Stop("timeout");
+    return;
+  }
+  attempt_ = 1;
+  budget_ = std::make_unique<PunchProbeBudget>(
+      agreed_, now, retry_enabled_ && !stable_pair_, kAckReserve);
+  schedule_ = std::make_unique<PunchRoundRobin>(
+      pool_ ? endpoints_.size() : ports_.size(),
+      pool_ ? agreed_.pool_probe_rounds : 1, now);
+  StartFirewallProbeIfEnabled();
+}
+
+void PunchRuntime::Drain() {
+  if (draining_ || stopped_) return;
+  draining_ = true;
+  schedule_.reset();
+}
+
+bool PunchRuntime::StartRetry(int64_t now) {
+  if (!retry_enabled_ || attempt_ != 1) return false;
+  if (original_deadline_ - now < agreed_.ice_finish_reserve_ms + 1000) {
+    return false;
+  }
+  if (!BaseAlive(true)) {
+    Stop("interface-change");
+    return false;
+  }
+  const auto deadlines =
+      MakePunchDeadlines(now, original_deadline_, agreed_.round_duration_ms,
+                         agreed_.ice_finish_reserve_ms);
+  if (!deadlines.probe) return false;
+  if (!pool_) {
+    const auto count =
+        std::min(agreed_.target_port_count, budget_->probe_limit());
+    auto ports = SamplePunchPorts(count, excluded_ports_, SecurePunchRandom);
+    if (ports.size() != count) {
+      return false;
+    }
+    ports_ = std::move(ports);
+    excluded_ports_.insert(ports_.begin(), ports_.end());
+  }
+  if (!budget_->NextAttempt()) return false;
+  ++attempt_;
+  deadlines_ = deadlines;
+  draining_ = false;
+  schedule_ = std::make_unique<PunchRoundRobin>(
+      pool_ ? endpoints_.size() : ports_.size(),
+      pool_ ? agreed_.pool_probe_rounds : 1, now);
+  return true;
+}
+
+void PunchRuntime::TriggerLinearFallback(int64_t now) {
+  in_linear_phase_ = false;
+  prewarm_remaining_ = 0;
+  phase_started_ms_ = now;
+  v2_cursor_ = 0;
+  RefreshDiagnosticsStage("random-fallback");
+  LOG_INFO("ICE punch v2 session={:016x} event=linear-to-random-fallback role={}",
+           log_id_, local_role_);
+  if (local_role_ == "anchor") {
+    auto random_ports = SampleV2AnchorPorts();
+    if (!random_ports.empty()) ports_ = std::move(random_ports);
+    last_port_reroll_ms_ = now;
+  } else if (local_role_ == "pool") {
+    fullcone_probe_active_ = false;
+    v2_pool_target_sockets_ = v2_pool_size_;
+    v2_desired_sockets_ = v2_pool_size_;
+    last_pool_rotate_ms_ = now;
+  } else if (local_role_ == "dual-linear") {
+    local_role_ = "dual-random";
+    v2_desired_sockets_ = v2_target_port_count_;
+    auto random_ports = SampleV2Ports(v2_target_port_count_);
+    if (!random_ports.empty()) ports_ = std::move(random_ports);
+    last_pool_rotate_ms_ = now;
+    last_port_reroll_ms_ = now;
+  }
+}
+
+void PunchRuntime::RotateEphemeralPool(int64_t now) {
+  last_pool_rotate_ms_ = now;
+  if (!pool_) return;
+  size_t closed = 0;
+  for (auto it = endpoints_.begin(); it != endpoints_.end();) {
+    if (it->extra && !it->promoted) {
+      nice_agent_punch_close_endpoint(agent_, stream_, 1, epoch_, it->id);
+      it = endpoints_.erase(it);
+      ++closed;
+    } else {
+      ++it;
+    }
+  }
+  v2_cursor_ = 0;
+  if (closed > 0) {
+    LOG_DEBUG("ICE punch v2 session={:016x} event=rotate-pool closed={} target={}",
+              log_id_, closed, v2_desired_sockets_);
+  }
+}
+
+void PunchRuntime::RerollRandomPorts(int64_t now) {
+  last_port_reroll_ms_ = now;
+  auto random_ports = (local_role_ == "anchor")
+                          ? SampleV2AnchorPorts()
+                          : SampleV2Ports(v2_target_port_count_);
+  if (!random_ports.empty()) {
+    ports_ = std::move(random_ports);
+    v2_cursor_ = 0;
+    LOG_DEBUG("ICE punch v2 session={:016x} event=reroll-ports count={}",
+              log_id_, ports_.size());
+  }
+}
+
+void PunchRuntime::OpenIncrementalV2Sockets(int64_t now) {
+  if (!pool_ || endpoints_.size() >= v2_desired_sockets_) return;
+  constexpr int64_t kBatchBudgetUs = 4000;
+  constexpr uint32_t kBatchLimit = 16;
+  const int64_t started = g_get_monotonic_time();
+  uint32_t opened = 0;
+  while (endpoints_.size() < v2_desired_sockets_ && opened < kBatchLimit) {
+    Endpoint e{};
+    e.extra = true;
+    e.id = nice_agent_punch_open_v1(agent_, stream_, 1, epoch_, &base_, TRUE,
+                                    &e.bound);
+    if (!e.id) break;
+    endpoints_.push_back(e);
+    ++opened;
+    if (g_get_monotonic_time() - started >= kBatchBudgetUs) break;
+  }
+  (void)now;
+}
+
+bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
+  if (!v2_plan_ || promoted_ > 0 || !IsV2Hello(local_hello_) ||
+      !IsV2Hello(remote_hello_))
+    return false;
+  const Json& offer_h = offer_ ? local_hello_ : remote_hello_;
+  const Json& answer_h = offer_ ? remote_hello_ : local_hello_;
+  const auto ranked = RankPunchPairs(ParseHelloCandidateGroups(offer_h),
+                                     ParseHelloCandidateGroups(answer_h), true);
+  if (ranked.size() <= 1) return false;
+
+  for (size_t step = 1; step < ranked.size(); ++step) {
+    const size_t cand_idx = (v2_pair_index_ + step) % ranked.size();
+    const auto next_plan =
+        MakePunchPlanV2(offer_h, answer_h, cand_idx, v2_epoch_index_);
+    if (!next_plan) continue;
+    const auto& p = *next_plan;
+    const auto& local_ep = p[offer_ ? "offer_local" : "answer_local"];
+    const std::string next_local_ip = local_ep["ip"].get<std::string>();
+    const uint16_t next_local_port = local_ep["port"].get<uint16_t>();
+    const NiceAddress saved_base = base_;
+    const std::string saved_foundation = base_foundation_;
+    const guint saved_if = base_interface_;
+    const bool saved_alive = base_interface_alive_;
+
+    base_ = Address(next_local_ip, next_local_port);
+    base_foundation_.clear();
+    for (const auto& s : snapshots_) {
+      if (s.local_ip == next_local_ip && s.local_port == next_local_port) {
+        base_foundation_ = s.foundation;
+        break;
+      }
+    }
+    base_interface_ = QueryBaseInterface();
+    base_interface_alive_ = base_interface_ != 0;
+    if (!BaseAlive(true)) {
+      base_ = saved_base;
+      base_foundation_ = saved_foundation;
+      base_interface_ = saved_if;
+      base_interface_alive_ = saved_alive;
+      continue;
+    }
+
+    // Close all unpromoted endpoints bound to the previous local base.
+    for (auto it = endpoints_.begin(); it != endpoints_.end();) {
+      if (!it->promoted) {
+        nice_agent_punch_close_endpoint(agent_, stream_, 1, epoch_, it->id);
+        it = endpoints_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+
+    for (const auto& s : snapshots_) {
+      if (s.local_ip == next_local_ip && s.local_port == next_local_port) {
+        snapshot_ = s;
+        break;
+      }
+    }
+    v2_pair_index_ = cand_idx;
+    strategy_ = ParsePunchStrategy(p["strategy"].get<std::string>());
+    local_role_ = p[offer_ ? "offer_role" : "answer_role"].get<std::string>();
+    dual_pool_ = p["dual_pool"].get<bool>();
+    allow_new_remote_ = p["allow_new_remote"].get<bool>();
+    pool_ = (local_role_ == "pool" || local_role_ == "dual-linear" ||
+             local_role_ == "dual-random");
+    in_linear_phase_ = false;
+    fullcone_probe_active_ = false;
+
+    const auto& remote_ep = p[offer_ ? "answer_endpoint" : "offer_endpoint"];
+    peer_endpoint_ = Address(remote_ep["ip"].get<std::string>(),
+                             remote_ep["port"].get<uint16_t>());
+    anchor_ = Address(p["anchor_endpoint"]["ip"].get<std::string>(),
+                      p["anchor_endpoint"]["port"].get<uint16_t>());
+    peer_ip_ = Ip(peer_endpoint_);
+    peer_ips_.clear();
+    peer_ips_.push_back(peer_ip_);
+    const uint8_t peer_family = DetectIpFamily(peer_ip_);
+    const char* peer_extra_key =
+        offer_ ? "answer_extra_ips" : "offer_extra_ips";
+    if (p.contains(peer_extra_key) && p[peer_extra_key].is_array()) {
+      for (const auto& item : p[peer_extra_key]) {
+        if (!item.is_string() || peer_ips_.size() >= 8) continue;
+        const auto eip = item.get<std::string>();
+        if (DetectIpFamily(eip) == peer_family &&
+            std::find(peer_ips_.begin(), peer_ips_.end(), eip) ==
+                peer_ips_.end()) {
+          peer_ips_.push_back(eip);
+        }
+      }
+    }
+    std::set<std::string> udp_remote_ips;
+    GSList* remote = nice_agent_get_remote_candidates(agent_, stream_, 1);
+    for (auto* i = remote; i; i = i->next) {
+      const auto* c = static_cast<NiceCandidate*>(i->data);
+      if (c->type == NICE_CANDIDATE_TYPE_RELAYED) continue;
+      const std::string cip = Ip(c->addr);
+      if (c->transport == NICE_CANDIDATE_TRANSPORT_UDP) {
+        udp_remote_ips.insert(cip);
+      }
+      if ((c->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE ||
+           c->type == NICE_CANDIDATE_TYPE_PEER_REFLEXIVE) &&
+          IsPublicAddressForPunch(cip) && DetectIpFamily(cip) == peer_family &&
+          peer_ips_.size() < 8 &&
+          std::find(peer_ips_.begin(), peer_ips_.end(), cip) ==
+              peer_ips_.end()) {
+        peer_ips_.push_back(cip);
+      }
+    }
+    g_slist_free_full(remote,
+                      reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+    if (nice_agent_punch_get_v2_abi() >= 3) {
+      for (const auto& pip : peer_ips_) {
+        if (udp_remote_ips.count(pip) != 0) continue;
+        NiceAddress allow_addr = Address(pip, 0);
+        nice_agent_punch_allow_peer_ip(agent_, stream_, 1, &allow_addr);
+      }
+    }
+
+    ports_.clear();
+    if (local_role_ == "direct") {
+      ports_.push_back(nice_address_get_port(&peer_endpoint_));
+      v2_desired_sockets_ = 1;
+    } else if (local_role_ == "anchor") {
+      v2_desired_sockets_ = 1;
+      ports_ = SampleV2AnchorPorts();
+    } else if (local_role_ == "pool") {
+      v2_pool_target_sockets_ = p["pool_size"].get<uint32_t>();
+      v2_desired_sockets_ = v2_pool_target_sockets_;
+    } else {
+      v2_desired_sockets_ = p["pool_size"].get<uint32_t>();
+      ports_ = SampleV2Ports(p["target_port_count"].get<uint32_t>());
+    }
+
+    if (!pool_) {
+      Endpoint base_ep{};
+      base_ep.extra = false;
+      base_ep.id = nice_agent_punch_open_v1(agent_, stream_, 1, epoch_, &base_,
+                                            FALSE, &base_ep.bound);
+      if (base_ep.id) endpoints_.push_back(base_ep);
+    }
+    v2_cursor_ = 0;
+    last_pool_rotate_ms_ = now;
+    last_port_reroll_ms_ = now;
+    {
+      std::lock_guard<std::mutex> lock(diag_mutex_);
+      diag_.strategy = PunchStrategyName(strategy_);
+      diag_.multi_egress_ip_count = static_cast<uint32_t>(peer_ips_.size());
+    }
+    LOG_INFO(
+        "ICE punch v2 session={:016x} event=pair-rotate pair_idx={}/{} "
+        "strategy={} role={} base={}:{} peer={}:{} peer_ips={}",
+        log_id_, cand_idx, ranked.size(), PunchStrategyName(strategy_),
+        local_role_, next_local_ip, next_local_port, peer_ip_,
+        nice_address_get_port(&peer_endpoint_), peer_ips_.size());
+    return true;
+  }
+  return false;
+}
+
+void PunchRuntime::AdvanceV2Epoch(int64_t now, bool swap_cone_roles) {
+  ++v2_epoch_index_;
+  prewarm_remaining_ = 0;
+  prewarm_total_ = 0;
+  epoch_started_ms_ = now;
+  first_promoted_ms_ = 0;
+  v2_cursor_ = 0;
+  ++v2_dual_round_offset_;
+  if (budget_ && budget_->exhausted()) {
+    budget_->NextAttempt();
+  }
+  {
+    std::lock_guard<std::mutex> lock(diag_mutex_);
+    diag_.epoch = v2_epoch_index_ + 1;
+    diag_.stage = in_linear_phase_ ? "linear" : "probing";
+  }
+  LOG_DEBUG("ICE punch v2 session={:016x} event=epoch-advance epoch={} role={}",
+            log_id_, v2_epoch_index_ + 1, local_role_);
+
+  // Multi-NIC deterministic pair rotation: if the host has multiple candidate
+  // NIC pairs (e.g., VPN overlay + physical Ethernet/Wi-Fi), cycle through them
+  // across epochs instead of getting stuck on a dead or restricted interface.
+  if (RotateV2CandidatePair(now)) {
+    return;
+  }
+
+  // Refresh linear prediction cursor on epoch advance if hook is available.
+  if (in_linear_phase_ && refresh_base_port_hook_ &&
+      (local_role_ == "anchor" || local_role_ == "dual-linear")) {
+    if (const auto fresh = refresh_base_port_hook_(); fresh && *fresh) {
+      const size_t target_cnt =
+          (local_role_ == "dual-linear") ? v2_desired_sockets_
+                                         : v2_linear_port_count_;
+      auto refreshed_ports = GenerateLinearPredictedPorts(
+          *fresh, peer_port_step_, peer_port_jitter_, target_cnt,
+          known_remote_ports_);
+      if (!refreshed_ports.empty()) {
+        ports_ = std::move(refreshed_ports);
+      }
+    }
+  }
+
+  if (swap_cone_roles && strategy_ == PunchStrategy::ConeCone &&
+      v2_swap_epochs_ > 0 && (v2_epoch_index_ % v2_swap_epochs_) == 0) {
+    // Complementary Cone<->Cone role swap every `v2_swap_epochs_` epochs (default 100s).
+    const bool becoming_pool = (local_role_ == "anchor");
+    for (auto it = endpoints_.begin(); it != endpoints_.end();) {
+      if (!it->promoted) {
+        nice_agent_punch_close_endpoint(agent_, stream_, 1, epoch_, it->id);
+        it = endpoints_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    local_role_ = becoming_pool ? "pool" : "anchor";
+    pool_ = becoming_pool;
+    if (becoming_pool) {
+      v2_desired_sockets_ = v2_pool_size_;
+      ports_.clear();
+      last_pool_rotate_ms_ = now;
+    } else {
+      v2_desired_sockets_ = 1;
+      Endpoint base_ep{};
+      base_ep.extra = false;
+      base_ep.id = nice_agent_punch_open_v1(agent_, stream_, 1, epoch_, &base_,
+                                            FALSE, &base_ep.bound);
+      if (base_ep.id) endpoints_.push_back(base_ep);
+      RerollRandomPorts(now);
+    }
+    LOG_INFO("ICE punch v2 session={:016x} event=cone-role-swap new_role={}",
+             log_id_, local_role_);
+  }
+}
+
+void PunchRuntime::Stop(const std::string& reason, bool notify,
+                        bool prune_checks, bool invoke_stopped_cb) {
+  if (stopped_) return;
+  stopped_ = true;
+  if (firewall_probe_) {
+    firewall_probe_->Cancel();
+  }
+  const bool fw_blocked =
+      (reason == "firewall") ||
+      firewall_blocked_atomic_.load(std::memory_order_acquire);
+  {
+    std::lock_guard<std::mutex> lock(diag_mutex_);
+    if (started_at_ms_ > 0) {
+      const int64_t now = g_get_monotonic_time() / 1000;
+      if (now >= started_at_ms_) {
+        diag_.elapsed_ms = static_cast<uint32_t>(
+            std::min<int64_t>(UINT32_MAX, now - started_at_ms_));
+      }
+    }
+    diag_.firewall_blocked = fw_blocked;
+    diag_.rewrite_replies_sent = rewrite_replies_sent_;
+    diag_.low_ttl_prewarm_packets = low_ttl_prewarm_packets_;
+    if (reason == "direct_selected") {
+      diag_.stage = "direct";
+    } else if (fw_blocked) {
+      diag_.stage = "firewall-blocked";
+    } else {
+      diag_.stage = reason;
+    }
+  }
+  if (negotiation_) negotiation_->Stop(reason, notify);
+  std::string local_nat, remote_nat, local_filter, remote_filter, strat;
+  uint32_t elapsed_ms = 0;
+  {
+    std::lock_guard<std::mutex> lock(diag_mutex_);
+    local_nat = diag_.local_nat_type.empty() ? "unknown" : diag_.local_nat_type;
+    remote_nat = diag_.remote_nat_type.empty() ? "unknown" : diag_.remote_nat_type;
+    local_filter =
+        diag_.local_nat_filter.empty() ? "unknown" : diag_.local_nat_filter;
+    remote_filter =
+        diag_.remote_nat_filter.empty() ? "unknown" : diag_.remote_nat_filter;
+    strat = diag_.strategy.empty() ? "none" : diag_.strategy;
+    elapsed_ms = diag_.elapsed_ms;
+  }
+  LOG_INFO(
+      "ICE punch session={:016x} event=stop reason={} v2={} strategy={} "
+      "local_nat={}/{} remote_nat={}/{} pair_idx={} peer_ips={} dyn_ips={} "
+      "attempt={} epoch={} elapsed_ms={} sockets={} probes_tx={} probes_rx={} "
+      "acks_tx={} acks_matched={} promoted={} rewrite_replies={} fw_blocked={}",
+      log_id_, reason, v2_plan_, strat, local_nat, local_filter, remote_nat,
+      remote_filter, v2_pair_index_, peer_ips_.size(), dynamic_peer_ips_learned_,
+      attempt_, v2_epoch_index_ + 1, elapsed_ms, endpoints_.size(), probes_tx_,
+      probes_rx_, acks_tx_, acks_matched_, promoted_, rewrite_replies_sent_,
+      fw_blocked);
+  nice_agent_punch_stop(agent_, stream_, 1, epoch_, prune_checks);
+  if (lease_) lease_->Reset();
+  acks_.clear();
+  ack_cache_.clear();
+  outstanding_.clear();
+  schedule_.reset();
+  keys_.Clear();
+  if (invoke_stopped_cb && on_stopped_) {
+    auto cb = std::move(on_stopped_);
+    cb(reason);
+  }
+}
+
+bool PunchRuntime::DirectSelected() {
+  NiceCandidate *local = nullptr, *remote = nullptr;
+  if (!nice_agent_get_selected_pair(agent_, stream_, 1, &local, &remote) ||
+      !local || !remote || local->type == NICE_CANDIDATE_TYPE_RELAYED ||
+      remote->type == NICE_CANDIDATE_TYPE_RELAYED)
+    return false;
+  Stop("direct_selected", false);
+  return true;
+}
+
+bool PunchRuntime::Tick(int64_t now) {
+  if (stopped_) return false;
+  if (firewall_blocked_atomic_.load(std::memory_order_acquire)) {
+    Stop("firewall", /*notify=*/true, /*prune_checks=*/true);
+    return false;
+  }
+  if (DirectSelected()) return false;
+  if (now >= original_deadline_) {
+    Stop("timeout", /*notify=*/false, /*prune_checks=*/false);
+    return false;
+  }
+  if (!base_interface_ || !BaseAlive()) {
+    // Before v2 Prepare finishes, base_ might be switched; only fail if already prepared or v1.
+    if (!v2_enabled_ || v2_plan_ || !endpoints_.empty()) {
+      Stop("interface-change");
+      return false;
+    }
+  }
+  negotiation_->Tick(now);
+  if (stopped_) return false;
+  if (!budget_) return true;
+
+  if (v2_plan_) {
+    if (now >= deadlines_.finish) {
+      Stop("round-complete", /*notify=*/false, /*prune_checks=*/false);
+      return false;
+    }
+    if (!draining_ && now >= deadlines_.probe) {
+      Drain();
+    }
+    if (!draining_) {
+      // 0. FullCone single-packet short-circuit window management:
+      // If promoted during the 350-400ms window, skip spinning up the full socket pool.
+      // Otherwise expand into the full ephemeral pool once the window elapses.
+      if (fullcone_probe_active_) {
+        if (promoted_ > 0) {
+          fullcone_probe_active_ = false;
+          std::lock_guard<std::mutex> lock(diag_mutex_);
+          diag_.fullcone_short_circuit_used = true;
+        } else if (now >= probe_start_at_ms_ + fullcone_probe_window_ms_) {
+          fullcone_probe_active_ = false;
+          v2_desired_sockets_ = v2_pool_target_sockets_;
+          last_pool_rotate_ms_ = now;
+          phase_started_ms_ = now;
+          RefreshDiagnosticsStage(in_linear_phase_ ? "linear" : "probing");
+          LOG_DEBUG(
+              "ICE punch v2 session={:016x} event=fullcone-short-circuit-miss "
+              "expanding_pool={}",
+              log_id_, v2_desired_sockets_);
+        }
+      }
+      // 1. 5s automatic Linear -> Random fallback
+      if (in_linear_phase_ && !fullcone_probe_active_ && promoted_ == 0 &&
+          now >= phase_started_ms_ + v2_linear_fallback_ms_) {
+        TriggerLinearFallback(now);
+      }
+      // 2. Maybe restart punch if promoted socket failed to become writable P2P in time
+      if (promoted_ > 0 && first_promoted_ms_ > 0 &&
+          now >= first_promoted_ms_ + v2_verify_timeout_ms_) {
+        LOG_INFO(
+            "ICE punch v2 session={:016x} event=verify-timeout-restart "
+            "promoted={} verify_ms={}",
+            log_id_, promoted_, v2_verify_timeout_ms_);
+        for (auto& ep : endpoints_) ep.promoted = false;
+        promoted_ = 0;
+        AdvanceV2Epoch(now, /*swap_cone_roles=*/true);
+        if (pool_) RotateEphemeralPool(now);
+        if (!ports_.empty() && local_role_ != "direct") RerollRandomPorts(now);
+      }
+      // 3. Periodic 6s ephemeral socket pool rotation (birthday collision engine)
+      if (pool_ && !fullcone_probe_active_ && !in_linear_phase_ &&
+          promoted_ == 0 && now >= last_pool_rotate_ms_ + v2_pool_rotate_ms_) {
+        RotateEphemeralPool(now);
+      }
+      // 4. Incremental non-blocking socket allocation for pool/rotation
+      OpenIncrementalV2Sockets(now);
+      // 5. Periodic 60s random target port re-roll
+      if (!in_linear_phase_ &&
+          (local_role_ == "anchor" || local_role_ == "dual-random") &&
+          now >= last_port_reroll_ms_ + v2_port_reroll_ms_) {
+        RerollRandomPorts(now);
+      }
+      // 6. 20s epoch rotation (including Cone<->Cone 5-epoch role swap)
+      if (now >= epoch_started_ms_ + v2_epoch_ms_) {
+        AdvanceV2Epoch(now, /*swap_cone_roles=*/true);
+      }
+      if (budget_->exhausted()) {
+        budget_->NextAttempt();
+      }
+    }
+
+    const uint32_t max_burst = std::max<uint32_t>(8u, agreed_.burst_packets);
+    const size_t ip_count = std::max<size_t>(1u, peer_ips_.size());
+    const auto peer_ip_at = [&](size_t idx) -> const std::string& {
+      return peer_ips_.empty() ? peer_ip_ : peer_ips_[idx % peer_ips_.size()];
+    };
+    for (uint32_t i = 0; i < max_burst; ++i) {
+      if (!acks_.empty()) {
+        auto& ack = acks_.front();
+        if (!Emit(ack.handle, ack.to, ack.bytes, now, true)) break;
+        if (allow_new_remote_ || pool_) PromotePeer(ack.handle, ack.to);
+        acks_.pop_front();
+        continue;
+      }
+      if (draining_ || now < probe_start_at_ms_ || endpoints_.empty()) break;
+
+      if (prewarm_remaining_ > 0 && now >= prewarm_deadline_ms_) {
+        prewarm_remaining_ = 0;
+        v2_cursor_ = 0;
+        v2_dual_round_offset_ = 0;
+      }
+      const bool in_prewarm =
+          prewarm_remaining_ > 0 && now < prewarm_deadline_ms_;
+
+      Endpoint* chosen_ep = nullptr;
+      NiceAddress to{};
+      if (local_role_ == "direct") {
+        const int64_t interval = std::max<int64_t>(
+            40, kDirectProbeIntervalMs / static_cast<int64_t>(ip_count));
+        if (last_direct_probe_ms_ > 0 && now - last_direct_probe_ms_ < interval)
+          break;
+        chosen_ep = &endpoints_[0];
+        to = Address(peer_ip_at(v2_cursor_),
+                     nice_address_get_port(&peer_endpoint_));
+        ++v2_cursor_;
+        last_direct_probe_ms_ = now;
+      } else if (local_role_ == "anchor") {
+        if (ports_.empty()) break;
+        chosen_ep = &endpoints_[0];
+        const size_t total = ports_.size() * ip_count;
+        const size_t slot = v2_cursor_ % total;
+        // Interleave across all known peer egress IPs so multi-egress
+        // enterprise NATs receive pinholes concurrently from packet 0.
+        const size_t ip_idx = slot % ip_count;
+        const size_t port_idx = (slot / ip_count) % ports_.size();
+        to = Address(peer_ip_at(ip_idx), ports_[port_idx]);
+        ++v2_cursor_;
+      } else if (local_role_ == "pool") {
+        if (fullcone_probe_active_) {
+          const int64_t interval = std::max<int64_t>(
+              30, 70 / static_cast<int64_t>(ip_count));
+          if (last_fullcone_probe_ms_ > 0 &&
+              now - last_fullcone_probe_ms_ < interval)
+            break;
+          chosen_ep = &endpoints_[0];
+          to = Address(peer_ip_at(v2_cursor_), nice_address_get_port(&anchor_));
+          ++v2_cursor_;
+          last_fullcone_probe_ms_ = now;
+        } else {
+          const size_t ep_idx = v2_cursor_ % endpoints_.size();
+          const size_t ip_idx = (v2_cursor_ / endpoints_.size()) % ip_count;
+          chosen_ep = &endpoints_[ep_idx];
+          to = Address(peer_ip_at(ip_idx), nice_address_get_port(&anchor_));
+          ++v2_cursor_;
+        }
+      } else {
+        // dual-linear or dual-random: pair each socket with a target port and
+        // cycle across all peer multi-egress public IPs.
+        if (ports_.empty()) break;
+        const size_t active_ports =
+            (local_role_ == "dual-random" && v2_pba_core_ports_ > 0 &&
+             v2_pba_core_ports_ < ports_.size() &&
+             now < epoch_started_ms_ + 10000)
+                ? v2_pba_core_ports_
+                : ports_.size();
+        const size_t ep_idx = v2_cursor_ % endpoints_.size();
+        const size_t ip_idx = (v2_cursor_ / endpoints_.size()) % ip_count;
+        const size_t port_idx =
+            (ep_idx + v2_dual_round_offset_) % active_ports;
+        chosen_ep = &endpoints_[ep_idx];
+        to = Address(peer_ip_at(ip_idx), ports_[port_idx]);
+        ++v2_cursor_;
+        if (v2_cursor_ % (endpoints_.size() * ip_count) == 0)
+          ++v2_dual_round_offset_;
+      }
+
+      if (!chosen_ep || chosen_ep->promoted) continue;
+      Probe probe;
+      probe.socket = chosen_ep->id;
+      if (RAND_bytes(probe.nonce.data(), static_cast<int>(probe.nonce.size())) !=
+              1 ||
+          !sequence_) {
+        Stop("resources");
+        break;
+      }
+      auto bytes = Encode(
+          {Kind::Probe, generation_, round_, sequence_, ProbePayload(probe)},
+          offer_ ? keys_.offer_probe : keys_.answer_probe);
+      int send_ttl = 0;
+      if (in_prewarm) {
+        const size_t sent_so_far = (prewarm_total_ >= prewarm_remaining_)
+                                       ? (prewarm_total_ - prewarm_remaining_)
+                                       : 0;
+        static constexpr int kNormalStep[4] = {0, 0, 1, 2};
+        static constexpr int kDoubleNatStep[4] = {0, 1, 2, 3};
+        const size_t tier = std::min<size_t>(
+            3, (prewarm_total_ > 0) ? (sent_so_far * 4 / prewarm_total_) : 0);
+        if (detected_nat_hops_ > 0) {
+          // Calibrated by ICMP Time-Exceeded NAT depth probe: start at
+          // (nat_hops + 1) so packets reliably traverse all local NAT layers
+          // and expire immediately on the first WAN hop.
+          const int calibrated_base =
+              std::clamp<int>(static_cast<int>(detected_nat_hops_) + 1, 2, 10);
+          send_ttl = std::min<int>(16, calibrated_base + kDoubleNatStep[tier]);
+        } else {
+          const int base_ttl = std::max<int>(
+              1, static_cast<int>(local_config_.low_ttl_hops) +
+                     (double_nat_detected_ ? 1 : 0));
+          send_ttl = std::min<int>(
+              16, base_ttl + (double_nat_detected_ ? kDoubleNatStep[tier]
+                                                   : kNormalStep[tier]));
+        }
+      }
+      if (!EmitWithTtl(chosen_ep->id, to, bytes, now, false, send_ttl)) break;
+      ++sequence_;
+      if (in_prewarm) {
+        if (--prewarm_remaining_ == 0) {
+          v2_cursor_ = 0;
+          v2_dual_round_offset_ = 0;
+        }
+      }
+      if (outstanding_.size() > 8192) outstanding_.clear();
+      outstanding_.emplace(Nonce(probe), Outstanding{chosen_ep->id, to});
+    }
+    return !stopped_;
+  }
+
+  // Legacy v1 path preserved verbatim for backward compatibility.
+  if (now >= deadlines_.finish) {
+    if (stable_pair_ || !StartRetry(now)) {
+      Stop("round-complete", /*notify=*/false, /*prune_checks=*/false);
+      return false;
+    }
+  }
+  if (!draining_ &&
+      (now >= deadlines_.probe || budget_->exhausted() || schedule_->done())) {
+    Drain();
+  }
+  for (uint32_t i = 0; i < agreed_.burst_packets; ++i) {
+    if (!acks_.empty()) {
+      auto& ack = acks_.front();
+      if (!Emit(ack.handle, ack.to, ack.bytes, now, true)) break;
+      if (pool_) Promote(ack.handle);
+      acks_.pop_front();
+      continue;
+    }
+    if (draining_) break;
+    const auto next = schedule_->Peek(now);
+    if (!next) break;
+    auto& endpoint = endpoints_[pool_ ? *next : 0];
+    if (endpoint.promoted) {
+      schedule_->Commit(now);
+      continue;
+    }
+    auto to = pool_ ? anchor_ : Address(peer_ip_, ports_[*next]);
+    Probe probe;
+    probe.socket = endpoint.id;
+    if (RAND_bytes(probe.nonce.data(), static_cast<int>(probe.nonce.size())) !=
+            1 ||
+        !sequence_) {
+      Stop("resources");
+      break;
+    }
+    auto bytes = Encode(
+        {Kind::Probe, generation_, round_, sequence_, ProbePayload(probe)},
+        offer_ ? keys_.offer_probe : keys_.answer_probe);
+    if (!Emit(endpoint.id, to, bytes, now, false)) break;
+    ++sequence_;
+    outstanding_.emplace(Nonce(probe), Outstanding{endpoint.id, to});
+    schedule_->Commit(now);
+  }
+  return !stopped_;
+}
+
+bool PunchRuntime::SupportsLowTtl() const {
+#if defined(NICE_PUNCH_V2_ABI) && NICE_PUNCH_V2_ABI >= 5
+  return nice_agent_punch_get_v2_abi() >= 5;
+#else
+  return false;
+#endif
+}
+
+std::vector<uint16_t> PunchRuntime::SampleV2Ports(size_t count) {
+  PortAllocationBand band = PortAllocationBand::Unknown;
+  auto sampled = SamplePunchPortsStratified(count, peer_observed_ports_,
+                                            known_remote_ports_,
+                                            SecurePunchRandom, &band);
+  if (band != PortAllocationBand::Unknown) {
+    std::lock_guard<std::mutex> lock(diag_mutex_);
+    diag_.port_band_hint = PortAllocationBandName(band);
+  }
+  return sampled;
+}
+
+std::vector<uint16_t> PunchRuntime::SampleV2AnchorPorts() {
+  std::vector<uint16_t> base_ports;
+  const uint16_t peer_base = nice_address_get_port(&peer_endpoint_);
+  if (peer_base >= 1024) base_ports.push_back(peer_base);
+  for (uint16_t kp : known_remote_ports_) {
+    if (kp >= 1024) base_ports.push_back(kp);
+  }
+  for (uint16_t op : peer_observed_ports_) {
+    if (op >= 1024) base_ports.push_back(op);
+  }
+  auto out = BuildGoldenNeighborhoodPorts(base_ports, known_remote_ports_, 80);
+  // Always probe peer's advertised base port first (1 packet, ~5ms): gives
+  // instant sub-second P2P when a single-STUN or 0-STUN port-preserving NAT
+  // conservatively fell back to RandomSymmetric, with zero cost to true
+  // symmetric NATs.
+  if (peer_base >= 1024 &&
+      std::find(out.begin(), out.end(), peer_base) == out.end()) {
+    out.insert(out.begin(), peer_base);
+  }
+
+  // Conntrack-safe & rotation-aligned multi-IP sweep budget: keep total
+  // (peer_ip x port) pairs per sweep <= 750 when probing multiple egress IPs so
+  // one full sweep finishes within <= 3.75s (< 10s pool rotation) without
+  // overflowing 512-entry home-router/CGNAT conntrack tables.
+  const size_t ip_cnt = std::max<size_t>(1u, peer_ips_.size());
+  const size_t per_ip_budget =
+      (ip_cnt > 1)
+          ? std::max<size_t>(120u,
+                             std::min<size_t>(v2_target_port_count_,
+                                              750u / ip_cnt))
+          : static_cast<size_t>(v2_target_port_count_);
+  const size_t random_need =
+      (per_ip_budget > out.size()) ? (per_ip_budget - out.size()) : 64u;
+
+  std::set<uint16_t> exclude = known_remote_ports_;
+  exclude.insert(out.begin(), out.end());
+  PortAllocationBand band = PortAllocationBand::Unknown;
+  auto random_tail = SamplePunchPortsStratified(
+      random_need, peer_observed_ports_, exclude, SecurePunchRandom, &band);
+  if (band != PortAllocationBand::Unknown) {
+    std::lock_guard<std::mutex> lock(diag_mutex_);
+    diag_.port_band_hint = PortAllocationBandName(band);
+  }
+  out.insert(out.end(), random_tail.begin(), random_tail.end());
+  return out;
+}
+
+bool PunchRuntime::Emit(uint64_t handle, const NiceAddress& to,
+                        const Bytes& bytes, int64_t now, bool ack) {
+  return EmitWithTtl(handle, to, bytes, now, ack, 0);
+}
+
+bool PunchRuntime::EmitWithTtl(uint64_t handle, const NiceAddress& to,
+                               const Bytes& bytes, int64_t now, bool ack,
+                               int ttl) {
+  if (stopped_ || !lease_ || !lease_->id() || !budget_ || bytes.empty() ||
+      now >= deadlines_.finish ||
+      (!ack && (draining_ || now >= deadlines_.probe)))
+    return false;
+  if (!budget_->Ready(now, ack)) return false;
+  if (!PunchProcessBudget::Shared().Take(lease_->id(), ack, now)) return false;
+  if (!budget_->Take(now, ack)) return false;
+  int sent = -1;
+  bool used_low_ttl = false;
+#if defined(NICE_PUNCH_V2_ABI) && NICE_PUNCH_V2_ABI >= 5
+  if (ttl > 0 && nice_agent_punch_get_v2_abi() >= 5) {
+    used_low_ttl = true;
+    sent = nice_agent_punch_send_ttl(agent_, stream_, 1, epoch_, handle, &to,
+                                     bytes.data(), bytes.size(),
+                                     static_cast<gint>(ttl));
+  } else {
+    sent = nice_agent_punch_send(agent_, stream_, 1, epoch_, handle, &to,
+                                 bytes.data(), bytes.size());
+  }
+#else
+  (void)ttl;
+  sent = nice_agent_punch_send(agent_, stream_, 1, epoch_, handle, &to,
+                               bytes.data(), bytes.size());
+#endif
+  if (sent != static_cast<int>(bytes.size())) {
+    ++send_errors_;
+  } else if (ack) {
+    ++acks_tx_;
+  } else {
+    ++probes_tx_;
+    if (used_low_ttl) {
+      ++low_ttl_prewarm_packets_;
+      std::lock_guard<std::mutex> lock(diag_mutex_);
+      diag_.low_ttl_prewarm_packets = low_ttl_prewarm_packets_;
+    }
+  }
+  return true;
+}
+
+bool PunchRuntime::Promote(uint64_t id) {
+  return PromotePeer(id, anchor_);
+}
+
+bool PunchRuntime::PromotePeer(uint64_t id, const NiceAddress& remote) {
+  if (stopped_) return false;
+  if (!v2_plan_ && !pool_) return false;
+  const uint32_t limit =
+      v2_plan_ ? v2_promoted_limit_ : agreed_.promoted_endpoint_limit;
+  auto it = std::find_if(endpoints_.begin(), endpoints_.end(),
+                         [&](const Endpoint& e) { return e.id == id; });
+  if (it == endpoints_.end() || promoted_ >= limit) return false;
+  if (it->promoted && !allow_new_remote_) return false;
+
+  const gboolean ok =
+      v2_plan_
+          ? nice_agent_punch_promote_peer(agent_, stream_, 1, epoch_, id,
+                                          &remote,
+                                          allow_new_remote_ ? TRUE : FALSE)
+          : nice_agent_punch_promote(agent_, stream_, 1, epoch_, id, &remote);
+  if (!ok) {
+    if (++promotion_failures_ == 1)
+      LOG_DEBUG(
+          "ICE punch session={:016x} event=promotion-failed local_port={} "
+          "remote={}:{}",
+          log_id_, nice_address_get_port(&it->bound), Ip(remote),
+          nice_address_get_port(&remote));
+    return false;
+  }
+  it->promoted = true;
+  ++promoted_;
+  if (!first_promoted_ms_) first_promoted_ms_ = g_get_monotonic_time() / 1000;
+  RefreshDiagnosticsStage("promoted");
+  LOG_INFO(
+      "ICE punch session={:016x} event=promoted local_port={} remote={}:{} "
+      "v2={}",
+      log_id_, nice_address_get_port(&it->bound), Ip(remote),
+      nice_address_get_port(&remote), v2_plan_);
+  return true;
+}
+
+void PunchRuntime::Control(const uint8_t* data, size_t size, int64_t now) {
+  if (stopped_) return;
+  ++control_rx_;
+  negotiation_->Receive(data, size, now);
+}
+
+void PunchRuntime::Direct(uint64_t epoch, uint64_t handle,
+                          const NiceCandidate* packet, const uint8_t* bytes,
+                          size_t size, int64_t now) {
+  if (stopped_ || !budget_ || now >= deadlines_.finish || epoch != epoch_ ||
+      !packet)
+    return;
+  ++direct_rx_;
+  auto it = std::find_if(endpoints_.begin(), endpoints_.end(),
+                         [&](const Endpoint& e) { return e.id == handle; });
+  if (it == endpoints_.end() ||
+      !nice_address_equal(&it->bound, &packet->base_addr))
+    return;
+  if (nice_address_ip_version(&it->bound) !=
+      nice_address_ip_version(&packet->addr))
+    return;
+  const std::string src_ip = Ip(packet->addr);
+  const bool ip_allowed =
+      peer_ips_.empty()
+          ? (src_ip == peer_ip_)
+          : (std::find(peer_ips_.begin(), peer_ips_.end(), src_ip) !=
+             peer_ips_.end());
+  if (!v2_plan_) {
+    if (!ip_allowed) return;
+    if (!allow_new_remote_ && pool_ &&
+        !nice_address_equal(&packet->addr, &anchor_))
+      return;
+  }
+  // Cryptographic-first authentication for v2: validate the session-derived
+  // AEAD/MAC BEFORE rejecting an unseen enterprise NAT egress IP.
+  auto p = Decode(bytes, size, offer_ ? keys_.answer_probe : keys_.offer_probe,
+                  Domain::Probe, generation_);
+  if (!p || p->round != round_) {
+    return;
+  }
+  const auto replay =
+      probe_replay_.Accept(p->sequence, Bytes(bytes, bytes + size));
+  if (replay == ReplayWindow::Result::TooOld ||
+      replay == ReplayWindow::Result::Conflict)
+    return;
+  if (v2_plan_ && !ip_allowed) {
+    if (!allow_new_remote_ || peer_ips_.size() >= 16) return;
+    const bool ip_eligible =
+        IsPublicAddressForPunch(src_ip) || !IsPublicAddressForPunch(peer_ip_);
+    if (!ip_eligible) return;
+    if (nice_agent_punch_get_v2_abi() >= 3) {
+      NiceAddress allow_addr = Address(src_ip, 0);
+      // libnice rejects TURN server and relayed candidate IPs here.
+      if (!nice_agent_punch_allow_peer_ip(agent_, stream_, 1, &allow_addr)) {
+        return;
+      }
+    }
+    peer_ips_.push_back(src_ip);
+    ++dynamic_peer_ips_learned_;
+    {
+      std::lock_guard<std::mutex> lock(diag_mutex_);
+      diag_.multi_egress_ip_count = static_cast<uint32_t>(peer_ips_.size());
+    }
+    LOG_INFO(
+        "ICE punch v2 session={:016x} event=dynamic-peer-ip-learned ip={} "
+        "total_ips={}",
+        log_id_, src_ip, peer_ips_.size());
+  }
+  if (!allow_new_remote_ && pool_ &&
+      !nice_address_equal(&packet->addr, &anchor_))
+    return;
+  if (p->kind == Kind::ObservedAddr) {
+    const auto obs = ParseObservedAddr(p->payload);
+    if (!obs) return;
+    ++inband_addr_echo_rx_;
+    const std::string ep_str = obs->ip + ":" + std::to_string(obs->port);
+    {
+      std::lock_guard<std::mutex> lock(diag_mutex_);
+      diag_.inband_addr_echo_rx = inband_addr_echo_rx_;
+      diag_.inband_observed_endpoint = ep_str;
+    }
+    LOG_INFO(
+        "ICE punch v2 session={:016x} event=inband-observed-addr socket={} "
+        "public={} via={}:{}",
+        log_id_, obs->socket, ep_str, src_ip,
+        nice_address_get_port(&packet->addr));
+    if (on_inband_observed_addr_) {
+      on_inband_observed_addr_(obs->socket, obs->ip, obs->port);
+    }
+    if (allow_new_remote_) {
+      PromotePeer(handle, packet->addr);
+    }
+    return;
+  }
+  const auto probe_opt = ParseProbe(p->payload);
+  if (!probe_opt) return;
+  const auto& probe = *probe_opt;
+  if (p->kind == Kind::Ack) {
+    auto found = outstanding_.find(Nonce(probe));
+    if (found != outstanding_.end()) {
+      if (found->second.handle != handle || probe.socket != handle ||
+          !nice_address_equal(&found->second.destination, &packet->addr))
+        return;
+      outstanding_.erase(found);
+      ++acks_matched_;
+      PromotePeer(handle, packet->addr);
+      return;
+    }
+    if (v2_plan_) {
+      if (const auto obs = ParseObservedAddrAck(p->payload)) {
+        ++inband_addr_echo_rx_;
+        const std::string ep_str = obs->ip + ":" + std::to_string(obs->port);
+        {
+          std::lock_guard<std::mutex> lock(diag_mutex_);
+          diag_.inband_addr_echo_rx = inband_addr_echo_rx_;
+          diag_.inband_observed_endpoint = ep_str;
+        }
+        LOG_INFO(
+            "ICE punch v2 session={:016x} event=inband-observed-addr "
+            "socket={} public={} via={}:{}",
+            log_id_, obs->socket, ep_str, src_ip,
+            nice_address_get_port(&packet->addr));
+        if (on_inband_observed_addr_) {
+          on_inband_observed_addr_(obs->socket, obs->ip, obs->port);
+        }
+        if (allow_new_remote_ || pool_) {
+          PromotePeer(handle, packet->addr);
+        }
+      }
+    }
+    return;
+  } else {
+    if (++probes_rx_ == 1)
+      LOG_INFO(
+          "ICE punch session={:016x} event=first-valid-probe local_port={} "
+          "peer={}:{}",
+          log_id_, nice_address_get_port(&it->bound), Ip(packet->addr),
+          nice_address_get_port(&packet->addr));
+    if (allow_new_remote_) {
+      PromotePeer(handle, packet->addr);
+    }
+    if (acks_.size() >= 24 || !sequence_) return;
+    const auto cached = ack_cache_.find(p->sequence);
+    if (cached != ack_cache_.end()) {
+      acks_.push_back(cached->second);
+      return;
+    }
+    auto ack = Encode({Kind::Ack, generation_, round_, sequence_++, p->payload},
+                      offer_ ? keys_.offer_probe : keys_.answer_probe);
+    Ack response{handle, packet->addr, std::move(ack)};
+    if (ack_cache_.size() == 256) ack_cache_.erase(ack_cache_.begin());
+    ack_cache_.emplace(p->sequence, response);
+    acks_.push_back(response);
+
+    // DPI-resistant in-band observed-address echo:
+    // Carried inside an independent optional 80-byte Kind::Ack packet with an
+    // OBS4 tagged 20-byte payload so it traverses libnice's strict probe_shape
+    // filter without ABI changes while older peers silently ignore it.
+    if (v2_plan_ && acks_.size() < 24 && sequence_ != 0 &&
+        echoed_observed_endpoints_.size() < 16) {
+      const uint16_t src_port = nice_address_get_port(&packet->addr);
+      const std::string obs_key = src_ip + ":" + std::to_string(src_port);
+      if (src_port != 0 && echoed_observed_endpoints_.insert(obs_key).second) {
+        const auto obs_payload =
+            ObservedAddrAckPayload(ObservedAddr{probe.socket, src_ip, src_port});
+        if (!obs_payload.empty()) {
+          auto obs_bytes =
+              Encode({Kind::Ack, generation_, round_, sequence_++, obs_payload},
+                     offer_ ? keys_.offer_probe : keys_.answer_probe);
+          if (!obs_bytes.empty()) {
+            acks_.push_back(Ack{handle, packet->addr, std::move(obs_bytes)});
+          }
+        }
+      }
+    }
+
+    // Gap 5b (Rewritten source-port immediate targeted reply burst):
+    // When peer's NAT rewrote its source port (or used an alternate CGNAT egress
+    // IP), immediately queue a targeted burst back to the observed address so
+    // the peer's port-restricted NAT opens symmetrically without waiting for
+    // the regular scan cycle.
+    if (v2_plan_ && !nice_address_equal(&packet->addr, &peer_endpoint_) &&
+        acks_.size() + 2 <= 24 && sequence_ + 1 != 0) {
+      ++rewrite_replies_sent_;
+      // Redundant ACK to guard against first-packet drop.
+      acks_.push_back(response);
+      // Fresh targeted Probe directly back to the rewritten source endpoint.
+      Probe reply_probe;
+      reply_probe.socket = handle;
+      if (RAND_bytes(reply_probe.nonce.data(),
+                     static_cast<int>(reply_probe.nonce.size())) == 1) {
+        auto reply_bytes =
+            Encode({Kind::Probe, generation_, round_, sequence_++,
+                    ProbePayload(reply_probe)},
+                   offer_ ? keys_.offer_probe : keys_.answer_probe);
+        if (outstanding_.size() > 4096) outstanding_.clear();
+        outstanding_.emplace(Nonce(reply_probe),
+                             Outstanding{handle, packet->addr});
+        acks_.push_back(Ack{handle, packet->addr, std::move(reply_bytes)});
+      }
+      std::lock_guard<std::mutex> lock(diag_mutex_);
+      diag_.rewrite_replies_sent = rewrite_replies_sent_;
+    }
+  }
+}
+}  // namespace minirtc

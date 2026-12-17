@@ -484,6 +484,23 @@ inline int ApplyStreamWindowStrings(
       Text(localization::transport_encryption_enabled[language]));
   strings.set_stats_encryption_disabled(
       Text(localization::transport_encryption_disabled[language]));
+  const bool zh_hans = language == 0;
+  const bool zh_hant = language == 3;
+  const auto pick_label = [zh_hans, zh_hant](const char* hans,
+                                             const char* hant,
+                                             const char* en) {
+    return Text(zh_hans ? hans : zh_hant ? hant : en);
+  };
+  strings.set_stats_nat(Text("NAT"));
+  strings.set_stats_punch(pick_label("打洞", "打洞", "Punch"));
+  strings.set_stats_port_mapping_label(pick_label("端口映射", "埠映射", "Port map"));
+  strings.set_stats_degrade(pick_label("降级", "降級", "Degrade"));
+  strings.set_stats_firewall_blocked(
+      pick_label("防火墙熔断", "防火牆熔斷", "Firewall blocked"));
+  strings.set_stats_route_auto(Text(localization::Literal("自动", language)));
+  strings.set_stats_route_relay_udp(pick_label("UDP中继", "UDP中繼", "UDP Relay"));
+  strings.set_stats_route_relay_tcp(pick_label("TCP中继", "TCP中繼", "TCP Relay"));
+  strings.set_stats_route_repunch(pick_label("重打洞", "重打洞", "Re-punch"));
   return language;
 }
 

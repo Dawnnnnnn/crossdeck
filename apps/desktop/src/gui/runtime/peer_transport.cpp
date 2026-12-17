@@ -121,4 +121,12 @@ int PeerUpdateConnectionParams(MiniRtcPeerPtr* peer, const MiniRtcConnectionPara
   }
   return MiniRtcUpdateConnectionParams(peer, &params);
 }
+int PeerSwitchNetworkRoute(MiniRtcPeerPtr* peer, MiniRtcRoutePreference preference) {
+  if (!peer || preference > MiniRtcRouteForceRelayTcpTls) return -1;
+  return MiniRtcSwitchNetworkRoute(peer, preference);
+}
+int PeerRestartP2pPunch(MiniRtcPeerPtr* peer) {
+  if (!peer) return -1;
+  return MiniRtcRestartP2pPunch(peer);
+}
 }  // namespace crossdesk
