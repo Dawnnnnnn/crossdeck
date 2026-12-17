@@ -377,12 +377,13 @@ jobs:
     docker:
       - image: crossdesk/ubuntu20.04:buildenv-cuda12.6.3-gcc10-cmake3.31.6-pipewire0.3.48-xmake3.0.9-rust1.92.0
         user: root
-    resource_class: large
+    resource_class: xlarge
     environment:
       CUDA_PATH: /usr/local/cuda
       XMAKE_GLOBALDIR: /data
       EXPECTED_ARCH: amd64
       EXPECTED_RUST_VERSION: "1.92.0"
+      CARGO_BUILD_JOBS: "3"
     steps:
       - run:
           name: Ensure git and ssh client for checkout
@@ -425,17 +426,22 @@ jobs:
             fi
             pkg-config --exists "${desktop_modules[@]}"
       - run:
-          name: Build CrossDesk Linux amd64
+          name: Configure and install Linux amd64 dependencies
           no_output_timeout: 30m
           command: |
             set -euo pipefail
             xmake f -v --CROSSDESK_VERSION="${LEGAL_VERSION}" --USE_CUDA=true --USE_WAYLAND=true \
               --cc=gcc-10 --cxx=g++-10 --root -y
-            xmake b -vy --root crossdesk
       - save_cache:
           key: linux-amd64-xmake-v1-{{ checksum "xmake.lua" }}-{{ checksum "deps/submodules/minirtc/thirdparty/libnice/xmake.lua" }}
           paths:
             - /data/.xmake/packages
+      - run:
+          name: Build CrossDesk Linux amd64
+          no_output_timeout: 30m
+          command: |
+            set -euo pipefail
+            xmake b -vy -j4 --root crossdesk
       - run:
           name: Install headless runtime deps and package .deb
           command: |
@@ -601,17 +607,31 @@ jobs:
             }
 
             if ($vsArgs.Count -eq 0) {
-              # MSVC 19.52+ (VS 18) triggers C7780 on dav1d 1.4.3 compat/msvc/stdatomic.h.
-              New-Item -ItemType Directory -Force -Path "C:\xmake_global" | Out-Null
-              $compatHeader = "C:\xmake_global\msvc_compat.h"
-              $compatCode = @(
-                "#if defined(_MSC_VER) && !defined(__clang__) && !defined(__has_include_next)",
-                "#define __has_include_next(header) 0",
-                "#endif"
-              ) -join "`r`n"
-              [System.IO.File]::WriteAllText($compatHeader, $compatCode + "`r`n", [System.Text.UTF8Encoding]::new($false))
-              $env:CL = "/FI$compatHeader"
-              Write-Host "VS 2022 not present; enabled MSVC 19.52+ compat header via CL=$env:CL"
+              # Patch xmake-repo dav1d recipe directly so Meson builds cleanly under MSVC 19.52+ (VS 18),
+              # which rejects undefined __has_include_next in dav1d 1.4.3 include/compat/msvc/stdatomic.h (C7780).
+              $dav1dRecipe = Get-ChildItem -Path $env:XMAKE_GLOBALDIR -Filter "xmake.lua" -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -like '*\packages\d\dav1d\xmake.lua' } | Select-Object -First 1
+              if (-not $dav1dRecipe) {
+                throw "Failed to locate xmake-repo dav1d/xmake.lua under $env:XMAKE_GLOBALDIR"
+              }
+              $recipeText = [System.IO.File]::ReadAllText($dav1dRecipe.FullName)
+              $marker = 'meson.install(package, configs, opt)'
+              if ($recipeText -notlike '*MSCVER_STDATOMIC_PATCH*' -and $recipeText.Contains($marker)) {
+                $patchSnippet = @(
+                  '        -- MSCVER_STDATOMIC_PATCH: MSVC 19.52+ (VS 18) C7780 compat for dav1d 1.4.3',
+                  '        if package:is_plat("windows") and os.isfile("include/compat/msvc/stdatomic.h") then',
+                  '            io.replace("include/compat/msvc/stdatomic.h",',
+                  '                "#if defined(__clang__) && __has_include_next(<stdatomic.h>)",',
+                  '                "#if 0", {plain = true})',
+                  '        end',
+                  '        meson.install(package, configs, opt)'
+                ) -join "`n"
+                $recipeText = $recipeText.Replace($marker, $patchSnippet)
+                [System.IO.File]::WriteAllText($dav1dRecipe.FullName, $recipeText, [System.Text.UTF8Encoding]::new($false))
+                Write-Host "Patched dav1d xmake recipe for MSVC 19.52+: $($dav1dRecipe.FullName)"
+              } else {
+                Write-Host "dav1d recipe status checked: $($dav1dRecipe.FullName)"
+              }
             }
 
             [System.IO.File]::WriteAllText((Join-Path (Get-Location) "build\vs_args.txt"), ($vsArgs -join " "))
