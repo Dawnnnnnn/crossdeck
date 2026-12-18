@@ -40,6 +40,7 @@ class AnnouncementSync {
   std::string scope_, catalog_id_;
   bool enabled_ = false;
   int64_t revision_ = -1, incoming_revision_ = -1;
+  size_t incoming_bytes_ = 0;
   Json rows_ = Json::array(), incoming_ = Json::array();
   std::map<int64_t, size_t> positions_;
 };

@@ -212,6 +212,7 @@ void PunchRuntime::InitNegotiation() {
     if (IsV2Hello(hello) && hello.contains("tcp") && hello["tcp"].is_object() &&
         on_remote_tcp_info_) {
       const auto& tcp = hello["tcp"];
+      const auto local_ips = CollectLocalIps();
       PunchTcpHelloInfo info;
       info.ip = tcp.value("ip", "");
       info.port = tcp.value("port", static_cast<uint16_t>(0));
@@ -219,14 +220,23 @@ void PunchRuntime::InitNegotiation() {
       if (tcp.contains("step") && tcp["step"].is_number_integer()) {
         info.port_step = tcp["step"].get<int32_t>();
       }
-      if (tcp.contains("extra_ips") && tcp["extra_ips"].is_array()) {
-        for (const auto& eip : tcp["extra_ips"]) {
-          if (eip.is_string() && info.extra_ips.size() < 15) {
-            info.extra_ips.push_back(eip.get<std::string>());
+      if (info.valid() &&
+          IsAllowedPunchTargetIp(info.ip, local_ips,
+                                 /*allow_same_lan=*/true)) {
+        const uint8_t tcp_family = DetectIpFamily(info.ip);
+        if (tcp.contains("extra_ips") && tcp["extra_ips"].is_array()) {
+          for (const auto& eip : tcp["extra_ips"]) {
+            if (eip.is_string() && info.extra_ips.size() < 15) {
+              const auto extra = eip.get<std::string>();
+              if (IsPublicAddressForPunch(extra) &&
+                  DetectIpFamily(extra) == tcp_family && extra != info.ip &&
+                  std::find(info.extra_ips.begin(), info.extra_ips.end(),
+                            extra) == info.extra_ips.end()) {
+                info.extra_ips.push_back(extra);
+              }
+            }
           }
         }
-      }
-      if (info.valid()) {
         on_remote_tcp_info_(info);
       }
     }
@@ -399,6 +409,21 @@ bool PunchRuntime::BaseAlive(bool refresh_interface) {
   return found;
 }
 
+std::vector<std::string> PunchRuntime::CollectLocalIps() const {
+  std::vector<std::string> ips;
+  const std::string base_ip = Ip(base_);
+  if (!base_ip.empty() && !IsDisallowedSpecialIp(base_ip)) {
+    ips.push_back(base_ip);
+  }
+  for (const auto& s : snapshots_) {
+    if (!s.local_ip.empty() && !IsDisallowedSpecialIp(s.local_ip) &&
+        std::find(ips.begin(), ips.end(), s.local_ip) == ips.end()) {
+      ips.push_back(s.local_ip);
+    }
+  }
+  return ips;
+}
+
 bool PunchRuntime::Prepare(const Json& p) {
   if (IsV2Plan(p)) return PrepareV2(p);
 
@@ -424,6 +449,11 @@ bool PunchRuntime::Prepare(const Json& p) {
   pool_ = (p["anchor"] == "offer") != offer_;
   anchor_ = Address(p["anchor_endpoint"]["ip"], p["anchor_endpoint"]["port"]);
   peer_ip_ = pool_ ? Ip(anchor_) : p["peer_ip"].get<std::string>();
+  const auto local_ips = CollectLocalIps();
+  if (IsDisallowedSpecialIp(Ip(anchor_)) ||
+      !IsAllowedPunchTargetIp(peer_ip_, local_ips, /*allow_same_lan=*/true)) {
+    return reject("disallowed-peer-ip");
+  }
   peer_ips_.clear();
   peer_ips_.push_back(peer_ip_);
   bool known_ip = false, known_anchor = !pool_;
@@ -528,6 +558,11 @@ bool PunchRuntime::PrepareV2(const Json& p) {
   anchor_ = Address(p["anchor_endpoint"]["ip"].get<std::string>(),
                     p["anchor_endpoint"]["port"].get<uint16_t>());
   peer_ip_ = Ip(peer_endpoint_);
+  const auto local_ips = CollectLocalIps();
+  if (IsDisallowedSpecialIp(Ip(anchor_)) ||
+      !IsAllowedPunchTargetIp(peer_ip_, local_ips, /*allow_same_lan=*/true)) {
+    return reject("disallowed-peer-ip");
+  }
   peer_ips_.clear();
   peer_ips_.push_back(peer_ip_);
   const uint8_t peer_family = DetectIpFamily(peer_ip_);
@@ -537,7 +572,9 @@ bool PunchRuntime::PrepareV2(const Json& p) {
     for (const auto& item : p[peer_extra_key]) {
       if (!item.is_string() || peer_ips_.size() >= 16) continue;
       const auto eip = item.get<std::string>();
-      if (DetectIpFamily(eip) == peer_family &&
+      // Never accept loopback, link-local/metadata, multicast, unspecified,
+      // RFC 2544, or cross-network RFC1918/CGNAT addresses in extra_ips.
+      if (IsPublicAddressForPunch(eip) && DetectIpFamily(eip) == peer_family &&
           std::find(peer_ips_.begin(), peer_ips_.end(), eip) ==
               peer_ips_.end()) {
         peer_ips_.push_back(eip);
@@ -611,9 +648,10 @@ bool PunchRuntime::PrepareV2(const Json& p) {
   }
   if (nice_agent_punch_get_v2_abi() >= 3) {
     for (const auto& pip : peer_ips_) {
-      // Only consume libnice's 16-slot dynamic allowlist for IPs not already
-      // present as non-relayed UDP remote candidates.
+      // Only consume libnice's 16-slot dynamic allowlist for validated public
+      // peer IPs not already present as non-relayed UDP remote candidates.
       if (udp_remote_candidate_ips.count(pip) != 0) continue;
+      if (!IsPublicAddressForPunch(pip)) continue;
       NiceAddress allow_addr = Address(pip, 0);
       nice_agent_punch_allow_peer_ip(agent_, stream_, 1, &allow_addr);
     }
@@ -1157,6 +1195,21 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
     const auto& local_ep = p[offer_ ? "offer_local" : "answer_local"];
     const std::string next_local_ip = local_ep["ip"].get<std::string>();
     const uint16_t next_local_port = local_ep["port"].get<uint16_t>();
+    const auto& next_remote_ep = p[offer_ ? "answer_endpoint" : "offer_endpoint"];
+    const std::string next_peer_ip = next_remote_ep["ip"].get<std::string>();
+    const std::string next_anchor_ip =
+        p["anchor_endpoint"]["ip"].get<std::string>();
+    auto next_local_ips = CollectLocalIps();
+    if (!next_local_ip.empty() && !IsDisallowedSpecialIp(next_local_ip) &&
+        std::find(next_local_ips.begin(), next_local_ips.end(),
+                  next_local_ip) == next_local_ips.end()) {
+      next_local_ips.push_back(next_local_ip);
+    }
+    if (IsDisallowedSpecialIp(next_anchor_ip) ||
+        !IsAllowedPunchTargetIp(next_peer_ip, next_local_ips,
+                                /*allow_same_lan=*/true)) {
+      continue;
+    }
     const NiceAddress saved_base = base_;
     const std::string saved_foundation = base_foundation_;
     const guint saved_if = base_interface_;
@@ -1254,7 +1307,8 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
       for (const auto& item : p[peer_extra_key]) {
         if (!item.is_string() || peer_ips_.size() >= 16) continue;
         const auto eip = item.get<std::string>();
-        if (DetectIpFamily(eip) == peer_family &&
+        if (IsPublicAddressForPunch(eip) &&
+            DetectIpFamily(eip) == peer_family &&
             std::find(peer_ips_.begin(), peer_ips_.end(), eip) ==
                 peer_ips_.end()) {
           peer_ips_.push_back(eip);
@@ -1281,9 +1335,21 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
     }
     g_slist_free_full(remote,
                       reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+    // Re-validate rotated peer_ips_: keep only validated public IPs or
+    // same-LAN private IPs explicitly present in UDP remote candidates.
+    peer_ips_.erase(
+        std::remove_if(peer_ips_.begin(), peer_ips_.end(),
+                       [&](const std::string& pip) {
+                         if (IsPublicAddressForPunch(pip)) return false;
+                         return udp_remote_ips.count(pip) == 0 ||
+                                !IsAllowedPunchTargetIp(pip, next_local_ips,
+                                                        true);
+                       }),
+        peer_ips_.end());
     if (nice_agent_punch_get_v2_abi() >= 3) {
       for (const auto& pip : peer_ips_) {
         if (udp_remote_ips.count(pip) != 0) continue;
+        if (!IsPublicAddressForPunch(pip)) continue;
         NiceAddress allow_addr = Address(pip, 0);
         nice_agent_punch_allow_peer_ip(agent_, stream_, 1, &allow_addr);
       }

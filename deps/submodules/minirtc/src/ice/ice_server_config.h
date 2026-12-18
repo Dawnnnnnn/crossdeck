@@ -23,6 +23,7 @@
 #include "../common/verification_clock.h"
 #include "ice_utils.h"
 #include "minirtc_types.h"
+#include "nat_traversal.h"
 
 namespace minirtc {
 
@@ -53,6 +54,42 @@ inline int64_t IceUnixTime() {
       .count();
 }
 
+inline bool IsDisallowedIceServerHost(const std::string& host) {
+  if (host.empty() || host.find('%') != std::string::npos) return true;
+  if (host == "metadata.google.internal" || host == "metadata.goog") {
+    return true;
+  }
+  auto disallowed_v4 = [](const std::array<uint8_t, 4>& b) {
+    // Reject unspecified (0.0.0.0/8), cloud metadata / link-local
+    // (169.254.0.0/16), multicast (224.0.0.0/4), and reserved (240.0.0.0/4).
+    // Preserve RFC 5737 (192.0.2/24, 198.51.100/24, 203.0.113/24) and private
+    // self-hosted TURN servers (10/8, 172.16/12, 192.168/16, 100.64/10).
+    return b[0] == 0 || (b[0] == 169 && b[1] == 254) || b[0] >= 224;
+  };
+  std::array<uint8_t, 4> v4{};
+  if (ParseIpv4Bytes(host, v4)) {
+    return disallowed_v4(v4);
+  }
+  std::array<uint8_t, 16> v6{};
+  if (ParseIpv6Bytes(host, v6)) {
+    if (ExtractIpv4MappedIpv6(v6, v4)) {
+      return disallowed_v4(v4);
+    }
+    bool all_zero = true;
+    for (uint8_t byte : v6) {
+      if (byte != 0) {
+        all_zero = false;
+        break;
+      }
+    }
+    if (all_zero) return true;                                  // ::
+    if (v6[0] == 0xfe && (v6[1] & 0xc0) == 0x80) return true;   // fe80::/10
+    if (v6[0] == 0xfe && (v6[1] & 0xc0) == 0xc0) return true;   // fec0::/10
+    if (v6[0] == 0xff) return true;                             // ff00::/8
+  }
+  return false;
+}
+
 inline bool ParseIceServerUrl(const std::string& url,
                               IceServerEndpoint& result) {
   static const std::regex uri(
@@ -80,6 +117,7 @@ inline bool ParseIceServerUrl(const std::string& url,
                                            : endpoint.host.begin() + zone,
                  endpoint.host.begin(),
                  [](unsigned char c) { return std::tolower(c); });
+  if (IsDisallowedIceServerHost(endpoint.host)) return false;
   endpoint.port = static_cast<uint16_t>(port);
   result = std::move(endpoint);
   return true;

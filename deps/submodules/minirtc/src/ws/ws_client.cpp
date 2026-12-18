@@ -12,7 +12,7 @@
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
-#include <asio/ssl/host_name_verification.hpp>
+#include "ws_tls_verify.h"
 #include <utility>
 
 #include "log.h"
@@ -910,7 +910,11 @@ ssl_context_ptr WsClient::OnTlsInit(websocketpp::connection_hdl) {
   try {
     ctx->set_options(
         asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
-        asio::ssl::context::no_sslv3 | asio::ssl::context::single_dh_use);
+        asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 |
+        asio::ssl::context::no_tlsv1_1 | asio::ssl::context::single_dh_use);
+    if (!ConfigureHardenedTlsContext(ctx->native_handle())) {
+      throw std::runtime_error("Failed to enforce TLS 1.2+ context options");
+    }
     ctx->set_verify_mode(asio::ssl::verify_peer |
                          asio::ssl::verify_fail_if_no_peer_cert);
 
@@ -952,16 +956,11 @@ bool WsClient::OnTlsVerify(bool preverified,
     return true;
   }
 
-  // A tunnel must authenticate the ID server named in the original URI.
-#if defined(__ANDROID__)
+  // Unconditionally authenticate the server hostname or IP literal named in the
+  // original URI across every platform and transport mode.
   constexpr bool verify_hostname = true;
-#else
-  const bool verify_hostname = network_time || !proxy_uri_.empty();
-#endif
   if (verify_hostname && preverified &&
-      !websocketpp::lib::asio::ssl::host_name_verification(
-          websocketpp::uri(uri_).get_host())(preverified, ctx)) {
-    X509_STORE_CTX_set_error(ctx.native_handle(), X509_V_ERR_HOSTNAME_MISMATCH);
+      !VerifyTlsStoreContextHost(ctx.native_handle(), uri_)) {
     preverified = false;
   }
   if (!preverified) {

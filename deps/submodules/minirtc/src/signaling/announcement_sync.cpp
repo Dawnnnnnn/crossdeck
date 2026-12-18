@@ -14,6 +14,8 @@ namespace minirtc {
 namespace {
 using Json = nlohmann::json;
 constexpr size_t kMaxDiskBytes = 16 * 1024 * 1024;
+constexpr size_t kMaxIncomingAnnouncements = 256;
+constexpr size_t kMaxIncomingAnnouncementBytes = 512 * 1024;
 bool Integer(const Json& j, const char* key, int64_t minimum) {
   auto it = j.find(key);
   return it != j.end() && it->is_number_integer() && *it >= minimum &&
@@ -64,7 +66,8 @@ void AnnouncementSync::Open(const std::string& endpoint,
       saved["catalog_id"].get_ref<const std::string&>().size() != 32 ||
       !Integer(saved, "catalog_revision", 0) || !saved.contains("scope") ||
       saved["scope"] != scope_ || !saved.contains("items") ||
-      !saved["items"].is_array())
+      !saved["items"].is_array() ||
+      saved["items"].size() > kMaxIncomingAnnouncements)
     return;
   std::set<int64_t> ids;
   for (const auto& row : saved["items"]) {
@@ -124,6 +127,7 @@ void AnnouncementSync::PrepareLogin(Json& login, const std::string& endpoint,
   Open(endpoint, device);
   enabled_ = false;
   incoming_.clear();
+  incoming_bytes_ = 0;
   incoming_revision_ = -1;
   login["announcement_sync_version"] = 2;
   if (!catalog_id_.empty()) login["catalog_id"] = catalog_id_;
@@ -235,24 +239,44 @@ bool AnnouncementSync::Receive(const Json& message, Json& reply) {
     return true;
   if (message["offset"] == 0) {
     incoming_.clear();
+    incoming_bytes_ = 0;
     incoming_revision_ = message["catalog_revision"];
   }
   if (message["catalog_revision"] != incoming_revision_ ||
       message["offset"] != incoming_.size())
     return true;
   for (const auto& row : message["items"]) {
-    if (!ValidRow(row)) return true;
+    if (!ValidRow(row)) {
+      incoming_.clear();
+      incoming_bytes_ = 0;
+      incoming_revision_ = -1;
+      return true;
+    }
     Json entry = {{"id", row["id"]},
                   {"revision", row["revision"]},
                   {"updated_at", row["updated_at"]},
                   {"title", row["title"]}};
+    const size_t entry_bytes = entry.dump().size();
+    if (incoming_.size() >= kMaxIncomingAnnouncements ||
+        entry_bytes > kMaxIncomingAnnouncementBytes - incoming_bytes_) {
+      incoming_.clear();
+      incoming_bytes_ = 0;
+      incoming_revision_ = -1;
+      return true;
+    }
+    incoming_bytes_ += entry_bytes;
     incoming_.push_back(std::move(entry));
   }
   if (message["last"] != true) return true;
   std::set<int64_t> ids;
   for (auto& row : incoming_) {
     const auto id = row["id"].get<int64_t>();
-    if (!ids.insert(id).second) return true;
+    if (!ids.insert(id).second) {
+      incoming_.clear();
+      incoming_bytes_ = 0;
+      incoming_revision_ = -1;
+      return true;
+    }
     auto it = positions_.find(id);
     if (it != positions_.end()) {
       const auto& old = rows_[it->second];
@@ -262,6 +286,7 @@ bool AnnouncementSync::Receive(const Json& message, Json& reply) {
   }
   Install(incoming_revision_, std::move(incoming_));
   incoming_ = Json::array();
+  incoming_bytes_ = 0;
   incoming_revision_ = -1;
   Save();
   reply = {{"type", "announcements_changed"}, {"reset_pages", true}};

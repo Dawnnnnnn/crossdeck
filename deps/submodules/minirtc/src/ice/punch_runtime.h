@@ -125,6 +125,7 @@ class PunchRuntime {
   void InitNegotiation();
   bool Prepare(const punch::Json&);
   bool PrepareV2(const punch::Json&);
+  std::vector<std::string> CollectLocalIps() const;
   PunchNegotiation::Preparation PrepareBatch();
   void Start(const punch::Id&, int64_t now_ms);
   void Drain();

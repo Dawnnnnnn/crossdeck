@@ -59,6 +59,10 @@ Json LegacyIce(const Json& message) {
 bool ValidId(const std::string& id) {
   return !id.empty() && id.size() <= 128 && id.find('\0') == std::string::npos;
 }
+constexpr size_t kMaxPendingTickets = 64;
+constexpr size_t kMaxActiveSessions = 64;
+constexpr size_t kMaxOutgoingJoins = 64;
+constexpr size_t kMaxDepartures = 64;
 }  // namespace
 
 SessionSignaling::SessionSignaling(std::shared_ptr<SignalSender> sender, Callbacks callbacks)
@@ -71,6 +75,10 @@ int SessionSignaling::SendJoinLocked(const std::string& transmission_id) {
       {"type", "join_transmission"}, {"user_id", device_}, {"transmission_id", transmission_id}};
   if (join_delivery_enabled_) {
     const auto target = transmission_id.substr(0, transmission_id.find('@'));
+    if (!outgoing_.count(target) && outgoing_.size() >= kMaxOutgoingJoins) {
+      LOG_WARN("Reject join request: outgoing join limit reached");
+      return -1;
+    }
     const auto id = std::to_string(tracked_join_.id ? tracked_join_.id : ++join_sequence_);
     outgoing_[target] = {id, std::chrono::steady_clock::now()};
     message["request_id"] = id;
@@ -208,6 +216,7 @@ int SessionSignaling::Join(const std::string& transmission_id, uint64_t attempt_
     tracked_join_.started = now;
     tracked_join_.deadline = now + std::chrono::milliseconds(timeout_ms);
     tracked_join_.phase = MiniRtcJoinProgressWaitingForLogin;
+    tracked_join_.completed = false;
   }
   if (MiniRtcSignalConnected == status_) {
     return SendJoinLocked(transmission_id);
@@ -401,7 +410,13 @@ void SessionSignaling::StageTicket(const Json& message) {
     const bool replay = std::any_of(deliveries_.begin(), deliveries_.end(), [&](const Delivery& d) {
       return d.remote == remote && d.token == token;
     });
-    if (!replay || !pending_.count(remote)) pending_[remote] = message;
+    if (!replay || !pending_.count(remote)) {
+      if (!pending_.count(remote) && pending_.size() >= kMaxPendingTickets) {
+        LOG_WARN("Drop session ticket: pending ticket limit reached");
+        return;
+      }
+      pending_[remote] = message;
+    }
   }
 }
 
@@ -489,6 +504,10 @@ void SessionSignaling::Admit(const Json& message, bool offer) {
   }
   if (callbacks_.route) {
     if (!setup.ice.is_object()) return;
+    if (!active_.count(remote) && active_.size() >= kMaxActiveSessions) {
+      LOG_WARN("Drop routed session admission: active session limit reached");
+      return;
+    }
     const auto ice = setup.ice.dump();
     // The registration commits the grant now. Its owner can select the media
     // endpoint asynchronously without retaining a signaling callback or lock.
@@ -510,7 +529,8 @@ void SessionSignaling::Admit(const Json& message, bool offer) {
   lock.lock();
   session->accepting_ = false;
   if (session->revision_ == revision_ && !session->activated_ && !session->ticket_.is_null() &&
-      delivery.empty())
+      delivery.empty() &&
+      (pending_.count(remote) || pending_.size() < kMaxPendingTickets))
     pending_.try_emplace(remote, std::move(session->ticket_));
 }
 
@@ -518,6 +538,10 @@ void SignalingSession::Activate() {
   if (auto owner = owner_.lock()) {
     std::lock_guard lock(owner->mutex_);
     if (!accepting_ || activated_ || revision_ != owner->revision_) return;
+    if (!owner->active_.count(remote_) && owner->active_.size() >= kMaxActiveSessions) {
+      LOG_WARN("Reject session activation: active session limit reached");
+      return;
+    }
     activated_ = true;
     owner->departures_.erase(remote_);
     owner->active_[remote_] = shared_from_this();
@@ -532,11 +556,17 @@ bool SignalingSession::Observe(MiniRtcSessionEvent event) {
   if (it == owner->active_.end() || it->second.get() != this) return false;
   if (event == MiniRtcSessionClosed || event == MiniRtcSessionAborted) {
     if (event == MiniRtcSessionAborted) owner->DisconnectLocked(transmission_, remote_);
+    if (owner->tracked_join_.id && owner->tracked_join_.target == remote_) {
+      owner->tracked_join_.MarkCompleted();
+    }
     owner->Report(*this, false, false);
     owner->active_.erase(it);
   } else if (event == MiniRtcSessionConnected) {
     if (!connected_) {
       connected_ = true;
+      if (owner->tracked_join_.id && owner->tracked_join_.target == remote_) {
+        owner->tracked_join_.MarkCompleted();
+      }
       owner->Report(*this, true, false);
     }
   } else if (!route_generation_.empty()) {
@@ -559,7 +589,10 @@ void SessionSignaling::Report(const SignalingSession& session, bool alive, bool 
     report["route_generation"] = session.route_generation_;
   }
   if (status_ == MiniRtcSignalConnected && sender_->Send(report.dump()) == 0) return;
-  if (!alive) departures_[session.remote_] = std::move(report);
+  if (!alive &&
+      (departures_.count(session.remote_) || departures_.size() < kMaxDepartures)) {
+    departures_[session.remote_] = std::move(report);
+  }
 }
 
 void SessionSignaling::ReportRoute(const SignalingSession& s) {

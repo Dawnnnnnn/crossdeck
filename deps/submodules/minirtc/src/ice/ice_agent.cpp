@@ -746,23 +746,10 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
       // Prioritize configured STUN/TURN servers for TCP STUN probing before
       // public fallback servers: enterprise firewalls that block third-party
       // STUN TCP:3478 still allow TCP to the configured relay/STUN endpoint.
-      tcp_stun_endpoints_.clear();
-      std::set<std::string> seen_tcp_stun;
-      auto append_tcp_stun = [&](const StunEndpoint& ep) {
-        if (ep.host.empty() || ep.port == 0) return;
-        const std::string key = ep.host + ":" + std::to_string(ep.port);
-        if (seen_tcp_stun.insert(key).second) {
-          tcp_stun_endpoints_.push_back(ep);
-        }
-      };
-      for (const auto& server : ice_config_.servers) {
-        if (!server.host.empty() && server.port != 0) {
-          append_tcp_stun({server.host, server.port});
-        }
-      }
-      for (const auto& ep : DefaultFallbackTcpStunServers()) {
-        append_tcp_stun(ep);
-      }
+      // When allow_fallback is false (e.g. MINIRTC_STUN_FALLBACK=0 or proxy
+      // mode), zero third-party TCP STUN endpoints are added.
+      tcp_stun_endpoints_ = BuildTcpStunEndpointsFromServers(
+          ice_config_.servers, allow_fallback);
     }
     if (!direct_policy_.enabled() && !stun_endpoints.empty() &&
         !MiniRtcIsRelayOnly(turn_mode_)) {
@@ -1283,9 +1270,12 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
   }
   remote_fingerprint_ = fingerprint;
   remote_standard_srtp_key_layout_ = standard_srtp_key_layout;
-  // Only the standard media fingerprint requests SRTP. The punch fingerprint
-  // authenticates DTLS independently and preserves legacy RTP fallback.
-  if (fingerprints->fingerprint.empty()) enable_srtp_ = false;
+  // Never silently downgrade an SRTP-enabled agent to plaintext RTP when the
+  // remote SDP omits the standard DTLS media fingerprint.
+  if (enable_srtp_ && fingerprints->fingerprint.empty()) {
+    LOG_ERROR("Rejecting remote SDP missing required DTLS fingerprint");
+    return -1;
+  }
   // Both peers must agree to keep checking after the first regular nomination.
   // An unmodified peer continues to use the standard libnice behavior.
   relay_retry_enabled_ = CanRetryRelay() && SupportsRelayRetry(remote_sdp);
@@ -5855,11 +5845,22 @@ void IceAgent::MaybeStartTcpPunchFallback() {
   cfg.offer = punch_offer_peer_;
   cfg.local_ip = local_tcp.local_ip;
   cfg.local_port = local_tcp.local_port;
-  cfg.peer_endpoints.push_back({remote_tcp->ip, remote_tcp->port});
+  std::vector<std::string> local_ips;
+  if (!local_tcp.local_ip.empty()) {
+    local_ips.push_back(local_tcp.local_ip);
+  }
+  if (IsAllowedPunchTargetIp(remote_tcp->ip, local_ips,
+                             /*allow_same_lan=*/true)) {
+    cfg.peer_endpoints.push_back({remote_tcp->ip, remote_tcp->port});
+  }
   for (const auto& eip : remote_tcp->extra_ips) {
-    if (!eip.empty() && eip != remote_tcp->ip) {
+    if (!eip.empty() && eip != remote_tcp->ip && IsPublicAddressForPunch(eip)) {
       cfg.peer_endpoints.push_back({eip, remote_tcp->port});
     }
+  }
+  if (cfg.peer_endpoints.empty()) {
+    tcp_punch_attempted_.store(false, std::memory_order_release);
+    return;
   }
   cfg.keys = keys;
   cfg.generation = generation;

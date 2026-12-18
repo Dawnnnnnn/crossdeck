@@ -471,6 +471,33 @@ std::string ToLowerAscii(const std::string& s) {
   return out;
 }
 
+bool HasControlChar(const std::string& s) {
+  for (unsigned char ch : s) {
+    if (ch < 0x20u || ch == 0x7fu) return true;
+  }
+  return false;
+}
+
+bool HasControlOrWhitespace(const std::string& s) {
+  for (unsigned char ch : s) {
+    if (ch <= 0x20u || ch == 0x7fu) return true;
+  }
+  return false;
+}
+
+bool IsValidUpnpServiceType(const std::string& service_type) {
+  if (service_type.empty() || service_type.size() > 256 ||
+      HasControlOrWhitespace(service_type)) {
+    return false;
+  }
+  for (char ch : service_type) {
+    if (ch == '"' || ch == '\'' || ch == '<' || ch == '>' || ch == '\\') {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool ContainsCaseInsensitive(const std::string& haystack,
                              const std::string& needle) {
   if (needle.empty()) return true;
@@ -566,6 +593,9 @@ struct ParsedUrl {
 };
 
 bool ParseUrlComponents(const std::string& url, ParsedUrl& out) {
+  if (url.empty() || url.size() > 2048 || HasControlOrWhitespace(url)) {
+    return false;
+  }
   const size_t scheme_pos = url.find("://");
   if (scheme_pos == std::string::npos || scheme_pos == 0) return false;
 
@@ -584,8 +614,8 @@ bool ParseUrlComponents(const std::string& url, ParsedUrl& out) {
 
   const size_t at_pos = authority.rfind('@');
   if (at_pos != std::string::npos) {
-    out.userinfo = authority.substr(0, at_pos + 1);
-    authority = authority.substr(at_pos + 1);
+    // Reject embedded userinfo in UPnP URLs to avoid authority confusion.
+    return false;
   }
   if (authority.empty()) return false;
 
@@ -626,24 +656,35 @@ bool ParseUrlComponents(const std::string& url, ParsedUrl& out) {
 
 std::string ResolveRelativeUrl(const std::string& base_url,
                                const std::string& ref) {
+  if (HasControlChar(base_url) || HasControlChar(ref)) return {};
   const std::string trimmed = TrimAscii(ref);
-  if (trimmed.empty()) return {};
+  if (trimmed.empty() || HasControlOrWhitespace(trimmed)) return {};
 
   const std::string lower = ToLowerAscii(trimmed);
-  if (lower.rfind("http://", 0) == 0 || lower.rfind("https://", 0) == 0) {
+  if (lower.rfind("http://", 0) == 0) {
     return trimmed;
+  }
+  if (trimmed.find("://") != std::string::npos) {
+    return {};
+  }
+  const size_t first_colon = trimmed.find(':');
+  const size_t first_slash = trimmed.find('/');
+  if (first_colon != std::string::npos &&
+      (first_slash == std::string::npos || first_colon < first_slash)) {
+    return {};
   }
 
   ParsedUrl base;
-  if (!ParseUrlComponents(base_url, base)) {
-    return trimmed;
+  if (!ParseUrlComponents(base_url, base) ||
+      ToLowerAscii(base.scheme) != "http") {
+    return {};
   }
 
   if (trimmed.size() >= 2 && trimmed[0] == '/' && trimmed[1] == '/') {
-    return base.scheme + ":" + trimmed;
+    return "http:" + trimmed;
   }
 
-  std::string origin = base.scheme + "://" + base.userinfo;
+  std::string origin = "http://";
   if (base.host_is_ipv6) {
     origin += "[" + base.host + "]";
   } else {
@@ -919,7 +960,16 @@ bool ParseUpnpSsdpResponse(const uint8_t* data, size_t len,
     }
   }
 
-  return !out.location.empty();
+  if (out.location.empty() || HasControlOrWhitespace(out.location)) {
+    return false;
+  }
+  ParsedUrl loc_parsed;
+  if (!ParseUrlComponents(out.location, loc_parsed) ||
+      ToLowerAscii(loc_parsed.scheme) != "http" ||
+      !IsIpLiteral(loc_parsed.host)) {
+    return false;
+  }
+  return true;
 }
 
 void SortAndDeduplicateUpnpDevices(std::vector<UpnpDiscoveredDevice>& devices) {
@@ -1019,7 +1069,8 @@ HttpResponse HttpRequestTcp(const std::string& method, const std::string& url,
                             const std::string& soap_action,
                             const std::string& req_body, uint32_t timeout_ms,
                             const std::atomic<bool>& cancelled,
-                            const std::atomic<bool>* extra_cancel) {
+                            const std::atomic<bool>* extra_cancel,
+                            const std::string& expected_gateway_ip) {
   HttpResponse resp;
   auto is_stopped = [&]() -> bool {
     return cancelled.load(std::memory_order_acquire) ||
@@ -1028,9 +1079,23 @@ HttpResponse HttpRequestTcp(const std::string& method, const std::string& url,
   };
   if (is_stopped()) return resp;
 
+  if (method.empty() || HasControlOrWhitespace(method) ||
+      HasControlOrWhitespace(url) || HasControlChar(soap_action) ||
+      soap_action.find('"') != std::string::npos) {
+    return resp;
+  }
+
+  const std::string clean_gw = StripBrackets(TrimAscii(expected_gateway_ip));
+  if (clean_gw.empty() || HasControlOrWhitespace(clean_gw) ||
+      !IsIpLiteral(clean_gw)) {
+    return resp;
+  }
+
   ParsedUrl parsed;
   if (!ParseUrlComponents(url, parsed)) return resp;
   if (ToLowerAscii(parsed.scheme) != "http") return resp;
+  if (!parsed.userinfo.empty() || !IsIpLiteral(parsed.host)) return resp;
+  if (StripBrackets(parsed.host) != clean_gw) return resp;
 
   const uint32_t clamped_timeout =
       (timeout_ms == 0 || timeout_ms > kMaxHttpTimeoutMs) ? kMaxHttpTimeoutMs
@@ -1041,28 +1106,12 @@ HttpResponse HttpRequestTcp(const std::string& method, const std::string& url,
 
   sockaddr_storage remote_addr{};
   socklen_t remote_len = 0;
-  bool resolved = false;
   bool dummy_v4 = true;
-  if (ParseGatewayAddress(parsed.host, parsed.port, remote_addr, remote_len,
-                          dummy_v4)) {
-    resolved = true;
-  } else {
-    struct addrinfo hints {};
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_family = AF_UNSPEC;
-    struct addrinfo* res = nullptr;
-    const std::string port_s = std::to_string(parsed.port);
-    if (getaddrinfo(parsed.host.c_str(), port_s.c_str(), &hints, &res) == 0 &&
-        res != nullptr) {
-      if (res->ai_addrlen <= sizeof(remote_addr)) {
-        std::memcpy(&remote_addr, res->ai_addr, res->ai_addrlen);
-        remote_len = static_cast<socklen_t>(res->ai_addrlen);
-        resolved = true;
-      }
-      freeaddrinfo(res);
-    }
+  if (!ParseGatewayAddress(parsed.host, parsed.port, remote_addr, remote_len,
+                           dummy_v4) ||
+      is_stopped()) {
+    return resp;
   }
-  if (!resolved || is_stopped()) return resp;
 
   ScopedSocket sock(socket(remote_addr.ss_family, SOCK_STREAM, IPPROTO_TCP));
   if (!sock.valid() || !SetNonBlocking(sock.get())) return resp;
@@ -1359,11 +1408,16 @@ HttpResponse SendUpnpSoapAction(const std::string& control_url,
                                 const std::string& args_xml,
                                 uint32_t timeout_ms,
                                 const std::atomic<bool>& cancelled,
-                                const std::atomic<bool>* extra_cancel) {
+                                const std::atomic<bool>* extra_cancel,
+                                const std::string& expected_gateway_ip) {
+  if (!IsValidUpnpServiceType(service_type) || action.empty() ||
+      HasControlOrWhitespace(action)) {
+    return {};
+  }
   const std::string envelope = BuildSoapEnvelope(service_type, action, args_xml);
   const std::string soap_action = service_type + "#" + action;
   return HttpRequestTcp("POST", control_url, soap_action, envelope, timeout_ms,
-                        cancelled, extra_cancel);
+                        cancelled, extra_cancel, expected_gateway_ip);
 }
 
 int ParseUpnpSoapErrorCode(const std::string& body) {
@@ -1393,10 +1447,12 @@ bool ParseUint16Strict(const std::string& s, uint16_t& out) {
 bool UpnpQueryStatusConnected(const UpnpServiceEndpoint& svc,
                               uint32_t timeout_ms,
                               const std::atomic<bool>& cancelled,
-                              const std::atomic<bool>* extra_cancel) {
+                              const std::atomic<bool>* extra_cancel,
+                              const std::string& expected_gateway_ip) {
   const auto resp = SendUpnpSoapAction(svc.control_url, svc.service_type,
                                        "GetStatusInfo", "", timeout_ms,
-                                       cancelled, extra_cancel);
+                                       cancelled, extra_cancel,
+                                       expected_gateway_ip);
   if (!resp.ok || resp.status_code < 200 || resp.status_code >= 300) {
     return false;
   }
@@ -1408,10 +1464,12 @@ bool UpnpQueryStatusConnected(const UpnpServiceEndpoint& svc,
 std::string UpnpQueryExternalIp(const UpnpServiceEndpoint& svc,
                                 uint32_t timeout_ms,
                                 const std::atomic<bool>& cancelled,
-                                const std::atomic<bool>* extra_cancel) {
+                                const std::atomic<bool>* extra_cancel,
+                                const std::string& expected_gateway_ip) {
   const auto resp = SendUpnpSoapAction(svc.control_url, svc.service_type,
                                        "GetExternalIPAddress", "", timeout_ms,
-                                       cancelled, extra_cancel);
+                                       cancelled, extra_cancel,
+                                       expected_gateway_ip);
   if (!resp.ok || resp.status_code < 200 || resp.status_code >= 300) {
     return {};
   }
@@ -1433,7 +1491,8 @@ UpnpAddResult UpnpInvokeAddAction(const std::string& control_url,
                                   uint32_t lease_duration_sec,
                                   uint32_t timeout_ms,
                                   const std::atomic<bool>& cancelled,
-                                  const std::atomic<bool>* extra_cancel) {
+                                  const std::atomic<bool>* extra_cancel,
+                                  const std::string& expected_gateway_ip) {
   UpnpAddResult result;
   std::ostringstream args;
   args << "<NewRemoteHost></NewRemoteHost>\r\n"
@@ -1449,7 +1508,8 @@ UpnpAddResult UpnpInvokeAddAction(const std::string& control_url,
 
   const auto resp =
       SendUpnpSoapAction(control_url, service_type, action, args.str(),
-                         timeout_ms, cancelled, extra_cancel);
+                         timeout_ms, cancelled, extra_cancel,
+                         expected_gateway_ip);
   if (!resp.ok) return result;
   if (resp.status_code >= 200 && resp.status_code < 300) {
     if (action == "AddAnyPortMapping") {
@@ -1480,6 +1540,7 @@ bool UpnpAddPortMappingWithRetry(const std::string& control_url,
                                  uint32_t timeout_ms,
                                  const std::atomic<bool>& cancelled,
                                  const std::atomic<bool>* extra_cancel,
+                                 const std::string& expected_gateway_ip,
                                  uint16_t& out_external_port) {
   const uint16_t req_ext_port = SanitizeUpnpExternalPort(suggested_ext_port);
   const bool is_wan_ip_v2 =
@@ -1490,12 +1551,12 @@ bool UpnpAddPortMappingWithRetry(const std::string& control_url,
     auto res = UpnpInvokeAddAction(control_url, service_type, action,
                                    req_ext_port, internal_port, local_ip,
                                    lease_duration_sec, timeout_ms, cancelled,
-                                   extra_cancel);
+                                   extra_cancel, expected_gateway_ip);
     if (!res.ok && lease_duration_sec > 0 &&
         (res.soap_error_code == 402 || res.soap_error_code == 725)) {
       res = UpnpInvokeAddAction(control_url, service_type, action, req_ext_port,
                                 internal_port, local_ip, 0, timeout_ms,
-                                cancelled, extra_cancel);
+                                cancelled, extra_cancel, expected_gateway_ip);
     }
     return res;
   };
@@ -1888,22 +1949,29 @@ std::string DiscoverDefaultGatewayIpv4() {
 
 std::string RewriteUrlHostIfDifferent(const std::string& url,
                                       const std::string& gateway_ip) {
+  if (url.empty() || gateway_ip.empty() || HasControlChar(url) ||
+      HasControlChar(gateway_ip)) {
+    return {};
+  }
   const std::string clean_gw = StripBrackets(TrimAscii(gateway_ip));
-  if (clean_gw.empty() || !IsIpLiteral(clean_gw)) return url;
+  if (clean_gw.empty() || HasControlOrWhitespace(clean_gw) ||
+      !IsIpLiteral(clean_gw)) {
+    return {};
+  }
 
   ParsedUrl parsed;
-  if (!ParseUrlComponents(url, parsed)) return url;
-  if (!IsIpLiteral(parsed.host)) return url;
-
-  if (parsed.host == clean_gw) return url;
+  if (!ParseUrlComponents(url, parsed)) return {};
+  if (ToLowerAscii(parsed.scheme) != "http") return {};
+  if (!parsed.userinfo.empty()) return {};
+  if (!IsIpLiteral(parsed.host)) return {};
 
   const bool gw_is_loopback = IsLoopbackIp(clean_gw);
   const bool host_is_loopback = IsLoopbackIp(parsed.host);
-  if (gw_is_loopback && !host_is_loopback) {
-    return url;
+  if (parsed.host != clean_gw && !(gw_is_loopback && host_is_loopback)) {
+    return {};
   }
 
-  std::string out = parsed.scheme + "://" + parsed.userinfo;
+  std::string out = "http://";
   if (clean_gw.find(':') != std::string::npos) {
     out += "[" + clean_gw + "]";
   } else {
@@ -1925,19 +1993,30 @@ std::string ExtractXmlTagValue(const std::string& xml, const std::string& tag) {
 std::vector<UpnpServiceEndpoint> ParseUpnpServicesFromDeviceXml(
     const std::string& xml, const std::string& base_url) {
   std::vector<UpnpServiceEndpoint> endpoints;
+  if (HasControlChar(base_url)) return endpoints;
   const auto service_blocks = ExtractXmlTagBlocks(xml, "service");
   std::set<std::pair<std::string, std::string>> seen;
 
   for (const auto& block : service_blocks) {
     const std::string svc_type = ExtractXmlTagValue(block, "serviceType");
     const std::string raw_ctrl = ExtractXmlTagValue(block, "controlURL");
-    if (svc_type.empty() || raw_ctrl.empty()) continue;
+    if (!IsValidUpnpServiceType(svc_type) || raw_ctrl.empty() ||
+        HasControlOrWhitespace(raw_ctrl)) {
+      continue;
+    }
 
     const int rank = ClassifyUpnpServiceRank(svc_type);
     if (rank < 0) continue;
 
     const std::string resolved_ctrl = ResolveRelativeUrl(base_url, raw_ctrl);
     if (resolved_ctrl.empty()) continue;
+
+    ParsedUrl ctrl_parsed;
+    if (!ParseUrlComponents(resolved_ctrl, ctrl_parsed) ||
+        ToLowerAscii(ctrl_parsed.scheme) != "http" ||
+        !IsIpLiteral(ctrl_parsed.host)) {
+      continue;
+    }
 
     if (!seen.insert({svc_type, resolved_ctrl}).second) continue;
 
@@ -2215,6 +2294,7 @@ PortMappingProbeResult PortMappingClient::ProbeServicesInternal(
   const auto deadline =
       Clock::now() + std::chrono::milliseconds(effective_timeout_ms);
 
+  const std::string clean_gw = StripBrackets(TrimAscii(gw));
   bool first_reply_seen = false;
   Clock::time_point agg_deadline{};
   bool pcp_heard = have_recent_pcp;
@@ -2273,12 +2353,6 @@ PortMappingProbeResult PortMappingClient::ProbeServicesInternal(
       }
       if (n == 0) break;
 
-      if (!first_reply_seen) {
-        first_reply_seen = true;
-        agg_deadline =
-            Clock::now() + std::chrono::milliseconds(kMultiRouterAggWindowMs);
-      }
-
       char src_ip_buf[INET_ADDRSTRLEN] = {};
       std::string src_ip;
       if (peer.sin_family == AF_INET &&
@@ -2286,12 +2360,31 @@ PortMappingProbeResult PortMappingClient::ProbeServicesInternal(
               nullptr) {
         src_ip = src_ip_buf;
       }
+      // Strictly reject UDP replies from any host other than the default
+      // gateway (prevents arbitrary LAN hosts from spoofing SSDP/PCP/NAT-PMP).
+      if (src_ip.empty() || src_ip != clean_gw) {
+        continue;
+      }
+
+      if (!first_reply_seen) {
+        first_reply_seen = true;
+        agg_deadline =
+            Clock::now() + std::chrono::milliseconds(kMultiRouterAggWindowMs);
+      }
+
       const uint16_t src_port = ntohs(peer.sin_port);
       const size_t pkt_len = static_cast<size_t>(n);
 
-      // Demux UPnP HTTP/SSDP response (accepts non-standard reply source ports).
+      // Demux UPnP HTTP/SSDP response (accepts non-standard reply source ports
+      // from the verified gateway IP only).
       UpnpDiscoveredDevice upnp_dev;
       if (ParseUpnpSsdpResponse(recv_buf.data(), pkt_len, src_ip, upnp_dev)) {
+        const std::string safe_loc =
+            RewriteUrlHostIfDifferent(upnp_dev.location, clean_gw);
+        if (safe_loc.empty()) {
+          continue;
+        }
+        upnp_dev.location = safe_loc;
         res.upnp = true;
         if (discovered_upnp.size() < kMaxUpnpDiscoveredDevices) {
           discovered_upnp.push_back(std::move(upnp_dev));
@@ -2431,19 +2524,26 @@ std::optional<PortMappingLease> PortMappingClient::MapUdpPortViaUpnp(
     if (dev.location.empty()) continue;
 
     const std::string desc_url = RewriteUrlHostIfDifferent(dev.location, gw);
+    if (desc_url.empty()) continue;
     const auto desc_resp = HttpRequestTcp("GET", desc_url, "", "",
                                           http_timeout_ms, cancelled_,
-                                          extra_cancel);
+                                          extra_cancel, gw);
     if (!desc_resp.ok || desc_resp.status_code < 200 ||
         desc_resp.status_code >= 300 || desc_resp.body.empty()) {
       continue;
     }
 
     auto services = ParseUpnpServicesFromDeviceXml(desc_resp.body, desc_url);
-    if (services.empty()) continue;
+    std::vector<UpnpServiceEndpoint> validated_services;
+    validated_services.reserve(services.size());
     for (auto& svc : services) {
       svc.control_url = RewriteUrlHostIfDifferent(svc.control_url, gw);
+      if (!svc.control_url.empty()) {
+        validated_services.push_back(std::move(svc));
+      }
     }
+    services = std::move(validated_services);
+    if (services.empty()) continue;
 
     // 4-tier UPnP service selection:
     //   Tier 1: Connected/Up + public external IP -> pick immediately.
@@ -2460,11 +2560,11 @@ std::optional<PortMappingLease> PortMappingClient::MapUdpPortViaUpnp(
     for (size_t i = 0; i < services.size(); ++i) {
       if (is_stopped()) return std::nullopt;
       connected[i] = UpnpQueryStatusConnected(services[i], http_timeout_ms,
-                                              cancelled_, extra_cancel);
+                                              cancelled_, extra_cancel, gw);
       if (!connected[i]) continue;
 
       const std::string ext_ip = UpnpQueryExternalIp(
-          services[i], http_timeout_ms, cancelled_, extra_cancel);
+          services[i], http_timeout_ms, cancelled_, extra_cancel, gw);
       if (!IsUsableExternalIp(ext_ip)) continue;
 
       ext_ips[i] = ext_ip;
@@ -2506,7 +2606,7 @@ std::optional<PortMappingLease> PortMappingClient::MapUdpPortViaUpnp(
     // permanent lease leaks (e.g. MikroTik) on invalid external IPs.
     if (selected_ext_ip.empty()) {
       selected_ext_ip = UpnpQueryExternalIp(chosen, http_timeout_ms, cancelled_,
-                                            extra_cancel);
+                                            extra_cancel, gw);
     }
     if (!IsUsableExternalIp(selected_ext_ip)) {
       continue;
@@ -2516,7 +2616,7 @@ std::optional<PortMappingLease> PortMappingClient::MapUdpPortViaUpnp(
     if (!UpnpAddPortMappingWithRetry(
             chosen.control_url, chosen.service_type, suggested_ext,
             internal_port, effective_local_ip, lifetime_sec, http_timeout_ms,
-            cancelled_, extra_cancel, mapped_port)) {
+            cancelled_, extra_cancel, gw, mapped_port)) {
       continue;
     }
 
@@ -2755,16 +2855,20 @@ std::optional<PortMappingLease> PortMappingClient::RenewMappingOnce(
             std::max<uint32_t>(timeout_ms_, 1000u), kMaxHttpTimeoutMs);
         UpnpServiceEndpoint svc;
         svc.service_type = current_lease.upnp_service_type;
-        svc.control_url = current_lease.upnp_control_url;
+        svc.control_url =
+            RewriteUrlHostIfDifferent(current_lease.upnp_control_url, gw);
+        if (svc.control_url.empty()) {
+          return std::nullopt;
+        }
         const std::string ext_ip = UpnpQueryExternalIp(
-            svc, http_timeout_ms, cancelled_, extra_cancel);
+            svc, http_timeout_ms, cancelled_, extra_cancel, gw);
         if (IsUsableExternalIp(ext_ip)) {
           uint16_t mapped_port = 0;
           if (UpnpAddPortMappingWithRetry(
                   svc.control_url, svc.service_type,
                   current_lease.external_port, internal_port,
                   effective_local_ip, lifetime_sec, http_timeout_ms, cancelled_,
-                  extra_cancel, mapped_port)) {
+                  extra_cancel, gw, mapped_port)) {
             PortMappingLease renewed;
             renewed.protocol = PortMappingProtocol::Upnp;
             renewed.gateway_ip = gw;
@@ -2896,7 +3000,14 @@ bool PortMappingClient::ReleaseMapping(const PortMappingLease& lease,
   if (!wsa.ok()) return false;
 
   if (lease.protocol == PortMappingProtocol::Upnp) {
-    if (lease.upnp_control_url.empty() || lease.upnp_service_type.empty() ||
+    const std::string upnp_gw =
+        !lease.gateway_ip.empty()
+            ? lease.gateway_ip
+            : (!gateway_ip_.empty() ? gateway_ip_
+                                    : DiscoverDefaultGatewayIpv4());
+    const std::string safe_control_url =
+        RewriteUrlHostIfDifferent(lease.upnp_control_url, upnp_gw);
+    if (safe_control_url.empty() || lease.upnp_service_type.empty() ||
         lease.external_port == 0) {
       return false;
     }
@@ -2908,8 +3019,8 @@ bool PortMappingClient::ReleaseMapping(const PortMappingLease& lease,
          << "</NewExternalPort>\r\n"
          << "<NewProtocol>" << kUpnpProtocolUdp << "</NewProtocol>\r\n";
     const auto resp = SendUpnpSoapAction(
-        lease.upnp_control_url, lease.upnp_service_type, "DeletePortMapping",
-        args.str(), http_timeout_ms, cancelled_, nullptr);
+        safe_control_url, lease.upnp_service_type, "DeletePortMapping",
+        args.str(), http_timeout_ms, cancelled_, nullptr, upnp_gw);
     return resp.ok && resp.status_code >= 200 && resp.status_code < 300;
   }
 

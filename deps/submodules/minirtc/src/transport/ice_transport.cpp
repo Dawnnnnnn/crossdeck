@@ -1710,17 +1710,28 @@ void IceTransport::AppendAudioDataSrtpCapability() {
 
 bool IceTransport::NegotiateSrtp(const std::string& remote_sdp,
                                 bool remote_has_fingerprint) {
-  const auto capability = ParseAudioDataSrtpCapability(remote_sdp);
-  if (!capability.has_value()) {
-    LOG_ERROR("Invalid audio/data SRTP capability");
+  const auto outcome = EvaluateSrtpNegotiation(
+      enable_srtp_, remote_has_fingerprint, remote_sdp,
+      direct_policy_.enabled());
+  if (!outcome.accepted) {
+    if (outcome.direct_crypto_error && direct_error_) {
+      direct_error_(MiniRtcDirectRequiredCryptoUnsupported);
+    }
+    if (enable_srtp_ && !remote_has_fingerprint) {
+      LOG_ERROR(
+          "Rejecting SRTP downgrade: remote SDP missing DTLS fingerprint");
+    } else if (enable_srtp_ && ParseAudioDataSrtpCapability(remote_sdp) == false) {
+      LOG_ERROR(
+          "Rejecting plaintext audio/data SRTP downgrade: remote SDP missing "
+          "{} (set MINIRTC_ALLOW_LEGACY_PLAINTEXT_AUDIO_DATA=1 to opt in)",
+          kAudioDataSrtpAttribute);
+    } else {
+      LOG_ERROR("Invalid audio/data SRTP capability");
+    }
     return false;
   }
-  const bool enable_srtp = enable_srtp_ && remote_has_fingerprint;
-  const bool audio_data_srtp = enable_srtp && *capability;
-  if (direct_policy_.enabled() && (!enable_srtp || !audio_data_srtp)) {
-    if (direct_error_) direct_error_(MiniRtcDirectRequiredCryptoUnsupported);
-    return false;
-  }
+  const bool enable_srtp = outcome.enable_srtp;
+  const bool audio_data_srtp = outcome.audio_data_srtp;
   if (remote_capabilities_got_) {
     if (enable_srtp != enable_srtp_ ||
         audio_data_srtp != audio_data_srtp_enabled_) {
@@ -1737,7 +1748,9 @@ bool IceTransport::NegotiateSrtp(const std::string& remote_sdp,
     ice_transport_controller_->SetAudioDataSrtpEnabled(audio_data_srtp_enabled_);
   }
   if (enable_srtp_ && !audio_data_srtp_enabled_) {
-    LOG_INFO("Peer uses legacy SRTP: video encrypted, audio/data plaintext");
+    LOG_WARN(
+        "Peer uses legacy SRTP via explicit opt-in: video encrypted, "
+        "audio/data plaintext");
   }
   return true;
 }

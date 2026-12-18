@@ -23,7 +23,10 @@ struct TrackedJoin {
   Clock::time_point deadline{};
   MiniRtcJoinProgress phase = MiniRtcJoinProgressUnknown;
   bool submitted = false;
+  bool completed = false;
   Clock::time_point started{};
+
+  void MarkCompleted() { completed = true; }
 
   bool WaitingForOffer() const {
     return phase == MiniRtcJoinProgressSubmitted || phase == MiniRtcJoinProgressReceived;
@@ -39,7 +42,9 @@ struct TrackedJoin {
 
   bool AcceptsOffer(const std::string& remote, Clock::time_point now = Clock::now()) {
     Poll(now);
-    return !id || (target == remote && (WaitingForOffer() || phase == MiniRtcJoinProgressNegotiating));
+    if (!id) return true;
+    if (completed) return false;
+    return target == remote && (WaitingForOffer() || phase == MiniRtcJoinProgressNegotiating);
   }
 
   MiniRtcJoinProgress Poll(Clock::time_point now = Clock::now()) {

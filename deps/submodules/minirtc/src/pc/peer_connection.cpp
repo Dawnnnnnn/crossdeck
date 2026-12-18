@@ -1,4 +1,6 @@
 #include "peer_connection.h"
+
+#include "../common/json_guard.h"
 #include "video_frame_rate.h"
 
 #if defined(__APPLE__)
@@ -573,13 +575,31 @@ bool PeerConnection::IsCurrentPeerConnection(
 std::shared_ptr<ConnectionInterface> PeerConnection::ReplaceOrCreatePeerConnection(
     const std::string& remote_user_id, ConnectionOrigin origin, const ConnectionInfo& info,
     std::function<void(MiniRtcSessionEvent)> observe, const SessionSignaling::Binding& binding) {
+  constexpr size_t kMaxPeerConnections = 64;
+  {
+    std::shared_lock lock(peer_connection_map_mutex_);
+    if (destroying_) return nullptr;
+    if (peer_connection_map_.find(remote_user_id) == peer_connection_map_.end() &&
+        peer_connection_map_.size() >= kMaxPeerConnections) {
+      LOG_WARN("Reject peer connection: concurrent peer limit reached ({})",
+               kMaxPeerConnections);
+      return nullptr;
+    }
+  }
   auto connection = CreateManagedPeerConnection(remote_user_id, info, std::move(observe));
   const int init_result = connection->Init();
   {
     std::unique_lock lock(peer_connection_map_mutex_);
     if (destroying_) return nullptr;
-    if (binding) binding->Activate();
     auto it = peer_connection_map_.find(remote_user_id);
+    if (it == peer_connection_map_.end() &&
+        peer_connection_map_.size() >= kMaxPeerConnections) {
+      LOG_WARN("Reject peer connection: concurrent peer limit reached ({})",
+               kMaxPeerConnections);
+      QueueTransportCleanup(connection);
+      return nullptr;
+    }
+    if (binding) binding->Activate();
     if (it != peer_connection_map_.end()) {
       QueueTransportCleanup(it->second);
       if (it->second->observe_session) it->second->observe_session(MiniRtcSessionClosed);
@@ -913,7 +933,8 @@ bool PeerConnection::BuildConnectionInfo(const json& ice,
 }
 
 int PeerConnection::ReceiveSignaling(const std::string& msg) {
-  if (!external_signal_ready_ || !external_signal_ready_->load() || msg.empty() || msg.size() > 1024 * 1024)
+  if (!external_signal_ready_ || !external_signal_ready_->load() ||
+      !IsBoundedJsonPayload(msg))
     return -1;
   auto j = json::parse(msg, nullptr, false);
   if (!j.is_object() || !j.contains("type") || !j["type"].is_string()) return -1;
@@ -1013,7 +1034,7 @@ int PeerConnection::StartIncomingSession(const std::string& remote, const std::s
                                          std::function<void(MiniRtcSessionEvent)> observe) {
   if (!external_signal_ready_ || !external_signal_ready_->load() || remote.empty() ||
       remote.size() > 128 || remote == user_id_ || remote.find('\0') != std::string::npos ||
-      ice.empty() || ice.size() > 1024 * 1024)
+      !IsBoundedJsonPayload(ice))
     return -1;
   SessionNegotiation setup{remote, user_id_, json::parse(ice, nullptr, false), {}};
   return Negotiate(setup, std::move(observe)) ? 0 : -1;
@@ -1048,12 +1069,31 @@ void PeerConnection::ProcessSignal(const json& j) {
   const auto& type = j.at("type").get_ref<const std::string&>();
   switch (HASH_STRING_PIECE(type.c_str())) {
     case "transmission_id"_H: {
-      if (j.at("status").get<std::string>() == "success") {
-        local_transmission_id_ = j.at("transmission_id").get<std::string>();
-        user_id_ = local_transmission_id_;
-        Sessions()->AssignDevice(user_id_);
+      if (!j.contains("status") || !j["status"].is_string()) {
+        LOG_WARN("Reject transmission_id with missing or invalid status");
+        break;
+      }
+      const auto& status = j["status"].get_ref<const std::string&>();
+      if (status == "success") {
+        if (!j.contains("transmission_id") || !j["transmission_id"].is_string()) {
+          LOG_WARN("Reject transmission_id with missing or invalid id");
+          break;
+        }
+        const auto& tx_id = j["transmission_id"].get_ref<const std::string&>();
+        if (tx_id.empty() || tx_id.size() > 128 ||
+            tx_id.find('\0') != std::string::npos) {
+          LOG_WARN("Reject malformed transmission_id");
+          break;
+        }
+        // Never allow a transmission_id signal to overwrite the authenticated
+        // local user_id_ identity.
+        if (!user_id_.empty() && user_id_ != tx_id) {
+          LOG_WARN("Reject transmission_id mismatch against bound user_id");
+          break;
+        }
+        local_transmission_id_ = tx_id;
         LOG_INFO("Create transmission successful");
-      } else if (j.at("status").get<std::string>() == "fail") {
+      } else if (status == "fail") {
         LOG_WARN("Create transmission failed");
       }
       break;

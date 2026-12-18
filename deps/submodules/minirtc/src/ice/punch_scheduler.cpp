@@ -795,7 +795,9 @@ std::vector<PunchCandidateGroup> ParseHelloGroups(const Json& h) {
     for (const auto& s : h["samples"]) {
       if (s.contains("ip") && s["ip"].is_string()) {
         const std::string sip = s["ip"].get<std::string>();
-        if (DetectIpFamily(sip) == 6) stun_verified_v6_ips.insert(sip);
+        if (DetectIpFamily(sip) == 6 && IsGlobalIpv6ForPunch(sip)) {
+          stun_verified_v6_ips.insert(sip);
+        }
       }
     }
   }
@@ -806,6 +808,12 @@ std::vector<PunchCandidateGroup> ParseHelloGroups(const Json& h) {
     g.mapped_port = c["port"].get<uint16_t>();
     g.local_ip = c["local_ip"].get<std::string>();
     g.local_port = c["local_port"].get<uint16_t>();
+    g.addr_family = c["family"].get<uint8_t>();
+    if (!IsPublicAddressForPunch(g.mapped_ip) ||
+        DetectIpFamily(g.mapped_ip) != g.addr_family ||
+        IsDisallowedSpecialIp(g.local_ip)) {
+      continue;
+    }
     g.socket = c["socket"].get<uint64_t>();
     g.foundation = c["foundation"].get<std::string>();
     g.nat_type = ParseNatType(c["nat"].get<std::string>());
@@ -815,13 +823,19 @@ std::vector<PunchCandidateGroup> ParseHelloGroups(const Json& h) {
     if (c.contains("extra_ips") && c["extra_ips"].is_array()) {
       for (const auto& eip : c["extra_ips"]) {
         if (eip.is_string() && g.extra_ips.size() < 15) {
-          g.extra_ips.push_back(eip.get<std::string>());
+          const auto extra = eip.get<std::string>();
+          if (IsPublicAddressForPunch(extra) &&
+              DetectIpFamily(extra) == g.addr_family &&
+              extra != g.mapped_ip &&
+              std::find(g.extra_ips.begin(), g.extra_ips.end(), extra) ==
+                  g.extra_ips.end()) {
+            g.extra_ips.push_back(extra);
+          }
         }
       }
     }
     g.port_step = c["step"].get<int>();
     g.port_jitter = c["jitter"].get<int>();
-    g.addr_family = c["family"].get<uint8_t>();
     g.nic_cost = c["cost"].get<uint32_t>();
     g.ipv6_verified =
         (g.addr_family == 6 && stun_verified_v6_ips.count(g.mapped_ip) > 0);

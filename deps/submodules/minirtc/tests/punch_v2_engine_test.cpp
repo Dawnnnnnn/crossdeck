@@ -1448,6 +1448,68 @@ void TestPhase2RealWorldHardening() {
   }
 }
 
+void TestPunchV2SecurityIpFiltering() {
+  // Disallowed special ranges MUST be rejected (unspecified, loopback,
+  // link-local/cloud metadata, multicast, reserved, RFC 2544, and IPv4-mapped
+  // IPv6 forms).
+  for (const char* bad : {"0.0.0.0", "0.1.2.3", "127.0.0.1", "127.255.255.254",
+                          "169.254.169.254", "169.254.0.1", "198.18.0.1",
+                          "198.19.255.1", "224.0.0.1", "239.255.255.250",
+                          "240.0.0.1", "255.255.255.255", "::", "::1",
+                          "fe80::1", "ff02::1", "::ffff:169.254.169.254",
+                          "::ffff:127.0.0.1"}) {
+    assert(IsDisallowedSpecialIp(bad));
+    assert(!IsAllowedPunchTargetIp(bad, {"10.10.0.2"}, true));
+  }
+
+  // RFC 5737 simulated WAN public IPs MUST remain allowed for NATLab E2E!
+  for (const char* rfc5737 :
+       {"192.0.2.10", "198.51.100.20", "203.0.113.30", "2409:8a1e:1::10"}) {
+    assert(!IsDisallowedSpecialIp(rfc5737));
+    assert(IsPublicAddressForPunch(rfc5737));
+    assert(IsAllowedPunchTargetIp(rfc5737, {"10.10.0.2"}, true));
+  }
+
+  // RFC1918 / CGNAT: allow ONLY direct same-LAN subnet (S17/S36), never
+  // arbitrary cross-network private/CGNAT IPs.
+  assert(IsAllowedPunchTargetIp("10.10.0.3", {"10.10.0.2"}, true));
+  assert(!IsAllowedPunchTargetIp("10.10.0.3", {"10.10.0.2"}, false));
+  assert(!IsAllowedPunchTargetIp("10.20.0.3", {"10.10.0.2"}, true));
+  assert(!IsAllowedPunchTargetIp("192.168.1.5", {"10.10.0.2"}, true));
+  assert(!IsAllowedPunchTargetIp("100.64.0.5", {"10.10.0.2"}, true));
+
+  // ParseHelloCandidateGroups MUST reject candidates with metadata/loopback/
+  // private mapped_ip and strip disallowed/private extra_ips while keeping
+  // valid public extra_ips.
+  const int64_t now = 20000;
+  const auto cfg = MakeV2Config();
+  auto valid_snap =
+      MakeSnap(10, "10.10.0.2", 50000, "f10", "198.51.100.10",
+               {{"192.0.2.1", 50000}, {"192.0.2.2", 50000}}, now);
+  auto h = PunchHelloV2({valid_snap}, cfg, 1, now, 180000, valid_snap.local_ip);
+  assert(h.has_value());
+
+  Json poisoned = *h;
+  poisoned["candidates"][0]["extra_ips"] =
+      Json::array({"169.254.169.254", "127.0.0.1", "10.10.0.99", "192.168.1.1",
+                   "198.18.0.5", "198.51.100.99"});
+  Json bad_meta = poisoned["candidates"][0];
+  bad_meta["ip"] = "169.254.169.254";
+  Json bad_priv = poisoned["candidates"][0];
+  bad_priv["ip"] = "10.0.0.5";
+  Json bad_loop = poisoned["candidates"][0];
+  bad_loop["ip"] = "127.0.0.1";
+  poisoned["candidates"].push_back(bad_meta);
+  poisoned["candidates"].push_back(bad_priv);
+  poisoned["candidates"].push_back(bad_loop);
+
+  const auto parsed = ParseHelloCandidateGroups(poisoned);
+  assert(parsed.size() == 1);
+  assert(parsed[0].mapped_ip == "198.51.100.10");
+  assert(parsed[0].extra_ips.size() == 1);
+  assert(parsed[0].extra_ips[0] == "198.51.100.99");
+}
+
 }  // namespace
 
 int main() {
@@ -1467,6 +1529,7 @@ int main() {
   TestGoldenNeighborhoodAndMultiNicPairRotation();
   TestObservedAddrCodecAndBackwardCompat();
   TestPhase2RealWorldHardening();
+  TestPunchV2SecurityIpFiltering();
   std::cout << "punch_v2_engine_test: ALL PASSED\n";
   return 0;
 }

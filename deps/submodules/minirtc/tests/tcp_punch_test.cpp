@@ -1370,6 +1370,37 @@ void TestRstBackoffAndLinearWindowWraparound() {
   std::cout << "[PASS] TestRstBackoffAndLinearWindowWraparound" << std::endl;
 }
 
+void TestTcpPunchSecurityTargetFiltering() {
+  punch::Keys keys;
+  punch::Id gen{};
+  FillKeys(keys, gen);
+
+  TcpPunchConfig cfg;
+  cfg.offer = true;
+  cfg.local_ip = "10.10.0.2";
+  cfg.local_port = 0;
+  cfg.enable_listener = false;
+  cfg.peer_endpoints = {{"169.254.169.254", 80},
+                        {"127.0.0.1", 80},
+                        {"0.0.0.0", 80},
+                        {"198.18.0.1", 80},
+                        {"224.0.0.1", 80},
+                        {"192.168.1.5", 80},
+                        {"10.20.0.3", 80}};
+  CopyProbeKeys(keys, cfg.keys);
+  cfg.generation = gen;
+  cfg.timeout_ms = 500;
+
+  TcpPunchEngine engine;
+  TcpPunchResult res = engine.Run(cfg);
+  assert(!res.connected);
+  assert(res.fd < 0);
+  assert(res.connect_attempts == 0);
+  assert(res.error == "no valid peer endpoints and listener disabled");
+
+  std::cout << "[PASS] TestTcpPunchSecurityTargetFiltering" << std::endl;
+}
+
 }  // namespace
 
 int main() {
@@ -1384,6 +1415,7 @@ int main() {
   TestPeerPortStepPrediction();
   TestLowTtlPrewarm();
   TestRstBackoffAndLinearWindowWraparound();
+  TestTcpPunchSecurityTargetFiltering();
   std::cout << "ALL TCP PUNCH & LIBNICE TESTS PASSED!" << std::endl;
   return 0;
 }

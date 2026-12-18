@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -96,6 +97,65 @@ inline std::optional<bool> ParseAudioDataSrtpCapability(const std::string& sdp) 
     }
   }
   return found;
+}
+
+struct SrtpNegotiationOutcome {
+  bool accepted = false;
+  bool enable_srtp = false;
+  bool audio_data_srtp = false;
+  bool direct_crypto_error = false;
+};
+
+inline bool AllowLegacyPlaintextAudioDataFromEnv() {
+#ifdef _WIN32
+  char* raw = nullptr;
+  size_t len = 0;
+  if (_dupenv_s(&raw, &len, "MINIRTC_ALLOW_LEGACY_PLAINTEXT_AUDIO_DATA") != 0 ||
+      raw == nullptr) {
+    return false;
+  }
+  const bool allowed = (std::string(raw) == "1");
+  std::free(raw);
+  return allowed;
+#else
+  const char* value =
+      std::getenv("MINIRTC_ALLOW_LEGACY_PLAINTEXT_AUDIO_DATA");
+  return value != nullptr && std::string(value) == "1";
+#endif
+}
+
+inline SrtpNegotiationOutcome EvaluateSrtpNegotiation(
+    bool local_enable_srtp, bool remote_has_fingerprint,
+    const std::string& remote_sdp, bool direct_mode,
+    bool allow_legacy_plaintext_audio_data =
+        AllowLegacyPlaintextAudioDataFromEnv()) {
+  SrtpNegotiationOutcome out;
+  const auto capability = ParseAudioDataSrtpCapability(remote_sdp);
+  if (!capability.has_value()) {
+    return out;
+  }
+  // Never silently downgrade an SRTP-enabled session to plaintext RTP when the
+  // remote SDP omits a DTLS media fingerprint (applies in both cloud and direct
+  // modes).
+  if (local_enable_srtp && !remote_has_fingerprint) {
+    out.direct_crypto_error = direct_mode;
+    return out;
+  }
+  const bool enable_srtp = local_enable_srtp && remote_has_fingerprint;
+  const bool audio_data_srtp = enable_srtp && *capability;
+  if (enable_srtp && !audio_data_srtp) {
+    if (direct_mode) {
+      out.direct_crypto_error = true;
+      return out;
+    }
+    if (!allow_legacy_plaintext_audio_data) {
+      return out;
+    }
+  }
+  out.accepted = true;
+  out.enable_srtp = enable_srtp;
+  out.audio_data_srtp = audio_data_srtp;
+  return out;
 }
 inline bool SupportsUdpPunchRetry(const std::string& sdp) {
   return SupportsUdpPunch(sdp) &&

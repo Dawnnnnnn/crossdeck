@@ -1,4 +1,5 @@
 #include "ws_client.h"
+#include "ws_tls_verify.h"
 
 // Platform-specific TLS certificate support for WsClient.
 
@@ -132,21 +133,6 @@ bool LoadWindowsRootCertificates(SSL_CTX* ssl_ctx) {
 
 #ifdef __APPLE__
 #if TARGET_OS_IPHONE
-std::string AppleTlsHostname(const std::string& uri) {
-  size_t start = uri.find("://");
-  start = start == std::string::npos ? 0 : start + 3;
-  size_t end = uri.find('/', start);
-  std::string authority = uri.substr(start, end - start);
-  if (!authority.empty() && authority.front() == '[') {
-    const size_t bracket = authority.find(']');
-    return bracket == std::string::npos
-               ? authority
-               : authority.substr(1, bracket - 1);
-  }
-  const size_t colon = authority.rfind(':');
-  return colon == std::string::npos ? authority : authority.substr(0, colon);
-}
-
 bool AddX509ToCertificateArray(CFMutableArrayRef certificates, X509* x509) {
   if (!certificates || !x509) {
     return false;
@@ -194,6 +180,12 @@ bool VerifyWithAppleSystemTrust(X509_STORE_CTX* store_ctx,
   }
 
   X509* leaf = X509_STORE_CTX_get0_cert(store_ctx);
+  int host_err = X509_V_ERR_HOSTNAME_MISMATCH;
+  if (!VerifyTlsLeafCertificateHost(leaf, hostname, &host_err)) {
+    X509_STORE_CTX_set_error(store_ctx, host_err);
+    CFRelease(certificates);
+    return false;
+  }
   bool has_certificate = AddX509ToCertificateArray(certificates, leaf);
   STACK_OF(X509)* untrusted = X509_STORE_CTX_get0_untrusted(store_ctx);
   const int untrusted_count = untrusted ? sk_X509_num(untrusted) : 0;
@@ -416,6 +408,9 @@ bool LoadMacSystemAnchorCertificates(SSL_CTX* ssl_ctx) {
 
 bool IsTrustError(int error) {
   return error == X509_V_ERR_HOSTNAME_MISMATCH ||
+#ifdef X509_V_ERR_IP_ADDRESS_MISMATCH
+         error == X509_V_ERR_IP_ADDRESS_MISMATCH ||
+#endif
          error == X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN ||
          error == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT ||
          error == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY ||
@@ -428,13 +423,18 @@ void* WsClient::CreateTurnTlsContext() {
   auto ctx = SSL_CTX_new(TLS_client_method());
   if (!ctx) return nullptr;
   try {
+    if (!ConfigureHardenedTlsContext(ctx)) {
+      SSL_CTX_free(ctx);
+      return nullptr;
+    }
     LoadTlsSystemRootCertificates(ctx);
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, [](int verified, X509_STORE_CTX* store) -> int {
-      if (verified) return 1;
       auto* ssl = static_cast<SSL*>(X509_STORE_CTX_get_ex_data(store, SSL_get_ex_data_X509_STORE_CTX_idx()));
-      const char* name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
-      return name && VerifyTlsWithSystemTrust(store, std::string("wss://") + name);
+      const std::string uri = ExtractSslExpectedPeerUri(ssl, "turns");
+      if (uri.empty()) return 0;
+      if (verified) return VerifyTlsStoreContextHost(store, uri) ? 1 : 0;
+      return VerifyTlsWithSystemTrust(store, uri) ? 1 : 0;
     });
 #endif
     return ctx;
@@ -526,7 +526,7 @@ bool WsClient::VerifyTlsWithSystemTrust(X509_STORE_CTX* store_ctx,
                                        const std::string& uri) {
 #ifdef __APPLE__
 #if TARGET_OS_IPHONE
-  return VerifyWithAppleSystemTrust(store_ctx, AppleTlsHostname(uri));
+  return VerifyWithAppleSystemTrust(store_ctx, ExtractTlsHostFromUri(uri));
 #else
   (void)store_ctx;
   (void)uri;

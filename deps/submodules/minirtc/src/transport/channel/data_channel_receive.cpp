@@ -1,6 +1,7 @@
 #include "data_channel_receive.h"
 
 #include <chrono>
+#include <limits>
 #include <vector>
 
 #include "bulk_data_channel.h"
@@ -91,9 +92,18 @@ void DataChannelReceive::Destroy() {
 
 int DataChannelReceive::OnReceiveRtpPacket(const char* data, size_t size) {
   // RtpDataReceiver owns inbound byte and packet accounting.
+  if (!data || size == 0 || size > std::numeric_limits<uint32_t>::max()) {
+    return -1;
+  }
   if (rtp_data_receiver_) {
     RtpPacket rtp_packet;
-    rtp_packet.Build((uint8_t*)data, (uint32_t)size);
+    if (!rtp_packet.Build(reinterpret_cast<const uint8_t*>(data),
+                          static_cast<uint32_t>(size)) ||
+        rtp_packet.Buffer().data() == nullptr ||
+        rtp_packet.Size() < rtp_packet.HeaderSize()) {
+      LOG_WARN("Drop malformed data RTP packet: size={}", size);
+      return -1;
+    }
     rtp_data_receiver_->InsertRtpPacket(rtp_packet);
   }
 

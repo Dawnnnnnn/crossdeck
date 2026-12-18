@@ -22,7 +22,11 @@ RtpPacket& RtpPacket::operator=(RtpPacket&& rtp_packet) = default;
 RtpPacket::~RtpPacket() = default;
 
 bool RtpPacket::Build(const uint8_t* buffer, uint32_t size) {
-  if (!Parse(buffer, size)) {
+  if (!buffer || !Parse(buffer, size)) {
+    payload_offset_ = 0;
+    payload_size_ = 0;
+    padding_size_ = 0;
+    size_ = 0;
     LOG_WARN("RtpPacket::Build: parse failed");
     return false;
   }

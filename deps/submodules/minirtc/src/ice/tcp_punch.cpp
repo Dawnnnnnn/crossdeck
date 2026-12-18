@@ -625,11 +625,26 @@ TcpPunchResult TcpPunchEngine::RunInternal(const RunParams& params) {
   std::vector<PeerTarget> targets;
   std::vector<PeerTarget> base_targets;
   std::unordered_set<std::string> seen_targets;
+  const bool local_is_loopback =
+      has_local_ip && IsLoopbackSockAddr(explicit_local.storage);
   auto append_target = [&](const std::string& ip, uint16_t port) -> bool {
     if (targets.size() >= kMaxExpandedTargets) return false;
     ParsedSockAddr parsed{};
     if (!ParseIpPort(ip, port, parsed)) return false;
     if (has_local_ip && parsed.family != explicit_local.family) return false;
+    const bool target_is_loopback = IsLoopbackSockAddr(parsed.storage);
+    if (target_is_loopback) {
+      // Allow loopback-to-loopback only when local_ip is explicitly bound to
+      // loopback (local test harnesses); reject remote loopback targeting.
+      if (!local_is_loopback) return false;
+    } else {
+      if (IsDisallowedSpecialIp(ip)) return false;
+      if (!IsPublicAddressForPunch(ip)) {
+        if (!has_local_ip || !IsSameLanPrivateIp(params.local_ip, ip)) {
+          return false;
+        }
+      }
+    }
     const std::string key = ip + "#" + std::to_string(port);
     if (!seen_targets.insert(key).second) return false;
     targets.push_back(PeerTarget{ip, port, parsed});

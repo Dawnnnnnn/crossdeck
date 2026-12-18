@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -83,6 +84,31 @@ inline StunAugmentResult AugmentStunServersFromEndpoints(
   }
   return AugmentStunServers(configured, turn_hosts, allow_fallback,
                             min_distinct, max_total, custom_fallback_pool);
+}
+
+template <typename ServerEndpoint>
+inline std::vector<StunEndpoint> BuildTcpStunEndpointsFromServers(
+    const std::vector<ServerEndpoint>& servers, bool allow_fallback) {
+  std::vector<StunEndpoint> result;
+  std::set<std::string> seen;
+  auto append_tcp_stun = [&](const StunEndpoint& ep) {
+    if (ep.host.empty() || ep.port == 0) return;
+    const std::string key = ep.host + ":" + std::to_string(ep.port);
+    if (seen.insert(key).second) {
+      result.push_back(ep);
+    }
+  };
+  for (const auto& server : servers) {
+    if (!server.host.empty() && server.port != 0) {
+      append_tcp_stun({server.host, server.port});
+    }
+  }
+  if (allow_fallback) {
+    for (const auto& ep : DefaultFallbackTcpStunServers()) {
+      append_tcp_stun(ep);
+    }
+  }
+  return result;
 }
 
 }  // namespace minirtc

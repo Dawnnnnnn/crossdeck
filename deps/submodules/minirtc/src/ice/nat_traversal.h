@@ -596,10 +596,153 @@ inline uint8_t DetectIpFamily(const std::string& ip) {
   return pos == ip.size() ? 4 : 0;
 }
 
+inline bool ParseIpv4Bytes(const std::string& ip, std::array<uint8_t, 4>& out) {
+  out.fill(0);
+  if (ip.empty() || ip.size() > 15) return false;
+  size_t pos = 0;
+  for (int i = 0; i < 4; ++i) {
+    const size_t start = pos;
+    unsigned n = 0;
+    while (pos < ip.size() && ip[pos] >= '0' && ip[pos] <= '9') {
+      n = n * 10u + static_cast<unsigned>(ip[pos++] - '0');
+      if (n > 255u || pos - start > 3) return false;
+    }
+    if (pos == start || (pos - start > 1 && ip[start] == '0')) return false;
+    if (i < 3 && (pos == ip.size() || ip[pos++] != '.')) return false;
+    out[static_cast<size_t>(i)] = static_cast<uint8_t>(n);
+  }
+  return pos == ip.size();
+}
+
+inline bool ExtractIpv4MappedIpv6(const std::array<uint8_t, 16>& bytes,
+                                  std::array<uint8_t, 4>& out_v4) {
+  for (size_t i = 0; i < 10; ++i) {
+    if (bytes[i] != 0) return false;
+  }
+  if (bytes[10] != 0xff || bytes[11] != 0xff) return false;
+  out_v4 = {bytes[12], bytes[13], bytes[14], bytes[15]};
+  return true;
+}
+
+inline bool IsDisallowedSpecialIpv4Bytes(const std::array<uint8_t, 4>& b) {
+  // Reject unspecified (0.0.0.0/8), loopback (127.0.0.0/8), link-local / cloud
+  // metadata (169.254.0.0/16), RFC 2544 benchmark (198.18.0.0/15), multicast
+  // (224.0.0.0/4), and reserved/broadcast (240.0.0.0/4).
+  // Preserve RFC 5737 (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24).
+  if (b[0] == 0) return true;
+  if (b[0] == 127) return true;
+  if (b[0] == 169 && b[1] == 254) return true;
+  if (b[0] == 198 && (b[1] == 18 || b[1] == 19)) return true;
+  if (b[0] >= 224) return true;
+  return false;
+}
+
+inline bool IsPrivateOrCgnatIpv4Bytes(const std::array<uint8_t, 4>& b) {
+  if (b[0] == 10) return true;
+  if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
+  if (b[0] == 192 && b[1] == 168) return true;
+  if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return true;
+  if (b[0] == 192 && b[1] == 0 && b[2] == 0) return true;
+  return false;
+}
+
 inline bool IsPublicAddressForPunch(const std::string& ip) {
   const uint8_t family = DetectIpFamily(ip);
   if (family == 4) return IsPublicIpv4ForPrediction(ip);
   if (family == 6) return IsGlobalIpv6ForPunch(ip);
+  return false;
+}
+
+// Strictly rejects invalid literals, zone-scoped addresses, unspecified
+// (0.0.0.0/8, ::), loopback (127.0.0.0/8, ::1), link-local / cloud metadata
+// (169.254.0.0/16, fe80::/10), multicast (224.0.0.0/4, ff00::/8), reserved
+// (240.0.0.0/4, fec0::/10), and RFC 2544 (198.18.0.0/15), including
+// IPv4-mapped IPv6 forms (::ffff:a.b.c.d). Preserves RFC 5737 test-net ranges.
+inline bool IsDisallowedSpecialIp(const std::string& ip) {
+  if (ip.empty() || ip.find('%') != std::string::npos) return true;
+  std::array<uint8_t, 4> v4{};
+  if (ParseIpv4Bytes(ip, v4)) {
+    return IsDisallowedSpecialIpv4Bytes(v4);
+  }
+  std::array<uint8_t, 16> v6{};
+  if (!ParseIpv6Bytes(ip, v6)) return true;
+  if (ExtractIpv4MappedIpv6(v6, v4)) {
+    return IsDisallowedSpecialIpv4Bytes(v4);
+  }
+  bool all_zero = true;
+  for (uint8_t byte : v6) {
+    if (byte != 0) {
+      all_zero = false;
+      break;
+    }
+  }
+  if (all_zero) return true;
+  bool loopback = true;
+  for (size_t i = 0; i < 15; ++i) {
+    if (v6[i] != 0) {
+      loopback = false;
+      break;
+    }
+  }
+  if (loopback && v6[15] == 1) return true;
+  if (v6[0] == 0xfe && (v6[1] & 0xc0) == 0x80) return true;  // fe80::/10
+  if (v6[0] == 0xfe && (v6[1] & 0xc0) == 0xc0) return true;  // fec0::/10
+  if (v6[0] == 0xff) return true;                            // ff00::/8
+  return false;
+}
+
+inline bool IsPrivateOrCgnatIp(const std::string& ip) {
+  if (ip.empty() || ip.find('%') != std::string::npos) return false;
+  std::array<uint8_t, 4> v4{};
+  if (ParseIpv4Bytes(ip, v4)) {
+    return IsPrivateOrCgnatIpv4Bytes(v4);
+  }
+  std::array<uint8_t, 16> v6{};
+  if (!ParseIpv6Bytes(ip, v6)) return false;
+  if (ExtractIpv4MappedIpv6(v6, v4)) {
+    return IsPrivateOrCgnatIpv4Bytes(v4);
+  }
+  return (v6[0] & 0xfe) == 0xfc;  // fc00::/7 ULA
+}
+
+inline bool IsSameLanPrivateIp(const std::string& local_ip,
+                               const std::string& peer_ip) {
+  if (IsDisallowedSpecialIp(local_ip) || IsDisallowedSpecialIp(peer_ip)) {
+    return false;
+  }
+  std::array<uint8_t, 4> lv4{}, pv4{};
+  if (ParseIpv4Bytes(local_ip, lv4) && ParseIpv4Bytes(peer_ip, pv4)) {
+    if (!IsPrivateOrCgnatIpv4Bytes(lv4) || !IsPrivateOrCgnatIpv4Bytes(pv4)) {
+      return false;
+    }
+    return lv4[0] == pv4[0] && lv4[1] == pv4[1] && lv4[2] == pv4[2];
+  }
+  std::array<uint8_t, 16> lv6{}, pv6{};
+  if (ParseIpv6Bytes(local_ip, lv6) && ParseIpv6Bytes(peer_ip, pv6)) {
+    std::array<uint8_t, 4> dummy{};
+    if (ExtractIpv4MappedIpv6(lv6, dummy) || ExtractIpv4MappedIpv6(pv6, dummy)) {
+      return false;
+    }
+    if ((lv6[0] & 0xfe) != 0xfc || (pv6[0] & 0xfe) != 0xfc) return false;
+    for (size_t i = 0; i < 8; ++i) {
+      if (lv6[i] != pv6[i]) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+inline bool IsAllowedPunchTargetIp(
+    const std::string& peer_ip,
+    const std::vector<std::string>& local_ips = {},
+    bool allow_same_lan = false) {
+  if (IsDisallowedSpecialIp(peer_ip)) return false;
+  if (IsPublicAddressForPunch(peer_ip)) return true;
+  if (allow_same_lan && IsPrivateOrCgnatIp(peer_ip)) {
+    for (const auto& local_ip : local_ips) {
+      if (IsSameLanPrivateIp(local_ip, peer_ip)) return true;
+    }
+  }
   return false;
 }
 

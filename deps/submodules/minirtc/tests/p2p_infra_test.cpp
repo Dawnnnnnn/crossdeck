@@ -25,9 +25,20 @@
 #include <unordered_set>
 #include <vector>
 
+#include <openssl/evp.h>
+#include <openssl/rsa.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+#include "ice_server_config.h"
+#include "ice_utils.h"
+#include "json_guard.h"
 #include "port_mapping.h"
 #include "punch_firewall.h"
 #include "stun_fallback.h"
+#include "ws_tls_verify.h"
+#include "../src/signaling/tracked_join.h"
 
 namespace {
 
@@ -1493,25 +1504,85 @@ void TestUpnpXmlAndUrlHelpers() {
     assert(svcs[4].control_url == "http://192.168.1.1:5000/igd/ctl/legacy_ip0");
   }
 
-  // Floating-gateway host rewrite.
+  // Strict gateway-bound URL host validation & SSRF / CRLF rejection.
   {
-    assert(RewriteUrlHostIfDifferent("http://192.168.1.254:5000/rootDesc.xml",
-                                     "192.168.1.1") ==
-           "http://192.168.1.1:5000/rootDesc.xml");
+    // Exact gateway match is accepted.
     assert(RewriteUrlHostIfDifferent("http://192.168.1.1:5000/rootDesc.xml",
                                      "192.168.1.1") ==
            "http://192.168.1.1:5000/rootDesc.xml");
-    assert(RewriteUrlHostIfDifferent("http://10.0.0.2/igd/desc.xml?v=2",
+    assert(RewriteUrlHostIfDifferent("http://10.0.0.1/igd/desc.xml?v=2",
                                      "10.0.0.1") ==
            "http://10.0.0.1/igd/desc.xml?v=2");
-    // Loopback gateway must NOT rewrite non-loopback URL host.
+    // Non-gateway hosts MUST be rejected (return empty), never passed through.
     assert(RewriteUrlHostIfDifferent("http://192.168.1.254:5000/rootDesc.xml",
-                                     "127.0.0.1") ==
-           "http://192.168.1.254:5000/rootDesc.xml");
-    // Loopback gateway DOES rewrite another loopback URL host.
+                                     "192.168.1.1")
+               .empty());
+    assert(RewriteUrlHostIfDifferent("http://10.0.0.2/igd/desc.xml?v=2",
+                                     "10.0.0.1")
+               .empty());
+    assert(RewriteUrlHostIfDifferent("http://169.254.169.254/latest/meta-data",
+                                     "192.168.1.1")
+               .empty());
+    // Loopback gateway MUST reject non-loopback URL hosts.
+    assert(RewriteUrlHostIfDifferent("http://192.168.1.254:5000/rootDesc.xml",
+                                     "127.0.0.1")
+               .empty());
+    // Loopback gateway DOES rewrite another loopback URL host (unit tests).
     assert(RewriteUrlHostIfDifferent("http://127.0.0.2:5000/rootDesc.xml",
                                      "127.0.0.1") ==
            "http://127.0.0.1:5000/rootDesc.xml");
+    // Domain SSRF & non-http schemes MUST be rejected.
+    assert(RewriteUrlHostIfDifferent("http://127.0.0.1.nip.io:8080/desc.xml",
+                                     "192.168.1.1")
+               .empty());
+    assert(RewriteUrlHostIfDifferent("http://localhost:8080/desc.xml",
+                                     "127.0.0.1")
+               .empty());
+    assert(RewriteUrlHostIfDifferent("https://192.168.1.1:5000/rootDesc.xml",
+                                     "192.168.1.1")
+               .empty());
+    assert(RewriteUrlHostIfDifferent("file:///etc/passwd", "192.168.1.1")
+               .empty());
+    assert(RewriteUrlHostIfDifferent(
+               "http://192.168.1.1@169.254.169.254/rootDesc.xml",
+               "192.168.1.1")
+               .empty());
+    // Control characters / CRLF header injection MUST be rejected.
+    assert(RewriteUrlHostIfDifferent(
+               "http://192.168.1.1:5000/rootDesc.xml\r\nX-Injected: 1",
+               "192.168.1.1")
+               .empty());
+    assert(RewriteUrlHostIfDifferent(
+               "http://192.168.1.1:5000/root\nDesc.xml", "192.168.1.1")
+               .empty());
+    assert(RewriteUrlHostIfDifferent(
+               std::string("http://192.168.1.1:5000/root") + '\0' + "Desc.xml",
+               "192.168.1.1")
+               .empty());
+    assert(RewriteUrlHostIfDifferent(
+               "http://192.168.1.1:5000/root\x7f" "Desc.xml", "192.168.1.1")
+               .empty());
+    // XML services with CRLF or domain SSRF in controlURL/serviceType MUST be
+    // dropped.
+    const std::string malicious_xml =
+        "<root><device><serviceList>"
+        "<service>"
+        "<serviceType>urn:schemas-upnp-org:service:WANIPConnection:2\r\n"
+        "X-Evil: 1</serviceType>"
+        "<controlURL>/ctl/ok</controlURL>"
+        "</service>"
+        "<service>"
+        "<serviceType>urn:schemas-upnp-org:service:WANIPConnection:2</serviceType>"
+        "<controlURL>/ctl/bad\r\nHost: evil</controlURL>"
+        "</service>"
+        "<service>"
+        "<serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>"
+        "<controlURL>http://127.0.0.1.nip.io:8080/ssrf</controlURL>"
+        "</service>"
+        "</serviceList></device></root>";
+    assert(ParseUpnpServicesFromDeviceXml(
+               malicious_xml, "http://192.168.1.1:5000/rootDesc.xml")
+               .empty());
   }
 
   // <1024 privileged & wildcard (0) port protection.
@@ -2113,6 +2184,363 @@ void TestPortMappingNoteNetworkDown() {
   std::cout << "[PASS] TestPortMappingNoteNetworkDown\n";
 }
 
+X509* CreateTestCertWithSan(const char* san_value) {
+  EVP_PKEY* pkey = nullptr;
+  EVP_PKEY_CTX* pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
+  assert(pctx != nullptr);
+  assert(EVP_PKEY_keygen_init(pctx) == 1);
+  assert(EVP_PKEY_CTX_set_rsa_keygen_bits(pctx, 2048) == 1);
+  assert(EVP_PKEY_keygen(pctx, &pkey) == 1);
+  EVP_PKEY_CTX_free(pctx);
+
+  X509* cert = X509_new();
+  assert(cert != nullptr);
+  assert(X509_set_version(cert, 2) == 1);
+  ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
+  X509_gmtime_adj(X509_get_notBefore(cert), -60);
+  X509_gmtime_adj(X509_get_notAfter(cert), 3600);
+  assert(X509_set_pubkey(cert, pkey) == 1);
+
+  X509_NAME* name = X509_get_subject_name(cert);
+  X509_NAME_add_entry_by_txt(
+      name, "CN", MBSTRING_ASC,
+      reinterpret_cast<const unsigned char*>("test-peer"), -1, -1, 0);
+  X509_set_issuer_name(cert, name);
+
+  X509V3_CTX v3ctx;
+  X509V3_set_ctx_nodb(&v3ctx);
+  X509V3_set_ctx(&v3ctx, cert, cert, nullptr, nullptr, 0);
+  X509_EXTENSION* ext = X509V3_EXT_conf_nid(
+      nullptr, &v3ctx, NID_subject_alt_name, const_cast<char*>(san_value));
+  assert(ext != nullptr);
+  assert(X509_add_ext(cert, ext, -1) == 1);
+  X509_EXTENSION_free(ext);
+
+  assert(X509_sign(cert, pkey, EVP_sha256()) > 0);
+  EVP_PKEY_free(pkey);
+  return cert;
+}
+
+void TestUpnpSsdpSpoofAndSsrfRejection() {
+  const uint16_t closed_pxp_port = FindClosedLoopbackTcpPort();
+
+  // 1. Domain SSRF & CRLF in SSDP LOCATION must be rejected before any HTTP
+  // request is issued.
+  {
+    std::atomic<int> http_hits{0};
+    MockHttpSoapServer trap_http(
+        [&](const MockHttpSoapServer::Request&) -> MockHttpSoapServer::Response {
+          ++http_hits;
+          return {200, "<root/>"};
+        });
+
+    MockMultiReplyUdpServer evil_ssdp(
+        [&](int fd, const sockaddr_in& peer, socklen_t peer_len,
+            const uint8_t* data, size_t len) {
+          const std::string req(reinterpret_cast<const char*>(data), len);
+          if (req.find("M-SEARCH") == std::string::npos) return;
+          const std::string r1 =
+              "HTTP/1.1 200 OK\r\n"
+              "LOCATION: http://127.0.0.1.nip.io:" +
+              std::to_string(trap_http.port()) +
+              "/rootDesc.xml\r\n"
+              "USN: uuid:ssrf::urn:schemas-upnp-org:device:"
+              "InternetGatewayDevice:2\r\n\r\n";
+          const std::string r2 =
+              "HTTP/1.1 200 OK\r\n"
+              "LOCATION: http://169.254.169.254/latest/meta-data\r\n"
+              "USN: uuid:meta::urn:schemas-upnp-org:device:"
+              "InternetGatewayDevice:2\r\n\r\n";
+          (void)sendto(fd, r1.data(), r1.size(), 0,
+                       reinterpret_cast<const sockaddr*>(&peer), peer_len);
+          (void)sendto(fd, r2.data(), r2.size(), 0,
+                       reinterpret_cast<const sockaddr*>(&peer), peer_len);
+        });
+
+    PortMappingClient client("127.0.0.1", closed_pxp_port, 200,
+                             evil_ssdp.port());
+    const auto probe = client.ProbeServices("127.0.0.1", 150);
+    assert(probe.upnp == false);
+    assert(probe.upnp_devices.empty());
+    assert(http_hits.load() == 0);
+  }
+
+  // 2. Spoofed SSDP source IP (src_ip 127.0.0.1 != gateway_ip 127.0.0.2) must
+  // be strictly rejected (runs wherever 127.0.0.2 is bindable, e.g. Linux).
+  {
+    int gw_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(gw_fd >= 0);
+    sockaddr_in gw_sa{};
+    gw_sa.sin_family = AF_INET;
+    gw_sa.sin_port = 0;
+    assert(inet_pton(AF_INET, "127.0.0.2", &gw_sa.sin_addr) == 1);
+    if (bind(gw_fd, reinterpret_cast<sockaddr*>(&gw_sa), sizeof(gw_sa)) == 0) {
+      socklen_t gw_len = sizeof(gw_sa);
+      assert(getsockname(gw_fd, reinterpret_cast<sockaddr*>(&gw_sa), &gw_len) ==
+             0);
+      const uint16_t gw_port = ntohs(gw_sa.sin_port);
+
+      std::atomic<bool> stop_spoof{false};
+      std::thread spoof_thread([&]() {
+        int spoof_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        sockaddr_in spoof_sa{};
+        spoof_sa.sin_family = AF_INET;
+        spoof_sa.sin_port = 0;
+        inet_pton(AF_INET, "127.0.0.1", &spoof_sa.sin_addr);
+        if (spoof_fd >= 0 &&
+            bind(spoof_fd, reinterpret_cast<sockaddr*>(&spoof_sa),
+                 sizeof(spoof_sa)) == 0) {
+          std::array<uint8_t, 1024> buf{};
+          while (!stop_spoof.load(std::memory_order_acquire)) {
+            struct pollfd pfd {};
+            pfd.fd = gw_fd;
+            pfd.events = POLLIN;
+            if (poll(&pfd, 1, 20) <= 0) continue;
+            sockaddr_in peer{};
+            socklen_t peer_len = sizeof(peer);
+            const ssize_t n =
+                recvfrom(gw_fd, buf.data(), buf.size(), 0,
+                         reinterpret_cast<sockaddr*>(&peer), &peer_len);
+            if (n > 0) {
+              const std::string reply =
+                  "HTTP/1.1 200 OK\r\n"
+                  "LOCATION: http://127.0.0.2:5001/rootDesc.xml\r\n"
+                  "USN: uuid:spoof::urn:schemas-upnp-org:device:"
+                  "InternetGatewayDevice:2\r\n\r\n";
+              (void)sendto(spoof_fd, reply.data(), reply.size(), 0,
+                           reinterpret_cast<sockaddr*>(&peer), peer_len);
+            }
+          }
+        }
+        if (spoof_fd >= 0) close(spoof_fd);
+      });
+
+      PortMappingClient client("127.0.0.2", closed_pxp_port, 200, gw_port);
+      const auto probe = client.ProbeServices("127.0.0.2", 150);
+      stop_spoof.store(true, std::memory_order_release);
+      spoof_thread.join();
+      assert(probe.upnp == false);
+      assert(probe.upnp_devices.empty());
+    }
+    close(gw_fd);
+  }
+
+  std::cout << "[PASS] TestUpnpSsdpSpoofAndSsrfRejection\n";
+}
+
+void TestSecurityHardeningSuite() {
+  // 1. CWE-297: TLS 1.2+ minimum version, no renegotiation, and strict DNS/IP
+  // SAN verification.
+  {
+    SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+    assert(ctx != nullptr);
+    assert(ConfigureHardenedTlsContext(ctx));
+    assert(SSL_CTX_get_min_proto_version(ctx) == TLS1_2_VERSION);
+    const uint64_t opts = SSL_CTX_get_options(ctx);
+    assert((opts & SSL_OP_NO_TLSv1) != 0);
+    assert((opts & SSL_OP_NO_TLSv1_1) != 0);
+#ifdef SSL_OP_NO_RENEGOTIATION
+    assert((opts & SSL_OP_NO_RENEGOTIATION) != 0);
+#endif
+    SSL_CTX_free(ctx);
+
+    X509* dns_cert = CreateTestCertWithSan("DNS:api.crossdesk.cn");
+    int err = 0;
+    assert(VerifyTlsLeafCertificateHost(
+        dns_cert, ExtractTlsHostFromUri("wss://api.crossdesk.cn:9099/ws"),
+        &err));
+    assert(!VerifyTlsLeafCertificateHost(
+        dns_cert, ExtractTlsHostFromUri("wss://evil.example.com:9099/ws"),
+        &err));
+    assert(err == X509_V_ERR_HOSTNAME_MISMATCH);
+    assert(!VerifyTlsLeafCertificateHost(
+        dns_cert, ExtractTlsHostFromUri("wss://192.0.2.10:9099/ws"), &err));
+    X509_free(dns_cert);
+
+    X509* ip_cert = CreateTestCertWithSan("IP:192.0.2.10,IP:2001:db8::1");
+    assert(VerifyTlsLeafCertificateHost(
+        ip_cert, ExtractTlsHostFromUri("wss://192.0.2.10:9099/"), &err));
+    assert(VerifyTlsLeafCertificateHost(
+        ip_cert, ExtractTlsHostFromUri("wss://[2001:db8::1]:9099/ws"), &err));
+    assert(!VerifyTlsLeafCertificateHost(
+        ip_cert, ExtractTlsHostFromUri("wss://198.51.100.10:9099/"), &err));
+    assert(!VerifyTlsLeafCertificateHost(
+        ip_cert, ExtractTlsHostFromUri("wss://[2001:db8::2]:9099/"), &err));
+    assert(ExtractTlsHostFromUri("").empty());
+    assert(ExtractTlsHostFromUri("wss://api.crossdesk.cn\r\n/").empty());
+    assert(ExtractTlsHostFromUri("wss://[2001:db8::1").empty());
+
+    // TURNS peer identity extraction: supports DNS SNI AND IPv4/IPv6 literals
+    // set via X509_VERIFY_PARAM_set1_ip_asc (RFC 6066 omits SNI for IP literals).
+    SSL_CTX* turn_ctx = SSL_CTX_new(TLS_client_method());
+    assert(turn_ctx != nullptr);
+    {
+      SSL* s_empty = SSL_new(turn_ctx);
+      assert(ExtractSslExpectedPeerUri(s_empty, "turns").empty());
+      SSL_free(s_empty);
+
+      SSL* s_dns = SSL_new(turn_ctx);
+      assert(SSL_set_tlsext_host_name(s_dns, "turn.crossdesk.cn") == 1);
+      assert(ExtractSslExpectedPeerUri(s_dns, "turns") ==
+             "turns://turn.crossdesk.cn");
+      SSL_free(s_dns);
+
+      SSL* s_v4 = SSL_new(turn_ctx);
+      assert(X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(s_v4),
+                                           "192.0.2.10") == 1);
+      const std::string v4_uri = ExtractSslExpectedPeerUri(s_v4, "turns");
+      assert(v4_uri == "turns://192.0.2.10");
+      assert(VerifyTlsLeafCertificateHost(
+          ip_cert, ExtractTlsHostFromUri(v4_uri), &err));
+      SSL_free(s_v4);
+
+      SSL* s_v6 = SSL_new(turn_ctx);
+      assert(X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(s_v6),
+                                           "2001:db8::1") == 1);
+      const std::string v6_uri = ExtractSslExpectedPeerUri(s_v6, "turns");
+      assert(v6_uri == "turns://[2001:db8::1]");
+      assert(VerifyTlsLeafCertificateHost(
+          ip_cert, ExtractTlsHostFromUri(v6_uri), &err));
+      SSL_free(s_v6);
+    }
+    SSL_CTX_free(turn_ctx);
+    X509_free(ip_cert);
+  }
+
+  // 2. SRTP & audio/data plaintext downgrade prevention.
+  {
+    const std::string sdp_with_ad =
+        "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+        "a=x-minirtc-audio-data-srtp:1\r\n";
+    const std::string sdp_without_ad =
+        "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n";
+
+    // Cloud mode: missing fingerprint MUST be rejected when local SRTP is on.
+    auto r_no_fp_cloud = EvaluateSrtpNegotiation(
+        /*local_enable_srtp=*/true, /*remote_has_fingerprint=*/false,
+        sdp_with_ad, /*direct_mode=*/false, false);
+    assert(!r_no_fp_cloud.accepted);
+
+    // Direct mode: missing fingerprint MUST be rejected with direct error.
+    auto r_no_fp_direct = EvaluateSrtpNegotiation(
+        true, false, sdp_with_ad, true, false);
+    assert(!r_no_fp_direct.accepted && r_no_fp_direct.direct_crypto_error);
+
+    // Cloud mode: missing audio/data SRTP MUST be rejected by default.
+    {
+      ScopedEnv env("MINIRTC_ALLOW_LEGACY_PLAINTEXT_AUDIO_DATA", nullptr);
+      auto r_no_ad = EvaluateSrtpNegotiation(true, true, sdp_without_ad, false);
+      assert(!r_no_ad.accepted);
+    }
+    // Cloud mode: explicit opt-in allows legacy audio/data plaintext.
+    {
+      ScopedEnv env("MINIRTC_ALLOW_LEGACY_PLAINTEXT_AUDIO_DATA", "1");
+      auto r_opt_in =
+          EvaluateSrtpNegotiation(true, true, sdp_without_ad, false);
+      assert(r_opt_in.accepted && r_opt_in.enable_srtp &&
+             !r_opt_in.audio_data_srtp);
+      // Direct mode STILL refuses plaintext audio/data even with opt-in!
+      auto r_direct_opt_in =
+          EvaluateSrtpNegotiation(true, true, sdp_without_ad, true);
+      assert(!r_direct_opt_in.accepted && r_direct_opt_in.direct_crypto_error);
+    }
+    // Modern peers (v1.7.x+) with fingerprint + audio/data SRTP succeed.
+    auto r_ok = EvaluateSrtpNegotiation(true, true, sdp_with_ad, false, false);
+    assert(r_ok.accepted && r_ok.enable_srtp && r_ok.audio_data_srtp);
+  }
+
+  // 3. MINIRTC_STUN_FALLBACK=0 blocks third-party TCP STUN endpoints.
+  {
+    ScopedEnv env("MINIRTC_STUN_FALLBACK", "0");
+    assert(!StunFallbackEnabledByEnvironment());
+    std::vector<IceServerEndpoint> configured;
+    IceServerEndpoint self_turn;
+    self_turn.host = "192.0.2.50";
+    self_turn.port = 3478;
+    self_turn.turn = true;
+    configured.push_back(self_turn);
+
+    const auto tcp_eps = BuildTcpStunEndpointsFromServers(
+        configured, StunFallbackEnabledByEnvironment());
+    assert(tcp_eps.size() == 1);
+    assert(tcp_eps[0].host == "192.0.2.50" && tcp_eps[0].port == 3478);
+
+    const auto empty_eps = BuildTcpStunEndpointsFromServers(
+        std::vector<IceServerEndpoint>{}, StunFallbackEnabledByEnvironment());
+    assert(empty_eps.empty());
+
+    const auto fallback_eps = BuildTcpStunEndpointsFromServers(configured, true);
+    assert(fallback_eps.size() > 1);
+  }
+
+  // 4. ICE server config blocks cloud metadata / link-local / unspecified while
+  // preserving RFC 5737 and private self-hosted TURN servers.
+  {
+    IceServerEndpoint ep;
+    assert(!ParseIceServerUrl("turn:169.254.169.254:3478", ep));
+    assert(!ParseIceServerUrl("stun:169.254.0.1:3478", ep));
+    assert(!ParseIceServerUrl("stun:[fe80::1]:3478", ep));
+    assert(!ParseIceServerUrl("stun:[fe80::1%eth0]:3478", ep));
+    assert(!ParseIceServerUrl("stun:0.0.0.0:3478", ep));
+    assert(!ParseIceServerUrl("stun:[::]:3478", ep));
+    assert(!ParseIceServerUrl("turn:[::ffff:169.254.169.254]:3478", ep));
+    assert(!ParseIceServerUrl("stun:224.0.0.1:3478", ep));
+    assert(!ParseIceServerUrl("stun:metadata.google.internal:3478", ep));
+
+    assert(ParseIceServerUrl("stun:192.0.2.1:3478", ep));
+    assert(ParseIceServerUrl("turn:198.51.100.10:3478?transport=tcp", ep));
+    assert(ParseIceServerUrl("turn:10.0.0.5:3478?transport=udp", ep));
+    assert(ParseIceServerUrl("turn:192.168.1.50:3478", ep));
+  }
+
+  // 5. Bounded JSON depth & wire size guard prevents stack-overflow DoS.
+  {
+    assert(IsBoundedJsonPayload("{\"type\":\"login\",\"user_id\":\"123\"}"));
+    // Brackets inside JSON strings do not count toward container depth.
+    std::string quoted_brackets = "{\"s\":\"" + std::string(100, '[') + "\"}";
+    assert(IsBoundedJsonPayload(quoted_brackets));
+
+    std::string depth32 = std::string(32, '[') + std::string(32, ']');
+    assert(IsBoundedJsonPayload(depth32));
+
+    std::string depth33 = std::string(33, '[') + std::string(33, ']');
+    assert(!IsBoundedJsonPayload(depth33));
+
+    std::string deep_dos = std::string(50000, '[') + std::string(50000, ']');
+    assert(!IsBoundedJsonPayload(deep_dos));
+
+    std::string oversized(kMaxSignalingJsonBytes + 1, ' ');
+    assert(!IsBoundedJsonPayload(oversized));
+
+    std::string with_nul = "{\"a\":\"b";
+    with_nul.push_back('\0');
+    with_nul += "\"}";
+    assert(!IsBoundedJsonPayload(with_nul));
+  }
+
+  // 6. TrackedJoin rejects replacement offers once completed/connected while
+  // keeping inbound host offers (id == 0) accepted.
+  {
+    TrackedJoin host_join;
+    assert(host_join.id == 0);
+    assert(host_join.AcceptsOffer("any-viewer"));
+
+    TrackedJoin ctrl_join;
+    ctrl_join.id = 42;
+    ctrl_join.target = "host-1";
+    ctrl_join.deadline = TrackedJoin::Clock::now() + std::chrono::seconds(30);
+    ctrl_join.phase = MiniRtcJoinProgressSubmitted;
+    assert(ctrl_join.AcceptsOffer("host-1"));
+    assert(!ctrl_join.AcceptsOffer("other-host"));
+    ctrl_join.phase = MiniRtcJoinProgressNegotiating;
+    assert(ctrl_join.AcceptsOffer("host-1"));
+    ctrl_join.MarkCompleted();
+    assert(!ctrl_join.AcceptsOffer("host-1"));
+  }
+
+  std::cout << "[PASS] TestSecurityHardeningSuite\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2131,6 +2559,8 @@ int main() {
   TestMockUpnpIgdV2AddAnyAndRelease();
   TestMockUpnpError725PermanentLeaseFallback();
   TestPortMappingNoteNetworkDown();
+  TestUpnpSsdpSpoofAndSsrfRejection();
+  TestSecurityHardeningSuite();
   std::cout << "ALL P2P INFRA TESTS PASSED!\n";
   return 0;
 }

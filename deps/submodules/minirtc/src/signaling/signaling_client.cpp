@@ -1,5 +1,7 @@
 #include "signaling_client.h"
 
+#include "../common/json_guard.h"
+
 #include <array>
 #include <chrono>
 #include <exception>
@@ -117,7 +119,8 @@ int SignalingClient::Exchange(MiniRtcOnSignalExchange callback, void* context,
     const int size =
         callback(stage, wire.data(), wire.size(), response.data(), response.size(), context);
     if (size == 0) return 0;
-    if (size > 0 && static_cast<size_t>(size) <= response.size()) {
+    if (size > 0 && static_cast<size_t>(size) <= response.size() &&
+        IsBoundedJsonPayload(response.data(), static_cast<size_t>(size))) {
       const auto reply = Json::parse(response.data(), response.data() + size, nullptr, false);
       if (reply.is_object() && reply.contains("type") && reply["type"].is_string() &&
           sender.Send(std::string(response.data(), size)) == 0)
@@ -167,6 +170,11 @@ void SignalingClient::Receive(const std::string& wire) {
 }
 
 void SignalingClient::ReceiveImpl(const std::string& wire) {
+  if (!IsBoundedJsonPayload(wire)) {
+    LOG_WARN("Ignored oversized or deeply nested signaling payload: size={}",
+             wire.size());
+    return;
+  }
   auto message = Json::parse(wire, nullptr, false);
   if (message.is_discarded()) return;
   const int exchange = Exchange(callbacks_.exchange, callbacks_.context,
@@ -242,7 +250,8 @@ int SignalingClient::Send(const std::string& wire) {
 
 int SignalingClient::SendApplication(const char* data, size_t size) {
   if (!data || !size || !socket_ || socket_->GetStatus() != WsOpened) return -1;
-  if (options_.announcements && size <= 8192) {
+  if (options_.announcements && size <= 8192 &&
+      IsBoundedJsonPayload(data, size, 8192)) {
     Json reply, wire;
     if (options_.announcements->Request(Json::parse(data, data + size, nullptr, false), reply, wire)) {
       if (!wire.is_null() && Send(wire.dump()) != 0) return -1;
