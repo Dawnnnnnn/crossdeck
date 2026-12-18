@@ -5,6 +5,7 @@
 #include <d3d10_1.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <strmif.h>
 #include <wmcodecdsp.h>
 
 #include <algorithm>
@@ -269,6 +270,7 @@ class D3D11VideoDecoder::Impl {
 
   HRESULT Initialize(Mode mode = Mode::Hardware) {
     Reset();
+    av1_buffered_frames_streak_ = 0;
     if (FAILED(worker_.Status())) return worker_.Status();
     HRESULT hr;
     if (mode != Mode::SoftwareHevc) {
@@ -323,6 +325,13 @@ class D3D11VideoDecoder::Impl {
     if (SUCCEEDED(hr)) {
       attributes->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE);
       attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
+    }
+    ComPtr<ICodecAPI> codec_api;
+    if (SUCCEEDED(decoder_.As(&codec_api))) {
+      VARIANT low_latency{};
+      low_latency.vt = VT_BOOL;
+      low_latency.boolVal = VARIANT_TRUE;
+      codec_api->SetValue(&CODECAPI_AVLowLatencyMode, &low_latency);
     }
     if (mode != Mode::SoftwareHevc) {
       if (FAILED(hr)) return hr;
@@ -537,7 +546,22 @@ class D3D11VideoDecoder::Impl {
     if (FAILED(hr)) return hr;
     timestamps_[time] = {frame.CapturedTimestamp(), frame.ReceivedTimestamp()};
     if (timestamps_.size() > 64) return MF_E_NOTACCEPTING;
-    return ReadFrames(output);
+    const HRESULT read_hr = ReadFrames(output);
+    if (SUCCEEDED(read_hr) && codec_ == VideoCodecType::AV1) {
+      // Some Windows AV1 Video Extension builds ignore low-latency flags and
+      // hold 4-8 frames in an internal FIFO (+67-133 ms constant lag). Detect
+      // sustained multi-frame retention and fall back to zero-delay dav1d.
+      if (timestamps_.size() >= 4) {
+        if (++av1_buffered_frames_streak_ >= 12) {
+          LOG_WARN("D3D11VA AV1 decoder retained {} buffered frames across {} consecutive inputs; switching to low-latency dav1d",
+                   timestamps_.size(), av1_buffered_frames_streak_);
+          return MF_E_NOTACCEPTING;
+        }
+      } else {
+        av1_buffered_frames_streak_ = 0;
+      }
+    }
+    return read_hr;
   }
 
   bool StartSoftwareHevc(HRESULT hardware_error) {
@@ -580,6 +604,7 @@ class D3D11VideoDecoder::Impl {
 
   int StartFallback() {
     Reset();
+    av1_buffered_frames_streak_ = 0;
     if (codec_ == VideoCodecType::AV1)
       fallback_ = std::make_unique<Dav1dAv1Decoder>(clock_, native_output_);
     else
@@ -595,6 +620,7 @@ class D3D11VideoDecoder::Impl {
   const VideoCodecType codec_;
   Av1Sequence av1_sequence_;
   bool av1_needs_config_ = true;
+  unsigned av1_buffered_frames_streak_ = 0;
   bool initialized_ = false;
   Mode hevc_mode_ = Mode::Hardware;
   bool hevc_needs_key_ = false;

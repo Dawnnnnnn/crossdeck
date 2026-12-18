@@ -269,7 +269,18 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       av1.idrPeriod = encodeConfig.gopLength;
       av1.tier = NV_ENC_TIER_AV1_0;
       av1.level = level.number ? level.Index() : NV_ENC_LEVEL_AV1_AUTOSELECT;
+      // Low-latency AV1: single reference frame, no CBR padding, uniform tiles
+      // for parallel zero-delay software/hardware decoding, and tight VBV.
+      av1.maxNumRefFramesInDPB = 1;
+      av1.numFwdRefs = NV_ENC_NUM_REF_FRAMES_1;
+      av1.enableBitstreamPadding = 0;
+      av1.enableCustomTileConfig = 0;
+      av1.numTileColumns = frame_width_ >= 1280 ? 2 : 1;
+      av1.numTileRows = frame_height_ >= 720 ? 2 : 1;
       encodeConfig.rcParams.enableMinQP = encodeConfig.rcParams.enableMaxQP = 0;
+      if (desktop) {
+        ConfigureDesktopBuffer(encodeConfig.rcParams, max_fps_);
+      }
       av1_sequence_ = {};
     } else if (codec_ == VideoCodecType::H265) {
       auto& hevc = encodeConfig.encodeCodecConfig.hevcConfig;
@@ -609,6 +620,10 @@ int NvidiaVideoEncoder::ReconfigureRate(uint32_t bitrate, uint32_t fps,
   if (UsesDesktopFrameBudget()) {
     encode_config.rcParams.maxQP.qpInterP = max_delta_qp;
     ConfigureDesktopBuffer(encode_config.rcParams, fps);
+  } else if (codec_ == VideoCodecType::AV1 &&
+             initial_config_.video_content_type ==
+                 MiniRtcVideoContentTypeScreenContent) {
+    ConfigureDesktopBuffer(encode_config.rcParams, fps);
   }
   reconfig_params.reInitEncodeParams = init_params;
   reconfig_params.forceIDR = 0;
@@ -625,19 +640,35 @@ int NvidiaVideoEncoder::ReconfigureRate(uint32_t bitrate, uint32_t fps,
 }
 
 bool NvidiaVideoEncoder::SupportsInputFrameRateUpdates() const {
-  return fallback_ ? fallback_->SupportsInputFrameRateUpdates() : UsesDesktopFrameBudget();
+  if (fallback_) return fallback_->SupportsInputFrameRateUpdates();
+  return UsesDesktopFrameBudget() ||
+         (codec_ == VideoCodecType::AV1 &&
+          initial_config_.video_content_type ==
+              MiniRtcVideoContentTypeScreenContent);
 }
 
 bool NvidiaVideoEncoder::PrefersAdmissionFrameRate() const {
-  return fallback_ ? fallback_->PrefersAdmissionFrameRate() : UsesDesktopFrameBudget();
+  if (fallback_) return fallback_->PrefersAdmissionFrameRate();
+  return UsesDesktopFrameBudget() ||
+         (codec_ == VideoCodecType::AV1 &&
+          initial_config_.video_content_type ==
+              MiniRtcVideoContentTypeScreenContent);
 }
 
 int NvidiaVideoEncoder::SetInputFrameRate(int fps) {
   if (fallback_) return fallback_->SetInputFrameRate(fps);
-  if (!encoder_ || !UsesDesktopFrameBudget() || fps <= 0) return -1;
+  const bool desktop_av1 =
+      codec_ == VideoCodecType::AV1 &&
+      initial_config_.video_content_type == MiniRtcVideoContentTypeScreenContent;
+  if (!encoder_ || (!UsesDesktopFrameBudget() && !desktop_av1) || fps <= 0)
+    return -1;
   // A temporary admission dip must not give a single picture the budget
   // of a long idle interval when motion resumes.
-  const uint32_t rate = std::min(initial_config_.max_frame_rate, std::max(30, fps));
+  uint32_t rate = std::min(initial_config_.max_frame_rate, std::max(30, fps));
+  if (codec_ == VideoCodecType::AV1) {
+    rate = static_cast<uint32_t>(initial_config_.av1_level.FrameRate(
+        frame_width_, frame_height_, static_cast<int>(rate)));
+  }
   if (rate == admission_fps_) return 0;
   if (rate != max_fps_ && ReconfigureRate(average_bitrate_, rate, max_delta_qp_) != 0)
     return -1;
@@ -650,9 +681,10 @@ int NvidiaVideoEncoder::DesktopDeltaFrameRate(int media_bps) const {
   // Read only immutable codec state and the published fallback here.
   if (std::atomic_load(&fallback_)) return 0;
   // Reserve more bits for scrolling text in AVC. At 30 updates/s the
-  // nominal delta budgets are 1.8 Mbps for AVC and 1.2 Mbps for HEVC.
+  // nominal delta budgets are 1.8 Mbps for AVC and 1.2 Mbps for HEVC/AV1.
   if (codec_ == VideoCodecType::H264) return std::min(30, media_bps / 60000);
-  if (codec_ == VideoCodecType::H265) return std::min(30, media_bps / 40000);
+  if (codec_ == VideoCodecType::H265 || codec_ == VideoCodecType::AV1)
+    return std::min(30, media_bps / 40000);
   return 0;
 }
 

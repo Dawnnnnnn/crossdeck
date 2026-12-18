@@ -108,7 +108,8 @@ class WindowsCaptureEncoder final : public MediaCodec {
   std::function<void()> PrepareFrameRateLimitUpdate(int fps) override {
     if (!using_capture_adapter_ || using_amf_ || fps <= 0 || fps > 240 ||
         config_.video_content_type != MiniRtcVideoContentTypeScreenContent ||
-        (codec_ != VideoCodecType::H264 && codec_ != VideoCodecType::H265) ||
+        (codec_ != VideoCodecType::H264 && codec_ != VideoCodecType::H265 &&
+         codec_ != VideoCodecType::AV1) ||
         D3D11AdapterVendorId(observed_device_.Get()) != kIntelAdapterVendorId)
       return {};
     auto intel = std::static_pointer_cast<WmfVideoEncoder>(Active());
@@ -199,7 +200,19 @@ class WindowsCaptureEncoder final : public MediaCodec {
     last_texture_ = Clock::now();
     ComPtr<ID3D11Device> device;
     texture->GetDevice(&device);
-    if (device.Get() == observed_device_.Get()) return;
+    if (device.Get() == observed_device_.Get()) {
+      // Keep software fallback encoders (e.g., SVT-AV1 on GPUs without HW AV1
+      // encode) on the CPU capture path instead of bouncing back to D3D11 NV12
+      // textures and stalling the encode thread on synchronous readback.
+      if (!using_capture_adapter_) {
+        auto active = Active();
+        if (!active || !active->SupportsNativeFrameInput(MiniRtcNativeVideoFrameD3D11Nv12)) {
+          if (auto feedback = D3D11CaptureFeedback::Find(device.Get()))
+            feedback->RequestCpuFrames();
+        }
+      }
+      return;
+    }
     observed_device_ = device;  // Retry a failed probe only on a new capture device.
     if (UsesCaptureAdapterMft(D3D11AdapterVendorId(device.Get()))) {
       if (ActivateCaptureAdapter(device.Get(), w, h, true)) return;
@@ -208,6 +221,12 @@ class WindowsCaptureEncoder final : public MediaCodec {
       LOG_WARN("Capture-adapter MFT unavailable; using the default Windows encoder");
     }
     if (using_capture_adapter_) RestoreDefault(w, h);
+    auto active = Active();
+    if (!using_capture_adapter_ &&
+        (!active || !active->SupportsNativeFrameInput(MiniRtcNativeVideoFrameD3D11Nv12))) {
+      if (auto feedback = D3D11CaptureFeedback::Find(device.Get()))
+        feedback->RequestCpuFrames();
+    }
   }
 
   bool ActivateCaptureAdapter(ID3D11Device* device, int w, int h, bool try_amf) {

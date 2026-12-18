@@ -1,6 +1,7 @@
 #include "svt_av1_encoder.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <new>
 
@@ -13,8 +14,23 @@
 namespace minirtc {
 namespace {
 
-constexpr int64_t kMinBitrateKeyFrameIntervalMs = 2000;
+constexpr int64_t kSevereBitrateDropKeyFrameIntervalMs = 2000;
+constexpr int64_t kMaterialBitrateChangeKeyFrameIntervalMs = 5000;
 constexpr int kMaxSvtBitrateBps = 100'000'000;
+
+bool ShouldForceBitrateChangeKeyFrame(int applied_bitrate, int target_bitrate,
+                                      int64_t elapsed_ms) {
+  if (applied_bitrate <= 0 || target_bitrate == applied_bitrate) return false;
+  // Severe congestion drop (>=50% reduction): react promptly after 2s.
+  if (static_cast<int64_t>(target_bitrate) * 2 <= applied_bitrate) {
+    return elapsed_ms >= kSevereBitrateDropKeyFrameIntervalMs;
+  }
+  // Ignore small BWE fluctuations (<20%) so software AV1 does not stall every
+  // couple seconds emitting expensive IDR frames.
+  const int64_t diff = std::abs(static_cast<int64_t>(target_bitrate) - applied_bitrate);
+  if (diff * 5 < applied_bitrate) return false;
+  return elapsed_ms >= kMaterialBitrateChangeKeyFrameIntervalMs;
+}
 
 }  // namespace
 
@@ -111,14 +127,34 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
   config.rate_control_mode = SVT_AV1_RC_MODE_CBR;
   config.pred_structure = SVT_AV1_PRED_LOW_DELAY_B;
   config.look_ahead_distance = 0;
+  config.hierarchical_levels = 0;
+  config.enable_dg = false;
+  config.scene_change_detection = 0;
+  config.enable_tf = 0;
+  config.enable_tpl_la = 0;
+  config.recode_loop = 0;
+  config.cdef_level = 0;
+  config.enable_restoration_filtering = 0;
+  config.enable_mfmv = 0;
+  config.fast_decode = 2;
+  // Partition high-res frames into tiles so both SVT-AV1 and multi-threaded
+  // zero-delay decoders (dav1d max_frame_delay=1 / HW decoders) scale across
+  // cores without dropping below 256px tile dimensions on small frames.
+  config.tile_columns = frame_width_ >= 1280 ? 2 : (frame_width_ >= 640 ? 1 : 0);
+  config.tile_rows = frame_height_ >= 720 ? 1 : 0;
   config.target_bit_rate = target_bitrate_;
   config.over_shoot_pct =
       EncoderOvershootPercent(target_bitrate_, max_bitrate_);
+  config.starting_buffer_level_ms = 60;
+  config.optimal_buffer_level_ms = 60;
+  config.maximum_buffer_size_ms = 120;
   config.max_qp_allowed = 60;
   config.min_qp_allowed = 10;
   config.intra_period_length = key_frame_interval_;
+  // Content-adaptive screen content mode (2) avoids forcing expensive IntraBC
+  // hash searches across full-motion video/game streams while keeping text crisp.
   config.screen_content_mode =
-      video_content_type_ == MiniRtcVideoContentTypeScreenContent ? 1 : 0;
+      video_content_type_ == MiniRtcVideoContentTypeScreenContent ? 2 : 0;
   // config.intra_refresh_type = SVT_AV1_KF_REFRESH;
   if (level_.number) {
     config.level = level_.number;
@@ -216,13 +252,15 @@ int SvtAv1Encoder::Encode(
                    (key_frame_interval_ > 0 && seq_ % key_frame_interval_ == 0);
 
   // SVT 3.0.2 copies RATE_CHANGE_EVENT during send_picture and applies it
-  // only on a key frame. Coalesce requests between key frames.
+  // only on a key frame. Apply immediately on already-scheduled key frames,
+  // and only force an extra key frame on material bitrate shifts.
   SvtAv1RateInfo rate_info{};
   EbPrivDataNode rate_event{RATE_CHANGE_EVENT, &rate_info, sizeof(rate_info),
                             nullptr};
+  const int64_t since_last_key_ms = clock_->CurrentTimeMs() - last_key_frame_ms_;
   if (target_bitrate_ != applied_bitrate_ &&
-      (key_frame || clock_->CurrentTimeMs() - last_key_frame_ms_ >=
-                        kMinBitrateKeyFrameIntervalMs)) {
+      (key_frame || ShouldForceBitrateChangeKeyFrame(
+                        applied_bitrate_, target_bitrate_, since_last_key_ms))) {
     rate_info.target_bit_rate = target_bitrate_;
     input.p_app_private = &rate_event;
     key_frame = true;

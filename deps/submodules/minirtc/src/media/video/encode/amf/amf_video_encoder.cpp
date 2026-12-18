@@ -14,6 +14,7 @@
 #include <core/Buffer.h>
 #include <core/Factory.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 
@@ -188,6 +189,13 @@ class AmfVideoEncoder final : public MediaCodec {
     if (!component_ || component_->SetProperty(properties_.bitrate, amf_int64(bitrate)) != AMF_OK)
       return -1;
     config_.init_bitrate = bitrate;
+    if (codec_ == VideoCodecType::AV1 &&
+        config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {
+      const amf_int64 vbv_bits = std::max<amf_int64>(
+          200'000, (static_cast<int64_t>(bitrate) * 5) /
+                       (2 * std::clamp(frame_rate_, 15, 240)));
+      component_->SetProperty(AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, vbv_bits);
+    }
     return 0;
   }
 
@@ -391,6 +399,20 @@ class AmfVideoEncoder final : public MediaCodec {
                        amf_int64(AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE_NO_RESTRICTIONS))) return false;
       if (config_.av1_level.number && !SetProperty(component, AMF_VIDEO_ENCODER_AV1_LEVEL,
                                                  amf_int64(config_.av1_level.Index()))) return false;
+      // Best-effort low-latency AV1 tuning: speed preset, single ref frame,
+      // multi-tile output for parallel decoding, and tight 2.5-frame VBV.
+      SetProperty(component, AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET,
+                  amf_int64(AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_SPEED));
+      SetProperty(component, AMF_VIDEO_ENCODER_AV1_MAX_NUM_REFRAMES, amf_int64(1));
+      if (width >= 1280 && height >= 720) {
+        SetProperty(component, AMF_VIDEO_ENCODER_AV1_TILES_PER_FRAME, amf_int64(4));
+      }
+      if (config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {
+        const amf_int64 vbv_bits = std::max<amf_int64>(
+            200'000, (static_cast<int64_t>(bitrate) * 5) /
+                         (2 * std::clamp(fps, 15, 240)));
+        SetProperty(component, AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, vbv_bits);
+      }
     }
     result = component->Init(amf::AMF_SURFACE_NV12, width, height);
     if (result != AMF_OK) {

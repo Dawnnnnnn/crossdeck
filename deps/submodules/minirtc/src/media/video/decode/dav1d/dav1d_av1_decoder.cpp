@@ -1,5 +1,7 @@
 #include "dav1d_av1_decoder.h"
 
+#include <algorithm>
+#include <thread>
 #include <utility>
 
 #include "log.h"
@@ -84,7 +86,9 @@ int Dav1dAv1Decoder::Init() {
   Dav1dSettings s;
   dav1d_default_settings(&s);
 
-  s.n_threads = std::max(2, 8);
+  const unsigned hw_threads = std::thread::hardware_concurrency();
+  s.n_threads =
+      hw_threads > 0 ? static_cast<int>(std::clamp(hw_threads, 2u, 12u)) : 8;
   s.max_frame_delay = 1;  // For low latency decoding.
   s.all_layers = 0;       // Don't output a frame for every spatial layer.
   // Limit max frame size to avoid OOM'ing fuzzers. crbug.com/325284120.

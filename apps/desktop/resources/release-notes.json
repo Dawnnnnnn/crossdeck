@@ -1,6 +1,10 @@
 {
   "zh-CN": [
-    "1.7.13-8 更新内容",
+    "1.7.13-9 更新内容",
+    "大幅优化 AV1 软编延迟与帧率：将 SVT-AV1 切换为自适应屏内容模式（避免全屏视频/直播触发重型全局块匹配），启用多核 Tile 切分与 fast_decode=2，关闭高开销环路滤波与二次重编、收紧 CBR 缓冲至 60/120ms，并增加码率防抖阈值（消除每 2 秒微小波动即强制插关键帧的卡顿）。",
+    "消除 Windows DXGI 回退 AV1 软编时的无效 GPU 同步回读；优化 dav1d 按 CPU 核数自适应多线程解码，并为 Android MediaCodec 解码器启用高频防降频与 1ms 轮询排空。",
+    "全平台补齐 AV1 硬件编解码低延迟能力：NVIDIA NVENC AV1 接入 2.5 帧紧致 VBV、2×2 Tile 与单参考帧；Intel QSV / WMF 与 AMD AMF AV1 启用速度优先预设、单参考帧与低突发缓冲；Windows D3D11VA AV1 硬解补齐 ICodecAPI 低延迟开关并支持多帧积压自动切换至零延迟 dav1d；macOS VideoToolbox 解码开启实时模式。",
+    "1.7.13-8 历史更新",
     "修复画面模糊问题，默认策略恢复为「画质优先（锁定原生分辨率）」：撤回强制使用「平衡」自动降分辨率的变更，并在桌面端、Android、iOS、鸿蒙及 CLI 重新恢复画质优先 / 平衡 / 帧率优先三种画面偏好选项与按设备持久化记忆。",
     "恢复默认起步码率并收紧软件编码画质下限：将 P2P 直连默认起步码率由 300 kbps 恢复至 2.5 Mbps、中继默认起步码率恢复至 1.5 Mbps，同时将 OpenH264 最大量化值从 44 收紧回 34，显著消除刚连接、切换显示器或轻微网络波动时的文字发糊现象。",
     "完整保留 1.7.13-7 全部 P2P 低延迟、Windows WGC GPU 零拷贝、最新帧优先渲染与 250Hz 相对鼠标优化，以及 Windows 锁键同步、多屏/DPI 指针偏移修复、NVENC 锐化恢复与 Intel QSV H.265 稳定性改进。",
@@ -31,7 +35,11 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-8",
+    "What’s New in 1.7.13-9",
+    "Significantly improved AV1 software encoding latency and frame rate: switched SVT-AV1 to content-adaptive screen mode (preventing heavy IntraBC stalls on video/live streams), enabled multi-core tile partitioning and fast_decode=2, disabled costly loop filters and recode loops, tightened CBR buffers to 60/120ms, and debounced bitrate-change keyframes to stop periodic 2-second stalls.",
+    "Eliminated redundant DXGI GPU-to-CPU readback stalls on Windows when falling back to CPU AV1 encoding; tuned dav1d thread scaling to host CPU cores; added operating-rate boost (with safe fallback) and 1ms output drain polling for Android MediaCodec decoders.",
+    "Unified hardware AV1 low-latency tuning across platforms: added tight 2.5-frame VBV, 2×2 tiles, single-reference DPB, and dynamic admission FPS to NVENC AV1; tuned Intel QSV/WMF and AMD AMF AV1 for speed, single reference, and low burst; added ICodecAPI low-latency and multi-frame buffering auto-fallback to dav1d in Windows D3D11VA; enabled RealTime mode for macOS VideoToolbox decoding.",
+    "Earlier in 1.7.13-8",
     "Fixed blurry video by restoring Quality Priority (native resolution) as the default policy: reverted the forced Balanced auto-downscaling change and restored the three video preference modes (Quality Priority / Balanced / Frame Rate Priority) with per-device persistence across Desktop, Android, iOS, HarmonyOS, and CLI.",
     "Restored default starting bitrates and sharper software H.264 quantization: raised default starting estimates from 300 kbps back to 2.5 Mbps (direct P2P) and 1.5 Mbps (relay), and tightened OpenH264 max QP from 44 back to 34 to prevent blurry text on connect, monitor switches, or brief jitter.",
     "Retained all 1.7.13-7 P2P low-latency, Windows WGC D3D11 NV12 GPU zero-copy, newest-frame-first rendering, and 250Hz game-mode mouse optimizations alongside Windows lock-key sync, multi-monitor/DPI cursor fixes, NVENC crisp text recovery, and Intel QSV H.265 stability fixes.",
@@ -62,7 +70,11 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-8 更新內容",
+    "1.7.13-9 更新內容",
+    "大幅最佳化 AV1 軟體編碼延遲與幀率：將 SVT-AV1 改為自適應螢幕內容模式，啟用多核 Tile 切分與 fast_decode=2、關閉高耗時濾波與重編、收緊 CBR 緩衝至 60/120ms，並加入位元率防抖機制以消除每 2 秒強制關鍵影格卡頓。",
+    "消除 Windows DXGI 退回 AV1 軟編時的無效 GPU 同步回讀；最佳化 dav1d 依 CPU 核心數自適應多執行緒解碼，並為 Android MediaCodec 啟用高頻防降頻與 1ms 輸出排空。",
+    "補齊全平台 AV1 硬體編解碼低延遲：NVENC AV1 納入 2.5 影格緊緻 VBV、2×2 Tile 與單參考影格；Intel QSV/WMF 與 AMD AMF AV1 啟用速度優先預設與低突發緩衝；Windows D3D11VA 補齊 ICodecAPI 低延遲並支援多影格積壓自動切換 dav1d；macOS VideoToolbox 解碼啟用即時模式。",
+    "1.7.13-8 歷史更新",
     "修正畫面模糊問題，預設策略恢復為「畫質優先（保持原生解析度）」：撤回強制使用「平衡」自動降解析度的變更，並在桌面端、Android、iOS、鴻蒙與 CLI 恢復畫質優先／平衡／幀率優先三種畫面偏好選項與裝置記憶。",
     "恢復預設起步位元率並收緊軟體編碼畫質下限：將 P2P 直連起步位元率從 300 kbps 恢復為 2.5 Mbps、中繼恢復為 1.5 Mbps，並將 OpenH264 最大量化值從 44 調回 34，避免剛連線、切換螢幕或輕微網路波動時文字變糊。",
     "完整保留 1.7.13-7 全部 P2P 低延遲、Windows WGC GPU 零拷貝、最新影格優先渲染與 250Hz 遊戲滑鼠最佳化，以及 Windows 鎖定鍵同步、多螢幕游標修正與 Intel QSV H.265 穩定性改進。",
@@ -93,7 +105,11 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-8",
+    "Что нового в версии 1.7.13-9",
+    "Значительно снижена задержка и повышена частота кадров программного кодирования AV1: SVT-AV1 переведён в адаптивный режим экранного контента, включены тайлы, fast_decode=2, плотный буфер CBR 60/120 мс и подавление лишних ключевых кадров каждые 2 секунды.",
+    "Устранено лишнее обратное чтение GPU DXGI при откате к программному AV1 в Windows; добавлен адаптивный подбор потоков dav1d и повышенная рабочая частота с 1 мс опросом вывода для Android MediaCodec.",
+    "Оптимизировано аппаратное кодирование и декодирование AV1 на всех платформах: NVENC, Intel QSV/WMF и AMD AMF получили низколатентные пресеты, 1 опорный кадр и плотный VBV; в Windows D3D11VA добавлен ICodecAPI low-latency с автопереключением на dav1d при буферизации, а в macOS VideoToolbox — режим RealTime.",
+    "Ранее в 1.7.13-8",
     "Исправлено размытие изображения: возвращён режим «Приоритет качества» (исходное разрешение) по умолчанию вместо принудительного автоматического понижения разрешения, а выбор из трёх режимов приоритета снова доступен и сохраняется по устройствам на всех платформах.",
     "Восстановлены стартовые битрейты 2,5 Мбит/с для прямого P2P и 1,5 Мбит/с для ретрансляции (вместо 300 Кбит/с), а максимальный QP программного кодировщика OpenH264 снижен с 44 до 34 для чёткого текста при подключении и переключении мониторов.",
     "Сохранены все улучшения низкой задержки и GPU-конвейера без копирования из версии 1.7.13-7, а также исправления синхронизации клавиш, координат курсора в Windows, NVENC и Intel QSV H.265.",
@@ -124,6 +140,10 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-9 の更新内容",
+    "AV1 ソフトウェアエンコードの遅延とフレームレートを大幅に改善しました。SVT-AV1 を適応型スクリーンモードへ切り替え、マルチコアタイル分割・fast_decode=2・低遅延 CBR バッファ（60/120ms）および 2 秒ごとの不要なキーフレーム抑止を導入しました。",
+    "Windows で AV1 ソフトエンコードへフォールバックした際の無駄な DXGI GPU リードバックを解消し、dav1d のスレッド数自動最適化と Android MediaCodec の動作クロック維持・1ms 出力ポーリングを追加しました。",
+    "各プラットフォームの AV1 ハードウェア低遅延設定を統一しました（NVENC の 2.5 フレーム VBV・2×2 タイル・単一参照、Intel QSV/WMF・AMD AMF の高速プリセット、Windows D3D11VA の ICodecAPI 低遅延および滞留時の dav1d 自動切替、macOS VideoToolbox の RealTime 有効化）。",
     "1.7.13-8 の更新内容",
     "映像がぼやける問題を修正し、既定の制御を「画質優先（ネイティブ解像度維持）」に戻しました。強制的な自動解像度低下を撤回し、デスクトップ・Android・iOS・HarmonyOS・CLI で 3 つの優先モード選択とデバイス別保存を復元しています。",
     "初期ビットレートを 300 kbps から P2P 直結 2.5 Mbps・リレー 1.5 Mbps に戻し、OpenH264 ソフトウェアエンコードの最大 QP を 44 から 34 に引き締めることで、接続直後や画面切替時の文字のにじみを解消しました。",
@@ -155,7 +175,11 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-8 업데이트 내용",
+    "1.7.13-9 업데이트 내용",
+    "AV1 소프트웨어 인코딩 지연과 프레임 속도를 크게 개선했습니다. SVT-AV1을 적응형 화면 모드로 전환하고 멀티코어 타일 분할, fast_decode=2, 60/120ms 저지연 CBR 버퍼 및 2초 주기 불필요한 키프레임 억제를 적용했습니다.",
+    "Windows에서 AV1 소프트웨어 인코딩으로 폴백할 때 발생하던 불필요한 DXGI GPU 리드백을 제거하고, dav1d CPU 코어별 스레드 자동 조정 및 Android MediaCodec 고주파 동작·1ms 출력 폴링을 추가했습니다.",
+    "전 플랫폼 AV1 하드웨어 저지연 튜닝을 통일했습니다(NVENC 2.5프레임 VBV·2×2 타일·단일 참조, Intel QSV/WMF 및 AMD AMF 고속 프리셋, Windows D3D11VA ICodecAPI 저지연 및 버퍼 누적 시 dav1d 자동 전환, macOS VideoToolbox RealTime 활성화).",
+    "1.7.13-8 이전 업데이트",
     "화면이 흐려지는 문제를 해결하고 기본 정책을 ‘화질 우선(원본 해상도 유지)’으로 복원했습니다. 강제 자동 해상도 축소를 되돌리고 데스크톱·Android·iOS·HarmonyOS·CLI 전반에 세 가지 우선 모드 선택과 기기별 저장을 복구했습니다.",
     "초기 비트레이트를 300 kbps에서 P2P 직결 2.5 Mbps / 중계 1.5 Mbps로 복원하고 OpenH264 최대 QP를 44에서 34로 조여 연결 직후나 모니터 전환 시 글자가 번지는 현상을 방지했습니다.",
     "1.7.13-7의 모든 P2P 저지연·Windows WGC GPU 제로카피·최신 프레임 우선 렌더링·250Hz 상대 마우스 최적화와 Windows 잠금 키 동기화·커서 좌표 수정·Intel QSV H.265 안정화 개선은 그대로 유지됩니다.",
@@ -186,7 +210,11 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-8",
+    "Neuerungen in 1.7.13-9",
+    "Latenz und Bildrate der AV1-Softwarekodierung deutlich verbessert: SVT-AV1 nutzt nun den adaptiven Bildschirmmodus, Multi-Core-Kacheln, fast_decode=2, einen knappen 60/120-ms-CBR-Puffer sowie Entprellung gegen unnötige Keyframes alle 2 Sekunden.",
+    "Überflüssiges DXGI-GPU-Rücklesen beim AV1-Software-Fallback unter Windows beseitigt, dav1d-Threads an CPU-Kerne angepasst sowie Operating-Rate-Boost und 1-ms-Ausgabeabfrage für Android MediaCodec ergänzt.",
+    "Hardware-AV1-Latenz plattformübergreifend vereinheitlicht: straffes VBV, 2×2-Kacheln und Einzelreferenz für NVENC, Speed-Presets für Intel QSV/WMF und AMD AMF, ICodecAPI-Low-Latency samt Auto-Fallback auf dav1d bei D3D11VA-Pufferung sowie RealTime-Modus für macOS VideoToolbox.",
+    "Früher in 1.7.13-8",
     "Unscharfe Bilddarstellung behoben und „Qualitätspriorität“ (native Auflösung) wieder als Standard aktiviert: Die erzwungene automatische Auflösungsskalierung wurde zurückgenommen und die drei Prioritätsmodi samt gerätebezogener Speicherung auf allen Plattformen wiederhergestellt.",
     "Startbitraten von 300 kbit/s wieder auf 2,5 Mbit/s (P2P direkt) und 1,5 Mbit/s (Relay) angehoben sowie OpenH264 Max-QP von 44 auf 34 gestrafft, damit Text beim Verbinden und Monitorwechsel scharf bleibt.",
     "Alle P2P-Niedriglatenz-, Windows-WGC-GPU-Zero-Copy-, Neuestes-Bild-Rendering- und 250-Hz-Mausoptimierungen aus 1.7.13-7 sowie Windows-Eingabe- und Encoder-Korrekturen bleiben vollständig erhalten.",
@@ -217,7 +245,11 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la version 1.7.13-8",
+    "Nouveautés de la version 1.7.13-9",
+    "Latence et fluidité de l’encodage logiciel AV1 nettement améliorées : passage de SVT-AV1 en mode écran adaptatif, tuiles multicœurs, fast_decode=2, tampon CBR serré de 60/120 ms et filtrage des images clés forcées toutes les 2 secondes.",
+    "Suppression des relectures GPU DXGI inutiles lors du repli logiciel AV1 sous Windows, adaptation automatique des threads dav1d et ajout d’operating-rate avec interrogation de sortie à 1 ms pour Android MediaCodec.",
+    "Harmonisation matérielle AV1 faible latence : VBV 2,5 images, tuiles 2×2 et référence unique sur NVENC, préréglages rapides sur Intel QSV/WMF et AMD AMF, ICodecAPI faible latence avec bascule automatique vers dav1d sur D3D11VA et mode RealTime sur macOS VideoToolbox.",
+    "Précédemment dans 1.7.13-8",
     "Correction de l’image floue en rétablissant « Priorité à la qualité » (résolution native) par défaut : retrait de la réduction automatique forcée et rétablissement des trois modes de priorité vidéo avec mémorisation par appareil sur ordinateur, mobile et CLI.",
     "Rétablissement des débits initiaux de 300 kbit/s à 2,5 Mbit/s (P2P direct) et 1,5 Mbit/s (relais), et resserrement du QP maximal OpenH264 de 44 à 34 pour garder un texte net dès la connexion et lors des changements d’écran.",
     "Conservation de toutes les optimisations faible latence P2P, capture GPU zéro copie Windows WGC, rendu dernière image et souris 250 Hz de la version 1.7.13-7, ainsi que des correctifs Windows, NVENC et Intel QSV H.265.",
@@ -248,7 +280,11 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-8",
+    "Novedades de la versión 1.7.13-9",
+    "Gran mejora de latencia y fluidez en la codificación AV1 por software: SVT-AV1 pasa a modo de pantalla adaptativo, activa mosaicos multinúcleo, fast_decode=2, búfer CBR ajustado de 60/120 ms y filtro contra fotogramas clave innecesarios cada 2 segundos.",
+    "Se eliminaron las lecturas innecesarias de GPU DXGI al pasar a AV1 por software en Windows, se ajustaron los hilos de dav1d al número de núcleos y se añadió impulso de operating-rate con sondeo de 1 ms en Android MediaCodec.",
+    "Ajuste unificado de baja latencia en hardware AV1: VBV de 2,5 fotogramas, mosaicos 2×2 y referencia única en NVENC; perfil rápido en Intel QSV/WMF y AMD AMF; ICodecAPI de baja latencia con cambio automático a dav1d en D3D11VA y modo RealTime en macOS VideoToolbox.",
+    "Anteriormente en 1.7.13-8",
     "Se corrigió la imagen borrosa restaurando «Prioridad de calidad» (resolución nativa) como valor predeterminado: se revirtió el escalado automático forzado y se recuperaron los tres modos de preferencia de vídeo con guardado por dispositivo en escritorio, móvil y CLI.",
     "Se restauraron las tasas de bits iniciales de 300 kbps a 2,5 Mbps (P2P directo) y 1,5 Mbps (retransmisión) y se ajustó el QP máximo de OpenH264 de 44 a 34 para evitar texto borroso al conectar o cambiar de monitor.",
     "Se mantienen todas las mejoras de baja latencia P2P, captura GPU sin copia Windows WGC, renderizado del fotograma más reciente y ratón a 250 Hz de 1.7.13-7 junto con las correcciones de Windows, NVENC e Intel QSV H.265.",
@@ -279,7 +315,11 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-8",
+    "Novidades da versão 1.7.13-9",
+    "Latência e taxa de quadros da codificação AV1 por software muito melhores: SVT-AV1 mudou para modo de tela adaptativo, com tiles multicore, fast_decode=2, buffer CBR reduzido de 60/120 ms e filtro contra keyframes forçados a cada 2 segundos.",
+    "Eliminamos leituras desnecessárias da GPU DXGI ao cair para AV1 por software no Windows, ajustamos os threads do dav1d aos núcleos da CPU e adicionamos operating-rate com verificação de saída em 1 ms no Android MediaCodec.",
+    "Otimização unificada de baixa latência em hardware AV1: VBV de 2,5 quadros, tiles 2×2 e referência única no NVENC; preset de velocidade no Intel QSV/WMF e AMD AMF; ICodecAPI de baixa latência com troca automática para dav1d no D3D11VA e modo RealTime no macOS VideoToolbox.",
+    "Anteriormente na versão 1.7.13-8",
     "Corrigimos a imagem borrada restaurando “Prioridade de qualidade” (resolução nativa) como padrão: revertemos a redução automática forçada e restauramos os três modos de preferência de vídeo com salvamento por dispositivo no desktop, celular e CLI.",
     "Restauramos as taxas de bits iniciais de 300 kbps para 2,5 Mbps (P2P direto) e 1,5 Mbps (relay) e reduzimos o QP máximo do OpenH264 de 44 para 34 para manter o texto nítido ao conectar ou trocar de monitor.",
     "Mantivemos todas as otimizações de baixa latência P2P, captura GPU zero-copy Windows WGC, renderização do quadro mais recente e mouse de 250 Hz da 1.7.13-7, além das correções de Windows, NVENC e Intel QSV H.265.",
@@ -310,7 +350,11 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-8 sürümündeki yenilikler",
+    "1.7.13-9 sürümündeki yenilikler",
+    "AV1 yazılım kodlama gecikmesi ve kare hızı önemli ölçüde iyileştirildi: SVT-AV1 uyarlanabilir ekran moduna geçirildi, çok çekirdekli döşeme, fast_decode=2, 60/120 ms sıkı CBR tamponu ve 2 saniyede bir gereksiz anahtar kare engelleme eklendi.",
+    "Windows’ta yazılım AV1 yedeğine geçildiğinde oluşan gereksiz DXGI GPU geri okumaları kaldırıldı, dav1d iş parçacıkları CPU çekirdeklerine uyarlandı ve Android MediaCodec için operating-rate ile 1 ms çıkış yoklaması eklendi.",
+    "Tüm platformlarda donanım AV1 düşük gecikme ayarları birleştirildi: NVENC için 2,5 kare VBV ve 2×2 döşeme, Intel QSV/WMF ve AMD AMF için hız odaklı profil, D3D11VA için ICodecAPI düşük gecikme ve tampon birikiminde otomatik dav1d geçişi, macOS VideoToolbox için RealTime modu.",
+    "1.7.13-8 önceki değişiklikler",
     "Bulanık görüntü sorunu giderildi ve varsayılan mod olarak “Kalite önceliği” (doğal çözünürlük) geri getirildi: zorunlu otomatik çözünürlük düşürme geri alındı ve tüm platformlarda üç görüntü önceliği modu cihaz bazlı kayıtla birlikte yeniden eklendi.",
     "Başlangıç bit hızları 300 kbps’ten 2,5 Mbps (doğrudan P2P) ve 1,5 Mbps’ye (aktarma) geri çıkarıldı; OpenH264 maksimum QP değeri 44’ten 34’e düşürülerek bağlantı ve ekran geçişlerindeki yazı bulanıklığı önlendi.",
     "1.7.13-7 sürümündeki tüm P2P düşük gecikme, Windows WGC GPU sıfır kopya, en yeni kare öncelikli işleme ve 250 Hz fare iyileştirmeleri ile Windows, NVENC ve Intel QSV H.265 düzeltmeleri aynen korundu.",
@@ -341,7 +385,11 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-8",
+    "מה חדש בגרסה 1.7.13-9",
+    "שופרו משמעותית ההשהיה וקצב הפריימים בקידוד AV1 בתוכנה: SVT-AV1 עבר למצב מסך מסתגל, נוספו חלוקה לאריחים, fast_decode=2, חוצץ CBR הדוק של 60/120ms וסינון פריימי מפתח מיותרים כל 2 שניות.",
+    "בוטלו קריאות מיותרות מה־GPU ב־Windows DXGI במעבר ל־AV1 בתוכנה, הותאם מספר תהליכוני dav1d לליבות המעבד, ונוספו operating-rate ותשאול פלט של 1ms ב־Android MediaCodec.",
+    "אוחד כוונון השהיה נמוכה לחומרת AV1 בכל הפלטפורמות: NVENC, Intel QSV/WMF ו־AMD AMF, הפעלת ICodecAPI low-latency ומעבר אוטומטי ל־dav1d ב־D3D11VA ומצב RealTime ב־macOS VideoToolbox.",
+    "קודם בגרסה 1.7.13-8",
     "תוקנה בעיית התמונה המטושטשת והוחזרה ברירת המחדל ל״עדיפות לאיכות״ (רזולוציה מקורית): בוטלה ההורדה האוטומטית הכפויה של הרזולוציה והוחזרה בחירת שלושת מצבי העדיפות עם שמירה לכל מכשיר במחשב, בנייד וב־CLI.",
     "קצבי הנתונים ההתחלתיים הוחזרו מ־300 kbps ל־2.5 Mbps (חיבור P2P ישיר) ו־1.5 Mbps (ממסר), וערך ה־QP המרבי של OpenH264 הוחמר מ־44 ל־34 לשמירה על טקסט חד בעת חיבור והחלפת צגים.",
     "נשמרו כל שיפורי ההשהיה הנמוכה ב־P2P, לכידת GPU ללא העתקה ב־Windows WGC, תצוגת הפריים החדש ביותר ועכבר 250Hz מגרסה 1.7.13-7 לצד תיקוני Windows, NVENC ו־Intel QSV H.265.",
@@ -372,7 +420,11 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-8",
+    "Có gì mới trong phiên bản 1.7.13-9",
+    "Cải thiện mạnh độ trễ và tốc độ khung hình mã hóa AV1 phần mềm: chuyển SVT-AV1 sang chế độ màn hình thích ứng, bật chia tile đa nhân, fast_decode=2, bộ đệm CBR gọn 60/120ms và chống chèn khung hình khóa thừa mỗi 2 giây.",
+    "Loại bỏ đọc ngược GPU DXGI thừa trên Windows khi chuyển sang AV1 phần mềm, tối ưu số luồng dav1d theo số nhân CPU và bổ sung operating-rate cùng kiểm tra đầu ra 1ms cho Android MediaCodec.",
+    "Đồng bộ tối ưu độ trễ thấp phần cứng AV1 đa nền tảng: VBV 2,5 khung hình và tile 2×2 cho NVENC; cấu hình tốc độ cho Intel QSV/WMF và AMD AMF; ICodecAPI độ trễ thấp kèm tự chuyển dav1d trên Windows D3D11VA và chế độ RealTime trên macOS VideoToolbox.",
+    "Trước đó trong bản 1.7.13-8",
     "Sửa lỗi hình ảnh bị mờ bằng cách khôi phục mặc định “Ưu tiên chất lượng” (giữ độ phân giải gốc): hoàn tác cơ chế ép giảm độ phân giải tự động và khôi phục 3 chế độ ưu tiên hình ảnh cùng lưu theo từng thiết bị trên máy tính, di động và CLI.",
     "Khôi phục bitrate khởi điểm từ 300 kbps về 2,5 Mbps (P2P trực tiếp) và 1,5 Mbps (chuyển tiếp), đồng thời siết QP tối đa của OpenH264 từ 44 về 34 để chữ sắc nét ngay khi kết nối hoặc chuyển màn hình.",
     "Giữ nguyên toàn bộ tối ưu độ trễ thấp P2P, chụp GPU không sao chép Windows WGC, hiển thị khung hình mới nhất và chuột 250Hz của bản 1.7.13-7 cùng các bản sửa lỗi Windows, NVENC và Intel QSV H.265.",

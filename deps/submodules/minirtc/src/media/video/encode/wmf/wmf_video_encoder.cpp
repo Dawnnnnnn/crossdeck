@@ -515,10 +515,12 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     if (applied_tuning && quick_sync_desktop_) {
       switch (config_.video_degradation_preference) {
         case MiniRtcVideoDegradationPreferenceMaintainResolution:
-          quality_vs_speed = 70;
+          // Intel QSV AV1 encodes significantly slower at TU1/TU2 (70); keep
+          // it at fast balanced (25) so interactive 60fps desktop holds steady.
+          quality_vs_speed = codec_ == VideoCodecType::AV1 ? 25 : 70;
           break;
         case MiniRtcVideoDegradationPreferenceBalanced:
-          quality_vs_speed = 25;
+          quality_vs_speed = codec_ == VideoCodecType::AV1 ? 0 : 25;
           break;
         case MiniRtcVideoDegradationPreferenceMaintainFrameRate:
           break;
@@ -533,8 +535,9 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     HRESULT speed_hr = set_quality_vs_speed();
 
     const bool limit_references = applied_reference_limit && quick_sync_desktop_ &&
-        codec_ == VideoCodecType::H265 &&
-        config_.video_degradation_preference == MiniRtcVideoDegradationPreferenceBalanced;
+        (codec_ == VideoCodecType::AV1 ||
+         (codec_ == VideoCodecType::H265 &&
+          config_.video_degradation_preference == MiniRtcVideoDegradationPreferenceBalanced));
     const auto set_reference_limit = [&] {
       *applied_reference_limit =
           SetUint(api_.Get(), CODECAPI_AVEncVideoMaxNumRefFrame, 1) == S_OK;
@@ -611,7 +614,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     const int pixels = config_.init_width * config_.init_height;
     const bool limit_refresh =
         IsFixedSizeDesktop() && config_.init_bitrate >= pixels;
-    if (configure_buffer && quick_sync_desktop_ && codec_ == VideoCodecType::H265 &&
+    if (configure_buffer && quick_sync_desktop_ &&
+        (codec_ == VideoCodecType::H265 || codec_ == VideoCodecType::AV1) &&
         (4LL * config_.init_bitrate < pixels || limit_refresh)) {
       constexpr int64_t kRefreshBufferMs = 480;
       const int bytes = std::max(pixels / 16, static_cast<int>(
@@ -642,12 +646,13 @@ class WmfVideoEncoder::Impl : public WmfTransform {
              read_hr == S_OK && speed.vt == VT_UI4 ? int64_t(speed.ulVal) : -1,
              static_cast<uint32_t>(speed_hr));
     VariantClear(&speed);
-    if (quick_sync_desktop_ && codec_ == VideoCodecType::H265) {
+    if (quick_sync_desktop_ &&
+        (codec_ == VideoCodecType::H265 || codec_ == VideoCodecType::AV1)) {
       VARIANT references{};
       const HRESULT status = api_->GetValue(&CODECAPI_AVEncVideoMaxNumRefFrame,
                                             &references);
-      LOG_INFO("Quick Sync HEVC reference frames: requested={} readback={}",
-               limit_references ? "1" : "driver_default",
+      LOG_INFO("Quick Sync {} reference frames: requested={} readback={}",
+               CodecName(), limit_references ? "1" : "driver_default",
                status == S_OK && references.vt == VT_UI4 ? int64_t(references.ulVal) : -1);
       VariantClear(&references);
     }

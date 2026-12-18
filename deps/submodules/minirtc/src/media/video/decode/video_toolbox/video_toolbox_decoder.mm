@@ -553,6 +553,10 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
   const OSStatus status = VTDecompressionSessionCreate(nullptr, format_desc_, decoder_spec,
                                                        output_attributes, &callback,
                                                        &decompression_session_);
+  if (status == noErr && decompression_session_) {
+    VTSessionSetProperty(decompression_session_,
+                         kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+  }
   CFRelease(io_surface_properties);
   CFRelease(pixel_format_number);
   CFRelease(output_attributes);

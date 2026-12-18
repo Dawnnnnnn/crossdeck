@@ -503,11 +503,35 @@ bool AndroidMediaCodec::ConfigureCandidate(const AndroidCodecInfo& info, int w, 
       AMediaFormat_setInt32(f.get(), "color-format", info.color);
   }
   auto* window = s->placeholder ? s->placeholder->window : nullptr;
-  if (AMediaCodec_configure(
-          s->codec, f.get(), window, nullptr,
-          encoder_ ? AMEDIACODEC_CONFIGURE_FLAG_ENCODE : 0) != AMEDIA_OK ||
-      AMediaCodec_start(s->codec) != AMEDIA_OK)
-    return false;
+  auto configure_codec = [&](bool set_operating_rate) {
+    if (set_operating_rate) {
+      // Keep the hardware decoder clock boosted for interactive low-latency
+      // streams even when input cadence temporarily drops.
+      AMediaFormat_setInt32(f.get(), "operating-rate", 120);
+    }
+    return AMediaCodec_configure(
+               s->codec, f.get(), window, nullptr,
+               encoder_ ? AMEDIACODEC_CONFIGURE_FLAG_ENCODE : 0) == AMEDIA_OK;
+  };
+  bool configured = configure_codec(!encoder_);
+  if (!configured && !encoder_) {
+    // Some legacy OEM components reject an explicit operating-rate key; rebuild
+    // the format without it and retry cleanly.
+    f = NewFormat();
+    AMediaFormat_setString(f.get(), "mime", VideoCodecMime(type_));
+    AMediaFormat_setInt32(f.get(), "width", w);
+    AMediaFormat_setInt32(f.get(), "height", h);
+    AMediaFormat_setInt32(f.get(), "priority", 0);
+    if (type_ == VideoCodecType::H265) {
+      const auto csd = hevc_config_.CodecData();
+      AMediaFormat_setBuffer(f.get(), "csd-0", csd.data(), csd.size());
+    }
+    AMediaFormat_setInt32(f.get(), "max-input-size", 8 * 1024 * 1024);
+    if (info.low_latency) AMediaFormat_setInt32(f.get(), "low-latency", 1);
+    if (!s->surface_output) AMediaFormat_setInt32(f.get(), "color-format", info.color);
+    configured = configure_codec(false);
+  }
+  if (!configured || AMediaCodec_start(s->codec) != AMEDIA_OK) return false;
   s->started = true;
   if (encoder_) {
     using GetInputFormat = AMediaFormat* (*)(AMediaCodec*);
@@ -570,7 +594,7 @@ void AndroidMediaCodec::DrainLoop() {
     }
     auto changed = [&] { return stopping_ || sequence != input_sequence_; };
     if (pending)
-      wake_.wait_for(lock, std::chrono::milliseconds(output ? 1 : 3), changed);
+      wake_.wait_for(lock, std::chrono::milliseconds(1), changed);
     else
       wake_.wait(lock, changed);
   }
