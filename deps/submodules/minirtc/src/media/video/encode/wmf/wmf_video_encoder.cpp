@@ -454,6 +454,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     ComPtr<IMFAttributes> attributes;
     hr = encoder_->GetAttributes(&attributes);
     if (FAILED(hr)) return hr;
+    // Best-effort MFT low-latency attribute in addition to CODECAPI_AVLowLatencyMode.
+    attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
     if (MFGetAttributeUINT32(attributes.Get(), MF_TRANSFORM_ASYNC, FALSE)) {
       hr = attributes->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
       if (FAILED(hr)) return hr;
@@ -516,7 +518,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
           quality_vs_speed = 70;
           break;
         case MiniRtcVideoDegradationPreferenceBalanced:
-          quality_vs_speed = 50;
+          quality_vs_speed = 25;
           break;
         case MiniRtcVideoDegradationPreferenceMaintainFrameRate:
           break;

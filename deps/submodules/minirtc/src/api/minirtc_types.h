@@ -296,6 +296,7 @@ typedef struct {
 } MiniRtcCpuNv12Frame;
 
 /// NV12 in CUDA memory; device addresses must not be dereferenced on the CPU.
+/// copy_to_nv12 converts to the API's standard BT.601 limited range.
 typedef struct {
   /// CUdeviceptr-compatible luma address.
   uint64_t y_device_pointer;
@@ -307,6 +308,10 @@ typedef struct {
   uint32_t uv_stride;
   /// Owning CUcontext; borrowed with the frame.
   void* context;
+  /// Non-zero when the CUDA NV12 planes use full-range (0-255) YUV levels.
+  uint32_t full_range;
+  /// Non-zero when the CUDA NV12 planes use BT.709 matrix coefficients (otherwise BT.601).
+  uint32_t bt709;
 } MiniRtcCudaNv12Frame;
 
 /// Output-only MediaCodec buffer. render(owner, ANativeWindow*) consumes the

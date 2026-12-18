@@ -15,10 +15,19 @@
 namespace minirtc {
 namespace {
 
-void ConfigureDesktopBuffer(NV_ENC_RC_PARAMS& rc) {
-  // Keep the VBV near the desktop refresh allowance (180 ms), including
-  // after a bandwidth cut. NVENC expresses both values in bits.
-  rc.vbvBufferSize = std::max(1u, rc.averageBitRate / 6);
+void ConfigureDesktopBuffer(NV_ENC_RC_PARAMS& rc, uint32_t fps) {
+  // Tighten VBV to ~2.5 frame intervals so interactive frames do not burst-spike
+  // the pacer queue, while preserving a safe floor for low bitrates/keyframes
+  // (capped at the previous 1/6 s allowance). NVENC expresses values in bits.
+  const uint64_t safe_fps = std::clamp<uint64_t>(fps, 15u, 240u);
+  const uint64_t bitrate = rc.averageBitRate;
+  const uint64_t frame_budget_bits = (bitrate * 5u) / (2u * safe_fps);
+  constexpr uint64_t kMinDesktopVbvBits = 200'000u;
+  const uint64_t max_vbv_bits = std::max<uint64_t>(1u, bitrate / 6u);
+  const uint64_t clamped_bits = std::clamp<uint64_t>(
+      frame_budget_bits, std::min(kMinDesktopVbvBits, max_vbv_bits),
+      max_vbv_bits);
+  rc.vbvBufferSize = static_cast<uint32_t>(std::max<uint64_t>(1u, clamped_bits));
   rc.vbvInitialDelay = rc.vbvBufferSize;
 }
 
@@ -239,7 +248,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       // QP, retaining a quality bound while subsequent deltas refine text.
       encodeConfig.rcParams.maxQP.qpIntra = codec_ == VideoCodecType::H264 ? 44 : 45;
       encodeConfig.rcParams.maxQP.qpInterP = max_delta_qp_;
-      ConfigureDesktopBuffer(encodeConfig.rcParams);
+      ConfigureDesktopBuffer(encodeConfig.rcParams, max_fps_);
     }
     encodeConfig.rcParams.enableLookahead = 0;
     if (codec_ == VideoCodecType::AV1) {
@@ -599,7 +608,7 @@ int NvidiaVideoEncoder::ReconfigureRate(uint32_t bitrate, uint32_t fps,
   encode_config.rcParams.maxBitRate = bitrate;
   if (UsesDesktopFrameBudget()) {
     encode_config.rcParams.maxQP.qpInterP = max_delta_qp;
-    ConfigureDesktopBuffer(encode_config.rcParams);
+    ConfigureDesktopBuffer(encode_config.rcParams, fps);
   }
   reconfig_params.reInitEncodeParams = init_params;
   reconfig_params.forceIDR = 0;

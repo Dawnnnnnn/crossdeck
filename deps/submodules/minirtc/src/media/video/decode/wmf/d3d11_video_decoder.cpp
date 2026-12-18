@@ -320,7 +320,10 @@ class D3D11VideoDecoder::Impl {
   HRESULT Configure(Mode mode) {
     ComPtr<IMFAttributes> attributes;
     HRESULT hr = decoder_->GetAttributes(&attributes);
-    if (SUCCEEDED(hr)) attributes->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE);
+    if (SUCCEEDED(hr)) {
+      attributes->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE);
+      attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
+    }
     if (mode != Mode::SoftwareHevc) {
       if (FAILED(hr)) return hr;
       if (!MFGetAttributeUINT32(attributes.Get(), MF_SA_D3D11_AWARE, FALSE))

@@ -37,13 +37,13 @@ class NvidiaNativeNv12Frame final {
  public:
   static NvidiaNativeNv12Frame* Create(
       std::shared_ptr<NvidiaVideoDecoderState> state, uint8_t* frame,
-      uint32_t width, uint32_t height, uint32_t pitch) {
+      uint32_t width, uint32_t height, uint32_t pitch, SdrColor color) {
     if (!state || !state->decoder || !frame || width == 0 || height == 0 ||
         pitch < width) {
       return nullptr;
     }
     return new (std::nothrow) NvidiaNativeNv12Frame(
-        std::move(state), frame, width, height, pitch);
+        std::move(state), frame, width, height, pitch, color);
   }
 
   MiniRtcNativeVideoFrame* Descriptor() { return &descriptor_; }
@@ -59,8 +59,8 @@ class NvidiaNativeNv12Frame final {
  private:
   NvidiaNativeNv12Frame(std::shared_ptr<NvidiaVideoDecoderState> state,
                          uint8_t* frame, uint32_t width, uint32_t height,
-                         uint32_t pitch)
-      : state_(std::move(state)), frame_(frame) {
+                         uint32_t pitch, SdrColor color)
+      : state_(std::move(state)), frame_(frame), color_(color) {
     descriptor_.struct_size = sizeof(descriptor_);
     descriptor_.type = MiniRtcNativeVideoFrameCudaNv12;
     descriptor_.width = width;
@@ -69,7 +69,9 @@ class NvidiaNativeNv12Frame final {
         reinterpret_cast<uint64_t>(frame_),
         reinterpret_cast<uint64_t>(frame_) +
             static_cast<uint64_t>(pitch) * height,
-        pitch, pitch, state_->cuda_context};
+        pitch, pitch, state_->cuda_context,
+        color_.full_range ? 1U : 0U,
+        color_.bt709 ? 1U : 0U};
     descriptor_.owner = this;
     descriptor_.retain = &RetainOwner;
     descriptor_.release = &ReleaseOwner;
@@ -130,12 +132,21 @@ class NvidiaNativeNv12Frame final {
     }
     CUcontext popped_context = nullptr;
     const CUresult pop_result = cuCtxPopCurrent_ld(&popped_context);
-    return result == CUDA_SUCCESS && pop_result == CUDA_SUCCESS ? 0 : -1;
+    if (result != CUDA_SUCCESS || pop_result != CUDA_SUCCESS) {
+      return -1;
+    }
+    // Keep CPU readback/fallback consistent with the API's standard BT.601
+    // limited-range NV12 contract (matching d3d11_decoded_nv12::copy_to_nv12).
+    native->color_.Normalize(destination,
+                             static_cast<int>(native->descriptor_.width),
+                             static_cast<int>(native->descriptor_.height));
+    return 0;
   }
 
   std::atomic<uint32_t> references_{1};
   std::shared_ptr<NvidiaVideoDecoderState> state_;
   uint8_t* frame_ = nullptr;
+  SdrColor color_{};
   MiniRtcNativeVideoFrame descriptor_{};
 };
 
@@ -290,7 +301,7 @@ int NvidiaVideoDecoder::Decode(
           if (native_video_output_) {
             auto* native_frame = NvidiaNativeNv12Frame::Create(
                 state_, decoded_frame_buffer, frame_width_, frame_height_,
-                state_->decoder->GetDeviceFramePitch());
+                state_->decoder->GetDeviceFramePitch(), color);
             if (!native_frame) {
               state_->decoder->UnlockFrame(&decoded_frame_buffer);
               LOG_ERROR("Failed to wrap native NVIDIA NV12 frame");
@@ -300,16 +311,8 @@ int NvidiaVideoDecoder::Decode(
             const auto release = [](NvidiaNativeNv12Frame* frame) { frame->Release(); };
             std::unique_ptr<NvidiaNativeNv12Frame, decltype(release)> owner(native_frame, release);
             const size_t size = static_cast<size_t>(frame_width_) * frame_height_ * 3U / 2U;
-            DecodedFrame native_decoded_frame = color.NeedsConversion()
-                ? DecodedFrame(size, frame_width_, frame_height_) : DecodedFrame{};
-            const auto* descriptor = native_frame->Descriptor();
-            if (color.NeedsConversion()) {
-              auto* pixels = native_decoded_frame.MutableBuffer();
-              if (descriptor->copy_to_nv12(descriptor->owner, pixels, size) != 0) return -1;
-              color.Normalize(pixels, frame_width_, frame_height_);
-            } else {
-              native_decoded_frame.SetNativeFrame(descriptor);
-            }
+            DecodedFrame native_decoded_frame{};
+            native_decoded_frame.SetNativeFrame(native_frame->Descriptor());
             native_decoded_frame.SetSize(size);
             native_decoded_frame.SetWidth(frame_width_);
             native_decoded_frame.SetHeight(frame_height_);

@@ -121,6 +121,8 @@ class CongestionControl {
   Timestamp last_feedback_time_ = Timestamp::MinusInfinity();
   TimeDelta last_wire_rtt_ = TimeDelta::PlusInfinity();
   TimeDelta direct_min_rtt_ = TimeDelta::PlusInfinity();
+  Timestamp direct_low_rtt_at_ = Timestamp::MinusInfinity();
+  TimeDelta last_max_hold_back_window_ = TimeDelta::Millis(5);
   Timestamp clean_direct_since_ = Timestamp::MinusInfinity();
   Timestamp last_video_send_ = Timestamp::MinusInfinity();
   Timestamp resume_until_ = Timestamp::MinusInfinity();

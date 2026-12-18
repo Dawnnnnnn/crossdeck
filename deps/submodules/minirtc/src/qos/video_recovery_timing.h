@@ -39,7 +39,7 @@ constexpr int NackRetryRttMultiplier(bool has_rtt_sample,
 }
 
 constexpr int64_t SoftFrameRecoveryDeadlineMs(int64_t rtt_ms) {
-  return std::clamp<int64_t>(2 * rtt_ms + 30, 100, 500);
+  return std::clamp<int64_t>(2 * rtt_ms + 20, 45, 500);
 }
 
 constexpr int64_t SoftFirConfirmationDelayMs(int64_t rtt_ms) {
@@ -48,19 +48,30 @@ constexpr int64_t SoftFirConfirmationDelayMs(int64_t rtt_ms) {
   // before requesting a large key frame.  Bound the delay so low-RTT paths do
   // not emit FIR for a packet that was already in flight, while high-RTT paths
   // still retain useful time before the hard deadline.
-  return std::clamp<int64_t>(rtt_ms, 30, 150);
+  return std::clamp<int64_t>(rtt_ms + 10, 20, 150);
+}
+
+constexpr int64_t TailMissingFirDelayMs(int64_t rtt_ms) {
+  // Scale the missing-tail FIR delay with path RTT so low-RTT direct links
+  // recover promptly after speculative tail NACKs while WAN/relay paths keep
+  // their full 250 ms sparse-desktop discovery window.
+  return std::clamp<int64_t>(3 * rtt_ms + 30, 60, 250);
 }
 
 constexpr int64_t HardFrameRecoveryDeadlineMs(int64_t rtt_ms) {
   // The measured-RTT retry schedule sends at approximately 0x, 1x, 2x and 4x
   // RTT.  Reserve one more RTT plus processing margin for the final RTX to
-  // return before abandoning the frame.  The previous 4x+80 deadline could
-  // expire before that last recovery response arrived.
+  // return before abandoning the frame.
   // Keep the floor well above SoftFrameRecoveryDeadlineMs +
   // SoftFirConfirmationDelayMs so a low-RTT loss still gets the normal
-  // soft-warning -> FIR escalation path, and above the 200 ms sparse-desktop
-  // discovery window (HardFrameRecoveryDeadlineMs(0) is used for that).
-  return std::clamp<int64_t>(5 * rtt_ms + 80, 250, kRtxLifetimeMs);
+  // soft-warning -> FIR escalation path.
+  return std::clamp<int64_t>(5 * rtt_ms + 50, 120, kRtxLifetimeMs);
+}
+
+constexpr int64_t FirRetryIntervalMs(int64_t rtt_ms) {
+  if (rtt_ms <= 0) return 600;
+  return std::max<int64_t>(std::clamp<int64_t>(4 * rtt_ms + 80, 120, 300),
+                           3 * rtt_ms);
 }
 
 }  // namespace video_recovery

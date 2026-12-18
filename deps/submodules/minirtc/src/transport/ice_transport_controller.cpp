@@ -16,6 +16,7 @@
 #include "data_channel_send.h"
 #include "native_video_frame.h"
 #include "opus_red.h"
+#include "pacing_policy.h"
 #include "resolution_adapter.h"
 #include "video_adaptation_policy.h"
 #include "video_recovery_timing.h"
@@ -1999,8 +2000,12 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     // resolution downgrade instead of repeatedly delaying adaptation.
   }
 
+  const bool keep_desktop_speed_priority =
+      media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
+      balanced;
   const bool balanced_pipeline_healthy =
-      balanced && !context->resolution_upgrade_probe_active &&
+      balanced && !keep_desktop_speed_priority &&
+      !context->resolution_upgrade_probe_active &&
       context->encoding_speed_priority_enabled &&
       context->encoded_frame_rate_ready &&
       context->measured_encoded_frame_rate >= minimum_upgrade_frame_rate &&
@@ -3738,7 +3743,10 @@ int IceTransportController::UpdateVideoSettings(
         return;
       }
       prepared.speed_priority =
-          preference == MiniRtcVideoDegradationPreferenceMaintainFrameRate &&
+          (preference == MiniRtcVideoDegradationPreferenceMaintainFrameRate ||
+           (preference == MiniRtcVideoDegradationPreferenceBalanced &&
+            prepared.config.video_content_type ==
+                MiniRtcVideoContentTypeScreenContent)) &&
           prepared.codec->SupportsDynamicEncodingSpeedPriority() &&
           prepared.codec->SetPrioritizeEncodingSpeedOverQuality(true) == 0;
       // NVENC and OpenH264 may only report dimensions after their first output.
@@ -3933,8 +3941,12 @@ std::shared_ptr<MediaCodec> IceTransportController::CreateVideoCodec(
     codec = VideoEncoderFactory::CreateInitializedVideoEncoder(
         clock_, config, video_codec_hardware_, video_codec_type_);
     speed_priority =
-        codec && config.video_degradation_preference ==
-                     MiniRtcVideoDegradationPreferenceMaintainFrameRate &&
+        codec &&
+        (config.video_degradation_preference ==
+             MiniRtcVideoDegradationPreferenceMaintainFrameRate ||
+         (config.video_degradation_preference ==
+              MiniRtcVideoDegradationPreferenceBalanced &&
+          config.video_content_type == MiniRtcVideoContentTypeScreenContent)) &&
         codec->SupportsDynamicEncodingSpeedPriority() &&
         codec->SetPrioritizeEncodingSpeedOverQuality(true) == 0;
   } else {
@@ -4032,7 +4044,10 @@ int IceTransportController::CreateCodecs(rtp::PAYLOAD_TYPE video_pt,
   int ret = -1;
 
   if (rtp::PAYLOAD_TYPE::AV1 == video_pt) {
-#if defined(__APPLE__) || defined(__ANDROID__) || defined(__OHOS__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(__ANDROID__) || defined(__OHOS__)
+    ret = ConfigureStreamCodecs(hardware_acceleration_, VideoCodecType::AV1);
+#elif USE_CUDA && !defined(__aarch64__) && !defined(__arm__)
+    // Each factory probes and initializes its own direction independently.
     ret = ConfigureStreamCodecs(hardware_acceleration_, VideoCodecType::AV1);
 #else
     if (hardware_acceleration_) {
@@ -5145,16 +5160,13 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
       }
       const int ceiling = resolution_adapter_->MaxMediaBitrate(width, height);
       int encoder_budget = std::min(media_bps, ceiling);
-      // Prepare a smaller first refresh while the encoder is idle.
-      // A capture can otherwise queue its IDR before a new allocation
-      // can replace the previous peak on the encode thread.
-      if (resume_limit &&
+      // Keep encoder_budget consistent with any active resume_limit across all
+      // degradation preferences (including Balanced) on desktop screen streams
+      // so the encoder never overshoots the temporary pacer cap on resume.
+      encoder_budget = webrtc::ApplyVideoResumeLimitToEncoderBudget(
+          encoder_budget, resume_limit,
           media_config_.video_content_type ==
-              MiniRtcVideoContentTypeScreenContent &&
-          media_config_.video_degradation_preference ==
-              MiniRtcVideoDegradationPreferenceMaintainResolution &&
-          backlog.remaining.IsZero())
-        encoder_budget = std::min(encoder_budget, resume_limit->bps<int>());
+              MiniRtcVideoContentTypeScreenContent);
       const int per_video_bitrate = context->video_rate_control.SetRates(
           encoder_budget, media_config_.min_bitrate, cwnd_reduce_ratio_, now_ms);
       context->desired_target_bitrate = per_video_bitrate;

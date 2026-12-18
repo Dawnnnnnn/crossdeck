@@ -7,6 +7,7 @@
 #ifndef _SVT_AV1_ENCODER_H_
 #define _SVT_AV1_ENCODER_H_
 
+#include <deque>
 #include <functional>
 #include <memory>
 
@@ -67,6 +68,7 @@ class SvtAv1Encoder : public MediaCodec {
   std::string nv12_file_name_;
   std::unique_ptr<uint8_t[]> chroma_planes_;
   size_t chroma_planes_capacity_ = 0;
+  std::deque<int64_t> pending_capture_timestamps_;
 };
 }  // namespace minirtc
 

@@ -1193,7 +1193,10 @@ RtpVideoReceiver::RecoverySchedule RtpVideoReceiver::GetRecoveryScheduleLocked(
     schedule.fir_delay_ms = timing.soft_deadline_ms;
   }
   if (has_blocking_nacks && !key_tail) {
-    const auto spare = timing.hard_deadline_ms - schedule.fir_delay_ms - 75;
+    const int64_t hard_margin_ms =
+        std::min<int64_t>(75, timing.hard_deadline_ms / 3);
+    const auto spare =
+        timing.hard_deadline_ms - schedule.fir_delay_ms - hard_margin_ms;
     schedule.fir_delay_ms += std::min(3 * nack_->ReorderWaitMs(now),
                                       std::max<int64_t>(0, spare));
   }
@@ -1215,10 +1218,15 @@ RtpVideoReceiver::RecoverySchedule RtpVideoReceiver::GetRecoveryScheduleLocked(
     }
   }
   if (tail && !waiting_for_sync) {
-    // Keep the sparse-desktop discovery window. At 5 fps the next frame
-    // alone can take 200 ms to expose a missing marker.
-    schedule.fir_delay_ms = std::max(schedule.fir_delay_ms,
-        video_recovery::HardFrameRecoveryDeadlineMs(0));
+    // Scale the tail-missing FIR delay with measured RTT so low-RTT direct
+    // links recover promptly after speculative tail NACKs while high-RTT/relay
+    // paths preserve the full 250 ms sparse-desktop discovery window.
+    const int64_t tail_fir_delay_ms =
+        nack_->HasRecentRtt(now)
+            ? video_recovery::TailMissingFirDelayMs(
+                  std::max<int64_t>(nack_->RttMs(), 1))
+            : video_recovery::TailMissingFirDelayMs(100);
+    schedule.fir_delay_ms = std::max(schedule.fir_delay_ms, tail_fir_delay_ms);
   }
   return schedule;
 }
@@ -1758,7 +1766,7 @@ bool RtpVideoReceiver::SendKeyFrameRequest(
   const int64_t measured_rtt_ms =
       recovery_rtt_ms_.load(std::memory_order_relaxed);
   const int64_t fir_retry_interval_ms =
-      measured_rtt_ms > 0 ? std::max<int64_t>(300, 3 * measured_rtt_ms) : 600;
+      video_recovery::FirRetryIntervalMs(measured_rtt_ms);
   constexpr int64_t kFailedFirRetryIntervalMs = 500;
   // A keyframe received after the latest FIR has now been explicitly
   // abandoned. Retry it without waiting for the normal in-flight allowance.

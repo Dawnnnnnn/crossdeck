@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   p2p-unit-tests:
-    name: P2P/NAT & QoS C++ Unit Tests (11 suites)
+    name: P2P/NAT & QoS C++ Unit Tests (12 suites)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -127,7 +127,7 @@ jobs:
           restore-keys: |
             ubuntu24-p2p-ccache-v1-
 
-      - name: Compile and run all 11 MiniRTC C++ unit test suites
+      - name: Compile and run all 12 MiniRTC C++ unit test suites
         env:
           CCACHE_DIR: ${{ runner.temp }}/dummy
         run: |
@@ -220,6 +220,76 @@ jobs:
             "${MINIRTC_DIR}/src/common/api/units/"*.cc \
             -o "${BUILD_DIR}/bin/lan_low_latency_pacer_test"
 
+          echo "Compiling qos_low_latency_test..."
+          mkdir -p "${BUILD_DIR}/qobj"
+          QOS_INC_FLAGS=()
+          while IFS= read -r d; do
+            QOS_INC_FLAGS+=(-I"${d}")
+          done < <(find "${MINIRTC_DIR}/src" -type d)
+          QOS_CXXFLAGS=(
+            -std=c++17 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable
+            -Wno-unused-but-set-variable -Wno-reorder -Wno-unused-function
+            -DSPDLOG_ACTIVE_LEVEL=SPDLOG_LEVEL_DEBUG
+            -DSPDLOG_FMT_EXTERNAL
+            "${QOS_INC_FLAGS[@]}"
+          )
+          QOS_SOURCES=(
+            "${MINIRTC_DIR}/src/qos/acknowledged_bitrate_estimator.cc"
+            "${MINIRTC_DIR}/src/qos/acknowledged_bitrate_estimator_interface.cc"
+            "${MINIRTC_DIR}/src/qos/aimd_rate_control.cc"
+            "${MINIRTC_DIR}/src/qos/alr_detector.cc"
+            "${MINIRTC_DIR}/src/qos/bitrate_estimator.cc"
+            "${MINIRTC_DIR}/src/qos/bitrate_prober.cc"
+            "${MINIRTC_DIR}/src/qos/bwe_defines.cc"
+            "${MINIRTC_DIR}/src/qos/congestion_control.cpp"
+            "${MINIRTC_DIR}/src/qos/delay_based_bwe.cc"
+            "${MINIRTC_DIR}/src/qos/histogram.cc"
+            "${MINIRTC_DIR}/src/qos/inter_arrival_delta.cc"
+            "${MINIRTC_DIR}/src/qos/interval_budget.cc"
+            "${MINIRTC_DIR}/src/qos/link_capacity_estimator.cc"
+            "${MINIRTC_DIR}/src/qos/loss_based_bwe_v2.cc"
+            "${MINIRTC_DIR}/src/qos/nack_requester.cc"
+            "${MINIRTC_DIR}/src/qos/pacing_controller.cc"
+            "${MINIRTC_DIR}/src/qos/packet_loss_tracker.cc"
+            "${MINIRTC_DIR}/src/qos/prioritized_packet_queue.cc"
+            "${MINIRTC_DIR}/src/qos/probe_bitrate_estimator.cc"
+            "${MINIRTC_DIR}/src/qos/probe_controller.cc"
+            "${MINIRTC_DIR}/src/qos/robust_throughput_estimator.cc"
+            "${MINIRTC_DIR}/src/qos/rtp_rtcp_defines.cc"
+            "${MINIRTC_DIR}/src/qos/send_side_bandwidth_estimation.cc"
+            "${MINIRTC_DIR}/src/qos/trendline_estimator.cc"
+            "${MINIRTC_DIR}/src/common/api/transport/network_types.cc"
+            "${MINIRTC_DIR}/src/common/api/units/data_rate.cc"
+            "${MINIRTC_DIR}/src/common/api/units/data_size.cc"
+            "${MINIRTC_DIR}/src/common/api/units/frequency.cc"
+            "${MINIRTC_DIR}/src/common/api/units/time_delta.cc"
+            "${MINIRTC_DIR}/src/common/api/units/timestamp.cc"
+            "${MINIRTC_DIR}/src/common/rtc_base/numerics/exp_filter.cc"
+            "${MINIRTC_DIR}/src/common/rtc_base/numerics/event_based_exponential_moving_average.cc"
+            "${MINIRTC_DIR}/src/common/rtc_base/bitrate_tracker.cc"
+            "${MINIRTC_DIR}/src/common/rtc_base/rate_statistics.cc"
+            "${MINIRTC_DIR}/src/log/log.cpp"
+          )
+          QOS_OBJS=()
+          PIDS=()
+          for src in "${QOS_SOURCES[@]}"; do
+            obj="${BUILD_DIR}/qobj/$(basename "${src}").o"
+            QOS_OBJS+=("${obj}")
+            ccache g++ "${QOS_CXXFLAGS[@]}" -c "${src}" -o "${obj}" &
+            PIDS+=($!)
+            if (( ${#PIDS[@]} >= $(nproc) )); then
+              wait "${PIDS[0]}"
+              PIDS=("${PIDS[@]:1}")
+            fi
+          done
+          for pid in "${PIDS[@]}"; do
+            wait "${pid}"
+          done
+          ccache g++ "${QOS_CXXFLAGS[@]}" \
+            "${MINIRTC_DIR}/tests/qos_low_latency_test.cpp" \
+            "${QOS_OBJS[@]}" -lspdlog -lfmt -lpthread \
+            -o "${BUILD_DIR}/bin/qos_low_latency_test"
+
           echo "Compiling 10 P2P test binaries..."
           PIDS=()
           for t in "${TESTS[@]}"; do
@@ -239,7 +309,7 @@ jobs:
             wait "${pid}"
           done
 
-          TESTS=(lan_low_latency_pacer_test "${TESTS[@]}")
+          TESTS=(lan_low_latency_pacer_test qos_low_latency_test "${TESTS[@]}")
 
           ccache -s || true
 

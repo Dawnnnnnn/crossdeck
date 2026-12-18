@@ -368,9 +368,16 @@ int64_t NackRequester::ReorderWaitMs(Timestamp now) const {
 }
 
 TimeDelta NackRequester::SendNackDelay(Timestamp now) const {
+  const int64_t reorder_wait_ms = ReorderWaitMs(now);
   const int64_t rtt_ms = has_rtt_sample_ ? rtt_.ms() : kDefaultRtt.ms();
-  return TimeDelta::Millis(std::max(ReorderWaitMs(now),
-                                    std::min(rtt_ms / 4, kMaxRttBasedDelayMs)));
+  // On clean low-RTT direct links with no observed packet reordering, emit
+  // the initial NACK immediately instead of waiting for a delayed timer tick.
+  const int64_t rtt_based_delay_ms =
+      (has_rtt_sample_ && rtt_ms <= 20 && reorder_wait_ms == 0 &&
+       reordering_histogram_.NumValues() == 0)
+          ? 0
+          : std::min(rtt_ms / 4, kMaxRttBasedDelayMs);
+  return TimeDelta::Millis(std::max(reorder_wait_ms, rtt_based_delay_ms));
 }
 
 Timestamp NackRequester::RetryAt(const NackInfo& info, Timestamp now,
@@ -392,9 +399,10 @@ Timestamp NackRequester::RetryAt(const NackInfo& info, Timestamp now,
           video_recovery::HardFrameRecoveryDeadlineMs(rtt_.ms()));
       const auto margin =
           std::max(TimeDelta::Zero(), (deadline - wait - retry_rtt * 5) / 2);
-      const auto slack = nack_list_.size() > 1
-                             ? std::min(margin, TimeDelta::Millis(30))
-                             : TimeDelta::Zero();
+      const auto slack =
+          nack_list_.size() > 1
+              ? std::min({margin, retry_rtt, TimeDelta::Millis(30)})
+              : TimeDelta::Zero();
       interval = std::max(interval + slack, wait);
     }
     // Preserve the first four fast repair opportunities. During a long

@@ -1,5 +1,6 @@
 // c++ -std=c++17 -Isrc/common -Isrc/qos tests/lan_low_latency_pacer_test.cpp src/common/api/units/*.cc -o lan-pacer-test
 #include "pacing_policy.h"
+#include "video_recovery_timing.h"
 
 #include <iostream>
 
@@ -14,10 +15,16 @@ bool Expect(bool condition, const char* message) {
 }  // namespace
 
 int main() {
+  using minirtc::webrtc::ApplyVideoResumeLimitToEncoderBudget;
+  using minirtc::webrtc::ComputeMaxHoldBackWindow;
   using minirtc::webrtc::ComputePacingRate;
+  using minirtc::webrtc::ComputeVideoResumeLimit;
   using minirtc::webrtc::ComputeWireRtt;
   using minirtc::webrtc::DataRate;
+  using minirtc::webrtc::IsTransientLowRttSpike;
   using minirtc::webrtc::TimeDelta;
+  using minirtc::webrtc::Timestamp;
+  namespace recovery = minirtc::video_recovery;
 
   bool ok = true;
 
@@ -72,6 +79,158 @@ int main() {
         TimeDelta::Millis(25), TimeDelta::PlusInfinity());
     ok &= Expect(no_ato.IsPlusInfinity(),
                  "missing ATO must not supply a wire RTT sample");
+  }
+
+  // VideoResumeLimit on clean low-RTT P2P vs impaired/relay paths, plus
+  // encoder budget sync (Balanced mode must never leave encoder uncapped).
+  {
+    const auto start = DataRate::BitsPerSec(6'000'000);
+    const auto refresh = DataRate::KilobitsPerSec(1500);
+
+    // Clean 10 ms P2P at 50 Mbps: cap to 25 Mbps (half target), NOT 1.5 Mbps.
+    const auto p2p_high = ComputeVideoResumeLimit(
+        /*relay_path=*/false, start, DataRate::BitsPerSec(50'000'000),
+        TimeDelta::Millis(10), /*burst_hold=*/false, /*fraction_loss=*/0,
+        /*has_recent_loss=*/false, refresh);
+    ok &= Expect(p2p_high.has_value() &&
+                     *p2p_high == DataRate::BitsPerSec(25'000'000),
+                 "healthy 10ms P2P at 50Mbps should use half-target resume floor");
+
+    // Clean 10 ms P2P at 10 Mbps with 6 Mbps starting rate -> 6 Mbps floor.
+    const auto p2p_mid = ComputeVideoResumeLimit(
+        false, start, DataRate::BitsPerSec(10'000'000), TimeDelta::Millis(10),
+        false, 0, false, refresh);
+    ok &= Expect(p2p_mid.has_value() && *p2p_mid == start,
+                 "healthy 10ms P2P at 10Mbps should keep at least starting_rate");
+
+    // Clean 10 ms P2P at 5 Mbps (below starting_rate) -> no choke at all.
+    const auto p2p_modest = ComputeVideoResumeLimit(
+        false, start, DataRate::BitsPerSec(5'000'000), TimeDelta::Millis(10),
+        false, 0, false, refresh);
+    ok &= Expect(!p2p_modest.has_value(),
+                 "healthy 10ms P2P below safe floor should not throttle on resume");
+
+    // High-RTT WAN, relay, lossy, or burst-hold paths retain the 1.5 Mbps cap.
+    const auto wan = ComputeVideoResumeLimit(
+        false, start, DataRate::BitsPerSec(20'000'000), TimeDelta::Millis(60),
+        false, 0, false, refresh);
+    ok &= Expect(wan.has_value() && *wan == refresh,
+                 "high-RTT WAN should keep conservative 1.5Mbps resume cap");
+
+    const auto relay = ComputeVideoResumeLimit(
+        true, start, DataRate::BitsPerSec(20'000'000), TimeDelta::Millis(10),
+        false, 0, false, refresh);
+    ok &= Expect(relay.has_value() && *relay == refresh,
+                 "relay path should keep conservative 1.5Mbps resume cap");
+
+    const auto lossy = ComputeVideoResumeLimit(
+        false, start, DataRate::BitsPerSec(20'000'000), TimeDelta::Millis(10),
+        false, 10, false, refresh);
+    ok &= Expect(lossy.has_value() && *lossy == refresh,
+                 "lossy P2P should keep conservative 1.5Mbps resume cap");
+
+    const auto recent_loss = ComputeVideoResumeLimit(
+        false, start, DataRate::BitsPerSec(20'000'000), TimeDelta::Millis(10),
+        false, 0, true, refresh);
+    ok &= Expect(recent_loss.has_value() && *recent_loss == refresh,
+                 "P2P with recent settled loss should keep 1.5Mbps resume cap");
+
+    // Encoder budget sync applies to screen content regardless of preference.
+    ok &= Expect(ApplyVideoResumeLimitToEncoderBudget(
+                     20'000'000, refresh, /*is_screen_content=*/true) ==
+                     1'500'000,
+                 "screen encoder budget must sync with active resume_limit");
+    ok &= Expect(ApplyVideoResumeLimitToEncoderBudget(
+                     50'000'000, p2p_high, true) == 25'000'000,
+                 "screen encoder budget must match low-RTT P2P resume floor");
+    ok &= Expect(ApplyVideoResumeLimitToEncoderBudget(
+                     20'000'000, std::nullopt, true) == 20'000'000,
+                 "encoder budget unchanged when resume_limit is inactive");
+    ok &= Expect(ApplyVideoResumeLimitToEncoderBudget(
+                     20'000'000, refresh, /*is_screen_content=*/false) ==
+                     20'000'000,
+                 "non-screen streams should not apply desktop resume clamp");
+  }
+
+  // Pacer hold-back window & Wi-Fi transient RTT spike protection.
+  {
+    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(10), false,
+                                          false, 0) == TimeDelta::Millis(1),
+                 "healthy low-RTT P2P should use 1ms max hold-back window");
+    ok &= Expect(ComputeMaxHoldBackWindow(true, TimeDelta::Millis(10), false,
+                                          false, 0) == TimeDelta::Millis(5),
+                 "relay path must preserve 5ms hold-back window");
+    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(45), false,
+                                          false, 0) == TimeDelta::Millis(5),
+                 "high-RTT path must preserve 5ms hold-back window");
+    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(10), true,
+                                          false, 0) == TimeDelta::Millis(5),
+                 "recovering path must preserve 5ms hold-back window");
+
+    const Timestamp t0 = Timestamp::Millis(10'000);
+    ok &= Expect(IsTransientLowRttSpike(
+                     /*direct_video=*/true, TimeDelta::Millis(10),
+                     TimeDelta::Millis(55), t0, t0 + TimeDelta::Millis(60),
+                     /*lossless=*/true, /*no_pushback=*/true,
+                     /*excess_in_flight=*/false),
+                 "brief lossless Wi-Fi RTT spike on 10ms P2P should be shielded");
+    ok &= Expect(!IsTransientLowRttSpike(
+                     true, TimeDelta::Millis(10), TimeDelta::Millis(55), t0,
+                     t0 + TimeDelta::Millis(200), true, true, false),
+                 "sustained RTT growth >150ms must trigger real congestion backoff");
+    ok &= Expect(!IsTransientLowRttSpike(
+                     true, TimeDelta::Millis(10), TimeDelta::Millis(55), t0,
+                     t0 + TimeDelta::Millis(60), false, true, false),
+                 "lossy RTT spike must not be treated as transient Wi-Fi scan");
+    ok &= Expect(!IsTransientLowRttSpike(
+                     true, TimeDelta::Millis(10), TimeDelta::Millis(55), t0,
+                     t0 + TimeDelta::Millis(60), true, true, true),
+                 "excess in-flight data must disable transient spike shield");
+    ok &= Expect(!IsTransientLowRttSpike(
+                     true, TimeDelta::Millis(10), TimeDelta::Millis(220), t0,
+                     t0 + TimeDelta::Millis(60), true, true, false),
+                 "severe >150ms RTT outage must not be treated as transient spike");
+  }
+
+  // Low-RTT recovery timing tightens cleanly while preserving high-RTT/Relay.
+  {
+    ok &= Expect(recovery::SoftFrameRecoveryDeadlineMs(10) == 45,
+                 "10ms P2P soft deadline should tighten to 45ms");
+    ok &= Expect(recovery::SoftFirConfirmationDelayMs(10) == 20,
+                 "10ms P2P soft FIR confirm delay should be 20ms");
+    ok &= Expect(recovery::TailMissingFirDelayMs(10) == 60,
+                 "10ms P2P tail-missing FIR delay should tighten to 60ms");
+    ok &= Expect(recovery::HardFrameRecoveryDeadlineMs(10) == 120,
+                 "10ms P2P hard deadline should tighten to 120ms");
+    ok &= Expect(recovery::FirRetryIntervalMs(10) == 120,
+                 "10ms P2P FIR retry interval should tighten to 120ms");
+
+    // High-RTT / Relay remains conservative.
+    ok &= Expect(recovery::SoftFrameRecoveryDeadlineMs(80) == 180,
+                 "80ms relay soft deadline should stay conservative");
+    ok &= Expect(recovery::TailMissingFirDelayMs(80) == 250,
+                 "80ms relay tail-missing FIR delay should remain 250ms");
+    ok &= Expect(recovery::HardFrameRecoveryDeadlineMs(80) == 450,
+                 "80ms relay hard deadline should stay conservative");
+    ok &= Expect(recovery::FirRetryIntervalMs(80) == 300,
+                 "80ms relay FIR retry interval should stay 300ms");
+    ok &= Expect(recovery::FirRetryIntervalMs(120) == 360,
+                 "120ms relay FIR retry interval should scale at 3*RTT");
+    ok &= Expect(recovery::FirRetryIntervalMs(0) == 600,
+                 "unknown RTT FIR retry interval should stay 600ms");
+
+    // Soft + confirm must ALWAYS leave room before hard deadline across RTTs.
+    for (int64_t rtt = 1; rtt <= 200; ++rtt) {
+      const int64_t soft = recovery::SoftFrameRecoveryDeadlineMs(rtt);
+      const int64_t confirm = recovery::SoftFirConfirmationDelayMs(rtt);
+      const int64_t hard = recovery::HardFrameRecoveryDeadlineMs(rtt);
+      if (soft + confirm >= hard) {
+        std::cerr << "FAIL: soft+confirm (" << (soft + confirm)
+                  << ") >= hard (" << hard << ") at rtt=" << rtt << '\n';
+        ok = false;
+        break;
+      }
+    }
   }
 
   return ok ? 0 : 1;

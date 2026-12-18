@@ -41,6 +41,7 @@ SvtAv1Encoder::~SvtAv1Encoder() {
 }
 
 void SvtAv1Encoder::Release() {
+  pending_capture_timestamps_.clear();
   if (svt_av1_encoder_) {
     EbBufferHeaderType stream_header_buffer{};
     stream_header_buffer.pic_type = EB_AV1_INVALID_PICTURE;
@@ -109,6 +110,7 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
   // configuration for this single-pass, low-delay encoder under either policy.
   config.rate_control_mode = SVT_AV1_RC_MODE_CBR;
   config.pred_structure = SVT_AV1_PRED_LOW_DELAY_B;
+  config.look_ahead_distance = 0;
   config.target_bit_rate = target_bitrate_;
   config.over_shoot_pct =
       EncoderOvershootPercent(target_bitrate_, max_bitrate_);
@@ -124,13 +126,12 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
   } else {
     config.level = max_fps_ > 60 ? 0 : 52;
   }
-  // A negotiated AV1 level can lower the frame rate at this resolution.
+  // Real-time screen content and Balanced/MaintainFrameRate streaming use
+  // the fast low-latency preset to avoid multi-frame software encode backlog.
   const bool prefer_speed =
-      video_degradation_preference_ ==
-          MiniRtcVideoDegradationPreferenceMaintainFrameRate ||
-      (video_degradation_preference_ ==
-           MiniRtcVideoDegradationPreferenceBalanced &&
-       config.frame_rate_numerator > 60);
+      video_content_type_ == MiniRtcVideoContentTypeScreenContent ||
+      video_degradation_preference_ !=
+          MiniRtcVideoDegradationPreferenceMaintainResolution;
   config.enc_mode = prefer_speed ? ENC_M10 : ENC_M8;
   // config.qp = 63;
   // config.sframe_dist = key_frame_interval_;
@@ -205,11 +206,12 @@ int SvtAv1Encoder::Encode(
   libyuv::SplitUVPlane(raw_frame.Buffer() + pixels, width, picture.cb, width / 2,
                        picture.cr, width / 2, width / 2, height / 2);
 
+  const int64_t input_capture_ts = raw_frame.CapturedTimestamp();
   EbBufferHeaderType input{};
   input.size = sizeof(input);
   input.p_buffer = reinterpret_cast<uint8_t*>(&picture);
   input.n_filled_len = static_cast<uint32_t>(frame_size);
-  input.pts = raw_frame.CapturedTimestamp();
+  input.pts = input_capture_ts;
   bool key_frame = force_idr_ ||
                    (key_frame_interval_ > 0 && seq_ % key_frame_interval_ == 0);
 
@@ -232,6 +234,7 @@ int SvtAv1Encoder::Encode(
     return -1;
   }
 
+  pending_capture_timestamps_.push_back(input_capture_ts);
   if (key_frame) {
     applied_bitrate_ = target_bitrate_;
     last_key_frame_ms_ = clock_->CurrentTimeMs();
@@ -239,44 +242,50 @@ int SvtAv1Encoder::Encode(
   ++seq_;
   force_idr_ = false;
 
-  EbBufferHeaderType* output_packet = nullptr;
+  while (!pending_capture_timestamps_.empty()) {
+    EbBufferHeaderType* output_packet = nullptr;
+    const EbErrorType packet_ret =
+        svt_av1_enc_get_packet(svt_av1_encoder_, &output_packet, 0);
+    if (packet_ret == EB_NoErrorEmptyQueue) {
+      LOG_DEBUG("No packet available");
+      break;
+    }
+    if (packet_ret != EB_ErrorNone) {
+      LOG_ERROR("Failed to get packet");
+      return -1;
+    }
 
-  EbErrorType packet_ret =
-      svt_av1_enc_get_packet(svt_av1_encoder_, &output_packet, 0);
-  if (packet_ret == EB_NoErrorEmptyQueue) {
-    LOG_DEBUG("No packet available");
-    return 0;
-  }
-  if (packet_ret != EB_ErrorNone) {
-    LOG_ERROR("Failed to get packet");
-    return -1;
-  }
-
-  if (output_packet && output_packet->n_filled_len > 0) {
-    if (on_encoded_image) {
-      EncodedFrame encoded_frame(output_packet->p_buffer,
-                                 output_packet->n_filled_len, frame_width_,
-                                 frame_height_);
-      encoded_frame.SetFrameType((output_packet->pic_type == EB_AV1_KEY_PICTURE)
-                                     ? kVideoFrameKey
-                                     : kVideoFrameDelta);
-      encoded_frame.SetEncodedWidth(frame_width_);
-      encoded_frame.SetEncodedHeight(frame_height_);
-      encoded_frame.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
-      encoded_frame.SetEncodedTimestamp(clock_->CurrentTime());
-      encoded_frame.SetQp(static_cast<int>(output_packet->avg_qp), 0, 63,
-                          true);
-      on_encoded_image(encoded_frame);
+    const int64_t fallback_captured_ts = pending_capture_timestamps_.front();
+    pending_capture_timestamps_.pop_front();
+    if (output_packet && output_packet->n_filled_len > 0) {
+      if (on_encoded_image) {
+        // Preserve each emitted packet's true capture timestamp instead of
+        // stamping queued output with a newer input frame's timestamp.
+        const int64_t packet_captured_ts =
+            output_packet->pts > 0 ? output_packet->pts : fallback_captured_ts;
+        EncodedFrame encoded_frame(output_packet->p_buffer,
+                                   output_packet->n_filled_len, frame_width_,
+                                   frame_height_);
+        encoded_frame.SetFrameType((output_packet->pic_type == EB_AV1_KEY_PICTURE)
+                                       ? kVideoFrameKey
+                                       : kVideoFrameDelta);
+        encoded_frame.SetEncodedWidth(frame_width_);
+        encoded_frame.SetEncodedHeight(frame_height_);
+        encoded_frame.SetCapturedTimestamp(packet_captured_ts);
+        encoded_frame.SetEncodedTimestamp(clock_->CurrentTime());
+        encoded_frame.SetQp(static_cast<int>(output_packet->avg_qp), 0, 63,
+                            true);
+        on_encoded_image(encoded_frame);
 #ifdef SAVE_ENCODED_AV1_STREAM
-      fwrite(encoded_frame.Buffer(), 1, encoded_frame.Size(), file_av1_);
+        fwrite(encoded_frame.Buffer(), 1, encoded_frame.Size(), file_av1_);
 #endif
+      }
+    }
+
+    if (output_packet) {
+      svt_av1_enc_release_out_buffer(&output_packet);
     }
   }
-
-  if (output_packet) {
-    svt_av1_enc_release_out_buffer(&output_packet);
-  }
-  output_packet = nullptr;
 
   return 0;
 }

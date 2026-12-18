@@ -11,7 +11,9 @@ namespace minirtc {
 namespace {
 
 constexpr int64_t kRtxDeferredLifetimeMs = 200;
-constexpr int64_t kRtxRetryIntervalMs = 10;
+constexpr int64_t kRtxRetryIntervalMs = 4;
+constexpr size_t kSmallInteractiveQueueMaxPackets = 4;
+constexpr int64_t kSmallInteractiveQueueMaxBytes = 6000;
 
 webrtc::PacingController::Configuration LowLatencyPacingConfiguration(
     bool bounded_video_queue) {
@@ -89,9 +91,9 @@ void PacedSender::SetRtxBudget(int64_t bps, uint64_t version) {
     rtx_admission_budget_.SetRate(bps, now_ms);
     rtx_send_budget_.SetRate(bps, now_ms);
     // NACKs arrive in batches. Allow 100 ms of repairs (at least one datagram,
-    // at most 32 KiB) while the ordinary pacer still controls each send burst.
+    // at most 64 KiB) while the ordinary pacer still controls each send burst.
     const size_t burst_bytes =
-        static_cast<size_t>(std::clamp<int64_t>(bps / 80, 1500, 32768));
+        static_cast<size_t>(std::clamp<int64_t>(bps / 80, 1500, 65536));
     rtx_admission_budget_.SetMaxBurstBytes(burst_bytes);
     rtx_send_budget_.SetMaxBurstBytes(burst_bytes);
     FlushDeferredRtx();
@@ -777,9 +779,22 @@ void PacedSender::MaybeProcessPackets(
     next_send_time = std::min(
         next_send_time, now + webrtc::TimeDelta::Millis(kRtxRetryIntervalMs));
 
-  // Do not hold back in probing.
+  // Do not hold back in probing, when retransmissions are waiting, or for
+  // small interactive queues on low-RTT direct paths.
   webrtc::TimeDelta hold_back_window = webrtc::TimeDelta::Zero();
-  if (!pacing_controller_.IsProbing()) {
+  const size_t queued_packets = pacing_controller_.QueueSizePackets();
+  const bool has_queued_rtx =
+      pacing_controller_.SizeInPacketsPerRtpPacketMediaType()
+          [static_cast<size_t>(webrtc::RtpPacketMediaType::kRetransmission)] >
+      0;
+  const bool fast_send_small_queue =
+      max_hold_back_window_ < kDefaultMaxHoldBackWindow &&
+      queued_packets > 0 &&
+      queued_packets <= kSmallInteractiveQueueMaxPackets &&
+      pacing_controller_.QueueSizeData() <=
+          webrtc::DataSize::Bytes(kSmallInteractiveQueueMaxBytes);
+  if (!pacing_controller_.IsProbing() && !has_queued_rtx &&
+      !fast_send_small_queue) {
     hold_back_window = max_hold_back_window_;
     webrtc::DataRate pacing_rate = pacing_controller_.pacing_rate();
     if (max_hold_back_window_in_packets_ != kNoPacketHoldback &&
