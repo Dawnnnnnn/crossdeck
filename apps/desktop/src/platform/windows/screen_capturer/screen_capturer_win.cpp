@@ -24,6 +24,7 @@
 #include "libyuv.h"
 #include "captured_cursor_state.h"
 #include "capture_backend_policy.h"
+#include "capture_timing_guard.h"
 #include "display_presence.h"
 #include "display_label.h"
 #include "virtual_display_binding.h"
@@ -2038,6 +2039,9 @@ bool ScreenCapturerWin::StartSecureDesktopSharedCapture(
 }
 
 int ScreenCapturerWin::SecureDesktopCaptureLoop(bool normal_backend_suspended) {
+  // Keep 1 ms multimedia timer resolution active only for the live capture
+  // session (including backend transitions and secure desktop capture).
+  TimerPeriodGuard timer_period;
   // Recovery can construct or close WGC on this worker.
   ScopedWinRtApartment apartment;
   ULONGLONG last_error_tick = 0;

@@ -40,6 +40,10 @@ class CaptureFramePacer {
     SleepUntil(target);
   }
 
+  // Short high-resolution wait that preserves fractional frame cadence in
+  // deadline_ for the subsequent Wait() call.
+  void WaitBriefly(Clock::time_point target) { SleepUntil(target); }
+
   void Wait(Clock::time_point frame_started, int fps) {
     const auto now = Clock::now();
     // Keep fractional frame periods and compensate for small scheduler delays.

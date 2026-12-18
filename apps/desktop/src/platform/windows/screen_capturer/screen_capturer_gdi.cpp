@@ -11,6 +11,7 @@
 
 #include <display_stream_id.h>
 #include "capture_frame_pacer.h"
+#include "capture_timing_guard.h"
 #include "capture_dib.h"
 #include "captured_cursor_state.h"
 #include "cursor_draw.h"
@@ -250,6 +251,8 @@ int ScreenCapturerGdi::ResetToInitialMonitor() {
 }
 
 void ScreenCapturerGdi::CaptureLoop() {
+  TimerPeriodGuard timer_period;
+  ScopedThreadPriority thread_priority(THREAD_PRIORITY_ABOVE_NORMAL);
   ScopedWindowsPhysicalCoordinates physical_coordinates;
   CaptureFramePacer pacer;
   CaptureFramePacer::Clock::time_point last_sample{};

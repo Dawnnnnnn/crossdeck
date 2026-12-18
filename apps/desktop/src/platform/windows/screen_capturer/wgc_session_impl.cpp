@@ -1,18 +1,50 @@
 #include "wgc_session_impl.h"
 
 #include <Windows.Graphics.Capture.Interop.h>
+#include <d3d10.h>
+#include <dxgi1_2.h>
 #include <winrt/Windows.Security.Authorization.AppCapabilityAccess.h>
 
 #include <string>
 #include <utility>
 
+#include "display_label.h"
 #include "hdr_capture.h"
 #include "rd_log.h"
 #include "screen_capturer.h"
+#include "wgc_nv12_frames.h"
 
 namespace crossdesk {
 
 namespace {
+Microsoft::WRL::ComPtr<IDXGIAdapter1> FindHardwareAdapterForMonitor(
+    HMONITOR monitor) {
+  if (!monitor) return nullptr;
+  Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+  if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return nullptr;
+  Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+  for (UINT a = 0; SUCCEEDED(factory->EnumAdapters1(
+                       a, adapter.ReleaseAndGetAddressOf()));
+       ++a) {
+    DXGI_ADAPTER_DESC1 adapter_desc{};
+    if (FAILED(adapter->GetDesc1(&adapter_desc)) ||
+        (adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) {
+      continue;
+    }
+    Microsoft::WRL::ComPtr<IDXGIOutput> output;
+    for (UINT o = 0; SUCCEEDED(adapter->EnumOutputs(
+                         o, output.ReleaseAndGetAddressOf()));
+         ++o) {
+      DXGI_OUTPUT_DESC output_desc{};
+      if (SUCCEEDED(output->GetDesc(&output_desc)) &&
+          output_desc.AttachedToDesktop && output_desc.Monitor == monitor) {
+        return adapter;
+      }
+    }
+  }
+  return nullptr;
+}
+
 void ApplyCaptureBorderPreference(
     const winrt::Windows::Graphics::Capture::GraphicsCaptureSession& session) {
 #ifdef ____x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureSession3_INTERFACE_DEFINED__
@@ -67,6 +99,15 @@ void WgcSessionImpl::RegisterObserver(wgc_session_observer* observer) {
   observer_ = observer;
 }
 
+void WgcSessionImpl::SetNativeOutput(bool enabled) {
+  std::lock_guard locker(lock_);
+  native_output_enabled_ = enabled;
+  if (!enabled) {
+    cached_gpu_frame_.Reset();
+    gpu_frames_.reset();
+  }
+}
+
 int WgcSessionImpl::Start(bool show_cursor) {
   std::lock_guard locker(lock_);
 
@@ -93,6 +134,7 @@ int WgcSessionImpl::Pause() {
   is_paused_ = true;
   restart_on_sample_ = false;
   if (mailbox_) mailbox_->Pause();
+  cached_gpu_frame_.Reset();
   repeat_after_ = {};
 
   if (!is_initialized_) {
@@ -122,30 +164,91 @@ int WgcSessionImpl::Resume() {
 }
 
 auto WgcSessionImpl::CreateD3D11Device() {
-  winrt::com_ptr<ID3D11Device> d3d_device;
-  HRESULT hr;
+  using Microsoft::WRL::ComPtr;
+  ComPtr<ID3D11Device> d3d_device;
+  HRESULT hr = E_FAIL;
+  is_hardware_device_ = false;
+  d3d11_vendor_id_ = 0;
 
-  WINRT_ASSERT(!d3d_device);
+  constexpr D3D_FEATURE_LEVEL kFeatureLevels[] = {
+      D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+      D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
 
-  D3D_DRIVER_TYPE type = D3D_DRIVER_TYPE_HARDWARE;
-  UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-  hr = D3D11CreateDevice(nullptr, type, nullptr, flags, nullptr, 0,
-                         D3D11_SDK_VERSION, d3d_device.put(), nullptr, nullptr);
+  const auto try_create = [&](IDXGIAdapter* adapter,
+                              D3D_DRIVER_TYPE driver_type,
+                              UINT flags) -> HRESULT {
+    ComPtr<ID3D11Device> candidate;
+    HRESULT result = D3D11CreateDevice(
+        adapter, driver_type, nullptr, flags, kFeatureLevels,
+        static_cast<UINT>(ARRAYSIZE(kFeatureLevels)), D3D11_SDK_VERSION,
+        candidate.GetAddressOf(), nullptr, nullptr);
+    if (result == E_INVALIDARG) {
+      result = D3D11CreateDevice(adapter, driver_type, nullptr, flags, nullptr,
+                                 0, D3D11_SDK_VERSION, candidate.GetAddressOf(),
+                                 nullptr, nullptr);
+    }
+    if (SUCCEEDED(result) && candidate) {
+      d3d_device = std::move(candidate);
+    }
+    return result;
+  };
 
-  if (DXGI_ERROR_UNSUPPORTED == hr) {
-    // change D3D_DRIVER_TYPE
-    type = D3D_DRIVER_TYPE_WARP;
-    hr = D3D11CreateDevice(nullptr, type, nullptr, flags, nullptr, 0,
-                           D3D11_SDK_VERSION, d3d_device.put(), nullptr,
-                           nullptr);
+  const HMONITOR monitor =
+      target_.is_window
+          ? MonitorFromWindow(target_.hwnd, MONITOR_DEFAULTTONEAREST)
+          : target_.hmonitor;
+  ComPtr<IDXGIAdapter1> monitor_adapter = FindHardwareAdapterForMonitor(monitor);
+  constexpr UINT kVideoFlags =
+      D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+  constexpr UINT kBasicFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+
+  if (monitor_adapter) {
+    hr = try_create(monitor_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, kVideoFlags);
+    if (FAILED(hr)) {
+      hr = try_create(monitor_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN,
+                      kBasicFlags);
+    }
+    if (SUCCEEDED(hr)) is_hardware_device_ = true;
+  }
+
+  if (FAILED(hr)) {
+    hr = try_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, kVideoFlags);
+    if (FAILED(hr)) {
+      hr = try_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, kBasicFlags);
+    }
+    if (SUCCEEDED(hr)) is_hardware_device_ = true;
+  }
+
+  if (FAILED(hr)) {
+    hr = try_create(nullptr, D3D_DRIVER_TYPE_WARP, kBasicFlags);
+    is_hardware_device_ = false;
   }
 
   winrt::check_hresult(hr);
 
-  winrt::com_ptr<::IInspectable> d3d11_device;
+  ComPtr<IDXGIDevice> dxgi_device;
+  winrt::check_hresult(d3d_device.As(&dxgi_device));
+
+  ComPtr<IDXGIAdapter> actual_adapter;
+  DXGI_ADAPTER_DESC actual_desc{};
+  if (SUCCEEDED(dxgi_device->GetAdapter(&actual_adapter)) &&
+      SUCCEEDED(actual_adapter->GetDesc(&actual_desc))) {
+    d3d11_vendor_id_ = actual_desc.VendorId;
+    if (actual_desc.VendorId == 0x1414u && actual_desc.DeviceId == 0x008Cu) {
+      // Microsoft Basic Render Driver (WARP).
+      is_hardware_device_ = false;
+    }
+    LOG_INFO("WGC: session {} D3D11 device ready on '{}' (vendor=0x{:04X}, hw={})",
+             id_, WideToUtf8(actual_desc.Description), d3d11_vendor_id_,
+             is_hardware_device_);
+  }
+
+  d3d11_device_ = std::move(d3d_device);
+
+  winrt::com_ptr<::IInspectable> inspectable_device;
   winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(
-      d3d_device.as<IDXGIDevice>().get(), d3d11_device.put()));
-  return d3d11_device
+      dxgi_device.Get(), inspectable_device.put()));
+  return inspectable_device
       .as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
 }
 
@@ -181,11 +284,20 @@ HRESULT WgcSessionImpl::CreateMappedTexture(ID3D11Texture2D* source) {
   map_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
   map_desc.MiscFlags = 0;
 
-  auto d3dDevice =
-      GetDXGIInterfaceFromObject<ID3D11Device>(d3d11_direct_device_);
+  if (!d3d11_device_) return E_POINTER;
+  return d3d11_device_->CreateTexture2D(&map_desc, nullptr,
+                                        d3d11_texture_mapped_.put());
+}
 
-  return d3dDevice->CreateTexture2D(&map_desc, nullptr,
-                                    d3d11_texture_mapped_.put());
+bool WgcSessionImpl::ComputeCursorCaptured() const {
+  if (!last_show_cursor_) return false;
+  CURSORINFO cursor{};
+  cursor.cbSize = sizeof(cursor);
+  return GetCursorInfo(&cursor) && cursor.hCursor &&
+         (cursor.flags & CURSOR_SHOWING) != 0 &&
+         (target_.is_window ||
+          MonitorFromPoint(cursor.ptScreenPos, MONITOR_DEFAULTTONULL) ==
+              target_.hmonitor);
 }
 
 winrt::Windows::Graphics::DirectX::DirectXPixelFormat
@@ -257,6 +369,15 @@ int WgcSessionImpl::StartCaptureLocked(bool show_cursor) {
     capture_session_.IsCursorCaptureEnabled(show_cursor);
     LOG_INFO("WGC: session {} cursor capture enabled={}", id_,
              capture_session_.IsCursorCaptureEnabled());
+    if (native_output_enabled_ && is_hardware_device_ && !gpu_frames_ &&
+        d3d11_device_) {
+      gpu_frames_ = WgcNv12Frames::CreateForCapture(
+          d3d11_device_.Get(), d3d11_vendor_id_, wmf_demand_);
+      if (gpu_frames_) {
+        LOG_INFO("WGC: session {} GPU NV12 zero-copy enabled (vendor=0x{:04X})",
+                 id_, d3d11_vendor_id_);
+      }
+    }
     capture_session_.StartCapture();
     is_running_ = true;
     return 0;
@@ -335,6 +456,8 @@ void WgcSessionImpl::StopLocked() {
   }
 
   d3d11_texture_mapped_ = nullptr;
+  cached_gpu_frame_.Reset();
+  gpu_frames_.reset();
   hdr_tone_mapper_.reset();
 }
 
@@ -386,13 +509,15 @@ std::chrono::steady_clock::time_point WgcSessionImpl::Sample(
       // and static desktops still need periodic 1s idle refreshes so FIR /
       // keyframe requests can recover after packet loss.
       const auto now = std::chrono::steady_clock::now();
+      const auto* cached_native =
+          cached_gpu_frame_ ? cached_gpu_frame_->Descriptor() : nullptr;
       if (pointer_changed) {
-        if (observer_) observer_->RepeatFrame(id_);
+        if (observer_) observer_->RepeatFrame(id_, cached_native);
         repeat_after_ = now + ScreenCapturer::kFinalFrameRefreshDelay;
       } else if (repeat_after_ != std::chrono::steady_clock::time_point{} &&
                  now >= repeat_after_) {
         repeat_after_ = now + ScreenCapturer::kIdleRefreshInterval;
-        if (observer_) observer_->RepeatFrame(id_);
+        if (observer_) observer_->RepeatFrame(id_, cached_native);
       }
     } else {
       // Keep repeat_after_ intact if ReadFrameLocked returns early without
@@ -425,6 +550,7 @@ void WgcSessionImpl::ReadFrameLocked(
     // The acquired surface still belongs to the old pool.
     frame.Close();
     d3d11_texture_mapped_ = nullptr;
+    cached_gpu_frame_.Reset();
     if (hdr_changed) hdr_tone_mapper_.reset();
     capture_framepool_.Recreate(d3d11_direct_device_, CapturePixelFormat(),
                                 2, frame_size);
@@ -453,6 +579,36 @@ void WgcSessionImpl::ReadFrameLocked(
   } else if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
     return;
   }
+
+  if (gpu_frames_ && gpu_frames_->HasPersistentReadbackFailure()) {
+    LOG_WARN("WGC: session {} disabling GPU NV12 after persistent readback failures",
+             id_);
+    cached_gpu_frame_.Reset();
+    gpu_frames_.reset();
+  }
+
+  // Release the cached GPU slot before converting so all 3 shared NV12 slots
+  // remain available for the asynchronous hardware encoder.
+  cached_gpu_frame_.Reset();
+  if (native_output_enabled_ && gpu_frames_ &&
+      (!wmf_demand_ || wmf_demand_->TryNative())) {
+    cached_gpu_frame_ = gpu_frames_->Convert(sdr_texture);
+    if (cached_gpu_frame_) {
+      frame.Close();
+      if (observer_) {
+        const auto* native = cached_gpu_frame_->Descriptor();
+        observer_->OnFrame(
+            wgc_session_frame{native->width, native->height, 0, nullptr,
+                              ComputeCursorCaptured(), native},
+            id_);
+        frame_failure_reported_ = false;
+        repeat_after_ = std::chrono::steady_clock::now() +
+                        ScreenCapturer::kFinalFrameRefreshDelay;
+      }
+      return;
+    }
+  }
+
   if (!d3d11_texture_mapped_) {
     HRESULT tex_hr = CreateMappedTexture(sdr_texture);
     if (FAILED(tex_hr)) {
@@ -479,20 +635,12 @@ void WgcSessionImpl::ReadFrameLocked(
       ~UnmapOnExit() { context->Unmap(texture, 0); }
     } unmap{d3d11_device_context_.get(), d3d11_texture_mapped_.get()};
     if (map_result.pData && observer_) {
-      CURSORINFO cursor{};
-      cursor.cbSize = sizeof(cursor);
-      const bool cursor_captured =
-          last_show_cursor_ && GetCursorInfo(&cursor) && cursor.hCursor &&
-          (cursor.flags & CURSOR_SHOWING) != 0 &&
-          (target_.is_window ||
-           MonitorFromPoint(cursor.ptScreenPos, MONITOR_DEFAULTTONULL) ==
-               target_.hmonitor);
       observer_->OnFrame(
           wgc_session_frame{static_cast<unsigned int>(frame_size.Width),
                             static_cast<unsigned int>(frame_size.Height),
                             map_result.RowPitch,
                             static_cast<const unsigned char*>(map_result.pData),
-                            cursor_captured},
+                            ComputeCursorCaptured(), nullptr},
           id_);
       frame_failure_reported_ = false;
       repeat_after_ = std::chrono::steady_clock::now() + ScreenCapturer::kFinalFrameRefreshDelay;
@@ -536,8 +684,14 @@ int WgcSessionImpl::InitializeLocked() {
   if (is_initialized_) return 0;
 
   d3d11_texture_mapped_ = nullptr;
+  cached_gpu_frame_.Reset();
+  gpu_frames_.reset();
+  wmf_demand_.Reset();
+  d3d11_device_.Reset();
   d3d11_device_context_ = nullptr;
   d3d11_direct_device_ = nullptr;
+  d3d11_vendor_id_ = 0;
+  is_hardware_device_ = false;
   capture_frame_size_ = {};
 
   try {
@@ -551,10 +705,21 @@ int WgcSessionImpl::InitializeLocked() {
       return 86;
     }
 
-    // Set up
-    auto d3d11_device =
-        GetDXGIInterfaceFromObject<ID3D11Device>(d3d11_direct_device_);
-    d3d11_device->GetImmediateContext(d3d11_device_context_.put());
+    // Set up immediate context with multithread protection so hardware encoders
+    // (AMD AMF / WMF QSV) and async readbacks can safely access this device.
+    if (!d3d11_device_) {
+      auto d3d11_device =
+          GetDXGIInterfaceFromObject<ID3D11Device>(d3d11_direct_device_);
+      d3d11_device_ = d3d11_device.get();
+    }
+    d3d11_device_->GetImmediateContext(d3d11_device_context_.put());
+    if (d3d11_device_context_) {
+      Microsoft::WRL::ComPtr<ID3D10Multithread> multithread;
+      if (SUCCEEDED(d3d11_device_context_->QueryInterface(
+              IID_PPV_ARGS(&multithread)))) {
+        multithread->SetMultithreadProtected(TRUE);
+      }
+    }
 
   } catch (const winrt::hresult_error& error) {
     LOG_ERROR("WGC: initialize capture failed, hr=0x{:08X}, thread={}",
@@ -579,8 +744,12 @@ void WgcSessionImpl::CleanUpLocked() {
   StopLocked();
 
   capture_item_ = nullptr;
+  wmf_demand_.Reset();
+  d3d11_device_.Reset();
   d3d11_device_context_ = nullptr;
   d3d11_direct_device_ = nullptr;
+  d3d11_vendor_id_ = 0;
+  is_hardware_device_ = false;
   capture_frame_size_ = {};
   is_initialized_ = false;
   is_paused_ = false;

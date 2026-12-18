@@ -82,18 +82,37 @@ class SecureDesktopWgcCapture {
   int InitializeWorker(int left, int top, int width, int height, int fps, bool cursor) {
     capture_ = WgcPluginCapturer::Create(live_frame_rate_);
     if (!capture_) return -1;
+    // The helper publishes cropped CPU NV12 bytes into shared memory for IPC;
+    // keep WGC directly on its CPU staging path without pinning the plugin DLL.
+    if (auto* wgc = dynamic_cast<WgcPluginCapturer*>(capture_.get())) {
+      wgc->SetNativeOutput(false);
+    }
     width_ = width;
     height_ = height;
     const int initialized = capture_->Init(fps, [this](unsigned char* data,
-        int size, int width, int height, const char* stream, const MiniRtcNativeVideoFrame*) {
+        int size, int width, int height, const char* stream,
+        const MiniRtcNativeVideoFrame* native) {
       if (size == ScreenCapturer::kBackendReset || size == ScreenCapturer::kDisplayTopologyChanged) {
         std::lock_guard lock(mutex_);
         invalidated_ = true;
         return;
       }
       // Capture() already retains the last image between genuine WGC updates.
-      if (current_capture_frame.repeated || !data || size <= 0 ||
+      if (current_capture_frame.repeated || size <= 0 ||
           !stream || stream_ != stream) return;
+      const uint8_t* src_nv12 = data;
+      std::vector<uint8_t> readback_nv12;
+      if (!src_nv12) {
+        if (!native || !native->copy_to_nv12 || width <= 0 || height <= 0) return;
+        const size_t expected_bytes =
+            static_cast<size_t>(width) * static_cast<size_t>(height) * 3 / 2;
+        readback_nv12.resize(expected_bytes);
+        if (native->copy_to_nv12(native->owner, readback_nv12.data(),
+                                 readback_nv12.size()) != 0) {
+          return;
+        }
+        src_nv12 = readback_nv12.data();
+      }
       std::lock_guard lock(mutex_);
       if (x_ < 0 || y_ < 0 || width <= 0 || height <= 0 ||
           x_ + width_ > width || y_ + height_ > height ||
@@ -105,8 +124,8 @@ class SecureDesktopWgcCapture {
       pending_.resize(luma * 3 / 2);
       for (int row = 0; row < height_; ++row)
         std::memcpy(pending_.data() + static_cast<size_t>(row) * width_,
-            data + static_cast<size_t>(y_ + row) * width + x_, width_);
-      const auto* uv = data + static_cast<size_t>(width) * height;
+            src_nv12 + static_cast<size_t>(y_ + row) * width + x_, width_);
+      const auto* uv = src_nv12 + static_cast<size_t>(width) * height;
       for (int row = 0; row < height_ / 2; ++row)
         std::memcpy(pending_.data() + luma + static_cast<size_t>(row) * width_,
             uv + static_cast<size_t>(y_ / 2 + row) * width + x_, width_);

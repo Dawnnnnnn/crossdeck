@@ -48,6 +48,15 @@ struct DxgiAcquireTimeoutInput {
   std::chrono::milliseconds idle_refresh_interval{1000};
 };
 
+struct DxgiReadbackWaitInput {
+  using Clock = std::chrono::steady_clock;
+
+  bool has_pending_readback = false;
+  Clock::time_point now{};
+  Clock::time_point last_sample{};
+  DxgiPacePlan pace_plan{};
+};
+
 namespace detail {
 
 inline uint32_t CeilDurationToMs(std::chrono::nanoseconds remaining) {
@@ -60,7 +69,7 @@ inline uint32_t CeilDurationToMs(std::chrono::nanoseconds remaining) {
 
 // Check control requests, software cursor changes and demand between waits.
 inline constexpr uint32_t kDxgiMaxAcquireTimeoutMs = 16;
-inline constexpr uint32_t kDxgiPendingReadbackRetryMs = 2;
+inline constexpr uint32_t kDxgiPendingReadbackRetryMs = 1;
 
 inline DxgiPacePlan ComputeDxgiPacePlan(DxgiAcquireOutcome last_outcome,
                                         int target_fps,
@@ -104,6 +113,24 @@ inline DxgiPacePlan ComputeDxgiPacePlan(DxgiAcquireOutcome last_outcome,
       return {DxgiPaceMode::kFullFrame, frame_interval};
   }
   return {DxgiPaceMode::kNone, std::chrono::nanoseconds::zero()};
+}
+
+// Returns the short wait before retrying a non-blocking staging Map while
+// staying within the current frame's pacing window. Returns zero once nothing
+// is pending or the pacing deadline has elapsed so AcquireNextFrame can run.
+inline std::chrono::nanoseconds ComputeDxgiPendingReadbackWait(
+    const DxgiReadbackWaitInput& in) {
+  if (!in.has_pending_readback) return std::chrono::nanoseconds::zero();
+  const auto retry = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::milliseconds(kDxgiPendingReadbackRetryMs));
+  if (in.last_sample == DxgiReadbackWaitInput::Clock::time_point{} ||
+      in.pace_plan.mode == DxgiPaceMode::kNone ||
+      in.pace_plan.min_interval <= std::chrono::nanoseconds::zero()) {
+    return retry;
+  }
+  const auto pace_deadline = in.last_sample + in.pace_plan.min_interval;
+  if (in.now >= pace_deadline) return std::chrono::nanoseconds::zero();
+  return (std::min)(retry, pace_deadline - in.now);
 }
 
 inline uint32_t ComputeDxgiAcquireTimeoutMs(const DxgiAcquireTimeoutInput& in) {

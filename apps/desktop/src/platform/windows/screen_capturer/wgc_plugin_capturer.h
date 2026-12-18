@@ -99,6 +99,11 @@ class WgcPluginCapturer final : public ScreenCapturer {
     pointer_refresh_fn_(impl_, enabled);
     return true;
   }
+  bool SetNativeOutput(bool enabled) {
+    if (!native_output_fn_) return false;
+    native_output_fn_(impl_, enabled);
+    return true;
+  }
   int SetCursorCapture(bool enabled) {
     if (set_cursor_fn_) return set_cursor_fn_(impl_, enabled);
     // Older plugins only apply the cursor setting at startup.
@@ -138,6 +143,8 @@ class WgcPluginCapturer final : public ScreenCapturer {
         GetProcAddress(module, "CrossDeskWgcFrameIsRepeat"));
     pointer_refresh_fn_ = reinterpret_cast<decltype(pointer_refresh_fn_)>(
         GetProcAddress(module, "CrossDeskSetWgcPointerRefresh"));
+    native_output_fn_ = reinterpret_cast<decltype(native_output_fn_)>(
+        GetProcAddress(module, "CrossDeskSetWgcNativeOutput"));
     // Use the legacy restart path unless both parts of the extension exist.
     if (!frame_cursor_fn_) set_cursor_fn_ = nullptr;
   }
@@ -147,6 +154,7 @@ class WgcPluginCapturer final : public ScreenCapturer {
   ScreenCapturer* impl_;
   DestroyFn destroy_fn_;
   decltype(&CrossDeskSetWgcPointerRefresh) pointer_refresh_fn_ = nullptr;
+  decltype(&CrossDeskSetWgcNativeOutput) native_output_fn_ = nullptr;
   decltype(&CrossDeskWgcFrameIsRepeat) frame_repeat_fn_ = nullptr;
   SetCursorFn set_cursor_fn_ = nullptr;
   FrameCursorFn frame_cursor_fn_ = nullptr;

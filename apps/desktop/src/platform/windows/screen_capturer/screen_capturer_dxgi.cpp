@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "capture_frame_pacer.h"
+#include "capture_timing_guard.h"
 #include "captured_nv12_frame.h"
 #include "captured_cursor_state.h"
 #include "cursor_frame_compositor.h"
@@ -447,6 +448,9 @@ bool ScreenCapturerDxgi::QueueReadback(ID3D11Texture2D* texture, bool cursor_emb
     if (FAILED(d3d_device_->CreateTexture2D(&desc, nullptr, &slot.texture))) return false;
   }
   d3d_context_->CopyResource(slot.texture.Get(), texture);
+  // Kick off the GPU-to-staging transfer immediately so prompt non-blocking
+  // Map polling completes within ~1 ms instead of waiting for a later Flush.
+  d3d_context_->Flush();
   slot.cursor_embedded = cursor_embedded;
   slot.cursor_refresh = cursor_refresh;
   pending_readbacks_ = pending_readbacks_ ? 2 : 1;
@@ -535,6 +539,8 @@ HRESULT ScreenCapturerDxgi::ConvertFrame(ID3D11Texture2D* staging, int frame_mon
 }
 
 void ScreenCapturerDxgi::CaptureLoop() {
+  TimerPeriodGuard timer_period;
+  ScopedThreadPriority thread_priority(THREAD_PRIORITY_ABOVE_NORMAL);
   ScopedWindowsPhysicalCoordinates physical_coordinates;
   CursorFrameCompositor cursor_compositor;
   CaptureFramePacer pacer;
@@ -823,8 +829,34 @@ void ScreenCapturerDxgi::CaptureLoop() {
         pending_readbacks_ = 0;  // This newer native frame supersedes queued CPU frames.
         cached_cpu.reset();
         publish(cursor, cursor.already_embedded, true);
-      } else if (pending_readbacks_ == 2 || !cached_frame_valid) {
+      } else {
+        // Drain promptly instead of letting a newly submitted staging copy sit
+        // idle across an entire 85%-100% frame pacing sleep.
         drain_readback();
+        if (capture_lock.owns_lock() && pending_readbacks_ > 0) {
+          const auto drain_pace = ComputeDxgiPacePlan(
+              DxgiAcquireOutcome::kPresented, fps,
+              display_refresh_hz_.load(std::memory_order_relaxed));
+          while (running_ && !paused_ &&
+                 cached_generation == duplication_generation_ && duplication_ &&
+                 pending_readbacks_ > 0) {
+            const auto drain_now = CaptureFramePacer::Clock::now();
+            const auto retry_wait = ComputeDxgiPendingReadbackWait(
+                {true, drain_now, last_sample, drain_pace});
+            if (retry_wait <= std::chrono::nanoseconds::zero()) break;
+            capture_lock.unlock();
+            pacer.WaitBriefly(drain_now + retry_wait);
+            capture_lock.lock();
+            if (!running_ || paused_ ||
+                cached_generation != duplication_generation_ || !duplication_ ||
+                frame_monitor != monitor_index_.load() ||
+                pending_readbacks_ == 0) {
+              break;
+            }
+            drain_readback();
+            if (!capture_lock.owns_lock()) break;
+          }
+        }
       }
       return true;
     };

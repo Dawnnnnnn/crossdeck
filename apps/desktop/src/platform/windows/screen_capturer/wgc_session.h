@@ -5,17 +5,20 @@
 
 #include <chrono>
 
+#include "minirtc.h"
+
 namespace crossdesk {
 
 class WgcSession {
  public:
   struct wgc_session_frame {
-    unsigned int width;
-    unsigned int height;
-    unsigned int row_pitch;
+    unsigned int width = 0;
+    unsigned int height = 0;
+    unsigned int row_pitch = 0;
 
-    const unsigned char* data;
-    bool cursor_captured;
+    const unsigned char* data = nullptr;
+    bool cursor_captured = false;
+    const MiniRtcNativeVideoFrame* native_frame = nullptr;
   };
 
   class wgc_session_observer {
@@ -23,7 +26,8 @@ class WgcSession {
     virtual ~wgc_session_observer() {}
     virtual void OnFrame(const wgc_session_frame& frame, int id) = 0;
     virtual void FrameAvailable() = 0;
-    virtual void RepeatFrame(int id) = 0;
+    virtual void RepeatFrame(
+        int id, const MiniRtcNativeVideoFrame* native_frame = nullptr) = 0;
   };
 
  public:
@@ -33,6 +37,7 @@ class WgcSession {
   virtual int Initialize(HMONITOR hmonitor) = 0;
 
   virtual void RegisterObserver(wgc_session_observer* observer) = 0;
+  virtual void SetNativeOutput(bool enabled) = 0;
 
   virtual int Start(bool show_cursor) = 0;
   virtual int Stop() = 0;

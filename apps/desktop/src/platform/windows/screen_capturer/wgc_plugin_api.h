@@ -35,6 +35,8 @@ CROSSDESK_WGC_PLUGIN_API bool CrossDeskWgcFrameCapturesCursor();
 CROSSDESK_WGC_PLUGIN_API bool CrossDeskWgcFrameIsRepeat();
 CROSSDESK_WGC_PLUGIN_API void CrossDeskSetWgcPointerRefresh(
     crossdesk::ScreenCapturer* capturer, bool enabled);
+CROSSDESK_WGC_PLUGIN_API void CrossDeskSetWgcNativeOutput(
+    crossdesk::ScreenCapturer* capturer, bool enabled);
 }
 
 #endif

@@ -2,6 +2,7 @@
 #define _WGC_SESSION_IMPL_H_
 
 #include <d3d11_4.h>
+#include <wrl/client.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Capture.h>
 
@@ -14,6 +15,9 @@
 namespace crossdesk {
 
 class HdrToneMapper;
+class WgcCaptureDemand;
+class WgcNv12Frame;
+class WgcNv12Frames;
 
 class WgcSessionImpl : public WgcSession {
   struct __declspec(uuid("A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1"))
@@ -50,6 +54,7 @@ class WgcSessionImpl : public WgcSession {
   int Initialize(HMONITOR hmonitor) override;
 
   void RegisterObserver(wgc_session_observer* observer) override;
+  void SetNativeOutput(bool enabled) override;
 
   int Start(bool show_cursor) override;
   int Stop() override;
@@ -65,6 +70,7 @@ class WgcSessionImpl : public WgcSession {
   auto CreateCaptureItemForMonitor(HMONITOR hmonitor);
 
   HRESULT CreateMappedTexture(ID3D11Texture2D* source);
+  bool ComputeCursorCaptured() const;
   winrt::Windows::Graphics::DirectX::DirectXPixelFormat CapturePixelFormat() const;
   void RecoverClosedItemLocked();
   void ReadFrameLocked(const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame);
@@ -87,12 +93,19 @@ class WgcSessionImpl : public WgcSession {
   bool is_paused_ = false;
   bool restart_on_sample_ = false;
   bool last_show_cursor_ = false;
+  bool native_output_enabled_ = true;
+  bool is_hardware_device_ = false;
+  UINT d3d11_vendor_id_ = 0;
   bool frame_failure_reported_ = false;
   int applied_fps_ = 0;
   std::chrono::steady_clock::time_point repeat_after_{};
   std::chrono::steady_clock::time_point next_hdr_check_{};
   float hdr_white_scale_ = 0;
   std::unique_ptr<HdrToneMapper> hdr_tone_mapper_;
+  Microsoft::WRL::ComPtr<ID3D11Device> d3d11_device_;
+  Microsoft::WRL::ComPtr<WgcCaptureDemand> wmf_demand_;
+  std::unique_ptr<WgcNv12Frames> gpu_frames_;
+  Microsoft::WRL::ComPtr<WgcNv12Frame> cached_gpu_frame_;
   // Each pool has its own mailbox. WinRT callbacks never acquire the session
   // lock, which may be held across frame pool recreation or shutdown.
   struct FrameMailbox {

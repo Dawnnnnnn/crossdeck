@@ -11,6 +11,7 @@
 
 #include <display_stream_id.h>
 #include "capture_frame_pacer.h"
+#include "capture_timing_guard.h"
 #include "cursor_draw.h"
 #include "../winrt_apartment.h"
 #include "../windows_thread_dpi.h"
@@ -62,12 +63,20 @@ int ScreenCapturerWgc::SetCursorCapture(bool enabled) {
   return result;
 }
 
+void ScreenCapturerWgc::SetNativeOutput(bool enabled) {
+  native_output_enabled_.store(enabled, std::memory_order_relaxed);
+  for (auto& session : sessions_) {
+    if (session.session_) session.session_->SetNativeOutput(enabled);
+  }
+}
+
 ScreenCapturerWgc::~ScreenCapturerWgc() {
   CleanUp();
 
   if (nv12_frame_) {
     delete[] nv12_frame_;
     nv12_frame_ = nullptr;
+    nv12_buffer_size_ = 0;
     nv12_width_ = 0;
     nv12_height_ = 0;
   }
@@ -140,6 +149,8 @@ int ScreenCapturerWgc::RebuildSessions(int preferred_monitor_index) {
     sessions_.push_back(
         {std::make_unique<WgcSessionImpl>(i, frame_event_), false, false, false});
     sessions_.back().session_->RegisterObserver(this);
+    sessions_.back().session_->SetNativeOutput(
+        native_output_enabled_.load(std::memory_order_relaxed));
     error = sessions_.back().session_->Initialize((HMONITOR)display.handle);
     if (error != 0) {
       LOG_ERROR("WGC: initialize session {} failed, ret={}", i, error);
@@ -193,6 +204,7 @@ void ScreenCapturerWgc::RefreshDisplayBounds(bool resized) {
       if ((display.width & ~1) != nv12_width_ ||
           (display.height & ~1) != nv12_height_) {
         cached_monitor_ = -1;
+        cached_frame_is_native_ = false;
       }
     }
   }
@@ -285,6 +297,8 @@ int ScreenCapturerWgc::StartSessions(bool show_cursor) {
     return last_error != 0 ? last_error : -1;
   }
   sampling_thread_ = std::thread([this] {
+    TimerPeriodGuard timer_period;
+    ScopedThreadPriority thread_priority(THREAD_PRIORITY_ABOVE_NORMAL);
     ScopedWinRtApartment apartment;
     if (!apartment.ready()) {
       OnFrame({}, 0);
@@ -352,6 +366,13 @@ int ScreenCapturerWgc::Pause(int monitor_index) {
   if (!sessions_[monitor_index].paused_) {
     sessions_[monitor_index].session_->Pause();
     sessions_[monitor_index].paused_ = true;
+    {
+      std::lock_guard<std::mutex> lock(frame_mutex_);
+      if (cached_monitor_ == monitor_index) {
+        cached_monitor_ = -1;
+        cached_frame_is_native_ = false;
+      }
+    }
     LOG_INFO("Pausing session {}", monitor_index);
   }
   return 0;
@@ -376,6 +397,12 @@ int ScreenCapturerWgc::Stop() {
   if (sampling_thread_.joinable()) {
     FrameAvailable();
     sampling_thread_.join();
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    cached_monitor_ = -1;
+    cached_frame_is_native_ = false;
   }
 
   for (auto& session : sessions_) {
@@ -436,7 +463,8 @@ int ScreenCapturerWgc::ResetToInitialMonitor() {
 }
 void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
                                 int id) {
-  if (!frame.data && frame.width == 0 && frame.height == 0) {
+  if (!frame.data && !frame.native_frame && frame.width == 0 &&
+      frame.height == 0) {
     if (on_data_) on_data_(nullptr, ScreenCapturer::kBackendReset, 0, 0, "", nullptr);
     return;
   }
@@ -446,10 +474,38 @@ void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
 
   std::lock_guard<std::mutex> lock(frame_mutex_);
   cached_monitor_ = -1;
+  cached_frame_is_native_ = false;
 
   if (on_data_) {
     if (id < 0 || id >= static_cast<int>(sessions_.size())) {
       LOG_ERROR("WGC OnFrame invalid display index: {}", id);
+      return;
+    }
+
+    if (frame.native_frame) {
+      const auto* native = frame.native_frame;
+      if (native->width == 0 || native->height == 0 ||
+          ((native->width | native->height) & 1u) != 0 ||
+          native->width > 16384u || native->height > 16384u) {
+        LOG_ERROR("WGC OnFrame received invalid native frame size: {}x{}",
+                  native->width, native->height);
+        return;
+      }
+      const int even_width = static_cast<int>(native->width);
+      const int even_height = static_cast<int>(native->height);
+      const bool resized =
+          nv12_width_ != even_width || nv12_height_ != even_height;
+      RefreshDisplayBounds(resized);
+      nv12_width_ = even_width;
+      nv12_height_ = even_height;
+      const int nv12_size = even_width * even_height * 3 / 2;
+      const std::string stream_id = MakeDisplayStreamId(id);
+      cached_monitor_ = id;
+      cached_cursor_embedded_ = frame.cursor_captured;
+      cached_frame_is_native_ = true;
+      CapturedFrameScope frame_scope({frame.cursor_captured});
+      on_data_(nullptr, nv12_size, even_width, even_height, stream_id.c_str(),
+               native);
       return;
     }
 
@@ -480,15 +536,17 @@ void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
 
     const bool resized = nv12_width_ != even_width || nv12_height_ != even_height;
     RefreshDisplayBounds(resized);
-    int nv12_size = even_width * even_height * 3 / 2;
+    const int nv12_size = even_width * even_height * 3 / 2;
+    const size_t required_bytes = static_cast<size_t>(nv12_size);
 
-    if (!nv12_frame_ || resized) {
-      auto* buffer = new unsigned char[nv12_size];
+    if (!nv12_frame_ || nv12_buffer_size_ < required_bytes) {
+      auto* buffer = new unsigned char[required_bytes];
       delete[] nv12_frame_;
       nv12_frame_ = buffer;
-      nv12_width_ = even_width;
-      nv12_height_ = even_height;
+      nv12_buffer_size_ = required_bytes;
     }
+    nv12_width_ = even_width;
+    nv12_height_ = even_height;
 
     if (libyuv::ARGBToNV12(frame.data, static_cast<int>(frame.row_pitch),
                            nv12_frame_, even_width,
@@ -498,27 +556,41 @@ void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
     const std::string stream_id = MakeDisplayStreamId(id);
     cached_monitor_ = id;
     cached_cursor_embedded_ = frame.cursor_captured;
+    cached_frame_is_native_ = false;
     CapturedFrameScope frame_scope({frame.cursor_captured});
     on_data_(nv12_frame_, nv12_size, even_width, even_height,
              stream_id.c_str(), nullptr);
   }
 }
 
-void ScreenCapturerWgc::RepeatFrame(int id) {
+void ScreenCapturerWgc::RepeatFrame(
+    int id, const MiniRtcNativeVideoFrame* native_frame) {
   std::lock_guard lock(frame_mutex_);
   if (!running_ || !on_data_) return;
   RefreshDisplayBounds(false);
   if (cached_monitor_ < 0 || cached_monitor_ != id) return;
   const auto stream_id = MakeDisplayStreamId(id);
-  CapturedFrameScope frame_scope({cached_cursor_embedded_, true});
-  on_data_(nv12_frame_, nv12_width_ * nv12_height_ * 3 / 2, nv12_width_, nv12_height_,
-           stream_id.c_str(), nullptr);
+  if (native_frame &&
+      static_cast<int>(native_frame->width) == nv12_width_ &&
+      static_cast<int>(native_frame->height) == nv12_height_) {
+    CapturedFrameScope frame_scope({cached_cursor_embedded_, true});
+    on_data_(nullptr, nv12_width_ * nv12_height_ * 3 / 2, nv12_width_,
+             nv12_height_, stream_id.c_str(), native_frame);
+    return;
+  }
+  if (!cached_frame_is_native_ && nv12_frame_ && nv12_width_ > 0 &&
+      nv12_height_ > 0) {
+    CapturedFrameScope frame_scope({cached_cursor_embedded_, true});
+    on_data_(nv12_frame_, nv12_width_ * nv12_height_ * 3 / 2, nv12_width_,
+             nv12_height_, stream_id.c_str(), nullptr);
+  }
 }
 
 void ScreenCapturerWgc::CleanUp() {
   Stop();
   sessions_.clear();
   cached_monitor_ = -1;
+  cached_frame_is_native_ = false;
   {
     std::lock_guard lock(displays_mutex_);
     display_info_list_.clear();

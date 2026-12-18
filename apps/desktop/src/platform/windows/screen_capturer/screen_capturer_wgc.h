@@ -34,6 +34,7 @@ class ScreenCapturerWgc : public ScreenCapturer,
   void SetPointerRefresh(bool enabled) {
     if (refresh_pointer_.exchange(enabled) != enabled) FrameAvailable();
   }
+  void SetNativeOutput(bool enabled);
 
   int Pause(int monitor_index) override;
   int Resume(int monitor_index) override;
@@ -48,7 +49,8 @@ class ScreenCapturerWgc : public ScreenCapturer,
 
   void OnFrame(const WgcSession::wgc_session_frame& frame, int id) override;
   void FrameAvailable() override { SetEvent(frame_event_->get()); }
-  void RepeatFrame(int id) override;
+  void RepeatFrame(int id,
+                   const MiniRtcNativeVideoFrame* native_frame = nullptr) override;
 
  protected:
   void CleanUp();
@@ -76,6 +78,7 @@ class ScreenCapturerWgc : public ScreenCapturer,
 
   std::atomic_bool running_{false};
   std::atomic_bool refresh_pointer_{false};
+  std::atomic_bool native_output_enabled_{true};
   std::atomic_bool inited_{false};
 
   int fps_ = 60;
@@ -86,11 +89,13 @@ class ScreenCapturerWgc : public ScreenCapturer,
       std::make_shared<winrt::handle>(CreateEventW(nullptr, FALSE, FALSE, nullptr));
   int cached_monitor_ = -1;
   bool cached_cursor_embedded_ = false;
+  bool cached_frame_is_native_ = false;
 
   cb_desktop_data on_data_ = nullptr;
 
   unsigned char* nv12_frame_ = nullptr;
   unsigned char* nv12_frame_scaled_ = nullptr;
+  size_t nv12_buffer_size_ = 0;
   int nv12_width_ = 0;
   int nv12_height_ = 0;
 
