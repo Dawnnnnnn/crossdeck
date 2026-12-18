@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   p2p-unit-tests:
-    name: P2P/NAT C++ Unit Tests (10 suites)
+    name: P2P/NAT & QoS C++ Unit Tests (11 suites)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -127,7 +127,7 @@ jobs:
           restore-keys: |
             ubuntu24-p2p-ccache-v1-
 
-      - name: Compile and run all 10 P2P/NAT C++ unit test suites
+      - name: Compile and run all 11 MiniRTC C++ unit test suites
         env:
           CCACHE_DIR: ${{ runner.temp }}/dummy
         run: |
@@ -164,7 +164,6 @@ jobs:
           CORE_SOURCES=(
             "${MINIRTC_DIR}/src/ice/ice_agent.cpp"
             "${MINIRTC_DIR}/src/ice/ice_path_cache.cpp"
-            "${MINIRTC_DIR}/src/ice/ice_route.cpp"
             "${MINIRTC_DIR}/src/ice/path_intelligence.cpp"
             "${MINIRTC_DIR}/src/ice/port_mapping.cpp"
             "${MINIRTC_DIR}/src/ice/punch_budget.cpp"
@@ -214,6 +213,13 @@ jobs:
             route_quality_monitor_test
           )
 
+          echo "Compiling lan_low_latency_pacer_test..."
+          ccache g++ -std=c++17 -O2 -Wall -Wextra -Wno-unused-variable \
+            -I"${MINIRTC_DIR}/src/common" -I"${MINIRTC_DIR}/src/qos" \
+            "${MINIRTC_DIR}/tests/lan_low_latency_pacer_test.cpp" \
+            "${MINIRTC_DIR}/src/common/api/units/"*.cc \
+            -o "${BUILD_DIR}/bin/lan_low_latency_pacer_test"
+
           echo "Compiling 10 P2P test binaries..."
           PIDS=()
           for t in "${TESTS[@]}"; do
@@ -232,6 +238,8 @@ jobs:
           for pid in "${PIDS[@]}"; do
             wait "${pid}"
           done
+
+          TESTS=(lan_low_latency_pacer_test "${TESTS[@]}")
 
           ccache -s || true
 

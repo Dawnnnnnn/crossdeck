@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       desktop_version:
-        description: "Desktop version for branch builds (e.g. 1.7.12-2). Leave blank to use scripts/version.py."
+        description: "Desktop version for branch builds (e.g. 1.7.13-6). Leave blank to use scripts/version.py."
         required: false
         type: string
       patch:
@@ -64,7 +64,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/heads/* ]]; then
             VERSION_REF="${CROSSDESK_DESKTOP_VERSION:-$(python3 scripts/version.py show desktop --field version)}"
             if [[ ! "${VERSION_REF}" =~ ^v?[0-9]+(\.[0-9]+){1,3}(-[0-9]+)?$ ]]; then
-              echo "::error::desktop_version must look like 1.7.12 or 1.7.12-2"
+              echo "::error::desktop_version must look like 1.7.13 or 1.7.13-6"
               exit 1
             fi
           elif [[ -n "${CROSSDESK_DESKTOP_VERSION}" ]]; then
@@ -109,11 +109,21 @@ jobs:
           echo "version=${VERSION_NUM}" >> "$GITHUB_OUTPUT"
           echo "Resolved release version: ${VERSION_NUM}"
 
-  build-linux-amd64:
-    name: Build Linux (amd64)
+  build-linux:
+    name: Build Linux (${{ matrix.arch }})
     needs: prepare-version
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            package_script: ./apps/desktop/scripts/linux/pkg_amd64.sh
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            package_script: ./apps/desktop/scripts/linux/pkg_arm64.sh
     container:
       image: crossdesk/ubuntu20.04:buildenv-cuda12.6.3-gcc10-cmake3.31.6-pipewire0.3.48-xmake3.0.9-rust1.92.0
       options: --user root
@@ -121,28 +131,27 @@ jobs:
       LEGAL_VERSION: ${{ needs.prepare-version.outputs.version }}
       CUDA_PATH: /usr/local/cuda
       XMAKE_GLOBALDIR: /data
-      EXPECTED_ARCH: amd64
+      EXPECTED_ARCH: ${{ matrix.arch }}
       EXPECTED_RUST_VERSION: "1.92.0"
       CARGO_BUILD_JOBS: "4"
       MAKEFLAGS: "-j4"
+      # Cache only packages added or patched on top of the published buildenv image (~280 MB vs ~1.5 GB).
+      LINUX_DELTA_PACKAGE_PATHS: |
+        /data/.xmake/packages/s/slint/1.19.1
+        /data/.xmake/packages/p/python/3.12.*
+        /data/.xmake/packages/l/libdatachannel/v0.24.5
+        /data/.xmake/packages/l/libnice/0.1.24
+        /data/.xmake/packages/o/openssl/3.3.2
+        /data/.xmake/packages/o/openssl3/3.3.2
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
-
-      - name: Restore Xmake packages cache
-        id: xmake-pkg-cache
-        uses: actions/cache/restore@v5
-        with:
-          path: /data/.xmake/packages
-          key: linux-amd64-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
-          restore-keys: |
-            linux-amd64-xmake-pkg-v1-
 
       - name: Ensure minimum Xmake version
         uses: ./.github/actions/ensure-xmake
         with:
           minimum-version: ${{ env.XMAKE_MIN_VERSION }}
-          cache-key: linux-amd64-ubuntu20.04
+          cache-key: linux-${{ matrix.arch }}-ubuntu20.04
 
       - name: Verify Linux build image
         shell: bash
@@ -166,16 +175,25 @@ jobs:
           fi
           pkg-config --exists "${desktop_modules[@]}"
 
+      - name: Restore Xmake delta packages cache
+        id: xmake-pkg-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.LINUX_DELTA_PACKAGE_PATHS }}
+          key: linux-${{ matrix.arch }}-xmake-pkg-v2-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/**', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/options.lua', 'apps/desktop/xmake/platform.lua') }}
+          restore-keys: |
+            linux-${{ matrix.arch }}-xmake-pkg-v2-
+
       - name: Restore Xmake build.ccache object cache
         id: xmake-ccache
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/xmake-ccache
-          key: linux-amd64-ccache-v1-${{ github.sha }}
+          key: linux-${{ matrix.arch }}-ccache-v1-${{ github.sha }}
           restore-keys: |
-            linux-amd64-ccache-v1-
+            linux-${{ matrix.arch }}-ccache-v1-
 
-      - name: Configure Linux amd64 with build.ccache enabled
+      - name: Configure Linux ${{ matrix.arch }} with build.ccache enabled
         shell: bash
         run: |
           set -euo pipefail
@@ -198,14 +216,14 @@ jobs:
             sleep 10
           done
 
-      - name: Save Xmake packages cache
+      - name: Save Xmake delta packages cache
         if: always() && steps.xmake-pkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
-          path: /data/.xmake/packages
+          path: ${{ env.LINUX_DELTA_PACKAGE_PATHS }}
           key: ${{ steps.xmake-pkg-cache.outputs.cache-primary-key }}
 
-      - name: Build CrossDeck Linux amd64
+      - name: Build CrossDeck Linux ${{ matrix.arch }}
         shell: bash
         run: |
           set -euo pipefail
@@ -220,21 +238,21 @@ jobs:
           path: ${{ runner.temp }}/xmake-ccache
           key: ${{ steps.xmake-ccache.outputs.cache-primary-key }}
 
-      - name: Package and verify Linux amd64 .deb artifacts
+      - name: Package and verify Linux ${{ matrix.arch }} .deb artifacts
         if: inputs.warmup_cache_only != true
         shell: bash
         run: |
           set -euo pipefail
-          chmod +x ./apps/desktop/scripts/linux/pkg_amd64.sh
-          ./apps/desktop/scripts/linux/pkg_amd64.sh "${LEGAL_VERSION}"
+          chmod +x "${{ matrix.package_script }}"
+          "${{ matrix.package_script }}" "${LEGAL_VERSION}"
 
           apt-get update
           mkdir -p linux-artifacts
           for PACKAGE in crossdeck crossdeck-virtual-desktop-xfce; do
-            FILE="${PACKAGE}-linux-amd64-${LEGAL_VERSION}.deb"
+            FILE="${PACKAGE}-linux-${{ matrix.arch }}-${LEGAL_VERSION}.deb"
             test -s "${FILE}"
             apt-get install --simulate "${GITHUB_WORKSPACE}/${FILE}"
-            VERIFY_DIR="${RUNNER_TEMP}/${PACKAGE}-glibc-amd64"
+            VERIFY_DIR="${RUNNER_TEMP}/${PACKAGE}-glibc-${{ matrix.arch }}"
             rm -rf "${VERIFY_DIR}"
             install -d "${VERIFY_DIR}"
             dpkg-deb --extract "${FILE}" "${VERIFY_DIR}"
@@ -243,23 +261,31 @@ jobs:
           done
           ls -lh linux-artifacts/
 
-      - name: Upload Linux amd64 artifacts
+      - name: Upload Linux ${{ matrix.arch }} artifacts
         if: inputs.warmup_cache_only != true
         uses: actions/upload-artifact@v6
         with:
-          name: crossdeck-linux-amd64-${{ env.LEGAL_VERSION }}
+          name: crossdeck-linux-${{ matrix.arch }}-${{ env.LEGAL_VERSION }}
           path: linux-artifacts/
           if-no-files-found: error
 
-  build-windows-x64:
-    name: Build Windows (x64)
+  build-windows:
+    name: Build Windows (${{ matrix.arch }})
     needs: prepare-version
     runs-on: windows-2022
     timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            use_cuda: "true"
+          - arch: x86
+            use_cuda: "false"
     env:
       VERSION_NUM: ${{ needs.prepare-version.outputs.version }}
-      WINDOWS_ARCH: x64
-      USE_CUDA: "true"
+      WINDOWS_ARCH: ${{ matrix.arch }}
+      USE_CUDA: ${{ matrix.use_cuda }}
       AMD_AMF_SDK_DIR: ${{ github.workspace }}\build\amf-sdk
       XMAKE_GLOBALDIR: D:\xmake_global
       XMAKE_CCACHE_DIR: D:\xmake_ccache
@@ -292,6 +318,7 @@ jobs:
           cache-key: win2022-x64
 
       - name: Restore AMD AMF SDK cache
+        if: matrix.arch == 'x64'
         id: amf-cache
         uses: actions/cache/restore@v5
         with:
@@ -299,7 +326,7 @@ jobs:
           key: win-x64-amf-v1-ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a
 
       - name: Checkout AMD AMF SDK headers
-        if: steps.amf-cache.outputs.cache-hit != 'true'
+        if: matrix.arch == 'x64' && steps.amf-cache.outputs.cache-hit != 'true'
         uses: actions/checkout@v5
         with:
           repository: GPUOpen-LibrariesAndSDKs/AMF
@@ -309,33 +336,33 @@ jobs:
           persist-credentials: false
 
       - name: Save AMD AMF SDK cache
-        if: steps.amf-cache.outputs.cache-hit != 'true'
+        if: matrix.arch == 'x64' && steps.amf-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: build\amf-sdk
           key: ${{ steps.amf-cache.outputs.cache-primary-key }}
 
-      - name: Restore Xmake packages and CUDA cache
+      - name: Restore Xmake packages cache
         id: xmake-pkg-cache
         uses: actions/cache/restore@v5
         with:
           path: |
             D:\xmake_global\.xmake\packages
             D:\xmake_global\.xmake\repositories
-          key: win-x64-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
+          key: win-${{ matrix.arch }}-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
           restore-keys: |
-            win-x64-xmake-pkg-v1-
+            win-${{ matrix.arch }}-xmake-pkg-v1-
 
       - name: Restore Xmake build.ccache object cache
         id: xmake-ccache
         uses: actions/cache/restore@v5
         with:
           path: D:\xmake_ccache
-          key: win-x64-ccache-v1-${{ github.sha }}
+          key: win-${{ matrix.arch }}-ccache-v1-${{ github.sha }}
           restore-keys: |
-            win-x64-ccache-v1-
+            win-${{ matrix.arch }}-ccache-v1-
 
-      - name: Prepare NSIS and CUDA 12.6.3 (cached fast path)
+      - name: Prepare NSIS and optional CUDA 12.6.3 (cached fast path)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -349,6 +376,11 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               echo "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
             }
+          }
+
+          if ($env:USE_CUDA -ne "true") {
+            Write-Host "CUDA disabled for Windows $env:WINDOWS_ARCH; skipping CUDA setup."
+            return
           }
 
           $cudaPath = $null
@@ -389,7 +421,7 @@ jobs:
           echo "CUDA_PATH=$cudaPath" >> $env:GITHUB_ENV
           Write-Host "Resolved CUDA_PATH = $cudaPath"
 
-      - name: Configure Windows x64 dependencies with build.ccache enabled
+      - name: Configure Windows ${{ matrix.arch }} dependencies with build.ccache enabled
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -406,12 +438,18 @@ jobs:
           }
           echo "XMAKE_VS_ARG=$vsArg" >> $env:GITHUB_ENV
 
+          # Append /OPT:NOICF after platform.lua's /OPT:REF /OPT:ICF to avoid ~4 min single-threaded
+          # MSVC COMDAT folding per link while keeping /OPT:REF dead-code stripping intact.
           $xmakeArgs = @(
-            "f", "-v", "-p", "windows", "-a", "x64", "-m", "release",
+            "f", "-v", "-p", "windows", "-a", $env:WINDOWS_ARCH, "-m", "release",
             "--policies=build.ccache:y", "--ccache=y", "--ccachedir=$env:XMAKE_CCACHE_DIR",
+            "--ldflags=/OPT:NOICF",
             "--CROSSDESK_VERSION=$env:VERSION_NUM", "--CROSSDESK_PORTABLE=false",
-            "--USE_CUDA=$env:USE_CUDA", "--AMD_AMF_SDK_DIR=$env:AMD_AMF_SDK_DIR", "-y"
+            "--USE_CUDA=$env:USE_CUDA", "-y"
           )
+          if ($env:WINDOWS_ARCH -eq "x64") {
+            $xmakeArgs += "--AMD_AMF_SDK_DIR=$env:AMD_AMF_SDK_DIR"
+          }
           if ($env:CROSSDESK_UPDATE_PUBLIC_KEY) {
             $xmakeArgs += "--CROSSDESK_UPDATE_PUBLIC_KEY=$env:CROSSDESK_UPDATE_PUBLIC_KEY"
             Write-Host ("In-app Ed25519 updater enabled (pubkey prefix: {0}...)" -f $env:CROSSDESK_UPDATE_PUBLIC_KEY.Substring(0, 12))
@@ -425,7 +463,7 @@ jobs:
             Start-Sleep -Seconds 10
           }
 
-      - name: Save Xmake packages and CUDA cache
+      - name: Save Xmake packages cache
         if: always() && steps.xmake-pkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
@@ -434,24 +472,28 @@ jobs:
             D:\xmake_global\.xmake\repositories
           key: ${{ steps.xmake-pkg-cache.outputs.cache-primary-key }}
 
-      - name: Build and package Windows x64 installer and portable ZIP
+      - name: Build and package Windows ${{ matrix.arch }} installer and portable ZIP
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          Write-Host "Building CrossDeck Windows x64 installer ($env:VERSION_NUM)..."
+          Write-Host "Building CrossDeck Windows $env:WINDOWS_ARCH installer ($env:VERSION_NUM)..."
           xmake b -vy -j4 crossdesk
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ("${{ inputs.warmup_cache_only }}" -ne "true") {
-            ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch x64
+            ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch $env:WINDOWS_ARCH
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            Write-Host "Building CrossDeck Windows x64 portable ZIP ($env:VERSION_NUM)..."
+            Write-Host "Building CrossDeck Windows $env:WINDOWS_ARCH portable ZIP ($env:VERSION_NUM)..."
             $portableArgs = @(
-              "f", "-v", "-p", "windows", "-a", "x64", "-m", "release",
+              "f", "-v", "-p", "windows", "-a", $env:WINDOWS_ARCH, "-m", "release",
               "--policies=build.ccache:y", "--ccache=y", "--ccachedir=$env:XMAKE_CCACHE_DIR",
+              "--ldflags=/OPT:NOICF",
               "--CROSSDESK_VERSION=$env:VERSION_NUM", "--CROSSDESK_PORTABLE=true",
-              "--USE_CUDA=$env:USE_CUDA", "--AMD_AMF_SDK_DIR=$env:AMD_AMF_SDK_DIR", "-y"
+              "--USE_CUDA=$env:USE_CUDA", "-y"
             )
+            if ($env:WINDOWS_ARCH -eq "x64") {
+              $portableArgs += "--AMD_AMF_SDK_DIR=$env:AMD_AMF_SDK_DIR"
+            }
             if ($env:CROSSDESK_UPDATE_PUBLIC_KEY) {
               $portableArgs += "--CROSSDESK_UPDATE_PUBLIC_KEY=$env:CROSSDESK_UPDATE_PUBLIC_KEY"
             }
@@ -460,7 +502,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             xmake b -vy -j4 crossdesk
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch x64 -Portable
+            ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch $env:WINDOWS_ARCH -Portable
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
@@ -472,8 +514,8 @@ jobs:
           if ("${{ inputs.warmup_cache_only }}" -ne "true") {
             $stageDir = "windows-artifacts"
             New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-            $installer = "apps\desktop\scripts\windows\crossdeck-win-x64-$env:VERSION_NUM.exe"
-            $portable = "apps\desktop\scripts\windows\crossdeck-win-x64-portable-$env:VERSION_NUM.zip"
+            $installer = "apps\desktop\scripts\windows\crossdeck-win-$env:WINDOWS_ARCH-$env:VERSION_NUM.exe"
+            $portable = "apps\desktop\scripts\windows\crossdeck-win-$env:WINDOWS_ARCH-portable-$env:VERSION_NUM.zip"
             if (-not (Test-Path -LiteralPath $installer)) { throw "Missing installer: $installer" }
             if (-not (Test-Path -LiteralPath $portable)) { throw "Missing portable zip: $portable" }
             Copy-Item -LiteralPath $installer -Destination $stageDir -Force
@@ -488,19 +530,31 @@ jobs:
           path: D:\xmake_ccache
           key: ${{ steps.xmake-ccache.outputs.cache-primary-key }}
 
-      - name: Upload Windows x64 artifacts
+      - name: Upload Windows ${{ matrix.arch }} artifacts
         if: inputs.warmup_cache_only != true
         uses: actions/upload-artifact@v6
         with:
-          name: crossdeck-win-x64-${{ env.VERSION_NUM }}
+          name: crossdeck-win-${{ matrix.arch }}-${{ env.VERSION_NUM }}
           path: windows-artifacts/
           if-no-files-found: error
 
-  build-macos-arm64:
-    name: Build macOS (arm64)
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
     needs: prepare-version
-    runs-on: macos-26
-    timeout-minutes: 45
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            binary_arch: arm64
+            runner: macos-26
+            package_script: ./apps/desktop/scripts/macos/pkg_arm64.sh
+          - arch: x64
+            binary_arch: x86_64
+            runner: macos-26-intel
+            package_script: ./apps/desktop/scripts/macos/pkg_x64.sh
     env:
       VERSION_NUM: ${{ needs.prepare-version.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: "13.0"
@@ -524,26 +578,26 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ~/.xmake/packages
-          key: macos-arm64-min13-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
+          key: macos-${{ matrix.arch }}-min13-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
           restore-keys: |
-            macos-arm64-min13-xmake-pkg-v1-
+            macos-${{ matrix.arch }}-min13-xmake-pkg-v1-
 
       - name: Ensure minimum Xmake version
         uses: ./.github/actions/ensure-xmake
         with:
           minimum-version: ${{ env.XMAKE_MIN_VERSION }}
-          cache-key: macos-arm64
+          cache-key: macos-${{ matrix.arch }}
 
       - name: Restore Xmake build.ccache object cache
         id: xmake-ccache
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/xmake-ccache
-          key: macos-arm64-ccache-v1-${{ github.sha }}
+          key: macos-${{ matrix.arch }}-ccache-v1-${{ github.sha }}
           restore-keys: |
-            macos-arm64-ccache-v1-
+            macos-${{ matrix.arch }}-ccache-v1-
 
-      - name: Configure macOS arm64 dependencies (with retry for transient mirror errors)
+      - name: Configure macOS ${{ matrix.arch }} dependencies (with retry for transient mirror errors)
         shell: bash
         run: |
           set -euo pipefail
@@ -578,7 +632,7 @@ jobs:
           path: ~/.xmake/packages
           key: ${{ steps.xmake-pkg-cache.outputs.cache-primary-key }}
 
-      - name: Build CrossDeck macOS arm64
+      - name: Build CrossDeck macOS ${{ matrix.arch }}
         shell: bash
         run: |
           set -euo pipefail
@@ -619,17 +673,17 @@ jobs:
             echo "MACOS_SIGNED_RELEASE=false" >> "$GITHUB_ENV"
           fi
 
-      - name: Package, verify and optionally notarize macOS .pkg
+      - name: Package, verify and optionally notarize macOS ${{ matrix.arch }} .pkg
         if: inputs.warmup_cache_only != true
         shell: bash
         env:
           CROSSDESK_MACOS_NOTARY_PROFILE: ${{ steps.macos_signing.outputs.notary_profile }}
         run: |
           set -euo pipefail
-          chmod +x ./apps/desktop/scripts/macos/pkg_arm64.sh
-          ./apps/desktop/scripts/macos/pkg_arm64.sh "${VERSION_NUM}"
+          chmod +x "${{ matrix.package_script }}"
+          "${{ matrix.package_script }}" "${VERSION_NUM}"
 
-          PACKAGE_FILE="${GITHUB_WORKSPACE}/crossdeck-macos-arm64-${VERSION_NUM}.pkg"
+          PACKAGE_FILE="${GITHUB_WORKSPACE}/crossdeck-macos-${{ matrix.arch }}-${VERSION_NUM}.pkg"
           test -s "${PACKAGE_FILE}"
           VERIFY_DIR="$(mktemp -d "${RUNNER_TEMP}/crossdeck-macos-pkg.XXXXXX")"
           trap 'rm -rf "${VERIFY_DIR}"' EXIT
@@ -639,7 +693,7 @@ jobs:
             echo "CrossDeck.app is missing from ${PACKAGE_FILE}" >&2
             exit 1
           fi
-          ./apps/desktop/scripts/macos/verify_app.sh "${APP_PATH}" arm64
+          ./apps/desktop/scripts/macos/verify_app.sh "${APP_PATH}" "${{ matrix.binary_arch }}"
 
           if [[ "${MACOS_SIGNED_RELEASE:-false}" == "true" && -n "${CROSSDESK_MACOS_NOTARY_PROFILE:-}" ]]; then
             CROSSDESK_MACOS_NOTARY_TIMEOUT=45m CROSSDESK_MACOS_NOTARY_S3_ACCELERATION=false \
@@ -647,7 +701,7 @@ jobs:
           fi
 
           mkdir -p macos-artifacts
-          cp -X "${PACKAGE_FILE}" "macos-artifacts/crossdeck-macos-arm64-${VERSION_NUM}.pkg"
+          cp -X "${PACKAGE_FILE}" "macos-artifacts/crossdeck-macos-${{ matrix.arch }}-${VERSION_NUM}.pkg"
           ls -la macos-artifacts/
 
       - name: Cleanup macOS signing keychain
@@ -657,12 +711,12 @@ jobs:
           security delete-keychain "${RUNNER_TEMP}/crossdesk-macos-signing/signing.keychain-db" 2>/dev/null || true
           rm -rf "${RUNNER_TEMP:?}/crossdesk-macos-signing"
 
-      - name: Upload macOS arm64 artifact
+      - name: Upload macOS ${{ matrix.arch }} artifact
         if: inputs.warmup_cache_only != true
         uses: actions/upload-artifact@v6
         with:
-          name: crossdeck-macos-arm64-${{ env.VERSION_NUM }}
-          path: macos-artifacts/crossdeck-macos-arm64-${{ env.VERSION_NUM }}.pkg
+          name: crossdeck-macos-${{ matrix.arch }}-${{ env.VERSION_NUM }}
+          path: macos-artifacts/crossdeck-macos-${{ matrix.arch }}-${{ env.VERSION_NUM }}.pkg
           if-no-files-found: error
 
   build-android-arm64:
@@ -895,9 +949,9 @@ jobs:
     needs:
       - p2p-unit-tests
       - prepare-version
-      - build-linux-amd64
-      - build-windows-x64
-      - build-macos-arm64
+      - build-linux
+      - build-windows
+      - build-macos
       - build-android-arm64
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -950,8 +1004,11 @@ jobs:
           ## CrossDeck Artifacts (${VERSION_NUM})
 
           - **Linux amd64**: Standard \`crossdeck-linux-amd64-*.deb\` and virtual-desktop Xfce \`crossdeck-virtual-desktop-xfce-linux-amd64-*.deb\`
+          - **Linux arm64**: Standard \`crossdeck-linux-arm64-*.deb\` and virtual-desktop Xfce \`crossdeck-virtual-desktop-xfce-linux-arm64-*.deb\`
           - **Windows x64**: NSIS installer \`crossdeck-win-x64-*.exe\` and portable \`crossdeck-win-x64-portable-*.zip\`
+          - **Windows x86**: NSIS installer \`crossdeck-win-x86-*.exe\` and portable \`crossdeck-win-x86-portable-*.zip\`
           - **macOS arm64**: Installer \`crossdeck-macos-arm64-*.pkg\`
+          - **macOS x64**: Installer \`crossdeck-macos-x64-*.pkg\`
           - **Android arm64**: \`crossdeck-android-arm64-*.apk\` (API 26+, 16 KB aligned)
           - **Checksums**: \`SHA256SUMS.txt\`
 
@@ -1039,9 +1096,10 @@ jobs:
       actions: write
       contents: read
     needs:
-      - build-linux-amd64
-      - build-windows-x64
-      - build-macos-arm64
+      - p2p-unit-tests
+      - build-linux
+      - build-windows
+      - build-macos
       - build-android-arm64
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -1056,7 +1114,6 @@ jobs:
           import json, os, subprocess
 
           repo = os.environ["GITHUB_REPOSITORY"]
-          default_branch = os.environ.get("DEFAULT_BRANCH", "dev")
           raw = subprocess.check_output(
               ["gh", "cache", "list", "--repo", repo, "--limit", "100",
                "--json", "id,key,ref,createdAt,sizeInBytes"],
@@ -1065,15 +1122,35 @@ jobs:
           caches = json.loads(raw)
           to_delete = []
 
-          # 1) Remove tag-scoped caches (GitHub Actions never shares tag caches across future tags)
+          # 1) Remove tag-scoped caches and legacy full-dir Linux v1 caches
+          legacy_prefixes = ("linux-amd64-xmake-pkg-v1-", "linux-arm64-xmake-pkg-v1-")
           for c in caches:
-              if "/tags/" in (c.get("ref") or ""):
+              if "/tags/" in (c.get("ref") or "") or c["key"].startswith(legacy_prefixes):
                   to_delete.append(c)
 
-          # 2) For rolling ccache prefixes on the default branch, keep only the newest entry per prefix
-          prefixes = ("linux-amd64-ccache-v1-", "win-x64-ccache-v1-",
-                      "macos-arm64-ccache-v1-", "android-arm64-ccache-v1-")
-          for prefix in prefixes:
+          # 2) Keep strictly the single newest cache per prefix across all 7 platforms
+          single_gen_prefixes = (
+              "linux-amd64-ccache-v1-",
+              "linux-arm64-ccache-v1-",
+              "linux-amd64-xmake-pkg-v2-",
+              "linux-arm64-xmake-pkg-v2-",
+              "win-x64-ccache-v1-",
+              "win-x86-ccache-v1-",
+              "win-x64-xmake-pkg-v1-",
+              "win-x86-xmake-pkg-v1-",
+              "win-x64-amf-v1-",
+              "macos-arm64-ccache-v1-",
+              "macos-x64-ccache-v1-",
+              "macos-arm64-min13-xmake-pkg-v1-",
+              "macos-x64-min13-xmake-pkg-v1-",
+              "android-arm64-ccache-v1-",
+              "android-arm64-native-v1-",
+              "android-gradle-v1-",
+              "ubuntu24-android-sdk-v1-",
+              "ubuntu24-p2p-ccache-v1-",
+              "ubuntu24-libnice-0.1.24-abi5-v1-",
+          )
+          for prefix in single_gen_prefixes:
               matched = sorted(
                   [c for c in caches if c["key"].startswith(prefix) and "/tags/" not in (c.get("ref") or "")],
                   key=lambda x: x.get("createdAt", ""),
@@ -1093,5 +1170,6 @@ jobs:
                   ["gh", "cache", "delete", str(cid), "--repo", repo],
                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
               )
-          print(f"Pruned {len(seen)} stale caches ({freed / 1073741824:.2f} GiB)")
+          remaining = sum(c.get("sizeInBytes", 0) for c in caches if c["id"] not in seen)
+          print(f"Pruned {len(seen)} stale caches ({freed / 1073741824:.2f} GiB); remaining ~{remaining / 1073741824:.2f} GiB")
           PY
