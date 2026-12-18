@@ -752,12 +752,16 @@ void IceTransport::ApplyRouteAction(const RouteAction& action) {
                action.reason);
       ice_agent_->SetRelayFallbackMode(2);
       break;
-    case RouteActionType::ProbeUpgradeToP2P:
-      LOG_INFO("ICE route monitor probing P2P upgrade, reason={}",
-               action.reason);
-      ice_agent_->SetRelayFallbackMode(0);
-      ice_agent_->RestartP2pPunch();
+    case RouteActionType::ProbeUpgradeToP2P: {
+      const bool is_periodic = (action.reason == "periodic-upgrade");
+      if (!is_periodic) {
+        LOG_INFO("ICE route monitor probing P2P upgrade, reason={}",
+                 action.reason);
+        ice_agent_->SetRelayFallbackMode(0);
+      }
+      ice_agent_->RestartP2pPunch(/*force=*/!is_periodic);
       break;
+    }
     case RouteActionType::None:
     default:
       break;

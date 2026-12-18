@@ -250,6 +250,7 @@ struct NatGatewayProfile {
   uint8_t detected_nat_hops = 0;  // 0 = unknown, >= 1 = measured NAT hops
   std::vector<std::string> known_egress_ips;      // Up to 16 public IPv4s
   std::vector<std::string> working_stun_servers;  // Up to 4 "host:port"
+  std::string preferred_local_ip;                 // Last local IPv4 NIC that achieved P2P
   int64_t updated_at_ms = 0;
   uint32_t hit_count = 0;
 

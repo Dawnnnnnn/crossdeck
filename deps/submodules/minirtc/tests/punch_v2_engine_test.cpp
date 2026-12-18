@@ -163,8 +163,8 @@ void TestAllNineNatMatrixAndRoleSwap() {
   auto p_cr = MakePunchPlanV2(h_cone_a, h_rand_b);
   assert(p_cr && (*p_cr)["strategy"] == "cone-random");
   assert((*p_cr)["pool_size"] == 150 && (*p_cr)["target_port_count"] == 500);
-  assert((*p_cr)["pool_rotate_ms"] == 10000 && (*p_cr)["stagger_ms"] == 2000);
-  assert((*p_cr)["port_reroll_ms"] == 20000);
+  assert((*p_cr)["pool_rotate_ms"] == 8000 && (*p_cr)["stagger_ms"] == 600);
+  assert((*p_cr)["port_reroll_ms"] == 6000);
 
   // 5. Linear <-> Linear (Symmetric <-> Symmetric!)
   auto p_ll = MakePunchPlanV2(h_lin_a, h_lin_b);
@@ -1087,13 +1087,15 @@ void TestGoldenNeighborhoodAndMultiNicPairRotation() {
   assert(og.size() == 1 && ag.size() == 2);
   const auto ranked = RankPunchPairs(og, ag, true);
   assert(ranked.size() == 2);
-  assert(ranked[0].answer.local_ip == "10.26.143.69");
-  assert(ranked[1].answer.local_ip == "192.168.255.10");
+  // Healthy multi-STUN secondary/VPN NIC (cost=80) outranks a single-STUN
+  // firewalled physical NIC (cost=20+90=110), while rotation still covers both.
+  assert(ranked[0].answer.local_ip == "192.168.255.10");
+  assert(ranked[1].answer.local_ip == "10.26.143.69");
   auto p0 = MakePunchPlanV2(*oh, *ah, 0, 0);
   auto p1 = MakePunchPlanV2(*oh, *ah, 1, 1);
   assert(p0 && p1);
-  assert((*p0)["answer_local"]["ip"] == "10.26.143.69");
-  assert((*p1)["answer_local"]["ip"] == "192.168.255.10");
+  assert((*p0)["answer_local"]["ip"] == "192.168.255.10");
+  assert((*p1)["answer_local"]["ip"] == "10.26.143.69");
 }
 
 void TestObservedAddrCodecAndBackwardCompat() {
@@ -1423,7 +1425,7 @@ void TestPhase2RealWorldHardening() {
     assert((*p0)["epoch_ms"].get<uint32_t>() == 2000u);
     assert(!ControlPayload(Kind::Prepare, *p0).empty());
     assert(p1 && (*p1)["addr_family"] == 4);
-    assert((*p1)["epoch_ms"].get<uint32_t>() == 20000u);
+    assert((*p1)["epoch_ms"].get<uint32_t>() == 8000u);
   }
 
   // 7. A3 (m==2 quasi-linear jitter tolerance): +4 bucketed NAT yielding
@@ -1510,6 +1512,112 @@ void TestPunchV2SecurityIpFiltering() {
   assert(parsed[0].extra_ips[0] == "198.51.100.99");
 }
 
+void TestFastUpgradeSingleStunPenaltyPbaBlockAndLegacyCompat() {
+  const int64_t now = 300000;
+  // 1. Single-STUN firewalled corporate physical NIC (nic_cost=10) MUST rank
+  //    behind a healthy secondary/VPN NIC (nic_cost=80, >=2 STUN samples).
+  PunchMappingSnapshot corp_single;
+  corp_single.socket = 101;
+  corp_single.generation = 1;
+  corp_single.local_ip = "30.26.143.63";
+  corp_single.local_port = 57555;
+  corp_single.foundation = "fcorp";
+  corp_single.nic_kind = NicKind::Wired;
+  corp_single.nic_cost = NicKindCost(NicKind::Wired);  // 10
+  corp_single.single_sample_fallback = true;
+  corp_single.samples = {
+      {101, 1, "192.0.2.10", "198.51.100.213", 3478, 22650, now - 50, 1},
+  };
+
+  PunchMappingSnapshot vpn_healthy;
+  vpn_healthy.socket = 102;
+  vpn_healthy.generation = 1;
+  vpn_healthy.local_ip = "192.168.255.10";
+  vpn_healthy.local_port = 56935;
+  vpn_healthy.foundation = "fvpn";
+  vpn_healthy.nic_kind = NicKind::VpnOverlay;
+  vpn_healthy.nic_cost = NicKindCost(NicKind::VpnOverlay);  // 80
+  vpn_healthy.samples = {
+      {102, 1, "192.0.2.10", "203.0.113.26", 3478, 16404, now - 80, 1},
+      {102, 1, "192.0.2.20", "203.0.113.26", 3478, 16533, now - 40, 2},
+  };
+
+  const auto groups = CollectPunchCandidateGroups(
+      {corp_single, vpn_healthy}, "", 1, now, 60000, true, 4);
+  assert(groups.size() == 2);
+  assert(groups[0].local_ip == "192.168.255.10");
+  assert(groups[0].nic_cost == 80);
+  assert(groups[1].local_ip == "30.26.143.63");
+  assert(groups[1].nic_cost == 100);  // 10 + 90 single-STUN penalty
+
+  // 2. SampleAlignedPbaBlockPorts covers the 256-port aligned block [16384..16639]
+  //    and 512-port block [16384..16895] without overlap across rerolls.
+  uint32_t rng_state = 0x13579BDFu;
+  PunchRandom det_rng = [&](uint32_t& out) {
+    rng_state = rng_state * 1664525u + 1013904223u;
+    out = rng_state;
+    return true;
+  };
+  std::set<uint16_t> excl = {16404};
+  const auto wave1 = SampleAlignedPbaBlockPorts(16404, 120, 60, excl, det_rng);
+  assert(wave1.size() == 180);
+  size_t in_256 = 0, in_512 = 0;
+  for (size_t i = 0; i < wave1.size(); ++i) {
+    const uint16_t p = wave1[i];
+    assert(excl.insert(p).second);
+    if (i < 120) {
+      assert(p >= 16384 && p <= 16639);
+      ++in_256;
+    } else {
+      assert(p >= 16384 && p <= 16895);
+      ++in_512;
+    }
+  }
+  assert(in_256 == 120 && in_512 == 60);
+  // Second reroll excluding wave1 covers all remaining ports of [16384..16639]
+  const auto wave2 = SampleAlignedPbaBlockPorts(16404, 256, 0, excl, det_rng);
+  assert(!wave2.empty() && wave2.size() <= 135);
+  for (uint16_t p : wave2) {
+    assert(p >= 16384 && p <= 16639);
+    assert(excl.insert(p).second);
+  }
+  // 1 (base) + 120 (wave1) + 135 (wave2) == all 256 ports of [16384..16639]!
+  for (uint16_t p = 16384; p <= 16639; ++p) {
+    assert(excl.count(p) == 1);
+  }
+
+  // 3. Backward-compatible negotiation between new defaults (epoch=8s, reroll=6s,
+  //    stag=600ms) and legacy v1.7.x defaults (epoch=20s, reroll=20s, stag=2s).
+  PunchConfig new_cfg = MakeV2Config();
+  assert(new_cfg.v2_epoch_duration_ms == 8000);
+  assert(new_cfg.v2_pool_rotate_ms == 8000);
+  assert(new_cfg.v2_port_reroll_ms == 6000);
+  assert(new_cfg.v2_stagger_delay_ms == 600);
+  assert(new_cfg.Validate());
+
+  PunchConfig legacy_cfg = MakeV2Config();
+  legacy_cfg.v2_epoch_duration_ms = 20000;
+  legacy_cfg.v2_pool_rotate_ms = 10000;
+  legacy_cfg.v2_port_reroll_ms = 20000;
+  legacy_cfg.v2_stagger_delay_ms = 2000;
+
+  auto cone_snap =
+      MakeSnap(201, "192.168.0.104", 52934, "fcone", "198.51.100.142",
+               {{"192.0.2.10", 62331}, {"192.0.2.20", 62331}}, now);
+  auto h_new = PunchHelloV2({cone_snap}, new_cfg, 1, now, 180000, cone_snap.local_ip);
+  auto h_old = PunchHelloV2({vpn_healthy, corp_single}, legacy_cfg, 1, now, 180000,
+                            vpn_healthy.local_ip);
+  assert(h_new.has_value() && h_old.has_value());
+  auto plan = MakePunchPlanV2(*h_new, *h_old, 0, 0);
+  assert(plan.has_value());
+  assert((*plan)["epoch_ms"].get<uint32_t>() == 8000);
+  assert((*plan)["pool_rotate_ms"].get<uint32_t>() == 8000);
+  assert((*plan)["port_reroll_ms"].get<uint32_t>() == 6000);
+  assert((*plan)["stagger_ms"].get<uint32_t>() == 600);
+  assert((*plan)["answer_local"]["ip"].get<std::string>() == "192.168.255.10");
+  assert(!ControlPayload(Kind::Prepare, *plan).empty());
+}
+
 }  // namespace
 
 int main() {
@@ -1530,6 +1638,7 @@ int main() {
   TestObservedAddrCodecAndBackwardCompat();
   TestPhase2RealWorldHardening();
   TestPunchV2SecurityIpFiltering();
+  TestFastUpgradeSingleStunPenaltyPbaBlockAndLegacyCompat();
   std::cout << "punch_v2_engine_test: ALL PASSED\n";
   return 0;
 }

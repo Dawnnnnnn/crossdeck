@@ -169,6 +169,11 @@ std::vector<uint16_t> SamplePunchPortsStratified(
     const std::set<uint16_t>& exclude,
     const PunchRandom& random,
     PortAllocationBand* out_band = nullptr);
+// Sample ports uniformly without replacement from the 256-port and 512-port
+// power-of-two aligned CGNAT PBA blocks containing `base_port`.
+std::vector<uint16_t> SampleAlignedPbaBlockPorts(
+    uint16_t base_port, size_t block256_count, size_t block512_count,
+    const std::set<uint16_t>& exclude, const PunchRandom& random);
 // Linear port prediction for LinearSymmetric NATs: last + k * step (+ jitter neighbors).
 std::vector<uint16_t> GenerateLinearPredictedPorts(
     uint16_t base_port, int step, int jitter, size_t count,

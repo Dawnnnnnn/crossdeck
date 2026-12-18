@@ -41,11 +41,11 @@ struct PunchConfig {
   uint32_t v2_linear_port_count = 50;        // Cone->Linear predicted port count
   uint32_t v2_probe_pps = 200;               // 5ms pacing (200 pkt/s, up to 400)
   uint32_t v2_total_duration_ms = 180000;    // Total punch window (up to 300s)
-  uint32_t v2_epoch_duration_ms = 20000;     // 20s per epoch
-  uint32_t v2_pool_rotate_ms = 10000;        // Rotate ephemeral sockets every 10s (aligned with multi-IP anchor sweeps)
-  uint32_t v2_port_reroll_ms = 20000;        // Re-roll random target ports every 20s epoch
+  uint32_t v2_epoch_duration_ms = 8000;      // 8s per epoch for fast multi-NIC failover
+  uint32_t v2_pool_rotate_ms = 8000;         // Rotate ephemeral sockets every 8s
+  uint32_t v2_port_reroll_ms = 6000;         // Re-roll Cone->Random target ports every 6s (after ~2 sweeps)
   uint32_t v2_linear_fallback_ms = 5000;     // Auto fallback Linear -> Random after 5s
-  uint32_t v2_stagger_delay_ms = 2000;       // Delay symmetric side by 2s to let Cone open pinholes
+  uint32_t v2_stagger_delay_ms = 600;        // Delay symmetric side by 600ms (~120 Anchor pinholes)
   uint32_t v2_cone_cone_swap_epochs = 5;     // Swap Cone<->Cone roles every 5 epochs (100s)
   uint32_t v2_verify_timeout_ms = 5000;      // Restart punch if promoted socket not writable within 5s
   uint32_t v2_sym_verify_timeout_ms = 60000; // Longer verify window for Sym<->Sym

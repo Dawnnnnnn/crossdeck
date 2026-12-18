@@ -166,7 +166,7 @@ class IceAgent {
       std::function<void(const std::string&)> sender);
   void OnPunchSignalingControl(const std::string& wire_candidate);
   int SetRelayFallbackMode(uint8_t mode);
-  int RestartP2pPunch();
+  int RestartP2pPunch(bool force = true);
   void MaybeEvaluateBetterDirectPath(double current_rtt_ms);
   bool HasUdpRelayCandidate() const { return has_udp_relay_.load(); }
   bool HasTcpTlsRelayCandidate() const { return has_tcp_tls_relay_.load(); }

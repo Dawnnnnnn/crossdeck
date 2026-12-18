@@ -209,6 +209,13 @@ std::vector<PunchCandidateGroup> CollectPunchCandidateGroups(
     g.port_jitter = analysis.port_jitter;
     g.addr_family = family;
     g.nic_cost = s.nic_cost;
+    // Penalize severely firewalled single-STUN NICs (only 1 STUN server
+    // reachable across all probes) so healthy secondary/VPN NICs outrank them.
+    if (s.single_sample_fallback &&
+        analysis.mapping == "single-sample-conservative" &&
+        g.nic_cost < 150u) {
+      g.nic_cost += 90u;
+    }
     g.ipv6_verified = (family == 6) ? (s.ipv6_verified || !s.samples.empty())
                                     : false;
     // Collect up to 15 distinct multi-egress public IPs (16 total ECMP pool).
@@ -1382,6 +1389,33 @@ std::vector<uint16_t> SamplePunchPortsStratified(
   }
 
   if (out.size() != count) return {};
+  return out;
+}
+std::vector<uint16_t> SampleAlignedPbaBlockPorts(
+    uint16_t base_port, size_t block256_count, size_t block512_count,
+    const std::set<uint16_t>& exclude, const PunchRandom& random) {
+  if (base_port < 1024 || (!block256_count && !block512_count) || !random) {
+    return {};
+  }
+  std::set<uint16_t> used = exclude;
+  std::vector<uint16_t> out;
+  out.reserve(block256_count + block512_count);
+  if (block256_count > 0) {
+    const uint32_t aligned256 = static_cast<uint32_t>(base_port) & ~255u;
+    const uint16_t lo256 = static_cast<uint16_t>(std::max<uint32_t>(1024u, aligned256));
+    const uint16_t hi256 = static_cast<uint16_t>(std::min<uint32_t>(65535u, aligned256 + 255u));
+    if (!SampleFromPortRange(lo256, hi256, block256_count, used, random, out)) {
+      return {};
+    }
+  }
+  if (block512_count > 0) {
+    const uint32_t aligned512 = static_cast<uint32_t>(base_port) & ~511u;
+    const uint16_t lo512 = static_cast<uint16_t>(std::max<uint32_t>(1024u, aligned512));
+    const uint16_t hi512 = static_cast<uint16_t>(std::min<uint32_t>(65535u, aligned512 + 511u));
+    if (!SampleFromPortRange(lo512, hi512, block512_count, used, random, out)) {
+      return {};
+    }
+  }
   return out;
 }
 PunchDeadlines MakePunchDeadlines(int64_t now, int64_t original,

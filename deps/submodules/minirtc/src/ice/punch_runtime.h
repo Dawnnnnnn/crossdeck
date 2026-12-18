@@ -120,6 +120,7 @@ class PunchRuntime {
   void SetLocalUdpBlocked(bool blocked);
   bool local_udp_blocked() const;
   bool peer_udp_blocked() const;
+  bool stopped() const { return stopped_; }
 
  private:
   void InitNegotiation();
@@ -135,8 +136,9 @@ class PunchRuntime {
   bool EmitWithTtl(uint64_t handle, const NiceAddress& to,
                    const punch::Bytes& bytes, int64_t now, bool ack, int ttl);
   bool SupportsLowTtl() const;
+  std::vector<uint16_t> ActivePeerObservedPorts() const;
   std::vector<uint16_t> SampleV2Ports(size_t count);
-  std::vector<uint16_t> SampleV2AnchorPorts();
+  std::vector<uint16_t> SampleV2AnchorPorts(bool is_reroll = false);
   bool RotateV2CandidatePair(int64_t now_ms);
   bool Promote(uint64_t);
   bool PromotePeer(uint64_t, const NiceAddress& remote);
@@ -232,6 +234,8 @@ class PunchRuntime {
   std::set<uint16_t> excluded_ports_;
   std::set<uint16_t> known_remote_ports_;
   std::vector<uint16_t> peer_observed_ports_;
+  std::map<std::string, std::vector<uint16_t>> peer_observed_ports_by_ip_;
+  std::set<uint16_t> anchor_reroll_excluded_;
   std::map<std::string, Outstanding> outstanding_;
   std::deque<std::pair<std::string, int64_t>> outstanding_order_;
   std::deque<Ack> acks_;
@@ -255,11 +259,11 @@ class PunchRuntime {
   uint32_t v2_target_port_count_ = 500;
   uint32_t v2_linear_port_count_ = 50;
   uint32_t v2_probe_pps_ = 200;
-  uint32_t v2_epoch_ms_ = 20000;
-  uint32_t v2_pool_rotate_ms_ = 10000;
-  uint32_t v2_port_reroll_ms_ = 20000;
+  uint32_t v2_epoch_ms_ = 8000;
+  uint32_t v2_pool_rotate_ms_ = 8000;
+  uint32_t v2_port_reroll_ms_ = 6000;
   uint32_t v2_linear_fallback_ms_ = 5000;
-  uint32_t v2_stagger_ms_ = 2000;
+  uint32_t v2_stagger_ms_ = 600;
   uint32_t v2_swap_epochs_ = 5;
   uint32_t v2_verify_timeout_ms_ = 5000;
   uint32_t v2_probe_packet_budget_ = 30000;

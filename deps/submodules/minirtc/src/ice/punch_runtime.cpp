@@ -172,12 +172,17 @@ void PunchRuntime::InitNegotiation() {
         hello.contains("tcp"));
     int64_t age = 0;
     peer_observed_ports_.clear();
+    peer_observed_ports_by_ip_.clear();
     for (const auto& sample : hello["samples"]) {
       age = std::max(age, sample["age_ms"].get<int64_t>());
       if (sample.contains("port") && sample["port"].is_number_integer()) {
         const int64_t sp = sample["port"].get<int64_t>();
         if (sp >= 1024 && sp <= 65535) {
           peer_observed_ports_.push_back(static_cast<uint16_t>(sp));
+          const std::string sip = sample.value("ip", std::string{});
+          if (!sip.empty()) {
+            peer_observed_ports_by_ip_[sip].push_back(static_cast<uint16_t>(sp));
+          }
         }
       }
     }
@@ -190,7 +195,13 @@ void PunchRuntime::InitNegotiation() {
         if (cand.contains("port") && cand["port"].is_number_integer()) {
           const int64_t cp = cand["port"].get<int64_t>();
           if (cp >= 1024 && cp <= 65535) {
-            peer_observed_ports_.push_back(static_cast<uint16_t>(cp));
+            const std::string cip = cand.value("ip", std::string{});
+            if (!cip.empty()) {
+              peer_observed_ports_by_ip_[cip].push_back(static_cast<uint16_t>(cp));
+            }
+            if (hello["candidates"].size() == 1) {
+              peer_observed_ports_.push_back(static_cast<uint16_t>(cp));
+            }
           }
         }
       }
@@ -597,13 +608,39 @@ bool PunchRuntime::PrepareV2(const Json& p) {
       p[offer_ ? "answer_port_jitter" : "offer_port_jitter"].get<int>();
 
   // Security check: prefer matching a known non-relayed UDP remote candidate;
-  // also merge additional public same-family egress IPs already learned via ICE
-  // remote candidates (UDP & TCP srflx/prflx). If an authenticated PunchHelloV2
-  // arrived slightly ahead of a trickled SRFLX candidate, accept a verified
-  // public peer_ip_ via libnice's TURN-rejecting allowlist instead of aborting.
+  // merge additional public same-family UDP egress IPs learned via ICE remote
+  // candidates ONLY for single-NIC ECMP peers (never mix other NICs' UDP or
+  // TCP passive srflx IPs into the active candidate pair's peer_ips_).
+  const std::string remote_local_ip =
+      p[offer_ ? "answer_local" : "offer_local"]["ip"].get<std::string>();
+  std::set<std::string> other_nic_public_ips;
+  if (IsV2Hello(remote_hello_) && !remote_local_ip.empty() &&
+      remote_hello_.contains("candidates") &&
+      remote_hello_["candidates"].is_array()) {
+    std::set<std::string> active_set(peer_ips_.begin(), peer_ips_.end());
+    for (const auto& cand : remote_hello_["candidates"]) {
+      if (!cand.is_object()) continue;
+      const std::string clocal = cand.value("local_ip", std::string{});
+      if (clocal.empty() || clocal == remote_local_ip) continue;
+      const std::string cip = cand.value("ip", std::string{});
+      if (!cip.empty() && active_set.count(cip) == 0) {
+        other_nic_public_ips.insert(cip);
+      }
+      if (cand.contains("extra_ips") && cand["extra_ips"].is_array()) {
+        for (const auto& item : cand["extra_ips"]) {
+          if (!item.is_string()) continue;
+          const auto eip = item.get<std::string>();
+          if (!eip.empty() && active_set.count(eip) == 0) {
+            other_nic_public_ips.insert(eip);
+          }
+        }
+      }
+    }
+  }
   bool known_ip = false;
   bool has_any_remote_candidate = false;
   std::set<std::string> udp_remote_candidate_ips;
+  std::set<std::string> remote_host_ips;
   std::vector<std::string> discovered_remote_ips;
   GSList* remote = nice_agent_get_remote_candidates(agent_, stream_, 1);
   for (auto* i = remote; i; i = i->next) {
@@ -613,6 +650,10 @@ bool PunchRuntime::PrepareV2(const Json& p) {
     const std::string cip = Ip(c->addr);
     if (c->transport == NICE_CANDIDATE_TRANSPORT_UDP) {
       udp_remote_candidate_ips.insert(cip);
+      if (c->type == NICE_CANDIDATE_TYPE_HOST &&
+          DetectIpFamily(cip) == peer_family) {
+        remote_host_ips.insert(cip);
+      }
       if (std::find(peer_ips_.begin(), peer_ips_.end(), cip) !=
           peer_ips_.end()) {
         known_ip = true;
@@ -620,13 +661,14 @@ bool PunchRuntime::PrepareV2(const Json& p) {
         known_remote_ports_.insert(rp);
         excluded_ports_.insert(rp);
       }
-    }
-    if ((c->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE ||
-         c->type == NICE_CANDIDATE_TYPE_PEER_REFLEXIVE) &&
-        IsPublicAddressForPunch(cip) && DetectIpFamily(cip) == peer_family &&
-        std::find(discovered_remote_ips.begin(), discovered_remote_ips.end(),
-                  cip) == discovered_remote_ips.end()) {
-      discovered_remote_ips.push_back(cip);
+      if ((c->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE ||
+           c->type == NICE_CANDIDATE_TYPE_PEER_REFLEXIVE) &&
+          IsPublicAddressForPunch(cip) && DetectIpFamily(cip) == peer_family &&
+          other_nic_public_ips.count(cip) == 0 &&
+          std::find(discovered_remote_ips.begin(), discovered_remote_ips.end(),
+                    cip) == discovered_remote_ips.end()) {
+        discovered_remote_ips.push_back(cip);
+      }
     }
   }
   g_slist_free_full(remote,
@@ -640,10 +682,16 @@ bool PunchRuntime::PrepareV2(const Json& p) {
     }
   }
   if (!known_ip) return reject("peer-ip-missing");
-  for (const auto& dip : discovered_remote_ips) {
-    if (peer_ips_.size() >= 16) break;
-    if (std::find(peer_ips_.begin(), peer_ips_.end(), dip) == peer_ips_.end()) {
-      peer_ips_.push_back(dip);
+  const bool remote_is_multi_nic =
+      IsV2Hello(remote_hello_) &&
+      (remote_host_ips.size() > 1 || !other_nic_public_ips.empty());
+  if (!remote_is_multi_nic) {
+    for (const auto& dip : discovered_remote_ips) {
+      if (peer_ips_.size() >= 16) break;
+      if (std::find(peer_ips_.begin(), peer_ips_.end(), dip) ==
+          peer_ips_.end()) {
+        peer_ips_.push_back(dip);
+      }
     }
   }
   if (nice_agent_punch_get_v2_abi() >= 3) {
@@ -796,12 +844,13 @@ bool PunchRuntime::PrepareV2(const Json& p) {
       ports_ = BuildLinearRandomTargetPorts();
       if (ports_.empty()) return reject("port-sampling");
       v2_pool_rotate_ms_ = std::max<uint32_t>(v2_pool_rotate_ms_, 15000u);
+      v2_port_reroll_ms_ = std::max<uint32_t>(v2_port_reroll_ms_, 15000u);
       v2_pba_core_ports_ = 0;
     } else {
       v2_desired_sockets_ = v2_pool_size_;
+      const auto active_obs = ActivePeerObservedPorts();
       const bool pba_band =
-          InferPortAllocationBand(peer_observed_ports_) ==
-          PortAllocationBand::CgnatPba;
+          InferPortAllocationBand(active_obs) == PortAllocationBand::CgnatPba;
       const uint32_t sample_cnt =
           pba_band ? std::min<uint32_t>(512u,
                                         std::max<uint32_t>(v2_target_port_count_,
@@ -810,6 +859,7 @@ bool PunchRuntime::PrepareV2(const Json& p) {
       ports_ = SampleV2Ports(sample_cnt);
       if (ports_.empty()) return reject("port-sampling");
       v2_pool_rotate_ms_ = std::max<uint32_t>(v2_pool_rotate_ms_, 18000u);
+      v2_port_reroll_ms_ = std::max<uint32_t>(v2_port_reroll_ms_, 15000u);
       if (pba_band) {
         v2_pba_core_ports_ =
             std::min<size_t>(ports_.size(), (ports_.size() * 60 + 50) / 100);
@@ -1141,7 +1191,7 @@ void PunchRuntime::RotateEphemeralPool(int64_t now) {
 void PunchRuntime::RerollRandomPorts(int64_t now) {
   last_port_reroll_ms_ = now;
   auto random_ports = (local_role_ == "anchor")
-                          ? SampleV2AnchorPorts()
+                          ? SampleV2AnchorPorts(/*is_reroll=*/true)
                           : SampleV2Ports(v2_target_port_count_);
   if (!random_ports.empty()) {
     ports_ = std::move(random_ports);
@@ -1315,7 +1365,37 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
         }
       }
     }
+    const std::string next_remote_local_ip =
+        p[offer_ ? "answer_local" : "offer_local"]["ip"].get<std::string>();
+    std::set<std::string> other_nic_public_ips;
+    if (IsV2Hello(remote_hello_) && !next_remote_local_ip.empty() &&
+        remote_hello_.contains("candidates") &&
+        remote_hello_["candidates"].is_array()) {
+      std::set<std::string> active_set(peer_ips_.begin(), peer_ips_.end());
+      for (const auto& cand : remote_hello_["candidates"]) {
+        if (!cand.is_object()) continue;
+        const std::string clocal = cand.value("local_ip", std::string{});
+        if (clocal.empty() || clocal == next_remote_local_ip) continue;
+        const std::string cip = cand.value("ip", std::string{});
+        if (!cip.empty() && active_set.count(cip) == 0) {
+          other_nic_public_ips.insert(cip);
+        }
+        if (cand.contains("extra_ips") && cand["extra_ips"].is_array()) {
+          for (const auto& item : cand["extra_ips"]) {
+            if (!item.is_string()) continue;
+            const auto eip = item.get<std::string>();
+            if (!eip.empty() && active_set.count(eip) == 0) {
+              other_nic_public_ips.insert(eip);
+            }
+          }
+        }
+      }
+    }
+    known_remote_ports_.clear();
+    anchor_reroll_excluded_.clear();
     std::set<std::string> udp_remote_ips;
+    std::set<std::string> remote_host_ips;
+    std::vector<std::string> discovered_remote_ips;
     GSList* remote = nice_agent_get_remote_candidates(agent_, stream_, 1);
     for (auto* i = remote; i; i = i->next) {
       const auto* c = static_cast<NiceCandidate*>(i->data);
@@ -1323,18 +1403,40 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
       const std::string cip = Ip(c->addr);
       if (c->transport == NICE_CANDIDATE_TRANSPORT_UDP) {
         udp_remote_ips.insert(cip);
-      }
-      if ((c->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE ||
-           c->type == NICE_CANDIDATE_TYPE_PEER_REFLEXIVE) &&
-          IsPublicAddressForPunch(cip) && DetectIpFamily(cip) == peer_family &&
-          peer_ips_.size() < 16 &&
-          std::find(peer_ips_.begin(), peer_ips_.end(), cip) ==
-              peer_ips_.end()) {
-        peer_ips_.push_back(cip);
+        if (c->type == NICE_CANDIDATE_TYPE_HOST &&
+            DetectIpFamily(cip) == peer_family) {
+          remote_host_ips.insert(cip);
+        }
+        if (std::find(peer_ips_.begin(), peer_ips_.end(), cip) !=
+            peer_ips_.end()) {
+          known_remote_ports_.insert(nice_address_get_port(&c->addr));
+        }
+        if ((c->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE ||
+             c->type == NICE_CANDIDATE_TYPE_PEER_REFLEXIVE) &&
+            IsPublicAddressForPunch(cip) &&
+            DetectIpFamily(cip) == peer_family &&
+            other_nic_public_ips.count(cip) == 0 &&
+            std::find(discovered_remote_ips.begin(),
+                      discovered_remote_ips.end(),
+                      cip) == discovered_remote_ips.end()) {
+          discovered_remote_ips.push_back(cip);
+        }
       }
     }
     g_slist_free_full(remote,
                       reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+    const bool remote_is_multi_nic =
+        IsV2Hello(remote_hello_) &&
+        (remote_host_ips.size() > 1 || !other_nic_public_ips.empty());
+    if (!remote_is_multi_nic) {
+      for (const auto& dip : discovered_remote_ips) {
+        if (peer_ips_.size() >= 16) break;
+        if (std::find(peer_ips_.begin(), peer_ips_.end(), dip) ==
+            peer_ips_.end()) {
+          peer_ips_.push_back(dip);
+        }
+      }
+    }
     // Re-validate rotated peer_ips_: keep only validated public IPs or
     // same-LAN private IPs explicitly present in UDP remote candidates.
     peer_ips_.erase(
@@ -1421,9 +1523,13 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
       if (strategy_ == PunchStrategy::LinearRandom) {
         v2_desired_sockets_ = std::min<uint32_t>(v2_pool_size_, 64u);
         ports_ = BuildLinearRandomTargetPorts();
+        v2_pool_rotate_ms_ = std::max<uint32_t>(v2_pool_rotate_ms_, 15000u);
+        v2_port_reroll_ms_ = std::max<uint32_t>(v2_port_reroll_ms_, 15000u);
       } else {
         v2_desired_sockets_ = v2_pool_size_;
         ports_ = SampleV2Ports(v2_target_port_count_);
+        v2_pool_rotate_ms_ = std::max<uint32_t>(v2_pool_rotate_ms_, 18000u);
+        v2_port_reroll_ms_ = std::max<uint32_t>(v2_port_reroll_ms_, 15000u);
       }
     }
 
@@ -1979,6 +2085,31 @@ bool PunchRuntime::SupportsLowTtl() const {
 #endif
 }
 
+std::vector<uint16_t> PunchRuntime::ActivePeerObservedPorts() const {
+  std::vector<uint16_t> out;
+  if (!peer_observed_ports_by_ip_.empty()) {
+    for (const auto& ip : peer_ips_) {
+      const auto it = peer_observed_ports_by_ip_.find(ip);
+      if (it == peer_observed_ports_by_ip_.end()) continue;
+      for (uint16_t p : it->second) {
+        if (p >= 1024) out.push_back(p);
+      }
+    }
+    if (out.empty() && !peer_ip_.empty()) {
+      const auto it = peer_observed_ports_by_ip_.find(peer_ip_);
+      if (it != peer_observed_ports_by_ip_.end()) {
+        for (uint16_t p : it->second) {
+          if (p >= 1024) out.push_back(p);
+        }
+      }
+    }
+  }
+  if (out.empty()) {
+    out = peer_observed_ports_;
+  }
+  return out;
+}
+
 std::vector<uint16_t> PunchRuntime::SampleV2Ports(size_t count) {
   std::vector<uint16_t> out;
   std::set<uint16_t> exclude = known_remote_ports_;
@@ -1996,7 +2127,8 @@ std::vector<uint16_t> PunchRuntime::SampleV2Ports(size_t count) {
   const size_t need = (count > out.size()) ? (count - out.size()) : 0;
   if (need > 0) {
     PortAllocationBand band = PortAllocationBand::Unknown;
-    auto sampled = SamplePunchPortsStratified(need, peer_observed_ports_,
+    const auto active_obs = ActivePeerObservedPorts();
+    auto sampled = SamplePunchPortsStratified(need, active_obs,
                                               exclude, SecurePunchRandom,
                                               &band);
     if (band != PortAllocationBand::Unknown) {
@@ -2011,6 +2143,7 @@ std::vector<uint16_t> PunchRuntime::SampleV2Ports(size_t count) {
 std::vector<uint16_t> PunchRuntime::BuildLinearRandomTargetPorts() {
   std::vector<uint16_t> out;
   std::set<uint16_t> seen = known_remote_ports_;
+  const auto active_obs = ActivePeerObservedPorts();
   const uint16_t peer_base = nice_address_get_port(&peer_endpoint_);
   auto push_unique = [&](uint16_t p) {
     if (p >= 1024 && seen.insert(p).second) out.push_back(p);
@@ -2020,13 +2153,13 @@ std::vector<uint16_t> PunchRuntime::BuildLinearRandomTargetPorts() {
     seen.erase(peer_base);
     push_unique(peer_base);
   }
-  for (uint16_t op : peer_observed_ports_) {
+  for (uint16_t op : active_obs) {
     push_unique(op);
   }
   // 2. Adjacent golden neighborhood around observed ports.
   std::vector<uint16_t> bases;
   if (peer_base >= 1024) bases.push_back(peer_base);
-  for (uint16_t op : peer_observed_ports_) {
+  for (uint16_t op : active_obs) {
     if (op >= 1024) bases.push_back(op);
   }
   auto neigh = BuildGoldenNeighborhoodPorts(bases, seen, 64);
@@ -2037,7 +2170,7 @@ std::vector<uint16_t> PunchRuntime::BuildLinearRandomTargetPorts() {
   if (out.size() < target_total) {
     PortAllocationBand band = PortAllocationBand::Unknown;
     auto tail = SamplePunchPortsStratified(target_total - out.size(),
-                                           peer_observed_ports_, seen,
+                                           active_obs, seen,
                                            SecurePunchRandom, &band);
     if (band != PortAllocationBand::Unknown) {
       std::lock_guard<std::mutex> lock(diag_mutex_);
@@ -2130,29 +2263,42 @@ void PunchRuntime::UpdateAimdPacing(int64_t /*now_ms*/, bool send_ok) {
   }
 }
 
-std::vector<uint16_t> PunchRuntime::SampleV2AnchorPorts() {
+std::vector<uint16_t> PunchRuntime::SampleV2AnchorPorts(bool is_reroll) {
+  if (!is_reroll || anchor_reroll_excluded_.size() >= 4000u) {
+    anchor_reroll_excluded_.clear();
+  }
+  const auto active_obs = ActivePeerObservedPorts();
   std::vector<uint16_t> base_ports;
   const uint16_t peer_base = nice_address_get_port(&peer_endpoint_);
   if (peer_base >= 1024) base_ports.push_back(peer_base);
   for (uint16_t kp : known_remote_ports_) {
     if (kp >= 1024) base_ports.push_back(kp);
   }
-  for (uint16_t op : peer_observed_ports_) {
+  for (uint16_t op : active_obs) {
     if (op >= 1024) base_ports.push_back(op);
   }
   std::vector<uint16_t> out;
   std::set<uint16_t> seeded_set = known_remote_ports_;
-  // A3: Seed 2-sample candidate step into initial probes first when available.
-  if (peer_port_step_ != 0 && peer_base >= 1024) {
-    auto step_seed = GenerateLinearPredictedPorts(
-        peer_base, peer_port_step_, peer_port_jitter_, 16, seeded_set);
-    for (uint16_t p : step_seed) {
+  if (!is_reroll) {
+    // A3: Seed 2-sample candidate step into initial probes first when available.
+    if (peer_port_step_ != 0 && peer_base >= 1024) {
+      auto step_seed = GenerateLinearPredictedPorts(
+          peer_base, peer_port_step_, peer_port_jitter_, 16, seeded_set);
+      for (uint16_t p : step_seed) {
+        if (seeded_set.insert(p).second) out.push_back(p);
+      }
+    }
+    auto neigh = BuildGoldenNeighborhoodPorts(base_ports, seeded_set, 64);
+    for (uint16_t p : neigh) {
       if (seeded_set.insert(p).second) out.push_back(p);
     }
-  }
-  auto neigh = BuildGoldenNeighborhoodPorts(base_ports, seeded_set, 80);
-  for (uint16_t p : neigh) {
-    if (seeded_set.insert(p).second) out.push_back(p);
+  } else {
+    // On reroll keep a compact golden core around peer_base in case the peer
+    // just rotated its ephemeral socket pool back near base.
+    auto core = BuildGoldenNeighborhoodPorts(base_ports, seeded_set, 16);
+    for (uint16_t p : core) {
+      if (seeded_set.insert(p).second) out.push_back(p);
+    }
   }
   // Always probe peer's advertised base port first (1 packet, ~5ms): gives
   // instant sub-second P2P when a single-STUN or 0-STUN port-preserving NAT
@@ -2165,7 +2311,7 @@ std::vector<uint16_t> PunchRuntime::SampleV2AnchorPorts() {
 
   // Conntrack-safe & rotation-aligned multi-IP sweep budget: keep total
   // (peer_ip x port) pairs per sweep <= 750 when probing multiple egress IPs so
-  // one full sweep finishes within <= 3.75s (< 10s pool rotation) without
+  // one full sweep finishes within <= 3.75s (< 8s pool rotation) without
   // overflowing 512-entry home-router/CGNAT conntrack tables.
   const size_t ip_cnt = std::max<size_t>(1u, peer_ips_.size());
   const size_t per_ip_budget =
@@ -2174,19 +2320,51 @@ std::vector<uint16_t> PunchRuntime::SampleV2AnchorPorts() {
                              std::min<size_t>(v2_target_port_count_,
                                               750u / ip_cnt))
           : static_cast<size_t>(v2_target_port_count_);
-  const size_t random_need =
-      (per_ip_budget > out.size()) ? (per_ip_budget - out.size()) : 64u;
 
   std::set<uint16_t> exclude = known_remote_ports_;
   exclude.insert(out.begin(), out.end());
+  if (is_reroll) {
+    exclude.insert(anchor_reroll_excluded_.begin(),
+                   anchor_reroll_excluded_.end());
+  }
+
+  // CGNAT PBA aligned block priority: densely cover the 256-port and 512-port
+  // power-of-two blocks containing peer_base (e.g., [16384..16639] for 16404)
+  // first for <1s deterministic collision on ISP/VPN PBA NATs, with zero
+  // penalty to uniform random NATs (all distinct ports carry equal hit odds).
+  if (peer_base >= 1024 && out.size() < per_ip_budget) {
+    const size_t rem_budget = per_ip_budget - out.size();
+    const size_t pba256_want =
+        std::min<size_t>(120u, (rem_budget * 35u + 50u) / 100u);
+    const size_t pba512_want =
+        std::min<size_t>(60u, (rem_budget * 18u + 50u) / 100u);
+    auto pba_ports = SampleAlignedPbaBlockPorts(
+        peer_base, pba256_want, pba512_want, exclude, SecurePunchRandom);
+    for (uint16_t p : pba_ports) {
+      if (exclude.insert(p).second) {
+        out.push_back(p);
+        if (anchor_reroll_excluded_.size() < 4000u) {
+          anchor_reroll_excluded_.insert(p);
+        }
+      }
+    }
+  }
+
+  const size_t random_need =
+      (per_ip_budget > out.size()) ? (per_ip_budget - out.size()) : 64u;
   PortAllocationBand band = PortAllocationBand::Unknown;
   auto random_tail = SamplePunchPortsStratified(
-      random_need, peer_observed_ports_, exclude, SecurePunchRandom, &band);
+      random_need, active_obs, exclude, SecurePunchRandom, &band);
   if (band != PortAllocationBand::Unknown) {
     std::lock_guard<std::mutex> lock(diag_mutex_);
     diag_.port_band_hint = PortAllocationBandName(band);
   }
-  out.insert(out.end(), random_tail.begin(), random_tail.end());
+  for (uint16_t p : random_tail) {
+    out.push_back(p);
+    if (anchor_reroll_excluded_.size() < 4000u) {
+      anchor_reroll_excluded_.insert(p);
+    }
+  }
   return out;
 }
 

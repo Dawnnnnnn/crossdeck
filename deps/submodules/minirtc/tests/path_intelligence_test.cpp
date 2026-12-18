@@ -525,6 +525,7 @@ void TestNatProfileCachePersistenceAndStunPrioritization() {
     p.detected_nat_hops = 2;
     p.known_egress_ips = {"203.0.113.10", "192.168.1.1"};  // private filtered
     p.working_stun_servers = {"192.0.2.30:3478"};
+    p.preferred_local_ip = "192.168.255.10";
     writer.MergeAndStore(p, t0);
     assert(writer.Size() == 1);
   }
@@ -540,18 +541,21 @@ void TestNatProfileCachePersistenceAndStunPrioritization() {
            hit->known_egress_ips[0] == "203.0.113.10");
     assert(hit->working_stun_servers.size() == 1 &&
            hit->working_stun_servers[0] == "192.0.2.30:3478");
+    assert(hit->preferred_local_ip == "192.168.255.10");
     assert(hit->hit_count == 1);
 
-    // Merge a newly observed public egress IP; newest goes first.
+    // Merge a newly observed public egress IP; invalid preferred_local_ip ignored.
     NatGatewayProfile upd;
     upd.fingerprint = fp1;
     upd.known_egress_ips = {"203.0.113.11"};
+    upd.preferred_local_ip = "not-an-ip";
     reader.MergeAndStore(upd, t0 + 10000);
     const auto hit2 = reader.Lookup(fp1, t0 + 12000);
     assert(hit2.has_value());
     assert(hit2->known_egress_ips.size() == 2);
     assert(hit2->known_egress_ips[0] == "203.0.113.11");
     assert(hit2->known_egress_ips[1] == "203.0.113.10");
+    assert(hit2->preferred_local_ip == "192.168.255.10");
 
     // 7-day TTL expiry evicts stale profile.
     const auto expired =

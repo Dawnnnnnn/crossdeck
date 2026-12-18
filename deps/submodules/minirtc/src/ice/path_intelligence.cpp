@@ -838,6 +838,29 @@ void AppendUniqueBounded(std::vector<std::string>& dst,
   }
 }
 
+bool IsValidIpv4Text(const std::string& ip) {
+  if (ip.size() < 7 || ip.size() > 15) return false;
+  unsigned parts = 0;
+  size_t i = 0;
+  while (parts < 4) {
+    if (i >= ip.size() || ip[i] < '0' || ip[i] > '9') return false;
+    if (ip[i] == '0' && i + 1 < ip.size() && ip[i + 1] >= '0' &&
+        ip[i + 1] <= '9')
+      return false;
+    unsigned val = 0;
+    size_t digits = 0;
+    while (i < ip.size() && ip[i] >= '0' && ip[i] <= '9') {
+      val = val * 10u + static_cast<unsigned>(ip[i++] - '0');
+      if (++digits > 3 || val > 255u) return false;
+    }
+    ++parts;
+    if (parts < 4) {
+      if (i >= ip.size() || ip[i++] != '.') return false;
+    }
+  }
+  return i == ip.size();
+}
+
 }  // namespace
 
 std::string ComputeGatewayFingerprint(
@@ -977,6 +1000,11 @@ void NatProfileCache::LoadLocked(int64_t now_ms) {
           }
         }
       }
+      const std::string pref_ip =
+          item.value("preferred_local_ip", std::string{});
+      if (!pref_ip.empty() && IsValidIpv4Text(pref_ip)) {
+        p.preferred_local_ip = pref_ip;
+      }
       entries_[p.fingerprint] = std::move(p);
       if (entries_.size() >= kMaxProfiles) break;
     }
@@ -1025,6 +1053,7 @@ void NatProfileCache::SaveLocked() const {
         {"nat_hops", p.detected_nat_hops},
         {"egress_ips", p.known_egress_ips},
         {"working_stun", p.working_stun_servers},
+        {"preferred_local_ip", p.preferred_local_ip},
         {"updated_at_ms", p.updated_at_ms},
         {"hit_count", p.hit_count},
     });
@@ -1096,6 +1125,10 @@ void NatProfileCache::MergeAndStore(const NatGatewayProfile& update,
       AppendUniqueBounded(merged, s, 4);
     }
     dst.working_stun_servers = std::move(merged);
+  }
+  if (!update.preferred_local_ip.empty() &&
+      IsValidIpv4Text(update.preferred_local_ip)) {
+    dst.preferred_local_ip = update.preferred_local_ip;
   }
   dst.updated_at_ms = now_ms > 0 ? now_ms : update.updated_at_ms;
   PruneLocked(now_ms);

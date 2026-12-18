@@ -2840,6 +2840,41 @@ void IceAgent::OnNiceSelectedPairStatic(NiceAgent* agent, guint stream,
                   selected_local->addr, selected_remote->addr);
               self->CancelLateCheck();
               self->RememberDirectPath();
+              // Persist the winning local IPv4 NIC in NatProfileCache so
+              // reconnects on the same multi-NIC network prioritize it first.
+              {
+                const NiceAddress& win_addr =
+                    nice_address_is_valid(&selected_local->base_addr)
+                        ? selected_local->base_addr
+                        : selected_local->addr;
+                if (nice_address_ip_version(&win_addr) == 4) {
+                  char win_ip[NICE_ADDRESS_STRING_LEN] = {};
+                  nice_address_to_string(&win_addr, win_ip);
+                  if (win_ip[0] != '\0' && punch::ValidIpv4(win_ip) &&
+                      std::strncmp(win_ip, "127.", 4) != 0 &&
+                      std::strncmp(win_ip, "169.254.", 8) != 0) {
+                    std::string fp;
+                    {
+                      std::lock_guard<std::mutex> lock(self->nat_profile_mutex_);
+                      fp = self->gateway_fingerprint_;
+                      if (self->cached_nat_profile_) {
+                        self->cached_nat_profile_->preferred_local_ip = win_ip;
+                      }
+                    }
+                    if (!fp.empty()) {
+                      NatGatewayProfile upd;
+                      upd.fingerprint = fp;
+                      upd.preferred_local_ip = win_ip;
+                      const int64_t unix_ms =
+                          std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now()
+                                  .time_since_epoch())
+                              .count();
+                      NatProfileCache::Shared().MergeAndStore(upd, unix_ms);
+                    }
+                  }
+                }
+              }
               const bool is_tcp_p2p =
                   selected_local->transport == NICE_CANDIDATE_TRANSPORT_TCP_SO ||
                   selected_local->transport ==
@@ -3065,23 +3100,45 @@ int IceAgent::SetRelayFallbackMode(uint8_t mode) {
   return 0;
 }
 
-int IceAgent::RestartP2pPunch() {
+int IceAgent::RestartP2pPunch(bool force) {
   if (destroyed_ || !nice_inited_ || !punch_remote_supported_) return -1;
-  relay_fallback_mode_.store(0, std::memory_order_release);
-  DispatchIceCallback([this] {
+  if (force) {
+    relay_fallback_mode_.store(0, std::memory_order_release);
+  }
+  DispatchIceCallback([this, force] {
     if (destroyed_ || send_disabled_ || !agent_ || !stream_id_) return;
+    if (!force) {
+      if (on_direct_p2p_) return;
+      const bool udp_punch_active =
+          (punch_runtime_ && !punch_runtime_->stopped()) ||
+          punch_source_ != nullptr;
+      const bool tcp_punch_active =
+          tcp_punch_engine_ && tcp_punch_engine_->running();
+      const bool rebind_active =
+          rebind_probe_in_flight_.load(std::memory_order_acquire);
+      if (udp_punch_active || tcp_punch_active || rebind_active) {
+        LOG_DEBUG(
+            "ICE periodic P2P upgrade skipped: active probe in progress "
+            "(udp={} tcp={} rebind={})",
+            udp_punch_active, tcp_punch_active, rebind_active);
+        return;
+      }
+      LOG_INFO("ICE route monitor probing P2P upgrade, reason=periodic-upgrade");
+      relay_fallback_mode_.store(0, std::memory_order_release);
+    }
     nice_agent_set_relay_fallback(agent_, stream_id_, 1, 0);
     ResetDirectRecheckIfSupported(agent_, stream_id_);
     if (!udp_stun_endpoints_.empty() &&
         !aux_probe_cancelled_.load(std::memory_order_acquire) &&
         !direct_policy_.enabled() && !ice_config_.proxy &&
         !MiniRtcIsRelayOnly(turn_mode_)) {
-      TriggerFreshStunAndRepunch("manual-restart",
+      TriggerFreshStunAndRepunch(force ? "manual-restart" : "periodic-upgrade",
                                  /*force_mbb_relay_bridge=*/false,
                                  g_get_monotonic_time() / 1000);
       return;
     }
-    LaunchRepunchWithCurrentSnapshots("manual-restart");
+    LaunchRepunchWithCurrentSnapshots(force ? "manual-restart"
+                                            : "periodic-upgrade");
   });
   return 0;
 }
@@ -3305,7 +3362,9 @@ void IceAgent::TriggerFreshStunAndRepunch(const std::string& reason,
           outcomes[idx].conc = ProbeStunConcurrent(
               udp_servers, outcomes[idx].ip, 800, 2, &aux_probe_cancelled_);
           if (outcomes[idx].conc.udp_reachable &&
-              outcomes[idx].conc.mapping_varies_by_dest &&
+              (outcomes[idx].conc.mapping_varies_by_dest ||
+               outcomes[idx].conc.observations.size() == 1 ||
+               !outcomes[idx].conc.extra_ips.empty()) &&
               !aux_probe_cancelled_.load(std::memory_order_acquire) &&
               !destroyed_) {
             outcomes[idx].step = ProbeCrossSocketStep(
@@ -4865,7 +4924,8 @@ void IceAgent::StartAuxNatProbesMultiNic(
           }
           const int64_t age_ms =
               std::max<int64_t>(0, now_unix_ms() - cached_profile->updated_at_ms);
-          if (age_ms <= NatProfileCache::kEgressPoolFreshMs &&
+          if (probe_ips.size() <= 1 &&
+              age_ms <= NatProfileCache::kEgressPoolFreshMs &&
               !cached_profile->known_egress_ips.empty()) {
             std::lock_guard<std::mutex> lock(nat_mutex_);
             for (auto& [_, snap] : punch_snapshots_) {
@@ -4882,12 +4942,16 @@ void IceAgent::StartAuxNatProbesMultiNic(
           }
           LOG_INFO(
               "ICE NAT profile cache hit: fp={} nat={} step={} filter={} "
-              "hops={} double_nat={} egress_ips={} working_stuns={} hits={}",
+              "hops={} double_nat={} egress_ips={} working_stuns={} "
+              "preferred_nic={} hits={}",
               gw_fp.substr(0, 12), cached_profile->nat_type,
               cached_profile->port_step, cached_profile->nat_filter,
               cached_profile->detected_nat_hops, cached_profile->double_nat,
               cached_profile->known_egress_ips.size(),
               cached_profile->working_stun_servers.size(),
+              cached_profile->preferred_local_ip.empty()
+                  ? "none"
+                  : cached_profile->preferred_local_ip,
               cached_profile->hit_count);
         }
       }
@@ -4906,7 +4970,6 @@ void IceAgent::StartAuxNatProbesMultiNic(
     // mapping independently.
     std::string local_ip = primary_ip;
     bool udp_ok = true;
-    bool conc_varies = false;
     size_t conc_responses = 0;
     uint16_t conc_ref_port = reference_port;
     const bool ipv6_only_host = probe_ips.empty();
@@ -4979,12 +5042,24 @@ void IceAgent::StartAuxNatProbesMultiNic(
           bool any_ok = false;
           bool any_phys_failed = false;
           int best_idx = -1;
+          auto effective_nic_cost = [&](const MultiNicResult& nr) -> uint32_t {
+            uint32_t c = NicKindCost(nr.kind);
+            if (nr.conc.observations.size() <= 1) {
+              c += 90u;
+            }
+            if (cached_profile && !cached_profile->preferred_local_ip.empty() &&
+                nr.ip == cached_profile->preferred_local_ip &&
+                nr.conc.observations.size() >= 2) {
+              c = std::min<uint32_t>(c, 5u);
+            }
+            return c;
+          };
           for (size_t i = 0; i < nic_results.size(); ++i) {
             if (nic_results[i].conc.udp_reachable) {
               any_ok = true;
               if (best_idx < 0 ||
-                  NicKindCost(nic_results[i].kind) <
-                      NicKindCost(nic_results[best_idx].kind)) {
+                  effective_nic_cost(nic_results[i]) <
+                      effective_nic_cost(nic_results[best_idx])) {
                 best_idx = static_cast<int>(i);
               }
             } else if (nic_results[i].kind != NicKind::VpnOverlay) {
@@ -5003,7 +5078,6 @@ void IceAgent::StartAuxNatProbesMultiNic(
           if (best_idx >= 0) {
             local_ip = nic_results[best_idx].ip;
             const auto& best_conc = nic_results[best_idx].conc;
-            conc_varies = best_conc.mapping_varies_by_dest;
             conc_responses = best_conc.observations.size();
             if (best_conc.best_mapped.valid()) {
               fresh_mapped_port_.store(best_conc.best_mapped.port,
@@ -5136,8 +5210,10 @@ void IceAgent::StartAuxNatProbesMultiNic(
                     for (const auto& eip : nr.conc.extra_ips) {
                       add_extra(eip);
                     }
-                    for (const auto& te : retained) {
-                      if (!te.ip.empty()) add_extra(te.ip);
+                    if (nic_results.size() <= 1) {
+                      for (const auto& te : retained) {
+                        if (!te.ip.empty()) add_extra(te.ip);
+                      }
                     }
                   }
                 }
@@ -5285,31 +5361,98 @@ void IceAgent::StartAuxNatProbesMultiNic(
     if (aux_probe_cancelled_.load(std::memory_order_acquire) || destroyed_) {
       return;
     }
-    auto run_cross_socket_probe = [&](bool single_stun_mode) {
-      const uint16_t step_ref_port = single_stun_mode ? 0 : conc_ref_port;
-      const auto step_res = ProbeCrossSocketStep(
-          udp_servers, step_ref_port, local_ip, 450, &aux_probe_cancelled_);
-      if (!aux_probe_cancelled_.load(std::memory_order_acquire) &&
-          !destroyed_ && step_res.confirmed) {
+    std::set<std::string> step_probed_ips;
+    auto run_cross_socket_probes = [&](bool fast_pass) {
+      struct StepTarget {
+        std::string ip;
+        uint16_t ref_port = 0;
+        bool single_stun = false;
+        CrossSocketStepResult res;
+      };
+      std::vector<StepTarget> targets;
+      if (!nic_results.empty()) {
+        for (const auto& nr : nic_results) {
+          if (!nr.conc.udp_reachable || step_probed_ips.count(nr.ip) > 0)
+            continue;
+          const bool is_single = (nr.conc.observations.size() == 1);
+          const bool needs_step =
+              is_single || nr.conc.mapping_varies_by_dest ||
+              !nr.conc.extra_ips.empty() ||
+              (!fast_pass && nr.ip == local_ip &&
+               (observed_nat == NatType::RandomSymmetric ||
+                observed_nat == NatType::LinearSymmetric));
+          if (!needs_step) continue;
+          const uint16_t rport =
+              is_single
+                  ? 0
+                  : (nr.conc.best_mapped.valid() ? nr.conc.best_mapped.port
+                                                 : (nr.ip == local_ip
+                                                        ? conc_ref_port
+                                                        : 0));
+          targets.push_back({nr.ip, rport, is_single, {}});
+        }
+      } else if (!local_ip.empty() && step_probed_ips.count(local_ip) == 0) {
+        const bool is_single = (conc_responses == 1);
+        if (is_single || !fast_pass) {
+          targets.push_back(
+              {local_ip, is_single ? uint16_t{0} : conc_ref_port, is_single, {}});
+        }
+      }
+      if (targets.empty()) return;
+
+      auto probe_one = [&](size_t idx) {
+        if (aux_probe_cancelled_.load(std::memory_order_acquire) || destroyed_)
+          return;
+        targets[idx].res = ProbeCrossSocketStep(
+            udp_servers, targets[idx].ref_port, targets[idx].ip, 450,
+            &aux_probe_cancelled_);
+      };
+      if (targets.size() == 1) {
+        probe_one(0);
+      } else {
+        std::vector<std::thread> workers;
+        workers.reserve(targets.size());
+        for (size_t i = 0; i < targets.size(); ++i) {
+          workers.emplace_back(probe_one, i);
+        }
+        for (auto& w : workers) {
+          if (w.joinable()) w.join();
+        }
+      }
+      if (aux_probe_cancelled_.load(std::memory_order_acquire) || destroyed_) {
+        return;
+      }
+
+      bool any_promoted = false;
+      for (const auto& t : targets) {
+        step_probed_ips.insert(t.ip);
+        const auto& step_res = t.res;
+        if (!step_res.confirmed) continue;
         if (!step_res.samples.empty() && step_res.samples.back().valid()) {
-          fresh_mapped_port_.store(step_res.samples.back().port,
-                                   std::memory_order_release);
-        } else if (const auto fresh = RefreshFreshMappedEndpoint(
-                       udp_servers, local_ip, 400, &aux_probe_cancelled_);
-                   fresh && fresh->valid()) {
-          fresh_mapped_port_.store(fresh->port, std::memory_order_release);
+          if (t.ip == local_ip || local_ip.empty()) {
+            fresh_mapped_port_.store(step_res.samples.back().port,
+                                     std::memory_order_release);
+          }
+        } else if (t.ip == local_ip) {
+          if (const auto fresh = RefreshFreshMappedEndpoint(
+                  udp_servers, t.ip, 400, &aux_probe_cancelled_);
+              fresh && fresh->valid()) {
+            fresh_mapped_port_.store(fresh->port, std::memory_order_release);
+          }
         }
         const bool promote_linear =
             step_res.linear && step_res.port_step != 0 &&
-            (!single_stun_mode || !step_res.port_preserving);
+            (!t.single_stun || !step_res.port_preserving);
         {
           std::lock_guard<std::mutex> lock(nat_mutex_);
           for (auto& [_, snap] : punch_snapshots_) {
             if (snap.addr_family != 4) continue;
-            if (promote_linear && (local_ip.empty() || snap.local_ip == local_ip)) {
+            if (!t.ip.empty() && snap.local_ip != t.ip) continue;
+            if (promote_linear) {
               snap.cross_socket_linear_confirmed = true;
               snap.cross_socket_step = step_res.port_step;
               snap.cross_socket_jitter = step_res.port_jitter;
+              any_promoted = true;
             }
             for (const auto& sample : step_res.samples) {
               if (!sample.valid()) continue;
@@ -5319,14 +5462,13 @@ void IceAgent::StartAuxNatProbesMultiNic(
                 snap.extra_ips.push_back(sample.ip);
               }
             }
-            if (!local_ip.empty() && !step_res.samples.empty() &&
-                step_res.samples.back().valid()) {
-              fresh_mapped_ports_by_ip_[local_ip] =
-                  step_res.samples.back().port;
-            }
+          }
+          if (!t.ip.empty() && !step_res.samples.empty() &&
+              step_res.samples.back().valid()) {
+            fresh_mapped_ports_by_ip_[t.ip] = step_res.samples.back().port;
           }
         }
-        if (promote_linear) {
+        if (promote_linear && (t.ip == local_ip || live_profile.nat_type.empty())) {
           live_profile.nat_type = "linear-symmetric";
           live_profile.port_step = step_res.port_step;
           live_profile.port_jitter = step_res.port_jitter;
@@ -5344,20 +5486,33 @@ void IceAgent::StartAuxNatProbesMultiNic(
           }
         }
         LOG_INFO(
-            "ICE cross-socket step probe: confirmed={} linear={} "
+            "ICE cross-socket step probe: local_ip={} confirmed={} linear={} "
             "port_preserving={} step={} jitter={} samples={}",
-            step_res.confirmed, step_res.linear, step_res.port_preserving,
+            t.ip, step_res.confirmed, step_res.linear, step_res.port_preserving,
             step_res.port_step, step_res.port_jitter, step_res.samples.size());
       }
+      if (any_promoted) {
+        DispatchIceCallback([this] {
+          punch_mapping_updated_ = true;
+          MaybeStartPunch();
+        });
+      }
     };
-    // 0b. Enterprise single-STUN fast path: when only 1 STUN server responded
-    // (conc_responses == 1, meaning ProbeStunConcurrent already waited 1.5s and
+    // 0b. Enterprise single-STUN fast path: when any reachable NIC only saw 1
+    // STUN server respond (meaning ProbeStunConcurrent already waited 1.5s and
     // libnice same-socket STUN gathering has finished), run cross-socket step
-    // probing and enable single-sample fallback BEFORE slower TCP STUN / NAT
-    // filter timeouts so Punch v2 starts immediately once DTLS finishes.
-    const bool single_stun_only = (udp_ok && conc_responses == 1);
-    if (single_stun_only && !udp_servers.empty()) {
-      run_cross_socket_probe(/*single_stun_mode=*/true);
+    // probing concurrently across ALL symmetric/multi-egress/single-STUN NICs
+    // and enable single-sample fallback BEFORE slower TCP STUN / NAT filter
+    // timeouts so Punch v2 starts immediately once DTLS finishes.
+    bool any_single_stun = (udp_ok && conc_responses == 1);
+    for (const auto& nr : nic_results) {
+      if (nr.conc.udp_reachable && nr.conc.observations.size() == 1) {
+        any_single_stun = true;
+        break;
+      }
+    }
+    if (any_single_stun && !udp_servers.empty()) {
+      run_cross_socket_probes(/*fast_pass=*/true);
       if (!aux_probe_cancelled_.load(std::memory_order_acquire) &&
           !destroyed_) {
         bool enabled_single_sample = false;
@@ -5647,10 +5802,8 @@ void IceAgent::StartAuxNatProbesMultiNic(
     // 3. Gap 3: Multi-STUN symmetric NAT cross-socket step confirmation runs
     // after libnice's own STUN gathering and NAT filter probing so it never
     // injects concurrent port allocation jitter into same-socket STUN samples.
-    if (!single_stun_only && udp_ok && !udp_servers.empty() &&
-        (observed_nat == NatType::RandomSymmetric ||
-         observed_nat == NatType::LinearSymmetric || conc_varies)) {
-      run_cross_socket_probe(/*single_stun_mode=*/false);
+    if (udp_ok && !udp_servers.empty()) {
+      run_cross_socket_probes(/*fast_pass=*/false);
     }
     // Persist learned gateway NAT profile for zero-cold-start future sessions.
     if (!aux_probe_cancelled_.load(std::memory_order_acquire) && !destroyed_ &&
@@ -6234,6 +6387,14 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
       self->punch_mapping_updated_ = false;
       const uint16_t fallback_fresh_port =
           self->fresh_mapped_port_.load(std::memory_order_acquire);
+      std::string preferred_local_ip;
+      {
+        std::lock_guard<std::mutex> lock(self->nat_profile_mutex_);
+        if (self->cached_nat_profile_ &&
+            !self->cached_nat_profile_->preferred_local_ip.empty()) {
+          preferred_local_ip = self->cached_nat_profile_->preferred_local_ip;
+        }
+      }
       {
         std::lock_guard<std::mutex> lock(self->nat_mutex_);
         for (const auto& entry : self->punch_snapshots_) {
@@ -6246,6 +6407,11 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
             } else if (self->fresh_mapped_ports_by_ip_.empty() &&
                        fallback_fresh_port != 0) {
               snap.fresh_mapped_port = fallback_fresh_port;
+            }
+            if (!preferred_local_ip.empty() &&
+                snap.local_ip == preferred_local_ip &&
+                snap.nic_cost < 200u && !snap.single_sample_fallback) {
+              snap.nic_cost = std::min<uint32_t>(snap.nic_cost, 5u);
             }
           }
           snapshots.push_back(std::move(snap));
