@@ -1,4 +1,5 @@
 #include "controller_session.h"
+#include <bounded_json.h>
 #include <climits>
 #include <cstring>
 
@@ -81,29 +82,7 @@ nlohmann::json LatestFrame::Stats() const {
           {"pending", pending_ ? 1 : 0}};
 }
 nlohmann::json ParseBoundedJson(const std::string &text) {
-  if (text.size() > 65536)
-    return {};
-  int depth = 0;
-  bool quoted = false, escaped = false;
-  for (char c : text) {
-    if (quoted) {
-      if (escaped)
-        escaped = false;
-      else if (c == '\\')
-        escaped = true;
-      else if (c == '"')
-        quoted = false;
-    } else if (c == '"')
-      quoted = true;
-    else if (c == '{' || c == '[') {
-      if (++depth > 32)
-        return {};
-    } else if (c == '}' || c == ']') {
-      if (--depth < 0)
-        return {};
-    }
-  }
-  return nlohmann::json::parse(text, nullptr, false);
+  return crossdesk::ParseBoundedJson(std::string_view(text), 65536);
 }
 std::string SafeText(const std::string &text, size_t limit) {
   // ASCII metadata avoids escape injection, C1 controls and bidi spoofing.

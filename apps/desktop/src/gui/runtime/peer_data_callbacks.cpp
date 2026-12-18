@@ -3,6 +3,7 @@
 #include "runtime/peer_event_handler.h"
 
 #include <app_version.h>
+#include <bounded_json.h>
 #include <remote_action.h>
 #include <stream_names.h>
 #include <nlohmann/json.hpp>
@@ -190,7 +191,9 @@ void PeerEventHandler::OnReceiveDataBuffer(
   std::string json_str(data, size);
   if (viewer && source_id == viewer->control_data_label_ &&
       json_str.find("\"automation_result\"") != std::string::npos) {
-    const auto reply = nlohmann::json::parse(json_str, nullptr, false);
+    const auto reply = WithinJsonDepth(json_str)
+                           ? nlohmann::json::parse(json_str, nullptr, false)
+                           : nlohmann::json{};
     if (reply.is_object() && reply.value("type", nlohmann::json{}) == "automation_result") {
       const auto id = reply.find("id");
       if (reply.value("version", nlohmann::json{}) == 1 && id != reply.end() &&
@@ -204,7 +207,9 @@ void PeerEventHandler::OnReceiveDataBuffer(
     }
   }
   if (json_str.find("\"automation\"") != std::string::npos) {
-    const auto request = nlohmann::json::parse(json_str, nullptr, false);
+    const auto request = WithinJsonDepth(json_str)
+                             ? nlohmann::json::parse(json_str, nullptr, false)
+                             : nlohmann::json{};
     if (request.is_object() && request.value("type", nlohmann::json{}) == "automation") {
       if (source_id == runtime->control_data_label_ && runtime->IsAuthorizedController(remote_id))
         runtime->HandleAutomation(remote_id, request);
@@ -212,7 +217,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
     }
   }
   const auto preview_json =
-      json_str.find("\"deskhub_preview") != std::string::npos
+      json_str.find("\"deskhub_preview") != std::string::npos &&
+              WithinJsonDepth(json_str)
           ? nlohmann::json::parse(json_str, nullptr, false)
           : nlohmann::json{};
   if (preview_json.is_object() &&

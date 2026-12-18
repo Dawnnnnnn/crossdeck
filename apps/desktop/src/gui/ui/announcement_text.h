@@ -17,14 +17,13 @@
 namespace crossdesk::announcement_text {
 
 inline size_t WebSchemeLength(std::string_view url) {
-  for (const std::string_view prefix : {"https://", "http://"}) {
-    if (url.size() >= prefix.size() &&
-        std::equal(prefix.begin(), prefix.end(), url.begin(),
-                   [](char expected, unsigned char actual) {
-                     return expected == std::tolower(actual);
-                   })) {
-      return prefix.size();
-    }
+  constexpr std::string_view prefix = "https://";
+  if (url.size() >= prefix.size() &&
+      std::equal(prefix.begin(), prefix.end(), url.begin(),
+                 [](char expected, unsigned char actual) {
+                   return expected == std::tolower(actual);
+                 })) {
+    return prefix.size();
   }
   return 0;
 }
@@ -38,9 +37,11 @@ inline bool IsWebUrl(std::string_view url) {
       })) {
     return false;
   }
-  const auto authority =
-      url.substr(scheme, url.find_first_of("/?#", scheme) - scheme);
-  return !authority.empty() && authority.back() != '@';
+  const size_t authority_end = url.find_first_of("/?#", scheme);
+  const auto authority = authority_end == std::string_view::npos
+                             ? url.substr(scheme)
+                             : url.substr(scheme, authority_end - scheme);
+  return !authority.empty() && authority.find('@') == std::string_view::npos;
 }
 
 namespace detail {

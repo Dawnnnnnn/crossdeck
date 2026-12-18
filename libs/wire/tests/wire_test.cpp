@@ -4,6 +4,7 @@
 #include <limits>
 #include <string>
 
+#include <bounded_json.h>
 #include <display_stream_id.h>
 #include <file_transfer_format.h>
 #include <remote_action.h>
@@ -365,5 +366,61 @@ int main() {
                    crossdesk::ResolveDisplayStreamId("invalid", 3, 1) ==
                        "Display2",
                "display stream fallback changed");
+
+  // Bounded JSON depth checks prevent stack overflow on deeply nested payloads.
+  {
+    const std::string depth_32 = std::string(32, '[') + std::string(32, ']');
+    const std::string depth_33 = std::string(33, '[') + std::string(33, ']');
+    const std::string huge_nested = std::string(200000, '[') + std::string(200000, ']');
+    const std::string escaped_braces =
+        R"({"k":"{{{{[[[[\"}}]]\\\\","v":[1,2,3]})";
+    ok &= Expect(crossdesk::WithinJsonDepth(depth_32),
+                 "depth-32 JSON should be accepted");
+    ok &= Expect(!crossdesk::WithinJsonDepth(depth_33),
+                 "depth-33 JSON should be rejected");
+    ok &= Expect(!crossdesk::WithinJsonDepth(huge_nested),
+                 "huge deeply nested JSON should be rejected without stack overflow");
+    ok &= Expect(crossdesk::ParseBoundedJson(huge_nested, 512 * 1024).is_null(),
+                 "ParseBoundedJson must reject huge deeply nested JSON");
+    const auto parsed_escaped = crossdesk::ParseBoundedJson(escaped_braces, 4096);
+    ok &= Expect(parsed_escaped.is_object() &&
+                     parsed_escaped.contains("k") &&
+                     parsed_escaped["v"].is_array() &&
+                     parsed_escaped["v"].size() == 3,
+                 "ParseBoundedJson must skip braces/brackets inside escaped strings");
+    ok &= Expect(!crossdesk::WithinJsonDepth(R"({"unclosed":"abc)"),
+                 "unclosed JSON string should be rejected");
+    ok &= Expect(!parsed_host.from_json(depth_33),
+                 "RemoteAction::from_json must reject deeply nested JSON");
+
+    auto make_host_displays_json = [](std::size_t count, std::size_t modes_count) {
+      std::string s = R"({"type":3,"host_info":{"host_name":"Host","display_num":)" +
+                      std::to_string(count) + R"(,"displays":[)";
+      for (std::size_t i = 0; i < count; ++i) {
+        if (i) s += ',';
+        s += R"({"name":"Screen)" + std::to_string(i) +
+             R"(","left":0,"top":0,"right":1920,"bottom":1080)";
+        if (modes_count > 0) {
+          s += R"(,"modes":[)";
+          for (std::size_t m = 0; m < modes_count; ++m) {
+            if (m) s += ',';
+            s += R"({"width":1920,"height":1080})";
+          }
+          s += "]";
+        }
+        s += "}";
+      }
+      s += "]}}";
+      return s;
+    };
+    ok &= Expect(parsed_host.from_json(make_host_displays_json(32, 0)) &&
+                     parsed_host.i.display_num == 32,
+                 "host info with 32 displays should be accepted");
+    crossdesk::FreeRemoteAction(parsed_host);
+    ok &= Expect(!parsed_host.from_json(make_host_displays_json(33, 0)),
+                 "host info with more than 32 displays must be rejected");
+    ok &= Expect(!parsed_host.from_json(make_host_displays_json(1, 257)),
+                 "host info display with more than 256 modes must be rejected");
+  }
   return ok ? 0 : 1;
 }

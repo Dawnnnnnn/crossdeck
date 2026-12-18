@@ -263,5 +263,59 @@ int main() {
     std::filesystem::remove_all(temp_dir, ec);
   }
 
+  ok &= ExpectEqual(
+      "updater allows github.com release URLs",
+      crossdesk::updater::IsAllowedDownloadUrl(
+          "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.14/pkg.zip"),
+      true);
+  ok &= ExpectEqual(
+      "updater allows objects.githubusercontent.com redirect",
+      crossdesk::updater::IsAllowedDownloadUrl(
+          "https://objects.githubusercontent.com/github-production-release-asset/123"),
+      true);
+  ok &= ExpectEqual(
+      "updater allows release-assets.githubusercontent.com redirect",
+      crossdesk::updater::IsAllowedDownloadUrl(
+          "https://release-assets.githubusercontent.com/github-production-release-asset/123"),
+      true);
+  ok &= ExpectEqual(
+      "updater allows raw.githubusercontent.com",
+      crossdesk::updater::IsAllowedDownloadUrl(
+          "https://raw.githubusercontent.com/Dawnnnnnn/crossdeck/update-channel/version.json"),
+      true);
+  for (const auto& rejected : {
+           "http://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.14/pkg.zip",
+           "https://evil.githubusercontent.com/pkg.zip",
+           "https://gist.githubusercontent.com/user/123/raw/pkg.zip",
+           "https://github.com@evil.example/pkg.zip",
+           "https://github.com:8443/Dawnnnnnn/crossdeck/releases/download/v1.7.14/pkg.zip",
+           "https://example.com/pkg.zip"}) {
+    ok &= ExpectEqual(std::string("updater rejects disallowed download URL: ") + rejected,
+                      crossdesk::updater::IsAllowedDownloadUrl(rejected), false);
+  }
+
+  ok &= ExpectEqual(
+      "version checker allows raw.githubusercontent.com manifest URL",
+      crossdesk::IsAllowedManifestUrl(
+          "https://raw.githubusercontent.com/Dawnnnnnn/crossdeck/update-channel/version.json"),
+      true);
+  ok &= ExpectEqual(
+      "version checker allows same-host relative redirect",
+      crossdesk::IsAllowedManifestRedirectLocation(
+          "/Dawnnnnnn/crossdeck/update-channel/version.json"),
+      true);
+  for (const auto& rejected : {
+           "https://github.com/Dawnnnnnn/crossdeck/raw/update-channel/version.json",
+           "https://objects.githubusercontent.com/version.json",
+           "https://evil.example/version.json",
+           "http://raw.githubusercontent.com/Dawnnnnnn/crossdeck/update-channel/version.json",
+           "https://raw.githubusercontent.com@evil.example/version.json",
+           "https://raw.githubusercontent.com:8443/version.json",
+           "//evil.example/version.json"}) {
+    ok &= ExpectEqual(std::string("version checker rejects cross-host manifest redirect: ") +
+                          rejected,
+                      crossdesk::IsAllowedManifestRedirectLocation(rejected), false);
+  }
+
   return ok ? 0 : 1;
 }

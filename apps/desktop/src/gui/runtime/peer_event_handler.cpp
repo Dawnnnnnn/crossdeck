@@ -1,4 +1,5 @@
 #include "runtime/peer_event_handler.h"
+#include <bounded_json.h>
 
 #include <remote_action.h>
 #include <nlohmann/json.hpp>
@@ -129,6 +130,7 @@ int PeerEventHandler::OnSignalExchange(MiniRtcSignalExchangeStage stage, const c
   if (!callback || !handler->CurrentRegistration() || handler->owner_.config_center_->IsIpDirectOnly()) return -1;
   const bool login = stage == MiniRtcSignalExchangeStagePrepareLogin || handler->device_login_.Pending();
   if (!login) return 0;
+  if (!WithinJsonDepth(std::string_view(message, size))) return -1;
   const auto signal = nlohmann::json::parse(message, message + size, nullptr, false);
   if (!signal.is_object()) return -1;
   try {
@@ -208,6 +210,9 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
     return;
   }
   std::string s(message, size);
+  if (!WithinJsonDepth(s)) {
+    return;
+  }
   auto j = nlohmann::json::parse(s, nullptr, false);
   if (j.is_discarded() || !j.contains("type") || !j["type"].is_string()) {
     return;

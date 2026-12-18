@@ -38,7 +38,7 @@
 namespace crossdesk {
 namespace {
 
-#if defined(__linux__) && !defined(__OHOS__)
+#if defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
 bool RestrictCachePermissions(const std::filesystem::path &path,
                               bool directory = false) {
   const int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK |
@@ -194,12 +194,12 @@ bool WriteFileAtomically(const std::filesystem::path &target,
     if (ec) {
       return false;
     }
-#if defined(__linux__) && !defined(__OHOS__)
+#if defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
     if (!RestrictCachePermissions(parent, true)) return false;
 #endif
   }
 
-#if defined(__linux__) && !defined(__OHOS__)
+#if defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   // Never adopt another user's file or replace a link while saving credentials.
   struct stat previous {};
   if (lstat(target.c_str(), &previous) == 0) {
@@ -212,7 +212,7 @@ bool WriteFileAtomically(const std::filesystem::path &target,
   const std::filesystem::path temporary = TemporaryPathFor(target);
 #if defined(_WIN32)
   FILE *file = _wfopen(temporary.c_str(), L"wb");
-#elif defined(__linux__) && !defined(__OHOS__)
+#elif defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   // Set permissions before writing any secret, including under umask(0000).
   // Exclusive creation also prevents following/reusing a pre-existing temp file.
   const int fd = open(temporary.c_str(),
@@ -489,7 +489,7 @@ int SettingsManager::Load() {
 
   std::unique_lock<std::mutex> lock(cache_mutex_);
 
-#if defined(__linux__) && !defined(__OHOS__)
+#if defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   // Migrate all generations in place, even when only v3 is used. A chmod
   // failure must not turn a readable identity into a missing/invalid cache.
   RestrictCachePermissions(owner_.cache_path_, true);

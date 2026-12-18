@@ -15,6 +15,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace crossdesk::updater {
 namespace fs = std::filesystem;
@@ -26,6 +27,7 @@ inline constexpr char kReleasesPageUrl[] =
     "https://github.com/Dawnnnnnn/crossdeck/releases";
 
 std::string ExpectedDownloadUrl(const std::string& version, const std::string& filename);
+bool IsAllowedDownloadUrl(std::string_view url);
 
 struct Artifact {
   std::string platform;

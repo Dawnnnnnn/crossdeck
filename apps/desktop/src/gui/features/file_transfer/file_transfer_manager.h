@@ -83,7 +83,8 @@ class FileTransferManager {
   };
   void ProcessQueue(std::shared_ptr<RemoteSession> props);
   std::shared_ptr<FileReceiver> ReceiverFor(PeerEventHandler* handler, const std::string& remote,
-                                            std::filesystem::path* directory = nullptr);
+                                            std::filesystem::path* directory = nullptr,
+                                            std::shared_ptr<PeerEventHandler>* out_events = nullptr);
   bool SendBrowser(const std::string& remote, const FileBrowser::Json& message,
                    PeerEventHandler* expected = nullptr);
   bool SendBrowserFrame(const std::string& remote, const char* data, size_t size,
@@ -125,6 +126,8 @@ class FileTransferManager {
 
   struct IncomingChunk {
     std::shared_ptr<FileReceiver> receiver;
+    std::shared_ptr<PeerEventHandler> events;
+    std::string remote;
     std::filesystem::path directory;
     std::vector<char> bytes;
   };

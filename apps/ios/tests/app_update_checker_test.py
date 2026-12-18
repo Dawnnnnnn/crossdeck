@@ -1,5 +1,6 @@
 """Run the production event-driven update checker with a deterministic transport."""
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -88,12 +89,24 @@ enum Tests {
         expect(f.replies.count == beforeForeground + 1, "Check once on return from background")
         expect(f.checker.updateAvailable, "Retain badge while rechecking")
         f.checker.setEnabled(false)
+        expect(AppUpdateChecker.lookupURL(appStoreID: "", country: "us") == nil,
+               "Empty App Store ID must not generate an upstream App Store lookup URL")
+        expect(AppUpdateChecker.parseRelease(Data("{}".utf8),
+                                             bundleIdentifier: "com.chunkdash.crossdesk",
+                                             appStoreID: "") == nil,
+               "Empty App Store ID must reject App Store release lookups")
     }
 }
 ''')
             binary = Path(directory) / "app-update-tests"
             subprocess.run(["xcrun", "swiftc", str(source), str(harness), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
+
+    def test_info_plist_clears_upstream_app_store_id(self):
+        info_plist = Path(__file__).resolve().parents[1] / "CrossDeskMobile/Info.plist"
+        with info_plist.open("rb") as handle:
+            plist = plistlib.load(handle)
+        self.assertEqual(plist.get("CrossDeskAppStoreID", ""), "")
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+#include <bounded_json.h>
 #include <remote_action.h>
 #include <display_resolution_preferences.h>
 
@@ -167,6 +168,7 @@ void CopyHostName(HostInfo& info, const std::string& host_name) {
 
 bool AllocateHostDisplays(HostInfo& info, std::size_t count) {
   if (count == 0) return true;
+  if (count > static_cast<std::size_t>(kMaxResolutionDisplays)) return false;
 
   info.display_list = static_cast<char**>(std::calloc(count, sizeof(char*)));
   info.left = static_cast<int*>(std::malloc(count * sizeof(int)));
@@ -189,7 +191,7 @@ char* DuplicateString(const std::string& value) {
 
 bool ParseDisplayResolutionPreferences(
     const std::string& text, std::vector<DisplayResolutionPreference>& result) {
-  return text.size() <= 65536 &&
+  return text.size() <= 65536 && WithinJsonDepth(text) &&
       ReadDisplayResolutionPreferences(json::parse(text, nullptr, false), result);
 }
 
@@ -524,6 +526,7 @@ bool RemoteAction::FromJson(const std::string& json_string,
                             RemoteAction& output) {
   bool owns_host_info = false;
   try {
+    if (!WithinJsonDepth(json_string)) return false;
     const json object = json::parse(json_string);
     output.display_resolutions.clear();
     output.preferred_display_resolutions.clear();
@@ -940,18 +943,41 @@ bool RemoteAction::FromJson(const std::string& json_string,
         CopyHostName(output.i, host_name);
 
         const auto& displays = host_info_object.at("displays");
-        if (!displays.is_array()) return false;
-        output.i.display_num =
-            host_info_object.at("display_num").get<std::size_t>();
-        if (output.i.display_num != displays.size()) return false;
+        if (!displays.is_array() ||
+            displays.size() > static_cast<std::size_t>(kMaxResolutionDisplays)) {
+          return false;
+        }
+        int64_t display_num = 0;
+        if (!ReadInteger(host_info_object, "display_num", 0,
+                         kMaxResolutionDisplays, display_num) ||
+            static_cast<std::size_t>(display_num) != displays.size()) {
+          return false;
+        }
+        output.i.display_num = static_cast<std::size_t>(display_num);
         if (!AllocateHostDisplays(output.i, output.i.display_num)) {
           FreeRemoteAction(output);
           return false;
         }
 
         for (std::size_t index = 0; index < output.i.display_num; ++index) {
+          if (!displays[index].is_object()) {
+            FreeRemoteAction(output);
+            return false;
+          }
+          if (const auto modes_it = displays[index].find("modes");
+              modes_it != displays[index].end() &&
+              (!modes_it->is_array() ||
+               modes_it->size() >
+                   static_cast<std::size_t>(kMaxDisplayResolutionModes))) {
+            FreeRemoteAction(output);
+            return false;
+          }
           const std::string name =
               displays[index].at("name").get<std::string>();
+          if (name.size() > 1024 || name.find('\0') != std::string::npos) {
+            FreeRemoteAction(output);
+            return false;
+          }
           output.i.display_list[index] =
               static_cast<char*>(std::malloc(name.size() + 1));
           if (!output.i.display_list[index]) {

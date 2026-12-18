@@ -6,6 +6,7 @@
 
 #include "version_checker.h"
 
+#include <bounded_json.h>
 #include <nlohmann/json.hpp>
 
 #include "linux_update_download.h"
@@ -30,12 +31,48 @@ namespace {
 
 using namespace std::chrono_literals;
 
+struct ManifestTransfer {
+  CURL* handle = nullptr;
+  std::string body;
+};
+
+bool AllowedEffectiveManifestUrl(CURL* handle) {
+  char* raw = nullptr;
+  if (!handle || curl_easy_getinfo(handle, CURLINFO_EFFECTIVE_URL, &raw) != CURLE_OK || !raw) {
+    return false;
+  }
+  return IsAllowedManifestUrl(raw);
+}
+
+size_t CheckManifestHeader(char* data, size_t size, size_t count, void* context) {
+  auto& transfer = *static_cast<ManifestTransfer*>(context);
+  const size_t length = size * count;
+  constexpr std::string_view location_name = "Location:";
+  if (length >= location_name.size() &&
+      curl_strnequal(data, location_name.data(), location_name.size())) {
+    long status = 0;
+    curl_easy_getinfo(transfer.handle, CURLINFO_RESPONSE_CODE, &status);
+    if (status >= 300 && status < 400) {
+      std::string_view value(data + location_name.size(), length - location_name.size());
+      const auto start = value.find_first_not_of(" \t");
+      const auto end = value.find_last_not_of(" \t\r\n");
+      if (start == value.npos || end == value.npos ||
+          !IsAllowedManifestRedirectLocation(value.substr(start, end - start + 1))) {
+        return 0;
+      }
+    }
+  }
+  return length;
+}
+
 size_t AppendManifest(char* data, size_t size, size_t count, void* context) {
-  auto& body = *static_cast<std::string*>(context);
+  auto& transfer = *static_cast<ManifestTransfer*>(context);
   constexpr size_t kMaxManifestBytes = 1024 * 1024;
-  if (size != 1 || count > kMaxManifestBytes - body.size()) return 0;
+  if (size != 1 || count > kMaxManifestBytes - transfer.body.size() ||
+      !AllowedEffectiveManifestUrl(transfer.handle))
+    return 0;
   try {
-    body.append(data, count);
+    transfer.body.append(data, count);
     return count;
   } catch (...) {
     return 0;
@@ -140,6 +177,10 @@ bool ConfigureLinuxCaCerts(CURL* request) {
 
 UpdateCheckResult ParseManifest(const std::string& body) {
   try {
+    if (!WithinJsonDepth(body)) {
+      LOG_WARN("version.json exceeds maximum JSON nesting depth");
+      return UpdateCheckError::Failed;
+    }
     const auto manifest = nlohmann::json::parse(body);
     auto info = ParseVersionInfo(manifest);
     if (info) {
@@ -190,6 +231,29 @@ UpdateCheckResult ParseManifest(const std::string& body) {
 
 }  // namespace
 
+bool IsAllowedManifestUrl(std::string_view url) {
+  constexpr std::string_view scheme = "https://";
+  if (url.size() <= scheme.size() || !curl_strnequal(url.data(), scheme.data(), scheme.size())) {
+    return false;
+  }
+  url.remove_prefix(scheme.size());
+  const auto authority_end = url.find_first_of("/?#");
+  const auto authority = url.substr(0, authority_end);
+  if (authority.empty() || authority.find('@') != authority.npos) return false;
+  const auto host_end = authority.find(':');
+  const auto host = authority.substr(0, host_end);
+  if (host_end != authority.npos && authority.substr(host_end) != ":443") return false;
+  constexpr std::string_view allowed = kUpdateServerHost;
+  return host.size() == allowed.size() &&
+         curl_strnequal(host.data(), allowed.data(), allowed.size());
+}
+
+bool IsAllowedManifestRedirectLocation(std::string_view location) {
+  if (location.empty()) return false;
+  if (location[0] == '/' && (location.size() == 1 || location[1] != '/')) return true;
+  return IsAllowedManifestUrl(location);
+}
+
 UpdateCheckResult CheckUpdateViaProxy(const HttpProxyRoute& proxy) {
   if (!proxy.valid || !InitializeCurl()) return UpdateCheckError::Failed;
   using Clock = std::chrono::steady_clock;
@@ -203,11 +267,13 @@ UpdateCheckResult CheckUpdateViaProxy(const HttpProxyRoute& proxy) {
     if (remaining < 1s) break;
     const auto timeout = attempt == 1 ? 8s : remaining;
     // Discard any incomplete body before retrying on a new connection.
-    std::string body;
     auto request = MakeHttpsRequest(proxy, url, true, static_cast<long>(timeout.count()));
     auto* c = request.get();
-    if (!c || curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, AppendManifest) != CURLE_OK ||
-        curl_easy_setopt(c, CURLOPT_WRITEDATA, &body) != CURLE_OK) {
+    ManifestTransfer transfer{c, {}};
+    if (!c || curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, CheckManifestHeader) != CURLE_OK ||
+        curl_easy_setopt(c, CURLOPT_HEADERDATA, &transfer) != CURLE_OK ||
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, AppendManifest) != CURLE_OK ||
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, &transfer) != CURLE_OK) {
       LOG_WARN("Cannot configure version.json request");
       return UpdateCheckError::Failed;
     }
@@ -218,9 +284,10 @@ UpdateCheckResult CheckUpdateViaProxy(const HttpProxyRoute& proxy) {
     const auto code = curl_easy_perform(c);
     long status = 0;
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
-    if (code == CURLE_OK && status == 200) return ParseManifest(body);
+    if (code == CURLE_OK && status == 200 && AllowedEffectiveManifestUrl(c))
+      return ParseManifest(transfer.body);
 
-    LogRequestFailure(c, attempt, code, status, body.size());
+    LogRequestFailure(c, attempt, code, status, transfer.body.size());
     if (code == CURLE_PEER_FAILED_VERIFICATION || code == CURLE_SSL_CACERT_BADFILE) {
       return UpdateCheckError::CertificateVerification;
     }

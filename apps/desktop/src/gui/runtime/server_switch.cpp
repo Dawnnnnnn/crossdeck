@@ -1,4 +1,5 @@
 #include "application/gui_application.h"
+#include <bounded_json.h>
 
 #include <algorithm>
 #include <cstring>
@@ -48,6 +49,7 @@ struct GuiApplication::ServerTrial {
       } else if (!trial.login.Pending())
         return 0;
       try {
+        if (!message || !WithinJsonDepth(std::string_view(message, size))) return -1;
         const auto data = nlohmann::json::parse(message, message + size, nullptr, false);
         if (data.is_object()) return trial.login.Exchange(stage, data, trial.trust, response, capacity);
       } catch (...) {

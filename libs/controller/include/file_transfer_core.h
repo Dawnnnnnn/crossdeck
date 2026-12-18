@@ -32,6 +32,8 @@ namespace crossdesk::file_transfer {
 inline constexpr int kRetryLater = 1;
 inline constexpr size_t kLegacyWindow = 1024 * 1024;
 inline constexpr size_t kLargeWindow = 6 * 1024 * 1024;
+inline constexpr uint64_t kMaxReceiveFileSize = 64ULL * 1024 * 1024 * 1024;
+inline constexpr uint64_t kMaxReceiveReorderAhead = 16ULL * 1024 * 1024;
 inline constexpr auto kDesktopTimeout = std::chrono::seconds(90);
 
 // UI, RTC peers and platform permissions stay in the adapters. Only mobile
@@ -433,8 +435,12 @@ class Session {
       return FileTransferAck{kFileAckMagic, h.file_id, h.offset, h.total_size, 2};
     };
     const bool first = h.flags & 1, last = h.flags & 2;
-    if ((h.flags & ~3u) || h.total_size > INT64_MAX || (first && h.offset != 0) ||
+    const uint64_t frontier = it != incoming_.end() ? it->second.received : 0;
+    if ((h.flags & ~3u) || h.total_size > kMaxReceiveFileSize || (first && h.offset != 0) ||
         chunk.payload_size > kFileChunkSize || size != sizeof(FileChunkHeader) + h.name_len + chunk.payload_size ||
+        h.offset > h.total_size || chunk.payload_size > h.total_size - h.offset ||
+        h.offset > frontier + kMaxReceiveReorderAhead ||
+        h.offset + chunk.payload_size > frontier + kMaxReceiveReorderAhead ||
         (!first && h.name_len) || (!chunk.payload_size && !last) ||
         last != (h.offset + chunk.payload_size == h.total_size) ||
         (it == incoming_.end() && options_.max_incoming && incoming_.size() >= options_.max_incoming))

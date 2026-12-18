@@ -61,23 +61,13 @@ struct Part {
 bool AllowedEffectiveUrl(CURL* handle) {
   char* raw = nullptr;
   if (curl_easy_getinfo(handle, CURLINFO_EFFECTIVE_URL, &raw) != CURLE_OK || !raw) return false;
-  std::string_view url(raw);
-  constexpr std::string_view scheme = "https://";
-  if (url.size() <= scheme.size() || !curl_strnequal(url.data(), scheme.data(), scheme.size()))
-    return false;
-  url.remove_prefix(scheme.size());
-  const auto authority_end = url.find_first_of("/?#");
-  const auto authority = url.substr(0, authority_end);
-  if (authority.empty() || authority.find('@') != authority.npos) return false;
-  const auto host_end = authority.find(':');
-  const auto host = authority.substr(0, host_end);
-  if (host.empty()) return false;
-  if (host.size() == 10 && curl_strnequal(host.data(), "github.com", 10)) return true;
-  constexpr std::string_view suffix = ".githubusercontent.com";
-  if (host.size() > suffix.size() &&
-      curl_strnequal(host.data() + host.size() - suffix.size(), suffix.data(), suffix.size()))
-    return true;
-  return false;
+  return IsAllowedDownloadUrl(raw);
+}
+
+bool AllowedRedirectTarget(std::string_view target) {
+  if (target.empty()) return false;
+  if (target[0] == '/' && (target.size() == 1 || target[1] != '/')) return true;
+  return IsAllowedDownloadUrl(target);
 }
 
 struct Transfer {
@@ -94,6 +84,21 @@ struct Transfer {
     const size_t length = size * count;
     std::string_view line(data, length);
     if (line.substr(0, 5) == "HTTP/") t.range_verified = false;
+    constexpr std::string_view location_name = "Location:";
+    if (length >= location_name.size() &&
+        curl_strnequal(data, location_name.data(), location_name.size())) {
+      long status = 0;
+      curl_easy_getinfo(t.request.get(), CURLINFO_RESPONSE_CODE, &status);
+      if (status >= 300 && status < 400) {
+        auto value = line.substr(location_name.size());
+        const auto start = value.find_first_not_of(" \t");
+        const auto end = value.find_last_not_of(" \t\r\n");
+        if (start == value.npos || end == value.npos ||
+            !AllowedRedirectTarget(value.substr(start, end - start + 1))) {
+          return 0;
+        }
+      }
+    }
     constexpr std::string_view name = "Content-Range:";
     if (length >= name.size() && curl_strnequal(data, name.data(), name.size())) {
       line.remove_prefix(name.size());
@@ -318,6 +323,28 @@ class Download {
   std::uint64_t completed_ = 0;
 };
 }  // namespace
+
+bool IsAllowedDownloadUrl(std::string_view url) {
+  constexpr std::string_view scheme = "https://";
+  if (url.size() <= scheme.size() || !curl_strnequal(url.data(), scheme.data(), scheme.size()))
+    return false;
+  url.remove_prefix(scheme.size());
+  const auto authority_end = url.find_first_of("/?#");
+  const auto authority = url.substr(0, authority_end);
+  if (authority.empty() || authority.find('@') != authority.npos) return false;
+  const auto host_end = authority.find(':');
+  const auto host = authority.substr(0, host_end);
+  if (host.empty()) return false;
+  if (host_end != authority.npos && authority.substr(host_end) != ":443") return false;
+  for (const std::string_view allowed : {"github.com", "objects.githubusercontent.com",
+                                         "release-assets.githubusercontent.com",
+                                         "raw.githubusercontent.com"}) {
+    if (host.size() == allowed.size() &&
+        curl_strnequal(host.data(), allowed.data(), allowed.size()))
+      return true;
+  }
+  return false;
+}
 
 void DownloadPackage(const Artifact& artifact, const fs::path& destination,
                      std::atomic<int>& progress, const std::atomic<bool>& cancel,

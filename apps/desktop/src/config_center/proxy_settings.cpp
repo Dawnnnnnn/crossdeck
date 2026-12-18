@@ -81,7 +81,7 @@ bool SaveProxyPassword(ProxySettings& p, const std::filesystem::path& directory,
 #ifdef _WIN32
   DATA_BLOB input{static_cast<DWORD>(entry.text.size()), reinterpret_cast<BYTE*>(entry.text.data())}, output{};
   if (!CryptProtectData(&input, L"CrossDeck proxy", nullptr, nullptr, nullptr,
-        CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE, &output)) return false;
+        CRYPTPROTECT_UI_FORBIDDEN, &output)) return false;
   const auto hex = Hex(output.pbData, output.cbData);
   LocalFree(output.pbData);
   try { private_file::Write(SecretFile(directory, p), hex); return true; }

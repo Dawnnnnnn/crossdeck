@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
@@ -12,6 +13,12 @@
 #include <set>
 #include <string_view>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "SimpleIni.h"
 #include "autostart.h"
@@ -454,6 +461,43 @@ int CommitIniFile(const CSimpleIniA& ini, const std::filesystem::path& path, boo
       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
       "-" + std::to_string(sequence++);
   std::error_code error;
+#if !defined(_WIN32)
+  const int fd = open(temporary.c_str(),
+                      O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (fd < 0) {
+    log_failure("Failed to create temporary configuration: " + PathToUtf8(path));
+    return -1;
+  }
+  if (fchmod(fd, 0600) != 0) {
+    close(fd);
+    log_failure("Failed to restrict configuration permissions: " + PathToUtf8(path));
+    std::filesystem::remove(temporary, error);
+    return -1;
+  }
+  FILE* file = fdopen(fd, "wb");
+  if (!file) {
+    close(fd);
+    log_failure("Failed to open temporary configuration: " + PathToUtf8(path));
+    std::filesystem::remove(temporary, error);
+    return -1;
+  }
+  const SI_Error save_result = ini.SaveFile(file);
+  const bool closed = std::fclose(file) == 0;
+  if (save_result < 0 || !closed) {
+    log_failure("Failed to write configuration: " + PathToUtf8(path));
+    std::filesystem::remove(temporary, error);
+    return -1;
+  }
+  std::filesystem::permissions(
+      temporary,
+      std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+      std::filesystem::perm_options::replace, error);
+  if (error) {
+    log_failure("Failed to enforce configuration permissions: " + error.message());
+    std::filesystem::remove(temporary, error);
+    return -1;
+  }
+#else
   if (ini.SaveFile(temporary.c_str()) < 0) {
     log_failure("Failed to write configuration: " + PathToUtf8(path));
     std::filesystem::remove(temporary, error);
@@ -468,6 +512,7 @@ int CommitIniFile(const CSimpleIniA& ini, const std::filesystem::path& path, boo
       return -1;
     }
   }
+#endif
   std::filesystem::rename(temporary, path, error);
   if (!error) return 0;
   log_failure("Failed to replace configuration " + PathToUtf8(path) + ": " + error.message());

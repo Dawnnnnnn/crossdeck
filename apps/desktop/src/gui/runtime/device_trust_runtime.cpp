@@ -1,5 +1,6 @@
 #include "runtime/gui_runtime.h"
 
+#include <bounded_json.h>
 #include <string_view>
 
 #ifdef _WIN32
@@ -94,7 +95,7 @@ nlohmann::json GuiRuntime::ParseLargeHostInfo(const char* data, size_t size) {
   if (!data || size > kMaxHostInfoBytes ||
       std::string_view(data, size).find("\"host_info\"") == std::string_view::npos)
     return {};
-  auto message = nlohmann::json::parse(data, data + size, nullptr, false);
+  auto message = ParseBoundedJson(data, size, kMaxHostInfoBytes);
   if (!message.is_object() ||
       message.value("type", nlohmann::json{}) != static_cast<int>(ControlType::host_infomation) ||
       !message.contains("host_info") || !message["host_info"].is_object())
@@ -108,7 +109,7 @@ bool GuiRuntime::HandleDeviceTrustMessage(const std::string& id, PeerEventHandle
   constexpr size_t kMaxTrustMessageBytes = 4096;
   const auto message = size > kMaxTrustMessageBytes
       ? ParseLargeHostInfo(data, size)
-      : nlohmann::json::parse(data, data + size, nullptr, false);
+      : ParseBoundedJson(data, size, kMaxTrustMessageBytes);
   if (!message.is_object()) return false;
   const auto type_it = message.find("type");
   if (type_it == message.end()) return false;

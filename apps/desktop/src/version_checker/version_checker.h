@@ -9,6 +9,7 @@
 
 #include <nlohmann/json_fwd.hpp>
 #include <app_version.h>
+#include <string_view>
 #include <variant>
 #include "network/https_proxy.h"
 
@@ -25,6 +26,8 @@ enum class UpdateCheckError { Failed, CertificateVerification };
 using UpdateCheckResult = std::variant<UpdateCheckError, VersionInfo>;
 
 std::optional<VersionInfo> ParseVersionInfo(const nlohmann::json& json);
+bool IsAllowedManifestUrl(std::string_view url);
+bool IsAllowedManifestRedirectLocation(std::string_view location);
 UpdateCheckResult CheckUpdate();
 UpdateCheckResult CheckUpdateViaProxy(const HttpProxyRoute& proxy);
 

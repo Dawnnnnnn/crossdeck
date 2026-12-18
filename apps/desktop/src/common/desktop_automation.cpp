@@ -1,9 +1,27 @@
 #include "desktop_automation.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
+#include <string_view>
 
 namespace crossdesk {
+namespace {
+bool AllowRemoteLaunch() {
+#if defined(_WIN32)
+  char* value = nullptr;
+  if (_dupenv_s(&value, nullptr, "CROSSDECK_ALLOW_REMOTE_LAUNCH") != 0 || !value) {
+    return false;
+  }
+  const bool enabled = std::string_view(value) == "1";
+  std::free(value);
+  return enabled;
+#else
+  const char* value = std::getenv("CROSSDECK_ALLOW_REMOTE_LAUNCH");
+  return value != nullptr && std::string_view(value) == "1";
+#endif
+}
+}  // namespace
 using nlohmann::json;
 std::string DesktopText(std::string text, size_t limit) {
   if (text.size() > limit) {
@@ -19,6 +37,9 @@ json DesktopAutomation::Execute(const std::string& owner, const json& request) {
   const auto operation = request.at("operation").get<std::string>();
   if (operation == "capabilities") return DesktopCapabilities();
   if (operation == "launch" || operation == "open_url") {
+    if (operation == "launch" && !AllowRemoteLaunch()) {
+      throw std::runtime_error("LAUNCH_DISABLED");
+    }
     const auto value = request.at(operation == "launch" ? "application" : "url").get<std::string>();
     if (value.empty() || value.size() > 4096 || value.find_first_of("\r\n") != std::string::npos ||
         value.find('\0') != std::string::npos) throw std::invalid_argument("INVALID_ARGUMENT");

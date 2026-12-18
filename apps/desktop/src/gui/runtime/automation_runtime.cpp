@@ -1,8 +1,28 @@
 #include "runtime/gui_runtime.h"
+#include <cstdlib>
+#include <string_view>
 #include <stream_names.h>
 #include "screen_lock.h"
 
 namespace crossdesk {
+namespace {
+#if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
+bool AllowRemoteLaunch() {
+#if defined(_WIN32)
+  char* value = nullptr;
+  if (_dupenv_s(&value, nullptr, "CROSSDECK_ALLOW_REMOTE_LAUNCH") != 0 || !value) {
+    return false;
+  }
+  const bool enabled = std::string_view(value) == "1";
+  std::free(value);
+  return enabled;
+#else
+  const char* value = std::getenv("CROSSDECK_ALLOW_REMOTE_LAUNCH");
+  return value != nullptr && std::string_view(value) == "1";
+#endif
+}
+#endif
+}  // namespace
 void GuiRuntime::HandleAutomation(const std::string& remote_id,
                                   const nlohmann::json& request) {
   using nlohmann::json;
@@ -47,6 +67,12 @@ void GuiRuntime::HandleAutomation(const std::string& remote_id,
     } else if (method == "desktop") {
       const auto arguments = request.at("arguments");
       if (!arguments.is_object()) { reply(false, "INVALID_ARGUMENT"); return; }
+      if (arguments.contains("operation") && arguments["operation"].is_string() &&
+          arguments["operation"].get_ref<const std::string&>() == "launch" &&
+          !AllowRemoteLaunch()) {
+        reply(false, "LAUNCH_DISABLED");
+        return;
+      }
       std::lock_guard lock(automation_mutex_);
       if (automation_closing_ || automation_tasks_.size() >= 32) { reply(false, "BUSY"); return; }
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);

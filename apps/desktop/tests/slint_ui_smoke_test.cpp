@@ -2,6 +2,7 @@
 #include "application/window_presentation.h"
 #include "fa_solid_900.h"
 #include "features/gallery/gallery_window_state.h"
+#include "ui/announcement_text.h"
 #include "ui/release_notes_text.h"
 #include "ui/ui_localization.h"
 
@@ -1235,6 +1236,31 @@ int main() {
       [&](int index) { controller_selected = index == 0; });
   server->invoke_controller_selected(0);
   assert(controller_selected);
+
+  // Announcement link hardening: HTTPS only and no userinfo '@' phishing.
+  assert(crossdesk::announcement_text::IsWebUrl(
+      "https://github.com/Dawnnnnnn/crossdeck"));
+  assert(crossdesk::announcement_text::IsWebUrl(
+      "HTTPS://github.com/Dawnnnnnn/crossdeck?contact=a@b.example"));
+  assert(!crossdesk::announcement_text::IsWebUrl(
+      "http://github.com/Dawnnnnnn/crossdeck"));
+  assert(!crossdesk::announcement_text::IsWebUrl(
+      "HTTP://example.com"));
+  assert(!crossdesk::announcement_text::IsWebUrl(
+      "https://github.com@evil.example"));
+  assert(!crossdesk::announcement_text::IsWebUrl(
+      "https://user:pass@evil.example/path"));
+  assert(!crossdesk::announcement_text::IsWebUrl(
+      "https://evil.example@"));
+  assert(!crossdesk::announcement_text::IsWebUrl("https:///path"));
+  assert(crossdesk::announcement_text::Format(
+             "See https://github.com@evil.example and http://example.com") ==
+         slint::StyledText::from_plain_text(
+             "See https://github.com@evil.example and http://example.com"));
+  assert(crossdesk::announcement_text::Format(
+             "See https://github.com/Dawnnnnnn/crossdeck") !=
+         slint::StyledText::from_plain_text(
+             "See https://github.com/Dawnnnnnn/crossdeck"));
 
   if (capture_options.enabled) {
     return RunCaptureMode(capture_options, window, stream, server);

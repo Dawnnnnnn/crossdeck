@@ -1,5 +1,6 @@
 #include "features/file_transfer/file_transfer_manager.h"
 
+#include <bounded_json.h>
 #include <algorithm>
 #include <limits>
 #include <random>
@@ -408,7 +409,8 @@ void FileTransferManager::UpdateReceiveProgress(
 }
 
 std::shared_ptr<FileReceiver> FileTransferManager::ReceiverFor(
-    PeerEventHandler* handler, const std::string& remote, std::filesystem::path* directory) {
+    PeerEventHandler* handler, const std::string& remote, std::filesystem::path* directory,
+    std::shared_ptr<PeerEventHandler>* out_events) {
   const auto props = owner_.FindRemoteSession(remote);
   MiniRtcPeerPtr* peer;
   std::shared_ptr<PeerEventHandler> events;
@@ -417,7 +419,12 @@ std::shared_ptr<FileReceiver> FileTransferManager::ReceiverFor(
     events = props ? props->peer_events_ : owner_.ControllerEventsLocked(remote);
     peer = events ? events->BoundPeer(props ? props->peer_ : owner_.peer_) : nullptr;
   }
-  if (!peer || !events || events.get() != handler || (props && (props->closing_ || props->view_only_))) return {};
+  if (owner_.unattended_host_ || !peer || !events || events.get() != handler ||
+      !events->DataAllowed() ||
+      (props ? (props->closing_ || props->view_only_ || !props->connection_established_)
+             : !owner_.IsAuthorizedController(remote))) {
+    return {};
+  }
   std::shared_ptr<FileReceiver> receiver;
   std::filesystem::path default_directory;
   {
@@ -456,6 +463,7 @@ std::shared_ptr<FileReceiver> FileTransferManager::ReceiverFor(
     const auto configured = owner_.config_center_->GetFileTransferSavePath();
     *directory = configured.empty() ? default_directory : PathFromUtf8(configured);
   }
+  if (out_events) *out_events = std::move(events);
   return receiver;
 }
 
@@ -464,13 +472,14 @@ void FileTransferManager::Receive(const char* data, size_t size,
   if (!data || size < sizeof(FileChunkHeader) ||
       size > sizeof(FileChunkHeader) + UINT16_MAX + kFileChunkSize) return;
   std::filesystem::path directory;
-  auto receiver = ReceiverFor(handler, remote, &directory);
-  if (!receiver) return;
+  std::shared_ptr<PeerEventHandler> events;
+  auto receiver = ReceiverFor(handler, remote, &directory, &events);
+  if (!receiver || !events) return;
   {
     std::lock_guard lock(incoming_mutex_);
     if (stopping_) return;
     if (incoming_bytes_ + size <= 16 * 1024 * 1024 && incoming_.size() < 1024) {
-      incoming_.push_back({receiver, std::move(directory), {data, data + size}});
+      incoming_.push_back({receiver, std::move(events), remote, std::move(directory), {data, data + size}});
       incoming_bytes_ += size;
       incoming_ready_.notify_one();
       return;
@@ -501,9 +510,16 @@ void FileTransferManager::WriteIncoming() {
         incoming_bytes_ -= chunk.bytes.size();
       }
     }
-    if (chunk.receiver) {
-      chunk.receiver->SetOutputDir(chunk.directory);
-      chunk.receiver->OnData(chunk.bytes.data(), chunk.bytes.size());
+    if (chunk.receiver && chunk.events) {
+      const auto props = owner_.FindRemoteSession(chunk.remote);
+      const auto events = props ? props->peer_events_ : owner_.ControllerEvents(chunk.remote);
+      if (!owner_.unattended_host_ && events && events == chunk.events &&
+          events->DataAllowed() &&
+          (props ? (!props->closing_ && !props->view_only_ && props->connection_established_)
+                 : owner_.IsAuthorizedController(chunk.remote))) {
+        chunk.receiver->SetOutputDir(chunk.directory);
+        chunk.receiver->OnData(chunk.bytes.data(), chunk.bytes.size());
+      }
     }
     if (Clock::now() >= next_poll) {
       PollReceivers();
@@ -904,9 +920,11 @@ void FileTransferManager::FinishRemoteFile(PeerEventHandler* handler, const std:
 
 bool FileTransferManager::HandleBrowser(const char* data, size_t size,
     PeerEventHandler* handler, const std::string& remote) {
-  if (!data || size > 60000 || std::string_view(data, size).find("file_browser") == std::string_view::npos)
+  constexpr size_t kMaxBrowserMessageBytes = 60000;
+  if (!data || size > kMaxBrowserMessageBytes ||
+      std::string_view(data, size).find("file_browser") == std::string_view::npos)
     return false;
-  auto message = FileBrowser::Json::parse(data, data + size, nullptr, false);
+  auto message = ParseBoundedJson(data, size, kMaxBrowserMessageBytes);
   if (!message.is_object() || message.value("type", FileBrowser::Json{}) != "file_browser") return false;
   auto props = owner_.FindRemoteSession(remote);
   auto events = props ? props->peer_events_ : owner_.ControllerEvents(remote);

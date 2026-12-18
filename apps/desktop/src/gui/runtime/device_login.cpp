@@ -1,11 +1,30 @@
 #include "runtime/device_login.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 #include "runtime/trusted_devices.h"
 
 namespace crossdesk {
+namespace {
+bool AllowLegacyPasswordLogin() {
+#if defined(_WIN32)
+  char* value = nullptr;
+  if (_dupenv_s(&value, nullptr, "CROSSDECK_ALLOW_LEGACY_PASSWORD_LOGIN") != 0 ||
+      !value) {
+    return false;
+  }
+  const bool enabled = std::string_view(value) == "1";
+  std::free(value);
+  return enabled;
+#else
+  const char* value = std::getenv("CROSSDECK_ALLOW_LEGACY_PASSWORD_LOGIN");
+  return value != nullptr && std::string_view(value) == "1";
+#endif
+}
+}  // namespace
 int DeviceLogin::Exchange(MiniRtcSignalExchangeStage stage, const nlohmann::json& message,
     const TrustedDevices* identity, char* response, size_t capacity) {
   auto output = [&](const nlohmann::json& reply) {
@@ -45,7 +64,14 @@ int DeviceLogin::Exchange(MiniRtcSignalExchangeStage stage, const nlohmann::json
     auto reply = request_;
     used_password_ = message.at("password_required").get<bool>();
     if (used_password_) {
-      if (id.empty() || id.rfind("C-", 0) == 0 || password_.empty()) return -1;
+      if (!AllowLegacyPasswordLogin() || id.empty() || id.rfind("C-", 0) == 0 ||
+          password_.empty()) {
+        used_password_ = false;
+        password_.clear();
+        request_.clear();
+        phase_ = Phase::Idle;
+        return -1;
+      }
       reply["user_id"] = id + "@" + password_;
     }
     const auto transcript = nlohmann::json::array(
