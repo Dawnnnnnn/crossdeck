@@ -3868,7 +3868,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     SetSessionViewOnly(props, props->control_mouse_);
     SetStreamKeyboardFocus(view, true);
   });
-  stream->on_change_video_settings([&view](int quality, int frame_rate_index) {
+  stream->on_change_video_settings([&view](int quality, int frame_rate_index, int preference) {
     const auto& props = view.session;
     if (!props->peer_ ||
         props->connection_status_.load() != MiniRtcConnectionConnected)
@@ -3876,7 +3876,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     RemoteAction action{};
     action.type = ControlType::video_settings;
     if (frame_rate_index < 0 || frame_rate_index >= int(kVideoFrameRates.size())) return;
-    action.vs = {quality, kVideoFrameRates[frame_rate_index], kAutomaticVideoPreference};
+    action.vs = {quality, kVideoFrameRates[frame_rate_index], preference};
     if (!ValidVideoSettings(action.vs) ||
         (action.vs.frame_rate > 60 && !props->high_frame_rate_supported_))
       return;
@@ -7200,6 +7200,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     stream->set_high_frame_rate_supported(props->high_frame_rate_supported_);
     stream->set_frame_rate_index(int(std::find(kVideoFrameRates.begin(), kVideoFrameRates.end(),
         props->video_settings_.frame_rate) - kVideoFrameRates.begin()));
+    stream->set_adaptation_policy_index(props->video_settings_.preference);
   }
   view.ObserveWindowState();
   stream->set_stats_visible(props->net_traffic_stats_button_pressed_);
@@ -11549,7 +11550,7 @@ void GuiApplication::SyncGallery() {
           std::lock_guard settings_lock(props->video_settings_mutex_);
           demand = PreviewSubscription::Interactive(
               props->video_settings_.quality, props->video_settings_.frame_rate,
-              props->audio_allowed_.load());
+              props->video_settings_.preference, props->audio_allowed_.load());
         }
         if (props->wall_managed_)
           wall.stream_settings.ApplyFrameRate(demand, props->preview_fps15_supported_);

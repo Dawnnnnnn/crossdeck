@@ -1,6 +1,10 @@
 {
   "zh-CN": [
-    "1.7.13-7 更新内容",
+    "1.7.13-8 更新内容",
+    "修复画面模糊问题，默认策略恢复为「画质优先（锁定原生分辨率）」：撤回强制使用「平衡」自动降分辨率的变更，并在桌面端、Android、iOS、鸿蒙及 CLI 重新恢复画质优先 / 平衡 / 帧率优先三种画面偏好选项与按设备持久化记忆。",
+    "恢复默认起步码率并收紧软件编码画质下限：将 P2P 直连默认起步码率由 300 kbps 恢复至 2.5 Mbps、中继默认起步码率恢复至 1.5 Mbps，同时将 OpenH264 最大量化值从 44 收紧回 34，显著消除刚连接、切换显示器或轻微网络波动时的文字发糊现象。",
+    "完整保留 1.7.13-7 全部 P2P 低延迟、Windows WGC GPU 零拷贝、最新帧优先渲染与 250Hz 相对鼠标优化，以及 Windows 锁键同步、多屏/DPI 指针偏移修复、NVENC 锐化恢复与 Intel QSV H.265 稳定性改进。",
+    "1.7.13-7 历史更新",
     "大幅降低 P2P 直连操作延迟：修复画面静止 1.5 秒后恢复交互时 Pacer 与编码器码率不同步导致的起手冻帧；低延迟 P2P 链路启用小帧直发、尾包丢失快速恢复与 Wi-Fi 短时毛刺抗误降速。",
     "Windows WGC 捕获全链路升级为 D3D11 NV12 GPU 零拷贝，彻底解决 DXGI 检测到软件光标回退 WGC 后被迫 CPU 回读并丢失 AMD AMF / NVENC / QSV 零拷贝硬编的问题；消除 DXGI 回读路径 1 帧滞留并加入会话期高精度定时器与采集线程提权。",
     "大幅优化接收端跟手度：Windows 与 macOS 渲染器改为“最新帧优先”，不再顺序回放积压旧帧；为 OpenGL 视频着色器补齐 BT.709 与 FullRange 色彩矩阵，彻底消除 NVIDIA NVDEC 遇 BT.709 码流时的 CPU 回读转换。",
@@ -27,7 +31,11 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-7",
+    "What’s New in 1.7.13-8",
+    "Fixed blurry video by restoring Quality Priority (native resolution) as the default policy: reverted the forced Balanced auto-downscaling change and restored the three video preference modes (Quality Priority / Balanced / Frame Rate Priority) with per-device persistence across Desktop, Android, iOS, HarmonyOS, and CLI.",
+    "Restored default starting bitrates and sharper software H.264 quantization: raised default starting estimates from 300 kbps back to 2.5 Mbps (direct P2P) and 1.5 Mbps (relay), and tightened OpenH264 max QP from 44 back to 34 to prevent blurry text on connect, monitor switches, or brief jitter.",
+    "Retained all 1.7.13-7 P2P low-latency, Windows WGC D3D11 NV12 GPU zero-copy, newest-frame-first rendering, and 250Hz game-mode mouse optimizations alongside Windows lock-key sync, multi-monitor/DPI cursor fixes, NVENC crisp text recovery, and Intel QSV H.265 stability fixes.",
+    "Earlier in 1.7.13-7",
     "Significantly reduced P2P interactive latency: fixed the 1.5s idle-resume stall caused by pacer/encoder bitrate mismatch, enabled fast small-frame dispatch and faster tail-packet recovery on low-RTT P2P links, and guarded against brief Wi-Fi RTT spikes.",
     "Upgraded Windows WGC capture to a D3D11 NV12 GPU zero-copy pipeline so falling back from DXGI preserves zero-copy AMD AMF, NVENC, and Intel QSV encoding without CPU readback; eliminated the 1-frame DXGI staging stall and added active-session high-resolution timers with elevated capture thread priority.",
     "Improved display responsiveness: switched Windows OpenGL and macOS Metal renderers to newest-frame-first presentation without replaying stale queued frames, and added native BT.709/FullRange color matrices to the OpenGL shader to eliminate NVIDIA NVDEC CPU readback fallback.",
@@ -54,7 +62,11 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-7 更新內容",
+    "1.7.13-8 更新內容",
+    "修正畫面模糊問題，預設策略恢復為「畫質優先（保持原生解析度）」：撤回強制使用「平衡」自動降解析度的變更，並在桌面端、Android、iOS、鴻蒙與 CLI 恢復畫質優先／平衡／幀率優先三種畫面偏好選項與裝置記憶。",
+    "恢復預設起步位元率並收緊軟體編碼畫質下限：將 P2P 直連起步位元率從 300 kbps 恢復為 2.5 Mbps、中繼恢復為 1.5 Mbps，並將 OpenH264 最大量化值從 44 調回 34，避免剛連線、切換螢幕或輕微網路波動時文字變糊。",
+    "完整保留 1.7.13-7 全部 P2P 低延遲、Windows WGC GPU 零拷貝、最新影格優先渲染與 250Hz 遊戲滑鼠最佳化，以及 Windows 鎖定鍵同步、多螢幕游標修正與 Intel QSV H.265 穩定性改進。",
+    "1.7.13-7 歷史更新",
     "大幅降低 P2P 直連操作延遲：修正畫面靜止 1.5 秒後恢復操作時的起手卡頓；低延遲 P2P 連線啟用小影格直發、尾封包遺失快速恢復與 Wi-Fi 短暫抖動防護。",
     "Windows WGC 擷取升級為 D3D11 NV12 GPU 零拷貝管線，從 DXGI 退回 WGC 時仍可保持 AMD AMF / NVENC / QSV 零拷貝硬體編碼；消除 DXGI 回讀路徑的單影格滯留並提升擷取執行緒排程精度。",
     "提升接收端跟手度：Windows 與 macOS 渲染器改為最新影格優先，不再重播積壓舊影格；OpenGL 視訊著色器補齊 BT.709 與 FullRange 色彩矩陣，消除 NVIDIA NVDEC 靜默退回 CPU 轉換的問題。",
@@ -81,7 +93,11 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-7",
+    "Что нового в версии 1.7.13-8",
+    "Исправлено размытие изображения: возвращён режим «Приоритет качества» (исходное разрешение) по умолчанию вместо принудительного автоматического понижения разрешения, а выбор из трёх режимов приоритета снова доступен и сохраняется по устройствам на всех платформах.",
+    "Восстановлены стартовые битрейты 2,5 Мбит/с для прямого P2P и 1,5 Мбит/с для ретрансляции (вместо 300 Кбит/с), а максимальный QP программного кодировщика OpenH264 снижен с 44 до 34 для чёткого текста при подключении и переключении мониторов.",
+    "Сохранены все улучшения низкой задержки и GPU-конвейера без копирования из версии 1.7.13-7, а также исправления синхронизации клавиш, координат курсора в Windows, NVENC и Intel QSV H.265.",
+    "Ранее в 1.7.13-7",
     "Снижена задержка при P2P-подключении: исправлено подвисание при возобновлении работы после паузы 1,5 с, добавлена быстрая отправка небольших кадров, ускоренное восстановление хвостовых пакетов и защита от кратковременных скачков Wi-Fi.",
     "Захват Windows WGC переведён на GPU-конвейер D3D11 NV12 без копирования через CPU, сохраняя аппаратное кодирование AMD AMF, NVENC и Intel QSV при переключении с DXGI; устранена задержка в 1 кадр при чтении DXGI и повышен приоритет потоков захвата.",
     "Рендереры Windows OpenGL и macOS Metal переведены в режим показа самого свежего кадра без проигрывания устаревшей очереди; в шейдер OpenGL добавлена поддержка BT.709 и FullRange, устраняющая откат NVIDIA NVDEC на CPU.",
@@ -108,6 +124,10 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-8 の更新内容",
+    "映像がぼやける問題を修正し、既定の制御を「画質優先（ネイティブ解像度維持）」に戻しました。強制的な自動解像度低下を撤回し、デスクトップ・Android・iOS・HarmonyOS・CLI で 3 つの優先モード選択とデバイス別保存を復元しています。",
+    "初期ビットレートを 300 kbps から P2P 直結 2.5 Mbps・リレー 1.5 Mbps に戻し、OpenH264 ソフトウェアエンコードの最大 QP を 44 から 34 に引き締めることで、接続直後や画面切替時の文字のにじみを解消しました。",
+    "1.7.13-7 の P2P 低遅延・Windows WGC GPU ゼロコピー・最新フレーム優先描画・250Hz 相対マウス最適化、および Windows ロックキー同期・カーソル位置修正・Intel QSV H.265 安定化はすべて維持されています。",
     "1.7.13-7 の更新内容",
     "P2P 直結時の操作遅延を大幅に削減しました。1.5 秒静止後の操作再開時に起きる一時停止を修正し、低 RTT の P2P 経路で小フレーム即時送信・末尾パケット高速復旧・Wi-Fi 一時的スパイク耐性を強化しました。",
     "Windows の WGC キャプチャを D3D11 NV12 GPU ゼロコピー化し、DXGI からのフォールバック時も AMD AMF / NVENC / Intel QSV のゼロコピーエンコードを維持します。DXGI リードバックの 1 フレーム滞留も解消しました。",
@@ -135,7 +155,11 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-7 업데이트 내용",
+    "1.7.13-8 업데이트 내용",
+    "화면이 흐려지는 문제를 해결하고 기본 정책을 ‘화질 우선(원본 해상도 유지)’으로 복원했습니다. 강제 자동 해상도 축소를 되돌리고 데스크톱·Android·iOS·HarmonyOS·CLI 전반에 세 가지 우선 모드 선택과 기기별 저장을 복구했습니다.",
+    "초기 비트레이트를 300 kbps에서 P2P 직결 2.5 Mbps / 중계 1.5 Mbps로 복원하고 OpenH264 최대 QP를 44에서 34로 조여 연결 직후나 모니터 전환 시 글자가 번지는 현상을 방지했습니다.",
+    "1.7.13-7의 모든 P2P 저지연·Windows WGC GPU 제로카피·최신 프레임 우선 렌더링·250Hz 상대 마우스 최적화와 Windows 잠금 키 동기화·커서 좌표 수정·Intel QSV H.265 안정화 개선은 그대로 유지됩니다.",
+    "1.7.13-7 이전 업데이트",
     "P2P 직결 지연 시간을 크게 줄였습니다. 1.5초 정지 후 입력 재개 시 발생하던 멈춤을 수정하고, 저지연 P2P 경로에서 소형 프레임 즉시 전송·말단 패킷 빠른 복구·Wi-Fi 일시적 지터 보호를 적용했습니다.",
     "Windows WGC 캡처를 D3D11 NV12 GPU 제로카피 파이프라인으로 전환하여 DXGI 폴백 시에도 AMD AMF / NVENC / Intel QSV 하드웨어 인코딩을 CPU 복사 없이 유지하며, DXGI 1프레임 대기를 제거했습니다.",
     "Windows OpenGL 및 macOS Metal 렌더러를 최신 프레임 우선 표시로 변경해 오래된 큐 재생을 없애고, OpenGL 셰이더에 BT.709/FullRange 변환을 추가해 NVIDIA NVDEC의 CPU 폴백을 제거했습니다.",
@@ -162,7 +186,11 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-7",
+    "Neuerungen in 1.7.13-8",
+    "Unscharfe Bilddarstellung behoben und „Qualitätspriorität“ (native Auflösung) wieder als Standard aktiviert: Die erzwungene automatische Auflösungsskalierung wurde zurückgenommen und die drei Prioritätsmodi samt gerätebezogener Speicherung auf allen Plattformen wiederhergestellt.",
+    "Startbitraten von 300 kbit/s wieder auf 2,5 Mbit/s (P2P direkt) und 1,5 Mbit/s (Relay) angehoben sowie OpenH264 Max-QP von 44 auf 34 gestrafft, damit Text beim Verbinden und Monitorwechsel scharf bleibt.",
+    "Alle P2P-Niedriglatenz-, Windows-WGC-GPU-Zero-Copy-, Neuestes-Bild-Rendering- und 250-Hz-Mausoptimierungen aus 1.7.13-7 sowie Windows-Eingabe- und Encoder-Korrekturen bleiben vollständig erhalten.",
+    "Früher in 1.7.13-7",
     "P2P-Latenz deutlich gesenkt: Verzögerungen nach 1,5 s Inaktivität behoben, Direktversand kleiner Frames, schnellere Paketwiederherstellung und Schutz vor kurzen WLAN-Spitzen ergänzt.",
     "Windows WGC nutzt nun eine D3D11-NV12-GPU-Zero-Copy-Pipeline ohne CPU-Rücklesevorgang für AMD AMF, NVENC und Intel QSV; zusätzlich wurde die 1-Frame-Wartezeit im DXGI-Rücklesepfad beseitigt.",
     "Windows OpenGL und macOS Metal zeigen nun stets den neuesten Frame ohne alte Warteschlangen an; der OpenGL-Shader unterstützt BT.709 und FullRange nativ und verhindert den NVIDIA-NVDEC-CPU-Fallback.",
@@ -189,7 +217,11 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la version 1.7.13-7",
+    "Nouveautés de la version 1.7.13-8",
+    "Correction de l’image floue en rétablissant « Priorité à la qualité » (résolution native) par défaut : retrait de la réduction automatique forcée et rétablissement des trois modes de priorité vidéo avec mémorisation par appareil sur ordinateur, mobile et CLI.",
+    "Rétablissement des débits initiaux de 300 kbit/s à 2,5 Mbit/s (P2P direct) et 1,5 Mbit/s (relais), et resserrement du QP maximal OpenH264 de 44 à 34 pour garder un texte net dès la connexion et lors des changements d’écran.",
+    "Conservation de toutes les optimisations faible latence P2P, capture GPU zéro copie Windows WGC, rendu dernière image et souris 250 Hz de la version 1.7.13-7, ainsi que des correctifs Windows, NVENC et Intel QSV H.265.",
+    "Précédemment dans 1.7.13-7",
     "Latence P2P nettement réduite : correction du blocage après 1,5 s d’inactivité, envoi rapide des petites images, récupération accélérée des paquets finaux et tolérance aux pics Wi-Fi brefs.",
     "La capture Windows WGC passe en pipeline GPU D3D11 NV12 sans copie CPU, conservant l’encodage matériel AMD AMF, NVENC et Intel QSV après bascule depuis DXGI ; suppression de l’attente d’une image sur le repli DXGI.",
     "Les moteurs Windows OpenGL et macOS Metal affichent désormais toujours la dernière image reçue ; le shader OpenGL gère nativement BT.709 et FullRange pour éviter tout repli CPU avec NVIDIA NVDEC.",
@@ -216,7 +248,11 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-7",
+    "Novedades de la versión 1.7.13-8",
+    "Se corrigió la imagen borrosa restaurando «Prioridad de calidad» (resolución nativa) como valor predeterminado: se revirtió el escalado automático forzado y se recuperaron los tres modos de preferencia de vídeo con guardado por dispositivo en escritorio, móvil y CLI.",
+    "Se restauraron las tasas de bits iniciales de 300 kbps a 2,5 Mbps (P2P directo) y 1,5 Mbps (retransmisión) y se ajustó el QP máximo de OpenH264 de 44 a 34 para evitar texto borroso al conectar o cambiar de monitor.",
+    "Se mantienen todas las mejoras de baja latencia P2P, captura GPU sin copia Windows WGC, renderizado del fotograma más reciente y ratón a 250 Hz de 1.7.13-7 junto con las correcciones de Windows, NVENC e Intel QSV H.265.",
+    "Anteriormente en 1.7.13-7",
     "Latencia P2P reducida notablemente: se corrigió el bloqueo al reanudar tras 1,5 s sin actividad, se añadió envío rápido de fotogramas pequeños, recuperación veloz de paquetes finales y protección ante picos breves de Wi-Fi.",
     "La captura WGC en Windows ahora usa un pipeline GPU D3D11 NV12 sin copias en CPU, manteniendo AMD AMF, NVENC e Intel QSV tras cambiar desde DXGI, y elimina la espera de 1 fotograma en la ruta DXGI.",
     "Los renderizadores Windows OpenGL y macOS Metal ahora muestran siempre el fotograma más reciente sin reproducir colas atrasadas, y el shader OpenGL añade soporte nativo BT.709/FullRange para evitar el retroceso a CPU en NVIDIA NVDEC.",
@@ -243,7 +279,11 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-7",
+    "Novidades da versão 1.7.13-8",
+    "Corrigimos a imagem borrada restaurando “Prioridade de qualidade” (resolução nativa) como padrão: revertemos a redução automática forçada e restauramos os três modos de preferência de vídeo com salvamento por dispositivo no desktop, celular e CLI.",
+    "Restauramos as taxas de bits iniciais de 300 kbps para 2,5 Mbps (P2P direto) e 1,5 Mbps (relay) e reduzimos o QP máximo do OpenH264 de 44 para 34 para manter o texto nítido ao conectar ou trocar de monitor.",
+    "Mantivemos todas as otimizações de baixa latência P2P, captura GPU zero-copy Windows WGC, renderização do quadro mais recente e mouse de 250 Hz da 1.7.13-7, além das correções de Windows, NVENC e Intel QSV H.265.",
+    "Anteriormente na versão 1.7.13-7",
     "Latência P2P reduzida: corrigimos o travamento ao retomar após 1,5 s ocioso, habilitamos envio rápido de quadros pequenos, recuperação acelerada de pacotes finais e proteção contra picos breves de Wi-Fi.",
     "A captura WGC no Windows passou a usar pipeline GPU D3D11 NV12 sem cópia em CPU, preservando AMD AMF, NVENC e Intel QSV mesmo após fallback do DXGI, além de eliminar a espera de 1 quadro no caminho DXGI.",
     "Os renderizadores Windows OpenGL e macOS Metal agora priorizam sempre o quadro mais recente, e o shader OpenGL passou a suportar BT.709 e FullRange nativamente, evitando fallback em CPU no NVIDIA NVDEC.",
@@ -270,7 +310,11 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-7 sürümündeki yenilikler",
+    "1.7.13-8 sürümündeki yenilikler",
+    "Bulanık görüntü sorunu giderildi ve varsayılan mod olarak “Kalite önceliği” (doğal çözünürlük) geri getirildi: zorunlu otomatik çözünürlük düşürme geri alındı ve tüm platformlarda üç görüntü önceliği modu cihaz bazlı kayıtla birlikte yeniden eklendi.",
+    "Başlangıç bit hızları 300 kbps’ten 2,5 Mbps (doğrudan P2P) ve 1,5 Mbps’ye (aktarma) geri çıkarıldı; OpenH264 maksimum QP değeri 44’ten 34’e düşürülerek bağlantı ve ekran geçişlerindeki yazı bulanıklığı önlendi.",
+    "1.7.13-7 sürümündeki tüm P2P düşük gecikme, Windows WGC GPU sıfır kopya, en yeni kare öncelikli işleme ve 250 Hz fare iyileştirmeleri ile Windows, NVENC ve Intel QSV H.265 düzeltmeleri aynen korundu.",
+    "1.7.13-7 önceki değişiklikler",
     "P2P etkileşim gecikmesi önemli ölçüde azaltıldı: 1,5 sn bekleme sonrası takılma giderildi, düşük RTT P2P bağlantılarda küçük karelerin hızlı gönderimi, kuyruk paketi hızlı kurtarma ve kısa Wi-Fi sıçramalarına karşı koruma eklendi.",
     "Windows WGC yakalama artık CPU kopyası olmadan D3D11 NV12 GPU hattını kullanır; DXGI yedek geçişinde dahi AMD AMF, NVENC ve Intel QSV sıfır kopya kodlama korunur ve DXGI 1 kare beklemesi kaldırıldı.",
     "Windows OpenGL ve macOS Metal oluşturucuları eski kuyrukları oynatmak yerine her zaman en yeni kareyi gösterecek şekilde güncellendi; OpenGL gölgelendiricisine BT.709/FullRange eklenerek NVIDIA NVDEC CPU geri düşüşü önlendi.",
@@ -297,7 +341,11 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-7",
+    "מה חדש בגרסה 1.7.13-8",
+    "תוקנה בעיית התמונה המטושטשת והוחזרה ברירת המחדל ל״עדיפות לאיכות״ (רזולוציה מקורית): בוטלה ההורדה האוטומטית הכפויה של הרזולוציה והוחזרה בחירת שלושת מצבי העדיפות עם שמירה לכל מכשיר במחשב, בנייד וב־CLI.",
+    "קצבי הנתונים ההתחלתיים הוחזרו מ־300 kbps ל־2.5 Mbps (חיבור P2P ישיר) ו־1.5 Mbps (ממסר), וערך ה־QP המרבי של OpenH264 הוחמר מ־44 ל־34 לשמירה על טקסט חד בעת חיבור והחלפת צגים.",
+    "נשמרו כל שיפורי ההשהיה הנמוכה ב־P2P, לכידת GPU ללא העתקה ב־Windows WGC, תצוגת הפריים החדש ביותר ועכבר 250Hz מגרסה 1.7.13-7 לצד תיקוני Windows, NVENC ו־Intel QSV H.265.",
+    "קודם בגרסה 1.7.13-7",
     "השהיית חיבורי P2P הופחתה משמעותית: תוקנה הקפאה לאחר 1.5 שניות של חוסר פעילות, נוספו שליחה מיידית של פריימים קטנים, התאוששות מהירה יותר מאובדן חבילות קצה והגנה מפני קפיצות Wi-Fi קצרות.",
     "לכידת WGC ב־Windows שודרגה לעיבוד D3D11 NV12 מלא על ה־GPU ללא העתקה ל־CPU, כך שגם במעבר מ־DXGI נשמרת קידוד חומרה ב־AMD AMF, NVENC ו־Intel QSV; בוטלה המתנת פריים מיותרת ב־DXGI.",
     "מעבדי התצוגה ב־Windows OpenGL ו־macOS Metal מציגים כעת תמיד את הפריים החדש ביותר ללא ניגון תורים ישנים, ונוספה תמיכת BT.709 ו־FullRange ב־OpenGL למניעת חזרה ל־CPU ב־NVIDIA NVDEC.",
@@ -324,7 +372,11 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-7",
+    "Có gì mới trong phiên bản 1.7.13-8",
+    "Sửa lỗi hình ảnh bị mờ bằng cách khôi phục mặc định “Ưu tiên chất lượng” (giữ độ phân giải gốc): hoàn tác cơ chế ép giảm độ phân giải tự động và khôi phục 3 chế độ ưu tiên hình ảnh cùng lưu theo từng thiết bị trên máy tính, di động và CLI.",
+    "Khôi phục bitrate khởi điểm từ 300 kbps về 2,5 Mbps (P2P trực tiếp) và 1,5 Mbps (chuyển tiếp), đồng thời siết QP tối đa của OpenH264 từ 44 về 34 để chữ sắc nét ngay khi kết nối hoặc chuyển màn hình.",
+    "Giữ nguyên toàn bộ tối ưu độ trễ thấp P2P, chụp GPU không sao chép Windows WGC, hiển thị khung hình mới nhất và chuột 250Hz của bản 1.7.13-7 cùng các bản sửa lỗi Windows, NVENC và Intel QSV H.265.",
+    "Trước đó trong bản 1.7.13-7",
     "Giảm mạnh độ trễ tương tác P2P: sửa lỗi khựng khi thao tác lại sau 1,5 giây đứng hình, bật gửi nhanh khung hình nhỏ, khôi phục nhanh gói cuối và chống tụt bitrate khi Wi-Fi giật ngắn.",
     "Nâng cấp chụp màn hình Windows WGC sang đường ống GPU D3D11 NV12 không sao chép qua CPU, giữ nguyên mã hóa phần cứng AMD AMF, NVENC và Intel QSV khi chuyển từ DXGI; loại bỏ độ trễ chờ 1 khung hình ở đường DXGI.",
     "Bộ dựng hình Windows OpenGL và macOS Metal chuyển sang ưu tiên khung hình mới nhất thay vì phát lại hàng đợi cũ; bổ sung ma trận màu BT.709 và FullRange cho shader OpenGL để loại bỏ việc NVIDIA NVDEC phải đọc ngược về CPU.",
