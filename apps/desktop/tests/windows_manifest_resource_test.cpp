@@ -88,6 +88,12 @@ int main() {
       ReadFile(repo_root / "apps/desktop/resources/windows/crossdesk_service.rc");
   const std::string session_helper_rc =
       ReadFile(repo_root / "apps/desktop/resources/windows/crossdesk_session_helper.rc");
+  const std::string updater_rc =
+      ReadFile(repo_root / "apps/desktop/resources/windows/crossdesk_updater.rc");
+  const std::string install_files_rc =
+      ReadFile(repo_root / "apps/desktop/resources/windows/crossdesk_install_files.rc");
+  const std::string privacy_window_rc =
+      ReadFile(repo_root / "apps/desktop/resources/windows/crossdesk_privacy_window.rc");
   const std::string wgc_plugin_rc =
       ReadFile(repo_root / "apps/desktop/resources/windows/wgc_plugin.rc");
   const std::string version_info =
@@ -98,6 +104,10 @@ int main() {
       ReadFile(repo_root / "apps/desktop/resources/windows/crossdesk_debug.manifest");
   const std::string portable_manifest =
       ReadFile(repo_root / "apps/desktop/resources/windows/crossdesk_portable.manifest");
+  const std::string session_helper_manifest =
+      ReadFile(repo_root / "apps/desktop/resources/windows/crossdesk_session_helper.manifest");
+  const std::string updater_manifest =
+      ReadFile(repo_root / "apps/desktop/resources/windows/crossdesk_updater.manifest");
   const std::string targets = ReadFile(repo_root / "apps/desktop/xmake/targets.lua");
 
   bool ok = true;
@@ -105,23 +115,37 @@ int main() {
   ok &= ExpectContains("crossdesk.rc", rc, "crossdesk_debug.manifest");
   ok &= ExpectContains("crossdesk.rc", rc, "CROSSDESK_DEBUG");
   ok &= ExpectContains("crossdesk.rc", rc, "RT_MANIFEST");
+  ok &= ExpectContains("crossdesk.rc", rc, "\"CrossDeck.exe\"");
   ok &= ExpectContains("crossdesk_portable.rc", portable_rc,
                        "crossdesk_portable.manifest");
   ok &= ExpectContains("crossdesk_portable.rc", portable_rc, "RT_MANIFEST");
+  ok &= ExpectContains("crossdesk_portable.rc", portable_rc,
+                       "\"CrossDeck Portable\"");
+  ok &= ExpectContains("crossdesk_portable.rc", portable_rc,
+                       "\"CrossDeck.exe\"");
   ok &= ExpectContains("crossdesk.rc", rc, "version_info.rcinc");
   ok &= ExpectContains("crossdesk_portable.rc", portable_rc,
                        "version_info.rcinc");
   ok &= ExpectContains("crossdesk_service.rc", service_rc,
-                       "crossdesk_service.exe");
+                       "crossdeck_service.exe");
   ok &= ExpectContains("crossdesk_session_helper.rc", session_helper_rc,
-                       "crossdesk_session_helper.exe");
+                       "crossdeck_session_helper.exe");
   ok &= ExpectContains("crossdesk_session_helper.rc", session_helper_rc,
                        "CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "
                        "\"crossdesk_session_helper.manifest\"");
   ok &= ExpectContains("crossdesk_session_helper.rc", session_helper_rc,
                        "version_info.rcinc");
+  ok &= ExpectContains("crossdesk_updater.rc", updater_rc,
+                       "crossdeck_updater.exe");
+  ok &= ExpectContains("crossdesk_install_files.rc", install_files_rc,
+                       "crossdeck_install_files.exe");
+  ok &= ExpectContains("crossdesk_privacy_window.rc", privacy_window_rc,
+                       "crossdeck_privacy_window.dll");
   ok &= ExpectContains("wgc_plugin.rc", wgc_plugin_rc, "wgc_plugin.dll");
-  ok &= ExpectContains("version_info.rcinc", version_info, "ProductName");
+  ok &= ExpectContains("version_info.rcinc", version_info,
+                       "VALUE \"CompanyName\", \"CrossDeck\\0\"");
+  ok &= ExpectContains("version_info.rcinc", version_info,
+                       "VALUE \"ProductName\", \"CrossDeck\\0\"");
   ok &= ExpectContains("version_info.rcinc", version_info,
                        "ProductVersion");
   ok &= ExpectContains("version_info.rcinc", version_info,
@@ -136,6 +160,8 @@ int main() {
                        "apps/desktop/resources/windows/wgc_plugin.rc");
   ok &= ExpectContains("apps/desktop/xmake/targets.lua", targets, "CROSSDESK_PORTABLE");
   ok &= ExpectContains("crossdesk.manifest", manifest,
+                       "name=\"CrossDeck\"");
+  ok &= ExpectContains("crossdesk.manifest", manifest,
                        "level=\"requireAdministrator\"");
   ok &= ExpectContains("crossdesk.manifest", manifest,
                        "http://schemas.microsoft.com/SMI/2005/WindowsSettings");
@@ -144,6 +170,8 @@ int main() {
   ok &= ExpectNotContains("crossdesk.manifest", manifest,
                           "processorArchitecture=\"*\"");
   ok &= ExpectContains("crossdesk_debug.manifest", debug_manifest,
+                       "name=\"CrossDeck\"");
+  ok &= ExpectContains("crossdesk_debug.manifest", debug_manifest,
                        "level=\"asInvoker\"");
   ok &= ExpectContains("crossdesk_debug.manifest", debug_manifest,
                        "http://schemas.microsoft.com/SMI/2005/WindowsSettings");
@@ -151,6 +179,8 @@ int main() {
                        "http://schemas.microsoft.com/SMI/2016/WindowsSettings");
   ok &= ExpectNotContains("crossdesk_debug.manifest", debug_manifest,
                           "processorArchitecture=\"*\"");
+  ok &= ExpectContains("crossdesk_portable.manifest", portable_manifest,
+                       "name=\"CrossDeck\"");
   ok &= ExpectContains("crossdesk_portable.manifest", portable_manifest,
                        "level=\"asInvoker\"");
   ok &= ExpectNotContains("crossdesk_portable.manifest", portable_manifest,
@@ -161,6 +191,11 @@ int main() {
                        "http://schemas.microsoft.com/SMI/2016/WindowsSettings");
   ok &= ExpectNotContains("crossdesk_portable.manifest", portable_manifest,
                           "processorArchitecture=\"*\"");
+  ok &= ExpectContains("crossdesk_session_helper.manifest",
+                       session_helper_manifest,
+                       "name=\"CrossDeck.SessionHelper\"");
+  ok &= ExpectContains("crossdesk_updater.manifest", updater_manifest,
+                       "name=\"CrossDeck.Updater\"");
 #ifdef _WIN32
   ok &=
       ExpectActivationContext(repo_root / "apps/desktop/resources/windows/crossdesk.manifest");

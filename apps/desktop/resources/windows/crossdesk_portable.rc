@@ -8,7 +8,7 @@ VBCABLE_INSTALL RCDATA "install_vb_cable.ps1"
 
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "crossdesk_portable.manifest"
 
-#define CROSSDESK_FILE_DESCRIPTION "CrossDesk Portable"
-#define CROSSDESK_ORIGINAL_FILENAME "CrossDesk.exe"
+#define CROSSDESK_FILE_DESCRIPTION "CrossDeck Portable"
+#define CROSSDESK_ORIGINAL_FILENAME "CrossDeck.exe"
 
 #include "version_info.rcinc"

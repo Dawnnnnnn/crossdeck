@@ -229,7 +229,7 @@ Result device_cli::RunStandalone(const Command& command, bool machine) {
 #ifdef _WIN32
     if (machine && command.operation == Operation::Status) return StoredMachineStatus();
 #endif
-    PathManager paths("CrossDesk");
+    PathManager paths("CrossDeck");
     InitLogger(paths.GetLogPath(), "crossdesk-device-cli");
     auto app = std::make_unique<GuiApplication>();
     return app->RunDeviceCommand(command, machine);
@@ -242,7 +242,7 @@ Result device_cli::RunStandalone(const Command& command, bool machine) {
 // daemon, media devices, or unattended host are started by this process.
 Result GuiApplication::RunDeviceCommand(const Command& command, bool machine) {
   device_cli_only_ = true;
-  path_manager_ = std::make_unique<PathManager>("CrossDesk");
+  path_manager_ = std::make_unique<PathManager>("CrossDeck");
   const auto cache = path_manager_->GetCachePath();
   const auto trusted = path_manager_->GetConfigPath() / "trusted-devices";
   cache_path_ = PathToUtf8(cache);

@@ -63,7 +63,7 @@ function setup_targets()
     rule_end()
 
     -- Both Windows distributions carry the display driver and the original
-    -- VB-Audio ZIP next to CrossDesk.exe for offline, on-demand installation.
+    -- VB-Audio ZIP next to CrossDeck.exe for offline, on-demand installation.
     local function copy_windows_driver_packages(target)
         if not target:is_plat("windows") then
             return
@@ -406,6 +406,7 @@ function setup_targets()
     if is_os("windows") then
         target("crossdesk_privacy_window")
             set_kind("shared")
+            set_basename("crossdeck_privacy_window")
             set_runtimes("MT")
             add_files("apps/desktop/src/platform/windows/privacy/band_module/main.cpp")
             add_files("apps/desktop/src/platform/windows/privacy/band_module/privacy_cover_renderer.cpp")
@@ -415,6 +416,7 @@ function setup_targets()
 
         target("crossdesk_privacy_cursor_helper")
             set_kind("binary")
+            set_basename("crossdeck_privacy_cursor_helper")
             add_files("apps/desktop/src/platform/windows/privacy/cursor_helper/main.cpp")
     end
 
@@ -693,6 +695,7 @@ function setup_targets()
             -- (including the installed updater) are being replaced.
             target("crossdesk_install_files")
                 set_kind("binary")
+                set_basename("crossdeck_install_files")
                 add_files("apps/desktop/src/platform/windows/installer/install_files.cpp")
                 add_files("apps/desktop/resources/windows/crossdesk_install_files.rc",
                     {defines = windows_resource_defines})
@@ -701,6 +704,7 @@ function setup_targets()
 
         target("crossdesk_updater")
             set_kind("binary")
+            set_basename("crossdeck_updater")
             add_deps("updater_core", "single_instance")
             add_packages("nlohmann_json")
             add_files("apps/desktop/src/updater/main.cpp")
@@ -904,12 +908,14 @@ function setup_targets()
 
         target("crossdesk_unlock")
             set_kind("shared")
+            set_basename("crossdeck_unlock")
             add_files("apps/desktop/src/platform/windows/unlock/*.cpp",
                 "apps/desktop/src/platform/windows/unlock/credential_provider.def")
             add_syslinks("Advapi32", "Wtsapi32", "Credui", "Crypt32", "Secur32", "Shlwapi", "Ole32", "Uuid")
 
         target("crossdesk_service")
             set_kind("binary")
+            set_basename("crossdeck_service")
             add_packages("nlohmann_json")
             add_includedirs("libs/wire/include")
             add_deps("rd_log", "path_manager", "windows_unattended_config",
@@ -928,6 +934,7 @@ function setup_targets()
 
         target("crossdesk_session_helper")
             set_kind("binary")
+            set_basename("crossdeck_session_helper")
             add_deps("wgc_plugin", {inherit = false})
             add_packages("libyuv", "nlohmann_json")
             add_deps("rd_log", "path_manager", "windows_hdr_capture")
@@ -949,6 +956,11 @@ function setup_targets()
 
     target("crossdesk")
         set_kind("binary")
+        if is_os("windows") then
+            set_basename("CrossDeck")
+        else
+            set_basename("crossdeck")
+        end
         add_deps("rd_log", "desktop_common", "gui", "single_instance")
         if not is_config("CROSSDESK_PORTABLE", true) then
             add_deps("crossdesk_updater", {inherit = false})
@@ -990,7 +1002,7 @@ function setup_targets()
                 import("core.project.depend")
                 local desktop = path.join(os.projectdir(), "apps/desktop")
                 local script = path.join(desktop, "scripts/macos/bundle_microphone.sh")
-                local package = path.join(target:targetdir(), "CrossDeskMicrophone.pkg")
+                local package = path.join(target:targetdir(), "CrossDeckMicrophone.pkg")
                 depend.on_changed(function()
                     os.vrunv("bash", {script, package})
                 end, {dependfile = target:dependfile(package), changed = not os.isfile(package),

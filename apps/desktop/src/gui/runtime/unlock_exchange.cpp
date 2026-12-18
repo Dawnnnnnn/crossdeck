@@ -66,7 +66,7 @@ std::string VaultTarget(const Offer& offer, const std::string& device) {
   auto scope = nlohmann::json::array({device, offer.host_key, offer.account}).dump();
   unsigned char digest[SHA256_DIGEST_LENGTH];
   SHA256(reinterpret_cast<const unsigned char*>(scope.data()), scope.size(), digest);
-  return (offer.IsLinux() ? "CrossDesk/LinuxUnlock/viewer/" : "CrossDesk/WindowsUnlock/viewer/") +
+  return (offer.IsLinux() ? "CrossDeck/LinuxUnlock/viewer/" : "CrossDeck/WindowsUnlock/viewer/") +
          Hex(digest, sizeof(digest));
 }
 Recipient Generate() {

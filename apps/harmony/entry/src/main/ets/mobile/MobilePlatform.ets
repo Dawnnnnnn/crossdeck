@@ -264,7 +264,7 @@ export class MobilePlatform {
   async version(): Promise<string | undefined> {
     const request = http.createHttp(); this.requests.push(request);
     try {
-      const response = await request.request('https://raw.githubusercontent.com/Dawnnnnnn/crossdesk-enhance/update-channel/version.json', {
+      const response = await request.request('https://raw.githubusercontent.com/Dawnnnnnn/crossdeck/update-channel/version.json', {
         method: http.RequestMethod.GET, connectTimeout: 15000, readTimeout: 15000,
         expectDataType: http.HttpDataType.STRING, usingCache: false, maxLimit: 256 * 1024
       });

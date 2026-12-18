@@ -15,7 +15,7 @@
     <string name="text_23ebae95d26dfe5e" formatted="false">" dispositivos"</string>
     <string name="text_a7f4dfd234a43b16" formatted="false">" Artículo · "</string>
     <string name="text_2c894057fc526576" formatted="false">" elementos no leídos"</string>
-    <string name="text_d0ac753c6681e578" formatted="false">"Conexión remota CrossDesk"</string>
+    <string name="text_d0ac753c6681e578" formatted="false">"Conexión remota CrossDeck"</string>
     <string name="text_0991c6fc1de4ffd6" formatted="false">"GNU GPL versión 3"</string>
     <string name="text_5ae7dc4079223967" formatted="false">"Aviso OpenFEC"</string>
     <string name="text_69ad29820a259526" formatted="false">"Licencia y fuente OpenFEC"</string>
@@ -44,7 +44,7 @@
     <string name="text_2428420e407fe2e8" formatted="false">"totales "</string>
     <string name="text_d977c7568cc5201e" formatted="false">"Total de elementos {0}· Elementos no leídos {1}"</string>
     <string name="text_52d25a9e30ba94f1" formatted="false">"Acerca de"</string>
-    <string name="text_459c1e980c1c8ce2" formatted="false">"Acerca de CrossDesk"</string>
+    <string name="text_459c1e980c1c8ce2" formatted="false">"Acerca de CrossDeck"</string>
     <string name="text_390a95b65eb33052" formatted="false">"Acerca de, hay una nueva versión."</string>
     <string name="text_3fd47edce45b3603" formatted="false">"Cerrar"</string>
     <string name="text_56a18c93e12fdc4e" formatted="false">"Cerrar barra de control"</string>
@@ -265,7 +265,7 @@
     <string name="text_dd6c465847af1b60" formatted="false">"La contraseña de acceso es incorrecta, por favor vuelva a ingresarla."</string>
     <string name="text_defba1d2989bfab4" formatted="false">"Error en la verificación del certificado · Haga clic para intentar nuevamente"</string>
     <string name="text_44f3d4d52347095a" formatted="false">"Primero complete la autorización en línea"</string>
-    <string name="text_2a07ca002bc5093d" formatted="false">"Habilite el servicio del sistema CrossDesk en el extremo remoto y vuelva a intentarlo."</string>
+    <string name="text_2a07ca002bc5093d" formatted="false">"Habilite el servicio del sistema CrossDeck en el extremo remoto y vuelva a intentarlo."</string>
     <string name="text_990fd23c62de5ccf" formatted="false">"Se agotó el tiempo de espera de la solicitud y no se ha confirmado el estado de la pantalla de privacidad de la computadora."</string>
     <string name="text_e5c8fa6dcf7b2a8b" formatted="false">"Espere a que se envíe el archivo actual."</string>
     <string name="text_9305d9d72b06110d" formatted="false">"Ingrese un puerto en el rango 1–65535"</string>
@@ -552,6 +552,6 @@
     <string name="text_b2857363096ffd5e" formatted="false">"Descargando la actualización…"</string>
     <string name="text_10d4fb43153e08ea" formatted="false">"Preparando la instalación…"</string>
     <string name="text_c25686ae83767293" formatted="false">"No se pudo verificar el paquete de actualización. Descárgalo desde el sitio oficial para instalarlo manualmente."</string>
-    <string name="text_64cd6fc7a7333370" formatted="false">"Permite que CrossDesk instale aplicaciones desconocidas. Luego vuelve e inténtalo de nuevo."</string>
+    <string name="text_64cd6fc7a7333370" formatted="false">"Permite que CrossDeck instale aplicaciones desconocidas. Luego vuelve e inténtalo de nuevo."</string>
     <string name="text_d1e5056462f19dab" formatted="false">"La actualización no se completó. Vuelva a intentarlo o instálelo manualmente."</string>
 </resources>

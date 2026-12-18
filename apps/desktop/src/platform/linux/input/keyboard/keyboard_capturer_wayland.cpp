@@ -389,7 +389,7 @@ bool PlatformKeyboardCapturer::InitWaylandPortal() {
   dbus_connection_set_exit_on_disconnect(dbus_connection_, FALSE);
 
   const std::string session_handle_token =
-      MakeToken("crossdesk_keyboard_session");
+      MakeToken("crossdeck_keyboard_session");
   std::string request_path;
   const bool create_ok = SendPortalRequestAndHandleResponse(
       dbus_connection_, kPortalRemoteDesktopInterface, "CreateSession",
@@ -403,7 +403,7 @@ bool PlatformKeyboardCapturer::InitWaylandPortal() {
         AppendDictEntryString(&options, "session_handle_token",
                               session_handle_token);
         AppendDictEntryString(&options, "handle_token",
-                              MakeToken("crossdesk_keyboard_req"));
+                              MakeToken("crossdeck_keyboard_req"));
         dbus_message_iter_close_container(&iter, &options);
         return true;
       },
@@ -472,7 +472,7 @@ bool PlatformKeyboardCapturer::InitWaylandPortal() {
                                          &options);
         AppendDictEntryUint32(&options, "types", kRemoteDesktopDeviceKeyboard);
         AppendDictEntryString(&options, "handle_token",
-                              MakeToken("crossdesk_keyboard_req"));
+                              MakeToken("crossdeck_keyboard_req"));
         dbus_message_iter_close_container(&iter, &options);
         return true;
       },
@@ -504,7 +504,7 @@ bool PlatformKeyboardCapturer::InitWaylandPortal() {
         dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
                                          &options);
         AppendDictEntryString(&options, "handle_token",
-                              MakeToken("crossdesk_keyboard_req"));
+                              MakeToken("crossdeck_keyboard_req"));
         dbus_message_iter_close_container(&iter, &options);
         return true;
       },

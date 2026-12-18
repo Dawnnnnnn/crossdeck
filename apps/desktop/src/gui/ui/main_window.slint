@@ -305,13 +305,13 @@ export global UiStrings {
     in-out property <string> wayland-recommendation-title;
     in-out property <string> wayland-recommendation-message;
     in-out property <string> wayland-notice-acknowledge: "Got it";
-    in-out property <string> service-setup-title: "Install CrossDesk Service";
+    in-out property <string> service-setup-title: "Install CrossDeck Service";
     in-out property <string> service-setup-message: "Administrator permission is required to control this device while it is locked.";
     in-out property <string> service-settings-label: "Lock-screen control service";
     in-out property <string> install-service: "Install";
     in-out property <string> service-installed: "Installed";
     in-out property <string> repair-service: "Repair";
-    in-out property <string> service-repair-title: "Repair CrossDesk Service";
+    in-out property <string> service-repair-title: "Repair CrossDeck Service";
     in-out property <string> service-repair-message;
     in-out property <string> do-not-remind: "Do not remind again";
     in-out property <string> notification: "Notification";
@@ -535,7 +535,7 @@ component PasswordInput inherits FlatSurface {
 
 export component MainWindow inherits Window {
     title: root.window-title;
-    out property <string> window-title: root.gallery-mode ? "CrossDesk " + GalleryStrings.texts[54] : "CrossDesk";
+    out property <string> window-title: root.gallery-mode ? "CrossDeck " + GalleryStrings.texts[54] : "CrossDeck";
     icon: @image-url("../../../resources/linux/crossdesk_256x256.png");
     preferred-width: root.minimum-window-width;
     preferred-height: root.minimum-window-height;
@@ -4349,7 +4349,7 @@ export component MainWindow inherits Window {
             width: min(480px, parent.width - 40px);
             height: min(416px, parent.height - 32px);
             title: UiStrings.release-notes;
-            header-status: "CrossDesk " + root.current-version;
+            header-status: "CrossDeck " + root.current-version;
             close-label: MessageStrings.close;
             close => { root.dismiss-release-welcome(); }
             VerticalLayout {
@@ -4476,7 +4476,7 @@ export component MainWindow inherits Window {
                                 image-fit: contain;
                             }
                             Text {
-                                text: "CrossDesk"; font-size: 16px; font-weight: 600;
+                                text: "CrossDeck"; font-size: 16px; font-weight: 600;
                                 color: WorkbenchStyle.text; vertical-alignment: center;
                             }
                             Text {
@@ -4657,7 +4657,7 @@ export component MainWindow inherits Window {
                             accessible-label: update-website-label.text;
                             accessible-action-default => { root.open-website(); }
                             update-website-label := Text {
-                                text: UiStrings.access-website + "https://crossdesk.cn";
+                                text: UiStrings.access-website + "https://github.com/Dawnnnnnn/crossdeck";
                                 color: website-touch.has-hover ? UiTheme.pick(#254cc0, #b3ceff) : WorkbenchStyle.accent;
                                 font-size: 13px;
                                 vertical-alignment: center;

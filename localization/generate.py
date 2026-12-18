@@ -51,7 +51,7 @@ def windows_resources(data):
             lines.append('LangString %s ${LANG_%s} "%s"' % (name, language.upper(), value))
     # The display language can change between setup, upgrade and removal.
     lines.extend(['', '!macro RemoveRepairShortcuts'])
-    for title in sorted(set(shortcuts.values()) | {'CrossDesk 服务修复'}):
+    for title in sorted(set(shortcuts.values())):
         if re.search(r'[\\/:*?"<>|\r\n]', title):
             raise ValueError(f'Invalid shortcut name: {title}')
         lines.append(f'    Delete "$SMPROGRAMS\\{nsis_string(title)}.lnk"')

@@ -20,8 +20,8 @@ namespace {
 using namespace crossdesk::windows_unlock;
 using namespace Microsoft::WRL;
 
-constexpr CLSID kProvider = {0xfbec31a3, 0x7425, 0x4eb0,
-    {0x9a, 0x95, 0xc0, 0xf6, 0x1b, 0x79, 0xcf, 0x3a}};
+constexpr CLSID kProvider = {0x7a4c9e21, 0x5b3f, 0x4d82,
+    {0x8e, 0x14, 0x9c, 0x6a, 0x2f, 0x0d, 0x3b, 0x7e}};
 std::atomic<long> objects{0};
 struct Lifetime {
   Lifetime() { ++objects; }
@@ -121,7 +121,7 @@ class CredentialTile final : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
     return S_OK;
   }
   IFACEMETHODIMP GetStringValue(DWORD id, LPWSTR* value) override {
-    return id == 0 ? SHStrDupW(L"CrossDesk", value) : E_INVALIDARG;
+    return id == 0 ? SHStrDupW(L"CrossDeck", value) : E_INVALIDARG;
   }
   IFACEMETHODIMP GetSubmitButtonValue(DWORD id, DWORD* adjacent) override {
     if (id != 1) return E_INVALIDARG;
@@ -244,7 +244,7 @@ class Provider final : public RuntimeClass<RuntimeClassFlags<ClassicCom>, ICrede
     auto* desc = static_cast<CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR*>(CoTaskMemAlloc(sizeof(**field)));
     if (!desc) return E_OUTOFMEMORY;
     *desc = {id, id == 0 ? CPFT_LARGE_TEXT : CPFT_SUBMIT_BUTTON, nullptr, GUID_NULL};
-    const auto hr = SHStrDupW(id == 0 ? L"CrossDesk" : L"OK", &desc->pszLabel);
+    const auto hr = SHStrDupW(id == 0 ? L"CrossDeck" : L"OK", &desc->pszLabel);
     if (FAILED(hr)) CoTaskMemFree(desc);
     else *field = desc;
     return hr;

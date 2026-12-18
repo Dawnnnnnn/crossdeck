@@ -18,7 +18,7 @@ constexpr int kMaxQueueBytes = kSampleRate * sizeof(std::int16_t) / 4;
 
 bool IsVirtualCable(std::string_view name) {
 #if defined(__APPLE__)
-  return name == "CrossDesk Microphone";
+  return name == "CrossDeck Microphone";
 #elif defined(_WIN32)
   // Windows can localize or rename the speaker pin (e.g. 扬声器). The
   // standard driver keeps its adapter name distinct from A+B, C+D and Hi-Fi.
@@ -72,7 +72,7 @@ bool VirtualMicrophone::Open() {
   const auto device = FindVirtualCable();
   if (!device) {
 #ifdef __APPLE__
-    LOG_WARN("Core Audio did not publish the bundled CrossDesk Microphone");
+    LOG_WARN("Core Audio did not publish the bundled CrossDeck Microphone");
 #else
     LOG_WARN("Microphone forwarding requires a virtual audio cable on the host");
 #endif

@@ -7,7 +7,7 @@ android {
     }
     ndkVersion = '28.2.13676358'
     defaultConfig {
-        applicationId = 'cn.crossdesk.mobile'
+        applicationId = 'io.crossdeck.mobile'
         minSdk = 26
         targetSdk = 36
         versionCode = providers.gradleProperty('crossdeskVersionCode').get().toInteger()

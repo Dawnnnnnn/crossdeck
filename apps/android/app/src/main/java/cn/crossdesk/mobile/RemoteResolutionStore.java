@@ -57,6 +57,6 @@ final class RemoteResolutionStore {
             if(updated.length()>=32)updated.remove(0);
             updated.put(preference(display.key, display.current, display.pixelSize));
             preferences.edit().putString(key(host,port,remote),updated.toString()).apply();
-        } catch(Exception error) { Log.w("CrossDesk","Could not save remote display resolution",error); }
+        } catch(Exception error) { Log.w("CrossDeck","Could not save remote display resolution",error); }
     }
 }

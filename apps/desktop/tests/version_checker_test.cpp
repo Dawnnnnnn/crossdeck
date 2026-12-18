@@ -1,6 +1,10 @@
 #include "version_checker.h"
+#include "linux_update_download.h"
+#include "updater/update_core.h"
 
 #include <nlohmann/json.hpp>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -156,6 +160,108 @@ int main() {
       crossdesk::CheckPlatformAppUpdate("1.6.0-2",
           R"({"downloads":{"android-arm64":{"version":"1.6.0","patch":3}}})",
           "android-arm64") == "1.6.0-3", true);
+
+  ok &= ExpectEqual("update manifest path points to CrossDeck repo",
+      std::string(crossdesk::kUpdateManifestPath) ==
+          "/Dawnnnnnn/crossdeck/update-channel/version.json",
+      true);
+  ok &= ExpectEqual("update manifest URL points to CrossDeck repo",
+      std::string(crossdesk::kUpdateManifestUrl) ==
+          "https://raw.githubusercontent.com/Dawnnnnnn/crossdeck/update-channel/version.json",
+      true);
+  ok &= ExpectEqual("releases page URL points to CrossDeck repo",
+      std::string(crossdesk::kUpdateReleasesPageUrl) ==
+              "https://github.com/Dawnnnnnn/crossdeck/releases" &&
+          std::string(crossdesk::updater::kReleasesPageUrl) ==
+              "https://github.com/Dawnnnnnn/crossdeck/releases",
+      true);
+  ok &= ExpectEqual("download origin points to CrossDeck repo",
+      std::string(crossdesk::updater::kDownloadOrigin) ==
+          "https://github.com/Dawnnnnnn/crossdeck/releases/download",
+      true);
+
+  const nlohmann::json desktop_manifest = {
+      {"latest_version", "1.7.14"},
+      {"downloads",
+       {
+           {"windows-x64",
+            {{"version", "1.7.14"},
+             {"filename", "crossdeck-win-x64-v1.7.14.exe"},
+             {"url",
+              "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.14/crossdeck-win-x64-v1.7.14.exe"}}},
+           {"windows-x64-portable",
+            {{"version", "1.7.14"},
+             {"filename", "crossdeck-win-x64-portable-v1.7.14.zip"},
+             {"url",
+              "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.14/crossdeck-win-x64-portable-v1.7.14.zip"}}},
+           {"macos-arm64",
+            {{"version", "1.7.14"},
+             {"filename", "crossdeck-macos-arm64-v1.7.14.pkg"},
+             {"url",
+              "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.14/crossdeck-macos-arm64-v1.7.14.pkg"}}},
+           {"linux-amd64",
+            {{"version", "1.7.14"},
+             {"filename", "crossdeck-linux-amd64-v1.7.14.deb"},
+             {"url",
+              "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.14/crossdeck-linux-amd64-v1.7.14.deb"}}},
+           {"linux-amd64-virtual-desktop-xfce",
+            {{"version", "1.7.14"},
+             {"filename",
+              "crossdeck-virtual-desktop-xfce-linux-amd64-v1.7.14.deb"},
+             {"url",
+              "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.14/crossdeck-virtual-desktop-xfce-linux-amd64-v1.7.14.deb"}}},
+       }},
+  };
+  const std::string desktop_manifest_json = desktop_manifest.dump();
+  ok &= ExpectEqual(
+      "windows-x64 download URL resolves CrossDeck asset",
+      crossdesk::updater::DownloadUrl(desktop_manifest_json, "windows-x64", "1.7.14") ==
+          "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.14/crossdeck-win-x64-v1.7.14.exe",
+      true);
+  ok &= ExpectEqual(
+      "windows-x64-portable download URL resolves CrossDeck asset",
+      crossdesk::updater::DownloadUrl(desktop_manifest_json, "windows-x64-portable", "1.7.14") ==
+          "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.14/crossdeck-win-x64-portable-v1.7.14.zip",
+      true);
+  ok &= ExpectEqual(
+      "macos-arm64 download URL resolves CrossDeck asset",
+      crossdesk::updater::DownloadUrl(desktop_manifest_json, "macos-arm64", "1.7.14") ==
+          "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.14/crossdeck-macos-arm64-v1.7.14.pkg",
+      true);
+  ok &= ExpectEqual(
+      "linux-amd64 download URL resolves CrossDeck asset",
+      crossdesk::updater::DownloadUrl(desktop_manifest_json, "linux-amd64", "1.7.14") ==
+          "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.14/crossdeck-linux-amd64-v1.7.14.deb",
+      true);
+  ok &= ExpectEqual(
+      "linux-amd64-virtual-desktop-xfce download URL resolves CrossDeck asset",
+      crossdesk::updater::DownloadUrl(desktop_manifest_json, "linux-amd64-virtual-desktop-xfce", "1.7.14") ==
+          "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.14/crossdeck-virtual-desktop-xfce-linux-amd64-v1.7.14.deb",
+      true);
+
+  {
+    const auto temp_dir =
+        std::filesystem::temp_directory_path() / "crossdeck-version-checker-test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+    crossdesk::VersionInfo latest{"1.7.14"};
+    ok &= ExpectEqual(
+        "LinuxUpdateDownloadUrl defaults to crossdeck package without marker",
+        crossdesk::LinuxUpdateDownloadUrl(desktop_manifest, latest, "amd64", temp_dir) ==
+            "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.14/crossdeck-linux-amd64-v1.7.14.deb",
+        true);
+    {
+      std::ofstream marker(temp_dir / "package-name");
+      marker << "crossdeck-virtual-desktop-xfce\n";
+    }
+    ok &= ExpectEqual(
+        "LinuxUpdateDownloadUrl selects crossdeck-virtual-desktop-xfce from marker",
+        crossdesk::LinuxUpdateDownloadUrl(desktop_manifest, latest, "amd64", temp_dir) ==
+            "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.14/crossdeck-virtual-desktop-xfce-linux-amd64-v1.7.14.deb",
+        true);
+    std::filesystem::remove_all(temp_dir, ec);
+  }
 
   return ok ? 0 : 1;
 }

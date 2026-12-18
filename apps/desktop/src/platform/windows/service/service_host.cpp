@@ -45,7 +45,7 @@ using Json = nlohmann::json;
 constexpr char kSecureDesktopKeyboardIpcCommandPrefix[] = "secure-input-key:";
 constexpr char kSecureDesktopMouseIpcCommandPrefix[] = "secure-input-mouse:";
 constexpr char kRelativeMouseIpcCommandPrefix[] = "secure-input-relative-mouse:";
-constexpr wchar_t kCrossDeskClientProcessName[] = L"crossdesk.exe";
+constexpr wchar_t kCrossDeskClientProcessName[] = L"CrossDeck.exe";
 constexpr DWORD kCrossDeskClientMonitorIntervalMs = 1000;
 constexpr ULONGLONG kCrossDeskClientMonitorStartupGraceMs = 5000;
 constexpr ULONGLONG kSasSecureDesktopGraceMs = 15000;
@@ -120,7 +120,7 @@ std::wstring QuoteWindowsArgument(const std::wstring& value) {
 void InitializeServiceLogger() {
   static std::once_flag once_flag;
   std::call_once(once_flag, []() {
-    PathManager path_manager("CrossDesk");
+    PathManager path_manager("CrossDeck");
     std::filesystem::path log_path = path_manager.GetLogPath() / "service";
     if (!log_path.empty() && path_manager.CreateDirectories(log_path)) {
       InitLogger(log_path);
@@ -1008,7 +1008,7 @@ int CrossDeskServiceHost::InitializeRuntime() {
       !StringFromGUID2(lifetime_id, lifetime_guid, 40))
     return ERROR_GEN_FAILURE;
   lifetime_mutex_name_ =
-      L"Global\\CrossDeskServiceLifetime-" + std::wstring(lifetime_guid);
+      L"Global\\CrossDeckServiceLifetime-" + std::wstring(lifetime_guid);
   PSECURITY_DESCRIPTOR lifetime_descriptor = nullptr;
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
           L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;AU)", SDDL_REVISION_1,
@@ -1110,7 +1110,7 @@ int CrossDeskServiceHost::InitializeRuntime() {
     client_process_monitor_thread_ =
         std::thread(&CrossDeskServiceHost::ClientProcessMonitorLoop, this);
   }
-  LOG_INFO("CrossDesk service runtime initialized, session_id={}",
+  LOG_INFO("CrossDeck service runtime initialized, session_id={}",
            active_session_id_);
   return 0;
 }
@@ -1230,7 +1230,7 @@ void CrossDeskServiceHost::ClientProcessMonitorLoop() {
       continue;
     }
 
-    LOG_INFO("No crossdesk client process detected, stopping service");
+    LOG_INFO("No CrossDeck client process detected, stopping service");
     RequestStop();
     return;
   }
@@ -1253,7 +1253,7 @@ bool CrossDeskServiceHost::LaunchUnattendedHost(DWORD session_id) {
         "Repaired machine identity directory permissions before host launch: {}",
         directory_diagnostic);
   }
-  const auto executable = platform::SiblingExecutablePath(L"CrossDesk.exe");
+  const auto executable = platform::SiblingExecutablePath(L"CrossDeck.exe");
   if (executable.empty()) {
     LOG_ERROR("Cannot resolve the unattended host next to the running service");
     return false;
@@ -1263,7 +1263,7 @@ bool CrossDeskServiceHost::LaunchUnattendedHost(DWORD session_id) {
   if (FAILED(CoCreateGuid(&nonce)) || !StringFromGUID2(nonce, guid, 40))
     return false;
   const std::wstring event_name =
-      L"Global\\CrossDeskUnattendedStop-" + std::wstring(guid);
+      L"Global\\CrossDeckUnattendedStop-" + std::wstring(guid);
   PSECURITY_DESCRIPTOR descriptor = nullptr;
   if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
           L"D:P(A;;GA;;;SY)", SDDL_REVISION_1, &descriptor, nullptr))
@@ -1401,7 +1401,7 @@ int CrossDeskServiceHost::RunServiceLoop(bool as_service) {
 
   if (console_mode_) {
     SetConsoleCtrlHandler(&CrossDeskServiceHost::ConsoleControlHandler, TRUE);
-    std::cout << "CrossDesk service running in console mode. Press "
+    std::cout << "CrossDeck service running in console mode. Press "
                  "Ctrl+C to stop."
               << std::endl;
   }
@@ -1727,12 +1727,12 @@ std::string CrossDeskServiceHost::ResolveInteractiveDesktopLocked(
 }
 
 std::wstring CrossDeskServiceHost::GetSessionHelperPath() const {
-  return platform::SiblingExecutablePath(L"crossdesk_session_helper.exe").wstring();
+  return platform::SiblingExecutablePath(L"crossdeck_session_helper.exe").wstring();
 }
 
 std::wstring CrossDeskServiceHost::GetSessionHelperStopEventName(
     DWORD session_id) const {
-  return L"Global\\CrossDeskSessionHelperStop-" + std::to_wstring(session_id);
+  return L"Global\\CrossDeckSessionHelperStop-" + std::to_wstring(session_id);
 }
 
 std::wstring CrossDeskServiceHost::GetSecureInputHelperPath() const {
@@ -1741,7 +1741,7 @@ std::wstring CrossDeskServiceHost::GetSecureInputHelperPath() const {
 
 std::wstring CrossDeskServiceHost::GetSecureInputHelperStopEventName(
     DWORD session_id) const {
-  return L"Global\\CrossDeskSecureInputHelperStop-" +
+  return L"Global\\CrossDeckSecureInputHelperStop-" +
          std::to_wstring(session_id);
 }
 
@@ -2549,7 +2549,7 @@ std::string CrossDeskServiceHost::BuildStatusResponse(DWORD client_session_id) {
   std::string raw_interactive_stage = ResolveInteractiveStageLocked();
   std::string interactive_stage = EscapeJsonString(raw_interactive_stage);
   std::ostringstream stream;
-  stream << "{\"ok\":true,\"service\":\"CrossDeskService\""
+  stream << "{\"ok\":true,\"service\":\"CrossDeckService\""
          << ",\"active_session_id\":" << active_session_id_
          << ",\"process_session_id\":" << process_session_id_
          << ",\"session_locked\":" << (session_locked_ ? "true" : "false")
@@ -2846,7 +2846,7 @@ ServiceRegistrationState QueryCrossDeskServiceRegistration(
   if (config->dwStartType == SERVICE_DISABLED ||
       !std::filesystem::is_regular_file(expected, error) ||
       !std::filesystem::is_regular_file(
-          expected.parent_path() / L"crossdesk_session_helper.exe", error)) {
+          expected.parent_path() / L"crossdeck_session_helper.exe", error)) {
     return ServiceRegistrationState::repair_required;
   }
   return ServiceRegistrationState::current;
@@ -2909,7 +2909,7 @@ ServiceInstallResult InstallFromCommand(const std::wstring& binary_path) {
   std::error_code ec;
   if (!std::filesystem::is_regular_file(service, ec))
     return {ec ? static_cast<DWORD>(ec.value()) : ERROR_FILE_NOT_FOUND, "Check service executable"};
-  if (!std::filesystem::is_regular_file(service.parent_path() / L"crossdesk_session_helper.exe", ec))
+  if (!std::filesystem::is_regular_file(service.parent_path() / L"crossdeck_session_helper.exe", ec))
     return {ec ? static_cast<DWORD>(ec.value()) : ERROR_FILE_NOT_FOUND, "Check session helper"};
 
   // Wait out a concurrent CLI or the final handles of a previous uninstall.
@@ -2943,10 +2943,10 @@ int RunServiceInstallCommand(const std::wstring& binary_path) {
   // The installer captures console output even when the user log is unwritable.
   std::shared_ptr<spdlog::logger> logger;
   try {
-    PathManager paths("CrossDesk");
+    PathManager paths("CrossDeck");
     InitLogger(paths.GetLogPath(), "crossdesk-service-cli");
     logger = get_logger();
-    logger->info("Registering CrossDesk service");
+    logger->info("Registering CrossDeck service");
   } catch (const std::exception& error) {
     std::cerr << "Cannot open service command log: " << error.what() << '\n';
   }
@@ -2956,7 +2956,7 @@ int RunServiceInstallCommand(const std::wstring& binary_path) {
     if (logger) logger->error("{} failed, error={}", result.step, result.error);
     else std::cerr << result.step << " failed, error=" << result.error << '\n';
   } else {
-    if (logger) logger->info("CrossDesk service registered");
+    if (logger) logger->info("CrossDeck service registered");
     std::cout << "install ok\n";
   }
   return static_cast<int>(result.error);
@@ -2965,7 +2965,7 @@ int RunServiceInstallCommand(const std::wstring& binary_path) {
 int RunServicePurgeCommand(bool include_app_data) {
   // Never open a log sink in the directories being removed.
   platform::SingleInstanceGuard command, gui;
-  const auto service = platform::SiblingExecutablePath(L"crossdesk_service.exe");
+  const auto service = platform::SiblingExecutablePath(L"crossdeck_service.exe");
   std::string error;
   if (command.TryAcquire(platform::InstanceRole::kServiceCli, error) !=
           platform::InstanceResult::kAcquired ||
@@ -2974,13 +2974,13 @@ int RunServicePurgeCommand(bool include_app_data) {
       SharedHostIdentity::GuiPresent() ||
       QueryCrossDeskServiceRegistration(service.wstring()) !=
           ServiceRegistrationState::not_installed) {
-    std::cerr << "Close CrossDesk and remove its service before deleting the machine profile.\n";
+    std::cerr << "Close CrossDeck and remove its service before deleting the machine profile.\n";
     return 1;
   }
   const auto result = include_app_data
       ? RemoveUninstallData()
       : unattended_detail::RemovePrivateDirectory(UnattendedDataPath());
-  if (result) std::cerr << "Could not delete CrossDesk data (Win32 " << result << ").\n";
+  if (result) std::cerr << "Could not delete CrossDeck data (Win32 " << result << ").\n";
   return static_cast<int>(result);
 }
 
@@ -3020,7 +3020,7 @@ bool RepairCrossDeskService(const std::wstring& binary_path) {
   std::error_code error;
   if (!std::filesystem::is_regular_file(service_path, error) ||
       !std::filesystem::is_regular_file(
-          service_path.parent_path() / L"crossdesk_session_helper.exe", error)) {
+          service_path.parent_path() / L"crossdeck_session_helper.exe", error)) {
     LOG_ERROR("Service repair failed: service binaries missing");
     return false;
   }

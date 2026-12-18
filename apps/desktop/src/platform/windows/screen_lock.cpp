@@ -17,7 +17,7 @@
 
 namespace crossdesk {
 namespace {
-constexpr wchar_t kDisplaySleepClass[] = L"CrossDesk.DisplaySleep";
+constexpr wchar_t kDisplaySleepClass[] = L"CrossDeck.DisplaySleep";
 constexpr UINT_PTR kConfirmationTimer = 1;
 
 struct DisplaySleepWatch {

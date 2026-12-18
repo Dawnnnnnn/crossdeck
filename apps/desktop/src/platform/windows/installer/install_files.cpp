@@ -105,7 +105,7 @@ int Install(const fs::path& payload, const fs::path& root) {
   GUID id{};
   wchar_t uuid[40]{};
   if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, uuid, 40)) return kInstallFailed;
-  const auto work = root / (std::wstring(L".crossdesk-update-") + uuid);
+  const auto work = root / (std::wstring(L".crossdeck-update-") + uuid);
   std::vector<File> files;
   for (const auto& entry : fs::recursive_directory_iterator(payload)) {
     const auto relative = entry.path().lexically_relative(payload);
@@ -121,7 +121,7 @@ int Install(const fs::path& payload, const fs::path& root) {
                      work / (relative.filename().wstring() + L"." + index + L".old")});
   }
   const auto gui = std::find_if(files.begin(), files.end(), [&](const File& file) {
-    return file.target == root / L"CrossDesk.exe";
+    return file.target == root / L"CrossDeck.exe";
   });
   if (gui == files.end() || !fs::is_regular_file(payload / L"slint_cpp.dll"))
     throw std::runtime_error("Incomplete application payload");

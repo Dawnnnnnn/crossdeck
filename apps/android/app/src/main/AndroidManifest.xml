@@ -13,7 +13,7 @@
     <!-- Keep physical Back key events (device and scan code) available to the remote controller. -->
     <application android:name=".CrossDeskApplication" android:localeConfig="@xml/locales_config"
         android:enableOnBackInvokedCallback="false"
-        android:theme="@style/AppTheme" android:label="CrossDesk"
+        android:theme="@style/AppTheme" android:label="CrossDeck"
         android:icon="@mipmap/ic_launcher" android:allowBackup="false"
         android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules"

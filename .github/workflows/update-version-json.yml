@@ -56,7 +56,7 @@ jobs:
           PY
           mkdir -p release
           gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
-            --pattern 'crossdesk-*' --dir release
+            --pattern 'crossdeck-*' --dir release
           ls -lh release/
 
       - name: Sign and publish update-channel version.json

@@ -9,13 +9,13 @@ std::string LinuxUpdateDownloadUrl(const nlohmann::json& manifest,
                                    const VersionInfo& latest,
                                    const std::string& architecture,
                                    const std::filesystem::path& executable_dir) {
-  const std::string fallback = "https://github.com/Dawnnnnnn/crossdesk-enhance/releases";
+  const std::string fallback = "https://github.com/Dawnnnnnn/crossdeck/releases";
   if ((architecture != "amd64" && architecture != "arm64") ||
       executable_dir.empty()) {
     return fallback;
   }
 
-  std::string package_name = "crossdesk";
+  std::string package_name = "crossdeck";
   const auto marker = executable_dir / "package-name";
   std::error_code error;
   const bool has_marker = std::filesystem::exists(marker, error);
@@ -25,9 +25,9 @@ std::string LinuxUpdateDownloadUrl(const nlohmann::json& manifest,
     if (!std::getline(file, package_name)) return fallback;
   }
   std::string key = "linux-" + architecture;
-  if (package_name == "crossdesk-virtual-desktop-xfce") {
+  if (package_name == "crossdeck-virtual-desktop-xfce") {
     key += "-virtual-desktop-xfce";
-  } else if (package_name != "crossdesk") {
+  } else if (package_name != "crossdeck") {
     return fallback;
   }
 
@@ -43,7 +43,7 @@ std::string LinuxUpdateDownloadUrl(const nlohmann::json& manifest,
     const std::string filename = package_name + "-linux-" + architecture +
                                  "-v" + latest.version + ".deb";
     const std::string url =
-        "https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/v" +
+        "https://github.com/Dawnnnnnn/crossdeck/releases/download/v" +
         latest.version + "/" + filename;
     // Verify the variant in the asset name too, not just the manifest key.
     if (download.at("filename") == filename && download.at("url") == url) {

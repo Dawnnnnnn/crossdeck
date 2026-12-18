@@ -21,7 +21,7 @@ MicrophoneCapture::Permission MicrophoneCapture::CheckPermission(bool request) {
       }
       return Permission::pending;
     default:
-      error_ = "Allow CrossDesk to use the microphone in System Settings > Privacy & Security > Microphone.";
+      error_ = "Allow CrossDeck to use the microphone in System Settings > Privacy & Security > Microphone.";
       return Permission::denied;
   }
 }

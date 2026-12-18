@@ -402,7 +402,7 @@ bool ScreenCapturerWayland::CreatePortalSession() {
     return false;
   }
 
-  const std::string session_handle_token = MakeToken("crossdesk_session");
+  const std::string session_handle_token = MakeToken("crossdeck_session");
   std::string request_path;
   const bool ok = SendPortalRequestAndHandleResponse(
       dbus_connection_, kPortalRemoteDesktopInterface, "CreateSession",
@@ -416,7 +416,7 @@ bool ScreenCapturerWayland::CreatePortalSession() {
         AppendDictEntryString(&options, "session_handle_token",
                               session_handle_token);
         AppendDictEntryString(&options, "handle_token",
-                              MakeToken("crossdesk_req"));
+                              MakeToken("crossdeck_req"));
         dbus_message_iter_close_container(&iter, &options);
         return true;
       },
@@ -548,7 +548,7 @@ bool ScreenCapturerWayland::SelectPortalSource() {
         AppendDictEntryBool(&options, "multiple", false);
         AppendDictEntryUint32(&options, "cursor_mode", cursor_mode);
         AppendDictEntryString(&options, "handle_token",
-                              MakeToken("crossdesk_req"));
+                              MakeToken("crossdeck_req"));
         dbus_message_iter_close_container(&iter, &options);
         return true;
       },
@@ -626,7 +626,7 @@ bool ScreenCapturerWayland::SelectPortalDevices() {
                                          &options);
         AppendDictEntryUint32(&options, "types", WaylandPointerDeviceTypes(dbus_connection_));
         AppendDictEntryString(&options, "handle_token",
-                              MakeToken("crossdesk_req"));
+                              MakeToken("crossdeck_req"));
         dbus_message_iter_close_container(&iter, &options);
         return true;
       },
@@ -662,7 +662,7 @@ bool ScreenCapturerWayland::StartPortalSession() {
         dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
                                          &options);
         AppendDictEntryString(&options, "handle_token",
-                              MakeToken("crossdesk_req"));
+                              MakeToken("crossdeck_req"));
         dbus_message_iter_close_container(&iter, &options);
         return true;
       },

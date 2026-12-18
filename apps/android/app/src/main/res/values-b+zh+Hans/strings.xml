@@ -15,7 +15,7 @@
     <string name="text_23ebae95d26dfe5e" formatted="false">" 台设备"</string>
     <string name="text_a7f4dfd234a43b16" formatted="false">" 条 · "</string>
     <string name="text_2c894057fc526576" formatted="false">" 条未读"</string>
-    <string name="text_d0ac753c6681e578" formatted="false">"CrossDesk 远程连接"</string>
+    <string name="text_d0ac753c6681e578" formatted="false">"CrossDeck 远程连接"</string>
     <string name="text_0991c6fc1de4ffd6" formatted="false">"GNU GPL 第 3 版"</string>
     <string name="text_5ae7dc4079223967" formatted="false">"OpenFEC 告知"</string>
     <string name="text_69ad29820a259526" formatted="false">"OpenFEC 许可与源码"</string>
@@ -44,7 +44,7 @@
     <string name="text_2428420e407fe2e8" formatted="false">"共 "</string>
     <string name="text_d977c7568cc5201e" formatted="false">"共 {0} 条 · {1} 条未读"</string>
     <string name="text_52d25a9e30ba94f1" formatted="false">"关于"</string>
-    <string name="text_459c1e980c1c8ce2" formatted="false">"关于 CrossDesk"</string>
+    <string name="text_459c1e980c1c8ce2" formatted="false">"关于 CrossDeck"</string>
     <string name="text_390a95b65eb33052" formatted="false">"关于，有新版本"</string>
     <string name="text_3fd47edce45b3603" formatted="false">"关闭"</string>
     <string name="text_56a18c93e12fdc4e" formatted="false">"关闭控制栏"</string>
@@ -265,7 +265,7 @@
     <string name="text_dd6c465847af1b60" formatted="false">"访问密码错误，请重新输入"</string>
     <string name="text_defba1d2989bfab4" formatted="false">"证书校验失败 · 点击重试"</string>
     <string name="text_44f3d4d52347095a" formatted="false">"请先完成联网授权"</string>
-    <string name="text_2a07ca002bc5093d" formatted="false">"请在远端启用 CrossDesk 系统服务后重试"</string>
+    <string name="text_2a07ca002bc5093d" formatted="false">"请在远端启用 CrossDeck 系统服务后重试"</string>
     <string name="text_990fd23c62de5ccf" formatted="false">"请求超时，尚未确认电脑的隐私屏状态"</string>
     <string name="text_e5c8fa6dcf7b2a8b" formatted="false">"请等待当前文件发送完成"</string>
     <string name="text_9305d9d72b06110d" formatted="false">"请输入 1–65535 范围内的端口"</string>
@@ -552,6 +552,6 @@
     <string name="text_b2857363096ffd5e" formatted="false">"正在下载更新…"</string>
     <string name="text_10d4fb43153e08ea" formatted="false">"正在准备安装…"</string>
     <string name="text_c25686ae83767293" formatted="false">"更新包校验失败。请从官网下载安装。"</string>
-    <string name="text_64cd6fc7a7333370" formatted="false">"请允许 CrossDesk 安装未知应用，然后返回重试。"</string>
+    <string name="text_64cd6fc7a7333370" formatted="false">"请允许 CrossDeck 安装未知应用，然后返回重试。"</string>
     <string name="text_d1e5056462f19dab" formatted="false">"更新未完成，可重试或手动安装。"</string>
 </resources>

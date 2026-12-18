@@ -15,7 +15,7 @@
     <string name="text_23ebae95d26dfe5e" formatted="false">" 臺裝置"</string>
     <string name="text_a7f4dfd234a43b16" formatted="false">" 條 · "</string>
     <string name="text_2c894057fc526576" formatted="false">" 條未讀"</string>
-    <string name="text_d0ac753c6681e578" formatted="false">"CrossDesk 遠端連線"</string>
+    <string name="text_d0ac753c6681e578" formatted="false">"CrossDeck 遠端連線"</string>
     <string name="text_0991c6fc1de4ffd6" formatted="false">"GNU GPL 第 3 版"</string>
     <string name="text_5ae7dc4079223967" formatted="false">"OpenFEC 告知"</string>
     <string name="text_69ad29820a259526" formatted="false">"OpenFEC 許可與原始碼"</string>
@@ -44,7 +44,7 @@
     <string name="text_2428420e407fe2e8" formatted="false">"共 "</string>
     <string name="text_d977c7568cc5201e" formatted="false">"共 {0} 條 · {1} 條未讀"</string>
     <string name="text_52d25a9e30ba94f1" formatted="false">"關於"</string>
-    <string name="text_459c1e980c1c8ce2" formatted="false">"關於 CrossDesk"</string>
+    <string name="text_459c1e980c1c8ce2" formatted="false">"關於 CrossDeck"</string>
     <string name="text_390a95b65eb33052" formatted="false">"關於，有新版本"</string>
     <string name="text_3fd47edce45b3603" formatted="false">"關閉"</string>
     <string name="text_56a18c93e12fdc4e" formatted="false">"關閉控制欄"</string>
@@ -265,7 +265,7 @@
     <string name="text_dd6c465847af1b60" formatted="false">"訪問密碼錯誤，請重新輸入"</string>
     <string name="text_defba1d2989bfab4" formatted="false">"證書校驗失敗 · 點選重試"</string>
     <string name="text_44f3d4d52347095a" formatted="false">"請先完成聯網授權"</string>
-    <string name="text_2a07ca002bc5093d" formatted="false">"請在遠端啟用 CrossDesk 系統服務後重試"</string>
+    <string name="text_2a07ca002bc5093d" formatted="false">"請在遠端啟用 CrossDeck 系統服務後重試"</string>
     <string name="text_990fd23c62de5ccf" formatted="false">"請求超時，尚未確認電腦的隱私屏狀態"</string>
     <string name="text_e5c8fa6dcf7b2a8b" formatted="false">"請等待當前檔案傳送完成"</string>
     <string name="text_9305d9d72b06110d" formatted="false">"請輸入 1–65535 範圍內的埠"</string>
@@ -552,6 +552,6 @@
     <string name="text_b2857363096ffd5e" formatted="false">"正在下載更新…"</string>
     <string name="text_10d4fb43153e08ea" formatted="false">"正在準備安裝…"</string>
     <string name="text_c25686ae83767293" formatted="false">"更新套件驗證失敗。請從官網下載安裝。"</string>
-    <string name="text_64cd6fc7a7333370" formatted="false">"請允許 CrossDesk 安裝未知應用程式，然後返回重試。"</string>
+    <string name="text_64cd6fc7a7333370" formatted="false">"請允許 CrossDeck 安裝未知應用程式，然後返回重試。"</string>
     <string name="text_d1e5056462f19dab" formatted="false">"更新未完成，可重試或手動安裝。"</string>
 </resources>

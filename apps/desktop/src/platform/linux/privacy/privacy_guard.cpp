@@ -320,7 +320,7 @@ class NativePrivacy {
       error = "Cannot identify X11 remote input devices";
       return false;
     }
-    selection_ = XInternAtom(display_, "_CROSSDESK_PRIVACY_GUARD", False);
+    selection_ = XInternAtom(display_, "_CROSSDECK_PRIVACY_GUARD", False);
     std::array<unsigned char, XIMaskLen(XI_LASTEVENT)> bits{};
     XISetMask(bits.data(), XI_RawKeyPress);
     XISetMask(bits.data(), XI_RawKeyRelease);
@@ -484,7 +484,7 @@ class NativePrivacy {
     XUngrabServer(display_);
     XSync(display_, False);
     if (!owner_ || XGetSelectionOwner(display_, selection_) != owner_) {
-      error = "Another CrossDesk instance owns Linux privacy protection";
+      error = "Another CrossDeck instance owns Linux privacy protection";
       return false;
     }
     reply_.recovered = false;

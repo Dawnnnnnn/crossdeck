@@ -22,7 +22,7 @@ int main() {
     return 1;
   const auto root =
       std::filesystem::temp_directory_path() /
-      (L"crossdesk-unattended-test-" + std::to_wstring(GetCurrentProcessId()));
+      (L"crossdeck-unattended-test-" + std::to_wstring(GetCurrentProcessId()));
   struct Cleanup {
     std::filesystem::path path;
     ~Cleanup() {

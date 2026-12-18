@@ -467,7 +467,7 @@ namespace unattended_detail {
 
 DWORD RemoveCrossDeskAppData(const std::filesystem::path& app_data) {
   if (!app_data.is_absolute()) return ERROR_INVALID_NAME;
-  return RemoveProfileEntry(app_data / L"CrossDesk", false);
+  return RemoveProfileEntry(app_data / L"CrossDeck", false);
 }
 
 DWORD RemovePrivateDirectory(const std::filesystem::path& root) {

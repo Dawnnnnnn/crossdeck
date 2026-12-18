@@ -634,7 +634,7 @@ struct Mobile {
         this.ValueRow(tr("版本"), this.state.version)
         this.SettingRow(tr("复制诊断 ID"), '', () => this.controller?.copyDiagnostics(false))
         this.SettingRow(tr("复制最近故障信息"), '', () => this.controller?.copyDiagnostics(true))
-        if (this.state.update) { this.Rule(); this.SettingRow(tr("新版本可用"), `v${this.state.update}`, () => this.controller?.platform.openLink('https://github.com/Dawnnnnnn/crossdesk-enhance/releases')) }
+        if (this.state.update) { this.Rule(); this.SettingRow(tr("新版本可用"), `v${this.state.update}`, () => this.controller?.platform.openLink('https://github.com/Dawnnnnnn/crossdeck/releases')) }
         if (this.state.updateStatus) { this.Footer(this.state.updateStatus) }
         this.Rule()
         this.Action(tr("检查更新"), () => this.controller?.checkLocal(true))

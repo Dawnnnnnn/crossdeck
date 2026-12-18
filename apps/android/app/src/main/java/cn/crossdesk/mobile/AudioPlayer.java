@@ -19,7 +19,7 @@ final class AudioPlayer implements AutoCloseable {
     private boolean enabled = true;
     private volatile boolean closed;
     private volatile long generation;
-    private final Thread thread = new Thread(this::play, "CrossDesk audio");
+    private final Thread thread = new Thread(this::play, "CrossDeck audio");
 
     AudioPlayer() { thread.start(); }
 

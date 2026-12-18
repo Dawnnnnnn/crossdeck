@@ -7,11 +7,11 @@ import org.json.JSONObject;
 
 record AppUpdatePackage(String version, String url, long size, String sha256) {
     private static final String DOWNLOAD_BASE =
-            "https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/";
+            "https://github.com/Dawnnnnnn/crossdeck/releases/download/";
     private static final long MAX_BYTES = 256L * 1024 * 1024;
     private static final Pattern VERSION = Pattern.compile("[0-9]+(?:\\.[0-9]+){1,3}(?:-[0-9]+){0,2}");
     private static final Pattern SHA256 = Pattern.compile("[0-9a-f]{64}");
-    private static final Pattern TAG = Pattern.compile("v[0-9]+(?:\\.[0-9]+){1,3}(?:-[0-9]+){0,2}");
+    private static final Pattern TAG = Pattern.compile("(?:android-)?v[0-9]+(?:\\.[0-9]+){1,3}(?:-[0-9]+){0,2}");
 
     static AppUpdatePackage fromManifest(byte[] data, String version) {
         try {
@@ -20,7 +20,7 @@ record AppUpdatePackage(String version, String url, long size, String sha256) {
             String artifactVersion = entry.optString("version");
             if (artifactVersion.length() > 63 || !VERSION.matcher(artifactVersion).matches()) return null;
             String filename = entry.optString("filename");
-            String signedName = "crossdesk-android-arm64-v" + artifactVersion + ".apk";
+            String signedName = "crossdeck-android-arm64-v" + artifactVersion + ".apk";
             if (!signedName.equals(filename)) return null;
             String url = entry.optString("url");
             if (!url.startsWith(DOWNLOAD_BASE) || !url.endsWith("/" + filename)) return null;

@@ -287,7 +287,7 @@ void LocalHostChannel::SetConnected(bool connected) {
 }
 
 void LocalHostChannel::Run() {
-  auto name = L"\\\\.\\pipe\\CrossDesk.Host." + std::to_wstring(session_);
+  auto name = L"\\\\.\\pipe\\CrossDeck.Host." + std::to_wstring(session_);
   if (lane_key_) name += L".Data." + std::to_wstring(lane_key_);
   std::string last_auth_error;
   const auto deadline = GetTickCount64() + 5000;

@@ -51,12 +51,12 @@
     },
     {
       "id": "crossdesk",
-      "name": "CrossDesk",
+      "name": "CrossDeck",
       "version": "application source",
       "license": "GPL-3.0-only",
       "source": {
         "kind": "repository",
-        "url": "https://github.com/kunkundi/crossdesk",
+        "url": "https://github.com/Dawnnnnnn/crossdeck",
         "revision": null
       },
       "documents": [

@@ -337,7 +337,7 @@ napi_value Start(napi_env env, napi_callback_info info) {
       slint::cbindgen_private::crossdesk_slint_set_system_dark(Environment().value("dark", false));
       // GuiRuntime constructs worker controllers before Run(). They may log
       // immediately, so select an app-writable directory before construction.
-      crossdesk::InitLogger(crossdesk::platform::GetLogPath("CrossDesk").string());
+      crossdesk::InitLogger(crossdesk::platform::GetLogPath("CrossDeck").string());
       crossdesk::GuiApplication app;
       app.Run(Environment().value("loginLaunch", false));
       Emit({{"op", "exit"}});

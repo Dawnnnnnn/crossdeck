@@ -1903,7 +1903,7 @@ int GuiApplication::Run(bool login_launch) {
   std::string activation_error;
   activation_receiver->Start(activation_error);
 #endif
-  path_manager_ = std::make_unique<PathManager>("CrossDesk");
+  path_manager_ = std::make_unique<PathManager>("CrossDeck");
   if (!path_manager_) {
     return -1;
   }
@@ -1950,7 +1950,7 @@ int GuiApplication::Run(bool login_launch) {
       platform::WindowsRuntimeDaemon::Instance().Shutdown(false);
       if (!login_launch) {
         std::wstring text =
-            L"CrossDesk could not attach to the shared machine identity.\n\n";
+            L"CrossDeck could not attach to the shared machine identity.\n\n";
         if (!identity_error.empty()) {
           const int needed = MultiByteToWideChar(
               CP_UTF8, 0, identity_error.data(),
@@ -1963,8 +1963,8 @@ int GuiApplication::Run(bool login_launch) {
             text += L"Reason: " + wide_error + L"\n\n";
           }
         }
-        text += L"Correct the reported problem, then open CrossDesk again.";
-        MessageBoxW(nullptr, text.c_str(), L"CrossDesk",
+        text += L"Correct the reported problem, then open CrossDeck again.";
+        MessageBoxW(nullptr, text.c_str(), L"CrossDeck",
                     MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
       }
       return -1;
@@ -1976,7 +1976,7 @@ int GuiApplication::Run(bool login_launch) {
   StartMacPermissionMigration(false);
 #endif
 
-  LOG_INFO("CrossDesk version: {} (Slint UI)", CROSSDESK_VERSION);
+  LOG_INFO("CrossDeck version: {} (Slint UI)", CROSSDESK_VERSION);
 
   strncpy(signal_server_ip_self_, config_center_->GetSignalServerHost().c_str(),
           sizeof(signal_server_ip_self_) - 1);
@@ -2002,7 +2002,7 @@ int GuiApplication::Run(bool login_launch) {
       const auto message = localization::Literal(
           "无法加载或保存设备身份。请检查以下目录及其读写权限，然后重新打开 CrossDesk。",
           static_cast<int>(config_center_->GetLanguage())) + "\n\n" + cache_path_;
-      SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "CrossDesk", message.c_str(), nullptr);
+      SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "CrossDeck", message.c_str(), nullptr);
     }
     return -1;
   }
@@ -2099,7 +2099,7 @@ int GuiApplication::Run(bool login_launch) {
     session_cleanup_queue_.Stop();
     while (!StopInstalledServiceForTrayExit()) {
       const auto message = localization::GetTrayServiceStopError(localization_language_index_);
-      if (MessageBoxW(nullptr, message, L"CrossDesk",
+      if (MessageBoxW(nullptr, message, L"CrossDeck",
                       MB_RETRYCANCEL | MB_ICONERROR | MB_SETFOREGROUND) != IDRETRY) break;
     }
   }
@@ -2170,7 +2170,7 @@ bool GuiApplication::InitializeSDL() {
 #ifdef _WIN32
   // Slint owns the visible windows. SDL needs a window of its own to take
   // ownership of the Win32 clipboard. SDL_Quit destroys it with the video driver.
-  if (!SDL_CreateWindow("CrossDesk Clipboard", 1, 1, SDL_WINDOW_HIDDEN)) {
+  if (!SDL_CreateWindow("CrossDeck Clipboard", 1, 1, SDL_WINDOW_HIDDEN)) {
     LOG_WARN("Failed to create clipboard owner window: {}", SDL_GetError());
   }
 #endif
@@ -2243,9 +2243,9 @@ void GuiApplication::InitializeUi() {
     wayland_display_guard.emplace("WAYLAND_DISPLAY");
     wayland_socket_guard.emplace("WAYLAND_SOCKET");
   }
-  // Match crossdesk.desktop even when the Debian launcher runs crossdesk-bin.
+  // Match crossdeck.desktop even when the Debian launcher runs crossdeck-bin.
   // Set this before creating any windows so X11 and Wayland share the same id.
-  slint::set_xdg_app_id("crossdesk");
+  slint::set_xdg_app_id("crossdeck");
 #endif
   ui_ = std::make_unique<SlintUi>();
 #ifdef _WIN32
@@ -2565,19 +2565,19 @@ void GuiApplication::InitializeSystemTray() {
   ui_->tray = std::make_unique<WinTray>(
       std::move(show_window), std::move(hide_window),
       std::move(open_settings), std::move(exit_app), LoadSlintTrayIcon(),
-      L"CrossDesk", localization_language_index_);
+      L"CrossDeck", localization_language_index_);
 #elif defined(__APPLE__)
   ui_->tray = std::make_unique<MacTray>(
       std::move(show_window), std::move(hide_window), std::move(open_settings),
-      std::move(exit_app), "CrossDesk", localization_language_index_);
+      std::move(exit_app), "CrossDeck", localization_language_index_);
 #elif defined(__OHOS__)
   ui_->tray = std::make_unique<HarmonyTray>(
       std::move(show_window), std::move(hide_window), std::move(open_settings),
-      std::move(exit_app), "CrossDesk", localization_language_index_);
+      std::move(exit_app), "CrossDeck", localization_language_index_);
 #elif (defined(__linux__) && !defined(__OHOS__))
   ui_->tray = std::make_unique<LinuxTray>(
       std::move(show_window), std::move(hide_window),
-      std::move(open_settings), std::move(exit_app), "CrossDesk",
+      std::move(open_settings), std::move(exit_app), "CrossDeck",
       localization_language_index_);
 #endif
 #endif
@@ -3324,7 +3324,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     const std::string link(url);
     if (link.starts_with("https://")) OpenUrl(link);
   });
-  main->on_open_website([this] { OpenUrl("https://crossdesk.cn"); });
+  main->on_open_website([this] { OpenUrl("https://github.com/Dawnnnnnn/crossdeck"); });
   main->on_prepare_vb_cable([this] {
 #ifdef _WIN32
     std::lock_guard lock(incoming_microphone_mutex_);
@@ -3332,7 +3332,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
 #endif
   });
   main->on_open_feedback_github([this, main] {
-    if (!OpenUrl("https://github.com/kunkundi/crossdesk/issues/new/choose")) {
+    if (!OpenUrl("https://github.com/Dawnnnnnn/crossdeck/issues/new/choose")) {
       main->set_feedback_succeeded(false);
       main->set_feedback_status(UiText(localization::Literal(
           "无法打开浏览器，请访问 GitHub 项目页面。", localization_language_index_)));
@@ -4421,7 +4421,7 @@ void GuiApplication::Tick() {
         ui_->main_activation_attempts = 0;
     } else {
       if (!ui_->x11_focus_display) ui_->x11_focus_display = XOpenDisplay(nullptr);
-      if (X11ActivateWindow(ui_->x11_focus_display, "CrossDesk"))
+      if (X11ActivateWindow(ui_->x11_focus_display, "CrossDeck"))
         ui_->main_activation_attempts = 0;
     }
     if (ui_->main_activation_attempts == 0) ui_->main_activation_token.clear();
@@ -5961,7 +5961,7 @@ void GuiApplication::SyncXWaylandWindowActivation() {
   const auto pid = active_window ? X11GetWindowProcessId(display, active_window) : std::nullopt;
   const auto title = active_window && (!pid || *pid == static_cast<unsigned long>(getpid()))
                          ? X11WindowTitle(display, active_window) : std::string{};
-  ui_->main->set_window_active(title == "CrossDesk");
+  ui_->main->set_window_active(title == "CrossDeck");
   const bool wall_active = title == std::string(ui_->wall->get_window_title());
   ui_->wall->set_window_active(wall_active);
   SyncGalleryInputFocus();
@@ -6395,7 +6395,7 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
     view.endpoint = FormatPeerId(view.session->remote_id_.c_str());
   }
 #if defined(__linux__) && !defined(__OHOS__)
-  stream->window().set_xdg_app_id("crossdesk-remote-control");
+  stream->window().set_xdg_app_id("crossdeck-remote-control");
   ui_->ConfigureLinuxTitlebar(stream, use_x11_custom_titlebar_);
 #endif
 #if defined(_WIN32)
@@ -6558,7 +6558,7 @@ void GuiApplication::BindDisplayWindowInput(StreamView& view, int slot) {
 #if defined(_WIN32)
   InitializeWindowsStreamTitlebar(window);
 #elif defined(__linux__) && !defined(__OHOS__)
-  window->window().set_xdg_app_id("crossdesk-remote-control");
+  window->window().set_xdg_app_id("crossdeck-remote-control");
   ui_->ConfigureLinuxTitlebar(window, use_x11_custom_titlebar_);
   window->on_stream_title_drag([&display](int phase, float x, float y) {
     DragWindow(display.window, phase, x, y, display.drag);
@@ -6884,7 +6884,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   auto& stream = view.window;
   const auto& props = view.session;
   const auto name = SessionDisplayName(props->remote_id_);
-  auto title = "CrossDesk — " + (name.empty() ? view.endpoint : name + " (" + view.endpoint + ")");
+  auto title = "CrossDeck — " + (name.empty() ? view.endpoint : name + " (" + view.endpoint + ")");
   if (view.endpoint_window_number > 1) title += " #" + std::to_string(view.endpoint_window_number);
   stream->set_session_title(UiText(title));
 #if _WIN32
@@ -9686,7 +9686,7 @@ std::string GuiApplication::DiagnosticReport(bool failure) const {
   char report[2048]{};
   if (MiniRtcReadDiagnosticReport(DiagnosticDirectory().c_str(), host.c_str(), port,
                                   failure, report, sizeof(report)) != 0) return {};
-  return std::string("CrossDesk ") + CROSSDESK_VERSION + " (" + SDL_GetPlatform() + ")\n" + report;
+  return std::string("CrossDeck ") + CROSSDESK_VERSION + " (" + SDL_GetPlatform() + ")\n" + report;
 }
 
 void GuiApplication::ExportDiagnosticLogs(bool gallery_window) {
@@ -9761,7 +9761,7 @@ void GuiApplication::SaveDiagnosticLogs(std::string path) {
           if (check_exists && std::filesystem::exists(destination))
             return feedback::ExportResult{feedback::ExportError::write_failed};
 #ifdef _WIN32
-          directories.user_profile = platform::GetLogPath("CrossDesk");
+          directories.user_profile = platform::GetLogPath("CrossDeck");
 #endif
           get_logger()->flush();
           return feedback::ExportDiagnostics(directories, destination, CROSSDESK_VERSION);

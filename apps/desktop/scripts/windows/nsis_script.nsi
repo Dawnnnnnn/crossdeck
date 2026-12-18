@@ -10,19 +10,19 @@
 Unicode true
 
 ; Installer initial constants
-!define PRODUCT_NAME "CrossDesk"
+!define PRODUCT_NAME "CrossDeck"
 !define PRODUCT_VERSION "${VERSION}"
 !define PRODUCT_VERSION_NUMERIC "${VERSION_NUMERIC}"
-!define PRODUCT_PUBLISHER "CrossDesk"
-!define PRODUCT_WEB_SITE "https://www.crossdesk.cn/"
-!define APP_NAME "CrossDesk"
-!define UNINSTALL_REG_KEY "CrossDesk"
-!define UNLOCK_CLSID "{FBEC31A3-7425-4EB0-9A95-C0F61B79CF3A}"
+!define PRODUCT_PUBLISHER "CrossDeck"
+!define PRODUCT_WEB_SITE "https://github.com/Dawnnnnnn/crossdeck"
+!define APP_NAME "CrossDeck"
+!define UNINSTALL_REG_KEY "CrossDeck"
+!define UNLOCK_CLSID "{7A4C9E21-5B3F-4D82-8E14-9C6A2F0D3B7E}"
 !define UNLOCK_PROVIDER "Software\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\${UNLOCK_CLSID}"
 !define UNLOCK_COM "Software\Classes\CLSID\${UNLOCK_CLSID}"
-!define UNLOCK_DLL "$SYSDIR\crossdesk_unlock.dll"
-!define PRODUCT_SERVICE_NAME "CrossDeskService"
-!define REPAIR_FILENAME "Repair-CrossDesk-Service.cmd"
+!define UNLOCK_DLL "$SYSDIR\crossdeck_unlock.dll"
+!define PRODUCT_SERVICE_NAME "CrossDeckService"
+!define REPAIR_FILENAME "Repair-CrossDeck-Service.cmd"
 Var DriverName
 
 ; Installer icon path
@@ -107,28 +107,34 @@ Function .onInit
         ${EndIf}
     !endif
     ${GetParameters} $0
-    ClearErrors
-    ${GetOptions} $0 "/CROSSDESK_UPDATE" $1
     StrCpy $UpdateMode 0
+    ClearErrors
+    ${GetOptions} $0 "/CROSSDECK_UPDATE" $1
     ${IfNot} ${Errors}
         StrCpy $UpdateMode 1
+    ${Else}
+        ClearErrors
+        ${GetOptions} $0 "/CROSSDESK_UPDATE" $1
+        ${IfNot} ${Errors}
+            StrCpy $UpdateMode 1
+        ${EndIf}
     ${EndIf}
 FunctionEnd
 
 Name "${PRODUCT_NAME} ${PRODUCT_VERSION}"
-OutFile "crossdesk-win-${TARGET_ARCH}-${PRODUCT_VERSION}.exe"
+OutFile "crossdeck-win-${TARGET_ARCH}-${PRODUCT_VERSION}.exe"
 VIProductVersion "${PRODUCT_VERSION_NUMERIC}"
-VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "CrossDesk"
-VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "CrossDesk Installer"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "CrossDeck"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "CrossDeck Installer"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${PRODUCT_VERSION}"
-VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Copyright (C) CrossDesk contributors"
-VIAddVersionKey /LANG=${LANG_ENGLISH} "OriginalFilename" "crossdesk-win-${TARGET_ARCH}-${PRODUCT_VERSION}.exe"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Copyright (C) CrossDeck contributors"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "OriginalFilename" "crossdeck-win-${TARGET_ARCH}-${PRODUCT_VERSION}.exe"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "${PRODUCT_NAME}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${PRODUCT_VERSION}"
 !if "${TARGET_ARCH}" == "x64"
-    InstallDir "$PROGRAMFILES64\CrossDesk"
+    InstallDir "$PROGRAMFILES64\CrossDeck"
 !else
-    InstallDir "$PROGRAMFILES\CrossDesk"
+    InstallDir "$PROGRAMFILES\CrossDeck"
 !endif
 InstallDirRegKey HKCU "Software\${PRODUCT_NAME}" "InstallDir"
 ShowInstDetails show
@@ -136,7 +142,7 @@ ShowInstDetails show
 ; Keep a single installer or uninstaller in the file replacement and service
 ; registration steps. Windows releases this handle when the process exits.
 !macro LockInstallation
-    System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Global\CrossDeskInstaller") p .r0 ?e'
+    System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Global\CrossDeckInstaller") p .r0 ?e'
     Pop $1
     ${If} $0 = 0
     ${OrIf} $1 = 183
@@ -154,8 +160,8 @@ Section "MainSection"
     ${If} $UpdateMode = 1
         Goto installApp
     ${EndIf}
-    ; Check if CrossDesk is running
-    StrCpy $1 "CrossDesk.exe"
+    ; Check if CrossDeck is running
+    StrCpy $1 "CrossDeck.exe"
     
     nsProcess::_FindProcess "$1"
     Pop $R0
@@ -182,17 +188,17 @@ installApp:
     SetOutPath "$PLUGINSDIR"
     SetOverwrite on
     AllowSkipFiles off
-    File "${APP_BUILD_DIR}\crossdesk_install_files.exe"
+    File "${APP_BUILD_DIR}\crossdeck_install_files.exe"
     SetOutPath "$PLUGINSDIR\payload"
-    File /oname=CrossDesk.exe "${APP_BUILD_DIR}\crossdesk.exe"
+    File /oname=CrossDeck.exe "${APP_BUILD_DIR}\CrossDeck.exe"
     File "${APP_BUILD_DIR}\slint_cpp.dll"
-    File "${APP_BUILD_DIR}\crossdesk_updater.exe"
-    File "${APP_BUILD_DIR}\crossdesk_service.exe"
-    File "${APP_BUILD_DIR}\crossdesk_session_helper.exe"
+    File "${APP_BUILD_DIR}\crossdeck_updater.exe"
+    File "${APP_BUILD_DIR}\crossdeck_service.exe"
+    File "${APP_BUILD_DIR}\crossdeck_session_helper.exe"
     File "/oname=${REPAIR_FILENAME}" "${REPAIR_SCRIPT}"
-    File "${APP_BUILD_DIR}\crossdesk_privacy_cursor_helper.exe"
-    File "${APP_BUILD_DIR}\crossdesk_privacy_window.dll"
-    File /x crossdesk_unlock.dll /x crossdesk_privacy_window.dll /x slint_cpp.dll "${APP_BUILD_DIR}\*.dll"
+    File "${APP_BUILD_DIR}\crossdeck_privacy_cursor_helper.exe"
+    File "${APP_BUILD_DIR}\crossdeck_privacy_window.dll"
+    File /x crossdeck_unlock.dll /x crossdeck_privacy_window.dll /x slint_cpp.dll "${APP_BUILD_DIR}\*.dll"
     File /r "${APP_BUILD_DIR}\usbmmidd_v2"
     File "${APP_BUILD_DIR}\VBCABLE_Driver_Pack46.zip"
     ClearErrors
@@ -203,7 +209,7 @@ installApp:
     ${If} ${RunningX64}
         SetRegView 64
     ${EndIf}
-    ReadRegDWORD $UnattendedBeforeInstall HKLM "Software\CrossDesk\Unattended" "Enabled"
+    ReadRegDWORD $UnattendedBeforeInstall HKLM "Software\CrossDeck\Unattended" "Enabled"
     SetRegView 32
     ${If} $UpdateMode = 0
         Call RememberRunningService
@@ -214,7 +220,7 @@ installApp:
     ClearErrors
     CreateDirectory "$INSTDIR"
     IfErrors install_files_failed
-    nsExec::ExecToLog '"$PLUGINSDIR\crossdesk_install_files.exe" "$INSTDIR\."'
+    nsExec::ExecToLog '"$PLUGINSDIR\crossdeck_install_files.exe" "$INSTDIR\."'
     Pop $0
     StrCmp $0 "0" files_installed
     StrCmp $0 "43" install_files_failed
@@ -242,7 +248,7 @@ files_installed:
     ; Publish the repair entry before service registration or verification can fail.
     SetShellVarContext all
     !insertmacro RemoveRepairShortcuts
-    CreateShortCut "$SMPROGRAMS\$(RepairShortcut).lnk" "$INSTDIR\${REPAIR_FILENAME}" "" "$INSTDIR\CrossDesk.exe"
+    CreateShortCut "$SMPROGRAMS\$(RepairShortcut).lnk" "$INSTDIR\${REPAIR_FILENAME}" "" "$INSTDIR\CrossDeck.exe"
     SetShellVarContext current
 
     ; LogonUI loads this DLL as SYSTEM. Always use the native, protected
@@ -268,7 +274,7 @@ files_installed:
     ; Import the previous user's startup preference after installing service
     ; binaries. The migration CLI also runs during a silent updater install.
     ClearErrors
-    ExecWait '"$INSTDIR\CrossDesk.exe" --autostart-migrate' $0
+    ExecWait '"$INSTDIR\CrossDeck.exe" --autostart-migrate' $0
     ${If} ${Errors}
     ${OrIf} $0 != 0
         DetailPrint "$(RetryAutostart)"
@@ -283,7 +289,7 @@ files_installed:
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_REG_KEY}" "InstallLocation" "$INSTDIR"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_REG_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_REG_KEY}" "URLInfoAbout" "${PRODUCT_WEB_SITE}"
-    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_REG_KEY}" "DisplayIcon" "$INSTDIR\CrossDesk.exe"
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_REG_KEY}" "DisplayIcon" "$INSTDIR\CrossDeck.exe"
     WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_REG_KEY}" "NoModify" 1
     WriteRegDWORD HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\${UNINSTALL_REG_KEY}" "NoRepair" 1
     WriteRegStr HKCU "Software\${PRODUCT_NAME}" "InstallDir" "$INSTDIR"
@@ -305,16 +311,16 @@ SectionEnd
 
 Section -AdditionalIcons
     ; Desktop shortcut
-    CreateShortCut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\CrossDesk.exe" "" "$INSTDIR\CrossDesk.exe"
+    CreateShortCut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\CrossDeck.exe" "" "$INSTDIR\CrossDeck.exe"
 
     ; Start menu shortcut
-    CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}.lnk" "$INSTDIR\CrossDesk.exe" "" "$INSTDIR\CrossDesk.exe"
+    CreateShortCut "$SMPROGRAMS\${PRODUCT_NAME}.lnk" "$INSTDIR\CrossDeck.exe" "" "$INSTDIR\CrossDeck.exe"
 SectionEnd
 
 Section "Uninstall"
     !insertmacro LockInstallation
-    ; Check if CrossDesk is running
-    StrCpy $1 "CrossDesk.exe"
+    ; Check if CrossDeck is running
+    StrCpy $1 "CrossDeck.exe"
     
     nsProcess::_FindProcess "$1"
     Pop $R0
@@ -337,7 +343,7 @@ cancelUninstall:
 
 uninstallApp:
     ; A damaged installation may not be able to load the GUI's Slint DLL.
-    nsExec::ExecToLog '"$INSTDIR\crossdesk_service.exe" --autostart-uninstall'
+    nsExec::ExecToLog '"$INSTDIR\crossdeck_service.exe" --autostart-uninstall'
     Pop $0
     ${If} $0 S!= "0"
         MessageBox MB_ICONEXCLAMATION|MB_OK "$(RemoveAutostartFailed)" /SD IDOK
@@ -365,7 +371,7 @@ uninstallApp:
 
     Call un.UnregisterInstalledService
     ${If} $PurgeLocalData == ${BST_CHECKED}
-        nsExec::ExecToLog '"$INSTDIR\crossdesk_service.exe" --purge-local-data'
+        nsExec::ExecToLog '"$INSTDIR\crossdeck_service.exe" --purge-local-data'
         Pop $0
         ${If} $0 S!= "0"
             MessageBox MB_ICONSTOP|MB_OK "$(PurgeFailed)" /SD IDOK
@@ -376,12 +382,12 @@ uninstallApp:
     Call un.RemoveUsbmmiddDriver
 
     ; Delete main executable and uninstaller
-    Delete "$INSTDIR\CrossDesk.exe"
-    Delete "$INSTDIR\crossdesk_updater.exe"
-    Delete "$INSTDIR\crossdesk_service.exe"
-    Delete "$INSTDIR\crossdesk_session_helper.exe"
-    Delete "$INSTDIR\crossdesk_privacy_cursor_helper.exe"
-    Delete "$INSTDIR\crossdesk_privacy_window.dll"
+    Delete "$INSTDIR\CrossDeck.exe"
+    Delete "$INSTDIR\crossdeck_updater.exe"
+    Delete "$INSTDIR\crossdeck_service.exe"
+    Delete "$INSTDIR\crossdeck_session_helper.exe"
+    Delete "$INSTDIR\crossdeck_privacy_cursor_helper.exe"
+    Delete "$INSTDIR\crossdeck_privacy_window.dll"
     Delete "$INSTDIR\uninstall.exe"
 
     ; Leave the install directory before removing it
@@ -413,7 +419,7 @@ Function InstallUnlockComponent
     GetTempFileName $0 "$SYSDIR"
     IfErrors done
     SetOverwrite try
-    File "/oname=$0" "${APP_BUILD_DIR}\crossdesk_unlock.dll"
+    File "/oname=$0" "${APP_BUILD_DIR}\crossdeck_unlock.dll"
     SetOverwrite lastused
     IfErrors cleanup
 
@@ -422,7 +428,7 @@ Function InstallUnlockComponent
     System::Call 'kernel32::MoveFileExW(w r0, w "${UNLOCK_DLL}.pending", i 9) i .r1 ?e'
     Pop $2
     ${If} $1 = 0
-        DetailPrint "crossdesk_unlock.dll (stage, Win32 $2)"
+        DetailPrint "crossdeck_unlock.dll (stage, Win32 $2)"
         Goto cleanup
     ${EndIf}
     StrCpy $0 "${UNLOCK_DLL}.pending"
@@ -432,13 +438,13 @@ Function InstallUnlockComponent
         ClearErrors
         WriteRegStr HKLM "${UNLOCK_COM}\InprocServer32" "" "${UNLOCK_DLL}"
         WriteRegStr HKLM "${UNLOCK_COM}\InprocServer32" "ThreadingModel" "Apartment"
-        WriteRegStr HKLM "${UNLOCK_PROVIDER}" "" "CrossDesk"
+        WriteRegStr HKLM "${UNLOCK_PROVIDER}" "" "CrossDeck"
         IfErrors done
         StrCpy $UnlockSetupResult 0
         Return
     ${EndIf}
 
-    DetailPrint "crossdesk_unlock.dll (replace, Win32 $2)"
+    DetailPrint "crossdeck_unlock.dll (replace, Win32 $2)"
     ; A mapped image can report ACCESS_DENIED on rename. Check for a real
     ; sharing conflict without writing, truncating or changing permissions.
     ${If} $2 = 5
@@ -465,7 +471,7 @@ Function InstallUnlockComponent
         StrCpy $UnlockSetupResult 3010
         Return
     ${EndIf}
-    DetailPrint "crossdesk_unlock.dll (defer, Win32 $2)"
+    DetailPrint "crossdeck_unlock.dll (defer, Win32 $2)"
 cleanup:
     Delete "$0"
 done:
@@ -476,7 +482,7 @@ FunctionEnd
     StrCpy $DriverName "${name}"
     DetailPrint "$(PrepareDriver)"
     ClearErrors
-    ExecWait '"$INSTDIR\CrossDesk.exe" ${argument}' $0
+    ExecWait '"$INSTDIR\CrossDeck.exe" ${argument}' $0
     ${If} ${Errors}
         StrCpy $0 1603
     ${EndIf}
@@ -506,7 +512,7 @@ Function PrepareBundledDrivers
 FunctionEnd
 
 Function .onInstSuccess
-    ; Released CrossDesk updaters require zero after a successful app upgrade.
+    ; Released CrossDeck updaters require zero after a successful app upgrade.
     ${If} $UpdateMode = 0
         IfSilent 0 +2
         SetErrorLevel $DriverSetupResult
@@ -536,7 +542,7 @@ Function LaunchApp
     ${If} $UpdateMode = 1
         Return
     ${EndIf}
-    Exec "$INSTDIR\CrossDesk.exe"
+    Exec "$INSTDIR\CrossDeck.exe"
 FunctionEnd
 
 Function .onInstFailed
@@ -572,10 +578,10 @@ Function RememberRunningService
 FunctionEnd
 
 Function StopInstalledService
-    IfFileExists "$INSTDIR\crossdesk_service.exe" 0 stop_with_sc
+    IfFileExists "$INSTDIR\crossdeck_service.exe" 0 stop_with_sc
 
     DetailPrint "$(StopService)"
-    nsExec::ExecToLog '"$INSTDIR\crossdesk_service.exe" --stop'
+    nsExec::ExecToLog '"$INSTDIR\crossdeck_service.exe" --stop'
     Pop $0
     ${If} $0 S== "0"
         Return
@@ -598,20 +604,20 @@ stop_with_sc:
 FunctionEnd
 
 Function RegisterInstalledService
-    IfFileExists "$INSTDIR\CrossDesk.exe" 0 missing_service_binary
-    IfFileExists "$INSTDIR\crossdesk_service.exe" 0 missing_service_binary
-    IfFileExists "$INSTDIR\crossdesk_session_helper.exe" 0 missing_service_binary
+    IfFileExists "$INSTDIR\CrossDeck.exe" 0 missing_service_binary
+    IfFileExists "$INSTDIR\crossdeck_service.exe" 0 missing_service_binary
+    IfFileExists "$INSTDIR\crossdeck_session_helper.exe" 0 missing_service_binary
 
     ; Register without loading the GUI and media runtime. Keep the command's
     ; output in the installer details even if it cannot open the user log.
     DetailPrint "$(RegisterService)"
-    nsExec::ExecToLog '"$INSTDIR\crossdesk_service.exe" --install'
+    nsExec::ExecToLog '"$INSTDIR\crossdeck_service.exe" --install'
     Pop $0
     StrCmp $0 "0" registered
     ${If} $0 == "error"
         StrCpy $ServiceFailure "$(ServiceLaunchFailed)"
     ${Else}
-        StrCpy $ServiceFailure "$(RegistrationFailed)$\r$\n$LOCALAPPDATA\CrossDesk\logs\crossdesk-service-cli.log"
+        StrCpy $ServiceFailure "$(RegistrationFailed)$\r$\n$LOCALAPPDATA\CrossDeck\logs\crossdesk-service-cli.log"
     ${EndIf}
     DetailPrint "$ServiceFailure"
     ${If} $UnattendedBeforeInstall = 1
@@ -643,14 +649,14 @@ Function VerifyUnattendedUpgrade
     ${If} ${RunningX64}
         SetRegView 64
     ${EndIf}
-    ReadRegDWORD $1 HKLM "Software\CrossDesk\Unattended" "Enabled"
+    ReadRegDWORD $1 HKLM "Software\CrossDeck\Unattended" "Enabled"
     SetRegView 32
     ${If} $1 = 1
     ${OrIf} $UnattendedBeforeInstall = 1
-        nsExec::ExecToLog '"$INSTDIR\crossdesk_service.exe" --start'
+        nsExec::ExecToLog '"$INSTDIR\crossdeck_service.exe" --start'
         Pop $0
         ${If} $0 S== "0"
-            nsExec::ExecToLog '"$INSTDIR\crossdesk_service.exe" --verify-upgrade "${SERVICE_BUILD_ID}"'
+            nsExec::ExecToLog '"$INSTDIR\crossdeck_service.exe" --verify-upgrade "${SERVICE_BUILD_ID}"'
             Pop $0
             StrCmp $0 "0" verified_upgrade
         ${EndIf}
@@ -665,13 +671,13 @@ Function un.UnregisterInstalledService
     ${If} ${RunningX64}
         SetRegView 64
     ${EndIf}
-    DeleteRegKey HKLM "Software\CrossDesk\Unattended"
+    DeleteRegKey HKLM "Software\CrossDeck\Unattended"
     SetRegView 32
-    IfFileExists "$INSTDIR\crossdesk_service.exe" 0 unregister_with_sc
+    IfFileExists "$INSTDIR\crossdeck_service.exe" 0 unregister_with_sc
 
     ; --uninstall waits for the service to stop before deleting it.
     DetailPrint "$(RemoveService)"
-    nsExec::ExecToLog '"$INSTDIR\crossdesk_service.exe" --uninstall'
+    nsExec::ExecToLog '"$INSTDIR\crossdeck_service.exe" --uninstall'
     Pop $0
     ${If} $0 S== "0"
         Return
@@ -696,8 +702,8 @@ unregister_with_sc:
     ${EndIf}
 FunctionEnd
 
-; The installer or first headless session records HKLM\SOFTWARE\CrossDesk\
-; UsbmmiddDriverInstalled in the 64-bit registry view. Only a driver CrossDesk
+; The installer or first headless session records HKLM\SOFTWARE\CrossDeck\
+; UsbmmiddDriverInstalled in the 64-bit registry view. Only a driver CrossDeck
 ; installed is removed here; one set up by the user for other software stays.
 ; The native driver installer resolves usbmmIdd.dll relative to the working
 ; directory, so run it from the driver folder. Failures are logged, not fatal:
@@ -715,7 +721,7 @@ Function un.RemoveUsbmmiddDriver
         Goto done
     ${EndIf}
 
-    ; 1 = installed by CrossDesk, 2 = removal attempted or pending.
+    ; 1 = installed by CrossDeck, 2 = removal attempted or pending.
     ; A device with the same hardware ID may have been installed since the
     ; last uninstall. A pending marker permits only a read-only query.
     ${If} $0 == 1

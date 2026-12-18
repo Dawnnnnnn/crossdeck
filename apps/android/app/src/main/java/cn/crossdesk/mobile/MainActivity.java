@@ -1336,7 +1336,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
                 .setMessage(L10n.tr("将配对信息添加到被控端的可信设备列表，并核对指纹。"))
                 .setView(fingerprint).setNegativeButton(L10n.tr("取消"),null)
                 .setPositiveButton(L10n.tr("复制配对信息"),(dialog,which)->{
-                    try{((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("CrossDesk",info.getString("pairing")));toast(L10n.tr("配对信息已复制。"));}
+                    try{((ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("CrossDeck",info.getString("pairing")));toast(L10n.tr("配对信息已复制。"));}
                     catch(Exception error){toast(L10n.tr("无法复制配对信息，请重试。"));}
                 }).show();
         });
@@ -1708,8 +1708,8 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         String directory = new java.io.File(getNoBackupFilesDir(), "diagnostics").getAbsolutePath();
         String report = NativeSession.diagnosticReport(directory, host, port, failure);
         if (report.isEmpty()) { toast(L10n.tr("复制失败，请重试")); return; }
-        getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("CrossDesk",
-                "CrossDesk " + applicationVersion() + " (Android)\n" + report));
+        getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("CrossDeck",
+                "CrossDeck " + applicationVersion() + " (Android)\n" + report));
         toast(L10n.tr("已复制到剪贴板"));
     }
 
@@ -1726,7 +1726,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         String keys=oldKey+"\n↓\n"+newKey;
         new AlertDialog.Builder(this).setMessage(L10n.tr("设备身份已变化。核对以下公钥指纹后，重新输入密码。")+"\n"+keys)
             .setNegativeButton(L10n.tr("取消"),null)
-            .setNeutralButton(L10n.tr("复制指纹"),(d,w)->getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("CrossDesk",keys)))
+            .setNeutralButton(L10n.tr("复制指纹"),(d,w)->getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("CrossDeck",keys)))
             .setPositiveButton(L10n.tr("连接新设备"),(d,w)->{expectedHostKey=newKey;passwordSheet(id,"",true,viewOnly);}).show();
     }
     @Override public void passwordRejected(){
@@ -2152,7 +2152,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     private void updatePictureInPicture(){
         if(!supportsPictureInPicture()||isDestroyed())return;
         try{setPictureInPictureParams(pictureInPictureParams());}
-        catch(IllegalArgumentException|IllegalStateException error){android.util.Log.w("CrossDesk","Picture in Picture parameters unavailable",error);}
+        catch(IllegalArgumentException|IllegalStateException error){android.util.Log.w("CrossDeck","Picture in Picture parameters unavailable",error);}
     }
     private void enterRemotePictureInPicture(){
         if(isInPictureInPictureMode())return;
@@ -2164,7 +2164,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         setPictureInPictureUi(true);
         boolean entered=false;
         try{entered=enterPictureInPictureMode(params);}
-        catch(IllegalArgumentException|IllegalStateException error){android.util.Log.w("CrossDesk","Picture in Picture could not start",error);}
+        catch(IllegalArgumentException|IllegalStateException error){android.util.Log.w("CrossDeck","Picture in Picture could not start",error);}
         if(!entered){setPictureInPictureUi(false);prepareBackgroundSession(false);}
     }
     private void setPictureInPictureUi(boolean value){

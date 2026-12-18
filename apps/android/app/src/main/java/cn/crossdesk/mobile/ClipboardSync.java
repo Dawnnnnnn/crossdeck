@@ -9,7 +9,7 @@ import java.util.function.Consumer;
 
 /** Main-thread clipboard state belongs to one connection, even across Activity recreation. */
 final class ClipboardSync {
-    private static final String REMOTE_COPY = "cn.crossdesk.mobile.REMOTE_COPY";
+    private static final String REMOTE_COPY = "io.crossdeck.mobile.REMOTE_COPY";
     private final ClipboardManager board;
     private final Consumer<String> send, report;
     private final ClipboardManager.OnPrimaryClipChangedListener listener = this::localChanged;
@@ -100,7 +100,7 @@ final class ClipboardSync {
     }
 
     void copy(String value) {
-        ClipData clip = ClipData.newPlainText("CrossDesk", value);
+        ClipData clip = ClipData.newPlainText("CrossDeck", value);
         // Mark both automatic and manual writes. The system can notify again
         // after classifying a clip, or after focus has moved to a dialog.
         PersistableBundle extras = new PersistableBundle();

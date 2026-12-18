@@ -192,7 +192,7 @@ void PlatformMouseController::OpenX11Touchscreen() {
     return;
   }
   uinput_setup setup{};
-  touch_device_name_ = "CrossDesk touchscreen " + std::to_string(getpid());
+  touch_device_name_ = "CrossDeck touchscreen " + std::to_string(getpid());
   std::strncpy(setup.name, touch_device_name_.c_str(), UINPUT_MAX_NAME_SIZE - 1);
   setup.id.bustype = BUS_VIRTUAL;
   auto axis = [fd](unsigned short code, int maximum) {

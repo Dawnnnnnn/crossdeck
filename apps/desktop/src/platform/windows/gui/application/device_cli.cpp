@@ -29,7 +29,7 @@ std::wstring UserSid(HANDLE process) {
 }
 
 std::wstring PipeName(bool machine, const std::wstring& sid) {
-  return L"\\\\.\\pipe\\CrossDesk.Device.v1." + (machine ? L"machine" : sid);
+  return L"\\\\.\\pipe\\CrossDeck.Device.v1." + (machine ? L"machine" : sid);
 }
 
 std::wstring Image(HANDLE process) {

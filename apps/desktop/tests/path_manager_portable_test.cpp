@@ -64,7 +64,7 @@ int main() {
     return 1;
   }
 
-  crossdesk::PathManager path_manager("CrossDesk");
+  crossdesk::PathManager path_manager("CrossDeck");
   const std::filesystem::path expected_data = exe_dir / "data";
   const std::filesystem::path expected_logs = exe_dir / "logs";
 

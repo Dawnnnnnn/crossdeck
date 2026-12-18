@@ -11,7 +11,7 @@
 
 namespace crossdesk {
 
-inline constexpr char kCrossDeskVirtualDisplayName[] = "CrossDesk Virtual Display";
+inline constexpr char kCrossDeskVirtualDisplayName[] = "CrossDeck Virtual Display";
 
 class DisplayInfo {
  public:

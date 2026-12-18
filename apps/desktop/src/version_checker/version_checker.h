@@ -16,11 +16,11 @@ namespace crossdesk {
 
 inline constexpr char kUpdateServerHost[] = "raw.githubusercontent.com";
 inline constexpr char kUpdateManifestPath[] =
-    "/Dawnnnnnn/crossdesk-enhance/update-channel/version.json";
+    "/Dawnnnnnn/crossdeck/update-channel/version.json";
 inline constexpr char kUpdateManifestUrl[] =
-    "https://raw.githubusercontent.com/Dawnnnnnn/crossdesk-enhance/update-channel/version.json";
+    "https://raw.githubusercontent.com/Dawnnnnnn/crossdeck/update-channel/version.json";
 inline constexpr char kUpdateReleasesPageUrl[] =
-    "https://github.com/Dawnnnnnn/crossdesk-enhance/releases";
+    "https://github.com/Dawnnnnnn/crossdeck/releases";
 enum class UpdateCheckError { Failed, CertificateVerification };
 using UpdateCheckResult = std::variant<UpdateCheckError, VersionInfo>;
 

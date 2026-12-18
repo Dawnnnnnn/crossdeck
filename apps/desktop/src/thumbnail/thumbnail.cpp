@@ -319,12 +319,12 @@ std::string Thumbnail::CredentialTarget(const std::string& id) const {
   if (directory.filename().empty()) directory = directory.parent_path();
   std::string scope(reinterpret_cast<const char*>(aes128_iv_), sizeof(aes128_iv_));
   scope += directory.parent_path().filename().string() + "/" + id;
-  return "CrossDesk/Connection/" + Digest(scope);
+  return "CrossDeck/Connection/" + Digest(scope);
 }
 
 std::string Thumbnail::UnlockHistoryKey(const std::string& id) const {
   // Keep offline edits linked to credentials saved by Windows-only releases.
-  return "CrossDesk/WindowsUnlock/history/" + Digest(CredentialTarget(id));
+  return "CrossDeck/WindowsUnlock/history/" + Digest(CredentialTarget(id));
 }
 
 uint64_t Thumbnail::PasswordRevision(const std::string& id) {

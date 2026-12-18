@@ -1,7 +1,7 @@
-# CrossDesk supplies $archive as a literal path to the unmodified VB-Audio ZIP.
+# CrossDeck supplies $archive as a literal path to the unmodified VB-Audio ZIP.
 $ErrorActionPreference = 'Stop'
 $env:PSModulePath = Join-Path $PSHOME 'Modules'
-$mutex = [Threading.Mutex]::new($false, 'Global\CrossDesk-VB-CABLE-Setup')
+$mutex = [Threading.Mutex]::new($false, 'Global\CrossDeck-VB-CABLE-Setup')
 try {
     try { $locked = $mutex.WaitOne(90000) }
     catch [Threading.AbandonedMutexException] { $locked = $true }
@@ -12,7 +12,7 @@ try {
     }
     $view = if ([Environment]::Is64BitOperatingSystem) { 'Registry64' } else { 'Registry32' }
     $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view)
-    $key = $machine.CreateSubKey('SOFTWARE\CrossDesk')
+    $key = $machine.CreateSubKey('SOFTWARE\CrossDeck')
     # A volatile key survives app restarts and disappears on the next Windows boot.
     function Require-Restart {
         $marker = $key.CreateSubKey('VbCablePendingRestart', 'ReadWriteSubTree', 'Volatile')
@@ -74,7 +74,7 @@ try {
     # Use an administrator-owned directory even for portable copies in Downloads.
     # Hash and extract the same private copy before running any vendor code.
     $parent = [Environment]::GetFolderPath('ProgramFiles')
-    $stage = Join-Path $parent ('CrossDesk-VBCABLE-' + [guid]::NewGuid())
+    $stage = Join-Path $parent ('CrossDeck-VBCABLE-' + [guid]::NewGuid())
     $null = New-Item -ItemType Directory -Path $stage
     $zip = Join-Path $stage 'VB-CABLE.zip'
     [IO.File]::Copy($archive, $zip)

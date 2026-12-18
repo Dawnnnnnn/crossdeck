@@ -14,7 +14,7 @@
 "%1$@ 条未读" = "%1$@ mục chưa đọc";
 "%1$@键盘页" = "Trang bàn phím %1$@";
 "%1$@，接收 %2$@，发送 %3$@，丢包率 %4$@" = "%1$@, đang nhận %2$@, đang gửi %3$@, tỷ lệ mất gói %4$@";
-"CrossDesk 使用局域网发现并建立原生 P2P 远程控制连接。" = "CrossDesk dùng mạng LAN để phát hiện thiết bị và thiết lập kết nối điều khiển từ xa P2P gốc.";
+"CrossDesk 使用局域网发现并建立原生 P2P 远程控制连接。" = "CrossDeck dùng mạng LAN để phát hiện thiết bị và thiết lập kết nối điều khiển từ xa P2P gốc.";
 "Ctrl+Alt+Del 需要远端启用 Windows 系统服务" = "Ctrl+Alt+Del yêu cầu bật dịch vụ hệ thống Windows trên thiết bị từ xa";
 "GNU GPL 第 3 版" = "GNU GPL phiên bản 3";
 "OpenFEC 告知" = "Thông báo về OpenFEC";
@@ -44,7 +44,7 @@
 "公告详情" = "Chi tiết thông báo";
 "共 %1$@ 条 · %2$@ 条未读" = "Tổng cộng %1$@ mục · %2$@ mục chưa đọc";
 "关于" = "Giới thiệu";
-"关于 CrossDesk" = "Giới thiệu CrossDesk";
+"关于 CrossDesk" = "Giới thiệu CrossDeck";
 "关于，有新版本" = "Giới thiệu, có phiên bản mới";
 "关闭" = "Đóng";
 "关闭控制栏" = "Đóng thanh điều khiển";

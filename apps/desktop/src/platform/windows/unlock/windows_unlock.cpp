@@ -12,7 +12,7 @@
 
 namespace crossdesk::windows_unlock {
 namespace {
-constexpr wchar_t kMapping[] = L"Local\\CrossDesk.Unlock.Handoff.v2";
+constexpr wchar_t kMapping[] = L"Local\\CrossDeck.Unlock.Handoff.v2";
 
 enum Phase : LONG { preparing, ready, consumed, rejected, completed, cancelled };
 struct Grant {

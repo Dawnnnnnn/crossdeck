@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 
 
-DOWNLOAD_BASE = "https://github.com/Dawnnnnnn/crossdesk-enhance/releases/download/"
+DOWNLOAD_BASE = "https://github.com/Dawnnnnnn/crossdeck/releases/download/"
 ARTIFACTS = {
     "windows-x64": ("win-x64", "exe"),
     "windows-x86": ("win-x86", "exe"),
@@ -36,7 +36,7 @@ def sign_update(payload, private_key, expected_public_key):
     """Sign exact UTF-8 JSON bytes using a PEM Ed25519 key, never shell text."""
     if not re.fullmatch(r"[0-9a-f]{64}", expected_public_key):
         raise ValueError("CROSSDESK_UPDATE_PUBLIC_KEY must contain 64 lowercase hex characters")
-    with tempfile.TemporaryDirectory(prefix="crossdesk-sign-") as directory:
+    with tempfile.TemporaryDirectory(prefix="crossdeck-sign-") as directory:
         root = Path(directory)
         key = root / "key.pem"
         key.write_text(private_key, encoding="utf-8")
@@ -109,7 +109,7 @@ def artifact_downloads(directory, release_tag=None):
         if not path.is_file():
             continue
         for key, (prefix, extension) in ARTIFACTS.items():
-            match = re.fullmatch(rf"crossdesk-{prefix}-v([0-9][0-9.\-]*)\.{extension}", path.name)
+            match = re.fullmatch(rf"crossdeck-{prefix}-v([0-9][0-9.\-]*)\.{extension}", path.name)
             if not match:
                 continue
             metadata = version_info(match[1])
@@ -152,7 +152,7 @@ def verify_downloads(downloads):
         for attempt in range(3):
             try:
                 head_req = urllib.request.Request(
-                    url, method="HEAD", headers={"User-Agent": "CrossDesk-Updater-Verify/1.0"})
+                    url, method="HEAD", headers={"User-Agent": "CrossDeck-Updater-Verify/1.0"})
                 try:
                     with urllib.request.urlopen(head_req, timeout=20) as response:
                         length = response.headers.get("Content-Length")
@@ -167,7 +167,7 @@ def verify_downloads(downloads):
                         url,
                         method="GET",
                         headers={
-                            "User-Agent": "CrossDesk-Updater-Verify/1.0",
+                            "User-Agent": "CrossDeck-Updater-Verify/1.0",
                             "Range": "bytes=0-0",
                         },
                     )

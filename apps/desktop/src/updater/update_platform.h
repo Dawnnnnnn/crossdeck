@@ -21,8 +21,8 @@ class FileInstallFailure : public std::runtime_error {
   static constexpr int install_failed = 43;
   static constexpr int restore_failed = 44;
   explicit FileInstallFailure(int code) : std::runtime_error(code == restore_failed
-      ? "Windows could not restore all CrossDesk files. Run the full installer in the original directory."
-      : "Windows could not replace the CrossDesk files. Close other copies, check disk space and retry."),
+      ? "Windows could not restore all CrossDeck files. Run the full installer in the original directory."
+      : "Windows could not replace the CrossDeck files. Close other copies, check disk space and retry."),
       exit_code(code) {}
   const int exit_code;
 };
@@ -34,7 +34,7 @@ class ServiceUpgradeIncomplete : public std::runtime_error {
   explicit ServiceUpgradeIncomplete(const fs::path& application) : std::runtime_error(
       "Windows service upgrade incomplete. Double-click the following file and approve "
       "the administrator prompt to repair and verify the service:\n" +
-      PathUtf8(application.parent_path() / "Repair-CrossDesk-Service.cmd")) {}
+      PathUtf8(application.parent_path() / "Repair-CrossDeck-Service.cmd")) {}
 };
 #endif
 fs::path ExecutablePath();

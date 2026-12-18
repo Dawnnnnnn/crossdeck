@@ -18,8 +18,8 @@ constexpr uint32_t kPrivacyBandVersion = 5;
 constexpr UINT kPrivacyTextChanged = WM_APP + 72;
 constexpr DWORD kPrivacyWindowBand = 18;  // ZBID_ABOVELOCK_UX, current desktop.
 constexpr size_t kPrivacyMaxMonitors = 64;
-constexpr wchar_t kPrivacyBandBootstrap[] = L"CROSSDESK_PRIVACY_BAND_BOOTSTRAP";
-constexpr wchar_t kPrivacyBandDll[] = L"crossdesk_privacy_window.dll";
+constexpr wchar_t kPrivacyBandBootstrap[] = L"CROSSDECK_PRIVACY_BAND_BOOTSTRAP";
+constexpr wchar_t kPrivacyBandDll[] = L"crossdeck_privacy_window.dll";
 
 struct PrivacyBandWindow {
   uint64_t hwnd = 0;

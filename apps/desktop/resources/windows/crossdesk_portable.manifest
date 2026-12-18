@@ -3,10 +3,10 @@
 
   <assemblyIdentity
       version="1.0.0.0"
-      name="CrossDesk"
+      name="CrossDeck"
       type="win32" />
 
-  <description>CrossDesk Portable Application</description>
+  <description>CrossDeck Portable Application</description>
 
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

@@ -32,7 +32,7 @@ std::string Hex(const unsigned char* bytes, size_t size) {
   }
   return out;
 }
-std::string Key(const ProxySettings& proxy) { return "CrossDesk/proxy/" + proxy.credential; }
+std::string Key(const ProxySettings& proxy) { return "CrossDeck/proxy/" + proxy.credential; }
 std::string Prefix(const ProxySettings& proxy) { return proxy.url + "\n" + proxy.username + "\n"; }
 #ifdef _WIN32
 std::filesystem::path SecretFile(const std::filesystem::path& directory, const ProxySettings& proxy) {
@@ -80,7 +80,7 @@ bool SaveProxyPassword(ProxySettings& p, const std::filesystem::path& directory,
   entry.text = Prefix(p) + password;
 #ifdef _WIN32
   DATA_BLOB input{static_cast<DWORD>(entry.text.size()), reinterpret_cast<BYTE*>(entry.text.data())}, output{};
-  if (!CryptProtectData(&input, L"CrossDesk proxy", nullptr, nullptr, nullptr,
+  if (!CryptProtectData(&input, L"CrossDeck proxy", nullptr, nullptr, nullptr,
         CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE, &output)) return false;
   const auto hex = Hex(output.pbData, output.cbData);
   LocalFree(output.pbData);

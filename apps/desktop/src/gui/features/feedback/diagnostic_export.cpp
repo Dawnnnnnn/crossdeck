@@ -302,7 +302,7 @@ void CollectLogs(LogCollection& logs, std::vector<Entry>& entries) {
 }  // namespace
 
 std::string DiagnosticFileName() {
-  return "CrossDesk-diagnostics-" +
+  return "CrossDeck-diagnostics-" +
          TimeText(std::time(nullptr), "%Y%m%d-%H%M%S") + ".zip";
 }
 
@@ -320,9 +320,9 @@ ExportResult ExportDiagnostics(const DiagnosticLogDirectories& directories,
   if (entries.empty()) return {logs.read_failed ? ExportError::read_failed : ExportError::no_logs};
   const auto& identity = GetBuildIdentity();
   std::string info =
-      "CrossDesk diagnostics\nVersion: " + version +
-      "\nCrossDesk commit: " + identity.crossdesk_revision +
-      "\nCrossDesk source state: " + identity.crossdesk_state +
+      "CrossDeck diagnostics\nVersion: " + version +
+      "\nCrossDeck commit: " + identity.crossdesk_revision +
+      "\nCrossDeck source state: " + identity.crossdesk_state +
       "\nMiniRTC commit: " + identity.minirtc_revision +
       "\nMiniRTC source state: " + identity.minirtc_state +
       "\nPlatform: " + Platform() +

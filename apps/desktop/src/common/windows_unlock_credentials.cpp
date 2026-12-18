@@ -15,10 +15,10 @@ std::unordered_map<std::string, uint64_t> revisions;
 // Only history records carry metadata. A real password can contain any of these strings.
 constexpr std::string_view kBlank = "blank:";
 constexpr std::string_view kBlankDraft = "blank:pending";
-constexpr std::string_view kWindows = "CrossDesk/WindowsUnlock/viewer/";
+constexpr std::string_view kWindows = "CrossDeck/WindowsUnlock/viewer/";
 bool IsAccount(std::string_view entry) {
-  const std::string_view prefix = entry.rfind("CrossDesk/LinuxUnlock/viewer/", 0) == 0
-                                      ? "CrossDesk/LinuxUnlock/viewer/"
+  const std::string_view prefix = entry.rfind("CrossDeck/LinuxUnlock/viewer/", 0) == 0
+                                      ? "CrossDeck/LinuxUnlock/viewer/"
                                       : kWindows;
   return entry.size() == prefix.size() + 64 && entry.compare(0, prefix.size(), prefix) == 0 &&
          entry.find_first_not_of("0123456789abcdef", prefix.size()) == std::string::npos;

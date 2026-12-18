@@ -32,7 +32,7 @@ final class RemotePreviewStore {
         private Capture(String key,long generation,long version){this.key=key;this.generation=generation;this.version=version;}
     }
     final File directory;
-    final ExecutorService io=Executors.newSingleThreadExecutor(r->new Thread(r,"CrossDesk previews"));
+    final ExecutorService io=Executors.newSingleThreadExecutor(r->new Thread(r,"CrossDeck previews"));
     private final Handler main=new Handler(Looper.getMainLooper());
     private final SharedPreferences options,index;
     private final Set<String> files=new HashSet<>();

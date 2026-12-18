@@ -145,9 +145,9 @@ bool SpeakerCapturerLinux::RouteLocalOutput(Deadline deadline) {
   original_sink_ = DefaultSink(deadline);
   if (Monitor(original_sink_, deadline, &original_index_).empty()) return false;
   static std::atomic<unsigned> serial{0};
-  remote_sink_ = "crossdesk_remote_" + std::to_string(getpid()) + "_" + std::to_string(++serial);
+  remote_sink_ = "crossdeck_remote_" + std::to_string(getpid()) + "_" + std::to_string(++serial);
   const std::string args = "sink_name=" + remote_sink_ +
-      " rate=48000 channels=2 sink_properties='device.description=CrossDesk "
+      " rate=48000 channels=2 sink_properties='device.description=CrossDeck "
       "device.class=abstract priority.session=-1'";
   if (!WaitOperation(pa_context_load_module(context_, "module-null-sink", args.c_str(),
           [](pa_context*, uint32_t id, void* data) {
@@ -199,7 +199,7 @@ bool SpeakerCapturerLinux::Prepare() {
   if (!mainloop_) return false;
   const bool microphone = input_ == Input::microphone;
   context_ = pa_context_new(pa_mainloop_get_api(mainloop_),
-      microphone ? "CrossDesk microphone capture" : "CrossDesk system audio");
+      microphone ? "CrossDeck microphone capture" : "CrossDeck system audio");
   const auto flags = microphone ? PA_CONTEXT_NOAUTOSPAWN : PA_CONTEXT_NOFLAGS;
   if (!context_ ||
       pa_context_connect(context_, nullptr, flags, nullptr) < 0)

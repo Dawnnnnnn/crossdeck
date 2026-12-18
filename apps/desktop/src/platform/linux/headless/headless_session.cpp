@@ -359,7 +359,7 @@ std::string FindExecutable(const std::string& name) {
 class PrivateAuthority {
  public:
   bool Create() {
-    char directory[] = "/tmp/crossdesk-headless-XXXXXX";
+    char directory[] = "/tmp/crossdeck-headless-XXXXXX";
     if (!mkdtemp(directory)) return false;  // mode 0700
     directory_ = directory;
     path_ = directory_ + "/Xauthority";
@@ -526,7 +526,7 @@ int RunHeadless(const Options& options, const std::function<int()>& run) {
     Diagnostic() << "No usable display. Headless mode requires Xvfb; on Debian/Ubuntu "
                  "install it with: sudo apt install xvfb\n"
                  "For a complete independent desktop, install the "
-                 "crossdesk-virtual-desktop-xfce .deb and use "
+                 "crossdeck-virtual-desktop-xfce .deb and use "
                  "--headless-session startxfce4.\n";
     return 1;
   }
@@ -538,7 +538,7 @@ int RunHeadless(const Options& options, const std::function<int()>& run) {
     if (session.empty()) {
       Diagnostic() << "Desktop session executable not found: " << options.session
                    << ". Install that desktop environment first; for Xfce use the "
-                   "crossdesk-virtual-desktop-xfce .deb.\n";
+                   "crossdeck-virtual-desktop-xfce .deb.\n";
       return 1;
     }
     if (dbus.empty()) {
@@ -571,7 +571,7 @@ int RunHeadless(const Options& options, const std::function<int()>& run) {
   }
   XSetScreenSaver(probe, 0, 0, DefaultBlanking, DefaultExposures);
   XCloseDisplay(probe);
-  Diagnostic(spdlog::level::info) << "CrossDesk headless display " << display << " (" << options.size
+  Diagnostic(spdlog::level::info) << "CrossDeck headless display " << display << " (" << options.size
             << "), XAUTHORITY=" << authority.path() << '\n';
   Child desktop;
   if (!session.empty() && !desktop.Start([&] {
@@ -587,7 +587,7 @@ int RunHeadless(const Options& options, const std::function<int()>& run) {
   while (!stop_signal) {
     if (application.Exited(&result)) return result;
     if (server.Exited() || desktop.Exited()) {
-      Diagnostic() << "Headless display or desktop session exited; stopping CrossDesk\n";
+      Diagnostic() << "Headless display or desktop session exited; stopping CrossDeck\n";
       return 1;
     }
     std::this_thread::sleep_for(50ms);
@@ -640,7 +640,7 @@ int RunWithLinuxDisplay(int argc, char* argv[],
       const auto& desktop = desktops[*selected];
       SetAuthority(desktop.authority);
       ConfigureHeadlessX11(desktop.display);
-      Diagnostic(spdlog::level::info) << "CrossDesk reusing existing desktop " << desktop.display
+      Diagnostic(spdlog::level::info) << "CrossDeck reusing existing desktop " << desktop.display
                 << "; Dock, panels and running applications are preserved\n";
       if (desktops.size() > 1) {
         Diagnostic(spdlog::level::info) << "Automatically selected from " << desktops.size()

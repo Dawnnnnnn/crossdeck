@@ -22,10 +22,10 @@
 
 namespace crossdesk {
 
-inline constexpr wchar_t kCrossDeskServiceName[] = L"CrossDeskService";
-inline constexpr wchar_t kCrossDeskServiceDisplayName[] = L"CrossDesk Service";
+inline constexpr wchar_t kCrossDeskServiceName[] = L"CrossDeckService";
+inline constexpr wchar_t kCrossDeskServiceDisplayName[] = L"CrossDeck Service";
 inline constexpr wchar_t kCrossDeskServicePipeName[] =
-    L"\\\\.\\pipe\\CrossDeskService";
+    L"\\\\.\\pipe\\CrossDeckService";
 
 class CrossDeskServiceHost {
  public:
@@ -212,7 +212,7 @@ enum class ServiceRegistrationState {
 ServiceRegistrationState QueryCrossDeskServiceRegistration(
     const std::wstring& binary_path, DWORD* error_code = nullptr,
     DWORD* start_type = nullptr, bool* matches_binary = nullptr);
-// Shared by the installer and CrossDesk.exe --service-install. Returns a
+// Shared by the installer and CrossDeck.exe --service-install. Returns a
 // Win32 exit code, including failures before the SCM is reached.
 int RunServiceInstallCommand(const std::wstring& binary_path);
 // Both CLI entry points must hold the service and GUI leases during cleanup.

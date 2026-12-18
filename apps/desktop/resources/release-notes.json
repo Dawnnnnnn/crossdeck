@@ -16,7 +16,7 @@
   "en-US": [
     "What’s New in 1.7.13",
     "Concurrent file transfers leave room for video and resume sooner when the screen is still. Video recovers more reliably after network path changes or packet loss, with fewer audio dropouts.",
-    "Use Key mapping on desktop and mobile to keep familiar shortcuts, match physical key positions or adjust individual modifiers. CrossDesk saves your choices for each remote operating system.",
+    "Use Key mapping on desktop and mobile to keep familiar shortcuts, match physical key positions or adjust individual modifiers. CrossDeck saves your choices for each remote operating system.",
     "Use an external keyboard on a phone or tablet to type with the input method on a remote Mac or Windows PC. The on-screen keyboard still uses your local input method.",
     "The desktop toolbar collapses when game mode captures the mouse. Press Ctrl+Alt+Enter to exit, or Control+Option+Return on Mac.",
     "Full-screen phone sessions can rotate even with portrait lock on. Turn off Auto-rotate screen in the session to keep the current orientation. On Android, tap with a pen to click or draw with pressure on supported hosts.",
@@ -169,7 +169,7 @@
   ],
   "vi": [
     "Có gì mới trong phiên bản 1.7.13",
-    "Khi truyền nhiều tệp cùng lúc, CrossDesk dành băng thông cho video và tiếp tục truyền sớm hơn khi màn hình ít thay đổi. Hình ảnh phục hồi tốt hơn khi đổi tuyến mạng hoặc mất gói tin, âm thanh cũng ít bị ngắt hơn.",
+    "Khi truyền nhiều tệp cùng lúc, CrossDeck dành băng thông cho video và tiếp tục truyền sớm hơn khi màn hình ít thay đổi. Hình ảnh phục hồi tốt hơn khi đổi tuyến mạng hoặc mất gói tin, âm thanh cũng ít bị ngắt hơn.",
     "Trên máy tính và thiết bị di động, mục “Ánh xạ phím” cho phép giữ phím tắt quen thuộc, dùng vị trí phím thực tế hoặc chỉnh từng phím bổ trợ. Cài đặt được lưu theo hệ điều hành của máy từ xa.",
     "Bàn phím ngoài của điện thoại hoặc máy tính bảng có thể dùng bộ gõ trên máy Mac hoặc Windows từ xa. Bàn phím ảo vẫn dùng bộ gõ trên thiết bị của bạn.",
     "Trong chế độ trò chơi trên máy tính, thanh công cụ tự thu gọn khi ứng dụng bắt chuột. Nhấn Ctrl+Alt+Enter để thoát, hoặc Control+Option+Return trên máy Mac.",

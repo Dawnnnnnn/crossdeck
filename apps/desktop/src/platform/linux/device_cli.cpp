@@ -34,7 +34,7 @@ struct Endpoint {
 
   Endpoint() {
     address.sun_family = AF_UNIX;
-    const auto name = "CrossDesk.Device.v1." + std::to_string(geteuid());
+    const auto name = "CrossDeck.Device.v1." + std::to_string(geteuid());
     std::memcpy(address.sun_path + 1, name.data(), name.size());
     size = offsetof(sockaddr_un, sun_path) + 1 + name.size();
   }

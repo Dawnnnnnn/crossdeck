@@ -22,7 +22,7 @@ def git(*args, cwd=ROOT):
 
 def write_pages(output, catalog, additional, revision, minirtc):
     """Small navigation catalog and separate, offline-selectable license documents."""
-    source = f'https://github.com/kunkundi/crossdesk/tree/{revision}'
+    source = f'https://github.com/Dawnnnnnn/crossdeck/tree/{revision}'
     mini_source = f'https://github.com/kunkundi/minirtc/tree/{minirtc}'
     components = []
     for entry in catalog['components']:
@@ -30,6 +30,7 @@ def write_pages(output, catalog, additional, revision, minirtc):
             continue
         component = dict(entry)
         if component['id'] == 'crossdesk':
+            component['name'] = 'CrossDeck'
             component['sourceURL'] = source
             component['documents'] = [
                 {'title': 'LICENSE', 'text': (ROOT / 'LICENSE').read_text()},
@@ -87,7 +88,7 @@ def write_pages(output, catalog, additional, revision, minirtc):
         'schemaVersion': 1, 'revision': revision, 'tag': tag,
         'isModified': dirty,
         'sourceURL': source,
-        'buildInstructionsURL': f'https://github.com/kunkundi/crossdesk/blob/{quote(revision, safe="")}/apps/android/README.md',
+        'buildInstructionsURL': f'https://github.com/Dawnnnnnn/crossdeck/blob/{quote(revision, safe="")}/apps/android/README.md',
         'buildDocuments': build_documents, 'miniRTCRevision': minirtc,
     }
     (output / 'SourceMetadata.json').write_text(json.dumps(metadata, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
@@ -101,13 +102,13 @@ def main():
     revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     minirtc = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT / 'deps/submodules/minirtc', text=True).strip()
     parts = [
-        'CrossDesk Android — open-source notices\n',
-        'CrossDesk: GPL-3.0-only; MiniRTC: LGPL-3.0-only. Other components retain their own licenses.\n'
+        'CrossDeck Android — open-source notices\n',
+        'CrossDeck: GPL-3.0-only; MiniRTC: LGPL-3.0-only. Other components retain their own licenses.\n'
         'Open-source licenses govern use, modification and redistribution; their warranty limitations apply.\n'
         'You can rebuild/relink modified libraries and install an APK signed with your own key.\n',
         f'Application base revision: {revision}\nMiniRTC base revision: {minirtc}\n'
-        'This development build may contain local changes in CrossDesk and the MiniRTC submodule.\n'
-        'Source: https://github.com/kunkundi/crossdesk\n'
+        'This development build may contain local changes in CrossDeck and the MiniRTC submodule.\n'
+        'Source: https://github.com/Dawnnnnnn/crossdeck\n'
         'Build: apps/android/README.md; native source: deps/submodules/minirtc\n',
         (ROOT / 'LICENSE').read_text(),
     ]

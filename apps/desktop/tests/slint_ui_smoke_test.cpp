@@ -267,7 +267,7 @@ void ConfigureMainCapturePage(
              options.page == "update-short") {
     window->set_update_available(true);
     window->set_latest_version("v1.6.1-20261010");
-    window->set_release_name("CrossDesk Preview");
+    window->set_release_name("CrossDeck Preview");
     window->set_release_date("2026-10-10");
     // Illustrative notes exercise the production Markdown parser and wrapping,
     // including enough content to inspect both ends of the scrolling viewport.

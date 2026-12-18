@@ -272,7 +272,7 @@ jobs:
           path: apps/ios/.xmake/packages
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
 
-      - name: Build CrossDesk Mobile
+      - name: Build CrossDeck Mobile
         timeout-minutes: 30
         shell: bash
         run: |
@@ -305,7 +305,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: ignore
 
-      - name: Verify CrossDesk Mobile
+      - name: Verify CrossDeck Mobile
         shell: bash
         run: |
           APP_PATH="${DERIVED_DATA}/Build/Products/Release-iphoneos/CrossDeskMobile.app"
@@ -338,10 +338,10 @@ jobs:
           xcrun lipo -info "${EXECUTABLE_PATH}"
           echo "Minimum iOS version: ${MINIMUM_OS}"
 
-      - name: Package CrossDesk Mobile
+      - name: Package CrossDeck Mobile
         shell: bash
         env:
-          PACKAGE_NAME: crossdesk-ios-arm64-unsigned-${{ env.VERSION_NUM }}
+          PACKAGE_NAME: crossdeck-ios-arm64-unsigned-${{ env.VERSION_NUM }}
         run: |
           APP_PATH="${DERIVED_DATA}/Build/Products/Release-iphoneos/CrossDeskMobile.app"
           STAGE="$(mktemp -d "${RUNNER_TEMP}/crossdesk-ios.XXXXXX")"
@@ -367,6 +367,6 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v6
         with:
-          name: crossdesk-ios-arm64-unsigned-${{ env.VERSION_NUM }}
+          name: crossdeck-ios-arm64-unsigned-${{ env.VERSION_NUM }}
           path: ${{ env.IOS_ARTIFACT_DIR }}
           if-no-files-found: error

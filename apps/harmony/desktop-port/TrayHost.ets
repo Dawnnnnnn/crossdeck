@@ -30,8 +30,8 @@ export class TrayHost {
     });
     const item: statusBarManager.StatusBarItem = {
       icons: { white: TrayHost.icon, black: TrayHost.icon },
-      hoverTips: event.title ?? 'CrossDesk',
-      quickOperation: { abilityName: '', moduleName: 'entry', title: 'CrossDesk', height: 30 },
+      hoverTips: event.title ?? 'CrossDeck',
+      quickOperation: { abilityName: '', moduleName: 'entry', title: 'CrossDeck', height: 30 },
       statusBarGroupMenu: [[
         { title: event.show ?? '', menuCode: 'show', menuAction: { abilityName: 'EntryAbility', moduleName: 'entry', notifyOnly: true } },
         { title: event.settings ?? '', menuCode: 'settings', menuAction: { abilityName: 'EntryAbility', moduleName: 'entry', notifyOnly: true } }

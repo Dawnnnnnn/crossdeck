@@ -883,7 +883,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
         let report = CrossDeskRTCBridge.diagnosticReport(server.host, port: server.signalPort, lastFailure: lastFailure)
         guard !report.isEmpty else { return }
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-        UIPasteboard.general.setItems([["public.utf8-plain-text": "CrossDesk \(version) (iOS)\n" + report]], options: [.localOnly: true])
+        UIPasteboard.general.setItems([["public.utf8-plain-text": "CrossDeck \(version) (iOS)\n" + report]], options: [.localOnly: true])
     }
 
     func setNetworkSettings(server: SignalServerConfiguration?, proxy: String, full: Bool) {
@@ -1212,7 +1212,7 @@ final class RemoteSessionModel: NSObject, ObservableObject, CrossDeskRTCBridgeDe
         let generation = remoteVersionCheckGeneration
         let appVersion = remoteAppVersion
         // Only public release metadata is fetched; no peer ID or version is sent.
-        let url = URL(string: "https://raw.githubusercontent.com/Dawnnnnnn/crossdesk-enhance/update-channel/version.json")!
+        let url = URL(string: "https://raw.githubusercontent.com/Dawnnnnnn/crossdeck/update-channel/version.json")!
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
                                  timeoutInterval: 15)
         remoteVersionCheckTask = URLSession.shared.dataTask(with: request) {

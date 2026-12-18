@@ -9,7 +9,7 @@ fi
 APP_BUNDLE="$1"
 EXPECTED_ARCH="$2"
 EXPECTED_SDK_VERSION="${3:-}"
-APP_EXECUTABLE="$APP_BUNDLE/Contents/MacOS/CrossDesk"
+APP_EXECUTABLE="$APP_BUNDLE/Contents/MacOS/CrossDeck"
 FRAMEWORKS_DIR="$APP_BUNDLE/Contents/Frameworks"
 INFO_PLIST="$APP_BUNDLE/Contents/Info.plist"
 
@@ -70,16 +70,16 @@ verify_dependencies() {
     done < <(otool -L "$macho" | tail -n +2 | awk '{ print $1 }')
 }
 
-MICROPHONE_PACKAGE="$APP_BUNDLE/Contents/Resources/CrossDeskMicrophone.pkg"
+MICROPHONE_PACKAGE="$APP_BUNDLE/Contents/Resources/CrossDeckMicrophone.pkg"
 if ! pkgutil --payload-files "$MICROPHONE_PACKAGE" | awk '
-    /CrossDeskMicrophone[.]driver\/Contents\/MacOS\/CrossDeskMicrophone$/ { found = 1 }
+    /CrossDeckMicrophone[.]driver\/Contents\/MacOS\/CrossDeckMicrophone$/ { found = 1 }
     END { exit(found ? 0 : 1) }'; then
-    echo "The built-in CrossDesk Microphone is missing from the application" >&2
+    echo "The built-in CrossDeck Microphone is missing from the application" >&2
     exit 1
 fi
 
 verify_dependencies "$APP_EXECUTABLE"
-UPDATER="$APP_BUNDLE/Contents/MacOS/crossdesk_updater"
+UPDATER="$APP_BUNDLE/Contents/MacOS/crossdeck_updater"
 if [[ ! -x "$UPDATER" ]] || ! lipo "$UPDATER" -verify_arch "$EXPECTED_ARCH" >/dev/null 2>&1; then
     echo "Missing updater or incorrect updater architecture" >&2
     exit 1

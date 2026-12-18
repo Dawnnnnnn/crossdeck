@@ -15,7 +15,7 @@
     <string name="text_23ebae95d26dfe5e" formatted="false">" thiết bị"</string>
     <string name="text_a7f4dfd234a43b16" formatted="false">" mục · "</string>
     <string name="text_2c894057fc526576" formatted="false">" mục chưa đọc"</string>
-    <string name="text_d0ac753c6681e578" formatted="false">"Kết nối từ xa CrossDesk"</string>
+    <string name="text_d0ac753c6681e578" formatted="false">"Kết nối từ xa CrossDeck"</string>
     <string name="text_0991c6fc1de4ffd6" formatted="false">"GNU GPL phiên bản 3"</string>
     <string name="text_5ae7dc4079223967" formatted="false">"Thông báo về OpenFEC"</string>
     <string name="text_69ad29820a259526" formatted="false">"Giấy phép và mã nguồn OpenFEC"</string>
@@ -44,7 +44,7 @@
     <string name="text_2428420e407fe2e8" formatted="false">"Tổng cộng "</string>
     <string name="text_d977c7568cc5201e" formatted="false">"Tổng cộng {0} mục · {1} mục chưa đọc"</string>
     <string name="text_52d25a9e30ba94f1" formatted="false">"Giới thiệu"</string>
-    <string name="text_459c1e980c1c8ce2" formatted="false">"Giới thiệu CrossDesk"</string>
+    <string name="text_459c1e980c1c8ce2" formatted="false">"Giới thiệu CrossDeck"</string>
     <string name="text_390a95b65eb33052" formatted="false">"Giới thiệu, có phiên bản mới"</string>
     <string name="text_3fd47edce45b3603" formatted="false">"Đóng"</string>
     <string name="text_56a18c93e12fdc4e" formatted="false">"Đóng thanh điều khiển"</string>
@@ -265,7 +265,7 @@
     <string name="text_dd6c465847af1b60" formatted="false">"Sai mật khẩu truy cập. Hãy nhập lại."</string>
     <string name="text_defba1d2989bfab4" formatted="false">"Xác minh chứng chỉ thất bại · Nhấn để thử lại"</string>
     <string name="text_44f3d4d52347095a" formatted="false">"Hãy cấp quyền truy cập mạng trước"</string>
-    <string name="text_2a07ca002bc5093d" formatted="false">"Bật dịch vụ hệ thống CrossDesk trên thiết bị từ xa rồi thử lại"</string>
+    <string name="text_2a07ca002bc5093d" formatted="false">"Bật dịch vụ hệ thống CrossDeck trên thiết bị từ xa rồi thử lại"</string>
     <string name="text_990fd23c62de5ccf" formatted="false">"Yêu cầu đã hết thời gian chờ. Chưa xác nhận được trạng thái màn hình riêng tư của máy tính."</string>
     <string name="text_e5c8fa6dcf7b2a8b" formatted="false">"Chờ đến khi gửi xong tệp hiện tại."</string>
     <string name="text_9305d9d72b06110d" formatted="false">"Nhập cổng trong khoảng 1–65535"</string>
@@ -552,6 +552,6 @@
     <string name="text_b2857363096ffd5e" formatted="false">"Đang tải xuống bản cập nhật…"</string>
     <string name="text_10d4fb43153e08ea" formatted="false">"Đang chuẩn bị cài đặt…"</string>
     <string name="text_c25686ae83767293" formatted="false">"Không thể xác minh gói cập nhật. Hãy tải gói từ trang web chính thức để cài đặt thủ công."</string>
-    <string name="text_64cd6fc7a7333370" formatted="false">"Cho phép CrossDesk cài đặt ứng dụng không xác định, sau đó quay lại và thử lại."</string>
+    <string name="text_64cd6fc7a7333370" formatted="false">"Cho phép CrossDeck cài đặt ứng dụng không xác định, sau đó quay lại và thử lại."</string>
     <string name="text_d1e5056462f19dab" formatted="false">"Cập nhật chưa hoàn tất. Hãy thử lại hoặc cài đặt thủ công."</string>
 </resources>

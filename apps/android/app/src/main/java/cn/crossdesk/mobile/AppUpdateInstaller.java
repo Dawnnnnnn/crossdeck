@@ -34,7 +34,7 @@ final class AppUpdateInstaller {
 
     private static final int INSTALL_RESULT = 803;
     private static final Executor WORKER = Executors.newSingleThreadExecutor(
-            work -> new Thread(work, "CrossDesk Android update"));
+            work -> new Thread(work, "CrossDeck Android update"));
 
     private final Activity activity;
     private final PackageManager packages;
@@ -54,7 +54,7 @@ final class AppUpdateInstaller {
         this.changed = changed;
         packages = activity.getPackageManager();
         installer = packages.getPackageInstaller();
-        apk = new File(activity.getCacheDir(), "crossdesk-update.apk");
+        apk = new File(activity.getCacheDir(), "crossdeck-update.apk");
     }
 
     void start(AppUpdatePackage release) {
@@ -184,7 +184,7 @@ final class AppUpdateInstaller {
                 failure = Status.INSTALL_FAILED;
                 session = stage();
             } catch (Exception error) {
-                android.util.Log.w("CrossDesk", "Android update failed at " + failure, error);
+                android.util.Log.w("CrossDeck", "Android update failed at " + failure, error);
             } finally {
                 apk.delete();
                 int staged = session;

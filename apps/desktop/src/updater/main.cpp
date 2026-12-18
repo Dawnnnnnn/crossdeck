@@ -165,7 +165,7 @@ int Coordinate(const fs::path& job) {
         if (client_result == platform::InstanceResult::kAcquired &&
             launcher_result == platform::InstanceResult::kAcquired) break;
         if (std::chrono::steady_clock::now() >= exit_deadline)
-          throw std::runtime_error("CrossDesk did not exit; no files were installed");
+          throw std::runtime_error("CrossDeck did not exit; no files were installed");
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
       }
 #ifdef _WIN32
@@ -188,14 +188,14 @@ int Coordinate(const fs::path& job) {
           break;
         case InstallResult::kNotStarted:
           can_restart = true;
-          throw std::runtime_error("Installation did not start. Close other CrossDesk sessions, "
+          throw std::runtime_error("Installation did not start. Close other CrossDeck sessions, "
                                    "check disk space and retry.");
         case InstallResult::kVerifiedAfterFailure:
           can_restart = true;
-          throw std::runtime_error("The update failed. The installed CrossDesk application passed "
+          throw std::runtime_error("The update failed. The installed CrossDeck application passed "
                                    "verification. Retry the update or run the full installer.");
         default:
-          throw std::runtime_error("Could not verify the CrossDesk installation.");
+          throw std::runtime_error("Could not verify the CrossDeck installation.");
       }
 #endif
       success = true;
@@ -213,7 +213,7 @@ int Coordinate(const fs::path& job) {
     elevated.wait();
   }
   if (installation_requested && !can_restart)
-    error += " Automatic restart was stopped. Reinstall CrossDesk using the full package for this system.";
+    error += " Automatic restart was stopped. Reinstall CrossDeck using the full package for this system.";
 #endif
   try {
     WriteText(job / "result.json", nlohmann::json{{"success", success}, {"error", error}}.dump(2));
@@ -237,14 +237,14 @@ int Coordinate(const fs::path& job) {
         if (!fs::exists(job / "started")) {
           success = false;
           WriteText(job / "result.json", nlohmann::json{{"success", false},
-              {"error", "Installation finished but the new application did not confirm startup. Open CrossDesk or run the installer manually."}}.dump(2));
+              {"error", "Installation finished but the new application did not confirm startup. Open CrossDeck or run the installer manually."}}.dump(2));
         }
       }
     }
     catch (const std::exception& exception) {
       success = false;
       WriteText(job / "result.json", nlohmann::json{{"success", false},
-          {"error", std::string("Could not restart CrossDesk: ") + exception.what()}}.dump(2));
+          {"error", std::string("Could not restart CrossDeck: ") + exception.what()}}.dump(2));
     }
   }
   if (success) {

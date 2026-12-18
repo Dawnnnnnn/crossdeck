@@ -17,7 +17,7 @@ namespace crossdesk {
 namespace {
 
 HWND g_clipboard_window = nullptr;
-constexpr const char* kClipboardWindowClass = "CrossDeskClipboardMonitor";
+constexpr const char* kClipboardWindowClass = "CrossDeckClipboardMonitor";
 
 struct CloseClipboardOnExit {
   bool open = true;
@@ -29,7 +29,7 @@ struct CloseClipboardOnExit {
 };
 
 HWND ClipboardOwnerWindow() {
-  static HWND owner = CreateWindowExW(0, L"STATIC", L"CrossDesk clipboard",
+  static HWND owner = CreateWindowExW(0, L"STATIC", L"CrossDeck clipboard",
       0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
   return owner;
 }

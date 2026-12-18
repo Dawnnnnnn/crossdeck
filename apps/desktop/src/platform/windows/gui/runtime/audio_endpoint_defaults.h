@@ -25,7 +25,7 @@ namespace crossdesk::audio_defaults {
 using Microsoft::WRL::ComPtr;
 // One operation-specific field followed by the default device ID for each role.
 using Snapshot = std::array<std::wstring, 4>;
-inline constexpr wchar_t kKey[] = L"Software\\CrossDesk";
+inline constexpr wchar_t kKey[] = L"Software\\CrossDeck";
 inline constexpr ERole kRoles[] = {eConsole, eMultimedia, eCommunications};
 
 // Windows exposes endpoint enumeration in MMDevice. Its desktop policy COM

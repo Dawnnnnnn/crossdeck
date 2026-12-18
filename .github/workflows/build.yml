@@ -205,7 +205,7 @@ jobs:
           path: /data/.xmake/packages
           key: ${{ steps.xmake-pkg-cache.outputs.cache-primary-key }}
 
-      - name: Build CrossDesk Linux amd64
+      - name: Build CrossDeck Linux amd64
         shell: bash
         run: |
           set -euo pipefail
@@ -230,7 +230,7 @@ jobs:
 
           apt-get update
           mkdir -p linux-artifacts
-          for PACKAGE in crossdesk crossdesk-virtual-desktop-xfce; do
+          for PACKAGE in crossdeck crossdeck-virtual-desktop-xfce; do
             FILE="${PACKAGE}-linux-amd64-${LEGAL_VERSION}.deb"
             test -s "${FILE}"
             apt-get install --simulate "${GITHUB_WORKSPACE}/${FILE}"
@@ -247,7 +247,7 @@ jobs:
         if: inputs.warmup_cache_only != true
         uses: actions/upload-artifact@v6
         with:
-          name: crossdesk-linux-amd64-${{ env.LEGAL_VERSION }}
+          name: crossdeck-linux-amd64-${{ env.LEGAL_VERSION }}
           path: linux-artifacts/
           if-no-files-found: error
 
@@ -438,14 +438,14 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          Write-Host "Building CrossDesk Windows x64 installer ($env:VERSION_NUM)..."
+          Write-Host "Building CrossDeck Windows x64 installer ($env:VERSION_NUM)..."
           xmake b -vy -j4 crossdesk
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ("${{ inputs.warmup_cache_only }}" -ne "true") {
             ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch x64
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            Write-Host "Building CrossDesk Windows x64 portable ZIP ($env:VERSION_NUM)..."
+            Write-Host "Building CrossDeck Windows x64 portable ZIP ($env:VERSION_NUM)..."
             $portableArgs = @(
               "f", "-v", "-p", "windows", "-a", "x64", "-m", "release",
               "--policies=build.ccache:y", "--ccache=y", "--ccachedir=$env:XMAKE_CCACHE_DIR",
@@ -472,8 +472,8 @@ jobs:
           if ("${{ inputs.warmup_cache_only }}" -ne "true") {
             $stageDir = "windows-artifacts"
             New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-            $installer = "apps\desktop\scripts\windows\crossdesk-win-x64-$env:VERSION_NUM.exe"
-            $portable = "apps\desktop\scripts\windows\crossdesk-win-x64-portable-$env:VERSION_NUM.zip"
+            $installer = "apps\desktop\scripts\windows\crossdeck-win-x64-$env:VERSION_NUM.exe"
+            $portable = "apps\desktop\scripts\windows\crossdeck-win-x64-portable-$env:VERSION_NUM.zip"
             if (-not (Test-Path -LiteralPath $installer)) { throw "Missing installer: $installer" }
             if (-not (Test-Path -LiteralPath $portable)) { throw "Missing portable zip: $portable" }
             Copy-Item -LiteralPath $installer -Destination $stageDir -Force
@@ -492,7 +492,7 @@ jobs:
         if: inputs.warmup_cache_only != true
         uses: actions/upload-artifact@v6
         with:
-          name: crossdesk-win-x64-${{ env.VERSION_NUM }}
+          name: crossdeck-win-x64-${{ env.VERSION_NUM }}
           path: windows-artifacts/
           if-no-files-found: error
 
@@ -578,7 +578,7 @@ jobs:
           path: ~/.xmake/packages
           key: ${{ steps.xmake-pkg-cache.outputs.cache-primary-key }}
 
-      - name: Build CrossDesk macOS arm64
+      - name: Build CrossDeck macOS arm64
         shell: bash
         run: |
           set -euo pipefail
@@ -629,14 +629,14 @@ jobs:
           chmod +x ./apps/desktop/scripts/macos/pkg_arm64.sh
           ./apps/desktop/scripts/macos/pkg_arm64.sh "${VERSION_NUM}"
 
-          PACKAGE_FILE="${GITHUB_WORKSPACE}/crossdesk-macos-arm64-${VERSION_NUM}.pkg"
+          PACKAGE_FILE="${GITHUB_WORKSPACE}/crossdeck-macos-arm64-${VERSION_NUM}.pkg"
           test -s "${PACKAGE_FILE}"
-          VERIFY_DIR="$(mktemp -d "${RUNNER_TEMP}/crossdesk-macos-pkg.XXXXXX")"
+          VERIFY_DIR="$(mktemp -d "${RUNNER_TEMP}/crossdeck-macos-pkg.XXXXXX")"
           trap 'rm -rf "${VERIFY_DIR}"' EXIT
           pkgutil --expand-full "${PACKAGE_FILE}" "${VERIFY_DIR}/expanded"
-          APP_PATH="$(find "${VERIFY_DIR}/expanded" -type d -name 'CrossDesk.app' -print -quit)"
+          APP_PATH="$(find "${VERIFY_DIR}/expanded" -type d -name 'CrossDeck.app' -print -quit)"
           if [[ -z "${APP_PATH}" ]]; then
-            echo "CrossDesk.app is missing from ${PACKAGE_FILE}" >&2
+            echo "CrossDeck.app is missing from ${PACKAGE_FILE}" >&2
             exit 1
           fi
           ./apps/desktop/scripts/macos/verify_app.sh "${APP_PATH}" arm64
@@ -647,7 +647,7 @@ jobs:
           fi
 
           mkdir -p macos-artifacts
-          cp -X "${PACKAGE_FILE}" "macos-artifacts/crossdesk-macos-arm64-${VERSION_NUM}.pkg"
+          cp -X "${PACKAGE_FILE}" "macos-artifacts/crossdeck-macos-arm64-${VERSION_NUM}.pkg"
           ls -la macos-artifacts/
 
       - name: Cleanup macOS signing keychain
@@ -661,8 +661,8 @@ jobs:
         if: inputs.warmup_cache_only != true
         uses: actions/upload-artifact@v6
         with:
-          name: crossdesk-macos-arm64-${{ env.VERSION_NUM }}
-          path: macos-artifacts/crossdesk-macos-arm64-${{ env.VERSION_NUM }}.pkg
+          name: crossdeck-macos-arm64-${{ env.VERSION_NUM }}
+          path: macos-artifacts/crossdeck-macos-arm64-${{ env.VERSION_NUM }}.pkg
           if-no-files-found: error
 
   build-android-arm64:
@@ -861,7 +861,7 @@ jobs:
             trap 'rm -rf "${SIGN_DIR}"' EXIT
             printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${SIGN_DIR}/release.keystore"
             "${TOOLS}/zipalign" -P 16 -f -v 4 "${UNSIGNED_APK}" "${SIGN_DIR}/aligned.apk"
-            SIGNED_OUT="${OUT_DIR}/crossdesk-android-arm64-${ANDROID_ARTIFACT_VERSION}.apk"
+            SIGNED_OUT="${OUT_DIR}/crossdeck-android-arm64-${ANDROID_ARTIFACT_VERSION}.apk"
             "${TOOLS}/apksigner" sign \
               --ks "${SIGN_DIR}/release.keystore" \
               --ks-key-alias "${ANDROID_KEY_ALIAS}" \
@@ -873,8 +873,8 @@ jobs:
             "${TOOLS}/zipalign" -c -P 16 -v 4 "${SIGNED_OUT}"
           else
             echo "Android signing keystore not configured; staging Debug APK and Unsigned Release APK."
-            cp "${DEBUG_APK}" "${OUT_DIR}/crossdesk-android-arm64-debug-${ANDROID_ARTIFACT_VERSION}.apk"
-            cp "${UNSIGNED_APK}" "${OUT_DIR}/crossdesk-android-arm64-unsigned-${ANDROID_ARTIFACT_VERSION}.apk"
+            cp "${DEBUG_APK}" "${OUT_DIR}/crossdeck-android-arm64-debug-${ANDROID_ARTIFACT_VERSION}.apk"
+            cp "${UNSIGNED_APK}" "${OUT_DIR}/crossdeck-android-arm64-unsigned-${ANDROID_ARTIFACT_VERSION}.apk"
           fi
           ls -lh "${OUT_DIR}"
 
@@ -882,7 +882,7 @@ jobs:
         if: inputs.warmup_cache_only != true
         uses: actions/upload-artifact@v6
         with:
-          name: crossdesk-android-arm64-${{ needs.prepare-version.outputs.version }}
+          name: crossdeck-android-arm64-${{ needs.prepare-version.outputs.version }}
           path: android-artifacts/*.apk
           if-no-files-found: error
 
@@ -941,18 +941,18 @@ jobs:
               ["", "## What'\''s new", ""] + (."en-US" | map("- " + .)) + [""]) | .[]' \
               apps/desktop/resources/release-notes.json > "${NOTES_FILE}"
           else
-            printf '## Release %s\n\n' "${VERSION_NUM}" > "${NOTES_FILE}"
+            printf '## CrossDeck %s\n\n' "${VERSION_NUM}" > "${NOTES_FILE}"
           fi
 
           SHORT_SHA="${GITHUB_SHA:0:8}"
           cat >> "${NOTES_FILE}" <<EOF
 
-          ## Artifacts (${VERSION_NUM})
+          ## CrossDeck Artifacts (${VERSION_NUM})
 
-          - **Linux amd64**: Standard \`.deb\` and virtual-desktop Xfce \`.deb\`
-          - **Windows x64**: NSIS installer \`.exe\` and portable \`.zip\`
-          - **macOS arm64**: Installer \`.pkg\`
-          - **Android arm64**: \`.apk\` (API 26+, 16 KB aligned)
+          - **Linux amd64**: Standard \`crossdeck-linux-amd64-*.deb\` and virtual-desktop Xfce \`crossdeck-virtual-desktop-xfce-linux-amd64-*.deb\`
+          - **Windows x64**: NSIS installer \`crossdeck-win-x64-*.exe\` and portable \`crossdeck-win-x64-portable-*.zip\`
+          - **macOS arm64**: Installer \`crossdeck-macos-arm64-*.pkg\`
+          - **Android arm64**: \`crossdeck-android-arm64-*.apk\` (API 26+, 16 KB aligned)
           - **Checksums**: \`SHA256SUMS.txt\`
 
           Source commit: [\`${SHORT_SHA}\`](https://github.com/${GITHUB_REPOSITORY}/tree/${GITHUB_SHA})
@@ -965,17 +965,17 @@ jobs:
 
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" \
-              --title "Release ${VERSION_NUM}" \
+              --title "CrossDeck ${VERSION_NUM}" \
               --notes-file "${NOTES_FILE}"
             gh release upload "${TAG}" release/* --repo "${GITHUB_REPOSITORY}" --clobber
           elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             gh release create "${TAG}" release/* --repo "${GITHUB_REPOSITORY}" \
-              --title "Release ${VERSION_NUM}" \
+              --title "CrossDeck ${VERSION_NUM}" \
               --notes-file "${NOTES_FILE}"
           else
             gh release create "${TAG}" release/* --repo "${GITHUB_REPOSITORY}" \
               --target "${GITHUB_SHA}" \
-              --title "Release ${VERSION_NUM}" \
+              --title "CrossDeck ${VERSION_NUM}" \
               --notes-file "${NOTES_FILE}"
           fi
 
@@ -1015,7 +1015,7 @@ jobs:
             --output "${CHANNEL_DIR}/version.json" \
             --artifacts release \
             --tag "${TAG}" \
-            --name "Release ${VERSION_NUM}" \
+            --name "CrossDeck ${VERSION_NUM}" \
             --notes "${NOTES_FILE}" \
             --verify-downloads
 

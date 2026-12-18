@@ -17,9 +17,9 @@
 namespace crossdesk {
 
 inline constexpr wchar_t kCrossDeskSessionHelperPipePrefix[] =
-    L"\\\\.\\pipe\\CrossDeskSessionHelper-";
+    L"\\\\.\\pipe\\CrossDeckSessionHelper-";
 inline constexpr wchar_t kCrossDeskSecureInputHelperPipePrefix[] =
-    L"\\\\.\\pipe\\CrossDeskSecureInputHelper-";
+    L"\\\\.\\pipe\\CrossDeckSecureInputHelper-";
 inline constexpr char kCrossDeskSessionHelperStatusCommand[] = "status";
 inline constexpr DWORD kActiveSessionPollMs = 250;
 inline constexpr char kCrossDeskSecureInputKeyboardCommandPrefix[] =
@@ -42,9 +42,9 @@ inline constexpr char kCrossDeskSecureInputCaptureStopCommand[] =
     "capture-stop";
 inline constexpr DWORD kCrossDeskSecureInputPipeBufferBytes = 16 * 1024 * 1024;
 inline constexpr wchar_t kCrossDeskSecureDesktopFrameMappingPrefix[] =
-    L"Global\\CrossDeskSecureDesktopFrame-";
+    L"Global\\CrossDeckSecureDesktopFrame-";
 inline constexpr wchar_t kCrossDeskSecureDesktopFrameReadyEventPrefix[] =
-    L"Global\\CrossDeskSecureDesktopFrameReady-";
+    L"Global\\CrossDeckSecureDesktopFrameReady-";
 inline constexpr uint32_t kCrossDeskSecureDesktopFrameMagic = 0x50444358;
 // Version 3 distinguishes embedded, hidden and unavailable cursor states.
 // The GUI and local session helper must be deployed together.

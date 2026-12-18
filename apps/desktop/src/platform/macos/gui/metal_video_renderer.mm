@@ -1019,7 +1019,7 @@ struct MacMetalVideoRenderer::Impl {
           [library newFunctionWithName:@"nv12_fragment"];
       MTLRenderPipelineDescriptor* descriptor =
           [[MTLRenderPipelineDescriptor alloc] init];
-      descriptor.label = @"CrossDesk NV12";
+      descriptor.label = @"CrossDeck NV12";
       descriptor.vertexFunction = vertex;
       descriptor.fragmentFunction = fragment;
       // Render directly into the single-sample CAMetalLayer drawable.

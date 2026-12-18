@@ -17,8 +17,8 @@
 
 namespace crossdesk::windows_unlock {
 
-inline constexpr wchar_t kProviderId[] = L"{FBEC31A3-7425-4EB0-9A95-C0F61B79CF3A}";
-inline constexpr wchar_t kNotifyEvent[] = L"Local\\CrossDesk.Unlock.v1";
+inline constexpr wchar_t kProviderId[] = L"{7A4C9E21-5B3F-4D82-8E14-9C6A2F0D3B7E}";
+inline constexpr wchar_t kNotifyEvent[] = L"Local\\CrossDeck.Unlock.v1";
 inline constexpr ULONGLONG kRequestLifetimeMs = 10000;
 
 struct LockedConsole {

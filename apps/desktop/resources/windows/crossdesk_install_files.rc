@@ -1,5 +1,5 @@
 // Both update helpers inherit their caller's privileges.
 1 24 "crossdesk_updater.manifest"
-#define CROSSDESK_FILE_DESCRIPTION "CrossDesk Installer File Helper"
-#define CROSSDESK_ORIGINAL_FILENAME "crossdesk_install_files.exe"
+#define CROSSDESK_FILE_DESCRIPTION "CrossDeck Installer File Helper"
+#define CROSSDESK_ORIGINAL_FILENAME "crossdeck_install_files.exe"
 #include "version_info.rcinc"

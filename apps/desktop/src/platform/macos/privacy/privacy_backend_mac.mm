@@ -142,7 +142,7 @@ void SyncPrivacyDisplays(WindowState& state, NSArray<NSScreen*>* screens) {
         [NSString stringWithUTF8String:(text.allow_local_unlock ? text.unlock_hint : text.locked_hint).c_str()],
         text.allow_local_unlock, text.black_screen);
     if (!content) {
-      state.failure = "Could not load the CrossDesk privacy screen logo";
+      state.failure = "Could not load the CrossDeck privacy screen logo";
       return;
     }
     // Cover high-level input method panels while keeping the system cursor plane above us.
@@ -376,7 +376,7 @@ class MacPrivacyBackend final : public PrivacyBackend {
         if (!UpdateMacPrivacyCoverView(monitor.cover.contentView,
             [NSString stringWithUTF8String:(text.allow_local_unlock ? text.unlock_hint : text.locked_hint).c_str()],
             text.allow_local_unlock, text.black_screen)) {
-          state->failure = "Could not load the CrossDesk privacy screen logo";
+          state->failure = "Could not load the CrossDeck privacy screen logo";
           break;
         }
       }

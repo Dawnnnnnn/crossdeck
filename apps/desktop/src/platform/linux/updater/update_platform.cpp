@@ -25,14 +25,14 @@ bool VerifiedInstallation(const fs::path& application, const std::string& name,
   if (Run("/usr/bin/dpkg-query", {"--control-show", name, "md5sums"}, &sums) != 0 ||
       Run("/usr/bin/dpkg", {"--verify", name}, &differences) != 0 || !differences.empty())
     return false;
-  for (const auto& path : {fs::path("/usr/bin/crossdesk"), application, HelperPath(application)}) {
+  for (const auto& path : {fs::path("/usr/bin/crossdeck"), application, HelperPath(application)}) {
     if (sums.find("  " + path.relative_path().string() + "\n") == std::string::npos ||
         !InstalledExecutable(path)) return false;
   }
   std::istringstream files(sums);
   std::string checksum, relative;
   while (files >> checksum >> relative) {
-    if (relative.rfind("usr/lib/crossdesk/libslint_cpp", 0) != 0) continue;
+    if (relative.rfind("usr/lib/crossdeck/libslint_cpp", 0) != 0) continue;
     const auto library = fs::path("/") / relative;
     const auto info = fs::symlink_status(library);
     return library.parent_path() == application.parent_path() && fs::is_regular_file(info) &&
@@ -64,7 +64,7 @@ std::vector<std::string> HeadlessArguments(const std::vector<std::string>& argum
 
 fs::path ExecutablePath() { return fs::read_symlink("/proc/self/exe"); }
 bool SupportedInstallation(const fs::path& application) {
-  return application == fs::path("/usr/lib/crossdesk/crossdesk-bin") &&
+  return application == fs::path("/usr/lib/crossdeck/crossdeck-bin") &&
          !PlatformKey(application).empty() && fs::is_regular_file(HelperPath(application)) &&
          access("/usr/bin/pkexec", X_OK) == 0 && access("/usr/bin/apt-get", X_OK) == 0;
 }
@@ -87,19 +87,19 @@ void WaitForApplicationExit(const fs::path& application) {
         std::ifstream comm(entry.path() / "comm");
         std::string process_name;
         std::getline(comm, process_name);
-        if (process_name == "crossdesk-bin") running = true;
+        if (process_name == "crossdeck-bin") running = true;
       }
     }
     if (!running) return;
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
   } while (std::chrono::steady_clock::now() < deadline);
-  throw std::runtime_error("CrossDesk is still running; stop other sessions or its supervisor and retry");
+  throw std::runtime_error("CrossDeck is still running; stop other sessions or its supervisor and retry");
 }
 InstallResult InstallPackage(const fs::path& package, const fs::path& application,
                              const Artifact& artifact) {
   if (PlatformKey(application) != artifact.platform) return InstallResult::kRepairRequired;
   const auto name = artifact.platform.find("-virtual-desktop-xfce") != std::string::npos
-      ? "crossdesk-virtual-desktop-xfce" : "crossdesk";
+      ? "crossdeck-virtual-desktop-xfce" : "crossdeck";
   // No shell and no automatic dependency removal. apt owns dpkg locking and
   // dependency resolution; a busy/broken package manager is reported as failure.
   setenv("DEBIAN_FRONTEND", "noninteractive", 1);
@@ -115,9 +115,9 @@ InstallResult InstallPackage(const fs::path& package, const fs::path& applicatio
 }
 void NotifyRepairRequired(const std::string& message) {
   if (access("/usr/bin/zenity", X_OK) == 0)
-    Launch("/usr/bin/zenity", {"--error", "--title=CrossDesk", "--text", message});
+    Launch("/usr/bin/zenity", {"--error", "--title=CrossDeck", "--text", message});
   else if (access("/usr/bin/notify-send", X_OK) == 0)
-    Launch("/usr/bin/notify-send", {"--urgency=critical", "CrossDesk", message});
+    Launch("/usr/bin/notify-send", {"--urgency=critical", "CrossDeck", message});
 }
 std::vector<std::string> RestartArguments() {
   // The built-in headless supervisor forks the GUI without exec, so procfs
@@ -130,6 +130,6 @@ std::vector<std::string> RestartArguments() {
   return HeadlessArguments(arguments);
 }
 void Restart(const fs::path&, const std::vector<std::string>& arguments) {
-  Launch("/usr/bin/crossdesk", HeadlessArguments(arguments));
+  Launch("/usr/bin/crossdeck", HeadlessArguments(arguments));
 }
 }  // namespace crossdesk::updater

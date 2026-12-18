@@ -55,11 +55,11 @@ def write_about_resources(output, version):
 
     revision = git(ROOT, 'rev-parse', 'HEAD')
     mini = git(ROOT / 'deps/submodules/minirtc', 'rev-parse', 'HEAD')
-    repository = 'https://github.com/kunkundi/crossdesk'
+    repository = 'https://github.com/Dawnnnnnn/crossdeck'
     source = repository + (f'/tree/{revision}' if revision else '')
     gpl = {'title': 'GNU GPL v3', 'text': (ROOT / 'LICENSE').read_text()}
     components = [
-        {'id': 'crossdesk', 'name': 'CrossDesk', 'version': version,
+        {'id': 'crossdesk', 'name': 'CrossDeck', 'version': version,
          'license': 'GPL-3.0-only', 'sourceURL': source, 'documents': [gpl]},
         {'id': 'minirtc', 'name': 'MiniRTC', 'version': mini[:12],
          'license': 'LGPL-3.0-only',

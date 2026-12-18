@@ -7,7 +7,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>CrossDesk</string>
+	<string>CrossDeck</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -29,11 +29,11 @@
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>开启共享后，CrossDesk 会将此设备的麦克风声音传到当前连接的电脑。</string>
+	<string>开启共享后，CrossDeck 会将此设备的麦克风声音传到当前连接的电脑。</string>
 	<key>NSMotionUsageDescription</key>
-	<string>开启自动旋转后，CrossDesk 在本机使用加速度计判断手机方向，让远程画面随手机旋转。</string>
+	<string>开启自动旋转后，CrossDeck 在本机使用加速度计判断手机方向，让远程画面随手机旋转。</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>CrossDesk 需要访问本地网络，以连接同一局域网内的电脑，进行远程控制和文件传输。</string>
+	<string>CrossDeck 需要访问本地网络，以连接同一局域网内的电脑，进行远程控制和文件传输。</string>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>UIBackgroundModes</key>

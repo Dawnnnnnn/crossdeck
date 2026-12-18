@@ -23,7 +23,7 @@ int wmain(int argc, wchar_t** argv) {
   for (bool abandon : {false, true}) {
     const auto suffix = std::to_wstring(GetCurrentProcessId()) +
                         (abandon ? L"-abandon" : L"-release");
-    const auto name = L"Global\\CrossDeskLifetimeTest-" + suffix;
+    const auto name = L"Global\\CrossDeckLifetimeTest-" + suffix;
     const auto ready_name = name + L"-ready";
     HANDLE owned = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE exit_owner = CreateEventW(nullptr, TRUE, FALSE, nullptr);

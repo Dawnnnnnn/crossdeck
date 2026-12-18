@@ -112,7 +112,7 @@ jobs:
       - name: Download mobile release artifact
         uses: actions/download-artifact@v8
         with:
-          name: crossdesk-${{ env.PLATFORM }}-arm64${{ env.PLATFORM == 'ios' && '-unsigned' || '' }}-${{ env.VERSION }}
+          name: crossdeck-${{ env.PLATFORM }}-arm64${{ env.PLATFORM == 'ios' && '-unsigned' || '' }}-${{ env.VERSION }}
           path: release
 
       - name: Prepare release notes
@@ -123,7 +123,7 @@ jobs:
             SIGNING_NOTE="Sign the unsigned arm64 IPA with your own development identity before installing it on a device. The ZIP includes the app, source metadata, third-party source catalog and debug symbols."
           else
             PLATFORM_NAME="Android"
-            SIGNING_NOTE="The arm64 Release APK is signed with the CrossDesk publishing key and can be installed directly. It includes source metadata, license documents and native build recipes."
+            SIGNING_NOTE="The arm64 Release APK is signed with the CrossDeck publishing key and can be installed directly. It includes source metadata, license documents and native build recipes."
           fi
           cat > "${RUNNER_TEMP}/mobile-release-notes.md" << EOF
           ${PLATFORM_NAME} ${VERSION}
@@ -150,7 +150,7 @@ jobs:
         run: |
           curl --fail --silent --show-error --retry 3 --max-time 30 \
             -H 'Cache-Control: no-cache' \
-            https://raw.githubusercontent.com/Dawnnnnnn/crossdesk-enhance/update-channel/version.json -o current-version.json
+            https://raw.githubusercontent.com/Dawnnnnnn/crossdeck/update-channel/version.json -o current-version.json
 
       - name: Verify public download and update mobile version.json
         shell: bash

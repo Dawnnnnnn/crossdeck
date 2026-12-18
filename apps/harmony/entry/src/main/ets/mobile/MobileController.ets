@@ -364,7 +364,7 @@ export class MobileController {
         host: this.state.server, port: Number(this.state.port), failure: failure }));
       if (!report) throw new Error('diagnostics unavailable');
       await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN,
-        `CrossDesk ${this.state.version} (HarmonyOS)\n${report}`));
+        `CrossDeck ${this.state.version} (HarmonyOS)\n${report}`));
       this.toast(tr("已复制到剪贴板"));
     } catch { this.toast(tr("复制失败，请重试")); }
   }

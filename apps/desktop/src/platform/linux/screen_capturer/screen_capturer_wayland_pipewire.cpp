@@ -476,7 +476,7 @@ bool ScreenCapturerWayland::SetupPipeWireStream(bool relaxed_connect,
   }
 
   pw_thread_loop_ =
-      pipewire->thread_loop_new("crossdesk-wayland-capture", nullptr);
+      pipewire->thread_loop_new("crossdeck-wayland-capture", nullptr);
   if (!pw_thread_loop_) {
     LOG_ERROR("Failed to create PipeWire thread loop");
     return false;
@@ -537,7 +537,7 @@ bool ScreenCapturerWayland::SetupPipeWireStream(bool relaxed_connect,
   }
 
   pw_stream_ =
-      pipewire->stream_new(pw_core_, "CrossDesk Wayland Capture", stream_props);
+      pipewire->stream_new(pw_core_, "CrossDeck Wayland Capture", stream_props);
   if (!pw_stream_) {
     LOG_ERROR("Failed to create PipeWire stream");
     pipewire->thread_loop_unlock(pw_thread_loop_);

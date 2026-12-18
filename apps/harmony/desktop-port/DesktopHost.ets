@@ -288,7 +288,7 @@ export class DesktopHost {
     let target = DesktopHost.windows.get(id);
     if (event.op === 'visible' && event.visible && target === undefined) {
       target = await DesktopHost.stage.getMainWindowSync().createSubWindowWithOptions(`crossdesk-slint-${id}`,
-        { title: DesktopHost.properties.get(id)?.title ?? 'CrossDesk', decorEnabled: !DesktopHost.properties.get(id)?.noFrame, isModal: false,
+        { title: DesktopHost.properties.get(id)?.title ?? 'CrossDeck', decorEnabled: !DesktopHost.properties.get(id)?.noFrame, isModal: false,
           zLevelAboveParentLoosened: !DesktopHost.properties.get(id)?.topmost, maximizeSupported: true });
       DesktopHost.windows.set(id, target);
       try {

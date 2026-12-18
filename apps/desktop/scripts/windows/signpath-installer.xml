@@ -4,13 +4,13 @@
     <parameter name="version" required="true" />
     <parameter name="arch" default-value="x64" />
   </parameters>
-  <pe-file path="crossdesk-win-${arch}-${version}.exe"
-           product-name="CrossDesk"
+  <pe-file path="crossdeck-win-${arch}-${version}.exe"
+           product-name="CrossDeck"
            product-version="${version}"
            file-version="${version}"
-           company-name="CrossDesk"
-           copyright="Copyright (C) CrossDesk contributors"
-           original-filename="crossdesk-win-${arch}-${version}.exe">
+           company-name="CrossDeck"
+           copyright="Copyright (C) CrossDeck contributors"
+           original-filename="crossdeck-win-${arch}-${version}.exe">
     <authenticode-sign />
   </pe-file>
 </artifact-configuration>

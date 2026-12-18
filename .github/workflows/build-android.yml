@@ -300,14 +300,14 @@ jobs:
                   if (element["versionName"] != os.environ["ANDROID_VERSION_NAME"] or
                       element["versionCode"] != int(os.environ["ANDROID_VERSION_CODE"])):
                       raise ValueError(f"Unexpected Android {variant} version: {element}")
-          output = Path(os.environ["RUNNER_TEMP"]) / "crossdesk-android"
+          output = Path(os.environ["RUNNER_TEMP"]) / "crossdeck-android"
           for variant, source in (
               ("unsigned", "release/app-release-unsigned.apk"),
               ("debug", "debug/app-debug.apk"),
           ):
               destination = output / variant
               destination.mkdir(parents=True, exist_ok=True)
-              shutil.copyfile(apk_dir / source, destination / f"crossdesk-android-arm64-{variant}-{version}.apk")
+              shutil.copyfile(apk_dir / source, destination / f"crossdeck-android-arm64-{variant}-{version}.apk")
           with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
               stream.write(f"version={version}\n")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
@@ -319,14 +319,14 @@ jobs:
       - name: Upload unsigned Release APK
         uses: actions/upload-artifact@v6
         with:
-          name: crossdesk-android-arm64-unsigned-${{ steps.package.outputs.version }}
-          path: ${{ runner.temp }}/crossdesk-android/unsigned/*.apk
+          name: crossdeck-android-arm64-unsigned-${{ steps.package.outputs.version }}
+          path: ${{ runner.temp }}/crossdeck-android/unsigned/*.apk
           if-no-files-found: error
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v6
         with:
-          name: crossdesk-android-arm64-debug-${{ steps.package.outputs.version }}
-          path: ${{ runner.temp }}/crossdesk-android/debug/*.apk
+          name: crossdeck-android-arm64-debug-${{ steps.package.outputs.version }}
+          path: ${{ runner.temp }}/crossdeck-android/debug/*.apk
           if-no-files-found: error
           retention-days: 14

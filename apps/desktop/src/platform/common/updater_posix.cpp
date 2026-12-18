@@ -22,7 +22,7 @@
 namespace crossdesk::updater {
 namespace {
 std::string LockPrefix(const fs::path& application) {
-  return "/var/run/crossdesk-update-" + Sha256(fs::weakly_canonical(application).string());
+  return "/var/run/crossdeck-update-" + Sha256(fs::weakly_canonical(application).string());
 }
 
 struct ScopedFd {
@@ -77,12 +77,12 @@ bool OwnedJobDirectory(const fs::path& job) {
 fs::path PrivateDirectory() {
   // Ignore TMPDIR in privileged processes. mkdtemp creates a private 0700
   // directory; installation only consumes a verified copy inside this directory.
-  std::string pattern = "/tmp/crossdesk-update-XXXXXX";
+  std::string pattern = "/tmp/crossdeck-update-XXXXXX";
   if (!mkdtemp(pattern.data())) throw std::runtime_error("Cannot create private update directory");
   return fs::path(pattern);
 }
 fs::path HelperPath(const fs::path& application) {
-  return application.parent_path() / "crossdesk_updater";
+  return application.parent_path() / "crossdeck_updater";
 }
 std::shared_ptr<void> PinHelper(const fs::path&) { return {}; }
 

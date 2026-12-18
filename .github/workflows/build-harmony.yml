@@ -182,7 +182,7 @@ jobs:
       - name: Upload the unsigned HAP
         uses: actions/upload-artifact@v7
         with:
-          name: crossdesk-harmony-${{ matrix.client }}-arm64-unsigned
+          name: crossdeck-harmony-${{ matrix.client }}-arm64-unsigned
           path: apps/harmony/.native/${{ matrix.project }}/entry/build/default/outputs/default/entry-default-unsigned.hap
           if-no-files-found: error
 
@@ -190,7 +190,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: crossdesk-harmony-${{ matrix.client }}-build-log
+          name: crossdeck-harmony-${{ matrix.client }}-build-log
           path: ${{ runner.temp }}/harmony-${{ matrix.client }}-build.log
           if-no-files-found: ignore
           retention-days: 7

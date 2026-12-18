@@ -59,7 +59,7 @@ bool ApplyServiceAutostart(StartupChange change, std::string& error,
       error = "Could not save the unattended startup preference";
     else if (!SetCrossDeskServiceAutoStart(false))
       error = "Could not change the Windows service to manual startup";
-    else if (!platform::RemoveInstalledAutostart("CrossDesk"))
+    else if (!platform::RemoveInstalledAutostart("CrossDeck"))
       error = "Could not remove the user-session login task";
     else
       return true;
@@ -71,20 +71,20 @@ bool ApplyServiceAutostart(StartupChange change, std::string& error,
     error = "Could not read the unattended startup preference";
     return false;
   }
-  PathManager paths("CrossDesk");
+  PathManager paths("CrossDeck");
   const auto config = paths.GetCachePath() / "config.ini";
   if (migrate) {
     // A machine-level decision (including a later CLI disable) supersedes the
     // older per-user switch. Only an explicit legacy opt-in promotes a host.
     if (previous == false) {
-      if (platform::RemoveInstalledAutostart("CrossDesk")) return true;
+      if (platform::RemoveInstalledAutostart("CrossDeck")) return true;
       error = "Could not clean up disabled login startup";
       return false;
     }
     if (previous == true) {
       // Only the installed copy owning the boot service may rebind this
       // user's existing logon task after an installer or GUI service repair.
-      if (!platform::MigrateInstalledAutostart("CrossDesk", IsServiceAutostartEnabled())) {
+      if (!platform::MigrateInstalledAutostart("CrossDeck", IsServiceAutostartEnabled())) {
         error = "Could not update the existing login entry";
         return false;
       }
@@ -99,7 +99,7 @@ bool ApplyServiceAutostart(StartupChange change, std::string& error,
     CSimpleIniA legacy;
     legacy.SetUnicode(true);
     if (legacy.LoadFile(config.c_str()) < 0) {
-      error = "Could not read the previous CrossDesk settings";
+      error = "Could not read the previous CrossDeck settings";
       return false;
     }
     // SimpleIni's generic boolean reader also accepts truncated or malformed
@@ -109,16 +109,16 @@ bool ApplyServiceAutostart(StartupChange change, std::string& error,
   }
 
   const auto executable = platform::GetAutostartExecutablePath();
-  const auto service = platform::SiblingExecutablePath(L"crossdesk_service.exe");
+  const auto service = platform::SiblingExecutablePath(L"crossdeck_service.exe");
   std::error_code file_error;
   if (executable.empty() || !std::filesystem::is_regular_file(service, file_error) ||
-      !std::filesystem::is_regular_file(service.parent_path() / L"crossdesk_session_helper.exe", file_error)) {
+      !std::filesystem::is_regular_file(service.parent_path() / L"crossdeck_session_helper.exe", file_error)) {
     error = "The Windows service or session helper is missing. Repair the installation";
     return false;
   }
   // An old credential cache may need conversion by the GUI. Preserve the
   // user's login opt-in so that login itself can finish the unattended setup.
-  if (migrate && !platform::EnableAutostart("CrossDesk", executable)) {
+  if (migrate && !platform::EnableAutostart("CrossDeck", executable)) {
     error = "Could not configure the user-session login task";
     return false;
   }
@@ -182,7 +182,7 @@ bool ApplyServiceAutostart(StartupChange change, std::string& error,
   } else if (!StartAndWaitForCrossDeskService()) {
     error = "The Windows service did not start or respond";
   } else if (migrate ? finish_setup()
-                     : platform::EnableAutostart("CrossDesk", executable, finish_setup)) {
+                     : platform::EnableAutostart("CrossDeck", executable, finish_setup)) {
     return true;
   } else if (error.empty()) {
     error = "Could not configure the user-session login task";

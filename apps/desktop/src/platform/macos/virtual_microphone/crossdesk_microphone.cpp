@@ -1,4 +1,4 @@
-// CrossDesk's Core Audio loopback device. HAL supplies mixed playback and
+// CrossDeck's Core Audio loopback device. HAL supplies mixed playback and
 // requests microphone samples on the same 48 kHz device clock.
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CFPlugInCOM.h>
@@ -21,9 +21,9 @@ constexpr AudioObjectID kOutput = 4;
 constexpr Float64 kRate = 48000;
 constexpr UInt32 kClockPeriod = 512;
 constexpr size_t kRingSize = 32768;
-const CFStringRef kDeviceUID = CFSTR("cn.crossdesk.microphone.device");
-const CFStringRef kBundleID = CFSTR("cn.crossdesk.microphone.driver");
-const CFStringRef kName = CFSTR("CrossDesk Microphone");
+const CFStringRef kDeviceUID = CFSTR("io.crossdeck.microphone.device");
+const CFStringRef kBundleID = CFSTR("io.crossdeck.microphone.driver");
+const CFStringRef kName = CFSTR("CrossDeck Microphone");
 AudioServerPlugInHostRef host;
 std::atomic<ULONG> references{0};
 std::atomic<UInt32> running{0};
@@ -101,7 +101,7 @@ OSStatus ReadProperty(AudioObjectID object, const Address& address,
     case kAudioObjectPropertyName:
       return reply.String(kName);
     case kAudioObjectPropertyManufacturer:
-      return reply.String(CFSTR("CrossDesk"));
+      return reply.String(CFSTR("CrossDeck"));
     case kAudioObjectPropertyOwnedObjects:
     case kAudioDevicePropertyStreams:
     case kAudioPlugInPropertyDeviceList: {
@@ -153,7 +153,7 @@ OSStatus ReadProperty(AudioObjectID object, const Address& address,
       case kAudioDevicePropertyDeviceUID:
         return reply.String(kDeviceUID);
       case kAudioDevicePropertyModelUID:
-        return reply.String(CFSTR("cn.crossdesk.microphone.model"));
+        return reply.String(CFSTR("io.crossdeck.microphone.model"));
       case kAudioDevicePropertyTransportType:
         return reply.Value(UInt32(kAudioDeviceTransportTypeVirtual));
       case kAudioDevicePropertyDeviceIsAlive:
@@ -379,7 +379,7 @@ AudioServerPlugInDriverInterface interface = {
 }  // namespace
 
 extern "C" __attribute__((visibility("default"))) void*
-CrossDeskMicrophoneFactory(CFAllocatorRef, CFUUIDRef type) {
+CrossDeckMicrophoneFactory(CFAllocatorRef, CFUUIDRef type) {
   if (!type || !CFEqual(type, kAudioServerPlugInTypeUUID)) return nullptr;
   AddRef(nullptr);
   return &interfacePtr;

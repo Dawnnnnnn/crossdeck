@@ -4,7 +4,8 @@ function main(plat, portable)
     import("core.project.config")
     import("core.project.project")
     config.load()
-    config.set("plat", plat or "windows", {force = true})
+    plat = plat or "windows"
+    config.set("plat", plat, {force = true})
     config.set("arch", plat == "macosx" and "arm64" or "x64", {force = true})
     config.set("CROSSDESK_PORTABLE", portable == "true", {force = true})
     config.set("CROSSDESK_VERSION", "v1.5.3-2-20260913", {force = true})
@@ -59,7 +60,28 @@ function main(plat, portable)
         assert(seen[file], "missing version consumer: " .. file)
     end
 
+    assert(targets.crossdesk:basename() == (plat == "windows" and "CrossDeck" or "crossdeck"),
+        "unexpected crossdesk output basename: " .. tostring(targets.crossdesk:basename()))
+    if portable ~= "true" then
+        assert(targets.crossdesk_updater:basename() == "crossdeck_updater",
+            "unexpected crossdesk_updater output basename: " .. tostring(targets.crossdesk_updater:basename()))
+    end
+
     if plat == "windows" then
+        assert(targets.crossdesk_service:basename() == "crossdeck_service",
+            "unexpected crossdesk_service output basename")
+        assert(targets.crossdesk_session_helper:basename() == "crossdeck_session_helper",
+            "unexpected crossdesk_session_helper output basename")
+        assert(targets.crossdesk_privacy_window:basename() == "crossdeck_privacy_window",
+            "unexpected crossdesk_privacy_window output basename")
+        assert(targets.crossdesk_privacy_cursor_helper:basename() == "crossdeck_privacy_cursor_helper",
+            "unexpected crossdesk_privacy_cursor_helper output basename")
+        assert(targets.crossdesk_unlock:basename() == "crossdeck_unlock",
+            "unexpected crossdesk_unlock output basename")
+        if portable ~= "true" then
+            assert(targets.crossdesk_install_files:basename() == "crossdeck_install_files",
+                "unexpected crossdesk_install_files output basename")
+        end
         for _, name in ipairs({"autostart", "windows_autostart_test"}) do
             assert(contains(effective_defines(targets[name]), "CROSSDESK_PORTABLE=1") ==
                 (portable == "true"), name .. " has inconsistent autostart privilege policy")

@@ -36,7 +36,7 @@ void SetPresentationOptions(NSApplicationPresentationOptions options) {
   @try {
     NSApp.presentationOptions = options;
   } @catch (NSException* exception) {
-    NSLog(@"CrossDesk could not update fullscreen presentation: %@", exception.reason);
+    NSLog(@"CrossDeck could not update fullscreen presentation: %@", exception.reason);
   }
 }
 

@@ -30,14 +30,14 @@ bool VerifiedBundle(const fs::path& bundle, const std::string& version) {
   try {
     const auto contents = bundle / "Contents";
     if (!fs::is_directory(fs::symlink_status(bundle))) return false;
-    if (!InstalledExecutable(contents / "MacOS" / "CrossDesk") ||
-        !InstalledExecutable(contents / "MacOS" / "crossdesk_updater")) return false;
+    if (!InstalledExecutable(contents / "MacOS" / "CrossDeck") ||
+        !InstalledExecutable(contents / "MacOS" / "crossdeck_updater")) return false;
     std::string installed;
     if (Run("/usr/bin/plutil", {"-extract", "CFBundleVersion", "raw", "-o", "-",
                                 (contents / "Info.plist").string()}, &installed) != 0 ||
         (installed != version + "\n" && installed != "v" + version + "\n")) return false;
     return Run("/usr/bin/codesign", {"--verify", "--deep", "--strict",
-                "-R=identifier \"cn.crossdesk.app\"", bundle.string()}) == 0;
+                "-R=identifier \"io.crossdeck.app\"", bundle.string()}) == 0;
   } catch (const std::exception&) {
     return false;
   }
@@ -51,7 +51,7 @@ fs::path ExecutablePath() {
   return fs::canonical(buffer.data());
 }
 bool SupportedInstallation(const fs::path& application) {
-  return application == fs::path("/Applications/CrossDesk.app/Contents/MacOS/CrossDesk") &&
+  return application == fs::path("/Applications/CrossDeck.app/Contents/MacOS/CrossDeck") &&
          fs::is_regular_file(HelperPath(application));
 }
 int RunElevated(const fs::path& executable, const fs::path& job) {
@@ -74,11 +74,11 @@ void WaitForApplicationExit(const fs::path& application) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
   do {
     const int count = proc_listallpids(nullptr, 0);
-    if (count <= 0) throw std::runtime_error("Cannot enumerate CrossDesk processes");
+    if (count <= 0) throw std::runtime_error("Cannot enumerate CrossDeck processes");
     std::vector<pid_t> pids(static_cast<std::size_t>(count) + 256);
     const int length = proc_listallpids(pids.data(), static_cast<int>(pids.size() * sizeof(pid_t)));
     if (length <= 0 || length >= static_cast<int>(pids.size()))
-      throw std::runtime_error("Cannot inspect all CrossDesk processes");
+      throw std::runtime_error("Cannot inspect all CrossDeck processes");
     bool running = false;
     for (int i = 0; i < length; ++i) {
       char path[PROC_PIDPATHINFO_MAXSIZE]{};
@@ -86,14 +86,14 @@ void WaitForApplicationExit(const fs::path& application) {
         if (fs::path(path) == application) running = true;
       } else {
         char name[1024]{};
-        if (proc_name(pids[i], name, sizeof(name)) > 0 && std::string(name) == "CrossDesk")
+        if (proc_name(pids[i], name, sizeof(name)) > 0 && std::string(name) == "CrossDeck")
           running = true;
       }
     }
     if (!running) return;
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
   } while (std::chrono::steady_clock::now() < deadline);
-  throw std::runtime_error("CrossDesk is still running in another session");
+  throw std::runtime_error("CrossDeck is still running in another session");
 }
 InstallResult InstallPackage(const fs::path& package, const fs::path& application,
                              const Artifact& artifact) {
@@ -104,7 +104,7 @@ InstallResult InstallPackage(const fs::path& package, const fs::path& applicatio
 
   // Keep a private, same-volume copy outside the disposable package stage.
   // copyfile clones individual files when possible and copies them otherwise.
-  auto work = (bundle.parent_path() / ".crossdesk-update-XXXXXX").string();
+  auto work = (bundle.parent_path() / ".crossdeck-update-XXXXXX").string();
   if (!mkdtemp(work.data())) return InstallResult::kNotStarted;
   const auto backup = fs::path(work) / bundle.filename();
   std::error_code ignored;
@@ -134,11 +134,11 @@ InstallResult InstallPackage(const fs::path& package, const fs::path& applicatio
   return InstallResult::kVerifiedAfterFailure;
 }
 void NotifyRepairRequired(const std::string& message) {
-  Launch("/usr/bin/osascript", {"-e", "display alert \"CrossDesk\" message " +
+  Launch("/usr/bin/osascript", {"-e", "display alert \"CrossDeck\" message " +
                                 AppleScriptString(message) + " as critical"});
 }
 std::vector<std::string> RestartArguments() { return {}; }
 void Restart(const fs::path&, const std::vector<std::string>&) {
-  Launch("/usr/bin/open", {"/Applications/CrossDesk.app"});
+  Launch("/usr/bin/open", {"/Applications/CrossDeck.app"});
 }
 }  // namespace crossdesk::updater

@@ -32,7 +32,7 @@ bool MutedAudioTap::Start(SpeakerCapturer::speaker_data_cb callback) {
             &pid, &size, &process), "resolve process") || process == kAudioObjectUnknown) return false;
 
     CATapDescription* desc = [[CATapDescription alloc] initMonoGlobalTapButExcludeProcesses:@[@(process)]];
-    desc.name = @"CrossDesk remote audio";
+    desc.name = @"CrossDeck remote audio";
     desc.privateTap = YES;
     desc.muteBehavior = CATapMutedWhenTapped;
     if (!Succeeded(AudioHardwareCreateProcessTap(desc, &tap_), "create tap")) return false;

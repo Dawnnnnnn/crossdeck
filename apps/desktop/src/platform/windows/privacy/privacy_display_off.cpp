@@ -20,9 +20,9 @@
 
 namespace crossdesk {
 namespace {
-constexpr wchar_t kIsolationEvent[] = L"Local\\CrossDesk.PrivacyIsolatedOutput";
-constexpr wchar_t kRestoreAllowed[] = L"Local\\CrossDesk.PrivacyRestoreAllowed";
-constexpr wchar_t kRenewRestoreHold[] = L"Local\\CrossDesk.PrivacyRenewRestoreHold";
+constexpr wchar_t kIsolationEvent[] = L"Local\\CrossDeck.PrivacyIsolatedOutput";
+constexpr wchar_t kRestoreAllowed[] = L"Local\\CrossDeck.PrivacyRestoreAllowed";
+constexpr wchar_t kRenewRestoreHold[] = L"Local\\CrossDeck.PrivacyRenewRestoreHold";
 constexpr UINT32 kApplyPaths = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE;
 
 bool SameTarget(const DISPLAYCONFIG_PATH_TARGET_INFO& a, const DISPLAYCONFIG_PATH_TARGET_INFO& b) {
@@ -398,7 +398,7 @@ int RunWindowsPrivacyDisplayGuard(int argc, char** argv) {
   HANDLE ready = ParseHandle(argv[4]);
   if (!ready || WaitForMultipleObjects(2, watched, FALSE, 0) != WAIT_TIMEOUT)
     return ERROR_INVALID_HANDLE;
-  Handle owner{CreateMutexW(nullptr, TRUE, L"Local\\CrossDesk.PrivacyDisplayOff")};
+  Handle owner{CreateMutexW(nullptr, TRUE, L"Local\\CrossDeck.PrivacyDisplayOff")};
   if (!owner.value || GetLastError() == ERROR_ALREADY_EXISTS) return ERROR_BUSY;
   Layout original;
   if (!original.Read()) return ERROR_BAD_CONFIGURATION;
