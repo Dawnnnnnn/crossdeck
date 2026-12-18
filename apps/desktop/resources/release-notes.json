@@ -1,6 +1,9 @@
 {
   "zh-CN": [
-    "1.7.13-9 更新内容",
+    "1.7.13-10 更新内容",
+    "彻底修复 macOS 在线更新或覆盖安装后「辅助功能」与「录屏与系统录音」权限失效的问题：改用固定长期代码签名证书对 CrossDeck.app、在线更新器、内置动态库与虚拟麦克风驱动签名，将 TCC 校验标识从每次构建变化的 cdhash 稳定为固定证书指纹。",
+    "启用从旧版 ad-hoc 签名到固定签名的自动一次性权限迁移：从 1.7.13-9 及更早版本升级到本版时，安装程序与首次启动会自动清理系统设置中残留的失效旧授权条目（无需手动删除），仅需重新授权一次；后续所有在线更新均会自动保留两项系统权限，不再重复授权。",
+    "1.7.13-9 历史更新",
     "大幅优化 AV1 软编延迟与帧率：将 SVT-AV1 切换为自适应屏内容模式（避免全屏视频/直播触发重型全局块匹配），启用多核 Tile 切分与 fast_decode=2，关闭高开销环路滤波与二次重编、收紧 CBR 缓冲至 60/120ms，并增加码率防抖阈值（消除每 2 秒微小波动即强制插关键帧的卡顿）。",
     "消除 Windows DXGI 回退 AV1 软编时的无效 GPU 同步回读；优化 dav1d 按 CPU 核数自适应多线程解码，并为 Android MediaCodec 解码器启用高频防降频与 1ms 轮询排空。",
     "全平台补齐 AV1 硬件编解码低延迟能力：NVIDIA NVENC AV1 接入 2.5 帧紧致 VBV、2×2 Tile 与单参考帧；Intel QSV / WMF 与 AMD AMF AV1 启用速度优先预设、单参考帧与低突发缓冲；Windows D3D11VA AV1 硬解补齐 ICodecAPI 低延迟开关并支持多帧积压自动切换至零延迟 dav1d；macOS VideoToolbox 解码开启实时模式。",
@@ -35,7 +38,10 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-9",
+    "What’s New in 1.7.13-10",
+    "Fixed macOS Accessibility and Screen Recording permissions breaking after online updates or reinstalls: CrossDeck.app, the updater, bundled libraries, and the virtual microphone driver are now signed with a persistent code-signing certificate so macOS TCC anchors permissions to a stable certificate fingerprint instead of a per-build ad-hoc cdhash.",
+    "Enabled automatic one-time permission migration when upgrading from legacy ad-hoc builds (1.7.13-9 or earlier): the installer and first launch automatically clear stale permission entries so you only need to grant Accessibility and Screen Recording once more without manually removing old rows; all future online updates preserve both permissions automatically.",
+    "Earlier in 1.7.13-9",
     "Significantly improved AV1 software encoding latency and frame rate: switched SVT-AV1 to content-adaptive screen mode (preventing heavy IntraBC stalls on video/live streams), enabled multi-core tile partitioning and fast_decode=2, disabled costly loop filters and recode loops, tightened CBR buffers to 60/120ms, and debounced bitrate-change keyframes to stop periodic 2-second stalls.",
     "Eliminated redundant DXGI GPU-to-CPU readback stalls on Windows when falling back to CPU AV1 encoding; tuned dav1d thread scaling to host CPU cores; added operating-rate boost (with safe fallback) and 1ms output drain polling for Android MediaCodec decoders.",
     "Unified hardware AV1 low-latency tuning across platforms: added tight 2.5-frame VBV, 2×2 tiles, single-reference DPB, and dynamic admission FPS to NVENC AV1; tuned Intel QSV/WMF and AMD AMF AV1 for speed, single reference, and low burst; added ICodecAPI low-latency and multi-frame buffering auto-fallback to dav1d in Windows D3D11VA; enabled RealTime mode for macOS VideoToolbox decoding.",
@@ -70,7 +76,10 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-9 更新內容",
+    "1.7.13-10 更新內容",
+    "徹底修正 macOS 線上更新或覆蓋安裝後「輔助使用」與「螢幕錄製與系統音訊錄製」權限失效的問題：改用固定長期程式碼簽章憑證為 CrossDeck.app、更新程式、內建動態函式庫與虛擬麥克風驅動簽章，將 TCC 驗證識別固定為憑證指紋而非每次建置變動的 cdhash。",
+    "啟用從舊版 ad-hoc 簽章升級的一次性自動權限遷移：從 1.7.13-9 或更早版本升級至本版時，安裝程式與首次啟動會自動清除系統設定中失效的舊授權項目（免手動移除），僅需再授權一次；此後所有線上更新皆會自動保留系統權限。",
+    "1.7.13-9 歷史更新",
     "大幅最佳化 AV1 軟體編碼延遲與幀率：將 SVT-AV1 改為自適應螢幕內容模式，啟用多核 Tile 切分與 fast_decode=2、關閉高耗時濾波與重編、收緊 CBR 緩衝至 60/120ms，並加入位元率防抖機制以消除每 2 秒強制關鍵影格卡頓。",
     "消除 Windows DXGI 退回 AV1 軟編時的無效 GPU 同步回讀；最佳化 dav1d 依 CPU 核心數自適應多執行緒解碼，並為 Android MediaCodec 啟用高頻防降頻與 1ms 輸出排空。",
     "補齊全平台 AV1 硬體編解碼低延遲：NVENC AV1 納入 2.5 影格緊緻 VBV、2×2 Tile 與單參考影格；Intel QSV/WMF 與 AMD AMF AV1 啟用速度優先預設與低突發緩衝；Windows D3D11VA 補齊 ICodecAPI 低延遲並支援多影格積壓自動切換 dav1d；macOS VideoToolbox 解碼啟用即時模式。",
@@ -105,7 +114,10 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-9",
+    "Что нового в версии 1.7.13-10",
+    "Исправлена потеря разрешений «Универсальный доступ» и «Запись экрана» на macOS после онлайн-обновлений: CrossDeck.app, модуль обновления, встроенные библиотеки и драйвер виртуального микрофона теперь подписываются постоянным сертификатом подписи кода, чтобы macOS TCC привязывала разрешения к стабильному отпечатку сертификата вместо меняющегося cdhash.",
+    "Включена автоматическая разовая миграция разрешений при обновлении со старых ad-hoc сборок (1.7.13-9 и ранее): установщик и первый запуск автоматически очистят устаревшие записи без ручного удаления; достаточно выдать разрешения один раз, а все последующие обновления сохранят их автоматически.",
+    "Ранее в 1.7.13-9",
     "Значительно снижена задержка и повышена частота кадров программного кодирования AV1: SVT-AV1 переведён в адаптивный режим экранного контента, включены тайлы, fast_decode=2, плотный буфер CBR 60/120 мс и подавление лишних ключевых кадров каждые 2 секунды.",
     "Устранено лишнее обратное чтение GPU DXGI при откате к программному AV1 в Windows; добавлен адаптивный подбор потоков dav1d и повышенная рабочая частота с 1 мс опросом вывода для Android MediaCodec.",
     "Оптимизировано аппаратное кодирование и декодирование AV1 на всех платформах: NVENC, Intel QSV/WMF и AMD AMF получили низколатентные пресеты, 1 опорный кадр и плотный VBV; в Windows D3D11VA добавлен ICodecAPI low-latency с автопереключением на dav1d при буферизации, а в macOS VideoToolbox — режим RealTime.",
@@ -140,6 +152,9 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-10 の更新内容",
+    "macOS でオンライン更新や上書きインストール後に「アクセシビリティ」および「画面収録」権限が無効になる問題を修正しました。CrossDeck.app、アップデーター、同梱ライブラリ、仮想マイクドライバを固定の長期コード署名証明書で署名し、TCC の識別をビルドごとに変わる cdhash から安定した証明書フィンガープリントへ変更しています。",
+    "旧 ad-hoc 署名版（1.7.13-9 以前）からのアップグレード時に 1 回限りの自動権限移行を有効化しました。システム設定の古い無効エントリを自動で整理するため手動削除は不要で、今回 1 回のみ再許可すれば今後のオンライン更新では権限がそのまま引き継がれます。",
     "1.7.13-9 の更新内容",
     "AV1 ソフトウェアエンコードの遅延とフレームレートを大幅に改善しました。SVT-AV1 を適応型スクリーンモードへ切り替え、マルチコアタイル分割・fast_decode=2・低遅延 CBR バッファ（60/120ms）および 2 秒ごとの不要なキーフレーム抑止を導入しました。",
     "Windows で AV1 ソフトエンコードへフォールバックした際の無駄な DXGI GPU リードバックを解消し、dav1d のスレッド数自動最適化と Android MediaCodec の動作クロック維持・1ms 出力ポーリングを追加しました。",
@@ -175,7 +190,10 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-9 업데이트 내용",
+    "1.7.13-10 업데이트 내용",
+    "macOS 온라인 업데이트나 덮어쓰기 설치 후 ‘손쉬운 사용’ 및 ‘화면 기록’ 권한이 풀리는 문제를 해결했습니다. CrossDeck.app, 업데이터, 내장 라이브러리 및 가상 마이크 드라이버를 고정 장기 코드 서명 인증서로 서명하여 TCC 검증 기준을 매 빌드마다 바뀌는 cdhash에서 안정적인 인증서 지문으로 고정했습니다.",
+    "기존 ad-hoc 서명 버전(1.7.13-9 이하)에서 업그레이드할 때 1회 자동 권한 마이그레이션을 지원합니다. 시스템 설정의 만료된 이전 항목을 자동으로 정리해 수동 삭제 없이 한 번만 다시 허용하면 이후 모든 온라인 업데이트에서 권한이 자동으로 유지됩니다.",
+    "1.7.13-9 이전 업데이트",
     "AV1 소프트웨어 인코딩 지연과 프레임 속도를 크게 개선했습니다. SVT-AV1을 적응형 화면 모드로 전환하고 멀티코어 타일 분할, fast_decode=2, 60/120ms 저지연 CBR 버퍼 및 2초 주기 불필요한 키프레임 억제를 적용했습니다.",
     "Windows에서 AV1 소프트웨어 인코딩으로 폴백할 때 발생하던 불필요한 DXGI GPU 리드백을 제거하고, dav1d CPU 코어별 스레드 자동 조정 및 Android MediaCodec 고주파 동작·1ms 출력 폴링을 추가했습니다.",
     "전 플랫폼 AV1 하드웨어 저지연 튜닝을 통일했습니다(NVENC 2.5프레임 VBV·2×2 타일·단일 참조, Intel QSV/WMF 및 AMD AMF 고속 프리셋, Windows D3D11VA ICodecAPI 저지연 및 버퍼 누적 시 dav1d 자동 전환, macOS VideoToolbox RealTime 활성화).",
@@ -210,7 +228,10 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-9",
+    "Neuerungen in 1.7.13-10",
+    "Verlust der macOS-Berechtigungen für Bedienungshilfen und Bildschirmaufnahme nach Online-Updates behoben: CrossDeck.app, Updater, gebündelte Bibliotheken und der virtuelle Mikrofontreiber werden nun mit einem dauerhaften Code-Signing-Zertifikat signiert, sodass macOS TCC an einen stabilen Zertifikats-Fingerabdruck statt an wechselnde Ad-hoc-cdhashes bindet.",
+    "Einmalige automatische Berechtigungsmigration beim Upgrade von früheren Ad-hoc-Builds (1.7.13-9 oder älter) aktiviert: Veraltete Einträge werden automatisch bereinigt, sodass die Freigabe nur noch einmalig erteilt werden muss und bei allen künftigen Online-Updates automatisch erhalten bleibt.",
+    "Früher in 1.7.13-9",
     "Latenz und Bildrate der AV1-Softwarekodierung deutlich verbessert: SVT-AV1 nutzt nun den adaptiven Bildschirmmodus, Multi-Core-Kacheln, fast_decode=2, einen knappen 60/120-ms-CBR-Puffer sowie Entprellung gegen unnötige Keyframes alle 2 Sekunden.",
     "Überflüssiges DXGI-GPU-Rücklesen beim AV1-Software-Fallback unter Windows beseitigt, dav1d-Threads an CPU-Kerne angepasst sowie Operating-Rate-Boost und 1-ms-Ausgabeabfrage für Android MediaCodec ergänzt.",
     "Hardware-AV1-Latenz plattformübergreifend vereinheitlicht: straffes VBV, 2×2-Kacheln und Einzelreferenz für NVENC, Speed-Presets für Intel QSV/WMF und AMD AMF, ICodecAPI-Low-Latency samt Auto-Fallback auf dav1d bei D3D11VA-Pufferung sowie RealTime-Modus für macOS VideoToolbox.",
@@ -245,7 +266,10 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la version 1.7.13-9",
+    "Nouveautés de 1.7.13-10",
+    "Correction de la perte des autorisations macOS d’accessibilité et d’enregistrement de l’écran après une mise à jour en ligne : CrossDeck.app, le module de mise à jour, les bibliothèques intégrées et le pilote de microphone virtuel sont désormais signés avec un certificat persistant afin que macOS TCC s’appuie sur une empreinte stable plutôt que sur un cdhash ad-hoc propre à chaque build.",
+    "Activation de la migration automatique unique des autorisations lors de la mise à niveau depuis une ancienne version ad-hoc (1.7.13-9 ou antérieure) : les entrées obsolètes sont nettoyées automatiquement sans suppression manuelle, une seule réautorisation suffit et toutes les mises à jour suivantes conserveront vos autorisations.",
+    "Précédemment dans 1.7.13-9",
     "Latence et fluidité de l’encodage logiciel AV1 nettement améliorées : passage de SVT-AV1 en mode écran adaptatif, tuiles multicœurs, fast_decode=2, tampon CBR serré de 60/120 ms et filtrage des images clés forcées toutes les 2 secondes.",
     "Suppression des relectures GPU DXGI inutiles lors du repli logiciel AV1 sous Windows, adaptation automatique des threads dav1d et ajout d’operating-rate avec interrogation de sortie à 1 ms pour Android MediaCodec.",
     "Harmonisation matérielle AV1 faible latence : VBV 2,5 images, tuiles 2×2 et référence unique sur NVENC, préréglages rapides sur Intel QSV/WMF et AMD AMF, ICodecAPI faible latence avec bascule automatique vers dav1d sur D3D11VA et mode RealTime sur macOS VideoToolbox.",
@@ -280,7 +304,10 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-9",
+    "Novedades de la versión 1.7.13-10",
+    "Se corrigió la pérdida de permisos de Accesibilidad y Grabación de pantalla en macOS tras actualizaciones en línea: CrossDeck.app, el actualizador, las bibliotecas incluidas y el controlador de micrófono virtual ahora se firman con un certificado persistente para que macOS TCC valide una huella estable en lugar de un cdhash ad-hoc que cambia en cada compilación.",
+    "Se activó la migración automática única al actualizar desde versiones ad-hoc anteriores (1.7.13-9 o previas): las entradas obsoletas se limpian automáticamente sin borrarlas a mano, solo tendrás que conceder los permisos una última vez y las próximas actualizaciones los conservarán.",
+    "Anteriormente en 1.7.13-9",
     "Gran mejora de latencia y fluidez en la codificación AV1 por software: SVT-AV1 pasa a modo de pantalla adaptativo, activa mosaicos multinúcleo, fast_decode=2, búfer CBR ajustado de 60/120 ms y filtro contra fotogramas clave innecesarios cada 2 segundos.",
     "Se eliminaron las lecturas innecesarias de GPU DXGI al pasar a AV1 por software en Windows, se ajustaron los hilos de dav1d al número de núcleos y se añadió impulso de operating-rate con sondeo de 1 ms en Android MediaCodec.",
     "Ajuste unificado de baja latencia en hardware AV1: VBV de 2,5 fotogramas, mosaicos 2×2 y referencia única en NVENC; perfil rápido en Intel QSV/WMF y AMD AMF; ICodecAPI de baja latencia con cambio automático a dav1d en D3D11VA y modo RealTime en macOS VideoToolbox.",
@@ -315,7 +342,10 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-9",
+    "Novidades da versão 1.7.13-10",
+    "Corrigimos a perda das permissões de Acessibilidade e Gravação de Tela no macOS após atualizações online: CrossDeck.app, o atualizador, as bibliotecas incluídas e o driver de microfone virtual agora são assinados com um certificado persistente para que o macOS TCC associe as permissões a uma impressão digital fixa em vez de um cdhash ad-hoc diferente a cada compilação.",
+    "Ativamos a migração automática única ao atualizar a partir de compilações ad-hoc anteriores (1.7.13-9 ou anteriores): entradas antigas inválidas são limpas automaticamente sem remoção manual, bastando conceder as permissões uma última vez; todas as atualizações futuras manterão as permissões.",
+    "Anteriormente na versão 1.7.13-9",
     "Latência e taxa de quadros da codificação AV1 por software muito melhores: SVT-AV1 mudou para modo de tela adaptativo, com tiles multicore, fast_decode=2, buffer CBR reduzido de 60/120 ms e filtro contra keyframes forçados a cada 2 segundos.",
     "Eliminamos leituras desnecessárias da GPU DXGI ao cair para AV1 por software no Windows, ajustamos os threads do dav1d aos núcleos da CPU e adicionamos operating-rate com verificação de saída em 1 ms no Android MediaCodec.",
     "Otimização unificada de baixa latência em hardware AV1: VBV de 2,5 quadros, tiles 2×2 e referência única no NVENC; preset de velocidade no Intel QSV/WMF e AMD AMF; ICodecAPI de baixa latência com troca automática para dav1d no D3D11VA e modo RealTime no macOS VideoToolbox.",
@@ -350,7 +380,10 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-9 sürümündeki yenilikler",
+    "1.7.13-10 sürümündeki yenilikler",
+    "macOS çevrimiçi güncellemelerinden sonra Erişilebilirlik ve Ekran Kaydı izinlerinin geçersiz kalması düzeltildi: CrossDeck.app, güncelleyici, yerleşik kütüphaneler ve sanal mikrofon sürücüsü artık kalıcı bir kod imzalama sertifikasıyla imzalanıyor; böylece macOS TCC her derlemede değişen ad-hoc cdhash yerine sabit sertifika parmak izine bağlanıyor.",
+    "Eski ad-hoc sürümlerden (1.7.13-9 ve öncesi) yükseltmede tek seferlik otomatik izin geçişi etkinleştirildi: geçersiz eski kayıtlar elle silmeye gerek kalmadan otomatik temizlenir; izinleri son bir kez vermeniz yeterlidir, sonraki tüm güncellemelerde izinler korunur.",
+    "1.7.13-9 önceki değişiklikler",
     "AV1 yazılım kodlama gecikmesi ve kare hızı önemli ölçüde iyileştirildi: SVT-AV1 uyarlanabilir ekran moduna geçirildi, çok çekirdekli döşeme, fast_decode=2, 60/120 ms sıkı CBR tamponu ve 2 saniyede bir gereksiz anahtar kare engelleme eklendi.",
     "Windows’ta yazılım AV1 yedeğine geçildiğinde oluşan gereksiz DXGI GPU geri okumaları kaldırıldı, dav1d iş parçacıkları CPU çekirdeklerine uyarlandı ve Android MediaCodec için operating-rate ile 1 ms çıkış yoklaması eklendi.",
     "Tüm platformlarda donanım AV1 düşük gecikme ayarları birleştirildi: NVENC için 2,5 kare VBV ve 2×2 döşeme, Intel QSV/WMF ve AMD AMF için hız odaklı profil, D3D11VA için ICodecAPI düşük gecikme ve tampon birikiminde otomatik dav1d geçişi, macOS VideoToolbox için RealTime modu.",
@@ -385,7 +418,10 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-9",
+    "מה חדש בגרסה 1.7.13-10",
+    "תוקנה בעיית איבוד הרשאות הנגישות והקלטת המסך ב־macOS לאחר עדכונים מקוונים: CrossDeck.app, רכיב העדכון, הספריות הכלולות ומנהל המיקרופון הווירטואלי חתומים כעת בתעודת חתימת קוד קבועה, כך שמנגנון TCC של macOS נצמד לטביעת תעודה יציבה במקום ל־cdhash המשתנה בכל בנייה.",
+    "הופעלה העברת הרשאות אוטומטית חד־פעמית בעת שדרוג מגרסאות ad-hoc ישנות (1.7.13-9 ומטה): רשומות ישנות שלא עובדות מנוקות אוטומטית ללא צורך במחיקה ידנית, ונדרש אישור אחד אחרון בלבד; כל העדכונים הבאים ישמרו על ההרשאות אוטומטית.",
+    "קודם בגרסה 1.7.13-9",
     "שופרו משמעותית ההשהיה וקצב הפריימים בקידוד AV1 בתוכנה: SVT-AV1 עבר למצב מסך מסתגל, נוספו חלוקה לאריחים, fast_decode=2, חוצץ CBR הדוק של 60/120ms וסינון פריימי מפתח מיותרים כל 2 שניות.",
     "בוטלו קריאות מיותרות מה־GPU ב־Windows DXGI במעבר ל־AV1 בתוכנה, הותאם מספר תהליכוני dav1d לליבות המעבד, ונוספו operating-rate ותשאול פלט של 1ms ב־Android MediaCodec.",
     "אוחד כוונון השהיה נמוכה לחומרת AV1 בכל הפלטפורמות: NVENC, Intel QSV/WMF ו־AMD AMF, הפעלת ICodecAPI low-latency ומעבר אוטומטי ל־dav1d ב־D3D11VA ומצב RealTime ב־macOS VideoToolbox.",
@@ -420,7 +456,10 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-9",
+    "Có gì mới trong phiên bản 1.7.13-10",
+    "Khắc phục triệt để lỗi mất quyền Trợ năng và Ghi màn hình trên macOS sau khi cập nhật trực tuyến: CrossDeck.app, trình cập nhật, thư viện đi kèm và trình điều khiển micro ảo nay được ký bằng chứng chỉ ký mã cố định lâu dài để macOS TCC gắn quyền với dấu vân tay chứng chỉ ổn định thay vì cdhash ad-hoc thay đổi theo từng bản dựng.",
+    "Bật cơ chế tự động chuyển đổi quyền một lần khi nâng cấp từ các bản ký ad-hoc cũ (1.7.13-9 trở về trước): hệ thống tự dọn các mục quyền cũ bị lỗi mà không cần xóa thủ công, bạn chỉ cần cấp quyền lại một lần duy nhất và mọi bản cập nhật sau đó sẽ tự động giữ nguyên quyền.",
+    "Trước đó trong bản 1.7.13-9",
     "Cải thiện mạnh độ trễ và tốc độ khung hình mã hóa AV1 phần mềm: chuyển SVT-AV1 sang chế độ màn hình thích ứng, bật chia tile đa nhân, fast_decode=2, bộ đệm CBR gọn 60/120ms và chống chèn khung hình khóa thừa mỗi 2 giây.",
     "Loại bỏ đọc ngược GPU DXGI thừa trên Windows khi chuyển sang AV1 phần mềm, tối ưu số luồng dav1d theo số nhân CPU và bổ sung operating-rate cùng kiểm tra đầu ra 1ms cho Android MediaCodec.",
     "Đồng bộ tối ưu độ trễ thấp phần cứng AV1 đa nền tảng: VBV 2,5 khung hình và tile 2×2 cho NVENC; cấu hình tốc độ cho Intel QSV/WMF và AMD AMF; ICodecAPI độ trễ thấp kèm tự chuyển dav1d trên Windows D3D11VA và chế độ RealTime trên macOS VideoToolbox.",

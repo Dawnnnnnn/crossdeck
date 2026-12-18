@@ -18,14 +18,16 @@ if [[ $# -ne 1 ]]; then
     exit 2
 fi
 
-# For distribution, configure both full Developer ID certificate names.
+# For Apple distribution, configure both full Developer ID certificate names.
+# A persistent self-signed CROSSDESK_MACOS_SIGN_IDENTITY may also be used to sign
+# the app bundle while leaving the outer installer package unsigned.
 # Setting CROSSDESK_MACOS_NOTARY_PROFILE also notarizes and staples the pkg.
 PRODUCT_SIGN_ARGS=()
 if [[ -n "${CROSSDESK_MACOS_INSTALLER_IDENTITY:-}" || -n "${CROSSDESK_MACOS_NOTARY_PROFILE:-}" ||
-      "${CROSSDESK_MACOS_SIGN_IDENTITY:--}" != "-" ]]; then
+      "${CROSSDESK_MACOS_SIGN_IDENTITY:-}" == "Developer ID Application: "* ]]; then
     if [[ "${CROSSDESK_MACOS_SIGN_IDENTITY:-}" != "Developer ID Application: "* ||
           "${CROSSDESK_MACOS_INSTALLER_IDENTITY:-}" != "Developer ID Installer: "* ]]; then
-        echo "Signed packaging requires CROSSDESK_MACOS_SIGN_IDENTITY and CROSSDESK_MACOS_INSTALLER_IDENTITY." >&2
+        echo "Developer ID packaging requires CROSSDESK_MACOS_SIGN_IDENTITY and CROSSDESK_MACOS_INSTALLER_IDENTITY." >&2
         exit 1
     fi
     if [[ "${CROSSDESK_MACOS_SIGN_IDENTITY##* (}" != "${CROSSDESK_MACOS_INSTALLER_IDENTITY##* (}" ]]; then

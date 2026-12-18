@@ -135,10 +135,12 @@ fi
 
 codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 
-# A distribution build must not silently fall back to an ad-hoc/development
-# identity, omit a secure timestamp, or leave its updater/runtime unsigned.
+# A signed build must not silently fall back to an ad-hoc signature, or leave
+# its updater/runtime unsigned. Enforce strict Apple Developer ID checks when a
+# Developer ID identity is used, and stable certificate-anchored checks for a
+# persistent self-signed code signing certificate.
 APP_SIGNATURE="$(codesign --display --verbose=4 "$APP_BUNDLE" 2>&1)"
-if [[ "${CROSSDESK_MACOS_SIGN_IDENTITY:--}" != "-" ||
+if [[ "${CROSSDESK_MACOS_SIGN_IDENTITY:-}" == "Developer ID Application: "* ||
       "$APP_SIGNATURE" == *"Authority=Developer ID Application: "* ]]; then
     EXPECTED_TEAM="$(printf '%s\n' "$APP_SIGNATURE" | sed -n 's/^TeamIdentifier=//p')"
     verify_distribution_signature() {
@@ -172,6 +174,47 @@ if [[ "${CROSSDESK_MACOS_SIGN_IDENTITY:--}" != "-" ||
     while IFS= read -r -d '' library; do
         verify_distribution_signature "$library"
     done < <(find "$FRAMEWORKS_DIR" -type f -name '*.dylib' -print0)
+elif [[ "${CROSSDESK_MACOS_SIGN_IDENTITY:--}" != "-" ]]; then
+    verify_self_signed_signature() {
+        local target="$1"
+        local signature=""
+        codesign --verify --strict --verbose=2 "$target"
+        signature="$(codesign --display --verbose=4 "$target" 2>&1)"
+        if printf '%s\n' "$signature" | grep -Fxq 'Signature=adhoc'; then
+            echo "Unexpected ad-hoc signature: $target" >&2
+            return 1
+        fi
+        if ! printf '%s\n' "$signature" | grep -Fxq "Authority=$CROSSDESK_MACOS_SIGN_IDENTITY"; then
+            echo "Unexpected signing identity: $target" >&2
+            return 1
+        fi
+    }
+
+    verify_self_signed_signature "$APP_BUNDLE"
+    verify_self_signed_signature "$UPDATER"
+    while IFS= read -r -d '' library; do
+        verify_self_signed_signature "$library"
+    done < <(find "$FRAMEWORKS_DIR" -type f -name '*.dylib' -print0)
+
+    # Confirm the updater's own verification command passes and the bundle's
+    # Designated Requirement is anchored to the persistent leaf certificate
+    # rather than a per-build cdhash.
+    codesign --verify --deep --strict '-R=identifier "io.crossdeck.app"' "$APP_BUNDLE"
+    APP_REQUIREMENT="$(codesign --display -r- "$APP_BUNDLE" 2>&1)"
+    if ! printf '%s\n' "$APP_REQUIREMENT" | grep -Fq 'identifier "io.crossdeck.app"' ||
+       ! printf '%s\n' "$APP_REQUIREMENT" | grep -Eq 'certificate leaf = H"[0-9a-f]{40}"' ||
+       printf '%s\n' "$APP_REQUIREMENT" | grep -Fq 'cdhash'; then
+        echo "Expected stable certificate-anchored Designated Requirement, got: $APP_REQUIREMENT" >&2
+        exit 1
+    fi
+    if [[ -n "${CROSSDESK_MACOS_SIGN_SHA1:-}" ]]; then
+        EXPECTED_SHA1="$(printf '%s' "$CROSSDESK_MACOS_SIGN_SHA1" | tr '[:upper:]' '[:lower:]')"
+        if ! printf '%s\n' "$APP_REQUIREMENT" | grep -Fq "certificate leaf = H\"$EXPECTED_SHA1\""; then
+            echo "Certificate leaf SHA-1 mismatch in Designated Requirement: $APP_REQUIREMENT" >&2
+            exit 1
+        fi
+    fi
+    echo "Verified persistent code signing requirement: $(printf '%s\n' "$APP_REQUIREMENT" | grep '^designated =>')"
 fi
 
 echo "Verified $APP_BUNDLE ($EXPECTED_ARCH, macOS $BINARY_MIN_VERSION+)"

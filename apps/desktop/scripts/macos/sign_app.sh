@@ -3,7 +3,7 @@ set -euo pipefail
 
 if [[ $# -ne 1 ]]; then
     echo "Usage: $0 <app-bundle>" >&2
-    echo "Set CROSSDESK_MACOS_SIGN_IDENTITY to a full Developer ID Application name." >&2
+    echo "Set CROSSDESK_MACOS_SIGN_IDENTITY to a Developer ID Application or persistent code-signing identity." >&2
     echo "Without an identity, the bundle receives an ad-hoc signature for local use." >&2
     exit 2
 fi
@@ -20,9 +20,14 @@ case "$SIGN_IDENTITY" in
         SIGN_ARGS+=(--options runtime --timestamp)
         APP_ARGS+=(--entitlements "$SCRIPT_DIR/entitlements.plist")
         ;;
-    *)
-        echo "CROSSDESK_MACOS_SIGN_IDENTITY must be a full Developer ID Application name or '-'." >&2
+    "")
+        echo "CROSSDESK_MACOS_SIGN_IDENTITY must not be empty." >&2
         exit 1
+        ;;
+    *)
+        # Persistent self-signed or local code signing certificate:
+        # keep a stable certificate-anchored Designated Requirement across updates
+        # without requiring Apple's timestamp server or notarization.
         ;;
 esac
 

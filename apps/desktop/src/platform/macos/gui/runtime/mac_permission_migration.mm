@@ -25,19 +25,31 @@ using nlohmann::json;
 constexpr const char* kMigrationFile =
     "/Library/Application Support/CrossDeck/permission-migration.json";
 
-bool IsDeveloperIdProcess() {
+bool HasStableCodeSignature() {
   SecCodeRef code = nullptr;
   SecRequirementRef requirement = nullptr;
-  const auto compiled = SecRequirementCreateWithString(
-      CFSTR("anchor apple generic and identifier \"io.crossdeck.app\" and "
-            "certificate 1[field.1.2.840.113635.100.6.2.6] exists and "
-            "certificate leaf[field.1.2.840.113635.100.6.1.13] exists"),
-      kSecCSDefaultFlags, &requirement);
-  const bool valid = compiled == errSecSuccess &&
-      SecCodeCopySelf(kSecCSDefaultFlags, &code) == errSecSuccess &&
-      SecCodeCheckValidity(code, kSecCSDefaultFlags, requirement) == errSecSuccess;
-  if (code) CFRelease(code);
+  CFStringRef requirement_string = nullptr;
+  bool valid = false;
+  if (SecCodeCopySelf(kSecCSDefaultFlags, &code) == errSecSuccess &&
+      SecCodeCopyDesignatedRequirement(code, kSecCSDefaultFlags, &requirement) ==
+          errSecSuccess &&
+      SecCodeCheckValidity(code, kSecCSDefaultFlags, requirement) ==
+          errSecSuccess &&
+      SecRequirementCopyString(requirement, kSecCSDefaultFlags,
+                               &requirement_string) == errSecSuccess &&
+      requirement_string != nullptr) {
+    NSString* req = (__bridge NSString*)requirement_string;
+    const bool has_identifier =
+        [req containsString:@"identifier \"io.crossdeck.app\""];
+    const bool has_stable_anchor =
+        [req containsString:@"certificate leaf"] ||
+        [req containsString:@"anchor apple generic"];
+    const bool uses_cdhash = [req containsString:@"cdhash"];
+    valid = has_identifier && has_stable_anchor && !uses_cdhash;
+  }
+  if (requirement_string) CFRelease(requirement_string);
   if (requirement) CFRelease(requirement);
+  if (code) CFRelease(code);
   return valid;
 }
 
@@ -76,7 +88,7 @@ bool ResetPermission(const std::string& service, const std::string& bundle_id) {
 }
 
 MacPermissionMigrationResult Migrate(bool retry) {
-  if (!IsDeveloperIdProcess()) return {};
+  if (!HasStableCodeSignature()) return {};
   struct stat info {};
   if (lstat(kMigrationFile, &info) != 0) {
     if (errno == ENOENT) return {};

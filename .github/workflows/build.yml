@@ -649,7 +649,7 @@ jobs:
           path: ${{ runner.temp }}/xmake-ccache
           key: ${{ steps.xmake-ccache.outputs.cache-primary-key }}
 
-      - name: Optional Apple Developer ID signing setup
+      - name: Configure macOS code signing
         if: inputs.warmup_cache_only != true
         id: macos_signing
         shell: bash
@@ -660,6 +660,8 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MACOS_SELF_SIGNED_CERT_P12_BASE64: ${{ secrets.MACOS_SELF_SIGNED_CERT_P12_BASE64 }}
+          MACOS_SELF_SIGNED_CERT_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_CERT_PASSWORD }}
         run: |
           set -euo pipefail
           if [[ -n "${MACOS_APP_CERTIFICATE_P12_BASE64:-}" && \
@@ -671,8 +673,13 @@ jobs:
             echo "Apple signing credentials detected; configuring Developer ID signing..."
             bash .github/scripts/setup_macos_signing.sh
             echo "MACOS_SIGNED_RELEASE=true" >> "$GITHUB_ENV"
+          elif [[ -n "${MACOS_SELF_SIGNED_CERT_P12_BASE64:-}" && \
+                  -n "${MACOS_SELF_SIGNED_CERT_PASSWORD:-}" ]]; then
+            echo "Persistent self-signed certificate detected; configuring stable macOS code signing..."
+            bash .github/scripts/setup_macos_self_signed.sh
+            echo "MACOS_SIGNED_RELEASE=true" >> "$GITHUB_ENV"
           else
-            echo "Apple signing secrets not configured; packaging ad-hoc signed .pkg"
+            echo "No macOS signing secrets configured; packaging ad-hoc signed .pkg"
             echo "MACOS_SIGNED_RELEASE=false" >> "$GITHUB_ENV"
           fi
 
@@ -697,6 +704,14 @@ jobs:
             exit 1
           fi
           ./apps/desktop/scripts/macos/verify_app.sh "${APP_PATH}" "${{ matrix.binary_arch }}"
+          if [[ "${MACOS_SIGNED_RELEASE:-false}" == "true" ]]; then
+            PREINSTALL_SCRIPT="$(find "${VERIFY_DIR}/expanded" -path '*/Scripts/preinstall' -type f -print -quit)"
+            if [[ -z "${PREINSTALL_SCRIPT}" ]]; then
+              echo "TCC migration preinstall script is missing from ${PACKAGE_FILE}" >&2
+              exit 1
+            fi
+            echo "Verified TCC migration preinstall script: ${PREINSTALL_SCRIPT}"
+          fi
 
           if [[ "${MACOS_SIGNED_RELEASE:-false}" == "true" && -n "${CROSSDESK_MACOS_NOTARY_PROFILE:-}" ]]; then
             CROSSDESK_MACOS_NOTARY_TIMEOUT=45m CROSSDESK_MACOS_NOTARY_S3_ACCELERATION=false \
