@@ -994,9 +994,37 @@ jobs:
             cat "${FULL_NOTES}" > "${NOTES_FILE}"
             echo >> "${NOTES_FILE}"
           elif [[ -f "apps/desktop/resources/release-notes.json" ]]; then
-            jq -r '(["## 更新内容", ""] + (."zh-CN" | map("- " + .)) +
-              ["", "## What'\''s new", ""] + (."en-US" | map("- " + .)) + [""]) | .[]' \
-              apps/desktop/resources/release-notes.json > "${NOTES_FILE}"
+            python3 - <<'PY' > "${NOTES_FILE}"
+          import json, re
+          with open("apps/desktop/resources/release-notes.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          def current_section(items):
+              if not items:
+                  return "", []
+              heading = items[0]
+              bullets = []
+              # Stop at the first historical version header so Release Notes highlight the current version's changes
+              hist_re = re.compile(r"^(?:Earlier in |1\.\d+\.\d+)")
+              for line in items[1:]:
+                  if hist_re.search(line):
+                      break
+                  bullets.append(line)
+              return heading, bullets
+
+          zh_h, zh_b = current_section(data.get("zh-CN", []))
+          en_h, en_b = current_section(data.get("en-US", []))
+          if zh_h:
+              print(f"## {zh_h}\n")
+              for b in zh_b:
+                  print(f"- {b}")
+              print()
+          if en_h:
+              print(f"## {en_h}\n")
+              for b in en_b:
+                  print(f"- {b}")
+              print()
+          PY
           else
             printf '## CrossDeck %s\n\n' "${VERSION_NUM}" > "${NOTES_FILE}"
           fi

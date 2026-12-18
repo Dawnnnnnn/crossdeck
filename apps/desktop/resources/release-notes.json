@@ -1,6 +1,12 @@
 {
   "zh-CN": [
-    "1.7.13-6 更新内容",
+    "1.7.13-7 更新内容",
+    "大幅降低 P2P 直连操作延迟：修复画面静止 1.5 秒后恢复交互时 Pacer 与编码器码率不同步导致的起手冻帧；低延迟 P2P 链路启用小帧直发、尾包丢失快速恢复与 Wi-Fi 短时毛刺抗误降速。",
+    "Windows WGC 捕获全链路升级为 D3D11 NV12 GPU 零拷贝，彻底解决 DXGI 检测到软件光标回退 WGC 后被迫 CPU 回读并丢失 AMD AMF / NVENC / QSV 零拷贝硬编的问题；消除 DXGI 回读路径 1 帧滞留并加入会话期高精度定时器与采集线程提权。",
+    "大幅优化接收端跟手度：Windows 与 macOS 渲染器改为“最新帧优先”，不再顺序回放积压旧帧；为 OpenGL 视频着色器补齐 BT.709 与 FullRange 色彩矩阵，彻底消除 NVIDIA NVDEC 遇 BT.709 码流时的 CPU 回读转换。",
+    "全面调优编解码低延迟：修复 SVT-AV1 软编隐形多帧积压并切换低延迟预设；收紧 NVENC VBV 缓冲防突发拥塞；为 Windows WMF 硬编/硬解启用低延迟属性并优化 Intel QSV 编码速度；优化 macOS VideoToolbox 帧率预期防降频，并解锁 Windows/Linux AV1 硬件解码。",
+    "提升高刷屏与输入响应：修复 macOS ScreenCaptureKit 高刷新率屏幕帧率塌缩；解除远端光标形状切换与游戏模式相对鼠标对 16ms 定时器的依赖，改为事件驱动即时响应与 250Hz 合并发送。",
+    "1.7.13-6 历史更新",
     "被控端会根据网络和编码负载自动调节视频分辨率和帧率。仍可选择画质和目标帧率，已移除三种画面偏好。",
     "改善 NVIDIA 显卡编码 H.264 和 H.265 时的画面流畅度。修复部分 Windows 电脑使用 Intel Quick Sync 编码 H.265 时画面停住的问题。",
     "修复重连后未恢复上次分辨率，以及 Windows 切换显示器或分辨率后鼠标点击位置偏移的问题。",
@@ -21,7 +27,13 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-6",
+    "What’s New in 1.7.13-7",
+    "Significantly reduced P2P interactive latency: fixed the 1.5s idle-resume stall caused by pacer/encoder bitrate mismatch, enabled fast small-frame dispatch and faster tail-packet recovery on low-RTT P2P links, and guarded against brief Wi-Fi RTT spikes.",
+    "Upgraded Windows WGC capture to a D3D11 NV12 GPU zero-copy pipeline so falling back from DXGI preserves zero-copy AMD AMF, NVENC, and Intel QSV encoding without CPU readback; eliminated the 1-frame DXGI staging stall and added active-session high-resolution timers with elevated capture thread priority.",
+    "Improved display responsiveness: switched Windows OpenGL and macOS Metal renderers to newest-frame-first presentation without replaying stale queued frames, and added native BT.709/FullRange color matrices to the OpenGL shader to eliminate NVIDIA NVDEC CPU readback fallback.",
+    "Low-latency codec tuning: fixed hidden multi-frame buffering in SVT-AV1 with zero lookahead, tightened NVENC VBV buffering, enabled low-latency attributes for Windows Media Foundation encode/decode with faster Intel QSV encoding, raised macOS VideoToolbox expected frame rate to avoid downclocking, and unlocked AV1 hardware decoding on Windows and Linux.",
+    "Better high-refresh and input feel: prevented macOS ScreenCaptureKit cadence collapse on high-refresh displays, triggered immediate UI cursor shape updates, and decoupled game-mode relative mouse input from the 16ms tick loop to 250Hz event-driven coalescing.",
+    "Earlier in 1.7.13",
     "The host adapts video resolution and frame rate to network conditions and encoder load. You can still choose quality and target frame rate. The three priority modes have been removed.",
     "Video is smoother with NVIDIA H.264 and H.265 encoding. Fixed a freeze on some Windows PCs using Intel Quick Sync to encode H.265.",
     "Fixed issues with restoring the previous resolution on reconnect and with clicks landing in the wrong place after switching displays or resolutions on Windows.",
@@ -42,7 +54,13 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-6 更新內容",
+    "1.7.13-7 更新內容",
+    "大幅降低 P2P 直連操作延遲：修正畫面靜止 1.5 秒後恢復操作時的起手卡頓；低延遲 P2P 連線啟用小影格直發、尾封包遺失快速恢復與 Wi-Fi 短暫抖動防護。",
+    "Windows WGC 擷取升級為 D3D11 NV12 GPU 零拷貝管線，從 DXGI 退回 WGC 時仍可保持 AMD AMF / NVENC / QSV 零拷貝硬體編碼；消除 DXGI 回讀路徑的單影格滯留並提升擷取執行緒排程精度。",
+    "提升接收端跟手度：Windows 與 macOS 渲染器改為最新影格優先，不再重播積壓舊影格；OpenGL 視訊著色器補齊 BT.709 與 FullRange 色彩矩陣，消除 NVIDIA NVDEC 靜默退回 CPU 轉換的問題。",
+    "低延遲編解碼最佳化：修正 SVT-AV1 多影格管線積壓、收緊 NVENC VBV 緩衝、為 Windows WMF 啟用低延遲模式並加速 Intel QSV、改善 macOS VideoToolbox 降頻問題，並解鎖 Windows/Linux AV1 硬體解碼。",
+    "改善高更新率與輸入回應：修正 macOS ScreenCaptureKit 高更新率降頻問題；遠端游標形狀切換改為即時喚醒，遊戲模式相對滑鼠改為 250Hz 事件驅動傳送。",
+    "1.7.13-6 歷史更新",
     "被控端會依網路狀況與編碼負載自動調整影片解析度和幀率。仍可選擇畫質和目標幀率，已移除三種畫面偏好。",
     "改善 NVIDIA 顯示卡編碼 H.264 和 H.265 時的畫面流暢度。修正部分 Windows 電腦使用 Intel Quick Sync 編碼 H.265 時畫面停住的問題。",
     "修正重新連線後未恢復上次的解析度，以及 Windows 切換顯示器或解析度後滑鼠點擊位置偏移的問題。",
@@ -63,7 +81,13 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-6",
+    "Что нового в версии 1.7.13-7",
+    "Снижена задержка при P2P-подключении: исправлено подвисание при возобновлении работы после паузы 1,5 с, добавлена быстрая отправка небольших кадров, ускоренное восстановление хвостовых пакетов и защита от кратковременных скачков Wi-Fi.",
+    "Захват Windows WGC переведён на GPU-конвейер D3D11 NV12 без копирования через CPU, сохраняя аппаратное кодирование AMD AMF, NVENC и Intel QSV при переключении с DXGI; устранена задержка в 1 кадр при чтении DXGI и повышен приоритет потоков захвата.",
+    "Рендереры Windows OpenGL и macOS Metal переведены в режим показа самого свежего кадра без проигрывания устаревшей очереди; в шейдер OpenGL добавлена поддержка BT.709 и FullRange, устраняющая откат NVIDIA NVDEC на CPU.",
+    "Оптимизированы кодеки: убрана буферизация нескольких кадров в SVT-AV1, уменьшен буфер VBV в NVENC, включён режим низкой задержки в Windows Media Foundation, ускорено кодирование Intel QSV и macOS VideoToolbox, разблокировано аппаратное декодирование AV1 в Windows и Linux.",
+    "Улучшена работа на экранах с высокой частотой обновления в macOS ScreenCaptureKit, ускорено обновление формы курсора и переведена относительная мышь игрового режима на событийную отправку 250 Гц.",
+    "Ранее в 1.7.13",
     "Удалённый компьютер подстраивает разрешение видео и частоту кадров под условия сети и нагрузку на кодировщик. Три режима приоритета убраны. Качество и целевую частоту кадров по-прежнему можно выбрать.",
     "Видео с кодированием H.264 и H.265 на NVIDIA стало плавнее. Исправлено зависание изображения на некоторых ПК с Windows при кодировании H.265 через Intel Quick Sync.",
     "Исправлены сбои восстановления разрешения при повторном подключении и смещение точки щелчка после смены монитора или разрешения в Windows.",
@@ -84,7 +108,13 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
-    "1.7.13-6 の更新内容",
+    "1.7.13-7 の更新内容",
+    "P2P 直結時の操作遅延を大幅に削減しました。1.5 秒静止後の操作再開時に起きる一時停止を修正し、低 RTT の P2P 経路で小フレーム即時送信・末尾パケット高速復旧・Wi-Fi 一時的スパイク耐性を強化しました。",
+    "Windows の WGC キャプチャを D3D11 NV12 GPU ゼロコピー化し、DXGI からのフォールバック時も AMD AMF / NVENC / Intel QSV のゼロコピーエンコードを維持します。DXGI リードバックの 1 フレーム滞留も解消しました。",
+    "Windows OpenGL と macOS Metal レンダラーを最新フレーム優先表示に変更し、古いフレームの再生待ちを廃止しました。OpenGL シェーダーに BT.709 / FullRange 対応を追加し、NVIDIA NVDEC の CPU フォールバックを解消しました。",
+    "SVT-AV1 の内部バッファ遅延修正、NVENC VBV 最適化、Windows Media Foundation の低遅延モード有効化、Intel QSV / macOS VideoToolbox の高速化に加え、Windows / Linux の AV1 ハードウェアデコードを有効化しました。",
+    "macOS ScreenCaptureKit の高リフレッシュレート低下を修正し、カーソル形状の即時反映とゲームモード相対マウスの 250Hz イベント駆動送信に対応しました。",
+    "1.7.13 のこれまでの更新",
     "接続先がネットワークの状態とエンコード負荷に応じて映像の解像度とフレームレートを自動調整します。3 種類の優先モードを廃止し、画質と目標フレームレートは引き続き選択できます。",
     "NVIDIA で H.264 や H.265 をエンコードする際の映像が滑らかになりました。一部の Windows PC で Intel Quick Sync による H.265 エンコード中に映像が止まる問題を修正しました。",
     "再接続時に前回の解像度に戻らない問題と、Windows でディスプレイや解像度を切り替えた後にクリック位置がずれる問題を修正しました。",
@@ -105,7 +135,13 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-6 업데이트 내용",
+    "1.7.13-7 업데이트 내용",
+    "P2P 직결 지연 시간을 크게 줄였습니다. 1.5초 정지 후 입력 재개 시 발생하던 멈춤을 수정하고, 저지연 P2P 경로에서 소형 프레임 즉시 전송·말단 패킷 빠른 복구·Wi-Fi 일시적 지터 보호를 적용했습니다.",
+    "Windows WGC 캡처를 D3D11 NV12 GPU 제로카피 파이프라인으로 전환하여 DXGI 폴백 시에도 AMD AMF / NVENC / Intel QSV 하드웨어 인코딩을 CPU 복사 없이 유지하며, DXGI 1프레임 대기를 제거했습니다.",
+    "Windows OpenGL 및 macOS Metal 렌더러를 최신 프레임 우선 표시로 변경해 오래된 큐 재생을 없애고, OpenGL 셰이더에 BT.709/FullRange 변환을 추가해 NVIDIA NVDEC의 CPU 폴백을 제거했습니다.",
+    "SVT-AV1 다중 프레임 지연 수정, NVENC VBV 축소, Windows WMF 저지연 속성 활성화 및 Intel QSV/macOS VideoToolbox 최적화, Windows/Linux AV1 하드웨어 디코딩 활성화를 적용했습니다.",
+    "macOS ScreenCaptureKit 고주사율 저하를 수정하고, 원격 커서 모양 즉시 갱신 및 게임 모드 상대 마우스 250Hz 이벤트 기반 전송을 구현했습니다.",
+    "1.7.13 이전 업데이트",
     "원격 컴퓨터가 네트워크 상태와 인코딩 부하에 따라 영상 해상도와 프레임 속도를 자동으로 조절합니다. 세 가지 우선 모드는 제거했으며 화질과 목표 프레임 속도는 계속 선택할 수 있습니다.",
     "NVIDIA에서 H.264와 H.265로 인코딩할 때 영상이 더 부드러워졌습니다. 일부 Windows PC에서 Intel Quick Sync로 H.265를 인코딩할 때 영상이 멈추는 문제를 해결했습니다.",
     "다시 연결할 때 이전 해상도가 복원되지 않는 문제와 Windows에서 모니터 또는 해상도를 변경한 후 클릭 위치가 어긋나는 문제를 해결했습니다.",
@@ -126,7 +162,13 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-6",
+    "Neuerungen in 1.7.13-7",
+    "P2P-Latenz deutlich gesenkt: Verzögerungen nach 1,5 s Inaktivität behoben, Direktversand kleiner Frames, schnellere Paketwiederherstellung und Schutz vor kurzen WLAN-Spitzen ergänzt.",
+    "Windows WGC nutzt nun eine D3D11-NV12-GPU-Zero-Copy-Pipeline ohne CPU-Rücklesevorgang für AMD AMF, NVENC und Intel QSV; zusätzlich wurde die 1-Frame-Wartezeit im DXGI-Rücklesepfad beseitigt.",
+    "Windows OpenGL und macOS Metal zeigen nun stets den neuesten Frame ohne alte Warteschlangen an; der OpenGL-Shader unterstützt BT.709 und FullRange nativ und verhindert den NVIDIA-NVDEC-CPU-Fallback.",
+    "Codec-Feintuning: SVT-AV1-Pufferstau behoben, NVENC-VBV gestrafft, Windows-MF-Low-Latency und schnelleres Intel QSV aktiviert, macOS VideoToolbox stabilisiert sowie AV1-Hardwaredekodierung unter Windows und Linux freigeschaltet.",
+    "Hohe Bildwiederholraten unter macOS ScreenCaptureKit stabilisiert, Cursorform-Updates sofort ausgelöst und relative Mausbewegungen im Spielmodus auf 250-Hz-Ereignisversand umgestellt.",
+    "Früher in 1.7.13",
     "Der Host passt Auflösung und Bildrate automatisch an Netzwerk und Encoderlast an. Die drei Prioritätsmodi entfallen. Qualität und Zielbildrate bleiben wählbar.",
     "Mit NVIDIA läuft die H.264- und H.265-Übertragung flüssiger. Auf einigen Windows-PCs konnte das Bild bei der H.265-Kodierung mit Intel Quick Sync einfrieren. Das wurde behoben.",
     "Die vorherige Auflösung wird beim erneuten Verbinden wieder zuverlässiger hergestellt. Unter Windows treffen Klicks nach einem Monitor- oder Auflösungswechsel wieder die richtige Stelle.",
@@ -147,7 +189,13 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la version 1.7.13-6",
+    "Nouveautés de la version 1.7.13-7",
+    "Latence P2P nettement réduite : correction du blocage après 1,5 s d’inactivité, envoi rapide des petites images, récupération accélérée des paquets finaux et tolérance aux pics Wi-Fi brefs.",
+    "La capture Windows WGC passe en pipeline GPU D3D11 NV12 sans copie CPU, conservant l’encodage matériel AMD AMF, NVENC et Intel QSV après bascule depuis DXGI ; suppression de l’attente d’une image sur le repli DXGI.",
+    "Les moteurs Windows OpenGL et macOS Metal affichent désormais toujours la dernière image reçue ; le shader OpenGL gère nativement BT.709 et FullRange pour éviter tout repli CPU avec NVIDIA NVDEC.",
+    "Optimisation faible latence des codecs : correction de la mise en file SVT-AV1, ajustement VBV NVENC, mode faible latence Windows Media Foundation, accélération Intel QSV / macOS VideoToolbox et activation du décodage matériel AV1 sous Windows et Linux.",
+    "Amélioration des écrans haute fréquence sur macOS ScreenCaptureKit, mise à jour immédiate de la forme du curseur et passage de la souris relative en mode jeu à un envoi événementiel 250 Hz.",
+    "Précédemment dans 1.7.13",
     "L’ordinateur distant adapte la résolution et la fréquence d’images au réseau et à la charge de l’encodeur. Les trois modes de priorité ont été retirés. Vous pouvez toujours choisir la qualité et la fréquence cible.",
     "La vidéo est plus fluide avec l’encodage NVIDIA H.264 et H.265. Correction d’un blocage de l’image sur certains PC Windows utilisant Intel Quick Sync pour encoder en H.265.",
     "La résolution précédente est à nouveau rétablie à la reconnexion. Sous Windows, les clics ne sont plus décalés après un changement d’écran ou de résolution.",
@@ -168,7 +216,13 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-6",
+    "Novedades de la versión 1.7.13-7",
+    "Latencia P2P reducida notablemente: se corrigió el bloqueo al reanudar tras 1,5 s sin actividad, se añadió envío rápido de fotogramas pequeños, recuperación veloz de paquetes finales y protección ante picos breves de Wi-Fi.",
+    "La captura WGC en Windows ahora usa un pipeline GPU D3D11 NV12 sin copias en CPU, manteniendo AMD AMF, NVENC e Intel QSV tras cambiar desde DXGI, y elimina la espera de 1 fotograma en la ruta DXGI.",
+    "Los renderizadores Windows OpenGL y macOS Metal ahora muestran siempre el fotograma más reciente sin reproducir colas atrasadas, y el shader OpenGL añade soporte nativo BT.709/FullRange para evitar el retroceso a CPU en NVIDIA NVDEC.",
+    "Ajuste de baja latencia en códecs: corrección de cola oculta en SVT-AV1, VBV ajustado en NVENC, modo de baja latencia en Windows Media Foundation, mejoras en Intel QSV y macOS VideoToolbox, y activación de decodificación AV1 por hardware en Windows y Linux.",
+    "Se corrigió la caída de frecuencia en pantallas rápidas de macOS ScreenCaptureKit, con actualización inmediata del cursor y envío por eventos a 250 Hz para el ratón relativo en modo de juego.",
+    "Anteriormente en 1.7.13",
     "El equipo remoto adapta la resolución y los fotogramas por segundo a la red y a la carga del codificador. Se han retirado los tres modos de prioridad. Puedes seguir eligiendo la calidad y la tasa de fotogramas deseada.",
     "El vídeo es más fluido con la codificación H.264 y H.265 de NVIDIA. Se corrigió un bloqueo de la imagen en algunos equipos Windows que usaban Intel Quick Sync para codificar en H.265.",
     "Se corrigieron los problemas al restaurar la resolución anterior al reconectar y el desfase de los clics tras cambiar de pantalla o resolución en Windows.",
@@ -189,7 +243,13 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-6",
+    "Novidades da versão 1.7.13-7",
+    "Latência P2P reduzida: corrigimos o travamento ao retomar após 1,5 s ocioso, habilitamos envio rápido de quadros pequenos, recuperação acelerada de pacotes finais e proteção contra picos breves de Wi-Fi.",
+    "A captura WGC no Windows passou a usar pipeline GPU D3D11 NV12 sem cópia em CPU, preservando AMD AMF, NVENC e Intel QSV mesmo após fallback do DXGI, além de eliminar a espera de 1 quadro no caminho DXGI.",
+    "Os renderizadores Windows OpenGL e macOS Metal agora priorizam sempre o quadro mais recente, e o shader OpenGL passou a suportar BT.709 e FullRange nativamente, evitando fallback em CPU no NVIDIA NVDEC.",
+    "Ajustes de baixa latência em codecs: correção de fila oculta no SVT-AV1, VBV reduzido no NVENC, baixa latência no Windows Media Foundation, otimização de Intel QSV e macOS VideoToolbox e liberação da decodificação AV1 por hardware no Windows e Linux.",
+    "Corrigimos a queda de taxa em telas de alta frequência no macOS ScreenCaptureKit, com atualização imediata do cursor e envio orientado a eventos a 250 Hz no modo de jogo.",
+    "Anteriormente na versão 1.7.13",
     "O computador remoto ajusta a resolução e a taxa de quadros conforme a rede e a carga do codificador. Os três modos de prioridade foram removidos. Você ainda pode escolher a qualidade e a taxa de quadros desejada.",
     "O vídeo está mais fluido com a codificação H.264 e H.265 da NVIDIA. Corrigimos o congelamento da imagem em alguns PCs com Windows ao codificar em H.265 com Intel Quick Sync.",
     "Corrigimos falhas ao restaurar a resolução anterior na reconexão e cliques fora do lugar após trocar de monitor ou de resolução no Windows.",
@@ -210,7 +270,13 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-6 sürümündeki yenilikler",
+    "1.7.13-7 sürümündeki yenilikler",
+    "P2P etkileşim gecikmesi önemli ölçüde azaltıldı: 1,5 sn bekleme sonrası takılma giderildi, düşük RTT P2P bağlantılarda küçük karelerin hızlı gönderimi, kuyruk paketi hızlı kurtarma ve kısa Wi-Fi sıçramalarına karşı koruma eklendi.",
+    "Windows WGC yakalama artık CPU kopyası olmadan D3D11 NV12 GPU hattını kullanır; DXGI yedek geçişinde dahi AMD AMF, NVENC ve Intel QSV sıfır kopya kodlama korunur ve DXGI 1 kare beklemesi kaldırıldı.",
+    "Windows OpenGL ve macOS Metal oluşturucuları eski kuyrukları oynatmak yerine her zaman en yeni kareyi gösterecek şekilde güncellendi; OpenGL gölgelendiricisine BT.709/FullRange eklenerek NVIDIA NVDEC CPU geri düşüşü önlendi.",
+    "Kodek gecikme iyileştirmeleri: SVT-AV1 çoklu kare birikimi düzeltildi, NVENC VBV sıkılaştırıldı, Windows Media Foundation düşük gecikme ve daha hızlı Intel QSV etkinleştirildi, macOS VideoToolbox optimize edildi ve Windows/Linux AV1 donanım çözme açıldı.",
+    "macOS ScreenCaptureKit yüksek yenileme hızı düşüşü giderildi; imleç şekli anında güncellenir ve oyun modu göreli fare 250 Hz olay tabanlı gönderime geçirildi.",
+    "1.7.13 önceki değişiklikler",
     "Uzak bilgisayar video çözünürlüğünü ve kare hızını ağ koşullarına ve kodlayıcı yüküne göre ayarlar. Üç öncelik modu kaldırıldı. Kaliteyi ve hedef kare hızını hâlâ seçebilirsiniz.",
     "NVIDIA ile H.264 ve H.265 kodlamasında görüntü daha akıcı. Bazı Windows bilgisayarlarda Intel Quick Sync ile H.265 kodlarken görüntünün donması düzeltildi.",
     "Yeniden bağlanırken önceki çözünürlüğün geri yüklenmemesi ve Windows’ta ekran veya çözünürlük değiştikten sonra tıklamaların yanlış yere gitmesi düzeltildi.",
@@ -231,7 +297,13 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-6",
+    "מה חדש בגרסה 1.7.13-7",
+    "השהיית חיבורי P2P הופחתה משמעותית: תוקנה הקפאה לאחר 1.5 שניות של חוסר פעילות, נוספו שליחה מיידית של פריימים קטנים, התאוששות מהירה יותר מאובדן חבילות קצה והגנה מפני קפיצות Wi-Fi קצרות.",
+    "לכידת WGC ב־Windows שודרגה לעיבוד D3D11 NV12 מלא על ה־GPU ללא העתקה ל־CPU, כך שגם במעבר מ־DXGI נשמרת קידוד חומרה ב־AMD AMF, NVENC ו־Intel QSV; בוטלה המתנת פריים מיותרת ב־DXGI.",
+    "מעבדי התצוגה ב־Windows OpenGL ו־macOS Metal מציגים כעת תמיד את הפריים החדש ביותר ללא ניגון תורים ישנים, ונוספה תמיכת BT.709 ו־FullRange ב־OpenGL למניעת חזרה ל־CPU ב־NVIDIA NVDEC.",
+    "כוונון קודקים להשהיה נמוכה: תוקנה הצטברות פריימים ב־SVT-AV1, צומצם חוצץ VBV ב־NVENC, הופעל מצב השהיה נמוכה ב־Windows Media Foundation, שופרו Intel QSV ו־macOS VideoToolbox ונפתח פענוח חומרה ל־AV1 ב־Windows ו־Linux.",
+    "תוקנה ירידת קצב רענון גבוה ב־macOS ScreenCaptureKit, צורת הסמן מתעדכנת מיידית ועכבר יחסי במצב משחק פועל כעת בשליחה מונחית אירועים בקצב 250Hz.",
+    "קודם בגרסה 1.7.13",
     "המחשב המרוחק מתאים את רזולוציית הווידאו ואת קצב הפריימים לתנאי הרשת ולעומס על המקודד. שלושת מצבי העדיפות הוסרו. עדיין אפשר לבחור את האיכות ואת קצב הפריימים הרצוי.",
     "הווידאו חלק יותר בקידוד H.264 ו־H.265 בכרטיסי NVIDIA. תוקנה קפיאת התמונה בחלק ממחשבי Windows בקידוד H.265 באמצעות Intel Quick Sync.",
     "תוקנו בעיות בשחזור הרזולוציה הקודמת בחיבור מחדש ובמיקום הלחיצות לאחר החלפת צג או שינוי רזולוציה ב־Windows.",
@@ -252,7 +324,13 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-6",
+    "Có gì mới trong phiên bản 1.7.13-7",
+    "Giảm mạnh độ trễ tương tác P2P: sửa lỗi khựng khi thao tác lại sau 1,5 giây đứng hình, bật gửi nhanh khung hình nhỏ, khôi phục nhanh gói cuối và chống tụt bitrate khi Wi-Fi giật ngắn.",
+    "Nâng cấp chụp màn hình Windows WGC sang đường ống GPU D3D11 NV12 không sao chép qua CPU, giữ nguyên mã hóa phần cứng AMD AMF, NVENC và Intel QSV khi chuyển từ DXGI; loại bỏ độ trễ chờ 1 khung hình ở đường DXGI.",
+    "Bộ dựng hình Windows OpenGL và macOS Metal chuyển sang ưu tiên khung hình mới nhất thay vì phát lại hàng đợi cũ; bổ sung ma trận màu BT.709 và FullRange cho shader OpenGL để loại bỏ việc NVIDIA NVDEC phải đọc ngược về CPU.",
+    "Tinh chỉnh codec độ trễ thấp: sửa dồn khung hình ẩn trong SVT-AV1, thu gọn bộ đệm VBV của NVENC, bật chế độ độ trễ thấp cho Windows Media Foundation, tăng tốc Intel QSV và macOS VideoToolbox, đồng thời mở khóa giải mã phần cứng AV1 trên Windows và Linux.",
+    "Sửa lỗi tụt tần số quét cao trên macOS ScreenCaptureKit, cập nhật hình dạng con trỏ tức thì và chuyển chuột tương đối chế độ trò chơi sang gửi theo sự kiện 250Hz.",
+    "Trước đó trong bản 1.7.13",
     "Máy từ xa tự điều chỉnh độ phân giải video và tốc độ khung hình theo tình trạng mạng và tải của bộ mã hóa. Ba chế độ ưu tiên đã được bỏ. Bạn vẫn có thể chọn chất lượng và tốc độ khung hình mong muốn.",
     "Video mượt hơn khi mã hóa H.264 và H.265 bằng NVIDIA. Đã sửa lỗi đứng hình trên một số máy Windows khi dùng Intel Quick Sync để mã hóa H.265.",
     "Đã sửa lỗi không khôi phục độ phân giải trước đó khi kết nối lại và lỗi nhấp chuột lệch vị trí sau khi đổi màn hình hoặc độ phân giải trên Windows.",
