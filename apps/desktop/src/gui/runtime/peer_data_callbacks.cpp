@@ -533,40 +533,55 @@ void PeerEventHandler::OnReceiveDataBuffer(
     const auto& props = viewer;
     if (!props || source_id != props->mouse_label_) return;
 
-    std::lock_guard lock(props->remote_cursor_state_mutex_);
-    const uint32_t previous_seq = props->remote_cursor_state_.seq;
-    const bool is_newer =
-        !props->remote_cursor_state_received_ ||
-        static_cast<int32_t>(remote_action.cs.seq - previous_seq) > 0;
-    if (is_newer) {
-      const bool changed =
+    std::function<void()> refresh;
+    {
+      std::lock_guard lock(props->remote_cursor_state_mutex_);
+      const uint32_t previous_seq = props->remote_cursor_state_.seq;
+      const bool is_newer =
           !props->remote_cursor_state_received_ ||
-          props->remote_cursor_state_.visible != remote_action.cs.visible ||
-          props->remote_cursor_state_.shape != remote_action.cs.shape ||
-          props->remote_cursor_state_.render_mode !=
-              remote_action.cs.render_mode ||
-          props->remote_cursor_state_.hidden_reason !=
-              remote_action.cs.hidden_reason;
-      CursorState merged = remote_action.cs;
-      if (!remote_action.cs.position_update &&
-          props->remote_cursor_state_received_) {
-        merged.position_valid = props->remote_cursor_state_.position_valid;
-        merged.x = props->remote_cursor_state_.x;
-        merged.y = props->remote_cursor_state_.y;
-        merged.display_id = props->remote_cursor_state_.display_id;
-      }
-      props->remote_cursor_state_ = merged;
-      props->remote_cursor_state_received_ = true;
-      props->cursor_presentation_.Observe(merged, SDL_GetTicks());
-      if (changed) {
-        LOG_DEBUG("Received cursor state: seq={}, visible={}, shape={}, "
-                 "mode={}, reason={}",
-                 remote_action.cs.seq, remote_action.cs.visible,
-                 static_cast<int>(remote_action.cs.shape),
-                 static_cast<int>(remote_action.cs.render_mode),
-                 static_cast<int>(remote_action.cs.hidden_reason));
+          static_cast<int32_t>(remote_action.cs.seq - previous_seq) > 0;
+      if (is_newer) {
+        const bool changed =
+            !props->remote_cursor_state_received_ ||
+            props->remote_cursor_state_.visible != remote_action.cs.visible ||
+            props->remote_cursor_state_.shape != remote_action.cs.shape ||
+            props->remote_cursor_state_.render_mode !=
+                remote_action.cs.render_mode ||
+            props->remote_cursor_state_.hidden_reason !=
+                remote_action.cs.hidden_reason;
+        const bool visual_changed =
+            changed ||
+            props->remote_cursor_state_.image_id != remote_action.cs.image_id ||
+            (remote_action.cs.position_update &&
+             (props->remote_cursor_state_.position_valid !=
+                  remote_action.cs.position_valid ||
+              props->remote_cursor_state_.display_id !=
+                  remote_action.cs.display_id ||
+              props->remote_cursor_state_.x != remote_action.cs.x ||
+              props->remote_cursor_state_.y != remote_action.cs.y));
+        CursorState merged = remote_action.cs;
+        if (!remote_action.cs.position_update &&
+            props->remote_cursor_state_received_) {
+          merged.position_valid = props->remote_cursor_state_.position_valid;
+          merged.x = props->remote_cursor_state_.x;
+          merged.y = props->remote_cursor_state_.y;
+          merged.display_id = props->remote_cursor_state_.display_id;
+        }
+        props->remote_cursor_state_ = merged;
+        props->remote_cursor_state_received_ = true;
+        props->cursor_presentation_.Observe(merged, SDL_GetTicks());
+        if (visual_changed) refresh = props->refresh_cursor_image_;
+        if (changed) {
+          LOG_DEBUG("Received cursor state: seq={}, visible={}, shape={}, "
+                    "mode={}, reason={}",
+                    remote_action.cs.seq, remote_action.cs.visible,
+                    static_cast<int>(remote_action.cs.shape),
+                    static_cast<int>(remote_action.cs.render_mode),
+                    static_cast<int>(remote_action.cs.hidden_reason));
+        }
       }
     }
+    if (refresh) refresh();
     return;
   }
 

@@ -16,8 +16,8 @@ namespace crossdesk {
 // MiniRTC submits cross-platform native NV12 descriptors or tightly packed CPU
 // fallback frames from its decode callback thread. CUDA frames rotate through
 // fenced OpenGL upload resources; CPU descriptors expose their planes without
-// an intermediate queue copy. Windows can draw a fresh pair in order.
-// A backlog is always reduced to the newest frame.
+// an intermediate queue copy. Superseded pending frames are discarded so the
+// newest decoded frame is always presented first.
 class OpenGlVideoRenderer final : public VideoRenderer {
 public:
   OpenGlVideoRenderer();

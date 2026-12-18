@@ -1448,6 +1448,7 @@ struct GuiApplication::StreamView {
   std::shared_ptr<FileDrag> file_drag;
 #endif
   RelativeMouseMotion game_motion;
+  std::chrono::steady_clock::time_point next_game_mouse_send{};
   bool game_exit_requested = false;
   enum class SensitivityCapture { Ready, Active, Unavailable, Handoff, HandoffInside, WarpedEdge };
   SensitivityCapture sensitivity_capture = SensitivityCapture::Ready;
@@ -1640,6 +1641,9 @@ struct GuiApplication::StreamView {
 
 struct GuiApplication::SlintUi {
   slint::Timer pointer_timer;
+#ifndef __OHOS__
+  slint::Timer relative_mouse_timer;
+#endif
   std::optional<RemoteAction> pending_move;
   std::weak_ptr<RemoteSession> move_session;
   std::chrono::steady_clock::time_point next_pointer_send{};
@@ -3642,7 +3646,9 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       return;
     }
     view.game_motion = {};
+    view.next_game_mouse_send = {};
     view.window->set_game_mouse_active(true);
+    UpdateRelativeMouseTimer();
   });
 #endif
   stream->on_pointer_left_video([&view] {
@@ -4105,9 +4111,17 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
 #endif
     bool send = false;
     if (accepted && relative) {
-      send = kind != slint::PointerEventKind::Move && FlushGameMouseMotion(view);
+      if (kind == slint::PointerEventKind::Move) {
+        FlushGameMouseMotion(view, false);
+        return;
+      }
+      send = FlushGameMouseMotion(view, true);
     } else if (accepted && view.sensitivity_capture == StreamView::SensitivityCapture::Active) {
-      send = kind != slint::PointerEventKind::Move && FlushSensitivityCapture(view);
+      if (kind == slint::PointerEventKind::Move) {
+        FlushSensitivityCapture(view);
+        return;
+      }
+      send = FlushSensitivityCapture(view);
     } else if (accepted) {
       send = kind == slint::PointerEventKind::Up ||
           PrepareSensitivityCapture(view, {x, y}, kind == slint::PointerEventKind::Down);
@@ -6339,6 +6353,46 @@ void GuiApplication::SyncStreamCursor(StreamView& view) {
     }
     SyncWindowCursor(window, display.native_cursor_window, bitmap.get(), id);
   }
+  SyncGameCursorPosition(view);
+}
+
+void GuiApplication::SyncGameCursorPosition(StreamView& view) {
+  auto& stream = view.window;
+  const auto& props = view.session;
+  std::optional<VideoPoint> game_cursor;
+  if (stream->get_game_mouse_active()) {
+    const auto status = props->connection_status_.load();
+    std::lock_guard lock(props->remote_cursor_state_mutex_);
+    const bool remote_cursor_active =
+        status == MiniRtcConnectionConnected && props->control_mouse_ &&
+        props->remote_cursor_state_received_;
+    if (remote_cursor_active) {
+      const auto& cursor = props->remote_cursor_state_;
+      if (cursor.position_valid &&
+          cursor.display_id == props->selected_display_ && cursor.visible &&
+          (cursor.render_mode == CursorRenderMode::separate ||
+           cursor.render_mode == CursorRenderMode::legacy) &&
+          cursor.shape != RemoteCursorShape::none) {
+        game_cursor = VideoPoint{cursor.x + cursor.visual_offset_x,
+                                 cursor.y + cursor.visual_offset_y};
+      }
+    }
+  }
+  float game_cursor_x = -1;
+  if (game_cursor) {
+    std::lock_guard lock(props->video_frame_mutex_);
+    if (props->video_width_ > 0 && props->video_height_ > 0) {
+      const float width = stream->get_video_area_width();
+      const float height = stream->get_video_area_height();
+      const float scale =
+          std::min(width / props->video_width_, height / props->video_height_);
+      game_cursor_x =
+          width * 0.5f + (game_cursor->x - 0.5f) * props->video_width_ * scale;
+      stream->set_game_cursor_y(
+          height * 0.5f + (game_cursor->y - 0.5f) * props->video_height_ * scale);
+    }
+  }
+  stream->set_game_cursor_x(game_cursor_x);
 }
 
 void GuiApplication::SyncStreamWindows() {
@@ -6369,6 +6423,9 @@ void GuiApplication::SyncStreamWindows() {
     if (created) InitializeStreamWindow(it->second);
     SyncStreamWindow(it->second);
   }
+#ifndef __OHOS__
+  UpdateRelativeMouseTimer();
+#endif
 }
 
 void GuiApplication::InitializeStreamWindow(StreamView& view) {
@@ -6414,9 +6471,16 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
   BindStreamCallbacks(view);
   {
     std::lock_guard lock(view.session->remote_cursor_state_mutex_);
+    auto cursor_sync_queued = std::make_shared<std::atomic<bool>>(false);
     view.session->refresh_cursor_image_ =
-        [this, weak = slint::ComponentWeakHandle(stream), id = view.session->remote_id_] {
-          slint::invoke_from_event_loop([this, weak, id] {
+        [this, weak = slint::ComponentWeakHandle(stream),
+         id = view.session->remote_id_,
+         queued = std::move(cursor_sync_queued)] {
+          if (queued->exchange(true, std::memory_order_acq_rel)) return;
+          slint::invoke_from_event_loop([this, weak, id, queued] {
+            // Clear before syncing so updates arriving during SyncStreamCursor
+            // schedule one follow-up wakeup without dropping the latest state.
+            queued->store(false, std::memory_order_release);
             if (auto handle = weak.lock()) {
               if (auto* stream_view = FindStreamView(id);
                   stream_view && &*stream_view->window == &**handle)
@@ -6425,9 +6489,15 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
           });
         };
   }
-  view.presenter.PrepareWindow(stream, [this, &view] {
-    NotifyVideoFrameReady(*view.session);
-  });
+  view.presenter.PrepareWindow(
+      stream, [weak_session = std::weak_ptr<RemoteSession>(view.session),
+               wakeup = std::atomic_load_explicit(
+                   &video_frame_wakeup_, std::memory_order_acquire)] {
+        if (auto session = weak_session.lock()) {
+          session->frame_dirty_ = true;
+          if (wakeup) (*wakeup)();
+        }
+      });
   view.session->SetVideoRenderer(view.renderer);
   if (stream->get_custom_titlebar()) view.normal_size.height += kStreamTitlebarLogicalHeight;
   if (auto saved = config_center_->GetStreamWindowSize(view.session->device_preference_key_))
@@ -7081,34 +7151,6 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     stream->set_privacy_status_text(UiText(text));
   }
   if (restore_privacy) view.SendPrivacy(StreamView::PrivacyAction::Restore);
-  std::optional<VideoPoint> game_cursor;
-  if (stream->get_game_mouse_active()) {
-    std::lock_guard lock(props->remote_cursor_state_mutex_);
-    const bool remote_cursor_active =
-        status == MiniRtcConnectionConnected && props->control_mouse_ &&
-        props->remote_cursor_state_received_;
-    if (remote_cursor_active) {
-      const auto& cursor = props->remote_cursor_state_;
-      if (cursor.position_valid &&
-          cursor.display_id == props->selected_display_ && cursor.visible &&
-          (cursor.render_mode == CursorRenderMode::separate ||
-           cursor.render_mode == CursorRenderMode::legacy) &&
-          cursor.shape != RemoteCursorShape::none) {
-        game_cursor = VideoPoint{cursor.x + cursor.visual_offset_x, cursor.y + cursor.visual_offset_y};
-      }
-    }
-  }
-  float game_cursor_x = -1;
-  if (game_cursor) {
-    std::lock_guard lock(props->video_frame_mutex_);
-    if (props->video_width_ > 0 && props->video_height_ > 0) {
-      const float width = stream->get_video_area_width(), height = stream->get_video_area_height();
-      const float scale = std::min(width / props->video_width_, height / props->video_height_);
-      game_cursor_x = width * 0.5f + (game_cursor->x - 0.5f) * props->video_width_ * scale;
-      stream->set_game_cursor_y(height * 0.5f + (game_cursor->y - 0.5f) * props->video_height_ * scale);
-    }
-  }
-  stream->set_game_cursor_x(game_cursor_x);
   stream->set_audio_enabled(props->audio_capture_button_pressed_);
   using MicUi = RemoteSession::MicrophoneUi;
   const auto mic = props->microphone_ui_;
@@ -9173,6 +9215,7 @@ bool GuiApplication::PrepareSensitivityCapture(StreamView& view, VideoPoint loca
       cursor.set_adjusted_x(local.x);
       cursor.set_outside_video(false);
       stream->set_sensitivity_capture_active(true);
+      UpdateRelativeMouseTimer();
     }
   }
 #endif
@@ -9233,6 +9276,7 @@ void GuiApplication::EndSensitivityCapture(StreamView& view, std::optional<Video
       view.sensitivity_capture = Capture::Ready;
     }
   }
+  UpdateRelativeMouseTimer();
 #endif
 }
 
@@ -9361,6 +9405,7 @@ void GuiApplication::SyncPointerShift(bool shift) {
 void GuiApplication::EndGameMouse(StreamView& view) {
   if (!view.window->get_game_mode_enabled()) return;
   view.game_exit_requested = false;
+  view.next_game_mouse_send = {};
   view.window->set_game_mode_enabled(false);
   if (view.window->get_game_mouse_active()) {
     if (controlled_remote_id_ == view.session->remote_id_ && ui_->gallery_control_id.empty())
@@ -9371,9 +9416,72 @@ void GuiApplication::EndGameMouse(StreamView& view) {
 #endif
   }
   view.window->invoke_reset_pressed_input();
+#ifndef __OHOS__
+  UpdateRelativeMouseTimer();
+#endif
 }
 
-bool GuiApplication::FlushGameMouseMotion(StreamView& view) {
+#ifndef __OHOS__
+void GuiApplication::UpdateRelativeMouseTimer() {
+  if (!ui_) return;
+  bool active = false;
+  for (const auto& [_, view] : ui_->streams) {
+    if (view.window->get_game_mouse_active() ||
+        view.sensitivity_capture == StreamView::SensitivityCapture::Active) {
+      active = true;
+      break;
+    }
+  }
+  if (active) {
+    if (!ui_->relative_mouse_timer.running()) {
+      ui_->relative_mouse_timer.start(
+          slint::TimerMode::Repeated, 4ms,
+          [this] { PollRelativeMouseMotion(); });
+    }
+  } else if (ui_->relative_mouse_timer.running()) {
+    ui_->relative_mouse_timer.stop();
+  }
+}
+
+void GuiApplication::PollRelativeMouseMotion() {
+  if (exit_ || !ui_) {
+    if (ui_) ui_->relative_mouse_timer.stop();
+    return;
+  }
+  for (auto& [_, view] : ui_->streams) {
+    const auto& props = view.session;
+    const bool visible = view.Visible();
+    const auto status = props->connection_status_.load();
+    if (view.window->get_game_mouse_active()) {
+      const bool game_mouse_available = visible && props->relative_mouse_supported_ &&
+          props->control_mouse_ && !props->view_only_ &&
+          status == MiniRtcConnectionConnected;
+      if (game_mouse_available && focus_on_stream_window_ && ui_->input_display < 0 &&
+          controlled_remote_id_ == props->remote_id_ &&
+          !view.window->get_local_input_active()) {
+        FlushGameMouseMotion(view, true);
+      } else {
+        EndGameMouse(view);
+      }
+    }
+    if (view.sensitivity_capture == StreamView::SensitivityCapture::Active) {
+      if (visible && focus_on_stream_window_ && ui_->input_display < 0 &&
+          controlled_remote_id_ == props->remote_id_ &&
+          ui_->gallery_control_id.empty() && props->control_mouse_ &&
+          !props->view_only_ && status == MiniRtcConnectionConnected &&
+          !view.window->get_local_input_active() &&
+          !view.window->get_fullscreen_transitioning()) {
+        FlushSensitivityCapture(view);
+      } else {
+        EndSensitivityCapture(view);
+      }
+    }
+  }
+  UpdateRelativeMouseTimer();
+}
+#endif
+
+bool GuiApplication::FlushGameMouseMotion(StreamView& view, bool force) {
 #ifndef __OHOS__
   double dx = 0, dy = 0;
   if (view.game_exit_requested) {
@@ -9381,16 +9489,23 @@ bool GuiApplication::FlushGameMouseMotion(StreamView& view) {
     return false;
   }
   if (!view.window->get_game_mouse_active()) return true;
+  const auto now = std::chrono::steady_clock::now();
+  if (!force && now < view.next_game_mouse_send) return true;
   if (view.window->window().take_relative_mouse_motion(dx, dy)) {
     if (dx || dy) {
       const float gain = config_center_->GetMouseSensitivityPercent() / 100.0f;
       RemoteAction action{};
       action.type = ControlType::mouse;
       action.m = view.game_motion.Move(dx * gain, dy * gain);
-      if (action.m.dx || action.m.dy) SendRemoteInput(action);
+      if (action.m.dx || action.m.dy) {
+        SendRemoteInput(action);
+        view.next_game_mouse_send = now + 4ms;
+      }
     }
     return true;
   }
+#else
+  (void)force;
 #endif
   EndGameMouse(view);
   return false;
@@ -11567,6 +11682,9 @@ void GuiApplication::Cleanup() {
   ui_->clipboard_notification.reset();
   ui_->timer.stop();
   ui_->video_timer.stop();
+#ifndef __OHOS__
+  ui_->relative_mouse_timer.stop();
+#endif
 #if _WIN32 && CROSSDESK_PORTABLE
   JoinPortableWindowsServiceInstallThread();
 #endif

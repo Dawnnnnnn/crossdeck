@@ -158,7 +158,11 @@ private:
   void ReleasePressedInput(bool preserve_local_ui = false);
   void ReleasePressedMouseButtons(bool relative = false, int only_button = 0);
   void EndGameMouse(StreamView& view);
-  bool FlushGameMouseMotion(StreamView& view);
+  bool FlushGameMouseMotion(StreamView& view, bool force = true);
+#ifndef __OHOS__
+  void UpdateRelativeMouseTimer();
+  void PollRelativeMouseMotion();
+#endif
   void ReleaseInput(bool preserve_local_ui = false);
   void ReleaseControl(bool preserve_local_ui = false);
   void SyncAudioPlayback();
@@ -176,6 +180,7 @@ private:
   bool SwitchStreamDisplay(StreamView& view, int slot);
   void SyncSessionUnlock(StreamView& view);
   void SyncStreamCursor(StreamView& view);
+  void SyncGameCursorPosition(StreamView& view);
   void ShowStreamWindow(const std::shared_ptr<RemoteSession>& session);
 #if defined(__APPLE__)
   void ShowWindowForDockReopen();

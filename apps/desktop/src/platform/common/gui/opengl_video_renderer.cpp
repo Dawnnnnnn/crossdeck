@@ -43,16 +43,9 @@ namespace crossdesk {
 namespace {
 
 constexpr size_t kFrameSlotCount = 3;
-#if defined(_WIN32)
-// Leave room in the D3D11 decoder's four-texture pool for the frame being
-// uploaded and the next decode. A larger queue can trigger CPU readback.
-constexpr size_t kMaxPendingFrames = 2;
-constexpr auto kCatchUpBudget = std::chrono::milliseconds(50);
-// Allow one late 60 Hz refresh, but don't spend the entire budget on one frame.
-constexpr auto kMaxBurstFrameAge = kCatchUpBudget / 2;
-#else
+// Keep at most one pending frame so bursts jump directly to the newest decoded
+// frame and superseded native GPU handles return to the decoder pool promptly.
 constexpr size_t kMaxPendingFrames = 1;
-#endif
 #if CROSSDESK_OPENGL_CUDA_INTEROP
 constexpr size_t kCudaUploadSlotCount = 3;
 
@@ -74,7 +67,6 @@ struct FrameSlot {
   VideoLatencyFrame timing;
   SlotUse use = SlotUse::available;
   bool valid = false;
-  bool burst_eligible = false;
 };
 
 struct SharedFrameState {
@@ -84,12 +76,6 @@ struct SharedFrameState {
   uint64_t next_sequence = 1;
   uint64_t selection_start_sequence = 1;
   std::atomic<bool> suspended{false};
-#if defined(_WIN32)
-  using Clock = VideoLatencyFrame::Clock;
-  Clock::time_point catch_up_deadline{};
-  Clock::time_point last_backlog{};
-  uint64_t next_in_burst = 0;
-#endif
 
   // Called with mutex held. Never reuse an uploading slot or let a cached
   // snapshot displace a live frame.
@@ -120,11 +106,9 @@ struct SharedFrameState {
       timing.MarkStage(VideoFrameStage::busy);
       return nullptr;
     }
-    // Overflow means we are already behind, even if the remaining pair is
-    // young. Draw the newest frame on the next pass.
-    target->burst_eligible = live && target->use != SlotUse::pending;
     if (target->use == SlotUse::pending) {
       target->timing.MarkStage(VideoFrameStage::replaced);
+      target->native_frame.Reset();
     }
     return target;
   }
@@ -156,91 +140,18 @@ struct SharedFrameState {
     if (suspended.load(std::memory_order_relaxed)) DiscardOlderFrames(slot.sequence);
   }
 
-  size_t NextPendingSlot(
-      std::string_view remote_id,
-      [[maybe_unused]] VideoLatencyFrame::Clock::time_point query_started) {
+  size_t NextPendingSlot(std::string_view remote_id) {
     size_t newest = kFrameSlotCount;
     for (size_t i = 0; i < slots.size(); ++i) {
       if (!slots[i].valid || slots[i].use != SlotUse::pending ||
           slots[i].remote_id != remote_id) {
         continue;
       }
-      if (newest == kFrameSlotCount) {
-        newest = i;
-        continue;
-      }
-#if defined(_WIN32)
-      // At most two slots are pending. Slint's HasPendingFrame check
-      // schedules the next draw even if no more decoder callbacks arrive.
-      size_t older = i;
-      if (slots[i].sequence > slots[newest].sequence) {
-        older = newest;
+      if (newest == kFrameSlotCount ||
+          slots[i].sequence > slots[newest].sequence) {
         newest = i;
       }
-      const auto &first = slots[older];
-      const auto &last = slots[newest];
-#if CROSSDESK_OPENGL_CUDA_INTEROP
-      // Two displays can have identical dimensions and share the same peer ID.
-      // Never replay the previous decoder's frame as part of a two-frame burst.
-      const auto *previous = first.native_frame.Get();
-      const auto *latest = last.native_frame.Get();
-      if (previous && latest && previous->type == MiniRtcNativeVideoFrameCudaNv12 &&
-          latest->type == MiniRtcNativeVideoFrameCudaNv12 &&
-          previous->payload.cuda_nv12.context != latest->payload.cuda_nv12.context) {
-        catch_up_deadline = {};
-        return newest;
-      }
-#endif
-      const auto now = Clock::now();
-      // A single pending frame followed by an arrival during the driver
-      // wait is normal at matched refresh rates. Counting every such draw
-      // as a backlog would periodically drop a frame even at steady FPS.
-      const bool arrived_during_wait =
-          query_started != Clock::time_point{} && last.burst_eligible &&
-          first.timing.received_time <= query_started &&
-          last.timing.received_time > query_started;
-      if (now - last_backlog >= kCatchUpBudget) catch_up_deadline = {};
-      if (arrived_during_wait) {
-        if (now < catch_up_deadline) catch_up_deadline = {};
-      } else {
-        if (catch_up_deadline == Clock::time_point{}) {
-          catch_up_deadline = now + kCatchUpBudget;
-        }
-        last_backlog = now;
-      }
-      if (catch_up_deadline != Clock::time_point{} && now >= catch_up_deadline) {
-        return newest;
-      }
-      // For an ordered burst already in progress, check the lone frame's
-      // age at draw entry as before. A slow swap must still expire it.
-      const bool continuing_burst =
-          arrived_during_wait && first.sequence == next_in_burst;
-      const auto selected_at =
-          continuing_burst && now - query_started <= kMaxBurstFrameAge
-              ? query_started
-              : now;
-      if (first.burst_eligible && last.burst_eligible &&
-          first.width == last.width && first.height == last.height &&
-          first.timing.received_time <= last.timing.received_time &&
-          last.timing.received_time <= now &&
-          selected_at - first.timing.received_time <= kMaxBurstFrameAge) {
-        if (!arrived_during_wait || continuing_burst) {
-          next_in_burst = last.sequence;
-        }
-        return older;
-      }
-      return newest;
-#endif
     }
-#if defined(_WIN32)
-    // A burst drained in time can start afresh. Once the deadline expires,
-    // require a quiet interval so sustained overload cannot keep restarting
-    // ordered playback after each skipped frame.
-    if (newest != kFrameSlotCount && catch_up_deadline != Clock::time_point{} &&
-        Clock::now() < catch_up_deadline) {
-      catch_up_deadline = {};
-    }
-#endif
     return newest;
   }
 };
@@ -492,6 +403,8 @@ struct OpenGlVideoRenderer::Impl {
   GLint filter_direction_location = -1;
   GLint packed_video_location = -1;
   GLint rgb_video_location = -1;
+  GLint full_range_location = -1;
+  GLint bt709_location = -1;
 #if defined(_WIN32)
   D3D11OpenGlVideo d3d_video;
   GLuint displayed_d3d_texture = 0;
@@ -512,6 +425,8 @@ struct OpenGlVideoRenderer::Impl {
   bool pixel_unpack_buffer_available = false;
   bool unpack_subimage_available = false;
   uint64_t uploaded_sequence = 0;
+  bool uploaded_full_range = false;
+  bool uploaded_bt709 = false;
   VideoLatencyFrame uploaded_timing;
 
 #if CROSSDESK_OPENGL_CUDA_INTEROP
@@ -886,6 +801,8 @@ struct OpenGlVideoRenderer::Impl {
     filter_direction_location = -1;
     packed_video_location = -1;
     rgb_video_location = -1;
+    full_range_location = -1;
+    bt709_location = -1;
 #if defined(_WIN32)
     displayed_d3d_texture = 0;
     d3d_cpu_fallback = false;
@@ -901,6 +818,8 @@ struct OpenGlVideoRenderer::Impl {
     cpu_texture_width = 0;
     cpu_texture_height = 0;
     uploaded_sequence = 0;
+    uploaded_full_range = false;
+    uploaded_bt709 = false;
 #if CROSSDESK_OPENGL_CUDA_INTEROP
     displayed_cuda_upload_slot = kCudaUploadSlotCount;
 #endif
@@ -1000,6 +919,8 @@ uniform vec2 source_size;
 uniform vec2 filter_direction;
 uniform float packed_video;
 uniform float rgb_video;
+uniform float full_range;
+uniform float bt709;
 uniform vec4 video_rect;
 uniform float corner_radius;
 uniform float video_enabled;
@@ -1077,12 +998,23 @@ void main() {
     if (rgb_video > 0.5) {
       rgb = sample_color;
     } else {
-      float y = 1.16438356 * (sample_color.x - 16.0 / 255.0);
+      float y = sample_color.x;
       vec2 uv = sample_color.yz - vec2(128.0 / 255.0);
-      rgb = clamp(vec3(y + 1.59602678 * uv.y,
-                       y - 0.39176229 * uv.x - 0.81296764 * uv.y,
-                       y + 2.01723214 * uv.x),
-                  0.0, 1.0);
+      if (full_range < 0.5) {
+        y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+        uv *= 255.0 / 224.0;
+      }
+      if (bt709 > 0.5) {
+        rgb = clamp(vec3(y + 1.5748 * uv.y,
+                         y - 0.187324 * uv.x - 0.468124 * uv.y,
+                         y + 1.8556 * uv.x),
+                    0.0, 1.0);
+      } else {
+        rgb = clamp(vec3(y + 1.402 * uv.y,
+                         y - 0.344136 * uv.x - 0.714136 * uv.y,
+                         y + 1.772 * uv.x),
+                    0.0, 1.0);
+      }
     }
   }
   float coverage = 1.0;
@@ -1160,13 +1092,18 @@ void main() {
       impl_->gl.get_uniform_location(impl_->program, "packed_video");
   impl_->rgb_video_location =
       impl_->gl.get_uniform_location(impl_->program, "rgb_video");
+  impl_->full_range_location =
+      impl_->gl.get_uniform_location(impl_->program, "full_range");
+  impl_->bt709_location =
+      impl_->gl.get_uniform_location(impl_->program, "bt709");
   if (impl_->position_location < 0 || impl_->texcoord_location < 0 ||
       impl_->y_texture_location < 0 || impl_->uv_texture_location < 0 ||
       impl_->target_size_location < 0 || impl_->video_rect_location < 0 ||
       impl_->corner_radius_location < 0 ||
       impl_->video_enabled_location < 0 || impl_->source_size_location < 0 ||
       impl_->filter_direction_location < 0 || impl_->packed_video_location < 0 ||
-      impl_->rgb_video_location < 0) {
+      impl_->rgb_video_location < 0 || impl_->full_range_location < 0 ||
+      impl_->bt709_location < 0) {
     LOG_ERROR("OpenGL NV12 program is missing required shader bindings");
     impl_->gl.delete_program(impl_->program);
     impl_->ResetGlHandles();
@@ -1286,9 +1223,6 @@ void OpenGlVideoRenderer::Teardown() {
   }
   {
     std::lock_guard lock(impl_->frames->mutex);
-#if defined(_WIN32)
-    impl_->frames->catch_up_deadline = {};
-#endif
     for (auto &slot : impl_->frames->slots) {
       slot.native_frame.Reset();
       slot.valid = false;
@@ -1310,10 +1244,6 @@ void OpenGlVideoRenderer::SetSuspended(bool suspended) {
   frames.suspended = suspended;
   if (suspended) {
     frames.DiscardOlderFrames(frames.next_sequence - 1);
-#if defined(_WIN32)
-    frames.catch_up_deadline = {};
-    frames.next_in_burst = 0;
-#endif
   }
 }
 
@@ -1343,9 +1273,6 @@ bool OpenGlVideoRenderer::SetSelectedStream(std::string remote_id) {
   // The presenter can reselect the same ID after disconnect. Reject any
   // texture uploaded before this selection, including uploads still in flight.
   impl_->frames->selection_start_sequence = impl_->frames->next_sequence;
-#if defined(_WIN32)
-  impl_->frames->catch_up_deadline = {};
-#endif
   for (auto &slot : impl_->frames->slots) {
     if (slot.use == SlotUse::pending &&
         slot.remote_id != impl_->frames->selected_stream) {
@@ -1503,9 +1430,7 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
   // NVIDIA WGL can wait for the previous swap on the first GL state query.
   // Let the decoder update the queue during that wait, before pinning pixels.
   GLint previous_program = 0;
-  VideoLatencyFrame::Clock::time_point query_started{};
   if (impl_->select_after_query) {
-    query_started = VideoLatencyFrame::Clock::now();
     glGetIntegerv(GL_CURRENT_PROGRAM, &previous_program);
   }
 
@@ -1519,7 +1444,7 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
   VideoLatencyFrame timing;
   {
     std::lock_guard lock(impl_->frames->mutex);
-    slot_index = impl_->frames->NextPendingSlot(remote_id, query_started);
+    slot_index = impl_->frames->NextPendingSlot(remote_id);
     if (slot_index != kFrameSlotCount) {
       auto &selected = impl_->frames->slots[slot_index];
       sequence = selected.sequence;
@@ -1623,6 +1548,8 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
     GLuint d3d_texture = 0;
 #endif
     bool use_pixel_unpack_buffer = false;
+    bool source_full_range = false;
+    bool source_bt709 = false;
     size_t cuda_upload_slot = 0;
     std::vector<unsigned char> cpu_fallback;
     if (const MiniRtcNativeVideoFrame *native = active_native_frame.Get()) {
@@ -1654,6 +1581,10 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
             active_native_frame, &cuda_upload_slot);
         use_pixel_unpack_buffer =
             cuda_result == OpenGlVideoRenderer::Impl::CudaUploadResult::ready;
+        if (use_pixel_unpack_buffer) {
+          source_full_range = native->payload.cuda_nv12.full_range != 0;
+          source_bt709 = native->payload.cuda_nv12.bt709 != 0;
+        }
         upload_deferred =
             cuda_result == OpenGlVideoRenderer::Impl::CudaUploadResult::busy;
         should_upload = !upload_deferred;
@@ -1789,6 +1720,8 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       impl_->texture_width = source_width;
       impl_->texture_height = source_height;
       impl_->uploaded_sequence = sequence;
+      impl_->uploaded_full_range = source_full_range;
+      impl_->uploaded_bt709 = source_bt709;
       impl_->uploaded_timing = timing;
     }
   }
@@ -1874,7 +1807,13 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
   }
   impl_->gl.uniform_1f(impl_->rgb_video_location,
                        impl_->displayed_d3d_texture ? 1.0f : 0.0f);
+#else
+  impl_->gl.uniform_1f(impl_->rgb_video_location, 0.0f);
 #endif
+  impl_->gl.uniform_1f(impl_->full_range_location,
+                       impl_->uploaded_full_range ? 1.0f : 0.0f);
+  impl_->gl.uniform_1f(impl_->bt709_location,
+                       impl_->uploaded_bt709 ? 1.0f : 0.0f);
   impl_->gl.uniform_1i(impl_->y_texture_location, 0);
   impl_->gl.uniform_1i(impl_->uv_texture_location, 1);
   impl_->gl.bind_buffer(GL_ARRAY_BUFFER, impl_->vertex_buffer);

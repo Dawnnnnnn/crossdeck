@@ -1,6 +1,7 @@
 #include "platform/macos/gui/video_frame_scheduler.h"
 
 #import <Foundation/Foundation.h>
+#include <dispatch/dispatch.h>
 
 #include <atomic>
 #include <cassert>
@@ -60,15 +61,19 @@ void MacVideoFrameScheduler::Request(std::shared_ptr<State> state) {
   const auto queued_at = std::chrono::steady_clock::now();
   // The block owns the state even if the notifier is destroyed before it runs.
   // Stop clears its callback so an old wakeup cannot present after teardown.
-  dispatch_async(dispatch_get_main_queue(), ^{
-    // Clear before rendering so arrival during rendering can queue one more
-    // wakeup. Clearing afterwards would lose that last dirty notification.
-    state->queued.store(false, std::memory_order_release);
-    if (!state->enabled.load(std::memory_order_acquire)) return;
-    auto callback = state->callback;
-    if (callback) callback(std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - queued_at).count());
-  });
+  // Enforce user-interactive QoS so decoder-thread wakeups do not inherit lower
+  // priority on the main queue.
+  dispatch_block_t block = dispatch_block_create_with_qos_class(
+      DISPATCH_BLOCK_ENFORCE_QOS_CLASS, QOS_CLASS_USER_INTERACTIVE, 0, ^{
+        // Clear before rendering so arrival during rendering can queue one more
+        // wakeup. Clearing afterwards would lose that last dirty notification.
+        state->queued.store(false, std::memory_order_release);
+        if (!state->enabled.load(std::memory_order_acquire)) return;
+        auto callback = state->callback;
+        if (callback) callback(std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - queued_at).count());
+      });
+  dispatch_async(dispatch_get_main_queue(), block);
 }
 
 }  // namespace crossdesk
