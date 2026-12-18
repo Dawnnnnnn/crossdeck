@@ -127,18 +127,15 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateExponentialProbing(
   assert(state_ == State::kInit);
   assert(start_bitrate_ > DataRate::Zero());
 
-  // When probing at 1.8 Mbps ( 6x 300), this represents a threshold of
-  // 1.2 Mbps to continue probing.
+  // Feedback can lower the estimate while the first picture drains.
+  // Base both startup clusters on the reduced estimate in that case.
   const DataRate base =
       require_video_ && !relay_path_ && estimated_bitrate_ > DataRate::Zero()
           ? std::min(start_bitrate_, estimated_bitrate_)
           : start_bitrate_;
   std::vector<DataRate> probes = {config_.first_exponential_probe_scale * base};
-  // On direct video, measure the first step before committing another
-  // cluster. An AP can absorb two small back-to-back trains in its queue
-  // and report a peak rate which a full screen refresh cannot sustain.
-  if (relay_path_ && config_.second_exponential_probe_scale > 0) {
-    probes.push_back(config_.second_exponential_probe_scale * start_bitrate_);
+  if (config_.second_exponential_probe_scale > 0) {
+    probes.push_back(config_.second_exponential_probe_scale * base);
   }
   auto result = InitiateProbing(at_time, probes, true);
   if (!result.empty() && relay_path_ && relay_config_.initial_retry_limit > 0) {
@@ -387,21 +384,16 @@ const char* ProbeController::ContinuationBlockReason(Timestamp at_time) const {
     return "recovery_single_step";
   if (const char* reason = ProbeResultBlockReason(at_time, true)) return reason;
   if (!relay_path_) {
-    // Keep the first useful estimate. Only continue doubling with fresh
-    // feedback after the cluster's possible losses have settled.
+    // Keep the first useful estimate. Continue doubling with fresh feedback
+    // once the cluster has settled without loss, even if the desktop is
+    // currently idle/ALR so high-bandwidth direct links ramp up quickly.
     const TimeDelta settle = std::max(
-        TimeDelta::Millis(300),
+        TimeDelta::Millis(100),
         feedback_rtt_ + PacketLossTracker::GracePeriod(feedback_rtt_));
     if (last_probe_received_fraction_ < 0.95) return "incomplete_feedback";
     if (last_feedback_time_ < time_last_probing_initiated_ + settle)
       return "settling";
     if (settled_lost_) return "settled_loss";
-    // A train of padding on a sparse screen can measure a short-lived
-    // peak. Require ordinary traffic to have exercised a quarter of the
-    // estimate before immediately doubling again. Periodic ALR probes
-    // remain available when the screen is idle.
-    if (alr_start_time_ || direct_media_received_ < estimated_bitrate_ * settle * 0.25)
-      return "application_limited";
   }
   // A sparse desktop does not exercise the newly measured rate. Keep periodic
   // ALR discovery, but do not turn one successful burst into a rapid chain.
@@ -644,8 +636,7 @@ std::vector<ProbeClusterConfig> ProbeController::Process(Timestamp at_time,
   // A desktop can enter ALR after a refresh or partway through recovery.
   // Beyond the first result, require near-full delivery at the probed
   // rate, a fresh second of media feedback and room for a meaningful step.
-  auto startup_ceiling = std::min(
-      max_bitrate_, start_bitrate_ * config_.second_exponential_probe_scale);
+  auto startup_ceiling = max_bitrate_;
   if (!max_total_allocated_bitrate_.IsZero())
     startup_ceiling = std::min(startup_ceiling, max_total_allocated_bitrate_);
   const bool confirmed_step = age >= TimeDelta::Seconds(1) &&
@@ -779,9 +770,9 @@ std::vector<ProbeClusterConfig> ProbeController::InitiateProbing(
       probe_further = false;
     }
     pending_probes.push_back(CreateProbeClusterConfig(now, bitrate));
-    // Every entry point, including startup and allocation changes, obeys the
-    // same recovery budget even if it supplied more than one cluster.
-    if (recovering) break;
+    // Recovery permits one cluster. Stop at the ceiling too, so a small
+    // allocation does not send the same capped startup probe twice.
+    if (recovering || bitrate == max_probe_bitrate) break;
   }
   time_last_probing_initiated_ = now;
   last_probe_target_ = pending_probes.back().target_data_rate;
