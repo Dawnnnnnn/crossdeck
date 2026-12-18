@@ -542,7 +542,7 @@ jobs:
     name: Build macOS (${{ matrix.arch }})
     needs: prepare-version
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 75
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
@@ -550,10 +550,12 @@ jobs:
           - arch: arm64
             binary_arch: arm64
             runner: macos-26
+            pkg_cache_ver: v1
             package_script: ./apps/desktop/scripts/macos/pkg_arm64.sh
           - arch: x64
             binary_arch: x86_64
             runner: macos-26-intel
+            pkg_cache_ver: v2
             package_script: ./apps/desktop/scripts/macos/pkg_x64.sh
     env:
       VERSION_NUM: ${{ needs.prepare-version.outputs.version }}
@@ -578,8 +580,9 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ~/.xmake/packages
-          key: macos-${{ matrix.arch }}-min13-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
+          key: macos-${{ matrix.arch }}-min13-xmake-pkg-${{ matrix.pkg_cache_ver }}-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
           restore-keys: |
+            macos-${{ matrix.arch }}-min13-xmake-pkg-${{ matrix.pkg_cache_ver }}-
             macos-${{ matrix.arch }}-min13-xmake-pkg-v1-
 
       - name: Ensure minimum Xmake version
@@ -626,7 +629,7 @@ jobs:
           done
 
       - name: Save Xmake packages cache
-        if: always() && steps.xmake-pkg-cache.outputs.cache-hit != 'true'
+        if: success() && steps.xmake-pkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: ~/.xmake/packages
@@ -1122,10 +1125,19 @@ jobs:
           caches = json.loads(raw)
           to_delete = []
 
-          # 1) Remove tag-scoped caches and legacy full-dir Linux v1 caches
-          legacy_prefixes = ("linux-amd64-xmake-pkg-v1-", "linux-arm64-xmake-pkg-v1-")
+          # 1) Remove tag-scoped caches and superseded legacy v1 caches
+          legacy_prefixes = (
+              "linux-amd64-xmake-pkg-v1-",
+              "linux-arm64-xmake-pkg-v1-",
+              "macos-x64-min13-xmake-pkg-v1-",
+          )
+          has_macos_x64_v2 = any(c["key"].startswith("macos-x64-min13-xmake-pkg-v2-") for c in caches)
           for c in caches:
-              if "/tags/" in (c.get("ref") or "") or c["key"].startswith(legacy_prefixes):
+              if "/tags/" in (c.get("ref") or ""):
+                  to_delete.append(c)
+              elif c["key"].startswith(("linux-amd64-xmake-pkg-v1-", "linux-arm64-xmake-pkg-v1-")):
+                  to_delete.append(c)
+              elif has_macos_x64_v2 and c["key"].startswith("macos-x64-min13-xmake-pkg-v1-"):
                   to_delete.append(c)
 
           # 2) Keep strictly the single newest cache per prefix across all 7 platforms
@@ -1142,7 +1154,7 @@ jobs:
               "macos-arm64-ccache-v1-",
               "macos-x64-ccache-v1-",
               "macos-arm64-min13-xmake-pkg-v1-",
-              "macos-x64-min13-xmake-pkg-v1-",
+              "macos-x64-min13-xmake-pkg-v2-",
               "android-arm64-ccache-v1-",
               "android-arm64-native-v1-",
               "android-gradle-v1-",
