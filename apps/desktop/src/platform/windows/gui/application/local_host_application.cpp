@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "interactive_desktop.h"
+#include "pipe_security.h"
 #include "service_host.h"
 #include "signal_server_settings.h"
 #include "localization.h"
@@ -19,6 +20,12 @@
 namespace crossdesk {
 namespace {
 using Json = nlohmann::json;
+Json ParseBoundedJson(std::string_view input) {
+  if (!IsJsonNestingWithinLimit(input, kMaxLocalHostJsonDepth)) {
+    return Json(Json::value_t::discarded);
+  }
+  return Json::parse(input.begin(), input.end(), nullptr, false);
+}
 Json DeviceInfo(const TrustedDevices::Device& device) {
   return {{"key", device.public_key}, {"name", device.name}, {"device", device.device_id}};
 }
@@ -48,7 +55,7 @@ std::optional<std::pair<std::string, std::string>> RelayFailure(
     }
   } else if (stream == kControlStream && size <= 60000 &&
              std::string_view(data, size).find("file_browser") != std::string_view::npos) {
-    const auto request = Json::parse(data, data + size, nullptr, false);
+    const auto request = ParseBoundedJson(std::string_view(data, size));
     if (request.is_object() && request.value("type", Json{}) == "file_browser" &&
         request.contains("id") && request["id"].is_number_unsigned() &&
         request.value("op", Json{}) != "reply") {
@@ -89,9 +96,58 @@ bool GuiRuntime::ForwardUserSessionData(const std::string& id,
       stream == clipboard_label_ || stream == web_clipboard::kStream ||
       stream == kClipboardFilesStream;
   Json action;
-  if ((stream == control_data_label_ || stream == kWebControlStream) && size <= 65536)
-    action = Json::parse(data, data + size, nullptr, false);
+  if (stream == control_data_label_ || stream == kWebControlStream) {
+    const std::string_view payload(data, size);
+    if (!IsJsonNestingWithinLimit(payload, kMaxLocalHostJsonDepth)) {
+      LOG_WARN("Dropped control IPC frame exceeding JSON nesting limit (depth > {})",
+               kMaxLocalHostJsonDepth);
+      return true;
+    }
+    if (size <= 65536) {
+      action = Json::parse(payload.begin(), payload.end(), nullptr, false);
+    } else if (payload.find("\"automation\"") != std::string_view::npos) {
+      LOG_WARN("Dropped oversized automation control IPC frame in unattended host");
+      return true;
+    }
+  }
   const auto type = action.is_object() ? action.value("type", Json{}) : Json{};
+  if (type == "automation") {
+    const std::string method =
+        action.contains("method") && action["method"].is_string()
+            ? action["method"].get<std::string>()
+            : std::string{};
+    bool admitted = false;
+    {
+      std::lock_guard lock(local_host_state_mutex_);
+      const auto found = local_controller_info_.find(id);
+      admitted = found != local_controller_info_.end() &&
+                 found->second.contains("epoch");
+    }
+    const bool authorized = trusted && admitted &&
+                            stream == control_data_label_ &&
+                            IsAuthorizedController(id);
+    if (!authorized) {
+      return true;
+    }
+    if (method == "desktop") {
+      LOG_WARN("Blocked automation desktop request in unattended/SYSTEM host context");
+      if (action.value("version", Json{}) == 1 && action.contains("id") &&
+          action["id"].is_number_unsigned() &&
+          action["id"].get<uint64_t>() != 0) {
+        const auto reply = Json{{"type", "automation_result"},
+                                {"version", 1},
+                                {"id", action["id"].get<uint64_t>()},
+                                {"ok", false},
+                                {"error", "UNSUPPORTED_OPERATION"}}
+                               .dump();
+        SendControllerData(id, reply.data(), reply.size(), kControlStream);
+      }
+      return true;
+    }
+    // Only authenticated, admitted, authorized sessions reach HandleAutomation
+    // (including method == "input").
+    return false;
+  }
   const bool host_info = type == static_cast<int>(ControlType::host_infomation);
   const bool preview = type == "deskhub_preview";
   const bool user_control = type == "file_browser" ||
@@ -223,7 +279,7 @@ void GuiApplication::PollHostPresence(uint64_t now) {
     });
   }
   if (auto result = host_presence_worker_->Take()) {
-    const auto status = Json::parse(result->response, nullptr, false);
+    const auto status = ParseBoundedJson(result->response);
     service_host_online_.reset();
     service_host_in_other_session_ = false;
     if (status.is_object() && status.contains("ok") && status["ok"] == true &&
@@ -446,7 +502,7 @@ void GuiApplication::TickLocalHost() {
             if (stream == control_data_label_) {
               const std::string_view payload(reinterpret_cast<const char*>(bytes.data()), bytes.size());
               if (payload.find("\"host_info\"") != std::string_view::npos) {
-                auto info = Json::parse(payload, nullptr, false);
+                auto info = ParseBoundedJson(payload);
                 if (info.is_object() && info.value("type", Json{}) == static_cast<int>(ControlType::host_infomation) &&
                     info.contains("host_info") && info["host_info"].is_object()) {
                   SendHostInformation(id, std::move(info));
@@ -504,7 +560,7 @@ void GuiApplication::TickLocalHost() {
           }
         } else if (op == "signal") {
           const auto text = message.at("message").get<std::string>();
-          const auto request = Json::parse(text, nullptr, false);
+          const auto request = ParseBoundedJson(text);
           const auto type = request.is_object() ? request.value("type", Json{}) : Json{};
           // Authentication, credential changes and connection ownership stay
           // exclusively in the persistent host's own signaling exchange.

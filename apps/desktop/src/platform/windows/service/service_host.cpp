@@ -25,6 +25,7 @@
 #include "interactive_desktop.h"
 #include "desktop_transition_policy.h"
 #include "named_pipe_deadline.h"
+#include "pipe_security.h"
 #include "path_manager.h"
 #include "platform/single_instance.h"
 #include "platform/windows/executable_path.h"
@@ -849,10 +850,9 @@ struct PipeSecurityAttributes {
     }
   }
 
-  bool Initialize() {
-    constexpr wchar_t kPipeSddl[] = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";
+  bool Initialize(const wchar_t* sddl = kCrossDeskServicePipeSddl) {
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            kPipeSddl, SDDL_REVISION_1, &security_descriptor_, nullptr)) {
+            sddl, SDDL_REVISION_1, &security_descriptor_, nullptr)) {
       return false;
     }
 
@@ -877,10 +877,9 @@ struct KernelObjectSecurityAttributes {
     }
   }
 
-  bool Initialize() {
-    constexpr wchar_t kObjectSddl[] = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)";
+  bool Initialize(const wchar_t* sddl = kCrossDeskPrivilegedPipeSddl) {
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            kObjectSddl, SDDL_REVISION_1, &security_descriptor_, nullptr)) {
+            sddl, SDDL_REVISION_1, &security_descriptor_, nullptr)) {
       return false;
     }
 
@@ -1427,12 +1426,11 @@ int CrossDeskServiceHost::RunServiceLoop(bool as_service) {
 
 void CrossDeskServiceHost::IpcServerLoop() {
   PipeSecurityAttributes security_attributes;
-  SECURITY_ATTRIBUTES* pipe_attributes = nullptr;
-  if (security_attributes.Initialize()) {
-    pipe_attributes = security_attributes.get();
-  } else {
-    LOG_WARN("Pipe security initialization failed, error={}", GetLastError());
+  if (!security_attributes.Initialize(kCrossDeskServicePipeSddl)) {
+    LOG_ERROR("Pipe security initialization failed, error={}", GetLastError());
+    return;
   }
+  SECURITY_ATTRIBUTES* pipe_attributes = security_attributes.get();
 
   HANDLE pipe = INVALID_HANDLE_VALUE;
   pipe_deadline_detail::Handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
@@ -1447,8 +1445,9 @@ void CrossDeskServiceHost::IpcServerLoop() {
     if (pipe == INVALID_HANDLE_VALUE) {
       pipe = CreateNamedPipeW(
           kCrossDeskServicePipeName, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-          PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, 4096, 4096, 0,
-          pipe_attributes);
+          PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT |
+              PIPE_REJECT_REMOTE_CLIENTS,
+          1, 4096, 4096, 0, pipe_attributes);
     }
     if (pipe == INVALID_HANDLE_VALUE) {
       DWORD error = GetLastError();
@@ -1902,13 +1901,15 @@ bool CrossDeskServiceHost::LaunchSessionHelper(DWORD session_id) {
 
   std::wstring stop_event_name = GetSessionHelperStopEventName(session_id);
   KernelObjectSecurityAttributes event_security;
-  SECURITY_ATTRIBUTES* event_attributes = nullptr;
-  if (event_security.Initialize()) {
-    event_attributes = event_security.get();
+  if (!event_security.Initialize(kCrossDeskSessionHelperStopEventSddl)) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    session_helper_last_error_ = "create_helper_stop_event_security_failed";
+    session_helper_last_error_code_ = GetLastError();
+    return false;
   }
 
-  HANDLE stop_event_handle =
-      CreateEventW(event_attributes, TRUE, FALSE, stop_event_name.c_str());
+  HANDLE stop_event_handle = CreateEventW(event_security.get(), TRUE, FALSE,
+                                          stop_event_name.c_str());
   if (stop_event_handle == nullptr) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     session_helper_last_error_ = "create_helper_stop_event_failed";
@@ -2018,13 +2019,16 @@ bool CrossDeskServiceHost::LaunchSecureInputHelper(
 
   std::wstring stop_event_name = GetSecureInputHelperStopEventName(session_id);
   KernelObjectSecurityAttributes event_security;
-  SECURITY_ATTRIBUTES* event_attributes = nullptr;
-  if (event_security.Initialize()) {
-    event_attributes = event_security.get();
+  if (!event_security.Initialize(kCrossDeskPrivilegedPipeSddl)) {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    secure_input_helper_last_error_ =
+        "create_secure_input_helper_stop_event_security_failed";
+    secure_input_helper_last_error_code_ = GetLastError();
+    return false;
   }
 
-  HANDLE stop_event_handle =
-      CreateEventW(event_attributes, TRUE, FALSE, stop_event_name.c_str());
+  HANDLE stop_event_handle = CreateEventW(event_security.get(), TRUE, FALSE,
+                                          stop_event_name.c_str());
   if (stop_event_handle == nullptr) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     secure_input_helper_last_error_ =
@@ -2296,15 +2300,58 @@ void CrossDeskServiceHost::RecordSessionEvent(DWORD event_type,
 std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
                                                  DWORD client_session_id,
                                                  HANDLE client_pipe) {
+  const auto authorize_privileged = [&](const char* action_label) -> std::string {
+    std::string auth_reason;
+    DWORD auth_error = ERROR_SUCCESS;
+    if (!VerifyPrivilegedPipeClient(
+            client_pipe, /*allow_client_exe=*/true, /*allow_service_exe=*/true,
+            /*allow_impersonation_fallback_for_user_server=*/false,
+            &auth_reason, &auth_error)) {
+      LOG_WARN("Rejected privileged service IPC command '{}': reason={}, code={}",
+               action_label, auth_reason, auth_error);
+      return BuildErrorJson("access_denied",
+                            auth_error != ERROR_SUCCESS ? auth_error
+                                                        : ERROR_ACCESS_DENIED);
+    }
+    return {};
+  };
+
   // Password text is case/whitespace sensitive. Parse before normalizing the
   // legacy command verbs, and never accept the caller's desktop selection.
   if (command.rfind(kSecureTextInputCommandPrefix, 0) == 0) {
+    if (auto denied = authorize_privileged("secure-input-text"); !denied.empty()) {
+      return denied;
+    }
     SecureTextInputRequest request;
     if (!ParseSecureTextInputCommand(command, request))
       return BuildErrorJson("invalid_text_input");
     return SendSecureDesktopTextInput(client_session_id, request.text);
   }
   std::string normalized = ToLower(Trim(command));
+  if (IsReadOnlyServiceIpcCommand(normalized)) {
+    if (normalized == "ping") {
+      return "{\"ok\":true,\"reply\":\"pong\"}";
+    }
+    if (normalized == "host-presence") return ReadUnattendedHostPresence();
+    if (normalized == "runtime-builds") {
+      const auto pid = unattended_process_id_.load();
+      const auto host = ReadLiveHostBuildId(pid);
+      const auto registration = QueryCrossDeskServiceRegistration(platform::CurrentExecutablePath());
+      return Json{{"service", WindowsHostBuildId()},
+                  {"registered_binary", registration == ServiceRegistrationState::current},
+                  {"host", unattended_process_id_.load() == pid ? host : ""}}.dump();
+    }
+    if (normalized == "status") {
+      return BuildStatusResponse(client_session_id);
+    }
+  }
+  if (auto denied = authorize_privileged(
+          normalized == kRdpHandoffCommand ? "rdp-handoff"
+          : normalized == "sas"            ? "sas"
+                                           : "privileged-ipc");
+      !denied.empty()) {
+    return denied;
+  }
   if (normalized == kRdpHandoffCommand) {
     bool observed_rdp = false;
     {
@@ -2323,21 +2370,6 @@ std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
     WakeSessionState();
     return Json{{"ok", true}, {"rdp_handoff", result.already_console ?
                   "already_console" : "requested"}, {"session_id", client_session_id}}.dump();
-  }
-  if (normalized == "ping") {
-    return "{\"ok\":true,\"reply\":\"pong\"}";
-  }
-  if (normalized == "host-presence") return ReadUnattendedHostPresence();
-  if (normalized == "runtime-builds") {
-    const auto pid = unattended_process_id_.load();
-    const auto host = ReadLiveHostBuildId(pid);
-    const auto registration = QueryCrossDeskServiceRegistration(platform::CurrentExecutablePath());
-    return Json{{"service", WindowsHostBuildId()},
-                {"registered_binary", registration == ServiceRegistrationState::current},
-                {"host", unattended_process_id_.load() == pid ? host : ""}}.dump();
-  }
-  if (normalized == "status") {
-    return BuildStatusResponse(client_session_id);
   }
   if (normalized == "sas") {
     return SendSecureAttentionSequence(client_session_id);

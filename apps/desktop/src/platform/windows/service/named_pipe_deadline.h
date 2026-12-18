@@ -87,7 +87,10 @@ inline bool QueryNamedPipeWithDeadline(const std::wstring& name,
     if (WaitNamedPipeW(name.c_str(), remaining)) {
       pipe.value =
           CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                      OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+                      OPEN_EXISTING,
+                      FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT |
+                          SECURITY_IDENTIFICATION,
+                      nullptr);
       if (pipe.value != INVALID_HANDLE_VALUE) break;
     }
     *error_code = GetLastError();

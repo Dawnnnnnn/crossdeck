@@ -22,6 +22,7 @@
 #include "absolute_mouse_coordinates.h"
 #include "interactive_desktop.h"
 #include "named_pipe_deadline.h"
+#include "pipe_security.h"
 #include "path_manager.h"
 #include "platform/path_backend.h"
 #include "rd_log.h"
@@ -120,7 +121,7 @@ struct IpcSecurityAttributes {
   }
 
   bool Initialize(const wchar_t* sddl =
-                      L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)") {
+                      crossdesk::kCrossDeskPrivilegedPipeSddl) {
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl, SDDL_REVISION_1, &security_descriptor_, nullptr)) {
       return false;
@@ -488,34 +489,13 @@ struct VirtualDisplayJobState {
   }
 };
 
-// The helper pipe grants read/write to every authenticated user so that the
-// GUI can poll status without elevation. Plug/unplug install a driver and
-// change the interactive desktop's topology as SYSTEM, so those commands are
-// accepted only from a CrossDeck executable in this helper's own directory.
+// Virtual display commands install/control a display driver and alter desktop
+// topology, so they are accepted only from an elevated or SYSTEM CrossDeck.exe
+// in this helper's own installation directory.
 bool IsTrustedVirtualDisplayClient(HANDLE pipe) {
-  ULONG client_pid = 0;
-  if (!GetNamedPipeClientProcessId(pipe, &client_pid)) return false;
-  HANDLE process =
-      OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, client_pid);
-  if (process == nullptr) return false;
-  wchar_t image[MAX_PATH] = {0};
-  DWORD length = MAX_PATH;
-  const bool queried =
-      QueryFullProcessImageNameW(process, 0, image, &length) && length > 0;
-  CloseHandle(process);
-  if (!queried) return false;
-
-  wchar_t own[MAX_PATH] = {0};
-  const DWORD own_length = GetModuleFileNameW(nullptr, own, MAX_PATH);
-  if (own_length == 0 || own_length >= MAX_PATH) return false;
-  std::error_code ignored;
-  const std::filesystem::path client(image);
-  if (_wcsicmp(client.filename().c_str(), L"CrossDeck.exe") != 0) return false;
-  const std::filesystem::path client_directory =
-      std::filesystem::weakly_canonical(client.parent_path(), ignored);
-  const std::filesystem::path own_directory = std::filesystem::weakly_canonical(
-      std::filesystem::path(own).parent_path(), ignored);
-  return _wcsicmp(client_directory.c_str(), own_directory.c_str()) == 0;
+  return crossdesk::VerifyPrivilegedPipeClient(
+      pipe, /*allow_client_exe=*/true, /*allow_service_exe=*/false,
+      /*allow_impersonation_fallback_for_user_server=*/false);
 }
 
 std::string BuildVirtualDisplayStatusResponse(VirtualDisplayJobState* job) {
@@ -653,19 +633,33 @@ void HelperIpcServerLoop(HANDLE stop_event, DWORD session_id,
                          HelperState* helper_state,
                          VirtualDisplayJobState* virtual_display_job) {
   IpcSecurityAttributes security_attributes;
-  SECURITY_ATTRIBUTES* pipe_attributes = nullptr;
-  if (security_attributes.Initialize()) {
-    pipe_attributes = security_attributes.get();
+  if (!security_attributes.Initialize(crossdesk::kCrossDeskPrivilegedPipeSddl)) {
+    LOG_ERROR("Helper IPC security initialization failed, error={}",
+              GetLastError());
+    return;
+  }
+  SECURITY_ATTRIBUTES* pipe_attributes = security_attributes.get();
+
+  crossdesk::pipe_deadline_detail::Handle event(
+      CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  if (event.value == nullptr) {
+    LOG_ERROR("CreateEventW failed in helper IPC loop, error={}",
+              GetLastError());
+    return;
   }
 
+  HANDLE pipe = INVALID_HANDLE_VALUE;
   std::wstring pipe_name =
       crossdesk::GetCrossDeskSessionHelperPipeName(session_id);
   while (stop_event == nullptr ||
          WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0) {
-    HANDLE pipe = CreateNamedPipeW(
-        pipe_name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, 4096, 4096, 0,
-        pipe_attributes);
+    if (pipe == INVALID_HANDLE_VALUE) {
+      pipe = CreateNamedPipeW(
+          pipe_name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+          PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT |
+              PIPE_REJECT_REMOTE_CLIENTS,
+          1, 4096, 4096, 0, pipe_attributes);
+    }
     if (pipe == INVALID_HANDLE_VALUE) {
       LOG_ERROR("CreateNamedPipeW failed in helper, error={}", GetLastError());
       if (stop_event != nullptr) {
@@ -675,13 +669,8 @@ void HelperIpcServerLoop(HANDLE stop_event, DWORD session_id,
     }
 
     OVERLAPPED overlapped{};
-    overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (overlapped.hEvent == nullptr) {
-      LOG_ERROR("CreateEventW failed in helper IPC loop, error={}",
-                GetLastError());
-      CloseHandle(pipe);
-      break;
-    }
+    overlapped.hEvent = event.value;
+    ResetEvent(event.value);
 
     BOOL connected = ConnectNamedPipe(pipe, &overlapped);
     DWORD connect_error = connected ? ERROR_SUCCESS : GetLastError();
@@ -693,8 +682,8 @@ void HelperIpcServerLoop(HANDLE stop_event, DWORD session_id,
       connected = TRUE;
     }
     if (!connected && connect_error != ERROR_IO_PENDING) {
-      CloseHandle(overlapped.hEvent);
       CloseHandle(pipe);
+      pipe = INVALID_HANDLE_VALUE;
       continue;
     }
 
@@ -703,10 +692,10 @@ void HelperIpcServerLoop(HANDLE stop_event, DWORD session_id,
         HANDLE wait_handles[] = {stop_event, overlapped.hEvent};
         DWORD wait_result =
             WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE);
-        if (wait_result == WAIT_OBJECT_0) {
+        if (wait_result != WAIT_OBJECT_0 + 1) {
           CancelIoEx(pipe, &overlapped);
-          CloseHandle(overlapped.hEvent);
-          CloseHandle(pipe);
+          DWORD ignored = 0;
+          GetOverlappedResult(pipe, &overlapped, &ignored, TRUE);
           break;
         }
       } else {
@@ -716,29 +705,50 @@ void HelperIpcServerLoop(HANDLE stop_event, DWORD session_id,
 
     char buffer[1024] = {0};
     DWORD bytes_read = 0;
-    if (ReadFile(pipe, buffer, sizeof(buffer) - 1, &bytes_read, nullptr) &&
+    DWORD transfer_error = ERROR_SUCCESS;
+    if (crossdesk::pipe_deadline_detail::Transfer(
+            pipe, event.value, false, buffer, sizeof(buffer) - 1,
+            GetTickCount64() + 1000, &bytes_read, &transfer_error) &&
         bytes_read > 0) {
       std::string command(buffer, buffer + bytes_read);
       std::string response;
-      bool handled = false;
-      if (command == crossdesk::kCrossDeskSessionHelperStatusCommand) {
-        response = BuildHelperStatusResponse(helper_state);
-      } else if (command == "ping") {
-        response = "{\"ok\":true,\"reply\":\"pong\"}";
-      } else if (response = HandleVirtualDisplayCommand(
-                     command, pipe, virtual_display_job, &handled);
-                 !handled) {
-        response = BuildErrorJson("unknown_command");
+      std::string auth_reason;
+      DWORD auth_error = ERROR_SUCCESS;
+      if (!crossdesk::VerifyPrivilegedPipeClient(
+              pipe, /*allow_client_exe=*/true, /*allow_service_exe=*/true,
+              /*allow_impersonation_fallback_for_user_server=*/true,
+              &auth_reason, &auth_error)) {
+        LOG_WARN("Session helper rejected IPC client: reason={}, error={}",
+                 auth_reason, auth_error);
+        response = BuildErrorJson("client_not_authorized",
+                                  auth_error != ERROR_SUCCESS
+                                      ? auth_error
+                                      : ERROR_ACCESS_DENIED);
+      } else {
+        bool handled = false;
+        if (command == crossdesk::kCrossDeskSessionHelperStatusCommand) {
+          response = BuildHelperStatusResponse(helper_state);
+        } else if (command == "ping") {
+          response = "{\"ok\":true,\"reply\":\"pong\"}";
+        } else if (response = HandleVirtualDisplayCommand(
+                       command, pipe, virtual_display_job, &handled);
+                   !handled) {
+          response = BuildErrorJson("unknown_command");
+        }
       }
 
       DWORD bytes_written = 0;
-      WriteFile(pipe, response.data(), static_cast<DWORD>(response.size()),
-                &bytes_written, nullptr);
-      FlushFileBuffers(pipe);
+      if (crossdesk::pipe_deadline_detail::Transfer(
+              pipe, event.value, true, const_cast<char*>(response.data()),
+              static_cast<DWORD>(response.size()), GetTickCount64() + 1000,
+              &bytes_written, &transfer_error)) {
+        FlushFileBuffers(pipe);
+      }
     }
 
     DisconnectNamedPipe(pipe);
-    CloseHandle(overlapped.hEvent);
+  }
+  if (pipe != INVALID_HANDLE_VALUE) {
     CloseHandle(pipe);
   }
 }
@@ -1785,16 +1795,15 @@ std::vector<uint8_t> PrepareSecureDesktopSharedCapture(
   }
 
   IpcSecurityAttributes security_attributes;
-  SECURITY_ATTRIBUTES* attributes = nullptr;
-  if (security_attributes.Initialize()) {
-    attributes = security_attributes.get();
+  if (!security_attributes.Initialize(crossdesk::kCrossDeskPrivilegedPipeSddl)) {
+    return BuildTextResponseBytes(
+        BuildErrorJson("create_frame_mapping_security_failed", GetLastError()));
   }
+  SECURITY_ATTRIBUTES* attributes = security_attributes.get();
 
-  // Event GENERIC_READ/GENERIC_WRITE omit SYNCHRONIZE. The GUI only needs
-  // to wait for frames; the SYSTEM helper retains permission to signal them.
   IpcSecurityAttributes event_security_attributes;
   if (!event_security_attributes.Initialize(
-          L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;AU)")) {
+          crossdesk::kCrossDeskPrivilegedPipeSddl)) {
     return BuildTextResponseBytes(
         BuildErrorJson("create_frame_event_security_failed", GetLastError()));
   }
@@ -2025,19 +2034,33 @@ void HandleSecureInputHelperPipeClient(
           pipe, event_handle, false, buffer, sizeof(buffer) - 1,
           GetTickCount64() + 1000, &bytes_read, &error) &&
       bytes_read > 0) {
-    // Bind the producer/cursor watchdog to the Windows-identified caller,
-    // never a PID supplied in a capture command. The process object remains
-    // valid even after its PID is reused.
-    ULONG owner_pid = 0;
-    std::shared_ptr<void> owner_process;
-    if (GetNamedPipeClientProcessId(pipe, &owner_pid)) {
-      HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, owner_pid);
-      if (process) owner_process = std::shared_ptr<void>(process,
-          [](void* handle) { CloseHandle(handle); });
+    std::string auth_reason;
+    DWORD auth_error = ERROR_SUCCESS;
+    std::vector<uint8_t> response;
+    if (!crossdesk::VerifyPrivilegedPipeClient(
+            pipe, /*allow_client_exe=*/true, /*allow_service_exe=*/true,
+            /*allow_impersonation_fallback_for_user_server=*/false,
+            &auth_reason, &auth_error)) {
+      LOG_WARN("Secure input helper rejected IPC client: reason={}, error={}",
+               auth_reason, auth_error);
+      response = BuildTextResponseBytes(BuildErrorJson(
+          "client_not_authorized",
+          auth_error != ERROR_SUCCESS ? auth_error : ERROR_ACCESS_DENIED));
+    } else {
+      // Bind the producer/cursor watchdog to the Windows-identified caller,
+      // never a PID supplied in a capture command. The process object remains
+      // valid even after its PID is reused.
+      ULONG owner_pid = 0;
+      std::shared_ptr<void> owner_process;
+      if (GetNamedPipeClientProcessId(pipe, &owner_pid)) {
+        HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, owner_pid);
+        if (process) owner_process = std::shared_ptr<void>(process,
+            [](void* handle) { CloseHandle(handle); });
+      }
+      response = HandleSecureInputHelperCommand(
+          std::string(buffer, buffer + bytes_read), capture_state.get(),
+          owner_process, owner_pid);
     }
-    std::vector<uint8_t> response = HandleSecureInputHelperCommand(
-        std::string(buffer, buffer + bytes_read), capture_state.get(),
-        owner_process, owner_pid);
     DWORD bytes_written = 0;
     if (!response.empty()) {
       if (crossdesk::pipe_deadline_detail::Transfer(
@@ -2061,10 +2084,13 @@ void SecureInputHelperIpcServerLoop(HANDLE stop_event, DWORD session_id) {
   capture_state->session_id = session_id;
 
   IpcSecurityAttributes security_attributes;
-  SECURITY_ATTRIBUTES* pipe_attributes = nullptr;
-  if (security_attributes.Initialize()) {
-    pipe_attributes = security_attributes.get();
+  if (!security_attributes.Initialize(crossdesk::kCrossDeskPrivilegedPipeSddl)) {
+    LOG_ERROR("Secure input helper IPC security initialization failed, error={}",
+              GetLastError());
+    capture_state->lifecycle.Shutdown();
+    return;
   }
+  SECURITY_ATTRIBUTES* pipe_attributes = security_attributes.get();
 
   std::wstring pipe_name =
       crossdesk::GetCrossDeskSecureInputHelperPipeName(session_id);
@@ -2072,7 +2098,8 @@ void SecureInputHelperIpcServerLoop(HANDLE stop_event, DWORD session_id) {
          WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0) {
     HANDLE pipe = CreateNamedPipeW(
         pipe_name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT |
+            PIPE_REJECT_REMOTE_CLIENTS,
         PIPE_UNLIMITED_INSTANCES,
         crossdesk::kCrossDeskSecureInputPipeBufferBytes, 4096, 0,
         pipe_attributes);

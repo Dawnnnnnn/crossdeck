@@ -8,12 +8,33 @@
 #include <deque>
 #include <memory>
 #include <stdexcept>
+#include <vector>
 
 namespace crossdesk {
 namespace {
 using nlohmann::json;
 using Microsoft::WRL::ComPtr;
 using Bstr = std::unique_ptr<OLECHAR, decltype(&SysFreeString)>;
+bool IsRunningAsLocalSystem() {
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) ||
+      token == nullptr) {
+    return false;
+  }
+  DWORD size = 0;
+  GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+  bool is_system = false;
+  if (size > 0) {
+    std::vector<BYTE> buffer(size);
+    if (GetTokenInformation(token, TokenUser, buffer.data(), size, &size)) {
+      const auto* user = reinterpret_cast<const TOKEN_USER*>(buffer.data());
+      is_system = user->User.Sid != nullptr &&
+                  IsWellKnownSid(user->User.Sid, WinLocalSystemSid) != FALSE;
+    }
+  }
+  CloseHandle(token);
+  return is_system;
+}
 std::string Utf8(BSTR value) {
   if (!value) return {};
   const int length = std::min<int>(int(SysStringLen(value)), 256);
@@ -134,9 +155,15 @@ DesktopSnapshot WindowTree(HWND window, int limit, int depth) {
 }
 } // namespace
 nlohmann::json DesktopCapabilities() {
+  if (IsRunningAsLocalSystem()) {
+    return {{"available", false}};
+  }
   return {{"available", true}, {"backend", "windows-uia"}, {"windows", true}, {"tree", true}, {"launch", true}, {"open_url", true}};
 }
 DesktopSnapshot DesktopWindows() {
+  if (IsRunningAsLocalSystem()) {
+    throw std::runtime_error("UNSUPPORTED_OPERATION");
+  }
   DesktopSnapshot result;
   EnumWindows([](HWND window, LPARAM context) -> BOOL {
     auto& result = *reinterpret_cast<DesktopSnapshot*>(context);
@@ -167,6 +194,9 @@ DesktopSnapshot DesktopWindows() {
   return result;
 }
 DesktopSnapshot DesktopTree(int pid, int limit, int depth) {
+  if (IsRunningAsLocalSystem()) {
+    throw std::runtime_error("UNSUPPORTED_OPERATION");
+  }
   HWND window = GetForegroundWindow();
   if (pid) {
     struct Search { DWORD pid; HWND window = nullptr; } search{DWORD(pid)};
@@ -183,6 +213,9 @@ DesktopSnapshot DesktopTree(int pid, int limit, int depth) {
   return WindowTree(window, limit, depth);
 }
 nlohmann::json DesktopLaunch(const std::string& application) {
+  if (IsRunningAsLocalSystem()) {
+    throw std::runtime_error("UNSUPPORTED_OPERATION");
+  }
   const auto path = Wide(application);
   if (path.size() < 7 || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/') ||
       _wcsicmp(path.c_str() + path.size() - 4, L".exe") != 0 || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
@@ -192,6 +225,9 @@ nlohmann::json DesktopLaunch(const std::string& application) {
   return {{"accepted", true}};
 }
 nlohmann::json DesktopOpenUrl(const std::string& url) {
+  if (IsRunningAsLocalSystem()) {
+    throw std::runtime_error("UNSUPPORTED_OPERATION");
+  }
   if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", Wide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
     throw std::runtime_error("UI_ACTION_FAILED");
   return {{"accepted", true}};

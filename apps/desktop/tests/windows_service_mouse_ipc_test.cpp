@@ -246,5 +246,15 @@ int main() {
       "IsSecureDesktopInteractionRequired(runtime->local_interactive_stage_)");
   ok &= ExpectContains("screen_capturer_win.cpp", screen_capturer_cpp,
                        "const std::string& stage");
+  ok &= ExpectContains("service_host.cpp", service_host,
+                       "PIPE_REJECT_REMOTE_CLIENTS");
+  ok &= ExpectNotContains("service_host.cpp", service_host, "GA;;;AU");
+  ok &= ExpectContains("service_host.cpp", service_host,
+                       "VerifyPrivilegedPipeClient");
+  ok &= ExpectContains("session_helper_main.cpp", session_helper,
+                       "PIPE_REJECT_REMOTE_CLIENTS");
+  ok &= ExpectNotContains("session_helper_main.cpp", session_helper, "GRGW;;;AU");
+  ok &= ExpectContains("session_helper_main.cpp", session_helper,
+                       "VerifyPrivilegedPipeClient");
   return ok ? 0 : 1;
 }
