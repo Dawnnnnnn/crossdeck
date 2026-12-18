@@ -1,4 +1,5 @@
 #include "features/devices/session_device_manager.h"
+#include "features/devices/screen_sharing_power.h"
 
 #import <AppKit/AppKit.h>
 
@@ -59,6 +60,29 @@ void SessionDeviceManager::MonitorMacWindowKeys() {
         }
         return nil;
       }];
+}
+
+void* BeginMacLatencyCriticalActivity(const char* reason) {
+  @autoreleasepool {
+    const NSActivityOptions options =
+        NSActivityUserInitiated | NSActivityLatencyCritical |
+        NSActivityIdleDisplaySleepDisabled;
+    NSString* label = (reason && reason[0] != '\0')
+        ? [NSString stringWithUTF8String:reason]
+        : @"CrossDeck active remote session";
+    id<NSObject> activity =
+        [NSProcessInfo.processInfo beginActivityWithOptions:options
+                                                     reason:label];
+    return activity ? (__bridge_retained void*)activity : nullptr;
+  }
+}
+
+void EndMacLatencyCriticalActivity(void* token) {
+  if (!token) return;
+  @autoreleasepool {
+    id<NSObject> activity = (__bridge_transfer id<NSObject>)token;
+    [NSProcessInfo.processInfo endActivity:activity];
+  }
 }
 
 }  // namespace crossdesk

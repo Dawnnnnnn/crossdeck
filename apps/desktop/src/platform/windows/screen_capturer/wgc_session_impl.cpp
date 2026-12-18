@@ -5,6 +5,7 @@
 #include <dxgi1_2.h>
 #include <winrt/Windows.Security.Authorization.AppCapabilityAccess.h>
 
+#include <algorithm>
 #include <string>
 #include <utility>
 
@@ -300,6 +301,24 @@ bool WgcSessionImpl::ComputeCursorCaptured() const {
               target_.hmonitor);
 }
 
+int WgcSessionImpl::QueryDisplayRefreshHz() const {
+  const HMONITOR monitor =
+      target_.is_window
+          ? MonitorFromWindow(target_.hwnd, MONITOR_DEFAULTTONEAREST)
+          : target_.hmonitor;
+  if (!monitor) return 0;
+  MONITORINFOEXW info{};
+  info.cbSize = sizeof(info);
+  if (!GetMonitorInfoW(monitor, &info)) return 0;
+  DEVMODEW mode{};
+  mode.dmSize = sizeof(mode);
+  if (!EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) ||
+      mode.dmDisplayFrequency <= 1) {
+    return 0;
+  }
+  return static_cast<int>(mode.dmDisplayFrequency);
+}
+
 winrt::Windows::Graphics::DirectX::DirectXPixelFormat
 WgcSessionImpl::CapturePixelFormat() const {
   using winrt::Windows::Graphics::DirectX::DirectXPixelFormat;
@@ -320,6 +339,7 @@ int WgcSessionImpl::StartCaptureLocked(bool show_cursor) {
   try {
     if (!capture_session_) {
       auto current_size = capture_item_.Size();
+      display_refresh_hz_ = QueryDisplayRefreshHz();
       hdr_white_scale_ = target_.is_window ? 0 : ReadHdrWhiteScale(target_.hmonitor);
       next_hdr_check_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
       capture_framepool_ =
@@ -433,6 +453,7 @@ void WgcSessionImpl::StopLocked() {
   mailbox_.reset();
   repeat_after_ = {};
   applied_fps_ = 0;
+  applied_refresh_hz_ = -1;
 
   if (capture_framepool_trigger_) capture_framepool_trigger_.revoke();
   if (capture_close_trigger_) capture_close_trigger_.revoke();
@@ -461,17 +482,20 @@ void WgcSessionImpl::StopLocked() {
   hdr_tone_mapper_.reset();
 }
 
-std::chrono::steady_clock::time_point WgcSessionImpl::Sample(
+WgcSession::SampleResult WgcSessionImpl::Sample(
     int fps, bool pointer_changed) {
   std::lock_guard locker(lock_);
-  if (!is_running_) return {};
+  SampleResult result{};
+  result.display_refresh_hz = display_refresh_hz_;
+  if (!is_running_) return result;
   try {
     if (restart_on_sample_) {
       StopLocked();
       if (StartLocked(last_show_cursor_) != 0) {
         ReportFrameFailure(E_FAIL);
-        return {};
+        return result;
       }
+      result.display_refresh_hz = display_refresh_hz_;
     }
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame frame{nullptr};
     HRESULT error;
@@ -485,25 +509,35 @@ std::chrono::steady_clock::time_point WgcSessionImpl::Sample(
     if (closed) {
       frame = nullptr;
       RecoverClosedItemLocked();
-      return {};
+      return result;
     }
     if (FAILED(error)) {
       ReportFrameFailure(error);
-      return {};
+      return result;
     }
-    if (applied_fps_ != fps) {
-      applied_fps_ = fps;
+    const int clamped_fps = (std::clamp)(fps > 0 ? fps : 30, 1, 1000);
+    if (applied_fps_ != clamped_fps ||
+        applied_refresh_hz_ != display_refresh_hz_) {
+      applied_fps_ = clamped_fps;
+      applied_refresh_hz_ = display_refresh_hz_;
 #ifdef ____x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureSession5_INTERFACE_DEFINED__
       // On older SDKs and runtimes the sampling thread still limits readback.
+      // When streaming at or above the display's native refresh rate, leave
+      // WGC uncapped (0) so frames phase-lock to DWM VSync without beat drops.
+      // Otherwise apply an 85% floor and let CaptureFramePacer hold cadence.
       using ABI::Windows::Graphics::Capture::IGraphicsCaptureSession5;
       if (auto session = capture_session_.try_as<IGraphicsCaptureSession5>()) {
-        const HRESULT hr = session->put_MinUpdateInterval({10'000'000LL / fps});
+        const int64_t interval_100ns =
+            (display_refresh_hz_ > 0 && clamped_fps >= display_refresh_hz_)
+                ? 0LL
+                : (10'000'000LL / clamped_fps) * 85LL / 100LL;
+        const HRESULT hr = session->put_MinUpdateInterval({interval_100ns});
         if (FAILED(hr))
           LOG_DEBUG("WGC: native frame interval unavailable, hr={}", static_cast<int>(hr));
       }
 #endif
     }
-    if (is_paused_) return {};
+    if (is_paused_) return result;
     if (!frame) {
       // Slower viewers can skip the last update from a shared 60 FPS stream,
       // and static desktops still need periodic 1s idle refreshes so FIR /
@@ -512,7 +546,10 @@ std::chrono::steady_clock::time_point WgcSessionImpl::Sample(
       const auto* cached_native =
           cached_gpu_frame_ ? cached_gpu_frame_->Descriptor() : nullptr;
       if (pointer_changed) {
-        if (observer_) observer_->RepeatFrame(id_, cached_native);
+        if (observer_) {
+          observer_->RepeatFrame(id_, cached_native);
+          result.delivered_cursor_frame = true;
+        }
         repeat_after_ = now + ScreenCapturer::kFinalFrameRefreshDelay;
       } else if (repeat_after_ != std::chrono::steady_clock::time_point{} &&
                  now >= repeat_after_) {
@@ -522,20 +559,22 @@ std::chrono::steady_clock::time_point WgcSessionImpl::Sample(
     } else {
       // Keep repeat_after_ intact if ReadFrameLocked returns early without
       // delivering a frame (e.g. pool recreate on resize or HDR toggle).
-      ReadFrameLocked(frame);
+      result.delivered_frame = ReadFrameLocked(frame);
+      result.display_refresh_hz = display_refresh_hz_;
     }
   } catch (const winrt::hresult_error& error) {
     ReportFrameFailure(error.code());
   } catch (...) {
     ReportFrameFailure(E_FAIL);
   }
-  return repeat_after_;
+  result.next_repeat = repeat_after_;
+  return result;
 }
 
-void WgcSessionImpl::ReadFrameLocked(
+bool WgcSessionImpl::ReadFrameLocked(
     const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame) {
   const auto frame_size = frame.ContentSize();
-  if (frame_size.Width <= 0 || frame_size.Height <= 0) return;
+  if (frame_size.Width <= 0 || frame_size.Height <= 0) return false;
 
   bool hdr_changed = false;
   const auto now = std::chrono::steady_clock::now();
@@ -544,6 +583,7 @@ void WgcSessionImpl::ReadFrameLocked(
     const float white_scale = ReadHdrWhiteScale(target_.hmonitor);
     hdr_changed = (hdr_white_scale_ > 0) != (white_scale > 0);
     hdr_white_scale_ = white_scale;
+    display_refresh_hz_ = QueryDisplayRefreshHz();
   }
   if (hdr_changed || frame_size.Width != capture_frame_size_.Width ||
       frame_size.Height != capture_frame_size_.Height) {
@@ -555,7 +595,8 @@ void WgcSessionImpl::ReadFrameLocked(
     capture_framepool_.Recreate(d3d11_direct_device_, CapturePixelFormat(),
                                 2, frame_size);
     capture_frame_size_ = frame_size;
-    return;
+    display_refresh_hz_ = QueryDisplayRefreshHz();
+    return false;
   }
 
   auto frame_captured =
@@ -564,7 +605,7 @@ void WgcSessionImpl::ReadFrameLocked(
   frame_captured->GetDesc(&desc);
   if (desc.Width != static_cast<UINT>(frame_size.Width) ||
       desc.Height != static_cast<UINT>(frame_size.Height)) {
-    return;
+    return false;
   }
   auto* sdr_texture = frame_captured.get();
   if (hdr_white_scale_ > 0) {
@@ -573,11 +614,11 @@ void WgcSessionImpl::ReadFrameLocked(
         d3d11_device_context_.get(), sdr_texture, hdr_white_scale_);
     if (FAILED(result)) {
       ReportFrameFailure(result);
-      return;
+      return false;
     }
     sdr_texture = hdr_tone_mapper_->Output();
   } else if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
-    return;
+    return false;
   }
 
   if (gpu_frames_ && gpu_frames_->HasPersistentReadbackFailure()) {
@@ -604,8 +645,9 @@ void WgcSessionImpl::ReadFrameLocked(
         frame_failure_reported_ = false;
         repeat_after_ = std::chrono::steady_clock::now() +
                         ScreenCapturer::kFinalFrameRefreshDelay;
+        return true;
       }
-      return;
+      return false;
     }
   }
 
@@ -613,7 +655,7 @@ void WgcSessionImpl::ReadFrameLocked(
     HRESULT tex_hr = CreateMappedTexture(sdr_texture);
     if (FAILED(tex_hr)) {
       ReportFrameFailure(tex_hr);
-      return;
+      return false;
     }
   }
 
@@ -625,9 +667,10 @@ void WgcSessionImpl::ReadFrameLocked(
                                           D3D11_MAP_READ, 0, &map_result);
   if (FAILED(hr)) {
     ReportFrameFailure(hr);
-    return;
+    return false;
   }
 
+  bool delivered = false;
   {
     struct UnmapOnExit {
       ID3D11DeviceContext* context;
@@ -644,8 +687,10 @@ void WgcSessionImpl::ReadFrameLocked(
           id_);
       frame_failure_reported_ = false;
       repeat_after_ = std::chrono::steady_clock::now() + ScreenCapturer::kFinalFrameRefreshDelay;
+      delivered = true;
     }
   }
+  return delivered;
 }
 
 void WgcSessionImpl::ReportFrameFailure(HRESULT error) {
@@ -729,6 +774,7 @@ int WgcSessionImpl::InitializeLocked() {
     return 86;
   }
 
+  display_refresh_hz_ = QueryDisplayRefreshHz();
   is_initialized_ = true;
 
   return 0;
@@ -751,6 +797,7 @@ void WgcSessionImpl::CleanUpLocked() {
   d3d11_vendor_id_ = 0;
   is_hardware_device_ = false;
   capture_frame_size_ = {};
+  display_refresh_hz_ = 0;
   is_initialized_ = false;
   is_paused_ = false;
 }

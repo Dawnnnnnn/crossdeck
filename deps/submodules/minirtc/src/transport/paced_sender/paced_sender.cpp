@@ -527,10 +527,18 @@ void PacedSender::ApplyPacingConfig(std::optional<webrtc::PacerConfig> config,
     // The first ICE selection can precede the first controller rate update.
     if (route_changed) {
       pacing_controller_.ResetPacingDebt();
+      pacing_controller_.ResetAdaptiveBurst();
       pacing_controller_.SetMaxBurstSize(webrtc::PacingController::kMaxBurstSize);
       max_hold_back_window_ = kDefaultMaxHoldBackWindow;
     }
     if (config) {
+      if (config->congestion_backoff) {
+        pacing_controller_.OnCongestionBackoff();
+      }
+      if (config->adaptive_burst_enabled.has_value()) {
+        pacing_controller_.SetAdaptiveBurstEnabled(
+            *config->adaptive_burst_enabled);
+      }
       if (config->max_burst_size)
         pacing_controller_.SetMaxBurstSize(*config->max_burst_size);
       if (config->max_hold_back_window)
@@ -787,12 +795,16 @@ void PacedSender::MaybeProcessPackets(
       pacing_controller_.SizeInPacketsPerRtpPacketMediaType()
           [static_cast<size_t>(webrtc::RtpPacketMediaType::kRetransmission)] >
       0;
+  const webrtc::DataSize queued_data = pacing_controller_.QueueSizeData();
+  const webrtc::DataSize adaptive_burst_budget =
+      pacing_controller_.EffectiveAdaptiveBurstSize();
   const bool fast_send_small_queue =
       max_hold_back_window_ < kDefaultMaxHoldBackWindow &&
       queued_packets > 0 &&
-      queued_packets <= kSmallInteractiveQueueMaxPackets &&
-      pacing_controller_.QueueSizeData() <=
-          webrtc::DataSize::Bytes(kSmallInteractiveQueueMaxBytes);
+      ((queued_packets <= kSmallInteractiveQueueMaxPackets &&
+        queued_data <= webrtc::DataSize::Bytes(kSmallInteractiveQueueMaxBytes)) ||
+       (adaptive_burst_budget > webrtc::DataSize::Zero() &&
+        queued_data <= adaptive_burst_budget));
   if (!pacing_controller_.IsProbing() && !has_queued_rtx &&
       !fast_send_small_queue) {
     hold_back_window = max_hold_back_window_;

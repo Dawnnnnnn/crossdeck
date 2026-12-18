@@ -13,6 +13,16 @@
 #include "rtp_header_extension.h"
 #include "video_recovery_timing.h"
 
+#if defined(_WIN32)
+#include "rtc_base/win32.h"
+#elif defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#elif defined(__linux__) || defined(__ANDROID__)
+#include <cerrno>
+#include <sys/resource.h>
+#endif
+
 // #define SAVE_RTP_RECV_STREAM
 
 #define NV12_BUFFER_SIZE (1280 * 720 * 3 / 2)
@@ -94,6 +104,7 @@ RtpVideoReceiver::RtpVideoReceiver(std::shared_ptr<SystemClock> clock,
           1200)),
       nack_(std::make_unique<NackRequester>(clock_)) {
   SetThreadName("RtpVideoReceiver");
+  SetHighPriority(true);
   last_recovery_stats_log_ms_ = clock_->CurrentTime().ms();
   if (!feedback_) {
     feedback_ = std::make_shared<VideoFeedback>(
@@ -850,27 +861,37 @@ RtpVideoReceiver::GetFrameRecoveryTiming() {
 }
 
 void RtpVideoReceiver::ResetPathTiming() {
-  std::lock_guard<std::mutex> lock(nack_mtx_);
-  nack_->ResetPathTiming();
-  recovery_rtt_ms_.store(0, std::memory_order_relaxed);
-  if (nack_->HasPendingNacks()) RequestProcess();
+  {
+    std::lock_guard<std::mutex> lock(nack_mtx_);
+    nack_->ResetPathTiming();
+    recovery_rtt_ms_.store(0, std::memory_order_relaxed);
+    if (nack_->HasPendingNacks()) RequestProcess();
+  }
+  if (feedback_) feedback_->OnRttUpdate(0);
 }
 
 void RtpVideoReceiver::OnRttUpdate(int64_t rtt_ms) {
   if (!RtxEnabled()) {
     return;
   }
-  std::lock_guard<std::mutex> lock(nack_mtx_);
-  if (nack_) {
-    nack_->UpdateRtt(rtt_ms);
-    if (nack_->HasRttSample()) {
-      const auto rtt = std::max<int64_t>(nack_->RttMs(), 1);
-      if (recovery_rtt_ms_.exchange(rtt, std::memory_order_relaxed) != rtt) {
-        std::lock_guard pending_lock(pending_frames_mtx_);
-        if (nack_->HasPendingNacks() || !pending_frames_.empty())
-          RequestProcess();
+  int64_t updated_rtt = 0;
+  {
+    std::lock_guard<std::mutex> lock(nack_mtx_);
+    if (nack_) {
+      nack_->UpdateRtt(rtt_ms);
+      if (nack_->HasRttSample()) {
+        const auto rtt = std::max<int64_t>(nack_->RttMs(), 1);
+        updated_rtt = rtt;
+        if (recovery_rtt_ms_.exchange(rtt, std::memory_order_relaxed) != rtt) {
+          std::lock_guard pending_lock(pending_frames_mtx_);
+          if (nack_->HasPendingNacks() || !pending_frames_.empty())
+            RequestProcess();
+        }
       }
     }
+  }
+  if (updated_rtt > 0 && feedback_) {
+    feedback_->OnRttUpdate(updated_rtt);
   }
 }
 
@@ -1333,10 +1354,21 @@ bool RtpVideoReceiver::Process() {
       } else if (it->second.is_complete &&
                  (!has_blocking_nacks || it->second.is_keyframe) &&
                  (it->second.is_keyframe || frame_age_ms <= assembly_limit_ms)) {
-        if (frame_admission_ && !frame_admission_(it->second.is_keyframe)) {
+        bool admitted =
+            !frame_admission_ || frame_admission_(it->second.is_keyframe);
+        if (!admitted) {
+          // Arm the wake flag with seq_cst before rechecking admission so a
+          // concurrent decoder slot release cannot lose the wakeup signal.
+          admission_waiting_.store(true, std::memory_order_seq_cst);
+          admitted = frame_admission_(it->second.is_keyframe);
+          if (admitted) {
+            admission_waiting_.store(false, std::memory_order_relaxed);
+          }
+        }
+        if (!admitted) {
           recovery_admission_stalls_.fetch_add(1, std::memory_order_relaxed);
-          // Decoder admission has no readiness callback. Retry only while a
-          // complete frame is actually waiting for decoder capacity.
+          // Fallback timer for decode output timeout checks; normal slot
+          // releases wake immediately via NotifyDecodeCapacityAvailable().
           RequestProcess(std::chrono::milliseconds(5));
           if (!it->second.is_keyframe) break;
           // A complete IDR can recover a stalled decoder when its output
@@ -1346,6 +1378,7 @@ bool RtpVideoReceiver::Process() {
           if (now_ms - *since < video_recovery::kDecodeOutputTimeoutMs) break;
           recovery_timed_out = true;
         } else {
+          admission_waiting_.store(false, std::memory_order_relaxed);
           // All packets of this keyframe have been assembled. Earlier losses
           // cannot invalidate it or the deltas that reference it.
           if (it->second.is_keyframe && nack_ && it->second.last_sequence_number) {
@@ -1626,6 +1659,15 @@ void VideoFeedback::Report(const webrtc::RtpPacketReceived& packet) {
 }
 
 void VideoFeedback::Run() {
+#if defined(__APPLE__)
+  (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(_WIN32)
+  (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#elif defined(__linux__) || defined(__ANDROID__)
+  const int saved_errno = errno;
+  (void)setpriority(PRIO_PROCESS, 0, -8);
+  errno = saved_errno;
+#endif
   constexpr auto interval = TimeDelta::Millis(200);
   int64_t estimate_bps = kMinFeedbackEstimateBps;
   auto sample_start = Timestamp::Zero();

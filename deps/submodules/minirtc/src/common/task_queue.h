@@ -16,6 +16,12 @@
 
 #if defined(_WIN32)
 #include "rtc_base/win32.h"
+#elif defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#elif defined(__linux__) || defined(__ANDROID__)
+#include <cerrno>
+#include <sys/resource.h>
 #endif
 
 #include "any_invocable.h"
@@ -27,13 +33,15 @@ class TaskQueue {
  public:
   enum class Precision { kDefault, kHigh };
 
-  TaskQueue(std::string name, Precision precision)
-      : TaskQueue(std::move(name), false, 1, precision) {}
+  TaskQueue(std::string name, Precision precision, bool high_priority = false)
+      : TaskQueue(std::move(name), false, 1, precision, high_priority) {}
 
   TaskQueue(std::string task_name, bool log_enabled = false,
-            size_t numThreads = 1, Precision precision = Precision::kDefault)
+            size_t numThreads = 1, Precision precision = Precision::kDefault,
+            bool high_priority = false)
       : task_name_(std::move(task_name)),
         log_enabled_(log_enabled),
+        high_priority_(high_priority),
         stop_(false) {
 #if defined(_WIN32)
     if (precision == Precision::kHigh && numThreads == 1) {
@@ -183,7 +191,22 @@ class TaskQueue {
     }
   };
 
+  static void ApplyRealtimeThreadPriority() {
+#if defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(_WIN32)
+    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#elif defined(__linux__) || defined(__ANDROID__)
+    const int saved_errno = errno;
+    (void)setpriority(PRIO_PROCESS, 0, -8);
+    errno = saved_errno;
+#endif
+  }
+
   void WorkerThread() {
+    if (high_priority_) {
+      ApplyRealtimeThreadPriority();
+    }
     const TaskQueue* previous_queue = current_queue_;
     current_queue_ = this;
     auto reset_current_queue =
@@ -254,6 +277,7 @@ class TaskQueue {
 
   std::string task_name_;
   bool log_enabled_ = false;
+  bool high_priority_ = false;
   std::vector<std::thread> workers_;
   std::priority_queue<TaskItem, std::vector<TaskItem>, std::greater<>>
       taskQueue_;

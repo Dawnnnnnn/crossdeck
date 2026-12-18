@@ -114,22 +114,58 @@ void FecFeedbackTracker::Reset() {
 void FecAdaptationController::Reset() { *this = FecAdaptationController(); }
 FecProtectionConfig
 FecAdaptationController::Update(FecMode mode, const FecNetworkSnapshot &n) {
+  constexpr int64_t kQueueWarningMs = 30;
+  constexpr int64_t kQueueEnterMs = 50;
+  constexpr int64_t kQueueImmediateEnterMs = 100;
+  constexpr int64_t kQueueExitMs = 10;
+  constexpr int64_t kQueueEnterConfirmMs = 400;
+  constexpr int64_t kFecSuppressHoldMs = 2000;
+  constexpr int64_t kRecoveryRampIntervalMs = 500;
+  constexpr double kRecoveryRampStepRatio = 0.05;
+  constexpr int64_t kLowRttDeltaSuppressMaxRttMs = 20;
+  constexpr double kLowRttDeltaSuppressMaxLoss = 0.08;
+
   if (mode != mode_ || (last_update_ms_ >= 0 && n.now_ms < last_update_ms_)) {
     const auto version = version_;
     Reset();
     version_ = version;
     mode_ = mode;
   }
-  // Urgent congestion/zero budget bypasses the normal control cadence.
-  const bool urgent = n.congested || n.queue_ms >= 100 || n.transport_bps <= 0;
+  // Track sustained pacer queue build-up for hysteresis-based FEC suppression.
+  if (n.queue_ms >= kQueueEnterMs) {
+    if (queue_enter_since_ms_ < 0) queue_enter_since_ms_ = n.now_ms;
+  } else {
+    queue_enter_since_ms_ = -1;
+  }
+  const bool delayed_queue_suppress =
+      queue_enter_since_ms_ >= 0 &&
+      n.now_ms - queue_enter_since_ms_ >= kQueueEnterConfirmMs;
+  const bool pressure_suppress =
+      n.congestion_pressure && n.queue_ms >= kQueueEnterMs;
+  // Urgent congestion/zero budget/severe queue bypasses the normal cadence.
+  const bool urgent = n.congested || n.queue_ms >= kQueueImmediateEnterMs ||
+                      n.transport_bps <= 0 || pressure_suppress ||
+                      delayed_queue_suppress;
   if (!urgent && last_update_ms_ >= 0 && n.now_ms - last_update_ms_ < 200)
     return current_;
+
   const bool falling =
       previous_bitrate_ > 0 && n.transport_bps < previous_bitrate_ * 8 / 10;
   const bool growing_queue =
       n.queue_ms >= 40 && n.queue_ms > previous_queue_ms_ + 10;
-  if (urgent || falling || growing_queue)
+  if (urgent || falling || growing_queue || n.congestion_pressure)
     congestion_until_ms_ = n.now_ms + 1000;
+  if (urgent) {
+    fec_suppressed_ = true;
+    fec_suppressed_until_ms_ =
+        std::max(fec_suppressed_until_ms_, n.now_ms + kFecSuppressHoldMs);
+  } else if (fec_suppressed_ && !n.congested && !n.congestion_pressure &&
+             n.transport_bps > 0 && n.queue_ms <= kQueueExitMs &&
+             n.now_ms >= fec_suppressed_until_ms_) {
+    fec_suppressed_ = false;
+    last_recovery_ramp_ms_ = n.now_ms;
+  }
+
   previous_bitrate_ = n.transport_bps;
   previous_queue_ms_ = n.queue_ms;
   last_update_ms_ = n.now_ms;
@@ -144,15 +180,17 @@ FecAdaptationController::Update(FecMode mode, const FecNetworkSnapshot &n) {
   if (mode == FecMode::kOff) {
     desired = 0;
     reason = FecDecision::kOff;
-  } else if (urgent || n.now_ms < congestion_until_ms_) {
+  } else if (fec_suppressed_) {
+    // Suppress video RS-FEC completely while pacer queuing is severe or
+    // congestion is active, preserving the shared protection budget for
+    // high-priority RTX retransmissions.
+    desired = 0;
+    reason = FecDecision::kCongested;
+  } else if (n.now_ms < congestion_until_ms_ || n.congestion_pressure) {
     const bool repair_needed =
-        fresh && f.samples >= 40 && f.loss_rate() >= 0.02;
-    const bool blocked =
-        n.congested || n.queue_ms >= 250 || n.transport_bps <= 0;
-    // Keep a small repair share inside the existing transport budget. A
-    // transient local queue or bitrate decrease must not latch FEC at zero
-    // throughout a keyframe recovery episode with actual packet loss.
-    desired = blocked ? 0 : repair_needed ? 0.10 : std::min(ratio_, 0.05);
+        fresh && f.samples >= 40 && f.loss_rate() >= 0.02 &&
+        n.queue_ms < kQueueEnterMs;
+    desired = repair_needed ? std::min(ratio_, 0.05) : 0.0;
     reason = FecDecision::kCongested;
   } else if (mode == FecMode::kFixed) {
     desired = 0.25;
@@ -172,8 +210,6 @@ FecAdaptationController::Update(FecMode mode, const FecNetworkSnapshot &n) {
                           : 0.25;
     if (p >= 0.005 && (n.rtt_ms >= 100 || f.max_loss_run >= 3))
       desired = std::min(0.25, desired + 0.05);
-    // A short RTT gives retransmission a chance, but never disables all
-    // protection solely on RTT. There is no remote playout deadline feedback.
     reason = desired == 0 ? FecDecision::kHealthy : FecDecision::kLoss;
     // rs-v1 repairs at most four erasures per block. When most losses are
     // in a single long run and RTX can return quickly, keep some parity for
@@ -182,6 +218,10 @@ FecAdaptationController::Update(FecMode mode, const FecNetworkSnapshot &n) {
         f.max_loss_run >= 8 && f.max_loss_run * 2 >= f.lost) {
       desired = std::min(desired, 0.10);
       reason = FecDecision::kBurstLoss;
+    }
+    // Queue warning zone: hold current redundancy without ramping higher.
+    if (n.queue_ms >= kQueueWarningMs) {
+      desired = std::min(desired, ratio_);
     }
   }
   const bool immediate = mode != FecMode::kAdaptive || !fresh ||
@@ -201,17 +241,35 @@ FecAdaptationController::Update(FecMode mode, const FecNetworkSnapshot &n) {
     if ((desired > ratio_ && confirmation_count_ >= 2) ||
         (desired < ratio_ && n.now_ms - candidate_since_ms_ >= 3000 &&
          confirmation_count_ >= 2)) {
-      ratio_ = desired;
-      candidate_ = -1;
+      if (desired > ratio_ && last_recovery_ramp_ms_ >= 0) {
+        if (n.now_ms - last_recovery_ramp_ms_ >= kRecoveryRampIntervalMs) {
+          ratio_ = std::min(desired, ratio_ + kRecoveryRampStepRatio);
+          last_recovery_ramp_ms_ =
+              ratio_ >= desired ? -1 : n.now_ms;
+          if (ratio_ >= desired) candidate_ = -1;
+        }
+      } else {
+        ratio_ = desired;
+        candidate_ = -1;
+      }
     }
   } else {
     candidate_ = -1;
     confirmation_count_ = 0;
+    if (last_recovery_ramp_ms_ >= 0 && ratio_ >= desired) {
+      last_recovery_ramp_ms_ = -1;
+    }
   }
   last_feedback_generation_ = f.feedback_generation;
   current_.version = ++version_;
   current_.source_ratio = ratio_;
   current_.keyframe_priority = mode == FecMode::kAdaptive;
+  // On ultra-low-RTT links where NACK+RTX repairs far faster and cheaper than
+  // proactive parity, suppress delta-frame RS-FEC while retaining keyframe FEC.
+  current_.suppress_delta_fec =
+      mode == FecMode::kAdaptive && n.rtx_available && n.rtt_ms > 0 &&
+      n.rtt_ms <= kLowRttDeltaSuppressMaxRttMs &&
+      (!fresh || f.loss_rate() < kLowRttDeltaSuppressMaxLoss);
   current_.reason = reason;
   return current_;
 }

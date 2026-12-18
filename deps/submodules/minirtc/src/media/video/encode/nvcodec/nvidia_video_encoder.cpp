@@ -251,6 +251,12 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       ConfigureDesktopBuffer(encodeConfig.rcParams, max_fps_);
     }
     encodeConfig.rcParams.enableLookahead = 0;
+    encodeConfig.rcParams.lookaheadDepth = 0;
+    if (codec_ != VideoCodecType::AV1) {
+      // Signal zero reordering delay (num_reorder_frames=0) in VUI so decoders
+      // emit frames immediately without DPB reordering delay.
+      encodeConfig.rcParams.zeroReorderDelay = 1;
+    }
     if (codec_ == VideoCodecType::AV1) {
       // Bound the sequence's advertised maximum dimensions and level to this
       // stream. A resize creates a new sequence and starts with a key frame.
@@ -291,12 +297,14 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       hevc.disableSPSPPS = 0;
       hevc.repeatSPSPPS = 1;
       hevc.outputAUD = 1;
+      hevc.enableFillerDataInsertion = 0;
     } else {
       auto& h264 = encodeConfig.encodeCodecConfig.h264Config;
       h264.idrPeriod = encodeConfig.gopLength;
       h264.level = max_fps_ > 60 ? NV_ENC_LEVEL_AUTOSELECT : NV_ENC_LEVEL_H264_52;
       h264.disableSPSPPS = 0;
       h264.repeatSPSPPS = 1;
+      h264.enableFillerDataInsertion = 0;
     }
 
     encoder_->CreateEncoder(&init_params);
@@ -559,6 +567,9 @@ int NvidiaVideoEncoder::SetTargetBitrate(int bitrate) {
   if (target_bitrate != bitrate) {
     LOG_WARN("NVENC target bitrate clamped: requested={} max={}", bitrate,
              max_bitrate_);
+  }
+  if (static_cast<uint32_t>(target_bitrate) == average_bitrate_) {
+    return 0;
   }
   return ReconfigureRate(target_bitrate, max_fps_, max_delta_qp_);
 }

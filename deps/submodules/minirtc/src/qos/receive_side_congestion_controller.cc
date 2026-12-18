@@ -34,6 +34,12 @@ static const uint32_t kTimeOffsetSwitchThreshold = 30;
 
 void ReceiveSideCongestionController::OnRttUpdate(int64_t avg_rtt_ms,
                                                   int64_t max_rtt_ms) {
+  {
+    std::lock_guard<std::mutex> lock(feedback_mutex_);
+    congestion_control_feedback_generator_.OnRttUpdate(
+        avg_rtt_ms > 0 ? TimeDelta::Millis(avg_rtt_ms)
+                       : TimeDelta::PlusInfinity());
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   rbe_->OnRttUpdate(avg_rtt_ms, max_rtt_ms);
 }

@@ -20,6 +20,7 @@
 #include <IOSurface/IOSurface.h>
 #include <ScreenCaptureKit/ScreenCaptureKit.h>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -919,6 +920,7 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
   config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
   config.colorSpaceName = kCGColorSpaceSRGB;
   config.showsCursor = show_cursor;
+  config.queueDepth = 2;
   // Replaces SCContentFilter.contentRect / pointPixelScale (macOS 14+):
   // CGDisplayBounds is the full-display logical size in points, and the ratio
   // between the mode's pixel width and point width is the backing scale.
@@ -950,6 +952,10 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
       static_cast<int>(physical_width), static_cast<int>(physical_height), 0, 0);
   config.width = width;
   config.height = height;
+  const bool needs_scale =
+      width != static_cast<int>(std::lround(physical_width)) ||
+      height != static_cast<int>(std::lround(physical_height));
+  config.scalesToFit = needs_scale ? YES : NO;
   if (@available(macOS 14.0, *)) {
     config.captureResolution = SCCaptureResolutionAutomatic;
   }
@@ -958,9 +964,14 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
   // on 120Hz, 100fps on 144Hz, or 60fps on 60Hz), SCK's minimumFrameInterval
   // can add extra wait or collapse cadence on minor VSync jitter. Run SCK at
   // native display cadence and pace fractionally whenever fps_ < display_hz.
-  const bool use_uncapped_sck = static_cast<double>(fps_) * 2.0 >= display_hz;
-  config.minimumFrameInterval = use_uncapped_sck ? kCMTimeZero : CMTimeMake(1, fps_);
-  const bool enable_pacing = use_uncapped_sck && static_cast<double>(fps_) < display_hz - 0.5;
+  // For lower-rate tiers, request 1/(fps + 1) to compensate for timer
+  // quantization and prevent frame-rate under-delivery.
+  const int target_fps = std::clamp(fps_, 1, 1000);
+  const bool use_uncapped_sck = static_cast<double>(target_fps) * 2.0 >= display_hz;
+  config.minimumFrameInterval =
+      use_uncapped_sck ? kCMTimeZero : CMTimeMake(1, target_fps + 1);
+  const bool enable_pacing =
+      use_uncapped_sck && static_cast<double>(target_fps) < display_hz - 0.5;
   if (software_pacing_ != enable_pacing) {
     software_pacing_ = enable_pacing;
     deferred_image_ = nil;
@@ -997,7 +1008,9 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
         applied_configuration_.width == config.width &&
         applied_configuration_.height == config.height &&
         applied_configuration_.showsCursor == config.showsCursor &&
-        applied_configuration_.pixelFormat == config.pixelFormat;
+        applied_configuration_.pixelFormat == config.pixelFormat &&
+        applied_configuration_.scalesToFit == config.scalesToFit &&
+        applied_configuration_.queueDepth == config.queueDepth;
     if (!same_image_config || applied_filter_revision_ != revision) {
       idle_image_ = nil;
       deferred_image_ = nil;
@@ -1017,8 +1030,11 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     stream_ = [[SCStream alloc] initWithFilter:filter configuration:config delegate:helper_];
 
     NSError *add_stream_output_error = nil;
-    dispatch_queue_attr_t queue_attr = dispatch_queue_attr_make_with_qos_class(
-        DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    dispatch_queue_attr_t queue_attr =
+        dispatch_queue_attr_make_with_autorelease_frequency(
+            dispatch_queue_attr_make_with_qos_class(
+                DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0),
+            DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
     sample_queue_ = dispatch_queue_create("ScreenCaptureKit.Queue", queue_attr);
     bool add_stream_output_result = [stream_ addStreamOutput:helper_
                                                         type:SCStreamOutputTypeScreen

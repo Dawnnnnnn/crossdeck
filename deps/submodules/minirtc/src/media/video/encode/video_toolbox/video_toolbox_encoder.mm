@@ -4,10 +4,13 @@
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <TargetConditionals.h>
+#include <dlfcn.h>
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <iterator>
 #include <mutex>
 #include <unordered_map>
@@ -56,16 +59,29 @@ class VideoToolboxEncoder::Impl {
     uint64_t generation = 0;
   };
 
+  enum class HardwareAccelState { Unknown, Hardware, Software };
+
+  struct SessionState {
+    bool low_latency = false;
+    bool expected_fps_applied = false;
+    int applied_expected_fps = 0;
+    int applied_max_realtime_fps = 0;
+    HardwareAccelState hardware_accel = HardwareAccelState::Unknown;
+    bool speed_priority_supported = false;
+  };
+
   int CreateCompressionSession(int width, int height, bool try_realtime_options,
                                VTCompressionSessionRef* session_out);
   int TryCompressionSession(int width, int height, CFDictionaryRef encoder_spec,
                             bool low_latency, bool try_spatial_aq,
-                            VTCompressionSessionRef* session_out);
+                            VTCompressionSessionRef* session_out,
+                            SessionState* state_out);
+  void CommitSessionState(const SessionState& state);
   int ResetEncodeResolution(int width, int height);
   pair<int, int> SelectResolution(int width, int height);
   EncoderResolutionSelector resolution_selector_;
   int ApplyBitrateProperties(VTCompressionSessionRef session, int bitrate, bool low_latency);
-  int SetExpectedFrameRateLocked(int frame_rate);
+  int SetExpectedFrameRateLocked(int frame_rate, bool force_apply);
   int ApplyEncodingSpeedPriority(VTCompressionSessionRef session,
                                  bool prioritize_speed);
   void ResetCodecState();
@@ -93,9 +109,13 @@ class VideoToolboxEncoder::Impl {
   int max_fps_ = 60;
   int expected_fps_ = 60;
   int applied_expected_fps_ = 0;
+  int applied_max_realtime_fps_ = 0;
   bool expected_fps_applied_ = false;
   bool screen_content_ = false;
   int average_bitrate_ = MINIRTC_AVERAGE_BITRATE;
+  int applied_bitrate_ = 0;
+  int64_t last_bitrate_apply_ms_ = -1;
+  int64_t last_expected_fps_apply_ms_ = -1;
   int max_bitrate_ = kDefaultMaxEncoderBitrateBps;
   int keyframe_interval_ = 30;
   int seq_ = 0;
@@ -206,6 +226,8 @@ int VideoToolboxEncoder::Impl::Init(const MediaCodecConfig& config) {
   max_fps_ = config.max_frame_rate;
   expected_fps_ = max_fps_;
   applied_expected_fps_ = 0;
+  applied_max_realtime_fps_ = 0;
+  expected_fps_applied_ = false;
   screen_content_ =
       config.video_content_type == MiniRtcVideoContentTypeScreenContent;
   max_bitrate_ = config.max_bitrate;
@@ -217,6 +239,9 @@ int VideoToolboxEncoder::Impl::Init(const MediaCodecConfig& config) {
        screen_content_);
   average_bitrate_ =
       ClampEncoderTargetBitrate(config.average_bitrate, max_bitrate_);
+  applied_bitrate_ = 0;
+  last_bitrate_apply_ms_ = -1;
+  last_expected_fps_apply_ms_ = -1;
   keyframe_interval_ = config.key_frame_interval;
 
   resolution_selector_ = {};
@@ -245,6 +270,100 @@ int VideoToolboxEncoder::Impl::Init(const MediaCodecConfig& config) {
 #endif
 
   return 0;
+}
+
+static int QueryHardwareAcceleratedEncoder(
+    [[maybe_unused]] VTCompressionSessionRef session) {
+  // Returns: 1 = confirmed hardware, -1 = confirmed software, 0 = unknown
+  // (e.g. hardware low-latency RTVC encoders that omit this read property).
+  if (!session) return 0;
+#if TARGET_OS_OSX
+  CFTypeRef using_hw = nullptr;
+  const OSStatus status = VTSessionCopyProperty(
+      session, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+      kCFAllocatorDefault, &using_hw);
+  int result = 0;
+  if (status == noErr) {
+    result = (using_hw == kCFBooleanTrue) ? 1 : -1;
+  }
+  if (using_hw) CFRelease(using_hw);
+  return result;
+#elif TARGET_OS_IOS && __IPHONE_OS_VERSION_MAX_ALLOWED >= 170400
+  if (@available(iOS 17.4, *)) {
+    CFTypeRef using_hw = nullptr;
+    const OSStatus status = VTSessionCopyProperty(
+        session, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+        kCFAllocatorDefault, &using_hw);
+    int result = 0;
+    if (status == noErr) {
+      result = (using_hw == kCFBooleanTrue) ? 1 : -1;
+    }
+    if (using_hw) CFRelease(using_hw);
+    return result;
+  }
+  return 0;
+#else
+  return 0;
+#endif
+}
+
+static const char* HardwareAccelStateName(int state) {
+  if (state > 0) return "true";
+  if (state < 0) return "false";
+  return "required_or_unknown";
+}
+
+static CFStringRef ResolveMaximumRealTimeFrameRateKey() {
+  static const CFStringRef key = []() -> CFStringRef {
+#if TARGET_OS_OSX
+    if (@available(macOS 15.0, *)) {
+      if (const auto* sym = static_cast<const CFStringRef*>(
+              dlsym(RTLD_DEFAULT,
+                    "kVTCompressionPropertyKey_MaximumRealTimeFrameRate"));
+          sym && *sym) {
+        return *sym;
+      }
+      return CFSTR("MaximumRealTimeFrameRate");
+    }
+#elif TARGET_OS_IOS
+    if (@available(iOS 18.0, *)) {
+      if (const auto* sym = static_cast<const CFStringRef*>(
+              dlsym(RTLD_DEFAULT,
+                    "kVTCompressionPropertyKey_MaximumRealTimeFrameRate"));
+          sym && *sym) {
+        return *sym;
+      }
+      return CFSTR("MaximumRealTimeFrameRate");
+    }
+#endif
+    return nullptr;
+  }();
+  return key;
+}
+
+static int ApplyMaximumRealTimeFrameRate(VTCompressionSessionRef session,
+                                         int max_fps) {
+  CFStringRef key = ResolveMaximumRealTimeFrameRateKey();
+  if (!session || !key) return 0;
+  const int capped_fps =
+      std::clamp(std::max(144, max_fps), 144, kMaxVideoFrameRate);
+  CFNumberRef value = CFNumberCreate(nullptr, kCFNumberIntType, &capped_fps);
+  if (!value) return 0;
+  const OSStatus status = VTSessionSetProperty(session, key, value);
+  CFRelease(value);
+  return status == noErr ? capped_fps : 0;
+}
+
+void VideoToolboxEncoder::Impl::CommitSessionState(const SessionState& state) {
+  low_latency_active_ = state.low_latency;
+  expected_fps_applied_ = state.expected_fps_applied;
+  applied_expected_fps_ = state.applied_expected_fps;
+  applied_max_realtime_fps_ = state.applied_max_realtime_fps;
+  applied_bitrate_ = average_bitrate_;
+  const int64_t now_ms = clock_->CurrentTimeMs();
+  last_bitrate_apply_ms_ = now_ms;
+  last_expected_fps_apply_ms_ = state.expected_fps_applied ? now_ms : -1;
+  speed_priority_supported_.store(state.speed_priority_supported);
 }
 
 int VideoToolboxEncoder::Impl::CreateCompressionSession(
@@ -281,20 +400,118 @@ int VideoToolboxEncoder::Impl::CreateCompressionSession(
 #if TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 110300
   if (@available(macOS 11.3, *)) {
     if (try_realtime_options) {
+      // Require hardware acceleration during the low-latency probe for both
+      // H.264 and HEVC so an encoder without hardware low-latency support
+      // cannot silently degrade to software instead of using standard hardware
+      // rate control. (Hardware RTVC encoders accept RequireHardware even
+      // though they return kVTPropertyNotSupportedErr for UsingHardware queries.)
+      if (!hevc_) {
+        CFDictionaryRemoveValue(
+            encoder_spec,
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder);
+        CFDictionarySetValue(
+            encoder_spec,
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+            kCFBooleanTrue);
+      }
       CFDictionarySetValue(encoder_spec, kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
                            kCFBooleanTrue);
-      if (TryCompressionSession(width, height, encoder_spec, true, true, session_out) == 0) {
+      VTCompressionSessionRef low_latency_session = nullptr;
+      SessionState low_latency_state{};
+      if (TryCompressionSession(width, height, encoder_spec, true, true,
+                                &low_latency_session, &low_latency_state) == 0) {
+        if (low_latency_state.hardware_accel != HardwareAccelState::Software) {
+          CommitSessionState(low_latency_state);
+          *session_out = low_latency_session;
+          CFRelease(encoder_spec);
+          LOG_INFO("{} session {}x{}: low_latency=true hardware={} max_rt_fps={}",
+                   GetEncoderName(), width, height,
+                   HardwareAccelStateName(
+                       low_latency_state.hardware_accel == HardwareAccelState::Hardware
+                           ? 1
+                           : 0),
+                   low_latency_state.applied_max_realtime_fps);
+          return 0;
+        }
+        // Defensive guard if a driver reports UsingHardware=false despite
+        // RequireHardware: retry standard rate control to recover hardware.
+        CFDictionaryRemoveValue(
+            encoder_spec,
+            kVTVideoEncoderSpecification_EnableLowLatencyRateControl);
+        if (!hevc_) {
+          CFDictionaryRemoveValue(
+              encoder_spec,
+              kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder);
+          CFDictionarySetValue(
+              encoder_spec,
+              kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+              kCFBooleanTrue);
+        }
+        LOG_WARN(
+            "{} reported software fallback with low-latency rate control at {}x{}; "
+            "retrying standard rate control to prefer hardware acceleration",
+            GetEncoderName(), width, height);
+        VTCompressionSessionRef standard_session = nullptr;
+        SessionState standard_state{};
+        if (TryCompressionSession(width, height, encoder_spec, false,
+                                  try_realtime_options, &standard_session,
+                                  &standard_state) == 0 &&
+            standard_state.hardware_accel == HardwareAccelState::Hardware) {
+          VTCompressionSessionInvalidate(low_latency_session);
+          CFRelease(low_latency_session);
+          CommitSessionState(standard_state);
+          *session_out = standard_session;
+          CFRelease(encoder_spec);
+          LOG_INFO(
+              "{} session {}x{}: low_latency=false hardware=true max_rt_fps={} "
+              "(avoided silent software fallback)",
+              GetEncoderName(), width, height,
+              standard_state.applied_max_realtime_fps);
+          return 0;
+        }
+        if (standard_session) {
+          VTCompressionSessionInvalidate(standard_session);
+          CFRelease(standard_session);
+        }
+        CommitSessionState(low_latency_state);
+        *session_out = low_latency_session;
         CFRelease(encoder_spec);
+        LOG_INFO("{} session {}x{}: low_latency=true hardware=false max_rt_fps={}",
+                 GetEncoderName(), width, height,
+                 low_latency_state.applied_max_realtime_fps);
         return 0;
       }
       CFDictionaryRemoveValue(encoder_spec, kVTVideoEncoderSpecification_EnableLowLatencyRateControl);
+      if (!hevc_) {
+        CFDictionaryRemoveValue(
+            encoder_spec,
+            kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder);
+        CFDictionarySetValue(
+            encoder_spec,
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder,
+            kCFBooleanTrue);
+      }
       LOG_WARN("Retrying {} with standard rate control at {}x{}", GetEncoderName(), width, height);
     }
   }
 #endif
-  const int result = TryCompressionSession(width, height, encoder_spec, false,
-                                           try_realtime_options, session_out);
+  VTCompressionSessionRef standard_session = nullptr;
+  SessionState standard_state{};
+  const int result = TryCompressionSession(
+      width, height, encoder_spec, false, try_realtime_options,
+      &standard_session, &standard_state);
   CFRelease(encoder_spec);
+  if (result == 0) {
+    CommitSessionState(standard_state);
+    *session_out = standard_session;
+    const int hw_flag =
+        standard_state.hardware_accel == HardwareAccelState::Hardware
+            ? 1
+            : (standard_state.hardware_accel == HardwareAccelState::Software ? -1 : 0);
+    LOG_INFO("{} session {}x{}: low_latency=false hardware={} max_rt_fps={}",
+             GetEncoderName(), width, height, HardwareAccelStateName(hw_flag),
+             standard_state.applied_max_realtime_fps);
+  }
   return result;
 }
 
@@ -350,7 +567,8 @@ static OSStatus ApplyExpectedFrameRate(VTCompressionSessionRef session, int fram
 
 int VideoToolboxEncoder::Impl::TryCompressionSession(
     int width, int height, CFDictionaryRef encoder_spec, bool low_latency,
-    [[maybe_unused]] bool try_spatial_aq, VTCompressionSessionRef* session_out) {
+    [[maybe_unused]] bool try_spatial_aq, VTCompressionSessionRef* session_out,
+    SessionState* state_out) {
   VTCompressionSessionRef new_session = nullptr;
   const CMVideoCodecType codec = hevc_ ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
   OSStatus status = VTCompressionSessionCreate(nullptr, width, height, codec, encoder_spec,
@@ -364,6 +582,8 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
   const bool speed_priority_supported =
       ApplyEncodingSpeedPriority(new_session, prioritize_encoding_speed_) == 0;
   VTSessionSetProperty(new_session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+  const int applied_max_realtime_fps =
+      ApplyMaximumRealTimeFrameRate(new_session, max_fps_);
   VTSessionSetProperty(new_session, kVTCompressionPropertyKey_MoreFramesBeforeStart,
                        kCFBooleanFalse);
   VTSessionSetProperty(new_session, kVTCompressionPropertyKey_AllowFrameReordering,
@@ -406,12 +626,23 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
     return -1;
   }
 
-  int maxFrameDelayCount = 1;
-  CFNumberRef maxFrameDelayCountRef =
-      CFNumberCreate(nullptr, kCFNumberIntType, &maxFrameDelayCount);
-  VTSessionSetProperty(new_session, kVTCompressionPropertyKey_MaxFrameDelayCount,
-                       maxFrameDelayCountRef);
-  CFRelease(maxFrameDelayCountRef);
+  // Request zero frame-delay buffering; if an encoder rejects 0, gracefully
+  // fall back to AllowFrameReordering = false without failing session setup.
+  int max_frame_delay_count = 0;
+  CFNumberRef max_frame_delay_count_ref =
+      CFNumberCreate(nullptr, kCFNumberIntType, &max_frame_delay_count);
+  if (max_frame_delay_count_ref) {
+    const OSStatus delay_status = VTSessionSetProperty(
+        new_session, kVTCompressionPropertyKey_MaxFrameDelayCount,
+        max_frame_delay_count_ref);
+    CFRelease(max_frame_delay_count_ref);
+    if (delay_status != noErr) {
+      LOG_DEBUG(
+          "{} rejected MaxFrameDelayCount=0 (status={}); relying on "
+          "AllowFrameReordering=false",
+          GetEncoderName(), delay_status);
+    }
+  }
 
   bool applied_aq = false;
 #if TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
@@ -427,23 +658,33 @@ int VideoToolboxEncoder::Impl::TryCompressionSession(
     }
   }
 #endif
+  // Prewarm the encoding pipeline after all properties are configured to
+  // eliminate first-frame cold-start latency.
   status = VTCompressionSessionPrepareToEncodeFrames(new_session);
   if (status != noErr) {
     LOG_ERROR("Failed to prepare VideoToolbox encoder session [{}x{}]: {}", width, height, status);
     VTCompressionSessionInvalidate(new_session);
     CFRelease(new_session);
     if (applied_aq) {
-      return TryCompressionSession(width, height, encoder_spec, low_latency, false, session_out);
+      return TryCompressionSession(width, height, encoder_spec, low_latency,
+                                   false, session_out, state_out);
     }
     return status;
   }
 
-  low_latency_active_ = low_latency;
-  expected_fps_applied_ = fps_applied;
-  applied_expected_fps_ = fps_applied ? target_expected_fps : 0;
-  speed_priority_supported_.store(speed_priority_supported);
+  if (state_out) {
+    state_out->low_latency = low_latency;
+    state_out->expected_fps_applied = fps_applied;
+    state_out->applied_expected_fps = fps_applied ? target_expected_fps : 0;
+    state_out->applied_max_realtime_fps = applied_max_realtime_fps;
+    const int hw_flag = QueryHardwareAcceleratedEncoder(new_session);
+    state_out->hardware_accel =
+        hw_flag > 0 ? HardwareAccelState::Hardware
+                    : (hw_flag < 0 ? HardwareAccelState::Software
+                                   : HardwareAccelState::Unknown);
+    state_out->speed_priority_supported = speed_priority_supported;
+  }
   *session_out = new_session;
-  LOG_INFO("{} session {}x{}: low_latency={}", GetEncoderName(), width, height, low_latency);
   return 0;
 }
 
@@ -525,13 +766,20 @@ int VideoToolboxEncoder::Impl::ApplyBitrateProperties(VTCompressionSessionRef se
       VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, bit_rate_ref);
   CFRelease(bit_rate_ref);
 
-  // A single desktop refresh can exhaust the one-second limit. Leave
-  // some room for deltas at low rates, without raising AverageBitRate
-  // or the transport budget. Keep the limit monotonic across rate changes.
-  int peak_bitrate = bitrate;
-  if (low_latency && limit_desktop_refresh_ && bitrate < 2'000'000)
-    peak_bitrate = std::min(bitrate * 2, 2'000'000);
-  int data_rate_limit[2] = {std::max(1, peak_bitrate / 8), 1};
+  // Allow a 1.5x one-second burst ceiling so interactive motion and text
+  // sharpening are not hard-clipped by the rate limiter while still bounding
+  // peak traffic into the pacer. At very low desktop rates, keep up to 2x
+  // (capped at 2 Mbps) monotonically so a single refresh does not starve
+  // subsequent deltas.
+  int64_t peak_bitrate = (static_cast<int64_t>(bitrate) * 3) / 2;
+  if (low_latency && limit_desktop_refresh_ && bitrate < 2'000'000) {
+    peak_bitrate = std::max(
+        peak_bitrate,
+        std::min<int64_t>(static_cast<int64_t>(bitrate) * 2, 2'000'000));
+  }
+  const int limit_bytes_per_sec = static_cast<int>(
+      std::clamp<int64_t>(peak_bitrate / 8, 1, INT_MAX));
+  int data_rate_limit[2] = {limit_bytes_per_sec, 1};
   CFNumberRef data_rate_limit_numbers[2] = {
       CFNumberCreate(nullptr, kCFNumberIntType, &data_rate_limit[0]),
       CFNumberCreate(nullptr, kCFNumberIntType, &data_rate_limit[1])};
@@ -825,6 +1073,14 @@ int VideoToolboxEncoder::Impl::Encode(const RawFrame& raw_frame,
   const bool periodic_keyframe = seq_++ % keyframe_interval == 0;
   const bool force_idr_requested = force_idr_.exchange(false);
   const bool force_keyframe = periodic_keyframe || force_idr_requested;
+  if (force_keyframe && !frame_qp_option_ && applied_bitrate_ > 0 &&
+      average_bitrate_ != applied_bitrate_) {
+    if (ApplyBitrateProperties(session_, average_bitrate_, low_latency_active_) == 0) {
+      applied_bitrate_ = average_bitrate_;
+      last_bitrate_apply_ms_ = clock_->CurrentTimeMs();
+      SetExpectedFrameRateLocked(expected_fps_, false);
+    }
+  }
   const auto restore_force_idr_request = [this, force_idr_requested] {
     if (force_idr_requested) {
       force_idr_.store(true);
@@ -1004,10 +1260,45 @@ int VideoToolboxEncoder::Impl::SetTargetBitrate(int bitrate) {
   }
   if (!session_) return -1;
   if (frame_qp_option_) return 0;
+
+  if (applied_bitrate_ > 0) {
+    if (average_bitrate_ == applied_bitrate_) {
+      SetExpectedFrameRateLocked(expected_fps_, false);
+      return 0;
+    }
+    const int64_t now_ms = clock_->CurrentTimeMs();
+    const int64_t elapsed_ms =
+        last_bitrate_apply_ms_ >= 0 ? (now_ms - last_bitrate_apply_ms_) : -1;
+    const bool crosses_expected_fps_floor =
+        (average_bitrate_ < 1'500'000) != (applied_bitrate_ < 1'500'000);
+    const bool crosses_refresh_limit_floor =
+        low_latency_active_ && limit_desktop_refresh_ &&
+        ((average_bitrate_ < 2'000'000) != (applied_bitrate_ < 2'000'000));
+    const bool increasing = average_bitrate_ > applied_bitrate_;
+    const int64_t diff = std::abs(
+        static_cast<int64_t>(average_bitrate_) - applied_bitrate_);
+    // Hysteresis: skip minor bitrate oscillations (<+10% / <-5%, bounded at
+    // 10 Mbps / 5 Mbps) within a 2s window to avoid frequent VTSession
+    // reconfiguration stalls while responding immediately to material shifts
+    // and rate-control regime boundaries.
+    const bool material_change =
+        increasing ? (diff * 10 >= applied_bitrate_ || diff >= 10'000'000)
+                   : (diff * 20 >= applied_bitrate_ || diff >= 5'000'000);
+    constexpr int64_t kBitrateHysteresisWindowMs = 2000;
+    const bool window_expired =
+        elapsed_ms < 0 || elapsed_ms >= kBitrateHysteresisWindowMs;
+    if (!material_change && !window_expired && !crosses_expected_fps_floor &&
+        !crosses_refresh_limit_floor && !force_idr_.load()) {
+      return 0;
+    }
+  }
+
   if (ApplyBitrateProperties(session_, average_bitrate_, low_latency_active_) != 0) {
     return -1;
   }
-  SetExpectedFrameRateLocked(expected_fps_);
+  applied_bitrate_ = average_bitrate_;
+  last_bitrate_apply_ms_ = clock_->CurrentTimeMs();
+  SetExpectedFrameRateLocked(expected_fps_, false);
   return 0;
 }
 
@@ -1016,25 +1307,49 @@ int VideoToolboxEncoder::Impl::SetTargetFrameRate(int frame_rate) {
   if (frame_rate < 1 || frame_rate > kMaxVideoFrameRate) return -1;
   const int previous_max_fps = max_fps_;
   max_fps_ = frame_rate;
-  if (SetExpectedFrameRateLocked(frame_rate) != 0) {
+  if (SetExpectedFrameRateLocked(frame_rate, true) != 0) {
     max_fps_ = previous_max_fps;
     return -1;
+  }
+  if (session_ && applied_max_realtime_fps_ > 0 &&
+      max_fps_ > applied_max_realtime_fps_) {
+    const int updated_max_rt_fps =
+        ApplyMaximumRealTimeFrameRate(session_, max_fps_);
+    if (updated_max_rt_fps > 0) {
+      applied_max_realtime_fps_ = updated_max_rt_fps;
+    }
   }
   return 0;
 }
 
 int VideoToolboxEncoder::Impl::SetInputFrameRate(int frame_rate) {
   lock_guard<mutex> guard(lock_);
-  return SetExpectedFrameRateLocked(std::min(frame_rate, max_fps_));
+  return SetExpectedFrameRateLocked(std::min(frame_rate, max_fps_), false);
 }
 
-int VideoToolboxEncoder::Impl::SetExpectedFrameRateLocked(int frame_rate) {
+int VideoToolboxEncoder::Impl::SetExpectedFrameRateLocked(int frame_rate,
+                                                          bool force_apply) {
   if (!session_ || frame_rate < 1 || frame_rate > kMaxVideoFrameRate) return -1;
   int target_expected_fps = ComputeVideoToolboxExpectedFrameRate(
       frame_rate, max_fps_, average_bitrate_, screen_content_);
-  if (expected_fps_applied_ && frame_rate == expected_fps_ &&
-      target_expected_fps == applied_expected_fps_) {
+  if (expected_fps_applied_ && target_expected_fps == applied_expected_fps_) {
+    expected_fps_ = frame_rate;
     return 0;
+  }
+  if (!force_apply && expected_fps_applied_ && applied_expected_fps_ >= 15 &&
+      target_expected_fps >= 15 && frame_rate != max_fps_) {
+    const int64_t now_ms = clock_->CurrentTimeMs();
+    const int64_t elapsed_ms = last_expected_fps_apply_ms_ >= 0
+                                   ? (now_ms - last_expected_fps_apply_ms_)
+                                   : -1;
+    constexpr int kExpectedFpsHysteresisDelta = 5;
+    constexpr int64_t kExpectedFpsHysteresisWindowMs = 2000;
+    if (std::abs(target_expected_fps - applied_expected_fps_) <
+            kExpectedFpsHysteresisDelta &&
+        elapsed_ms >= 0 && elapsed_ms < kExpectedFpsHysteresisWindowMs) {
+      expected_fps_ = frame_rate;
+      return 0;
+    }
   }
   OSStatus status = ApplyExpectedFrameRate(session_, target_expected_fps);
   if (status != noErr && target_expected_fps != frame_rate) {
@@ -1045,6 +1360,7 @@ int VideoToolboxEncoder::Impl::SetExpectedFrameRateLocked(int frame_rate) {
   expected_fps_ = frame_rate;
   applied_expected_fps_ = target_expected_fps;
   expected_fps_applied_ = true;
+  last_expected_fps_apply_ms_ = clock_->CurrentTimeMs();
   return 0;
 }
 

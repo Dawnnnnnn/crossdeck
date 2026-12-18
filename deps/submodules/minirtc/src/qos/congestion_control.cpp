@@ -319,6 +319,8 @@ void CongestionControl::ResetDirectFeedback() {
   last_wire_rtt_ = direct_min_rtt_ = TimeDelta::PlusInfinity();
   direct_low_rtt_at_ = Timestamp::MinusInfinity();
   last_max_hold_back_window_ = kDefaultPacerHoldBackWindow;
+  last_adaptive_burst_enabled_ = false;
+  last_burst_backoff_ = false;
   resume_until_ = Timestamp::MinusInfinity();
   clean_direct_since_ = last_video_send_ = Timestamp::MinusInfinity();
   first_video_send_ = Timestamp::MinusInfinity();
@@ -925,6 +927,16 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
   const bool hold_back_changed =
       hold_back_window != last_max_hold_back_window_;
   last_max_hold_back_window_ = hold_back_window;
+  const bool adaptive_burst_enabled =
+      !relay_path_ && !pacer_recovering && !alr_pacing_limit_.IsFinite();
+  const bool burst_backoff =
+      pacer_impaired ||
+      delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing;
+  const bool adaptive_burst_changed =
+      adaptive_burst_enabled != last_adaptive_burst_enabled_ ||
+      (burst_backoff && !last_burst_backoff_);
+  last_adaptive_burst_enabled_ = adaptive_burst_enabled;
+  last_burst_backoff_ = burst_backoff;
 
   if ((loss_based_target_rate != last_loss_based_target_rate_) ||
       cause_changed || in_alr != last_reported_in_alr_ ||
@@ -970,7 +982,7 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
                                          probes.begin(), probes.end());
     update->pacer_config = GetPacingRates(at_time);
   } else if (hold_changed || old_limit != alr_pacing_limit_ ||
-             hold_back_changed) {
+             hold_back_changed || adaptive_burst_changed) {
     update->pacer_config = GetPacingRates(at_time);
   }
 }
@@ -1013,12 +1025,24 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
   msg.time_window = TimeDelta::Seconds(1);
   msg.data_window = pacing_rate * msg.time_window;
   msg.pad_window = padding_rate * msg.time_window;
-  // Cap burst size to 63 KB (standard WebRTC) to prevent Wi-Fi AP buffer
-  // overflow and sudden packet loss bursts on 4K keyframes.
-  msg.max_burst_size = PacingController::kMaxBurstSize;
-  if (recovering || alr_pacing_limit_.IsFinite())
-    msg.max_burst_size = std::clamp(pacing_rate * TimeDelta::Millis(5),
-                                    DataSize::Bytes(2400), PacingController::kMaxBurstSize);
+  // Use AIMD adaptive burst sizing on healthy direct paths so interactive
+  // desktop delta frames (15-60 KB, up to 128 KB) drain with near-zero pacing
+  // wait, while keeping conservative burst caps on relay/recovering/ALR paths.
+  const bool adaptive_burst_enabled =
+      !relay_path_ && !recovering && !alr_pacing_limit_.IsFinite();
+  msg.adaptive_burst_enabled = adaptive_burst_enabled;
+  msg.congestion_backoff =
+      impaired ||
+      delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing;
+  if (adaptive_burst_enabled) {
+    msg.max_burst_size = kAimdBurstCeiling;
+  } else {
+    msg.max_burst_size = PacingController::kMaxBurstSize;
+    if (recovering || alr_pacing_limit_.IsFinite())
+      msg.max_burst_size = std::clamp(pacing_rate * TimeDelta::Millis(5),
+                                      DataSize::Bytes(2400),
+                                      PacingController::kMaxBurstSize);
+  }
   const TimeDelta effective_rtt = last_wire_rtt_.IsFinite()
                                       ? last_wire_rtt_
                                       : last_estimated_round_trip_time_;

@@ -13,6 +13,7 @@
 #include "capture_frame_pacer.h"
 #include "capture_timing_guard.h"
 #include "cursor_draw.h"
+#include "dxgi_capture_schedule.h"
 #include "../winrt_apartment.h"
 #include "../windows_thread_dpi.h"
 #include "captured_cursor_state.h"
@@ -343,15 +344,45 @@ int ScreenCapturerWgc::StartSessions(bool show_cursor) {
         previous = {sizeof(CURSORINFO)};
       }
       next_repeat = {};
+      bool delivered_frame = false;
+      bool delivered_cursor_frame = false;
+      int active_refresh_hz = 0;
       for (const auto& session : sessions_) {
-        const auto deadline = session.session_->Sample(fps, pointer_changed);
-        if (deadline != std::chrono::steady_clock::time_point{} &&
+        const auto sample = session.session_->Sample(fps, pointer_changed);
+        if (sample.next_repeat != std::chrono::steady_clock::time_point{} &&
             (next_repeat == std::chrono::steady_clock::time_point{} ||
-             deadline < next_repeat)) {
-          next_repeat = deadline;
+             sample.next_repeat < next_repeat)) {
+          next_repeat = sample.next_repeat;
+        }
+        if (sample.delivered_frame) {
+          delivered_frame = true;
+          active_refresh_hz =
+              (std::max)(active_refresh_hz, sample.display_refresh_hz);
+        } else if (sample.delivered_cursor_frame) {
+          delivered_cursor_frame = true;
         }
       }
-      pacer.Wait(started, fps);
+      const DxgiAcquireOutcome outcome =
+          delivered_frame
+              ? DxgiAcquireOutcome::kPresented
+              : (delivered_cursor_frame ? DxgiAcquireOutcome::kCursorFrame
+                                        : DxgiAcquireOutcome::kTimeout);
+      const auto pace_plan =
+          ComputeDxgiPacePlan(outcome, fps, active_refresh_hz);
+      if (pace_plan.mode == DxgiPaceMode::kFullFrame) {
+        pacer.Wait(started, fps);
+      } else if (pace_plan.mode == DxgiPaceMode::kMinInterval) {
+        pacer.WaitUntil(started + pace_plan.min_interval);
+      } else {
+        // Do not sleep a full frame after idle timeouts or non-producing wakes,
+        // so desktop motion wakes capture immediately without beat delay.
+        pacer.Reset();
+        if (refresh_pointer_.load()) {
+          const DWORD poll_ms =
+              static_cast<DWORD>((std::clamp)(1000 / (fps * 2), 1, 4));
+          WaitForSingleObject(frame_event_->get(), poll_ms);
+        }
+      }
     }
   });
   return 0;

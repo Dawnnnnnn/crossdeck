@@ -418,13 +418,14 @@ typename SlintVideoPresenter<Window>::PresentResult SlintVideoPresenter<Window>:
   if (metal_renderer && metal_renderer->IsActive()) {
     const double top_inset = (*impl_->stream)->get_video_area_top();
     const auto outcome = metal_renderer->RenderLatest(impl_->remote_id, top_inset);
+    const int presented_frames = metal_renderer->TakePresentedFrameCount();
     if (outcome.result == VideoRenderer::RenderResult::rendered) {
       (*impl_->stream)->set_has_frame(true);
       ClearReceiving(**impl_->stream);
       result.width = outcome.width;
       result.height = outcome.height;
-      result.new_frames =
-          impl_->MarkPresented(outcome.sequence);
+      impl_->MarkPresented(outcome.sequence);
+      result.new_frames = presented_frames;
     } else if (outcome.result == VideoRenderer::RenderResult::empty) {
       (*impl_->stream)->set_has_frame(false);
     }

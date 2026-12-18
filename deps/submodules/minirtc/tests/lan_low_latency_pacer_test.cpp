@@ -233,5 +233,89 @@ int main() {
     }
   }
 
+  // AIMD adaptive burst window: additive increase on sustained high
+  // utilization, multiplicative backoff (beta=0.85) on congestion, and
+  // rate-bounded safety clamp.
+  {
+    using minirtc::webrtc::AimdBurstSizeController;
+    using minirtc::webrtc::ComputeMaxMarkerWaitInterval;
+    using minirtc::webrtc::ComputeMinFeedbackInterval;
+    using minirtc::webrtc::DataSize;
+    using minirtc::webrtc::kAimdBurstCeiling;
+    using minirtc::webrtc::kAimdBurstFloor;
+    using minirtc::webrtc::kAimdBurstInitial;
+
+    AimdBurstSizeController aimd;
+    ok &= Expect(aimd.current_window() == kAimdBurstInitial,
+                 "AIMD burst window should start at 32 KB initial");
+
+    // Healthy bursts hitting >=90% utilization over 4s dwell should step up by 16 KB.
+    Timestamp now = Timestamp::Millis(10'000);
+    for (int i = 0; i <= 40; ++i) {
+      aimd.OnBurstCompleted(DataSize::Bytes(30'000),
+                            now + TimeDelta::Millis(i * 100), /*healthy=*/true);
+    }
+    ok &= Expect(aimd.current_window() == DataSize::Bytes(48'000),
+                 "AIMD burst window should additively grow by 16 KB when far from ceiling");
+
+    // Ramp all the way up to ceiling (128 KB) using far (+16 KB) then near (+8 KB) steps.
+    now = now + TimeDelta::Seconds(5);
+    for (int cycle = 0; cycle < 8; ++cycle) {
+      const DataSize hit_bytes = aimd.current_window();
+      for (int i = 0; i <= 40; ++i) {
+        aimd.OnBurstCompleted(hit_bytes, now + TimeDelta::Millis(i * 100), true);
+      }
+      now = now + TimeDelta::Seconds(5);
+    }
+    ok &= Expect(aimd.current_window() == kAimdBurstCeiling,
+                 "AIMD burst window should reach 128 KB ceiling and clamp");
+
+    // Congestion triggers beta=0.85 multiplicative backoff (with 200ms cooldown).
+    const Timestamp backoff_t0 = now + TimeDelta::Seconds(1);
+    aimd.OnCongestion(backoff_t0);
+    ok &= Expect(aimd.current_window() == DataSize::Bytes(108'800),
+                 "AIMD backoff from 128 KB must apply beta=0.85 -> 108.8 KB");
+    aimd.OnCongestion(backoff_t0 + TimeDelta::Millis(50));
+    ok &= Expect(aimd.current_window() == DataSize::Bytes(108'800),
+                 "AIMD backoff cooldown must prevent duplicate backoff inside 200ms");
+
+    // Repeated congestion backoffs clamp at the 24 KB floor.
+    Timestamp t = backoff_t0 + TimeDelta::Millis(300);
+    for (int i = 0; i < 20; ++i) {
+      aimd.OnCongestion(t);
+      t = t + TimeDelta::Millis(300);
+    }
+    ok &= Expect(aimd.current_window() == kAimdBurstFloor,
+                 "AIMD burst window must never drop below 24 KB floor");
+
+    // Effective burst budget obeys enable gate and pacing-rate safety cap.
+    ok &= Expect(aimd.EffectiveBurstBudget(false, DataRate::BitsPerSec(20'000'000)) ==
+                     DataSize::Zero(),
+                 "disabled adaptive burst must yield zero budget");
+    ok &= Expect(aimd.EffectiveBurstBudget(true, DataRate::BitsPerSec(6'250'000)) ==
+                     kAimdBurstFloor,
+                 "6.25 Mbps pacing rate supports 24 KB adaptive burst budget");
+    ok &= Expect(aimd.EffectiveBurstBudget(true, DataRate::BitsPerSec(800'000)) ==
+                     DataSize::Bytes(10'000),
+                 "narrow pacing rate must cap adaptive burst to 100ms wire debt");
+
+    // Low-RTT RFC 8888 CCFB feedback interval policy.
+    ok &= Expect(ComputeMinFeedbackInterval(TimeDelta::Millis(10)) ==
+                     TimeDelta::Millis(10),
+                 "<=25ms RTT should tighten CCFB min interval to 10ms");
+    ok &= Expect(ComputeMaxMarkerWaitInterval(TimeDelta::Millis(10)) ==
+                     TimeDelta::Millis(15),
+                 "<=25ms RTT should tighten CCFB marker wait to 15ms");
+    ok &= Expect(ComputeMinFeedbackInterval(TimeDelta::Millis(40)) ==
+                     TimeDelta::Millis(15),
+                 "26-50ms RTT should use 15ms CCFB min interval");
+    ok &= Expect(ComputeMinFeedbackInterval(TimeDelta::Millis(80)) ==
+                     TimeDelta::Millis(25),
+                 ">50ms RTT must preserve default 25ms CCFB min interval");
+    ok &= Expect(ComputeMinFeedbackInterval(TimeDelta::PlusInfinity()) ==
+                     TimeDelta::Millis(25),
+                 "unknown RTT must preserve default 25ms CCFB min interval");
+  }
+
   return ok ? 0 : 1;
 }

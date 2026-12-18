@@ -91,6 +91,7 @@ class NackRequester {
   void RecordRepair(Timestamp first_sent, Timestamp now);
   TimeDelta RecentRtt(Timestamp now) const;
   void UpdateReorderingStatistics(uint16_t seq_num);
+  bool HasRecentReordering(Timestamp now) const;
   int WaitNumberOfPackets(float probability) const;
   TimeDelta SendNackDelay(Timestamp now) const;
   Timestamp RetryAt(const NackInfo& info, Timestamp now,
@@ -113,6 +114,7 @@ class NackRequester {
   static constexpr size_t kRepairSamples = 16;
   std::array<DelaySample, kReorderSamples> recent_reordering_{};
   size_t next_reorder_sample_ = 0;
+  Timestamp last_reordering_time_ = Timestamp::MinusInfinity();
   std::optional<TailRequest> tail_request_;
   std::array<DelaySample, 8> recent_rtt_{};
   std::array<DelaySample, kRepairSamples> recent_repairs_{};

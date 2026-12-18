@@ -35,6 +35,8 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #endif
 
 // #define SAVE_IO_STREAM
@@ -71,6 +73,83 @@ void ClearSocketErrorCode() {
   WSASetLastError(0);
 #else
   errno = 0;
+#endif
+}
+
+// Best-effort interactive video traffic class marking (DSCP AF41 = 34 << 2 =
+// 0x88; macOS/iOS WMM AC_VI via SO_NET_SERVICE_TYPE). Failures are silently
+// ignored so ICE/STUN/TURN connectivity is never disrupted.
+void ConfigureSocketInteractiveQos(intptr_t sock_fd, bool is_ipv6) {
+  constexpr int kDscpAf41Tos = 34 << 2;  // 0x88 (AF41, ECN bits cleared)
+#if defined(_WIN32)
+  const SOCKET s = static_cast<SOCKET>(sock_fd);
+  if (s == INVALID_SOCKET) return;
+  const int saved_err = WSAGetLastError();
+  int dscp_tos = kDscpAf41Tos;
+  if (!is_ipv6) {
+#ifdef IP_TOS
+    (void)::setsockopt(s, IPPROTO_IP, IP_TOS,
+                       reinterpret_cast<const char*>(&dscp_tos),
+                       static_cast<int>(sizeof(dscp_tos)));
+#endif
+  } else {
+#ifdef IPV6_TCLASS
+    (void)::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS,
+                       reinterpret_cast<const char*>(&dscp_tos),
+                       static_cast<int>(sizeof(dscp_tos)));
+#endif
+  }
+  (void)dscp_tos;
+  WSASetLastError(saved_err);
+#else
+  if (sock_fd < 0) return;
+  const int s = static_cast<int>(sock_fd);
+  const int saved_errno = errno;
+#if defined(__APPLE__) && defined(SO_NET_SERVICE_TYPE) && \
+    defined(NET_SERVICE_TYPE_VI)
+  int service_type = NET_SERVICE_TYPE_VI;
+  (void)::setsockopt(s, SOL_SOCKET, SO_NET_SERVICE_TYPE, &service_type,
+                     static_cast<socklen_t>(sizeof(service_type)));
+#endif
+  int dscp_tos = kDscpAf41Tos;
+  if (!is_ipv6) {
+#ifdef IP_TOS
+    (void)::setsockopt(s, IPPROTO_IP, IP_TOS, &dscp_tos,
+                       static_cast<socklen_t>(sizeof(dscp_tos)));
+#endif
+  } else {
+#ifdef IPV6_TCLASS
+    (void)::setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, &dscp_tos,
+                       static_cast<socklen_t>(sizeof(dscp_tos)));
+#endif
+  }
+  (void)dscp_tos;
+  errno = saved_errno;
+#endif
+}
+
+void ConfigureTcpSocketNoDelay(intptr_t sock_fd) {
+#if defined(_WIN32)
+  const SOCKET s = static_cast<SOCKET>(sock_fd);
+  if (s == INVALID_SOCKET) return;
+  const int saved_err = WSAGetLastError();
+#ifdef TCP_NODELAY
+  int nodelay = 1;
+  (void)::setsockopt(s, IPPROTO_TCP, TCP_NODELAY,
+                     reinterpret_cast<const char*>(&nodelay),
+                     static_cast<int>(sizeof(nodelay)));
+#endif
+  WSASetLastError(saved_err);
+#else
+  if (sock_fd < 0) return;
+  const int s = static_cast<int>(sock_fd);
+  const int saved_errno = errno;
+#ifdef TCP_NODELAY
+  int nodelay = 1;
+  (void)::setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &nodelay,
+                     static_cast<socklen_t>(sizeof(nodelay)));
+#endif
+  errno = saved_errno;
 #endif
 }
 
@@ -2006,15 +2085,24 @@ void IceAgent::ConfigureSocketBuffers() {
     if (!sockets) continue;
     for (guint i = 0; i < sockets->len; ++i) {
       auto* socket = G_SOCKET(g_ptr_array_index(sockets, i));
-      if (g_socket_get_socket_type(socket) != G_SOCKET_TYPE_DATAGRAM) continue;
+      const GSocketType sock_type = g_socket_get_socket_type(socket);
+      const intptr_t sock_fd = static_cast<intptr_t>(g_socket_get_fd(socket));
+      const GSocketFamily fam = g_socket_get_family(socket);
+      if (sock_type == G_SOCKET_TYPE_STREAM) {
+        ConfigureTcpSocketNoDelay(sock_fd);
+        if (fam == G_SOCKET_FAMILY_IPV4 || fam == G_SOCKET_FAMILY_IPV6) {
+          ConfigureSocketInteractiveQos(sock_fd, fam == G_SOCKET_FAMILY_IPV6);
+        }
+        continue;
+      }
+      if (sock_type != G_SOCKET_TYPE_DATAGRAM) continue;
       // UDP ICMP Port Unreachable immunity (Windows
       // SIO_UDP_CONNRESET = FALSE; Linux IP_RECVERR = 0) and ensure DF=0 on
       // normal media sockets so PMTUD never causes permanent media blackholes.
-      const intptr_t sock_fd = static_cast<intptr_t>(g_socket_get_fd(socket));
       DisableUdpConnReset(sock_fd);
-      const GSocketFamily fam = g_socket_get_family(socket);
       if (fam == G_SOCKET_FAMILY_IPV4 || fam == G_SOCKET_FAMILY_IPV6) {
         SetSocketDontFragment(sock_fd, fam == G_SOCKET_FAMILY_IPV6, false);
+        ConfigureSocketInteractiveQos(sock_fd, fam == G_SOCKET_FAMILY_IPV6);
       }
       for (int option : {SO_RCVBUF, SO_SNDBUF}) {
         int current = 0;

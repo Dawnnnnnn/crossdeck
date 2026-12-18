@@ -282,9 +282,45 @@ struct ScreenSharingPower::Impl {
 
   void StopDisplay() { Clear(display, PowerRequestDisplayRequired); }
 #elif defined(__APPLE__)
+  class MacLatencyActivityGuard {
+   public:
+    MacLatencyActivityGuard() = default;
+    ~MacLatencyActivityGuard() { Reset(); }
+    MacLatencyActivityGuard(const MacLatencyActivityGuard&) = delete;
+    MacLatencyActivityGuard& operator=(const MacLatencyActivityGuard&) = delete;
+
+    void SetActive(bool active) {
+      if (active) {
+        if (!token_) {
+          token_ = BeginMacLatencyCriticalActivity(
+              "CrossDeck active remote desktop session");
+          if (token_) {
+            LOG_INFO("Acquired macOS latency-critical activity token");
+          }
+        }
+      } else {
+        Reset();
+      }
+    }
+
+    void Reset() {
+      if (token_) {
+        EndMacLatencyCriticalActivity(token_);
+        token_ = nullptr;
+        LOG_INFO("Released macOS latency-critical activity token");
+      }
+    }
+
+   private:
+    void* token_ = nullptr;
+  };
+
+  MacLatencyActivityGuard latency_activity_;
   IOPMAssertionID display = kIOPMNullAssertionID;
   IOPMAssertionID system = kIOPMNullAssertionID;
   IOPMAssertionID user_activity = kIOPMNullAssertionID;
+
+  void SetLatencyCritical(bool active) { latency_activity_.SetActive(active); }
 
   bool StartSystem() {
     const auto result = IOPMAssertionCreateWithName(
@@ -391,7 +427,7 @@ struct ScreenSharingPower::Impl {
   void StopDisplay() { SDL_EnableScreenSaver(); }
 #endif
 
-  void Release() {
+  void ReleaseSleepAssertions() {
     if (display_active) StopDisplay();
     if (system_active) {
       StopSystem();
@@ -399,6 +435,13 @@ struct ScreenSharingPower::Impl {
     }
     sharing = display_active = system_active = false;
     retry_system_at = {};
+  }
+
+  void Release() {
+    ReleaseSleepAssertions();
+#ifdef __APPLE__
+    latency_activity_.Reset();
+#endif
   }
 };
 
@@ -411,14 +454,20 @@ void ScreenSharingPower::Reset() {
   impl_->next_source_check = {};
 }
 
-void ScreenSharingPower::Update(bool sharing, KeepAwakeMode mode, bool defer_display) {
+void ScreenSharingPower::Update(bool sharing, KeepAwakeMode mode,
+                                bool defer_display, bool latency_critical) {
+#ifdef __APPLE__
+  impl_->SetLatencyCritical(sharing || latency_critical);
+#else
+  (void)latency_critical;
+#endif
   // A new connection always takes precedence over the idle policy. Check AC
   // again on disconnect, even if the last cached reading is still fresh.
   if (sharing || mode != KeepAwakeMode::ac) impl_->next_source_check = {};
   const bool need_system = sharing || mode == KeepAwakeMode::always ||
                            (mode == KeepAwakeMode::ac && impl_->KeepAwakeOnAC());
   if (!need_system) {
-    impl_->Release();
+    impl_->ReleaseSleepAssertions();
     return;
   }
   if (!impl_->system_active && ((sharing && !impl_->sharing) ||

@@ -186,7 +186,9 @@ class AmfVideoEncoder final : public MediaCodec {
     if (bitrate <= 0) return -1;
     std::lock_guard lock(mutex_);
     bitrate = ClampEncoderTargetBitrate(bitrate, config_.max_bitrate);
-    if (!component_ || component_->SetProperty(properties_.bitrate, amf_int64(bitrate)) != AMF_OK)
+    if (!component_) return -1;
+    if (bitrate == config_.init_bitrate) return 0;
+    if (component_->SetProperty(properties_.bitrate, amf_int64(bitrate)) != AMF_OK)
       return -1;
     config_.init_bitrate = bitrate;
     if (codec_ == VideoCodecType::AV1 &&
@@ -428,6 +430,7 @@ class AmfVideoEncoder final : public MediaCodec {
     terminate_on_failure.release();
     size_ = {width, height};
     frame_rate_ = fps;
+    config_.init_bitrate = bitrate;
     force_idr_ = true;
     return true;
   }

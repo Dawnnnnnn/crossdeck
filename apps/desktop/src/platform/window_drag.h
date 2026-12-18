@@ -72,6 +72,9 @@ bool PlaceMacStreamControlPointer(void* slint_view, float x, float y);
 // Places the hidden system pointer at a video edge exit without posting a move.
 bool PlaceMacStreamEdgePointer(void* slint_view, float x, float y);
 bool GetMacStreamPointerPosition(void* slint_view, float& x, float& y);
+// Disables AppKit mouse-move coalescing strictly while actively controlling a
+// focused remote stream surface; restores YES on focus loss, leave, or disconnect.
+void SetMacMouseCoalescingDisabled(bool disabled);
 
 // Shows a desktop transfer notification without replacing the current key
 // window, including while the stream is fullscreen.

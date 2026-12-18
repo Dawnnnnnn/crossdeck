@@ -66,7 +66,7 @@ class RtpFecSender {
   FecTransportStats stats_;
 };
 
-// Owns all received bytes. Bounds: 512 media packets, 64 blocks, 150 ms.
+// Owns all received bytes. Bounds: 2048 media packets, 256 blocks, 150 ms.
 // Call only after authentication/demux and from the serialized receive path.
 // Restored packets bypass SRTP replay checking but must still pass RTP parsing.
 class RtpFecReceiver {

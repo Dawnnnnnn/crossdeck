@@ -90,6 +90,7 @@
 #include "platform/windows/service/autostart_control.h"
 #include "platform/windows/service/interactive_desktop.h"
 #include "platform/windows/service/unattended_config.h"
+#include "platform/windows/screen_capturer/capture_timing_guard.h"
 #include "platform/windows/speaker_capturer/process_audio_loopback.h"
 #elif defined(__APPLE__)
 #include <CoreGraphics/CGEventSource.h>
@@ -1850,6 +1851,7 @@ struct GuiApplication::SlintUi {
   int localized_language = -1;
   LoginLaunchTrayPolicy login_launch_tray;
   slint::Timer video_timer;
+  slint::Timer cursor_share_timer;
 #if defined(__APPLE__)
   bool keychain_preparation_started = false;
   std::future<bool> keychain_preparation;
@@ -1861,6 +1863,15 @@ struct GuiApplication::SlintUi {
 #if _WIN32
   std::unique_ptr<WinTray> tray;
   WindowFullscreenShortcut window_shortcut;
+  std::optional<TimerPeriodGuard> viewer_timer_period;
+
+  void SetViewerTimerPeriodActive(bool active) {
+    if (active) {
+      if (!viewer_timer_period) viewer_timer_period.emplace(1);
+    } else {
+      viewer_timer_period.reset();
+    }
+  }
 #elif defined(__APPLE__)
   std::unique_ptr<MacTray> tray;
 #elif defined(__OHOS__)
@@ -1881,6 +1892,9 @@ struct GuiApplication::SlintUi {
 #endif
 
   ~SlintUi() {
+#if defined(__APPLE__)
+    SetMacMouseCoalescingDisabled(false);
+#endif
 #if (defined(__linux__) && !defined(__OHOS__)) && !defined(__APPLE__)
     if (x11_focus_display) {
       XCloseDisplay(x11_focus_display);
@@ -4557,6 +4571,28 @@ void GuiApplication::Tick() {
          keyboard_.TakeEscapePress()))) CancelFileDrag(*focused_stream, true);
 #endif
   }
+#ifdef __APPLE__
+  else {
+    SetMacMouseCoalescingDisabled(false);
+  }
+#endif
+#ifdef _WIN32
+  {
+    bool viewer_active = false;
+    {
+      std::shared_lock lock(remote_sessions_mutex_);
+      viewer_active = std::any_of(
+          remote_sessions_.begin(), remote_sessions_.end(),
+          [](const auto& entry) {
+            const auto& session = entry.second;
+            return session && !session->closing_ &&
+                   (session->connection_status_ == MiniRtcConnectionConnecting ||
+                    session->connection_status_ == MiniRtcConnectionConnected);
+          });
+    }
+    ui_->SetViewerTimerPeriodActive(viewer_active);
+  }
+#endif
   if (devices_.TakeFullscreenToggle() && focused_stream && ui_->gallery_control_id.empty()) {
     if (ui_->input_display < 0) {
       focused_stream->window->invoke_toggle_fullscreen();
@@ -4576,7 +4612,9 @@ void GuiApplication::Tick() {
                                   !ui_->gallery_transition.Active());
   if (devices_.TakeLocalMuteFailure())
     ui_->main->set_offline_warning(UiText(localization::mute_local_audio_failed[localization_language_index_]));
-  ShareLocalCursorState();
+  if (!ui_->cursor_share_timer.running()) {
+    ShareLocalCursorState();
+  }
 
   CloseDisconnectedSessions();
   UpdateLocalization();
@@ -4750,7 +4788,7 @@ void GuiApplication::PollUpdateCheck() {
 void GuiApplication::ShareLocalCursorState() {
   constexpr auto kCursorEchoSuppressionInterval = 300ms;
   constexpr auto kCursorStateHeartbeatInterval = 500ms;
-  constexpr auto kCursorPositionShareInterval = 16ms;
+  constexpr auto kCursorInteractiveWindow = 500ms;
   constexpr float kCursorPositionEpsilon = 0.00005f;
 
   struct Controller {
@@ -4759,23 +4797,38 @@ void GuiApplication::ShareLocalCursorState() {
     bool supports_bitmap;
   };
   std::vector<Controller> connected_controllers;
+  std::vector<std::string> connected_controller_ids;
   {
     std::shared_lock lock(connection_status_mutex_);
     connected_controllers.reserve(connection_status_.size());
+    connected_controller_ids.reserve(connection_status_.size());
     for (const auto& [remote_id, status] : connection_status_) {
       if (UsesHostMirror(remote_id)) continue;
       if (status == MiniRtcConnectionConnected) {
         const auto epoch = controller_connection_epochs_.find(remote_id);
-        if (epoch != controller_connection_epochs_.end())
+        if (epoch != controller_connection_epochs_.end()) {
           connected_controllers.push_back({remote_id, epoch->second,
                                            cursor_image_controllers_.contains(remote_id)});
+          connected_controller_ids.push_back(remote_id);
+        }
       }
     }
   }
   if (!is_server_mode_ || connected_controllers.empty()) {
     cursor_delivery_states_.clear();
+    if (ui_ && ui_->cursor_share_timer.running()) {
+      ui_->cursor_share_timer.stop();
+    }
     return;
   }
+
+  const int capture_rate =
+      preview_subscriptions_.CaptureFrameRate(connected_controller_ids);
+  const auto cursor_position_share_interval =
+      capture_rate > 60
+          ? std::chrono::milliseconds(
+                std::clamp(1000 / capture_rate - 1, 7, 15))
+          : 16ms;
 
   CursorState sampled{};
   std::shared_ptr<const CapturedCursorImage> bitmap;
@@ -4814,6 +4867,7 @@ void GuiApplication::ShareLocalCursorState() {
 
   std::unordered_map<std::string, std::chrono::steady_clock::time_point>
       last_input_times;
+  bool recently_interactive = false;
   {
     std::lock_guard lock(remote_pointer_input_mutex_);
     for (const auto& controller : connected_controllers) {
@@ -4821,7 +4875,25 @@ void GuiApplication::ShareLocalCursorState() {
       const auto input_it = last_remote_pointer_input_time_.find(remote_id);
       if (input_it != last_remote_pointer_input_time_.end()) {
         last_input_times.emplace(remote_id, input_it->second);
+        if (input_it->second != std::chrono::steady_clock::time_point{} &&
+            now - input_it->second < kCursorInteractiveWindow) {
+          recently_interactive = true;
+        }
       }
+    }
+  }
+  if (ui_ && !exit_) {
+    // Track high-refresh capture rates and active pointer interaction with an
+    // 8-12 ms cadence for fast cursor shape transitions without flooding the
+    // network (unchanged cursor states transmit nothing until heartbeat).
+    const auto poll_interval =
+        capture_rate > 60
+            ? std::chrono::milliseconds(std::clamp(1000 / capture_rate, 8, 12))
+            : (recently_interactive ? 8ms : 16ms);
+    if (!ui_->cursor_share_timer.running() ||
+        ui_->cursor_share_timer.interval() != poll_interval) {
+      ui_->cursor_share_timer.start(slint::TimerMode::Repeated, poll_interval,
+                                    [this] { ShareLocalCursorState(); });
     }
   }
 
@@ -4875,7 +4947,7 @@ void GuiApplication::ShareLocalCursorState() {
     const bool position_update_due =
         position_changed &&
         (delivery.last_sent_time.time_since_epoch().count() == 0 ||
-         now - delivery.last_sent_time >= kCursorPositionShareInterval);
+         now - delivery.last_sent_time >= cursor_position_share_interval);
     const bool heartbeat_due =
         delivery.last_sent_time.time_since_epoch().count() == 0 ||
         now - delivery.last_sent_time >= kCursorStateHeartbeatInterval;
@@ -6150,6 +6222,12 @@ bool GuiApplication::UpdateStreamKeyboardCapture(StreamView& view) {
   if (capture && !was_capturing) SyncKeyboardLocks();
 #ifdef __APPLE__
   if (capture && !keyboard_.MacRelayActive()) devices_.UpdateMacRelayTarget(true);
+  const bool allow_uncoalesced =
+      capture && !exit_ && ui_ && !ui_->releasing_input &&
+      !view.session->view_only_ &&
+      view.session->connection_status_ == MiniRtcConnectionConnected &&
+      (ui_->input_display >= 0 || !view.window->get_local_input_active());
+  SetMacMouseCoalescingDisabled(allow_uncoalesced);
 #endif
   return capture;
 }
@@ -7469,6 +7547,11 @@ void GuiApplication::UpdateVideoFrameScheduler() {
 #endif
   const bool visible = std::any_of(ui_->streams.begin(), ui_->streams.end(),
       [](const auto& entry) { return entry.second.HasVisibleVideo(); });
+#if _WIN32
+  if (visible) {
+    ui_->SetViewerTimerPeriodActive(true);
+  }
+#endif
   video_present_enabled_.store(visible, std::memory_order_relaxed);
   if (!visible) {
     if (ui_->video_timer.running()) ui_->video_timer.stop();
@@ -9977,6 +10060,9 @@ void GuiApplication::ReleasePressedMouseButtons(bool relative, int only_button) 
 void GuiApplication::ReleaseInput(bool preserve_local_ui) {
   if (ui_->releasing_input) return;
   ui_->releasing_input = true;
+#ifdef __APPLE__
+  SetMacMouseCoalescingDisabled(false);
+#endif
   clipboard_.SetInputCaptured(nullptr);
   focus_on_stream_window_ = false;
   devices_.StopKeyboardCapturer();
@@ -11644,8 +11730,15 @@ void GuiApplication::Cleanup() {
   std::atomic_store_explicit(&video_frame_wakeup_,
       std::shared_ptr<const std::function<void()>>{}, std::memory_order_release);
 #if defined(__APPLE__)
+  SetMacMouseCoalescingDisabled(false);
   if (ui_) ui_->video_scheduler.Stop();
 #endif
+  if (ui_) {
+    ui_->cursor_share_timer.stop();
+#if _WIN32
+    ui_->SetViewerTimerPeriodActive(false);
+#endif
+  }
   BeginShutdown();
   while (!ShutdownDrained())
     std::this_thread::sleep_for(std::chrono::milliseconds(2));

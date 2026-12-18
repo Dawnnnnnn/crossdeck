@@ -31,14 +31,22 @@ bool ConfigureLaunchAgent(const std::string& app_name,
     NSMutableDictionary* agent = [NSMutableDictionary dictionary];
     NSArray* arguments = @[executable];
     if (std::filesystem::exists(path, error)) {
-      // Add the marker to our existing job without losing launchd overrides.
+      // Add the marker and Interactive process type without losing launchd overrides.
       NSDictionary* existing = [NSDictionary dictionaryWithContentsOfURL:url error:nullptr];
       if (!existing) return false;
       arguments = existing[@"ProgramArguments"];
       if (![existing[@"Label"] isEqual:label] || ![arguments isKindOfClass:NSArray.class] ||
           ![arguments.firstObject isEqual:executable]) return !create;
-      if ([arguments containsObject:@"--autostart"] || (!create && arguments.count != 1)) return true;
+      const BOOL has_autostart = [arguments containsObject:@"--autostart"];
+      const BOOL has_process_type = existing[@"ProcessType"] != nil;
+      if ((has_autostart || (!create && arguments.count != 1)) && has_process_type) return true;
       [agent addEntriesFromDictionary:existing];
+      if (!has_autostart && (create || arguments.count == 1)) {
+        arguments = [arguments arrayByAddingObject:@"--autostart"];
+      }
+      if (!has_process_type) {
+        agent[@"ProcessType"] = @"Interactive";
+      }
     } else {
       if (error) return false;
       if (!create) return true;
@@ -46,8 +54,10 @@ bool ConfigureLaunchAgent(const std::string& app_name,
       if (error) return false;
       agent[@"Label"] = label;
       agent[@"RunAtLoad"] = @YES;
+      agent[@"ProcessType"] = @"Interactive";
+      arguments = [arguments arrayByAddingObject:@"--autostart"];
     }
-    agent[@"ProgramArguments"] = [arguments arrayByAddingObject:@"--autostart"];
+    agent[@"ProgramArguments"] = arguments;
     NSData* plist = [NSPropertyListSerialization
         dataWithPropertyList:agent format:NSPropertyListXMLFormat_v1_0
                      options:0 error:nullptr];

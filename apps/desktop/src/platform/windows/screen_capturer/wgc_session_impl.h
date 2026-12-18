@@ -61,8 +61,7 @@ class WgcSessionImpl : public WgcSession {
 
   int Pause() override;
   int Resume() override;
-  std::chrono::steady_clock::time_point Sample(int fps,
-                                               bool pointer_changed) override;
+  SampleResult Sample(int fps, bool pointer_changed) override;
 
  private:
   auto CreateD3D11Device();
@@ -71,9 +70,10 @@ class WgcSessionImpl : public WgcSession {
 
   HRESULT CreateMappedTexture(ID3D11Texture2D* source);
   bool ComputeCursorCaptured() const;
+  int QueryDisplayRefreshHz() const;
   winrt::Windows::Graphics::DirectX::DirectXPixelFormat CapturePixelFormat() const;
   void RecoverClosedItemLocked();
-  void ReadFrameLocked(const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame);
+  bool ReadFrameLocked(const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame);
 
   int InitializeLocked();
   void ReportFrameFailure(HRESULT error);
@@ -98,6 +98,8 @@ class WgcSessionImpl : public WgcSession {
   UINT d3d11_vendor_id_ = 0;
   bool frame_failure_reported_ = false;
   int applied_fps_ = 0;
+  int applied_refresh_hz_ = -1;
+  int display_refresh_hz_ = 0;
   std::chrono::steady_clock::time_point repeat_after_{};
   std::chrono::steady_clock::time_point next_hdr_check_{};
   float hdr_white_scale_ = 0;

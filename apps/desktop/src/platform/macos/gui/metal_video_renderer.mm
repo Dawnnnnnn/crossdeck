@@ -192,6 +192,12 @@
                    name:NSWindowWillExitFullScreenNotification object:window];
     [center addObserver:self selector:@selector(windowDidToggleFullscreen:)
                    name:NSWindowDidExitFullScreenNotification object:window];
+    [center addObserver:self selector:@selector(windowVisibilityChanged:)
+                   name:NSWindowDidChangeOcclusionStateNotification object:window];
+    [center addObserver:self selector:@selector(windowVisibilityChanged:)
+                   name:NSWindowDidMiniaturizeNotification object:window];
+    [center addObserver:self selector:@selector(windowVisibilityChanged:)
+                   name:NSWindowDidDeminiaturizeNotification object:window];
   }
   return self;
 }
@@ -475,6 +481,11 @@
   [self invalidateVideoSurface];
 }
 
+- (void)windowVisibilityChanged:(NSNotification*)notification {
+  (void)notification;
+  [self invalidateVideoSurface];
+}
+
 - (void)windowDidUpdate:(NSNotification*)notification {
   if (!self.windowLayoutPending) return;
   self.windowLayoutPending = ![self applyWindowLayout];
@@ -704,11 +715,43 @@ struct FrameSlot {
 };
 
 struct SharedFrameState {
+  enum class PipelineState {
+    kIdle,
+    kScheduled,
+    kInFlight,
+  };
+
   mutable std::mutex mutex;
+  id<MTLCommandQueue> command_queue = nil;
+  id<MTLRenderPipelineState> pipeline = nil;
+  dispatch_queue_t render_queue = nil;
+
   std::array<FrameSlot, kFrameSlotCount> slots;
   std::string selected_stream;
   uint64_t next_sequence = 1;
   uint64_t content_generation = 1;
+
+  // Off-main-thread single-in-flight presentation state (guarded by mutex).
+  PipelineState pipeline_state = PipelineState::kIdle;
+  uint64_t render_epoch = 1;
+  uint64_t geometry_generation = 1;
+  bool attached = false;
+  CAMetalLayer* metal_layer = nil;
+  double raster_width = 0.0;
+  double raster_height = 0.0;
+  bool surface_visible = false;
+  bool allow_cached_redraw = true;
+  std::string rendered_stream;
+  uint64_t rendered_content_generation = 0;
+  VideoRenderer::RenderOutcome latest_outcome{};
+  std::string latest_outcome_stream;
+  uint64_t latest_outcome_generation = 0;
+  uint64_t last_counted_sequence = 0;
+  int presented_since_sync = 0;
+  bool ui_outcome_dirty = false;
+  std::function<void()> notify_ui;
+  std::shared_ptr<std::atomic<bool>> native_surface_needs_redraw =
+      std::make_shared<std::atomic<bool>>(true);
 
   // Prefer the first free slots so steady playback only allocates the surfaces
   // it needs. Keep the latest valid snapshot if another slot is writable.
@@ -732,6 +775,69 @@ struct SharedFrameState {
     return available && pending < kMaxPendingFrames ? available : oldest_pending;
   }
 
+  // Called with mutex held. Picks the newest pending slot for |remote_id|, or
+  // the newest valid available slot when a cached surface redraw is needed.
+  size_t SelectSlotLocked(std::string_view remote_id, bool redraw_cached_frame,
+                          bool& matching_frame_in_flight,
+                          uint64_t& sequence) const {
+    size_t slot_index = kFrameSlotCount;
+    sequence = 0;
+    matching_frame_in_flight = false;
+    for (size_t index = 0; index < slots.size(); ++index) {
+      const auto& slot = slots[index];
+      matching_frame_in_flight |= slot.valid &&
+          slot.use == SlotUse::in_flight && slot.remote_id == remote_id;
+      if (slot.valid && slot.use == SlotUse::pending &&
+          slot.remote_id == remote_id && slot.sequence > sequence) {
+        slot_index = index;
+        sequence = slot.sequence;
+      }
+    }
+    if (slot_index == kFrameSlotCount && redraw_cached_frame) {
+      for (size_t index = 0; index < slots.size(); ++index) {
+        const auto& slot = slots[index];
+        if (slot.valid && slot.use == SlotUse::available &&
+            slot.remote_id == remote_id &&
+            (slot_index == kFrameSlotCount || slot.sequence > sequence)) {
+          slot_index = index;
+          sequence = slot.sequence;
+        }
+      }
+    }
+    return slot_index;
+  }
+
+  bool HasPendingWorkLocked() const {
+    if (selected_stream.empty()) return false;
+    for (const auto& slot : slots) {
+      if (slot.valid && slot.use == SlotUse::pending &&
+          slot.remote_id == selected_stream) {
+        return true;
+      }
+    }
+    return allow_cached_redraw &&
+           (rendered_stream != selected_stream ||
+            rendered_content_generation != content_generation ||
+            native_surface_needs_redraw->load(std::memory_order_acquire));
+  }
+
+  // Called with mutex held. Returns a non-zero render_epoch when the caller
+  // must dispatch ExecuteRenderOnQueue after unlocking mutex.
+  uint64_t TryScheduleLocked(bool allow_cached) {
+    if (allow_cached) allow_cached_redraw = true;
+    if (pipeline_state != PipelineState::kIdle) return 0;
+    if (!attached || metal_layer == nil || command_queue == nil ||
+        pipeline == nil || render_queue == nil) {
+      return 0;
+    }
+    if (!surface_visible || raster_width <= 0.0 || raster_height <= 0.0) {
+      return 0;
+    }
+    if (!HasPendingWorkLocked()) return 0;
+    pipeline_state = PipelineState::kScheduled;
+    return render_epoch;
+  }
+
   // Called after acquiring a drawable, with mutex held. Always present the
   // newest pending frame and release any superseded decoded surfaces promptly.
   size_t SelectForDrawable(size_t newest) {
@@ -753,8 +859,9 @@ struct SharedFrameState {
 
   // Keep the newest completed frame available for a cached redraw. Return old
   // VideoToolbox surfaces to the decoder and trim CPU buffers borrowed for a burst.
-  void CompleteFrame(size_t index, uint64_t sequence) {
-    std::lock_guard lock(mutex);
+  // Caller must hold mutex.
+  void CompleteFrameLocked(size_t index, uint64_t sequence) {
+    if (index >= slots.size()) return;
     auto& completed = slots[index];
     if (completed.sequence != sequence || completed.use != SlotUse::in_flight) return;
     completed.use = SlotUse::available;
@@ -774,6 +881,357 @@ struct SharedFrameState {
     }
   }
 };
+
+void DispatchRender(const std::shared_ptr<SharedFrameState>& frames,
+                    uint64_t epoch);
+
+void OnGpuCompleted(const std::shared_ptr<SharedFrameState>& frames,
+                    size_t slot_index, uint64_t sequence, uint64_t epoch) {
+  if (!frames) return;
+  uint64_t next_epoch = 0;
+  {
+    std::lock_guard lock(frames->mutex);
+    frames->CompleteFrameLocked(slot_index, sequence);
+    if (epoch == frames->render_epoch &&
+        frames->pipeline_state == SharedFrameState::PipelineState::kInFlight) {
+      frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
+      // Immediately drain any newer frame that arrived while the GPU was busy
+      // without round-tripping through the AppKit main thread.
+      next_epoch = frames->TryScheduleLocked(false);
+    }
+  }
+  DispatchRender(frames, next_epoch);
+}
+
+void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
+                          uint64_t epoch) {
+  if (!frames) return;
+  std::string remote_id;
+  uint64_t content_generation = 0;
+  uint64_t geometry_generation = 0;
+  double raster_width = 0.0;
+  double raster_height = 0.0;
+  bool visible_at_submit = false;
+  bool redraw_cached_frame = false;
+  int source_width = 0;
+  int source_height = 0;
+  CAMetalLayer* layer = nil;
+  id<MTLCommandQueue> command_queue = nil;
+  id<MTLRenderPipelineState> pipeline = nil;
+
+  {
+    std::lock_guard lock(frames->mutex);
+    if (epoch != frames->render_epoch || !frames->attached ||
+        frames->metal_layer == nil || frames->command_queue == nil ||
+        frames->pipeline == nil || !frames->surface_visible ||
+        frames->raster_width <= 0.0 || frames->raster_height <= 0.0 ||
+        frames->selected_stream.empty()) {
+      if (epoch == frames->render_epoch) {
+        frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
+      }
+      return;
+    }
+    remote_id = frames->selected_stream;
+    content_generation = frames->content_generation;
+    geometry_generation = frames->geometry_generation;
+    raster_width = frames->raster_width;
+    raster_height = frames->raster_height;
+    visible_at_submit = frames->surface_visible;
+    layer = frames->metal_layer;
+    command_queue = frames->command_queue;
+    pipeline = frames->pipeline;
+
+    const bool stream_changed = frames->rendered_stream != remote_id;
+    redraw_cached_frame = frames->allow_cached_redraw &&
+        (stream_changed ||
+         frames->native_surface_needs_redraw->load(std::memory_order_acquire) ||
+         frames->rendered_content_generation != content_generation);
+    bool matching_in_flight = false;
+    uint64_t sequence = 0;
+    const size_t preview_slot = frames->SelectSlotLocked(
+        remote_id, redraw_cached_frame, matching_in_flight, sequence);
+    if (preview_slot == kFrameSlotCount && !redraw_cached_frame) {
+      frames->allow_cached_redraw = false;
+      frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
+      return;
+    }
+    if (preview_slot != kFrameSlotCount) {
+      source_width = frames->slots[preview_slot].width;
+      source_height = frames->slots[preview_slot].height;
+    }
+  }
+
+  // Keep letterboxing in the compositor. Update drawableSize on the serial
+  // render queue immediately before acquiring the drawable so nextDrawable
+  // always matches the frame aspect ratio without stalling the AppKit thread.
+  if (source_width > 0 && source_height > 0) {
+    const CGFloat scale = std::min<CGFloat>(
+        {1.0, raster_width / source_width, raster_height / source_height});
+    const CGSize size = CGSizeMake(
+        std::max<CGFloat>(1.0, std::round(source_width * scale)),
+        std::max<CGFloat>(1.0, std::round(source_height * scale)));
+    if (!CGSizeEqualToSize(layer.drawableSize, size)) {
+      [CATransaction begin];
+      [CATransaction setDisableActions:YES];
+      layer.drawableSize = size;
+      [CATransaction commit];
+    }
+  } else {
+    const CGSize current = layer.drawableSize;
+    if (current.width < 1.0 || current.height < 1.0) {
+      const CGSize fallback = CGSizeMake(
+          std::max<CGFloat>(1.0, std::round(raster_width)),
+          std::max<CGFloat>(1.0, std::round(raster_height)));
+      [CATransaction begin];
+      [CATransaction setDisableActions:YES];
+      layer.drawableSize = fallback;
+      [CATransaction commit];
+    }
+  }
+
+  const auto start = VideoLatencyFrame::Clock::now();
+  id<CAMetalDrawable> drawable = [layer nextDrawable];
+  const double drawable_wait_ms = std::chrono::duration<double, std::milli>(
+      VideoLatencyFrame::Clock::now() - start).count();
+  if (!drawable) {
+    std::lock_guard lock(frames->mutex);
+    if (epoch == frames->render_epoch) {
+      frames->native_surface_needs_redraw->store(true, std::memory_order_release);
+      frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
+    }
+    return;
+  }
+
+  size_t slot_index = kFrameSlotCount;
+  uint64_t sequence = 0;
+  bool matching_frame_in_flight = false;
+  uint64_t retry_epoch = 0;
+  bool should_abort = false;
+  id<MTLTexture> y_texture = nil;
+  id<MTLTexture> uv_texture = nil;
+  Nv12Color color;
+  VideoLatencyFrame timing;
+  {
+    std::lock_guard lock(frames->mutex);
+    if (epoch != frames->render_epoch || !frames->attached) {
+      return;
+    }
+    // Discard/reselect, window resize, backing-scale change, or surface
+    // invalidation can stale the drawable while nextDrawable was running.
+    if (frames->selected_stream != remote_id ||
+        frames->content_generation != content_generation ||
+        frames->geometry_generation != geometry_generation) {
+      frames->native_surface_needs_redraw->store(true, std::memory_order_release);
+      frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
+      retry_epoch = frames->TryScheduleLocked(true);
+      should_abort = true;
+    } else {
+      slot_index = frames->SelectSlotLocked(
+          remote_id, redraw_cached_frame, matching_frame_in_flight, sequence);
+      if (slot_index != kFrameSlotCount) {
+        const auto& latest = frames->slots[slot_index];
+        if (latest.width != source_width || latest.height != source_height) {
+          frames->native_surface_needs_redraw->store(true, std::memory_order_release);
+          frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
+          retry_epoch = frames->TryScheduleLocked(true);
+          should_abort = true;
+        } else {
+          slot_index = frames->SelectForDrawable(slot_index);
+          auto& slot = frames->slots[slot_index];
+          sequence = slot.sequence;
+          slot.use = SlotUse::in_flight;
+          y_texture = slot.y_texture;
+          uv_texture = slot.uv_texture;
+          timing = slot.timing;
+          color = slot.color;
+          frames->pipeline_state = SharedFrameState::PipelineState::kInFlight;
+          frames->allow_cached_redraw = false;
+          frames->native_surface_needs_redraw->store(false, std::memory_order_release);
+        }
+      } else if (redraw_cached_frame) {
+        frames->pipeline_state = SharedFrameState::PipelineState::kInFlight;
+        frames->allow_cached_redraw = false;
+        frames->native_surface_needs_redraw->store(
+            matching_frame_in_flight, std::memory_order_release);
+      } else {
+        frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
+        should_abort = true;
+      }
+    }
+  }
+  if (should_abort) {
+    // Drop the stale/mismatched drawable and retry immediately if scheduled.
+    DispatchRender(frames, retry_epoch);
+    return;
+  }
+
+  if (slot_index == kFrameSlotCount) {
+    MTLRenderPassDescriptor* clear_pass =
+        [MTLRenderPassDescriptor renderPassDescriptor];
+    clear_pass.colorAttachments[0].texture = drawable.texture;
+    clear_pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    clear_pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    clear_pass.colorAttachments[0].clearColor =
+        MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+    id<MTLCommandBuffer> clear_command = [command_queue commandBuffer];
+    id<MTLRenderCommandEncoder> clear_encoder =
+        [clear_command renderCommandEncoderWithDescriptor:clear_pass];
+    if (clear_command == nil || clear_encoder == nil) {
+      std::lock_guard lock(frames->mutex);
+      if (epoch == frames->render_epoch) {
+        frames->native_surface_needs_redraw->store(true, std::memory_order_release);
+        frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
+      }
+      return;
+    }
+    [clear_encoder endEncoding];
+    std::function<void()> notify;
+    {
+      std::lock_guard lock(frames->mutex);
+      if (epoch == frames->render_epoch) {
+        frames->rendered_stream.assign(remote_id);
+        frames->rendered_content_generation = content_generation;
+        const VideoRenderer::RenderOutcome outcome{VideoRenderer::RenderResult::empty};
+        const bool outcome_changed =
+            frames->latest_outcome.result != outcome.result ||
+            frames->latest_outcome_stream != remote_id ||
+            frames->latest_outcome_generation != content_generation;
+        frames->latest_outcome = outcome;
+        frames->latest_outcome_stream = remote_id;
+        frames->latest_outcome_generation = content_generation;
+        if (outcome_changed) {
+          frames->ui_outcome_dirty = true;
+          notify = frames->notify_ui;
+        }
+      }
+    }
+    std::shared_ptr<SharedFrameState> completion_frames = frames;
+    [clear_command addCompletedHandler:^(id<MTLCommandBuffer>) {
+      OnGpuCompleted(completion_frames, kFrameSlotCount, 0, epoch);
+    }];
+    [clear_command presentDrawable:drawable];
+    [clear_command commit];
+    if (notify) notify();
+    return;
+  }
+
+  MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+  pass.colorAttachments[0].texture = drawable.texture;
+  // The full-NDC opaque triangle strip overwrites every pixel of the drawable
+  // (letterboxing is composited outside the drawable via kCAGravityResizeAspect),
+  // so MTLLoadActionDontCare avoids redundant TBDR clear bandwidth.
+  constexpr bool kFullDrawableOpaqueCover = true;
+  pass.colorAttachments[0].loadAction =
+      kFullDrawableOpaqueCover ? MTLLoadActionDontCare : MTLLoadActionClear;
+  pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+  if (!kFullDrawableOpaqueCover) {
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+  }
+
+  id<MTLCommandBuffer> command_buffer = [command_queue commandBuffer];
+  id<MTLRenderCommandEncoder> encoder =
+      [command_buffer renderCommandEncoderWithDescriptor:pass];
+  if (command_buffer == nil || encoder == nil) {
+    std::lock_guard lock(frames->mutex);
+    auto& slot = frames->slots[slot_index];
+    if (slot.sequence == sequence && slot.use == SlotUse::in_flight) {
+      slot.use = SlotUse::available;
+    }
+    if (epoch == frames->render_epoch) {
+      frames->native_surface_needs_redraw->store(true, std::memory_order_release);
+      frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
+    }
+    return;
+  }
+
+  [encoder setRenderPipelineState:pipeline];
+  [encoder setFragmentBytes:&color length:sizeof(color) atIndex:0];
+  [encoder setFragmentTexture:y_texture atIndex:0];
+  [encoder setFragmentTexture:uv_texture atIndex:1];
+  [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip
+              vertexStart:0
+              vertexCount:4];
+  [encoder endEncoding];
+
+  std::function<void()> notify;
+  {
+    std::lock_guard lock(frames->mutex);
+    if (epoch == frames->render_epoch) {
+      frames->rendered_stream.assign(remote_id);
+      frames->rendered_content_generation = content_generation;
+      const VideoRenderer::RenderOutcome outcome{
+          VideoRenderer::RenderResult::rendered, source_width, source_height, sequence};
+      const bool outcome_changed =
+          frames->latest_outcome.result != outcome.result ||
+          frames->latest_outcome.width != outcome.width ||
+          frames->latest_outcome.height != outcome.height ||
+          frames->latest_outcome_stream != remote_id ||
+          frames->latest_outcome_generation != content_generation;
+      frames->latest_outcome = outcome;
+      frames->latest_outcome_stream = remote_id;
+      frames->latest_outcome_generation = content_generation;
+      if (sequence != 0 && frames->last_counted_sequence != sequence) {
+        frames->last_counted_sequence = sequence;
+        ++frames->presented_since_sync;
+      }
+      if (outcome_changed) {
+        frames->ui_outcome_dirty = true;
+        notify = frames->notify_ui;
+      }
+    }
+  }
+
+  std::shared_ptr<SharedFrameState> completion_frames = frames;
+  [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+    OnGpuCompleted(completion_frames, slot_index, sequence, epoch);
+    // Some macOS/display environments return zero for every presentedTime,
+    // even while the video is visible. Keep a labelled GPU-end estimate so
+    // that missing presentation feedback does not leave latency blank. A
+    // real presentedTime takes precedence in VideoLatencyStats. Never use
+    // callback arrival time, which can be delayed by seconds.
+    const auto now = VideoLatencyFrame::Clock::now();
+    const double gpu_end = completed.GPUEndTime;
+    const auto rendered_at = VideoLatencyFrame::FromHostTime(
+        gpu_end, CACurrentMediaTime(), now);
+    const bool gpu_completed =
+        completed.status == MTLCommandBufferStatusCompleted;
+    if (gpu_completed && visible_at_submit) {
+      timing.MarkStage(VideoFrameStage::gpu_completed, now);
+    }
+    if (gpu_completed && visible_at_submit && rendered_at) {
+      timing.MarkEstimated(*rendered_at);
+    }
+  }];
+  [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+    // presentedTime uses the Core Animation host clock. Translate its age
+    // into our steady clock, excluding callback scheduling delay. Capturing
+    // timing by value keeps this safe after a session/renderer is destroyed.
+    const double presented_time = presented.presentedTime;
+    const auto now = VideoLatencyFrame::Clock::now();
+    const double host_now = CACurrentMediaTime();
+    const auto presented_at = VideoLatencyFrame::FromHostTime(
+        presented_time, host_now, now);
+    if (visible_at_submit && presented_at) {
+      timing.MarkPresented(*presented_at);
+    }
+  }];
+  [command_buffer presentDrawable:drawable];
+  timing.MarkStage(VideoFrameStage::committed, VideoLatencyFrame::Clock::now(),
+                   drawable_wait_ms);
+  [command_buffer commit];
+  if (notify) notify();
+}
+
+void DispatchRender(const std::shared_ptr<SharedFrameState>& frames,
+                    uint64_t epoch) {
+  if (epoch == 0 || !frames || frames->render_queue == nil) return;
+  std::shared_ptr<SharedFrameState> state = frames;
+  dispatch_async(frames->render_queue, ^{
+    @autoreleasepool {
+      ExecuteRenderOnQueue(state, epoch);
+    }
+  });
+}
 
 bool AllocateSlot(id<MTLDevice> device, FrameSlot& slot, int width,
                   int height) {
@@ -928,20 +1386,8 @@ struct MacMetalVideoRenderer::Impl {
   NSLayoutConstraint* video_top = nil;
   NSTitlebarAccessoryViewController* title_accessory_controller = nil;
   CAMetalLayer* metal_layer = nil;
-  struct DrawableRequest {
-    std::mutex mutex;
-    id<CAMetalDrawable> drawable = nil;
-    double wait_ms = 0;
-    bool complete = false;
-    bool cancelled = false;
-  };
-  std::shared_ptr<DrawableRequest> drawable_request;
-  std::function<void()> drawable_ready;
+  double last_top_inset_points = 0.0;
   std::atomic<bool> attached{false};
-  std::string rendered_stream;
-  uint64_t rendered_content_generation = 0;
-  std::shared_ptr<std::atomic<bool>> native_surface_needs_redraw =
-      std::make_shared<std::atomic<bool>>(true);
   std::atomic<bool> native_path_logged{false};
   std::atomic<bool> native_fallback_logged{false};
 
@@ -1011,7 +1457,18 @@ struct MacMetalVideoRenderer::Impl {
         const char* message = pipeline_error.localizedDescription.UTF8String;
         LOG_ERROR("Metal NV12 pipeline creation failed: {}",
                   message ? message : "unknown error");
+        return;
       }
+
+      dispatch_queue_attr_t queue_attr =
+          dispatch_queue_attr_make_with_autorelease_frequency(
+              dispatch_queue_attr_make_with_qos_class(
+                  DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0),
+              DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+      frames->command_queue = command_queue;
+      frames->pipeline = pipeline;
+      frames->render_queue =
+          dispatch_queue_create("io.crossdeck.metal.render", queue_attr);
     }
   }
 
@@ -1026,76 +1483,50 @@ struct MacMetalVideoRenderer::Impl {
   }
 
   bool Ready() const {
-    return device != nil && command_queue != nil && pipeline != nil;
+    return device != nil && command_queue != nil && pipeline != nil &&
+           frames && frames->render_queue != nil;
   }
 
-  // Wait off the AppKit thread during Space transitions so nextDrawable never
-  // stalls input, then notify the scheduler directly without an extra
-  // main-queue hop. Only one request can be outstanding.
-  void RequestDrawable() {
-    if (drawable_request) return;
-    drawable_request = std::make_shared<DrawableRequest>();
-    std::weak_ptr<DrawableRequest> weak_request = drawable_request;
-    CAMetalLayer* layer = metal_layer;
-    const auto notify = drawable_ready;
-    const auto dirty = native_surface_needs_redraw;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-      @autoreleasepool {
-        const auto start = VideoLatencyFrame::Clock::now();
-        id<CAMetalDrawable> drawable = [layer nextDrawable];
-        const double elapsed = std::chrono::duration<double, std::milli>(
-            VideoLatencyFrame::Clock::now() - start).count();
-        bool should_notify = false;
-        if (auto request = weak_request.lock()) {
-          std::lock_guard lock(request->mutex);
-          if (!request->cancelled) {
-            request->drawable = drawable;
-            request->wait_ms = elapsed;
-            request->complete = true;
-            dirty->store(true, std::memory_order_release);
-            should_notify = drawable != nil && static_cast<bool>(notify);
-          }
-        }
-        if (should_notify) notify();
-      }
-    });
-  }
-
-  id<CAMetalDrawable> TakeRequestedDrawable(double& wait_ms) {
-    if (drawable_request) {
-      id<CAMetalDrawable> drawable = nil;
-      double elapsed = 0;
-      {
-        std::lock_guard lock(drawable_request->mutex);
-        if (!drawable_request->complete) return nil;
-        drawable = drawable_request->drawable;
-        elapsed = drawable_request->wait_ms;
-        drawable_request->drawable = nil;
-      }
-      drawable_request.reset();
-      const CGSize size = metal_layer.drawableSize;
-      if (drawable && drawable.texture.width == size.width &&
-          drawable.texture.height == size.height) {
-        wait_ms = elapsed;
-        return drawable;
-      }
-    }
-    RequestDrawable();
-    return nil;
+  bool IsSurfaceVisibleOnMainThread() const {
+    if (video_view == nil) return false;
+    NSWindow* window = video_view.window;
+    return window != nil && window.isVisible && !window.isMiniaturized &&
+           !video_view.isHiddenOrHasHiddenAncestor &&
+           (window.occlusionState & NSWindowOcclusionStateVisible) != 0;
   }
 
   void DetachViews() {
     @autoreleasepool {
       attached.store(false, std::memory_order_release);
-      if (drawable_request) {
-        std::lock_guard lock(drawable_request->mutex);
-        drawable_request->cancelled = true;
-        drawable_request->drawable = nil;
+      if (frames) {
+        std::lock_guard lock(frames->mutex);
+        ++frames->render_epoch;
+        ++frames->geometry_generation;
+        frames->attached = false;
+        frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
+        frames->metal_layer = nil;
+        frames->notify_ui = {};
+        frames->surface_visible = false;
+        frames->raster_width = 0.0;
+        frames->raster_height = 0.0;
+        frames->rendered_stream.clear();
+        frames->rendered_content_generation = 0;
+        frames->latest_outcome = {};
+        frames->latest_outcome_stream.clear();
+        frames->latest_outcome_generation = 0;
+        frames->last_counted_sequence = 0;
+        frames->presented_since_sync = 0;
+        frames->ui_outcome_dirty = false;
+        frames->allow_cached_redraw = true;
+        frames->native_surface_needs_redraw->store(true, std::memory_order_release);
       }
-      drawable_request.reset();
-      drawable_ready = {};
       NSWindow* window = slint_view.window;
-      ((CrossDeskStreamTitleView*)title_accessory_controller.view).resizeVideoHandler = nil;
+      if (title_accessory_controller != nil) {
+        auto* title = static_cast<CrossDeskStreamTitleView*>(
+            title_accessory_controller.view);
+        title.resizeVideoHandler = nil;
+        title.surfaceInvalidationHandler = nil;
+      }
       if (video_view != nil) {
         [video_view removeFromSuperview];
       }
@@ -1119,28 +1550,17 @@ struct MacMetalVideoRenderer::Impl {
       video_view = nil;
       slint_view = nil;
       metal_layer = nil;
-      rendered_stream.clear();
-      rendered_content_generation = 0;
-      native_surface_needs_redraw->store(true, std::memory_order_release);
+      last_top_inset_points = 0.0;
     }
   }
 
-  MacMetalVideoRenderer::RenderResult MissingDrawableResult() const {
-    native_surface_needs_redraw->store(true, std::memory_order_release);
-    NSWindow* window = slint_view.window;
-    if (window == nil || !window.isVisible || window.isMiniaturized) {
-      return MacMetalVideoRenderer::RenderResult::idle;
-    }
-    return MacMetalVideoRenderer::RenderResult::failed;
-  }
-
-  void RestoreVideoViewOrder() {
+  bool RestoreVideoViewOrder() {
     if (slint_view == nil || video_view == nil) {
-      return;
+      return false;
     }
     NSView* parent = slint_view.superview;
     if (parent == nil || video_view.superview != parent) {
-      return;
+      return false;
     }
 
     NSArray<NSView*>* siblings = parent.subviews;
@@ -1148,7 +1568,7 @@ struct MacMetalVideoRenderer::Impl {
     const NSUInteger slint_index = [siblings indexOfObjectIdenticalTo:slint_view];
     if (video_index != NSNotFound && slint_index != NSNotFound &&
         video_index + 1 == slint_index) {
-      return;
+      return false;
     }
 
     // AppKit may insert an appearance material view between these siblings
@@ -1157,10 +1577,12 @@ struct MacMetalVideoRenderer::Impl {
     [parent addSubview:video_view
              positioned:NSWindowBelow
              relativeTo:slint_view];
-    native_surface_needs_redraw->store(true, std::memory_order_release);
+    return true;
   }
 
-  CGSize UpdateVideoGeometry(double top_inset_points) {
+  CGSize UpdateVideoGeometry(double top_inset_points, bool* changed = nullptr) {
+    last_top_inset_points = top_inset_points;
+    if (changed) *changed = false;
     if (slint_view == nil || video_view == nil || metal_layer == nil) {
       return CGSizeZero;
     }
@@ -1168,19 +1590,23 @@ struct MacMetalVideoRenderer::Impl {
     if (parent == nil) {
       return CGSizeZero;
     }
-    RestoreVideoViewOrder();
+    bool geometry_dirty = RestoreVideoViewOrder();
 
     const CGFloat inset = std::clamp<CGFloat>(
         top_inset_points, 0.0, NSHeight(slint_view.bounds));
     if (video_top.constant != inset) {
       video_top.constant = inset;
       [parent layoutSubtreeIfNeeded];
-      native_surface_needs_redraw->store(true, std::memory_order_release);
+      geometry_dirty = true;
     }
 
     const CGFloat scale = std::max<CGFloat>(
         1.0, slint_view.window ? slint_view.window.backingScaleFactor : 1.0);
-    metal_layer.contentsScale = scale;
+    if (metal_layer.contentsScale != scale) {
+      metal_layer.contentsScale = scale;
+      geometry_dirty = true;
+    }
+    if (changed) *changed = geometry_dirty;
     const NSSize limit = [video_view updateViewport];
     return CGSizeMake(limit.width * scale, limit.height * scale);
   }
@@ -1203,19 +1629,24 @@ bool MacMetalVideoRenderer::SetSelectedStream(std::string remote_id) {
   if (!impl_) {
     return false;
   }
-  std::lock_guard lock(impl_->frames->mutex);
-  if (impl_->frames->selected_stream == remote_id) {
-    return false;
-  }
-  impl_->frames->selected_stream = std::move(remote_id);
-  ++impl_->frames->content_generation;
-  for (auto& slot : impl_->frames->slots) {
-    if (slot.use == SlotUse::pending) {
-      slot.use = SlotUse::available;
+  uint64_t dispatch_epoch = 0;
+  {
+    std::lock_guard lock(impl_->frames->mutex);
+    if (impl_->frames->selected_stream == remote_id) {
+      return false;
     }
+    impl_->frames->selected_stream = std::move(remote_id);
+    ++impl_->frames->content_generation;
+    for (auto& slot : impl_->frames->slots) {
+      if (slot.use == SlotUse::pending) {
+        slot.use = SlotUse::available;
+      }
+    }
+    impl_->frames->native_surface_needs_redraw->store(true,
+                                                      std::memory_order_release);
+    dispatch_epoch = impl_->frames->TryScheduleLocked(true);
   }
-  impl_->native_surface_needs_redraw->store(true,
-                                            std::memory_order_release);
+  DispatchRender(impl_->frames, dispatch_epoch);
   return true;
 }
 
@@ -1223,26 +1654,31 @@ void MacMetalVideoRenderer::DiscardStream(std::string_view remote_id) {
   if (!impl_ || remote_id.empty()) {
     return;
   }
-  std::lock_guard lock(impl_->frames->mutex);
-  bool discarded = false;
-  for (auto& slot : impl_->frames->slots) {
-    if (!slot.valid || slot.remote_id != remote_id) {
-      continue;
+  uint64_t dispatch_epoch = 0;
+  {
+    std::lock_guard lock(impl_->frames->mutex);
+    bool discarded = false;
+    for (auto& slot : impl_->frames->slots) {
+      if (!slot.valid || slot.remote_id != remote_id) {
+        continue;
+      }
+      slot.valid = false;
+      if (slot.use == SlotUse::pending) {
+        slot.use = SlotUse::available;
+        slot.ReleaseResources();
+      } else if (slot.use == SlotUse::available) {
+        slot.ReleaseResources();
+      }
+      discarded = true;
     }
-    slot.valid = false;
-    if (slot.use == SlotUse::pending) {
-      slot.use = SlotUse::available;
-      slot.ReleaseResources();
-    } else if (slot.use == SlotUse::available) {
-      slot.ReleaseResources();
+    if (discarded || impl_->frames->selected_stream == remote_id) {
+      ++impl_->frames->content_generation;
+      impl_->frames->native_surface_needs_redraw->store(
+          true, std::memory_order_release);
+      dispatch_epoch = impl_->frames->TryScheduleLocked(true);
     }
-    discarded = true;
   }
-  if (discarded || impl_->frames->selected_stream == remote_id) {
-    ++impl_->frames->content_generation;
-    impl_->native_surface_needs_redraw->store(true,
-                                              std::memory_order_release);
-  }
+  DispatchRender(impl_->frames, dispatch_epoch);
 }
 
 MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNv12(std::string_view remote_id,
@@ -1334,42 +1770,47 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNativeFrame(
   }
 
   auto& frames = *impl_->frames;
-  std::lock_guard lock(frames.mutex);
-  if (frames.selected_stream != remote_id) {
-    CFRelease(y_cv_texture);
-    CFRelease(uv_cv_texture);
-    return SubmitResult::not_selected;
-  }
+  uint64_t dispatch_epoch = 0;
+  {
+    std::lock_guard lock(frames.mutex);
+    if (frames.selected_stream != remote_id) {
+      CFRelease(y_cv_texture);
+      CFRelease(uv_cv_texture);
+      return SubmitResult::not_selected;
+    }
 
-  FrameSlot* target = frames.WritableSlot();
-  if (!target) {
-    CFRelease(y_cv_texture);
-    CFRelease(uv_cv_texture);
-    timing.MarkStage(VideoFrameStage::busy);
-    return SubmitResult::dropped;
-  }
+    FrameSlot* target = frames.WritableSlot();
+    if (!target) {
+      CFRelease(y_cv_texture);
+      CFRelease(uv_cv_texture);
+      timing.MarkStage(VideoFrameStage::busy);
+      return SubmitResult::dropped;
+    }
 
-  if (target->use == SlotUse::pending) {
-    target->timing.MarkStage(VideoFrameStage::replaced);
+    if (target->use == SlotUse::pending) {
+      target->timing.MarkStage(VideoFrameStage::replaced);
+    }
+    target->ReleaseResources();
+    target->y_cv_texture = y_cv_texture;
+    target->uv_cv_texture = uv_cv_texture;
+    target->y_texture = y_texture;
+    target->uv_texture = uv_texture;
+    target->native_frame = std::move(retained);
+    CFTypeRef matrix = CVBufferCopyAttachment(pixel_buffer, kCVImageBufferYCbCrMatrixKey, nullptr);
+    target->color = {pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                     matrix && CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)};
+    if (matrix) CFRelease(matrix);
+    target->width = width;
+    target->height = height;
+    target->remote_id.assign(remote_id);
+    target->sequence = frames.next_sequence++;
+    target->timing = timing;
+    target->use = SlotUse::pending;
+    target->valid = true;
+    timing.MarkStage(VideoFrameStage::accepted);
+    dispatch_epoch = frames.TryScheduleLocked(false);
   }
-  target->ReleaseResources();
-  target->y_cv_texture = y_cv_texture;
-  target->uv_cv_texture = uv_cv_texture;
-  target->y_texture = y_texture;
-  target->uv_texture = uv_texture;
-  target->native_frame = std::move(retained);
-  CFTypeRef matrix = CVBufferCopyAttachment(pixel_buffer, kCVImageBufferYCbCrMatrixKey, nullptr);
-  target->color = {pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                   matrix && CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)};
-  if (matrix) CFRelease(matrix);
-  target->width = width;
-  target->height = height;
-  target->remote_id.assign(remote_id);
-  target->sequence = frames.next_sequence++;
-  target->timing = timing;
-  target->use = SlotUse::pending;
-  target->valid = true;
-  timing.MarkStage(VideoFrameStage::accepted);
+  DispatchRender(impl_->frames, dispatch_epoch);
   if (!impl_->native_path_logged.exchange(true, std::memory_order_acq_rel)) {
     LOG_INFO("macOS VideoToolbox-to-Metal native NV12 path enabled");
   }
@@ -1390,59 +1831,64 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNv12Internal(
   }
 
   auto& frames = *impl_->frames;
-  std::lock_guard lock(frames.mutex);
-  if (frames.selected_stream != remote_id) {
-    return SubmitResult::not_selected;
-  }
-  if (data == nullptr || width <= 0 || height <= 0 || (width & 1) != 0 ||
-      (height & 1) != 0) {
-    return SubmitResult::failed;
-  }
-  const size_t y_size = static_cast<size_t>(width) * height;
-  const size_t required_size = y_size + y_size / 2;
-  if (size < required_size) {
-    return SubmitResult::failed;
-  }
-
-  if (!replace_pending) {
-    for (const auto& slot : frames.slots) {
-      if (slot.valid && slot.remote_id == remote_id && slot.use != SlotUse::available)
-        return SubmitResult::dropped;
+  uint64_t dispatch_epoch = 0;
+  {
+    std::lock_guard lock(frames.mutex);
+    if (frames.selected_stream != remote_id) {
+      return SubmitResult::not_selected;
     }
-  }
-  FrameSlot* target = frames.WritableSlot();
-  if (target == nullptr) {
-    timing.MarkStage(VideoFrameStage::busy);
-    return SubmitResult::dropped;
-  }
-  const VideoLatencyFrame replaced_timing =
-      target->use == SlotUse::pending ? target->timing : VideoLatencyFrame{};
-  if (!AllocateSlot(impl_->device, *target, width, height)) {
-    // A resize can release the previous textures before allocation fails.
-    target->use = SlotUse::available;
+    if (data == nullptr || width <= 0 || height <= 0 || (width & 1) != 0 ||
+        (height & 1) != 0) {
+      return SubmitResult::failed;
+    }
+    const size_t y_size = static_cast<size_t>(width) * height;
+    const size_t required_size = y_size + y_size / 2;
+    if (size < required_size) {
+      return SubmitResult::failed;
+    }
+
+    if (!replace_pending) {
+      for (const auto& slot : frames.slots) {
+        if (slot.valid && slot.remote_id == remote_id && slot.use != SlotUse::available)
+          return SubmitResult::dropped;
+      }
+    }
+    FrameSlot* target = frames.WritableSlot();
+    if (target == nullptr) {
+      timing.MarkStage(VideoFrameStage::busy);
+      return SubmitResult::dropped;
+    }
+    const VideoLatencyFrame replaced_timing =
+        target->use == SlotUse::pending ? target->timing : VideoLatencyFrame{};
+    if (!AllocateSlot(impl_->device, *target, width, height)) {
+      // A resize can release the previous textures before allocation fails.
+      target->use = SlotUse::available;
+      replaced_timing.MarkStage(VideoFrameStage::replaced);
+      return SubmitResult::failed;
+    }
     replaced_timing.MarkStage(VideoFrameStage::replaced);
-    return SubmitResult::failed;
-  }
-  replaced_timing.MarkStage(VideoFrameStage::replaced);
 
-  auto* y_destination = static_cast<uint8_t*>(target->y_buffer.contents);
-  auto* uv_destination = static_cast<uint8_t*>(target->uv_buffer.contents);
-  const uint8_t* uv_source = data + y_size;
-  for (int row = 0; row < height; ++row) {
-    std::memcpy(y_destination + static_cast<size_t>(row) * target->y_stride,
-                data + static_cast<size_t>(row) * width, width);
-  }
-  for (int row = 0; row < height / 2; ++row) {
-    std::memcpy(uv_destination + static_cast<size_t>(row) * target->uv_stride,
-                uv_source + static_cast<size_t>(row) * width, width);
-  }
+    auto* y_destination = static_cast<uint8_t*>(target->y_buffer.contents);
+    auto* uv_destination = static_cast<uint8_t*>(target->uv_buffer.contents);
+    const uint8_t* uv_source = data + y_size;
+    for (int row = 0; row < height; ++row) {
+      std::memcpy(y_destination + static_cast<size_t>(row) * target->y_stride,
+                  data + static_cast<size_t>(row) * width, width);
+    }
+    for (int row = 0; row < height / 2; ++row) {
+      std::memcpy(uv_destination + static_cast<size_t>(row) * target->uv_stride,
+                  uv_source + static_cast<size_t>(row) * width, width);
+    }
 
-  target->remote_id.assign(remote_id);
-  target->sequence = frames.next_sequence++;
-  target->timing = timing;
-  target->use = SlotUse::pending;
-  target->valid = true;
-  timing.MarkStage(VideoFrameStage::accepted);
+    target->remote_id.assign(remote_id);
+    target->sequence = frames.next_sequence++;
+    target->timing = timing;
+    target->use = SlotUse::pending;
+    target->valid = true;
+    timing.MarkStage(VideoFrameStage::accepted);
+    dispatch_epoch = frames.TryScheduleLocked(false);
+  }
+  DispatchRender(impl_->frames, dispatch_epoch);
   return SubmitResult::submitted;
 }
 
@@ -1478,7 +1924,6 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
     if (!has_metal_overlay) return false;
 
     impl_->DetachViews();
-    impl_->drawable_ready = std::move(drawable_ready);
     if (main_window) ConfigureStreamWindowChrome(window);
     impl_->slint_view = requested_view;
     impl_->slint_view.wantsLayer = YES;
@@ -1494,11 +1939,12 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
     impl_->metal_layer.framebufferOnly = YES;
     impl_->metal_layer.opaque = YES;
     impl_->metal_layer.backgroundColor = NSColor.blackColor.CGColor;
-    // Two drawables keep one frame in the compositor while the next renders.
-    // The default of three lets a slow GPU frame sit an extra display interval
-    // before it reaches the screen, which is pure added latency for live video.
-    impl_->metal_layer.maximumDrawableCount = 2;
-    impl_->metal_layer.displaySyncEnabled = YES;
+    // Skip VSync wait for immediate presentation and use triple buffering with
+    // non-blocking timeout so nextDrawable never stalls bursts or occluded windows.
+    impl_->metal_layer.maximumDrawableCount = 3;
+    impl_->metal_layer.displaySyncEnabled = NO;
+    impl_->metal_layer.allowsNextDrawableTimeout = YES;
+    impl_->metal_layer.presentsWithTransaction = NO;
 
     NSView* video = impl_->video_view;
     if (main_window) {
@@ -1520,25 +1966,68 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
     if (main_window) {
       impl_->title_accessory_controller = InstallStreamTitlebar(window);
       auto* title_view = static_cast<CrossDeskStreamTitleView*>(impl_->title_accessory_controller.view);
-      const auto surface_dirty_flag = impl_->native_surface_needs_redraw;
+      const auto frames = impl_->frames;
       title_view.surfaceInvalidationHandler = ^{
-        surface_dirty_flag->store(true, std::memory_order_release);
+        std::function<void()> notify;
+        {
+          std::lock_guard lock(frames->mutex);
+          ++frames->geometry_generation;
+          frames->allow_cached_redraw = true;
+          frames->native_surface_needs_redraw->store(
+              true, std::memory_order_release);
+          notify = frames->notify_ui;
+        }
+        if (notify) notify();
       };
       title_view.resizeVideoHandler = ^(NSWindow* resized_window) {
-        // Native zoom runs a nested AppKit loop. Resize notifications continue
-        // while the usual main-queue wakeup for a decoded frame is waiting.
-        if (impl_->rendered_stream.empty() || resized_window.isMiniaturized ||
+        // Native zoom runs a nested AppKit loop. Update geometry on the main
+        // thread and trigger an async render without blocking AppKit.
+        if (resized_window.isMiniaturized ||
             !(resized_window.occlusionState & NSWindowOcclusionStateVisible)) return;
-        const CGSize size = impl_->metal_layer.drawableSize;
-        DrawFrame(impl_->rendered_stream, size.width, size.height, false);
+        bool geometry_dirty = false;
+        const CGSize raster_limit = impl_->UpdateVideoGeometry(
+            impl_->last_top_inset_points, &geometry_dirty);
+        uint64_t dispatch_epoch = 0;
+        {
+          std::lock_guard lock(impl_->frames->mutex);
+          if (impl_->frames->rendered_stream.empty()) return;
+          const bool size_changed =
+              std::abs(impl_->frames->raster_width - raster_limit.width) >= 1.0 ||
+              std::abs(impl_->frames->raster_height - raster_limit.height) >= 1.0;
+          if (geometry_dirty || size_changed) {
+            ++impl_->frames->geometry_generation;
+            impl_->frames->native_surface_needs_redraw->store(
+                true, std::memory_order_release);
+          }
+          impl_->frames->raster_width = raster_limit.width;
+          impl_->frames->raster_height = raster_limit.height;
+          impl_->frames->surface_visible = true;
+          dispatch_epoch = impl_->frames->TryScheduleLocked(false);
+        }
+        DispatchRender(impl_->frames, dispatch_epoch);
       };
     }
     impl_->RestoreVideoViewOrder();
-    impl_->UpdateVideoGeometry(0.0);
-    impl_->native_surface_needs_redraw->store(true,
-                                              std::memory_order_release);
+    const CGSize raster_limit = impl_->UpdateVideoGeometry(0.0);
+    const bool visible = impl_->IsSurfaceVisibleOnMainThread();
     const bool attached = impl_->video_view.superview != nil;
+    uint64_t dispatch_epoch = 0;
+    {
+      std::lock_guard lock(impl_->frames->mutex);
+      ++impl_->frames->render_epoch;
+      ++impl_->frames->geometry_generation;
+      impl_->frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
+      impl_->frames->attached = attached;
+      impl_->frames->metal_layer = attached ? impl_->metal_layer : nil;
+      impl_->frames->notify_ui = std::move(drawable_ready);
+      impl_->frames->raster_width = raster_limit.width;
+      impl_->frames->raster_height = raster_limit.height;
+      impl_->frames->surface_visible = visible;
+      impl_->frames->native_surface_needs_redraw->store(true, std::memory_order_release);
+      dispatch_epoch = impl_->frames->TryScheduleLocked(true);
+    }
     impl_->attached.store(attached, std::memory_order_release);
+    DispatchRender(impl_->frames, dispatch_epoch);
     return attached;
   }
 }
@@ -1585,8 +2074,13 @@ bool MacMetalVideoRenderer::NeedsSurfaceRedraw() const {
     }
   }
 
-  return impl_->native_surface_needs_redraw->load(
-      std::memory_order_acquire);
+  if (impl_->frames->native_surface_needs_redraw->load(
+          std::memory_order_acquire)) {
+    return true;
+  }
+  std::lock_guard lock(impl_->frames->mutex);
+  return impl_->frames->ui_outcome_dirty ||
+         impl_->frames->presented_since_sync > 0;
 }
 
 MacMetalVideoRenderer::RenderOutcome MacMetalVideoRenderer::RenderLatest(
@@ -1596,230 +2090,48 @@ MacMetalVideoRenderer::RenderOutcome MacMetalVideoRenderer::RenderLatest(
   }
 
   @autoreleasepool {
-    const CGSize raster_limit = impl_->UpdateVideoGeometry(top_inset_points);
-    return DrawFrame(remote_id, raster_limit.width, raster_limit.height, true);
+    bool geometry_dirty = false;
+    const CGSize raster_limit =
+        impl_->UpdateVideoGeometry(top_inset_points, &geometry_dirty);
+    const bool visible = impl_->IsSurfaceVisibleOnMainThread();
+    uint64_t dispatch_epoch = 0;
+    RenderOutcome outcome{RenderResult::idle};
+    {
+      std::lock_guard lock(impl_->frames->mutex);
+      const bool geometry_changed =
+          geometry_dirty ||
+          std::abs(impl_->frames->raster_width - raster_limit.width) >= 1.0 ||
+          std::abs(impl_->frames->raster_height - raster_limit.height) >= 1.0 ||
+          (!impl_->frames->surface_visible && visible);
+      impl_->frames->raster_width = raster_limit.width;
+      impl_->frames->raster_height = raster_limit.height;
+      impl_->frames->surface_visible = visible;
+      if (geometry_changed) {
+        ++impl_->frames->geometry_generation;
+        impl_->frames->native_surface_needs_redraw->store(
+            true, std::memory_order_release);
+      }
+      if (impl_->frames->selected_stream == remote_id) {
+        dispatch_epoch = impl_->frames->TryScheduleLocked(true);
+        if (impl_->frames->latest_outcome_stream == remote_id &&
+            impl_->frames->latest_outcome_generation ==
+                impl_->frames->content_generation) {
+          outcome = impl_->frames->latest_outcome;
+          impl_->frames->ui_outcome_dirty = false;
+        }
+      }
+    }
+    DispatchRender(impl_->frames, dispatch_epoch);
+    return outcome;
   }
 }
 
-MacMetalVideoRenderer::RenderOutcome MacMetalVideoRenderer::DrawFrame(
-    std::string_view remote_id, double raster_width, double raster_height,
-    bool allow_cached_frame) {
-  if (raster_width <= 0 || raster_height <= 0) return {RenderResult::idle};
-  @autoreleasepool {
-    const bool stream_changed = impl_->rendered_stream != remote_id;
-    size_t slot_index = kFrameSlotCount;
-    uint64_t sequence = 0;
-    int source_width = 0;
-    int source_height = 0;
-    bool matching_frame_in_flight = false;
-    uint64_t content_generation = 0;
-    bool redraw_cached_frame = false;
-    // Called only while holding frames->mutex. Select again after nextDrawable:
-    // a decoder callback may replace the pending slot while that call waits.
-    const auto select_latest = [&] {
-      slot_index = kFrameSlotCount;
-      sequence = 0;
-      matching_frame_in_flight = false;
-      for (size_t index = 0; index < impl_->frames->slots.size(); ++index) {
-        const auto& slot = impl_->frames->slots[index];
-        matching_frame_in_flight |= slot.valid &&
-            slot.use == SlotUse::in_flight && slot.remote_id == remote_id;
-        if (slot.valid && slot.use == SlotUse::pending &&
-            slot.remote_id == remote_id && slot.sequence > sequence) {
-          slot_index = index;
-          sequence = slot.sequence;
-        }
-      }
-      if (slot_index == kFrameSlotCount && redraw_cached_frame) {
-        for (size_t index = 0; index < impl_->frames->slots.size(); ++index) {
-          const auto& slot = impl_->frames->slots[index];
-          if (slot.valid && slot.use == SlotUse::available &&
-              slot.remote_id == remote_id &&
-              (slot_index == kFrameSlotCount || slot.sequence > sequence)) {
-            slot_index = index;
-            sequence = slot.sequence;
-          }
-        }
-      }
-    };
-    {
-      std::lock_guard lock(impl_->frames->mutex);
-      if (impl_->frames->selected_stream != remote_id) {
-        return {RenderResult::idle};
-      }
-      content_generation = impl_->frames->content_generation;
-      redraw_cached_frame = allow_cached_frame && (stream_changed ||
-          impl_->native_surface_needs_redraw->load(std::memory_order_acquire) ||
-          impl_->rendered_content_generation != content_generation);
-      select_latest();
-      if (slot_index == kFrameSlotCount && !redraw_cached_frame) {
-        return {RenderResult::idle};
-      }
-      if (slot_index != kFrameSlotCount) {
-        source_width = impl_->frames->slots[slot_index].width;
-        source_height = impl_->frames->slots[slot_index].height;
-      }
-    }
-
-    // Keep letterboxing in the compositor. It can scale the last presented
-    // image with the window even while the remote desktop is idle.
-    if (source_width > 0 && source_height > 0) {
-      const CGFloat scale = std::min<CGFloat>({1, raster_width / source_width,
-                                               raster_height / source_height});
-      const CGSize size = CGSizeMake(std::max<CGFloat>(1, std::round(source_width * scale)),
-                                     std::max<CGFloat>(1, std::round(source_height * scale)));
-      if (!CGSizeEqualToSize(impl_->metal_layer.drawableSize, size))
-        impl_->metal_layer.drawableSize = size;
-    }
-    double drawable_wait_ms = 0;
-    id<CAMetalDrawable> drawable = nil;
-    if (impl_->drawable_request ||
-        IsStreamWindowFullscreenTransitioning((__bridge void*)impl_->slint_view)) {
-      drawable = impl_->TakeRequestedDrawable(drawable_wait_ms);
-      if (!drawable) return {RenderResult::idle};
-    } else {
-      const auto start = VideoLatencyFrame::Clock::now();
-      drawable = [impl_->metal_layer nextDrawable];
-      drawable_wait_ms = std::chrono::duration<double, std::milli>(
-          VideoLatencyFrame::Clock::now() - start).count();
-      if (!drawable) return {impl_->MissingDrawableResult()};
-    }
-
-    id<MTLTexture> y_texture = nil;
-    id<MTLTexture> uv_texture = nil;
-    Nv12Color color;
-    VideoLatencyFrame timing;
-    {
-      std::lock_guard lock(impl_->frames->mutex);
-      // Discard/reselect can invalidate a stream even if its name is reused.
-      // Never carry the old stream's clear or texture into the new generation.
-      if (impl_->frames->selected_stream != remote_id ||
-          impl_->frames->content_generation != content_generation) {
-        impl_->native_surface_needs_redraw->store(true,
-                                                 std::memory_order_release);
-        return {RenderResult::idle};
-      }
-      select_latest();
-      if (slot_index != kFrameSlotCount) {
-        const auto& latest = impl_->frames->slots[slot_index];
-        if (latest.width != source_width || latest.height != source_height) {
-          impl_->native_surface_needs_redraw->store(true, std::memory_order_release);
-          return {RenderResult::idle};
-        }
-        slot_index = impl_->frames->SelectForDrawable(slot_index);
-        auto& slot = impl_->frames->slots[slot_index];
-        sequence = slot.sequence;
-        slot.use = SlotUse::in_flight;
-        y_texture = slot.y_texture;
-        uv_texture = slot.uv_texture;
-        timing = slot.timing;
-        color = slot.color;
-      }
-    }
-    if (slot_index == kFrameSlotCount) {
-      if (!redraw_cached_frame) return {RenderResult::idle};
-      MTLRenderPassDescriptor* clear_pass =
-          [MTLRenderPassDescriptor renderPassDescriptor];
-      clear_pass.colorAttachments[0].texture = drawable.texture;
-      clear_pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-      clear_pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-      clear_pass.colorAttachments[0].clearColor =
-          MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
-      id<MTLCommandBuffer> clear_command =
-          [impl_->command_queue commandBuffer];
-      id<MTLRenderCommandEncoder> clear_encoder =
-          [clear_command renderCommandEncoderWithDescriptor:clear_pass];
-      if (clear_command == nil || clear_encoder == nil) {
-        impl_->native_surface_needs_redraw->store(true,
-                                                 std::memory_order_release);
-        return {RenderResult::failed};
-      }
-      [clear_encoder endEncoding];
-      [clear_command presentDrawable:drawable];
-      [clear_command commit];
-      impl_->rendered_stream.assign(remote_id);
-      impl_->rendered_content_generation = content_generation;
-      impl_->native_surface_needs_redraw->store(
-          matching_frame_in_flight, std::memory_order_release);
-      return {RenderResult::empty};
-    }
-
-    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture = drawable.texture;
-    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
-    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-    pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
-
-    id<MTLCommandBuffer> command_buffer = [impl_->command_queue commandBuffer];
-    id<MTLRenderCommandEncoder> encoder =
-        [command_buffer renderCommandEncoderWithDescriptor:pass];
-    if (command_buffer == nil || encoder == nil) {
-      std::lock_guard lock(impl_->frames->mutex);
-      auto& slot = impl_->frames->slots[slot_index];
-      if (slot.sequence == sequence && slot.use == SlotUse::in_flight) {
-        slot.use = SlotUse::available;
-      }
-      impl_->native_surface_needs_redraw->store(true,
-                                                std::memory_order_release);
-      return {RenderResult::failed};
-    }
-
-    [encoder setRenderPipelineState:impl_->pipeline];
-    [encoder setFragmentBytes:&color length:sizeof(color) atIndex:0];
-    [encoder setFragmentTexture:y_texture atIndex:0];
-    [encoder setFragmentTexture:uv_texture atIndex:1];
-    [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip
-                vertexStart:0
-                vertexCount:4];
-    [encoder endEncoding];
-
-    NSWindow* window = impl_->video_view.window;
-    const bool visible_at_submit = window != nil && window.isVisible &&
-        !window.isMiniaturized && !impl_->video_view.isHiddenOrHasHiddenAncestor &&
-        (window.occlusionState & NSWindowOcclusionStateVisible) != 0;
-    std::shared_ptr<SharedFrameState> completion_frames = impl_->frames;
-    [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> completed) {
-      completion_frames->CompleteFrame(slot_index, sequence);
-      // Some macOS/display environments return zero for every presentedTime,
-      // even while the video is visible. Keep a labelled GPU-end estimate so
-      // that missing presentation feedback does not leave latency blank. A
-      // real presentedTime takes precedence in VideoLatencyStats. Never use
-      // callback arrival time, which can be delayed by seconds.
-      const auto now = VideoLatencyFrame::Clock::now();
-      const double gpu_end = completed.GPUEndTime;
-      const auto rendered_at = VideoLatencyFrame::FromHostTime(
-          gpu_end, CACurrentMediaTime(), now);
-      const bool gpu_completed =
-          completed.status == MTLCommandBufferStatusCompleted;
-      if (gpu_completed && visible_at_submit) {
-        timing.MarkStage(VideoFrameStage::gpu_completed, now);
-      }
-      if (gpu_completed && visible_at_submit && rendered_at) {
-        timing.MarkEstimated(*rendered_at);
-      }
-    }];
-    [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
-      // presentedTime uses the Core Animation host clock. Translate its age
-      // into our steady clock, excluding callback scheduling delay. Capturing
-      // timing by value keeps this safe after a session/renderer is destroyed.
-      const double presented_time = presented.presentedTime;
-      const auto now = VideoLatencyFrame::Clock::now();
-      const double host_now = CACurrentMediaTime();
-      const auto presented_at = VideoLatencyFrame::FromHostTime(
-          presented_time, host_now, now);
-      if (visible_at_submit && presented_at) {
-        timing.MarkPresented(*presented_at);
-      }
-    }];
-    [command_buffer presentDrawable:drawable];
-    timing.MarkStage(VideoFrameStage::committed, VideoLatencyFrame::Clock::now(),
-                     drawable_wait_ms);
-    [command_buffer commit];
-    impl_->rendered_stream.assign(remote_id);
-    impl_->rendered_content_generation = content_generation;
-    impl_->native_surface_needs_redraw->store(false, std::memory_order_release);
-    return {RenderResult::rendered, source_width, source_height, sequence};
+int MacMetalVideoRenderer::TakePresentedFrameCount() {
+  if (!impl_) {
+    return 0;
   }
+  std::lock_guard lock(impl_->frames->mutex);
+  return std::exchange(impl_->frames->presented_since_sync, 0);
 }
 
 bool MacMetalVideoRenderer::CopyLatestNv12(

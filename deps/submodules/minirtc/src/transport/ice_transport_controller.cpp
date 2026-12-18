@@ -192,13 +192,16 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
     SrtpEngine::GlobalInit();
   }
 
-  task_queue_cc_ = std::make_shared<TaskQueue>("congest control");
-  task_queue_pacer_ =
-      std::make_shared<TaskQueue>("pacer", TaskQueue::Precision::kHigh);
-  task_queue_encode_ = std::make_shared<TaskQueueLockFree>("encode");
-  task_queue_decode_ = std::make_shared<TaskQueueLockFree>("decode");
-  task_queue_trans_fb_ =
-      std::make_shared<TaskQueueLockFree>("transport feedback adapter");
+  task_queue_cc_ = std::make_shared<TaskQueue>(
+      "congest control", TaskQueue::Precision::kDefault, true);
+  task_queue_pacer_ = std::make_shared<TaskQueue>(
+      "pacer", TaskQueue::Precision::kHigh, true);
+  task_queue_encode_ =
+      std::make_shared<TaskQueueLockFree>("encode", false, 1, true);
+  task_queue_decode_ =
+      std::make_shared<TaskQueueLockFree>("decode", false, 1, true);
+  task_queue_trans_fb_ = std::make_shared<TaskQueueLockFree>(
+      "transport feedback adapter", false, 1, true);
 
   controller_ = std::make_unique<CongestionControl>(
       starting_bitrates_, disable_receiver_padding_probing_, RelayQosConfig::FromEnvironment(),
@@ -736,13 +739,15 @@ uint32_t IceTransportController::AddVideoReceiveChannel(
       const int queued = self->task_queue_decode_->PendingTasks();
       if (queued >= kMaxQueuedDecodes) return false;
       const int limit = self->MaxPendingDecodes();
-      if (backlog->pending < limit) return true;
+      if (backlog->pending.load(std::memory_order_seq_cst) < limit) return true;
       // A decoder which lost its output callbacks needs a fresh IDR to
       // reset. Allow one recovery task after the normal output timeout.
-      return keyframe && queued == 0 && backlog->pending == limit &&
+      return keyframe && queued == 0 &&
+             backlog->pending.load(std::memory_order_seq_cst) == limit &&
              self->clock_->CurrentTimeMs() - backlog->last_submission_ms >=
                  video_recovery::kDecodeOutputTimeoutMs;
     });
+    backlog->receiver = video_channel;
     context->transceiver = std::move(video_channel);
   }
 
@@ -890,6 +895,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     return -1;
   }
 
+  // Release any superseded pending frame outside stream_senders_mutex_.
+  std::optional<StreamContext::PendingEncodeFrame> replaced_frame;
   std::unique_lock lock(stream_senders_mutex_);
   auto it = stream_senders_.find(channel_name);
   if (it == stream_senders_.end() || !it->second) {
@@ -980,13 +987,9 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       }
     }
 
-    // Bound copies to one waiting frame per stream. Simultaneous monitor
-    // captures must each get a turn on the shared encoder queue.
-    if (context->encode_frame_queued) {
-      context->encode_queue_dropped_frame_total.fetch_add(
-          1, std::memory_order_relaxed);
-      return 0;
-    }
+    // Single-slot latest-frame-wins mailbox: if an older frame is still waiting
+    // to be picked up by the encode queue, supersede it with the newest capture
+    // after preserving any pending key-frame / resolution-change flags below.
 
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
     using StageClock = std::chrono::steady_clock;
@@ -1118,47 +1121,104 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     // display/viewport change. Scaling happens once, on the encode queue.
     const auto target_resolution =
         context->FittedTarget(resolution_adapter_->GetMaxPixelsForQuality());
-    context->encode_frame_queued = true;
-    encode_queue->PostTask([weak_self, weak_context, encode_queue, channel_name,
-                            force_i_frame, target_resolution, settings_generation,
-                            source_changed,
-                            last_keyframe = context->last_keyframe_enqueue_us,
-                            source_width = source_width, source_height = source_height,
+
+    StreamContext::PendingEncodeFrame next_frame;
+    next_frame.frame = std::move(raw_frame);
+    next_frame.force_i_frame = force_i_frame;
+    next_frame.target_resolution = target_resolution;
+    next_frame.settings_generation = settings_generation;
+    next_frame.source_changed = source_changed;
+    next_frame.last_keyframe_enqueue_us = context->last_keyframe_enqueue_us;
+    next_frame.source_width = source_width;
+    next_frame.source_height = source_height;
+    next_frame.enqueue_time = std::chrono::steady_clock::now();
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
-                            sample_timings, timing_generation = context->encode_timing_generation,
+    next_frame.sample_timings = sample_timings;
+    next_frame.timing_generation = context->encode_timing_generation;
 #endif
-                            frame = std::move(raw_frame)]() mutable {
+
+    if (context->pending_encode_frame.has_value()) {
+      const auto& old_frame = *context->pending_encode_frame;
+      if (old_frame.force_i_frame &&
+          old_frame.last_keyframe_enqueue_us ==
+              context->last_keyframe_enqueue_us) {
+        next_frame.force_i_frame = true;
+      }
+      if (old_frame.source_changed &&
+          old_frame.settings_generation == next_frame.settings_generation) {
+        next_frame.source_changed = true;
+      }
+      context->encode_queue_dropped_frame_total.fetch_add(
+          1, std::memory_order_relaxed);
+      replaced_frame = std::move(context->pending_encode_frame);
+    }
+    context->pending_encode_frame = std::move(next_frame);
+
+    const bool should_post = !context->encode_task_scheduled;
+    if (should_post) {
+      context->encode_task_scheduled = true;
+    }
+    if (should_post) {
+      encode_queue->PostTask([weak_self, weak_context, channel_name]() mutable {
       auto self = weak_self.lock();
       auto context = weak_context.lock();
       if (!self || !context || !self->is_running_.load()) {
         return;
       }
 
+      // Keep the claimed frame outside stream_senders_mutex_ so any early-out
+      // releases RawFrame / native handles without holding the mutex.
+      std::optional<StreamContext::PendingEncodeFrame> active_pending;
       {
         std::unique_lock lock(self->stream_senders_mutex_);
-        context->encode_frame_queued = false;
+        if (!context->pending_encode_frame.has_value()) {
+          context->encode_task_scheduled = false;
+          return;
+        }
+        active_pending = std::move(context->pending_encode_frame);
+        context->pending_encode_frame.reset();
+        context->encode_task_scheduled = false;
         if (self->video_send_paused_ ||
-            context->video_settings_generation != settings_generation) return;
+            context->video_settings_generation !=
+                active_pending->settings_generation) {
+          return;
+        }
         // The previous encode may have completed an IDR while this input
         // was waiting. Its enqueue also satisfies a FIR already consumed by
         // this input. New requests in force_i_frame_streams_ stay pending.
-        if (context->last_keyframe_enqueue_us != last_keyframe) {
-          if (!source_changed && context->startup.limit.pixels) return;
+        if (context->last_keyframe_enqueue_us !=
+            active_pending->last_keyframe_enqueue_us) {
+          if (!active_pending->source_changed && context->startup.limit.pixels)
+            return;
           // Admission ran before the previous encode published its IDR.
           // The pacer posts packets asynchronously, so its queue snapshot
           // may still be empty. Check the actual refresh cost before
           // encoding a stale input into the new reference chain.
           const auto bps = context->last_keyframe_allocation_bps;
           const auto bytes = context->video_rate_control.last_keyframe_bytes();
-          if (!source_changed && !force_i_frame && self->paced_sender_ &&
+          if (!active_pending->source_changed &&
+              !active_pending->force_i_frame && self->paced_sender_ &&
               self->media_transport_ready_.load() && bps > 0 &&
               self->media_config_.video_content_type ==
                   MiniRtcVideoContentTypeScreenContent &&
               int64_t(bytes) * 8000 >= bps * kDesktopFrameAdmissionQueueMs)
             return;
-          force_i_frame = false;
+          active_pending->force_i_frame = false;
         }
       }
+
+      RawFrame frame = std::move(active_pending->frame);
+      bool force_i_frame = active_pending->force_i_frame;
+      const auto target_resolution = active_pending->target_resolution;
+      const uint64_t settings_generation = active_pending->settings_generation;
+      const int source_width = active_pending->source_width;
+      const int source_height = active_pending->source_height;
+      const auto enqueue_time = active_pending->enqueue_time;
+#if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
+      const bool sample_timings = active_pending->sample_timings;
+      const uint64_t timing_generation = active_pending->timing_generation;
+#endif
+      active_pending.reset();
       // The transport may have become unavailable after frame admission.
       // Restore the request consumed above so the next frame can resync.
       if (!self->media_transport_ready_.load()) {
@@ -1244,7 +1304,10 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         }
         frame = std::move(scaled_frame);
       }
-      int64_t queue_delay_ms = encode_queue->CurrentTaskQueueDelayMs();
+      int64_t queue_delay_ms = std::max<int64_t>(
+          0, std::chrono::duration_cast<std::chrono::milliseconds>(
+                 std::chrono::steady_clock::now() - enqueue_time)
+                 .count());
       if (force_i_frame) {
         if (context->codec->ForceIdr() != 0) {
           // Keep the request pending so a transient encoder failure cannot
@@ -1337,7 +1400,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
                                            kQueueDelayWindowMs);
       }
 #endif
-    });
+      });
+    }
   }
 
   return 0;
@@ -3232,6 +3296,12 @@ void IceTransportController::OnReceiveCompleteFrame(
                                 queued = std::move(reservation), channel_name]() mutable {
     // The task queue can retain its last callable while idle.
     auto reservation = std::move(queued);
+    if (reservation && reservation->backlog) {
+      // PendingTasks() just dropped by 1; wake any receiver stalled on queue depth.
+      if (auto rx = reservation->backlog->receiver.lock()) {
+        rx->NotifyDecodeCapacityAvailable();
+      }
+    }
     auto self = weak_self.lock();
     if (!self) {
       return;
@@ -3558,6 +3628,7 @@ int IceTransportController::UpdateVideoBitrateLimit(int max_bitrate_bps) {
 }
 
 int IceTransportController::SetVideoSendPaused(bool paused) {
+  std::vector<StreamContext::PendingEncodeFrame> discarded_frames;
   std::unique_lock lock(stream_senders_mutex_);
   if (!is_running_.load() || !task_queue_pacer_ || !paced_sender_) return -1;
   if (video_send_paused_ == paused) return 0;
@@ -3591,6 +3662,10 @@ int IceTransportController::SetVideoSendPaused(bool paused) {
     // Invalidate queued raw frames and late asynchronous encoder callbacks,
     // even if they finish after a quick pause/resume cycle.
     ++context->video_settings_generation;
+    if (context->pending_encode_frame.has_value()) {
+      discarded_frames.push_back(std::move(*context->pending_encode_frame));
+      context->pending_encode_frame.reset();
+    }
     context->video_rate_control.Reset();
     context->ResetStartup();
     context->video_send_diagnostics.EndAdmissionRun();
@@ -3620,6 +3695,7 @@ int IceTransportController::UpdateVideoResolution(int width, int height) {
       !((width == 0 && height == 0) ||
         (width >= 2 && height >= 2 && width <= 16384 && height <= 16384)))
     return -1;
+  std::vector<StreamContext::PendingEncodeFrame> discarded_frames;
   std::unique_lock lock(stream_senders_mutex_);
   const bool changed = video_resolution_width_ != width ||
                        video_resolution_height_ != height;
@@ -3631,6 +3707,10 @@ int IceTransportController::UpdateVideoResolution(int width, int height) {
     // resets adaptation with the new bound and produces a fresh keyframe.
     if (changed) {
       ++context->video_settings_generation;
+      if (context->pending_encode_frame.has_value()) {
+        discarded_frames.push_back(std::move(*context->pending_encode_frame));
+        context->pending_encode_frame.reset();
+      }
       context->video_rate_control.Reset();
       context->source_width = context->source_height = 0;
       context->target_width.reset();
@@ -3769,6 +3849,7 @@ int IceTransportController::UpdateVideoSettings(
     self->video_quality_ = quality;
     self->resolution_adapter_->SetPreferences(quality, frame_rate, preference);
     self->video_frame_cadences_.clear();
+    std::vector<StreamContext::PendingEncodeFrame> discarded_pending_frames;
     for (auto& prepared : encoders) {
       const auto& name = prepared.name;
       auto& context = prepared.context;
@@ -3782,6 +3863,11 @@ int IceTransportController::UpdateVideoSettings(
         context->encoder_limits = context->codec->GetEncoderResolutionLimits();
       }
       ++context->video_settings_generation;
+      if (context->pending_encode_frame.has_value()) {
+        discarded_pending_frames.push_back(
+            std::move(*context->pending_encode_frame));
+        context->pending_encode_frame.reset();
+      }
       context->video_rate_control.Reset();
       context->encoding_speed_priority_enabled =
           prepared.speed_priority;
@@ -3837,6 +3923,7 @@ int IceTransportController::UpdateVideoSettings(
     }
     encoders.clear();
     retired_encoders.clear();
+    discarded_pending_frames.clear();
     LOG_INFO("Live video settings: quality={}, fps={}, preference={}",
              static_cast<int>(quality), frame_rate,
              static_cast<int>(preference));
@@ -4012,7 +4099,7 @@ int IceTransportController::ConfigureStreamCodecs(
       if (on_receive_audio_) {
         if (!task_queue_audio_)
           task_queue_audio_ = std::make_unique<TaskQueue>(
-              "audio playout", TaskQueue::Precision::kHigh);
+              "audio playout", TaskQueue::Precision::kHigh, true);
         context->audio_jitter_buffer = std::make_unique<AudioJitterBuffer>();
       }
       if (audio_receiver_init_first_time) {
@@ -4857,6 +4944,7 @@ void IceTransportController::UpdateFecProtection() {
       network.rtx_available = video_rtx_enabled_ && rtx != 0;
       network.congested =
           is_congested_.load() || !media_transport_ready_.load();
+      network.congestion_pressure = !idle && overuse;
       auto feedback = fec_feedback_snapshots_.find(ssrc);
       if (feedback != fec_feedback_snapshots_.end())
         network.feedback = feedback->second;

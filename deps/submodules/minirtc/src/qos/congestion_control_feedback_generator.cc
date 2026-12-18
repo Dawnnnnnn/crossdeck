@@ -24,6 +24,7 @@
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
 #include "congestion_control_feedback.h"
+#include "pacing_policy.h"
 #include "rtcp_packet.h"
 #include "rtp_packet_received.h"
 
@@ -83,6 +84,32 @@ void CongestionControlFeedbackGenerator::OnSendBandwidthEstimateChanged(
   if (increased && next_possible_feedback_send_time_ > now) {
     next_possible_feedback_send_time_ =
         std::min(next_possible_feedback_send_time_, FeedbackDeadline(now));
+  }
+}
+
+void CongestionControlFeedbackGenerator::OnRttUpdate(TimeDelta rtt) {
+  const TimeDelta min_interval = ComputeMinFeedbackInterval(rtt);
+  const TimeDelta max_marker_wait = ComputeMaxMarkerWaitInterval(rtt);
+  if (min_interval == min_time_between_feedback_ &&
+      max_marker_wait == max_time_to_wait_for_packet_with_marker_) {
+    return;
+  }
+  const bool tightened = min_interval < min_time_between_feedback_;
+  min_time_between_feedback_ = min_interval;
+  max_time_to_wait_for_packet_with_marker_ = max_marker_wait;
+  if (last_feedback_sent_time_ > Timestamp::Zero()) {
+    const Timestamp now = clock_->CurrentTime();
+    PayDownDebt(now);
+    if (tightened) {
+      if (next_possible_feedback_send_time_ > now) {
+        next_possible_feedback_send_time_ =
+            std::min(next_possible_feedback_send_time_, FeedbackDeadline(now));
+      }
+    } else {
+      next_possible_feedback_send_time_ = std::max(
+          next_possible_feedback_send_time_,
+          last_feedback_sent_time_ + min_time_between_feedback_);
+    }
   }
 }
 

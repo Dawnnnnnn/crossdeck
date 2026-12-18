@@ -18,6 +18,16 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#include "rtc_base/win32.h"
+#elif defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#elif defined(__linux__) || defined(__ANDROID__)
+#include <cerrno>
+#include <sys/resource.h>
+#endif
+
 #include "any_invocable.h"
 #include "concurrentqueue.h"  // MoodyCamel's lock-free queue
 #include "log.h"
@@ -27,9 +37,10 @@ namespace minirtc {
 class TaskQueueLockFree {
  public:
   TaskQueueLockFree(std::string task_name, bool log_enabled = false,
-                    size_t numThreads = 1)
+                    size_t numThreads = 1, bool high_priority = false)
       : task_name_(std::move(task_name)),
         log_enabled_(log_enabled),
+        high_priority_(high_priority),
         stop_flag_(false) {
     workers_.reserve(numThreads);
     for (size_t i = 0; i < numThreads; ++i) {
@@ -102,7 +113,22 @@ class TaskQueueLockFree {
     AnyInvocable<void()> task;
   };
 
+  static void ApplyRealtimeThreadPriority() {
+#if defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(_WIN32)
+    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#elif defined(__linux__) || defined(__ANDROID__)
+    const int saved_errno = errno;
+    (void)setpriority(PRIO_PROCESS, 0, -8);
+    errno = saved_errno;
+#endif
+  }
+
   void WorkerThread() {
+    if (high_priority_) {
+      ApplyRealtimeThreadPriority();
+    }
     TaskItem item;
     while (true) {
       while (task_queue_.try_dequeue(item)) {
@@ -177,6 +203,7 @@ class TaskQueueLockFree {
  private:
   std::string task_name_;
   bool log_enabled_;
+  bool high_priority_ = false;
 
   std::atomic<bool> stop_flag_{false};
   std::atomic<int> pending_tasks_{0};

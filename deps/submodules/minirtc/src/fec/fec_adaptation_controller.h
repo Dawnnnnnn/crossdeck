@@ -72,6 +72,7 @@ struct FecNetworkSnapshot {
   int64_t now_ms = 0, rtt_ms = 0, queue_ms = 0;
   int64_t transport_bps = 0;
   bool congested = false;
+  bool congestion_pressure = false;
   bool rtx_available = false;
 };
 
@@ -84,6 +85,7 @@ struct FecProtectionConfig {
   int64_t rtx_bitrate_bps = 0;
   int64_t recovery_window_ms = 150;
   bool keyframe_priority = false;
+  bool suppress_delta_fec = false;
   FecDecision reason = FecDecision::kFixed;
 };
 
@@ -97,6 +99,10 @@ private:
   int64_t candidate_since_ms_ = -1, last_update_ms_ = -1;
   int64_t previous_bitrate_ = 0, previous_queue_ms_ = 0;
   int64_t congestion_until_ms_ = -1;
+  int64_t queue_enter_since_ms_ = -1;
+  int64_t fec_suppressed_until_ms_ = -1;
+  int64_t last_recovery_ramp_ms_ = -1;
+  bool fec_suppressed_ = false;
   uint64_t last_feedback_generation_ = 0, version_ = 0;
   int confirmation_count_ = 0;
   FecMode mode_ = FecMode::kAdaptive;

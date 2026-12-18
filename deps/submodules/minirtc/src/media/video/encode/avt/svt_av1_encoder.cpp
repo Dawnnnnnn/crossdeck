@@ -1,9 +1,11 @@
 #include "svt_av1_encoder.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <limits>
 #include <new>
+#include <thread>
 
 #include "libyuv.h"
 #include "log.h"
@@ -131,6 +133,7 @@ int SvtAv1Encoder::Reconfigure(uint32_t frame_width, uint32_t frame_height) {
   config.enable_dg = false;
   config.scene_change_detection = 0;
   config.enable_tf = 0;
+  config.enable_overlays = false;
   config.enable_tpl_la = 0;
   config.recode_loop = 0;
   config.cdef_level = 0;
@@ -280,11 +283,32 @@ int SvtAv1Encoder::Encode(
   ++seq_;
   force_idr_ = false;
 
+  // With SVT_AV1_PRED_LOW_DELAY_B + look_ahead_distance=0 + hierarchical_levels=0,
+  // SVT-AV1 3.x blocks inside svt_av1_enc_get_packet(..., 0) until the submitted
+  // frame is ready (1-in-1-out, zero lookahead lag). Keep a short bounded backoff
+  // ONLY if an underlying build returns EB_NoErrorEmptyQueue before any packet is
+  // emitted, avoiding both 1-frame stall and unbounded blocking.
+  bool received_packet = false;
+  constexpr auto kMaxNonBlockingPollWait = std::chrono::milliseconds(4);
+  constexpr auto kNonBlockingPollStep = std::chrono::microseconds(250);
+  std::chrono::steady_clock::time_point poll_deadline{};
+  bool poll_deadline_set = false;
   while (!pending_capture_timestamps_.empty()) {
     EbBufferHeaderType* output_packet = nullptr;
     const EbErrorType packet_ret =
         svt_av1_enc_get_packet(svt_av1_encoder_, &output_packet, 0);
     if (packet_ret == EB_NoErrorEmptyQueue) {
+      if (!received_packet) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!poll_deadline_set) {
+          poll_deadline = now + kMaxNonBlockingPollWait;
+          poll_deadline_set = true;
+        }
+        if (now < poll_deadline) {
+          std::this_thread::sleep_for(kNonBlockingPollStep);
+          continue;
+        }
+      }
       LOG_DEBUG("No packet available");
       break;
     }
@@ -292,6 +316,7 @@ int SvtAv1Encoder::Encode(
       LOG_ERROR("Failed to get packet");
       return -1;
     }
+    received_packet = true;
 
     const int64_t fallback_captured_ts = pending_capture_timestamps_.front();
     pending_capture_timestamps_.pop_front();

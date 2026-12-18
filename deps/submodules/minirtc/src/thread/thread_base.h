@@ -24,6 +24,7 @@ class ThreadBase {
 
   void SetPeriod(std::chrono::milliseconds period);
   void SetThreadName(const std::string& name);
+  void SetHighPriority(bool high_priority);
   std::string GetThreadName();
 
   virtual bool Process() = 0;
@@ -47,6 +48,7 @@ class ThreadBase {
 
   std::atomic<bool> running_;
   std::atomic<bool> pause_;
+  std::atomic<bool> high_priority_{false};
 };
 }  // namespace minirtc
 

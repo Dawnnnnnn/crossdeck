@@ -82,11 +82,16 @@ class MacMetalVideoRenderer final : public VideoRenderer {
   // scale, stream selection, and retry work without a full session sync.
   bool NeedsSurfaceRedraw() const;
 
-  // Draws a pending frame for |remote_id|. top_inset_points reserves
-  // Slint's tab strip above the native video surface. A rendered outcome
-  // carries metadata from the exact slot submitted to the command buffer.
+  // Updates main-thread geometry/visibility and schedules off-main-thread
+  // presentation for |remote_id|. top_inset_points reserves Slint's tab strip
+  // above the native video surface. Returns the latest committed outcome for
+  // |remote_id| without blocking the AppKit main thread on nextDrawable.
   RenderOutcome RenderLatest(std::string_view remote_id,
                              double top_inset_points);
+
+  // Drains the count of unique video frames committed since the previous call
+  // so presentation FPS stays accurate when frames complete off the UI thread.
+  int TakePresentedFrameCount();
 
   // Used only when a session closes, so thumbnail generation does not require
   // a second per-frame CPU copy during normal playback.
@@ -95,8 +100,6 @@ class MacMetalVideoRenderer final : public VideoRenderer {
                       int* height) const override;
 
  private:
-  RenderOutcome DrawFrame(std::string_view remote_id, double raster_width,
-                          double raster_height, bool allow_cached_frame);
   SubmitResult SubmitNv12Internal(std::string_view remote_id,
                                   const uint8_t* data, size_t size, int width,
                                   int height, bool replace_pending,

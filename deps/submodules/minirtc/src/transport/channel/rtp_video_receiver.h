@@ -53,6 +53,9 @@ class VideoFeedback {
   void SetTransportOverhead(size_t bytes) {
     controller_.SetTransportOverhead(webrtc::DataSize::Bytes(bytes));
   }
+  void OnRttUpdate(int64_t rtt_ms) {
+    controller_.OnRttUpdate(rtt_ms, rtt_ms);
+  }
 
  private:
   void Run();
@@ -123,6 +126,12 @@ class RtpVideoReceiver : public ThreadBase {
   void SetFrameAdmissionFunc(std::function<bool(bool is_keyframe)> frame_admission) {
     std::lock_guard<std::mutex> lock(pending_frames_mtx_);
     frame_admission_ = std::move(frame_admission);
+  }
+  void NotifyDecodeCapacityAvailable() {
+    if (is_running_.load(std::memory_order_relaxed) &&
+        admission_waiting_.exchange(false, std::memory_order_seq_cst)) {
+      RequestProcess();
+    }
   }
   uint32_t GetSsrc() { return ssrc_; }
   uint32_t GetRemoteSsrc() { return remote_ssrc_.load(); }
@@ -267,6 +276,7 @@ class RtpVideoReceiver : public ThreadBase {
   std::map<uint32_t, PendingFrame, RtpTimestampLess> pending_frames_;
   std::mutex pending_frames_mtx_;
   std::function<bool(bool is_keyframe)> frame_admission_;
+  std::atomic<bool> admission_waiting_{false};
   bool awaiting_keyframe_ = false;
   std::optional<uint32_t> last_discarded_frame_ts_;
 

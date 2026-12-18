@@ -8,10 +8,12 @@
 #define _PACING_POLICY_H_
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <optional>
 
 #include "api/units/data_rate.h"
+#include "api/units/data_size.h"
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
 
@@ -23,6 +25,133 @@ constexpr TimeDelta kLowRttPacerHoldBackWindow = TimeDelta::Millis(1);
 constexpr TimeDelta kWifiTransientSpikeWindow = TimeDelta::Millis(150);
 constexpr TimeDelta kWifiTransientSpikeMaxDelta = TimeDelta::Millis(150);
 constexpr TimeDelta kWifiTransientBackoffConfirmation = TimeDelta::Millis(180);
+
+// Adaptive burst window bounds for uncongested interactive desktop frames.
+constexpr DataSize kAimdBurstFloor = DataSize::Bytes(24'000);
+constexpr DataSize kAimdBurstInitial = DataSize::Bytes(32'000);
+constexpr DataSize kAimdBurstCeiling = DataSize::Bytes(128'000);
+constexpr double kAimdBurstBeta = 0.85;
+constexpr DataSize kAimdBurstAiGapThreshold = DataSize::Bytes(32'000);
+constexpr DataSize kAimdBurstAiStepFar = DataSize::Bytes(16'000);
+constexpr DataSize kAimdBurstAiStepNear = DataSize::Bytes(8'000);
+constexpr TimeDelta kAimdBurstAiDwellTime = TimeDelta::Seconds(4);
+constexpr double kAimdBurstMinUtilization = 0.90;
+constexpr double kAimdBurstMinHitRatio = 0.30;
+constexpr TimeDelta kAimdBurstBackoffCooldown = TimeDelta::Millis(200);
+constexpr TimeDelta kAimdBurstMaxDebtTime = TimeDelta::Millis(100);
+
+// AIMD burst size controller for interactive media pacing.
+// Allows typical desktop delta frames (15-60 KB, up to 128 KB) to drain with
+// near-zero pacing delay on healthy direct links, while shrinking the burst
+// window multiplicatively when congestion or queue growth is detected.
+class AimdBurstSizeController {
+ public:
+  AimdBurstSizeController() = default;
+
+  DataSize current_window() const { return window_; }
+
+  void Reset() {
+    window_ = kAimdBurstInitial;
+    last_backoff_time_ = Timestamp::MinusInfinity();
+    dwell_start_ = Timestamp::MinusInfinity();
+    burst_samples_ = 0;
+    burst_hits_ = 0;
+  }
+
+  void OnCongestion(Timestamp now) {
+    if (last_backoff_time_.IsFinite() && now >= last_backoff_time_ &&
+        now - last_backoff_time_ < kAimdBurstBackoffCooldown) {
+      return;
+    }
+    last_backoff_time_ = now;
+    const int64_t shrunk = static_cast<int64_t>(
+        std::llround(static_cast<double>(window_.bytes()) * kAimdBurstBeta));
+    window_ = std::max(kAimdBurstFloor, DataSize::Bytes(shrunk));
+    dwell_start_ = Timestamp::MinusInfinity();
+    burst_samples_ = 0;
+    burst_hits_ = 0;
+  }
+
+  void OnBurstCompleted(DataSize burst_bytes, Timestamp now, bool healthy) {
+    if (!healthy) {
+      dwell_start_ = Timestamp::MinusInfinity();
+      burst_samples_ = 0;
+      burst_hits_ = 0;
+      return;
+    }
+    if (burst_bytes <= DataSize::Zero() || !now.IsFinite()) {
+      return;
+    }
+    if (!dwell_start_.IsFinite() || now < dwell_start_) {
+      dwell_start_ = now;
+      burst_samples_ = 0;
+      burst_hits_ = 0;
+    }
+    ++burst_samples_;
+    if (static_cast<double>(burst_bytes.bytes()) >=
+        static_cast<double>(window_.bytes()) * kAimdBurstMinUtilization) {
+      ++burst_hits_;
+    }
+    if (now - dwell_start_ >= kAimdBurstAiDwellTime) {
+      const double hit_ratio =
+          burst_samples_ > 0
+              ? static_cast<double>(burst_hits_) /
+                    static_cast<double>(burst_samples_)
+              : 0.0;
+      if (hit_ratio >= kAimdBurstMinHitRatio && window_ < kAimdBurstCeiling) {
+        const DataSize step = (kAimdBurstCeiling - window_ > kAimdBurstAiGapThreshold)
+                                  ? kAimdBurstAiStepFar
+                                  : kAimdBurstAiStepNear;
+        window_ = std::min(kAimdBurstCeiling, window_ + step);
+      }
+      dwell_start_ = now;
+      burst_samples_ = 0;
+      burst_hits_ = 0;
+    }
+  }
+
+  // Computes the effective byte budget that may be drained immediately in a
+  // single burst, bounded both by the AIMD window and the pacing rate debt cap.
+  DataSize EffectiveBurstBudget(bool enabled, DataRate pacing_rate) const {
+    if (!enabled || pacing_rate <= DataRate::Zero()) {
+      return DataSize::Zero();
+    }
+    const DataSize rate_bounded = pacing_rate * kAimdBurstMaxDebtTime;
+    return std::min(window_, rate_bounded);
+  }
+
+ private:
+  DataSize window_ = kAimdBurstInitial;
+  Timestamp last_backoff_time_ = Timestamp::MinusInfinity();
+  Timestamp dwell_start_ = Timestamp::MinusInfinity();
+  int burst_samples_ = 0;
+  int burst_hits_ = 0;
+};
+
+// Tighten RFC 8888 CCFB minimum feedback interval on low-RTT links so BWE
+// converges and reacts to queueing within a single frame period while the
+// generator's 5% bandwidth debt budget still enforces strict rate safety.
+inline TimeDelta ComputeMinFeedbackInterval(TimeDelta rtt) {
+  if (!rtt.IsFinite() || rtt <= TimeDelta::Zero() ||
+      rtt > TimeDelta::Millis(50)) {
+    return TimeDelta::Millis(25);
+  }
+  if (rtt <= kLowRttDirectMaxRtt) {
+    return TimeDelta::Millis(10);
+  }
+  return TimeDelta::Millis(15);
+}
+
+inline TimeDelta ComputeMaxMarkerWaitInterval(TimeDelta rtt) {
+  if (!rtt.IsFinite() || rtt <= TimeDelta::Zero() ||
+      rtt > TimeDelta::Millis(50)) {
+    return TimeDelta::Millis(25);
+  }
+  if (rtt <= kLowRttDirectMaxRtt) {
+    return TimeDelta::Millis(15);
+  }
+  return TimeDelta::Millis(20);
+}
 
 // Deduct the receiver's RFC 8888 feedback wait. Allow for ATO quantization,
 // but never interpret missing or inconsistent timing as an empty queue.

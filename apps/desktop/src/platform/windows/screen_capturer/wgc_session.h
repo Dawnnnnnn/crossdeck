@@ -44,10 +44,16 @@ class WgcSession {
 
   virtual int Pause() = 0;
   virtual int Resume() = 0;
-  // Returns the next scheduled repeat deadline, or a default time_point when
-  // no cached delivery is pending.
-  virtual std::chrono::steady_clock::time_point Sample(
-      int fps, bool pointer_changed) = 0;
+  struct SampleResult {
+    std::chrono::steady_clock::time_point next_repeat{};
+    bool delivered_frame = false;
+    bool delivered_cursor_frame = false;
+    int display_refresh_hz = 0;
+  };
+
+  // Returns the next scheduled repeat deadline, whether a frame was produced
+  // during this sample, and the target monitor's refresh rate (0 if unknown).
+  virtual SampleResult Sample(int fps, bool pointer_changed) = 0;
 
   virtual ~WgcSession() {};
 };

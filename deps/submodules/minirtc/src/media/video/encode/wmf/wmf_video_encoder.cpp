@@ -631,9 +631,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     if (FAILED(hr)) return hr;
     hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     if (FAILED(hr)) return hr;
-    const bool is_amd = capture_vendor_ == kAmdAdapterVendorId ||
-                        (has_vendor && _wcsicmp(vendor, L"VEN_1002") == 0);
-    if (!event_reader_ && is_amd) {
+    if (!event_reader_) {
       output_poll_timer_.Attach(CreateWaitableTimerExW(
           nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
           TIMER_MODIFY_STATE | SYNCHRONIZE));
@@ -1566,7 +1564,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     // A 1 ms sleep can consume a full scheduler tick between calls.
     if (output_poll_timer_.IsValid()) {
       LARGE_INTEGER delay{};
-      delay.QuadPart = -10'000;  // Relative 1 ms in 100 ns units.
+      delay.QuadPart = -5'000;  // Relative 0.5 ms in 100 ns units.
       if (SetWaitableTimerEx(output_poll_timer_.Get(), &delay, 0, nullptr,
                              nullptr, nullptr, 0) &&
           WaitForSingleObject(output_poll_timer_.Get(), 10) == WAIT_OBJECT_0) {
@@ -1879,7 +1877,10 @@ int WmfVideoEncoder::SetTargetBitrate(int bitrate) {
       impl_->config_.init_bitrate = bitrate;
       return 0;
     }
-    if (impl_->quick_sync_desktop_ && bitrate == impl_->config_.init_bitrate)
+    if (bitrate == impl_->config_.init_bitrate &&
+        (impl_->quick_sync_desktop_ ||
+         (!impl_->buffer_control_requested_ &&
+          bitrate == impl_->streaming_bitrate_ && !impl_->reconfigure_)))
       return 0;
     if (!impl_->bitrate_read_only_) {
       const HRESULT hr = SetUint(impl_->api_.Get(), CODECAPI_AVEncCommonMeanBitRate,

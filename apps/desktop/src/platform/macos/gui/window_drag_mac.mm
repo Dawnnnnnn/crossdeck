@@ -1083,4 +1083,34 @@ void CancelNativeFileDialog() {
   finished({});
 }
 
+void SetMacMouseCoalescingDisabled(bool disabled) {
+  if (!NSThread.isMainThread) return;
+  static bool coalescing_disabled = false;
+  static id app_observer = nil;
+  static id window_observer = nil;
+  if (disabled && (!NSApp || !NSApp.isActive || NSApp.keyWindow == nil)) {
+    disabled = false;
+  }
+  if (disabled && app_observer == nil) {
+    NSNotificationCenter* center = NSNotificationCenter.defaultCenter;
+    auto restore = ^(NSNotification*) {
+      if (coalescing_disabled) {
+        [NSEvent setMouseCoalescingEnabled:YES];
+        coalescing_disabled = false;
+      }
+    };
+    app_observer = [center addObserverForName:NSApplicationDidResignActiveNotification
+                                       object:NSApp
+                                        queue:NSOperationQueue.mainQueue
+                                   usingBlock:restore];
+    window_observer = [center addObserverForName:NSWindowDidResignKeyNotification
+                                          object:nil
+                                           queue:NSOperationQueue.mainQueue
+                                      usingBlock:restore];
+  }
+  if (coalescing_disabled == disabled) return;
+  [NSEvent setMouseCoalescingEnabled:disabled ? NO : YES];
+  coalescing_disabled = disabled;
+}
+
 } // namespace crossdesk

@@ -63,6 +63,7 @@ PacingController::PacingController(Clock* clock, PacketSender* packet_sender,
       transport_overhead_per_packet_(DataSize::Zero()),
       send_burst_interval_(configuration.send_burst_interval),
       max_burst_size_(kMaxBurstSize),
+      adaptive_burst_enabled_(false),
       last_timestamp_(clock->CurrentTime()),
       paused_(false),
       media_debt_(DataSize::Zero()),
@@ -126,6 +127,9 @@ bool PacingController::IsPaused() const { return paused_; }
 
 void PacingController::SetCongested(bool congested) {
   const bool congestion_cleared = congested_ && !congested;
+  if (congested && !congested_) {
+    aimd_burst_controller_.OnCongestion(CurrentTime());
+  }
   if (congestion_cleared) {
     UpdateBudgetWithElapsedTime(UpdateTimeAndGetElapsed(CurrentTime()));
   }
@@ -269,6 +273,31 @@ void PacingController::SetMaxBurstSize(DataSize max_burst_size) {
       max_burst_size > DataSize::Zero() ? max_burst_size : kMaxBurstSize;
 }
 
+void PacingController::SetAdaptiveBurstEnabled(bool enabled) {
+  adaptive_burst_enabled_ = enabled;
+}
+
+void PacingController::OnCongestionBackoff() {
+  aimd_burst_controller_.OnCongestion(CurrentTime());
+}
+
+void PacingController::ResetAdaptiveBurst() {
+  adaptive_burst_enabled_ = false;
+  aimd_burst_controller_.Reset();
+}
+
+DataSize PacingController::EffectiveAdaptiveBurstSize() const {
+  if (!adaptive_burst_enabled_ || congested_ ||
+      adjusted_media_rate_ <= DataRate::Zero()) {
+    return DataSize::Zero();
+  }
+  const DataSize budget = aimd_burst_controller_.EffectiveBurstBudget(
+      true, adjusted_media_rate_);
+  const DataSize safe_debt_cap =
+      adjusted_media_rate_ * (kMaxDebtInTime * 0.5);
+  return std::min(budget, safe_debt_cap);
+}
+
 void PacingController::SetAllowProbeWithoutMediaPacket(bool allow) {
   prober_.SetAllowProbeWithoutMediaPacket(allow);
   if (allow && prober_.is_probing()) {
@@ -397,9 +426,15 @@ Timestamp PacingController::NextSendTime() const {
     // order to not risk overfilling socket buffers at high bitrate.
     TimeDelta send_burst_interval =
         std::min(send_burst_interval_, max_burst_size_ / adjusted_media_rate_);
+    const DataSize adaptive_burst_budget = EffectiveAdaptiveBurstSize();
+    const bool within_adaptive_burst =
+        adaptive_burst_budget > DataSize::Zero() &&
+        media_debt_ < adaptive_burst_budget;
     next_send_time =
         last_process_time_ +
-        ((send_burst_interval > drain_time) ? TimeDelta::Zero() : drain_time);
+        ((within_adaptive_burst || send_burst_interval > drain_time)
+             ? TimeDelta::Zero()
+             : drain_time);
   } else if (padding_rate_ > DataRate::Zero() && packet_queue_.Empty()) {
     // If we _don't_ have pending packets, check how long until we have
     // bandwidth for padding packets. Both media and padding debts must
@@ -492,6 +527,7 @@ void PacingController::ProcessPackets() {
   }
 
   DataSize data_sent = DataSize::Zero();
+  DataSize media_burst_sent = DataSize::Zero();
   int iteration = 0;
   int packets_sent = 0;
   int padding_packets_generated = 0;
@@ -542,6 +578,10 @@ void PacingController::ProcessPackets() {
         EnqueuePacket(std::move(packet));
       }
       data_sent += packet_size;
+      if (packet_type != RtpPacketMediaType::kPadding &&
+          packet_type != RtpPacketMediaType::kAudio) {
+        media_burst_sent += packet_size;
+      }
       ++packets_sent;
 
       // Send done, update send time.
@@ -615,6 +655,11 @@ void PacingController::ProcessPackets() {
     if (!send_failure) {
       prober_.ProbeSent(CurrentTime(), data_sent, packets_sent);
     }
+  }
+
+  if (!is_probing && media_burst_sent > DataSize::Zero()) {
+    aimd_burst_controller_.OnBurstCompleted(
+        media_burst_sent, now, adaptive_burst_enabled_ && !congested_);
   }
 
   // Queue length has probably decreased, check if pacing rate needs to updated.
@@ -758,14 +803,28 @@ void PacingController::MaybeUpdateMediaRateDueToLongQueue(Timestamp now) {
 }
 
 Timestamp PacingController::NextUnpacedSendTime() const {
+  Timestamp unpaced_send_time = Timestamp::MinusInfinity();
   if (!pace_audio_) {
     Timestamp leading_audio_send_time =
         packet_queue_.LeadingPacketEnqueueTime(RtpPacketMediaType::kAudio);
     if (leading_audio_send_time.IsFinite()) {
-      return leading_audio_send_time;
+      unpaced_send_time = leading_audio_send_time;
     }
   }
-  return Timestamp::MinusInfinity();
+  // Allow high-priority retransmissions to bypass ordinary media debt when the
+  // link is not congested. Per-stream and aggregate RTX rate budgets in
+  // PacedSender still bound the retransmission wire rate.
+  if (!congested_) {
+    Timestamp leading_rtx_send_time =
+        packet_queue_.LeadingPacketEnqueueTimeForRetransmission();
+    if (leading_rtx_send_time.IsFinite()) {
+      unpaced_send_time = unpaced_send_time.IsFinite()
+                              ? std::min(unpaced_send_time,
+                                         leading_rtx_send_time)
+                              : leading_rtx_send_time;
+    }
+  }
+  return unpaced_send_time;
 }
 
 }  // namespace webrtc

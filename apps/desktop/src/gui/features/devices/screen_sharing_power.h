@@ -13,6 +13,11 @@
 
 namespace crossdesk {
 
+#ifdef __APPLE__
+void* BeginMacLatencyCriticalActivity(const char* reason);
+void EndMacLatencyCriticalActivity(void* token);
+#endif
+
 // Only an admitted controller wakes the display. The system can stay awake
 // independently between sessions. Call on the UI thread.
 class ScreenSharingPower {
@@ -22,7 +27,8 @@ class ScreenSharingPower {
   ScreenSharingPower(const ScreenSharingPower&) = delete;
   ScreenSharingPower& operator=(const ScreenSharingPower&) = delete;
 
-  void Update(bool sharing, KeepAwakeMode mode, bool defer_display = false);
+  void Update(bool sharing, KeepAwakeMode mode, bool defer_display = false,
+              bool latency_critical = false);
   void Reset();
 
  private:

@@ -18,10 +18,11 @@
 namespace minirtc {
 namespace {
 constexpr int kMaxPacketAge = 10'000;
-constexpr int kMaxNackPackets = 1000;
+constexpr int kMaxNackPackets = 2048;
 constexpr TimeDelta kDefaultRtt = TimeDelta::Millis(100);
 constexpr TimeDelta kRttWindow = TimeDelta::Millis(1500);
 constexpr TimeDelta kRepairWindow = TimeDelta::Seconds(5);
+constexpr TimeDelta kRecentReorderingWindow = TimeDelta::Seconds(3);
 constexpr TimeDelta kRtxLifetime =
     TimeDelta::Millis(video_recovery::kRtxLifetimeMs);
 // Number of times a packet can be nacked before giving up. Nack is sent at most
@@ -108,6 +109,14 @@ std::vector<uint16_t> NackRequester::OnReceivedPacket(uint16_t seq_num,
       if (missing_changed) *missing_changed = true;
     }
     if (!is_recovered) {
+      const Timestamp now = clock_->CurrentTime();
+      if (!HasRecentReordering(now)) {
+        // Retire stale reordering history after a clean in-order period so a
+        // fresh isolated reorder starts from an accurate distribution.
+        reordering_histogram_ =
+            Histogram(kNumReorderingBuckets, kMaxReorderedPackets);
+      }
+      last_reordering_time_ = now;
       UpdateReorderingStatistics(seq_num);
     }
     return {};
@@ -202,6 +211,7 @@ std::optional<Timestamp> NackRequester::FirstMissingTime(
 void NackRequester::ResetPathTiming() {
   reordering_histogram_ = Histogram(kNumReorderingBuckets, kMaxReorderedPackets);
   recent_reordering_ = {};
+  last_reordering_time_ = Timestamp::MinusInfinity();
   recent_rtt_ = {};
   recent_repairs_ = {};
   rtt_ = kDefaultRtt;
@@ -333,11 +343,13 @@ void NackRequester::AddPacketsToNack(uint16_t seq_num_start,
 
   const auto now = clock_->CurrentTime();
   const auto delay = SendNackDelay(now);
+  const int wait_packets =
+      HasRecentReordering(now) ? WaitNumberOfPackets(0.5) : 0;
   for (uint16_t seq_num = seq_num_start; seq_num != seq_num_end; ++seq_num) {
     // Do not send nack for packets that are already recovered by FEC or RTX
     if (recovered_list_.find(seq_num) != recovered_list_.end()) continue;
     nack_list_.insert_or_assign(
-        seq_num, NackInfo(seq_num, seq_num + WaitNumberOfPackets(0.5), now, delay));
+        seq_num, NackInfo(seq_num, seq_num + wait_packets, now, delay));
   }
 }
 
@@ -367,14 +379,20 @@ int64_t NackRequester::ReorderWaitMs(Timestamp now) const {
   return std::min(*middle, kMaxReorderDelayMs);
 }
 
+bool NackRequester::HasRecentReordering(Timestamp now) const {
+  return last_reordering_time_.IsFinite() && now >= last_reordering_time_ &&
+         now - last_reordering_time_ < kRecentReorderingWindow;
+}
+
 TimeDelta NackRequester::SendNackDelay(Timestamp now) const {
   const int64_t reorder_wait_ms = ReorderWaitMs(now);
   const int64_t rtt_ms = has_rtt_sample_ ? rtt_.ms() : kDefaultRtt.ms();
-  // On clean low-RTT direct links with no observed packet reordering, emit
+  // On clean low-RTT direct links with no recent packet reordering, emit
   // the initial NACK immediately instead of waiting for a delayed timer tick.
+  // Re-enable 0 ms NACK automatically once the recent reordering window clears.
   const int64_t rtt_based_delay_ms =
       (has_rtt_sample_ && rtt_ms <= 20 && reorder_wait_ms == 0 &&
-       reordering_histogram_.NumValues() == 0)
+       !HasRecentReordering(now))
           ? 0
           : std::min(rtt_ms / 4, kMaxRttBasedDelayMs);
   return TimeDelta::Millis(std::max(reorder_wait_ms, rtt_based_delay_ms));

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <mutex>
 #include <optional>
@@ -38,6 +39,7 @@
 #include "media_channel.h"
 #include "media_codec.h"
 #include "paced_sender.h"
+#include "raw_frame.h"
 #include "srtp_engine.h"
 #include "task_queue.h"
 #include "task_queue_lock_free.h"
@@ -240,11 +242,19 @@ class IceTransportController
   struct DecodeBacklog {
     std::atomic<int> pending{0};
     int64_t last_submission_ms = 0;  // Accessed only on the RTP delivery thread.
+    std::weak_ptr<VideoChannelReceive> receiver;
   };
   struct DecodeReservation {
     explicit DecodeReservation(const std::shared_ptr<DecodeBacklog>& backlog)
-        : backlog(backlog), previously_pending(backlog->pending.fetch_add(1)) {}
-    ~DecodeReservation() { --backlog->pending; }
+        : backlog(backlog),
+          previously_pending(
+              backlog->pending.fetch_add(1, std::memory_order_seq_cst)) {}
+    ~DecodeReservation() {
+      backlog->pending.fetch_sub(1, std::memory_order_seq_cst);
+      if (auto rx = backlog->receiver.lock()) {
+        rx->NotifyDecodeCapacityAvailable();
+      }
+    }
     std::shared_ptr<DecodeBacklog> backlog;
     const int previously_pending;
   };
@@ -371,7 +381,24 @@ class IceTransportController
     std::atomic<uint64_t> pacer_rejected_expected_queue_only_total{0};
     std::atomic<uint64_t> pacer_rejected_oldest_wait_only_total{0};
     std::atomic<uint64_t> pacer_rejected_both_total{0};
-    bool encode_frame_queued = false;  // Protected by stream_senders_mutex_.
+    struct PendingEncodeFrame {
+      RawFrame frame;
+      bool force_i_frame = false;
+      std::pair<int, int> target_resolution{0, 0};
+      uint64_t settings_generation = 0;
+      bool source_changed = false;
+      std::optional<int64_t> last_keyframe_enqueue_us;
+      int source_width = 0;
+      int source_height = 0;
+      std::chrono::steady_clock::time_point enqueue_time{};
+#if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
+      bool sample_timings = false;
+      uint64_t timing_generation = 0;
+#endif
+    };
+    // Single-slot latest-frame-wins mailbox protected by stream_senders_mutex_.
+    std::optional<PendingEncodeFrame> pending_encode_frame;
+    bool encode_task_scheduled = false;
     std::atomic<uint64_t> encode_queue_dropped_frame_total{0};
     int64_t frame_admission_window_started_ms = 0;
     uint64_t frame_admission_window_capture_start = 0;
@@ -708,8 +735,8 @@ class IceTransportController
   int64_t traffic_sample_ms_ = -1, last_paced_ms_ = -1;
   int64_t audio_bps_ = 0, control_bps_ = 0, paced_bps_ = 0;
   const std::shared_ptr<BulkPacer> bulk_pacer_ = std::make_shared<BulkPacer>();
-  TaskQueue bulk_data_queue_{"bulk data", TaskQueue::Precision::kHigh};
-  TaskQueue data_queue_{"data channels", TaskQueue::Precision::kHigh};
+  TaskQueue bulk_data_queue_{"bulk data", TaskQueue::Precision::kHigh, false};
+  TaskQueue data_queue_{"data channels", TaskQueue::Precision::kHigh, true};
   std::shared_ptr<TaskQueue> task_queue_cc_;
   std::shared_ptr<TaskQueue> task_queue_pacer_;
   std::unique_ptr<TaskQueue> task_queue_audio_;

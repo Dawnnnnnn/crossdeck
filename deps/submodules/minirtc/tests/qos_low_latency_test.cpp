@@ -1,6 +1,7 @@
 #include "congestion_control.h"
 #include "nack_requester.h"
 #include "native_video_frame.h"
+#include "pacing_controller.h"
 #include "pacing_policy.h"
 #include "video_recovery_timing.h"
 
@@ -93,6 +94,14 @@ bool TestCongestionControlLowRttP2p() {
   ok &= Expect(healthy_pacer.max_hold_back_window.has_value() &&
                    *healthy_pacer.max_hold_back_window == TimeDelta::Millis(1),
                "healthy 10ms P2P pacer config should set 1ms hold-back window");
+  ok &= Expect(healthy_pacer.adaptive_burst_enabled.has_value() &&
+                   *healthy_pacer.adaptive_burst_enabled,
+               "healthy 10ms P2P pacer config should enable AIMD adaptive burst");
+  ok &= Expect(healthy_pacer.max_burst_size.has_value() &&
+                   *healthy_pacer.max_burst_size == kAimdBurstCeiling,
+               "healthy 10ms P2P pacer config should allow up to 128 KB burst ceiling");
+  ok &= Expect(!healthy_pacer.congestion_backoff,
+               "healthy 10ms P2P must not signal congestion backoff");
   const DataRate baseline_pacing = healthy_pacer.data_rate();
 
   // Simulate a 1.6 s video idle gap; on a clean 10 ms P2P link, VideoResumeLimit
@@ -147,6 +156,11 @@ bool TestCongestionControlLowRttP2p() {
   ok &= Expect(congested_pacer.max_hold_back_window.has_value() &&
                    *congested_pacer.max_hold_back_window == TimeDelta::Millis(5),
                "sustained queue growth must revert hold-back window to 5ms");
+  ok &= Expect(congested_pacer.adaptive_burst_enabled.has_value() &&
+                   !*congested_pacer.adaptive_burst_enabled,
+               "sustained queue growth must disable adaptive burst straight-through");
+  ok &= Expect(congested_pacer.congestion_backoff,
+               "sustained queue growth must trigger AIMD burst backoff");
   ok &= Expect(congested_pacer.data_rate() < pre_spike_pacing * 0.6,
                "sustained queue growth must reduce pacing headroom");
 
@@ -158,6 +172,9 @@ bool TestCongestionControlLowRttP2p() {
   ok &= Expect(relay_pacer.max_hold_back_window.has_value() &&
                    *relay_pacer.max_hold_back_window == TimeDelta::Millis(5),
                "relay path must use 5ms hold-back window");
+  ok &= Expect(relay_pacer.adaptive_burst_enabled.has_value() &&
+                   !*relay_pacer.adaptive_burst_enabled,
+               "relay path must keep adaptive burst disabled");
 
   return ok;
 }
@@ -212,6 +229,93 @@ bool TestNackRequesterLowRtt() {
   ok &= Expect(after_reorder.empty(),
                "observed reordering must defer immediate NACK to guard against false NACK");
 
+  // After the recent reordering window clears with clean in-order arrivals,
+  // 0 ms immediate NACK must automatically recover instead of staying disabled
+  // for the rest of the session.
+  nack.ClearUpTo(107);
+  clock->AdvanceMs(3100);
+  ok &= Expect(nack.OnReceivedPacket(108, NackRequester::PacketSource::kOriginal)
+                   .empty(),
+               "in-order packet after clean window must not trigger NACK");
+  const auto recovered_immediate =
+      nack.OnReceivedPacket(110, NackRequester::PacketSource::kOriginal);
+  ok &= Expect(recovered_immediate.size() == 1 && recovered_immediate[0] == 109,
+               "clean window after transient reorder must re-enable 0ms immediate NACK");
+
+  return ok;
+}
+
+class RecordingPacketSender final
+    : public minirtc::webrtc::PacingController::PacketSender {
+ public:
+  void SendPacket(std::unique_ptr<minirtc::webrtc::RtpPacketToSend> packet,
+                  const minirtc::webrtc::PacedPacketInfo&) override {
+    sent_types.push_back(*packet->packet_type());
+    sent_bytes += static_cast<int64_t>(packet->payload_size());
+  }
+  std::vector<std::unique_ptr<minirtc::webrtc::RtpPacketToSend>> FetchFec()
+      override {
+    return {};
+  }
+  std::vector<std::unique_ptr<minirtc::webrtc::RtpPacketToSend>>
+  GeneratePadding(minirtc::webrtc::DataSize) override {
+    return {};
+  }
+
+  std::vector<minirtc::webrtc::RtpPacketMediaType> sent_types;
+  int64_t sent_bytes = 0;
+};
+
+bool TestPacingControllerAimdState() {
+  using namespace minirtc::webrtc;
+  bool ok = true;
+
+  FakeClock clock(1000);
+  RecordingPacketSender sender;
+  auto cfg = PacingController::DefaultConfiguration();
+  cfg.keyframe_flushing = true;
+  cfg.drain_large_queues = false;
+  cfg.send_burst_interval = TimeDelta::Millis(5);
+  PacingController pacer(&clock, &sender, cfg);
+  pacer.SetProbingEnabled(false);
+
+  // Disabled by default until CongestionControl reports a healthy direct path.
+  pacer.SetPacingRates(DataRate::BitsPerSec(6'250'000), DataRate::Zero());
+  ok &= Expect(pacer.EffectiveAdaptiveBurstSize() == DataSize::Zero(),
+               "adaptive burst must stay disabled before healthy path confirmation");
+
+  // Enabling adaptive burst exposes the 32 KB initial window at startup pacing rate.
+  pacer.SetMaxBurstSize(kAimdBurstCeiling);
+  pacer.SetAdaptiveBurstEnabled(true);
+  ok &= Expect(pacer.AdaptiveBurstWindow() == kAimdBurstInitial,
+               "PacingController AIMD window should initialize at 32 KB");
+  ok &= Expect(pacer.EffectiveAdaptiveBurstSize() == kAimdBurstInitial,
+               "6.25 Mbps pacing rate must permit full 32 KB initial adaptive burst");
+
+  // On a narrow link, effective adaptive burst is safely rate-bounded.
+  pacer.SetPacingRates(DataRate::BitsPerSec(800'000), DataRate::Zero());
+  ok &= Expect(pacer.EffectiveAdaptiveBurstSize() == DataSize::Bytes(10'000),
+               "narrow pacing rate must cap effective adaptive burst to 100ms wire debt");
+
+  // Entering congestion shrinks AIMD window by beta=0.85 and disables immediate burst.
+  pacer.SetPacingRates(DataRate::BitsPerSec(20'000'000), DataRate::Zero());
+  const DataSize before_backoff = pacer.AdaptiveBurstWindow();
+  pacer.SetCongested(true);
+  ok &= Expect(pacer.AdaptiveBurstWindow() < before_backoff,
+               "entering congestion must shrink AIMD burst window");
+  ok &= Expect(pacer.EffectiveAdaptiveBurstSize() == DataSize::Zero(),
+               "congested pacer must return zero effective adaptive burst");
+
+  // Clearing congestion restores effective burst at the backed-off window,
+  // while route reset restores the initial window and disables until confirmed.
+  pacer.SetCongested(false);
+  ok &= Expect(pacer.EffectiveAdaptiveBurstSize() == pacer.AdaptiveBurstWindow(),
+               "clearing congestion must re-enable effective burst at current window");
+  pacer.ResetAdaptiveBurst();
+  ok &= Expect(pacer.AdaptiveBurstWindow() == kAimdBurstInitial &&
+                   pacer.EffectiveAdaptiveBurstSize() == DataSize::Zero(),
+               "route reset must restore initial AIMD window and disable until confirmed");
+
   return ok;
 }
 
@@ -252,6 +356,7 @@ int main() {
   bool ok = true;
   ok &= TestCongestionControlLowRttP2p();
   ok &= TestNackRequesterLowRtt();
+  ok &= TestPacingControllerAimdState();
   ok &= TestCudaColorMetadataContract();
   if (ok) {
     std::cout << "ALL qos_low_latency_test checks passed.\n";

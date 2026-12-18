@@ -17,6 +17,13 @@
 #include <GL/glx.h>
 #endif
 
+#ifndef GL_MAP_WRITE_BIT
+#define GL_MAP_WRITE_BIT 0x0002
+#endif
+#ifndef GL_MAP_INVALIDATE_BUFFER_BIT
+#define GL_MAP_INVALIDATE_BUFFER_BIT 0x0004
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -46,6 +53,7 @@ constexpr size_t kFrameSlotCount = 3;
 // Keep at most one pending frame so bursts jump directly to the newest decoded
 // frame and superseded native GPU handles return to the decoder pool promptly.
 constexpr size_t kMaxPendingFrames = 1;
+constexpr size_t kCpuUploadPboCount = 2;
 #if CROSSDESK_OPENGL_CUDA_INTEROP
 constexpr size_t kCudaUploadSlotCount = 3;
 
@@ -216,6 +224,9 @@ struct OpenGlFunctions {
   PFNGLBINDFRAMEBUFFERPROC bind_framebuffer = nullptr;
   PFNGLFRAMEBUFFERTEXTURE2DPROC framebuffer_texture_2d = nullptr;
   PFNGLCHECKFRAMEBUFFERSTATUSPROC check_framebuffer_status = nullptr;
+  PFNGLBUFFERSUBDATAPROC buffer_sub_data = nullptr;
+  PFNGLMAPBUFFERRANGEPROC map_buffer_range = nullptr;
+  PFNGLUNMAPBUFFERPROC unmap_buffer = nullptr;
 #if CROSSDESK_OPENGL_CUDA_INTEROP
   PFNGLFENCESYNCPROC fence_sync = nullptr;
   PFNGLCLIENTWAITSYNCPROC client_wait_sync = nullptr;
@@ -270,6 +281,12 @@ struct OpenGlFunctions {
     return LoadOpenGlFunction(&gen_vertex_arrays, "glGenVertexArrays") &&
            LoadOpenGlFunction(&delete_vertex_arrays, "glDeleteVertexArrays") &&
            LoadOpenGlFunction(&bind_vertex_array, "glBindVertexArray");
+  }
+
+  void LoadPixelUnpackFunctions() {
+    LoadOpenGlFunction(&buffer_sub_data, "glBufferSubData");
+    LoadOpenGlFunction(&map_buffer_range, "glMapBufferRange");
+    LoadOpenGlFunction(&unmap_buffer, "glUnmapBuffer");
   }
 
 #if CROSSDESK_OPENGL_CUDA_INTEROP
@@ -424,10 +441,110 @@ struct OpenGlVideoRenderer::Impl {
   int cpu_texture_height = 0;
   bool pixel_unpack_buffer_available = false;
   bool unpack_subimage_available = false;
+  bool map_buffer_range_available = false;
+  bool cpu_pbo_enabled = false;
+  bool cpu_pbo_logged = false;
+  std::array<GLuint, kCpuUploadPboCount> cpu_pbos{};
+  size_t next_cpu_pbo = 0;
   uint64_t uploaded_sequence = 0;
   bool uploaded_full_range = false;
   bool uploaded_bt709 = false;
   VideoLatencyFrame uploaded_timing;
+
+  void ReleaseCpuPbos() {
+    for (GLuint &pbo : cpu_pbos) {
+      if (pbo != 0 && gl.delete_buffers) {
+        gl.delete_buffers(1, &pbo);
+      }
+      pbo = 0;
+    }
+    next_cpu_pbo = 0;
+  }
+
+  bool StageCpuNv12ToPbo(const unsigned char *y_data,
+                         const unsigned char *uv_data, size_t y_size,
+                         size_t required_size) {
+    if (!cpu_pbo_enabled || !y_data || !uv_data || required_size == 0 ||
+        y_size > required_size) {
+      return false;
+    }
+    const size_t uv_size = required_size - y_size;
+    const size_t slot = next_cpu_pbo;
+    GLuint &pbo = cpu_pbos[slot];
+    if (pbo == 0) {
+      gl.gen_buffers(1, &pbo);
+      if (pbo == 0) {
+        while (glGetError() != GL_NO_ERROR) {
+        }
+        cpu_pbo_enabled = false;
+        LOG_WARN("OpenGL CPU NV12 PBO creation failed; using synchronous upload");
+        return false;
+      }
+    }
+
+    gl.bind_buffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+    // Orphan storage before writing so the driver can allocate fresh backing
+    // memory without stalling on an in-flight GPU DMA from an earlier frame.
+    gl.buffer_data(GL_PIXEL_UNPACK_BUFFER,
+                   static_cast<GLsizeiptr>(required_size), nullptr,
+                   GL_STREAM_DRAW);
+    const GLenum alloc_error = glGetError();
+    if (alloc_error != GL_NO_ERROR) {
+      gl.bind_buffer(GL_PIXEL_UNPACK_BUFFER, 0);
+      while (glGetError() != GL_NO_ERROR) {
+      }
+      ReleaseCpuPbos();
+      cpu_pbo_enabled = false;
+      LOG_WARN("OpenGL CPU NV12 PBO allocation failed (error={}); using synchronous upload",
+               alloc_error);
+      return false;
+    }
+
+    bool staged = false;
+    bool used_map_buffer_range = false;
+    if (map_buffer_range_available && gl.map_buffer_range && gl.unmap_buffer) {
+      void *mapped = gl.map_buffer_range(
+          GL_PIXEL_UNPACK_BUFFER, 0, static_cast<GLsizeiptr>(required_size),
+          GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+      if (mapped) {
+        std::memcpy(mapped, y_data, y_size);
+        std::memcpy(static_cast<uint8_t *>(mapped) + y_size, uv_data, uv_size);
+        staged = gl.unmap_buffer(GL_PIXEL_UNPACK_BUFFER) == GL_TRUE;
+      }
+      if (staged) {
+        used_map_buffer_range = true;
+      } else {
+        map_buffer_range_available = false;
+        LOG_WARN("OpenGL CPU NV12 glMapBufferRange failed; disabling mapped PBO path");
+      }
+    }
+    if (!staged && gl.buffer_sub_data) {
+      while (glGetError() != GL_NO_ERROR) {
+      }
+      gl.buffer_sub_data(GL_PIXEL_UNPACK_BUFFER, 0,
+                         static_cast<GLsizeiptr>(y_size), y_data);
+      gl.buffer_sub_data(GL_PIXEL_UNPACK_BUFFER,
+                         static_cast<GLintptr>(y_size),
+                         static_cast<GLsizeiptr>(uv_size), uv_data);
+      staged = glGetError() == GL_NO_ERROR;
+    }
+    if (!staged) {
+      gl.bind_buffer(GL_PIXEL_UNPACK_BUFFER, 0);
+      while (glGetError() != GL_NO_ERROR) {
+      }
+      ReleaseCpuPbos();
+      cpu_pbo_enabled = false;
+      LOG_WARN("OpenGL CPU NV12 PBO write failed; using synchronous upload");
+      return false;
+    }
+    next_cpu_pbo = (slot + 1) % kCpuUploadPboCount;
+    if (!cpu_pbo_logged) {
+      LOG_INFO("OpenGL CPU NV12 double-buffered PBO upload enabled (path={})",
+               used_map_buffer_range ? "MapBufferRange" : "BufferSubData");
+      cpu_pbo_logged = true;
+    }
+    return true;
+  }
 
 #if CROSSDESK_OPENGL_CUDA_INTEROP
   enum class CudaUploadResult {
@@ -817,6 +934,13 @@ struct OpenGlVideoRenderer::Impl {
     texture_height = 0;
     cpu_texture_width = 0;
     cpu_texture_height = 0;
+    pixel_unpack_buffer_available = false;
+    unpack_subimage_available = false;
+    map_buffer_range_available = false;
+    cpu_pbo_enabled = false;
+    cpu_pbo_logged = false;
+    cpu_pbos = {};
+    next_cpu_pbo = 0;
     uploaded_sequence = 0;
     uploaded_full_range = false;
     uploaded_bt709 = false;
@@ -863,6 +987,15 @@ bool OpenGlVideoRenderer::Setup() {
                     HasOpenGlExtension(extensions, "GL_ARB_pixel_buffer_object")));
   impl_->unpack_subimage_available = !is_gles || major >= 3 ||
       HasOpenGlExtension(extensions, "GL_EXT_unpack_subimage");
+  impl_->gl.LoadPixelUnpackFunctions();
+  const bool has_map_buffer_range_ext = major >= 3 ||
+      (!is_gles && HasOpenGlExtension(extensions, "GL_ARB_map_buffer_range"));
+  impl_->map_buffer_range_available = has_map_buffer_range_ext &&
+      impl_->gl.map_buffer_range != nullptr &&
+      impl_->gl.unmap_buffer != nullptr;
+  impl_->cpu_pbo_enabled = impl_->pixel_unpack_buffer_available &&
+      (impl_->map_buffer_range_available ||
+       impl_->gl.buffer_sub_data != nullptr);
   impl_->scaling_available = impl_->gl.LoadFramebufferFunctions();
   impl_->framebuffer_target = major >= 3 ? GL_DRAW_FRAMEBUFFER : GL_FRAMEBUFFER;
   impl_->framebuffer_binding =
@@ -1208,6 +1341,7 @@ void OpenGlVideoRenderer::Teardown() {
 #if CROSSDESK_OPENGL_CUDA_INTEROP
   impl_->ReleaseCudaInterop();
 #endif
+  impl_->ReleaseCpuPbos();
   if (impl_->y_texture != 0)
     glDeleteTextures(1, &impl_->y_texture);
   if (impl_->uv_texture != 0)
@@ -1248,8 +1382,10 @@ void OpenGlVideoRenderer::SetSuspended(bool suspended) {
 }
 
 void OpenGlVideoRenderer::TrimIdleUploads() {
+  if (!IsReady()) return;
+  impl_->ReleaseCpuPbos();
 #if CROSSDESK_OPENGL_CUDA_INTEROP
-  if (IsReady()) impl_->TrimIdleCudaUploads();
+  impl_->TrimIdleCudaUploads();
 #endif
 }
 
@@ -1634,20 +1770,17 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       glBindTexture(GL_TEXTURE_2D, upload_y_texture);
       impl_->gl.active_texture(GL_TEXTURE1);
       glBindTexture(GL_TEXTURE_2D, upload_uv_texture);
+      bool use_cpu_pbo = false;
       if (use_pixel_unpack_buffer) {
 #if CROSSDESK_OPENGL_CUDA_INTEROP
         impl_->gl.bind_buffer(
             GL_PIXEL_UNPACK_BUFFER,
             impl_->cuda_upload_slots[cuda_upload_slot].buffer);
 #endif
+      } else {
+        use_cpu_pbo =
+            impl_->StageCpuNv12ToPbo(y_data, uv_data, y_size, required_size);
       }
-      const void *y_pixels = use_pixel_unpack_buffer
-                                 ? nullptr
-                                 : static_cast<const void *>(y_data);
-      const void *uv_pixels =
-          use_pixel_unpack_buffer
-              ? reinterpret_cast<const void *>(static_cast<uintptr_t>(y_size))
-              : static_cast<const void *>(uv_data);
       int uploaded_texture_width = impl_->cpu_texture_width;
       int uploaded_texture_height = impl_->cpu_texture_height;
 #if CROSSDESK_OPENGL_CUDA_INTEROP
@@ -1658,32 +1791,58 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
             impl_->cuda_upload_slots[cuda_upload_slot].texture_height;
       }
 #endif
-      if (uploaded_texture_width != source_width ||
-          uploaded_texture_height != source_height) {
-        impl_->gl.active_texture(GL_TEXTURE0);
-        glTexImage2D(GL_TEXTURE_2D, 0,
-                     impl_->modern_gl ? GL_R8 : GL_LUMINANCE, source_width,
-                     source_height, 0,
-                     impl_->modern_gl ? GL_RED : GL_LUMINANCE, GL_UNSIGNED_BYTE,
-                     y_pixels);
-        impl_->gl.active_texture(GL_TEXTURE1);
-        glTexImage2D(GL_TEXTURE_2D, 0,
-                     impl_->modern_gl ? GL_RG8 : GL_LUMINANCE_ALPHA,
-                     source_width / 2, source_height / 2, 0,
-                     impl_->modern_gl ? GL_RG : GL_LUMINANCE_ALPHA,
-                     GL_UNSIGNED_BYTE, uv_pixels);
-      } else {
-        impl_->gl.active_texture(GL_TEXTURE0);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, source_width, source_height,
-                        impl_->modern_gl ? GL_RED : GL_LUMINANCE,
-                        GL_UNSIGNED_BYTE, y_pixels);
-        impl_->gl.active_texture(GL_TEXTURE1);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, source_width / 2,
-                        source_height / 2,
-                        impl_->modern_gl ? GL_RG : GL_LUMINANCE_ALPHA,
-                        GL_UNSIGNED_BYTE, uv_pixels);
+      const auto issue_nv12_upload = [&](const void *y_src, const void *uv_src) {
+        if (uploaded_texture_width != source_width ||
+            uploaded_texture_height != source_height) {
+          impl_->gl.active_texture(GL_TEXTURE0);
+          glTexImage2D(GL_TEXTURE_2D, 0,
+                       impl_->modern_gl ? GL_R8 : GL_LUMINANCE, source_width,
+                       source_height, 0,
+                       impl_->modern_gl ? GL_RED : GL_LUMINANCE, GL_UNSIGNED_BYTE,
+                       y_src);
+          impl_->gl.active_texture(GL_TEXTURE1);
+          glTexImage2D(GL_TEXTURE_2D, 0,
+                       impl_->modern_gl ? GL_RG8 : GL_LUMINANCE_ALPHA,
+                       source_width / 2, source_height / 2, 0,
+                       impl_->modern_gl ? GL_RG : GL_LUMINANCE_ALPHA,
+                       GL_UNSIGNED_BYTE, uv_src);
+        } else {
+          impl_->gl.active_texture(GL_TEXTURE0);
+          glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, source_width, source_height,
+                          impl_->modern_gl ? GL_RED : GL_LUMINANCE,
+                          GL_UNSIGNED_BYTE, y_src);
+          impl_->gl.active_texture(GL_TEXTURE1);
+          glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, source_width / 2,
+                          source_height / 2,
+                          impl_->modern_gl ? GL_RG : GL_LUMINANCE_ALPHA,
+                          GL_UNSIGNED_BYTE, uv_src);
+        }
+      };
+
+      const bool bound_pbo = use_pixel_unpack_buffer || use_cpu_pbo;
+      const void *y_pixels =
+          bound_pbo ? nullptr : static_cast<const void *>(y_data);
+      const void *uv_pixels =
+          bound_pbo
+              ? reinterpret_cast<const void *>(static_cast<uintptr_t>(y_size))
+              : static_cast<const void *>(uv_data);
+      issue_nv12_upload(y_pixels, uv_pixels);
+      if (bound_pbo) {
+        impl_->gl.bind_buffer(GL_PIXEL_UNPACK_BUFFER, 0);
       }
-      const GLenum upload_error = glGetError();
+      GLenum upload_error = glGetError();
+      if (upload_error != GL_NO_ERROR && use_cpu_pbo) {
+        LOG_WARN("OpenGL CPU NV12 PBO texture upload failed (error={}); "
+                 "retrying synchronous upload",
+                 upload_error);
+        while (glGetError() != GL_NO_ERROR) {
+        }
+        impl_->ReleaseCpuPbos();
+        impl_->cpu_pbo_enabled = false;
+        issue_nv12_upload(static_cast<const void *>(y_data),
+                          static_cast<const void *>(uv_data));
+        upload_error = glGetError();
+      }
       upload_succeeded = upload_error == GL_NO_ERROR;
       if (upload_succeeded) {
         if (!use_pixel_unpack_buffer) {

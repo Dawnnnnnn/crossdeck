@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <shared_mutex>
 #include <utility>
 
 #include "device_controller_factory.h"
@@ -1010,10 +1011,26 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
   defer_display = capture_needed && owner_.WaitingForPrivacyDisplay() &&
                   GetWindowsPrivacyOutputState() != PrivacyOutputState::isolated;
 #endif
+  bool viewer_active = false;
+  {
+    std::shared_lock lock(owner_.remote_sessions_mutex_);
+    viewer_active = std::any_of(
+        owner_.remote_sessions_.begin(), owner_.remote_sessions_.end(),
+        [](const auto& entry) {
+          const auto& session = entry.second;
+          return session && !session->closing_ &&
+                 (session->connection_status_ == MiniRtcConnectionConnecting ||
+                  session->connection_status_ == MiniRtcConnectionConnected);
+        });
+  }
   // The persistent Windows host owns the idle policy. Its frontend still
   // handles the display and system requests for locally captured LAN sessions.
-  screen_sharing_power_.Update(capture_needed, owner_.managed_host_frontend_
-      ? KeepAwakeMode::off : owner_.config_center_->GetKeepAwakeMode(), defer_display);
+  screen_sharing_power_.Update(
+      capture_needed,
+      owner_.managed_host_frontend_
+          ? KeepAwakeMode::off
+          : owner_.config_center_->GetKeepAwakeMode(),
+      defer_display, capture_needed || viewer_active);
 
   // Restore the previous session's modes and apply the new controller's saved
   // selections before starting capture or allowing an early input return.

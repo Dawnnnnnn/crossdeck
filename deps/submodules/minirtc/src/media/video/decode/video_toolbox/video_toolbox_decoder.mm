@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <climits>
+#include <condition_variable>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -84,6 +85,44 @@ const char* RecoveryName(Recovery reason) {
   }
 }
 
+bool IsDecoderSessionMalfunction(OSStatus status) {
+  return status == kVTVideoDecoderMalfunctionErr ||
+         status == kVTSessionMalfunctionErr ||
+         status == kVTInvalidSessionErr ||
+         status == kVTVideoDecoderRemovedErr ||
+         status == kVTVideoDecoderNotAvailableNowErr ||
+         status == kVTVideoDecoderCallbackMessagingErr;
+}
+
+bool IsUsingHardwareAcceleratedDecoder(
+    [[maybe_unused]] VTDecompressionSessionRef session) {
+  if (!session) return false;
+#if TARGET_OS_OSX
+  CFTypeRef using_hw = nullptr;
+  const OSStatus status = VTSessionCopyProperty(
+      session,
+      kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+      kCFAllocatorDefault, &using_hw);
+  const bool result = (status == noErr && using_hw == kCFBooleanTrue);
+  if (using_hw) CFRelease(using_hw);
+  return result;
+#elif TARGET_OS_IOS && __IPHONE_OS_VERSION_MAX_ALLOWED >= 170000
+  if (@available(iOS 17.0, *)) {
+    CFTypeRef using_hw = nullptr;
+    const OSStatus status = VTSessionCopyProperty(
+        session,
+        kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+        kCFAllocatorDefault, &using_hw);
+    const bool result = (status == noErr && using_hw == kCFBooleanTrue);
+    if (using_hw) CFRelease(using_hw);
+    return result;
+  }
+  return false;
+#else
+  return false;
+#endif
+}
+
 std::vector<NaluUnit> ExtractNalUnits(const uint8_t* buffer, size_t size) {
   std::vector<NaluUnit> nalus;
 
@@ -140,19 +179,63 @@ class VideoToolboxDecoder::Impl {
   Impl(std::shared_ptr<SystemClock> clock, bool native_video_output, VideoCodecType codec);
   ~Impl();
 
-  void RecoverAtKeyFrame() { RequestRecovery(Recovery::Backlog); }
+  void RecoverAtKeyFrame() { callback_state_->RequestRecovery(Recovery::Backlog); }
   int Init();
   int Decode(std::unique_ptr<ReceivedFrame> frame,
              std::function<void(const DecodedFrame*)> on_decoded_cb);
   std::string GetDecoderName() const;
 
  private:
-  void CloseSession();
+  struct FrameTimestamps {
+    int64_t captured_us = 0;
+    int64_t received_us = 0;
+    uint64_t generation = 0;
+    std::function<void(const DecodedFrame*)> on_decoded;
+  };
+
+  // Shared ownership with per-frame VideoToolbox output-handler blocks so late
+  // async callbacks from invalidated sessions never dereference Impl*.
+  struct CallbackState {
+    CallbackState(std::shared_ptr<SystemClock> clock_in, bool native_output,
+                  bool is_av1)
+        : clock(std::move(clock_in)),
+          native_video_output(native_output),
+          av1(is_av1) {}
+
+    void RequestRecovery(Recovery reason) {
+      Recovery expected = Recovery::None;
+      recovery.compare_exchange_strong(expected, reason);
+    }
+
+    void FinishActiveCallback() {
+      std::lock_guard lock(mutex);
+      if (active_callbacks > 0) {
+        --active_callbacks;
+      }
+      if (active_callbacks == 0) {
+        cv.notify_all();
+      }
+    }
+
+    std::shared_ptr<SystemClock> clock;
+    const bool native_video_output;
+    const bool av1;
+    std::atomic<bool> decode_failed{false};
+    std::atomic<uint64_t> decoded_frame_count{0};
+    std::atomic<uint64_t> session_generation{0};
+    std::atomic<Recovery> recovery{Recovery::None};
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::unordered_map<uintptr_t, FrameTimestamps> pending_timestamps;
+    size_t active_callbacks = 0;
+    bool shutting_down = false;
+#ifdef SAVE_DECODED_NV12_STREAM
+    FILE* file_nv12 = nullptr;
+#endif
+  };
+
+  void CloseSession(bool wait_for_frames);
   bool CreateSession();
-  void RequestRecovery(Recovery reason) {
-    Recovery expected = Recovery::None;
-    recovery_.compare_exchange_strong(expected, reason);
-  }
   bool StoreParameterSet(ParameterKind kind, NaluUnit nalu);
   bool UpdateH26xFormat(const PictureParameterSets& sets);
   bool PrepareNalus(const uint8_t* data, size_t size,
@@ -160,36 +243,28 @@ class VideoToolboxDecoder::Impl {
                     PictureParameterSets& picture_sets);
   int UseSoftware(std::unique_ptr<ReceivedFrame> frame,
                   std::function<void(const DecodedFrame*)> callback, bool key);
-  static void DecodeCallback(void* decompression_output_ref_con, void* source_frame_ref_con,
-                             OSStatus status, VTDecodeInfoFlags info_flags,
-                             CVImageBufferRef image_buffer, CMTime pts, CMTime duration);
+  static void HandleDecodeOutput(const std::shared_ptr<CallbackState>& state,
+                                 uintptr_t frame_id, OSStatus status,
+                                 VTDecodeInfoFlags info_flags,
+                                 CVImageBufferRef image_buffer);
 
  private:
   std::shared_ptr<SystemClock> clock_;
   const bool native_video_output_;
   const bool hevc_;
   const bool av1_;
+  std::shared_ptr<CallbackState> callback_state_;
   Av1Sequence av1_sequence_;
   std::shared_ptr<Dav1dAv1Decoder> fallback_;
-  std::atomic<bool> decode_failed_{false};
   std::atomic<uint64_t> submitted_frame_count_{0};
-  std::atomic<uint64_t> decoded_frame_count_{0};
-  std::atomic<Recovery> recovery_{Recovery::None};
-  struct FrameTimestamps {
-    int64_t captured_us;
-    int64_t received_us;
-    std::function<void(const DecodedFrame*)> on_decoded;
-  };
-  std::mutex timestamps_mutex_;
-  std::unordered_map<uintptr_t, FrameTimestamps> pending_timestamps_;
   uintptr_t next_frame_id_ = 0;
+  std::vector<uint8_t> nal_sample_buffer_;
 
   VTDecompressionSessionRef decompression_session_;
   CMVideoFormatDescriptionRef format_desc_;
   std::array<std::unordered_map<uint32_t, ParameterSetRef>, 3> parameter_sets_;
   PictureParameterSets format_sets_{};
 
-  FILE* file_nv12_ = nullptr;
   FILE* file_h264_ = nullptr;
   std::string h264_file_name_;
   std::string nv12_file_name_;
@@ -201,17 +276,33 @@ VideoToolboxDecoder::Impl::Impl(std::shared_ptr<SystemClock> clock,
       native_video_output_(native_video_output),
       hevc_(codec == VideoCodecType::H265),
       av1_(codec == VideoCodecType::AV1),
+      callback_state_(std::make_shared<CallbackState>(
+          clock_, native_video_output, codec == VideoCodecType::AV1)),
       decompression_session_(nullptr),
       format_desc_(nullptr) {}
 
 VideoToolboxDecoder::Impl::~Impl() {
-  CloseSession();
+  std::unordered_map<uintptr_t, FrameTimestamps> abandoned;
+  {
+    std::lock_guard lock(callback_state_->mutex);
+    callback_state_->shutting_down = true;
+    callback_state_->session_generation.fetch_add(1);
+    abandoned.swap(callback_state_->pending_timestamps);
+  }
+  abandoned.clear();
+  CloseSession(true);
+  {
+    std::unique_lock lock(callback_state_->mutex);
+    callback_state_->cv.wait(
+        lock, [this] { return callback_state_->active_callbacks == 0; });
+  }
   if (format_desc_) CFRelease(format_desc_);
 
 #ifdef SAVE_DECODED_NV12_STREAM
-  if (file_nv12_) {
-    fflush(file_nv12_);
-    file_nv12_ = nullptr;
+  if (callback_state_->file_nv12) {
+    fflush(callback_state_->file_nv12);
+    fclose(callback_state_->file_nv12);
+    callback_state_->file_nv12 = nullptr;
   }
 #endif
 
@@ -238,8 +329,8 @@ int VideoToolboxDecoder::Impl::Init() {
 #ifdef SAVE_DECODED_NV12_STREAM
   nv12_file_name_ =
       log_dir + "decoded_nv12_stream_" + std::to_string(reinterpret_cast<uintptr_t>(this)) + ".yuv";
-  file_nv12_ = fopen(nv12_file_name_.c_str(), "w+b");
-  if (!file_nv12_) {
+  callback_state_->file_nv12 = fopen(nv12_file_name_.c_str(), "w+b");
+  if (!callback_state_->file_nv12) {
     LOG_WARN("Fail to open {}", nv12_file_name_.c_str());
   }
 #endif
@@ -276,27 +367,29 @@ int VideoToolboxDecoder::Impl::Decode(
 
   if (!data || !size) return -1;
   bool is_keyframe = false;
-  std::vector<uint8_t> nal_sample;
   if (av1_) {
     if (auto fallback = std::atomic_load(&fallback_))
       return fallback->Decode(std::move(received_frame), std::move(on_receive_decoded_frame));
     Av1TemporalUnit unit;
     if (!ReadAv1TemporalUnit(data, size, av1_sequence_, unit)) return -1;
-    if (unit.sequence_changed && decompression_session_) RequestRecovery(Recovery::FormatChanged);
+    if (unit.sequence_changed && decompression_session_)
+      callback_state_->RequestRecovery(Recovery::FormatChanged);
     if (!unit.has_picture) return 0;
     is_keyframe = unit.key_frame;
-    if (decode_failed_.load())
+    if (callback_state_->decode_failed.load())
       return UseSoftware(std::move(received_frame), std::move(on_receive_decoded_frame), is_keyframe);
   } else {
     PictureParameterSets sets{};
-    if (!PrepareNalus(data, size, nal_sample, is_keyframe, sets)) return -1;
+    nal_sample_buffer_.clear();
+    if (!PrepareNalus(data, size, nal_sample_buffer_, is_keyframe, sets)) return -1;
     if (!sets[kPps]) return 0;  // Parameter sets can arrive before the picture.
     if (sets != format_sets_ && !UpdateH26xFormat(sets)) return -1;
-    data = nal_sample.data();
-    size = nal_sample.size();
+    data = nal_sample_buffer_.data();
+    size = nal_sample_buffer_.size();
   }
 
-  const Recovery reason = recovery_.load();
+  const Recovery reason = callback_state_->recovery.load();
+  bool created_session = false;
   if (!decompression_session_ || reason != Recovery::None) {
     // A replacement session cannot use pictures referenced by the old one.
     if (!is_keyframe || (av1_ && av1_sequence_.obu.empty())) return -1;
@@ -306,6 +399,7 @@ int VideoToolboxDecoder::Impl::Decode(
       if (av1_) return UseSoftware(std::move(received_frame), std::move(on_receive_decoded_frame), true);
       return -1;
     }
+    created_session = true;
   }
 
   CMBlockBufferRef block_buffer = nullptr;
@@ -351,27 +445,74 @@ int VideoToolboxDecoder::Impl::Decode(
                          is_keyframe ? kCFBooleanFalse : kCFBooleanTrue);
   }
 
-  uintptr_t frame_id;
-  {
-    std::lock_guard lock(timestamps_mutex_);
-    frame_id = ++next_frame_id_;
-    pending_timestamps_[frame_id] = {received_frame->CapturedTimestamp(),
-                                     received_frame->ReceivedTimestamp(),
-                                     std::move(on_receive_decoded_frame)};
-  }
+  const bool can_retry_keyframe = !av1_ && is_keyframe && !created_session;
+  auto submit_frame = [&](std::function<void(const DecodedFrame*)> cb,
+                          VTDecodeInfoFlags& decode_flags) -> OSStatus {
+    uintptr_t frame_id = 0;
+    const uint64_t generation = callback_state_->session_generation.load();
+    {
+      std::lock_guard lock(callback_state_->mutex);
+      frame_id = ++next_frame_id_;
+      callback_state_->pending_timestamps[frame_id] = {
+          received_frame->CapturedTimestamp(),
+          received_frame->ReceivedTimestamp(),
+          generation,
+          std::move(cb)};
+    }
+    std::shared_ptr<CallbackState> state = callback_state_;
+    decode_flags = 0;
+    const OSStatus decode_status =
+        VTDecompressionSessionDecodeFrameWithOutputHandler(
+            decompression_session_, sample_buffer,
+            kVTDecodeFrame_EnableAsynchronousDecompression, &decode_flags,
+            ^(OSStatus cb_status, VTDecodeInfoFlags cb_flags,
+              CVImageBufferRef image_buffer, CMTime /*pts*/,
+              CMTime /*duration*/) {
+              HandleDecodeOutput(state, frame_id, cb_status, cb_flags,
+                                 image_buffer);
+            });
+    if (decode_status != noErr || (decode_flags & kVTDecodeInfo_FrameDropped)) {
+      FrameTimestamps dropped{};
+      {
+        std::lock_guard lock(callback_state_->mutex);
+        if (auto it = callback_state_->pending_timestamps.find(frame_id);
+            it != callback_state_->pending_timestamps.end()) {
+          dropped = std::move(it->second);
+          callback_state_->pending_timestamps.erase(it);
+        }
+      }
+    }
+    return decode_status;
+  };
+
   VTDecodeInfoFlags decode_flags = 0;
-  status = VTDecompressionSessionDecodeFrame(decompression_session_, sample_buffer,
-                                             kVTDecodeFrame_EnableAsynchronousDecompression,
-                                             reinterpret_cast<void*>(frame_id), &decode_flags);
-  if (status != noErr || (decode_flags & kVTDecodeInfo_FrameDropped)) {
-    std::lock_guard lock(timestamps_mutex_);
-    pending_timestamps_.erase(frame_id);
+  // Retain the original callback when an in-place keyframe retry is possible
+  // so a racy async callback erase can never lose the callback on retry.
+  status = submit_frame(can_retry_keyframe ? on_receive_decoded_frame
+                                           : std::move(on_receive_decoded_frame),
+                        decode_flags);
+  if (status != noErr && IsDecoderSessionMalfunction(status) && !av1_) {
+    if (can_retry_keyframe) {
+      // Recover in-place on the current keyframe (e.g. after sleep/wake or
+      // GPU reset) instead of dropping it and waiting for another PLI cycle.
+      LOG_WARN(
+          "{} hit session malfunction (status={}) on keyframe; recreating "
+          "session and retrying immediately",
+          GetDecoderName(), status);
+      if (CreateSession()) {
+        status = submit_frame(std::move(on_receive_decoded_frame), decode_flags);
+      }
+    } else if (!is_keyframe) {
+      // Tear down the malfunctioning session immediately so broken hardware
+      // resources are released before the recovery keyframe arrives.
+      CloseSession(false);
+    }
   }
   CFRelease(sample_buffer);
   if (status != noErr) {
-    RequestRecovery(Recovery::DecodeError);
-    if (av1_) decode_failed_.store(true);
-    LOG_ERROR("VTDecompressionSessionDecodeFrame failed, status: {}", status);
+    callback_state_->RequestRecovery(Recovery::DecodeError);
+    if (av1_) callback_state_->decode_failed.store(true);
+    LOG_ERROR("VTDecompressionSessionDecodeFrameWithOutputHandler failed, status: {}", status);
   } else {
     const uint64_t frame_count = ++submitted_frame_count_;
     if (frame_count == 1 || frame_count % 300 == 0) {
@@ -443,7 +584,7 @@ bool VideoToolboxDecoder::Impl::PrepareNalus(const uint8_t* data, size_t size,
 
 int VideoToolboxDecoder::Impl::UseSoftware(std::unique_ptr<ReceivedFrame> frame,
     std::function<void(const DecodedFrame*)> callback, bool key) {
-  CloseSession();
+  CloseSession(false);
   auto decoder = std::make_shared<Dav1dAv1Decoder>(clock_, native_video_output_);
   if (decoder->Init() != 0) return -1;
   std::atomic_store(&fallback_, decoder);
@@ -457,16 +598,27 @@ std::string VideoToolboxDecoder::Impl::GetDecoderName() const {
   return hevc_ ? "VideoToolbox (H.265)" : "VideoToolbox (H.264)";
 }
 
-void VideoToolboxDecoder::Impl::CloseSession() {
+void VideoToolboxDecoder::Impl::CloseSession(bool wait_for_frames) {
+  std::unordered_map<uintptr_t, FrameTimestamps> abandoned;
+  {
+    std::lock_guard lock(callback_state_->mutex);
+    callback_state_->session_generation.fetch_add(1);
+    abandoned.swap(callback_state_->pending_timestamps);
+  }
+  // Release abandoned frame callbacks (and their decode reservations) outside
+  // the lock so the receiver thread can wake immediately.
+  abandoned.clear();
   if (decompression_session_) {
-    VTDecompressionSessionWaitForAsynchronousFrames(decompression_session_);
+    // Skip WaitForAsynchronousFrames during runtime error/backlog recovery so
+    // a stalled or malfunctioning hardware decoder never blocks session rebuild.
+    // Output-handler blocks retain shared_ptr<CallbackState> and never touch
+    // Impl*, so any late callback from this invalidated session stays safe.
+    if (wait_for_frames) {
+      VTDecompressionSessionWaitForAsynchronousFrames(decompression_session_);
+    }
     VTDecompressionSessionInvalidate(decompression_session_);
     CFRelease(decompression_session_);
     decompression_session_ = nullptr;
-  }
-  {
-    std::lock_guard lock(timestamps_mutex_);
-    pending_timestamps_.clear();
   }
 }
 
@@ -489,7 +641,7 @@ bool VideoToolboxDecoder::Impl::UpdateH26xFormat(const PictureParameterSets& set
   }
   if (decompression_session_ && !CMFormatDescriptionEqual(format_desc_, candidate) &&
       !VTDecompressionSessionCanAcceptFormatDescription(decompression_session_, candidate)) {
-    RequestRecovery(Recovery::FormatChanged);
+    callback_state_->RequestRecovery(Recovery::FormatChanged);
   }
   if (format_desc_) CFRelease(format_desc_);
   format_desc_ = candidate;
@@ -498,10 +650,10 @@ bool VideoToolboxDecoder::Impl::UpdateH26xFormat(const PictureParameterSets& set
 }
 
 bool VideoToolboxDecoder::Impl::CreateSession() {
-  CloseSession();
-  // WaitForAsynchronousFrames above can deliver errors from the old session.
-  // Clear them only after it has drained; callbacks never recreate a session.
-  recovery_.store(Recovery::None);
+  CloseSession(false);
+  // Stale callbacks from the closed session carry an older generation and
+  // are ignored without touching recovery.
+  callback_state_->recovery.store(Recovery::None);
   if (av1_) {
     if (format_desc_) CFRelease(format_desc_);
     format_desc_ = nullptr;
@@ -511,10 +663,6 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
       return false;
     }
   }
-
-  VTDecompressionOutputCallbackRecord callback = {};
-  callback.decompressionOutputCallback = &DecodeCallback;
-  callback.decompressionOutputRefCon = this;
 
   CFMutableDictionaryRef decoder_spec = CFDictionaryCreateMutable(
       kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -551,11 +699,13 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
                        io_surface_properties);
 
   const OSStatus status = VTDecompressionSessionCreate(nullptr, format_desc_, decoder_spec,
-                                                       output_attributes, &callback,
+                                                       output_attributes, nullptr,
                                                        &decompression_session_);
   if (status == noErr && decompression_session_) {
     VTSessionSetProperty(decompression_session_,
                          kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+    LOG_INFO("{} decompression session ready: hardware={}", GetDecoderName(),
+             IsUsingHardwareAcceleratedDecoder(decompression_session_));
   }
   CFRelease(io_surface_properties);
   CFRelease(pixel_format_number);
@@ -568,36 +718,55 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
   return status == noErr;
 }
 
-void VideoToolboxDecoder::Impl::DecodeCallback(void* decompression_output_ref_con,
-                                               void* source_frame_ref_con, OSStatus status,
-                                               VTDecodeInfoFlags info_flags,
-                                               CVImageBufferRef image_buffer, CMTime pts,
-                                               CMTime duration) {
-  VideoToolboxDecoder::Impl* impl =
-      static_cast<VideoToolboxDecoder::Impl*>(decompression_output_ref_con);
-  if (!impl) {
-    LOG_ERROR("Decode callback received null decompression output ref con");
-    return;
-  }
+void VideoToolboxDecoder::Impl::HandleDecodeOutput(
+    const std::shared_ptr<CallbackState>& state, uintptr_t frame_id,
+    OSStatus status, VTDecodeInfoFlags info_flags,
+    CVImageBufferRef image_buffer) {
+  if (!state) return;
+
+  // Declared before timestamps so timestamps (and its decode reservation) are
+  // destroyed before FinishActiveCallback() notifies ~Impl().
+  struct ActiveCallbackGuard {
+    std::shared_ptr<CallbackState> state;
+    bool active = false;
+    ~ActiveCallbackGuard() {
+      if (active) state->FinishActiveCallback();
+    }
+  } callback_guard{state, false};
 
   FrameTimestamps timestamps{};
   {
-    std::lock_guard lock(impl->timestamps_mutex_);
-    const auto it =
-        impl->pending_timestamps_.find(reinterpret_cast<uintptr_t>(source_frame_ref_con));
-    if (it == impl->pending_timestamps_.end()) return;
+    std::lock_guard lock(state->mutex);
+    if (state->shutting_down) return;
+    const auto it = state->pending_timestamps.find(frame_id);
+    if (it == state->pending_timestamps.end()) return;
     timestamps = std::move(it->second);
-    impl->pending_timestamps_.erase(it);
+    state->pending_timestamps.erase(it);
+    ++state->active_callbacks;
+    callback_guard.active = true;
   }
 
+  if (timestamps.generation != state->session_generation.load()) return;
+
   if (status != noErr) {
-    if (impl->av1_) impl->decode_failed_.store(true);
-    impl->RequestRecovery(Recovery::DecodeError);
-    LOG_ERROR("Decode callback received error status: {}", status);
+    if (timestamps.generation == state->session_generation.load()) {
+      if (state->av1) state->decode_failed.store(true);
+      state->RequestRecovery(Recovery::DecodeError);
+      LOG_ERROR("Decode callback received error status: {}", status);
+    }
     return;
   }
 
-  if (impl->recovery_.load() != Recovery::None) return;
+  if (state->recovery.load() != Recovery::None) return;
+
+  if (info_flags & kVTDecodeInfo_FrameDropped) return;
+  if (info_flags & kVTDecodeInfo_FrameInterrupted) {
+    if (timestamps.generation == state->session_generation.load()) {
+      state->RequestRecovery(Recovery::DecodeError);
+      LOG_WARN("Decode callback frame interrupted; requesting keyframe recovery");
+    }
+    return;
+  }
 
   if (!image_buffer) {
     LOG_ERROR("Decode callback received null image buffer");
@@ -622,7 +791,7 @@ void VideoToolboxDecoder::Impl::DecodeCallback(void* decompression_output_ref_co
   if (!GetNv12FrameSize(width, height, &frame_size)) return;
   DecodedFrame decoded_frame;
   MiniRtcNativeVideoFrame native_frame{};
-  if (impl->native_video_output_) {
+  if (state->native_video_output) {
     // The IOSurface carries its range and color attachments to the display
     // layer. Only consumers requesting untagged NV12 need CPU normalization.
     native_frame = DescribePixelBuffer(pixel_buffer);
@@ -638,9 +807,9 @@ void VideoToolboxDecoder::Impl::DecodeCallback(void* decompression_output_ref_co
   decoded_frame.SetDecodedHeight(height);
   decoded_frame.SetCapturedTimestamp(timestamps.captured_us);
   decoded_frame.SetReceivedTimestamp(timestamps.received_us);
-  decoded_frame.SetDecodedTimestamp(impl->clock_->CurrentTimeUs());
+  decoded_frame.SetDecodedTimestamp(state->clock->CurrentTimeUs());
 
-  const uint64_t frame_count = ++impl->decoded_frame_count_;
+  const uint64_t frame_count = ++state->decoded_frame_count;
   if (frame_count == 1 || frame_count % 300 == 0) {
     LOG_DEBUG("VideoToolbox decoded frame {}, size={}x{}, pixel_format={}",
              frame_count, width, height, pixel_format);
@@ -648,8 +817,10 @@ void VideoToolboxDecoder::Impl::DecodeCallback(void* decompression_output_ref_co
 
   if (timestamps.on_decoded) {
 #ifdef SAVE_DECODED_NV12_STREAM
-    fwrite((unsigned char*)decoded_frame.Buffer(), 1, decoded_frame.Size(),
-           impl->file_nv12_);
+    if (state->file_nv12) {
+      fwrite((unsigned char*)decoded_frame.Buffer(), 1, decoded_frame.Size(),
+             state->file_nv12);
+    }
 #endif
     timestamps.on_decoded(&decoded_frame);
   }

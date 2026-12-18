@@ -114,6 +114,12 @@ FecSymbols RtpFecSender::AddPacket(const uint8_t* p, size_t size,
   }
   ++stats_.source_packets;
   if (!config_.source_ratio || config_.fec_bitrate_bps == 0) return result;
+  if (config_.suppress_delta_fec && !keyframe) {
+    if (!pending_.empty()) {
+      result = Flush(repair_ssrc, now_ms);
+    }
+    return result;
+  }
   if (last_packet_ms_ < 0 && config_.fec_bitrate_bps >= 0)
     rate_budget_.SetRate(config_.fec_bitrate_bps, now_ms);
   if (last_packet_ms_ >= 0 &&
@@ -256,7 +262,7 @@ void RtpFecReceiver::Cache(const std::vector<uint8_t>& packet, int64_t now_ms) {
   const uint16_t seq = Read16(packet.data() + 2);
   // A duplicate must not refresh the retention deadline.
   if (sources_.count(seq)) return;
-  if (sources_.size() >= 512) {
+  if (sources_.size() >= 2048) {
     const auto oldest = std::min_element(
         sources_.begin(), sources_.end(), [](const auto& a, const auto& b) {
           return a.second.arrival < b.second.arrival;
@@ -296,7 +302,7 @@ FecSymbols RtpFecReceiver::AddPacket(const uint8_t* p, size_t size,
     const Key key{Read32(p + 4), Read16(h + 12)};
     auto it = blocks_.find(key);
     if (it == blocks_.end()) {
-      if (blocks_.size() >= 64) {
+      if (blocks_.size() >= 256) {
         auto oldest = std::min_element(
             blocks_.begin(), blocks_.end(), [](const auto& a, const auto& b) {
               return a.second->arrival < b.second->arrival;

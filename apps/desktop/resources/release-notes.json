@@ -1,6 +1,11 @@
 {
   "zh-CN": [
-    "1.7.13-10 更新内容",
+    "1.7.13-11 更新内容",
+    "全面升级 P2P 传输与抗丢包低延迟管线：引入 Pacer AIMD 自适应突发窗口（24–128 KB）与高优重传（RTX）零等待插队，接收端反馈（CCFB）随低 RTT 动态收紧至 10ms；近期无乱序时自动恢复 0ms 立即 NACK 并扩容丢包缓存至 2048；新增队列感知 FEC 抑流与极低 RTT（≤20ms）P 帧 FEC 抑制，避免弱网积压放大延迟；为 UDP 媒体通路启用 QoS 标记（DSCP AF41 / macOS 视频服务类别）与 TCP_NODELAY，并提升核心媒体收发与编解码线程调度优先级。",
+    "消除编解码衔接排队滞留：发送端编码队列升级为单槽“最新帧覆盖”机制，繁忙时自动丢弃陈旧未编码帧并完整合并关键帧与画面源切换请求；接收端引入解码准入即时唤醒机制，解码槽位一经释放立即驱动下一帧入队，消除旧有轮询等待间隔。",
+    "深度调优全平台视频编解码器：macOS VideoToolbox 启用零帧延迟缓冲、管线预热、macOS 15+ 高刷实时上限、防静默退化软编保护、码率/帧率迟滞防抖及解码故障关键帧原位瞬时恢复；NVIDIA NVENC 关闭前瞻与重排延迟及 CBR 填充；Windows WMF 与 AMD AMF 统一 0.5ms 高精度轮询与冗余配置跳过；SVT-AV1 加固低延迟出包防护，OpenH264 升级为 NV12 零拷贝 Y 平面并保持既有画质下限。",
+    "全面提升端到端画面呈帧与输入跟手度：macOS Metal 渲染管线升级为无 VSync 三缓冲、离主线程单飞行帧直出，降低呈现延迟；优化 macOS ScreenCaptureKit 与 Windows WGC 采集队列及刷新率节拍对齐，消除双重限帧与静止恢复首帧等待；为 OpenGL 软解 NV12 渲染加入双缓冲 PBO 异步上传；在活跃会话期间启用 Windows 1ms 高精度时钟与 macOS 实时反 App Nap 保障，并新增 macOS 光标指纹缓存、高刷自适应光标同步与聚焦视频区鼠标去合并。",
+    "1.7.13-10 历史更新",
     "彻底修复 macOS 在线更新或覆盖安装后「辅助功能」与「录屏与系统录音」权限失效的问题：改用固定长期代码签名证书对 CrossDeck.app、在线更新器、内置动态库与虚拟麦克风驱动签名，将 TCC 校验标识从每次构建变化的 cdhash 稳定为固定证书指纹。",
     "启用从旧版 ad-hoc 签名到固定签名的自动一次性权限迁移：从 1.7.13-9 及更早版本升级到本版时，安装程序与首次启动会自动清理系统设置中残留的失效旧授权条目（无需手动删除），仅需重新授权一次；后续所有在线更新均会自动保留两项系统权限，不再重复授权。",
     "1.7.13-9 历史更新",
@@ -38,7 +43,12 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-10",
+    "What’s New in 1.7.13-11",
+    "Upgraded the P2P transport and loss-recovery pipeline for lower end-to-end latency: introduced AIMD adaptive pacer bursts (24–128 KB), immediate high-priority RTX dispatch, and RTT-adaptive CCFB feedback down to 10ms; auto-restores 0ms immediate NACK after 3s of in-order delivery with expanded 2048-packet buffers; added queue-aware FEC throttling and delta-frame FEC suppression on very low-RTT links (≤20ms); enabled UDP media QoS markings (DSCP AF41 / macOS video service type), TCP_NODELAY, and elevated real-time priority for core media threads.",
+    "Eliminated encode/decode handoff queuing stalls: upgraded the sender encode queue to single-slot latest-frame-wins replacement while preserving pending keyframe and source-change requests, and added instant decode-capacity wakeup on the receiver so waiting frames start decoding as soon as a slot frees up.",
+    "Deep low-latency codec tuning across platforms: enabled zero-frame delay, session pre-warming, macOS 15+ high-refresh real-time caps, hardware-fallback protection, bitrate/FPS hysteresis, and in-place keyframe recovery on decode errors in macOS VideoToolbox; disabled lookahead, reorder delay, and CBR filler data in NVIDIA NVENC; unified 0.5ms high-resolution polling and redundant reconfiguration skips in Windows WMF and AMD AMF; hardened SVT-AV1 low-latency packet retrieval and switched OpenH264 to zero-copy NV12 Y-plane input while keeping existing quality limits.",
+    "Improved end-to-end presentation and input responsiveness: moved macOS Metal rendering to a dedicated off-main-thread triple-buffered non-VSync single-in-flight pipeline; aligned macOS ScreenCaptureKit and Windows WGC capture queues and refresh-rate pacing to remove double-pacing and idle-resume waits; added double-buffered PBO asynchronous uploads for CPU NV12 OpenGL rendering; enabled Windows 1ms high-resolution timers and macOS latency-critical anti-App Nap assertions during active sessions alongside macOS cursor caching, high-refresh cursor sync, and uncoalesced mouse input.",
+    "Earlier in 1.7.13-10",
     "Fixed macOS Accessibility and Screen Recording permissions breaking after online updates or reinstalls: CrossDeck.app, the updater, bundled libraries, and the virtual microphone driver are now signed with a persistent code-signing certificate so macOS TCC anchors permissions to a stable certificate fingerprint instead of a per-build ad-hoc cdhash.",
     "Enabled automatic one-time permission migration when upgrading from legacy ad-hoc builds (1.7.13-9 or earlier): the installer and first launch automatically clear stale permission entries so you only need to grant Accessibility and Screen Recording once more without manually removing old rows; all future online updates preserve both permissions automatically.",
     "Earlier in 1.7.13-9",
@@ -76,7 +86,12 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-10 更新內容",
+    "1.7.13-11 更新內容",
+    "全面升級 P2P 傳輸與抗封包遺失低延遲管線：導入 Pacer AIMD 自適應突發視窗（24–128 KB）與高優先重傳（RTX）即時插隊，接收端回饋（CCFB）於低 RTT 下動態收緊至 10ms；近期無亂序時自動恢復 0ms 立即 NACK 並將封包快取擴容至 2048；新增佇列感知 FEC 抑流與極低 RTT（≤20ms）P 影格 FEC 抑制；為 UDP 媒體通道啟用 QoS 標記（DSCP AF41 / macOS 視訊服務類別）與 TCP_NODELAY，並提升核心媒體執行緒排程優先權。",
+    "消除編解碼銜接排隊滯留：傳送端編碼佇列升級為單槽「最新影格覆蓋」機制，忙碌時自動丟棄陳舊未編碼影格並完整保留關鍵影格與來源切換請求；接收端加入解碼容量即時喚醒機制，解碼槽位釋放後立即啟動下一影格，消除原有輪詢等待延遲。",
+    "深度調校全平台視訊編解碼器：macOS VideoToolbox 啟用零影格延遲、管線預熱、macOS 15+ 高更新率即時上限、防靜默退化軟編保護、位元率／幀率防抖及解碼異常關鍵影格原位瞬時恢復；NVIDIA NVENC 關閉前瞻、重排延遲與 CBR 填充；Windows WMF 與 AMD AMF 統一 0.5ms 高精度輪詢並跳過冗餘設定；加固 SVT-AV1 低延遲取包，OpenH264 升級為 NV12 零拷貝 Y 平面並維持既有畫質下限。",
+    "全面提升畫面呈現與輸入跟手度：macOS Metal 渲染改為無 VSync 三緩衝、離主執行緒單飛行影格直出；最佳化 macOS ScreenCaptureKit 與 Windows WGC 擷取佇列及更新率節拍對齊，消除雙重限幀與靜止恢復等待；為 OpenGL 軟解 NV12 加入雙緩衝 PBO 非同步上傳；於活躍連線期間啟用 Windows 1ms 高精度計時器與 macOS 即時防 App Nap 保障，並新增 macOS 游標快取、高更新率游標同步與視訊區滑鼠去合併。",
+    "1.7.13-10 歷史更新",
     "徹底修正 macOS 線上更新或覆蓋安裝後「輔助使用」與「螢幕錄製與系統音訊錄製」權限失效的問題：改用固定長期程式碼簽章憑證為 CrossDeck.app、更新程式、內建動態函式庫與虛擬麥克風驅動簽章，將 TCC 驗證識別固定為憑證指紋而非每次建置變動的 cdhash。",
     "啟用從舊版 ad-hoc 簽章升級的一次性自動權限遷移：從 1.7.13-9 或更早版本升級至本版時，安裝程式與首次啟動會自動清除系統設定中失效的舊授權項目（免手動移除），僅需再授權一次；此後所有線上更新皆會自動保留系統權限。",
     "1.7.13-9 歷史更新",
@@ -114,7 +129,12 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-10",
+    "Что нового в версии 1.7.13-11",
+    "Модернизирован низколатентный конвейер P2P-передачи и восстановления потерь: добавлено адаптивное AIMD-окно всплесков Pacer (24–128 КБ), немедленная отправка приоритетных RTX-пакетов и адаптивный интервал CCFB до 10 мс при низком RTT; автоматический возврат к 0 мс NACK при отсутствии переупорядочивания и расширение буферов до 2048 пакетов; управление FEC по задержке очереди и подавление FEC для P-кадров при RTT ≤20 мс; разметка UDP QoS (DSCP AF41 / видеокласс macOS), TCP_NODELAY и повышенный приоритет ключевых медиапотоков.",
+    "Устранены задержки в очередях между кодированием и декодированием: очередь кодирования переведена на однослотовую замену самым свежим кадром с сохранением запросов ключевого кадра и смены источника, а декодер на стороне приёма теперь пробуждается мгновенно при освобождении слота без ожидания таймера опроса.",
+    "Глубокая низколатентная настройка кодеков на всех платформах: для macOS VideoToolbox включены нулевая задержка буфера, прогрев сессии, высокий лимит частоты на macOS 15+, защита от тихого отката на программное кодирование, сглаживание изменений битрейта/FPS и мгновенное восстановление декодера на ключевом кадре; в NVIDIA NVENC отключены lookahead, задержка переупорядочивания и заполнитель CBR; в Windows WMF и AMD AMF унифицирован 0,5 мс опрос и пропуск лишних переконфигураций; усилена выборка пакетов SVT-AV1, а OpenH264 переведён на нулевое копирование Y-плоскости NV12 с сохранением прежних ограничений качества.",
+    "Повышена отзывчивость вывода и ввода: рендерер macOS Metal переведён на выделенный поток вне главного потока с тройной буферизацией и отключённым VSync; синхронизированы очереди и тактирование macOS ScreenCaptureKit и Windows WGC; добавлена асинхронная загрузка NV12 через двойной буфер PBO в OpenGL; во время активных сеансов включены 1 мс системный таймер Windows и защита macOS от App Nap, а также кэширование отпечатков курсора, высокочастотная синхронизация курсора и отключение объединения событий мыши в области видео на macOS.",
+    "Ранее в 1.7.13-10",
     "Исправлена потеря разрешений «Универсальный доступ» и «Запись экрана» на macOS после онлайн-обновлений: CrossDeck.app, модуль обновления, встроенные библиотеки и драйвер виртуального микрофона теперь подписываются постоянным сертификатом подписи кода, чтобы macOS TCC привязывала разрешения к стабильному отпечатку сертификата вместо меняющегося cdhash.",
     "Включена автоматическая разовая миграция разрешений при обновлении со старых ad-hoc сборок (1.7.13-9 и ранее): установщик и первый запуск автоматически очистят устаревшие записи без ручного удаления; достаточно выдать разрешения один раз, а все последующие обновления сохранят их автоматически.",
     "Ранее в 1.7.13-9",
@@ -152,6 +172,11 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-11 の更新内容",
+    "P2P 伝送とパケットロス復旧の低遅延パイプラインを刷新しました：Pacer の AIMD 適応バースト（24〜128 KB）と高優先度 RTX の即時割り込み送信、低 RTT 時に最短 10ms へ短縮する CCFB フィードバックを導入。順序逆転がない状態では 0ms 即時 NACK に自動復帰し、パケットキャッシュを 2048 へ拡張しました。さらにキュー遅延連動 FEC 抑制と極低 RTT（20ms 以下）時の P フレーム FEC 抑止、UDP QoS（DSCP AF41 / macOS ビデオクラス）、TCP_NODELAY、主要メディアスレッドの高優先度化を有効化しています。",
+    "エンコード・デコード間のキュー滞留を解消しました：送信側エンコードキューを単一スロットの最新フレーム上書き方式へ変更し、キーフレーム要求やソース切替フラグを失わずに古い未処理フレームを破棄。受信側ではデコード枠の空きを即座に通知して待ちフレームを即時投入できるようにしました。",
+    "全プラットフォームの映像コーデックを低遅延向けに最適化しました：macOS VideoToolbox でゼロフレーム遅延・パイプライン予熱・macOS 15 以降の高リフレッシュ上限・ソフトエンコードへの無音フォールバック防止・ビットレート/FPS ヒステリシス・デコード障害時のキーフレーム即時復旧を実装。NVIDIA NVENC のルックアヘッド/リオーダー遅延/CBR フィラーを無効化し、Windows WMF と AMD AMF の 0.5ms 高精度ポーリングを統一、SVT-AV1 の取得保護強化と OpenH264 の NV12 ゼロコピー Y 平面入力（既存の画質下限を維持）を導入しました。",
+    "描画・キャプチャ・システム応答と入力追従性を強化しました：macOS Metal 描画をメインスレッドから分離した非 VSync・トリプルバッファの単一インフライト方式へ移行。macOS ScreenCaptureKit と Windows WGC のキュー・リフレッシュレート同期を最適化し、OpenGL ソフトデコード NV12 にダブルバッファ PBO 非同期転送を追加しました。アクティブセッション中の Windows 1ms 高精度タイマーおよび macOS App Nap 抑止に加え、macOS のカーソルキャッシュ・高リフレッシュ同期・マウスイベント統合解除に対応しています。",
     "1.7.13-10 の更新内容",
     "macOS でオンライン更新や上書きインストール後に「アクセシビリティ」および「画面収録」権限が無効になる問題を修正しました。CrossDeck.app、アップデーター、同梱ライブラリ、仮想マイクドライバを固定の長期コード署名証明書で署名し、TCC の識別をビルドごとに変わる cdhash から安定した証明書フィンガープリントへ変更しています。",
     "旧 ad-hoc 署名版（1.7.13-9 以前）からのアップグレード時に 1 回限りの自動権限移行を有効化しました。システム設定の古い無効エントリを自動で整理するため手動削除は不要で、今回 1 回のみ再許可すれば今後のオンライン更新では権限がそのまま引き継がれます。",
@@ -190,7 +215,12 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-10 업데이트 내용",
+    "1.7.13-11 업데이트 내용",
+    "P2P 전송 및 패킷 손실 복구 저지연 파이프라인을 전면 업그레이드했습니다. Pacer AIMD 적응형 버스트(24–128 KB), 고우선순위 RTX 즉시 전송, 저 RTT 구간 최소 10ms CCFB 피드백을 도입했고, 순서 뒤바뀜이 없으면 0ms 즉시 NACK으로 자동 복귀하며 패킷 버퍼를 2048개로 확장했습니다. 큐 지연 감지 FEC 억제, 초저 RTT(≤20ms) P프레임 FEC 생략, UDP QoS(DSCP AF41 / macOS 비디오 클래스), TCP_NODELAY 및 핵심 미디어 스레드 실시간 우선순위도 적용했습니다.",
+    "인코딩·디코딩 구간 대기 지연을 제거했습니다. 송신 인코드 큐를 단일 슬롯 ‘최신 프레임 덮어쓰기’ 방식으로 전환해 키프레임 및 소스 변경 요청을 유지하면서 오래된 미처리 프레임을 즉시 폐기하며, 수신 측은 디코드 슬롯이 비는 즉시 대기 프레임을 깨워 폴링 지연을 없앴습니다.",
+    "전 플랫폼 비디오 코덱을 심층 저지연 튜닝했습니다. macOS VideoToolbox에 0프레임 지연, 세션 예열, macOS 15+ 고주사율 실시간 상한, 소프트웨어 인코딩 무음 폴백 방지, 비트레이트/FPS 히스테리시스 및 디코드 오류 시 키프레임 즉시 복구를 추가했습니다. NVIDIA NVENC의 룩어헤드·재정렬 지연·CBR 필러를 끄고, Windows WMF와 AMD AMF의 0.5ms 고정밀 폴링을 통일했으며, SVT-AV1 패킷 수신 보호와 OpenH264 NV12 제로카피 Y 평면 입력(기존 화질 기준 유지)을 적용했습니다.",
+    "렌더링·캡처·시스템 실시간성과 입력 반응성을 높였습니다. macOS Metal 렌더링을 메인 스레드에서 분리된 비-VSync 트리플 버퍼 단일 인플라이트 파이프라인으로 전환하고, macOS ScreenCaptureKit 및 Windows WGC의 큐와 주사율 페이싱을 정밀 정렬했습니다. OpenGL 소프트웨어 디코드 NV12 경로에 더블 버퍼 PBO 비동기 업로드를 추가하고, 활성 세션 중 Windows 1ms 고정밀 타이머와 macOS App Nap 방지, macOS 커서 캐시·고주사율 동기화·마우스 이벤트 병합 해제를 활성화했습니다.",
+    "1.7.13-10 이전 업데이트",
     "macOS 온라인 업데이트나 덮어쓰기 설치 후 ‘손쉬운 사용’ 및 ‘화면 기록’ 권한이 풀리는 문제를 해결했습니다. CrossDeck.app, 업데이터, 내장 라이브러리 및 가상 마이크 드라이버를 고정 장기 코드 서명 인증서로 서명하여 TCC 검증 기준을 매 빌드마다 바뀌는 cdhash에서 안정적인 인증서 지문으로 고정했습니다.",
     "기존 ad-hoc 서명 버전(1.7.13-9 이하)에서 업그레이드할 때 1회 자동 권한 마이그레이션을 지원합니다. 시스템 설정의 만료된 이전 항목을 자동으로 정리해 수동 삭제 없이 한 번만 다시 허용하면 이후 모든 온라인 업데이트에서 권한이 자동으로 유지됩니다.",
     "1.7.13-9 이전 업데이트",
@@ -228,7 +258,12 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-10",
+    "Neuerungen in 1.7.13-11",
+    "P2P-Übertragungs- und Verlustwiederherstellungs-Pipeline für noch geringere Latenz ausgebaut: adaptives AIMD-Pacer-Burst-Fenster (24–128 KB), sofortiger Versand hochpriorisierter RTX-Pakete und RTT-abhängiges CCFB-Feedback bis hinab zu 10 ms; automatische Rückkehr zu 0-ms-NACK ohne Paketumordnung samt auf 2048 Pakete vergrößerten Puffern; warteschlangenabhängige FEC-Drosselung sowie P-Frame-FEC-Unterdrückung bei sehr niedrigem RTT (≤20 ms); UDP-QoS-Markierung (DSCP AF41 / macOS-Videoklasse), TCP_NODELAY und erhöhte Priorität für zentrale Medien-Threads.",
+    "Warteschlangenstaus zwischen Kodierung und Dekodierung beseitigt: Die Sende-Kodierwarteschlange nutzt nun Einzelplatz-Überschreibung mit dem neuesten Frame unter Erhalt ausstehender Keyframe- und Quellenwechsel-Anforderungen; auf Empfangsseite weckt ein freigewordener Dekodierslot den nächsten Frame sofort ohne Polling-Pause auf.",
+    "Plattformübergreifende Low-Latency-Codec-Optimierungen: macOS VideoToolbox unterstützt nun Null-Frame-Pufferung, Sitzungs-Vorwärmung, hohe Echtzeit-Bildraten ab macOS 15, Schutz vor stillem Software-Fallback, Bitraten-/FPS-Hysterese sowie direkte Keyframe-Wiederherstellung bei Dekodierfehlern; NVIDIA NVENC deaktiviert Lookahead, Reorder-Verzögerung und CBR-Fülldaten; Windows WMF und AMD AMF nutzen einheitliches 0,5-ms-Präzisions-Polling ohne redundante Neukonfiguration; SVT-AV1-Paketabruf gehärtet und OpenH264 auf Zero-Copy-NV12-Y-Ebene umgestellt (bisherige Qualitätsgrenzen bleiben erhalten).",
+    "Darstellung, Erfassung, System-Echtzeitverhalten und Eingabe verbessert: macOS Metal rendert nun entkoppelt vom Hauptthread mit Dreifachpufferung ohne VSync; Warteschlangen und Bildwiederholraten-Taktung von macOS ScreenCaptureKit und Windows WGC wurden präzise abgestimmt; OpenGL-CPU-NV12 nutzt jetzt asynchrone Doppelpuffer-PBO-Uploads; während aktiver Sitzungen laufen ein 1-ms-Systemtimer unter Windows und macOS-App-Nap-Schutz, ergänzt um macOS-Cursor-Caching, Hochfrequenz-Cursor-Sync und entkoppelte Mausereignisse im Videobereich.",
+    "Früher in 1.7.13-10",
     "Verlust der macOS-Berechtigungen für Bedienungshilfen und Bildschirmaufnahme nach Online-Updates behoben: CrossDeck.app, Updater, gebündelte Bibliotheken und der virtuelle Mikrofontreiber werden nun mit einem dauerhaften Code-Signing-Zertifikat signiert, sodass macOS TCC an einen stabilen Zertifikats-Fingerabdruck statt an wechselnde Ad-hoc-cdhashes bindet.",
     "Einmalige automatische Berechtigungsmigration beim Upgrade von früheren Ad-hoc-Builds (1.7.13-9 oder älter) aktiviert: Veraltete Einträge werden automatisch bereinigt, sodass die Freigabe nur noch einmalig erteilt werden muss und bei allen künftigen Online-Updates automatisch erhalten bleibt.",
     "Früher in 1.7.13-9",
@@ -266,7 +301,12 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de 1.7.13-10",
+    "Nouveautés de 1.7.13-11",
+    "Pipeline P2P de transport et de récupération des pertes modernisé pour réduire la latence de bout en bout : salves adaptatives AIMD du Pacer (24–128 Ko), envoi immédiat des retransmissions RTX prioritaires et retours CCFB abaissés jusqu’à 10 ms à faible RTT ; retour automatique au NACK immédiat (0 ms) sans réordonnancement avec tampons portés à 2048 paquets ; régulation FEC selon la file d’attente et suppression du FEC sur les images P à très faible RTT (≤20 ms) ; marquage QoS UDP (DSCP AF41 / classe vidéo macOS), TCP_NODELAY et priorité temps réel des threads médias clés.",
+    "Suppression des attentes entre encodage et décodage : la file d’encodage passe au remplacement sur emplacement unique par la dernière image tout en préservant les demandes d’image clé et de changement de source, et le récepteur réveille instantanément le décodage dès qu’un emplacement se libère.",
+    "Réglage approfondi faible latence des codecs : macOS VideoToolbox active le délai nul, le préchauffage de session, le plafond haute fréquence temps réel sur macOS 15+, la protection contre le repli logiciel silencieux, l’hystérésis débit/FPS et la récupération directe sur image clé en cas d’erreur ; NVIDIA NVENC désactive le lookahead, le délai de réordonnancement et les données de remplissage CBR ; Windows WMF et AMD AMF unifient l’interrogation haute précision à 0,5 ms ; SVT-AV1 est renforcé et OpenH264 adopte une entrée plan Y NV12 zéro copie tout en préservant la qualité.",
+    "Affichage, capture, réactivité système et saisie optimisés : le rendu macOS Metal bascule hors thread principal en triple tampon sans VSync ; les files et cadences de macOS ScreenCaptureKit et Windows WGC sont alignées sur la fréquence d’affichage ; le rendu OpenGL NV12 logiciel utilise des transferts asynchrones PBO en double tampon ; un minuteur 1 ms sous Windows et la protection anti-App Nap sur macOS s’activent durant les sessions, avec cache de curseur, synchronisation haute fréquence et désactivation du regroupement souris sur macOS.",
+    "Précédemment dans 1.7.13-10",
     "Correction de la perte des autorisations macOS d’accessibilité et d’enregistrement de l’écran après une mise à jour en ligne : CrossDeck.app, le module de mise à jour, les bibliothèques intégrées et le pilote de microphone virtuel sont désormais signés avec un certificat persistant afin que macOS TCC s’appuie sur une empreinte stable plutôt que sur un cdhash ad-hoc propre à chaque build.",
     "Activation de la migration automatique unique des autorisations lors de la mise à niveau depuis une ancienne version ad-hoc (1.7.13-9 ou antérieure) : les entrées obsolètes sont nettoyées automatiquement sans suppression manuelle, une seule réautorisation suffit et toutes les mises à jour suivantes conserveront vos autorisations.",
     "Précédemment dans 1.7.13-9",
@@ -304,7 +344,12 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-10",
+    "Novedades de la versión 1.7.13-11",
+    "Se actualizó la canalización P2P de transporte y recuperación ante pérdidas para reducir la latencia de extremo a extremo: ráfagas adaptativas AIMD del Pacer (24–128 KB), envío inmediato de retransmisiones RTX prioritarias y retroalimentación CCFB adaptada al RTT hasta 10 ms; retorno automático a NACK inmediato de 0 ms sin desorden y búferes ampliados a 2048 paquetes; regulación de FEC según la cola y supresión de FEC en fotogramas P con RTT muy bajo (≤20 ms); QoS UDP (DSCP AF41 / clase de vídeo en macOS), TCP_NODELAY y mayor prioridad en los hilos multimedia principales.",
+    "Se eliminaron los atascos en las colas entre codificación y decodificación: la cola de codificación ahora reemplaza en un único espacio por el fotograma más reciente conservando las solicitudes de fotograma clave y cambio de fuente, y el receptor despierta la decodificación al instante en cuanto queda un espacio libre.",
+    "Ajuste profundo de baja latencia en códecs multiplataforma: macOS VideoToolbox incorpora retardo cero, precalentamiento de sesión, límite en tiempo real de alta frecuencia en macOS 15+, protección frente al retroceso silencioso a software, histéresis de tasa de bits/FPS y recuperación inmediata en fotograma clave ante fallos; NVIDIA NVENC desactiva lookahead, retardo de reordenación y relleno CBR; Windows WMF y AMD AMF unifican el sondeo de alta precisión de 0,5 ms; SVT-AV1 refuerza la obtención de paquetes y OpenH264 pasa a plano Y NV12 sin copias manteniendo los límites de calidad actuales.",
+    "Mejor respuesta de presentación, captura y entrada: el renderizado macOS Metal pasa a un hilo dedicado con triple búfer y sin VSync; se alinean las colas y cadencias de macOS ScreenCaptureKit y Windows WGC con la frecuencia del monitor; el renderizado OpenGL NV12 por CPU añade carga asíncrona con doble búfer PBO; durante sesiones activas se habilitan el temporizador de 1 ms en Windows y protección contra App Nap en macOS, junto con caché de cursor, sincronización de alta frecuencia y eventos de ratón sin fusión en macOS.",
+    "Anteriormente en 1.7.13-10",
     "Se corrigió la pérdida de permisos de Accesibilidad y Grabación de pantalla en macOS tras actualizaciones en línea: CrossDeck.app, el actualizador, las bibliotecas incluidas y el controlador de micrófono virtual ahora se firman con un certificado persistente para que macOS TCC valide una huella estable en lugar de un cdhash ad-hoc que cambia en cada compilación.",
     "Se activó la migración automática única al actualizar desde versiones ad-hoc anteriores (1.7.13-9 o previas): las entradas obsoletas se limpian automáticamente sin borrarlas a mano, solo tendrás que conceder los permisos una última vez y las próximas actualizaciones los conservarán.",
     "Anteriormente en 1.7.13-9",
@@ -342,7 +387,12 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-10",
+    "Novidades da versão 1.7.13-11",
+    "Atualizamos todo o pipeline P2P de transporte e recuperação de perdas para menor latência ponta a ponta: rajadas adaptativas AIMD no Pacer (24–128 KB), envio imediato de retransmissões RTX prioritárias e feedback CCFB ajustado ao RTT até 10 ms; retorno automático ao NACK imediato de 0 ms sem reordenação e buffers ampliados para 2048 pacotes; controle de FEC sensível à fila e supressão de FEC em quadros P com RTT muito baixo (≤20 ms); marcação QoS UDP (DSCP AF41 / categoria de vídeo no macOS), TCP_NODELAY e prioridade elevada para threads de mídia essenciais.",
+    "Eliminamos filas represadas entre codificação e decodificação: a fila de codificação passou a substituir em slot único pelo quadro mais recente preservando pedidos de keyframe e troca de origem, e o receptor agora acorda a decodificação instantaneamente assim que uma vaga é liberada.",
+    "Ajuste profundo de baixa latência nos codecs em todas as plataformas: o macOS VideoToolbox ganhou atraso zero, pré-aquecimento de sessão, limite de alta frequência em tempo real no macOS 15+, proteção contra fallback silencioso para software, histerese de bitrate/FPS e recuperação imediata em keyframe após erros; o NVIDIA NVENC desativou lookahead, atraso de reordenação e preenchimento CBR; Windows WMF e AMD AMF unificaram polling de alta precisão de 0,5 ms; o SVT-AV1 recebeu proteção extra na leitura de pacotes e o OpenH264 passou a usar plano Y NV12 sem cópia mantendo os limites atuais de qualidade.",
+    "Mais fluidez na exibição, captura e resposta de entrada: o renderizador macOS Metal foi movido para uma fila dedicada fora da thread principal com buffer triplo e sem VSync; alinhamos filas e cadência do macOS ScreenCaptureKit e do Windows WGC à taxa de atualização da tela; o OpenGL NV12 em CPU recebeu envio assíncrono com PBO duplo; sessões ativas ativam timer de 1 ms no Windows e proteção anti-App Nap no macOS, além de cache de cursor, sincronização em alta frequência e eventos de mouse sem agrupamento no macOS.",
+    "Anteriormente na versão 1.7.13-10",
     "Corrigimos a perda das permissões de Acessibilidade e Gravação de Tela no macOS após atualizações online: CrossDeck.app, o atualizador, as bibliotecas incluídas e o driver de microfone virtual agora são assinados com um certificado persistente para que o macOS TCC associe as permissões a uma impressão digital fixa em vez de um cdhash ad-hoc diferente a cada compilação.",
     "Ativamos a migração automática única ao atualizar a partir de compilações ad-hoc anteriores (1.7.13-9 ou anteriores): entradas antigas inválidas são limpas automaticamente sem remoção manual, bastando conceder as permissões uma última vez; todas as atualizações futuras manterão as permissões.",
     "Anteriormente na versão 1.7.13-9",
@@ -380,7 +430,12 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-10 sürümündeki yenilikler",
+    "1.7.13-11 sürümündeki yenilikler",
+    "Uçtan uca daha düşük gecikme için P2P aktarım ve paket kaybı kurtarma hattı yenilendi: uyarlanabilir AIMD Pacer patlama penceresi (24–128 KB), yüksek öncelikli RTX paketlerinin beklemeden gönderimi ve düşük RTT bağlantılarda 10 ms’ye inen CCFB geri bildirimi eklendi; sıra bozulması olmadığında 0 ms anında NACK otomatik geri gelir ve paket önbellekleri 2048’e çıkarıldı; kuyruk duyarlı FEC kısma, çok düşük RTT’de (≤20 ms) P-kare FEC bastırma, UDP QoS (DSCP AF41 / macOS video sınıfı), TCP_NODELAY ve temel medya iş parçacıkları için yüksek öncelik etkinleştirildi.",
+    "Kodlama ve çözme arasındaki kuyruk beklemeleri kaldırıldı: gönderici kodlama kuyruğu bekleyen anahtar kare ve kaynak değişim isteklerini koruyarak tek yuvalı en yeni kare üzerine yazma modeline geçirildi; alıcıda ise bir çözme yuvası boşaldığı anda bekleyen kareyi anında uyandıran mekanizma eklendi.",
+    "Tüm platformlarda düşük gecikmeli kodek ince ayarı yapıldı: macOS VideoToolbox için sıfır kare gecikmesi, oturum ön ısıtma, macOS 15+ yüksek yenileme hızı gerçek zamanlı üst sınırı, sessiz yazılım yedek koruması, bit hızı/FPS histerezisi ve hata anında anahtar karede anında kurtarma eklendi; NVIDIA NVENC’te lookahead, yeniden sıralama gecikmesi ve CBR dolgu verisi kapatıldı; Windows WMF ve AMD AMF’te 0,5 ms yüksek hassasiyetli yoklama birleştirildi; SVT-AV1 paket alımı güçlendirildi ve OpenH264 mevcut kalite sınırlarını koruyarak sıfır kopya NV12 Y düzlemine geçirildi.",
+    "Görüntü sunumu, yakalama, sistem tepkisi ve giriş akıcılığı artırıldı: macOS Metal oluşturucu ana iş parçacığı dışında üçlü tamponlu ve VSync’siz tek uçuşlu hatta taşındı; macOS ScreenCaptureKit ve Windows WGC kuyruk ve yenileme hızı zamanlamaları hizalandı; CPU NV12 OpenGL için çift tamponlu PBO eşzamansız yükleme eklendi; aktif oturumlarda Windows 1 ms zamanlayıcı ve macOS App Nap koruması ile macOS imleç önbelleği, yüksek yenileme hızlı imleç eşitlemesi ve birleştirilmemiş fare girişi etkinleştirildi.",
+    "1.7.13-10 önceki değişiklikler",
     "macOS çevrimiçi güncellemelerinden sonra Erişilebilirlik ve Ekran Kaydı izinlerinin geçersiz kalması düzeltildi: CrossDeck.app, güncelleyici, yerleşik kütüphaneler ve sanal mikrofon sürücüsü artık kalıcı bir kod imzalama sertifikasıyla imzalanıyor; böylece macOS TCC her derlemede değişen ad-hoc cdhash yerine sabit sertifika parmak izine bağlanıyor.",
     "Eski ad-hoc sürümlerden (1.7.13-9 ve öncesi) yükseltmede tek seferlik otomatik izin geçişi etkinleştirildi: geçersiz eski kayıtlar elle silmeye gerek kalmadan otomatik temizlenir; izinleri son bir kez vermeniz yeterlidir, sonraki tüm güncellemelerde izinler korunur.",
     "1.7.13-9 önceki değişiklikler",
@@ -418,7 +473,12 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-10",
+    "מה חדש בגרסה 1.7.13-11",
+    "שודרג מערך התעבורה וההתאוששות מאובדן חבילות ב־P2P להשהיה נמוכה מקצה לקצה: נוסף חלון פרץ AIMD מסתגל ב־Pacer‏ (24–128 KB), שליחה מיידית של חבילות RTX בעדיפות גבוהה ומשוב CCFB המתכווץ עד 10ms ב־RTT נמוך; חזרה אוטומטית ל־NACK מיידי של 0ms בהיעדר שיבוש סדר והגדלת חוצצי החבילות ל־2048; ויסות FEC מודע לתור ודיכוי FEC לפריימי P ב־RTT נמוך מאוד (≤20ms), סימון UDP QoS‏ (DSCP AF41 / קטגוריית וידאו ב־macOS), הפעלת TCP_NODELAY ועדיפות זמן־אמת לתהליכוני מדיה מרכזיים.",
+    "בוטלו עיכובי תור בין קידוד לפענוח: תור הקידוד בצד השולח שודרג להחלפה בתא יחיד בפריים החדש ביותר תוך שמירת בקשות לפריים מפתח והחלפת מקור, ובצד המקבל נוספה הערה מיידית ברגע שמתפנה משבצת פענוח ללא המתנה לתשאול.",
+    "כוונון עמוק להשהיה נמוכה של מקודדים ומפענחים בכל הפלטפורמות: ב־macOS VideoToolbox הופעלו השהיית אפס פריימים, חימום מוקדם, תקרת קצב רענון גבוה ב־macOS 15+, הגנה מפני נסיגה שקטה לתוכנה, ייצוב שינויי קצב נתונים/FPS והתאוששות מיידית בפריים מפתח בעת שגיאה; ב־NVIDIA NVENC בוטלו lookahead, השהיית סידור מחדש ומילוי CBR; ב־Windows WMF ו־AMD AMF אוחד תשאול מדויק של 0.5ms; חוזקה שליפת החבילות ב־SVT-AV1 ו־OpenH264 עבר לקלט מישור Y של NV12 ללא העתקה תוך שמירת מגבלות האיכות הקיימות.",
+    "שופרו התצוגה, הלכידה, תגובת המערכת ותחושת הקלט: רינדור macOS Metal עבר לתור ייעודי מחוץ לתהליכון הראשי עם חציצה משולשת וללא VSync; סונכרנו תורי הלכידה וקצב הרענון של macOS ScreenCaptureKit ו־Windows WGC; נוספה העלאת NV12 אסינכרונית עם PBO כפול ב־OpenGL; במהלך חיבור פעיל הופעלו טיימר 1ms ב־Windows והגנה מפני App Nap ב־macOS לצד מטמון סמן, סנכרון סמן בקצב גבוה וביטול איחוד אירועי עכבר ב־macOS.",
+    "קודם בגרסה 1.7.13-10",
     "תוקנה בעיית איבוד הרשאות הנגישות והקלטת המסך ב־macOS לאחר עדכונים מקוונים: CrossDeck.app, רכיב העדכון, הספריות הכלולות ומנהל המיקרופון הווירטואלי חתומים כעת בתעודת חתימת קוד קבועה, כך שמנגנון TCC של macOS נצמד לטביעת תעודה יציבה במקום ל־cdhash המשתנה בכל בנייה.",
     "הופעלה העברת הרשאות אוטומטית חד־פעמית בעת שדרוג מגרסאות ad-hoc ישנות (1.7.13-9 ומטה): רשומות ישנות שלא עובדות מנוקות אוטומטית ללא צורך במחיקה ידנית, ונדרש אישור אחד אחרון בלבד; כל העדכונים הבאים ישמרו על ההרשאות אוטומטית.",
     "קודם בגרסה 1.7.13-9",
@@ -456,7 +516,12 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-10",
+    "Có gì mới trong phiên bản 1.7.13-11",
+    "Nâng cấp toàn diện đường ống truyền tải P2P và khôi phục mất gói độ trễ thấp: bổ sung cửa sổ burst thích ứng AIMD cho Pacer (24–128 KB), gửi ngay gói truyền lại RTX ưu tiên cao và rút ngắn phản hồi CCFB xuống 10ms khi RTT thấp; tự khôi phục NACK tức thì 0ms khi gói đến đúng thứ tự cùng bộ đệm mở rộng lên 2048 gói; thêm cơ chế tiết lưu FEC theo độ trễ hàng đợi và tắt FEC khung P khi RTT rất thấp (≤20ms); bật đánh dấu UDP QoS (DSCP AF41 / lớp video macOS), TCP_NODELAY và nâng ưu tiên thời gian thực cho các luồng đa phương tiện cốt lõi.",
+    "Loại bỏ tình trạng ứ đọng hàng đợi giữa mã hóa và giải mã: hàng đợi mã hóa phía gửi chuyển sang cơ chế một khe luôn giữ khung hình mới nhất nhưng vẫn bảo toàn yêu cầu khung hình khóa và đổi nguồn hình, đồng thời phía nhận đánh thức giải mã ngay lập tức khi có khe trống thay vì chờ chu kỳ kiểm tra.",
+    "Tinh chỉnh chuyên sâu độ trễ thấp cho codec trên mọi nền tảng: macOS VideoToolbox bật bộ đệm độ trễ 0 khung hình, làm nóng phiên trước, trần tần số quét cao thời gian thực trên macOS 15+, chống tự rơi sang mã hóa phần mềm, chống dao động bitrate/FPS và khôi phục ngay tại khung hình khóa khi lỗi giải mã; NVIDIA NVENC tắt lookahead, độ trễ sắp xếp lại và dữ liệu đệm CBR; Windows WMF và AMD AMF thống nhất kiểm tra chính xác 0,5ms; gia cố lấy gói SVT-AV1 và chuyển OpenH264 sang dùng trực tiếp mặt phẳng Y của NV12 không sao chép trong khi giữ nguyên mức chất lượng hiện có.",
+    "Cải thiện toàn diện độ mượt hiển thị, chụp màn hình và độ bám thao tác: đưa dựng hình macOS Metal sang luồng riêng ngoài luồng chính với ba bộ đệm và không chờ VSync; đồng bộ hàng đợi và nhịp tần số quét cho macOS ScreenCaptureKit và Windows WGC; thêm tải lên bất đồng bộ PBO kép cho dựng hình OpenGL NV12 bằng CPU; kích hoạt bộ định thời 1ms trên Windows và chống App Nap trên macOS trong phiên hoạt động, kèm bộ nhớ đệm con trỏ, đồng bộ con trỏ tần số quét cao và bỏ gộp sự kiện chuột trên macOS.",
+    "Trước đó trong bản 1.7.13-10",
     "Khắc phục triệt để lỗi mất quyền Trợ năng và Ghi màn hình trên macOS sau khi cập nhật trực tuyến: CrossDeck.app, trình cập nhật, thư viện đi kèm và trình điều khiển micro ảo nay được ký bằng chứng chỉ ký mã cố định lâu dài để macOS TCC gắn quyền với dấu vân tay chứng chỉ ổn định thay vì cdhash ad-hoc thay đổi theo từng bản dựng.",
     "Bật cơ chế tự động chuyển đổi quyền một lần khi nâng cấp từ các bản ký ad-hoc cũ (1.7.13-9 trở về trước): hệ thống tự dọn các mục quyền cũ bị lỗi mà không cần xóa thủ công, bạn chỉ cần cấp quyền lại một lần duy nhất và mọi bản cập nhật sau đó sẽ tự động giữ nguyên quyền.",
     "Trước đó trong bản 1.7.13-9",

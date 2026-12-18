@@ -28,6 +28,7 @@
 #include "api/units/time_delta.h"
 #include "api/units/timestamp.h"
 #include "bitrate_prober.h"
+#include "pacing_policy.h"
 #include "prioritized_packet_queue.h"
 #include "rtp_packet_to_send.h"
 #include "rtp_rtcp_defines.h"
@@ -161,6 +162,13 @@ class PacingController {
   void SetSendBurstInterval(TimeDelta burst_interval);
   void SetMaxBurstSize(DataSize max_burst_size);
   DataSize max_burst_size() const { return max_burst_size_; }
+  void SetAdaptiveBurstEnabled(bool enabled);
+  void OnCongestionBackoff();
+  void ResetAdaptiveBurst();
+  DataSize EffectiveAdaptiveBurstSize() const;
+  DataSize AdaptiveBurstWindow() const {
+    return aimd_burst_controller_.current_window();
+  }
 
   // A probe may be sent without first waing for a media packet.
   void SetAllowProbeWithoutMediaPacket(bool allow);
@@ -259,6 +267,8 @@ class PacingController {
   DataSize transport_overhead_per_packet_;
   TimeDelta send_burst_interval_;
   DataSize max_burst_size_;
+  bool adaptive_burst_enabled_;
+  AimdBurstSizeController aimd_burst_controller_;
 
   // TODO(webrtc:9716): Remove this when we are certain clocks are monotonic.
   // The last millisecond timestamp returned by `clock_`.

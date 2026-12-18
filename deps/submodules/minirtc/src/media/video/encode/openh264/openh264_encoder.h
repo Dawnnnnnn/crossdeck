@@ -13,6 +13,7 @@
 #include <wels/codec_ver.h>
 
 #include <functional>
+#include <memory>
 #include <vector>
 
 #include "media_codec.h"
@@ -93,8 +94,8 @@ class OpenH264Encoder : public MediaCodec {
   SEncParamExt encoder_params_;
   int video_format_;
   SSourcePicture raw_frame_;
-  unsigned char* yuv420p_frame_ = nullptr;
-  size_t yuv420p_frame_capacity_ = 0;
+  std::unique_ptr<uint8_t[]> chroma_planes_;
+  size_t chroma_planes_capacity_ = 0;
   bool got_output = false;
   bool is_keyframe = false;
   int temporal_ = 1;

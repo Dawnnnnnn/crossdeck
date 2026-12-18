@@ -37,6 +37,70 @@ struct KnownCursor {
   RemoteCursorShape shape = RemoteCursorShape::default_cursor;
 };
 
+uint64_t HashCursorBytes(const uint8_t* bytes, size_t length) {
+  constexpr uint64_t kFnvOffsetBasis = 1469598103934665603ULL;
+  constexpr uint64_t kFnvPrime = 1099511628211ULL;
+  uint64_t hash = kFnvOffsetBasis;
+  for (size_t index = 0; index < length; ++index) {
+    hash ^= bytes[index];
+    hash *= kFnvPrime;
+  }
+  return hash;
+}
+
+bool FingerprintImage(NSCursor* cursor, CGImageRef image,
+                      CGDataProviderRef provider,
+                      CursorFingerprint* fingerprint) {
+  if (!cursor || !image || !provider || !fingerprint) return false;
+
+  const size_t width = CGImageGetWidth(image);
+  const size_t height = CGImageGetHeight(image);
+  const size_t bytes_per_row = CGImageGetBytesPerRow(image);
+  const size_t expected_bytes = bytes_per_row * height;
+
+  // Prefer zero-copy direct hashing when an NSBitmapImageRep directly backs
+  // |image|, avoiding a per-sample CFData allocation and pixel memcpy.
+  if (expected_bytes > 0) {
+    for (NSImageRep* rep in cursor.image.representations) {
+      if (![rep isKindOfClass:[NSBitmapImageRep class]]) continue;
+      auto* bitmap_rep = static_cast<NSBitmapImageRep*>(rep);
+      if (!bitmap_rep.isPlanar && bitmap_rep.CGImage == image &&
+          bitmap_rep.bitmapData != nullptr &&
+          static_cast<size_t>(bitmap_rep.pixelsWide) == width &&
+          static_cast<size_t>(bitmap_rep.pixelsHigh) == height &&
+          static_cast<size_t>(bitmap_rep.bytesPerRow) == bytes_per_row) {
+        fingerprint->pixel_hash =
+            HashCursorBytes(bitmap_rep.bitmapData, expected_bytes);
+        fingerprint->width = width;
+        fingerprint->height = height;
+        fingerprint->bytes_per_row = bytes_per_row;
+        fingerprint->pixel_bytes = static_cast<CFIndex>(expected_bytes);
+        fingerprint->hot_spot = cursor.hotSpot;
+        return true;
+      }
+    }
+  }
+
+  CFDataRef data = CGDataProviderCopyData(provider);
+  if (!data) return false;
+
+  // NSCursor.currentSystemCursor can return a fresh NSCursor/NSImage wrapper on
+  // each query. Hash the decoded CGImage pixels so it can still be matched to
+  // AppKit's semantic cursor instances without encoding a large TIFF every
+  // frame.
+  const UInt8* bytes = CFDataGetBytePtr(data);
+  const CFIndex length = CFDataGetLength(data);
+  fingerprint->pixel_hash =
+      HashCursorBytes(bytes, length > 0 ? static_cast<size_t>(length) : 0U);
+  fingerprint->width = width;
+  fingerprint->height = height;
+  fingerprint->bytes_per_row = bytes_per_row;
+  fingerprint->pixel_bytes = length;
+  fingerprint->hot_spot = cursor.hotSpot;
+  CFRelease(data);
+  return true;
+}
+
 bool FingerprintCursor(NSCursor* cursor, CursorFingerprint* fingerprint) {
   if (!cursor || !fingerprint || !cursor.image) return false;
 
@@ -50,31 +114,7 @@ bool FingerprintCursor(NSCursor* cursor, CursorFingerprint* fingerprint) {
   CGDataProviderRef provider = CGImageGetDataProvider(image);
   if (!provider) return false;
 
-  CFDataRef data = CGDataProviderCopyData(provider);
-  if (!data) return false;
-
-  // NSCursor.currentSystemCursor returns a fresh NSCursor/NSImage wrapper on
-  // each query. Hash the decoded CGImage pixels so it can still be matched to
-  // AppKit's semantic cursor instances without encoding a large TIFF every
-  // frame.
-  constexpr uint64_t kFnvOffsetBasis = 1469598103934665603ULL;
-  constexpr uint64_t kFnvPrime = 1099511628211ULL;
-  uint64_t hash = kFnvOffsetBasis;
-  const UInt8* bytes = CFDataGetBytePtr(data);
-  const CFIndex length = CFDataGetLength(data);
-  for (CFIndex index = 0; index < length; ++index) {
-    hash ^= bytes[index];
-    hash *= kFnvPrime;
-  }
-
-  fingerprint->pixel_hash = hash;
-  fingerprint->width = CGImageGetWidth(image);
-  fingerprint->height = CGImageGetHeight(image);
-  fingerprint->bytes_per_row = CGImageGetBytesPerRow(image);
-  fingerprint->pixel_bytes = length;
-  fingerprint->hot_spot = cursor.hotSpot;
-  CFRelease(data);
-  return true;
+  return FingerprintImage(cursor, image, provider, fingerprint);
 }
 
 double MacCursorBackingScale(const std::vector<DisplayInfo>& displays, int index) {
@@ -258,10 +298,48 @@ RemoteCursorShape ShapeFromMacCursor(const CursorFingerprint& fingerprint) {
 }  // namespace
 
 struct CursorStateProvider::Impl {
-  CursorFingerprint fingerprint;
+  CursorFingerprint shape_fingerprint;
+  RemoteCursorShape shape = RemoteCursorShape::default_cursor;
+  bool has_shape_fingerprint = false;
+
+  CursorFingerprint bitmap_fingerprint;
   std::shared_ptr<const CapturedCursorImage> bitmap;
-  bool has_fingerprint = false;
+  bool has_bitmap_fingerprint = false;
   double scale = 0;
+
+  // Retain the last seen cursor/image/provider so address identity checks stay
+  // valid (addresses cannot be recycled while retained) and unchanged cursors
+  // short-circuit without copying or hashing pixels on the main thread.
+  NSCursor* cached_cursor = nil;
+  CGImageRef cached_cg_image = nullptr;
+  CGDataProviderRef cached_provider = nullptr;
+  NSPoint cached_hot_spot = NSZeroPoint;
+  size_t cached_width = 0;
+  size_t cached_height = 0;
+  size_t cached_bytes_per_row = 0;
+
+  ~Impl() {
+    if (cached_cg_image) CGImageRelease(cached_cg_image);
+    if (cached_provider) CGDataProviderRelease(cached_provider);
+  }
+
+  void RememberIdentity(NSCursor* cursor, CGImageRef image,
+                        CGDataProviderRef provider,
+                        const CursorFingerprint& fp) {
+    cached_cursor = cursor;
+    if (cached_cg_image != image) {
+      if (cached_cg_image) CGImageRelease(cached_cg_image);
+      cached_cg_image = image ? CGImageRetain(image) : nullptr;
+    }
+    if (cached_provider != provider) {
+      if (cached_provider) CGDataProviderRelease(cached_provider);
+      cached_provider = provider ? CGDataProviderRetain(provider) : nullptr;
+    }
+    cached_hot_spot = fp.hot_spot;
+    cached_width = fp.width;
+    cached_height = fp.height;
+    cached_bytes_per_row = fp.bytes_per_row;
+  }
 };
 
 CursorStateProvider::CursorStateProvider() : impl_(std::make_unique<Impl>()) {}
@@ -284,9 +362,53 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
   state->seq = 0;
   state->visible = visible && cursor != nil;
   CursorFingerprint fingerprint;
-  const bool has_fingerprint = state->visible && FingerprintCursor(cursor, &fingerprint);
+  bool has_fingerprint = false;
+  RemoteCursorShape resolved_shape = RemoteCursorShape::default_cursor;
+  if (state->visible && cursor.image != nil) {
+    const NSPoint hot_spot = cursor.hotSpot;
+    if (impl_->has_shape_fingerprint && cursor == impl_->cached_cursor &&
+        NSEqualPoints(hot_spot, impl_->cached_hot_spot)) {
+      fingerprint = impl_->shape_fingerprint;
+      resolved_shape = impl_->shape;
+      has_fingerprint = true;
+    } else {
+      NSRect proposed_rect = {NSZeroPoint, cursor.image.size};
+      CGImageRef image = [cursor.image CGImageForProposedRect:&proposed_rect
+                                                      context:nil
+                                                        hints:nil];
+      CGDataProviderRef provider = image ? CGImageGetDataProvider(image) : nullptr;
+      if (image && provider) {
+        const size_t width = CGImageGetWidth(image);
+        const size_t height = CGImageGetHeight(image);
+        const size_t bytes_per_row = CGImageGetBytesPerRow(image);
+        const bool same_backing =
+            impl_->has_shape_fingerprint &&
+            NSEqualPoints(hot_spot, impl_->cached_hot_spot) &&
+            (image == impl_->cached_cg_image ||
+             (provider == impl_->cached_provider &&
+              width == impl_->cached_width && height == impl_->cached_height &&
+              bytes_per_row == impl_->cached_bytes_per_row));
+        if (same_backing) {
+          fingerprint = impl_->shape_fingerprint;
+          resolved_shape = impl_->shape;
+          has_fingerprint = true;
+          impl_->RememberIdentity(cursor, image, provider, fingerprint);
+        } else if (FingerprintImage(cursor, image, provider, &fingerprint)) {
+          has_fingerprint = true;
+          if (!impl_->has_shape_fingerprint ||
+              !SameCursor(fingerprint, impl_->shape_fingerprint)) {
+            impl_->shape_fingerprint = fingerprint;
+            impl_->shape = ShapeFromMacCursor(fingerprint);
+            impl_->has_shape_fingerprint = true;
+          }
+          resolved_shape = impl_->shape;
+          impl_->RememberIdentity(cursor, image, provider, fingerprint);
+        }
+      }
+    }
+  }
   state->shape = !state->visible ? RemoteCursorShape::none
-                 : has_fingerprint ? ShapeFromMacCursor(fingerprint)
+                 : has_fingerprint ? resolved_shape
                                    : RemoteCursorShape::default_cursor;
   ResetCursorPosition(state);
   CGEventRef event = CGEventCreate(nullptr);
@@ -307,10 +429,11 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
   }
   if (bitmap && has_fingerprint) {
     const double scale = MacCursorBackingScale(displays, state->display_id);
-    if (!impl_->has_fingerprint || !SameCursor(fingerprint, impl_->fingerprint) ||
+    if (!impl_->has_bitmap_fingerprint || !impl_->bitmap ||
+        !SameCursor(fingerprint, impl_->bitmap_fingerprint) ||
         scale != impl_->scale) {
-      impl_->fingerprint = fingerprint;
-      impl_->has_fingerprint = true;
+      impl_->bitmap_fingerprint = fingerprint;
+      impl_->has_bitmap_fingerprint = true;
       impl_->scale = scale;
       impl_->bitmap = ReadMacCursorImage(cursor, scale);
     }

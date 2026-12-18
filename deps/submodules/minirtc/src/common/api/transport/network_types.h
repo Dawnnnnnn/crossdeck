@@ -225,6 +225,9 @@ struct PacerConfig {
   // Optional overrides for burst size and hold-back coalescing window.
   std::optional<DataSize> max_burst_size;
   std::optional<TimeDelta> max_hold_back_window;
+  // Adaptive burst straight-through policy for healthy uncongested paths.
+  std::optional<bool> adaptive_burst_enabled;
+  bool congestion_backoff = false;
   DataRate data_rate() const { return data_window / time_window; }
   DataRate pad_rate() const { return pad_window / time_window; }
 };

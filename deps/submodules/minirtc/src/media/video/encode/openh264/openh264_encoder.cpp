@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <new>
 
 #include "libyuv.h"
 #include "log.h"
@@ -11,36 +12,6 @@
 // #define SAVE_ENCODED_H264_STREAM
 
 namespace minirtc {
-
-static void Nv12ToI420(unsigned char* Src_data, int src_width, int src_height,
-                       unsigned char* Dst_data) {
-  // NV12
-  int NV12_Y_Size = src_width * src_height;
-
-  // YUV420
-  int I420_Y_Size = src_width * src_height;
-  int I420_U_Size = (src_width >> 1) * (src_height >> 1);
-  int I420_V_Size = I420_U_Size;
-
-  // src: buffer address of Y channel and UV channel
-  unsigned char* Y_data_Src = Src_data;
-  unsigned char* UV_data_Src = Src_data + NV12_Y_Size;
-  int src_stride_y = src_width;
-  int src_stride_uv = src_width;
-
-  // dst: buffer address of Y channel、U channel and V channel
-  unsigned char* Y_data_Dst = Dst_data;
-  unsigned char* U_data_Dst = Dst_data + I420_Y_Size;
-  unsigned char* V_data_Dst = Dst_data + I420_Y_Size + I420_V_Size;
-  int Dst_Stride_Y = src_width;
-  int Dst_Stride_U = src_width >> 1;
-  int Dst_Stride_V = Dst_Stride_U;
-
-  libyuv::NV12ToI420(
-      (const uint8_t*)Y_data_Src, src_stride_y, (const uint8_t*)UV_data_Src,
-      src_stride_uv, (uint8_t*)Y_data_Dst, Dst_Stride_Y, (uint8_t*)U_data_Dst,
-      Dst_Stride_U, (uint8_t*)V_data_Dst, Dst_Stride_V, src_width, src_height);
-}
 
 OpenH264Encoder::OpenH264Encoder(std::shared_ptr<SystemClock> clock)
     : clock_(clock) {}
@@ -66,11 +37,6 @@ OpenH264Encoder::~OpenH264Encoder() {
     file_h264_ = nullptr;
   }
 #endif
-
-  if (yuv420p_frame_) {
-    delete[] yuv420p_frame_;
-    yuv420p_frame_ = nullptr;
-  }
 
   Release();
 }
@@ -245,18 +211,29 @@ int OpenH264Encoder::Encode(
     return -1;
   }
 
+  const uint32_t width = raw_frame.Width();
+  const uint32_t height = raw_frame.Height();
+  size_t frame_size = 0;
+  if (!raw_frame.Buffer() || !GetNv12FrameSize(width, height, &frame_size) ||
+      raw_frame.Size() < frame_size) {
+    LOG_ERROR("Invalid NV12 frame for OpenH264: {}x{}, size={}", width, height,
+              raw_frame.Size());
+    return -1;
+  }
+
 #ifdef SAVE_RECEIVED_NV12_STREAM
   if (file_nv12_) {
     fwrite(raw_frame.Buffer(), 1, raw_frame.Size(), file_nv12_);
   }
 #endif
 
-  const size_t needed_yuv_size =
-      static_cast<size_t>(raw_frame.Width()) * raw_frame.Height() * 3 / 2;
-  if (!yuv420p_frame_ || yuv420p_frame_capacity_ < needed_yuv_size) {
-    delete[] yuv420p_frame_;
-    yuv420p_frame_capacity_ = needed_yuv_size;
-    yuv420p_frame_ = new unsigned char[yuv420p_frame_capacity_];
+  const size_t pixels = static_cast<size_t>(width) * height;
+  const size_t chroma_bytes = frame_size - pixels;
+  if (!chroma_planes_ || chroma_planes_capacity_ < chroma_bytes) {
+    std::unique_ptr<uint8_t[]> buffer(new (std::nothrow) uint8_t[chroma_bytes]);
+    if (!buffer) return -1;
+    chroma_planes_ = std::move(buffer);
+    chroma_planes_capacity_ = chroma_bytes;
   }
 
   if (!encoded_frame_) {
@@ -265,17 +242,23 @@ int OpenH264Encoder::Encode(
     encoded_frame_ = new unsigned char[encoded_frame_capacity_];
   }
 
-  if (raw_frame.Width() != frame_width_ ||
-      raw_frame.Height() != frame_height_) {
-    if (ResetEncodeResolution(raw_frame.Width(), raw_frame.Height()) != 0) {
-      LOG_ERROR("Failed to reset encoder resolution to {}x{}",
-                raw_frame.Width(), raw_frame.Height());
+  if (width != frame_width_ || height != frame_height_) {
+    if (ResetEncodeResolution(width, height) != 0) {
+      LOG_ERROR("Failed to reset encoder resolution to {}x{}", width, height);
       return -1;
     }
   }
 
-  Nv12ToI420((unsigned char*)raw_frame.Buffer(), raw_frame.Width(),
-             raw_frame.Height(), yuv420p_frame_);
+  // NV12 and I420 share the exact same packed Y plane layout (stride == width).
+  // OpenH264 synchronously copies source planes inside EncodeFrame(), so only
+  // the interleaved UV plane needs deinterleaving into planar U/V staging.
+  uint8_t* dst_u = chroma_planes_.get();
+  uint8_t* dst_v = dst_u + pixels / 4;
+  libyuv::SplitUVPlane(raw_frame.Buffer() + pixels, static_cast<int>(width),
+                       dst_u, static_cast<int>(width >> 1), dst_v,
+                       static_cast<int>(width >> 1),
+                       static_cast<int>(width >> 1),
+                       static_cast<int>(height >> 1));
 
   if (0 == seq_++ % key_frame_interval_) {
     if (ForceIdr() != 0) {
@@ -295,12 +278,9 @@ int OpenH264Encoder::Encode(
   raw_frame_.iStride[0] = encoder_params_.iPicWidth;
   raw_frame_.iStride[1] = raw_frame_.iStride[2] =
       encoder_params_.iPicWidth >> 1;
-  raw_frame_.pData[0] = (unsigned char*)yuv420p_frame_;
-  raw_frame_.pData[1] = raw_frame_.pData[0] +
-                        encoder_params_.iPicWidth * encoder_params_.iPicHeight;
-  raw_frame_.pData[2] =
-      raw_frame_.pData[1] +
-      (encoder_params_.iPicWidth * encoder_params_.iPicHeight >> 2);
+  raw_frame_.pData[0] = const_cast<unsigned char*>(raw_frame.Buffer());
+  raw_frame_.pData[1] = dst_u;
+  raw_frame_.pData[2] = dst_v;
 
   SFrameBSInfo info;
   memset(&info, 0, sizeof(SFrameBSInfo));
