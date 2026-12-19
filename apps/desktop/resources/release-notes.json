@@ -1,6 +1,9 @@
 {
   "zh-CN": [
-    "1.7.13-12 更新内容",
+    "1.7.13-13 更新内容",
+    "彻底修复 Windows x86（32 位）版本建立远程连接时立即闪退的问题：修复 GLib 异步 DNS 解析器在 32 位 Windows 下以 __cdecl 调用约定调用 WSAAPI（__stdcall）freeaddrinfo 导致的栈破坏，并在 CI 中新增 Windows x86 全链路连接冒烟测试防止回归。",
+    "新增 Windows 端轻量级崩溃诊断（自动生成含调用栈的 crash.log 与 crash.dmp 便于快速排查），并在发布页更清晰区分 Windows x64（64 位推荐）与 Windows x86（仅 32 位旧系统）安装包。",
+    "1.7.13-12 历史更新",
     "修复 Android 端「检查更新」无法检测到新补丁版本的问题：统一发布流程现已为 Android 安装包同步完整的补丁版本号（如 1.7.13-12）并自动递增 versionCode，确保应用内检查更新准确识别新版本。",
     "启用 Android 正式版 APK 的固定长期签名与 16 KB 对齐校验：发布通道现提供正式签名的 Android Release 安装包；首次替换安装本版正式签名包后，后续所有更新均可直接在「设置 → 关于 CrossDeck」一键下载并原地覆盖升级。",
     "1.7.13-11 历史更新",
@@ -46,7 +49,10 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-12",
+    "What’s New in 1.7.13-13",
+    "Fixed an immediate crash on Windows x86 (32-bit) when establishing remote connections: resolved a calling-convention mismatch in GLib’s async DNS resolver calling WSAAPI (__stdcall) freeaddrinfo via cdecl g_clear_pointer during STUN resolution, and added automated Windows x86 connection smoke tests to CI.",
+    "Added built-in Windows crash diagnostics (automatic crash.log with stack trace and crash.dmp minidump) and clearer Windows x64 (64-bit, recommended) vs. Windows x86 (32-bit legacy) release labels.",
+    "Earlier in 1.7.13-12",
     "Fixed Android in-app update checks failing to detect new patch releases: the unified release workflow now passes the full patch version (such as 1.7.13-12) to Android builds and derives a strictly monotonic versionCode so version checks reliably detect updates.",
     "Enabled persistent Release APK signing and 16 KB alignment verification for Android: the update channel now ships officially signed Android Release APKs; after installing this signed release once, all future updates can be downloaded and installed in-place directly from Settings → About CrossDeck.",
     "Earlier in 1.7.13-11",
@@ -92,7 +98,10 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-12 更新內容",
+    "1.7.13-13 更新內容",
+    "徹底修復 Windows x86（32 位元）版本建立遠端連線時立即閃退的問題：修正 GLib 非同步 DNS 解析器在 32 位元 Windows 下以 __cdecl 呼叫約定呼叫 WSAAPI（__stdcall）freeaddrinfo 導致的堆疊損毀，並在 CI 中新增 Windows x86 全鏈路連線冒煙測試防止回歸。",
+    "新增 Windows 端輕量級當機診斷（自動產生含呼叫堆疊的 crash.log 與 crash.dmp 以便快速排查），並在發佈頁更清楚區分 Windows x64（64 位元建議）與 Windows x86（僅 32 位元舊系統）安裝包。",
+    "1.7.13-12 歷史更新",
     "修正 Android 端「檢查更新」無法偵測到新修補版本的問題：統一發佈流程現已為 Android 安裝包同步完整的修補版本號（如 1.7.13-12）並自動遞增 versionCode，確保應用程式內更新檢查準確識別新版本。",
     "啟用 Android 正式版 APK 的固定長期簽章與 16 KB 對齊驗證：發佈通道現提供正式簽章的 Android Release 安裝包；首次替換安裝本版正式簽章包後，後續所有更新皆可直接在「設定 → 關於 CrossDeck」一鍵下載並原地覆蓋升級。",
     "1.7.13-11 歷史更新",
@@ -138,7 +147,10 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-12",
+    "Что нового в версии 1.7.13-13",
+    "Исправлен немедленный сбой в версии Windows x86 (32-бит) при установке удалённого подключения: устранено несоответствие соглашения вызовов в асинхронном DNS-резолвере GLib при вызове WSAAPI (__stdcall) freeaddrinfo через cdecl g_clear_pointer, а также добавлен автоматический smoke-тест подключения Windows x86 в CI.",
+    "Добавлена встроенная диагностика сбоев Windows (автоматическая запись crash.log со стеком вызовов и минидампа crash.dmp), а на странице релизов чётче разделены сборки Windows x64 (рекомендуемая 64-бит) и Windows x86 (устаревшая 32-бит).",
+    "Ранее в 1.7.13-12",
     "Исправлена ошибка, из-за которой проверка обновлений на Android не обнаруживала новые патч-версии: единый конвейер выпуска теперь передаёт полный номер патча (например, 1.7.13-12) и формирует строго возрастающий versionCode.",
     "Включена постоянная подпись релизных APK для Android и проверка выравнивания 16 КБ: канал обновлений теперь распространяет подписанные Release APK; после однократной установки этой подписанной сборки последующие обновления можно загружать и устанавливать напрямую внутри приложения.",
     "Ранее в 1.7.13-11",
@@ -184,6 +196,9 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-13 の更新内容",
+    "Windows x86（32 ビット）版でリモート接続開始時に即座にクラッシュする問題を修正：GLib 非同期 DNS リゾルバが 32 ビット Windows で WSAAPI（__stdcall）の freeaddrinfo を cdecl 経由で呼び出していた不整合を解消し、CI に Windows x86 接続スモークテストを追加しました。",
+    "Windows 向けクラッシュ診断機能（スタックトレース付き crash.log および crash.dmp の自動保存）を追加し、リリースページで Windows x64（64 ビット推奨）と Windows x86（32 ビット向け）の表記を明確化しました。",
     "1.7.13-12 の更新内容",
     "Android 版の「アップデートを確認」で新しいパッチバージョンを検出できない問題を修正しました。統合リリースフローで完全なパッチバージョン番号（1.7.13-12 など）と単調増加する versionCode を Android ビルドへ同期するようになり、新バージョンを確実に検出できます。",
     "Android 正式版 APK の永続的な署名と 16 KB アライメント検証を有効化しました。この署名済みリリースを一度インストールすれば、以降のアップデートは「設定 → CrossDeck について」からアプリ内で直接ダウンロード・上書き更新できます。",
@@ -230,7 +245,10 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-12 업데이트 내용",
+    "1.7.13-13 업데이트 내용",
+    "Windows x86(32비트) 버전에서 원격 연결 시 즉시 강제 종료되는 문제를 완전히 해결했습니다. GLib 비동기 DNS 리졸버가 32비트 Windows에서 WSAAPI(__stdcall) freeaddrinfo를 cdecl 규약으로 호출해 발생하던 스택 손상을 수정하고 CI에 Windows x86 연결 스모크 테스트를 추가했습니다.",
+    "Windows 내장 크래시 진단(스택 트레이스 포함 crash.log 및 crash.dmp 자동 생성)을 추가하고, 릴리스 페이지에서 Windows x64(64비트 권장)와 Windows x86(32비트 레거시) 설치 파일을 더 명확히 구분했습니다.",
+    "1.7.13-12 이전 업데이트",
     "Android 앱 내 업데이트 확인에서 새 패치 버전을 감지하지 못하던 문제를 수정했습니다. 통합 릴리스 파이프라인이 전체 패치 버전(예: 1.7.13-12)과 단조 증가하는 versionCode를 Android 빌드에 동기화해 새 버전을 정확히 인식합니다.",
     "Android 정식 APK에 영구 서명과 16 KB 정렬 검증을 적용했습니다. 이번 서명된 정식 버전을 한 번 설치하면 이후 모든 업데이트는 앱 내 '설정 → CrossDeck 정보'에서 바로 다운로드해 덮어쓰기 설치할 수 있습니다.",
     "1.7.13-11 이전 업데이트",
@@ -276,7 +294,10 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-12",
+    "Neuerungen in 1.7.13-13",
+    "Sofortigen Absturz unter Windows x86 (32-Bit) beim Verbindungsaufbau behoben: Ein Aufrufkonventionsfehler im asynchronen DNS-Resolver von GLib (WSAAPI/__stdcall freeaddrinfo über cdecl g_clear_pointer) wurde beseitigt und ein automatischer Windows-x86-Verbindungstest in CI ergänzt.",
+    "Integrierte Windows-Absturzdiagnose (automatische crash.log mit Stacktrace und crash.dmp) hinzugefügt sowie die Kennzeichnung zwischen Windows x64 (64-Bit empfohlen) und Windows x86 (32-Bit Legacy) im Release verdeutlicht.",
+    "Früher in 1.7.13-12",
     "Behoben: Die Android-Updateprüfung erkannte neue Patch-Versionen nicht. Der einheitliche Release-Workflow synchronisiert nun die vollständige Patch-Version (z. B. 1.7.13-12) sowie einen streng monoton steigenden versionCode für Android-Builds.",
     "Dauerhafte Release-APK-Signierung und 16-KB-Alignment-Prüfung für Android aktiviert: Der Update-Kanal liefert nun fest signierte Release-APKs aus. Nach einmaliger Installation dieser signierten Version lassen sich künftige Updates direkt in der App herunterladen und nahtlos installieren.",
     "Früher in 1.7.13-11",
@@ -322,7 +343,10 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de 1.7.13-12",
+    "Nouveautés de 1.7.13-13",
+    "Correction d’un plantage immédiat sur Windows x86 (32 bits) lors de l’établissement d’une connexion distante : résolution d’une incompatibilité de convention d’appel dans le résolveur DNS asynchrone de GLib (freeaddrinfo WSAAPI/__stdcall appelé via cdecl g_clear_pointer) et ajout d’un test de connexion Windows x86 automatisé en CI.",
+    "Ajout du diagnostic de plantage intégré sur Windows (génération automatique de crash.log avec pile d’appels et crash.dmp) et distinction plus claire entre Windows x64 (64 bits recommandé) et Windows x86 (32 bits ancien) sur la page de téléchargement.",
+    "Précédemment dans 1.7.13-12",
     "Correction de la vérification des mises à jour Android qui ne détectait pas les nouveaux correctifs : le workflow unifié transmet désormais la version complète avec numéro de correctif (par ex. 1.7.13-12) et un versionCode strictement croissant aux builds Android.",
     "Activation de la signature persistante des APK Android Release et de la vérification d’alignement 16 Ko : après une première installation de cette version signée, toutes les mises à jour suivantes pourront être téléchargées et installées directement depuis l’application.",
     "Précédemment dans 1.7.13-11",
@@ -368,7 +392,10 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-12",
+    "Novedades de la versión 1.7.13-13",
+    "Corregido el cierre inmediato en Windows x86 (32 bits) al iniciar una conexión remota: se resolvió el desajuste de convención de llamada en el resolvedor DNS asíncrono de GLib (freeaddrinfo WSAAPI/__stdcall invocado vía cdecl g_clear_pointer) y se añadió una prueba automática de conexión Windows x86 en CI.",
+    "Añadido diagnóstico de fallos integrado en Windows (generación automática de crash.log con pila de llamadas y crash.dmp) y etiquetas más claras para diferenciar Windows x64 (64 bits recomendado) de Windows x86 (32 bits heredado).",
+    "Anteriormente en 1.7.13-12",
     "Se corrigió un problema por el que la comprobación de actualizaciones en Android no detectaba nuevas versiones de parche: el flujo de publicación ahora sincroniza la versión completa (p. ej. 1.7.13-12) y un versionCode estrictamente creciente en Android.",
     "Se habilitó la firma persistente de APK Release y la verificación de alineación de 16 KB para Android: tras instalar esta versión firmada una vez, todas las actualizaciones futuras podrán descargarse e instalarse directamente desde la aplicación.",
     "Anteriormente en 1.7.13-11",
@@ -414,7 +441,10 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-12",
+    "Novidades da versão 1.7.13-13",
+    "Corrigido o fechamento imediato no Windows x86 (32 bits) ao estabelecer conexões remotas: resolvido o conflito de convenção de chamada no resolvedor DNS assíncrono do GLib (freeaddrinfo WSAAPI/__stdcall via cdecl g_clear_pointer) e adicionado teste automático de conexão Windows x86 na CI.",
+    "Adicionado diagnóstico de falhas integrado no Windows (geração automática de crash.log com pilha de chamadas e crash.dmp) e rótulos mais claros diferenciando Windows x64 (64 bits recomendado) e Windows x86 (32 bits legado).",
+    "Anteriormente na versão 1.7.13-12",
     "Corrigido o problema em que a verificação de atualizações no Android não detectava novos patches: o fluxo unificado de lançamento agora sincroniza a versão completa (como 1.7.13-12) e incrementa o versionCode de forma estritamente monotônica.",
     "Ativada a assinatura persistente do APK Release do Android e a verificação de alinhamento de 16 KB: após instalar esta versão assinada uma vez, todas as atualizações futuras poderão ser baixadas e instaladas diretamente pelo aplicativo.",
     "Anteriormente na versão 1.7.13-11",
@@ -460,7 +490,10 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-12 sürümündeki yenilikler",
+    "1.7.13-13 sürümündeki yenilikler",
+    "Windows x86 (32-bit) sürümünde uzak bağlantı kurulurken anında çökme sorunu giderildi: GLib eşzamansız DNS çözümleyicisinde WSAAPI (__stdcall) freeaddrinfo işlevinin cdecl g_clear_pointer üzerinden çağrılmasından kaynaklanan yığın bozulması düzeltildi ve CI hattına otomatik Windows x86 bağlantı testi eklendi.",
+    "Windows için yerleşik çökme tanılaması (çağrı yığını içeren crash.log ve crash.dmp dökümü) eklendi; sürüm sayfasında Windows x64 (64-bit önerilen) ile Windows x86 (eski 32-bit) paketleri daha net ayrıştırıldı.",
+    "1.7.13-12 önceki değişiklikler",
     "Android uygulama içi güncelleme denetiminin yeni yama sürümlerini algılayamaması düzeltildi: birleşik yayın akışı artık tam yama sürümünü (ör. 1.7.13-12) ve kesin artan versionCode değerini Android derlemelerine aktarıyor.",
     "Android için kalıcı Release APK imzalama ve 16 KB hizalama doğrulaması etkinleştirildi: bu imzalı sürümü bir kez kurduktan sonra gelecekteki tüm güncellemeleri doğrudan uygulama içinden indirip üzerine kurabilirsiniz.",
     "1.7.13-11 önceki değişiklikler",
@@ -506,7 +539,10 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-12",
+    "מה חדש בגרסה 1.7.13-13",
+    "תוקנה קריסה מיידית ב־Windows x86 (32 סיביות) בעת יצירת חיבור מרוחק: נפתרה אי־התאמה במוסכמת הקריאה במפענח ה־DNS הא־סינכרוני של GLib (קריאה ל־freeaddrinfo מסוג WSAAPI/__stdcall דרך cdecl g_clear_pointer) ונוספה בדיקת עשן אוטומטית לחיבור ב־Windows x86 ב־CI.",
+    "נוסף אבחון קריסות מובנה ב־Windows (יצירה אוטומטית של crash.log עם מעקב מחסנית ו־crash.dmp), וחודדה ההבחנה בדף השחרור בין Windows x64 (64 סיביות מומלץ) ל־Windows x86 (32 סיביות מדור קודם).",
+    "קודם בגרסה 1.7.13-12",
     "תוקנה הבעיה שבה בדיקת העדכונים ב-Android לא זיהתה גרסאות תיקון חדשות: תהליך ההפצה האחוד מסנכרן כעת את מספר הגרסה המלא (כגון 1.7.13-12) ומגדיל אוטומטית את versionCode בצורה מונוטונית.",
     "הופעלה חתימה קבועה ל-APK הרשמי של Android לצד אימות יישור 16 KB: לאחר התקנה חד-פעמית של גרסה חתומה זו, ניתן יהיה להוריד ולהתקין עדכונים עתידיים ישירות מתוך האפליקציה.",
     "קודם בגרסה 1.7.13-11",
@@ -552,7 +588,10 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-12",
+    "Có gì mới trong phiên bản 1.7.13-13",
+    "Khắc phục triệt để lỗi tự thoát ngay khi thiết lập kết nối từ xa trên Windows x86 (32-bit): sửa lỗi lệch quy ước gọi hàm trong bộ phân giải DNS bất đồng bộ của GLib (gọi WSAAPI/__stdcall freeaddrinfo qua cdecl g_clear_pointer) và bổ sung bài kiểm tra kết nối Windows x86 tự động vào CI.",
+    "Bổ sung chẩn đoán sự cố tích hợp trên Windows (tự tạo crash.log kèm stack trace và tệp crash.dmp) đồng thời phân biệt rõ hơn giữa bản Windows x64 (64-bit khuyến nghị) và Windows x86 (32-bit cũ) trên trang phát hành.",
+    "Trước đó trong bản 1.7.13-12",
     "Đã khắc phục lỗi kiểm tra cập nhật trên Android không phát hiện được các bản vá mới: quy trình phát hành hợp nhất hiện đồng bộ đầy đủ số phiên bản vá (như 1.7.13-12) và tự động tăng versionCode nghiêm ngặt cho bản dựng Android.",
     "Đã bật ký số cố định lâu dài cho APK Release trên Android cùng xác minh căn chỉnh 16 KB: sau khi cài đặt bản ký số này một lần, mọi bản cập nhật sau đều có thể tải và cài đè trực tiếp ngay trong ứng dụng.",
     "Trước đó trong bản 1.7.13-11",
