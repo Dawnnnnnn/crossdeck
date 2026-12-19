@@ -772,7 +772,10 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config autoconf automake libtool nasm
           python3 -m pip install --upgrade setuptools wheel 'meson>=1.4.0' packaging
-          meson --version
+          MESON_BIN="$(command -v meson)"
+          sudo ln -sf "${MESON_BIN}" /usr/local/bin/meson
+          sudo ln -sf "${MESON_BIN}" /usr/bin/meson
+          /usr/bin/meson --version
 
       - name: Restore Android SDK/NDK cache
         id: android-sdk-cache
@@ -827,6 +830,7 @@ jobs:
             android-arm64-ccache-v1-
 
       - name: Pre-warm Android native dependencies
+        timeout-minutes: 20
         run: python3 -B apps/android/scripts/build_native.py --configure-only
 
       - name: Save Android native packages cache
