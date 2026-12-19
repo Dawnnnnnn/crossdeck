@@ -540,16 +540,11 @@ jobs:
               local link = assert(msvc:tool("ld"), "link.exe not found")
               local runenvs = msvc:runenvs()
 
-              -- Add minirtc internal src directories explicitly for white-box smoke testing.
+              -- Add all minirtc internal src directories for white-box smoke testing.
               local minirtc_src = path.join(os.projectdir(), "deps", "submodules", "minirtc", "src")
-              for _, sub in ipairs({
-                  "api", "common", "pc", "ice", "ws", "transport", "transport/channel",
-                  "transport/paced_sender", "log", "signaling", "rtp/rtp_packet",
-                  "rtp/rtp_packetizer", "rtcp", "rtcp/rtcp_packet", "rtcp/rtp_feedback",
-                  "srtp", "qos", "media", "frame", "statistics", "fec", "thread",
-                  "ringbuffer", "inih"
-              }) do
-                  add_inc(path.join(minirtc_src, sub))
+              add_inc(minirtc_src)
+              for _, d in ipairs(os.dirs(path.join(minirtc_src, "**"))) do
+                  add_inc(d)
               end
 
               local exe_path = path.join(out_dir, "win_x86_connection_smoke_test.exe")
