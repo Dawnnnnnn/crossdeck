@@ -614,13 +614,12 @@ jobs:
 
           $crashTxt = Join-Path $outDir "win_x86_smoke_crash.txt"
           $mapFile = Join-Path $outDir "win_x86_smoke.map"
-          if ($exitCode -ne 0 -and (Test-Path $crashTxt) -and (Test-Path $mapFile)) {
-            Write-Host "=== Resolving Crash RVAs via win_x86_smoke.map ==="
+          if ($exitCode -ne 0 -and (Test-Path $mapFile)) {
             $resolvePy = Join-Path $outDir "resolve_map.py"
           @'
-          import bisect, re, sys
+          import bisect, os, re, sys
 
-          crash_path, map_path = sys.argv[1], sys.argv[2]
+          crash_path, err_path, map_path = sys.argv[1], sys.argv[2], sys.argv[3]
           base = 0x400000
           syms = []
           with open(map_path, "r", encoding="utf-8", errors="replace") as f:
@@ -638,12 +637,20 @@ jobs:
           syms.sort(key=lambda x: x[0])
           rvas = [s[0] for s in syms]
 
-          with open(crash_path, "r", encoding="utf-8", errors="replace") as f:
+          src = crash_path if os.path.isfile(crash_path) else err_path
+          if not os.path.isfile(src):
+              print("No crash report file found.")
+              sys.exit(0)
+          with open(src, "r", encoding="utf-8", errors="replace") as f:
               text = f.read()
           print(text)
           print("--- Map Symbol Resolution ---")
+          seen = set()
           for m in re.finditer(r"win_x86_connection_smoke_test\.exe\+0x([0-9a-fA-F]+)", text):
               rva = int(m.group(1), 16)
+              if rva in seen:
+                  continue
+              seen.add(rva)
               idx = bisect.bisect_right(rvas, rva) - 1
               if idx >= 0:
                   srva, sname, srest = syms[idx]
@@ -651,7 +658,8 @@ jobs:
               else:
                   print(f"  +0x{rva:X} -> <no symbol>")
           '@ | Set-Content -Path $resolvePy -Encoding UTF8
-            python $resolvePy $crashTxt $mapFile
+            Write-Host "=== Resolving Crash RVAs via win_x86_smoke.map ==="
+            python $resolvePy $crashTxt $errLog $mapFile
           }
 
           if ($exitCode -ne 0) { exit $exitCode }

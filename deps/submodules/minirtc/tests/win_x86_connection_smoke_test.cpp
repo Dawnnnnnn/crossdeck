@@ -136,6 +136,34 @@ void ReportCrash(EXCEPTION_POINTERS* ep, const char* kind) {
               static_cast<unsigned long>(c->Esi),
               static_cast<unsigned long>(c->Edi),
               static_cast<unsigned long>(c->EFlags));
+    unsigned char code_bytes[24] = {};
+    SIZE_T got = 0;
+    if (ReadProcessMemory(GetCurrentProcess(),
+                          reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(c->Eip)),
+                          code_bytes, sizeof(code_bytes), &got) &&
+        got > 0) {
+      AppendFmt(buf, sizeof(buf), pos, "CodeAtEIP:");
+      for (SIZE_T i = 0; i < got; ++i) {
+        AppendFmt(buf, sizeof(buf), pos, " %02X", code_bytes[i]);
+      }
+      AppendFmt(buf, sizeof(buf), pos, "\n");
+    }
+    DWORD stack_words[32] = {};
+    if (ReadProcessMemory(GetCurrentProcess(),
+                          reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(c->Esp)),
+                          stack_words, sizeof(stack_words), &got) &&
+        got >= 4) {
+      AppendFmt(buf, sizeof(buf), pos, "RawStackScan:\n");
+      for (SIZE_T i = 0; i < got / 4; ++i) {
+        char m[320] = {};
+        FormatModOffset(static_cast<uintptr_t>(stack_words[i]), m, sizeof(m));
+        if (std::strstr(m, ".exe+") || std::strstr(m, ".dll+")) {
+          AppendFmt(buf, sizeof(buf), pos, "  [ESP+0x%02X] 0x%08lX %s\n",
+                    static_cast<unsigned>(i * 4),
+                    static_cast<unsigned long>(stack_words[i]), m);
+        }
+      }
+    }
 #elif defined(_M_X64)
     AppendFmt(buf, sizeof(buf), pos,
               "Registers: RIP=0x%016llX RSP=0x%016llX RBP=0x%016llX "
@@ -310,6 +338,22 @@ void ReportCrash(EXCEPTION_POINTERS* ep, const char* kind) {
   }
 }
 
+LONG WINAPI SmokeVectoredExceptionHandler(EXCEPTION_POINTERS* ep) {
+  if (ep && ep->ExceptionRecord) {
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code == EXCEPTION_ACCESS_VIOLATION ||
+        code == EXCEPTION_ILLEGAL_INSTRUCTION ||
+        code == EXCEPTION_STACK_OVERFLOW ||
+        code == EXCEPTION_INT_DIVIDE_BY_ZERO ||
+        code == EXCEPTION_PRIV_INSTRUCTION ||
+        code == EXCEPTION_IN_PAGE_ERROR ||
+        code == 0xC0000409u || code == 0xC0000374u) {
+      ReportCrash(ep, "VECTORED_EXCEPTION");
+    }
+  }
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+
 LONG WINAPI SmokeUnhandledExceptionFilter(EXCEPTION_POINTERS* ep) {
   ReportCrash(ep, "UNHANDLED_EXCEPTION");
   return EXCEPTION_CONTINUE_SEARCH;
@@ -333,6 +377,7 @@ void SmokeTerminateHandler() {
 
 void InstallCrashHandler() {
   SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+  AddVectoredExceptionHandler(1, SmokeVectoredExceptionHandler);
   SetUnhandledExceptionFilter(SmokeUnhandledExceptionFilter);
   _set_purecall_handler(SmokePureCallHandler);
   _set_invalid_parameter_handler(SmokeInvalidParamHandler);
@@ -822,7 +867,7 @@ bool RunDirectCApiSmokeTest() {
 
 int main() {
   InstallCrashHandler();
-  MiniRtcConfigureLogging(MiniRtcLogInfo, OnMiniRtcLog, nullptr);
+  MiniRtcConfigureLogging(MiniRtcLogDebug, OnMiniRtcLog, nullptr);
   std::printf("MiniRTC Windows connection smoke test starting (sizeof(void*)=%zu)\n",
               sizeof(void*));
   std::fflush(stdout);
