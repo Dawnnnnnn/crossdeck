@@ -35,13 +35,21 @@ def resolve_version(version_name, version_code, tag="", patch="0", today=None):
         raise ValueError(f"Invalid Android versionName: {version_name!r}")
     if not re.fullmatch(r"[0-9]+", version_code) or not 0 < int(version_code) <= 2100000000:
         raise ValueError(f"Invalid Android versionCode: {version_code!r}")
+    base_code = int(version_code)
+    patch_num = int(patch)
+    if base_code <= 2000000 and patch_num < 1000:
+        effective_code = base_code * 1000 + patch_num
+    else:
+        effective_code = base_code + patch_num
+    if not 0 < effective_code <= 2100000000:
+        raise ValueError(f"Derived Android versionCode out of range: {effective_code}")
     datetime.datetime.strptime(build_date, "%Y%m%d")
     if patch != "0":
         version_name = f"{version_name}-{patch}"
     artifact_version = f"v{version_name}-{build_date}"
     if tag.startswith("android-v") and tag.removeprefix("android-") != artifact_version:
         raise ValueError(f"Android source tag does not match the artifact version: {tag} vs {artifact_version}")
-    return {"ANDROID_VERSION_NAME": version_name, "ANDROID_VERSION_CODE": str(int(version_code)),
+    return {"ANDROID_VERSION_NAME": version_name, "ANDROID_VERSION_CODE": str(effective_code),
             "ANDROID_ARTIFACT_VERSION": artifact_version}
 
 

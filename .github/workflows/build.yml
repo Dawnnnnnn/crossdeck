@@ -850,6 +850,7 @@ jobs:
 
       - name: Resolve Android version
         env:
+          CROSSDESK_SOURCE_TAG: ${{ needs.prepare-version.outputs.version }}
           PATCH_NUMBER: ${{ inputs.patch || '0' }}
         run: python3 apps/android/scripts/release_version.py
 
@@ -943,6 +944,10 @@ jobs:
               "${SIGN_DIR}/aligned.apk"
             "${TOOLS}/apksigner" verify --verbose --print-certs "${SIGNED_OUT}"
             "${TOOLS}/zipalign" -c -P 16 -v 4 "${SIGNED_OUT}"
+            python3 -B test/verify_apk.py "${SIGNED_OUT}" \
+              --aapt2 "${TOOLS}/aapt2" \
+              --version-name "${package_version}" \
+              --version-code "${ANDROID_VERSION_CODE}"
           else
             echo "Android signing keystore not configured; staging Debug APK and Unsigned Release APK."
             cp "${DEBUG_APK}" "${OUT_DIR}/crossdeck-android-arm64-debug-${ANDROID_ARTIFACT_VERSION}.apk"

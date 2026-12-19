@@ -240,6 +240,30 @@ class ManifestTest(unittest.TestCase):
             manifest.DOWNLOAD_BASE + "v1.7.12-3-20261217/crossdeck-win-x64-v1.7.12-3-20261217.exe")
         self.assertEqual(len(envelope["signature"]), 128)
 
+    def test_combined_hotfix_signed_android_replaces_unsigned_base_entry(self):
+        current = copy.deepcopy(self.current)
+        current["downloads"]["android-arm64"] = {
+            "url": manifest.DOWNLOAD_BASE + "v1.7.13-11-20261219/crossdeck-android-arm64-unsigned-v1.7.13-20261219.apk",
+            "filename": "crossdeck-android-arm64-unsigned-v1.7.13-20261219.apk",
+            "version": "1.7.13-20261219",
+            "releaseDate": "2026-12-19",
+            "size": 100,
+            "sha256": "0" * 64,
+        }
+        downloads = self.files(
+            "crossdeck-win-x64-v1.7.13-12-20261219.exe",
+            "crossdeck-android-arm64-v1.7.13-12-20261219.apk",
+            release_tag="v1.7.13-12-20261219",
+        )
+        result = self.merge("v1.7.13-12-20261219", downloads, current)
+        android = result["downloads"]["android-arm64"]
+        self.assertEqual(android["version"], "1.7.13-12-20261219")
+        self.assertEqual(android["filename"], "crossdeck-android-arm64-v1.7.13-12-20261219.apk")
+        self.assertEqual(
+            android["url"],
+            manifest.DOWNLOAD_BASE + "v1.7.13-12-20261219/crossdeck-android-arm64-v1.7.13-12-20261219.apk",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
