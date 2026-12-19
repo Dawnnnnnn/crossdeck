@@ -537,34 +537,55 @@ jobs:
               local msvc = target:toolchain("msvc")
               assert(msvc, "msvc toolchain not found")
               local cl = assert(msvc:tool("cxx"), "cl.exe not found")
+              local link = assert(msvc:tool("ld"), "link.exe not found")
               local runenvs = msvc:runenvs()
+
+              -- Add minirtc internal src directories explicitly for white-box smoke testing.
+              local minirtc_src = path.join(os.projectdir(), "deps", "submodules", "minirtc", "src")
+              for _, sub in ipairs({
+                  "api", "common", "pc", "ice", "ws", "transport", "transport/channel",
+                  "transport/paced_sender", "log", "signaling", "rtp/rtp_packet",
+                  "rtp/rtp_packetizer", "rtcp", "rtcp/rtcp_packet", "rtcp/rtp_feedback",
+                  "srtp", "qos", "media", "frame", "statistics", "fec", "thread",
+                  "ringbuffer", "inih"
+              }) do
+                  add_inc(path.join(minirtc_src, sub))
+              end
 
               local exe_path = path.join(out_dir, "win_x86_connection_smoke_test.exe")
               local pdb_path = path.join(out_dir, "win_x86_connection_smoke_test.pdb")
               local map_path = path.join(out_dir, "win_x86_smoke.map")
               local obj_path = path.join(out_dir, "win_x86_connection_smoke_test.obj")
 
-              local rsp = {
-                  "/nologo", "/std:c++17", "/MT", "/O2", "/Zi", "/EHsc", "/W3", "/utf-8", "/FS",
+              local compile_rsp = {
+                  "/nologo", "/c", "/std:c++17", "/MT", "/O2", "/Zi", "/EHsc", "/W3", "/utf-8", "/FS",
                   '/Fo"' .. obj_path .. '"',
                   '/Fd"' .. path.join(out_dir, "vc_smoke.pdb") .. '"',
-                  '/Fe"' .. exe_path .. '"',
               }
-              for _, d in ipairs(inc_list) do table.insert(rsp, '/I"' .. d .. '"') end
-              for _, d in ipairs(def_list) do table.insert(rsp, '/D' .. d) end
-              table.insert(rsp, '"' .. smoke_src .. '"')
-              table.insert(rsp, "/link")
-              table.insert(rsp, "/DEBUG:FULL")
-              table.insert(rsp, "/OPT:NOICF")
-              table.insert(rsp, '/PDB:"' .. pdb_path .. '"')
-              table.insert(rsp, '/MAP:"' .. map_path .. '"')
-              for _, d in ipairs(ldir_list) do table.insert(rsp, '/LIBPATH:"' .. d .. '"') end
-              for _, l in ipairs(lib_list) do table.insert(rsp, '"' .. l .. '"') end
+              for _, d in ipairs(inc_list) do table.insert(compile_rsp, '/I"' .. d .. '"') end
+              for _, d in ipairs(def_list) do table.insert(compile_rsp, '/D' .. d) end
+              table.insert(compile_rsp, '"' .. smoke_src .. '"')
 
-              local rsp_file = path.join(out_dir, "smoke.rsp")
-              io.writefile(rsp_file, table.concat(rsp, "\n"))
-              print("Compiling smoke test with " .. cl .. " (" .. #lib_list .. " libs)...")
-              os.vrunv(cl, {"@" .. rsp_file}, {envs = runenvs})
+              local compile_rsp_file = path.join(out_dir, "compile.rsp")
+              io.writefile(compile_rsp_file, table.concat(compile_rsp, "\n"))
+              print("Compiling smoke test with " .. cl .. " (" .. #inc_list .. " inc dirs)...")
+              os.vrunv(cl, {"@" .. compile_rsp_file}, {envs = runenvs})
+
+              local link_rsp = {
+                  "/NOLOGO", "/MACHINE:X86", "/SUBSYSTEM:CONSOLE",
+                  "/DEBUG:FULL", "/OPT:REF", "/OPT:NOICF",
+                  '/OUT:"' .. exe_path .. '"',
+                  '/PDB:"' .. pdb_path .. '"',
+                  '/MAP:"' .. map_path .. '"',
+                  '"' .. obj_path .. '"',
+              }
+              for _, d in ipairs(ldir_list) do table.insert(link_rsp, '/LIBPATH:"' .. d .. '"') end
+              for _, l in ipairs(lib_list) do table.insert(link_rsp, '"' .. l .. '"') end
+
+              local link_rsp_file = path.join(out_dir, "link.rsp")
+              io.writefile(link_rsp_file, table.concat(link_rsp, "\n"))
+              print("Linking smoke test with " .. link .. " (" .. #lib_list .. " libs)...")
+              os.vrunv(link, {"@" .. link_rsp_file}, {envs = runenvs})
           end
           '@ | Set-Content -Path $luaScript -Encoding UTF8
 
