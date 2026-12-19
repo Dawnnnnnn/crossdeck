@@ -1,6 +1,9 @@
 {
   "zh-CN": [
-    "1.7.13-13 更新内容",
+    "1.7.13-14 更新内容",
+    "修复 AMD 显卡使用 H.265 / H.264 硬件编码时画面延迟忽高忽低的问题：修复 AMD AMF 与 Windows WMF 编码器在桌面静帧恢复动态瞬间按 1 fps 分配 CBR 码率导致的单帧突发排队，并为 AMD AMF H.265 / H.264 补齐低延迟管线模式（LowLatencyInternal）、速度优先预设、单参考帧、禁用码控跳帧/预分析，以及随码率与帧率动态联动的 2.5 帧紧致 VBV / HRD 与峰值码率约束。",
+    "新增轻量级限频延迟抖动分段诊断日志：仅在出现明显画面延迟抖动或发送端排队尖峰时（10 秒冷却，正常流畅会话零噪音）于默认日志输出端到端最小值/均值/最大值、接收至呈帧耗时及单帧字节突发明细，便于后续快速定位网络或编解码瓶颈。",
+    "1.7.13-13 历史更新",
     "彻底修复 Windows x86（32 位）版本建立远程连接时立即闪退的问题：修复 GLib 异步 DNS 解析器在 32 位 Windows 下以 __cdecl 调用约定调用 WSAAPI（__stdcall）freeaddrinfo 导致的栈破坏，并在 CI 中新增 Windows x86 全链路连接冒烟测试防止回归。",
     "新增 Windows 端轻量级崩溃诊断（自动生成含调用栈的 crash.log 与 crash.dmp 便于快速排查），并在发布页更清晰区分 Windows x64（64 位推荐）与 Windows x86（仅 32 位旧系统）安装包。",
     "1.7.13-12 历史更新",
@@ -49,7 +52,10 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-13",
+    "What’s New in 1.7.13-14",
+    "Fixed fluctuating H.265/H.264 video latency on AMD GPUs: enabled admission-rate budgeting on AMD AMF and Windows WMF encoders so resuming motion after static desktop periods no longer allocates 1 fps CBR bursts, and added ultra-low-latency tuning for AMD AMF H.265/H.264 (LowLatencyInternal, speed preset, single reference frame, disabled RC frame skipping/pre-analysis, and dynamic 2.5-frame VBV/HRD and peak bitrate bounds).",
+    "Added lightweight rate-limited latency jitter diagnostics: emits a compact per-stage summary (end-to-end min/avg/max, receive-to-present latency, and sender burst size/span) only when significant latency jitter or send spikes occur (10s cooldown, silent during smooth sessions).",
+    "Earlier in 1.7.13-13",
     "Fixed an immediate crash on Windows x86 (32-bit) when establishing remote connections: resolved a calling-convention mismatch in GLib’s async DNS resolver calling WSAAPI (__stdcall) freeaddrinfo via cdecl g_clear_pointer during STUN resolution, and added automated Windows x86 connection smoke tests to CI.",
     "Added built-in Windows crash diagnostics (automatic crash.log with stack trace and crash.dmp minidump) and clearer Windows x64 (64-bit, recommended) vs. Windows x86 (32-bit legacy) release labels.",
     "Earlier in 1.7.13-12",
@@ -98,7 +104,10 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-13 更新內容",
+    "1.7.13-14 更新內容",
+    "修復 AMD 顯示卡使用 H.265 / H.264 硬體編碼時畫面延遲忽高忽低的問題：修正 AMD AMF 與 Windows WMF 編碼器在桌面靜止恢復動態瞬間按 1 fps 分配 CBR 位元率導致的單影格突發排隊，並為 AMD AMF H.265 / H.264 補齊低延遲管線模式（LowLatencyInternal）、速度優先預設、單參考影格、停用碼控跳影格／預分析，以及動態連動的 2.5 影格緊緻 VBV / HRD 與峰值位元率約束。",
+    "新增輕量級限頻延遲抖動分段診斷日誌：僅於出現明顯延遲抖動或傳送端排隊尖峰時（10 秒冷卻，流暢連線零雜訊）輸出端到端最小／平均／最大值、接收至呈現耗時及單影格位元組突發明細，方便快速排查瓶頸。",
+    "1.7.13-13 歷史更新",
     "徹底修復 Windows x86（32 位元）版本建立遠端連線時立即閃退的問題：修正 GLib 非同步 DNS 解析器在 32 位元 Windows 下以 __cdecl 呼叫約定呼叫 WSAAPI（__stdcall）freeaddrinfo 導致的堆疊損毀，並在 CI 中新增 Windows x86 全鏈路連線冒煙測試防止回歸。",
     "新增 Windows 端輕量級當機診斷（自動產生含呼叫堆疊的 crash.log 與 crash.dmp 以便快速排查），並在發佈頁更清楚區分 Windows x64（64 位元建議）與 Windows x86（僅 32 位元舊系統）安裝包。",
     "1.7.13-12 歷史更新",
@@ -147,7 +156,10 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-13",
+    "Что нового в версии 1.7.13-14",
+    "Исправлены резкие колебания задержки видео H.265/H.264 на видеокартах AMD: включён расчёт бюджета кадров по лимиту допуска для кодировщиков AMD AMF и Windows WMF (устраняет 1 fps всплески CBR после статичного экрана), а для AMD AMF H.265/H.264 добавлены режим LowLatencyInternal, пресет скорости, один опорный кадр, отключение пропуска кадров/преданализа и динамический 2,5-кадровый VBV/HRD с ограничением пикового битрейта.",
+    "Добавлена лёгкая диагностика скачков задержки с ограничением частоты: выводит краткую разбивку по этапам (min/avg/max сквозной задержки, время от приёма до показа и пиковый размер кадров) только при заметных всплесках задержки (кулдаун 10 с, без шума при стабильной работе).",
+    "Ранее в 1.7.13-13",
     "Исправлен немедленный сбой в версии Windows x86 (32-бит) при установке удалённого подключения: устранено несоответствие соглашения вызовов в асинхронном DNS-резолвере GLib при вызове WSAAPI (__stdcall) freeaddrinfo через cdecl g_clear_pointer, а также добавлен автоматический smoke-тест подключения Windows x86 в CI.",
     "Добавлена встроенная диагностика сбоев Windows (автоматическая запись crash.log со стеком вызовов и минидампа crash.dmp), а на странице релизов чётче разделены сборки Windows x64 (рекомендуемая 64-бит) и Windows x86 (устаревшая 32-бит).",
     "Ранее в 1.7.13-12",
@@ -196,6 +208,9 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-14 の更新内容",
+    "AMD GPU での H.265 / H.264 ハードウェアエンコード時に映像遅延が上下に大きく変動する問題を修正しました：AMD AMF および Windows WMF エンコーダで静的画面からの復帰時に 1 fps 相当の CBR バーストが発生しないようフレームレート基準を安定化し、AMD AMF H.265 / H.264 に LowLatencyInternal、速度優先プリセット、単一参照フレーム、スキップ/事前解析無効化、および動的 2.5 フレーム VBV / HRD・ピークビットレート制御を追加しました。",
+    "軽量なレート制限付き遅延ジッター診断ログを追加しました：顕著な遅延変動や送信スパイクが発生した時のみ（10 秒クールダウン、安定時は無出力）エンドツーエンド最小/平均/最大値やフレームサイズ詳細を記録します。",
     "1.7.13-13 の更新内容",
     "Windows x86（32 ビット）版でリモート接続開始時に即座にクラッシュする問題を修正：GLib 非同期 DNS リゾルバが 32 ビット Windows で WSAAPI（__stdcall）の freeaddrinfo を cdecl 経由で呼び出していた不整合を解消し、CI に Windows x86 接続スモークテストを追加しました。",
     "Windows 向けクラッシュ診断機能（スタックトレース付き crash.log および crash.dmp の自動保存）を追加し、リリースページで Windows x64（64 ビット推奨）と Windows x86（32 ビット向け）の表記を明確化しました。",
@@ -245,7 +260,10 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-13 업데이트 내용",
+    "1.7.13-14 업데이트 내용",
+    "AMD GPU에서 H.265/H.264 하드웨어 인코딩 시 화면 지연이 크게 출렁이는 문제를 수정했습니다. AMD AMF 및 Windows WMF 인코더가 정지 화면 후 움직임 재개 시 1 fps 기준으로 CBR 버스트를 할당하지 않도록 개선하고, AMD AMF H.265/H.264에 LowLatencyInternal, 속도 우선 프리셋, 단일 참조 프레임, 프레임 스킵/사전 분석 비활성화 및 동적 2.5프레임 VBV/HRD·피크 비트레이트 제어를 적용했습니다.",
+    "가벼운 빈도 제한 지연 지터 진단 로그를 추가했습니다. 뚜렷한 지연 변동이나 송신 스파이크가 발생할 때만(10초 쿨다운, 정상 세션에서는 출력 없음) 구간별 지연 및 프레임 크기 요약을 기록합니다.",
+    "1.7.13-13 이전 업데이트",
     "Windows x86(32비트) 버전에서 원격 연결 시 즉시 강제 종료되는 문제를 완전히 해결했습니다. GLib 비동기 DNS 리졸버가 32비트 Windows에서 WSAAPI(__stdcall) freeaddrinfo를 cdecl 규약으로 호출해 발생하던 스택 손상을 수정하고 CI에 Windows x86 연결 스모크 테스트를 추가했습니다.",
     "Windows 내장 크래시 진단(스택 트레이스 포함 crash.log 및 crash.dmp 자동 생성)을 추가하고, 릴리스 페이지에서 Windows x64(64비트 권장)와 Windows x86(32비트 레거시) 설치 파일을 더 명확히 구분했습니다.",
     "1.7.13-12 이전 업데이트",
@@ -294,7 +312,10 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-13",
+    "Neuerungen in 1.7.13-14",
+    "Stark schwankende H.265/H.264-Videolatenz auf AMD-GPUs behoben: AMD AMF- und Windows-WMF-Encoder nutzen nun die Zulassungs-Bildrate statt 1-fps-Leerlaufwerte für die CBR-Budgetierung und erhalten für H.265/H.264 LowLatencyInternal, Speed-Preset, einzelnen Referenzframe, deaktiviertes RC-Frame-Skipping/Pre-Analysis sowie dynamische 2,5-Frame-VBV/HRD- und Spitzenbitraten-Grenzen.",
+    "Leichtgewichtige, ratenbegrenzte Latenz-Jitter-Diagnose hinzugefügt: protokolliert bei spürbaren Latenzschwankungen oder Sendespitzen (10 s Abklingzeit, stumm bei ruhigen Sitzungen) eine kompakte Stufenübersicht (Min/Avg/Max, Empfang-bis-Anzeige und Frame-Burst-Größe).",
+    "Früher in 1.7.13-13",
     "Sofortigen Absturz unter Windows x86 (32-Bit) beim Verbindungsaufbau behoben: Ein Aufrufkonventionsfehler im asynchronen DNS-Resolver von GLib (WSAAPI/__stdcall freeaddrinfo über cdecl g_clear_pointer) wurde beseitigt und ein automatischer Windows-x86-Verbindungstest in CI ergänzt.",
     "Integrierte Windows-Absturzdiagnose (automatische crash.log mit Stacktrace und crash.dmp) hinzugefügt sowie die Kennzeichnung zwischen Windows x64 (64-Bit empfohlen) und Windows x86 (32-Bit Legacy) im Release verdeutlicht.",
     "Früher in 1.7.13-12",
@@ -343,7 +364,10 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de 1.7.13-13",
+    "Nouveautés de 1.7.13-14",
+    "Correction des variations importantes de latence vidéo H.265/H.264 sur GPU AMD : les encodeurs AMD AMF et Windows WMF s’appuient désormais sur la cadence d’admission plutôt que sur 1 ips après un écran fixe, et AMD AMF H.265/H.264 bénéficie du mode LowLatencyInternal, du préréglage vitesse, d’une seule image de référence, de la désactivation du saut d’image/pré-analyse et d’un VBV/HRD dynamique sur 2,5 images avec plafond de débit de crête.",
+    "Ajout d’un diagnostic léger et limité en fréquence des pics de latence : enregistre un résumé par étape (min/moy/max bout en bout, réception à affichage et taille de rafale) uniquement lors de pics marqués (délai de 10 s, silencieux en session fluide).",
+    "Précédemment dans 1.7.13-13",
     "Correction d’un plantage immédiat sur Windows x86 (32 bits) lors de l’établissement d’une connexion distante : résolution d’une incompatibilité de convention d’appel dans le résolveur DNS asynchrone de GLib (freeaddrinfo WSAAPI/__stdcall appelé via cdecl g_clear_pointer) et ajout d’un test de connexion Windows x86 automatisé en CI.",
     "Ajout du diagnostic de plantage intégré sur Windows (génération automatique de crash.log avec pile d’appels et crash.dmp) et distinction plus claire entre Windows x64 (64 bits recommandé) et Windows x86 (32 bits ancien) sur la page de téléchargement.",
     "Précédemment dans 1.7.13-12",
@@ -392,7 +416,10 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-13",
+    "Novedades de la versión 1.7.13-14",
+    "Se corrigió la latencia fluctuante de vídeo H.265/H.264 en GPU AMD: los codificadores AMD AMF y Windows WMF ahora presupuestan CBR con la tasa de admisión en lugar de 1 fps tras pantallas estáticas, y AMD AMF H.265/H.264 incorpora LowLatencyInternal, preajuste de velocidad, referencia única, desactivación de salto de fotogramas/preanálisis y límites dinámicos VBV/HRD de 2,5 fotogramas y tasa pico.",
+    "Se añadió diagnóstico ligero con limitación de frecuencia para fluctuaciones de latencia: registra un resumen por etapas (mín/prom/máx de extremo a extremo, recepción a presentación y tamaño de ráfaga) solo ante picos relevantes (enfriamiento de 10 s, sin ruido en sesiones estables).",
+    "Anteriormente en 1.7.13-13",
     "Corregido el cierre inmediato en Windows x86 (32 bits) al iniciar una conexión remota: se resolvió el desajuste de convención de llamada en el resolvedor DNS asíncrono de GLib (freeaddrinfo WSAAPI/__stdcall invocado vía cdecl g_clear_pointer) y se añadió una prueba automática de conexión Windows x86 en CI.",
     "Añadido diagnóstico de fallos integrado en Windows (generación automática de crash.log con pila de llamadas y crash.dmp) y etiquetas más claras para diferenciar Windows x64 (64 bits recomendado) de Windows x86 (32 bits heredado).",
     "Anteriormente en 1.7.13-12",
@@ -441,7 +468,10 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-13",
+    "Novidades da versão 1.7.13-14",
+    "Corrigida a oscilação de latência de vídeo H.265/H.264 em GPUs AMD: os codificadores AMD AMF e Windows WMF agora usam a taxa de admissão em vez de 1 fps após tela estática, e o AMD AMF H.265/H.264 recebeu LowLatencyInternal, predefinição de velocidade, referência única, desativação de descarte/pré-análise e limites dinâmicos de VBV/HRD de 2,5 quadros e taxa de pico.",
+    "Adicionado diagnóstico leve com limite de frequência para oscilações de latência: registra um resumo por etapa (mín/méd/máx ponta a ponta, recepção à exibição e tamanho de rajada) apenas quando ocorrem picos relevantes (intervalo de 10 s, silencioso em sessões estáveis).",
+    "Anteriormente na versão 1.7.13-13",
     "Corrigido o fechamento imediato no Windows x86 (32 bits) ao estabelecer conexões remotas: resolvido o conflito de convenção de chamada no resolvedor DNS assíncrono do GLib (freeaddrinfo WSAAPI/__stdcall via cdecl g_clear_pointer) e adicionado teste automático de conexão Windows x86 na CI.",
     "Adicionado diagnóstico de falhas integrado no Windows (geração automática de crash.log com pilha de chamadas e crash.dmp) e rótulos mais claros diferenciando Windows x64 (64 bits recomendado) e Windows x86 (32 bits legado).",
     "Anteriormente na versão 1.7.13-12",
@@ -490,7 +520,10 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-13 sürümündeki yenilikler",
+    "1.7.13-14 sürümündeki yenilikler",
+    "AMD GPU’larda H.265/H.264 video gecikmesinin dalgalanması düzeltildi: AMD AMF ve Windows WMF kodlayıcıları artık hareketsiz ekran sonrası 1 fps CBR patlamaları yerine kabul kare hızını kullanıyor; AMD AMF H.265/H.264 için LowLatencyInternal, hız ön ayarı, tek referans kare, kare atlama/ön analiz kapatma ve dinamik 2,5 kare VBV/HRD ile tepe bit hızı sınırlaması eklendi.",
+    "Hafif ve hız sınırlı gecikme dalgalanması tanılama günlüğü eklendi: yalnızca belirgin gecikme dalgalanması veya gönderim zirvelerinde (10 sn bekleme süresi, akıcı oturumlarda sessiz) uçtan uca min/ort/maks ve aşama özetini kaydeder.",
+    "1.7.13-13 önceki değişiklikler",
     "Windows x86 (32-bit) sürümünde uzak bağlantı kurulurken anında çökme sorunu giderildi: GLib eşzamansız DNS çözümleyicisinde WSAAPI (__stdcall) freeaddrinfo işlevinin cdecl g_clear_pointer üzerinden çağrılmasından kaynaklanan yığın bozulması düzeltildi ve CI hattına otomatik Windows x86 bağlantı testi eklendi.",
     "Windows için yerleşik çökme tanılaması (çağrı yığını içeren crash.log ve crash.dmp dökümü) eklendi; sürüm sayfasında Windows x64 (64-bit önerilen) ile Windows x86 (eski 32-bit) paketleri daha net ayrıştırıldı.",
     "1.7.13-12 önceki değişiklikler",
@@ -539,7 +572,10 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-13",
+    "מה חדש בגרסה 1.7.13-14",
+    "תוקנה בעיית תנודות חדות בהשהיית וידאו H.265/H.264 בכרטיסי AMD: מקודדי AMD AMF ו־Windows WMF משתמשים כעת בקצב הקבלה במקום 1 fps לאחר מסך סטטי, ול־AMD AMF H.265/H.264 נוספו LowLatencyInternal, מצב מהירות, מסגרת ייחוס יחידה, ביטול דילוג מסגרות/ניתוח מוקדם ומגבלות דינמיות של VBV/HRD ל־2.5 מסגרות וקצב שיא.",
+    "נוסף תיעוד אבחון קל ומוגבל תדירות לקפיצות השהיה: מתעד סיכום לפי שלבים (מינימום/ממוצע/מקסימום מקצה לקצה וגודל התפרצות) רק בעת תנודות השהיה משמעותיות (צינון של 10 שניות, שקט בהפעלות יציבות).",
+    "קודם בגרסה 1.7.13-13",
     "תוקנה קריסה מיידית ב־Windows x86 (32 סיביות) בעת יצירת חיבור מרוחק: נפתרה אי־התאמה במוסכמת הקריאה במפענח ה־DNS הא־סינכרוני של GLib (קריאה ל־freeaddrinfo מסוג WSAAPI/__stdcall דרך cdecl g_clear_pointer) ונוספה בדיקת עשן אוטומטית לחיבור ב־Windows x86 ב־CI.",
     "נוסף אבחון קריסות מובנה ב־Windows (יצירה אוטומטית של crash.log עם מעקב מחסנית ו־crash.dmp), וחודדה ההבחנה בדף השחרור בין Windows x64 (64 סיביות מומלץ) ל־Windows x86 (32 סיביות מדור קודם).",
     "קודם בגרסה 1.7.13-12",
@@ -588,7 +624,10 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-13",
+    "Có gì mới trong phiên bản 1.7.13-14",
+    "Khắc phục tình trạng độ trễ hình ảnh H.265/H.264 dao động thất thường trên GPU AMD: bộ mã hóa AMD AMF và Windows WMF hiện dùng tốc độ khung hình đầu vào được cấp phép thay vì mức 1 fps sau màn hình tĩnh, đồng thời bổ sung cho AMD AMF H.265/H.264 chế độ LowLatencyInternal, ưu tiên tốc độ, một khung tham chiếu, tắt bỏ khung/phân tích trước và giới hạn động VBV/HRD 2,5 khung hình cùng bitrate đỉnh.",
+    "Bổ sung nhật ký chẩn đoán dao động độ trễ gọn nhẹ có giới hạn tần suất: chỉ ghi tóm tắt từng chặng (min/avg/max đầu-cuối, thời gian nhận đến hiển thị và kích thước khung đột biến) khi có biến động rõ rệt (giãn cách 10 giây, im lặng khi phiên mượt mà).",
+    "Trước đó trong bản 1.7.13-13",
     "Khắc phục triệt để lỗi tự thoát ngay khi thiết lập kết nối từ xa trên Windows x86 (32-bit): sửa lỗi lệch quy ước gọi hàm trong bộ phân giải DNS bất đồng bộ của GLib (gọi WSAAPI/__stdcall freeaddrinfo qua cdecl g_clear_pointer) và bổ sung bài kiểm tra kết nối Windows x86 tự động vào CI.",
     "Bổ sung chẩn đoán sự cố tích hợp trên Windows (tự tạo crash.log kèm stack trace và tệp crash.dmp) đồng thời phân biệt rõ hơn giữa bản Windows x64 (64-bit khuyến nghị) và Windows x86 (32-bit cũ) trên trang phát hành.",
     "Trước đó trong bản 1.7.13-12",
