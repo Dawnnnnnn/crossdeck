@@ -704,7 +704,29 @@ struct DirectContext {
           sig_queue.pop_front();
         }
         if (other) {
-          (void)MiniRtcReceiveDirectSignal(other, msg.data(), msg.size());
+          const auto j = json::parse(msg, nullptr, false);
+          if (j.is_object() && j.contains("type") && j["type"].is_string() &&
+              j.contains("transmission_id")) {
+            const auto type = j["type"].get<std::string>();
+            json out;
+            out["session_id"] = j["transmission_id"];
+            if (type == "offer" || type == "answer") {
+              out["type"] = type;
+              out["sdp"] = j["sdp"];
+            } else if (type == "new_candidate") {
+              out["type"] = "candidate";
+              out["ufrag"] = j["ufrag"];
+              if (j["sdp"] == "a=end-of-candidates\r\n") {
+                out["end_of_candidates"] = true;
+              } else {
+                out["candidate"] = j["sdp"];
+              }
+            }
+            if (out.contains("type")) {
+              const std::string wire = out.dump();
+              (void)MiniRtcReceiveDirectSignal(other, wire.data(), wire.size());
+            }
+          }
         }
       }
     });
