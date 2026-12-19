@@ -515,20 +515,18 @@ jobs:
                   if not pkg or pkg_seen[pkg:name()] then return end
                   pkg_seen[pkg:name()] = true
                   local idir = pkg:installdir()
-                  local info = pkg:fetch() or {}
-                  for _, d in ipairs(table.join(table.wrap(pkg:get("includedirs")), table.wrap(info.includedirs))) do add_inc(d, idir) end
-                  for _, d in ipairs(table.join(table.wrap(pkg:get("sysincludedirs")), table.wrap(info.sysincludedirs))) do add_inc(d, idir) end
-                  for _, d in ipairs(table.join(table.wrap(pkg:get("defines")), table.wrap(info.defines))) do add_def(d) end
-                  for _, d in ipairs(table.join(table.wrap(pkg:get("linkdirs")), table.wrap(info.linkdirs))) do add_ldir(d, idir) end
+                  for _, d in ipairs(table.wrap(pkg:get("includedirs"))) do add_inc(d, idir) end
+                  for _, d in ipairs(table.wrap(pkg:get("sysincludedirs"))) do add_inc(d, idir) end
+                  for _, d in ipairs(table.wrap(pkg:get("defines"))) do add_def(d) end
+                  for _, d in ipairs(table.wrap(pkg:get("linkdirs"))) do add_ldir(d, idir) end
                   if idir then add_ldir("lib", idir) end
-                  for _, f in ipairs(table.wrap(info.libfiles)) do
-                      if os.isfile(f) then add_lib(path.absolute(f)) end
+                  for _, f in ipairs(table.wrap(pkg:libraryfiles())) do
+                      if os.isfile(f) and f:lower():endswith(".lib") then
+                          add_lib(path.absolute(f))
+                      end
                   end
-                  for _, l in ipairs(table.join(table.wrap(pkg:get("links")), table.wrap(info.links))) do add_lib(l) end
-                  for _, l in ipairs(table.join(table.wrap(pkg:get("syslinks")), table.wrap(info.syslinks))) do add_lib(l) end
-                  for _, dep in pairs(pkg:deps() or {}) do
-                      collect_pkg(dep)
-                  end
+                  for _, l in ipairs(table.wrap(pkg:get("links"))) do add_lib(l) end
+                  for _, l in ipairs(table.wrap(pkg:get("syslinks"))) do add_lib(l) end
               end
               for _, t in ipairs(all_targets) do
                   for _, pkg in ipairs(t:orderpkgs()) do
