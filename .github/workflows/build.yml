@@ -349,7 +349,7 @@ jobs:
           path: |
             D:\xmake_global\.xmake\packages
             D:\xmake_global\.xmake\repositories
-          key: win-${{ matrix.arch }}-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
+          key: win-${{ matrix.arch }}-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/thirdparty/glib/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
           restore-keys: |
             win-${{ matrix.arch }}-xmake-pkg-v1-
 

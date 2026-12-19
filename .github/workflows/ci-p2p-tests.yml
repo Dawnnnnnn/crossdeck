@@ -397,7 +397,7 @@ jobs:
           path: |
             D:\xmake_global\.xmake\packages
             D:\xmake_global\.xmake\repositories
-          key: win-x86-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
+          key: win-x86-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/thirdparty/glib/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
           restore-keys: |
             win-x86-xmake-pkg-v1-
 
@@ -438,6 +438,15 @@ jobs:
 
           xmake b -vy -j4 minirtc rd_log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Save Windows x86 Xmake packages cache
+        if: steps.xmake-pkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            D:\xmake_global\.xmake\packages
+            D:\xmake_global\.xmake\repositories
+          key: ${{ steps.xmake-pkg-cache.outputs.cache-primary-key }}
 
       - name: Compile and run Windows x86 connection smoke test
         shell: pwsh
@@ -599,8 +608,9 @@ jobs:
 
           exe_path, map_path, out_log, err_log = sys.argv[1:5]
 
-          # Load .map symbols for instant RVA -> symbol resolution.
+          # Load .map code symbols (section 0001) for instant RVA -> symbol resolution.
           map_base = 0x400000
+          max_code_rva = 0
           syms = []
           if os.path.isfile(map_path):
               with open(map_path, "r", encoding="utf-8", errors="replace") as f:
@@ -609,13 +619,16 @@ jobs:
                       if m:
                           map_base = int(m.group(1), 16)
                           continue
-                      m = re.match(r"\s*[0-9a-fA-F]{4}:[0-9a-fA-F]{8}\s+(\S+)\s+([0-9a-fA-F]{8,16})\s+(.*)", line)
+                      m = re.match(r"\s*0001:[0-9a-fA-F]{8}\s+(\S+)\s+([0-9a-fA-F]{8,16})\s+(.*)", line)
                       if m:
                           rva = int(m.group(2), 16) - map_base
                           if rva >= 0:
                               syms.append((rva, m.group(1), m.group(3).strip()))
+                              if rva > max_code_rva:
+                                  max_code_rva = rva
           syms.sort(key=lambda x: x[0])
           rvas = [s[0] for s in syms]
+          code_end_rva = max_code_rva + 0x10000 if max_code_rva else 0x02000000
 
           def resolve_rva(rva):
               idx = bisect.bisect_right(rvas, rva) - 1
@@ -785,13 +798,13 @@ jobs:
                       break
                   cur_ebp = next_ebp
 
-              stk = ctypes.create_string_buffer(512)
-              if kernel32.ReadProcessMemory(hproc, ctypes.c_void_p(esp), stk, 512, ctypes.byref(nread)) and nread.value >= 4:
-                  print("  RawStackScan (symbols in exe):", flush=True)
+              stk = ctypes.create_string_buffer(1024)
+              if kernel32.ReadProcessMemory(hproc, ctypes.c_void_p(esp), stk, 1024, ctypes.byref(nread)) and nread.value >= 4:
+                  print("  RawStackScan (code symbols in exe):", flush=True)
                   words = struct.unpack_from(f"<{nread.value // 4}I", stk.raw, 0)
                   shown = 0
                   for idx, w in enumerate(words):
-                      if image_base and image_base <= w < image_base + 0x04000000:
+                      if image_base and image_base + 0x1000 <= w < image_base + code_end_rva:
                           print(f"    [ESP+0x{idx*4:03X}] 0x{w:08X} +0x{w - image_base:X} -> {resolve_rva(w - image_base)}", flush=True)
                           shown += 1
                           if shown >= 28:
