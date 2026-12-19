@@ -355,3 +355,303 @@ jobs:
         with:
           path: ~/.cache/crossdesk-p2p-ccache
           key: ${{ steps.unit-ccache.outputs.cache-primary-key }}
+
+  windows-x86-smoke-test:
+    name: Windows x86 MiniRTC Connection Smoke Test
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      XMAKE_MIN_VERSION: "3.1.1"
+      XMAKE_GLOBALDIR: D:\xmake_global
+      XMAKE_CCACHE_DIR: D:\xmake_ccache
+    steps:
+      - name: Exclude build and cache paths from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            $exclusions = @(
+              $env:GITHUB_WORKSPACE,
+              $env:XMAKE_GLOBALDIR,
+              $env:XMAKE_CCACHE_DIR,
+              $env:RUNNER_TEMP
+            ) | Where-Object { $_ }
+            Add-MpPreference -ExclusionPath $exclusions -ErrorAction SilentlyContinue
+            Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+          } catch {
+            Write-Host "Windows Defender exclusion note (non-fatal): $_"
+          }
+
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Ensure minimum Xmake version
+        uses: ./.github/actions/ensure-xmake
+        with:
+          minimum-version: ${{ env.XMAKE_MIN_VERSION }}
+          cache-key: win2022-x64
+
+      - name: Restore Windows x86 Xmake packages cache
+        id: xmake-pkg-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            D:\xmake_global\.xmake\packages
+            D:\xmake_global\.xmake\repositories
+          key: win-x86-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
+          restore-keys: |
+            win-x86-xmake-pkg-v1-
+
+      - name: Restore Windows x86 Xmake build.ccache
+        id: xmake-ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: D:\xmake_ccache
+          key: win-x86-ccache-v1-${{ github.sha }}
+          restore-keys: |
+            win-x86-ccache-v1-
+
+      - name: Configure and build Windows x86 minirtc and rd_log
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path $env:XMAKE_CCACHE_DIR | Out-Null
+
+          $vsArg = ""
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path -LiteralPath $vswhere) {
+            $vs2022 = & $vswhere -products * -version "[17.0,18.0)" -latest -property installationPath
+            if ($vs2022) {
+              Write-Host "Detected Visual Studio 2022 at: $vs2022"
+              $vsArg = "--vs=2022"
+            }
+          }
+
+          $xmakeArgs = @(
+            "f", "-v", "-p", "windows", "-a", "x86", "-m", "release",
+            "--policies=build.ccache:y", "--ccache=y", "--ccachedir=$env:XMAKE_CCACHE_DIR",
+            "--ldflags=/OPT:NOICF",
+            "--CROSSDESK_PORTABLE=false", "--USE_CUDA=false", "-y"
+          )
+          if ($vsArg) { $xmakeArgs += $vsArg }
+          & xmake @xmakeArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          xmake b -vy -j4 minirtc rd_log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Compile and run Windows x86 connection smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = Join-Path $env:GITHUB_WORKSPACE "build\win_x86_smoke"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $luaScript = Join-Path $outDir "build_smoke.lua"
+          @'
+          import("core.project.config")
+          import("core.project.project")
+
+          function main(out_dir, smoke_src)
+              config.load()
+              local target = project.target("minirtc")
+              assert(target, "target minirtc not found")
+
+              local inc_seen, def_seen, ldir_seen, lib_seen = {}, {}, {}, {}
+              local inc_list, def_list, ldir_list, lib_list = {}, {}, {}, {}
+
+              local function add_inc(d, base)
+                  if not d or d == "" then return end
+                  local p = path.is_absolute(d) and d or (base and path.join(base, d) or d)
+                  p = path.normalize(p)
+                  if os.isdir(p) and not inc_seen[p] then
+                      inc_seen[p] = true
+                      table.insert(inc_list, p)
+                  end
+              end
+              local function add_def(v)
+                  if not v or v == "" or def_seen[v] then return end
+                  def_seen[v] = true
+                  table.insert(def_list, v)
+              end
+              local function add_ldir(d, base)
+                  if not d or d == "" then return end
+                  local p = path.is_absolute(d) and d or (base and path.join(base, d) or d)
+                  p = path.normalize(p)
+                  if os.isdir(p) and not ldir_seen[p] then
+                      ldir_seen[p] = true
+                      table.insert(ldir_list, p)
+                  end
+              end
+              local function add_lib(l)
+                  if not l or l == "" then return end
+                  if l:startswith("-l") then l = l:sub(3) end
+                  if not l:lower():endswith(".lib") then l = l .. ".lib" end
+                  local key = path.filename(l):lower()
+                  if not lib_seen[key] then
+                      lib_seen[key] = true
+                      table.insert(lib_list, l)
+                  end
+              end
+
+              local all_targets = {target}
+              for _, dep in ipairs(target:orderdeps()) do
+                  table.insert(all_targets, dep)
+              end
+              for _, t in ipairs(all_targets) do
+                  local sdir = t:scriptdir()
+                  for _, d in ipairs(table.wrap(t:get("includedirs"))) do add_inc(d, sdir) end
+                  for _, d in ipairs(table.wrap(t:get("sysincludedirs"))) do add_inc(d, sdir) end
+                  for _, d in ipairs(table.wrap(t:get("defines"))) do add_def(d) end
+                  for _, d in ipairs(table.wrap(t:get("linkdirs"))) do add_ldir(d, sdir) end
+                  for _, l in ipairs(table.wrap(t:get("links"))) do add_lib(l) end
+                  for _, l in ipairs(table.wrap(t:get("syslinks"))) do add_lib(l) end
+                  if t:kind() == "static" and os.isfile(t:targetfile()) then
+                      add_lib(path.absolute(t:targetfile()))
+                  end
+              end
+
+              local pkg_seen = {}
+              local function collect_pkg(pkg)
+                  if not pkg or pkg_seen[pkg:name()] then return end
+                  pkg_seen[pkg:name()] = true
+                  local idir = pkg:installdir()
+                  local info = pkg:fetch() or {}
+                  for _, d in ipairs(table.join(table.wrap(pkg:get("includedirs")), table.wrap(info.includedirs))) do add_inc(d, idir) end
+                  for _, d in ipairs(table.join(table.wrap(pkg:get("sysincludedirs")), table.wrap(info.sysincludedirs))) do add_inc(d, idir) end
+                  for _, d in ipairs(table.join(table.wrap(pkg:get("defines")), table.wrap(info.defines))) do add_def(d) end
+                  for _, d in ipairs(table.join(table.wrap(pkg:get("linkdirs")), table.wrap(info.linkdirs))) do add_ldir(d, idir) end
+                  if idir then add_ldir("lib", idir) end
+                  for _, f in ipairs(table.wrap(info.libfiles)) do
+                      if os.isfile(f) then add_lib(path.absolute(f)) end
+                  end
+                  for _, l in ipairs(table.join(table.wrap(pkg:get("links")), table.wrap(info.links))) do add_lib(l) end
+                  for _, l in ipairs(table.join(table.wrap(pkg:get("syslinks")), table.wrap(info.syslinks))) do add_lib(l) end
+                  for _, dep in pairs(pkg:deps() or {}) do
+                      collect_pkg(dep)
+                  end
+              end
+              for _, t in ipairs(all_targets) do
+                  for _, pkg in ipairs(t:orderpkgs()) do
+                      collect_pkg(pkg)
+                  end
+              end
+
+              local msvc = target:toolchain("msvc")
+              assert(msvc, "msvc toolchain not found")
+              local cl = assert(msvc:tool("cxx"), "cl.exe not found")
+              local runenvs = msvc:runenvs()
+
+              local exe_path = path.join(out_dir, "win_x86_connection_smoke_test.exe")
+              local pdb_path = path.join(out_dir, "win_x86_connection_smoke_test.pdb")
+              local map_path = path.join(out_dir, "win_x86_smoke.map")
+              local obj_path = path.join(out_dir, "win_x86_connection_smoke_test.obj")
+
+              local rsp = {
+                  "/nologo", "/std:c++17", "/MT", "/O2", "/Zi", "/EHsc", "/W3", "/utf-8", "/FS",
+                  '/Fo"' .. obj_path .. '"',
+                  '/Fd"' .. path.join(out_dir, "vc_smoke.pdb") .. '"',
+                  '/Fe"' .. exe_path .. '"',
+              }
+              for _, d in ipairs(inc_list) do table.insert(rsp, '/I"' .. d .. '"') end
+              for _, d in ipairs(def_list) do table.insert(rsp, '/D' .. d) end
+              table.insert(rsp, '"' .. smoke_src .. '"')
+              table.insert(rsp, "/link")
+              table.insert(rsp, "/DEBUG:FULL")
+              table.insert(rsp, "/OPT:NOICF")
+              table.insert(rsp, '/PDB:"' .. pdb_path .. '"')
+              table.insert(rsp, '/MAP:"' .. map_path .. '"')
+              for _, d in ipairs(ldir_list) do table.insert(rsp, '/LIBPATH:"' .. d .. '"') end
+              for _, l in ipairs(lib_list) do table.insert(rsp, '"' .. l .. '"') end
+
+              local rsp_file = path.join(out_dir, "smoke.rsp")
+              io.writefile(rsp_file, table.concat(rsp, "\n"))
+              print("Compiling smoke test with " .. cl .. " (" .. #lib_list .. " libs)...")
+              os.vrunv(cl, {"@" .. rsp_file}, {envs = runenvs})
+          end
+          '@ | Set-Content -Path $luaScript -Encoding UTF8
+
+          $smokeSrc = Join-Path $env:GITHUB_WORKSPACE "deps\submodules\minirtc\tests\win_x86_connection_smoke_test.cpp"
+          xmake l $luaScript $outDir $smokeSrc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $exePath = Join-Path $outDir "win_x86_connection_smoke_test.exe"
+          $outLog = Join-Path $outDir "smoke_stdout.log"
+          $errLog = Join-Path $outDir "smoke_stderr.log"
+
+          Write-Host "Running $exePath (timeout 90s)..."
+          Push-Location $outDir
+          $proc = Start-Process -FilePath $exePath -NoNewWindow -PassThru `
+            -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+          $finished = $proc.WaitForExit(90000)
+          if (-not $finished) {
+            Write-Host "::error::Smoke test timed out after 90s; terminating process."
+            try { $proc.Kill() } catch {}
+            $exitCode = 124
+          } else {
+            $exitCode = $proc.ExitCode
+          }
+          Pop-Location
+
+          Write-Host "=== Smoke Test STDOUT ==="
+          if (Test-Path $outLog) { Get-Content $outLog }
+          Write-Host "=== Smoke Test STDERR ==="
+          if (Test-Path $errLog) { Get-Content $errLog }
+          Write-Host ("ExitCode: {0} (0x{1:X8})" -f $exitCode, ($exitCode -band 0xFFFFFFFF))
+
+          $crashTxt = Join-Path $outDir "win_x86_smoke_crash.txt"
+          $mapFile = Join-Path $outDir "win_x86_smoke.map"
+          if ($exitCode -ne 0 -and (Test-Path $crashTxt) -and (Test-Path $mapFile)) {
+            Write-Host "=== Resolving Crash RVAs via win_x86_smoke.map ==="
+            $resolvePy = Join-Path $outDir "resolve_map.py"
+          @'
+          import bisect, re, sys
+
+          crash_path, map_path = sys.argv[1], sys.argv[2]
+          base = 0x400000
+          syms = []
+          with open(map_path, "r", encoding="utf-8", errors="replace") as f:
+              for line in f:
+                  m = re.search(r"Preferred load address is ([0-9a-fA-F]+)", line)
+                  if m:
+                      base = int(m.group(1), 16)
+                      continue
+                  m = re.match(r"\s*[0-9a-fA-F]{4}:[0-9a-fA-F]{8}\s+(\S+)\s+([0-9a-fA-F]{8,16})\s+(.*)", line)
+                  if m:
+                      name, va_hex, rest = m.group(1), m.group(2), m.group(3).strip()
+                      rva = int(va_hex, 16) - base
+                      if rva >= 0:
+                          syms.append((rva, name, rest))
+          syms.sort(key=lambda x: x[0])
+          rvas = [s[0] for s in syms]
+
+          with open(crash_path, "r", encoding="utf-8", errors="replace") as f:
+              text = f.read()
+          print(text)
+          print("--- Map Symbol Resolution ---")
+          for m in re.finditer(r"win_x86_connection_smoke_test\.exe\+0x([0-9a-fA-F]+)", text):
+              rva = int(m.group(1), 16)
+              idx = bisect.bisect_right(rvas, rva) - 1
+              if idx >= 0:
+                  srva, sname, srest = syms[idx]
+                  print(f"  +0x{rva:X} -> {sname}+0x{rva - srva:X}  [{srest}]")
+              else:
+                  print(f"  +0x{rva:X} -> <no symbol>")
+          '@ | Set-Content -Path $resolvePy -Encoding UTF8
+            python $resolvePy $crashTxt $mapFile
+          }
+
+          if ($exitCode -ne 0) { exit $exitCode }
+
+      - name: Upload Windows x86 smoke crash diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: win-x86-smoke-diagnostics-${{ github.run_id }}
+          path: |
+            build/win_x86_smoke/smoke_stdout.log
+            build/win_x86_smoke/smoke_stderr.log
+            build/win_x86_smoke/win_x86_smoke_crash.txt
+            build/win_x86_smoke/win_x86_smoke_crash.dmp
+            build/win_x86_smoke/win_x86_smoke.map
+            build/win_x86_smoke/win_x86_connection_smoke_test.pdb
+          if-no-files-found: ignore

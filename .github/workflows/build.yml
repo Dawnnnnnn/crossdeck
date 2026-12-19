@@ -1056,8 +1056,8 @@ jobs:
 
           - **Linux amd64**: Standard \`crossdeck-linux-amd64-*.deb\` and virtual-desktop Xfce \`crossdeck-virtual-desktop-xfce-linux-amd64-*.deb\`
           - **Linux arm64**: Standard \`crossdeck-linux-arm64-*.deb\` and virtual-desktop Xfce \`crossdeck-virtual-desktop-xfce-linux-arm64-*.deb\`
-          - **Windows x64**: NSIS installer \`crossdeck-win-x64-*.exe\` and portable \`crossdeck-win-x64-portable-*.zip\`
-          - **Windows x86**: NSIS installer \`crossdeck-win-x86-*.exe\` and portable \`crossdeck-win-x86-portable-*.zip\`
+          - **Windows x64 (64-bit, recommended / 推荐 64 位)**: NSIS installer \`crossdeck-win-x64-*.exe\` and portable \`crossdeck-win-x64-portable-*.zip\`
+          - **Windows x86 (32-bit legacy / 仅 32 位旧系统)**: NSIS installer \`crossdeck-win-x86-*.exe\` and portable \`crossdeck-win-x86-portable-*.zip\`
           - **macOS arm64**: Installer \`crossdeck-macos-arm64-*.pkg\`
           - **macOS x64**: Installer \`crossdeck-macos-x64-*.pkg\`
           - **Android arm64**: \`crossdeck-android-arm64-*.apk\` (API 26+, 16 KB aligned)
