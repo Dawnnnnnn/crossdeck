@@ -696,8 +696,6 @@ bool RunDirectCApiSmokeTest() {
     p.use_cfg_file = false;
     p.hardware_acceleration = true;
     p.native_video_output = false;
-    p.trickle_ice = true;
-    p.reliable_ice = false;
     p.turn_mode = MiniRtcTurnDisabled;
     p.enable_srtp = true;
     p.video_content_type = MiniRtcVideoContentTypeScreenContent;
