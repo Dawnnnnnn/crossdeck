@@ -56,10 +56,11 @@ def main(configure_only=False):
         policies += ',build.ccache:y'
         configure_cmd += ['--ccache=y', '--ccachedir=' + ccache_dir]
     configure_cmd += ['--policies=' + policies, '-o', str(CACHE / 'build')]
-    subprocess.run(configure_cmd, cwd=work, env=env, check=True)
+    subprocess.run(configure_cmd, cwd=work, env=env, stdin=subprocess.DEVNULL, check=True)
     if configure_only:
         return
-    subprocess.run([xmake, '-P', str(work), '-y', 'crossdesk_android'], cwd=work, env=env, check=True)
+    subprocess.run([xmake, '-P', str(work), '-y', 'crossdesk_android'],
+                   cwd=work, env=env, stdin=subprocess.DEVNULL, check=True)
 
 
 if __name__ == '__main__':
