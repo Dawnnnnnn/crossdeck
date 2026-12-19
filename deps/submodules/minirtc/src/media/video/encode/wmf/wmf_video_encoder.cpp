@@ -203,6 +203,16 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     return true;
   }
 
+  void UpdateAdmissionRatePreference() {
+    if (fallback_) {
+      prefers_admission_frame_rate_.store(
+          fallback_->PrefersAdmissionFrameRate(), std::memory_order_relaxed);
+    } else {
+      prefers_admission_frame_rate_.store(!quick_sync_desktop_,
+                                          std::memory_order_relaxed);
+    }
+  }
+
   bool UsingCpuAmf() const { return cpu_amf_limits_.load().max_width > 0; }
 
   bool TryCpuAmf(int width, int height) {
@@ -212,6 +222,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       config_.init_height = height;
       fallback_ = CreateAmfVideoEncoder(clock_, codec_, nullptr, config_);
       if (fallback_) {
+        UpdateAdmissionRatePreference();
         fallback_->SetInputFrameRate(input_frame_rate_);
         const auto caps = fallback_->GetEncoderResolutionLimits();
         cpu_amf_limits_.store({std::min(caps.max_width, kWmfResolutionLimits.max_width),
@@ -227,6 +238,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
   bool StartSoftwareFallback(int width, int height) {
     cpu_amf_limits_.store({0, 0});
     fallback_.reset();
+    UpdateAdmissionRatePreference();
     config_.init_width = width;
     config_.init_height = height;
     config_.average_bitrate = config_.init_bitrate;
@@ -239,6 +251,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     if (codec_ == VideoCodecType::H264) software->SetTargetFrameRate(input_frame_rate_);
     using_svt_ = codec_ == VideoCodecType::AV1;
     fallback_ = std::move(software);
+    UpdateAdmissionRatePreference();
     LOG_INFO("Using {} for CPU input", fallback_->GetEncoderName());
     // Keep the new backend if this frame needs scaling. The next frame will
     // use its published resolution limits.
@@ -444,6 +457,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
         config_.video_content_type == MiniRtcVideoContentTypeScreenContent;
     quick_sync_desktop_ = is_quick_sync && screen_content &&
         (codec_ == VideoCodecType::H264 || codec_ == VideoCodecType::H265);
+    UpdateAdmissionRatePreference();
     // Avoid dynamic HRD limits on Intel. They can truncate AVC or reject
     // an entire HEVC picture. HEVC uses a static allowance below.
     buffer_control_requested_ = configure_buffer && buffer_duration_ms_ > 0 &&
@@ -1692,6 +1706,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
   std::atomic<VideoResolutionLimits> cpu_amf_limits_{{0, 0}};
   std::chrono::steady_clock::time_point retry_after_{};
   std::atomic<bool> using_svt_{false};
+  std::atomic<bool> prefers_admission_frame_rate_{true};
 };
 
 WmfVideoEncoder::WmfVideoEncoder(std::shared_ptr<SystemClock> clock,
@@ -1742,6 +1757,8 @@ int WmfVideoEncoder::Init(const MediaCodecConfig& config, bool allow_cpu_amf) {
     impl_->cpu_amf_limits_.store({0, 0});
     impl_->retry_after_ = {};
     impl_->using_svt_ = false;
+    impl_->quick_sync_desktop_ = false;
+    impl_->UpdateAdmissionRatePreference();
     impl_->initialized_ = false;
     impl_->failed_amd_pairs_.clear();
     impl_->use_driver_buffer_ = false;
@@ -1770,6 +1787,10 @@ VideoResolutionLimits WmfVideoEncoder::GetEncoderResolutionLimits() const {
 
 bool WmfVideoEncoder::SupportsInputFrameRateUpdates() const {
   return !impl_->using_svt_;
+}
+
+bool WmfVideoEncoder::PrefersAdmissionFrameRate() const {
+  return impl_->prefers_admission_frame_rate_.load(std::memory_order_relaxed);
 }
 
 std::pair<int, int> WmfVideoEncoder::PrepareEncodeResolution(int width, int height) {

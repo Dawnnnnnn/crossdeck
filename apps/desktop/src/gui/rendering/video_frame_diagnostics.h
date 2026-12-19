@@ -38,6 +38,22 @@ inline void LogVideoFrameDiagnostics(
   const auto count = [&](VideoFrameStage stage) {
     return pipeline.frames[static_cast<size_t>(stage)];
   };
+  if (value.jitter_log_due) {
+    const auto& lat = value.latency;
+    LOG_INFO("Video latency jitter: remote={} display={} endpoint={} "
+             "window_ms={:.0f} samples={} e2e_min_ms={:.1f} e2e_avg_ms={:.1f} "
+             "e2e_max_ms={:.1f} spread_ms={:.1f} spikes_ge80ms={} "
+             "recv_to_present_avg_ms={:.1f} recv_to_present_max_ms={:.1f} "
+             "recv_to_commit_max_ms={:.1f} drawable_wait_max_ms={:.1f} "
+             "arrival_gap_max_ms={:.1f} replaced={} busy={}",
+             remote_id, value.stream_index,
+             lat.estimated ? "estimated" : "presented", value.window_ms,
+             lat.samples, lat.min_ms, lat.Average(), lat.max_ms, lat.Spread(),
+             lat.spikes_ge_80ms, lat.RecvToPresentAverage(),
+             lat.recv_to_present_max_ms, pipeline.receive_to_commit_max_ms,
+             pipeline.drawable_wait_max_ms, pipeline.arrival_intervals.max_ms,
+             count(VideoFrameStage::replaced), count(VideoFrameStage::busy));
+  }
   bool has_frames = false;
   for (auto frames : pipeline.frames) has_frames |= frames != 0;
   if (!has_frames && pipeline.render_ticks == 0 &&

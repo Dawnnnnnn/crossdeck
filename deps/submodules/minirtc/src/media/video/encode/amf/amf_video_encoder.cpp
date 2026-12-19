@@ -1,4 +1,5 @@
 #include "amf_video_encoder.h"
+#include "amf_rate_control_policy.h"
 
 #include <d3d10_1.h>
 #include <d3d11.h>
@@ -66,6 +67,13 @@ struct AmfCodec {
   const wchar_t* rate_control;
   amf_int64 cbr;
   const wchar_t* bitrate;
+  const wchar_t* peak_bitrate;
+  const wchar_t* vbv_buffer_size;
+  const wchar_t* enforce_hrd;
+  const wchar_t* quality_preset;
+  amf_int64 speed_preset;
+  const wchar_t* max_num_reframes;
+  const wchar_t* skip_frame;
   const wchar_t* frame_rate;
   const wchar_t* frame_size;
   const wchar_t* input_color;
@@ -85,7 +93,11 @@ const AmfCodec& CodecProperties(VideoCodecType codec) {
       AMFVideoEncoderVCE_AVC, "AMD AMF (H.264)", AMF_VIDEO_ENCODER_USAGE,
       AMF_VIDEO_ENCODER_USAGE_LOW_LATENCY, AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY,
       AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD, AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR,
-      AMF_VIDEO_ENCODER_TARGET_BITRATE, AMF_VIDEO_ENCODER_FRAMERATE,
+      AMF_VIDEO_ENCODER_TARGET_BITRATE, AMF_VIDEO_ENCODER_PEAK_BITRATE,
+      AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, AMF_VIDEO_ENCODER_ENFORCE_HRD,
+      AMF_VIDEO_ENCODER_QUALITY_PRESET, AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED,
+      AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, AMF_VIDEO_ENCODER_RATE_CONTROL_SKIP_FRAME_ENABLE,
+      AMF_VIDEO_ENCODER_FRAMERATE,
       AMF_VIDEO_ENCODER_FRAMESIZE, AMF_VIDEO_ENCODER_INPUT_COLOR_PROFILE,
       AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE,
       AMF_VIDEO_ENCODER_IDR_PERIOD, AMF_VIDEO_ENCODER_PROFILE, AMF_VIDEO_ENCODER_PROFILE_CONSTRAINED_BASELINE,
@@ -96,7 +108,11 @@ const AmfCodec& CodecProperties(VideoCodecType codec) {
       AMFVideoEncoder_HEVC, "AMD AMF (H.265)", AMF_VIDEO_ENCODER_HEVC_USAGE,
       AMF_VIDEO_ENCODER_HEVC_USAGE_LOW_LATENCY, AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY,
       AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD, AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR,
-      AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, AMF_VIDEO_ENCODER_HEVC_FRAMERATE,
+      AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE,
+      AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD,
+      AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET, AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED,
+      AMF_VIDEO_ENCODER_HEVC_MAX_NUM_REFRAMES, AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_SKIP_FRAME_ENABLE,
+      AMF_VIDEO_ENCODER_HEVC_FRAMERATE,
       AMF_VIDEO_ENCODER_HEVC_FRAMESIZE, AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PROFILE,
       AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE,
       AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, AMF_VIDEO_ENCODER_HEVC_PROFILE, AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN,
@@ -107,7 +123,11 @@ const AmfCodec& CodecProperties(VideoCodecType codec) {
       AMFVideoEncoder_AV1, "AMD AMF (AV1)", AMF_VIDEO_ENCODER_AV1_USAGE,
       AMF_VIDEO_ENCODER_AV1_USAGE_LOW_LATENCY, AMF_VIDEO_ENCODER_AV1_USAGE_ULTRA_LOW_LATENCY,
       AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD, AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CBR,
-      AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, AMF_VIDEO_ENCODER_AV1_FRAMERATE,
+      AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE,
+      AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, AMF_VIDEO_ENCODER_AV1_ENFORCE_HRD,
+      AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET, AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_SPEED,
+      AMF_VIDEO_ENCODER_AV1_MAX_NUM_REFRAMES, AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_SKIP_FRAME,
+      AMF_VIDEO_ENCODER_AV1_FRAMERATE,
       AMF_VIDEO_ENCODER_AV1_FRAMESIZE, AMF_VIDEO_ENCODER_AV1_INPUT_COLOR_PROFILE,
       AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PROFILE,
       AMF_VIDEO_ENCODER_AV1_GOP_SIZE, AMF_VIDEO_ENCODER_AV1_PROFILE, AMF_VIDEO_ENCODER_AV1_PROFILE_MAIN,
@@ -188,15 +208,28 @@ class AmfVideoEncoder final : public MediaCodec {
     bitrate = ClampEncoderTargetBitrate(bitrate, config_.max_bitrate);
     if (!component_) return -1;
     if (bitrate == config_.init_bitrate) return 0;
-    if (component_->SetProperty(properties_.bitrate, amf_int64(bitrate)) != AMF_OK)
+    const bool screen_content =
+        config_.video_content_type == MiniRtcVideoContentTypeScreenContent;
+    const auto rc = ComputeAmfScreenRateControl(
+        bitrate, config_.max_bitrate, frame_rate_, screen_content);
+    const bool increasing = rc.target_bitrate_bps > config_.init_bitrate;
+    // Keep PeakBitrate >= TargetBitrate across live updates in both directions.
+    if (increasing) {
+      component_->SetProperty(properties_.peak_bitrate,
+                              amf_int64(rc.peak_bitrate_bps));
+    }
+    if (component_->SetProperty(properties_.bitrate,
+                                amf_int64(rc.target_bitrate_bps)) != AMF_OK) {
       return -1;
-    config_.init_bitrate = bitrate;
-    if (codec_ == VideoCodecType::AV1 &&
-        config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {
-      const amf_int64 vbv_bits = std::max<amf_int64>(
-          200'000, (static_cast<int64_t>(bitrate) * 5) /
-                       (2 * std::clamp(frame_rate_, 15, 240)));
-      component_->SetProperty(AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, vbv_bits);
+    }
+    if (!increasing) {
+      component_->SetProperty(properties_.peak_bitrate,
+                              amf_int64(rc.peak_bitrate_bps));
+    }
+    config_.init_bitrate = static_cast<int>(rc.target_bitrate_bps);
+    if (screen_content) {
+      component_->SetProperty(properties_.vbv_buffer_size,
+                              amf_int64(rc.vbv_buffer_bits));
     }
     return 0;
   }
@@ -215,6 +248,7 @@ class AmfVideoEncoder final : public MediaCodec {
   }
 
   bool SupportsInputFrameRateUpdates() const override { return true; }
+  bool PrefersAdmissionFrameRate() const override { return true; }
 
   int GetResolution(int* width, int* height) const override {
     if (!width || !height) return -1;
@@ -386,7 +420,9 @@ class AmfVideoEncoder final : public MediaCodec {
         !SetProperty(component, properties_.frame_size, AMFConstructSize(width, height)) ||
         !SetProperty(component, properties_.gop, amf_int64(gop)))
       return false;
-    if (config_.video_content_type == MiniRtcVideoContentTypeScreenContent)
+    const bool screen_content =
+        config_.video_content_type == MiniRtcVideoContentTypeScreenContent;
+    if (screen_content)
       SetProperty(component, properties_.filler_data, false);
     // The capture GPU converter and libyuv's CPU path produce studio-range BT.601.
     const amf_int64 bt601 = AMF_VIDEO_CONVERTER_COLOR_PROFILE_601;
@@ -401,20 +437,36 @@ class AmfVideoEncoder final : public MediaCodec {
                        amf_int64(AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE_NO_RESTRICTIONS))) return false;
       if (config_.av1_level.number && !SetProperty(component, AMF_VIDEO_ENCODER_AV1_LEVEL,
                                                  amf_int64(config_.av1_level.Index()))) return false;
-      // Best-effort low-latency AV1 tuning: speed preset, single ref frame,
-      // multi-tile output for parallel decoding, and tight 2.5-frame VBV.
-      SetProperty(component, AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET,
-                  amf_int64(AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_SPEED));
-      SetProperty(component, AMF_VIDEO_ENCODER_AV1_MAX_NUM_REFRAMES, amf_int64(1));
       if (width >= 1280 && height >= 720) {
         SetProperty(component, AMF_VIDEO_ENCODER_AV1_TILES_PER_FRAME, amf_int64(4));
       }
-      if (config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {
-        const amf_int64 vbv_bits = std::max<amf_int64>(
-            200'000, (static_cast<int64_t>(bitrate) * 5) /
-                         (2 * std::clamp(fps, 15, 240)));
-        SetProperty(component, AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, vbv_bits);
-      }
+    }
+    // Best-effort low-latency tuning across H.264, H.265, and AV1: speed
+    // preset, single reference frame, no RC frame skipping, bounded peak rate,
+    // and a tight 2.5-frame HRD/VBV window for screen content.
+    SetProperty(component, properties_.quality_preset, properties_.speed_preset);
+    SetProperty(component, properties_.max_num_reframes, amf_int64(1));
+    SetProperty(component, properties_.skip_frame, false);
+    const auto rc = ComputeAmfScreenRateControl(
+        bitrate, config_.max_bitrate, fps, screen_content);
+    SetProperty(component, properties_.peak_bitrate,
+                amf_int64(rc.peak_bitrate_bps));
+    if (screen_content) {
+      SetProperty(component, properties_.vbv_buffer_size,
+                  amf_int64(rc.vbv_buffer_bits));
+      SetProperty(component, properties_.enforce_hrd, rc.enforce_hrd);
+    }
+    if (codec_ == VideoCodecType::H265) {
+      SetProperty(component, AMF_VIDEO_ENCODER_HEVC_LOWLATENCY_MODE, true);
+      SetProperty(component, AMF_VIDEO_ENCODER_HEVC_PREENCODE_ENABLE, false);
+      SetProperty(component, AMF_VIDEO_ENCODER_HEVC_HIGH_MOTION_QUALITY_BOOST_ENABLE, false);
+      component->SetProperty(AMF_VIDEO_ENCODER_HEVC_PRE_ANALYSIS_ENABLE, false);
+    } else if (codec_ == VideoCodecType::H264) {
+      SetProperty(component, AMF_VIDEO_ENCODER_LOWLATENCY_MODE, true);
+      SetProperty(component, AMF_VIDEO_ENCODER_PREENCODE_ENABLE,
+                  amf_int64(AMF_VIDEO_ENCODER_PREENCODE_DISABLED));
+      SetProperty(component, AMF_VIDEO_ENCODER_HIGH_MOTION_QUALITY_BOOST_ENABLE, false);
+      component->SetProperty(AMF_VIDEO_ENCODER_PRE_ANALYSIS_ENABLE, false);
     }
     result = component->Init(amf::AMF_SURFACE_NV12, width, height);
     if (result != AMF_OK) {
@@ -473,9 +525,15 @@ class AmfVideoEncoder final : public MediaCodec {
   int ChangeFrameRate(int fps) {
     if (!component_ || size_.first <= 0 || size_.second <= 0) return -1;
     fps = config_.av1_level.FrameRate(size_.first, size_.second, std::min(fps, config_.max_frame_rate));
-    if (fps != frame_rate_ && component_->SetProperty(properties_.frame_rate, AMFConstructRate(fps, 1)) != AMF_OK)
+    if (fps == frame_rate_) return 0;
+    if (component_->SetProperty(properties_.frame_rate, AMFConstructRate(fps, 1)) != AMF_OK)
       return -1;
     frame_rate_ = fps;
+    if (config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {
+      component_->SetProperty(
+          properties_.vbv_buffer_size,
+          amf_int64(ComputeAmfScreenVbvBits(config_.init_bitrate, frame_rate_)));
+    }
     return 0;
   }
 

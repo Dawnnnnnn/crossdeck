@@ -290,6 +290,7 @@ class IceTransportController
     int64_t bitrate_retry_after_ms = 0;
     VideoEncoderRateControl video_rate_control;
     VideoSendDiagnostics video_send_diagnostics;
+    int64_t last_send_spike_log_ms = -1;
     EncoderInputCadence encoder_input_cadence;
     std::optional<int> admission_frame_rate;
     int applied_input_frame_rate = 0;

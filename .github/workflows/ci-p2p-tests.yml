@@ -220,6 +220,21 @@ jobs:
             "${MINIRTC_DIR}/src/common/api/units/"*.cc \
             -o "${BUILD_DIR}/bin/lan_low_latency_pacer_test"
 
+          echo "Compiling amf_low_latency_rate_control_test..."
+          ccache g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+            -I"${MINIRTC_DIR}/src/common" \
+            -I"${MINIRTC_DIR}/src/media/video/encode" \
+            -I"${MINIRTC_DIR}/src/media/video/encode/amf" \
+            -I"${MINIRTC_DIR}/src/transport" \
+            "${MINIRTC_DIR}/tests/amf_low_latency_rate_control_test.cpp" \
+            -o "${BUILD_DIR}/bin/amf_low_latency_rate_control_test"
+
+          echo "Compiling video_latency_jitter_test..."
+          ccache g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+            -I"apps/desktop/src/gui" \
+            "apps/desktop/tests/video_latency_jitter_test.cpp" \
+            -o "${BUILD_DIR}/bin/video_latency_jitter_test"
+
           echo "Compiling qos_low_latency_test..."
           mkdir -p "${BUILD_DIR}/qobj"
           QOS_INC_FLAGS=()
@@ -309,7 +324,7 @@ jobs:
             wait "${pid}"
           done
 
-          TESTS=(lan_low_latency_pacer_test qos_low_latency_test "${TESTS[@]}")
+          TESTS=(lan_low_latency_pacer_test amf_low_latency_rate_control_test video_latency_jitter_test qos_low_latency_test "${TESTS[@]}")
 
           ccache -s || true
 

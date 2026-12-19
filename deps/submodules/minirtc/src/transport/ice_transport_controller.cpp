@@ -2605,7 +2605,8 @@ int IceTransportController::OnVideoEncoded(
     const int64_t encoded_ms = encoded_frame.EncodedTimestamp() / 1000;
     context->video_send_diagnostics.OnEncoded(
         encoded_frame.CapturedTimestamp(),
-        encoded_ms > 0 && encoded_ms <= now_ms ? encoded_ms : now_ms, keyframe);
+        encoded_ms > 0 && encoded_ms <= now_ms ? encoded_ms : now_ms, keyframe,
+        encoded_frame.Size());
     const int result = context->transceiver->SendVideo(encoded_frame, rtp_timestamp);
     if (result < 0) {
       context->video_send_diagnostics.OnPacketDiscarded(encoded_frame.CapturedTimestamp());
@@ -5082,6 +5083,38 @@ void IceTransportController::UpdateFecProtection() {
                    "expected_queue_max_ms={} oldest_wait_max_ms={}",
                    item.first, snapshot.interval_ms, snapshot.rejected,
                    snapshot.expected_queue_max_ms, snapshot.oldest_wait_max_ms);
+        }
+        if (VideoSendDiagnostics::ShouldLogSendLatencySpike(snapshot) &&
+            (c->last_send_spike_log_ms < 0 || now_ms < c->last_send_spike_log_ms ||
+             now_ms - c->last_send_spike_log_ms >= 10'000)) {
+          c->last_send_spike_log_ms = now_ms;
+          const auto& delta = snapshot.frames[0];
+          const auto& key = snapshot.frames[1];
+          const int64_t delta_avg_bytes =
+              delta.encoded
+                  ? static_cast<int64_t>(delta.total_bytes / delta.encoded)
+                  : 0;
+          const int64_t delta_e2last_avg_ms =
+              delta.last_packet.count
+                  ? delta.last_packet.total_ms /
+                        static_cast<int64_t>(delta.last_packet.count)
+                  : 0;
+          LOG_INFO("Video send latency spike: stream={} codec={} interval_ms={} "
+                   "target_bps={} input_fps={} delta_encoded={} delta_avg_bytes={} "
+                   "delta_max_bytes={} delta_e2last_avg_ms={} delta_e2last_max_ms={} "
+                   "delta_span_max_ms={} key_encoded={} key_max_bytes={} "
+                   "key_e2last_max_ms={}",
+                   item.first,
+                   VideoCodecMime(video_codec_type_)
+                       ? VideoCodecMime(video_codec_type_)
+                       : "unknown",
+                   snapshot.interval_ms,
+                   c->applied_target_bitrate.value_or(
+                       c->desired_target_bitrate.value_or(0)),
+                   c->applied_input_frame_rate, delta.encoded, delta_avg_bytes,
+                   delta.max_bytes, delta_e2last_avg_ms,
+                   delta.last_packet.max_ms, delta.serialization.max_ms,
+                   key.encoded, key.max_bytes, key.last_packet.max_ms);
         }
         if (snapshot.HasActivity()) {
           LOG_DEBUG("Video admission pressure: stream={} interval_ms={} "

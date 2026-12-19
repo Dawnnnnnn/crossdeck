@@ -34,6 +34,8 @@ class VideoSendDiagnostics {
   };
   struct FrameTimes {
     uint64_t encoded = 0;
+    uint64_t total_bytes = 0;
+    size_t max_bytes = 0;
     Samples first_packet, last_packet, serialization;
   };
   struct Snapshot {
@@ -56,11 +58,20 @@ class VideoSendDiagnostics {
     }
   };
 
-  void OnEncoded(int64_t capture_us, int64_t now_ms, bool keyframe) {
+  static bool ShouldLogSendLatencySpike(const Snapshot& snapshot) {
+    return snapshot.frames[0].last_packet.max_ms >= 80 ||
+           snapshot.frames[1].last_packet.max_ms >= 200;
+  }
+
+  void OnEncoded(int64_t capture_us, int64_t now_ms, bool keyframe,
+                 size_t bytes = 0) {
     std::lock_guard lock(mutex_);
     BeginWindow(now_ms);
     Expire(now_ms);
-    ++window_.frames[keyframe ? 1 : 0].encoded;
+    auto& timing = window_.frames[keyframe ? 1 : 0];
+    ++timing.encoded;
+    timing.total_bytes += bytes;
+    timing.max_bytes = std::max(timing.max_bytes, bytes);
     if (capture_us <= 0) {
       ++window_.untracked;
       return;

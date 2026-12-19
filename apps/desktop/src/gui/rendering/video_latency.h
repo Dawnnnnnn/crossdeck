@@ -131,9 +131,53 @@ class VideoLatencyStats
     double wake_queue_max_ms = 0;
   };
 
+  struct LatencyWindow {
+    size_t samples = 0;
+    double min_ms = 0;
+    double max_ms = 0;
+    double total_ms = 0;
+    size_t spikes_ge_80ms = 0;
+    size_t recv_to_present_samples = 0;
+    double recv_to_present_total_ms = 0;
+    double recv_to_present_max_ms = 0;
+    bool estimated = false;
+
+    void Add(double e2e_ms, std::optional<double> recv_to_present_ms) {
+      if (!std::isfinite(e2e_ms) || e2e_ms < 0) return;
+      min_ms = samples == 0 ? e2e_ms : std::min(min_ms, e2e_ms);
+      max_ms = std::max(max_ms, e2e_ms);
+      total_ms += e2e_ms;
+      ++samples;
+      if (e2e_ms >= 80.0) ++spikes_ge_80ms;
+      if (recv_to_present_ms && std::isfinite(*recv_to_present_ms) &&
+          *recv_to_present_ms >= 0) {
+        ++recv_to_present_samples;
+        recv_to_present_total_ms += *recv_to_present_ms;
+        recv_to_present_max_ms =
+            std::max(recv_to_present_max_ms, *recv_to_present_ms);
+      }
+    }
+
+    double Average() const { return samples ? total_ms / samples : 0; }
+    double Spread() const { return samples ? (max_ms - min_ms) : 0; }
+    double RecvToPresentAverage() const {
+      return recv_to_present_samples
+                 ? recv_to_present_total_ms / recv_to_present_samples
+                 : 0;
+    }
+  };
+
+  static bool ShouldReportLatencyJitter(const LatencyWindow& latency) {
+    return latency.samples >= 3 &&
+           ((latency.Spread() >= 50.0 && latency.max_ms >= 80.0) ||
+            latency.max_ms >= 120.0);
+  }
+
   struct DiagnosticsSnapshot {
     std::array<FrameGapSnapshot, 2> gaps{};
     PipelineSnapshot pipeline;
+    LatencyWindow latency;
+    bool jitter_log_due = false;
     double window_ms = 0;
     int stream_index = 0;
     bool final = false;
@@ -149,6 +193,9 @@ class VideoLatencyStats
     gap_stream_index_ = stream_index;
     gap_min_frame_id_ = issued_id_;
     gap_states_ = {};
+    latency_windows_ = {};
+    latency_window_last_id_ = {};
+    last_jitter_info_log_ = {};
     pipeline_ = {};
     last_received_time_.reset();
     diagnostic_window_started_ = now;
@@ -273,6 +320,21 @@ class VideoLatencyStats
       }
     }
     if (!frame.capture_valid || ms < 0 || ms > 5000) return;
+    if (gap_tracking_enabled_ && frame.id > gap_min_frame_id_) {
+      const size_t bucket = estimated ? 1 : 0;
+      if (frame.id > latency_window_last_id_[bucket]) {
+        std::optional<double> recv_to_present_ms;
+        if (frame.received_time != Clock::time_point{} &&
+            now >= frame.received_time) {
+          recv_to_present_ms =
+              std::chrono::duration<double, std::milli>(
+                  now - frame.received_time)
+                  .count();
+        }
+        latency_windows_[bucket].Add(ms, recv_to_present_ms);
+        latency_window_last_id_[bucket] = frame.id;
+      }
+    }
     if (frame.id <= last_id_) {
       // A presentation callback can arrive after GPU completion, including
       // callbacks for later frames. Upgrade its estimate without adding a
@@ -322,6 +384,9 @@ class VideoLatencyStats
     gap_min_frame_id_ = issued_id_;
     gap_tracking_enabled_ = false;
     gap_states_ = {};
+    latency_windows_ = {};
+    latency_window_last_id_ = {};
+    last_jitter_info_log_ = {};
     pipeline_ = {};
     last_received_time_.reset();
     return tail;
@@ -347,6 +412,21 @@ class VideoLatencyStats
       }
       state.interval = {};
     }
+    if (latency_windows_[0].samples > 0) {
+      result.latency = latency_windows_[0];
+      result.latency.estimated = false;
+    } else if (latency_windows_[1].samples > 0) {
+      result.latency = latency_windows_[1];
+      result.latency.estimated = true;
+    }
+    latency_windows_ = {};
+    if (ShouldReportLatencyJitter(result.latency) &&
+        (last_jitter_info_log_ == Clock::time_point{} ||
+         now < last_jitter_info_log_ ||
+         now - last_jitter_info_log_ >= std::chrono::seconds(10))) {
+      result.jitter_log_due = true;
+      last_jitter_info_log_ = now;
+    }
     pipeline_ = {};
     diagnostic_window_started_ = now;
     return result;
@@ -363,7 +443,7 @@ class VideoLatencyStats
     // cannot replace a newer identity occupying the same slot.
     auto& seen = pipeline_seen_[frame.id % pipeline_seen_.size()];
     if (seen.id > frame.id) return;
-    if (seen.id != frame.id) seen = {frame.id, 0};
+    if (seen.id != frame.id) seen = {frame.id, 0, std::nullopt};
     const uint32_t bit = uint32_t{1} << index;
     if (seen.stages & bit) return;
     seen.stages |= bit;
@@ -444,6 +524,9 @@ class VideoLatencyStats
   int gap_stream_index_ = 0;
   uint64_t gap_min_frame_id_ = 0;
   std::array<FrameGapState, 2> gap_states_{};
+  std::array<LatencyWindow, 2> latency_windows_{};
+  std::array<uint64_t, 2> latency_window_last_id_{};
+  Clock::time_point last_jitter_info_log_{};
   PipelineSnapshot pipeline_;
   std::optional<Clock::time_point> last_received_time_;
   struct PipelineIdentity {
