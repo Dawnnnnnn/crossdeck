@@ -29,6 +29,7 @@
 #include <thread>
 #include <vector>
 
+#include <glib.h>
 #include <nlohmann/json.hpp>
 
 #include "clock/system_clock.h"
@@ -36,6 +37,7 @@
 #include "ice_server_config.h"
 #include "minirtc.h"
 #include "minirtc_connection.h"
+#include "nice/interfaces.h"
 #include "signal_sender.h"
 
 namespace {
@@ -787,16 +789,39 @@ bool RunDirectCApiSmokeTest() {
                                              MiniRtcAudioContentTypeSystemAudio);
   (void)MiniRtcAddDataStream(b.peer, "control_data", true);
 
-  auto make_opts = [](DirectContext* ctx, const char* lid, const char* rid,
-                      bool offerer) {
+  std::string direct_ip;
+  GList* ips = nice_interfaces_get_local_ips(FALSE);
+  for (GList* it = ips; it; it = it->next) {
+    const auto* raw = static_cast<const char*>(it->data);
+    if (!raw || !*raw) continue;
+    char norm[129] = {};
+    if (MiniRtcNormalizeDirectAddress(raw, std::strlen(raw), norm,
+                                      sizeof(norm)) == 0 &&
+        MiniRtcIsDirectAddressPair(norm, std::strlen(norm), norm,
+                                   std::strlen(norm)) == 1) {
+      direct_ip = norm;
+      // Prefer IPv4 when available for deterministic single-host loopback.
+      if (direct_ip.find(':') == std::string::npos) break;
+    }
+  }
+  g_list_free_full(ips, g_free);
+  if (direct_ip.empty()) {
+    std::fprintf(stderr, "No valid local unicast direct-peer IP found\n");
+    return false;
+  }
+  std::printf("[phase2] Using local direct address: %s\n", direct_ip.c_str());
+  std::fflush(stdout);
+
+  auto make_opts = [&](DirectContext* ctx, const char* lid, const char* rid,
+                       bool offerer) {
     MiniRtcDirectOptions o{};
     o.struct_size = sizeof(MiniRtcDirectOptions);
     o.version = 1;
     o.local_id = lid;
     o.remote_id = rid;
     o.session_id = "direct-smoke-1";
-    o.local_address = "127.0.0.1";
-    o.remote_address = "127.0.0.1";
+    o.local_address = direct_ip.c_str();
+    o.remote_address = direct_ip.c_str();
     o.offerer = offerer;
     o.context = ctx;
     o.send_signal = [](const char* m, size_t n, void* ud) -> int {
@@ -867,7 +892,7 @@ bool RunDirectCApiSmokeTest() {
 
 int main() {
   InstallCrashHandler();
-  MiniRtcConfigureLogging(MiniRtcLogDebug, OnMiniRtcLog, nullptr);
+  MiniRtcConfigureLogging(MiniRtcLogInfo, OnMiniRtcLog, nullptr);
   std::printf("MiniRTC Windows connection smoke test starting (sizeof(void*)=%zu)\n",
               sizeof(void*));
   std::fflush(stdout);
