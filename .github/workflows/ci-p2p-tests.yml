@@ -591,76 +591,271 @@ jobs:
           $exePath = Join-Path $outDir "win_x86_connection_smoke_test.exe"
           $outLog = Join-Path $outDir "smoke_stdout.log"
           $errLog = Join-Path $outDir "smoke_stderr.log"
+          $mapFile = Join-Path $outDir "win_x86_smoke.map"
+          $dbgPy = Join-Path $outDir "run_under_dbg.py"
 
-          Write-Host "Running $exePath (timeout 90s)..."
-          Push-Location $outDir
-          $proc = Start-Process -FilePath $exePath -NoNewWindow -PassThru `
-            -RedirectStandardOutput $outLog -RedirectStandardError $errLog
-          $finished = $proc.WaitForExit(90000)
-          if (-not $finished) {
-            Write-Host "::error::Smoke test timed out after 90s; terminating process."
-            try { $proc.Kill() } catch {}
-            $exitCode = 124
-          } else {
-            $exitCode = $proc.ExitCode
-          }
-          Pop-Location
+          @'
+          import bisect, ctypes, ctypes.wintypes as wt, os, re, struct, sys, time
+
+          exe_path, map_path, out_log, err_log = sys.argv[1:5]
+
+          # Load .map symbols for instant RVA -> symbol resolution.
+          map_base = 0x400000
+          syms = []
+          if os.path.isfile(map_path):
+              with open(map_path, "r", encoding="utf-8", errors="replace") as f:
+                  for line in f:
+                      m = re.search(r"Preferred load address is ([0-9a-fA-F]+)", line)
+                      if m:
+                          map_base = int(m.group(1), 16)
+                          continue
+                      m = re.match(r"\s*[0-9a-fA-F]{4}:[0-9a-fA-F]{8}\s+(\S+)\s+([0-9a-fA-F]{8,16})\s+(.*)", line)
+                      if m:
+                          rva = int(m.group(2), 16) - map_base
+                          if rva >= 0:
+                              syms.append((rva, m.group(1), m.group(3).strip()))
+          syms.sort(key=lambda x: x[0])
+          rvas = [s[0] for s in syms]
+
+          def resolve_rva(rva):
+              idx = bisect.bisect_right(rvas, rva) - 1
+              if idx >= 0:
+                  srva, sname, srest = syms[idx]
+                  return f"{sname}+0x{rva - srva:X} [{srest}]"
+              return "<unknown>"
+
+          kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+          class STARTUPINFOW(ctypes.Structure):
+              _fields_ = [
+                  ("cb", wt.DWORD), ("lpReserved", wt.LPWSTR), ("lpDesktop", wt.LPWSTR),
+                  ("lpTitle", wt.LPWSTR), ("dwX", wt.DWORD), ("dwY", wt.DWORD),
+                  ("dwXSize", wt.DWORD), ("dwYSize", wt.DWORD),
+                  ("dwXCountChars", wt.DWORD), ("dwYCountChars", wt.DWORD),
+                  ("dwFillAttribute", wt.DWORD), ("dwFlags", wt.DWORD),
+                  ("wShowWindow", wt.WORD), ("cbReserved2", wt.WORD),
+                  ("lpReserved2", ctypes.c_void_p), ("hStdInput", wt.HANDLE),
+                  ("hStdOutput", wt.HANDLE), ("hStdError", wt.HANDLE),
+              ]
+
+          class PROCESS_INFORMATION(ctypes.Structure):
+              _fields_ = [
+                  ("hProcess", wt.HANDLE), ("hThread", wt.HANDLE),
+                  ("dwProcessId", wt.DWORD), ("dwThreadId", wt.DWORD),
+              ]
+
+          class SECURITY_ATTRIBUTES(ctypes.Structure):
+              _fields_ = [
+                  ("nLength", wt.DWORD),
+                  ("lpSecurityDescriptor", ctypes.c_void_p),
+                  ("bInheritHandle", wt.BOOL),
+              ]
+
+          class EXCEPTION_RECORD(ctypes.Structure):
+              _fields_ = [
+                  ("ExceptionCode", wt.DWORD), ("ExceptionFlags", wt.DWORD),
+                  ("ExceptionRecord", ctypes.c_void_p), ("ExceptionAddress", ctypes.c_void_p),
+                  ("NumberParameters", wt.DWORD), ("_pad", wt.DWORD),
+                  ("ExceptionInformation", ctypes.c_uint64 * 15),
+              ]
+
+          class EXCEPTION_DEBUG_INFO(ctypes.Structure):
+              _fields_ = [("ExceptionRecord", EXCEPTION_RECORD), ("dwFirstChance", wt.DWORD)]
+
+          class CREATE_PROCESS_DEBUG_INFO(ctypes.Structure):
+              _fields_ = [
+                  ("hFile", wt.HANDLE), ("hProcess", wt.HANDLE), ("hThread", wt.HANDLE),
+                  ("lpBaseOfImage", ctypes.c_void_p), ("dwDebugInfoFileOffset", wt.DWORD),
+                  ("nDebugInfoSize", wt.DWORD), ("lpThreadLocalBase", ctypes.c_void_p),
+                  ("lpStartAddress", ctypes.c_void_p), ("lpImageName", ctypes.c_void_p),
+                  ("fUnicode", wt.WORD),
+              ]
+
+          class LOAD_DLL_DEBUG_INFO(ctypes.Structure):
+              _fields_ = [
+                  ("hFile", wt.HANDLE), ("lpBaseOfDll", ctypes.c_void_p),
+                  ("dwDebugInfoFileOffset", wt.DWORD), ("nDebugInfoSize", wt.DWORD),
+                  ("lpImageName", ctypes.c_void_p), ("fUnicode", wt.WORD),
+              ]
+
+          class EXIT_PROCESS_DEBUG_INFO(ctypes.Structure):
+              _fields_ = [("dwExitCode", wt.DWORD)]
+
+          class DEBUG_EVENT_UNION(ctypes.Union):
+              _fields_ = [
+                  ("Exception", EXCEPTION_DEBUG_INFO),
+                  ("CreateProcessInfo", CREATE_PROCESS_DEBUG_INFO),
+                  ("LoadDll", LOAD_DLL_DEBUG_INFO),
+                  ("ExitProcess", EXIT_PROCESS_DEBUG_INFO),
+                  ("Raw", ctypes.c_ubyte * 176),
+              ]
+
+          class DEBUG_EVENT(ctypes.Structure):
+              _fields_ = [
+                  ("dwDebugEventCode", wt.DWORD), ("dwProcessId", wt.DWORD),
+                  ("dwThreadId", wt.DWORD), ("u", DEBUG_EVENT_UNION),
+              ]
+
+          kernel32.CreateFileW.restype = wt.HANDLE
+          kernel32.CreateFileW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.POINTER(SECURITY_ATTRIBUTES), wt.DWORD, wt.DWORD, wt.HANDLE]
+          kernel32.CreateProcessW.restype = wt.BOOL
+          kernel32.CreateProcessW.argtypes = [wt.LPCWSTR, wt.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wt.BOOL, wt.DWORD, ctypes.c_void_p, wt.LPCWSTR, ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION)]
+          kernel32.WaitForDebugEvent.restype = wt.BOOL
+          kernel32.WaitForDebugEvent.argtypes = [ctypes.POINTER(DEBUG_EVENT), wt.DWORD]
+          kernel32.ContinueDebugEvent.restype = wt.BOOL
+          kernel32.ContinueDebugEvent.argtypes = [wt.DWORD, wt.DWORD, wt.DWORD]
+          kernel32.OpenThread.restype = wt.HANDLE
+          kernel32.OpenThread.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+          kernel32.Wow64GetThreadContext.restype = wt.BOOL
+          kernel32.Wow64GetThreadContext.argtypes = [wt.HANDLE, ctypes.c_void_p]
+          kernel32.ReadProcessMemory.restype = wt.BOOL
+          kernel32.ReadProcessMemory.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+          kernel32.CloseHandle.argtypes = [wt.HANDLE]
+          kernel32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+
+          sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), None, True)
+          h_out = kernel32.CreateFileW(out_log, 0x40000000, 3, ctypes.byref(sa), 2, 0x80, None)
+          h_err = kernel32.CreateFileW(err_log, 0x40000000, 3, ctypes.byref(sa), 2, 0x80, None)
+
+          si = STARTUPINFOW()
+          si.cb = ctypes.sizeof(si)
+          si.dwFlags = 0x00000100  # STARTF_USESTDHANDLES
+          si.hStdOutput = h_out
+          si.hStdError = h_err
+          pi = PROCESS_INFORMATION()
+
+          DEBUG_ONLY_THIS_PROCESS = 0x00000002
+          if not kernel32.CreateProcessW(exe_path, None, None, None, True, DEBUG_ONLY_THIS_PROCESS, None, os.path.dirname(exe_path), ctypes.byref(si), ctypes.byref(pi)):
+              raise OSError(f"CreateProcessW failed: {ctypes.get_last_error()}")
+
+          image_base = 0
+          exit_code = 1
+          deadline = time.monotonic() + 90.0
+          ev = DEBUG_EVENT()
+          logged_exceptions = 0
+
+          def dump_wow64_exception(hproc, tid, er, first_chance):
+              global logged_exceptions
+              logged_exceptions += 1
+              code = er.ExceptionCode
+              addr = er.ExceptionAddress or 0
+              print(f"\n=== DEBUGGER CAUGHT EXCEPTION #{logged_exceptions}: code=0x{code:08X} first_chance={first_chance} tid={tid} addr=0x{addr:08X} ===", flush=True)
+              if image_base and addr >= image_base and addr < image_base + 0x04000000:
+                  rva = addr - image_base
+                  print(f"  Faulting RVA: +0x{rva:X} -> {resolve_rva(rva)}", flush=True)
+              if code in (0xC0000005, 0xC0000006) and er.NumberParameters >= 2:
+                  op = {0: "read", 1: "write", 8: "execute"}.get(er.ExceptionInformation[0], "access")
+                  print(f"  AccessViolation: {op} at 0x{er.ExceptionInformation[1]:08X}", flush=True)
+
+              hthr = kernel32.OpenThread(0x0048, False, tid)  # THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION
+              if not hthr:
+                  print(f"  OpenThread failed: {ctypes.get_last_error()}", flush=True)
+                  return
+              ctx = ctypes.create_string_buffer(716)
+              struct.pack_into("<I", ctx, 0, 0x00010007)  # WOW64_CONTEXT_FULL
+              ok = kernel32.Wow64GetThreadContext(hthr, ctx)
+              kernel32.CloseHandle(hthr)
+              if not ok:
+                  print(f"  Wow64GetThreadContext failed: {ctypes.get_last_error()}", flush=True)
+                  return
+              edi, esi, ebx, edx, ecx, eax, ebp, eip, cs, eflags, esp = struct.unpack_from("<11I", ctx, 156)
+              print(f"  Registers: EIP=0x{eip:08X} ESP=0x{esp:08X} EBP=0x{ebp:08X} EAX=0x{eax:08X} EBX=0x{ebx:08X} ECX=0x{ecx:08X} EDX=0x{edx:08X} ESI=0x{esi:08X} EDI=0x{edi:08X} EFlags=0x{eflags:08X}", flush=True)
+              if image_base and eip >= image_base and eip < image_base + 0x04000000:
+                  print(f"  EIP RVA: +0x{eip - image_base:X} -> {resolve_rva(eip - image_base)}", flush=True)
+
+              code_buf = ctypes.create_string_buffer(32)
+              nread = ctypes.c_size_t(0)
+              if kernel32.ReadProcessMemory(hproc, ctypes.c_void_p(eip), code_buf, 32, ctypes.byref(nread)) and nread.value:
+                  print("  CodeAtEIP:", " ".join(f"{b:02X}" for b in code_buf.raw[:nread.value]), flush=True)
+
+              print("  EBP Frame Walk:", flush=True)
+              cur_ebp = ebp
+              for i in range(24):
+                  if cur_ebp == 0 or cur_ebp < 0x10000:
+                      break
+                  frame = ctypes.create_string_buffer(8)
+                  if not kernel32.ReadProcessMemory(hproc, ctypes.c_void_p(cur_ebp), frame, 8, ctypes.byref(nread)) or nread.value < 8:
+                      break
+                  next_ebp, ret_addr = struct.unpack("<II", frame.raw)
+                  if ret_addr == 0:
+                      break
+                  info = f"+0x{ret_addr - image_base:X} -> {resolve_rva(ret_addr - image_base)}" if (image_base and image_base <= ret_addr < image_base + 0x04000000) else "<external>"
+                  print(f"    #{i:02d} EBP=0x{cur_ebp:08X} RET=0x{ret_addr:08X} {info}", flush=True)
+                  if next_ebp <= cur_ebp:
+                      break
+                  cur_ebp = next_ebp
+
+              stk = ctypes.create_string_buffer(512)
+              if kernel32.ReadProcessMemory(hproc, ctypes.c_void_p(esp), stk, 512, ctypes.byref(nread)) and nread.value >= 4:
+                  print("  RawStackScan (symbols in exe):", flush=True)
+                  words = struct.unpack_from(f"<{nread.value // 4}I", stk.raw, 0)
+                  shown = 0
+                  for idx, w in enumerate(words):
+                      if image_base and image_base <= w < image_base + 0x04000000:
+                          print(f"    [ESP+0x{idx*4:03X}] 0x{w:08X} +0x{w - image_base:X} -> {resolve_rva(w - image_base)}", flush=True)
+                          shown += 1
+                          if shown >= 28:
+                              break
+
+          while True:
+              if time.monotonic() > deadline:
+                  print("ERROR: Smoke test timed out after 90s; terminating.", flush=True)
+                  kernel32.TerminateProcess(pi.hProcess, 124)
+                  exit_code = 124
+                  break
+              if not kernel32.WaitForDebugEvent(ctypes.byref(ev), 250):
+                  continue
+              cont = 0x00010002  # DBG_CONTINUE
+              evt = ev.dwDebugEventCode
+              if evt == 3:  # CREATE_PROCESS_DEBUG_EVENT
+                  image_base = ev.u.CreateProcessInfo.lpBaseOfImage or 0
+                  print(f"[dbg] Child created pid={ev.dwProcessId} image_base=0x{image_base:08X}", flush=True)
+                  if ev.u.CreateProcessInfo.hFile:
+                      kernel32.CloseHandle(ev.u.CreateProcessInfo.hFile)
+              elif evt == 6:  # LOAD_DLL_DEBUG_EVENT
+                  if ev.u.LoadDll.hFile:
+                      kernel32.CloseHandle(ev.u.LoadDll.hFile)
+              elif evt == 1:  # EXCEPTION_DEBUG_EVENT
+                  er = ev.u.Exception.ExceptionRecord
+                  fc = ev.u.Exception.dwFirstChance
+                  code = er.ExceptionCode
+                  if code in (0x80000003, 0x4000001F):  # loader breakpoints
+                      cont = 0x00010002
+                  else:
+                      cont = 0x80010001  # DBG_EXCEPTION_NOT_HANDLED
+                      if code in (0xC0000005, 0xC000001D, 0xC00000FD, 0xC0000094, 0xC0000096, 0xC0000409, 0xC0000374) or fc == 0:
+                          if logged_exceptions < 4:
+                              dump_wow64_exception(pi.hProcess, ev.dwThreadId, er, fc)
+                          if fc == 0:
+                              kernel32.TerminateProcess(pi.hProcess, code)
+                              exit_code = code
+                              kernel32.ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, cont)
+                              break
+              elif evt == 5:  # EXIT_PROCESS_DEBUG_EVENT
+                  exit_code = ev.u.ExitProcess.dwExitCode
+                  kernel32.ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, cont)
+                  break
+              kernel32.ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, cont)
+
+          kernel32.CloseHandle(pi.hThread)
+          kernel32.CloseHandle(pi.hProcess)
+          kernel32.CloseHandle(h_out)
+          kernel32.CloseHandle(h_err)
+          print(f"[dbg] Final exit code: {exit_code} (0x{exit_code & 0xFFFFFFFF:08X})", flush=True)
+          sys.exit(0 if exit_code == 0 else 1)
+          '@ | Set-Content -Path $dbgPy -Encoding UTF8
+
+          Write-Host "Running $exePath under Win32 out-of-process debugger (timeout 90s)..."
+          $ErrorActionPreference = "Continue"
+          python $dbgPy $exePath $mapFile $outLog $errLog
+          $exitCode = $LASTEXITCODE
+          $ErrorActionPreference = "Stop"
 
           Write-Host "=== Smoke Test STDOUT ==="
           if (Test-Path $outLog) { Get-Content $outLog }
           Write-Host "=== Smoke Test STDERR ==="
           if (Test-Path $errLog) { Get-Content $errLog }
           Write-Host ("ExitCode: {0} (0x{1:X8})" -f $exitCode, ($exitCode -band 0xFFFFFFFF))
-
-          $crashTxt = Join-Path $outDir "win_x86_smoke_crash.txt"
-          $mapFile = Join-Path $outDir "win_x86_smoke.map"
-          if ($exitCode -ne 0 -and (Test-Path $mapFile)) {
-            $resolvePy = Join-Path $outDir "resolve_map.py"
-          @'
-          import bisect, os, re, sys
-
-          crash_path, err_path, map_path = sys.argv[1], sys.argv[2], sys.argv[3]
-          base = 0x400000
-          syms = []
-          with open(map_path, "r", encoding="utf-8", errors="replace") as f:
-              for line in f:
-                  m = re.search(r"Preferred load address is ([0-9a-fA-F]+)", line)
-                  if m:
-                      base = int(m.group(1), 16)
-                      continue
-                  m = re.match(r"\s*[0-9a-fA-F]{4}:[0-9a-fA-F]{8}\s+(\S+)\s+([0-9a-fA-F]{8,16})\s+(.*)", line)
-                  if m:
-                      name, va_hex, rest = m.group(1), m.group(2), m.group(3).strip()
-                      rva = int(va_hex, 16) - base
-                      if rva >= 0:
-                          syms.append((rva, name, rest))
-          syms.sort(key=lambda x: x[0])
-          rvas = [s[0] for s in syms]
-
-          src = crash_path if os.path.isfile(crash_path) else err_path
-          if not os.path.isfile(src):
-              print("No crash report file found.")
-              sys.exit(0)
-          with open(src, "r", encoding="utf-8", errors="replace") as f:
-              text = f.read()
-          print(text)
-          print("--- Map Symbol Resolution ---")
-          seen = set()
-          for m in re.finditer(r"win_x86_connection_smoke_test\.exe\+0x([0-9a-fA-F]+)", text):
-              rva = int(m.group(1), 16)
-              if rva in seen:
-                  continue
-              seen.add(rva)
-              idx = bisect.bisect_right(rvas, rva) - 1
-              if idx >= 0:
-                  srva, sname, srest = syms[idx]
-                  print(f"  +0x{rva:X} -> {sname}+0x{rva - srva:X}  [{srest}]")
-              else:
-                  print(f"  +0x{rva:X} -> <no symbol>")
-          '@ | Set-Content -Path $resolvePy -Encoding UTF8
-            Write-Host "=== Resolving Crash RVAs via win_x86_smoke.map ==="
-            python $resolvePy $crashTxt $errLog $mapFile
-          }
 
           if ($exitCode -ne 0) { exit $exitCode }
 
