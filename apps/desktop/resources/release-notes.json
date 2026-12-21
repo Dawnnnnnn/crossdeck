@@ -1,6 +1,10 @@
 {
   "zh-CN": [
-    "1.7.13-14 更新内容",
+    "1.7.13-15 更新内容",
+    "Windows 隐私屏、窗口拖动与采集稳定性全面增强：修复跨不同缩放比例屏幕拖动远程窗口跳动、控制台暂停输出阻塞界面，以及隐私屏在 UAC 弹窗、退出独占全屏或锁屏解锁后失效或延迟的问题；改善 DXGI 瞬时光标切换与异常恢复稳定性，保留隐私屏原生触控右键、单指拖动标题栏及显示器/分辨率切换校验，升级安装时不再重建已删除的桌面快捷方式。",
+    "增强会话韧性与传输安全：远端无响应时自动隐藏旧画面并重试关键帧，持续无响应后自动超时断开；桌面端每条连接最多同时接收 4 个文件并向对端反馈并发上限提示；粘贴剪贴板文件时校验文件大小并在 Windows 粘贴失败时给出提示；限制单次远程鼠标滚轮步数防止异常输入冲击。",
+    "跨端交互与渲染体验优化：按远端设备自动记忆麦克风共享状态；改善 macOS Metal 放大画面时的文字对比度，修复切换输入法误触发 Caps Lock、控制 Windows 横向滚动反向及部分键盘布局死键/物理键输入问题；将桌面帧拷贝移出渲染锁；修复 Android 悬浮菜单和按钮将鼠标点击穿透到远端的问题。",
+    "1.7.13-14 历史更新",
     "修复 AMD 显卡使用 H.265 / H.264 硬件编码时画面延迟忽高忽低的问题：修复 AMD AMF 与 Windows WMF 编码器在桌面静帧恢复动态瞬间按 1 fps 分配 CBR 码率导致的单帧突发排队，并为 AMD AMF H.265 / H.264 补齐低延迟管线模式（LowLatencyInternal）、速度优先预设、单参考帧、禁用码控跳帧/预分析，以及随码率与帧率动态联动的 2.5 帧紧致 VBV / HRD 与峰值码率约束。",
     "新增轻量级限频延迟抖动分段诊断日志：仅在出现明显画面延迟抖动或发送端排队尖峰时（10 秒冷却，正常流畅会话零噪音）于默认日志输出端到端最小值/均值/最大值、接收至呈帧耗时及单帧字节突发明细，便于后续快速定位网络或编解码瓶颈。",
     "1.7.13-13 历史更新",
@@ -52,7 +56,11 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-14",
+    "What’s New in 1.7.13-15",
+    "Improved Windows privacy screen, window dragging, and capture stability: fixed cross-DPI window jumping while dragging, prevented paused console output from blocking the UI, and kept privacy displays isolated across UAC prompts, fullscreen exits, and unlock transitions; tolerated transient DXGI cursor changes, avoided redundant keyframes on DXGI recovery, verified Windows display resolution changes, refined native touch/title-bar dragging, and stopped installers from recreating deleted desktop shortcuts.",
+    "Hardened session responsiveness and transfers: hide stale frames and time out unresponsive desktop sessions automatically, cap concurrent incoming file transfers at 4 per connection with clear limit feedback, verify clipboard file sizes and report Windows paste failures, and bound remote mouse wheel steps per action.",
+    "Enhanced cross-platform controls and rendering: remember microphone sharing per remote device, restore text contrast when enlarging desktop video on macOS Metal, fix macOS Caps Lock switching, horizontal scrolling to Windows, and physical/dead-key input, move desktop frame copies outside the presentation lock, and prevent mouse clicks through Android floating controls.",
+    "Earlier in 1.7.13-14",
     "Fixed fluctuating H.265/H.264 video latency on AMD GPUs: enabled admission-rate budgeting on AMD AMF and Windows WMF encoders so resuming motion after static desktop periods no longer allocates 1 fps CBR bursts, and added ultra-low-latency tuning for AMD AMF H.265/H.264 (LowLatencyInternal, speed preset, single reference frame, disabled RC frame skipping/pre-analysis, and dynamic 2.5-frame VBV/HRD and peak bitrate bounds).",
     "Added lightweight rate-limited latency jitter diagnostics: emits a compact per-stage summary (end-to-end min/avg/max, receive-to-present latency, and sender burst size/span) only when significant latency jitter or send spikes occur (10s cooldown, silent during smooth sessions).",
     "Earlier in 1.7.13-13",
@@ -104,7 +112,11 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-14 更新內容",
+    "1.7.13-15 更新內容",
+    "全面增強 Windows 隱私螢幕、視窗拖曳與擷取穩定性：修復跨不同縮放比例螢幕拖曳遠端視窗跳動、主控台暫停輸出阻塞介面，以及隱私螢幕在 UAC 提示、結束獨佔全螢幕或解鎖後失效與延遲的問題；改善 DXGI 瞬時游標切換與恢復穩定性，完善原生觸控右鍵、單指拖曳標題列與顯示器／解析度切換校驗，升級安裝時不再重建已刪除的桌面捷徑。",
+    "強化連線韌性與傳輸保護：遠端無回應時自動隱藏舊畫面並重試關鍵影格，持續無回應後自動逾時中斷；桌面端每條連線最多同時接收 4 個檔案並回饋併發上限提示；貼上剪貼簿檔案時校驗檔案大小並提示 Windows 貼上失敗；限制單次遠端滑鼠滾輪步數。",
+    "跨平台操作與算繪最佳化：依遠端裝置自動記憶麥克風分享狀態；改善 macOS Metal 放大畫面時的文字對比度，修復切換輸入法誤觸發 Caps Lock、控制 Windows 橫向捲動反向與部分鍵盤配置死鍵／實體按鍵問題；將桌面影格複製移出呈現鎖；修復 Android 懸浮選單與按鈕點擊穿透至遠端的問題。",
+    "1.7.13-14 歷史更新",
     "修復 AMD 顯示卡使用 H.265 / H.264 硬體編碼時畫面延遲忽高忽低的問題：修正 AMD AMF 與 Windows WMF 編碼器在桌面靜止恢復動態瞬間按 1 fps 分配 CBR 位元率導致的單影格突發排隊，並為 AMD AMF H.265 / H.264 補齊低延遲管線模式（LowLatencyInternal）、速度優先預設、單參考影格、停用碼控跳影格／預分析，以及動態連動的 2.5 影格緊緻 VBV / HRD 與峰值位元率約束。",
     "新增輕量級限頻延遲抖動分段診斷日誌：僅於出現明顯延遲抖動或傳送端排隊尖峰時（10 秒冷卻，流暢連線零雜訊）輸出端到端最小／平均／最大值、接收至呈現耗時及單影格位元組突發明細，方便快速排查瓶頸。",
     "1.7.13-13 歷史更新",
@@ -156,7 +168,11 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-14",
+    "Что нового в версии 1.7.13-15",
+    "Улучшена стабильность приватного экрана, перетаскивания окон и захвата в Windows: устранены скачки окон между мониторами с разным масштабом, блокировка интерфейса из-за консоли и сброс приватного экрана при UAC, выходе из полноэкранного режима и разблокировке; повышена устойчивость DXGI, добавлена проверка смены разрешения, исправлены сенсорный ввод и сохранение отсутствия удалённого ярлыка при обновлении.",
+    "Усилена надёжность сеансов и передачи файлов: скрытие устаревших кадров и тайм-аут при отсутствии ответа удалённого ПК, лимит до 4 одновременных входящих передач на соединение с уведомлением, проверка размера файлов из буфера обмена с отчётом об ошибках вставки в Windows и ограничение шагов колеса мыши за действие.",
+    "Улучшены кроссплатформенные функции и рендеринг: запоминание состояния микрофона для каждого удалённого устройства, восстановление контрастности текста при увеличении видео в macOS Metal, исправление Caps Lock, горизонтальной прокрутки в Windows и мёртвых/физических клавиш на macOS, вынос копирования кадров за пределы блокировки показа и устранение сквозных кликов через плавающее меню Android.",
+    "Ранее в 1.7.13-14",
     "Исправлены резкие колебания задержки видео H.265/H.264 на видеокартах AMD: включён расчёт бюджета кадров по лимиту допуска для кодировщиков AMD AMF и Windows WMF (устраняет 1 fps всплески CBR после статичного экрана), а для AMD AMF H.265/H.264 добавлены режим LowLatencyInternal, пресет скорости, один опорный кадр, отключение пропуска кадров/преданализа и динамический 2,5-кадровый VBV/HRD с ограничением пикового битрейта.",
     "Добавлена лёгкая диагностика скачков задержки с ограничением частоты: выводит краткую разбивку по этапам (min/avg/max сквозной задержки, время от приёма до показа и пиковый размер кадров) только при заметных всплесках задержки (кулдаун 10 с, без шума при стабильной работе).",
     "Ранее в 1.7.13-13",
@@ -208,6 +224,10 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-15 の更新内容",
+    "Windows のプライバシースクリーン・ウィンドウ移動・画面キャプチャの安定性を強化：異なる DPI モニター間でのドラッグ時の飛びやコンソール出力一時停止による UI 固まり、UAC・フルスクリーン終了・ロック解除後のプライバシー表示解除や遅延を修正しました。DXGI の一時的なカーソル変化への耐性向上、解像度変更の実効確認、タッチ操作・タイトルバードラッグ改善に加え、更新時に削除済みデスクトップショートカットを再作成しないようにしました。",
+    "セッションの応答性と転送保護を強化：リモート無応答時に古い画面を隠してタイムアウト切断する保護を追加し、デスクトップ受信の同時ファイル転送上限を接続あたり 4 件に制限して上限通知を表示します。クリップボードファイルのサイズ検証と Windows 貼り付け失敗通知、1 回あたりのマウスホイール量の上限チェックも追加しました。",
+    "クロスプラットフォーム操作と描画の最適化：リモート端末ごとのマイク共有状態を記憶し、macOS Metal での拡大表示時の文字コントラストを復元しました。macOS の入力切替時の Caps Lock 誤送信、Windows 向け横スクロール方向、一部配列のデッドキー／物理キー入力を修正し、フレームコピーを描画ロック外へ移動。Android のフローティングメニューからのクリック貫通も修正しました。",
     "1.7.13-14 の更新内容",
     "AMD GPU での H.265 / H.264 ハードウェアエンコード時に映像遅延が上下に大きく変動する問題を修正しました：AMD AMF および Windows WMF エンコーダで静的画面からの復帰時に 1 fps 相当の CBR バーストが発生しないようフレームレート基準を安定化し、AMD AMF H.265 / H.264 に LowLatencyInternal、速度優先プリセット、単一参照フレーム、スキップ/事前解析無効化、および動的 2.5 フレーム VBV / HRD・ピークビットレート制御を追加しました。",
     "軽量なレート制限付き遅延ジッター診断ログを追加しました：顕著な遅延変動や送信スパイクが発生した時のみ（10 秒クールダウン、安定時は無出力）エンドツーエンド最小/平均/最大値やフレームサイズ詳細を記録します。",
@@ -260,7 +280,11 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-14 업데이트 내용",
+    "1.7.13-15 업데이트 내용",
+    "Windows 프라이버시 화면, 창 드래그 및 캡처 안정성을 강화했습니다. 서로 다른 배율의 모니터 간 창 이동 시 튀는 현상, 콘솔 출력 일시 정지로 인한 UI 멈춤, UAC·전체 화면 종료·잠금 해제 후 프라이버시 화면 해제 및 지연을 수정하고 DXGI 복구 안정성, 해상도 변경 확인, 터치/제목 표시줄 드래그 및 업데이트 시 삭제된 바탕화면 바로 가기 재생성 방지를 적용했습니다.",
+    "세션 응답성과 전송 안전성을 높였습니다. 원격 응답이 없을 때 이전 화면을 숨기고 시간 초과로 연결을 종료하며, 연결당 동시 수신 파일 수를 최대 4개로 제한하고 거부 사유를 안내합니다. 클립보드 파일 크기 검증 및 Windows 붙여넣기 실패 알림, 동작당 원격 휠 단계 제한도 추가했습니다.",
+    "크로스 플랫폼 조작 및 렌더링을 개선했습니다. 원격 장치별로 마이크 공유 상태를 기억하고, macOS Metal 확대 시 텍스트 대비를 복원했으며 macOS 입력기 전환 시 Caps Lock 오작동, Windows 가로 스크롤 방향 및 데드 키/물리 키 입력을 수정했습니다. 프레임 복사를 렌더링 잠금 밖으로 이동하고 Android 플로팅 메뉴 클릭 관통 문제도 해결했습니다.",
+    "1.7.13-14 이전 업데이트",
     "AMD GPU에서 H.265/H.264 하드웨어 인코딩 시 화면 지연이 크게 출렁이는 문제를 수정했습니다. AMD AMF 및 Windows WMF 인코더가 정지 화면 후 움직임 재개 시 1 fps 기준으로 CBR 버스트를 할당하지 않도록 개선하고, AMD AMF H.265/H.264에 LowLatencyInternal, 속도 우선 프리셋, 단일 참조 프레임, 프레임 스킵/사전 분석 비활성화 및 동적 2.5프레임 VBV/HRD·피크 비트레이트 제어를 적용했습니다.",
     "가벼운 빈도 제한 지연 지터 진단 로그를 추가했습니다. 뚜렷한 지연 변동이나 송신 스파이크가 발생할 때만(10초 쿨다운, 정상 세션에서는 출력 없음) 구간별 지연 및 프레임 크기 요약을 기록합니다.",
     "1.7.13-13 이전 업데이트",
@@ -312,7 +336,11 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-14",
+    "Neuerungen in 1.7.13-15",
+    "Verbesserte Stabilität für Windows-Privatsphäre-Bildschirm, Fensterziehen und Aufnahme: Sprünge beim Ziehen zwischen Bildschirmen mit unterschiedlicher Skalierung, UI-Blockaden durch angehaltene Konsolenausgaben sowie Probleme mit dem Privatsphäre-Bildschirm bei UAC, Vollbildende und Entsperren wurden behoben; zudem verbesserte DXGI-Wiederherstellung, Prüfung von Auflösungswechseln, präzisere Touch-/Mauszuordnung und kein Neuerstellen gelöschter Desktop-Verknüpfungen bei Updates.",
+    "Robustere Sitzungen und Übertragungen: Veraltete Frames werden bei ausbleibender Antwort ausgeblendet und Sitzungen per Zeitlimit getrennt; eingehende Dateiübertragungen sind auf 4 pro Verbindung begrenzt mit Rückmeldung bei Erreichen des Limits; Zwischenablage-Dateigrößen werden geprüft und Einfügefehler unter Windows gemeldet; Mausrad-Schritte pro Aktion sind begrenzt.",
+    "Optimierte plattformübergreifende Steuerung und Darstellung: Mikrofonfreigabe wird pro Zielgerät gemerkt, Textkontrast beim Vergrößern unter macOS Metal wiederhergestellt, macOS-Caps-Lock-Umschaltung, horizontales Scrollen zu Windows und Tottasten/physische Tasten korrigiert, Frame-Kopien außerhalb des Render-Locks ausgeführt und Durchklicken beim schwebenden Android-Menü verhindert.",
+    "Früher in 1.7.13-14",
     "Stark schwankende H.265/H.264-Videolatenz auf AMD-GPUs behoben: AMD AMF- und Windows-WMF-Encoder nutzen nun die Zulassungs-Bildrate statt 1-fps-Leerlaufwerte für die CBR-Budgetierung und erhalten für H.265/H.264 LowLatencyInternal, Speed-Preset, einzelnen Referenzframe, deaktiviertes RC-Frame-Skipping/Pre-Analysis sowie dynamische 2,5-Frame-VBV/HRD- und Spitzenbitraten-Grenzen.",
     "Leichtgewichtige, ratenbegrenzte Latenz-Jitter-Diagnose hinzugefügt: protokolliert bei spürbaren Latenzschwankungen oder Sendespitzen (10 s Abklingzeit, stumm bei ruhigen Sitzungen) eine kompakte Stufenübersicht (Min/Avg/Max, Empfang-bis-Anzeige und Frame-Burst-Größe).",
     "Früher in 1.7.13-13",
@@ -364,7 +392,11 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de 1.7.13-14",
+    "Nouveautés de 1.7.13-15",
+    "Stabilité renforcée de l’écran de confidentialité, du déplacement de fenêtres et de la capture sous Windows : correction des sauts entre écrans à DPI différents, du blocage de l’interface par la console et des pertes d’isolation après UAC, sortie du plein écran ou déverrouillage ; meilleure reprise DXGI, vérification des changements de résolution, correction du tactile/glisser de barre de titre et respect de la suppression du raccourci bureau lors des mises à jour.",
+    "Résilience de session et transferts sécurisés : masquage des images figées et expiration automatique en cas d’absence de réponse distante, limite de 4 réceptions de fichiers simultanées par connexion avec notification, vérification de la taille des fichiers du presse-papiers et signalement des échecs de collage sous Windows, ainsi que limitation des pas de molette par action.",
+    "Améliorations multiplateformes et rendu : mémorisation du partage du microphone par appareil distant, restauration du contraste du texte lors de l’agrandissement sous macOS Metal, correction du Caps Lock, du défilement horizontal vers Windows et des touches mortes/physiques sur macOS, déplacement des copies d’images hors du verrou de rendu et blocage des clics traversant le menu flottant Android.",
+    "Précédemment dans 1.7.13-14",
     "Correction des variations importantes de latence vidéo H.265/H.264 sur GPU AMD : les encodeurs AMD AMF et Windows WMF s’appuient désormais sur la cadence d’admission plutôt que sur 1 ips après un écran fixe, et AMD AMF H.265/H.264 bénéficie du mode LowLatencyInternal, du préréglage vitesse, d’une seule image de référence, de la désactivation du saut d’image/pré-analyse et d’un VBV/HRD dynamique sur 2,5 images avec plafond de débit de crête.",
     "Ajout d’un diagnostic léger et limité en fréquence des pics de latence : enregistre un résumé par étape (min/moy/max bout en bout, réception à affichage et taille de rafale) uniquement lors de pics marqués (délai de 10 s, silencieux en session fluide).",
     "Précédemment dans 1.7.13-13",
@@ -416,7 +448,11 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-14",
+    "Novedades de la versión 1.7.13-15",
+    "Mayor estabilidad de la pantalla de privacidad, arrastre de ventanas y captura en Windows: se corrigieron los saltos al arrastrar entre pantallas con distinta escala, bloqueos de la interfaz por la consola y fallos de aislamiento tras UAC, salir de pantalla completa o desbloquear; además se mejoró la recuperación DXGI, la verificación de cambios de resolución, el tacto nativo y se evita recrear accesos directos eliminados al actualizar.",
+    "Sesiones más resilientes y transferencias seguras: oculta fotogramas antiguos y desconecta por tiempo de espera si el equipo remoto no responde, limita a 4 archivos entrantes simultáneos por conexión con aviso al remitente, valida tamaños de archivos del portapapeles reportando fallos de pegado en Windows y acota los pasos de rueda por acción.",
+    "Mejoras multiplataforma y de renderizado: recuerda el uso compartido del micrófono por dispositivo remoto, restaura el contraste del texto al ampliar vídeo en macOS Metal, corrige Caps Lock, desplazamiento horizontal hacia Windows y teclas muertas/físicas en macOS, saca la copia de fotogramas fuera del bloqueo de presentación y evita clics a través del menú flotante en Android.",
+    "Anteriormente en 1.7.13-14",
     "Se corrigió la latencia fluctuante de vídeo H.265/H.264 en GPU AMD: los codificadores AMD AMF y Windows WMF ahora presupuestan CBR con la tasa de admisión en lugar de 1 fps tras pantallas estáticas, y AMD AMF H.265/H.264 incorpora LowLatencyInternal, preajuste de velocidad, referencia única, desactivación de salto de fotogramas/preanálisis y límites dinámicos VBV/HRD de 2,5 fotogramas y tasa pico.",
     "Se añadió diagnóstico ligero con limitación de frecuencia para fluctuaciones de latencia: registra un resumen por etapas (mín/prom/máx de extremo a extremo, recepción a presentación y tamaño de ráfaga) solo ante picos relevantes (enfriamiento de 10 s, sin ruido en sesiones estables).",
     "Anteriormente en 1.7.13-13",
@@ -468,7 +504,11 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-14",
+    "Novidades da versão 1.7.13-15",
+    "Maior estabilidade da tela de privacidade, arraste de janelas e captura no Windows: corrigidos saltos ao arrastar entre monitores com escalas diferentes, travamentos da interface causados pelo console e falhas de isolamento após UAC, saída de tela cheia ou desbloqueio; aprimoradas a recuperação DXGI, a validação de mudanças de resolução, o toque nativo e a preservação da remoção do atalho da área de trabalho nas atualizações.",
+    "Mais resiliência de sessão e proteção nas transferências: oculta quadros antigos e encerra por tempo limite quando o host não responde, limita a 4 recebimentos simultâneos de arquivos por conexão com aviso de limite, valida o tamanho de arquivos da área de transferência informando falhas de colagem no Windows e limita passos da roda do mouse por ação.",
+    "Melhorias multiplataforma e de renderização: memoriza o compartilhamento de microfone por dispositivo remoto, restaura o contraste de texto ao ampliar vídeo no macOS Metal, corrige Caps Lock, rolagem horizontal para Windows e teclas mortas/físicas no macOS, move cópias de quadros para fora do bloqueio de apresentação e evita cliques vazando pelo menu flutuante no Android.",
+    "Anteriormente na versão 1.7.13-14",
     "Corrigida a oscilação de latência de vídeo H.265/H.264 em GPUs AMD: os codificadores AMD AMF e Windows WMF agora usam a taxa de admissão em vez de 1 fps após tela estática, e o AMD AMF H.265/H.264 recebeu LowLatencyInternal, predefinição de velocidade, referência única, desativação de descarte/pré-análise e limites dinâmicos de VBV/HRD de 2,5 quadros e taxa de pico.",
     "Adicionado diagnóstico leve com limite de frequência para oscilações de latência: registra um resumo por etapa (mín/méd/máx ponta a ponta, recepção à exibição e tamanho de rajada) apenas quando ocorrem picos relevantes (intervalo de 10 s, silencioso em sessões estáveis).",
     "Anteriormente na versão 1.7.13-13",
@@ -520,7 +560,11 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-14 sürümündeki yenilikler",
+    "1.7.13-15 sürümündeki yenilikler",
+    "Windows gizlilik ekranı, pencere sürükleme ve yakalama kararlılığı artırıldı: farklı ölçekli ekranlar arasında pencere sıçraması, konsol duraklatmasının arayüzü kilitlemesi ve UAC, tam ekrandan çıkış ya da kilit açma sonrası gizlilik ekranı sorunları giderildi; DXGI kurtarma, çözünürlük doğrulama, dokunmatik/başlık çubuğu sürükleme iyileştirildi ve güncellemelerde silinmiş masaüstü kısayolunun yeniden oluşturulması engellendi.",
+    "Oturum dayanıklılığı ve aktarım koruması güçlendirildi: uzak cihaz yanıt vermediğinde eski kareler gizlenir ve zaman aşımıyla oturum kapatılır; bağlantı başına en fazla 4 eşzamanlı gelen dosya aktarımı sınırı ve uyarı bildirimi eklendi; pano dosya boyutları doğrulanıp Windows yapıştırma hataları bildirilir; işlem başına fare tekerleği adımları sınırlandı.",
+    "Çapraz platform denetim ve işleme iyileştirmeleri: uzak cihaza göre mikrofon paylaşımı tercihi hatırlanır, macOS Metal büyütmede metin kontrastı korunur, macOS Caps Lock, Windows yatay kaydırma ve ölü/fiziksel tuş girişleri düzeltildi, kare kopyalama sunum kilidi dışına taşındı ve Android kayan menüden fare tıklamalarının arkaya geçmesi engellendi.",
+    "1.7.13-14 önceki değişiklikler",
     "AMD GPU’larda H.265/H.264 video gecikmesinin dalgalanması düzeltildi: AMD AMF ve Windows WMF kodlayıcıları artık hareketsiz ekran sonrası 1 fps CBR patlamaları yerine kabul kare hızını kullanıyor; AMD AMF H.265/H.264 için LowLatencyInternal, hız ön ayarı, tek referans kare, kare atlama/ön analiz kapatma ve dinamik 2,5 kare VBV/HRD ile tepe bit hızı sınırlaması eklendi.",
     "Hafif ve hız sınırlı gecikme dalgalanması tanılama günlüğü eklendi: yalnızca belirgin gecikme dalgalanması veya gönderim zirvelerinde (10 sn bekleme süresi, akıcı oturumlarda sessiz) uçtan uca min/ort/maks ve aşama özetini kaydeder.",
     "1.7.13-13 önceki değişiklikler",
@@ -572,7 +616,11 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-14",
+    "מה חדש בגרסה 1.7.13-15",
+    "שופרה היציבות של מסך הפרטיות, גרירת חלונות ולכידת המסך ב־Windows: תוקנו קפיצות חלון בין מסכים בקנה מידה שונה, חסימת הממשק מהקונסול וביטול בידוד מסך הפרטיות לאחר UAC, יציאה ממסך מלא או ביטול נעילה; שופרו התאוששות DXGI, אימות שינויי רזולוציה, מגע טבעי ומניעת יצירה מחדש של קיצור דרך שנמחק בעדכון.",
+    "חוזקה עמידות ההפעלה והעברת הקבצים: הסתרת פריימים ישנים וניתוק בזמן קצוב כאשר המחשב המרוחק אינו מגיב, הגבלת עד 4 העברות קבצים נכנסות במקביל לחיבור עם הודעת מגבלה, אימות גודל קובצי לוח ודיווח כשלי הדבקה ב־Windows, והגבלת צעדי גלגלת עכבר לפעולה.",
+    "שיפורי שליטה ורינדור בין־פלטפורמיים: שמירת העדפת שיתוף מיקרופון לכל מכשיר מרוחק, שחזור ניגודיות טקסט בהגדלת וידאו ב־macOS Metal, תיקון Caps Lock, גלילה אופקית ל־Windows ומקשים פיזיים/מתים ב־macOS, הוצאת העתקת פריימים מנעילת התצוגה ומניעת מעבר לחיצות עכבר דרך התפריט הצף ב־Android.",
+    "קודם בגרסה 1.7.13-14",
     "תוקנה בעיית תנודות חדות בהשהיית וידאו H.265/H.264 בכרטיסי AMD: מקודדי AMD AMF ו־Windows WMF משתמשים כעת בקצב הקבלה במקום 1 fps לאחר מסך סטטי, ול־AMD AMF H.265/H.264 נוספו LowLatencyInternal, מצב מהירות, מסגרת ייחוס יחידה, ביטול דילוג מסגרות/ניתוח מוקדם ומגבלות דינמיות של VBV/HRD ל־2.5 מסגרות וקצב שיא.",
     "נוסף תיעוד אבחון קל ומוגבל תדירות לקפיצות השהיה: מתעד סיכום לפי שלבים (מינימום/ממוצע/מקסימום מקצה לקצה וגודל התפרצות) רק בעת תנודות השהיה משמעותיות (צינון של 10 שניות, שקט בהפעלות יציבות).",
     "קודם בגרסה 1.7.13-13",
@@ -624,7 +672,11 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-14",
+    "Có gì mới trong phiên bản 1.7.13-15",
+    "Nâng cao độ ổn định màn hình riêng tư, kéo cửa sổ và ghi hình trên Windows: khắc phục nhảy cửa sổ khi kéo giữa các màn hình khác tỷ lệ DPI, giao diện bị treo do bảng điều khiển và lỗi mất cô lập màn hình riêng tư sau UAC, thoát toàn màn hình hoặc mở khóa; cải thiện phục hồi DXGI, xác minh đổi độ phân giải, thao tác chạm/kéo thanh tiêu đề và không tạo lại lối tắt màn hình đã xóa khi cập nhật.",
+    "Tăng cường độ bền phiên và bảo vệ truyền tệp: tự động ẩn khung hình cũ và ngắt kết nối quá thời gian khi máy từ xa không phản hồi, giới hạn tối đa 4 tệp nhận đồng thời mỗi kết nối kèm thông báo đạt giới hạn, kiểm tra kích thước tệp khay nhớ tạm và báo lỗi dán trên Windows, đồng thời giới hạn số bước cuộn chuột mỗi thao tác.",
+    "Tối ưu điều khiển và kết xuất đa nền tảng: ghi nhớ trạng thái chia sẻ micro theo từng thiết bị từ xa, khôi phục độ tương phản chữ khi phóng to video trên macOS Metal, sửa Caps Lock khi đổi bộ gõ, chiều cuộn ngang sang Windows và phím chết/phím vật lý trên macOS, đưa thao tác sao chép khung hình ra ngoài khóa hiển thị và chặn nhấp chuột xuyên qua menu nổi trên Android.",
+    "Trước đó trong bản 1.7.13-14",
     "Khắc phục tình trạng độ trễ hình ảnh H.265/H.264 dao động thất thường trên GPU AMD: bộ mã hóa AMD AMF và Windows WMF hiện dùng tốc độ khung hình đầu vào được cấp phép thay vì mức 1 fps sau màn hình tĩnh, đồng thời bổ sung cho AMD AMF H.265/H.264 chế độ LowLatencyInternal, ưu tiên tốc độ, một khung tham chiếu, tắt bỏ khung/phân tích trước và giới hạn động VBV/HRD 2,5 khung hình cùng bitrate đỉnh.",
     "Bổ sung nhật ký chẩn đoán dao động độ trễ gọn nhẹ có giới hạn tần suất: chỉ ghi tóm tắt từng chặng (min/avg/max đầu-cuối, thời gian nhận đến hiển thị và kích thước khung đột biến) khi có biến động rõ rệt (giãn cách 10 giây, im lặng khi phiên mượt mà).",
     "Trước đó trong bản 1.7.13-13",
