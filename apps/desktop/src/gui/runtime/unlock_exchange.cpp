@@ -1,10 +1,13 @@
 #include "runtime/unlock_exchange.h"
 
+#include <openssl/crypto.h>
 #include <openssl/hpke.h>
 #include <openssl/sha.h>
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -41,6 +44,25 @@ std::vector<unsigned char> Decode(const std::string& text, size_t min, size_t ma
 
 bool Offer::ValidAccount() const {
   if (account.size() > 184) return false;
+  if (IsMacos()) {
+    if (allow_blank) return false;
+    const auto separator = account.find(':', 6);
+    if (separator == std::string::npos || separator == 6 || separator + 1 == account.size() ||
+        account.find_first_not_of("0123456789", 6) != separator) {
+      return false;
+    }
+    // Disallow root (0), leading zeroes, and UID values exceeding uint32_t.
+    const size_t uid_len = separator - 6;
+    if (account[6] == '0' || uid_len > 10) return false;
+    uint64_t uid = 0;
+    for (size_t i = 6; i < separator; ++i) uid = uid * 10 + static_cast<uint64_t>(account[i] - '0');
+    if (uid == 0 || uid > std::numeric_limits<uint32_t>::max()) return false;
+    // Reject control characters, ASCII whitespace, colons, and path separators in usernames.
+    return std::none_of(account.begin() + static_cast<std::ptrdiff_t>(separator + 1),
+                        account.end(), [](unsigned char c) {
+                          return c <= 0x20 || c == 0x7f || c == ':' || c == '/';
+                        });
+  }
   if (!IsLinux()) return account.compare(0, 4, "S-1-") == 0;
   if (allow_blank) return false;
   const auto separator = account.find(':', 6);
@@ -51,14 +73,17 @@ bool Offer::ValidAccount() const {
 }
 
 std::string Offer::Receipt(const std::string& outcome) const {
-  const char* domain = IsLinux() ? "crossdesk.linux-unlock.result.v1" : "crossdesk.windows-unlock.result.v2";
+  const char* domain = IsMacos()  ? "crossdesk.macos-unlock.result.v1"
+                     : IsLinux()  ? "crossdesk.linux-unlock.result.v1"
+                                  : "crossdesk.windows-unlock.result.v2";
   return nlohmann::json::array({domain, nonce, outcome}).dump();
 }
 
 std::string Offer::Transcript(const std::string& route) const {
-  auto transcript = nlohmann::json::array(
-      {IsLinux() ? "crossdesk.linux-unlock.v1" : "crossdesk.windows-unlock.v2",
-       nonce, host_key, recipient, account, route});
+  const char* domain = IsMacos()  ? "crossdesk.macos-unlock.v1"
+                     : IsLinux()  ? "crossdesk.linux-unlock.v1"
+                                  : "crossdesk.windows-unlock.v2";
+  auto transcript = nlohmann::json::array({domain, nonce, host_key, recipient, account, route});
   if (allow_blank) transcript.push_back("blank_password");
   return transcript.dump();
 }
@@ -66,8 +91,10 @@ std::string VaultTarget(const Offer& offer, const std::string& device) {
   auto scope = nlohmann::json::array({device, offer.host_key, offer.account}).dump();
   unsigned char digest[SHA256_DIGEST_LENGTH];
   SHA256(reinterpret_cast<const unsigned char*>(scope.data()), scope.size(), digest);
-  return (offer.IsLinux() ? "CrossDeck/LinuxUnlock/viewer/" : "CrossDeck/WindowsUnlock/viewer/") +
-         Hex(digest, sizeof(digest));
+  const char* prefix = offer.IsMacos()  ? "CrossDeck/MacUnlock/viewer/"
+                     : offer.IsLinux()  ? "CrossDeck/LinuxUnlock/viewer/"
+                                        : "CrossDeck/WindowsUnlock/viewer/";
+  return std::string(prefix) + Hex(digest, sizeof(digest));
 }
 Recipient Generate() {
   std::array<unsigned char, 32> pub{};
@@ -77,7 +104,9 @@ Recipient Generate() {
   return {{key, EVP_PKEY_free}, Hex(pub.data(), size)};
 }
 nlohmann::json Seal(const Offer& offer, const std::string& route, const Password& value) {
-  Require(value.Valid() && (!value.blank || (offer.allow_blank && !offer.IsLinux())));
+  Require(offer.ValidAccount());
+  Require(value.Valid() &&
+          (!value.blank || (offer.allow_blank && !offer.IsLinux() && !offer.IsMacos())));
   // A single encrypted NUL cannot collide with a valid password. Keep rejecting
   // zero-length plaintext, including on peers without the signed capability.
   const auto password = value.blank ? std::string_view("\0", 1) : std::string_view(value.text);
@@ -99,6 +128,17 @@ nlohmann::json Seal(const Offer& offer, const std::string& route, const Password
 }
 bool Open(const Recipient& recipient, const Offer& offer, const std::string& route,
           const nlohmann::json& payload, Password& result) {
+  auto clear_result = [&] {
+    if (!result.text.empty()) {
+      OPENSSL_cleanse(result.text.data(), result.text.size());
+      result.text.clear();
+    }
+    result.blank = false;
+  };
+  if (!offer.ValidAccount()) {
+    clear_result();
+    return false;
+  }
   auto enc = Decode(payload.at("enc"), 32, 32);
   auto ct = Decode(payload.at("ciphertext"), 17, 1040);
   auto info = offer.Transcript(route);
@@ -111,11 +151,21 @@ bool Open(const Recipient& recipient, const Offer& offer, const std::string& rou
       OSSL_HPKE_decap(ctx.get(), enc.data(), enc.size(), recipient.key.get(),
                       reinterpret_cast<const unsigned char*>(info.data()), info.size()) != 1 ||
       OSSL_HPKE_open(ctx.get(), reinterpret_cast<unsigned char*>(result.text.data()), &n, nullptr,
-                     0, ct.data(), ct.size()) != 1)
+                     0, ct.data(), ct.size()) != 1) {
+    clear_result();
     return false;
+  }
   result.text.resize(n);
-  result.blank = offer.allow_blank && !offer.IsLinux() && n == 1 && result.text[0] == '\0';
-  if (result.blank) result.text.clear();
-  return result.Valid();
+  result.blank = offer.allow_blank && !offer.IsLinux() && !offer.IsMacos() && n == 1 &&
+                 result.text[0] == '\0';
+  if (result.blank) {
+    OPENSSL_cleanse(result.text.data(), result.text.size());
+    result.text.clear();
+  }
+  if (!result.Valid()) {
+    clear_result();
+    return false;
+  }
+  return true;
 }
 }  // namespace crossdesk::unlock

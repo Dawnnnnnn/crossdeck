@@ -5,6 +5,8 @@
 
 #ifdef _WIN32
 #include "platform/windows/unlock/windows_unlock.h"
+#elif defined(__APPLE__)
+#include "platform/macos/gui/runtime/mac_unlock.h"
 #elif defined(__linux__) && !defined(__OHOS__)
 #include "platform/linux/linux_unlock.h"
 #endif
@@ -52,6 +54,9 @@ bool GuiRuntime::BeginControllerTrust(const std::string& id, PeerEventHandler* e
   state.events = events;
 #ifdef _WIN32
   state.locked_on_connect = windows_unlock::ConsoleLocked();
+#elif defined(__APPLE__)
+  state.locked_session = macos_unlock::CurrentLock().account;
+  state.locked_on_connect = !state.locked_session.empty();
 #elif defined(__linux__) && !defined(__OHOS__)
   state.locked_session = linux_unlock::CurrentLock().session;
   state.locked_on_connect = !state.locked_session.empty();
@@ -115,12 +120,16 @@ bool GuiRuntime::HandleDeviceTrustMessage(const std::string& id, PeerEventHandle
   if (type_it == message.end()) return false;
   if (*type_it == static_cast<int>(ControlType::host_infomation)) {
     const bool linux_probe = message.value("linux_unlock_probe", nlohmann::json{}) == true;
-    if (linux_probe || message.value("windows_unlock_probe", nlohmann::json{}) == true) {
+    const bool macos_probe = message.value("macos_unlock_probe", nlohmann::json{}) == true;
+    if (linux_probe || macos_probe ||
+        message.value("windows_unlock_probe", nlohmann::json{}) == true) {
       const auto session = FindRemoteSession(id);
       if (session && session->peer_events_.get() == events && session->CanPromptForSessionUnlock()) {
+        const char* probe_type = macos_probe  ? unlock::kMacosType
+                               : linux_probe  ? unlock::kLinuxType
+                                              : unlock::kWindowsType;
         // The first controller HostInfo may have arrived before the host's Connected callback.
-        const auto hello = nlohmann::json{{"type", linux_probe ? unlock::kLinuxType : unlock::kWindowsType},
-                                          {"op", "hello"}}.dump();
+        const auto hello = nlohmann::json{{"type", probe_type}, {"op", "hello"}}.dump();
         const auto wire = events->WireId(id);
         PeerSendReliableDataFrameToPeer(session->peer_, hello.data(), hello.size(),
             control_data_label_.c_str(), wire.data(), wire.size());
@@ -144,7 +153,7 @@ bool GuiRuntime::HandleDeviceTrustMessage(const std::string& id, PeerEventHandle
   if (!type_it->is_string()) return false;
   const auto type = type_it->get<std::string>();
   if (type.rfind("device_trust_", 0) != 0) return false;
-  if (type == unlock::kWindowsType || type == unlock::kLinuxType) {
+  if (type == unlock::kWindowsType || type == unlock::kLinuxType || type == unlock::kMacosType) {
     try { HandleSessionUnlockMessage(id, events, message); }
     catch (const std::exception&) { /* Malformed or obsolete exchange. */ }
     return true;
@@ -175,6 +184,7 @@ bool GuiRuntime::HandleDeviceTrustMessage(const std::string& id, PeerEventHandle
           response["windows_unlock_version"] = 2;
           response["windows_blank_password"] = true;
           response["linux_unlock_version"] = 1;
+          response["macos_unlock_version"] = 1;
         }
       }
       const auto proof = response.dump();
@@ -196,6 +206,8 @@ bool GuiRuntime::HandleDeviceTrustMessage(const std::string& id, PeerEventHandle
       state.unlock_requested = state.locked_on_connect && state.verified && message.value("windows_unlock_version", 0) == 2;
       state.supports_blank_password = state.unlock_requested &&
           message.value("windows_blank_password", nlohmann::json{}) == true;
+#elif defined(__APPLE__)
+      state.unlock_requested = state.locked_on_connect && state.verified && message.value("macos_unlock_version", 0) == 1;
 #elif defined(__linux__) && !defined(__OHOS__)
       state.unlock_requested = state.locked_on_connect && state.verified && message.value("linux_unlock_version", 0) == 1;
 #endif
@@ -289,7 +301,7 @@ void GuiRuntime::TickControllerTrust() {
           {"version", 1}, {"nonce", action.nonce}});
     }
   }
-#if defined(_WIN32) || (defined(__linux__) && !defined(__OHOS__))
+#if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   TickSessionUnlock();
 #endif
 }
