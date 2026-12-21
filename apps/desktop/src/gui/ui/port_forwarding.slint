@@ -83,14 +83,15 @@ component StatusPill inherits FlatSurface {
     in property <color> pill-background;
     in property <color> pill-border;
     in property <color> text-color;
+    in property <length> max-pill-width: 1000px;
     height: 20px;
-    width: pill-label.preferred-width + 14px;
+    width: min(root.max-pill-width, pill-label.preferred-width + 14px);
     border-radius: 10px;
     background: root.pill-background;
     outline-color: root.pill-border;
     pill-label := Text {
         x: 7px;
-        width: parent.width - 14px;
+        width: max(0px, parent.width - 14px);
         height: parent.height;
         text: root.text;
         color: root.text-color;
@@ -98,6 +99,7 @@ component StatusPill inherits FlatSurface {
         font-weight: 600;
         horizontal-alignment: center;
         vertical-alignment: center;
+        overflow: elide;
         accessible-role: none;
     }
 }
@@ -264,6 +266,7 @@ export component PortForwardingWindow inherits Window {
                     }
                     Text {
                         horizontal-stretch: 1;
+                        min-width: 48px;
                         text: root.peer-name;
                         color: WorkbenchStyle.muted;
                         font-size: ImGuiFontStyle.base;
@@ -275,6 +278,7 @@ export component PortForwardingWindow inherits Window {
                         height: parent.height;
                         link-pill := StatusPill {
                             y: (parent.height - self.height) / 2;
+                            max-pill-width: 156px;
                             text: root.link-badge;
                             pill-background: !root.connected ? UiTheme.error-fill(#fbe0e0)
                                 : root.link-direct ? UiTheme.success-fill(#e7f6ee) : UiTheme.warning-fill(#fff4d6);

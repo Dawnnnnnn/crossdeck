@@ -61,25 +61,26 @@ component NetworkRow inherits Rectangle {
                 }
                 mode-badge := Rectangle {
                     width: min(mode-text.preferred-width + 12px,
-                        max(0px, parent.width - encryption-badge.width - 8px));
+                        max(44px, parent.width - encryption-badge.width - min(id-text.preferred-width, 58px) - 8px));
                     background: UiTheme.neutral-fill(#edf2f7); border-radius: 3px;
                     mode-text := Text {
-                        x: 6px; width: parent.width - 12px; height: parent.height;
+                        x: 6px; width: max(0px, parent.width - 12px); height: parent.height;
                         text: root.device.mode; font-size: 10px; color: UiTheme.secondary-text(#586f87);
                         horizontal-alignment: center; vertical-alignment: center; overflow: elide;
                     }
                     mode-hover := TouchArea {
-                        enabled: !root.heading && root.device.local-endpoint != "" && root.device.remote-endpoint != "";
+                        enabled: !root.heading && ((root.device.local-endpoint != "" && root.device.remote-endpoint != "")
+                            || mode-text.preferred-width > mode-text.width);
                         mouse-cursor: default;
                     }
                 }
                 encryption-badge := Rectangle {
-                    width: encryption-text.preferred-width + 12px;
+                    width: min(encryption-text.preferred-width + 12px, max(0px, parent.width - 52px));
                     background: !root.device.encryption-known ? UiTheme.pick(#f0f2f5, #2a2b2f)
                         : root.device.encryption-enabled ? UiTheme.success-fill(#e8f5ec) : UiTheme.warning-fill(#fff3df);
                     border-radius: 3px;
                     encryption-text := Text {
-                        x: 6px; width: parent.width - 12px; height: parent.height;
+                        x: 6px; width: max(0px, parent.width - 12px); height: parent.height;
                         text: !root.device.encryption-known
                             ? GalleryStrings.texts[38]
                             : root.device.encryption-enabled
@@ -159,6 +160,14 @@ component NetworkRow inherits Rectangle {
         x: 12px; y: 32px; z: 10;
         available-width: root.width - 24px;
         text: root.device.name; wrap: no-wrap;
+    }
+    if !root.heading && mode-hover.has-hover
+        && (root.device.local-endpoint == "" || root.device.remote-endpoint == "")
+        && mode-text.preferred-width > mode-text.width: HoverTooltip {
+        x: clamp(root.mode-center-x - self.width / 2, 12px, max(12px, root.width - self.width - 12px));
+        y: 4px; z: 10;
+        available-width: root.width - 24px;
+        text: root.device.mode; wrap: no-wrap;
     }
     if !root.heading: VerticalLayout {
         x: 12px; y: 50px; width: parent.width - 24px; height: 42px;

@@ -13,6 +13,7 @@
 
 #include "../../config_center/slint_backend_preference.h"
 #include "../../privacy/privacy_screen_mode.h"
+#include "../runtime/connection_mode_classifier.h"
 #include "crossdesk_ui.h"
 #include "localization.h"
 
@@ -20,6 +21,41 @@ namespace crossdesk::ui_localization {
 
 inline slint::SharedString Text(const std::string& value) {
   return slint::SharedString(value);
+}
+
+inline const std::string& ConnectionModeLabel(
+    gui_detail::ConnectionModeKind kind, int language_index) {
+  const int language =
+      localization::detail::ClampLanguageIndex(language_index);
+  switch (kind) {
+    case gui_detail::ConnectionModeKind::LanDirect:
+      return localization::Literal("LAN 直连", language);
+    case gui_detail::ConnectionModeKind::VirtualLanDirect:
+      return localization::Literal("虚拟内网直连", language);
+    case gui_detail::ConnectionModeKind::Ipv6Direct:
+      return localization::Literal("IPv6 直连", language);
+    case gui_detail::ConnectionModeKind::Ipv6DirectTcp:
+      return localization::Literal("IPv6 直连 (TCP)", language);
+    case gui_detail::ConnectionModeKind::PublicDirect:
+      return localization::Literal("公网直连", language);
+    case gui_detail::ConnectionModeKind::PublicDirectIp:
+      return localization::Literal("公网直连 (IP)", language);
+    case gui_detail::ConnectionModeKind::PublicDirectTcp:
+      return localization::Literal("公网直连 (TCP)", language);
+    case gui_detail::ConnectionModeKind::RelayUdp:
+      return localization::Literal("UDP 中继", language);
+    case gui_detail::ConnectionModeKind::RelayTcp:
+      return localization::Literal("TCP 中继", language);
+    case gui_detail::ConnectionModeKind::RelayTls:
+      return localization::Literal("TLS 中继", language);
+    case gui_detail::ConnectionModeKind::RelayPeer:
+      return localization::Literal("中继 (对端)", language);
+    case gui_detail::ConnectionModeKind::RelayUnknown:
+      return localization::Literal("中继", language);
+    case gui_detail::ConnectionModeKind::Unknown:
+    default:
+      return localization::Literal("未知", language);
+  }
 }
 
 template <typename Component>
@@ -116,6 +152,8 @@ inline int ApplyMainWindowStrings(
   strings.set_retry_permission_migration(Text(localization::retry_permission_migration[language]));
   strings.set_permission_later(Text(localization::permission_later[language]));
   strings.set_window_minimize(Text(localization::window_minimize[language]));
+  strings.set_window_maximize(Text(localization::window_maximize[language]));
+  strings.set_window_restore(Text(localization::window_restore[language]));
   strings.set_window_close(Text(localization::window_close[language]));
   strings.set_save(Text(localization::save[language]));
   strings.set_copyright(Text(localization::copyright_notice[language]));
@@ -152,6 +190,7 @@ inline int ApplyMainWindowStrings(
   strings.set_copied(
       Text(localization::local_id_copied_to_clipboard[language]));
   strings.set_connect(Text(localization::connect[language]));
+  strings.set_remote_app(Text(localization::Literal("应用远控", language)));
   strings.set_file_transfer(Text(localization::Literal("文件传输", language)));
   strings.set_port_forwarding(Text(localization::Literal("端口转发", language)));
   strings.set_open_remote_desktop(Text(localization::Literal("打开远程桌面", language)));
@@ -241,6 +280,21 @@ inline int ApplyMainWindowStrings(
 #endif
   strings.set_auto_install_updates(Text(localization::auto_install_updates[language]));
   strings.set_auto_install_updates_hint(Text(localization::auto_install_updates_hint[language]));
+  strings.set_update_mirror(Text(localization::Literal("更新下载源", language)));
+  strings.set_update_mirror_hint(Text(localization::Literal(
+      "选择检查与下载 GitHub 更新的来源。自动优选会优先直连，失败时自动回退至内置加速源。",
+      language)));
+  strings.set_update_mirror_auto(Text(localization::Literal("自动优选", language)));
+  strings.set_update_mirror_direct(Text(localization::Literal("直连 GitHub", language)));
+  window->set_update_mirror_options(
+      std::make_shared<slint::VectorModel<slint::SharedString>>(std::vector{
+          Text(localization::Literal("自动优选", language)),
+          Text(localization::Literal("直连 GitHub", language)),
+          Text("gh-proxy.com"),
+          Text("gh-proxy.org"),
+          Text("hk.gh-proxy.org"),
+          Text("ghproxy.icu"),
+          Text("wget.la")}));
   strings.set_save_remote_previews(Text(localization::save_remote_previews[language]));
   strings.set_unknown_platform(Text(localization::unknown_platform[language]));
   strings.set_privacy_local_unlock(Text(localization::privacy_local_unlock[language]));
@@ -516,9 +570,32 @@ inline int ApplyStreamWindowStrings(
   strings.set_stats_firewall_blocked(
       pick_label("防火墙熔断", "防火牆熔斷", "Firewall blocked"));
   strings.set_stats_route_auto(Text(localization::Literal("自动", language)));
-  strings.set_stats_route_relay_udp(pick_label("UDP中继", "UDP中繼", "UDP Relay"));
-  strings.set_stats_route_relay_tcp(pick_label("TCP中继", "TCP中繼", "TCP Relay"));
+  strings.set_stats_route_relay_udp(Text(localization::Literal("UDP 中继", language)));
+  strings.set_stats_route_relay_tcp(Text(localization::Literal("TCP 中继", language)));
   strings.set_stats_route_repunch(pick_label("重打洞", "重打洞", "Re-punch"));
+#ifdef __APPLE__
+  constexpr auto hud_shortcut = "Control+Option+H";
+#else
+  constexpr auto hud_shortcut = "Ctrl+Alt+H";
+#endif
+  strings.set_game_hud_label(
+      Text(localization::Literal("游戏状态浮窗", language) + " (" + hud_shortcut + ")"));
+  strings.set_game_hud_off(Text(localization::Literal("关", language)));
+  strings.set_game_hud_translucent(Text(localization::Literal("半透明", language)));
+  strings.set_game_hud_transparent(Text(localization::Literal("全透明", language)));
+  strings.set_game_hud_video_label(Text(localization::Literal("画面", language)));
+  strings.set_game_hud_rtt_label(Text(localization::Literal("网络", language)));
+  strings.set_game_hud_fps_label(Text(localization::Literal("FPS", language)));
+  strings.set_game_hud_bitrate_label(Text(localization::Literal("码率", language)));
+  strings.set_remote_app_mode(Text(localization::Literal("应用模式", language)));
+  strings.set_remote_app_switch(Text(localization::Literal("切换应用", language)));
+  strings.set_remote_app_exit(Text(localization::Literal("切回全桌面", language)));
+  strings.set_remote_app_picker_title(Text(localization::Literal("选择远端应用窗口", language)));
+  strings.set_remote_app_refresh(Text(localization::Literal("刷新", language)));
+  strings.set_remote_app_loading(Text(localization::Literal("正在获取远端窗口列表…", language)));
+  strings.set_remote_app_empty(Text(localization::Literal("暂无可选择的远端应用窗口", language)));
+  strings.set_remote_app_minimized(Text(localization::Literal("已最小化", language)));
+  strings.set_remote_app_current(Text(localization::Literal("当前", language)));
   return language;
 }
 

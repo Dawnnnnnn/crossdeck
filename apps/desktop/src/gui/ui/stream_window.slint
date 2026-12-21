@@ -26,6 +26,16 @@ export struct NetworkStatsRow {
     loss-rate: string,
 }
 
+export struct RemoteAppWindowItem {
+    window-id: string,
+    title: string,
+    app-name: string,
+    width: int,
+    height: int,
+    minimized: bool,
+    active: bool,
+}
+
 export global StreamStrings {
     in-out property <string> send-shortcut: "Send Shortcut";
     in-out property <string> window-minimize: "Minimize";
@@ -123,6 +133,23 @@ export global StreamStrings {
     in-out property <string> stats-route-relay-udp: "UDP Relay";
     in-out property <string> stats-route-relay-tcp: "TCP Relay";
     in-out property <string> stats-route-repunch: "Re-punch";
+    in-out property <string> game-hud-label: "Game HUD overlay";
+    in-out property <string> game-hud-off: "Off";
+    in-out property <string> game-hud-translucent: "Translucent";
+    in-out property <string> game-hud-transparent: "Transparent";
+    in-out property <string> game-hud-video-label: "Video";
+    in-out property <string> game-hud-rtt-label: "Net";
+    in-out property <string> game-hud-fps-label: "FPS";
+    in-out property <string> game-hud-bitrate-label: "Bitrate";
+    in-out property <string> remote-app-mode: "App mode";
+    in-out property <string> remote-app-switch: "Switch apps";
+    in-out property <string> remote-app-exit: "Switch to full desktop";
+    in-out property <string> remote-app-picker-title: "Select remote application window";
+    in-out property <string> remote-app-refresh: "Refresh";
+    in-out property <string> remote-app-loading: "Loading remote windows…";
+    in-out property <string> remote-app-empty: "No remote application windows available";
+    in-out property <string> remote-app-minimized: "Minimized";
+    in-out property <string> remote-app-current: "Active";
 }
 
 struct ControlBarTooltip {
@@ -484,6 +511,191 @@ component StatsRouteButton inherits FlatSurface {
 }
 
 struct NativeCursorFrame { x: length, y: length, width: length, height: length }
+
+// Purely visual text with optional 1px black shadow for transparent game HUD mode.
+component HudShadowText inherits Rectangle {
+    in property <string> text;
+    in property <color> text-color: white;
+    in property <length> font-size: 11px;
+    in property <int> font-weight: 500;
+    in property <TextHorizontalAlignment> horizontal-alignment: left;
+    in property <bool> shadow-enabled: false;
+    out property <length> text-width: measure.preferred-width;
+    accessible-role: none;
+    measure := Text {
+        visible: false;
+        accessible-role: none;
+        text: root.text;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+    }
+    if root.shadow-enabled: Text {
+        x: 1px; y: 1px;
+        width: parent.width; height: parent.height;
+        text: root.text;
+        color: #000000e6;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        horizontal-alignment: root.horizontal-alignment;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    Text {
+        x: 0px; y: 0px;
+        width: parent.width; height: parent.height;
+        text: root.text;
+        color: root.text-color;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        horizontal-alignment: root.horizontal-alignment;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+}
+
+// Compact vertical top-right status HUD for fullscreen game mode.
+// Strictly visual (no TouchArea / FocusScope) so pointer events pass through 100%.
+component GameModeHud inherits Rectangle {
+    in property <int> hud-style: 1; // 1 = translucent, 2 = transparent
+    in property <string> mode-text;
+    in property <int> mode-tone: 0; // 0=Neutral, 1=Good, 2=Warning, 3=Danger, 4=Accent
+    in property <string> video-latency;
+    in property <string> net-rtt;
+    in property <string> fps-text;
+    in property <string> bitrate-loss;
+    in property <bool> direct-badge: false;
+    private property <bool> transparent-mode: root.hud-style == 2;
+    private property <color> tone-color:
+        root.mode-tone == 1 ? #59e68c
+        : root.mode-tone == 2 ? #fcc440
+        : root.mode-tone == 3 ? #fa7373
+        : root.mode-tone == 4 ? #70c7ff
+        : #f8fafc;
+    private property <color> label-color: root.transparent-mode ? #ebeff5f5 : #c2c9d4;
+    private property <color> value-color: root.transparent-mode ? #fcfdff : #f7f9fc;
+    private property <string> display-mode: root.mode-text != "" ? root.mode-text : StreamStrings.game-mode;
+    private property <string> display-video: root.video-latency != "" ? root.video-latency : "—";
+    private property <string> display-rtt: root.net-rtt != "" ? root.net-rtt : "—";
+    private property <string> display-fps: root.fps-text != "" ? root.fps-text : "—";
+    private property <string> display-bitrate: root.bitrate-loss != "" ? root.bitrate-loss : "—";
+    private property <length> measured-header: 13px + mode-probe.preferred-width
+        + (root.direct-badge ? 8px + direct-probe.preferred-width + 10px : 0px);
+    private property <length> measured-rows: max(
+        video-label-probe.preferred-width + 12px + video-val-probe.preferred-width,
+        rtt-label-probe.preferred-width + 12px + rtt-val-probe.preferred-width,
+        fps-label-probe.preferred-width + 12px + fps-val-probe.preferred-width,
+        bitrate-label-probe.preferred-width + 12px + bitrate-val-probe.preferred-width);
+    width: clamp(max(self.measured-header, self.measured-rows) + 22px, 176px, 240px);
+    height: hud-layout.preferred-height;
+    background: root.transparent-mode ? transparent : #0f141cb8;
+    border-radius: root.transparent-mode ? 0px : 10px;
+    border-width: root.transparent-mode ? 0px : 1px;
+    border-color: root.transparent-mode ? transparent : #ffffff26;
+    accessible-role: none;
+
+    mode-probe := Text { visible: false; accessible-role: none; text: root.display-mode; font-size: 12px; font-weight: 600; }
+    direct-probe := Text { visible: false; accessible-role: none; text: "Direct"; font-size: 10px; font-weight: 600; }
+    video-label-probe := Text { visible: false; accessible-role: none; text: StreamStrings.game-hud-video-label; font-size: 11px; }
+    video-val-probe := Text { visible: false; accessible-role: none; text: root.display-video; font-size: 11px; font-weight: 600; }
+    rtt-label-probe := Text { visible: false; accessible-role: none; text: StreamStrings.game-hud-rtt-label; font-size: 11px; }
+    rtt-val-probe := Text { visible: false; accessible-role: none; text: root.display-rtt; font-size: 11px; font-weight: 600; }
+    fps-label-probe := Text { visible: false; accessible-role: none; text: StreamStrings.game-hud-fps-label; font-size: 11px; }
+    fps-val-probe := Text { visible: false; accessible-role: none; text: root.display-fps; font-size: 11px; font-weight: 600; }
+    bitrate-label-probe := Text { visible: false; accessible-role: none; text: StreamStrings.game-hud-bitrate-label; font-size: 11px; }
+    bitrate-val-probe := Text { visible: false; accessible-role: none; text: root.display-bitrate; font-size: 11px; font-weight: 600; }
+
+    hud-layout := VerticalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 4px;
+
+        HorizontalLayout {
+            height: 18px;
+            spacing: 6px;
+            Rectangle {
+                width: 7px; height: parent.height;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: 7px; height: 7px; border-radius: 3.5px;
+                    background: root.tone-color;
+                    border-width: root.transparent-mode ? 1px : 0px;
+                    border-color: #000000cc;
+                }
+            }
+            HudShadowText {
+                horizontal-stretch: 1;
+                height: parent.height;
+                text: root.display-mode;
+                text-color: root.value-color;
+                font-size: 12px;
+                font-weight: 600;
+                shadow-enabled: root.transparent-mode;
+            }
+            if root.direct-badge: Rectangle {
+                width: direct-probe.preferred-width + (root.transparent-mode ? 4px : 10px);
+                height: parent.height;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: parent.width;
+                    height: 16px;
+                    border-radius: 4px;
+                    background: root.transparent-mode ? transparent : #70c7ff28;
+                    border-width: root.transparent-mode ? 0px : 1px;
+                    border-color: root.transparent-mode ? transparent : #70c7ff66;
+                    HudShadowText {
+                        x: root.transparent-mode ? 1px : 5px;
+                        width: max(0px, parent.width - (root.transparent-mode ? 2px : 10px));
+                        height: parent.height;
+                        text: "Direct";
+                        text-color: #70c7ff;
+                        font-size: 10px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        shadow-enabled: root.transparent-mode;
+                    }
+                }
+            }
+        }
+
+        if !root.transparent-mode: Rectangle {
+            height: 1px;
+            background: #ffffff22;
+        }
+
+        for row in [
+            { label: StreamStrings.game-hud-video-label, value: root.display-video },
+            { label: StreamStrings.game-hud-rtt-label, value: root.display-rtt },
+            { label: StreamStrings.game-hud-fps-label, value: root.display-fps },
+            { label: StreamStrings.game-hud-bitrate-label, value: root.display-bitrate },
+        ]: HorizontalLayout {
+            height: 16px;
+            spacing: 8px;
+            HudShadowText {
+                width: self.text-width;
+                height: parent.height;
+                text: row.label;
+                text-color: root.label-color;
+                font-size: 11px;
+                font-weight: 400;
+                shadow-enabled: root.transparent-mode;
+            }
+            HudShadowText {
+                horizontal-stretch: 1;
+                height: parent.height;
+                text: row.value;
+                text-color: root.value-color;
+                font-size: 11px;
+                font-weight: 600;
+                horizontal-alignment: right;
+                shadow-enabled: root.transparent-mode;
+            }
+        }
+    }
+}
 
 export global WindowsTitlebarTheme {
     in-out property <color> active-background: UiTheme.surface;
@@ -1148,8 +1360,13 @@ export component StreamWindow inherits Window {
     in property <string> mapping-error;
     in property <string> mapping-platform;
     callback mapping-command(string, int);
-    out property <bool> modal-visible: root.unlock-dialog-visible || root.remote-update-visible || root.mapping-open;
-    changed unlock-dialog-visible => { if root.unlock-dialog-visible { root.mapping-open = false; } }
+    out property <bool> modal-visible: root.unlock-dialog-visible || root.remote-update-visible || root.mapping-open || root.remote-app-picker-open;
+    changed unlock-dialog-visible => {
+        if root.unlock-dialog-visible {
+            root.mapping-open = false;
+            root.remote-app-picker-open = false;
+        }
+    }
     callback dismiss-privacy-unlock;
     callback lock-privacy;
     callback dismiss-remote-update;
@@ -1160,11 +1377,33 @@ export component StreamWindow inherits Window {
     in property <bool> game-mouse-available;
     in property <bool> game-mouse-active;
     in property <bool> game-mode-enabled;
+    in-out property <int> game-hud-style: 1;
+    callback game-hud-style-changed(int);
+    in property <bool> direct-scanout-active: false;
+    in property <string> game-hud-mode-text;
+    in property <int> game-hud-mode-tone: 0;
+    in property <string> game-hud-video-latency;
+    in property <string> game-hud-net-rtt;
+    in property <string> game-hud-fps;
+    in property <string> game-hud-bitrate-loss;
+    in property <bool> game-hud-direct-badge: false;
     callback toggle-game-mode;
     callback capture-game-mouse(length, length);
     changed game-mouse-active => {
         if root.game-mouse-active { root.control-expanded = false; }
     }
+    in property <bool> remote-app-supported: false;
+    in property <bool> remote-app-active: false;
+    in-out property <bool> remote-app-picker-open: false;
+    in property <bool> remote-app-loading: false;
+    in property <string> remote-app-title;
+    in property <string> remote-app-name;
+    in property <string> remote-app-status-message;
+    in property <[RemoteAppWindowItem]> remote-app-windows;
+    callback request-remote-app-list();
+    callback select-remote-app-window(string);
+    callback exit-remote-app();
+    callback close-remote-app-picker();
     in property <bool> view-only;
     in property <bool> session-connected;
     changed session-connected => {
@@ -1438,6 +1677,7 @@ export component StreamWindow inherits Window {
     private property <length> control-game-width: root.game-mouse-available ? root.control-button-step : 0px;
     private property <length> control-microphone-width: root.microphone-visible ? root.control-button-step : 0px;
     private property <length> control-port-forward-width: root.port-forward-visible ? root.control-button-step : 0px;
+    private property <length> control-remote-app-width: root.remote-app-supported ? root.control-button-step : 0px;
     private property <length> control-minimize-width: root.fullscreen-enabled ? root.control-button-step : 0px;
     private property <length> control-disconnect-gap: 8px;
     private property <length> control-buttons-x: root.control-docked-left ? 43px : 7px;
@@ -1498,7 +1738,7 @@ export component StreamWindow inherits Window {
     private property <length> video-menu-width: min(320px, video.width - 8px);
     private property <length> settings-content-height:
         2 * 10px + StreamSettingsStyle.labeled-row-height
-        + (root.remote-resolution-visible ? 6 : 5) * (StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing)
+        + (root.remote-resolution-visible ? 7 : 6) * (StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing)
         + (root.global-keyboard-hook-visible ? 2 : 1) * (28px + StreamSettingsStyle.row-spacing)
         + (root.video-settings-enabled && root.video-settings-feedback == "" ? 0px : 38px)
         + (root.sensitivity-error == "" ? 0px : 28px)
@@ -1643,6 +1883,7 @@ export component StreamWindow inherits Window {
                 if clipboard-button.has-hover { return clipboard-button.tooltip-info; }
                 if file-button.has-hover { return file-button.tooltip-info; }
                 if root.port-forward-visible && port-forward-button.has-hover { return port-forward-button.tooltip-info; }
+                if root.remote-app-supported && remote-app-button.has-hover { return remote-app-button.tooltip-info; }
                 if stats-button.has-hover { return stats-button.tooltip-info; }
                 if root.fullscreen-enabled && minimize-button.has-hover { return minimize-button.tooltip-info; }
                 if fullscreen-button.has-hover { return fullscreen-button.tooltip-info; }
@@ -1915,8 +2156,15 @@ export component StreamWindow inherits Window {
         let over-file-panel = root.file-transfer-visible
             && pointer-x >= root.file-panel-x && pointer-x <= root.file-panel-x + root.file-panel-width
             && pointer-y >= root.file-panel-y && pointer-y <= root.file-panel-y + root.file-panel-height;
+        let over-remote-app-status = root.remote-app-active && root.remote-app-status-message != ""
+            && !root.modal-visible
+            && pointer-x >= remote-app-status-card.x
+            && pointer-x <= remote-app-status-card.x + remote-app-status-card.width
+            && pointer-y >= remote-app-status-card.y
+            && pointer-y <= remote-app-status-card.y + remote-app-status-card.height;
         return over-control || over-stats || over-shortcut-menu
-            || over-video-menu || over-disconnect-menu || over-file-panel;
+            || over-video-menu || over-disconnect-menu || over-file-panel
+            || over-remote-app-status;
     }
 
     begin-control-drag(press-x, press-y) => {
@@ -2046,7 +2294,12 @@ export component StreamWindow inherits Window {
                     if root.modal-visible {
                         // Dismiss on release so the same key cannot reach the peer.
                         if event.text == Key.Escape || event.text == Key.Return {
-                            if root.session-unlock-prompt || root.session-unlock-notice != "" {
+                            if root.remote-app-picker-open {
+                                if event.text == Key.Escape {
+                                    root.remote-app-picker-open = false;
+                                    root.close-remote-app-picker();
+                                }
+                            } else if root.session-unlock-prompt || root.session-unlock-notice != "" {
                                 if event.text == Key.Escape { root.cancel-session-unlock(); }
                             } else if root.privacy-unlock-visible { root.dismiss-privacy-unlock(); } else { root.dismiss-remote-update(); }
                         }
@@ -2187,8 +2440,8 @@ export component StreamWindow inherits Window {
                 width: root.control-visual-expanded
                     ? min(80px + 7 * root.control-button-step + root.control-shortcut-width
                         + root.control-privacy-width + root.control-game-width + root.control-microphone-width
-                        + root.control-port-forward-width + root.control-minimize-width
-                        + root.control-disconnect-gap, parent.width)
+                        + root.control-port-forward-width + root.control-remote-app-width
+                        + root.control-minimize-width + root.control-disconnect-gap, parent.width)
                     : root.control-toolbar-height;
                 height: root.control-toolbar-height;
                 z: 10;
@@ -2325,12 +2578,34 @@ export component StreamWindow inherits Window {
                     accessible-action-default => { if self.action-enabled { self.clicked(); } }
                     clicked => { root.close-control-menus(); root.open-port-forward(); }
                 }
+                remote-app-button := ControlBarButton {
+                    reveal-progress: root.control-content-progress;
+                    visible: root.control-content-visible && root.remote-app-supported;
+                    action-enabled: root.control-expanded && self.visible;
+                    x: port-forward-button.x + root.control-port-forward-width;
+                    y: (parent.height - self.height) / 2;
+                    icon: FontAwesomeIcons.layer-group;
+                    icon-size: 14px;
+                    selected: root.remote-app-active || root.remote-app-picker-open;
+                    tooltip: (root.remote-app-active ? StreamStrings.remote-app-switch : StreamStrings.remote-app-mode)
+                        + (root.remote-app-active && root.remote-app-title != "" ? "\n" + root.remote-app-title : "");
+                    accessible-role: button;
+                    accessible-label: self.tooltip;
+                    accessible-enabled: self.action-enabled;
+                    accessible-expanded: root.remote-app-picker-open;
+                    accessible-action-default => { if self.action-enabled { self.clicked(); } }
+                    clicked => {
+                        root.close-control-menus();
+                        root.remote-app-picker-open = true;
+                        root.request-remote-app-list();
+                    }
+                }
                 clipboard-button := ControlBarButton {
                     reveal-progress: root.control-content-progress;
                     visible: root.control-content-visible;
                     action-enabled: root.control-expanded && !root.view-only && root.clipboard-globally-enabled;
                     muted: root.view-only || !root.clipboard-globally-enabled;
-                    x: port-forward-button.x + root.control-port-forward-width;
+                    x: remote-app-button.x + root.control-remote-app-width;
                     y: (parent.height - self.height) / 2;
                     icon: FontAwesomeIcons.clipboard; slashed: !root.clipboard-globally-enabled || !root.clipboard-enabled;
                     danger: root.clipboard-save-error != "";
@@ -2458,7 +2733,7 @@ export component StreamWindow inherits Window {
             stats-bounds := Rectangle {
                 visible: false;
                 out property <length> left-width: left-label-width-probe.preferred-width + 6px
-                    + max(48px, left-values.preferred-width, mode-text.preferred-width + 12px);
+                    + max(48px, left-values.preferred-width, min(148px, mode-text.preferred-width + 12px));
                 out property <length> right-width: right-label-width-probe.preferred-width + 6px
                     + max(68px, right-values.preferred-width, encryption-text.preferred-width + 12px
                         + (root.stats-encryption-enabled ? 14px : 0px));
@@ -2533,9 +2808,12 @@ export component StreamWindow inherits Window {
                         max(56px, stats-loss-label.preferred-width + 12px);
                     private property <length> value-column-width:
                         (self.width - self.label-column-width - self.loss-column-width) / 2;
+                    private property <length> details-right-max:
+                        max(self.width / 2 + 4px, self.width - stats-bounds.right-width - 8px);
                     private property <length> details-right-x:
-                        clamp(self.width / 2 + 4px, stats-bounds.left-width + 18px,
-                            self.width - stats-bounds.right-width - 8px);
+                        clamp(self.width / 2 + 4px,
+                            min(stats-bounds.left-width + 18px, self.details-right-max),
+                            self.details-right-max);
                     private property <length> details-left-width: self.details-right-x - 18px;
                     private property <length> details-y:
                         root.stats-header-height + root.stats-rows.length * self.row-height + 4px;
@@ -3212,6 +3490,16 @@ export component StreamWindow inherits Window {
                             checked <=> root.invert-wheel;
                             toggled(enabled) => { root.save-invert-wheel(enabled); }
                         }
+                        VideoSettingRow {
+                            label: StreamStrings.game-hud-label;
+                            options: [StreamStrings.game-hud-off, StreamStrings.game-hud-translucent, StreamStrings.game-hud-transparent];
+                            selected: root.game-hud-style;
+                            enabled: true;
+                            choose(index) => {
+                                root.game-hud-style = index;
+                                root.game-hud-style-changed(index);
+                            }
+                        }
                         if root.sensitivity-error != "": Text {
                             text: root.sensitivity-error; color: UiTheme.secondary-text(#59636d); font-size: 11px; wrap: word-wrap;
                         }
@@ -3255,13 +3543,390 @@ export component StreamWindow inherits Window {
                 }
             }
 
+            // Fullscreen game mode compact status HUD (purely visual, 100% click-through).
+            if root.fullscreen-enabled && root.game-mode-enabled
+                && root.game-hud-style > 0 && !root.direct-scanout-active
+                && !root.fullscreen-transitioning: GameModeHud {
+                x: parent.width - self.width - 16px;
+                y: 16px;
+                z: 12;
+                hud-style: root.game-hud-style;
+                mode-text: root.game-hud-mode-text;
+                mode-tone: root.game-hud-mode-tone;
+                video-latency: root.game-hud-video-latency;
+                net-rtt: root.game-hud-net-rtt;
+                fps-text: root.game-hud-fps;
+                bitrate-loss: root.game-hud-bitrate-loss;
+                direct-badge: root.game-hud-direct-badge;
+            }
+
+            // RemoteApp minimized/closed status overlay card with quick recovery actions.
+            remote-app-status-card := DialogSurface {
+                visible: root.remote-app-active && root.remote-app-status-message != "" && !root.modal-visible;
+                x: (parent.width - self.width) / 2;
+                y: max(16px, (parent.height - self.height) / 2);
+                width: min(420px, parent.width - 32px);
+                height: remote-app-status-layout.preferred-height;
+                border-radius: UiRadius.surface;
+                outline-color: UiSurface.edge;
+                z: 11;
+                TouchArea {
+                    mouse-cursor: default;
+                    scroll-event(event) => { accept }
+                }
+                remote-app-status-layout := VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            width: 18px;
+                            text: FontAwesomeIcons.layer-group;
+                            font-family: "Font Awesome 6 Free";
+                            font-weight: 900;
+                            font-size: 15px;
+                            color: UiSurface.focus;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.remote-app-title != "" ? root.remote-app-title
+                                : root.remote-app-name != "" ? root.remote-app-name : StreamStrings.remote-app-mode;
+                            color: UiTheme.primary-text(#1b2433);
+                            font-size: 15px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                    Text {
+                        text: root.remote-app-status-message;
+                        color: UiTheme.secondary-text(#5c6470);
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        WorkbenchButton {
+                            width: max(112px, self.content-width);
+                            height: 32px;
+                            icon: FontAwesomeIcons.display;
+                            icon-size: 12px;
+                            text: StreamStrings.remote-app-exit;
+                            text-size: 12px;
+                            clicked => { root.exit-remote-app(); }
+                        }
+                        WorkbenchButton {
+                            width: max(104px, self.content-width);
+                            height: 32px;
+                            primary: true;
+                            icon: FontAwesomeIcons.layer-group;
+                            icon-size: 12px;
+                            text: StreamStrings.remote-app-switch;
+                            text-size: 12px;
+                            clicked => {
+                                root.remote-app-picker-open = true;
+                                root.request-remote-app-list();
+                            }
+                        }
+                    }
+                }
+            }
+
             if root.modal-visible: Rectangle {
                 width: parent.width; height: parent.height;
                 background: UiTheme.scrim(#0c162c52);
                 z: 13;
                 TouchArea {
                     mouse-cursor: default;
+                    clicked => {
+                        if root.remote-app-picker-open && !root.unlock-dialog-visible && !root.remote-update-visible && !root.mapping-open {
+                            root.remote-app-picker-open = false;
+                            root.close-remote-app-picker();
+                        }
+                    }
                     scroll-event(event) => { accept }
+                }
+            }
+            if root.remote-app-picker-open && !root.unlock-dialog-visible && !root.mapping-open: DialogSurface {
+                z: 15;
+                x: (parent.width - self.width) / 2;
+                y: max(12px, (parent.height - self.height) / 2);
+                width: min(520px, parent.width - 32px);
+                height: min(460px, parent.height - 32px);
+                border-radius: UiRadius.surface;
+                outline-color: UiSurface.edge;
+                TouchArea {
+                    mouse-cursor: default;
+                    scroll-event(event) => { accept }
+                }
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        height: 30px;
+                        spacing: 8px;
+                        Text {
+                            width: 18px;
+                            text: FontAwesomeIcons.layer-group;
+                            font-family: "Font Awesome 6 Free";
+                            font-weight: 900;
+                            font-size: 15px;
+                            color: UiSurface.focus;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: StreamStrings.remote-app-picker-title;
+                            color: UiTheme.primary-text(#1b2433);
+                            font-size: 16px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        WorkbenchButton {
+                            width: max(76px, self.content-width);
+                            height: 28px;
+                            icon: FontAwesomeIcons.rotate;
+                            icon-size: 11px;
+                            text: StreamStrings.remote-app-refresh;
+                            text-size: 12px;
+                            enabled: !root.remote-app-loading;
+                            clicked => { root.request-remote-app-list(); }
+                        }
+                        IconButton {
+                            width: 28px; height: 28px;
+                            icon: FontAwesomeIcons.xmark;
+                            icon-size: 13px;
+                            icon-color: ControlStyle.icon;
+                            normal-background: ControlStyle.surface;
+                            clicked => {
+                                root.remote-app-picker-open = false;
+                                root.close-remote-app-picker();
+                            }
+                        }
+                    }
+
+                    if root.remote-app-active && (root.remote-app-title != "" || root.remote-app-name != ""): Text {
+                        text: root.remote-app-name != "" && root.remote-app-title != "" && root.remote-app-name != root.remote-app-title
+                            ? root.remote-app-name + " · " + root.remote-app-title
+                            : (root.remote-app-title != "" ? root.remote-app-title : root.remote-app-name);
+                        color: UiTheme.secondary-text(#5c6470);
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+
+                    FlatSurface {
+                        vertical-stretch: 1;
+                        background: UiTheme.pick(#f5f7fb, #1e1f22);
+                        outline-color: UiSurface.edge;
+                        border-radius: UiRadius.control;
+                        clip: true;
+
+                        if root.remote-app-loading && root.remote-app-windows.length == 0: VerticalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            Text {
+                                text: StreamStrings.remote-app-loading;
+                                color: UiTheme.secondary-text(#5c6470);
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                            }
+                        }
+
+                        if !root.remote-app-loading && root.remote-app-windows.length == 0: VerticalLayout {
+                            padding: 20px;
+                            alignment: center;
+                            spacing: 6px;
+                            Text {
+                                text: StreamStrings.remote-app-empty;
+                                color: UiTheme.primary-text(#2d3138);
+                                font-size: 13px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                            if root.remote-app-status-message != "": Text {
+                                text: root.remote-app-status-message;
+                                color: UiTheme.secondary-text(#5c6470);
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        if root.remote-app-windows.length > 0: picker-scroll := ScrollView {
+                            x: 6px; y: 6px;
+                            width: parent.width - 12px;
+                            height: parent.height - 12px;
+                            horizontal-scrollbar-policy: always-off;
+                            vertical-scrollbar-policy: as-needed;
+                            content-width: self.visible-width;
+                            content-height: picker-list.preferred-height;
+                            Rectangle {
+                                x: 0px; y: 0px;
+                                width: picker-scroll.content-width;
+                                height: picker-scroll.content-height;
+                                picker-list := VerticalLayout {
+                                    padding: 2px;
+                                    padding-right: 16px;
+                                    spacing: 6px;
+                                    for item in root.remote-app-windows: FlatSurface {
+                                        height: 52px;
+                                        border-radius: UiRadius.control;
+                                        background: item-touch.pressed ? ControlStyle.pressed
+                                            : item-touch.has-hover ? ControlStyle.hover
+                                            : item.active ? UiTheme.accent-fill(#edf4ff) : UiTheme.surface;
+                                        outline-color: item.active ? UiSurface.focus : UiSurface.edge;
+                                        animate background, outline-color { duration: 100ms; }
+                                        accessible-role: button;
+                                        accessible-label: (item.title != "" ? item.title : item.app-name)
+                                            + (item.app-name != "" ? " · " + item.app-name : "");
+                                        accessible-action-default => { root.select-remote-app-window(item.window-id); }
+
+                                        HorizontalLayout {
+                                            padding-left: 10px; padding-right: 10px;
+                                            padding-top: 6px; padding-bottom: 6px;
+                                            spacing: 10px;
+
+                                            Rectangle {
+                                                width: 28px;
+                                                Rectangle {
+                                                    y: (parent.height - self.height) / 2;
+                                                    width: 28px; height: 28px;
+                                                    border-radius: 6px;
+                                                    background: item.active ? UiTheme.pick(#dbeafe, #263c63) : ControlStyle.surface;
+                                                    Text {
+                                                        text: item.active ? FontAwesomeIcons.check : FontAwesomeIcons.layer-group;
+                                                        font-family: "Font Awesome 6 Free";
+                                                        font-weight: 900;
+                                                        font-size: 12px;
+                                                        color: item.active ? UiSurface.focus : ControlStyle.icon;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                        accessible-role: none;
+                                                    }
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                spacing: 3px;
+                                                alignment: center;
+
+                                                HorizontalLayout {
+                                                    height: 18px;
+                                                    spacing: 6px;
+                                                    Text {
+                                                        horizontal-stretch: 1;
+                                                        min-width: 0px;
+                                                        text: item.title != "" ? item.title : item.app-name;
+                                                        color: UiTheme.primary-text(#1b2433);
+                                                        font-size: 13px;
+                                                        font-weight: 600;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                    if item.minimized: Rectangle {
+                                                        width: min-badge.preferred-width + 10px;
+                                                        height: parent.height;
+                                                        Rectangle {
+                                                            y: (parent.height - self.height) / 2;
+                                                            width: parent.width; height: 16px;
+                                                            border-radius: 4px;
+                                                            background: UiTheme.warning-fill(#fff4d6);
+                                                            min-badge := Text {
+                                                                x: 5px; width: max(0px, parent.width - 10px); height: parent.height;
+                                                                text: StreamStrings.remote-app-minimized;
+                                                                color: UiTheme.warning-text(#805b12);
+                                                                font-size: 10px; font-weight: 600;
+                                                                horizontal-alignment: center; vertical-alignment: center;
+                                                                overflow: elide;
+                                                            }
+                                                        }
+                                                    }
+                                                    if item.active: Rectangle {
+                                                        width: act-badge.preferred-width + 10px;
+                                                        height: parent.height;
+                                                        Rectangle {
+                                                            y: (parent.height - self.height) / 2;
+                                                            width: parent.width; height: 16px;
+                                                            border-radius: 4px;
+                                                            background: UiTheme.accent-fill(#dbeafe);
+                                                            act-badge := Text {
+                                                                x: 5px; width: max(0px, parent.width - 10px); height: parent.height;
+                                                                text: StreamStrings.remote-app-current;
+                                                                color: UiTheme.accent-text(#1d4ed8);
+                                                                font-size: 10px; font-weight: 600;
+                                                                horizontal-alignment: center; vertical-alignment: center;
+                                                                overflow: elide;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                HorizontalLayout {
+                                                    height: 15px;
+                                                    spacing: 8px;
+                                                    Text {
+                                                        horizontal-stretch: 1;
+                                                        min-width: 0px;
+                                                        text: item.app-name;
+                                                        color: UiTheme.secondary-text(#5c6470);
+                                                        font-size: 11px;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                    if item.width > 0 && item.height > 0: Text {
+                                                        horizontal-stretch: 0;
+                                                        text: item.width + " × " + item.height;
+                                                        color: UiTheme.secondary-text(#667085);
+                                                        font-size: 10px;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        item-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.select-remote-app-window(item.window-id); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 32px;
+                        spacing: 8px;
+                        if root.remote-app-active: WorkbenchButton {
+                            width: max(124px, self.content-width);
+                            height: 32px;
+                            icon: FontAwesomeIcons.display;
+                            icon-size: 12px;
+                            text: StreamStrings.remote-app-exit;
+                            text-size: 12px;
+                            clicked => {
+                                root.remote-app-picker-open = false;
+                                root.exit-remote-app();
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        SecondaryButton {
+                            width: 92px; height: 32px;
+                            text: StreamStrings.cancel;
+                            clicked => {
+                                root.remote-app-picker-open = false;
+                                root.close-remote-app-picker();
+                            }
+                        }
+                    }
                 }
             }
             if root.mapping-open: KeyboardMappingDialog {
