@@ -1,6 +1,10 @@
 {
   "zh-CN": [
-    "1.7.13-16 更新内容",
+    "1.7.13-17 更新内容",
+    "新增无投屏 SSH 与 TCP 端口转发模式：桌面端首页连接卡片（支持设备 ID 与局域网直连）、最近连接及远程桌面/文件传输窗口均支持直达端口转发，纯隧道连接实现零采集、零编码且不触发隐私屏或断连锁屏，并支持一键热切远程桌面不断流；独立端口转发窗口支持按设备加密持久化多条规则、一键复制 SSH 命令与安全原生终端直连；被控端默认采用「仅本机 127.0.0.1」安全策略（可在常规设置切换关闭/仅本机/本机与局域网），内置严格 SSRF、云元数据、DNS 重绑定与本机保留端口防护，Windows 无人值守服务态锁屏前亦可直连；CLI 同步新增 tunnel -L 本地回环转发与 tunnel --stdio OpenSSH ProxyCommand 直通模式。",
+    "优化低 RTT 公网与 Wi-Fi 画面延迟稳定性：将 0 ms 整帧突发直发精准收紧至真局域网（RTT ≤ 3 ms），为 3–25 ms 的低 RTT 公网与无线直连引入 1 ms 微平滑与按 RTT 分层的 32 KB / 24 KB 突发上限（小帧仍近零等待直出，大帧分微批次平稳发送），大幅削平偶发微突发丢包引起的 180–482 ms 重传尖峰，同时完整保留真局域网极限低延迟。",
+    "消除 macOS 全屏硬件直扫的观测者效应并升级性能统计展示：全屏开启游戏模式且打开性能窗口时不再禁用 macOS Metal Direct-to-Display 硬件直扫，改由右上角轻量原生只读悬浮卡片展示实时统计；性能窗口视频延时升级为抗单帧毛刺的 P50 中位数，并附带「采集传输 + 呈帧」分段耗时与 Direct 直扫状态标识。",
+    "1.7.13-16 历史更新",
     "端到端超低延迟全链路升级（面向 FPS / 局域网高刷场景）：修复健康直连下 ALR 与速率限制器误关突发直发及无线轻抖动坠落 2.5Mbps 悬崖的问题；低 RTT 无损直连开放零排队突发直发、动态 DPLPMTUD MTU 与无损免 FEC，并优化 AMD AMF（Surface 池复用、紧 VBV、单帧上限与周期帧内刷新）、NVENC 与跳过冗余 WMF 冷启动，接收端增加无丢包完整帧快路径；游戏/全屏模式下联动 Windows 禁用 WGL VSync、macOS 无浮层触发 Metal 硬件直扫及高刷 DXGI 采集节拍对齐。",
     "NAT3 + NAT4 对称网络打洞大幅提速：修复拥塞中继下控制面协商硬超时（自动切信令旁路兜底）、定期升级被活跃探测吞噬导致的 30 秒空窗及双端升级互杀冲突；升级高密生日打洞引擎、4-socket 防随机 NAT 假线性误判、持久化优选出口 IP 3:1 加权调度、波次驱动无重叠重抽与异步预开套接字池，显著缩短并稳定多轮连接打洞耗时（100% 兼容旧版本）。",
     "桌面端首页新增直达远程文件传输：在首页连接卡片（支持设备 ID 与局域网直连）及最近连接卡片/菜单中可直接打开远程文件浏览器，无需先开启远程桌面；文件浏览器顶栏支持一键零重连热切至远程桌面，关闭文件窗按活跃传输状态智能断开或后台完成后自动释放；新版被控端在纯文件模式下实现零采集、零编码且不误触隐私屏或断连锁屏。",
@@ -60,7 +64,11 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-16",
+    "What’s New in 1.7.13-17",
+    "Added headless SSH and TCP port-forwarding mode: open port forwarding directly from the home connect card (device ID and LAN), recent devices, or an active desktop/file-transfer session with zero screen capture, zero encoding, and no privacy-screen or disconnect-lock triggers, plus one-click hot-upgrade to full desktop without dropping active tunnels. The dedicated Port Forwarding window stores per-device rules securely, copies ready-to-use SSH commands, and launches your native terminal safely. Hosts default to Loopback Only (127.0.0.1) with Disabled / Loopback Only / Local & LAN settings, strict SSRF, metadata, DNS-rebinding, and reserved-port guards, plus Windows unattended service support; crossdesk-cli also adds tunnel -L local loopback forwarding and tunnel --stdio for OpenSSH ProxyCommand.",
+    "Smoothed low-RTT WAN and Wi-Fi video latency spikes: scoped zero-holdback full-frame bursting strictly to true LAN paths (RTT <= 3 ms) while applying 1 ms micro-pacing and RTT-tiered 32 KB / 24 KB burst ceilings on 3–25 ms direct WAN/Wi-Fi links so small frames stay instant while large frames avoid micro-burst packet loss and 180–482 ms retransmission spikes.",
+    "Eliminated the macOS Direct-to-Display observer effect and upgraded latency stats: opening the performance overlay in fullscreen Game Mode no longer disables macOS Metal Direct-to-Display scanout, rendering a lightweight non-activating native overlay card instead; the video latency metric now reports a jitter-resistant P50 median with processing+present breakdown and Direct scanout indicator.",
+    "Earlier in 1.7.13-16",
     "End-to-end ultra-low-latency pipeline upgrade for LAN and FPS scenarios: fixed ALR/delivery rate limiting that disabled adaptive bursts and triggered 2.5 Mbps pacing cliffs on mild Wi-Fi jitter; enabled zero hold-back full-frame bursts, dynamic DPLPMTUD MTU, and lossless FEC bypass on healthy low-RTT direct links; optimized AMD AMF (surface pool reuse, tighter VBV, max AU size, periodic intra refresh), NVENC, native hardware encoder fast start, and lossless receive fast path; wired Windows game-mode WGL VSync disable, macOS fullscreen Metal direct scanout when overlays are hidden, and high-refresh DXGI capture pacing.",
     "Major NAT3 + NAT4 hole-punching speedup: fixed congested-relay negotiation timeouts (with automatic signaling fallback), skipped periodic-upgrade backoff stalls, and dual-side upgrade conflicts; upgraded to a higher-density wave-driven birthday punch engine with 4-socket false-linear guard, persisted preferred egress 3:1 weighted scheduling, and async socket pool pre-opening (fully compatible with earlier versions).",
     "Direct remote file transfer from the desktop home screen: open the remote file browser directly from the home connection card (ID and LAN) or recent device cards/menus without opening the remote desktop first; hot-upgrade to full remote desktop in one click without reconnecting, auto-release idle sessions when closing the file browser, and run zero-capture/zero-encode host mode without triggering privacy screen or lock-on-disconnect.",
@@ -120,7 +128,11 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-16 更新內容",
+    "1.7.13-17 更新內容",
+    "新增無畫面 SSH 與 TCP 連接埠轉發模式：桌面端首頁連線卡片（支援裝置 ID 與區域網路直連）、最近連線及遠端桌面／檔案傳輸視窗皆可直達連接埠轉發，純通道連線零擷取、零編碼且不觸發隱私螢幕或斷線鎖屏，並支援一鍵熱切遠端桌面不斷線；獨立連接埠轉發視窗支援依裝置加密儲存多筆規則、一鍵複製 SSH 指令與安全開啟原生終端機；被控端預設為「僅本機 127.0.0.1」安全策略（可於設定切換關閉／僅本機／本機與區網），內建嚴格 SSRF、中繼資料、DNS 重綁定與保留埠防護，並支援 Windows 無人值守服務鎖屏前直連；CLI 同步新增 tunnel -L 與 tunnel --stdio OpenSSH ProxyCommand 直通模式。",
+    "最佳化低 RTT 公網與 Wi-Fi 畫面延遲穩定性：將 0 ms 整幀突發直出精準收斂至真區域網路（RTT ≤ 3 ms），為 3–25 ms 低 RTT 公網與無線直連採用 1 ms 微平滑與分層 32 KB／24 KB 突發上限，大幅削平偶發微突發掉包造成的 180–482 ms 重傳尖峰，同時保留區網極限低延遲。",
+    "消除 macOS 全螢幕硬體直掃的觀測者效應並升級效能統計顯示：全螢幕開啟遊戲模式並顯示效能視窗時不再停用 macOS Metal Direct-to-Display 硬體直掃，改以右上角輕量原生唯讀懸浮卡片呈現即時數據；視訊延遲改採抗單幀尖峰的 P50 中位數，並附帶處理＋呈幀分段耗時與 Direct 狀態標記。",
+    "1.7.13-16 歷史更新",
     "端到端超低延遲全鏈路升級（適用 FPS 與區域網路高更新率場景）：修復健康直連下 ALR 誤關突發直發及無線輕微抖動跌落 2.5Mbps 懸崖的問題；低 RTT 無損直連啟用零排隊突發直發、動態 DPLPMTUD MTU 與無損免 FEC，最佳化 AMD AMF、NVENC、跳過冗餘 WMF 冷啟動與無丟包接收快路徑；遊戲／全螢幕模式聯動 Windows 關閉 WGL VSync、macOS 無浮層觸發 Metal 硬體直掃與高更新率 DXGI 擷取節拍。",
     "NAT3 + NAT4 對稱網路打洞大幅提速：修復壅塞中繼協商硬逾時（自動切換信令旁路兜底）、定期升級被吞噬造成的 30 秒空窗及雙端升級衝突；升級高密波次驅動生日打洞引擎、4-socket 防假線性誤判、持久化優選出口 IP 3:1 加權排程與非同步預開通訊端池（100% 相容舊版）。",
     "桌面端首頁新增直達遠端檔案傳輸：可從首頁連線卡片（支援裝置 ID 與區網直連）及最近連線卡片／選單直接開啟遠端檔案瀏覽器，無需先開遠端桌面；頂欄支援一鍵零重連熱切換至遠端桌面，關窗依活躍傳輸狀態自動釋放連線，新版被控端在純檔案模式實現零擷取、零編碼且不誤觸隱私螢幕或斷線鎖屏。",
@@ -180,7 +192,11 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-16",
+    "Что нового в версии 1.7.13-17",
+    "Добавлен безэкранный режим SSH и перенаправления TCP-портов: запускайте проброс портов напрямую с главной карточки (по ID или в локальной сети), из недавних устройств или активного сеанса без захвата экрана, кодирования, экрана конфиденциальности и блокировки при отключении, с горячим переходом к рабочему столу без разрыва туннелей. Окно проброса портов хранит правила для каждого устройства, копирует SSH-команды и безопасно открывает системный терминал. По умолчанию на хосте действует политика «Только 127.0.0.1» с защитой от SSRF, метаданных, DNS-ребиндинга и зарезервированных портов, а также поддержкой службы Windows; в CLI добавлены tunnel -L и tunnel --stdio для OpenSSH ProxyCommand.",
+    "Сглажены всплески задержки видео в сетях WAN и Wi-Fi с низким RTT: нулевая задержка пакетной отправки оставлена для настоящей LAN (RTT <= 3 мс), а для прямых каналов 3–25 мс введены микросглаживание 1 мс и лимиты всплеска 32 КБ / 24 КБ, устраняющие редкие пики повторной передачи 180–482 мс.",
+    "Устранён эффект наблюдателя для Metal Direct-to-Display на macOS и улучшена панель статистики: открытие окна статистики в полноэкранном игровом режиме больше не отключает аппаратный прямой вывод Metal (данные показываются в лёгкой нативной панели), а задержка видео отображается как устойчивая к выбросам медиана P50 с разбивкой «обработка+вывод» и индикатором Direct.",
+    "Ранее в 1.7.13-16",
     "Сквозная оптимизация сверхнизкой задержки для локальной сети и FPS: исправлено отключение адаптивных всплесков ALR и просадка pacer до 2,5 Мбит/с при лёгком джиттере Wi-Fi; для стабильных прямых каналов с низким RTT включена мгновенная отправка без задержки, динамический MTU (DPLPMTUD), пропуск FEC без потерь, пул поверхностей и строгий VBV/Intra Refresh для AMD AMF/NVENC, быстрый путь приёма, отключение WGL VSync в игровом режиме Windows, аппаратный прямой вывод Metal на macOS и выравнивание DXGI для экранов с высокой герцовкой.",
     "Значительное ускорение пробития NAT3 + NAT4: устранены жёсткие тайм-ауты согласования через перегруженный ретранслятор (добавлен резервный канал через сигнализацию), 30-секундные паузы при пропуске периодического апгрейда и конфликты встречного запуска; внедрён волновой движок повышенной плотности, 4-сокетная защита от ложной линейности, приоритетное планирование 3:1 по сохранённому внешнему IP и асинхронный пул сокетов (полная совместимость со старыми версиями).",
     "Прямая передача файлов с главного экрана: открывайте удалённый файловый менеджер прямо с карточки подключения (ID и LAN) или из списка недавних устройств без запуска удалённого рабочего стола; мгновенный переход к рабочему столу без переподключения, умное закрытие сеанса после завершения передач и режим хоста без захвата/кодирования экрана, приватного экрана и блокировки.",
@@ -240,6 +256,10 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-17 の更新内容",
+    "画面配信なしの SSH・TCP ポートフォワーディングモードを追加：ホーム接続カード（デバイス ID・LAN 直結）、最近の接続、リモートデスクトップ／ファイル転送画面から直接起動でき、画面キャプチャやエンコードを行わず、プライバシー画面や切断時ロックも発動しません。アクティブなトンネルを維持したままワンクリックでリモートデスクトップへ移行可能で、デバイス別のルール保存、SSH コマンドコピー、安全なネイティブターミナル起動に対応。ホスト側は既定で「ローカルループバックのみ（127.0.0.1）」を採用し、SSRF・メタデータ・DNS リバインディング・予約ポート保護と Windows 無人サービスに対応。CLI にも tunnel -L と OpenSSH ProxyCommand 向け tunnel --stdio を追加しました。",
+    "低 RTT のインターネット／Wi-Fi 環境での遅延スパイクを抑制：0 ms 一括バースト送信を真の LAN（RTT ≤ 3 ms）に限定し、3–25 ms の直結回線には 1 ms マイクロペーシングと 32 KB / 24 KB の段階的バースト上限を適用することで、局所的なパケットロスによる 180–482 ms の再送スパイクを低減しました。",
+    "macOS フルスクリーン直掃の観測者効果を解消し統計表示を強化：フルスクリーン＋ゲームモード中に統計オーバーレイを開いても macOS Metal Direct-to-Display が無効化されなくなり、右上の軽量ネイティブ浮動カードでリアルタイム統計を表示します。映像遅延は単発スパイクに強い P50 中央値と処理＋表示の内訳・Direct 状態表示に対応しました。",
     "1.7.13-16 の更新内容",
     "LAN・FPS 向けのエンドツーエンド超低遅延パイプラインを全面強化：正常な直結回線で ALR がバースト送信を無効化し Wi-Fi の軽微なジッターで 2.5Mbps へ急落する問題を修正。低 RTT 無損失直結でのゼロ待機バースト送信、動的 DPLPMTUD MTU、無損失時 FEC スキップ、AMD AMF／NVENC の低遅延最適化、無損失受信高速パスに加え、Windows ゲームモード時の WGL VSync 無効化、macOS フルスクリーン時の Metal ダイレクトスキャンアウト、高リフレッシュレート DXGI 最適化を実装しました。",
     "NAT3 + NAT4 環境のホールパンチングを大幅高速化：輻輳リレー時の交渉タイムアウト（シグナリング経由フォールバック）、定期アップグレードの 30 秒空白、両端同時アップグレード衝突を修正。高密度ウェーブ駆動エンジン、4 ソケット誤判定防止、実績出力 IP の 3:1 重み付けと非同期ソケット事前確保を導入しました（旧バージョンと完全互換）。",
@@ -300,7 +320,11 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-16 업데이트 내용",
+    "1.7.13-17 업데이트 내용",
+    "화면 전송 없는 SSH 및 TCP 포트 포워딩 모드 추가: 홈 연결 카드(장치 ID 및 LAN 직결), 최근 연결, 원격 데스크톱/파일 전송 창에서 화면 캡처·인코딩 및 프라이버시 화면·연결 해제 잠금 없이 바로 포트 포워딩을 시작할 수 있으며, 활성 터널을 유지한 채 원클릭으로 원격 데스크톱으로 전환할 수 있습니다. 전용 창에서 장치별 규칙 저장, SSH 명령 복사, 안전한 기본 터미널 실행을 지원하며 호스트 기본 정책은 로컬 루프백(127.0.0.1) 전용으로 SSRF·메타데이터·DNS 리바인딩·예약 포트 보호 및 Windows 무인 서비스를 지원합니다. CLI에도 tunnel -L과 OpenSSH ProxyCommand용 tunnel --stdio가 추가되었습니다.",
+    "저지연 WAN 및 Wi-Fi 구간의 지연 급등 완화: 0 ms 전체 프레임 버스트 전송을 실제 LAN(RTT ≤ 3 ms)으로 한정하고, 3–25 ms 직결 링크에는 1 ms 미세 페이싱과 32 KB / 24 KB 단계별 버스트 상한을 적용해 간헐적 패킷 손실로 인한 180–482 ms 재전송 스파이크를 크게 줄였습니다.",
+    "macOS 하드웨어 직스캔 관측자 효과 해소 및 지연 통계 개선: 전체 화면 게임 모드에서 성능 패널을 열어도 macOS Metal Direct-to-Display가 꺼지지 않고 우측 상단 경량 네이티브 카드로 실시간 통계를 표시합니다. 비디오 지연은 단일 스파이크에 강한 P50 중앙값과 처리+표시 세부 분해, Direct 표시로 업그레이드되었습니다.",
+    "1.7.13-16 이전 업데이트",
     "LAN 및 FPS 환경을 위한 종단 간 초저지연 파이프라인 업그레이드: 정상 직결 구간에서 ALR가 버스트 전송을 끄고 경미한 Wi-Fi 지터에 2.5Mbps로 급락하던 문제를 수정했습니다. 저지연 무손실 직결에서 무대기 버스트 전송, 동적 DPLPMTUD MTU, 무손실 FEC 생략, AMD AMF/NVENC 저지연 최적화, 무손실 수신 고속 경로를 적용하고 게임/전체 화면 모드에서 Windows WGL VSync 해제, macOS Metal 다이렉트 스캔아웃 및 고주사율 DXGI 캡처 정렬을 연동했습니다.",
     "NAT3 + NAT4 대칭형 네트워크 홀펀칭 대폭 가속: 혼잡 릴레이 협상 타임아웃(시그널링 우회 재협상), 주기적 업그레이드 누락으로 인한 30초 공백, 양단 동시 업그레이드 충돌을 수정했습니다. 고밀도 웨이브 기반 엔진, 4-소켓 오판 방지, 선호 출구 IP 3:1 가중 스케줄링 및 비동기 소켓 풀 사전 개방을 적용했습니다(이전 버전과 완벽 호환).",
     "홈 화면에서 원격 파일 전송 바로 실행: 원격 데스크톱을 먼저 열지 않고 홈 연결 카드(ID/LAN) 및 최근 연결 카드/메뉴에서 바로 파일 브라우저를 열 수 있습니다. 재연결 없이 원클릭으로 원격 데스크톱으로 전환하고 창 닫기 시 전송 상태에 따라 자동 해제하며, 호스트는 화면 캡처·인코딩·프라이버시 화면·연결 해제 잠금 없이 동작합니다.",
@@ -360,7 +384,11 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-16",
+    "Neuerungen in 1.7.13-17",
+    "Bildschirmloser SSH- und TCP-Portweiterleitungsmodus hinzugefügt: Portweiterleitung direkt aus der Startkarte (Geräte-ID und LAN), den letzten Verbindungen oder aktiven Desktop-/Dateisitzungen ohne Bildschirmaufnahme, Encodierung, Datenschutzschirm oder Trennsperre starten und per Klick nahtlos auf den Remote-Desktop wechseln, ohne aktive Tunnel zu trennen. Das eigene Fenster speichert Regeln pro Gerät, kopiert SSH-Befehle und startet das Systemterminal sicher. Hosts nutzen standardmäßig nur Loopback (127.0.0.1) mit SSRF-, Metadaten-, DNS-Rebinding- und Port-Schutz sowie Windows-Dienstunterstützung; die CLI ergänzt tunnel -L und tunnel --stdio für OpenSSH ProxyCommand.",
+    "Latenzspitzen bei direkten WAN- und WLAN-Verbindungen mit niedrigem RTT geglättet: 0-ms-Vollbild-Bursts gelten gezielt für echtes LAN (RTT <= 3 ms), während direkte 3–25-ms-Strecken 1-ms-Mikro-Pacing und gestufte Burst-Grenzen von 32 KB / 24 KB nutzen, um sporadische 180–482-ms-Retransmit-Spitzen zu vermeiden.",
+    "Beobachtereffekt bei macOS Direct-to-Display beseitigt und Latenzanzeige verbessert: Das Statistik-Overlay deaktiviert im Vollbild-Spielmodus nicht mehr macOS Metal Direct-to-Display, sondern nutzt eine leichtgewichtige native Overlay-Karte; die Videolatenz zeigt nun einen ausreißerfesten P50-Median mit Verarbeitung+Darstellung und Direct-Hinweis.",
+    "Früher in 1.7.13-16",
     "End-to-End-Upgrade für ultraniedrige Latenz (LAN & FPS): Behoben, dass ALR/Ratenbegrenzung auf gesunden Direktverbindungen adaptive Bursts deaktivierte und bei leichtem WLAN-Jitter auf 2,5 Mbit/s abfiel; aktiviert wurden Zero-Hold-Back-Bursts, dynamische DPLPMTUD-MTU, verlustfreier FEC-Bypass, AMD-AMF-/NVENC-Optimierungen, verlustfreier Empfangs-Fast-Path sowie Windows-WGL-VSync-Deaktivierung im Spielmodus, macOS-Metal-Direct-Scanout im Vollbild ohne Overlays und hochfrequentes DXGI-Pacing.",
     "Deutlich schnelleres NAT3+NAT4-Hole-Punching: Behoben wurden Timeouts über überlastete Relays (mit automatischem Signalisierungs-Fallback), 30-Sekunden-Pausen bei übersprungenen Upgrades und beidseitige Upgrade-Konflikte; ergänzt wurden eine dichtere wellengetriebene Engine, 4-Socket-Fehllinearitäts-Schutz, 3:1-Gewichtung bevorzugter Ausgangs-IPs und asynchrones Socket-Pre-Opening (voll abwärtskompatibel).",
     "Direkte Dateiübertragung vom Startbildschirm: Öffnen Sie den Remote-Dateibrowser direkt über die Start-Verbindungskarte (ID & LAN) oder zuletzt genutzte Geräte, ohne zuerst den Remote-Desktop zu starten; nahtloser Wechsel zum Desktop per Klick ohne Neuverbindung, automatisches Trennen nach Abschluss aktiver Übertragungen sowie Host-Betrieb ohne Aufnahme, Kodierung, Privatsphäre-Bildschirm oder Trenn-Sperre.",
@@ -420,7 +448,11 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de 1.7.13-16",
+    "Nouveautés de 1.7.13-17",
+    "Ajout du mode SSH et redirection de ports TCP sans partage d’écran : lancez la redirection depuis l’accueil (ID ou LAN), les appareils récents ou une session active sans capture, encodage, écran de confidentialité ni verrouillage à la déconnexion, avec passage à chaud au bureau distant sans couper les tunnels. La fenêtre dédiée mémorise les règles par appareil, copie les commandes SSH et ouvre le terminal natif en toute sécurité. Les hôtes utilisent par défaut la politique Boucle locale uniquement (127.0.0.1) avec protections SSRF, métadonnées, DNS rebinding et ports réservés, plus prise en charge du service Windows ; le CLI ajoute tunnel -L et tunnel --stdio pour OpenSSH ProxyCommand.",
+    "Réduction des pics de latence vidéo sur WAN/Wi-Fi à faible RTT : l’envoi en rafale sans délai (0 ms) est réservé au vrai LAN (RTT <= 3 ms), tandis que les liens directs de 3 à 25 ms appliquent un micro-lissage de 1 ms et des plafonds de rafale de 32 Ko / 24 Ko afin d’éliminer les pics de retransmission de 180 à 482 ms.",
+    "Suppression de l’effet observateur sous macOS Direct-to-Display et statistiques enrichies : ouvrir le panneau de performances en mode Jeu plein écran ne désactive plus macOS Metal Direct-to-Display grâce à une carte native légère sans capture de focus ; la latence vidéo affiche désormais une médiane P50 résistante aux pics avec détail traitement+affichage et indicateur Direct.",
+    "Précédemment dans 1.7.13-16",
     "Pipeline ultra-basse latence de bout en bout (LAN et FPS) : correction de la limitation ALR qui désactivait les rafales adaptatives et faisait chuter le débit à 2,5 Mbit/s au moindre jitter Wi-Fi ; activation des rafales sans retenue, MTU DPLPMTUD dynamique, contournement FEC sans perte, optimisations AMD AMF/NVENC, chemin rapide de réception, désactivation WGL VSync en mode jeu sous Windows, affichage direct Metal plein écran sous macOS et cadence DXGI haute fréquence.",
     "Accélération majeure du perçage NAT3 + NAT4 : correction des expirations de négociation sur relais saturé (bascule automatique par signalisation), des pauses de 30 s après mise à niveau ignorée et des conflits simultanés ; moteur par vagues plus dense, garde 4 sockets contre les faux NAT linéaires, pondération 3:1 de l’IP de sortie préférée et pré-ouverture asynchrone du pool (100 % compatible avec les anciennes versions).",
     "Transfert de fichiers direct depuis l’accueil : ouvrez l’explorateur de fichiers distant depuis la carte de connexion (ID et LAN) ou les appareils récents sans ouvrir le bureau à distance ; passage en un clic au bureau complet sans reconnexion, libération automatique à la fermeture selon les transferts actifs et mode hôte sans capture, encodage, écran de confidentialité ni verrouillage.",
@@ -480,7 +512,11 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-16",
+    "Novedades de la versión 1.7.13-17",
+    "Nuevo modo SSH y reenvío de puertos TCP sin transmisión de pantalla: ábrelo desde la tarjeta principal (ID o LAN), dispositivos recientes o una sesión activa sin captura ni codificación y sin activar pantalla de privacidad ni bloqueo al desconectar, con salto en caliente al escritorio remoto sin cortar túneles activos. La ventana dedicada guarda reglas por dispositivo, copia comandos SSH y abre el terminal nativo de forma segura. El host aplica por defecto Solo loopback (127.0.0.1) con protecciones SSRF, metadatos, DNS rebinding y puertos reservados, además de soporte para el servicio de Windows; la CLI añade tunnel -L y tunnel --stdio para OpenSSH ProxyCommand.",
+    "Estabilidad de latencia mejorada en WAN y Wi-Fi de bajo RTT: las ráfagas completas de 0 ms se reservan para LAN real (RTT <= 3 ms), mientras que los enlaces directos de 3–25 ms emplean micro-pacing de 1 ms y límites de ráfaga de 32 KB / 24 KB para evitar pérdidas por microrráfagas y picos de retransmisión de 180–482 ms.",
+    "Eliminado el efecto observador en macOS Direct-to-Display y métricas mejoradas: abrir el panel de rendimiento en modo Juego a pantalla completa ya no desactiva macOS Metal Direct-to-Display, mostrando en su lugar una tarjeta nativa ligera sin foco; la latencia de vídeo muestra ahora la mediana P50 resistente a picos con desglose de proceso+presentación e indicador Direct.",
+    "Anteriormente en 1.7.13-16",
     "Mejora integral de latencia ultrabaja para LAN y FPS: se corrigió el límite ALR que desactivaba ráfagas adaptativas y hundía el ritmo a 2,5 Mbps ante leves variaciones Wi-Fi; se activaron ráfagas sin espera, MTU DPLPMTUD dinámica, omisión de FEC sin pérdidas, optimizaciones en AMD AMF/NVENC, ruta rápida de recepción, desactivación de WGL VSync en modo juego en Windows, salida directa Metal en pantalla completa en macOS y cadencia DXGI de alta frecuencia.",
     "Gran aceleración de perforación NAT3 + NAT4: se corrigieron los tiempos de espera en relés congestionados (respaldo automático por señalización), pausas de 30 s por actualizaciones omitidas y conflictos bilaterales; se incorporó un motor por oleadas más denso, protección de 4 sockets contra falsos NAT lineales, ponderación 3:1 de la IP de salida preferida y preapertura asíncrona de sockets (100 % compatible con versiones anteriores).",
     "Transferencia directa de archivos desde la pantalla de inicio: abre el explorador remoto desde la tarjeta de conexión (ID y LAN) o dispositivos recientes sin abrir primero el escritorio remoto; pasa al escritorio completo en un clic sin reconectar, libera la sesión automáticamente al finalizar las transferencias y opera en el host sin captura, codificación, pantalla de privacidad ni bloqueo al desconectar.",
@@ -540,7 +576,11 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-16",
+    "Novidades da versão 1.7.13-17",
+    "Novo modo SSH e encaminhamento de portas TCP sem transmissão de tela: inicie o encaminhamento direto do cartão inicial (ID ou LAN), conexões recentes ou sessões ativas sem captura, codificação, tela de privacidade ou bloqueio ao desconectar, com upgrade imediato para área de trabalho remota sem derrubar túneis ativos. A janela dedicada salva regras por dispositivo, copia comandos SSH e abre o terminal nativo com segurança. O host usa por padrão Somente loopback (127.0.0.1) com proteção contra SSRF, metadados, DNS rebinding e portas reservadas, além de suporte ao serviço do Windows; a CLI adiciona tunnel -L e tunnel --stdio para OpenSSH ProxyCommand.",
+    "Picos de latência reduzidos em WAN e Wi-Fi de baixo RTT: rajadas sem espera (0 ms) ficam restritas à LAN real (RTT <= 3 ms), enquanto links diretos de 3–25 ms usam micro-pacing de 1 ms e tetos de rajada de 32 KB / 24 KB, eliminando picos esporádicos de retransmissão de 180–482 ms.",
+    "Eliminado o efeito observador no macOS Direct-to-Display e estatísticas aprimoradas: abrir o painel de desempenho no Modo Jogo em tela cheia não desativa mais o macOS Metal Direct-to-Display, exibindo um cartão nativo leve sem foco; a latência de vídeo agora exibe mediana P50 resistente a picos com divisão processamento+exibição e selo Direct.",
+    "Anteriormente na versão 1.7.13-16",
     "Atualização ponta a ponta de latência ultrabaixa para LAN e FPS: corrigido o limite ALR que desativava rajadas adaptativas e derrubava o ritmo para 2,5 Mbps com leve jitter Wi-Fi; ativadas rajadas sem espera, MTU DPLPMTUD dinâmica, dispensa de FEC sem perdas, otimizações em AMD AMF/NVENC, caminho rápido de recepção, desativação de WGL VSync no modo jogo do Windows, varredura direta Metal em tela cheia no macOS e ritmo DXGI de alta taxa.",
     "Grande aceleração na perfuração NAT3 + NAT4: corrigidos timeouts em relés congestionados (com fallback automático por sinalização), pausas de 30 s quando upgrades periódicos eram pulados e conflitos simultâneos; novo motor por ondas de maior densidade, proteção de 4 sockets contra falso NAT linear, ponderação 3:1 do IP de saída preferido e pré-abertura assíncrona de sockets (totalmente compatível com versões anteriores).",
     "Transferência de arquivos direta pela tela inicial: abra o navegador de arquivos remoto pelo cartão de conexão (ID e LAN) ou dispositivos recentes sem abrir a área de trabalho remota; alterne para a área de trabalho completa em um clique sem reconectar, libere sessões automaticamente após transferências ativas e execute o host sem captura, codificação, tela de privacidade ou bloqueio ao desconectar.",
@@ -600,7 +640,11 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-16 sürümündeki yenilikler",
+    "1.7.13-17 sürümündeki yenilikler",
+    "Ekransız SSH ve TCP bağlantı noktası yönlendirme modu eklendi: ana bağlantı kartından (cihaz kimliği ve LAN), son bağlantılardan veya etkin masaüstü/dosya oturumundan ekran yakalama, kodlama, gizlilik ekranı veya bağlantı kesme kilidi olmadan doğrudan port yönlendirme başlatın ve etkin tünelleri koparmadan tek tıkla uzak masaüstüne geçin. Özel pencere cihaz başına kuralları güvenle saklar, SSH komutlarını kopyalar ve yerel terminali güvenle açar. Ana bilgisayar varsayılan olarak Yalnızca Loopback (127.0.0.1) ilkesi, SSRF/meta veri/DNS rebinding/ayrılmış port koruması ve Windows hizmeti desteği sunar; CLI tarafına tunnel -L ve OpenSSH ProxyCommand için tunnel --stdio eklendi.",
+    "Düşük RTT WAN ve Wi-Fi bağlantılarında gecikme sıçramaları azaltıldı: 0 ms tam kare patlama gönderimi gerçek LAN (RTT <= 3 ms) için sınırlandırılırken, 3–25 ms doğrudan bağlantılarda 1 ms mikro dengeleme ve 32 KB / 24 KB patlama tavanı ile 180–482 ms yeniden iletim sıçramaları önlendi.",
+    "macOS Direct-to-Display gözlemci etkisi giderildi ve gecikme göstergesi iyileştirildi: tam ekran Oyun Modunda performans penceresini açmak artık macOS Metal Direct-to-Display donanım çıkışını kapatmıyor ve sağ üstte hafif yerel kart gösteriyor; video gecikmesi artık tek kare sıçramalarına dayanıklı P50 medyan, işleme+sunum ayrımı ve Direct göstergesi sunar.",
+    "1.7.13-16 önceki değişiklikler",
     "LAN ve FPS senaryoları için uçtan uca ultra düşük gecikme yükseltmesi: sağlıklı doğrudan bağlantılarda ALR’nin uyarlanabilir patlamaları kapatıp hafif Wi-Fi dalgalanmasında hızı 2,5 Mbps’ye düşürmesi giderildi; sıfır beklemeli patlama gönderimi, dinamik DPLPMTUD MTU, kayıpsız FEC atlama, AMD AMF/NVENC optimizasyonları, kayıpsız alım hızlı yolu ile Windows oyun modunda WGL VSync kapatma, macOS tam ekran Metal doğrudan tarama ve yüksek yenilemeli DXGI uyumu eklendi.",
     "NAT3 + NAT4 delme işlemlerinde büyük hızlanma: yoğun aktarıcıda anlaşma zaman aşımları (otomatik sinyalleşme yedeğiyle), atlanan periyodik yükseltmelerin 30 sn beklemesi ve çift taraflı çakışmalar düzeltildi; daha yoğun dalga tabanlı motor, 4 soketli sahte doğrusallık koruması, tercih edilen çıkış IP’si için 3:1 ağırlıklı zamanlama ve eşzamansız soket ön açma eklendi (eski sürümlerle tam uyumlu).",
     "Ana ekrandan doğrudan uzak dosya aktarımı: uzak masaüstünü açmadan ana bağlantı kartından (ID ve LAN) veya son cihazlardan uzak dosya gezginini başlatın; yeniden bağlanmadan tek tıkla uzak masaüstüne geçin, aktarımlar bitince oturumu otomatik kapatın ve sunucuda ekran yakalama, kodlama, gizlilik ekranı veya kilit tetiklemeden çalışın.",
@@ -660,7 +704,11 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-16",
+    "מה חדש בגרסה 1.7.13-17",
+    "נוסף מצב SSH והעברת פורטים (TCP) ללא שידור מסך: ניתן לפתוח העברת פורטים ישירות מכרטיס החיבור הראשי (מזהה מכשיר ו-LAN), חיבורים אחרונים או סשן פעיל ללא לכידת מסך, קידוד, מסך פרטיות או נעילה בניתוק, ולשדרג בלחיצה לשולחן עבודה מרוחק מבלי לנתק מנהרות פעילות. החלון הייעודי שומר חוקים לכל מכשיר, מעתיק פקודות SSH ומפעיל את הטרמינל המקומי בצורה מאובטחת. המארח מוגדר כברירת מחדל ל-Loopback בלבד (127.0.0.1) עם הגנות SSRF, מטא-דאטה, DNS rebinding ופורטים שמורים ותמיכה בשירות Windows; ל-CLI נוספו tunnel -L ו-tunnel --stdio עבור OpenSSH ProxyCommand.",
+    "צמצום קפיצות השהיה ברשתות WAN ו-Wi-Fi בעלות RTT נמוך: שליחת פרץ ללא המתנה (0 ms) הוגבלה לרשת LAN אמיתית (RTT <= 3 ms), ובחיבורים ישירים של 3–25 ms מופעלים מיקרו-החלקה של 1 ms ותקרות פרץ של 32 KB / 24 KB למניעת קפיצות שידור חוזר של 180–482 ms.",
+    "בוטלה השפעת הצופה ב-macOS Direct-to-Display ושודרגה תצוגת הביצועים: פתיחת חלון הסטטיסטיקה במסך מלא במצב משחק אינה מכבה עוד את macOS Metal Direct-to-Display ומציגה כרטיס מקומי קל בפינה הימנית העליונה; השהיית הווידאו מוצגת כעת כחציון P50 עמיד לקפיצות עם פירוט עיבוד+הצגה וסימון Direct.",
+    "קודם בגרסה 1.7.13-16",
     "שדרוג מקצה לקצה להשהיה אולטרה־נמוכה ב־LAN ו־FPS: תוקנה מגבלת ALR שכיבתה פרצי שידור והפילה את הקצב ל־2.5Mbps ברעד Wi-Fi קל; הופעלו שידור מיידי ללא המתנה, MTU דינמי מ־DPLPMTUD, דילוג FEC ללא אובדן, שיפורי AMD AMF/NVENC, נתיב קליטה מהיר, ביטול WGL VSync במצב משחק ב־Windows, סריקה ישירה ב־Metal במסך מלא ב־macOS וסנכרון DXGI לקצב רענון גבוה.",
     "האצה משמעותית בפריצת NAT3 + NAT4: תוקנו פסקי זמן במשא ומתן על ממסר עמוס (עם גיבוי אוטומטי באיתות), הפסקות של 30 שניות לאחר דילוג שדרוג והתנגשויות דו־צדדיות; שודרג מנוע גלים צפוף יותר עם הגנת 4 שקעים נגד זיהוי ליניארי שגוי, תזמון 3:1 ל־IP יוצא מועדף ופתיחת שקעים א־סינכרונית מראש (תאימות מלאה לגרסאות קודמות).",
     "העברת קבצים ישירה ממסך הבית: פתחו את סייר הקבצים המרוחק ישירות מכרטיס החיבור (ID ו־LAN) או מהמכשירים האחרונים בלי לפתוח תחילה שולחן עבודה מרוחק; מעבר בלחיצה אחת לשולחן העבודה ללא חיבור מחדש, שחרור אוטומטי בסיום העברות והפעלת מארח ללא לכידה, קידוד, מסך פרטיות או נעילה בניתוק.",
@@ -720,7 +768,11 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-16",
+    "Có gì mới trong phiên bản 1.7.13-17",
+    "Bổ sung chế độ SSH và chuyển tiếp cổng TCP không truyền màn hình: mở trực tiếp từ thẻ kết nối trang chủ (ID thiết bị và LAN), kết nối gần đây hoặc phiên điều khiển/truyền tệp mà không chụp màn hình, không mã hóa, không kích hoạt màn hình riêng tư hay khóa khi ngắt kết nối, đồng thời hỗ trợ chuyển nóng sang màn hình từ xa mà không làm đứt tunnel đang chạy. Cửa sổ chuyên dụng lưu quy tắc theo từng thiết bị, sao chép lệnh SSH và mở terminal gốc an toàn. Máy đích mặc định chính sách Chỉ cục bộ (127.0.0.1) kèm bảo vệ SSRF, metadata, DNS rebinding, cổng dành riêng và hỗ trợ dịch vụ Windows; CLI bổ sung tunnel -L và tunnel --stdio cho OpenSSH ProxyCommand.",
+    "Giảm các đỉnh trễ video trên mạng WAN và Wi-Fi có RTT thấp: giới hạn phát dồn 0 ms cho mạng LAN thực sự (RTT <= 3 ms), còn kết nối trực tiếp 3–25 ms dùng điều tiết vi mô 1 ms và trần phát dồn 32 KB / 24 KB nhằm triệt tiêu các đỉnh truyền lại 180–482 ms do mất gói cục bộ.",
+    "Khắc phục hiệu ứng quan sát trên macOS Direct-to-Display và nâng cấp hiển thị độ trễ: mở bảng hiệu năng trong Chế độ Trò chơi toàn màn hình không còn tắt macOS Metal Direct-to-Display mà hiển thị thẻ nổi gốc gọn nhẹ ở góc trên phải; độ trễ video nay hiển thị trung vị P50 chống nhiễu kèm phân tách xử lý+hiển thị và dấu hiệu Direct.",
+    "Trước đó trong bản 1.7.13-16",
     "Nâng cấp toàn trình độ trễ siêu thấp cho mạng LAN và FPS: khắc phục lỗi ALR tắt chế độ phát đột biến và ép tốc độ xuống 2,5 Mbps khi Wi-Fi dao động nhẹ; bật phát trọn khung không trễ, MTU động theo DPLPMTUD, bỏ qua FEC khi không mất gói, tối ưu AMD AMF/NVENC, luồng nhận nhanh không mất gói, tắt WGL VSync ở chế độ game trên Windows, quét trực tiếp Metal toàn màn hình trên macOS và căn nhịp DXGI tần số quét cao.",
     "Tăng tốc vượt bậc đục lỗ NAT3 + NAT4: khắc phục hết thời gian thương lượng qua relay nghẽn (tự chuyển dự phòng qua signaling), khoảng lặng 30 giây do bỏ qua nâng cấp định kỳ và xung đột hai đầu; nâng cấp bộ máy theo đợt mật độ cao, chống nhận nhầm NAT tuyến tính bằng 4 socket, lập lịch trọng số 3:1 theo IP ra ưu tiên và mở trước socket bất đồng bộ (tương thích hoàn toàn bản cũ).",
     "Truyền tệp trực tiếp từ màn hình chính: mở trình duyệt tệp từ xa ngay từ thẻ kết nối (ID và LAN) hoặc thiết bị gần đây mà không cần mở màn hình điều khiển trước; chuyển sang điều khiển màn hình chỉ với một cú nhấp không cần kết nối lại, tự ngắt phiên khi đóng cửa sổ sau khi hoàn tất truyền và giữ máy bị điều khiển không ghi hình, không mã hóa, không bật màn hình riêng tư hay khóa máy.",
