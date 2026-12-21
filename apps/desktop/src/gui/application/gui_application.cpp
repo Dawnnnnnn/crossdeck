@@ -1424,6 +1424,9 @@ struct GuiApplication::StreamView {
     FirstFrameRetry::Clock::time_point visible_since = FirstFrameRetry::Clock::now();
 #if defined(__APPLE__)
     bool titlebar_ready = false;
+    bool was_fullscreen = false;
+    std::chrono::steady_clock::time_point fullscreen_entered_at{};
+    std::chrono::steady_clock::time_point top_exit_overlay_until{};
 #elif defined(__linux__) && !defined(__OHOS__)
     WindowDragState drag;
 #endif
@@ -1434,6 +1437,13 @@ struct GuiApplication::StreamView {
     }
     void Hide() {
       frame->visible = false;
+      presenter.SetDirectScanoutAllowed(false);
+      presenter.SetLowLatencyMode(false);
+#if defined(__APPLE__)
+      was_fullscreen = false;
+      fullscreen_entered_at = {};
+      top_exit_overlay_until = {};
+#endif
       presenter.Detach();
       DetachCursor();
       window->hide();
@@ -1493,6 +1503,9 @@ struct GuiApplication::StreamView {
   slint::SharedString titlebar_open_help;
   bool titlebar_can_open = false;
   int titlebar_selection = -1;
+  std::chrono::steady_clock::time_point game_mode_enabled_at{};
+  std::chrono::steady_clock::time_point game_mouse_activated_at{};
+  std::chrono::steady_clock::time_point drop_error_until{};
 #endif
   std::future<std::shared_ptr<unlock::SavedPassword>> unlock_lookup;
   std::string lookup_nonce;
@@ -1643,11 +1656,169 @@ struct GuiApplication::StreamView {
     window->set_native_cursor_transparent(false);
   }
 
+  void ShowDropError(const slint::SharedString& message) {
+#if defined(__APPLE__)
+    drop_error_until =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(5500);
+    presenter.SetDirectScanoutAllowed(false);
+#endif
+    window->invoke_show_drop_error(message);
+  }
+
+  void ResetPresentationModes() {
+    presenter.SetDirectScanoutAllowed(false);
+    presenter.SetLowLatencyMode(false);
+    for (auto& [_, display] : display_windows) {
+      display.presenter.SetDirectScanoutAllowed(false);
+      display.presenter.SetLowLatencyMode(false);
+    }
+  }
+
+  void SyncDisplayPresentationModes(DisplayWindow& display, bool connected,
+                                    bool game_mode_enabled) {
+    auto& native = display.window->window();
+    const bool visible =
+        display.frame && display.frame->visible.load() &&
+        native.is_visible() && !native.is_minimized();
+    const bool display_ready =
+        connected && visible && !waiting_for_peer &&
+        display.window->get_has_frame() &&
+        display.window->get_display_status().empty();
+    display.presenter.SetLowLatencyMode(display_ready && game_mode_enabled);
+
+    bool direct_scanout = false;
+#if defined(__APPLE__)
+    const auto now = std::chrono::steady_clock::now();
+    constexpr auto kDisplayExitIntroDelay = std::chrono::milliseconds(3400);
+    constexpr auto kDisplayExitHoverReleaseDelay = std::chrono::milliseconds(500);
+    constexpr float kDisplayExitTopGuardPoints = 48.0f;
+    void* appkit_view = native.appkit_view();
+    const bool fullscreen =
+        display.window->get_fullscreen_enabled() &&
+        appkit_view != nullptr &&
+        IsStreamWindowFullscreen(appkit_view) &&
+        !IsStreamWindowFullscreenTransitioning(appkit_view);
+    if (!fullscreen) {
+      display.was_fullscreen = false;
+      display.fullscreen_entered_at = {};
+      display.top_exit_overlay_until = {};
+    } else {
+      if (!display.was_fullscreen) {
+        display.was_fullscreen = true;
+        display.fullscreen_entered_at = now;
+      }
+      float pointer_x = 0.0f;
+      float pointer_y = 0.0f;
+      if (GetMacStreamPointerPosition(appkit_view, pointer_x, pointer_y) &&
+          pointer_y <= kDisplayExitTopGuardPoints) {
+        display.top_exit_overlay_until = now + kDisplayExitHoverReleaseDelay;
+      }
+      const bool intro_cleared =
+          display.fullscreen_entered_at != std::chrono::steady_clock::time_point{} &&
+          now - display.fullscreen_entered_at >= kDisplayExitIntroDelay;
+      const bool top_exit_active =
+          display.top_exit_overlay_until != std::chrono::steady_clock::time_point{} &&
+          now < display.top_exit_overlay_until;
+      const bool slint_cursor_visible =
+          (display.window->get_native_cursor_wants_bitmap() &&
+           !display.window->get_native_cursor_active()) ||
+          (!display.window->get_control_enabled() &&
+           display.window->get_host_cursor().valid);
+      direct_scanout =
+          display_ready &&
+          display.window->get_native_video_enabled() &&
+          display.window->get_video_area_top() <= 0.5f &&
+          display.window->get_window_active() &&
+          IsStreamWindowActive(appkit_view) &&
+          intro_cleared &&
+          !top_exit_active &&
+          !slint_cursor_visible;
+    }
+#endif
+    display.presenter.SetDirectScanoutAllowed(direct_scanout);
+  }
+
+  void SyncPresentationModes() {
+    const auto& props = session;
+    const bool connected = props && !props->closing_ &&
+        props->connection_status_.load() == MiniRtcConnectionConnected;
+    const bool visible = Visible();
+    const bool game_mode_enabled = window->get_game_mode_enabled();
+    const bool low_latency_mode =
+        connected && visible && !waiting_for_peer && game_mode_enabled;
+    presenter.SetLowLatencyMode(low_latency_mode);
+
+    bool main_direct_scanout = false;
+#if defined(__APPLE__)
+    const auto now = std::chrono::steady_clock::now();
+    constexpr auto kGameModeHintClearDelay = std::chrono::milliseconds(3600);
+    constexpr auto kControlCollapseClearDelay = std::chrono::milliseconds(400);
+    const bool game_mouse_active = window->get_game_mouse_active();
+    const bool game_hint_cleared =
+        game_mode_enabled_at != std::chrono::steady_clock::time_point{} &&
+        now - game_mode_enabled_at >= kGameModeHintClearDelay;
+    const bool control_collapse_cleared =
+        game_mouse_activated_at != std::chrono::steady_clock::time_point{} &&
+        now - game_mouse_activated_at >= kControlCollapseClearDelay;
+    const bool drop_error_active =
+        drop_error_until != std::chrono::steady_clock::time_point{} &&
+        now < drop_error_until;
+    const bool has_slint_cursor =
+        window->get_game_cursor_x() >= 0.0f ||
+        window->get_remote_cursor_over_frame() ||
+        window->get_sensitivity_capture_active();
+    const bool has_slint_overlay =
+        window->get_modal_visible() ||
+        window->get_local_input_active() ||
+        window->get_video_menu_open() ||
+        window->get_stats_visible() ||
+        window->get_file_transfer_visible() ||
+        window->get_disconnect_lock_pending() ||
+        window->get_microphone_setup_needed() ||
+        window->get_view_only() ||
+        !window->get_service_warning().empty() ||
+        !window->get_video_warning().empty() ||
+        window->get_native_display_hint_x() >= 0.0f ||
+        drop_error_active ||
+        has_slint_cursor;
+    void* appkit_view = window->window().appkit_view();
+    main_direct_scanout =
+        connected &&
+        visible &&
+        !waiting_for_peer &&
+        window->get_native_video_enabled() &&
+        window->get_has_frame() &&
+        window->get_status_text().empty() &&
+        window->get_recovery_text().empty() &&
+        window->get_receiving_text().empty() &&
+        window->get_fullscreen_enabled() &&
+        !window->get_fullscreen_transitioning() &&
+        window->get_video_area_top() <= 0.5f &&
+        window->get_window_active() &&
+        appkit_view != nullptr &&
+        IsStreamWindowFullscreen(appkit_view) &&
+        !IsStreamWindowFullscreenTransitioning(appkit_view) &&
+        IsStreamWindowActive(appkit_view) &&
+        game_mode_enabled &&
+        game_mouse_active &&
+        !game_exit_requested &&
+        game_hint_cleared &&
+        control_collapse_cleared &&
+        !has_slint_overlay;
+#endif
+    presenter.SetDirectScanoutAllowed(main_direct_scanout);
+
+    for (auto& [_, display] : display_windows) {
+      SyncDisplayPresentationModes(display, connected, game_mode_enabled);
+    }
+  }
+
   ~StreamView() {
 #ifndef __OHOS__
     if (sensitivity_capture == SensitivityCapture::Active)
       window->window().set_relative_mouse_capture(false);
 #endif
+    ResetPresentationModes();
     for (auto& [_, display] : display_windows) display.Hide();
     session->display_windows_.Reset();
     DetachNativeCursor();
@@ -2320,6 +2491,7 @@ void GuiApplication::InitializeUi() {
     // SyncPointerShift can drain the keyboard in the middle of a button
     // press. Finish that input before releasing the captured mouse.
     view->game_exit_requested = true;
+    view->presenter.SetDirectScanoutAllowed(false);
     return true;
   });
   drain_keyboard_ = std::make_shared<std::function<void()>>([this] {
@@ -3724,7 +3896,12 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     ReleasePressedMouseButtons();
     view.window->invoke_reset_pressed_input();
     ResetPointerMotion();
+#if defined(__APPLE__)
+    view.game_mode_enabled_at = std::chrono::steady_clock::now();
+    view.game_mouse_activated_at = {};
+#endif
     view.window->set_game_mode_enabled(true);
+    view.SyncPresentationModes();
   });
   stream->on_capture_game_mouse([this, &view](float x, float y) {
     if (!AcceptStreamInput(view) || !view.window->get_game_mode_enabled() ||
@@ -3734,13 +3911,17 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     FlushPointerMove();
     if (!view.window->window().set_relative_mouse_capture(true)) {
       EndGameMouse(view);
-      view.window->invoke_show_drop_error(UiText(localization::Literal(
+      view.ShowDropError(UiText(localization::Literal(
           "无法捕获游戏鼠标", localization_language_index_)));
       return;
     }
     view.game_motion = {};
     view.next_game_mouse_send = {};
+#if defined(__APPLE__)
+    view.game_mouse_activated_at = std::chrono::steady_clock::now();
+#endif
     view.window->set_game_mouse_active(true);
+    view.SyncPresentationModes();
     UpdateRelativeMouseTimer();
   });
 #endif
@@ -3752,7 +3933,10 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       view.sensitivity_motion = {};
     }
   });
-  stream->on_native_cursor_changed([&view] { view.SyncNativeCursor(); });
+  stream->on_native_cursor_changed([&view] {
+    view.SyncNativeCursor();
+    view.SyncPresentationModes();
+  });
   stream->on_place_control_pointer([&view](float x, float y) {
     return PlaceStreamControlPointer(view.window->window(), x, y);
   });
@@ -3858,6 +4042,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     DragWindow(view.window, phase, x, y, view.drag);
   });
   stream->on_minimize_stream_window([&view] {
+    view.ResetPresentationModes();
     view.ObserveWindowState();
 #if defined(__APPLE__)
     MinimizeMacStreamWindow(view.window->window().appkit_view());
@@ -3926,7 +4111,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       const auto message = action.to_json();
       if (MiniRtcSendReliableDataFrame(props->peer_, message.data(), message.size(),
                                       channel.c_str()) == 0) return true;
-      view.window->invoke_show_drop_error(UiText(localization::Literal(
+      view.ShowDropError(UiText(localization::Literal(
           "指令发送失败，请重试", localization_language_index_)));
       return false;
     };
@@ -4074,7 +4259,15 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
         const auto message = UiText(localization::Literal(
             "无法发送到此位置，请在文件管理器中选择目标目录。", localization_language_index_));
         const auto remote = RemoteFilePoint(*session, *point);
-        if (!remote) { stream->invoke_show_drop_error(message); return; }
+        if (!remote) {
+          if (auto* stream_view = FindStreamView(session->remote_id_);
+              stream_view && &*stream_view->window == &*stream) {
+            stream_view->ShowDropError(message);
+          } else {
+            stream->invoke_show_drop_error(message);
+          }
+          return;
+        }
         const auto [screen_x, screen_y] = *remote;
         // Winit delivers one event per path. Resolve the destination once for
         // all paths in this native drop, independent of later pointer motion.
@@ -4095,9 +4288,17 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
                   FindRemoteSession(session->remote_id_) != session) return;
             }
 #endif
-            const auto error = [window, message] {
-              slint::invoke_from_event_loop([window, message] {
-                if (const auto target = window.lock()) (*target)->invoke_show_drop_error(message);
+            const auto error = [this, window, id = session->remote_id_, message] {
+              slint::invoke_from_event_loop([this, window, id, message] {
+                if (exit_ || !ui_) return;
+                if (const auto target = window.lock()) {
+                  if (auto* stream_view = FindStreamView(id);
+                      stream_view && &*stream_view->window == &**target) {
+                    stream_view->ShowDropError(message);
+                  } else {
+                    (*target)->invoke_show_drop_error(message);
+                  }
+                }
               });
             };
             if (!transfers_.CopyToPoint(session->remote_id_, std::move(batch->paths),
@@ -6224,6 +6425,7 @@ void GuiApplication::SetStreamKeyboardFocus(StreamView& view, bool focused, int 
       UpdateStreamKeyboardFocus(false, local_ui, focus_on_stream_window_,
           [this](bool preserve_local_ui) { ReleaseControl(preserve_local_ui); });
     }
+    view.SyncPresentationModes();
     return;
   }
   if (focus_on_stream_window_ && owns_input) {
@@ -6552,6 +6754,7 @@ void GuiApplication::SyncStreamCursor(StreamView& view) {
     SyncWindowCursor(window, display.native_cursor_window, bitmap.get(), id);
   }
   SyncGameCursorPosition(view);
+  view.SyncPresentationModes();
 }
 
 void GuiApplication::SyncGameCursorPosition(StreamView& view) {
@@ -6609,6 +6812,7 @@ void GuiApplication::SyncStreamWindows() {
     }
     if (ui_->gallery_control_id.empty() && controlled_remote_id_ == it->first)
       ReleaseControl();
+    it->second.ResetPresentationModes();
     if (!it->second.display_windows.empty()) {
       for (auto& [_, display] : it->second.display_windows) display.Hide();
       SyncDisplayWindows(it->second);
@@ -6644,6 +6848,7 @@ void GuiApplication::SyncStreamLiveness(StreamView& view) {
   if (state == State::Waiting) {
     if (!view.waiting_for_peer) {
       view.waiting_for_peer = true;
+      view.ResetPresentationModes();
       if (controlled_remote_id_ == id) ReleaseControl();
       // Re-arm the normal keyframe retries even though the old image is cached.
       stream->set_has_frame(false);
@@ -6753,7 +6958,9 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
 
 void GuiApplication::SetStreamFullscreen(StreamView& view, bool fullscreen) {
   auto& stream = view.window;
-#if !defined(__APPLE__)
+#if defined(__APPLE__)
+  view.presenter.SetDirectScanoutAllowed(false);
+#else
   stream->set_fullscreen_enabled(fullscreen);
 #endif
   auto& window = stream->window();
@@ -6861,6 +7068,7 @@ void GuiApplication::BindDisplayWindowInput(StreamView& view, int slot) {
   window->on_toggle_fullscreen([&display] {
     auto& native = display.window->window();
 #if defined(__APPLE__)
+    display.presenter.SetDirectScanoutAllowed(false);
     ToggleMacDisplayWindowFullscreen(native.appkit_view());
 #else
     native.set_fullscreen(!native.is_fullscreen());
@@ -6884,18 +7092,29 @@ void GuiApplication::BindDisplayWindowInput(StreamView& view, int slot) {
   window->on_close_stream_window([&display] { display.Hide(); });
 #endif
   window->window().on_close_requested([&display] {
+    display.presenter.SetDirectScanoutAllowed(false);
+    display.presenter.SetLowLatencyMode(false);
     display.DetachCursor();
     return slint::CloseRequestResponse::HideWindow;
   });
   window->on_native_cursor_changed([&view, &display] {
     SyncWindowCursor(display.window, display.native_cursor_window,
                      view.native_cursor_bitmap.get(), view.native_cursor_image_id);
+    view.SyncPresentationModes();
   });
   window->on_keyboard_focus_changed([this, &view, slot](bool focused) {
     SetStreamKeyboardFocus(view, focused, slot);
   });
   window->on_pointer_input([this, &view, slot](slint::PointerEventButton button,
       slint::PointerEventKind kind, float x, float y, bool shift) {
+#if defined(__APPLE__)
+    if (auto it = view.display_windows.find(slot);
+        it != view.display_windows.end() && y <= 48.0f) {
+      it->second.top_exit_overlay_until =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+      it->second.presenter.SetDirectScanoutAllowed(false);
+    }
+#endif
     if (kind == slint::PointerEventKind::Cancel) {
       if (controlled_remote_id_ == view.session->remote_id_ && ui_->input_display == slot)
         ReleasePressedMouseButtons();
@@ -7050,7 +7269,11 @@ void GuiApplication::SyncDisplayWindows(StreamView& view) {
       display.window->set_native_cursor_active(false);
       display.window->set_native_cursor_transparent(false);
     }
-    if (!visible) continue;
+    if (!visible) {
+      display.presenter.SetDirectScanoutAllowed(false);
+      display.presenter.SetLowLatencyMode(false);
+      continue;
+    }
     requested.push_back(slot);
     std::unique_lock lock(frame.mutex, std::try_to_lock);
     if (!lock) continue;
@@ -7204,12 +7427,27 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
 #elif defined(__APPLE__)
   if (view.chrome_attempts > 0) {
     if (ConfigureStreamWindowLiveResize(stream->window().appkit_view(),
-            [weak = slint::ComponentWeakHandle(stream), session = std::weak_ptr(props)](bool active) {
+            [this, weak = slint::ComponentWeakHandle(stream), session = std::weak_ptr(props)](bool active) {
               if (auto handle = weak.lock()) {
                 (*handle)->set_fullscreen_transitioning(active);
-                if (!active) {
+                if (active) {
+                  if (!exit_) {
+                    if (auto props = session.lock()) {
+                      if (auto* stream_view = FindStreamView(props->remote_id_);
+                          stream_view && &*stream_view->window == &**handle)
+                        stream_view->presenter.SetDirectScanoutAllowed(false);
+                    }
+                  }
+                } else {
                   StreamView::ApplyMacWindowState(**handle);
-                  if (auto props = session.lock()) props->frame_dirty_.store(true);
+                  if (auto props = session.lock()) {
+                    props->frame_dirty_.store(true);
+                    if (!exit_) {
+                      if (auto* stream_view = FindStreamView(props->remote_id_);
+                          stream_view && &*stream_view->window == &**handle)
+                        stream_view->SyncPresentationModes();
+                    }
+                  }
                 }
                 return (*handle)->get_native_video_enabled();
               }
@@ -7283,6 +7521,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   stream->set_other_controllers_connected(other_controllers);
   stream->set_disconnect_lock_pending(lock_pending);
   if (lock_result == true) {
+    view.ResetPresentationModes();
     DisconnectSession(props->remote_id_);
     return;
   }
@@ -7348,10 +7587,10 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   stream->set_mouse_control_enabled(props->control_mouse_);
   stream->set_view_only(props->view_only_);
   if (props->toolbar_save_failed_.exchange(false))
-    stream->invoke_show_drop_error(UiText(
+    view.ShowDropError(UiText(
         localization::Literal("保存失败，请重试", localization_language_index_)));
   if (visible && props->password_save_failed_ && !props->password_save_warning_shown_) {
-    stream->invoke_show_drop_error(UiText(localization::Literal(
+    view.ShowDropError(UiText(localization::Literal(
         "无法保存密码，请检查系统凭据库后重试。", localization_language_index_)));
     props->password_save_warning_shown_ = true;
   }
@@ -7598,14 +7837,21 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   }
   stream->set_stats_connection_latency(UiText(connection_latency));
   if (refresh_latency) {
-    LOG_DEBUG("Latency stats: remote={} video_ms={} video_samples={} video_endpoint={} "
+    LOG_DEBUG("Latency stats: remote={} video_ms={} processing_ms={} present_ms={} "
+              "commit_to_present_ms={} video_samples={} video_endpoint={} "
               "rtt_raw_ms={} rtt_display_ms={}",
-              props->remote_id_, latency ? latency->average_ms : -1,
+              props->remote_id_, latency ? latency->TotalE2eMs() : -1.0,
+              (latency && latency->HasPresentBreakdown()) ? latency->ProcessingMs() : -1.0,
+              (latency && latency->HasPresentBreakdown()) ? latency->PresentMs() : -1.0,
+              (latency && latency->HasCommitToPresentBreakdown())
+                  ? latency->CommitToPresentMs()
+                  : -1.0,
               latency ? latency->samples : 0,
               !latency ? "unavailable" : latency->estimated ? "estimated" : "presented",
               net.rtt_ms,
               display_rtt.value_or(-1));
   }
+  view.SyncPresentationModes();
 }
 
 void GuiApplication::SyncSessionVideoStats() {
@@ -9635,10 +9881,20 @@ void GuiApplication::FinishFileDrag(StreamView& view) {
   }
   if (!drag->handed_off || !drag->drop_target.valid()) return;
   view.file_drag.reset();
-  auto error = [weak = slint::ComponentWeakHandle(view.window), language = localization_language_index_] {
-    slint::invoke_from_event_loop([weak, language] {
-      if (auto target = weak.lock()) (*target)->invoke_show_drop_error(UiText(localization::Literal(
-          "无法发送到此位置，请在文件管理器中选择目标目录。", language)));
+  auto error = [this, weak = slint::ComponentWeakHandle(view.window),
+                id = view.session->remote_id_, language = localization_language_index_] {
+    slint::invoke_from_event_loop([this, weak, id, language] {
+      if (exit_ || !ui_) return;
+      if (auto target = weak.lock()) {
+        const auto message = UiText(localization::Literal(
+            "无法发送到此位置，请在文件管理器中选择目标目录。", language));
+        if (auto* stream_view = FindStreamView(id);
+            stream_view && &*stream_view->window == &**target) {
+          stream_view->ShowDropError(message);
+        } else {
+          (*target)->invoke_show_drop_error(message);
+        }
+      }
     });
   };
   if (!transfers_.DownloadDrop(view.session->remote_id_, std::move(*drag->paths), std::move(drag->drop_target), error))
@@ -9881,6 +10137,10 @@ void GuiApplication::EndGameMouse(StreamView& view) {
   if (!view.window->get_game_mode_enabled()) return;
   view.game_exit_requested = false;
   view.next_game_mouse_send = {};
+#if defined(__APPLE__)
+  view.game_mode_enabled_at = {};
+  view.game_mouse_activated_at = {};
+#endif
   view.window->set_game_mode_enabled(false);
   if (view.window->get_game_mouse_active()) {
     if (controlled_remote_id_ == view.session->remote_id_ && ui_->gallery_control_id.empty())
@@ -9891,6 +10151,7 @@ void GuiApplication::EndGameMouse(StreamView& view) {
 #endif
   }
   view.window->invoke_reset_pressed_input();
+  view.SyncPresentationModes();
 #ifndef __OHOS__
   UpdateRelativeMouseTimer();
 #endif
