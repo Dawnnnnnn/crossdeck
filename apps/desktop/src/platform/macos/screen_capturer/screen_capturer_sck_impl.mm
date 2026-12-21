@@ -316,7 +316,7 @@ class ScreenCapturerSckImpl : public ScreenCapturerSckBackend {
   MacRemoteAppWindowState window_state_{};
   Clock::time_point last_window_bounds_poll_{};
 
-  void HandleWindowClosedLocked(SCStream*& stream_to_stop,
+  void HandleWindowClosedLocked(SCStream *__strong& stream_to_stop,
                                 cb_desktop_data& callback_to_notify);
 };
 
@@ -1054,7 +1054,7 @@ bool ScreenCapturerSckImpl::GetWindowState(
 }
 
 void ScreenCapturerSckImpl::HandleWindowClosedLocked(
-    SCStream*& stream_to_stop, cb_desktop_data& callback_to_notify) {
+    SCStream *__strong& stream_to_stop, cb_desktop_data& callback_to_notify) {
   const bool first_close = !window_state_.closed;
   window_state_.closed = true;
   window_state_.minimized = false;
