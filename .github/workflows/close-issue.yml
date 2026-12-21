@@ -1,66 +1,231 @@
-name: Close Inactive Issues
+name: Auto Close Fixed Issues
 
 on:
+  schedule:
+    # Run every 6 hours on the default branch (dev).
+    - cron: '0 */6 * * *'
+  issue_comment:
+    types: [created]
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Log planned actions without commenting or closing issues'
+        type: boolean
+        required: false
+        default: false
+      inactive_days:
+        description: 'Days without user feedback before auto-closing (default: 5)'
+        type: string
+        required: false
+        default: '5'
 
 permissions:
   issues: write
-  pull-requests: write
   contents: read
 
+concurrency:
+  group: auto-close-fixed-issues
+  cancel-in-progress: false
+
+env:
+  AWAITING_LABEL: awaiting-verification
+
 jobs:
-  close_inactive_issues:
+  cancel_on_user_feedback:
+    name: Cancel Auto-Close on User Reply
+    if: github.event_name == 'issue_comment' && !github.event.issue.pull_request && github.event.issue.state == 'open'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Check inactive issues and close them
+      - name: Remove awaiting-verification label when a user replies
         uses: actions/github-script@v7
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           script: |
-            const inactivePeriod = 7 * 24 * 60 * 60 * 1000; // 7 days
-            const now = Date.now();
+            const labelName = process.env.AWAITING_LABEL;
+            const issue = context.payload.issue;
+            const comment = context.payload.comment;
 
-            // paginate through all open issues (listForRepo also returns PRs)
+            const hasLabel = (issue.labels || []).some((l) => l.name === labelName);
+            if (!hasLabel) {
+              console.log(`Issue #${issue.number} does not have "${labelName}"; nothing to do.`);
+              return;
+            }
+
+            const user = comment.user;
+            const isBot = !user || user.type === 'Bot' || user.login.endsWith('[bot]');
+            const isMaintainer =
+              !isBot && ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(comment.author_association);
+
+            if (isBot || isMaintainer) {
+              console.log(
+                `Comment by ${user ? user.login : 'unknown'} (${comment.author_association}) on #${issue.number} is maintainer/bot; keeping "${labelName}".`
+              );
+              return;
+            }
+
+            console.log(
+              `User ${user.login} (${comment.author_association}) replied on #${issue.number}; removing "${labelName}" to cancel auto-close.`
+            );
+            try {
+              await github.rest.issues.removeLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                name: labelName,
+              });
+            } catch (err) {
+              if (err.status !== 404) throw err;
+            }
+
+  close_fixed_issues:
+    name: Close Fixed Issues After 5 Days Without Feedback
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check awaiting-verification issues and close after 5 days
+        uses: actions/github-script@v7
+        env:
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          INACTIVE_DAYS: ${{ inputs.inactive_days || '5' }}
+        with:
+          script: |
+            const labelName = process.env.AWAITING_LABEL;
+            const dryRun = process.env.DRY_RUN === 'true';
+            const inactiveDays = Number(process.env.INACTIVE_DAYS || '5');
+            if (!Number.isFinite(inactiveDays) || inactiveDays <= 0) {
+              throw new Error(`Invalid inactive_days: ${process.env.INACTIVE_DAYS}`);
+            }
+
+            const inactivePeriodMs = inactiveDays * 24 * 60 * 60 * 1000;
+            const now = Date.now();
+            const { owner, repo } = context.repo;
+
+            const isBot = (c) =>
+              !c.user || c.user.type === 'Bot' || c.user.login.endsWith('[bot]');
+            const isMaintainer = (c) =>
+              !isBot(c) && ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(c.author_association);
+
             const issues = await github.paginate(github.rest.issues.listForRepo, {
-              owner: context.repo.owner,
-              repo: context.repo.repo,
+              owner,
+              repo,
               state: 'open',
+              labels: labelName,
+              per_page: 100,
             });
 
+            console.log(
+              `Found ${issues.length} open item(s) with label "${labelName}" (threshold=${inactiveDays}d, dry_run=${dryRun}).`
+            );
+
             for (const issue of issues) {
-              // skip pull requests (they are also returned by listForRepo)
               if (issue.pull_request) continue;
 
-              // skip labeled issues
-              if (issue.labels.length > 0) {
-                console.log(`Skipping issue #${issue.number} (Has labels).`);
+              const [comments, events] = await Promise.all([
+                github.paginate(github.rest.issues.listComments, {
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  per_page: 100,
+                }),
+                github.paginate(github.rest.issues.listEvents, {
+                  owner,
+                  repo,
+                  issue_number: issue.number,
+                  per_page: 100,
+                }),
+              ]);
+
+              let labeledAt = 0;
+              for (const ev of events) {
+                if (ev.event === 'labeled' && ev.label && ev.label.name === labelName) {
+                  const ts = new Date(ev.created_at).getTime();
+                  if (ts > labeledAt) labeledAt = ts;
+                }
+              }
+
+              let lastMaintainerCommentAt = 0;
+              let lastUserCommentAt = 0;
+              for (const c of comments) {
+                if (isBot(c)) continue;
+                const ts = new Date(c.created_at).getTime();
+                if (isMaintainer(c)) {
+                  if (ts > lastMaintainerCommentAt) lastMaintainerCommentAt = ts;
+                } else {
+                  if (ts > lastUserCommentAt) lastUserCommentAt = ts;
+                }
+              }
+
+              // Self-heal if a user commented after the label was applied and the
+              // issue_comment event was missed.
+              if (labeledAt > 0 && lastUserCommentAt > labeledAt) {
+                console.log(
+                  `#${issue.number}: user commented after "${labelName}" was applied; removing label instead of closing (dry_run=${dryRun}).`
+                );
+                if (!dryRun) {
+                  try {
+                    await github.rest.issues.removeLabel({
+                      owner,
+                      repo,
+                      issue_number: issue.number,
+                      name: labelName,
+                    });
+                  } catch (err) {
+                    if (err.status !== 404) throw err;
+                  }
+                }
                 continue;
               }
 
-              // last activity time = the issue's own updated_at, which is
-              // refreshed on comments, labels, etc. This avoids relying on
-              // fetching comments and is accurate even when comments are edited.
-              const lastActivityTime = new Date(issue.updated_at).getTime();
+              // Anchor timer to the latest maintainer fix reply if it came after the
+              // last user comment (so retroactively labeling an already-replied issue
+              // preserves the real reply date); otherwise anchor to when the label was added.
+              const anchorTime =
+                lastMaintainerCommentAt > 0 && lastMaintainerCommentAt >= lastUserCommentAt
+                  ? lastMaintainerCommentAt
+                  : labeledAt || new Date(issue.updated_at).getTime();
 
-              // check inactivity
-              if (now - lastActivityTime > inactivePeriod) {
-                console.log(`Closing inactive issue: #${issue.number} (No activity for 7 days)`);
+              const elapsedMs = now - anchorTime;
+              const elapsedDays = (elapsedMs / (24 * 60 * 60 * 1000)).toFixed(2);
+              const anchorIso = new Date(anchorTime).toISOString();
 
-                await github.rest.issues.createComment({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: issue.number,
-                  body: "This issue has been automatically closed due to inactivity for 7 days."
-                });
+              if (elapsedMs >= inactivePeriodMs) {
+                console.log(
+                  `#${issue.number}: ${elapsedDays}d >= ${inactiveDays}d since ${anchorIso} -> closing as completed (dry_run=${dryRun}).`
+                );
+                if (!dryRun) {
+                  await github.rest.issues.createComment({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    body:
+                      `该问题已发布修复版本，且超过 ${inactiveDays} 天未收到新的反馈，现自动关闭此 Issue（标记为已完成）。\n\n` +
+                      '如果更新到最新版本后仍能复现，或遇到其他相关问题，欢迎直接在本 Issue 下回复或重新提交新 Issue，我们会继续跟进。',
+                  });
 
-                await github.rest.issues.update({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  issue_number: issue.number,
-                  state: 'closed',
-                });
+                  try {
+                    await github.rest.issues.removeLabel({
+                      owner,
+                      repo,
+                      issue_number: issue.number,
+                      name: labelName,
+                    });
+                  } catch (err) {
+                    if (err.status !== 404) throw err;
+                  }
+
+                  await github.rest.issues.update({
+                    owner,
+                    repo,
+                    issue_number: issue.number,
+                    state: 'closed',
+                    state_reason: 'completed',
+                  });
+                }
               } else {
-                console.log(`Skipping issue #${issue.number} (Active within 7 days).`);
+                const remainingDays = ((inactivePeriodMs - elapsedMs) / (24 * 60 * 60 * 1000)).toFixed(2);
+                console.log(
+                  `#${issue.number}: ${elapsedDays}d elapsed since ${anchorIso} (${remainingDays}d remaining); keeping open.`
+                );
               }
             }
