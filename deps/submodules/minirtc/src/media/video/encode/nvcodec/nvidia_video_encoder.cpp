@@ -16,12 +16,12 @@ namespace minirtc {
 namespace {
 
 void ConfigureDesktopBuffer(NV_ENC_RC_PARAMS& rc, uint32_t fps) {
-  // Tighten VBV to ~2.5 frame intervals so interactive frames do not burst-spike
+  // Tighten VBV to ~1.5 frame intervals so interactive frames do not burst-spike
   // the pacer queue, while preserving a safe floor for low bitrates/keyframes
   // (capped at the previous 1/6 s allowance). NVENC expresses values in bits.
   const uint64_t safe_fps = std::clamp<uint64_t>(fps, 15u, 240u);
   const uint64_t bitrate = rc.averageBitRate;
-  const uint64_t frame_budget_bits = (bitrate * 5u) / (2u * safe_fps);
+  const uint64_t frame_budget_bits = (bitrate * 3u) / (2u * safe_fps);
   constexpr uint64_t kMinDesktopVbvBits = 200'000u;
   const uint64_t max_vbv_bits = std::max<uint64_t>(1u, bitrate / 6u);
   const uint64_t clamped_bits = std::clamp<uint64_t>(
@@ -209,15 +209,20 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       init_params.maxEncodeHeight = frame_height_;
     }
 #endif
-    encodeConfig.gopLength = key_frame_interval_;
+    const bool desktop = initial_config_.video_content_type ==
+                         MiniRtcVideoContentTypeScreenContent;
+    const bool single_pass = initial_config_.UseDesktopRealtimeRateControl();
+    // On desktop realtime streams, use infinite GOP plus Periodic Intra Refresh
+    // (when supported by the GPU) so steady-state streaming never stalls on
+    // periodic unrequested giant IDRs, while ForceIdr() still emits immediate
+    // recovery keyframes on FIR or resolution change.
+    encodeConfig.gopLength =
+        single_pass ? NVENC_INFINITE_GOPLENGTH : key_frame_interval_;
     encodeConfig.frameIntervalP = 1;
     encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
     // encodeConfig.rcParams.constQP.qpIntra = 20;
     // encodeConfig.rcParams.constQP.qpInterP = 23;
     // encodeConfig.rcParams.constQP.qpInterB = 25;
-    const bool desktop = initial_config_.video_content_type ==
-                         MiniRtcVideoContentTypeScreenContent;
-    const bool single_pass = initial_config_.UseDesktopRealtimeRateControl();
     if (desktop) {
       encodeConfig.rcParams.multiPass = single_pass ? NV_ENC_MULTI_PASS_DISABLED
                                                    : NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
@@ -257,6 +262,13 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       // emit frames immediately without DPB reordering delay.
       encodeConfig.rcParams.zeroReorderDelay = 1;
     }
+    const bool enable_intra_refresh =
+        single_pass &&
+        encoder_->GetCapabilityValue(codec_guid_,
+                                     NV_ENC_CAPS_SUPPORT_INTRA_REFRESH) != 0;
+    const uint32_t intra_refresh_period = std::max<uint32_t>(max_fps_ * 5u, 300u);
+    const uint32_t intra_refresh_cnt =
+        std::min(intra_refresh_period - 1u, std::max<uint32_t>(max_fps_ / 2u, 30u));
     if (codec_ == VideoCodecType::AV1) {
       // Bound the sequence's advertised maximum dimensions and level to this
       // stream. A resize creates a new sequence and starts with a key frame.
@@ -273,6 +285,11 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       av1.disableSeqHdr = 0;
       av1.repeatSeqHdr = 1;
       av1.idrPeriod = encodeConfig.gopLength;
+      if (enable_intra_refresh) {
+        av1.enableIntraRefresh = 1;
+        av1.intraRefreshPeriod = intra_refresh_period;
+        av1.intraRefreshCnt = intra_refresh_cnt;
+      }
       av1.tier = NV_ENC_TIER_AV1_0;
       av1.level = level.number ? level.Index() : NV_ENC_LEVEL_AV1_AUTOSELECT;
       // Low-latency AV1: single reference frame, no CBR padding, uniform tiles
@@ -298,6 +315,11 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       hevc.repeatSPSPPS = 1;
       hevc.outputAUD = 1;
       hevc.enableFillerDataInsertion = 0;
+      if (enable_intra_refresh) {
+        hevc.enableIntraRefresh = 1;
+        hevc.intraRefreshPeriod = intra_refresh_period;
+        hevc.intraRefreshCnt = intra_refresh_cnt;
+      }
     } else {
       auto& h264 = encodeConfig.encodeCodecConfig.h264Config;
       h264.idrPeriod = encodeConfig.gopLength;
@@ -305,6 +327,11 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       h264.disableSPSPPS = 0;
       h264.repeatSPSPPS = 1;
       h264.enableFillerDataInsertion = 0;
+      if (enable_intra_refresh) {
+        h264.enableIntraRefresh = 1;
+        h264.intraRefreshPeriod = intra_refresh_period;
+        h264.intraRefreshCnt = intra_refresh_cnt;
+      }
     }
 
     encoder_->CreateEncoder(&init_params);
@@ -434,7 +461,11 @@ int NvidiaVideoEncoder::EncodeHardware(
     if (ResetEncodeResolution(raw_frame.Width(), raw_frame.Height()) != 0) return -1;
   }
 
-  const bool key_frame = next_frame_is_key_ || seq_ % key_frame_interval_ == 0;
+  const bool periodic_idr =
+      !initial_config_.UseDesktopRealtimeRateControl() &&
+      key_frame_interval_ > 0 &&
+      seq_ % key_frame_interval_ == 0;
+  const bool key_frame = next_frame_is_key_ || seq_ == 0 || periodic_idr;
   if (UsesDesktopFrameBudget()) UpdateDesktopDetail(raw_frame, key_frame);
   const VideoFrameType frame_type =
       key_frame ? VideoFrameType::kVideoFrameKey : VideoFrameType::kVideoFrameDelta;

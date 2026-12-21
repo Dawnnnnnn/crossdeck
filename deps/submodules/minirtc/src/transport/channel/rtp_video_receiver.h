@@ -178,6 +178,7 @@ class RtpVideoReceiver : public ThreadBase {
                           std::unique_ptr<ReceivedFrame> frame,
                           bool is_keyframe, uint16_t end_sequence_number,
                           bool require_existing_entry);
+  void TryDeliverReadyFramesFastPath();
   void ClearFrameMarkers(uint32_t timestamp);
   void EnsureFrameBufferCapacity(size_t required_capacity);
   std::unique_ptr<ReceivedFrame> CreateReceivedFrame(const uint8_t* data,
@@ -239,6 +240,9 @@ class RtpVideoReceiver : public ThreadBase {
   std::optional<uint32_t> last_complete_frame_ts_;
   RingBuffer<ReceivedFrame> compelete_video_frame_queue_;
   std::mutex frame_assembly_mtx_;
+  std::mutex frame_delivery_mtx_;
+  bool frame_committed_on_insert_ = false;
+  bool incomplete_frame_armed_on_insert_ = false;
 
  private:
   struct PendingFrame {

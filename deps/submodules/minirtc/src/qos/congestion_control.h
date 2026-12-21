@@ -55,6 +55,9 @@ class CongestionControl {
   PacerConfig GetPacingRates(Timestamp at_time) const;
   // Read on the controller queue before posting an encoder allocation.
   std::optional<DataRate> VideoResumeLimit(Timestamp at_time) const;
+  // Tightest active temporary pacing cap (resume or ALR throttle) below the
+  // network target rate, used to keep encoder bitrates aligned with the pacer.
+  std::optional<DataRate> VideoPacingLimit(Timestamp at_time) const;
 
   NetworkControlUpdate SetRelayPath(bool relay_path, Timestamp at_time,
                                     bool route_changed = false);
@@ -125,6 +128,8 @@ class CongestionControl {
   TimeDelta last_max_hold_back_window_ = TimeDelta::Millis(5);
   bool last_adaptive_burst_enabled_ = false;
   bool last_burst_backoff_ = false;
+  bool last_transient_rtt_spike_ = false;
+  Timestamp last_unsettled_loss_at_ = Timestamp::MinusInfinity();
   Timestamp clean_direct_since_ = Timestamp::MinusInfinity();
   Timestamp last_video_send_ = Timestamp::MinusInfinity();
   Timestamp resume_until_ = Timestamp::MinusInfinity();

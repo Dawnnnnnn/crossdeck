@@ -64,6 +64,7 @@ PacingController::PacingController(Clock* clock, PacketSender* packet_sender,
       send_burst_interval_(configuration.send_burst_interval),
       max_burst_size_(kMaxBurstSize),
       adaptive_burst_enabled_(false),
+      direct_burst_enabled_(false),
       last_timestamp_(clock->CurrentTime()),
       paused_(false),
       media_debt_(DataSize::Zero()),
@@ -277,12 +278,17 @@ void PacingController::SetAdaptiveBurstEnabled(bool enabled) {
   adaptive_burst_enabled_ = enabled;
 }
 
+void PacingController::SetDirectBurstEnabled(bool enabled) {
+  direct_burst_enabled_ = enabled;
+}
+
 void PacingController::OnCongestionBackoff() {
   aimd_burst_controller_.OnCongestion(CurrentTime());
 }
 
 void PacingController::ResetAdaptiveBurst() {
   adaptive_burst_enabled_ = false;
+  direct_burst_enabled_ = false;
   aimd_burst_controller_.Reset();
 }
 
@@ -291,11 +297,17 @@ DataSize PacingController::EffectiveAdaptiveBurstSize() const {
       adjusted_media_rate_ <= DataRate::Zero()) {
     return DataSize::Zero();
   }
-  const DataSize budget = aimd_burst_controller_.EffectiveBurstBudget(
+  const DataSize aimd_budget = aimd_burst_controller_.EffectiveBurstBudget(
       true, adjusted_media_rate_);
+  const DataSize burst_budget =
+      direct_burst_enabled_
+          ? std::max(aimd_budget,
+                     std::min(max_burst_size_,
+                              adjusted_media_rate_ * kAimdBurstMaxDebtTime))
+          : aimd_budget;
   const DataSize safe_debt_cap =
       adjusted_media_rate_ * (kMaxDebtInTime * 0.5);
-  return std::min(budget, safe_debt_cap);
+  return std::min(burst_budget, safe_debt_cap);
 }
 
 void PacingController::SetAllowProbeWithoutMediaPacket(bool allow) {

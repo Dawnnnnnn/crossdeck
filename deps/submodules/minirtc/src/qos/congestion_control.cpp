@@ -273,8 +273,17 @@ void CongestionControl::OnSentPacket(size_t bytes_sent, Timestamp at_time,
     last_video_send_ = at_time;
     if (!first_video_send_.IsFinite()) first_video_send_ = at_time;
     probe_controller_->OnVideoPacketSent();
-    // Sample a slow first picture without constraining fast starts.
+    // Sample a slow first picture without constraining fast starts or already
+    // proven healthy, lossless low-RTT direct links.
+    const bool proven_healthy_low_rtt_direct =
+        direct_min_rtt_.IsFinite() &&
+        direct_min_rtt_ <= kLowRttDirectMaxRtt &&
+        !burst_hold_active_ && last_estimated_fraction_loss_ == 0 &&
+        !loss_tracker_.recent().lost &&
+        last_loss_base_state_ == LossBasedState::kDelayBasedEstimate &&
+        delay_based_bwe_->last_state() == BandwidthUsage::kBwNormal;
     if (is_keyframe && !relay_path_ && wait_for_video_ &&
+        !proven_healthy_low_rtt_direct &&
         at_time - first_video_send_ > TimeDelta::Millis(250))
       delivery_limiter_.OnKeyframePacket(at_time);
   }
@@ -321,6 +330,8 @@ void CongestionControl::ResetDirectFeedback() {
   last_max_hold_back_window_ = kDefaultPacerHoldBackWindow;
   last_adaptive_burst_enabled_ = false;
   last_burst_backoff_ = false;
+  last_transient_rtt_spike_ = false;
+  last_unsettled_loss_at_ = Timestamp::MinusInfinity();
   resume_until_ = Timestamp::MinusInfinity();
   clean_direct_since_ = last_video_send_ = Timestamp::MinusInfinity();
   first_video_send_ = Timestamp::MinusInfinity();
@@ -534,6 +545,9 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
       encoding_rate_ratio_ >= kMinEncodingRateRatio &&
       (!current_data_window_ || outstanding_data_ <= *current_data_window_);
   const auto recent = loss_tracker_.recent();
+  if (feedbacks.size() < report.packet_feedbacks.size()) {
+    last_unsettled_loss_at_ = report.feedback_time;
+  }
   const bool excess_in_flight =
       direct_min_rtt_.IsFinite() &&
       outstanding_data_ >= std::max(
@@ -545,6 +559,7 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
       feedbacks.size() == report.packet_feedbacks.size() && !recent.lost &&
           !bandwidth_estimation_->fraction_loss(),
       no_pushback, excess_in_flight);
+  last_transient_rtt_spike_ = transient_rtt_spike;
   const bool queue_growing = direct_video && min_wire_rtt.IsFinite() &&
       min_wire_rtt > direct_min_rtt_ + kDirectRttHeadroom;
   if (queue_growing && !transient_rtt_spike)
@@ -852,19 +867,45 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
       at_time >= last_feedback_time_ &&
       at_time - last_feedback_time_ < kDirectFeedbackTimeout) {
     const auto queue_delay = last_wire_rtt_ - direct_min_rtt_;
-    if (recent.packets >= 20 && (recent.lost || queue_delay <= kDirectRttHeadroom))
+    // Only arm DeliveryRateLimiter refresh sampling when the path exhibits
+    // loss, congestion, or recovery state. Extending refresh_until_ on every
+    // clean ALR tick keeps alr_pacing_limit_ permanently finite and wrongly
+    // disables adaptive burst straight-through on healthy LAN/direct links.
+    const bool healthy_direct_alr =
+        !recent.lost && !fraction_loss && !hold &&
+        queue_delay <= kDirectRttHeadroom &&
+        loss_based_state == LossBasedState::kDelayBasedEstimate &&
+        delay_based_bwe_->last_state() == BandwidthUsage::kBwNormal;
+    if (recent.packets >= 20 &&
+        (recent.lost ||
+         (!healthy_direct_alr && queue_delay <= kDirectRttHeadroom))) {
       delivery_limiter_.OnRefresh(at_time);
+    } else if (healthy_direct_alr && recent.packets >= 20 &&
+               clean_direct_since_.IsFinite() &&
+               at_time - clean_direct_since_ >= kDirectRecoveryWindow) {
+      delivery_limiter_.ClearHealthyRefresh(at_time);
+    }
 
-    // When an idle screen starts moving, a queue can grow for a full
-    // RTT before we see loss. Limit pacing against the startup budget
-    // as soon as this happens.
-    // Allow at least twice the sparse ACK rate while it catches up.
+    // When an idle screen starts moving on an impaired or genuinely untested
+    // link, a queue can grow for a full RTT before loss appears. On lossless
+    // low-RTT wireless links, normal airtime jitter routinely sits in the
+    // 5-15 ms range; require queue growth beyond kDirectRttHeadroom (15 ms)
+    // and outside brief lossless transient spikes before clamping pacing back
+    // to the startup budget.
     const bool lossy = recent.packets >= 20 && recent.lost * 50 >= recent.packets;
+    const bool low_rtt_direct =
+        direct_min_rtt_.IsFinite() && direct_min_rtt_ <= kLowRttDirectMaxRtt;
+    const TimeDelta untested_queue_threshold =
+        (!lossy && !recent.lost && !fraction_loss && low_rtt_direct)
+            ? kDirectRttHeadroom
+            : kLowQueueDelay;
     const bool untested = starting_rate_ &&
         loss_based_target_rate > *starting_rate_ * 2 &&
-        queue_delay > kLowQueueDelay;
-    if (starting_rate_ &&
-        (lossy || untested || queue_delay > TimeDelta::Millis(35))) {
+        queue_delay > untested_queue_threshold &&
+        !last_transient_rtt_spike_;
+    const bool severe_queue =
+        queue_delay > TimeDelta::Millis(35) && !last_transient_rtt_spike_;
+    if (starting_rate_ && (lossy || untested || severe_queue)) {
       const auto ack = acknowledged_bitrate_estimator_->bitrate();
       if (ack && *ack * 4 < loss_based_target_rate &&
           (untested || *ack * 5 < *starting_rate_ || recent.lost ||
@@ -872,12 +913,12 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
         const auto allowance = untested && !lossy
                                    ? *starting_rate_
                                    : std::min(*starting_rate_, kRefreshAllowance);
-        alr_pacing_limit_ =
-            std::min(alr_pacing_limit_, std::max(allowance, *ack * 2));
-        // Limit the encoder as well if the delay detector reports overuse.
-        if (delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing)
-          pushback_target_rate =
-              std::min(pushback_target_rate, std::max(*starting_rate_, *ack * 2));
+        const DataRate capped_rate = std::max(allowance, *ack * 2);
+        alr_pacing_limit_ = std::min(alr_pacing_limit_, capped_rate);
+        // Synchronize encoder pushback whenever ALR actively caps pacing so a
+        // high-rate encoder does not flood a throttled pacer and stall admission.
+        pushback_target_rate =
+            std::min(pushback_target_rate, capped_rate);
       }
     }
   }
@@ -915,6 +956,11 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
 
   const TimeDelta effective_rtt_for_pacer =
       last_wire_rtt_.IsFinite() ? last_wire_rtt_ : round_trip_time;
+  const bool recent_unsettled_loss =
+      last_unsettled_loss_at_.IsFinite() && at_time >= last_unsettled_loss_at_ &&
+      at_time - last_unsettled_loss_at_ < TimeDelta::Millis(250);
+  const uint8_t effective_pacer_loss = std::max<uint8_t>(
+      fraction_loss, (recent.lost > 0 || recent_unsettled_loss) ? 1 : 0);
   const bool pacer_impaired = hold || fraction_loss >= 5;
   const bool pacer_slow_direct = !relay_path_ && last_video_send_.IsFinite() &&
       starting_rate_ && loss_based_target_rate < *starting_rate_;
@@ -923,12 +969,14 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
       loss_based_state != LossBasedState::kDelayBasedEstimate;
   const TimeDelta hold_back_window = ComputeMaxHoldBackWindow(
       relay_path_, effective_rtt_for_pacer, pacer_recovering, hold,
-      fraction_loss);
+      effective_pacer_loss);
   const bool hold_back_changed =
       hold_back_window != last_max_hold_back_window_;
   last_max_hold_back_window_ = hold_back_window;
+  const bool alr_throttled =
+      alr_pacing_limit_.IsFinite() && alr_pacing_limit_ < loss_based_target_rate;
   const bool adaptive_burst_enabled =
-      !relay_path_ && !pacer_recovering && !alr_pacing_limit_.IsFinite();
+      !relay_path_ && !pacer_recovering && !alr_throttled;
   const bool burst_backoff =
       pacer_impaired ||
       delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing;
@@ -999,6 +1047,16 @@ std::optional<DataRate> CongestionControl::VideoResumeLimit(
       loss_tracker_.recent().lost > 0, kRefreshAllowance);
 }
 
+std::optional<DataRate> CongestionControl::VideoPacingLimit(
+    Timestamp at_time) const {
+  std::optional<DataRate> limit = VideoResumeLimit(at_time);
+  const DataRate target = bandwidth_estimation_->target_rate();
+  if (alr_pacing_limit_.IsFinite() && alr_pacing_limit_ < target) {
+    limit = limit ? std::min(*limit, alr_pacing_limit_) : alr_pacing_limit_;
+  }
+  return limit;
+}
+
 PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
   // Large frames need pacing headroom. Reduce it during recovery to
   // avoid building a queue before the next feedback report.
@@ -1027,9 +1085,13 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
   msg.pad_window = padding_rate * msg.time_window;
   // Use AIMD adaptive burst sizing on healthy direct paths so interactive
   // desktop delta frames (15-60 KB, up to 128 KB) drain with near-zero pacing
-  // wait, while keeping conservative burst caps on relay/recovering/ALR paths.
+  // wait, while keeping conservative burst caps on relay/recovering/throttled
+  // ALR paths.
+  const bool alr_throttled =
+      alr_pacing_limit_.IsFinite() &&
+      alr_pacing_limit_ < last_loss_based_target_rate_;
   const bool adaptive_burst_enabled =
-      !relay_path_ && !recovering && !alr_pacing_limit_.IsFinite();
+      !relay_path_ && !recovering && !alr_throttled;
   msg.adaptive_burst_enabled = adaptive_burst_enabled;
   msg.congestion_backoff =
       impaired ||
@@ -1038,7 +1100,7 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
     msg.max_burst_size = kAimdBurstCeiling;
   } else {
     msg.max_burst_size = PacingController::kMaxBurstSize;
-    if (recovering || alr_pacing_limit_.IsFinite())
+    if (recovering || alr_throttled)
       msg.max_burst_size = std::clamp(pacing_rate * TimeDelta::Millis(5),
                                       DataSize::Bytes(2400),
                                       PacingController::kMaxBurstSize);
@@ -1046,9 +1108,15 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
   const TimeDelta effective_rtt = last_wire_rtt_.IsFinite()
                                       ? last_wire_rtt_
                                       : last_estimated_round_trip_time_;
+  const bool recent_unsettled_loss =
+      last_unsettled_loss_at_.IsFinite() && at_time >= last_unsettled_loss_at_ &&
+      at_time - last_unsettled_loss_at_ < TimeDelta::Millis(250);
+  const uint8_t effective_pacer_loss = std::max<uint8_t>(
+      last_estimated_fraction_loss_,
+      (loss_tracker_.recent().lost > 0 || recent_unsettled_loss) ? 1 : 0);
   msg.max_hold_back_window = ComputeMaxHoldBackWindow(
       relay_path_, effective_rtt, recovering, burst_hold_active_,
-      last_estimated_fraction_loss_);
+      effective_pacer_loss);
   return msg;
 }
 }  // namespace minirtc

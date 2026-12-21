@@ -40,7 +40,8 @@ class FakeClock final : public minirtc::webrtc::Clock {
 
 minirtc::webrtc::TransportPacketsFeedback MakeFeedback(
     int64_t feedback_time_ms, int64_t wire_rtt_ms, int count,
-    int64_t packet_bytes = 1200, int64_t spacing_ms = 2) {
+    int64_t packet_bytes = 1200, int64_t spacing_ms = 2,
+    int64_t* next_seq = nullptr) {
   using namespace minirtc::webrtc;
   TransportPacketsFeedback report;
   report.feedback_time = Timestamp::Millis(feedback_time_ms);
@@ -49,6 +50,9 @@ minirtc::webrtc::TransportPacketsFeedback MakeFeedback(
       feedback_time_ms - wire_rtt_ms - count * spacing_ms;
   for (int i = 0; i < count; ++i) {
     PacketResult p;
+    if (next_seq) {
+      p.sent_packet.sequence_number = (*next_seq)++;
+    }
     p.sent_packet.send_time = Timestamp::Millis(base_send_ms + i * spacing_ms);
     p.sent_packet.size = DataSize::Bytes(packet_bytes);
     p.sent_packet.audio = false;
@@ -92,8 +96,8 @@ bool TestCongestionControlLowRttP2p() {
 
   const PacerConfig healthy_pacer = cc.GetPacingRates(Timestamp::Millis(now_ms));
   ok &= Expect(healthy_pacer.max_hold_back_window.has_value() &&
-                   *healthy_pacer.max_hold_back_window == TimeDelta::Millis(1),
-               "healthy 10ms P2P pacer config should set 1ms hold-back window");
+                   *healthy_pacer.max_hold_back_window == TimeDelta::Zero(),
+               "healthy lossless 10ms P2P pacer config should set 0ms hold-back window");
   ok &= Expect(healthy_pacer.adaptive_burst_enabled.has_value() &&
                    *healthy_pacer.adaptive_burst_enabled,
                "healthy 10ms P2P pacer config should enable AIMD adaptive burst");
@@ -311,10 +315,190 @@ bool TestPacingControllerAimdState() {
   pacer.SetCongested(false);
   ok &= Expect(pacer.EffectiveAdaptiveBurstSize() == pacer.AdaptiveBurstWindow(),
                "clearing congestion must re-enable effective burst at current window");
+
+  // Direct burst mode (<=15 ms lossless direct link) immediately unlocks full
+  // frame burst ceiling (up to 128 KB, rate-bounded) without waiting for 24s
+  // AIMD ramp-up, and reverts immediately when disabled or congested.
+  pacer.SetPacingRates(DataRate::BitsPerSec(50'000'000), DataRate::Zero());
+  pacer.SetDirectBurstEnabled(true);
+  ok &= Expect(pacer.EffectiveAdaptiveBurstSize() == kAimdBurstCeiling,
+               "direct burst mode on fast link must immediately unlock 128 KB burst");
+  pacer.SetPacingRates(DataRate::BitsPerSec(800'000), DataRate::Zero());
+  ok &= Expect(pacer.EffectiveAdaptiveBurstSize() == DataSize::Bytes(10'000),
+               "direct burst mode must remain safely rate-bounded on narrow links");
+  pacer.SetPacingRates(DataRate::BitsPerSec(50'000'000), DataRate::Zero());
+  pacer.SetDirectBurstEnabled(false);
+  ok &= Expect(pacer.EffectiveAdaptiveBurstSize() == pacer.AdaptiveBurstWindow(),
+               "disabling direct burst mode must fall back cleanly to AIMD window");
+
   pacer.ResetAdaptiveBurst();
   ok &= Expect(pacer.AdaptiveBurstWindow() == kAimdBurstInitial &&
                    pacer.EffectiveAdaptiveBurstSize() == DataSize::Zero(),
                "route reset must restore initial AIMD window and disable until confirmed");
+
+  return ok;
+}
+
+bool TestCongestionControlHealthyAlrAndWifiJitter() {
+  using namespace minirtc;
+  using namespace minirtc::webrtc;
+  bool ok = true;
+
+  StartingBitrates starting;
+  starting.direct_bps = 2'500'000;
+  starting.relay_bps = 1'500'000;
+  CongestionControl cc(starting, /*disable_receiver_padding_probing=*/true,
+                       RelayQosConfig::FromEnvironment(),
+                       kMaxScreenNetworkBitrateBps);
+
+  int64_t now_ms = 20'000;
+  int64_t seq = 1;
+  cc.SetRelayPath(false, Timestamp::Millis(now_ms));
+
+  ProcessInterval tick;
+  tick.at_time = Timestamp::Millis(now_ms);
+  tick.data_in_flight = DataSize::Zero();
+  cc.OnProcessInterval(tick);
+
+  NetworkAvailability avail;
+  avail.at_time = Timestamp::Millis(now_ms);
+  avail.network_available = true;
+  auto probe_clusters = cc.OnNetworkAvailability(avail).probe_cluster_configs;
+
+  // Send an initial video packet so startup probing is armed, then deliver a
+  // fast LAN probe (> 20 Mbps) so loss_based_target_rate >> starting_rate * 2
+  // (reproducing the high-BWE LAN environment from real diagnostics).
+  now_ms += 10;
+  cc.OnSentPacket(1200, Timestamp::Millis(now_ms), PacedPacketInfo::kNotAProbe,
+                  /*is_video=*/true, DataSize::Bytes(1200));
+  tick.at_time = Timestamp::Millis(now_ms);
+  tick.data_in_flight = DataSize::Bytes(1200);
+  if (probe_clusters.empty()) {
+    probe_clusters = cc.OnProcessInterval(tick).probe_cluster_configs;
+  }
+  ok &= Expect(!probe_clusters.empty(),
+               "startup LAN network availability must arm a probe cluster");
+  if (!probe_clusters.empty()) {
+    const int cluster_id = probe_clusters.front().id;
+    now_ms += 20;
+    TransportPacketsFeedback probe_fb;
+    probe_fb.feedback_time = Timestamp::Millis(now_ms);
+    probe_fb.data_in_flight = DataSize::Bytes(12000);
+    for (int i = 0; i < 10; ++i) {
+      const int64_t send_us = (now_ms - 10) * 1000 + i * 250;
+      cc.OnSentPacket(1200, Timestamp::Micros(send_us), cluster_id,
+                      /*is_video=*/true, DataSize::Bytes(1200 * (i + 1)));
+      PacketResult p;
+      p.sent_packet.sequence_number = seq++;
+      p.sent_packet.send_time = Timestamp::Micros(send_us);
+      p.sent_packet.size = DataSize::Bytes(1200);
+      p.sent_packet.pacing_info.probe_cluster_id = cluster_id;
+      p.sent_packet.pacing_info.probe_cluster_min_probes = 5;
+      p.sent_packet.pacing_info.probe_cluster_min_bytes = 2400;
+      p.receive_time = Timestamp::Micros(send_us + 2500);
+      p.arrival_time_offset =
+          Timestamp::Millis(now_ms) - p.sent_packet.send_time -
+          TimeDelta::Millis(5);
+      probe_fb.packet_feedbacks.push_back(p);
+    }
+    cc.OnProbeCompleted(cluster_id, 10, Timestamp::Millis(now_ms - 5));
+    cc.OnTransportPacketsFeedback(std::move(probe_fb));
+  }
+
+  for (int i = 0; i < 40; ++i) {
+    now_ms += 40;
+    cc.OnSentPacket(1200, Timestamp::Millis(now_ms - 8),
+                    PacedPacketInfo::kNotAProbe, /*is_video=*/true,
+                    DataSize::Bytes(2400));
+    auto fb = MakeFeedback(now_ms, /*wire_rtt_ms=*/5, 4, 1200, 1, &seq);
+    cc.OnTransportPacketsFeedback(std::move(fb));
+    tick.at_time = Timestamp::Millis(now_ms);
+    tick.data_in_flight = DataSize::Bytes(2400);
+    cc.OnProcessInterval(tick);
+  }
+
+  // Healthy lossless LAN in ALR with settled_packets >= 20 must NOT keep
+  // alr_pacing_limit_ finite or disable adaptive burst straight-through.
+  const PacerConfig alr_healthy = cc.GetPacingRates(Timestamp::Millis(now_ms));
+  ok &= Expect(alr_healthy.adaptive_burst_enabled.has_value() &&
+                   *alr_healthy.adaptive_burst_enabled,
+               "healthy lossless LAN in ALR must keep adaptive_burst_enabled=true");
+  ok &= Expect(alr_healthy.max_hold_back_window.has_value() &&
+                   *alr_healthy.max_hold_back_window == TimeDelta::Zero(),
+               "healthy lossless 5ms LAN in ALR must keep 0ms hold-back window");
+  ok &= Expect(alr_healthy.max_burst_size.has_value() &&
+                   *alr_healthy.max_burst_size == kAimdBurstCeiling,
+               "healthy lossless LAN in ALR must retain 128 KB burst ceiling");
+
+  // Mild lossless Wi-Fi contention jitter (5 ms -> 15 ms, queue_delay = 10 ms)
+  // must NOT trigger the 2.5 Mbps untested cliff or disable adaptive burst.
+  const DataRate before_jitter = alr_healthy.data_rate();
+  for (int i = 0; i < 3; ++i) {
+    now_ms += 40;
+    cc.OnSentPacket(1200, Timestamp::Millis(now_ms - 18),
+                    PacedPacketInfo::kNotAProbe, /*is_video=*/true,
+                    DataSize::Bytes(2400));
+    auto fb = MakeFeedback(now_ms, /*wire_rtt_ms=*/15, 4, 1200, 1, &seq);
+    cc.OnTransportPacketsFeedback(std::move(fb));
+  }
+  const PacerConfig during_wifi_jitter =
+      cc.GetPacingRates(Timestamp::Millis(now_ms));
+  ok &= Expect(during_wifi_jitter.adaptive_burst_enabled.has_value() &&
+                   *during_wifi_jitter.adaptive_burst_enabled,
+               "mild 10ms lossless Wi-Fi jitter must not disable adaptive burst");
+  ok &= Expect(during_wifi_jitter.data_rate() >= before_jitter * 0.85,
+               "mild 10ms lossless Wi-Fi jitter must not collapse pacing rate");
+  ok &= Expect(!cc.VideoPacingLimit(Timestamp::Millis(now_ms)).has_value(),
+               "mild lossless Wi-Fi jitter must not impose an ALR encoder cap");
+
+  // Sustained queue growth (> 35 ms beyond min RTT, past the 150 ms transient
+  // Wi-Fi spike window) MUST engage ALR pacing limit AND synchronize encoder
+  // pushback via VideoPacingLimit / cwnd_reduce_ratio.
+  const int64_t congest_t0 = now_ms + 200;
+  now_ms = congest_t0;
+  cc.OnSentPacket(1200, Timestamp::Millis(now_ms - 45),
+                  PacedPacketInfo::kNotAProbe, /*is_video=*/true,
+                  DataSize::Bytes(4800));
+  auto congest_update = cc.OnTransportPacketsFeedback(
+      MakeFeedback(now_ms, /*wire_rtt_ms=*/45, 4, 1200, 1, &seq));
+  const PacerConfig during_congest =
+      cc.GetPacingRates(Timestamp::Millis(now_ms));
+  ok &= Expect(during_congest.adaptive_burst_enabled.has_value() &&
+                   !*during_congest.adaptive_burst_enabled,
+               "sustained ALR queue growth must disable adaptive burst");
+  ok &= Expect(during_congest.max_hold_back_window.has_value() &&
+                   *during_congest.max_hold_back_window == TimeDelta::Millis(5),
+               "sustained ALR queue growth must revert hold-back to 5ms");
+  ok &= Expect(cc.VideoPacingLimit(Timestamp::Millis(now_ms)).has_value() ||
+                   (congest_update.target_rate.has_value() &&
+                    congest_update.target_rate->cwnd_reduce_ratio > 0.0),
+               "sustained ALR throttling must synchronize encoder pushback");
+
+  // Recover back to clean 5 ms LAN, then inject a single packet loss:
+  // must immediately step off 0ms hold-back without waiting 1s for RTCP loss.
+  for (int i = 0; i < 12; ++i) {
+    now_ms += 40;
+    cc.OnSentPacket(1200, Timestamp::Millis(now_ms - 8),
+                    PacedPacketInfo::kNotAProbe, /*is_video=*/true,
+                    DataSize::Bytes(2400));
+    cc.OnTransportPacketsFeedback(
+        MakeFeedback(now_ms, /*wire_rtt_ms=*/5, 4, 1200, 1, &seq));
+    tick.at_time = Timestamp::Millis(now_ms);
+    cc.OnProcessInterval(tick);
+  }
+  const PacerConfig recovered = cc.GetPacingRates(Timestamp::Millis(now_ms));
+  ok &= Expect(recovered.max_hold_back_window.has_value() &&
+                   *recovered.max_hold_back_window == TimeDelta::Zero(),
+               "clean 5ms LAN after recovery should resume 0ms hold-back");
+
+  now_ms += 40;
+  auto loss_fb = MakeFeedback(now_ms, /*wire_rtt_ms=*/6, 4, 1200, 1, &seq);
+  loss_fb.packet_feedbacks[1].receive_time = Timestamp::PlusInfinity();
+  cc.OnTransportPacketsFeedback(std::move(loss_fb));
+  const PacerConfig after_loss = cc.GetPacingRates(Timestamp::Millis(now_ms));
+  ok &= Expect(after_loss.max_hold_back_window.has_value() &&
+                   *after_loss.max_hold_back_window > TimeDelta::Zero(),
+               "packet loss on low-RTT direct path must immediately step off 0ms hold-back");
 
   return ok;
 }
@@ -355,6 +539,7 @@ bool TestCudaColorMetadataContract() {
 int main() {
   bool ok = true;
   ok &= TestCongestionControlLowRttP2p();
+  ok &= TestCongestionControlHealthyAlrAndWifiJitter();
   ok &= TestNackRequesterLowRtt();
   ok &= TestPacingControllerAimdState();
   ok &= TestCudaColorMetadataContract();

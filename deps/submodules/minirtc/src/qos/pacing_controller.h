@@ -163,6 +163,7 @@ class PacingController {
   void SetMaxBurstSize(DataSize max_burst_size);
   DataSize max_burst_size() const { return max_burst_size_; }
   void SetAdaptiveBurstEnabled(bool enabled);
+  void SetDirectBurstEnabled(bool enabled);
   void OnCongestionBackoff();
   void ResetAdaptiveBurst();
   DataSize EffectiveAdaptiveBurstSize() const;
@@ -268,6 +269,7 @@ class PacingController {
   TimeDelta send_burst_interval_;
   DataSize max_burst_size_;
   bool adaptive_burst_enabled_;
+  bool direct_burst_enabled_;
   AimdBurstSizeController aimd_burst_controller_;
 
   // TODO(webrtc:9716): Remove this when we are certain clocks are monotonic.

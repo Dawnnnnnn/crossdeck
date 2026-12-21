@@ -65,6 +65,9 @@ class VideoChannelSend : public MediaChannel {
   void Destroy() override;
   void SetFecEnabled(bool enabled) override { fec_enabled_ = enabled; }
   void SetFecProtection(const FecProtectionConfig& config) override;
+  // Thread-safe dynamic RTP payload size hint derived from confirmed path MTU.
+  // Clamped automatically to 1100 B whenever RS-FEC parity is active.
+  void SetMaxPayloadSize(uint32_t max_payload_size);
   // Called on the pacer queue when pausing this peer's video.
   void ResetSendState();
 
@@ -94,6 +97,7 @@ class VideoChannelSend : public MediaChannel {
   void StoreForRetransmission(std::unique_ptr<webrtc::RtpPacketToSend> packet);
   void ProcessPendingNacks();
   void MaybeSendSenderReport(const webrtc::RtpPacketToSend& packet);
+  uint32_t EffectiveMaxPayloadSize() const;
 
  private:
   std::string channel_name_;
@@ -109,6 +113,10 @@ class VideoChannelSend : public MediaChannel {
   uint32_t rtx_ssrc_ = 0;
   rtp::PAYLOAD_TYPE rtx_pt_ = rtp::UNDEFINED;
   bool fec_enabled_ = false;
+  uint64_t last_fec_version_ = 0;
+  std::atomic<bool> fec_active_{false};
+  std::atomic<uint32_t> desired_max_payload_size_{MAX_NALU_LEN};
+  uint32_t applied_max_payload_size_ = MAX_NALU_LEN;
   struct FecSendState;
   std::shared_ptr<FecSendState> fec_state_;
   static void EnqueueRepairs(const std::shared_ptr<FecSendState>& state,

@@ -11,9 +11,36 @@
 #include "d3d11_capture_feedback.h"
 #include "wmf_video_encoder.h"
 
+#if defined(MINIRTC_USE_AMF)
+#include <dxgi.h>
+#include "amf/amf_video_encoder.h"
+#endif
+
 namespace minirtc {
 namespace {
 using Microsoft::WRL::ComPtr;
+
+#if defined(MINIRTC_USE_AMF)
+constexpr UINT kNvidiaAdapterVendorId = 0x10DE;
+
+// Returns true when an AMD GPU is present and no NVIDIA GPU is installed,
+// allowing direct native AMD AMF initialization without paying ~300 ms to
+// cold-start a Media Foundation MFT that the first DXGI frame would discard.
+bool HasDirectAmdAdapterWithoutNvidia() {
+  ComPtr<IDXGIFactory1> factory;
+  if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+  bool has_amd = false;
+  for (UINT index = 0;; ++index) {
+    ComPtr<IDXGIAdapter1> adapter;
+    if (FAILED(factory->EnumAdapters1(index, &adapter))) break;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (FAILED(adapter->GetDesc1(&desc))) continue;
+    if (desc.VendorId == kNvidiaAdapterVendorId) return false;
+    if (desc.VendorId == kAmdAdapterVendorId) has_amd = true;
+  }
+  return has_amd;
+}
+#endif
 
 // Negotiation precedes capture. Bind to the actual texture's device on the
 // encode queue, including after a display switch. Statistics can read the
@@ -25,7 +52,7 @@ class WindowsCaptureEncoder final : public MediaCodec {
   ~WindowsCaptureEncoder() override { ReleaseFeedback(); }
 
   int Init(const MediaCodecConfig& config) override {
-    auto initial = VideoEncoderFactory::CreateWindowsDefaultEncoder(clock_, config, codec_);
+    auto initial = CreateInitialEncoder(config);
     if (!initial) return -1;
     ReleaseFeedback();
     observed_device_.Reset();
@@ -247,6 +274,21 @@ class WindowsCaptureEncoder final : public MediaCodec {
     return true;
   }
 
+  std::unique_ptr<MediaCodec> CreateInitialEncoder(
+      const MediaCodecConfig& config) const {
+#if defined(MINIRTC_USE_AMF)
+    if (HasDirectAmdAdapterWithoutNvidia()) {
+      if (auto amf = CreateAmfVideoEncoder(clock_, codec_, nullptr, config)) {
+        LOG_INFO("Initialized native AMD AMF encoder directly [{}], "
+                 "skipping Media Foundation cold-start",
+                 amf->GetEncoderName());
+        return amf;
+      }
+    }
+#endif
+    return VideoEncoderFactory::CreateWindowsDefaultEncoder(clock_, config, codec_);
+  }
+
   bool RestoreDefault(int w, int h) {
     ReleaseFeedback();
     using_capture_adapter_ = false;
@@ -255,7 +297,7 @@ class WindowsCaptureEncoder final : public MediaCodec {
     auto config = config_;
     config.init_width = w;
     config.init_height = h;
-    auto next = VideoEncoderFactory::CreateWindowsDefaultEncoder(clock_, config, codec_);
+    auto next = CreateInitialEncoder(config);
     if (next) {
       next->SetInputFrameRate(input_fps_);
       next->ForceIdr();

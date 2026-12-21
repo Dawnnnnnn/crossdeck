@@ -195,6 +195,11 @@ class IceTransportController
 
  private:
   void UpdateTransportOverhead();
+  void UpdateVideoMaxPayloadSize();
+  bool IsLowLatencyDirectPath() const;
+  int64_t DesktopFrameAdmissionQueueMs() const;
+  int64_t DesktopPacerQueueLimitMs() const;
+  int EffectiveMaxQueuedDecodes() const;
 
   struct PacketFeedbackRegistration {
     webrtc::Timestamp send_time = webrtc::Timestamp::MinusInfinity();
@@ -709,6 +714,8 @@ class IceTransportController
   std::atomic<size_t> network_overhead_bytes_{28};  // IPv4/UDP until ICE selects a pair.
   // -1 means ICE has not selected a pair yet, 0 direct, 1 relay.
   std::atomic<int> relay_path_state_{-1};
+  std::atomic<uint32_t> last_video_max_payload_size_{0};
+  int64_t last_pacer_queue_limit_ms_ = 0;  // Accessed only on task_queue_cc_.
   uint64_t cc_route_id_ = 0;      // Accessed only on task_queue_cc_.
   double cwnd_reduce_ratio_ = 0;  // Protected by stream_senders_mutex_.
   std::atomic<int64_t> video_transport_bitrate_bps_{MINIRTC_INIT_BITRATE};

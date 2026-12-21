@@ -60,10 +60,37 @@ void VideoChannelSend::ScheduleFecFlush(const std::shared_ptr<FecSendState>& sta
 
 void VideoChannelSend::SetFecProtection(const FecProtectionConfig& config) {
   if (!fec_state_ || !fec_state_->active.load()) return;
+  if (config.version < last_fec_version_) return;
+  last_fec_version_ = config.version;
+  const bool active =
+      fec_enabled_ && rtx_pt_ != rtp::UNDEFINED &&
+      config.source_ratio > 0.0 && config.fec_bitrate_bps != 0;
+  fec_active_.store(active, std::memory_order_release);
   fec_state_->sender.SetProtection(config, clock_->CurrentTimeMs());
 }
 
+void VideoChannelSend::SetMaxPayloadSize(uint32_t max_payload_size) {
+  if (max_payload_size == 0) return;
+  const uint32_t clamped = std::clamp<uint32_t>(
+      max_payload_size, 900u, RtpPacketizer::kMaxDynamicPayloadSize);
+  desired_max_payload_size_.store(clamped, std::memory_order_release);
+}
+
+uint32_t VideoChannelSend::EffectiveMaxPayloadSize() const {
+  constexpr uint32_t kFecSafePayloadLimit = 1100;
+  const uint32_t desired =
+      desired_max_payload_size_.load(std::memory_order_acquire);
+  if (fec_enabled_ && rtx_pt_ != rtp::UNDEFINED &&
+      fec_active_.load(std::memory_order_acquire)) {
+    return std::min<uint32_t>(desired, kFecSafePayloadLimit);
+  }
+  return std::clamp<uint32_t>(desired, 900u,
+                              RtpPacketizer::kMaxDynamicPayloadSize);
+}
+
 void VideoChannelSend::ResetSendState() {
+  // RtpFecSender::Reset() clears buffered blocks/credits while preserving the
+  // active protection config; keep fec_active_ consistent with sender state.
   if (fec_state_) fec_state_->sender.Reset();
   {
     std::lock_guard lock(pending_nacks_mtx_);
@@ -129,7 +156,13 @@ void VideoChannelSend::Initialize(rtp::PAYLOAD_TYPE payload_type,
         if (state->active.load()) state->sender.Reset();
       });
   rtp_packetizer_ = RtpPacketizer::Create(payload_type, ssrc_);
-  if (fec_enabled_ && rtx_enabled) rtp_packetizer_->SetMaxPayloadSize(1100);
+  last_fec_version_ = 0;
+  // RtpFecSender starts with a non-zero default source_ratio until the
+  // controller publishes its first FecProtectionConfig; match that state so
+  // initial packets remain within kFecMaxMediaPacket until FEC is deactivated.
+  fec_active_.store(fec_enabled_ && rtx_enabled, std::memory_order_release);
+  applied_max_payload_size_ = EffectiveMaxPayloadSize();
+  rtp_packetizer_->SetMaxPayloadSize(applied_max_payload_size_);
   padding_packetizer_ = RtpPacketizer::Create(
       payload_type, rtx_enabled ? rtx_ssrc_ : ssrc_);
   rtp_packetizer_->SetAbsoluteSendTimeExtensionId(
@@ -158,11 +191,13 @@ void VideoChannelSend::OnSentRtpPacket(
 
   // The pacer callback has assigned the final sequence number and send-time
   // extension, and the media datagram has been sent successfully. Protect these
-  // exact plaintext bytes, then enqueue repairs through the same pacer/SRTP
-  // path.
-  if (fec_enabled_ && rtx_pt_ != rtp::UNDEFINED && paced_sender_ &&
+  // exact plaintext bytes when FEC is active and within kFecMaxMediaPacket,
+  // then enqueue repairs through the same pacer/SRTP path.
+  if (fec_enabled_ && fec_active_.load(std::memory_order_acquire) &&
+      rtx_pt_ != rtp::UNDEFINED && paced_sender_ &&
       fec_state_ && fec_state_->active.load() &&
-      packet->packet_type() == webrtc::RtpPacketMediaType::kVideo) {
+      packet->packet_type() == webrtc::RtpPacketMediaType::kVideo &&
+      packet->Size() <= kFecMaxMediaPacket) {
     auto repairs =
         fec_state_->sender.AddPacket(packet->Buffer().data(), packet->Size(),
                               rtx_ssrc_, clock_->CurrentTimeMs(), packet->is_key_frame());
@@ -404,6 +439,14 @@ void VideoChannelSend::Destroy() {
 int VideoChannelSend::SendVideo(const EncodedFrame& encoded_frame,
                                 uint32_t* timestamp) {
   if (!rtp_packetizer_ || !paced_sender_) return -1;
+  // Apply any DPLPMTUD / FEC payload size update on the serialized encode
+  // thread before packetizing so the packetizer never races with CC/pacer.
+  const uint32_t target_payload_size = EffectiveMaxPayloadSize();
+  if (target_payload_size != applied_max_payload_size_) {
+    if (rtp_packetizer_->SetMaxPayloadSize(target_payload_size)) {
+      applied_max_payload_size_ = target_payload_size;
+    }
+  }
   const bool is_key_frame =
       encoded_frame.FrameType() == VideoFrameType::kVideoFrameKey;
   rtp_packetizer_->SetIsKeyFrame(is_key_frame);

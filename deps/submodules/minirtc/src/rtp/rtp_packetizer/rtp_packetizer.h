@@ -36,11 +36,16 @@ class RtpPacketizer {
 
   virtual void SetIsKeyFrame(bool is_key_frame) {}
 
+  // Upper bound for dynamic DPLPMTUD-confirmed RTP payloads (fits inside a
+  // 1472 B Ethernet UDP datagram after RTP/AST/FU/RTX/SRTP overhead). Default
+  // remains conservative MAX_NALU_LEN until path MTU discovery confirms higher.
+  static constexpr uint32_t kMaxDynamicPayloadSize = 1400;
+
   void SetAbsoluteSendTimeExtensionId(
       std::optional<uint8_t> extension_id);
 
   bool SetMaxPayloadSize(uint32_t size) {
-    if (size == 0 || size > MAX_NALU_LEN) return false;
+    if (size == 0 || size > kMaxDynamicPayloadSize) return false;
     max_payload_size_ = size;
     return true;
   }

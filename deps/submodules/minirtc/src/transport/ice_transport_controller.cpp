@@ -38,14 +38,20 @@ namespace {
 
 constexpr int64_t kDesktopPacerQueueLimitMs = 150;
 constexpr int64_t kDesktopFrameAdmissionQueueMs = 120;
+// Tighter admission and pacer ceilings on healthy ultra-low-RTT direct paths
+// (<= 15 ms) so stale frames never pile up into multi-frame latency spikes.
+constexpr int64_t kLowLatencyDesktopPacerQueueLimitMs = 65;
+constexpr int64_t kLowLatencyDesktopFrameAdmissionQueueMs = 50;
+constexpr int64_t kLowLatencyDirectMaxRttMs = 15;
 // Rolling window shared by the encode queue delay and the encode stage timings
 // below. File scope so the capture-side copy, which is measured before the
 // frame reaches the encode queue, can use the same window.
 constexpr int64_t kQueueDelayWindowMs = 1000;
 // Completed frames allowed to wait for the decoder before the receiver holds
-// new ones back. Two keeps the added delay to roughly two decode intervals
-// while still absorbing normal arrival jitter.
+// new ones back. Tighten to 1 on healthy low-RTT direct links (latest-frame
+// priority); keep 2 on WAN/relay to absorb normal arrival jitter.
 constexpr int kMaxQueuedDecodes = 2;
+constexpr int kLowLatencyMaxQueuedDecodes = 1;
 constexpr int64_t kVideoCodecRetryIntervalMs = 1000;
 // Limit regular keyframe bytes independently of the pacer's queue draining.
 constexpr int64_t kDesktopKeyFrameBudgetMs = 180;
@@ -229,10 +235,12 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
         DataRate::BitsPerSec(video_bitrate_limit_bps_));
     paced_sender_->SetProbeBitrateLimit(video_bitrate_limit_bps_);
   }
-  paced_sender_->SetQueueTimeLimit(TimeDelta::Millis(
+  const int64_t initial_queue_limit_ms =
       media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent
-          ? kDesktopPacerQueueLimitMs
-          : 2000));
+          ? DesktopPacerQueueLimitMs()
+          : 2000;
+  last_pacer_queue_limit_ms_ = initial_queue_limit_ms;
+  paced_sender_->SetQueueTimeLimit(TimeDelta::Millis(initial_queue_limit_ms));
   paced_sender_->SetAllowProbeWithoutMediaPacket(false);
   std::weak_ptr<IceTransportController> weak_this = shared_from_this();
   paced_sender_->SetProbeAbortedCallback(
@@ -596,12 +604,18 @@ uint32_t IceTransportController::AddVideoSendChannel(
     context->direction = StreamDirection::kSend;
   }
   if (!context->transceiver) {
-    context->transceiver = std::make_shared<VideoChannelSend>(
+    auto video_channel = std::make_shared<VideoChannelSend>(
         channel_name, clock_, ice_agent_, ice_io_statistics_);
-    if (!context->transceiver) {
+    if (!video_channel) {
       LOG_ERROR("Video stream sender [{}] create failed", channel_name);
       return -1;
     }
+    const uint32_t cached_payload =
+        last_video_max_payload_size_.load(std::memory_order_acquire);
+    if (cached_payload > 0) {
+      video_channel->SetMaxPayloadSize(cached_payload);
+    }
+    context->transceiver = std::move(video_channel);
     context->ssrc = context->transceiver->GetSsrc();
     context->rtx_ssrc = context->transceiver->GetRtxSsrc();
   }
@@ -684,6 +698,28 @@ uint32_t IceTransportController::AddDataSendChannel(
   return context->transceiver ? context->transceiver->GetSsrc() : 0;
 }
 
+bool IceTransportController::IsLowLatencyDirectPath() const {
+  const int64_t rtt_ms = startup_rtt_ms_.load(std::memory_order_acquire);
+  return relay_path_state_.load(std::memory_order_acquire) == 0 &&
+         rtt_ms > 0 && rtt_ms <= kLowLatencyDirectMaxRttMs &&
+         !is_congested_.load(std::memory_order_acquire);
+}
+
+int64_t IceTransportController::DesktopFrameAdmissionQueueMs() const {
+  return IsLowLatencyDirectPath() ? kLowLatencyDesktopFrameAdmissionQueueMs
+                                  : kDesktopFrameAdmissionQueueMs;
+}
+
+int64_t IceTransportController::DesktopPacerQueueLimitMs() const {
+  return IsLowLatencyDirectPath() ? kLowLatencyDesktopPacerQueueLimitMs
+                                  : kDesktopPacerQueueLimitMs;
+}
+
+int IceTransportController::EffectiveMaxQueuedDecodes() const {
+  return IsLowLatencyDirectPath() ? kLowLatencyMaxQueuedDecodes
+                                  : kMaxQueuedDecodes;
+}
+
 int IceTransportController::MaxPendingDecodes() const {
 #if defined(__ANDROID__)
   // A reservation lives until the output callback is released. HEVC MediaCodec
@@ -692,6 +728,12 @@ int IceTransportController::MaxPendingDecodes() const {
   if (video_codec_hardware_ && video_codec_type_ == VideoCodecType::H265)
     return 8;
 #endif
+  // Keep at least kMaxQueuedDecodes (2) in-flight decode reservations so
+  // asynchronous hardware decoders (Android H.264/AV1, HarmonyOS, macOS
+  // VideoToolbox) can accept a second frame to flush DPB without starving or
+  // tripping kDecodeOutputTimeoutMs, while EffectiveMaxQueuedDecodes() caps
+  // queued compressed frames waiting on task_queue_decode_ to 1 on low-RTT
+  // direct paths.
   return kMaxQueuedDecodes;
 }
 
@@ -737,7 +779,8 @@ uint32_t IceTransportController::AddVideoReceiveChannel(
       auto self = weak_self.lock();
       if (!self || !self->task_queue_decode_) return false;
       const int queued = self->task_queue_decode_->PendingTasks();
-      if (queued >= kMaxQueuedDecodes) return false;
+      const int queue_limit = self->EffectiveMaxQueuedDecodes();
+      if (queued >= queue_limit) return false;
       const int limit = self->MaxPendingDecodes();
       if (backlog->pending.load(std::memory_order_seq_cst) < limit) return true;
       // A decoder which lost its output callbacks needs a fresh IDR to
@@ -971,9 +1014,10 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
           backlog.keyframe_ssrc == context->ssrc.value_or(0) &&
           now_ms < startup.recovery_until_ms) return 0;
       const bool expected_queue_full =
-          backlog.remaining >= TimeDelta::Millis(kDesktopFrameAdmissionQueueMs);
+          backlog.remaining >=
+          TimeDelta::Millis(DesktopFrameAdmissionQueueMs());
       const bool oldest_packet_expired =
-          backlog.oldest >= TimeDelta::Millis(kDesktopPacerQueueLimitMs);
+          backlog.oldest >= TimeDelta::Millis(DesktopPacerQueueLimitMs());
       context->video_send_diagnostics.OnAdmission(
           clock_->CurrentTimeMs(), expected_queue_full || oldest_packet_expired,
           backlog.remaining.ms(), backlog.oldest.ms());
@@ -1201,7 +1245,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
               self->media_transport_ready_.load() && bps > 0 &&
               self->media_config_.video_content_type ==
                   MiniRtcVideoContentTypeScreenContent &&
-              int64_t(bytes) * 8000 >= bps * kDesktopFrameAdmissionQueueMs)
+              int64_t(bytes) * 8000 >=
+                  bps * self->DesktopFrameAdmissionQueueMs())
             return;
           active_pending->force_i_frame = false;
         }
@@ -2673,8 +2718,10 @@ int IceTransportController::OnVideoEncoded(
       if (!limited &&
           (at_floor || balanced_refresh || resolution_adapter_->IsHighDetailBalancedHevc()) &&
           paced_sender_ &&
-          paced_sender_->ExpectedQueueTime() < TimeDelta::Millis(kDesktopFrameAdmissionQueueMs) &&
-          paced_sender_->OldestPacketWaitTime() < TimeDelta::Millis(kDesktopPacerQueueLimitMs)) {
+          paced_sender_->ExpectedQueueTime() <
+              TimeDelta::Millis(DesktopFrameAdmissionQueueMs()) &&
+          paced_sender_->OldestPacketWaitTime() <
+              TimeDelta::Millis(DesktopPacerQueueLimitMs())) {
         // Charge a bounded recovery frame to the frame dropper and let
         // normal queue admission pause captures while the pacer drains.
         budget = std::max(budget, context->recovery_keyframe_budget_bytes);
@@ -3009,11 +3056,40 @@ void IceTransportController::UpdateTransportOverhead() {
     paced_sender_->SetTransportOverhead(
         DataSize::Bytes(network_bytes + (enable_srtp_ ? kSrtpTagBytes : 0)));
   }
-  std::shared_lock lock(stream_receivers_mutex_);
-  for (const auto& [_, context] : stream_receivers_) {
-    if (context && context->type == StreamType::kVideo && context->transceiver)
-      std::static_pointer_cast<VideoChannelReceive>(context->transceiver)
-          ->SetTransportOverhead(network_bytes);
+  {
+    std::shared_lock lock(stream_receivers_mutex_);
+    for (const auto& [_, context] : stream_receivers_) {
+      if (context && context->type == StreamType::kVideo && context->transceiver)
+        std::static_pointer_cast<VideoChannelReceive>(context->transceiver)
+            ->SetTransportOverhead(network_bytes);
+    }
+  }
+  UpdateVideoMaxPayloadSize();
+}
+
+void IceTransportController::UpdateVideoMaxPayloadSize() {
+  const bool is_relay =
+      relay_path_state_.load(std::memory_order_acquire) == 1;
+  uint32_t confirmed_wire_mtu = PathMtuProber::kSafeBaselineMtu;
+  if (!is_relay && ice_agent_) {
+    const uint32_t probed = ice_agent_->GetP2pDiagnostics().path_mtu;
+    if (probed >= PathMtuProber::kBlackholeFallbackMtu) {
+      confirmed_wire_mtu = probed;
+    }
+  }
+  const uint32_t max_payload = webrtc::ComputeVideoRtpMaxPayloadSize(
+      confirmed_wire_mtu, network_overhead_bytes_.load(), enable_srtp_,
+      /*fec_active=*/false, RtpPacketizer::kMaxDynamicPayloadSize);
+  if (last_video_max_payload_size_.exchange(
+          max_payload, std::memory_order_acq_rel) == max_payload) {
+    return;
+  }
+  std::shared_lock lock(stream_senders_mutex_);
+  for (const auto& [_, context] : stream_senders_) {
+    if (context && context->type == StreamType::kVideo && context->transceiver) {
+      std::static_pointer_cast<VideoChannelSend>(context->transceiver)
+          ->SetMaxPayloadSize(max_payload);
+    }
   }
 }
 
@@ -4839,10 +4915,21 @@ void IceTransportController::UpdateFecProtection() {
   const bool new_snapshot =
       fec_snapshot_ms_ < 0 || now_ms - fec_snapshot_ms_ >= 200;
   if (new_snapshot) {
-    std::lock_guard<std::mutex> lock(transport_feedback_adapter_mutex_);
-    fec_feedback_snapshots_ =
-        transport_feedback_adapter_.FecFeedback(now_ms, rtt_ms);
-    fec_snapshot_ms_ = now_ms;
+    {
+      std::lock_guard<std::mutex> lock(transport_feedback_adapter_mutex_);
+      fec_feedback_snapshots_ =
+          transport_feedback_adapter_.FecFeedback(now_ms, rtt_ms);
+      fec_snapshot_ms_ = now_ms;
+    }
+    UpdateVideoMaxPayloadSize();
+    if (media_config_.video_content_type ==
+        MiniRtcVideoContentTypeScreenContent) {
+      const int64_t desired_limit_ms = DesktopPacerQueueLimitMs();
+      if (desired_limit_ms != last_pacer_queue_limit_ms_) {
+        last_pacer_queue_limit_ms_ = desired_limit_ms;
+        paced_sender_->SetQueueTimeLimit(TimeDelta::Millis(desired_limit_ms));
+      }
+    }
   }
   const auto [oldest, remaining, keyframe_ssrc] = paced_sender_->GetVideoBacklog();
   const int64_t queue_ms = std::max(remaining, oldest).ms();
@@ -4954,6 +5041,23 @@ void IceTransportController::UpdateFecProtection() {
       if (active) {
         c->fec_last_active_ms = now_ms;
         config = c->fec_controller.Update(mode, network);
+        // On a healthy, lossless, ultra-low-RTT direct path (<= 15 ms), NACK +
+        // RTX repairs faster than proactive parity without wasting bandwidth or
+        // clamping the RTP payload ceiling back to kFecMaxMediaPacket (1148 B).
+        const bool lossless_ultra_low_rtt_direct =
+            relay_path_state_.load(std::memory_order_acquire) == 0 &&
+            video_rtx_enabled_ && rtx != 0 &&
+            rtt_ms > 0 && rtt_ms <= kLowLatencyDirectMaxRttMs &&
+            !network.congested && !network.congestion_pressure &&
+            queue_ms < 15 && network.feedback.lost == 0 &&
+            (!video_network_estimate_ ||
+             video_network_estimate_->loss_rate_ratio <= 0.0f);
+        if (mode == FecMode::kAdaptive && lossless_ultra_low_rtt_direct) {
+          config.source_ratio = 0.0;
+          config.keyframe_priority = false;
+          config.suppress_delta_fec = true;
+          config.reason = FecDecision::kHealthy;
+        }
         config = AllocateFecBudget(config, share,
                                    network.feedback.payload_fraction,
                                    protection_fraction);
@@ -5216,8 +5320,8 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
 
   std::vector<PendingBitrateTask> pending_tasks;
   const int64_t now_ms = clock_->CurrentTimeMs();
-  const auto resume_limit =
-      controller_ ? controller_->VideoResumeLimit(webrtc_clock_->CurrentTime())
+  const auto pacing_cap =
+      controller_ ? controller_->VideoPacingLimit(webrtc_clock_->CurrentTime())
                   : std::nullopt;
   const auto backlog = paced_sender_ ? paced_sender_->GetVideoBacklog()
                                      : PacedSender::VideoBacklog{};
@@ -5238,8 +5342,9 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
           video_network_estimate_->round_trip_time <=
               TimeDelta::Millis(VideoAdaptationPolicy::kStaticContentMaxRttMs) &&
           !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01 && paced_sender_ &&
-          backlog.remaining < TimeDelta::Millis(kDesktopFrameAdmissionQueueMs) &&
-          backlog.oldest < TimeDelta::Millis(kDesktopPacerQueueLimitMs)) {
+          backlog.remaining <
+              TimeDelta::Millis(DesktopFrameAdmissionQueueMs()) &&
+          backlog.oldest < TimeDelta::Millis(DesktopPacerQueueLimitMs())) {
         double loss = video_network_estimate_->loss_rate_ratio;
         const auto it = fec_feedback_snapshots_.find(context->ssrc.value_or(0));
         bool short_repairs = false;
@@ -5274,11 +5379,11 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
       }
       const int ceiling = resolution_adapter_->MaxMediaBitrate(width, height);
       int encoder_budget = std::min(media_bps, ceiling);
-      // Keep encoder_budget consistent with any active resume_limit across all
-      // degradation preferences (including Balanced) on desktop screen streams
-      // so the encoder never overshoots the temporary pacer cap on resume.
+      // Keep encoder_budget consistent with any active temporary pacing cap
+      // (idle resume or ALR throttle) across all degradation preferences on
+      // desktop screen streams so the encoder never overshoots a throttled pacer.
       encoder_budget = webrtc::ApplyVideoResumeLimitToEncoderBudget(
-          encoder_budget, resume_limit,
+          encoder_budget, pacing_cap,
           media_config_.video_content_type ==
               MiniRtcVideoContentTypeScreenContent);
       const int per_video_bitrate = context->video_rate_control.SetRates(

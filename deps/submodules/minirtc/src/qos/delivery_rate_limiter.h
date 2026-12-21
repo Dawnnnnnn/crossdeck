@@ -30,6 +30,14 @@ class DeliveryRateLimiter {
     refresh_until_ = std::max(refresh_until_, now + TimeDelta::Millis(350));
   }
 
+  // Expire a stale refresh window once a direct link has confirmed a clean,
+  // drained, uncongested state so healthy ALR links are not permanently capped.
+  void ClearHealthyRefresh(Timestamp now) {
+    if (now < pushback_until_ || now < constrained_until_) return;
+    if (now < sample_until_ && !sample_drained_) return;
+    refresh_until_ = Timestamp::MinusInfinity();
+  }
+
   DataRate PushbackLimit(Timestamp now) const {
     return now < pushback_until_ ? pushback_ : DataRate::PlusInfinity();
   }

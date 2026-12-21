@@ -152,11 +152,17 @@ int main() {
                  "non-screen streams should not apply desktop resume clamp");
   }
 
-  // Pacer hold-back window & Wi-Fi transient RTT spike protection.
+  // Pacer hold-back window, dynamic RTP MTU, & Wi-Fi transient RTT spike protection.
   {
     ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(10), false,
+                                          false, 0) == TimeDelta::Zero(),
+                 "healthy lossless <=15ms P2P should use 0ms max hold-back window");
+    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(10), false,
+                                          false, 1) == TimeDelta::Millis(1),
+                 "<=15ms P2P with any loss must step back from 0ms to 1ms hold-back");
+    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(20), false,
                                           false, 0) == TimeDelta::Millis(1),
-                 "healthy low-RTT P2P should use 1ms max hold-back window");
+                 "healthy 16-25ms P2P should use 1ms max hold-back window");
     ok &= Expect(ComputeMaxHoldBackWindow(true, TimeDelta::Millis(10), false,
                                           false, 0) == TimeDelta::Millis(5),
                  "relay path must preserve 5ms hold-back window");
@@ -166,6 +172,27 @@ int main() {
     ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(10), true,
                                           false, 0) == TimeDelta::Millis(5),
                  "recovering path must preserve 5ms hold-back window");
+
+    // Dynamic DPLPMTUD RTP max payload calculation & FEC safety clamping.
+    using minirtc::webrtc::ComputeVideoRtpMaxPayloadSize;
+    ok &= Expect(ComputeVideoRtpMaxPayloadSize(1472, 28, true, false, 1400) ==
+                     1400,
+                 "confirmed 1472B IPv4 LAN with FEC inactive should allow 1400B payload");
+    ok &= Expect(ComputeVideoRtpMaxPayloadSize(1472, 48, true, false, 1400) ==
+                     1380,
+                 "confirmed 1472B IPv6 LAN with FEC inactive should allow 1380B payload");
+    ok &= Expect(ComputeVideoRtpMaxPayloadSize(1472, 28, true, true, 1400) ==
+                     1100,
+                 "active RS-FEC must clamp RTP payload to 1100B regardless of path MTU");
+    ok &= Expect(ComputeVideoRtpMaxPayloadSize(1200, 28, true, false, 1400) ==
+                     1128,
+                 "baseline 1200B IPv4 direct path should derive 1128B payload");
+    ok &= Expect(ComputeVideoRtpMaxPayloadSize(1100, 28, true, false, 1400) ==
+                     1028,
+                 "blackhole-stepped-down 1100B MTU should shrink payload to 1028B");
+    ok &= Expect(ComputeVideoRtpMaxPayloadSize(1200, 64, true, false, 1400) ==
+                     1092,
+                 "TURN relay overhead should derive conservative 1092B payload");
 
     const Timestamp t0 = Timestamp::Millis(10'000);
     ok &= Expect(IsTransientLowRttSpike(

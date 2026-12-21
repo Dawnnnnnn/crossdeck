@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <utility>
+#include <vector>
 
 #include "av1_temporal_unit.h"
 #include "d3d11_capture_feedback.h"
@@ -69,6 +71,7 @@ struct AmfCodec {
   const wchar_t* bitrate;
   const wchar_t* peak_bitrate;
   const wchar_t* vbv_buffer_size;
+  const wchar_t* max_au_size;
   const wchar_t* enforce_hrd;
   const wchar_t* quality_preset;
   amf_int64 speed_preset;
@@ -94,7 +97,8 @@ const AmfCodec& CodecProperties(VideoCodecType codec) {
       AMF_VIDEO_ENCODER_USAGE_LOW_LATENCY, AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY,
       AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD, AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR,
       AMF_VIDEO_ENCODER_TARGET_BITRATE, AMF_VIDEO_ENCODER_PEAK_BITRATE,
-      AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, AMF_VIDEO_ENCODER_ENFORCE_HRD,
+      AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, AMF_VIDEO_ENCODER_MAX_AU_SIZE,
+      AMF_VIDEO_ENCODER_ENFORCE_HRD,
       AMF_VIDEO_ENCODER_QUALITY_PRESET, AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED,
       AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, AMF_VIDEO_ENCODER_RATE_CONTROL_SKIP_FRAME_ENABLE,
       AMF_VIDEO_ENCODER_FRAMERATE,
@@ -109,7 +113,8 @@ const AmfCodec& CodecProperties(VideoCodecType codec) {
       AMF_VIDEO_ENCODER_HEVC_USAGE_LOW_LATENCY, AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY,
       AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD, AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR,
       AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE,
-      AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD,
+      AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, AMF_VIDEO_ENCODER_HEVC_MAX_AU_SIZE,
+      AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD,
       AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET, AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED,
       AMF_VIDEO_ENCODER_HEVC_MAX_NUM_REFRAMES, AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_SKIP_FRAME_ENABLE,
       AMF_VIDEO_ENCODER_HEVC_FRAMERATE,
@@ -124,7 +129,8 @@ const AmfCodec& CodecProperties(VideoCodecType codec) {
       AMF_VIDEO_ENCODER_AV1_USAGE_LOW_LATENCY, AMF_VIDEO_ENCODER_AV1_USAGE_ULTRA_LOW_LATENCY,
       AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD, AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CBR,
       AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE,
-      AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, AMF_VIDEO_ENCODER_AV1_ENFORCE_HRD,
+      AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, nullptr,
+      AMF_VIDEO_ENCODER_AV1_ENFORCE_HRD,
       AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET, AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_SPEED,
       AMF_VIDEO_ENCODER_AV1_MAX_NUM_REFRAMES, AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_SKIP_FRAME,
       AMF_VIDEO_ENCODER_AV1_FRAMERATE,
@@ -230,6 +236,10 @@ class AmfVideoEncoder final : public MediaCodec {
     if (screen_content) {
       component_->SetProperty(properties_.vbv_buffer_size,
                               amf_int64(rc.vbv_buffer_bits));
+      if (properties_.max_au_size && rc.max_au_size_bits > 0) {
+        component_->SetProperty(properties_.max_au_size,
+                                amf_int64(rc.max_au_size_bits));
+      }
     }
     return 0;
   }
@@ -276,7 +286,12 @@ class AmfVideoEncoder final : public MediaCodec {
     const auto timing = sample_clock_.Next(raw.CapturedTimestamp(), clock_->CurrentTimeUs(), frame_rate_);
     surface->SetPts(timing.time_100ns);
     surface->SetDuration(timing.duration_100ns);
-    const bool key_requested = force_idr_ || frame_number_ % config_.key_frame_interval == 0;
+    const bool periodic_idr =
+        !config_.UseDesktopRealtimeRateControl() &&
+        config_.key_frame_interval > 0 &&
+        frame_number_ % config_.key_frame_interval == 0;
+    const bool key_requested =
+        force_idr_ || frame_number_ == 0 || periodic_idr;
     if (key_requested && !RequestKeyFrame(surface)) return FailEncoder("keyframe request failed");
     if (component_->SubmitInput(surface) != AMF_OK) return FailEncoder("input submission failed");
     amf::AMFDataPtr data;
@@ -409,9 +424,12 @@ class AmfVideoEncoder final : public MediaCodec {
       return false;
     const int fps = config_.av1_level.FrameRate(width, height, config_.max_frame_rate);
     const int bitrate = ClampEncoderTargetBitrate(config_.init_bitrate, config_.max_bitrate);
-    // AVC and HEVC document a maximum automatic period of 1000. For longer
-    // intervals, Encode() already forces each IDR and inserts its headers.
-    const int gop = codec_ != VideoCodecType::AV1 && config_.key_frame_interval > 1000
+    // On desktop realtime streams, disable periodic automatic IDR insertion
+    // (gop = 0) and rely on Periodic Intra Refresh plus on-demand ForceIdr()
+    // so steady-state play is free of periodic giant IDR spikes.
+    const bool desktop_realtime = config_.UseDesktopRealtimeRateControl();
+    const int gop = (desktop_realtime ||
+                     (codec_ != VideoCodecType::AV1 && config_.key_frame_interval > 1000))
                         ? 0 : config_.key_frame_interval;
     if (!SetProperty(component, properties_.profile, properties_.profile_value) ||
         !SetProperty(component, properties_.rate_control, properties_.cbr) ||
@@ -443,7 +461,8 @@ class AmfVideoEncoder final : public MediaCodec {
     }
     // Best-effort low-latency tuning across H.264, H.265, and AV1: speed
     // preset, single reference frame, no RC frame skipping, bounded peak rate,
-    // and a tight 2.5-frame HRD/VBV window for screen content.
+    // tight 1.5-frame HRD/VBV + MaxAUSize ceiling, Periodic Intra Refresh, and
+    // zero-reorder VUI/temporal signaling.
     SetProperty(component, properties_.quality_preset, properties_.speed_preset);
     SetProperty(component, properties_.max_num_reframes, amf_int64(1));
     SetProperty(component, properties_.skip_frame, false);
@@ -454,6 +473,10 @@ class AmfVideoEncoder final : public MediaCodec {
     if (screen_content) {
       SetProperty(component, properties_.vbv_buffer_size,
                   amf_int64(rc.vbv_buffer_bits));
+      if (properties_.max_au_size && rc.max_au_size_bits > 0) {
+        component->SetProperty(properties_.max_au_size,
+                               amf_int64(rc.max_au_size_bits));
+      }
       SetProperty(component, properties_.enforce_hrd, rc.enforce_hrd);
     }
     if (codec_ == VideoCodecType::H265) {
@@ -461,12 +484,39 @@ class AmfVideoEncoder final : public MediaCodec {
       SetProperty(component, AMF_VIDEO_ENCODER_HEVC_PREENCODE_ENABLE, false);
       SetProperty(component, AMF_VIDEO_ENCODER_HEVC_HIGH_MOTION_QUALITY_BOOST_ENABLE, false);
       component->SetProperty(AMF_VIDEO_ENCODER_HEVC_PRE_ANALYSIS_ENABLE, false);
+      // Enforce single temporal layer (no B-frames / zero reorder in SPS/VUI).
+      component->SetProperty(AMF_VIDEO_ENCODER_HEVC_MAX_NUM_TEMPORAL_LAYERS, amf_int64(1));
+      if (desktop_realtime) {
+        const int64_t ctbs = ComputeAmfIntraRefreshUnitsPerSlot(width, height, 64);
+        if (ctbs > 0) {
+          component->SetProperty(
+              AMF_VIDEO_ENCODER_HEVC_INTRA_REFRESH_NUM_CTBS_PER_SLOT,
+              amf_int64(ctbs));
+        }
+      }
     } else if (codec_ == VideoCodecType::H264) {
+      // LOWLATENCY_MODE also enables POC mode 2 (zero reorder delay).
       SetProperty(component, AMF_VIDEO_ENCODER_LOWLATENCY_MODE, true);
       SetProperty(component, AMF_VIDEO_ENCODER_PREENCODE_ENABLE,
                   amf_int64(AMF_VIDEO_ENCODER_PREENCODE_DISABLED));
       SetProperty(component, AMF_VIDEO_ENCODER_HIGH_MOTION_QUALITY_BOOST_ENABLE, false);
       component->SetProperty(AMF_VIDEO_ENCODER_PRE_ANALYSIS_ENABLE, false);
+      component->SetProperty(AMF_VIDEO_ENCODER_ADAPTIVE_MINIGOP, false);
+      if (desktop_realtime) {
+        const int64_t mbs = ComputeAmfIntraRefreshUnitsPerSlot(width, height, 16);
+        if (mbs > 0) {
+          component->SetProperty(
+              AMF_VIDEO_ENCODER_INTRA_REFRESH_NUM_MBS_PER_SLOT,
+              amf_int64(mbs));
+        }
+      }
+    } else if (codec_ == VideoCodecType::AV1) {
+      component->SetProperty(AMF_VIDEO_ENCODER_AV1_ORDER_HINT, false);
+      if (desktop_realtime) {
+        component->SetProperty(
+            AMF_VIDEO_ENCODER_AV1_INTRA_REFRESH_MODE,
+            amf_int64(AMF_VIDEO_ENCODER_AV1_INTRA_REFRESH_MODE__CONTINUOUS));
+      }
     }
     result = component->Init(amf::AMF_SURFACE_NV12, width, height);
     if (result != AMF_OK) {
@@ -515,6 +565,8 @@ class AmfVideoEncoder final : public MediaCodec {
   void ResetComponent() {
     if (component_) component_->Terminate();
     component_.Release();
+    dx11_surface_pool_.clear();
+    surface_pool_size_ = {0, 0};
     size_ = {};
     frame_number_ = 0;
     av1_sequence_ = {};
@@ -530,11 +582,48 @@ class AmfVideoEncoder final : public MediaCodec {
       return -1;
     frame_rate_ = fps;
     if (config_.video_content_type == MiniRtcVideoContentTypeScreenContent) {
-      component_->SetProperty(
-          properties_.vbv_buffer_size,
-          amf_int64(ComputeAmfScreenVbvBits(config_.init_bitrate, frame_rate_)));
+      const auto rc = ComputeAmfScreenRateControl(
+          config_.init_bitrate, config_.max_bitrate, frame_rate_, true);
+      component_->SetProperty(properties_.vbv_buffer_size,
+                              amf_int64(rc.vbv_buffer_bits));
+      if (properties_.max_au_size && rc.max_au_size_bits > 0) {
+        component_->SetProperty(properties_.max_au_size,
+                                amf_int64(rc.max_au_size_bits));
+      }
     }
     return 0;
+  }
+
+  bool AcquireDx11Surface(int width, int height, amf::AMFSurfacePtr& surface) {
+    if (surface_pool_size_ != std::make_pair(width, height)) {
+      dx11_surface_pool_.clear();
+      surface_pool_size_ = {width, height};
+    }
+    for (auto& candidate : dx11_surface_pool_) {
+      if (!candidate) continue;
+      // COM-style refcount check: 2 on Acquire means the pool holds the sole
+      // reference, so the driver is completely done with this backing texture.
+      const amf_long refs = candidate->Acquire();
+      candidate->Release();
+      if (refs == 2) {
+        // Clear per-frame properties (e.g. forced IDR / header insertion) from
+        // previous submissions before reusing the pooled surface.
+        candidate->Clear();
+        surface = candidate;
+        return true;
+      }
+    }
+    amf::AMFSurfacePtr fresh;
+    if (context_->AllocSurface(amf::AMF_MEMORY_DX11, amf::AMF_SURFACE_NV12,
+                               width, height, &fresh) != AMF_OK ||
+        !fresh) {
+      return false;
+    }
+    if (dx11_surface_pool_.size() < kMaxSurfacePoolSize) {
+      dx11_surface_pool_.push_back(fresh);
+    }
+    surface = std::move(fresh);
+    return true;
   }
 
   bool FillSurface(const RawFrame& raw, amf::AMFSurfacePtr& surface) {
@@ -543,8 +632,8 @@ class AmfVideoEncoder final : public MediaCodec {
     if (!SupportsNativeFrameInput(native->type)) return false;
     auto* texture = static_cast<ID3D11Texture2D*>(native->payload.d3d11_nv12.texture);
     if (!texture ||
-        context_->AllocSurface(amf::AMF_MEMORY_DX11, amf::AMF_SURFACE_NV12,
-                               raw.Width(), raw.Height(), &surface) != AMF_OK)
+        !AcquireDx11Surface(static_cast<int>(raw.Width()),
+                            static_cast<int>(raw.Height()), surface))
       return false;
     auto* plane = surface ? surface->GetPlaneAt(0) : nullptr;
     if (!plane) return false;
@@ -641,6 +730,9 @@ class AmfVideoEncoder final : public MediaCodec {
   ComPtr<ID3D11DeviceContext> immediate_;
   amf::AMFContextPtr context_;
   amf::AMFComponentPtr component_;
+  static constexpr size_t kMaxSurfacePoolSize = 4;
+  std::vector<amf::AMFSurfacePtr> dx11_surface_pool_;
+  std::pair<int, int> surface_pool_size_{0, 0};
   Microsoft::WRL::Wrappers::HandleT<Microsoft::WRL::Wrappers::HandleTraits::HANDLENullTraits> poll_timer_;
   mutable std::mutex mutex_;
   MediaCodecConfig config_;

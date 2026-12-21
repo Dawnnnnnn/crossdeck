@@ -20,8 +20,10 @@
 namespace minirtc::webrtc {
 
 constexpr TimeDelta kLowRttDirectMaxRtt = TimeDelta::Millis(25);
+constexpr TimeDelta kUltraLowRttDirectMaxRtt = TimeDelta::Millis(15);
 constexpr TimeDelta kDefaultPacerHoldBackWindow = TimeDelta::Millis(5);
 constexpr TimeDelta kLowRttPacerHoldBackWindow = TimeDelta::Millis(1);
+constexpr TimeDelta kUltraLowRttPacerHoldBackWindow = TimeDelta::Zero();
 constexpr TimeDelta kWifiTransientSpikeWindow = TimeDelta::Millis(150);
 constexpr TimeDelta kWifiTransientSpikeMaxDelta = TimeDelta::Millis(150);
 constexpr TimeDelta kWifiTransientBackoffConfirmation = TimeDelta::Millis(180);
@@ -209,16 +211,50 @@ inline int ApplyVideoResumeLimitToEncoderBudget(
       std::min<int64_t>(encoder_budget, resume_limit->bps()));
 }
 
-// Tighten pacer hold-back coalescing on healthy low-RTT direct P2P links while
-// preserving the default 5 ms window on relay, high-RTT, or impaired paths.
+// Tighten pacer hold-back coalescing on healthy low-RTT direct P2P links:
+// 0 ms hold-back on lossless ultra-low-RTT direct paths (<= 15 ms), 1 ms on
+// healthy low-RTT P2P (<= 25 ms), and 5 ms on relay, high-RTT, or impaired
+// paths.
 inline TimeDelta ComputeMaxHoldBackWindow(bool relay_path, TimeDelta rtt,
                                           bool recovering, bool burst_hold,
                                           uint8_t fraction_loss) {
-  if (!relay_path && !recovering && !burst_hold && fraction_loss < 5 &&
-      rtt.IsFinite() && rtt > TimeDelta::Zero() && rtt <= kLowRttDirectMaxRtt) {
-    return kLowRttPacerHoldBackWindow;
+  if (!relay_path && !recovering && !burst_hold && rtt.IsFinite() &&
+      rtt > TimeDelta::Zero()) {
+    if (fraction_loss == 0 && rtt <= kUltraLowRttDirectMaxRtt) {
+      return kUltraLowRttPacerHoldBackWindow;
+    }
+    if (fraction_loss < 5 && rtt <= kLowRttDirectMaxRtt) {
+      return kLowRttPacerHoldBackWindow;
+    }
   }
   return kDefaultPacerHoldBackWindow;
+}
+
+// Derives a safe RTP video payload ceiling from the DPLPMTUD-confirmed wire
+// MTU. While RS-FEC is actively emitting parity, stay within 1100 B so full
+// RTP packets remain under kFecMaxMediaPacket (1148 B). When FEC is inactive
+// (e.g. lossless low-RTT direct paths), expand up to `max_packetizer_payload`
+// after reserving IP/UDP, SRTP, RTP, extension, RTX OSN, and FU overhead.
+inline uint32_t ComputeVideoRtpMaxPayloadSize(
+    uint32_t confirmed_wire_mtu, size_t network_overhead_bytes,
+    bool enable_srtp, bool fec_active, uint32_t max_packetizer_payload,
+    uint32_t min_payload = 900) {
+  constexpr uint32_t kFecSafePayloadLimit = 1100;
+  // 12 B RTP + 8 B AST extension + 2 B RTX OSN + 4 B codec FU + 2 B margin.
+  constexpr size_t kRtpProtocolOverhead = 28;
+  const size_t srtp_overhead = enable_srtp ? 16 : 0;
+  const size_t total_overhead =
+      network_overhead_bytes + srtp_overhead + kRtpProtocolOverhead;
+  uint32_t derived = kFecSafePayloadLimit;
+  if (confirmed_wire_mtu > total_overhead + min_payload) {
+    derived = static_cast<uint32_t>(confirmed_wire_mtu - total_overhead);
+  } else if (confirmed_wire_mtu > 0) {
+    derived = min_payload;
+  }
+  const uint32_t upper =
+      fec_active ? std::min(kFecSafePayloadLimit, max_packetizer_payload)
+                 : max_packetizer_payload;
+  return std::clamp(derived, std::min(min_payload, upper), upper);
 }
 
 // Detect a brief, lossless RTT spike (such as a Wi-Fi off-channel scan) while

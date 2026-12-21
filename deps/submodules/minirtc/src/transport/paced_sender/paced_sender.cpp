@@ -544,6 +544,12 @@ void PacedSender::ApplyPacingConfig(std::optional<webrtc::PacerConfig> config,
       if (config->max_hold_back_window)
         max_hold_back_window_ = std::max(webrtc::TimeDelta::Zero(),
                                          *config->max_hold_back_window);
+      const bool ultra_low_rtt_direct =
+          !config->congestion_backoff &&
+          config->adaptive_burst_enabled.value_or(false) &&
+          config->max_hold_back_window.has_value() &&
+          *config->max_hold_back_window == webrtc::TimeDelta::Zero();
+      pacing_controller_.SetDirectBurstEnabled(ultra_low_rtt_direct);
       // Audio bypasses pacing but still needs airtime during a large IDR.
       const auto total = config->data_rate();
       const auto reserve = std::min(total * 0.5, audio_reserve);

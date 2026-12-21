@@ -224,7 +224,9 @@ bool RtpVideoReceiver::StoreFrameFragment(std::map<uint16_t, Packet>& fragments,
   // A previously missing fragment advances assembly even after the tail arrived.
   pending_frame.last_progress_time = clock_->CurrentTime().ms();
   if (!pending_frame.last_sequence_number) {
-    RequestProcess();  // Arm recovery even if no further fragment arrives.
+    // Signal InsertMediaPacket to arm recovery if this packet does not also
+    // complete the frame immediately (avoiding a mid-frame worker wakeup).
+    incomplete_frame_armed_on_insert_ = true;
     pending_frame.arrival_time = pending_frame.last_progress_time;
     pending_frame.request_generation =
         keyframe_request_generation_.load(std::memory_order_relaxed);
@@ -290,9 +292,113 @@ void RtpVideoReceiver::CommitPendingFrame(
   pending_frame.is_complete = true;
   pending_frame.is_keyframe = is_keyframe;
   pending_frame.last_sequence_number = end_sequence_number;
-  lock.unlock();
-  // A completed frame may be ready before its recovery deadline.
-  RequestProcess();
+  frame_committed_on_insert_ = true;
+}
+
+void RtpVideoReceiver::TryDeliverReadyFramesFastPath() {
+  if (!is_running_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  while (true) {
+    // Non-blocking try_lock serializes complete-frame delivery with Process()
+    // so frames are always handed to the decode queue in strict RTP timestamp
+    // order and admission/submission state never races across threads. If
+    // Process() is already delivering, wake it and return immediately.
+    std::unique_lock<std::mutex> delivery_lock(frame_delivery_mtx_,
+                                               std::try_to_lock);
+    if (!delivery_lock.owns_lock()) {
+      RequestProcess();
+      return;
+    }
+
+    std::unique_ptr<ReceivedFrame> completed_frame;
+    bool completed_keyframe = false;
+    uint32_t recovery_timestamp = 0;
+    uint64_t recovery_request_generation = 0;
+    bool soft_fir_avoided = false;
+    bool need_worker_process = false;
+    bool more_pending = false;
+    const auto now = clock_->CurrentTime();
+    const int64_t now_ms = now.ms();
+
+    {
+      // Lock order: frame_delivery_mtx_ -> nack_mtx_ -> pending_frames_mtx_.
+      std::lock_guard<std::mutex> nack_lock(nack_mtx_);
+      std::lock_guard<std::mutex> pending_lock(pending_frames_mtx_);
+      if (pending_frames_.empty()) {
+        return;
+      }
+      auto it = pending_frames_.begin();
+      const bool is_older_than_decoded =
+          last_complete_frame_ts_.has_value() &&
+          !webrtc::AheadOf(it->first, *last_complete_frame_ts_);
+      const bool has_blocking_nacks =
+          nack_ && nack_->FirstMissingTime(it->second.last_sequence_number)
+                       .has_value();
+      const int64_t frame_age_ms = now_ms - it->second.arrival_time;
+      const int64_t assembly_limit_ms = FrameAssemblyLimitMs(
+          it->second.is_keyframe, pending_frames_.size() == 1);
+
+      if (is_older_than_decoded || !it->second.is_complete ||
+          (awaiting_keyframe_ && !it->second.is_keyframe) ||
+          (has_blocking_nacks && !it->second.is_keyframe) ||
+          (!it->second.is_keyframe && frame_age_ms > assembly_limit_ms)) {
+        need_worker_process = true;
+      } else {
+        bool admitted =
+            !frame_admission_ || frame_admission_(it->second.is_keyframe);
+        if (!admitted) {
+          admission_waiting_.store(true, std::memory_order_seq_cst);
+          admitted = frame_admission_(it->second.is_keyframe);
+          if (admitted) {
+            admission_waiting_.store(false, std::memory_order_relaxed);
+          }
+        }
+        if (!admitted) {
+          recovery_admission_stalls_.fetch_add(1, std::memory_order_relaxed);
+          need_worker_process = true;
+        } else {
+          admission_waiting_.store(false, std::memory_order_relaxed);
+          if (it->second.is_keyframe && nack_ &&
+              it->second.last_sequence_number) {
+            nack_->ClearUpTo(*it->second.last_sequence_number);
+          }
+          awaiting_keyframe_ = false;
+          soft_fir_avoided = it->second.recovery_escalated &&
+                             !it->second.soft_fir_requested;
+          recovery_timestamp = it->first;
+          recovery_request_generation = it->second.request_generation;
+          completed_keyframe = it->second.is_keyframe;
+          last_complete_frame_ts_ = it->first;
+          completed_frame = std::move(it->second.frame);
+          pending_frames_.erase(it);
+          more_pending = !pending_frames_.empty();
+        }
+      }
+    }
+
+    if (need_worker_process) {
+      delivery_lock.unlock();
+      RequestProcess();
+      return;
+    }
+
+    if (soft_fir_avoided) {
+      recovery_soft_fir_avoided_.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (completed_frame) {
+      OnCompleteRecoveryFrame(recovery_timestamp, completed_keyframe, now_ms,
+                              recovery_request_generation);
+      recovery_completed_frames_.fetch_add(1, std::memory_order_relaxed);
+      if (on_receive_complete_frame_) {
+        on_receive_complete_frame_(std::move(completed_frame));
+      }
+    }
+    if (!more_pending) {
+      return;
+    }
+  }
 }
 
 void RtpVideoReceiver::ClearFrameMarkers(uint32_t timestamp) {
@@ -357,7 +463,8 @@ void RtpVideoReceiver::InsertRtpPacket(RtpPacket& packet) {
   {
     std::lock_guard<std::mutex> lock(fec_mtx_);
     if (repair && !fec_receiver_) return;
-    if (fec_receiver_ && !obsolete && (repair || fec_source)) {
+    if (fec_receiver_ && !obsolete &&
+        (repair || (fec_source && media.Size() <= kFecMaxMediaPacket))) {
       recovered = fec_receiver_->AddPacket(
           media.Buffer().data(), media.Size(), clock_->CurrentTime().ms());
     }
@@ -510,9 +617,15 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& media_packet,
     return;
   }
 
+  bool frame_committed = false;
+  bool incomplete_armed = false;
   if (payload_type == rtp::H265) {
     std::lock_guard<std::mutex> lock(frame_assembly_mtx_);
+    frame_committed_on_insert_ = false;
+    incomplete_frame_armed_on_insert_ = false;
     ProcessH265RtpPacket(media_packet);
+    frame_committed = frame_committed_on_insert_;
+    incomplete_armed = incomplete_frame_armed_on_insert_;
   } else if (payload_type == rtp::PAYLOAD_TYPE::AV1) {
     RtpPacketAv1 rtp_packet_av1;
     if (!rtp_packet_av1.Build(media_packet.Buffer().data(),
@@ -529,7 +642,11 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& media_packet,
 #endif
     {
       std::lock_guard<std::mutex> lock(frame_assembly_mtx_);
+      frame_committed_on_insert_ = false;
+      incomplete_frame_armed_on_insert_ = false;
       CheckIsAv1FrameCompleted(rtp_packet_av1);
+      frame_committed = frame_committed_on_insert_;
+      incomplete_armed = incomplete_frame_armed_on_insert_;
     }
   } else if (payload_type == rtp::PAYLOAD_TYPE::H264) {
     RtpPacketH264 rtp_packet_h264;
@@ -547,8 +664,22 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& media_packet,
 #endif
     {
       std::lock_guard<std::mutex> lock(frame_assembly_mtx_);
+      frame_committed_on_insert_ = false;
+      incomplete_frame_armed_on_insert_ = false;
       ProcessH264RtpPacket(rtp_packet_h264);
+      frame_committed = frame_committed_on_insert_;
+      incomplete_armed = incomplete_frame_armed_on_insert_;
     }
+  }
+
+  if (frame_committed) {
+    // Fast path: deliver complete lossless frames directly to the decode queue
+    // without waiting for an extra RtpVideoReceiver worker thread wakeup.
+    TryDeliverReadyFramesFastPath();
+  } else if (incomplete_armed) {
+    // Arm recovery timer slightly delayed so lossless multi-packet bursts
+    // complete and take the fast path without mid-frame lock contention.
+    RequestProcess(std::chrono::milliseconds(5));
   }
 }
 
@@ -1263,6 +1394,7 @@ bool RtpVideoReceiver::Process() {
 
   const FrameRecoveryTiming recovery_timing = GetFrameRecoveryTiming();
   while (true) {
+    std::unique_lock<std::mutex> delivery_lock(frame_delivery_mtx_);
     std::unique_ptr<ReceivedFrame> completed_frame;
     uint32_t dropped_timestamp = 0;
     bool dropped_frame = false;
@@ -1279,8 +1411,8 @@ bool RtpVideoReceiver::Process() {
     const int64_t now_ms = now.ms();
 
     {
-      // Always acquire NACK state before pending-frame state. Packet ingestion
-      // never holds these locks in the opposite order.
+      // Lock order: frame_delivery_mtx_ -> nack_mtx_ -> pending_frames_mtx_.
+      // Packet ingestion never holds these locks in the opposite order.
       std::lock_guard<std::mutex> nack_lock(nack_mtx_);
       std::lock_guard<std::mutex> pending_lock(pending_frames_mtx_);
       if (pending_frames_.empty()) {
@@ -1453,6 +1585,13 @@ bool RtpVideoReceiver::Process() {
         // recreate the same pending frame and time out a second time.
         MarkFrameDiscardedLocked(dropped_timestamp);
       }
+    }
+
+    if (dropped_frame || recovery_timed_out || soft_stall_started ||
+        request_soft_fir) {
+      // Never hold frame_delivery_mtx_ across DropFrameAssembly (which locks
+      // frame_assembly_mtx_) or outbound RTCP/NACK network callbacks.
+      delivery_lock.unlock();
     }
 
     if (dropped_frame) {
