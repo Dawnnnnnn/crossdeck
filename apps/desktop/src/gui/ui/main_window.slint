@@ -664,6 +664,7 @@ export component MainWindow inherits Window {
 
     public function reset-gallery-transient() { gallery.reset-transient(); root.menu-open = false; root.gallery-network-open = false; }
     in property <bool> custom-titlebar: false;
+    in property <bool> x11-resize-supported: false;
     in property <bool> window-active: true;
     in property <bool> window-maximized: false;
     private property <bool> is-window-maximized: root.maximized || root.window-maximized;
@@ -5300,7 +5301,7 @@ export component MainWindow inherits Window {
     // 8-direction invisible resize handles for frameless Linux X11 windows.
     // Directions follow EWMH _NET_WM_MOVERESIZE:
     // TopLeft=0, Top=1, TopRight=2, Right=3, BottomRight=4, Bottom=5, BottomLeft=6, Left=7.
-    if root.custom-titlebar && !root.gallery-fullscreen && !root.is-window-maximized: Rectangle {
+    if root.custom-titlebar && root.x11-resize-supported && !root.gallery-fullscreen && !root.is-window-maximized: Rectangle {
         x: 0px;
         y: 0px;
         width: parent.width;

@@ -1394,6 +1394,7 @@ export component StreamWindow inherits Window {
     }
     in property <bool> remote-app-supported: false;
     in property <bool> remote-app-active: false;
+    in property <bool> remote-app-minimized: false;
     in-out property <bool> remote-app-picker-open: false;
     in property <bool> remote-app-loading: false;
     in property <string> remote-app-title;
@@ -1402,6 +1403,7 @@ export component StreamWindow inherits Window {
     in property <[RemoteAppWindowItem]> remote-app-windows;
     callback request-remote-app-list();
     callback select-remote-app-window(string);
+    callback restore-remote-app-window();
     callback exit-remote-app();
     callback close-remote-app-picker();
     in property <bool> view-only;
@@ -2156,7 +2158,7 @@ export component StreamWindow inherits Window {
         let over-file-panel = root.file-transfer-visible
             && pointer-x >= root.file-panel-x && pointer-x <= root.file-panel-x + root.file-panel-width
             && pointer-y >= root.file-panel-y && pointer-y <= root.file-panel-y + root.file-panel-height;
-        let over-remote-app-status = root.remote-app-active && root.remote-app-status-message != ""
+        let over-remote-app-status = root.remote-app-status-message != ""
             && !root.modal-visible
             && pointer-x >= remote-app-status-card.x
             && pointer-x <= remote-app-status-card.x + remote-app-status-card.width
@@ -3560,12 +3562,12 @@ export component StreamWindow inherits Window {
                 direct-badge: root.game-hud-direct-badge;
             }
 
-            // RemoteApp minimized/closed status overlay card with quick recovery actions.
+            // RemoteApp minimized/closed/unsupported status overlay card with quick recovery actions.
             remote-app-status-card := DialogSurface {
-                visible: root.remote-app-active && root.remote-app-status-message != "" && !root.modal-visible;
+                visible: root.remote-app-status-message != "" && !root.modal-visible;
                 x: (parent.width - self.width) / 2;
                 y: max(16px, (parent.height - self.height) / 2);
-                width: min(420px, parent.width - 32px);
+                width: min(460px, parent.width - 32px);
                 height: remote-app-status-layout.preferred-height;
                 border-radius: UiRadius.surface;
                 outline-color: UiSurface.edge;
@@ -3612,16 +3614,17 @@ export component StreamWindow inherits Window {
                         WorkbenchButton {
                             width: max(112px, self.content-width);
                             height: 32px;
+                            primary: !root.remote-app-supported && !root.remote-app-minimized;
                             icon: FontAwesomeIcons.display;
                             icon-size: 12px;
                             text: StreamStrings.remote-app-exit;
                             text-size: 12px;
                             clicked => { root.exit-remote-app(); }
                         }
-                        WorkbenchButton {
+                        if root.remote-app-supported: WorkbenchButton {
                             width: max(104px, self.content-width);
                             height: 32px;
-                            primary: true;
+                            primary: !root.remote-app-minimized;
                             icon: FontAwesomeIcons.layer-group;
                             icon-size: 12px;
                             text: StreamStrings.remote-app-switch;
@@ -3630,6 +3633,16 @@ export component StreamWindow inherits Window {
                                 root.remote-app-picker-open = true;
                                 root.request-remote-app-list();
                             }
+                        }
+                        if root.remote-app-minimized: WorkbenchButton {
+                            width: max(96px, self.content-width);
+                            height: 32px;
+                            primary: true;
+                            icon: FontAwesomeIcons.expand;
+                            icon-size: 12px;
+                            text: StreamStrings.window-restore;
+                            text-size: 12px;
+                            clicked => { root.restore-remote-app-window(); }
                         }
                     }
                 }

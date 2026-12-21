@@ -176,6 +176,11 @@ private:
   void SetStreamFullscreen(StreamView& view, bool fullscreen);
   void SyncStreamWindow(StreamView& view);
   void SyncStreamDisplayTabs(StreamView& view, bool connected);
+  void SyncStreamRemoteApp(StreamView& view, bool connected,
+                           HostPlatform remote_platform,
+                           bool host_info_received);
+  void AdaptStreamWindowForRemoteApp(StreamView& view, int target_width,
+                                     int target_height);
   void SyncDisplayWindows(StreamView& view);
   void BindDisplayWindowInput(StreamView& view, int slot);
   bool SwitchStreamDisplay(StreamView& view, int slot);
@@ -276,7 +281,8 @@ private:
   void JoinPortableWindowsServiceInstallThread();
 #endif
   void ConnectFromUi(const std::string &remote_id, bool view_only,
-                     bool file_transfer = false, bool port_forward = false);
+                     bool file_transfer = false, bool port_forward = false,
+                     bool remote_app = false);
   void SetSessionViewOnly(const std::shared_ptr<RemoteSession>& session, bool view_only);
   void DisconnectSession(const std::string &remote_id);
   // True defers disconnect until SyncStreamWindow consumes the lock result.
