@@ -559,14 +559,17 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
         // The first HostInfo can arrive before the host is ready to accept it.
         const bool file_only = props->file_transfer_only_.load();
         const bool tunnel_only = props->tunnel_only_.load();
+        const bool remote_app_only = props->remote_app_only_.load();
         const bool no_screen_only = file_only || tunnel_only;
         auto info = runtime->BuildHostInformation(
             true,
-            no_screen_only ? std::vector<DisplayResolutionPreference>{}
-                           : runtime->remote_display_settings_.GetResolutions(
-                                 props->device_preference_key_));
+            (no_screen_only || remote_app_only)
+                ? std::vector<DisplayResolutionPreference>{}
+                : runtime->remote_display_settings_.GetResolutions(
+                      props->device_preference_key_));
         if (no_screen_only) info["host_info"]["file_transfer_only"] = true;
         if (tunnel_only) info["host_info"]["tunnel_only"] = true;
+        if (remote_app_only) info["host_info"]["remote_app_only"] = true;
         const auto msg = info.dump();
         const int ret = MiniRtcSendReliableDataFrame(
             props->peer_, msg.data(), msg.size(), runtime->control_data_label_.c_str());
@@ -603,6 +606,8 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
           props->port_forward_allowed_ = false;
           props->port_forward_lan_allowed_ = false;
           props->port_forward_version_ = 0;
+          props->remote_app_supported_ = false;
+          props->remote_app_protocol_version_ = 0;
           props->supports_text_input_ = false;
           props->keyboard_layout_mode_ = KeyboardLayoutMode::Physical;
           props->remote_app_version_.clear();
@@ -656,6 +661,10 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
         {
           std::lock_guard lock(props->display_resolution_mutex_);
           props->display_resolution_ = {};
+        }
+        {
+          std::lock_guard lock(props->remote_app_mutex_);
+          props->remote_app_.Reset();
         }
         {
           std::lock_guard lock(props->remote_cursor_state_mutex_);
@@ -722,9 +731,12 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
   } else {
     runtime->is_client_mode_ = false;
     if (disconnected) {
+      runtime->remote_app_.OnControllerDisconnected(remote_id);
       runtime->HandleServerControllerDisconnected(remote_id, "connection_closed");
       return;
     }
+    uint64_t connected_epoch = 0;
+    bool connected_remote_app_only = false;
     {
       std::unique_lock lock(runtime->connection_status_mutex_);
       if (!handler->IsDirect() && runtime->config_center_->IsIpDirectOnly()) return;
@@ -746,6 +758,14 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
         const bool automatic_enable = runtime->privacy_sessions_.Connected(
             remote_id, runtime->config_center_->IsEnablePrivacyScreen());
         runtime->ApplyPrivacyAdmission(automatic_enable);
+        connected_epoch = runtime->controller_connection_epochs_[remote_id];
+        connected_remote_app_only = runtime->privacy_sessions_.IsRemoteAppOnly(remote_id);
+        if (connected_remote_app_only) {
+          if (auto disp = runtime->controller_displays_.find(remote_id);
+              disp != runtime->controller_displays_.end()) {
+            disp->second.remote_app_suppresses_desktop = true;
+          }
+        }
       }
       if (status != MiniRtcConnectionConnected &&
           runtime->controller_connection_epochs_.erase(remote_id)) {
@@ -766,6 +786,8 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
     }
 
     if (status == MiniRtcConnectionConnected) {
+      runtime->remote_app_.OnControllerConnected(
+          remote_id, connected_epoch, connected_remote_app_only);
 #if _WIN32
       runtime->last_windows_service_status_tick_ = 0;
 #endif
@@ -916,6 +938,10 @@ nlohmann::json GuiRuntime::BuildHostInformation(bool advertise_trust,
   action.i.port_forward_lan_allowed =
       pf_mode >= ConfigCenter::kPortForwardModeLan;
   action.i.port_forward_version = static_cast<int>(port_forward::kProtocolVersion);
+  action.i.supports_remote_app = SupportsRemoteApp();
+  action.i.remote_app_only = false;
+  action.i.remote_app_version =
+      action.i.supports_remote_app ? kRemoteAppProtocolVersion : 0;
   for (std::size_t i = 0; i < action.i.display_num; ++i)
     LOG_INFO("Local display [{}:{}] {}x{}", i + 1, action.i.display_list[i],
              action.i.right[i] - action.i.left[i], action.i.bottom[i] - action.i.top[i]);
@@ -940,13 +966,15 @@ void GuiRuntime::AnnounceHostCapabilities(const std::string& id) {
   if (DeferDisplayPublication()) return;
 #endif
   auto message = BuildHostInformation();
-#if defined(_WIN32) || (defined(__linux__) && !defined(__OHOS__))
+#if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   {
     std::lock_guard lock(controller_trust_mutex_);
     const auto it = controller_trust_.find(id);
     if (it != controller_trust_.end() && it->second.locked_on_connect) {
 #ifdef _WIN32
       message["windows_unlock_probe"] = true;
+#elif defined(__APPLE__)
+      if (!unattended_host_) message["macos_unlock_probe"] = true;
 #else
       message["linux_unlock_probe"] = true;
 #endif
@@ -1003,6 +1031,13 @@ void GuiRuntime::SendHostInformation(const std::string& id, nlohmann::json infor
         pf_mode >= ConfigCenter::kPortForwardModeLan;
     host["port_forward_version"] =
         static_cast<int>(port_forward::kProtocolVersion);
+    const bool remote_app_supported = SupportsRemoteApp();
+    host["supports_remote_app"] = remote_app_supported;
+    if (remote_app_supported) {
+      host["remote_app_version"] = kRemoteAppProtocolVersion;
+    } else {
+      host.erase("remote_app_version");
+    }
   }
 #endif
 #ifdef __APPLE__

@@ -82,7 +82,7 @@ WindowsUnlock::Response WindowsUnlock::Handle(std::string_view data, const Devic
     if (message.at("op") == "offer" && s.step == Step::idle) {
       unlock::Offer offer{s.nonce, message.at("host"), message.at("recipient"), message.at("account")};
       offer.allow_blank = message.value("blank_password", false);
-      if (offer.IsLinux() || !offer.ValidAccount() || offer.recipient.size() != 64 ||
+      if (offer.IsLinux() || offer.IsMacos() || !offer.ValidAccount() || offer.recipient.size() != 64 ||
           offer.recipient.find_first_not_of("0123456789abcdef") != std::string::npos) return out;
       if (s.lan) {
         auto binding = direct.UnlockChannelBinding();

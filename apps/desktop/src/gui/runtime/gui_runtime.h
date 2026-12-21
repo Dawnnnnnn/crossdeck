@@ -16,7 +16,7 @@
 #include <memory>
 #include <string>
 
-#if defined(_WIN32) || (defined(__linux__) && !defined(__OHOS__))
+#if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
 namespace crossdesk::unlock { struct HostExchange; }
 #endif
 
@@ -39,6 +39,7 @@ namespace crossdesk::unlock { struct HostExchange; }
 #include "runtime/peer_event_handler.h"
 #include "runtime/peer_transport.h"
 #include "runtime/port_forward_runtime.h"
+#include "runtime/remote_app_runtime.h"
 #include "runtime/roughtime.h"
 #include "runtime/privacy_session_policy.h"
 #include "runtime/trusted_devices.h"
@@ -64,6 +65,29 @@ class DeviceRegistration;
 // Shared GUI runtime. It owns subsystem controllers and cross-cutting session
 // state, but no window lifecycle, UI view, or transport callback methods.
 class GuiRuntime : protected gui_detail::GuiState {
+ public:
+  // Thread-safe controller APIs for RemoteApp (application-level remote control).
+  bool RequestRemoteAppList(const std::string& remote_id);
+  bool SelectRemoteAppWindow(const std::string& remote_id, uint64_t window_id);
+  bool ExitRemoteApp(const std::string& remote_id);
+  bool RestoreRemoteAppWindow(const std::string& remote_id,
+                              uint64_t window_id = 0);
+  bool FocusRemoteAppWindow(const std::string& remote_id,
+                            uint64_t window_id = 0);
+  bool CloseRemoteAppWindow(const std::string& remote_id,
+                            uint64_t window_id = 0);
+  RemoteAppSnapshot GetRemoteAppSnapshot(const std::string& remote_id) const;
+  bool IsRemoteAppSupported(const std::string& remote_id) const;
+  bool IsRemoteAppActive(const std::string& remote_id) const;
+
+  // Host-side cursor coordinate remapping for controllers in RemoteApp mode.
+  // Returns true if |state| was remapped into the active window's normalized
+  // coordinates; returns false when |remote_id| is in desktop mode.
+  bool RemapCursorStateForController(const std::string& remote_id,
+                                     const std::vector<DisplayInfo>& displays,
+                                     CursorState* state) const;
+  void TickRemoteApp();
+
  protected:
   using FileTransferState = gui_detail::FileTransferState;
   using RemoteSession = gui_detail::RemoteSession;
@@ -254,7 +278,7 @@ class GuiRuntime : protected gui_detail::GuiState {
                                   const nlohmann::json& message);
   void SubmitSessionUnlock(const std::shared_ptr<RemoteSession>& session,
                            std::shared_ptr<unlock::Password> password, bool remember);
-#if defined(_WIN32) || (defined(__linux__) && !defined(__OHOS__))
+#if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   void TickSessionUnlock();
 #endif
   std::optional<TrustedDevices::Device> VerifiedController(const std::string& remote_id);
@@ -272,9 +296,9 @@ class GuiRuntime : protected gui_detail::GuiState {
     std::chrono::steady_clock::time_point deadline{}, next_challenge{};
     std::optional<std::chrono::steady_clock::time_point> rejection_close_at;
     bool supports_rejection_notice = false;
-#if defined(_WIN32) || (defined(__linux__) && !defined(__OHOS__))
+#if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
     std::shared_ptr<unlock::HostExchange> unlock;
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     std::string locked_session;
 #endif
     bool locked_on_connect = false;
@@ -417,6 +441,7 @@ class GuiRuntime : protected gui_detail::GuiState {
 #endif
   static HostPlatform ClientPlatform();
   bool SupportsClipboardWriteAck() const;
+  bool SupportsRemoteApp() const;
   nlohmann::json BuildHostInformation(bool advertise_trust = false,
       const std::vector<DisplayResolutionPreference>& preferences = {},
       const std::vector<DisplayResolutionInfo>* resolutions = nullptr);
@@ -542,6 +567,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   SessionDeviceManager devices_;
   FileTransferManager transfers_;
   PortForwardRuntime port_forward_;
+  RemoteAppRuntime remote_app_;
   SettingsManager settings_;
   RemoteDisplaySettingsStore remote_display_settings_;
   KeyboardController keyboard_;
@@ -564,6 +590,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   friend class SessionDeviceManager;
   friend class FileTransferManager;
   friend class PortForwardRuntime;
+  friend class RemoteAppRuntime;
   friend class SettingsManager;
   friend class KeyboardController;
   friend class PeerEventHandler;

@@ -100,6 +100,27 @@ bool IsValidInputSensitivity(std::int64_t percent) {
   return percent >= 10 && percent <= 500;
 }
 
+std::optional<int> ParseGameModeHudStyle(const char* value) {
+  if (!value) return std::nullopt;
+  std::string_view sv(value);
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+    sv.remove_suffix(1);
+  }
+  if (sv.empty()) return std::nullopt;
+  int parsed = 0;
+  const auto [ptr, ec] =
+      std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+  if (ec != std::errc{} || ptr != sv.data() + sv.size()) return std::nullopt;
+  if (parsed < ConfigCenter::kGameModeHudStyleOff ||
+      parsed > ConfigCenter::kGameModeHudStyleTransparent) {
+    return std::nullopt;
+  }
+  return parsed;
+}
+
 int ReadStartingBitrate(const CSimpleIniA& ini, const char* section,
                         const char* key, int fallback,
                         std::vector<ConfigCenter::StartingBitrateCorrection>* invalid = nullptr) {
@@ -441,6 +462,37 @@ int ConfigCenter::Load(LoadMode mode) {
   auto_download_updates_ = ini_->GetBoolValue(
       section_, "auto_download_updates", kDefaultAutoDownloadUpdates);
   auto_install_updates_ = ini_->GetBoolValue(section_, "auto_install_updates", false);
+  const char* raw_update_mirror = ini_->GetValue(section_, "update_mirror", nullptr);
+  if (raw_update_mirror != nullptr) {
+    const auto parsed_mirror = updater::TryParseUpdateMirror(raw_update_mirror);
+    const auto resolved_mirror = parsed_mirror.value_or(updater::UpdateMirror::Auto);
+    update_mirror_.store(resolved_mirror);
+    const std::string canonical_key(updater::UpdateMirrorToKey(resolved_mirror));
+    if (!parsed_mirror) {
+      LOG_WARN("Invalid update_mirror configuration, falling back to auto");
+    }
+    if (canonical_key != raw_update_mirror) {
+      ini_->SetValue(section_, "update_mirror", canonical_key.c_str());
+      persist_config_migration = true;
+    }
+  } else {
+    update_mirror_.store(updater::UpdateMirror::Auto);
+  }
+  const char* raw_hud_style = ini_->GetValue(section_, "game_mode_hud_style", nullptr);
+  if (raw_hud_style != nullptr) {
+    const auto parsed_style = ParseGameModeHudStyle(raw_hud_style);
+    const int resolved_style = parsed_style.value_or(kDefaultGameModeHudStyle);
+    game_mode_hud_style_.store(resolved_style);
+    if (!parsed_style) {
+      LOG_WARN("Invalid game_mode_hud_style configuration, falling back to translucent (1)");
+    }
+    if (std::to_string(resolved_style) != raw_hud_style) {
+      ini_->SetLongValue(section_, "game_mode_hud_style", resolved_style);
+      persist_config_migration = true;
+    }
+  } else {
+    game_mode_hud_style_.store(kDefaultGameModeHudStyle);
+  }
 
   const char* file_transfer_save_path_value =
       ini_->GetValue(section_, "file_transfer_save_path", nullptr);
@@ -624,6 +676,9 @@ int ConfigCenter::Save() {
                 last_presented_release_.c_str());
   ini_->SetBoolValue(section_, "auto_download_updates", auto_download_updates_);
   ini_->SetBoolValue(section_, "auto_install_updates", auto_install_updates_);
+  const std::string update_mirror_key(updater::UpdateMirrorToKey(GetUpdateMirror()));
+  ini_->SetValue(section_, "update_mirror", update_mirror_key.c_str());
+  ini_->SetLongValue(section_, "game_mode_hud_style", GetGameModeHudStyle());
 
   ini_->SetValue(section_, "file_transfer_save_path",
                 file_transfer_save_path_.c_str());
@@ -1489,6 +1544,33 @@ int ConfigCenter::SetUpdatePreferences(bool download, bool install) {
   auto_download_updates_ = download;
   auto_install_updates_ = install;
   return 0;
+}
+
+int ConfigCenter::SetUpdateMirror(updater::UpdateMirror mirror) {
+  const auto normalized = updater::NormalizeUpdateMirror(mirror);
+  if (normalized == GetUpdateMirror()) return 0;
+  const std::string key(updater::UpdateMirrorToKey(normalized));
+  if (StoreValues({{"update_mirror", key}}) != 0) return -1;
+  update_mirror_.store(normalized);
+  return 0;
+}
+
+updater::UpdateMirror ConfigCenter::GetUpdateMirror() const {
+  return updater::NormalizeUpdateMirror(update_mirror_.load());
+}
+
+int ConfigCenter::SetGameModeHudStyle(int style) {
+  const int normalized = NormalizeGameModeHudStyle(style);
+  if (normalized == GetGameModeHudStyle()) return 0;
+  if (StoreValues({{"game_mode_hud_style", std::to_string(normalized)}}) != 0) {
+    return -1;
+  }
+  game_mode_hud_style_.store(normalized);
+  return 0;
+}
+
+int ConfigCenter::GetGameModeHudStyle() const {
+  return NormalizeGameModeHudStyle(game_mode_hud_style_.load());
 }
 
 int ConfigCenter::SetLastPresentedRelease(const std::string& version) {

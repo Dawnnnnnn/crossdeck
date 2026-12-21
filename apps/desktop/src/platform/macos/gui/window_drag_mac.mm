@@ -547,7 +547,7 @@ float MainWindowInitialPositionYOffset() {
     const NSRect content = NSMakeRect(0, 0, 640, 486);
     const NSRect frame = [NSWindow frameRectForContentRect:content
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                  NSWindowStyleMaskMiniaturizable];
+                  NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable];
     return float(NSMaxY(frame) - NSMaxY(content));
   }
 }
@@ -614,10 +614,7 @@ bool ConfigureMainWindowChrome(void *opaque_slint_view, bool gallery) {
     window.excludedFromWindowsMenu = NO;
     if (gallery) gallery_window = window;
     if (gallery && gallery_fullscreen) return true;
-    if (gallery)
-      window.styleMask |= NSWindowStyleMaskResizable;
-    else
-      window.styleMask &= ~NSWindowStyleMaskResizable;
+    window.styleMask |= NSWindowStyleMaskResizable;
     window.collectionBehavior =
         (window.collectionBehavior & ~(NSWindowCollectionBehaviorFullScreenPrimary |
                                        NSWindowCollectionBehaviorFullScreenAuxiliary |
@@ -690,30 +687,50 @@ void ReleaseMacStreamFullscreenPresentation(void* opaque_view) {
   [delegate prepareForClose:window];
 }
 
-bool MaximizeGalleryWindowWithoutAnimation() {
+namespace {
+NSWindow *ResolveTargetMainOrGalleryWindow(void *opaque_slint_view) {
+  if (opaque_slint_view != nullptr) {
+    NSView *slint_view = (__bridge NSView *)opaque_slint_view;
+    return slint_view.window;
+  }
+  return gallery_window;
+}
+}  // namespace
+
+bool MaximizeWindowWithoutAnimation(void *opaque_slint_view) {
   @autoreleasepool {
-    if (!gallery_window || gallery_fullscreen) return false;
-    NSScreen *screen = gallery_window.screen ?: NSScreen.mainScreen;
+    NSWindow *window = ResolveTargetMainOrGalleryWindow(opaque_slint_view);
+    if (!window || (window == gallery_window && gallery_fullscreen)) return false;
+    NSScreen *screen = window.screen ?: NSScreen.mainScreen;
     if (!screen) return false;
-    [gallery_window setFrame:screen.visibleFrame display:YES animate:NO];
+    [window setFrame:screen.visibleFrame display:YES animate:NO];
     return true;
   }
 }
 
-bool IsGalleryWindowMaximized() {
+bool IsWindowMaximized(void *opaque_slint_view) {
   @autoreleasepool {
-    if (!gallery_window || gallery_fullscreen) return false;
-    NSScreen *screen = gallery_window.screen;
+    NSWindow *window = ResolveTargetMainOrGalleryWindow(opaque_slint_view);
+    if (!window || (window == gallery_window && gallery_fullscreen)) return false;
+    NSScreen *screen = window.screen;
     if (!screen) return false;
     // isZoomed can report true for a constrained compact window. Only treat
     // the ordinary window as maximized when it fills the usable screen.
-    const NSRect frame = gallery_window.frame;
+    const NSRect frame = window.frame;
     const NSRect available = screen.visibleFrame;
     return std::abs(frame.origin.x - available.origin.x) < 1 &&
            std::abs(frame.origin.y - available.origin.y) < 1 &&
            std::abs(frame.size.width - available.size.width) < 1 &&
            std::abs(frame.size.height - available.size.height) < 1;
   }
+}
+
+bool MaximizeGalleryWindowWithoutAnimation(void *opaque_slint_view) {
+  return MaximizeWindowWithoutAnimation(opaque_slint_view);
+}
+
+bool IsGalleryWindowMaximized(void *opaque_slint_view) {
+  return IsWindowMaximized(opaque_slint_view);
 }
 
 bool ConfigureStreamWindowLiveResize(void *opaque_slint_view,

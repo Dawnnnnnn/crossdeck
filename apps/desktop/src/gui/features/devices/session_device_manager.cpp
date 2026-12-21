@@ -114,6 +114,7 @@ void SessionDeviceManager::OnControllerConnectionsChanged(
     if (no_screen_only || mode_changed) entry.speaker_started = false;
   } else {
     capture_demand_->controllers.erase(id);
+    owner_.remote_app_.MarkControllerDisconnected(id);
   }
 }
 
@@ -386,6 +387,7 @@ int SessionDeviceManager::InitializeScreenCapturer() {
 #endif
         for (const std::string &remote_id : connected_remote_ids) {
           if (owner_.UsesHostMirror(remote_id)) continue;
+          if (owner_.remote_app_.SuppressesDesktopVideo(remote_id)) continue;
           // Warm/shared capture may already be running for another controller.
           const bool send_frame = owner_.DisplayResolutionsReadyForCapture(remote_id) &&
               owner_.preview_subscriptions_.ShouldSend(remote_id, now_time, stream_id);
@@ -1209,6 +1211,7 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
 #endif
 
   UpdateDisplayCaptures();
+  owner_.remote_app_.TickHost();
 
 #if defined(__linux__) && !defined(__OHOS__)
   // Use the same admission snapshot as capture. A late disconnect callback
@@ -1579,6 +1582,7 @@ std::vector<HostDisplay> SessionDeviceManager::host_display_list() const {
 }
 
 void SessionDeviceManager::DestroyDevices() {
+  owner_.remote_app_.Shutdown();
   {
     std::lock_guard lock(display_captures_mutex_);
     for (auto& [_, capture] : display_captures_)

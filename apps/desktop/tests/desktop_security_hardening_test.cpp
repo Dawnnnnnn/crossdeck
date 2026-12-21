@@ -1,8 +1,10 @@
 #include <bounded_json.h>
 #include <file_transfer_core.h>
 #include <port_forward_protocol.h>
+#include <remote_app_protocol.h>
 
 #include <cassert>
+#include <cmath>
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
@@ -12,11 +14,61 @@
 #include <string>
 #include <vector>
 
+#include "autostart/autostart.h"
 #include "common/desktop_automation.h"
+#include "config_center/config_center.h"
 #include "features/devices/port_forward_ssh_launcher.h"
+#include "platform/autostart_backend.h"
+#include "platform/window_drag.h"
 #include "runtime/device_login.h"
 #include "runtime/port_forward_runtime.h"
+#include "runtime/privacy_session_policy.h"
+#include "runtime/remote_app_runtime.h"
 #include "runtime/trusted_devices.h"
+#if defined(__linux__) && !defined(__OHOS__)
+#include "platform/linux/runtime_daemon.h"
+#endif
+
+#if !__has_include(<slint.h>)
+#define CROSSDESK_GALLERY_WINDOW_STATE_CUSTOM_SLINT 1
+namespace slint {
+template <typename T>
+struct Size {
+  T width{};
+  T height{};
+  bool operator==(const Size& other) const = default;
+};
+template <typename T>
+struct Point {
+  T x{};
+  T y{};
+  bool operator==(const Point& other) const = default;
+};
+struct LogicalSize : Size<float> {
+  LogicalSize() = default;
+  explicit LogicalSize(Size<float> s) : Size<float>(s) {}
+};
+struct PhysicalSize : Size<uint32_t> {
+  PhysicalSize() = default;
+  explicit PhysicalSize(Size<uint32_t> s) : Size<uint32_t>(s) {}
+};
+struct LogicalPosition : Point<float> {
+  LogicalPosition() = default;
+  explicit LogicalPosition(Point<float> p) : Point<float>(p) {}
+};
+struct PhysicalPosition : Point<int32_t> {
+  PhysicalPosition() = default;
+  explicit PhysicalPosition(Point<int32_t> p) : Point<int32_t>(p) {}
+};
+class Window {
+ public:
+  float scale_factor() const { return 1.0f; }
+  void set_size(LogicalSize) {}
+  void set_position(LogicalPosition) {}
+};
+}  // namespace slint
+#endif
+#include "features/gallery/gallery_window_state.h"
 
 namespace crossdesk {
 
@@ -56,7 +108,62 @@ std::string TrustedDevices::Sign(std::string_view transcript) const {
   return "sig:" + std::to_string(transcript.size());
 }
 
+// Lightweight stubs for testing ConfigCenter persistence in isolation.
+bool EnableAutostart(const std::string&) { return true; }
+bool DisableAutostart(const std::string&) { return true; }
+bool IsAutostartEnabled(const std::string&) { return false; }
+bool ValidProxySettings(const ProxySettings& proxy) {
+  return proxy.mode == ProxyMode::Off || !proxy.url.empty();
+}
+bool LoadProxyPassword(const ProxySettings&, const std::filesystem::path&,
+                       std::string&) {
+  return false;
+}
+bool SaveProxyPassword(ProxySettings&, const std::filesystem::path&,
+                       const std::string&) {
+  return true;
+}
+void RemoveProxyPassword(const ProxySettings&, const std::filesystem::path&) {}
+
+namespace platform {
+bool MigrateLegacyAutostart(const std::string&) { return false; }
+#if defined(__linux__) && !defined(__OHOS__)
+LinuxRuntimeDaemon& LinuxRuntimeDaemon::Instance() {
+  static LinuxRuntimeDaemon instance;
+  return instance;
+}
+LinuxRuntimeDaemon::~LinuxRuntimeDaemon() = default;
+bool LinuxRuntimeDaemon::SetEnabled(bool, std::string&) { return true; }
+#endif
+}  // namespace platform
+
 }  // namespace crossdesk
+
+extern "C" {
+MiniRtcPeerPtr* MiniRtcCreatePeerWithNetworkProxy(const MiniRtcParams*,
+                                                  const char*,
+                                                  MiniRtcVideoCodec,
+                                                  const MiniRtcNetworkProxy*) {
+  return nullptr;
+}
+MiniRtcPeerPtr* MiniRtcCreatePeerWithSignalingProxy(const MiniRtcParams*,
+                                                    const char*,
+                                                    MiniRtcVideoCodec,
+                                                    const char*) {
+  return nullptr;
+}
+int MiniRtcSetIcePathCacheDirectory(MiniRtcPeerPtr*, const char*) { return 0; }
+int MiniRtcNormalizeNetworkProxy(const char*, size_t, char*, size_t) {
+  return -1;
+}
+int MiniRtcNormalizeSignalingProxy(const char*, size_t, char*, size_t) {
+  return -1;
+}
+int MiniRtcParseSignalServerAddress(const char*, size_t,
+                                    MiniRtcSignalServerAddress*) {
+  return -1;
+}
+}
 
 namespace {
 
@@ -505,6 +612,374 @@ bool TestPortForwardPolicyAndAuditSanitization() {
   return ok;
 }
 
+bool TestConfigCenterUpdateMirrorAndHudStyle() {
+  using crossdesk::ConfigCenter;
+  using crossdesk::updater::UpdateMirror;
+  bool ok = true;
+
+  const auto root = std::filesystem::temp_directory_path() /
+                    "crossdeck-config-center-sec-test";
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+  std::filesystem::create_directories(root, ec);
+  const auto ini_path = root / "config.ini";
+
+  // 1. Fresh config defaults: update_mirror=Auto, game_mode_hud_style=1 (Translucent).
+  {
+    ConfigCenter cfg(ini_path, ConfigCenter::LoadMode::RepairFile);
+    ok &= Expect(cfg.GetUpdateMirror() == UpdateMirror::Auto,
+                 "default update_mirror must be Auto");
+    ok &= Expect(cfg.GetGameModeHudStyle() ==
+                     ConfigCenter::kGameModeHudStyleTranslucent,
+                 "default game_mode_hud_style must be Translucent (1)");
+  }
+
+  // 2. All 7 built-in UpdateMirror values persist and reload cleanly.
+  const std::vector<UpdateMirror> builtin_mirrors = {
+      UpdateMirror::Auto,         UpdateMirror::Direct,
+      UpdateMirror::GhProxyCom,   UpdateMirror::GhProxyOrg,
+      UpdateMirror::HkGhProxyOrg, UpdateMirror::GhProxyIcu,
+      UpdateMirror::WgetLa,
+  };
+  for (const auto mirror : builtin_mirrors) {
+    {
+      ConfigCenter cfg(ini_path, ConfigCenter::LoadMode::RepairFile);
+      ok &= Expect(cfg.SetUpdateMirror(mirror) == 0,
+                   "SetUpdateMirror must succeed for built-in mirror");
+      ok &= Expect(cfg.GetUpdateMirror() == mirror,
+                   "GetUpdateMirror must immediately reflect built-in mirror");
+    }
+    {
+      ConfigCenter reloaded(ini_path, ConfigCenter::LoadMode::ReadOnly);
+      ok &= Expect(reloaded.GetUpdateMirror() == mirror,
+                   "reloaded update_mirror must match persisted built-in value");
+    }
+  }
+
+  // 3. Out-of-range UpdateMirror enum safely falls back to Auto.
+  {
+    ConfigCenter cfg(ini_path, ConfigCenter::LoadMode::RepairFile);
+    ok &= Expect(cfg.SetUpdateMirror(UpdateMirror::Direct) == 0,
+                 "precondition SetUpdateMirror(Direct) should succeed");
+    ok &= Expect(cfg.SetUpdateMirror(static_cast<UpdateMirror>(99)) == 0,
+                 "out-of-range UpdateMirror must safely fall back");
+    ok &= Expect(cfg.GetUpdateMirror() == UpdateMirror::Auto,
+                 "out-of-range UpdateMirror must resolve to Auto");
+    ok &= Expect(cfg.SetUpdateMirror(static_cast<UpdateMirror>(-3)) == 0 &&
+                     cfg.GetUpdateMirror() == UpdateMirror::Auto,
+                 "negative UpdateMirror must resolve to Auto");
+  }
+
+  // 4. Custom/illegal URLs written to config.ini are rejected and fall back to Auto.
+  const std::vector<std::string> illegal_mirrors = {
+      "https://evil.example.com/",
+      "https://gh-proxy.com/custom",
+      "http://gh-proxy.com",
+      "custom_source",
+      "gh-proxy.com@evil.test",
+      "",
+  };
+  for (const auto& bad_value : illegal_mirrors) {
+    {
+      std::ofstream out(ini_path, std::ios::binary | std::ios::trunc);
+      out << "[Settings]\nupdate_mirror = " << bad_value << "\n";
+    }
+    {
+      ConfigCenter ro(ini_path, ConfigCenter::LoadMode::ReadOnly);
+      ok &= Expect(ro.GetUpdateMirror() == UpdateMirror::Auto,
+                   "ReadOnly load must reject illegal/custom update_mirror URL");
+    }
+    {
+      ConfigCenter repaired(ini_path, ConfigCenter::LoadMode::RepairFile);
+      ok &= Expect(repaired.GetUpdateMirror() == UpdateMirror::Auto,
+                   "RepairFile load must fall back to Auto on illegal mirror");
+    }
+    {
+      std::ifstream in(ini_path, std::ios::binary);
+      const std::string content((std::istreambuf_iterator<char>(in)), {});
+      ok &= Expect(content.find("update_mirror = auto") != std::string::npos,
+                   "RepairFile load must rewrite illegal update_mirror to auto");
+    }
+  }
+
+  // 5. game_mode_hud_style valid roundtrip (0/1/2) & out-of-range fallback to 1.
+  for (int style : {0, 1, 2}) {
+    {
+      ConfigCenter cfg(ini_path, ConfigCenter::LoadMode::RepairFile);
+      ok &= Expect(cfg.SetGameModeHudStyle(style) == 0 &&
+                       cfg.GetGameModeHudStyle() == style,
+                   "valid game_mode_hud_style must persist");
+    }
+    {
+      ConfigCenter reloaded(ini_path, ConfigCenter::LoadMode::ReadOnly);
+      ok &= Expect(reloaded.GetGameModeHudStyle() == style,
+                   "reloaded game_mode_hud_style must match");
+    }
+  }
+  {
+    ConfigCenter cfg(ini_path, ConfigCenter::LoadMode::RepairFile);
+    ok &= Expect(cfg.SetGameModeHudStyle(0) == 0 &&
+                     cfg.GetGameModeHudStyle() == 0,
+                 "setting style 0 before fallback test should succeed");
+    ok &= Expect(cfg.SetGameModeHudStyle(-1) == 0 &&
+                     cfg.GetGameModeHudStyle() ==
+                         ConfigCenter::kGameModeHudStyleTranslucent,
+                 "negative game_mode_hud_style must fall back to Translucent (1)");
+    ok &= Expect(cfg.SetGameModeHudStyle(2) == 0 &&
+                     cfg.SetGameModeHudStyle(99) == 0 &&
+                     cfg.GetGameModeHudStyle() ==
+                         ConfigCenter::kGameModeHudStyleTranslucent,
+                 "out-of-range high game_mode_hud_style must fall back to 1");
+  }
+  for (const char* bad_hud : {"-2", "3", "999", "invalid", "1abc", ""}) {
+    {
+      std::ofstream out(ini_path, std::ios::binary | std::ios::trunc);
+      out << "[Settings]\ngame_mode_hud_style = " << bad_hud << "\n";
+    }
+    ConfigCenter repaired(ini_path, ConfigCenter::LoadMode::RepairFile);
+    ok &= Expect(repaired.GetGameModeHudStyle() ==
+                     ConfigCenter::kGameModeHudStyleTranslucent,
+                 "corrupt/out-of-range game_mode_hud_style in ini must fall back to 1");
+  }
+
+  std::filesystem::remove_all(root, ec);
+  return ok;
+}
+
+bool TestGalleryWindowStateResizableMainWindow() {
+  using crossdesk::gallery::WindowState;
+  bool ok = true;
+
+  WindowState state;
+  const slint::PhysicalPosition pos({120, 80});
+
+  // 1. Default main window size stays 640x472 when no custom size was observed.
+  const auto def1x = state.RestoreSize(false, 1.0f, 472.0f, 640.0f);
+  ok &= Expect(def1x.width == 640 && def1x.height == 472,
+               "default main window RestoreSize at 1x must be 640x472");
+  const auto def2x = state.RestoreSize(false, 2.0f, 472.0f, 640.0f);
+  ok &= Expect(def2x.width == 1280 && def2x.height == 944,
+               "default main window RestoreSize at 2x must be 1280x944");
+
+  // 2. Enlarging main window is remembered and NEVER snapped back by RecoverSizeMismatch.
+  const slint::PhysicalSize enlarged({960, 700});
+  state.Observe(false, pos, enlarged, 1.0f, false, false, 472.0f, 640.0f);
+  ok &= Expect(state.connection_size.has_value() &&
+                   std::abs(state.connection_size->width - 960.0f) < 0.5f &&
+                   std::abs(state.connection_size->height - 700.0f) < 0.5f &&
+                   !state.connection_maximized,
+               "Observe(false) must remember enlarged main window size");
+  ok &= Expect(!state.RecoverSizeMismatch(false, pos, enlarged, 1.0f, true,
+                                          false, false, false, 472.0f, 640.0f),
+               "RecoverSizeMismatch(false) must not snap enlarged window back to 640x472");
+  const auto restored = state.RestoreSize(false, 1.0f, 472.0f, 640.0f);
+  ok &= Expect(restored.width == 960 && restored.height == 700,
+               "RestoreSize(false) must return remembered connection_size");
+
+  // 3. Maximized main window records connection_maximized without clobbering normal size.
+  state.Observe(false, pos, slint::PhysicalSize({1920, 1040}), 1.0f, false,
+                true, 472.0f, 640.0f);
+  ok &= Expect(state.connection_maximized && state.connection_size.has_value() &&
+                   std::abs(state.connection_size->width - 960.0f) < 0.5f &&
+                   std::abs(state.connection_size->height - 700.0f) < 0.5f,
+               "maximized main window must preserve normal connection_size");
+
+  // 4. Undersized main window (< 640x472) triggers recovery without overwriting connection_size.
+  const slint::PhysicalSize undersized({500, 400});
+  ok &= Expect(state.RecoverSizeMismatch(false, pos, undersized, 1.0f, true,
+                                         false, false, false, 472.0f, 640.0f),
+               "RecoverSizeMismatch(false) must recover when smaller than minimum");
+  ok &= Expect(state.Restoring() && !state.connection_maximized &&
+                   state.RestoreSize(false, 1.0f, 472.0f, 640.0f).width == 960,
+               "undersized recovery must begin restore to last valid size");
+
+  // 5. X11 8-direction resize bounds validation (0..7 valid, outside invalid).
+  for (int dir = 0; dir <= 7; ++dir) {
+    ok &= Expect(crossdesk::IsValidX11ResizeDirection(dir),
+                 "X11 resize direction 0..7 must be valid");
+  }
+  ok &= Expect(!crossdesk::IsValidX11ResizeDirection(-1) &&
+                   !crossdesk::IsValidX11ResizeDirection(8) &&
+                   !crossdesk::IsValidX11ResizeDirection(99),
+               "X11 resize directions outside 0..7 must be rejected");
+  return ok;
+}
+
+bool TestRemoteAppRuntimeSecurityPolicy() {
+  using namespace crossdesk;
+  bool ok = true;
+
+  RemoteAppAccessContext base{};
+  base.host_supported = true;
+  base.authorized_controller = true;
+
+  const auto list_req = MakeListWindowsRequest(1, 0);
+  const auto select_req = MakeSelectWindowRequest(101, 2, 0);
+  const auto close_req = MakeCloseWindowRequest(101, 3, 0);
+  const auto exit_req = MakeExitRemoteAppRequest(4, 0);
+
+  // 1. Authorized interactive user-session controller is allowed.
+  ok &= Expect(EvaluateRemoteAppPolicy(base, list_req).allowed &&
+                   EvaluateRemoteAppPolicy(base, select_req).allowed &&
+                   EvaluateRemoteAppPolicy(base, close_req).allowed &&
+                   EvaluateRemoteAppPolicy(base, exit_req).allowed,
+               "authorized interactive controller must be allowed RemoteApp actions");
+
+  // 2. Unauthorized controller is rejected silently (no error oracle).
+  {
+    auto ctx = base;
+    ctx.authorized_controller = false;
+    const auto d = EvaluateRemoteAppPolicy(ctx, select_req);
+    ok &= Expect(!d.allowed && !d.should_reply_error &&
+                     d.reason == "unauthorized_controller",
+                 "unauthorized controller must be silently rejected");
+  }
+
+  // 3. View-only controller is rejected for all RemoteApp actions.
+  {
+    auto ctx = base;
+    ctx.view_only = true;
+    const auto d1 = EvaluateRemoteAppPolicy(ctx, list_req);
+    const auto d2 = EvaluateRemoteAppPolicy(ctx, select_req);
+    const auto d3 = EvaluateRemoteAppPolicy(ctx, exit_req);
+    ok &= Expect(!d1.allowed && d1.reason == "view_only_forbidden" &&
+                     !d2.allowed && d2.reason == "view_only_forbidden" &&
+                     !d3.allowed && d3.reason == "view_only_forbidden",
+                 "view-only controller must be refused RemoteApp access");
+  }
+
+  // 4. LocalSystem and unattended service contexts are strictly forbidden.
+  {
+    auto ctx = base;
+    ctx.is_local_system = true;
+    const auto d = EvaluateRemoteAppPolicy(ctx, select_req);
+    ok &= Expect(!d.allowed && d.reason == "local_system_forbidden",
+                 "LocalSystem context must strictly deny RemoteApp");
+  }
+  {
+    auto ctx = base;
+    ctx.unattended_host = true;
+    const auto d = EvaluateRemoteAppPolicy(ctx, list_req);
+    ok &= Expect(!d.allowed && d.reason == "unattended_host_forbidden",
+                 "unattended host service must strictly deny RemoteApp");
+  }
+
+  // 5. Unsupported host (e.g. Wayland), host mirror, and no-screen-only denied.
+  {
+    auto ctx = base;
+    ctx.host_supported = false;
+    ok &= Expect(!EvaluateRemoteAppPolicy(ctx, list_req).allowed,
+                 "unsupported host must deny RemoteApp");
+  }
+  {
+    auto ctx = base;
+    ctx.uses_host_mirror = true;
+    ok &= Expect(!EvaluateRemoteAppPolicy(ctx, select_req).allowed,
+                 "host mirror must deny RemoteApp");
+  }
+  {
+    auto ctx = base;
+    ctx.no_screen_only = true;
+    ok &= Expect(!EvaluateRemoteAppPolicy(ctx, select_req).allowed,
+                 "no-screen-only controller must deny RemoteApp");
+  }
+
+  // 6. Screen lock and privacy pause/input block deny window ops, allow ExitRemoteApp.
+  {
+    auto ctx = base;
+    ctx.screen_locked = true;
+    ok &= Expect(!EvaluateRemoteAppPolicy(ctx, list_req).allowed &&
+                     !EvaluateRemoteAppPolicy(ctx, select_req).allowed &&
+                     EvaluateRemoteAppPolicy(ctx, exit_req).allowed,
+                 "screen lock must deny window ops while allowing ExitRemoteApp");
+  }
+  {
+    auto ctx = base;
+    ctx.privacy_remote_paused = true;
+    ok &= Expect(!EvaluateRemoteAppPolicy(ctx, select_req).allowed &&
+                     EvaluateRemoteAppPolicy(ctx, exit_req).allowed,
+                 "privacy pause must deny window ops while allowing ExitRemoteApp");
+  }
+
+  // 7. Illegal window IDs, invalid slot/version, and forged target IDs rejected.
+  {
+    auto zero_select = MakeSelectWindowRequest(0, 5, 0);
+    const auto d = EvaluateRemoteAppPolicy(base, zero_select);
+    ok &= Expect(!d.allowed && d.reason == "invalid_window_id",
+                 "window_id == 0 must be rejected for select_window");
+
+    auto bad_slot = MakeSelectWindowRequest(101, 6, 1);
+    ok &= Expect(!EvaluateRemoteAppPolicy(base, bad_slot).allowed,
+                 "non-zero Phase 1 slot must be rejected");
+
+    auto bad_ver = select_req;
+    bad_ver.version = 99;
+    ok &= Expect(!EvaluateRemoteAppPolicy(base, bad_ver).allowed,
+                 "unsupported protocol version must be rejected");
+
+    RemoteAppWindowInfo valid_win{};
+    valid_win.window_id = 4242;
+    valid_win.title = "Editor";
+    valid_win.app_name = "editor";
+    valid_win.width = 800;
+    valid_win.height = 600;
+    const std::vector<RemoteAppWindowInfo> allowed = {valid_win};
+    ok &= Expect(!ValidateRemoteAppTargetWindowId(0, allowed),
+                 "target validator must reject window_id 0");
+    ok &= Expect(!ValidateRemoteAppTargetWindowId(0xFFFF, allowed),
+                 "target validator must reject unenumerated/forged window ID");
+    ok &= Expect(ValidateRemoteAppTargetWindowId(4242, allowed),
+                 "target validator must accept enumerated capturable window ID");
+    ok &= Expect(ValidateRemoteAppTargetWindowId(7777, allowed, 7777),
+                 "target validator must accept controller's active window ID");
+  }
+
+  // 8. PrivacySessionPolicy RemoteApp admission and disconnect cleanup.
+  {
+    PrivacySessionPolicy policy;
+    policy.RememberRemoteAppOnly("peer-ra", true);
+    policy.Connected("peer-ra", false);
+    ok &= Expect(policy.IsRemoteAppOnly("peer-ra"),
+                 "PrivacySessionPolicy must retain early remote_app_only flag");
+    ok &= Expect(policy.AllowsRemoteApp("peer-ra", false, false, false),
+                 "connected interactive peer should be allowed RemoteApp");
+    ok &= Expect(!policy.AllowsRemoteApp("peer-ra", true, false, false) &&
+                     !policy.AllowsRemoteApp("peer-ra", false, true, false) &&
+                     !policy.AllowsRemoteApp("peer-ra", false, false, true),
+                 "privacy pause, input block, or lock screen must block RemoteApp");
+    policy.SetRemoteAppActive("peer-ra", true);
+    ok &= Expect(policy.IsRemoteAppActive("peer-ra") &&
+                     policy.HasActiveRemoteAppControllers(),
+                 "SetRemoteAppActive must track active controller");
+    policy.Disconnected("peer-ra");
+    ok &= Expect(!policy.IsRemoteAppActive("peer-ra") &&
+                     !policy.IsRemoteAppOnly("peer-ra") &&
+                     !policy.HasActiveRemoteAppControllers(),
+                 "Disconnected must clear RemoteApp privacy policy state");
+  }
+
+  // 9. Multi-monitor screen-point to normalized display mapping.
+  {
+    std::vector<DisplayInfo> displays;
+    displays.emplace_back(nullptr, "Display1", true, 0, 0, 1920, 1080);
+    displays.emplace_back(nullptr, "Display2", false, -1920, 0, 0, 1080);
+    int disp = -1;
+    float nx = 0.0f;
+    float ny = 0.0f;
+    ok &= Expect(MapScreenPointToDisplayNormalized(-960.0, 540.0, displays,
+                                                   &disp, &nx, &ny) &&
+                     disp == 1 && std::abs(nx - 0.5f) < 1e-4f &&
+                     std::abs(ny - 0.5f) < 1e-4f,
+                 "negative multi-monitor coordinates must map to secondary display");
+    ok &= Expect(MapScreenPointToDisplayNormalized(2500.0, 540.0, displays,
+                                                   &disp, &nx, &ny) &&
+                     disp == 0 && std::abs(nx - 1.0f) < 1e-4f,
+                 "out-of-bounds screen point must clamp to nearest display");
+  }
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -515,6 +990,9 @@ int main() {
   ok &= TestPreAuthLargeNestedJson();
   ok &= TestPortForwardSshLauncherHardening();
   ok &= TestPortForwardPolicyAndAuditSanitization();
+  ok &= TestConfigCenterUpdateMirrorAndHudStyle();
+  ok &= TestGalleryWindowStateResizableMainWindow();
+  ok &= TestRemoteAppRuntimeSecurityPolicy();
   if (ok) {
     std::cout << "PASS: desktop security hardening tests\n";
   }

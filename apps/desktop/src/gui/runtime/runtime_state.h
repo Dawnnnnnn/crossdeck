@@ -202,7 +202,7 @@ struct ConnectionState {
   using RemoteSessionMap =
       std::unordered_map<std::string, RemoteSessionPtr>;
   RemoteSessionMap remote_sessions_;
-  std::shared_mutex remote_sessions_mutex_;
+  mutable std::shared_mutex remote_sessions_mutex_;
   TaskQueueLockFree session_cleanup_queue_;
   std::unordered_map<std::string, std::future<void>> session_cleanup_tasks_;
   std::shared_future<void> connection_peer_cleanup_;
@@ -221,7 +221,7 @@ struct ConnectionState {
   };
   std::unordered_map<std::string, ReconnectError> reconnect_errors_;
 
-  std::shared_mutex connection_status_mutex_;
+  mutable std::shared_mutex connection_status_mutex_;
   std::unordered_map<std::string, MiniRtcConnectionStatus> connection_status_;
   std::unordered_map<std::string, uint64_t> controller_connection_epochs_;
   uint64_t next_controller_connection_epoch_ = 0;
@@ -232,8 +232,10 @@ struct ConnectionState {
     bool separate_main_cursor = true;
     std::vector<int> windows;
     bool separate_window_cursor = false;
+    bool remote_app_suppresses_desktop = false;
 
     bool Wants(int slot) const {
+      if (remote_app_suppresses_desktop && slot == main_slot) return false;
       return main_slot == slot || std::binary_search(windows.begin(), windows.end(), slot);
     }
     bool SeparateCursor(int slot) const {

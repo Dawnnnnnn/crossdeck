@@ -21,7 +21,8 @@ bool ConfigureOpaqueWindowChrome(void* slint_view);
 bool CenterNativeWindowOnScreen(void* slint_view);
 
 // Configures the connection or DeskHub window with a native titlebar.
-// Only DeskHub is resizable. |slint_view| is its AppKit NSView*.
+// Both the connection window and DeskHub are resizable. |slint_view| is its
+// AppKit NSView*.
 // Returns false while the native window or its titlebar controls are not ready.
 bool ConfigureMainWindowChrome(void* slint_view, bool gallery = false);
 // Winit's initial macOS position is a content origin, while subsequent moves
@@ -32,8 +33,52 @@ bool IsGalleryWindowFullscreen();
 bool IsGalleryWindowActive();
 // AppKit's animated zoom spins a nested run loop and cannot be called from a
 // Slint timer. Restore maximization by setting the visible screen frame directly.
-bool MaximizeGalleryWindowWithoutAnimation();
-bool IsGalleryWindowMaximized();
+// When |slint_view| is non-null, resolves the owning AppKit NSWindow; when null,
+// falls back to the DeskHub gallery window for backward compatibility.
+bool MaximizeWindowWithoutAnimation(void* slint_view);
+bool IsWindowMaximized(void* slint_view);
+bool MaximizeGalleryWindowWithoutAnimation(void* slint_view = nullptr);
+bool IsGalleryWindowMaximized(void* slint_view = nullptr);
+
+// EWMH _NET_WM_MOVERESIZE edge/corner directions (0..7: TopLeft..Left).
+enum class X11ResizeDirection : int {
+  TopLeft = 0,
+  Top = 1,
+  TopRight = 2,
+  Right = 3,
+  BottomRight = 4,
+  Bottom = 5,
+  BottomLeft = 6,
+  Left = 7,
+};
+
+constexpr bool IsValidX11ResizeDirection(int direction) noexcept {
+  return direction >= static_cast<int>(X11ResizeDirection::TopLeft) &&
+         direction <= static_cast<int>(X11ResizeDirection::Left);
+}
+
+// Linux X11 _NET_WM_MOVERESIZE support for frameless (no-frame: true) windows.
+// |opaque_x11_display| may be an existing Xlib Display* or nullptr.
+// |x11_window| may be an explicit X11 Window ID or 0 to target the active or
+// pointer-hovered top-level window owned by the current process.
+#if (defined(__linux__) && !defined(__OHOS__)) && !defined(__APPLE__)
+bool SupportsX11WindowResize(void* opaque_x11_display = nullptr);
+bool StartX11WindowResize(int direction,
+                          void* opaque_x11_display = nullptr,
+                          std::uint64_t x11_window = 0);
+#else
+inline bool SupportsX11WindowResize(void* = nullptr) { return false; }
+inline bool StartX11WindowResize(int, void* = nullptr, std::uint64_t = 0) {
+  return false;
+}
+#endif
+
+inline bool StartX11WindowResize(X11ResizeDirection direction,
+                                 void* opaque_x11_display = nullptr,
+                                 std::uint64_t x11_window = 0) {
+  return StartX11WindowResize(static_cast<int>(direction),
+                              opaque_x11_display, x11_window);
+}
 
 // AppKit chooses the presentation when entering a fullscreen Space. The setter
 // affects subsequent entries, and the getter reports the mode for this window.

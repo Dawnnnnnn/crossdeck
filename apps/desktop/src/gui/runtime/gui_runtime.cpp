@@ -35,7 +35,7 @@ namespace crossdesk {
 
 GuiRuntime::GuiRuntime()
     : clipboard_(*this), devices_(*this), transfers_(*this), port_forward_(*this),
-      settings_(*this), keyboard_(*this),
+      remote_app_(*this), settings_(*this), keyboard_(*this),
       remote_input_(
           [this](const std::string& id, const RemoteAction& action) {
 #ifdef _WIN32
@@ -52,6 +52,7 @@ GuiRuntime::GuiRuntime()
                 keyboard_.ReleaseRemotePressedKeys(id, "input_queue_reset");
             const bool touch_released = devices_.ReleaseTouch(id);
             const bool mouse_released = devices_.ReleaseRemoteMouseButtons(id);
+            remote_app_.ResetDragAnchor(id);
             std::lock_guard lock(remote_pointer_input_mutex_);
             last_remote_pointer_input_time_.erase(id);
             return keys_released && mouse_released && touch_released ? InputOutcome::applied
@@ -80,6 +81,7 @@ GuiRuntime::~GuiRuntime() {
     automation_tasks_.clear();
   }
   remote_input_.Stop();
+  remote_app_.Shutdown();
 #if _WIN32
   windows_rdp_handoff_allowed_->store(false, std::memory_order_relaxed);
   windows_rdp_handoff_connected_->store(false, std::memory_order_relaxed);
@@ -132,6 +134,67 @@ void GuiRuntime::SyncHostPortForwardPolicy(bool announce_capabilities) {
     RefreshHostCapabilities();
   }
 }
+
+bool GuiRuntime::SupportsRemoteApp() const {
+  if (!RemoteAppRuntime::HostPlatformSupportsRemoteApp(unattended_host_)) {
+    return false;
+  }
+#if defined(_WIN32)
+  if (!UserSessionFeaturesAvailable()) return false;
+#elif defined(__linux__) && !defined(__OHOS__)
+  if (devices_.UsesWaylandPointer()) return false;
+#endif
+  return true;
+}
+
+bool GuiRuntime::RequestRemoteAppList(const std::string& remote_id) {
+  return remote_app_.RequestWindowList(remote_id);
+}
+
+bool GuiRuntime::SelectRemoteAppWindow(const std::string& remote_id,
+                                       uint64_t window_id) {
+  return remote_app_.SelectWindow(remote_id, window_id);
+}
+
+bool GuiRuntime::ExitRemoteApp(const std::string& remote_id) {
+  return remote_app_.ExitRemoteApp(remote_id);
+}
+
+bool GuiRuntime::RestoreRemoteAppWindow(const std::string& remote_id,
+                                        uint64_t window_id) {
+  return remote_app_.RestoreWindow(remote_id, window_id);
+}
+
+bool GuiRuntime::FocusRemoteAppWindow(const std::string& remote_id,
+                                      uint64_t window_id) {
+  return remote_app_.FocusWindow(remote_id, window_id);
+}
+
+bool GuiRuntime::CloseRemoteAppWindow(const std::string& remote_id,
+                                      uint64_t window_id) {
+  return remote_app_.CloseWindow(remote_id, window_id);
+}
+
+RemoteAppSnapshot GuiRuntime::GetRemoteAppSnapshot(
+    const std::string& remote_id) const {
+  return remote_app_.GetSnapshot(remote_id);
+}
+
+bool GuiRuntime::IsRemoteAppSupported(const std::string& remote_id) const {
+  return remote_app_.GetSnapshot(remote_id).supported;
+}
+
+bool GuiRuntime::IsRemoteAppActive(const std::string& remote_id) const {
+  return remote_app_.GetSnapshot(remote_id).active;
+}
+
+bool GuiRuntime::RemapCursorStateForController(
+    const std::string& remote_id, const std::vector<DisplayInfo>& displays,
+    CursorState* state) const {
+  return remote_app_.RemapCursorStateForController(remote_id, displays, state);
+}
+
+void GuiRuntime::TickRemoteApp() { remote_app_.TickHost(); }
 
 void GuiRuntime::SendRemoteInput(RemoteAction action, float wheel_delta, bool precise_scroll,
                                  const std::string& relay_target, KeyboardSource keyboard_source) {

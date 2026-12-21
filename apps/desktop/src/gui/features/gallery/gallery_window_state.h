@@ -7,7 +7,9 @@
 #ifndef _GALLERY_WINDOW_STATE_H_
 #define _GALLERY_WINDOW_STATE_H_
 
+#if !defined(CROSSDESK_GALLERY_WINDOW_STATE_CUSTOM_SLINT)
 #include <slint.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -20,8 +22,9 @@ namespace crossdesk::gallery {
 struct WindowState {
   bool wall_fullscreen = false;
   bool wall_maximized = false;
+  bool connection_maximized = false;
   // Store client dimensions in logical pixels, independent of the display DPI.
-  std::optional<slint::LogicalSize> wall_size;
+  std::optional<slint::LogicalSize> wall_size, connection_size;
   std::optional<slint::LogicalPosition> wall_position, connection_position;
 
   // Legacy profiles did not record the scale used for logical coordinates.
@@ -45,21 +48,24 @@ struct WindowState {
                float compact_width = 640) {
     if (Restoring())
       return;
-    if (!wall) {
-      RememberPosition(false, position, scale);
-      return;
-    }
-    if (!fullscreen && !maximized &&
+    const bool effective_fullscreen = wall && fullscreen;
+    if (!effective_fullscreen && !maximized &&
         IsUndersized(size, scale, compact_height, compact_width))
       return;
     scale = std::max(scale, 1.0f);
-    wall_fullscreen = fullscreen;
-    wall_maximized = !fullscreen && maximized;
-    if (!fullscreen && !maximized) {
+    if (wall) {
+      wall_fullscreen = fullscreen;
+      wall_maximized = !fullscreen && maximized;
+    } else {
+      connection_maximized = !fullscreen && maximized;
+    }
+    if (!effective_fullscreen && !maximized) {
       const window_geometry::Size observed{size.width / scale, size.height / scale};
-      if (!preferred.KeepPreferred(observed))
-        wall_size = slint::LogicalSize({observed.width, observed.height});
-      RememberPosition(true, position, scale);
+      if (!preferred.KeepPreferred(observed)) {
+        (wall ? wall_size : connection_size) =
+            slint::LogicalSize({observed.width, observed.height});
+      }
+      RememberPosition(wall, position, scale);
     }
   }
 
@@ -73,14 +79,10 @@ struct WindowState {
     if (Restoring() || !visible || minimized || fullscreen || maximized ||
         size.width == 0 || size.height == 0)
       return false;
-    // Display mode/DPI changes can enlarge the fixed connection window as
-    // well as shrink it. Restore both directions at the current scale; the
-    // resizable gallery only needs recovery below its minimum dimensions.
-    const bool mismatch =
-        wall ? IsUndersized(size, scale, compact_height, compact_width)
-             : !SameSize(size, RestoreSize(false, scale, compact_height,
-                                          compact_width));
-    if (!mismatch)
+    // Both DeskHub and the main connection window are user-resizable; only
+    // recover when external DPI/display changes shrink them below their minimum
+    // client dimensions instead of snapping enlarged windows back to 640x472.
+    if (!IsUndersized(size, scale, compact_height, compact_width))
       return false;
     if (wall) {
       RememberPosition(true, position, scale);
@@ -88,6 +90,7 @@ struct WindowState {
       wall_maximized = false;
     } else {
       RememberPosition(false, position, scale);
+      connection_maximized = false;
     }
     // Keep the last valid logical size; only the current anchor is captured.
     BeginRestore();
@@ -97,12 +100,12 @@ struct WindowState {
   slint::PhysicalSize RestoreSize(bool wall, float scale,
                                   float compact_height = 486,
                                   float compact_width = 640) const {
+    const auto& saved_size = wall ? wall_size : connection_size;
     const float width =
-        wall && wall_size ? std::max(compact_width, wall_size->width)
-                          : compact_width;
-    const float height = wall && wall_size
-                             ? std::max(compact_height, wall_size->height)
-                             : compact_height;
+        saved_size ? std::max(compact_width, saved_size->width) : compact_width;
+    const float height =
+        saved_size ? std::max(compact_height, saved_size->height)
+                   : compact_height;
     scale = std::max(scale, 1.0f);
     return slint::PhysicalSize(
         slint::Size<uint32_t>{uint32_t(std::lround(width * scale)),
@@ -159,7 +162,8 @@ struct WindowState {
     if (phase_ != Phase::Presentation)
       return false;
     const bool want_fullscreen = wall && wall_fullscreen;
-    const bool want_maximized = wall && !want_fullscreen && wall_maximized;
+    const bool want_maximized =
+        !want_fullscreen && (wall ? wall_maximized : connection_maximized);
     const bool normal = !want_fullscreen && !want_maximized;
     if (normal && !fullscreen && !maximized && target_ &&
         !SameSize(actual, *target_)) {

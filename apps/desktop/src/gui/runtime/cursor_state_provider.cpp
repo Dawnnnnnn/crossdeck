@@ -1,6 +1,122 @@
 #include "runtime/cursor_state_provider.h"
 
 #include <remote_action.h>
+#include <remote_app_protocol.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <mutex>
+
+#include "platform/window_drag.h"
+#include "runtime/remote_app_runtime.h"
+
+namespace crossdesk {
+namespace {
+
+struct RecordedHostCursorPoint {
+  std::mutex mutex;
+  double x = 0.0;
+  double y = 0.0;
+  bool valid = false;
+};
+
+RecordedHostCursorPoint& HostCursorPointStore() {
+  static RecordedHostCursorPoint store;
+  return store;
+}
+
+}  // namespace
+
+void RecordHostCursorScreenPoint(double screen_x, double screen_y, bool valid) {
+  auto& store = HostCursorPointStore();
+  std::lock_guard lock(store.mutex);
+  store.x = screen_x;
+  store.y = screen_y;
+  store.valid = valid && std::isfinite(screen_x) && std::isfinite(screen_y);
+}
+
+bool MapHostCursorStateToRemoteApp(
+    const std::vector<DisplayInfo>& displays,
+    const RemoteAppFrameGeometry& geometry, CursorState* state,
+    std::optional<std::pair<double, double>> explicit_screen_point) {
+  if (!state) return false;
+
+  double screen_x = 0.0;
+  double screen_y = 0.0;
+  bool have_screen = false;
+  double source_display_height = 0.0;
+
+  if (explicit_screen_point) {
+    screen_x = explicit_screen_point->first;
+    screen_y = explicit_screen_point->second;
+    have_screen = std::isfinite(screen_x) && std::isfinite(screen_y);
+  } else {
+    {
+      auto& store = HostCursorPointStore();
+      std::lock_guard lock(store.mutex);
+      if (store.valid) {
+        screen_x = store.x;
+        screen_y = store.y;
+        have_screen = true;
+      }
+    }
+    if (state->position_valid && state->display_id >= 0 &&
+        state->display_id < static_cast<int>(displays.size())) {
+      const auto& d = displays[static_cast<std::size_t>(state->display_id)];
+      if (d.width > 0 && d.height > 0) {
+        source_display_height = static_cast<double>(d.height);
+        if (!have_screen) {
+          screen_x = static_cast<double>(d.left) +
+                     static_cast<double>(state->x) * static_cast<double>(d.width);
+          screen_y = static_cast<double>(d.top) +
+                     static_cast<double>(state->y) * static_cast<double>(d.height);
+          have_screen = std::isfinite(screen_x) && std::isfinite(screen_y);
+        }
+      }
+    }
+  }
+
+  if (!have_screen) {
+    state->position_valid = false;
+    state->display_id = 0;
+    state->visual_offset_x = 0.0f;
+    state->visual_offset_y = 0.0f;
+    return false;
+  }
+
+  RemoteAppCursorMapping mapping{};
+  if (!MapScreenCursorToWindow(screen_x, screen_y, geometry, &mapping)) {
+    state->position_valid = false;
+    state->display_id = 0;
+    state->visual_offset_x = 0.0f;
+    state->visual_offset_y = 0.0f;
+    return false;
+  }
+
+  double eff_left = 0.0;
+  double eff_top = 0.0;
+  double eff_width = 0.0;
+  double eff_height = 0.0;
+  if (ResolveRemoteAppEffectiveRect(geometry, &eff_left, &eff_top, &eff_width,
+                                    &eff_height) &&
+      eff_height > 0.0 && source_display_height > 0.0) {
+    state->visual_offset_y = static_cast<float>(
+        static_cast<double>(state->visual_offset_y) *
+        (source_display_height / eff_height));
+  } else {
+    state->visual_offset_x = 0.0f;
+    state->visual_offset_y = 0.0f;
+  }
+
+  state->display_id = 0;
+  state->position_valid = mapping.inside;
+  state->x = mapping.x;
+  state->y = mapping.y;
+  return true;
+}
+
+}  // namespace crossdesk
 
 #if defined(_WIN32)
 
@@ -36,6 +152,7 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
       return false;
     }
     state->seq = 0;
+    RecordHostCursorScreenPoint(secure_cursor.x, secure_cursor.y, true);
     NormalizeCursorPosition(secure_cursor.x, secure_cursor.y, displays,
                             preferred_display, state);
     state->visible = secure_cursor.visible != 0;
@@ -53,6 +170,7 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
   if (!GetCursorInfo(&info)) return false;
 
   state->seq = 0;
+  RecordHostCursorScreenPoint(info.ptScreenPos.x, info.ptScreenPos.y, true);
   NormalizeCursorPosition(info.ptScreenPos.x, info.ptScreenPos.y, displays,
                           preferred_display, state);
   void* cursor_monitor = state->position_valid
@@ -76,8 +194,10 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
 
 #elif (defined(__linux__) && !defined(__OHOS__)) && !defined(__APPLE__)
 
+#include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/extensions/Xfixes.h>
+#include <unistd.h>
 
 #include <string>
 
@@ -86,6 +206,7 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
 #include "platform.h"
 #include "shared_cursor_state.h"
 #include "runtime/cursor_position.h"
+#include "x11_error_trap.h"
 
 namespace crossdesk {
 namespace {
@@ -127,6 +248,7 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
 
   SharedCursorState shared{};
   if (impl_->wayland && GetSharedCursorState(&shared)) {
+    RecordHostCursorScreenPoint(0.0, 0.0, false);
     // XWayland only knows about X11 surfaces, not the captured Wayland
     // desktop. Missing native metadata must remain an unavailable sample.
     state->visible = shared.visible;
@@ -176,6 +298,7 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
       : impl_->pointer_presence.NoPointingDevice(impl_->display, false)
           ? CursorHiddenReason::no_pointing_device
           : CursorHiddenReason::system_hidden;
+  RecordHostCursorScreenPoint(image->x, image->y, true);
   NormalizeCursorPosition(image->x, image->y, displays, preferred_display,
                           state);
   if (bitmap && state->visible) {
@@ -201,6 +324,210 @@ bool CursorStateProvider::Sample(const std::vector<DisplayInfo>& displays,
   }
   XFree(image);
   return true;
+}
+
+namespace {
+
+bool X11SupportsMoveResizeAtom(Display* display) {
+  if (!display) return false;
+  ScopedX11ErrorTrap trap(display);
+  const Atom supported = XInternAtom(display, "_NET_SUPPORTED", True);
+  const Atom move_resize = XInternAtom(display, "_NET_WM_MOVERESIZE", True);
+  if (supported == None || move_resize == None) return false;
+
+  Atom type = None;
+  int format = 0;
+  unsigned long count = 0;
+  unsigned long remaining = 0;
+  unsigned char* data = nullptr;
+  const int result = XGetWindowProperty(
+      display, DefaultRootWindow(display), supported, 0, 1024, False, XA_ATOM,
+      &type, &format, &count, &remaining, &data);
+  bool found = false;
+  if (result == Success && type == XA_ATOM && format == 32 && data) {
+    const auto* atoms = reinterpret_cast<const Atom*>(data);
+    found = std::find(atoms, atoms + count, move_resize) != atoms + count;
+  }
+  if (data) XFree(data);
+  return found && trap.FinishAfterReply() == 0;
+}
+
+bool X11WindowOwnedBySelf(Display* display, ::Window window) {
+  if (!display || !window) return false;
+  const Atom pid_atom = XInternAtom(display, "_NET_WM_PID", True);
+  if (pid_atom == None) return false;
+  Atom type = None;
+  int format = 0;
+  unsigned long count = 0;
+  unsigned long remaining = 0;
+  unsigned char* data = nullptr;
+  const int status = XGetWindowProperty(display, window, pid_atom, 0, 1, False,
+                                        XA_CARDINAL, &type, &format, &count,
+                                        &remaining, &data);
+  bool owned = false;
+  if (status == Success && type == XA_CARDINAL && format == 32 && count == 1 &&
+      data) {
+    owned = (*reinterpret_cast<const unsigned long*>(data) ==
+             static_cast<unsigned long>(getpid()));
+  }
+  if (data) XFree(data);
+  return owned;
+}
+
+::Window ResolveX11ResizeWindow(Display* display, ::Window root, int root_x,
+                                int root_y) {
+  const Atom stacking_atom =
+      XInternAtom(display, "_NET_CLIENT_LIST_STACKING", True);
+  if (stacking_atom != None) {
+    Atom type = None;
+    int format = 0;
+    unsigned long count = 0;
+    unsigned long remaining = 0;
+    unsigned char* data = nullptr;
+    if (XGetWindowProperty(display, root, stacking_atom, 0, 4096, False,
+                           XA_WINDOW, &type, &format, &count, &remaining,
+                           &data) == Success &&
+        type == XA_WINDOW && format == 32 && data) {
+      const auto* windows = reinterpret_cast<const ::Window*>(data);
+      for (unsigned long i = count; i > 0; --i) {
+        const ::Window candidate = windows[i - 1];
+        if (!X11WindowOwnedBySelf(display, candidate)) continue;
+        XWindowAttributes attr{};
+        if (!XGetWindowAttributes(display, candidate, &attr) ||
+            attr.map_state != IsViewable) {
+          continue;
+        }
+        int wx = 0;
+        int wy = 0;
+        ::Window child = None;
+        if (!XTranslateCoordinates(display, candidate, root, 0, 0, &wx, &wy,
+                                   &child)) {
+          continue;
+        }
+        constexpr int kEdgeTolerance = 8;
+        if (root_x >= wx - kEdgeTolerance &&
+            root_x <= wx + attr.width + kEdgeTolerance &&
+            root_y >= wy - kEdgeTolerance &&
+            root_y <= wy + attr.height + kEdgeTolerance) {
+          XFree(data);
+          return candidate;
+        }
+      }
+    }
+    if (data) XFree(data);
+  }
+
+  const Atom active_atom = XInternAtom(display, "_NET_ACTIVE_WINDOW", True);
+  if (active_atom != None) {
+    Atom type = None;
+    int format = 0;
+    unsigned long count = 0;
+    unsigned long remaining = 0;
+    unsigned char* data = nullptr;
+    if (XGetWindowProperty(display, root, active_atom, 0, 1, False, XA_WINDOW,
+                           &type, &format, &count, &remaining,
+                           &data) == Success &&
+        type == XA_WINDOW && format == 32 && count == 1 && data) {
+      const ::Window active = *reinterpret_cast<const ::Window*>(data);
+      XFree(data);
+      if (active && X11WindowOwnedBySelf(display, active)) return active;
+    } else if (data) {
+      XFree(data);
+    }
+  }
+  return 0;
+}
+
+}  // namespace
+
+bool SupportsX11WindowResize(void* opaque_x11_display) {
+  Display* display = static_cast<Display*>(opaque_x11_display);
+  Display* owned_display = nullptr;
+  if (!display) {
+    owned_display = XOpenDisplay(nullptr);
+    display = owned_display;
+  }
+  if (!display) return false;
+  const bool supported = X11SupportsMoveResizeAtom(display);
+  if (owned_display) XCloseDisplay(owned_display);
+  return supported;
+}
+
+bool StartX11WindowResize(int direction, void* opaque_x11_display,
+                          std::uint64_t x11_window) {
+  if (!IsValidX11ResizeDirection(direction)) return false;
+
+  Display* display = static_cast<Display*>(opaque_x11_display);
+  Display* owned_display = nullptr;
+  if (!display) {
+    owned_display = XOpenDisplay(nullptr);
+    display = owned_display;
+  }
+  if (!display) return false;
+
+  auto close_owned = [&] {
+    if (owned_display) {
+      XCloseDisplay(owned_display);
+      owned_display = nullptr;
+    }
+  };
+
+  if (!X11SupportsMoveResizeAtom(display)) {
+    close_owned();
+    return false;
+  }
+
+  ScopedX11ErrorTrap trap(display);
+  const ::Window root = DefaultRootWindow(display);
+  const Atom move_resize_atom =
+      XInternAtom(display, "_NET_WM_MOVERESIZE", True);
+  if (move_resize_atom == None) {
+    close_owned();
+    return false;
+  }
+
+  ::Window ret_root = None;
+  ::Window ret_child = None;
+  int root_x = 0;
+  int root_y = 0;
+  int win_x = 0;
+  int win_y = 0;
+  unsigned int mask = 0;
+  if (!XQueryPointer(display, root, &ret_root, &ret_child, &root_x, &root_y,
+                     &win_x, &win_y, &mask)) {
+    close_owned();
+    return false;
+  }
+
+  const ::Window target =
+      x11_window != 0 ? static_cast<::Window>(x11_window)
+                      : ResolveX11ResizeWindow(display, root, root_x, root_y);
+  if (!target) {
+    close_owned();
+    return false;
+  }
+
+  // Release any implicit passive pointer grab before handing resize to the WM.
+  XUngrabPointer(display, CurrentTime);
+
+  XEvent event{};
+  event.xclient.type = ClientMessage;
+  event.xclient.window = target;
+  event.xclient.message_type = move_resize_atom;
+  event.xclient.format = 32;
+  event.xclient.data.l[0] = root_x;
+  event.xclient.data.l[1] = root_y;
+  event.xclient.data.l[2] = direction;
+  event.xclient.data.l[3] = Button1;
+  event.xclient.data.l[4] = 1;  // Source indication: normal application.
+
+  const Status sent = XSendEvent(
+      display, root, False,
+      SubstructureRedirectMask | SubstructureNotifyMask, &event);
+  XFlush(display);
+  const bool ok = (sent != 0) && (trap.SyncAndGetError() == 0);
+  close_owned();
+  return ok;
 }
 
 }  // namespace crossdesk

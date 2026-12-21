@@ -32,6 +32,12 @@ class PrivacySessionPolicy {
       else no_screen_only_.erase(remote_id);
       early_no_screen_.erase(early_ns);
     }
+    const auto early_ra = early_remote_app_only_.find(remote_id);
+    if (early_ra != early_remote_app_only_.end()) {
+      if (early_ra->second) remote_app_only_.insert(remote_id);
+      else remote_app_only_.erase(remote_id);
+      early_remote_app_only_.erase(early_ra);
+    }
     const auto [entry, inserted] = controllers_.try_emplace(remote_id, false);
     if (inserted && !no_screen_only_.contains(remote_id) && InteractiveCount() == 1 &&
         automatic_privacy && !IsWebController(remote_id)) {
@@ -82,6 +88,50 @@ class PrivacySessionPolicy {
     return no_screen_only_.contains(remote_id);
   }
 
+  void RememberRemoteAppOnly(const std::string& remote_id,
+                             bool remote_app_only) {
+    early_remote_app_only_[remote_id] = remote_app_only;
+  }
+
+  void SetRemoteAppOnly(const std::string& remote_id, bool remote_app_only) {
+    if (!controllers_.contains(remote_id)) {
+      early_remote_app_only_[remote_id] = remote_app_only;
+      return;
+    }
+    if (remote_app_only) remote_app_only_.insert(remote_id);
+    else remote_app_only_.erase(remote_id);
+  }
+
+  bool IsRemoteAppOnly(const std::string& remote_id) const {
+    return remote_app_only_.contains(remote_id);
+  }
+
+  void SetRemoteAppActive(const std::string& remote_id, bool active) {
+    if (active && controllers_.contains(remote_id) &&
+        !no_screen_only_.contains(remote_id)) {
+      remote_app_active_.insert(remote_id);
+    } else {
+      remote_app_active_.erase(remote_id);
+    }
+  }
+
+  bool IsRemoteAppActive(const std::string& remote_id) const {
+    return remote_app_active_.contains(remote_id);
+  }
+
+  bool HasActiveRemoteAppControllers() const {
+    return !remote_app_active_.empty();
+  }
+
+  bool AllowsRemoteApp(const std::string& remote_id, bool privacy_remote_paused,
+                       bool privacy_input_blocked, bool screen_locked) const {
+    if (screen_locked || privacy_remote_paused || privacy_input_blocked) {
+      return false;
+    }
+    if (no_screen_only_.contains(remote_id)) return false;
+    return controllers_.contains(remote_id);
+  }
+
   // Backward-compatible aliases.
   void RememberFileTransferOnly(const std::string& remote_id, bool file_only) {
     RememberNoScreenOnly(remote_id, file_only);
@@ -105,6 +155,9 @@ class PrivacySessionPolicy {
     early_support_.erase(remote_id);
     no_screen_only_.erase(remote_id);
     early_no_screen_.erase(remote_id);
+    remote_app_only_.erase(remote_id);
+    early_remote_app_only_.erase(remote_id);
+    remote_app_active_.erase(remote_id);
     if (automatic_controller_ == remote_id) automatic_controller_.clear();
   }
 
@@ -149,6 +202,9 @@ class PrivacySessionPolicy {
   std::unordered_map<std::string, bool> early_support_;
   std::unordered_set<std::string> no_screen_only_;
   std::unordered_map<std::string, bool> early_no_screen_;
+  std::unordered_set<std::string> remote_app_only_;
+  std::unordered_map<std::string, bool> early_remote_app_only_;
+  std::unordered_set<std::string> remote_app_active_;
   std::string automatic_controller_;
 };
 

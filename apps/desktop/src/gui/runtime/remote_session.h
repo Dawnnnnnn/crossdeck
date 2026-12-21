@@ -46,6 +46,7 @@
 #include "runtime/connection_auth_state.h"
 #include "runtime/unlock_exchange.h"
 #include "runtime/confirmed_video_frame_rate.h"
+#include "runtime/remote_app_runtime.h"
 
 namespace crossdesk {
 class PeerEventHandler;
@@ -117,6 +118,7 @@ struct RemoteSession {
     bool load_saved_password = false;
     bool file_transfer = false;
     bool port_forward = false;
+    bool remote_app = false;
 
     bool NoScreenOnly() const {
       return (file_transfer || port_forward) && !background;
@@ -127,6 +129,8 @@ struct RemoteSession {
       : wall_managed_(mode.background),
         file_transfer_only_(mode.file_transfer && !mode.background),
         tunnel_only_(mode.port_forward && !mode.background),
+        remote_app_only_(mode.remote_app && !mode.background &&
+                         !mode.file_transfer && !mode.port_forward),
         enable_mouse_control_(!mode.background && !mode.view_only &&
                               !mode.file_transfer && !mode.port_forward),
         audio_capture_button_pressed_(!mode.background &&
@@ -145,6 +149,7 @@ struct RemoteSession {
   std::atomic<bool> wall_managed_{false};
   std::atomic<bool> file_transfer_only_{false};
   std::atomic<bool> tunnel_only_{false};
+  std::atomic<bool> remote_app_only_{false};
   bool IsNoScreenOnly() const {
     return file_transfer_only_.load() || tunnel_only_.load();
   }
@@ -331,6 +336,10 @@ struct RemoteSession {
   std::atomic<bool> port_forward_allowed_{false};
   std::atomic<bool> port_forward_lan_allowed_{false};
   std::atomic<int> port_forward_version_{0};
+  std::atomic<bool> remote_app_supported_{false};
+  std::atomic<int> remote_app_protocol_version_{0};
+  mutable std::mutex remote_app_mutex_;
+  RemoteAppClientState remote_app_{};
   bool supports_text_input_ = false;  // Guarded by remote_version_mutex_.
   std::atomic<KeyboardLayoutMode> keyboard_layout_mode_{KeyboardLayoutMode::Physical};
   std::string remote_app_version_;

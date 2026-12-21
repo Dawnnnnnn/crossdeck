@@ -166,6 +166,9 @@ public:
   bool SupportsDisplayWindows() const;
   int SwitchDisplay(const std::string& remote_id, int display_id);
   InputOutcome ResetToInitialDisplay();
+  void RequestDesktopKeyframe() {
+    capture_restart_pending_.store(true, std::memory_order_relaxed);
+  }
 
   // Snapshot of the capture displays. The UI thread refreshes the list every
   // tick while transport threads build host information and map mouse input

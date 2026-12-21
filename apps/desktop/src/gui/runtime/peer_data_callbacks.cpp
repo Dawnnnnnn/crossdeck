@@ -5,6 +5,7 @@
 #include <app_version.h>
 #include <bounded_json.h>
 #include <remote_action.h>
+#include <remote_app_protocol.h>
 #include <stream_names.h>
 #include <nlohmann/json.hpp>
 
@@ -310,6 +311,17 @@ void PeerEventHandler::OnReceiveDataBuffer(
         }
       } catch (...) {
       }
+    }
+    return;
+  }
+  if (IsRemoteAppJsonPayload(json_str)) {
+    if (viewer) {
+      if (source_id == viewer->control_data_label_) {
+        runtime->remote_app_.HandleHostMessage(remote_id, json_str);
+      }
+    } else if (source_id == runtime->control_data_label_ ||
+               source_id == kWebControlStream) {
+      runtime->remote_app_.HandleControllerMessage(remote_id, handler, json_str);
     }
     return;
   }
@@ -676,6 +688,12 @@ void PeerEventHandler::OnReceiveDataBuffer(
             remote_action.i.port_forward_allowed &&
             remote_action.i.port_forward_lan_allowed;
         props->port_forward_version_ = remote_action.i.port_forward_version;
+        const bool ra_supported =
+            remote_action.i.supports_remote_app &&
+            remote_action.i.remote_app_version >= 1;
+        props->remote_app_supported_ = ra_supported;
+        props->remote_app_protocol_version_ =
+            ra_supported ? remote_action.i.remote_app_version : 0;
         const auto platform = remote_action.i.platform;
         auto layout_mode = KeyboardLayoutMode::Physical;
         if (remote_action.i.supports_text_input) {
@@ -777,6 +795,21 @@ void PeerEventHandler::OnReceiveDataBuffer(
         }
         props->recent_connection_dirty_ = true;
       }
+      if (props && source_id == props->control_data_label_ &&
+          props->remote_app_only_.load() &&
+          props->remote_app_supported_.load() && !props->view_only_.load()) {
+        bool should_request_list = false;
+        {
+          std::lock_guard lock(props->remote_app_mutex_);
+          if (!props->remote_app_.auto_list_requested) {
+            props->remote_app_.auto_list_requested = true;
+            should_request_list = true;
+          }
+        }
+        if (should_request_list) {
+          runtime->RequestRemoteAppList(remote_id);
+        }
+      }
       FreeRemoteAction(remote_action);
     } else {
       // server mode
@@ -813,6 +846,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
       if (source_id == runtime->control_data_label_) {
         const bool no_screen_only =
             remote_action.i.file_transfer_only || remote_action.i.tunnel_only;
+        const bool remote_app_only =
+            !no_screen_only && remote_action.i.remote_app_only;
         bool was_no_screen_only = false;
         {
           std::unique_lock lock(runtime->connection_status_mutex_);
@@ -824,6 +859,13 @@ void PeerEventHandler::OnReceiveDataBuffer(
           if (connected) {
             const bool auto_privacy = runtime->privacy_sessions_.SetNoScreenOnly(
                 remote_id, no_screen_only, runtime->config_center_->IsEnablePrivacyScreen());
+            runtime->privacy_sessions_.SetRemoteAppOnly(remote_id, remote_app_only);
+            if (remote_app_only) {
+              if (auto disp = runtime->controller_displays_.find(remote_id);
+                  disp != runtime->controller_displays_.end()) {
+                disp->second.remote_app_suppresses_desktop = true;
+              }
+            }
             runtime->disconnect_lock_.SetNoScreenOnly(remote_id, no_screen_only);
             runtime->devices_.OnControllerConnectionsChanged(remote_id);
             if (!no_screen_only && was_no_screen_only && !runtime->UsesHostMirror(remote_id))
@@ -834,9 +876,11 @@ void PeerEventHandler::OnReceiveDataBuffer(
                      (found->second == MiniRtcConnectionConnecting ||
                       found->second == MiniRtcConnectionGathering)) {
             runtime->privacy_sessions_.RememberNoScreenOnly(remote_id, no_screen_only);
+            runtime->privacy_sessions_.RememberRemoteAppOnly(remote_id, remote_app_only);
             runtime->disconnect_lock_.SetNoScreenOnly(remote_id, no_screen_only);
           }
         }
+        runtime->remote_app_.NoteControllerCapabilities(remote_id, remote_app_only);
         // Admit automatic privacy before the same hello can release capture.
         runtime->SetControllerPrivacySupport(
             remote_id, remote_action.i.supports_privacy_screen);
@@ -850,6 +894,9 @@ void PeerEventHandler::OnReceiveDataBuffer(
             MiniRtcSetAudioSendPaused(bound_peer, wire_id.data(),
                                       wire_id.size(), true);
           }
+          std::lock_guard lock(runtime->display_resolution_commands_mutex_);
+          runtime->initial_display_resolutions_.erase(remote_id);
+        } else if (remote_app_only) {
           std::lock_guard lock(runtime->display_resolution_commands_mutex_);
           runtime->initial_display_resolutions_.erase(remote_id);
         } else {
@@ -897,6 +944,18 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
   if (remote_action.type == ControlType::mouse && remote_action.m.relative &&
       !HostSupportsRelativeMouse())
     return InputOutcome::ignored;
+  if (remote_app_.SuppressesDesktopVideo(remote_id) &&
+      !remote_app_.HasActiveHostSession(remote_id)) {
+    // A remote_app_only controller with no active target window must not inject
+    // blind input into the underlying host desktop.
+    if (remote_action.type == ControlType::mouse ||
+        remote_action.type == ControlType::keyboard ||
+        remote_action.type == ControlType::keyboard_state ||
+        remote_action.type == ControlType::text_input ||
+        remote_action.type == ControlType::touch_frame) {
+      return InputOutcome::ignored;
+    }
+  }
   if (remote_action.type == ControlType::text_input) {
     return keyboard_.ApplyRemoteText(remote_id, remote_action.text);
   }
@@ -944,8 +1003,12 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
     if (it == controller_displays_.end()) return InputOutcome::ignored;
     display = it->second.main_slot;
   }
-  if (remote_action.type == ControlType::touch_frame)
+  if (remote_action.type == ControlType::touch_frame) {
+    if (remote_app_.HasActiveHostSession(remote_id)) {
+      return InputOutcome::ignored;
+    }
     return devices_.ApplyTouch(remote_id, remote_action, display);
+  }
   if (is_server_mode_ && remote_action.type == ControlType::mouse) {
     std::lock_guard lock(remote_pointer_input_mutex_);
     const auto now = std::chrono::steady_clock::now();
@@ -976,6 +1039,27 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
 
 InputOutcome GuiRuntime::InjectRemoteMouse(const std::string& remote_id,
                                           RemoteAction remote_action, int display) {
+  if (remote_app_.HasActiveHostSession(remote_id) && !remote_action.m.relative) {
+    if (privacy_.Snapshot().input_blocked) {
+      return InputOutcome::ignored;
+    }
+    int mapped_display = display;
+    float mapped_x = remote_action.m.x;
+    float mapped_y = remote_action.m.y;
+    bool should_activate = false;
+    if (!remote_app_.MapHostPointerEvent(
+            remote_id, remote_action.m, devices_.display_info_list(),
+            &mapped_display, &mapped_x, &mapped_y, &should_activate)) {
+      return InputOutcome::ignored;
+    }
+    if (should_activate) {
+      remote_app_.ActivateHostTargetWindow(remote_id);
+    }
+    remote_action.m.x = mapped_x;
+    remote_action.m.y = mapped_y;
+    remote_action.mouse_display = mapped_display;
+    display = mapped_display;
+  }
 #if _WIN32
   auto& mouse = remote_action.m;
   POINT anchor{};

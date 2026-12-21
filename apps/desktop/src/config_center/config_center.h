@@ -28,6 +28,7 @@
 #include "privacy/privacy_screen_mode.h"
 #include "slint_backend_preference.h"
 #include "theme_preference.h"
+#include "updater/update_mirror.h"
 
 namespace crossdesk {
 
@@ -180,6 +181,18 @@ class ConfigCenter {
   int SetPortableServicePromptSuppressed(bool suppressed);
   int SetLastPresentedRelease(const std::string& version);
   int SetUpdatePreferences(bool download, bool install);
+  int SetUpdateMirror(updater::UpdateMirror mirror);
+  static constexpr int kGameModeHudStyleOff = 0;
+  static constexpr int kGameModeHudStyleTranslucent = 1;
+  static constexpr int kGameModeHudStyleTransparent = 2;
+  static constexpr int kDefaultGameModeHudStyle = kGameModeHudStyleTranslucent;
+  static constexpr int NormalizeGameModeHudStyle(int style) noexcept {
+    return (style >= kGameModeHudStyleOff &&
+            style <= kGameModeHudStyleTransparent)
+               ? style
+               : kDefaultGameModeHudStyle;
+  }
+  int SetGameModeHudStyle(int style);
   int SetFileTransferSavePath(const std::string& path);
 
   // read config
@@ -246,6 +259,8 @@ class ConfigCenter {
   std::string GetLastPresentedRelease() const;
   bool AutoDownloadUpdates() const { return auto_download_updates_; }
   bool AutoInstallUpdates() const { return auto_install_updates_; }
+  updater::UpdateMirror GetUpdateMirror() const;
+  int GetGameModeHudStyle() const;
   std::string GetFileTransferSavePath() const;
 
   int Load(LoadMode mode = LoadMode::RepairFile);
@@ -332,6 +347,8 @@ class ConfigCenter {
   static constexpr bool kDefaultAutoDownloadUpdates = true;
   bool auto_download_updates_ = kDefaultAutoDownloadUpdates;
   bool auto_install_updates_ = false;
+  std::atomic<updater::UpdateMirror> update_mirror_{updater::UpdateMirror::Auto};
+  std::atomic<int> game_mode_hud_style_{kDefaultGameModeHudStyle};
   std::string file_transfer_save_path_ = "";
 };
 }  // namespace crossdesk
