@@ -255,6 +255,10 @@ final class MobileUi {
                     c.drawLine(18.5f,12.5f,18.5f,16,paint);
                     break;
                 case "folder":path(c,2,19,2,5,9,5,12,8,22,8,22,19,2,19);break;
+                case "tunnel":
+                    path(c,4,8,20,8);path(c,16,4,20,8,16,12);
+                    path(c,20,16,4,16);path(c,8,12,4,16,8,20);
+                    break;
                 case "chart":path(c,3,3,3,21,22,21);path(c,7,17,7,13);path(c,12,17,12,8);path(c,18,17,18,4);break;
                 case "lock":c.drawRoundRect(5,10,19,22,2,2,paint);c.drawArc(8,2,16,15,180,180,false,paint);c.drawPoint(12,16,paint);break;
                 case "key":

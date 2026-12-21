@@ -554,4 +554,52 @@
     <string name="text_c25686ae83767293" formatted="false">"No se pudo verificar el paquete de actualización. Descárgalo desde el sitio oficial para instalarlo manualmente."</string>
     <string name="text_64cd6fc7a7333370" formatted="false">"Permite que CrossDeck instale aplicaciones desconocidas. Luego vuelve e inténtalo de nuevo."</string>
     <string name="text_d1e5056462f19dab" formatted="false">"La actualización no se completó. Vuelva a intentarlo o instálelo manualmente."</string>
+    <string name="text_dae851b6621c1d1c" formatted="false">"Reenvío de puertos"</string>
+    <string name="text_6fabaf8adb2d4ea4" formatted="false">"Abrir escritorio remoto"</string>
+    <string name="text_d58c88688e1a949d" formatted="false">"Preajustes rápidos"</string>
+    <string name="text_3e719c1558531059" formatted="false">"Puerto local"</string>
+    <string name="text_9153ab16365b9ede" formatted="false">"Auto (0)"</string>
+    <string name="text_21f53576b9d9547f" formatted="false">"Host remoto"</string>
+    <string name="text_f85764cf69130d92" formatted="false">"Puerto remoto"</string>
+    <string name="text_b405227c7e3f93cf" formatted="false">"Etiqueta (opcional)"</string>
+    <string name="text_9286faa1cbdbe260" formatted="false">"p. ej. SSH"</string>
+    <string name="text_e11d87ab56de6339" formatted="false">"Usuario SSH (opcional)"</string>
+    <string name="text_c6e8dbb3a8be616c" formatted="false">"p. ej. root"</string>
+    <string name="text_5fd168f54c623987" formatted="false">"Inicio automático"</string>
+    <string name="text_44a869c9405cd001" formatted="false">"Añadir e iniciar"</string>
+    <string name="text_94d6be9db89175cc" formatted="false">"Los puertos locales solo escuchan en 127.0.0.1."</string>
+    <string name="text_0605e32e25905748" formatted="false">"El dispositivo remoto solo permite destinos en 127.0.0.1."</string>
+    <string name="text_fa2d7421faed0413" formatted="false">"Escuchando"</string>
+    <string name="text_f006455e3baf2b0b" formatted="false">"Detenido"</string>
+    <string name="text_428fb8bfeecf7f91" formatted="false">"Error"</string>
+    <string name="text_8125f3476a5bfde4" formatted="false">"activas"</string>
+    <string name="text_12d40d9f555d2584" formatted="false">"Copiar SSH"</string>
+    <string name="text_4c6de01bbe86b3d8" formatted="false">"Copiar dirección"</string>
+    <string name="text_8f6f8d979c981ced" formatted="false">"Copiado"</string>
+    <string name="text_b89a0e4584f27ab5" formatted="false">"Abrir terminal"</string>
+    <string name="text_56410fc65314dfb5" formatted="false">"Iniciar"</string>
+    <string name="text_ca4d973c0b006b75" formatted="false">"Detener"</string>
+    <string name="text_bc2fccfe34d72a03" formatted="false">"Aún no hay reglas de reenvío"</string>
+    <string name="text_31bcbf4fd8193f7c" formatted="false">"Seleccione un preajuste arriba o introduzca los puertos local y remoto para iniciar el reenvío."</string>
+    <string name="text_451cb6c58a3c1b27" formatted="false">"El reenvío de puertos está desactivado en el dispositivo remoto."</string>
+    <string name="text_a6246e2627f868e8" formatted="false">"Esta versión del dispositivo remoto no admite el reenvío de puertos."</string>
+    <string name="text_b6bb989bacb8a97b" formatted="false">"Sesión desconectada. Vuelva a conectarse para reanudar el reenvío de puertos."</string>
+    <string name="text_8811e908c4367f83" formatted="false">"Reglas de reenvío"</string>
+    <string name="text_1657753024c6cf69" formatted="false">"El puerto local ya está en uso"</string>
+    <string name="text_114fb4a0bb9c52ef" formatted="false">"El puerto debe estar entre 1 y 65535"</string>
+    <string name="text_42644d6701e910f6" formatted="false">"Dirección de host remoto no válida"</string>
+    <string name="text_77ffd9995034ede9" formatted="false">"Nombre de usuario SSH no válido"</string>
+    <string name="text_b8272e3478dafd36" formatted="false">"El dispositivo remoto denegó el acceso a este destino"</string>
+    <string name="text_525ccccddc76199c" formatted="false">"Se alcanzó el límite de reglas de reenvío para este dispositivo"</string>
+    <string name="text_333ca43a51a1f394" formatted="false">"No se encontró ninguna terminal; se copió el comando SSH"</string>
+    <string name="text_c744c961f0abbbeb" formatted="false">"Abrir en el navegador"</string>
+    <string name="text_7ecdf76052e41efe" formatted="false">"No se encontró ningún navegador; dirección copiada"</string>
+    <string name="text_6b0a7c5f29c1fd0b" formatted="false">"Cargando la política de reenvío de puertos remota…"</string>
+    <string name="text_6b4be719a290f8f8" formatted="false">"Reenvío de puertos CrossDeck"</string>
+    <string name="text_fce2b4e0d0015e8b" formatted="false">"{0} reglas de reenvío activas; la conexión se mantiene al cambiar de app"</string>
+    <string name="text_54f6679ece8ed835" formatted="false">"Reenvío de puertos conectado; sigue activo al cambiar a un terminal o navegador"</string>
+    <string name="text_56a43209aded93ca" formatted="false">"Conectado en segundo plano ({0} reenvíos activos), toca para volver"</string>
+    <string name="text_f04af0dcf3967980" formatted="false">"Conexión en segundo plano activada ({0} reenvíos activos)"</string>
+    <string name="text_57693fb17ecf58ea" formatted="false">"¿Desconectar el reenvío de puertos?"</string>
+    <string name="text_7e0e8c6a4c3edc2e" formatted="false">"Al desconectar se detendrán todos los puertos locales y volverás a la pantalla inicial"</string>
 </resources>

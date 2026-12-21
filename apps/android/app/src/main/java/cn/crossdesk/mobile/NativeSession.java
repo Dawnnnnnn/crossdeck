@@ -43,6 +43,7 @@ final class NativeSession implements AutoCloseable {
         default void microphoneChanged() { }
         default void windowsUnlockChanged() { }
         default void privacyChanged() { }
+        default void portForwardChanged() { }
         default void displayResolutionFailed(long requestId) { }
         default void signaling(int state, String deviceId) { }
         default void signalingEnded(String reason) { ended(reason); }
@@ -98,6 +99,30 @@ final class NativeSession implements AutoCloseable {
     private boolean signalReady, joining, started;
     private volatile boolean connected, supportsTextInput, supportsRelativeMouse, supportsNativeTouch, supportsNativePen;
     private volatile boolean prefersImeKeys;
+    private volatile boolean tunnelOnly, hostInfoReceived;
+    private volatile boolean supportsPortForward, portForwardAllowed, portForwardLanAllowed;
+    private volatile int portForwardVersion;
+    private volatile JSONObject portForwardSnapshot = new JSONObject();
+    private boolean portForwardAutoStarted;
+    boolean isTunnelOnly() { return tunnelOnly; }
+    void setTunnelOnly(boolean value) { tunnelOnly = value; }
+    boolean isConnected() { return connected; }
+    boolean hasHostInfo() { return hostInfoReceived; }
+    boolean supportsPortForward() { return supportsPortForward; }
+    boolean isPortForwardAllowed() { return portForwardAllowed; }
+    boolean isPortForwardLanAllowed() { return portForwardLanAllowed; }
+    int portForwardVersion() { return portForwardVersion; }
+    JSONObject portForwardSnapshot() { return portForwardSnapshot; }
+    int activePortForwardCount() {
+        JSONArray rules = portForwardSnapshot.optJSONArray("rules");
+        if (rules == null) return 0;
+        int count = 0;
+        for (int i = 0; i < rules.length(); i++) {
+            JSONObject item = rules.optJSONObject(i);
+            if (item != null && item.optInt("state", 0) == 1) count++;
+        }
+        return count;
+    }
     private volatile RemoteMouseInput.WheelBackend wheelBackend = RemoteMouseInput.WheelBackend.DEFAULT;
     RemoteMouseInput.WheelBackend wheelBackend() { return wheelBackend; }
     // Checked on submission so releases queued before switching retain their RTC order.
@@ -111,6 +136,7 @@ final class NativeSession implements AutoCloseable {
             clipboardSync.setEnabled(false);
             downloadPending = false;
             execute(() -> nFileBrowser(handle, null, false, false));
+            stopAllPortForwardRules();
             stopMicrophone();
             cancelWindowsUnlock();
             listener.windowsUnlockChanged();
@@ -485,7 +511,8 @@ final class NativeSession implements AutoCloseable {
     private void join(String deviceId) {
         if (handle == 0 || joining) return;
         joining = true;
-        if (!nConnect(handle, deviceId, remote, password, expectedKey, savedCredential, forceRelay, windowsUnlockEnabled && !viewOnly)) fail(L10n.tr("无法发起远程连接"));
+        if (!nConnect(handle, deviceId, remote, password, expectedKey, savedCredential, forceRelay,
+                windowsUnlockEnabled && !viewOnly && !tunnelOnly)) fail(L10n.tr("无法发起远程连接"));
         password = "";
     }
     // Called on arbitrary native callback threads; borrowed payloads were copied by JNI.
@@ -542,10 +569,15 @@ final class NativeSession implements AutoCloseable {
                         if (connected) return; // Repeated transport readiness is the same desktop session.
                         verifiedKey = detail;
                         connected = true; main.removeCallbacks(timeout);
-                        nReady(handle,BuildConfig.VERSION_NAME,resolutionStore.load(host,port,remote).toString().getBytes(StandardCharsets.UTF_8));
-                        scheduleFirstFrameRetry(1);
-                        audio = new AudioPlayer();
-                        nControl(handle, 2, 1);
+                        boolean pureTunnel = tunnelOnly;
+                        byte[] prefs = pureTunnel ? null
+                                : resolutionStore.load(host, port, remote).toString().getBytes(StandardCharsets.UTF_8);
+                        nReady(handle, BuildConfig.VERSION_NAME, prefs, pureTunnel);
+                        if (!pureTunnel) {
+                            scheduleFirstFrameRetry(1);
+                            audio = new AudioPlayer();
+                            nControl(handle, 2, 1);
+                        }
                         pumpFiles();
                         ui(() -> { listener.connected(); if (!closed) statisticsTick.run(); });
                     } else if (status == 0 || status == 2) ui(() -> listener.status(L10n.tr("正在建立安全连接…")));
@@ -597,6 +629,14 @@ final class NativeSession implements AutoCloseable {
                         supportsNativePen = info.optBoolean("supports_native_pen", false);
                         supportsNativeTouch = info.optBoolean("supports_native_touch", false);
                         supportsRelativeMouse = info.optBoolean("supports_relative_mouse", false);
+                        boolean pfSupported = info.optBoolean("supports_port_forward", false);
+                        boolean pfAllowed = pfSupported && info.optBoolean("port_forward_allowed", false);
+                        boolean pfLanAllowed = pfAllowed && info.optBoolean("port_forward_lan_allowed", false);
+                        hostInfoReceived = true;
+                        supportsPortForward = pfSupported;
+                        portForwardAllowed = pfAllowed;
+                        portForwardLanAllowed = pfLanAllowed;
+                        portForwardVersion = info.optInt("port_forward_version", 0);
                         if ("linux".equals(platform)) {
                             // Linux hosts predating the backend hint use the X11 wheel convention here.
                             wheelBackend = info.optBoolean("uses_wayland_pointer")
@@ -614,6 +654,11 @@ final class NativeSession implements AutoCloseable {
                             supportsMicrophone = info.optBoolean("supports_microphone");
                             windowsMicrophone = "windows".equals(info.optString("platform"));
                             if (!supportsMicrophone && microphonePending()) stopMicrophone();
+                            listener.portForwardChanged();
+                            if (supportsPortForward && portForwardAllowed && !viewOnly && !portForwardAutoStarted) {
+                                portForwardAutoStarted = true;
+                                autoStartSavedPortForwardRules();
+                            }
                         }
                         if (event.optInt("type", -1) == 23) {
                             completeDisconnectLock(event.optLong("request_id"), event.optBoolean("accepted"));
@@ -654,6 +699,9 @@ final class NativeSession implements AutoCloseable {
                     String name=event.getString("name"),path=event.optString("path");
                     double progress=event.getDouble("progress");boolean sending=event.getBoolean("sending");
                     ui(()->files.transfer(id,name,progress,sending,path.isEmpty()?null:new File(path)));
+                } else if (type == 16) {
+                    portForwardSnapshot = event;
+                    ui(() -> listener.portForwardChanged());
                 }
             } catch (Exception error) {
                 if (type == 3) fail(L10n.tr("设备身份保存失败，请检查安全存储"));
@@ -855,6 +903,138 @@ final class NativeSession implements AutoCloseable {
         if(closed||!files.beginSave(file))return;
         documents.save(file,destination,success->ui(()->files.finishSave(file,success)));
     }
+    private static JSONObject portForwardError(String code) {
+        JSONObject result = new JSONObject();
+        try { result.put("ok", false).put("error", code); }
+        catch (org.json.JSONException ignored) { }
+        return result;
+    }
+    private static JSONObject parseJsonObject(String text) {
+        if (text == null || text.isEmpty()) return portForwardError("engine_unavailable");
+        try { return new JSONObject(text); }
+        catch (org.json.JSONException error) { return portForwardError("protocol_error"); }
+    }
+    private void refreshPortForwardSnapshotOnRtc() {
+        if (handle == 0 || closed) return;
+        String raw = nPortForwardStatuses(handle);
+        if (raw == null || raw.isEmpty()) return;
+        try { portForwardSnapshot = new JSONObject(raw); }
+        catch (org.json.JSONException ignored) { }
+    }
+    private void autoStartSavedPortForwardRules() {
+        if (closed || !connected || viewOnly || !supportsPortForward || !portForwardAllowed) return;
+        PortForwardRuleStore store = new PortForwardRuleStore(context);
+        boolean allowLan = portForwardLanAllowed;
+        for (PortForwardRuleStore.Rule rule : store.list(host + ":" + port, remote)) {
+            if (!rule.autoStart) continue;
+            if (!allowLan && !PortForwardRuleStore.isLoopbackHost(rule.remoteHost)) continue;
+            addPortForwardRule(rule, null);
+        }
+    }
+    void promoteToDesktop(Runnable onCompleted) {
+        if (closed || !connected || !tunnelOnly) {
+            if (onCompleted != null) ui(onCompleted);
+            return;
+        }
+        tunnelOnly = false;
+        execute(() -> {
+            if (!connected || handle == 0) return;
+            byte[] prefs = resolutionStore.load(host, port, remote).toString().getBytes(StandardCharsets.UTF_8);
+            nPromoteToDesktop(handle, BuildConfig.VERSION_NAME, prefs);
+            if (audio == null) audio = new AudioPlayer();
+            nControl(handle, 2, audio.isEnabled() ? 1 : 0);
+            scheduleFirstFrameRetry(1);
+            if (onCompleted != null) ui(onCompleted);
+        });
+    }
+    void addPortForwardRule(PortForwardRuleStore.Rule rule, java.util.function.Consumer<JSONObject> callback) {
+        if (closed || !connected || viewOnly || rule == null || !rule.isValid()) {
+            if (callback != null) ui(() -> callback.accept(portForwardError("invalid_rule")));
+            return;
+        }
+        boolean allowLan = portForwardLanAllowed;
+        execute(() -> {
+            JSONObject response = (handle == 0 || !connected || viewOnly)
+                    ? portForwardError("engine_unavailable")
+                    : parseJsonObject(nPortForwardAddRule(handle, rule.id, rule.label, rule.localPort,
+                            rule.remoteHost, rule.remotePort, allowLan));
+            refreshPortForwardSnapshotOnRtc();
+            ui(() -> {
+                listener.portForwardChanged();
+                if (callback != null) callback.accept(response);
+            });
+        });
+    }
+    void startPortForwardRule(PortForwardRuleStore.Rule rule, java.util.function.Consumer<JSONObject> callback) {
+        if (closed || !connected || viewOnly || rule == null || !rule.isValid()) {
+            if (callback != null) ui(() -> callback.accept(portForwardError("invalid_rule")));
+            return;
+        }
+        boolean allowLan = portForwardLanAllowed;
+        execute(() -> {
+            JSONObject response;
+            if (handle == 0 || !connected || viewOnly) {
+                response = portForwardError("engine_unavailable");
+            } else {
+                response = parseJsonObject(nPortForwardStartRule(handle, rule.id, allowLan));
+                if (!response.optBoolean("ok") && "not_found".equals(response.optString("error"))) {
+                    response = parseJsonObject(nPortForwardAddRule(handle, rule.id, rule.label,
+                            rule.localPort, rule.remoteHost, rule.remotePort, allowLan));
+                }
+            }
+            refreshPortForwardSnapshotOnRtc();
+            JSONObject finalResponse = response;
+            ui(() -> {
+                listener.portForwardChanged();
+                if (callback != null) callback.accept(finalResponse);
+            });
+        });
+    }
+    void stopPortForwardRule(String ruleId, java.util.function.Consumer<Boolean> callback) {
+        if (closed || ruleId == null || ruleId.isEmpty()) {
+            if (callback != null) ui(() -> callback.accept(false));
+            return;
+        }
+        execute(() -> {
+            boolean stopped = handle != 0 && nPortForwardStopRule(handle, ruleId);
+            refreshPortForwardSnapshotOnRtc();
+            ui(() -> {
+                listener.portForwardChanged();
+                if (callback != null) callback.accept(stopped);
+            });
+        });
+    }
+    void removePortForwardRule(String ruleId, java.util.function.Consumer<Boolean> callback) {
+        if (closed || ruleId == null || ruleId.isEmpty()) {
+            if (callback != null) ui(() -> callback.accept(false));
+            return;
+        }
+        execute(() -> {
+            boolean removed = handle != 0 && nPortForwardRemoveRule(handle, ruleId);
+            refreshPortForwardSnapshotOnRtc();
+            ui(() -> {
+                listener.portForwardChanged();
+                if (callback != null) callback.accept(removed);
+            });
+        });
+    }
+    void refreshPortForwardStatuses() {
+        if (closed || !connected) return;
+        execute(() -> {
+            if (handle == 0 || !connected) return;
+            refreshPortForwardSnapshotOnRtc();
+            ui(() -> listener.portForwardChanged());
+        });
+    }
+    void stopAllPortForwardRules() {
+        if (closed) return;
+        execute(() -> {
+            if (handle == 0) return;
+            nPortForwardStopAll(handle);
+            refreshPortForwardSnapshotOnRtc();
+            ui(() -> listener.portForwardChanged());
+        });
+    }
     @Override public void close() {
         if (closed) return;
         clipboardSync.setEnabled(false);
@@ -883,7 +1063,14 @@ final class NativeSession implements AutoCloseable {
     static native boolean isDomainEndpoint(String input);
     private static native boolean nConnect(long handle, String identity, String remote, String password, String expectedKey, boolean saved, boolean forceRelay, boolean windowsUnlock);
     private static native boolean nWindowsUnlock(long handle, String target, byte[] password, boolean blank);
-    private static native void nReady(long handle,String appVersion,byte[] displayResolutions);
+    private static native void nReady(long handle, String appVersion, byte[] displayResolutions, boolean tunnelOnly);
+    private static native boolean nPromoteToDesktop(long handle, String appVersion, byte[] displayResolutions);
+    private static native String nPortForwardAddRule(long handle, String id, String label, int localPort, String remoteHost, int remotePort, boolean allowLan);
+    private static native String nPortForwardStartRule(long handle, String ruleId, boolean allowLan);
+    private static native boolean nPortForwardStopRule(long handle, String ruleId);
+    private static native boolean nPortForwardRemoveRule(long handle, String ruleId);
+    private static native String nPortForwardStatuses(long handle);
+    private static native void nPortForwardStopAll(long handle);
     private static native void nTouch(long handle, int display, float[] points, boolean pen);
     private static native void nPointer(long handle, float x, float y, int flag, int wheel, boolean compatibilityClick);
     private static native void nGameInput(long handle, int control, float x, float y, int binding, boolean relative);

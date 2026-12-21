@@ -554,4 +554,52 @@
     <string name="text_c25686ae83767293" formatted="false">"Không thể xác minh gói cập nhật. Hãy tải gói từ trang web chính thức để cài đặt thủ công."</string>
     <string name="text_64cd6fc7a7333370" formatted="false">"Cho phép CrossDeck cài đặt ứng dụng không xác định, sau đó quay lại và thử lại."</string>
     <string name="text_d1e5056462f19dab" formatted="false">"Cập nhật chưa hoàn tất. Hãy thử lại hoặc cài đặt thủ công."</string>
+    <string name="text_dae851b6621c1d1c" formatted="false">"Chuyển tiếp cổng"</string>
+    <string name="text_6fabaf8adb2d4ea4" formatted="false">"Mở màn hình từ xa"</string>
+    <string name="text_d58c88688e1a949d" formatted="false">"Mẫu nhanh"</string>
+    <string name="text_3e719c1558531059" formatted="false">"Cổng cục bộ"</string>
+    <string name="text_9153ab16365b9ede" formatted="false">"Tự động (0)"</string>
+    <string name="text_21f53576b9d9547f" formatted="false">"Máy chủ từ xa"</string>
+    <string name="text_f85764cf69130d92" formatted="false">"Cổng từ xa"</string>
+    <string name="text_b405227c7e3f93cf" formatted="false">"Nhãn (tùy chọn)"</string>
+    <string name="text_9286faa1cbdbe260" formatted="false">"VD: SSH"</string>
+    <string name="text_e11d87ab56de6339" formatted="false">"Người dùng SSH (tùy chọn)"</string>
+    <string name="text_c6e8dbb3a8be616c" formatted="false">"VD: root"</string>
+    <string name="text_5fd168f54c623987" formatted="false">"Tự động bật"</string>
+    <string name="text_44a869c9405cd001" formatted="false">"Thêm &amp; bật"</string>
+    <string name="text_94d6be9db89175cc" formatted="false">"Cổng lắng nghe cục bộ chỉ gắn với 127.0.0.1."</string>
+    <string name="text_0605e32e25905748" formatted="false">"Thiết bị từ xa hiện chỉ cho phép đích 127.0.0.1."</string>
+    <string name="text_fa2d7421faed0413" formatted="false">"Đang lắng nghe"</string>
+    <string name="text_f006455e3baf2b0b" formatted="false">"Đã dừng"</string>
+    <string name="text_428fb8bfeecf7f91" formatted="false">"Lỗi"</string>
+    <string name="text_8125f3476a5bfde4" formatted="false">"đang hoạt động"</string>
+    <string name="text_12d40d9f555d2584" formatted="false">"Sao chép SSH"</string>
+    <string name="text_4c6de01bbe86b3d8" formatted="false">"Sao chép địa chỉ"</string>
+    <string name="text_8f6f8d979c981ced" formatted="false">"Đã sao chép"</string>
+    <string name="text_b89a0e4584f27ab5" formatted="false">"Mở terminal"</string>
+    <string name="text_56410fc65314dfb5" formatted="false">"Bắt đầu"</string>
+    <string name="text_ca4d973c0b006b75" formatted="false">"Dừng"</string>
+    <string name="text_bc2fccfe34d72a03" formatted="false">"Chưa có quy tắc chuyển tiếp nào"</string>
+    <string name="text_31bcbf4fd8193f7c" formatted="false">"Chọn một mẫu ở trên hoặc nhập cổng cục bộ và cổng từ xa để bắt đầu chuyển tiếp."</string>
+    <string name="text_451cb6c58a3c1b27" formatted="false">"Chuyển tiếp cổng đang bị tắt trên thiết bị từ xa."</string>
+    <string name="text_a6246e2627f868e8" formatted="false">"Phiên bản thiết bị từ xa này không hỗ trợ chuyển tiếp cổng."</string>
+    <string name="text_b6bb989bacb8a97b" formatted="false">"Phiên đã ngắt kết nối. Kết nối lại để tiếp tục chuyển tiếp cổng."</string>
+    <string name="text_8811e908c4367f83" formatted="false">"Quy tắc chuyển tiếp"</string>
+    <string name="text_1657753024c6cf69" formatted="false">"Cổng cục bộ đã được sử dụng"</string>
+    <string name="text_114fb4a0bb9c52ef" formatted="false">"Cổng phải nằm trong khoảng 1–65535"</string>
+    <string name="text_42644d6701e910f6" formatted="false">"Địa chỉ máy chủ từ xa không hợp lệ"</string>
+    <string name="text_77ffd9995034ede9" formatted="false">"Tên người dùng SSH không hợp lệ"</string>
+    <string name="text_b8272e3478dafd36" formatted="false">"Thiết bị từ xa đã từ chối truy cập đích này"</string>
+    <string name="text_525ccccddc76199c" formatted="false">"Đã đạt giới hạn quy tắc chuyển tiếp cho thiết bị này"</string>
+    <string name="text_333ca43a51a1f394" formatted="false">"Không tìm thấy terminal khả dụng; đã sao chép lệnh SSH"</string>
+    <string name="text_c744c961f0abbbeb" formatted="false">"Mở trong trình duyệt"</string>
+    <string name="text_7ecdf76052e41efe" formatted="false">"Không tìm thấy trình duyệt khả dụng; đã sao chép địa chỉ"</string>
+    <string name="text_6b0a7c5f29c1fd0b" formatted="false">"Đang tải chính sách chuyển tiếp cổng từ xa…"</string>
+    <string name="text_6b4be719a290f8f8" formatted="false">"Chuyển tiếp cổng CrossDeck"</string>
+    <string name="text_fce2b4e0d0015e8b" formatted="false">"{0} quy tắc chuyển tiếp đang chạy; giữ kết nối khi chuyển ứng dụng"</string>
+    <string name="text_54f6679ece8ed835" formatted="false">"Đã kết nối chuyển tiếp cổng; vẫn chạy khi chuyển sang terminal hoặc trình duyệt"</string>
+    <string name="text_56a43209aded93ca" formatted="false">"Giữ kết nối trong nền ({0} chuyển tiếp đang chạy), nhấn để quay lại"</string>
+    <string name="text_f04af0dcf3967980" formatted="false">"Đã bật giữ kết nối nền ({0} chuyển tiếp đang chạy)"</string>
+    <string name="text_57693fb17ecf58ea" formatted="false">"Ngắt kết nối chuyển tiếp cổng?"</string>
+    <string name="text_7e0e8c6a4c3edc2e" formatted="false">"Ngắt kết nối sẽ dừng toàn bộ cổng lắng nghe cục bộ và quay về trang chủ"</string>
 </resources>

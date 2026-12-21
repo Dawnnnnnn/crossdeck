@@ -554,4 +554,52 @@
     <string name="text_c25686ae83767293" formatted="false">"Güncelleme paketi doğrulanamadı. Elle yüklemek için resmî siteden indirin."</string>
     <string name="text_64cd6fc7a7333370" formatted="false">"CrossDeck’in bilinmeyen uygulamaları yüklemesine izin verin, ardından dönüp tekrar deneyin."</string>
     <string name="text_d1e5056462f19dab" formatted="false">"Güncelleme tamamlanmadı. Tekrar deneyebilir veya elle kurabilirsiniz."</string>
+    <string name="text_dae851b6621c1d1c" formatted="false">"Port yönlendirme"</string>
+    <string name="text_6fabaf8adb2d4ea4" formatted="false">"Uzak masaüstünü aç"</string>
+    <string name="text_d58c88688e1a949d" formatted="false">"Hızlı ön ayarlar"</string>
+    <string name="text_3e719c1558531059" formatted="false">"Yerel port"</string>
+    <string name="text_9153ab16365b9ede" formatted="false">"Otomatik (0)"</string>
+    <string name="text_21f53576b9d9547f" formatted="false">"Uzak ana bilgisayar"</string>
+    <string name="text_f85764cf69130d92" formatted="false">"Uzak port"</string>
+    <string name="text_b405227c7e3f93cf" formatted="false">"Etiket (isteğe bağlı)"</string>
+    <string name="text_9286faa1cbdbe260" formatted="false">"örn. SSH"</string>
+    <string name="text_e11d87ab56de6339" formatted="false">"SSH kullanıcısı (isteğe bağlı)"</string>
+    <string name="text_c6e8dbb3a8be616c" formatted="false">"örn. root"</string>
+    <string name="text_5fd168f54c623987" formatted="false">"Otomatik başlat"</string>
+    <string name="text_44a869c9405cd001" formatted="false">"Ekle ve başlat"</string>
+    <string name="text_94d6be9db89175cc" formatted="false">"Yerel dinleyiciler yalnızca 127.0.0.1 adresine bağlanır."</string>
+    <string name="text_0605e32e25905748" formatted="false">"Uzak cihaz şu anda yalnızca 127.0.0.1 hedeflerine izin veriyor."</string>
+    <string name="text_fa2d7421faed0413" formatted="false">"Dinleniyor"</string>
+    <string name="text_f006455e3baf2b0b" formatted="false">"Durduruldu"</string>
+    <string name="text_428fb8bfeecf7f91" formatted="false">"Hata"</string>
+    <string name="text_8125f3476a5bfde4" formatted="false">"etkin"</string>
+    <string name="text_12d40d9f555d2584" formatted="false">"SSH kopyala"</string>
+    <string name="text_4c6de01bbe86b3d8" formatted="false">"Adresi kopyala"</string>
+    <string name="text_8f6f8d979c981ced" formatted="false">"Kopyalandı"</string>
+    <string name="text_b89a0e4584f27ab5" formatted="false">"Terminali aç"</string>
+    <string name="text_56410fc65314dfb5" formatted="false">"Başlat"</string>
+    <string name="text_ca4d973c0b006b75" formatted="false">"Durdur"</string>
+    <string name="text_bc2fccfe34d72a03" formatted="false">"Henüz yönlendirme kuralı yok"</string>
+    <string name="text_31bcbf4fd8193f7c" formatted="false">"Yönlendirmeyi başlatmak için yukarıdan bir ön ayar seçin veya yerel ve uzak portları girin."</string>
+    <string name="text_451cb6c58a3c1b27" formatted="false">"Uzak cihazda port yönlendirme devre dışı."</string>
+    <string name="text_a6246e2627f868e8" formatted="false">"Bu uzak cihaz sürümü port yönlendirmeyi desteklemiyor."</string>
+    <string name="text_b6bb989bacb8a97b" formatted="false">"Oturum bağlantısı kesildi. Port yönlendirmeye devam etmek için yeniden bağlanın."</string>
+    <string name="text_8811e908c4367f83" formatted="false">"Yönlendirme kuralları"</string>
+    <string name="text_1657753024c6cf69" formatted="false">"Yerel port zaten kullanımda"</string>
+    <string name="text_114fb4a0bb9c52ef" formatted="false">"Port 1 ile 65535 arasında olmalıdır"</string>
+    <string name="text_42644d6701e910f6" formatted="false">"Geçersiz uzak ana bilgisayar adresi"</string>
+    <string name="text_77ffd9995034ede9" formatted="false">"Geçersiz SSH kullanıcı adı"</string>
+    <string name="text_b8272e3478dafd36" formatted="false">"Uzak cihaz bu hedefe erişimi reddetti"</string>
+    <string name="text_525ccccddc76199c" formatted="false">"Bu cihaz için maksimum yönlendirme kuralı sayısına ulaşıldı"</string>
+    <string name="text_333ca43a51a1f394" formatted="false">"Kullanılabilir terminal bulunamadı; SSH komutu kopyalandı"</string>
+    <string name="text_c744c961f0abbbeb" formatted="false">"Tarayıcıda aç"</string>
+    <string name="text_7ecdf76052e41efe" formatted="false">"Uygun tarayıcı bulunamadı; adres kopyalandı"</string>
+    <string name="text_6b0a7c5f29c1fd0b" formatted="false">"Uzak port yönlendirme ilkesi yükleniyor…"</string>
+    <string name="text_6b4be719a290f8f8" formatted="false">"CrossDeck port yönlendirme"</string>
+    <string name="text_fce2b4e0d0015e8b" formatted="false">"{0} yönlendirme kuralı etkin; uygulama değiştirirken bağlantı sürer"</string>
+    <string name="text_54f6679ece8ed835" formatted="false">"Port yönlendirme bağlı; terminal veya tarayıcıya geçerken çalışmaya devam eder"</string>
+    <string name="text_56a43209aded93ca" formatted="false">"Arka planda bağlı ({0} yönlendirme etkin), dönmek için dokunun"</string>
+    <string name="text_f04af0dcf3967980" formatted="false">"Arka plan bağlantısı etkin ({0} yönlendirme etkin)"</string>
+    <string name="text_57693fb17ecf58ea" formatted="false">"Port yönlendirme bağlantısı kesilsin mi?"</string>
+    <string name="text_7e0e8c6a4c3edc2e" formatted="false">"Bağlantı kesildiğinde tüm yerel port dinleyicileri durdurulur ve ana ekrana dönülür"</string>
 </resources>

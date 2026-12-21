@@ -554,4 +554,52 @@
     <string name="text_c25686ae83767293" formatted="false">"업데이트 패키지를 검증하지 못했습니다. 공식 웹사이트에서 다운로드해 설치하세요."</string>
     <string name="text_64cd6fc7a7333370" formatted="false">"CrossDeck에서 출처를 알 수 없는 앱을 설치하도록 허용한 뒤 돌아와 다시 시도하세요."</string>
     <string name="text_d1e5056462f19dab" formatted="false">"업데이트가 완료되지 않았습니다. 다시 시도하거나 수동으로 설치하세요."</string>
+    <string name="text_dae851b6621c1d1c" formatted="false">"포트 포워딩"</string>
+    <string name="text_6fabaf8adb2d4ea4" formatted="false">"원격 데스크톱 열기"</string>
+    <string name="text_d58c88688e1a949d" formatted="false">"빠른 프리셋"</string>
+    <string name="text_3e719c1558531059" formatted="false">"로컬 포트"</string>
+    <string name="text_9153ab16365b9ede" formatted="false">"자동 (0)"</string>
+    <string name="text_21f53576b9d9547f" formatted="false">"원격 호스트"</string>
+    <string name="text_f85764cf69130d92" formatted="false">"원격 포트"</string>
+    <string name="text_b405227c7e3f93cf" formatted="false">"레이블(선택)"</string>
+    <string name="text_9286faa1cbdbe260" formatted="false">"예: SSH"</string>
+    <string name="text_e11d87ab56de6339" formatted="false">"SSH 사용자(선택)"</string>
+    <string name="text_c6e8dbb3a8be616c" formatted="false">"예: root"</string>
+    <string name="text_5fd168f54c623987" formatted="false">"연결 시 자동 시작"</string>
+    <string name="text_44a869c9405cd001" formatted="false">"추가 및 시작"</string>
+    <string name="text_94d6be9db89175cc" formatted="false">"로컬 리스너는 127.0.0.1에만 바인딩됩니다."</string>
+    <string name="text_0605e32e25905748" formatted="false">"원격 기기는 현재 127.0.0.1 대상만 허용합니다."</string>
+    <string name="text_fa2d7421faed0413" formatted="false">"수신 대기 중"</string>
+    <string name="text_f006455e3baf2b0b" formatted="false">"중지됨"</string>
+    <string name="text_428fb8bfeecf7f91" formatted="false">"오류"</string>
+    <string name="text_8125f3476a5bfde4" formatted="false">"활성 연결"</string>
+    <string name="text_12d40d9f555d2584" formatted="false">"SSH 복사"</string>
+    <string name="text_4c6de01bbe86b3d8" formatted="false">"주소 복사"</string>
+    <string name="text_8f6f8d979c981ced" formatted="false">"복사됨"</string>
+    <string name="text_b89a0e4584f27ab5" formatted="false">"터미널 열기"</string>
+    <string name="text_56410fc65314dfb5" formatted="false">"시작"</string>
+    <string name="text_ca4d973c0b006b75" formatted="false">"중지"</string>
+    <string name="text_bc2fccfe34d72a03" formatted="false">"포워딩 규칙이 없습니다"</string>
+    <string name="text_31bcbf4fd8193f7c" formatted="false">"위의 프리셋을 선택하거나 로컬 및 원격 포트를 입력해 포워딩을 시작하세요."</string>
+    <string name="text_451cb6c58a3c1b27" formatted="false">"원격 기기에서 포트 포워딩이 비활성화되어 있습니다."</string>
+    <string name="text_a6246e2627f868e8" formatted="false">"현재 원격 버전은 포트 포워딩을 지원하지 않습니다."</string>
+    <string name="text_b6bb989bacb8a97b" formatted="false">"연결이 끊어졌습니다. 포트 포워딩을 재개하려면 다시 연결하세요."</string>
+    <string name="text_8811e908c4367f83" formatted="false">"포워딩 규칙"</string>
+    <string name="text_1657753024c6cf69" formatted="false">"로컬 포트가 이미 사용 중입니다"</string>
+    <string name="text_114fb4a0bb9c52ef" formatted="false">"포트는 1~65535 범위여야 합니다"</string>
+    <string name="text_42644d6701e910f6" formatted="false">"유효하지 않은 원격 호스트 주소입니다"</string>
+    <string name="text_77ffd9995034ede9" formatted="false">"유효하지 않은 SSH 사용자 이름입니다"</string>
+    <string name="text_b8272e3478dafd36" formatted="false">"원격 기기가 이 대상 주소에 대한 접근을 거부했습니다"</string>
+    <string name="text_525ccccddc76199c" formatted="false">"이 기기의 최대 포워딩 규칙 수에 도달했습니다"</string>
+    <string name="text_333ca43a51a1f394" formatted="false">"사용 가능한 터미널을 찾지 못해 SSH 명령을 복사했습니다"</string>
+    <string name="text_c744c961f0abbbeb" formatted="false">"브라우저에서 열기"</string>
+    <string name="text_7ecdf76052e41efe" formatted="false">"사용 가능한 브라우저를 찾을 수 없어 주소를 복사했습니다"</string>
+    <string name="text_6b0a7c5f29c1fd0b" formatted="false">"원격 포트 포워딩 정책을 불러오는 중…"</string>
+    <string name="text_6b4be719a290f8f8" formatted="false">"CrossDeck 포트 포워딩"</string>
+    <string name="text_fce2b4e0d0015e8b" formatted="false">"전달 규칙 {0}개 실행 중, 앱을 전환해도 연결이 유지됩니다"</string>
+    <string name="text_54f6679ece8ed835" formatted="false">"포트 포워딩이 연결되었습니다. 터미널이나 브라우저로 전환해도 유지됩니다"</string>
+    <string name="text_56a43209aded93ca" formatted="false">"백그라운드 연결 유지 중(전달 {0}개 실행 중), 탭하여 돌아가기"</string>
+    <string name="text_f04af0dcf3967980" formatted="false">"백그라운드 연결 유지 활성화됨(전달 {0}개 실행 중)"</string>
+    <string name="text_57693fb17ecf58ea" formatted="false">"포트 포워딩 연결을 끊으시겠습니까?"</string>
+    <string name="text_7e0e8c6a4c3edc2e" formatted="false">"연결을 끊으면 모든 로컬 포트 수신이 중지되고 홈 화면으로 돌아갑니다"</string>
 </resources>

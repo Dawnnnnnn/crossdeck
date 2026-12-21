@@ -32,6 +32,7 @@
 #include "../../../libs/controller/include/mobile_device_trust.h"
 #include "mobile_windows_unlock.h"
 #include "file_transfer_session.h"
+#include "port_forward_bridge.h"
 #include <mobile_file_browser.h>
 #include "latest_frame_worker.h"
 #include "video_picture.h"
@@ -81,7 +82,33 @@ struct Session {
   std::atomic<int> display{0};
   std::atomic<bool> surface_ready{false};
   std::atomic<uint64_t> video_generation{0};
-  std::mutex render_mutex, cursor_mutex;
+  std::mutex render_mutex, cursor_mutex, peer_send_mutex, port_forward_mutex;
+  std::shared_ptr<android_controller::PortForwardBridge> port_forward;
+  std::shared_ptr<android_controller::PortForwardBridge> PortForward() {
+    std::lock_guard<std::mutex> lock(port_forward_mutex);
+    return port_forward;
+  }
+  void InitPortForward() {
+    auto bridge = std::make_shared<android_controller::PortForwardBridge>(
+        [this](const char* data, std::size_t size) -> int {
+          std::lock_guard<std::mutex> lock(peer_send_mutex);
+          if (stopping.load(std::memory_order_acquire) || !controller) return -1;
+          return MiniRtcSendReliableDataFrame(controller, data, size, kTunnelStream);
+        },
+        [this](const std::string& snapshot) {
+          if (!stopping.load(std::memory_order_acquire)) {
+            Event(16, snapshot.data(), snapshot.size());
+          }
+        });
+    bridge->Start();
+    std::shared_ptr<android_controller::PortForwardBridge> previous;
+    {
+      std::lock_guard<std::mutex> lock(port_forward_mutex);
+      previous = std::move(port_forward);
+      port_forward = std::move(bridge);
+    }
+    if (previous) previous->Stop();
+  }
   mobile_controller::MobileCursorPresentation cursor;
   RemoteCursorShape published_shape = RemoteCursorShape::default_cursor;
   std::shared_ptr<const CapturedCursorImage> published_bitmap;
@@ -239,11 +266,24 @@ struct Session {
       }
     }
     stopping = true;
+    std::shared_ptr<android_controller::PortForwardBridge> pf;
+    {
+      std::lock_guard<std::mutex> lock(port_forward_mutex);
+      pf = std::move(port_forward);
+    }
+    // Stop and join the port-forward I/O thread strictly before destroying the peer.
+    if (pf) pf->Stop();
     renderer.Stop();
-    if (controller) {
+    MiniRtcPeerPtr* ctrl = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(peer_send_mutex);
+      ctrl = controller;
+      controller = nullptr;
+    }
+    if (ctrl) {
       if (remote.find(':') != std::string::npos) direct.Stop();
-      else MiniRtcLeaveConnection(controller, remote.c_str());
-      MiniRtcDestroyPeer(&controller);
+      else MiniRtcLeaveConnection(ctrl, remote.c_str());
+      MiniRtcDestroyPeer(&ctrl);
     }
     if (identity) MiniRtcDestroyPeer(&identity);
     Environment scope;
@@ -303,6 +343,10 @@ void Data(const char* data, size_t size, const char* sender, size_t sender_size,
   auto* ctx = static_cast<CallbackContext*>(user);
   if (!ctx->controller || !data || !stream || size > kMaxClipboardBytes) return;
   const std::string name(stream, stream_size);
+  if (name == kTunnelStream) {
+    if (auto pf = ctx->owner->PortForward()) pf->OnReceiveFrame(data, size);
+    return;
+  }
   if (name == kFileStream) { ctx->owner->files.Receive(data, size); return; }
   if (name == kFileFeedbackStream) { ctx->owner->files.Ack(data, size); return; }
   if (name == kMouseStream || name == kCursorImageStream) {
@@ -338,6 +382,11 @@ void Data(const char* data, size_t size, const char* sender, size_t sender_size,
     RemoteAction action{};
     if (action.from_json(std::string(data, size))) {
       if (action.type == ControlType::host_infomation) {
+        if (auto pf = ctx->owner->PortForward()) {
+          pf->SetRemotePolicy(action.i.supports_port_forward,
+                              action.i.port_forward_allowed,
+                              action.i.port_forward_lan_allowed);
+        }
         std::lock_guard lock(ctx->owner->cursor_mutex);
         ctx->owner->cursor.platform = action.i.platform;
         ctx->owner->PublishCursor();
@@ -632,7 +681,9 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
   MiniRtcAddAudioStream(s->controller, kMicrophoneStream);
   MiniRtcAddDataStream(s->controller, kDataStream, false);
   for (const char* name : {kMouseStream, kKeyboardStream, kControlStream,
-                          kCursorImageStream, kClipboardStream, kFileStream, kFileFeedbackStream}) MiniRtcAddDataStream(s->controller, name, true);
+                          kCursorImageStream, kClipboardStream, kFileStream,
+                          kFileFeedbackStream, kTunnelStream}) MiniRtcAddDataStream(s->controller, name, true);
+  s->InitPortForward();
   if (s->remote.find(':') != std::string::npos) {
     return s->direct.Start(s->controller, s->remote, String(env, password),
         String(env, expectedKey), saved, [s](MiniRtcConnectionStatus status, const std::string& detail) {
@@ -657,19 +708,82 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nWindowsUnlock)(
   return !packet.empty() && MiniRtcSendReliableDataFrame(s->controller, packet.data(), packet.size(),
                                                           kControlStream) == 0;
 }
-extern "C" JNIEXPORT void JNICALL JNI_METHOD(nReady)(JNIEnv* env, jclass, jlong handle, jstring version, jbyteArray preferences) {
+extern "C" JNIEXPORT void JNICALL JNI_METHOD(nReady)(
+    JNIEnv* env, jclass, jlong handle, jstring version, jbyteArray preferences, jboolean tunnel_only) {
   auto* s = From(handle); if (!s || !s->controller) return;
-  auto action = MakeHostInformation("CrossDesk Android", {}, true, String(env, version), HostPlatform::Android);
-  action.i.supports_video_codec_status = true;
-  action.i.supports_cursor_image = true;
-  if (preferences && env->GetArrayLength(preferences) <= 65536) {
-    std::string bytes(env->GetArrayLength(preferences), '\0');
-    env->GetByteArrayRegion(preferences, 0, bytes.size(), reinterpret_cast<jbyte*>(bytes.data()));
-    if (!env->ExceptionCheck())
-      ParseDisplayResolutionPreferences(bytes, action.preferred_display_resolutions);
+  std::string pref_bytes;
+  if (!tunnel_only && preferences && env->GetArrayLength(preferences) <= 65536) {
+    pref_bytes.resize(env->GetArrayLength(preferences));
+    env->GetByteArrayRegion(preferences, 0, pref_bytes.size(), reinterpret_cast<jbyte*>(pref_bytes.data()));
+    if (env->ExceptionCheck()) pref_bytes.clear();
   }
-  s->Send(kControlStream, mobile_controller::DeviceTrustIdentity::Advertise(action.to_json()));
-  FreeRemoteAction(action);
+  const auto payload = android_controller::BuildReadyHostInfoMessage(
+      String(env, version), pref_bytes, tunnel_only != JNI_FALSE);
+  s->Send(kControlStream, mobile_controller::DeviceTrustIdentity::Advertise(payload));
+}
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPromoteToDesktop)(
+    JNIEnv* env, jclass, jlong handle, jstring version, jbyteArray preferences) {
+  auto* s = From(handle);
+  if (!s || !s->controller || s->stopping) return false;
+  std::string pref_bytes;
+  if (preferences && env->GetArrayLength(preferences) <= 65536) {
+    pref_bytes.resize(env->GetArrayLength(preferences));
+    env->GetByteArrayRegion(preferences, 0, pref_bytes.size(), reinterpret_cast<jbyte*>(pref_bytes.data()));
+    if (env->ExceptionCheck()) pref_bytes.clear();
+  }
+  const auto payload = android_controller::BuildPromoteToDesktopMessage(String(env, version), pref_bytes);
+  if (payload.empty()) return false;
+  const auto message = mobile_controller::DeviceTrustIdentity::Advertise(payload);
+  return MiniRtcSendReliableDataFrame(s->controller, message.data(), message.size(), kControlStream) == 0;
+}
+extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(nPortForwardAddRule)(
+    JNIEnv* env, jclass, jlong handle, jstring id, jstring label, jint local_port,
+    jstring remote_host, jint remote_port, jboolean allow_lan) {
+  auto* s = From(handle);
+  if (!s || s->stopping) return env->NewStringUTF(R"({"ok":false,"error":"engine_unavailable"})");
+  auto pf = s->PortForward();
+  if (!pf) return env->NewStringUTF(R"({"ok":false,"error":"engine_unavailable"})");
+  const auto result = pf->AddAndStartRule(
+      String(env, id), String(env, label), static_cast<int>(local_port),
+      String(env, remote_host), static_cast<int>(remote_port), allow_lan != JNI_FALSE);
+  return env->NewStringUTF(result.c_str());
+}
+extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(nPortForwardStartRule)(
+    JNIEnv* env, jclass, jlong handle, jstring rule_id, jboolean allow_lan) {
+  auto* s = From(handle);
+  if (!s || s->stopping) return env->NewStringUTF(R"({"ok":false,"error":"engine_unavailable"})");
+  auto pf = s->PortForward();
+  if (!pf) return env->NewStringUTF(R"({"ok":false,"error":"engine_unavailable"})");
+  const auto result = pf->StartRule(String(env, rule_id), allow_lan != JNI_FALSE);
+  return env->NewStringUTF(result.c_str());
+}
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPortForwardStopRule)(
+    JNIEnv* env, jclass, jlong handle, jstring rule_id) {
+  auto* s = From(handle);
+  if (!s || s->stopping) return false;
+  auto pf = s->PortForward();
+  return pf && pf->StopRule(String(env, rule_id));
+}
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPortForwardRemoveRule)(
+    JNIEnv* env, jclass, jlong handle, jstring rule_id) {
+  auto* s = From(handle);
+  if (!s || s->stopping) return false;
+  auto pf = s->PortForward();
+  return pf && pf->RemoveRule(String(env, rule_id));
+}
+extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(nPortForwardStatuses)(
+    JNIEnv* env, jclass, jlong handle) {
+  auto* s = From(handle);
+  if (!s || s->stopping) return env->NewStringUTF(R"({"supported":false,"allowed":false,"lan_allowed":false,"rules":[]})");
+  auto pf = s->PortForward();
+  if (!pf) return env->NewStringUTF(R"({"supported":false,"allowed":false,"lan_allowed":false,"rules":[]})");
+  return env->NewStringUTF(pf->StatusesJson().c_str());
+}
+extern "C" JNIEXPORT void JNICALL JNI_METHOD(nPortForwardStopAll)(
+    JNIEnv*, jclass, jlong handle) {
+  auto* s = From(handle);
+  if (!s || s->stopping) return;
+  if (auto pf = s->PortForward()) pf->StopAllRules();
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nTouch)(
     JNIEnv* env, jclass, jlong handle, jint display, jfloatArray values, jboolean pen) {

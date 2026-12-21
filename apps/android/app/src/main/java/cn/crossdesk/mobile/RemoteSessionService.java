@@ -79,9 +79,25 @@ public final class RemoteSessionService extends Service {
         Intent stopIntent = new Intent(this, RemoteSessionService.class).setAction(STOP)
                 .setData(android.net.Uri.parse("crossdeck-session:" + owned.token)).putExtra("session", owned.token);
         PendingIntent stop = PendingIntent.getService(this, 1, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        int activeRules = owned.activePortForwardCount;
+        String title = owned.tunnelOnly ? L10n.tr("CrossDesk 端口转发") : L10n.tr("CrossDesk 远程连接");
+        String text;
+        if (owned.tunnelOnly) {
+            text = activeRules > 0
+                    ? L10n.format("{0} 条转发规则运行中，切换应用保持连接", activeRules)
+                    : L10n.tr("端口转发已连接，切至终端或浏览器保持运行");
+        } else if (activeRules > 0) {
+            text = owned.background
+                    ? L10n.format("后台保持连接（{0} 条转发运行中），点按返回", activeRules)
+                    : L10n.format("已启用后台保活（{0} 条转发运行中）", activeRules);
+        } else {
+            text = owned.background
+                    ? L10n.tr("后台保持连接，点按返回远程桌面")
+                    : L10n.tr("已启用后台保活，切换应用可继续保持连接");
+        }
         return new Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_remote_session)
-                .setContentTitle(L10n.tr("CrossDesk 远程连接"))
-                .setContentText(owned.background ? L10n.tr("后台保持连接，点按返回远程桌面") : L10n.tr("已启用后台保活，切换应用可继续保持连接"))
+                .setContentTitle(title)
+                .setContentText(text)
                 .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false)
                 .setCategory(Notification.CATEGORY_SERVICE).setVisibility(Notification.VISIBILITY_PRIVATE)
                 .addAction(new Notification.Action.Builder(null, L10n.tr("返回"), open).build())

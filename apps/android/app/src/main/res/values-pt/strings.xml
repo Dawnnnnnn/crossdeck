@@ -554,4 +554,52 @@
     <string name="text_c25686ae83767293" formatted="false">"Não foi possível verificar o pacote de atualização. Baixe-o do site oficial para instalá-lo manualmente."</string>
     <string name="text_64cd6fc7a7333370" formatted="false">"Permita que o CrossDeck instale apps desconhecidos, depois volte e tente novamente."</string>
     <string name="text_d1e5056462f19dab" formatted="false">"A atualização não foi concluída. Tente novamente ou instale manualmente."</string>
+    <string name="text_dae851b6621c1d1c" formatted="false">"Encaminhamento de portas"</string>
+    <string name="text_6fabaf8adb2d4ea4" formatted="false">"Abrir área de trabalho remota"</string>
+    <string name="text_d58c88688e1a949d" formatted="false">"Predefinições rápidas"</string>
+    <string name="text_3e719c1558531059" formatted="false">"Porta local"</string>
+    <string name="text_9153ab16365b9ede" formatted="false">"Auto (0)"</string>
+    <string name="text_21f53576b9d9547f" formatted="false">"Host remoto"</string>
+    <string name="text_f85764cf69130d92" formatted="false">"Porta remota"</string>
+    <string name="text_b405227c7e3f93cf" formatted="false">"Rótulo (opcional)"</string>
+    <string name="text_9286faa1cbdbe260" formatted="false">"ex.: SSH"</string>
+    <string name="text_e11d87ab56de6339" formatted="false">"Usuário SSH (opcional)"</string>
+    <string name="text_c6e8dbb3a8be616c" formatted="false">"ex.: root"</string>
+    <string name="text_5fd168f54c623987" formatted="false">"Iniciar automaticamente"</string>
+    <string name="text_44a869c9405cd001" formatted="false">"Adicionar e iniciar"</string>
+    <string name="text_94d6be9db89175cc" formatted="false">"As portas locais escutam apenas em 127.0.0.1."</string>
+    <string name="text_0605e32e25905748" formatted="false">"O dispositivo remoto permite apenas destinos em 127.0.0.1."</string>
+    <string name="text_fa2d7421faed0413" formatted="false">"Ouvindo"</string>
+    <string name="text_f006455e3baf2b0b" formatted="false">"Parado"</string>
+    <string name="text_428fb8bfeecf7f91" formatted="false">"Erro"</string>
+    <string name="text_8125f3476a5bfde4" formatted="false">"ativas"</string>
+    <string name="text_12d40d9f555d2584" formatted="false">"Copiar SSH"</string>
+    <string name="text_4c6de01bbe86b3d8" formatted="false">"Copiar endereço"</string>
+    <string name="text_8f6f8d979c981ced" formatted="false">"Copiado"</string>
+    <string name="text_b89a0e4584f27ab5" formatted="false">"Abrir terminal"</string>
+    <string name="text_56410fc65314dfb5" formatted="false">"Iniciar"</string>
+    <string name="text_ca4d973c0b006b75" formatted="false">"Parar"</string>
+    <string name="text_bc2fccfe34d72a03" formatted="false">"Nenhuma regra de encaminhamento ainda"</string>
+    <string name="text_31bcbf4fd8193f7c" formatted="false">"Escolha uma predefinição acima ou informe as portas local e remota para iniciar o encaminhamento."</string>
+    <string name="text_451cb6c58a3c1b27" formatted="false">"O encaminhamento de portas está desativado no dispositivo remoto."</string>
+    <string name="text_a6246e2627f868e8" formatted="false">"Esta versão do dispositivo remoto não oferece suporte a encaminhamento de portas."</string>
+    <string name="text_b6bb989bacb8a97b" formatted="false">"Sessão desconectada. Reconecte para retomar o encaminhamento de portas."</string>
+    <string name="text_8811e908c4367f83" formatted="false">"Regras de encaminhamento"</string>
+    <string name="text_1657753024c6cf69" formatted="false">"A porta local já está em uso"</string>
+    <string name="text_114fb4a0bb9c52ef" formatted="false">"A porta deve estar entre 1 e 65535"</string>
+    <string name="text_42644d6701e910f6" formatted="false">"Endereço de host remoto inválido"</string>
+    <string name="text_77ffd9995034ede9" formatted="false">"Nome de usuário SSH inválido"</string>
+    <string name="text_b8272e3478dafd36" formatted="false">"O dispositivo remoto negou acesso a este destino"</string>
+    <string name="text_525ccccddc76199c" formatted="false">"Limite máximo de regras de encaminhamento atingido para este dispositivo"</string>
+    <string name="text_333ca43a51a1f394" formatted="false">"Nenhum terminal encontrado; comando SSH copiado"</string>
+    <string name="text_c744c961f0abbbeb" formatted="false">"Abrir no navegador"</string>
+    <string name="text_7ecdf76052e41efe" formatted="false">"Nenhum navegador encontrado; endereço copiado"</string>
+    <string name="text_6b0a7c5f29c1fd0b" formatted="false">"Carregando a política de encaminhamento de portas remota…"</string>
+    <string name="text_6b4be719a290f8f8" formatted="false">"Encaminhamento de portas CrossDeck"</string>
+    <string name="text_fce2b4e0d0015e8b" formatted="false">"{0} regras de encaminhamento ativas; mantém conexão ao trocar de app"</string>
+    <string name="text_54f6679ece8ed835" formatted="false">"Encaminhamento de portas conectado; continua ativo ao alternar para terminal ou navegador"</string>
+    <string name="text_56a43209aded93ca" formatted="false">"Conectado em segundo plano ({0} encaminhamentos ativos), toque para voltar"</string>
+    <string name="text_f04af0dcf3967980" formatted="false">"Conexão em segundo plano ativada ({0} encaminhamentos ativos)"</string>
+    <string name="text_57693fb17ecf58ea" formatted="false">"Desconectar o encaminhamento de portas?"</string>
+    <string name="text_7e0e8c6a4c3edc2e" formatted="false">"Desconectar interromperá todas as escutas locais e voltará à tela inicial"</string>
 </resources>

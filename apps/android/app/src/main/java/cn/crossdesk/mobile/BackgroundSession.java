@@ -19,8 +19,8 @@ final class BackgroundSession implements NativeSession.Listener {
     JSONArray displays = new JSONArray();
     RemoteVideoSettings videoSettings;
     RemoteDisplayResolutions displayResolutions=new RemoteDisplayResolutions();
-    int signalState, selectedDisplay, width, height;
-    boolean muted, remoteServiceAvailable, background, ended;
+    int signalState, selectedDisplay, width, height, activePortForwardCount;
+    boolean muted, remoteServiceAvailable, background, ended, tunnelOnly;
 
     BackgroundSession(Context context, NativeSession session, String host, int port, String remote) {
         this.context = context.getApplicationContext();
@@ -31,10 +31,14 @@ final class BackgroundSession implements NativeSession.Listener {
     void setBackground(boolean value) {
         if (background == value || ended) return;
         background = value;
+        tunnelOnly = session.isTunnelOnly();
+        activePortForwardCount = session.activePortForwardCount();
         // With no visible window, release rendering buffers and stop remote
-        // audio. The RTC/control connection and file transfers remain alive.
-        if (value) session.surface(null);
-        session.control(2, value || muted ? 0 : 1);
+        // audio. The RTC/control connection, file transfers and tunnels remain alive.
+        if (!tunnelOnly) {
+            if (value) session.surface(null);
+            session.control(2, value || muted ? 0 : 1);
+        }
         RemoteSessionService.refresh(this);
     }
     void finish(String reason) {
@@ -90,6 +94,12 @@ final class BackgroundSession implements NativeSession.Listener {
     @Override public void microphoneChanged() { if (view != null) view.microphoneChanged(); }
     @Override public void windowsUnlockChanged() { if (view != null) view.windowsUnlockChanged(); }
     @Override public void privacyChanged() { if (view != null) view.privacyChanged(); }
+    @Override public void portForwardChanged() {
+        tunnelOnly = session.isTunnelOnly();
+        activePortForwardCount = session.activePortForwardCount();
+        RemoteSessionService.refresh(this);
+        if (view != null) view.portForwardChanged();
+    }
     @Override public void presence(JSONObject message) { if (view != null) view.presence(message); }
     @Override public void announcement(JSONObject message) { if (view != null) view.announcement(message); }
     @Override public void announcementFailed(String id) { if (view != null) view.announcementFailed(id); }

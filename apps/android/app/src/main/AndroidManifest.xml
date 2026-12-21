@@ -10,6 +10,12 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.CAPTURE_KEYBOARD" />
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="ssh" />
+        </intent>
+    </queries>
     <!-- Keep physical Back key events (device and scan code) available to the remote controller. -->
     <application android:name=".CrossDeskApplication" android:localeConfig="@xml/locales_config"
         android:enableOnBackInvokedCallback="false"
@@ -22,7 +28,7 @@
         <service android:name=".RemoteSessionService" android:exported="false"
             android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Maintain a user-started remote desktop RTC/control session when picture-in-picture is unavailable. Background rendering and audio are suspended; the user can return or disconnect from the notification." />
+                android:value="Maintain a user-started remote desktop or TCP port-forwarding tunnel session in the background. Background rendering and audio are suspended while local loopback tunnels remain active; the user can return or disconnect from the notification." />
         </service>
         <activity android:name=".MainActivity" android:exported="true"
             android:launchMode="singleTop"

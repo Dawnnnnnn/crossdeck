@@ -231,6 +231,7 @@ final class RecentConnections {
                 removeBound(server, dropped);
                 secrets.remove(unlockKey(server, dropped.optString("id")));
                 RemotePreviewStore.get(context).remove(server, dropped.optString("id"));
+                new PortForwardRuleStore(context).removeDevice(server, dropped.optString("id"));
             }
         }
     }
@@ -252,5 +253,6 @@ final class RecentConnections {
         secrets.remove(unlockKey(server, id));
         deviceProfile(server, id).edit().clear().apply();
         RemotePreviewStore.get(context).remove(server,id);
+        new PortForwardRuleStore(context).removeDevice(server, id);
     }
 }

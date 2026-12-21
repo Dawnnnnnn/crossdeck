@@ -554,4 +554,52 @@
     <string name="text_c25686ae83767293" formatted="false">"Das Updatepaket konnte nicht überprüft werden. Laden Sie es zur manuellen Installation von der offiziellen Website herunter."</string>
     <string name="text_64cd6fc7a7333370" formatted="false">"Erlauben Sie CrossDeck die Installation unbekannter Apps. Kehren Sie dann zurück und versuchen Sie es erneut."</string>
     <string name="text_d1e5056462f19dab" formatted="false">"Das Update wurde nicht abgeschlossen. Versuchen Sie es erneut oder installieren Sie es manuell."</string>
+    <string name="text_dae851b6621c1d1c" formatted="false">"Portweiterleitung"</string>
+    <string name="text_6fabaf8adb2d4ea4" formatted="false">"Remotedesktop öffnen"</string>
+    <string name="text_d58c88688e1a949d" formatted="false">"Schnellvorlagen"</string>
+    <string name="text_3e719c1558531059" formatted="false">"Lokaler Port"</string>
+    <string name="text_9153ab16365b9ede" formatted="false">"Auto (0)"</string>
+    <string name="text_21f53576b9d9547f" formatted="false">"Remote-Host"</string>
+    <string name="text_f85764cf69130d92" formatted="false">"Remote-Port"</string>
+    <string name="text_b405227c7e3f93cf" formatted="false">"Bezeichnung (optional)"</string>
+    <string name="text_9286faa1cbdbe260" formatted="false">"z. B. SSH"</string>
+    <string name="text_e11d87ab56de6339" formatted="false">"SSH-Benutzer (optional)"</string>
+    <string name="text_c6e8dbb3a8be616c" formatted="false">"z. B. root"</string>
+    <string name="text_5fd168f54c623987" formatted="false">"Automatisch starten"</string>
+    <string name="text_44a869c9405cd001" formatted="false">"Hinzufügen &amp; starten"</string>
+    <string name="text_94d6be9db89175cc" formatted="false">"Lokale Listener binden ausschließlich an 127.0.0.1."</string>
+    <string name="text_0605e32e25905748" formatted="false">"Das Remote-Gerät erlaubt derzeit nur Ziele unter 127.0.0.1."</string>
+    <string name="text_fa2d7421faed0413" formatted="false">"Aktiv"</string>
+    <string name="text_f006455e3baf2b0b" formatted="false">"Gestoppt"</string>
+    <string name="text_428fb8bfeecf7f91" formatted="false">"Fehler"</string>
+    <string name="text_8125f3476a5bfde4" formatted="false">"aktiv"</string>
+    <string name="text_12d40d9f555d2584" formatted="false">"SSH kopieren"</string>
+    <string name="text_4c6de01bbe86b3d8" formatted="false">"Adresse kopieren"</string>
+    <string name="text_8f6f8d979c981ced" formatted="false">"Kopiert"</string>
+    <string name="text_b89a0e4584f27ab5" formatted="false">"Terminal öffnen"</string>
+    <string name="text_56410fc65314dfb5" formatted="false">"Starten"</string>
+    <string name="text_ca4d973c0b006b75" formatted="false">"Stoppen"</string>
+    <string name="text_bc2fccfe34d72a03" formatted="false">"Noch keine Weiterleitungsregeln"</string>
+    <string name="text_31bcbf4fd8193f7c" formatted="false">"Wählen Sie oben eine Vorlage oder geben Sie lokalen und Remote-Port ein, um die Weiterleitung zu starten."</string>
+    <string name="text_451cb6c58a3c1b27" formatted="false">"Die Portweiterleitung ist auf dem Remote-Gerät deaktiviert."</string>
+    <string name="text_a6246e2627f868e8" formatted="false">"Diese Version des Remote-Geräts unterstützt keine Portweiterleitung."</string>
+    <string name="text_b6bb989bacb8a97b" formatted="false">"Verbindung getrennt. Verbinden Sie sich erneut, um die Portweiterleitung fortzusetzen."</string>
+    <string name="text_8811e908c4367f83" formatted="false">"Weiterleitungsregeln"</string>
+    <string name="text_1657753024c6cf69" formatted="false">"Lokaler Port wird bereits verwendet"</string>
+    <string name="text_114fb4a0bb9c52ef" formatted="false">"Der Port muss zwischen 1 und 65535 liegen"</string>
+    <string name="text_42644d6701e910f6" formatted="false">"Ungültige Remote-Host-Adresse"</string>
+    <string name="text_77ffd9995034ede9" formatted="false">"Ungültiger SSH-Benutzername"</string>
+    <string name="text_b8272e3478dafd36" formatted="false">"Das Remote-Gerät hat den Zugriff auf dieses Ziel verweigert"</string>
+    <string name="text_525ccccddc76199c" formatted="false">"Maximale Anzahl an Weiterleitungsregeln für dieses Gerät erreicht"</string>
+    <string name="text_333ca43a51a1f394" formatted="false">"Kein Terminal gefunden; SSH-Befehl wurde kopiert"</string>
+    <string name="text_c744c961f0abbbeb" formatted="false">"Im Browser öffnen"</string>
+    <string name="text_7ecdf76052e41efe" formatted="false">"Kein Browser gefunden; Adresse kopiert"</string>
+    <string name="text_6b0a7c5f29c1fd0b" formatted="false">"Richtlinie für Portweiterleitung auf dem Remote-Gerät wird geladen…"</string>
+    <string name="text_6b4be719a290f8f8" formatted="false">"CrossDeck Portweiterleitung"</string>
+    <string name="text_fce2b4e0d0015e8b" formatted="false">"{0} Weiterleitungsregeln aktiv; Verbindung bleibt beim App-Wechsel bestehen"</string>
+    <string name="text_54f6679ece8ed835" formatted="false">"Portweiterleitung verbunden; bleibt beim Wechsel zu Terminal oder Browser aktiv"</string>
+    <string name="text_56a43209aded93ca" formatted="false">"Im Hintergrund verbunden ({0} Weiterleitungen aktiv), zum Zurückkehren tippen"</string>
+    <string name="text_f04af0dcf3967980" formatted="false">"Hintergrund-Keep-Alive aktiviert ({0} Weiterleitungen aktiv)"</string>
+    <string name="text_57693fb17ecf58ea" formatted="false">"Portweiterleitung trennen?"</string>
+    <string name="text_7e0e8c6a4c3edc2e" formatted="false">"Beim Trennen werden alle lokalen Port-Listener gestoppt und Sie kehren zum Startbildschirm zurück"</string>
 </resources>

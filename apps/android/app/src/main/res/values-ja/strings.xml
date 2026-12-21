@@ -554,4 +554,52 @@
     <string name="text_c25686ae83767293" formatted="false">"更新パッケージを検証できませんでした。公式サイトからダウンロードしてインストールしてください。"</string>
     <string name="text_64cd6fc7a7333370" formatted="false">"CrossDeck に不明なアプリのインストールを許可してから、戻ってやり直してください。"</string>
     <string name="text_d1e5056462f19dab" formatted="false">"アップデートが完了しませんでした。再試行するか、手動でインストールしてください。"</string>
+    <string name="text_dae851b6621c1d1c" formatted="false">"ポートフォワーディング"</string>
+    <string name="text_6fabaf8adb2d4ea4" formatted="false">"リモートデスクトップを開く"</string>
+    <string name="text_d58c88688e1a949d" formatted="false">"クイックプリセット"</string>
+    <string name="text_3e719c1558531059" formatted="false">"ローカルポート"</string>
+    <string name="text_9153ab16365b9ede" formatted="false">"自動 (0)"</string>
+    <string name="text_21f53576b9d9547f" formatted="false">"リモートホスト"</string>
+    <string name="text_f85764cf69130d92" formatted="false">"リモートポート"</string>
+    <string name="text_b405227c7e3f93cf" formatted="false">"ラベル（任意）"</string>
+    <string name="text_9286faa1cbdbe260" formatted="false">"例: SSH"</string>
+    <string name="text_e11d87ab56de6339" formatted="false">"SSH ユーザー名（任意）"</string>
+    <string name="text_c6e8dbb3a8be616c" formatted="false">"例: root"</string>
+    <string name="text_5fd168f54c623987" formatted="false">"接続時に自動開始"</string>
+    <string name="text_44a869c9405cd001" formatted="false">"追加して開始"</string>
+    <string name="text_94d6be9db89175cc" formatted="false">"ローカルリスナーは 127.0.0.1 のみにバインドされます。"</string>
+    <string name="text_0605e32e25905748" formatted="false">"リモート側は現在 127.0.0.1 への転送のみ許可しています。"</string>
+    <string name="text_fa2d7421faed0413" formatted="false">"待機中"</string>
+    <string name="text_f006455e3baf2b0b" formatted="false">"停止"</string>
+    <string name="text_428fb8bfeecf7f91" formatted="false">"エラー"</string>
+    <string name="text_8125f3476a5bfde4" formatted="false">"接続中"</string>
+    <string name="text_12d40d9f555d2584" formatted="false">"SSH をコピー"</string>
+    <string name="text_4c6de01bbe86b3d8" formatted="false">"アドレスをコピー"</string>
+    <string name="text_8f6f8d979c981ced" formatted="false">"コピー済み"</string>
+    <string name="text_b89a0e4584f27ab5" formatted="false">"ターミナルを開く"</string>
+    <string name="text_56410fc65314dfb5" formatted="false">"開始"</string>
+    <string name="text_ca4d973c0b006b75" formatted="false">"停止"</string>
+    <string name="text_bc2fccfe34d72a03" formatted="false">"転送ルールはまだありません"</string>
+    <string name="text_31bcbf4fd8193f7c" formatted="false">"上のプリセットを選ぶか、ローカルおよびリモートポートを入力して転送を開始してください。"</string>
+    <string name="text_451cb6c58a3c1b27" formatted="false">"リモートデバイスでポートフォワーディングが無効になっています。"</string>
+    <string name="text_a6246e2627f868e8" formatted="false">"このリモートバージョンはポートフォワーディングに対応していません。"</string>
+    <string name="text_b6bb989bacb8a97b" formatted="false">"接続が切断されました。ポートフォワーディングを再開するには再接続してください。"</string>
+    <string name="text_8811e908c4367f83" formatted="false">"転送ルール"</string>
+    <string name="text_1657753024c6cf69" formatted="false">"ローカルポートは既に使用されています"</string>
+    <string name="text_114fb4a0bb9c52ef" formatted="false">"ポートは 1〜65535 の範囲で指定してください"</string>
+    <string name="text_42644d6701e910f6" formatted="false">"無効なリモートホストアドレスです"</string>
+    <string name="text_77ffd9995034ede9" formatted="false">"無効な SSH ユーザー名です"</string>
+    <string name="text_b8272e3478dafd36" formatted="false">"リモートデバイスがこの接続先へのアクセスを拒否しました"</string>
+    <string name="text_525ccccddc76199c" formatted="false">"このデバイスの転送ルール上限に達しました"</string>
+    <string name="text_333ca43a51a1f394" formatted="false">"利用可能なターミナルが見つかりません。SSH コマンドをコピーしました"</string>
+    <string name="text_c744c961f0abbbeb" formatted="false">"ブラウザーで開く"</string>
+    <string name="text_7ecdf76052e41efe" formatted="false">"利用可能なブラウザーが見つからないため、アドレスをコピーしました"</string>
+    <string name="text_6b0a7c5f29c1fd0b" formatted="false">"リモートのポートフォワーディング設定を取得しています…"</string>
+    <string name="text_6b4be719a290f8f8" formatted="false">"CrossDeck ポートフォワーディング"</string>
+    <string name="text_fce2b4e0d0015e8b" formatted="false">"{0} 件の転送ルールが稼働中、アプリ切替時も接続を維持します"</string>
+    <string name="text_54f6679ece8ed835" formatted="false">"ポートフォワーディング接続中、ターミナルやブラウザーに切り替えても維持されます"</string>
+    <string name="text_56a43209aded93ca" formatted="false">"バックグラウンドで接続維持中（{0} 件転送中）、タップして戻る"</string>
+    <string name="text_f04af0dcf3967980" formatted="false">"バックグラウンド維持が有効です（{0} 件転送中）"</string>
+    <string name="text_57693fb17ecf58ea" formatted="false">"ポートフォワーディング接続を切断しますか？"</string>
+    <string name="text_7e0e8c6a4c3edc2e" formatted="false">"切断するとすべてのローカルポート待ち受けが停止し、ホーム画面に戻ります"</string>
 </resources>

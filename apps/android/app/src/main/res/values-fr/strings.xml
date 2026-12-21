@@ -554,4 +554,52 @@
     <string name="text_c25686ae83767293" formatted="false">"Le paquet de mise à jour n’a pas pu être vérifié. Téléchargez-le depuis le site officiel pour l’installer manuellement."</string>
     <string name="text_64cd6fc7a7333370" formatted="false">"Autorisez CrossDeck à installer des applications inconnues, puis revenez et réessayez."</string>
     <string name="text_d1e5056462f19dab" formatted="false">"La mise à jour n\'a pas été effectuée. Réessayez ou installez manuellement."</string>
+    <string name="text_dae851b6621c1d1c" formatted="false">"Redirection de port"</string>
+    <string name="text_6fabaf8adb2d4ea4" formatted="false">"Ouvrir le bureau à distance"</string>
+    <string name="text_d58c88688e1a949d" formatted="false">"Préréglages rapides"</string>
+    <string name="text_3e719c1558531059" formatted="false">"Port local"</string>
+    <string name="text_9153ab16365b9ede" formatted="false">"Auto (0)"</string>
+    <string name="text_21f53576b9d9547f" formatted="false">"Hôte distant"</string>
+    <string name="text_f85764cf69130d92" formatted="false">"Port distant"</string>
+    <string name="text_b405227c7e3f93cf" formatted="false">"Libellé (facultatif)"</string>
+    <string name="text_9286faa1cbdbe260" formatted="false">"ex. SSH"</string>
+    <string name="text_e11d87ab56de6339" formatted="false">"Utilisateur SSH (facultatif)"</string>
+    <string name="text_c6e8dbb3a8be616c" formatted="false">"ex. root"</string>
+    <string name="text_5fd168f54c623987" formatted="false">"Démarrage auto"</string>
+    <string name="text_44a869c9405cd001" formatted="false">"Ajouter et démarrer"</string>
+    <string name="text_94d6be9db89175cc" formatted="false">"Les ports d’écoute locaux se lient uniquement à 127.0.0.1."</string>
+    <string name="text_0605e32e25905748" formatted="false">"L’appareil distant n’autorise actuellement que la cible 127.0.0.1."</string>
+    <string name="text_fa2d7421faed0413" formatted="false">"À l’écoute"</string>
+    <string name="text_f006455e3baf2b0b" formatted="false">"Arrêté"</string>
+    <string name="text_428fb8bfeecf7f91" formatted="false">"Erreur"</string>
+    <string name="text_8125f3476a5bfde4" formatted="false">"actives"</string>
+    <string name="text_12d40d9f555d2584" formatted="false">"Copier SSH"</string>
+    <string name="text_4c6de01bbe86b3d8" formatted="false">"Copier l’adresse"</string>
+    <string name="text_8f6f8d979c981ced" formatted="false">"Copié"</string>
+    <string name="text_b89a0e4584f27ab5" formatted="false">"Ouvrir le terminal"</string>
+    <string name="text_56410fc65314dfb5" formatted="false">"Démarrer"</string>
+    <string name="text_ca4d973c0b006b75" formatted="false">"Arrêter"</string>
+    <string name="text_bc2fccfe34d72a03" formatted="false">"Aucune règle de redirection"</string>
+    <string name="text_31bcbf4fd8193f7c" formatted="false">"Choisissez un préréglage ci-dessus ou saisissez les ports local et distant pour démarrer la redirection."</string>
+    <string name="text_451cb6c58a3c1b27" formatted="false">"La redirection de port est désactivée sur l’appareil distant."</string>
+    <string name="text_a6246e2627f868e8" formatted="false">"Cette version de l’appareil distant ne prend pas en charge la redirection de port."</string>
+    <string name="text_b6bb989bacb8a97b" formatted="false">"Session déconnectée. Reconnectez-vous pour reprendre la redirection de port."</string>
+    <string name="text_8811e908c4367f83" formatted="false">"Règles de redirection"</string>
+    <string name="text_1657753024c6cf69" formatted="false">"Le port local est déjà utilisé"</string>
+    <string name="text_114fb4a0bb9c52ef" formatted="false">"Le port doit être compris entre 1 et 65535"</string>
+    <string name="text_42644d6701e910f6" formatted="false">"Adresse d’hôte distant invalide"</string>
+    <string name="text_77ffd9995034ede9" formatted="false">"Nom d’utilisateur SSH invalide"</string>
+    <string name="text_b8272e3478dafd36" formatted="false">"L’appareil distant a refusé l’accès à cette cible"</string>
+    <string name="text_525ccccddc76199c" formatted="false">"Nombre maximal de règles de redirection atteint pour cet appareil"</string>
+    <string name="text_333ca43a51a1f394" formatted="false">"Aucun terminal détecté ; commande SSH copiée"</string>
+    <string name="text_c744c961f0abbbeb" formatted="false">"Ouvrir dans le navigateur"</string>
+    <string name="text_7ecdf76052e41efe" formatted="false">"Aucun navigateur trouvé ; adresse copiée"</string>
+    <string name="text_6b0a7c5f29c1fd0b" formatted="false">"Chargement de la politique de redirection de port distante…"</string>
+    <string name="text_6b4be719a290f8f8" formatted="false">"Redirection de port CrossDeck"</string>
+    <string name="text_fce2b4e0d0015e8b" formatted="false">"{0} règles de redirection actives ; la connexion reste maintenue en arrière-plan"</string>
+    <string name="text_54f6679ece8ed835" formatted="false">"Redirection de port connectée ; reste active lors du passage au terminal ou au navigateur"</string>
+    <string name="text_56a43209aded93ca" formatted="false">"Connecté en arrière-plan ({0} redirections actives), appuyez pour revenir"</string>
+    <string name="text_f04af0dcf3967980" formatted="false">"Maintien en arrière-plan activé ({0} redirections actives)"</string>
+    <string name="text_57693fb17ecf58ea" formatted="false">"Déconnecter la redirection de port ?"</string>
+    <string name="text_7e0e8c6a4c3edc2e" formatted="false">"La déconnexion arrêtera toutes les écoutes de ports locaux et reviendra à l\'accueil"</string>
 </resources>
