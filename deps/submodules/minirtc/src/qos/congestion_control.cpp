@@ -328,6 +328,7 @@ void CongestionControl::ResetDirectFeedback() {
   last_wire_rtt_ = direct_min_rtt_ = TimeDelta::PlusInfinity();
   direct_low_rtt_at_ = Timestamp::MinusInfinity();
   last_max_hold_back_window_ = kDefaultPacerHoldBackWindow;
+  last_max_burst_size_ = kDefaultMaxBurstSize;
   last_adaptive_burst_enabled_ = false;
   last_burst_backoff_ = false;
   last_transient_rtt_spike_ = false;
@@ -955,7 +956,9 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
   }
 
   const TimeDelta effective_rtt_for_pacer =
-      last_wire_rtt_.IsFinite() ? last_wire_rtt_ : round_trip_time;
+      last_wire_rtt_.IsFinite()
+          ? std::max(last_wire_rtt_, TimeDelta::Micros(1))
+          : round_trip_time;
   const bool recent_unsettled_loss =
       last_unsettled_loss_at_.IsFinite() && at_time >= last_unsettled_loss_at_ &&
       at_time - last_unsettled_loss_at_ < TimeDelta::Millis(250);
@@ -975,8 +978,27 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
   last_max_hold_back_window_ = hold_back_window;
   const bool alr_throttled =
       alr_pacing_limit_.IsFinite() && alr_pacing_limit_ < loss_based_target_rate;
+  const bool low_rtt_direct_pacer =
+      !relay_path_ && effective_rtt_for_pacer.IsFinite() &&
+      effective_rtt_for_pacer > TimeDelta::Zero() &&
+      effective_rtt_for_pacer <= kLowRttDirectMaxRtt;
   const bool adaptive_burst_enabled =
-      !relay_path_ && !pacer_recovering && !alr_throttled;
+      low_rtt_direct_pacer && !pacer_recovering && !alr_throttled;
+  const DataRate pacer_rate = std::min(
+      ComputePacingRate(loss_based_target_rate,
+                        pacer_recovering && !relay_path_, hold, fraction_loss),
+      alr_pacing_limit_);
+  const DataSize max_burst_size =
+      adaptive_burst_enabled
+          ? ComputeAimdBurstCeiling(relay_path_, effective_rtt_for_pacer,
+                                    effective_pacer_loss)
+          : ((pacer_recovering || alr_throttled)
+                 ? std::clamp(pacer_rate * TimeDelta::Millis(5),
+                              DataSize::Bytes(2400),
+                              PacingController::kMaxBurstSize)
+                 : PacingController::kMaxBurstSize);
+  const bool max_burst_size_changed = max_burst_size != last_max_burst_size_;
+  last_max_burst_size_ = max_burst_size;
   const bool burst_backoff =
       pacer_impaired ||
       delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing;
@@ -1030,7 +1052,8 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
                                          probes.begin(), probes.end());
     update->pacer_config = GetPacingRates(at_time);
   } else if (hold_changed || old_limit != alr_pacing_limit_ ||
-             hold_back_changed || adaptive_burst_changed) {
+             hold_back_changed || max_burst_size_changed ||
+             adaptive_burst_changed) {
     update->pacer_config = GetPacingRates(at_time);
   }
 }
@@ -1083,21 +1106,36 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
   msg.time_window = TimeDelta::Seconds(1);
   msg.data_window = pacing_rate * msg.time_window;
   msg.pad_window = padding_rate * msg.time_window;
-  // Use AIMD adaptive burst sizing on healthy direct paths so interactive
-  // desktop delta frames (15-60 KB, up to 128 KB) drain with near-zero pacing
-  // wait, while keeping conservative burst caps on relay/recovering/throttled
-  // ALR paths.
+  // Use RTT-tiered AIMD adaptive burst sizing on healthy low-RTT direct paths
+  // (<= 3 ms LAN: 128 KB whole-frame drain; 3-15 ms low-RTT WAN/Wi-Fi: 32 KB;
+  // 15-25 ms direct: 24 KB), while keeping conservative defaults on relay,
+  // high-RTT (> 25 ms), recovering, or ALR-throttled paths.
+  const TimeDelta effective_rtt =
+      last_wire_rtt_.IsFinite()
+          ? std::max(last_wire_rtt_, TimeDelta::Micros(1))
+          : last_estimated_round_trip_time_;
+  const bool recent_unsettled_loss =
+      last_unsettled_loss_at_.IsFinite() && at_time >= last_unsettled_loss_at_ &&
+      at_time - last_unsettled_loss_at_ < TimeDelta::Millis(250);
+  const uint8_t effective_pacer_loss = std::max<uint8_t>(
+      last_estimated_fraction_loss_,
+      (loss_tracker_.recent().lost > 0 || recent_unsettled_loss) ? 1 : 0);
   const bool alr_throttled =
       alr_pacing_limit_.IsFinite() &&
       alr_pacing_limit_ < last_loss_based_target_rate_;
+  const bool low_rtt_direct =
+      !relay_path_ && effective_rtt.IsFinite() &&
+      effective_rtt > TimeDelta::Zero() &&
+      effective_rtt <= kLowRttDirectMaxRtt;
   const bool adaptive_burst_enabled =
-      !relay_path_ && !recovering && !alr_throttled;
+      low_rtt_direct && !recovering && !alr_throttled;
   msg.adaptive_burst_enabled = adaptive_burst_enabled;
   msg.congestion_backoff =
       impaired ||
       delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing;
   if (adaptive_burst_enabled) {
-    msg.max_burst_size = kAimdBurstCeiling;
+    msg.max_burst_size = ComputeAimdBurstCeiling(
+        relay_path_, effective_rtt, effective_pacer_loss);
   } else {
     msg.max_burst_size = PacingController::kMaxBurstSize;
     if (recovering || alr_throttled)
@@ -1105,15 +1143,6 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
                                       DataSize::Bytes(2400),
                                       PacingController::kMaxBurstSize);
   }
-  const TimeDelta effective_rtt = last_wire_rtt_.IsFinite()
-                                      ? last_wire_rtt_
-                                      : last_estimated_round_trip_time_;
-  const bool recent_unsettled_loss =
-      last_unsettled_loss_at_.IsFinite() && at_time >= last_unsettled_loss_at_ &&
-      at_time - last_unsettled_loss_at_ < TimeDelta::Millis(250);
-  const uint8_t effective_pacer_loss = std::max<uint8_t>(
-      last_estimated_fraction_loss_,
-      (loss_tracker_.recent().lost > 0 || recent_unsettled_loss) ? 1 : 0);
   msg.max_hold_back_window = ComputeMaxHoldBackWindow(
       relay_path_, effective_rtt, recovering, burst_hold_active_,
       effective_pacer_loss);

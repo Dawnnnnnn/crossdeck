@@ -89,7 +89,7 @@ class PacingController {
   // risk loosing packets due to too small send socket buffers. It upper limits
   // the send burst interval.
   // Ex: max send burst interval = 63Kb / 10Mbit/s = 50ms.
-  static constexpr DataSize kMaxBurstSize = DataSize::Bytes(63 * 1000);
+  static constexpr DataSize kMaxBurstSize = kDefaultMaxBurstSize;
 
   // Configuration default values.
   static constexpr TimeDelta kDefaultBurstInterval = TimeDelta::Millis(40);
@@ -163,7 +163,9 @@ class PacingController {
   void SetMaxBurstSize(DataSize max_burst_size);
   DataSize max_burst_size() const { return max_burst_size_; }
   void SetAdaptiveBurstEnabled(bool enabled);
+  bool adaptive_burst_enabled() const { return adaptive_burst_enabled_; }
   void SetDirectBurstEnabled(bool enabled);
+  bool direct_burst_enabled() const { return direct_burst_enabled_; }
   void OnCongestionBackoff();
   void ResetAdaptiveBurst();
   DataSize EffectiveAdaptiveBurstSize() const;

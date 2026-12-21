@@ -20,10 +20,10 @@ bool Expect(bool condition, const char* message) {
 
 class FakeClock final : public minirtc::webrtc::Clock {
  public:
-  explicit FakeClock(int64_t start_ms) : now_ms_(start_ms) {}
+  explicit FakeClock(int64_t start_ms) : now_us_(start_ms * 1000) {}
 
   minirtc::webrtc::Timestamp CurrentTime() override {
-    return minirtc::webrtc::Timestamp::Millis(now_ms_);
+    return minirtc::webrtc::Timestamp::Micros(now_us_);
   }
 
   minirtc::webrtc::NtpTime ConvertTimestampToNtpTime(
@@ -32,10 +32,16 @@ class FakeClock final : public minirtc::webrtc::Clock {
         static_cast<uint32_t>(timestamp.seconds()), 0);
   }
 
-  void AdvanceMs(int64_t delta_ms) { now_ms_ += delta_ms; }
+  void AdvanceMs(int64_t delta_ms) { now_us_ += delta_ms * 1000; }
+  void AdvanceUs(int64_t delta_us) { now_us_ += delta_us; }
+  void AdvanceTo(minirtc::webrtc::Timestamp target) {
+    if (target.IsFinite() && target.us() > now_us_) {
+      now_us_ = target.us();
+    }
+  }
 
  private:
-  int64_t now_ms_;
+  int64_t now_us_;
 };
 
 minirtc::webrtc::TransportPacketsFeedback MakeFeedback(
@@ -85,30 +91,33 @@ bool TestCongestionControlLowRttP2p() {
   tick.data_in_flight = DataSize::Zero();
   cc.OnProcessInterval(tick);
 
-  // Establish a clean 10 ms direct P2P baseline with lossless feedback.
+  // Establish a clean 11 ms cross-city public P2P baseline with lossless feedback.
   for (int i = 0; i < 6; ++i) {
     now_ms += 40;
     cc.OnSentPacket(1200, Timestamp::Millis(now_ms - 15),
                     PacedPacketInfo::kNotAProbe, /*is_video=*/true,
                     DataSize::Bytes(2400));
-    cc.OnTransportPacketsFeedback(MakeFeedback(now_ms, /*wire_rtt_ms=*/10, 6));
+    cc.OnTransportPacketsFeedback(MakeFeedback(now_ms, /*wire_rtt_ms=*/11, 6));
   }
 
   const PacerConfig healthy_pacer = cc.GetPacingRates(Timestamp::Millis(now_ms));
   ok &= Expect(healthy_pacer.max_hold_back_window.has_value() &&
-                   *healthy_pacer.max_hold_back_window == TimeDelta::Zero(),
-               "healthy lossless 10ms P2P pacer config should set 0ms hold-back window");
+                   *healthy_pacer.max_hold_back_window == TimeDelta::Millis(1),
+               "healthy lossless 11ms public P2P must use 1ms hold-back window");
   ok &= Expect(healthy_pacer.adaptive_burst_enabled.has_value() &&
                    *healthy_pacer.adaptive_burst_enabled,
-               "healthy 10ms P2P pacer config should enable AIMD adaptive burst");
+               "healthy 11ms P2P pacer config should enable ceiling-bounded AIMD burst");
   ok &= Expect(healthy_pacer.max_burst_size.has_value() &&
-                   *healthy_pacer.max_burst_size == kAimdBurstCeiling,
-               "healthy 10ms P2P pacer config should allow up to 128 KB burst ceiling");
+                   *healthy_pacer.max_burst_size == kAimdBurstLowRttWanCeiling,
+               "healthy 11ms public P2P must cap max_burst_size at 32 KB");
   ok &= Expect(!healthy_pacer.congestion_backoff,
-               "healthy 10ms P2P must not signal congestion backoff");
+               "healthy 11ms P2P must not signal congestion backoff");
   const DataRate baseline_pacing = healthy_pacer.data_rate();
+  ok &= Expect(baseline_pacing >=
+                   DataRate::BitsPerSec(starting.direct_bps) * 2.4,
+               "healthy 11ms P2P must retain 2.5x pacing headroom");
 
-  // Simulate a 1.6 s video idle gap; on a clean 10 ms P2P link, VideoResumeLimit
+  // Simulate a 1.6 s video idle gap; on a clean 11 ms P2P link, VideoResumeLimit
   // must NOT brutally choke down to 1.5 Mbps.
   const int64_t after_idle_ms = now_ms + 1600;
   tick.at_time = Timestamp::Millis(after_idle_ms);
@@ -118,7 +127,7 @@ bool TestCongestionControlLowRttP2p() {
   const auto resume_limit = cc.VideoResumeLimit(Timestamp::Millis(after_idle_ms));
   ok &= Expect(!resume_limit.has_value() ||
                    *resume_limit >= DataRate::BitsPerSec(starting.direct_bps),
-               "healthy 10ms P2P VideoResumeLimit must not choke below starting_rate");
+               "healthy 11ms P2P VideoResumeLimit must not choke below starting_rate");
 
   // Resume active packets and inject a brief lossless 55 ms Wi-Fi RTT spike
   // within 80 ms of the last low-RTT report. Pacer must NOT drop to 1.0x
@@ -129,7 +138,7 @@ bool TestCongestionControlLowRttP2p() {
     cc.OnSentPacket(1200, Timestamp::Millis(t - 10),
                     PacedPacketInfo::kNotAProbe, /*is_video=*/true,
                     DataSize::Bytes(2400));
-    cc.OnTransportPacketsFeedback(MakeFeedback(t, /*wire_rtt_ms=*/10, 6));
+    cc.OnTransportPacketsFeedback(MakeFeedback(t, /*wire_rtt_ms=*/11, 6));
   }
   const int64_t pre_spike_ms = spike_base_ms + 60;
   const DataRate pre_spike_pacing =
@@ -168,7 +177,7 @@ bool TestCongestionControlLowRttP2p() {
   ok &= Expect(congested_pacer.data_rate() < pre_spike_pacing * 0.6,
                "sustained queue growth must reduce pacing headroom");
 
-  // Switching to Relay must restore 5 ms hold-back window.
+  // Switching to Relay must restore 5 ms hold-back window and conservative cap.
   cc.SetRelayPath(true, Timestamp::Millis(sustained_ms + 50),
                   /*route_changed=*/true);
   const PacerConfig relay_pacer =
@@ -179,6 +188,151 @@ bool TestCongestionControlLowRttP2p() {
   ok &= Expect(relay_pacer.adaptive_burst_enabled.has_value() &&
                    !*relay_pacer.adaptive_burst_enabled,
                "relay path must keep adaptive burst disabled");
+  ok &= Expect(relay_pacer.max_burst_size.has_value() &&
+                   *relay_pacer.max_burst_size == PacingController::kMaxBurstSize,
+               "relay path must use conservative default max_burst_size");
+
+  return ok;
+}
+
+bool TestCongestionControlRttTiersAndRouteTransitions() {
+  using namespace minirtc;
+  using namespace minirtc::webrtc;
+  bool ok = true;
+
+  StartingBitrates starting;
+  starting.direct_bps = 6'000'000;
+  starting.relay_bps = 2'000'000;
+  CongestionControl cc(starting, /*disable_receiver_padding_probing=*/true);
+
+  int64_t now_ms = 30'000;
+  int64_t seq = 1;
+  cc.SetRelayPath(false, Timestamp::Millis(now_ms));
+  ProcessInterval tick;
+  tick.at_time = Timestamp::Millis(now_ms);
+  tick.data_in_flight = DataSize::Zero();
+  cc.OnProcessInterval(tick);
+
+  // Before any measured RTT arrives, stay conservative (5 ms, adaptive disabled).
+  const PacerConfig initial_pacer = cc.GetPacingRates(Timestamp::Millis(now_ms));
+  ok &= Expect(initial_pacer.max_hold_back_window.has_value() &&
+                   *initial_pacer.max_hold_back_window == TimeDelta::Millis(5),
+               "unmeasured RTT must keep 5ms hold-back window");
+  ok &= Expect(initial_pacer.adaptive_burst_enabled.has_value() &&
+                   !*initial_pacer.adaptive_burst_enabled,
+               "unmeasured RTT must keep adaptive burst disabled");
+
+  // 1) True LAN (2 ms, lossless): 0 ms hold-back + 128 KB ceiling (direct burst eligible).
+  for (int i = 0; i < 6; ++i) {
+    now_ms += 40;
+    cc.OnSentPacket(1200, Timestamp::Millis(now_ms - 5),
+                    PacedPacketInfo::kNotAProbe, /*is_video=*/true,
+                    DataSize::Bytes(2400));
+    cc.OnTransportPacketsFeedback(MakeFeedback(now_ms, /*wire_rtt_ms=*/2, 4, 1200, 1, &seq));
+  }
+  const PacerConfig lan_2ms = cc.GetPacingRates(Timestamp::Millis(now_ms));
+  ok &= Expect(lan_2ms.max_hold_back_window.has_value() &&
+                   *lan_2ms.max_hold_back_window == TimeDelta::Zero(),
+               "healthy lossless 2ms LAN must hit 0ms hold-back");
+  ok &= Expect(lan_2ms.adaptive_burst_enabled.has_value() &&
+                   *lan_2ms.adaptive_burst_enabled,
+               "healthy lossless 2ms LAN must enable adaptive burst");
+  ok &= Expect(lan_2ms.max_burst_size.has_value() &&
+                   *lan_2ms.max_burst_size == kAimdBurstCeiling,
+               "healthy lossless 2ms LAN must grant 128 KB burst ceiling");
+
+  // Sub-ms wired LAN (ATO-clamped 0 ms wire RTT) must still hit true LAN tier.
+  now_ms += 40;
+  cc.OnSentPacket(1200, Timestamp::Millis(now_ms - 4),
+                  PacedPacketInfo::kNotAProbe, /*is_video=*/true,
+                  DataSize::Bytes(2400));
+  cc.OnTransportPacketsFeedback(MakeFeedback(now_ms, /*wire_rtt_ms=*/0, 4, 1200, 1, &seq));
+  const PacerConfig lan_subms = cc.GetPacingRates(Timestamp::Millis(now_ms));
+  ok &= Expect(lan_subms.max_hold_back_window.has_value() &&
+                   *lan_subms.max_hold_back_window == TimeDelta::Zero() &&
+                   lan_subms.max_burst_size.has_value() &&
+                   *lan_subms.max_burst_size == kAimdBurstCeiling,
+               "sub-ms measured wire RTT on LAN must retain 0ms hold-back and 128 KB ceiling");
+
+  // 3 ms upper LAN boundary still hits 0 ms hold-back + 128 KB ceiling.
+  now_ms += 40;
+  cc.OnSentPacket(1200, Timestamp::Millis(now_ms - 6),
+                  PacedPacketInfo::kNotAProbe, /*is_video=*/true,
+                  DataSize::Bytes(2400));
+  cc.OnTransportPacketsFeedback(MakeFeedback(now_ms, /*wire_rtt_ms=*/3, 4, 1200, 1, &seq));
+  const PacerConfig lan_3ms = cc.GetPacingRates(Timestamp::Millis(now_ms));
+  ok &= Expect(lan_3ms.max_hold_back_window.has_value() &&
+                   *lan_3ms.max_hold_back_window == TimeDelta::Zero() &&
+                   lan_3ms.max_burst_size.has_value() &&
+                   *lan_3ms.max_burst_size == kAimdBurstCeiling,
+               "3ms LAN boundary must retain 0ms hold-back and 128 KB ceiling");
+
+  // 2) Explicit route change from LAN (2 ms) to public WAN (11 ms): resets
+  // conservatively, then converges immediately to 1 ms hold-back + 32 KB ceiling.
+  now_ms += 40;
+  auto route_update =
+      cc.SetRelayPath(false, Timestamp::Millis(now_ms), /*route_changed=*/true);
+  ok &= Expect(route_update.pacer_config.has_value() &&
+                   route_update.pacer_config->max_hold_back_window ==
+                       TimeDelta::Millis(5) &&
+                   route_update.pacer_config->adaptive_burst_enabled == false &&
+                   route_update.pacer_config->max_burst_size ==
+                       PacingController::kMaxBurstSize,
+               "LAN->WAN route reset must clear 128 KB LAN state before new RTT confirmation");
+
+  for (int i = 0; i < 4; ++i) {
+    now_ms += 40;
+    cc.OnSentPacket(1200, Timestamp::Millis(now_ms - 15),
+                    PacedPacketInfo::kNotAProbe, /*is_video=*/true,
+                    DataSize::Bytes(2400));
+    cc.OnTransportPacketsFeedback(MakeFeedback(now_ms, /*wire_rtt_ms=*/11, 4, 1200, 1, &seq));
+  }
+  const PacerConfig wan_11ms = cc.GetPacingRates(Timestamp::Millis(now_ms));
+  ok &= Expect(wan_11ms.max_hold_back_window.has_value() &&
+                   *wan_11ms.max_hold_back_window == TimeDelta::Millis(1) &&
+                   wan_11ms.adaptive_burst_enabled == true &&
+                   wan_11ms.max_burst_size == kAimdBurstLowRttWanCeiling,
+               "11ms public WAN after route switch must converge to 1ms hold-back and 32 KB ceiling");
+
+  // 3) In-session RTT shift from 11 ms -> 20 ms must publish a pacer_config
+  // update even though hold_back stays 1 ms, stepping max_burst_size to 24 KB.
+  now_ms += 40;
+  cc.OnSentPacket(1200, Timestamp::Millis(now_ms - 22),
+                  PacedPacketInfo::kNotAProbe, /*is_video=*/true,
+                  DataSize::Bytes(2400));
+  auto shift_20ms = cc.OnTransportPacketsFeedback(
+      MakeFeedback(now_ms, /*wire_rtt_ms=*/20, 4, 1200, 1, &seq));
+  ok &= Expect(shift_20ms.pacer_config.has_value() &&
+                   shift_20ms.pacer_config->max_hold_back_window ==
+                       TimeDelta::Millis(1) &&
+                   shift_20ms.pacer_config->adaptive_burst_enabled == true &&
+                   shift_20ms.pacer_config->max_burst_size ==
+                       kAimdBurstMidRttDirectCeiling,
+               "11ms->20ms RTT transition must publish updated 24 KB burst ceiling");
+
+  // 4) High-RTT direct path (45 ms): must disable adaptive burst and use 5 ms
+  // hold-back + conservative default max_burst_size.
+  CongestionControl cc_wan(starting, /*disable_receiver_padding_probing=*/true);
+  int64_t wan_ms = 50'000;
+  int64_t wan_seq = 1;
+  cc_wan.SetRelayPath(false, Timestamp::Millis(wan_ms));
+  tick.at_time = Timestamp::Millis(wan_ms);
+  cc_wan.OnProcessInterval(tick);
+  for (int i = 0; i < 6; ++i) {
+    wan_ms += 50;
+    cc_wan.OnSentPacket(1200, Timestamp::Millis(wan_ms - 50),
+                        PacedPacketInfo::kNotAProbe, /*is_video=*/true,
+                        DataSize::Bytes(2400));
+    cc_wan.OnTransportPacketsFeedback(
+        MakeFeedback(wan_ms, /*wire_rtt_ms=*/45, 4, 1200, 1, &wan_seq));
+  }
+  const PacerConfig wan_45ms = cc_wan.GetPacingRates(Timestamp::Millis(wan_ms));
+  ok &= Expect(wan_45ms.max_hold_back_window == TimeDelta::Millis(5),
+               "45ms direct WAN must preserve 5ms hold-back window");
+  ok &= Expect(wan_45ms.adaptive_burst_enabled == false,
+               "45ms direct WAN must disable adaptive burst");
+  ok &= Expect(wan_45ms.max_burst_size == PacingController::kMaxBurstSize,
+               "45ms direct WAN must keep conservative default max_burst_size");
 
   return ok;
 }
@@ -266,9 +420,39 @@ class RecordingPacketSender final
     return {};
   }
 
+  void ResetStats() {
+    sent_types.clear();
+    batch_packet_counts.clear();
+    batch_byte_counts.clear();
+    sent_bytes = 0;
+  }
+
   std::vector<minirtc::webrtc::RtpPacketMediaType> sent_types;
+  std::vector<int> batch_packet_counts;
+  std::vector<int64_t> batch_byte_counts;
   int64_t sent_bytes = 0;
 };
+
+std::unique_ptr<minirtc::webrtc::RtpPacketToSend> MakeVideoPacket(
+    uint16_t seq, size_t payload_bytes, minirtc::webrtc::Timestamp capture_time,
+    bool first_of_frame = false, bool keyframe = false) {
+  std::vector<uint8_t> raw(minirtc::kFixedHeaderSize + payload_bytes, 0);
+  raw[0] = 0x80;  // RTP version 2, no padding/extension/CSRC
+  raw[1] = 96;    // dynamic video payload type
+  raw[2] = static_cast<uint8_t>((seq >> 8) & 0xFF);
+  raw[3] = static_cast<uint8_t>(seq & 0xFF);
+  raw[8] = 0x12;
+  raw[9] = 0x34;
+  raw[10] = 0x56;
+  raw[11] = 0x78;
+  auto packet = std::make_unique<minirtc::webrtc::RtpPacketToSend>(raw.size());
+  packet->Build(raw.data(), static_cast<uint32_t>(raw.size()));
+  packet->set_packet_type(minirtc::webrtc::RtpPacketMediaType::kVideo);
+  packet->set_capture_time(capture_time);
+  packet->set_first_packet_of_frame(first_of_frame);
+  packet->set_is_key_frame(keyframe);
+  return packet;
+}
 
 bool TestPacingControllerAimdState() {
   using namespace minirtc::webrtc;
@@ -310,19 +494,18 @@ bool TestPacingControllerAimdState() {
   ok &= Expect(pacer.EffectiveAdaptiveBurstSize() == DataSize::Zero(),
                "congested pacer must return zero effective adaptive burst");
 
-  // Clearing congestion restores effective burst at the backed-off window,
-  // while route reset restores the initial window and disables until confirmed.
+  // Clearing congestion restores effective burst at the backed-off window.
   pacer.SetCongested(false);
   ok &= Expect(pacer.EffectiveAdaptiveBurstSize() == pacer.AdaptiveBurstWindow(),
                "clearing congestion must re-enable effective burst at current window");
 
-  // Direct burst mode (<=15 ms lossless direct link) immediately unlocks full
+  // Direct burst mode (<= 3 ms lossless true LAN) immediately unlocks full
   // frame burst ceiling (up to 128 KB, rate-bounded) without waiting for 24s
   // AIMD ramp-up, and reverts immediately when disabled or congested.
   pacer.SetPacingRates(DataRate::BitsPerSec(50'000'000), DataRate::Zero());
   pacer.SetDirectBurstEnabled(true);
   ok &= Expect(pacer.EffectiveAdaptiveBurstSize() == kAimdBurstCeiling,
-               "direct burst mode on fast link must immediately unlock 128 KB burst");
+               "direct burst mode on fast true LAN must immediately unlock 128 KB burst");
   pacer.SetPacingRates(DataRate::BitsPerSec(800'000), DataRate::Zero());
   ok &= Expect(pacer.EffectiveAdaptiveBurstSize() == DataSize::Bytes(10'000),
                "direct burst mode must remain safely rate-bounded on narrow links");
@@ -331,10 +514,158 @@ bool TestPacingControllerAimdState() {
   ok &= Expect(pacer.EffectiveAdaptiveBurstSize() == pacer.AdaptiveBurstWindow(),
                "disabling direct burst mode must fall back cleanly to AIMD window");
 
+  // Ramp AIMD window all the way up to 128 KB under LAN ceiling, then shrink
+  // max_burst_size to 32 KB (11 ms WAN) and 24 KB (20 ms WAN): window and
+  // effective burst must immediately converge with zero 128 KB residue.
+  uint16_t seq = 1;
+  pacer.SetPacingRates(DataRate::BitsPerSec(125'000'000), DataRate::Zero());
+  pacer.SetDirectBurstEnabled(true);
+  for (int cycle = 0; cycle < 10; ++cycle) {
+    for (int burst = 0; burst < 45; ++burst) {
+      clock.AdvanceMs(100);
+      const Timestamp cap = clock.CurrentTime();
+      const int pkt_count = 110;  // ~132 KB frame -> fills current window
+      for (int k = 0; k < pkt_count; ++k) {
+        pacer.EnqueuePacket(MakeVideoPacket(seq++, 1200, cap, k == 0));
+      }
+      while (pacer.QueueSizePackets() > 0) {
+        clock.AdvanceTo(pacer.NextSendTime());
+        pacer.ProcessPackets();
+      }
+    }
+  }
+  ok &= Expect(pacer.AdaptiveBurstWindow() == kAimdBurstCeiling,
+               "sustained large LAN frames should ramp AIMD window to 128 KB");
+
+  pacer.SetDirectBurstEnabled(false);
+  pacer.SetMaxBurstSize(kAimdBurstLowRttWanCeiling);
+  ok &= Expect(pacer.AdaptiveBurstWindow() == kAimdBurstLowRttWanCeiling,
+               "SetMaxBurstSize(32 KB) must immediately clamp 128 KB AIMD window to 32 KB");
+  ok &= Expect(pacer.EffectiveAdaptiveBurstSize() == kAimdBurstLowRttWanCeiling,
+               "EffectiveAdaptiveBurstSize must immediately converge to 32 KB ceiling");
+
+  pacer.SetMaxBurstSize(kAimdBurstMidRttDirectCeiling);
+  ok &= Expect(pacer.AdaptiveBurstWindow() == kAimdBurstMidRttDirectCeiling &&
+                   pacer.EffectiveAdaptiveBurstSize() ==
+                       kAimdBurstMidRttDirectCeiling,
+               "SetMaxBurstSize(24 KB) must immediately converge window and budget to 24 KB");
+
+  pacer.SetMaxBurstSize(kAimdBurstCeiling);
   pacer.ResetAdaptiveBurst();
   ok &= Expect(pacer.AdaptiveBurstWindow() == kAimdBurstInitial &&
                    pacer.EffectiveAdaptiveBurstSize() == DataSize::Zero(),
                "route reset must restore initial AIMD window and disable until confirmed");
+
+  return ok;
+}
+
+bool TestPacingControllerFrameMicroPacing() {
+  using namespace minirtc::webrtc;
+  bool ok = true;
+
+  FakeClock clock(5000);
+  RecordingPacketSender sender;
+  auto cfg = PacingController::DefaultConfiguration();
+  cfg.keyframe_flushing = true;
+  cfg.drain_large_queues = false;
+  cfg.send_burst_interval = TimeDelta::Millis(5);
+  PacingController pacer(&clock, &sender, cfg);
+  pacer.SetProbingEnabled(false);
+  // 125 Mbps pacing rate (50 Mbps target * 2.5x on a >200 Mbps P2P path).
+  pacer.SetPacingRates(DataRate::BitsPerSec(125'000'000), DataRate::Zero());
+  pacer.SetAdaptiveBurstEnabled(true);
+
+  uint16_t seq = 1;
+  auto drain_frame = [&](int packets, size_t payload_bytes,
+                         std::vector<int64_t>* send_times_us) {
+    sender.ResetStats();
+    send_times_us->clear();
+    const Timestamp start = clock.CurrentTime();
+    for (int i = 0; i < packets; ++i) {
+      pacer.EnqueuePacket(MakeVideoPacket(seq++, payload_bytes, start, i == 0));
+    }
+    int guard = 0;
+    while (pacer.QueueSizePackets() > 0 && guard++ < 64) {
+      const Timestamp next = pacer.NextSendTime();
+      clock.AdvanceTo(next);
+      const size_t before_packets = sender.sent_types.size();
+      const int64_t before_bytes = sender.sent_bytes;
+      pacer.ProcessPackets();
+      const size_t sent_now = sender.sent_types.size() - before_packets;
+      const int64_t bytes_now = sender.sent_bytes - before_bytes;
+      if (sent_now > 0) {
+        sender.batch_packet_counts.push_back(static_cast<int>(sent_now));
+        sender.batch_byte_counts.push_back(bytes_now);
+        send_times_us->push_back(clock.CurrentTime().us() - start.us());
+      }
+    }
+  };
+
+  // 1) True LAN (<= 3 ms): 128 KB ceiling + direct_burst = true.
+  // A 60 KB frame (50 x 1200 B) drains in 1 single burst at t = 0.
+  pacer.SetMaxBurstSize(kAimdBurstCeiling);
+  pacer.SetDirectBurstEnabled(true);
+  std::vector<int64_t> lan_times_us;
+  drain_frame(/*packets=*/50, /*payload_bytes=*/1200, &lan_times_us);
+  ok &= Expect(sender.sent_bytes == 60'000 &&
+                   sender.batch_packet_counts.size() == 1 &&
+                   sender.batch_packet_counts[0] == 50 &&
+                   lan_times_us.size() == 1 && lan_times_us[0] == 0,
+               "true LAN (<=3ms) must still send 60 KB frame in 1 zero-wait burst");
+
+  // 2) Switch immediately from LAN (128 KB) to 11 ms public P2P (32 KB,
+  // direct_burst = false): window converges immediately; 60 KB large frame
+  // splits into 2 micro-paced batches with non-zero pacing spacing.
+  clock.AdvanceMs(50);
+  pacer.SetDirectBurstEnabled(false);
+  pacer.SetMaxBurstSize(kAimdBurstLowRttWanCeiling);
+  std::vector<int64_t> wan11_large_times_us;
+  drain_frame(/*packets=*/50, /*payload_bytes=*/1200, &wan11_large_times_us);
+  ok &= Expect(sender.sent_bytes == 60'000,
+               "11ms P2P 60 KB frame must deliver all 60 KB");
+  ok &= Expect(sender.batch_packet_counts.size() == 2 &&
+                   sender.batch_byte_counts[0] <= 32'000 + 1200 &&
+                   sender.batch_byte_counts[1] <= 32'000 + 1200 &&
+                   wan11_large_times_us.size() == 2 &&
+                   wan11_large_times_us[0] == 0 &&
+                   wan11_large_times_us[1] >= 1500,
+               "11ms P2P 60 KB frame must split into 2 micro-smoothed batches (<=32 KB each) rather than 0ms full burst");
+
+  // 2b) 20 KB small delta frame (17 x 1200 B = 20.4 KB) on 11 ms public P2P
+  // must still drain in 1 single batch with zero extra pacing delay.
+  clock.AdvanceMs(50);
+  std::vector<int64_t> wan11_small_times_us;
+  drain_frame(/*packets=*/17, /*payload_bytes=*/1200, &wan11_small_times_us);
+  ok &= Expect(sender.sent_bytes == 20'400 &&
+                   sender.batch_packet_counts.size() == 1 &&
+                   sender.batch_packet_counts[0] == 17 &&
+                   wan11_small_times_us.size() == 1 &&
+                   wan11_small_times_us[0] == 0,
+               "11ms P2P 20 KB small delta frame must still send in 1 zero-wait batch");
+
+  // 2c) 120 KB keyframe (100 x 1200 B) on 11 ms public P2P splits into 4
+  // smooth micro-batches bounded by 32 KB ceiling.
+  clock.AdvanceMs(50);
+  std::vector<int64_t> wan11_kf_times_us;
+  drain_frame(/*packets=*/100, /*payload_bytes=*/1200, &wan11_kf_times_us);
+  ok &= Expect(sender.sent_bytes == 120'000 &&
+                   sender.batch_packet_counts.size() == 4 &&
+                   wan11_kf_times_us.size() == 4 &&
+                   wan11_kf_times_us.back() >= 5000,
+               "11ms P2P 120 KB keyframe must split into 4 micro-smoothed batches");
+
+  // 3) 20 ms direct link (24 KB ceiling): 60 KB frame splits into 3 micro-batches.
+  clock.AdvanceMs(50);
+  pacer.SetMaxBurstSize(kAimdBurstMidRttDirectCeiling);
+  std::vector<int64_t> wan20_large_times_us;
+  drain_frame(/*packets=*/50, /*payload_bytes=*/1200, &wan20_large_times_us);
+  ok &= Expect(sender.sent_bytes == 60'000 &&
+                   sender.batch_packet_counts.size() == 3 &&
+                   sender.batch_byte_counts[0] <= 24'000 + 1200 &&
+                   wan20_large_times_us.size() == 3 &&
+                   wan20_large_times_us[1] > wan20_large_times_us[0] &&
+                   wan20_large_times_us[2] > wan20_large_times_us[1],
+               "20ms direct 60 KB frame must split into 3 micro-smoothed batches (<=24 KB each)");
 
   return ok;
 }
@@ -395,10 +726,10 @@ bool TestCongestionControlHealthyAlrAndWifiJitter() {
       p.sent_packet.pacing_info.probe_cluster_id = cluster_id;
       p.sent_packet.pacing_info.probe_cluster_min_probes = 5;
       p.sent_packet.pacing_info.probe_cluster_min_bytes = 2400;
-      p.receive_time = Timestamp::Micros(send_us + 2500);
+      p.receive_time = Timestamp::Micros(send_us + 1000);
       p.arrival_time_offset =
           Timestamp::Millis(now_ms) - p.sent_packet.send_time -
-          TimeDelta::Millis(5);
+          TimeDelta::Millis(2);
       probe_fb.packet_feedbacks.push_back(p);
     }
     cc.OnProbeCompleted(cluster_id, 10, Timestamp::Millis(now_ms - 5));
@@ -410,35 +741,36 @@ bool TestCongestionControlHealthyAlrAndWifiJitter() {
     cc.OnSentPacket(1200, Timestamp::Millis(now_ms - 8),
                     PacedPacketInfo::kNotAProbe, /*is_video=*/true,
                     DataSize::Bytes(2400));
-    auto fb = MakeFeedback(now_ms, /*wire_rtt_ms=*/5, 4, 1200, 1, &seq);
+    auto fb = MakeFeedback(now_ms, /*wire_rtt_ms=*/2, 4, 1200, 1, &seq);
     cc.OnTransportPacketsFeedback(std::move(fb));
     tick.at_time = Timestamp::Millis(now_ms);
     tick.data_in_flight = DataSize::Bytes(2400);
     cc.OnProcessInterval(tick);
   }
 
-  // Healthy lossless LAN in ALR with settled_packets >= 20 must NOT keep
-  // alr_pacing_limit_ finite or disable adaptive burst straight-through.
+  // Healthy lossless true LAN (<= 3 ms) in ALR with settled_packets >= 20 must
+  // NOT keep alr_pacing_limit_ finite or disable adaptive burst straight-through.
   const PacerConfig alr_healthy = cc.GetPacingRates(Timestamp::Millis(now_ms));
   ok &= Expect(alr_healthy.adaptive_burst_enabled.has_value() &&
                    *alr_healthy.adaptive_burst_enabled,
                "healthy lossless LAN in ALR must keep adaptive_burst_enabled=true");
   ok &= Expect(alr_healthy.max_hold_back_window.has_value() &&
                    *alr_healthy.max_hold_back_window == TimeDelta::Zero(),
-               "healthy lossless 5ms LAN in ALR must keep 0ms hold-back window");
+               "healthy lossless 2ms LAN in ALR must keep 0ms hold-back window");
   ok &= Expect(alr_healthy.max_burst_size.has_value() &&
                    *alr_healthy.max_burst_size == kAimdBurstCeiling,
-               "healthy lossless LAN in ALR must retain 128 KB burst ceiling");
+               "healthy lossless 2ms LAN in ALR must retain 128 KB burst ceiling");
 
-  // Mild lossless Wi-Fi contention jitter (5 ms -> 15 ms, queue_delay = 10 ms)
-  // must NOT trigger the 2.5 Mbps untested cliff or disable adaptive burst.
+  // Mild lossless Wi-Fi contention jitter (2 ms -> 12 ms, queue_delay = 10 ms)
+  // must NOT trigger the 2.5 Mbps untested cliff or disable adaptive burst,
+  // while smoothly stepping hold-back to 1 ms and burst ceiling to 32 KB.
   const DataRate before_jitter = alr_healthy.data_rate();
   for (int i = 0; i < 3; ++i) {
     now_ms += 40;
     cc.OnSentPacket(1200, Timestamp::Millis(now_ms - 18),
                     PacedPacketInfo::kNotAProbe, /*is_video=*/true,
                     DataSize::Bytes(2400));
-    auto fb = MakeFeedback(now_ms, /*wire_rtt_ms=*/15, 4, 1200, 1, &seq);
+    auto fb = MakeFeedback(now_ms, /*wire_rtt_ms=*/12, 4, 1200, 1, &seq);
     cc.OnTransportPacketsFeedback(std::move(fb));
   }
   const PacerConfig during_wifi_jitter =
@@ -446,6 +778,10 @@ bool TestCongestionControlHealthyAlrAndWifiJitter() {
   ok &= Expect(during_wifi_jitter.adaptive_burst_enabled.has_value() &&
                    *during_wifi_jitter.adaptive_burst_enabled,
                "mild 10ms lossless Wi-Fi jitter must not disable adaptive burst");
+  ok &= Expect(during_wifi_jitter.max_hold_back_window == TimeDelta::Millis(1) &&
+                   during_wifi_jitter.max_burst_size ==
+                       kAimdBurstLowRttWanCeiling,
+               "12ms Wi-Fi jitter must smoothly tighten to 1ms hold-back and 32 KB ceiling");
   ok &= Expect(during_wifi_jitter.data_rate() >= before_jitter * 0.85,
                "mild 10ms lossless Wi-Fi jitter must not collapse pacing rate");
   ok &= Expect(!cc.VideoPacingLimit(Timestamp::Millis(now_ms)).has_value(),
@@ -474,31 +810,34 @@ bool TestCongestionControlHealthyAlrAndWifiJitter() {
                     congest_update.target_rate->cwnd_reduce_ratio > 0.0),
                "sustained ALR throttling must synchronize encoder pushback");
 
-  // Recover back to clean 5 ms LAN, then inject a single packet loss:
-  // must immediately step off 0ms hold-back without waiting 1s for RTCP loss.
+  // Recover back to clean 2 ms LAN, then inject a single packet loss:
+  // must immediately step off 0ms hold-back and 128 KB ceiling without waiting
+  // 1s for RTCP loss.
   for (int i = 0; i < 12; ++i) {
     now_ms += 40;
     cc.OnSentPacket(1200, Timestamp::Millis(now_ms - 8),
                     PacedPacketInfo::kNotAProbe, /*is_video=*/true,
                     DataSize::Bytes(2400));
     cc.OnTransportPacketsFeedback(
-        MakeFeedback(now_ms, /*wire_rtt_ms=*/5, 4, 1200, 1, &seq));
+        MakeFeedback(now_ms, /*wire_rtt_ms=*/2, 4, 1200, 1, &seq));
     tick.at_time = Timestamp::Millis(now_ms);
     cc.OnProcessInterval(tick);
   }
   const PacerConfig recovered = cc.GetPacingRates(Timestamp::Millis(now_ms));
   ok &= Expect(recovered.max_hold_back_window.has_value() &&
-                   *recovered.max_hold_back_window == TimeDelta::Zero(),
-               "clean 5ms LAN after recovery should resume 0ms hold-back");
+                   *recovered.max_hold_back_window == TimeDelta::Zero() &&
+                   recovered.max_burst_size == kAimdBurstCeiling,
+               "clean 2ms LAN after recovery should resume 0ms hold-back and 128 KB ceiling");
 
   now_ms += 40;
-  auto loss_fb = MakeFeedback(now_ms, /*wire_rtt_ms=*/6, 4, 1200, 1, &seq);
+  auto loss_fb = MakeFeedback(now_ms, /*wire_rtt_ms=*/2, 4, 1200, 1, &seq);
   loss_fb.packet_feedbacks[1].receive_time = Timestamp::PlusInfinity();
   cc.OnTransportPacketsFeedback(std::move(loss_fb));
   const PacerConfig after_loss = cc.GetPacingRates(Timestamp::Millis(now_ms));
   ok &= Expect(after_loss.max_hold_back_window.has_value() &&
-                   *after_loss.max_hold_back_window > TimeDelta::Zero(),
-               "packet loss on low-RTT direct path must immediately step off 0ms hold-back");
+                   *after_loss.max_hold_back_window == TimeDelta::Millis(1) &&
+                   after_loss.max_burst_size == kAimdBurstLowRttWanCeiling,
+               "packet loss on 2ms LAN must immediately step off 0ms hold-back and 128 KB ceiling");
 
   return ok;
 }
@@ -539,9 +878,11 @@ bool TestCudaColorMetadataContract() {
 int main() {
   bool ok = true;
   ok &= TestCongestionControlLowRttP2p();
+  ok &= TestCongestionControlRttTiersAndRouteTransitions();
   ok &= TestCongestionControlHealthyAlrAndWifiJitter();
   ok &= TestNackRequesterLowRtt();
   ok &= TestPacingControllerAimdState();
+  ok &= TestPacingControllerFrameMicroPacing();
   ok &= TestCudaColorMetadataContract();
   if (ok) {
     std::cout << "ALL qos_low_latency_test checks passed.\n";

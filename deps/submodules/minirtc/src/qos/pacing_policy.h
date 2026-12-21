@@ -20,7 +20,9 @@
 namespace minirtc::webrtc {
 
 constexpr TimeDelta kLowRttDirectMaxRtt = TimeDelta::Millis(25);
-constexpr TimeDelta kUltraLowRttDirectMaxRtt = TimeDelta::Millis(15);
+constexpr TimeDelta kLowRttWanDirectMaxRtt = TimeDelta::Millis(15);
+constexpr TimeDelta kLanDirectMaxRtt = TimeDelta::Millis(3);
+constexpr TimeDelta kUltraLowRttDirectMaxRtt = kLanDirectMaxRtt;
 constexpr TimeDelta kDefaultPacerHoldBackWindow = TimeDelta::Millis(5);
 constexpr TimeDelta kLowRttPacerHoldBackWindow = TimeDelta::Millis(1);
 constexpr TimeDelta kUltraLowRttPacerHoldBackWindow = TimeDelta::Zero();
@@ -29,8 +31,11 @@ constexpr TimeDelta kWifiTransientSpikeMaxDelta = TimeDelta::Millis(150);
 constexpr TimeDelta kWifiTransientBackoffConfirmation = TimeDelta::Millis(180);
 
 // Adaptive burst window bounds for uncongested interactive desktop frames.
+constexpr DataSize kDefaultMaxBurstSize = DataSize::Bytes(63'000);
 constexpr DataSize kAimdBurstFloor = DataSize::Bytes(24'000);
 constexpr DataSize kAimdBurstInitial = DataSize::Bytes(32'000);
+constexpr DataSize kAimdBurstMidRttDirectCeiling = DataSize::Bytes(24'000);
+constexpr DataSize kAimdBurstLowRttWanCeiling = DataSize::Bytes(32'000);
 constexpr DataSize kAimdBurstCeiling = DataSize::Bytes(128'000);
 constexpr double kAimdBurstBeta = 0.85;
 constexpr DataSize kAimdBurstAiGapThreshold = DataSize::Bytes(32'000);
@@ -51,8 +56,20 @@ class AimdBurstSizeController {
   AimdBurstSizeController() = default;
 
   DataSize current_window() const { return window_; }
+  DataSize ceiling() const { return ceiling_; }
+
+  void SetCeiling(DataSize ceiling) {
+    ceiling_ = std::clamp(ceiling, kAimdBurstFloor, kAimdBurstCeiling);
+    if (window_ > ceiling_) {
+      window_ = ceiling_;
+      dwell_start_ = Timestamp::MinusInfinity();
+      burst_samples_ = 0;
+      burst_hits_ = 0;
+    }
+  }
 
   void Reset() {
+    ceiling_ = kAimdBurstCeiling;
     window_ = kAimdBurstInitial;
     last_backoff_time_ = Timestamp::MinusInfinity();
     dwell_start_ = Timestamp::MinusInfinity();
@@ -68,7 +85,8 @@ class AimdBurstSizeController {
     last_backoff_time_ = now;
     const int64_t shrunk = static_cast<int64_t>(
         std::llround(static_cast<double>(window_.bytes()) * kAimdBurstBeta));
-    window_ = std::max(kAimdBurstFloor, DataSize::Bytes(shrunk));
+    window_ =
+        std::min(ceiling_, std::max(kAimdBurstFloor, DataSize::Bytes(shrunk)));
     dwell_start_ = Timestamp::MinusInfinity();
     burst_samples_ = 0;
     burst_hits_ = 0;
@@ -100,11 +118,11 @@ class AimdBurstSizeController {
               ? static_cast<double>(burst_hits_) /
                     static_cast<double>(burst_samples_)
               : 0.0;
-      if (hit_ratio >= kAimdBurstMinHitRatio && window_ < kAimdBurstCeiling) {
-        const DataSize step = (kAimdBurstCeiling - window_ > kAimdBurstAiGapThreshold)
+      if (hit_ratio >= kAimdBurstMinHitRatio && window_ < ceiling_) {
+        const DataSize step = (ceiling_ - window_ > kAimdBurstAiGapThreshold)
                                   ? kAimdBurstAiStepFar
                                   : kAimdBurstAiStepNear;
-        window_ = std::min(kAimdBurstCeiling, window_ + step);
+        window_ = std::min(ceiling_, window_ + step);
       }
       dwell_start_ = now;
       burst_samples_ = 0;
@@ -113,22 +131,49 @@ class AimdBurstSizeController {
   }
 
   // Computes the effective byte budget that may be drained immediately in a
-  // single burst, bounded both by the AIMD window and the pacing rate debt cap.
-  DataSize EffectiveBurstBudget(bool enabled, DataRate pacing_rate) const {
-    if (!enabled || pacing_rate <= DataRate::Zero()) {
+  // single burst, bounded by the AIMD window, active ceiling, and pacing rate
+  // debt cap.
+  DataSize EffectiveBurstBudget(
+      bool enabled, DataRate pacing_rate,
+      DataSize max_burst_ceiling = kAimdBurstCeiling) const {
+    if (!enabled || pacing_rate <= DataRate::Zero() ||
+        max_burst_ceiling <= DataSize::Zero()) {
       return DataSize::Zero();
     }
     const DataSize rate_bounded = pacing_rate * kAimdBurstMaxDebtTime;
-    return std::min(window_, rate_bounded);
+    return std::min({window_, ceiling_, max_burst_ceiling, rate_bounded});
   }
 
  private:
+  DataSize ceiling_ = kAimdBurstCeiling;
   DataSize window_ = kAimdBurstInitial;
   Timestamp last_backoff_time_ = Timestamp::MinusInfinity();
   Timestamp dwell_start_ = Timestamp::MinusInfinity();
   int burst_samples_ = 0;
   int burst_hits_ = 0;
 };
+
+// Tiered AIMD burst ceiling by measured RTT on healthy direct links:
+// - <= 3 ms lossless LAN: 128 KB (whole-frame instant drain)
+// - 3-15 ms low-RTT WAN/Wi-Fi (or <= 3 ms LAN with slight loss < 5): 32 KB
+//   (small 15-30 KB deltas drain immediately; 45-128 KB frames micro-pace in
+//   2-4 smooth batches so shallow Wi-Fi AP / ISP queues are not burst-dropped)
+// - 15-25 ms direct links: 24 KB
+// - relay, unknown RTT, > 25 ms, or >= 5 fraction_loss: conservative 63 KB cap.
+inline DataSize ComputeAimdBurstCeiling(bool relay_path, TimeDelta rtt,
+                                        uint8_t fraction_loss = 0) {
+  if (relay_path || fraction_loss >= 5 || !rtt.IsFinite() ||
+      rtt <= TimeDelta::Zero() || rtt > kLowRttDirectMaxRtt) {
+    return kDefaultMaxBurstSize;
+  }
+  if (fraction_loss == 0 && rtt <= kLanDirectMaxRtt) {
+    return kAimdBurstCeiling;
+  }
+  if (rtt <= kLowRttWanDirectMaxRtt) {
+    return kAimdBurstLowRttWanCeiling;
+  }
+  return kAimdBurstMidRttDirectCeiling;
+}
 
 // Tighten RFC 8888 CCFB minimum feedback interval on low-RTT links so BWE
 // converges and reacts to queueing within a single frame period while the
@@ -212,15 +257,15 @@ inline int ApplyVideoResumeLimitToEncoderBudget(
 }
 
 // Tighten pacer hold-back coalescing on healthy low-RTT direct P2P links:
-// 0 ms hold-back on lossless ultra-low-RTT direct paths (<= 15 ms), 1 ms on
-// healthy low-RTT P2P (<= 25 ms), and 5 ms on relay, high-RTT, or impaired
-// paths.
+// 0 ms hold-back on lossless true-LAN direct paths (<= 3 ms), 1 ms on healthy
+// low-RTT WAN/Wi-Fi P2P (<= 25 ms, or <= 3 ms with slight loss < 5), and 5 ms
+// on relay, high-RTT, or impaired paths.
 inline TimeDelta ComputeMaxHoldBackWindow(bool relay_path, TimeDelta rtt,
                                           bool recovering, bool burst_hold,
                                           uint8_t fraction_loss) {
   if (!relay_path && !recovering && !burst_hold && rtt.IsFinite() &&
       rtt > TimeDelta::Zero()) {
-    if (fraction_loss == 0 && rtt <= kUltraLowRttDirectMaxRtt) {
+    if (fraction_loss == 0 && rtt <= kLanDirectMaxRtt) {
       return kUltraLowRttPacerHoldBackWindow;
     }
     if (fraction_loss < 5 && rtt <= kLowRttDirectMaxRtt) {

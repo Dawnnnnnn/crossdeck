@@ -84,6 +84,7 @@ PacingController::PacingController(Clock* clock, PacketSender* packet_sender,
       account_for_audio_(false),
       include_overhead_(false),
       circuit_breaker_threshold_(1 << 16) {
+  aimd_burst_controller_.SetCeiling(max_burst_size_);
   if (!drain_large_queues_) {
     LOG_WARN(
         "Pacer queues will not be drained, pushback experiment must be "
@@ -272,6 +273,7 @@ void PacingController::SetSendBurstInterval(TimeDelta burst_interval) {
 void PacingController::SetMaxBurstSize(DataSize max_burst_size) {
   max_burst_size_ =
       max_burst_size > DataSize::Zero() ? max_burst_size : kMaxBurstSize;
+  aimd_burst_controller_.SetCeiling(max_burst_size_);
 }
 
 void PacingController::SetAdaptiveBurstEnabled(bool enabled) {
@@ -290,6 +292,7 @@ void PacingController::ResetAdaptiveBurst() {
   adaptive_burst_enabled_ = false;
   direct_burst_enabled_ = false;
   aimd_burst_controller_.Reset();
+  aimd_burst_controller_.SetCeiling(max_burst_size_);
 }
 
 DataSize PacingController::EffectiveAdaptiveBurstSize() const {
@@ -297,17 +300,16 @@ DataSize PacingController::EffectiveAdaptiveBurstSize() const {
       adjusted_media_rate_ <= DataRate::Zero()) {
     return DataSize::Zero();
   }
+  const DataSize rate_bounded_ceiling =
+      std::min(max_burst_size_, adjusted_media_rate_ * kAimdBurstMaxDebtTime);
   const DataSize aimd_budget = aimd_burst_controller_.EffectiveBurstBudget(
-      true, adjusted_media_rate_);
+      true, adjusted_media_rate_, max_burst_size_);
   const DataSize burst_budget =
-      direct_burst_enabled_
-          ? std::max(aimd_budget,
-                     std::min(max_burst_size_,
-                              adjusted_media_rate_ * kAimdBurstMaxDebtTime))
-          : aimd_budget;
+      direct_burst_enabled_ ? std::max(aimd_budget, rate_bounded_ceiling)
+                            : aimd_budget;
   const DataSize safe_debt_cap =
       adjusted_media_rate_ * (kMaxDebtInTime * 0.5);
-  return std::min(burst_budget, safe_debt_cap);
+  return std::min({burst_budget, max_burst_size_, safe_debt_cap});
 }
 
 void PacingController::SetAllowProbeWithoutMediaPacket(bool allow) {

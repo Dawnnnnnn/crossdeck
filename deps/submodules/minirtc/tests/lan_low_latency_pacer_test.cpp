@@ -16,12 +16,18 @@ bool Expect(bool condition, const char* message) {
 
 int main() {
   using minirtc::webrtc::ApplyVideoResumeLimitToEncoderBudget;
+  using minirtc::webrtc::ComputeAimdBurstCeiling;
   using minirtc::webrtc::ComputeMaxHoldBackWindow;
   using minirtc::webrtc::ComputePacingRate;
   using minirtc::webrtc::ComputeVideoResumeLimit;
   using minirtc::webrtc::ComputeWireRtt;
   using minirtc::webrtc::DataRate;
+  using minirtc::webrtc::DataSize;
   using minirtc::webrtc::IsTransientLowRttSpike;
+  using minirtc::webrtc::kAimdBurstCeiling;
+  using minirtc::webrtc::kAimdBurstLowRttWanCeiling;
+  using minirtc::webrtc::kAimdBurstMidRttDirectCeiling;
+  using minirtc::webrtc::kDefaultMaxBurstSize;
   using minirtc::webrtc::TimeDelta;
   using minirtc::webrtc::Timestamp;
   namespace recovery = minirtc::video_recovery;
@@ -152,26 +158,103 @@ int main() {
                  "non-screen streams should not apply desktop resume clamp");
   }
 
-  // Pacer hold-back window, dynamic RTP MTU, & Wi-Fi transient RTT spike protection.
+  // Pacer hold-back window, tiered AIMD burst ceiling, dynamic RTP MTU,
+  // & Wi-Fi transient RTT spike protection.
   {
-    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(10), false,
+    // True LAN (1-3 ms, lossless, healthy direct) keeps 0 ms hold-back + 128 KB ceiling.
+    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(1), false,
                                           false, 0) == TimeDelta::Zero(),
-                 "healthy lossless <=15ms P2P should use 0ms max hold-back window");
-    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(10), false,
+                 "healthy lossless 1ms LAN should use 0ms max hold-back window");
+    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(3), false,
+                                          false, 0) == TimeDelta::Zero(),
+                 "healthy lossless 3ms LAN should use 0ms max hold-back window");
+    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(2), false,
                                           false, 1) == TimeDelta::Millis(1),
-                 "<=15ms P2P with any loss must step back from 0ms to 1ms hold-back");
+                 "<=3ms LAN with any loss must step back from 0ms to 1ms hold-back");
+
+    // Low-RTT WAN/Wi-Fi (3-25 ms, including 11 ms cross-city P2P) uses 1 ms hold-back.
+    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(4), false,
+                                          false, 0) == TimeDelta::Millis(1),
+                 "4ms direct WAN/Wi-Fi must use 1ms hold-back instead of 0ms LAN burst");
+    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(11), false,
+                                          false, 0) == TimeDelta::Millis(1),
+                 "healthy 11ms public P2P must use 1ms max hold-back window");
+    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(11), false,
+                                          false, 4) == TimeDelta::Millis(1),
+                 "11ms P2P with fraction_loss < 5 keeps 1ms hold-back window");
+    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(11), false,
+                                          false, 5) == TimeDelta::Millis(5),
+                 "11ms P2P with fraction_loss >= 5 must step back to 5ms hold-back");
     ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(20), false,
                                           false, 0) == TimeDelta::Millis(1),
                  "healthy 16-25ms P2P should use 1ms max hold-back window");
-    ok &= Expect(ComputeMaxHoldBackWindow(true, TimeDelta::Millis(10), false,
+    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(25), false,
+                                          false, 0) == TimeDelta::Millis(1),
+                 "25ms direct boundary should still use 1ms max hold-back window");
+
+    // Relay, high-RTT (>25 ms), recovering, burst_hold, or unknown RTT keep 5 ms.
+    ok &= Expect(ComputeMaxHoldBackWindow(true, TimeDelta::Millis(2), false,
                                           false, 0) == TimeDelta::Millis(5),
-                 "relay path must preserve 5ms hold-back window");
+                 "relay path must preserve 5ms hold-back window even at 2ms RTT");
+    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(26), false,
+                                          false, 0) == TimeDelta::Millis(5),
+                 ">25ms direct path must preserve 5ms hold-back window");
     ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(45), false,
                                           false, 0) == TimeDelta::Millis(5),
                  "high-RTT path must preserve 5ms hold-back window");
-    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(10), true,
+    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(2), true,
                                           false, 0) == TimeDelta::Millis(5),
-                 "recovering path must preserve 5ms hold-back window");
+                 "recovering LAN path must preserve 5ms hold-back window");
+    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Millis(11), false,
+                                          true, 0) == TimeDelta::Millis(5),
+                 "burst_hold path must preserve 5ms hold-back window");
+    ok &= Expect(ComputeMaxHoldBackWindow(false, TimeDelta::Zero(), false,
+                                          false, 0) == TimeDelta::Millis(5),
+                 "unknown (0ms) RTT must preserve 5ms hold-back window");
+
+    // Tiered AIMD burst ceiling by RTT, relay flag, and loss.
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(1)) ==
+                     kAimdBurstCeiling,
+                 "1ms lossless LAN should allow 128 KB burst ceiling");
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(3)) ==
+                     kAimdBurstCeiling,
+                 "3ms lossless LAN should allow 128 KB burst ceiling");
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(2), 1) ==
+                     kAimdBurstLowRttWanCeiling,
+                 "<=3ms LAN with slight loss must step down ceiling to 32 KB");
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(4)) ==
+                     kAimdBurstLowRttWanCeiling,
+                 "4ms direct path must cap burst ceiling at 32 KB");
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(11)) ==
+                     kAimdBurstLowRttWanCeiling,
+                 "11ms public P2P must cap burst ceiling at 32 KB");
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(15)) ==
+                     kAimdBurstLowRttWanCeiling,
+                 "15ms direct boundary must cap burst ceiling at 32 KB");
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(16)) ==
+                     kAimdBurstMidRttDirectCeiling,
+                 "16ms direct path must cap burst ceiling at 24 KB");
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(20)) ==
+                     kAimdBurstMidRttDirectCeiling,
+                 "20ms direct path must cap burst ceiling at 24 KB");
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(25)) ==
+                     kAimdBurstMidRttDirectCeiling,
+                 "25ms direct boundary must cap burst ceiling at 24 KB");
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(26)) ==
+                     kDefaultMaxBurstSize,
+                 ">25ms direct path must fall back to default 63 KB max burst size");
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(45)) ==
+                     kDefaultMaxBurstSize,
+                 "45ms direct path must fall back to default 63 KB max burst size");
+    ok &= Expect(ComputeAimdBurstCeiling(true, TimeDelta::Millis(2)) ==
+                     kDefaultMaxBurstSize,
+                 "relay path must fall back to default 63 KB max burst size");
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Zero()) ==
+                     kDefaultMaxBurstSize,
+                 "unknown RTT must fall back to default 63 KB max burst size");
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(2), 5) ==
+                     kDefaultMaxBurstSize,
+                 "fraction_loss >= 5 must fall back to default 63 KB max burst size");
 
     // Dynamic DPLPMTUD RTP max payload calculation & FEC safety clamping.
     using minirtc::webrtc::ComputeVideoRtpMaxPayloadSize;
@@ -326,13 +409,61 @@ int main() {
                      DataSize::Bytes(10'000),
                  "narrow pacing rate must cap adaptive burst to 100ms wire debt");
 
-    // Low-RTT RFC 8888 CCFB feedback interval policy.
-    ok &= Expect(ComputeMinFeedbackInterval(TimeDelta::Millis(10)) ==
+    // Ceiling convergence: ramping to 128 KB then tightening ceiling to 32 KB
+    // or 24 KB must immediately clamp window_ and EffectiveBurstBudget, and
+    // sustained bursts must never re-expand past the active ceiling.
+    AimdBurstSizeController tiered_aimd;
+    Timestamp tiered_t = Timestamp::Millis(100'000);
+    for (int cycle = 0; cycle < 10; ++cycle) {
+      const DataSize hit_bytes = tiered_aimd.current_window();
+      for (int i = 0; i <= 40; ++i) {
+        tiered_aimd.OnBurstCompleted(hit_bytes,
+                                     tiered_t + TimeDelta::Millis(i * 100),
+                                     /*healthy=*/true);
+      }
+      tiered_t = tiered_t + TimeDelta::Seconds(5);
+    }
+    ok &= Expect(tiered_aimd.current_window() == kAimdBurstCeiling,
+                 "tiered AIMD pre-condition should reach 128 KB on LAN ceiling");
+
+    tiered_aimd.SetCeiling(kAimdBurstLowRttWanCeiling);
+    ok &= Expect(tiered_aimd.current_window() == kAimdBurstLowRttWanCeiling,
+                 "SetCeiling(32 KB) must immediately clamp 128 KB window down to 32 KB");
+    ok &= Expect(tiered_aimd.EffectiveBurstBudget(
+                     true, DataRate::BitsPerSec(125'000'000)) ==
+                     kAimdBurstLowRttWanCeiling,
+                 "EffectiveBurstBudget must immediately reflect 32 KB ceiling");
+
+    // Sustained full-utilization bursts must not grow above 32 KB ceiling.
+    for (int cycle = 0; cycle < 3; ++cycle) {
+      for (int i = 0; i <= 40; ++i) {
+        tiered_aimd.OnBurstCompleted(DataSize::Bytes(32'000),
+                                     tiered_t + TimeDelta::Millis(i * 100),
+                                     true);
+      }
+      tiered_t = tiered_t + TimeDelta::Seconds(5);
+    }
+    ok &= Expect(tiered_aimd.current_window() == kAimdBurstLowRttWanCeiling,
+                 "AIMD additive increase must never exceed active 32 KB ceiling");
+
+    tiered_aimd.SetCeiling(kAimdBurstMidRttDirectCeiling);
+    ok &= Expect(tiered_aimd.current_window() == kAimdBurstMidRttDirectCeiling &&
+                     tiered_aimd.EffectiveBurstBudget(
+                         true, DataRate::BitsPerSec(125'000'000)) ==
+                         kAimdBurstMidRttDirectCeiling,
+                 "SetCeiling(24 KB) must immediately clamp window and budget to 24 KB");
+    ok &= Expect(tiered_aimd.EffectiveBurstBudget(
+                     true, DataRate::BitsPerSec(125'000'000),
+                     DataSize::Bytes(16'000)) == DataSize::Bytes(16'000),
+                 "explicit max_burst_ceiling cap must bound EffectiveBurstBudget");
+
+    // Low-RTT RFC 8888 CCFB feedback interval policy (11 ms P2P keeps 10 ms).
+    ok &= Expect(ComputeMinFeedbackInterval(TimeDelta::Millis(11)) ==
                      TimeDelta::Millis(10),
-                 "<=25ms RTT should tighten CCFB min interval to 10ms");
-    ok &= Expect(ComputeMaxMarkerWaitInterval(TimeDelta::Millis(10)) ==
+                 "<=25ms RTT (including 11ms P2P) should keep 10ms CCFB min interval");
+    ok &= Expect(ComputeMaxMarkerWaitInterval(TimeDelta::Millis(11)) ==
                      TimeDelta::Millis(15),
-                 "<=25ms RTT should tighten CCFB marker wait to 15ms");
+                 "<=25ms RTT (including 11ms P2P) should keep 15ms CCFB marker wait");
     ok &= Expect(ComputeMinFeedbackInterval(TimeDelta::Millis(40)) ==
                      TimeDelta::Millis(15),
                  "26-50ms RTT should use 15ms CCFB min interval");

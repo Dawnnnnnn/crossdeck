@@ -126,6 +126,7 @@ class CongestionControl {
   TimeDelta direct_min_rtt_ = TimeDelta::PlusInfinity();
   Timestamp direct_low_rtt_at_ = Timestamp::MinusInfinity();
   TimeDelta last_max_hold_back_window_ = TimeDelta::Millis(5);
+  DataSize last_max_burst_size_ = DataSize::Bytes(63 * 1000);
   bool last_adaptive_burst_enabled_ = false;
   bool last_burst_backoff_ = false;
   bool last_transient_rtt_spike_ = false;
