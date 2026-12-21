@@ -273,6 +273,13 @@ struct HostInfo {
   bool wayland_share_ended;  // The host needs a new portal session to resume capture.
   // Optional; controller connected solely for file transfer without screen/audio/input.
   bool file_transfer_only;
+  // Optional; controller connected solely for TCP port forwarding without screen/audio/input.
+  bool tunnel_only;
+  // Optional host capabilities for TCP port forwarding.
+  bool supports_port_forward;
+  bool port_forward_allowed;
+  bool port_forward_lan_allowed;
+  int port_forward_version;
 };
 
 struct ServiceStatus {

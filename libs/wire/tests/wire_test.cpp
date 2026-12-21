@@ -7,6 +7,7 @@
 #include <bounded_json.h>
 #include <display_stream_id.h>
 #include <file_transfer_format.h>
+#include <port_forward_protocol.h>
 #include <remote_action.h>
 #include <stream_names.h>
 
@@ -380,7 +381,8 @@ int main() {
   ok &= Expect(std::string(crossdesk::kControlStream) ==
                        "control_data" &&
                    std::string(crossdesk::kFileFeedbackStream) ==
-                       "file_feedback",
+                       "file_feedback" &&
+                   std::string(crossdesk::kTunnelStream) == "tunnel",
                "stream names changed");
   ok &= Expect(crossdesk::MakeDisplayStreamId(0) == "Display1" &&
                    crossdesk::MakeDisplayStreamId(2) == "Display3" &&
@@ -446,6 +448,263 @@ int main() {
                  "host info with more than 32 displays must be rejected");
     ok &= Expect(!parsed_host.from_json(make_host_displays_json(1, 257)),
                  "host info display with more than 256 modes must be rejected");
+  }
+
+  // Port-forwarding HostInfo capability fields: default omission, round-trip,
+  // and legacy/malformed safety.
+  {
+    auto pf_host = crossdesk::MakeHostInformation("TunnelHost", {}, false);
+    const auto default_json = pf_host.to_json();
+    ok &= Expect(default_json.find("tunnel_only") == std::string::npos &&
+                     default_json.find("supports_port_forward") == std::string::npos &&
+                     default_json.find("port_forward_allowed") == std::string::npos &&
+                     default_json.find("port_forward_lan_allowed") == std::string::npos &&
+                     default_json.find("port_forward_version") == std::string::npos,
+                 "default HostInfo must omit optional port-forward fields");
+
+    pf_host.i.tunnel_only = true;
+    pf_host.i.supports_port_forward = true;
+    pf_host.i.port_forward_allowed = true;
+    pf_host.i.port_forward_lan_allowed = true;
+    pf_host.i.port_forward_version = 1;
+    const auto full_json = pf_host.to_json();
+    crossdesk::RemoteAction decoded{};
+    ok &= Expect(decoded.from_json(full_json) &&
+                     decoded.i.tunnel_only &&
+                     decoded.i.supports_port_forward &&
+                     decoded.i.port_forward_allowed &&
+                     decoded.i.port_forward_lan_allowed &&
+                     decoded.i.port_forward_version == 1,
+                 "HostInfo port-forward fields must survive JSON round trip");
+    crossdesk::FreeRemoteAction(decoded);
+    crossdesk::FreeRemoteAction(pf_host);
+
+    for (const auto& bad : std::vector<std::string>{
+             "",
+             R"(,"tunnel_only":null,"supports_port_forward":"true","port_forward_allowed":1,"port_forward_lan_allowed":[],"port_forward_version":"1")",
+             R"(,"port_forward_version":-5)",
+             R"(,"port_forward_version":0)",
+             R"(,"port_forward_version":9999999999999999999)",
+             R"(,"port_forward_version":true)"}) {
+      const auto msg =
+          R"({"type":3,"host_info":{"host_name":"Legacy","display_num":0,"displays":[])" +
+          bad + "}}";
+      crossdesk::RemoteAction legacy{};
+      legacy.i.tunnel_only = true;
+      legacy.i.supports_port_forward = true;
+      legacy.i.port_forward_allowed = true;
+      legacy.i.port_forward_lan_allowed = true;
+      legacy.i.port_forward_version = 7;
+      ok &= Expect(legacy.from_json(msg) &&
+                       !legacy.i.tunnel_only &&
+                       !legacy.i.supports_port_forward &&
+                       !legacy.i.port_forward_allowed &&
+                       !legacy.i.port_forward_lan_allowed &&
+                       legacy.i.port_forward_version == 0,
+                   "missing or malformed port-forward HostInfo fields must default safely");
+      crossdesk::FreeRemoteAction(legacy);
+    }
+  }
+
+  // Port-forwarding binary framing: valid round-trips and malformed rejection.
+  {
+    namespace pf = crossdesk::port_forward;
+
+    ok &= Expect(pf::ParsePortForwardMode("disabled") == pf::PortForwardMode::Disabled &&
+                     pf::ParsePortForwardMode("off") == pf::PortForwardMode::Disabled &&
+                     pf::ParsePortForwardMode("loopback_only") == pf::PortForwardMode::LoopbackOnly &&
+                     pf::ParsePortForwardMode("loopback") == pf::PortForwardMode::LoopbackOnly &&
+                     pf::ParsePortForwardMode("lan") == pf::PortForwardMode::Lan &&
+                     !pf::ParsePortForwardMode("any").has_value(),
+                 "PortForwardMode parsing mismatch");
+
+    pf::OpenRequest req{pf::AddressType::Loopback, 22, "127.0.0.1",
+                        pf::kDefaultStreamWindowBytes};
+    const auto open_wire = pf::EncodeOpen(1, req);
+    pf::FrameView view{};
+    pf::OpenRequest decoded_req{};
+    ok &= Expect(open_wire.size() == pf::kFrameHeaderSize + 5 + 9 &&
+                     pf::DecodeFrame(open_wire.data(), open_wire.size(), &view) &&
+                     view.header.type == pf::FrameType::Open &&
+                     view.header.stream_id == 1 &&
+                     pf::DecodeOpen(view, &decoded_req) &&
+                     decoded_req.addr_type == pf::AddressType::Loopback &&
+                     decoded_req.port == 22 &&
+                     decoded_req.host == "127.0.0.1" &&
+                     decoded_req.initial_window == pf::kDefaultStreamWindowBytes,
+                 "OPEN frame round trip failed");
+
+    const auto ack_ok = pf::EncodeOpenAckOk(1, pf::kDefaultStreamWindowBytes);
+    ok &= Expect(ack_ok.size() == pf::kFrameHeaderSize &&
+                     pf::DecodeFrame(ack_ok.data(), ack_ok.size(), &view) &&
+                     view.header.type == pf::FrameType::OpenAck &&
+                     view.header.flags == 0 &&
+                     view.header.arg == pf::kDefaultStreamWindowBytes,
+                 "OPEN_ACK ok frame round trip failed");
+
+    const auto ack_err = pf::EncodeOpenAckError(3, pf::ErrorCode::TargetForbidden);
+    ok &= Expect(ack_err.size() == pf::kFrameHeaderSize &&
+                     pf::DecodeFrame(ack_err.data(), ack_err.size(), &view) &&
+                     view.header.type == pf::FrameType::OpenAck &&
+                     view.header.flags == pf::kOpenAckFlagFailed &&
+                     view.header.arg == static_cast<uint32_t>(pf::ErrorCode::TargetForbidden),
+                 "OPEN_ACK error frame round trip failed");
+
+    const std::string max_chunk(pf::kMaxPayloadBytes, 'Z');
+    const auto data_wire = pf::EncodeData(5, max_chunk.data(), max_chunk.size());
+    ok &= Expect(data_wire.size() == pf::kFrameHeaderSize + pf::kMaxPayloadBytes &&
+                     pf::DecodeFrame(data_wire.data(), data_wire.size(), &view) &&
+                     view.header.type == pf::FrameType::Data &&
+                     view.header.stream_id == 5 &&
+                     view.payload_size == pf::kMaxPayloadBytes &&
+                     std::memcmp(view.payload, max_chunk.data(), max_chunk.size()) == 0,
+                 "max-size DATA frame round trip failed");
+    ok &= Expect(pf::EncodeData(5, max_chunk.data(), pf::kMaxPayloadBytes + 1).empty() &&
+                     pf::EncodeData(5, nullptr, 0).empty() &&
+                     pf::EncodeData(0, "a", 1).empty(),
+                 "invalid DATA frame arguments must be rejected");
+
+    const auto win_wire = pf::EncodeWindowUpdate(5, 65536);
+    ok &= Expect(pf::DecodeFrame(win_wire.data(), win_wire.size(), &view) &&
+                     view.header.type == pf::FrameType::WindowUpdate &&
+                     view.header.arg == 65536,
+                 "WINDOW_UPDATE round trip failed");
+    ok &= Expect(pf::EncodeWindowUpdate(5, 0).empty() &&
+                     pf::EncodeWindowUpdate(5, pf::kMaxStreamWindowBytes + 1).empty(),
+                 "out-of-range WINDOW_UPDATE must be rejected");
+
+    const auto hc_wire = pf::EncodeHalfClose(7);
+    const auto cl_wire = pf::EncodeClose(7, pf::ErrorCode::Ok);
+    const auto rs_wire = pf::EncodeReset(7, pf::ErrorCode::ProtocolError);
+    ok &= Expect(pf::DecodeFrame(hc_wire.data(), hc_wire.size(), &view) &&
+                     view.header.type == pf::FrameType::HalfClose &&
+                     pf::DecodeFrame(cl_wire.data(), cl_wire.size(), &view) &&
+                     view.header.type == pf::FrameType::Close &&
+                     pf::DecodeFrame(rs_wire.data(), rs_wire.size(), &view) &&
+                     view.header.type == pf::FrameType::Reset &&
+                     view.header.arg == static_cast<uint32_t>(pf::ErrorCode::ProtocolError),
+                 "HALF_CLOSE / CLOSE / RESET round trip failed");
+
+    // Malformed frames: bad magic, bad version, truncated, trailing bytes, oversized length.
+    auto bad_magic = hc_wire;
+    bad_magic[0] = 'X';
+    ok &= Expect(!pf::DecodeFrame(bad_magic.data(), bad_magic.size(), &view),
+                 "bad magic must be rejected");
+    auto bad_ver = hc_wire;
+    bad_ver[2] = 2;
+    ok &= Expect(!pf::DecodeFrame(bad_ver.data(), bad_ver.size(), &view),
+                 "unsupported version must be rejected");
+    ok &= Expect(!pf::DecodeFrame(hc_wire.data(), hc_wire.size() - 1, &view),
+                 "truncated header must be rejected");
+    auto trailing = hc_wire;
+    trailing.push_back('\0');
+    ok &= Expect(!pf::DecodeFrame(trailing.data(), trailing.size(), &view),
+                 "trailing garbage bytes must be rejected");
+    auto bad_payload_len = data_wire;
+    bad_payload_len[10] = static_cast<char>(0x01);
+    bad_payload_len[11] = static_cast<char>(0x40);  // 16385 > 16384
+    ok &= Expect(!pf::DecodeFrame(bad_payload_len.data(), bad_payload_len.size(), &view),
+                 "payload_len > 16384 must be rejected");
+
+    pf::OpenRequest bad_port_req{pf::AddressType::Loopback, 0, "127.0.0.1",
+                                 pf::kDefaultStreamWindowBytes};
+    ok &= Expect(pf::EncodeOpen(1, bad_port_req).empty(),
+                 "OPEN with port 0 must be rejected");
+  }
+
+  // SSRF, DNS-rebinding, IPv4-mapped IPv6, metadata and LoopbackOnly validation.
+  {
+    namespace pf = crossdesk::port_forward;
+    const std::vector<uint16_t> reserved{21116, 48000};
+
+    // Disabled rejects everything.
+    ok &= Expect(pf::ValidateTargetRequest(pf::PortForwardMode::Disabled, "127.0.0.1", 22).error ==
+                     pf::ErrorCode::PolicyDenied,
+                 "Disabled mode must return PolicyDenied");
+
+    // LoopbackOnly accepts literal 127.0.0.1, ::1, [::1], localhost (no DNS).
+    {
+      const auto r1 = pf::ValidateTargetRequest(pf::PortForwardMode::LoopbackOnly, "127.0.0.1", 22, reserved);
+      const auto r2 = pf::ValidateTargetRequest(pf::PortForwardMode::LoopbackOnly, "::1", 22, reserved);
+      const auto r3 = pf::ValidateTargetRequest(pf::PortForwardMode::LoopbackOnly, "[::1]", 22, reserved);
+      const auto r4 = pf::ValidateTargetRequest(pf::PortForwardMode::LoopbackOnly, "LOCALHOST", 22, reserved);
+      ok &= Expect(r1.error == pf::ErrorCode::Ok && !r1.needs_dns && r1.resolved_ips == std::vector<std::string>{"127.0.0.1"} &&
+                       r2.error == pf::ErrorCode::Ok && !r2.needs_dns && r2.resolved_ips == std::vector<std::string>{"::1"} &&
+                       r3.error == pf::ErrorCode::Ok && !r3.needs_dns && r3.resolved_ips == std::vector<std::string>{"::1"} &&
+                       r4.error == pf::ErrorCode::Ok && !r4.needs_dns &&
+                       r4.resolved_ips == (std::vector<std::string>{"127.0.0.1", "::1"}),
+                   "LoopbackOnly must accept literal loopback and hard-map localhost without DNS");
+    }
+
+    // LoopbackOnly rejects port 0, reserved loopback ports, non-canonical loopback, LAN, DNS, and IPv4-mapped IPv6.
+    for (const auto& forbidden_host : std::vector<std::string>{
+             "127.0.0.2", "0.0.0.0", "::", "::ffff:127.0.0.1", "::ffff:169.254.169.254",
+             "192.168.1.1", "10.0.0.1", "169.254.169.254", "example.com", "localhost.localdomain",
+             "0177.0.0.1", "0x7f000001", "2130706433", "127.1"}) {
+      ok &= Expect(pf::ValidateTargetRequest(pf::PortForwardMode::LoopbackOnly, forbidden_host, 22, reserved).error ==
+                       pf::ErrorCode::TargetForbidden,
+                   "LoopbackOnly must reject non-literal loopback / DNS / ambiguous IP targets");
+    }
+    ok &= Expect(pf::ValidateTargetRequest(pf::PortForwardMode::LoopbackOnly, "127.0.0.1", 0, reserved).error ==
+                     pf::ErrorCode::TargetForbidden &&
+                 pf::ValidateTargetRequest(pf::PortForwardMode::LoopbackOnly, "127.0.0.1", 21116, reserved).error ==
+                     pf::ErrorCode::TargetForbidden &&
+                 pf::ValidateTargetRequest(pf::PortForwardMode::LoopbackOnly, "localhost", 48000, reserved).error ==
+                     pf::ErrorCode::TargetForbidden,
+                 "LoopbackOnly must reject port 0 and reserved loopback ports");
+
+    // Lan mode: allow private RFC1918 / ULA / CGNAT / loopback, unwrap ::ffff:*,
+    // and permanently block metadata, link-local, unspecified, multicast, broadcast, and public IPs.
+    for (const auto& allowed_lan : std::vector<std::string>{
+             "127.0.0.1", "::1", "10.0.0.5", "172.16.0.1", "172.31.255.254",
+             "192.168.1.100", "100.64.0.1", "fd12:3456:789a::1",
+             "::ffff:192.168.1.100", "::ffff:10.0.0.5"}) {
+      std::string canonical;
+      ok &= Expect(pf::ValidateResolvedIp(pf::PortForwardMode::Lan, allowed_lan, 22, reserved, &canonical) ==
+                       pf::ErrorCode::Ok && !canonical.empty(),
+                   "Lan mode should allow valid loopback/private targets");
+    }
+    // IPv4-mapped loopback must still obey reserved loopback port exclusion.
+    ok &= Expect(pf::ValidateResolvedIp(pf::PortForwardMode::Lan, "::ffff:127.0.0.1", 21116, reserved) ==
+                     pf::ErrorCode::TargetForbidden,
+                 "IPv4-mapped loopback must respect reserved loopback port exclusion");
+
+    for (const auto& forbidden_lan : std::vector<std::string>{
+             "169.254.169.254", "169.254.0.1", "::ffff:169.254.169.254",
+             "::ffff:a9fe:a9fe", "0:0:0:0:0:ffff:a9fe:a9fe",
+             "100.100.100.200", "::ffff:100.100.100.200",
+             "fe80::1", "fe80::1%eth0", "febf::1", "fd00:ec2::254",
+             "0.0.0.0", "0.1.2.3", "::", "::ffff:0.0.0.0",
+             "224.0.0.1", "239.255.255.250", "240.0.0.1", "255.255.255.255",
+             "ff02::1", "64:ff9b::169.254.169.254", "2002:a9fe:a9fe::1",
+             "8.8.8.8", "1.1.1.1", "2001:4860:4860::8888",
+             "0177.0.0.1", "0x7f000001", "2130706433"}) {
+      ok &= Expect(pf::ValidateResolvedIp(pf::PortForwardMode::Lan, forbidden_lan, 22, reserved) ==
+                       pf::ErrorCode::TargetForbidden,
+                   "Lan mode must permanently block metadata, link-local, special, and public IPs");
+    }
+
+    // Lan hostname triggers needs_dns=true; ambiguous numeric hostnames are rejected before DNS.
+    const auto dns_req = pf::ValidateTargetRequest(pf::PortForwardMode::Lan, "db.internal.local", 5432, reserved);
+    ok &= Expect(dns_req.error == pf::ErrorCode::Ok && dns_req.needs_dns && dns_req.resolved_ips.empty(),
+                 "Lan mode valid hostname must defer to DNS+IP validation");
+    ok &= Expect(pf::ValidateTargetRequest(pf::PortForwardMode::Lan, "0x7f000001", 22, reserved).error ==
+                     pf::ErrorCode::TargetForbidden &&
+                 pf::ValidateTargetRequest(pf::PortForwardMode::Lan, "0177.0.0.1", 22, reserved).error ==
+                     pf::ErrorCode::TargetForbidden &&
+                 pf::ValidateTargetRequest(pf::PortForwardMode::Lan, "2130706433", 22, reserved).error ==
+                     pf::ErrorCode::TargetForbidden,
+                 "Lan mode must reject ambiguous octal/hex/integer numeric hostnames");
+
+    // Local bind address enforcement: loopback only.
+    std::string bind_ip;
+    ok &= Expect(pf::IsAllowedLocalBindHost("", &bind_ip) && bind_ip == "127.0.0.1" &&
+                     pf::IsAllowedLocalBindHost("127.0.0.1", &bind_ip) && bind_ip == "127.0.0.1" &&
+                     pf::IsAllowedLocalBindHost("::1", &bind_ip) && bind_ip == "::1" &&
+                     !pf::IsAllowedLocalBindHost("0.0.0.0") &&
+                     !pf::IsAllowedLocalBindHost("::") &&
+                     !pf::IsAllowedLocalBindHost("192.168.1.5"),
+                 "local bind address check must strictly enforce loopback only");
   }
   return ok ? 0 : 1;
 }

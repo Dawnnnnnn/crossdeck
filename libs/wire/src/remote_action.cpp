@@ -152,6 +152,11 @@ void ResetHostInfo(HostInfo& info) {
   info.file_clipboard_version = 0;
   info.supports_cursor_image = false;
   info.file_transfer_only = false;
+  info.tunnel_only = false;
+  info.supports_port_forward = false;
+  info.port_forward_allowed = false;
+  info.port_forward_lan_allowed = false;
+  info.port_forward_version = 0;
 }
 
 void CopyHostName(HostInfo& info, const std::string& host_name) {
@@ -510,6 +515,15 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
       if (action.i.uses_wayland_pointer) object["host_info"]["uses_wayland_pointer"] = true;
       if (action.i.wayland_share_ended) object["host_info"]["wayland_share_ended"] = true;
       if (action.i.file_transfer_only) object["host_info"]["file_transfer_only"] = true;
+      if (action.i.tunnel_only) object["host_info"]["tunnel_only"] = true;
+      if (action.i.supports_port_forward)
+        object["host_info"]["supports_port_forward"] = true;
+      if (action.i.port_forward_allowed)
+        object["host_info"]["port_forward_allowed"] = true;
+      if (action.i.port_forward_lan_allowed)
+        object["host_info"]["port_forward_lan_allowed"] = true;
+      if (action.i.port_forward_version > 0)
+        object["host_info"]["port_forward_version"] = action.i.port_forward_version;
       if (!action.display_resolutions.empty())
         object["host_info"]["display_resolutions"] =
             DisplayResolutionsJson(action.display_resolutions);
@@ -944,6 +958,25 @@ bool RemoteAction::FromJson(const std::string& json_string,
         output.i.supports_cursor_image = host_info_object.value("supports_cursor_image", false);
         output.i.file_transfer_only =
             host_info_object.value("file_transfer_only", json{}) == true;
+        output.i.tunnel_only =
+            host_info_object.value("tunnel_only", json{}) == true;
+        output.i.supports_port_forward =
+            host_info_object.value("supports_port_forward", json{}) == true;
+        output.i.port_forward_allowed =
+            host_info_object.value("port_forward_allowed", json{}) == true;
+        output.i.port_forward_lan_allowed =
+            host_info_object.value("port_forward_lan_allowed", json{}) == true;
+        if (const auto pf_ver = host_info_object.find("port_forward_version");
+            pf_ver != host_info_object.end() && pf_ver->is_number_integer()) {
+          const bool ok_unsigned =
+              !pf_ver->is_number_unsigned() || pf_ver->get<uint64_t>() <= 1024;
+          if (ok_unsigned) {
+            const int64_t version = pf_ver->get<int64_t>();
+            if (version > 0 && version <= 1024) {
+              output.i.port_forward_version = static_cast<int>(version);
+            }
+          }
+        }
         const std::string host_name =
             host_info_object.at("host_name").get<std::string>();
         CopyHostName(output.i, host_name);

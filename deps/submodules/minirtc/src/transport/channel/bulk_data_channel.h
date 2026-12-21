@@ -17,7 +17,7 @@
 namespace minirtc {
 
 inline bool IsBulkDataChannel(std::string_view name) {
-  return name == "file" || name == "clipboard_files";
+  return name == "file" || name == "clipboard_files" || name == "tunnel";
 }
 
 inline constexpr unsigned kBulkWindowSegments = 4096;
