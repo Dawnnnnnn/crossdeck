@@ -277,6 +277,104 @@ void TestMultiNicPromotionAndRebindSnapshotRefresh() {
   assert(parsed[0].mapped_port == 58123);
 }
 
+void TestNegotiationFastRetransmitAndNegotiationTimeout() {
+  const int64_t now = 50000;
+  const int64_t deadline = now + 25000;
+  const auto cfg = MakeConfig();
+  auto offer_snap = MakeSnapshot(1, "192.168.1.10", 58670, "f1", "198.51.100.10",
+                                 {{"192.0.2.1", 58670}, {"192.0.2.2", 58670}}, now);
+  auto answer_snap = MakeSnapshot(2, "10.0.0.20", 64245, "f2", "203.0.113.20",
+                                  {{"192.0.2.1", 64245}, {"192.0.2.2", 11740}}, now);
+
+  auto offer_hello = PunchHello(offer_snap, cfg, 1, now, 25000, true);
+  auto answer_hello = PunchHello(answer_snap, cfg, 1, now, 25000, true);
+  assert(offer_hello && answer_hello);
+
+  Keys keys{};
+  for (size_t i = 0; i < 32; ++i) {
+    keys.offer_control[i] = static_cast<uint8_t>(i + 11);
+    keys.answer_control[i] = static_cast<uint8_t>(i + 43);
+    keys.offer_probe[i] = static_cast<uint8_t>(i + 75);
+    keys.answer_probe[i] = static_cast<uint8_t>(i + 107);
+  }
+  const Id gen = GenerationId(GenerationContext("ufragNegA", "ufragNegB"));
+
+  std::vector<std::pair<int64_t, Bytes>> offer_tx;
+  std::vector<Bytes> answer_tx;
+  std::string offer_stop_reason;
+  int64_t offer_stop_time = 0;
+
+  PunchNegotiation::Hooks offer_hooks;
+  int64_t cur_t = now;
+  offer_hooks.send = [&](const Bytes& b) { offer_tx.emplace_back(cur_t, b); };
+  offer_hooks.plan = [](const Json& l, const Json& r) {
+    return MakePunchPlan(l, r, true);
+  };
+  offer_hooks.prepare = [](const Json&) { return true; };
+  offer_hooks.stop = [&](const std::string& r) {
+    offer_stop_reason = r;
+    offer_stop_time = cur_t;
+  };
+  offer_hooks.random_round = [](Id& r) {
+    r.fill(0x5A);
+    return true;
+  };
+
+  PunchNegotiation::Hooks answer_hooks;
+  answer_hooks.send = [&](const Bytes& b) { answer_tx.push_back(b); };
+  answer_hooks.plan = [](const Json& l, const Json& r) {
+    return MakePunchPlan(r, l, true);
+  };
+  answer_hooks.prepare = [](const Json&) { return true; };
+  answer_hooks.random_round = [](Id& r) {
+    r.fill(0xA5);
+    return true;
+  };
+
+  PunchNegotiation offer_neg(true, gen, keys, std::move(offer_hooks));
+  PunchNegotiation answer_neg(false, gen, keys, std::move(answer_hooks));
+  assert(offer_neg.Begin(*offer_hello, now, deadline));
+  assert(answer_neg.Begin(*answer_hello, now, deadline));
+
+  // Deliver answer's initial HELLO so offer advances to PREPARE; then drop all
+  // subsequent packets from answer to simulate congested TURN dropping READY.
+  assert(!answer_tx.empty());
+  offer_neg.Receive(answer_tx.front().data(), answer_tx.front().size(), now);
+  const size_t prepare_start_idx = offer_tx.size();
+  size_t prepare_frames_within_1s = 0;
+
+  for (int64_t t = now; t <= now + 7000 && offer_stop_reason.empty(); t += 10) {
+    cur_t = t;
+    offer_neg.Tick(t);
+  }
+
+  // Verify accelerated early retransmits happened within first 1s and stop
+  // fired as "negotiation-timeout" (~5.8s, well before 8.5s legacy timeout).
+  Bytes wire_cancel;
+  for (size_t i = prepare_start_idx; i < offer_tx.size(); ++i) {
+    const auto dec = Decode(offer_tx[i].second.data(), offer_tx[i].second.size(),
+                            keys.offer_control, Domain::Control, gen);
+    assert(dec.has_value());
+    if (dec->kind == Kind::Prepare && offer_tx[i].first - now <= 1000) {
+      ++prepare_frames_within_1s;
+    }
+    if (dec->kind == Kind::Cancel) {
+      wire_cancel = offer_tx[i].second;
+    }
+  }
+  assert(prepare_frames_within_1s >= 3);
+  assert(offer_stop_reason == "negotiation-timeout");
+  assert(offer_stop_time - now >= 5000 && offer_stop_time - now <= 6200);
+  assert(!offer_neg.entered_probing());
+  // Wire Cancel payload must remain strictly legacy-compatible ("timeout").
+  assert(!wire_cancel.empty());
+  const auto cancel_dec = Decode(wire_cancel.data(), wire_cancel.size(),
+                                 keys.offer_control, Domain::Control, gen);
+  assert(cancel_dec.has_value() && cancel_dec->kind == Kind::Cancel);
+  const auto cancel_json = ParseControl(Kind::Cancel, cancel_dec->payload);
+  assert(cancel_json.has_value() && (*cancel_json)["reason"] == "timeout");
+}
+
 }  // namespace
 
 int main() {
@@ -285,6 +383,7 @@ int main() {
   TestPlanMatrix();
   TestNegotiationHandshakeStableStable();
   TestMultiNicPromotionAndRebindSnapshotRefresh();
+  TestNegotiationFastRetransmitAndNegotiationTimeout();
   std::cout << "udp_punch_fallback_test: ALL PASSED\n";
   return 0;
 }

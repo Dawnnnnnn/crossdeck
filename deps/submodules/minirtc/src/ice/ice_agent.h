@@ -319,6 +319,9 @@ class IceAgent {
   bool punch_standalone_active_ = false;
   bool punch_ineligible_retry_pending_ = false;
   uint32_t punch_ineligible_retries_ = 0;
+  bool punch_signaling_fallback_pending_ = false;
+  uint32_t punch_signaling_fallback_retries_ = 0;
+  std::atomic<bool> punch_active_{false};
   std::atomic<uint64_t> punch_log_id_{0};
   bool punch_early_control_seen_ = false;
   std::function<void(const std::string&)> punch_signaling_sender_;
@@ -362,6 +365,7 @@ class IceAgent {
   std::optional<PunchTcpHelloInfo> remote_tcp_info_;
   std::unique_ptr<TcpPunchEngine> tcp_punch_engine_;
   std::atomic<bool> tcp_punch_attempted_{false};
+  std::atomic<bool> tcp_punch_running_{false};
   EndpointStabilityTracker endpoint_tracker_;
   PathMtuProber path_mtu_prober_;
   NatLifetimeProber nat_lifetime_prober_;
@@ -374,6 +378,7 @@ class IceAgent {
   std::atomic<uint64_t> app_tx_count_{0};
   std::atomic<uint64_t> app_rx_count_{0};
   bool on_direct_p2p_ = false;
+  std::atomic<bool> on_direct_p2p_atomic_{false};
   int64_t last_p2p_rx_ms_ = 0;
   std::string active_direct_pair_key_;
   std::map<std::string, double> verified_direct_pair_rtts_;

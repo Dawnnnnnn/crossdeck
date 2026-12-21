@@ -750,8 +750,8 @@ void TestProbeNatFilter() {
 }
 
 void TestProbeCrossSocketStep() {
-  // 1. Linear increasing across 3 sequential fresh sockets: 40000 -> 40002 ->
-  //    40004 (step +2), ignoring a stale bogus reference_port (A3).
+  // 1. Linear increasing across 4 sequential fresh sockets: 40000 -> 40002 ->
+  //    40004 -> 40006 (step +2), ignoring a stale bogus reference_port (A3).
   {
     std::atomic<int> seq{0};
     MockUdpStunServer srv([&](const MockUdpStunServer::Request&) {
@@ -768,10 +768,10 @@ void TestProbeCrossSocketStep() {
     assert(res.linear == true);
     assert(res.port_step == 2);
     assert(res.port_jitter == 0);
-    assert(res.samples.size() == 3);
+    assert(res.samples.size() == 4);
   }
 
-  // 2. Linear decreasing: 50000 -> 49999 -> 49998 (step -1).
+  // 2. Linear decreasing: 50000 -> 49999 -> 49998 -> 49997 (step -1).
   {
     std::atomic<int> seq{0};
     MockUdpStunServer srv([&](const MockUdpStunServer::Request&) {
@@ -788,10 +788,10 @@ void TestProbeCrossSocketStep() {
     assert(res.linear == true);
     assert(res.port_step == -1);
     assert(res.port_jitter == 0);
-    assert(res.samples.size() == 3);
+    assert(res.samples.size() == 4);
   }
 
-  // 3. No reference_port (3 fresh sockets): 31000 -> 31003 -> 31006.
+  // 3. No reference_port (4 fresh sockets): 31000 -> 31003 -> 31006 -> 31009.
   {
     std::atomic<int> seq{0};
     MockUdpStunServer srv([&](const MockUdpStunServer::Request&) {
@@ -808,20 +808,20 @@ void TestProbeCrossSocketStep() {
     assert(res.linear == true);
     assert(res.port_step == 3);
     assert(res.port_jitter == 0);
-    assert(res.samples.size() == 3);
+    assert(res.samples.size() == 4);
   }
 
-  // 4. Quasi-linear: 40000 -> 40001 -> 40003 (deltas +1, +2 -> step=1,
-  // jitter=1).
+  // 4. Quasi-linear across 4 sockets: 40000 -> 40001 -> 40003 -> 40004
+  //    (deltas +1, +2, +1 -> step=1, jitter=1).
   {
     std::atomic<int> seq{0};
     MockUdpStunServer srv([&](const MockUdpStunServer::Request&) {
       const int idx = seq.fetch_add(1);
-      static constexpr uint16_t kPorts[3] = {40000, 40001, 40003};
+      static constexpr uint16_t kPorts[4] = {40000, 40001, 40003, 40004};
       MockUdpStunServer::Reply rep;
       rep.send = true;
       rep.mapped_ip = "203.0.113.25";
-      rep.mapped_port = kPorts[idx < 3 ? idx : 2];
+      rep.mapped_port = kPorts[idx < 4 ? idx : 3];
       return rep;
     });
     const auto res = ProbeCrossSocketStep({{"127.0.0.1", srv.primary_port()}},
@@ -837,29 +837,29 @@ void TestProbeCrossSocketStep() {
     std::atomic<int> seq{0};
     MockUdpStunServer srv([&](const MockUdpStunServer::Request&) {
       const int idx = seq.fetch_add(1);
-      static constexpr uint16_t kPorts[3] = {40000, 40128, 40258};
+      static constexpr uint16_t kPorts[4] = {40000, 40128, 40258, 40386};
       MockUdpStunServer::Reply rep;
       rep.send = true;
       rep.mapped_ip = "203.0.113.27";
-      rep.mapped_port = kPorts[idx < 3 ? idx : 2];
+      rep.mapped_port = kPorts[idx < 4 ? idx : 3];
       return rep;
     });
     const auto res = ProbeCrossSocketStep({{"127.0.0.1", srv.primary_port()}},
                                           0, "127.0.0.1", 300);
     assert(res.confirmed == true);
     assert(res.linear == true);
-    assert(res.port_step == 129);
-    assert(res.port_jitter == 1);
+    assert(res.port_step == 128);
+    assert(res.port_jitter == 2);
   }
   {
     std::atomic<int> seq{0};
     MockUdpStunServer srv([&](const MockUdpStunServer::Request&) {
       const int idx = seq.fetch_add(1);
-      static constexpr uint16_t kPorts[3] = {65500, 65532, 1052};
+      static constexpr uint16_t kPorts[4] = {65500, 65532, 1052, 1084};
       MockUdpStunServer::Reply rep;
       rep.send = true;
       rep.mapped_ip = "203.0.113.28";
-      rep.mapped_port = kPorts[idx < 3 ? idx : 2];
+      rep.mapped_port = kPorts[idx < 4 ? idx : 3];
       return rep;
     });
     const auto res = ProbeCrossSocketStep({{"127.0.0.1", srv.primary_port()}},
@@ -870,16 +870,38 @@ void TestProbeCrossSocketStep() {
     assert(res.port_jitter == 0);
   }
 
-  // 5. Random ports: 40000 -> 52111 -> 33009.
+  // 4c. False-linear guard: 4 random ports where the first 2 deltas are
+  //     coincidentally same-sign and close (+280, +310) while the 3rd jumps
+  //     randomly MUST NOT be misclassified as linear.
   {
     std::atomic<int> seq{0};
     MockUdpStunServer srv([&](const MockUdpStunServer::Request&) {
       const int idx = seq.fetch_add(1);
-      static constexpr uint16_t kPorts[3] = {40000, 52111, 33009};
+      static constexpr uint16_t kPorts[4] = {40000, 40280, 40590, 21433};
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = "203.0.113.29";
+      rep.mapped_port = kPorts[idx < 4 ? idx : 3];
+      return rep;
+    });
+    const auto res = ProbeCrossSocketStep({{"127.0.0.1", srv.primary_port()}},
+                                          0, "127.0.0.1", 300);
+    assert(res.confirmed == true);
+    assert(res.samples.size() == 4);
+    assert(res.linear == false);
+    assert(res.port_step == 0);
+  }
+
+  // 5. Random ports: 40000 -> 52111 -> 33009 -> 48912.
+  {
+    std::atomic<int> seq{0};
+    MockUdpStunServer srv([&](const MockUdpStunServer::Request&) {
+      const int idx = seq.fetch_add(1);
+      static constexpr uint16_t kPorts[4] = {40000, 52111, 33009, 48912};
       MockUdpStunServer::Reply rep;
       rep.send = true;
       rep.mapped_ip = "203.0.113.23";
-      rep.mapped_port = kPorts[idx < 3 ? idx : 2];
+      rep.mapped_port = kPorts[idx < 4 ? idx : 3];
       return rep;
     });
     const auto res = ProbeCrossSocketStep({{"127.0.0.1", srv.primary_port()}},

@@ -676,6 +676,57 @@ void TestB3SteadyHighLatencyWanAndS8SpikeRegression() {
   }
 }
 
+void TestPeriodicUpgradeSkippedShortRetryAndAnswerStagger() {
+  // 1. When periodic-upgrade is skipped because an active probe is running,
+  //    OnPeriodicUpgradeSkipped rolls back exponential backoff and retries in
+  //    4s instead of jumping straight to 30s.
+  {
+    RouteQualityMonitor monitor(DefaultConfig());
+    monitor.OnRouteChanged(RouteTier::RelayUdp, 10000, true, true);
+    const RouteAction p1 =
+        monitor.OnSample(MakeSample(25000, 30.0, 0.0, 10, 10));
+    assert(p1.type == RouteActionType::ProbeUpgradeToP2P);
+    assert(p1.reason == "periodic-upgrade");
+    assert(monitor.Snapshot().recovery_probe_count == 1);
+
+    // Caller skips because UDP punch is still active -> defer 4s, no backoff.
+    monitor.OnPeriodicUpgradeSkipped(25000, 4000);
+    assert(monitor.Snapshot().recovery_probe_count == 0);
+
+    assert(monitor.OnSample(MakeSample(28999, 30.0, 0.0, 10, 10)).type ==
+           RouteActionType::None);
+    const RouteAction retry =
+        monitor.OnSample(MakeSample(29000, 30.0, 0.0, 10, 10));
+    assert(retry.type == RouteActionType::ProbeUpgradeToP2P);
+    assert(retry.reason == "periodic-upgrade");
+    assert(monitor.Snapshot().recovery_probe_count == 1);
+
+    // Next real probe follows normal +30s step (29000 + 30000 = 59000), not +60s!
+    assert(monitor.OnSample(MakeSample(58999, 30.0, 0.0, 10, 10)).type ==
+           RouteActionType::None);
+    const RouteAction p2 =
+        monitor.OnSample(MakeSample(59000, 30.0, 0.0, 10, 10));
+    assert(p2.type == RouteActionType::ProbeUpgradeToP2P);
+    assert(monitor.Snapshot().recovery_probe_count == 2);
+  }
+
+  // 2. Answer-side stagger offset (+5000ms) shifts initial periodic-upgrade
+  //    from T+15s to T+20s to eliminate dual-side simultaneous Hello conflict.
+  {
+    RouteQualityMonitor answer_monitor(DefaultConfig());
+    answer_monitor.SetPeriodicUpgradeInitialOffsetMs(5000);
+    answer_monitor.OnRouteChanged(RouteTier::RelayUdp, 10000, true, true);
+    assert(answer_monitor.OnSample(MakeSample(25000, 30.0, 0.0, 10, 10)).type ==
+           RouteActionType::None);
+    assert(answer_monitor.OnSample(MakeSample(29999, 30.0, 0.0, 10, 10)).type ==
+           RouteActionType::None);
+    const RouteAction ans_p1 =
+        answer_monitor.OnSample(MakeSample(30000, 30.0, 0.0, 10, 10));
+    assert(ans_p1.type == RouteActionType::ProbeUpgradeToP2P);
+    assert(ans_p1.reason == "periodic-upgrade");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -693,6 +744,7 @@ int main() {
   TestSilentBlackhole4000msFastFallback();
   TestPeriodicRelayUpgradeDefaultExponentialBackoff();
   TestB3SteadyHighLatencyWanAndS8SpikeRegression();
+  TestPeriodicUpgradeSkippedShortRetryAndAnswerStagger();
   std::cout << "All route_quality_monitor tests passed!" << std::endl;
   return 0;
 }

@@ -76,6 +76,7 @@ PunchRuntime::PunchRuntime(NiceAgent* a, guint stream,
       allow_stable_pair_(options.allow_stable_pair),
       v2_enabled_(options.v2_enabled && config.v2_enabled()),
       standalone_(options.standalone),
+      relay_established_(options.relay_established),
       double_nat_detected_(options.double_nat_detected),
       detected_nat_hops_(options.detected_nat_hops),
       epoch_(options.epoch),
@@ -85,6 +86,7 @@ PunchRuntime::PunchRuntime(NiceAgent* a, guint stream,
       keys_(keys),
       generation_(generation),
       selected_local_ip_(std::move(options.selected_local_ip)),
+      preferred_local_ip_(std::move(options.preferred_local_ip)),
       snapshots_(std::move(options.snapshots)),
       local_tcp_info_(std::move(options.local_tcp_info)),
       on_remote_tcp_info_(std::move(options.on_remote_tcp_info)),
@@ -125,6 +127,65 @@ bool PunchRuntime::local_udp_blocked() const {
 
 bool PunchRuntime::peer_udp_blocked() const {
   return peer_udp_blocked_.load(std::memory_order_acquire);
+}
+
+PunchRuntime::AnchorTargetSlot PunchRuntime::SelectAnchorWeightedTarget(
+    size_t ip_count, size_t port_count, size_t& weighted_slot,
+    size_t& primary_port_cursor, size_t& secondary_cursor) {
+  AnchorTargetSlot res{};
+  if (ip_count == 0 || port_count == 0) return res;
+  if (ip_count == 1) {
+    res.ip_index = 0;
+    res.port_index = primary_port_cursor % port_count;
+    ++primary_port_cursor;
+    if (primary_port_cursor >= port_count) {
+      primary_port_cursor = 0;
+      res.primary_wave_completed = true;
+    }
+    return res;
+  }
+  // 3:1 weighted scheduling across primary egress IP (75%) and secondary
+  // egress IPs (25% round-robin), keeping full port coverage on primary IP.
+  const size_t slot = weighted_slot++ % 4u;
+  if (slot < 3u) {
+    res.ip_index = 0;
+    res.port_index = primary_port_cursor % port_count;
+    ++primary_port_cursor;
+    if (primary_port_cursor >= port_count) {
+      primary_port_cursor = 0;
+      res.primary_wave_completed = true;
+    }
+  } else {
+    const size_t sec_ips = ip_count - 1u;
+    res.ip_index = 1u + (secondary_cursor % sec_ips);
+    res.port_index = (secondary_cursor / sec_ips) % port_count;
+    ++secondary_cursor;
+  }
+  return res;
+}
+
+int64_t PunchRuntime::ComputeAnchorWaveRerollDelayMs(uint32_t control_rtt_ms) {
+  const int64_t rtt = control_rtt_ms > 0 ? static_cast<int64_t>(control_rtt_ms)
+                                         : 120;
+  return std::clamp<int64_t>(rtt, 80, 400);
+}
+
+uint32_t PunchRuntime::ComputeNextAimdPps(uint32_t current_pps,
+                                          uint32_t target_pps,
+                                          uint32_t consecutive_send_errors,
+                                          uint32_t rx_delta) {
+  if (target_pps == 0) return current_pps;
+  if (current_pps >= target_pps) return target_pps;
+  if (consecutive_send_errors > 0) return current_pps;
+  const uint32_t step = (rx_delta > 0) ? 40u : 20u;
+  return std::min<uint32_t>(target_pps, current_pps + step);
+}
+
+bool PunchRuntime::ShouldHoldPreferredPairOnEpoch(
+    size_t pair_index, PunchStrategy strategy, uint32_t epochs_spent_on_pair,
+    bool is_preferred_nic) {
+  return pair_index == 0 && strategy == PunchStrategy::ConeRandom &&
+         is_preferred_nic && epochs_spent_on_pair < 2u;
 }
 
 void PunchRuntime::InitNegotiation() {
@@ -785,13 +846,19 @@ bool PunchRuntime::PrepareV2(const Json& p) {
     } else {
       v2_pool_target_sockets_ = v2_pool_size_;
     }
-    // Gap 5 (FullCone single-packet short-circuit): start with 1 socket for a
-    // brief direct-probe window before spinning up 30-150 ephemeral sockets.
+    // Gap 5 (FullCone single-packet short-circuit + async pool pre-open):
+    // prepare only 1 socket during handshake so READY replies immediately,
+    // then pre-open the remaining local UDP sockets asynchronously during the
+    // 250ms FullCone/stagger window (binding sockets creates no NAT4 mappings
+    // until sendto) so the full 300-socket pool fires immediately at T+250ms.
     if (v2_pool_target_sockets_ > 1) {
       fullcone_probe_active_ = true;
       fullcone_probe_window_ms_ =
-          (peer_nat_filter_ == NatFilterType::FullCone) ? 400u : 350u;
-      v2_desired_sockets_ = 1;
+          (peer_nat_filter_ == NatFilterType::FullCone)
+              ? 350u
+              : std::min<uint32_t>(250u,
+                                   std::max<uint32_t>(150u, v2_stagger_ms_));
+      v2_desired_sockets_ = v2_pool_target_sockets_;
     } else {
       v2_desired_sockets_ = v2_pool_target_sockets_;
     }
@@ -874,8 +941,14 @@ bool PunchRuntime::PrepareV2(const Json& p) {
   aimd_probes_mark_ = 0;
   aimd_rx_mark_ = 0;
   last_aimd_check_ms_ = now;
+  v2_pair_epochs_spent_ = 0;
+  anchor_weighted_slot_ = 0;
+  anchor_primary_port_cursor_ = 0;
+  anchor_secondary_cursor_ = 0;
+  anchor_waves_completed_ = 0;
+  anchor_wave_completed_at_ms_ = 0;
 
-  prepare_socket_count_ = v2_desired_sockets_;
+  prepare_socket_count_ = fullcone_probe_active_ ? 1u : v2_desired_sockets_;
   {
     std::lock_guard<std::mutex> lock(diag_mutex_);
     diag_.strategy = PunchStrategyName(strategy_);
@@ -923,8 +996,9 @@ PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
       return Result::Failed;
     }
   }
-  if (!standalone_ && nice_agent_get_component_state(agent_, stream_, 1) ==
-                          NICE_COMPONENT_STATE_CONNECTED) {
+  if (!standalone_ && !relay_established_ &&
+      nice_agent_get_component_state(agent_, stream_, 1) ==
+          NICE_COMPONENT_STATE_CONNECTED) {
     return Result::Pending;
   }
   uint32_t opened = 0;
@@ -1028,12 +1102,19 @@ void PunchRuntime::Start(const Id& round, int64_t now) {
     }
     attempt_ = 1;
     v2_epoch_index_ = 0;
+    v2_pair_epochs_spent_ = 0;
     v2_cursor_ = 0;
+    anchor_weighted_slot_ = 0;
+    anchor_primary_port_cursor_ = 0;
+    anchor_secondary_cursor_ = 0;
+    anchor_waves_completed_ = 0;
+    anchor_wave_completed_at_ms_ = 0;
     epoch_started_ms_ = now;
     phase_started_ms_ = now;
     last_pool_rotate_ms_ = now;
     last_port_reroll_ms_ = now;
     last_direct_probe_ms_ = 0;
+    fullcone_probe_start_ms_ = now;
     last_fullcone_probe_ms_ = 0;
     first_promoted_ms_ = 0;
     // Apply stagger delay on symmetric/pool side so Cone opens pinholes first,
@@ -1146,6 +1227,17 @@ void PunchRuntime::TriggerLinearFallback(int64_t now) {
   prewarm_remaining_ = 0;
   phase_started_ms_ = now;
   v2_cursor_ = 0;
+  anchor_weighted_slot_ = 0;
+  anchor_primary_port_cursor_ = 0;
+  anchor_secondary_cursor_ = 0;
+  anchor_wave_completed_at_ms_ = 0;
+  // Remember that this (local_ip -> peer_ip) pair fell back from linear to
+  // random so subsequent multi-NIC rotations never waste another 5s re-running
+  // a false-linear probe window.
+  const std::string pair_key = Ip(base_) + "->" + peer_ip_;
+  if (!pair_key.empty()) {
+    linear_fallback_pairs_.insert(pair_key);
+  }
   RefreshDiagnosticsStage("random-fallback");
   LOG_INFO("ICE punch v2 session={:016x} event=linear-to-random-fallback role={}",
            log_id_, local_role_);
@@ -1190,12 +1282,16 @@ void PunchRuntime::RotateEphemeralPool(int64_t now) {
 
 void PunchRuntime::RerollRandomPorts(int64_t now) {
   last_port_reroll_ms_ = now;
+  anchor_wave_completed_at_ms_ = 0;
   auto random_ports = (local_role_ == "anchor")
                           ? SampleV2AnchorPorts(/*is_reroll=*/true)
                           : SampleV2Ports(v2_target_port_count_);
   if (!random_ports.empty()) {
     ports_ = std::move(random_ports);
     v2_cursor_ = 0;
+    anchor_weighted_slot_ = 0;
+    anchor_primary_port_cursor_ = 0;
+    anchor_secondary_cursor_ = 0;
     LOG_DEBUG("ICE punch v2 session={:016x} event=reroll-ports count={}",
               log_id_, ports_.size());
   }
@@ -1458,13 +1554,17 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
     }
 
     ports_.clear();
+    const std::string next_pair_key = next_local_ip + "->" + peer_ip_;
+    const bool skip_remembered_linear =
+        linear_fallback_pairs_.count(next_pair_key) > 0;
     uint16_t peer_base_port = nice_address_get_port(&peer_endpoint_);
     if (local_role_ == "direct") {
       ports_.push_back(peer_base_port);
       v2_desired_sockets_ = 1;
     } else if (local_role_ == "anchor") {
       v2_desired_sockets_ = 1;
-      if (strategy_ == PunchStrategy::ConeLinear && v2_linear_port_count_ > 0) {
+      if (strategy_ == PunchStrategy::ConeLinear && v2_linear_port_count_ > 0 &&
+          !skip_remembered_linear) {
         in_linear_phase_ = true;
         if (refresh_base_port_hook_) {
           if (const auto fresh = refresh_base_port_hook_(); fresh && *fresh) {
@@ -1483,7 +1583,8 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
         ports_ = SampleV2AnchorPorts();
       }
     } else if (local_role_ == "pool") {
-      if (strategy_ == PunchStrategy::ConeLinear && v2_linear_port_count_ > 0) {
+      if (strategy_ == PunchStrategy::ConeLinear && v2_linear_port_count_ > 0 &&
+          !skip_remembered_linear) {
         in_linear_phase_ = true;
         v2_pool_target_sockets_ = std::min<uint32_t>(30u, v2_pool_size_);
       } else {
@@ -1541,6 +1642,12 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
       if (base_ep.id) endpoints_.push_back(base_ep);
     }
     v2_cursor_ = 0;
+    v2_pair_epochs_spent_ = 0;
+    anchor_weighted_slot_ = 0;
+    anchor_primary_port_cursor_ = 0;
+    anchor_secondary_cursor_ = 0;
+    anchor_waves_completed_ = 0;
+    anchor_wave_completed_at_ms_ = 0;
     phase_started_ms_ = now;
     last_pool_rotate_ms_ = now;
     last_port_reroll_ms_ = now;
@@ -1566,6 +1673,7 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
 
 void PunchRuntime::AdvanceV2Epoch(int64_t now, bool swap_cone_roles) {
   ++v2_epoch_index_;
+  ++v2_pair_epochs_spent_;
   prewarm_remaining_ = 0;
   prewarm_total_ = 0;
   epoch_started_ms_ = now;
@@ -1583,10 +1691,17 @@ void PunchRuntime::AdvanceV2Epoch(int64_t now, bool swap_cone_roles) {
   LOG_DEBUG("ICE punch v2 session={:016x} event=epoch-advance epoch={} role={}",
             log_id_, v2_epoch_index_ + 1, local_role_);
 
-  // Multi-NIC deterministic pair rotation: if the host has multiple candidate
-  // NIC pairs (e.g., VPN overlay + physical Ethernet/Wi-Fi), cycle through them
-  // across epochs instead of getting stuck on a dead or restricted interface.
-  if (RotateV2CandidatePair(now)) {
+  // Give the top-ranked preferred NIC 2 consecutive epochs of stickiness in
+  // ConeRandom before rotating to a secondary/VPN NIC so birthday probing is
+  // not prematurely interrupted by a dead or restricted secondary adapter.
+  const bool is_preferred_nic =
+      (!preferred_local_ip_.empty() &&
+       snapshot_.local_ip == preferred_local_ip_) ||
+      snapshot_.nic_cost <= 20u;
+  if (!ShouldHoldPreferredPairOnEpoch(v2_pair_index_, strategy_,
+                                      v2_pair_epochs_spent_,
+                                      is_preferred_nic) &&
+      RotateV2CandidatePair(now)) {
     return;
   }
 
@@ -1682,6 +1797,7 @@ void PunchRuntime::Stop(const std::string& reason, bool notify,
     strat = diag_.strategy.empty() ? "none" : diag_.strategy;
     elapsed_ms = diag_.elapsed_ms;
   }
+  (void)elapsed_ms;
   LOG_INFO(
       "ICE punch session={:016x} event=stop reason={} v2={} strategy={} "
       "local_nat={}/{} remote_nat={}/{} pair_idx={} peer_ips={} dyn_ips={} "
@@ -1756,14 +1872,28 @@ bool PunchRuntime::Tick(int64_t now) {
     }
     if (!draining_) {
       // 0. FullCone single-packet short-circuit window management:
-      // If promoted during the 350-400ms window, skip spinning up the full socket pool.
-      // Otherwise expand into the full ephemeral pool once the window elapses.
+      // Socket #0 probes immediately at T+0 while OpenIncrementalV2Sockets
+      // pre-opens the rest of the local UDP socket pool in parallel (no sendto
+      // on sockets #1..N until the window ends). If promoted during the window,
+      // close unneeded pre-opened sockets; otherwise release the pre-opened
+      // pool immediately at T+250ms with zero allocation stall.
       if (fullcone_probe_active_) {
         if (promoted_ > 0) {
           fullcone_probe_active_ = false;
+          v2_desired_sockets_ = static_cast<uint32_t>(promoted_);
+          for (auto it = endpoints_.begin(); it != endpoints_.end();) {
+            if (it->extra && !it->promoted) {
+              nice_agent_punch_close_endpoint(agent_, stream_, 1, epoch_,
+                                              it->id);
+              it = endpoints_.erase(it);
+            } else {
+              ++it;
+            }
+          }
           std::lock_guard<std::mutex> lock(diag_mutex_);
           diag_.fullcone_short_circuit_used = true;
-        } else if (now >= probe_start_at_ms_ + fullcone_probe_window_ms_) {
+        } else if (now >=
+                   fullcone_probe_start_ms_ + fullcone_probe_window_ms_) {
           fullcone_probe_active_ = false;
           v2_desired_sockets_ = v2_pool_target_sockets_;
           last_pool_rotate_ms_ = now;
@@ -1771,8 +1901,8 @@ bool PunchRuntime::Tick(int64_t now) {
           RefreshDiagnosticsStage(in_linear_phase_ ? "linear" : "probing");
           LOG_DEBUG(
               "ICE punch v2 session={:016x} event=fullcone-short-circuit-miss "
-              "expanding_pool={}",
-              log_id_, v2_desired_sockets_);
+              "preopened_sockets={} target_pool={}",
+              log_id_, endpoints_.size(), v2_desired_sockets_);
         }
       }
       // 1. 5s automatic Linear -> Random fallback
@@ -1799,11 +1929,24 @@ bool PunchRuntime::Tick(int64_t now) {
         RotateEphemeralPool(now);
       }
       // 4. Incremental non-blocking socket allocation for pool/rotation
+      // (also runs during fullcone_probe_active_ to pre-open local UDP sockets
+      // before T+v2_stagger_ms_ without sending packets on them yet).
       OpenIncrementalV2Sockets(now);
-      // 5. Periodic 60s random target port re-roll
-      if (!in_linear_phase_ &&
-          (local_role_ == "anchor" || local_role_ == "dual-random") &&
-          now >= last_port_reroll_ms_ + v2_port_reroll_ms_) {
+      // 5. Wave-driven non-overlapping Anchor port reroll in ConeRandom
+      // (rerolls immediately after 1 complete primary sweep + 1xRTT drain
+      // buffer to eliminate zero-entropy repetition), plus periodic timer
+      // fallback for dual-random / non-wave roles.
+      if (!in_linear_phase_ && local_role_ == "anchor" &&
+          strategy_ == PunchStrategy::ConeRandom &&
+          anchor_wave_completed_at_ms_ > 0) {
+        const int64_t rtt_drain_ms =
+            ComputeAnchorWaveRerollDelayMs(control_rtt_ms());
+        if (now >= anchor_wave_completed_at_ms_ + rtt_drain_ms) {
+          RerollRandomPorts(now);
+        }
+      } else if (!in_linear_phase_ &&
+                 (local_role_ == "anchor" || local_role_ == "dual-random") &&
+                 now >= last_port_reroll_ms_ + v2_port_reroll_ms_) {
         RerollRandomPorts(now);
       }
       // 6. Epoch rotation with Happy-Eyeballs DirectIpv6 short lead cap (D1):
@@ -1824,28 +1967,20 @@ bool PunchRuntime::Tick(int64_t now) {
         }
         AdvanceV2Epoch(now, /*swap_cone_roles=*/true);
       }
-      // Periodic B6 AIMD zero-ACK rate step-down on high-rate bursts & recovery
+      // Periodic AIMD pacing recovery: never throttle on zero-RX during
+      // birthday probing (zero RX before collision is expected, not congestion;
+      // step-down happens only in UpdateAimdPacing on actual send errors).
       if (last_aimd_check_ms_ == 0) {
         last_aimd_check_ms_ = now;
         aimd_probes_mark_ = probes_tx_;
         aimd_rx_mark_ = probes_rx_ + acks_matched_;
       } else if (now - last_aimd_check_ms_ >= 3500) {
-        const uint32_t sent_delta = probes_tx_ - aimd_probes_mark_;
         const uint32_t rx_delta = (probes_rx_ + acks_matched_) - aimd_rx_mark_;
-        if (rx_delta > 0 && current_aimd_pps_ < v2_probe_pps_) {
-          current_aimd_pps_ = std::min<uint32_t>(
-              v2_probe_pps_, current_aimd_pps_ + 40u);
-          if (budget_) budget_->SetRate(current_aimd_pps_);
-        } else if (rx_delta == 0 && sent_delta >= 700u &&
-                   current_aimd_pps_ > 120u) {
-          current_aimd_pps_ = std::max<uint32_t>(
-              120u, (current_aimd_pps_ * 2u) / 3u);
-          if (budget_) budget_->SetRate(current_aimd_pps_);
-        } else if (consecutive_send_errors_ == 0 &&
-                   current_aimd_pps_ < std::min<uint32_t>(v2_probe_pps_, 200u)) {
-          current_aimd_pps_ = std::min<uint32_t>(
-              std::min<uint32_t>(v2_probe_pps_, 200u),
-              current_aimd_pps_ + 20u);
+        const uint32_t next_pps = ComputeNextAimdPps(
+            current_aimd_pps_, v2_probe_pps_, consecutive_send_errors_,
+            rx_delta);
+        if (next_pps != current_aimd_pps_) {
+          current_aimd_pps_ = next_pps;
           if (budget_) budget_->SetRate(current_aimd_pps_);
         }
         last_aimd_check_ms_ = now;
@@ -1872,7 +2007,8 @@ bool PunchRuntime::Tick(int64_t now) {
         acks_.pop_front();
         continue;
       }
-      if (draining_ || now < probe_start_at_ms_ || endpoints_.empty()) break;
+      if (draining_ || endpoints_.empty()) break;
+      if (!fullcone_probe_active_ && now < probe_start_at_ms_) break;
 
       if (prewarm_remaining_ > 0 && now >= prewarm_deadline_ms_) {
         prewarm_remaining_ = 0;
@@ -1897,14 +2033,18 @@ bool PunchRuntime::Tick(int64_t now) {
       } else if (local_role_ == "anchor") {
         if (ports_.empty()) break;
         chosen_ep = &endpoints_[0];
-        const size_t total = ports_.size() * ip_count;
-        const size_t slot = v2_cursor_ % total;
-        // Interleave across all known peer egress IPs so multi-egress
-        // enterprise NATs receive pinholes concurrently from packet 0.
-        const size_t ip_idx = slot % ip_count;
-        const size_t port_idx = (slot / ip_count) % ports_.size();
-        to = Address(peer_ip_at(ip_idx), ports_[port_idx]);
+        const auto slot = SelectAnchorWeightedTarget(
+            ip_count, ports_.size(), anchor_weighted_slot_,
+            anchor_primary_port_cursor_, anchor_secondary_cursor_);
+        to = Address(peer_ip_at(slot.ip_index), ports_[slot.port_index]);
         ++v2_cursor_;
+        if (slot.primary_wave_completed) {
+          ++anchor_waves_completed_;
+          if (!in_linear_phase_ && strategy_ == PunchStrategy::ConeRandom &&
+              anchor_wave_completed_at_ms_ == 0) {
+            anchor_wave_completed_at_ms_ = now;
+          }
+        }
       } else if (local_role_ == "pool") {
         if (fullcone_probe_active_) {
           const int64_t interval = std::max<int64_t>(
@@ -2309,17 +2449,11 @@ std::vector<uint16_t> PunchRuntime::SampleV2AnchorPorts(bool is_reroll) {
     out.insert(out.begin(), peer_base);
   }
 
-  // Conntrack-safe & rotation-aligned multi-IP sweep budget: keep total
-  // (peer_ip x port) pairs per sweep <= 750 when probing multiple egress IPs so
-  // one full sweep finishes within <= 3.75s (< 8s pool rotation) without
-  // overflowing 512-entry home-router/CGNAT conntrack tables.
-  const size_t ip_cnt = std::max<size_t>(1u, peer_ips_.size());
-  const size_t per_ip_budget =
-      (ip_cnt > 1)
-          ? std::max<size_t>(120u,
-                             std::min<size_t>(v2_target_port_count_,
-                                              750u / ip_cnt))
-          : static_cast<size_t>(v2_target_port_count_);
+  // Preserve full per-wave target port budget on the primary egress IP even
+  // when multiple peer egress IPs exist: Anchor uses 3:1 weighted scheduling
+  // (75% primary, 25% secondary), so shrinking the primary port pool to
+  // 750/ip_cnt would unnecessarily halve birthday collision density.
+  const size_t per_ip_budget = static_cast<size_t>(v2_target_port_count_);
 
   std::set<uint16_t> exclude = known_remote_ports_;
   exclude.insert(out.begin(), out.end());

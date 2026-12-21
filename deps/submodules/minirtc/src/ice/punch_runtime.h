@@ -89,6 +89,12 @@ struct PunchRuntimeOptions {
   // Mid-session dead direct-pair recovery: ignore the initial selected direct
   // pair snapshot until a fresh replacement direct pair is promoted.
   bool ignore_existing_direct_pair = false;
+  // True once a verified DTLS/relay path is already established so transient
+  // NICE_COMPONENT_STATE_CONNECTED during direct recheck never stalls prepare.
+  bool relay_established = false;
+  // Optional cached preferred local IPv4 NIC from NatProfileCache for 2-epoch
+  // stickiness on multi-NIC hosts.
+  std::string preferred_local_ip;
 };
 
 // Owned by IceAgent; constructed/used/stopped only on its Nice main context.
@@ -121,6 +127,26 @@ class PunchRuntime {
   bool local_udp_blocked() const;
   bool peer_udp_blocked() const;
   bool stopped() const { return stopped_; }
+  uint32_t probes_tx() const { return probes_tx_; }
+
+  // Pure scheduling helpers used by PunchRuntime and covered directly by
+  // unit tests.
+  struct AnchorTargetSlot {
+    size_t ip_index = 0;
+    size_t port_index = 0;
+    bool primary_wave_completed = false;
+  };
+  static AnchorTargetSlot SelectAnchorWeightedTarget(
+      size_t ip_count, size_t port_count, size_t& weighted_slot,
+      size_t& primary_port_cursor, size_t& secondary_cursor);
+  static int64_t ComputeAnchorWaveRerollDelayMs(uint32_t control_rtt_ms);
+  static uint32_t ComputeNextAimdPps(uint32_t current_pps, uint32_t target_pps,
+                                     uint32_t consecutive_send_errors,
+                                     uint32_t rx_delta);
+  static bool ShouldHoldPreferredPairOnEpoch(size_t pair_index,
+                                             PunchStrategy strategy,
+                                             uint32_t epochs_spent_on_pair,
+                                             bool is_preferred_nic);
 
  private:
   void InitNegotiation();
@@ -189,6 +215,7 @@ class PunchRuntime {
   const bool allow_stable_pair_ = false;
   const bool v2_enabled_ = false;
   const bool standalone_ = false;
+  const bool relay_established_ = false;
   const bool double_nat_detected_ = false;
   const uint8_t detected_nat_hops_ = 0;
   bool v2_plan_ = false;
@@ -205,6 +232,7 @@ class PunchRuntime {
   punch::Keys keys_;
   punch::Id generation_{}, round_{};
   std::string selected_local_ip_;
+  std::string preferred_local_ip_;
   PunchMappingSnapshot snapshot_;
   std::vector<PunchMappingSnapshot> snapshots_;
   PunchTcpHelloInfo local_tcp_info_;
@@ -255,21 +283,23 @@ class PunchRuntime {
   bool in_linear_phase_ = false;
   int peer_port_step_ = 0;
   int peer_port_jitter_ = 0;
-  uint32_t v2_pool_size_ = 150;
-  uint32_t v2_target_port_count_ = 500;
+  uint32_t v2_pool_size_ = 300;
+  uint32_t v2_target_port_count_ = 640;
   uint32_t v2_linear_port_count_ = 50;
-  uint32_t v2_probe_pps_ = 200;
+  uint32_t v2_probe_pps_ = 360;
   uint32_t v2_epoch_ms_ = 8000;
-  uint32_t v2_pool_rotate_ms_ = 8000;
-  uint32_t v2_port_reroll_ms_ = 6000;
+  uint32_t v2_pool_rotate_ms_ = 5000;
+  uint32_t v2_port_reroll_ms_ = 5000;
   uint32_t v2_linear_fallback_ms_ = 5000;
-  uint32_t v2_stagger_ms_ = 600;
+  uint32_t v2_stagger_ms_ = 250;
   uint32_t v2_swap_epochs_ = 5;
   uint32_t v2_verify_timeout_ms_ = 5000;
   uint32_t v2_probe_packet_budget_ = 30000;
   uint32_t v2_promoted_limit_ = 8;
   uint32_t v2_epoch_index_ = 0;
+  uint32_t v2_pair_epochs_spent_ = 0;
   size_t v2_pair_index_ = 0;
+  std::set<std::string> linear_fallback_pairs_;
   uint32_t dynamic_peer_ips_learned_ = 0;
   punch::Json local_hello_;
   punch::Json remote_hello_;
@@ -280,7 +310,12 @@ class PunchRuntime {
   size_t v2_linear_cross_wave_ = 0;
   size_t v2_pba_core_ports_ = 0;
   size_t v2_cursor_ = 0;
-  uint32_t current_aimd_pps_ = 200;
+  size_t anchor_weighted_slot_ = 0;
+  size_t anchor_primary_port_cursor_ = 0;
+  size_t anchor_secondary_cursor_ = 0;
+  uint32_t anchor_waves_completed_ = 0;
+  int64_t anchor_wave_completed_at_ms_ = 0;
+  uint32_t current_aimd_pps_ = 360;
   uint32_t consecutive_send_errors_ = 0;
   uint32_t aimd_probes_mark_ = 0;
   uint32_t aimd_rx_mark_ = 0;
@@ -295,7 +330,8 @@ class PunchRuntime {
   NatFilterType local_nat_filter_ = NatFilterType::Unknown;
   NatFilterType peer_nat_filter_ = NatFilterType::Unknown;
   bool fullcone_probe_active_ = false;
-  uint32_t fullcone_probe_window_ms_ = 350;
+  uint32_t fullcone_probe_window_ms_ = 250;
+  int64_t fullcone_probe_start_ms_ = 0;
   int64_t last_fullcone_probe_ms_ = 0;
   uint32_t rewrite_replies_sent_ = 0;
   size_t prewarm_remaining_ = 0;

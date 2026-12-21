@@ -526,6 +526,7 @@ void TestNatProfileCachePersistenceAndStunPrioritization() {
     p.known_egress_ips = {"203.0.113.10", "192.168.1.1"};  // private filtered
     p.working_stun_servers = {"192.0.2.30:3478"};
     p.preferred_local_ip = "192.168.255.10";
+    p.preferred_egress_ip = "203.0.113.10";
     writer.MergeAndStore(p, t0);
     assert(writer.Size() == 1);
   }
@@ -542,13 +543,16 @@ void TestNatProfileCachePersistenceAndStunPrioritization() {
     assert(hit->working_stun_servers.size() == 1 &&
            hit->working_stun_servers[0] == "192.0.2.30:3478");
     assert(hit->preferred_local_ip == "192.168.255.10");
+    assert(hit->preferred_egress_ip == "203.0.113.10");
     assert(hit->hit_count == 1);
 
-    // Merge a newly observed public egress IP; invalid preferred_local_ip ignored.
+    // Merge a newly observed public egress IP; invalid preferred_local_ip and
+    // private preferred_egress_ip must be ignored.
     NatGatewayProfile upd;
     upd.fingerprint = fp1;
     upd.known_egress_ips = {"203.0.113.11"};
     upd.preferred_local_ip = "not-an-ip";
+    upd.preferred_egress_ip = "192.168.1.99";
     reader.MergeAndStore(upd, t0 + 10000);
     const auto hit2 = reader.Lookup(fp1, t0 + 12000);
     assert(hit2.has_value());
@@ -556,10 +560,27 @@ void TestNatProfileCachePersistenceAndStunPrioritization() {
     assert(hit2->known_egress_ips[0] == "203.0.113.11");
     assert(hit2->known_egress_ips[1] == "203.0.113.10");
     assert(hit2->preferred_local_ip == "192.168.255.10");
+    assert(hit2->preferred_egress_ip == "203.0.113.10");
+
+    // Updating preferred_egress_ip to a winning public IP promotes it to index 0
+    // of known_egress_ips and persists across cache reload.
+    NatGatewayProfile win_upd;
+    win_upd.fingerprint = fp1;
+    win_upd.preferred_egress_ip = "203.0.113.10";
+    reader.MergeAndStore(win_upd, t0 + 13000);
+    {
+      NatProfileCache reloader(tmp_path);
+      const auto hit3 = reloader.Lookup(fp1, t0 + 14000);
+      assert(hit3.has_value());
+      assert(hit3->preferred_egress_ip == "203.0.113.10");
+      assert(hit3->known_egress_ips.size() == 2);
+      assert(hit3->known_egress_ips[0] == "203.0.113.10");
+      assert(hit3->known_egress_ips[1] == "203.0.113.11");
+    }
 
     // 7-day TTL expiry evicts stale profile.
     const auto expired =
-        reader.Lookup(fp1, t0 + 10000 + NatProfileCache::kDefaultTtlMs + 1);
+        reader.Lookup(fp1, t0 + 13000 + NatProfileCache::kDefaultTtlMs + 1);
     assert(!expired.has_value());
     assert(reader.Size() == 0);
 

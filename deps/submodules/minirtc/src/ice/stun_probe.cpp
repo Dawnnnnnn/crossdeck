@@ -1468,9 +1468,10 @@ CrossSocketStepResult ProbeCrossSocketStep(
   }
   if (candidates.empty()) return result;
 
-  // Always allocate 3 fresh sequential sockets held open simultaneously so OS
-  // gives distinct ephemeral ports and deltas are uncontaminated by stale state.
-  constexpr size_t kNeedSockets = 3u;
+  // Always allocate 4 fresh sequential sockets held open simultaneously so OS
+  // gives distinct ephemeral ports and yields m=3 step deltas for consensus,
+  // eliminating false-positive linear classification on random symmetric NATs.
+  constexpr size_t kNeedSockets = 4u;
 
   std::vector<ScopedSocket> held_sockets;
   held_sockets.reserve(kNeedSockets);

@@ -1005,6 +1005,11 @@ void NatProfileCache::LoadLocked(int64_t now_ms) {
       if (!pref_ip.empty() && IsValidIpv4Text(pref_ip)) {
         p.preferred_local_ip = pref_ip;
       }
+      const std::string pref_egress =
+          item.value("preferred_egress_ip", std::string{});
+      if (!pref_egress.empty() && IsPublicIpv4ForPrediction(pref_egress)) {
+        p.preferred_egress_ip = pref_egress;
+      }
       entries_[p.fingerprint] = std::move(p);
       if (entries_.size() >= kMaxProfiles) break;
     }
@@ -1054,6 +1059,7 @@ void NatProfileCache::SaveLocked() const {
         {"egress_ips", p.known_egress_ips},
         {"working_stun", p.working_stun_servers},
         {"preferred_local_ip", p.preferred_local_ip},
+        {"preferred_egress_ip", p.preferred_egress_ip},
         {"updated_at_ms", p.updated_at_ms},
         {"hit_count", p.hit_count},
     });
@@ -1129,6 +1135,18 @@ void NatProfileCache::MergeAndStore(const NatGatewayProfile& update,
   if (!update.preferred_local_ip.empty() &&
       IsValidIpv4Text(update.preferred_local_ip)) {
     dst.preferred_local_ip = update.preferred_local_ip;
+  }
+  if (!update.preferred_egress_ip.empty() &&
+      IsPublicIpv4ForPrediction(update.preferred_egress_ip)) {
+    dst.preferred_egress_ip = update.preferred_egress_ip;
+    // Keep the winning public egress IP at index 0 of known_egress_ips so
+    // reconnects prioritize it first without breaking multi-egress discovery.
+    std::vector<std::string> prioritized;
+    AppendUniqueBounded(prioritized, dst.preferred_egress_ip, 16);
+    for (const auto& ip : dst.known_egress_ips) {
+      if (IsPublicIpv4ForPrediction(ip)) AppendUniqueBounded(prioritized, ip, 16);
+    }
+    dst.known_egress_ips = std::move(prioritized);
   }
   dst.updated_at_ms = now_ms > 0 ? now_ms : update.updated_at_ms;
   PruneLocked(now_ms);

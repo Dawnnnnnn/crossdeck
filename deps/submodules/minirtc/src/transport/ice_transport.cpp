@@ -353,6 +353,12 @@ IceTransport::IceTransport(
       on_ice_status_change_(on_ice_status_change),
       user_data_(user_data) {
   receiver_rtt_ssrc_ = GenerateUniqueSsrc();
+  if (!offer_peer_) {
+    // Stagger Answer-side periodic relay-to-P2P upgrade probes by +5s relative
+    // to Offer so both sides do not simultaneously launch conflicting Hello
+    // rounds while on relay.
+    route_quality_monitor_.SetPeriodicUpgradeInitialOffsetMs(5000);
+  }
 }
 
 IceTransport::~IceTransport() {
@@ -745,7 +751,11 @@ void IceTransport::ApplyRouteAction(const RouteAction& action) {
                  action.reason);
         ice_agent_->SetRelayFallbackMode(0);
       }
-      ice_agent_->RestartP2pPunch(/*force=*/!is_periodic);
+      const int rc = ice_agent_->RestartP2pPunch(/*force=*/!is_periodic);
+      if (is_periodic && rc == 1) {
+        const int64_t now_ms = clock_ ? clock_->CurrentTimeUs() / 1000 : 0;
+        route_quality_monitor_.OnPeriodicUpgradeSkipped(now_ms, 4000);
+      }
       break;
     }
     case RouteActionType::None:

@@ -62,6 +62,8 @@ class PunchNegotiation {
     const uint32_t rtt = control_rtt_ms();
     return offer_ ? std::min<uint32_t>(rtt / 2u, 500u) : 0u;
   }
+  State state() const { return state_; }
+  bool entered_probing() const { return entered_probing_; }
  private:
   void SetState(State next);
   bool Emit(const punch::Bytes& bytes);
@@ -71,6 +73,7 @@ class PunchNegotiation {
   void BeginPreparation(int64_t now_ms);
   void FinishPreparation(int64_t now_ms);
   bool offer_;
+  bool entered_probing_ = false;
   punch::Id generation_, round_{};
   punch::Key tx_{}, rx_{};
   Hooks hooks_;

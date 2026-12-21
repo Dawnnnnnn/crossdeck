@@ -92,6 +92,14 @@ class RouteQualityMonitor {
   void SetAvailableRelays(bool has_udp_relay, bool has_tcp_tls_relay);
   RouteAction SetManualPreference(RoutePreference pref, int64_t now_ms);
   RouteAction OnSample(const RouteQualitySample& sample);
+  // Called when a periodic-upgrade probe was skipped because an active P2P
+  // punch/rebind probe was already in flight: rolls back the exponential
+  // backoff step and schedules a short retry (default 4s) instead of waiting
+  // 30s-120s.
+  void OnPeriodicUpgradeSkipped(int64_t now_ms, int64_t retry_delay_ms = 4000);
+  // Optional stagger offset (ms) added to the first periodic relay-to-P2P
+  // upgrade trigger (e.g. +5000ms on Answer side to prevent dual-side conflict).
+  void SetPeriodicUpgradeInitialOffsetMs(int64_t offset_ms);
   void Reset(int64_t now_ms);
   RouteMonitorSnapshot Snapshot() const;
 
@@ -121,6 +129,7 @@ class RouteQualityMonitor {
   int64_t last_rx_activity_ms_ = 0;
   int64_t next_periodic_relay_upgrade_ms_ = 0;
   uint32_t periodic_upgrade_backoff_count_ = 0;
+  int64_t periodic_upgrade_initial_offset_ms_ = 0;
   double baseline_rtt_ms_ = -1.0;
   uint32_t baseline_rtt_samples_ = 0;
 

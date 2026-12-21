@@ -257,7 +257,8 @@ void RouteQualityMonitor::OnRouteChanged(RouteTier actual_tier, int64_t now_ms,
     periodic_upgrade_backoff_count_ = 0;
     next_periodic_relay_upgrade_ms_ =
         config_.relay_periodic_upgrade_ms > 0
-            ? (now_ms + config_.relay_periodic_upgrade_ms)
+            ? (now_ms + config_.relay_periodic_upgrade_ms +
+               periodic_upgrade_initial_offset_ms_)
             : 0;
   }
   seen_rx_on_current_route_ = false;
@@ -517,6 +518,32 @@ RouteAction RouteQualityMonitor::OnSample(const RouteQualitySample& sample) {
   }
 
   return {RouteActionType::None, current_tier_, ""};
+}
+
+void RouteQualityMonitor::OnPeriodicUpgradeSkipped(int64_t now_ms,
+                                                   int64_t retry_delay_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if ((current_tier_ != RouteTier::RelayUdp &&
+       current_tier_ != RouteTier::RelayTcpTls) ||
+      degrade_count_ != 0 || config_.relay_periodic_upgrade_ms <= 0) {
+    return;
+  }
+  if (periodic_upgrade_backoff_count_ > 0) {
+    --periodic_upgrade_backoff_count_;
+  }
+  if (recovery_probe_count_ > 0) {
+    --recovery_probe_count_;
+  }
+  const int64_t clamped_delay = (std::max<int64_t>)(
+      1000, (std::min<int64_t>)(retry_delay_ms,
+                                config_.relay_periodic_upgrade_ms));
+  next_periodic_relay_upgrade_ms_ = now_ms + clamped_delay;
+}
+
+void RouteQualityMonitor::SetPeriodicUpgradeInitialOffsetMs(int64_t offset_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  periodic_upgrade_initial_offset_ms_ =
+      (std::max<int64_t>)(0, (std::min<int64_t>)(offset_ms, 30000));
 }
 
 void RouteQualityMonitor::Reset(int64_t now_ms) {

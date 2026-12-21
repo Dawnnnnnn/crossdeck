@@ -51,7 +51,7 @@ void PunchNegotiation::Pending(Kind kind, const Bytes& bytes, int64_t now) {
   pending_ = bytes;
   pending_kind_ = kind;
   retries_ = 0;
-  retry_at_ = now + 250;
+  retry_at_ = now + 150;
   Emit(bytes);
 }
 bool PunchNegotiation::Begin(const Json& hello, int64_t now, int64_t deadline) {
@@ -74,8 +74,13 @@ bool PunchNegotiation::Begin(const Json& hello, int64_t now, int64_t deadline) {
 }
 void PunchNegotiation::Stop(const std::string& reason, bool notify) {
   if (state_ == State::Stopped) return;
+  // Wire Cancel payload strictly enforces protocol-known reasons; map local
+  // diagnostic reasons (e.g. "negotiation-timeout") to "timeout" on wire for
+  // full backwards compatibility with legacy peers.
+  const std::string wire_reason =
+      (reason == "negotiation-timeout") ? "timeout" : reason;
   if (notify && !IsZero(round_) && attempts_ < limit_)
-    Emit(Make(Kind::Cancel, {{"reason", reason}}));
+    Emit(Make(Kind::Cancel, {{"reason", wire_reason}}));
   SetState(State::Stopped);
   pending_.clear();
   OPENSSL_cleanse(tx_.data(), tx_.size());
@@ -102,7 +107,9 @@ void PunchNegotiation::Tick(int64_t now) {
     return;
   }
   if (pending_.empty() || now < retry_at_) return;
-  constexpr int waits[] = {450, 800, 1200, 1800, 2000};
+  // Accelerated early retransmit ladder (150ms initial -> 250/400/700/1100/1600ms)
+  // so transient TURN packet loss recovers within <1s instead of stalling 8.5s.
+  constexpr int waits[] = {250, 400, 700, 1100, 1600};
   constexpr uint32_t kMaxRetries =
       static_cast<uint32_t>(sizeof(waits) / sizeof(waits[0])) + 1u;
   if (retries_ >= kMaxRetries) {
@@ -112,8 +119,9 @@ void PunchNegotiation::Tick(int64_t now) {
     // window and original deadline; never allocate or send more on this timer.
     if (pending_kind_ == Kind::Hello) {
       pending_.clear();
-    } else
-      Stop("timeout");
+    } else {
+      Stop(entered_probing_ ? "timeout" : "negotiation-timeout");
+    }
     return;
   }
   // Retransmit the original HELLO with PREPARE: otherwise a lost first HELLO
@@ -127,6 +135,7 @@ void PunchNegotiation::Tick(int64_t now) {
 }
 void PunchNegotiation::Start(int64_t now) {
   if (state_ == State::Probing || state_ == State::Stopped) return;
+  entered_probing_ = true;
   SetState(State::Probing);
   if (hooks_.start) hooks_.start(round_, plan_, now);
 }

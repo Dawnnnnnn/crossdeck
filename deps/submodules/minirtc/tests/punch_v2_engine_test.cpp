@@ -9,6 +9,7 @@
 #include "punch_config.h"
 #include "punch_coordinator.h"
 #include "punch_protocol.h"
+#include "punch_runtime.h"
 #include "punch_scheduler.h"
 
 #undef NDEBUG
@@ -162,9 +163,10 @@ void TestAllNineNatMatrixAndRoleSwap() {
   // 4. Cone <-> Random
   auto p_cr = MakePunchPlanV2(h_cone_a, h_rand_b);
   assert(p_cr && (*p_cr)["strategy"] == "cone-random");
-  assert((*p_cr)["pool_size"] == 150 && (*p_cr)["target_port_count"] == 500);
-  assert((*p_cr)["pool_rotate_ms"] == 8000 && (*p_cr)["stagger_ms"] == 600);
-  assert((*p_cr)["port_reroll_ms"] == 6000);
+  assert((*p_cr)["pool_size"] == 300 && (*p_cr)["target_port_count"] == 640);
+  assert((*p_cr)["probe_pps"] == 360);
+  assert((*p_cr)["pool_rotate_ms"] == 5000 && (*p_cr)["stagger_ms"] == 250);
+  assert((*p_cr)["port_reroll_ms"] == 5000);
 
   // 5. Linear <-> Linear (Symmetric <-> Symmetric!)
   auto p_ll = MakePunchPlanV2(h_lin_a, h_lin_b);
@@ -899,7 +901,7 @@ void TestPrflxDeltaPortPrediction() {
 void TestDualStackIpv6DoesNotStarveIpv4() {
   const int64_t now = 300000;
   auto cfg = MakeV2Config();
-  assert(cfg.v2_probe_pps == 200);
+  assert(cfg.v2_probe_pps == 360);
 
   // Dual-stack host (e.g. Windows 11 SLAAC + DHCPv6 + RFC 4941 temporary IPv6):
   // 4 Global IPv6 addresses (NatType::None, rank 0) + 1 IPv4 Cone (rank 1)
@@ -1012,7 +1014,7 @@ void TestDualStackIpv6DoesNotStarveIpv4() {
   assert((*plan)["addr_family"].get<int>() == 4);
   assert((*plan)["offer_role"].get<std::string>() == "anchor");
   assert((*plan)["answer_role"].get<std::string>() == "pool");
-  assert((*plan)["probe_pps"].get<uint32_t>() == 200);
+  assert((*plan)["probe_pps"].get<uint32_t>() == 360);
   assert(plan->contains("answer_extra_ips"));
   assert((*plan)["answer_extra_ips"].size() == 2);
 }
@@ -1586,20 +1588,28 @@ void TestFastUpgradeSingleStunPenaltyPbaBlockAndLegacyCompat() {
     assert(excl.count(p) == 1);
   }
 
-  // 3. Backward-compatible negotiation between new defaults (epoch=8s, reroll=6s,
-  //    stag=600ms) and legacy v1.7.x defaults (epoch=20s, reroll=20s, stag=2s).
+  // 3. Backward-compatible negotiation between new high-density defaults
+  //    (pool=300, ports=640, pps=360, epoch=8s, rot=5s, reroll=5s, stag=250ms)
+  //    and legacy v1.7.13-14 defaults (pool=150, ports=500, pps=200,
+  //    epoch=8s/20s, rot=8s/10s, reroll=6s/20s, stag=600ms/2s).
   PunchConfig new_cfg = MakeV2Config();
+  assert(new_cfg.v2_pool_size == 300);
+  assert(new_cfg.v2_target_port_count == 640);
+  assert(new_cfg.v2_probe_pps == 360);
   assert(new_cfg.v2_epoch_duration_ms == 8000);
-  assert(new_cfg.v2_pool_rotate_ms == 8000);
-  assert(new_cfg.v2_port_reroll_ms == 6000);
-  assert(new_cfg.v2_stagger_delay_ms == 600);
+  assert(new_cfg.v2_pool_rotate_ms == 5000);
+  assert(new_cfg.v2_port_reroll_ms == 5000);
+  assert(new_cfg.v2_stagger_delay_ms == 250);
   assert(new_cfg.Validate());
 
   PunchConfig legacy_cfg = MakeV2Config();
+  legacy_cfg.v2_pool_size = 150;
+  legacy_cfg.v2_target_port_count = 500;
+  legacy_cfg.v2_probe_pps = 200;
   legacy_cfg.v2_epoch_duration_ms = 20000;
-  legacy_cfg.v2_pool_rotate_ms = 10000;
-  legacy_cfg.v2_port_reroll_ms = 20000;
-  legacy_cfg.v2_stagger_delay_ms = 2000;
+  legacy_cfg.v2_pool_rotate_ms = 8000;
+  legacy_cfg.v2_port_reroll_ms = 6000;
+  legacy_cfg.v2_stagger_delay_ms = 600;
 
   auto cone_snap =
       MakeSnap(201, "192.168.0.104", 52934, "fcone", "198.51.100.142",
@@ -1610,12 +1620,112 @@ void TestFastUpgradeSingleStunPenaltyPbaBlockAndLegacyCompat() {
   assert(h_new.has_value() && h_old.has_value());
   auto plan = MakePunchPlanV2(*h_new, *h_old, 0, 0);
   assert(plan.has_value());
+  assert((*plan)["pool_size"].get<uint32_t>() == 150);
+  assert((*plan)["target_port_count"].get<uint32_t>() == 500);
+  assert((*plan)["probe_pps"].get<uint32_t>() == 200);
   assert((*plan)["epoch_ms"].get<uint32_t>() == 8000);
-  assert((*plan)["pool_rotate_ms"].get<uint32_t>() == 8000);
-  assert((*plan)["port_reroll_ms"].get<uint32_t>() == 6000);
-  assert((*plan)["stagger_ms"].get<uint32_t>() == 600);
+  assert((*plan)["pool_rotate_ms"].get<uint32_t>() == 5000);
+  assert((*plan)["port_reroll_ms"].get<uint32_t>() == 5000);
+  assert((*plan)["stagger_ms"].get<uint32_t>() == 250);
   assert((*plan)["answer_local"]["ip"].get<std::string>() == "192.168.255.10");
   assert(!ControlPayload(Kind::Prepare, *plan).empty());
+}
+
+void TestHighDensityWeightedEgressWaveRerollAimdAndStickiness() {
+  // 1. High-density birthday defaults negotiate full 300/640/360/5000/5000/250
+  //    between two updated peers and stay strictly within V2Budget bounds.
+  const int64_t now = 600000;
+  PunchConfig cfg = MakeV2Config();
+  auto offer_cone =
+      MakeSnap(301, "192.168.1.10", 50010, "fc", "198.51.100.10",
+               {{"192.0.2.10", 50010}, {"192.0.2.20", 50010}}, now);
+  auto answer_sym =
+      MakeSnap(302, "10.0.0.10", 50020, "fs", "203.0.113.10",
+               {{"192.0.2.10", 41001}, {"192.0.2.20", 58219}}, now);
+  answer_sym.extra_ips = {"203.0.113.11"};
+  auto h_offer = PunchHelloV2({offer_cone}, cfg, 1, now, 180000, offer_cone.local_ip);
+  auto h_answer = PunchHelloV2({answer_sym}, cfg, 1, now, 180000, answer_sym.local_ip);
+  assert(h_offer && h_answer);
+  auto plan = MakePunchPlanV2(*h_offer, *h_answer, 0, 0);
+  assert(plan.has_value());
+  assert((*plan)["strategy"] == "cone-random");
+  assert((*plan)["pool_size"].get<uint32_t>() == 300u);
+  assert((*plan)["target_port_count"].get<uint32_t>() == 640u);
+  assert((*plan)["probe_pps"].get<uint32_t>() == 360u);
+  assert((*plan)["pool_rotate_ms"].get<uint32_t>() == 5000u);
+  assert((*plan)["port_reroll_ms"].get<uint32_t>() == 5000u);
+  assert((*plan)["stagger_ms"].get<uint32_t>() == 250u);
+  assert(!ControlPayload(Kind::Prepare, *plan).empty());
+
+  // 2. 3:1 primary/secondary egress weighting + full 640-port primary wave.
+  {
+    size_t weighted_slot = 0;
+    size_t primary_cursor = 0;
+    size_t secondary_cursor = 0;
+    size_t primary_hits = 0;
+    size_t sec_hits[2] = {0, 0};
+    std::set<size_t> primary_ports_seen;
+    size_t waves_completed = 0;
+    // 2560 slots = 640 * 4 -> 1920 primary (3 full waves of 640) + 640 secondary.
+    for (size_t i = 0; i < 2560; ++i) {
+      const auto slot = PunchRuntime::SelectAnchorWeightedTarget(
+          /*ip_count=*/3, /*port_count=*/640, weighted_slot, primary_cursor,
+          secondary_cursor);
+      if (slot.ip_index == 0) {
+        ++primary_hits;
+        primary_ports_seen.insert(slot.port_index);
+      } else {
+        assert(slot.ip_index == 1 || slot.ip_index == 2);
+        ++sec_hits[slot.ip_index - 1];
+      }
+      if (slot.primary_wave_completed) ++waves_completed;
+    }
+    assert(primary_hits == 1920);
+    assert(sec_hits[0] == 320 && sec_hits[1] == 320);
+    assert(primary_ports_seen.size() == 640);
+    assert(waves_completed == 3);
+  }
+
+  // 3. Wave-driven RTT drain buffer clamping & AIMD zero-RX no self-throttle.
+  assert(PunchRuntime::ComputeAnchorWaveRerollDelayMs(0) == 120);
+  assert(PunchRuntime::ComputeAnchorWaveRerollDelayMs(40) == 80);
+  assert(PunchRuntime::ComputeAnchorWaveRerollDelayMs(180) == 180);
+  assert(PunchRuntime::ComputeAnchorWaveRerollDelayMs(900) == 400);
+
+  // Zero RX + zero send errors at target 360 pps MUST remain 360 pps!
+  assert(PunchRuntime::ComputeNextAimdPps(360, 360, 0, 0) == 360);
+  // After send-error backoff (e.g. 180 pps), recovers smoothly to full 360 pps
+  // without stalling at legacy 200 pps cap.
+  uint32_t pps = 180;
+  for (int i = 0; i < 10; ++i) {
+    pps = PunchRuntime::ComputeNextAimdPps(pps, 360, 0, 0);
+  }
+  assert(pps == 360);
+  // Active send errors pause recovery until cleared.
+  assert(PunchRuntime::ComputeNextAimdPps(180, 360, 2, 0) == 180);
+
+  // 4. Preferred NIC 2-epoch stickiness in ConeRandom + tight m=2/m=3 linear guard.
+  assert(PunchRuntime::ShouldHoldPreferredPairOnEpoch(
+      0, PunchStrategy::ConeRandom, 1, true));
+  assert(!PunchRuntime::ShouldHoldPreferredPairOnEpoch(
+      0, PunchStrategy::ConeRandom, 2, true));
+  assert(!PunchRuntime::ShouldHoldPreferredPairOnEpoch(
+      1, PunchStrategy::ConeRandom, 1, true));
+  assert(!PunchRuntime::ShouldHoldPreferredPairOnEpoch(
+      0, PunchStrategy::ConeLinear, 1, true));
+  assert(!PunchRuntime::ShouldHoldPreferredPairOnEpoch(
+      0, PunchStrategy::ConeRandom, 1, false));
+
+  // Random ports with 2 coincidentally close large deltas must NOT classify as linear.
+  const auto false_m2 = EstimateRobustPortStep({40000, 40350, 40780}, 512, 512);
+  assert(!false_m2.linear);
+  const auto false_m3 =
+      EstimateRobustPortStep({40000, 40320, 40690, 58100}, 512, 512);
+  assert(!false_m3.linear);
+  // True 4-socket linear step with 1 background spike still classifies cleanly.
+  const auto true_m3 =
+      EstimateRobustPortStep({40000, 40002, 40060, 40062}, 512, 512);
+  assert(true_m3.linear && true_m3.step == 2);
 }
 
 }  // namespace
@@ -1639,6 +1749,7 @@ int main() {
   TestPhase2RealWorldHardening();
   TestPunchV2SecurityIpFiltering();
   TestFastUpgradeSingleStunPenaltyPbaBlockAndLegacyCompat();
+  TestHighDensityWeightedEgressWaveRerollAimdAndStickiness();
   std::cout << "punch_v2_engine_test: ALL PASSED\n";
   return 0;
 }

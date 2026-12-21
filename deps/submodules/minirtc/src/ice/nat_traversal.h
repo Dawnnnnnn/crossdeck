@@ -213,7 +213,7 @@ inline RobustStepEstimate EstimateRobustPortStep(
       int step = (d0 + d1) / 2;
       if (step == 0) step = (std::abs(d0) <= std::abs(d1)) ? d0 : d1;
       const int max_dev = std::max(std::abs(d0 - step), std::abs(d1 - step));
-      const int m2_tol = std::max(3, std::abs(step) / 8);
+      const int m2_tol = std::max(3, std::abs(step) / 32);
       if (max_dev <= m2_tol) {
         out.linear = true;
         out.strict = false;
@@ -259,6 +259,15 @@ inline RobustStepEstimate EstimateRobustPortStep(
       if (dev > max_dev) max_dev = dev;
     }
     if (max_dev > rel_tol(med)) continue;
+    // With m == 3 (4 sequential sockets), reject accidental 2-of-3 random matches
+    // unless the 2 inliers agree tightly (identical step, or small step <= 64
+    // with <= 1 jitter — absorbing a single background port-allocation spike
+    // without misclassifying random symmetric NATs as linear).
+    if (m == 3 && inlier_vals.size() == 2) {
+      const bool tight_pair =
+          (max_dev == 0) || (std::abs(med) <= 64 && max_dev <= 1);
+      if (!tight_pair) continue;
+    }
     if (inlier_vals.size() > best_inliers ||
         (inlier_vals.size() == best_inliers && max_dev < best_max_dev) ||
         (inlier_vals.size() == best_inliers && max_dev == best_max_dev &&
