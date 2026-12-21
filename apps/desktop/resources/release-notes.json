@@ -1,6 +1,10 @@
 {
   "zh-CN": [
-    "1.7.13-15 更新内容",
+    "1.7.13-16 更新内容",
+    "端到端超低延迟全链路升级（面向 FPS / 局域网高刷场景）：修复健康直连下 ALR 与速率限制器误关突发直发及无线轻抖动坠落 2.5Mbps 悬崖的问题；低 RTT 无损直连开放零排队突发直发、动态 DPLPMTUD MTU 与无损免 FEC，并优化 AMD AMF（Surface 池复用、紧 VBV、单帧上限与周期帧内刷新）、NVENC 与跳过冗余 WMF 冷启动，接收端增加无丢包完整帧快路径；游戏/全屏模式下联动 Windows 禁用 WGL VSync、macOS 无浮层触发 Metal 硬件直扫及高刷 DXGI 采集节拍对齐。",
+    "NAT3 + NAT4 对称网络打洞大幅提速：修复拥塞中继下控制面协商硬超时（自动切信令旁路兜底）、定期升级被活跃探测吞噬导致的 30 秒空窗及双端升级互杀冲突；升级高密生日打洞引擎、4-socket 防随机 NAT 假线性误判、持久化优选出口 IP 3:1 加权调度、波次驱动无重叠重抽与异步预开套接字池，显著缩短并稳定多轮连接打洞耗时（100% 兼容旧版本）。",
+    "桌面端首页新增直达远程文件传输：在首页连接卡片（支持设备 ID 与局域网直连）及最近连接卡片/菜单中可直接打开远程文件浏览器，无需先开启远程桌面；文件浏览器顶栏支持一键零重连热切至远程桌面，关闭文件窗按活跃传输状态智能断开或后台完成后自动释放；新版被控端在纯文件模式下实现零采集、零编码且不误触隐私屏或断连锁屏。",
+    "1.7.13-15 历史更新",
     "Windows 隐私屏、窗口拖动与采集稳定性全面增强：修复跨不同缩放比例屏幕拖动远程窗口跳动、控制台暂停输出阻塞界面，以及隐私屏在 UAC 弹窗、退出独占全屏或锁屏解锁后失效或延迟的问题；改善 DXGI 瞬时光标切换与异常恢复稳定性，保留隐私屏原生触控右键、单指拖动标题栏及显示器/分辨率切换校验，升级安装时不再重建已删除的桌面快捷方式。",
     "增强会话韧性与传输安全：远端无响应时自动隐藏旧画面并重试关键帧，持续无响应后自动超时断开；桌面端每条连接最多同时接收 4 个文件并向对端反馈并发上限提示；粘贴剪贴板文件时校验文件大小并在 Windows 粘贴失败时给出提示；限制单次远程鼠标滚轮步数防止异常输入冲击。",
     "跨端交互与渲染体验优化：按远端设备自动记忆麦克风共享状态；改善 macOS Metal 放大画面时的文字对比度，修复切换输入法误触发 Caps Lock、控制 Windows 横向滚动反向及部分键盘布局死键/物理键输入问题；将桌面帧拷贝移出渲染锁；修复 Android 悬浮菜单和按钮将鼠标点击穿透到远端的问题。",
@@ -56,7 +60,11 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-15",
+    "What’s New in 1.7.13-16",
+    "End-to-end ultra-low-latency pipeline upgrade for LAN and FPS scenarios: fixed ALR/delivery rate limiting that disabled adaptive bursts and triggered 2.5 Mbps pacing cliffs on mild Wi-Fi jitter; enabled zero hold-back full-frame bursts, dynamic DPLPMTUD MTU, and lossless FEC bypass on healthy low-RTT direct links; optimized AMD AMF (surface pool reuse, tighter VBV, max AU size, periodic intra refresh), NVENC, native hardware encoder fast start, and lossless receive fast path; wired Windows game-mode WGL VSync disable, macOS fullscreen Metal direct scanout when overlays are hidden, and high-refresh DXGI capture pacing.",
+    "Major NAT3 + NAT4 hole-punching speedup: fixed congested-relay negotiation timeouts (with automatic signaling fallback), skipped periodic-upgrade backoff stalls, and dual-side upgrade conflicts; upgraded to a higher-density wave-driven birthday punch engine with 4-socket false-linear guard, persisted preferred egress 3:1 weighted scheduling, and async socket pool pre-opening (fully compatible with earlier versions).",
+    "Direct remote file transfer from the desktop home screen: open the remote file browser directly from the home connection card (ID and LAN) or recent device cards/menus without opening the remote desktop first; hot-upgrade to full remote desktop in one click without reconnecting, auto-release idle sessions when closing the file browser, and run zero-capture/zero-encode host mode without triggering privacy screen or lock-on-disconnect.",
+    "Earlier in 1.7.13-15",
     "Improved Windows privacy screen, window dragging, and capture stability: fixed cross-DPI window jumping while dragging, prevented paused console output from blocking the UI, and kept privacy displays isolated across UAC prompts, fullscreen exits, and unlock transitions; tolerated transient DXGI cursor changes, avoided redundant keyframes on DXGI recovery, verified Windows display resolution changes, refined native touch/title-bar dragging, and stopped installers from recreating deleted desktop shortcuts.",
     "Hardened session responsiveness and transfers: hide stale frames and time out unresponsive desktop sessions automatically, cap concurrent incoming file transfers at 4 per connection with clear limit feedback, verify clipboard file sizes and report Windows paste failures, and bound remote mouse wheel steps per action.",
     "Enhanced cross-platform controls and rendering: remember microphone sharing per remote device, restore text contrast when enlarging desktop video on macOS Metal, fix macOS Caps Lock switching, horizontal scrolling to Windows, and physical/dead-key input, move desktop frame copies outside the presentation lock, and prevent mouse clicks through Android floating controls.",
@@ -112,7 +120,11 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-15 更新內容",
+    "1.7.13-16 更新內容",
+    "端到端超低延遲全鏈路升級（適用 FPS 與區域網路高更新率場景）：修復健康直連下 ALR 誤關突發直發及無線輕微抖動跌落 2.5Mbps 懸崖的問題；低 RTT 無損直連啟用零排隊突發直發、動態 DPLPMTUD MTU 與無損免 FEC，最佳化 AMD AMF、NVENC、跳過冗餘 WMF 冷啟動與無丟包接收快路徑；遊戲／全螢幕模式聯動 Windows 關閉 WGL VSync、macOS 無浮層觸發 Metal 硬體直掃與高更新率 DXGI 擷取節拍。",
+    "NAT3 + NAT4 對稱網路打洞大幅提速：修復壅塞中繼協商硬逾時（自動切換信令旁路兜底）、定期升級被吞噬造成的 30 秒空窗及雙端升級衝突；升級高密波次驅動生日打洞引擎、4-socket 防假線性誤判、持久化優選出口 IP 3:1 加權排程與非同步預開通訊端池（100% 相容舊版）。",
+    "桌面端首頁新增直達遠端檔案傳輸：可從首頁連線卡片（支援裝置 ID 與區網直連）及最近連線卡片／選單直接開啟遠端檔案瀏覽器，無需先開遠端桌面；頂欄支援一鍵零重連熱切換至遠端桌面，關窗依活躍傳輸狀態自動釋放連線，新版被控端在純檔案模式實現零擷取、零編碼且不誤觸隱私螢幕或斷線鎖屏。",
+    "1.7.13-15 歷史更新",
     "全面增強 Windows 隱私螢幕、視窗拖曳與擷取穩定性：修復跨不同縮放比例螢幕拖曳遠端視窗跳動、主控台暫停輸出阻塞介面，以及隱私螢幕在 UAC 提示、結束獨佔全螢幕或解鎖後失效與延遲的問題；改善 DXGI 瞬時游標切換與恢復穩定性，完善原生觸控右鍵、單指拖曳標題列與顯示器／解析度切換校驗，升級安裝時不再重建已刪除的桌面捷徑。",
     "強化連線韌性與傳輸保護：遠端無回應時自動隱藏舊畫面並重試關鍵影格，持續無回應後自動逾時中斷；桌面端每條連線最多同時接收 4 個檔案並回饋併發上限提示；貼上剪貼簿檔案時校驗檔案大小並提示 Windows 貼上失敗；限制單次遠端滑鼠滾輪步數。",
     "跨平台操作與算繪最佳化：依遠端裝置自動記憶麥克風分享狀態；改善 macOS Metal 放大畫面時的文字對比度，修復切換輸入法誤觸發 Caps Lock、控制 Windows 橫向捲動反向與部分鍵盤配置死鍵／實體按鍵問題；將桌面影格複製移出呈現鎖；修復 Android 懸浮選單與按鈕點擊穿透至遠端的問題。",
@@ -168,7 +180,11 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-15",
+    "Что нового в версии 1.7.13-16",
+    "Сквозная оптимизация сверхнизкой задержки для локальной сети и FPS: исправлено отключение адаптивных всплесков ALR и просадка pacer до 2,5 Мбит/с при лёгком джиттере Wi-Fi; для стабильных прямых каналов с низким RTT включена мгновенная отправка без задержки, динамический MTU (DPLPMTUD), пропуск FEC без потерь, пул поверхностей и строгий VBV/Intra Refresh для AMD AMF/NVENC, быстрый путь приёма, отключение WGL VSync в игровом режиме Windows, аппаратный прямой вывод Metal на macOS и выравнивание DXGI для экранов с высокой герцовкой.",
+    "Значительное ускорение пробития NAT3 + NAT4: устранены жёсткие тайм-ауты согласования через перегруженный ретранслятор (добавлен резервный канал через сигнализацию), 30-секундные паузы при пропуске периодического апгрейда и конфликты встречного запуска; внедрён волновой движок повышенной плотности, 4-сокетная защита от ложной линейности, приоритетное планирование 3:1 по сохранённому внешнему IP и асинхронный пул сокетов (полная совместимость со старыми версиями).",
+    "Прямая передача файлов с главного экрана: открывайте удалённый файловый менеджер прямо с карточки подключения (ID и LAN) или из списка недавних устройств без запуска удалённого рабочего стола; мгновенный переход к рабочему столу без переподключения, умное закрытие сеанса после завершения передач и режим хоста без захвата/кодирования экрана, приватного экрана и блокировки.",
+    "Ранее в 1.7.13-15",
     "Улучшена стабильность приватного экрана, перетаскивания окон и захвата в Windows: устранены скачки окон между мониторами с разным масштабом, блокировка интерфейса из-за консоли и сброс приватного экрана при UAC, выходе из полноэкранного режима и разблокировке; повышена устойчивость DXGI, добавлена проверка смены разрешения, исправлены сенсорный ввод и сохранение отсутствия удалённого ярлыка при обновлении.",
     "Усилена надёжность сеансов и передачи файлов: скрытие устаревших кадров и тайм-аут при отсутствии ответа удалённого ПК, лимит до 4 одновременных входящих передач на соединение с уведомлением, проверка размера файлов из буфера обмена с отчётом об ошибках вставки в Windows и ограничение шагов колеса мыши за действие.",
     "Улучшены кроссплатформенные функции и рендеринг: запоминание состояния микрофона для каждого удалённого устройства, восстановление контрастности текста при увеличении видео в macOS Metal, исправление Caps Lock, горизонтальной прокрутки в Windows и мёртвых/физических клавиш на macOS, вынос копирования кадров за пределы блокировки показа и устранение сквозных кликов через плавающее меню Android.",
@@ -224,6 +240,10 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-16 の更新内容",
+    "LAN・FPS 向けのエンドツーエンド超低遅延パイプラインを全面強化：正常な直結回線で ALR がバースト送信を無効化し Wi-Fi の軽微なジッターで 2.5Mbps へ急落する問題を修正。低 RTT 無損失直結でのゼロ待機バースト送信、動的 DPLPMTUD MTU、無損失時 FEC スキップ、AMD AMF／NVENC の低遅延最適化、無損失受信高速パスに加え、Windows ゲームモード時の WGL VSync 無効化、macOS フルスクリーン時の Metal ダイレクトスキャンアウト、高リフレッシュレート DXGI 最適化を実装しました。",
+    "NAT3 + NAT4 環境のホールパンチングを大幅高速化：輻輳リレー時の交渉タイムアウト（シグナリング経由フォールバック）、定期アップグレードの 30 秒空白、両端同時アップグレード衝突を修正。高密度ウェーブ駆動エンジン、4 ソケット誤判定防止、実績出力 IP の 3:1 重み付けと非同期ソケット事前確保を導入しました（旧バージョンと完全互換）。",
+    "ホーム画面からの直接ファイル転送に対応：リモートデスクトップを開かずに、ホーム接続カード（ID／LAN）や最近の接続からファイルブラウザを直接起動可能になりました。ワンクリックで再接続なしにリモートデスクトップへ昇格でき、転送完了後の自動切断とホスト側のゼロキャプチャ・ゼロエンコード動作に対応しています。",
     "1.7.13-15 の更新内容",
     "Windows のプライバシースクリーン・ウィンドウ移動・画面キャプチャの安定性を強化：異なる DPI モニター間でのドラッグ時の飛びやコンソール出力一時停止による UI 固まり、UAC・フルスクリーン終了・ロック解除後のプライバシー表示解除や遅延を修正しました。DXGI の一時的なカーソル変化への耐性向上、解像度変更の実効確認、タッチ操作・タイトルバードラッグ改善に加え、更新時に削除済みデスクトップショートカットを再作成しないようにしました。",
     "セッションの応答性と転送保護を強化：リモート無応答時に古い画面を隠してタイムアウト切断する保護を追加し、デスクトップ受信の同時ファイル転送上限を接続あたり 4 件に制限して上限通知を表示します。クリップボードファイルのサイズ検証と Windows 貼り付け失敗通知、1 回あたりのマウスホイール量の上限チェックも追加しました。",
@@ -280,7 +300,11 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-15 업데이트 내용",
+    "1.7.13-16 업데이트 내용",
+    "LAN 및 FPS 환경을 위한 종단 간 초저지연 파이프라인 업그레이드: 정상 직결 구간에서 ALR가 버스트 전송을 끄고 경미한 Wi-Fi 지터에 2.5Mbps로 급락하던 문제를 수정했습니다. 저지연 무손실 직결에서 무대기 버스트 전송, 동적 DPLPMTUD MTU, 무손실 FEC 생략, AMD AMF/NVENC 저지연 최적화, 무손실 수신 고속 경로를 적용하고 게임/전체 화면 모드에서 Windows WGL VSync 해제, macOS Metal 다이렉트 스캔아웃 및 고주사율 DXGI 캡처 정렬을 연동했습니다.",
+    "NAT3 + NAT4 대칭형 네트워크 홀펀칭 대폭 가속: 혼잡 릴레이 협상 타임아웃(시그널링 우회 재협상), 주기적 업그레이드 누락으로 인한 30초 공백, 양단 동시 업그레이드 충돌을 수정했습니다. 고밀도 웨이브 기반 엔진, 4-소켓 오판 방지, 선호 출구 IP 3:1 가중 스케줄링 및 비동기 소켓 풀 사전 개방을 적용했습니다(이전 버전과 완벽 호환).",
+    "홈 화면에서 원격 파일 전송 바로 실행: 원격 데스크톱을 먼저 열지 않고 홈 연결 카드(ID/LAN) 및 최근 연결 카드/메뉴에서 바로 파일 브라우저를 열 수 있습니다. 재연결 없이 원클릭으로 원격 데스크톱으로 전환하고 창 닫기 시 전송 상태에 따라 자동 해제하며, 호스트는 화면 캡처·인코딩·프라이버시 화면·연결 해제 잠금 없이 동작합니다.",
+    "1.7.13-15 이전 업데이트",
     "Windows 프라이버시 화면, 창 드래그 및 캡처 안정성을 강화했습니다. 서로 다른 배율의 모니터 간 창 이동 시 튀는 현상, 콘솔 출력 일시 정지로 인한 UI 멈춤, UAC·전체 화면 종료·잠금 해제 후 프라이버시 화면 해제 및 지연을 수정하고 DXGI 복구 안정성, 해상도 변경 확인, 터치/제목 표시줄 드래그 및 업데이트 시 삭제된 바탕화면 바로 가기 재생성 방지를 적용했습니다.",
     "세션 응답성과 전송 안전성을 높였습니다. 원격 응답이 없을 때 이전 화면을 숨기고 시간 초과로 연결을 종료하며, 연결당 동시 수신 파일 수를 최대 4개로 제한하고 거부 사유를 안내합니다. 클립보드 파일 크기 검증 및 Windows 붙여넣기 실패 알림, 동작당 원격 휠 단계 제한도 추가했습니다.",
     "크로스 플랫폼 조작 및 렌더링을 개선했습니다. 원격 장치별로 마이크 공유 상태를 기억하고, macOS Metal 확대 시 텍스트 대비를 복원했으며 macOS 입력기 전환 시 Caps Lock 오작동, Windows 가로 스크롤 방향 및 데드 키/물리 키 입력을 수정했습니다. 프레임 복사를 렌더링 잠금 밖으로 이동하고 Android 플로팅 메뉴 클릭 관통 문제도 해결했습니다.",
@@ -336,7 +360,11 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-15",
+    "Neuerungen in 1.7.13-16",
+    "End-to-End-Upgrade für ultraniedrige Latenz (LAN & FPS): Behoben, dass ALR/Ratenbegrenzung auf gesunden Direktverbindungen adaptive Bursts deaktivierte und bei leichtem WLAN-Jitter auf 2,5 Mbit/s abfiel; aktiviert wurden Zero-Hold-Back-Bursts, dynamische DPLPMTUD-MTU, verlustfreier FEC-Bypass, AMD-AMF-/NVENC-Optimierungen, verlustfreier Empfangs-Fast-Path sowie Windows-WGL-VSync-Deaktivierung im Spielmodus, macOS-Metal-Direct-Scanout im Vollbild ohne Overlays und hochfrequentes DXGI-Pacing.",
+    "Deutlich schnelleres NAT3+NAT4-Hole-Punching: Behoben wurden Timeouts über überlastete Relays (mit automatischem Signalisierungs-Fallback), 30-Sekunden-Pausen bei übersprungenen Upgrades und beidseitige Upgrade-Konflikte; ergänzt wurden eine dichtere wellengetriebene Engine, 4-Socket-Fehllinearitäts-Schutz, 3:1-Gewichtung bevorzugter Ausgangs-IPs und asynchrones Socket-Pre-Opening (voll abwärtskompatibel).",
+    "Direkte Dateiübertragung vom Startbildschirm: Öffnen Sie den Remote-Dateibrowser direkt über die Start-Verbindungskarte (ID & LAN) oder zuletzt genutzte Geräte, ohne zuerst den Remote-Desktop zu starten; nahtloser Wechsel zum Desktop per Klick ohne Neuverbindung, automatisches Trennen nach Abschluss aktiver Übertragungen sowie Host-Betrieb ohne Aufnahme, Kodierung, Privatsphäre-Bildschirm oder Trenn-Sperre.",
+    "Früher in 1.7.13-15",
     "Verbesserte Stabilität für Windows-Privatsphäre-Bildschirm, Fensterziehen und Aufnahme: Sprünge beim Ziehen zwischen Bildschirmen mit unterschiedlicher Skalierung, UI-Blockaden durch angehaltene Konsolenausgaben sowie Probleme mit dem Privatsphäre-Bildschirm bei UAC, Vollbildende und Entsperren wurden behoben; zudem verbesserte DXGI-Wiederherstellung, Prüfung von Auflösungswechseln, präzisere Touch-/Mauszuordnung und kein Neuerstellen gelöschter Desktop-Verknüpfungen bei Updates.",
     "Robustere Sitzungen und Übertragungen: Veraltete Frames werden bei ausbleibender Antwort ausgeblendet und Sitzungen per Zeitlimit getrennt; eingehende Dateiübertragungen sind auf 4 pro Verbindung begrenzt mit Rückmeldung bei Erreichen des Limits; Zwischenablage-Dateigrößen werden geprüft und Einfügefehler unter Windows gemeldet; Mausrad-Schritte pro Aktion sind begrenzt.",
     "Optimierte plattformübergreifende Steuerung und Darstellung: Mikrofonfreigabe wird pro Zielgerät gemerkt, Textkontrast beim Vergrößern unter macOS Metal wiederhergestellt, macOS-Caps-Lock-Umschaltung, horizontales Scrollen zu Windows und Tottasten/physische Tasten korrigiert, Frame-Kopien außerhalb des Render-Locks ausgeführt und Durchklicken beim schwebenden Android-Menü verhindert.",
@@ -392,7 +420,11 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de 1.7.13-15",
+    "Nouveautés de 1.7.13-16",
+    "Pipeline ultra-basse latence de bout en bout (LAN et FPS) : correction de la limitation ALR qui désactivait les rafales adaptatives et faisait chuter le débit à 2,5 Mbit/s au moindre jitter Wi-Fi ; activation des rafales sans retenue, MTU DPLPMTUD dynamique, contournement FEC sans perte, optimisations AMD AMF/NVENC, chemin rapide de réception, désactivation WGL VSync en mode jeu sous Windows, affichage direct Metal plein écran sous macOS et cadence DXGI haute fréquence.",
+    "Accélération majeure du perçage NAT3 + NAT4 : correction des expirations de négociation sur relais saturé (bascule automatique par signalisation), des pauses de 30 s après mise à niveau ignorée et des conflits simultanés ; moteur par vagues plus dense, garde 4 sockets contre les faux NAT linéaires, pondération 3:1 de l’IP de sortie préférée et pré-ouverture asynchrone du pool (100 % compatible avec les anciennes versions).",
+    "Transfert de fichiers direct depuis l’accueil : ouvrez l’explorateur de fichiers distant depuis la carte de connexion (ID et LAN) ou les appareils récents sans ouvrir le bureau à distance ; passage en un clic au bureau complet sans reconnexion, libération automatique à la fermeture selon les transferts actifs et mode hôte sans capture, encodage, écran de confidentialité ni verrouillage.",
+    "Précédemment dans 1.7.13-15",
     "Stabilité renforcée de l’écran de confidentialité, du déplacement de fenêtres et de la capture sous Windows : correction des sauts entre écrans à DPI différents, du blocage de l’interface par la console et des pertes d’isolation après UAC, sortie du plein écran ou déverrouillage ; meilleure reprise DXGI, vérification des changements de résolution, correction du tactile/glisser de barre de titre et respect de la suppression du raccourci bureau lors des mises à jour.",
     "Résilience de session et transferts sécurisés : masquage des images figées et expiration automatique en cas d’absence de réponse distante, limite de 4 réceptions de fichiers simultanées par connexion avec notification, vérification de la taille des fichiers du presse-papiers et signalement des échecs de collage sous Windows, ainsi que limitation des pas de molette par action.",
     "Améliorations multiplateformes et rendu : mémorisation du partage du microphone par appareil distant, restauration du contraste du texte lors de l’agrandissement sous macOS Metal, correction du Caps Lock, du défilement horizontal vers Windows et des touches mortes/physiques sur macOS, déplacement des copies d’images hors du verrou de rendu et blocage des clics traversant le menu flottant Android.",
@@ -448,7 +480,11 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-15",
+    "Novedades de la versión 1.7.13-16",
+    "Mejora integral de latencia ultrabaja para LAN y FPS: se corrigió el límite ALR que desactivaba ráfagas adaptativas y hundía el ritmo a 2,5 Mbps ante leves variaciones Wi-Fi; se activaron ráfagas sin espera, MTU DPLPMTUD dinámica, omisión de FEC sin pérdidas, optimizaciones en AMD AMF/NVENC, ruta rápida de recepción, desactivación de WGL VSync en modo juego en Windows, salida directa Metal en pantalla completa en macOS y cadencia DXGI de alta frecuencia.",
+    "Gran aceleración de perforación NAT3 + NAT4: se corrigieron los tiempos de espera en relés congestionados (respaldo automático por señalización), pausas de 30 s por actualizaciones omitidas y conflictos bilaterales; se incorporó un motor por oleadas más denso, protección de 4 sockets contra falsos NAT lineales, ponderación 3:1 de la IP de salida preferida y preapertura asíncrona de sockets (100 % compatible con versiones anteriores).",
+    "Transferencia directa de archivos desde la pantalla de inicio: abre el explorador remoto desde la tarjeta de conexión (ID y LAN) o dispositivos recientes sin abrir primero el escritorio remoto; pasa al escritorio completo en un clic sin reconectar, libera la sesión automáticamente al finalizar las transferencias y opera en el host sin captura, codificación, pantalla de privacidad ni bloqueo al desconectar.",
+    "Anteriormente en 1.7.13-15",
     "Mayor estabilidad de la pantalla de privacidad, arrastre de ventanas y captura en Windows: se corrigieron los saltos al arrastrar entre pantallas con distinta escala, bloqueos de la interfaz por la consola y fallos de aislamiento tras UAC, salir de pantalla completa o desbloquear; además se mejoró la recuperación DXGI, la verificación de cambios de resolución, el tacto nativo y se evita recrear accesos directos eliminados al actualizar.",
     "Sesiones más resilientes y transferencias seguras: oculta fotogramas antiguos y desconecta por tiempo de espera si el equipo remoto no responde, limita a 4 archivos entrantes simultáneos por conexión con aviso al remitente, valida tamaños de archivos del portapapeles reportando fallos de pegado en Windows y acota los pasos de rueda por acción.",
     "Mejoras multiplataforma y de renderizado: recuerda el uso compartido del micrófono por dispositivo remoto, restaura el contraste del texto al ampliar vídeo en macOS Metal, corrige Caps Lock, desplazamiento horizontal hacia Windows y teclas muertas/físicas en macOS, saca la copia de fotogramas fuera del bloqueo de presentación y evita clics a través del menú flotante en Android.",
@@ -504,7 +540,11 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-15",
+    "Novidades da versão 1.7.13-16",
+    "Atualização ponta a ponta de latência ultrabaixa para LAN e FPS: corrigido o limite ALR que desativava rajadas adaptativas e derrubava o ritmo para 2,5 Mbps com leve jitter Wi-Fi; ativadas rajadas sem espera, MTU DPLPMTUD dinâmica, dispensa de FEC sem perdas, otimizações em AMD AMF/NVENC, caminho rápido de recepção, desativação de WGL VSync no modo jogo do Windows, varredura direta Metal em tela cheia no macOS e ritmo DXGI de alta taxa.",
+    "Grande aceleração na perfuração NAT3 + NAT4: corrigidos timeouts em relés congestionados (com fallback automático por sinalização), pausas de 30 s quando upgrades periódicos eram pulados e conflitos simultâneos; novo motor por ondas de maior densidade, proteção de 4 sockets contra falso NAT linear, ponderação 3:1 do IP de saída preferido e pré-abertura assíncrona de sockets (totalmente compatível com versões anteriores).",
+    "Transferência de arquivos direta pela tela inicial: abra o navegador de arquivos remoto pelo cartão de conexão (ID e LAN) ou dispositivos recentes sem abrir a área de trabalho remota; alterne para a área de trabalho completa em um clique sem reconectar, libere sessões automaticamente após transferências ativas e execute o host sem captura, codificação, tela de privacidade ou bloqueio ao desconectar.",
+    "Anteriormente na versão 1.7.13-15",
     "Maior estabilidade da tela de privacidade, arraste de janelas e captura no Windows: corrigidos saltos ao arrastar entre monitores com escalas diferentes, travamentos da interface causados pelo console e falhas de isolamento após UAC, saída de tela cheia ou desbloqueio; aprimoradas a recuperação DXGI, a validação de mudanças de resolução, o toque nativo e a preservação da remoção do atalho da área de trabalho nas atualizações.",
     "Mais resiliência de sessão e proteção nas transferências: oculta quadros antigos e encerra por tempo limite quando o host não responde, limita a 4 recebimentos simultâneos de arquivos por conexão com aviso de limite, valida o tamanho de arquivos da área de transferência informando falhas de colagem no Windows e limita passos da roda do mouse por ação.",
     "Melhorias multiplataforma e de renderização: memoriza o compartilhamento de microfone por dispositivo remoto, restaura o contraste de texto ao ampliar vídeo no macOS Metal, corrige Caps Lock, rolagem horizontal para Windows e teclas mortas/físicas no macOS, move cópias de quadros para fora do bloqueio de apresentação e evita cliques vazando pelo menu flutuante no Android.",
@@ -560,7 +600,11 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-15 sürümündeki yenilikler",
+    "1.7.13-16 sürümündeki yenilikler",
+    "LAN ve FPS senaryoları için uçtan uca ultra düşük gecikme yükseltmesi: sağlıklı doğrudan bağlantılarda ALR’nin uyarlanabilir patlamaları kapatıp hafif Wi-Fi dalgalanmasında hızı 2,5 Mbps’ye düşürmesi giderildi; sıfır beklemeli patlama gönderimi, dinamik DPLPMTUD MTU, kayıpsız FEC atlama, AMD AMF/NVENC optimizasyonları, kayıpsız alım hızlı yolu ile Windows oyun modunda WGL VSync kapatma, macOS tam ekran Metal doğrudan tarama ve yüksek yenilemeli DXGI uyumu eklendi.",
+    "NAT3 + NAT4 delme işlemlerinde büyük hızlanma: yoğun aktarıcıda anlaşma zaman aşımları (otomatik sinyalleşme yedeğiyle), atlanan periyodik yükseltmelerin 30 sn beklemesi ve çift taraflı çakışmalar düzeltildi; daha yoğun dalga tabanlı motor, 4 soketli sahte doğrusallık koruması, tercih edilen çıkış IP’si için 3:1 ağırlıklı zamanlama ve eşzamansız soket ön açma eklendi (eski sürümlerle tam uyumlu).",
+    "Ana ekrandan doğrudan uzak dosya aktarımı: uzak masaüstünü açmadan ana bağlantı kartından (ID ve LAN) veya son cihazlardan uzak dosya gezginini başlatın; yeniden bağlanmadan tek tıkla uzak masaüstüne geçin, aktarımlar bitince oturumu otomatik kapatın ve sunucuda ekran yakalama, kodlama, gizlilik ekranı veya kilit tetiklemeden çalışın.",
+    "1.7.13-15 önceki değişiklikler",
     "Windows gizlilik ekranı, pencere sürükleme ve yakalama kararlılığı artırıldı: farklı ölçekli ekranlar arasında pencere sıçraması, konsol duraklatmasının arayüzü kilitlemesi ve UAC, tam ekrandan çıkış ya da kilit açma sonrası gizlilik ekranı sorunları giderildi; DXGI kurtarma, çözünürlük doğrulama, dokunmatik/başlık çubuğu sürükleme iyileştirildi ve güncellemelerde silinmiş masaüstü kısayolunun yeniden oluşturulması engellendi.",
     "Oturum dayanıklılığı ve aktarım koruması güçlendirildi: uzak cihaz yanıt vermediğinde eski kareler gizlenir ve zaman aşımıyla oturum kapatılır; bağlantı başına en fazla 4 eşzamanlı gelen dosya aktarımı sınırı ve uyarı bildirimi eklendi; pano dosya boyutları doğrulanıp Windows yapıştırma hataları bildirilir; işlem başına fare tekerleği adımları sınırlandı.",
     "Çapraz platform denetim ve işleme iyileştirmeleri: uzak cihaza göre mikrofon paylaşımı tercihi hatırlanır, macOS Metal büyütmede metin kontrastı korunur, macOS Caps Lock, Windows yatay kaydırma ve ölü/fiziksel tuş girişleri düzeltildi, kare kopyalama sunum kilidi dışına taşındı ve Android kayan menüden fare tıklamalarının arkaya geçmesi engellendi.",
@@ -616,7 +660,11 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-15",
+    "מה חדש בגרסה 1.7.13-16",
+    "שדרוג מקצה לקצה להשהיה אולטרה־נמוכה ב־LAN ו־FPS: תוקנה מגבלת ALR שכיבתה פרצי שידור והפילה את הקצב ל־2.5Mbps ברעד Wi-Fi קל; הופעלו שידור מיידי ללא המתנה, MTU דינמי מ־DPLPMTUD, דילוג FEC ללא אובדן, שיפורי AMD AMF/NVENC, נתיב קליטה מהיר, ביטול WGL VSync במצב משחק ב־Windows, סריקה ישירה ב־Metal במסך מלא ב־macOS וסנכרון DXGI לקצב רענון גבוה.",
+    "האצה משמעותית בפריצת NAT3 + NAT4: תוקנו פסקי זמן במשא ומתן על ממסר עמוס (עם גיבוי אוטומטי באיתות), הפסקות של 30 שניות לאחר דילוג שדרוג והתנגשויות דו־צדדיות; שודרג מנוע גלים צפוף יותר עם הגנת 4 שקעים נגד זיהוי ליניארי שגוי, תזמון 3:1 ל־IP יוצא מועדף ופתיחת שקעים א־סינכרונית מראש (תאימות מלאה לגרסאות קודמות).",
+    "העברת קבצים ישירה ממסך הבית: פתחו את סייר הקבצים המרוחק ישירות מכרטיס החיבור (ID ו־LAN) או מהמכשירים האחרונים בלי לפתוח תחילה שולחן עבודה מרוחק; מעבר בלחיצה אחת לשולחן העבודה ללא חיבור מחדש, שחרור אוטומטי בסיום העברות והפעלת מארח ללא לכידה, קידוד, מסך פרטיות או נעילה בניתוק.",
+    "קודם בגרסה 1.7.13-15",
     "שופרה היציבות של מסך הפרטיות, גרירת חלונות ולכידת המסך ב־Windows: תוקנו קפיצות חלון בין מסכים בקנה מידה שונה, חסימת הממשק מהקונסול וביטול בידוד מסך הפרטיות לאחר UAC, יציאה ממסך מלא או ביטול נעילה; שופרו התאוששות DXGI, אימות שינויי רזולוציה, מגע טבעי ומניעת יצירה מחדש של קיצור דרך שנמחק בעדכון.",
     "חוזקה עמידות ההפעלה והעברת הקבצים: הסתרת פריימים ישנים וניתוק בזמן קצוב כאשר המחשב המרוחק אינו מגיב, הגבלת עד 4 העברות קבצים נכנסות במקביל לחיבור עם הודעת מגבלה, אימות גודל קובצי לוח ודיווח כשלי הדבקה ב־Windows, והגבלת צעדי גלגלת עכבר לפעולה.",
     "שיפורי שליטה ורינדור בין־פלטפורמיים: שמירת העדפת שיתוף מיקרופון לכל מכשיר מרוחק, שחזור ניגודיות טקסט בהגדלת וידאו ב־macOS Metal, תיקון Caps Lock, גלילה אופקית ל־Windows ומקשים פיזיים/מתים ב־macOS, הוצאת העתקת פריימים מנעילת התצוגה ומניעת מעבר לחיצות עכבר דרך התפריט הצף ב־Android.",
@@ -672,7 +720,11 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-15",
+    "Có gì mới trong phiên bản 1.7.13-16",
+    "Nâng cấp toàn trình độ trễ siêu thấp cho mạng LAN và FPS: khắc phục lỗi ALR tắt chế độ phát đột biến và ép tốc độ xuống 2,5 Mbps khi Wi-Fi dao động nhẹ; bật phát trọn khung không trễ, MTU động theo DPLPMTUD, bỏ qua FEC khi không mất gói, tối ưu AMD AMF/NVENC, luồng nhận nhanh không mất gói, tắt WGL VSync ở chế độ game trên Windows, quét trực tiếp Metal toàn màn hình trên macOS và căn nhịp DXGI tần số quét cao.",
+    "Tăng tốc vượt bậc đục lỗ NAT3 + NAT4: khắc phục hết thời gian thương lượng qua relay nghẽn (tự chuyển dự phòng qua signaling), khoảng lặng 30 giây do bỏ qua nâng cấp định kỳ và xung đột hai đầu; nâng cấp bộ máy theo đợt mật độ cao, chống nhận nhầm NAT tuyến tính bằng 4 socket, lập lịch trọng số 3:1 theo IP ra ưu tiên và mở trước socket bất đồng bộ (tương thích hoàn toàn bản cũ).",
+    "Truyền tệp trực tiếp từ màn hình chính: mở trình duyệt tệp từ xa ngay từ thẻ kết nối (ID và LAN) hoặc thiết bị gần đây mà không cần mở màn hình điều khiển trước; chuyển sang điều khiển màn hình chỉ với một cú nhấp không cần kết nối lại, tự ngắt phiên khi đóng cửa sổ sau khi hoàn tất truyền và giữ máy bị điều khiển không ghi hình, không mã hóa, không bật màn hình riêng tư hay khóa máy.",
+    "Trước đó trong bản 1.7.13-15",
     "Nâng cao độ ổn định màn hình riêng tư, kéo cửa sổ và ghi hình trên Windows: khắc phục nhảy cửa sổ khi kéo giữa các màn hình khác tỷ lệ DPI, giao diện bị treo do bảng điều khiển và lỗi mất cô lập màn hình riêng tư sau UAC, thoát toàn màn hình hoặc mở khóa; cải thiện phục hồi DXGI, xác minh đổi độ phân giải, thao tác chạm/kéo thanh tiêu đề và không tạo lại lối tắt màn hình đã xóa khi cập nhật.",
     "Tăng cường độ bền phiên và bảo vệ truyền tệp: tự động ẩn khung hình cũ và ngắt kết nối quá thời gian khi máy từ xa không phản hồi, giới hạn tối đa 4 tệp nhận đồng thời mỗi kết nối kèm thông báo đạt giới hạn, kiểm tra kích thước tệp khay nhớ tạm và báo lỗi dán trên Windows, đồng thời giới hạn số bước cuộn chuột mỗi thao tác.",
     "Tối ưu điều khiển và kết xuất đa nền tảng: ghi nhớ trạng thái chia sẻ micro theo từng thiết bị từ xa, khôi phục độ tương phản chữ khi phóng to video trên macOS Metal, sửa Caps Lock khi đổi bộ gõ, chiều cuộn ngang sang Windows và phím chết/phím vật lý trên macOS, đưa thao tác sao chép khung hình ra ngoài khóa hiển thị và chặn nhấp chuột xuyên qua menu nổi trên Android.",
