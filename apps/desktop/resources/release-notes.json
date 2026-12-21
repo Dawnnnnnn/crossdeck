@@ -1,6 +1,10 @@
 {
   "zh-CN": [
-    "1.7.13-17 更新内容",
+    "1.7.13-18 更新内容",
+    "全面加固运营商多出口 CGNAT 轮换与高峰中继拥塞场景下的 P2P 打洞成功率：在可用 UDP STUN 较少时新增多端口并发出口探索，实时合并 TCP STUN 与经认证的 PRFLX 实测公网出口（多网卡场景同样生效），并在主出口两轮无命中后将 3:1 主次探测权重自动衰减为 1:1 均匀轮询，彻底解决过时缓存出口持续占流导致无法打通的问题。",
+    "修复中继已建连后短暂状态波动导致的打洞秒停与长时静默死锁：组件在预测候选校验期间短暂回退为 CONNECTED 时改为有界等待恢复 READY（最多 3 秒）而非立即中止；为 Hello 协商补充慢速保活与 10 秒超时上限，拥塞丢包时及时切入信令兜底通道而非卡死 60–80 秒。",
+    "优化多网卡首轮启动与 NAT 类型识别准确性：多网卡设备在并发 UDP+TCP STUN 探索完成前增加最多 1.8 秒等待窗口，若提前以不完整出口集启动且首轮无命中则自动执行一次全量出口升级重打；修复单 STUN 刷新时将端口保持型 Cone NAT 误判为线性对称 NAT 的缺陷。",
+    "1.7.13-17 历史更新",
     "新增无投屏 SSH 与 TCP 端口转发模式：桌面端首页连接卡片（支持设备 ID 与局域网直连）、最近连接及远程桌面/文件传输窗口均支持直达端口转发，纯隧道连接实现零采集、零编码且不触发隐私屏或断连锁屏，并支持一键热切远程桌面不断流；独立端口转发窗口支持按设备加密持久化多条规则、一键复制 SSH 命令与安全原生终端直连；被控端默认采用「仅本机 127.0.0.1」安全策略（可在常规设置切换关闭/仅本机/本机与局域网），内置严格 SSRF、云元数据、DNS 重绑定与本机保留端口防护，Windows 无人值守服务态锁屏前亦可直连；CLI 同步新增 tunnel -L 本地回环转发与 tunnel --stdio OpenSSH ProxyCommand 直通模式。",
     "优化低 RTT 公网与 Wi-Fi 画面延迟稳定性：将 0 ms 整帧突发直发精准收紧至真局域网（RTT ≤ 3 ms），为 3–25 ms 的低 RTT 公网与无线直连引入 1 ms 微平滑与按 RTT 分层的 32 KB / 24 KB 突发上限（小帧仍近零等待直出，大帧分微批次平稳发送），大幅削平偶发微突发丢包引起的 180–482 ms 重传尖峰，同时完整保留真局域网极限低延迟。",
     "消除 macOS 全屏硬件直扫的观测者效应并升级性能统计展示：全屏开启游戏模式且打开性能窗口时不再禁用 macOS Metal Direct-to-Display 硬件直扫，改由右上角轻量原生只读悬浮卡片展示实时统计；性能窗口视频延时升级为抗单帧毛刺的 P50 中位数，并附带「采集传输 + 呈帧」分段耗时与 Direct 直扫状态标识。",
@@ -64,7 +68,11 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-17",
+    "What’s New in 1.7.13-18",
+    "Hardened P2P hole-punching reliability under carrier multi-egress CGNAT rotation and congested relay links: added a fast multi-port STUN egress discovery burst when few UDP STUN servers respond, merged TCP STUN and STUN-authenticated PRFLX public egress IPs even on multi-NIC peers, and decayed Anchor 3:1 primary-IP weighting to 1:1 uniform round-robin after two zero-hit waves so rotated cached IPs never starve active egress paths.",
+    "Fixed early round aborts and long silent negotiation stalls on established relays: boundedly wait up to 3 seconds when libnice briefly dips into CONNECTED during candidate prediction checks instead of failing immediately with resource errors, and cap State::Hello stalls at 10 seconds with slow keepalive retries so congested TURN promptly triggers signaling fallback instead of hanging for 60–80 seconds.",
+    "Improved multi-NIC launch timing and NAT classification accuracy: wait up to 1.8 seconds on multi-NIC hosts for concurrent UDP+TCP STUN egress discovery before round 1, allow a one-shot post-epoch upgrade if an early round missed newly discovered NICs or egress IPs, and stop fresh STUN refreshes from misclassifying single-STUN port-preserving Cone NATs as linear-symmetric.",
+    "Earlier in 1.7.13-17",
     "Added headless SSH and TCP port-forwarding mode: open port forwarding directly from the home connect card (device ID and LAN), recent devices, or an active desktop/file-transfer session with zero screen capture, zero encoding, and no privacy-screen or disconnect-lock triggers, plus one-click hot-upgrade to full desktop without dropping active tunnels. The dedicated Port Forwarding window stores per-device rules securely, copies ready-to-use SSH commands, and launches your native terminal safely. Hosts default to Loopback Only (127.0.0.1) with Disabled / Loopback Only / Local & LAN settings, strict SSRF, metadata, DNS-rebinding, and reserved-port guards, plus Windows unattended service support; crossdesk-cli also adds tunnel -L local loopback forwarding and tunnel --stdio for OpenSSH ProxyCommand.",
     "Smoothed low-RTT WAN and Wi-Fi video latency spikes: scoped zero-holdback full-frame bursting strictly to true LAN paths (RTT <= 3 ms) while applying 1 ms micro-pacing and RTT-tiered 32 KB / 24 KB burst ceilings on 3–25 ms direct WAN/Wi-Fi links so small frames stay instant while large frames avoid micro-burst packet loss and 180–482 ms retransmission spikes.",
     "Eliminated the macOS Direct-to-Display observer effect and upgraded latency stats: opening the performance overlay in fullscreen Game Mode no longer disables macOS Metal Direct-to-Display scanout, rendering a lightweight non-activating native overlay card instead; the video latency metric now reports a jitter-resistant P50 median with processing+present breakdown and Direct scanout indicator.",
@@ -128,7 +136,11 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-17 更新內容",
+    "1.7.13-18 更新內容",
+    "全面強化電信商多出口 CGNAT 輪換與高峰中繼壅塞下的 P2P 打洞成功率：在可用 UDP STUN 較少時新增多埠並發出口探索，即時合併 TCP STUN 與經認證的 PRFLX 實測公網出口（多網卡同樣生效），並於主出口兩輪無命中後將 3:1 主次權重自動衰減為 1:1 均勻輪詢，避免過時快取出口長期佔用流量。",
+    "修正中繼建連後短暫狀態波動造成的打洞秒停與長時間靜默死鎖：元件於預測候選校驗期間短暫回到 CONNECTED 時改為最多等待 3 秒恢復 READY 而非立即中止；為 Hello 協商補齊慢速保活與 10 秒逾時上限，壅塞掉包時及時切換至信令兜底通道而非卡死 60–80 秒。",
+    "最佳化多網卡首輪啟動與 NAT 類型辨識準確度：多網卡裝置於並發 UDP+TCP STUN 探索完成前增加最多 1.8 秒等待視窗，若提前以不完整出口啟動且首輪無命中則自動觸發一次完整出口升級重打；修正單 STUN 刷新時將埠保持型 Cone NAT 誤判為線性對稱 NAT 的問題。",
+    "1.7.13-17 歷史更新",
     "新增無畫面 SSH 與 TCP 連接埠轉發模式：桌面端首頁連線卡片（支援裝置 ID 與區域網路直連）、最近連線及遠端桌面／檔案傳輸視窗皆可直達連接埠轉發，純通道連線零擷取、零編碼且不觸發隱私螢幕或斷線鎖屏，並支援一鍵熱切遠端桌面不斷線；獨立連接埠轉發視窗支援依裝置加密儲存多筆規則、一鍵複製 SSH 指令與安全開啟原生終端機；被控端預設為「僅本機 127.0.0.1」安全策略（可於設定切換關閉／僅本機／本機與區網），內建嚴格 SSRF、中繼資料、DNS 重綁定與保留埠防護，並支援 Windows 無人值守服務鎖屏前直連；CLI 同步新增 tunnel -L 與 tunnel --stdio OpenSSH ProxyCommand 直通模式。",
     "最佳化低 RTT 公網與 Wi-Fi 畫面延遲穩定性：將 0 ms 整幀突發直出精準收斂至真區域網路（RTT ≤ 3 ms），為 3–25 ms 低 RTT 公網與無線直連採用 1 ms 微平滑與分層 32 KB／24 KB 突發上限，大幅削平偶發微突發掉包造成的 180–482 ms 重傳尖峰，同時保留區網極限低延遲。",
     "消除 macOS 全螢幕硬體直掃的觀測者效應並升級效能統計顯示：全螢幕開啟遊戲模式並顯示效能視窗時不再停用 macOS Metal Direct-to-Display 硬體直掃，改以右上角輕量原生唯讀懸浮卡片呈現即時數據；視訊延遲改採抗單幀尖峰的 P50 中位數，並附帶處理＋呈幀分段耗時與 Direct 狀態標記。",
@@ -192,7 +204,11 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-17",
+    "Что нового в версии 1.7.13-18",
+    "Повышена надёжность пробития NAT (P2P) при ротации многовыходного CGNAT и перегрузке ретранслятора: добавлен быстрый многопортовый опрос STUN при малом числе доступных серверов, объединение публичных IP из TCP STUN и проверенных PRFLX-кандидатов даже на узлах с несколькими сетевыми интерфейсами, а также автоматический переход с веса 3:1 к равномерному круговому опросу 1:1 после двух пустых волн.",
+    "Исправлены мгновенные обрывы первого раунда и длительные зависания согласования: при кратковременном возврате состояния компонента в CONNECTED ожидание READY ограничено 3 секундами вместо немедленной остановки, а зависания на этапе Hello ограничены 10 секундами с редкими повторами и быстрым переходом на сигнальный обход.",
+    "Улучшены запуск на устройствах с несколькими интерфейсами и точность определения NAT: добавлено ожидание до 1,8 с для завершения параллельного UDP+TCP STUN, однократное обновление раунда при появлении новых публичных IP и защита от ошибочной классификации Cone NAT как линейно-симметричного при обновлении через один STUN.",
+    "Ранее в 1.7.13-17",
     "Добавлен безэкранный режим SSH и перенаправления TCP-портов: запускайте проброс портов напрямую с главной карточки (по ID или в локальной сети), из недавних устройств или активного сеанса без захвата экрана, кодирования, экрана конфиденциальности и блокировки при отключении, с горячим переходом к рабочему столу без разрыва туннелей. Окно проброса портов хранит правила для каждого устройства, копирует SSH-команды и безопасно открывает системный терминал. По умолчанию на хосте действует политика «Только 127.0.0.1» с защитой от SSRF, метаданных, DNS-ребиндинга и зарезервированных портов, а также поддержкой службы Windows; в CLI добавлены tunnel -L и tunnel --stdio для OpenSSH ProxyCommand.",
     "Сглажены всплески задержки видео в сетях WAN и Wi-Fi с низким RTT: нулевая задержка пакетной отправки оставлена для настоящей LAN (RTT <= 3 мс), а для прямых каналов 3–25 мс введены микросглаживание 1 мс и лимиты всплеска 32 КБ / 24 КБ, устраняющие редкие пики повторной передачи 180–482 мс.",
     "Устранён эффект наблюдателя для Metal Direct-to-Display на macOS и улучшена панель статистики: открытие окна статистики в полноэкранном игровом режиме больше не отключает аппаратный прямой вывод Metal (данные показываются в лёгкой нативной панели), а задержка видео отображается как устойчивая к выбросам медиана P50 с разбивкой «обработка+вывод» и индикатором Direct.",
@@ -256,6 +272,10 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-18 の更新内容",
+    "キャリアのマルチ出口 CGNAT ローテーションや混雑したリレー環境での P2P ホールパンチング成功率を大幅に強化しました。応答する UDP STUN サーバーが少ない場合のマルチポート同時探索を追加し、マルチ NIC 環境でも TCP STUN および認証済み PRFLX 出口 IP を統合、2 ウェーブ未到達後は 3:1 重み付けを 1:1 均等ラウンドロビンへ自動減衰します。",
+    "リレー確立後の一時的な状態遷移による即座の中断と長時間の無応答デッドロックを修正しました。候補予測チェック中の一時的な CONNECTED 状態では最大 3 秒間 READY 復帰を待機し、Hello 交渉は低頻度リトライと 10 秒上限を設けて混雑時に速やかにシグナリング経路へフォールバックします。",
+    "マルチ NIC 起動タイミングと NAT 判定精度を改善しました。初回ラウンド前に UDP+TCP STUN 完了を最大 1.8 秒待機し、未検出の出口 IP が後から判明して初回無応答の場合は 1 回だけ自動アップグレード再試行を行います。また、単一 STUN 更新時に Cone NAT が線形対称 NAT と誤判定される不具合を修正しました。",
     "1.7.13-17 の更新内容",
     "画面配信なしの SSH・TCP ポートフォワーディングモードを追加：ホーム接続カード（デバイス ID・LAN 直結）、最近の接続、リモートデスクトップ／ファイル転送画面から直接起動でき、画面キャプチャやエンコードを行わず、プライバシー画面や切断時ロックも発動しません。アクティブなトンネルを維持したままワンクリックでリモートデスクトップへ移行可能で、デバイス別のルール保存、SSH コマンドコピー、安全なネイティブターミナル起動に対応。ホスト側は既定で「ローカルループバックのみ（127.0.0.1）」を採用し、SSRF・メタデータ・DNS リバインディング・予約ポート保護と Windows 無人サービスに対応。CLI にも tunnel -L と OpenSSH ProxyCommand 向け tunnel --stdio を追加しました。",
     "低 RTT のインターネット／Wi-Fi 環境での遅延スパイクを抑制：0 ms 一括バースト送信を真の LAN（RTT ≤ 3 ms）に限定し、3–25 ms の直結回線には 1 ms マイクロペーシングと 32 KB / 24 KB の段階的バースト上限を適用することで、局所的なパケットロスによる 180–482 ms の再送スパイクを低減しました。",
@@ -320,7 +340,11 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-17 업데이트 내용",
+    "1.7.13-18 업데이트 내용",
+    "통신사 다중 출구 CGNAT 로테이션 및 혼잡한 릴레이 환경에서의 P2P 홀펀칭 성공률을 크게 강화했습니다. 응답하는 UDP STUN 서버가 적을 때 다중 포트 동시 탐색을 수행하고, 다중 NIC 환경에서도 TCP STUN 및 인증된 PRFLX 공인 출구 IP를 병합하며, 2회 웨이브 무응답 시 3:1 가중치를 1:1 균등 라운드로빈으로 자동 전환합니다.",
+    "릴레이 연결 후 일시적 상태 변동으로 인한 즉시 중단과 장시간 무응답 교착 상태를 수정했습니다. 후보 예측 검사 중 잠시 CONNECTED로 전환될 때 최대 3초간 READY 복귀를 대기하며, Hello 협상에 저빈도 재전송과 10초 제한을 두어 릴레이 혼잡 시 60~80초 멈추지 않고 즉시 시그널링 우회로 전환합니다.",
+    "다중 NIC 초기 시작 타이밍과 NAT 유형 판별 정확도를 개선했습니다. 다중 NIC 호스트에서 병렬 UDP+TCP STUN 탐색을 최대 1.8초 대기하고, 조기 시작 후 새 출구 IP가 발견되어 초기 라운드가 실패하면 1회 자동 업그레이드 재시도를 수행하며, 단일 STUN 갱신 시 Cone NAT가 선형 대칭 NAT로 오분류되는 문제를 해결했습니다.",
+    "1.7.13-17 이전 업데이트",
     "화면 전송 없는 SSH 및 TCP 포트 포워딩 모드 추가: 홈 연결 카드(장치 ID 및 LAN 직결), 최근 연결, 원격 데스크톱/파일 전송 창에서 화면 캡처·인코딩 및 프라이버시 화면·연결 해제 잠금 없이 바로 포트 포워딩을 시작할 수 있으며, 활성 터널을 유지한 채 원클릭으로 원격 데스크톱으로 전환할 수 있습니다. 전용 창에서 장치별 규칙 저장, SSH 명령 복사, 안전한 기본 터미널 실행을 지원하며 호스트 기본 정책은 로컬 루프백(127.0.0.1) 전용으로 SSRF·메타데이터·DNS 리바인딩·예약 포트 보호 및 Windows 무인 서비스를 지원합니다. CLI에도 tunnel -L과 OpenSSH ProxyCommand용 tunnel --stdio가 추가되었습니다.",
     "저지연 WAN 및 Wi-Fi 구간의 지연 급등 완화: 0 ms 전체 프레임 버스트 전송을 실제 LAN(RTT ≤ 3 ms)으로 한정하고, 3–25 ms 직결 링크에는 1 ms 미세 페이싱과 32 KB / 24 KB 단계별 버스트 상한을 적용해 간헐적 패킷 손실로 인한 180–482 ms 재전송 스파이크를 크게 줄였습니다.",
     "macOS 하드웨어 직스캔 관측자 효과 해소 및 지연 통계 개선: 전체 화면 게임 모드에서 성능 패널을 열어도 macOS Metal Direct-to-Display가 꺼지지 않고 우측 상단 경량 네이티브 카드로 실시간 통계를 표시합니다. 비디오 지연은 단일 스파이크에 강한 P50 중앙값과 처리+표시 세부 분해, Direct 표시로 업그레이드되었습니다.",
@@ -384,7 +408,11 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-17",
+    "Neuerungen in 1.7.13-18",
+    "P2P-Hole-Punching bei rotierendem Multi-Egress-CGNAT und überlasteten Relays deutlich verbessert: Bei wenigen erreichbaren UDP-STUN-Servern wird ein schneller Multi-Port-Burst zur Erkennung aller Ausgangs-IPs ausgeführt; TCP-STUN- und authentifizierte PRFLX-IPs werden auch bei Multi-NIC-Peers zusammengeführt, und nach zwei erfolglosen Wellen wechselt die 3:1-Gewichtung automatisch auf 1:1-Round-Robin.",
+    "Sofortige Rundenabbrüche und lange stille Aushandlungsblockaden behoben: Kurze CONNECTED-Übergänge während Kandidatenprüfungen warten nun bis zu 3 Sekunden auf READY statt sofort abzubrechen; Hello-Aushandlungen werden mit langsamen Wiederholungen auf 10 Sekunden begrenzt, sodass bei überlastetem TURN rechtzeitig der Signaling-Fallback greift.",
+    "Multi-NIC-Startverhalten und NAT-Erkennung verfeinert: Auf Multi-NIC-Geräten wird bis zu 1,8 Sekunden auf die parallele UDP+TCP-STUN-Erkennung gewartet, mit einmaligem Upgrade-Neustart bei neu entdeckten Ausgangs-IPs nach erfolgloser erster Epoche; zudem werden portbewahrende Cone-NATs bei Einzel-STUN-Aktualisierungen nicht mehr als linear-symmetrisch fehlklassifiziert.",
+    "Früher in 1.7.13-17",
     "Bildschirmloser SSH- und TCP-Portweiterleitungsmodus hinzugefügt: Portweiterleitung direkt aus der Startkarte (Geräte-ID und LAN), den letzten Verbindungen oder aktiven Desktop-/Dateisitzungen ohne Bildschirmaufnahme, Encodierung, Datenschutzschirm oder Trennsperre starten und per Klick nahtlos auf den Remote-Desktop wechseln, ohne aktive Tunnel zu trennen. Das eigene Fenster speichert Regeln pro Gerät, kopiert SSH-Befehle und startet das Systemterminal sicher. Hosts nutzen standardmäßig nur Loopback (127.0.0.1) mit SSRF-, Metadaten-, DNS-Rebinding- und Port-Schutz sowie Windows-Dienstunterstützung; die CLI ergänzt tunnel -L und tunnel --stdio für OpenSSH ProxyCommand.",
     "Latenzspitzen bei direkten WAN- und WLAN-Verbindungen mit niedrigem RTT geglättet: 0-ms-Vollbild-Bursts gelten gezielt für echtes LAN (RTT <= 3 ms), während direkte 3–25-ms-Strecken 1-ms-Mikro-Pacing und gestufte Burst-Grenzen von 32 KB / 24 KB nutzen, um sporadische 180–482-ms-Retransmit-Spitzen zu vermeiden.",
     "Beobachtereffekt bei macOS Direct-to-Display beseitigt und Latenzanzeige verbessert: Das Statistik-Overlay deaktiviert im Vollbild-Spielmodus nicht mehr macOS Metal Direct-to-Display, sondern nutzt eine leichtgewichtige native Overlay-Karte; die Videolatenz zeigt nun einen ausreißerfesten P50-Median mit Verarbeitung+Darstellung und Direct-Hinweis.",
@@ -448,7 +476,11 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de 1.7.13-17",
+    "Nouveautés de 1.7.13-18",
+    "Fiabilité du hole-punching P2P renforcée face à la rotation CGNAT multi-sorties et aux relais congestionnés : ajout d’une exploration STUN multi-ports rapide lorsque peu de serveurs UDP STUN répondent, fusion des IP publiques TCP STUN et PRFLX authentifiées même en multi-NIC, et passage automatique de la pondération 3:1 à une répartition uniforme 1:1 après deux vagues sans réponse.",
+    "Correction des arrêts immédiats et blocages silencieux lors de la négociation : les brèves transitions vers CONNECTED pendant les vérifications de candidats attendent jusqu’à 3 secondes le retour à READY au lieu d’échouer aussitôt, et l’étape Hello est plafonnée à 10 secondes avec relances lentes pour basculer rapidement sur la signalisation en cas de congestion TURN.",
+    "Amélioration du démarrage multi-NIC et de la classification NAT : attente bornée à 1,8 seconde de la découverte UDP+TCP STUN sur les hôtes multi-NIC, mise à niveau unique si de nouvelles IP de sortie apparaissent après une première époque sans réponse, et correction d’une erreur classant certains Cone NAT comme symétriques linéaires lors d’un rafraîchissement STUN unique.",
+    "Précédemment dans 1.7.13-17",
     "Ajout du mode SSH et redirection de ports TCP sans partage d’écran : lancez la redirection depuis l’accueil (ID ou LAN), les appareils récents ou une session active sans capture, encodage, écran de confidentialité ni verrouillage à la déconnexion, avec passage à chaud au bureau distant sans couper les tunnels. La fenêtre dédiée mémorise les règles par appareil, copie les commandes SSH et ouvre le terminal natif en toute sécurité. Les hôtes utilisent par défaut la politique Boucle locale uniquement (127.0.0.1) avec protections SSRF, métadonnées, DNS rebinding et ports réservés, plus prise en charge du service Windows ; le CLI ajoute tunnel -L et tunnel --stdio pour OpenSSH ProxyCommand.",
     "Réduction des pics de latence vidéo sur WAN/Wi-Fi à faible RTT : l’envoi en rafale sans délai (0 ms) est réservé au vrai LAN (RTT <= 3 ms), tandis que les liens directs de 3 à 25 ms appliquent un micro-lissage de 1 ms et des plafonds de rafale de 32 Ko / 24 Ko afin d’éliminer les pics de retransmission de 180 à 482 ms.",
     "Suppression de l’effet observateur sous macOS Direct-to-Display et statistiques enrichies : ouvrir le panneau de performances en mode Jeu plein écran ne désactive plus macOS Metal Direct-to-Display grâce à une carte native légère sans capture de focus ; la latence vidéo affiche désormais une médiane P50 résistante aux pics avec détail traitement+affichage et indicateur Direct.",
@@ -512,7 +544,11 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-17",
+    "Novedades de la versión 1.7.13-18",
+    "Mayor fiabilidad del hole-punching P2P ante rotación CGNAT multisalida y congestión de relé: se añade exploración STUN multipuerto rápida cuando responden pocos servidores UDP STUN, se fusionan IP públicas de TCP STUN y PRFLX autenticadas incluso con múltiples interfaces de red, y tras dos oleadas sin respuesta el reparto 3:1 pasa automáticamente a distribución uniforme 1:1.",
+    "Corregidos los cortes instantáneos y bloqueos prolongados en la negociación: las transiciones breves a CONNECTED durante comprobaciones de candidatos esperan hasta 3 segundos la vuelta a READY en lugar de abortar al instante, y el estado Hello se limita a 10 segundos con reintentos espaciados para activar a tiempo el respaldo por señalización ante congestión TURN.",
+    "Mejorados el arranque multi-NIC y la precisión de detección NAT: espera acotada de hasta 1,8 segundos para completar el descubrimiento UDP+TCP STUN en equipos con varias tarjetas de red, reintento único de actualización si aparecen nuevas IP de salida tras una primera época sin aciertos, y corrección de falsas clasificaciones de Cone NAT como simétrico lineal.",
+    "Anteriormente en 1.7.13-17",
     "Nuevo modo SSH y reenvío de puertos TCP sin transmisión de pantalla: ábrelo desde la tarjeta principal (ID o LAN), dispositivos recientes o una sesión activa sin captura ni codificación y sin activar pantalla de privacidad ni bloqueo al desconectar, con salto en caliente al escritorio remoto sin cortar túneles activos. La ventana dedicada guarda reglas por dispositivo, copia comandos SSH y abre el terminal nativo de forma segura. El host aplica por defecto Solo loopback (127.0.0.1) con protecciones SSRF, metadatos, DNS rebinding y puertos reservados, además de soporte para el servicio de Windows; la CLI añade tunnel -L y tunnel --stdio para OpenSSH ProxyCommand.",
     "Estabilidad de latencia mejorada en WAN y Wi-Fi de bajo RTT: las ráfagas completas de 0 ms se reservan para LAN real (RTT <= 3 ms), mientras que los enlaces directos de 3–25 ms emplean micro-pacing de 1 ms y límites de ráfaga de 32 KB / 24 KB para evitar pérdidas por microrráfagas y picos de retransmisión de 180–482 ms.",
     "Eliminado el efecto observador en macOS Direct-to-Display y métricas mejoradas: abrir el panel de rendimiento en modo Juego a pantalla completa ya no desactiva macOS Metal Direct-to-Display, mostrando en su lugar una tarjeta nativa ligera sin foco; la latencia de vídeo muestra ahora la mediana P50 resistente a picos con desglose de proceso+presentación e indicador Direct.",
@@ -576,7 +612,11 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-17",
+    "Novidades da versão 1.7.13-18",
+    "Maior confiabilidade do hole-punching P2P sob rotação CGNAT multissaída e congestionamento de relay: adicionada sondagem STUN multiporta rápida quando poucos servidores UDP STUN respondem, mesclagem de IPs públicos de TCP STUN e PRFLX autenticados mesmo em dispositivos multi-NIC, e decaimento automático do peso 3:1 para rodízio uniforme 1:1 após duas ondas sem resposta.",
+    "Corrigidos abortos imediatos e travamentos silenciosos na negociação: quedas breves para CONNECTED durante checagens de candidatos agora aguardam até 3 segundos pelo retorno a READY em vez de encerrar na hora, e o estágio Hello passa a ter limite de 10 segundos com reenvios lentos para acionar o fallback por sinalização sem travar 60–80 segundos.",
+    "Aprimorados a inicialização multi-NIC e a detecção de NAT: espera de até 1,8 segundo em hosts multi-NIC pela descoberta paralela UDP+TCP STUN, atualização única caso novos IPs de saída surjam após uma primeira época sem acerto, e correção de erro que classificava Cone NAT preservador de porta como simétrico linear em atualizações com um único STUN.",
+    "Anteriormente na versão 1.7.13-17",
     "Novo modo SSH e encaminhamento de portas TCP sem transmissão de tela: inicie o encaminhamento direto do cartão inicial (ID ou LAN), conexões recentes ou sessões ativas sem captura, codificação, tela de privacidade ou bloqueio ao desconectar, com upgrade imediato para área de trabalho remota sem derrubar túneis ativos. A janela dedicada salva regras por dispositivo, copia comandos SSH e abre o terminal nativo com segurança. O host usa por padrão Somente loopback (127.0.0.1) com proteção contra SSRF, metadados, DNS rebinding e portas reservadas, além de suporte ao serviço do Windows; a CLI adiciona tunnel -L e tunnel --stdio para OpenSSH ProxyCommand.",
     "Picos de latência reduzidos em WAN e Wi-Fi de baixo RTT: rajadas sem espera (0 ms) ficam restritas à LAN real (RTT <= 3 ms), enquanto links diretos de 3–25 ms usam micro-pacing de 1 ms e tetos de rajada de 32 KB / 24 KB, eliminando picos esporádicos de retransmissão de 180–482 ms.",
     "Eliminado o efeito observador no macOS Direct-to-Display e estatísticas aprimoradas: abrir o painel de desempenho no Modo Jogo em tela cheia não desativa mais o macOS Metal Direct-to-Display, exibindo um cartão nativo leve sem foco; a latência de vídeo agora exibe mediana P50 resistente a picos com divisão processamento+exibição e selo Direct.",
@@ -640,7 +680,11 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-17 sürümündeki yenilikler",
+    "1.7.13-18 sürümündeki yenilikler",
+    "Çok çıkışlı CGNAT rotasyonu ve yoğun aktarma (relay) koşullarında P2P delik açma güvenilirliği güçlendirildi: az sayıda UDP STUN sunucusu yanıt verdiğinde hızlı çok portlu çıkış IP taraması eklendi, çoklu ağ kartlarında dahi TCP STUN ve doğrulanmış PRFLX genel IP adresleri birleştirildi ve iki boş dalga sonrası 3:1 ağırlıklandırma otomatik olarak 1:1 eşit döngüye geçirildi.",
+    "Aktarma kurulduktan sonra kısa durum geçişlerinde anlık kesilmeler ve uzun sessiz kilitlenmeler giderildi: aday doğrulaması sırasındaki kısa CONNECTED geçişlerinde anında durmak yerine READY için en fazla 3 saniye bekleniyor; Hello aşaması yavaş tekrarlarla 10 saniye ile sınırlandırılarak yoğun TURN altında 60–80 saniye beklemeden sinyal yedeğine geçiliyor.",
+    "Çoklu ağ kartı başlangıç zamanlaması ve NAT sınıflandırması iyileştirildi: paralel UDP+TCP STUN keşfi için en fazla 1,8 saniye bekleniyor, erken başlayan tur yanıt almazsa yeni keşfedilen çıkış IP’leriyle tek seferlik yükseltme yapılıyor ve tek STUN yenilemesinde Cone NAT’ın doğrusal simetrik olarak yanlış sınıflandırılması önlendi.",
+    "1.7.13-17 önceki değişiklikler",
     "Ekransız SSH ve TCP bağlantı noktası yönlendirme modu eklendi: ana bağlantı kartından (cihaz kimliği ve LAN), son bağlantılardan veya etkin masaüstü/dosya oturumundan ekran yakalama, kodlama, gizlilik ekranı veya bağlantı kesme kilidi olmadan doğrudan port yönlendirme başlatın ve etkin tünelleri koparmadan tek tıkla uzak masaüstüne geçin. Özel pencere cihaz başına kuralları güvenle saklar, SSH komutlarını kopyalar ve yerel terminali güvenle açar. Ana bilgisayar varsayılan olarak Yalnızca Loopback (127.0.0.1) ilkesi, SSRF/meta veri/DNS rebinding/ayrılmış port koruması ve Windows hizmeti desteği sunar; CLI tarafına tunnel -L ve OpenSSH ProxyCommand için tunnel --stdio eklendi.",
     "Düşük RTT WAN ve Wi-Fi bağlantılarında gecikme sıçramaları azaltıldı: 0 ms tam kare patlama gönderimi gerçek LAN (RTT <= 3 ms) için sınırlandırılırken, 3–25 ms doğrudan bağlantılarda 1 ms mikro dengeleme ve 32 KB / 24 KB patlama tavanı ile 180–482 ms yeniden iletim sıçramaları önlendi.",
     "macOS Direct-to-Display gözlemci etkisi giderildi ve gecikme göstergesi iyileştirildi: tam ekran Oyun Modunda performans penceresini açmak artık macOS Metal Direct-to-Display donanım çıkışını kapatmıyor ve sağ üstte hafif yerel kart gösteriyor; video gecikmesi artık tek kare sıçramalarına dayanıklı P50 medyan, işleme+sunum ayrımı ve Direct göstergesi sunar.",
@@ -704,7 +748,11 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-17",
+    "מה חדש בגרסה 1.7.13-18",
+    "שופרה משמעותית אמינות חיבור P2P במצבי רוטציית CGNAT מרובת יציאות ועומס בממסר: נוספה סריקת STUN מהירה מרובת פורטים כאשר מעט שרתי UDP STUN מגיבים, שולבו כתובות יציאה ציבוריות מ-TCP STUN וממועמדי PRFLX מאומתים גם במחשבים מרובי כרטיסי רשת, ולאחר שני גלים ללא תגובה השקלול 3:1 עובר אוטומטית לסבב שוויוני 1:1.",
+    "תוקנו הפסקות מיידיות וקיפאונות שקטים ארוכים בשלב המשא-ומתן: מעבר רגעי למצב CONNECTED בזמן בדיקות מועמדים ממתין כעת עד 3 שניות לחזרה ל-READY במקום להפסיק מיידית, ושלב Hello מוגבל ל-10 שניות עם שידורים חוזרים איטיים למעבר מהיר לחלופת איתות בעומס TURN.",
+    "שופרו תזמון ההפעלה במערכות מרובות כרטיסי רשת ודיוק זיהוי ה-NAT: המתנה מוגבלת של עד 1.8 שניות להשלמת גילוי UDP+TCP STUN לפני הסבב הראשון, שדרוג חד-פעמי אם התגלו כתובות יציאה חדשות לאחר סבב ראשון ללא פגיעה, ותיקון סיווג שגוי של Cone NAT כסימטרי ליניארי בעת רענון STUN בודד.",
+    "קודם בגרסה 1.7.13-17",
     "נוסף מצב SSH והעברת פורטים (TCP) ללא שידור מסך: ניתן לפתוח העברת פורטים ישירות מכרטיס החיבור הראשי (מזהה מכשיר ו-LAN), חיבורים אחרונים או סשן פעיל ללא לכידת מסך, קידוד, מסך פרטיות או נעילה בניתוק, ולשדרג בלחיצה לשולחן עבודה מרוחק מבלי לנתק מנהרות פעילות. החלון הייעודי שומר חוקים לכל מכשיר, מעתיק פקודות SSH ומפעיל את הטרמינל המקומי בצורה מאובטחת. המארח מוגדר כברירת מחדל ל-Loopback בלבד (127.0.0.1) עם הגנות SSRF, מטא-דאטה, DNS rebinding ופורטים שמורים ותמיכה בשירות Windows; ל-CLI נוספו tunnel -L ו-tunnel --stdio עבור OpenSSH ProxyCommand.",
     "צמצום קפיצות השהיה ברשתות WAN ו-Wi-Fi בעלות RTT נמוך: שליחת פרץ ללא המתנה (0 ms) הוגבלה לרשת LAN אמיתית (RTT <= 3 ms), ובחיבורים ישירים של 3–25 ms מופעלים מיקרו-החלקה של 1 ms ותקרות פרץ של 32 KB / 24 KB למניעת קפיצות שידור חוזר של 180–482 ms.",
     "בוטלה השפעת הצופה ב-macOS Direct-to-Display ושודרגה תצוגת הביצועים: פתיחת חלון הסטטיסטיקה במסך מלא במצב משחק אינה מכבה עוד את macOS Metal Direct-to-Display ומציגה כרטיס מקומי קל בפינה הימנית העליונה; השהיית הווידאו מוצגת כעת כחציון P50 עמיד לקפיצות עם פירוט עיבוד+הצגה וסימון Direct.",
@@ -768,7 +816,11 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-17",
+    "Có gì mới trong phiên bản 1.7.13-18",
+    "Tăng cường mạnh độ ổn định đục lỗ P2P khi nhà mạng xoay nhiều IP CGNAT và máy chủ chuyển tiếp bị nghẽn: bổ sung thăm dò STUN đa cổng nhanh khi chỉ có ít máy chủ UDP STUN phản hồi, hợp nhất IP công cộng từ TCP STUN và PRFLX đã xác thực ngay cả trên thiết bị nhiều card mạng, và tự động chuyển trọng số 3:1 sang chia đều 1:1 sau hai đợt không trúng để tránh IP cũ chiếm lưu lượng.",
+    "Khắc phục lỗi dừng ngay vòng đầu và treo im lặng kéo dài khi thương lượng: khi trạng thái tạm lùi về CONNECTED lúc kiểm tra ứng viên sẽ chờ tối đa 3 giây để trở lại READY thay vì hủy ngay, đồng thời giới hạn trạng thái Hello ở mức 10 giây kèm gửi giữ kết nối chậm để sớm chuyển sang kênh báo hiệu dự phòng thay vì kẹt 60–80 giây.",
+    "Cải thiện thời điểm khởi chạy đa card mạng và độ chính xác nhận diện NAT: chờ tối đa 1,8 giây cho quá trình thăm dò UDP+TCP STUN song song trước vòng đầu, cho phép nâng cấp một lần nếu phát hiện thêm IP ngõ ra sau lượt đầu không có phản hồi, và sửa lỗi nhận nhầm Cone NAT giữ cổng thành NAT đối xứng tuyến tính khi làm mới STUN đơn lẻ.",
+    "Trước đó trong bản 1.7.13-17",
     "Bổ sung chế độ SSH và chuyển tiếp cổng TCP không truyền màn hình: mở trực tiếp từ thẻ kết nối trang chủ (ID thiết bị và LAN), kết nối gần đây hoặc phiên điều khiển/truyền tệp mà không chụp màn hình, không mã hóa, không kích hoạt màn hình riêng tư hay khóa khi ngắt kết nối, đồng thời hỗ trợ chuyển nóng sang màn hình từ xa mà không làm đứt tunnel đang chạy. Cửa sổ chuyên dụng lưu quy tắc theo từng thiết bị, sao chép lệnh SSH và mở terminal gốc an toàn. Máy đích mặc định chính sách Chỉ cục bộ (127.0.0.1) kèm bảo vệ SSRF, metadata, DNS rebinding, cổng dành riêng và hỗ trợ dịch vụ Windows; CLI bổ sung tunnel -L và tunnel --stdio cho OpenSSH ProxyCommand.",
     "Giảm các đỉnh trễ video trên mạng WAN và Wi-Fi có RTT thấp: giới hạn phát dồn 0 ms cho mạng LAN thực sự (RTT <= 3 ms), còn kết nối trực tiếp 3–25 ms dùng điều tiết vi mô 1 ms và trần phát dồn 32 KB / 24 KB nhằm triệt tiêu các đỉnh truyền lại 180–482 ms do mất gói cục bộ.",
     "Khắc phục hiệu ứng quan sát trên macOS Direct-to-Display và nâng cấp hiển thị độ trễ: mở bảng hiệu năng trong Chế độ Trò chơi toàn màn hình không còn tắt macOS Metal Direct-to-Display mà hiển thị thẻ nổi gốc gọn nhẹ ở góc trên phải; độ trễ video nay hiển thị trung vị P50 chống nhiễu kèm phân tách xử lý+hiển thị và dấu hiệu Direct.",
