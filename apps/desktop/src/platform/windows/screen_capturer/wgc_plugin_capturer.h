@@ -53,7 +53,7 @@ class WgcPluginCapturer final : public ScreenCapturer {
       return nullptr;
     }
 
-    const auto read_rate = [](const void* context) {
+    const CrossDeskWgcReadFrameRate read_rate = [](const void* context) {
       return static_cast<const std::atomic<int>*>(context)->load(
           std::memory_order_relaxed);
     };

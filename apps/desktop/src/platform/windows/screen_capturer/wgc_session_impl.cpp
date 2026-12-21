@@ -48,6 +48,20 @@ Microsoft::WRL::ComPtr<IDXGIAdapter1> FindHardwareAdapterForMonitor(
   return nullptr;
 }
 
+HRESULT DwmGetWindowAttributeDynamic(HWND hwnd, DWORD attribute,
+                                     PVOID pv_attribute, DWORD cb_attribute) {
+  using DwmGetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
+  static const auto fn = []() -> DwmGetWindowAttributeFn {
+    HMODULE module = GetModuleHandleW(L"dwmapi.dll");
+    if (!module) module = LoadLibraryW(L"dwmapi.dll");
+    if (!module) return nullptr;
+    return reinterpret_cast<DwmGetWindowAttributeFn>(
+        GetProcAddress(module, "DwmGetWindowAttribute"));
+  }();
+  if (!fn) return E_NOTIMPL;
+  return fn(hwnd, attribute, pv_attribute, cb_attribute);
+}
+
 void ApplyCaptureBorderPreference(
     const winrt::Windows::Graphics::Capture::GraphicsCaptureSession& session) {
 #ifdef ____x_ABI_CWindows_CGraphics_CCapture_CIGraphicsCaptureSession3_INTERFACE_DEFINED__
@@ -312,8 +326,9 @@ bool WgcSessionImpl::ComputeCursorCaptured() const {
     }
     ScopedWindowsPhysicalCoordinates physical_coords;
     RECT bounds{};
-    if (FAILED(DwmGetWindowAttribute(target_.hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
-                                     &bounds, sizeof(bounds))) &&
+    if (FAILED(DwmGetWindowAttributeDynamic(
+            target_.hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds,
+            sizeof(bounds))) &&
         !GetWindowRect(target_.hwnd, &bounds)) {
       return false;
     }

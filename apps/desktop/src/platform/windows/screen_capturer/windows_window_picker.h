@@ -68,6 +68,21 @@ inline const AdvapiTokenApi& GetAdvapiTokenApi() {
   return api;
 }
 
+inline HRESULT DwmGetWindowAttributeDynamic(HWND hwnd, DWORD attribute,
+                                            PVOID pv_attribute,
+                                            DWORD cb_attribute) {
+  using DwmGetWindowAttributeFn = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
+  static const auto fn = []() -> DwmGetWindowAttributeFn {
+    HMODULE module = GetModuleHandleW(L"dwmapi.dll");
+    if (!module) module = LoadLibraryW(L"dwmapi.dll");
+    if (!module) return nullptr;
+    return reinterpret_cast<DwmGetWindowAttributeFn>(
+        GetProcAddress(module, "DwmGetWindowAttribute"));
+  }();
+  if (!fn) return E_NOTIMPL;
+  return fn(hwnd, attribute, pv_attribute, cb_attribute);
+}
+
 inline std::string WindowsWideToUtf8(const wchar_t* text, int length = -1) {
   if (!text) return {};
   const int actual_len =
@@ -177,8 +192,8 @@ inline bool QueryWindowsWindowBounds(HWND hwnd,
   const bool has_raw = GetWindowRect(hwnd, &raw_rect) != FALSE;
   RECT ext_rect{};
   const bool has_ext =
-      SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
-                                      &ext_rect, sizeof(ext_rect)));
+      SUCCEEDED(detail::DwmGetWindowAttributeDynamic(
+          hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &ext_rect, sizeof(ext_rect)));
   if (!has_ext && !has_raw) return false;
 
   const RECT& chosen_ext = has_ext ? ext_rect : raw_rect;
@@ -292,8 +307,8 @@ inline bool IsCapturableWindowsTopLevelWindow(
   // Exclude invisible/suspended UWP windows and windows on other virtual
   // desktops reported as DWM cloaked.
   DWORD cloaked = 0;
-  if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked,
-                                      sizeof(cloaked))) &&
+  if (SUCCEEDED(detail::DwmGetWindowAttributeDynamic(
+          hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
       cloaked != 0) {
     return false;
   }
