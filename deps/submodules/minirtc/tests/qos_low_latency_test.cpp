@@ -3,6 +3,10 @@
 #include "native_video_frame.h"
 #include "pacing_controller.h"
 #include "pacing_policy.h"
+
+// Standalone QoS gate links qos/ and common/ objects without rtp_packet/.
+#include "rtp_packet.cpp"
+#include "rtp_packet_to_send.cpp"
 #include "video_recovery_timing.h"
 
 #include <cstdint>
