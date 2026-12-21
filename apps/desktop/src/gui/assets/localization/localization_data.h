@@ -227,6 +227,7 @@ inline constexpr TranslationRow kTranslationRows[] = {
   {"收起控制栏", {"收起控制栏", "Collapse Control Bar", "Свернуть панель управления", "收起控制欄", "コントロールバーを折りたたむ", "축소 컨트롤 바", "Steuerleiste ausblenden", "Réduire la barre de contrôle", "Contraer barra de control", "Recolher barra de controle", "Denetim çubuğunu daralt", "כיווץ סרגל השליטה", "Thu gọn thanh điều khiển"}},
   {"数据", {"数据", "Data", "Данные", "資料", "データ", "데이터", "Daten", "Données", "Datos", "Dados", "Veriler", "נתונים", "Dữ liệu"}},
   {"文件传输:", {"文件传输:", "File Transfer:", "Передача файлов:", "檔案傳輸:", "ファイル転送:", "파일 전송:", "Dateiübertragung:", "Transfert de fichiers :", "Transferencia de archivos:", "Transferência de arquivos:", "Dosya aktarımı:", "העברת קבצים:", "Truyền tệp:"}},
+  {"接收端已达并发上限，请稍后重试", {"接收端已达并发上限，请稍后重试", "Receiver’s concurrent transfer limit reached. Try again later.", "У получателя слишком много одновременных передач. Повторите позже.", "接收端已達同時傳輸上限，請稍後再試", "受信側の同時受信数が上限に達しました。後で再試行してください。", "동시 수신 한도에 도달했습니다. 나중에 다시 시도하세요.", "Limit für parallele Übertragungen beim Empfänger erreicht. Später erneut versuchen.", "Limite de réceptions simultanées atteinte. Réessayez plus tard.", "Límite de recepciones simultáneas alcanzado. Reintenta más tarde.", "Limite de recebimentos simultâneos atingido. Tente mais tarde.", "Eşzamanlı alım sınırına ulaşıldı. Daha sonra tekrar deneyin.", "מספר ההעברות במקביל אצל המקבל הגיע למגבלה. נסו שוב מאוחר יותר.", "Đã đạt giới hạn nhận tệp đồng thời. Hãy thử lại sau."}},
   {"文件传输进度", {"文件传输进度", "File Transfer Progress", "Прогресс передачи файлов", "檔案傳輸進度", "ファイル転送の進行状況", "파일 전송 진행", "Dateiübertragungsfortschritt", "Progression du transfert de fichiers", "Progreso de la transferencia de archivos", "Progresso da transferência de arquivos", "Dosya aktarımının ilerlemesi", "התקדמות העברת הקבצים", "Tiến độ truyền tệp"}},
   {"文件保存目录", {"文件保存目录", "Received file directory", "Каталог получаемых файлов", "檔案儲存目錄", "受信ファイルディレクトリ", "수신된 파일 디렉터리", "Verzeichnis der empfangenen Dateien", "Répertoire des fichiers reçus", "Directorio de archivos recibidos", "Diretório de arquivo recebido", "Alınan dosyaların klasörü", "תיקיית הקבצים שהתקבלו", "Thư mục lưu tệp nhận"}},
   {"文件发送进度", {"文件发送进度", "File Sending Progress", "Отправка файла", "檔案傳送進度", "ファイル送信の進行状況", "파일 전송 진행 상황", "Fortschritt beim Senden der Datei", "Progression de l'envoi du fichier", "Progreso del envío de archivos", "Progresso do envio de arquivos", "Dosya gönderiminin ilerlemesi", "התקדמות שליחת הקבצים", "Tiến độ gửi tệp"}},
@@ -596,6 +597,7 @@ inline constexpr TranslationRow kTranslationRows[] = {
   {"正在接收剪贴板文件", {"正在接收剪贴板文件", "Receiving clipboard files", "Получение файлов буфера обмена", "正在接收剪貼簿檔案", "クリップボードのファイルを受信中", "클립보드 파일 받는 중", "Empfange Zwischenablage-Dateien", "Réception des fichiers du presse-papiers", "Recibiendo archivos del portapapeles", "Recebendo arquivos da área de transferência", "Panodaki dosyalar alınıyor", "מקבל קבצים מלוח העריכה", "Đang nhận tệp từ bảng nhớ tạm"}},
   {"剪贴板文件接收完成", {"剪贴板文件接收完成", "Clipboard files received", "Файлы буфера обмена получены", "剪貼簿檔案接收完成", "クリップボードのファイルを受信しました", "클립보드 파일 수신 완료", "Zwischenablage-Dateien empfangen", "Fichiers du presse-papiers reçus", "Archivos del portapapeles recibidos", "Arquivos da área de transferência recebidos", "Panodaki dosyalar alındı", "הקבצים מלוח העריכה התקבלו", "Đã nhận tệp từ bảng nhớ tạm"}},
   {"剪贴板文件接收失败", {"剪贴板文件接收失败", "Could not receive clipboard files", "Не удалось получить файлы буфера обмена", "剪貼簿檔案接收失敗", "クリップボードのファイルを受信できませんでした", "클립보드 파일을 받지 못했습니다", "Zwischenablage-Dateien nicht empfangen", "Échec de réception des fichiers", "No se pudieron recibir los archivos", "Não foi possível receber os arquivos", "Panodaki dosyalar alınamadı", "לא ניתן לקבל את הקבצים מלוח העריכה", "Không thể nhận tệp từ bảng nhớ tạm"}},
+  {"剪贴板文件粘贴失败", {"剪贴板文件粘贴失败", "Could not paste clipboard files", "Не удалось вставить файлы из буфера обмена", "剪貼簿檔案貼上失敗", "クリップボードのファイルを貼り付けられませんでした", "클립보드 파일을 붙여넣지 못했습니다", "Dateien aus der Zwischenablage konnten nicht eingefügt werden", "Impossible de coller les fichiers du presse-papiers", "No se pudieron pegar los archivos del portapapeles", "Não foi possível colar os arquivos da área de transferência", "Panodaki dosyalar yapıştırılamadı", "לא ניתן להדביק את הקבצים מלוח העריכה", "Không thể dán tệp từ bảng nhớ tạm"}},
   {"已取消文件接收", {"已取消文件接收", "File reception cancelled", "Получение файлов отменено", "已取消檔案接收", "ファイルの受信をキャンセルしました", "파일 받기가 취소되었습니다", "Dateiempfang abgebrochen", "Réception des fichiers annulée", "Recepción de archivos cancelada", "Recebimento de arquivos cancelado", "Dosya alımı iptal edildi", "קבלת הקבצים בוטלה", "Đã hủy nhận tệp"}},
   {"{0} / {1} 个文件", {"{0} / {1} 个文件", "{0} / {1} files", "Файлы: {0} / {1}", "{0} / {1} 個檔案", "{0} / {1} ファイル", "파일 {0} / {1}개", "{0} / {1} Dateien", "{0} / {1} fichiers", "{0} / {1} archivos", "{0} / {1} arquivos", "{0} / {1} dosya", "{0} / {1} קבצים", "{0} / {1} tệp"}},
   {"文件粘贴暂不可用", {"文件粘贴暂不可用", "File paste unavailable", "Вставка файлов недоступна", "檔案貼上暫不可用", "ファイルを貼り付けられません", "파일 붙여넣기를 사용할 수 없습니다", "Dateien einfügen nicht verfügbar", "Collage de fichiers indisponible", "Pegado de archivos no disponible", "Colagem de arquivos indisponível", "Dosya yapıştırma şu anda kullanılamıyor", "הדבקת קבצים לא זמינה", "Tạm thời không thể dán tệp"}},
@@ -839,6 +841,7 @@ inline constexpr TranslationRow kTranslationRows[] = {
   {"快捷键习惯", {"快捷键习惯", "Familiar shortcuts", "Привычные сочетания", "慣用快速鍵", "使い慣れたショートカット", "익숙한 단축키", "Gewohnte Tastenkürzel", "Raccourcis habituels", "Atajos habituales", "Atalhos habituais", "Alışılmış kısayollar", "קיצורים מוכרים", "Phím tắt quen thuộc"}},
   {"物理位置", {"物理位置", "Physical positions", "По расположению", "實體位置", "キーの位置", "물리적 위치", "Tastenpositionen", "Position physique", "Posición física", "Posição física", "Fiziksel konum", "מיקום פיזי", "Vị trí phím"}},
   {"自定义", {"自定义", "Custom", "Пользовательский", "自定義", "カスタム", "커스텀", "Benutzerdefiniert", "Personnalisé", "Personalizado", "Personalizado", "Özel", "מותאם אישית", "Tùy chỉnh"}},
+  {"正在等待远端设备响应…", {"正在等待远端设备响应…", "Waiting for the remote device to respond…", "Ожидание ответа удалённого устройства…", "正在等候遠端裝置回應…", "リモートデバイスからの応答を待っています…", "원격 기기의 응답을 기다리는 중…", "Warten auf eine Antwort des entfernten Geräts…", "En attente d’une réponse de l’appareil distant…", "Esperando la respuesta del dispositivo remoto…", "Aguardando a resposta do dispositivo remoto…", "Uzak cihazın yanıtı bekleniyor…", "ממתינים לתגובה מהמכשיר המרוחק…", "Đang chờ thiết bị từ xa phản hồi…"}},
 };
 
 struct NamedTranslation { const char* name; const char* literal; };
@@ -1082,6 +1085,7 @@ inline constexpr NamedTranslation kNamedTranslations[] = {
   {"lock_on_disconnect", "连接断开后锁屏"},
   {"takes_effect_after_restart", "重启后生效"},
   {"select_file", "选择文件发送"},
+  {"file_receive_limit_reached", "接收端已达并发上限，请稍后重试"},
   {"file_transfer_progress", "文件传输进度"},
   {"file_sending_progress", "文件发送进度"},
   {"file_receiving_progress", "文件接收进度"},
@@ -1794,6 +1798,7 @@ inline constexpr const char* kSlintLiterals[] = {
   X(lock_on_disconnect) \
   X(takes_effect_after_restart) \
   X(select_file) \
+  X(file_receive_limit_reached) \
   X(file_transfer_progress) \
   X(file_sending_progress) \
   X(file_receiving_progress) \

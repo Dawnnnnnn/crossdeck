@@ -171,6 +171,7 @@ private:
   void SyncConnectionDialog();
   void SyncPlatformDialogs();
   void SyncStreamWindows();
+  void SyncStreamLiveness(StreamView& view);
   void InitializeStreamWindow(StreamView& view);
   void SetStreamFullscreen(StreamView& view, bool fullscreen);
   void SyncStreamWindow(StreamView& view);

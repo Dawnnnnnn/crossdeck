@@ -42,6 +42,7 @@
 #include "rendering/video_latency.h"
 #include "runtime/net_traffic_stats_cache.h"
 #include "runtime/received_video_stats.h"
+#include "runtime/stream_liveness.h"
 #include "runtime/connection_auth_state.h"
 #include "runtime/unlock_exchange.h"
 #include "runtime/confirmed_video_frame_rate.h"
@@ -100,6 +101,7 @@ struct FileTransferState {
     uint32_t wire_file_id = 0;
     uint32_t parent_id = 0;
     bool notify_locally = true;
+    bool receiver_at_limit = false;
     std::optional<BatchProgress> batch;
   };
   std::vector<FileTransferInfo> file_transfer_list_;
@@ -211,6 +213,7 @@ struct RemoteSession {
   enum class MicrophoneUi { off, waiting, sending, busy, remote_error, local_error, connection_error };
   MicrophoneUi microphone_ui_ = MicrophoneUi::off;  // UI thread.
   std::atomic<bool> microphone_supported_{false};
+  std::atomic<bool> microphone_restore_pending_{false};
   std::mutex microphone_reply_mutex_;
   uint32_t microphone_request_id_ = 0;
   std::optional<MicrophoneState> microphone_reply_;
@@ -260,6 +263,9 @@ struct RemoteSession {
   DisplayWindowFrames display_windows_;
   LegacyDisplayInput legacy_display_input_;
   size_t video_size_ = 0;
+  // Assign before conversion. Only publish a completed frame if its
+  // sequence is newer than the last frame or session reset (under the lock).
+  std::atomic<uint64_t> video_input_sequence_{0};
   uint64_t video_frame_sequence_ = 0;
   VideoLatencyFrame video_frame_timing_;
   std::shared_ptr<VideoLatencyStats> video_latency_ =
@@ -346,6 +352,7 @@ struct RemoteSession {
   std::chrono::steady_clock::time_point last_latency_refresh_{};
   std::optional<VideoLatencyStats::Snapshot> video_latency_snapshot_;
   NetTrafficStatsCache net_traffic_stats_;
+  StreamLiveness stream_liveness_;
   ReceivedVideoStats received_video_stats_;
 
   using QueuedFile = FileTransferState::QueuedFile;

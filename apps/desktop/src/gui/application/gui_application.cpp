@@ -1224,6 +1224,26 @@ bool PositionWindowAtCenter(const Component& component, const slint::Window& anc
   return window_work_area::CanPosition(component->window());
 }
 
+// A paused title-bar drag can span several work-area checks. Leave the frame
+// and the saved normal size alone until the native move/resize loop exits.
+template <typename Component>
+bool UpdateStreamWindowFit(const Component& component, window_work_area::WindowFit& fit,
+                           std::optional<window_work_area::Size> preferred = std::nullopt) {
+  bool move_finished = false;
+#if defined(_WIN32)
+  const auto move = PollWindowsStreamMove(component);
+  if (move == WindowsStreamMove::Active) return false;
+  move_finished = move != WindowsStreamMove::Idle;
+  // A border resize that crosses monitors takes precedence over the saved size.
+  if (move == WindowsStreamMove::Resized) preferred.reset();
+#endif
+  const auto& window = component->window();
+  if (const auto area = fit.Changed(window, move_finished)) {
+    fit.Fit(component, *area, preferred ? *preferred : window_work_area::CurrentSize(window));
+  }
+  return true;
+}
+
 template <typename WindowHandle>
 void DragWindow(WindowHandle& component, int phase, float mouse_x,
                 float mouse_y, WindowDragState& state) {
@@ -1376,6 +1396,7 @@ struct GuiApplication::StreamView {
         presenter(renderer, session->remote_id_) {}
 
   std::shared_ptr<RemoteSession> session;
+  bool waiting_for_peer = false;
   KeyboardMappingDraft mapping;
   bool device_mapping = false;
   bool reset_mapping = false;
@@ -1569,9 +1590,8 @@ struct GuiApplication::StreamView {
     window->set_window_maximized(maximized);
 #endif
     if (position_attempts > 0 || !Visible() || fullscreen || maximized) return;
-    if (const auto area = fit.Changed(native)) {
-      fit.Fit(window, *area, {float(normal_size.width), float(normal_size.height)});
-    }
+    const window_work_area::Size preferred{float(normal_size.width), float(normal_size.height)};
+    if (!UpdateStreamWindowFit(window, fit, preferred)) return;
     if (fit.preferred.KeepPreferred(window_work_area::CurrentSize(native))) return;
     const auto size = native.size();
     const float scale = native.scale_factor();
@@ -2347,7 +2367,23 @@ void GuiApplication::InitializeUi() {
   }
   ui_->main->set_lan_mode(config_center_->GetConnectionMode() ==
                           ConfigCenter::CONNECTION_MODE::DIRECT_IP);
-#if _WIN32
+#if defined(__APPLE__)
+  keyboard_.MonitorMacDeadKeys([this](bool held) {
+    if (!ui_ || exit_ || ui_->releasing_input || controlled_remote_id_.empty() ||
+        (keyboard_capturer_is_started_ && !keyboard_capturer_uses_window_events_) ||
+        privacy_.Snapshot().input_blocked) return false;
+    if (!ui_->gallery_control_id.empty()) {
+      if (!SyncGalleryInputFocus()) return false;
+    } else {
+      auto* view = FindStreamView(controlled_remote_id_);
+      const int slot = ui_->input_display;
+      if (!view || (slot >= 0 && !view->display_windows.contains(slot)) ||
+          !AcceptStreamInput(*view, slot) || !UpdateStreamKeyboardCapture(*view)) return false;
+    }
+    MappedTypingKeys keys;
+    return held || !TranslatesLayoutKeys(CurrentKeyboardLayoutMode(keys));
+  });
+#elif defined(_WIN32)
   ui_->session_end.Start();
   ui_->window_shortcut.SetLockKeyHandler(
       [this](HWND target, int key, bool down, bool repeat) {
@@ -3937,8 +3973,11 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       action.resolution_change = state.requested;
     }
     const auto message = action.to_json();
-    if (MiniRtcSendReliableDataFrame(props->peer_, message.data(), message.size(),
-                                    props->control_data_label_.c_str()) != 0) {
+    const int result = MiniRtcSendReliableDataFrame(props->peer_, message.data(), message.size(),
+                                                    props->control_data_label_.c_str());
+    if (result != 0) {
+      LOG_WARN("Display resolution: request={} slot={} send failed, ret={}",
+               action.resolution_change.request_id, action.resolution_change.display_id, result);
       std::lock_guard lock(props->display_resolution_mutex_);
       if (props->display_resolution_.requested.request_id == action.resolution_change.request_id) {
         props->display_resolution_.pending = false;
@@ -6076,7 +6115,8 @@ void GuiApplication::SetStreamKeyboardFocus(StreamView& view, bool focused, int 
   auto& window = display ? display->window() : view.window->window();
   const bool visible = window.is_visible() && !window.is_minimized();
   const bool local_ui = !display && view.window->get_local_input_active();
-  focused = focused && visible && props->stream_window_open_ && !props->closing_ && !local_ui &&
+  focused = focused && visible && props->stream_window_open_ && !props->closing_ &&
+      !view.waiting_for_peer && !local_ui &&
       props->connection_status_ == MiniRtcConnectionConnected &&
       (!display || (display->get_control_enabled() &&
                     props->control_mouse_ && !props->view_only_));
@@ -6234,7 +6274,7 @@ bool GuiApplication::UpdateStreamKeyboardCapture(StreamView& view) {
 
 bool GuiApplication::AcceptStreamInput(StreamView& view, int slot) {
   SetStreamKeyboardFocus(view, true, slot);
-  return !ui_->releasing_input && focus_on_stream_window_ && ui_->input_display == slot &&
+  return !view.waiting_for_peer && !ui_->releasing_input && focus_on_stream_window_ && ui_->input_display == slot &&
          view.session->control_mouse_ && !view.session->view_only_ &&
          controlled_remote_id_ == view.session->remote_id_;
 }
@@ -6498,12 +6538,56 @@ void GuiApplication::SyncStreamWindows() {
   }
   for (const auto& [id, session] : open) {
     auto [it, created] = ui_->streams.try_emplace(id, session);
-    if (created) InitializeStreamWindow(it->second);
-    SyncStreamWindow(it->second);
+    auto& view = it->second;
+    if (created) InitializeStreamWindow(view);
+    else SyncStreamLiveness(view);
+    if (!session->closing_) SyncStreamWindow(view);
   }
 #ifndef __OHOS__
   UpdateRelativeMouseTimer();
 #endif
+}
+
+void GuiApplication::SyncStreamLiveness(StreamView& view) {
+  const auto& props = view.session;
+  const auto& id = props->remote_id_;
+  const auto now = std::chrono::steady_clock::now();
+  const auto language = localization_language_index_;
+  auto& stream = view.window;
+
+  using State = gui_detail::StreamLiveness::State;
+  const bool paused = props->preview_subscription_supported_ &&
+      props->preview_requested_.request_id && props->preview_requested_.fps == 0;
+  const bool monitor = !paused && !props->closing_ &&
+      props->connection_status_ == MiniRtcConnectionConnected;
+  const auto state = props->stream_liveness_.Poll(monitor, now);
+  if (state == State::Waiting) {
+    if (!view.waiting_for_peer) {
+      view.waiting_for_peer = true;
+      if (controlled_remote_id_ == id) ReleaseControl();
+      // Re-arm the normal keyframe retries even though the old image is cached.
+      stream->set_has_frame(false);
+      props->received_display_ = -1;
+      if (props->primary_video_expected_) RequestDisplayKeyFrame(*props, props->selected_display_);
+    }
+    stream->set_recovery_text(UiText(localization::Literal("正在等待远端设备响应…", language)));
+    return;
+  }
+  if (view.waiting_for_peer) {
+    // A probe can return before video resumes. Don't reveal the pre-outage
+    // desktop or accept input over it while waiting for the new keyframe.
+    if (state == State::Active && monitor && props->primary_video_expected_ &&
+        (props->received_display_ < 0 || !stream->get_has_frame())) {
+      stream->set_recovery_text(UiText(localization::receiving_screen[language]));
+      return;
+    }
+    view.waiting_for_peer = false;
+    stream->set_recovery_text("");
+  }
+  if (state == State::TimedOut) {
+    LOG_WARN("Remote stream timed out without inbound traffic or RTT replies");
+    DisconnectSession(id);
+  }
 }
 
 void GuiApplication::InitializeStreamWindow(StreamView& view) {
@@ -6856,8 +6940,7 @@ void GuiApplication::SyncDisplayWindows(StreamView& view) {
     auto& frame = *display.frame;
     const bool visible = !native.is_minimized();
     if (visible && !display.window->get_fullscreen_enabled() && !native.is_maximized()) {
-      if (const auto area = display.fit.Changed(native))
-        display.fit.Fit(display.window, *area, window_work_area::CurrentSize(native));
+      UpdateStreamWindowFit(display.window, display.fit);
     }
     const bool was_visible = frame.visible.exchange(visible);
     if (visible != was_visible) display.presenter.OnVisibilityChanged(visible);
@@ -7230,11 +7313,17 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   }
   if (restore_privacy) view.SendPrivacy(StreamView::PrivacyAction::Restore);
   stream->set_audio_enabled(props->audio_capture_button_pressed_);
+#ifndef __OHOS__
+  const bool microphone_available = status == MiniRtcConnectionConnected && props->microphone_supported_;
+  stream->set_microphone_visible(microphone_available);
+  // Consume the restore once, even if another window already owns the microphone.
+  if (visible && microphone_available && props->microphone_restore_pending_ &&
+      props->microphone_restore_pending_.exchange(false) && !props->wall_managed_ &&
+      !props->view_only_ && !microphone_target_ && microphone_capture_.CanRestore())
+    ToggleMicrophone(props);
+#endif
   using MicUi = RemoteSession::MicrophoneUi;
   const auto mic = props->microphone_ui_;
-#ifndef __OHOS__
-  stream->set_microphone_visible(status == MiniRtcConnectionConnected && props->microphone_supported_);
-#endif
   stream->set_microphone_active(mic == MicUi::sending);
   stream->set_microphone_pending(mic == MicUi::waiting);
   stream->set_microphone_error(mic == MicUi::busy || mic == MicUi::remote_error ||
@@ -7286,7 +7375,12 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   {
     std::lock_guard lock(props->display_resolution_mutex_);
     auto& state = props->display_resolution_;
-    state.Expire(SDL_GetTicks());
+    if (state.Expire(SDL_GetTicks())) {
+      const auto& request = state.requested;
+      LOG_WARN("Display resolution: request={} slot={} requested={}x{} timed out waiting for {}",
+               request.request_id, request.display_id, request.resolution.width,
+               request.resolution.height, request.accepted ? "matching mode" : "host reply");
+    }
     view.resolution_choices = {};
     int selected = -1;
     std::vector<slint::SharedString> resolutions;
@@ -7837,7 +7931,7 @@ void GuiApplication::SyncClipboardNotification() {
   const bool completed = progress.status == Status::Completed;
   const bool failed = progress.status == Status::Failed;
   using OfferError = Clipboard::FileOfferError;
-  const bool unavailable = snapshot->offer_error != OfferError::NoError;
+  const bool unavailable = snapshot->paste_failed || snapshot->offer_error != OfferError::NoError;
   const auto now = std::chrono::steady_clock::now();
   if (!active && now - snapshot->updated > (failed ? 6s : 3s)) {
     clipboard_.DismissNotification(snapshot->id); hide(); return;
@@ -7874,7 +7968,11 @@ void GuiApplication::SyncClipboardNotification() {
     return UiText(localization::Literal(key, localization_language_index_));
   };
   component->set_unavailable(unavailable);
-  if (unavailable) {
+  if (snapshot->paste_failed) {
+    component->set_heading(text("剪贴板文件粘贴失败"));
+    component->set_detail(UiText(progress.name));
+    component->set_summary(text("可使用文件传输窗口发送文件。"));
+  } else if (unavailable) {
     const bool fuse_error = snapshot->offer_error == OfferError::UnavailableRuntime ||
                             snapshot->offer_error == OfferError::MountFailed;
     component->set_heading(text("文件粘贴暂不可用"));
@@ -7977,6 +8075,7 @@ void GuiApplication::SyncFileTransferNotifications() {
   ids.clear();
   uint64_t bytes = 0, total = 0, rate = 0;
   size_t active = 0, failed = 0, cancelled = 0, done_files = 0, file_count = 0;
+  bool receiver_at_limit = false;
   ui_->transfer_details_peer.clear();
   std::erase_if(ui_->transfer_notifications, [&](const auto& item) {
     const auto& notification = item.second;
@@ -8001,6 +8100,7 @@ void GuiApplication::SyncFileTransferNotifications() {
       }
     }
     ids.push_back(id);
+    receiver_at_limit |= info.receiver_at_limit;
     failed += info.batch ? std::max(size_t(info.status == Status::Failed), info.batch->failed)
                          : size_t(info.status == Status::Failed);
     cancelled += info.batch ? info.batch->cancelled : size_t(info.status == Status::Cancelled);
@@ -8087,6 +8187,9 @@ void GuiApplication::SyncFileTransferNotifications() {
   entry.speed = UiText(FormatTransferRate(static_cast<uint32_t>(std::min<uint64_t>(rate, UINT32_MAX))));
   entry.size = UiText(FormatFileSize(bytes) + " / " + FormatFileSize(total));
   component->set_entry(entry);
+  component->set_failure_reason(receiver_at_limit
+      ? UiText(localization::file_receive_limit_reached[localization_language_index_])
+      : slint::SharedString{});
   auto device = ids.size() == 1 ? first.remote_id : ui_->transfer_details_peer;
   if (!device.empty()) {
     const auto name = SessionDisplayName(device);
@@ -9000,6 +9103,7 @@ void GuiApplication::SetSessionViewOnly(const std::shared_ptr<RemoteSession>& se
       !gallery_group_control_id_.empty())
     ReleaseControl();
   if (view_only) {
+    session->microphone_restore_pending_ = false;
     if (microphone_target_ == session) StopMicrophone();
     session->clipboard_focused_ = false;
     session->legacy_display_input_.DiscardPending();

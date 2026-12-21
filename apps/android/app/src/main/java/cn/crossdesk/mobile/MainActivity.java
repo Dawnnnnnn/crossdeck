@@ -1697,6 +1697,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         try{history.save(serverKey(),connectedRemote,connectedRemote,hostPlatform,rememberPassword,pendingPassword,session.verifiedKey);}catch(Exception error){toast(L10n.tr("密码保存失败，本次连接仍可使用"));}pendingPassword="";sessionScreen();
         windowsUnlockChanged();
         if (session.isViewOnly()) controls.showViewOnlyNotice();
+        restoreMicrophoneIfReady();
         if(!canUsePictureInPicture())prepareBackgroundSession(true);
         if(videoSettings.supported&&videoSettings.requestId==0)updateVideoSettings(videoSettings.selection, 0);
         if(foreground&&preferences.getBoolean("networkConsent",false))remoteVersionCheck.connected();
@@ -1810,6 +1811,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             if(controls!=null)controls.videoSettings(videoSettings);
             if(videoSettings.supported&&!wasSupported)updateVideoSettings(videoSettings.selection, 0);
             if(foreground&&preferences.getBoolean("networkConsent",false))remoteVersionCheck.hostInfo(info);
+            restoreMicrophoneIfReady();
         }
     }
     private void dismissWindowsUnlock() {
@@ -1879,9 +1881,13 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     private static final int MICROPHONE_PERMISSION = 44;
     private NativeSession microphonePermissionSession;
     private long microphonePermissionRequest;
+    private void restoreMicrophoneIfReady() {
+        if (session != null && ready && foreground && !pictureInPictureUi && !isInPictureInPictureMode() &&
+                !isFinishing() && hasNetworkConsent()) session.restoreMicrophoneIfReady();
+    }
     private void toggleMicrophone() {
         if (session == null || !ready || !foreground || pictureInPictureUi) return;
-        if (session.microphonePending()) { session.stopMicrophone(); return; }
+        if (session.microphonePending()) { session.disableMicrophone(); return; }
         long request = session.beginMicrophone();
         if (request == 0) return;
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED) {

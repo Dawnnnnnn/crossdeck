@@ -184,8 +184,8 @@ bool TestFileTransferHardening() {
     ok &= Expect(!receiver.Receive(overflow.data(), overflow.size()),
                  "17th concurrent incoming transfer must be rejected");
     ok &= Expect(!acks.empty() && acks.back().file_id == 2017 &&
-                     acks.back().flags == 2,
-                 "17th concurrent incoming transfer must emit reject ACK");
+                     acks.back().flags == crossdesk::kFileIncomingLimitAck,
+                 "17th concurrent incoming transfer must emit incoming-limit reject ACK");
   }
 
   receiver.Cancel();

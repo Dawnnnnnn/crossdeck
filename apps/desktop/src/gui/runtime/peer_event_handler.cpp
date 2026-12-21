@@ -674,6 +674,7 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
           std::lock_guard<std::mutex> lock(props->video_frame_mutex_);
           LogVideoFrameDiagnostics(props->remote_id_, props->video_latency_->Reset());
           props->video_frame_timing_ = {};
+          props->video_frame_sequence_ = ++props->video_input_sequence_;
           props->front_frame_.reset();
           props->back_frame_.reset();
           if (native_snapshot &&
@@ -831,6 +832,9 @@ void PeerEventHandler::OnNetStatusReport(
     return;
   }
 
+  if (props->peer_events_.get() == handler)
+    props->stream_liveness_.Observe(*net_traffic_stats);
+
   // only display client side net status if connected to itself
   if (!(runtime->peer_reserved_ && !strstr(client_id, "C-"))) {
     props->net_traffic_stats_.Store(*net_traffic_stats);
@@ -845,10 +849,11 @@ bool GuiRuntime::SupportsClipboardWriteAck() const {
 }
 
 nlohmann::json GuiRuntime::BuildHostInformation(bool advertise_trust,
-    const std::vector<DisplayResolutionPreference>& preferences) {
+    const std::vector<DisplayResolutionPreference>& preferences,
+    const std::vector<DisplayResolutionInfo>* resolutions) {
   auto action = MakeHostInformation(GetHostName(), devices_.host_display_list(),
       UserSessionFeaturesAvailable(), CROSSDESK_VERSION, ClientPlatform());
-  action.display_resolutions = QueryHostDisplayResolutions();
+  action.display_resolutions = resolutions ? *resolutions : QueryHostDisplayResolutions();
   action.preferred_display_resolutions = preferences;
   action.i.supports_video_settings = true;
 #ifndef __OHOS__

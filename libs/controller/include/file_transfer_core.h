@@ -35,6 +35,7 @@ inline constexpr size_t kLargeWindow = 6 * 1024 * 1024;
 inline constexpr uint64_t kMaxReceiveFileSize = 64ULL * 1024 * 1024 * 1024;
 inline constexpr uint64_t kMaxReceiveReorderAhead = 16ULL * 1024 * 1024;
 inline constexpr auto kDesktopTimeout = std::chrono::seconds(90);
+inline constexpr char kIncomingLimitFailure[] = "incoming_limit";
 
 // UI, RTC peers and platform permissions stay in the adapters. Only mobile
 // adapters transfer ownership of disposable picker copies to this engine.
@@ -236,7 +237,7 @@ class Session {
     }
     if (ack.flags & ~3u) return;
     if (ack.flags & 2) {
-      state_.failure = "peer_rejected";
+      state_.failure = ack.flags == kFileIncomingLimitAck ? kIncomingLimitFailure : "peer_rejected";
       FinishSend(false);
       return;
     }
@@ -421,7 +422,7 @@ class Session {
     // staging file or a second notification when an in-flight chunk arrives.
     if (cancelled_incoming_.count(h.file_id))
       return {kFileAckMagic, h.file_id, 0, h.total_size, 2};
-    auto reject = [&](const char* failure = "invalid_chunk") {
+    auto reject = [&](const char* failure = "invalid_chunk", uint32_t flags = 2) {
       destinations_.erase(h.file_id);
       if (it != incoming_.end()) {
         NotifyReceive(h.file_id, it->second, ReceiveStatus::Failed, failure);
@@ -432,7 +433,7 @@ class Session {
                              0, ReceiveStatus::Failed, failure});
         Notify(h.file_id, SafeName(chunk.file_name), -1, false, "");
       }
-      return FileTransferAck{kFileAckMagic, h.file_id, h.offset, h.total_size, 2};
+      return FileTransferAck{kFileAckMagic, h.file_id, h.offset, h.total_size, flags};
     };
     const bool first = h.flags & 1, last = h.flags & 2;
     const uint64_t frontier = it != incoming_.end() ? it->second.received : 0;
@@ -442,10 +443,11 @@ class Session {
         h.offset > frontier + kMaxReceiveReorderAhead ||
         h.offset + chunk.payload_size > frontier + kMaxReceiveReorderAhead ||
         (!first && h.name_len) || (!chunk.payload_size && !last) ||
-        last != (h.offset + chunk.payload_size == h.total_size) ||
-        (it == incoming_.end() && options_.max_incoming && incoming_.size() >= options_.max_incoming))
+        last != (h.offset + chunk.payload_size == h.total_size))
       return reject();
     if (it == incoming_.end()) {
+      if (options_.max_incoming && incoming_.size() >= options_.max_incoming)
+        return reject(kIncomingLimitFailure, kFileIncomingLimitAck);
       Incoming file;
       file.name = SafeName(chunk.file_name); file.total = h.total_size;
       file.directory = directory_.empty() ? std::filesystem::path(".") : directory_;

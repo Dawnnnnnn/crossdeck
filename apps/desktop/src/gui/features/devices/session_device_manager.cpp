@@ -32,6 +32,7 @@
 #include <nlohmann/json.hpp>
 #include "platform/windows/input/keyboard/keyboard_capturer.h"
 #include "platform/windows/input/mouse/mouse_controller.h"
+#include "platform/windows/input/windows_input_injector.h"
 #include "platform/windows/privacy/privacy_display_off.h"
 #include "platform/windows/screen_capturer/screen_capturer_win.h"
 #include "platform/windows/service/interactive_desktop.h"
@@ -669,6 +670,11 @@ bool SessionDeviceManager::SyncDisplayInfo() {
   if (release_buttons) ReleaseRemoteMouseButtons();
 #endif
   if (changed) {
+#ifdef _WIN32
+    // A native mode poll can precede the capture topology callback. Publish
+    // the updated geometry even when the next mode list compares equal.
+    owner_.display_geometry_changed_ = true;
+#endif
     std::lock_guard lock(mouse_controller_mutex_);
     if (mouse_controller_) {
       touch_.Cancel(mouse_controller_);
@@ -1258,6 +1264,8 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
       }
     }
 #ifdef __APPLE__
+    if (auto* capture = dynamic_cast<PlatformKeyboardCapturer*>(keyboard_capturer_))
+      capture->FlushPendingCapsLock(now);
     // A held window key may delay installation of the native hook.
     DrainCapturedKeyboardInput();
 #else
@@ -1461,10 +1469,19 @@ std::vector<DisplayInfo> SessionDeviceManager::display_info_list() const {
 }
 
 std::vector<HostDisplay> SessionDeviceManager::host_display_list() const {
-  std::lock_guard<std::mutex> lock(display_info_mutex_);
+  const auto snapshot = display_info_list();
   std::vector<HostDisplay> displays;
-  displays.reserve(display_info_list_.size());
-  for (const auto &display : display_info_list_) {
+  displays.reserve(snapshot.size());
+  for (const auto &display : snapshot) {
+#ifdef _WIN32
+    // Use the same live, name-checked physical bounds as input mapping while
+    // DXGI is rebuilding duplication. Keep the negotiated capture slot order.
+    if (const auto bounds = GetWindowsInputDisplayBounds(display)) {
+      displays.push_back({display.name, int(bounds->left), int(bounds->top),
+                          int(bounds->right), int(bounds->bottom)});
+      continue;
+    }
+#endif
     displays.push_back({display.name, display.left, display.top, display.right,
                         display.bottom});
   }

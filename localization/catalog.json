@@ -5850,6 +5850,21 @@
       "he": "העברת קבצים:",
       "vi": "Truyền tệp:"
     },
+    "接收端已达并发上限，请稍后重试": {
+      "zh-Hans": "接收端已达并发上限，请稍后重试",
+      "en": "Receiver’s concurrent transfer limit reached. Try again later.",
+      "ru": "У получателя слишком много одновременных передач. Повторите позже.",
+      "zh-Hant": "接收端已達同時傳輸上限，請稍後再試",
+      "ja": "受信側の同時受信数が上限に達しました。後で再試行してください。",
+      "ko": "동시 수신 한도에 도달했습니다. 나중에 다시 시도하세요.",
+      "de": "Limit für parallele Übertragungen beim Empfänger erreicht. Später erneut versuchen.",
+      "fr": "Limite de réceptions simultanées atteinte. Réessayez plus tard.",
+      "es": "Límite de recepciones simultáneas alcanzado. Reintenta más tarde.",
+      "pt-BR": "Limite de recebimentos simultâneos atingido. Tente mais tarde.",
+      "tr": "Eşzamanlı alım sınırına ulaşıldı. Daha sonra tekrar deneyin.",
+      "he": "מספר ההעברות במקביל אצל המקבל הגיע למגבלה. נסו שוב מאוחר יותר.",
+      "vi": "Đã đạt giới hạn nhận tệp đồng thời. Hãy thử lại sau."
+    },
     "文件传输进度": {
       "zh-Hans": "文件传输进度",
       "en": "File Transfer Progress",
@@ -15555,6 +15570,21 @@
       "he": "לא ניתן לקבל את הקבצים מלוח העריכה",
       "vi": "Không thể nhận tệp từ bảng nhớ tạm"
     },
+    "剪贴板文件粘贴失败": {
+      "zh-Hans": "剪贴板文件粘贴失败",
+      "en": "Could not paste clipboard files",
+      "ru": "Не удалось вставить файлы из буфера обмена",
+      "zh-Hant": "剪貼簿檔案貼上失敗",
+      "ja": "クリップボードのファイルを貼り付けられませんでした",
+      "ko": "클립보드 파일을 붙여넣지 못했습니다",
+      "de": "Dateien aus der Zwischenablage konnten nicht eingefügt werden",
+      "fr": "Impossible de coller les fichiers du presse-papiers",
+      "es": "No se pudieron pegar los archivos del portapapeles",
+      "pt-BR": "Não foi possível colar os arquivos da área de transferência",
+      "tr": "Panodaki dosyalar yapıştırılamadı",
+      "he": "לא ניתן להדביק את הקבצים מלוח העריכה",
+      "vi": "Không thể dán tệp từ bảng nhớ tạm"
+    },
     "已取消文件接收": {
       "zh-Hans": "已取消文件接收",
       "en": "File reception cancelled",
@@ -20474,6 +20504,21 @@
       "tr": "CrossDeck’in bilinmeyen uygulamaları yüklemesine izin verin, ardından dönüp tekrar deneyin.",
       "he": "יש לאפשר ל-CrossDeck להתקין אפליקציות לא מוכרות, לחזור ולנסות שוב.",
       "vi": "Cho phép CrossDeck cài đặt ứng dụng không xác định, sau đó quay lại và thử lại."
+    },
+    "正在等待远端设备响应…": {
+      "zh-Hans": "正在等待远端设备响应…",
+      "en": "Waiting for the remote device to respond…",
+      "ru": "Ожидание ответа удалённого устройства…",
+      "zh-Hant": "正在等候遠端裝置回應…",
+      "ja": "リモートデバイスからの応答を待っています…",
+      "ko": "원격 기기의 응답을 기다리는 중…",
+      "de": "Warten auf eine Antwort des entfernten Geräts…",
+      "fr": "En attente d’une réponse de l’appareil distant…",
+      "es": "Esperando la respuesta del dispositivo remoto…",
+      "pt-BR": "Aguardando a resposta do dispositivo remoto…",
+      "tr": "Uzak cihazın yanıtı bekleniyor…",
+      "he": "ממתינים לתגובה מהמכשיר המרוחק…",
+      "vi": "Đang chờ thiết bị từ xa phản hồi…"
     }
   },
   "desktop": {
@@ -20716,6 +20761,7 @@
     "lock_on_disconnect": "连接断开后锁屏",
     "takes_effect_after_restart": "重启后生效",
     "select_file": "选择文件发送",
+    "file_receive_limit_reached": "接收端已达并发上限，请稍后重试",
     "file_transfer_progress": "文件传输进度",
     "file_sending_progress": "文件发送进度",
     "file_receiving_progress": "文件接收进度",
@@ -21402,6 +21448,7 @@
       "收起控制栏",
       "数据",
       "文件传输:",
+      "接收端已达并发上限，请稍后重试",
       "文件传输进度",
       "文件保存目录",
       "文件发送进度",
@@ -21771,6 +21818,7 @@
       "正在接收剪贴板文件",
       "剪贴板文件接收完成",
       "剪贴板文件接收失败",
+      "剪贴板文件粘贴失败",
       "已取消文件接收",
       "{0} / {1} 个文件",
       "文件粘贴暂不可用",
@@ -22013,7 +22061,8 @@
       "映射方案",
       "快捷键习惯",
       "物理位置",
-      "自定义"
+      "自定义",
+      "正在等待远端设备响应…"
     ],
     "android": [
       "主题模式",
