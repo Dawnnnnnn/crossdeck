@@ -23,6 +23,9 @@ int ScreenCapturerSck::Init(const int fps, cb_desktop_data cb) {
 
   screen_capturer_sck_impl_ = CreateScreenCapturerSck();
   screen_capturer_sck_impl_->SetPrivacyController(privacy_);
+  if (pending_target_window_id_ != 0) {
+    screen_capturer_sck_impl_->SetTargetWindow(pending_target_window_id_);
+  }
   const int ret = screen_capturer_sck_impl_->Init(fps, on_data_);
   if (ret != 0) {
     screen_capturer_sck_impl_.reset();
@@ -97,6 +100,27 @@ std::vector<DisplayInfo> ScreenCapturerSck::GetDisplayInfoList() {
 
 bool ScreenCapturerSck::RefreshIdleDisplays(const std::function<bool(size_t)>& accept) {
   return screen_capturer_sck_impl_ && screen_capturer_sck_impl_->RefreshIdleDisplays(accept);
+}
+
+int ScreenCapturerSck::SetTargetWindow(uint64_t window_id) {
+  pending_target_window_id_ = window_id;
+  if (screen_capturer_sck_impl_) {
+    return screen_capturer_sck_impl_->SetTargetWindow(window_id);
+  }
+  return 0;
+}
+
+uint64_t ScreenCapturerSck::TargetWindowId() const {
+  if (screen_capturer_sck_impl_) {
+    return screen_capturer_sck_impl_->TargetWindowId();
+  }
+  return pending_target_window_id_;
+}
+
+bool ScreenCapturerSck::GetWindowState(
+    MacRemoteAppWindowState* out_state) const {
+  if (!out_state || !screen_capturer_sck_impl_) return false;
+  return screen_capturer_sck_impl_->GetWindowState(out_state);
 }
 
 void ScreenCapturerSck::OnFrame() {}

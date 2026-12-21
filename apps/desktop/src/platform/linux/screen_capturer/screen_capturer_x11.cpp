@@ -1,5 +1,6 @@
 #include "screen_capturer_x11.h"
 
+#include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/XShm.h>
@@ -20,15 +21,370 @@
 
 #include <display_stream_id.h>
 #include "libyuv.h"
+#include "platform.h"
 #include "rd_log.h"
 #include "x11_error_trap.h"
 
 namespace crossdesk {
+
+struct X11EwmhAtoms {
+  Atom net_client_list_stacking = None;
+  Atom net_client_list = None;
+  Atom net_active_window = None;
+  Atom net_wm_name = None;
+  Atom utf8_string = None;
+  Atom net_wm_pid = None;
+  Atom net_wm_state = None;
+  Atom net_wm_state_hidden = None;
+  Atom net_wm_state_above = None;
+  Atom net_wm_state_skip_taskbar = None;
+  Atom net_wm_window_type = None;
+  Atom net_wm_window_type_desktop = None;
+  Atom net_wm_window_type_dock = None;
+  Atom net_wm_window_type_toolbar = None;
+  Atom net_wm_window_type_menu = None;
+  Atom net_wm_window_type_splash = None;
+  Atom net_wm_window_type_notification = None;
+  Atom net_wm_window_type_tooltip = None;
+  Atom net_wm_window_type_popup_menu = None;
+  Atom net_wm_window_type_dropdown_menu = None;
+  Atom net_close_window = None;
+
+  explicit X11EwmhAtoms(Display* dpy) {
+    if (!dpy) return;
+    net_client_list_stacking =
+        XInternAtom(dpy, "_NET_CLIENT_LIST_STACKING", False);
+    net_client_list = XInternAtom(dpy, "_NET_CLIENT_LIST", False);
+    net_active_window = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
+    net_wm_name = XInternAtom(dpy, "_NET_WM_NAME", False);
+    utf8_string = XInternAtom(dpy, "UTF8_STRING", False);
+    net_wm_pid = XInternAtom(dpy, "_NET_WM_PID", False);
+    net_wm_state = XInternAtom(dpy, "_NET_WM_STATE", False);
+    net_wm_state_hidden = XInternAtom(dpy, "_NET_WM_STATE_HIDDEN", False);
+    net_wm_state_above = XInternAtom(dpy, "_NET_WM_STATE_ABOVE", False);
+    net_wm_state_skip_taskbar =
+        XInternAtom(dpy, "_NET_WM_STATE_SKIP_TASKBAR", False);
+    net_wm_window_type = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
+    net_wm_window_type_desktop =
+        XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DESKTOP", False);
+    net_wm_window_type_dock =
+        XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DOCK", False);
+    net_wm_window_type_toolbar =
+        XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_TOOLBAR", False);
+    net_wm_window_type_menu =
+        XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_MENU", False);
+    net_wm_window_type_splash =
+        XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_SPLASH", False);
+    net_wm_window_type_notification =
+        XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_NOTIFICATION", False);
+    net_wm_window_type_tooltip =
+        XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_TOOLTIP", False);
+    net_wm_window_type_popup_menu =
+        XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_POPUP_MENU", False);
+    net_wm_window_type_dropdown_menu =
+        XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU", False);
+    net_close_window = XInternAtom(dpy, "_NET_CLOSE_WINDOW", False);
+  }
+};
+
 namespace {
+
 void MarkOutputUnavailable(DisplayInfo& output) {
   output.width = output.height = 0;
   output.right = output.left;
   output.bottom = output.top;
+}
+
+int ClampX11Coord(int value) {
+  return std::clamp(value, kMinRemoteAppCoord, kMaxRemoteAppCoord);
+}
+
+int ClampX11Dimension(int value) {
+  return std::clamp(value, 0, kMaxRemoteAppDimension);
+}
+
+struct ScopedX11Display {
+  Display* display = nullptr;
+  Window root = 0;
+
+  ScopedX11Display() {
+    if (IsWaylandSession()) return;
+    display = XOpenDisplay(nullptr);
+    if (display) root = DefaultRootWindow(display);
+  }
+  ~ScopedX11Display() {
+    if (display) XCloseDisplay(display);
+  }
+  ScopedX11Display(const ScopedX11Display&) = delete;
+  ScopedX11Display& operator=(const ScopedX11Display&) = delete;
+};
+
+std::vector<Atom> ReadAtomListProperty(Display* dpy, Window win, Atom prop) {
+  std::vector<Atom> atoms;
+  if (!dpy || win == None || prop == None) return atoms;
+  Atom actual_type = None;
+  int actual_format = 0;
+  unsigned long count = 0;
+  unsigned long bytes_after = 0;
+  unsigned char* data = nullptr;
+  if (XGetWindowProperty(dpy, win, prop, 0, 64, False, XA_ATOM, &actual_type,
+                         &actual_format, &count, &bytes_after,
+                         &data) == Success &&
+      data) {
+    if (actual_type == XA_ATOM && actual_format == 32) {
+      const auto* raw = reinterpret_cast<const unsigned long*>(data);
+      atoms.reserve(count);
+      for (unsigned long i = 0; i < count; ++i) {
+        atoms.push_back(static_cast<Atom>(raw[i]));
+      }
+    }
+    XFree(data);
+  }
+  return atoms;
+}
+
+bool HasAtom(const std::vector<Atom>& atoms, Atom target) {
+  return target != None &&
+         std::find(atoms.begin(), atoms.end(), target) != atoms.end();
+}
+
+std::vector<Window> ReadWindowListProperty(Display* dpy, Window win,
+                                           Atom prop) {
+  std::vector<Window> windows;
+  if (!dpy || win == None || prop == None) return windows;
+  Atom actual_type = None;
+  int actual_format = 0;
+  unsigned long count = 0;
+  unsigned long bytes_after = 0;
+  unsigned char* data = nullptr;
+  if (XGetWindowProperty(dpy, win, prop, 0, 1024, False, XA_WINDOW,
+                         &actual_type, &actual_format, &count, &bytes_after,
+                         &data) == Success &&
+      data) {
+    if (actual_type == XA_WINDOW && actual_format == 32) {
+      const auto* raw = reinterpret_cast<const unsigned long*>(data);
+      windows.reserve(count);
+      for (unsigned long i = 0; i < count; ++i) {
+        if (raw[i] != None) windows.push_back(static_cast<Window>(raw[i]));
+      }
+    }
+    XFree(data);
+  }
+  return windows;
+}
+
+Window ReadActiveWindow(Display* dpy, Window root, const X11EwmhAtoms& atoms) {
+  const auto list = ReadWindowListProperty(dpy, root, atoms.net_active_window);
+  return list.empty() ? None : list[0];
+}
+
+uint32_t ReadWindowPid(Display* dpy, Window win, const X11EwmhAtoms& atoms) {
+  if (!dpy || win == None || atoms.net_wm_pid == None) return 0;
+  Atom actual_type = None;
+  int actual_format = 0;
+  unsigned long count = 0;
+  unsigned long bytes_after = 0;
+  unsigned char* data = nullptr;
+  uint32_t pid = 0;
+  if (XGetWindowProperty(dpy, win, atoms.net_wm_pid, 0, 1, False, XA_CARDINAL,
+                         &actual_type, &actual_format, &count, &bytes_after,
+                         &data) == Success &&
+      data) {
+    if (actual_type == XA_CARDINAL && actual_format == 32 && count >= 1) {
+      const unsigned long raw_pid =
+          *reinterpret_cast<const unsigned long*>(data);
+      if (raw_pid <= static_cast<unsigned long>(
+                         (std::numeric_limits<uint32_t>::max)())) {
+        pid = static_cast<uint32_t>(raw_pid);
+      }
+    }
+    XFree(data);
+  }
+  return pid;
+}
+
+std::string ReadStringProperty(Display* dpy, Window win, Atom prop,
+                               Atom req_type, std::size_t max_bytes) {
+  if (!dpy || win == None || prop == None) return {};
+  Atom actual_type = None;
+  int actual_format = 0;
+  unsigned long count = 0;
+  unsigned long bytes_after = 0;
+  unsigned char* data = nullptr;
+  std::string out;
+  if (XGetWindowProperty(dpy, win, prop, 0, 256, False, req_type, &actual_type,
+                         &actual_format, &count, &bytes_after,
+                         &data) == Success &&
+      data) {
+    if (actual_format == 8 && count > 0) {
+      out = SanitizeRemoteAppText(
+          std::string_view(reinterpret_cast<const char*>(data),
+                           static_cast<std::size_t>(count)),
+          max_bytes);
+    }
+    XFree(data);
+  }
+  return out;
+}
+
+std::string ReadWindowTitle(Display* dpy, Window win,
+                            const X11EwmhAtoms& atoms) {
+  std::string title = ReadStringProperty(
+      dpy, win, atoms.net_wm_name, atoms.utf8_string, kMaxRemoteAppTitleBytes);
+  if (title.empty()) {
+    title = ReadStringProperty(dpy, win, XA_WM_NAME, AnyPropertyType,
+                               kMaxRemoteAppTitleBytes);
+  }
+  return title;
+}
+
+std::string ReadWindowAppName(Display* dpy, Window win) {
+  if (!dpy || win == None) return {};
+  Atom actual_type = None;
+  int actual_format = 0;
+  unsigned long count = 0;
+  unsigned long bytes_after = 0;
+  unsigned char* data = nullptr;
+  std::string app_name;
+  if (XGetWindowProperty(dpy, win, XA_WM_CLASS, 0, 128, False, XA_STRING,
+                         &actual_type, &actual_format, &count, &bytes_after,
+                         &data) == Success &&
+      data) {
+    if (actual_format == 8 && count > 0) {
+      const char* raw = reinterpret_cast<const char*>(data);
+      const std::size_t total = static_cast<std::size_t>(count);
+      const void* sep = std::memchr(raw, '\0', total);
+      std::string_view chosen;
+      if (sep) {
+        const auto first_len =
+            static_cast<std::size_t>(static_cast<const char*>(sep) - raw);
+        if (first_len + 1 < total) {
+          const char* second = raw + first_len + 1;
+          const std::size_t rem = total - first_len - 1;
+          const void* sep2 = std::memchr(second, '\0', rem);
+          const std::size_t second_len =
+              sep2 ? static_cast<std::size_t>(static_cast<const char*>(sep2) -
+                                              second)
+                   : rem;
+          if (second_len > 0) chosen = std::string_view(second, second_len);
+        }
+        if (chosen.empty() && first_len > 0) {
+          chosen = std::string_view(raw, first_len);
+        }
+      } else {
+        chosen = std::string_view(raw, total);
+      }
+      app_name = SanitizeRemoteAppText(chosen, kMaxRemoteAppNameBytes);
+    }
+    XFree(data);
+  }
+  return app_name;
+}
+
+bool IsExcludedX11WindowType(Display* dpy, Window win,
+                             const X11EwmhAtoms& atoms) {
+  const auto types = ReadAtomListProperty(dpy, win, atoms.net_wm_window_type);
+  if (HasAtom(types, atoms.net_wm_window_type_desktop) ||
+      HasAtom(types, atoms.net_wm_window_type_dock) ||
+      HasAtom(types, atoms.net_wm_window_type_toolbar) ||
+      HasAtom(types, atoms.net_wm_window_type_menu) ||
+      HasAtom(types, atoms.net_wm_window_type_splash) ||
+      HasAtom(types, atoms.net_wm_window_type_notification) ||
+      HasAtom(types, atoms.net_wm_window_type_tooltip) ||
+      HasAtom(types, atoms.net_wm_window_type_popup_menu) ||
+      HasAtom(types, atoms.net_wm_window_type_dropdown_menu)) {
+    return true;
+  }
+  const auto states = ReadAtomListProperty(dpy, win, atoms.net_wm_state);
+  return HasAtom(states, atoms.net_wm_state_skip_taskbar);
+}
+
+bool SendRootClientMessage(Display* dpy, Window root, Window target,
+                           Atom message_type, long d0, long d1, long d2,
+                           long d3, long d4) {
+  if (!dpy || root == None || target == None || message_type == None) {
+    return false;
+  }
+  XEvent ev{};
+  ev.xclient.type = ClientMessage;
+  ev.xclient.serial = 0;
+  ev.xclient.send_event = True;
+  ev.xclient.display = dpy;
+  ev.xclient.window = target;
+  ev.xclient.message_type = message_type;
+  ev.xclient.format = 32;
+  ev.xclient.data.l[0] = d0;
+  ev.xclient.data.l[1] = d1;
+  ev.xclient.data.l[2] = d2;
+  ev.xclient.data.l[3] = d3;
+  ev.xclient.data.l[4] = d4;
+  return XSendEvent(dpy, root, False,
+                    SubstructureRedirectMask | SubstructureNotifyMask,
+                    &ev) != 0;
+}
+
+bool QueryX11WindowEntry(Display* dpy, Window root, Window win,
+                         Window active_win, const X11EwmhAtoms& atoms,
+                         const XWindowAttributes& root_attr,
+                         RemoteAppWindowInfo* out_info) {
+  if (!dpy || win == None || !out_info) return false;
+  XWindowAttributes attr{};
+  int rx = 0;
+  int ry = 0;
+  Window child = None;
+  int err = 0;
+  {
+    ScopedX11ErrorTrap trap(dpy);
+    const Status got_attr = XGetWindowAttributes(dpy, win, &attr);
+    const Bool translated =
+        got_attr ? XTranslateCoordinates(dpy, win, root, 0, 0, &rx, &ry, &child)
+                 : False;
+    err = trap.SyncAndGetError();
+    if (!got_attr || !translated || err != 0) return false;
+  }
+  if (attr.c_class == InputOnly || attr.override_redirect) return false;
+
+  const auto states = ReadAtomListProperty(dpy, win, atoms.net_wm_state);
+  const bool hidden = HasAtom(states, atoms.net_wm_state_hidden) ||
+                      attr.map_state != IsViewable;
+  const bool topmost = HasAtom(states, atoms.net_wm_state_above);
+
+  int left = rx;
+  int top = ry;
+  int width = attr.width;
+  int height = attr.height;
+  if (!hidden) {
+    const int cl = std::max(0, rx);
+    const int ct = std::max(0, ry);
+    const int cr = std::min(root_attr.width, rx + attr.width);
+    const int cb = std::min(root_attr.height, ry + attr.height);
+    left = cl;
+    top = ct;
+    width = std::max(0, cr - cl);
+    height = std::max(0, cb - ct);
+    if (width < 2 || height < 2) return false;
+  }
+
+  std::string title = ReadWindowTitle(dpy, win, atoms);
+  std::string app_name = ReadWindowAppName(dpy, win);
+  if (title.empty() && app_name.empty()) return false;
+  if (title.empty()) title = app_name;
+
+  RemoteAppWindowInfo info{};
+  info.window_id = static_cast<uint64_t>(win);
+  info.title = std::move(title);
+  info.app_name = std::move(app_name);
+  info.pid = ReadWindowPid(dpy, win, atoms);
+  info.left = ClampX11Coord(left);
+  info.top = ClampX11Coord(top);
+  info.width = ClampX11Dimension(width);
+  info.height = ClampX11Dimension(height);
+  info.minimized = hidden;
+  info.active = (!hidden && active_win != None && win == active_win);
+  info.topmost = topmost;
+  if (!ValidateRemoteAppWindowInfo(info)) return false;
+  *out_info = std::move(info);
+  return true;
 }
 }  // namespace
 
@@ -95,6 +451,7 @@ int ScreenCapturerX11::Init(const int fps, cb_desktop_data cb) {
   }
 
   root_ = DefaultRootWindow(display_);
+  ewmh_atoms_ = std::make_unique<X11EwmhAtoms>(display_);
   shm_available_ = XShmQueryExtension(display_);
   XWindowAttributes attr{};
   if (!XGetWindowAttributes(display_, root_, &attr)) {
@@ -147,6 +504,7 @@ int ScreenCapturerX11::Destroy() {
   next_display_refresh_ = {};
 
   if (display_) {
+    ewmh_atoms_.reset();
     shared_image_.reset();
     XCloseDisplay(display_);
     display_ = nullptr;
@@ -233,6 +591,284 @@ void ScreenCapturerX11::SetVideoWanted(bool wanted) {
     LOG_INFO("X11 capture video demand: {}", wanted);
     Wake();
   }
+}
+
+int ScreenCapturerX11::SetTargetWindow(uint64_t window_id) {
+  if (window_id != 0 && IsWaylandSession()) {
+    return -1;
+  }
+  {
+    std::lock_guard lock(window_mutex_);
+    target_window_id_.store(window_id, std::memory_order_release);
+    window_state_ = {};
+    window_state_.window_id = window_id;
+    window_closed_notified_ = false;
+    next_window_meta_poll_ = {};
+  }
+  if (running_) Wake();
+  return 0;
+}
+
+bool ScreenCapturerX11::GetWindowState(X11WindowState* out_state) const {
+  if (!out_state) return false;
+  std::lock_guard lock(window_mutex_);
+  if (target_window_id_.load(std::memory_order_acquire) == 0) return false;
+  *out_state = window_state_;
+  return true;
+}
+
+std::vector<RemoteAppWindowInfo> ScreenCapturerX11::EnumerateWindows(
+    bool exclude_current_process) {
+  std::vector<RemoteAppWindowInfo> result;
+  ScopedX11Display conn;
+  if (!conn.display) return result;
+
+  XWindowAttributes root_attr{};
+  {
+    ScopedX11ErrorTrap trap(conn.display);
+    if (!XGetWindowAttributes(conn.display, conn.root, &root_attr) ||
+        trap.SyncAndGetError() != 0) {
+      return result;
+    }
+  }
+
+  const X11EwmhAtoms atoms(conn.display);
+  auto windows = ReadWindowListProperty(conn.display, conn.root,
+                                        atoms.net_client_list_stacking);
+  if (windows.empty()) {
+    windows =
+        ReadWindowListProperty(conn.display, conn.root, atoms.net_client_list);
+  }
+  if (windows.empty()) return result;
+
+  const Window active_win = ReadActiveWindow(conn.display, conn.root, atoms);
+  const uint32_t self_pid = static_cast<uint32_t>(getpid());
+
+  // Stacking order is bottom-to-top; iterate in reverse so topmost appears first.
+  for (auto it = windows.rbegin(); it != windows.rend(); ++it) {
+    if (result.size() >= kMaxRemoteAppWindows) break;
+    const Window win = *it;
+    if (IsExcludedX11WindowType(conn.display, win, atoms)) continue;
+    RemoteAppWindowInfo info{};
+    if (!QueryX11WindowEntry(conn.display, conn.root, win, active_win, atoms,
+                             root_attr, &info)) {
+      continue;
+    }
+    if (exclude_current_process && info.pid != 0 && info.pid == self_pid) {
+      continue;
+    }
+    result.push_back(std::move(info));
+  }
+  return result;
+}
+
+bool ScreenCapturerX11::QueryWindowInfo(uint64_t window_id,
+                                        RemoteAppWindowInfo* out_info) {
+  if (window_id == 0 || !out_info) return false;
+  ScopedX11Display conn;
+  if (!conn.display) return false;
+
+  XWindowAttributes root_attr{};
+  {
+    ScopedX11ErrorTrap trap(conn.display);
+    if (!XGetWindowAttributes(conn.display, conn.root, &root_attr) ||
+        trap.SyncAndGetError() != 0) {
+      return false;
+    }
+  }
+  const X11EwmhAtoms atoms(conn.display);
+  const Window active_win = ReadActiveWindow(conn.display, conn.root, atoms);
+  return QueryX11WindowEntry(conn.display, conn.root,
+                             static_cast<Window>(window_id), active_win, atoms,
+                             root_attr, out_info);
+}
+
+bool ScreenCapturerX11::ActivateWindow(uint64_t window_id) {
+  if (window_id == 0) return false;
+  ScopedX11Display conn;
+  if (!conn.display) return false;
+
+  const X11EwmhAtoms atoms(conn.display);
+  const Window target = static_cast<Window>(window_id);
+  ScopedX11ErrorTrap trap(conn.display);
+  // Remove _NET_WM_STATE_HIDDEN (0 = _NET_WM_STATE_REMOVE) in case minimized.
+  if (atoms.net_wm_state != None && atoms.net_wm_state_hidden != None) {
+    SendRootClientMessage(conn.display, conn.root, target, atoms.net_wm_state,
+                          0, static_cast<long>(atoms.net_wm_state_hidden), 0, 2,
+                          0);
+  }
+  XMapRaised(conn.display, target);
+  if (atoms.net_active_window != None) {
+    SendRootClientMessage(conn.display, conn.root, target,
+                          atoms.net_active_window, 2, CurrentTime, 0, 0, 0);
+  }
+  XFlush(conn.display);
+  return trap.SyncAndGetError() == 0;
+}
+
+bool ScreenCapturerX11::RestoreWindow(uint64_t window_id) {
+  return ActivateWindow(window_id);
+}
+
+bool ScreenCapturerX11::CloseWindow(uint64_t window_id) {
+  if (window_id == 0) return false;
+  ScopedX11Display conn;
+  if (!conn.display) return false;
+
+  const X11EwmhAtoms atoms(conn.display);
+  if (atoms.net_close_window == None) return false;
+  ScopedX11ErrorTrap trap(conn.display);
+  const bool sent =
+      SendRootClientMessage(conn.display, conn.root,
+                            static_cast<Window>(window_id),
+                            atoms.net_close_window, CurrentTime, 2, 0, 0, 0);
+  XFlush(conn.display);
+  return sent && trap.SyncAndGetError() == 0;
+}
+
+bool ScreenCapturerX11::UpdateTargetWindowRect(uint64_t target_id) {
+  const Window target_win = static_cast<Window>(target_id);
+  XWindowAttributes win_attr{};
+  XWindowAttributes root_attr{};
+  int rx = 0;
+  int ry = 0;
+  Window child = None;
+  int x11_err = 0;
+  bool queried = false;
+  {
+    ScopedX11ErrorTrap trap(display_);
+    const Status got_root = XGetWindowAttributes(display_, root_, &root_attr);
+    const Status got_win =
+        got_root ? XGetWindowAttributes(display_, target_win, &win_attr) : 0;
+    const Bool translated =
+        got_win ? XTranslateCoordinates(display_, target_win, root_, 0, 0, &rx,
+                                        &ry, &child)
+                : False;
+    x11_err = trap.SyncAndGetError();
+    queried = (got_root && got_win && translated && x11_err == 0);
+  }
+
+  if (!queried || x11_err == BadWindow || x11_err == BadDrawable) {
+    bool notify_reset = false;
+    {
+      std::lock_guard lock(window_mutex_);
+      if (target_window_id_.load(std::memory_order_acquire) == target_id) {
+        window_state_.window_id = target_id;
+        window_state_.closed = true;
+        window_state_.minimized = false;
+        window_state_.active = false;
+        window_state_.frame_width = 0;
+        window_state_.frame_height = 0;
+        if (!window_closed_notified_) {
+          window_closed_notified_ = true;
+          notify_reset = true;
+        }
+      }
+    }
+    if (notify_reset && callback_) {
+      callback_(nullptr, ScreenCapturer::kBackendReset, 0, 0, "", nullptr);
+    }
+    return false;
+  }
+
+  if (!ewmh_atoms_) {
+    ewmh_atoms_ = std::make_unique<X11EwmhAtoms>(display_);
+  }
+  const X11EwmhAtoms& atoms = *ewmh_atoms_;
+  bool hidden = (win_attr.map_state != IsViewable);
+  if (!hidden) {
+    ScopedX11ErrorTrap trap(display_);
+    const auto states =
+        ReadAtomListProperty(display_, target_win, atoms.net_wm_state);
+    if (trap.SyncAndGetError() == 0 &&
+        HasAtom(states, atoms.net_wm_state_hidden)) {
+      hidden = true;
+    }
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  bool refresh_meta = false;
+  {
+    std::lock_guard lock(window_mutex_);
+    refresh_meta = (next_window_meta_poll_ == std::chrono::steady_clock::time_point{} ||
+                    now >= next_window_meta_poll_);
+    if (refresh_meta) {
+      next_window_meta_poll_ = now + std::chrono::milliseconds(250);
+    }
+  }
+
+  std::string title;
+  std::string app_name;
+  uint32_t pid = 0;
+  bool is_active = false;
+  if (refresh_meta) {
+    ScopedX11ErrorTrap trap(display_);
+    title = ReadWindowTitle(display_, target_win, atoms);
+    app_name = ReadWindowAppName(display_, target_win);
+    pid = ReadWindowPid(display_, target_win, atoms);
+    const Window active_win = ReadActiveWindow(display_, root_, atoms);
+    if (trap.SyncAndGetError() == 0) {
+      is_active = (!hidden && active_win == target_win);
+    }
+  }
+
+  if (hidden) {
+    std::lock_guard lock(window_mutex_);
+    if (target_window_id_.load(std::memory_order_acquire) == target_id) {
+      window_state_.window_id = target_id;
+      window_state_.closed = false;
+      window_state_.minimized = true;
+      window_state_.active = false;
+      window_state_.frame_width = 0;
+      window_state_.frame_height = 0;
+      if (refresh_meta) {
+        if (!title.empty()) window_state_.title = std::move(title);
+        if (!app_name.empty()) window_state_.app_name = std::move(app_name);
+        if (pid != 0) window_state_.pid = pid;
+      }
+    }
+    return false;
+  }
+
+  const int cl = std::max(0, rx);
+  const int ct = std::max(0, ry);
+  const int cr = std::min(root_attr.width, rx + win_attr.width);
+  const int cb = std::min(root_attr.height, ry + win_attr.height);
+  const int vis_w = std::max(0, cr - cl);
+  const int vis_h = std::max(0, cb - ct);
+  const int even_w = vis_w & ~1;
+  const int even_h = vis_h & ~1;
+
+  {
+    std::lock_guard lock(window_mutex_);
+    if (target_window_id_.load(std::memory_order_acquire) == target_id) {
+      window_state_.window_id = target_id;
+      window_state_.closed = false;
+      window_state_.minimized = false;
+      window_state_.left = ClampX11Coord(cl);
+      window_state_.top = ClampX11Coord(ct);
+      window_state_.width = ClampX11Dimension(vis_w);
+      window_state_.height = ClampX11Dimension(vis_h);
+      window_state_.frame_width = ClampX11Dimension(even_w);
+      window_state_.frame_height = ClampX11Dimension(even_h);
+      if (refresh_meta) {
+        if (!title.empty()) window_state_.title = std::move(title);
+        if (!app_name.empty()) window_state_.app_name = std::move(app_name);
+        if (pid != 0) window_state_.pid = pid;
+        window_state_.active = is_active;
+      }
+    }
+  }
+
+  if (even_w < 2 || even_h < 2) {
+    return false;
+  }
+
+  left_ = cl;
+  top_ = ct;
+  width_ = even_w;
+  height_ = even_h;
+  return true;
 }
 
 int ScreenCapturerX11::Stop() {
@@ -475,16 +1111,25 @@ void ScreenCapturerX11::OnFrame() {
     return;
   }
 
-  const int monitor_index = monitor_index_.load();
-  {
-    std::lock_guard lock(display_info_mutex_);
-    if (monitor_index < 0 ||
-        monitor_index >= static_cast<int>(display_info_list_.size())) return;
-    const auto& selected = display_info_list_[monitor_index];
-    left_ = selected.left;
-    top_ = selected.top;
-    width_ = selected.width & ~1;
-    height_ = selected.height & ~1;
+  const uint64_t target_window_id =
+      target_window_id_.load(std::memory_order_acquire);
+  int monitor_index = 0;
+  if (target_window_id != 0) {
+    if (!UpdateTargetWindowRect(target_window_id)) {
+      return;
+    }
+  } else {
+    monitor_index = monitor_index_.load();
+    {
+      std::lock_guard lock(display_info_mutex_);
+      if (monitor_index < 0 ||
+          monitor_index >= static_cast<int>(display_info_list_.size())) return;
+      const auto& selected = display_info_list_[monitor_index];
+      left_ = selected.left;
+      top_ = selected.top;
+      width_ = selected.width & ~1;
+      height_ = selected.height & ~1;
+    }
   }
 
   if (width_ <= 1 || height_ <= 1) {

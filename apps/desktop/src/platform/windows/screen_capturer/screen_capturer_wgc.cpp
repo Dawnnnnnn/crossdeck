@@ -20,6 +20,7 @@
 #include "display_label.h"
 #include "libyuv.h"
 #include "rd_log.h"
+#include "windows_window_picker.h"
 
 namespace crossdesk {
 
@@ -51,8 +52,150 @@ std::vector<DisplayInfo> EnumerateDisplays() {
 }
 }  // namespace
 
-ScreenCapturerWgc::ScreenCapturerWgc(CrossDeskWgcReadFrameRate read_rate, const void* context)
-    : read_rate_(read_rate), rate_context_(context) {}
+ScreenCapturerWgc::ScreenCapturerWgc(CrossDeskWgcReadFrameRate read_rate,
+                                     const void* context, HWND target_hwnd)
+    : window_mode_(target_hwnd != nullptr),
+      target_hwnd_(target_hwnd),
+      read_rate_(read_rate),
+      rate_context_(context) {
+  window_state_.struct_size = static_cast<uint32_t>(sizeof(window_state_));
+  if (target_hwnd_) {
+    window_state_.hwnd =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(target_hwnd_));
+  }
+}
+
+int ScreenCapturerWgc::SetTargetWindow(HWND hwnd) {
+  if (hwnd != nullptr && (IsCurrentProcessLocalSystem() || !IsWindow(hwnd))) {
+    LOG_WARN("WGC: refusing invalid or LocalSystem target window");
+    return -1;
+  }
+
+  const bool was_running = running_.load();
+  const bool was_inited = inited_.load();
+  const bool show_cursor = last_show_cursor_;
+
+  CleanUp();
+  window_closed_.store(false, std::memory_order_release);
+  {
+    std::lock_guard lock(window_state_mutex_);
+    window_mode_ = (hwnd != nullptr);
+    target_hwnd_ = hwnd;
+    window_state_ = {};
+    window_state_.struct_size = static_cast<uint32_t>(sizeof(window_state_));
+    window_state_.hwnd =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(target_hwnd_));
+  }
+
+  if (was_inited) {
+    const int ret = RebuildSessions(0);
+    if (ret != 0) return ret;
+  }
+  if (was_running) {
+    return Start(show_cursor);
+  }
+  return 0;
+}
+
+bool ScreenCapturerWgc::GetWindowState(
+    CrossDeskWgcWindowState* out_state) const {
+  if (!out_state) return false;
+  HWND hwnd = nullptr;
+  CrossDeskWgcWindowState snapshot{};
+  {
+    std::lock_guard lock(window_state_mutex_);
+    if (!window_mode_ || !target_hwnd_) return false;
+    hwnd = target_hwnd_;
+    snapshot = window_state_;
+  }
+
+  const bool alive = IsWindow(hwnd) != FALSE;
+  const bool closed =
+      window_closed_.load(std::memory_order_acquire) || !alive;
+  const bool iconic = !closed && (IsIconic(hwnd) != FALSE);
+  const bool active = !closed && !iconic && (GetForegroundWindow() == hwnd);
+
+  if (!closed && !iconic) {
+    RemoteAppRect ext{};
+    RemoteAppRect raw{};
+    if (QueryWindowsWindowBounds(hwnd, &ext, &raw)) {
+      snapshot.left = ext.left;
+      snapshot.top = ext.top;
+      snapshot.width = ext.width;
+      snapshot.height = ext.height;
+      snapshot.raw_left = raw.left;
+      snapshot.raw_top = raw.top;
+      snapshot.raw_width = raw.width;
+      snapshot.raw_height = raw.height;
+    }
+  }
+  snapshot.struct_size = static_cast<uint32_t>(sizeof(snapshot));
+  snapshot.hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
+  snapshot.closed = closed;
+  snapshot.minimized = iconic;
+  snapshot.active = active;
+  *out_state = snapshot;
+  return true;
+}
+
+void ScreenCapturerWgc::RefreshWindowState(bool force_bounds_query,
+                                           int frame_width, int frame_height) {
+  if (!window_mode_ || !target_hwnd_) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (!force_bounds_query && frame_width < 0 && frame_height < 0 &&
+      now < next_display_check_) {
+    return;
+  }
+  if (force_bounds_query || now >= next_display_check_) {
+    next_display_check_ = now + std::chrono::milliseconds(100);
+  }
+
+  const HWND hwnd = target_hwnd_;
+  const bool alive = IsWindow(hwnd) != FALSE;
+  const bool closed =
+      window_closed_.load(std::memory_order_acquire) || !alive;
+  const bool iconic = !closed && (IsIconic(hwnd) != FALSE);
+  const bool active = !closed && !iconic && (GetForegroundWindow() == hwnd);
+
+  RemoteAppRect ext{};
+  RemoteAppRect raw{};
+  const bool have_bounds =
+      !closed && !iconic && QueryWindowsWindowBounds(hwnd, &ext, &raw);
+
+  {
+    std::lock_guard lock(window_state_mutex_);
+    window_state_.struct_size = static_cast<uint32_t>(sizeof(window_state_));
+    window_state_.hwnd =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
+    window_state_.closed = closed;
+    window_state_.minimized = iconic;
+    window_state_.active = active;
+    if (have_bounds) {
+      window_state_.left = ext.left;
+      window_state_.top = ext.top;
+      window_state_.width = ext.width;
+      window_state_.height = ext.height;
+      window_state_.raw_left = raw.left;
+      window_state_.raw_top = raw.top;
+      window_state_.raw_width = raw.width;
+      window_state_.raw_height = raw.height;
+    }
+    if (frame_width >= 0) window_state_.frame_width = frame_width;
+    if (frame_height >= 0) window_state_.frame_height = frame_height;
+  }
+
+  if (have_bounds) {
+    std::lock_guard lock(displays_mutex_);
+    if (!display_info_list_.empty()) {
+      display_info_list_[0].left = ext.left;
+      display_info_list_[0].top = ext.top;
+      display_info_list_[0].right = ext.right();
+      display_info_list_[0].bottom = ext.bottom();
+      display_info_list_[0].width = ext.width;
+      display_info_list_[0].height = ext.height;
+    }
+  }
+}
 
 int ScreenCapturerWgc::SetCursorCapture(bool enabled) {
   int result = 0;
@@ -126,6 +269,45 @@ int ScreenCapturerWgc::RebuildSessions(int preferred_monitor_index) {
     return 2;
   }
 
+  if (window_mode_) {
+    if (IsCurrentProcessLocalSystem() || !target_hwnd_ ||
+        !IsWindow(target_hwnd_)) {
+      LOG_ERROR("WGC: target window unavailable for RemoteApp capture");
+      window_closed_.store(true, std::memory_order_release);
+      RefreshWindowState(true, 0, 0);
+      return -1;
+    }
+
+    window_closed_.store(false, std::memory_order_release);
+    sessions_.push_back(
+        {std::make_unique<WgcSessionImpl>(0, frame_event_), false, false, false});
+    sessions_.back().session_->RegisterObserver(this);
+    sessions_.back().session_->SetNativeOutput(
+        native_output_enabled_.load(std::memory_order_relaxed));
+    const int error = sessions_.back().session_->Initialize(target_hwnd_);
+    if (error != 0) {
+      LOG_ERROR("WGC: initialize window session failed, ret={}", error);
+      CleanUp();
+      return error;
+    }
+    sessions_[0].inited_ = true;
+
+    RemoteAppRect ext{};
+    QueryWindowsWindowBounds(target_hwnd_, &ext);
+    std::vector<DisplayInfo> window_display;
+    window_display.emplace_back(target_hwnd_, "RemoteApp Window", true,
+                                ext.left, ext.top, ext.right(), ext.bottom());
+    {
+      std::lock_guard lock(displays_mutex_);
+      display_info_list_ = std::move(window_display);
+    }
+    monitor_index_ = 0;
+    initial_monitor_index_ = 0;
+    RefreshWindowState(true, 0, 0);
+    inited_ = true;
+    return 0;
+  }
+
   auto displays = EnumerateDisplays();
   if (displays.empty()) {
     LOG_ERROR("No display found");
@@ -177,6 +359,10 @@ int ScreenCapturerWgc::RebuildSessions(int preferred_monitor_index) {
 }
 
 void ScreenCapturerWgc::RefreshDisplayBounds(bool resized) {
+  if (window_mode_) {
+    RefreshWindowState(resized);
+    return;
+  }
   // A frame-pool resize does not rebuild the capture sessions. Also check for
   // changes to the origin or another monitor while the active image is static.
   const auto now = std::chrono::steady_clock::now();
@@ -219,9 +405,17 @@ int ScreenCapturerWgc::Destroy() {
 }
 
 int ScreenCapturerWgc::Start(bool show_cursor) {
+  last_show_cursor_ = show_cursor;
   if (running_ == true) {
     LOG_ERROR("Screen capturer already running");
     return 0;
+  }
+
+  if (window_mode_ &&
+      (window_closed_.load(std::memory_order_acquire) || !target_hwnd_ ||
+       !IsWindow(target_hwnd_))) {
+    LOG_WARN("WGC: cannot start capture for closed window");
+    return -1;
   }
 
   if (inited_ == false) {
@@ -235,6 +429,12 @@ int ScreenCapturerWgc::Start(bool show_cursor) {
   int ret = StartSessions(show_cursor);
   if (ret == 0) {
     return 0;
+  }
+
+  if (window_mode_ && (!target_hwnd_ || !IsWindow(target_hwnd_))) {
+    window_closed_.store(true, std::memory_order_release);
+    RefreshWindowState(true, 0, 0);
+    return ret;
   }
 
   LOG_WARN("WGC: start failed, rebuilding sessions");
@@ -307,15 +507,21 @@ int ScreenCapturerWgc::StartSessions(bool show_cursor) {
     }
     CaptureFramePacer pacer;
     std::chrono::steady_clock::time_point next_repeat{};
-    const DWORD max_idle_wait_ms = static_cast<DWORD>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            ScreenCapturer::kIdleRefreshInterval)
-            .count());
+    const DWORD max_idle_wait_ms = window_mode_
+        ? DWORD{250}
+        : static_cast<DWORD>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  ScreenCapturer::kIdleRefreshInterval)
+                  .count());
     CURSORINFO previous{sizeof(CURSORINFO)};
     while (running_) {
+      if (window_mode_ && window_closed_.load(std::memory_order_acquire)) {
+        break;
+      }
       if (!refresh_pointer_.load()) {
         if (next_repeat == std::chrono::steady_clock::time_point{}) {
-          WaitForSingleObject(frame_event_->get(), INFINITE);
+          WaitForSingleObject(frame_event_->get(),
+                              window_mode_ ? max_idle_wait_ms : INFINITE);
         } else {
           const auto now = std::chrono::steady_clock::now();
           if (now < next_repeat) {
@@ -331,6 +537,9 @@ int ScreenCapturerWgc::StartSessions(bool show_cursor) {
         }
       }
       if (!running_) break;
+      if (window_mode_ && window_closed_.load(std::memory_order_acquire)) {
+        break;
+      }
       const auto started = CaptureFramePacer::Clock::now();
       const int fps = (std::clamp)(read_rate_ ? read_rate_(rate_context_) : fps_, 1, 1000);
       bool pointer_changed = false;
@@ -361,6 +570,10 @@ int ScreenCapturerWgc::StartSessions(bool show_cursor) {
         } else if (sample.delivered_cursor_frame) {
           delivered_cursor_frame = true;
         }
+      }
+      if (window_mode_) {
+        RefreshWindowState(false);
+        if (window_closed_.load(std::memory_order_acquire)) break;
       }
       const DxgiAcquireOutcome outcome =
           delivered_frame
@@ -526,7 +739,11 @@ void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
       const int even_height = static_cast<int>(native->height);
       const bool resized =
           nv12_width_ != even_width || nv12_height_ != even_height;
-      RefreshDisplayBounds(resized);
+      if (window_mode_) {
+        RefreshWindowState(resized, even_width, even_height);
+      } else {
+        RefreshDisplayBounds(resized);
+      }
       nv12_width_ = even_width;
       nv12_height_ = even_height;
       const int nv12_size = even_width * even_height * 3 / 2;
@@ -566,7 +783,11 @@ void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
     }
 
     const bool resized = nv12_width_ != even_width || nv12_height_ != even_height;
-    RefreshDisplayBounds(resized);
+    if (window_mode_) {
+      RefreshWindowState(resized, even_width, even_height);
+    } else {
+      RefreshDisplayBounds(resized);
+    }
     const int nv12_size = even_width * even_height * 3 / 2;
     const size_t required_bytes = static_cast<size_t>(nv12_size);
 
@@ -614,6 +835,22 @@ void ScreenCapturerWgc::RepeatFrame(
     CapturedFrameScope frame_scope({cached_cursor_embedded_, true});
     on_data_(nv12_frame_, nv12_width_ * nv12_height_ * 3 / 2, nv12_width_,
              nv12_height_, stream_id.c_str(), nullptr);
+  }
+}
+
+void ScreenCapturerWgc::OnWindowClosed(int id) {
+  (void)id;
+  const bool first_close =
+      !window_closed_.exchange(true, std::memory_order_acq_rel);
+  {
+    std::lock_guard lock(window_state_mutex_);
+    window_state_.closed = true;
+    window_state_.minimized = false;
+    window_state_.active = false;
+  }
+  FrameAvailable();
+  if (first_close && on_data_) {
+    on_data_(nullptr, ScreenCapturer::kBackendReset, 0, 0, "", nullptr);
   }
 }
 

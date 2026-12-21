@@ -22,6 +22,53 @@ class WgcPluginCapturer final : public ScreenCapturer {
   using DestroyFn = void (*)(ScreenCapturer*);
   using SetCursorFn = decltype(&CrossDeskSetWgcCursorCapture);
   using FrameCursorFn = decltype(&CrossDeskWgcFrameCapturesCursor);
+  using CreateWindowFn = decltype(&CrossDeskCreateWgcWindowCapturer);
+  using SetTargetWindowFn = decltype(&CrossDeskSetWgcTargetWindow);
+  using GetWindowStateFn = decltype(&CrossDeskGetWgcWindowState);
+
+  // Creates a WGC capturer bound to a single application window (RemoteApp mode).
+  // Returns nullptr if the loaded wgc_plugin.dll does not export window capture.
+  static std::unique_ptr<WgcPluginCapturer> CreateForWindow(
+      HWND hwnd, const std::atomic<int>* frame_rate = nullptr) {
+    if (!hwnd) return nullptr;
+    wchar_t module_path[MAX_PATH] = {0};
+    const DWORD len = GetModuleFileNameW(nullptr, module_path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+      return nullptr;
+    }
+    const auto plugin_path =
+        std::filesystem::path(module_path).parent_path() / L"wgc_plugin.dll";
+
+    HMODULE module = LoadLibraryW(plugin_path.c_str());
+    if (!module) {
+      return nullptr;
+    }
+
+    auto create_window_fn = reinterpret_cast<CreateWindowFn>(
+        GetProcAddress(module, "CrossDeskCreateWgcWindowCapturer"));
+    auto destroy_fn = reinterpret_cast<DestroyFn>(
+        GetProcAddress(module, "CrossDeskDestroyWgcCapturer"));
+    if (!create_window_fn || !destroy_fn) {
+      FreeLibrary(module);
+      return nullptr;
+    }
+
+    const auto read_rate = [](const void* context) {
+      return static_cast<const std::atomic<int>*>(context)->load(
+          std::memory_order_relaxed);
+    };
+    const uint64_t hwnd_id =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
+    ScreenCapturer* impl = create_window_fn(
+        hwnd_id, frame_rate ? read_rate : nullptr, frame_rate);
+    if (!impl) {
+      FreeLibrary(module);
+      return nullptr;
+    }
+
+    return std::unique_ptr<WgcPluginCapturer>(
+        new WgcPluginCapturer(module, impl, destroy_fn));
+  }
 
   // The rate source, when supplied, outlives the plugin instance.
   static std::unique_ptr<ScreenCapturer> Create(const std::atomic<int>* frame_rate = nullptr) {
@@ -104,6 +151,18 @@ class WgcPluginCapturer final : public ScreenCapturer {
     native_output_fn_(impl_, enabled);
     return true;
   }
+  bool SupportsWindowCapture() const {
+    return set_target_window_fn_ != nullptr && get_window_state_fn_ != nullptr;
+  }
+  int SetTargetWindow(HWND hwnd) {
+    if (!set_target_window_fn_) return -1;
+    return set_target_window_fn_(
+        impl_, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd)));
+  }
+  bool GetWindowState(CrossDeskWgcWindowState* out_state) const {
+    if (!get_window_state_fn_ || !out_state) return false;
+    return get_window_state_fn_(impl_, out_state);
+  }
   int SetCursorCapture(bool enabled) {
     if (set_cursor_fn_) return set_cursor_fn_(impl_, enabled);
     // Older plugins only apply the cursor setting at startup.
@@ -145,6 +204,10 @@ class WgcPluginCapturer final : public ScreenCapturer {
         GetProcAddress(module, "CrossDeskSetWgcPointerRefresh"));
     native_output_fn_ = reinterpret_cast<decltype(native_output_fn_)>(
         GetProcAddress(module, "CrossDeskSetWgcNativeOutput"));
+    set_target_window_fn_ = reinterpret_cast<SetTargetWindowFn>(
+        GetProcAddress(module, "CrossDeskSetWgcTargetWindow"));
+    get_window_state_fn_ = reinterpret_cast<GetWindowStateFn>(
+        GetProcAddress(module, "CrossDeskGetWgcWindowState"));
     // Use the legacy restart path unless both parts of the extension exist.
     if (!frame_cursor_fn_) set_cursor_fn_ = nullptr;
   }
@@ -156,6 +219,8 @@ class WgcPluginCapturer final : public ScreenCapturer {
   decltype(&CrossDeskSetWgcPointerRefresh) pointer_refresh_fn_ = nullptr;
   decltype(&CrossDeskSetWgcNativeOutput) native_output_fn_ = nullptr;
   decltype(&CrossDeskWgcFrameIsRepeat) frame_repeat_fn_ = nullptr;
+  SetTargetWindowFn set_target_window_fn_ = nullptr;
+  GetWindowStateFn get_window_state_fn_ = nullptr;
   SetCursorFn set_cursor_fn_ = nullptr;
   FrameCursorFn frame_cursor_fn_ = nullptr;
   std::atomic<bool> legacy_capture_cursor_{false};

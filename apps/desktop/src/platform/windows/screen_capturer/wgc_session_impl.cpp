@@ -2,6 +2,7 @@
 
 #include <Windows.Graphics.Capture.Interop.h>
 #include <d3d10.h>
+#include <dwmapi.h>
 #include <dxgi1_2.h>
 #include <winrt/Windows.Security.Authorization.AppCapabilityAccess.h>
 
@@ -9,6 +10,7 @@
 #include <string>
 #include <utility>
 
+#include "../windows_thread_dpi.h"
 #include "display_label.h"
 #include "hdr_capture.h"
 #include "rd_log.h"
@@ -82,6 +84,11 @@ void WgcSessionImpl::Release() { delete this; }
 int WgcSessionImpl::Initialize(HWND hwnd) {
   std::lock_guard locker(lock_);
 
+  if (!hwnd || !IsWindow(hwnd)) {
+    LOG_WARN("WGC: invalid target window handle");
+    return 86;
+  }
+  window_closed_.store(false, std::memory_order_release);
   target_.hwnd = hwnd;
   target_.is_window = true;
   return InitializeLocked();
@@ -90,6 +97,7 @@ int WgcSessionImpl::Initialize(HWND hwnd) {
 int WgcSessionImpl::Initialize(HMONITOR hmonitor) {
   std::lock_guard locker(lock_);
 
+  window_closed_.store(false, std::memory_order_release);
   target_.hmonitor = hmonitor;
   target_.is_window = false;
   return InitializeLocked();
@@ -294,11 +302,25 @@ bool WgcSessionImpl::ComputeCursorCaptured() const {
   if (!last_show_cursor_) return false;
   CURSORINFO cursor{};
   cursor.cbSize = sizeof(cursor);
-  return GetCursorInfo(&cursor) && cursor.hCursor &&
-         (cursor.flags & CURSOR_SHOWING) != 0 &&
-         (target_.is_window ||
-          MonitorFromPoint(cursor.ptScreenPos, MONITOR_DEFAULTTONULL) ==
-              target_.hmonitor);
+  if (!GetCursorInfo(&cursor) || !cursor.hCursor ||
+      (cursor.flags & CURSOR_SHOWING) == 0) {
+    return false;
+  }
+  if (target_.is_window) {
+    if (!target_.hwnd || !IsWindow(target_.hwnd) || IsIconic(target_.hwnd)) {
+      return false;
+    }
+    ScopedWindowsPhysicalCoordinates physical_coords;
+    RECT bounds{};
+    if (FAILED(DwmGetWindowAttribute(target_.hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+                                     &bounds, sizeof(bounds))) &&
+        !GetWindowRect(target_.hwnd, &bounds)) {
+      return false;
+    }
+    return PtInRect(&bounds, cursor.ptScreenPos) != FALSE;
+  }
+  return MonitorFromPoint(cursor.ptScreenPos, MONITOR_DEFAULTTONULL) ==
+         target_.hmonitor;
 }
 
 int WgcSessionImpl::QueryDisplayRefreshHz() const {
@@ -489,6 +511,10 @@ WgcSession::SampleResult WgcSessionImpl::Sample(
   result.display_refresh_hz = display_refresh_hz_;
   if (!is_running_) return result;
   try {
+    if (target_.is_window && (!target_.hwnd || !IsWindow(target_.hwnd))) {
+      HandleWindowClosedLocked();
+      return result;
+    }
     if (restart_on_sample_) {
       StopLocked();
       if (StartLocked(last_show_cursor_) != 0) {
@@ -508,6 +534,11 @@ WgcSession::SampleResult WgcSessionImpl::Sample(
     }
     if (closed) {
       frame = nullptr;
+      if (target_.is_window) {
+        // Never spin-recover a closed application window; report closed cleanly.
+        HandleWindowClosedLocked();
+        return result;
+      }
       RecoverClosedItemLocked();
       return result;
     }
@@ -538,6 +569,11 @@ WgcSession::SampleResult WgcSessionImpl::Sample(
 #endif
     }
     if (is_paused_) return result;
+    if (target_.is_window && target_.hwnd && IsIconic(target_.hwnd)) {
+      // A minimized window stops producing frames; hold the session quietly
+      // without repeating stale pixels or failing capture until restored.
+      return result;
+    }
     if (!frame) {
       // Slower viewers can skip the last update from a shared 60 FPS stream,
       // and static desktops still need periodic 1s idle refreshes so FIR /
@@ -574,7 +610,7 @@ WgcSession::SampleResult WgcSessionImpl::Sample(
 bool WgcSessionImpl::ReadFrameLocked(
     const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame) {
   const auto frame_size = frame.ContentSize();
-  if (frame_size.Width <= 0 || frame_size.Height <= 0) return false;
+  if (frame_size.Width < 2 || frame_size.Height < 2) return false;
 
   bool hdr_changed = false;
   const auto now = std::chrono::steady_clock::now();
@@ -701,6 +737,15 @@ void WgcSessionImpl::ReportFrameFailure(HRESULT error) {
   // Let both normal and secure capture advance to GDI rather than replay a
   // stale image indefinitely after a readback/device failure.
   if (observer_) observer_->OnFrame({}, id_);
+}
+
+void WgcSessionImpl::HandleWindowClosedLocked() {
+  window_closed_.store(true, std::memory_order_release);
+  LOG_INFO("WGC: target window closed on session {}", id_);
+  StopLocked();
+  capture_item_ = nullptr;
+  is_initialized_ = false;
+  if (observer_) observer_->OnWindowClosed(id_);
 }
 
 void WgcSessionImpl::RecoverClosedItemLocked() {

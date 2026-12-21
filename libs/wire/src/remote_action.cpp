@@ -157,6 +157,9 @@ void ResetHostInfo(HostInfo& info) {
   info.port_forward_allowed = false;
   info.port_forward_lan_allowed = false;
   info.port_forward_version = 0;
+  info.supports_remote_app = false;
+  info.remote_app_only = false;
+  info.remote_app_version = 0;
 }
 
 void CopyHostName(HostInfo& info, const std::string& host_name) {
@@ -524,6 +527,12 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
         object["host_info"]["port_forward_lan_allowed"] = true;
       if (action.i.port_forward_version > 0)
         object["host_info"]["port_forward_version"] = action.i.port_forward_version;
+      if (action.i.supports_remote_app)
+        object["host_info"]["supports_remote_app"] = true;
+      if (action.i.remote_app_only)
+        object["host_info"]["remote_app_only"] = true;
+      if (action.i.remote_app_version > 0)
+        object["host_info"]["remote_app_version"] = action.i.remote_app_version;
       if (!action.display_resolutions.empty())
         object["host_info"]["display_resolutions"] =
             DisplayResolutionsJson(action.display_resolutions);
@@ -974,6 +983,21 @@ bool RemoteAction::FromJson(const std::string& json_string,
             const int64_t version = pf_ver->get<int64_t>();
             if (version > 0 && version <= 1024) {
               output.i.port_forward_version = static_cast<int>(version);
+            }
+          }
+        }
+        output.i.supports_remote_app =
+            host_info_object.value("supports_remote_app", json{}) == true;
+        output.i.remote_app_only =
+            host_info_object.value("remote_app_only", json{}) == true;
+        if (const auto ra_ver = host_info_object.find("remote_app_version");
+            ra_ver != host_info_object.end() && ra_ver->is_number_integer()) {
+          const bool ok_unsigned =
+              !ra_ver->is_number_unsigned() || ra_ver->get<uint64_t>() <= 1024;
+          if (ok_unsigned) {
+            const int64_t version = ra_ver->get<int64_t>();
+            if (version > 0 && version <= 1024) {
+              output.i.remote_app_version = static_cast<int>(version);
             }
           }
         }

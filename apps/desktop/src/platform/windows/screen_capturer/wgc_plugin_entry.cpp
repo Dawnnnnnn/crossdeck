@@ -30,6 +30,30 @@ crossdesk::ScreenCapturer* CrossDeskCreateWgcCapturerWithFrameRate(
   return new crossdesk::ScreenCapturerWgc(read_rate, context);
 }
 
+crossdesk::ScreenCapturer* CrossDeskCreateWgcWindowCapturer(
+    uint64_t hwnd, CrossDeskWgcReadFrameRate read_rate, const void* context) {
+  InitializePluginLogger();
+  const auto target =
+      reinterpret_cast<HWND>(static_cast<uintptr_t>(hwnd));
+  return new crossdesk::ScreenCapturerWgc(read_rate, context, target);
+}
+
+int CrossDeskSetWgcTargetWindow(crossdesk::ScreenCapturer* capturer,
+                                uint64_t hwnd) {
+  if (!capturer) return -1;
+  const auto target =
+      reinterpret_cast<HWND>(static_cast<uintptr_t>(hwnd));
+  return static_cast<crossdesk::ScreenCapturerWgc*>(capturer)->SetTargetWindow(
+      target);
+}
+
+bool CrossDeskGetWgcWindowState(crossdesk::ScreenCapturer* capturer,
+                                CrossDeskWgcWindowState* out_state) {
+  if (!capturer || !out_state) return false;
+  return static_cast<crossdesk::ScreenCapturerWgc*>(capturer)->GetWindowState(
+      out_state);
+}
+
 void CrossDeskDestroyWgcCapturer(crossdesk::ScreenCapturer* capturer) {
   delete capturer;
 }

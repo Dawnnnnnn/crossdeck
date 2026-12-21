@@ -9,6 +9,7 @@
 #include <file_transfer_format.h>
 #include <port_forward_protocol.h>
 #include <remote_action.h>
+#include <remote_app_protocol.h>
 #include <stream_names.h>
 
 namespace {
@@ -705,6 +706,228 @@ int main() {
                      !pf::IsAllowedLocalBindHost("::") &&
                      !pf::IsAllowedLocalBindHost("192.168.1.5"),
                  "local bind address check must strictly enforce loopback only");
+  }
+
+  // RemoteApp HostInfo backward-compatible capability fields.
+  {
+    auto ra_host = crossdesk::MakeHostInformation("AppHost", {}, false);
+    const auto default_json = ra_host.to_json();
+    ok &= Expect(default_json.find("supports_remote_app") == std::string::npos &&
+                     default_json.find("remote_app_only") == std::string::npos &&
+                     default_json.find("remote_app_version") == std::string::npos,
+                 "default HostInfo must omit optional RemoteApp fields");
+
+    ra_host.i.supports_remote_app = true;
+    ra_host.i.remote_app_only = true;
+    ra_host.i.remote_app_version = crossdesk::kRemoteAppProtocolVersion;
+    const auto full_json = ra_host.to_json();
+    crossdesk::RemoteAction decoded{};
+    ok &= Expect(decoded.from_json(full_json) &&
+                     decoded.i.supports_remote_app &&
+                     decoded.i.remote_app_only &&
+                     decoded.i.remote_app_version == crossdesk::kRemoteAppProtocolVersion,
+                 "HostInfo RemoteApp fields must survive JSON round trip");
+    crossdesk::FreeRemoteAction(decoded);
+    crossdesk::FreeRemoteAction(ra_host);
+
+    for (const auto& bad : std::vector<std::string>{
+             "",
+             R"(,"supports_remote_app":null,"remote_app_only":"true","remote_app_version":"1")",
+             R"(,"supports_remote_app":1,"remote_app_only":[],"remote_app_version":-1)",
+             R"(,"supports_remote_app":{},"remote_app_only":false,"remote_app_version":0)",
+             R"(,"remote_app_version":9999999999999999999)",
+             R"(,"remote_app_version":true)"}) {
+      const auto msg =
+          R"({"type":3,"host_info":{"host_name":"Legacy","display_num":0,"displays":[])" +
+          bad + "}}";
+      crossdesk::RemoteAction legacy{};
+      legacy.i.supports_remote_app = true;
+      legacy.i.remote_app_only = true;
+      legacy.i.remote_app_version = 9;
+      ok &= Expect(legacy.from_json(msg) &&
+                       !legacy.i.supports_remote_app &&
+                       !legacy.i.remote_app_only &&
+                       legacy.i.remote_app_version == 0,
+                   "missing or malformed RemoteApp HostInfo fields must default safely");
+      crossdesk::FreeRemoteAction(legacy);
+    }
+  }
+
+  // RemoteApp control-stream JSON protocol codec & strict bounds validation.
+  {
+    const auto list_req = crossdesk::MakeListWindowsRequest(42, 0);
+    const auto list_wire = crossdesk::EncodeRemoteAppMessage(list_req);
+    crossdesk::RemoteAppMessage decoded{};
+    ok &= Expect(crossdesk::IsRemoteAppJsonPayload(list_wire) &&
+                     crossdesk::DecodeRemoteAppMessage(list_wire, &decoded) &&
+                     decoded == list_req,
+                 "list_windows round trip failed");
+
+    const uint64_t high_hwnd = 0x00007FF01234ABCDULL;
+    const auto select_req = crossdesk::MakeSelectWindowRequest(high_hwnd, 43, 0);
+    const auto select_wire = crossdesk::EncodeRemoteAppMessage(select_req);
+    ok &= Expect(crossdesk::DecodeRemoteAppMessage(select_wire, &decoded) &&
+                     decoded == select_req && decoded.window_id == high_hwnd,
+                 "select_window 64-bit window_id round trip failed");
+
+    // String-encoded window_id should also decode cleanly for web compatibility.
+    const std::string string_id_msg =
+        R"({"type":"remote_app","version":1,"action":"select_window","request_id":9,"slot":0,"window_id":"18446744073709551615"})";
+    ok &= Expect(crossdesk::DecodeRemoteAppMessage(string_id_msg, &decoded) &&
+                     decoded.action == crossdesk::RemoteAppAction::SelectWindow &&
+                     decoded.window_id == UINT64_MAX &&
+                     decoded.request_id == 9,
+                 "string-encoded uint64 window_id must decode");
+
+    for (const auto& req : std::vector<crossdesk::RemoteAppMessage>{
+             crossdesk::MakeExitRemoteAppRequest(44, 0),
+             crossdesk::MakeRestoreWindowRequest(1001, 45, 0),
+             crossdesk::MakeFocusWindowRequest(1002, 46, 0),
+             crossdesk::MakeCloseWindowRequest(1003, 47, 0)}) {
+      const auto wire = crossdesk::EncodeRemoteAppMessage(req);
+      ok &= Expect(!wire.empty() &&
+                       crossdesk::DecodeRemoteAppMessage(wire, &decoded) &&
+                       decoded == req,
+                   "RemoteApp control request round trip failed");
+    }
+
+    crossdesk::RemoteAppWindowInfo w1{};
+    w1.window_id = 0x102030;
+    w1.title = "Editor — 测试文档.cpp";
+    w1.app_name = "Code.exe";
+    w1.pid = 4242;
+    w1.left = -1920;
+    w1.top = 120;
+    w1.width = 1440;
+    w1.height = 900;
+    w1.minimized = false;
+    w1.active = true;
+    w1.topmost = true;
+    w1.elevated = false;
+
+    crossdesk::RemoteAppWindowInfo w2{};
+    w2.window_id = 0x405060;
+    w2.title = "Terminal";
+    w2.app_name = "xterm";
+    w2.pid = 777;
+    w2.left = 0;
+    w2.top = 0;
+    w2.width = 800;
+    w2.height = 600;
+    w2.minimized = true;
+    w2.active = false;
+    w2.elevated = true;
+
+    const auto list_resp = crossdesk::MakeWindowListResponse({w1, w2}, 42, 0);
+    const auto list_resp_wire = crossdesk::EncodeRemoteAppMessage(list_resp);
+    ok &= Expect(crossdesk::DecodeRemoteAppMessage(list_resp_wire, &decoded) &&
+                     decoded == list_resp &&
+                     decoded.windows.size() == 2 &&
+                     decoded.windows[0].left == -1920 &&
+                     decoded.windows[0].topmost &&
+                     decoded.windows[1].minimized &&
+                     decoded.windows[1].elevated,
+                 "window_list round trip failed");
+
+    crossdesk::RemoteAppState st{};
+    st.active = true;
+    st.slot = 0;
+    st.window_id = w1.window_id;
+    st.title = w1.title;
+    st.app_name = w1.app_name;
+    st.left = w1.left;
+    st.top = w1.top;
+    st.width = w1.width;
+    st.height = w1.height;
+    st.closed = false;
+    st.minimized = false;
+    st.reason = "active";
+    const auto state_evt = crossdesk::MakeWindowStateEvent(st, 50, true);
+    const auto state_wire = crossdesk::EncodeRemoteAppMessage(state_evt);
+    ok &= Expect(crossdesk::DecodeRemoteAppMessage(state_wire, &decoded) &&
+                     decoded == state_evt,
+                 "window_state active event round trip failed");
+
+    st.closed = true;
+    st.minimized = false;
+    st.reason = "window_closed";
+    const auto closed_evt = crossdesk::MakeWindowStateEvent(st, 51, true);
+    ok &= Expect(crossdesk::DecodeRemoteAppMessage(
+                     crossdesk::EncodeRemoteAppMessage(closed_evt), &decoded) &&
+                     decoded == closed_evt && decoded.state.closed,
+                 "window_state closed event round trip failed");
+
+    // UTF-8 boundary-safe sanitization must strip control chars and never split multibyte UTF-8.
+    const std::string dirty = std::string("Hi\0\x01\t\n中文字体\xFF\xFE", 20);
+    const std::string sanitized = crossdesk::SanitizeRemoteAppText(dirty, 8);
+    // "Hi  中" = 4 ASCII bytes + 3 bytes of '中' = 7 bytes; next char '文' (3 bytes) would exceed 8.
+    ok &= Expect(sanitized == "Hi  中",
+                 "SanitizeRemoteAppText must strip control/invalid bytes and cut on UTF-8 boundary");
+
+    // Strict rejection of malformed/out-of-bounds/hostile RemoteApp JSON messages.
+    for (const auto& invalid_json : std::vector<std::string>{
+             "",
+             "not-json",
+             std::string(33, '[') + std::string(33, ']'),
+             R"({"type":"other","version":1,"action":"list_windows"})",
+             R"({"type":"remote_app","version":2,"action":"list_windows"})",
+             R"({"type":"remote_app","version":1,"action":"unknown_cmd"})",
+             R"({"type":"remote_app","version":1,"action":"list_windows","slot":-1})",
+             R"({"type":"remote_app","version":1,"action":"list_windows","slot":16})",
+             R"({"type":"remote_app","version":1,"action":"select_window"})",
+             R"({"type":"remote_app","version":1,"action":"select_window","window_id":0})",
+             R"({"type":"remote_app","version":1,"action":"select_window","window_id":-5})",
+             R"({"type":"remote_app","version":1,"action":"select_window","window_id":"abc"})",
+             R"({"type":"remote_app","version":1,"action":"window_list","windows":{}})",
+             R"({"type":"remote_app","version":1,"action":"window_list","windows":[{"window_id":0,"left":0,"top":0,"width":100,"height":100}]})",
+             R"({"type":"remote_app","version":1,"action":"window_list","windows":[{"window_id":1,"left":-40000,"top":0,"width":100,"height":100}]})",
+             R"({"type":"remote_app","version":1,"action":"window_list","windows":[{"window_id":1,"left":0,"top":0,"width":20000,"height":100}]})",
+             R"({"type":"remote_app","version":1,"action":"window_list","windows":[{"window_id":1,"left":0,"top":0,"width":-1,"height":100}]})",
+             R"({"type":"remote_app","version":1,"action":"window_list","windows":[{"window_id":1,"title":")" + std::string(257, 'A') + R"(","left":0,"top":0,"width":100,"height":100}]})",
+             R"({"type":"remote_app","version":1,"action":"window_list","windows":[{"window_id":1,"app_name":")" + std::string(129, 'B') + R"(","left":0,"top":0,"width":100,"height":100}]})",
+             R"({"type":"remote_app","version":1,"action":"window_state","slot":0,"state":{"active":true,"slot":0,"window_id":0}})",
+             R"({"type":"remote_app","version":1,"action":"window_state","slot":0,"state":{"active":true,"slot":1,"window_id":5}})",
+             R"({"type":"remote_app","version":1,"action":"window_state","slot":0,"state":{"active":true,"slot":0,"window_id":5,"closed":true,"minimized":true}})"}) {
+      ok &= Expect(!crossdesk::DecodeRemoteAppMessage(invalid_json, &decoded),
+                   "malformed or out-of-bounds RemoteApp message must be rejected");
+    }
+
+    // Window count upper bound: 128 accepted, 129 rejected on both encode and decode.
+    std::vector<crossdesk::RemoteAppWindowInfo> many_windows;
+    many_windows.reserve(crossdesk::kMaxRemoteAppWindows + 1);
+    for (std::size_t idx = 0; idx < crossdesk::kMaxRemoteAppWindows; ++idx) {
+      crossdesk::RemoteAppWindowInfo item{};
+      item.window_id = idx + 1;
+      item.title = "W" + std::to_string(idx);
+      item.app_name = "app";
+      item.width = 640;
+      item.height = 480;
+      many_windows.push_back(item);
+    }
+    const auto max_wire = crossdesk::EncodeRemoteAppMessage(
+        crossdesk::MakeWindowListResponse(many_windows, 1, 0));
+    ok &= Expect(!max_wire.empty() &&
+                     crossdesk::DecodeRemoteAppMessage(max_wire, &decoded) &&
+                     decoded.windows.size() == crossdesk::kMaxRemoteAppWindows,
+                 "128 windows should encode and decode within bounds");
+    crossdesk::RemoteAppWindowInfo extra{};
+    extra.window_id = 999;
+    extra.title = "Overflow";
+    extra.width = 640;
+    extra.height = 480;
+    many_windows.push_back(extra);
+    ok &= Expect(crossdesk::EncodeRemoteAppMessage(
+                     crossdesk::MakeWindowListResponse(many_windows, 1, 0))
+                     .empty(),
+                 "129 windows must be rejected on encode");
+
+    // Oversized raw payload (> kMaxRemoteAppMessageBytes) must be rejected.
+    const std::string huge_msg =
+        R"({"type":"remote_app","version":1,"action":"list_windows","pad":")" +
+        std::string(crossdesk::kMaxRemoteAppMessageBytes + 16, 'x') + R"("})";
+    ok &= Expect(!crossdesk::IsRemoteAppJsonPayload(huge_msg) &&
+                     !crossdesk::DecodeRemoteAppMessage(huge_msg, &decoded),
+                 "oversized RemoteApp payload must be rejected");
   }
   return ok ? 0 : 1;
 }

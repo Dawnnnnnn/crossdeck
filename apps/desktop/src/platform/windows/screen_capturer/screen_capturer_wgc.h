@@ -20,7 +20,8 @@ namespace crossdesk {
 class ScreenCapturerWgc : public ScreenCapturer,
                           public WgcSession::wgc_session_observer {
  public:
-  ScreenCapturerWgc(CrossDeskWgcReadFrameRate read_rate = nullptr, const void* context = nullptr);
+  ScreenCapturerWgc(CrossDeskWgcReadFrameRate read_rate = nullptr,
+                    const void* context = nullptr, HWND target_hwnd = nullptr);
   ~ScreenCapturerWgc();
 
  public:
@@ -31,6 +32,8 @@ class ScreenCapturerWgc : public ScreenCapturer,
   int Start(bool show_cursor) override;
   int Stop() override;
   int SetCursorCapture(bool enabled);
+  int SetTargetWindow(HWND hwnd);
+  bool GetWindowState(CrossDeskWgcWindowState* out_state) const;
   void SetPointerRefresh(bool enabled) {
     if (refresh_pointer_.exchange(enabled) != enabled) FrameAvailable();
   }
@@ -51,6 +54,7 @@ class ScreenCapturerWgc : public ScreenCapturer,
   void FrameAvailable() override { SetEvent(frame_event_->get()); }
   void RepeatFrame(int id,
                    const MiniRtcNativeVideoFrame* native_frame = nullptr) override;
+  void OnWindowClosed(int id) override;
 
  protected:
   void CleanUp();
@@ -59,11 +63,19 @@ class ScreenCapturerWgc : public ScreenCapturer,
 
  private:
   void RefreshDisplayBounds(bool resized);
+  void RefreshWindowState(bool force_bounds_query, int frame_width = -1,
+                          int frame_height = -1);
   std::chrono::steady_clock::time_point next_display_check_{};
   std::mutex displays_mutex_;
   std::vector<DisplayInfo> display_info_list_;
   int monitor_index_ = 0;
   int initial_monitor_index_ = 0;
+  bool window_mode_ = false;
+  HWND target_hwnd_ = nullptr;
+  bool last_show_cursor_ = false;
+  std::atomic_bool window_closed_{false};
+  mutable std::mutex window_state_mutex_;
+  CrossDeskWgcWindowState window_state_{};
 
  private:
   class WgcSessionInfo {

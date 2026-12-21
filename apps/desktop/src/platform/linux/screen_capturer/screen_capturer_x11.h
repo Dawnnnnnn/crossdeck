@@ -17,17 +17,41 @@ typedef struct _XImage XImage;
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
+
+#include <remote_app_protocol.h>
 
 #include "screen_capturer.h"
 
 namespace crossdesk {
+
+struct X11EwmhAtoms;
+
+struct X11WindowState {
+  uint64_t window_id = 0;
+  uint32_t pid = 0;
+  std::string title;
+  std::string app_name;
+  // Visible clipped window bounds in X11 root coordinates.
+  int left = 0;
+  int top = 0;
+  int width = 0;
+  int height = 0;
+  // Actual even-aligned captured frame dimensions.
+  int frame_width = 0;
+  int frame_height = 0;
+  bool closed = false;
+  bool minimized = false;
+  bool active = false;
+};
 
 class ScreenCapturerX11 : public ScreenCapturer {
  public:
@@ -54,10 +78,27 @@ class ScreenCapturerX11 : public ScreenCapturer {
   static uint64_t DisplayGeneration() { return display_generation_.load(); }
   void SetVideoWanted(bool wanted);
 
+  // RemoteApp single-window capture & X11 EWMH window enumeration/control
+  // (no-op / empty on Wayland sessions).
+  int SetTargetWindow(uint64_t window_id);
+  uint64_t TargetWindowId() const {
+    return target_window_id_.load(std::memory_order_acquire);
+  }
+  bool GetWindowState(X11WindowState* out_state) const;
+
+  static std::vector<RemoteAppWindowInfo> EnumerateWindows(
+      bool exclude_current_process = false);
+  static bool QueryWindowInfo(uint64_t window_id,
+                              RemoteAppWindowInfo* out_info);
+  static bool ActivateWindow(uint64_t window_id);
+  static bool RestoreWindow(uint64_t window_id);
+  static bool CloseWindow(uint64_t window_id);
+
  private:
   void CaptureLoop();
   void Wake();
   void OnFrame();
+  bool UpdateTargetWindowRect(uint64_t target_id);
   XImage* ReadImage(int& x11_error);
   void DrawCursor(XImage* image, int x, int y);
   bool ProbeCapture();
@@ -96,8 +137,15 @@ class ScreenCapturerX11 : public ScreenCapturer {
   struct SharedImage;
   std::unique_ptr<SharedImage> shared_image_;
   bool shm_available_ = false;
+  std::unique_ptr<X11EwmhAtoms> ewmh_atoms_;
 
   std::vector<uint8_t> nv12_;
+
+  mutable std::mutex window_mutex_;
+  std::atomic<uint64_t> target_window_id_{0};
+  X11WindowState window_state_{};
+  bool window_closed_notified_ = false;
+  std::chrono::steady_clock::time_point next_window_meta_poll_{};
 };
 }  // namespace crossdesk
 #endif

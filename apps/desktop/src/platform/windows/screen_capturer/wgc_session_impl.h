@@ -6,6 +6,7 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Capture.h>
 
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -62,6 +63,9 @@ class WgcSessionImpl : public WgcSession {
   int Pause() override;
   int Resume() override;
   SampleResult Sample(int fps, bool pointer_changed) override;
+  bool IsWindowClosed() const override {
+    return window_closed_.load(std::memory_order_acquire);
+  }
 
  private:
   auto CreateD3D11Device();
@@ -73,6 +77,7 @@ class WgcSessionImpl : public WgcSession {
   int QueryDisplayRefreshHz() const;
   winrt::Windows::Graphics::DirectX::DirectXPixelFormat CapturePixelFormat() const;
   void RecoverClosedItemLocked();
+  void HandleWindowClosedLocked();
   bool ReadFrameLocked(const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame);
 
   int InitializeLocked();
@@ -97,6 +102,7 @@ class WgcSessionImpl : public WgcSession {
   bool is_hardware_device_ = false;
   UINT d3d11_vendor_id_ = 0;
   bool frame_failure_reported_ = false;
+  std::atomic<bool> window_closed_{false};
   int applied_fps_ = 0;
   int applied_refresh_hz_ = -1;
   int display_refresh_hz_ = 0;

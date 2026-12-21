@@ -444,8 +444,8 @@ class WgcNv12Frames {
     const auto draw = [&](ID3D11RenderTargetView* target,
                           ID3D11PixelShader* shader, float scale) {
       const D3D11_VIEWPORT viewport{
-          0.0f, 0.0f, static_cast<float>(source_width_) * scale,
-          static_cast<float>(source_height_) * scale, 0.0f, 1.0f};
+          0.0f, 0.0f, static_cast<float>(output_width_) * scale,
+          static_cast<float>(output_height_) * scale, 0.0f, 1.0f};
       context_->RSSetViewports(1, &viewport);
       context_->OMSetRenderTargets(1, &target, nullptr);
       context_->PSSetShader(shader, nullptr, 0);
@@ -459,7 +459,15 @@ class WgcNv12Frames {
   }
 
   HRESULT ProcessFrame(ID3D11Texture2D* texture, const WgcNv12Frame& slot) {
-    if (source_) context_->CopyResource(source_.Get(), texture);
+    if (source_) {
+      if (source_width_ == output_width_ && source_height_ == output_height_) {
+        context_->CopyResource(source_.Get(), texture);
+      } else {
+        const D3D11_BOX box{0u, 0u, 0u, output_width_, output_height_, 1u};
+        context_->CopySubresourceRegion(source_.Get(), 0, 0, 0, 0, texture, 0,
+                                        &box);
+      }
+    }
     if (bgra_view_) {
       DrawNv12(slot);
       return S_OK;
@@ -483,6 +491,8 @@ class WgcNv12Frames {
   std::shared_ptr<WgcNv12Scaler> scaler_;
   UINT source_width_ = 0;
   UINT source_height_ = 0;
+  UINT output_width_ = 0;
+  UINT output_height_ = 0;
   Microsoft::WRL::ComPtr<ID3D11Device> device_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
   Microsoft::WRL::ComPtr<ID3D11VideoDevice> video_;
@@ -515,13 +525,16 @@ inline Microsoft::WRL::ComPtr<WgcNv12Frame> WgcNv12Frames::Convert(
   if (!desktop) return {};
   D3D11_TEXTURE2D_DESC desc{};
   desktop->GetDesc(&desc);
-  if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
-      ((desc.Width | desc.Height) & 1u) != 0 || desc.Width == 0 ||
-      desc.Height == 0 || desc.Width > detail::kWgcMaxNv12Dimension ||
+  // Floor-align odd window surfaces to even NV12 dimensions in GPU so window
+  // capture retains D3D11 zero-copy instead of falling back to CPU readback.
+  const UINT even_width = desc.Width & ~1u;
+  const UINT even_height = desc.Height & ~1u;
+  if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || even_width == 0 ||
+      even_height == 0 || desc.Width > detail::kWgcMaxNv12Dimension ||
       desc.Height > detail::kWgcMaxNv12Dimension) {
     return {};
   }
-  return Convert(desktop, desc.Width, desc.Height);
+  return Convert(desktop, even_width, even_height);
 }
 
 inline Microsoft::WRL::ComPtr<WgcNv12Frame> WgcNv12Frames::Convert(
@@ -530,7 +543,8 @@ inline Microsoft::WRL::ComPtr<WgcNv12Frame> WgcNv12Frames::Convert(
   D3D11_TEXTURE2D_DESC desc{};
   texture->GetDesc(&desc);
   if (context_ &&
-      (source_width_ != desc.Width || source_height_ != desc.Height)) {
+      (source_width_ != desc.Width || source_height_ != desc.Height ||
+       output_width_ != width || output_height_ != height)) {
     *this = WgcNv12Frames(device_.Get(), readback_failures_);
   }
   if (!context_ && !Init(desc, width, height)) {
@@ -591,10 +605,14 @@ inline bool WgcNv12Frames::Init(const D3D11_TEXTURE2D_DESC& desc, UINT width,
 
   source_width_ = desc.Width;
   source_height_ = desc.Height;
+  output_width_ = width;
+  output_height_ = height;
   if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
     const bool intel = detail::WgcD3D11AdapterVendorId(device_.Get()) ==
                        detail::kWgcIntelAdapterVendorId;
     auto source_desc = desc;
+    source_desc.Width = width;
+    source_desc.Height = height;
     source_desc.Usage = D3D11_USAGE_DEFAULT;
     source_desc.CPUAccessFlags = source_desc.MiscFlags = 0;
     source_desc.BindFlags =
@@ -609,10 +627,12 @@ inline bool WgcNv12Frames::Init(const D3D11_TEXTURE2D_DESC& desc, UINT width,
   if (FAILED(device_.As(&video_)) || FAILED(context_.As(&video_context_))) {
     return false;
   }
+  const UINT input_width = source_ ? width : desc.Width;
+  const UINT input_height = source_ ? height : desc.Height;
   D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
   content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-  content.InputWidth = desc.Width;
-  content.InputHeight = desc.Height;
+  content.InputWidth = input_width;
+  content.InputHeight = input_height;
   content.OutputWidth = width;
   content.OutputHeight = height;
   content.InputFrameRate = content.OutputFrameRate = {60, 1};
@@ -646,8 +666,8 @@ inline bool WgcNv12Frames::Init(const D3D11_TEXTURE2D_DESC& desc, UINT width,
   video_context_->VideoProcessorSetOutputColorSpace(processor_.Get(), &yuv);
   video_context_->VideoProcessorSetStreamFrameFormat(
       processor_.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-  const RECT src{0, 0, static_cast<LONG>(desc.Width),
-                 static_cast<LONG>(desc.Height)};
+  const RECT src{0, 0, static_cast<LONG>(input_width),
+                 static_cast<LONG>(input_height)};
   const RECT dst{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
   video_context_->VideoProcessorSetStreamSourceRect(processor_.Get(), 0, TRUE,
                                                     &src);

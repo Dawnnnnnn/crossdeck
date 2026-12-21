@@ -280,6 +280,10 @@ struct HostInfo {
   bool port_forward_allowed;
   bool port_forward_lan_allowed;
   int port_forward_version;
+  // Optional host/controller capabilities for RemoteApp (single-window remote control).
+  bool supports_remote_app;
+  bool remote_app_only;
+  int remote_app_version;
 };
 
 struct ServiceStatus {

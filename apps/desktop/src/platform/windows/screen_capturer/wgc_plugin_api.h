@@ -7,6 +7,8 @@
 #ifndef _WGC_PLUGIN_API_H_
 #define _WGC_PLUGIN_API_H_
 
+#include <cstdint>
+
 #include "screen_capturer.h"
 
 namespace crossdesk {
@@ -21,6 +23,30 @@ class ScreenCapturer;
 
 extern "C" {
 using CrossDeskWgcReadFrameRate = int (*)(const void* context);
+
+// POD snapshot exchanged across the wgc_plugin.dll boundary for single-window
+// RemoteApp capture without altering ScreenCapturer's virtual ABI.
+struct CrossDeskWgcWindowState {
+  uint32_t struct_size;
+  uint64_t hwnd;
+  // DWMWA_EXTENDED_FRAME_BOUNDS in physical virtual-desktop pixels.
+  int32_t left;
+  int32_t top;
+  int32_t width;
+  int32_t height;
+  // Raw GetWindowRect in physical virtual-desktop pixels.
+  int32_t raw_left;
+  int32_t raw_top;
+  int32_t raw_width;
+  int32_t raw_height;
+  // Latest even-aligned encoded output frame dimensions.
+  int32_t frame_width;
+  int32_t frame_height;
+  bool closed;
+  bool minimized;
+  bool active;
+};
+
 CROSSDESK_WGC_PLUGIN_API crossdesk::ScreenCapturer*
 CrossDeskCreateWgcCapturer();
 CROSSDESK_WGC_PLUGIN_API void CrossDeskDestroyWgcCapturer(
@@ -29,6 +55,14 @@ CROSSDESK_WGC_PLUGIN_API void CrossDeskDestroyWgcCapturer(
 CROSSDESK_WGC_PLUGIN_API crossdesk::ScreenCapturer*
 CrossDeskCreateWgcCapturerWithFrameRate(CrossDeskWgcReadFrameRate read_rate,
                                         const void* context);
+CROSSDESK_WGC_PLUGIN_API crossdesk::ScreenCapturer*
+CrossDeskCreateWgcWindowCapturer(uint64_t hwnd,
+                                 CrossDeskWgcReadFrameRate read_rate,
+                                 const void* context);
+CROSSDESK_WGC_PLUGIN_API int CrossDeskSetWgcTargetWindow(
+    crossdesk::ScreenCapturer* capturer, uint64_t hwnd);
+CROSSDESK_WGC_PLUGIN_API bool CrossDeskGetWgcWindowState(
+    crossdesk::ScreenCapturer* capturer, CrossDeskWgcWindowState* out_state);
 CROSSDESK_WGC_PLUGIN_API int CrossDeskSetWgcCursorCapture(
     crossdesk::ScreenCapturer* capturer, bool enabled);
 CROSSDESK_WGC_PLUGIN_API bool CrossDeskWgcFrameCapturesCursor();

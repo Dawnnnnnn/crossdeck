@@ -28,6 +28,7 @@ class WgcSession {
     virtual void FrameAvailable() = 0;
     virtual void RepeatFrame(
         int id, const MiniRtcNativeVideoFrame* native_frame = nullptr) = 0;
+    virtual void OnWindowClosed(int id) { (void)id; }
   };
 
  public:
@@ -54,6 +55,8 @@ class WgcSession {
   // Returns the next scheduled repeat deadline, whether a frame was produced
   // during this sample, and the target monitor's refresh rate (0 if unknown).
   virtual SampleResult Sample(int fps, bool pointer_changed) = 0;
+
+  virtual bool IsWindowClosed() const { return false; }
 
   virtual ~WgcSession() {};
 };
