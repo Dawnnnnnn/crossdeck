@@ -1591,6 +1591,7 @@ struct GuiApplication::StreamView {
   std::shared_ptr<slint::VectorModel<ui::RemoteAppWindowItem>> remote_app_model =
       std::make_shared<slint::VectorModel<ui::RemoteAppWindowItem>>();
   uint64_t remote_app_revision = UINT64_MAX;
+  uint64_t remote_app_error_dismissed_revision = UINT64_MAX;
   bool remote_app_was_active = false;
   bool remote_app_auto_picker_opened = false;
   bool remote_app_closed_dismissed = false;
@@ -4745,6 +4746,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
         props->connection_status_.load() != MiniRtcConnectionConnected) {
       return;
     }
+    view.remote_app_error_dismissed_revision = UINT64_MAX;
     RequestRemoteAppList(props->remote_id_);
   });
   stream->on_select_remote_app_window([this, &view](slint::SharedString window_id_text) {
@@ -4758,6 +4760,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     const auto snap = GetRemoteAppSnapshot(props->remote_id_);
     view.remote_app_closed_dismissed = false;
     view.remote_app_unsupported_dismissed = false;
+    view.remote_app_error_dismissed_revision = UINT64_MAX;
     view.window->set_remote_app_picker_open(false);
     if (snap.active && snap.state.window_id == *parsed) {
       if (snap.state.minimized) {
@@ -4775,14 +4778,19 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
         props->connection_status_.load() != MiniRtcConnectionConnected) {
       return;
     }
+    view.remote_app_error_dismissed_revision = UINT64_MAX;
     RestoreRemoteAppWindow(props->remote_id_);
   });
   stream->on_exit_remote_app([this, &view] {
     const auto& props = view.session;
     if (!props || props->closing_) return;
     view.window->set_remote_app_picker_open(false);
+    view.window->set_remote_app_status_message("");
     view.remote_app_closed_dismissed = true;
     view.remote_app_unsupported_dismissed = true;
+    view.remote_app_error_dismissed_revision =
+        GetRemoteAppSnapshot(props->remote_id_).revision;
+    ui_->pending_remote_app_picker_ids.erase(props->remote_id_);
     const bool was_remote_app_only = props->remote_app_only_.exchange(false);
     if (props->connection_status_.load() != MiniRtcConnectionConnected) return;
     if (IsRemoteAppSupported(props->remote_id_)) {
@@ -7335,6 +7343,7 @@ void GuiApplication::SyncStreamWindows() {
       SyncDisplayWindows(it->second);
     }
     it->second.SaveSize(*config_center_);
+    ui_->pending_remote_app_picker_ids.erase(it->first);
     it = ui_->streams.erase(it);
   }
   for (const auto& [id, session] : open) {
@@ -8039,6 +8048,7 @@ void GuiApplication::SyncStreamRemoteApp(StreamView& view, bool connected,
     view.remote_app_was_active = false;
     view.remote_app_closed_dismissed = false;
     view.remote_app_unsupported_dismissed = false;
+    view.remote_app_error_dismissed_revision = UINT64_MAX;
     view.remote_app_adapted_width = 0;
     view.remote_app_adapted_height = 0;
     view.pre_remote_app_size.reset();
@@ -8054,13 +8064,19 @@ void GuiApplication::SyncStreamRemoteApp(StreamView& view, bool connected,
   if (ra.active) {
     view.remote_app_closed_dismissed = false;
     view.remote_app_unsupported_dismissed = false;
+    view.remote_app_error_dismissed_revision = UINT64_MAX;
   }
 
-  const bool has_pending_picker =
-      ui_->pending_remote_app_picker_ids.erase(id) > 0;
-  if (has_pending_picker && ra_supported) {
-    stream->set_remote_app_picker_open(true);
-    RequestRemoteAppList(id);
+  if (ui_->pending_remote_app_picker_ids.contains(id)) {
+    if (ra_supported) {
+      ui_->pending_remote_app_picker_ids.erase(id);
+      view.remote_app_auto_picker_opened = true;
+      view.remote_app_error_dismissed_revision = UINT64_MAX;
+      stream->set_remote_app_picker_open(true);
+      RequestRemoteAppList(id);
+    } else if (host_info_received || props->view_only_.load()) {
+      ui_->pending_remote_app_picker_ids.erase(id);
+    }
   } else if (ra.remote_app_only && ra_supported && !ra.active &&
              !ra.state.closed && !view.remote_app_auto_picker_opened) {
     view.remote_app_auto_picker_opened = true;
@@ -8088,7 +8104,8 @@ void GuiApplication::SyncStreamRemoteApp(StreamView& view, bool connected,
   } else if (ra.remote_app_only && host_info_received && !ra.supported &&
              !view.remote_app_unsupported_dismissed) {
     status_message = RemoteAppUnsupportedText(remote_platform, lang);
-  } else if (!ra.last_error.empty()) {
+  } else if (!ra.last_error.empty() &&
+             view.remote_app_error_dismissed_revision != ra.revision) {
     status_message =
         RemoteAppErrorMessage(ra.last_error, remote_platform, lang);
   }
@@ -10647,6 +10664,7 @@ void GuiApplication::ApplySettingsFromConfig(bool reconnect) {
       ui_->gallery_network_model->set_vector({});
       ui_->gallery_model->set_vector({});
       ui_->gallery_selected_model->set_vector({});
+      ui_->pending_remote_app_picker_ids.clear();
       ui_->wall->set_gallery_group_index(0);
       ui_->wall->invoke_reset_gallery_transient();
       for (const auto& window : {ui_->main, ui_->wall})
