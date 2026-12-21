@@ -492,6 +492,10 @@ void PeerEventHandler::OnReceiveDataBuffer(
   }
   if (RemoteInputDispatcher::Accepts(remote_action)) {
     if (!runtime->IsAuthorizedController(remote_id)) return;
+    {
+      std::shared_lock lock(runtime->connection_status_mutex_);
+      if (runtime->privacy_sessions_.IsFileTransferOnly(remote_id)) return;
+    }
     if (remote_action.type == ControlType::touch_frame && source_id != runtime->mouse_label_) return;
     if (remote_action.type == ControlType::text_input &&
         source_id != runtime->keyboard_label_) return;
@@ -504,6 +508,10 @@ void PeerEventHandler::OnReceiveDataBuffer(
   }
   if (remote_action.type == ControlType::audio_capture) {
     if (!runtime->IsAuthorizedController(remote_id)) return;
+    {
+      std::shared_lock lock(runtime->connection_status_mutex_);
+      if (runtime->privacy_sessions_.IsFileTransferOnly(remote_id)) return;
+    }
 #ifdef _WIN32
     if (runtime->privacy_.Engaged() && !IsWindowsPrivacyDesktopAvailable())
       runtime->privacy_.SuspendForDesktop();
@@ -781,11 +789,60 @@ void PeerEventHandler::OnReceiveDataBuffer(
       }
       LOG_DEBUG("Remote hostname: [{}]", host_name);
       if (source_id == runtime->control_data_label_) {
+        const bool file_only = remote_action.i.file_transfer_only;
+        bool was_file_only = false;
+        {
+          std::unique_lock lock(runtime->connection_status_mutex_);
+          const auto found = runtime->connection_status_.find(remote_id);
+          const bool connected =
+              found != runtime->connection_status_.end() &&
+              found->second == MiniRtcConnectionConnected;
+          was_file_only = runtime->privacy_sessions_.IsFileTransferOnly(remote_id);
+          if (connected) {
+            const bool auto_privacy = runtime->privacy_sessions_.SetFileTransferOnly(
+                remote_id, file_only, runtime->config_center_->IsEnablePrivacyScreen());
+            runtime->disconnect_lock_.SetFileTransferOnly(remote_id, file_only);
+            runtime->devices_.OnControllerConnectionsChanged(remote_id);
+            if (!file_only && was_file_only && !runtime->UsesHostMirror(remote_id))
+              runtime->start_mouse_controller_ = true;
+            if (file_only || was_file_only)
+              runtime->ApplyPrivacyAdmission(auto_privacy);
+          } else if (found != runtime->connection_status_.end() &&
+                     (found->second == MiniRtcConnectionConnecting ||
+                      found->second == MiniRtcConnectionGathering)) {
+            runtime->privacy_sessions_.RememberFileTransferOnly(remote_id, file_only);
+            runtime->disconnect_lock_.SetFileTransferOnly(remote_id, file_only);
+          }
+        }
         // Admit automatic privacy before the same hello can release capture.
         runtime->SetControllerPrivacySupport(
             remote_id, remote_action.i.supports_privacy_screen);
-        runtime->ReceiveDisplayResolutionStartup(remote_id, handler,
-            std::move(remote_action.preferred_display_resolutions));
+        if (file_only) {
+          // Pure file-transfer sessions do not alter host display resolutions
+          // or hold up capture startup for concurrent interactive controllers.
+          if (!runtime->UsesHostMirror(remote_id) &&
+              !runtime->preview_subscriptions_.Get(remote_id)) {
+            MiniRtcSetVideoSendPaused(bound_peer, wire_id.data(),
+                                      wire_id.size(), true);
+            MiniRtcSetAudioSendPaused(bound_peer, wire_id.data(),
+                                      wire_id.size(), true);
+          }
+          std::lock_guard lock(runtime->display_resolution_commands_mutex_);
+          runtime->initial_display_resolutions_.erase(remote_id);
+        } else {
+          if (was_file_only) {
+            if (!runtime->UsesHostMirror(remote_id) &&
+                !runtime->preview_subscriptions_.Get(remote_id)) {
+              MiniRtcSetVideoSendPaused(bound_peer, wire_id.data(),
+                                        wire_id.size(), false);
+              MiniRtcSetAudioSendPaused(bound_peer, wire_id.data(),
+                                        wire_id.size(), false);
+            }
+            runtime->BeginDisplayResolutionStartup(remote_id, handler);
+          }
+          runtime->ReceiveDisplayResolutionStartup(remote_id, handler,
+              std::move(remote_action.preferred_display_resolutions));
+        }
       }
       FreeRemoteAction(remote_action);
     }

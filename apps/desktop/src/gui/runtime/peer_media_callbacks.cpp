@@ -123,14 +123,17 @@ void PeerEventHandler::OnReceiveVideoBuffer(
       }
     }
     if (conversion_lock.owns_lock()) conversion_lock.unlock();
-    // A wall-only session does not need a second full-resolution CPU buffer.
-    if (props->wall_managed_ && !props->stream_window_open_) {
-      {
-        std::lock_guard lock(props->video_frame_mutex_);
-        props->video_width_ = video_frame->width;
-        props->video_height_ = video_frame->height;
+    // A wall-only or file-transfer-only session does not need a second
+    // full-resolution CPU buffer.
+    if (!props->stream_window_open_) {
+      if (props->wall_managed_) {
+        {
+          std::lock_guard lock(props->video_frame_mutex_);
+          props->video_width_ = video_frame->width;
+          props->video_height_ = video_frame->height;
+        }
+        props->streaming_ = true;
       }
-      props->streaming_ = true;
       return;
     }
     const auto timing = props->video_latency_->Frame(

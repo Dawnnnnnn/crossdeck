@@ -11,25 +11,62 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
 namespace crossdesk {
 
-// Guarded by GuiRuntime's connection_status_mutex_. Only incoming sessions
-// that reached Connected can request a lock; terminal callbacks may repeat.
+// Guarded by GuiRuntime's connection_status_mutex_. Only incoming interactive
+// sessions that reached Connected can request a lock; file-transfer-only
+// controllers neither trigger automatic lock nor block another controller's lock.
 class DisconnectLockPolicy {
  public:
   using Clock = std::chrono::steady_clock;
   enum class Request { none, lock, lock_and_sleep_displays };
 
   void Connected(const std::string& remote_id) {
+    const auto early = early_file_only_.find(remote_id);
+    if (early != early_file_only_.end()) {
+      const bool file_only = early->second;
+      early_file_only_.erase(early);
+      if (file_only) {
+        file_only_controllers_.insert(remote_id);
+        return;
+      }
+    }
+    if (file_only_controllers_.contains(remote_id)) return;
     if (!controllers_.insert(remote_id).second) return;
     pending_ = Request::none;
     sleep_.reset();
   }
 
+  void SetFileTransferOnly(const std::string& remote_id, bool file_only) {
+    if (file_only) {
+      if (controllers_.erase(remote_id) || file_only_controllers_.contains(remote_id)) {
+        file_only_controllers_.insert(remote_id);
+      } else {
+        early_file_only_[remote_id] = true;
+      }
+      return;
+    }
+    early_file_only_.erase(remote_id);
+    if (file_only_controllers_.erase(remote_id)) {
+      controllers_.insert(remote_id);
+      pending_ = Request::none;
+      sleep_.reset();
+    }
+  }
+
+  bool IsFileTransferOnly(const std::string& id) const {
+    return file_only_controllers_.contains(id);
+  }
+
+  bool HasInteractiveControllers() const { return !controllers_.empty(); }
+
   void Disconnected(const std::string& remote_id, bool enabled, bool displays_off = false) {
+    early_file_only_.erase(remote_id);
+    file_only_controllers_.erase(remote_id);
     if (controllers_.erase(remote_id) && controllers_.empty() && enabled)
       pending_ = displays_off ? Request::lock_and_sleep_displays : Request::lock;
   }
@@ -104,6 +141,8 @@ class DisconnectLockPolicy {
     bool holding_isolation = false;
   };
   std::unordered_set<std::string> controllers_;
+  std::unordered_set<std::string> file_only_controllers_;
+  std::unordered_map<std::string, bool> early_file_only_;
   Request pending_ = Request::none;
   std::optional<DisplaySleep> sleep_;
 };

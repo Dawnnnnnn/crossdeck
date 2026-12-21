@@ -210,6 +210,11 @@ private:
   void SyncFileTransferNotifications();
   void SyncClipboardNotification();
   void OpenFileManager(const std::string& remote, bool expand_tasks = false);
+  void OpenFileManagerOrPrompt(const std::shared_ptr<RemoteSession>& session);
+  void OpenLegacyFileSendDialog(const std::shared_ptr<RemoteSession>& session);
+  bool HasActiveFileTransfers(const std::string& remote);
+  void SyncFileTransferSessions();
+  void PromoteSessionToDesktop(const std::shared_ptr<RemoteSession>& session);
   std::string SessionDisplayName(const std::string& remote);
   void CancelFileTransfer(uint32_t file_id);
 #if (defined(__linux__) && !defined(__OHOS__)) && !defined(__APPLE__)
@@ -266,7 +271,8 @@ private:
   void StartPortableWindowsServiceInstall();
   void JoinPortableWindowsServiceInstallThread();
 #endif
-  void ConnectFromUi(const std::string &remote_id, bool view_only);
+  void ConnectFromUi(const std::string &remote_id, bool view_only,
+                     bool file_transfer = false);
   void SetSessionViewOnly(const std::shared_ptr<RemoteSession>& session, bool view_only);
   void DisconnectSession(const std::string &remote_id);
   // True defers disconnect until SyncStreamWindow consumes the lock result.

@@ -131,8 +131,8 @@ component ModeSwitch inherits WorkbenchButton {
 }
 
 component RecentActionButton inherits WorkbenchButton {
-    width: 32px; height: 24px;
-    icon-size: 16px;
+    width: 26px; height: 24px;
+    icon-size: 14px;
     vertical-hit-padding: 2px;
     tooltip-above: true;
 }
@@ -178,6 +178,9 @@ export global UiStrings {
     in-out property <string> refresh-password: "Refresh random password";
     in-out property <string> copied: "Local ID copied to clipboard";
     in-out property <string> connect: "Connect";
+    in-out property <string> file-transfer: "File transfer";
+    in-out property <string> open-remote-desktop: "Open remote desktop";
+    in-out property <string> send-file: "Send file";
     in-out property <string> view-only: "View only";
     in-out property <string> settings: "Settings";
     in-out property <string> about: "About";
@@ -746,7 +749,7 @@ export component MainWindow inherits Window {
     }
     in-out property <bool> lan-open;
     changed lan-open => {
-        if !root.lan-open { root.lan-access-password = ""; }
+        if !root.lan-open { root.lan-access-password = ""; root.lan-file-transfer = false; }
         if root.lan-open { root.gallery-action("release", ""); }
     }
     in-out property <bool> lan-mode;
@@ -788,14 +791,22 @@ export component MainWindow inherits Window {
     function submit-connection() {
         if root.connection-pending || root.lan-connecting { return; }
         if root.lan-mode {
-            root.request-lan-connection(root.remote-id-input, "", false, root.connect-view-only);
+            root.request-lan-connection(root.remote-id-input, "", false, root.connect-view-only, false);
         } else { root.connect-requested(root.remote-id-input); }
     }
+    function submit-file-transfer() {
+        if root.connection-pending || root.lan-connecting { return; }
+        if root.lan-mode {
+            root.request-lan-connection(root.remote-id-input, "", false, false, true);
+        } else { root.file-transfer-requested(root.remote-id-input); }
+    }
     private property <bool> lan-view-only;
-    public function request-lan-connection(address: string, password: string, remember: bool, view-only: bool) {
+    private property <bool> lan-file-transfer;
+    public function request-lan-connection(address: string, password: string, remember: bool, view-only: bool, file-transfer: bool) {
         if !root.ip-direct-enabled || root.connection-pending || root.lan-connecting || root.lan-open { return; }
         root.lan-access-password = password;
-        root.lan-view-only = view-only;
+        root.lan-view-only = view-only && !file-transfer;
+        root.lan-file-transfer = file-transfer;
         root.lan-remember-password = remember;
         let error = root.lan-prepare-connect(address, password == "");
         root.connection-input-error = error == "Invalid LAN endpoint"
@@ -872,7 +883,7 @@ export component MainWindow inherits Window {
     callback lan-copy-text(string) -> bool;
     callback lan-cancel-connect;
     callback lan-prepare-connect(string, bool) -> string;
-    callback lan-connect(string, string, string, bool, bool);
+    callback lan-connect(string, string, string, bool, bool, bool);
     private property <bool> prompt-password-required: root.lan-open || root.connection-password-required;
     private property <bool> prompt-validating: root.lan-open ? root.lan-connecting : root.connection-validating;
     private property <bool> prompt-pending: root.lan-open ? root.lan-connecting : root.connection-pending;
@@ -889,7 +900,7 @@ export component MainWindow inherits Window {
         if root.lan-open {
             if root.lan-connecting || root.lan-retry-after > 0 || (root.lan-access-password.character-count != 6 && !root.entering-invite) { return; }
             root.lan-connect(root.lan-remote-address, root.lan-remote-port, root.lan-access-password,
-                !root.entering-invite && root.lan-remember-password, root.lan-view-only);
+                !root.entering-invite && root.lan-remember-password, root.lan-view-only, root.lan-file-transfer);
             root.lan-access-password = "";
         } else { root.connection-submit-password(root.connection-password, !root.entering-invite && root.connection-remember-password); }
     }
@@ -1021,6 +1032,8 @@ export component MainWindow inherits Window {
     in property <string> connection-status-text: "";
     in property <bool> connection-pending: false;
     in property <string> connection-retry-label;
+    in property <string> connection-primary-action-label;
+    in property <string> connection-secondary-action-label;
     in property <bool> connection-password-required: false;
     in property <bool> connection-validating: false;
     in-out property <string> connection-password: "";
@@ -1152,7 +1165,9 @@ export component MainWindow inherits Window {
     callback reset-password(string) -> bool;
     callback format-remote-id(string) -> string;
     callback connect-requested(string);
+    callback file-transfer-requested(string);
     callback recent-connect(string);
+    callback recent-file-transfer(string);
     callback recent-view-only(string);
     callback recent-disconnect(string);
     callback recent-edit-alias(string, string);
@@ -1191,6 +1206,8 @@ export component MainWindow inherits Window {
     callback connection-cancel;
     callback connection-acknowledge;
     callback connection-retry;
+    callback connection-open-desktop;
+    callback connection-send-file;
     callback connection-submit-password(string, bool);
     callback reset-remote-id;
     callback request-screen-recording-permission;
@@ -2061,12 +2078,46 @@ export component MainWindow inherits Window {
                         : root.lan-mode ? GalleryStrings.texts[87] : "";
                     font-size: 11px; color: root.connection-input-error != "" ? UiTheme.error-text(#be3d42) : WorkbenchStyle.muted-text; wrap: word-wrap;
                 }
-                WorkbenchButton {
-                    x: 16px; y: 158px; width: parent.width - 32px; height: 36px;
-                    primary: true;
+                connect-label-metrics := Text {
+                    visible: false; accessible-role: none;
                     text: root.connection-pending || root.lan-connecting ? GalleryStrings.texts[56] : UiStrings.connect;
-                    enabled: !root.connection-pending && !root.lan-connecting;
-                    clicked => { root.submit-connection(); }
+                    font-size: 13px; font-weight: 600;
+                }
+                file-transfer-label-metrics := Text {
+                    visible: false; accessible-role: none;
+                    text: UiStrings.file-transfer;
+                    font-size: 12px; font-weight: 500;
+                }
+                Rectangle {
+                    x: 16px; y: 158px; width: parent.width - 32px; height: 36px;
+                    private property <length> file-full-width: file-transfer-label-metrics.preferred-width + 36px;
+                    private property <bool> show-file-text: self.file-full-width <= 112px
+                        && self.file-full-width + max(136px, connect-label-metrics.preferred-width + 24px) + 8px <= self.width;
+                    private property <length> file-width: self.show-file-text ? self.file-full-width : 42px;
+                    WorkbenchButton {
+                        x: 0px; y: 0px;
+                        width: parent.width - parent.file-width - 8px;
+                        height: parent.height;
+                        primary: true;
+                        text: root.connection-pending || root.lan-connecting ? GalleryStrings.texts[56] : UiStrings.connect;
+                        enabled: !root.connection-pending && !root.lan-connecting;
+                        clicked => { root.submit-connection(); }
+                    }
+                    WorkbenchButton {
+                        x: parent.width - parent.file-width; y: 0px;
+                        width: parent.file-width;
+                        height: parent.height;
+                        icon: FontAwesomeIcons.folder-open;
+                        icon-size: 13px;
+                        icon-gap: parent.show-file-text ? 6px : 0px;
+                        label-padding: 8px;
+                        text-size: 12px;
+                        text: parent.show-file-text ? UiStrings.file-transfer : "";
+                        tooltip: UiStrings.file-transfer;
+                        tooltip-above: true;
+                        enabled: !root.connection-pending && !root.lan-connecting;
+                        clicked => { root.submit-file-transfer(); }
+                    }
                 }
             }
         }
@@ -2324,6 +2375,7 @@ export component MainWindow inherits Window {
                                     {label: GalleryStrings.texts[95], enabled: true},
                                 ];
                                 private property <[GalleryMenuItem]> outgoing-actions: [
+                                    {label: UiStrings.file-transfer, enabled: true},
                                     {label: GalleryStrings.texts[35], enabled: true},
                                     {label: GalleryStrings.texts[30], enabled: true},
                                     {label: GalleryStrings.texts[251], enabled: true},
@@ -2333,14 +2385,17 @@ export component MainWindow inherits Window {
                                     {label: GalleryStrings.texts[95], enabled: true},
                                 ];
                                 items: connection.incoming ? self.incoming-actions : self.outgoing-actions;
-                                item-icons: [FontAwesomeIcons.pen,
-                                    connection.incoming ? FontAwesomeIcons.trash-can : FontAwesomeIcons.tags,
-                                    FontAwesomeIcons.key, FontAwesomeIcons.lock, FontAwesomeIcons.trash-can];
-                                destructive-index: connection.incoming ? 1 : 4;
+                                item-icons: connection.incoming
+                                    ? [FontAwesomeIcons.pen, FontAwesomeIcons.trash-can]
+                                    : [FontAwesomeIcons.folder-open, FontAwesomeIcons.pen, FontAwesomeIcons.tags,
+                                       FontAwesomeIcons.key, FontAwesomeIcons.lock, FontAwesomeIcons.trash-can];
+                                destructive-index: connection.incoming ? 1 : 5;
                                 opened => { root.recent-tooltip-visible = false; root.copy-feedback = CopyFeedback.idle; }
                                 selected(action) => {
                                     root.copy-feedback = CopyFeedback.idle;
-                                    if action == 0 {
+                                    if !connection.incoming && action == 0 {
+                                        root.recent-file-transfer(connection.remote-id);
+                                    } else if (connection.incoming && action == 0) || (!connection.incoming && action == 1) {
                                         root.alias-remote-id = connection.remote-id;
                                         root.alias-input = connection.display-name;
                                         root.alias-open = true;
@@ -2348,12 +2403,12 @@ export component MainWindow inherits Window {
                                         root.delete-remote-id = connection.remote-id;
                                         root.delete-from-gallery = false;
                                         root.delete-open = true;
-                                    } else if (action == 2 || action == 3) && !connection.incoming {
-                                        root.edit-lock-password = action == 3;
-                                        root.edit-windows-lock = action == 3 && connection.platform == "windows";
+                                    } else if (action == 3 || action == 4) && !connection.incoming {
+                                        root.edit-lock-password = action == 4;
+                                        root.edit-windows-lock = action == 4 && connection.platform == "windows";
                                         root.password-device-name = connection.display-name;
                                         root.password-device-id = connection.remote-id;
-                                    } else if action == 1 && !connection.incoming {
+                                    } else if action == 2 && !connection.incoming {
                                         root.open-device-groups(connection.remote-id, connection.display-name, connection.endpoint);
                                     }
                                 }
@@ -2398,8 +2453,23 @@ export component MainWindow inherits Window {
                                 x: parent.width - self.width - self.edge-inset;
                                 y: parent.height - self.height - self.edge-inset;
                                 width: connect-action.x + connect-action.width; height: view-action.height;
-                                view-action := RecentActionButton {
+                                file-action := RecentActionButton {
                                     x: 0px; y: 0px;
+                                    soft: true;
+                                    icon-size: 12px;
+                                    normal-background: UiTheme.pick(#eff3f8, ControlStyle.surface);
+                                    hover-background: UiTheme.pick(#e2e9f2, ControlStyle.hover);
+                                    pressed-background: UiTheme.pick(#d2ddea, ControlStyle.pressed);
+                                    icon: FontAwesomeIcons.folder-open;
+                                    tooltip: UiStrings.file-transfer;
+                                    clicked => {
+                                        root.copy-feedback = CopyFeedback.idle;
+                                        root.recent-tooltip-visible = false;
+                                        root.recent-file-transfer(connection.remote-id);
+                                    }
+                                }
+                                view-action := RecentActionButton {
+                                    x: file-action.width + 3px; y: 0px;
                                     soft: true;
                                     normal-background: UiTheme.pick(#eff3f8, ControlStyle.surface);
                                     hover-background: UiTheme.pick(#e2e9f2, ControlStyle.hover);
@@ -2413,7 +2483,7 @@ export component MainWindow inherits Window {
                                     }
                                 }
                                 connect-action := RecentActionButton {
-                                    x: view-action.width + 4px; y: 0px;
+                                    x: view-action.x + view-action.width + 3px; y: 0px;
                                     primary: !connection.connected;
                                     destructive: connection.connected;
                                     icon-image: connection.connected ? @image-url("icons/close-white.svg") : @image-url("icons/arrow-right-white.svg");
@@ -3546,6 +3616,9 @@ export component MainWindow inherits Window {
                 private property <length> trust-space: self.available-width - 112px - 2 * self.spacing;
                 private property <length> fingerprint-width: min(self.trust-space / 2, max(112px, fingerprint-label.preferred-width + 20px));
                 private property <length> pair-limit: (self.available-width - self.spacing) / 2;
+                private property <length> triple-limit: (self.available-width - 2 * self.spacing) / 3;
+                private property <length> action-limit: root.connection-secondary-action-label != ""
+                    ? self.triple-limit : self.pair-limit;
                 if root.lan-open && root.lan-key-change != "": WorkbenchButton {
                     width: parent.fingerprint-width;
                     text: GalleryStrings.texts[224];
@@ -3564,11 +3637,22 @@ export component MainWindow inherits Window {
                     clicked => { root.submit-connection-password(); }
                 }
                 if !root.prompt-password-required && !root.prompt-pending: WorkbenchButton {
-                    width: min(parent.pair-limit, max(112px, self.content-width));
-                    primary: root.connection-retry-label == ""; text: UiStrings.ok;
+                    width: min(parent.action-limit, max(root.connection-primary-action-label != "" ? 88px : 112px, self.content-width));
+                    primary: root.connection-retry-label == "" && root.connection-primary-action-label == "";
+                    text: root.connection-primary-action-label != "" ? UiStrings.cancel : UiStrings.ok;
                     clicked => { root.connection-acknowledge(); }
                 }
-                if !root.lan-open && !root.prompt-pending && root.connection-retry-label != "": WorkbenchButton {
+                if !root.lan-open && !root.prompt-password-required && !root.prompt-pending && root.connection-secondary-action-label != "": WorkbenchButton {
+                    width: min(parent.action-limit, max(108px, self.content-width));
+                    text: root.connection-secondary-action-label;
+                    clicked => { root.connection-send-file(); }
+                }
+                if !root.lan-open && !root.prompt-password-required && !root.prompt-pending && root.connection-primary-action-label != "": WorkbenchButton {
+                    width: min(parent.action-limit, max(112px, self.content-width));
+                    primary: true; text: root.connection-primary-action-label;
+                    clicked => { root.connection-open-desktop(); }
+                }
+                if !root.lan-open && !root.prompt-password-required && !root.prompt-pending && root.connection-retry-label != "": WorkbenchButton {
                     width: min(parent.pair-limit, max(112px, self.content-width));
                     primary: true; text: root.connection-retry-label;
                     clicked => { root.connection-retry(); }

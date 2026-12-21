@@ -20519,6 +20519,66 @@
       "tr": "Uzak cihazın yanıtı bekleniyor…",
       "he": "ממתינים לתגובה מהמכשיר המרוחק…",
       "vi": "Đang chờ thiết bị từ xa phản hồi…"
+    },
+    "打开远程桌面": {
+      "zh-Hans": "打开远程桌面",
+      "en": "Open remote desktop",
+      "ru": "Открыть удалённый рабочий стол",
+      "zh-Hant": "開啟遠端桌面",
+      "ja": "リモートデスクトップを開く",
+      "ko": "원격 데스크톱 열기",
+      "de": "Remotedesktop öffnen",
+      "fr": "Ouvrir le bureau à distance",
+      "es": "Abrir escritorio remoto",
+      "pt-BR": "Abrir área de trabalho remota",
+      "tr": "Uzak masaüstünü aç",
+      "he": "פתח שולחן עבודה מרוחק",
+      "vi": "Mở màn hình từ xa"
+    },
+    "正在打开文件传输…": {
+      "zh-Hans": "正在打开文件传输…",
+      "en": "Opening file transfer…",
+      "ru": "Открытие передачи файлов…",
+      "zh-Hant": "正在開啟檔案傳輸…",
+      "ja": "ファイル転送を開いています…",
+      "ko": "파일 전송 여는 중…",
+      "de": "Dateiübertragung wird geöffnet…",
+      "fr": "Ouverture du transfert de fichiers…",
+      "es": "Abriendo transferencia de archivos…",
+      "pt-BR": "Abrindo transferência de arquivos…",
+      "tr": "Dosya aktarımı açılıyor…",
+      "he": "פותח העברת קבצים…",
+      "vi": "Đang mở truyền tệp…"
+    },
+    "远端设备当前处于锁屏或无桌面会话状态，暂不支持文件浏览，请打开远程桌面解锁。": {
+      "zh-Hans": "远端设备当前处于锁屏或无桌面会话状态，暂不支持文件浏览，请打开远程桌面解锁。",
+      "en": "The remote device is locked or has no active desktop session. Open the remote desktop to unlock it before browsing files.",
+      "ru": "Удалённое устройство заблокировано или не имеет активного сеанса рабочего стола. Откройте удалённый рабочий стол, чтобы разблокировать его для просмотра файлов.",
+      "zh-Hant": "遠端裝置目前處於鎖定畫面或無桌面工作階段狀態，暫不支援檔案瀏覽，請開啟遠端桌面解鎖。",
+      "ja": "リモートデバイスがロック中か、アクティブなデスクトップセッションがないためファイルを参照できません。リモートデスクトップを開いてロックを解除してください。",
+      "ko": "원격 기기가 잠겨 있거나 활성 데스크톱 세션이 없어 파일을 탐색할 수 없습니다. 원격 데스크톱을 열어 잠금을 해제하세요.",
+      "de": "Das entfernte Gerät ist gesperrt oder hat keine aktive Desktop-Sitzung. Öffnen Sie den Remotedesktop zum Entsperren, um Dateien zu durchsuchen.",
+      "fr": "L'appareil distant est verrouillé ou n'a aucune session de bureau active. Ouvrez le bureau à distance pour le déverrouiller avant de parcourir les fichiers.",
+      "es": "El dispositivo remoto está bloqueado o no tiene una sesión de escritorio activa. Abre el escritorio remoto para desbloquearlo antes de explorar archivos.",
+      "pt-BR": "O dispositivo remoto está bloqueado ou sem sessão de área de trabalho ativa. Abra a área de trabalho remota para desbloqueá-lo antes de navegar pelos arquivos.",
+      "tr": "Uzak cihaz kilitli veya etkin bir masaüstü oturumu yok. Dosyalara göz atmadan önce kilidi açmak için uzak masaüstünü açın.",
+      "he": "המכשיר המרוחק נעול או שאין בו הפעלת שולחן עבודה פעילה. פתח את שולחן העבודה המרוחק כדי לשחרר את הנעילה לפני עיון בקבצים.",
+      "vi": "Thiết bị từ xa đang bị khóa hoặc không có phiên màn hình nền hoạt động. Hãy mở màn hình từ xa để mở khóa trước khi duyệt tệp."
+    },
+    "远端版本暂不支持文件浏览，可直接发送文件或打开远程桌面。": {
+      "zh-Hans": "远端版本暂不支持文件浏览，可直接发送文件或打开远程桌面。",
+      "en": "This remote version does not support folder browsing. You can send a file directly or open the remote desktop.",
+      "ru": "Эта версия на удалённом устройстве не поддерживает просмотр папок. Вы можете отправить файл напрямую или открыть удалённый рабочий стол.",
+      "zh-Hant": "遠端版本暫不支援檔案瀏覽，可直接傳送檔案或開啟遠端桌面。",
+      "ja": "リモート側のバージョンはフォルダ閲覧に対応していません。直接ファイルを送信するか、リモートデスクトップを開けます。",
+      "ko": "원격 버전은 폴더 탐색을 지원하지 않습니다. 파일을 직접 보내거나 원격 데스크톱을 열 수 있습니다.",
+      "de": "Diese entfernte Version unterstützt kein Durchsuchen von Ordnern. Sie können direkt eine Datei senden oder den Remotedesktop öffnen.",
+      "fr": "Cette version distante ne prend pas en charge la navigation dans les dossiers. Vous pouvez envoyer un fichier directement ou ouvrir le bureau à distance.",
+      "es": "Esta versión remota no admite la exploración de carpetas. Puedes enviar un archivo directamente o abrir el escritorio remoto.",
+      "pt-BR": "Esta versão remota não suporta navegação de pastas. Você pode enviar um arquivo diretamente ou abrir a área de trabalho remota.",
+      "tr": "Bu uzak sürüm klasör taramayı desteklemiyor. Doğrudan dosya gönderebilir veya uzak masaüstünü açabilirsiniz.",
+      "he": "הגרסה המרוחקת אינה תומכת בעיון בתיקיות. ניתן לשלוח קובץ ישירות או לפתוח את שולחן העבודה המרוחק.",
+      "vi": "Phiên bản từ xa này chưa hỗ trợ duyệt thư mục. Bạn có thể gửi tệp trực tiếp hoặc mở màn hình từ xa."
     }
   },
   "desktop": {
@@ -22062,7 +22122,12 @@
       "快捷键习惯",
       "物理位置",
       "自定义",
-      "正在等待远端设备响应…"
+      "正在等待远端设备响应…",
+      "文件传输",
+      "打开远程桌面",
+      "正在打开文件传输…",
+      "远端设备当前处于锁屏或无桌面会话状态，暂不支持文件浏览，请打开远程桌面解锁。",
+      "远端版本暂不支持文件浏览，可直接发送文件或打开远程桌面。"
     ],
     "android": [
       "主题模式",

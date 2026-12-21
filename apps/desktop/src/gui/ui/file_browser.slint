@@ -502,6 +502,8 @@ export component FileBrowserWindow inherits Window {
     in property <string> send-remote-text: root.chinese ? "发送到远端" : "Send to remote";
     in property <string> clear-completed-text: root.chinese ? "清除已完成" : "Clear completed";
     in property <string> open-directory-text: root.chinese ? "打开目录" : "Open folder";
+    in property <string> open-desktop-text: root.chinese ? "打开远程桌面" : "Open remote desktop";
+    in property <bool> can-open-desktop: false;
     in property <bool> connected: true;
     in property <string> peer-name;
     in property <string> local-role;
@@ -584,6 +586,7 @@ export component FileBrowserWindow inherits Window {
     callback can-drop(bool, data-transfer) -> bool;
     callback dropped(bool, data-transfer) -> bool;
     callback cancel-drag;
+    callback open-desktop;
     function start-drag(data: data-transfer, entry: BrowserEntry) {
         root.drag-payload = data;
         root.drag-entry = entry;
@@ -626,6 +629,24 @@ export component FileBrowserWindow inherits Window {
                 height: 32px; spacing: 12px;
                 Text { text: root.chinese ? "文件传输" : "File transfer"; font-size: ImGuiFontStyle.section-title; font-weight: 600; color: WorkbenchStyle.text; vertical-alignment: center; horizontal-stretch: 1; }
                 Text { text: root.peer-name; color: WorkbenchStyle.muted; vertical-alignment: center; font-size: ImGuiFontStyle.base; overflow: elide; }
+                if root.can-open-desktop: Rectangle {
+                    width: max(116px, open-desktop-measure.preferred-width + 42px);
+                    open-desktop-measure := Text {
+                        visible: false; accessible-role: none;
+                        text: root.open-desktop-text;
+                        font-size: ImGuiFontStyle.base; font-weight: 500;
+                    }
+                    BrowserButton {
+                        y: (parent.height - self.height) / 2;
+                        width: parent.width; height: 28px;
+                        icon: FontAwesomeIcons.display;
+                        text: root.open-desktop-text;
+                        text-size: ImGuiFontStyle.base;
+                        accessible-label: root.open-desktop-text;
+                        enabled: root.connected && !root.drag-active;
+                        clicked => { root.open-desktop(); }
+                    }
+                }
                 Rectangle {
                     width: root.chinese ? 104px : 144px;
                     BrowserButton {

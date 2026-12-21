@@ -138,8 +138,9 @@ void GuiRuntime::InitializeViewerPreferences(RemoteSession& session, std::string
   session.device_preference_key_ = std::move(device);
   session.clipboard_sync_enabled_ =
       config_center_->IsDeviceClipboardSyncEnabled(session.device_preference_key_);
-  // Apply mute before the first audio subscription. DeskHub starts muted independently.
-  if (!session.wall_managed_)
+  // Apply mute before the first audio subscription. DeskHub and file-transfer-only
+  // sessions start muted independently.
+  if (!session.wall_managed_ && !session.file_transfer_only_)
     session.audio_capture_button_pressed_ =
         remote_display_settings_.GetToolbarPreferences(session.device_preference_key_).audio;
 }
@@ -264,7 +265,9 @@ void GuiRuntime::HandlePendingRejoins() {
     // cache (for example, a newly added DeskHub device). A failed presence
     // probe has no auth callback and would leave the prompt validating forever.
     ConnectTo(props->remote_id_, props->remote_password_, props->remember_password_, true,
-              {props->wall_managed_.load(), props->view_only_.load()});
+              {.background = props->wall_managed_.load(),
+               .view_only = props->view_only_.load(),
+               .file_transfer = props->file_transfer_only_.load()});
   }
 }
 
@@ -414,12 +417,27 @@ void GuiRuntime::HandleServerControllerDisconnected(
       // Serialize recovery with privacy admission on a concurrent reconnect.
       privacy_.Disconnected();
       if (managed_host_frontend_) privacy_.CaptureChanged(false);
+    } else if (!privacy_sessions_.HasInteractiveControllers()) {
+      privacy_.Disconnected();
+      if (managed_host_frontend_) privacy_.CaptureChanged(false);
     }
   }
   clipboard_.ForgetWeb(remote_id);
   ReleaseIncomingMicrophone(remote_id);
   if (has_connected_controller) {
     remote_client_id_ = remaining_controller_id;
+    bool has_interactive = false;
+    {
+      std::shared_lock lock(connection_status_mutex_);
+      has_interactive = privacy_sessions_.HasInteractiveControllers();
+    }
+    if (!has_interactive) {
+      if (remote_id.starts_with("lan/"))
+        devices_.StopIdleSpeakerCapturer();
+      else
+        devices_.StopSpeakerCapturer();
+      start_mouse_controller_ = false;
+    }
     return;
   }
 
@@ -1088,7 +1106,8 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
     if (!background) {
       auto& queued = pending_reconnects_.at(remote_id);
       queued.mode.background = false;
-      queued.mode.view_only = mode.view_only;
+      queued.mode.view_only = mode.view_only && !mode.file_transfer;
+      queued.mode.file_transfer = mode.file_transfer;
       connection_dialog_target_ = remote_id;
       show_connection_status_window_ = true;
     }
@@ -1175,6 +1194,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
       if (remote_sessions_.find(remote_id) == remote_sessions_.end()) {
         remote_sessions_[remote_id] = std::make_shared<RemoteSession>(mode);
         auto props = remote_sessions_[remote_id];
+        if (mode.file_transfer && !background) props->file_browser_auto_open_ = true;
         props->history_store_ = thumbnail_;
         props->history_generation_ = thumbnail_->RecordGeneration(remote_id);
         props->history_password_revision_ = thumbnail_->PasswordRevision(remote_id);
@@ -1241,8 +1261,30 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
     // This also covers reusing a foreground connection that is awaiting auth.
     props->wall_managed_ = true;
     MuteRemoteAudio(props);
+  } else if (mode.file_transfer) {
+    if (!props->stream_window_open_ && !props->wall_managed_) {
+      props->file_transfer_only_ = true;
+    }
+    props->file_browser_auto_open_ = true;
+    props->file_browser_unsupported_prompt_ = false;
+    props->file_browser_legacy_fallback_ = false;
+    props->disconnect_when_transfers_finish_ = false;
   } else {
+    const bool was_file_only = props->file_transfer_only_.exchange(false);
+    props->file_browser_auto_open_ = false;
+    props->file_browser_unsupported_prompt_ = false;
+    props->file_browser_legacy_fallback_ = false;
+    props->disconnect_when_transfers_finish_ = false;
     props->stream_window_open_ = true;
+    if (was_file_only) {
+      const bool interactive = !props->view_only_;
+      props->control_mouse_ = interactive;
+      props->enable_mouse_control_ = interactive;
+      if (!props->wall_managed_) {
+        props->audio_capture_button_pressed_ =
+            remote_display_settings_.GetToolbarPreferences(props->device_preference_key_).audio;
+      }
+    }
   }
   if (!props->connection_established_) {
     if (!background) show_connection_status_window_ = true;

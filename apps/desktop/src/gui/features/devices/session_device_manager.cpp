@@ -70,14 +70,23 @@ constexpr auto kKeyboardCaptureRetryDelay = std::chrono::seconds(1);
 struct SessionDeviceManager::CaptureDemand {
   struct Controller {
     std::weak_ptr<lan::Session> direct;
-    bool mirrored;
+    bool mirrored = false;
+    bool file_only = false;
+    bool speaker_started = false;
   };
   std::mutex mutex;
   std::map<std::string, Controller> controllers;
 
+  bool IsFileOnly(const std::string& id) {
+    std::lock_guard lock(mutex);
+    const auto it = controllers.find(id);
+    return it != controllers.end() && it->second.file_only;
+  }
+
   bool Needed(bool video) {
     std::lock_guard lock(mutex);
     for (const auto& [id, controller] : controllers) {
+      if (controller.file_only) continue;
       if (video && controller.mirrored) continue;
       if (!id.starts_with("lan/")) return true;
       if (auto session = controller.direct.lock(); session && session->DataAllowed()) return true;
@@ -93,11 +102,18 @@ void SessionDeviceManager::OnControllerConnectionsChanged(
   const bool connected = it != owner_.connection_status_.end() &&
                          it->second == MiniRtcConnectionConnected;
   const bool mirrored = connected && owner_.UsesHostMirror(id);
+  const bool file_only = connected && owner_.privacy_sessions_.IsFileTransferOnly(id);
   std::lock_guard lock(capture_demand_->mutex);
-  if (connected)
-    capture_demand_->controllers[id] = {std::move(direct), mirrored};
-  else
+  if (connected) {
+    auto& entry = capture_demand_->controllers[id];
+    if (!direct.expired()) entry.direct = std::move(direct);
+    const bool mode_changed = entry.file_only != file_only;
+    entry.mirrored = mirrored;
+    entry.file_only = file_only;
+    if (file_only || mode_changed) entry.speaker_started = false;
+  } else {
     capture_demand_->controllers.erase(id);
+  }
 }
 
 SessionDeviceManager::SessionDeviceManager(GuiRuntime &owner)
@@ -112,7 +128,8 @@ SessionDeviceManager::SessionDeviceManager(GuiRuntime &owner)
             MiniRtcAudioFrame frame{};
             frame.data = reinterpret_cast<const char *>(data);
             frame.size = size;
-            for (const auto& id : owner_.ConnectedControllers())
+            for (const auto& id : owner_.ConnectedControllers()) {
+              if (capture_demand_->IsFileOnly(id)) continue;
               owner_.WithController(
                   id, [&](MiniRtcPeerPtr* peer, const std::string& wire) {
                     frame.captured_timestamp = MiniRtcGetSystemTimeMicros(peer);
@@ -120,6 +137,7 @@ SessionDeviceManager::SessionDeviceManager(GuiRuntime &owner)
                                                 owner_.audio_label_.c_str(),
                                                 wire.data(), wire.size());
                   });
+            }
           }) {}
 
 SessionDeviceManager::~SessionDeviceManager() { speaker_capture_.Shutdown(); }
@@ -1003,13 +1021,57 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
 #ifdef __APPLE__
   mac_keyboard_source_.Refresh(!controllers.empty());
 #endif
+  std::vector<std::string> all_interactive;
+  {
+    std::shared_lock lock(owner_.connection_status_mutex_);
+    for (const auto& id : controllers) {
+      if (!owner_.privacy_sessions_.IsFileTransferOnly(id))
+        all_interactive.push_back(id);
+    }
+  }
   // The interactive frontend also captures audio for mirrored Windows sessions.
-  UpdateSpeakerCaptureOptions(controllers);
+  UpdateSpeakerCaptureOptions(all_interactive);
+  if (!owner_.unattended_host_) {
+    if (all_interactive.empty()) {
+      StopIdleSpeakerCapturer();
+    } else if (owner_.DisplayResolutionsReadyForCapture()) {
+      bool start_speaker = false;
+      bool all_subscribed = true;
+      {
+        std::lock_guard lock(capture_demand_->mutex);
+        for (const auto& id : all_interactive) {
+          const auto sub = owner_.preview_subscriptions_.Get(id);
+          if (!sub) all_subscribed = false;
+          auto entry = capture_demand_->controllers.find(id);
+          if (entry != capture_demand_->controllers.end() && !entry->second.speaker_started) {
+            entry->second.speaker_started = true;
+            if (!sub || sub->audio) start_speaker = true;
+          }
+        }
+      }
+      if (start_speaker) {
+        StartSpeakerCapturer();
+      } else if (all_subscribed && !owner_.preview_subscriptions_.WantsAudio(all_interactive)) {
+        StopSpeakerCapturer();
+      }
+    }
+  }
   if (owner_.managed_host_frontend_) {
     // The Windows service owns capture for mirrored (non-LAN) controllers.
     std::erase_if(controllers, [this](const auto& id) { return owner_.UsesHostMirror(id); });
   }
-  bool capture_needed = !controllers.empty();
+  std::vector<std::string> local_interactive;
+  {
+    std::shared_lock lock(owner_.connection_status_mutex_);
+    for (const auto& id : controllers) {
+      if (!owner_.privacy_sessions_.IsFileTransferOnly(id))
+        local_interactive.push_back(id);
+    }
+  }
+  const bool wants_video =
+      !local_interactive.empty() && owner_.preview_subscriptions_.WantsVideo(local_interactive);
+  bool capture_needed =
+      !local_interactive.empty() && (wants_video || owner_.privacy_.Requested());
   bool defer_display = false;
 #ifdef _WIN32
   // Keep the system awake, but only wake the virtual output once the guard
@@ -1036,7 +1098,7 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
       owner_.managed_host_frontend_
           ? KeepAwakeMode::off
           : owner_.config_center_->GetKeepAwakeMode(),
-      defer_display, capture_needed || viewer_active);
+      defer_display, capture_needed || viewer_active || !controllers.empty());
 
   // Restore the previous session's modes and apply the new controller's saved
   // selections before starting capture or allowing an early input return.
@@ -1056,7 +1118,8 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
     }
   }
 #endif
-  const int capture_rate = owner_.preview_subscriptions_.CaptureFrameRate(controllers);
+  const int capture_rate =
+      owner_.preview_subscriptions_.CaptureFrameRate(local_interactive);
   // Decide on the device thread from the current controllers. Never hold
   // the connection lock across Stop(): the last frame callback also takes it.
 #ifdef __APPLE__
@@ -1116,8 +1179,7 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
   }
   if (owner_.screen_capturer_is_started_) {
     // StartScreenCapturer can create the backend on this tick.
-    static_cast<ScreenCapturerLinux*>(screen_capturer_)->SetVideoWanted(
-        owner_.preview_subscriptions_.WantsVideo(controllers));
+    static_cast<ScreenCapturerLinux*>(screen_capturer_)->SetVideoWanted(wants_video);
   }
 #endif
 
@@ -1126,9 +1188,12 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
 #if defined(__linux__) && !defined(__OHOS__)
   // Use the same admission snapshot as capture. A late disconnect callback
   // can otherwise clear the mouse request after another controller connected.
-  const bool want_mouse = !controllers.empty() && !WaylandShareEnded();
+  const bool want_mouse = !local_interactive.empty() && !WaylandShareEnded() &&
+                          owner_.DisplayResolutionsReadyForCapture();
 #else
-  const bool want_mouse = owner_.start_mouse_controller_;
+  owner_.start_mouse_controller_ = !local_interactive.empty();
+  const bool want_mouse =
+      owner_.start_mouse_controller_ && owner_.DisplayResolutionsReadyForCapture();
 #endif
   if (want_mouse && !owner_.mouse_controller_is_started_) {
     if (StartMouseController() == 0) {

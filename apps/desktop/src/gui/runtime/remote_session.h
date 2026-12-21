@@ -115,21 +115,31 @@ struct RemoteSession {
     bool background = false;
     bool view_only = false;
     bool load_saved_password = false;
+    bool file_transfer = false;
   };
 
   explicit RemoteSession(StartMode mode)
       : wall_managed_(mode.background),
-        enable_mouse_control_(!mode.background && !mode.view_only),
-        audio_capture_button_pressed_(!mode.background),
-        view_only_(mode.view_only),
-        control_mouse_(!mode.background && !mode.view_only),
-        stream_window_open_(!mode.background) {}
+        file_transfer_only_(mode.file_transfer && !mode.background),
+        enable_mouse_control_(!mode.background && !mode.view_only && !mode.file_transfer),
+        audio_capture_button_pressed_(!mode.background && !mode.file_transfer),
+        view_only_(mode.view_only && !mode.file_transfer),
+        control_mouse_(!mode.background && !mode.view_only && !mode.file_transfer),
+        stream_window_open_(!mode.background && !mode.file_transfer) {}
 
   std::shared_ptr<Thumbnail> history_store_;
   uint64_t history_generation_ = 0;
   uint64_t history_password_revision_ = 0;
   // Wall membership, stream-window visibility and input ownership are separate.
   std::atomic<bool> wall_managed_{false};
+  std::atomic<bool> file_transfer_only_{false};
+  // UI thread: tracks post-connect file browser launch, fallback prompts and
+  // deferred teardown when the browser closes while transfers are still active.
+  bool file_browser_auto_open_ = false;
+  bool file_browser_unsupported_prompt_ = false;
+  bool file_browser_legacy_fallback_ = false;
+  std::chrono::steady_clock::time_point file_browser_connected_at_{};
+  bool disconnect_when_transfers_finish_ = false;
   std::atomic<bool> preview_subscription_supported_{false};
   std::atomic<bool> preview_resolution_supported_{false};
   std::atomic<bool> high_frame_rate_supported_{false};

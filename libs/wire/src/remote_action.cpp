@@ -151,6 +151,7 @@ void ResetHostInfo(HostInfo& info) {
   info.supports_clipboard_images = false;
   info.file_clipboard_version = 0;
   info.supports_cursor_image = false;
+  info.file_transfer_only = false;
 }
 
 void CopyHostName(HostInfo& info, const std::string& host_name) {
@@ -508,6 +509,7 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
       }
       if (action.i.uses_wayland_pointer) object["host_info"]["uses_wayland_pointer"] = true;
       if (action.i.wayland_share_ended) object["host_info"]["wayland_share_ended"] = true;
+      if (action.i.file_transfer_only) object["host_info"]["file_transfer_only"] = true;
       if (!action.display_resolutions.empty())
         object["host_info"]["display_resolutions"] =
             DisplayResolutionsJson(action.display_resolutions);
@@ -940,6 +942,8 @@ bool RemoteAction::FromJson(const std::string& json_string,
         output.i.supports_clipboard_folders = host_info_object.value("supports_clipboard_folders", false);
         output.i.supports_clipboard_images = host_info_object.value("supports_clipboard_images", false);
         output.i.supports_cursor_image = host_info_object.value("supports_cursor_image", false);
+        output.i.file_transfer_only =
+            host_info_object.value("file_transfer_only", json{}) == true;
         const std::string host_name =
             host_info_object.at("host_name").get<std::string>();
         CopyHostName(output.i, host_name);

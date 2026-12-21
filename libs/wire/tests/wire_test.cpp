@@ -205,13 +205,38 @@ int main() {
   advertised.i.supports_cursor_image = true;
   advertised.i.supports_separate_display_cursor = true;
   advertised.i.uses_wayland_pointer = true;
-  ok &= Expect(parsed_host.from_json(advertised.to_json()) &&
+  advertised.i.file_transfer_only = true;
+  const auto advertised_json = advertised.to_json();
+  ok &= Expect(advertised_json.find("\"file_transfer_only\":true") != std::string::npos &&
+                   parsed_host.from_json(advertised_json) &&
                    std::string(parsed_host.i.app_version) == "1.5.3-20260928" &&
                    parsed_host.i.supports_cursor_image && parsed_host.i.supports_separate_display_cursor &&
-                   parsed_host.i.uses_wayland_pointer,
-               "host information should advertise both cursor images and the Wayland pointer");
+                   parsed_host.i.uses_wayland_pointer &&
+                   parsed_host.i.file_transfer_only,
+               "host information should advertise cursor images, Wayland pointer, and file_transfer_only");
+  crossdesk::FreeRemoteAction(parsed_host);
+  advertised.i.file_transfer_only = false;
+  const auto desktop_json = advertised.to_json();
+  ok &= Expect(desktop_json.find("file_transfer_only") == std::string::npos &&
+                   parsed_host.from_json(desktop_json) &&
+                   !parsed_host.i.file_transfer_only,
+               "default desktop host information should omit file_transfer_only and decode false");
   crossdesk::FreeRemoteAction(parsed_host);
   crossdesk::FreeRemoteAction(advertised);
+
+  for (const auto& ft_field : std::vector<std::string>{
+           "", ",\"file_transfer_only\":false", ",\"file_transfer_only\":null",
+           ",\"file_transfer_only\":123", ",\"file_transfer_only\":\"true\"",
+           ",\"file_transfer_only\":[]", ",\"file_transfer_only\":{}"}) {
+    const auto message =
+        "{\"type\":3,\"host_info\":{\"host_name\":\"Legacy\","
+        "\"display_num\":0,\"displays\":[]" + ft_field + "}}";
+    parsed_host.i.file_transfer_only = true;
+    ok &= Expect(parsed_host.from_json(message) &&
+                     !parsed_host.i.file_transfer_only,
+                 "missing or malformed file_transfer_only must default safely to false");
+    crossdesk::FreeRemoteAction(parsed_host);
+  }
 
   // The platform is optional metadata, not a requirement for connecting.
   for (const auto& platform : std::vector<std::string>{

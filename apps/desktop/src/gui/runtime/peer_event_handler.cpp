@@ -556,8 +556,14 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
         }
 
         // The first HostInfo can arrive before the host is ready to accept it.
-        const auto msg = runtime->BuildHostInformation(true,
-            runtime->remote_display_settings_.GetResolutions(props->device_preference_key_)).dump();
+        const bool file_only = props->file_transfer_only_.load();
+        auto info = runtime->BuildHostInformation(
+            true,
+            file_only ? std::vector<DisplayResolutionPreference>{}
+                      : runtime->remote_display_settings_.GetResolutions(
+                            props->device_preference_key_));
+        if (file_only) info["host_info"]["file_transfer_only"] = true;
+        const auto msg = info.dump();
         const int ret = MiniRtcSendReliableDataFrame(
             props->peer_, msg.data(), msg.size(), runtime->control_data_label_.c_str());
         if (ret != 0) {
@@ -758,9 +764,13 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
         runtime->AnnounceHostCapabilities(remote_id);
 
       runtime->is_server_mode_ = true;
-      runtime->devices_.StartSpeakerCapturer();
       runtime->remote_client_id_ = remote_id;
-      if (!runtime->UsesHostMirror(remote_id))
+      bool file_only = false;
+      {
+        std::shared_lock lock(runtime->connection_status_mutex_);
+        file_only = runtime->privacy_sessions_.IsFileTransferOnly(remote_id);
+      }
+      if (!file_only && !runtime->UsesHostMirror(remote_id))
         runtime->start_mouse_controller_ = true;
     }
   }

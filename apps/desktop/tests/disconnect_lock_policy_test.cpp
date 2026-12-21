@@ -2,6 +2,7 @@
 #include <iostream>
 
 #include "runtime/disconnect_lock_policy.h"
+#include "runtime/privacy_session_policy.h"
 
 int main() {
   using namespace std::chrono_literals;
@@ -74,5 +75,77 @@ int main() {
   expect(!changing.TakeDisplaySleep(true, false, 1, start + 1s), "display recovery resumed");
   expect(!changing.TakeDisplaySleep(true, true, 1, start + 2s), "restart the settling interval");
   expect(changing.TakeDisplaySleep(true, true, 1, start + 3s), "the layout has stabilized");
-  std::cout << "Disconnect lock policy checks passed\n";
+
+  // File-transfer-only sessions must not lock on disconnect or interfere with desktop controllers.
+  {
+    Policy ft;
+    ft.Connected("ft1");
+    ft.SetFileTransferOnly("ft1", true);
+    expect(ft.IsFileTransferOnly("ft1"), "controller marked file-transfer-only");
+    expect(!ft.HasInteractiveControllers(), "no interactive controller active");
+    ft.Disconnected("ft1", true, false);
+    expect(ft.TakeRequest(true) == Request::none, "file-only disconnect must not trigger lock");
+
+    // Early metadata before Connected.
+    ft.SetFileTransferOnly("ft2", true);
+    ft.Connected("ft2");
+    expect(ft.IsFileTransferOnly("ft2") && !ft.HasInteractiveControllers(),
+           "early file-only flag must take effect on Connected");
+    ft.Disconnected("ft2", true, true);
+    expect(ft.TakeRequest(true) == Request::none, "early file-only disconnect must not trigger lock");
+
+    // Hot-upgrade from file-transfer-only to remote desktop restores disconnect lock.
+    ft.Connected("ft3");
+    ft.SetFileTransferOnly("ft3", true);
+    ft.SetFileTransferOnly("ft3", false);
+    expect(!ft.IsFileTransferOnly("ft3") && ft.IsOnlyController("ft3"),
+           "upgraded controller must become interactive");
+    ft.Disconnected("ft3", true, false);
+    expect(ft.TakeRequest(true) == Request::lock,
+           "upgraded desktop session must lock on disconnect");
+
+    // Coexistence with an interactive desktop controller.
+    ft.Connected("desk");
+    ft.Connected("ft4");
+    ft.SetFileTransferOnly("ft4", true);
+    expect(ft.IsOnlyController("desk") && !ft.HasMultipleControllers(),
+           "file-only session must not count as another interactive controller");
+    ft.Disconnected("ft4", true, false);
+    expect(ft.TakeRequest(true) == Request::none,
+           "file-only disconnect must leave desktop session intact");
+    ft.Disconnected("desk", true, false);
+    expect(ft.TakeRequest(true) == Request::lock,
+           "desktop controller disconnect must still trigger lock");
+  }
+
+  // Privacy session policy: file-transfer-only controllers neither trigger nor block privacy screen.
+  {
+    crossdesk::PrivacySessionPolicy privacy;
+    expect(!privacy.Connected("ft1", true), "wait for host info");
+    expect(!privacy.SetFileTransferOnly("ft1", true, true), "file-only must not auto-enable privacy");
+    expect(!privacy.SetSupported("ft1", true), "file-only support report must not auto-enable privacy");
+    expect(!privacy.CanEnable() && !privacy.Supports("ft1"),
+           "file-only session alone must not allow privacy screen");
+
+    // Interactive desktop controller joins alongside file-only session.
+    expect(!privacy.Connected("desk", true), "interactive controller awaits support flag");
+    expect(privacy.SetSupported("desk", true), "first interactive controller should auto-enable privacy");
+    expect(privacy.CanEnable() && privacy.Supports("desk") && !privacy.Supports("ft1"),
+           "file-only session must not block interactive controller privacy screen");
+
+    // Interactive controller leaves while file-only stays connected -> privacy must disable.
+    privacy.Disconnected("desk");
+    expect(!privacy.CanEnable() && !privacy.HasInteractiveControllers(),
+           "leaving only file-only controller must disable privacy");
+
+    // Remaining file-only session hot-upgrades to remote desktop -> auto-enables privacy.
+    expect(privacy.SetFileTransferOnly("ft1", false, true),
+           "upgraded controller with cached privacy support should auto-enable privacy");
+    expect(privacy.CanEnable() && privacy.Supports("ft1"),
+           "upgraded controller should now support privacy screen");
+    privacy.Disconnected("ft1");
+    expect(!privacy.CanEnable(), "no controllers left");
+  }
+
+  std::cout << "Disconnect lock and privacy policy checks passed\n";
 }

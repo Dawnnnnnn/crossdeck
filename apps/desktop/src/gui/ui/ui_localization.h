@@ -152,6 +152,9 @@ inline int ApplyMainWindowStrings(
   strings.set_copied(
       Text(localization::local_id_copied_to_clipboard[language]));
   strings.set_connect(Text(localization::connect[language]));
+  strings.set_file_transfer(Text(localization::Literal("文件传输", language)));
+  strings.set_open_remote_desktop(Text(localization::Literal("打开远程桌面", language)));
+  strings.set_send_file(Text(localization::Literal("发送文件", language)));
   strings.set_settings(Text(localization::settings[language]));
   strings.set_about(Text(localization::about[language]));
   strings.set_sponsorship_title(Text(localization::sponsorship_title[language]));

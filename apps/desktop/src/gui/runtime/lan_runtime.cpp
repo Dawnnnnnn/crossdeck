@@ -246,6 +246,7 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
     return;
   try {
     auto props = std::make_shared<RemoteSession>(mode);
+    if (mode.file_transfer && !mode.background) props->file_browser_auto_open_ = true;
     props->used_temporary_password_ = !TemporaryPassword::Normalize(password).empty();
     props->remember_password_ = remember_password && !props->used_temporary_password_;
     if (remember_password && lan::ValidPassword(password))

@@ -73,10 +73,19 @@ bool GuiRuntime::SendLocalHostCommand(Json message) {
 }
 
 void GuiRuntime::SendLocalHostHello() {
-  bool lan_controller;
+  bool lan_controller = false;
+  std::vector<std::string> lan_ids;
   {
-    std::shared_lock lock(remote_sessions_mutex_);
-    lan_controller = !lan_controllers_.empty();
+    std::shared_lock sessions_lock(remote_sessions_mutex_);
+    lan_ids.reserve(lan_controllers_.size());
+    for (const auto& [id, _] : lan_controllers_) lan_ids.push_back(id);
+  }
+  if (!lan_ids.empty()) {
+    std::shared_lock status_lock(connection_status_mutex_);
+    lan_controller = std::any_of(
+        lan_ids.begin(), lan_ids.end(), [this](const std::string& id) {
+          return !disconnect_lock_.IsFileTransferOnly(id);
+        });
   }
   const bool clipboard_sync = clipboard_.SyncEnabled();
   if (local_host_->Send({{"op", "hello"}, {"rtc_endpoint", kRtcEndpointVersion},
@@ -929,10 +938,19 @@ void GuiApplication::TickLocalHost() {
     if (reported_clipboard_sync_ != clipboard_sync &&
         local_host_->Send({{"op", "clipboard_sync"}, {"enabled", clipboard_sync}}))
       reported_clipboard_sync_ = clipboard_sync;
-    bool has_lan_controller;
+    bool has_lan_controller = false;
+    std::vector<std::string> lan_ids;
     {
-      std::shared_lock lock(remote_sessions_mutex_);
-      has_lan_controller = !lan_controllers_.empty();
+      std::shared_lock sessions_lock(remote_sessions_mutex_);
+      lan_ids.reserve(lan_controllers_.size());
+      for (const auto& [id, _] : lan_controllers_) lan_ids.push_back(id);
+    }
+    if (!lan_ids.empty()) {
+      std::shared_lock status_lock(connection_status_mutex_);
+      has_lan_controller = std::any_of(
+          lan_ids.begin(), lan_ids.end(), [this](const std::string& id) {
+            return !disconnect_lock_.IsFileTransferOnly(id);
+          });
     }
     if (reported_lan_controller_ != has_lan_controller &&
         local_host_->Send({{"op", "lan_controller"}, {"connected", has_lan_controller}}))

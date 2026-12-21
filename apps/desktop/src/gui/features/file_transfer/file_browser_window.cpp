@@ -189,10 +189,15 @@ FileBrowserWindow::FileBrowserWindow(FileTransferManager& transfers, std::string
         dismissed_.insert(id);
     next_sync_ = {};
   });
+  window_->on_open_desktop([this] {
+    if (on_open_desktop_) on_open_desktop_();
+  });
   window_->window().on_close_requested([this] {
     show_pending_ = false;
     CancelDrag();
-    window_->hide(); return slint::CloseRequestResponse::KeepWindowShown;
+    window_->hide();
+    if (on_closed_) on_closed_();
+    return slint::CloseRequestResponse::KeepWindowShown;
   });
   Navigate(false, ""); Navigate(true, "");
 }
@@ -214,6 +219,17 @@ void FileBrowserWindow::UpdateActionLabels(int language) {
   window_->set_send_remote_text(S(localization::Literal("发送到远端", language)));
   window_->set_clear_completed_text(S(localization::Literal("清除已完成", language)));
   window_->set_open_directory_text(S(localization::Literal("打开目录", language)));
+  window_->set_open_desktop_text(S(localization::Literal("打开远程桌面", language)));
+}
+void FileBrowserWindow::SetCanOpenDesktop(bool can_open) {
+  if (window_->get_can_open_desktop() != can_open)
+    window_->set_can_open_desktop(can_open);
+}
+void FileBrowserWindow::SetOpenDesktopCallback(std::function<void()> callback) {
+  on_open_desktop_ = std::move(callback);
+}
+void FileBrowserWindow::SetClosedCallback(std::function<void()> callback) {
+  on_closed_ = std::move(callback);
 }
 bool FileBrowserWindow::PresentsResult(uint32_t id,
     FileTransferManager::FileTransferState::FileTransferStatus status) const {
