@@ -51,6 +51,9 @@ public:
   void SetGameModeExitHandler(std::function<bool()> handler) {
     exit_game_mode_ = std::move(handler);
   }
+  void SetToggleGameHudCallback(std::function<bool()> callback) {
+    toggle_game_hud_ = std::move(callback);
+  }
   bool TakeEscapePress() { return std::exchange(escape_pressed_, false); }
   void SendWindowKey(int key_code, bool is_down, bool shift, bool altgr = false,
                      const std::string& text = {}, bool prefer_key = false);
@@ -109,6 +112,7 @@ private:
   WindowShiftState::Held HeldShift();
   void ForwardWindowKey(int key_code, uint32_t scan_code, bool down, bool shift);
   bool HandleGameModeEnter(bool down, bool extended);
+  bool HandleGameModeHudToggle(bool down);
   bool IsPasteShortcut(int key_code);
   void ForwardKey(const KeyboardInput& key);
 #ifdef __APPLE__
@@ -149,7 +153,9 @@ private:
   PressedKeys pressed_keys_;
   WindowShiftState window_shift_;
   std::function<bool()> exit_game_mode_;
+  std::function<bool()> toggle_game_hud_;
   std::bitset<2> consumed_game_enter_;  // Main and keypad Enter, indexed by extended.
+  bool consumed_game_hud_toggle_ = false;
   bool escape_pressed_ = false;
   std::mutex pressed_keys_mutex_;
   uint32_t state_sequence_ = 0;

@@ -66,13 +66,20 @@ inline std::string DisplayResolutionMessage(int display_id, const std::string& d
 }
 
 inline nlohmann::json NetworkReport(const MiniRtcNetTrafficStats& stats, MiniRtcTraversalMode mode) {
+  const auto bounded = [](const char* text, size_t capacity) {
+    return std::string(text, strnlen(text, capacity));
+  };
   const auto traffic = [](const MiniRtcInboundStats& in, const MiniRtcOutboundStats& out) {
     return nlohmann::json{{"inbound", in.bitrate}, {"outbound", out.bitrate}, {"loss", in.loss_rate}};
   };
   return {{"rtt", stats.rtt_ms}, {"mode", mode}, {"srtp", stats.srtp_active},
-    {"relayProtocol", stats.relay_protocol},
-    {"localEndpoint", stats.local_endpoint}, {"remoteEndpoint", stats.remote_endpoint},
-    {"decoder", std::string(stats.video_decoder, strnlen(stats.video_decoder, sizeof(stats.video_decoder)))},
+    {"relayProtocol", bounded(stats.relay_protocol, sizeof(stats.relay_protocol))},
+    {"p2pTransport", bounded(stats.p2p_transport, sizeof(stats.p2p_transport))},
+    {"localEndpoint", bounded(stats.local_endpoint, sizeof(stats.local_endpoint))},
+    {"remoteEndpoint", bounded(stats.remote_endpoint, sizeof(stats.remote_endpoint))},
+    {"localCandidateType", bounded(stats.local_candidate_type, sizeof(stats.local_candidate_type))},
+    {"remoteCandidateType", bounded(stats.remote_candidate_type, sizeof(stats.remote_candidate_type))},
+    {"decoder", bounded(stats.video_decoder, sizeof(stats.video_decoder))},
     {"video", traffic(stats.video_inbound_stats, stats.video_outbound_stats)},
     {"audio", traffic(stats.audio_inbound_stats, stats.audio_outbound_stats)},
     {"data", traffic(stats.data_inbound_stats, stats.data_outbound_stats)},

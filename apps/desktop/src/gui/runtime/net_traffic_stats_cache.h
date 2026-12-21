@@ -70,6 +70,8 @@ class NetTrafficStatsCache {
       AssignBounded(local_nat_filter_, stats.local_nat_filter);
       AssignBounded(tcp_nat_type_, stats.tcp_nat_type);
       AssignBounded(p2p_transport_, stats.p2p_transport);
+      AssignBounded(local_candidate_type_, stats.local_candidate_type);
+      AssignBounded(remote_candidate_type_, stats.remote_candidate_type);
     }
     video_inbound_stats_.Store(stats.video_inbound_stats);
     video_outbound_stats_.Store(stats.video_outbound_stats);
@@ -131,6 +133,8 @@ class NetTrafficStatsCache {
       CopyBounded(local_nat_filter_, stats.local_nat_filter);
       CopyBounded(tcp_nat_type_, stats.tcp_nat_type);
       CopyBounded(p2p_transport_, stats.p2p_transport);
+      CopyBounded(local_candidate_type_, stats.local_candidate_type);
+      CopyBounded(remote_candidate_type_, stats.remote_candidate_type);
     }
     stats.video_inbound_stats = video_inbound_stats_.Load();
     stats.video_outbound_stats = video_outbound_stats_.Load();
@@ -280,6 +284,8 @@ class NetTrafficStatsCache {
   std::string local_nat_filter_;
   std::string tcp_nat_type_;
   std::string p2p_transport_;
+  std::string local_candidate_type_;
+  std::string remote_candidate_type_;
   VideoCodecNames codecs_;
 };
 

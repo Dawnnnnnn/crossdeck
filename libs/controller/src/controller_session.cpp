@@ -780,6 +780,29 @@ json ControllerSession::Status() const {
             {"rtt_ms", network_.rtt_ms},
             {"srtp", network_.srtp_active},
             {"traversal", int(traversal_)},
-            {"relay_protocol", network_.relay_protocol}}}};
+            {"relay_protocol", SafeText(std::string(
+                network_.relay_protocol,
+                std::find(network_.relay_protocol,
+                          network_.relay_protocol + sizeof(network_.relay_protocol), '\0')))},
+            {"p2p_transport", SafeText(std::string(
+                network_.p2p_transport,
+                std::find(network_.p2p_transport,
+                          network_.p2p_transport + sizeof(network_.p2p_transport), '\0')))},
+            {"local_endpoint", SafeText(std::string(
+                network_.local_endpoint,
+                std::find(network_.local_endpoint,
+                          network_.local_endpoint + sizeof(network_.local_endpoint), '\0')))},
+            {"remote_endpoint", SafeText(std::string(
+                network_.remote_endpoint,
+                std::find(network_.remote_endpoint,
+                          network_.remote_endpoint + sizeof(network_.remote_endpoint), '\0')))},
+            {"local_candidate_type", SafeText(std::string(
+                network_.local_candidate_type,
+                std::find(network_.local_candidate_type,
+                          network_.local_candidate_type + sizeof(network_.local_candidate_type), '\0')))},
+            {"remote_candidate_type", SafeText(std::string(
+                network_.remote_candidate_type,
+                std::find(network_.remote_candidate_type,
+                          network_.remote_candidate_type + sizeof(network_.remote_candidate_type), '\0')))}}}};
 }
 } // namespace crossdesk

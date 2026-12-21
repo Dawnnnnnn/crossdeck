@@ -295,6 +295,8 @@ class IceTransport {
   std::string local_endpoint_;
   std::string relay_protocol_;
   std::string remote_endpoint_;
+  std::string local_candidate_type_;
+  std::string remote_candidate_type_;
   void* user_data_ = nullptr;
 
  private:

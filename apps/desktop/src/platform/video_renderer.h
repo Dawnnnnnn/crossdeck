@@ -43,8 +43,29 @@ public:
   };
 
   struct DirectScanoutStatsOverlay {
+    enum class Style {
+      Translucent = 0,
+      Transparent = 1,
+    };
+
+    enum class Tone {
+      Neutral = 0,
+      Good,
+      Warning,
+      Danger,
+      Accent,
+    };
+
     bool visible = false;
+    Style style = Style::Translucent;
+    bool compact = false;
+    // Optional compact header line (e.g. connection mode + status dot + Direct badge).
+    std::string header_text;
+    Tone header_tone = Tone::Neutral;
+    std::string header_badge;
     std::vector<std::pair<std::string, std::string>> rows;
+    // Optional per-row value semantic tone matching rows[i] (defaults to Neutral).
+    std::vector<Tone> row_tones;
     bool operator==(const DirectScanoutStatsOverlay&) const = default;
   };
 

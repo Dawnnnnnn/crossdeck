@@ -39,6 +39,7 @@ constexpr uint32_t kHeartbeatIntervalMs = 500;
 constexpr uint32_t kRemoteReleaseTimeoutMs = 2500;
 constexpr uint32_t kReleaseRetryIntervalMs = 250;
 constexpr int kVkReturn = 0x0D;
+constexpr int kVkH = 0x48;
 
 #if defined(__linux__) && !defined(__OHOS__)
 bool IsSingleLayoutCharacter(const std::string& text) {
@@ -128,7 +129,8 @@ void KeyboardController::TrackPressedKey(int key_code, bool is_down,
 
 bool KeyboardController::HasPressedKeys() {
   std::lock_guard lock(pressed_keys_mutex_);
-  return !pressed_keys_.empty() || consumed_game_enter_.any();
+  return !pressed_keys_.empty() || consumed_game_enter_.any() ||
+         consumed_game_hud_toggle_;
 }
 
 bool KeyboardController::IsKeyPressed(int key_code) {
@@ -144,6 +146,7 @@ bool KeyboardController::HasWindowPress(int key_code) {
     if (event && event->key.key_code == key_code) return event->key.is_down;
   }
   return (key_code == kVkReturn && consumed_game_enter_[0]) ||
+         (key_code == kVkH && consumed_game_hud_toggle_) ||
          key_code == suppressed_paste_key_ || IsKeyPressed(key_code);
 }
 
@@ -216,6 +219,7 @@ void KeyboardController::ForceReleasePressedKeys() {
   paste_receipt_.reset();
   suppressed_paste_key_ = 0;
   consumed_game_enter_.reset();
+  consumed_game_hud_toggle_ = false;
   for (const auto& event : cancelled) {
     const auto* pointer = std::get_if<DeferredPointer>(&event);
     if (pointer && IsMouseButtonUp(pointer->mouse.flag)) ReplayPointer(*pointer);
@@ -247,6 +251,7 @@ void KeyboardController::RecoverCapturedState(const CapturedKeyboardQueue::Batch
   for (bool extended : {false, true}) {
     if (!batch.pressed.count({kVkReturn, extended})) consumed_game_enter_[extended] = false;
   }
+  if (!batch.pressed.count({kVkH, false})) consumed_game_hud_toggle_ = false;
   std::vector<KeyboardInput> changes;
   {
     std::lock_guard lock(pressed_keys_mutex_);
@@ -413,6 +418,8 @@ int KeyboardController::SendKeyCommand(int key_code, bool is_down,
   }
   if (key_code == kVkReturn && !preserve_metadata && HandleGameModeEnter(is_down, extended))
     return 0;
+  if (key_code == kVkH && !preserve_metadata && HandleGameModeHudToggle(is_down))
+    return 0;
   if (is_down && IsPasteShortcut(key_code)) {
     const auto sample = owner_.clipboard_.PreparePaste();
     if (sample.send_failed) {
@@ -465,6 +472,27 @@ bool KeyboardController::HandleGameModeEnter(bool down, bool extended) {
   }
   if (!exit_game_mode_()) return false;
   consumed_game_enter_[extended] = true;
+  return true;
+}
+
+bool KeyboardController::HandleGameModeHudToggle(bool down) {
+  // Keep repeats and the matching release local so H never leaks to the remote peer.
+  if (consumed_game_hud_toggle_) {
+    if (!down) consumed_game_hud_toggle_ = false;
+    return true;
+  }
+  if (!down || !toggle_game_hud_) return false;
+  {
+    std::lock_guard lock(pressed_keys_mutex_);
+    const auto held = [&](int vk) { return pressed_keys_.count({vk, false}) != 0; };
+    const bool ctrl = held(0x11) || held(0xA2) || held(0xA3);
+    const bool alt = held(0x12) || held(0xA4) || held(0xA5);
+    const bool shift = held(0x10) || held(0xA0) || held(0xA1);
+    if (!ctrl || !alt || shift || held(0x5B) || held(0x5C) ||
+        pressed_keys_.count({kVkH, false})) return false;
+  }
+  if (!toggle_game_hud_()) return false;
+  consumed_game_hud_toggle_ = true;
   return true;
 }
 

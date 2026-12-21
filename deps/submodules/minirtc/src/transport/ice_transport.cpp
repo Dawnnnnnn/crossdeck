@@ -660,10 +660,12 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
     LOG_WARN("Selected ICE pair is not available yet");
     return;
   }
+  const char* local_candidate_type = CandidateTypeName(local->type);
+  const char* remote_candidate_type = CandidateTypeName(remote->type);
   LOG_INFO("Selected ICE path: local={}/{} remote={}/{}",
-           CandidateTypeName(local->type),
+           local_candidate_type,
            CandidateTransportName(local->transport),
-           CandidateTypeName(remote->type),
+           remote_candidate_type,
            CandidateTransportName(remote->transport));
   const char* relay_protocol = CandidateRelayProtocol(local);
   LOG_INFO("Selected local TURN transport: {}", relay_protocol);
@@ -680,6 +682,8 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
     local_endpoint_ = relay ? "" : local_address;
     relay_protocol_ = relay_protocol;
     remote_endpoint_ = relay ? "" : remote_address;
+    local_candidate_type_ = local_candidate_type;
+    remote_candidate_type_ = remote_candidate_type;
   }
   if (on_selected_route_ && previous != (relay ? TraversalType::TRelay : TraversalType::TP2P))
     on_selected_route_(relay);
@@ -811,6 +815,12 @@ void IceTransport::ReportNetworkStats(MiniRtcNetTrafficStats& stats) {
                   local_endpoint_.c_str());
     std::snprintf(stats.remote_endpoint, sizeof(stats.remote_endpoint), "%s",
                   remote_endpoint_.c_str());
+    std::snprintf(stats.local_candidate_type,
+                  sizeof(stats.local_candidate_type), "%s",
+                  local_candidate_type_.c_str());
+    std::snprintf(stats.remote_candidate_type,
+                  sizeof(stats.remote_candidate_type), "%s",
+                  remote_candidate_type_.c_str());
   }
   if (ice_agent_) {
     const auto diag = ice_agent_->GetP2pDiagnostics();

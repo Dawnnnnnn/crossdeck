@@ -1,6 +1,8 @@
 #include "route_quality_monitor.h"
+#include "minirtc_types.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -727,6 +729,33 @@ void TestPeriodicUpgradeSkippedShortRetryAndAnswerStagger() {
   }
 }
 
+void TestEmptyNetTrafficStatsZeroInitialization() {
+  static_assert(MiniRtcTraversalP2P == 0);
+  static_assert(MiniRtcTraversalRelay == 1);
+  static_assert(MiniRtcTraversalUnknown == 2);
+  static_assert(sizeof(MiniRtcNetTrafficStats{}.local_candidate_type) == 12);
+  static_assert(sizeof(MiniRtcNetTrafficStats{}.remote_candidate_type) == 12);
+  static_assert(offsetof(MiniRtcNetTrafficStats, local_candidate_type) >
+                offsetof(MiniRtcNetTrafficStats, port_mapping_injected));
+  static_assert(offsetof(MiniRtcNetTrafficStats, remote_candidate_type) >
+                offsetof(MiniRtcNetTrafficStats, local_candidate_type));
+
+  const MiniRtcNetTrafficStats stats = MiniRtcEmptyNetTrafficStats();
+  assert(stats.rtt_ms == -1.0);
+  assert(stats.srtp_active == false);
+  assert(stats.port_mapping_injected == false);
+  assert(stats.local_endpoint[0] == '\0');
+  assert(stats.remote_endpoint[0] == '\0');
+  assert(stats.relay_protocol[0] == '\0');
+  assert(stats.p2p_transport[0] == '\0');
+  for (size_t i = 0; i < sizeof(stats.local_candidate_type); ++i) {
+    assert(stats.local_candidate_type[i] == '\0');
+  }
+  for (size_t i = 0; i < sizeof(stats.remote_candidate_type); ++i) {
+    assert(stats.remote_candidate_type[i] == '\0');
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -745,6 +774,7 @@ int main() {
   TestPeriodicRelayUpgradeDefaultExponentialBackoff();
   TestB3SteadyHighLatencyWanAndS8SpikeRegression();
   TestPeriodicUpgradeSkippedShortRetryAndAnswerStagger();
+  TestEmptyNetTrafficStatsZeroInitialization();
   std::cout << "All route_quality_monitor tests passed!" << std::endl;
   return 0;
 }

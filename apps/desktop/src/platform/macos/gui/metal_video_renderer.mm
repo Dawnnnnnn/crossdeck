@@ -46,7 +46,8 @@
 @end
 
 @interface CrossDeskStatsOverlayView : NSView
-- (NSSize)updateRows:(const std::vector<std::pair<std::string, std::string>>&)rows;
+- (NSSize)updateOverlay:
+    (const crossdesk::VideoRenderer::DirectScanoutStatsOverlay&)overlay;
 @end
 
 namespace {
@@ -64,49 +65,140 @@ NSString* CrossDeskSingleLineNSString(const std::string& text) {
   return result ?: @"";
 }
 
-constexpr CGFloat kStatsOverlayPadX = 12.0;
-constexpr CGFloat kStatsOverlayPadY = 9.0;
-constexpr CGFloat kStatsOverlayRowHeight = 18.0;
-constexpr CGFloat kStatsOverlayRowSpacing = 2.0;
-constexpr CGFloat kStatsOverlayColumnGap = 14.0;
-constexpr CGFloat kStatsOverlayMinWidth = 176.0;
-constexpr CGFloat kStatsOverlayMaxWidth = 280.0;
-constexpr CGFloat kStatsOverlayMaxHeight = 220.0;
-constexpr CGFloat kStatsOverlayCornerRadius = 10.0;
+struct CrossDeskOverlayMetrics {
+  CGFloat pad_x;
+  CGFloat pad_y;
+  CGFloat header_height;
+  CGFloat header_gap;
+  CGFloat row_height;
+  CGFloat row_spacing;
+  CGFloat column_gap;
+  CGFloat min_width;
+  CGFloat max_width;
+  CGFloat max_height;
+  CGFloat corner_radius;
+  CGFloat dot_size;
+  CGFloat dot_gap;
+  CGFloat badge_pad_x;
+  CGFloat badge_gap;
+  CGFloat label_font_size;
+  CGFloat value_font_size;
+  CGFloat header_font_size;
+  CGFloat badge_font_size;
+};
+
+CrossDeskOverlayMetrics CrossDeskMetricsForOverlay(bool compact) {
+  if (compact) {
+    return {
+        /*pad_x=*/10.0,
+        /*pad_y=*/8.0,
+        /*header_height=*/17.0,
+        /*header_gap=*/6.0,
+        /*row_height=*/16.0,
+        /*row_spacing=*/2.5,
+        /*column_gap=*/10.0,
+        /*min_width=*/156.0,
+        /*max_width=*/236.0,
+        /*max_height=*/190.0,
+        /*corner_radius=*/10.0,
+        /*dot_size=*/6.5,
+        /*dot_gap=*/6.0,
+        /*badge_pad_x=*/5.0,
+        /*badge_gap=*/8.0,
+        /*label_font_size=*/11.0,
+        /*value_font_size=*/11.0,
+        /*header_font_size=*/11.5,
+        /*badge_font_size=*/9.5,
+    };
+  }
+  return {
+      /*pad_x=*/12.0,
+      /*pad_y=*/9.0,
+      /*header_height=*/18.0,
+      /*header_gap=*/7.0,
+      /*row_height=*/18.0,
+      /*row_spacing=*/2.0,
+      /*column_gap=*/14.0,
+      /*min_width=*/176.0,
+      /*max_width=*/280.0,
+      /*max_height=*/240.0,
+      /*corner_radius=*/10.0,
+      /*dot_size=*/7.0,
+      /*dot_gap=*/6.0,
+      /*badge_pad_x=*/5.0,
+      /*badge_gap=*/8.0,
+      /*label_font_size=*/11.5,
+      /*value_font_size=*/11.5,
+      /*header_font_size=*/12.0,
+      /*badge_font_size=*/10.0,
+  };
+}
+
+NSColor* CrossDeskOverlayToneColor(
+    crossdesk::VideoRenderer::DirectScanoutStatsOverlay::Tone tone,
+    bool transparent) {
+  using Tone = crossdesk::VideoRenderer::DirectScanoutStatsOverlay::Tone;
+  switch (tone) {
+    case Tone::Good:
+      return [NSColor colorWithSRGBRed:0.35 green:0.90 blue:0.55 alpha:1.0];
+    case Tone::Warning:
+      return [NSColor colorWithSRGBRed:0.99 green:0.77 blue:0.25 alpha:1.0];
+    case Tone::Danger:
+      return [NSColor colorWithSRGBRed:0.98 green:0.45 blue:0.45 alpha:1.0];
+    case Tone::Accent:
+      return [NSColor colorWithSRGBRed:0.44 green:0.78 blue:1.00 alpha:1.0];
+    case Tone::Neutral:
+    default:
+      return [NSColor colorWithWhite:(transparent ? 0.99 : 0.97) alpha:1.0];
+  }
+}
+
+NSDictionary<NSAttributedStringKey, id>* CrossDeskOverlayTextAttrs(
+    NSFont* font, NSColor* color, NSParagraphStyle* paragraph, bool transparent) {
+  if (!transparent) {
+    return @{
+      NSFontAttributeName: font,
+      NSForegroundColorAttributeName: color,
+      NSParagraphStyleAttributeName: paragraph,
+    };
+  }
+  NSShadow* shadow = [[NSShadow alloc] init];
+  shadow.shadowColor = [NSColor colorWithWhite:0.0 alpha:0.92];
+  shadow.shadowOffset = NSMakeSize(0.0, 0.0);
+  shadow.shadowBlurRadius = 3.0;
+  return @{
+    NSFontAttributeName: font,
+    NSForegroundColorAttributeName: color,
+    NSStrokeColorAttributeName: [NSColor colorWithWhite:0.0 alpha:0.85],
+    NSStrokeWidthAttributeName: @(-2.2),
+    NSShadowAttributeName: shadow,
+    NSParagraphStyleAttributeName: paragraph,
+  };
+}
 
 }  // namespace
 
 @implementation CrossDeskStatsOverlayView {
-  std::vector<std::pair<std::string, std::string>> _rows;
-  NSDictionary<NSAttributedStringKey, id>* _labelAttrs;
-  NSDictionary<NSAttributedStringKey, id>* _valueAttrs;
+  crossdesk::VideoRenderer::DirectScanoutStatsOverlay _overlay;
+  NSMutableParagraphStyle* _leftStyle;
+  NSMutableParagraphStyle* _rightStyle;
+  NSMutableParagraphStyle* _centerStyle;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
   self = [super initWithFrame:frame];
   if (self != nil) {
-    NSMutableParagraphStyle* labelStyle = [[NSMutableParagraphStyle alloc] init];
-    labelStyle.alignment = NSTextAlignmentLeft;
-    labelStyle.lineBreakMode = NSLineBreakByTruncatingTail;
+    _leftStyle = [[NSMutableParagraphStyle alloc] init];
+    _leftStyle.alignment = NSTextAlignmentLeft;
+    _leftStyle.lineBreakMode = NSLineBreakByTruncatingTail;
 
-    NSMutableParagraphStyle* valueStyle = [[NSMutableParagraphStyle alloc] init];
-    valueStyle.alignment = NSTextAlignmentRight;
-    valueStyle.lineBreakMode = NSLineBreakByTruncatingTail;
+    _rightStyle = [[NSMutableParagraphStyle alloc] init];
+    _rightStyle.alignment = NSTextAlignmentRight;
+    _rightStyle.lineBreakMode = NSLineBreakByTruncatingTail;
 
-    NSFont* labelFont =
-        [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
-    NSFont* valueFont =
-        [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
-    _labelAttrs = @{
-      NSFontAttributeName: labelFont,
-      NSForegroundColorAttributeName: [NSColor colorWithWhite:0.78 alpha:1.0],
-      NSParagraphStyleAttributeName: labelStyle,
-    };
-    _valueAttrs = @{
-      NSFontAttributeName: valueFont,
-      NSForegroundColorAttributeName: [NSColor colorWithWhite:0.97 alpha:1.0],
-      NSParagraphStyleAttributeName: valueStyle,
-    };
+    _centerStyle = [[NSMutableParagraphStyle alloc] init];
+    _centerStyle.alignment = NSTextAlignmentCenter;
+    _centerStyle.lineBreakMode = NSLineBreakByTruncatingTail;
   }
   return self;
 }
@@ -124,95 +216,319 @@ constexpr CGFloat kStatsOverlayCornerRadius = 10.0;
   return nil;
 }
 
-- (NSSize)updateRows:(const std::vector<std::pair<std::string, std::string>>&)rows {
-  _rows = rows;
+- (NSSize)updateOverlay:
+    (const crossdesk::VideoRenderer::DirectScanoutStatsOverlay&)overlay {
+  using Style = crossdesk::VideoRenderer::DirectScanoutStatsOverlay::Style;
+  using Tone = crossdesk::VideoRenderer::DirectScanoutStatsOverlay::Tone;
+
+  _overlay = overlay;
   self.needsDisplay = YES;
-  if (_rows.empty()) {
+
+  const bool has_header = !_overlay.header_text.empty();
+  if (!has_header && _overlay.rows.empty()) {
     return NSZeroSize;
   }
 
+  const bool transparent = (_overlay.style == Style::Transparent);
+  const CrossDeskOverlayMetrics m = CrossDeskMetricsForOverlay(_overlay.compact);
+  const CGFloat strokePad = transparent ? 3.0 : 0.0;
+
+  NSFont* labelFont =
+      [NSFont systemFontOfSize:m.label_font_size weight:NSFontWeightRegular];
+  NSFont* valueFont =
+      [NSFont monospacedDigitSystemFontOfSize:m.value_font_size
+                                       weight:NSFontWeightMedium];
+  NSFont* headerFont =
+      [NSFont systemFontOfSize:m.header_font_size weight:NSFontWeightSemibold];
+  NSFont* badgeFont =
+      [NSFont monospacedDigitSystemFontOfSize:m.badge_font_size
+                                       weight:NSFontWeightSemibold];
+
+  NSDictionary<NSAttributedStringKey, id>* labelAttrs =
+      CrossDeskOverlayTextAttrs(
+          labelFont,
+          [NSColor colorWithWhite:(transparent ? 0.92 : 0.76)
+                            alpha:(transparent ? 0.96 : 1.0)],
+          _leftStyle, transparent);
+  NSDictionary<NSAttributedStringKey, id>* valueAttrs =
+      CrossDeskOverlayTextAttrs(
+          valueFont, CrossDeskOverlayToneColor(Tone::Neutral, transparent),
+          _rightStyle, transparent);
+
   CGFloat maxRowWidth = 0.0;
-  for (const auto& [label, value] : _rows) {
-    NSString* labelStr = CrossDeskSingleLineNSString(label);
+  if (has_header) {
+    NSDictionary<NSAttributedStringKey, id>* headerAttrs =
+        CrossDeskOverlayTextAttrs(
+            headerFont, CrossDeskOverlayToneColor(Tone::Neutral, transparent),
+            _leftStyle, transparent);
+    const CGFloat titleW =
+        [[[NSAttributedString alloc]
+            initWithString:CrossDeskSingleLineNSString(_overlay.header_text)
+                attributes:headerAttrs] size].width;
+    CGFloat headerW = m.dot_size + m.dot_gap + titleW + strokePad;
+    if (!_overlay.header_badge.empty()) {
+      NSDictionary<NSAttributedStringKey, id>* badgeAttrs =
+          CrossDeskOverlayTextAttrs(
+              badgeFont, CrossDeskOverlayToneColor(Tone::Accent, transparent),
+              _centerStyle, transparent);
+      const CGFloat badgeTextW =
+          [[[NSAttributedString alloc]
+              initWithString:CrossDeskSingleLineNSString(_overlay.header_badge)
+                  attributes:badgeAttrs] size].width;
+      const CGFloat badgeBoxW =
+          badgeTextW + (transparent ? strokePad : m.badge_pad_x * 2.0);
+      headerW += m.badge_gap + badgeBoxW;
+    }
+    maxRowWidth = std::max(maxRowWidth, headerW);
+  }
+
+  for (const auto& [label, value] : _overlay.rows) {
     NSString* valueStr = CrossDeskSingleLineNSString(value);
-    const CGFloat labelW =
-        [[[NSAttributedString alloc] initWithString:labelStr
-                                         attributes:_labelAttrs] size].width;
     const CGFloat valueW =
         [[[NSAttributedString alloc] initWithString:valueStr
-                                         attributes:_valueAttrs] size].width;
-    maxRowWidth =
-        std::max(maxRowWidth, labelW + kStatsOverlayColumnGap + valueW);
+                                         attributes:valueAttrs] size].width;
+    if (label.empty()) {
+      maxRowWidth = std::max(maxRowWidth, valueW + strokePad);
+    } else {
+      NSString* labelStr = CrossDeskSingleLineNSString(label);
+      const CGFloat labelW =
+          [[[NSAttributedString alloc] initWithString:labelStr
+                                           attributes:labelAttrs] size].width;
+      maxRowWidth =
+          std::max(maxRowWidth,
+                   labelW + m.column_gap + valueW + strokePad);
+    }
   }
+
   const CGFloat width = std::clamp<CGFloat>(
-      std::ceil(maxRowWidth + kStatsOverlayPadX * 2.0),
-      kStatsOverlayMinWidth, kStatsOverlayMaxWidth);
-  const CGFloat rowCount = static_cast<CGFloat>(_rows.size());
-  const CGFloat contentHeight =
-      rowCount * kStatsOverlayRowHeight +
-      std::max<CGFloat>(0.0, rowCount - 1.0) * kStatsOverlayRowSpacing;
+      std::ceil(maxRowWidth + m.pad_x * 2.0 + 2.0),
+      m.min_width, m.max_width);
+
+  CGFloat contentHeight = 0.0;
+  if (has_header) {
+    contentHeight += m.header_height;
+    if (!_overlay.rows.empty()) {
+      contentHeight += m.header_gap;
+    }
+  }
+  if (!_overlay.rows.empty()) {
+    const CGFloat rowCount = static_cast<CGFloat>(_overlay.rows.size());
+    contentHeight += rowCount * m.row_height +
+                     std::max<CGFloat>(0.0, rowCount - 1.0) * m.row_spacing;
+  }
+  const CGFloat minHeight =
+      (has_header ? m.header_height : m.row_height) + m.pad_y * 2.0;
   const CGFloat height = std::clamp<CGFloat>(
-      std::ceil(contentHeight + kStatsOverlayPadY * 2.0),
-      kStatsOverlayRowHeight + kStatsOverlayPadY * 2.0,
-      kStatsOverlayMaxHeight);
+      std::ceil(contentHeight + m.pad_y * 2.0 + (transparent ? 2.0 : 0.0)),
+      minHeight, m.max_height);
   return NSMakeSize(width, height);
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
+  using Style = crossdesk::VideoRenderer::DirectScanoutStatsOverlay::Style;
+  using Tone = crossdesk::VideoRenderer::DirectScanoutStatsOverlay::Tone;
+
   [[NSColor clearColor] setFill];
   NSRectFillUsingOperation(dirtyRect, NSCompositingOperationCopy);
-  if (_rows.empty()) return;
 
-  const NSRect cardRect = NSInsetRect(self.bounds, 0.5, 0.5);
-  NSBezierPath* cardPath =
-      [NSBezierPath bezierPathWithRoundedRect:cardRect
-                                      xRadius:kStatsOverlayCornerRadius
-                                      yRadius:kStatsOverlayCornerRadius];
-  [[NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.11 alpha:0.75] setFill];
-  [cardPath fill];
-  [[NSColor colorWithWhite:1.0 alpha:0.14] setStroke];
-  cardPath.lineWidth = 1.0;
-  [cardPath stroke];
+  const bool has_header = !_overlay.header_text.empty();
+  if (!has_header && _overlay.rows.empty()) return;
+
+  const bool transparent = (_overlay.style == Style::Transparent);
+  const CrossDeskOverlayMetrics m = CrossDeskMetricsForOverlay(_overlay.compact);
+
+  if (!transparent) {
+    const NSRect cardRect = NSInsetRect(self.bounds, 0.5, 0.5);
+    NSBezierPath* cardPath =
+        [NSBezierPath bezierPathWithRoundedRect:cardRect
+                                        xRadius:m.corner_radius
+                                        yRadius:m.corner_radius];
+    [[NSColor colorWithSRGBRed:0.055 green:0.071 blue:0.094 alpha:0.72] setFill];
+    [cardPath fill];
+    [[NSColor colorWithWhite:1.0 alpha:0.14] setStroke];
+    cardPath.lineWidth = 1.0;
+    [cardPath stroke];
+  }
+
+  NSFont* labelFont =
+      [NSFont systemFontOfSize:m.label_font_size weight:NSFontWeightRegular];
+  NSFont* valueFont =
+      [NSFont monospacedDigitSystemFontOfSize:m.value_font_size
+                                       weight:NSFontWeightMedium];
+  NSFont* headerFont =
+      [NSFont systemFontOfSize:m.header_font_size weight:NSFontWeightSemibold];
+  NSFont* badgeFont =
+      [NSFont monospacedDigitSystemFontOfSize:m.badge_font_size
+                                       weight:NSFontWeightSemibold];
+
+  NSDictionary<NSAttributedStringKey, id>* labelAttrs =
+      CrossDeskOverlayTextAttrs(
+          labelFont,
+          [NSColor colorWithWhite:(transparent ? 0.92 : 0.76)
+                            alpha:(transparent ? 0.96 : 1.0)],
+          _leftStyle, transparent);
+
+  constexpr NSStringDrawingOptions drawOptions =
+      NSStringDrawingUsesLineFragmentOrigin |
+      NSStringDrawingTruncatesLastVisibleLine;
 
   const CGFloat contentWidth =
-      std::max<CGFloat>(1.0, NSWidth(self.bounds) - kStatsOverlayPadX * 2.0);
-  const CGFloat maxBottom = NSHeight(self.bounds) - kStatsOverlayPadY;
-  CGFloat y = kStatsOverlayPadY;
-  for (const auto& [label, value] : _rows) {
-    if (y + kStatsOverlayRowHeight > maxBottom + 1.0) break;
+      std::max<CGFloat>(1.0, NSWidth(self.bounds) - m.pad_x * 2.0);
+  const CGFloat maxBottom = NSHeight(self.bounds) - m.pad_y;
+  CGFloat y = m.pad_y;
+
+  if (has_header && y + m.header_height <= maxBottom + 2.0) {
+    // Status dot on the left of the compact header line.
+    NSColor* dotColor = _overlay.header_tone == Tone::Neutral
+        ? [NSColor colorWithWhite:(transparent ? 0.85 : 0.68) alpha:1.0]
+        : CrossDeskOverlayToneColor(_overlay.header_tone, transparent);
+    const NSRect dotRect = NSMakeRect(
+        m.pad_x,
+        y + std::floor((m.header_height - m.dot_size) * 0.5),
+        m.dot_size, m.dot_size);
+    NSBezierPath* dotPath = [NSBezierPath bezierPathWithOvalInRect:dotRect];
+    if (transparent) {
+      [[NSColor colorWithWhite:0.0 alpha:0.85] setStroke];
+      dotPath.lineWidth = 1.4;
+      [dotPath stroke];
+    }
+    [dotColor setFill];
+    [dotPath fill];
+
+    CGFloat reservedRight = 0.0;
+    if (!_overlay.header_badge.empty()) {
+      NSColor* badgeColor =
+          CrossDeskOverlayToneColor(Tone::Accent, transparent);
+      NSDictionary<NSAttributedStringKey, id>* badgeAttrs =
+          CrossDeskOverlayTextAttrs(
+              badgeFont, badgeColor,
+              transparent ? _rightStyle : _centerStyle, transparent);
+      NSAttributedString* badgeAttr = [[NSAttributedString alloc]
+          initWithString:CrossDeskSingleLineNSString(_overlay.header_badge)
+              attributes:badgeAttrs];
+      const NSSize badgeSize = [badgeAttr size];
+      const CGFloat badgeTextW = std::ceil(badgeSize.width) + 2.0;
+      const CGFloat badgeBoxW = std::min<CGFloat>(
+          contentWidth * 0.45,
+          badgeTextW + (transparent ? 2.0 : m.badge_pad_x * 2.0));
+      const CGFloat badgeBoxH = std::min<CGFloat>(
+          m.header_height, std::ceil(badgeSize.height) + (transparent ? 0.0 : 3.0));
+      const CGFloat badgeX = m.pad_x + contentWidth - badgeBoxW;
+      const CGFloat badgeY =
+          y + std::floor((m.header_height - badgeBoxH) * 0.5);
+      if (!transparent) {
+        NSBezierPath* pillPath = [NSBezierPath
+            bezierPathWithRoundedRect:NSMakeRect(badgeX, badgeY, badgeBoxW, badgeBoxH)
+                              xRadius:4.0
+                              yRadius:4.0];
+        [[badgeColor colorWithAlphaComponent:0.18] setFill];
+        [pillPath fill];
+        [[badgeColor colorWithAlphaComponent:0.35] setStroke];
+        pillPath.lineWidth = 0.75;
+        [pillPath stroke];
+      }
+      const CGFloat badgeTextH = std::min(badgeBoxH, std::ceil(badgeSize.height));
+      const CGFloat badgeTextY =
+          badgeY + std::floor((badgeBoxH - badgeTextH) * 0.5);
+      [badgeAttr drawWithRect:NSMakeRect(badgeX, badgeTextY, badgeBoxW, badgeTextH)
+                      options:drawOptions
+                      context:nil];
+      reservedRight = badgeBoxW + m.badge_gap;
+    }
+
+    const CGFloat titleX = m.pad_x + m.dot_size + m.dot_gap;
+    const CGFloat titleW =
+        std::max<CGFloat>(0.0, contentWidth - (m.dot_size + m.dot_gap) - reservedRight);
+    if (titleW >= 4.0) {
+      NSDictionary<NSAttributedStringKey, id>* headerAttrs =
+          CrossDeskOverlayTextAttrs(
+              headerFont, CrossDeskOverlayToneColor(Tone::Neutral, transparent),
+              _leftStyle, transparent);
+      NSAttributedString* headerAttr = [[NSAttributedString alloc]
+          initWithString:CrossDeskSingleLineNSString(_overlay.header_text)
+              attributes:headerAttrs];
+      const NSSize headerSize = [headerAttr size];
+      const CGFloat headerH = std::min(m.header_height, std::ceil(headerSize.height));
+      const CGFloat headerY =
+          y + std::floor((m.header_height - headerH) * 0.5);
+      [headerAttr drawWithRect:NSMakeRect(titleX, headerY, titleW, headerH)
+                       options:drawOptions
+                       context:nil];
+    }
+
+    y += m.header_height;
+    if (!_overlay.rows.empty()) {
+      if (!transparent) {
+        const CGFloat dividerY = y + std::floor(m.header_gap * 0.5) + 0.5;
+        NSBezierPath* divider = [NSBezierPath bezierPath];
+        [divider moveToPoint:NSMakePoint(m.pad_x, dividerY)];
+        [divider lineToPoint:NSMakePoint(m.pad_x + contentWidth, dividerY)];
+        [[NSColor colorWithWhite:1.0 alpha:0.10] setStroke];
+        divider.lineWidth = 1.0;
+        [divider stroke];
+      }
+      y += m.header_gap;
+    }
+  }
+
+  for (size_t i = 0; i < _overlay.rows.size(); ++i) {
+    if (y + m.row_height > maxBottom + 2.0) break;
+    const auto& [label, value] = _overlay.rows[i];
+    const Tone tone =
+        i < _overlay.row_tones.size() ? _overlay.row_tones[i] : Tone::Neutral;
+    NSColor* valueColor = CrossDeskOverlayToneColor(tone, transparent);
+
+    if (label.empty()) {
+      NSDictionary<NSAttributedStringKey, id>* soloAttrs =
+          CrossDeskOverlayTextAttrs(valueFont, valueColor, _leftStyle, transparent);
+      NSAttributedString* soloAttr = [[NSAttributedString alloc]
+          initWithString:CrossDeskSingleLineNSString(value)
+              attributes:soloAttrs];
+      const NSSize soloSize = [soloAttr size];
+      const CGFloat soloH = std::min(m.row_height, std::ceil(soloSize.height));
+      const CGFloat soloY = y + std::floor((m.row_height - soloH) * 0.5);
+      [soloAttr drawWithRect:NSMakeRect(m.pad_x, soloY, contentWidth, soloH)
+                     options:drawOptions
+                     context:nil];
+      y += m.row_height + m.row_spacing;
+      continue;
+    }
+
+    NSDictionary<NSAttributedStringKey, id>* valueAttrs =
+        CrossDeskOverlayTextAttrs(valueFont, valueColor, _rightStyle, transparent);
     NSAttributedString* labelAttr = [[NSAttributedString alloc]
         initWithString:CrossDeskSingleLineNSString(label)
-            attributes:_labelAttrs];
+            attributes:labelAttrs];
     NSAttributedString* valueAttr = [[NSAttributedString alloc]
         initWithString:CrossDeskSingleLineNSString(value)
-            attributes:_valueAttrs];
+            attributes:valueAttrs];
     const NSSize labelSize = [labelAttr size];
     const NSSize valueSize = [valueAttr size];
-    const CGFloat desiredValueW = std::ceil(valueSize.width) + 2.0;
+    const CGFloat desiredValueW = std::ceil(valueSize.width) + (transparent ? 4.0 : 2.0);
+    const CGFloat minLabelReserve = _overlay.compact ? 36.0 : 44.0;
     const CGFloat maxValueW = std::min<CGFloat>(
         contentWidth,
-        std::max<CGFloat>(64.0, contentWidth - kStatsOverlayColumnGap - 44.0));
+        std::max<CGFloat>(56.0, contentWidth - m.column_gap - minLabelReserve));
     const CGFloat valueW = std::clamp<CGFloat>(desiredValueW, 0.0, maxValueW);
     const CGFloat labelW =
-        std::max<CGFloat>(0.0, contentWidth - valueW - kStatsOverlayColumnGap);
+        std::max<CGFloat>(0.0, contentWidth - valueW - m.column_gap);
 
-    const CGFloat labelH = std::min(kStatsOverlayRowHeight, std::ceil(labelSize.height));
-    const CGFloat valueH = std::min(kStatsOverlayRowHeight, std::ceil(valueSize.height));
-    const CGFloat labelY = y + std::floor((kStatsOverlayRowHeight - labelH) * 0.5);
-    const CGFloat valueY = y + std::floor((kStatsOverlayRowHeight - valueH) * 0.5);
-    constexpr NSStringDrawingOptions drawOptions =
-        NSStringDrawingUsesLineFragmentOrigin |
-        NSStringDrawingTruncatesLastVisibleLine;
+    const CGFloat labelH = std::min(m.row_height, std::ceil(labelSize.height));
+    const CGFloat valueH = std::min(m.row_height, std::ceil(valueSize.height));
+    const CGFloat labelY = y + std::floor((m.row_height - labelH) * 0.5);
+    const CGFloat valueY = y + std::floor((m.row_height - valueH) * 0.5);
     if (labelW >= 4.0) {
-      [labelAttr drawWithRect:NSMakeRect(kStatsOverlayPadX, labelY, labelW, labelH)
+      [labelAttr drawWithRect:NSMakeRect(m.pad_x, labelY, labelW, labelH)
                       options:drawOptions
                       context:nil];
     }
-    [valueAttr drawWithRect:NSMakeRect(kStatsOverlayPadX + contentWidth - valueW,
-                                       valueY, valueW, valueH)
-                    options:drawOptions
-                    context:nil];
-    y += kStatsOverlayRowHeight + kStatsOverlayRowSpacing;
+    if (valueW >= 4.0) {
+      [valueAttr drawWithRect:NSMakeRect(m.pad_x + contentWidth - valueW,
+                                         valueY, valueW, valueH)
+                      options:drawOptions
+                      context:nil];
+    }
+    y += m.row_height + m.row_spacing;
   }
 }
 
@@ -1833,10 +2149,12 @@ struct MacMetalVideoRenderer::Impl {
           !parent.isMiniaturized &&
           parent.isKeyWindow &&
           (parent.occlusionState & NSWindowOcclusionStateVisible) != 0;
+      const bool has_content =
+          !overlay.rows.empty() || !overlay.header_text.empty();
       const bool should_show =
           direct_scanout_active.load(std::memory_order_acquire) &&
           overlay.visible &&
-          !overlay.rows.empty() &&
+          has_content &&
           host_view != nil &&
           parent_fullscreen &&
           parent_active_visible;
@@ -1871,7 +2189,7 @@ struct MacMetalVideoRenderer::Impl {
 
       if (rendered_overlay != overlay ||
           card_size.width <= 0.0 || card_size.height <= 0.0) {
-        card_size = [view updateRows:overlay.rows];
+        card_size = [view updateOverlay:overlay];
         rendered_overlay = overlay;
         if (card_size.width <= 0.0 || card_size.height <= 0.0) {
           HidePanelOnMainThread();
@@ -2434,8 +2752,9 @@ void MacMetalVideoRenderer::UpdateDirectScanoutStatsOverlay(
       impl_->direct_scanout_active_atomic.load(std::memory_order_acquire);
   const bool panel_visible =
       state->panel_visible_atomic.load(std::memory_order_acquire);
-  const bool want_visible =
-      direct_active && overlay.visible && !overlay.rows.empty();
+  const bool has_content =
+      !overlay.rows.empty() || !overlay.header_text.empty();
+  const bool want_visible = direct_active && overlay.visible && has_content;
   if (!changed && want_visible == panel_visible) {
     return;
   }

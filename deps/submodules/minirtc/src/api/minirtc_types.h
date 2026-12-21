@@ -546,6 +546,9 @@ typedef struct MiniRtcNetTrafficStats {
   uint32_t roam_rebind_count;
   /// True when PCP/NAT-PMP/UPnP external mapping was injected into ICE candidates.
   bool port_mapping_injected;
+  /// Selected ICE candidate types ("host", "srflx", "prflx", "relay", or "").
+  char local_candidate_type[12];
+  char remote_candidate_type[12];
 } MiniRtcNetTrafficStats;
 
 /// Zero counters with unavailable RTT, for initial reports and cache resets.
