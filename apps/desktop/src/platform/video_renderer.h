@@ -53,6 +53,14 @@ public:
   virtual bool SetSelectedStream(std::string remote_id) = 0;
   virtual void DiscardStream(std::string_view remote_id) = 0;
 
+  // Enables or disables low-latency presentation mode (e.g. disabling VSync
+  // swap wait on Windows OpenGL during game/low-latency sessions).
+  virtual void SetLowLatencyMode(bool /*enabled*/) {}
+
+  // Allows or disallows direct-to-display scanout bypass when fullscreen with
+  // no active UI overlays (e.g. macOS Metal direct scanout). Defaults to false.
+  virtual void SetDirectScanoutAllowed(bool /*allowed*/) {}
+
   virtual SubmitResult SubmitNv12(std::string_view remote_id,
                                   const uint8_t* data, size_t size, int width,
                                   int height,

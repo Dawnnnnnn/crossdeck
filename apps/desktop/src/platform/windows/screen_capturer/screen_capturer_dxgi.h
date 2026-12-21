@@ -139,6 +139,9 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   int nv12_width_ = 0;
   int nv12_height_ = 0;
   std::vector<uint8_t> rotated_frame_;
+  std::vector<uint8_t> clean_argb_;
+  int clean_argb_width_ = 0;
+  int clean_argb_height_ = 0;
 };
 }  // namespace crossdesk
 

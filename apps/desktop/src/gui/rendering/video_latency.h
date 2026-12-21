@@ -66,9 +66,27 @@ class VideoLatencyStats
  public:
   using Clock = VideoLatencyFrame::Clock;
   struct Snapshot {
-    double average_ms;
-    size_t samples;
-    bool estimated;
+    double average_ms = 0;
+    size_t samples = 0;
+    bool estimated = false;
+    // Rolling-window breakdown aligned with the same endpoint set as average_ms:
+    // - processing_average_ms: capture -> receive (total e2e minus presentation)
+    // - recv_to_present_average_ms: receive -> present/estimated
+    // - commit_to_present_average_ms: render commit -> present/estimated
+    double processing_average_ms = 0;
+    double recv_to_present_average_ms = 0;
+    double commit_to_present_average_ms = 0;
+    size_t recv_to_present_samples = 0;
+    size_t commit_to_present_samples = 0;
+
+    double TotalE2eMs() const { return average_ms; }
+    double ProcessingMs() const { return processing_average_ms; }
+    double PresentMs() const { return recv_to_present_average_ms; }
+    double CommitToPresentMs() const { return commit_to_present_average_ms; }
+    bool HasPresentBreakdown() const { return recv_to_present_samples > 0; }
+    bool HasCommitToPresentBreakdown() const {
+      return commit_to_present_samples > 0;
+    }
   };
 
   // Intervals between observed distinct render endpoints, not an assertion
@@ -137,12 +155,19 @@ class VideoLatencyStats
     double max_ms = 0;
     double total_ms = 0;
     size_t spikes_ge_80ms = 0;
+    size_t processing_samples = 0;
+    double processing_total_ms = 0;
+    double processing_max_ms = 0;
     size_t recv_to_present_samples = 0;
     double recv_to_present_total_ms = 0;
     double recv_to_present_max_ms = 0;
+    size_t commit_to_present_samples = 0;
+    double commit_to_present_total_ms = 0;
+    double commit_to_present_max_ms = 0;
     bool estimated = false;
 
-    void Add(double e2e_ms, std::optional<double> recv_to_present_ms) {
+    void Add(double e2e_ms, std::optional<double> recv_to_present_ms,
+             std::optional<double> commit_to_present_ms = std::nullopt) {
       if (!std::isfinite(e2e_ms) || e2e_ms < 0) return;
       min_ms = samples == 0 ? e2e_ms : std::min(min_ms, e2e_ms);
       max_ms = std::max(max_ms, e2e_ms);
@@ -155,14 +180,33 @@ class VideoLatencyStats
         recv_to_present_total_ms += *recv_to_present_ms;
         recv_to_present_max_ms =
             std::max(recv_to_present_max_ms, *recv_to_present_ms);
+        const double processing_ms = std::max(0.0, e2e_ms - *recv_to_present_ms);
+        ++processing_samples;
+        processing_total_ms += processing_ms;
+        processing_max_ms = std::max(processing_max_ms, processing_ms);
+      }
+      if (commit_to_present_ms && std::isfinite(*commit_to_present_ms) &&
+          *commit_to_present_ms >= 0) {
+        ++commit_to_present_samples;
+        commit_to_present_total_ms += *commit_to_present_ms;
+        commit_to_present_max_ms =
+            std::max(commit_to_present_max_ms, *commit_to_present_ms);
       }
     }
 
     double Average() const { return samples ? total_ms / samples : 0; }
     double Spread() const { return samples ? (max_ms - min_ms) : 0; }
+    double ProcessingAverage() const {
+      return processing_samples ? processing_total_ms / processing_samples : 0;
+    }
     double RecvToPresentAverage() const {
       return recv_to_present_samples
                  ? recv_to_present_total_ms / recv_to_present_samples
+                 : 0;
+    }
+    double CommitToPresentAverage() const {
+      return commit_to_present_samples
+                 ? commit_to_present_total_ms / commit_to_present_samples
                  : 0;
     }
   };
@@ -320,18 +364,29 @@ class VideoLatencyStats
       }
     }
     if (!frame.capture_valid || ms < 0 || ms > 5000) return;
+    std::optional<double> recv_to_present_ms;
+    if (frame.received_time != Clock::time_point{} &&
+        now >= frame.received_time) {
+      recv_to_present_ms =
+          std::chrono::duration<double, std::milli>(now - frame.received_time)
+              .count();
+    }
+    std::optional<double> commit_to_present_ms;
+    if (const auto committed_at = FindCommittedTimeLocked(frame.id);
+        committed_at && now >= *committed_at) {
+      commit_to_present_ms =
+          std::chrono::duration<double, std::milli>(now - *committed_at)
+              .count();
+    }
+    const std::optional<double> processing_ms =
+        recv_to_present_ms
+            ? std::optional<double>(std::max(0.0, ms - *recv_to_present_ms))
+            : std::nullopt;
     if (gap_tracking_enabled_ && frame.id > gap_min_frame_id_) {
       const size_t bucket = estimated ? 1 : 0;
       if (frame.id > latency_window_last_id_[bucket]) {
-        std::optional<double> recv_to_present_ms;
-        if (frame.received_time != Clock::time_point{} &&
-            now >= frame.received_time) {
-          recv_to_present_ms =
-              std::chrono::duration<double, std::milli>(
-                  now - frame.received_time)
-                  .count();
-        }
-        latency_windows_[bucket].Add(ms, recv_to_present_ms);
+        latency_windows_[bucket].Add(ms, recv_to_present_ms,
+                                     commit_to_present_ms);
         latency_window_last_id_[bucket] = frame.id;
       }
     }
@@ -345,10 +400,12 @@ class VideoLatencyStats
           samples_.begin(), samples_.end(),
           [&](const Sample& value) { return value.id == frame.id; });
       if (sample == samples_.end() || !sample->estimated) return;
-      *sample = {frame.id, now, ms, false};
+      *sample = {frame.id, now, ms, false, processing_ms, recv_to_present_ms,
+                 commit_to_present_ms};
     } else {
       last_id_ = frame.id;
-      samples_.push_back({frame.id, now, ms, estimated});
+      samples_.push_back({frame.id, now, ms, estimated, processing_ms,
+                          recv_to_present_ms, commit_to_present_ms});
     }
     Prune(now);
   }
@@ -357,23 +414,61 @@ class VideoLatencyStats
     std::lock_guard lock(mutex_);
     Prune(now);
     if (samples_.empty()) return std::nullopt;
-    double presented_sum = 0;
-    double estimated_sum = 0;
-    size_t presented_count = 0;
+    struct Aggregate {
+      double e2e_sum = 0;
+      size_t count = 0;
+      double processing_sum = 0;
+      double recv_to_present_sum = 0;
+      size_t recv_to_present_count = 0;
+      double commit_to_present_sum = 0;
+      size_t commit_to_present_count = 0;
+      void Add(const Sample& sample) {
+        e2e_sum += sample.ms;
+        ++count;
+        if (sample.recv_to_present_ms) {
+          recv_to_present_sum += *sample.recv_to_present_ms;
+          processing_sum += sample.processing_ms.value_or(
+              std::max(0.0, sample.ms - *sample.recv_to_present_ms));
+          ++recv_to_present_count;
+        }
+        if (sample.commit_to_present_ms) {
+          commit_to_present_sum += *sample.commit_to_present_ms;
+          ++commit_to_present_count;
+        }
+      }
+      Snapshot Build(bool estimated_flag) const {
+        Snapshot snap{};
+        snap.average_ms = count ? e2e_sum / count : 0;
+        snap.samples = count;
+        snap.estimated = estimated_flag;
+        snap.processing_average_ms =
+            recv_to_present_count ? processing_sum / recv_to_present_count : 0;
+        snap.recv_to_present_average_ms =
+            recv_to_present_count ? recv_to_present_sum / recv_to_present_count
+                                  : 0;
+        snap.commit_to_present_average_ms =
+            commit_to_present_count
+                ? commit_to_present_sum / commit_to_present_count
+                : 0;
+        snap.recv_to_present_samples = recv_to_present_count;
+        snap.commit_to_present_samples = commit_to_present_count;
+        return snap;
+      }
+    };
+    Aggregate presented;
+    Aggregate estimated;
     for (const auto& sample : samples_) {
       if (sample.estimated) {
-        estimated_sum += sample.ms;
+        estimated.Add(sample);
       } else {
-        presented_sum += sample.ms;
-        ++presented_count;
+        presented.Add(sample);
       }
     }
     // Prefer actual presentations in the rolling window. Do not mix GPU and
     // screen endpoints, or let the newest not-yet-presented frame force an
     // otherwise precise measurement to be labelled approximate.
-    if (presented_count != 0)
-      return Snapshot{presented_sum / presented_count, presented_count, false};
-    return Snapshot{estimated_sum / samples_.size(), samples_.size(), true};
+    if (presented.count != 0) return presented.Build(false);
+    return estimated.Build(true);
   }
 
   std::optional<DiagnosticsSnapshot> Reset(Clock::time_point now = Clock::now()) {
@@ -388,6 +483,7 @@ class VideoLatencyStats
     latency_window_last_id_ = {};
     last_jitter_info_log_ = {};
     pipeline_ = {};
+    committed_times_ = {};
     last_received_time_.reset();
     return tail;
   }
@@ -432,8 +528,26 @@ class VideoLatencyStats
     return result;
   }
 
+  void RecordCommittedTimeLocked(uint64_t frame_id, Clock::time_point now) {
+    if (frame_id == 0 || frame_id > issued_id_) return;
+    auto& slot = committed_times_[frame_id % committed_times_.size()];
+    if (slot.id > frame_id || slot.id == frame_id) return;
+    slot = {frame_id, now};
+  }
+
+  std::optional<Clock::time_point> FindCommittedTimeLocked(
+      uint64_t frame_id) const {
+    if (frame_id == 0) return std::nullopt;
+    const auto& slot = committed_times_[frame_id % committed_times_.size()];
+    if (slot.id != frame_id) return std::nullopt;
+    return slot.committed_at;
+  }
+
   void RecordStageLocked(const VideoLatencyFrame& frame, VideoFrameStage stage,
                          Clock::time_point now, double drawable_wait_ms) {
+    if (stage == VideoFrameStage::committed) {
+      RecordCommittedTimeLocked(frame.id, now);
+    }
     if (!gap_tracking_enabled_ || frame.id <= gap_min_frame_id_ ||
         frame.id > issued_id_) return;
     const auto index = static_cast<size_t>(stage);
@@ -510,6 +624,13 @@ class VideoLatencyStats
     Clock::time_point time;
     double ms;
     bool estimated;
+    std::optional<double> processing_ms;
+    std::optional<double> recv_to_present_ms;
+    std::optional<double> commit_to_present_ms;
+  };
+  struct CommittedTimeSlot {
+    uint64_t id = 0;
+    Clock::time_point committed_at{};
   };
   struct FrameGapState {
     uint64_t last_id = 0;
@@ -535,6 +656,7 @@ class VideoLatencyStats
     std::optional<Clock::time_point> accepted_at;
   };
   std::array<PipelineIdentity, 1024> pipeline_seen_{};
+  std::array<CommittedTimeSlot, 1024> committed_times_{};
   Clock::time_point diagnostic_window_started_{};
 };
 

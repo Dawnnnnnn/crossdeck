@@ -85,11 +85,14 @@ class DxgiNv12Frames {
   friend class DxgiNv12Frame;
   friend struct DxgiNv12Scaler;
   Microsoft::WRL::ComPtr<DxgiNv12Frame> Convert(ID3D11Texture2D* texture,
+                                                const D3D11_TEXTURE2D_DESC& desc,
                                                 UINT width, UINT height);
   bool Init(const D3D11_TEXTURE2D_DESC& desc, UINT width, UINT height);
   bool InitBgraShaders();
-  void DrawNv12(const DxgiNv12Frame& slot);
-  HRESULT ProcessFrame(ID3D11Texture2D* texture, const DxgiNv12Frame& slot);
+  bool EnsureCopyFallback(const D3D11_TEXTURE2D_DESC& desc);
+  void DrawNv12(const DxgiNv12Frame& slot, ID3D11ShaderResourceView* bgra_view);
+  HRESULT ProcessFrame(ID3D11Texture2D* texture, const D3D11_TEXTURE2D_DESC& desc,
+                       const DxgiNv12Frame& slot);
   // Scaled and retained textures report to the capture pool that produced them.
   std::shared_ptr<std::atomic_uint> readback_failures_;
   std::shared_ptr<DxgiNv12Scaler> scaler_;
@@ -106,6 +109,8 @@ class DxgiNv12Frames {
   Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader_;
   Microsoft::WRL::ComPtr<ID3D11PixelShader> y_shader_, uv_shader_;
   std::array<Microsoft::WRL::ComPtr<DxgiNv12Frame>, 3> slots_;
+  bool direct_input_supported_ = true;
+  bool direct_input_logged_ = false;
   bool disabled_ = false;
 };
 

@@ -68,6 +68,8 @@ public:
   bool EnsureAttached();
   bool NeedsRedraw() const;
   void OnVisibilityChanged(bool visible);
+  void SetLowLatencyMode(bool enabled);
+  void SetDirectScanoutAllowed(bool allowed);
 
   PresentResult Present(const Frame& frame);
   void Detach();

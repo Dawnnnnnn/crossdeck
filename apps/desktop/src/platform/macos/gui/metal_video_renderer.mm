@@ -90,6 +90,7 @@
 @property(nonatomic, copy) BOOL (^windowLayoutHandler)(NSWindow* window);
 @property(nonatomic, copy) void (^surfaceInvalidationHandler)(void);
 @property(nonatomic, copy) void (^resizeVideoHandler)(NSWindow*);
+@property(nonatomic, copy) void (^willExitFullscreenHandler)(void);
 @property(nonatomic) BOOL windowLayoutPending;
 - (instancetype)initWithWindow:(NSWindow*)window;
 - (crossdesk::MacMetalVideoRenderer::DisplayTabHover)hoveredDisplayTab;
@@ -460,6 +461,10 @@
 }
 
 - (void)windowWillExitFullscreen:(NSNotification*)notification {
+  (void)notification;
+  if (self.willExitFullscreenHandler != nil) {
+    self.willExitFullscreenHandler();
+  }
   // Restore the titlebar fill as the control window shrinks into place.
   _titlebarBackground.alphaValue = 0;
   [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
@@ -741,6 +746,7 @@ struct SharedFrameState {
   double raster_width = 0.0;
   double raster_height = 0.0;
   bool surface_visible = false;
+  bool direct_scanout_active = false;
   bool allow_cached_redraw = true;
   std::string rendered_stream;
   uint64_t rendered_content_generation = 0;
@@ -913,6 +919,7 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
   double raster_width = 0.0;
   double raster_height = 0.0;
   bool visible_at_submit = false;
+  bool direct_scanout = false;
   bool redraw_cached_frame = false;
   int source_width = 0;
   int source_height = 0;
@@ -938,6 +945,7 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     raster_width = frames->raster_width;
     raster_height = frames->raster_height;
     visible_at_submit = frames->surface_visible;
+    direct_scanout = frames->direct_scanout_active;
     layer = frames->metal_layer;
     command_queue = frames->command_queue;
     pipeline = frames->pipeline;
@@ -962,10 +970,20 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     }
   }
 
-  // Keep letterboxing in the compositor. Update drawableSize on the serial
-  // render queue immediately before acquiring the drawable so nextDrawable
-  // always matches the frame aspect ratio without stalling the AppKit thread.
-  if (source_width > 0 && source_height > 0) {
+  // In direct-scanout mode, align drawableSize 1:1 to physical display pixels
+  // so WindowServer can bypass composition and scan out CAMetalLayer directly.
+  // Otherwise keep letterboxing in the compositor and match source aspect ratio.
+  if (direct_scanout) {
+    const CGSize size = CGSizeMake(
+        std::max<CGFloat>(1.0, std::round(raster_width)),
+        std::max<CGFloat>(1.0, std::round(raster_height)));
+    if (!CGSizeEqualToSize(layer.drawableSize, size)) {
+      [CATransaction begin];
+      [CATransaction setDisableActions:YES];
+      layer.drawableSize = size;
+      [CATransaction commit];
+    }
+  } else if (source_width > 0 && source_height > 0) {
     const CGFloat scale = std::min<CGFloat>(
         {1.0, raster_width / source_width, raster_height / source_height});
     const CGSize size = CGSizeMake(
@@ -1017,11 +1035,12 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     if (epoch != frames->render_epoch || !frames->attached) {
       return;
     }
-    // Discard/reselect, window resize, backing-scale change, or surface
-    // invalidation can stale the drawable while nextDrawable was running.
+    // Discard/reselect, window resize, backing-scale change, scanout toggle,
+    // or surface invalidation can stale the drawable while nextDrawable ran.
     if (frames->selected_stream != remote_id ||
         frames->content_generation != content_generation ||
-        frames->geometry_generation != geometry_generation) {
+        frames->geometry_generation != geometry_generation ||
+        frames->direct_scanout_active != direct_scanout) {
       frames->native_surface_needs_redraw->store(true, std::memory_order_release);
       frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
       retry_epoch = frames->TryScheduleLocked(true);
@@ -1116,16 +1135,36 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     return;
   }
 
+  MTLViewport direct_viewport{};
+  bool use_direct_viewport = false;
+  bool full_drawable_opaque_cover = true;
+  if (direct_scanout) {
+    const double drawable_w = static_cast<double>(drawable.texture.width);
+    const double drawable_h = static_cast<double>(drawable.texture.height);
+    if (drawable_w >= 1.0 && drawable_h >= 1.0 &&
+        source_width > 0 && source_height > 0) {
+      const double scale = std::min(drawable_w / source_width,
+                                    drawable_h / source_height);
+      const double vp_w = std::clamp(std::round(source_width * scale), 1.0, drawable_w);
+      const double vp_h = std::clamp(std::round(source_height * scale), 1.0, drawable_h);
+      const double vp_x = std::floor((drawable_w - vp_w) * 0.5);
+      const double vp_y = std::floor((drawable_h - vp_h) * 0.5);
+      direct_viewport = {vp_x, vp_y, vp_w, vp_h, 0.0, 1.0};
+      use_direct_viewport = true;
+      full_drawable_opaque_cover =
+          vp_x <= 0.0 && vp_y <= 0.0 && vp_w >= drawable_w && vp_h >= drawable_h;
+    }
+  }
+
   MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
   pass.colorAttachments[0].texture = drawable.texture;
-  // The full-NDC opaque triangle strip overwrites every pixel of the drawable
-  // (letterboxing is composited outside the drawable via kCAGravityResizeAspect),
-  // so MTLLoadActionDontCare avoids redundant TBDR clear bandwidth.
-  constexpr bool kFullDrawableOpaqueCover = true;
+  // When the opaque triangle strip covers every pixel of the drawable,
+  // MTLLoadActionDontCare avoids redundant TBDR clear bandwidth. In direct
+  // scanout mode with letterboxing, clear the exposed border bars to black.
   pass.colorAttachments[0].loadAction =
-      kFullDrawableOpaqueCover ? MTLLoadActionDontCare : MTLLoadActionClear;
+      full_drawable_opaque_cover ? MTLLoadActionDontCare : MTLLoadActionClear;
   pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-  if (!kFullDrawableOpaqueCover) {
+  if (!full_drawable_opaque_cover) {
     pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
   }
 
@@ -1143,6 +1182,10 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
       frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
     }
     return;
+  }
+
+  if (use_direct_viewport) {
+    [encoder setViewport:direct_viewport];
   }
 
   // Leave native-size and reduced video unchanged. Fade the filter in
@@ -1409,7 +1452,11 @@ struct MacMetalVideoRenderer::Impl {
   NSLayoutConstraint* video_top = nil;
   NSTitlebarAccessoryViewController* title_accessory_controller = nil;
   CAMetalLayer* metal_layer = nil;
+  NSMutableArray<CALayer*>* hidden_slint_layers = nil;
   double last_top_inset_points = 0.0;
+  bool main_window_attached = true;
+  bool direct_scanout_active = false;
+  std::atomic<bool> direct_scanout_allowed{false};
   std::atomic<bool> attached{false};
   std::atomic<bool> native_path_logged{false};
   std::atomic<bool> native_fallback_logged{false};
@@ -1520,6 +1567,7 @@ struct MacMetalVideoRenderer::Impl {
 
   void DetachViews() {
     @autoreleasepool {
+      ApplyDirectScanoutOnMainThread(false);
       attached.store(false, std::memory_order_release);
       if (frames) {
         std::lock_guard lock(frames->mutex);
@@ -1530,6 +1578,7 @@ struct MacMetalVideoRenderer::Impl {
         frames->metal_layer = nil;
         frames->notify_ui = {};
         frames->surface_visible = false;
+        frames->direct_scanout_active = false;
         frames->raster_width = 0.0;
         frames->raster_height = 0.0;
         frames->rendered_stream.clear();
@@ -1549,6 +1598,7 @@ struct MacMetalVideoRenderer::Impl {
             title_accessory_controller.view);
         title.resizeVideoHandler = nil;
         title.surfaceInvalidationHandler = nil;
+        title.willExitFullscreenHandler = nil;
       }
       if (video_view != nil) {
         [video_view removeFromSuperview];
@@ -1573,12 +1623,15 @@ struct MacMetalVideoRenderer::Impl {
       video_view = nil;
       slint_view = nil;
       metal_layer = nil;
+      hidden_slint_layers = nil;
+      main_window_attached = true;
+      direct_scanout_active = false;
       last_top_inset_points = 0.0;
     }
   }
 
   bool RestoreVideoViewOrder() {
-    if (slint_view == nil || video_view == nil) {
+    if (!main_window_attached || slint_view == nil || video_view == nil) {
       return false;
     }
     NSView* parent = slint_view.superview;
@@ -1589,6 +1642,19 @@ struct MacMetalVideoRenderer::Impl {
     NSArray<NSView*>* siblings = parent.subviews;
     const NSUInteger video_index = [siblings indexOfObjectIdenticalTo:video_view];
     const NSUInteger slint_index = [siblings indexOfObjectIdenticalTo:slint_view];
+    if (direct_scanout_active) {
+      if (video_index != NSNotFound && slint_index != NSNotFound &&
+          slint_index + 1 == video_index) {
+        return false;
+      }
+      // CrossDeskMetalVideoView::hitTest returns nil so placing it above
+      // slint_view keeps all mouse/keyboard input on slint_view while removing
+      // any overlay layer above the direct-scanout CAMetalLayer.
+      [parent addSubview:video_view
+              positioned:NSWindowAbove
+              relativeTo:slint_view];
+      return true;
+    }
     if (video_index != NSNotFound && slint_index != NSNotFound &&
         video_index + 1 == slint_index) {
       return false;
@@ -1603,6 +1669,105 @@ struct MacMetalVideoRenderer::Impl {
     return true;
   }
 
+  bool HideSlintOverlayLayers() {
+    if (slint_view == nil || slint_view.layer == nil) return false;
+    if (hidden_slint_layers == nil) {
+      hidden_slint_layers = [NSMutableArray array];
+    }
+    bool hid_any = false;
+    for (CALayer* layer in slint_view.layer.sublayers) {
+      if (layer == metal_layer || layer == video_view.layer) continue;
+      if ([layer isKindOfClass:CAMetalLayer.class] && !layer.hidden) {
+        layer.hidden = YES;
+        if (![hidden_slint_layers containsObject:layer]) {
+          [hidden_slint_layers addObject:layer];
+        }
+        hid_any = true;
+      }
+    }
+    return hid_any;
+  }
+
+  bool ComputeDirectScanoutEligible(double top_inset_points) const {
+    if (!direct_scanout_allowed.load(std::memory_order_acquire)) return false;
+    if (slint_view == nil || video_view == nil || metal_layer == nil) return false;
+    NSWindow* window = slint_view.window;
+    if (window == nil ||
+        (window.styleMask & NSWindowStyleMaskFullScreen) == 0) {
+      return false;
+    }
+    if (IsStreamWindowFullscreenTransitioning((__bridge void*)slint_view)) {
+      return false;
+    }
+    if (!IsSurfaceVisibleOnMainThread() || top_inset_points > 0.5) return false;
+    const NSSize content = window.contentView.bounds.size;
+    bool transitioning = false;
+    const CGFloat transition_inset = StreamWindowVideoTransitionInset(
+        (__bridge void*)video_view, content.width, content.height, &transitioning);
+    if (transitioning || std::abs(transition_inset) > 0.5) return false;
+    return content.width >= 1.0 && content.height >= 1.0;
+  }
+
+  bool ApplyDirectScanoutOnMainThread(bool enable) {
+    if (enable == direct_scanout_active) {
+      if (enable) {
+        bool adjusted = false;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        adjusted |= HideSlintOverlayLayers();
+        adjusted |= RestoreVideoViewOrder();
+        if (!main_window_attached && video_view != nil &&
+            video_view.layer.zPosition != 1) {
+          video_view.layer.zPosition = 1;
+          adjusted = true;
+        }
+        [CATransaction commit];
+        return adjusted;
+      }
+      return false;
+    }
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (enable) {
+      HideSlintOverlayLayers();
+      direct_scanout_active = true;
+      if (main_window_attached) {
+        RestoreVideoViewOrder();
+      } else if (video_view != nil) {
+        video_view.layer.zPosition = 1;
+      }
+      if (metal_layer != nil) {
+        metal_layer.contentsGravity = kCAGravityResize;
+        metal_layer.opaque = YES;
+        metal_layer.framebufferOnly = YES;
+        metal_layer.displaySyncEnabled = NO;
+        metal_layer.presentsWithTransaction = NO;
+      }
+      LOG_INFO("macOS Metal Direct-to-Display scanout enabled");
+    } else {
+      direct_scanout_active = false;
+      for (CALayer* layer in hidden_slint_layers) {
+        layer.hidden = NO;
+      }
+      [hidden_slint_layers removeAllObjects];
+      if (main_window_attached) {
+        RestoreVideoViewOrder();
+      } else if (video_view != nil) {
+        video_view.layer.zPosition = -1;
+      }
+      if (metal_layer != nil) {
+        metal_layer.contentsGravity = kCAGravityResizeAspect;
+      }
+      if (slint_view != nil) {
+        slint_view.needsDisplay = YES;
+      }
+      LOG_INFO("macOS Metal Direct-to-Display scanout disabled");
+    }
+    [CATransaction commit];
+    return true;
+  }
+
   CGSize UpdateVideoGeometry(double top_inset_points, bool* changed = nullptr) {
     last_top_inset_points = top_inset_points;
     if (changed) *changed = false;
@@ -1613,8 +1778,8 @@ struct MacMetalVideoRenderer::Impl {
     if (parent == nil) {
       return CGSizeZero;
     }
-    bool geometry_dirty = RestoreVideoViewOrder();
 
+    bool geometry_dirty = false;
     const CGFloat inset = std::clamp<CGFloat>(
         top_inset_points, 0.0, NSHeight(slint_view.bounds));
     if (video_top.constant != inset) {
@@ -1622,6 +1787,11 @@ struct MacMetalVideoRenderer::Impl {
       [parent layoutSubtreeIfNeeded];
       geometry_dirty = true;
     }
+
+    const bool want_direct_scanout =
+        ComputeDirectScanoutEligible(top_inset_points);
+    geometry_dirty |= ApplyDirectScanoutOnMainThread(want_direct_scanout);
+    geometry_dirty |= RestoreVideoViewOrder();
 
     const CGFloat scale = std::max<CGFloat>(
         1.0, slint_view.window ? slint_view.window.backingScaleFactor : 1.0);
@@ -1702,6 +1872,56 @@ void MacMetalVideoRenderer::DiscardStream(std::string_view remote_id) {
     }
   }
   DispatchRender(impl_->frames, dispatch_epoch);
+}
+
+void MacMetalVideoRenderer::SetDirectScanoutAllowed(bool allowed) {
+  if (!impl_) return;
+  const bool previous =
+      impl_->direct_scanout_allowed.exchange(allowed, std::memory_order_acq_rel);
+  if (!IsAttached()) return;
+  if (previous == allowed) {
+    if (![NSThread isMainThread]) return;
+    if (!allowed && !impl_->direct_scanout_active) return;
+    if (allowed && impl_->direct_scanout_active) return;
+  }
+
+  @autoreleasepool {
+    if ([NSThread isMainThread]) {
+      bool geometry_dirty = false;
+      const CGSize raster_limit = impl_->UpdateVideoGeometry(
+          impl_->last_top_inset_points, &geometry_dirty);
+      const bool active = impl_->direct_scanout_active;
+      uint64_t dispatch_epoch = 0;
+      std::function<void()> notify;
+      {
+        std::lock_guard lock(impl_->frames->mutex);
+        const bool mode_changed =
+            impl_->frames->direct_scanout_active != active;
+        impl_->frames->direct_scanout_active = active;
+        impl_->frames->raster_width = raster_limit.width;
+        impl_->frames->raster_height = raster_limit.height;
+        if (geometry_dirty || mode_changed) {
+          ++impl_->frames->geometry_generation;
+          impl_->frames->native_surface_needs_redraw->store(
+              true, std::memory_order_release);
+          dispatch_epoch = impl_->frames->TryScheduleLocked(true);
+          notify = impl_->frames->notify_ui;
+        }
+      }
+      DispatchRender(impl_->frames, dispatch_epoch);
+      if (notify) notify();
+      return;
+    }
+
+    std::function<void()> notify;
+    {
+      std::lock_guard lock(impl_->frames->mutex);
+      impl_->frames->native_surface_needs_redraw->store(
+          true, std::memory_order_release);
+      notify = impl_->frames->notify_ui;
+    }
+    if (notify) notify();
+  }
 }
 
 MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNv12(std::string_view remote_id,
@@ -1947,6 +2167,7 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
     if (!has_metal_overlay) return false;
 
     impl_->DetachViews();
+    impl_->main_window_attached = main_window;
     if (main_window) ConfigureStreamWindowChrome(window);
     impl_->slint_view = requested_view;
     impl_->slint_view.wantsLayer = YES;
@@ -2002,6 +2223,27 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
         }
         if (notify) notify();
       };
+      title_view.willExitFullscreenHandler = ^{
+        // Restore any hidden Slint overlay layers immediately before AppKit
+        // runs the fullscreen exit animation.
+        const bool restored = impl_->ApplyDirectScanoutOnMainThread(false);
+        uint64_t dispatch_epoch = 0;
+        std::function<void()> notify;
+        {
+          std::lock_guard lock(frames->mutex);
+          if (restored || frames->direct_scanout_active) {
+            frames->direct_scanout_active = false;
+            ++frames->geometry_generation;
+            frames->allow_cached_redraw = true;
+            frames->native_surface_needs_redraw->store(
+                true, std::memory_order_release);
+            dispatch_epoch = frames->TryScheduleLocked(true);
+            notify = frames->notify_ui;
+          }
+        }
+        DispatchRender(frames, dispatch_epoch);
+        if (notify) notify();
+      };
       title_view.resizeVideoHandler = ^(NSWindow* resized_window) {
         // Native zoom runs a nested AppKit loop. Update geometry on the main
         // thread and trigger an async render without blocking AppKit.
@@ -2010,13 +2252,15 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
         bool geometry_dirty = false;
         const CGSize raster_limit = impl_->UpdateVideoGeometry(
             impl_->last_top_inset_points, &geometry_dirty);
+        const bool direct_scanout = impl_->direct_scanout_active;
         uint64_t dispatch_epoch = 0;
         {
           std::lock_guard lock(impl_->frames->mutex);
           if (impl_->frames->rendered_stream.empty()) return;
           const bool size_changed =
               std::abs(impl_->frames->raster_width - raster_limit.width) >= 1.0 ||
-              std::abs(impl_->frames->raster_height - raster_limit.height) >= 1.0;
+              std::abs(impl_->frames->raster_height - raster_limit.height) >= 1.0 ||
+              impl_->frames->direct_scanout_active != direct_scanout;
           if (geometry_dirty || size_changed) {
             ++impl_->frames->geometry_generation;
             impl_->frames->native_surface_needs_redraw->store(
@@ -2025,6 +2269,7 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
           impl_->frames->raster_width = raster_limit.width;
           impl_->frames->raster_height = raster_limit.height;
           impl_->frames->surface_visible = true;
+          impl_->frames->direct_scanout_active = direct_scanout;
           dispatch_epoch = impl_->frames->TryScheduleLocked(false);
         }
         DispatchRender(impl_->frames, dispatch_epoch);
@@ -2033,6 +2278,7 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
     impl_->RestoreVideoViewOrder();
     const CGSize raster_limit = impl_->UpdateVideoGeometry(0.0);
     const bool visible = impl_->IsSurfaceVisibleOnMainThread();
+    const bool direct_scanout = impl_->direct_scanout_active;
     const bool attached = impl_->video_view.superview != nil;
     uint64_t dispatch_epoch = 0;
     {
@@ -2046,6 +2292,7 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
       impl_->frames->raster_width = raster_limit.width;
       impl_->frames->raster_height = raster_limit.height;
       impl_->frames->surface_visible = visible;
+      impl_->frames->direct_scanout_active = direct_scanout;
       impl_->frames->native_surface_needs_redraw->store(true, std::memory_order_release);
       dispatch_epoch = impl_->frames->TryScheduleLocked(true);
     }
@@ -2117,6 +2364,7 @@ MacMetalVideoRenderer::RenderOutcome MacMetalVideoRenderer::RenderLatest(
     const CGSize raster_limit =
         impl_->UpdateVideoGeometry(top_inset_points, &geometry_dirty);
     const bool visible = impl_->IsSurfaceVisibleOnMainThread();
+    const bool direct_scanout = impl_->direct_scanout_active;
     uint64_t dispatch_epoch = 0;
     RenderOutcome outcome{RenderResult::idle};
     {
@@ -2125,10 +2373,12 @@ MacMetalVideoRenderer::RenderOutcome MacMetalVideoRenderer::RenderLatest(
           geometry_dirty ||
           std::abs(impl_->frames->raster_width - raster_limit.width) >= 1.0 ||
           std::abs(impl_->frames->raster_height - raster_limit.height) >= 1.0 ||
+          impl_->frames->direct_scanout_active != direct_scanout ||
           (!impl_->frames->surface_visible && visible);
       impl_->frames->raster_width = raster_limit.width;
       impl_->frames->raster_height = raster_limit.height;
       impl_->frames->surface_visible = visible;
+      impl_->frames->direct_scanout_active = direct_scanout;
       if (geometry_changed) {
         ++impl_->frames->geometry_generation;
         impl_->frames->native_surface_needs_redraw->store(

@@ -70,6 +70,19 @@ inline uint32_t CeilDurationToMs(std::chrono::nanoseconds remaining) {
 // Check control requests, software cursor changes and demand between waits.
 inline constexpr uint32_t kDxgiMaxAcquireTimeoutMs = 16;
 inline constexpr uint32_t kDxgiPendingReadbackRetryMs = 1;
+// Small post-VSync settle margin used only when anchoring to a real
+// LastPresentTime across multi-refresh steps (e.g. 119.88Hz@60fps) so slight
+// timer earliness or fractional refresh rates do not grab the previous VSync.
+inline constexpr std::chrono::microseconds kDxgiMultiRefreshSettleMargin{500};
+
+inline int ComputeDxgiRefreshStep(int target_fps, int display_refresh_hz) {
+  const int clamped_fps = (std::clamp)(target_fps > 0 ? target_fps : 30, 1, 1000);
+  if (display_refresh_hz <= 0 || clamped_fps >= display_refresh_hz) return 1;
+  // Add a +2 Hz tolerance so Windows' truncated integer refresh reports
+  // (e.g. 119 Hz for 119.88 Hz, 239 Hz for 239.76 Hz) map to their exact
+  // integer VSync divisor instead of falling back to 1x refresh.
+  return (std::max)(1, (display_refresh_hz + 2) / clamped_fps);
+}
 
 inline DxgiPacePlan ComputeDxgiPacePlan(DxgiAcquireOutcome last_outcome,
                                         int target_fps,
@@ -99,20 +112,79 @@ inline DxgiPacePlan ComputeDxgiPacePlan(DxgiAcquireOutcome last_outcome,
     }
 
     case DxgiAcquireOutcome::kPresented:
-      // When streaming at or above the output's native refresh rate (e.g.
-      // 60 Hz @ 60 fps or 144 Hz @ 144 fps), let DWM VSync pace frames via
-      // blocking AcquireNextFrame while keeping an 85% min-interval guard
-      // against misbehaving virtual display drivers.
-      if (display_refresh_hz > 0 && clamped_fps >= display_refresh_hz) {
-        return {DxgiPaceMode::kMinInterval, frame_interval * 85 / 100};
+      if (display_refresh_hz > 0) {
+        // When streaming at or above the output's native refresh rate (e.g.
+        // 60 Hz @ 60 fps or 144 Hz @ 144 fps), let DWM VSync pace frames via
+        // blocking AcquireNextFrame while keeping an 85% min-interval guard
+        // against misbehaving virtual display drivers.
+        if (clamped_fps >= display_refresh_hz) {
+          return {DxgiPaceMode::kMinInterval, frame_interval * 85 / 100};
+        }
+        // On higher-refresh outputs (e.g. 75/120/144/240 Hz at 60 fps), stay
+        // phase-aligned to native display refreshes via kMinInterval instead
+        // of sleeping a free-running full frame interval (which drifts against
+        // VSync and stalls frames by 0..1/refresh_hz).
+        const auto refresh_interval =
+            std::chrono::nanoseconds(1000000000LL / display_refresh_hz);
+        const int refresh_step =
+            ComputeDxgiRefreshStep(clamped_fps, display_refresh_hz);
+        if (refresh_step <= 1) {
+          // Nearby refresh rate (e.g. 75 Hz @ 60 fps, 144 Hz @ 120 fps):
+          // enter blocking AcquireNextFrame just before the next native VSync.
+          return {DxgiPaceMode::kMinInterval, refresh_interval * 85 / 100};
+        }
+        // Multi-refresh divisor (e.g. 120/144/240 Hz @ 60 fps): wake on an
+        // integer multiple of the display's native refresh cadence.
+        return {DxgiPaceMode::kMinInterval, refresh_interval * refresh_step};
       }
-      // On higher-refresh displays capped to a lower stream fps (e.g.
-      // 144 Hz @ 60 fps) or unknown refresh rates, wait a full frame interval
-      // so DXGI coalesces intermediate updates and never drops a final scroll
-      // present.
+      // When the output refresh rate is unknown, fall back to full-frame
+      // pacing so DXGI coalesces intermediate updates cleanly.
       return {DxgiPaceMode::kFullFrame, frame_interval};
   }
   return {DxgiPaceMode::kNone, std::chrono::nanoseconds::zero()};
+}
+
+// Anchors the pacing timestamp to DXGI's real DWM present QPC timestamp when
+// valid, eliminating phase drift between the capture loop and display VSync.
+inline std::chrono::steady_clock::time_point ComputeDxgiPresentAnchor(
+    std::chrono::steady_clock::time_point acquire_time, int64_t present_qpc,
+    int64_t now_qpc, int64_t qpc_freq, int target_fps,
+    bool* anchored = nullptr) {
+  if (anchored) *anchored = false;
+  if (present_qpc <= 0 || qpc_freq <= 0 || now_qpc < present_qpc) {
+    return acquire_time;
+  }
+  const int64_t delta_ticks = now_qpc - present_qpc;
+  const int64_t whole_sec = delta_ticks / qpc_freq;
+  if (whole_sec > 1) return acquire_time;
+  const int64_t rem_ticks = delta_ticks % qpc_freq;
+  const int64_t age_ns =
+      whole_sec * 1000000000LL + (rem_ticks * 1000000000LL) / qpc_freq;
+  const int clamped_fps = (std::clamp)(target_fps > 0 ? target_fps : 30, 1, 1000);
+  const int64_t max_valid_age_ns = 1000000000LL / clamped_fps;
+  if (age_ns < 0 || age_ns > max_valid_age_ns) return acquire_time;
+  if (anchored) *anchored = true;
+  return acquire_time - std::chrono::nanoseconds(age_ns);
+}
+
+// Computes the wake deadline for kMinInterval pacing. When anchored to a real
+// VSync timestamp across a multi-refresh divisor, add a tiny settle margin so
+// the target VSync has already landed and coalesced any intermediate present.
+inline std::chrono::steady_clock::time_point ComputeDxgiMinIntervalDeadline(
+    std::chrono::steady_clock::time_point last_sample, bool sample_anchored,
+    const DxgiPacePlan& pace_plan, int target_fps, int display_refresh_hz) {
+  auto deadline = last_sample + pace_plan.min_interval;
+  if (sample_anchored && display_refresh_hz > 0 &&
+      ComputeDxgiRefreshStep(target_fps, display_refresh_hz) >= 2) {
+    const auto refresh_interval =
+        std::chrono::nanoseconds(1000000000LL / display_refresh_hz);
+    const auto settle = (std::min)(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            kDxgiMultiRefreshSettleMargin),
+        refresh_interval / 4);
+    deadline += settle;
+  }
+  return deadline;
 }
 
 // Returns the short wait before retrying a non-blocking staging Map while

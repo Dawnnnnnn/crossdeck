@@ -147,6 +147,9 @@ int ScreenCapturerDxgi::Destroy() {
     nv12_width_ = 0;
     nv12_height_ = 0;
   }
+  clean_argb_.clear();
+  clean_argb_width_ = 0;
+  clean_argb_height_ = 0;
   return 0;
 }
 
@@ -566,11 +569,15 @@ void ScreenCapturerDxgi::CaptureLoop() {
   ScopedWindowsPhysicalCoordinates physical_coordinates;
   CursorFrameCompositor cursor_compositor;
   CaptureFramePacer pacer;
+  LARGE_INTEGER qpc_freq{};
+  QueryPerformanceFrequency(&qpc_freq);
   CaptureFramePacer::Clock::time_point last_sample{};
+  bool last_sample_anchored = false;
   DxgiAcquireOutcome last_outcome = DxgiAcquireOutcome::kNone;
   int sample_fps = 0;
   bool cached_frame_valid = false;
   bool cached_cursor_embedded = false;
+  bool clean_cpu_from_gpu = false;
   FrameCursor cached_cursor;
   Microsoft::WRL::ComPtr<DxgiNv12Frame> cached_gpu;
   auto cpu_pool = CapturedNv12FramePool::Create();
@@ -643,8 +650,11 @@ void ScreenCapturerDxgi::CaptureLoop() {
     if (paused_) {
       cached_gpu.Reset();
       cached_cpu.reset();
+      clean_cpu_from_gpu = false;
+      clean_argb_width_ = clean_argb_height_ = 0;
       cached_frame_valid = false;
       last_sample = {};
+      last_sample_anchored = false;
       last_outcome = DxgiAcquireOutcome::kNone;
       pacer.Reset();
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -657,16 +667,17 @@ void ScreenCapturerDxgi::CaptureLoop() {
       sample_fps = fps;
       LOG_INFO("DXGI: sampling desktop at {} fps", fps);
     }
-    // Leave desktop updates pending in DXGI while capping high-refresh outputs,
-    // and let blocking AcquireNextFrame phase-lock to DWM VSync when idle or
-    // streaming at native refresh.
-    const auto pace_plan = ComputeDxgiPacePlan(
-        last_outcome, fps, display_refresh_hz_.load(std::memory_order_relaxed));
+    const int refresh_hz = display_refresh_hz_.load(std::memory_order_relaxed);
+    // Align capture wakeups to native display refreshes (including high-refresh
+    // outputs capped to 60 fps) so AcquireNextFrame does not drift out of phase
+    // with DWM VSync.
+    const auto pace_plan = ComputeDxgiPacePlan(last_outcome, fps, refresh_hz);
     if (last_sample != CaptureFramePacer::Clock::time_point{}) {
       if (pace_plan.mode == DxgiPaceMode::kFullFrame) {
         pacer.Wait(last_sample, fps);
       } else if (pace_plan.mode == DxgiPaceMode::kMinInterval) {
-        pacer.WaitUntil(last_sample + pace_plan.min_interval);
+        pacer.WaitUntil(ComputeDxgiMinIntervalDeadline(
+            last_sample, last_sample_anchored, pace_plan, fps, refresh_hz));
       } else {
         pacer.Reset();
       }
@@ -687,10 +698,13 @@ void ScreenCapturerDxgi::CaptureLoop() {
       cached_generation = duplication_generation_;
       cached_gpu.Reset();
       cached_cpu.reset();
+      clean_cpu_from_gpu = false;
+      clean_argb_width_ = clean_argb_height_ = 0;
       cached_frame_valid = false;
       last_desktop_cursor_embedded.reset();
       cursor_probe_deadline.reset();
       last_sample = {};
+      last_sample_anchored = false;
       last_outcome = DxgiAcquireOutcome::kNone;
       pacer.Reset();
     }
@@ -730,7 +744,10 @@ void ScreenCapturerDxgi::CaptureLoop() {
       if (changed || refresh || hdr_changed || recover_frames ||
           (!duplication_ && RequestedFallback() == ScreenCaptureMethod::Auto)) {
         cached_frame_valid = false;
+        clean_cpu_from_gpu = false;
+        clean_argb_width_ = clean_argb_height_ = 0;
         last_sample = {};
+        last_sample_anchored = false;
         last_outcome = DxgiAcquireOutcome::kNone;
         pacer.Reset();
         if (recover_frames && cpu_readback_monitors_.insert(selected).second) {
@@ -765,7 +782,10 @@ void ScreenCapturerDxgi::CaptureLoop() {
     }
     if (!duplication_ || RequestedFallback() != ScreenCaptureMethod::Auto) {
       cached_frame_valid = false;
+      clean_cpu_from_gpu = false;
+      clean_argb_width_ = clean_argb_height_ = 0;
       last_sample = {};
+      last_sample_anchored = false;
       last_outcome = DxgiAcquireOutcome::kNone;
       pacer.Reset();
       capture_lock.unlock();
@@ -824,6 +844,8 @@ void ScreenCapturerDxgi::CaptureLoop() {
       cached_frame_valid = SUCCEEDED(hr);
       if (cached_frame_valid) {
         const bool cursor_refresh = slot.cursor_refresh;
+        clean_cpu_from_gpu = false;
+        clean_argb_width_ = clean_argb_height_ = 0;
         cached_cpu.reset();
         publish(cursor, embedded, true);
         return cursor_refresh;
@@ -840,8 +862,9 @@ void ScreenCapturerDxgi::CaptureLoop() {
       const auto& last_read = readback_[1 - read_slot_];
       // Pointer-only updates can change the hardware plane while these desktop
       // pixels stay unchanged. Keep the embedding of the source texture.
-      const auto cursor = read_cursor(cached_gpu ? cached_cursor.already_embedded
-                                                : last_read.cursor_embedded);
+      const auto cursor = read_cursor((cached_gpu || clean_cpu_from_gpu)
+                                          ? cached_cursor.already_embedded
+                                          : last_read.cursor_embedded);
       const bool redraw = !cursor.SameImageAs(cached_cursor) ||
                           (cursor.draw && pointer_shape_changed);
       const bool refresh_pointer = refresh_pointer_.load(std::memory_order_relaxed) &&
@@ -852,19 +875,99 @@ void ScreenCapturerDxgi::CaptureLoop() {
       const auto interval = final_refresh_pending ? kFinalFrameRefreshDelay : kIdleRefreshInterval;
       if (!redraw && !refresh_pointer && !need_cpu && std::chrono::steady_clock::now() - last_delivery < interval)
         return false;
+      const auto materialize_clean_cpu_from_gpu = [&]() -> bool {
+        const auto* desc = cached_gpu ? cached_gpu->Descriptor() : nullptr;
+        if (!desc || !desc->copy_to_nv12) return false;
+        const int w = static_cast<int>(desc->width) & ~1;
+        const int h = static_cast<int>(desc->height) & ~1;
+        if (w <= 0 || h <= 0) return false;
+        const size_t nv12_bytes = static_cast<size_t>(w) * h * 3 / 2;
+        if (!nv12_frame_ || nv12_width_ != w || nv12_height_ != h) {
+          delete[] nv12_frame_;
+          nv12_frame_ = new unsigned char[nv12_bytes];
+          nv12_width_ = w;
+          nv12_height_ = h;
+        }
+        if (desc->copy_to_nv12(desc->owner, nv12_frame_, nv12_bytes) != 0) {
+          return false;
+        }
+        clean_argb_width_ = clean_argb_height_ = 0;
+        return true;
+      };
+      const auto composite_clean_argb = [&](bool* embedded_out) -> bool {
+        if (clean_argb_width_ != nv12_width_ ||
+            clean_argb_height_ != nv12_height_ ||
+            clean_argb_.size() <
+                static_cast<size_t>(nv12_width_) * nv12_height_ * 4) {
+          if (!nv12_frame_ || nv12_width_ <= 0 || nv12_height_ <= 0)
+            return false;
+          clean_argb_.resize(static_cast<size_t>(nv12_width_) * nv12_height_ * 4);
+          if (libyuv::NV12ToARGB(
+                  nv12_frame_, nv12_width_,
+                  nv12_frame_ + static_cast<size_t>(nv12_width_) * nv12_height_,
+                  nv12_width_, clean_argb_.data(), nv12_width_ * 4, nv12_width_,
+                  nv12_height_) != 0) {
+            clean_argb_width_ = clean_argb_height_ = 0;
+            return false;
+          }
+          clean_argb_width_ = nv12_width_;
+          clean_argb_height_ = nv12_height_;
+        }
+        const uint8_t* pixels = clean_argb_.data();
+        const int stride = clean_argb_width_ * 4;
+        *embedded_out = cursor.already_embedded;
+        if (cursor.draw) {
+          const auto& display = display_info_list_[frame_monitor];
+          if (const auto* composited = cursor_compositor.Draw(
+                  pixels, stride, clean_argb_width_, clean_argb_height_,
+                  cursor.info, display.left, display.top)) {
+            pixels = composited;
+            *embedded_out = true;
+          }
+        }
+        return libyuv::ARGBToNV12(
+                   pixels, stride, nv12_frame_, clean_argb_width_,
+                   nv12_frame_ +
+                       static_cast<size_t>(clean_argb_width_) *
+                           clean_argb_height_,
+                   clean_argb_width_, clean_argb_width_,
+                   clean_argb_height_) == 0;
+      };
       if (cached_gpu && ((redraw && cursor.draw) || need_cpu)) {
-        if (!QueueReadback(gpu_frames_->CleanDesktop(), cached_cursor.already_embedded,
-                           redraw || refresh_pointer)) return false;
+        if (ID3D11Texture2D* clean = gpu_frames_->CleanDesktop()) {
+          if (!QueueReadback(clean, cached_cursor.already_embedded,
+                             redraw || refresh_pointer))
+            return false;
+          cached_gpu.Reset();
+          cached_frame_valid = false;
+          return drain_readback();
+        }
+        // Direct zero-copy mode skipped the staging BGRA copy; materialize CPU
+        // pixels on demand from the retained NV12 GPU frame.
+        if (!materialize_clean_cpu_from_gpu()) return false;
         cached_gpu.Reset();
-        cached_frame_valid = false;
-        return drain_readback();
+        cached_cpu.reset();
+        clean_cpu_from_gpu = true;
+        bool embedded = cursor.already_embedded;
+        if ((redraw && cursor.draw) && !composite_clean_argb(&embedded)) {
+          cached_frame_valid = false;
+          clean_cpu_from_gpu = false;
+          return false;
+        }
+        publish(cursor, embedded, redraw || refresh_pointer);
+        return redraw || refresh_pointer;
       }
       bool embedded = cached_cursor_embedded;
       if (!cached_gpu && (redraw || (cursor.draw && !embedded))) {
-        const HRESULT hr = ConvertFrame(last_read.texture.Get(), frame_monitor,
-                                        cursor, &embedded, cursor_compositor);
-        if (FAILED(hr)) {
-          if (hr != DXGI_ERROR_WAS_STILL_DRAWING) cached_frame_valid = false;
+        if (!clean_cpu_from_gpu && last_read.texture) {
+          const HRESULT hr = ConvertFrame(last_read.texture.Get(), frame_monitor,
+                                          cursor, &embedded, cursor_compositor);
+          if (FAILED(hr)) {
+            if (hr != DXGI_ERROR_WAS_STILL_DRAWING) cached_frame_valid = false;
+            return false;
+          }
+        } else if (!composite_clean_argb(&embedded)) {
+          cached_frame_valid = false;
           return false;
         }
         cached_cpu.reset();
@@ -888,6 +991,8 @@ void ScreenCapturerDxgi::CaptureLoop() {
     };
     const auto submit_desktop = [&](ID3D11Texture2D* texture, const FrameCursor& cursor) -> bool {
       cached_gpu.Reset();
+      clean_cpu_from_gpu = false;
+      clean_argb_width_ = clean_argb_height_ = 0;
       if (!cursor.draw && gpu_frames_ && (!wmf_demand_ || wmf_demand_->TryNative()))
         cached_gpu = gpu_frames_->Convert(texture);
       const bool submitted = cached_gpu || QueueReadback(texture, cursor.already_embedded);
@@ -949,6 +1054,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
       pending_readbacks_ = 0;
       cached_frame_valid = false;
       last_sample = CaptureFramePacer::Clock::now();
+      last_sample_anchored = false;
       last_outcome = submit_desktop(hdr_tone_mapper_->Output(),
                                     read_cursor(last_desktop_cursor_embedded))
                          ? DxgiAcquireOutcome::kPresented
@@ -974,7 +1080,11 @@ void ScreenCapturerDxgi::CaptureLoop() {
     capture_lock.unlock();
     const HRESULT hr = duplication_->AcquireNextFrame(
         acquire_timeout_ms, &frame_info, desktop_resource.GetAddressOf());
-    last_sample = CaptureFramePacer::Clock::now();
+    LARGE_INTEGER acquire_qpc{};
+    QueryPerformanceCounter(&acquire_qpc);
+    const auto acquire_time = CaptureFramePacer::Clock::now();
+    last_sample = acquire_time;
+    last_sample_anchored = false;
     capture_lock.lock();
     acquiring_ = false;
     acquire_finished_.notify_all();
@@ -986,7 +1096,7 @@ void ScreenCapturerDxgi::CaptureLoop() {
       last_outcome = DxgiAcquireOutcome::kNone;
       continue;
     }
-    if (cursor_probe_deadline && last_sample >= *cursor_probe_deadline &&
+    if (cursor_probe_deadline && acquire_time >= *cursor_probe_deadline &&
         (hr == DXGI_ERROR_WAIT_TIMEOUT || (SUCCEEDED(hr) && !frame_info.LastPresentTime.QuadPart))) {
       LOG_INFO("DXGI: no confirmed cursor-free desktop before timeout on monitor {}", frame_monitor);
       request_wgc_fallback(true);
@@ -1036,6 +1146,10 @@ void ScreenCapturerDxgi::CaptureLoop() {
       continue;
     }
 
+    last_sample = ComputeDxgiPresentAnchor(
+        acquire_time, frame_info.LastPresentTime.QuadPart, acquire_qpc.QuadPart,
+        qpc_freq.QuadPart, fps, &last_sample_anchored);
+
     const auto cursor = read_cursor();
     if (!show_cursor_.load(std::memory_order_relaxed) && cursor.already_embedded) {
       if (!software_cursor_output_) {
@@ -1045,11 +1159,11 @@ void ScreenCapturerDxgi::CaptureLoop() {
         // with a single deadline even if more hidden updates arrive.
         if (!cursor_probe_deadline) {
           const int grace_ms = separate_pointer_visible_.has_value() ? 120 : 500;
-          cursor_probe_deadline = last_sample + std::chrono::milliseconds(grace_ms);
+          cursor_probe_deadline = acquire_time + std::chrono::milliseconds(grace_ms);
           LOG_DEBUG("DXGI: waiting for a clean cursor-free present on monitor {} ({} ms)",
                     frame_monitor, grace_ms);
         }
-        if (last_sample < *cursor_probe_deadline) {
+        if (acquire_time < *cursor_probe_deadline) {
           pending_readbacks_ = 0;
           cached_frame_valid = false;
           release_frame();

@@ -404,6 +404,7 @@ struct OpenGlVideoRenderer::Impl {
   std::shared_ptr<SharedFrameState> frames =
       std::make_shared<SharedFrameState>();
   std::atomic<bool> ready{false};
+  std::atomic<bool> low_latency_mode{false};
   GLuint program = 0;
   GLuint vertex_buffer = 0;
   GLuint vertex_array = 0;
@@ -432,7 +433,28 @@ struct OpenGlVideoRenderer::Impl {
   HWND swap_window = nullptr;
   PFNWGLGETSWAPINTERVALEXTPROC get_swap_interval = nullptr;
   PFNWGLSWAPINTERVALEXTPROC set_swap_interval = nullptr;
+  bool window_moving = false;
   std::optional<int> saved_swap_interval;
+
+  void ApplySwapInterval(bool force_restore = false) {
+    if (!swap_window || !get_swap_interval || !set_swap_interval) return;
+    const bool want_unsynced =
+        !force_restore &&
+        (window_moving || low_latency_mode.load(std::memory_order_acquire));
+    if (want_unsynced == saved_swap_interval.has_value()) return;
+    const HDC dc = wglGetCurrentDC();
+    if (!dc || WindowFromDC(dc) != swap_window) return;
+
+    if (want_unsynced) {
+      const int interval = get_swap_interval();
+      if (interval == 0 || set_swap_interval(0)) {
+        saved_swap_interval = interval;
+      }
+    } else if (*saved_swap_interval == 0 ||
+               set_swap_interval(*saved_swap_interval)) {
+      saved_swap_interval.reset();
+    }
+  }
 #endif
   GLuint scale_framebuffer = 0;
   std::array<GLuint, 2> scale_textures{};
@@ -931,6 +953,7 @@ struct OpenGlVideoRenderer::Impl {
     displayed_d3d_texture = 0;
     d3d_cpu_fallback = false;
     swap_window = nullptr;
+    window_moving = false;
     saved_swap_interval.reset();
 #endif
     scale_framebuffer = 0;
@@ -975,6 +998,7 @@ bool OpenGlVideoRenderer::Setup() {
       dc && LoadOpenGlFunction(&impl_->get_swap_interval, "wglGetSwapIntervalEXT") &&
       LoadOpenGlFunction(&impl_->set_swap_interval, "wglSwapIntervalEXT")) {
     impl_->swap_window = WindowFromDC(dc);
+    impl_->ApplySwapInterval();
   }
 #endif
   if (!impl_->gl.Load()) {
@@ -1348,24 +1372,22 @@ void main() {
 void OpenGlVideoRenderer::SetWindowMoving(bool moving) {
   // WGL swap intervals belong to the drawable. A different stream may have
   // rendered since the move message, so only change our own current window.
-  auto &saved = impl_->saved_swap_interval;
-  if (!impl_->swap_window || moving == saved.has_value()) return;
-  const HDC dc = wglGetCurrentDC();
-  if (!dc || WindowFromDC(dc) != impl_->swap_window) return;
-
-  if (moving) {
-    const int interval = impl_->get_swap_interval();
-    if (interval == 0 || impl_->set_swap_interval(0)) saved = interval;
-  } else if (*saved == 0 || impl_->set_swap_interval(*saved)) {
-    saved.reset();
-  }
+  impl_->window_moving = moving;
+  impl_->ApplySwapInterval();
 }
 #endif
+
+void OpenGlVideoRenderer::SetLowLatencyMode(bool enabled) {
+  // Applied on the GL thread in Setup/SetWindowMoving/RenderLatest/Teardown
+  // so WGL swap state is never touched concurrently from the UI thread.
+  impl_->low_latency_mode.store(enabled, std::memory_order_release);
+}
 
 void OpenGlVideoRenderer::Teardown() {
   impl_->ready.store(false, std::memory_order_release);
 #if defined(_WIN32)
-  SetWindowMoving(false);
+  impl_->window_moving = false;
+  impl_->ApplySwapInterval(/*force_restore=*/true);
   impl_->d3d_video.Reset();
 #endif
   if (impl_->scale_framebuffer != 0) {
@@ -1584,6 +1606,9 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
   if (!IsReady()) {
     return {RenderResult::failed};
   }
+#if defined(_WIN32)
+  impl_->ApplySwapInterval();
+#endif
   // Windows can report a tiny nonzero client area before the minimized
   // flag changes. Do not consume the pending frame or switch CUDA contexts.
 #if defined(_WIN32)

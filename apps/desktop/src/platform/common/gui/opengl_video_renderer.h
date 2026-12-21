@@ -34,6 +34,7 @@ public:
   // Called with the window's GL context current, including idle repaints.
   void SetWindowMoving(bool moving);
 #endif
+  void SetLowLatencyMode(bool enabled) override;
   bool IsReady() const override;
   bool IsActive() const override;
   bool HasPendingFrame(std::string_view remote_id) const;

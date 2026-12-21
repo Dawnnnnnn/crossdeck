@@ -119,12 +119,84 @@ void TestTooFewSamplesAndEstimatedFallback() {
   assert(est->jitter_log_due);
 }
 
+void TestLatencyBreakdownSnapshotAndWindow() {
+  auto stats = std::make_shared<VideoLatencyStats>();
+  const auto base = VideoLatencyFrame::Clock::now();
+
+  // Verify Snapshot breakdown works even when 5s gap tracking is disabled.
+  {
+    const auto recv = base + 50ms;
+    const int64_t now_us = 50'000'000;
+    // 11 ms processing (capture->recv), 2 ms recv->commit, 14 ms commit->present
+    // => 16 ms recv->present, 27 ms total e2e.
+    auto frame = stats->Frame(static_cast<uint64_t>(now_us - 11'000), now_us, recv);
+    frame.MarkStage(VideoFrameStage::committed, recv + 2ms);
+    // Estimate first (GPU completed 3 ms after recv), then real present upgrade.
+    frame.MarkEstimated(recv + 3ms);
+    auto est_snap = stats->Get(recv + 4ms);
+    assert(est_snap.has_value());
+    assert(est_snap->estimated);
+    assert(est_snap->HasPresentBreakdown());
+    assert(est_snap->HasCommitToPresentBreakdown());
+    assert(std::abs(est_snap->TotalE2eMs() - 14.0) < 0.5);
+    assert(std::abs(est_snap->ProcessingMs() - 11.0) < 0.5);
+    assert(std::abs(est_snap->PresentMs() - 3.0) < 0.5);
+    assert(std::abs(est_snap->CommitToPresentMs() - 1.0) < 0.5);
+
+    frame.MarkPresented(recv + 16ms);
+    auto pres_snap = stats->Get(recv + 17ms);
+    assert(pres_snap.has_value());
+    assert(!pres_snap->estimated);
+    assert(pres_snap->samples == 1);
+    assert(std::abs(pres_snap->TotalE2eMs() - 27.0) < 0.5);
+    assert(std::abs(pres_snap->ProcessingMs() - 11.0) < 0.5);
+    assert(std::abs(pres_snap->PresentMs() - 16.0) < 0.5);
+    assert(std::abs(pres_snap->CommitToPresentMs() - 14.0) < 0.5);
+  }
+
+  // Verify 5s LatencyWindow breakdown (processing, recv->present, commit->present).
+  stats->SetFrameGapTrackingEnabled(true, 0, base + 100ms);
+  const auto add_frame = [&](std::chrono::milliseconds offset, int proc_ms,
+                             int r2c_ms, int c2p_ms) {
+    const auto recv = base + offset;
+    const int64_t now_us = 60'000'000 + offset.count() * 1000;
+    auto frame = stats->Frame(static_cast<uint64_t>(now_us - proc_ms * 1000),
+                              now_us, recv);
+    frame.MarkStage(VideoFrameStage::committed,
+                    recv + std::chrono::milliseconds(r2c_ms));
+    frame.MarkPresented(recv + std::chrono::milliseconds(r2c_ms + c2p_ms));
+  };
+
+  add_frame(200ms, 10, 2, 12);  // total 24, proc 10, r2p 14, c2p 12
+  add_frame(220ms, 14, 2, 6);   // total 22, proc 14, r2p 8,  c2p 6
+  auto snap = stats->Get(base + 250ms);
+  assert(snap.has_value());
+  assert(!snap->estimated);
+  // Rolling window includes the 27ms frame from 50ms + 24ms + 22ms (within 1s).
+  assert(snap->samples == 3);
+  assert(std::abs(snap->TotalE2eMs() - (27.0 + 24.0 + 22.0) / 3.0) < 0.5);
+  assert(std::abs(snap->ProcessingMs() - (11.0 + 10.0 + 14.0) / 3.0) < 0.5);
+  assert(std::abs(snap->PresentMs() - (16.0 + 14.0 + 8.0) / 3.0) < 0.5);
+  assert(std::abs(snap->CommitToPresentMs() - (14.0 + 12.0 + 6.0) / 3.0) < 0.5);
+
+  auto diag = stats->TakeDiagnostics(base + 5s);
+  assert(diag.has_value());
+  assert(diag->latency.samples == 2);
+  assert(std::abs(diag->latency.Average() - 23.0) < 0.5);
+  assert(std::abs(diag->latency.ProcessingAverage() - 12.0) < 0.5);
+  assert(std::abs(diag->latency.processing_max_ms - 14.0) < 0.5);
+  assert(std::abs(diag->latency.RecvToPresentAverage() - 11.0) < 0.5);
+  assert(std::abs(diag->latency.CommitToPresentAverage() - 9.0) < 0.5);
+  assert(std::abs(diag->latency.commit_to_present_max_ms - 12.0) < 0.5);
+}
+
 }  // namespace
 
 int main() {
   TestSmoothStreamDoesNotTriggerJitterLog();
   TestJitterDetectionBreakdownAndCooldown();
   TestTooFewSamplesAndEstimatedFallback();
+  TestLatencyBreakdownSnapshotAndWindow();
   std::cout << "video_latency_jitter_test: PASS\n";
   return 0;
 }

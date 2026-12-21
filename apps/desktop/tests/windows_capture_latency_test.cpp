@@ -76,17 +76,88 @@ bool TestDxgiSchedule() {
                    native60.min_interval == ns(1000000000LL / 60) * 85 / 100,
                "60Hz@60fps must use 85% min-interval guard");
 
+  const auto high75 =
+      crossdesk::ComputeDxgiPacePlan(crossdesk::DxgiAcquireOutcome::kPresented, 60, 75);
+  ok &= Expect(high75.mode == crossdesk::DxgiPaceMode::kMinInterval &&
+                   high75.min_interval == ns(1000000000LL / 75) * 85 / 100,
+               "75Hz@60fps must phase-lock to 75Hz native VSync instead of kFullFrame");
+
+  const auto high119 =
+      crossdesk::ComputeDxgiPacePlan(crossdesk::DxgiAcquireOutcome::kPresented, 60, 119);
+  ok &= Expect(high119.mode == crossdesk::DxgiPaceMode::kMinInterval &&
+                   high119.min_interval == ns(1000000000LL / 119) * 2,
+               "119Hz@60fps must align to 2x native refresh instead of 1x or kFullFrame");
+
+  const auto high120 =
+      crossdesk::ComputeDxgiPacePlan(crossdesk::DxgiAcquireOutcome::kPresented, 60, 120);
+  ok &= Expect(high120.mode == crossdesk::DxgiPaceMode::kMinInterval &&
+                   high120.min_interval == ns(1000000000LL / 120) * 2,
+               "120Hz@60fps must align to 2x native refresh via kMinInterval");
+
   const auto capped144 =
       crossdesk::ComputeDxgiPacePlan(crossdesk::DxgiAcquireOutcome::kPresented, 60, 144);
-  ok &= Expect(capped144.mode == crossdesk::DxgiPaceMode::kFullFrame &&
-                   capped144.min_interval == ns(1000000000LL / 60),
-               "144Hz@60fps must pace at full frame interval");
+  ok &= Expect(capped144.mode == crossdesk::DxgiPaceMode::kMinInterval &&
+                   capped144.min_interval == ns(1000000000LL / 144) * 2,
+               "144Hz@60fps must align to 2x native refresh via kMinInterval");
+
+  const auto high240 =
+      crossdesk::ComputeDxgiPacePlan(crossdesk::DxgiAcquireOutcome::kPresented, 60, 240);
+  ok &= Expect(high240.mode == crossdesk::DxgiPaceMode::kMinInterval &&
+                   high240.min_interval == ns(1000000000LL / 240) * 4,
+               "240Hz@60fps must align to 4x native refresh via kMinInterval");
+
+  const auto high144_at_120 =
+      crossdesk::ComputeDxgiPacePlan(crossdesk::DxgiAcquireOutcome::kPresented, 120, 144);
+  ok &= Expect(high144_at_120.mode == crossdesk::DxgiPaceMode::kMinInterval &&
+                   high144_at_120.min_interval == ns(1000000000LL / 144) * 85 / 100,
+               "144Hz@120fps must lock to 1x native VSync");
+
+  const auto unknown_refresh =
+      crossdesk::ComputeDxgiPacePlan(crossdesk::DxgiAcquireOutcome::kPresented, 60, 0);
+  ok &= Expect(unknown_refresh.mode == crossdesk::DxgiPaceMode::kFullFrame &&
+                   unknown_refresh.min_interval == ns(1000000000LL / 60),
+               "unknown refresh rate must retain safe kFullFrame pacing");
 
   const auto cursor_only =
       crossdesk::ComputeDxgiPacePlan(crossdesk::DxgiAcquireOutcome::kCursorOnly, 60, 60);
   ok &= Expect(cursor_only.mode == crossdesk::DxgiPaceMode::kMinInterval &&
                    cursor_only.min_interval == ms(4),
                "cursor-only outcome must cap floor at 4ms");
+
+  // 1b. Present QPC anchoring and multi-refresh settle deadline.
+  const auto anchor_base = Clock::now();
+  bool anchored = false;
+  const int64_t qpc_freq = 10'000'000;  // 10 MHz QPC
+  const int64_t present_qpc = 50'000'000;
+  // 2.5 ms elapsed between DWM present and AcquireNextFrame return.
+  const int64_t acquire_qpc = present_qpc + 25'000;
+  const auto anchored_ts = crossdesk::ComputeDxgiPresentAnchor(
+      anchor_base, present_qpc, acquire_qpc, qpc_freq, 60, &anchored);
+  ok &= Expect(anchored && (anchor_base - anchored_ts) == us(2500),
+               "valid LastPresentTime must anchor sample back to real present time");
+
+  bool bad_anchored = true;
+  const auto invalid_ts = crossdesk::ComputeDxgiPresentAnchor(
+      anchor_base, present_qpc, present_qpc + 500'000, qpc_freq, 60, &bad_anchored);
+  ok &= Expect(!bad_anchored && invalid_ts == anchor_base,
+               "stale (>1 frame) LastPresentTime must fall back to acquire time");
+
+  const auto deadline_75 = crossdesk::ComputeDxgiMinIntervalDeadline(
+      anchored_ts, true, high75, 60, 75);
+  ok &= Expect(deadline_75 == anchored_ts + high75.min_interval,
+               "1x refresh phase-lock (75Hz@60fps) must not add settle margin");
+
+  const auto deadline_120 = crossdesk::ComputeDxgiMinIntervalDeadline(
+      anchored_ts, true, high120, 60, 120);
+  ok &= Expect(deadline_120 ==
+                   anchored_ts + high120.min_interval +
+                       crossdesk::kDxgiMultiRefreshSettleMargin,
+               "multi-refresh anchored wakeup (120Hz@60fps) must add settle margin");
+
+  const auto deadline_120_unanchored = crossdesk::ComputeDxgiMinIntervalDeadline(
+      anchor_base, false, high120, 60, 120);
+  ok &= Expect(deadline_120_unanchored == anchor_base + high120.min_interval,
+               "unanchored wakeup must not drift with settle margin");
 
   // 2. Prompt pending readback retry wait (eliminating 1-frame 14.2-16.7ms stall).
   const auto t0 = Clock::now();
@@ -170,9 +241,20 @@ bool TestWindowsCaptureContracts() {
   const std::string wgc_plugin_entry = ReadFile(win_cap / "wgc_plugin_entry.cpp");
   const std::string secure_wgc = ReadFile(win_cap / "secure_desktop_wgc_capture.h");
   const std::string dxgi_cpp = ReadFile(win_cap / "screen_capturer_dxgi.cpp");
+  const std::string dxgi_nv12_cpp = ReadFile(win_cap / "dxgi_nv12_frames.cpp");
   const std::string gdi_cpp = ReadFile(win_cap / "screen_capturer_gdi.cpp");
   const std::string win_cpp = ReadFile(win_cap / "screen_capturer_win.cpp");
   const std::string timing_guard = ReadFile(win_cap / "capture_timing_guard.h");
+  const std::string renderer_h =
+      ReadFile(repo_root / "apps/desktop/src/platform/video_renderer.h");
+  const std::string presenter_h =
+      ReadFile(repo_root / "apps/desktop/src/gui/rendering/slint_video_presenter.h");
+  const std::string opengl_cpp = ReadFile(
+      repo_root / "apps/desktop/src/platform/common/gui/opengl_video_renderer.cpp");
+  const std::string d3d_gl_cpp = ReadFile(
+      repo_root / "apps/desktop/src/platform/windows/gui/d3d11_opengl_video.cpp");
+  const std::string metal_mm = ReadFile(
+      repo_root / "apps/desktop/src/platform/macos/gui/metal_video_renderer.mm");
 
   bool ok = true;
 
@@ -210,13 +292,38 @@ bool TestWindowsCaptureContracts() {
   ok &= ExpectContains("screen_capturer_wgc.cpp", wgc_capturer_cpp,
                        "nv12_buffer_size_ < required_bytes");
 
-  // DXGI CPU staging stall fix.
+  // DXGI CPU staging stall fix, VSync anchoring, and GPU->CPU cursor cache guard.
   ok &= ExpectNotContains("screen_capturer_dxgi.cpp", dxgi_cpp,
                           "pending_readbacks_ == 2 || !cached_frame_valid");
   ok &= ExpectContains("screen_capturer_dxgi.cpp", dxgi_cpp,
                        "ComputeDxgiPendingReadbackWait");
   ok &= ExpectContains("screen_capturer_dxgi.cpp", dxgi_cpp,
+                       "ComputeDxgiPresentAnchor");
+  ok &= ExpectContains("screen_capturer_dxgi.cpp", dxgi_cpp,
+                       "ComputeDxgiMinIntervalDeadline");
+  ok &= ExpectContains("screen_capturer_dxgi.cpp", dxgi_cpp,
+                       "!clean_cpu_from_gpu && last_read.texture");
+  ok &= ExpectContains("screen_capturer_dxgi.cpp", dxgi_cpp,
                        "pacer.WaitBriefly");
+
+  // DXGI->NV12 direct zero-copy path with staging copy fallback.
+  ok &= ExpectContains("dxgi_nv12_frames.cpp", dxgi_nv12_cpp,
+                       "D3D11_VIDEO_USAGE_OPTIMAL_SPEED");
+  ok &= ExpectContains("dxgi_nv12_frames.cpp", dxgi_nv12_cpp,
+                       "EnsureCopyFallback");
+
+  // Low-latency presentation & macOS Direct-to-Display renderer contracts.
+  ok &= ExpectContains("video_renderer.h", renderer_h, "SetLowLatencyMode");
+  ok &= ExpectContains("video_renderer.h", renderer_h, "SetDirectScanoutAllowed");
+  ok &= ExpectContains("slint_video_presenter.h", presenter_h, "SetLowLatencyMode");
+  ok &= ExpectContains("slint_video_presenter.h", presenter_h, "SetDirectScanoutAllowed");
+  ok &= ExpectContains("opengl_video_renderer.cpp", opengl_cpp, "ApplySwapInterval");
+  ok &= ExpectContains("opengl_video_renderer.cpp", opengl_cpp, "bt709");
+  ok &= ExpectContains("opengl_video_renderer.cpp", opengl_cpp, "full_range");
+  ok &= ExpectContains("d3d11_opengl_video.cpp", d3d_gl_cpp, "kInteropSlotCount");
+  ok &= ExpectContains("d3d11_opengl_video.cpp", d3d_gl_cpp, "params_configured");
+  ok &= ExpectContains("metal_video_renderer.mm", metal_mm, "SetDirectScanoutAllowed");
+  ok &= ExpectContains("metal_video_renderer.mm", metal_mm, "color.detail");
 
   // Active-session TimerPeriodGuard + capture worker thread priority.
   ok &= ExpectContains("capture_timing_guard.h", timing_guard, "timeBeginPeriod");
