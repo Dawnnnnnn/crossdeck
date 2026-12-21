@@ -1668,9 +1668,11 @@ struct GuiApplication::StreamView {
 
   void ResetPresentationModes() {
     presenter.SetDirectScanoutAllowed(false);
+    presenter.UpdateDirectScanoutStatsOverlay({});
     presenter.SetLowLatencyMode(false);
     for (auto& [_, display] : display_windows) {
       display.presenter.SetDirectScanoutAllowed(false);
+      display.presenter.UpdateDirectScanoutStatsOverlay({});
       display.presenter.SetLowLatencyMode(false);
     }
   }
@@ -1768,11 +1770,13 @@ struct GuiApplication::StreamView {
         window->get_game_cursor_x() >= 0.0f ||
         window->get_remote_cursor_over_frame() ||
         window->get_sensitivity_capture_active();
+    // On macOS, opening the stats overlay no longer blocks direct-to-display
+    // scanout; a lightweight native NSPanel renders the stats card while the
+    // full-screen Slint overlay layer stays hidden.
     const bool has_slint_overlay =
         window->get_modal_visible() ||
         window->get_local_input_active() ||
         window->get_video_menu_open() ||
-        window->get_stats_visible() ||
         window->get_file_transfer_visible() ||
         window->get_disconnect_lock_pending() ||
         window->get_microphone_setup_needed() ||
@@ -4409,6 +4413,9 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   stream->on_toggle_stats([&view] {
     view.session->net_traffic_stats_button_pressed_ =
         !view.session->net_traffic_stats_button_pressed_;
+    if (!view.session->net_traffic_stats_button_pressed_) {
+      view.presenter.UpdateDirectScanoutStatsOverlay({});
+    }
   });
   stream->on_switch_network_route([this, &view](int preference) {
     const auto props = view.session;
@@ -7847,12 +7854,14 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     stream->set_stats_capture(UiText(status == MiniRtcConnectionConnected && !codecs.capture_method.empty()
                                         ? codecs.capture_method : "—"));
   }
-  stream->set_stats_encoder(UiText(
+  const std::string encoder_text =
       status == MiniRtcConnectionConnected && !codecs.remote_encoder.empty()
-          ? codecs.remote_encoder : "—"));
-  stream->set_stats_decoder(UiText(
+          ? codecs.remote_encoder : "—";
+  const std::string decoder_text =
       status == MiniRtcConnectionConnected && !codecs.local_decoder.empty()
-          ? codecs.local_decoder : "—"));
+          ? codecs.local_decoder : "—";
+  stream->set_stats_encoder(UiText(encoder_text));
+  stream->set_stats_decoder(UiText(decoder_text));
   stream->set_stats_encryption_enabled(
       status == MiniRtcConnectionConnected && net.srtp_active);
   std::vector<ui::NetworkStatsRow> stats_rows;
@@ -7875,18 +7884,21 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   append_stats_row(localization::total[localization_language_index_],
                    net.total_inbound_stats, net.total_outbound_stats);
   ui::UpdateModelRows(*view.stats_model, std::move(stats_rows));
+  std::string resolution_text;
   {
     std::lock_guard lock(props->video_frame_mutex_);
-    stream->set_stats_resolution(UiText(FormatResolution(props->video_width_, props->video_height_)));
+    resolution_text = FormatResolution(props->video_width_, props->video_height_);
+    stream->set_stats_resolution(UiText(resolution_text));
   }
   const auto mode = props->traversal_mode_.load();
   const bool direct = mode == MiniRtcTraversalP2P &&
                       status == MiniRtcConnectionConnected;
-  stream->set_stats_connection_mode(UiText(mode == MiniRtcTraversalP2P
+  const std::string connection_mode_text = mode == MiniRtcTraversalP2P
       ? localization::connection_mode_direct[localization_language_index_]
       : mode == MiniRtcTraversalRelay
           ? localization::connection_mode_relay[localization_language_index_] +
-                (net.relay_protocol[0] ? " (" + std::string(net.relay_protocol) + ")" : "") : "—"));
+                (net.relay_protocol[0] ? " (" + std::string(net.relay_protocol) + ")" : "") : "—";
+  stream->set_stats_connection_mode(UiText(connection_mode_text));
   stream->set_stats_local_endpoint(UiText(direct ? net.local_endpoint : ""));
   std::string remote_endpoint = direct ? net.remote_endpoint : "";
   const auto& session = props->lan_session_;
@@ -7917,7 +7929,8 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     stream->set_stats_route_preference(static_cast<int>(net.route_preference));
   }
 
-  stream->set_stats_fps(UiText(std::to_string(props->fps_)));
+  const std::string fps_text = std::to_string(props->fps_);
+  stream->set_stats_fps(UiText(fps_text));
   if (props->net_traffic_stats_button_pressed_) {
     const auto decoded = props->received_video_stats_.Get();
     stream->set_stats_decode_fps(UiText(decoded.fps ? std::to_string(*decoded.fps) : "—"));
@@ -7936,12 +7949,12 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     props->last_latency_refresh_ = now;
     props->video_latency_snapshot_ = props->video_latency_->Get(now);
   }
+  view.SyncPresentationModes();
+  const bool direct_scanout = view.presenter.IsDirectScanoutActive();
   const auto& latency = props->video_latency_snapshot_;
-  stream->set_stats_video_latency(UiText(
-          latency ? std::to_string(
-                        static_cast<int>(std::lround(latency->average_ms))) +
-                        " ms"
-                  : "—"));
+  const std::string video_latency_text =
+      latency ? FormatVideoLatencyText(*latency, direct_scanout) : "—";
+  stream->set_stats_video_latency(UiText(video_latency_text));
   const auto display_rtt = props->net_traffic_stats_.SmoothedRttMs(now);
   std::string connection_latency = "—";
   if (show_latency && display_rtt) {
@@ -7951,11 +7964,41 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
             : std::to_string(static_cast<int>(std::lround(*display_rtt))) + " ms";
   }
   stream->set_stats_connection_latency(UiText(connection_latency));
+  if (show_latency) {
+    const auto& strings = stream->global<ui::StreamStrings>();
+    VideoRenderer::DirectScanoutStatsOverlay overlay;
+    overlay.visible = true;
+    overlay.rows.reserve(7);
+    overlay.rows.emplace_back(
+        std::string(strings.get_stats_video_latency()), video_latency_text);
+    overlay.rows.emplace_back(
+        std::string(strings.get_stats_connection_latency()), connection_latency);
+    overlay.rows.emplace_back(
+        std::string(strings.get_display_fps_label()), fps_text);
+    overlay.rows.emplace_back(
+        std::string(strings.get_stats_resolution()),
+        resolution_text.empty() ? std::string("—") : resolution_text);
+    overlay.rows.emplace_back(
+        std::string(strings.get_stats_connection_mode()), connection_mode_text);
+    overlay.rows.emplace_back(
+        std::string(strings.get_stats_encoder()), encoder_text);
+    overlay.rows.emplace_back(
+        std::string(strings.get_stats_decoder()), decoder_text);
+    view.presenter.UpdateDirectScanoutStatsOverlay(overlay);
+  } else {
+    view.presenter.UpdateDirectScanoutStatsOverlay({});
+  }
   if (refresh_latency) {
-    LOG_DEBUG("Latency stats: remote={} video_ms={} processing_ms={} present_ms={} "
-              "commit_to_present_ms={} video_samples={} video_endpoint={} "
+    LOG_DEBUG("Latency stats: remote={} video_p50_ms={} video_avg_ms={} "
+              "processing_p50_ms={} present_p50_ms={} "
+              "processing_ms={} present_ms={} commit_to_present_ms={} "
+              "video_samples={} video_endpoint={} direct_scanout={} "
               "rtt_raw_ms={} rtt_display_ms={}",
-              props->remote_id_, latency ? latency->TotalE2eMs() : -1.0,
+              props->remote_id_,
+              latency ? latency->MedianE2eMs() : -1.0,
+              latency ? latency->TotalE2eMs() : -1.0,
+              (latency && latency->HasPresentBreakdown()) ? latency->ProcessingMedianMs() : -1.0,
+              (latency && latency->HasPresentBreakdown()) ? latency->PresentMedianMs() : -1.0,
               (latency && latency->HasPresentBreakdown()) ? latency->ProcessingMs() : -1.0,
               (latency && latency->HasPresentBreakdown()) ? latency->PresentMs() : -1.0,
               (latency && latency->HasCommitToPresentBreakdown())
@@ -7963,10 +8006,10 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
                   : -1.0,
               latency ? latency->samples : 0,
               !latency ? "unavailable" : latency->estimated ? "estimated" : "presented",
+              direct_scanout,
               net.rtt_ms,
               display_rtt.value_or(-1));
   }
-  view.SyncPresentationModes();
 }
 
 void GuiApplication::SyncSessionVideoStats() {

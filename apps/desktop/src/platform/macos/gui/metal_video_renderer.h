@@ -42,6 +42,9 @@ class MacMetalVideoRenderer final : public VideoRenderer {
   // Allows bypassing WindowServer composition via Direct-to-Display hardware
   // scanout when fullscreen with no active Slint overlay. Defaults to false.
   void SetDirectScanoutAllowed(bool allowed) override;
+  bool IsDirectScanoutActive() const override;
+  void UpdateDirectScanoutStatsOverlay(
+      const DirectScanoutStatsOverlay& overlay) override;
 
   // Copies one tightly packed NV12 frame into a free shared Metal slot.
   SubmitResult SubmitNv12(std::string_view remote_id, const uint8_t* data,

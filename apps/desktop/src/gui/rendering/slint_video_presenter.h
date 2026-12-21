@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "platform/video_renderer.h"
 #include "rendering/video_latency.h"
 
 namespace slint {
@@ -26,8 +27,6 @@ class DisplayWindow;
 }
 
 namespace crossdesk {
-
-class VideoRenderer;
 
 // Owns the bridge between decoded NV12 frames, the selected native graphics
 // backend and either Slint video window. Platform macros and graphics-API lifecycle
@@ -70,6 +69,9 @@ public:
   void OnVisibilityChanged(bool visible);
   void SetLowLatencyMode(bool enabled);
   void SetDirectScanoutAllowed(bool allowed);
+  bool IsDirectScanoutActive() const;
+  void UpdateDirectScanoutStatsOverlay(
+      const VideoRenderer::DirectScanoutStatsOverlay& overlay);
 
   PresentResult Present(const Frame& frame);
   void Detach();

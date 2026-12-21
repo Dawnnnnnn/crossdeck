@@ -17,6 +17,8 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <vector>
 
 namespace crossdesk {
 
@@ -78,11 +80,18 @@ class VideoLatencyStats
     double commit_to_present_average_ms = 0;
     size_t recv_to_present_samples = 0;
     size_t commit_to_present_samples = 0;
+    // Rolling-window exact medians (P50) resilient to single-frame network spikes.
+    double median_ms = 0;
+    double processing_median_ms = 0;
+    double recv_to_present_median_ms = 0;
 
     double TotalE2eMs() const { return average_ms; }
     double ProcessingMs() const { return processing_average_ms; }
     double PresentMs() const { return recv_to_present_average_ms; }
     double CommitToPresentMs() const { return commit_to_present_average_ms; }
+    double MedianE2eMs() const { return median_ms; }
+    double ProcessingMedianMs() const { return processing_median_ms; }
+    double PresentMedianMs() const { return recv_to_present_median_ms; }
     bool HasPresentBreakdown() const { return recv_to_present_samples > 0; }
     bool HasCommitToPresentBreakdown() const {
       return commit_to_present_samples > 0;
@@ -414,6 +423,14 @@ class VideoLatencyStats
     std::lock_guard lock(mutex_);
     Prune(now);
     if (samples_.empty()) return std::nullopt;
+    const auto compute_median = [](std::vector<double>& values) -> double {
+      if (values.empty()) return 0;
+      std::sort(values.begin(), values.end());
+      const size_t n = values.size();
+      const size_t mid = n / 2;
+      if (n % 2 == 1) return values[mid];
+      return 0.5 * (values[mid - 1] + values[mid]);
+    };
     struct Aggregate {
       double e2e_sum = 0;
       size_t count = 0;
@@ -422,13 +439,21 @@ class VideoLatencyStats
       size_t recv_to_present_count = 0;
       double commit_to_present_sum = 0;
       size_t commit_to_present_count = 0;
+      std::vector<double> e2e_values;
+      std::vector<double> processing_values;
+      std::vector<double> recv_to_present_values;
       void Add(const Sample& sample) {
         e2e_sum += sample.ms;
+        e2e_values.push_back(sample.ms);
         ++count;
         if (sample.recv_to_present_ms) {
-          recv_to_present_sum += *sample.recv_to_present_ms;
-          processing_sum += sample.processing_ms.value_or(
-              std::max(0.0, sample.ms - *sample.recv_to_present_ms));
+          const double r2p = *sample.recv_to_present_ms;
+          const double proc = sample.processing_ms.value_or(
+              std::max(0.0, sample.ms - r2p));
+          recv_to_present_sum += r2p;
+          processing_sum += proc;
+          recv_to_present_values.push_back(r2p);
+          processing_values.push_back(proc);
           ++recv_to_present_count;
         }
         if (sample.commit_to_present_ms) {
@@ -436,7 +461,8 @@ class VideoLatencyStats
           ++commit_to_present_count;
         }
       }
-      Snapshot Build(bool estimated_flag) const {
+      Snapshot Build(bool estimated_flag,
+                     const decltype(compute_median)& median_fn) {
         Snapshot snap{};
         snap.average_ms = count ? e2e_sum / count : 0;
         snap.samples = count;
@@ -452,6 +478,9 @@ class VideoLatencyStats
                 : 0;
         snap.recv_to_present_samples = recv_to_present_count;
         snap.commit_to_present_samples = commit_to_present_count;
+        snap.median_ms = median_fn(e2e_values);
+        snap.processing_median_ms = median_fn(processing_values);
+        snap.recv_to_present_median_ms = median_fn(recv_to_present_values);
         return snap;
       }
     };
@@ -467,8 +496,8 @@ class VideoLatencyStats
     // Prefer actual presentations in the rolling window. Do not mix GPU and
     // screen endpoints, or let the newest not-yet-presented frame force an
     // otherwise precise measurement to be labelled approximate.
-    if (presented.count != 0) return presented.Build(false);
-    return estimated.Build(true);
+    if (presented.count != 0) return presented.Build(false, compute_median);
+    return estimated.Build(true, compute_median);
   }
 
   std::optional<DiagnosticsSnapshot> Reset(Clock::time_point now = Clock::now()) {
@@ -676,6 +705,33 @@ inline void VideoLatencyFrame::MarkStage(VideoFrameStage stage,
                                        Clock::time_point now,
                                        double drawable_wait_ms) const {
   if (stats) stats->RecordStage(*this, stage, now, drawable_wait_ms);
+}
+
+inline std::string FormatVideoLatencyText(
+    const VideoLatencyStats::Snapshot& snapshot,
+    bool direct_scanout_active = false) {
+  const auto round_non_negative = [](double value) -> int {
+    if (!std::isfinite(value) || value <= 0.0) return 0;
+    return static_cast<int>(std::lround(value));
+  };
+  const int p50_ms = round_non_negative(snapshot.MedianE2eMs());
+  if (snapshot.HasPresentBreakdown()) {
+    const int proc_ms = round_non_negative(snapshot.ProcessingMedianMs());
+    const int present_ms = round_non_negative(snapshot.PresentMedianMs());
+    std::string text = std::to_string(p50_ms) + " ms (" +
+                       std::to_string(proc_ms) + "+" +
+                       std::to_string(present_ms);
+    if (direct_scanout_active) {
+      text += " · Direct";
+    }
+    text += ")";
+    return text;
+  }
+  std::string text = std::to_string(p50_ms) + " ms";
+  if (direct_scanout_active) {
+    text += " · Direct";
+  }
+  return text;
 }
 }  // namespace crossdesk
 

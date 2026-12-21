@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "minirtc.h"
@@ -41,6 +42,12 @@ public:
     uint64_t sequence = 0;
   };
 
+  struct DirectScanoutStatsOverlay {
+    bool visible = false;
+    std::vector<std::pair<std::string, std::string>> rows;
+    bool operator==(const DirectScanoutStatsOverlay&) const = default;
+  };
+
   virtual ~VideoRenderer() = default;
 
   virtual bool IsReady() const = 0;
@@ -60,6 +67,9 @@ public:
   // Allows or disallows direct-to-display scanout bypass when fullscreen with
   // no active UI overlays (e.g. macOS Metal direct scanout). Defaults to false.
   virtual void SetDirectScanoutAllowed(bool /*allowed*/) {}
+  virtual bool IsDirectScanoutActive() const { return false; }
+  virtual void UpdateDirectScanoutStatsOverlay(
+      const DirectScanoutStatsOverlay& /*overlay*/) {}
 
   virtual SubmitResult SubmitNv12(std::string_view remote_id,
                                   const uint8_t* data, size_t size, int width,

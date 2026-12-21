@@ -33,6 +33,191 @@
 }
 @end
 
+@interface CrossDeskStatsOverlayPanel : NSPanel
+@end
+
+@implementation CrossDeskStatsOverlayPanel
+- (BOOL)canBecomeKeyWindow {
+  return NO;
+}
+- (BOOL)canBecomeMainWindow {
+  return NO;
+}
+@end
+
+@interface CrossDeskStatsOverlayView : NSView
+- (NSSize)updateRows:(const std::vector<std::pair<std::string, std::string>>&)rows;
+@end
+
+namespace {
+
+NSString* CrossDeskSingleLineNSString(const std::string& text) {
+  if (text.empty()) return @"";
+  std::string cleaned;
+  cleaned.reserve(text.size());
+  for (char ch : text) {
+    cleaned.push_back((ch == '\n' || ch == '\r') ? ' ' : ch);
+  }
+  NSString* result = [[NSString alloc] initWithBytes:cleaned.data()
+                                              length:cleaned.size()
+                                            encoding:NSUTF8StringEncoding];
+  return result ?: @"";
+}
+
+constexpr CGFloat kStatsOverlayPadX = 12.0;
+constexpr CGFloat kStatsOverlayPadY = 9.0;
+constexpr CGFloat kStatsOverlayRowHeight = 18.0;
+constexpr CGFloat kStatsOverlayRowSpacing = 2.0;
+constexpr CGFloat kStatsOverlayColumnGap = 14.0;
+constexpr CGFloat kStatsOverlayMinWidth = 176.0;
+constexpr CGFloat kStatsOverlayMaxWidth = 280.0;
+constexpr CGFloat kStatsOverlayMaxHeight = 220.0;
+constexpr CGFloat kStatsOverlayCornerRadius = 10.0;
+
+}  // namespace
+
+@implementation CrossDeskStatsOverlayView {
+  std::vector<std::pair<std::string, std::string>> _rows;
+  NSDictionary<NSAttributedStringKey, id>* _labelAttrs;
+  NSDictionary<NSAttributedStringKey, id>* _valueAttrs;
+}
+
+- (instancetype)initWithFrame:(NSRect)frame {
+  self = [super initWithFrame:frame];
+  if (self != nil) {
+    NSMutableParagraphStyle* labelStyle = [[NSMutableParagraphStyle alloc] init];
+    labelStyle.alignment = NSTextAlignmentLeft;
+    labelStyle.lineBreakMode = NSLineBreakByTruncatingTail;
+
+    NSMutableParagraphStyle* valueStyle = [[NSMutableParagraphStyle alloc] init];
+    valueStyle.alignment = NSTextAlignmentRight;
+    valueStyle.lineBreakMode = NSLineBreakByTruncatingTail;
+
+    NSFont* labelFont =
+        [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
+    NSFont* valueFont =
+        [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
+    _labelAttrs = @{
+      NSFontAttributeName: labelFont,
+      NSForegroundColorAttributeName: [NSColor colorWithWhite:0.78 alpha:1.0],
+      NSParagraphStyleAttributeName: labelStyle,
+    };
+    _valueAttrs = @{
+      NSFontAttributeName: valueFont,
+      NSForegroundColorAttributeName: [NSColor colorWithWhite:0.97 alpha:1.0],
+      NSParagraphStyleAttributeName: valueStyle,
+    };
+  }
+  return self;
+}
+
+- (BOOL)isFlipped {
+  return YES;
+}
+
+- (BOOL)isOpaque {
+  return NO;
+}
+
+- (NSView*)hitTest:(NSPoint)point {
+  (void)point;
+  return nil;
+}
+
+- (NSSize)updateRows:(const std::vector<std::pair<std::string, std::string>>&)rows {
+  _rows = rows;
+  self.needsDisplay = YES;
+  if (_rows.empty()) {
+    return NSZeroSize;
+  }
+
+  CGFloat maxRowWidth = 0.0;
+  for (const auto& [label, value] : _rows) {
+    NSString* labelStr = CrossDeskSingleLineNSString(label);
+    NSString* valueStr = CrossDeskSingleLineNSString(value);
+    const CGFloat labelW =
+        [[[NSAttributedString alloc] initWithString:labelStr
+                                         attributes:_labelAttrs] size].width;
+    const CGFloat valueW =
+        [[[NSAttributedString alloc] initWithString:valueStr
+                                         attributes:_valueAttrs] size].width;
+    maxRowWidth =
+        std::max(maxRowWidth, labelW + kStatsOverlayColumnGap + valueW);
+  }
+  const CGFloat width = std::clamp<CGFloat>(
+      std::ceil(maxRowWidth + kStatsOverlayPadX * 2.0),
+      kStatsOverlayMinWidth, kStatsOverlayMaxWidth);
+  const CGFloat rowCount = static_cast<CGFloat>(_rows.size());
+  const CGFloat contentHeight =
+      rowCount * kStatsOverlayRowHeight +
+      std::max<CGFloat>(0.0, rowCount - 1.0) * kStatsOverlayRowSpacing;
+  const CGFloat height = std::clamp<CGFloat>(
+      std::ceil(contentHeight + kStatsOverlayPadY * 2.0),
+      kStatsOverlayRowHeight + kStatsOverlayPadY * 2.0,
+      kStatsOverlayMaxHeight);
+  return NSMakeSize(width, height);
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+  [[NSColor clearColor] setFill];
+  NSRectFillUsingOperation(dirtyRect, NSCompositingOperationCopy);
+  if (_rows.empty()) return;
+
+  const NSRect cardRect = NSInsetRect(self.bounds, 0.5, 0.5);
+  NSBezierPath* cardPath =
+      [NSBezierPath bezierPathWithRoundedRect:cardRect
+                                      xRadius:kStatsOverlayCornerRadius
+                                      yRadius:kStatsOverlayCornerRadius];
+  [[NSColor colorWithSRGBRed:0.08 green:0.09 blue:0.11 alpha:0.75] setFill];
+  [cardPath fill];
+  [[NSColor colorWithWhite:1.0 alpha:0.14] setStroke];
+  cardPath.lineWidth = 1.0;
+  [cardPath stroke];
+
+  const CGFloat contentWidth =
+      std::max<CGFloat>(1.0, NSWidth(self.bounds) - kStatsOverlayPadX * 2.0);
+  const CGFloat maxBottom = NSHeight(self.bounds) - kStatsOverlayPadY;
+  CGFloat y = kStatsOverlayPadY;
+  for (const auto& [label, value] : _rows) {
+    if (y + kStatsOverlayRowHeight > maxBottom + 1.0) break;
+    NSAttributedString* labelAttr = [[NSAttributedString alloc]
+        initWithString:CrossDeskSingleLineNSString(label)
+            attributes:_labelAttrs];
+    NSAttributedString* valueAttr = [[NSAttributedString alloc]
+        initWithString:CrossDeskSingleLineNSString(value)
+            attributes:_valueAttrs];
+    const NSSize labelSize = [labelAttr size];
+    const NSSize valueSize = [valueAttr size];
+    const CGFloat desiredValueW = std::ceil(valueSize.width) + 2.0;
+    const CGFloat maxValueW = std::min<CGFloat>(
+        contentWidth,
+        std::max<CGFloat>(64.0, contentWidth - kStatsOverlayColumnGap - 44.0));
+    const CGFloat valueW = std::clamp<CGFloat>(desiredValueW, 0.0, maxValueW);
+    const CGFloat labelW =
+        std::max<CGFloat>(0.0, contentWidth - valueW - kStatsOverlayColumnGap);
+
+    const CGFloat labelH = std::min(kStatsOverlayRowHeight, std::ceil(labelSize.height));
+    const CGFloat valueH = std::min(kStatsOverlayRowHeight, std::ceil(valueSize.height));
+    const CGFloat labelY = y + std::floor((kStatsOverlayRowHeight - labelH) * 0.5);
+    const CGFloat valueY = y + std::floor((kStatsOverlayRowHeight - valueH) * 0.5);
+    constexpr NSStringDrawingOptions drawOptions =
+        NSStringDrawingUsesLineFragmentOrigin |
+        NSStringDrawingTruncatesLastVisibleLine;
+    if (labelW >= 4.0) {
+      [labelAttr drawWithRect:NSMakeRect(kStatsOverlayPadX, labelY, labelW, labelH)
+                      options:drawOptions
+                      context:nil];
+    }
+    [valueAttr drawWithRect:NSMakeRect(kStatsOverlayPadX + contentWidth - valueW,
+                                       valueY, valueW, valueH)
+                    options:drawOptions
+                    context:nil];
+    y += kStatsOverlayRowHeight + kStatsOverlayRowSpacing;
+  }
+}
+
+@end
+
 @interface CrossDeskMetalVideoView : CrossDeskDecorationView
 @property(nonatomic, readonly) CAMetalLayer* surface;
 - (NSSize)updateViewport;
@@ -1441,12 +1626,288 @@ void ToggleMacDisplayWindowFullscreen(void* slint_view) {
 }
 
 struct MacMetalVideoRenderer::Impl {
+  struct DirectScanoutStatsState
+      : std::enable_shared_from_this<DirectScanoutStatsState> {
+    std::mutex mutex;
+    VideoRenderer::DirectScanoutStatsOverlay latest_overlay;
+    std::atomic<bool> alive{true};
+    std::atomic<bool> direct_scanout_active{false};
+    std::atomic<bool> panel_visible_atomic{false};
+
+    // Main-thread only AppKit state.
+    __weak NSView* slint_view = nil;
+    __weak NSWindow* observed_window = nil;
+    __weak NSWindow* attached_parent = nil;
+    CrossDeskStatsOverlayPanel* __strong panel = nil;
+    CrossDeskStatsOverlayView* __strong view = nil;
+    NSMutableArray<id<NSObject>>* __strong observers = nil;
+    VideoRenderer::DirectScanoutStatsOverlay rendered_overlay;
+    NSSize card_size = NSZeroSize;
+
+    void RemoveObserversOnMainThread() {
+      if (observers == nil) {
+        observed_window = nil;
+        return;
+      }
+      NSNotificationCenter* center = NSNotificationCenter.defaultCenter;
+      for (id<NSObject> token in observers) {
+        [center removeObserver:token];
+      }
+      [observers removeAllObjects];
+      observers = nil;
+      observed_window = nil;
+    }
+
+    void InstallObserversOnMainThread(NSWindow* window) {
+      NSWindow* current_observed = observed_window;
+      if (current_observed == window && observers != nil) return;
+      RemoveObserversOnMainThread();
+      if (window == nil) return;
+      observed_window = window;
+      NSMutableArray<id<NSObject>>* observer_list = [NSMutableArray array];
+      observers = observer_list;
+      NSNotificationCenter* center = NSNotificationCenter.defaultCenter;
+      std::weak_ptr<DirectScanoutStatsState> weak_state = shared_from_this();
+
+      const auto add_observer = [center, observer_list, weak_state](
+                                    NSNotificationName name, id object,
+                                    bool force_hide) {
+        std::weak_ptr<DirectScanoutStatsState> callback_weak = weak_state;
+        id<NSObject> token = [center addObserverForName:name
+                                                 object:object
+                                                  queue:nil
+                                             usingBlock:^(NSNotification*) {
+          if ([NSThread isMainThread]) {
+            if (auto locked = callback_weak.lock()) {
+              if (force_hide) {
+                locked->HidePanelOnMainThread();
+              } else {
+                locked->SyncOnMainThread();
+              }
+            }
+            return;
+          }
+          std::weak_ptr<DirectScanoutStatsState> async_weak = callback_weak;
+          dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+              if (auto locked = async_weak.lock()) {
+                if (force_hide) {
+                  locked->HidePanelOnMainThread();
+                } else {
+                  locked->SyncOnMainThread();
+                }
+              }
+            }
+          });
+        }];
+        if (token != nil) {
+          [observer_list addObject:token];
+        }
+      };
+
+      NSApplication* app = NSApplication.sharedApplication;
+      add_observer(NSWindowWillExitFullScreenNotification, window, true);
+      add_observer(NSWindowDidExitFullScreenNotification, window, true);
+      add_observer(NSWindowDidResignKeyNotification, window, true);
+      add_observer(NSWindowWillMiniaturizeNotification, window, true);
+      add_observer(NSWindowDidMiniaturizeNotification, window, true);
+      add_observer(NSWindowWillCloseNotification, window, true);
+      if (app != nil) {
+        add_observer(NSApplicationDidResignActiveNotification, app, true);
+      }
+
+      add_observer(NSWindowDidBecomeKeyNotification, window, false);
+      add_observer(NSWindowDidResizeNotification, window, false);
+      add_observer(NSWindowDidMoveNotification, window, false);
+      add_observer(NSWindowDidChangeOcclusionStateNotification, window, false);
+      if (app != nil) {
+        add_observer(NSApplicationDidBecomeActiveNotification, app, false);
+      }
+    }
+
+    void AttachViewOnMainThread(NSView* view_to_attach) {
+      slint_view = view_to_attach;
+      InstallObserversOnMainThread(view_to_attach.window);
+      SyncOnMainThread();
+    }
+
+    void HidePanelOnMainThread() {
+      panel_visible_atomic.store(false, std::memory_order_release);
+      NSWindow* strong_attached = attached_parent;
+      if (panel == nil) {
+        attached_parent = nil;
+        return;
+      }
+      NSWindow* current_parent = panel.parentWindow ?: strong_attached;
+      if (current_parent != nil) {
+        [current_parent removeChildWindow:panel];
+      }
+      attached_parent = nil;
+      [panel orderOut:nil];
+    }
+
+    void DetachOnMainThread() {
+      direct_scanout_active.store(false, std::memory_order_release);
+      RemoveObserversOnMainThread();
+      HidePanelOnMainThread();
+      if (panel != nil) {
+        [panel close];
+        panel = nil;
+      }
+      view = nil;
+      slint_view = nil;
+      rendered_overlay = {};
+      card_size = NSZeroSize;
+    }
+
+    static void DetachState(const std::shared_ptr<DirectScanoutStatsState>& state,
+                            bool mark_dead) {
+      if (!state) return;
+      if (mark_dead) {
+        state->alive.store(false, std::memory_order_release);
+      }
+      state->direct_scanout_active.store(false, std::memory_order_release);
+      if ([NSThread isMainThread]) {
+        @autoreleasepool {
+          state->DetachOnMainThread();
+        }
+        return;
+      }
+      std::shared_ptr<DirectScanoutStatsState> cleanup = state;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+          cleanup->DetachOnMainThread();
+        }
+      });
+    }
+
+    void RepositionPanelOnMainThread(NSWindow* parent) {
+      if (panel == nil || parent == nil ||
+          card_size.width <= 0.0 || card_size.height <= 0.0) {
+        return;
+      }
+      NSView* content = parent.contentView;
+      const NSRect anchor_screen = content != nil
+          ? [parent convertRectToScreen:
+                [content convertRect:content.bounds toView:nil]]
+          : parent.frame;
+      constexpr CGFloat kOverlayMargin = 16.0;
+      const CGFloat x = std::max(
+          NSMinX(anchor_screen) + kOverlayMargin,
+          NSMaxX(anchor_screen) - card_size.width - kOverlayMargin);
+      const CGFloat y = std::max(
+          NSMinY(anchor_screen) + kOverlayMargin,
+          NSMaxY(anchor_screen) - card_size.height - kOverlayMargin);
+      const NSRect target_frame = NSMakeRect(
+          std::round(x), std::round(y), card_size.width, card_size.height);
+      if (!NSEqualRects(panel.frame, target_frame)) {
+        [panel setFrame:target_frame display:YES];
+      }
+    }
+
+    void SyncOnMainThread() {
+      if (!alive.load(std::memory_order_acquire)) {
+        DetachOnMainThread();
+        return;
+      }
+      VideoRenderer::DirectScanoutStatsOverlay overlay;
+      {
+        std::lock_guard lock(mutex);
+        overlay = latest_overlay;
+      }
+      NSView* host_view = slint_view;
+      NSWindow* parent = host_view.window;
+      NSWindow* current_observed = observed_window;
+      if (parent != current_observed) {
+        InstallObserversOnMainThread(parent);
+      }
+      const bool parent_fullscreen =
+          host_view != nil &&
+          parent != nil &&
+          (parent.styleMask & NSWindowStyleMaskFullScreen) != 0 &&
+          !IsStreamWindowFullscreenTransitioning((__bridge void*)host_view);
+      const bool parent_active_visible =
+          parent != nil &&
+          NSApplication.sharedApplication.isActive &&
+          parent.isVisible &&
+          !parent.isMiniaturized &&
+          parent.isKeyWindow &&
+          (parent.occlusionState & NSWindowOcclusionStateVisible) != 0;
+      const bool should_show =
+          direct_scanout_active.load(std::memory_order_acquire) &&
+          overlay.visible &&
+          !overlay.rows.empty() &&
+          host_view != nil &&
+          parent_fullscreen &&
+          parent_active_visible;
+      if (!should_show) {
+        HidePanelOnMainThread();
+        return;
+      }
+
+      if (panel == nil) {
+        panel = [[CrossDeskStatsOverlayPanel alloc]
+            initWithContentRect:NSMakeRect(0, 0, 220, 120)
+                      styleMask:(NSWindowStyleMaskBorderless |
+                                 NSWindowStyleMaskNonactivatingPanel)
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        panel.ignoresMouseEvents = YES;
+        panel.opaque = NO;
+        panel.backgroundColor = [NSColor clearColor];
+        panel.hasShadow = NO;
+        panel.hidesOnDeactivate = YES;
+        panel.releasedWhenClosed = NO;
+        panel.animationBehavior = NSWindowAnimationBehaviorNone;
+        panel.collectionBehavior =
+            NSWindowCollectionBehaviorFullScreenAuxiliary |
+            NSWindowCollectionBehaviorTransient |
+            NSWindowCollectionBehaviorIgnoresCycle;
+        view = [[CrossDeskStatsOverlayView alloc]
+            initWithFrame:panel.contentView.bounds];
+        view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        panel.contentView = view;
+      }
+
+      if (rendered_overlay != overlay ||
+          card_size.width <= 0.0 || card_size.height <= 0.0) {
+        card_size = [view updateRows:overlay.rows];
+        rendered_overlay = overlay;
+        if (card_size.width <= 0.0 || card_size.height <= 0.0) {
+          HidePanelOnMainThread();
+          return;
+        }
+      }
+
+      RepositionPanelOnMainThread(parent);
+
+      NSWindow* strong_attached = attached_parent;
+      NSWindow* current_parent = panel.parentWindow ?: strong_attached;
+      if (current_parent != nil && current_parent != parent) {
+        [current_parent removeChildWindow:panel];
+        attached_parent = nil;
+      }
+      bool needs_order_front = !panel.isVisible;
+      if (panel.parentWindow != parent) {
+        [parent addChildWindow:panel ordered:NSWindowAbove];
+        attached_parent = parent;
+        needs_order_front = true;
+      }
+      if (needs_order_front) {
+        [panel orderFront:nil];
+      }
+      panel_visible_atomic.store(true, std::memory_order_release);
+    }
+  };
+
   id<MTLDevice> device = nil;
   id<MTLCommandQueue> command_queue = nil;
   id<MTLRenderPipelineState> pipeline = nil;
   CVMetalTextureCacheRef texture_cache = nullptr;
   std::shared_ptr<SharedFrameState> frames =
       std::make_shared<SharedFrameState>();
+  std::shared_ptr<DirectScanoutStatsState> stats_state =
+      std::make_shared<DirectScanoutStatsState>();
   NSView* slint_view = nil;
   CrossDeskMetalVideoView* video_view = nil;
   NSLayoutConstraint* video_top = nil;
@@ -1456,6 +1917,7 @@ struct MacMetalVideoRenderer::Impl {
   double last_top_inset_points = 0.0;
   bool main_window_attached = true;
   bool direct_scanout_active = false;
+  std::atomic<bool> direct_scanout_active_atomic{false};
   std::atomic<bool> direct_scanout_allowed{false};
   std::atomic<bool> attached{false};
   std::atomic<bool> native_path_logged{false};
@@ -1543,7 +2005,12 @@ struct MacMetalVideoRenderer::Impl {
   }
 
   ~Impl() {
+    if (stats_state) {
+      stats_state->alive.store(false, std::memory_order_release);
+    }
     DetachViews();
+    DirectScanoutStatsState::DetachState(stats_state, /*mark_dead=*/true);
+    stats_state.reset();
     frames.reset();
     if (texture_cache) {
       CVMetalTextureCacheFlush(texture_cache, 0);
@@ -1568,6 +2035,8 @@ struct MacMetalVideoRenderer::Impl {
   void DetachViews() {
     @autoreleasepool {
       ApplyDirectScanoutOnMainThread(false);
+      direct_scanout_active_atomic.store(false, std::memory_order_release);
+      DirectScanoutStatsState::DetachState(stats_state, /*mark_dead=*/false);
       attached.store(false, std::memory_order_release);
       if (frames) {
         std::lock_guard lock(frames->mutex);
@@ -1626,6 +2095,7 @@ struct MacMetalVideoRenderer::Impl {
       hidden_slint_layers = nil;
       main_window_attached = true;
       direct_scanout_active = false;
+      direct_scanout_active_atomic.store(false, std::memory_order_release);
       last_top_inset_points = 0.0;
     }
   }
@@ -1732,6 +2202,10 @@ struct MacMetalVideoRenderer::Impl {
     if (enable) {
       HideSlintOverlayLayers();
       direct_scanout_active = true;
+      direct_scanout_active_atomic.store(true, std::memory_order_release);
+      if (stats_state) {
+        stats_state->direct_scanout_active.store(true, std::memory_order_release);
+      }
       if (main_window_attached) {
         RestoreVideoViewOrder();
       } else if (video_view != nil) {
@@ -1747,6 +2221,10 @@ struct MacMetalVideoRenderer::Impl {
       LOG_INFO("macOS Metal Direct-to-Display scanout enabled");
     } else {
       direct_scanout_active = false;
+      direct_scanout_active_atomic.store(false, std::memory_order_release);
+      if (stats_state) {
+        stats_state->direct_scanout_active.store(false, std::memory_order_release);
+      }
       for (CALayer* layer in hidden_slint_layers) {
         layer.hidden = NO;
       }
@@ -1765,6 +2243,13 @@ struct MacMetalVideoRenderer::Impl {
       LOG_INFO("macOS Metal Direct-to-Display scanout disabled");
     }
     [CATransaction commit];
+    if (stats_state) {
+      if (enable) {
+        stats_state->SyncOnMainThread();
+      } else {
+        stats_state->HidePanelOnMainThread();
+      }
+    }
     return true;
   }
 
@@ -1801,6 +2286,10 @@ struct MacMetalVideoRenderer::Impl {
     }
     if (changed) *changed = geometry_dirty;
     const NSSize limit = [video_view updateViewport];
+    if (stats_state && direct_scanout_active &&
+        stats_state->panel_visible_atomic.load(std::memory_order_acquire)) {
+      stats_state->RepositionPanelOnMainThread(slint_view.window);
+    }
     return CGSizeMake(limit.width * scale, limit.height * scale);
   }
 };
@@ -1922,6 +2411,48 @@ void MacMetalVideoRenderer::SetDirectScanoutAllowed(bool allowed) {
     }
     if (notify) notify();
   }
+}
+
+bool MacMetalVideoRenderer::IsDirectScanoutActive() const {
+  return impl_ &&
+         impl_->direct_scanout_active_atomic.load(std::memory_order_acquire);
+}
+
+void MacMetalVideoRenderer::UpdateDirectScanoutStatsOverlay(
+    const DirectScanoutStatsOverlay& overlay) {
+  if (!impl_ || !impl_->stats_state) return;
+  auto state = impl_->stats_state;
+  bool changed = false;
+  {
+    std::lock_guard lock(state->mutex);
+    if (state->latest_overlay != overlay) {
+      state->latest_overlay = overlay;
+      changed = true;
+    }
+  }
+  const bool direct_active =
+      impl_->direct_scanout_active_atomic.load(std::memory_order_acquire);
+  const bool panel_visible =
+      state->panel_visible_atomic.load(std::memory_order_acquire);
+  const bool want_visible =
+      direct_active && overlay.visible && !overlay.rows.empty();
+  if (!changed && want_visible == panel_visible) {
+    return;
+  }
+  if ([NSThread isMainThread]) {
+    @autoreleasepool {
+      state->SyncOnMainThread();
+    }
+    return;
+  }
+  std::weak_ptr<Impl::DirectScanoutStatsState> weak_state = state;
+  dispatch_async(dispatch_get_main_queue(), ^{
+    @autoreleasepool {
+      if (auto locked = weak_state.lock()) {
+        locked->SyncOnMainThread();
+      }
+    }
+  });
 }
 
 MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNv12(std::string_view remote_id,
@@ -2173,6 +2704,9 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
     impl_->slint_view.wantsLayer = YES;
     impl_->slint_view.layer.opaque = NO;
     impl_->slint_view.layer.backgroundColor = NSColor.clearColor.CGColor;
+    if (impl_->stats_state) {
+      impl_->stats_state->AttachViewOnMainThread(requested_view);
+    }
 
     impl_->video_view =
         [[CrossDeskMetalVideoView alloc] initWithFrame:requested_view.frame];

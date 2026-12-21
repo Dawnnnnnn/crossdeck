@@ -428,6 +428,19 @@ void SlintVideoPresenter<Window>::SetDirectScanoutAllowed(bool allowed) {
 }
 
 template <typename Window>
+bool SlintVideoPresenter<Window>::IsDirectScanoutActive() const {
+  if (!impl_ || !impl_->renderer) return false;
+  return impl_->renderer->IsDirectScanoutActive();
+}
+
+template <typename Window>
+void SlintVideoPresenter<Window>::UpdateDirectScanoutStatsOverlay(
+    const VideoRenderer::DirectScanoutStatsOverlay& overlay) {
+  if (!impl_ || !impl_->renderer) return;
+  impl_->renderer->UpdateDirectScanoutStatsOverlay(overlay);
+}
+
+template <typename Window>
 typename SlintVideoPresenter<Window>::PresentResult SlintVideoPresenter<Window>::Present(
     const Frame& incoming_frame) {
 #if !defined(__APPLE__) && !defined(__OHOS__)

@@ -2,7 +2,9 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <string>
 
 #include "rendering/video_latency.h"
 
@@ -190,6 +192,152 @@ void TestLatencyBreakdownSnapshotAndWindow() {
   assert(std::abs(diag->latency.commit_to_present_max_ms - 12.0) < 0.5);
 }
 
+void TestMedianResilienceToSingleFrameSpike() {
+  auto stats = std::make_shared<VideoLatencyStats>();
+  const auto base = VideoLatencyFrame::Clock::now();
+
+  // 59 smooth frames at 17 ms (13 ms processing + 4 ms present) plus 1 WAN
+  // retransmission spike at 480 ms (470 ms processing + 10 ms present).
+  for (int i = 0; i < 60; ++i) {
+    const auto recv = base + std::chrono::milliseconds(i * 15);
+    const int64_t now_us = 100'000'000 + i * 15'000;
+    const bool spike = (i == 37);
+    const int proc_ms = spike ? 470 : 13;
+    const int present_ms = spike ? 10 : 4;
+    auto frame = stats->Frame(
+        static_cast<uint64_t>(now_us - proc_ms * 1000), now_us, recv);
+    frame.MarkPresented(recv + std::chrono::milliseconds(present_ms));
+  }
+
+  auto snap = stats->Get(base + 920ms);
+  assert(snap.has_value());
+  assert(!snap->estimated);
+  assert(snap->samples == 60);
+  assert(snap->HasPresentBreakdown());
+
+  // Arithmetic mean jumps to (59 * 17 + 480) / 60 ~= 24.72 ms.
+  assert(std::abs(snap->average_ms - ((59.0 * 17.0 + 480.0) / 60.0)) < 0.2);
+  assert(snap->average_ms > 24.5);
+
+  // Exact P50 stays locked at 17 ms (13 + 4).
+  assert(std::abs(snap->median_ms - 17.0) < 0.1);
+  assert(std::abs(snap->MedianE2eMs() - 17.0) < 0.1);
+  assert(std::abs(snap->processing_median_ms - 13.0) < 0.1);
+  assert(std::abs(snap->ProcessingMedianMs() - 13.0) < 0.1);
+  assert(std::abs(snap->recv_to_present_median_ms - 4.0) < 0.1);
+  assert(std::abs(snap->PresentMedianMs() - 4.0) < 0.1);
+
+  assert(FormatVideoLatencyText(*snap, false) == "17 ms (13+4)");
+  assert(FormatVideoLatencyText(*snap, true) == "17 ms (13+4 · Direct)");
+}
+
+void TestMedianEdgeCasesAndPresentedPrecedence() {
+  // Single sample.
+  {
+    auto stats = std::make_shared<VideoLatencyStats>();
+    const auto base = VideoLatencyFrame::Clock::now();
+    const int64_t now_us = 200'000'000;
+    auto f = stats->Frame(static_cast<uint64_t>(now_us - 12'000), now_us, base);
+    f.MarkPresented(base + 5ms);
+    auto snap = stats->Get(base + 10ms);
+    assert(snap.has_value());
+    assert(snap->samples == 1);
+    assert(std::abs(snap->MedianE2eMs() - 17.0) < 0.1);
+    assert(std::abs(snap->ProcessingMedianMs() - 12.0) < 0.1);
+    assert(std::abs(snap->PresentMedianMs() - 5.0) < 0.1);
+  }
+
+  // Even sample count exact midpoint average (unordered insertion).
+  {
+    auto stats = std::make_shared<VideoLatencyStats>();
+    const auto base = VideoLatencyFrame::Clock::now();
+    const int proc_vals[4] = {20, 10, 30, 14};
+    const int pres_vals[4] = {12, 2, 8, 4};
+    for (int i = 0; i < 4; ++i) {
+      const auto recv = base + std::chrono::milliseconds(i * 20);
+      const int64_t now_us = 210'000'000 + i * 20'000;
+      auto f = stats->Frame(
+          static_cast<uint64_t>(now_us - proc_vals[i] * 1000), now_us, recv);
+      f.MarkPresented(recv + std::chrono::milliseconds(pres_vals[i]));
+    }
+    auto snap = stats->Get(base + 100ms);
+    assert(snap.has_value());
+    assert(snap->samples == 4);
+    // E2E sorted: {12, 18, 32, 38} -> median = (18 + 32) / 2 = 25.0
+    // Proc sorted: {10, 14, 20, 30} -> median = (14 + 20) / 2 = 17.0
+    // Present sorted: {2, 4, 8, 12} -> median = (4 + 8) / 2 = 6.0
+    assert(std::abs(snap->MedianE2eMs() - 25.0) < 0.1);
+    assert(std::abs(snap->ProcessingMedianMs() - 17.0) < 0.1);
+    assert(std::abs(snap->PresentMedianMs() - 6.0) < 0.1);
+  }
+
+  // Presented samples must take precedence over estimated samples in median too.
+  {
+    auto stats = std::make_shared<VideoLatencyStats>();
+    const auto base = VideoLatencyFrame::Clock::now();
+    for (int i = 0; i < 3; ++i) {
+      const auto recv = base + std::chrono::milliseconds(i * 20);
+      const int64_t now_us = 220'000'000 + i * 20'000;
+      auto f = stats->Frame(
+          static_cast<uint64_t>(now_us - 40'000), now_us, recv);
+      f.MarkEstimated(recv + 10ms);  // 50 ms estimated
+    }
+    auto est_only = stats->Get(base + 70ms);
+    assert(est_only.has_value());
+    assert(est_only->estimated);
+    assert(std::abs(est_only->MedianE2eMs() - 50.0) < 0.1);
+    assert(std::abs(est_only->ProcessingMedianMs() - 40.0) < 0.1);
+    assert(std::abs(est_only->PresentMedianMs() - 10.0) < 0.1);
+
+    // Add 2 real presented frames at 15 ms and 19 ms -> presented median = 17 ms.
+    for (int i = 0; i < 2; ++i) {
+      const auto recv = base + std::chrono::milliseconds(80 + i * 20);
+      const int64_t now_us = 230'000'000 + i * 20'000;
+      const int proc = (i == 0) ? 11 : 15;
+      auto f = stats->Frame(
+          static_cast<uint64_t>(now_us - proc * 1000), now_us, recv);
+      f.MarkPresented(recv + 4ms);
+    }
+    auto pres = stats->Get(base + 120ms);
+    assert(pres.has_value());
+    assert(!pres->estimated);
+    assert(pres->samples == 2);
+    assert(std::abs(pres->MedianE2eMs() - 17.0) < 0.1);
+    assert(std::abs(pres->ProcessingMedianMs() - 13.0) < 0.1);
+    assert(std::abs(pres->PresentMedianMs() - 4.0) < 0.1);
+  }
+}
+
+void TestFormatVideoLatencyText() {
+  VideoLatencyStats::Snapshot no_breakdown{};
+  no_breakdown.median_ms = 16.6;
+  no_breakdown.samples = 10;
+  no_breakdown.recv_to_present_samples = 0;
+  assert(!no_breakdown.HasPresentBreakdown());
+  assert(FormatVideoLatencyText(no_breakdown, false) == "17 ms");
+  assert(FormatVideoLatencyText(no_breakdown, true) == "17 ms · Direct");
+
+  VideoLatencyStats::Snapshot with_breakdown{};
+  with_breakdown.median_ms = 17.2;
+  with_breakdown.processing_median_ms = 13.4;
+  with_breakdown.recv_to_present_median_ms = 3.8;
+  with_breakdown.samples = 10;
+  with_breakdown.recv_to_present_samples = 10;
+  assert(with_breakdown.HasPresentBreakdown());
+  assert(FormatVideoLatencyText(with_breakdown, false) == "17 ms (13+4)");
+  assert(FormatVideoLatencyText(with_breakdown, true) == "17 ms (13+4 · Direct)");
+
+  // Negative / NaN values clamp cleanly to 0 without negative zeros.
+  VideoLatencyStats::Snapshot edge{};
+  edge.median_ms = -2.5;
+  edge.processing_median_ms = std::numeric_limits<double>::quiet_NaN();
+  edge.recv_to_present_median_ms = -0.1;
+  edge.samples = 1;
+  edge.recv_to_present_samples = 1;
+  assert(FormatVideoLatencyText(edge, false) == "0 ms (0+0)");
+  assert(FormatVideoLatencyText(edge, true) == "0 ms (0+0 · Direct)");
+}
+
 }  // namespace
 
 int main() {
@@ -197,6 +345,9 @@ int main() {
   TestJitterDetectionBreakdownAndCooldown();
   TestTooFewSamplesAndEstimatedFallback();
   TestLatencyBreakdownSnapshotAndWindow();
+  TestMedianResilienceToSingleFrameSpike();
+  TestMedianEdgeCasesAndPresentedPrecedence();
+  TestFormatVideoLatencyText();
   std::cout << "video_latency_jitter_test: PASS\n";
   return 0;
 }
