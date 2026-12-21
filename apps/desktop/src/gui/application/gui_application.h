@@ -214,6 +214,10 @@ private:
   void OpenLegacyFileSendDialog(const std::shared_ptr<RemoteSession>& session);
   bool HasActiveFileTransfers(const std::string& remote);
   void SyncFileTransferSessions();
+  void OpenPortForwardingWindow(const std::string& remote);
+  void OpenPortForwardingOrPrompt(const std::shared_ptr<RemoteSession>& session);
+  bool HasVisiblePortForwardingWindow(const std::string& remote) const;
+  void SyncPortForwardingSessions();
   void PromoteSessionToDesktop(const std::shared_ptr<RemoteSession>& session);
   std::string SessionDisplayName(const std::string& remote);
   void CancelFileTransfer(uint32_t file_id);
@@ -272,7 +276,7 @@ private:
   void JoinPortableWindowsServiceInstallThread();
 #endif
   void ConnectFromUi(const std::string &remote_id, bool view_only,
-                     bool file_transfer = false);
+                     bool file_transfer = false, bool port_forward = false);
   void SetSessionViewOnly(const std::shared_ptr<RemoteSession>& session, bool view_only);
   void DisconnectSession(const std::string &remote_id);
   // True defers disconnect until SyncStreamWindow consumes the lock result.

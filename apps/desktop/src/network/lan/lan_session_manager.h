@@ -7,8 +7,10 @@
 #ifndef _LAN_SESSION_MANAGER_H_
 #define _LAN_SESSION_MANAGER_H_
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <future>
@@ -17,6 +19,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <vector>
 
 #include "lan_auth_limiter.h"
 #include "lan_password.h"
@@ -102,6 +105,18 @@ class SessionManager {
   void ResetPassword();
   void SetPassword(std::string password);
   bool listening() const { return !listeners_.empty(); }
+  std::vector<uint16_t> ListeningPorts() const {
+    std::vector<uint16_t> ports;
+    ports.reserve(listeners_.size());
+    for (const auto& [_, listener] : listeners_) {
+      if (listener.port >= 1 && listener.port <= 65535) {
+        ports.push_back(static_cast<uint16_t>(listener.port));
+      }
+    }
+    std::sort(ports.begin(), ports.end());
+    ports.erase(std::unique(ports.begin(), ports.end()), ports.end());
+    return ports;
+  }
   struct ListenerIssue {
     std::string address;
     unsigned port;

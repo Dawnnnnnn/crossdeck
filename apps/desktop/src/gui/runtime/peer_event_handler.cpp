@@ -1,5 +1,6 @@
 #include "runtime/peer_event_handler.h"
 #include <bounded_json.h>
+#include <port_forward_protocol.h>
 
 #include <remote_action.h>
 #include <nlohmann/json.hpp>
@@ -557,12 +558,15 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
 
         // The first HostInfo can arrive before the host is ready to accept it.
         const bool file_only = props->file_transfer_only_.load();
+        const bool tunnel_only = props->tunnel_only_.load();
+        const bool no_screen_only = file_only || tunnel_only;
         auto info = runtime->BuildHostInformation(
             true,
-            file_only ? std::vector<DisplayResolutionPreference>{}
-                      : runtime->remote_display_settings_.GetResolutions(
-                            props->device_preference_key_));
-        if (file_only) info["host_info"]["file_transfer_only"] = true;
+            no_screen_only ? std::vector<DisplayResolutionPreference>{}
+                           : runtime->remote_display_settings_.GetResolutions(
+                                 props->device_preference_key_));
+        if (no_screen_only) info["host_info"]["file_transfer_only"] = true;
+        if (tunnel_only) info["host_info"]["tunnel_only"] = true;
         const auto msg = info.dump();
         const int ret = MiniRtcSendReliableDataFrame(
             props->peer_, msg.data(), msg.size(), runtime->control_data_label_.c_str());
@@ -578,6 +582,7 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
       case MiniRtcConnectionProxyRelayUnavailable:
       case MiniRtcConnectionFailed:
       case MiniRtcConnectionClosed: {
+        runtime->port_forward_.DetachClientSession(remote_id, /*async_stop=*/true);
         runtime->keyboard_.ReleaseRemotePressedKeys(remote_id,
                                                     "connection_closed");
         props->connection_established_ = false;
@@ -594,6 +599,10 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
           props->relative_mouse_supported_ = false;
           props->precise_wheel_supported_ = false;
           props->side_buttons_supported_ = false;
+          props->port_forward_supported_ = false;
+          props->port_forward_allowed_ = false;
+          props->port_forward_lan_allowed_ = false;
+          props->port_forward_version_ = 0;
           props->supports_text_input_ = false;
           props->keyboard_layout_mode_ = KeyboardLayoutMode::Physical;
           props->remote_app_version_.clear();
@@ -765,12 +774,12 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
 
       runtime->is_server_mode_ = true;
       runtime->remote_client_id_ = remote_id;
-      bool file_only = false;
+      bool no_screen_only = false;
       {
         std::shared_lock lock(runtime->connection_status_mutex_);
-        file_only = runtime->privacy_sessions_.IsFileTransferOnly(remote_id);
+        no_screen_only = runtime->privacy_sessions_.IsNoScreenOnly(remote_id);
       }
-      if (!file_only && !runtime->UsesHostMirror(remote_id))
+      if (!no_screen_only && !runtime->UsesHostMirror(remote_id))
         runtime->start_mouse_controller_ = true;
     }
   }
@@ -899,6 +908,14 @@ nlohmann::json GuiRuntime::BuildHostInformation(bool advertise_trust,
   action.i.supports_clipboard_images = action.i.supports_file_clipboard;
   action.i.file_clipboard_version = action.i.supports_file_clipboard ? 2 : 0;
 #endif
+  const int pf_mode = config_center_ ? config_center_->GetPortForwardMode()
+                                     : ConfigCenter::kDefaultPortForwardMode;
+  action.i.supports_port_forward = true;
+  action.i.port_forward_allowed =
+      pf_mode >= ConfigCenter::kPortForwardModeLoopbackOnly;
+  action.i.port_forward_lan_allowed =
+      pf_mode >= ConfigCenter::kPortForwardModeLan;
+  action.i.port_forward_version = static_cast<int>(port_forward::kProtocolVersion);
   for (std::size_t i = 0; i < action.i.display_num; ++i)
     LOG_INFO("Local display [{}:{}] {}x{}", i + 1, action.i.display_list[i],
              action.i.right[i] - action.i.left[i], action.i.bottom[i] - action.i.top[i]);
@@ -978,6 +995,14 @@ void GuiRuntime::SendHostInformation(const std::string& id, nlohmann::json infor
     host["lock_on_disconnect"] = config_center_->IsLockOnDisconnect();
     if (HasOtherLockControllers()) host["other_controllers_connected"] = true;
     else host.erase("other_controllers_connected");
+    const int pf_mode = config_center_->GetPortForwardMode();
+    host["supports_port_forward"] = true;
+    host["port_forward_allowed"] =
+        pf_mode >= ConfigCenter::kPortForwardModeLoopbackOnly;
+    host["port_forward_lan_allowed"] =
+        pf_mode >= ConfigCenter::kPortForwardModeLan;
+    host["port_forward_version"] =
+        static_cast<int>(port_forward::kProtocolVersion);
   }
 #endif
 #ifdef __APPLE__

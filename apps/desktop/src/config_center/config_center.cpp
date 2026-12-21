@@ -160,7 +160,8 @@ int ConfigCenter::Load(LoadMode mode) {
       trusted_devices_only_.store(true);
       ip_direct_only_.store(true);
       clipboard_sync_enabled_.store(false);
-      LOG_ERROR("Cannot read existing configuration; disabling ID connections and clipboard sync and restricting LAN access");
+      port_forward_mode_.store(kPortForwardModeDisabled);
+      LOG_ERROR("Cannot read existing configuration; disabling ID connections, clipboard sync, and port forwarding and restricting LAN access");
       return -1;
     }
     if (mode == LoadMode::RepairFile) Save();
@@ -367,6 +368,16 @@ int ConfigCenter::Load(LoadMode mode) {
 #endif
   lock_on_disconnect_.store(
       ini_->GetBoolValue(section_, "lock_on_disconnect", false));
+  const long raw_port_forward_mode =
+      ini_->GetLongValue(section_, "port_forward_mode", kDefaultPortForwardMode);
+  const int clamped_port_forward_mode = static_cast<int>(
+      std::clamp<long>(raw_port_forward_mode, kPortForwardModeDisabled, kPortForwardModeLan));
+  port_forward_mode_.store(clamped_port_forward_mode);
+  if (ini_->GetValue(section_, "port_forward_mode", nullptr) != nullptr &&
+      raw_port_forward_mode != clamped_port_forward_mode) {
+    ini_->SetLongValue(section_, "port_forward_mode", clamped_port_forward_mode);
+    persist_config_migration = true;
+  }
   keep_awake_ = ParseKeepAwakeMode(ini_->GetValue(section_, "keep_awake", "off"))
                     .value_or(KeepAwakeMode::off);
   roughtime_enabled_.store(ini_->GetBoolValue(section_, "enable_roughtime", false));
@@ -591,6 +602,7 @@ int ConfigCenter::Save() {
   ini_->SetBoolValue(section_, "capture_all_audio_outputs", capture_all_audio_outputs_.load());
 #endif
   ini_->SetBoolValue(section_, "lock_on_disconnect", lock_on_disconnect_.load());
+  ini_->SetLongValue(section_, "port_forward_mode", GetPortForwardMode());
   ini_->SetValue(section_, "keep_awake", KeepAwakeName(GetKeepAwakeMode()));
   ini_->SetBoolValue(section_, "enable_roughtime", IsRoughtimeEnabled());
   ini_->SetBoolValue(section_, "trusted_devices_only", trusted_devices_only_.load());
@@ -652,6 +664,7 @@ std::string ConfigCenter::ExportSharedHostConfig(std::optional<bool> ip_only,
   host.SetBoolValue(section_, "enable_roughtime", IsRoughtimeEnabled());
   host.SetBoolValue(section_, "trusted_devices_only", trusted_devices_only_.load());
   host.SetBoolValue(section_, "lock_on_disconnect", lock_on_disconnect_.load());
+  host.SetLongValue(section_, "port_forward_mode", GetPortForwardMode());
   host.SetValue(section_, "keep_awake", KeepAwakeName(GetKeepAwakeMode()));
   host.SetBoolValue(section_, "enable_privacy_screen", false);
   host.SetBoolValue(section_, "save_remote_previews", false);
@@ -701,6 +714,9 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
   const bool roughtime = host.GetBoolValue(section_, "enable_roughtime", false);
   const bool trusted = host.GetBoolValue(section_, "trusted_devices_only", false);
   const bool lock = host.GetBoolValue(section_, "lock_on_disconnect", lock_on_disconnect_.load());
+  const int port_forward_mode = static_cast<int>(std::clamp<long>(
+      host.GetLongValue(section_, "port_forward_mode", GetPortForwardMode()),
+      kPortForwardModeDisabled, kPortForwardModeLan));
   const auto keep_awake = ParseKeepAwakeMode(
       host.GetValue(section_, "keep_awake", KeepAwakeName(GetKeepAwakeMode())));
   MiniRtcSignalServerAddress address{};
@@ -729,7 +745,8 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
                    {"enable_roughtime", roughtime ? "true" : "false"},
                    {"trusted_devices_only", trusted ? "true" : "false"},
                    {"keep_awake", KeepAwakeName(*keep_awake)},
-                   {"lock_on_disconnect", lock ? "true" : "false"}}) != 0) {
+                   {"lock_on_disconnect", lock ? "true" : "false"},
+                   {"port_forward_mode", std::to_string(port_forward_mode)}}) != 0) {
 #ifdef _WIN32
     if (old_proxy.credential != proxy.credential) RemoveProxyPassword(proxy, directory);
 #endif
@@ -754,6 +771,7 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
   roughtime_enabled_.store(roughtime);
   trusted_devices_only_.store(trusted);
   lock_on_disconnect_.store(lock);
+  port_forward_mode_.store(port_forward_mode);
   keep_awake_ = *keep_awake;
   return 0;
 }
@@ -1271,6 +1289,22 @@ int ConfigCenter::SetLockOnDisconnect(bool enabled) {
 
 bool ConfigCenter::IsLockOnDisconnect() const {
   return lock_on_disconnect_.load();
+}
+
+int ConfigCenter::SetPortForwardMode(int mode) {
+  const int clamped =
+      std::clamp(mode, kPortForwardModeDisabled, kPortForwardModeLan);
+  if (clamped == GetPortForwardMode()) return 0;
+  if (StoreValues({{"port_forward_mode", std::to_string(clamped)}}) != 0) {
+    return -1;
+  }
+  port_forward_mode_.store(clamped);
+  return 0;
+}
+
+int ConfigCenter::GetPortForwardMode() const {
+  return std::clamp(port_forward_mode_.load(), kPortForwardModeDisabled,
+                    kPortForwardModeLan);
 }
 
 int ConfigCenter::SetKeepAwakeMode(KeepAwakeMode mode) {

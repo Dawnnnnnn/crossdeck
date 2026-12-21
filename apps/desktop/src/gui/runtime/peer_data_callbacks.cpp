@@ -90,8 +90,9 @@ bool PeerEventHandler::QueueEarlyData(const char* data, size_t size,
   std::lock_guard lock(early_data_mutex_);
   if (session->authorized) return false;
   // Keep bounded reliable metadata until the manager commits Connected. Mouse,
-  // keyboard, clipboard and files never enter this pre-authorization queue.
-  if (std::string_view(label, label_size) != owner_.control_data_label_)
+  // keyboard, clipboard, files and tunnel frames never enter this pre-auth queue.
+  const std::string_view channel(label, label_size);
+  if (channel == kTunnelStream || channel != owner_.control_data_label_)
     return true;
   // A display mode list can exceed the per-frame limit. Keep the total queue
   // bounded and only allow that exception for HostInfo.
@@ -149,6 +150,18 @@ void PeerEventHandler::OnReceiveDataBuffer(
         runtime->ForwardUserSessionData(remote_id, source_id, data, size, trusted)) return;
 #endif
     if (!trusted) return;
+  }
+  if (source_id == kTunnelStream) {
+    if (viewer) {
+      if (!viewer->closing_.load() && !viewer->view_only_.load() &&
+          viewer->connection_established_) {
+        runtime->port_forward_.OnClientFrame(remote_id, data, size);
+      }
+    } else if (!runtime->UsesHostMirror(remote_id) &&
+               runtime->IsAuthorizedController(remote_id)) {
+      runtime->port_forward_.OnHostFrame(remote_id, data, size);
+    }
+    return;
   }
   // The service-owned host runs as SYSTEM. Do not expose filesystem or
   // clipboard operations in that security context.
@@ -494,7 +507,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
     if (!runtime->IsAuthorizedController(remote_id)) return;
     {
       std::shared_lock lock(runtime->connection_status_mutex_);
-      if (runtime->privacy_sessions_.IsFileTransferOnly(remote_id)) return;
+      if (runtime->privacy_sessions_.IsNoScreenOnly(remote_id)) return;
     }
     if (remote_action.type == ControlType::touch_frame && source_id != runtime->mouse_label_) return;
     if (remote_action.type == ControlType::text_input &&
@@ -510,7 +523,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
     if (!runtime->IsAuthorizedController(remote_id)) return;
     {
       std::shared_lock lock(runtime->connection_status_mutex_);
-      if (runtime->privacy_sessions_.IsFileTransferOnly(remote_id)) return;
+      if (runtime->privacy_sessions_.IsNoScreenOnly(remote_id)) return;
     }
 #ifdef _WIN32
     if (runtime->privacy_.Engaged() && !IsWindowsPrivacyDesktopAvailable())
@@ -654,6 +667,15 @@ void PeerEventHandler::OnReceiveDataBuffer(
         props->relative_mouse_supported_ = remote_action.i.supports_relative_mouse;
         props->precise_wheel_supported_ = remote_action.i.supports_precise_wheel;
         props->side_buttons_supported_ = remote_action.i.supports_side_buttons;
+        props->port_forward_supported_ = remote_action.i.supports_port_forward;
+        props->port_forward_allowed_ =
+            remote_action.i.supports_port_forward &&
+            remote_action.i.port_forward_allowed;
+        props->port_forward_lan_allowed_ =
+            remote_action.i.supports_port_forward &&
+            remote_action.i.port_forward_allowed &&
+            remote_action.i.port_forward_lan_allowed;
+        props->port_forward_version_ = remote_action.i.port_forward_version;
         const auto platform = remote_action.i.platform;
         auto layout_mode = KeyboardLayoutMode::Physical;
         if (remote_action.i.supports_text_input) {
@@ -789,37 +811,38 @@ void PeerEventHandler::OnReceiveDataBuffer(
       }
       LOG_DEBUG("Remote hostname: [{}]", host_name);
       if (source_id == runtime->control_data_label_) {
-        const bool file_only = remote_action.i.file_transfer_only;
-        bool was_file_only = false;
+        const bool no_screen_only =
+            remote_action.i.file_transfer_only || remote_action.i.tunnel_only;
+        bool was_no_screen_only = false;
         {
           std::unique_lock lock(runtime->connection_status_mutex_);
           const auto found = runtime->connection_status_.find(remote_id);
           const bool connected =
               found != runtime->connection_status_.end() &&
               found->second == MiniRtcConnectionConnected;
-          was_file_only = runtime->privacy_sessions_.IsFileTransferOnly(remote_id);
+          was_no_screen_only = runtime->privacy_sessions_.IsNoScreenOnly(remote_id);
           if (connected) {
-            const bool auto_privacy = runtime->privacy_sessions_.SetFileTransferOnly(
-                remote_id, file_only, runtime->config_center_->IsEnablePrivacyScreen());
-            runtime->disconnect_lock_.SetFileTransferOnly(remote_id, file_only);
+            const bool auto_privacy = runtime->privacy_sessions_.SetNoScreenOnly(
+                remote_id, no_screen_only, runtime->config_center_->IsEnablePrivacyScreen());
+            runtime->disconnect_lock_.SetNoScreenOnly(remote_id, no_screen_only);
             runtime->devices_.OnControllerConnectionsChanged(remote_id);
-            if (!file_only && was_file_only && !runtime->UsesHostMirror(remote_id))
+            if (!no_screen_only && was_no_screen_only && !runtime->UsesHostMirror(remote_id))
               runtime->start_mouse_controller_ = true;
-            if (file_only || was_file_only)
+            if (no_screen_only || was_no_screen_only)
               runtime->ApplyPrivacyAdmission(auto_privacy);
           } else if (found != runtime->connection_status_.end() &&
                      (found->second == MiniRtcConnectionConnecting ||
                       found->second == MiniRtcConnectionGathering)) {
-            runtime->privacy_sessions_.RememberFileTransferOnly(remote_id, file_only);
-            runtime->disconnect_lock_.SetFileTransferOnly(remote_id, file_only);
+            runtime->privacy_sessions_.RememberNoScreenOnly(remote_id, no_screen_only);
+            runtime->disconnect_lock_.SetNoScreenOnly(remote_id, no_screen_only);
           }
         }
         // Admit automatic privacy before the same hello can release capture.
         runtime->SetControllerPrivacySupport(
             remote_id, remote_action.i.supports_privacy_screen);
-        if (file_only) {
-          // Pure file-transfer sessions do not alter host display resolutions
-          // or hold up capture startup for concurrent interactive controllers.
+        if (no_screen_only) {
+          // Pure file-transfer or tunnel-only sessions do not alter host display
+          // resolutions or hold up capture startup for interactive controllers.
           if (!runtime->UsesHostMirror(remote_id) &&
               !runtime->preview_subscriptions_.Get(remote_id)) {
             MiniRtcSetVideoSendPaused(bound_peer, wire_id.data(),
@@ -830,7 +853,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
           std::lock_guard lock(runtime->display_resolution_commands_mutex_);
           runtime->initial_display_resolutions_.erase(remote_id);
         } else {
-          if (was_file_only) {
+          if (was_no_screen_only) {
             if (!runtime->UsesHostMirror(remote_id) &&
                 !runtime->preview_subscriptions_.Get(remote_id)) {
               MiniRtcSetVideoSendPaused(bound_peer, wire_id.data(),

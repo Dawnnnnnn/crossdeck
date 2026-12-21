@@ -48,6 +48,10 @@ void PeerEventHandler::OnReceiveVideoBuffer(
   std::string remote_id = handler->ConnectionKey(user_id, user_id_size);
   auto props = runtime->FindRemoteSession(remote_id);
   if (!props || props->peer_events_.get() != handler) return;
+  if (props->IsNoScreenOnly() && !props->stream_window_open_ &&
+      !props->wall_managed_) {
+    return;
+  }
 
   if (props->connection_established_) {
     const auto source = src_id ? std::string_view(src_id, src_id_size) : std::string_view{};
@@ -298,7 +302,10 @@ void PeerEventHandler::OnReceiveAudioBuffer(
   std::lock_guard delivery_lock(runtime->audio_delivery_mutex_);
   const auto session =
       runtime->FindRemoteSession(handler->ConnectionKey(user_id, user_id_size));
-  if (!session || session->closing_ || !session->audio_allowed_.load()) return;
+  if (!session || session->closing_ || !session->audio_allowed_.load() ||
+      (session->IsNoScreenOnly() && !session->stream_window_open_ &&
+       !session->wall_managed_))
+    return;
 
   runtime->devices_.PushAudio(session->remote_id_, data, size);
 }

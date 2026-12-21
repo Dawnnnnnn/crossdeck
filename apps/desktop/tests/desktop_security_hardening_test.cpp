@@ -1,5 +1,6 @@
 #include <bounded_json.h>
 #include <file_transfer_core.h>
+#include <port_forward_protocol.h>
 
 #include <cassert>
 #include <cstdlib>
@@ -12,7 +13,9 @@
 #include <vector>
 
 #include "common/desktop_automation.h"
+#include "features/devices/port_forward_ssh_launcher.h"
 #include "runtime/device_login.h"
+#include "runtime/port_forward_runtime.h"
 #include "runtime/trusted_devices.h"
 
 namespace crossdesk {
@@ -333,6 +336,175 @@ bool TestPreAuthLargeNestedJson() {
   return ok;
 }
 
+bool TestPortForwardSshLauncherHardening() {
+  using namespace crossdesk::port_forward_ui;
+  bool ok = true;
+
+  // 1. Valid copy texts (SSH without user, SSH with user, plain TCP address).
+  ok &= Expect(BuildPortForwardCopyText(2222, true, "") ==
+                   std::optional<std::string>("ssh -p 2222 127.0.0.1"),
+               "SSH copy text without user should format cleanly");
+  ok &= Expect(BuildPortForwardCopyText(2222, true, "alice.dev_01") ==
+                   std::optional<std::string>("ssh -p 2222 alice.dev_01@127.0.0.1"),
+               "SSH copy text with valid user should format cleanly");
+  ok &= Expect(BuildPortForwardCopyText(8080, false, "") ==
+                   std::optional<std::string>("127.0.0.1:8080"),
+               "Non-SSH copy text should format loopback host:port");
+
+  // 2. Reject out-of-range ports.
+  ok &= Expect(!BuildPortForwardCopyText(0, true, "root").has_value(),
+               "port 0 must be rejected");
+  ok &= Expect(!BuildPortForwardCopyText(-1, true, "root").has_value(),
+               "negative port must be rejected");
+  ok &= Expect(!BuildPortForwardCopyText(65536, true, "root").has_value(),
+               "port > 65535 must be rejected");
+  ok &= Expect(!BuildWindowsWtCommandLine(0, "root").has_value(),
+               "Windows wt launcher must reject port 0");
+  ok &= Expect(!BuildMacOsascriptArgv(65536, "root").has_value(),
+               "macOS osascript launcher must reject port > 65535");
+  ok &= Expect(!BuildLinuxTerminalArgv("xterm", 0, "root").has_value(),
+               "Linux terminal launcher must reject port 0");
+
+  // 3. Reject SSH option injection and shell metacharacter injection payloads.
+  const std::vector<std::string> malicious_users = {
+      "-oProxyCommand=id",
+      "-Jjump",
+      "--help",
+      "root;id",
+      "root$(whoami)",
+      "root`id`",
+      "root\" && calc",
+      "root' || true",
+      "root\nid",
+      "root\rid",
+      "root|cat",
+      "root&echo",
+      "root user",
+      "root\\admin",
+      "root@evil.com",
+      std::string(65, 'a'),
+  };
+  for (const auto& bad : malicious_users) {
+    ok &= Expect(!BuildPortForwardCopyText(2222, true, bad).has_value(),
+                 "malicious ssh_user must be rejected for copy command");
+    ok &= Expect(!BuildWindowsWtCommandLine(2222, bad).has_value(),
+                 "malicious ssh_user must be rejected for Windows wt launcher");
+    ok &= Expect(!BuildWindowsSshCommandLine(2222, bad).has_value(),
+                 "malicious ssh_user must be rejected for Windows ssh launcher");
+    ok &= Expect(!BuildMacOsascriptArgv(2222, bad).has_value(),
+                 "malicious ssh_user must be rejected for macOS launcher");
+    ok &= Expect(!BuildLinuxTerminalArgv("gnome-terminal", 2222, bad).has_value(),
+                 "malicious ssh_user must be rejected for Linux launcher");
+  }
+
+  // 4. Secondary target whitelist must enforce loopback-only targets & charset.
+  ok &= Expect(IsValidSshTerminalTarget("127.0.0.1"),
+               "plain loopback target should be valid");
+  ok &= Expect(IsValidSshTerminalTarget("ubuntu_1@127.0.0.1"),
+               "valid user@127.0.0.1 target should be valid");
+  ok &= Expect(!IsValidSshTerminalTarget("root@192.168.1.10"),
+               "non-loopback SSH target must be rejected");
+  ok &= Expect(!IsValidSshTerminalTarget("root@evil.com"),
+               "external hostname SSH target must be rejected");
+  ok &= Expect(!IsValidSshTerminalTarget("-oProxyCommand=x@127.0.0.1"),
+               "leading dash SSH target must be rejected");
+  ok &= Expect(!IsValidSshTerminalTarget("root@127.0.0.1;id"),
+               "shell metacharacter in SSH target must be rejected");
+  ok &= Expect(!IsValidSshTerminalTarget("127.0.0.1\""),
+               "quote in SSH target must be rejected");
+
+  // 5. Verify zero-shell-concatenation argv/command builders on all 3 platforms.
+  const auto wt_cmd = BuildWindowsWtCommandLine(2222, "dev");
+  ok &= Expect(wt_cmd == std::optional<std::string>(
+                             "wt.exe new-tab -- ssh -p 2222 dev@127.0.0.1") &&
+                   wt_cmd->find("cmd") == std::string::npos,
+               "Windows wt command must use direct argv without cmd /c");
+  const auto ssh_cmd = BuildWindowsSshCommandLine(2222, "");
+  ok &= Expect(ssh_cmd == std::optional<std::string>("ssh.exe -p 2222 127.0.0.1"),
+               "Windows ssh fallback command must launch ssh.exe directly");
+
+  const auto mac_argv = BuildMacOsascriptArgv(2222, "dev");
+  ok &= Expect(mac_argv.has_value() && !mac_argv->empty() &&
+                   (*mac_argv)[0] == "/usr/bin/osascript" &&
+                   mac_argv->size() >= 3 &&
+                   (*mac_argv)[mac_argv->size() - 2] == "2222" &&
+                   (*mac_argv)[mac_argv->size() - 1] == "dev@127.0.0.1",
+               "macOS launcher must pass port and target via osascript argv array");
+
+  for (std::string_view term : kLinuxTerminalCandidates) {
+    const auto argv = BuildLinuxTerminalArgv(term, 2222, "dev");
+    ok &= Expect(argv.has_value() && !argv->empty() && (*argv)[0] == term &&
+                     argv->size() >= 5 && (*argv)[argv->size() - 4] == "ssh" &&
+                     (*argv)[argv->size() - 3] == "-p" &&
+                     (*argv)[argv->size() - 2] == "2222" &&
+                     (*argv)[argv->size() - 1] == "dev@127.0.0.1",
+                 "Linux terminal argv must exec ssh directly without sh -c");
+  }
+  ok &= Expect(!BuildLinuxTerminalArgv("sh", 2222, "dev").has_value(),
+               "unknown/shell binary must not be accepted as Linux terminal");
+  return ok;
+}
+
+bool TestPortForwardPolicyAndAuditSanitization() {
+  using crossdesk::PortForwardRuntime;
+  using namespace crossdesk::port_forward;
+  bool ok = true;
+
+  // 1. Port-forward mode clamping to 0..2.
+  ok &= Expect(PortForwardRuntime::ModeFromInt(-10) == PortForwardMode::Disabled,
+               "negative port_forward_mode must clamp to Disabled(0)");
+  ok &= Expect(PortForwardRuntime::ModeFromInt(0) == PortForwardMode::Disabled,
+               "mode 0 must map to Disabled");
+  ok &= Expect(PortForwardRuntime::ModeFromInt(1) == PortForwardMode::LoopbackOnly,
+               "mode 1 must map to LoopbackOnly");
+  ok &= Expect(PortForwardRuntime::ModeFromInt(2) == PortForwardMode::Lan,
+               "mode 2 must map to Lan");
+  ok &= Expect(PortForwardRuntime::ModeFromInt(99) == PortForwardMode::Lan,
+               "mode > 2 must clamp to Lan(2)");
+
+  // 2. Host policy + reserved loopback ports guard.
+  const std::vector<uint16_t> reserved = {2222, 52888};
+  ok &= Expect(ValidateTargetRequest(PortForwardMode::LoopbackOnly, "127.0.0.1",
+                                     52888, reserved)
+                       .error == ErrorCode::TargetForbidden,
+               "reserved LAN port on 127.0.0.1 must be blocked");
+  ok &= Expect(ValidateTargetRequest(PortForwardMode::LoopbackOnly, "[::1]",
+                                     52888, reserved)
+                       .error == ErrorCode::TargetForbidden,
+               "reserved LAN port on ::1 must be blocked");
+  ok &= Expect(ValidateTargetRequest(PortForwardMode::LoopbackOnly, "localhost",
+                                     2222, reserved)
+                       .error == ErrorCode::TargetForbidden,
+               "reserved active client port on localhost must be blocked");
+  ok &= Expect(ValidateTargetRequest(PortForwardMode::LoopbackOnly, "127.0.0.1",
+                                     22, reserved)
+                       .error == ErrorCode::Ok,
+               "non-reserved loopback SSH port must be allowed in LoopbackOnly");
+  ok &= Expect(ValidateTargetRequest(PortForwardMode::Disabled, "127.0.0.1", 22,
+                                     reserved)
+                       .error == ErrorCode::PolicyDenied,
+               "Disabled policy must deny all targets");
+  ok &= Expect(ValidateTargetRequest(PortForwardMode::LoopbackOnly,
+                                     "192.168.1.5", 22, reserved)
+                       .error == ErrorCode::TargetForbidden,
+               "LoopbackOnly must deny LAN targets");
+  ok &= Expect(ValidateResolvedIp(PortForwardMode::Lan, "::ffff:127.0.0.1",
+                                  52888, reserved) == ErrorCode::TargetForbidden,
+               "IPv4-mapped loopback to reserved port must be blocked even in Lan mode");
+
+  // 3. Audit log field sanitization strips passwords and control characters.
+  ok &= Expect(PortForwardRuntime::SanitizeLogField("123456789@s3cr3t") ==
+                   "123456789",
+               "audit sanitizer must strip @password suffix");
+  ok &= Expect(PortForwardRuntime::SanitizeLogField("lan/abc\r\ninjected\t!") ==
+                   "lan/abc__injected_!",
+               "audit sanitizer must neutralize CR/LF/TAB control characters");
+  ok &= Expect(PortForwardRuntime::SanitizeLogField(std::string(200, 'x'), 64)
+                       .size() == 64,
+               "audit sanitizer must enforce maximum field length");
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -341,6 +513,8 @@ int main() {
   ok &= TestDesktopLaunchGate();
   ok &= TestDeviceLoginPasswordChallengeHardening();
   ok &= TestPreAuthLargeNestedJson();
+  ok &= TestPortForwardSshLauncherHardening();
+  ok &= TestPortForwardPolicyAndAuditSanitization();
   if (ok) {
     std::cout << "PASS: desktop security hardening tests\n";
   }

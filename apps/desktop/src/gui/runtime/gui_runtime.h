@@ -38,6 +38,7 @@ namespace crossdesk::unlock { struct HostExchange; }
 #include "runtime/announcement_inbox.h"
 #include "runtime/peer_event_handler.h"
 #include "runtime/peer_transport.h"
+#include "runtime/port_forward_runtime.h"
 #include "runtime/roughtime.h"
 #include "runtime/privacy_session_policy.h"
 #include "runtime/trusted_devices.h"
@@ -222,6 +223,8 @@ class GuiRuntime : protected gui_detail::GuiState {
   void ProcessAutomationRequests();
   void HandlePrivacy();
   void SyncPrivacyScreenSettings();
+  std::vector<uint16_t> CollectReservedLoopbackPorts() const;
+  void SyncHostPortForwardPolicy(bool announce_capabilities = true);
   void HandleScreenLock();
   bool PrivacyDisplaysOff() const;
   bool HasOtherLockControllers() const {  // Caller holds connection_status_mutex_.
@@ -538,6 +541,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   ClipboardController clipboard_;
   SessionDeviceManager devices_;
   FileTransferManager transfers_;
+  PortForwardRuntime port_forward_;
   SettingsManager settings_;
   RemoteDisplaySettingsStore remote_display_settings_;
   KeyboardController keyboard_;
@@ -559,6 +563,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   friend class ClipboardController;
   friend class SessionDeviceManager;
   friend class FileTransferManager;
+  friend class PortForwardRuntime;
   friend class SettingsManager;
   friend class KeyboardController;
   friend class PeerEventHandler;

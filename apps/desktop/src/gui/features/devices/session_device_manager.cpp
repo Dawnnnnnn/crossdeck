@@ -71,22 +71,22 @@ struct SessionDeviceManager::CaptureDemand {
   struct Controller {
     std::weak_ptr<lan::Session> direct;
     bool mirrored = false;
-    bool file_only = false;
+    bool no_screen_only = false;
     bool speaker_started = false;
   };
   std::mutex mutex;
   std::map<std::string, Controller> controllers;
 
-  bool IsFileOnly(const std::string& id) {
+  bool IsNoScreenOnly(const std::string& id) {
     std::lock_guard lock(mutex);
     const auto it = controllers.find(id);
-    return it != controllers.end() && it->second.file_only;
+    return it != controllers.end() && it->second.no_screen_only;
   }
 
   bool Needed(bool video) {
     std::lock_guard lock(mutex);
     for (const auto& [id, controller] : controllers) {
-      if (controller.file_only) continue;
+      if (controller.no_screen_only) continue;
       if (video && controller.mirrored) continue;
       if (!id.starts_with("lan/")) return true;
       if (auto session = controller.direct.lock(); session && session->DataAllowed()) return true;
@@ -102,15 +102,15 @@ void SessionDeviceManager::OnControllerConnectionsChanged(
   const bool connected = it != owner_.connection_status_.end() &&
                          it->second == MiniRtcConnectionConnected;
   const bool mirrored = connected && owner_.UsesHostMirror(id);
-  const bool file_only = connected && owner_.privacy_sessions_.IsFileTransferOnly(id);
+  const bool no_screen_only = connected && owner_.privacy_sessions_.IsNoScreenOnly(id);
   std::lock_guard lock(capture_demand_->mutex);
   if (connected) {
     auto& entry = capture_demand_->controllers[id];
     if (!direct.expired()) entry.direct = std::move(direct);
-    const bool mode_changed = entry.file_only != file_only;
+    const bool mode_changed = entry.no_screen_only != no_screen_only;
     entry.mirrored = mirrored;
-    entry.file_only = file_only;
-    if (file_only || mode_changed) entry.speaker_started = false;
+    entry.no_screen_only = no_screen_only;
+    if (no_screen_only || mode_changed) entry.speaker_started = false;
   } else {
     capture_demand_->controllers.erase(id);
   }
@@ -129,7 +129,7 @@ SessionDeviceManager::SessionDeviceManager(GuiRuntime &owner)
             frame.data = reinterpret_cast<const char *>(data);
             frame.size = size;
             for (const auto& id : owner_.ConnectedControllers()) {
-              if (capture_demand_->IsFileOnly(id)) continue;
+              if (capture_demand_->IsNoScreenOnly(id)) continue;
               owner_.WithController(
                   id, [&](MiniRtcPeerPtr* peer, const std::string& wire) {
                     frame.captured_timestamp = MiniRtcGetSystemTimeMicros(peer);
@@ -1025,7 +1025,7 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
   {
     std::shared_lock lock(owner_.connection_status_mutex_);
     for (const auto& id : controllers) {
-      if (!owner_.privacy_sessions_.IsFileTransferOnly(id))
+      if (!owner_.privacy_sessions_.IsNoScreenOnly(id))
         all_interactive.push_back(id);
     }
   }
@@ -1064,7 +1064,7 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
   {
     std::shared_lock lock(owner_.connection_status_mutex_);
     for (const auto& id : controllers) {
-      if (!owner_.privacy_sessions_.IsFileTransferOnly(id))
+      if (!owner_.privacy_sessions_.IsNoScreenOnly(id))
         local_interactive.push_back(id);
     }
   }

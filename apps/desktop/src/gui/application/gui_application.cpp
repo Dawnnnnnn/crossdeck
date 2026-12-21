@@ -46,6 +46,7 @@
 #include "features/feedback/diagnostic_export.h"
 #include "features/file_transfer/transfer_notification_layout.h"
 #include "features/file_transfer/transfer_notification_state.h"
+#include "features/devices/port_forwarding_window.h"
 #include "features/file_transfer/file_browser_window.h"
 #include "features/gallery/gallery_fullscreen_transition.h"
 #include "features/gallery/gallery_window_state.h"
@@ -1976,6 +1977,8 @@ struct GuiApplication::SlintUi {
   uint64_t clipboard_notification_id = 0;
   SDL_DisplayID clipboard_notification_display = 0;
   std::map<std::string, std::unique_ptr<FileBrowserWindow>> file_browsers;
+  std::map<std::string, std::unique_ptr<PortForwardingWindow>>
+      port_forwarding_windows;
   SDL_DisplayID transfer_display = 0;
   std::shared_ptr<slint::VectorModel<ui::ControllerEntry>> controller_model =
       std::make_shared<slint::VectorModel<ui::ControllerEntry>>();
@@ -2337,6 +2340,10 @@ bool GuiApplication::InitializeSettings() {
   if (!remote_display_settings_.Load(
           path_manager_->GetCachePath() / "remote_display_resolutions.json"))
     LOG_WARN("Could not load remembered remote display settings");
+  if (!port_forward_.LoadStore(
+          path_manager_->GetConfigPath() / "port_forwarding.json"))
+    LOG_WARN("Could not load saved port forwarding rules");
+  SyncHostPortForwardPolicy(/*announce_capabilities=*/false);
   localization_language_index_ =
       localization::detail::ClampLanguageIndex(language_button_value_);
   localization_language_ =
@@ -2834,6 +2841,8 @@ void GuiApplication::ApplyWindowThemes() {
   }
   for (const auto& [_, browser] : ui_->file_browsers)
     browser->SetTheme(preference);
+  for (const auto& [_, pf_window] : ui_->port_forwarding_windows)
+    pf_window->SetTheme(preference);
   if (ui_->transfer_window) ui_theme::Apply(*ui_->transfer_window, preference);
   if (ui_->clipboard_notification) ui_theme::Apply(*ui_->clipboard_notification, preference);
 }
@@ -2908,6 +2917,7 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
   main->set_immersive_fullscreen(config_center_->IsMacosImmersiveFullscreenEnabled());
 #endif
   main->set_lock_on_disconnect_enabled(config_center_->IsLockOnDisconnect());
+  main->set_port_forward_mode(config_center_->GetPortForwardMode());
   main->set_trusted_devices_only(config_center_->IsTrustedDevicesOnly());
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   main->set_privacy_setting_available(true);
@@ -3217,6 +3227,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     try {
       const auto port_number = lan::ParsePort(std::string(port));
       lan_->Configure(std::string(address), port_number);
+      SyncHostPortForwardPolicy(/*announce_capabilities=*/false);
       const auto normalized_port = UiText(std::to_string(port_number));
       main->set_lan_listener_ip(address);
       main->set_lan_listener_ipv6(std::string(address).find(':') !=
@@ -3308,19 +3319,69 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     main->set_lan_connecting(lan_connecting_ != nullptr);
     main->set_lan_message(UiText(lan_error_));
   });
+  main->on_lan_connect_port_forward([this, main](slint::SharedString address,
+                                                 slint::SharedString port,
+                                                 slint::SharedString password,
+                                                 bool remember) {
+    const bool gallery = main->get_gallery_mode();
+    try {
+      ConnectLan(std::string(address), lan::ParsePort(std::string(port)),
+                 std::string(password), remember,
+                 {.background = gallery,
+                  .view_only = false,
+                  .file_transfer = false,
+                  .port_forward = !gallery});
+      if (lan_connecting_) main->set_lan_key_change("");
+    } catch (const std::exception& error) {
+      lan_error_ = error.what();
+    }
+    main->set_lan_connecting(lan_connecting_ != nullptr);
+    main->set_lan_message(UiText(lan_error_));
+  });
+  main->on_port_forward_mode_changed([this, main](int mode) {
+    const int previous = config_center_->GetPortForwardMode();
+    const int clamped = std::clamp(mode, ConfigCenter::kPortForwardModeDisabled,
+                                   ConfigCenter::kPortForwardModeLan);
+    if (config_center_->SetPortForwardMode(clamped) != 0) {
+      main->set_port_forward_mode(previous);
+      main->set_settings_save_error(UiText(
+          localization::Literal("保存失败，请重试", localization_language_index_)));
+      return;
+    }
+    if (!PublishSharedIdentity(true)) {
+      config_center_->SetPortForwardMode(previous);
+      for (const auto& window : {ui_->main, ui_->wall}) {
+        window->set_port_forward_mode(previous);
+      }
+      SyncHostPortForwardPolicy(/*announce_capabilities=*/true);
+      main->set_settings_save_error(UiText(
+          localization::Literal("保存失败，请重试", localization_language_index_)));
+      return;
+    }
+    for (const auto& window : {ui_->main, ui_->wall}) {
+      window->set_port_forward_mode(clamped);
+    }
+    main->set_settings_save_error("");
+    SyncHostPortForwardPolicy(/*announce_capabilities=*/true);
+  });
   const auto connect = [this, main](slint::SharedString id) {
-    ConnectFromUi(std::string(id), main->get_connect_view_only(), false);
+    ConnectFromUi(std::string(id), main->get_connect_view_only(), false, false);
   };
   const auto connect_file_transfer = [this](slint::SharedString id) {
-    ConnectFromUi(std::string(id), false, true);
+    ConnectFromUi(std::string(id), false, true, false);
+  };
+  const auto connect_port_forward = [this](slint::SharedString id) {
+    ConnectFromUi(std::string(id), false, false, true);
   };
   main->on_connect_requested(connect);
   main->on_file_transfer_requested(connect_file_transfer);
+  main->on_port_forward_requested(connect_port_forward);
   main->on_format_remote_id([](slint::SharedString value) {
     return UiText(FormatRemotePeerIdInput(std::string_view(value)));
   });
   main->on_recent_connect(connect);
   main->on_recent_file_transfer(connect_file_transfer);
+  main->on_recent_port_forward(connect_port_forward);
   main->on_recent_view_only(
       [this](slint::SharedString id) { ConnectFromUi(std::string(id), true, false); });
   main->on_recent_disconnect([this](slint::SharedString id) {
@@ -3603,11 +3664,17 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
   main->on_connection_cancel([this] {
     const auto id = ui_->connection_dialog_remote_id;
     const auto props = FindRemoteSession(id);
-    if (props && (props->stream_window_open_ || props->wall_managed_) &&
-        (props->file_browser_auto_open_ || props->file_browser_unsupported_prompt_)) {
+    if (props &&
+        (props->stream_window_open_ || props->wall_managed_ ||
+         HasVisiblePortForwardingWindow(id) ||
+         (ui_->file_browsers.count(id) && ui_->file_browsers.at(id)->Visible())) &&
+        (props->file_browser_auto_open_ || props->file_browser_unsupported_prompt_ ||
+         props->port_forward_auto_open_ || props->port_forward_unsupported_prompt_)) {
       props->file_browser_auto_open_ = false;
       props->file_browser_unsupported_prompt_ = false;
       props->file_browser_legacy_fallback_ = false;
+      props->port_forward_auto_open_ = false;
+      props->port_forward_unsupported_prompt_ = false;
       show_connection_status_window_ = false;
       return;
     }
@@ -3624,7 +3691,8 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
         : RemoteSession::StartMode{.background = ui_->connection_dialog_gallery,
                                    .view_only = props->view_only_.load(),
                                    .load_saved_password = props->used_saved_password_,
-                                   .file_transfer = props->file_transfer_only_.load()};
+                                   .file_transfer = props->file_transfer_only_.load(),
+                                   .port_forward = props->tunnel_only_.load()};
     ConnectTo(id, props && !mode.load_saved_password ? props->remote_password_ : "",
               props && props->remember_password_,
               true, mode);
@@ -3633,11 +3701,20 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
   main->on_connection_acknowledge([this] {
     const auto& id = ui_->connection_dialog_remote_id;
     const auto props = FindRemoteSession(id);
-    if (props && (props->file_browser_unsupported_prompt_ || props->file_browser_auto_open_)) {
+    if (props &&
+        (props->file_browser_unsupported_prompt_ || props->file_browser_auto_open_ ||
+         props->port_forward_unsupported_prompt_ || props->port_forward_auto_open_)) {
       props->file_browser_auto_open_ = false;
       props->file_browser_unsupported_prompt_ = false;
       props->file_browser_legacy_fallback_ = false;
-      if (!props->stream_window_open_ && !props->wall_managed_) {
+      props->port_forward_auto_open_ = false;
+      props->port_forward_unsupported_prompt_ = false;
+      const bool has_browser =
+          ui_->file_browsers.count(id) && ui_->file_browsers.at(id)->Visible();
+      if (!props->stream_window_open_ && !props->wall_managed_ &&
+          !has_browser && !HasVisiblePortForwardingWindow(id) &&
+          !HasActiveFileTransfers(id) &&
+          !port_forward_.HasActiveClientRules(id)) {
         DisconnectSession(id);
       }
       show_connection_status_window_ = false;
@@ -4229,6 +4306,15 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   stream->on_select_file([this, &view] {
     OpenFileManager(view.session->remote_id_);
   });
+  stream->on_open_port_forward([this, &view] {
+    const auto& props = view.session;
+    if (!props || props->closing_ || props->view_only_.load() ||
+        props->connection_status_.load() != MiniRtcConnectionConnected ||
+        !props->port_forward_supported_.load()) {
+      return;
+    }
+    OpenPortForwardingWindow(props->remote_id_);
+  });
 #ifndef __OHOS__
   struct DropBatch {
     int x, y;
@@ -4533,7 +4619,9 @@ void GuiApplication::Tick() {
       const auto props = FindRemoteSession(lan_connecting_->key);
       lan_dialog->set_lan_open(false);
       lan_connecting_.reset();
-      if (props && props->file_browser_auto_open_ && !props->wall_managed_) {
+      if (props &&
+          (props->file_browser_auto_open_ || props->port_forward_auto_open_) &&
+          !props->wall_managed_) {
         connection_dialog_target_ = props->remote_id_;
         show_connection_status_window_ = true;
       }
@@ -4909,6 +4997,7 @@ void GuiApplication::Tick() {
   SyncMainWindow();
   SyncGallery();
   SyncFileTransferSessions();
+  SyncPortForwardingSessions();
   SyncConnectionDialog();
   SyncPlatformDialogs();
   // A background or obstructed launch must not consume the first presentation.
@@ -4934,6 +5023,10 @@ void GuiApplication::Tick() {
       const auto props = FindRemoteSession(it->first);
       it->second->SetCanOpenDesktop(
           props && !props->closing_ && !props->stream_window_open_);
+      it->second->SetCanOpenPortForward(
+          props && !props->closing_ && !props->view_only_.load() &&
+          props->connection_status_.load() == MiniRtcConnectionConnected &&
+          props->port_forward_supported_.load());
       if (it->second->Visible())
         it->second->SetPeerName(SessionDisplayName(it->first));
       ++it;
@@ -5783,6 +5876,8 @@ void GuiApplication::UpdateLocalization() {
   }
   for (auto& [_, browser] : ui_->file_browsers)
     browser->UpdateActionLabels(language);
+  for (auto& [_, pf_window] : ui_->port_forwarding_windows)
+    pf_window->UpdateLocalization(language);
   ui_->localized_language = language;
 }
 
@@ -6148,8 +6243,12 @@ void GuiApplication::SyncConnectionDialog() {
   const bool file_browser_dialog =
       props && !props->closing_ &&
       (props->file_browser_auto_open_ || props->file_browser_unsupported_prompt_);
+  const bool port_forward_dialog =
+      props && !props->closing_ &&
+      (props->port_forward_auto_open_ || props->port_forward_unsupported_prompt_);
   if (!show_connection_status_window_ || (!props && !waiting_cleanup && !error) ||
-      (props && props->connection_status_ == MiniRtcConnectionConnected && !file_browser_dialog)) {
+      (props && props->connection_status_ == MiniRtcConnectionConnected &&
+       !file_browser_dialog && !port_forward_dialog)) {
     if (props && props->connection_status_ == MiniRtcConnectionConnected) ui_->gallery_auth_id.clear();
     show_connection_status_window_ = false;
     for (const auto& window : {ui_->main, ui_->wall}) {
@@ -6178,11 +6277,16 @@ void GuiApplication::SyncConnectionDialog() {
       props && status == MiniRtcConnectionConnected && props->file_browser_auto_open_;
   const bool file_browser_unsupported =
       props && status == MiniRtcConnectionConnected && props->file_browser_unsupported_prompt_;
+  const bool port_forward_waiting =
+      props && status == MiniRtcConnectionConnected && props->port_forward_auto_open_;
+  const bool port_forward_unsupported =
+      props && status == MiniRtcConnectionConnected && props->port_forward_unsupported_prompt_;
   const bool password_required = !waiting_cleanup && !error && !file_browser_waiting &&
-      !file_browser_unsupported && (auth.password_required ||
+      !file_browser_unsupported && !port_forward_waiting && !port_forward_unsupported &&
+      (auth.password_required ||
       (auth.validating && (props->rejoin_ || status == MiniRtcConnectionIncorrectPassword)));
-  const bool pending = waiting_cleanup || file_browser_waiting ||
-      (!error && !password_required && !file_browser_unsupported &&
+  const bool pending = waiting_cleanup || file_browser_waiting || port_forward_waiting ||
+      (!error && !password_required && !file_browser_unsupported && !port_forward_unsupported &&
        (status == MiniRtcConnectionConnecting || status == MiniRtcConnectionGathering));
   std::string text;
   std::string primary_action;
@@ -6193,6 +6297,8 @@ void GuiApplication::SyncConnectionDialog() {
     text = localization::Literal(error, localization_language_index_);
   } else if (file_browser_waiting) {
     text = localization::Literal("正在打开文件传输…", localization_language_index_);
+  } else if (port_forward_waiting) {
+    text = localization::Literal("正在等待远端设备响应…", localization_language_index_);
   } else if (file_browser_unsupported) {
     text = localization::Literal(
         props->file_browser_legacy_fallback_
@@ -6202,6 +6308,12 @@ void GuiApplication::SyncConnectionDialog() {
     primary_action = localization::Literal("打开远程桌面", localization_language_index_);
     if (props->file_browser_legacy_fallback_)
       secondary_action = localization::Literal("发送文件", localization_language_index_);
+  } else if (port_forward_unsupported) {
+    text = localization::Literal(
+        "远端版本不支持端口转发，请升级后重试。", localization_language_index_);
+    if (!props->stream_window_open_) {
+      primary_action = localization::Literal("打开远程桌面", localization_language_index_);
+    }
   } else if (password_required) {
     text = auth.validating
                ? localization::validate_password[localization_language_index_]
@@ -7632,6 +7744,9 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   }
   if (restore_privacy) view.SendPrivacy(StreamView::PrivacyAction::Restore);
   stream->set_audio_enabled(props->audio_capture_button_pressed_);
+  stream->set_port_forward_visible(
+      status == MiniRtcConnectionConnected && !props->view_only_.load() &&
+      props->port_forward_supported_.load());
 #ifndef __OHOS__
   const bool microphone_available = status == MiniRtcConnectionConnected && props->microphone_supported_;
   stream->set_microphone_visible(microphone_available);
@@ -8246,16 +8361,26 @@ void GuiApplication::OpenFileManager(const std::string& remote, bool expand_task
         if (auto session = FindRemoteSession(remote); session && !session->closing_)
           PromoteSessionToDesktop(session);
       });
+      browser->SetOpenPortForwardCallback([this, remote] {
+        if (auto session = FindRemoteSession(remote);
+            session && !session->closing_ && !session->view_only_.load())
+          OpenPortForwardingOrPrompt(session);
+      });
       browser->SetClosedCallback([this, remote] {
         auto session = FindRemoteSession(remote);
         if (!session || session->closing_ || session->stream_window_open_ ||
-            session->wall_managed_)
+            session->wall_managed_ || HasVisiblePortForwardingWindow(remote) ||
+            port_forward_.HasActiveClientRules(remote))
           return;
         session->disconnect_when_transfers_finish_ = true;
       });
     }
   }
   browser->SetCanOpenDesktop(props && !props->closing_ && !props->stream_window_open_);
+  browser->SetCanOpenPortForward(
+      props && !props->closing_ && !props->view_only_.load() &&
+      props->connection_status_.load() == MiniRtcConnectionConnected &&
+      props->port_forward_supported_.load());
   browser->SetPeerName(SessionDisplayName(remote));
   browser->Show(expand_tasks);
   ui_->next_transfer_sync = {};
@@ -8379,7 +8504,9 @@ void GuiApplication::SyncFileTransferSessions() {
     if (props->disconnect_when_transfers_finish_ && !props->stream_window_open_ &&
         !props->wall_managed_) {
       const auto browser = ui_->file_browsers.find(props->remote_id_);
-      if (browser != ui_->file_browsers.end() && browser->second->Visible()) {
+      if ((browser != ui_->file_browsers.end() && browser->second->Visible()) ||
+          HasVisiblePortForwardingWindow(props->remote_id_) ||
+          port_forward_.HasActiveClientRules(props->remote_id_)) {
         props->disconnect_when_transfers_finish_ = false;
       } else if (!ui_->file_dialog_open && !HasActiveFileTransfers(props->remote_id_)) {
         props->disconnect_when_transfers_finish_ = false;
@@ -8390,17 +8517,266 @@ void GuiApplication::SyncFileTransferSessions() {
   for (const auto& id : to_disconnect) DisconnectSession(id);
 }
 
+bool GuiApplication::HasVisiblePortForwardingWindow(
+    const std::string& remote) const {
+  if (!ui_) return false;
+  const auto it = ui_->port_forwarding_windows.find(remote);
+  return it != ui_->port_forwarding_windows.end() && it->second &&
+         it->second->Visible();
+}
+
+void GuiApplication::OpenPortForwardingWindow(const std::string& remote) {
+  if (!ui_) return;
+  const auto props = FindRemoteSession(remote);
+  if (!props || props->closing_ || props->view_only_.load() ||
+      props->connection_status_.load() != MiniRtcConnectionConnected ||
+      !props->port_forward_supported_.load()) {
+    return;
+  }
+  props->disconnect_when_transfers_finish_ = false;
+  if (props->port_forward_allowed_.load()) {
+    port_forward_.EnsureClientSession(remote, props->device_preference_key_);
+    if (!props->port_forward_auto_started_) {
+      props->port_forward_auto_started_ = true;
+      port_forward_.AutoStartSavedRules(
+          remote, props->device_preference_key_,
+          props->port_forward_lan_allowed_.load());
+    }
+  }
+
+  auto& pf_window = ui_->port_forwarding_windows[remote];
+  if (!pf_window) {
+    pf_window = std::make_unique<PortForwardingWindow>(
+        port_forward_, remote, props->device_preference_key_,
+        localization_language_index_);
+    pf_window->SetTheme(config_center_->GetThemePreference());
+    pf_window->SetCopyWithoutSyncCallback([this](std::string text) {
+      return clipboard_.SetLocalTextWithoutSync(std::move(text));
+    });
+    pf_window->SetOpenDesktopCallback([this, remote] {
+      if (auto session = FindRemoteSession(remote);
+          session && !session->closing_) {
+        PromoteSessionToDesktop(session);
+      }
+    });
+    pf_window->SetOpenFileTransferCallback([this, remote] {
+      if (auto session = FindRemoteSession(remote);
+          session && !session->closing_ && !session->view_only_.load()) {
+        OpenFileManagerOrPrompt(session);
+      }
+    });
+    pf_window->SetClosedCallback([this, remote] {
+      const auto session = FindRemoteSession(remote);
+      if (!session || session->closing_) return;
+      const bool has_desktop =
+          session->stream_window_open_.load() || session->wall_managed_.load();
+      const bool has_file_browser =
+          ui_ && ui_->file_browsers.count(remote) &&
+          ui_->file_browsers.at(remote)->Visible();
+      const bool has_transfers = HasActiveFileTransfers(remote);
+      if (has_desktop || has_file_browser || has_transfers) {
+        // Coexisting with desktop or file transfer: close only the window.
+        return;
+      }
+      // Pure tunnel connection: disconnect immediately and release local ports.
+      DisconnectSession(remote);
+    });
+  }
+
+  PortForwardWindowSnapshot snapshot{};
+  snapshot.exists = true;
+  snapshot.connected = props->connection_established_ &&
+                       props->connection_status_.load() ==
+                           MiniRtcConnectionConnected;
+  snapshot.host_supported = props->port_forward_supported_.load();
+  snapshot.host_policy_allowed = props->port_forward_allowed_.load();
+  snapshot.allow_lan_targets = props->port_forward_lan_allowed_.load();
+  snapshot.can_open_desktop =
+      snapshot.connected && !props->stream_window_open_.load();
+  snapshot.can_open_file_transfer =
+      snapshot.connected && transfers_.BrowserSupported(remote);
+  const auto mode = props->traversal_mode_.load();
+  snapshot.link_direct =
+      props->lan_session_ != nullptr || mode != MiniRtcTraversalRelay;
+  if (props->lan_session_ != nullptr || mode == MiniRtcTraversalP2P) {
+    snapshot.link_badge =
+        localization::connection_mode_direct[localization_language_index_];
+  } else if (mode == MiniRtcTraversalRelay) {
+    snapshot.link_badge =
+        localization::connection_mode_relay[localization_language_index_];
+  }
+  const std::string display_name = SessionDisplayName(remote);
+  snapshot.peer_name =
+      display_name.empty()
+          ? (props->lan_session_
+                 ? lan::FormatEndpoint(props->lan_session_->target.address,
+                                       props->lan_session_->target.port)
+                 : FormatPeerId(props->remote_id_.c_str()))
+          : display_name;
+
+  pf_window->Tick(snapshot);
+  pf_window->Show();
+}
+
+void GuiApplication::OpenPortForwardingOrPrompt(
+    const std::shared_ptr<RemoteSession>& session) {
+  if (!session || session->closing_ || session->view_only_.load()) return;
+  if (session->port_forward_supported_.load()) {
+    session->port_forward_auto_open_ = false;
+    session->port_forward_unsupported_prompt_ = false;
+    if (connection_dialog_target_ == session->remote_id_) {
+      show_connection_status_window_ = false;
+    }
+    OpenPortForwardingWindow(session->remote_id_);
+    return;
+  }
+  bool host_info_received = false;
+  {
+    std::lock_guard lock(session->remote_version_mutex_);
+    host_info_received = session->remote_host_info_received_;
+  }
+  if (!host_info_received) {
+    session->port_forward_auto_open_ = true;
+    session->port_forward_connected_at_ = std::chrono::steady_clock::now();
+    connection_dialog_target_ = session->remote_id_;
+    show_connection_status_window_ = true;
+    return;
+  }
+  session->port_forward_auto_open_ = false;
+  session->port_forward_unsupported_prompt_ = true;
+  connection_dialog_target_ = session->remote_id_;
+  show_connection_status_window_ = true;
+}
+
+void GuiApplication::SyncPortForwardingSessions() {
+  if (!ui_) return;
+  constexpr auto kHostInfoWaitTimeout = std::chrono::milliseconds(2500);
+  const auto now = std::chrono::steady_clock::now();
+  std::vector<std::shared_ptr<RemoteSession>> sessions;
+  {
+    std::shared_lock lock(remote_sessions_mutex_);
+    sessions.reserve(remote_sessions_.size());
+    for (const auto& [_, props] : remote_sessions_) {
+      if (props && !props->closing_) sessions.push_back(props);
+    }
+  }
+  for (const auto& props : sessions) {
+    const bool connected = props->connection_established_ &&
+                           props->connection_status_.load() ==
+                               MiniRtcConnectionConnected;
+    if (!connected) {
+      props->port_forward_connected_at_ = {};
+      props->port_forward_unsupported_prompt_ = false;
+      props->port_forward_auto_started_ = false;
+      continue;
+    }
+    bool host_info_received = false;
+    {
+      std::lock_guard lock(props->remote_version_mutex_);
+      host_info_received = props->remote_host_info_received_;
+    }
+    const bool supported = props->port_forward_supported_.load();
+    const bool allowed = props->port_forward_allowed_.load();
+    const bool allow_lan = props->port_forward_lan_allowed_.load();
+
+    if (host_info_received && (!supported || !allowed) &&
+        port_forward_.HasActiveClientRules(props->remote_id_)) {
+      port_forward_.StopAllClientRules(props->remote_id_);
+    }
+
+    if (host_info_received && supported && allowed &&
+        !props->view_only_.load() && !props->wall_managed_.load() &&
+        !props->port_forward_auto_started_ &&
+        port_forward_.HasSavedAutoStartRules(props->device_preference_key_)) {
+      props->port_forward_auto_started_ = true;
+      port_forward_.AutoStartSavedRules(
+          props->remote_id_, props->device_preference_key_, allow_lan);
+    }
+
+    if (props->port_forward_auto_open_) {
+      if (props->port_forward_connected_at_ ==
+          std::chrono::steady_clock::time_point{}) {
+        props->port_forward_connected_at_ = now;
+        if (props->preview_subscription_supported_) ui_->gallery_synced = {};
+      }
+      if (supported) {
+        if (props->preview_subscription_supported_) ui_->gallery_synced = {};
+        props->port_forward_auto_open_ = false;
+        props->port_forward_unsupported_prompt_ = false;
+        if (connection_dialog_target_ == props->remote_id_) {
+          show_connection_status_window_ = false;
+        }
+        OpenPortForwardingWindow(props->remote_id_);
+      } else if (host_info_received ||
+                 now - props->port_forward_connected_at_ >=
+                     kHostInfoWaitTimeout) {
+        if (props->preview_subscription_supported_) ui_->gallery_synced = {};
+        props->port_forward_auto_open_ = false;
+        props->port_forward_unsupported_prompt_ = true;
+        connection_dialog_target_ = props->remote_id_;
+        show_connection_status_window_ = true;
+      }
+    }
+  }
+
+  for (auto it = ui_->port_forwarding_windows.begin();
+       it != ui_->port_forwarding_windows.end();) {
+    const auto props = FindRemoteSession(it->first);
+    PortForwardWindowSnapshot snapshot{};
+    snapshot.exists = props && !props->closing_ && !props->view_only_.load();
+    if (snapshot.exists) {
+      snapshot.connected = props->connection_established_ &&
+                           props->connection_status_.load() ==
+                               MiniRtcConnectionConnected;
+      snapshot.host_supported = props->port_forward_supported_.load();
+      snapshot.host_policy_allowed = props->port_forward_allowed_.load();
+      snapshot.allow_lan_targets = props->port_forward_lan_allowed_.load();
+      snapshot.can_open_desktop =
+          snapshot.connected && !props->stream_window_open_.load();
+      snapshot.can_open_file_transfer =
+          snapshot.connected && transfers_.BrowserSupported(it->first);
+      const auto mode = props->traversal_mode_.load();
+      snapshot.link_direct =
+          props->lan_session_ != nullptr || mode != MiniRtcTraversalRelay;
+      if (props->lan_session_ != nullptr || mode == MiniRtcTraversalP2P) {
+        snapshot.link_badge =
+            localization::connection_mode_direct[localization_language_index_];
+      } else if (mode == MiniRtcTraversalRelay) {
+        snapshot.link_badge =
+            localization::connection_mode_relay[localization_language_index_];
+      }
+      const std::string display_name = SessionDisplayName(it->first);
+      snapshot.peer_name =
+          display_name.empty()
+              ? (props->lan_session_
+                     ? lan::FormatEndpoint(props->lan_session_->target.address,
+                                           props->lan_session_->target.port)
+                     : FormatPeerId(props->remote_id_.c_str()))
+              : display_name;
+    }
+    if (!it->second || !it->second->Tick(snapshot)) {
+      it = ui_->port_forwarding_windows.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 void GuiApplication::PromoteSessionToDesktop(const std::shared_ptr<RemoteSession>& session) {
   if (!session || session->closing_) return;
   const bool was_file_only = session->file_transfer_only_.exchange(false);
+  const bool was_tunnel_only = session->tunnel_only_.exchange(false);
+  const bool was_no_screen_only = was_file_only || was_tunnel_only;
   session->file_browser_auto_open_ = false;
   session->file_browser_unsupported_prompt_ = false;
   session->file_browser_legacy_fallback_ = false;
+  session->port_forward_auto_open_ = false;
+  session->port_forward_unsupported_prompt_ = false;
   session->disconnect_when_transfers_finish_ = false;
   if (connection_dialog_target_ == session->remote_id_) {
     show_connection_status_window_ = false;
   }
-  if (was_file_only) {
+  if (was_no_screen_only) {
     const bool interactive = !session->view_only_;
     session->control_mouse_ = interactive;
     session->enable_mouse_control_ = interactive;
@@ -8413,6 +8789,7 @@ void GuiApplication::PromoteSessionToDesktop(const std::shared_ptr<RemoteSession
       auto info = BuildHostInformation(
           true, remote_display_settings_.GetResolutions(session->device_preference_key_));
       info["host_info"]["file_transfer_only"] = false;
+      info["host_info"]["tunnel_only"] = false;
       const auto msg = info.dump();
       if (MiniRtcSendReliableDataFrame(session->peer_, msg.data(), msg.size(),
                                        session->control_data_label_.c_str()) != 0) {
@@ -9228,6 +9605,17 @@ bool GuiApplication::PersistSettingsFromUi(bool gallery_window) {
     return false;
   }
 #endif
+  const int port_forward_mode = std::clamp(
+      main->get_port_forward_mode(), ConfigCenter::kPortForwardModeDisabled,
+      ConfigCenter::kPortForwardModeLan);
+  if (config_center_->SetPortForwardMode(port_forward_mode) != 0) {
+    if (wall_changed) previous_wall.Save(shared_wall_path);
+    main->set_settings_save_error(UiText(
+        localization::Literal("保存失败，请重试", localization_language_index_)));
+    return false;
+  }
+  ui_->Window(!gallery_window)->set_port_forward_mode(port_forward_mode);
+  SyncHostPortForwardPolicy(/*announce_capabilities=*/true);
   if (config_center_->SetPrivacyLocalUnlock(main->get_privacy_local_unlock_allowed()) != 0) {
     if (wall_changed) previous_wall.Save(shared_wall_path);
     main->set_settings_save_error(UiText(
@@ -9524,6 +9912,7 @@ void GuiApplication::ApplySettingsFromConfig(bool reconnect) {
   enable_autostart_ = config_center_->IsEnableAutostart();
   enable_daemon_ = config_center_->IsEnableDaemon();
   SyncPrivacyScreenSettings();
+  SyncHostPortForwardPolicy(/*announce_capabilities=*/true);
   const auto path = config_center_->GetFileTransferSavePath();
   std::snprintf(file_transfer_save_path_buf_, sizeof(file_transfer_save_path_buf_), "%s", path.c_str());
   const auto host = config_center_->GetSignalServerHost();
@@ -9570,15 +9959,20 @@ void GuiApplication::ApplySettingsFromConfig(bool reconnect) {
 }
 
 void GuiApplication::ConnectFromUi(const std::string& input, bool view_only,
-                                   bool file_transfer) {
+                                   bool file_transfer, bool port_forward) {
   if (server_switching_) return;
-  if (file_transfer) view_only = false;
+  if (file_transfer || port_forward) view_only = false;
   ui_->gallery_auth_id.clear();
   if (input.rfind("lan-", 0) == 0) {
     if (!LanAvailable()) return;
     if (auto existing = FindRemoteSession(input);
         existing && !existing->closing_ && existing->connection_established_) {
-      if (file_transfer) {
+      if (port_forward) {
+        if (!existing->stream_window_open_ && existing->view_only_)
+          SetSessionViewOnly(existing, false);
+        existing->disconnect_when_transfers_finish_ = false;
+        OpenPortForwardingOrPrompt(existing);
+      } else if (file_transfer) {
         if (!existing->stream_window_open_ && existing->view_only_)
           SetSessionViewOnly(existing, false);
         existing->disconnect_when_transfers_finish_ = false;
@@ -9591,9 +9985,15 @@ void GuiApplication::ConnectFromUi(const std::string& input, bool view_only,
     }
     for (const auto& [_, recent] : recent_connections_)
       if (recent.remote_id == input && !recent.lan.address.empty()) {
-        ui_->main->invoke_request_lan_connection(
-            UiText(lan::FormatEndpoint(recent.lan.address, recent.lan.port)), "",
-            false, view_only, file_transfer);
+        if (port_forward) {
+          ui_->main->invoke_request_lan_port_forward(
+              UiText(lan::FormatEndpoint(recent.lan.address, recent.lan.port)),
+              "", false);
+        } else {
+          ui_->main->invoke_request_lan_connection(
+              UiText(lan::FormatEndpoint(recent.lan.address, recent.lan.port)), "",
+              false, view_only, file_transfer);
+        }
         return;
       }
     return;
@@ -9611,7 +10011,12 @@ void GuiApplication::ConnectFromUi(const std::string& input, bool view_only,
   ui_->main->set_connection_input_error("");
   if (auto existing = FindRemoteSession(remote_id); existing && !existing->closing_) {
     if (existing->connection_established_) {
-      if (file_transfer) {
+      if (port_forward) {
+        if (!existing->stream_window_open_ && existing->view_only_)
+          SetSessionViewOnly(existing, false);
+        existing->disconnect_when_transfers_finish_ = false;
+        OpenPortForwardingOrPrompt(existing);
+      } else if (file_transfer) {
         if (!existing->stream_window_open_ && existing->view_only_)
           SetSessionViewOnly(existing, false);
         existing->disconnect_when_transfers_finish_ = false;
@@ -9628,7 +10033,8 @@ void GuiApplication::ConnectFromUi(const std::string& input, bool view_only,
   ConnectTo(remote_id, "", false, false,
             {.view_only = view_only,
              .load_saved_password = true,
-             .file_transfer = file_transfer});
+             .file_transfer = file_transfer,
+             .port_forward = port_forward});
 }
 
 void GuiApplication::SetSessionViewOnly(const std::shared_ptr<RemoteSession>& session, bool view_only) {
@@ -9640,6 +10046,16 @@ void GuiApplication::SetSessionViewOnly(const std::shared_ptr<RemoteSession>& se
     if (microphone_target_ == session) StopMicrophone();
     session->clipboard_focused_ = false;
     session->legacy_display_input_.DiscardPending();
+    session->port_forward_auto_open_ = false;
+    session->port_forward_unsupported_prompt_ = false;
+    port_forward_.DetachClientSession(session->remote_id_, /*async_stop=*/false);
+    if (ui_) {
+      if (auto it = ui_->port_forwarding_windows.find(session->remote_id_);
+          it != ui_->port_forwarding_windows.end()) {
+        it->second->Hide();
+        ui_->port_forwarding_windows.erase(it);
+      }
+    }
   }
   session->view_only_ = view_only;
   if (view_only) clipboard_.RevokeSessionFileOffers(session->remote_id_);
@@ -12058,7 +12474,7 @@ void GuiApplication::SyncGallery() {
     std::vector<std::string> active;
     std::set<std::string> seen(ids.begin(), ids.end());
     for (const auto& [_, props] : remote_sessions_) {
-      if (!props || props->closing_ || props->file_transfer_only_) continue;
+      if (!props || props->closing_ || props->IsNoScreenOnly()) continue;
       const auto& id = props->DeviceRecordId();
       if (!ui_->gallery_hidden_active_ids.count(id) && seen.insert(id).second)
         active.push_back(id);
@@ -12279,7 +12695,7 @@ void GuiApplication::SyncGallery() {
         const int slot = PrimaryFrameRefreshTarget(*props, connected && primary_visible, primary_presented, now);
         if (slot >= 0) legacy_refreshes.emplace_back(props, slot);
       } else {
-        if (wall_mode && !props->file_transfer_only_ && !ui_->gallery_hidden_active_ids.count(gallery_id))
+        if (wall_mode && !props->IsNoScreenOnly() && !ui_->gallery_hidden_active_ids.count(gallery_id))
           props->wall_managed_ = true;
         // Keep session quality and audio; wall bandwidth, resolution and
         // cadence requests never overwrite session preferences.
@@ -12447,6 +12863,9 @@ void GuiApplication::Cleanup() {
   devices_.DestroyAudioOutput();
   for (auto& [_, view] : ui_->streams) view.SaveSize(*config_center_);
   ui_->streams.clear();
+  for (auto& [_, pf_window] : ui_->port_forwarding_windows) pf_window->Hide();
+  ui_->port_forwarding_windows.clear();
+  ui_->file_browsers.clear();
 #if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
   if (ui_->tray) {
     ui_->tray->RemoveTrayIcon();

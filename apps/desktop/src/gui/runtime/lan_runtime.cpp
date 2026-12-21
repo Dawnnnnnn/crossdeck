@@ -26,6 +26,7 @@ void GuiRuntime::RegisterStreams(MiniRtcPeerPtr* peer, size_t displays) {
         file_feedback_label_, clipboard_label_})
     MiniRtcAddDataStream(peer, label.c_str(), true);
   MiniRtcAddDataStream(peer, kClipboardFilesStream, true);
+  MiniRtcAddDataStream(peer, kTunnelStream, true);
 }
 std::filesystem::path GuiRuntime::LanDirectory() const {
 #ifdef _WIN32
@@ -191,6 +192,7 @@ void GuiRuntime::InitializeLan() {
   try {
     lan_ = std::make_unique<lan::SessionManager>(
         LanDirectory(), std::move(hooks));
+    SyncHostPortForwardPolicy(/*announce_capabilities=*/false);
   } catch (const std::exception& error) {
     lan_error_ = error.what();
     LOG_ERROR("LAN initialization failed: {}", error.what());
@@ -231,7 +233,13 @@ void GuiRuntime::TickLan() {
   if (lan_waiting_for_time_ && (network_time_ == NetworkTimeStatus::Ready ||
                                 network_time_ == NetworkTimeStatus::System))
     InitializeLan();
-  if (lan_) lan_->Tick();
+  if (lan_) {
+    const auto before_ports = lan_->ListeningPorts();
+    lan_->Tick();
+    if (lan_->ListeningPorts() != before_ports) {
+      SyncHostPortForwardPolicy(/*announce_capabilities=*/false);
+    }
+  }
   if (lan_ && lan_stopping_ && lan_->Quiescent()) {
     // Drain async authentication, media preparation and callbacks before
     // releasing the manager. A quick off/on waits here before rebinding.
@@ -247,6 +255,7 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
   try {
     auto props = std::make_shared<RemoteSession>(mode);
     if (mode.file_transfer && !mode.background) props->file_browser_auto_open_ = true;
+    if (mode.port_forward && !mode.background) props->port_forward_auto_open_ = true;
     props->used_temporary_password_ = !TemporaryPassword::Normalize(password).empty();
     props->remember_password_ = remember_password && !props->used_temporary_password_;
     if (remember_password && lan::ValidPassword(password))
@@ -339,6 +348,7 @@ void GuiRuntime::BeginShutdown() {
       std::chrono::steady_clock::now() + std::chrono::seconds(5);
   if (lan_) lan_->Stop();
   CloseAllRemoteSessions();
+  port_forward_.Shutdown();
   RestoreHostDisplayResolutions(true);
 }
 bool GuiRuntime::ShutdownDrained() {

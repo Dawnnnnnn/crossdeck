@@ -34,8 +34,8 @@
 namespace crossdesk {
 
 GuiRuntime::GuiRuntime()
-    : clipboard_(*this), devices_(*this), transfers_(*this), settings_(*this),
-      keyboard_(*this),
+    : clipboard_(*this), devices_(*this), transfers_(*this), port_forward_(*this),
+      settings_(*this), keyboard_(*this),
       remote_input_(
           [this](const std::string& id, const RemoteAction& action) {
 #ifdef _WIN32
@@ -89,7 +89,48 @@ GuiRuntime::~GuiRuntime() {
   lan_.reset();
   transfers_.Shutdown();
   WaitForSessionCleanup();
+  port_forward_.Shutdown();
   RestoreHostDisplayResolutions(true);
+}
+
+std::vector<uint16_t> GuiRuntime::CollectReservedLoopbackPorts() const {
+  std::vector<uint16_t> ports;
+  if (lan_) {
+    const auto active = lan_->ListeningPorts();
+    ports.insert(ports.end(), active.begin(), active.end());
+    const auto& settings = lan_->identity().settings();
+    if (const auto map_it = settings.find("ports");
+        map_it != settings.end() && map_it->is_object()) {
+      for (const auto& [_, value] : map_it->items()) {
+        if (value.is_number_unsigned()) {
+          const auto port = value.get<uint64_t>();
+          if (port >= 1 && port <= 65535) {
+            ports.push_back(static_cast<uint16_t>(port));
+          }
+        }
+      }
+    }
+  }
+  if (config_center_ && config_center_->IsIpDirectEnabled()) {
+    ports.push_back(52888);
+  }
+  const auto client_ports = port_forward_.ActiveClientBoundPorts();
+  ports.insert(ports.end(), client_ports.begin(), client_ports.end());
+  std::sort(ports.begin(), ports.end());
+  ports.erase(std::unique(ports.begin(), ports.end()), ports.end());
+  return ports;
+}
+
+void GuiRuntime::SyncHostPortForwardPolicy(bool announce_capabilities) {
+  const int raw_mode = config_center_ ? config_center_->GetPortForwardMode()
+                                      : ConfigCenter::kDefaultPortForwardMode;
+  const auto mode = PortForwardRuntime::ModeFromInt(raw_mode);
+  const bool mode_changed = port_forward_.HostMode() != mode;
+  port_forward_.SetHostPolicy(mode, CollectReservedLoopbackPorts(),
+                              /*close_incompatible_streams=*/true);
+  if (announce_capabilities && mode_changed) {
+    RefreshHostCapabilities();
+  }
 }
 
 void GuiRuntime::SendRemoteInput(RemoteAction action, float wheel_delta, bool precise_scroll,

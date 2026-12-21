@@ -84,7 +84,7 @@ void GuiRuntime::SendLocalHostHello() {
     std::shared_lock status_lock(connection_status_mutex_);
     lan_controller = std::any_of(
         lan_ids.begin(), lan_ids.end(), [this](const std::string& id) {
-          return !disconnect_lock_.IsFileTransferOnly(id);
+          return !disconnect_lock_.IsNoScreenOnly(id);
         });
   }
   const bool clipboard_sync = clipboard_.SyncEnabled();
@@ -101,6 +101,9 @@ void GuiRuntime::SendLocalHostHello() {
 bool GuiRuntime::ForwardUserSessionData(const std::string& id,
     const std::string& stream, const char* data, size_t size, bool trusted) {
   if (!trusted && stream != control_data_label_) return true;
+  // TCP port forwarding terminates directly in the unattended host process
+  // without needing a logged-in desktop session or relaying over the local pipe.
+  if (stream == kTunnelStream) return false;
   const bool user_stream = stream == file_label_ || stream == file_feedback_label_ ||
       stream == clipboard_label_ || stream == web_clipboard::kStream ||
       stream == kClipboardFilesStream;
@@ -949,7 +952,7 @@ void GuiApplication::TickLocalHost() {
       std::shared_lock status_lock(connection_status_mutex_);
       has_lan_controller = std::any_of(
           lan_ids.begin(), lan_ids.end(), [this](const std::string& id) {
-            return !disconnect_lock_.IsFileTransferOnly(id);
+            return !disconnect_lock_.IsNoScreenOnly(id);
           });
     }
     if (reported_lan_controller_ != has_lan_controller &&

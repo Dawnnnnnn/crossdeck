@@ -147,5 +147,79 @@ int main() {
     expect(!privacy.CanEnable(), "no controllers left");
   }
 
+  // Generalized no-screen-only (tunnel-only / port-forwarding) sessions must
+  // neither lock on disconnect nor trigger/block privacy screen, while hot
+  // upgrade to remote desktop restores both policies seamlessly.
+  {
+    Policy tun;
+    tun.Connected("tun1");
+    tun.SetNoScreenOnly("tun1", true);
+    expect(tun.IsNoScreenOnly("tun1") && !tun.HasInteractiveControllers(),
+           "tunnel-only controller must not be counted as interactive");
+    tun.Disconnected("tun1", true, false);
+    expect(tun.TakeRequest(true) == Request::none,
+           "tunnel-only disconnect must not trigger screen lock");
+
+    // Early tunnel_only flag received before Connected.
+    tun.SetNoScreenOnly("tun2", true);
+    tun.Connected("tun2");
+    expect(tun.IsNoScreenOnly("tun2") && !tun.HasInteractiveControllers(),
+           "early tunnel-only flag must take effect on Connected");
+    tun.Disconnected("tun2", true, true);
+    expect(tun.TakeRequest(true) == Request::none,
+           "early tunnel-only disconnect must not trigger lock or display sleep");
+
+    // Hot-upgrade from tunnel-only to desktop restores disconnect lock.
+    tun.Connected("tun3");
+    tun.SetNoScreenOnly("tun3", true);
+    tun.SetNoScreenOnly("tun3", false);
+    expect(!tun.IsNoScreenOnly("tun3") && tun.IsOnlyController("tun3"),
+           "hot-upgraded tunnel session must become interactive");
+    tun.Disconnected("tun3", true, false);
+    expect(tun.TakeRequest(true) == Request::lock,
+           "hot-upgraded tunnel session must lock on disconnect");
+
+    // Coexistence of interactive desktop + tunnel-only session.
+    tun.Connected("desk");
+    tun.Connected("tun4");
+    tun.SetNoScreenOnly("tun4", true);
+    expect(tun.IsOnlyController("desk") && !tun.HasMultipleControllers(),
+           "tunnel-only session must not block single-controller desktop lock");
+    tun.Disconnected("tun4", true, false);
+    expect(tun.TakeRequest(true) == Request::none,
+           "tunnel-only disconnect must not trigger lock while desktop active");
+    tun.Disconnected("desk", true, false);
+    expect(tun.TakeRequest(true) == Request::lock,
+           "desktop disconnect after tunnel-only leaves must trigger lock");
+  }
+
+  {
+    crossdesk::PrivacySessionPolicy privacy;
+    privacy.RememberNoScreenOnly("tun1", true);
+    expect(!privacy.Connected("tun1", true), "tunnel-only must wait and not enable privacy");
+    expect(!privacy.SetSupported("tun1", true),
+           "tunnel-only support report must not auto-enable privacy");
+    expect(privacy.IsNoScreenOnly("tun1") && !privacy.HasInteractiveControllers() &&
+               !privacy.CanEnable(),
+           "tunnel-only session alone must not allow privacy screen");
+
+    expect(!privacy.Connected("desk", true), "interactive desktop awaits support");
+    expect(privacy.SetSupported("desk", true),
+           "desktop controller should auto-enable privacy alongside tunnel-only peer");
+    expect(privacy.CanEnable() && privacy.Supports("desk") && !privacy.Supports("tun1"),
+           "tunnel-only peer must not block desktop privacy screen");
+
+    privacy.Disconnected("desk");
+    expect(!privacy.CanEnable() && !privacy.HasInteractiveControllers(),
+           "leaving only tunnel-only peer must disable privacy");
+
+    expect(privacy.SetNoScreenOnly("tun1", false, true),
+           "hot-upgraded tunnel peer with cached support should auto-enable privacy");
+    expect(privacy.CanEnable() && privacy.Supports("tun1"),
+           "hot-upgraded tunnel peer should support privacy screen");
+    privacy.Disconnected("tun1");
+    expect(!privacy.CanEnable(), "no controllers left after tunnel disconnect");
+  }
+
   std::cout << "Disconnect lock and privacy policy checks passed\n";
 }

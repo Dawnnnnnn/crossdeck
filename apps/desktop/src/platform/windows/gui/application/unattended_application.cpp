@@ -47,6 +47,7 @@ int GuiApplication::RunUnattended(void* stop_event, UnattendedPower& power) {
       config_center_->SetSaveRemotePreviews(false) != 0)
     return 1;
   if (!InitializeSettings()) return 1;
+  SyncHostPortForwardPolicy(/*announce_capabilities=*/false);
 
   // The transport and device controllers do not need a Slint window, an SDL
   // video driver, a tray icon, or a logged-in user's audio/clipboard session.

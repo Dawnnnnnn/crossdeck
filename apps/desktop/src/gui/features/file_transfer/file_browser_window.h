@@ -27,6 +27,8 @@ class FileBrowserWindow {
   void UpdateActionLabels(int language);
   void SetCanOpenDesktop(bool can_open);
   void SetOpenDesktopCallback(std::function<void()> callback);
+  void SetCanOpenPortForward(bool can_open);
+  void SetOpenPortForwardCallback(std::function<void()> callback);
   void SetClosedCallback(std::function<void()> callback);
   // False means this connection ended; the UI owner should discard the window.
   bool Tick();
@@ -106,6 +108,7 @@ class FileBrowserWindow {
       std::make_shared<slint::VectorModel<ui::BrowserTask>>();
   std::chrono::steady_clock::time_point next_sync_{}, refresh_at_{};
   std::function<void()> on_open_desktop_;
+  std::function<void()> on_open_port_forward_;
   std::function<void()> on_closed_;
 };
 

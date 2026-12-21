@@ -138,9 +138,9 @@ void GuiRuntime::InitializeViewerPreferences(RemoteSession& session, std::string
   session.device_preference_key_ = std::move(device);
   session.clipboard_sync_enabled_ =
       config_center_->IsDeviceClipboardSyncEnabled(session.device_preference_key_);
-  // Apply mute before the first audio subscription. DeskHub and file-transfer-only
+  // Apply mute before the first audio subscription. DeskHub and no-screen-only
   // sessions start muted independently.
-  if (!session.wall_managed_ && !session.file_transfer_only_)
+  if (!session.wall_managed_ && !session.IsNoScreenOnly())
     session.audio_capture_button_pressed_ =
         remote_display_settings_.GetToolbarPreferences(session.device_preference_key_).audio;
 }
@@ -267,7 +267,8 @@ void GuiRuntime::HandlePendingRejoins() {
     ConnectTo(props->remote_id_, props->remote_password_, props->remember_password_, true,
               {.background = props->wall_managed_.load(),
                .view_only = props->view_only_.load(),
-               .file_transfer = props->file_transfer_only_.load()});
+               .file_transfer = props->file_transfer_only_.load(),
+               .port_forward = props->tunnel_only_.load()});
   }
 }
 
@@ -359,6 +360,7 @@ void GuiRuntime::HandlePresenceProbeTimeout() {
 
 void GuiRuntime::HandleServerControllerDisconnected(
     const std::string& remote_id, const char* reason) {
+  port_forward_.RemoveHostSession(remote_id, /*async_stop=*/true);
   if (auto events = ControllerEvents(remote_id)) {
     events->ClipboardText().Forget(remote_id);
     transfers_.Cancel(events.get(), remote_id);
@@ -719,6 +721,7 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
     props->polling_join_ = false;
   }
   MuteRemoteAudio(props);
+  port_forward_.DetachClientSession(props->remote_id_, /*async_stop=*/false);
   if (props->peer_events_) {
     props->peer_events_->StopAccepting();
     transfers_.Cancel(props->peer_events_.get());
@@ -1106,8 +1109,9 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
     if (!background) {
       auto& queued = pending_reconnects_.at(remote_id);
       queued.mode.background = false;
-      queued.mode.view_only = mode.view_only && !mode.file_transfer;
+      queued.mode.view_only = mode.view_only && !mode.file_transfer && !mode.port_forward;
       queued.mode.file_transfer = mode.file_transfer;
+      queued.mode.port_forward = mode.port_forward;
       connection_dialog_target_ = remote_id;
       show_connection_status_window_ = true;
     }
@@ -1195,6 +1199,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         remote_sessions_[remote_id] = std::make_shared<RemoteSession>(mode);
         auto props = remote_sessions_[remote_id];
         if (mode.file_transfer && !background) props->file_browser_auto_open_ = true;
+        if (mode.port_forward && !background) props->port_forward_auto_open_ = true;
         props->history_store_ = thumbnail_;
         props->history_generation_ = thumbnail_->RecordGeneration(remote_id);
         props->history_password_revision_ = thumbnail_->PasswordRevision(remote_id);
@@ -1235,6 +1240,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         MiniRtcAddDataStream(props->peer_, props->file_feedback_label_.c_str(), true);
         MiniRtcAddDataStream(props->peer_, props->clipboard_label_.c_str(), true);
         MiniRtcAddDataStream(props->peer_, kClipboardFilesStream, true);
+        MiniRtcAddDataStream(props->peer_, kTunnelStream, true);
 
         props->connection_status_.store(MiniRtcConnectionConnecting);
 
@@ -1269,14 +1275,25 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
     props->file_browser_unsupported_prompt_ = false;
     props->file_browser_legacy_fallback_ = false;
     props->disconnect_when_transfers_finish_ = false;
+  } else if (mode.port_forward) {
+    if (!props->stream_window_open_ && !props->wall_managed_) {
+      props->tunnel_only_ = true;
+    }
+    props->port_forward_auto_open_ = true;
+    props->port_forward_unsupported_prompt_ = false;
+    props->disconnect_when_transfers_finish_ = false;
   } else {
     const bool was_file_only = props->file_transfer_only_.exchange(false);
+    const bool was_tunnel_only = props->tunnel_only_.exchange(false);
+    const bool was_no_screen_only = was_file_only || was_tunnel_only;
     props->file_browser_auto_open_ = false;
     props->file_browser_unsupported_prompt_ = false;
     props->file_browser_legacy_fallback_ = false;
+    props->port_forward_auto_open_ = false;
+    props->port_forward_unsupported_prompt_ = false;
     props->disconnect_when_transfers_finish_ = false;
     props->stream_window_open_ = true;
-    if (was_file_only) {
+    if (was_no_screen_only) {
       const bool interactive = !props->view_only_;
       props->control_mouse_ = interactive;
       props->enable_mouse_control_ = interactive;

@@ -155,6 +155,11 @@ class ConfigCenter {
   bool IsCaptureAllAudioOutputsEnabled() const { return capture_all_audio_outputs_.load(); }
 #endif
   int SetLockOnDisconnect(bool enabled);
+  static constexpr int kPortForwardModeDisabled = 0;
+  static constexpr int kPortForwardModeLoopbackOnly = 1;
+  static constexpr int kPortForwardModeLan = 2;
+  static constexpr int kDefaultPortForwardMode = kPortForwardModeLoopbackOnly;
+  int SetPortForwardMode(int mode);
   int SetKeepAwakeMode(KeepAwakeMode mode);
   int SetTrustedDevicesOnly(bool enabled);
   int SetSaveRemotePreviews(bool enabled);
@@ -224,6 +229,7 @@ class ConfigCenter {
   static constexpr PrivacyScreenMode GetPrivacyScreenMode() { return PrivacyScreenMode::black; }
 #endif
   bool IsLockOnDisconnect() const;
+  int GetPortForwardMode() const;
   KeepAwakeMode GetKeepAwakeMode() const { return keep_awake_.load(); }
   bool IsTrustedDevicesOnly() const;
   bool IsSaveRemotePreviews() const;
@@ -306,6 +312,7 @@ class ConfigCenter {
   std::atomic<bool> capture_all_audio_outputs_{false};
 #endif
   std::atomic<bool> lock_on_disconnect_{false};
+  std::atomic<int> port_forward_mode_{kDefaultPortForwardMode};
   std::atomic<KeepAwakeMode> keep_awake_{KeepAwakeMode::off};
   std::atomic<bool> roughtime_enabled_{false};
   std::atomic<bool> trusted_devices_only_{false};

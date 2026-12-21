@@ -116,16 +116,27 @@ struct RemoteSession {
     bool view_only = false;
     bool load_saved_password = false;
     bool file_transfer = false;
+    bool port_forward = false;
+
+    bool NoScreenOnly() const {
+      return (file_transfer || port_forward) && !background;
+    }
   };
 
   explicit RemoteSession(StartMode mode)
       : wall_managed_(mode.background),
         file_transfer_only_(mode.file_transfer && !mode.background),
-        enable_mouse_control_(!mode.background && !mode.view_only && !mode.file_transfer),
-        audio_capture_button_pressed_(!mode.background && !mode.file_transfer),
-        view_only_(mode.view_only && !mode.file_transfer),
-        control_mouse_(!mode.background && !mode.view_only && !mode.file_transfer),
-        stream_window_open_(!mode.background && !mode.file_transfer) {}
+        tunnel_only_(mode.port_forward && !mode.background),
+        enable_mouse_control_(!mode.background && !mode.view_only &&
+                              !mode.file_transfer && !mode.port_forward),
+        audio_capture_button_pressed_(!mode.background &&
+                                      !mode.file_transfer &&
+                                      !mode.port_forward),
+        view_only_(mode.view_only && !mode.file_transfer && !mode.port_forward),
+        control_mouse_(!mode.background && !mode.view_only &&
+                       !mode.file_transfer && !mode.port_forward),
+        stream_window_open_(!mode.background && !mode.file_transfer &&
+                            !mode.port_forward) {}
 
   std::shared_ptr<Thumbnail> history_store_;
   uint64_t history_generation_ = 0;
@@ -133,13 +144,21 @@ struct RemoteSession {
   // Wall membership, stream-window visibility and input ownership are separate.
   std::atomic<bool> wall_managed_{false};
   std::atomic<bool> file_transfer_only_{false};
-  // UI thread: tracks post-connect file browser launch, fallback prompts and
-  // deferred teardown when the browser closes while transfers are still active.
+  std::atomic<bool> tunnel_only_{false};
+  bool IsNoScreenOnly() const {
+    return file_transfer_only_.load() || tunnel_only_.load();
+  }
+  // UI thread: tracks post-connect file browser / port-forwarding launch,
+  // fallback prompts and deferred teardown when closing without desktop.
   bool file_browser_auto_open_ = false;
   bool file_browser_unsupported_prompt_ = false;
   bool file_browser_legacy_fallback_ = false;
   std::chrono::steady_clock::time_point file_browser_connected_at_{};
   bool disconnect_when_transfers_finish_ = false;
+  bool port_forward_auto_open_ = false;
+  bool port_forward_unsupported_prompt_ = false;
+  bool port_forward_auto_started_ = false;
+  std::chrono::steady_clock::time_point port_forward_connected_at_{};
   std::atomic<bool> preview_subscription_supported_{false};
   std::atomic<bool> preview_resolution_supported_{false};
   std::atomic<bool> high_frame_rate_supported_{false};
@@ -194,6 +213,7 @@ struct RemoteSession {
   std::string control_data_label_ = kControlStream;
   std::string file_feedback_label_ = kFileFeedbackStream;
   std::string clipboard_label_ = kClipboardStream;
+  std::string tunnel_label_ = kTunnelStream;
   std::string local_id_;
   std::string remote_id_;
   // LAN uses a separate transport key for each connection to the same endpoint.
@@ -307,6 +327,10 @@ struct RemoteSession {
   std::atomic<bool> relative_mouse_supported_{false};
   std::atomic<bool> precise_wheel_supported_{false};
   std::atomic<bool> side_buttons_supported_{false};
+  std::atomic<bool> port_forward_supported_{false};
+  std::atomic<bool> port_forward_allowed_{false};
+  std::atomic<bool> port_forward_lan_allowed_{false};
+  std::atomic<int> port_forward_version_{0};
   bool supports_text_input_ = false;  // Guarded by remote_version_mutex_.
   std::atomic<KeyboardLayoutMode> keyboard_layout_mode_{KeyboardLayoutMode::Physical};
   std::string remote_app_version_;

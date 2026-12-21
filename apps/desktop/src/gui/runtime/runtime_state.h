@@ -92,6 +92,7 @@ struct PeerState {
   std::string file_label_ = kFileStream;
   std::string file_feedback_label_ = kFileFeedbackStream;
   std::string clipboard_label_ = kClipboardStream;
+  std::string tunnel_label_ = kTunnelStream;
   MiniRtcParams params_{};
   MiniRtcVideoCodec preferred_video_codec_ = MiniRtcVideoCodecH265;
 };

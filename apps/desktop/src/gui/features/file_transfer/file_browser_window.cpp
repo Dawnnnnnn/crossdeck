@@ -192,6 +192,9 @@ FileBrowserWindow::FileBrowserWindow(FileTransferManager& transfers, std::string
   window_->on_open_desktop([this] {
     if (on_open_desktop_) on_open_desktop_();
   });
+  window_->on_open_port_forward([this] {
+    if (on_open_port_forward_) on_open_port_forward_();
+  });
   window_->window().on_close_requested([this] {
     show_pending_ = false;
     CancelDrag();
@@ -220,6 +223,7 @@ void FileBrowserWindow::UpdateActionLabels(int language) {
   window_->set_clear_completed_text(S(localization::Literal("清除已完成", language)));
   window_->set_open_directory_text(S(localization::Literal("打开目录", language)));
   window_->set_open_desktop_text(S(localization::Literal("打开远程桌面", language)));
+  window_->set_open_port_forward_text(S(localization::Literal("端口转发", language)));
 }
 void FileBrowserWindow::SetCanOpenDesktop(bool can_open) {
   if (window_->get_can_open_desktop() != can_open)
@@ -227,6 +231,13 @@ void FileBrowserWindow::SetCanOpenDesktop(bool can_open) {
 }
 void FileBrowserWindow::SetOpenDesktopCallback(std::function<void()> callback) {
   on_open_desktop_ = std::move(callback);
+}
+void FileBrowserWindow::SetCanOpenPortForward(bool can_open) {
+  if (window_->get_can_open_port_forward() != can_open)
+    window_->set_can_open_port_forward(can_open);
+}
+void FileBrowserWindow::SetOpenPortForwardCallback(std::function<void()> callback) {
+  on_open_port_forward_ = std::move(callback);
 }
 void FileBrowserWindow::SetClosedCallback(std::function<void()> callback) {
   on_closed_ = std::move(callback);
