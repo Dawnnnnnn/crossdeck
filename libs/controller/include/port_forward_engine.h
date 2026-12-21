@@ -583,7 +583,7 @@ class PortForwardEngine {
               res.closed = true;
               return res;
             }
-            auto& stream = it->second;
+            auto stream = it->second;
             if (stream->state != StreamState::Open) {
               res.would_block = true;
               stream->direct_writable_notified = false;
@@ -637,7 +637,8 @@ class PortForwardEngine {
             it->second->destroyed) {
           return;
         }
-        self->AccountConsumedAndMaybeUpdateWindow(it->second, bytes);
+        auto stream = it->second;
+        self->AccountConsumedAndMaybeUpdateWindow(stream, bytes);
       });
     }
 
@@ -656,7 +657,8 @@ class PortForwardEngine {
             it->second->destroyed) {
           return;
         }
-        self->HandleLocalEof(it->second);
+        auto stream = it->second;
+        self->HandleLocalEof(stream);
       });
     }
 
@@ -674,7 +676,8 @@ class PortForwardEngine {
             it->second->role != StreamRole::ClientDirect) {
           return;
         }
-        self->SendResetAndDestroy(it->second, reason, false);
+        auto stream = it->second;
+        self->SendResetAndDestroy(stream, reason, false);
       });
     }
 
@@ -1569,8 +1572,8 @@ class PortForwardEngine {
       }
     }
 
-    void HandleLocalEof(const std::shared_ptr<Stream>& stream) {
-      if (stream->local_eof || stream->destroyed) return;
+    void HandleLocalEof(std::shared_ptr<Stream> stream) {
+      if (!stream || stream->local_eof || stream->destroyed) return;
       stream->local_eof = true;
       if (stream->state != StreamState::Open || !stream->tx_chunks.empty()) {
         stream->pending_local_half_close = true;
@@ -1815,19 +1818,19 @@ class PortForwardEngine {
       }
     }
 
-    void SendResetAndDestroy(const std::shared_ptr<Stream>& stream,
+    void SendResetAndDestroy(std::shared_ptr<Stream> stream,
                              ErrorCode reason, bool send_wire_reset) {
-      if (stream->destroyed) return;
+      if (!stream || stream->destroyed) return;
       if (send_wire_reset) {
         EnqueueControlFrame(EncodeReset(stream->id, reason));
         PumpTx();
       }
-      DestroyStream(stream, reason, true, true);
+      DestroyStream(std::move(stream), reason, true, true);
     }
 
-    void DestroyStream(const std::shared_ptr<Stream>& stream, ErrorCode reason,
+    void DestroyStream(std::shared_ptr<Stream> stream, ErrorCode reason,
                        bool was_reset, bool emit_callbacks) {
-      if (stream->destroyed) return;
+      if (!stream || stream->destroyed) return;
       stream->destroyed = true;
       stream->state = StreamState::Closing;
 

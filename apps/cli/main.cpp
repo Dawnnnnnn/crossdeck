@@ -1,3 +1,7 @@
+#ifndef ASIO_STANDALONE
+#define ASIO_STANDALONE
+#endif
+#include "tunnel_command.h"
 #include "terminal_io.h"
 #include "agent.h"
 #include "common/filesystem_utf8.h"
@@ -1059,6 +1063,8 @@ crossdesk-cli doctor [--json]
 crossdesk-cli diagnostics [--server host] [--port 9099] [--last-failure]
 crossdesk-cli bridge --stdio [--password-fd 3] [--server host] [--port 9099]
 crossdesk-cli agent --stdio [--password-fd 3] [--video-ws] [--server host] [--port 9099]
+crossdesk-cli tunnel [options] -L <[bind_host:]local_port:remote_host:remote_port> [-L ...] <9-digit-device-id>
+crossdesk-cli tunnel [options] --stdio <remote_host:remote_port> <9-digit-device-id>
 
 Connect by device ID: read-only and silent by default; hidden password prompt on the local terminal.
 Read-only: c enables control; q or Ctrl+C quits; ? shows local commands.
@@ -1080,6 +1086,8 @@ Explicit --fps keeps a fixed preview request. Kitty transport fallback keeps the
 Preview requests above 15 use the negotiated interactive 30 FPS stream; lower requests use 1/8/15 FPS.
 bridge: private NDJSON v1, default 8 FPS, credentials on a separate inherited descriptor.
 agent: crossdesk-automation/1, structured actions and PNG screenshots; no terminal required.
+tunnel: headless TCP port forwarding (-L, loopback bind only) or OpenSSH ProxyCommand (--stdio),
+        without video/audio streaming. Run 'crossdesk-cli tunnel --help' for full tunnel options.
 No IP direct connection, audio playback, clipboard or file transfer support.
 )";
 } // namespace
@@ -1126,6 +1134,24 @@ int main(int argc, char **argv) {
       return 0;
     }
     int i = 2;
+    if (command == "tunnel") {
+      SessionOptions tunnel_options;
+      tunnel_options.network_proxy = Env("CROSSDESK_NETWORK_PROXY");
+      tunnel_options.proxy_username = Env("CROSSDESK_PROXY_USERNAME");
+      tunnel_options.proxy_password = Env("CROSSDESK_PROXY_PASSWORD");
+      tunnel_options.diagnostic_directory = DiagnosticDirectory();
+      tunnel_options.cache_directory =
+          PathToUtf8(PathManager("CrossDesk").GetCachePath());
+      std::vector<std::string> tunnel_args;
+      if (argc > 2) {
+        tunnel_args.reserve(static_cast<std::size_t>(argc - 2));
+        for (int idx = 2; idx < argc; ++idx) {
+          tunnel_args.emplace_back(argv[idx]);
+        }
+      }
+      return crossdesk::cli::tunnel::RunTunnelCommand(tunnel_args,
+                                                      std::move(tunnel_options));
+    }
     if (command != "view" && command != "bridge" && command != "agent" && command != "diagnostics") {
       if (command.find_first_not_of("0123456789") != std::string::npos)
         throw std::invalid_argument(

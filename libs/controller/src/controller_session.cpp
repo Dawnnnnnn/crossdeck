@@ -11,17 +11,24 @@
 
 namespace crossdesk {
 using nlohmann::json;
+namespace {
+thread_local int g_tunnel_callback_depth = 0;
+} // namespace
 ControllerSession::~ControllerSession() { Disconnect(); }
 void ControllerSession::Enqueue(Event e) noexcept {
   try {
-    std::lock_guard lock(mutex_);
-    if (stopping_)
-      return;
-    if (events_.size() == 64) {
-      overflow_ = true;
-      return;
+    {
+      std::lock_guard lock(mutex_);
+      if (stopping_)
+        return;
+      if (events_.size() == 64) {
+        overflow_ = true;
+        events_cv_.notify_all();
+        return;
+      }
+      events_.push_back(std::move(e));
     }
-    events_.push_back(std::move(e));
+    events_cv_.notify_all();
   } catch (...) { /* Allocation failure cannot escape a C callback. */
   }
 }
@@ -42,9 +49,36 @@ void ControllerSession::Data(const char *data, size_t n, const char *, size_t,
                              const char *stream, size_t sn, void *p) {
   auto &session = *static_cast<ControllerSession *>(p);
   try {
-    if (data && n && n <= 256 * 1024 && stream && sn < 64) {
+    if (stream && sn < 64) {
       const std::string_view source(stream, sn);
-      if (source == kFileStream || source == kFileFeedbackStream) {
+      if (source == kTunnelStream) {
+        if (!data || n == 0 || n > 256 * 1024)
+          return;
+        TunnelFrameCallback cb;
+        {
+          std::lock_guard lock(session.tunnel_mutex_);
+          if (session.tunnel_stopping_ || !session.tunnel_frame_callback_)
+            return;
+          cb = session.tunnel_frame_callback_;
+          ++session.tunnel_callbacks_in_flight_;
+        }
+        struct FlightGuard {
+          ControllerSession &s;
+          explicit FlightGuard(ControllerSession &ref) : s(ref) {
+            ++g_tunnel_callback_depth;
+          }
+          ~FlightGuard() {
+            --g_tunnel_callback_depth;
+            std::lock_guard lock(s.tunnel_mutex_);
+            if (--s.tunnel_callbacks_in_flight_ == 0)
+              s.tunnel_cv_.notify_all();
+          }
+        } guard{session};
+        cb(reinterpret_cast<const uint8_t *>(data), n);
+        return;
+      }
+      if (data && n && n <= 256 * 1024 &&
+          (source == kFileStream || source == kFileFeedbackStream)) {
         session.Enqueue({source == kFileStream ? 4 : 5, 0, std::string(data, n)});
         return;
       }
@@ -107,9 +141,16 @@ MiniRtcParams ControllerSession::Parameters() {
   p.on_connection_status = Connection;
   p.on_net_status_report = Network;
   p.on_receive_data_buffer = Data;
-  p.on_receive_video_frame = Video;
-  p.on_receive_encoded_video = EncodedVideo;
-  p.on_receive_audio_buffer = Audio;
+  if (options_.tunnel_only) {
+    p.on_receive_video_frame = nullptr;
+    p.on_receive_encoded_video = nullptr;
+    p.on_receive_audio_buffer = nullptr;
+    p.disable_receiver_padding_probing = true;
+  } else {
+    p.on_receive_video_frame = Video;
+    p.on_receive_encoded_video = EncodedVideo;
+    p.on_receive_audio_buffer = Audio;
+  }
   p.user_id = "cli";
   p.user_data = this;
   return p;
@@ -142,7 +183,20 @@ void ControllerSession::Connect(SessionOptions options, std::string device,
       false;
   preview_request_ = preview_ack_ = 0;
   preview_accepted_ = false;
+  host_info_received_ = false;
+  supports_port_forward_ = false;
+  port_forward_allowed_ = false;
+  port_forward_lan_allowed_ = false;
+  port_forward_version_ = 0;
   deadline_ = std::chrono::steady_clock::now() + options_.timeout;
+  {
+    std::lock_guard lock(tunnel_mutex_);
+    tunnel_stopping_ = false;
+  }
+  {
+    std::lock_guard lock(peer_send_mutex_);
+    tunnel_send_ready_ = false;
+  }
   {
     std::lock_guard lock(mutex_);
     stopping_ = false;
@@ -185,12 +239,17 @@ void ControllerSession::Connect(SessionOptions options, std::string device,
     }
   };
   auto p = Parameters();
+  MiniRtcPeerPtr *created_peer = nullptr;
   if (options_.network_proxy.empty()) {
-    peer_ = MiniRtcCreatePeer(&p);
+    created_peer = MiniRtcCreatePeer(&p);
   } else {
     MiniRtcNetworkProxy proxy{sizeof(proxy), MiniRtcNetworkProxyVersion, options_.network_proxy.c_str(),
         options_.proxy_username.c_str(), options_.proxy_password.c_str()};
-    peer_ = MiniRtcCreatePeerWithNetworkProxy(&p, nullptr, MiniRtcVideoCodecH264, &proxy);
+    created_peer = MiniRtcCreatePeerWithNetworkProxy(&p, nullptr, MiniRtcVideoCodecH264, &proxy);
+  }
+  {
+    std::lock_guard lock(peer_send_mutex_);
+    peer_ = created_peer;
   }
   if (!peer_)
     return fail_startup("create_peer");
@@ -202,7 +261,8 @@ void ControllerSession::Connect(SessionOptions options, std::string device,
       MiniRtcAddDataStream(peer_, kDataStream, false) != 0)
     return fail_startup("register_streams");
   for (auto stream : {kMouseStream, kKeyboardStream, kControlStream,
-                      web_clipboard::kStream, kFileStream, kFileFeedbackStream})
+                      web_clipboard::kStream, kFileStream, kFileFeedbackStream,
+                      kTunnelStream})
     if (MiniRtcAddDataStream(peer_, stream, true) != 0)
       return fail_startup("register_streams");
   if (MiniRtcInit(peer_) != 0)
@@ -271,14 +331,24 @@ void ControllerSession::Tick() {
       WriteControllerDiagnostic("Connection status: " + std::to_string(e.code) + " (session " + state_ + ")");
       if (e.code == MiniRtcConnectionConnected && !Connected()) {
         state_ = "connected";
+        {
+          std::lock_guard lock(peer_send_mutex_);
+          tunnel_send_ready_ = true;
+        }
         auto hello = MakeHostInformation("CrossDesk CLI", {}, false);
+        if (options_.tunnel_only) {
+          hello.i.file_transfer_only = true;
+          hello.i.tunnel_only = true;
+        }
         Send(kControlStream, hello.to_json());
         FreeRemoteAction(hello);
-        RemoteAction mute{};
-        mute.type = audio_capture;
-        mute.a = false;
-        Send(kControlStream, mute.to_json());
-        capability_request_ = RequestRemote("capabilities");
+        if (!options_.tunnel_only) {
+          RemoteAction mute{};
+          mute.type = audio_capture;
+          mute.a = false;
+          Send(kControlStream, mute.to_json());
+          capability_request_ = RequestRemote("capabilities");
+        }
       } else if (e.code == MiniRtcConnectionIncorrectPassword)
         Fail("incorrect_password");
       else if (e.code == MiniRtcConnectionNoSuchTransmissionId)
@@ -365,15 +435,22 @@ void ControllerSession::Tick() {
         high_frame_rate_ = a.i.supports_high_frame_rate;
         bandwidth_ = a.i.supports_deskhub_bandwidth;
         text_supported_ = a.i.supports_text_input;
-        if (!SelectDisplay(options_.display))
-          Fail("display_not_available");
-        else
-          Preview();
+        host_info_received_ = true;
+        supports_port_forward_ = a.i.supports_port_forward;
+        port_forward_allowed_ = a.i.port_forward_allowed;
+        port_forward_lan_allowed_ = a.i.port_forward_lan_allowed;
+        port_forward_version_ = a.i.port_forward_version;
+        if (!options_.tunnel_only) {
+          if (!SelectDisplay(options_.display))
+            Fail("display_not_available");
+          else
+            Preview();
+        }
       }
       FreeRemoteAction(a);
     }
   }
-  if (Connected() && options_.fps > 0) {
+  if (Connected() && !options_.tunnel_only && options_.fps > 0) {
     bool waiting;
     {
       std::lock_guard lock(mutex_);
@@ -387,12 +464,69 @@ void ControllerSession::Tick() {
   if (files_) files_->Tick();
 }
 bool ControllerSession::Send(const char *stream, const std::string &payload) {
+  std::lock_guard lock(peer_send_mutex_);
   return peer_ && Connected() && !payload.empty() &&
          MiniRtcSendReliableDataFrame(peer_, payload.data(), payload.size(), stream) ==
              0;
 }
+int ControllerSession::SendTunnelFrame(const uint8_t *data, size_t size) {
+  if (!data || size == 0)
+    return -1;
+  std::lock_guard lock(peer_send_mutex_);
+  if (!peer_ || !tunnel_send_ready_)
+    return -1;
+  return MiniRtcSendReliableDataFrame(
+      peer_, reinterpret_cast<const char *>(data), size, kTunnelStream);
+}
+void ControllerSession::SetTunnelFrameCallback(TunnelFrameCallback callback) {
+  std::unique_lock lock(tunnel_mutex_);
+  tunnel_frame_callback_ = std::move(callback);
+  if (g_tunnel_callback_depth == 0) {
+    tunnel_cv_.wait(lock, [this] { return tunnel_callbacks_in_flight_ == 0; });
+  }
+}
+void ControllerSession::WaitForEvents(std::chrono::milliseconds timeout) {
+  if (timeout <= std::chrono::milliseconds(0))
+    return;
+  std::unique_lock lock(mutex_);
+  events_cv_.wait_for(lock, timeout, [this] {
+    return stopping_ || overflow_ || !events_.empty();
+  });
+}
+bool ControllerSession::WaitForHostInfo(std::chrono::milliseconds timeout,
+                                        const std::atomic<int> *cancel_flag) {
+  if (host_info_received_)
+    return true;
+  const auto bounded = timeout > std::chrono::milliseconds(0)
+                           ? timeout
+                           : std::chrono::milliseconds(0);
+  const auto deadline = std::chrono::steady_clock::now() + bounded;
+  while (true) {
+    Tick();
+    if (host_info_received_)
+      return true;
+    if (Finished() || state_ == "idle")
+      return false;
+    if (cancel_flag && cancel_flag->load(std::memory_order_relaxed) != 0)
+      return false;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline)
+      return false;
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+    WaitForEvents(std::min(remaining, std::chrono::milliseconds(10)));
+  }
+}
+RemotePortForwardCapabilities ControllerSession::PortForwardCapabilities() const {
+  return {host_info_received_, supports_port_forward_, port_forward_allowed_,
+          port_forward_lan_allowed_, port_forward_version_};
+}
 void ControllerSession::ClosePeers() {
   files_.reset();
+  {
+    std::lock_guard lock(tunnel_mutex_);
+    tunnel_stopping_ = true;
+  }
   {
     std::lock_guard lock(mutex_);
     stopping_ = true;
@@ -402,9 +536,21 @@ void ControllerSession::ClosePeers() {
     callback_generation_ = ++generation_;
     frames_.Reset(generation_);
   }
-  if (peer_) {
-    MiniRtcLeaveConnection(peer_, device_.c_str());
-    MiniRtcDestroyPeer(&peer_);
+  events_cv_.notify_all();
+  MiniRtcPeerPtr *peer_to_close = nullptr;
+  {
+    std::lock_guard lock(peer_send_mutex_);
+    tunnel_send_ready_ = false;
+    peer_to_close = peer_;
+    peer_ = nullptr;
+  }
+  if (peer_to_close) {
+    MiniRtcLeaveConnection(peer_to_close, device_.c_str());
+    MiniRtcDestroyPeer(&peer_to_close);
+  }
+  if (g_tunnel_callback_depth == 0) {
+    std::unique_lock lock(tunnel_mutex_);
+    tunnel_cv_.wait(lock, [this] { return tunnel_callbacks_in_flight_ == 0; });
   }
   std::fill(password_.begin(), password_.end(), '\0');
   password_.clear();
@@ -592,6 +738,12 @@ json ControllerSession::Status() const {
           {"displays", ds},
           {"platform", HostPlatformName(host_platform_)},
           {"display", options_.display},
+          {"tunnel_only", options_.tunnel_only},
+          {"host_info_received", host_info_received_},
+          {"supports_port_forward", supports_port_forward_},
+          {"port_forward_allowed", port_forward_allowed_},
+          {"port_forward_lan_allowed", port_forward_lan_allowed_},
+          {"port_forward_version", port_forward_version_},
           {"text_input", text_supported_},
           {"audio", {{"enabled", audio_enabled_}, {"sample_rate", 48000}, {"channels", 1},
                      {"format", "s16le"}, {"received", audio_sequence_}, {"dropped", audio_dropped_}}},

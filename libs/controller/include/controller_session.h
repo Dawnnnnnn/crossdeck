@@ -7,10 +7,15 @@
 #ifndef _CONTROLLER_SESSION_H_
 #define _CONTROLLER_SESSION_H_
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <controller_files.h>
+#include <cstddef>
+#include <cstdint>
 #include <first_frame_retry.h>
 #include <deque>
+#include <functional>
 #include <minirtc.h>
 #include <mutex>
 #include <map>
@@ -61,21 +66,49 @@ struct SessionOptions {
   int quality = 2, max_bitrate_bps = 6000000;
   bool hardware_acceleration = false;
   bool force_relay = false;
+  bool tunnel_only = false;
   std::chrono::seconds timeout{30};
   std::string diagnostic_directory;
   std::string network_proxy, proxy_username, proxy_password;
   std::string cache_directory;
 };
+struct RemotePortForwardCapabilities {
+  bool host_info_received = false;
+  bool supports_port_forward = false;
+  bool port_forward_allowed = false;
+  bool port_forward_lan_allowed = false;
+  int port_forward_version = 0;
+};
 // All public methods except the destructor run on one owner thread. Call Tick
 // regularly. Library callbacks only enqueue bounded events or copy one frame.
 class ControllerSession {
 public:
+  using TunnelFrameCallback = std::function<void(const uint8_t *, size_t)>;
   ControllerSession() = default;
   ~ControllerSession();
   void Connect(SessionOptions options, std::string device,
                std::string password);
   void Tick();
   void Disconnect();
+  // Thread-safe fast path for kTunnelStream frames; forwards the underlying
+  // MiniRtcSendReliableDataFrame return code verbatim (including
+  // MiniRtcSendWouldBlock = -3 for backpressure).
+  int SendTunnelFrame(const uint8_t *data, size_t size);
+  // Registers a direct callback invoked from MiniRTC's receive callback for
+  // kTunnelStream frames, bypassing the bounded 64-slot events_ queue.
+  void SetTunnelFrameCallback(TunnelFrameCallback callback);
+  // Drives Tick() on the owner thread until remote HostInfo arrives, the
+  // session finishes, cancel_flag becomes non-zero, or timeout expires.
+  bool WaitForHostInfo(std::chrono::milliseconds timeout,
+                       const std::atomic<int> *cancel_flag = nullptr);
+  void WaitForEvents(std::chrono::milliseconds timeout);
+  bool HostInfoReceived() const { return host_info_received_; }
+  bool SupportsPortForward() const { return supports_port_forward_; }
+  bool PortForwardAllowed() const { return port_forward_allowed_; }
+  bool PortForwardLanAllowed() const { return port_forward_lan_allowed_; }
+  int PortForwardVersion() const { return port_forward_version_; }
+  RemotePortForwardCapabilities PortForwardCapabilities() const;
+  const std::string &Error() const { return error_; }
   bool SelectDisplay(int index, bool preserve_input = false);
   void SetVideoOutput(bool enabled, bool request_keyframe = false);
   std::optional<EncodedVideoFrame> TakeEncodedVideo();
@@ -153,6 +186,11 @@ private:
   bool control_ = false, preview_supported_ = false, resolution_ = false;
   bool high_frame_rate_ = false, fps15_ = false, bandwidth_ = false, text_supported_ = false;
   bool preview_accepted_ = false;
+  bool host_info_received_ = false;
+  bool supports_port_forward_ = false;
+  bool port_forward_allowed_ = false;
+  bool port_forward_lan_allowed_ = false;
+  int port_forward_version_ = 0;
   HostPlatform host_platform_ = HostPlatform::Unknown;
   std::vector<HostDisplay> displays_;
   std::set<int> keys_, buttons_;
@@ -160,8 +198,16 @@ private:
   float pointer_x_ = .5f, pointer_y_ = .5f;
   std::chrono::steady_clock::time_point deadline_;
   mutable std::mutex mutex_;
+  std::condition_variable events_cv_;
   std::deque<Event> events_;
   bool stopping_ = true, overflow_ = false;
+  mutable std::mutex peer_send_mutex_;
+  bool tunnel_send_ready_ = false;
+  mutable std::mutex tunnel_mutex_;
+  std::condition_variable tunnel_cv_;
+  TunnelFrameCallback tunnel_frame_callback_;
+  bool tunnel_stopping_ = true;
+  size_t tunnel_callbacks_in_flight_ = 0;
   uint64_t callback_generation_ = 0;
   int callback_display_ = 0;
   bool first_frame_received_ = false;
