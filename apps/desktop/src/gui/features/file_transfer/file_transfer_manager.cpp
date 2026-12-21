@@ -54,6 +54,104 @@ FileTransferManager::FileTransferManager(GuiRuntime& owner)
       writer_([this] { WriteIncoming(); }) {}
 FileTransferManager::~FileTransferManager() { Shutdown(); }
 
+void FileTransferManager::EnsureDirectoryStoreLoaded() {
+  std::lock_guard lock(directory_store_init_mutex_);
+  if (directory_store_loaded_) return;
+  std::filesystem::path cache_dir;
+  if (owner_.path_manager_) {
+    cache_dir = owner_.path_manager_->GetCachePath();
+  } else if (!owner_.cache_path_.empty()) {
+    cache_dir = PathFromUtf8(owner_.cache_path_);
+  }
+  if (cache_dir.empty()) return;
+  directory_store_loaded_ = true;
+  if (!directory_store_.Load(cache_dir / FileBrowserDirectoryStore::kFileName)) {
+    LOG_WARN("FileTransferManager: failed to load remembered browser directories; using defaults");
+  }
+}
+
+std::string FileTransferManager::BrowserDeviceKey(const std::string& remote) const {
+  if (auto props = owner_.FindRemoteSession(remote)) {
+    if (!props->device_preference_key_.empty()) return props->device_preference_key_;
+    if (!props->DeviceRecordId().empty()) return props->DeviceRecordId();
+  }
+  return remote;
+}
+
+std::string FileTransferManager::ResolveInitialLocalDirectory(const std::string& remote) {
+  EnsureDirectoryStoreLoaded();
+  return directory_store_.ResolveInitialLocalDirectory(BrowserDeviceKey(remote));
+}
+
+std::string FileTransferManager::ResolveInitialRemoteDirectory(const std::string& remote) {
+  EnsureDirectoryStoreLoaded();
+  return directory_store_.ResolveInitialRemoteDirectory(BrowserDeviceKey(remote));
+}
+
+void FileTransferManager::RememberBrowserDirectory(const std::string& remote,
+                                                   bool is_remote,
+                                                   const std::string& path) {
+  EnsureDirectoryStoreLoaded();
+  directory_store_.RememberDirectory(BrowserDeviceKey(remote), is_remote, path);
+}
+
+void FileTransferManager::ClearRememberedBrowserDirectory(const std::string& remote,
+                                                          bool is_remote) {
+  EnsureDirectoryStoreLoaded();
+  directory_store_.ClearDirectory(BrowserDeviceKey(remote), is_remote);
+}
+
+std::string FileTransferManager::ResolveLastLocalDirectory() {
+  EnsureDirectoryStoreLoaded();
+  return directory_store_.ResolveLastLocalDirectory();
+}
+
+std::filesystem::path FileTransferManager::ResolveReceiveDirectory(
+    const std::filesystem::path& default_directory) {
+  const auto configured =
+      owner_.config_center_ ? owner_.config_center_->GetFileTransferSavePath()
+                            : std::string{};
+  if (configured.empty()) return default_directory;
+
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard lock(save_path_cache_mutex_);
+  const bool same_path = (save_path_cache_.configured == configured);
+  if (same_path &&
+      now - save_path_cache_.checked_at < std::chrono::seconds(2)) {
+    if (save_path_cache_.valid) {
+      std::error_code ec;
+      if (std::filesystem::is_directory(save_path_cache_.resolved, ec) && !ec) {
+        return save_path_cache_.resolved;
+      }
+    } else {
+      return default_directory;
+    }
+  }
+
+  std::filesystem::path canonical;
+  const bool writable = FileBrowserDirectoryStore::IsWritableLocalDirectory(
+      PathFromUtf8(configured), &canonical);
+  save_path_cache_.configured = configured;
+  save_path_cache_.checked_at = now;
+  save_path_cache_.valid = writable;
+  if (writable) {
+    save_path_cache_.resolved = canonical;
+    return canonical;
+  }
+
+  save_path_cache_.resolved.clear();
+  if (!same_path ||
+      save_path_cache_.last_warn_at == std::chrono::steady_clock::time_point{} ||
+      now - save_path_cache_.last_warn_at >= std::chrono::seconds(5)) {
+    save_path_cache_.last_warn_at = now;
+    LOG_WARN(
+        "FileTransferManager: save path '{}' is unavailable or not writable; "
+        "falling back to default directory '{}'",
+        configured, PathToUtf8(default_directory));
+  }
+  return default_directory;
+}
+
 bool FileTransferManager::ReserveFile(const std::string& remote, uint32_t id,
                                       const std::filesystem::path& directory, const std::string& name) {
   if (!BrowserConnected(remote)) return false;
@@ -464,8 +562,7 @@ std::shared_ptr<FileReceiver> FileTransferManager::ReceiverFor(
     default_directory = entry.default_directory;
   }
   if (directory) {
-    const auto configured = owner_.config_center_->GetFileTransferSavePath();
-    *directory = configured.empty() ? default_directory : PathFromUtf8(configured);
+    *directory = ResolveReceiveDirectory(default_directory);
   }
   if (out_events) *out_events = std::move(events);
   return receiver;
@@ -704,7 +801,12 @@ bool FileTransferManager::Copy(const std::string& remote, const std::vector<std:
     const std::string& destination, bool download) {
   if (paths.empty()) return false;
   const auto key = BeginBatch(remote, paths, download);
-  if (browser_.Copy(remote, paths, destination, download, key)) return true;
+  if (browser_.Copy(remote, paths, destination, download, key)) {
+    if (!destination.empty() && destination != "@roots") {
+      RememberBrowserDirectory(remote, !download, destination);
+    }
+    return true;
+  }
   ObserveTransfer(remote, {{"transfer_id", key}, {"ok", false}, {"error", "busy"}});
   return false;
 }

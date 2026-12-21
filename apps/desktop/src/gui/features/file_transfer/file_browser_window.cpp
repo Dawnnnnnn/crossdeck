@@ -5,8 +5,10 @@
 #include <cctype>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 extern unsigned char fa_solid_900_ttf[];
 extern unsigned int fa_solid_900_ttf_len;
+#include "common/filesystem_utf8.h"
 #include "ui/model_update.h"
 #include "ui/ui_theme.h"
 #include "localization.h"
@@ -47,6 +49,18 @@ std::string Name(const std::string& path) {
 bool Matches(const std::string& text, const std::string& filter) {
   return std::search(text.begin(), text.end(), filter.begin(), filter.end(),
       [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); }) != text.end();
+}
+std::string LocalHomePath() {
+#ifdef _WIN32
+  const auto* home = _wgetenv(L"USERPROFILE");
+  if (!home || !*home) return {};
+  return FileBrowserDirectoryStore::ValidateExistingLocalDirectory(
+      PathToUtf8(std::filesystem::path(home)));
+#else
+  const auto* home = std::getenv("HOME");
+  if (!home || !*home) return {};
+  return FileBrowserDirectoryStore::ValidateExistingLocalDirectory(home);
+#endif
 }
 }
 std::string FileBrowserWindow::Tr(const char* chinese, const char* english) const {
@@ -202,7 +216,13 @@ FileBrowserWindow::FileBrowserWindow(FileTransferManager& transfers, std::string
     if (on_closed_) on_closed_();
     return slint::CloseRequestResponse::KeepWindowShown;
   });
-  Navigate(false, ""); Navigate(true, "");
+  const auto initial_local = transfers_.ResolveInitialLocalDirectory(remote_);
+  const auto initial_remote = transfers_.ResolveInitialRemoteDirectory(remote_);
+  if (const auto local_home = LocalHomePath(); !local_home.empty()) {
+    panes_[0].home = local_home;
+  }
+  Navigate(false, initial_local, false, !initial_local.empty());
+  Navigate(true, initial_remote, false, !initial_remote.empty());
 }
 void FileBrowserWindow::SetTheme(ThemePreference preference) {
   ui_theme::Apply(window_, preference);
@@ -293,7 +313,8 @@ void FileBrowserWindow::OpenDirectory(bool remote, const std::string& path) {
   });
   if (entry != pane.entries.end()) Navigate(remote, path);
 }
-void FileBrowserWindow::Navigate(bool remote, const std::string& path, bool tree) {
+void FileBrowserWindow::Navigate(bool remote, const std::string& path, bool tree,
+                                 bool initial_restore) {
   if (window_->get_drag_active()) CancelDrag();
   if (remote && !transfers_.BrowserConnected(remote_)) { Notice(Error("disconnected"), true); return; }
   auto& pane = panes_[remote];
@@ -305,7 +326,7 @@ void FileBrowserWindow::Navigate(bool remote, const std::string& path, bool tree
     } else ++it;
   }
   const auto id = transfers_.browser().List(remote_, path, !remote);
-  requests_[id] = {remote, tree, path};
+  requests_[id] = {remote, tree, path, initial_restore};
   if (!tree) {
     pane.request = id; pane.busy = true; pane.error.clear(); pane.loading.clear();
     pane.selected.clear(); UpdatePane(remote);
@@ -470,6 +491,12 @@ bool FileBrowserWindow::QueueTransfer(bool download, const std::vector<std::stri
                                       const std::string& destination) {
   if (paths.empty() || !TransferReady() || !SessionConnected()) return false;
   if (!transfers_.Copy(remote_, paths, destination, download)) return false;
+  if (!destination.empty() && destination != "@roots") {
+    transfers_.RememberBrowserDirectory(remote_, !download, destination);
+  }
+  if (!panes_[download].path.empty() && panes_[download].path != "@roots") {
+    transfers_.RememberBrowserDirectory(remote_, download, panes_[download].path);
+  }
   next_sync_ = {};
   window_->set_tasks_expanded(true);
   Notice(Tr("正在准备传输 → ", "Preparing transfer → ") + destination, false);
@@ -630,7 +657,17 @@ bool FileBrowserWindow::Tick() {
     requests_.erase(found);
     if (!request.tree) pane.busy = false;
     if (!event.result.value("ok", false)) {
-      pane.error = Error(event.result.value("error", "unknown"));
+      const auto error_code = event.result.value("error", std::string("unknown"));
+      if (!request.tree && request.initial_restore &&
+          error_code != "disconnected" && error_code != "timeout" &&
+          error_code != "browser_not_open") {
+        // Remembered directory disappeared or became inaccessible; clear it
+        // silently and fall back to the default home directory without flashing an error.
+        transfers_.ClearRememberedBrowserDirectory(remote_, request.remote);
+        Navigate(request.remote, "", false, false);
+        continue;
+      }
+      pane.error = Error(error_code);
       if (request.tree) pane.expanded.erase(request.path);
     } else {
       try {
@@ -670,10 +707,19 @@ bool FileBrowserWindow::Tick() {
           // but don't silently hide entries after navigating somewhere else.
           if (pane.path != path) pane.filter.clear();
           pane.path = path; pane.parent = event.result.at("parent").get<std::string>();
-          if (request.path.empty()) pane.home = path;
+          if (const auto home = event.result.find("home");
+              home != event.result.end() && home->is_string() &&
+              !home->get_ref<const std::string&>().empty()) {
+            pane.home = home->get<std::string>();
+          } else if (request.path.empty()) {
+            pane.home = path;
+          }
           pane.entries = std::move(sortable); pane.error.clear(); pane.loaded = true;
           SortEntries(pane);
           pane.expanded.insert(path);
+          if (path != "@roots" && !path.empty()) {
+            transfers_.RememberBrowserDirectory(remote_, request.remote, path);
+          }
         }
       } catch (...) { pane.error = Error("unknown"); }
     }

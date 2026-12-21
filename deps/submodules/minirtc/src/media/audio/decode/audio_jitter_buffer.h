@@ -42,11 +42,13 @@ class AudioJitterBuffer {
     // A restarted sender can choose a new sequence behind the last one.
     // Once idle, leave the old sequence space and decoder history together.
     if (packets_.empty() && last_arrival_us_ &&
-        now_us - *last_arrival_us_ >= kJitterMemoryUs) {
+        now_us - *last_arrival_us_ >= kIdleResetUs) {
       next_sequence_.reset();
       next_timestamp_.reset();
       last_hole_.reset();
       reorder_history_ = {};
+      retained_gap_us_ = 0;
+      hold_until_us_ = 0;
       red_until_us_ = 0;
       reset_ = true;
     }
@@ -136,12 +138,15 @@ class AudioJitterBuffer {
       *delay_us = due - now_us;
       return std::nullopt;
     }
-    // Recover excess delay at 2% once arrivals settle. Keep deadlines on
-    // the media clock so scheduler oversleep does not accumulate.
+    // Recover excess delay at 4% once arrivals settle past the short hold
+    // window, and decay remembered burst depth so isolated spikes release fast.
+    if (now_us >= hold_until_us_ && retained_gap_us_ > 0) {
+      retained_gap_us_ = std::max<int64_t>(0, retained_gap_us_ - kDecayStepUs);
+    }
     const bool retain = now_us < hold_until_us_ &&
                         due - head.arrival_us <=
                             std::min(retained_gap_us_ + kReorderWaitUs, kMaxRetainUs);
-    next_due_us_ = due + kFrameUs - (retain ? 0 : kFrameUs / 50);
+    next_due_us_ = due + kFrameUs - (retain ? 0 : kDecayStepUs);
     // Follow clock skew or a change of path at up to 0.5% per slot.
     expected_arrival_us_ = expected_us + kFrameUs + kFrameUs / 200;
     if (continuous && missing) {
@@ -166,13 +171,15 @@ class AudioJitterBuffer {
   static constexpr int64_t kFrameUs = 10000;
   static constexpr uint32_t kFrameTicks = 480;
   static constexpr int64_t kReorderWaitUs = 5000;
-  static constexpr int64_t kJitterMemoryUs = 1500000;
-  // Accommodate a single compressed network queue plus scheduler jitter.
-  // Only retain up to 110 ms when the interruptions recur.
-  static constexpr int64_t kMaxRetainUs = 110000;
-  static constexpr int64_t kMaxHoldUs = 150000;
+  static constexpr int64_t kIdleResetUs = 1500000;
+  // Hold jitter headroom briefly after a burst, then drain smoothly at 4% so
+  // isolated OS/WASAPI scheduling spikes do not pin playout delay for seconds.
+  static constexpr int64_t kJitterMemoryUs = 800000;
+  static constexpr int64_t kDecayStepUs = kFrameUs / 25;  // 4% (400 us/frame).
+  static constexpr int64_t kMaxRetainUs = 80000;
+  static constexpr int64_t kMaxHoldUs = 100000;
   static constexpr uint16_t kMaxMissing = 10;
-  static constexpr int64_t kMaxAgeUs = 180000;
+  static constexpr int64_t kMaxAgeUs = 120000;
   static constexpr size_t kMaxPackets = kMaxAgeUs / kFrameUs;
 
   struct Hole {
@@ -224,7 +231,7 @@ class AudioJitterBuffer {
       peak = std::max(peak, window.peak_us);
     }
     if (!second) return 0;
-    const int64_t limit = events >= 16 ? 90000 : 22500;
+    const int64_t limit = events >= 16 ? kMaxRetainUs : 22500;
     return std::min(second + 1000, limit);
   }
 

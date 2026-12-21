@@ -16,6 +16,7 @@
 
 #include "file_transfer.h"
 #include <file_browser.h>
+#include "features/file_transfer/file_browser_directory_store.h"
 #include "runtime/remote_session.h"
 
 namespace crossdesk {
@@ -63,8 +64,16 @@ class FileTransferManager {
                    int x, int y, FileBrowser::DropError error);
   std::vector<FileTransferState::FileTransferInfo> TransferTasks(const std::string& remote = {});
   void CancelBrowserTransfer(const std::string& remote, uint32_t file_id);
+  std::string ResolveInitialLocalDirectory(const std::string& remote);
+  std::string ResolveInitialRemoteDirectory(const std::string& remote);
+  void RememberBrowserDirectory(const std::string& remote, bool is_remote, const std::string& path);
+  void ClearRememberedBrowserDirectory(const std::string& remote, bool is_remote);
+  std::string ResolveLastLocalDirectory();
 
  private:
+  void EnsureDirectoryStoreLoaded();
+  std::string BrowserDeviceKey(const std::string& remote) const;
+  std::filesystem::path ResolveReceiveDirectory(const std::filesystem::path& default_directory);
   bool ReserveFile(const std::string& remote, uint32_t id, const std::filesystem::path& directory,
                    const std::string& name);
   void DisconnectBrowser(const std::string& remote);
@@ -123,6 +132,18 @@ class FileTransferManager {
   struct BrowserCapabilities { bool supported; HostPlatform platform; bool drag_sources; };
   std::map<std::string, BrowserCapabilities> browser_capabilities_;
   FileBrowser browser_;
+  std::mutex directory_store_init_mutex_;
+  bool directory_store_loaded_ = false;
+  FileBrowserDirectoryStore directory_store_;
+  struct SavePathValidationCache {
+    std::string configured;
+    std::filesystem::path resolved;
+    bool valid = false;
+    std::chrono::steady_clock::time_point checked_at{};
+    std::chrono::steady_clock::time_point last_warn_at{};
+  };
+  std::mutex save_path_cache_mutex_;
+  SavePathValidationCache save_path_cache_;
 
   struct IncomingChunk {
     std::shared_ptr<FileReceiver> receiver;

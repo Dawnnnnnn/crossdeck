@@ -3,7 +3,10 @@
 #include <SDL3/SDL_audio.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+
+#include "rd_log.h"
 
 namespace crossdesk {
 
@@ -14,7 +17,7 @@ PeerAudioStream::~PeerAudioStream() {
 
 bool PeerAudioStream::Open(uint32_t device) {
   SDL_AudioSpec spec{};
-  spec.freq = 48000;
+  spec.freq = kSampleRate;
   spec.format = SDL_AUDIO_S16;
   spec.channels = 1;
   stream_ = SDL_CreateAudioStream(&spec, &spec);
@@ -28,9 +31,32 @@ bool PeerAudioStream::Open(uint32_t device) {
 }
 
 #ifndef __OHOS__
+bool PeerAudioStream::PutStreamData(const char* data, int size) {
+  if (size <= 0) return true;
+  if (!fade_in_next_) {
+    return SDL_PutAudioStreamData(stream_, data, size);
+  }
+  fade_in_next_ = false;
+  constexpr int kFadeBytes = static_cast<int>(kFadeInSamples * sizeof(int16_t));
+  const int fade_bytes = std::min(size, kFadeBytes) & ~static_cast<int>(sizeof(int16_t) - 1);
+  if (fade_bytes <= 0) {
+    return SDL_PutAudioStreamData(stream_, data, size);
+  }
+  std::array<int16_t, kFadeInSamples> ramp{};
+  std::memcpy(ramp.data(), data, static_cast<size_t>(fade_bytes));
+  ApplyLinearFadeIn(ramp.data(), static_cast<size_t>(fade_bytes) / sizeof(int16_t));
+  if (!SDL_PutAudioStreamData(stream_, ramp.data(), fade_bytes)) return false;
+  if (size > fade_bytes) {
+    return SDL_PutAudioStreamData(stream_, data + fade_bytes, size - fade_bytes);
+  }
+  return true;
+}
+
 bool PeerAudioStream::SubmitPending() {
-  if (pending_bytes_ && !SDL_PutAudioStreamData(stream_, pending_.data(),
-                                               static_cast<int>(pending_bytes_))) return false;
+  if (pending_bytes_ &&
+      !PutStreamData(pending_.data(), static_cast<int>(pending_bytes_))) {
+    return false;
+  }
   pending_bytes_ = 0;
   priming_ = false;
   return true;
@@ -48,6 +74,9 @@ void PeerAudioStream::OnGet(int missing_bytes) {
     // The device actually requested unavailable PCM. An empty input queue
     // alone does not mean an underrun: SDL may already have fed the device.
     SDL_FlushAudioStream(stream_);
+    if (std::abs(SDL_GetAudioStreamFrequencyRatio(stream_) - kNormalRatio) > 1e-4f) {
+      SDL_SetAudioStreamFrequencyRatio(stream_, kNormalRatio);
+    }
     priming_ = true;
   }
 }
@@ -60,34 +89,50 @@ bool PeerAudioStream::Push(const char* data, size_t size) {
   const size_t length = std::min(size, max_bytes);
   return SDL_PutAudioStreamData(stream_, data + (size - length), static_cast<int>(length));
 #else
-  constexpr int max_bytes = 300 * kBytesPerMs;
-  const int incoming = static_cast<int>(std::min<size_t>(size, max_bytes));
-  data += size - incoming;
+  constexpr int max_bytes = kMaxQueuedMs * kBytesPerMs;
+  int incoming = static_cast<int>(std::min<size_t>(size, static_cast<size_t>(max_bytes)));
+  incoming -= incoming % static_cast<int>(sizeof(int16_t));
+  data += size - static_cast<size_t>(incoming);
 
   if (!SDL_LockAudioStream(stream_)) return false;
-  const int queued = SDL_GetAudioStreamQueued(stream_);
+  int queued = SDL_GetAudioStreamQueued(stream_);
   bool ok = queued >= 0;
-  if (ok && queued > max_bytes - incoming - static_cast<int>(pending_bytes_)) {
+  if (ok && ExceedsBacklogLimit(queued, pending_bytes_, incoming)) {
+    const int dropped_ms = (queued + static_cast<int>(pending_bytes_)) / kBytesPerMs;
     ok = SDL_ClearAudioStream(stream_);
     pending_bytes_ = 0;
     priming_ = true;
+    fade_in_next_ = true;
+    queued = 0;
+    // Keep only the newest prebuffer slice after a backlog cut so latency
+    // immediately returns to the low-latency floor with a smooth 2 ms ramp.
+    const int retain = BacklogRetainBytes(incoming);
+    if (retain < incoming) {
+      data += static_cast<size_t>(incoming - retain);
+      incoming = retain;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (last_reset_log_ == std::chrono::steady_clock::time_point{} ||
+        now - last_reset_log_ >= std::chrono::seconds(2)) {
+      last_reset_log_ = now;
+      (void)dropped_ms;
+      LOG_WARN("PeerAudioStream backlog reset: dropped={}ms retained={}ms limit={}ms",
+               dropped_ms, incoming / kBytesPerMs, kMaxQueuedMs);
+    }
   }
 
-  // Keep the existing gentle catch-up for clock skew; restore normal speed
-  // below 50 ms, including after a backlog reset.
   if (ok) {
-    if (priming_ || queued <= 50 * kBytesPerMs) {
-      if (SDL_GetAudioStreamFrequencyRatio(stream_) != 1.0f)
-        SDL_SetAudioStreamFrequencyRatio(stream_, 1.0f);
-    } else if (queued >= 100 * kBytesPerMs && SDL_GetAudioStreamFrequencyRatio(stream_) != 1.005f) {
-      SDL_SetAudioStreamFrequencyRatio(stream_, 1.005f);
+    const float current_ratio = SDL_GetAudioStreamFrequencyRatio(stream_);
+    const float target_ratio = ComputeFrequencyRatio(priming_, queued, current_ratio);
+    if (std::abs(current_ratio - target_ratio) > 1e-4f) {
+      SDL_SetAudioStreamFrequencyRatio(stream_, target_ratio);
     }
-    if (priming_ && pending_bytes_ + incoming < pending_.size()) {
+    if (priming_ && pending_bytes_ + static_cast<size_t>(incoming) < pending_.size()) {
       if (!pending_bytes_) first_input_ = std::chrono::steady_clock::now();
-      std::memcpy(pending_.data() + pending_bytes_, data, incoming);
-      pending_bytes_ += incoming;
+      std::memcpy(pending_.data() + pending_bytes_, data, static_cast<size_t>(incoming));
+      pending_bytes_ += static_cast<size_t>(incoming);
     } else {
-      ok = (!priming_ || SubmitPending()) && SDL_PutAudioStreamData(stream_, data, incoming);
+      ok = (!priming_ || SubmitPending()) && PutStreamData(data, incoming);
     }
   }
   SDL_UnlockAudioStream(stream_);

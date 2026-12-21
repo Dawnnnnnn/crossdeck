@@ -35,23 +35,44 @@ int SpeakerCapturerWasapi::Init(speaker_data_cb cb) {
 }
 
 bool SpeakerCapturerWasapi::StartEndpoint() {
-  ma_device_config config = ma_device_config_init(ma_device_type_loopback);
-  // Reopening inside IMMNotificationClient can block MMDevice notification
-  // delivery, including unregistration of the mute monitor during teardown.
-  config.wasapi.noAutoStreamRouting = MA_TRUE;
-  config.capture.format = ma_format_s16;
-  config.capture.channels = 1;
-  config.sampleRate = 48000;
-  config.pUserData = impl_;
-  config.dataCallback = [](ma_device* device, void*, const void* input,
-                           ma_uint32 frames) {
-    auto* state = static_cast<Impl*>(device->pUserData);
-    if (state && state->callback && input && frames > 0)
-      state->callback((unsigned char*)input, frames * sizeof(int16_t), "audio");
+  const auto init_config = [&](bool low_latency) {
+    ma_device_config config = ma_device_config_init(ma_device_type_loopback);
+    // Reopening inside IMMNotificationClient can block MMDevice notification
+    // delivery, including unregistration of the mute monitor during teardown.
+    config.wasapi.noAutoStreamRouting = MA_TRUE;
+    config.capture.format = ma_format_s16;
+    config.capture.channels = 1;
+    config.sampleRate = 48000;
+    if (low_latency) {
+      // Request 2 x 10 ms periods and deliver driver callbacks directly to
+      // SpeakerCaptureController::CaptureQueue, which slices arbitrary lengths
+      // into 480-sample Opus frames without extra intermediate buffering.
+      config.performanceProfile = ma_performance_profile_low_latency;
+      config.periodSizeInFrames = 480;
+      config.periods = 2;
+      config.noFixedSizedCallback = MA_TRUE;
+    }
+    config.pUserData = impl_;
+    config.dataCallback = [](ma_device* device, void*, const void* input,
+                             ma_uint32 frames) {
+      auto* state = static_cast<Impl*>(device->pUserData);
+      if (state && state->callback && input && frames > 0)
+        state->callback((unsigned char*)input, frames * sizeof(int16_t), "audio");
+    };
+    return config;
   };
+
   ma_backend backends[] = {ma_backend_wasapi};
-  const ma_result result =
+  ma_device_config config = init_config(true);
+  ma_result result =
       ma_device_init_ex(backends, 1, nullptr, &config, &impl_->device);
+  bool low_latency_active = (result == MA_SUCCESS);
+  if (result != MA_SUCCESS) {
+    LOG_WARN("WASAPI low-latency loopback init failed ({}); retrying default buffering",
+             static_cast<int>(result));
+    config = init_config(false);
+    result = ma_device_init_ex(backends, 1, nullptr, &config, &impl_->device);
+  }
   if (result != MA_SUCCESS) {
     LOG_ERROR("Failed to initialize WASAPI loopback device: {}",
               static_cast<int>(result));
@@ -64,6 +85,9 @@ bool SpeakerCapturerWasapi::StartEndpoint() {
     CloseEndpoint();
     return false;
   }
+  (void)low_latency_active;
+  LOG_INFO("WASAPI loopback started (low_latency={}, period_frames={}, periods={})",
+           low_latency_active, config.periodSizeInFrames, config.periods);
   return true;
 }
 

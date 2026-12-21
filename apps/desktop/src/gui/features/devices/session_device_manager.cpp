@@ -2,6 +2,7 @@
 
 #include <SDL3/SDL_audio.h>
 #include <SDL3/SDL_error.h>
+#include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_timer.h>
 
 #include <display_stream_id.h>
@@ -919,6 +920,23 @@ int SessionDeviceManager::InitializeAudioOutput() {
   desired_out.format = SDL_AUDIO_S16;
   desired_out.channels = 1;
 
+#if defined(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES) && !defined(__OHOS__)
+  // Lower the SDL audio device period from the 1024-frame (21.3 ms) default
+  // unless explicitly overridden via environment/hint.
+  // On macOS CoreAudio, SDL 3.2.26 allocates numAudioBuffers = ceil(15/ms)*2
+  // when ms < 15: 384 frames (8.0 ms @ 48 kHz) keeps the AudioQueue at 32 ms
+  // (4 x 8 ms) vs 64 ms (3 x 21.3 ms) while remaining safe across 44.1/48/96 kHz
+  // and Bluetooth outputs. On Windows/Linux, 480 frames aligns to 10 ms Opus.
+#if defined(__APPLE__)
+  constexpr const char* kPreferredAudioSampleFrames = "384";
+#else
+  constexpr const char* kPreferredAudioSampleFrames = "480";
+#endif
+  if (!SDL_GetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES)) {
+    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, kPreferredAudioSampleFrames);
+  }
+#endif
+
   output_device_ = SDL_OpenAudioDevice(
       SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_out);
   if (!output_device_) {
@@ -926,6 +944,13 @@ int SessionDeviceManager::InitializeAudioOutput() {
     // its own schedule without invalidating an active recording stream.
     LOG_ERROR("Failed to open output stream: {}", SDL_GetError());
     return -1;
+  }
+
+  SDL_AudioSpec obtained_out{};
+  int obtained_frames = 0;
+  if (SDL_GetAudioDeviceFormat(output_device_, &obtained_out, &obtained_frames)) {
+    LOG_INFO("Audio output opened: freq={} channels={} sample_frames={}",
+             obtained_out.freq, obtained_out.channels, obtained_frames);
   }
 
   if (!SDL_ResumeAudioDevice(output_device_)) {

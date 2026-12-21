@@ -40,11 +40,14 @@ std::string WireDirectory(const fs::path& relative, bool windows_destination) {
 fs::path Home() {
 #ifdef _WIN32
   const auto* home = _wgetenv(L"USERPROFILE");
-  return home ? fs::path(home) : fs::current_path();
+  auto base = home ? fs::path(home) : fs::current_path();
 #else
   const auto* home = std::getenv("HOME");
-  return home ? PathFromUtf8(home) : fs::current_path();
+  auto base = home ? PathFromUtf8(home) : fs::current_path();
 #endif
+  std::error_code ec;
+  auto canonical = fs::canonical(base, ec);
+  return ec ? base : canonical;
 }
 Json Failure(const std::string& reason) { return {{"ok", false}, {"error", reason}}; }
 template <typename FileTime>
@@ -71,6 +74,9 @@ Json Page(const Json& listing, size_t offset, const std::string& snapshot) {
   if (offset > entries.size()) throw std::runtime_error("invalid_listing");
   Json page{{"ok", true}, {"path", listing.at("path")}, {"parent", listing.at("parent")},
       {"entries", Json::array()}, {"offset", offset}, {"total", entries.size()}};
+  if (const auto home = listing.find("home"); home != listing.end() && home->is_string()) {
+    page["home"] = *home;
+  }
   size_t next = offset, bytes = 0;
   while (next < entries.size() && next - offset < kPageEntries) {
     const auto entry_bytes = entries[next].dump(-1, ' ', false, Json::error_handler_t::replace).size() + 1;
@@ -336,6 +342,9 @@ void FileBrowser::ListPage(const std::shared_ptr<Listing>& listing) {
       if (first) {
         listing->result = {{"ok", true}, {"path", page.at("path")}, {"parent", page.at("parent")},
             {"entries", Json::array()}, {"total", total}, {"truncated", false}};
+        if (const auto home = page.find("home"); home != page.end() && home->is_string()) {
+          listing->result["home"] = *home;
+        }
       }
       auto& all = listing->result["entries"].get_ref<Json::array_t&>();
       all.insert(all.end(), entries.begin(), entries.end());
@@ -505,7 +514,8 @@ FileBrowser::Json FileBrowser::Directory(const std::string& value, const std::fu
 #else
       entries.push_back({{"name", "/"}, {"path", "/"}, {"directory", true}, {"size", 0}, {"modified", ""}, {"link", false}});
 #endif
-      return {{"ok", true}, {"path", value}, {"parent", ""}, {"entries", entries}, {"truncated", false}};
+      return {{"ok", true}, {"path", value}, {"parent", ""}, {"home", Utf8(Home())},
+              {"entries", entries}, {"truncated", false}};
     }
     auto path = ExistingDirectory(value.empty() ? Utf8(Home()) : value);
     std::error_code ec;
@@ -558,7 +568,7 @@ FileBrowser::Json FileBrowser::Directory(const std::string& value, const std::fu
       return folded_first == folded_second ? first < second : folded_first < folded_second;
     });
     return {{"ok", true}, {"path", Utf8(path)}, {"parent", Utf8(path.parent_path())},
-            {"entries", std::move(entries)}, {"truncated", false}};
+            {"home", Utf8(Home())}, {"entries", std::move(entries)}, {"truncated", false}};
   } catch (...) { return Failure("directory_unavailable"); }
 }
 

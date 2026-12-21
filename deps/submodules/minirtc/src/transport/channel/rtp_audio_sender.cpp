@@ -11,10 +11,16 @@ namespace {
 
 constexpr int64_t kSenderReportIntervalUs = 1'000'000;
 constexpr uint32_t kOpusRtpClockRate = 48'000;
+// Cap queued audio packets to 80 ms (8 x 10 ms Opus frames) so transient send
+// stalls cannot leave stale audio lingering in the 1280-slot ring buffer.
+constexpr unsigned kMaxQueuedAudioPackets = 8;
 
 }  // namespace
 
-RtpAudioSender::RtpAudioSender() = default;
+RtpAudioSender::RtpAudioSender() {
+  SetThreadName("RtpAudioSender");
+  SetHighPriority(true);
+}
 
 RtpAudioSender::RtpAudioSender(std::shared_ptr<SystemClock> clock,
                                std::shared_ptr<IOStatistics> io_statistics)
@@ -22,6 +28,7 @@ RtpAudioSender::RtpAudioSender(std::shared_ptr<SystemClock> clock,
       clock_(clock),
       io_statistics_(io_statistics) {
   SetThreadName("RtpAudioSender");
+  SetHighPriority(true);
 }
 
 RtpAudioSender::~RtpAudioSender() {
@@ -35,10 +42,27 @@ void RtpAudioSender::Enqueue(
   std::lock_guard lock(send_mutex_);
   if (paused_) return;
   const bool was_empty = rtp_packet_queue_.isEmpty();
+  const unsigned capacity = rtp_packet_queue_.size();
+  const auto queued_count = [this, capacity]() -> unsigned {
+    if (capacity == 0) return 0;
+    return (rtp_packet_queue_.rear() + capacity - rtp_packet_queue_.front()) %
+           capacity;
+  };
+  bool dropped_stale = false;
   for (auto& rtp_packet : rtp_packets) {
+    while (rtp_packet_queue_.isFull() ||
+           queued_count() >= kMaxQueuedAudioPackets) {
+      if (!rtp_packet_queue_.pop()) break;
+      dropped_stale = true;
+    }
     rtp_packet_queue_.push({std::move(rtp_packet), media_time_us, generation_});
   }
-  if (was_empty && !rtp_packet_queue_.isEmpty()) RequestProcess();
+  if (dropped_stale) {
+    red_encoder_.Reset();
+  }
+  if ((was_empty || dropped_stale) && !rtp_packet_queue_.isEmpty()) {
+    RequestProcess();
+  }
 }
 
 void RtpAudioSender::SetPaused(bool paused) {

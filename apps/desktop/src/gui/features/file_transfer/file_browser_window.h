@@ -58,7 +58,7 @@ class FileBrowserWindow {
     std::shared_ptr<slint::VectorModel<ui::BrowserTreeEntry>> tree =
         std::make_shared<slint::VectorModel<ui::BrowserTreeEntry>>();
   };
-  struct Request { bool remote, tree; std::string path; };
+  struct Request { bool remote, tree; std::string path; bool initial_restore = false; };
   struct DragPayload {
     std::weak_ptr<int> owner;
     uint64_t epoch = 0;
@@ -67,7 +67,8 @@ class FileBrowserWindow {
     std::string source_directory, target_directory;
     std::shared_ptr<const std::vector<std::string>> paths;
   };
-  void Navigate(bool remote, const std::string& path, bool tree = false);
+  void Navigate(bool remote, const std::string& path, bool tree = false,
+                bool initial_restore = false);
   void OpenDirectory(bool remote, const std::string& path);
   void ShowWhenReady();
   void UpdatePane(bool remote);
