@@ -17,6 +17,7 @@
 #include "updater/update_platform.h"
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -33,15 +34,25 @@ using namespace std::chrono_literals;
 
 struct ManifestTransfer {
   CURL* handle = nullptr;
+  updater::UpdateMirror active_mirror = updater::UpdateMirror::Direct;
   std::string body;
 };
 
-bool AllowedEffectiveManifestUrl(CURL* handle) {
+bool AllowedEffectiveManifestUrl(CURL* handle, updater::UpdateMirror active_mirror) {
   char* raw = nullptr;
   if (!handle || curl_easy_getinfo(handle, CURLINFO_EFFECTIVE_URL, &raw) != CURLE_OK || !raw) {
     return false;
   }
-  return IsAllowedManifestUrl(raw);
+  return updater::IsAllowedManifestUrlForMirror(raw, active_mirror);
+}
+
+std::string ResolveActiveHost(CURL* handle, updater::UpdateMirror active_mirror) {
+  char* raw = nullptr;
+  if (handle && curl_easy_getinfo(handle, CURLINFO_EFFECTIVE_URL, &raw) == CURLE_OK && raw) {
+    auto extracted = updater::ExtractEffectiveHost(raw);
+    if (!extracted.empty()) return extracted;
+  }
+  return std::string(updater::ManifestHostForMirror(active_mirror));
 }
 
 size_t CheckManifestHeader(char* data, size_t size, size_t count, void* context) {
@@ -57,7 +68,8 @@ size_t CheckManifestHeader(char* data, size_t size, size_t count, void* context)
       const auto start = value.find_first_not_of(" \t");
       const auto end = value.find_last_not_of(" \t\r\n");
       if (start == value.npos || end == value.npos ||
-          !IsAllowedManifestRedirectLocation(value.substr(start, end - start + 1))) {
+          !updater::IsAllowedManifestRedirectForMirror(value.substr(start, end - start + 1),
+                                                       transfer.active_mirror)) {
         return 0;
       }
     }
@@ -69,7 +81,7 @@ size_t AppendManifest(char* data, size_t size, size_t count, void* context) {
   auto& transfer = *static_cast<ManifestTransfer*>(context);
   constexpr size_t kMaxManifestBytes = 1024 * 1024;
   if (size != 1 || count > kMaxManifestBytes - transfer.body.size() ||
-      !AllowedEffectiveManifestUrl(transfer.handle))
+      !AllowedEffectiveManifestUrl(transfer.handle, transfer.active_mirror))
     return 0;
   try {
     transfer.body.append(data, count);
@@ -92,8 +104,8 @@ bool CanRetryVersionRequest(CURLcode code, long status) {
          code == CURLE_HTTP2_STREAM;
 }
 
-void LogRequestFailure(CURL* request, int attempt, CURLcode code, long status,
-                       size_t received) {
+void LogRequestFailure(CURL* request, updater::UpdateMirror mirror, int attempt, CURLcode code,
+                       long status, size_t received) {
   long connect_status = 0;
   curl_easy_getinfo(request, CURLINFO_HTTP_CONNECTCODE, &connect_status);
   // Elapsed times from the start of the request. A stalled TLS handshake
@@ -103,11 +115,12 @@ void LogRequestFailure(CURL* request, int attempt, CURLcode code, long status,
     curl_easy_getinfo(request, milestone, &us);
     return us / 1000;
   };
-  LOG_WARN("Failed to fetch version.json: attempt={}, curl={} ({}), CONNECT={}, "
+  LOG_WARN("Failed to fetch version.json: mirror={}, attempt={}, curl={} ({}), CONNECT={}, "
            "HTTP={}, bytes={}, tcp_ms={}, tls_ms={}, total_ms={}",
-           attempt, static_cast<int>(code), curl_easy_strerror(code), connect_status,
-           status, received, elapsed_ms(CURLINFO_CONNECT_TIME_T),
-           elapsed_ms(CURLINFO_APPCONNECT_TIME_T), elapsed_ms(CURLINFO_TOTAL_TIME_T));
+           updater::UpdateMirrorToKey(mirror), attempt, static_cast<int>(code),
+           curl_easy_strerror(code), connect_status, status, received,
+           elapsed_ms(CURLINFO_CONNECT_TIME_T), elapsed_ms(CURLINFO_APPCONNECT_TIME_T),
+           elapsed_ms(CURLINFO_TOTAL_TIME_T));
 }
 
 #if defined(__linux__) && !defined(__OHOS__)
@@ -232,73 +245,128 @@ UpdateCheckResult ParseManifest(const std::string& body) {
 }  // namespace
 
 bool IsAllowedManifestUrl(std::string_view url) {
-  constexpr std::string_view scheme = "https://";
-  if (url.size() <= scheme.size() || !curl_strnequal(url.data(), scheme.data(), scheme.size())) {
-    return false;
-  }
-  url.remove_prefix(scheme.size());
-  const auto authority_end = url.find_first_of("/?#");
-  const auto authority = url.substr(0, authority_end);
-  if (authority.empty() || authority.find('@') != authority.npos) return false;
-  const auto host_end = authority.find(':');
-  const auto host = authority.substr(0, host_end);
-  if (host_end != authority.npos && authority.substr(host_end) != ":443") return false;
-  constexpr std::string_view allowed = kUpdateServerHost;
-  return host.size() == allowed.size() &&
-         curl_strnequal(host.data(), allowed.data(), allowed.size());
+  return updater::IsAllowedManifestUrlForMirror(url, updater::UpdateMirror::Direct);
 }
 
 bool IsAllowedManifestRedirectLocation(std::string_view location) {
-  if (location.empty()) return false;
-  if (location[0] == '/' && (location.size() == 1 || location[1] != '/')) return true;
-  return IsAllowedManifestUrl(location);
+  return updater::IsAllowedManifestRedirectForMirror(location, updater::UpdateMirror::Direct);
 }
 
-UpdateCheckResult CheckUpdateViaProxy(const HttpProxyRoute& proxy) {
-  if (!proxy.valid || !InitializeCurl()) return UpdateCheckError::Failed;
+UpdateCheckOutcome CheckUpdateWithDetails(const HttpProxyRoute& proxy,
+                                          updater::UpdateMirror mirror) {
+  const auto configured_mirror = updater::NormalizeUpdateMirror(mirror);
+  UpdateCheckOutcome outcome;
+  outcome.failed_host = std::string(updater::ManifestHostForMirror(configured_mirror));
+  if (!proxy.valid || !InitializeCurl()) return outcome;
+
   using Clock = std::chrono::steady_clock;
-  const std::string url = kUpdateManifestUrl;
-  // Give a stalled connection one fresh attempt within the original budget.
-  // Both attempts use the same route, including an explicitly selected proxy.
-  const auto deadline = Clock::now() + 15s;
-  for (int attempt = 1; attempt <= 2; ++attempt) {
-    const auto remaining =
-        std::chrono::duration_cast<std::chrono::seconds>(deadline - Clock::now());
-    if (remaining < 1s) break;
-    const auto timeout = attempt == 1 ? 8s : remaining;
-    // Discard any incomplete body before retrying on a new connection.
-    auto request = MakeHttpsRequest(proxy, url, true, static_cast<long>(timeout.count()));
-    auto* c = request.get();
-    ManifestTransfer transfer{c, {}};
-    if (!c || curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, CheckManifestHeader) != CURLE_OK ||
-        curl_easy_setopt(c, CURLOPT_HEADERDATA, &transfer) != CURLE_OK ||
-        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, AppendManifest) != CURLE_OK ||
-        curl_easy_setopt(c, CURLOPT_WRITEDATA, &transfer) != CURLE_OK) {
-      LOG_WARN("Cannot configure version.json request");
-      return UpdateCheckError::Failed;
-    }
+  const bool auto_mode = (configured_mirror == updater::UpdateMirror::Auto);
+  const auto candidates = updater::BuildMirrorAttemptOrder(configured_mirror);
+  bool saw_certificate_error = false;
+  std::string certificate_failed_host;
+  std::string last_failed_host;
+
+  for (const auto candidate : candidates) {
+    const std::string url = updater::RewriteManifestUrl(kUpdateManifestUrl, candidate);
+    if (url.empty()) continue;
+    const std::string candidate_host(updater::ManifestHostForMirror(candidate));
+    const int max_attempts = auto_mode ? 1 : 2;
+    const auto deadline = Clock::now() + (auto_mode ? 5s : 15s);
+
+    for (int attempt = 1; attempt <= max_attempts; ++attempt) {
+      const auto remaining =
+          attempt == 1
+              ? (auto_mode ? 5s : 8s)
+              : std::chrono::duration_cast<std::chrono::seconds>(deadline - Clock::now());
+      if (remaining < 1s) break;
+      const auto timeout = auto_mode ? 5s : (attempt == 1 ? 8s : remaining);
+      const long timeout_s = static_cast<long>(timeout.count());
+      // Discard any incomplete body before retrying on a new connection.
+      auto request = MakeHttpsRequest(proxy, url, true, timeout_s);
+      auto* c = request.get();
+      ManifestTransfer transfer{c, candidate, {}};
+      if (!c || curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, std::min(timeout_s, 10L)) != CURLE_OK ||
+          curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, CheckManifestHeader) != CURLE_OK ||
+          curl_easy_setopt(c, CURLOPT_HEADERDATA, &transfer) != CURLE_OK ||
+          curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, AppendManifest) != CURLE_OK ||
+          curl_easy_setopt(c, CURLOPT_WRITEDATA, &transfer) != CURLE_OK) {
+        LOG_WARN("Cannot configure version.json request for mirror={}",
+                 updater::UpdateMirrorToKey(candidate));
+        last_failed_host = candidate_host;
+        break;
+      }
 #if defined(__linux__) && !defined(__OHOS__)
-    if (!ConfigureLinuxCaCerts(c)) return UpdateCheckError::CertificateVerification;
+      if (!ConfigureLinuxCaCerts(c)) {
+        outcome.result = UpdateCheckError::CertificateVerification;
+        outcome.failed_host = candidate_host;
+        return outcome;
+      }
 #endif
 
-    const auto code = curl_easy_perform(c);
-    long status = 0;
-    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
-    if (code == CURLE_OK && status == 200 && AllowedEffectiveManifestUrl(c))
-      return ParseManifest(transfer.body);
+      const auto code = curl_easy_perform(c);
+      long status = 0;
+      curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+      const std::string active_host = ResolveActiveHost(c, candidate);
+      if (code == CURLE_OK && status == 200 && AllowedEffectiveManifestUrl(c, candidate)) {
+        auto parsed = ParseManifest(transfer.body);
+        if (std::holds_alternative<VersionInfo>(parsed)) {
+          outcome.result = std::move(parsed);
+          outcome.effective_mirror = candidate;
+          outcome.failed_host.clear();
+          return outcome;
+        }
+        last_failed_host = active_host;
+        break;
+      }
 
-    LogRequestFailure(c, attempt, code, status, transfer.body.size());
-    if (code == CURLE_PEER_FAILED_VERIFICATION || code == CURLE_SSL_CACERT_BADFILE) {
-      return UpdateCheckError::CertificateVerification;
+      LogRequestFailure(c, candidate, attempt, code, status, transfer.body.size());
+      last_failed_host = active_host;
+      if (code == CURLE_PEER_FAILED_VERIFICATION || code == CURLE_SSL_CACERT_BADFILE) {
+        saw_certificate_error = true;
+        if (certificate_failed_host.empty()) certificate_failed_host = active_host;
+        if (!auto_mode) {
+          outcome.result = UpdateCheckError::CertificateVerification;
+          outcome.failed_host = active_host;
+          return outcome;
+        }
+        break;
+      }
+      if (auto_mode) break;
+      curl_off_t retry_after = 0;
+      curl_easy_getinfo(c, CURLINFO_RETRY_AFTER, &retry_after);
+      if (attempt == max_attempts || retry_after > 0 || !CanRetryVersionRequest(code, status)) {
+        break;
+      }
+      std::this_thread::sleep_for(250ms);
     }
-    curl_off_t retry_after = 0;
-    curl_easy_getinfo(c, CURLINFO_RETRY_AFTER, &retry_after);
-    if (attempt == 2 || retry_after > 0 || !CanRetryVersionRequest(code, status)) break;
-    std::this_thread::sleep_for(250ms);
   }
-  return UpdateCheckError::Failed;
+
+  if (saw_certificate_error) {
+    outcome.result = UpdateCheckError::CertificateVerification;
+    outcome.failed_host =
+        certificate_failed_host.empty() ? last_failed_host : certificate_failed_host;
+  } else {
+    outcome.result = UpdateCheckError::Failed;
+    outcome.failed_host =
+        last_failed_host.empty() ? std::string(updater::ManifestHostForMirror(configured_mirror))
+                                 : last_failed_host;
+  }
+  return outcome;
 }
 
-UpdateCheckResult CheckUpdate() { return CheckUpdateViaProxy({}); }
+UpdateCheckResult CheckUpdateViaProxy(const HttpProxyRoute& proxy, updater::UpdateMirror mirror,
+                                      UpdateCheckDiagnostics* diagnostics) {
+  auto outcome = CheckUpdateWithDetails(proxy, mirror);
+  if (diagnostics) {
+    diagnostics->requested_mirror = updater::NormalizeUpdateMirror(mirror);
+    diagnostics->effective_mirror = outcome.effective_mirror;
+    diagnostics->failed_host = outcome.failed_host;
+  }
+  return std::move(outcome.result);
+}
+
+UpdateCheckResult CheckUpdate() {
+  return CheckUpdateViaProxy({}, updater::UpdateMirror::Auto, nullptr);
+}
 
 }  // namespace crossdesk

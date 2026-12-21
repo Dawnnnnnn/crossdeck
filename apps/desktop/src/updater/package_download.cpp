@@ -7,9 +7,11 @@
 #include <deque>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 namespace crossdesk::updater {
 namespace {
@@ -17,19 +19,26 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 constexpr std::uint64_t kMiB = 1024 * 1024;
 constexpr auto kTimeout = std::chrono::seconds(30min);
-constexpr std::size_t kInitialConcurrency = 4;
-constexpr std::size_t kMaxConcurrency = 8;
+constexpr long kAutoFallbackConnectTimeoutSeconds = 5L;
+constexpr long kDefaultLowSpeedTimeSeconds = 30L;
+constexpr long kAutoFallbackLowSpeedTimeSeconds = 15L;
 constexpr unsigned kMaxRetries = 2;
 constexpr auto kPoll = 100ms;
 
 // Compare whole two-second windows, including bytes from unfinished ranges.
 // Once a probe loses throughput, stay at the last useful concurrency.
 struct Concurrency {
-  std::size_t limit = kInitialConcurrency;
+  DownloadConcurrencyPolicy policy;
+  std::size_t limit;
   Clock::time_point since = Clock::now();
   std::uint64_t previous_bytes = 0;
   double baseline = 0;
   bool settled = false;
+
+  explicit Concurrency(UpdateMirror active_mirror)
+      : policy(DownloadConcurrencyForMirror(active_mirror)),
+        limit(policy.initial_limit),
+        settled(!policy.allow_probing) {}
 
   void Observe(Clock::time_point now, std::uint64_t bytes, std::uint64_t remaining) {
     if (settled || now - since < 2s) return;
@@ -38,18 +47,18 @@ struct Concurrency {
     previous_bytes = bytes;
     since = now;
     if (baseline > 0 && rate < baseline * 1.10) {
-      limit -= 2;
+      limit = limit > policy.probe_step ? limit - policy.probe_step : 1;
       settled = true;
       return;
     }
-    if (limit == kMaxConcurrency || (baseline > 0 && rate <= baseline * 1.20) ||
+    if (limit >= policy.max_limit || (baseline > 0 && rate <= baseline * 1.20) ||
         remaining < rate * 3) {
       settled = true;
       return;
     }
-    if (limit == kInitialConcurrency && rate < 1.6 * kMiB) return;
+    if (limit == policy.initial_limit && rate < 1.6 * kMiB) return;
     baseline = rate;
-    limit += 2;
+    limit = std::min(policy.max_limit, limit + policy.probe_step);
   }
 };
 
@@ -58,32 +67,36 @@ struct Part {
   unsigned retries = 0;
 };
 
-bool AllowedEffectiveUrl(CURL* handle) {
+bool AllowedEffectiveUrl(CURL* handle, UpdateMirror active_mirror) {
   char* raw = nullptr;
   if (curl_easy_getinfo(handle, CURLINFO_EFFECTIVE_URL, &raw) != CURLE_OK || !raw) return false;
-  return IsAllowedDownloadUrl(raw);
+  return IsAllowedDownloadUrlForMirror(raw, active_mirror);
 }
 
-bool AllowedRedirectTarget(std::string_view target) {
-  if (target.empty()) return false;
-  if (target[0] == '/' && (target.size() == 1 || target[1] != '/')) return true;
-  return IsAllowedDownloadUrl(target);
+bool AllowedRedirectTarget(std::string_view target, UpdateMirror active_mirror) {
+  return IsAllowedDownloadRedirectForMirror(target, active_mirror);
 }
 
 struct Transfer {
   HttpsRequest request;
+  UpdateMirror active_mirror;
   Part part;
   std::ofstream& output;
   const std::atomic<bool>& cancel;
   std::string expected_range;
   std::uint64_t received = 0;
   bool range_verified = false;
+  bool disallowed_redirect = false;
+  bool invalid_content_range = false;
 
   static size_t Header(char* data, size_t size, size_t count, void* context) {
     auto& t = *static_cast<Transfer*>(context);
     const size_t length = size * count;
     std::string_view line(data, length);
-    if (line.substr(0, 5) == "HTTP/") t.range_verified = false;
+    if (line.substr(0, 5) == "HTTP/") {
+      t.range_verified = false;
+      t.invalid_content_range = false;
+    }
     constexpr std::string_view location_name = "Location:";
     if (length >= location_name.size() &&
         curl_strnequal(data, location_name.data(), location_name.size())) {
@@ -94,20 +107,25 @@ struct Transfer {
         const auto start = value.find_first_not_of(" \t");
         const auto end = value.find_last_not_of(" \t\r\n");
         if (start == value.npos || end == value.npos ||
-            !AllowedRedirectTarget(value.substr(start, end - start + 1))) {
+            !AllowedRedirectTarget(value.substr(start, end - start + 1), t.active_mirror)) {
+          t.disallowed_redirect = true;
           return 0;
         }
       }
     }
     constexpr std::string_view name = "Content-Range:";
-    if (length >= name.size() && curl_strnequal(data, name.data(), name.size())) {
+    if (!t.expected_range.empty() && length >= name.size() &&
+        curl_strnequal(data, name.data(), name.size())) {
       line.remove_prefix(name.size());
       const auto start = line.find_first_not_of(" \t");
       const auto end = line.find_last_not_of(" \t\r\n");
       if (start == line.npos || end == line.npos || t.range_verified ||
           end - start + 1 != t.expected_range.size() ||
-          !curl_strnequal(line.data() + start, t.expected_range.c_str(), t.expected_range.size()))
+          !curl_strnequal(line.data() + start, t.expected_range.c_str(),
+                          t.expected_range.size())) {
+        t.invalid_content_range = true;
         return 0;
+      }
       t.range_verified = true;
     }
     return length;
@@ -118,12 +136,13 @@ struct Transfer {
     const size_t length = size * count;
     long status = 0;
     curl_easy_getinfo(t.request.get(), CURLINFO_RESPONSE_CODE, &status);
-    if (t.cancel || length > t.part.length - t.received ||
-        !AllowedEffectiveUrl(t.request.get()))
+    if (t.cancel || t.disallowed_redirect || length > t.part.length - t.received ||
+        !AllowedEffectiveUrl(t.request.get(), t.active_mirror))
       return 0;
     if (t.expected_range.empty()) {
       if (status != 200) return 0;
     } else if (status != 206 || !t.range_verified) {
+      t.invalid_content_range = true;
       return 0;
     }
     // All callbacks run on the download worker, so seeks and writes cannot race.
@@ -151,23 +170,40 @@ bool Transient(CURLcode code, long status) {
          code == CURLE_COULDNT_CONNECT;
 }
 
+void WaitCancelable(std::chrono::seconds delay, const std::atomic<bool>& cancel,
+                    Clock::time_point deadline) {
+  const auto target = std::min(Clock::now() + delay, deadline);
+  while (Clock::now() < target) {
+    if (cancel) throw std::runtime_error("Update cancelled");
+    std::this_thread::sleep_for(kPoll);
+  }
+}
+
 // The multi handle owns a shared connection pool. Detach every easy handle
 // before releasing it, including on cancellation and fallback to a plain GET.
 class Download {
  public:
-  Download(const Artifact& artifact, const HttpProxyRoute& proxy, std::atomic<int>& progress,
+  Download(const Artifact& artifact, std::string request_url, UpdateMirror active_mirror,
+           bool has_fallback, const HttpProxyRoute& proxy, std::atomic<int>& progress,
            const std::atomic<bool>& cancel, Clock::time_point deadline)
       : artifact_(artifact),
+        request_url_(std::move(request_url)),
+        active_mirror_(active_mirror),
+        has_fallback_(has_fallback),
         proxy_(proxy),
         progress_(progress),
         cancel_(cancel),
-        deadline_(deadline) {
+        deadline_(deadline),
+        concurrency_(active_mirror) {
     if (!multi_) throw std::runtime_error("Cannot initialize update download");
   }
 
   ~Download() {
     for (const auto& entry : active_) curl_multi_remove_handle(multi_.get(), entry.first);
   }
+
+  bool throttled_on_range() const { return throttled_on_range_; }
+  std::chrono::seconds range_retry_after() const { return range_retry_after_; }
 
   bool Run(const fs::path& destination, bool ranges) {
     file_.open(destination, std::ios::binary | std::ios::trunc);
@@ -225,11 +261,12 @@ class Download {
  private:
   void Start(Part part, bool ranges) {
     auto request =
-        MakeHttpsRequest(proxy_, artifact_.url, true, static_cast<long>(kTimeout.count()));
+        MakeHttpsRequest(proxy_, request_url_, true, static_cast<long>(kTimeout.count()));
     auto* c = request.get();
     if (!c) throw std::runtime_error("Cannot initialize update request");
-    auto& t =
-        active_.emplace(c, Transfer{std::move(request), part, file_, cancel_, {}}).first->second;
+    auto& t = active_
+                  .emplace(c, Transfer{std::move(request), active_mirror_, part, file_, cancel_, {}})
+                  .first->second;
     auto set = [c](CURLoption option, auto value) {
       if (curl_easy_setopt(c, option, value) != CURLE_OK)
         throw std::runtime_error("Cannot configure update request");
@@ -249,8 +286,12 @@ class Download {
       }
     }
 #endif
+    if (has_fallback_) {
+      set(CURLOPT_CONNECTTIMEOUT, kAutoFallbackConnectTimeoutSeconds);
+    }
     set(CURLOPT_LOW_SPEED_LIMIT, 1L);
-    set(CURLOPT_LOW_SPEED_TIME, 30L);
+    set(CURLOPT_LOW_SPEED_TIME,
+        has_fallback_ ? kAutoFallbackLowSpeedTimeSeconds : kDefaultLowSpeedTimeSeconds);
     set(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
     set(CURLOPT_HEADERFUNCTION, &Transfer::Header);
     set(CURLOPT_HEADERDATA, &t);
@@ -264,15 +305,33 @@ class Download {
     long status = 0;
     curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
     if (cancel_) throw std::runtime_error("Update cancelled");
+    if (t.disallowed_redirect) {
+      throw std::runtime_error("Update download redirected to disallowed host");
+    }
     if (ranges && (status == 200 || status == 416)) return false;
+    // Built-in mirrors immediately downgrade from ranged transfer to a single-stream
+    // GET on HTTP 429 or any range validation failure to avoid tripping rate limits.
+    if (ranges && concurrency_.policy.downgrade_to_single_stream_on_429) {
+      if (status == 429) {
+        curl_off_t retry_after = 0;
+        curl_easy_getinfo(handle, CURLINFO_RETRY_AFTER, &retry_after);
+        throttled_on_range_ = true;
+        if (retry_after > 0) range_retry_after_ = std::chrono::seconds(retry_after);
+        return false;
+      }
+      if (t.invalid_content_range ||
+          (result == CURLE_OK && status != 206 && AllowedEffectiveUrl(handle, active_mirror_))) {
+        return false;
+      }
+    }
     const bool valid =
-        result == CURLE_OK && AllowedEffectiveUrl(handle) &&
+        result == CURLE_OK && AllowedEffectiveUrl(handle, active_mirror_) &&
         status == (ranges ? 206 : 200) && (!ranges || t.range_verified);
     if (valid && t.received == t.part.length) {
       completed_ += t.received;
     } else if (valid || Transient(result, status)) {
       // A short chunked response can end without a libcurl error.
-      Retry(t, status);
+      Retry(t, status, ranges);
     } else {
       if (status >= 400)
         throw std::runtime_error("Update download failed: HTTP " + std::to_string(status));
@@ -283,13 +342,16 @@ class Download {
     return true;
   }
 
-  void Retry(Transfer& t, long status) {
+  void Retry(Transfer& t, long status, bool ranges) {
     const auto now = Clock::now();
     curl_off_t retry_after = 0;
     curl_easy_getinfo(t.request.get(), CURLINFO_RETRY_AFTER, &retry_after);
     // Carry the longest outstanding server delay across whole-package retries.
     const auto delay = std::max(std::chrono::seconds(retry_after), 1s * (1 << t.part.retries));
-    if (t.part.retries >= kMaxRetries || delay >= kTimeout || now + delay >= deadline_) {
+    // In Auto mode with remaining fallback mirrors, fail fast on single-stream
+    // 429/5xx/network errors so the caller immediately rotates to the next mirror.
+    const unsigned max_retries = has_fallback_ ? (ranges ? 1u : 0u) : kMaxRetries;
+    if (t.part.retries >= max_retries || delay >= kTimeout || now + delay >= deadline_) {
       const auto remaining = std::chrono::ceil<std::chrono::seconds>(resume_ - now);
       throw TransientDownloadError(
           status >= 400 ? "Update download failed: HTTP " + std::to_string(status)
@@ -309,12 +371,17 @@ class Download {
   }
 
   const Artifact& artifact_;
+  std::string request_url_;
+  UpdateMirror active_mirror_;
+  bool has_fallback_ = false;
   const HttpProxyRoute& proxy_;
   std::atomic<int>& progress_;
   const std::atomic<bool>& cancel_;
   Clock::time_point deadline_, resume_{};
   Concurrency concurrency_;
   bool throttled_ = false;
+  bool throttled_on_range_ = false;
+  std::chrono::seconds range_retry_after_{0};
   std::unique_ptr<CURLM, decltype(&curl_multi_cleanup)> multi_{curl_multi_init(),
                                                                curl_multi_cleanup};
   std::ofstream file_;
@@ -325,42 +392,75 @@ class Download {
 }  // namespace
 
 bool IsAllowedDownloadUrl(std::string_view url) {
-  constexpr std::string_view scheme = "https://";
-  if (url.size() <= scheme.size() || !curl_strnequal(url.data(), scheme.data(), scheme.size()))
-    return false;
-  url.remove_prefix(scheme.size());
-  const auto authority_end = url.find_first_of("/?#");
-  const auto authority = url.substr(0, authority_end);
-  if (authority.empty() || authority.find('@') != authority.npos) return false;
-  const auto host_end = authority.find(':');
-  const auto host = authority.substr(0, host_end);
-  if (host.empty()) return false;
-  if (host_end != authority.npos && authority.substr(host_end) != ":443") return false;
-  for (const std::string_view allowed : {"github.com", "objects.githubusercontent.com",
-                                         "release-assets.githubusercontent.com",
-                                         "raw.githubusercontent.com"}) {
-    if (host.size() == allowed.size() &&
-        curl_strnequal(host.data(), allowed.data(), allowed.size()))
-      return true;
-  }
-  return false;
+  return IsAllowedDownloadUrlForMirror(url, UpdateMirror::Direct);
 }
 
 void DownloadPackage(const Artifact& artifact, const fs::path& destination,
                      std::atomic<int>& progress, const std::atomic<bool>& cancel,
-                     const HttpProxyRoute& proxy) {
+                     const HttpProxyRoute& proxy, UpdateMirror mirror,
+                     std::optional<UpdateMirror> preferred_mirror) {
   if (!proxy.valid) throw std::runtime_error("Update proxy configuration unavailable");
   if (!artifact.size || artifact.size > kMaxPackageSize ||
       artifact.url != ExpectedDownloadUrl(artifact.version, artifact.filename))
     throw std::runtime_error("Invalid update request");
   if (!InitializeCurl()) throw std::runtime_error("Cannot initialize update download");
+
+  const auto candidates = BuildMirrorAttemptOrder(mirror, preferred_mirror);
   const auto deadline = Clock::now() + kTimeout;
-  const auto run = [&](bool ranges) {
-    return Download(artifact, proxy, progress, cancel, deadline).Run(destination, ranges);
-  };
-  if (artifact.size <= kMiB || !run(true)) run(false);
-  if (cancel) throw std::runtime_error("Update cancelled");
-  VerifyPackage(destination, artifact);
-  progress = 100;
+  std::optional<TransientDownloadError> last_transient;
+  std::string last_error;
+
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    if (cancel) throw std::runtime_error("Update cancelled");
+    const auto active_mirror = candidates[i];
+    const bool has_fallback = (i + 1 < candidates.size());
+    const auto request_url = RewriteDownloadUrl(artifact.url, active_mirror);
+    if (request_url.empty()) {
+      last_error = "Invalid update request";
+      continue;
+    }
+    try {
+      bool use_single_stream = (artifact.size <= kMiB);
+      if (!use_single_stream) {
+        Download ranged(artifact, request_url, active_mirror, has_fallback, proxy, progress,
+                        cancel, deadline);
+        if (!ranged.Run(destination, true)) {
+          use_single_stream = true;
+          if (ranged.throttled_on_range()) {
+            const auto pause = std::clamp(ranged.range_retry_after(), 1s, 3s);
+            WaitCancelable(pause, cancel, deadline);
+          }
+        }
+      }
+      if (use_single_stream) {
+        Download single(artifact, request_url, active_mirror, has_fallback, proxy, progress,
+                        cancel, deadline);
+        single.Run(destination, false);
+      }
+      if (cancel) throw std::runtime_error("Update cancelled");
+      VerifyPackage(destination, artifact);
+      progress = 100;
+      return;
+    } catch (const TransientDownloadError& error) {
+      std::error_code ignored;
+      fs::remove(destination, ignored);
+      if (cancel) throw std::runtime_error("Update cancelled");
+      last_transient = error;
+      last_error = error.what();
+      if (!has_fallback) throw;
+    } catch (const std::exception& error) {
+      std::error_code ignored;
+      fs::remove(destination, ignored);
+      if (cancel) throw std::runtime_error("Update cancelled");
+      last_error = error.what();
+      if (!has_fallback) {
+        if (last_transient) throw *last_transient;
+        throw;
+      }
+    }
+  }
+
+  if (last_transient) throw *last_transient;
+  throw std::runtime_error(last_error.empty() ? "Update download failed" : last_error);
 }
 }  // namespace crossdesk::updater

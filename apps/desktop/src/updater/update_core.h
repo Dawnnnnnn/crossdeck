@@ -8,11 +8,13 @@
 #define _UPDATE_CORE_H_
 
 #include "network/https_proxy.h"
+#include "updater/update_mirror.h"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -62,7 +64,9 @@ void VerifyPackage(const fs::path& file, const Artifact& artifact);
 void CopyPackage(const fs::path& source, const fs::path& destination, const Artifact& artifact);
 void DownloadPackage(const Artifact& artifact, const fs::path& destination,
                      std::atomic<int>& progress, const std::atomic<bool>& cancel,
-                     const HttpProxyRoute& proxy = {});
+                     const HttpProxyRoute& proxy = {},
+                     UpdateMirror mirror = UpdateMirror::Auto,
+                     std::optional<UpdateMirror> preferred_mirror = std::nullopt);
 std::string ReadText(const fs::path& file, std::size_t maximum = 65536);
 void WriteText(const fs::path& file, const std::string& text);
 fs::path PrivateDirectory();

@@ -9,6 +9,12 @@ namespace crossdesk {
 using namespace std::chrono_literals;
 
 UpdateChecker::UpdateChecker(std::string current_version, Fetch fetch)
+    : current_version_(std::move(current_version)),
+      fetch_([fn = std::move(fetch)]() -> UpdateCheckOutcome {
+        return UpdateCheckOutcome{fn ? fn() : UpdateCheckError::Failed, std::nullopt, {}};
+      }) {}
+
+UpdateChecker::UpdateChecker(std::string current_version, DetailedFetch fetch)
     : current_version_(std::move(current_version)), fetch_(std::move(fetch)) {}
 
 UpdateChecker::~UpdateChecker() { Stop(); }
@@ -18,6 +24,7 @@ bool UpdateChecker::RequestCheck(TimePoint now) {
     return false;
   }
   try {
+    pending_generation_ = config_generation_;
     pending_ = std::async(std::launch::async, fetch_);
     status_ = Status::Checking;
     return true;
@@ -25,6 +32,20 @@ bool UpdateChecker::RequestCheck(TimePoint now) {
     LOG_WARN("Could not start update check: {}", error.what());
     ScheduleRetry(now);
     return false;
+  }
+}
+
+void UpdateChecker::NotifyMirrorChanged(TimePoint now) {
+  if (stopped_) {
+    return;
+  }
+  ++config_generation_;
+  last_effective_mirror_.reset();
+  last_failed_host_.clear();
+  failures_ = 0;
+  next_check_ = now;
+  if (!pending_.valid()) {
+    status_ = Status::Idle;
   }
 }
 
@@ -42,29 +63,44 @@ bool UpdateChecker::Poll(TimePoint now) {
     return false;
   }
 
-  UpdateCheckResult result = UpdateCheckError::Failed;
+  UpdateCheckOutcome outcome;
   try {
-    result = pending_.get();
+    outcome = pending_.get();
   } catch (const std::exception& error) {
     LOG_WARN("Update check failed: {}", error.what());
   } catch (...) {
     LOG_WARN("Update check failed with an unknown error");
   }
-  if (const auto* error = std::get_if<UpdateCheckError>(&result)) {
+  if (pending_generation_ != config_generation_) {
+    // Discard stale results from the previous mirror selection and immediately
+    // start a fresh check against the newly configured mirror.
+    RequestCheck(now);
+    return false;
+  }
+
+  if (const auto* error = std::get_if<UpdateCheckError>(&outcome.result)) {
+    last_failed_host_ = std::move(outcome.failed_host);
     ScheduleRetry(now, *error);
     return true;
   }
-  auto& info = std::get<VersionInfo>(result);
+  auto& info = std::get<VersionInfo>(outcome.result);
   // Branch names followed by a date are not application versions. Comparing
   // their first digit sequence would incorrectly treat the date as a major
   // version and report "up to date" for every ordinary release.
   if (!IsValidAppVersion(current_version_) || !IsValidAppVersion(info.version)) {
     LOG_WARN("Cannot compare invalid application versions: current={}, latest={}",
              current_version_, info.version);
+    last_failed_host_ = std::move(outcome.failed_host);
     ScheduleRetry(now);
     return true;
   }
   latest_ = std::move(info);
+  if (outcome.effective_mirror && updater::IsConcreteUpdateMirror(*outcome.effective_mirror)) {
+    last_effective_mirror_ = outcome.effective_mirror;
+  } else {
+    last_effective_mirror_.reset();
+  }
+  last_failed_host_.clear();
   update_available_ =
       IsNewerVersionWithMetadata(current_version_, latest_->version,
                                  latest_->release_date, latest_->patch);

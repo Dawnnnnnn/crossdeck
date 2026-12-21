@@ -27,13 +27,17 @@ class Controller {
     bool install;
     bool idle;
     bool confirming = false;
+    UpdateMirror mirror = UpdateMirror::Auto;
+    std::optional<UpdateMirror> preferred_mirror = std::nullopt;
   };
   using Clock = std::chrono::steady_clock;
   explicit Controller(fs::path cache);
   ~Controller();
   bool Supported() const;
   bool Available(const std::string& envelope, const std::string& version) const;
-  void Start(const std::string& envelope, HttpProxyRoute proxy = {});
+  void Start(const std::string& envelope, HttpProxyRoute proxy = {},
+             UpdateMirror mirror = UpdateMirror::Auto,
+             std::optional<UpdateMirror> preferred_mirror = std::nullopt);
   // Call before Poll, including while downloading or awaiting authorization.
   // A null candidate withdraws permission for an automatic job only.
   bool ScheduleAutomatic(const std::string* envelope, AutomaticUpdate options,
@@ -52,10 +56,12 @@ class Controller {
   bool busy() const { return state_ == State::Downloading || state_ == State::Preparing; }
  private:
   enum class Action { Download, IdleInstall, ManualInstall };
-  void Begin(Action action, const std::string& envelope, HttpProxyRoute proxy);
+  void Begin(Action action, const std::string& envelope, HttpProxyRoute proxy,
+             UpdateMirror mirror, std::optional<UpdateMirror> preferred_mirror);
   fs::path cache_, job_;
   State state_ = State::Idle;
   Action action_ = Action::ManualInstall;
+  UpdateMirror active_mirror_ = UpdateMirror::Auto;
   std::string error_;
   mutable std::string checked_envelope_;
   mutable std::string verified_version_;

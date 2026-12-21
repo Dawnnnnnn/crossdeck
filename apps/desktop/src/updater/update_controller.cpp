@@ -28,14 +28,15 @@ bool CachedPackage(const fs::path& package, const Artifact& artifact) {
 }
 
 void Prefetch(const fs::path& package, const Artifact& artifact, std::atomic<int>& progress,
-              const std::atomic<bool>& cancel, const HttpProxyRoute& proxy) {
+              const std::atomic<bool>& cancel, const HttpProxyRoute& proxy, UpdateMirror mirror,
+              std::optional<UpdateMirror> preferred_mirror) {
   if (CachedPackage(package, artifact)) return;
   private_file::EnsureDirectory(package.parent_path());
   fs::remove(package);
   const auto partial = package.parent_path() / "package.partial";
   fs::remove(partial);
   try {
-    DownloadPackage(artifact, partial, progress, cancel, proxy);
+    DownloadPackage(artifact, partial, progress, cancel, proxy, mirror, preferred_mirror);
     if (cancel) throw std::runtime_error("Update cancelled");
     fs::rename(partial, package);
   } catch (...) {
@@ -126,9 +127,11 @@ void Controller::Defer(const std::string& envelope) {
 bool Controller::ScheduleAutomatic(const std::string* envelope, AutomaticUpdate options,
                                    const std::function<HttpProxyRoute()>& proxy,
                                    Clock::time_point now) {
+  const auto mirror = NormalizeUpdateMirror(options.mirror);
+  const bool mirror_changed = mirror != active_mirror_;
   const bool current = envelope && *envelope == candidate_;
   if (busy()) {
-    if (downloading_in_background() && (!current || !options.download)) Cancel();
+    if (downloading_in_background() && (!current || !options.download || mirror_changed)) Cancel();
     if (installing_when_idle() && !cancel_ && (!current || !options.install || !options.idle)) {
       // Re-arm after interrupted downloads, but never prompt twice for the
       // same installation after the coordinator has requested authorization.
@@ -137,10 +140,15 @@ bool Controller::ScheduleAutomatic(const std::string* envelope, AutomaticUpdate 
     }
     return false;
   }
-  if (state_ == State::WaitingToRetry && (!options.download || !current)) Cancel();
+  if (state_ == State::WaitingToRetry && (!options.download || !current || mirror_changed))
+    Cancel();
   if (!envelope || envelope->empty() || state_ == State::Ready) {
     idle_since_.reset();
     return false;
+  }
+  if (current && state_ == State::Failed && mirror_changed) {
+    state_ = State::Idle;
+    error_.clear();
   }
   if (!current) {
     if (state_ == State::Downloaded || (state_ == State::Failed && !candidate_.empty())) {
@@ -154,7 +162,7 @@ bool Controller::ScheduleAutomatic(const std::string* envelope, AutomaticUpdate 
   if (state_ == State::Failed || options.confirming) return false;
   if (options.download && (state_ == State::Idle || state_ == State::WaitingToRetry)) {
     if (state_ == State::WaitingToRetry && now < deadline_) return false;
-    Begin(Action::Download, *envelope, proxy());
+    Begin(Action::Download, *envelope, proxy(), mirror, options.preferred_mirror);
     return false;
   }
   const bool scheduled = kSupportsIdleInstall && options.install &&
@@ -165,17 +173,20 @@ bool Controller::ScheduleAutomatic(const std::string* envelope, AutomaticUpdate 
   }
   if (!idle_since_) idle_since_ = now;
   if (now - *idle_since_ < std::chrono::minutes(5)) return true;
-  Begin(Action::IdleInstall, *envelope, proxy());
+  Begin(Action::IdleInstall, *envelope, proxy(), mirror, options.preferred_mirror);
   return false;
 }
-void Controller::Start(const std::string& envelope, HttpProxyRoute proxy) {
+void Controller::Start(const std::string& envelope, HttpProxyRoute proxy, UpdateMirror mirror,
+                       std::optional<UpdateMirror> preferred_mirror) {
   if (!busy() && state_ != State::Ready)
-    Begin(Action::ManualInstall, envelope, std::move(proxy));
+    Begin(Action::ManualInstall, envelope, std::move(proxy), mirror, preferred_mirror);
 }
-void Controller::Begin(Action action, const std::string& envelope, HttpProxyRoute proxy) {
+void Controller::Begin(Action action, const std::string& envelope, HttpProxyRoute proxy,
+                       UpdateMirror mirror, std::optional<UpdateMirror> preferred_mirror) {
   if (action != Action::Download || state_ != State::WaitingToRetry) retry_step_ = 0;
   candidate_ = envelope;
   action_ = action;
+  active_mirror_ = NormalizeUpdateMirror(mirror);
   idle_since_.reset();
   if (action != Action::Download) Defer(envelope);
   error_.clear();
@@ -184,40 +195,48 @@ void Controller::Begin(Action action, const std::string& envelope, HttpProxyRout
   state_ = state_ == State::Downloaded ? State::Preparing : State::Downloading;
   job_.clear();
   try {
-    pending_ = std::async(std::launch::async, [this, action, envelope, proxy = std::move(proxy)] {
-      const auto application = ExecutablePath();
-      if (!SupportedInstallation(application)) throw std::runtime_error("Unsupported installation");
-      const auto artifact = VerifyEnvelope(envelope, PublicKey(), PlatformKey(application), BuildVersion());
-      const auto package = cache_ / "updates" / "package";
-      if (action == Action::Download) {
-        Prefetch(package, artifact, progress_, cancel_, proxy);
-        return fs::path{};  // No request, helper, or system authorization.
-      }
-      const auto job = PrivateDirectory();
-      try {
-        WriteText(job / "request.json", nlohmann::json{
-            {"application", PathUtf8(application)}, {"envelope", envelope},
-            {"restart_arguments", RestartArguments()}}.dump());
-        if (CachedPackage(package, artifact))
-          CopyPackage(package, job / artifact.filename, artifact);
-        else
-          DownloadPackage(artifact, job / artifact.filename, progress_, cancel_, proxy);
-        if (cancel_) throw std::runtime_error("Update cancelled");
-        // Relocate the coordinator so package installation can replace the
-        // installed helper too. Its crypto/runtime dependencies are static.
-        const auto helper = job / HelperPath(application).filename();
-        fs::copy_file(HelperPath(application), helper);
-        fs::permissions(helper, fs::perms::owner_all);
-        if (cancel_) throw std::runtime_error("Update cancelled");
-        Launch(helper, {"--coordinate", PathUtf8(job)});
-        return job;
-      } catch (...) {
-        // Only this freshly created directory is owned by this worker.
-        std::error_code ignored;
-        fs::remove_all(job, ignored);
-        throw;
-      }
-    });
+    pending_ = std::async(
+        std::launch::async,
+        [this, action, envelope, proxy = std::move(proxy), mirror = active_mirror_,
+         preferred_mirror] {
+          const auto application = ExecutablePath();
+          if (!SupportedInstallation(application))
+            throw std::runtime_error("Unsupported installation");
+          const auto artifact =
+              VerifyEnvelope(envelope, PublicKey(), PlatformKey(application), BuildVersion());
+          const auto package = cache_ / "updates" / "package";
+          if (action == Action::Download) {
+            Prefetch(package, artifact, progress_, cancel_, proxy, mirror, preferred_mirror);
+            return fs::path{};  // No request, helper, or system authorization.
+          }
+          const auto job = PrivateDirectory();
+          try {
+            WriteText(job / "request.json",
+                      nlohmann::json{{"application", PathUtf8(application)},
+                                     {"envelope", envelope},
+                                     {"restart_arguments", RestartArguments()}}
+                          .dump());
+            if (CachedPackage(package, artifact))
+              CopyPackage(package, job / artifact.filename, artifact);
+            else
+              DownloadPackage(artifact, job / artifact.filename, progress_, cancel_, proxy, mirror,
+                              preferred_mirror);
+            if (cancel_) throw std::runtime_error("Update cancelled");
+            // Relocate the coordinator so package installation can replace the
+            // installed helper too. Its crypto/runtime dependencies are static.
+            const auto helper = job / HelperPath(application).filename();
+            fs::copy_file(HelperPath(application), helper);
+            fs::permissions(helper, fs::perms::owner_all);
+            if (cancel_) throw std::runtime_error("Update cancelled");
+            Launch(helper, {"--coordinate", PathUtf8(job)});
+            return job;
+          } catch (...) {
+            // Only this freshly created directory is owned by this worker.
+            std::error_code ignored;
+            fs::remove_all(job, ignored);
+            throw;
+          }
+        });
   } catch (const std::exception& exception) {
     error_ = exception.what();
     state_ = State::Failed;

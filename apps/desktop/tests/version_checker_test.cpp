@@ -1,12 +1,18 @@
 #include "version_checker.h"
 #include "linux_update_download.h"
 #include "updater/update_core.h"
+#include "updater/update_mirror.h"
 
 #include <nlohmann/json.hpp>
+#include <openssl/evp.h>
+
+#include <array>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -21,6 +27,500 @@ bool ExpectEqual(const std::string& name, bool actual, bool expected) {
             << "  expected: " << expected << "\n"
             << "  actual:   " << actual << "\n";
   return false;
+}
+
+std::string HexBytes(const unsigned char* data, std::size_t size) {
+  constexpr char kDigits[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(size * 2);
+  for (std::size_t i = 0; i < size; ++i) {
+    out.push_back(kDigits[data[i] >> 4]);
+    out.push_back(kDigits[data[i] & 0x0F]);
+  }
+  return out;
+}
+
+std::string SignPayload(EVP_PKEY* key, const std::string& payload) {
+  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+  unsigned char sig[64]{};
+  std::size_t sig_len = sizeof(sig);
+  if (!ctx || EVP_DigestSignInit(ctx.get(), nullptr, nullptr, nullptr, key) != 1 ||
+      EVP_DigestSign(ctx.get(), sig, &sig_len,
+                     reinterpret_cast<const unsigned char*>(payload.data()),
+                     payload.size()) != 1 ||
+      sig_len != sizeof(sig)) {
+    throw std::runtime_error("Ed25519 sign failed");
+  }
+  return HexBytes(sig, sig_len);
+}
+
+bool TestUpdateMirrorCore() {
+  using crossdesk::updater::BuildMirrorAttemptOrder;
+  using crossdesk::updater::DownloadConcurrencyForMirror;
+  using crossdesk::updater::ExtractEffectiveHost;
+  using crossdesk::updater::IsAllowedDownloadRedirectForMirror;
+  using crossdesk::updater::IsAllowedDownloadUrlForMirror;
+  using crossdesk::updater::IsAllowedManifestRedirectForMirror;
+  using crossdesk::updater::IsAllowedManifestUrlForMirror;
+  using crossdesk::updater::IsBuiltinProxyMirror;
+  using crossdesk::updater::IsConcreteUpdateMirror;
+  using crossdesk::updater::kUpdateMirrorCount;
+  using crossdesk::updater::kUpdateMirrorSpecs;
+  using crossdesk::updater::ManifestHostForMirror;
+  using crossdesk::updater::ParseUpdateMirror;
+  using crossdesk::updater::RewriteDownloadUrl;
+  using crossdesk::updater::RewriteManifestUrl;
+  using crossdesk::updater::RewriteManualDownloadUrl;
+  using crossdesk::updater::TryParseUpdateMirror;
+  using crossdesk::updater::UpdateMirror;
+  using crossdesk::updater::UpdateMirrorFromIndex;
+  using crossdesk::updater::UpdateMirrorHost;
+  using crossdesk::updater::UpdateMirrorToIndex;
+  using crossdesk::updater::UpdateMirrorToKey;
+
+  bool ok = true;
+
+  // 1. Built-in configuration keys, index mapping, and invalid fallback to Auto.
+  const std::array<std::pair<UpdateMirror, std::string>, kUpdateMirrorCount> expected_keys = {{
+      {UpdateMirror::Auto, "auto"},
+      {UpdateMirror::Direct, "direct"},
+      {UpdateMirror::GhProxyCom, "gh-proxy.com"},
+      {UpdateMirror::GhProxyOrg, "gh-proxy.org"},
+      {UpdateMirror::HkGhProxyOrg, "hk.gh-proxy.org"},
+      {UpdateMirror::GhProxyIcu, "ghproxy.icu"},
+      {UpdateMirror::WgetLa, "wget.la"},
+  }};
+  for (std::size_t i = 0; i < expected_keys.size(); ++i) {
+    const auto [mirror, key] = expected_keys[i];
+    ok &= ExpectEqual("mirror key matches spec: " + key,
+                      UpdateMirrorToKey(mirror) == key &&
+                          kUpdateMirrorSpecs[i].mirror == mirror &&
+                          kUpdateMirrorSpecs[i].key == key,
+                      true);
+    ok &= ExpectEqual("mirror index roundtrip: " + key,
+                      UpdateMirrorToIndex(mirror) == static_cast<int>(i) &&
+                          UpdateMirrorFromIndex(static_cast<int>(i)) == mirror,
+                      true);
+    ok &= ExpectEqual("mirror parses from canonical key: " + key,
+                      TryParseUpdateMirror(key) == mirror && ParseUpdateMirror(key) == mirror,
+                      true);
+  }
+  ok &= ExpectEqual("mirror parse trims whitespace and ignores ASCII case",
+                    ParseUpdateMirror("  GH-PROXY.COM \r\n") == UpdateMirror::GhProxyCom &&
+                        ParseUpdateMirror("\tDirect ") == UpdateMirror::Direct &&
+                        ParseUpdateMirror("WGET.LA") == UpdateMirror::WgetLa,
+                    true);
+  for (const auto& invalid_key : {
+           "",
+           "   ",
+           "custom",
+           "https://gh-proxy.com",
+           "https://gh-proxy.com/",
+           "https://custom.example.com/",
+           "gh-proxy.com:443",
+           "gh-proxy.com/path",
+           "ghfast.top",
+           "v6.gh-proxy.org",
+           "mirror.example.com"}) {
+    ok &= ExpectEqual(std::string("invalid mirror config falls back to Auto: ") + invalid_key,
+                      !TryParseUpdateMirror(invalid_key).has_value() &&
+                          ParseUpdateMirror(invalid_key) == UpdateMirror::Auto,
+                      true);
+  }
+  ok &= ExpectEqual("out-of-range mirror index and enum normalize to Auto",
+                    UpdateMirrorFromIndex(-1) == UpdateMirror::Auto &&
+                        UpdateMirrorFromIndex(static_cast<int>(kUpdateMirrorCount)) ==
+                            UpdateMirror::Auto &&
+                        UpdateMirrorToKey(static_cast<UpdateMirror>(99)) == "auto" &&
+                        UpdateMirrorToIndex(static_cast<UpdateMirror>(-5)) == 0,
+                    true);
+
+  // 2. Built-in mirror URL rewriting (manifest + asset + manual download).
+  const std::string canonical_manifest = crossdesk::kUpdateManifestUrl;
+  const std::string canonical_asset =
+      "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.14/"
+      "crossdeck-linux-amd64-v1.7.14.deb";
+  ok &= ExpectEqual("Direct manifest rewrite keeps canonical URL",
+                    RewriteManifestUrl(canonical_manifest, UpdateMirror::Direct) ==
+                        canonical_manifest,
+                    true);
+  ok &= ExpectEqual("Direct download rewrite keeps canonical URL",
+                    RewriteDownloadUrl(canonical_asset, UpdateMirror::Direct) == canonical_asset,
+                    true);
+  ok &= ExpectEqual("Auto mode fails closed for direct single-request rewrite",
+                    RewriteManifestUrl(canonical_manifest, UpdateMirror::Auto).empty() &&
+                        RewriteDownloadUrl(canonical_asset, UpdateMirror::Auto).empty(),
+                    true);
+
+  const std::array<UpdateMirror, 5> builtin_mirrors = {{
+      UpdateMirror::GhProxyCom,
+      UpdateMirror::GhProxyOrg,
+      UpdateMirror::HkGhProxyOrg,
+      UpdateMirror::GhProxyIcu,
+      UpdateMirror::WgetLa,
+  }};
+  for (const auto mirror : builtin_mirrors) {
+    const std::string host(UpdateMirrorHost(mirror));
+    const std::string expected_manifest = "https://" + host + "/" + canonical_manifest;
+    const std::string expected_asset = "https://" + host + "/" + canonical_asset;
+    ok &= ExpectEqual("manifest rewrite for " + host,
+                      RewriteManifestUrl(canonical_manifest, mirror) == expected_manifest, true);
+    ok &= ExpectEqual("download rewrite for " + host,
+                      RewriteDownloadUrl(canonical_asset, mirror) == expected_asset, true);
+    ok &= ExpectEqual("manifest host mapping for " + host,
+                      ManifestHostForMirror(mirror) == host && IsBuiltinProxyMirror(mirror) &&
+                          IsConcreteUpdateMirror(mirror),
+                      true);
+    ok &= ExpectEqual("rewritten URLs are allowed in their own scoped mirror: " + host,
+                      IsAllowedManifestUrlForMirror(expected_manifest, mirror) &&
+                          IsAllowedDownloadUrlForMirror(expected_asset, mirror),
+                      true);
+  }
+  ok &= ExpectEqual("ManifestHostForMirror for Direct and Auto is raw.githubusercontent.com",
+                    ManifestHostForMirror(UpdateMirror::Direct) == "raw.githubusercontent.com" &&
+                        ManifestHostForMirror(UpdateMirror::Auto) == "raw.githubusercontent.com" &&
+                        !IsBuiltinProxyMirror(UpdateMirror::Direct) &&
+                        IsConcreteUpdateMirror(UpdateMirror::Direct) &&
+                        !IsConcreteUpdateMirror(UpdateMirror::Auto),
+                    true);
+
+  for (const auto& non_canonical : {
+           "http://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.14/pkg.deb",
+           "https://github.com/Dawnnnnnn/crossdeck/releases",
+           "https://github.com/Dawnnnnnn/crossdeck/releases/download/",
+           "https://github.com/other/repo/releases/download/v1.7.14/pkg.deb",
+           "https://github.com/Dawnnnnnn/crossdeck/releases/download/../evil.deb",
+           "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.14/pkg.deb?x=1",
+           "https://github.com@evil.example/Dawnnnnnn/crossdeck/releases/download/v1.7.14/pkg.deb",
+           "https://github.com:8443/Dawnnnnnn/crossdeck/releases/download/v1.7.14/pkg.deb"}) {
+    ok &= ExpectEqual(std::string("RewriteDownloadUrl rejects non-canonical URL: ") + non_canonical,
+                      RewriteDownloadUrl(non_canonical, UpdateMirror::GhProxyCom).empty(), true);
+  }
+  for (const auto& non_canonical_manifest : {
+           "http://raw.githubusercontent.com/Dawnnnnnn/crossdeck/update-channel/version.json",
+           "https://raw.githubusercontent.com/other/repo/update-channel/version.json",
+           "https://evil.example/Dawnnnnnn/crossdeck/update-channel/version.json",
+           "https://raw.githubusercontent.com/Dawnnnnnn/crossdeck/update-channel/version.json?x=1",
+           "https://raw.githubusercontent.com/Dawnnnnnn/crossdeck/../secret.json"}) {
+    ok &= ExpectEqual(std::string("RewriteManifestUrl rejects non-canonical URL: ") +
+                          non_canonical_manifest,
+                      RewriteManifestUrl(non_canonical_manifest, UpdateMirror::GhProxyCom).empty(),
+                      true);
+  }
+
+  ok &= ExpectEqual(
+      "manual download URL uses effective mirror in Auto mode",
+      RewriteManualDownloadUrl(canonical_asset, UpdateMirror::Auto, UpdateMirror::GhProxyOrg) ==
+          "https://gh-proxy.org/" + canonical_asset,
+      true);
+  ok &= ExpectEqual(
+      "manual download URL defaults to Direct in Auto mode without effective mirror",
+      RewriteManualDownloadUrl(canonical_asset, UpdateMirror::Auto, std::nullopt) ==
+          canonical_asset,
+      true);
+  ok &= ExpectEqual(
+      "manual download URL strictly honors manual mirror over prior Auto mirror",
+      RewriteManualDownloadUrl(canonical_asset, UpdateMirror::WgetLa, UpdateMirror::GhProxyCom) ==
+              "https://wget.la/" + canonical_asset &&
+          RewriteManualDownloadUrl(canonical_asset, UpdateMirror::Direct,
+                                   UpdateMirror::GhProxyCom) == canonical_asset,
+      true);
+  ok &= ExpectEqual(
+      "manual download URL never proxies releases HTML page",
+      RewriteManualDownloadUrl(crossdesk::kUpdateReleasesPageUrl, UpdateMirror::GhProxyCom,
+                               UpdateMirror::GhProxyCom) == crossdesk::kUpdateReleasesPageUrl,
+      true);
+
+  // 3. Scoped HTTPS redirect whitelist enforcement.
+  for (const auto mirror : builtin_mirrors) {
+    const std::string host(UpdateMirrorHost(mirror));
+    const std::string mirror_manifest = "https://" + host + "/" + canonical_manifest;
+    const std::string mirror_asset = "https://" + host + "/" + canonical_asset;
+    // Direct mode MUST reject every built-in mirror host.
+    ok &= ExpectEqual("Direct manifest rejects mirror redirect: " + host,
+                      IsAllowedManifestUrlForMirror(mirror_manifest, UpdateMirror::Direct) ||
+                          IsAllowedManifestRedirectForMirror(mirror_manifest, UpdateMirror::Direct),
+                      false);
+    ok &= ExpectEqual("Direct download rejects mirror redirect: " + host,
+                      IsAllowedDownloadUrlForMirror(mirror_asset, UpdateMirror::Direct) ||
+                          IsAllowedDownloadRedirectForMirror(mirror_asset, UpdateMirror::Direct) ||
+                          crossdesk::updater::IsAllowedDownloadUrl(mirror_asset),
+                      false);
+
+    // Active mirror allows itself with optional :443 and relative redirect.
+    ok &= ExpectEqual("Active mirror allows :443 and relative redirect: " + host,
+                      IsAllowedManifestUrlForMirror("https://" + host + ":443/v.json", mirror) &&
+                          IsAllowedManifestRedirectForMirror("/relative/version.json", mirror) &&
+                          IsAllowedDownloadUrlForMirror("https://" + host + ":443/pkg.deb",
+                                                        mirror) &&
+                          IsAllowedDownloadRedirectForMirror("/relative/pkg.deb", mirror),
+                      true);
+
+    // Active mirror manifest rejects official raw host (scoped strictly to mirror host).
+    ok &= ExpectEqual("Active mirror manifest rejects raw.githubusercontent.com: " + host,
+                      IsAllowedManifestUrlForMirror(canonical_manifest, mirror), false);
+
+    // Active mirror download allows 302 fallback to official GitHub asset hosts.
+    for (const auto& official_url : {
+             canonical_asset,
+             std::string("https://objects.githubusercontent.com/github-production-release-asset/1"),
+             std::string("https://release-assets.githubusercontent.com/release-asset/2"),
+             std::string("https://raw.githubusercontent.com/Dawnnnnnn/crossdeck/asset")}) {
+      ok &= ExpectEqual("Active mirror download allows official 302 fallback: " + host,
+                        IsAllowedDownloadUrlForMirror(official_url, mirror) &&
+                            IsAllowedDownloadRedirectForMirror(official_url, mirror),
+                        true);
+    }
+
+    // Active mirror MUST reject cross-mirror redirects to any other built-in mirror.
+    for (const auto other : builtin_mirrors) {
+      if (other == mirror) continue;
+      const std::string other_host(UpdateMirrorHost(other));
+      const std::string other_url = "https://" + other_host + "/payload";
+      ok &= ExpectEqual("Active mirror rejects cross-mirror redirect: " + host + " -> " +
+                            other_host,
+                        IsAllowedManifestRedirectForMirror(other_url, mirror) ||
+                            IsAllowedDownloadRedirectForMirror(other_url, mirror),
+                        false);
+    }
+
+    // Active mirror MUST reject third-party, http, userinfo @, non-443, backslash, protocol-rel.
+    for (const auto& rejected : {
+             std::string("http://") + host + "/pkg.deb",
+             std::string("https://") + host + ":8443/pkg.deb",
+             std::string("https://") + host + ":80/pkg.deb",
+             std::string("https://") + host + ":/pkg.deb",
+             std::string("https://") + host + "@evil.example/pkg.deb",
+             std::string("https://user@") + host + "/pkg.deb",
+             std::string("https://sub.") + host + "/pkg.deb",
+             std::string("https://") + host + ".evil.example/pkg.deb",
+             std::string("https://") + host + "\\@evil.example/pkg.deb",
+             std::string("https://") + host + "/pkg.deb\r\nX-Inject: 1",
+             std::string("//") + host + "/pkg.deb",
+             std::string("/\\evil.example/pkg.deb"),
+             std::string("https://evil.example/pkg.deb"),
+             std::string("https://evil.githubusercontent.com/pkg.deb")}) {
+      ok &= ExpectEqual("Active mirror (" + host + ") rejects unsafe redirect: " + rejected,
+                        IsAllowedManifestRedirectForMirror(rejected, mirror) ||
+                            IsAllowedDownloadRedirectForMirror(rejected, mirror),
+                        false);
+    }
+  }
+
+  // Scoped check fails closed when given Auto or invalid enum.
+  ok &= ExpectEqual(
+      "Scoped whitelists reject Auto and invalid mirror enum",
+      IsAllowedManifestUrlForMirror(canonical_manifest, UpdateMirror::Auto) ||
+          IsAllowedDownloadUrlForMirror(canonical_asset, UpdateMirror::Auto) ||
+          IsAllowedManifestRedirectForMirror("/rel", UpdateMirror::Auto) ||
+          IsAllowedDownloadRedirectForMirror("/rel", static_cast<UpdateMirror>(77)),
+      false);
+
+  // 4. Auto fallback order & manual strict single-mirror order.
+  const std::vector<UpdateMirror> expected_auto = {
+      UpdateMirror::Direct,       UpdateMirror::GhProxyCom, UpdateMirror::GhProxyOrg,
+      UpdateMirror::HkGhProxyOrg, UpdateMirror::GhProxyIcu, UpdateMirror::WgetLa,
+  };
+  ok &= ExpectEqual("Auto fallback order matches verified priority",
+                    BuildMirrorAttemptOrder(UpdateMirror::Auto) == expected_auto, true);
+  ok &= ExpectEqual("Invalid mirror enum falls back to Auto attempt order",
+                    BuildMirrorAttemptOrder(static_cast<UpdateMirror>(123)) == expected_auto, true);
+  const std::vector<UpdateMirror> expected_preferred = {
+      UpdateMirror::HkGhProxyOrg, UpdateMirror::Direct,     UpdateMirror::GhProxyCom,
+      UpdateMirror::GhProxyOrg,   UpdateMirror::GhProxyIcu, UpdateMirror::WgetLa,
+  };
+  ok &= ExpectEqual(
+      "Auto attempt order prioritizes remembered successful mirror without duplicates",
+      BuildMirrorAttemptOrder(UpdateMirror::Auto, UpdateMirror::HkGhProxyOrg) ==
+              expected_preferred &&
+          BuildMirrorAttemptOrder(UpdateMirror::Auto, UpdateMirror::Direct) == expected_auto &&
+          BuildMirrorAttemptOrder(UpdateMirror::Auto, UpdateMirror::Auto) == expected_auto,
+      true);
+  ok &= ExpectEqual("Manual Direct strictly tries Direct only",
+                    BuildMirrorAttemptOrder(UpdateMirror::Direct, UpdateMirror::GhProxyCom) ==
+                        std::vector<UpdateMirror>{UpdateMirror::Direct},
+                    true);
+  for (const auto mirror : builtin_mirrors) {
+    ok &= ExpectEqual(
+        std::string("Manual mirror strictly tries itself only: ") +
+            std::string(UpdateMirrorHost(mirror)),
+        BuildMirrorAttemptOrder(mirror, UpdateMirror::Direct) == std::vector<UpdateMirror>{mirror},
+        true);
+  }
+
+  // 5. Anti-429 concurrency limits for built-in mirrors vs direct GitHub.
+  const auto direct_policy = DownloadConcurrencyForMirror(UpdateMirror::Direct);
+  ok &= ExpectEqual("Direct download retains 4-8 adaptive concurrency",
+                    direct_policy.initial_limit == 4 && direct_policy.max_limit == 8 &&
+                        direct_policy.allow_probing &&
+                        !direct_policy.downgrade_to_single_stream_on_429,
+                    true);
+  for (const auto mirror : builtin_mirrors) {
+    const auto mirror_policy = DownloadConcurrencyForMirror(mirror);
+    ok &= ExpectEqual(
+        std::string("Mirror download limits concurrency to 1-2 with 429 single-stream downgrade: ") +
+            std::string(UpdateMirrorHost(mirror)),
+        mirror_policy.initial_limit >= 1 && mirror_policy.initial_limit <= 2 &&
+            mirror_policy.max_limit >= 1 && mirror_policy.max_limit <= 2 &&
+            !mirror_policy.allow_probing && mirror_policy.downgrade_to_single_stream_on_429,
+        true);
+  }
+
+  // 6. Real failed host extraction & diagnostics (no hardcoded raw.githubusercontent.com).
+  ok &= ExpectEqual("ExtractEffectiveHost normalizes valid HTTPS host and rejects invalid URLs",
+                    ExtractEffectiveHost("HTTPS://GH-PROXY.ORG:443/https://example") ==
+                            "gh-proxy.org" &&
+                        ExtractEffectiveHost("http://gh-proxy.org/x").empty() &&
+                        ExtractEffectiveHost("https://gh-proxy.org@evil/x").empty(),
+                    true);
+  {
+    crossdesk::HttpProxyRoute invalid_proxy{};
+    invalid_proxy.valid = false;
+    crossdesk::UpdateCheckDiagnostics diag;
+    const auto res = crossdesk::CheckUpdateViaProxy(invalid_proxy, UpdateMirror::HkGhProxyOrg,
+                                                    &diag);
+    const auto outcome =
+        crossdesk::CheckUpdateWithDetails(invalid_proxy, UpdateMirror::GhProxyIcu);
+    ok &= ExpectEqual("manual mirror failure reports real mirror host rather than hardcoded GitHub",
+                      std::holds_alternative<crossdesk::UpdateCheckError>(res) &&
+                          diag.requested_mirror == UpdateMirror::HkGhProxyOrg &&
+                          !diag.effective_mirror.has_value() &&
+                          diag.failed_host == "hk.gh-proxy.org" &&
+                          outcome.failed_host == "ghproxy.icu",
+                      true);
+  }
+
+  // 7. Ed25519 signature verification still strictly requires canonical GitHub URL,
+  //    and VerifyPackage enforces exact size + SHA-256.
+  {
+    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> kctx(
+        EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, nullptr), EVP_PKEY_CTX_free);
+    EVP_PKEY* raw_key = nullptr;
+    const bool generated =
+        kctx && EVP_PKEY_keygen_init(kctx.get()) == 1 && EVP_PKEY_keygen(kctx.get(), &raw_key) == 1;
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(raw_key, EVP_PKEY_free);
+    unsigned char pub[32]{};
+    std::size_t pub_len = sizeof(pub);
+    const bool got_pub =
+        generated && key && EVP_PKEY_get_raw_public_key(key.get(), pub, &pub_len) == 1 &&
+        pub_len == sizeof(pub);
+    ok &= ExpectEqual("Ed25519 test keypair generated", got_pub, true);
+    if (got_pub) {
+      const std::string pub_hex = HexBytes(pub, pub_len);
+      const std::string content = "crossdeck-verified-package-content";
+      const std::string digest = crossdesk::updater::Sha256(content);
+      const nlohmann::json canonical_payload = {
+          {"schema", 1},
+          {"platform", "linux-amd64"},
+          {"version", "1.7.14"},
+          {"filename", "crossdeck-linux-amd64-v1.7.14.deb"},
+          {"url", canonical_asset},
+          {"sha256", digest},
+          {"size", content.size()},
+      };
+      const std::string canonical_payload_str = canonical_payload.dump();
+      const std::string canonical_envelope =
+          nlohmann::json{{"payload", canonical_payload_str},
+                         {"signature", SignPayload(key.get(), canonical_payload_str)}}
+              .dump();
+
+      bool verified_canonical = false;
+      crossdesk::updater::Artifact verified_artifact;
+      try {
+        verified_artifact = crossdesk::updater::VerifyEnvelope(canonical_envelope, pub_hex,
+                                                               "linux-amd64", "1.7.13");
+        verified_canonical = (verified_artifact.url == canonical_asset &&
+                              verified_artifact.sha256 == digest &&
+                              verified_artifact.size == content.size());
+      } catch (const std::exception&) {
+        verified_canonical = false;
+      }
+      ok &= ExpectEqual("VerifyEnvelope accepts canonical GitHub URL in signed payload",
+                        verified_canonical, true);
+
+      // Even with a valid Ed25519 signature, a mirrored URL inside the signed payload MUST fail.
+      nlohmann::json mirrored_payload = canonical_payload;
+      mirrored_payload["url"] = RewriteDownloadUrl(canonical_asset, UpdateMirror::GhProxyCom);
+      const std::string mirrored_payload_str = mirrored_payload.dump();
+      const std::string mirrored_envelope =
+          nlohmann::json{{"payload", mirrored_payload_str},
+                         {"signature", SignPayload(key.get(), mirrored_payload_str)}}
+              .dump();
+      bool rejected_mirrored = false;
+      try {
+        (void)crossdesk::updater::VerifyEnvelope(mirrored_envelope, pub_hex, "linux-amd64",
+                                                 "1.7.13");
+      } catch (const std::exception&) {
+        rejected_mirrored = true;
+      }
+      ok &= ExpectEqual("VerifyEnvelope rejects mirror-rewritten URL in signed payload",
+                        rejected_mirrored, true);
+
+      // DownloadPackage must also reject a non-canonical artifact.url before any network I/O.
+      crossdesk::updater::Artifact tampered_artifact = verified_artifact;
+      tampered_artifact.url = RewriteDownloadUrl(canonical_asset, UpdateMirror::GhProxyCom);
+      std::atomic<int> progress{0};
+      std::atomic<bool> cancel{false};
+      bool rejected_download_url = false;
+      try {
+        crossdesk::updater::DownloadPackage(
+            tampered_artifact,
+            std::filesystem::temp_directory_path() / "crossdeck-unused-download.deb", progress,
+            cancel, {}, UpdateMirror::GhProxyCom);
+      } catch (const std::exception&) {
+        rejected_download_url = true;
+      }
+      ok &= ExpectEqual("DownloadPackage rejects non-canonical artifact.url",
+                        rejected_download_url, true);
+
+      // Exact size + SHA-256 verification remains intact.
+      const auto pkg_file =
+          std::filesystem::temp_directory_path() / "crossdeck-verify-package-test.deb";
+      std::error_code ec;
+      std::filesystem::remove(pkg_file, ec);
+      {
+        std::ofstream out(pkg_file, std::ios::binary | std::ios::trunc);
+        out << content;
+      }
+      bool exact_ok = false;
+      try {
+        crossdesk::updater::VerifyPackage(pkg_file, verified_artifact);
+        exact_ok = true;
+      } catch (const std::exception&) {
+        exact_ok = false;
+      }
+      ok &= ExpectEqual("VerifyPackage accepts exact size and SHA-256", exact_ok, true);
+
+      {
+        std::ofstream out(pkg_file, std::ios::binary | std::ios::trunc);
+        std::string corrupted = content;
+        corrupted[0] = 'X';
+        out << corrupted;
+      }
+      bool hash_mismatch_rejected = false;
+      try {
+        crossdesk::updater::VerifyPackage(pkg_file, verified_artifact);
+      } catch (const std::exception&) {
+        hash_mismatch_rejected = true;
+      }
+      ok &= ExpectEqual("VerifyPackage rejects tampered content", hash_mismatch_rejected, true);
+
+      {
+        std::ofstream out(pkg_file, std::ios::binary | std::ios::trunc);
+        out << content << '!';
+      }
+      bool size_mismatch_rejected = false;
+      try {
+        crossdesk::updater::VerifyPackage(pkg_file, verified_artifact);
+      } catch (const std::exception&) {
+        size_mismatch_rejected = true;
+      }
+      ok &= ExpectEqual("VerifyPackage rejects size mismatch", size_mismatch_rejected, true);
+      std::filesystem::remove(pkg_file, ec);
+    }
+  }
+
+  return ok;
 }
 
 }  // namespace
@@ -316,6 +816,8 @@ int main() {
                           rejected,
                       crossdesk::IsAllowedManifestRedirectLocation(rejected), false);
   }
+
+  ok &= TestUpdateMirrorCore();
 
   return ok ? 0 : 1;
 }

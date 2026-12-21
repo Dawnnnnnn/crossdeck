@@ -8,7 +8,10 @@
 namespace {
 using namespace std::chrono_literals;
 using crossdesk::UpdateChecker;
+using crossdesk::UpdateCheckError;
+using crossdesk::UpdateCheckOutcome;
 using crossdesk::VersionInfo;
+using crossdesk::updater::UpdateMirror;
 using Status = UpdateChecker::Status;
 using TimePoint = UpdateChecker::TimePoint;
 
@@ -152,11 +155,110 @@ bool TestStopDuringFetch() {
                     !checker.RequestCheck());
 }
 
+VersionInfo MakeVersion(const std::string& version) {
+  VersionInfo info;
+  info.version = version;
+  return info;
+}
+
+bool TestDetailedMirrorAndCertificateHost() {
+  std::atomic<int> step{0};
+  UpdateChecker checker("1.7.13", [&]() -> UpdateCheckOutcome {
+    const int n = ++step;
+    if (n == 1) {
+      return UpdateCheckOutcome{UpdateCheckError::CertificateVerification, std::nullopt,
+                                "hk.gh-proxy.org"};
+    }
+    if (n == 2) {
+      return UpdateCheckOutcome{MakeVersion("1.7.14"), UpdateMirror::GhProxyCom, {}};
+    }
+    return UpdateCheckOutcome{UpdateCheckError::Failed, std::nullopt, "gh-proxy.com"};
+  });
+
+  TimePoint now{};
+  bool ok = Expect("default reported server host is raw.githubusercontent.com",
+                   checker.reported_server_host() == crossdesk::kUpdateServerHost &&
+                       !checker.last_effective_mirror().has_value());
+  checker.Poll(now);
+  ok &= Complete(checker, now);
+  ok &= Expect("certificate error reports real mirror host rather than hardcoded GitHub",
+               checker.status() == Status::CertificateError &&
+                   checker.last_failed_host() == "hk.gh-proxy.org" &&
+                   checker.reported_server_host() == "hk.gh-proxy.org" &&
+                   !checker.last_effective_mirror().has_value());
+
+  // Switching mirror resets backoff and clears stale failed host immediately.
+  checker.NotifyMirrorChanged(now + 1s);
+  ok &= Expect("NotifyMirrorChanged clears stale host and resets to Idle",
+               checker.status() == Status::Idle && checker.last_failed_host().empty() &&
+                   checker.reported_server_host() == crossdesk::kUpdateServerHost &&
+                   !checker.last_effective_mirror().has_value());
+
+  checker.Poll(now + 1s);
+  ok &= Complete(checker, now + 1s);
+  ok &= Expect("successful detailed fetch remembers effective mirror and detects update",
+               checker.status() == Status::Available && checker.update_available() &&
+                   checker.last_effective_mirror() == UpdateMirror::GhProxyCom &&
+                   checker.last_failed_host().empty());
+
+  // Transient failure preserves the remembered mirror and latest info while reporting failed host.
+  checker.RequestCheck(now + 2s);
+  ok &= Complete(checker, now + 2s);
+  ok &= Expect("subsequent failure reports failed host without dropping previous metadata",
+               checker.status() == Status::Failed && checker.latest() &&
+                   checker.latest()->version == "1.7.14" &&
+                   checker.last_effective_mirror() == UpdateMirror::GhProxyCom &&
+                   checker.last_failed_host() == "gh-proxy.com");
+  return ok;
+}
+
+bool TestMirrorSwitchIsolatesInFlightResult() {
+  std::promise<void> started_first;
+  auto started_first_future = started_first.get_future();
+  std::promise<void> release_first;
+  auto release_first_future = release_first.get_future().share();
+  std::atomic<int> calls{0};
+
+  UpdateChecker checker("1.7.13", [&]() -> UpdateCheckOutcome {
+    const int n = ++calls;
+    if (n == 1) {
+      started_first.set_value();
+      release_first_future.wait();
+      // Stale result from the previous mirror must be discarded.
+      return UpdateCheckOutcome{UpdateCheckError::CertificateVerification, std::nullopt,
+                                "gh-proxy.com"};
+    }
+    return UpdateCheckOutcome{MakeVersion("1.7.14"), UpdateMirror::WgetLa, {}};
+  });
+
+  TimePoint now{};
+  checker.Poll(now);
+  bool ok = Expect("first check starts asynchronously",
+                   checker.status() == Status::Checking &&
+                       started_first_future.wait_for(5s) == std::future_status::ready);
+
+  // User switches mirrors while the first check is still in flight.
+  checker.NotifyMirrorChanged(now + 1s);
+  release_first.set_value();
+
+  // Polling discards the stale mirror's error and immediately launches the new mirror check.
+  ok &= Complete(checker, now + 1s);
+  ok &= Expect("stale in-flight mirror result is isolated and replaced by new mirror check",
+               calls == 2 && checker.status() == Status::Available &&
+                   checker.update_available() && checker.latest() &&
+                   checker.latest()->version == "1.7.14" &&
+                   checker.last_effective_mirror() == UpdateMirror::WgetLa &&
+                   checker.last_failed_host().empty());
+  return ok;
+}
+
 }  // namespace
 
 int main() {
   bool ok = TestAsyncAndSchedule();
   ok &= TestRetryAndCachedResult();
   ok &= TestStopDuringFetch();
+  ok &= TestDetailedMirrorAndCertificateHost();
+  ok &= TestMirrorSwitchIsolatesInFlightResult();
   return ok ? 0 : 1;
 }
