@@ -1,0 +1,861 @@
+import { UiTheme } from "ui_theme.slint";
+import { ScrollView } from "std-widgets.slint";
+import { WorkbenchStyle, WorkbenchButton, WorkbenchCard } from "workbench_controls.slint";
+import { FlatSurface, UiSurface, SurfaceSeparator } from "ui_surface.slint";
+import { UiRadius } from "ui_radius.slint";
+import { RoundedLineEdit } from "rounded_line_edit.slint";
+import { FontAwesomeIcons, IconButton, ToggleSwitch, ControlStyle, ImGuiFontStyle } from "common.slint";
+
+export struct PortForwardRuleEntry {
+    id: string,
+    label: string,
+    local-port: int,
+    bound-port: int,
+    remote-host: string,
+    remote-port: int,
+    ssh-user: string,
+    auto-start: bool,
+    enabled: bool,
+    status: int,  // 0 = stopped, 1 = listening, 2 = error
+    error-text: string,
+    active-connections: int,
+    bytes-sent-text: string,
+    bytes-received-text: string,
+    is-ssh: bool,
+    can-open-terminal: bool,
+}
+
+export struct PortForwardingStrings {
+    title: string,
+    open-desktop: string,
+    open-file-transfer: string,
+    presets-label: string,
+    preset-ssh: string,
+    preset-rdp: string,
+    preset-http: string,
+    preset-https: string,
+    preset-web: string,
+    local-port-label: string,
+    local-port-placeholder: string,
+    remote-host-label: string,
+    remote-port-label: string,
+    rule-name-label: string,
+    rule-name-placeholder: string,
+    ssh-user-label: string,
+    ssh-user-placeholder: string,
+    auto-start-label: string,
+    add-and-start: string,
+    loopback-bind-hint: string,
+    lan-targets-disabled-hint: string,
+    status-listening: string,
+    status-stopped: string,
+    status-error: string,
+    connections-suffix: string,
+    copy-ssh: string,
+    copy-address: string,
+    copied: string,
+    open-terminal: string,
+    start-rule: string,
+    stop-rule: string,
+    delete-rule: string,
+    empty-title: string,
+    empty-hint: string,
+    policy-disabled-notice: string,
+    unsupported-notice: string,
+    disconnected-notice: string,
+    rules-section-title: string,
+}
+
+component PresetPill inherits WorkbenchButton {
+    height: 24px;
+    soft: true;
+    text-size: ImGuiFontStyle.body;
+    label-padding: 8px;
+    width: max(54px, self.content-width);
+    normal-background: UiTheme.pick(#eef3fa, ControlStyle.surface);
+    hover-background: UiTheme.pick(#e0eaf7, ControlStyle.hover);
+    pressed-background: UiTheme.pick(#cfdef2, ControlStyle.pressed);
+    text-color: UiTheme.primary-text(#2b4263);
+}
+
+component StatusPill inherits FlatSurface {
+    in property <string> text;
+    in property <color> pill-background;
+    in property <color> pill-border;
+    in property <color> text-color;
+    height: 20px;
+    width: pill-label.preferred-width + 14px;
+    border-radius: 10px;
+    background: root.pill-background;
+    outline-color: root.pill-border;
+    pill-label := Text {
+        x: 7px;
+        width: parent.width - 14px;
+        height: parent.height;
+        text: root.text;
+        color: root.text-color;
+        font-size: ImGuiFontStyle.small;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+export component PortForwardingWindow inherits Window {
+    title: root.strings.title;
+    icon: @image-url("../../../resources/linux/crossdesk_256x256.png");
+    in property <length> work-area-width: 16384px;
+    in property <length> work-area-height: 16384px;
+    preferred-width: min(760px, root.work-area-width);
+    preferred-height: min(520px, root.work-area-height);
+    min-width: min(640px, root.work-area-width);
+    min-height: min(440px, root.work-area-height);
+    background: WorkbenchStyle.canvas;
+    default-font-size: ImGuiFontStyle.base;
+
+    in property <PortForwardingStrings> strings: {
+        title: "Port forwarding",
+        open-desktop: "Open remote desktop",
+        open-file-transfer: "File transfer",
+        presets-label: "Quick presets",
+        preset-ssh: "SSH (22)",
+        preset-rdp: "RDP (3389)",
+        preset-http: "HTTP (80)",
+        preset-https: "HTTPS (443)",
+        preset-web: "Web (8080)",
+        local-port-label: "Local port",
+        local-port-placeholder: "Auto (0)",
+        remote-host-label: "Remote host",
+        remote-port-label: "Remote port",
+        rule-name-label: "Label (optional)",
+        rule-name-placeholder: "e.g. SSH",
+        ssh-user-label: "SSH user (optional)",
+        ssh-user-placeholder: "e.g. root",
+        auto-start-label: "Auto-start",
+        add-and-start: "Add & start",
+        loopback-bind-hint: "Local listeners bind to 127.0.0.1 only.",
+        lan-targets-disabled-hint: "Remote host allows 127.0.0.1 targets only.",
+        status-listening: "Listening",
+        status-stopped: "Stopped",
+        status-error: "Error",
+        connections-suffix: "active",
+        copy-ssh: "Copy SSH",
+        copy-address: "Copy address",
+        copied: "Copied",
+        open-terminal: "Open terminal",
+        start-rule: "Start",
+        stop-rule: "Stop",
+        delete-rule: "Delete",
+        empty-title: "No forwarding rules yet",
+        empty-hint: "Choose a preset above or enter local and remote ports to start forwarding.",
+        policy-disabled-notice: "Port forwarding is disabled on the remote device.",
+        unsupported-notice: "This remote device version does not support port forwarding.",
+        disconnected-notice: "Session disconnected. Reconnect to resume port forwarding.",
+        rules-section-title: "Forwarding rules",
+    };
+
+    in property <bool> connected: true;
+    in property <bool> host-supported: true;
+    in property <bool> host-policy-allowed: true;
+    in property <bool> allow-lan-targets: false;
+    in property <string> peer-name;
+    in property <string> link-badge;
+    in property <bool> link-direct: true;
+    in property <string> notice;
+    in property <bool> notice-error: false;
+    in property <string> form-error;
+    in property <bool> can-open-desktop: false;
+    in property <bool> can-open-file-transfer: false;
+    in property <[PortForwardRuleEntry]> rules;
+
+    in-out property <string> draft-label;
+    in-out property <string> draft-local-port;
+    in-out property <string> draft-remote-host: "127.0.0.1";
+    in-out property <string> draft-remote-port;
+    in-out property <string> draft-ssh-user;
+    in-out property <bool> draft-auto-start: false;
+
+    private property <bool> tunnel-available:
+        root.connected && root.host-supported && root.host-policy-allowed;
+    private property <string> banner-text:
+        !root.connected ? root.strings.disconnected-notice
+        : !root.host-supported ? root.strings.unsupported-notice
+        : !root.host-policy-allowed ? root.strings.policy-disabled-notice
+        : root.notice;
+    private property <bool> banner-is-error:
+        !root.connected || !root.host-supported || !root.host-policy-allowed || root.notice-error;
+    private property <string> copied-rule-id;
+
+    changed allow-lan-targets => {
+        if !root.allow-lan-targets {
+            root.draft-remote-host = "127.0.0.1";
+        }
+    }
+
+    Timer {
+        interval: 2000ms;
+        running: root.copied-rule-id != "";
+        triggered => {
+            root.copied-rule-id = "";
+        }
+    }
+
+    callback add-rule(string, string, string, string, string, bool);
+    callback toggle-rule(string, bool);
+    callback delete-rule(string);
+    callback copy-rule-command(string) -> bool;
+    callback open-ssh-terminal(string);
+    callback open-desktop;
+    callback open-file-transfer;
+
+    function apply-preset(label: string, suggested-local: string, remote-port: string) {
+        root.draft-label = label;
+        root.draft-local-port = suggested-local;
+        root.draft-remote-port = remote-port;
+        if !root.allow-lan-targets || root.draft-remote-host == "" {
+            root.draft-remote-host = "127.0.0.1";
+        }
+    }
+
+    function submit-draft() {
+        if !root.tunnel-available { return; }
+        let target-host = root.allow-lan-targets && root.draft-remote-host != ""
+            ? root.draft-remote-host : "127.0.0.1";
+        root.add-rule(root.draft-label, root.draft-local-port, target-host,
+            root.draft-remote-port, root.draft-ssh-user, root.draft-auto-start);
+    }
+
+    SurfaceSeparator { x: 0px; y: 0px; width: parent.width; }
+
+    page := ScrollView {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        content-width: max(self.visible-width, 640px);
+        content-height: max(self.visible-height, 440px);
+
+        Rectangle {
+            x: 0px; y: 0px;
+            width: page.content-width;
+            height: page.content-height;
+
+            VerticalLayout {
+                spacing: 12px;
+                padding: 16px;
+
+                // Top header bar: title, peer identity, link badge, and quick hot-switch actions.
+                HorizontalLayout {
+                    height: 32px;
+                    spacing: 10px;
+                    Text {
+                        text: FontAwesomeIcons.right-left;
+                        font-family: "Font Awesome 6 Free";
+                        font-weight: 900;
+                        font-size: 16px;
+                        color: WorkbenchStyle.accent;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                    Text {
+                        text: root.strings.title;
+                        font-size: ImGuiFontStyle.section-title;
+                        font-weight: 600;
+                        color: WorkbenchStyle.text;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.peer-name;
+                        color: WorkbenchStyle.muted;
+                        font-size: ImGuiFontStyle.base;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.link-badge != "": Rectangle {
+                        width: link-pill.width;
+                        height: parent.height;
+                        link-pill := StatusPill {
+                            y: (parent.height - self.height) / 2;
+                            text: root.link-badge;
+                            pill-background: !root.connected ? UiTheme.error-fill(#fbe0e0)
+                                : root.link-direct ? UiTheme.success-fill(#e7f6ee) : UiTheme.warning-fill(#fff4d6);
+                            pill-border: !root.connected ? UiSurface.error
+                                : root.link-direct ? UiTheme.pick(#a7dfc2, #31644b) : UiTheme.pick(#e8c56a, #a27e42);
+                            text-color: !root.connected ? UiTheme.error-text(#be3d42)
+                                : root.link-direct ? WorkbenchStyle.success : UiTheme.warning-text(#805b12);
+                        }
+                    }
+                    if root.can-open-file-transfer: Rectangle {
+                        width: max(100px, open-file-measure.preferred-width + 40px);
+                        open-file-measure := Text {
+                            visible: false; accessible-role: none;
+                            text: root.strings.open-file-transfer;
+                            font-size: ImGuiFontStyle.base; font-weight: 500;
+                        }
+                        WorkbenchButton {
+                            y: (parent.height - self.height) / 2;
+                            width: parent.width; height: 28px;
+                            icon: FontAwesomeIcons.folder-open;
+                            icon-size: 12px;
+                            text: root.strings.open-file-transfer;
+                            text-size: ImGuiFontStyle.base;
+                            enabled: root.connected;
+                            clicked => { root.open-file-transfer(); }
+                        }
+                    }
+                    if root.can-open-desktop: Rectangle {
+                        width: max(116px, open-desktop-measure.preferred-width + 42px);
+                        open-desktop-measure := Text {
+                            visible: false; accessible-role: none;
+                            text: root.strings.open-desktop;
+                            font-size: ImGuiFontStyle.base; font-weight: 500;
+                        }
+                        WorkbenchButton {
+                            y: (parent.height - self.height) / 2;
+                            width: parent.width; height: 28px;
+                            icon: FontAwesomeIcons.display;
+                            icon-size: 12px;
+                            text: root.strings.open-desktop;
+                            text-size: ImGuiFontStyle.base;
+                            enabled: root.connected;
+                            clicked => { root.open-desktop(); }
+                        }
+                    }
+                }
+
+                // Conditional policy / compatibility / transient notice banner.
+                if root.banner-text != "": FlatSurface {
+                    height: max(36px, banner-label.preferred-height + 16px);
+                    border-radius: UiRadius.control;
+                    background: root.banner-is-error ? UiTheme.error-fill(#fff1f0) : UiTheme.accent-fill(#edf4ff);
+                    outline-color: root.banner-is-error ? UiSurface.error : UiTheme.pick(#b5cef5, #3d5680);
+                    HorizontalLayout {
+                        padding-left: 12px; padding-right: 12px; padding-top: 8px; padding-bottom: 8px;
+                        spacing: 8px;
+                        Text {
+                            width: 16px;
+                            text: root.banner-is-error ? FontAwesomeIcons.triangle-exclamation : FontAwesomeIcons.circle-info;
+                            font-family: "Font Awesome 6 Free"; font-weight: 900; font-size: 13px;
+                            color: root.banner-is-error ? UiTheme.error-text(#be3d42) : WorkbenchStyle.accent;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                        banner-label := Text {
+                            horizontal-stretch: 1;
+                            text: root.banner-text;
+                            color: root.banner-is-error ? UiTheme.error-text(#be3d42) : WorkbenchStyle.text;
+                            font-size: ImGuiFontStyle.base;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Rule creation card with quick presets and safe loopback defaults.
+                WorkbenchCard {
+                    vertical-stretch: 0;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        // Presets + auto-start toggle row.
+                        HorizontalLayout {
+                            height: 24px;
+                            spacing: 6px;
+                            Text {
+                                text: root.strings.presets-label;
+                                color: WorkbenchStyle.muted-text;
+                                font-size: ImGuiFontStyle.body;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            PresetPill {
+                                text: root.strings.preset-ssh;
+                                enabled: root.tunnel-available;
+                                clicked => { root.apply-preset("SSH", "2222", "22"); }
+                            }
+                            PresetPill {
+                                text: root.strings.preset-rdp;
+                                enabled: root.tunnel-available;
+                                clicked => { root.apply-preset("RDP", "13389", "3389"); }
+                            }
+                            PresetPill {
+                                text: root.strings.preset-http;
+                                enabled: root.tunnel-available;
+                                clicked => { root.apply-preset("HTTP", "8080", "80"); }
+                            }
+                            PresetPill {
+                                text: root.strings.preset-https;
+                                enabled: root.tunnel-available;
+                                clicked => { root.apply-preset("HTTPS", "8443", "443"); }
+                            }
+                            PresetPill {
+                                text: root.strings.preset-web;
+                                enabled: root.tunnel-available;
+                                clicked => { root.apply-preset("Web", "8080", "8080"); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text {
+                                text: root.strings.auto-start-label;
+                                color: WorkbenchStyle.muted-text;
+                                font-size: ImGuiFontStyle.body;
+                                vertical-alignment: center;
+                            }
+                            Rectangle {
+                                width: 36px; height: 24px;
+                                ToggleSwitch {
+                                    y: (parent.height - self.height) / 2;
+                                    checked <=> root.draft-auto-start;
+                                    enabled: root.tunnel-available;
+                                    accessible-role: switch;
+                                    accessible-label: root.strings.auto-start-label;
+                                    accessible-checked: root.draft-auto-start;
+                                    accessible-enabled: root.tunnel-available;
+                                    accessible-action-default => {
+                                        if root.tunnel-available { root.draft-auto-start = !root.draft-auto-start; }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Mapping row: 127.0.0.1 : <local_port> -> <remote_host> : <remote_port>
+                        HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                spacing: 4px;
+                                width: 204px;
+                                Text {
+                                    height: 14px;
+                                    text: root.strings.local-port-label;
+                                    color: WorkbenchStyle.muted-text;
+                                    font-size: ImGuiFontStyle.body;
+                                    vertical-alignment: center;
+                                }
+                                HorizontalLayout {
+                                    height: 30px;
+                                    spacing: 4px;
+                                    FlatSurface {
+                                        width: 82px; height: 30px;
+                                        border-radius: UiRadius.control;
+                                        background: WorkbenchStyle.field-surface;
+                                        outline-color: UiSurface.edge;
+                                        Text {
+                                            text: "127.0.0.1:";
+                                            color: WorkbenchStyle.muted-text;
+                                            font-size: ImGuiFontStyle.base;
+                                            font-weight: 500;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    RoundedLineEdit {
+                                        horizontal-stretch: 1;
+                                        height: 30px;
+                                        text <=> root.draft-local-port;
+                                        placeholder-text: root.strings.local-port-placeholder;
+                                        input-type: InputType.number;
+                                        enabled: root.tunnel-available;
+                                        tint-opacity: 0.2;
+                                        accepted => { root.submit-draft(); }
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                width: 20px;
+                                Text {
+                                    y: 18px;
+                                    width: parent.width; height: 30px;
+                                    text: FontAwesomeIcons.arrow-right-long;
+                                    font-family: "Font Awesome 6 Free"; font-weight: 900; font-size: 13px;
+                                    color: WorkbenchStyle.muted;
+                                    horizontal-alignment: center; vertical-alignment: center;
+                                    accessible-role: none;
+                                }
+                            }
+                            VerticalLayout {
+                                spacing: 4px;
+                                horizontal-stretch: 1;
+                                Text {
+                                    height: 14px;
+                                    text: root.strings.remote-host-label;
+                                    color: WorkbenchStyle.muted-text;
+                                    font-size: ImGuiFontStyle.body;
+                                    vertical-alignment: center;
+                                }
+                                RoundedLineEdit {
+                                    height: 30px;
+                                    text <=> root.draft-remote-host;
+                                    placeholder-text: "127.0.0.1";
+                                    enabled: root.tunnel-available && root.allow-lan-targets;
+                                    tint-opacity: 0.2;
+                                    accepted => { root.submit-draft(); }
+                                }
+                            }
+                            VerticalLayout {
+                                spacing: 4px;
+                                width: 112px;
+                                Text {
+                                    height: 14px;
+                                    text: root.strings.remote-port-label;
+                                    color: WorkbenchStyle.muted-text;
+                                    font-size: ImGuiFontStyle.body;
+                                    vertical-alignment: center;
+                                }
+                                RoundedLineEdit {
+                                    height: 30px;
+                                    text <=> root.draft-remote-port;
+                                    placeholder-text: "22";
+                                    input-type: InputType.number;
+                                    enabled: root.tunnel-available;
+                                    tint-opacity: 0.2;
+                                    accepted => { root.submit-draft(); }
+                                }
+                            }
+                        }
+
+                        // Metadata + submit row: label, optional SSH user, Add & start button.
+                        HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                spacing: 4px;
+                                horizontal-stretch: 1;
+                                Text {
+                                    height: 14px;
+                                    text: root.strings.rule-name-label;
+                                    color: WorkbenchStyle.muted-text;
+                                    font-size: ImGuiFontStyle.body;
+                                    vertical-alignment: center;
+                                }
+                                RoundedLineEdit {
+                                    height: 30px;
+                                    text <=> root.draft-label;
+                                    placeholder-text: root.strings.rule-name-placeholder;
+                                    enabled: root.tunnel-available;
+                                    tint-opacity: 0.2;
+                                    accepted => { root.submit-draft(); }
+                                }
+                            }
+                            VerticalLayout {
+                                spacing: 4px;
+                                horizontal-stretch: 1;
+                                Text {
+                                    height: 14px;
+                                    text: root.strings.ssh-user-label;
+                                    color: WorkbenchStyle.muted-text;
+                                    font-size: ImGuiFontStyle.body;
+                                    vertical-alignment: center;
+                                }
+                                RoundedLineEdit {
+                                    height: 30px;
+                                    text <=> root.draft-ssh-user;
+                                    placeholder-text: root.strings.ssh-user-placeholder;
+                                    enabled: root.tunnel-available;
+                                    tint-opacity: 0.2;
+                                    accepted => { root.submit-draft(); }
+                                }
+                            }
+                            Rectangle {
+                                width: max(124px, add-btn-measure.preferred-width + 42px);
+                                add-btn-measure := Text {
+                                    visible: false; accessible-role: none;
+                                    text: root.strings.add-and-start;
+                                    font-size: ImGuiFontStyle.base; font-weight: 600;
+                                }
+                                WorkbenchButton {
+                                    y: 18px;
+                                    width: parent.width; height: 30px;
+                                    primary: true;
+                                    icon: FontAwesomeIcons.plus;
+                                    icon-size: 11px;
+                                    text: root.strings.add-and-start;
+                                    text-size: ImGuiFontStyle.base;
+                                    enabled: root.tunnel-available && root.draft-remote-port != "";
+                                    clicked => { root.submit-draft(); }
+                                }
+                            }
+                        }
+
+                        // Security hint or validation error line.
+                        Text {
+                            text: root.form-error != "" ? root.form-error
+                                : !root.allow-lan-targets
+                                    ? root.strings.loopback-bind-hint + " " + root.strings.lan-targets-disabled-hint
+                                    : root.strings.loopback-bind-hint;
+                            color: root.form-error != "" ? UiTheme.error-text(#be3d42) : WorkbenchStyle.muted;
+                            font-size: ImGuiFontStyle.body;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Active & saved rules list card.
+                WorkbenchCard {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            height: 22px;
+                            spacing: 8px;
+                            Text {
+                                text: root.strings.rules-section-title;
+                                font-size: ImGuiFontStyle.prominent;
+                                font-weight: 600;
+                                color: WorkbenchStyle.text;
+                                vertical-alignment: center;
+                            }
+                            Rectangle {
+                                width: count-pill.width;
+                                height: parent.height;
+                                count-pill := StatusPill {
+                                    y: (parent.height - self.height) / 2;
+                                    text: "" + root.rules.length;
+                                    pill-background: UiTheme.neutral-fill(#eef2f7);
+                                    pill-border: UiSurface.edge;
+                                    text-color: WorkbenchStyle.muted-text;
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+
+                        if root.rules.length == 0: Rectangle {
+                            vertical-stretch: 1;
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 8px;
+                                Text {
+                                    text: FontAwesomeIcons.plug;
+                                    font-family: "Font Awesome 6 Free"; font-weight: 900; font-size: 24px;
+                                    color: WorkbenchStyle.muted;
+                                    horizontal-alignment: center;
+                                    accessible-role: none;
+                                }
+                                Text {
+                                    text: root.strings.empty-title;
+                                    color: WorkbenchStyle.text;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: root.strings.empty-hint;
+                                    color: WorkbenchStyle.muted-text;
+                                    font-size: ImGuiFontStyle.base;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: center;
+                                }
+                            }
+                        }
+
+                        if root.rules.length > 0: rules-scroll := ScrollView {
+                            vertical-stretch: 1;
+                            horizontal-scrollbar-policy: always-off;
+                            vertical-scrollbar-policy: as-needed;
+                            content-width: self.visible-width;
+                            content-height: rules-list.preferred-height;
+
+                            Rectangle {
+                                x: 0px; y: 0px;
+                                width: rules-scroll.content-width;
+                                height: rules-scroll.content-height;
+
+                                rules-list := VerticalLayout {
+                                    padding: 0px;
+                                    padding-right: 18px;
+                                    spacing: 8px;
+
+                                    for rule in root.rules: rule-card := FlatSurface {
+                                        private property <int> effective-local-port:
+                                            rule.bound-port > 0 ? rule.bound-port : rule.local-port;
+                                        private property <bool> copied-now: root.copied-rule-id == rule.id;
+                                        private property <string> mapping-text:
+                                            "127.0.0.1:" + (self.effective-local-port > 0
+                                                ? ("" + self.effective-local-port)
+                                                : root.strings.local-port-placeholder)
+                                            + " → " + rule.remote-host + ":" + rule.remote-port;
+                                        private property <string> status-label:
+                                            rule.status == 1 ? root.strings.status-listening
+                                            : rule.status == 2 ? root.strings.status-error
+                                            : root.strings.status-stopped;
+                                        private property <color> status-dot-color:
+                                            rule.status == 1 ? WorkbenchStyle.success
+                                            : rule.status == 2 ? UiSurface.error
+                                            : WorkbenchStyle.muted;
+
+                                        height: max(62px, rule-body.preferred-height);
+                                        border-radius: UiRadius.control;
+                                        background: WorkbenchStyle.field-surface;
+                                        outline-color: rule.status == 2 ? UiSurface.error : UiSurface.edge;
+
+                                        rule-body := HorizontalLayout {
+                                            padding-left: 12px; padding-right: 10px;
+                                            padding-top: 8px; padding-bottom: 8px;
+                                            spacing: 10px;
+
+                                            // Status dot + mapping + traffic/error info.
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                spacing: 4px;
+                                                alignment: center;
+
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    height: 20px;
+                                                    Rectangle {
+                                                        width: 8px; height: 20px;
+                                                        Rectangle {
+                                                            y: (parent.height - self.height) / 2;
+                                                            width: 8px; height: 8px; border-radius: 4px;
+                                                            background: rule-card.status-dot-color;
+                                                        }
+                                                    }
+                                                    Text {
+                                                        text: rule.label != "" ? rule.label : rule-card.mapping-text;
+                                                        color: WorkbenchStyle.text;
+                                                        font-size: 13px;
+                                                        font-weight: 600;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                    StatusPill {
+                                                        text: rule-card.status-label;
+                                                        pill-background: rule.status == 1 ? UiTheme.success-fill(#e7f6ee)
+                                                            : rule.status == 2 ? UiTheme.error-fill(#fbe0e0)
+                                                            : UiTheme.neutral-fill(#eaedf2);
+                                                        pill-border: rule.status == 1 ? UiTheme.pick(#a7dfc2, #31644b)
+                                                            : rule.status == 2 ? UiSurface.error
+                                                            : UiSurface.edge;
+                                                        text-color: rule.status == 1 ? WorkbenchStyle.success
+                                                            : rule.status == 2 ? UiTheme.error-text(#be3d42)
+                                                            : WorkbenchStyle.muted-text;
+                                                    }
+                                                    Rectangle { horizontal-stretch: 1; }
+                                                }
+
+                                                HorizontalLayout {
+                                                    spacing: 10px;
+                                                    Text {
+                                                        text: rule-card.mapping-text;
+                                                        color: WorkbenchStyle.muted-text;
+                                                        font-size: ImGuiFontStyle.body;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                    if rule.status != 2 && (rule.active-connections > 0 || rule.bytes-sent-text != "" || rule.bytes-received-text != ""): Text {
+                                                        text: rule.active-connections + " " + root.strings.connections-suffix
+                                                            + (rule.bytes-sent-text != "" || rule.bytes-received-text != ""
+                                                                ? " · ↑ " + (rule.bytes-sent-text != "" ? rule.bytes-sent-text : "0 B")
+                                                                  + "  ↓ " + (rule.bytes-received-text != "" ? rule.bytes-received-text : "0 B")
+                                                                : "");
+                                                        color: WorkbenchStyle.muted;
+                                                        font-size: ImGuiFontStyle.body;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                    Rectangle { horizontal-stretch: 1; }
+                                                }
+
+                                                if rule.error-text != "": Text {
+                                                    text: rule.error-text;
+                                                    color: UiTheme.error-text(#be3d42);
+                                                    font-size: ImGuiFontStyle.body;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+
+                                            // Per-rule action buttons: Copy SSH/Address, Open Terminal, Start/Stop, Delete.
+                                            VerticalLayout {
+                                                alignment: center;
+                                                HorizontalLayout {
+                                                    height: 28px;
+                                                    spacing: 6px;
+                                                    alignment: end;
+
+                                                    Rectangle {
+                                                        width: max(84px, copy-measure.preferred-width + 34px);
+                                                        height: 28px;
+                                                        copy-measure := Text {
+                                                            visible: false; accessible-role: none;
+                                                            text: rule-card.copied-now ? root.strings.copied
+                                                                : rule.is-ssh ? root.strings.copy-ssh : root.strings.copy-address;
+                                                            font-size: ImGuiFontStyle.body; font-weight: 500;
+                                                        }
+                                                        WorkbenchButton {
+                                                            width: parent.width; height: 28px;
+                                                            icon: rule-card.copied-now ? FontAwesomeIcons.check : FontAwesomeIcons.copy;
+                                                            icon-size: 11px;
+                                                            icon-gap: 5px;
+                                                            label-padding: 6px;
+                                                            text-size: ImGuiFontStyle.body;
+                                                            text: rule-card.copied-now ? root.strings.copied
+                                                                : rule.is-ssh ? root.strings.copy-ssh : root.strings.copy-address;
+                                                            text-color: rule-card.copied-now ? WorkbenchStyle.success : WorkbenchStyle.text;
+                                                            icon-color: rule-card.copied-now ? WorkbenchStyle.success : ControlStyle.icon;
+                                                            enabled: rule-card.effective-local-port > 0;
+                                                            clicked => {
+                                                                if root.copy-rule-command(rule.id) {
+                                                                    root.copied-rule-id = rule.id;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    if rule.is-ssh && rule.can-open-terminal: IconButton {
+                                                        width: 28px; height: 28px;
+                                                        icon: FontAwesomeIcons.terminal;
+                                                        icon-size: 13px;
+                                                        tooltip: root.strings.open-terminal;
+                                                        tooltip-above: true;
+                                                        enabled: root.tunnel-available && rule.status == 1 && rule-card.effective-local-port > 0;
+                                                        accessible-role: button;
+                                                        accessible-label: root.strings.open-terminal;
+                                                        accessible-enabled: self.enabled;
+                                                        accessible-action-default => { if self.enabled { root.open-ssh-terminal(rule.id); } }
+                                                        clicked => { root.open-ssh-terminal(rule.id); }
+                                                    }
+
+                                                    Rectangle {
+                                                        width: 36px; height: 28px;
+                                                        ToggleSwitch {
+                                                            y: (parent.height - self.height) / 2;
+                                                            checked: rule.enabled;
+                                                            enabled: root.tunnel-available;
+                                                            toggle-on-click: false;
+                                                            accessible-role: switch;
+                                                            accessible-label: rule.enabled ? root.strings.stop-rule : root.strings.start-rule;
+                                                            accessible-checked: rule.enabled;
+                                                            accessible-enabled: root.tunnel-available;
+                                                            accessible-action-default => {
+                                                                if root.tunnel-available { root.toggle-rule(rule.id, !rule.enabled); }
+                                                            }
+                                                            clicked => {
+                                                                if root.tunnel-available { root.toggle-rule(rule.id, !rule.enabled); }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    IconButton {
+                                                        width: 28px; height: 28px;
+                                                        icon: FontAwesomeIcons.trash-can;
+                                                        icon-size: 13px;
+                                                        danger: true;
+                                                        tooltip: root.strings.delete-rule;
+                                                        tooltip-above: true;
+                                                        accessible-role: button;
+                                                        accessible-label: root.strings.delete-rule;
+                                                        accessible-action-default => { root.delete-rule(rule.id); }
+                                                        clicked => { root.delete-rule(rule.id); }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

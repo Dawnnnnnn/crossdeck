@@ -179,9 +179,16 @@ export global UiStrings {
     in-out property <string> copied: "Local ID copied to clipboard";
     in-out property <string> connect: "Connect";
     in-out property <string> file-transfer: "File transfer";
+    in-out property <string> port-forwarding: "Port forwarding";
     in-out property <string> open-remote-desktop: "Open remote desktop";
     in-out property <string> send-file: "Send file";
     in-out property <string> view-only: "View only";
+    in-out property <string> port-forward-mode-label: "Port forwarding";
+    in-out property <string> port-forward-mode-hint: "Allow authenticated controllers to access services on this device through a secure TCP tunnel.";
+    in-out property <string> port-forward-mode-disabled: "Off";
+    in-out property <string> port-forward-mode-loopback: "Localhost only (127.0.0.1)";
+    in-out property <string> port-forward-mode-lan: "Localhost and LAN";
+    in-out property <string> port-forward-lan-warning: "LAN mode lets remote controllers reach other devices on your local network. Enable only when needed.";
     in-out property <string> settings: "Settings";
     in-out property <string> about: "About";
     in-out property <string> sponsorship-title: "Sponsorship";
@@ -749,7 +756,7 @@ export component MainWindow inherits Window {
     }
     in-out property <bool> lan-open;
     changed lan-open => {
-        if !root.lan-open { root.lan-access-password = ""; root.lan-file-transfer = false; }
+        if !root.lan-open { root.lan-access-password = ""; root.lan-file-transfer = false; root.lan-port-forward = false; }
         if root.lan-open { root.gallery-action("release", ""); }
     }
     in-out property <bool> lan-mode;
@@ -800,13 +807,21 @@ export component MainWindow inherits Window {
             root.request-lan-connection(root.remote-id-input, "", false, false, true);
         } else { root.file-transfer-requested(root.remote-id-input); }
     }
+    function submit-port-forward() {
+        if root.connection-pending || root.lan-connecting { return; }
+        if root.lan-mode {
+            root.request-lan-port-forward(root.remote-id-input, "", false);
+        } else { root.port-forward-requested(root.remote-id-input); }
+    }
     private property <bool> lan-view-only;
     private property <bool> lan-file-transfer;
-    public function request-lan-connection(address: string, password: string, remember: bool, view-only: bool, file-transfer: bool) {
+    in-out property <bool> lan-port-forward: false;
+    function open-lan-connection(address: string, password: string, remember: bool, view-only: bool, file-transfer: bool, port-forward: bool) {
         if !root.ip-direct-enabled || root.connection-pending || root.lan-connecting || root.lan-open { return; }
         root.lan-access-password = password;
-        root.lan-view-only = view-only && !file-transfer;
-        root.lan-file-transfer = file-transfer;
+        root.lan-view-only = view-only && !file-transfer && !port-forward;
+        root.lan-file-transfer = file-transfer && !port-forward;
+        root.lan-port-forward = port-forward;
         root.lan-remember-password = remember;
         let error = root.lan-prepare-connect(address, password == "");
         root.connection-input-error = error == "Invalid LAN endpoint"
@@ -819,7 +834,14 @@ export component MainWindow inherits Window {
             }
         } else {
             root.lan-access-password = "";
+            root.lan-port-forward = false;
         }
+    }
+    public function request-lan-connection(address: string, password: string, remember: bool, view-only: bool, file-transfer: bool) {
+        root.open-lan-connection(address, password, remember, view-only, file-transfer, false);
+    }
+    public function request-lan-port-forward(address: string, password: string, remember: bool) {
+        root.open-lan-connection(address, password, remember, false, false, true);
     }
     in-out property <bool> lan-listening;
     in-out property <bool> lan-listen-all: true;
@@ -884,6 +906,7 @@ export component MainWindow inherits Window {
     callback lan-cancel-connect;
     callback lan-prepare-connect(string, bool) -> string;
     callback lan-connect(string, string, string, bool, bool, bool);
+    callback lan-connect-port-forward(string, string, string, bool);
     private property <bool> prompt-password-required: root.lan-open || root.connection-password-required;
     private property <bool> prompt-validating: root.lan-open ? root.lan-connecting : root.connection-validating;
     private property <bool> prompt-pending: root.lan-open ? root.lan-connecting : root.connection-pending;
@@ -899,8 +922,13 @@ export component MainWindow inherits Window {
     function submit-connection-password() {
         if root.lan-open {
             if root.lan-connecting || root.lan-retry-after > 0 || (root.lan-access-password.character-count != 6 && !root.entering-invite) { return; }
-            root.lan-connect(root.lan-remote-address, root.lan-remote-port, root.lan-access-password,
-                !root.entering-invite && root.lan-remember-password, root.lan-view-only, root.lan-file-transfer);
+            if root.lan-port-forward {
+                root.lan-connect-port-forward(root.lan-remote-address, root.lan-remote-port, root.lan-access-password,
+                    !root.entering-invite && root.lan-remember-password);
+            } else {
+                root.lan-connect(root.lan-remote-address, root.lan-remote-port, root.lan-access-password,
+                    !root.entering-invite && root.lan-remember-password, root.lan-view-only, root.lan-file-transfer);
+            }
             root.lan-access-password = "";
         } else { root.connection-submit-password(root.connection-password, !root.entering-invite && root.connection-remember-password); }
     }
@@ -1121,6 +1149,13 @@ export component MainWindow inherits Window {
     in-out property <int> privacy-mode-index: 0;
     in property <bool> lock-on-disconnect-available: false;
     in-out property <bool> lock-on-disconnect-enabled: false;
+    in-out property <int> port-forward-mode: 1;
+    in property <[string]> port-forward-mode-options: [
+        UiStrings.port-forward-mode-disabled,
+        UiStrings.port-forward-mode-loopback,
+        UiStrings.port-forward-mode-lan,
+    ];
+    callback port-forward-mode-changed(int);
     in-out property <bool> trusted-devices-only: false;
     in-out property <bool> trusted-devices-open: false;
     in property <[TrustedDeviceEntry]> trusted-devices;
@@ -1166,8 +1201,10 @@ export component MainWindow inherits Window {
     callback format-remote-id(string) -> string;
     callback connect-requested(string);
     callback file-transfer-requested(string);
+    callback port-forward-requested(string);
     callback recent-connect(string);
     callback recent-file-transfer(string);
+    callback recent-port-forward(string);
     callback recent-view-only(string);
     callback recent-disconnect(string);
     callback recent-edit-alias(string, string);
@@ -2078,25 +2115,13 @@ export component MainWindow inherits Window {
                         : root.lan-mode ? GalleryStrings.texts[87] : "";
                     font-size: 11px; color: root.connection-input-error != "" ? UiTheme.error-text(#be3d42) : WorkbenchStyle.muted-text; wrap: word-wrap;
                 }
-                connect-label-metrics := Text {
-                    visible: false; accessible-role: none;
-                    text: root.connection-pending || root.lan-connecting ? GalleryStrings.texts[56] : UiStrings.connect;
-                    font-size: 13px; font-weight: 600;
-                }
-                file-transfer-label-metrics := Text {
-                    visible: false; accessible-role: none;
-                    text: UiStrings.file-transfer;
-                    font-size: 12px; font-weight: 500;
-                }
                 Rectangle {
                     x: 16px; y: 158px; width: parent.width - 32px; height: 36px;
-                    private property <length> file-full-width: file-transfer-label-metrics.preferred-width + 36px;
-                    private property <bool> show-file-text: self.file-full-width <= 112px
-                        && self.file-full-width + max(136px, connect-label-metrics.preferred-width + 24px) + 8px <= self.width;
-                    private property <length> file-width: self.show-file-text ? self.file-full-width : 42px;
+                    private property <length> icon-action-width: 40px;
+                    private property <length> action-gap: 6px;
                     WorkbenchButton {
                         x: 0px; y: 0px;
-                        width: parent.width - parent.file-width - 8px;
+                        width: parent.width - 2 * parent.icon-action-width - 2 * parent.action-gap;
                         height: parent.height;
                         primary: true;
                         text: root.connection-pending || root.lan-connecting ? GalleryStrings.texts[56] : UiStrings.connect;
@@ -2104,19 +2129,32 @@ export component MainWindow inherits Window {
                         clicked => { root.submit-connection(); }
                     }
                     WorkbenchButton {
-                        x: parent.width - parent.file-width; y: 0px;
-                        width: parent.file-width;
+                        x: parent.width - 2 * parent.icon-action-width - parent.action-gap; y: 0px;
+                        width: parent.icon-action-width;
                         height: parent.height;
                         icon: FontAwesomeIcons.folder-open;
                         icon-size: 13px;
-                        icon-gap: parent.show-file-text ? 6px : 0px;
-                        label-padding: 8px;
-                        text-size: 12px;
-                        text: parent.show-file-text ? UiStrings.file-transfer : "";
+                        icon-gap: 0px;
+                        label-padding: 0px;
+                        text: "";
                         tooltip: UiStrings.file-transfer;
                         tooltip-above: true;
                         enabled: !root.connection-pending && !root.lan-connecting;
                         clicked => { root.submit-file-transfer(); }
+                    }
+                    WorkbenchButton {
+                        x: parent.width - parent.icon-action-width; y: 0px;
+                        width: parent.icon-action-width;
+                        height: parent.height;
+                        icon: FontAwesomeIcons.right-left;
+                        icon-size: 13px;
+                        icon-gap: 0px;
+                        label-padding: 0px;
+                        text: "";
+                        tooltip: UiStrings.port-forwarding;
+                        tooltip-above: true;
+                        enabled: !root.connection-pending && !root.lan-connecting;
+                        clicked => { root.submit-port-forward(); }
                     }
                 }
             }
@@ -2376,6 +2414,7 @@ export component MainWindow inherits Window {
                                 ];
                                 private property <[GalleryMenuItem]> outgoing-actions: [
                                     {label: UiStrings.file-transfer, enabled: true},
+                                    {label: UiStrings.port-forwarding, enabled: true},
                                     {label: GalleryStrings.texts[35], enabled: true},
                                     {label: GalleryStrings.texts[30], enabled: true},
                                     {label: GalleryStrings.texts[251], enabled: true},
@@ -2387,15 +2426,17 @@ export component MainWindow inherits Window {
                                 items: connection.incoming ? self.incoming-actions : self.outgoing-actions;
                                 item-icons: connection.incoming
                                     ? [FontAwesomeIcons.pen, FontAwesomeIcons.trash-can]
-                                    : [FontAwesomeIcons.folder-open, FontAwesomeIcons.pen, FontAwesomeIcons.tags,
+                                    : [FontAwesomeIcons.folder-open, FontAwesomeIcons.right-left, FontAwesomeIcons.pen, FontAwesomeIcons.tags,
                                        FontAwesomeIcons.key, FontAwesomeIcons.lock, FontAwesomeIcons.trash-can];
-                                destructive-index: connection.incoming ? 1 : 5;
+                                destructive-index: connection.incoming ? 1 : 6;
                                 opened => { root.recent-tooltip-visible = false; root.copy-feedback = CopyFeedback.idle; }
                                 selected(action) => {
                                     root.copy-feedback = CopyFeedback.idle;
                                     if !connection.incoming && action == 0 {
                                         root.recent-file-transfer(connection.remote-id);
-                                    } else if (connection.incoming && action == 0) || (!connection.incoming && action == 1) {
+                                    } else if !connection.incoming && action == 1 {
+                                        root.recent-port-forward(connection.remote-id);
+                                    } else if (connection.incoming && action == 0) || (!connection.incoming && action == 2) {
                                         root.alias-remote-id = connection.remote-id;
                                         root.alias-input = connection.display-name;
                                         root.alias-open = true;
@@ -2403,12 +2444,12 @@ export component MainWindow inherits Window {
                                         root.delete-remote-id = connection.remote-id;
                                         root.delete-from-gallery = false;
                                         root.delete-open = true;
-                                    } else if (action == 3 || action == 4) && !connection.incoming {
-                                        root.edit-lock-password = action == 4;
-                                        root.edit-windows-lock = action == 4 && connection.platform == "windows";
+                                    } else if (action == 4 || action == 5) && !connection.incoming {
+                                        root.edit-lock-password = action == 5;
+                                        root.edit-windows-lock = action == 5 && connection.platform == "windows";
                                         root.password-device-name = connection.display-name;
                                         root.password-device-id = connection.remote-id;
-                                    } else if action == 2 && !connection.incoming {
+                                    } else if action == 3 && !connection.incoming {
                                         root.open-device-groups(connection.remote-id, connection.display-name, connection.endpoint);
                                     }
                                 }
@@ -4076,7 +4117,8 @@ export component MainWindow inherits Window {
                         }
                         SettingsGroup {
                             title: GalleryStrings.texts[120];
-                            rows: 6 + (root.privacy-mode-options.length > 0 ? 1 : 0) + (root.mute-local-audio-available ? 1 : 0)
+                            rows: 7 + (root.port-forward-mode == 2 ? 2 : 0)
+                                + (root.privacy-mode-options.length > 0 ? 1 : 0) + (root.mute-local-audio-available ? 1 : 0)
                                 + (root.capture-all-audio-outputs-available ? 1 : 0)
                                 + (root.vb-cable-setup-visible ? 1 : 0)
                                 + (root.mac-permission-settings-visible ? 1 : 0)
@@ -4122,6 +4164,38 @@ export component MainWindow inherits Window {
                             SettingsToggleRow { label: UiStrings.privacy-local-unlock; checked <=> root.privacy-local-unlock-allowed; enabled: root.privacy-setting-available; }
                             SettingsToggleRow { label: UiStrings.lock-on-disconnect; checked <=> root.lock-on-disconnect-enabled; enabled: root.lock-on-disconnect-available; }
                             SettingsToggleRow { label: TrustStrings.only; checked <=> root.trusted-devices-only; }
+                            SettingsHintArea {
+                                hover-changed(show, px, py) => {
+                                    root.update-toggle-hint(UiStrings.port-forward-mode-hint, show, px, py);
+                                }
+                                SettingsRow {
+                                    width: parent.width;
+                                    label: UiStrings.port-forward-mode-label;
+                                    divider: root.port-forward-mode != 2;
+                                    label-reserve: port-forward-select.width + 28px;
+                                    port-forward-select := SettingsSelect {
+                                        x: parent.width - self.width - 12px; y: 4px; width: 196px;
+                                        accessible-label: UiStrings.port-forward-mode-label;
+                                        accessible-description: UiStrings.port-forward-mode-hint;
+                                        model: root.port-forward-mode-options;
+                                        current-index <=> root.port-forward-mode;
+                                        selected(index) => { root.port-forward-mode-changed(index); }
+                                    }
+                                }
+                            }
+                            if root.port-forward-mode == 2: Rectangle {
+                                height: 72px;
+                                Text {
+                                    x: 12px; width: parent.width - 24px; height: 70px;
+                                    color: UiTheme.warning-text(#805b12); font-size: 11px;
+                                    wrap: word-wrap; vertical-alignment: center;
+                                    text: UiStrings.port-forward-lan-warning;
+                                }
+                                SurfaceSeparator {
+                                    x: 12px; y: parent.height - 1px; width: parent.width - 24px; height: 1px;
+                                    outline-color: UiSurface.separator;
+                                }
+                            }
                             SettingsRow {
                                 label: TrustStrings.title; divider: root.mac-permission-settings-visible || root.portable-service-settings-visible;
                                 SettingsButton {

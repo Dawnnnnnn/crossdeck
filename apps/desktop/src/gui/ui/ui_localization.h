@@ -153,8 +153,22 @@ inline int ApplyMainWindowStrings(
       Text(localization::local_id_copied_to_clipboard[language]));
   strings.set_connect(Text(localization::connect[language]));
   strings.set_file_transfer(Text(localization::Literal("文件传输", language)));
+  strings.set_port_forwarding(Text(localization::Literal("端口转发", language)));
   strings.set_open_remote_desktop(Text(localization::Literal("打开远程桌面", language)));
   strings.set_send_file(Text(localization::Literal("发送文件", language)));
+  strings.set_port_forward_mode_label(Text(localization::Literal("端口转发", language)));
+  strings.set_port_forward_mode_hint(Text(localization::Literal(
+      "允许已鉴权的控制端通过安全 TCP 隧道访问本机端口服务。", language)));
+  strings.set_port_forward_mode_disabled(Text(localization::Literal("未开启", language)));
+  strings.set_port_forward_mode_loopback(Text(localization::Literal("仅本机 (127.0.0.1)", language)));
+  strings.set_port_forward_mode_lan(Text(localization::Literal("本机与局域网", language)));
+  strings.set_port_forward_lan_warning(Text(localization::Literal(
+      "局域网模式允许远端控制端访问本机所在局域网内的其他设备，请仅在需要时开启。", language)));
+  window->set_port_forward_mode_options(
+      std::make_shared<slint::VectorModel<slint::SharedString>>(std::vector{
+          Text(localization::Literal("未开启", language)),
+          Text(localization::Literal("仅本机 (127.0.0.1)", language)),
+          Text(localization::Literal("本机与局域网", language))}));
   strings.set_settings(Text(localization::settings[language]));
   strings.set_about(Text(localization::about[language]));
   strings.set_sponsorship_title(Text(localization::sponsorship_title[language]));
@@ -439,6 +453,7 @@ inline int ApplyStreamWindowStrings(
   strings.set_clipboard_global_off(Text(localization::Literal("请先在设置中开启剪贴板同步", language)));
   strings.set_mute(Text(localization::mute[language]));
   strings.set_select_file(Text(localization::select_file[language]));
+  strings.set_port_forwarding(Text(localization::Literal("端口转发", language)));
   strings.set_show_stats(
       Text(localization::show_net_traffic_stats[language]));
   strings.set_hide_stats(
@@ -504,6 +519,59 @@ inline int ApplyStreamWindowStrings(
   strings.set_stats_route_relay_udp(pick_label("UDP中继", "UDP中繼", "UDP Relay"));
   strings.set_stats_route_relay_tcp(pick_label("TCP中继", "TCP中繼", "TCP Relay"));
   strings.set_stats_route_repunch(pick_label("重打洞", "重打洞", "Re-punch"));
+  return language;
+}
+
+inline int ApplyPortForwardingWindowStrings(
+    const slint::ComponentHandle<ui::PortForwardingWindow>& window,
+    int language_index) {
+  const int language =
+      localization::detail::ClampLanguageIndex(language_index);
+  ui::PortForwardingStrings strings{};
+  strings.title = Text(localization::Literal("端口转发", language));
+  strings.open_desktop = Text(localization::Literal("打开远程桌面", language));
+  strings.open_file_transfer = Text(localization::Literal("文件传输", language));
+  strings.presets_label = Text(localization::Literal("常用预设", language));
+  strings.preset_ssh = Text("SSH (22)");
+  strings.preset_rdp = Text("RDP (3389)");
+  strings.preset_http = Text("HTTP (80)");
+  strings.preset_https = Text("HTTPS (443)");
+  strings.preset_web = Text("Web (8080)");
+  strings.local_port_label = Text(localization::Literal("本地端口", language));
+  strings.local_port_placeholder = Text(localization::Literal("自动 (0)", language));
+  strings.remote_host_label = Text(localization::Literal("远端主机", language));
+  strings.remote_port_label = Text(localization::Literal("远端端口", language));
+  strings.rule_name_label = Text(localization::Literal("备注（可选）", language));
+  strings.rule_name_placeholder = Text(localization::Literal("例如 SSH", language));
+  strings.ssh_user_label = Text(localization::Literal("SSH 用户名（可选）", language));
+  strings.ssh_user_placeholder = Text(localization::Literal("例如 root", language));
+  strings.auto_start_label = Text(localization::Literal("连接时自动启动", language));
+  strings.add_and_start = Text(localization::Literal("添加并启动", language));
+  strings.loopback_bind_hint = Text(localization::Literal("本地监听仅绑定 127.0.0.1。", language));
+  strings.lan_targets_disabled_hint =
+      Text(localization::Literal("远端当前仅允许转发至本机 127.0.0.1。", language));
+  strings.status_listening = Text(localization::Literal("监听中", language));
+  strings.status_stopped = Text(localization::Literal("已停止", language));
+  strings.status_error = Text(localization::Literal("异常", language));
+  strings.connections_suffix = Text(localization::Literal("活跃连接", language));
+  strings.copy_ssh = Text(localization::Literal("复制 SSH", language));
+  strings.copy_address = Text(localization::Literal("复制地址", language));
+  strings.copied = Text(localization::Literal("已复制", language));
+  strings.open_terminal = Text(localization::Literal("打开终端", language));
+  strings.start_rule = Text(localization::Literal("启动", language));
+  strings.stop_rule = Text(localization::Literal("停止", language));
+  strings.delete_rule = Text(localization::Literal("删除", language));
+  strings.empty_title = Text(localization::Literal("暂无端口转发规则", language));
+  strings.empty_hint = Text(localization::Literal(
+      "点击上方预设或填写本地与远端端口即可开始转发。", language));
+  strings.policy_disabled_notice =
+      Text(localization::Literal("被控端已关闭端口转发功能。", language));
+  strings.unsupported_notice =
+      Text(localization::Literal("当前远端版本不支持端口转发。", language));
+  strings.disconnected_notice =
+      Text(localization::Literal("连接已断开，请重新连接以继续端口转发。", language));
+  strings.rules_section_title = Text(localization::Literal("转发规则", language));
+  window->set_strings(strings);
   return language;
 }
 
