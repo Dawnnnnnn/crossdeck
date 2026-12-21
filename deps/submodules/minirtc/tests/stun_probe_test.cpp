@@ -18,8 +18,10 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1799,6 +1801,98 @@ void TestDnsPoisoningAndEcmp16Pool() {
   std::cout << "[PASS] TestDnsPoisoningAndEcmp16Pool\n";
 }
 
+void TestProbeStunConcurrentMultiPortEcmpDiscovery() {
+  // 1. Symmetric CGNAT with a 4-IP egress pool behind a firewall where only 2
+  //    STUN servers respond (+ 2 silent servers): multi-port ECMP burst in
+  //    ProbeStunConcurrent must reveal all 4 public IPs without touching
+  //    observations.size() (which stays 2).
+  {
+    const std::array<std::string, 4> pool = {
+        "198.51.100.26", "198.51.100.52", "198.51.100.189", "198.51.100.213"};
+    std::mutex mu;
+    std::map<uint16_t, size_t> port_to_slot;
+    size_t next_slot = 0;
+    auto assign_ip = [&](uint16_t client_port, size_t server_bias) {
+      std::lock_guard<std::mutex> lock(mu);
+      auto it = port_to_slot.find(client_port);
+      if (it == port_to_slot.end()) {
+        it = port_to_slot.emplace(client_port, next_slot++).first;
+      }
+      return pool[(it->second + server_bias) % pool.size()];
+    };
+
+    MockUdpStunServer s1([&](const MockUdpStunServer::Request& req) {
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = assign_ip(req.peer_port, 0);
+      rep.mapped_port = static_cast<uint16_t>(30000 + (req.peer_port % 1000));
+      return rep;
+    });
+    MockUdpStunServer s2([&](const MockUdpStunServer::Request& req) {
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = assign_ip(req.peer_port, 1);
+      rep.mapped_port = static_cast<uint16_t>(40000 + (req.peer_port % 1000));
+      return rep;
+    });
+    MockUdpStunServer silent1([](const MockUdpStunServer::Request&) {
+      return MockUdpStunServer::Reply{};
+    });
+    MockUdpStunServer silent2([](const MockUdpStunServer::Request&) {
+      return MockUdpStunServer::Reply{};
+    });
+
+    const auto res = ProbeStunConcurrent(
+        {{"127.0.0.1", s1.primary_port()},
+         {"127.0.0.1", s2.primary_port()},
+         {"127.0.0.1", silent1.primary_port()},
+         {"127.0.0.1", silent2.primary_port()}},
+        "127.0.0.1", 600, 3);
+    assert(res.udp_reachable);
+    assert(res.mapping_varies_by_dest);
+    assert(res.observations.size() == 2);
+    std::set<std::string> all_discovered;
+    all_discovered.insert(res.best_mapped.ip);
+    for (const auto& ip : res.extra_ips) all_discovered.insert(ip);
+    assert(all_discovered.size() == 4);
+    for (const auto& expected : pool) {
+      assert(all_discovered.count(expected) == 1);
+    }
+  }
+
+  // 2. Normal Cone NAT (mapping_varies_by_dest == false) must NOT trigger any
+  //    extra multi-port STUN requests (zero overhead).
+  {
+    std::atomic<int> hits1{0};
+    std::atomic<int> hits2{0};
+    MockUdpStunServer c1([&](const MockUdpStunServer::Request&) {
+      hits1.fetch_add(1);
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = "203.0.113.40";
+      rep.mapped_port = 52222;
+      return rep;
+    });
+    MockUdpStunServer c2([&](const MockUdpStunServer::Request&) {
+      hits2.fetch_add(1);
+      MockUdpStunServer::Reply rep;
+      rep.send = true;
+      rep.mapped_ip = "203.0.113.40";
+      rep.mapped_port = 52222;
+      return rep;
+    });
+    const auto cone_res = ProbeStunConcurrent(
+        {{"127.0.0.1", c1.primary_port()}, {"127.0.0.1", c2.primary_port()}},
+        "127.0.0.1", 500, 2);
+    assert(cone_res.udp_reachable);
+    assert(!cone_res.mapping_varies_by_dest);
+    assert(cone_res.extra_ips.empty());
+    assert(hits1.load() == 1 && hits2.load() == 1);
+  }
+
+  std::cout << "[PASS] TestProbeStunConcurrentMultiPortEcmpDiscovery\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1813,6 +1907,7 @@ int main() {
   TestProbeCaptivePortal();
   TestComputeNatDepthFromHops();
   TestDnsPoisoningAndEcmp16Pool();
+  TestProbeStunConcurrentMultiPortEcmpDiscovery();
   std::cout << "ALL STUN PROBE TESTS PASSED!\n";
   return 0;
 }

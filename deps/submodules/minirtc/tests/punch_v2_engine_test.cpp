@@ -1728,6 +1728,97 @@ void TestHighDensityWeightedEgressWaveRerollAimdAndStickiness() {
   assert(true_m3.linear && true_m3.step == 2);
 }
 
+void TestConnectedTransientMultiNicPrflxAndUniformDecay() {
+  // 1. Transient CONNECTED during established relay must wait (Pending) up to
+  //    3000ms instead of failing immediately with reason=resources.
+  {
+    int64_t wait_start = 0;
+    assert(PunchRuntime::ShouldWaitPrepareConnectedState(
+        /*standalone=*/false, /*relay_established=*/true,
+        NICE_COMPONENT_STATE_CONNECTED, 10000, wait_start));
+    assert(wait_start == 10000);
+    assert(PunchRuntime::ShouldWaitPrepareConnectedState(
+        false, true, NICE_COMPONENT_STATE_CONNECTED, 12999, wait_start));
+    assert(!PunchRuntime::ShouldWaitPrepareConnectedState(
+        false, true, NICE_COMPONENT_STATE_CONNECTED, 13000, wait_start));
+    // Returning to READY clears wait_start and allows immediate open.
+    assert(!PunchRuntime::ShouldWaitPrepareConnectedState(
+        false, true, NICE_COMPONENT_STATE_READY, 13010, wait_start));
+    assert(wait_start == 0);
+    // Standalone never waits on CONNECTED.
+    assert(!PunchRuntime::ShouldWaitPrepareConnectedState(
+        true, true, NICE_COMPONENT_STATE_CONNECTED, 14000, wait_start));
+    // Pre-relay CONNECTED preserves legacy wait without 3s cap.
+    assert(PunchRuntime::ShouldWaitPrepareConnectedState(
+        false, false, NICE_COMPONENT_STATE_CONNECTED, 20000, wait_start));
+    assert(PunchRuntime::ShouldWaitPrepareConnectedState(
+        false, false, NICE_COMPONENT_STATE_CONNECTED, 30000, wait_start));
+  }
+
+  // 2. Multi-NIC peers still merge STUN-authenticated PRFLX and primary-NIC
+  //    TCP STUN egress IPs while rejecting other-NIC, SRFLX, private,
+  //    loopback, metadata, and wrong-family IPs.
+  {
+    std::vector<std::string> peer_ips = {"198.51.100.26"};
+    const std::vector<std::string> prflx = {
+        "198.51.100.213", "203.0.113.99", "192.168.1.5", "169.254.169.254",
+        "127.0.0.1", "2001:db8::1"};
+    const std::vector<std::string> srflx = {"198.51.100.250"};
+    const std::vector<std::string> tcp = {"198.51.100.189", "203.0.113.52",
+                                          "203.0.113.99", "10.0.0.8"};
+    const std::set<std::string> other_nic = {"203.0.113.99"};
+    const size_t added = PunchRuntime::MergeDiscoveredPeerIps(
+        peer_ips, prflx, srflx, tcp, other_nic, /*peer_family=*/4,
+        /*remote_is_multi_nic=*/true, /*allow_tcp_ips=*/true, /*max_ips=*/16);
+    assert(added == 3);
+    assert(peer_ips.size() == 4);
+    assert(peer_ips[0] == "198.51.100.26");
+    assert(peer_ips[1] == "198.51.100.213");
+    assert(peer_ips[2] == "198.51.100.189");
+    assert(peer_ips[3] == "203.0.113.52");
+
+    // Secondary NIC pair (allow_tcp_ips=false) must NOT absorb primary TCP IPs,
+    // while single-NIC peers (remote_is_multi_nic=false) still merge SRFLX.
+    std::vector<std::string> sec_ips = {"203.0.113.99"};
+    const size_t sec_added = PunchRuntime::MergeDiscoveredPeerIps(
+        sec_ips, {"198.51.100.213"}, srflx, tcp, {"198.51.100.26"}, 4,
+        /*remote_is_multi_nic=*/true, /*allow_tcp_ips=*/false, 16);
+    assert(sec_added == 1);
+    assert(sec_ips.size() == 2 && sec_ips[1] == "198.51.100.213");
+
+    std::vector<std::string> single_ips = {"198.51.100.26"};
+    const size_t single_added = PunchRuntime::MergeDiscoveredPeerIps(
+        single_ips, {}, srflx, {}, {}, 4, /*remote_is_multi_nic=*/false,
+        /*allow_tcp_ips=*/false, 16);
+    assert(single_added == 1 && single_ips.back() == "198.51.100.250");
+  }
+
+  // 3. Adaptive weight decay: uniform_mode=true distributes 1:1 across all
+  //    egress IPs and covers every port on every IP without starvation.
+  {
+    size_t weighted_slot = 0;
+    size_t primary_cursor = 0;
+    size_t secondary_cursor = 0;
+    std::array<std::set<size_t>, 4> ports_by_ip;
+    size_t counts[4] = {0, 0, 0, 0};
+    size_t waves = 0;
+    for (size_t i = 0; i < 4 * 64; ++i) {
+      const auto slot = PunchRuntime::SelectAnchorWeightedTarget(
+          /*ip_count=*/4, /*port_count=*/64, weighted_slot, primary_cursor,
+          secondary_cursor, /*uniform_mode=*/true);
+      assert(slot.ip_index < 4);
+      ++counts[slot.ip_index];
+      ports_by_ip[slot.ip_index].insert(slot.port_index);
+      if (slot.primary_wave_completed) ++waves;
+    }
+    assert(waves == 1);
+    for (size_t ip = 0; ip < 4; ++ip) {
+      assert(counts[ip] == 64);
+      assert(ports_by_ip[ip].size() == 64);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1750,6 +1841,7 @@ int main() {
   TestPunchV2SecurityIpFiltering();
   TestFastUpgradeSingleStunPenaltyPbaBlockAndLegacyCompat();
   TestHighDensityWeightedEgressWaveRerollAimdAndStickiness();
+  TestConnectedTransientMultiNicPrflxAndUniformDecay();
   std::cout << "punch_v2_engine_test: ALL PASSED\n";
   return 0;
 }

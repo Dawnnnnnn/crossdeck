@@ -2793,6 +2793,144 @@ ConcurrentStunProbeResult ProbeStunConcurrent(
         result.extra_ips.push_back(obs.mapped.ip);
       }
     }
+
+    // Multi-port ECMP egress discovery burst: when behind a symmetric/multi-
+    // egress CGNAT with few reachable STUN servers (e.g. only 2 responding
+    // through a corporate firewall), probing from a single source port can
+    // uncover at most 2 egress IPs. Fire 1 fast parallel burst across up to 4
+    // fresh ephemeral sockets to the lowest-RTT already-responsive servers so
+    // the full carrier CGNAT egress IP pool is revealed in ~1 RTT (~35-220ms),
+    // with zero overhead on normal Cone NATs.
+    if ((result.mapping_varies_by_dest || !result.extra_ips.empty()) &&
+        result.observations.size() <= 4u && result.extra_ips.size() < 15u &&
+        !IsCancelled(cancel)) {
+      std::vector<size_t> fast_target_indices;
+      for (size_t i = 0; i < targets.size(); ++i) {
+        if (targets[i].responded) fast_target_indices.push_back(i);
+      }
+      if (!fast_target_indices.empty()) {
+        const size_t use_targets =
+            std::min<size_t>(fast_target_indices.size(), 2u);
+        constexpr size_t kExtraSockets = 4u;
+        std::vector<ScopedSocket> ecmp_socks;
+        ecmp_socks.reserve(kExtraSockets);
+        std::unordered_map<std::array<uint8_t, 12>, size_t, TxIdHash>
+            ecmp_tx_map;
+        size_t ecmp_expected = 0;
+        for (size_t s = 0; s < kExtraSockets; ++s) {
+          ScopedSocket es = CreateBoundUdpSocket(socket_family, local_ip, 0);
+          if (!es.valid()) continue;
+          const size_t s_idx = ecmp_socks.size();
+          for (size_t t = 0; t < use_targets; ++t) {
+            const auto& tgt = targets[fast_target_indices[t]];
+            const auto tx_id = GenerateTxId();
+            const auto req = BuildStunBindingRequest(tx_id, false, false);
+            if (req.empty()) continue;
+            const auto sent = sendto(
+                es.get(), reinterpret_cast<const char*>(req.data()),
+#ifdef _WIN32
+                static_cast<int>(req.size()),
+#else
+                req.size(),
+#endif
+                0, reinterpret_cast<const sockaddr*>(&tgt.resolved.addr),
+                tgt.resolved.len);
+            if (sent >= 0 && static_cast<size_t>(sent) == req.size()) {
+              ecmp_tx_map.emplace(tx_id, s_idx);
+              ++ecmp_expected;
+            }
+          }
+          ecmp_socks.push_back(std::move(es));
+        }
+
+        if (!ecmp_socks.empty() && ecmp_expected > 0) {
+          const uint32_t ecmp_budget_ms = std::clamp<uint32_t>(
+              max_observed_rtt_ms * 3u, 80u, 220u);
+          const auto ecmp_deadline =
+              Clock::now() + std::chrono::milliseconds(ecmp_budget_ms);
+          size_t ecmp_received = 0;
+          while (!IsCancelled(cancel) && ecmp_received < ecmp_expected &&
+                 result.extra_ips.size() < 15u) {
+            const auto now_ecmp = Clock::now();
+            if (now_ecmp >= ecmp_deadline) break;
+            const auto rem_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    ecmp_deadline - now_ecmp)
+                    .count();
+            const int wait_ms = static_cast<int>(
+                std::min<int64_t>(std::max<int64_t>(rem_ms, 1), 40));
+#ifdef _WIN32
+            std::vector<WSAPOLLFD> pfds(ecmp_socks.size());
+            for (size_t i = 0; i < ecmp_socks.size(); ++i) {
+              pfds[i].fd = ecmp_socks[i].get();
+              pfds[i].events = POLLIN;
+              pfds[i].revents = 0;
+            }
+            const int pr = WSAPoll(
+                pfds.data(), static_cast<ULONG>(pfds.size()), wait_ms);
+#else
+            std::vector<struct pollfd> pfds(ecmp_socks.size());
+            for (size_t i = 0; i < ecmp_socks.size(); ++i) {
+              pfds[i].fd = ecmp_socks[i].get();
+              pfds[i].events = POLLIN;
+              pfds[i].revents = 0;
+            }
+            const int pr = poll(pfds.data(), pfds.size(), wait_ms);
+#endif
+            if (pr < 0) {
+#ifndef _WIN32
+              if (LastSocketError() == EINTR) continue;
+#endif
+              break;
+            }
+            if (pr == 0) continue;
+
+            for (size_t i = 0; i < ecmp_socks.size(); ++i) {
+              if ((pfds[i].revents & POLLIN) == 0) continue;
+              while (!IsCancelled(cancel)) {
+                sockaddr_storage from{};
+                socklen_t from_len = static_cast<socklen_t>(sizeof(from));
+                const auto n = recvfrom(
+                    ecmp_socks[i].get(),
+                    reinterpret_cast<char*>(recv_buf.data()),
+#ifdef _WIN32
+                    static_cast<int>(recv_buf.size()),
+#else
+                    recv_buf.size(),
+#endif
+                    0, reinterpret_cast<sockaddr*>(&from), &from_len);
+                if (n < 0) {
+                  const int err = LastSocketError();
+                  if (IsWouldBlock(err)) break;
+                  if (IsTransientUdpRecvError(err)) continue;
+                  break;
+                }
+                if (static_cast<size_t>(n) < kStunHeaderSize) continue;
+                std::array<uint8_t, 12> resp_tx_id{};
+                std::memcpy(resp_tx_id.data(), recv_buf.data() + 8,
+                            resp_tx_id.size());
+                const auto it = ecmp_tx_map.find(resp_tx_id);
+                if (it == ecmp_tx_map.end() || it->second != i) continue;
+                StunMappedAddress mapped;
+                if (!ParseStunBindingResponse(recv_buf.data(),
+                                              static_cast<size_t>(n),
+                                              resp_tx_id, mapped)) {
+                  continue;
+                }
+                ecmp_tx_map.erase(it);
+                ++ecmp_received;
+                if (!mapped.ip.empty() &&
+                    IsPublicAddressForPunch(mapped.ip) &&
+                    result.extra_ips.size() < 15u &&
+                    seen_ips.insert(mapped.ip).second) {
+                  result.extra_ips.push_back(mapped.ip);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   return finish();

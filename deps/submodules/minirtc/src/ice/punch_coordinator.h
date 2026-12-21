@@ -87,6 +87,8 @@ class PunchNegotiation {
   uint32_t next_sequence_ = 1, attempts_ = 0, limit_ = 48, retries_ = 0;
   int64_t deadline_ = 0, retry_at_ = 0;
   int64_t stable_prepare_after_ms_ = 0;
+  int64_t hello_timeout_at_ms_ = 0;
+  int64_t remote_hello_rx_ms_ = -1;
   int64_t hello_sent_ms_ = -1;
   int64_t prepare_sent_ms_ = -1;
   int64_t ready_sent_ms_ = -1;

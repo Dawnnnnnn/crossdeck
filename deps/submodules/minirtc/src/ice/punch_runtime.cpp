@@ -131,7 +131,7 @@ bool PunchRuntime::peer_udp_blocked() const {
 
 PunchRuntime::AnchorTargetSlot PunchRuntime::SelectAnchorWeightedTarget(
     size_t ip_count, size_t port_count, size_t& weighted_slot,
-    size_t& primary_port_cursor, size_t& secondary_cursor) {
+    size_t& primary_port_cursor, size_t& secondary_cursor, bool uniform_mode) {
   AnchorTargetSlot res{};
   if (ip_count == 0 || port_count == 0) return res;
   if (ip_count == 1) {
@@ -141,6 +141,26 @@ PunchRuntime::AnchorTargetSlot PunchRuntime::SelectAnchorWeightedTarget(
     if (primary_port_cursor >= port_count) {
       primary_port_cursor = 0;
       res.primary_wave_completed = true;
+    }
+    return res;
+  }
+  if (uniform_mode) {
+    // 1:1 uniform round-robin across all peer egress IPs after initial 3:1
+    // waves see zero hits, preventing a rotated/stale cached preferred egress
+    // IP at index 0 from starving active carrier CGNAT egress IPs.
+    const size_t slot = weighted_slot++;
+    res.ip_index = slot % ip_count;
+    if (res.ip_index == 0) {
+      res.port_index = primary_port_cursor % port_count;
+      ++primary_port_cursor;
+      if (primary_port_cursor >= port_count) {
+        primary_port_cursor = 0;
+        res.primary_wave_completed = true;
+      }
+    } else {
+      const size_t sec_ips = ip_count - 1u;
+      res.port_index = (secondary_cursor / sec_ips) % port_count;
+      ++secondary_cursor;
     }
     return res;
   }
@@ -162,6 +182,91 @@ PunchRuntime::AnchorTargetSlot PunchRuntime::SelectAnchorWeightedTarget(
     ++secondary_cursor;
   }
   return res;
+}
+
+bool PunchRuntime::ShouldWaitPrepareConnectedState(
+    bool standalone, bool relay_established, NiceComponentState state,
+    int64_t now_ms, int64_t& wait_start_ms) {
+  constexpr int64_t kRelayConnectedWaitCapMs = 3000;
+  if (standalone || state != NICE_COMPONENT_STATE_CONNECTED) {
+    wait_start_ms = 0;
+    return false;
+  }
+  if (!relay_established) {
+    return true;
+  }
+  if (wait_start_ms == 0) {
+    wait_start_ms = now_ms;
+    return true;
+  }
+  return (now_ms - wait_start_ms) < kRelayConnectedWaitCapMs;
+}
+
+size_t PunchRuntime::MergeDiscoveredPeerIps(
+    std::vector<std::string>& peer_ips,
+    const std::vector<std::string>& prflx_ips,
+    const std::vector<std::string>& srflx_ips,
+    const std::vector<std::string>& tcp_ips,
+    const std::set<std::string>& other_nic_public_ips, uint8_t peer_family,
+    bool remote_is_multi_nic, bool allow_tcp_ips, size_t max_ips) {
+  size_t added = 0;
+  auto try_add = [&](const std::string& ip) {
+    if (peer_ips.size() >= max_ips || ip.empty()) return;
+    if (!IsPublicAddressForPunch(ip)) return;
+    if (peer_family != 0 && DetectIpFamily(ip) != peer_family) return;
+    if (other_nic_public_ips.count(ip) != 0) return;
+    if (std::find(peer_ips.begin(), peer_ips.end(), ip) != peer_ips.end()) {
+      return;
+    }
+    peer_ips.push_back(ip);
+    ++added;
+  };
+  // Always merge STUN-authenticated PRFLX public IPs even on multi-NIC peers:
+  // libnice literally received UDP traffic from this egress IP on this session.
+  for (const auto& ip : prflx_ips) try_add(ip);
+  // Merge TCP STUN egress IPs advertised on the peer's primary NIC.
+  if (allow_tcp_ips) {
+    for (const auto& ip : tcp_ips) try_add(ip);
+  }
+  // Keep SRFLX candidate merging scoped to single-NIC ECMP peers so separate
+  // NICs' SRFLX addresses remain isolated to their own candidate pairs.
+  if (!remote_is_multi_nic) {
+    for (const auto& ip : srflx_ips) try_add(ip);
+  }
+  return added;
+}
+
+bool PunchRuntime::ObserveRemotePrflxIp(const std::string& ip) {
+  if (stopped_ || !v2_plan_ || peer_ip_.empty() || ip.empty() ||
+      peer_ips_.size() >= 16u) {
+    return false;
+  }
+  const uint8_t peer_family = DetectIpFamily(peer_ip_);
+  if (!IsPublicAddressForPunch(ip) ||
+      (peer_family != 0 && DetectIpFamily(ip) != peer_family) ||
+      other_nic_public_ips_.count(ip) != 0) {
+    return false;
+  }
+  if (std::find(peer_ips_.begin(), peer_ips_.end(), ip) != peer_ips_.end()) {
+    return false;
+  }
+  if (nice_agent_punch_get_v2_abi() >= 3) {
+    NiceAddress allow_addr = Address(ip, 0);
+    if (!nice_agent_punch_allow_peer_ip(agent_, stream_, 1, &allow_addr)) {
+      return false;
+    }
+  }
+  peer_ips_.push_back(ip);
+  ++dynamic_peer_ips_learned_;
+  {
+    std::lock_guard<std::mutex> lock(diag_mutex_);
+    diag_.multi_egress_ip_count = static_cast<uint32_t>(peer_ips_.size());
+  }
+  LOG_INFO(
+      "ICE punch v2 session={:016x} event=prflx-peer-ip-merged ip={} "
+      "total_ips={}",
+      log_id_, ip, peer_ips_.size());
+  return true;
 }
 
 int64_t PunchRuntime::ComputeAnchorWaveRerollDelayMs(uint32_t control_rtt_ms) {
@@ -573,6 +678,7 @@ bool PunchRuntime::Prepare(const Json& p) {
     excluded_ports_.insert(ports_.begin(), ports_.end());
   }
   prepare_socket_count_ = pool_ ? agreed_.sockets() : 1;
+  prepare_connected_wait_start_ms_ = 0;
   {
     std::lock_guard<std::mutex> lock(diag_mutex_);
     diag_.strategy = stable_pair_ ? "cone-cone-v1" : "cone-sym-v1";
@@ -698,11 +804,13 @@ bool PunchRuntime::PrepareV2(const Json& p) {
       }
     }
   }
+  other_nic_public_ips_ = other_nic_public_ips;
   bool known_ip = false;
   bool has_any_remote_candidate = false;
   std::set<std::string> udp_remote_candidate_ips;
   std::set<std::string> remote_host_ips;
-  std::vector<std::string> discovered_remote_ips;
+  std::vector<std::string> discovered_prflx_ips;
+  std::vector<std::string> discovered_srflx_ips;
   GSList* remote = nice_agent_get_remote_candidates(agent_, stream_, 1);
   for (auto* i = remote; i; i = i->next) {
     has_any_remote_candidate = true;
@@ -722,13 +830,20 @@ bool PunchRuntime::PrepareV2(const Json& p) {
         known_remote_ports_.insert(rp);
         excluded_ports_.insert(rp);
       }
-      if ((c->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE ||
-           c->type == NICE_CANDIDATE_TYPE_PEER_REFLEXIVE) &&
+      if (c->type == NICE_CANDIDATE_TYPE_PEER_REFLEXIVE &&
           IsPublicAddressForPunch(cip) && DetectIpFamily(cip) == peer_family &&
           other_nic_public_ips.count(cip) == 0 &&
-          std::find(discovered_remote_ips.begin(), discovered_remote_ips.end(),
-                    cip) == discovered_remote_ips.end()) {
-        discovered_remote_ips.push_back(cip);
+          std::find(discovered_prflx_ips.begin(), discovered_prflx_ips.end(),
+                    cip) == discovered_prflx_ips.end()) {
+        discovered_prflx_ips.push_back(cip);
+      } else if (c->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE &&
+                 IsPublicAddressForPunch(cip) &&
+                 DetectIpFamily(cip) == peer_family &&
+                 other_nic_public_ips.count(cip) == 0 &&
+                 std::find(discovered_srflx_ips.begin(),
+                           discovered_srflx_ips.end(),
+                           cip) == discovered_srflx_ips.end()) {
+        discovered_srflx_ips.push_back(cip);
       }
     }
   }
@@ -746,15 +861,34 @@ bool PunchRuntime::PrepareV2(const Json& p) {
   const bool remote_is_multi_nic =
       IsV2Hello(remote_hello_) &&
       (remote_host_ips.size() > 1 || !other_nic_public_ips.empty());
-  if (!remote_is_multi_nic) {
-    for (const auto& dip : discovered_remote_ips) {
-      if (peer_ips_.size() >= 16) break;
-      if (std::find(peer_ips_.begin(), peer_ips_.end(), dip) ==
-          peer_ips_.end()) {
-        peer_ips_.push_back(dip);
+  std::vector<std::string> remote_tcp_ips;
+  bool allow_remote_tcp_ips = false;
+  if (IsV2Hello(remote_hello_) && remote_hello_.contains("tcp") &&
+      remote_hello_["tcp"].is_object()) {
+    bool is_remote_primary_nic = true;
+    if (!remote_local_ip.empty() && remote_hello_.contains("candidates") &&
+        remote_hello_["candidates"].is_array() &&
+        !remote_hello_["candidates"].empty()) {
+      const std::string primary_remote_local =
+          remote_hello_["candidates"][0].value("local_ip", std::string{});
+      is_remote_primary_nic = primary_remote_local.empty() ||
+                              primary_remote_local == remote_local_ip;
+    }
+    if (is_remote_primary_nic) {
+      allow_remote_tcp_ips = true;
+      const auto& tcp = remote_hello_["tcp"];
+      const std::string tip = tcp.value("ip", std::string{});
+      if (!tip.empty()) remote_tcp_ips.push_back(tip);
+      if (tcp.contains("extra_ips") && tcp["extra_ips"].is_array()) {
+        for (const auto& item : tcp["extra_ips"]) {
+          if (item.is_string()) remote_tcp_ips.push_back(item.get<std::string>());
+        }
       }
     }
   }
+  MergeDiscoveredPeerIps(peer_ips_, discovered_prflx_ips, discovered_srflx_ips,
+                         remote_tcp_ips, other_nic_public_ips, peer_family,
+                         remote_is_multi_nic, allow_remote_tcp_ips, 16u);
   if (nice_agent_punch_get_v2_abi() >= 3) {
     for (const auto& pip : peer_ips_) {
       // Only consume libnice's 16-slot dynamic allowlist for validated public
@@ -947,6 +1081,8 @@ bool PunchRuntime::PrepareV2(const Json& p) {
   anchor_secondary_cursor_ = 0;
   anchor_waves_completed_ = 0;
   anchor_wave_completed_at_ms_ = 0;
+  anchor_uniform_egress_logged_ = false;
+  prepare_connected_wait_start_ms_ = 0;
 
   prepare_socket_count_ = fullcone_probe_active_ ? 1u : v2_desired_sockets_;
   {
@@ -996,9 +1132,10 @@ PunchNegotiation::Preparation PunchRuntime::PrepareBatch() {
       return Result::Failed;
     }
   }
-  if (!standalone_ && !relay_established_ &&
-      nice_agent_get_component_state(agent_, stream_, 1) ==
-          NICE_COMPONENT_STATE_CONNECTED) {
+  if (ShouldWaitPrepareConnectedState(
+          standalone_, relay_established_,
+          nice_agent_get_component_state(agent_, stream_, 1), now,
+          prepare_connected_wait_start_ms_)) {
     return Result::Pending;
   }
   uint32_t opened = 0;
@@ -1487,11 +1624,13 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
         }
       }
     }
+    other_nic_public_ips_ = other_nic_public_ips;
     known_remote_ports_.clear();
     anchor_reroll_excluded_.clear();
     std::set<std::string> udp_remote_ips;
     std::set<std::string> remote_host_ips;
-    std::vector<std::string> discovered_remote_ips;
+    std::vector<std::string> discovered_prflx_ips;
+    std::vector<std::string> discovered_srflx_ips;
     GSList* remote = nice_agent_get_remote_candidates(agent_, stream_, 1);
     for (auto* i = remote; i; i = i->next) {
       const auto* c = static_cast<NiceCandidate*>(i->data);
@@ -1507,15 +1646,21 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
             peer_ips_.end()) {
           known_remote_ports_.insert(nice_address_get_port(&c->addr));
         }
-        if ((c->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE ||
-             c->type == NICE_CANDIDATE_TYPE_PEER_REFLEXIVE) &&
+        if (c->type == NICE_CANDIDATE_TYPE_PEER_REFLEXIVE &&
             IsPublicAddressForPunch(cip) &&
             DetectIpFamily(cip) == peer_family &&
             other_nic_public_ips.count(cip) == 0 &&
-            std::find(discovered_remote_ips.begin(),
-                      discovered_remote_ips.end(),
-                      cip) == discovered_remote_ips.end()) {
-          discovered_remote_ips.push_back(cip);
+            std::find(discovered_prflx_ips.begin(), discovered_prflx_ips.end(),
+                      cip) == discovered_prflx_ips.end()) {
+          discovered_prflx_ips.push_back(cip);
+        } else if (c->type == NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE &&
+                   IsPublicAddressForPunch(cip) &&
+                   DetectIpFamily(cip) == peer_family &&
+                   other_nic_public_ips.count(cip) == 0 &&
+                   std::find(discovered_srflx_ips.begin(),
+                             discovered_srflx_ips.end(),
+                             cip) == discovered_srflx_ips.end()) {
+          discovered_srflx_ips.push_back(cip);
         }
       }
     }
@@ -1524,15 +1669,38 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
     const bool remote_is_multi_nic =
         IsV2Hello(remote_hello_) &&
         (remote_host_ips.size() > 1 || !other_nic_public_ips.empty());
-    if (!remote_is_multi_nic) {
-      for (const auto& dip : discovered_remote_ips) {
-        if (peer_ips_.size() >= 16) break;
-        if (std::find(peer_ips_.begin(), peer_ips_.end(), dip) ==
-            peer_ips_.end()) {
-          peer_ips_.push_back(dip);
+    std::vector<std::string> remote_tcp_ips;
+    bool allow_remote_tcp_ips = false;
+    if (IsV2Hello(remote_hello_) && remote_hello_.contains("tcp") &&
+        remote_hello_["tcp"].is_object()) {
+      bool is_remote_primary_nic = true;
+      if (!next_remote_local_ip.empty() &&
+          remote_hello_.contains("candidates") &&
+          remote_hello_["candidates"].is_array() &&
+          !remote_hello_["candidates"].empty()) {
+        const std::string primary_remote_local =
+            remote_hello_["candidates"][0].value("local_ip", std::string{});
+        is_remote_primary_nic = primary_remote_local.empty() ||
+                                primary_remote_local == next_remote_local_ip;
+      }
+      if (is_remote_primary_nic) {
+        allow_remote_tcp_ips = true;
+        const auto& tcp = remote_hello_["tcp"];
+        const std::string tip = tcp.value("ip", std::string{});
+        if (!tip.empty()) remote_tcp_ips.push_back(tip);
+        if (tcp.contains("extra_ips") && tcp["extra_ips"].is_array()) {
+          for (const auto& item : tcp["extra_ips"]) {
+            if (item.is_string()) {
+              remote_tcp_ips.push_back(item.get<std::string>());
+            }
+          }
         }
       }
     }
+    MergeDiscoveredPeerIps(peer_ips_, discovered_prflx_ips,
+                           discovered_srflx_ips, remote_tcp_ips,
+                           other_nic_public_ips, peer_family,
+                           remote_is_multi_nic, allow_remote_tcp_ips, 16u);
     // Re-validate rotated peer_ips_: keep only validated public IPs or
     // same-LAN private IPs explicitly present in UDP remote candidates.
     peer_ips_.erase(
@@ -1648,6 +1816,7 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
     anchor_secondary_cursor_ = 0;
     anchor_waves_completed_ = 0;
     anchor_wave_completed_at_ms_ = 0;
+    anchor_uniform_egress_logged_ = false;
     phase_started_ms_ = now;
     last_pool_rotate_ms_ = now;
     last_port_reroll_ms_ = now;
@@ -2033,9 +2202,20 @@ bool PunchRuntime::Tick(int64_t now) {
       } else if (local_role_ == "anchor") {
         if (ports_.empty()) break;
         chosen_ep = &endpoints_[0];
+        const bool uniform_egress =
+            (ip_count > 1 && anchor_waves_completed_ >= 2u &&
+             probes_rx_ == 0 && acks_matched_ == 0 && promoted_ == 0);
+        if (uniform_egress && !anchor_uniform_egress_logged_) {
+          anchor_uniform_egress_logged_ = true;
+          LOG_INFO(
+              "ICE punch v2 session={:016x} event=egress-weight-decay "
+              "mode=uniform peer_ips={} waves={}",
+              log_id_, ip_count, anchor_waves_completed_);
+        }
         const auto slot = SelectAnchorWeightedTarget(
             ip_count, ports_.size(), anchor_weighted_slot_,
-            anchor_primary_port_cursor_, anchor_secondary_cursor_);
+            anchor_primary_port_cursor_, anchor_secondary_cursor_,
+            uniform_egress);
         to = Address(peer_ip_at(slot.ip_index), ports_[slot.port_index]);
         ++v2_cursor_;
         if (slot.primary_wave_completed) {

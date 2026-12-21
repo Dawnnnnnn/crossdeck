@@ -629,6 +629,11 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
   punch_ineligible_retries_ = 0;
   punch_signaling_fallback_pending_ = false;
   punch_signaling_fallback_retries_ = 0;
+  punch_launched_v4_nic_count_ = 0;
+  punch_launched_egress_ips_.clear();
+  punch_new_egress_refresh_pending_ = false;
+  punch_egress_upgrade_retries_ = 0;
+  aux_stun_egress_ready_.store(true, std::memory_order_release);
   punch_active_.store(false, std::memory_order_release);
   tcp_punch_running_.store(false, std::memory_order_release);
   on_direct_p2p_ = false;
@@ -2805,7 +2810,16 @@ void IceAgent::OnNewRemoteCandidateStatic(NiceAgent*, NiceCandidate* candidate,
       candidate->transport != NICE_CANDIDATE_TRANSPORT_UDP) {
     return;
   }
-  self->DispatchIceCallback([self] { self->ProbePredictedRemoteCandidates(); });
+  char ip_buf[NICE_ADDRESS_STRING_LEN] = {};
+  nice_address_to_string(&candidate->addr, ip_buf);
+  std::string prflx_ip(ip_buf);
+  self->DispatchIceCallback([self, prflx_ip = std::move(prflx_ip)] {
+    if (!prflx_ip.empty() && self->punch_runtime_ &&
+        !self->punch_runtime_->stopped()) {
+      self->punch_runtime_->ObserveRemotePrflxIp(prflx_ip);
+    }
+    self->ProbePredictedRemoteCandidates();
+  });
 }
 
 void IceAgent::OnNiceStateChangedStatic(NiceAgent* agent, guint stream_id,
@@ -3326,6 +3340,34 @@ void IceAgent::JoinRebindProbeThread() {
   }
 }
 
+void IceAgent::NotifyAuxEgressDiscovered(
+    size_t reachable_v4_nics,
+    const std::vector<std::string>& discovered_public_ips) {
+  if (!gcontext_ || !g_main_context_is_owner(gcontext_)) return;
+  if (destroyed_ || send_disabled_ || on_direct_p2p_) return;
+  if (!punch_runtime_ || punch_runtime_->stopped()) return;
+  if (punch_egress_upgrade_retries_ >= 1u) return;
+
+  bool found_new_egress = false;
+  for (const auto& ip : discovered_public_ips) {
+    if (IsPublicIpv4ForPrediction(ip) &&
+        punch_launched_egress_ips_.count(ip) == 0) {
+      found_new_egress = true;
+      break;
+    }
+  }
+  const bool found_new_nic =
+      (reachable_v4_nics >= 2u && punch_launched_v4_nic_count_ < 2u);
+  if (found_new_egress || found_new_nic) {
+    punch_new_egress_refresh_pending_ = true;
+    LOG_INFO(
+        "ICE punch session={:016x} event=aux-egress-discovered new_egress={} "
+        "new_nic={} launched_v4={} reachable_v4={}",
+        punch_log_id_.load(), found_new_egress, found_new_nic,
+        punch_launched_v4_nic_count_, reachable_v4_nics);
+  }
+}
+
 void IceAgent::LaunchRepunchWithCurrentSnapshots(const std::string& reason,
                                                  bool force_standalone) {
   if (!gcontext_ || !g_main_context_is_owner(gcontext_)) return;
@@ -3335,6 +3377,10 @@ void IceAgent::LaunchRepunchWithCurrentSnapshots(const std::string& reason,
   nice_agent_set_relay_fallback(agent_, stream_id_, 1, 0);
   ResetDirectRecheckIfSupported(agent_, stream_id_);
   StopPunch();
+  punch_new_egress_refresh_pending_ = false;
+  if (reason != "negotiation-timeout-signaling") {
+    punch_signaling_fallback_retries_ = 0;
+  }
   ++punch_epoch_;
   const int64_t now_ms = g_get_monotonic_time() / 1000;
   {
@@ -3682,10 +3728,26 @@ void IceAgent::TriggerFreshStunAndRepunch(const std::string& reason,
               if (target_snap->samples.size() == 1) {
                 target_snap->single_sample_fallback = true;
               }
-              if (o.step.confirmed && o.step.linear && o.step.port_step != 0) {
+              const bool single_stun = (o.conc.observations.size() == 1u);
+              const bool promote_linear =
+                  !preserve_real_cone_port && o.step.confirmed &&
+                  o.step.linear && o.step.port_step != 0 &&
+                  (!single_stun || !o.step.port_preserving);
+              if (promote_linear) {
                 target_snap->cross_socket_linear_confirmed = true;
                 target_snap->cross_socket_step = o.step.port_step;
                 target_snap->cross_socket_jitter = o.step.port_jitter;
+              }
+              for (const auto& sample : o.step.samples) {
+                if (!sample.valid() || !IsPublicIpv4ForPrediction(sample.ip)) {
+                  continue;
+                }
+                if (std::find(target_snap->extra_ips.begin(),
+                              target_snap->extra_ips.end(),
+                              sample.ip) == target_snap->extra_ips.end() &&
+                    target_snap->extra_ips.size() < 15) {
+                  target_snap->extra_ips.push_back(sample.ip);
+                }
               }
               for (const auto& eip : o.conc.extra_ips) {
                 if (std::find(target_snap->extra_ips.begin(),
@@ -5027,6 +5089,7 @@ void IceAgent::StartAuxNatProbesMultiNic(
   if (udp_stun_endpoints_.empty() && tcp_stun_endpoints_.empty()) return;
   if (aux_probe_started_.exchange(true)) return;
   aux_probe_done_.store(false, std::memory_order_release);
+  aux_stun_egress_ready_.store(false, std::memory_order_release);
   const auto raw_udp_servers = udp_stun_endpoints_;
   const auto tcp_servers = tcp_stun_endpoints_;
   const std::vector<std::string> probe_ips = local_ips;
@@ -5036,15 +5099,20 @@ void IceAgent::StartAuxNatProbesMultiNic(
   std::lock_guard<std::mutex> aux_tlock(aux_thread_mutex_);
   if (destroyed_ || aux_probe_cancelled_.load(std::memory_order_acquire)) {
     aux_probe_done_.store(true, std::memory_order_release);
+    aux_stun_egress_ready_.store(true, std::memory_order_release);
     return;
   }
   aux_probe_thread_ = std::thread([this, primary_ip, probe_ips, reference_port,
                                    observed_nat, raw_udp_servers,
                                    tcp_servers]() {
     struct DoneGuard {
-      std::atomic<bool>& flag;
-      ~DoneGuard() { flag.store(true, std::memory_order_release); }
-    } guard{aux_probe_done_};
+      std::atomic<bool>& done_flag;
+      std::atomic<bool>& egress_flag;
+      ~DoneGuard() {
+        egress_flag.store(true, std::memory_order_release);
+        done_flag.store(true, std::memory_order_release);
+      }
+    } guard{aux_probe_done_, aux_stun_egress_ready_};
 
     if (aux_probe_cancelled_.load(std::memory_order_acquire) || destroyed_) {
       return;
@@ -5501,6 +5569,17 @@ void IceAgent::StartAuxNatProbesMultiNic(
                     locals,
                     reinterpret_cast<GDestroyNotify>(nice_candidate_free));
                 MaybeFlushPendingPortMapping();
+                std::vector<std::string> discovered_ips;
+                for (const auto& nr : reachable_nics) {
+                  if (nr.conc.best_mapped.valid()) {
+                    discovered_ips.push_back(nr.conc.best_mapped.ip);
+                  }
+                  for (const auto& eip : nr.conc.extra_ips) {
+                    discovered_ips.push_back(eip);
+                  }
+                }
+                NotifyAuxEgressDiscovered(reachable_nics.size(),
+                                          discovered_ips);
                 if (added_or_promoted) {
                   punch_mapping_updated_ = true;
                   MaybeStartPunch();
@@ -5728,8 +5807,61 @@ void IceAgent::StartAuxNatProbesMultiNic(
             tcp_res.mapped_port, tcp_res.extra_ips.size());
         if (tcp_res.mapped_port != 0 &&
             tcp_res.nat_type != TcpNatType::Blocked) {
-          DispatchIceCallback([this] {
+          std::vector<std::string> tcp_egress_ips;
+          auto collect_tcp_ip = [&](const std::string& eip) {
+            if (!IsPublicIpv4ForPrediction(eip)) return;
+            if (std::find(tcp_egress_ips.begin(), tcp_egress_ips.end(), eip) ==
+                tcp_egress_ips.end()) {
+              tcp_egress_ips.push_back(eip);
+            }
+          };
+          collect_tcp_ip(tcp_res.mapped_ip);
+          for (const auto& eip : tcp_res.extra_ips) {
+            collect_tcp_ip(eip);
+          }
+          if (!tcp_egress_ips.empty()) {
+            const std::string owner_ip =
+                !tcp_res.local_ip.empty() ? tcp_res.local_ip : local_ip;
+            for (const auto& eip : tcp_egress_ips) {
+              if (live_profile.known_egress_ips.size() < 16u &&
+                  std::find(live_profile.known_egress_ips.begin(),
+                            live_profile.known_egress_ips.end(),
+                            eip) == live_profile.known_egress_ips.end()) {
+                live_profile.known_egress_ips.push_back(eip);
+              }
+            }
+            std::lock_guard<std::mutex> lock(nat_mutex_);
+            if (!owner_ip.empty()) {
+              auto& cached_extras = aux_extra_ips_by_ip_[owner_ip];
+              for (const auto& eip : tcp_egress_ips) {
+                if (cached_extras.size() < 16u &&
+                    std::find(cached_extras.begin(), cached_extras.end(),
+                              eip) == cached_extras.end()) {
+                  cached_extras.push_back(eip);
+                }
+              }
+            }
+            for (auto& [k, snap] : punch_snapshots_) {
+              if (snap.addr_family != 4 || k.rfind("portmap/", 0) == 0) {
+                continue;
+              }
+              if (!owner_ip.empty() && snap.local_ip != owner_ip) continue;
+              for (const auto& eip : tcp_egress_ips) {
+                if (!snap.samples.empty() &&
+                    snap.samples.front().mapped_ip == eip) {
+                  continue;
+                }
+                if (snap.extra_ips.size() < 15u &&
+                    std::find(snap.extra_ips.begin(), snap.extra_ips.end(),
+                              eip) == snap.extra_ips.end()) {
+                  snap.extra_ips.push_back(eip);
+                }
+              }
+            }
+          }
+          DispatchIceCallback([this, tcp_egress_ips = std::move(tcp_egress_ips)] {
             MaybeFlushPendingPortMapping();
+            NotifyAuxEgressDiscovered(0, tcp_egress_ips);
             const int64_t now_ms = g_get_monotonic_time() / 1000;
             if (peer_udp_blocked_.load(std::memory_order_acquire) &&
                 !advertised_tcp_info_in_punch_ && punch_runtime_) {
@@ -5811,6 +5943,7 @@ void IceAgent::StartAuxNatProbesMultiNic(
         }
       }
     }
+    aux_stun_egress_ready_.store(true, std::memory_order_release);
     if (aux_probe_cancelled_.load(std::memory_order_acquire) || destroyed_) {
       return;
     }
@@ -6491,6 +6624,7 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
   auto* self = static_cast<IceAgent*>(data);
   const auto now = g_get_monotonic_time() / 1000;
   bool keep = false;
+  bool launch_egress_upgrade = false;
   const bool standalone = self->ShouldStartStandalonePunch();
   const bool auth_ready = standalone || self->dtls_peer_verified_.load();
   if (!self->destroyed_ && !self->send_disabled_ && auth_ready &&
@@ -6499,6 +6633,28 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
       keep = self->punch_runtime_->Tick(now);
       self->RefreshCachedPunchDiagnosticsLocked();
       self->MaybeTickUdpBlockedTcpFallback(now);
+      if (keep && self->punch_new_egress_refresh_pending_ &&
+          self->punch_egress_upgrade_retries_ < 1u && !self->on_direct_p2p_ &&
+          self->punch_runtime_->probes_rx() == 0 &&
+          self->punch_runtime_->promoted() == 0 &&
+          self->punch_runtime_->started_at_ms() > 0 &&
+          now - self->punch_runtime_->started_at_ms() >= 8000) {
+        self->punch_new_egress_refresh_pending_ = false;
+        ++self->punch_egress_upgrade_retries_;
+        launch_egress_upgrade = true;
+        keep = false;
+        LOG_INFO(
+            "ICE punch session={:016x} event=egress-discovery-upgrade "
+            "probes_tx={} probes_rx=0; restarting with newly discovered "
+            "NIC/egress IPs",
+            self->punch_log_id_.load(), self->punch_runtime_->probes_tx());
+        self->RefreshCachedPunchDiagnosticsLocked();
+        self->punch_runtime_->Stop("egress-upgrade", /*notify=*/false,
+                                   /*prune_checks=*/true,
+                                   /*invoke_stopped_cb=*/false);
+        self->punch_runtime_.reset();
+        self->last_punch_stop_ms_ = now;
+      }
     } else if (!standalone &&
                self->pending_inband_controls_.empty() &&
                (!self->relay_selected_ms_ ||
@@ -6655,21 +6811,24 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
         self->AppendGlobalIpv6Snapshots(snapshots, now);
       }
       bool has_usable = false;
+      std::vector<PunchCandidateGroup> v2_groups;
       std::optional<PunchMappingSnapshot> chosen_v1;
       if (use_v2) {
-        const auto groups = CollectPunchCandidateGroups(
+        v2_groups = CollectPunchCandidateGroups(
             snapshots, selected_ip, self->punch_epoch_, now,
             self->punch_config_.v2_mapping_sample_max_age_ms,
             self->punch_config_.allow_ipv6, 4);
-        has_usable = !groups.empty();
+        has_usable = !v2_groups.empty();
         if (has_usable) {
           // Dual-stack race guard: if only IPv6 is ready so far while an IPv4
           // snapshot is still gathering its 2nd STUN sample, wait briefly so we
           // include IPv4 in the first Hello instead of failing ineligible
           // against an IPv4-only peer.
-          const bool has_v4_group = std::any_of(
-              groups.begin(), groups.end(),
-              [](const PunchCandidateGroup& g) { return g.addr_family == 4; });
+          size_t v4_group_count = 0;
+          for (const auto& g : v2_groups) {
+            if (g.addr_family == 4) ++v4_group_count;
+          }
+          const bool has_v4_group = (v4_group_count > 0);
           const bool pending_v4_stun = std::any_of(
               snapshots.begin(), snapshots.end(),
               [](const PunchMappingSnapshot& s) {
@@ -6680,6 +6839,23 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
               self->relay_selected_ms_ > 0 &&
               now - self->relay_selected_ms_ < 2500) {
             return G_SOURCE_CONTINUE;
+          }
+          // Multi-NIC egress discovery race guard: on hosts with >=2 local
+          // IPv4 NICs where only 1 IPv4 group is ready so far while concurrent
+          // UDP+TCP STUN egress discovery is still in flight, wait up to 1.8s
+          // from relay ready so round 1 advertises all reachable NICs and full
+          // CGNAT egress IPs instead of locking a 75s round to a single NIC.
+          if (!standalone && self->pending_inband_controls_.empty() &&
+              v4_group_count < 2u &&
+              self->aux_probe_started_.load(std::memory_order_acquire) &&
+              !self->aux_stun_egress_ready_.load(std::memory_order_acquire) &&
+              self->relay_selected_ms_ > 0 &&
+              now - self->relay_selected_ms_ < 1800) {
+            const auto active_v4_nics =
+                CollectActiveLocalIpv4s(self->agent_, self->stream_id_);
+            if (active_v4_nics.size() >= 2u) {
+              return G_SOURCE_CONTINUE;
+            }
           }
         }
         if (!has_usable) {
@@ -6822,6 +6998,7 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
                       self->punch_config_.allow_ipv6, 4);
                   has_usable = !retry_groups.empty();
                   if (has_usable) {
+                    v2_groups = retry_groups;
                     LOG_INFO(
                         "ICE punch v2 0-STUN DPI-resistant fallback armed: "
                         "host={}:{} advertised_ip={}",
@@ -7061,6 +7238,21 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
         keep = self->punch_runtime_->Begin(now);
         // Replay any early control packets that arrived before runtime creation.
         if (keep) {
+          self->punch_launched_v4_nic_count_ = 0;
+          self->punch_launched_egress_ips_.clear();
+          self->punch_new_egress_refresh_pending_ = false;
+          for (const auto& g : v2_groups) {
+            if (g.addr_family != 4) continue;
+            ++self->punch_launched_v4_nic_count_;
+            if (IsPublicIpv4ForPrediction(g.mapped_ip)) {
+              self->punch_launched_egress_ips_.insert(g.mapped_ip);
+            }
+            for (const auto& eip : g.extra_ips) {
+              if (IsPublicIpv4ForPrediction(eip)) {
+                self->punch_launched_egress_ips_.insert(eip);
+              }
+            }
+          }
           auto& pending_queue = standalone ? self->pending_signaling_controls_
                                            : self->pending_inband_controls_;
           if (!pending_queue.empty()) {
@@ -7109,6 +7301,9 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
         !self->send_disabled_ && !self->on_direct_p2p_) {
       self->LaunchRepunchWithCurrentSnapshots(
           "negotiation-timeout-signaling", /*force_standalone=*/true);
+    } else if (launch_egress_upgrade && !self->destroyed_ &&
+               !self->send_disabled_ && !self->on_direct_p2p_) {
+      self->LaunchRepunchWithCurrentSnapshots("egress-discovery-upgrade");
     }
     return G_SOURCE_REMOVE;
   }

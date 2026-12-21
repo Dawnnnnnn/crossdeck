@@ -128,9 +128,13 @@ class PunchRuntime {
   bool peer_udp_blocked() const;
   bool stopped() const { return stopped_; }
   uint32_t probes_tx() const { return probes_tx_; }
+  uint32_t probes_rx() const { return probes_rx_; }
+  uint32_t promoted() const { return promoted_; }
+  int64_t started_at_ms() const { return started_at_ms_; }
+  bool ObserveRemotePrflxIp(const std::string& ip);
 
-  // Pure scheduling helpers used by PunchRuntime and covered directly by
-  // unit tests.
+  // Pure scheduling & guard helpers used by PunchRuntime and covered directly
+  // by unit tests.
   struct AnchorTargetSlot {
     size_t ip_index = 0;
     size_t port_index = 0;
@@ -138,7 +142,18 @@ class PunchRuntime {
   };
   static AnchorTargetSlot SelectAnchorWeightedTarget(
       size_t ip_count, size_t port_count, size_t& weighted_slot,
-      size_t& primary_port_cursor, size_t& secondary_cursor);
+      size_t& primary_port_cursor, size_t& secondary_cursor,
+      bool uniform_mode = false);
+  static bool ShouldWaitPrepareConnectedState(
+      bool standalone, bool relay_established, NiceComponentState state,
+      int64_t now_ms, int64_t& wait_start_ms);
+  static size_t MergeDiscoveredPeerIps(
+      std::vector<std::string>& peer_ips,
+      const std::vector<std::string>& prflx_ips,
+      const std::vector<std::string>& srflx_ips,
+      const std::vector<std::string>& tcp_ips,
+      const std::set<std::string>& other_nic_public_ips, uint8_t peer_family,
+      bool remote_is_multi_nic, bool allow_tcp_ips, size_t max_ips = 16);
   static int64_t ComputeAnchorWaveRerollDelayMs(uint32_t control_rtt_ms);
   static uint32_t ComputeNextAimdPps(uint32_t current_pps, uint32_t target_pps,
                                      uint32_t consecutive_send_errors,
@@ -257,6 +272,8 @@ class PunchRuntime {
   std::string base_foundation_;
   std::string peer_ip_;
   std::vector<std::string> peer_ips_;
+  std::set<std::string> other_nic_public_ips_;
+  int64_t prepare_connected_wait_start_ms_ = 0;
   std::vector<Endpoint> endpoints_;
   std::vector<uint16_t> ports_;
   std::set<uint16_t> excluded_ports_;
@@ -315,6 +332,7 @@ class PunchRuntime {
   size_t anchor_secondary_cursor_ = 0;
   uint32_t anchor_waves_completed_ = 0;
   int64_t anchor_wave_completed_at_ms_ = 0;
+  bool anchor_uniform_egress_logged_ = false;
   uint32_t current_aimd_pps_ = 360;
   uint32_t consecutive_send_errors_ = 0;
   uint32_t aimd_probes_mark_ = 0;

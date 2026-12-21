@@ -9,6 +9,11 @@ using namespace punch;
 
 namespace {
 constexpr int64_t kStablePairGraceMs = 1250;
+// Cap silent stalls in State::Hello under congested TURN so IceAgent can switch
+// to signaling control fallback instead of hanging for 60-180s.
+constexpr int64_t kHelloNegotiationTimeoutMs = 10000;
+constexpr int64_t kHelloPostPeerWaitMs = 7000;
+constexpr int64_t kHelloSlowRetryIntervalMs = 2000;
 }
 
 PunchNegotiation::PunchNegotiation(bool offer, Id generation, const Keys& keys,
@@ -63,6 +68,8 @@ bool PunchNegotiation::Begin(const Json& hello, int64_t now, int64_t deadline) {
   SetState(State::Hello);
   deadline_ = deadline;
   stable_prepare_after_ms_ = now + kStablePairGraceMs;
+  hello_timeout_at_ms_ = std::min(deadline, now + kHelloNegotiationTimeoutMs);
+  remote_hello_rx_ms_ = -1;
   local_hello_ = hello;
   limit_ = IsV2Hello(hello)
                ? hello["v2_budget"]["ctrl"].get<uint32_t>()
@@ -93,6 +100,11 @@ void PunchNegotiation::Tick(int64_t now) {
     Stop("timeout");
     return;
   }
+  if (state_ == State::Hello && hello_timeout_at_ms_ > 0 &&
+      now >= hello_timeout_at_ms_) {
+    Stop("negotiation-timeout");
+    return;
+  }
   if (state_ == State::StableGrace) {
     if (now >= stable_prepare_after_ms_) BeginPreparation(now);
     return;
@@ -113,12 +125,22 @@ void PunchNegotiation::Tick(int64_t now) {
   constexpr uint32_t kMaxRetries =
       static_cast<uint32_t>(sizeof(waits) / sizeof(waits[0])) + 1u;
   if (retries_ >= kMaxRetries) {
-    // Exhausting HELLO sends is not the ICE upgrade deadline. A peer may
-    // still be finishing normal checks before it can begin negotiation.
-    // Keep receiving authenticated messages, with the same snapshot, replay
-    // window and original deadline; never allocate or send more on this timer.
+    // After the fast early ladder (~4.2s), keep emitting bounded slow HELLO
+    // keepalives until hello_timeout_at_ms_ so a late-starting peer or a
+    // momentarily congested TURN path still converges; once hello_timeout_at_ms_
+    // expires, terminate with "negotiation-timeout" so the caller can engage
+    // signaling control fallback rather than stalling silently for 60-180s.
     if (pending_kind_ == Kind::Hello) {
-      pending_.clear();
+      if (hello_timeout_at_ms_ > 0 && now >= hello_timeout_at_ms_) {
+        Stop("negotiation-timeout");
+        return;
+      }
+      if (attempts_ + 2u < limit_) {
+        Emit(hello_);
+        retry_at_ = now + kHelloSlowRetryIntervalMs;
+      } else {
+        pending_.clear();
+      }
     } else {
       Stop(entered_probing_ ? "timeout" : "negotiation-timeout");
     }
@@ -214,6 +236,9 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
     if (!offer_) {
       // Both endpoints send HELLO on entry. Avoid reflecting a simultaneous
       // first packet over TURN. A late peer may have missed all our sends.
+      remote_hello_rx_ms_ = now;
+      hello_timeout_at_ms_ = std::min(
+          deadline_, std::max(hello_timeout_at_ms_, now + kHelloPostPeerWaitMs));
       const bool both_tcp_only_fallback =
           local_hello_.contains("tcp") && remote_hello_.contains("tcp") &&
           !hooks_.plan(local_hello_, remote_hello_).has_value();
@@ -223,6 +248,11 @@ void PunchNegotiation::Receive(const uint8_t* data, size_t size, int64_t now) {
         return;
       }
       if (pending_.empty() || retries_ || now >= retry_at_) Emit(hello_);
+      if (pending_.empty() && state_ == State::Hello && !hello_.empty()) {
+        pending_ = hello_;
+        pending_kind_ = Kind::Hello;
+        retry_at_ = now + kHelloSlowRetryIntervalMs;
+      }
       return;
     }
     auto proposal = hooks_.plan(local_hello_, remote_hello_);

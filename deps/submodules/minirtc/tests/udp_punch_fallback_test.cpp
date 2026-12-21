@@ -375,6 +375,175 @@ void TestNegotiationFastRetransmitAndNegotiationTimeout() {
   assert(cancel_json.has_value() && (*cancel_json)["reason"] == "timeout");
 }
 
+void TestHelloNegotiationTimeoutBreaksSilentDeadlock() {
+  const int64_t now = 90000;
+  const auto cfg = MakeConfig();
+  auto offer_snap = MakeSnapshot(1, "192.168.1.10", 58670, "f1", "198.51.100.10",
+                                 {{"192.0.2.1", 58670}, {"192.0.2.2", 58670}}, now);
+  auto answer_snap = MakeSnapshot(2, "10.0.0.20", 64245, "f2", "203.0.113.20",
+                                  {{"192.0.2.1", 64245}, {"192.0.2.2", 11740}}, now);
+  auto offer_hello = PunchHello(offer_snap, cfg, 1, now, 25000, true);
+  auto answer_hello = PunchHello(answer_snap, cfg, 1, now, 25000, true);
+  assert(offer_hello && answer_hello);
+
+  Keys keys{};
+  for (size_t i = 0; i < 32; ++i) {
+    keys.offer_control[i] = static_cast<uint8_t>(i + 21);
+    keys.answer_control[i] = static_cast<uint8_t>(i + 53);
+    keys.offer_probe[i] = static_cast<uint8_t>(i + 85);
+    keys.answer_probe[i] = static_cast<uint8_t>(i + 117);
+  }
+  const Id gen = GenerationId(GenerationContext("ufragHelloA", "ufragHelloB"));
+
+  // A. Offer receiving zero packets under congested TURN must emit bounded slow
+  //    HELLO keepalives past 4.2s and stop with "negotiation-timeout" at ~10s
+  //    instead of deadlocking silently until the 25s/180s deadline.
+  {
+    std::vector<int64_t> tx_times;
+    std::string stop_reason;
+    int64_t stop_time = 0;
+    int64_t cur_t = now;
+
+    PunchNegotiation::Hooks hooks;
+    hooks.send = [&](const Bytes&) { tx_times.push_back(cur_t); };
+    hooks.plan = [](const Json& l, const Json& r) {
+      return MakePunchPlan(l, r, true);
+    };
+    hooks.prepare = [](const Json&) { return true; };
+    hooks.stop = [&](const std::string& r) {
+      stop_reason = r;
+      stop_time = cur_t;
+    };
+    hooks.random_round = [](Id& r) {
+      r.fill(0x77);
+      return true;
+    };
+
+    PunchNegotiation offer_neg(true, gen, keys, std::move(hooks));
+    assert(offer_neg.Begin(*offer_hello, now, now + 25000));
+    for (int64_t t = now; t <= now + 15000 && stop_reason.empty(); t += 10) {
+      cur_t = t;
+      offer_neg.Tick(t);
+    }
+    assert(stop_reason == "negotiation-timeout");
+    assert(stop_time - now >= 9800 && stop_time - now <= 10500);
+    // Slow keepalive HELLOs must continue beyond the initial 4.2s fast ladder.
+    assert(!tx_times.empty() && tx_times.back() - now >= 6000);
+  }
+
+  // B. Late peer joining at T+5.5s (after initial fast HELLO ladder finished)
+  //    must still converge via the slow HELLO keepalives.
+  {
+    std::queue<Bytes> to_answer, to_offer;
+    bool offer_started = false, answer_started = false;
+    bool answer_begun = false;
+
+    PunchNegotiation::Hooks o_hooks;
+    o_hooks.send = [&](const Bytes& b) {
+      if (answer_begun) to_answer.push(b);
+    };
+    o_hooks.plan = [](const Json& l, const Json& r) {
+      return MakePunchPlan(l, r, true);
+    };
+    o_hooks.prepare = [](const Json&) { return true; };
+    o_hooks.start = [&](const Id&, const Json&, int64_t) {
+      offer_started = true;
+    };
+    o_hooks.random_round = [](Id& r) {
+      r.fill(0x66);
+      return true;
+    };
+
+    PunchNegotiation::Hooks a_hooks;
+    a_hooks.send = [&](const Bytes& b) { to_offer.push(b); };
+    a_hooks.plan = [](const Json& l, const Json& r) {
+      return MakePunchPlan(r, l, true);
+    };
+    a_hooks.prepare = [](const Json&) { return true; };
+    a_hooks.start = [&](const Id&, const Json&, int64_t) {
+      answer_started = true;
+    };
+    a_hooks.random_round = [](Id& r) {
+      r.fill(0x99);
+      return true;
+    };
+
+    PunchNegotiation offer_neg(true, gen, keys, std::move(o_hooks));
+    PunchNegotiation answer_neg(false, gen, keys, std::move(a_hooks));
+    assert(offer_neg.Begin(*offer_hello, now, now + 25000));
+    for (int64_t t = now; t <= now + 10000 && !(offer_started && answer_started);
+         t += 10) {
+      if (!answer_begun && t >= now + 5500) {
+        answer_begun = true;
+        assert(answer_neg.Begin(*answer_hello, t, t + 25000));
+      }
+      offer_neg.Tick(t);
+      if (answer_begun) answer_neg.Tick(t);
+      while (!to_answer.empty()) {
+        auto p = std::move(to_answer.front());
+        to_answer.pop();
+        answer_neg.Receive(p.data(), p.size(), t);
+      }
+      while (!to_offer.empty()) {
+        auto p = std::move(to_offer.front());
+        to_offer.pop();
+        offer_neg.Receive(p.data(), p.size(), t);
+      }
+    }
+    assert(offer_started && answer_started);
+  }
+
+  // C. Answer receives Offer's HELLO, then congested TURN drops Offer's
+  //    PREPARE -> Answer must exit with "negotiation-timeout" (~10s), not hang.
+  {
+    std::vector<Bytes> offer_tx;
+    std::string ans_stop_reason;
+    int64_t ans_stop_time = 0;
+    int64_t cur_t = now;
+
+    PunchNegotiation::Hooks o_hooks;
+    o_hooks.send = [&](const Bytes& b) { offer_tx.push_back(b); };
+    o_hooks.plan = [](const Json& l, const Json& r) {
+      return MakePunchPlan(l, r, true);
+    };
+    o_hooks.prepare = [](const Json&) { return true; };
+    o_hooks.random_round = [](Id& r) {
+      r.fill(0x33);
+      return true;
+    };
+
+    PunchNegotiation::Hooks a_hooks;
+    a_hooks.send = [](const Bytes&) {};
+    a_hooks.plan = [](const Json& l, const Json& r) {
+      return MakePunchPlan(r, l, true);
+    };
+    a_hooks.prepare = [](const Json&) { return true; };
+    a_hooks.stop = [&](const std::string& r) {
+      ans_stop_reason = r;
+      ans_stop_time = cur_t;
+    };
+    a_hooks.random_round = [](Id& r) {
+      r.fill(0x44);
+      return true;
+    };
+
+    PunchNegotiation offer_neg(true, gen, keys, std::move(o_hooks));
+    PunchNegotiation answer_neg(false, gen, keys, std::move(a_hooks));
+    assert(offer_neg.Begin(*offer_hello, now, now + 25000));
+    assert(answer_neg.Begin(*answer_hello, now, now + 25000));
+    assert(!offer_tx.empty());
+    answer_neg.Receive(offer_tx.front().data(), offer_tx.front().size(),
+                       now + 1000);
+    for (int64_t t = now; t <= now + 15000 && ans_stop_reason.empty();
+         t += 10) {
+      cur_t = t;
+      answer_neg.Tick(t);
+    }
+    assert(ans_stop_reason == "negotiation-timeout");
+    assert(ans_stop_time - now >= 9800 && ans_stop_time - now <= 10500);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -384,6 +553,7 @@ int main() {
   TestNegotiationHandshakeStableStable();
   TestMultiNicPromotionAndRebindSnapshotRefresh();
   TestNegotiationFastRetransmitAndNegotiationTimeout();
+  TestHelloNegotiationTimeoutBreaksSilentDeadlock();
   std::cout << "udp_punch_fallback_test: ALL PASSED\n";
   return 0;
 }

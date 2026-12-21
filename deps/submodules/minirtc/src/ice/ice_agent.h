@@ -321,6 +321,10 @@ class IceAgent {
   uint32_t punch_ineligible_retries_ = 0;
   bool punch_signaling_fallback_pending_ = false;
   uint32_t punch_signaling_fallback_retries_ = 0;
+  size_t punch_launched_v4_nic_count_ = 0;
+  std::set<std::string> punch_launched_egress_ips_;
+  bool punch_new_egress_refresh_pending_ = false;
+  uint32_t punch_egress_upgrade_retries_ = 0;
   std::atomic<bool> punch_active_{false};
   std::atomic<uint64_t> punch_log_id_{0};
   bool punch_early_control_seen_ = false;
@@ -338,6 +342,7 @@ class IceAgent {
   std::vector<StunEndpoint> tcp_stun_endpoints_;
   std::atomic<bool> aux_probe_started_{false};
   std::atomic<bool> aux_probe_done_{true};
+  std::atomic<bool> aux_stun_egress_ready_{true};
   std::atomic<bool> aux_probe_cancelled_{false};
   std::mutex aux_thread_mutex_;
   std::thread aux_probe_thread_;
@@ -430,6 +435,9 @@ class IceAgent {
                                   int64_t triggered_at_ms = 0);
   void LaunchRepunchWithCurrentSnapshots(const std::string& reason,
                                          bool force_standalone = false);
+  void NotifyAuxEgressDiscovered(
+      size_t reachable_v4_nics,
+      const std::vector<std::string>& discovered_public_ips);
   void JoinAuxProbeThread();
   void JoinRebindProbeThread();
   void SetComponentSocketsDontFragment(bool enable);
