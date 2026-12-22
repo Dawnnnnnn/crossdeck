@@ -17,6 +17,7 @@
 #include <remote_cursor_shape.h>
 #include <video_frame_rates.h>
 #include <display_resolution.h>
+#include <extended_display_protocol.h>
 #include <gamepad_wire.h>
 
 namespace crossdesk {
@@ -58,6 +59,8 @@ enum ControlType {
   gamepad_state = 32,
   gamepad_rumble = 33,
   gamepad_host_status = 34,
+  extended_display_command = 35,
+  extended_display_status = 36,
 };
 
 enum class MicrophoneState { off, ready, busy, unavailable };
@@ -320,6 +323,13 @@ struct HostInfo {
   bool supports_gamepad;
   int gamepad_max_slots;
   char gamepad_driver_status[32];
+  // Optional headless remote-update and extended-display capabilities.
+  bool remote_update_only;
+  bool supports_headless_remote_update;
+  bool supports_extended_display;
+  bool extended_display_driver_ready;
+  uint8_t extended_display_max_count;
+  bool extended_display_only;
 };
 
 struct ServiceStatus {
@@ -563,6 +573,9 @@ struct RemoteAction {
   GamepadState gamepad;
   GamepadRumble rumble;
   GamepadHostStatus gamepad_status;
+  // Optional extended-display control and status payloads.
+  ExtendedDisplayCommand extended_display_cmd;
+  ExtendedDisplayStatus extended_display_st;
 
   std::string to_json() const;
   bool from_json(const std::string& json_string);

@@ -121,9 +121,22 @@ struct RemoteSession {
     bool file_transfer = false;
     bool port_forward = false;
     bool remote_app = false;
+    bool remote_update = false;
+    bool extended_display = false;
+    ExtendedDisplayCommand extended_display_initial_cmd{};
 
     bool NoScreenOnly() const {
-      return (file_transfer || port_forward) && !background;
+      return (file_transfer || port_forward || remote_update) && !background;
+    }
+
+    bool IsRemoteUpdateOnly() const {
+      return remote_update && !background && !file_transfer && !port_forward &&
+             !remote_app && !extended_display;
+    }
+
+    bool IsExtendedDisplayOnly() const {
+      return extended_display && !background && !file_transfer &&
+             !port_forward && !remote_app && !remote_update;
     }
   };
 
@@ -131,18 +144,34 @@ struct RemoteSession {
       : wall_managed_(mode.background),
         file_transfer_only_(mode.file_transfer && !mode.background),
         tunnel_only_(mode.port_forward && !mode.background),
+        remote_update_only_(mode.remote_update && !mode.background &&
+                            !mode.file_transfer && !mode.port_forward),
         remote_app_only_(mode.remote_app && !mode.background &&
-                         !mode.file_transfer && !mode.port_forward),
+                         !mode.file_transfer && !mode.port_forward &&
+                         !mode.remote_update && !mode.extended_display),
+        extended_display_only_(mode.extended_display && !mode.background &&
+                               !mode.file_transfer && !mode.port_forward &&
+                               !mode.remote_update && !mode.remote_app),
         enable_mouse_control_(!mode.background && !mode.view_only &&
-                              !mode.file_transfer && !mode.port_forward),
+                              !mode.file_transfer && !mode.port_forward &&
+                              !mode.remote_update &&
+                              (!mode.extended_display ||
+                               mode.extended_display_initial_cmd.allow_input)),
         audio_capture_button_pressed_(!mode.background &&
                                       !mode.file_transfer &&
-                                      !mode.port_forward),
-        view_only_(mode.view_only && !mode.file_transfer && !mode.port_forward),
+                                      !mode.port_forward &&
+                                      !mode.remote_update &&
+                                      !mode.extended_display),
+        view_only_(mode.view_only && !mode.file_transfer &&
+                   !mode.port_forward && !mode.remote_update),
         control_mouse_(!mode.background && !mode.view_only &&
-                       !mode.file_transfer && !mode.port_forward),
+                       !mode.file_transfer && !mode.port_forward &&
+                       !mode.remote_update &&
+                       (!mode.extended_display ||
+                        mode.extended_display_initial_cmd.allow_input)),
         stream_window_open_(!mode.background && !mode.file_transfer &&
-                            !mode.port_forward) {}
+                            !mode.port_forward && !mode.remote_update),
+        extended_display_initial_cmd_(mode.extended_display_initial_cmd) {}
 
   std::shared_ptr<Thumbnail> history_store_;
   uint64_t history_generation_ = 0;
@@ -151,9 +180,18 @@ struct RemoteSession {
   std::atomic<bool> wall_managed_{false};
   std::atomic<bool> file_transfer_only_{false};
   std::atomic<bool> tunnel_only_{false};
+  std::atomic<bool> remote_update_only_{false};
   std::atomic<bool> remote_app_only_{false};
+  std::atomic<bool> extended_display_only_{false};
   bool IsNoScreenOnly() const {
-    return file_transfer_only_.load() || tunnel_only_.load();
+    return file_transfer_only_.load() || tunnel_only_.load() ||
+           remote_update_only_.load();
+  }
+  bool IsRemoteUpdateOnly() const {
+    return remote_update_only_.load();
+  }
+  bool IsExtendedDisplayOnly() const {
+    return extended_display_only_.load();
   }
   // UI thread: tracks post-connect file browser / port-forwarding launch,
   // fallback prompts and deferred teardown when closing without desktop.
@@ -436,6 +474,9 @@ struct RemoteSession {
   bool remote_update_supported_ = false;
   bool remote_update_silent_capable_ = false;
   bool remote_update_requires_local_auth_ = false;
+  std::atomic<bool> supports_headless_remote_update_{false};
+  std::atomic<bool> remote_update_legacy_downgraded_{false};
+  RemoteUpdateAction last_remote_update_action_ = RemoteUpdateAction::check_only;
   std::string remote_update_current_version_;
   RemoteUpdateStage remote_update_stage_ = RemoteUpdateStage::idle;
   std::string remote_update_latest_version_;
@@ -445,6 +486,17 @@ struct RemoteSession {
   uint32_t next_remote_update_request_id_ = 0;
   uint32_t active_remote_update_request_id_ = 0;
   bool remote_update_restarting_pending_ = false;
+
+  std::atomic<bool> host_supports_extended_display_{false};
+  std::atomic<bool> host_extended_display_driver_ready_{false};
+  std::atomic<uint8_t> host_extended_display_max_count_{0};
+  mutable std::mutex extended_display_mutex_;
+  ExtendedDisplayCommand extended_display_initial_cmd_{};
+  ExtendedDisplayStatus extended_display_status_{};
+  bool extended_display_auto_start_sent_ = false;
+  bool extended_display_status_received_ = false;
+  uint64_t extended_display_status_revision_ = 0;
+  uint64_t extended_display_next_request_seq_ = 0;
 
   std::mutex gamepad_mutex_;
   bool remote_supports_gamepad_ = false;

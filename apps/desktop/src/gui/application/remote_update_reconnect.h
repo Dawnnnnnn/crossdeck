@@ -41,6 +41,7 @@ class RemoteUpdateReconnectTracker {
     bool background = false;
     bool view_only = false;
     bool remote_app = false;
+    bool remote_update_only = false;
     std::string previous_version;
     std::string expected_version;
     int estimated_restart_seconds = 30;
@@ -55,6 +56,7 @@ class RemoteUpdateReconnectTracker {
     int attempts = 0;
     int remaining_seconds = 0;
     bool attempt_in_flight = false;
+    bool remote_update_only = false;
   };
 
   static constexpr auto kMaxWaitDuration = std::chrono::seconds(90);
@@ -175,6 +177,7 @@ class RemoteUpdateReconnectTracker {
     snap.confirmed_version = confirmed_version_;
     snap.attempts = attempts_;
     snap.attempt_in_flight = attempt_in_flight_;
+    snap.remote_update_only = target_.remote_update_only;
     if (Active() && now < deadline_) {
       const auto rem = std::chrono::duration_cast<std::chrono::seconds>(
                            deadline_ - now)

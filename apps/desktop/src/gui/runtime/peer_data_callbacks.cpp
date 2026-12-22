@@ -492,8 +492,30 @@ void PeerEventHandler::OnReceiveDataBuffer(
     if (auto props = runtime->FindRemoteSession(remote_id);
         props && source_id == props->control_data_label_ && !props->closing_ &&
         props->connection_status_ == MiniRtcConnectionConnected) {
-      std::lock_guard lock(props->remote_update_mutex_);
       const auto& st = remote_action.remote_update_st;
+      bool try_legacy_retry = false;
+      {
+        std::lock_guard lock(props->remote_update_mutex_);
+        if (st.request_id != 0 && props->active_remote_update_request_id_ != 0 &&
+            st.request_id != props->active_remote_update_request_id_) {
+          return;
+        }
+        if (props->remote_update_only_.load() &&
+            st.stage == RemoteUpdateStage::failed &&
+            st.reason == "unauthorized_session" &&
+            !props->remote_update_legacy_downgraded_.load(
+                std::memory_order_acquire)) {
+          try_legacy_retry = true;
+        }
+      }
+      if (try_legacy_retry &&
+          runtime->RetryHeadlessRemoteUpdateAfterUnauthorized(props)) {
+        LOG_INFO("Retrying headless remote update after implicit legacy "
+                 "downgrade: remote={}",
+                 remote_id);
+        return;
+      }
+      std::lock_guard lock(props->remote_update_mutex_);
       if (st.request_id != 0 && props->active_remote_update_request_id_ != 0 &&
           st.request_id != props->active_remote_update_request_id_) {
         return;
@@ -562,6 +584,23 @@ void PeerEventHandler::OnReceiveDataBuffer(
       props->remote_gamepad_reason_ = st.reason;
       LOG_INFO("Gamepad host status: supported={} driver_status={} active_slots=0x{:x} reason={}",
                st.supported, st.driver_status, st.active_slots, st.reason);
+    }
+    return;
+  }
+  if (remote_action.type == ControlType::extended_display_command) {
+    if (!viewer && (source_id == runtime->control_data_label_ ||
+                    source_id == kWebControlStream)) {
+      runtime->extended_display_.HandleControllerCommand(
+          remote_id, handler, remote_action.extended_display_cmd);
+    }
+    return;
+  }
+  if (remote_action.type == ControlType::extended_display_status) {
+    if (viewer && source_id == viewer->control_data_label_ &&
+        !viewer->closing_ &&
+        viewer->connection_status_ == MiniRtcConnectionConnected) {
+      runtime->extended_display_.HandleHostStatus(
+          remote_id, remote_action.extended_display_st);
     }
     return;
   }
@@ -829,7 +868,10 @@ void PeerEventHandler::OnReceiveDataBuffer(
     if (!runtime->IsAuthorizedController(remote_id)) return;
     {
       std::shared_lock lock(runtime->connection_status_mutex_);
-      if (runtime->privacy_sessions_.IsNoScreenOnly(remote_id)) return;
+      if (runtime->privacy_sessions_.IsNoScreenOnly(remote_id) ||
+          runtime->privacy_sessions_.IsExtendedDisplayOnly(remote_id)) {
+        return;
+      }
     }
 #ifdef _WIN32
     if (runtime->privacy_.Engaged() && !IsWindowsPrivacyDesktopAvailable())
@@ -981,12 +1023,26 @@ void PeerEventHandler::OnReceiveDataBuffer(
             remote_action.i.remote_update_silent_capable;
         props->remote_update_requires_local_auth_ =
             remote_action.i.remote_update_requires_local_auth;
+        props->supports_headless_remote_update_.store(
+            remote_action.i.supports_headless_remote_update,
+            std::memory_order_release);
         if (remote_action.i.remote_update_current_version[0] != '\0') {
           props->remote_update_current_version_ =
               remote_action.i.remote_update_current_version;
         } else if (IsValidAppVersion(remote_action.i.app_version)) {
           props->remote_update_current_version_ = remote_action.i.app_version;
         }
+      }
+      if (props && source_id == props->control_data_label_) {
+        props->host_supports_extended_display_.store(
+            remote_action.i.supports_extended_display,
+            std::memory_order_release);
+        props->host_extended_display_driver_ready_.store(
+            remote_action.i.extended_display_driver_ready,
+            std::memory_order_release);
+        props->host_extended_display_max_count_.store(
+            remote_action.i.extended_display_max_count,
+            std::memory_order_release);
       }
       if (props && source_id == props->control_data_label_) {
         std::lock_guard lock(props->gamepad_mutex_);
@@ -1125,9 +1181,21 @@ void PeerEventHandler::OnReceiveDataBuffer(
         bool send_video_settings = false;
         if (restore_settings) {
           const auto next_id = props->video_settings_.request_id + 1;
-          const auto saved = runtime->remote_display_settings_.GetVideoSettings(
-              props->device_preference_key_);
-          props->video_settings_ = saved.value_or(GuiRuntime::RemoteSession::kDefaultVideoSettings);
+          if (props->extended_display_only_.load()) {
+            int ext_hz = kDefaultExtendedDisplayRefreshRate;
+            {
+              std::lock_guard ext_lock(props->extended_display_mutex_);
+              ext_hz = NormalizeExtendedDisplayRefreshRate(
+                  props->extended_display_initial_cmd_.refresh_rate);
+            }
+            props->video_settings_ = GuiRuntime::RemoteSession::kDefaultVideoSettings;
+            props->video_settings_.frame_rate =
+                MapExtendedDisplayRefreshToLiveVideoFps(ext_hz);
+          } else {
+            const auto saved = runtime->remote_display_settings_.GetVideoSettings(
+                props->device_preference_key_);
+            props->video_settings_ = saved.value_or(GuiRuntime::RemoteSession::kDefaultVideoSettings);
+          }
           props->video_settings_.request_id = next_id;
           props->video_settings_.chroma_444 = can_request_444;
           props->video_settings_.hdr_10bit = can_request_hdr10;
@@ -1205,7 +1273,42 @@ void PeerEventHandler::OnReceiveDataBuffer(
           }
           props->display_windows_.SetDisplayCount(props->display_info_list_.size());
         }
-        props->recent_connection_dirty_ = true;
+        if (!props->remote_update_only_.load()) {
+          props->recent_connection_dirty_ = true;
+        }
+      }
+      if (props && source_id == props->control_data_label_ &&
+          props->extended_display_only_.load()) {
+        bool should_send_start = false;
+        bool mark_unsupported = false;
+        ExtendedDisplayCommand initial_cmd{};
+        ExtendedDisplayStatus unsupported_status{};
+        {
+          std::lock_guard lock(props->extended_display_mutex_);
+          if (!props->extended_display_auto_start_sent_) {
+            props->extended_display_auto_start_sent_ = true;
+            if (remote_action.i.supports_extended_display) {
+              initial_cmd = props->extended_display_initial_cmd_;
+              initial_cmd.action = ExtendedDisplayAction::start;
+              should_send_start = true;
+            } else {
+              props->extended_display_status_.state =
+                  ExtendedDisplayState::failed;
+              props->extended_display_status_.reason =
+                  kExtendedDisplayReasonUnsupported;
+              props->extended_display_status_received_ = true;
+              ++props->extended_display_status_revision_;
+              unsupported_status = props->extended_display_status_;
+              mark_unsupported = true;
+            }
+          }
+        }
+        if (should_send_start) {
+          runtime->SendExtendedDisplayCommand(remote_id, std::move(initial_cmd));
+        } else if (mark_unsupported) {
+          runtime->extended_display_.NotifyClientStatus(remote_id,
+                                                        unsupported_status);
+        }
       }
       if (props && source_id == props->control_data_label_ &&
           props->remote_app_only_.load() &&
@@ -1256,10 +1359,15 @@ void PeerEventHandler::OnReceiveDataBuffer(
       }
       LOG_DEBUG("Remote hostname: [{}]", host_name);
       if (source_id == runtime->control_data_label_) {
+        const bool remote_update_only = remote_action.i.remote_update_only;
         const bool no_screen_only =
-            remote_action.i.file_transfer_only || remote_action.i.tunnel_only;
+            remote_action.i.file_transfer_only || remote_action.i.tunnel_only ||
+            remote_update_only;
         const bool remote_app_only =
             !no_screen_only && remote_action.i.remote_app_only;
+        const bool extended_display_only =
+            !no_screen_only && !remote_app_only &&
+            remote_action.i.extended_display_only;
         bool was_no_screen_only = false;
         bool reset_host_audio = false;
         {
@@ -1272,7 +1380,12 @@ void PeerEventHandler::OnReceiveDataBuffer(
           if (connected) {
             const bool auto_privacy = runtime->privacy_sessions_.SetNoScreenOnly(
                 remote_id, no_screen_only, runtime->config_center_->IsEnablePrivacyScreen());
+            runtime->privacy_sessions_.SetRemoteUpdateOnly(remote_id, remote_update_only);
             runtime->privacy_sessions_.SetRemoteAppOnly(remote_id, remote_app_only);
+            const bool ext_auto_privacy =
+                runtime->privacy_sessions_.SetExtendedDisplayOnly(
+                    remote_id, extended_display_only,
+                    runtime->config_center_->IsEnablePrivacyScreen());
             if (remote_app_only) {
               if (auto disp = runtime->controller_displays_.find(remote_id);
                   disp != runtime->controller_displays_.end()) {
@@ -1280,12 +1393,16 @@ void PeerEventHandler::OnReceiveDataBuffer(
               }
             }
             runtime->disconnect_lock_.SetNoScreenOnly(remote_id, no_screen_only);
+            runtime->disconnect_lock_.SetRemoteUpdateOnly(remote_id, remote_update_only);
+            runtime->disconnect_lock_.SetExtendedDisplayOnly(remote_id, extended_display_only);
             runtime->devices_.OnControllerConnectionsChanged(remote_id);
-            if (!no_screen_only && was_no_screen_only && !runtime->UsesHostMirror(remote_id))
+            if (!no_screen_only && !extended_display_only && was_no_screen_only &&
+                !runtime->UsesHostMirror(remote_id))
               runtime->start_mouse_controller_ = true;
-            if (no_screen_only || was_no_screen_only)
-              runtime->ApplyPrivacyAdmission(auto_privacy);
-            if (no_screen_only && !runtime->privacy_sessions_.HasInteractiveControllers()) {
+            if (no_screen_only || was_no_screen_only || extended_display_only || ext_auto_privacy)
+              runtime->ApplyPrivacyAdmission(auto_privacy || ext_auto_privacy);
+            if ((no_screen_only || extended_display_only) &&
+                !runtime->privacy_sessions_.HasInteractiveControllers()) {
               runtime->ResetRemoteHostAudioOverride(/*refresh_capture=*/false);
               reset_host_audio = true;
             }
@@ -1293,21 +1410,27 @@ void PeerEventHandler::OnReceiveDataBuffer(
                      (found->second == MiniRtcConnectionConnecting ||
                       found->second == MiniRtcConnectionGathering)) {
             runtime->privacy_sessions_.RememberNoScreenOnly(remote_id, no_screen_only);
+            runtime->privacy_sessions_.RememberRemoteUpdateOnly(remote_id, remote_update_only);
             runtime->privacy_sessions_.RememberRemoteAppOnly(remote_id, remote_app_only);
+            runtime->privacy_sessions_.RememberExtendedDisplayOnly(remote_id, extended_display_only);
             runtime->disconnect_lock_.SetNoScreenOnly(remote_id, no_screen_only);
+            runtime->disconnect_lock_.SetRemoteUpdateOnly(remote_id, remote_update_only);
+            runtime->disconnect_lock_.SetExtendedDisplayOnly(remote_id, extended_display_only);
           }
         }
         if (reset_host_audio) {
           runtime->RefreshHostSpeakerCaptureOptions();
         }
+        runtime->extended_display_.NoteControllerCapabilities(
+            remote_id, extended_display_only);
         runtime->remote_app_.NoteControllerCapabilities(remote_id, remote_app_only);
         // Admit automatic privacy before the same hello can release capture.
         runtime->SetControllerPrivacySupport(
             remote_id, remote_action.i.supports_privacy_screen);
         if (no_screen_only) {
           runtime->gamepad_host_.OnControllerDisconnected(remote_id);
-          // Pure file-transfer or tunnel-only sessions do not alter host display
-          // resolutions or hold up capture startup for interactive controllers.
+          // Pure file-transfer, tunnel-only, or remote-update-only sessions do
+          // not alter host display resolutions or hold up capture startup.
           if (!runtime->UsesHostMirror(remote_id) &&
               !runtime->preview_subscriptions_.Get(remote_id)) {
             MiniRtcSetVideoSendPaused(bound_peer, wire_id.data(),
@@ -1317,7 +1440,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
           }
           std::lock_guard lock(runtime->display_resolution_commands_mutex_);
           runtime->initial_display_resolutions_.erase(remote_id);
-        } else if (remote_app_only) {
+        } else if (remote_app_only || extended_display_only) {
           std::lock_guard lock(runtime->display_resolution_commands_mutex_);
           runtime->initial_display_resolutions_.erase(remote_id);
         } else {
@@ -1366,6 +1489,21 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
   if (remote_action.type == ControlType::mouse && remote_action.m.relative &&
       !HostSupportsRelativeMouse())
     return InputOutcome::ignored;
+  if (extended_display_.SuppressesDesktopVideo(remote_id)) {
+    if (remote_action.type == ControlType::display_id) {
+      return InputOutcome::ignored;
+    }
+    if (remote_action.type == ControlType::mouse ||
+        remote_action.type == ControlType::keyboard ||
+        remote_action.type == ControlType::keyboard_state ||
+        remote_action.type == ControlType::text_input ||
+        remote_action.type == ControlType::touch_frame) {
+      if (!extended_display_.HasActiveHostSession(remote_id) ||
+          !extended_display_.HostSessionAllowsInput(remote_id)) {
+        return InputOutcome::ignored;
+      }
+    }
+  }
   if (remote_app_.SuppressesDesktopVideo(remote_id) &&
       !remote_app_.HasActiveHostSession(remote_id)) {
     // A remote_app_only controller with no active target window must not inject
@@ -1417,9 +1555,11 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
     return InputOutcome::ignored;
   }
 
+  const bool ext_session = extended_display_.HasActiveHostSession(remote_id);
   int display = remote_action.mouse_display;
-  if (remote_action.type == ControlType::touch_frame ||
-      (remote_action.type == ControlType::mouse && display < 0)) {
+  if (!ext_session &&
+      (remote_action.type == ControlType::touch_frame ||
+       (remote_action.type == ControlType::mouse && display < 0))) {
     std::shared_lock lock(connection_status_mutex_);
     const auto it = controller_displays_.find(remote_id);
     if (it == controller_displays_.end()) return InputOutcome::ignored;
@@ -1428,6 +1568,16 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
   if (remote_action.type == ControlType::touch_frame) {
     if (remote_app_.HasActiveHostSession(remote_id)) {
       return InputOutcome::ignored;
+    }
+    if (ext_session) {
+      if (!extended_display_.HostSessionAllowsInput(remote_id)) {
+        return InputOutcome::ignored;
+      }
+      DisplayInfo ext_display("", 0, 0, 0, 0);
+      if (!extended_display_.GetActiveHostDisplayInfo(remote_id, &ext_display)) {
+        return InputOutcome::ignored;
+      }
+      return devices_.ApplyTouchOnDisplay(remote_id, remote_action, ext_display);
     }
     return devices_.ApplyTouch(remote_id, remote_action, display);
   }
@@ -1464,6 +1614,13 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
 
 InputOutcome GuiRuntime::InjectRemoteMouse(const std::string& remote_id,
                                           RemoteAction remote_action, int display) {
+  if (extended_display_.HasActiveHostSession(remote_id)) {
+    if (!extended_display_.HostSessionAllowsInput(remote_id) ||
+        privacy_.Snapshot().remote_paused) {
+      return InputOutcome::ignored;
+    }
+    return extended_display_.InjectHostMouse(remote_id, remote_action);
+  }
   if (remote_app_.HasActiveHostSession(remote_id) && !remote_action.m.relative) {
     if (privacy_.Snapshot().remote_paused) {
       return InputOutcome::ignored;

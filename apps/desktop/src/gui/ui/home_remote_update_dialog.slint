@@ -1,0 +1,239 @@
+import { UiTheme } from "ui_theme.slint";
+import { UiRadius } from "ui_radius.slint";
+import { FlatSurface, UiSurface } from "ui_surface.slint";
+import { WorkbenchCard, WorkbenchStyle, WorkbenchButton } from "workbench_controls.slint";
+import { FontAwesomeIcons, ButtonStyle } from "common.slint";
+
+// Modal dialog for checking and triggering remote host upgrades directly from
+// the home screen recent-device three-dot menu without opening a stream window.
+export component HomeRemoteUpdateDialog inherits Rectangle {
+    in property <string> title;
+    in property <string> device-name;
+    // 0=idle, 1=connecting, 2=checking, 3=up_to_date, 4=available,
+    // 5=downloading, 6=verifying, 7=ready_for_auth, 8=installing,
+    // 9=restarting, 10=verifying_reconnect, 11=succeeded, 12=failed
+    in property <int> phase: 0;
+    in property <string> version-text;
+    in property <string> status-text;
+    in property <string> detail-text;
+    in property <int> progress: -1;
+    in property <bool> can-upgrade: false;
+    in property <bool> can-open-desktop: false;
+    in property <bool> can-retry: false;
+    in property <bool> busy: false;
+    in property <string> upgrade-label;
+    in property <string> open-desktop-label;
+    in property <string> retry-label;
+    in property <string> close-label;
+    in property <string> cancel-label;
+    callback start-upgrade();
+    callback open-desktop();
+    callback retry();
+    callback dismiss();
+
+    private property <bool> is-success: root.phase == 3 || root.phase == 11;
+    private property <bool> is-error: root.phase == 12;
+    private property <bool> is-warning: root.phase == 7;
+    private property <string> badge-icon:
+        root.is-success ? FontAwesomeIcons.check
+        : root.is-error || root.is-warning ? FontAwesomeIcons.triangle-exclamation
+        : root.phase == 4 ? FontAwesomeIcons.circle-arrow-up
+        : FontAwesomeIcons.hourglass-half;
+    private property <color> badge-bg:
+        root.is-success ? UiTheme.success-fill(#e9f6ef)
+        : root.is-error ? UiTheme.error-fill(#fbe0e0)
+        : root.is-warning ? UiTheme.warning-fill(#fff4d6)
+        : UiTheme.accent-fill(#dbeafe);
+    private property <color> badge-fg:
+        root.is-success ? UiTheme.success-text(#146c49)
+        : root.is-error ? UiTheme.danger-text
+        : root.is-warning ? UiTheme.warning-text(#805b12)
+        : UiTheme.accent-text(#1d4ed8);
+
+    background: UiTheme.scrim(#15223850);
+
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.dismiss();
+                return accept;
+            }
+            if event.text == Key.Return {
+                if root.can-upgrade {
+                    root.start-upgrade();
+                    return accept;
+                }
+                if root.can-open-desktop {
+                    root.open-desktop();
+                    return accept;
+                }
+                if root.can-retry {
+                    root.retry();
+                    return accept;
+                }
+                if !root.busy {
+                    root.dismiss();
+                    return accept;
+                }
+            }
+            return reject;
+        }
+        TouchArea {
+            clicked => {
+                if !root.busy { root.dismiss(); }
+            }
+            scroll-event(event) => { accept }
+        }
+        popup := WorkbenchCard {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(parent.width - 36px, 436px);
+            height: contents.preferred-height;
+            TouchArea {
+                scroll-event(event) => { accept }
+            }
+            contents := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    Rectangle {
+                        width: 34px;
+                        height: 34px;
+                        border-radius: 17px;
+                        background: root.badge-bg;
+                        Text {
+                            text: root.badge-icon;
+                            font-family: "Font Awesome 6 Free";
+                            font-weight: 900;
+                            font-size: 14px;
+                            color: root.badge-fg;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        alignment: center;
+                        Text {
+                            text: root.title;
+                            font-size: 15px;
+                            font-weight: 600;
+                            color: WorkbenchStyle.text;
+                            overflow: elide;
+                        }
+                        if root.device-name != "": Text {
+                            text: root.device-name;
+                            font-size: 12px;
+                            color: WorkbenchStyle.muted-text;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                if root.version-text != "": FlatSurface {
+                    height: max(32px, version-label.preferred-height + 14px);
+                    background: WorkbenchStyle.field-surface;
+                    outline-color: UiSurface.edge;
+                    border-radius: UiRadius.control;
+                    version-label := Text {
+                        x: 12px;
+                        y: 7px;
+                        width: parent.width - 24px;
+                        text: root.version-text;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: WorkbenchStyle.text;
+                        wrap: word-wrap;
+                    }
+                }
+
+                if root.status-text != "": Text {
+                    text: root.status-text;
+                    font-size: 13px;
+                    font-weight: 500;
+                    color: root.is-error ? UiTheme.danger-text
+                        : root.is-success ? UiTheme.success-text(#146c49)
+                        : WorkbenchStyle.text;
+                    wrap: word-wrap;
+                }
+
+                if root.progress >= 0: VerticalLayout {
+                    spacing: 4px;
+                    Rectangle {
+                        height: 8px;
+                        border-radius: 4px;
+                        background: UiTheme.pick(#dfe5ee, #383b42);
+                        clip: true;
+                        Rectangle {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width * clamp(root.progress, 0, 100) / 100;
+                            height: parent.height;
+                            border-radius: 4px;
+                            background: ButtonStyle.selected;
+                            animate width { duration: 120ms; easing: ease-out; }
+                        }
+                    }
+                    Text {
+                        text: clamp(root.progress, 0, 100) + "%";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: WorkbenchStyle.muted-text;
+                        horizontal-alignment: right;
+                    }
+                }
+
+                if root.detail-text != "": Text {
+                    text: root.detail-text;
+                    font-size: 12px;
+                    color: WorkbenchStyle.muted-text;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    padding-top: 4px;
+                    WorkbenchButton {
+                        width: max(84px, self.content-width + 8px);
+                        height: 34px;
+                        text: root.busy ? root.cancel-label : root.close-label;
+                        clicked => { root.dismiss(); }
+                    }
+                    if root.can-retry: WorkbenchButton {
+                        width: max(96px, self.content-width + 8px);
+                        height: 34px;
+                        primary: true;
+                        icon: FontAwesomeIcons.rotate;
+                        icon-size: 12px;
+                        text: root.retry-label;
+                        clicked => { root.retry(); }
+                    }
+                    if root.can-open-desktop: WorkbenchButton {
+                        width: max(128px, self.content-width + 8px);
+                        height: 34px;
+                        primary: true;
+                        icon: FontAwesomeIcons.display;
+                        icon-size: 12px;
+                        text: root.open-desktop-label;
+                        clicked => { root.open-desktop(); }
+                    }
+                    if root.can-upgrade: WorkbenchButton {
+                        width: max(116px, self.content-width + 8px);
+                        height: 34px;
+                        primary: true;
+                        icon: FontAwesomeIcons.circle-arrow-up;
+                        icon-size: 12px;
+                        text: root.upgrade-label;
+                        clicked => { root.start-upgrade(); }
+                    }
+                }
+            }
+        }
+    }
+}

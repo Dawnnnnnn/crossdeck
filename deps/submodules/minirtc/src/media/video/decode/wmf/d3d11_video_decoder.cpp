@@ -275,6 +275,10 @@ class D3D11VideoDecoder::Impl {
     textures_ = {};
     native_textures_supported_ = true;
     manager_.Reset();
+    if (context_) {
+      context_->ClearState();
+      context_->Flush();
+    }
     context_.Reset();
     device_.Reset();
     timestamps_.clear();

@@ -712,4 +712,71 @@
     <string name="text_dabb1667d88f3143" formatted="false">"Rota de rede"</string>
     <string name="text_4e2a817d9b817d65" formatted="false">"Controle"</string>
     <string name="text_db43c41a66bda2a8" formatted="false">"O texto da área de transferência excede 4 MiB"</string>
+    <string name="text_bd9890ee0dd4a7ec" formatted="false">"Verificar / Atualização remota"</string>
+    <string name="text_a2b46fee094fadcc" formatted="false">"A atualização remota é compatível apenas com hosts de desktop Windows, macOS e Linux."</string>
+    <string name="text_be4c81ac6de3c7be" formatted="false">"Abrir área de trabalho remota"</string>
+    <string name="text_5694a56c3deceb95" formatted="false">"Versão atual: v{0}"</string>
+    <string name="text_76d6615e2553f50b" formatted="false">"Conectando sem tela…"</string>
+    <string name="text_5faef11f78780a32" formatted="false">"Reconectará sem tela para verificar a nova versão e encerrará a conexão temporária automaticamente."</string>
+    <string name="text_7fb1abbe89545815" formatted="false">"O host remoto foi atualizado com sucesso."</string>
+    <string name="text_95141843a2bd689a" formatted="false">"Esta sessão não tem autorização para atualização remota. Tente novamente ou abra a área de trabalho remota."</string>
+    <string name="text_facad25138baee5d" formatted="false">"Esta versão do host remoto não oferece suporte a atualizações automáticas remotas. Atualize manualmente."</string>
+    <string name="text_a1b2638510a8886b" formatted="false">"Não foi possível obter os dados da versão mais recente localmente. Clique em Tentar novamente para verificar pelo host."</string>
+    <string name="text_6637eea366cecc86" formatted="false">"Aguardar em segundo plano"</string>
+    <string name="text_ca05aae6c04090bd" formatted="false">"Conectado. Lendo a versão do host remoto…"</string>
+    <string name="text_609e9297e213fda3" formatted="false">"Obtendo versão do host…"</string>
+    <string name="text_4c4d67769947d677" formatted="false">"Reconectando sem tela…"</string>
+    <string name="text_72ff7de9988e36d6" formatted="false">"Há outra sessão remota ativa. Desconecte-a antes de verificar outro dispositivo."</string>
+    <string name="text_c1c804c0bf3787ef" formatted="false">"Conectar como tela estendida"</string>
+    <string name="text_fdc1207cd2f9df04" formatted="false">"Tela estendida"</string>
+    <string name="text_bd2b393267cef22d" formatted="false">"Posição em relação ao host"</string>
+    <string name="text_6a24b14f33c72be4" formatted="false">"Esquerda"</string>
+    <string name="text_1cf1d4d0b24b0b16" formatted="false">"Direita"</string>
+    <string name="text_3e9f8413bca1bff8" formatted="false">"Acima"</string>
+    <string name="text_b399f3748fa231b7" formatted="false">"Abaixo"</string>
+    <string name="text_f48164ea8a3451e1" formatted="false">"Taxa de atualização"</string>
+    <string name="text_ab12b9f331f90d9d" formatted="false">"Ajustar à tela local"</string>
+    <string name="text_f3a272f156efa705" formatted="false">"Permitir toque e entrada de teclado/mouse"</string>
+    <string name="text_e727eecd015e42d6" formatted="false">"Quando desativado, atua apenas como tela secundária (o cursor do host continua visível)."</string>
+    <string name="text_9161d7dc365d10f8" formatted="false">"Conectar tela estendida"</string>
+    <string name="text_e430c9e11ccb06f6" formatted="false">"Instalar driver"</string>
+    <string name="text_ce6da56a6eeb0686" formatted="false">"O modo de tela estendida atualmente oferece suporte apenas a hosts Windows."</string>
+    <string name="text_74ff13f7d35173fa" formatted="false">"O modo de tela estendida só oferece suporte a hosts Windows (dispositivo selecionado: {0})."</string>
+    <string name="text_fd8d8360181632aa" formatted="false">"Já existe uma conexão ativa. Desconecte-a antes de iniciar a tela estendida."</string>
+    <string name="text_70d6ccb22290f3df" formatted="false">"Criando tela estendida virtual do Windows…"</string>
+    <string name="text_efe728c66216a8ee" formatted="false">"Preparando tela estendida virtual do Windows…"</string>
+    <string name="text_87c96748338e9c9f" formatted="false">"Solicitando ao host a instalação do driver de tela virtual…"</string>
+    <string name="text_be4f56b27fceb336" formatted="false">"Saindo da tela estendida…"</string>
+    <string name="text_7209a4671cd4ad67" formatted="false">"Driver de tela virtual ausente"</string>
+    <string name="text_ac2bad600bc3cf8f" formatted="false">"Permissão de administrador necessária no host"</string>
+    <string name="text_8c674747c71fb756" formatted="false">"Tela estendida não compatível"</string>
+    <string name="text_6c18e163a5272b45" formatted="false">"Falha ao iniciar a tela estendida"</string>
+    <string name="text_a6f541cd75d82e91" formatted="false">"Não foi possível iniciar a tela estendida. Tente novamente."</string>
+    <string name="text_42674c53f4ad0f70" formatted="false">"Erro na tela estendida: {0}"</string>
+    <string name="text_9e8285b9cd3340ef" formatted="false">"Este host remoto não oferece suporte ao modo de tela estendida (apenas hosts Windows)."</string>
+    <string name="text_61867d3920da0cf8" formatted="false">"O driver de tela virtual (usbmmidd) não está instalado no host Windows."</string>
+    <string name="text_f75e9ad68fa7382c" formatted="false">"Os arquivos do driver de tela virtual estão ausentes no host Windows. Reinstale a versão mais recente do CrossDeck."</string>
+    <string name="text_e6580da17d63a922" formatted="false">"O host não possui permissão de administrador ou o serviço do sistema para criar/instalar a tela virtual."</string>
+    <string name="text_d598938b82f4fc42" formatted="false">"Toque em \"Instalar driver\" para solicitar a instalação automática no host Windows (pode aparecer um aviso UAC sem o serviço)."</string>
+    <string name="text_23239012f4f69ec7" formatted="false">"A tela de privacidade está ativa no host e não pode funcionar junto com o modo de tela estendida."</string>
+    <string name="text_d6fdba03a4175f20" formatted="false">"O host atingiu o número máximo de telas estendidas ativas."</string>
+    <string name="text_30c75e89bf881579" formatted="false">"A resolução ou taxa de atualização solicitada não é compatível com o host."</string>
+    <string name="text_ced760a1868e80e0" formatted="false">"Falha ao aplicar o layout da tela estendida no host. Tente novamente ou verifique as configurações de vídeo."</string>
+    <string name="text_621c6287b9cf6288" formatted="false">"Falha ao criar a tela estendida virtual no host. Tente novamente."</string>
+    <string name="text_f92ac6671c3ff007" formatted="false">"Falha ao liberar a tela estendida virtual no host."</string>
+    <string name="text_fb4ee6f341a374a4" formatted="false">"Esta sessão não tem autorização para controlar a tela estendida."</string>
+    <string name="text_9d18cbeccf0f7e4f" formatted="false">"O host está processando outra alteração de vídeo. Tente novamente em instantes."</string>
+    <string name="text_273d6387abeef5f3" formatted="false">"O driver de tela virtual foi instalado. Reinicie o host Windows antes de conectar."</string>
+    <string name="text_c7fa6b0129b534f6" formatted="false">"Pos.: "</string>
+    <string name="text_e737f0e30b57e3bc" formatted="false">"Toque: On"</string>
+    <string name="text_f30aa258fb2578ad" formatted="false">"Toque: Off"</string>
+    <string name="text_55c96013b4e2e620" formatted="false">"São necessárias permissões de administrador ou o serviço do sistema no host para a tela estendida."</string>
+    <string name="text_f8dc62b5e0e0e936" formatted="false">"Tela estendida ativa em segundo plano, toque para voltar"</string>
+    <string name="text_6c2b6443c41fa934" formatted="false">"Tela estendida conectada; permanece ativa ao alternar de app"</string>
+    <string name="text_8c56f94626db85ef" formatted="false">"Tela estendida não compatível com este dispositivo"</string>
+    <string name="text_a6388db8d1b03a18" formatted="false">"A versão do host Windows é muito antiga. Atualize o host primeiro para usar a tela estendida."</string>
+    <string name="text_b2ba8b2032ffdd98" formatted="false">"A tela virtual do Windows será liberada imediatamente e você voltará ao início."</string>
+    <string name="text_df864861706a9f8f" formatted="false">"Sair da tela estendida"</string>
+    <string name="text_37aae02dbde622d5" formatted="false">"Sair do modo de tela estendida?"</string>
+    <string name="text_87f80bd40d7156a4" formatted="false">" (paisagem ajustada automaticamente)"</string>
 </resources>

@@ -6,12 +6,14 @@
 #include <remote_action.h>
 #include <remote_app_protocol.h>
 
+#include "application/remote_update_reconnect.h"
 #include "captured_cursor_image.h"
 #include "cursor_image.h"
 #include "cursor_position.h"
 #include "cursor_presentation.h"
 #include "display_info.h"
 #include "features/input/pointer_motion.h"
+#include "runtime/extended_display_runtime.h"
 
 namespace {
 
@@ -320,6 +322,329 @@ int main() {
                      !crossdesk::MapScreenCursorToWindow(10.0, 10.0, bad_geom,
                                                          &cur),
                  "NaN coordinates and degenerate window rects must be rejected");
+  }
+
+  // Headless remote-update reconnect tracker (remote_update_only = true).
+  {
+    using Tracker = crossdesk::RemoteUpdateReconnectTracker;
+    using Phase = Tracker::Phase;
+    const Tracker::Clock::time_point t0{};
+    Tracker tracker;
+
+    Tracker::Target target{};
+    target.remote_id = "peer-headless";
+    target.password = "secret-pass";
+    target.remember_password = true;
+    target.remote_update_only = true;
+    target.previous_version = "1.7.13-28";
+    target.expected_version = "1.7.13-29";
+    target.estimated_restart_seconds = 25;
+
+    tracker.Begin(target, t0);
+    auto snap = tracker.GetSnapshot(t0);
+    ok &= Expect(tracker.Active() && tracker.Matches("peer-headless") &&
+                     snap.phase == Phase::WaitingForRestart &&
+                     snap.remote_update_only &&
+                     !tracker.PollShouldAttempt(t0 + std::chrono::seconds(10)),
+                 "headless reconnect tracker must wait for disconnect and preserve remote_update_only");
+
+    tracker.OnDisconnected(t0 + std::chrono::seconds(2));
+    snap = tracker.GetSnapshot(t0 + std::chrono::seconds(2));
+    ok &= Expect(snap.phase == Phase::Reconnecting && snap.remote_update_only &&
+                     !tracker.PollShouldAttempt(t0 + std::chrono::seconds(5)),
+                 "headless reconnect must respect initial disconnect delay");
+    ok &= Expect(tracker.PollShouldAttempt(t0 + std::chrono::seconds(7)),
+                 "headless reconnect must trigger first attempt after delay");
+    snap = tracker.GetSnapshot(t0 + std::chrono::seconds(7));
+    ok &= Expect(snap.attempts == 1 && snap.attempt_in_flight &&
+                     snap.remote_update_only,
+                 "headless reconnect snapshot must report in-flight attempt");
+    ok &= Expect(!tracker.PollShouldAttempt(t0 + std::chrono::seconds(8)),
+                 "must not double-fire while attempt is in flight");
+
+    tracker.OnAttemptFailed(t0 + std::chrono::seconds(9));
+    ok &= Expect(tracker.PollShouldAttempt(t0 + std::chrono::seconds(15)),
+                 "failed attempt must schedule backoff retry");
+    ok &= Expect(tracker.OnReconnectedWithVersion("1.7.13-29") == Phase::Succeeded,
+                 "upgraded version must verify as Succeeded");
+    snap = tracker.GetSnapshot(t0 + std::chrono::seconds(16));
+    ok &= Expect(!tracker.Active() && snap.phase == Phase::Succeeded &&
+                     snap.confirmed_version == "1.7.13-29" &&
+                     snap.remote_update_only && tracker.target().password.empty(),
+                 "Succeeded must confirm version, keep remote_update_only, and scrub password");
+
+    // Version unchanged path.
+    tracker.Begin(target, t0);
+    tracker.OnDisconnected(t0 + std::chrono::seconds(1));
+    ok &= Expect(tracker.OnReconnectedWithVersion("1.7.13-28") ==
+                     Phase::VersionUnchanged &&
+                     !tracker.Active() && tracker.target().password.empty(),
+                 "same version after restart must report VersionUnchanged");
+
+    // Timeout path after 90s.
+    tracker.Begin(target, t0);
+    tracker.OnDisconnected(t0 + std::chrono::seconds(1));
+    ok &= Expect(!tracker.PollShouldAttempt(t0 + std::chrono::seconds(91)) &&
+                     tracker.GetSnapshot(t0 + std::chrono::seconds(91)).phase ==
+                         Phase::TimedOut &&
+                     tracker.target().password.empty(),
+                 "exceeding 90s deadline must transition to TimedOut and scrub password");
+
+    tracker.Cancel();
+    snap = tracker.GetSnapshot(t0);
+    ok &= Expect(!tracker.Active() && snap.phase == Phase::Idle &&
+                     !snap.remote_update_only,
+                 "Cancel must reset tracker state");
+  }
+
+  // ExtendedDisplayRuntime pure policy, cursor remapping, reverse input
+  // coordinate mapping (including negative virtual-desktop coordinates), and
+  // 10-second unexpected-disconnect grace timer.
+  {
+    const auto near = [](double a, double b, double eps = 1e-4) {
+      return std::abs(a - b) <= eps;
+    };
+
+    // 1. Host command policy evaluator.
+    crossdesk::ExtendedDisplayAccessContext ctx{};
+    ctx.host_supported = true;
+    ctx.authorized_controller = true;
+    ctx.uses_host_mirror = false;
+    ctx.no_screen_only = false;
+    ctx.privacy_active = false;
+    ctx.screen_locked = false;
+    ctx.has_active_owner = false;
+    ctx.active_count = 0;
+    ctx.max_count = 1;
+    ctx.requester_id = "ctrl-a";
+
+    crossdesk::ExtendedDisplayCommand start_cmd{};
+    start_cmd.action = crossdesk::ExtendedDisplayAction::start;
+    start_cmd.width = 1920;
+    start_cmd.height = 1080;
+    start_cmd.refresh_rate = 60;
+    start_cmd.placement = crossdesk::ExtendedDisplayPlacement::left;
+
+    auto dec = crossdesk::EvaluateExtendedDisplayCommandPolicy(ctx, start_cmd);
+    ok &= Expect(dec.allowed && !dec.should_reply_error,
+                 "authorized start on supported host must be allowed");
+
+    // Unauthorized controller & host mirror -> silent drop.
+    {
+      auto bad = ctx;
+      bad.authorized_controller = false;
+      dec = crossdesk::EvaluateExtendedDisplayCommandPolicy(bad, start_cmd);
+      ok &= Expect(!dec.allowed && !dec.should_reply_error,
+                   "unauthorized controller must be dropped silently");
+      bad = ctx;
+      bad.uses_host_mirror = true;
+      dec = crossdesk::EvaluateExtendedDisplayCommandPolicy(bad, start_cmd);
+      ok &= Expect(!dec.allowed && !dec.should_reply_error,
+                   "host mirror must be dropped silently");
+    }
+
+    // Unsupported host platform -> reply unsupported.
+    {
+      auto unsupported = ctx;
+      unsupported.host_supported = false;
+      dec = crossdesk::EvaluateExtendedDisplayCommandPolicy(unsupported,
+                                                            start_cmd);
+      ok &= Expect(!dec.allowed && dec.should_reply_error &&
+                       dec.reason == crossdesk::kExtendedDisplayReasonUnsupported,
+                   "unsupported host must return unsupported reason");
+    }
+
+    // No-screen-only controller -> unauthorized.
+    {
+      auto ns = ctx;
+      ns.no_screen_only = true;
+      dec = crossdesk::EvaluateExtendedDisplayCommandPolicy(ns, start_cmd);
+      ok &= Expect(
+          !dec.allowed && dec.should_reply_error &&
+              dec.reason == crossdesk::kExtendedDisplayReasonSessionUnauthorized,
+          "no-screen-only session must not provision extended display");
+    }
+
+    // Privacy screen active -> privacy_active; query still allowed.
+    {
+      auto priv = ctx;
+      priv.privacy_active = true;
+      dec = crossdesk::EvaluateExtendedDisplayCommandPolicy(priv, start_cmd);
+      ok &= Expect(
+          !dec.allowed && dec.should_reply_error &&
+              dec.reason == crossdesk::kExtendedDisplayReasonPrivacyActive,
+          "start while privacy screen active must return privacy_active");
+      crossdesk::ExtendedDisplayCommand query_cmd{};
+      query_cmd.action = crossdesk::ExtendedDisplayAction::query;
+      dec = crossdesk::EvaluateExtendedDisplayCommandPolicy(priv, query_cmd);
+      ok &= Expect(dec.allowed, "read-only query must remain allowed");
+    }
+
+    // Screen locked -> unauthorized.
+    {
+      auto locked = ctx;
+      locked.screen_locked = true;
+      dec = crossdesk::EvaluateExtendedDisplayCommandPolicy(locked, start_cmd);
+      ok &= Expect(
+          !dec.allowed && dec.should_reply_error &&
+              dec.reason == crossdesk::kExtendedDisplayReasonSessionUnauthorized,
+          "start while host screen locked must be denied");
+    }
+
+    // Limit reached for another controller, but same owner reconnect allowed.
+    {
+      auto busy = ctx;
+      busy.has_active_owner = true;
+      busy.active_owner_id = "ctrl-a";
+      busy.active_count = 1;
+      busy.requester_id = "ctrl-b";
+      dec = crossdesk::EvaluateExtendedDisplayCommandPolicy(busy, start_cmd);
+      ok &= Expect(!dec.allowed && dec.should_reply_error &&
+                       dec.reason == crossdesk::kExtendedDisplayReasonLimitReached,
+                   "second controller exceeding max_count must receive limit_reached");
+
+      crossdesk::ExtendedDisplayCommand update_cmd = start_cmd;
+      update_cmd.action = crossdesk::ExtendedDisplayAction::update_layout;
+      dec = crossdesk::EvaluateExtendedDisplayCommandPolicy(busy, update_cmd);
+      ok &= Expect(
+          !dec.allowed && dec.should_reply_error &&
+              dec.reason == crossdesk::kExtendedDisplayReasonSessionUnauthorized,
+          "non-owner update_layout must be rejected");
+
+      crossdesk::ExtendedDisplayCommand stop_cmd{};
+      stop_cmd.action = crossdesk::ExtendedDisplayAction::stop;
+      dec = crossdesk::EvaluateExtendedDisplayCommandPolicy(busy, stop_cmd);
+      ok &= Expect(
+          !dec.allowed && dec.should_reply_error &&
+              dec.reason == crossdesk::kExtendedDisplayReasonSessionUnauthorized,
+          "non-owner stop must be rejected");
+
+      busy.requester_id = "ctrl-a";
+      ok &= Expect(
+          crossdesk::EvaluateExtendedDisplayCommandPolicy(busy, start_cmd).allowed &&
+              crossdesk::EvaluateExtendedDisplayCommandPolicy(busy, update_cmd).allowed &&
+              crossdesk::EvaluateExtendedDisplayCommandPolicy(busy, stop_cmd).allowed,
+          "current owner must be allowed to start/reconnect, update_layout, and stop");
+    }
+
+    // Invalid params -> invalid_params.
+    {
+      auto bad_cmd = start_cmd;
+      bad_cmd.width = 100;
+      dec = crossdesk::EvaluateExtendedDisplayCommandPolicy(ctx, bad_cmd);
+      ok &= Expect(!dec.allowed && dec.should_reply_error &&
+                       dec.reason == crossdesk::kExtendedDisplayReasonInvalidParams,
+                   "out-of-range resolution must return invalid_params");
+    }
+
+    // 2. Host cursor -> extended display normalized remapping.
+    float nx = 0.0f;
+    float ny = 0.0f;
+    bool in_bounds = false;
+    // Right placement [1920, 0, 3840, 1080].
+    ok &= Expect(crossdesk::MapHostCursorToExtendedDisplay(
+                     1920, 0, 3840, 1080, 2880.0, 540.0, &nx, &ny, &in_bounds) &&
+                     in_bounds && near(nx, 0.5) && near(ny, 0.5),
+                 "right-placed extended display midpoint cursor mapping failed");
+    ok &= Expect(crossdesk::MapHostCursorToExtendedDisplay(
+                     1920, 0, 3840, 1080, 960.0, 540.0, &nx, &ny, &in_bounds) &&
+                     !in_bounds,
+                 "cursor on primary monitor must report in_bounds=false");
+    ok &= Expect(crossdesk::MapHostCursorToExtendedDisplay(
+                     1920, 0, 3840, 1080, 3840.0, 540.0, &nx, &ny, &in_bounds) &&
+                     !in_bounds,
+                 "cursor on exclusive right edge must report in_bounds=false");
+
+    // Left negative placement [-1920, 0, 0, 1080].
+    ok &= Expect(crossdesk::MapHostCursorToExtendedDisplay(
+                     -1920, 0, 0, 1080, -1920.0, 0.0, &nx, &ny, &in_bounds) &&
+                     in_bounds && near(nx, 0.0) && near(ny, 0.0),
+                 "left negative placement origin must map to (0, 0)");
+    ok &= Expect(crossdesk::MapHostCursorToExtendedDisplay(
+                     -1920, 0, 0, 1080, -960.0, 540.0, &nx, &ny, &in_bounds) &&
+                     in_bounds && near(nx, 0.5) && near(ny, 0.5),
+                 "left negative placement midpoint must map to (0.5, 0.5)");
+    ok &= Expect(crossdesk::MapHostCursorToExtendedDisplay(
+                     -1920, 0, 0, 1080, 0.0, 540.0, &nx, &ny, &in_bounds) &&
+                     !in_bounds,
+                 "left negative placement must exclude primary x=0");
+
+    // Top negative placement [0, -1080, 1920, 0].
+    ok &= Expect(crossdesk::MapHostCursorToExtendedDisplay(
+                     0, -1080, 1920, 0, 960.0, -540.0, &nx, &ny, &in_bounds) &&
+                     in_bounds && near(nx, 0.5) && near(ny, 0.5),
+                 "top negative placement midpoint must map to (0.5, 0.5)");
+    ok &= Expect(crossdesk::MapHostCursorToExtendedDisplay(
+                     0, -1080, 1920, 0, 960.0, 0.0, &nx, &ny, &in_bounds) &&
+                     !in_bounds,
+                 "top negative placement must exclude primary y=0");
+
+    // NaN / invalid rect rejection.
+    const double nan_d = std::numeric_limits<double>::quiet_NaN();
+    ok &= Expect(!crossdesk::MapHostCursorToExtendedDisplay(
+                     100, 100, 100, 200, 100.0, 150.0, &nx, &ny, &in_bounds) &&
+                     !crossdesk::MapHostCursorToExtendedDisplay(
+                         0, 0, 1920, 1080, nan_d, 100.0, &nx, &ny, &in_bounds),
+                 "degenerate rect and NaN cursor must return false");
+
+    // 3. Reverse controller pointer -> virtual desktop pixel mapping.
+    int px = 0;
+    int py = 0;
+    ok &= Expect(crossdesk::MapExtendedDisplayPointerToVirtualDesktop(
+                     1920, 0, 3840, 1080, 0.0f, 0.0f, &px, &py) &&
+                     px == 1920 && py == 0,
+                 "right placement (0,0) reverse mapping failed");
+    ok &= Expect(crossdesk::MapExtendedDisplayPointerToVirtualDesktop(
+                     1920, 0, 3840, 1080, 1.0f, 1.0f, &px, &py) &&
+                     px == 3839 && py == 1079,
+                 "right placement (1,1) must clamp to right-1, bottom-1");
+    ok &= Expect(crossdesk::MapExtendedDisplayPointerToVirtualDesktop(
+                     -1920, 0, 0, 1080, 0.0f, 0.0f, &px, &py) &&
+                     px == -1920 && py == 0,
+                 "left negative placement (0,0) reverse mapping failed");
+    ok &= Expect(crossdesk::MapExtendedDisplayPointerToVirtualDesktop(
+                     -1920, 0, 0, 1080, 0.5f, 0.5f, &px, &py) &&
+                     px == -960 && py == 540,
+                 "left negative placement (0.5,0.5) reverse mapping failed");
+    ok &= Expect(crossdesk::MapExtendedDisplayPointerToVirtualDesktop(
+                     -1920, 0, 0, 1080, 1.0f, 1.0f, &px, &py) &&
+                     px == -1 && py == 1079,
+                 "left negative placement (1,1) must stay at -1 without bleeding to x=0");
+    ok &= Expect(crossdesk::MapExtendedDisplayPointerToVirtualDesktop(
+                     0, -1080, 1920, 0, 1.0f, 1.0f, &px, &py) &&
+                     px == 1919 && py == -1,
+                 "top negative placement (1,1) must stay at y=-1");
+    ok &= Expect(crossdesk::MapExtendedDisplayPointerToVirtualDesktop(
+                     -1920, -1080, 0, 0, -0.5f, 2.0f, &px, &py) &&
+                     px == -1920 && py == -1,
+                 "out-of-range normalized input must clamp inside bounds");
+    const float nan_f = std::numeric_limits<float>::quiet_NaN();
+    ok &= Expect(!crossdesk::MapExtendedDisplayPointerToVirtualDesktop(
+                     0, 0, 1920, 1080, nan_f, 0.5f, &px, &py) &&
+                     !crossdesk::MapExtendedDisplayPointerToVirtualDesktop(
+                         100, 0, 100, 1080, 0.5f, 0.5f, &px, &py),
+                 "NaN pointer and degenerate rect must be rejected");
+
+    // 4. 10-second unexpected-disconnect grace timer.
+    crossdesk::ExtendedDisplayGraceTimer grace;
+    const auto g0 = crossdesk::ExtendedDisplayGraceTimer::Clock::time_point{};
+    grace.Enter("ctrl-a", g0);
+    ok &= Expect(grace.Active() && grace.OwnerId() == "ctrl-a" &&
+                     !grace.IsExpired(g0 + std::chrono::seconds(9)) &&
+                     grace.IsExpired(g0 + std::chrono::seconds(10)),
+                 "grace timer must expire exactly at 10s");
+    ok &= Expect(!grace.TryClaimReconnect("ctrl-b", g0 + std::chrono::seconds(3)) &&
+                     grace.Active(),
+                 "another peer must not claim grace period");
+    ok &= Expect(grace.TryClaimReconnect("ctrl-a", g0 + std::chrono::seconds(5)) &&
+                     !grace.Active(),
+                 "original owner reconnecting within 10s must seamlessly reclaim");
+    grace.Enter("ctrl-a", g0);
+    ok &= Expect(!grace.TryClaimReconnect("ctrl-a", g0 + std::chrono::seconds(10)) &&
+                     grace.IsExpired(g0 + std::chrono::seconds(10)),
+                 "reconnect at or after 10s deadline must fail");
+    grace.Cancel();
+    ok &= Expect(!grace.Active(), "Cancel must clear grace timer");
   }
   return ok ? 0 : 1;
 }

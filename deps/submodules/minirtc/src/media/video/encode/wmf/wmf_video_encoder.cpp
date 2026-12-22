@@ -182,6 +182,16 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       surface_allocator_.Reset();
     }
     device_manager_.Reset();
+    if (encoder_device_) {
+      ComPtr<ID3D11DeviceContext> immediate;
+      encoder_device_->GetImmediateContext(&immediate);
+      if (immediate) {
+        if (!capture_device_ || encoder_device_.Get() != capture_device_.Get()) {
+          immediate->ClearState();
+        }
+        immediate->Flush();
+      }
+    }
     encoder_device_.Reset();
     input_credit_ = 0;
     for (auto& header : parameter_sets_) header.clear();

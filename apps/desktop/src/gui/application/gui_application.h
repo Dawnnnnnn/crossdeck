@@ -146,10 +146,22 @@ private:
   bool RequestPasswordChange(const std::string &password);
   void HandlePasswordChangeResult();
   void HandleCredentialRecovery();
-  void SyncMainWindow();
+  void SyncMainWindow(bool force = false);
   void ManageInvite(bool lan, const std::string& action, int minutes = 0,
                     int uses = TemporaryPassword::unlimited);
-  void SyncTemporaryPassword();
+  void SyncTemporaryPassword(bool sync_ui = true);
+  void StartHomeRemoteUpdate(const std::string& remote_id);
+  void RetryHomeRemoteUpdate();
+  void TriggerHomeRemoteUpdateUpgrade();
+  void PromoteHomeRemoteUpdateToDesktop();
+  void DismissHomeRemoteUpdate(bool keep_session = false);
+  void SyncHomeRemoteUpdateDialog();
+  void OpenExtendedDisplayConnectDialog(const std::string& remote_id);
+  void ConfirmExtendedDisplayConnect(int placement, int resolution_index,
+                                     int refresh_index, bool allow_input);
+  void CancelExtendedDisplayConnect();
+  void OpenExtendedDisplayShareDialog();
+  void RefreshExtendedDisplayShareStatus();
   bool invite_was_online_ = false;
   void ShowGalleryWindow();
   void CloseGalleryWindow();
@@ -210,6 +222,7 @@ private:
   void SyncStreamRemoteApp(StreamView& view, bool connected,
                            HostPlatform remote_platform,
                            bool host_info_received);
+  void SyncStreamExtendedDisplay(StreamView& view);
   void ApplyRemoteAppSeamlessMode(StreamView& view, bool enabled);
   void AdaptStreamWindowForRemoteApp(StreamView& view, int target_width,
                                      int target_height);

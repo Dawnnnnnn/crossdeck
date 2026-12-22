@@ -37,7 +37,7 @@ namespace crossdesk {
 
 GuiRuntime::GuiRuntime()
     : clipboard_(*this), devices_(*this), transfers_(*this), port_forward_(*this),
-      remote_app_(*this), settings_(*this), keyboard_(*this),
+      remote_app_(*this), extended_display_(*this), settings_(*this), keyboard_(*this),
       remote_input_(
           [this](const std::string& id, const RemoteAction& action) {
 #ifdef _WIN32
@@ -54,11 +54,15 @@ GuiRuntime::GuiRuntime()
                 keyboard_.ReleaseRemotePressedKeys(id, "input_queue_reset");
             const bool touch_released = devices_.ReleaseTouch(id);
             const bool mouse_released = devices_.ReleaseRemoteMouseButtons(id);
+            const bool ext_mouse_released =
+                extended_display_.ReleaseHostMouseButtons(id);
             remote_app_.ResetDragAnchor(id);
             std::lock_guard lock(remote_pointer_input_mutex_);
             last_remote_pointer_input_time_.erase(id);
-            return keys_released && mouse_released && touch_released ? InputOutcome::applied
-                                                   : InputOutcome::failed;
+            return keys_released && mouse_released && ext_mouse_released &&
+                           touch_released
+                       ? InputOutcome::applied
+                       : InputOutcome::failed;
           },
           [](const std::string& id, int64_t queued_ms, int64_t execution_ms,
              InputOutcome outcome) {
@@ -95,6 +99,7 @@ GuiRuntime::~GuiRuntime() {
   gamepad_host_.SetStatusCallback({});
   gamepad_host_.ResetAll();
   remote_input_.Stop();
+  extended_display_.Shutdown();
   remote_app_.Shutdown();
 #if _WIN32
   windows_rdp_handoff_allowed_->store(false, std::memory_order_relaxed);
@@ -222,9 +227,481 @@ bool GuiRuntime::IsRemoteAppActive(const std::string& remote_id) const {
 bool GuiRuntime::RemapCursorStateForController(
     const std::string& remote_id, const std::vector<DisplayInfo>& displays,
     CursorState* state, int* out_remote_app_slot) const {
+  if (extended_display_.RemapCursorStateForController(remote_id, displays,
+                                                      state)) {
+    if (out_remote_app_slot) *out_remote_app_slot = -1;
+    return true;
+  }
   return remote_app_.RemapCursorStateForController(remote_id, displays, state,
                                                    out_remote_app_slot);
 }
+
+std::shared_ptr<gui_detail::RemoteSession>
+GuiRuntime::FindActiveSessionForDevice(const std::string& remote_id,
+                                       const std::string& lan_address,
+                                       unsigned lan_port) const {
+  if (auto direct = FindRemoteSession(remote_id);
+      direct && !direct->closing_.load()) {
+    const auto status = direct->connection_status_.load();
+    if (status == MiniRtcConnectionConnected ||
+        status == MiniRtcConnectionConnecting ||
+        status == MiniRtcConnectionGathering) {
+      return direct;
+    }
+  }
+  if (!lan_address.empty() && lan_port > 0) {
+    std::shared_lock lock(remote_sessions_mutex_);
+    for (const auto& [_, props] : remote_sessions_) {
+      if (!props || props->closing_.load() || !props->lan_session_) continue;
+      const auto status = props->connection_status_.load();
+      if (status != MiniRtcConnectionConnected &&
+          status != MiniRtcConnectionConnecting &&
+          status != MiniRtcConnectionGathering) {
+        continue;
+      }
+      if (props->lan_session_->target.address == lan_address &&
+          props->lan_session_->target.port == lan_port) {
+        return props;
+      }
+    }
+  }
+  return nullptr;
+}
+
+HeadlessRemoteUpdateConnectResult GuiRuntime::OpenHeadlessRemoteUpdateSession(
+    const std::string& remote_id, const std::string& password,
+    bool remember_password, bool is_lan, const std::string& lan_address,
+    unsigned lan_port, bool bypass_presence_check) {
+  HeadlessRemoteUpdateConnectResult result{};
+  std::string resolved_lan_address = lan_address;
+  unsigned resolved_lan_port = lan_port;
+  if (is_lan && (resolved_lan_address.empty() || resolved_lan_port == 0) &&
+      !remote_id.empty()) {
+    for (const auto& [_, recent] : recent_connections_) {
+      if (recent.remote_id == remote_id && !recent.lan.address.empty() &&
+          recent.lan.port > 0) {
+        resolved_lan_address = recent.lan.address;
+        resolved_lan_port = recent.lan.port;
+        break;
+      }
+    }
+  }
+  if (auto existing = FindActiveSessionForDevice(
+          remote_id, resolved_lan_address, resolved_lan_port)) {
+    result.ok = true;
+    result.reused_existing_session = true;
+    result.session_id = existing->remote_id_;
+    return result;
+  }
+
+  RemoteSession::StartMode mode{};
+  mode.remote_update = true;
+  mode.load_saved_password = password.empty();
+
+  if (is_lan) {
+    if (resolved_lan_address.empty() || resolved_lan_port == 0) {
+      result.error = "invalid_lan_target";
+      return result;
+    }
+    if (!LanAvailable()) {
+      result.error = lan_error_.empty() ? "lan_unavailable" : lan_error_;
+      return result;
+    }
+    if (lan_connecting_ && !lan_connecting_->closing) {
+      result.error = "lan_busy";
+      return result;
+    }
+    std::string effective_password = password;
+    bool effective_remember = remember_password;
+    lan_expected_key_.clear();
+    lan_saved_password_ = false;
+    if (thumbnail_) {
+      for (const auto& [_, recent] : recent_connections_) {
+        if (recent.lan.address != resolved_lan_address ||
+            recent.lan.port != resolved_lan_port) {
+          continue;
+        }
+        lan_expected_key_ = recent.lan.fingerprint;
+        if (effective_password.empty() && recent.remember_password) {
+          effective_password = thumbnail_->LoadConnectionPassword(
+              recent.remote_id, Thumbnail::ConnectionOrigin::Foreground,
+              lan_expected_key_);
+          if (!effective_password.empty()) {
+            lan_saved_password_ = true;
+            effective_remember = true;
+          }
+        }
+        break;
+      }
+    }
+    if (effective_password.empty()) {
+      result.error = "password_required";
+      return result;
+    }
+    ConnectLan(resolved_lan_address, resolved_lan_port,
+               std::move(effective_password), effective_remember, mode);
+    if (lan_connecting_ && !lan_connecting_->key.empty()) {
+      result.ok = true;
+      result.session_id = lan_connecting_->key;
+    } else {
+      result.error = lan_error_.empty() ? "lan_connect_failed" : lan_error_;
+    }
+    return result;
+  }
+
+  if (remote_id.empty()) {
+    result.error = "invalid_remote_id";
+    return result;
+  }
+  const int ret = ConnectTo(remote_id, password.c_str(), remember_password,
+                            bypass_presence_check, mode);
+  if (ret == 0) {
+    result.ok = true;
+    result.session_id = remote_id;
+  } else {
+    result.error = "connect_failed";
+  }
+  return result;
+}
+
+bool GuiRuntime::DowngradeHeadlessRemoteUpdateSession(
+    const std::shared_ptr<RemoteSession>& props) {
+  if (!props || !props->peer_ || props->closing_.load() ||
+      !props->connection_established_) {
+    return false;
+  }
+  // Keep stream_window_open_ == false and remote_update_only_ == true so UI
+  // never pops a desktop stream window, while lifting file_transfer_only on
+  // the legacy host and bracketing with paused PreviewSubscription(fps=0,
+  // audio=false) so the legacy host never starts physical screen capture.
+  auto send_paused_preview = [&]() {
+    PreviewSubscription paused{};
+    if (++props->preview_request_ == 0) ++props->preview_request_;
+    paused.request_id = props->preview_request_;
+    paused.fps = 0;
+    paused.quality = 0;
+    paused.frame_rate = 30;
+    paused.preference = 0;
+    paused.audio = false;
+    paused.version = 1;
+    props->preview_requested_ = paused;
+    props->preview_needs_sync_ = false;
+    const auto preview_msg = paused.ToJson().dump();
+    return MiniRtcSendReliableDataFrame(props->peer_, preview_msg.data(),
+                                        preview_msg.size(),
+                                        props->control_data_label_.c_str()) ==
+           0;
+  };
+  (void)send_paused_preview();
+
+  auto info = BuildHostInformation(true, {});
+  info["host_info"]["file_transfer_only"] = false;
+  info["host_info"]["tunnel_only"] = false;
+  info["host_info"].erase("remote_update_only");
+  const auto info_msg = info.dump();
+  if (MiniRtcSendReliableDataFrame(props->peer_, info_msg.data(),
+                                   info_msg.size(),
+                                   props->control_data_label_.c_str()) != 0) {
+    LOG_WARN("Headless remote update legacy downgrade host_info send failed");
+    return false;
+  }
+
+  if (!send_paused_preview()) {
+    LOG_WARN("Headless remote update legacy pause subscription send failed");
+  }
+  props->remote_update_legacy_downgraded_.store(true,
+                                                std::memory_order_release);
+  LOG_INFO("Applied implicit legacy downgrade for headless remote update: "
+           "remote={}",
+           props->remote_id_);
+  return true;
+}
+
+bool GuiRuntime::PromoteReusedNoScreenSessionForRemoteUpdate(
+    const std::shared_ptr<RemoteSession>& props) {
+  if (!props || !props->peer_ || props->closing_.load() ||
+      !props->connection_established_) {
+    return false;
+  }
+  auto info = BuildHostInformation(true, {});
+  info["host_info"]["file_transfer_only"] = true;
+  if (props->tunnel_only_.load()) {
+    info["host_info"]["tunnel_only"] = true;
+  }
+  info["host_info"]["remote_update_only"] = true;
+  const auto msg = info.dump();
+  return MiniRtcSendReliableDataFrame(props->peer_, msg.data(), msg.size(),
+                                      props->control_data_label_.c_str()) == 0;
+}
+
+bool GuiRuntime::RetryHeadlessRemoteUpdateAfterUnauthorized(
+    const std::shared_ptr<RemoteSession>& props) {
+  if (!props || !props->peer_ || props->closing_.load() ||
+      !props->remote_update_only_.load()) {
+    return false;
+  }
+  if (props->remote_update_legacy_downgraded_.exchange(
+          true, std::memory_order_acq_rel)) {
+    return false;
+  }
+  RemoteUpdateAction retry_action = RemoteUpdateAction::start_upgrade;
+  uint32_t next_req_id = 0;
+  {
+    std::lock_guard lock(props->remote_update_mutex_);
+    retry_action = props->last_remote_update_action_;
+    if (++props->next_remote_update_request_id_ == 0) {
+      ++props->next_remote_update_request_id_;
+    }
+    next_req_id = props->next_remote_update_request_id_;
+    props->active_remote_update_request_id_ = next_req_id;
+    props->remote_update_stage_ = RemoteUpdateStage::checking;
+    props->remote_update_download_percent_ = 0;
+    props->remote_update_reason_.clear();
+  }
+  // Reset flag temporarily so DowngradeHeadlessRemoteUpdateSession executes,
+  // then sets it back to true.
+  props->remote_update_legacy_downgraded_.store(false,
+                                                std::memory_order_release);
+  if (!DowngradeHeadlessRemoteUpdateSession(props)) {
+    props->remote_update_legacy_downgraded_.store(true,
+                                                  std::memory_order_release);
+    return false;
+  }
+  RemoteAction action{};
+  action.type = ControlType::remote_update_command;
+  action.remote_update_cmd.action = retry_action;
+  action.remote_update_cmd.request_id = next_req_id;
+  const auto payload = action.to_json();
+  if (payload.empty()) return false;
+  return MiniRtcSendReliableDataFrame(props->peer_, payload.data(),
+                                      payload.size(),
+                                      props->control_data_label_.c_str()) == 0;
+}
+
+bool GuiRuntime::SendRemoteUpdateCommandToSession(
+    const std::string& session_id, RemoteUpdateAction command_action) {
+  auto props = FindRemoteSession(session_id);
+  if (!props || !props->peer_ || props->closing_.load() ||
+      props->view_only_.load() ||
+      props->connection_status_.load() != MiniRtcConnectionConnected) {
+    return false;
+  }
+
+  bool supported = false;
+  {
+    std::lock_guard lock(props->remote_update_mutex_);
+    supported = props->remote_update_supported_;
+  }
+  if (!supported) return false;
+
+  const bool headless_supported =
+      props->supports_headless_remote_update_.load(std::memory_order_acquire);
+  if (props->remote_update_only_.load()) {
+    if (command_action == RemoteUpdateAction::start_upgrade &&
+        !headless_supported &&
+        !props->remote_update_legacy_downgraded_.load(
+            std::memory_order_acquire)) {
+      if (!DowngradeHeadlessRemoteUpdateSession(props)) {
+        return false;
+      }
+    }
+  } else if (props->IsNoScreenOnly() && headless_supported) {
+    // Reusing an active file-transfer or port-forwarding session against a
+    // headless-capable host: add remote_update_only while staying no-screen.
+    PromoteReusedNoScreenSessionForRemoteUpdate(props);
+  }
+
+  RemoteAction action{};
+  action.type = ControlType::remote_update_command;
+  action.remote_update_cmd.action = command_action;
+  {
+    std::lock_guard lock(props->remote_update_mutex_);
+    if (++props->next_remote_update_request_id_ == 0) {
+      ++props->next_remote_update_request_id_;
+    }
+    action.remote_update_cmd.request_id =
+        props->next_remote_update_request_id_;
+    props->active_remote_update_request_id_ =
+        action.remote_update_cmd.request_id;
+    props->last_remote_update_action_ = command_action;
+    props->remote_update_stage_ = RemoteUpdateStage::checking;
+    props->remote_update_download_percent_ = 0;
+    props->remote_update_reason_.clear();
+  }
+  const auto message = action.to_json();
+  if (message.empty()) return false;
+  const int ret = MiniRtcSendReliableDataFrame(
+      props->peer_, message.data(), message.size(),
+      props->control_data_label_.c_str());
+  if (ret != 0) {
+    LOG_WARN("Remote update command send failed: session={} action={} ret={}",
+             session_id, RemoteUpdateActionName(command_action), ret);
+    std::lock_guard lock(props->remote_update_mutex_);
+    if (props->active_remote_update_request_id_ ==
+        action.remote_update_cmd.request_id) {
+      props->remote_update_stage_ = RemoteUpdateStage::failed;
+      props->remote_update_reason_ = "send_failed";
+    }
+    return false;
+  }
+  return true;
+}
+
+RemoteUpdateSessionSnapshot GuiRuntime::GetRemoteUpdateSessionSnapshot(
+    const std::string& session_id) const {
+  RemoteUpdateSessionSnapshot snap{};
+  auto props = FindRemoteSession(session_id);
+  if (!props) return snap;
+  snap.session_exists = true;
+  snap.session_id = props->remote_id_;
+  snap.closing = props->closing_.load();
+  const auto conn = props->connection_status_.load();
+  snap.connected = props->connection_established_ &&
+                   conn == MiniRtcConnectionConnected && !snap.closing;
+  snap.connecting =
+      !snap.closing &&
+      (conn == MiniRtcConnectionConnecting ||
+       conn == MiniRtcConnectionGathering);
+  snap.remote_update_only = props->remote_update_only_.load();
+  snap.supports_headless_remote_update =
+      props->supports_headless_remote_update_.load(std::memory_order_acquire);
+  snap.legacy_downgraded =
+      props->remote_update_legacy_downgraded_.load(std::memory_order_acquire);
+  snap.password_required = props->connection_auth_.Get().password_required;
+  if (props->join_error_ != nullptr) {
+    snap.join_error = props->join_error_;
+  }
+  if (props->lan_session_) {
+    snap.is_lan = true;
+    snap.lan_address = props->lan_session_->target.address;
+    snap.lan_port = props->lan_session_->target.port;
+  }
+  {
+    std::lock_guard lock(props->remote_version_mutex_);
+    snap.host_info_received = props->remote_host_info_received_;
+    snap.remote_platform = props->remote_platform_;
+    snap.current_version = props->remote_app_version_;
+  }
+  {
+    std::lock_guard lock(props->remote_update_mutex_);
+    snap.remote_update_supported = props->remote_update_supported_;
+    snap.silent_capable = props->remote_update_silent_capable_;
+    snap.requires_local_auth = props->remote_update_requires_local_auth_;
+    if (!props->remote_update_current_version_.empty()) {
+      snap.current_version = props->remote_update_current_version_;
+    }
+    snap.stage = props->remote_update_stage_;
+    snap.latest_version = props->remote_update_latest_version_;
+    snap.download_percent = props->remote_update_download_percent_;
+    snap.estimated_restart_seconds =
+        props->remote_update_estimated_restart_seconds_;
+    snap.reason = props->remote_update_reason_;
+    snap.restarting_pending = props->remote_update_restarting_pending_;
+  }
+  return snap;
+}
+
+void GuiRuntime::CloseHeadlessRemoteUpdateSession(
+    const std::string& session_id) {
+  auto props = FindRemoteSession(session_id);
+  if (!props || props->closing_.load()) return;
+  // Only close dedicated headless remote-update sessions; never disconnect a
+  // borrowed desktop, DeskHub, file-transfer, port-forwarding, RemoteApp, or
+  // extended-display session.
+  if (!props->remote_update_only_.load()) return;
+  CancelPendingConnection(session_id);
+  CloseRemoteSession(props);
+}
+
+bool GuiRuntime::ConsumeRemoteUpdateRestartPending(
+    const std::string& session_id,
+    RemoteUpdateReconnectTracker::Target* out_target) {
+  auto props = FindRemoteSession(session_id);
+  if (!props) return false;
+  std::string current_ver;
+  std::string expected_ver;
+  int restart_secs = 30;
+  {
+    std::lock_guard lock(props->remote_update_mutex_);
+    if (!props->remote_update_restarting_pending_) return false;
+    props->remote_update_restarting_pending_ = false;
+    current_ver = props->remote_update_current_version_;
+    expected_ver = props->remote_update_latest_version_;
+    restart_secs = props->remote_update_estimated_restart_seconds_;
+  }
+  if (current_ver.empty()) {
+    std::lock_guard lock(props->remote_version_mutex_);
+    current_ver = props->remote_app_version_;
+  }
+  if (out_target != nullptr) {
+    RemoteUpdateReconnectTracker::Target target{};
+    target.remote_id = props->remote_id_;
+    if (props->lan_session_) {
+      target.is_lan = true;
+      target.lan_address = props->lan_session_->target.address;
+      target.lan_port = props->lan_session_->target.port;
+    }
+    target.password = props->remote_password_;
+    target.remember_password = props->remember_password_.load();
+    target.background = props->wall_managed_.load();
+    target.view_only = props->view_only_.load();
+    target.remote_app = props->remote_app_only_.load();
+    target.remote_update_only = props->remote_update_only_.load();
+    target.previous_version = std::move(current_ver);
+    target.expected_version = std::move(expected_ver);
+    target.estimated_restart_seconds = restart_secs > 0 ? restart_secs : 30;
+    *out_target = std::move(target);
+  }
+  return true;
+}
+
+bool GuiRuntime::SendExtendedDisplayCommand(const std::string& remote_id,
+                                            ExtendedDisplayCommand cmd) {
+  return extended_display_.SendCommand(remote_id, std::move(cmd));
+}
+
+bool GuiRuntime::UpdateExtendedDisplayLayout(const std::string& remote_id,
+                                             ExtendedDisplayPlacement placement,
+                                             int width, int height,
+                                             int refresh_rate, bool allow_input,
+                                             int dpi_percent) {
+  return extended_display_.UpdateLayout(remote_id, placement, width, height,
+                                        refresh_rate, allow_input, dpi_percent);
+}
+
+bool GuiRuntime::RequestExtendedDisplayDriverInstall(
+    const std::string& remote_id) {
+  return extended_display_.RequestDriverInstall(remote_id);
+}
+
+bool GuiRuntime::StopExtendedDisplay(const std::string& remote_id) {
+  return extended_display_.Stop(remote_id);
+}
+
+ExtendedDisplayClientSnapshot GuiRuntime::GetExtendedDisplaySnapshot(
+    const std::string& remote_id) const {
+  return extended_display_.GetClientSnapshot(remote_id);
+}
+
+void GuiRuntime::SetExtendedDisplayStatusCallback(
+    ExtendedDisplayRuntime::StatusCallback cb) {
+  extended_display_.SetStatusCallback(std::move(cb));
+}
+
+ExtendedDisplayHostCapability
+GuiRuntime::QueryHostExtendedDisplayCapability() const {
+  return extended_display_.QueryHostCapability();
+}
+
+bool GuiRuntime::RemapHostExtendedDisplayCursor(const std::string& remote_id,
+                                                double abs_x, double abs_y,
+                                                float* norm_x, float* norm_y,
+                                                bool* in_bounds) const {
+  return extended_display_.RemapHostCursor(remote_id, abs_x, abs_y, norm_x,
+                                           norm_y, in_bounds);
+}
+
+void GuiRuntime::TickExtendedDisplay() { extended_display_.TickHost(); }
 
 void GuiRuntime::QueueMicrophoneRequest(const std::string& id,
                                         PeerEventHandler* source,
@@ -313,6 +790,9 @@ void GuiRuntime::HandleGamepadState(const std::string& remote_id,
   }
   if (remote_app_.SuppressesDesktopVideo(remote_id) &&
       !remote_app_.HasActiveHostSession(remote_id)) {
+    return;
+  }
+  if (extended_display_.SuppressesDesktopVideo(remote_id)) {
     return;
   }
   gamepad_host_.HandleGamepadState(remote_id, state);
@@ -658,7 +1138,8 @@ void GuiRuntime::RefreshHostSpeakerCaptureOptions() {
   {
     std::shared_lock lock(connection_status_mutex_);
     for (const auto& id : controllers) {
-      if (!privacy_sessions_.IsNoScreenOnly(id)) {
+      if (!privacy_sessions_.IsNoScreenOnly(id) &&
+          !extended_display_.SuppressesDesktopVideo(id)) {
         interactive.push_back(id);
       }
     }

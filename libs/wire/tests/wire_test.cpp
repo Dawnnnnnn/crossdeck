@@ -50,7 +50,9 @@ int main() {
                    static_cast<int>(crossdesk::ControlType::remote_update_status) == 31 &&
                    static_cast<int>(crossdesk::ControlType::gamepad_state) == 32 &&
                    static_cast<int>(crossdesk::ControlType::gamepad_rumble) == 33 &&
-                   static_cast<int>(crossdesk::ControlType::gamepad_host_status) == 34,
+                   static_cast<int>(crossdesk::ControlType::gamepad_host_status) == 34 &&
+                   static_cast<int>(crossdesk::ControlType::extended_display_command) == 35 &&
+                   static_cast<int>(crossdesk::ControlType::extended_display_status) == 36,
                "ControlType wire values changed");
   ok &= Expect(static_cast<int>(crossdesk::RemoteCursorShape::default_cursor) ==
                        0 &&
@@ -1968,6 +1970,447 @@ int main() {
     ok &= Expect(vs_decoded.from_json(unterminated_vs.to_json()) &&
                      std::strlen(vs_decoded.vs.hdr_reason) == 63,
                  "non-NUL-terminated hdr_reason must serialize safely up to 63 bytes");
+  }
+
+  // Headless remote-update & Extended Display HostInfo capability fields:
+  // default omission, full round-trip, and legacy/malformed safety.
+  {
+    auto ext_host = crossdesk::MakeHostInformation("ExtHost", {}, false);
+    ok &= Expect(!ext_host.i.remote_update_only &&
+                     !ext_host.i.supports_headless_remote_update &&
+                     !ext_host.i.supports_extended_display &&
+                     !ext_host.i.extended_display_driver_ready &&
+                     ext_host.i.extended_display_max_count == 0 &&
+                     !ext_host.i.extended_display_only,
+                 "MakeHostInformation must default extended-display and remote-update-only fields");
+    const auto default_json = ext_host.to_json();
+    ok &= Expect(default_json.find("remote_update_only") == std::string::npos &&
+                     default_json.find("supports_headless_remote_update") == std::string::npos &&
+                     default_json.find("supports_extended_display") == std::string::npos &&
+                     default_json.find("extended_display_driver_ready") == std::string::npos &&
+                     default_json.find("extended_display_max_count") == std::string::npos &&
+                     default_json.find("extended_display_only") == std::string::npos,
+                 "default HostInfo must omit false/zero remote-update and extended-display fields");
+
+    ext_host.i.remote_update_only = true;
+    ext_host.i.supports_headless_remote_update = true;
+    ext_host.i.supports_extended_display = true;
+    ext_host.i.extended_display_driver_ready = true;
+    ext_host.i.extended_display_max_count = 1;
+    ext_host.i.extended_display_only = true;
+    const auto full_json = ext_host.to_json();
+    crossdesk::RemoteAction decoded{};
+    ok &= Expect(full_json.find("\"remote_update_only\":true") != std::string::npos &&
+                     full_json.find("\"supports_headless_remote_update\":true") != std::string::npos &&
+                     full_json.find("\"supports_extended_display\":true") != std::string::npos &&
+                     full_json.find("\"extended_display_driver_ready\":true") != std::string::npos &&
+                     full_json.find("\"extended_display_max_count\":1") != std::string::npos &&
+                     full_json.find("\"extended_display_only\":true") != std::string::npos &&
+                     decoded.from_json(full_json) &&
+                     decoded.i.remote_update_only &&
+                     decoded.i.supports_headless_remote_update &&
+                     decoded.i.supports_extended_display &&
+                     decoded.i.extended_display_driver_ready &&
+                     decoded.i.extended_display_max_count == 1 &&
+                     decoded.i.extended_display_only,
+                 "HostInfo remote-update and extended-display fields must survive JSON round trip");
+    crossdesk::FreeRemoteAction(decoded);
+    crossdesk::FreeRemoteAction(ext_host);
+
+    for (const auto& bad : std::vector<std::string>{
+             "",
+             R"(,"remote_update_only":null,"supports_headless_remote_update":"true","supports_extended_display":1,"extended_display_driver_ready":[],"extended_display_max_count":"1","extended_display_only":{})",
+             R"(,"extended_display_max_count":-1)",
+             R"(,"extended_display_max_count":0)",
+             R"(,"extended_display_max_count":5)",
+             R"(,"extended_display_max_count":9999999999999999999)",
+             R"(,"extended_display_max_count":true)"}) {
+      const auto msg =
+          R"({"type":3,"host_info":{"host_name":"Legacy","display_num":0,"displays":[])" +
+          bad + "}}";
+      crossdesk::RemoteAction legacy{};
+      legacy.i.remote_update_only = true;
+      legacy.i.supports_headless_remote_update = true;
+      legacy.i.supports_extended_display = true;
+      legacy.i.extended_display_driver_ready = true;
+      legacy.i.extended_display_max_count = 2;
+      legacy.i.extended_display_only = true;
+      ok &= Expect(legacy.from_json(msg) &&
+                       !legacy.i.remote_update_only &&
+                       !legacy.i.supports_headless_remote_update &&
+                       !legacy.i.supports_extended_display &&
+                       !legacy.i.extended_display_driver_ready &&
+                       legacy.i.extended_display_max_count == 0 &&
+                       !legacy.i.extended_display_only,
+                   "missing or malformed HostInfo extended-display fields must default safely");
+      crossdesk::FreeRemoteAction(legacy);
+    }
+  }
+
+  // ExtendedDisplayCommand & ExtendedDisplayStatus normalization, wire
+  // round-trip, backward compatibility, and out-of-bounds rejection.
+  {
+    int nw = 0, nh = 0;
+    crossdesk::NormalizeExtendedDisplayResolution(0, 0, &nw, &nh);
+    ok &= Expect(nw == 1920 && nh == 1080, "0x0 should normalize to 1920x1080");
+    crossdesk::NormalizeExtendedDisplayResolution(100, 100, &nw, &nh);
+    ok &= Expect(nw == 320 && nh == 240, "below-min resolution should clamp to 320x240");
+    crossdesk::NormalizeExtendedDisplayResolution(5120, 2880, &nw, &nh);
+    ok &= Expect(nw == 3840 && nh == 2160, "above-max resolution should clamp to 3840x2160");
+    crossdesk::NormalizeExtendedDisplayResolution(1921, 1081, &nw, &nh);
+    ok &= Expect(nw == 1920 && nh == 1080, "odd resolution should align down to even");
+    crossdesk::NormalizeExtendedDisplayResolution(321, 241, &nw, &nh);
+    ok &= Expect(nw == 320 && nh == 240, "odd min+1 resolution should align to 320x240");
+
+    ok &= Expect(crossdesk::NormalizeExtendedDisplayRefreshRate(0) == 60 &&
+                     crossdesk::NormalizeExtendedDisplayRefreshRate(-10) == 60 &&
+                     crossdesk::NormalizeExtendedDisplayRefreshRate(24) == 30 &&
+                     crossdesk::NormalizeExtendedDisplayRefreshRate(30) == 30 &&
+                     crossdesk::NormalizeExtendedDisplayRefreshRate(45) == 30 &&
+                     crossdesk::NormalizeExtendedDisplayRefreshRate(59) == 60 &&
+                     crossdesk::NormalizeExtendedDisplayRefreshRate(75) == 60 &&
+                     crossdesk::NormalizeExtendedDisplayRefreshRate(85) == 90 &&
+                     crossdesk::NormalizeExtendedDisplayRefreshRate(105) == 90 &&
+                     crossdesk::NormalizeExtendedDisplayRefreshRate(120) == 120 &&
+                     crossdesk::NormalizeExtendedDisplayRefreshRate(144) == 120,
+                 "refresh rate normalization mismatch");
+
+    ok &= Expect(crossdesk::NormalizeExtendedDisplayDpiPercent(0) == 0 &&
+                     crossdesk::NormalizeExtendedDisplayDpiPercent(-50) == 0 &&
+                     crossdesk::NormalizeExtendedDisplayDpiPercent(80) == 100 &&
+                     crossdesk::NormalizeExtendedDisplayDpiPercent(120) == 125 &&
+                     crossdesk::NormalizeExtendedDisplayDpiPercent(145) == 150 &&
+                     crossdesk::NormalizeExtendedDisplayDpiPercent(175) == 175 &&
+                     crossdesk::NormalizeExtendedDisplayDpiPercent(200) == 200 &&
+                     crossdesk::NormalizeExtendedDisplayDpiPercent(225) == 225 &&
+                     crossdesk::NormalizeExtendedDisplayDpiPercent(250) == 250 &&
+                     crossdesk::NormalizeExtendedDisplayDpiPercent(280) == 300 &&
+                     crossdesk::NormalizeExtendedDisplayDpiPercent(500) == 300,
+                 "DPI scale normalization mismatch");
+
+    const std::string dirty_id =
+        "req/1$@#\n" + std::string(100, 'a');
+    const std::string clean_id =
+        crossdesk::SanitizeExtendedDisplayRequestId(dirty_id);
+    ok &= Expect(clean_id.size() == crossdesk::kMaxExtendedDisplayRequestIdBytes &&
+                     clean_id.rfind("req1", 0) == 0 &&
+                     crossdesk::ValidExtendedDisplayRequestId(clean_id),
+                 "request_id sanitization must strip unsafe chars and truncate to 64 bytes");
+
+    crossdesk::ExtendedDisplayCommand dirty_cmd{};
+    dirty_cmd.action = crossdesk::ExtendedDisplayAction::start;
+    dirty_cmd.request_id = "bad/id\t01";
+    dirty_cmd.placement = crossdesk::ExtendedDisplayPlacement::left;
+    dirty_cmd.width = 2561;
+    dirty_cmd.height = 1441;
+    dirty_cmd.refresh_rate = 144;
+    dirty_cmd.dpi_percent = 148;
+    dirty_cmd.allow_input = false;
+    const auto norm_cmd = crossdesk::NormalizeExtendedDisplayCommand(dirty_cmd);
+    ok &= Expect(crossdesk::ValidExtendedDisplayCommand(norm_cmd) &&
+                     norm_cmd.request_id == "badid01" &&
+                     norm_cmd.width == 2560 && norm_cmd.height == 1440 &&
+                     norm_cmd.refresh_rate == 120 &&
+                     norm_cmd.dpi_percent == 150 && !norm_cmd.allow_input,
+                 "NormalizeExtendedDisplayCommand must produce a valid canonical command");
+
+    // Round-trip all 5 actions and all 4 placements.
+    for (int act = 0; act <= 4; ++act) {
+      for (int pl = 0; pl <= 3; ++pl) {
+        crossdesk::RemoteAction action{};
+        action.type = crossdesk::ControlType::extended_display_command;
+        action.extended_display_cmd.action =
+            static_cast<crossdesk::ExtendedDisplayAction>(act);
+        action.extended_display_cmd.request_id =
+            "req-" + std::to_string(act) + "." + std::to_string(pl);
+        action.extended_display_cmd.placement =
+            static_cast<crossdesk::ExtendedDisplayPlacement>(pl);
+        if (action.extended_display_cmd.action ==
+                crossdesk::ExtendedDisplayAction::start ||
+            action.extended_display_cmd.action ==
+                crossdesk::ExtendedDisplayAction::update_layout) {
+          action.extended_display_cmd.width = 2560;
+          action.extended_display_cmd.height = 1600;
+          action.extended_display_cmd.refresh_rate = 90;
+          action.extended_display_cmd.dpi_percent = 125;
+        }
+        action.extended_display_cmd.allow_input = (pl % 2) == 0;
+        const auto wire = action.to_json();
+        crossdesk::RemoteAction decoded{};
+        ok &= Expect(!wire.empty() && decoded.from_json(wire) &&
+                         decoded.type ==
+                             crossdesk::ControlType::extended_display_command &&
+                         decoded.extended_display_cmd ==
+                             action.extended_display_cmd,
+                     "extended_display_command round trip failed");
+      }
+    }
+
+    // Numeric enum decoding compatibility on command and status.
+    crossdesk::RemoteAction parsed_ext{};
+    ok &= Expect(parsed_ext.from_json(
+                     R"({"type":35,"extended_display_command":{"action":1,"request_id":"num_1","placement":0,"width":1920,"height":1080,"refresh_rate":60,"dpi_percent":100,"allow_input":true}})") &&
+                     parsed_ext.extended_display_cmd.action ==
+                         crossdesk::ExtendedDisplayAction::start &&
+                     parsed_ext.extended_display_cmd.placement ==
+                         crossdesk::ExtendedDisplayPlacement::left &&
+                     parsed_ext.extended_display_cmd.width == 1920 &&
+                     parsed_ext.extended_display_cmd.height == 1080,
+                 "numeric extended_display_command enum values should decode");
+
+    // Round-trip all 7 ExtendedDisplayState values (including negative coords).
+    for (int st_idx = 0; st_idx <= 6; ++st_idx) {
+      crossdesk::RemoteAction st_action{};
+      st_action.type = crossdesk::ControlType::extended_display_status;
+      st_action.extended_display_st.state =
+          static_cast<crossdesk::ExtendedDisplayState>(st_idx);
+      st_action.extended_display_st.request_id = "st-" + std::to_string(st_idx);
+      st_action.extended_display_st.placement =
+          crossdesk::ExtendedDisplayPlacement::left;
+      if (st_action.extended_display_st.state ==
+          crossdesk::ExtendedDisplayState::active) {
+        st_action.extended_display_st.applied_width = 1920;
+        st_action.extended_display_st.applied_height = 1080;
+        st_action.extended_display_st.refresh_rate = 120;
+        st_action.extended_display_st.left = -1920;
+        st_action.extended_display_st.top = -180;
+        st_action.extended_display_st.right = 0;
+        st_action.extended_display_st.bottom = 900;
+        st_action.extended_display_st.allow_input = true;
+      } else if (st_action.extended_display_st.state ==
+                 crossdesk::ExtendedDisplayState::driver_missing) {
+        st_action.extended_display_st.reason =
+            crossdesk::kExtendedDisplayReasonDriverMissing;
+      }
+      const auto wire = st_action.to_json();
+      crossdesk::RemoteAction decoded{};
+      ok &= Expect(!wire.empty() && decoded.from_json(wire) &&
+                       decoded.type ==
+                           crossdesk::ControlType::extended_display_status &&
+                       decoded.extended_display_st ==
+                           st_action.extended_display_st,
+                   "extended_display_status round trip failed");
+    }
+
+    // Oversized UTF-8 reason truncates cleanly on UTF-8 boundary (<= 127 bytes).
+    std::string long_reason;
+    for (int i = 0; i < 60; ++i) long_reason += "屏";  // 180 bytes
+    ok &= Expect(parsed_ext.from_json(
+                     std::string(R"({"type":36,"extended_display_status":{"state":"failed","reason":")") +
+                     long_reason + R"("}})") &&
+                     parsed_ext.extended_display_st.reason.size() == 126,
+                 "oversized UTF-8 extended_display_status reason must truncate cleanly on UTF-8 boundary");
+
+    // Malicious / out-of-bounds commands rejected on encode & decode.
+    crossdesk::RemoteAction bad_cmd{};
+    bad_cmd.type = crossdesk::ControlType::extended_display_command;
+    bad_cmd.extended_display_cmd.action = crossdesk::ExtendedDisplayAction::start;
+    bad_cmd.extended_display_cmd.width = 1921;  // odd
+    bad_cmd.extended_display_cmd.height = 1080;
+    bad_cmd.extended_display_cmd.refresh_rate = 60;
+    ok &= Expect(bad_cmd.to_json().empty(), "odd width start command must not encode");
+    bad_cmd.extended_display_cmd.width = 1920;
+    bad_cmd.extended_display_cmd.refresh_rate = 144;
+    ok &= Expect(bad_cmd.to_json().empty(), "unsupported refresh_rate must not encode");
+    bad_cmd.extended_display_cmd.refresh_rate = 60;
+    bad_cmd.extended_display_cmd.dpi_percent = 110;
+    ok &= Expect(bad_cmd.to_json().empty(), "unsupported dpi_percent must not encode");
+    bad_cmd.extended_display_cmd.dpi_percent = 100;
+    bad_cmd.extended_display_cmd.request_id = "bad/char";
+    ok &= Expect(bad_cmd.to_json().empty(), "unsafe request_id must not encode");
+
+    for (const auto& bad_json : std::vector<std::string>{
+             R"({"type":35,"extended_display_command":{"action":"unknown"}})",
+             R"({"type":35,"extended_display_command":{"action":5}})",
+             R"({"type":35,"extended_display_command":{"action":"start"}})",
+             R"({"type":35,"extended_display_command":{"action":"start","width":318,"height":240,"refresh_rate":60}})",
+             R"({"type":35,"extended_display_command":{"action":"start","width":3842,"height":2160,"refresh_rate":60}})",
+             R"({"type":35,"extended_display_command":{"action":"start","width":1921,"height":1080,"refresh_rate":60}})",
+             R"({"type":35,"extended_display_command":{"action":"start","width":1920,"height":1080,"refresh_rate":75}})",
+             R"({"type":35,"extended_display_command":{"action":"start","width":1920,"height":1080,"refresh_rate":60,"dpi_percent":115}})",
+             R"({"type":35,"extended_display_command":{"action":"start","width":1920,"height":1080,"refresh_rate":60,"placement":"center"}})",
+             R"({"type":35,"extended_display_command":{"action":"start","width":1920,"height":1080,"refresh_rate":60,"placement":4}})",
+             R"({"type":35,"extended_display_command":{"action":"start","width":1920,"height":1080,"refresh_rate":60,"allow_input":"true"}})",
+             R"({"type":35,"extended_display_command":{"action":"query","request_id":"bad space"}})",
+             std::string(R"({"type":35,"extended_display_command":{"action":"query","request_id":")") +
+                 std::string(65, 'a') + R"("}})",
+             R"({"type":36,"extended_display_status":{"state":"invalid"}})",
+             R"({"type":36,"extended_display_status":{"state":7}})",
+             R"({"type":36,"extended_display_status":{"state":"active","applied_width":0,"applied_height":0}})",
+             R"({"type":36,"extended_display_status":{"state":"active","applied_width":1920,"applied_height":1080,"left":100,"top":0,"right":50,"bottom":1080}})",
+             R"({"type":36,"extended_display_status":{"state":"active","applied_width":1920,"applied_height":1080,"left":-70000,"top":0,"right":-68080,"bottom":1080}})",
+             R"({"type":36,"extended_display_status":{"state":"active","applied_width":1920,"applied_height":1080,"refresh_rate":144,"left":0,"top":0,"right":1920,"bottom":1080}})",
+             std::string(R"({"type":36,"extended_display_status":{"state":"failed","reason":")") +
+                 std::string(4097, 'x') + R"("}})"}) {
+      ok &= Expect(!parsed_ext.from_json(bad_json),
+                   "malformed or out-of-bounds extended display wire message must be rejected");
+    }
+  }
+
+  // ComputeExtendedDisplayPosition: 4 placements, centering, negative coords,
+  // multi-monitor non-overlap, and L-shaped layouts.
+  {
+    const std::vector<crossdesk::DisplayRect> single = {
+        {0, 0, 1920, 1080, true}};
+    const auto r_left = crossdesk::ComputeExtendedDisplayPosition(
+        single, crossdesk::ExtendedDisplayPlacement::left, 1280, 720);
+    const auto r_right = crossdesk::ComputeExtendedDisplayPosition(
+        single, crossdesk::ExtendedDisplayPlacement::right, 1280, 720);
+    const auto r_top = crossdesk::ComputeExtendedDisplayPosition(
+        single, crossdesk::ExtendedDisplayPlacement::top, 1280, 720);
+    const auto r_bottom = crossdesk::ComputeExtendedDisplayPosition(
+        single, crossdesk::ExtendedDisplayPlacement::bottom, 1280, 720);
+
+    ok &= Expect(r_left.left == -1280 && r_left.top == 180 &&
+                     r_left.right == 0 && r_left.bottom == 900 &&
+                     !crossdesk::DisplayRectsOverlap(r_left, single[0]),
+                 "left placement must use negative left and center vertically");
+    ok &= Expect(r_right.left == 1920 && r_right.top == 180 &&
+                     r_right.right == 3200 && r_right.bottom == 900 &&
+                     !crossdesk::DisplayRectsOverlap(r_right, single[0]),
+                 "right placement must attach flush to primary right edge");
+    ok &= Expect(r_top.left == 320 && r_top.top == -720 &&
+                     r_top.right == 1600 && r_top.bottom == 0 &&
+                     !crossdesk::DisplayRectsOverlap(r_top, single[0]),
+                 "top placement must use negative top and center horizontally");
+    ok &= Expect(r_bottom.left == 320 && r_bottom.top == 1080 &&
+                     r_bottom.right == 1600 && r_bottom.bottom == 1800 &&
+                     !crossdesk::DisplayRectsOverlap(r_bottom, single[0]),
+                 "bottom placement must attach flush to primary bottom edge");
+
+    // Multi-monitor: right edge already occupied -> slide past secondary.
+    const std::vector<crossdesk::DisplayRect> dual_right = {
+        {0, 0, 1920, 1080, true},
+        {1920, 0, 3840, 1080, false}};
+    const auto slid_right = crossdesk::ComputeExtendedDisplayPosition(
+        dual_right, crossdesk::ExtendedDisplayPlacement::right, 1920, 1080);
+    ok &= Expect(slid_right.left == 3840 && slid_right.top == 0 &&
+                     slid_right.right == 5760 && slid_right.bottom == 1080 &&
+                     !crossdesk::DisplayRectsOverlap(slid_right, dual_right[0]) &&
+                     !crossdesk::DisplayRectsOverlap(slid_right, dual_right[1]),
+                 "occupied right edge must slide past existing secondary display");
+
+    // Multi-monitor: left edge already occupied with negative coordinates.
+    const std::vector<crossdesk::DisplayRect> dual_left = {
+        {0, 0, 2560, 1440, true},
+        {-1920, 180, 0, 1260, false}};
+    const auto slid_left = crossdesk::ComputeExtendedDisplayPosition(
+        dual_left, crossdesk::ExtendedDisplayPlacement::left, 1600, 900);
+    ok &= Expect(slid_left.left == -3520 && slid_left.right == -1920 &&
+                     slid_left.top == 270 && slid_left.bottom == 1170 &&
+                     !crossdesk::DisplayRectsOverlap(slid_left, dual_left[0]) &&
+                     !crossdesk::DisplayRectsOverlap(slid_left, dual_left[1]),
+                 "occupied negative left edge must slide further left without overlap");
+
+    // Multi-monitor: top edge occupied -> slide above secondary (negative top).
+    const std::vector<crossdesk::DisplayRect> dual_top = {
+        {0, 0, 1920, 1080, true},
+        {0, -1080, 1920, 0, false}};
+    const auto slid_top = crossdesk::ComputeExtendedDisplayPosition(
+        dual_top, crossdesk::ExtendedDisplayPlacement::top, 1280, 720);
+    ok &= Expect(slid_top.left == 320 && slid_top.right == 1600 &&
+                     slid_top.top == -1800 && slid_top.bottom == -1080 &&
+                     !crossdesk::DisplayRectsOverlap(slid_top, dual_top[0]) &&
+                     !crossdesk::DisplayRectsOverlap(slid_top, dual_top[1]),
+                 "occupied top edge must slide above secondary display");
+
+    // 4-monitor staggered layout: all 4 placements must never overlap any screen.
+    const std::vector<crossdesk::DisplayRect> complex_layout = {
+        {0, 0, 2560, 1440, true},
+        {2560, 200, 4480, 1280, false},
+        {-1920, -200, 0, 880, false},
+        {300, -1080, 2220, 0, false},
+        {400, 1440, 2320, 2520, false}};
+    for (int pl = 0; pl <= 3; ++pl) {
+      const auto placed = crossdesk::ComputeExtendedDisplayPosition(
+          complex_layout,
+          static_cast<crossdesk::ExtendedDisplayPlacement>(pl), 1920, 1080);
+      ok &= Expect(placed.Width() == 1920 && placed.Height() == 1080 &&
+                       !placed.is_primary,
+                   "placed extended display must preserve requested dimensions");
+      for (const auto& existing : complex_layout) {
+        ok &= Expect(!crossdesk::DisplayRectsOverlap(placed, existing),
+                     "placed extended display must never overlap any existing display");
+      }
+    }
+
+    // Empty display list falls back to origin (0, 0).
+    const auto fallback = crossdesk::ComputeExtendedDisplayPosition(
+        {}, crossdesk::ExtendedDisplayPlacement::right, 1920, 1080);
+    ok &= Expect(fallback.left == 0 && fallback.top == 0 &&
+                     fallback.right == 1920 && fallback.bottom == 1080,
+                 "empty display list should fall back to origin");
+  }
+
+  // ExtendedDisplayRecoveryRecord JSON serialization, parsing, and rejection.
+  {
+    crossdesk::ExtendedDisplayRecoveryRecord rec{};
+    rec.version = crossdesk::kExtendedDisplayRecoveryVersion;
+    rec.owner_pid = (std::numeric_limits<uint32_t>::max)();
+    rec.plugged_count = 1;
+    rec.target_luid_high = (std::numeric_limits<int32_t>::min)();
+    rec.target_luid_low = 0xDEADBEEFu;
+    rec.target_id = 512u;
+    rec.via_helper = true;
+
+    const std::string encoded_rec =
+        crossdesk::SerializeExtendedDisplayRecoveryRecord(rec);
+    crossdesk::ExtendedDisplayRecoveryRecord parsed_rec{};
+    ok &= Expect(crossdesk::ParseExtendedDisplayRecoveryRecord(encoded_rec,
+                                                               &parsed_rec) &&
+                     parsed_rec == rec && parsed_rec.HasTarget(),
+                 "ExtendedDisplayRecoveryRecord round trip failed");
+
+    // Pre-plug record without target identity (all target fields 0) is valid.
+    crossdesk::ExtendedDisplayRecoveryRecord pre_plug{};
+    pre_plug.owner_pid = 4321;
+    pre_plug.plugged_count = 1;
+    pre_plug.via_helper = false;
+    ok &= Expect(!pre_plug.HasTarget() &&
+                     crossdesk::ParseExtendedDisplayRecoveryRecord(
+                         crossdesk::SerializeExtendedDisplayRecoveryRecord(
+                             pre_plug),
+                         &parsed_rec) &&
+                     parsed_rec == pre_plug && !parsed_rec.HasTarget(),
+                 "pre-plug ExtendedDisplayRecoveryRecord round trip failed");
+
+    // Forward-compat unknown fields (including nested objects/arrays/escapes).
+    const std::string with_extras =
+        R"({"version":1,"owner_pid":777,"plugged_count":1,"future_obj":{"a":[1,true,null,"hi\"\\"]},"target_luid_high":-1,"target_luid_low":99,"target_id":3,"via_helper":true})";
+    ok &= Expect(crossdesk::ParseExtendedDisplayRecoveryRecord(with_extras,
+                                                               &parsed_rec) &&
+                     parsed_rec.owner_pid == 777 &&
+                     parsed_rec.plugged_count == 1 &&
+                     parsed_rec.target_luid_high == -1 &&
+                     parsed_rec.target_luid_low == 99 &&
+                     parsed_rec.target_id == 3 && parsed_rec.via_helper,
+                 "ExtendedDisplayRecoveryRecord must tolerate unknown future keys");
+
+    // Malformed / out-of-range / deeply nested recovery records rejected.
+    const std::string deep_extra =
+        R"({"version":1,"owner_pid":1,"plugged_count":1,"deep":)" +
+        std::string(33, '[') + std::string(33, ']') + "}";
+    for (const auto& bad_rec : std::vector<std::string>{
+             "", "{}", "[]",
+             R"({"version":0,"owner_pid":1,"plugged_count":1})",
+             R"({"version":2,"owner_pid":1,"plugged_count":1})",
+             R"({"version":1,"plugged_count":1})",
+             R"({"version":1,"owner_pid":1})",
+             R"({"version":1,"owner_pid":-1,"plugged_count":1})",
+             R"({"version":1,"owner_pid":4294967296,"plugged_count":1})",
+             R"({"version":1,"owner_pid":1,"plugged_count":5})",
+             R"({"version":1,"owner_pid":1,"plugged_count":-1})",
+             R"({"version":1,"owner_pid":1,"plugged_count":1,"target_luid_high":2147483648})",
+             R"({"version":1,"owner_pid":1,"plugged_count":1,"target_luid_low":-5})",
+             R"({"version":1,"owner_pid":1,"plugged_count":1,"via_helper":1})",
+             R"({"version":1,"owner_pid":"1","plugged_count":1})",
+             R"({"version":1,"owner_pid":1,"plugged_count":1} trailing)",
+             deep_extra,
+             std::string(crossdesk::kMaxExtendedDisplayRecoveryJsonBytes + 1, ' ')}) {
+      ok &= Expect(!crossdesk::ParseExtendedDisplayRecoveryRecord(bad_rec,
+                                                                  &parsed_rec),
+                   "malformed ExtendedDisplayRecoveryRecord must be rejected");
+    }
   }
   return ok ? 0 : 1;
 }

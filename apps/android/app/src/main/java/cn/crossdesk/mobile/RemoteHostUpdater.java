@@ -253,6 +253,10 @@ final class RemoteHostUpdater {
         if ("already_running".equals(reason)) {
             return L10n.tr("被控端已有升级任务正在进行中。");
         }
+        if ("unauthorized_session".equals(reason)) {
+            return RemoteExtendedDisplay.bi("当前会话未获远程升级授权，请重试或打开远控桌面。",
+                    "This session is not authorized for remote update. Retry or open Remote Desktop.");
+        }
         if (reason != null && !reason.isEmpty()) {
             return L10n.format("远程升级失败：{0}", reason);
         }
@@ -281,6 +285,7 @@ final class RemoteHostUpdater {
         private char[] password;
         private boolean rememberPassword;
         private boolean savedCredential;
+        private boolean remoteUpdateOnly;
         private String expectedHostKey = "";
         private String previousVersion = "";
         private String expectedVersion = "";
@@ -296,6 +301,14 @@ final class RemoteHostUpdater {
         void begin(String server, String remoteId, String passwordText, boolean rememberPassword,
                    boolean savedCredential, String expectedHostKey, String previousVersion,
                    String expectedVersion, int estimatedRestartSeconds, long nowMs) {
+            begin(server, remoteId, passwordText, rememberPassword, savedCredential, expectedHostKey,
+                    previousVersion, expectedVersion, estimatedRestartSeconds, nowMs, false);
+        }
+
+        void begin(String server, String remoteId, String passwordText, boolean rememberPassword,
+                   boolean savedCredential, String expectedHostKey, String previousVersion,
+                   String expectedVersion, int estimatedRestartSeconds, long nowMs,
+                   boolean remoteUpdateOnly) {
             scrubPassword();
             this.server = server == null ? "" : server;
             this.remoteId = remoteId == null ? "" : remoteId;
@@ -304,6 +317,7 @@ final class RemoteHostUpdater {
             }
             this.rememberPassword = rememberPassword;
             this.savedCredential = savedCredential;
+            this.remoteUpdateOnly = remoteUpdateOnly;
             this.expectedHostKey = expectedHostKey == null ? "" : expectedHostKey;
             this.previousVersion = previousVersion == null ? "" : previousVersion;
             this.expectedVersion = expectedVersion == null ? "" : expectedVersion;
@@ -323,6 +337,7 @@ final class RemoteHostUpdater {
             remoteId = "";
             rememberPassword = false;
             savedCredential = false;
+            remoteUpdateOnly = false;
             expectedHostKey = "";
             previousVersion = "";
             expectedVersion = "";
@@ -349,7 +364,10 @@ final class RemoteHostUpdater {
         String server() { return server; }
         boolean rememberPassword() { return rememberPassword; }
         boolean savedCredential() { return savedCredential; }
+        boolean isRemoteUpdateOnly() { return remoteUpdateOnly; }
         String expectedHostKey() { return expectedHostKey; }
+        String previousVersion() { return previousVersion; }
+        String expectedVersion() { return expectedVersion; }
         String confirmedVersion() { return confirmedVersion; }
         int attempts() { return attempts; }
         boolean isAttemptInFlight() { return attemptInFlight; }

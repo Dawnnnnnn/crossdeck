@@ -19,24 +19,48 @@ namespace crossdesk {
 
 // Guarded by GuiRuntime's connection_status_mutex_. Only incoming interactive
 // sessions that reached Connected can request a lock; no-screen-only
-// (file-transfer-only or tunnel-only) controllers neither trigger automatic
-// lock nor block another controller's lock.
+// (file-transfer-only, tunnel-only, or remote-update-only) and
+// extended-display-only controllers neither trigger automatic lock nor block
+// another controller's lock.
 class DisconnectLockPolicy {
  public:
   using Clock = std::chrono::steady_clock;
   enum class Request { none, lock, lock_and_sleep_displays };
 
   void Connected(const std::string& remote_id) {
-    const auto early = early_no_screen_.find(remote_id);
-    if (early != early_no_screen_.end()) {
+    bool excluded = false;
+    if (const auto early = early_no_screen_.find(remote_id);
+        early != early_no_screen_.end()) {
       const bool no_screen = early->second;
       early_no_screen_.erase(early);
       if (no_screen) {
         no_screen_controllers_.insert(remote_id);
-        return;
+        excluded = true;
       }
     }
-    if (no_screen_controllers_.contains(remote_id)) return;
+    if (const auto early_ru = early_remote_update_.find(remote_id);
+        early_ru != early_remote_update_.end()) {
+      const bool remote_update = early_ru->second;
+      early_remote_update_.erase(early_ru);
+      if (remote_update) {
+        remote_update_controllers_.insert(remote_id);
+        no_screen_controllers_.insert(remote_id);
+        excluded = true;
+      }
+    }
+    if (const auto early_ext = early_extended_display_.find(remote_id);
+        early_ext != early_extended_display_.end()) {
+      const bool ext_only = early_ext->second;
+      early_extended_display_.erase(early_ext);
+      if (ext_only) {
+        extended_display_controllers_.insert(remote_id);
+        excluded = true;
+      }
+    }
+    if (excluded || no_screen_controllers_.contains(remote_id) ||
+        extended_display_controllers_.contains(remote_id)) {
+      return;
+    }
     if (!controllers_.insert(remote_id).second) return;
     pending_ = Request::none;
     sleep_.reset();
@@ -44,7 +68,9 @@ class DisconnectLockPolicy {
 
   void SetNoScreenOnly(const std::string& remote_id, bool no_screen_only) {
     if (no_screen_only) {
-      if (controllers_.erase(remote_id) || no_screen_controllers_.contains(remote_id)) {
+      if (controllers_.erase(remote_id) ||
+          no_screen_controllers_.contains(remote_id) ||
+          extended_display_controllers_.contains(remote_id)) {
         no_screen_controllers_.insert(remote_id);
       } else {
         early_no_screen_[remote_id] = true;
@@ -52,7 +78,10 @@ class DisconnectLockPolicy {
       return;
     }
     early_no_screen_.erase(remote_id);
-    if (no_screen_controllers_.erase(remote_id)) {
+    early_remote_update_.erase(remote_id);
+    remote_update_controllers_.erase(remote_id);
+    if (no_screen_controllers_.erase(remote_id) &&
+        !extended_display_controllers_.contains(remote_id)) {
       controllers_.insert(remote_id);
       pending_ = Request::none;
       sleep_.reset();
@@ -61,6 +90,53 @@ class DisconnectLockPolicy {
 
   bool IsNoScreenOnly(const std::string& id) const {
     return no_screen_controllers_.contains(id);
+  }
+
+  void SetRemoteUpdateOnly(const std::string& remote_id,
+                           bool remote_update_only) {
+    if (remote_update_only) {
+      if (controllers_.erase(remote_id) ||
+          no_screen_controllers_.contains(remote_id) ||
+          extended_display_controllers_.contains(remote_id)) {
+        remote_update_controllers_.insert(remote_id);
+        no_screen_controllers_.insert(remote_id);
+      } else {
+        early_remote_update_[remote_id] = true;
+        early_no_screen_[remote_id] = true;
+      }
+      return;
+    }
+    early_remote_update_.erase(remote_id);
+    remote_update_controllers_.erase(remote_id);
+  }
+
+  bool IsRemoteUpdateOnly(const std::string& id) const {
+    return remote_update_controllers_.contains(id);
+  }
+
+  void SetExtendedDisplayOnly(const std::string& remote_id,
+                              bool extended_display_only) {
+    if (extended_display_only) {
+      if (controllers_.erase(remote_id) ||
+          no_screen_controllers_.contains(remote_id) ||
+          extended_display_controllers_.contains(remote_id)) {
+        extended_display_controllers_.insert(remote_id);
+      } else {
+        early_extended_display_[remote_id] = true;
+      }
+      return;
+    }
+    early_extended_display_.erase(remote_id);
+    if (extended_display_controllers_.erase(remote_id) &&
+        !no_screen_controllers_.contains(remote_id)) {
+      controllers_.insert(remote_id);
+      pending_ = Request::none;
+      sleep_.reset();
+    }
+  }
+
+  bool IsExtendedDisplayOnly(const std::string& id) const {
+    return extended_display_controllers_.contains(id);
   }
 
   // Backward-compatible aliases for callers and tests referring to file-only mode.
@@ -76,7 +152,11 @@ class DisconnectLockPolicy {
 
   void Disconnected(const std::string& remote_id, bool enabled, bool displays_off = false) {
     early_no_screen_.erase(remote_id);
+    early_remote_update_.erase(remote_id);
+    early_extended_display_.erase(remote_id);
     no_screen_controllers_.erase(remote_id);
+    remote_update_controllers_.erase(remote_id);
+    extended_display_controllers_.erase(remote_id);
     if (controllers_.erase(remote_id) && controllers_.empty() && enabled)
       pending_ = displays_off ? Request::lock_and_sleep_displays : Request::lock;
   }
@@ -153,6 +233,10 @@ class DisconnectLockPolicy {
   std::unordered_set<std::string> controllers_;
   std::unordered_set<std::string> no_screen_controllers_;
   std::unordered_map<std::string, bool> early_no_screen_;
+  std::unordered_set<std::string> remote_update_controllers_;
+  std::unordered_map<std::string, bool> early_remote_update_;
+  std::unordered_set<std::string> extended_display_controllers_;
+  std::unordered_map<std::string, bool> early_extended_display_;
   Request pending_ = Request::none;
   std::optional<DisplaySleep> sleep_;
 };

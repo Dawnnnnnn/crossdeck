@@ -178,6 +178,16 @@ export global StreamStrings {
     in-out property <string> remote-app-move-window: "Move window";
     in-out property <string> remote-app-open-new-window: "Open in new window";
     in-out property <string> remote-app-close-window: "Close app window";
+    in-out property <string> extended-display-badge: "Extended Display";
+    in-out property <string> extended-display-left: "Left";
+    in-out property <string> extended-display-right: "Right";
+    in-out property <string> extended-display-top: "Top";
+    in-out property <string> extended-display-bottom: "Bottom";
+    in-out property <string> extended-display-input-on: "Input: On";
+    in-out property <string> extended-display-input-off: "Display only";
+    in-out property <string> extended-display-install-driver: "Install virtual display driver on host";
+    in-out property <string> extended-display-retry: "Retry";
+    in-out property <string> extended-display-disconnect: "Disconnect";
 }
 
 struct ControlBarTooltip {
@@ -1179,6 +1189,247 @@ component DisplayFullscreenExit inherits Rectangle {
     }
 }
 
+component ExtBarChip inherits Rectangle {
+    in property <string> icon: "";
+    in property <string> text: "";
+    in property <bool> active: false;
+    in property <bool> danger: false;
+    in property <string> tooltip: "";
+    out property <bool> has-hover: chip-touch.has-hover;
+    callback clicked();
+
+    height: 24px;
+    min-width: chip-layout.preferred-width;
+    preferred-width: chip-layout.preferred-width;
+    border-radius: 12px;
+    background: root.danger
+        ? (chip-touch.pressed ? #912018 : chip-touch.has-hover ? #b42318 : #d92d20)
+        : root.active
+        ? (chip-touch.pressed ? ButtonStyle.selected-pressed : chip-touch.has-hover ? ButtonStyle.selected-hover : ButtonStyle.selected)
+        : chip-touch.pressed ? ControlStyle.pressed
+        : chip-touch.has-hover ? ControlStyle.hover : transparent;
+    animate background { duration: 100ms; }
+    accessible-role: button;
+    accessible-label: root.tooltip != "" ? root.tooltip : root.text;
+    accessible-checked: root.active;
+    accessible-action-default => { root.clicked(); }
+
+    chip-layout := HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 4px;
+        alignment: center;
+        if root.icon != "": Text {
+            text: root.icon;
+            font-family: "Font Awesome 6 Free";
+            font-weight: 900;
+            font-size: 11px;
+            color: root.danger || root.active ? white : UiTheme.secondary-text(#303f55);
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        if root.text != "": Text {
+            text: root.text;
+            font-size: 11px;
+            font-weight: root.active || root.danger ? 600 : 500;
+            color: root.danger || root.active ? white : UiTheme.primary-text(#1b2433);
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    chip-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        scroll-event(event) => { accept }
+    }
+}
+
+// Minimalist auto-hiding top hover capsule for active Extended Display mode.
+component ExtendedDisplayTopBar inherits Rectangle {
+    in property <bool> active: false;
+    in property <string> spec-text: "";
+    in property <int> placement: 1;
+    in property <bool> allow-input: true;
+    in property <bool> fullscreen-enabled: false;
+    callback change-placement(int);
+    callback toggle-input();
+    callback toggle-fullscreen();
+    callback disconnect();
+
+    private property <bool> introductory: false;
+    private property <bool> revealed: false;
+    private property <bool> any-hovered:
+        trigger-touch.has-hover || bar-touch.has-hover
+        || left-chip.has-hover || right-chip.has-hover || top-chip.has-hover || bottom-chip.has-hover
+        || input-chip.has-hover || fs-chip.has-hover || disconnect-chip.has-hover;
+    out property <bool> expanded: root.active && (root.introductory || root.revealed);
+
+    changed active => {
+        if root.active {
+            root.introductory = true;
+            intro-timer.restart();
+        } else {
+            root.introductory = false;
+            root.revealed = false;
+        }
+    }
+
+    preferred-width: max(320px, bar-content.preferred-width + 12px);
+    height: root.expanded ? 46px : 12px;
+    clip: true;
+
+    intro-timer := Timer {
+        interval: 3500ms;
+        running: root.introductory;
+        triggered => { root.introductory = false; }
+    }
+    Timer {
+        interval: 150ms;
+        running: root.active && !root.revealed && root.any-hovered;
+        triggered => { root.revealed = true; }
+    }
+    Timer {
+        interval: 350ms;
+        running: root.revealed && !root.any-hovered;
+        triggered => { root.revealed = false; }
+    }
+
+    // Subtle top-edge handle when collapsed.
+    Rectangle {
+        visible: !root.expanded;
+        x: (parent.width - self.width) / 2;
+        y: 0px;
+        width: 56px;
+        height: 4px;
+        border-bottom-left-radius: 3px;
+        border-bottom-right-radius: 3px;
+        background: UiTheme.pick(#cbd5e1d0, #64748bd0);
+    }
+
+    trigger-touch := TouchArea {
+        visible: !root.expanded;
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: 12px;
+        mouse-cursor: default;
+        clicked => { root.revealed = true; }
+        scroll-event(event) => { accept }
+    }
+
+    bar := FlatSurface {
+        x: (parent.width - self.width) / 2;
+        y: root.expanded ? 6px : -self.height - 4px;
+        width: min(parent.width, bar-content.preferred-width);
+        height: 34px;
+        border-radius: 17px;
+        background: UiTheme.pick(#ffffffec, #20232aec);
+        outline-color: UiTheme.pick(#c8d4e5, #444956);
+        animate y { duration: 160ms; easing: ease-out; }
+
+        bar-touch := TouchArea {
+            mouse-cursor: default;
+            scroll-event(event) => { accept }
+        }
+
+        bar-content := HorizontalLayout {
+            padding-left: 11px;
+            padding-right: 6px;
+            padding-top: 5px;
+            padding-bottom: 5px;
+            spacing: 4px;
+            alignment: center;
+
+            HorizontalLayout {
+                spacing: 5px;
+                alignment: center;
+                Text {
+                    text: FontAwesomeIcons.display;
+                    font-family: "Font Awesome 6 Free";
+                    font-weight: 900;
+                    font-size: 11px;
+                    color: UiSurface.focus;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+                Text {
+                    text: root.spec-text != ""
+                        ? StreamStrings.extended-display-badge + " · " + root.spec-text
+                        : StreamStrings.extended-display-badge;
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: UiTheme.primary-text(#1b2433);
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle {
+                width: 1px;
+                height: 24px;
+                Rectangle {
+                    y: 4px;
+                    width: 1px;
+                    height: 16px;
+                    background: UiSurface.separator;
+                }
+            }
+
+            left-chip := ExtBarChip {
+                text: StreamStrings.extended-display-left;
+                active: root.placement == 0;
+                clicked => { root.change-placement(0); }
+            }
+            right-chip := ExtBarChip {
+                text: StreamStrings.extended-display-right;
+                active: root.placement == 1;
+                clicked => { root.change-placement(1); }
+            }
+            top-chip := ExtBarChip {
+                text: StreamStrings.extended-display-top;
+                active: root.placement == 2;
+                clicked => { root.change-placement(2); }
+            }
+            bottom-chip := ExtBarChip {
+                text: StreamStrings.extended-display-bottom;
+                active: root.placement == 3;
+                clicked => { root.change-placement(3); }
+            }
+
+            Rectangle {
+                width: 1px;
+                height: 24px;
+                Rectangle {
+                    y: 4px;
+                    width: 1px;
+                    height: 16px;
+                    background: UiSurface.separator;
+                }
+            }
+
+            input-chip := ExtBarChip {
+                icon: FontAwesomeIcons.computer-mouse;
+                text: root.allow-input ? StreamStrings.extended-display-input-on : StreamStrings.extended-display-input-off;
+                active: root.allow-input;
+                clicked => { root.toggle-input(); }
+            }
+
+            fs-chip := ExtBarChip {
+                icon: root.fullscreen-enabled ? FontAwesomeIcons.compress : FontAwesomeIcons.expand;
+                text: root.fullscreen-enabled ? StreamStrings.exit-fullscreen : StreamStrings.fullscreen;
+                clicked => { root.toggle-fullscreen(); }
+            }
+
+            disconnect-chip := ExtBarChip {
+                icon: FontAwesomeIcons.xmark;
+                text: StreamStrings.extended-display-disconnect;
+                danger: true;
+                clicked => { root.disconnect(); }
+            }
+        }
+    }
+}
+
 component X11ResizeHandles inherits Rectangle {
     in property <length> edge: 5px;
     in property <length> corner: 8px;
@@ -1765,6 +2016,22 @@ export component StreamWindow inherits Window {
     callback restore-remote-app-window();
     callback exit-remote-app();
     callback close-remote-app-picker();
+    in property <bool> extended-display-mode: false;
+    // 0=idle, 1=provisioning, 2=active, 3=stopping, 4=driver_missing, 5=requires_elevation, 6=failed
+    in property <int> extended-display-state: 0;
+    in property <int> extended-display-placement: 1;
+    in property <string> extended-display-spec: "";
+    in property <bool> extended-display-allow-input: true;
+    in property <string> extended-display-status-title: "";
+    in property <string> extended-display-status-message: "";
+    in property <bool> extended-display-can-install-driver: false;
+    in property <bool> extended-display-driver-installing: false;
+    in property <bool> extended-display-can-retry: false;
+    callback extended-display-change-placement(int);
+    callback extended-display-toggle-input();
+    callback extended-display-install-driver();
+    callback extended-display-retry();
+    callback extended-display-disconnect();
     in property <bool> view-only;
     in property <bool> session-connected;
     changed session-connected => {
@@ -2212,7 +2479,9 @@ export component StreamWindow inherits Window {
         root.control-expanded || root.control-visual-expanded
         || root.control-dragging || root.control-drag-pending
         || logo-button.has-hover
-        || root.hovered-control.text != "";
+        || root.hovered-control.text != ""
+        || (ext-top-bar.visible && ext-top-bar.expanded)
+        || ext-status-card.visible;
     out property <length> control-handle-x: control.x + logo-button.x;
     out property <length> control-handle-y: root.video-area-top + control.y + logo-button.y;
     out property <length> control-handle-size: root.control-toolbar-height;
@@ -2601,7 +2870,8 @@ export component StreamWindow inherits Window {
 
     is-local-control-area(pointer-x, pointer-y) => {
         if root.modal-visible { return true; }
-        let over-control = pointer-x >= root.control-surface-x
+        let over-control = !root.extended-display-mode
+            && pointer-x >= root.control-surface-x
             && pointer-x <= root.control-surface-x + root.control-surface-width
             && pointer-y >= control.y
             && pointer-y <= control.y + control.height;
@@ -2635,9 +2905,20 @@ export component StreamWindow inherits Window {
             && pointer-x <= remote-update-toast.x + remote-update-toast.width
             && pointer-y >= remote-update-toast.y
             && pointer-y <= remote-update-toast.y + remote-update-toast.height;
+        let over-ext-top-bar = ext-top-bar.visible
+            && pointer-x >= ext-top-bar.x
+            && pointer-x <= ext-top-bar.x + ext-top-bar.width
+            && pointer-y >= ext-top-bar.y
+            && pointer-y <= ext-top-bar.y + ext-top-bar.height;
+        let over-ext-status = ext-status-card.visible
+            && pointer-x >= ext-status-card.x
+            && pointer-x <= ext-status-card.x + ext-status-card.width
+            && pointer-y >= ext-status-card.y
+            && pointer-y <= ext-status-card.y + ext-status-card.height;
         return over-control || over-stats || over-shortcut-menu
             || over-audio-menu || over-video-menu || over-disconnect-menu || over-file-panel
-            || over-remote-app-status || over-remote-update-toast;
+            || over-remote-app-status || over-remote-update-toast
+            || over-ext-top-bar || over-ext-status;
     }
 
     begin-control-drag(press-x, press-y) => {
@@ -2901,7 +3182,7 @@ export component StreamWindow inherits Window {
             control := Rectangle {
                 // Preserve the dock position while moving between macOS Spaces.
                 // Reveal the controls once the window reaches its final position.
-                visible: !root.fullscreen-transitioning;
+                visible: !root.fullscreen-transitioning && !root.extended-display-mode;
                 opacity: root.fullscreen-transitioning ? 0 : root.control-idle ? 0.5 : 1;
                 animate opacity {
                     duration: root.fullscreen-transitioning ? 0ms : 160ms;
@@ -4393,6 +4674,124 @@ export component StreamWindow inherits Window {
                 bitrate-loss: root.game-hud-bitrate-loss;
                 direct-badge: root.game-hud-direct-badge;
                 hdr-badge: root.hdr-10bit-active;
+            }
+
+            // Minimalist top hover bar when Extended Display is active.
+            ext-top-bar := ExtendedDisplayTopBar {
+                visible: root.extended-display-mode && root.extended-display-state == 2
+                    && !root.fullscreen-transitioning && !root.modal-visible;
+                active: self.visible;
+                width: min(parent.width - 16px, self.preferred-width);
+                x: (parent.width - self.width) / 2;
+                y: 0px;
+                z: 12;
+                spec-text: root.extended-display-spec;
+                placement: root.extended-display-placement;
+                allow-input: root.extended-display-allow-input;
+                fullscreen-enabled: root.fullscreen-enabled;
+                change-placement(p) => { root.extended-display-change-placement(p); }
+                toggle-input => { root.extended-display-toggle-input(); }
+                toggle-fullscreen => { root.toggle-fullscreen(); }
+                disconnect => { root.extended-display-disconnect(); }
+            }
+
+            // Provisioning / driver-missing / error status card for Extended Display mode.
+            ext-status-card := DialogSurface {
+                visible: root.extended-display-mode && root.extended-display-state != 2 && !root.modal-visible;
+                x: (parent.width - self.width) / 2;
+                y: max(16px, (parent.height - self.height) / 2);
+                width: min(468px, parent.width - 32px);
+                height: ext-status-layout.preferred-height;
+                border-radius: UiRadius.surface;
+                outline-color: UiSurface.edge;
+                z: 12;
+                TouchArea {
+                    mouse-cursor: default;
+                    scroll-event(event) => { accept }
+                }
+                ext-status-layout := VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Rectangle {
+                            width: 32px;
+                            height: 32px;
+                            border-radius: 16px;
+                            background: root.extended-display-state == 6
+                                ? UiTheme.error-fill(#fbe0e0)
+                                : (root.extended-display-state == 4 || root.extended-display-state == 5)
+                                ? UiTheme.warning-fill(#fff4d6)
+                                : UiTheme.accent-fill(#dbeafe);
+                            Text {
+                                text: root.extended-display-state == 6 || root.extended-display-state == 4 || root.extended-display-state == 5
+                                    ? FontAwesomeIcons.triangle-exclamation
+                                    : FontAwesomeIcons.display;
+                                font-family: "Font Awesome 6 Free";
+                                font-weight: 900;
+                                font-size: 13px;
+                                color: root.extended-display-state == 6
+                                    ? UiTheme.danger-text
+                                    : (root.extended-display-state == 4 || root.extended-display-state == 5)
+                                    ? UiTheme.warning-text(#805b12)
+                                    : UiTheme.accent-text(#1d4ed8);
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.extended-display-status-title != ""
+                                ? root.extended-display-status-title
+                                : StreamStrings.extended-display-badge;
+                            color: UiTheme.primary-text(#1b2433);
+                            font-size: 15px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                    if root.extended-display-status-message != "": Text {
+                        text: root.extended-display-status-message;
+                        color: UiTheme.secondary-text(#5c6470);
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        WorkbenchButton {
+                            width: max(96px, self.content-width + 8px);
+                            height: 32px;
+                            text: StreamStrings.extended-display-disconnect;
+                            text-size: 12px;
+                            clicked => { root.extended-display-disconnect(); }
+                        }
+                        if root.extended-display-can-retry: WorkbenchButton {
+                            width: max(84px, self.content-width + 8px);
+                            height: 32px;
+                            primary: !root.extended-display-can-install-driver;
+                            icon: FontAwesomeIcons.rotate;
+                            icon-size: 12px;
+                            text: StreamStrings.extended-display-retry;
+                            text-size: 12px;
+                            enabled: !root.extended-display-driver-installing;
+                            clicked => { root.extended-display-retry(); }
+                        }
+                        if root.extended-display-can-install-driver: WorkbenchButton {
+                            width: max(148px, self.content-width + 8px);
+                            height: 32px;
+                            primary: true;
+                            icon: FontAwesomeIcons.plug;
+                            icon-size: 12px;
+                            text: StreamStrings.extended-display-install-driver;
+                            text-size: 12px;
+                            enabled: !root.extended-display-driver-installing;
+                            clicked => { root.extended-display-install-driver(); }
+                        }
+                    }
+                }
             }
 
             // RemoteApp minimized/closed/unsupported status overlay card with quick recovery actions.

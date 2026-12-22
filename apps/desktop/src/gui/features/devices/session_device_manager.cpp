@@ -147,6 +147,7 @@ struct SessionDeviceManager::CaptureDemand {
     std::weak_ptr<lan::Session> direct;
     bool mirrored = false;
     bool no_screen_only = false;
+    bool extended_display_only = false;
     bool speaker_started = false;
   };
   std::mutex mutex;
@@ -155,13 +156,14 @@ struct SessionDeviceManager::CaptureDemand {
   bool IsNoScreenOnly(const std::string& id) {
     std::lock_guard lock(mutex);
     const auto it = controllers.find(id);
-    return it != controllers.end() && it->second.no_screen_only;
+    return it != controllers.end() &&
+           (it->second.no_screen_only || it->second.extended_display_only);
   }
 
   bool Needed(bool video) {
     std::lock_guard lock(mutex);
     for (const auto& [id, controller] : controllers) {
-      if (controller.no_screen_only) continue;
+      if (controller.no_screen_only || controller.extended_display_only) continue;
       if (video && controller.mirrored) continue;
       if (!id.starts_with("lan/")) return true;
       if (auto session = controller.direct.lock(); session && session->DataAllowed()) return true;
@@ -178,17 +180,26 @@ void SessionDeviceManager::OnControllerConnectionsChanged(
                          it->second == MiniRtcConnectionConnected;
   const bool mirrored = connected && owner_.UsesHostMirror(id);
   const bool no_screen_only = connected && owner_.privacy_sessions_.IsNoScreenOnly(id);
+  const bool extended_display_only =
+      connected && (owner_.privacy_sessions_.IsExtendedDisplayOnly(id) ||
+                    owner_.extended_display_.SuppressesDesktopVideo(id));
   std::lock_guard lock(capture_demand_->mutex);
   if (connected) {
     auto& entry = capture_demand_->controllers[id];
     if (!direct.expired()) entry.direct = std::move(direct);
-    const bool mode_changed = entry.no_screen_only != no_screen_only;
+    const bool mode_changed =
+        entry.no_screen_only != no_screen_only ||
+        entry.extended_display_only != extended_display_only;
     entry.mirrored = mirrored;
     entry.no_screen_only = no_screen_only;
-    if (no_screen_only || mode_changed) entry.speaker_started = false;
+    entry.extended_display_only = extended_display_only;
+    if (no_screen_only || extended_display_only || mode_changed) {
+      entry.speaker_started = false;
+    }
   } else {
     capture_demand_->controllers.erase(id);
     owner_.remote_app_.MarkControllerDisconnected(id);
+    owner_.extended_display_.MarkControllerDisconnected(id);
   }
 }
 
@@ -312,6 +323,7 @@ uint64_t SessionDeviceManager::RecordCaptureCadence(
 }
 
 void SessionDeviceManager::Initialize() {
+  owner_.extended_display_.Initialize();
 #ifdef _WIN32
   // Audio can be requested by a transport callback before the first UI tick.
   UpdateSpeakerCaptureOptions({});
@@ -485,6 +497,7 @@ int SessionDeviceManager::InitializeScreenCapturer() {
 #endif
         for (const std::string &remote_id : connected_remote_ids) {
           if (owner_.UsesHostMirror(remote_id)) continue;
+          if (owner_.extended_display_.SuppressesDesktopVideo(remote_id)) continue;
           if (owner_.remote_app_.SuppressesDesktopVideo(remote_id)) continue;
           // Warm/shared capture may already be running for another controller.
           const bool send_frame = owner_.DisplayResolutionsReadyForCapture(remote_id) &&
@@ -1237,6 +1250,7 @@ void SessionDeviceManager::RefreshIdleDisplays() {
     if (owner_.has_endpoint_routes_ || owner_.id_router_.HasGuiSessions()) return false;
 #endif
     if (owner_.lan_ && owner_.lan_->HasIncomingSession()) return false;
+    if (owner_.extended_display_.HasAnyHostDisplay()) return false;
     admission.lock();
     if (!owner_.connection_status_.empty()) return false;
     {
@@ -1303,7 +1317,9 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
   {
     std::shared_lock lock(owner_.connection_status_mutex_);
     for (const auto& id : controllers) {
-      if (!owner_.privacy_sessions_.IsNoScreenOnly(id))
+      if (!owner_.privacy_sessions_.IsNoScreenOnly(id) &&
+          !owner_.privacy_sessions_.IsExtendedDisplayOnly(id) &&
+          !owner_.extended_display_.SuppressesDesktopVideo(id))
         all_interactive.push_back(id);
     }
   }
@@ -1344,10 +1360,14 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
   {
     std::shared_lock lock(owner_.connection_status_mutex_);
     for (const auto& id : controllers) {
-      if (!owner_.privacy_sessions_.IsNoScreenOnly(id))
+      if (!owner_.privacy_sessions_.IsNoScreenOnly(id) &&
+          !owner_.privacy_sessions_.IsExtendedDisplayOnly(id) &&
+          !owner_.extended_display_.SuppressesDesktopVideo(id))
         local_interactive.push_back(id);
     }
   }
+  const bool extended_display_active =
+      owner_.extended_display_.HasAnyActiveHostSession();
   const bool wants_video =
       !local_interactive.empty() && owner_.preview_subscriptions_.WantsVideo(local_interactive);
   bool capture_needed =
@@ -1374,11 +1394,13 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
   // The persistent Windows host owns the idle policy. Its frontend still
   // handles the display and system requests for locally captured LAN sessions.
   screen_sharing_power_.Update(
-      capture_needed,
+      capture_needed || extended_display_active,
       owner_.managed_host_frontend_
           ? KeepAwakeMode::off
           : owner_.config_center_->GetKeepAwakeMode(),
-      defer_display, capture_needed || viewer_active || !controllers.empty());
+      defer_display,
+      capture_needed || extended_display_active || viewer_active ||
+          !controllers.empty());
 
   // Restore the previous session's modes and apply the new controller's saved
   // selections before starting capture or allowing an early input return.
@@ -1482,6 +1504,7 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
 
   UpdateDisplayCaptures();
   owner_.remote_app_.TickHost();
+  owner_.extended_display_.TickHost();
 
 #if defined(__linux__) && !defined(__OHOS__)
   // Use the same admission snapshot as capture. A late disconnect callback
@@ -1489,9 +1512,13 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
   const bool want_mouse = !local_interactive.empty() && !WaylandShareEnded() &&
                           owner_.DisplayResolutionsReadyForCapture();
 #else
-  owner_.start_mouse_controller_ = !local_interactive.empty();
+  const bool extended_wants_input =
+      owner_.extended_display_.AnyHostSessionAllowsInput();
+  owner_.start_mouse_controller_ =
+      !local_interactive.empty() || extended_wants_input;
   const bool want_mouse =
-      owner_.start_mouse_controller_ && owner_.DisplayResolutionsReadyForCapture();
+      owner_.start_mouse_controller_ &&
+      (extended_wants_input || owner_.DisplayResolutionsReadyForCapture());
 #endif
   if (want_mouse && !owner_.mouse_controller_is_started_) {
     if (StartMouseController() == 0) {
@@ -1733,6 +1760,21 @@ InputOutcome SessionDeviceManager::ApplyTouch(const std::string& id,
   return touch_.Apply(*mouse_controller_, id, displays[display], action.contacts);
 }
 
+InputOutcome SessionDeviceManager::ApplyTouchOnDisplay(
+    const std::string& id, const RemoteAction& action,
+    const DisplayInfo& display) {
+  std::lock_guard lock(mouse_controller_mutex_);
+  if (action.contacts.empty())
+    return !touch_.OwnedBy(id) || touch_.Cancel(mouse_controller_)
+               ? InputOutcome::applied : InputOutcome::failed;
+  if (!mouse_controller_ || !native_touch_available_ ||
+      (action.contacts.front().pen && !SupportsNativePen()) ||
+      display.width <= 0 || display.height <= 0) {
+    return InputOutcome::ignored;
+  }
+  return touch_.Apply(*mouse_controller_, id, display, action.contacts);
+}
+
 bool SessionDeviceManager::SendMouseCommand(const RemoteAction &action,
                                            int selected_display,
                                            uint64_t modifier_flags) {
@@ -1862,6 +1904,7 @@ void SessionDeviceManager::DestroyDevices() {
     std::lock_guard lock(av_sync_mutex_);
     video_timings_.clear();
   }
+  owner_.extended_display_.Shutdown();
   owner_.remote_app_.Shutdown();
   {
     std::lock_guard lock(display_captures_mutex_);

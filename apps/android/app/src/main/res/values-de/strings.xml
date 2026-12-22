@@ -712,4 +712,71 @@
     <string name="text_dabb1667d88f3143" formatted="false">"Netzwerkroute"</string>
     <string name="text_4e2a817d9b817d65" formatted="false">"Gamepad"</string>
     <string name="text_db43c41a66bda2a8" formatted="false">"Zwischenablage-Text überschreitet 4 MiB"</string>
+    <string name="text_bd9890ee0dd4a7ec" formatted="false">"Prüfen / Remote-Update"</string>
+    <string name="text_a2b46fee094fadcc" formatted="false">"Remote-Updates werden nur auf Windows-, macOS- und Linux-Desktop-Hosts unterstützt."</string>
+    <string name="text_be4c81ac6de3c7be" formatted="false">"Remote-Desktop öffnen"</string>
+    <string name="text_5694a56c3deceb95" formatted="false">"Aktuelle Version: v{0}"</string>
+    <string name="text_76d6615e2553f50b" formatted="false">"Verbinde ohne Bildschirmübertragung…"</string>
+    <string name="text_5faef11f78780a32" formatted="false">"Verbindet im Hintergrund ohne Bildschirm erneut zur Versionsprüfung und trennt danach automatisch."</string>
+    <string name="text_7fb1abbe89545815" formatted="false">"Remote-Host wurde erfolgreich aktualisiert."</string>
+    <string name="text_95141843a2bd689a" formatted="false">"Diese Sitzung ist nicht für Remote-Updates autorisiert. Erneut versuchen oder Remote-Desktop öffnen."</string>
+    <string name="text_facad25138baee5d" formatted="false">"Diese Host-Version unterstützt keine automatischen Remote-Updates. Bitte manuell aktualisieren."</string>
+    <string name="text_a1b2638510a8886b" formatted="false">"Aktuelle Versionsdaten konnten lokal nicht abgerufen werden. Auf „Erneut versuchen“ klicken, um direkt auf dem Host zu prüfen."</string>
+    <string name="text_6637eea366cecc86" formatted="false">"Im Hintergrund warten"</string>
+    <string name="text_ca05aae6c04090bd" formatted="false">"Verbunden. Host-Version wird gelesen…"</string>
+    <string name="text_609e9297e213fda3" formatted="false">"Host-Version wird abgerufen…"</string>
+    <string name="text_4c4d67769947d677" formatted="false">"Erneutes Verbinden ohne Bildschirm…"</string>
+    <string name="text_72ff7de9988e36d6" formatted="false">"Eine andere Remote-Sitzung ist aktiv. Bitte zuerst trennen, bevor ein anderes Gerät geprüft wird."</string>
+    <string name="text_c1c804c0bf3787ef" formatted="false">"Als erweiterten Bildschirm verbinden"</string>
+    <string name="text_fdc1207cd2f9df04" formatted="false">"Erw. Bildschirm"</string>
+    <string name="text_bd2b393267cef22d" formatted="false">"Position relativ zum Host"</string>
+    <string name="text_6a24b14f33c72be4" formatted="false">"Links"</string>
+    <string name="text_1cf1d4d0b24b0b16" formatted="false">"Rechts"</string>
+    <string name="text_3e9f8413bca1bff8" formatted="false">"Oben"</string>
+    <string name="text_b399f3748fa231b7" formatted="false">"Unten"</string>
+    <string name="text_f48164ea8a3451e1" formatted="false">"Bildwiederholrate"</string>
+    <string name="text_ab12b9f331f90d9d" formatted="false">"An lokalen Bildschirm anpassen"</string>
+    <string name="text_f3a272f156efa705" formatted="false">"Touch- sowie Tastatur-/Mauseingabe erlauben"</string>
+    <string name="text_e727eecd015e42d6" formatted="false">"Wenn deaktiviert, dient der Bildschirm nur zur Anzeige (der Host-Cursor bleibt sichtbar)."</string>
+    <string name="text_9161d7dc365d10f8" formatted="false">"Erweiterten Bildschirm verbinden"</string>
+    <string name="text_e430c9e11ccb06f6" formatted="false">"Treiber installieren"</string>
+    <string name="text_ce6da56a6eeb0686" formatted="false">"Der Modus für erweiterte Bildschirme unterstützt derzeit nur Windows-Hosts."</string>
+    <string name="text_74ff13f7d35173fa" formatted="false">"Erweiterte Bildschirme unterstützen derzeit nur Windows-Hosts (gewähltes Gerät: {0})."</string>
+    <string name="text_fd8d8360181632aa" formatted="false">"Es besteht bereits eine aktive Verbindung. Bitte zuerst trennen, bevor der erweiterte Bildschirm gestartet wird."</string>
+    <string name="text_70d6ccb22290f3df" formatted="false">"Erstelle virtuellen Windows-Bildschirm…"</string>
+    <string name="text_efe728c66216a8ee" formatted="false">"Bereite virtuellen Windows-Bildschirm vor…"</string>
+    <string name="text_87c96748338e9c9f" formatted="false">"Fordere Host zur Installation des virtuellen Bildschirmtreibers auf…"</string>
+    <string name="text_be4f56b27fceb336" formatted="false">"Erweiterten Bildschirm beenden…"</string>
+    <string name="text_7209a4671cd4ad67" formatted="false">"Virtueller Bildschirmtreiber fehlt"</string>
+    <string name="text_ac2bad600bc3cf8f" formatted="false">"Host-Administratorrechte erforderlich"</string>
+    <string name="text_8c674747c71fb756" formatted="false">"Erweiterter Bildschirm nicht unterstützt"</string>
+    <string name="text_6c18e163a5272b45" formatted="false">"Erweiterter Bildschirm fehlgeschlagen"</string>
+    <string name="text_a6f541cd75d82e91" formatted="false">"Erweiterter Bildschirm konnte nicht gestartet werden. Bitte erneut versuchen."</string>
+    <string name="text_42674c53f4ad0f70" formatted="false">"Fehler beim erweiterten Bildschirm: {0}"</string>
+    <string name="text_9e8285b9cd3340ef" formatted="false">"Dieser Remote-Host unterstützt keinen erweiterten Bildschirmmodus (derzeit nur Windows-Hosts)."</string>
+    <string name="text_61867d3920da0cf8" formatted="false">"Der virtuelle Bildschirmtreiber (usbmmidd) ist auf dem Windows-Host nicht installiert."</string>
+    <string name="text_f75e9ad68fa7382c" formatted="false">"Auf dem Windows-Host fehlen die Treiberdateien für den virtuellen Bildschirm. Bitte das neueste CrossDeck neu installieren."</string>
+    <string name="text_e6580da17d63a922" formatted="false">"Auf dem Host fehlen Administratorrechte oder der Systemdienst zum Erstellen/Installieren des virtuellen Bildschirms."</string>
+    <string name="text_d598938b82f4fc42" formatted="false">"Tippen Sie auf „Treiber installieren“, um den Windows-Host zur automatischen Installation aufzufordern (ohne Dienst kann UAC erscheinen)."</string>
+    <string name="text_23239012f4f69ec7" formatted="false">"Auf dem Host ist der Sichtschutz aktiv und kann nicht zusammen mit dem erweiterten Bildschirm laufen."</string>
+    <string name="text_d6fdba03a4175f20" formatted="false">"Der Host hat die maximale Anzahl aktiver erweiterter Bildschirme erreicht."</string>
+    <string name="text_30c75e89bf881579" formatted="false">"Die angeforderte Auflösung oder Bildwiederholrate wird vom Host nicht unterstützt."</string>
+    <string name="text_ced760a1868e80e0" formatted="false">"Das Layout des erweiterten Bildschirms konnte auf dem Host nicht angewendet werden. Bitte erneut versuchen."</string>
+    <string name="text_621c6287b9cf6288" formatted="false">"Virtueller erweiterter Bildschirm konnte auf dem Host nicht erstellt werden. Bitte erneut versuchen."</string>
+    <string name="text_f92ac6671c3ff007" formatted="false">"Der virtuelle erweiterte Bildschirm konnte auf dem Host nicht freigegeben werden."</string>
+    <string name="text_fb4ee6f341a374a4" formatted="false">"Diese Sitzung ist nicht zur Steuerung erweiterter Bildschirme autorisiert."</string>
+    <string name="text_9d18cbeccf0f7e4f" formatted="false">"Der Host verarbeitet gerade eine andere Anzeigeänderung. Bitte kurz warten."</string>
+    <string name="text_273d6387abeef5f3" formatted="false">"Der virtuelle Bildschirmtreiber wurde installiert. Bitte starten Sie den Windows-Host vor dem Verbinden neu."</string>
+    <string name="text_c7fa6b0129b534f6" formatted="false">"Pos.: "</string>
+    <string name="text_e737f0e30b57e3bc" formatted="false">"Eingabe: Ein"</string>
+    <string name="text_f30aa258fb2578ad" formatted="false">"Eingabe: Aus"</string>
+    <string name="text_55c96013b4e2e620" formatted="false">"Für den erweiterten Bildschirm sind Administratorrechte oder der Systemdienst auf dem Host erforderlich."</string>
+    <string name="text_f8dc62b5e0e0e936" formatted="false">"Erweiterter Bildschirm im Hintergrund aktiv, zum Zurückkehren tippen"</string>
+    <string name="text_6c2b6443c41fa934" formatted="false">"Erweiterter Bildschirm verbunden; bleibt beim App-Wechsel aktiv"</string>
+    <string name="text_8c56f94626db85ef" formatted="false">"Erweiterter Bildschirm für dieses Gerät nicht unterstützt"</string>
+    <string name="text_a6388db8d1b03a18" formatted="false">"Die Version des Windows-Hosts ist zu alt. Bitte aktualisieren Sie den Host zuerst für den erweiterten Bildschirm."</string>
+    <string name="text_b2ba8b2032ffdd98" formatted="false">"Der virtuelle Windows-Bildschirm wird sofort freigegeben und Sie kehren zur Startseite zurück."</string>
+    <string name="text_df864861706a9f8f" formatted="false">"Erweiterten Bildschirm beenden"</string>
+    <string name="text_37aae02dbde622d5" formatted="false">"Erweiterten Bildschirmmodus beenden?"</string>
+    <string name="text_87f80bd40d7156a4" formatted="false">" (automatisch Querformat)"</string>
 </resources>

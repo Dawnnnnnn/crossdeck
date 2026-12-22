@@ -16,9 +16,12 @@
 #include <core/Factory.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -157,6 +160,131 @@ bool IsConstrainedBaselineSps(const uint8_t* nalu, size_t size) {
   }
 }
 
+bool CheckComponentCaps(amf::AMFComponent* component, VideoCodecType codec,
+                        bool hdr_10bit,
+                        VideoResolutionLimits* out_limits = nullptr,
+                        std::pair<int, int>* out_min_size = nullptr) {
+  if (!component) return false;
+  if (hdr_10bit && codec != VideoCodecType::H265 && codec != VideoCodecType::AV1) {
+    return false;
+  }
+  amf::AMFCapsPtr caps;
+  if (component->GetCaps(&caps) != AMF_OK || !caps) return false;
+  const amf::AMF_ACCELERATION_TYPE accel = caps->GetAccelerationType();
+  if (accel != amf::AMF_ACCEL_HARDWARE && accel != amf::AMF_ACCEL_GPU) {
+    return false;
+  }
+  amf::AMFIOCapsPtr input;
+  if (caps->GetInputCaps(&input) != AMF_OK || !input) return false;
+  amf_int32 min_width = 0, max_width = 0, min_height = 0, max_height = 0;
+  input->GetWidthRange(&min_width, &max_width);
+  input->GetHeightRange(&min_height, &max_height);
+  if (max_width < 2 || max_height < 2 || min_width > max_width ||
+      min_height > max_height) {
+    return false;
+  }
+  const amf::AMF_SURFACE_FORMAT required_format =
+      hdr_10bit ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12;
+  bool format_supported = false;
+  const amf_int32 num_formats = input->GetNumOfFormats();
+  for (amf_int32 i = 0; i < num_formats; ++i) {
+    amf::AMF_SURFACE_FORMAT format = amf::AMF_SURFACE_UNKNOWN;
+    amf_bool native = false;
+    if (input->GetFormatAt(i, &format, &native) == AMF_OK &&
+        format == required_format) {
+      format_supported = true;
+      break;
+    }
+  }
+  if (!format_supported) return false;
+  if (hdr_10bit && codec == VideoCodecType::H265) {
+#ifdef AMF_VIDEO_ENCODER_HEVC_CAP_MAX_PROFILE
+    amf_int64 max_profile = 0;
+    if (caps->GetProperty(AMF_VIDEO_ENCODER_HEVC_CAP_MAX_PROFILE,
+                          &max_profile) != AMF_OK ||
+        max_profile < amf_int64(AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10)) {
+      return false;
+    }
+#endif
+  }
+  if (out_limits) {
+    *out_limits = {static_cast<int>(max_width), static_cast<int>(max_height)};
+  }
+  if (out_min_size) {
+    *out_min_size = {std::max(2, static_cast<int>(min_width)),
+                     std::max(2, static_cast<int>(min_height))};
+  }
+  return true;
+}
+
+bool ProbeAmfEncoderCapsOnDevice(amf::AMFFactory* factory, ID3D11Device* device,
+                                 ID3D11DeviceContext* immediate,
+                                 bool own_device, VideoCodecType codec,
+                                 bool hdr_10bit) {
+  if (!factory || !device ||
+      (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)) {
+    return false;
+  }
+  ComPtr<ID3D11DeviceContext> local_immediate;
+  if (!immediate) {
+    device->GetImmediateContext(&local_immediate);
+    immediate = local_immediate.Get();
+  }
+  ComPtr<ID3D10Multithread> multithread;
+  if (!immediate ||
+      FAILED(immediate->QueryInterface(IID_PPV_ARGS(&multithread)))) {
+    return false;
+  }
+  multithread->SetMultithreadProtected(TRUE);
+
+  bool supported = false;
+  amf::AMFContextPtr context;
+  if (factory->CreateContext(&context) == AMF_OK && context &&
+      context->InitDX11(device) == AMF_OK &&
+      context->GetDX11Device() == device) {
+    amf::AMFComponentPtr component;
+    const auto& props = CodecProperties(codec);
+    if (factory->CreateComponent(context, props.component, &component) ==
+            AMF_OK &&
+        component) {
+      supported = CheckComponentCaps(component.GetPtr(), codec, hdr_10bit);
+      // Never call Flush() on an uninitialized component; Terminate() only.
+      component->Terminate();
+      component.Release();
+    }
+    context->Terminate();
+    context.Release();
+  } else if (context) {
+    context->Terminate();
+    context.Release();
+  }
+  if (immediate) {
+    if (own_device) {
+      immediate->ClearState();
+    }
+    immediate->Flush();
+  }
+  return supported;
+}
+
+int ProbeCacheIndex(VideoCodecType codec, bool hdr_10bit) {
+  int base = -1;
+  switch (codec) {
+    case VideoCodecType::H264:
+      base = 0;
+      break;
+    case VideoCodecType::H265:
+      base = 1;
+      break;
+    case VideoCodecType::AV1:
+      base = 2;
+      break;
+    default:
+      return -1;
+  }
+  return base * 2 + (hdr_10bit ? 1 : 0);
+}
+
 class AmfVideoEncoder final : public MediaCodec {
  public:
   AmfVideoEncoder(std::shared_ptr<SystemClock> clock, VideoCodecType codec, ID3D11Device* device,
@@ -170,36 +298,111 @@ class AmfVideoEncoder final : public MediaCodec {
       context_->Terminate();
       context_.Release();
     }
+    FlushImmediateContext();
     immediate_.Reset();
     device_.Reset();
   }
 
   int Init(const MediaCodecConfig& config) override {
     std::lock_guard lock(mutex_);
+    initialized_ = false;
+    color_initialized_ = false;
     consecutive_failures_ = 0;
     active_color_ = {};
     hdr_10bit_disabled_ = false;
     active_hdr_10bit_.store(false, std::memory_order_release);
     config_ = config;
+    input_frame_rate_ = config.max_frame_rate;
+    if (config.init_width < 2 || config.init_height < 2 ||
+        config.key_frame_interval <= 0 ||
+        config.max_frame_rate <= 0 || config.max_frame_rate > 240) {
+      return -1;
+    }
     if (!BindDevice(device_.Get())) {
       LOG_WARN("{} could not bind the {} D3D11 device", properties_.name,
                capture_device_ ? "capture" : "CPU upload");
       return -1;
     }
-    if (Configure(config.init_width, config.init_height, true)) return 0;
-    if (config_.video_hdr_10bit && !hdr_10bit_disabled_) {
-      hdr_10bit_disabled_ = true;
-      active_hdr_10bit_.store(false, std::memory_order_release);
-      LOG_WARN("{} 10-bit HDR P010 init failed; falling back to 8-bit NV12",
-               properties_.name);
-      return Configure(config.init_width, config.init_height, true) ? 0 : -1;
+    amf::AMFComponentPtr probe_component;
+    const auto result = AmfFactory()->CreateComponent(
+        context_, properties_.component, &probe_component);
+    if (result != AMF_OK || !probe_component) {
+      LOG_WARN("{} unavailable (AMF status {})", properties_.name,
+               static_cast<int>(result));
+      return -1;
     }
-    return -1;
+    // Query hardware caps and resolution limits without calling
+    // probe_component->Init(); the actual VCN encode session is initialized
+    // once on the first frame after its true colorimetry is known.
+    ReadResolutionCaps(probe_component.GetPtr());
+    const bool want_10bit =
+        config_.video_hdr_10bit &&
+        (codec_ == VideoCodecType::H265 || codec_ == VideoCodecType::AV1);
+    bool caps_ok = false;
+    bool use_10bit = false;
+    VideoResolutionLimits limits = resolution_limits_;
+    std::pair<int, int> min_size = minimum_size_;
+    if (want_10bit &&
+        CheckComponentCaps(probe_component.GetPtr(), codec_, true, &limits,
+                           &min_size)) {
+      caps_ok = true;
+      use_10bit = true;
+    } else {
+      if (want_10bit) {
+        hdr_10bit_disabled_ = true;
+        LOG_WARN("{} 10-bit HDR P010 unavailable in caps; falling back to 8-bit NV12",
+                 properties_.name);
+      }
+      caps_ok = CheckComponentCaps(probe_component.GetPtr(), codec_, false,
+                                   &limits, &min_size);
+    }
+    probe_component->Terminate();
+    probe_component.Release();
+    if (!caps_ok) {
+      LOG_WARN("{} hardware capabilities unavailable on this adapter",
+               properties_.name);
+      return -1;
+    }
+    resolution_limits_ = limits;
+    minimum_size_ = min_size;
+    const auto fitted = FitToCaps(config.init_width, config.init_height);
+    size_t bytes = 0;
+    if (fitted.first < minimum_size_.first || fitted.second < minimum_size_.second ||
+        fitted.first > resolution_limits_.max_width ||
+        fitted.second > resolution_limits_.max_height ||
+        !GetNv12FrameSize(fitted.first, fitted.second, &bytes)) {
+      return -1;
+    }
+    active_hdr_10bit_.store(use_10bit, std::memory_order_release);
+    config_.init_bitrate =
+        ClampEncoderTargetBitrate(config_.init_bitrate, config_.max_bitrate);
+    frame_rate_ = config_.av1_level.FrameRate(
+        fitted.first, fitted.second, config_.max_frame_rate);
+    size_ = {};
+    force_idr_ = true;
+    initialized_ = true;
+    return 0;
   }
 
   std::pair<int, int> PrepareEncodeResolution(int width, int height) override {
     std::lock_guard lock(mutex_);
+    if (!initialized_ || HasPersistentHevcTimeout()) return {};
     const auto size = FitToCaps(width, height);
+    size_t bytes = 0;
+    if (size.first < minimum_size_.first || size.second < minimum_size_.second ||
+        size.first > resolution_limits_.max_width ||
+        size.second > resolution_limits_.max_height ||
+        !GetNv12FrameSize(size.first, size.second, &bytes)) {
+      return {};
+    }
+    if (!component_) {
+      const bool device_lost = FAILED(device_->GetDeviceRemovedReason());
+      if (device_lost && (capture_device_ || !RecreateCpuDevice())) {
+        FailEncoder("D3D11 device unavailable");
+        return {};
+      }
+      return size;
+    }
     return EnsureConfigured(size.first, size.second) ? size_ : std::pair<int, int>{};
   }
 
@@ -243,7 +446,11 @@ class AmfVideoEncoder final : public MediaCodec {
     if (bitrate <= 0) return -1;
     std::lock_guard lock(mutex_);
     bitrate = ClampEncoderTargetBitrate(bitrate, config_.max_bitrate);
-    if (!component_) return -1;
+    if (!component_) {
+      if (!initialized_ || HasPersistentHevcTimeout()) return -1;
+      config_.init_bitrate = bitrate;
+      return 0;
+    }
     if (bitrate == config_.init_bitrate) return 0;
     const bool screen_content =
         config_.video_content_type == MiniRtcVideoContentTypeScreenContent;
@@ -279,12 +486,23 @@ class AmfVideoEncoder final : public MediaCodec {
     if (fps <= 0 || fps > 240) return -1;
     std::lock_guard lock(mutex_);
     config_.max_frame_rate = fps;
+    if (!component_) {
+      if (!initialized_ || HasPersistentHevcTimeout()) return -1;
+      input_frame_rate_ =
+          std::min(input_frame_rate_ > 0 ? input_frame_rate_ : fps, fps);
+      frame_rate_ = fps;
+      return 0;
+    }
     return ChangeFrameRate(fps);
   }
 
   int SetInputFrameRate(int fps) override {
     if (fps <= 0 || fps > 240) return -1;
     std::lock_guard lock(mutex_);
+    input_frame_rate_ = std::min(fps, config_.max_frame_rate);
+    if (!component_) {
+      return (initialized_ && !HasPersistentHevcTimeout()) ? 0 : -1;
+    }
     return ChangeFrameRate(fps);
   }
 
@@ -294,13 +512,21 @@ class AmfVideoEncoder final : public MediaCodec {
   int GetResolution(int* width, int* height) const override {
     if (!width || !height) return -1;
     std::lock_guard lock(mutex_);
-    *width = size_.first;
-    *height = size_.second;
-    return component_ ? 0 : -1;
+    if (component_) {
+      *width = size_.first;
+      *height = size_.second;
+      return 0;
+    }
+    if (!initialized_) return -1;
+    const auto fitted = FitToCaps(config_.init_width, config_.init_height);
+    *width = fitted.first;
+    *height = fitted.second;
+    return (fitted.first > 0 && fitted.second > 0) ? 0 : -1;
   }
 
   int Encode(const RawFrame& raw, std::function<int(const EncodedFrame&)> callback) override {
     std::unique_lock lock(mutex_);
+    if (!initialized_) return -1;
     const int width = static_cast<int>(raw.Width()), height = static_cast<int>(raw.Height());
     if (!raw.NativeFrame()) {
       size_t bytes = 0;
@@ -318,8 +544,16 @@ class AmfVideoEncoder final : public MediaCodec {
         frame_color.bit_depth = MiniRtcVideoBitDepth10;
       }
     }
-    const bool color_changed = !frame_color.SameSignaling(active_color_);
-    if (color_changed) {
+    const bool initial_configure = !component_ && !color_initialized_;
+    const bool color_changed =
+        !initial_configure && !frame_color.SameSignaling(active_color_);
+    if (initial_configure) {
+      active_color_ = frame_color;
+      color_initialized_ = true;
+      if (!ConfigureWithHdrFallback(width, height, true, raw.NativeFrame())) {
+        return -1;
+      }
+    } else if (color_changed) {
       active_color_ = frame_color;
       LOG_INFO("{} updating colorimetry: matrix={} transfer={} range={}",
                GetEncoderName(),
@@ -329,12 +563,16 @@ class AmfVideoEncoder final : public MediaCodec {
                    ? "PQ-ST2084"
                    : (active_color_.transfer == MiniRtcColorTransferHlg ? "HLG" : "SDR"),
                active_color_.IsFullRange() ? "full" : "limited");
-      if (!Configure(width, height, true)) return -1;
+      if (!ConfigureWithHdrFallback(width, height, true, raw.NativeFrame())) {
+        return -1;
+      }
     } else {
       if (frame_color.hdr_metadata.valid &&
           frame_color != active_color_) {
         active_color_.hdr_metadata = frame_color.hdr_metadata;
-        ApplyHdrMetadata(component_.GetPtr());
+        if (component_) {
+          ApplyHdrMetadata(component_.GetPtr());
+        }
       }
       if (!EnsureConfigured(width, height)) {
         return -1;
@@ -357,6 +595,7 @@ class AmfVideoEncoder final : public MediaCodec {
         force_idr_ || frame_number_ == 0 || periodic_idr;
     if (key_requested && !RequestKeyFrame(surface)) return FailEncoder("keyframe request failed");
     if (component_->SubmitInput(surface) != AMF_OK) return FailEncoder("input submission failed");
+    ++submitted_frame_count_;
     amf::AMFDataPtr data;
     const auto deadline = Clock::now() + std::chrono::milliseconds(250);
     while (Clock::now() < deadline) {
@@ -394,6 +633,15 @@ class AmfVideoEncoder final : public MediaCodec {
   }
 
  private:
+  void FlushImmediateContext() {
+    if (immediate_) {
+      if (!capture_device_) {
+        immediate_->ClearState();
+      }
+      immediate_->Flush();
+    }
+  }
+
   bool BindDevice(ID3D11Device* device) {
     auto* factory = AmfFactory();
     if (!factory || !device || (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED))
@@ -401,12 +649,19 @@ class AmfVideoEncoder final : public MediaCodec {
     ComPtr<ID3D11DeviceContext> immediate;
     device->GetImmediateContext(&immediate);
     ComPtr<ID3D10Multithread> multithread;
-    if (FAILED(immediate.As(&multithread))) return false;
+    if (!immediate || FAILED(immediate.As(&multithread))) return false;
     multithread->SetMultithreadProtected(TRUE);
     amf::AMFContextPtr context;
     if (factory->CreateContext(&context) != AMF_OK || !context ||
         context->InitDX11(device) != AMF_OK || context->GetDX11Device() != device) {
-      if (context) context->Terminate();
+      if (context) {
+        context->Terminate();
+        context.Release();
+      }
+      if (!capture_device_) {
+        immediate->ClearState();
+      }
+      immediate->Flush();
       return false;
     }
     ResetComponent();
@@ -414,6 +669,7 @@ class AmfVideoEncoder final : public MediaCodec {
       context_->Terminate();
       context_.Release();
     }
+    FlushImmediateContext();
     immediate_.Reset();
     device_.Reset();
     context_ = std::move(context);
@@ -468,13 +724,17 @@ class AmfVideoEncoder final : public MediaCodec {
     ResetComponent();
     amf::AMFComponentPtr component;
     auto result = AmfFactory()->CreateComponent(context_, properties_.component, &component);
-    // Flush and terminate before the AMF smart pointer releases the component,
-    // including when a property or Init fails partway through configuration.
-    auto terminate = [](amf::AMFComponent* failed) {
-      failed->Flush();
+    // Terminate before the AMF smart pointer releases the component, flushing
+    // only when component->Init() actually succeeded.
+    bool component_initialized = false;
+    auto terminate = [&component_initialized](amf::AMFComponent* failed) {
+      if (component_initialized) {
+        failed->Flush();
+      }
       failed->Terminate();
     };
-    std::unique_ptr<amf::AMFComponent, decltype(terminate)> terminate_on_failure(component, terminate);
+    std::unique_ptr<amf::AMFComponent, decltype(terminate)> terminate_on_failure(
+        component.GetPtr(), terminate);
     if (result != AMF_OK || !component) {
       LOG_WARN("{} unavailable (AMF status {})", properties_.name, static_cast<int>(result));
       return false;
@@ -493,7 +753,11 @@ class AmfVideoEncoder final : public MediaCodec {
         width > resolution_limits_.max_width || height > resolution_limits_.max_height ||
         !GetNv12FrameSize(width, height, &bytes))
       return false;
-    const int fps = config_.av1_level.FrameRate(width, height, config_.max_frame_rate);
+    const int target_fps =
+        (input_frame_rate_ > 0 && input_frame_rate_ < config_.max_frame_rate)
+            ? input_frame_rate_
+            : config_.max_frame_rate;
+    const int fps = config_.av1_level.FrameRate(width, height, target_fps);
     const int bitrate = ClampEncoderTargetBitrate(config_.init_bitrate, config_.max_bitrate);
     // On desktop realtime streams, disable periodic automatic IDR insertion
     // (gop = 0) and rely on Periodic Intra Refresh plus on-demand ForceIdr()
@@ -730,12 +994,14 @@ class AmfVideoEncoder final : public MediaCodec {
                static_cast<int>(result));
       return false;
     }
+    component_initialized = true;
     component->SetProperty(properties_.query_timeout, amf_int64(4));
     if (!poll_timer_.IsValid())
       poll_timer_.Attach(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                                TIMER_MODIFY_STATE | SYNCHRONIZE));
     component_ = std::move(component);
     terminate_on_failure.release();
+    submitted_frame_count_ = 0;
     active_hdr_10bit_.store(use_10bit, std::memory_order_release);
     size_ = {width, height};
     frame_rate_ = fps;
@@ -816,6 +1082,33 @@ class AmfVideoEncoder final : public MediaCodec {
 #endif
   }
 
+  bool ConfigureWithHdrFallback(int width, int height, bool fit_initial_size,
+                                const MiniRtcNativeVideoFrame* native_frame) {
+    if (HasPersistentHevcTimeout()) return false;
+    const bool device_lost = FAILED(device_->GetDeviceRemovedReason());
+    if (device_lost && (capture_device_ || !RecreateCpuDevice())) {
+      FailEncoder("D3D11 device unavailable");
+      return false;
+    }
+    if (Configure(width, height, fit_initial_size)) return true;
+    if (config_.video_hdr_10bit && !hdr_10bit_disabled_) {
+      hdr_10bit_disabled_ = true;
+      active_hdr_10bit_.store(false, std::memory_order_release);
+      LOG_WARN("{} 10-bit HDR P010 init failed; falling back to 8-bit NV12",
+               properties_.name);
+      if (native_frame &&
+          native_frame->type == MiniRtcNativeVideoFrameD3D11P010) {
+        return false;
+      }
+      if (Configure(width, height, fit_initial_size)) return true;
+    }
+    if (device_lost || consecutive_failures_ != 0 ||
+        FAILED(device_->GetDeviceRemovedReason())) {
+      FailEncoder("encoder could not reopen");
+    }
+    return false;
+  }
+
   bool EnsureConfigured(int width, int height) {
     if (HasPersistentHevcTimeout()) return false;
     if (component_ && size_ == std::make_pair(width, height)) return true;
@@ -843,14 +1136,56 @@ class AmfVideoEncoder final : public MediaCodec {
 
   void ResetComponent() {
     if (component_) {
+      if (submitted_frame_count_ > 0 &&
+          (!device_ || SUCCEEDED(device_->GetDeviceRemovedReason()))) {
+        const auto drain_deadline =
+            Clock::now() + std::chrono::milliseconds(15);
+        AMF_RESULT drain_status = component_->Drain();
+        while (drain_status == AMF_INPUT_FULL &&
+               Clock::now() < drain_deadline) {
+          const auto poll_started = Clock::now();
+          amf::AMFDataPtr drained;
+          const AMF_RESULT query_status = component_->QueryOutput(&drained);
+          if (query_status == AMF_EOF ||
+              (query_status != AMF_OK && query_status != AMF_REPEAT)) {
+            break;
+          }
+          if (query_status == AMF_REPEAT &&
+              Clock::now() - poll_started < std::chrono::microseconds(500)) {
+            WaitForOutput();
+          }
+          drain_status = component_->Drain();
+        }
+        if (drain_status == AMF_OK) {
+          while (Clock::now() < drain_deadline) {
+            const auto poll_started = Clock::now();
+            amf::AMFDataPtr drained;
+            const AMF_RESULT query_status = component_->QueryOutput(&drained);
+            if (query_status == AMF_EOF) {
+              break;
+            }
+            if (query_status == AMF_OK && drained) {
+              continue;
+            }
+            if (query_status != AMF_REPEAT && query_status != AMF_OK) {
+              break;
+            }
+            if (Clock::now() - poll_started < std::chrono::microseconds(500)) {
+              WaitForOutput();
+            }
+          }
+        }
+      }
       component_->Flush();
       component_->Terminate();
     }
     component_.Release();
     dx11_surface_pool_.clear();
     surface_pool_size_ = {0, 0};
+    FlushImmediateContext();
     size_ = {};
     frame_number_ = 0;
+    submitted_frame_count_ = 0;
     av1_sequence_ = {};
     h264_parser_.Reset();
     sample_clock_.Reset();
@@ -1061,8 +1396,12 @@ class AmfVideoEncoder final : public MediaCodec {
   EncoderSampleClock sample_clock_;
   std::atomic<unsigned> consecutive_failures_{0};
   uint64_t frame_number_ = 0;
+  uint64_t submitted_frame_count_ = 0;
   int frame_rate_ = 60;
+  int input_frame_rate_ = 60;
   bool force_idr_ = true;
+  bool initialized_ = false;
+  bool color_initialized_ = false;
   std::atomic<bool> active_hdr_10bit_{false};
   bool hdr_10bit_disabled_ = false;
   VideoColorInfo active_color_{};
@@ -1087,6 +1426,55 @@ bool HasAmdAdapterWithoutNvidia() {
   return has_amd;
 }
 
+bool ProbeAmfVideoEncoderSupport(VideoCodecType codec, bool hdr_10bit) {
+  const int cache_index = ProbeCacheIndex(codec, hdr_10bit);
+  if (cache_index < 0) return false;
+  if (hdr_10bit && codec != VideoCodecType::H265 && codec != VideoCodecType::AV1) {
+    return false;
+  }
+
+  static std::mutex cache_mutex;
+  static std::array<int8_t, 6> cached = {-1, -1, -1, -1, -1, -1};
+  std::lock_guard<std::mutex> lock(cache_mutex);
+  if (cached[static_cast<size_t>(cache_index)] >= 0) {
+    return cached[static_cast<size_t>(cache_index)] != 0;
+  }
+
+  bool supported = false;
+  if (auto* factory = AmfFactory()) {
+    ComPtr<IDXGIFactory1> dxgi_factory;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&dxgi_factory)))) {
+      for (UINT index = 0;; ++index) {
+        ComPtr<IDXGIAdapter1> adapter;
+        if (FAILED(dxgi_factory->EnumAdapters1(index, &adapter))) break;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(adapter->GetDesc1(&desc)) ||
+            (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
+            desc.VendorId != kAmdAdapterVendorId) {
+          continue;
+        }
+        ComPtr<ID3D11Device> amd_device;
+        ComPtr<ID3D11DeviceContext> amd_context;
+        if (FAILED(D3D11CreateDevice(
+                adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT, nullptr, 0,
+                D3D11_SDK_VERSION, &amd_device, nullptr, &amd_context))) {
+          continue;
+        }
+        supported = ProbeAmfEncoderCapsOnDevice(
+            factory, amd_device.Get(), amd_context.Get(), true, codec,
+            hdr_10bit);
+        amd_context.Reset();
+        amd_device.Reset();
+        if (supported) break;
+      }
+    }
+  }
+
+  cached[static_cast<size_t>(cache_index)] = supported ? 1 : 0;
+  return supported;
+}
+
 std::unique_ptr<MediaCodec> CreateAmfVideoEncoder(
     const std::shared_ptr<SystemClock>& clock, VideoCodecType codec,
     ID3D11Device* device, const MediaCodecConfig& config) {
@@ -1107,7 +1495,9 @@ std::unique_ptr<MediaCodec> CreateAmfVideoEncoder(
     ComPtr<IDXGIAdapter1> adapter;
     if (FAILED(factory->EnumAdapters1(index, &adapter))) break;
     DXGI_ADAPTER_DESC1 desc{};
-    if (FAILED(adapter->GetDesc1(&desc)) || desc.VendorId != kAmdAdapterVendorId) continue;
+    if (FAILED(adapter->GetDesc1(&desc)) ||
+        (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
+        desc.VendorId != kAmdAdapterVendorId) continue;
     constexpr UINT flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
     ComPtr<ID3D11Device> amd_device;
     if (FAILED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
@@ -1123,10 +1513,6 @@ bool CheckIsAmf10BitEncodeSupported(VideoCodecType codec) {
   if (codec != VideoCodecType::H265 && codec != VideoCodecType::AV1) {
     return false;
   }
-  MediaCodecConfig probe_config{};
-  probe_config.video_hdr_10bit = true;
-  auto encoder = CreateAmfVideoEncoder(std::make_shared<SystemClock>(), codec,
-                                       nullptr, probe_config);
-  return encoder != nullptr && encoder->IsVideoHdr10Active();
+  return ProbeAmfVideoEncoderSupport(codec, true);
 }
 }  // namespace minirtc

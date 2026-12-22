@@ -68,6 +68,7 @@ void GuiRuntime::QueueDisplayResolutionChange(
   const auto events = ControllerEvents(id);
   if (events.get() != source || !IsAuthorizedController(id))
     return;
+  if (extended_display_.SuppressesDesktopVideo(id)) return;
   std::lock_guard lock(display_resolution_commands_mutex_);
   if (display_resolution_commands_.size() >= kMaxDisplayResolutionCommands) {
     LOG_WARN("Display resolution: request={} slot={} queue full", change.request_id, change.display_id);
@@ -84,6 +85,7 @@ void GuiRuntime::QueueAutoMatchResolutionCommand(
   if (events.get() != source || !IsAuthorizedController(id) ||
       UsesHostMirror(id))
     return;
+  if (extended_display_.SuppressesDesktopVideo(id)) return;
   std::lock_guard lock(auto_match_commands_mutex_);
   if (auto_match_commands_.size() >= kMaxDisplayResolutionCommands) {
     auto_match_commands_.pop_front();
@@ -102,7 +104,10 @@ void GuiRuntime::QueueDisplayDpiCommand(const std::string &id,
   }
   if (command.action == DisplayDpiCommandAction::set) {
     std::shared_lock status_lock(connection_status_mutex_);
-    if (privacy_sessions_.IsNoScreenOnly(id)) return;
+    if (privacy_sessions_.IsNoScreenOnly(id) ||
+        privacy_sessions_.IsExtendedDisplayOnly(id)) {
+      return;
+    }
   }
   std::lock_guard lock(display_dpi_commands_mutex_);
   if (display_dpi_commands_.size() >= kMaxDisplayResolutionCommands) {
@@ -181,7 +186,8 @@ void GuiRuntime::QueueRemoteUpdateCommand(const std::string &id,
   }
   {
     std::shared_lock status_lock(connection_status_mutex_);
-    if (privacy_sessions_.IsNoScreenOnly(id)) {
+    if (privacy_sessions_.IsNoScreenOnly(id) &&
+        !privacy_sessions_.IsRemoteUpdateOnly(id)) {
       RemoteUpdateStatus denied{};
       denied.stage = RemoteUpdateStage::failed;
       denied.request_id = command.request_id;

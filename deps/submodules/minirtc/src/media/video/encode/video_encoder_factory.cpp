@@ -234,20 +234,19 @@ bool VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
     if (CheckIsCudaEncodeSupported(codec_type)) return true;
 #endif
 #if defined(MINIRTC_USE_AMF)
-    // On pure AMD systems (no NVIDIA GPU), probe native AMF first to skip
+    // On pure AMD systems (no NVIDIA GPU), probe native AMF first via
+    // lightweight capability queries (without AMFComponent::Init()) to skip
     // cold-starting a redundant Media Foundation MFT (e.g. AMDh265Encoder).
     const bool prefer_native_amf = HasAmdAdapterWithoutNvidia();
     if (prefer_native_amf &&
-        CreateAmfVideoEncoder(std::make_shared<SystemClock>(), codec_type,
-                              nullptr, MediaCodecConfig{}) != nullptr) {
+        ProbeAmfVideoEncoderSupport(codec_type, false)) {
       return true;
     }
 #endif
     if (WmfVideoEncoder::IsSupported(codec_type)) return true;
 #if defined(MINIRTC_USE_AMF)
     if (!prefer_native_amf) {
-      return CreateAmfVideoEncoder(std::make_shared<SystemClock>(), codec_type,
-                                   nullptr, MediaCodecConfig{}) != nullptr;
+      return ProbeAmfVideoEncoderSupport(codec_type, false);
     }
 #endif
     return false;

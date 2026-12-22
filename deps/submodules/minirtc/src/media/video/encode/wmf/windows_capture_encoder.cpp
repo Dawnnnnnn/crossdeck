@@ -6,6 +6,7 @@
 
 #include "video_encoder_factory.h"
 
+#include <atomic>
 #include <chrono>
 
 #include "d3d11_capture_feedback.h"
@@ -26,11 +27,13 @@ class WindowsCaptureEncoder final : public MediaCodec {
  public:
   WindowsCaptureEncoder(std::shared_ptr<SystemClock> clock, VideoCodecType codec)
       : clock_(std::move(clock)), codec_(codec) {}
-  ~WindowsCaptureEncoder() override { ReleaseFeedback(); }
+  ~WindowsCaptureEncoder() override {
+    std::atomic_store(&active_, std::shared_ptr<MediaCodec>{});
+    ReleaseFeedback();
+    observed_device_.Reset();
+  }
 
   int Init(const MediaCodecConfig& config) override {
-    auto initial = CreateInitialEncoder(config);
-    if (!initial) return -1;
     ReleaseFeedback();
     observed_device_.Reset();
     using_capture_adapter_ = false;
@@ -38,6 +41,25 @@ class WindowsCaptureEncoder final : public MediaCodec {
     retry_default_after_ = {};
     config_ = config;
     input_fps_ = config.max_frame_rate;
+    deferred_amd_init_.store(false, std::memory_order_release);
+    deferred_amd_hdr_10bit_.store(false, std::memory_order_release);
+#if defined(MINIRTC_USE_AMF)
+    // On pure AMD systems without NVIDIA, defer creating the initial encoder
+    // until the first frame arrives so we bind directly to the capture adapter
+    // instead of creating a transient Adapter-0 AMF session discarded 17ms later.
+    if (HasAmdAdapterWithoutNvidia() &&
+        ProbeAmfVideoEncoderSupport(codec_, config.video_hdr_10bit)) {
+      std::atomic_store(&active_, std::shared_ptr<MediaCodec>{});
+      deferred_amd_hdr_10bit_.store(config.video_hdr_10bit,
+                                    std::memory_order_release);
+      deferred_amd_init_.store(true, std::memory_order_release);
+      LOG_INFO("Deferring AMD AMF {} encoder creation until first capture frame",
+               VideoCodecMime(codec_));
+      return 0;
+    }
+#endif
+    auto initial = CreateInitialEncoder(config);
+    if (!initial) return -1;
     std::atomic_store(&active_, std::shared_ptr<MediaCodec>(std::move(initial)));
     return 0;
   }
@@ -58,6 +80,9 @@ class WindowsCaptureEncoder final : public MediaCodec {
         if (fallback_size.first) return fallback_size;
       }
       if (feedback_) feedback_->RequestCpuFrames();
+    } else if (deferred_amd_init_.load(std::memory_order_acquire)) {
+      return FitVideoResolution(w, h, 0, 0, GetEncoderResolutionLimits(),
+                                8192 * 8192);
     }
     if (RestoreDefault(w, h)) return Active()->PrepareEncodeResolution(w, h);
     return {};
@@ -93,13 +118,15 @@ class WindowsCaptureEncoder final : public MediaCodec {
 
   int ForceIdr() override {
     auto active = Active();
-    return active ? active->ForceIdr() : -1;
+    if (active) return active->ForceIdr();
+    return deferred_amd_init_.load(std::memory_order_acquire) ? 0 : -1;
   }
   int SetTargetBitrate(int bitrate) override {
     auto active = Active();
     if (bitrate > 0)
       config_.average_bitrate = config_.init_bitrate = ClampEncoderTargetBitrate(bitrate, config_.max_bitrate);
-    return active ? active->SetTargetBitrate(bitrate) : -1;
+    if (active) return active->SetTargetBitrate(bitrate);
+    return (deferred_amd_init_.load(std::memory_order_acquire) && bitrate > 0) ? 0 : -1;
   }
   int SetTargetFrameRate(int fps) override {
     if (fps > 0 && fps <= 240) {
@@ -107,7 +134,8 @@ class WindowsCaptureEncoder final : public MediaCodec {
       input_fps_ = fps;
     }
     auto active = Active();
-    return active ? active->SetTargetFrameRate(fps) : -1;
+    if (active) return active->SetTargetFrameRate(fps);
+    return (deferred_amd_init_.load(std::memory_order_acquire) && fps > 0 && fps <= 240) ? 0 : -1;
   }
   std::function<void()> PrepareFrameRateLimitUpdate(int fps) override {
     if (!using_capture_adapter_ || using_amf_ || fps <= 0 || fps > 240 ||
@@ -126,15 +154,18 @@ class WindowsCaptureEncoder final : public MediaCodec {
   int SetInputFrameRate(int fps) override {
     if (fps > 0 && fps <= 240) input_fps_ = fps;
     auto active = Active();
-    return active ? active->SetInputFrameRate(fps) : -1;
+    if (active) return active->SetInputFrameRate(fps);
+    return (deferred_amd_init_.load(std::memory_order_acquire) && fps > 0 && fps <= 240) ? 0 : -1;
   }
   bool SupportsInputFrameRateUpdates() const override {
     auto active = Active();
-    return active && active->SupportsInputFrameRateUpdates();
+    return active ? active->SupportsInputFrameRateUpdates()
+                  : deferred_amd_init_.load(std::memory_order_acquire);
   }
   bool PrefersAdmissionFrameRate() const override {
     auto active = Active();
-    return active && active->PrefersAdmissionFrameRate();
+    return active ? active->PrefersAdmissionFrameRate()
+                  : deferred_amd_init_.load(std::memory_order_acquire);
   }
   int DesktopDeltaFrameRate(int media_bps) const override {
     auto active = Active();
@@ -146,15 +177,36 @@ class WindowsCaptureEncoder final : public MediaCodec {
   }
   VideoResolutionLimits GetEncoderResolutionLimits() const override {
     auto active = Active();
-    return active ? active->GetEncoderResolutionLimits() : VideoResolutionLimits{};
+    if (active) return active->GetEncoderResolutionLimits();
+    if (deferred_amd_init_.load(std::memory_order_acquire)) {
+      return VideoResolutionLimits{8192, 8192};
+    }
+    return VideoResolutionLimits{};
   }
   int GetResolution(int* w, int* h) const override {
+    if (!w || !h) return -1;
     auto active = Active();
-    return active ? active->GetResolution(w, h) : -1;
+    if (active) return active->GetResolution(w, h);
+    if (deferred_amd_init_.load(std::memory_order_acquire) &&
+        config_.init_width > 0 && config_.init_height > 0) {
+      *w = config_.init_width;
+      *h = config_.init_height;
+      return 0;
+    }
+    return -1;
   }
   std::string GetEncoderName() const override {
     auto active = Active();
-    return active ? active->GetEncoderName() : "Windows hardware encoder";
+    if (active) return active->GetEncoderName();
+    if (deferred_amd_init_.load(std::memory_order_acquire)) {
+      const bool hdr10 = deferred_amd_hdr_10bit_.load(std::memory_order_acquire);
+      if (codec_ == VideoCodecType::H265)
+        return hdr10 ? "AMD AMF (H.265 10-bit)" : "AMD AMF (H.265)";
+      if (codec_ == VideoCodecType::AV1)
+        return hdr10 ? "AMD AMF (AV1 10-bit)" : "AMD AMF (AV1)";
+      return "AMD AMF (H.264)";
+    }
+    return "Windows hardware encoder";
   }
   bool IsVideoChroma444Active() const override {
     auto active = Active();
@@ -162,7 +214,9 @@ class WindowsCaptureEncoder final : public MediaCodec {
   }
   bool IsVideoHdr10Active() const override {
     auto active = Active();
-    return active && active->IsVideoHdr10Active();
+    if (active) return active->IsVideoHdr10Active();
+    return deferred_amd_init_.load(std::memory_order_acquire) &&
+           deferred_amd_hdr_10bit_.load(std::memory_order_acquire);
   }
   bool HasPersistentHevcTimeout() const override {
     auto active = Active();
@@ -208,6 +262,11 @@ class WindowsCaptureEncoder final : public MediaCodec {
     const bool is_d3d11_p010 =
         frame && frame->type == MiniRtcNativeVideoFrameD3D11P010;
     if (!is_d3d11_nv12 && !is_d3d11_p010) {
+      if (!current_active &&
+          deferred_amd_init_.load(std::memory_order_acquire)) {
+        RestoreDefault(w, h);
+        return;
+      }
       // Keep the hardware encoder for short cursor-composition gaps. A sustained switch to
       // WGC/GDI or a CPU-only output should return to normal backend selection.
       if (using_capture_adapter_ &&
@@ -249,7 +308,7 @@ class WindowsCaptureEncoder final : public MediaCodec {
       if (feedback) feedback->RequestCpuFrames();
       LOG_WARN("Capture-adapter MFT unavailable; using the default Windows encoder");
     }
-    if (using_capture_adapter_) RestoreDefault(w, h);
+    if (using_capture_adapter_ || !Active()) RestoreDefault(w, h);
     auto active = Active();
     if (!using_capture_adapter_ &&
         (!active || !active->SupportsNativeFrameInput(expected_native_type))) {
@@ -271,6 +330,7 @@ class WindowsCaptureEncoder final : public MediaCodec {
     if (feedback_) feedback_->EncoderStarted();
     LOG_INFO("Using capture-adapter encoder [{}]", candidate->GetEncoderName());
     std::atomic_store(&active_, std::move(candidate));
+    deferred_amd_init_.store(false, std::memory_order_release);
     using_capture_adapter_ = true;
     using_amf_ = is_amf;
     return true;
@@ -308,6 +368,7 @@ class WindowsCaptureEncoder final : public MediaCodec {
       retry_default_after_ = Clock::now() + std::chrono::seconds(1);
     }
     std::atomic_store(&active_, std::shared_ptr<MediaCodec>(std::move(next)));
+    deferred_amd_init_.store(false, std::memory_order_release);
     return Active() != nullptr;
   }
 
@@ -320,6 +381,8 @@ class WindowsCaptureEncoder final : public MediaCodec {
   int input_fps_ = 0;
   bool using_capture_adapter_ = false;
   bool using_amf_ = false;
+  std::atomic<bool> deferred_amd_init_{false};
+  std::atomic<bool> deferred_amd_hdr_10bit_{false};
   using Clock = std::chrono::steady_clock;
   Clock::time_point last_texture_{}, retry_default_after_{};
 };

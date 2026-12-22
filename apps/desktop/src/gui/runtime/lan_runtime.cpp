@@ -282,7 +282,7 @@ void GuiRuntime::ConnectLan(const std::string& address, unsigned port,
       std::unique_lock lock(remote_sessions_mutex_);
       remote_sessions_[session->key] = props;
     }
-    if (!mode.background) {
+    if (!mode.background && !mode.remote_update) {
       connection_dialog_target_ = session->key;
       show_connection_status_window_ = false;
     }
@@ -346,6 +346,7 @@ std::vector<std::string> GuiRuntime::ConnectedControllers(uint64_t* newest_epoch
 void GuiRuntime::BeginShutdown() {
   if (stopping_) return;
   stopping_ = true;
+  extended_display_.Shutdown();
   StopMicrophone();
 #ifdef _WIN32
   session_microphone_defaults_.SetSharing(false);

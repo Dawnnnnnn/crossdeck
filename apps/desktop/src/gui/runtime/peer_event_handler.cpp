@@ -569,17 +569,24 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
         // The first HostInfo can arrive before the host is ready to accept it.
         const bool file_only = props->file_transfer_only_.load();
         const bool tunnel_only = props->tunnel_only_.load();
+        const bool remote_update_only = props->remote_update_only_.load();
         const bool remote_app_only = props->remote_app_only_.load();
-        const bool no_screen_only = file_only || tunnel_only;
+        const bool extended_display_only = props->extended_display_only_.load();
+        const bool no_screen_only =
+            file_only || tunnel_only || remote_update_only;
         auto info = runtime->BuildHostInformation(
             true,
-            (no_screen_only || remote_app_only)
+            (no_screen_only || remote_app_only || extended_display_only)
                 ? std::vector<DisplayResolutionPreference>{}
                 : runtime->remote_display_settings_.GetResolutions(
                       props->device_preference_key_));
         if (no_screen_only) info["host_info"]["file_transfer_only"] = true;
         if (tunnel_only) info["host_info"]["tunnel_only"] = true;
+        if (remote_update_only) info["host_info"]["remote_update_only"] = true;
         if (remote_app_only) info["host_info"]["remote_app_only"] = true;
+        if (extended_display_only) {
+          info["host_info"]["extended_display_only"] = true;
+        }
         const auto msg = info.dump();
         const int ret = MiniRtcSendReliableDataFrame(
             props->peer_, msg.data(), msg.size(), runtime->control_data_label_.c_str());
@@ -588,7 +595,9 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
         }
         props->connection_established_ = true;
         props->was_connected_ = true;
-        props->recent_connection_dirty_ = true;
+        if (!remote_update_only) {
+          props->recent_connection_dirty_ = true;
+        }
         break;
       }
       case MiniRtcConnectionDisconnected:
@@ -709,6 +718,11 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
           props->remote_update_supported_ = false;
           props->remote_update_silent_capable_ = false;
           props->remote_update_requires_local_auth_ = false;
+          props->supports_headless_remote_update_.store(
+              false, std::memory_order_relaxed);
+          props->remote_update_legacy_downgraded_.store(
+              false, std::memory_order_relaxed);
+          props->last_remote_update_action_ = RemoteUpdateAction::check_only;
           props->remote_update_current_version_.clear();
           props->remote_update_stage_ = RemoteUpdateStage::idle;
           props->remote_update_latest_version_.clear();
@@ -717,6 +731,19 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
           props->remote_update_reason_.clear();
           props->active_remote_update_request_id_ = 0;
           props->remote_update_restarting_pending_ = false;
+        }
+        props->host_supports_extended_display_.store(
+            false, std::memory_order_relaxed);
+        props->host_extended_display_driver_ready_.store(
+            false, std::memory_order_relaxed);
+        props->host_extended_display_max_count_.store(
+            0, std::memory_order_relaxed);
+        {
+          std::lock_guard lock(props->extended_display_mutex_);
+          props->extended_display_status_ = {};
+          props->extended_display_auto_start_sent_ = false;
+          props->extended_display_status_received_ = false;
+          ++props->extended_display_status_revision_;
         }
         {
           std::lock_guard lock(props->remote_app_mutex_);
@@ -788,12 +815,14 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
   } else {
     runtime->is_client_mode_ = false;
     if (disconnected) {
+      runtime->extended_display_.OnControllerDisconnected(remote_id);
       runtime->remote_app_.OnControllerDisconnected(remote_id);
       runtime->HandleServerControllerDisconnected(remote_id, "connection_closed");
       return;
     }
     uint64_t connected_epoch = 0;
     bool connected_remote_app_only = false;
+    bool connected_extended_display_only = false;
     {
       std::unique_lock lock(runtime->connection_status_mutex_);
       if (!handler->IsDirect() && runtime->config_center_->IsIpDirectOnly()) return;
@@ -817,6 +846,8 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
         runtime->ApplyPrivacyAdmission(automatic_enable);
         connected_epoch = runtime->controller_connection_epochs_[remote_id];
         connected_remote_app_only = runtime->privacy_sessions_.IsRemoteAppOnly(remote_id);
+        connected_extended_display_only =
+            runtime->privacy_sessions_.IsExtendedDisplayOnly(remote_id);
         if (connected_remote_app_only) {
           if (auto disp = runtime->controller_displays_.find(remote_id);
               disp != runtime->controller_displays_.end()) {
@@ -843,6 +874,8 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
     }
 
     if (status == MiniRtcConnectionConnected) {
+      runtime->extended_display_.OnControllerConnected(
+          remote_id, connected_epoch, connected_extended_display_only);
       runtime->remote_app_.OnControllerConnected(
           remote_id, connected_epoch, connected_remote_app_only);
 #if _WIN32
@@ -858,11 +891,14 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
       runtime->is_server_mode_ = true;
       runtime->remote_client_id_ = remote_id;
       bool no_screen_only = false;
+      bool ext_display_only = false;
       {
         std::shared_lock lock(runtime->connection_status_mutex_);
         no_screen_only = runtime->privacy_sessions_.IsNoScreenOnly(remote_id);
+        ext_display_only =
+            runtime->privacy_sessions_.IsExtendedDisplayOnly(remote_id);
       }
-      if (!no_screen_only && !runtime->UsesHostMirror(remote_id))
+      if (!no_screen_only && !ext_display_only && !runtime->UsesHostMirror(remote_id))
         runtime->start_mouse_controller_ = true;
     }
   }
@@ -1032,6 +1068,7 @@ nlohmann::json GuiRuntime::BuildHostInformation(bool advertise_trust,
   action.i.remote_update_supported = update_caps.supported;
   action.i.remote_update_silent_capable = update_caps.silent_capable;
   action.i.remote_update_requires_local_auth = update_caps.requires_local_auth;
+  action.i.supports_headless_remote_update = true;
   if (!update_caps.current_version.empty() &&
       update_caps.current_version.size() <
           sizeof(action.i.remote_update_current_version)) {
@@ -1039,6 +1076,10 @@ nlohmann::json GuiRuntime::BuildHostInformation(bool advertise_trust,
                 update_caps.current_version.c_str(),
                 update_caps.current_version.size() + 1);
   }
+  const auto ext_caps = extended_display_.QueryHostCapability();
+  action.i.supports_extended_display = ext_caps.supported;
+  action.i.extended_display_driver_ready = ext_caps.driver_ready;
+  action.i.extended_display_max_count = ext_caps.max_count;
   const auto gamepad_caps = gamepad_host_.QueryHostCapability();
   action.i.supports_gamepad = gamepad_caps.supported;
   action.i.gamepad_max_slots =
@@ -1159,6 +1200,25 @@ void GuiRuntime::SendHostInformation(const std::string& id, nlohmann::json infor
     host["supports_remote_host_audio_mute"] = host_audio_supported;
     host["host_local_audio_muted"] =
         host_audio_supported && EffectiveMuteLocalAudio();
+    host["supports_headless_remote_update"] = true;
+    const auto ext_caps = extended_display_.QueryHostCapability();
+    if (ext_caps.supported) {
+      host["supports_extended_display"] = true;
+      if (ext_caps.driver_ready) {
+        host["extended_display_driver_ready"] = true;
+      } else {
+        host.erase("extended_display_driver_ready");
+      }
+      if (ext_caps.max_count > 0) {
+        host["extended_display_max_count"] = ext_caps.max_count;
+      } else {
+        host.erase("extended_display_max_count");
+      }
+    } else {
+      host.erase("supports_extended_display");
+      host.erase("extended_display_driver_ready");
+      host.erase("extended_display_max_count");
+    }
   }
 #endif
 #ifdef __APPLE__

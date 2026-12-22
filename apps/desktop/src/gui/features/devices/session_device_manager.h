@@ -170,6 +170,9 @@ public:
   bool WaylandShareEnded() const { return wayland_share_ended_.load(); }
   bool UsesWaylandPointer() const { return uses_wayland_pointer_; }
   InputOutcome ApplyTouch(const std::string& id, const RemoteAction& action, int display);
+  InputOutcome ApplyTouchOnDisplay(const std::string& id,
+                                   const RemoteAction& action,
+                                   const DisplayInfo& display);
   bool ReleaseTouch(const std::string& id);
   bool SendMouseCommand(const RemoteAction &action, int selected_display,
                         uint64_t modifier_flags = 0);

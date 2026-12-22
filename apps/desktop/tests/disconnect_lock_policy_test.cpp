@@ -221,5 +221,129 @@ int main() {
     expect(!privacy.CanEnable(), "no controllers left after tunnel disconnect");
   }
 
+  // Remote-update-only and extended-display-only sessions must neither lock
+  // on disconnect nor interfere with interactive desktop sessions, and active
+  // extended virtual displays must remain mutually exclusive with privacy screen.
+  {
+    Policy ru;
+    ru.Connected("ru1");
+    ru.SetRemoteUpdateOnly("ru1", true);
+    expect(ru.IsNoScreenOnly("ru1") && ru.IsRemoteUpdateOnly("ru1") &&
+               !ru.HasInteractiveControllers(),
+           "remote-update-only session must be non-interactive and no-screen");
+    ru.Disconnected("ru1", true, true);
+    expect(ru.TakeRequest(true) == Request::none,
+           "remote-update-only disconnect must not lock or sleep displays");
+
+    // Early remote_update_only metadata before Connected.
+    ru.SetRemoteUpdateOnly("ru2", true);
+    ru.Connected("ru2");
+    expect(ru.IsNoScreenOnly("ru2") && ru.IsRemoteUpdateOnly("ru2") &&
+               !ru.HasInteractiveControllers(),
+           "early remote-update-only flag must take effect on Connected");
+    ru.Disconnected("ru2", true, false);
+    expect(ru.TakeRequest(true) == Request::none,
+           "early remote-update-only disconnect must not trigger lock");
+
+    // Coexistence with an interactive desktop session.
+    ru.Connected("desk");
+    ru.Connected("ru3");
+    ru.SetRemoteUpdateOnly("ru3", true);
+    expect(ru.IsOnlyController("desk") && !ru.HasMultipleControllers(),
+           "remote-update-only must not count as a second interactive controller");
+    ru.Disconnected("ru3", true, false);
+    expect(ru.TakeRequest(true) == Request::none,
+           "remote-update-only disconnect must leave desktop session intact");
+    ru.Disconnected("desk", true, false);
+    expect(ru.TakeRequest(true) == Request::lock,
+           "desktop controller disconnect must still trigger lock");
+
+    // Extended-display-only controller: never triggers disconnect lock.
+    Policy ext;
+    ext.Connected("ext1");
+    ext.SetExtendedDisplayOnly("ext1", true);
+    expect(ext.IsExtendedDisplayOnly("ext1") && !ext.IsNoScreenOnly("ext1") &&
+               !ext.HasInteractiveControllers(),
+           "extended-display-only must not count as interactive or no-screen");
+    ext.Disconnected("ext1", true, true);
+    expect(ext.TakeRequest(true) == Request::none,
+           "extended-display-only disconnect must not lock host");
+
+    // Early extended_display_only flag before Connected.
+    ext.SetExtendedDisplayOnly("ext2", true);
+    ext.Connected("ext2");
+    expect(ext.IsExtendedDisplayOnly("ext2") && !ext.HasInteractiveControllers(),
+           "early extended-display-only flag must take effect on Connected");
+    ext.Disconnected("ext2", true, false);
+    expect(ext.TakeRequest(true) == Request::none,
+           "early extended-display-only disconnect must not lock host");
+
+    // Coexistence with desktop controller & hot-upgrade restoration.
+    ext.Connected("desk");
+    ext.Connected("ext3");
+    ext.SetExtendedDisplayOnly("ext3", true);
+    expect(ext.IsOnlyController("desk") && !ext.HasMultipleControllers(),
+           "extended-display-only must not interfere with single-controller lock");
+    ext.Disconnected("desk", true, false);
+    expect(ext.TakeRequest(true) == Request::lock,
+           "desktop disconnect with extended-display-only remaining must still lock");
+    ext.SetExtendedDisplayOnly("ext3", false);
+    expect(!ext.IsExtendedDisplayOnly("ext3") && ext.IsOnlyController("ext3"),
+           "clearing extended-display-only must restore interactive status");
+    ext.Disconnected("ext3", true, false);
+    expect(ext.TakeRequest(true) == Request::lock,
+           "upgraded controller must lock on disconnect");
+  }
+
+  {
+    crossdesk::PrivacySessionPolicy privacy;
+    privacy.RememberRemoteUpdateOnly("ru1", true);
+    expect(!privacy.Connected("ru1", true),
+           "remote-update-only must not auto-enable privacy");
+    expect(privacy.IsNoScreenOnly("ru1") && privacy.IsRemoteUpdateOnly("ru1") &&
+               !privacy.HasInteractiveControllers() && !privacy.CanEnable() &&
+               !privacy.Supports("ru1") &&
+               !privacy.AllowsRemoteApp("ru1", false, false, false),
+           "remote-update-only must stay excluded from privacy and RemoteApp");
+    privacy.SetNoScreenOnly("ru1", false, false);
+    expect(!privacy.IsNoScreenOnly("ru1") && !privacy.IsRemoteUpdateOnly("ru1"),
+           "lifting no-screen must also clear remote-update-only");
+    privacy.Disconnected("ru1");
+
+    // Extended-display-only exclusion and strict privacy mutual exclusion.
+    privacy.RememberExtendedDisplayOnly("ext1", true);
+    expect(!privacy.Connected("ext1", true),
+           "extended-display-only must not auto-enable privacy");
+    expect(privacy.IsExtendedDisplayOnly("ext1") &&
+               !privacy.IsNoScreenOnly("ext1") &&
+               !privacy.HasInteractiveControllers() && !privacy.CanEnable() &&
+               !privacy.Supports("ext1") &&
+               !privacy.AllowsRemoteApp("ext1", false, false, false),
+           "extended-display-only must be excluded from desktop privacy and RemoteApp");
+
+    expect(!privacy.Connected("desk", true),
+           "interactive desktop awaits privacy support");
+    expect(privacy.SetSupported("desk", true),
+           "desktop controller should allow privacy alongside idle ext-only peer");
+    expect(privacy.CanEnable(), "privacy should be allowed before extended display mounts");
+
+    privacy.SetExtendedDisplayActive("ext1", true);
+    expect(privacy.HasActiveExtendedDisplay() &&
+               privacy.IsExtendedDisplayActive("ext1") && !privacy.CanEnable(),
+           "active extended display must mutually exclude privacy screen");
+
+    // Grace period: controller disconnect keeps extended display mounted until
+    // explicitly torn down.
+    privacy.Disconnected("ext1");
+    expect(privacy.HasActiveExtendedDisplay() && !privacy.CanEnable(),
+           "mounted extended display during grace period must still block privacy");
+
+    privacy.SetExtendedDisplayActive("ext1", false);
+    expect(!privacy.HasActiveExtendedDisplay() && privacy.CanEnable(),
+           "tearing down extended display must restore privacy eligibility");
+    privacy.Disconnected("desk");
+    expect(!privacy.CanEnable(), "no controllers left");
+  }
+
   std::cout << "Disconnect lock and privacy policy checks passed\n";
 }

@@ -115,7 +115,17 @@ struct Session {
   std::atomic<bool> surface_ready{false};
   std::atomic<uint64_t> video_generation{0};
   std::atomic<bool> remote_supports_chunked_clipboard{false};
+  std::atomic<uint32_t> preview_subscription_seq{0};
+  std::atomic<bool> headless_preview_paused{false};
+  std::atomic<bool> extended_display_active{false};
   std::atomic<MiniRtcVideoCodec> preferred_video_codec{MiniRtcVideoCodecH264};
+  uint32_t NextPreviewSubscriptionSeq() {
+    uint32_t next = preview_subscription_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
+    if (next == 0) {
+      next = preview_subscription_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
+    }
+    return next;
+  }
   std::mutex render_mutex, cursor_mutex, peer_send_mutex, port_forward_mutex, clipboard_mutex;
   web_clipboard::Assembler clipboard_assembler;
   std::shared_ptr<android_controller::PortForwardBridge> port_forward;
@@ -325,6 +335,12 @@ struct Session {
         Send(kControlStream, action.to_json());
         active_gamepads[slot] = false;
       }
+      if (extended_display_active.exchange(false, std::memory_order_acq_rel)) {
+        const auto stop_cmd = mobile_controller::ExtendedDisplayCommandMessage(
+            static_cast<int>(ExtendedDisplayAction::stop), "disconnect",
+            static_cast<int>(ExtendedDisplayPlacement::right), 0, 0, 0, 0, false);
+        Send(kControlStream, stop_cmd);
+      }
     }
     stopping = true;
     std::shared_ptr<android_controller::PortForwardBridge> pf;
@@ -489,6 +505,13 @@ void Data(const char* data, size_t size, const char* sender, size_t sender_size,
         ctx->owner->PublishGamepadRumble(action.rumble);
         FreeRemoteAction(action);
         return;
+      }
+      if (action.type == ControlType::extended_display_status) {
+        const auto state = action.extended_display_st.state;
+        ctx->owner->extended_display_active.store(
+            state == ExtendedDisplayState::active ||
+                state == ExtendedDisplayState::provisioning,
+            std::memory_order_release);
       }
       const auto message = action.to_json();
       ctx->owner->Event(4, message.data(), message.size());
@@ -845,19 +868,74 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nWindowsUnlock)(
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nReady)(
     JNIEnv* env, jclass, jlong handle, jstring version, jbyteArray preferences,
-    jboolean tunnel_only, jboolean file_transfer_only) {
+    jboolean tunnel_only, jboolean file_transfer_only,
+    jboolean remote_update_only, jboolean extended_display_only) {
   auto* s = From(handle); if (!s || !s->controller) return;
-  const bool no_screen = tunnel_only != JNI_FALSE || file_transfer_only != JNI_FALSE;
+  const bool no_screen = tunnel_only != JNI_FALSE ||
+                         file_transfer_only != JNI_FALSE ||
+                         remote_update_only != JNI_FALSE;
+  const bool ext_display = !no_screen && extended_display_only != JNI_FALSE;
   std::string pref_bytes;
-  if (!no_screen && preferences && env->GetArrayLength(preferences) <= 65536) {
+  if (!no_screen && !ext_display && preferences &&
+      env->GetArrayLength(preferences) <= 65536) {
     pref_bytes.resize(env->GetArrayLength(preferences));
-    env->GetByteArrayRegion(preferences, 0, pref_bytes.size(), reinterpret_cast<jbyte*>(pref_bytes.data()));
+    env->GetByteArrayRegion(preferences, 0, pref_bytes.size(),
+                            reinterpret_cast<jbyte*>(pref_bytes.data()));
     if (env->ExceptionCheck()) pref_bytes.clear();
   }
-  const auto payload = android_controller::BuildReadyHostInfoMessage(
+  const auto payload = mobile_controller::ReadyHostInfoMessage(
       String(env, version), pref_bytes, tunnel_only != JNI_FALSE,
-      file_transfer_only != JNI_FALSE);
+      file_transfer_only != JNI_FALSE, remote_update_only != JNI_FALSE,
+      ext_display);
   s->Send(kControlStream, AdvertiseReadyCapabilities(payload));
+}
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPromoteHeadlessForLegacyUpdate)(
+    JNIEnv* env, jclass, jlong handle, jstring version) {
+  auto* s = From(handle);
+  if (!s || !s->controller || s->stopping) return JNI_FALSE;
+  const auto pause_before = mobile_controller::PausedPreviewSubscriptionMessage(
+      s->NextPreviewSubscriptionSeq());
+  const auto promote_payload =
+      mobile_controller::PromoteHeadlessForLegacyUpdateHostInfoMessage(
+          String(env, version));
+  if (pause_before.empty() || promote_payload.empty()) return JNI_FALSE;
+  const auto promote_message = AdvertiseReadyCapabilities(promote_payload);
+  const auto pause_after = mobile_controller::PausedPreviewSubscriptionMessage(
+      s->NextPreviewSubscriptionSeq());
+  if (pause_after.empty()) return JNI_FALSE;
+  const int r1 = MiniRtcSendReliableDataFrame(
+      s->controller, pause_before.data(), pause_before.size(), kControlStream);
+  const int r2 = MiniRtcSendReliableDataFrame(
+      s->controller, promote_message.data(), promote_message.size(), kControlStream);
+  const int r3 = MiniRtcSendReliableDataFrame(
+      s->controller, pause_after.data(), pause_after.size(), kControlStream);
+  if (r2 == 0) {
+    s->headless_preview_paused.store(true, std::memory_order_release);
+  }
+  return (r1 == 0 && r2 == 0 && r3 == 0) ? JNI_TRUE : JNI_FALSE;
+}
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nSendExtendedDisplayCommand)(
+    JNIEnv* env, jclass, jlong handle, jint action, jstring request_id,
+    jint placement, jint width, jint height, jint refresh_rate,
+    jint dpi_percent, jboolean allow_input) {
+  auto* s = From(handle);
+  if (!s || !s->controller || s->stopping) return JNI_FALSE;
+  const auto data = mobile_controller::ExtendedDisplayCommandMessage(
+      static_cast<int>(action), String(env, request_id),
+      static_cast<int>(placement), static_cast<int>(width),
+      static_cast<int>(height), static_cast<int>(refresh_rate),
+      static_cast<int>(dpi_percent), allow_input != JNI_FALSE);
+  if (data.empty()) return JNI_FALSE;
+  const bool ok = MiniRtcSendReliableDataFrame(
+                      s->controller, data.data(), data.size(), kControlStream) == 0;
+  if (ok) {
+    if (action == static_cast<jint>(ExtendedDisplayAction::start)) {
+      s->extended_display_active.store(true, std::memory_order_release);
+    } else if (action == static_cast<jint>(ExtendedDisplayAction::stop)) {
+      s->extended_display_active.store(false, std::memory_order_release);
+    }
+  }
+  return ok ? JNI_TRUE : JNI_FALSE;
 }
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPromoteToDesktop)(
     JNIEnv* env, jclass, jlong handle, jstring version, jbyteArray preferences) {
@@ -872,7 +950,16 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPromoteToDesktop)(
   const auto payload = android_controller::BuildPromoteToDesktopMessage(String(env, version), pref_bytes);
   if (payload.empty()) return false;
   const auto message = AdvertiseReadyCapabilities(payload);
-  return MiniRtcSendReliableDataFrame(s->controller, message.data(), message.size(), kControlStream) == 0;
+  const bool sent = MiniRtcSendReliableDataFrame(
+      s->controller, message.data(), message.size(), kControlStream) == 0;
+  if (sent && s->headless_preview_paused.exchange(false, std::memory_order_acq_rel)) {
+    const auto resume = mobile_controller::InteractivePreviewSubscriptionMessage(
+        s->NextPreviewSubscriptionSeq(), true);
+    if (!resume.empty()) {
+      MiniRtcSendReliableDataFrame(s->controller, resume.data(), resume.size(), kControlStream);
+    }
+  }
+  return sent;
 }
 extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(nPortForwardAddRule)(
     JNIEnv* env, jclass, jlong handle, jstring id, jstring label, jint local_port,

@@ -16,6 +16,7 @@
 #include <tuple>
 #include <vector>
 
+#include "extended_display_topology_win.h"
 #include "usbmmidd_policy.h"
 
 namespace crossdesk {
@@ -113,6 +114,114 @@ bool ProvisionAdaptiveUsbmmiddDisplay(VirtualDisplayMode mode, int* plugged,
 // Unplugs up to |count| usbmmidd monitors, including connected inactive ones. A
 // monitor plugged by the user or another program is left alone.
 bool ReleaseUsbmmiddDisplays(int count, std::string* error, UsbmmiddPlug* owner = nullptr);
+
+// Low-level helper used by both direct elevated provisioning and session_helper
+// to plug one usbmmidd connector with strict CCD target identity tracking.
+bool ProvisionExtendedUsbmmiddMonitorRaw(
+    VirtualDisplayMode mode, int* plugged, UsbmmiddPlug* owner,
+    ExtendedDisplayTargetInfo* target_out, std::string* error,
+    bool allow_driver_install = false);
+
+// Host readiness snapshot for advertising HostInfo extended-display capability
+// and guiding UI prompts (driver missing vs elevation required).
+struct ExtendedDisplayHostReadiness {
+  bool supported = true;
+  bool package_available = false;
+  bool driver_installed = false;
+  bool has_local_privileges = false;
+  bool helper_available = false;
+  bool can_provision_now = false;
+  bool can_install_driver = false;
+  int active_usbmmidd_monitors = 0;
+  uint8_t max_extended_displays = kDefaultHostExtendedDisplayMaxCount;
+};
+
+ExtendedDisplayHostReadiness QueryExtendedDisplayHostReadiness();
+
+struct ExtendedDisplayDriverInstallResult {
+  bool ok = false;
+  bool reboot_required = false;
+  bool requires_elevation = false;
+  bool package_missing = false;
+  bool via_helper = false;
+  std::string error;
+};
+
+// Installs the bundled usbmmidd driver locally (when elevated/SYSTEM) or via
+// session_helper (when available and authorized). Idempotent when already
+// installed.
+ExtendedDisplayDriverInstallResult EnsureUsbmmiddDriverInstalled();
+
+// Ownership handle for an active Windows extended virtual display.
+struct ExtendedDisplayHandle {
+  bool active = false;
+  bool via_helper = false;
+  int plugged_count = 0;
+  UsbmmiddPlug local_plug;
+  ExtendedDisplayTargetInfo target;
+  std::wstring device_name;
+  HMONITOR monitor = nullptr;
+  RECT bounds{0, 0, 0, 0};
+  ExtendedDisplayPlacement placement = ExtendedDisplayPlacement::right;
+  int applied_width = 0;
+  int applied_height = 0;
+  int applied_refresh_rate = 0;
+  std::filesystem::path recovery_file_path;
+  ExtendedDisplayRecoveryIo recovery_io;
+};
+
+struct ExtendedDisplayProvisionRequest {
+  ExtendedDisplayPlacement placement = ExtendedDisplayPlacement::right;
+  int width = kDefaultExtendedDisplayWidth;
+  int height = kDefaultExtendedDisplayHeight;
+  int refresh_rate = kDefaultExtendedDisplayRefreshRate;
+  bool allow_driver_install = false;
+  std::filesystem::path recovery_file_path;
+  ExtendedDisplayRecoveryIo recovery_io;
+};
+
+struct ExtendedDisplayProvisionOutcome {
+  bool ok = false;
+  ExtendedDisplayState failure_state = ExtendedDisplayState::failed;
+  std::string reason;
+  ExtendedDisplayHandle handle;
+};
+
+// Provisions an independent extended virtual display (auto-selecting direct
+// elevated/SYSTEM token or session_helper pipe), persists crash recovery state
+// before plugging, breaks Clone/Inactive topology without saving to the Windows
+// display database, places the display relative to existing monitors, and
+// rolls back automatically on any partial failure.
+ExtendedDisplayProvisionOutcome ProvisionExtendedUsbmmiddDisplay(
+    const ExtendedDisplayProvisionRequest& request);
+
+// Updates placement, resolution and refresh rate of an active extended virtual
+// display without unplugging, without modifying physical primary displays, and
+// without persisting to registry/database.
+bool UpdateExtendedUsbmmiddLayout(ExtendedDisplayHandle* handle,
+                                  ExtendedDisplayPlacement placement, int width,
+                                  int height, int refresh_rate,
+                                  std::string* error);
+
+// Releases an owned extended virtual display (local or via session_helper) and
+// removes its crash recovery record.
+bool ReleaseExtendedUsbmmiddDisplay(ExtendedDisplayHandle* handle,
+                                    std::string* error = nullptr);
+
+struct ExtendedDisplayRecoveryCleanupResult {
+  bool found_record = false;
+  bool owner_still_alive = false;
+  bool cleaned = false;
+  std::string error;
+};
+
+// Startup self-check: inspects extended_display_recovery.json and, if the
+// recording owner PID is no longer alive, releases only the recorded virtual
+// display target and removes the stale recovery file.
+ExtendedDisplayRecoveryCleanupResult CleanupStaleExtendedDisplayRecovery(
+    const std::filesystem::path& recovery_file_path = {},
+    const ExtendedDisplayRecoveryIo& recovery_io = {},
+    bool allow_helper_pipe = true);
 
 }  // namespace crossdesk
 

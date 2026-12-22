@@ -54,6 +54,8 @@ final class NativeSession implements AutoCloseable {
         default void portForwardChanged() { }
         default void gamepadRumble(int slot, int largeMotor, int smallMotor, int durationMs) { }
         default void gamepadHostStatusChanged() { }
+        default void onExtendedDisplayStatus(RemoteExtendedDisplay.Status status) { }
+        default void extendedDisplayFailed(String requestId) { }
         default void displayResolutionFailed(long requestId) { }
         default void displayDpiFailed(long requestId) { }
         default void remoteUpdateFailed() { }
@@ -124,7 +126,9 @@ final class NativeSession implements AutoCloseable {
     private boolean signalReady, joining, started;
     private volatile boolean connected, supportsTextInput, supportsRelativeMouse, supportsNativeTouch, supportsNativePen;
     private volatile boolean prefersImeKeys;
-    private volatile boolean tunnelOnly, fileTransferOnly, hostInfoReceived;
+    private volatile boolean tunnelOnly, fileTransferOnly, remoteUpdateOnly, extendedDisplayOnly, hostInfoReceived;
+    private volatile boolean supportsHeadlessRemoteUpdate, supportsExtendedDisplay, extendedDisplayDriverReady;
+    private volatile int extendedDisplayMaxCount;
     private volatile boolean supportsPortForward, portForwardAllowed, portForwardLanAllowed;
     private volatile int portForwardVersion;
     private volatile JSONObject portForwardSnapshot = new JSONObject();
@@ -152,7 +156,15 @@ final class NativeSession implements AutoCloseable {
     void setTunnelOnly(boolean value) { tunnelOnly = value; }
     boolean isFileTransferOnly() { return fileTransferOnly; }
     void setFileTransferOnly(boolean value) { fileTransferOnly = value; }
-    boolean isNoScreenOnly() { return tunnelOnly || fileTransferOnly; }
+    boolean isRemoteUpdateOnly() { return remoteUpdateOnly; }
+    void setRemoteUpdateOnly(boolean value) { remoteUpdateOnly = value; }
+    boolean isExtendedDisplayOnly() { return extendedDisplayOnly; }
+    void setExtendedDisplayOnly(boolean value) { extendedDisplayOnly = value; }
+    boolean isNoScreenOnly() { return tunnelOnly || fileTransferOnly || remoteUpdateOnly; }
+    boolean supportsHeadlessRemoteUpdate() { return supportsHeadlessRemoteUpdate; }
+    boolean supportsExtendedDisplay() { return supportsExtendedDisplay; }
+    boolean isExtendedDisplayDriverReady() { return extendedDisplayDriverReady; }
+    int extendedDisplayMaxCount() { return extendedDisplayMaxCount; }
     boolean isConnected() { return connected; }
     boolean hasHostInfo() { return hostInfoReceived; }
     boolean supportsFileBrowser() { return supportsFileBrowser; }
@@ -585,7 +597,7 @@ final class NativeSession implements AutoCloseable {
         joining = true;
         nSetPreferredVideoCodec(handle, preferredVideoCodec);
         if (!nConnect(handle, deviceId, remote, password, expectedKey, savedCredential, forceRelay,
-                windowsUnlockEnabled && !viewOnly && !isNoScreenOnly())) fail(L10n.tr("无法发起远程连接"));
+                windowsUnlockEnabled && !viewOnly && !isNoScreenOnly() && !extendedDisplayOnly)) fail(L10n.tr("无法发起远程连接"));
         password = "";
     }
     // Called on arbitrary native callback threads; borrowed payloads were copied by JNI.
@@ -644,14 +656,18 @@ final class NativeSession implements AutoCloseable {
                         connected = true; main.removeCallbacks(timeout);
                         boolean pureTunnel = tunnelOnly;
                         boolean pureFile = fileTransferOnly;
-                        boolean noScreen = pureTunnel || pureFile;
-                        byte[] prefs = noScreen ? null
+                        boolean pureRemoteUpdate = remoteUpdateOnly;
+                        boolean extDisplay = !pureTunnel && !pureFile && !pureRemoteUpdate && extendedDisplayOnly;
+                        boolean noScreen = pureTunnel || pureFile || pureRemoteUpdate;
+                        byte[] prefs = (noScreen || extDisplay) ? null
                                 : resolutionStore.load(host, port, remote).toString().getBytes(StandardCharsets.UTF_8);
-                        nReady(handle, BuildConfig.VERSION_NAME, prefs, pureTunnel, pureFile);
+                        nReady(handle, BuildConfig.VERSION_NAME, prefs, pureTunnel, pureFile, pureRemoteUpdate, extDisplay);
                         if (!noScreen) {
                             scheduleFirstFrameRetry(1);
-                            audio = new AudioPlayer();
-                            nControl(handle, 2, 1);
+                            if (!extDisplay) {
+                                audio = new AudioPlayer();
+                                nControl(handle, 2, 1);
+                            }
                         }
                         pumpFiles();
                         ui(() -> { listener.connected(); if (!closed) statisticsTick.run(); });
@@ -682,6 +698,14 @@ final class NativeSession implements AutoCloseable {
                         if (!error.isEmpty()) listener.controlFeedback(L10n.tr(error));
                     });
                 } else if (type == 4) {
+                    if (event.optInt("type", -1) == 36) {
+                        RemoteExtendedDisplay.Status extStatus =
+                                RemoteExtendedDisplay.Status.fromJson(event.optJSONObject("extended_display_status"));
+                        if (extStatus != null) {
+                            ui(() -> listener.onExtendedDisplayStatus(extStatus));
+                        }
+                        return;
+                    }
                     if (event.optInt("type", -1) == 34) {
                         JSONObject gpStatus = event.optJSONObject("gamepad_host_status");
                         if (gpStatus != null) {
@@ -737,6 +761,10 @@ final class NativeSession implements AutoCloseable {
                         supportsGamepad = gpSupported && gpMaxSlots > 0;
                         gamepadMaxSlots = supportsGamepad ? gpMaxSlots : 0;
                         gamepadDriverStatus = info.optString("gamepad_driver_status", "");
+                        supportsHeadlessRemoteUpdate = info.optBoolean("supports_headless_remote_update", false);
+                        supportsExtendedDisplay = info.optBoolean("supports_extended_display", false);
+                        extendedDisplayDriverReady = info.optBoolean("extended_display_driver_ready", false);
+                        extendedDisplayMaxCount = Math.max(0, Math.min(4, info.optInt("extended_display_max_count", 0)));
                         if ("linux".equals(platform)) {
                             // Linux hosts predating the backend hint use the X11 wheel convention here.
                             wheelBackend = info.optBoolean("uses_wayland_pointer")
@@ -769,7 +797,9 @@ final class NativeSession implements AutoCloseable {
                             listener.hostAudioChanged();
                             listener.portForwardChanged();
                             listener.gamepadHostStatusChanged();
-                            if (supportsPortForward && portForwardAllowed && !viewOnly && !fileTransferOnly && !portForwardAutoStarted) {
+                            if (supportsPortForward && portForwardAllowed && !viewOnly
+                                    && !fileTransferOnly && !remoteUpdateOnly && !extendedDisplayOnly
+                                    && !portForwardAutoStarted) {
                                 portForwardAutoStarted = true;
                                 autoStartSavedPortForwardRules();
                             }
@@ -911,6 +941,35 @@ final class NativeSession implements AutoCloseable {
         execute(() -> {
             boolean ok = connected && !viewOnly && handle != 0 && nRemoteUpdate(handle, action, requestId);
             if (!ok) ui(() -> listener.remoteUpdateFailed());
+        });
+    }
+    void promoteHeadlessForLegacyUpdate(java.util.function.Consumer<Boolean> completion) {
+        if (closed || !connected) {
+            if (completion != null) ui(() -> completion.accept(false));
+            return;
+        }
+        execute(() -> {
+            boolean ok = connected && handle != 0 && nPromoteHeadlessForLegacyUpdate(handle, BuildConfig.VERSION_NAME);
+            if (completion != null) ui(() -> completion.accept(ok));
+        });
+    }
+    void sendExtendedDisplayCommand(int action, String requestId, int placement,
+                                    int width, int height, int refreshRate, int dpiPercent,
+                                    boolean allowInput, java.util.function.Consumer<Boolean> completion) {
+        String reqId = requestId == null ? "" : requestId;
+        if (closed || !connected) {
+            if (completion != null) ui(() -> completion.accept(false));
+            else ui(() -> listener.extendedDisplayFailed(reqId));
+            return;
+        }
+        execute(() -> {
+            boolean ok = connected && handle != 0 && nSendExtendedDisplayCommand(
+                    handle, action, reqId, placement, width, height, refreshRate, dpiPercent, allowInput);
+            if (completion != null) {
+                ui(() -> completion.accept(ok));
+            } else if (!ok) {
+                ui(() -> listener.extendedDisplayFailed(reqId));
+            }
         });
     }
     void autoMatchResolution(boolean enabled, int width, int height, boolean allowVirtualDisplay, long requestId) {
@@ -1178,9 +1237,11 @@ final class NativeSession implements AutoCloseable {
             if (onCompleted != null) ui(onCompleted);
             return;
         }
-        boolean wasFileOnly = fileTransferOnly;
+        boolean wasFileOnly = fileTransferOnly || remoteUpdateOnly;
         tunnelOnly = false;
         fileTransferOnly = false;
+        remoteUpdateOnly = false;
+        extendedDisplayOnly = false;
         execute(() -> {
             if (!connected || handle == 0) return;
             byte[] prefs = resolutionStore.load(host, port, remote).toString().getBytes(StandardCharsets.UTF_8);
@@ -1313,7 +1374,9 @@ final class NativeSession implements AutoCloseable {
     static native boolean isDomainEndpoint(String input);
     private static native boolean nConnect(long handle, String identity, String remote, String password, String expectedKey, boolean saved, boolean forceRelay, boolean windowsUnlock);
     private static native boolean nWindowsUnlock(long handle, String target, byte[] password, boolean blank);
-    private static native void nReady(long handle, String appVersion, byte[] displayResolutions, boolean tunnelOnly, boolean fileTransferOnly);
+    private static native void nReady(long handle, String appVersion, byte[] displayResolutions, boolean tunnelOnly, boolean fileTransferOnly, boolean remoteUpdateOnly, boolean extendedDisplayOnly);
+    private static native boolean nPromoteHeadlessForLegacyUpdate(long handle, String appVersion);
+    private static native boolean nSendExtendedDisplayCommand(long handle, int action, String requestId, int placement, int width, int height, int refreshRate, int dpiPercent, boolean allowInput);
     private static native boolean nPromoteToDesktop(long handle, String appVersion, byte[] displayResolutions);
     private static native String nPortForwardAddRule(long handle, String id, String label, int localPort, String remoteHost, int remotePort, boolean allowLan);
     private static native String nPortForwardStartRule(long handle, String ruleId, boolean allowLan);

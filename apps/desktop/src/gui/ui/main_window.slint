@@ -19,6 +19,8 @@ import { GalleryNetworkDialog, GalleryNetworkDevice } from "gallery_network_dial
 import { SettingsDialog, SettingsButton, SettingsSelect, SettingsGroup, SettingsRow, SettingsToggleRow, SettingsHintArea, SettingsHintToggleRow } from "settings_controls.slint";
 import { GallerySettings } from "gallery_settings.slint";
 import { TemporaryPasswordDialog } from "temporary_password_dialog.slint";
+import { HomeRemoteUpdateDialog } from "home_remote_update_dialog.slint";
+import { ExtendedDisplayConnectDialog, ExtendedDisplayShareDialog } from "extended_display_dialog.slint";
 import { GroupFilter } from "group_filter.slint";
 import { CheckBox, ScrollView } from "std-widgets.slint";
 import { RoundedLineEdit } from "rounded_line_edit.slint";
@@ -183,6 +185,34 @@ export global UiStrings {
     in-out property <string> remote-app: "Remote app";
     in-out property <string> file-transfer: "File transfer";
     in-out property <string> port-forwarding: "Port forwarding";
+    in-out property <string> remote-update-check: "Check / Remote Update";
+    in-out property <string> remote-update-desktop-only: "Remote update is only supported on Windows, macOS, and Linux desktop hosts.";
+    in-out property <string> remote-update-upgrade-now: "Upgrade now";
+    in-out property <string> remote-update-open-desktop: "Open remote desktop to authorize";
+    in-out property <string> remote-update-retry: "Retry";
+    in-out property <string> extended-display-connect: "Connect as Extended Display";
+    in-out property <string> extended-display-windows-only: "Extended display mode currently supports Windows hosts only.";
+    in-out property <string> extended-display-placement: "Position relative to host";
+    in-out property <string> extended-display-left: "Left";
+    in-out property <string> extended-display-right: "Right";
+    in-out property <string> extended-display-top: "Top";
+    in-out property <string> extended-display-bottom: "Bottom";
+    in-out property <string> extended-display-host-screen: "Host";
+    in-out property <string> extended-display-secondary-screen: "Extended";
+    in-out property <string> extended-display-resolution: "Resolution";
+    in-out property <string> extended-display-refresh-rate: "Refresh rate";
+    in-out property <string> extended-display-allow-input: "Allow local keyboard & mouse control";
+    in-out property <string> extended-display-allow-input-hint: "When off, acts as display-only while still showing the host cursor.";
+    in-out property <string> extended-display-start: "Connect";
+    in-out property <string> extended-display-share-entry: "Extended display";
+    in-out property <string> extended-display-share-tooltip: "Add extended display / share this desktop";
+    in-out property <string> extended-display-share-title: "Share as Extended Display Host";
+    in-out property <string> extended-display-share-subtitle: "Turn another computer or Android tablet into a wireless second screen for this device.";
+    in-out property <string> extended-display-share-steps-title: "How to connect in 2 steps";
+    in-out property <string> extended-display-share-step-1: "Open CrossDeck on another computer or Android tablet and connect to this device using the ID and password above.";
+    in-out property <string> extended-display-share-step-2: "Open the device card menu (⋯) on that device and choose \"Connect as Extended Display\".";
+    in-out property <string> extended-display-share-refresh: "Refresh status";
+    in-out property <string> extended-display-share-temp-password: "Temporary password";
     in-out property <string> open-remote-desktop: "Open remote desktop";
     in-out property <string> send-file: "Send file";
     in-out property <string> view-only: "View only";
@@ -766,7 +796,14 @@ export component MainWindow inherits Window {
     }
     in-out property <bool> lan-open;
     changed lan-open => {
-        if !root.lan-open { root.lan-access-password = ""; root.lan-file-transfer = false; root.lan-port-forward = false; root.lan-remote-app = false; }
+        if !root.lan-open {
+            root.lan-access-password = "";
+            root.lan-file-transfer = false;
+            root.lan-port-forward = false;
+            root.lan-remote-app = false;
+            root.lan-remote-update = false;
+            root.lan-extended-display = false;
+        }
         if root.lan-open { root.gallery-action("release", ""); }
     }
     in-out property <bool> lan-mode;
@@ -834,13 +871,17 @@ export component MainWindow inherits Window {
     private property <bool> lan-file-transfer;
     in-out property <bool> lan-port-forward: false;
     in-out property <bool> lan-remote-app: false;
-    function open-lan-connection(address: string, password: string, remember: bool, view-only: bool, file-transfer: bool, port-forward: bool, remote-app: bool) {
+    in-out property <bool> lan-remote-update: false;
+    in-out property <bool> lan-extended-display: false;
+    function open-lan-connection(address: string, password: string, remember: bool, view-only: bool, file-transfer: bool, port-forward: bool, remote-app: bool, remote-update: bool, extended-display: bool) {
         if !root.ip-direct-enabled || root.connection-pending || root.lan-connecting || root.lan-open { return; }
         root.lan-access-password = password;
-        root.lan-view-only = view-only && !file-transfer && !port-forward && !remote-app;
-        root.lan-file-transfer = file-transfer && !port-forward && !remote-app;
-        root.lan-port-forward = port-forward && !remote-app;
-        root.lan-remote-app = remote-app && !port-forward;
+        root.lan-view-only = view-only && !file-transfer && !port-forward && !remote-app && !remote-update && !extended-display;
+        root.lan-file-transfer = file-transfer && !port-forward && !remote-app && !remote-update && !extended-display;
+        root.lan-port-forward = port-forward && !remote-app && !remote-update && !extended-display;
+        root.lan-remote-app = remote-app && !port-forward && !remote-update && !extended-display;
+        root.lan-remote-update = remote-update && !port-forward && !remote-app && !extended-display;
+        root.lan-extended-display = extended-display && !port-forward && !remote-app && !remote-update;
         root.lan-remember-password = remember;
         let error = root.lan-prepare-connect(address, password == "");
         root.connection-input-error = error == "Invalid LAN endpoint"
@@ -855,16 +896,24 @@ export component MainWindow inherits Window {
             root.lan-access-password = "";
             root.lan-port-forward = false;
             root.lan-remote-app = false;
+            root.lan-remote-update = false;
+            root.lan-extended-display = false;
         }
     }
     public function request-lan-connection(address: string, password: string, remember: bool, view-only: bool, file-transfer: bool) {
-        root.open-lan-connection(address, password, remember, view-only, file-transfer, false, false);
+        root.open-lan-connection(address, password, remember, view-only, file-transfer, false, false, false, false);
     }
     public function request-lan-port-forward(address: string, password: string, remember: bool) {
-        root.open-lan-connection(address, password, remember, false, false, true, false);
+        root.open-lan-connection(address, password, remember, false, false, true, false, false, false);
     }
     public function request-lan-remote-app(address: string, password: string, remember: bool) {
-        root.open-lan-connection(address, password, remember, false, false, false, true);
+        root.open-lan-connection(address, password, remember, false, false, false, true, false, false);
+    }
+    public function request-lan-remote-update(address: string, password: string, remember: bool) {
+        root.open-lan-connection(address, password, remember, false, false, false, false, true, false);
+    }
+    public function request-lan-extended-display(address: string, password: string, remember: bool) {
+        root.open-lan-connection(address, password, remember, false, false, false, false, false, true);
     }
     in-out property <bool> lan-listening;
     in-out property <bool> lan-listen-all: true;
@@ -931,6 +980,8 @@ export component MainWindow inherits Window {
     callback lan-connect(string, string, string, bool, bool, bool);
     callback lan-connect-port-forward(string, string, string, bool);
     callback lan-connect-remote-app(string, string, string, bool);
+    callback lan-connect-remote-update(string, string, string, bool);
+    callback lan-connect-extended-display(string, string, string, bool);
     private property <bool> prompt-password-required: root.lan-open || root.connection-password-required;
     private property <bool> prompt-validating: root.lan-open ? root.lan-connecting : root.connection-validating;
     private property <bool> prompt-pending: root.lan-open ? root.lan-connecting : root.connection-pending;
@@ -951,6 +1002,12 @@ export component MainWindow inherits Window {
                     !root.entering-invite && root.lan-remember-password);
             } else if root.lan-remote-app {
                 root.lan-connect-remote-app(root.lan-remote-address, root.lan-remote-port, root.lan-access-password,
+                    !root.entering-invite && root.lan-remember-password);
+            } else if root.lan-remote-update {
+                root.lan-connect-remote-update(root.lan-remote-address, root.lan-remote-port, root.lan-access-password,
+                    !root.entering-invite && root.lan-remember-password);
+            } else if root.lan-extended-display {
+                root.lan-connect-extended-display(root.lan-remote-address, root.lan-remote-port, root.lan-access-password,
                     !root.entering-invite && root.lan-remember-password);
             } else {
                 root.lan-connect(root.lan-remote-address, root.lan-remote-port, root.lan-access-password,
@@ -1263,6 +1320,41 @@ export component MainWindow inherits Window {
     callback recent-remote-app(string);
     callback recent-file-transfer(string);
     callback recent-port-forward(string);
+    callback recent-remote-update(string);
+    callback recent-extended-display(string);
+    in-out property <bool> home-remote-update-open: false;
+    in property <string> home-remote-update-device-name: "";
+    in property <int> home-remote-update-phase: 0;
+    in property <string> home-remote-update-version-text: "";
+    in property <string> home-remote-update-status-text: "";
+    in property <string> home-remote-update-detail-text: "";
+    in property <int> home-remote-update-progress: -1;
+    in property <bool> home-remote-update-can-upgrade: false;
+    in property <bool> home-remote-update-can-open-desktop: false;
+    in property <bool> home-remote-update-can-retry: false;
+    in property <bool> home-remote-update-busy: false;
+    callback home-remote-update-start-upgrade();
+    callback home-remote-update-open-desktop();
+    callback home-remote-update-retry();
+    callback home-remote-update-dismiss();
+    in-out property <bool> extended-display-connect-open: false;
+    in property <string> extended-display-connect-device-name: "";
+    in property <[string]> extended-display-resolution-options;
+    in-out property <int> extended-display-connect-placement: 1;
+    in-out property <int> extended-display-connect-resolution-index: 0;
+    in-out property <int> extended-display-connect-refresh-index: 0;
+    in-out property <bool> extended-display-connect-allow-input: true;
+    in property <string> extended-display-connect-error: "";
+    callback confirm-extended-display-connect(int, int, int, bool);
+    callback cancel-extended-display-connect();
+    in-out property <bool> extended-display-share-open: false;
+    in property <bool> extended-display-share-supported: false;
+    in property <bool> extended-display-share-ready: false;
+    in property <bool> extended-display-share-warning: false;
+    in property <string> extended-display-share-status-title: "";
+    in property <string> extended-display-share-status-detail: "";
+    callback open-extended-display-share();
+    callback refresh-extended-display-share();
     callback recent-view-only(string);
     callback recent-disconnect(string);
     callback recent-edit-alias(string, string);
@@ -1382,6 +1474,7 @@ export component MainWindow inherits Window {
         && !root.update-dialog-visible && !root.messages-open
         && !root.confirm-registration && root.server-notice == "" && !root.update-confirm-open
         && !root.invite-dialog-open && !root.reset-password-open && !root.alias-open && root.password-device-id == ""
+        && !root.home-remote-update-open && !root.extended-display-connect-open && !root.extended-display-share-open
         && !root.rename-group-open && !root.delete-open
         && !root.disconnect-open
         && !root.device-group-open && !root.connection-dialog-open && !root.lan-open
@@ -1658,6 +1751,18 @@ export component MainWindow inherits Window {
                     if event.text == Key.Escape && !root.invite-pending { root.invite-dialog-open = false; }
                     return accept;
                 }
+                if root.extended-display-share-open {
+                    if event.text == Key.Escape { root.extended-display-share-open = false; }
+                    return accept;
+                }
+                if root.extended-display-connect-open {
+                    if event.text == Key.Escape { root.cancel-extended-display-connect(); }
+                    return accept;
+                }
+                if root.home-remote-update-open {
+                    if event.text == Key.Escape { root.home-remote-update-dismiss(); }
+                    return accept;
+                }
                 if root.release-welcome-open && root.main-unobstructed {
                     if event.text == Key.Escape { root.dismiss-release-welcome(); }
                     return accept;
@@ -1797,7 +1902,23 @@ export component MainWindow inherits Window {
             local-card := WorkbenchCard {
                 x: 0px; y: 0px;
                 width: (parent.width - 16px) / 2; height: parent.height;
-                Text { x: 16px; y: 14px; width: parent.width - 32px; height: 24px; overflow: elide; text: UiStrings.local-desktop; font-size: 16px; font-weight: 600; color: WorkbenchStyle.text; }
+                extended-share-button := WorkbenchButton {
+                    x: parent.width - self.width - 12px;
+                    y: 12px;
+                    width: min(max(78px, self.content-width + 4px), parent.width * 0.48);
+                    height: 24px;
+                    soft: true;
+                    label-padding: 7px;
+                    icon: FontAwesomeIcons.display;
+                    icon-size: 11px;
+                    text: UiStrings.extended-display-share-entry;
+                    text-size: 11px;
+                    text-color: WorkbenchStyle.accent;
+                    icon-color: WorkbenchStyle.accent;
+                    tooltip: UiStrings.extended-display-share-tooltip;
+                    clicked => { root.open-extended-display-share(); }
+                }
+                Text { x: 16px; y: 14px; width: max(60px, extended-share-button.x - 24px); height: 24px; overflow: elide; text: UiStrings.local-desktop; font-size: 16px; font-weight: 600; color: WorkbenchStyle.text; }
                 Text { x: 16px; y: 38px; width: parent.width - 32px; height: 29px; wrap: word-wrap; text: root.lan-mode ? GalleryStrings.texts[69] : GalleryStrings.texts[70]; font-size: 11px; color: WorkbenchStyle.muted-text; overflow: elide; }
                 local-address-label := Text { x: 16px; y: 68px; height: 18px; text: root.lan-mode ? GalleryStrings.texts[71] : UiStrings.local-id; font-size: 12px; color: WorkbenchStyle.muted-text; vertical-alignment: top; }
                 lan-switch-ip-metrics := Text {
@@ -2508,7 +2629,7 @@ export component MainWindow inherits Window {
                                 compact-menu: true;
                                 enabled: !root.gallery-mode;
                                 text: GalleryStrings.texts[94];
-                                menu-width: connection.incoming ? (root.compact-language ? 116px : 156px) : (root.compact-language ? 142px : 250px);
+                                menu-width: connection.incoming ? (root.compact-language ? 116px : 156px) : (root.compact-language ? 168px : 264px);
                                 private property <[GalleryMenuItem]> incoming-actions: [
                                     {label: GalleryStrings.texts[35], enabled: true},
                                     {label: GalleryStrings.texts[95], enabled: true},
@@ -2517,6 +2638,12 @@ export component MainWindow inherits Window {
                                     {label: UiStrings.remote-app, enabled: true},
                                     {label: UiStrings.file-transfer, enabled: true},
                                     {label: UiStrings.port-forwarding, enabled: true},
+                                    {label: UiStrings.remote-update-check,
+                                     enabled: connection.platform != "android" && connection.platform != "ios" && connection.platform != "harmonyos",
+                                     disabled-reason: UiStrings.remote-update-desktop-only},
+                                    {label: UiStrings.extended-display-connect,
+                                     enabled: connection.platform == "windows" || connection.platform == "unknown" || connection.platform == "",
+                                     disabled-reason: UiStrings.extended-display-windows-only},
                                     {label: GalleryStrings.texts[35], enabled: true},
                                     {label: GalleryStrings.texts[30], enabled: true},
                                     {label: GalleryStrings.texts[251], enabled: true},
@@ -2529,9 +2656,10 @@ export component MainWindow inherits Window {
                                 item-icons: connection.incoming
                                     ? [FontAwesomeIcons.pen, FontAwesomeIcons.trash-can]
                                     : [FontAwesomeIcons.layer-group, FontAwesomeIcons.folder-open, FontAwesomeIcons.right-left,
+                                       FontAwesomeIcons.circle-arrow-up, FontAwesomeIcons.display,
                                        FontAwesomeIcons.pen, FontAwesomeIcons.tags, FontAwesomeIcons.key, FontAwesomeIcons.lock,
                                        FontAwesomeIcons.trash-can];
-                                destructive-index: connection.incoming ? 1 : 7;
+                                destructive-index: connection.incoming ? 1 : 9;
                                 opened => { root.recent-tooltip-visible = false; root.copy-feedback = CopyFeedback.idle; }
                                 selected(action) => {
                                     root.copy-feedback = CopyFeedback.idle;
@@ -2541,7 +2669,11 @@ export component MainWindow inherits Window {
                                         root.recent-file-transfer(connection.remote-id);
                                     } else if !connection.incoming && action == 2 {
                                         root.recent-port-forward(connection.remote-id);
-                                    } else if (connection.incoming && action == 0) || (!connection.incoming && action == 3) {
+                                    } else if !connection.incoming && action == 3 {
+                                        root.recent-remote-update(connection.remote-id);
+                                    } else if !connection.incoming && action == 4 {
+                                        root.recent-extended-display(connection.remote-id);
+                                    } else if (connection.incoming && action == 0) || (!connection.incoming && action == 5) {
                                         root.alias-remote-id = connection.remote-id;
                                         root.alias-input = connection.display-name;
                                         root.alias-open = true;
@@ -2549,12 +2681,12 @@ export component MainWindow inherits Window {
                                         root.delete-remote-id = connection.remote-id;
                                         root.delete-from-gallery = false;
                                         root.delete-open = true;
-                                    } else if (action == 5 || action == 6) && !connection.incoming {
-                                        root.edit-lock-password = action == 6;
-                                        root.edit-windows-lock = action == 6 && connection.platform == "windows";
+                                    } else if (action == 7 || action == 8) && !connection.incoming {
+                                        root.edit-lock-password = action == 8;
+                                        root.edit-windows-lock = action == 8 && connection.platform == "windows";
                                         root.password-device-name = connection.display-name;
                                         root.password-device-id = connection.remote-id;
-                                    } else if action == 4 && !connection.incoming {
+                                    } else if action == 6 && !connection.incoming {
                                         root.open-device-groups(connection.remote-id, connection.display-name, connection.endpoint);
                                     }
                                 }
@@ -3685,6 +3817,90 @@ export component MainWindow inherits Window {
                 }
             }
         }
+    }
+
+    if root.home-remote-update-open: HomeRemoteUpdateDialog {
+        z: 46;
+        title: UiStrings.remote-update-check;
+        device-name: root.home-remote-update-device-name;
+        phase: root.home-remote-update-phase;
+        version-text: root.home-remote-update-version-text;
+        status-text: root.home-remote-update-status-text;
+        detail-text: root.home-remote-update-detail-text;
+        progress: root.home-remote-update-progress;
+        can-upgrade: root.home-remote-update-can-upgrade;
+        can-open-desktop: root.home-remote-update-can-open-desktop;
+        can-retry: root.home-remote-update-can-retry;
+        busy: root.home-remote-update-busy;
+        upgrade-label: UiStrings.remote-update-upgrade-now;
+        open-desktop-label: UiStrings.remote-update-open-desktop;
+        retry-label: UiStrings.remote-update-retry;
+        close-label: MessageStrings.close;
+        cancel-label: UiStrings.cancel;
+        start-upgrade => { root.home-remote-update-start-upgrade(); }
+        open-desktop => { root.home-remote-update-open-desktop(); }
+        retry => { root.home-remote-update-retry(); }
+        dismiss => { root.home-remote-update-dismiss(); }
+    }
+
+    if root.extended-display-connect-open: ExtendedDisplayConnectDialog {
+        z: 47;
+        title: UiStrings.extended-display-connect;
+        device-name: root.extended-display-connect-device-name;
+        placement-label: UiStrings.extended-display-placement;
+        left-label: UiStrings.extended-display-left;
+        right-label: UiStrings.extended-display-right;
+        top-label: UiStrings.extended-display-top;
+        bottom-label: UiStrings.extended-display-bottom;
+        host-screen-label: UiStrings.extended-display-host-screen;
+        extended-screen-label: UiStrings.extended-display-secondary-screen;
+        resolution-label: UiStrings.extended-display-resolution;
+        resolution-options: root.extended-display-resolution-options;
+        refresh-rate-label: UiStrings.extended-display-refresh-rate;
+        allow-input-label: UiStrings.extended-display-allow-input;
+        allow-input-hint: UiStrings.extended-display-allow-input-hint;
+        cancel-label: UiStrings.cancel;
+        connect-label: UiStrings.extended-display-start;
+        error-text: root.extended-display-connect-error;
+        placement <=> root.extended-display-connect-placement;
+        resolution-index <=> root.extended-display-connect-resolution-index;
+        refresh-rate-index <=> root.extended-display-connect-refresh-index;
+        allow-input <=> root.extended-display-connect-allow-input;
+        confirmed(p, res, hz, inp) => { root.confirm-extended-display-connect(p, res, hz, inp); }
+        cancelled => { root.cancel-extended-display-connect(); }
+    }
+
+    if root.extended-display-share-open: ExtendedDisplayShareDialog {
+        z: 47;
+        title: UiStrings.extended-display-share-title;
+        subtitle: UiStrings.extended-display-share-subtitle;
+        host-supported: root.extended-display-share-supported;
+        host-ready: root.extended-display-share-ready;
+        host-warning: root.extended-display-share-warning;
+        status-title: root.extended-display-share-status-title;
+        status-detail: root.extended-display-share-status-detail;
+        address-label: root.lan-mode ? GalleryStrings.texts[71] : UiStrings.local-id;
+        address-value: root.lan-mode ? root.lan-listener-address : root.local-id;
+        password-label: root.displaying-invite ? GalleryStrings.texts[261] : UiStrings.password;
+        password-value: root.displaying-invite ? root.invite-code : root.active-password;
+        can-create-invite: !root.displaying-invite && root.invite-available && !root.invite-pending;
+        copy-label: GalleryStrings.texts[239];
+        copied-label: GalleryStrings.texts[240];
+        create-temp-password-label: UiStrings.extended-display-share-temp-password;
+        steps-title: UiStrings.extended-display-share-steps-title;
+        step-1-text: UiStrings.extended-display-share-step-1;
+        step-2-text: UiStrings.extended-display-share-step-2;
+        refresh-label: UiStrings.extended-display-share-refresh;
+        close-label: MessageStrings.close;
+        copy-address => {
+            return root.lan-mode ? root.lan-copy-text(root.lan-listener-address) : root.copy-local-id();
+        }
+        copy-password => {
+            return root.copy-password(root.displaying-invite ? root.invite-code : root.active-password);
+        }
+        create-temp-password => { root.open-invite(); }
+        refresh-status => { root.refresh-extended-display-share(); }
+        dismissed => { root.extended-display-share-open = false; }
     }
 
     if root.invite-dialog-open: TemporaryPasswordDialog {

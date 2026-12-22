@@ -5,6 +5,7 @@
 
 #include <SDL3/SDL.h>
 #include <display_stream_id.h>
+#include <extended_display_protocol.h>
 #include <openssl/rand.h>
 #include <remote_action.h>
 #include <remote_app_protocol.h>
@@ -1710,6 +1711,15 @@ struct GuiApplication::StreamView {
   int remote_app_pending_resize_w = 0;
   int remote_app_pending_resize_h = 0;
   std::optional<ConfigCenter::StreamWindowSize> pre_remote_app_size;
+  bool extended_display_auto_fullscreen_done = false;
+  bool extended_display_driver_installing = false;
+  uint64_t extended_display_last_revision = UINT64_MAX;
+  ExtendedDisplayState extended_display_last_state = ExtendedDisplayState::idle;
+  int extended_display_applied_width = kDefaultExtendedDisplayWidth;
+  int extended_display_applied_height = kDefaultExtendedDisplayHeight;
+  int extended_display_applied_refresh_rate = kDefaultExtendedDisplayRefreshRate;
+  ExtendedDisplayPlacement extended_display_applied_placement = ExtendedDisplayPlacement::right;
+  bool extended_display_applied_allow_input = true;
   WindowDragState drag;
 #ifndef __OHOS__
   struct FileDrag {
@@ -1874,7 +1884,7 @@ struct GuiApplication::StreamView {
   }
 
   void SaveSize(ConfigCenter& config) {
-    if (position_attempts > 0) return;  // The window closed before its first show.
+    if (position_attempts > 0 || session->extended_display_only_.load()) return;  // The window closed before its first show.
     ObserveWindowState();
     const auto to_save = pre_remote_app_size.value_or(normal_size);
     if (config.SetStreamWindowSize(session->device_preference_key_, to_save) != 0)
@@ -2237,6 +2247,9 @@ struct GuiApplication::StreamView {
         !window->get_service_warning().empty() ||
         !window->get_video_warning().empty() ||
         !window->get_remote_app_status_message().empty() ||
+        (window->get_extended_display_mode() &&
+         window->get_extended_display_state() !=
+             static_cast<int>(ExtendedDisplayState::active)) ||
         window->get_native_display_hint_x() >= 0.0f ||
         drop_error_active;
     MainDirectScanoutInput scanout_in{};
@@ -2535,6 +2548,57 @@ struct GuiApplication::SlintUi {
   slint::Timer timer;
   std::shared_ptr<void> file_dialog_lifetime = std::make_shared<int>(0);
   bool file_dialog_open = false;
+  struct HomeRemoteUpdateState {
+    enum class Phase {
+      Idle = 0,
+      Connecting = 1,
+      Checking = 2,
+      UpToDate = 3,
+      Available = 4,
+      Downloading = 5,
+      Verifying = 6,
+      ReadyForAuth = 7,
+      Installing = 8,
+      Restarting = 9,
+      VerifyingReconnect = 10,
+      Succeeded = 11,
+      Failed = 12,
+    };
+    bool open = false;
+    bool reused_existing_session = false;
+    bool awaiting_lan_password = false;
+    bool check_sent = false;
+    bool waiting_reconnect = false;
+    bool legacy_local_result = false;
+    bool silent_capable = false;
+    bool requires_local_auth = false;
+    std::string target_id;
+    std::string session_id;
+    std::string device_name;
+    bool is_lan = false;
+    std::string lan_address;
+    unsigned lan_port = 0;
+    std::string current_version;
+    std::string latest_version;
+    std::string confirmed_version;
+    std::string error_message;
+    int progress = -1;
+    Phase phase = Phase::Idle;
+    std::chrono::steady_clock::time_point started_at{};
+    std::chrono::steady_clock::time_point connected_at{};
+  } home_remote_update;
+  struct ExtendedDisplayConnectState {
+    bool open = false;
+    std::string target_id;
+    std::string device_name;
+    bool is_lan = false;
+    std::string lan_address;
+    unsigned lan_port = 0;
+    std::string lan_endpoint;
+    int local_match_width = kDefaultExtendedDisplayWidth;
+    int local_match_height = kDefaultExtendedDisplayHeight;
+  } extended_display_connect;
+  ExtendedDisplayCommand pending_lan_extended_display_cmd{};
 #if _WIN32
   struct WindowsPathDialog {
     bool gallery;
@@ -3328,10 +3392,20 @@ void GuiApplication::InitializeUi() {
     const auto ids = ui_->controller_ids;
     for (const auto& id : ids) CloseServerController(id);
   });
+  SetExtendedDisplayStatusCallback(
+      [this](const std::string& remote_id, const ExtendedDisplayStatus&) {
+        slint::invoke_from_event_loop([this, remote_id] {
+          if (exit_ || !ui_) return;
+          if (auto* view = FindStreamView(remote_id)) {
+            SyncStreamExtendedDisplay(*view);
+            view->SyncPresentationModes();
+          }
+        });
+      });
   BindMainCallbacks();
   InitializeSystemTray();
   UpdateLocalization();
-  SyncMainWindow();
+  SyncMainWindow(true);
 }
 
 void GuiApplication::EnsureWallWindow() {
@@ -3365,7 +3439,7 @@ void GuiApplication::EnsureWallWindow() {
   ui_->announcement_version = UINT64_MAX;
   ui_->trusted_device_signature.clear();
   UpdateLocalization();
-  SyncMainWindow();
+  SyncMainWindow(true);
   SyncPlatformDialogs();
 }
 
@@ -3444,6 +3518,7 @@ void GuiApplication::PresentInitialMainWindow() {
   }
   ui_->login_launch_tray.Cancel();
   ui_->main->show();
+  SyncMainWindow(true);
 #if _WIN32
   ConfigureWindowsWindowIcons(ui_->main->window().win32_hwnd());
 #elif defined(__APPLE__)
@@ -3466,6 +3541,7 @@ void GuiApplication::ShowMainWindow(const std::string& activation_token) {
   }
   ui_->main->show();
   ui_->main->window().set_minimized(false);
+  SyncMainWindow(true);
 #if _WIN32
   const HWND window = ui_->main->window().win32_hwnd();
   ConfigureWindowsWindowIcons(window);
@@ -4072,6 +4148,10 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     main->set_lan_connecting(false);
     lan_error_.clear();
     main->set_lan_message("");
+    if (ui_ && ui_->home_remote_update.open &&
+        ui_->home_remote_update.awaiting_lan_password) {
+      DismissHomeRemoteUpdate(false);
+    }
   });
   main->on_lan_connect([this, main](slint::SharedString address,
                               slint::SharedString port,
@@ -4123,6 +4203,54 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
                   .file_transfer = false,
                   .port_forward = false,
                   .remote_app = !gallery});
+      if (lan_connecting_) main->set_lan_key_change("");
+    } catch (const std::exception& error) {
+      lan_error_ = error.what();
+    }
+    main->set_lan_connecting(lan_connecting_ != nullptr);
+    main->set_lan_message(UiText(lan_error_));
+  });
+  main->on_lan_connect_remote_update([this, main](slint::SharedString address,
+                                                  slint::SharedString port,
+                                                  slint::SharedString password,
+                                                  bool remember) {
+    try {
+      const unsigned port_num = lan::ParsePort(std::string(port));
+      const auto res = OpenHeadlessRemoteUpdateSession(
+          ui_->home_remote_update.target_id, std::string(password), remember,
+          /*is_lan=*/true, std::string(address), port_num);
+      if (res.ok) {
+        ui_->home_remote_update.session_id = res.session_id;
+        ui_->home_remote_update.reused_existing_session =
+            res.reused_existing_session;
+        ui_->home_remote_update.awaiting_lan_password = false;
+        ui_->home_remote_update.phase =
+            SlintUi::HomeRemoteUpdateState::Phase::Connecting;
+        ui_->home_remote_update.error_message.clear();
+        if (lan_connecting_) main->set_lan_key_change("");
+        lan_error_.clear();
+      } else {
+        lan_error_ = res.error;
+      }
+    } catch (const std::exception& error) {
+      lan_error_ = error.what();
+    }
+    main->set_lan_connecting(lan_connecting_ != nullptr);
+    main->set_lan_message(UiText(lan_error_));
+  });
+  main->on_lan_connect_extended_display([this, main](slint::SharedString address,
+                                                     slint::SharedString port,
+                                                     slint::SharedString password,
+                                                     bool remember) {
+    const bool gallery = main->get_gallery_mode();
+    try {
+      RemoteSession::StartMode mode{};
+      mode.background = gallery;
+      mode.view_only = false;
+      mode.extended_display = !gallery;
+      mode.extended_display_initial_cmd = ui_->pending_lan_extended_display_cmd;
+      ConnectLan(std::string(address), lan::ParsePort(std::string(port)),
+                 std::string(password), remember, mode);
       if (lan_connecting_) main->set_lan_key_change("");
     } catch (const std::exception& error) {
       lan_error_ = error.what();
@@ -4208,6 +4336,39 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
   main->on_recent_file_transfer(connect_file_transfer);
   main->on_recent_port_forward(connect_port_forward);
   main->on_recent_remote_app(connect_remote_app);
+  main->on_recent_remote_update([this](slint::SharedString id) {
+    StartHomeRemoteUpdate(std::string(id));
+  });
+  main->on_home_remote_update_start_upgrade([this] {
+    TriggerHomeRemoteUpdateUpgrade();
+  });
+  main->on_home_remote_update_open_desktop([this] {
+    PromoteHomeRemoteUpdateToDesktop();
+  });
+  main->on_home_remote_update_retry([this] {
+    RetryHomeRemoteUpdate();
+  });
+  main->on_home_remote_update_dismiss([this] {
+    DismissHomeRemoteUpdate(false);
+  });
+  main->on_recent_extended_display([this](slint::SharedString id) {
+    OpenExtendedDisplayConnectDialog(std::string(id));
+  });
+  main->on_confirm_extended_display_connect(
+      [this](int placement, int resolution_index, int refresh_index,
+             bool allow_input) {
+        ConfirmExtendedDisplayConnect(placement, resolution_index,
+                                      refresh_index, allow_input);
+      });
+  main->on_cancel_extended_display_connect([this] {
+    CancelExtendedDisplayConnect();
+  });
+  main->on_open_extended_display_share([this] {
+    OpenExtendedDisplayShareDialog();
+  });
+  main->on_refresh_extended_display_share([this] {
+    RefreshExtendedDisplayShareStatus();
+  });
   main->on_recent_view_only(
       [this](slint::SharedString id) { ConnectFromUi(std::string(id), true, false); });
   main->on_recent_disconnect([this](slint::SharedString id) {
@@ -4521,6 +4682,13 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
       show_connection_status_window_ = false;
       return;
     }
+    if (ui_ && ui_->home_remote_update.open &&
+        !ui_->home_remote_update.reused_existing_session &&
+        ui_->home_remote_update.session_id == id) {
+      DismissHomeRemoteUpdate(false);
+      show_connection_status_window_ = false;
+      return;
+    }
     DisconnectSession(id);
     re_enter_remote_id_ = true;
     show_connection_status_window_ = false;
@@ -4530,13 +4698,20 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     const auto props = FindRemoteSession(id);
     const auto error = reconnect_errors_.find(id);
     if (error == reconnect_errors_.end() && (!props || !props->join_error_)) return;
-    const auto mode = error != reconnect_errors_.end() ? error->second.mode
+    auto mode = error != reconnect_errors_.end() ? error->second.mode
         : RemoteSession::StartMode{.background = ui_->connection_dialog_gallery,
                                    .view_only = props->view_only_.load(),
                                    .load_saved_password = props->used_saved_password_,
                                    .file_transfer = props->file_transfer_only_.load(),
                                    .port_forward = props->tunnel_only_.load(),
-                                   .remote_app = props->remote_app_only_.load()};
+                                   .remote_app = props->remote_app_only_.load(),
+                                   .remote_update = props->remote_update_only_.load(),
+                                   .extended_display = props->extended_display_only_.load()};
+    if (error == reconnect_errors_.end() && props &&
+        props->extended_display_only_.load()) {
+      std::lock_guard ext_lock(props->extended_display_mutex_);
+      mode.extended_display_initial_cmd = props->extended_display_initial_cmd_;
+    }
     ConnectTo(id, props && !mode.load_saved_password ? props->remote_password_ : "",
               props && props->remember_password_,
               true, mode);
@@ -5108,6 +5283,12 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   });
   const auto close_window = [this, &view] {
     const auto& props = view.session;
+    if (props->extended_display_only_.load()) {
+      const std::string id = props->remote_id_;
+      StopExtendedDisplay(id);
+      DisconnectSession(id);
+      return;
+    }
     if (props->wall_managed_) {
       if (ui_->gallery_control_id.empty() && controlled_remote_id_ == props->remote_id_)
         ReleaseControl();
@@ -5119,6 +5300,65 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       DisconnectSession(props->remote_id_);
     }
   };
+  stream->on_extended_display_change_placement([this, &view](int placement_int) {
+    if (!view.session->extended_display_only_.load() ||
+        !ValidExtendedDisplayPlacement(placement_int)) {
+      return;
+    }
+    const auto placement = static_cast<ExtendedDisplayPlacement>(placement_int);
+    view.extended_display_applied_placement = placement;
+    view.window->set_extended_display_placement(placement_int);
+    UpdateExtendedDisplayLayout(
+        view.session->remote_id_, placement,
+        view.extended_display_applied_width,
+        view.extended_display_applied_height,
+        view.extended_display_applied_refresh_rate,
+        view.extended_display_applied_allow_input);
+  });
+  stream->on_extended_display_toggle_input([this, &view] {
+    if (!view.session->extended_display_only_.load()) return;
+    const bool next_allow = !view.extended_display_applied_allow_input;
+    view.extended_display_applied_allow_input = next_allow;
+    view.session->control_mouse_ = next_allow;
+    view.session->enable_mouse_control_ = next_allow;
+    view.window->set_extended_display_allow_input(next_allow);
+    view.window->set_mouse_control_enabled(next_allow);
+    if (!next_allow && controlled_remote_id_ == view.session->remote_id_) {
+      ReleaseControl(true);
+    }
+    UpdateExtendedDisplayLayout(
+        view.session->remote_id_, view.extended_display_applied_placement,
+        view.extended_display_applied_width,
+        view.extended_display_applied_height,
+        view.extended_display_applied_refresh_rate, next_allow);
+  });
+  stream->on_extended_display_install_driver([this, &view] {
+    if (!view.session->extended_display_only_.load() ||
+        view.extended_display_driver_installing) {
+      return;
+    }
+    view.extended_display_driver_installing = true;
+    RequestExtendedDisplayDriverInstall(view.session->remote_id_);
+    SyncStreamExtendedDisplay(view);
+  });
+  stream->on_extended_display_retry([this, &view] {
+    if (!view.session->extended_display_only_.load()) return;
+    view.extended_display_driver_installing = false;
+    ExtendedDisplayCommand cmd{};
+    {
+      std::lock_guard lock(view.session->extended_display_mutex_);
+      cmd = view.session->extended_display_initial_cmd_;
+    }
+    cmd.action = ExtendedDisplayAction::start;
+    cmd = NormalizeExtendedDisplayCommand(cmd);
+    SendExtendedDisplayCommand(view.session->remote_id_, std::move(cmd));
+    SyncStreamExtendedDisplay(view);
+  });
+  stream->on_extended_display_disconnect([this, &view] {
+    const std::string id = view.session->remote_id_;
+    StopExtendedDisplay(id);
+    DisconnectSession(id);
+  });
   stream->window().on_close_requested([close_window] {
     close_window();
     // The next UI tick detaches the renderer and native chrome before hiding.
@@ -5925,8 +6165,12 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   });
   stream->on_lock_and_disconnect([this, &view] { TryRequestDisconnectLock(view); });
   stream->on_disconnect([this, &view] {
-    if (FindRemoteSession(view.session->remote_id_) == view.session)
+    if (FindRemoteSession(view.session->remote_id_) == view.session) {
+      if (view.session->extended_display_only_.load()) {
+        StopExtendedDisplay(view.session->remote_id_);
+      }
       DisconnectSession(view.session->remote_id_);
+    }
   });
   stream->on_pointer_input([this, &view](slint::PointerEventButton button,
                                         slint::PointerEventKind kind, float x,
@@ -6037,6 +6281,7 @@ void GuiApplication::UpdateTickInterval() {
       (ui_->wall && visible(*ui_->wall)) ||
       !ui_->streams.empty() || !ui_->file_browsers.empty() ||
       !ui_->batch_operations.empty() || show_connection_status_window_ ||
+      ui_->home_remote_update.open ||
       !session_cleanup_tasks_.empty() || !controller_cleanup_tasks_.empty() ||
       connection_peer_cleanup_.valid() || HasActiveSession();
   // Tray actions, instance activation and incoming LAN requests are polled here.
@@ -6480,6 +6725,7 @@ void GuiApplication::Tick() {
   CloseDisconnectedSessions();
   TickRemoteUpdateReconnect();
   UpdateLocalization();
+  SyncHomeRemoteUpdateDialog();
   SyncMainWindow();
   SyncGallery();
   SyncFileTransferSessions();
@@ -6544,7 +6790,9 @@ bool GuiApplication::IdleForUpdate() {
   bool dialog_open = false;
   ui_->ForEachMainWindow([&](auto& window) {
     if (window->get_settings_open() || window->get_update_confirm_open() ||
-        window->get_connection_dialog_open() || window->get_lan_open())
+        window->get_connection_dialog_open() || window->get_lan_open() ||
+        window->get_home_remote_update_open() ||
+        window->get_extended_display_connect_open())
       dialog_open = true;
   });
   if (dialog_open) return false;
@@ -6990,7 +7238,7 @@ void GuiApplication::ManageInvite(bool direct, const std::string& operation, int
   }
 }
 
-void GuiApplication::SyncTemporaryPassword() {
+void GuiApplication::SyncTemporaryPassword(bool sync_ui) {
   const auto& main = ui_->main;
   const bool online = IdConnectionsAllowed() && HasRegistration() && signal_connected_ && client_id_[0];
   const bool direct = main->get_lan_mode();
@@ -7035,6 +7283,7 @@ void GuiApplication::SyncTemporaryPassword() {
     }
   }
   if (query_status) ManageInvite(false, "status");
+  if (!sync_ui) return;
   if (direct && lan_) invite = lan_->invite();
   const int seconds = invite.Remaining();
   const bool available = direct ? LanAvailable() && lan_->listening() : online;
@@ -7403,6 +7652,9 @@ void GuiApplication::UpdateLocalization() {
   for (auto& [_, pf_window] : ui_->port_forwarding_windows)
     pf_window->UpdateLocalization(language);
   ui_->localized_language = language;
+  if (ui_->main->get_extended_display_share_open()) {
+    RefreshExtendedDisplayShareStatus();
+  }
 }
 
 void GuiApplication::SyncAnnouncements() {
@@ -7464,12 +7716,20 @@ void GuiApplication::SyncAnnouncements() {
   });
 }
 
-void GuiApplication::SyncMainWindow() {
+void GuiApplication::SyncMainWindow(bool force) {
   if (!ui_) {
     return;
   }
-  SyncTemporaryPassword();
+  const bool main_visible = ui_->main->window().is_visible();
+  const bool wall_visible = ui_->IsWallVisible();
+  const bool any_visible = force || main_visible || wall_visible;
+  SyncTemporaryPassword(any_visible);
   SyncAnnouncements();
+  const bool signal_online = IdConnectionsAllowed() && signal_connected_.load();
+  const bool signal_reconnecting = signal_connection_indicator_.Update(signal_online);
+  if (!any_visible) {
+    return;
+  }
 #if _WIN32
   ConfigureWindowsWindowIcons(ui_->main->window().win32_hwnd());
   ConfigureWindowsNativeTitlebar(ui_->main);
@@ -7503,7 +7763,6 @@ void GuiApplication::SyncMainWindow() {
     ui_->main->set_password_change_pending(password_change_pending_);
   }
   SyncIpOnlyPolicyUi();
-  const bool signal_online = IdConnectionsAllowed() && signal_connected_.load();
   auto time_status = network_time_;
   bool server_restarting = signal_status_ == MiniRtcSignalServerRestarting;
 #ifdef _WIN32
@@ -7522,7 +7781,6 @@ void GuiApplication::SyncMainWindow() {
   }
 #endif
   const bool identity_rejected = CanRegisterDevice();
-  const bool signal_reconnecting = signal_connection_indicator_.Update(signal_online);
   slint::SharedString time_message;
   if (time_status == NetworkTimeStatus::Pending)
     time_message = UiText(localization::roughtime_pending[localization_language_index_]);
@@ -7651,7 +7909,7 @@ void GuiApplication::SyncMainWindow() {
   const auto is_connected = [this](const std::string& id) {
     const auto props = FindRemoteSession(id);
     return props && props->connection_status_ == MiniRtcConnectionConnected &&
-           !props->closing_;
+           !props->closing_ && !props->remote_update_only_.load();
   };
   const auto preview_size = ui_->recent_preview_resolution.Update(
       gallery::PreviewResolution::Viewport(
@@ -8564,7 +8822,8 @@ void GuiApplication::SyncStreamWindows() {
   {
     std::shared_lock lock(remote_sessions_mutex_);
     for (const auto& [id, session] : remote_sessions_)
-      if (!session->closing_ && session->stream_window_open_ && session->was_connected_)
+      if (!session->closing_ && session->stream_window_open_ &&
+          !session->remote_update_only_.load() && session->was_connected_)
         open.emplace(id, session);
   }
   for (auto it = ui_->streams.begin(); it != ui_->streams.end();) {
@@ -9164,6 +9423,19 @@ void GuiApplication::SyncStreamDisplayTabs(StreamView& view, bool connected) {
   std::vector<slint::SharedString> displays;
   std::vector<slint::SharedString> tab_labels;
   view.tab_displays.clear();
+  if (props->extended_display_only_.load()) {
+    stream->set_display_windows_supported(false);
+#if defined(__APPLE__)
+    stream->set_native_display_hint_x(-1.0f);
+    stream->set_native_display_hint_y(-1.0f);
+    stream->set_native_display_hint_label(-1);
+    stream->set_native_display_tabs(false);
+#endif
+    ui::UpdateModelRows(*view.display_model, std::move(displays));
+    ui::UpdateModelRows(*view.display_tab_model, std::move(tab_labels));
+    stream->set_selected_display(-1);
+    return;
+  }
   int selected = -1;
   std::vector<DisplayInfo> display_info;
   {
@@ -10131,8 +10403,13 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   const bool connected = status == MiniRtcConnectionConnected;
   const RemoteAppSnapshot ra_snap = GetRemoteAppSnapshot(props->remote_id_);
   const auto name = SessionDisplayName(props->remote_id_);
+  const bool extended_display_only = props->extended_display_only_.load();
   auto title = "CrossDeck — " + (name.empty() ? view.endpoint : name + " (" + view.endpoint + ")");
-  if (connected && ra_snap.active) {
+  if (extended_display_only) {
+    const std::string peer_label = name.empty() ? view.endpoint : name;
+    title = "CrossDeck — " + peer_label + " · " +
+            localization::Literal("拓展屏", localization_language_index_);
+  } else if (connected && ra_snap.active) {
     const std::string& app_label =
         !ra_snap.state.title.empty() ? ra_snap.state.title : ra_snap.state.app_name;
     if (!app_label.empty()) {
@@ -10198,7 +10475,8 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
       view.position_attempts = 0;
     if (view.position_attempts == 0) {
       stream->show();
-      if (remote_display_settings_.GetToolbarPreferences(props->device_preference_key_).fullscreen &&
+      if (!extended_display_only &&
+          remote_display_settings_.GetToolbarPreferences(props->device_preference_key_).fullscreen &&
           !view.Fullscreen())
         SetStreamFullscreen(view, true);
     }
@@ -10240,8 +10518,9 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     }
   }
   SyncStreamRemoteApp(view, connected, remote_platform, host_info_received);
-  stream->set_automatic_disconnect_lock(lock_policy == true);
-  stream->set_manual_disconnect_lock(lock_policy == false && !props->view_only_);
+  SyncStreamExtendedDisplay(view);
+  stream->set_automatic_disconnect_lock(!extended_display_only && lock_policy == true);
+  stream->set_manual_disconnect_lock(!extended_display_only && lock_policy == false && !props->view_only_);
   stream->set_other_controllers_connected(other_controllers);
   stream->set_disconnect_lock_pending(lock_pending);
   if (lock_result == true) {
@@ -10253,7 +10532,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     stream->set_disconnect_lock_failed(true);
     stream->invoke_open_disconnect_menu();
   }
-  stream->set_remote_update_visible(remote_update_available);
+  stream->set_remote_update_visible(!extended_display_only && remote_update_available);
   {
     const auto now_tp = std::chrono::steady_clock::now();
     bool ru_supported = false;
@@ -10499,7 +10778,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     stream->set_remote_update_failed(is_failed);
     stream->set_remote_update_succeeded(is_succeeded);
     stream->set_remote_update_reconnecting(reconnecting_here);
-    stream->set_remote_update_toast_visible(show_toast && !toast_text.empty());
+    stream->set_remote_update_toast_visible(!extended_display_only && show_toast && !toast_text.empty());
     stream->set_remote_update_toast_text(UiText(toast_text));
   }
 #ifndef __OHOS__
@@ -10543,10 +10822,14 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
       (ra_snap.active && ra_snap.state.minimized) ||
       (!ra_snap.active && ra_snap.state.closed &&
        !view.remote_app_closed_dismissed);
+  const bool extended_display_suppressing_video =
+      extended_display_only &&
+      stream->get_extended_display_state() !=
+          static_cast<int>(ExtendedDisplayState::active);
   const bool waiting_for_frame =
       status == MiniRtcConnectionConnected &&
       !hevc_timeout && !wayland_share_ended && !stream->get_has_frame() &&
-      !remote_app_suppressing_video;
+      !remote_app_suppressing_video && !extended_display_suppressing_video;
   // Once the peer is connected, the frame-waiting hint replaces the
   // connection status. Keeping these states mutually exclusive also avoids a
   // transient overlap when both properties are synchronized in one tick.
@@ -11774,7 +12057,10 @@ void GuiApplication::SyncFileTransferSessions() {
     std::shared_lock lock(remote_sessions_mutex_);
     sessions.reserve(remote_sessions_.size());
     for (const auto& [_, props] : remote_sessions_) {
-      if (props && !props->closing_) sessions.push_back(props);
+      if (props && !props->closing_ && !props->remote_update_only_.load() &&
+          !props->extended_display_only_.load()) {
+        sessions.push_back(props);
+      }
     }
   }
   std::vector<std::string> to_disconnect;
@@ -11973,7 +12259,10 @@ void GuiApplication::SyncPortForwardingSessions() {
     std::shared_lock lock(remote_sessions_mutex_);
     sessions.reserve(remote_sessions_.size());
     for (const auto& [_, props] : remote_sessions_) {
-      if (props && !props->closing_) sessions.push_back(props);
+      if (props && !props->closing_ && !props->remote_update_only_.load() &&
+          !props->extended_display_only_.load()) {
+        sessions.push_back(props);
+      }
     }
   }
   for (const auto& props : sessions) {
@@ -12081,7 +12370,9 @@ void GuiApplication::PromoteSessionToDesktop(const std::shared_ptr<RemoteSession
   if (!session || session->closing_) return;
   const bool was_file_only = session->file_transfer_only_.exchange(false);
   const bool was_tunnel_only = session->tunnel_only_.exchange(false);
-  const bool was_no_screen_only = was_file_only || was_tunnel_only;
+  const bool was_remote_update_only = session->remote_update_only_.exchange(false);
+  const bool was_no_screen_only =
+      was_file_only || was_tunnel_only || was_remote_update_only;
   session->file_browser_auto_open_ = false;
   session->file_browser_unsupported_prompt_ = false;
   session->file_browser_legacy_fallback_ = false;
@@ -12105,6 +12396,7 @@ void GuiApplication::PromoteSessionToDesktop(const std::shared_ptr<RemoteSession
           true, remote_display_settings_.GetResolutions(session->device_preference_key_));
       info["host_info"]["file_transfer_only"] = false;
       info["host_info"]["tunnel_only"] = false;
+      info["host_info"]["remote_update_only"] = false;
       const auto msg = info.dump();
       if (MiniRtcSendReliableDataFrame(session->peer_, msg.data(), msg.size(),
                                        session->control_data_label_.c_str()) != 0) {
@@ -13448,6 +13740,7 @@ void GuiApplication::SetSessionViewOnly(const std::shared_ptr<RemoteSession>& se
 }
 
 void GuiApplication::ShowStreamWindow(const std::shared_ptr<RemoteSession>& session) {
+  if (!session || session->remote_update_only_.load()) return;
   session->stream_window_open_ = true;
   if (auto* view = FindStreamView(session->remote_id_)) {
     // Let the initial presentation install the display tabs and position the window.
@@ -13581,6 +13874,10 @@ void GuiApplication::DisconnectSession(const std::string& id,
   }
   if (!props) {
     return;
+  }
+  if (props->extended_display_only_.load() && !props->closing_ &&
+      props->connection_status_.load() == MiniRtcConnectionConnected) {
+    StopExtendedDisplay(remote_id);
   }
   ReleaseGamepadForSession(remote_id, /*emit_disconnect=*/true);
   if (controlled_remote_id_ == remote_id || ui_->gallery_control_id == remote_id)
@@ -14316,9 +14613,11 @@ void GuiApplication::TickRemoteUpdateReconnect() {
         }
       }
       if (host_info_ready && remote_update_reconnect_.GetSnapshot(now).attempts > 0) {
+        const bool was_headless = target.remote_update_only;
+        const std::string completed_id = props->remote_id_;
         const auto phase =
             remote_update_reconnect_.OnReconnectedWithVersion(current_ver);
-        remote_update_completed_remote_id_ = props->remote_id_;
+        remote_update_completed_remote_id_ = completed_id;
         remote_update_completed_until_ = now + std::chrono::seconds(12);
         if (phase == RemoteUpdateReconnectTracker::Phase::Succeeded) {
           remote_update_completed_succeeded_ = true;
@@ -14335,6 +14634,24 @@ void GuiApplication::TickRemoteUpdateReconnect() {
                         "已重新连接，被控端当前版本仍为 v{0}。", lang),
                     "{0}", current_ver)
               : localization::Literal("已重新连接至被控端。", lang);
+        }
+        if (ui_ && ui_->home_remote_update.open &&
+            (ui_->home_remote_update.waiting_reconnect ||
+             ui_->home_remote_update.session_id == completed_id)) {
+          auto& hru = ui_->home_remote_update;
+          hru.waiting_reconnect = false;
+          hru.confirmed_version = current_ver;
+          if (!current_ver.empty()) hru.current_version = current_ver;
+          if (phase == RemoteUpdateReconnectTracker::Phase::Succeeded) {
+            hru.phase = SlintUi::HomeRemoteUpdateState::Phase::Succeeded;
+            hru.error_message.clear();
+          } else {
+            hru.phase = SlintUi::HomeRemoteUpdateState::Phase::Failed;
+            hru.error_message = remote_update_completed_message_;
+          }
+        }
+        if (was_headless && props->remote_update_only_.load()) {
+          CloseHeadlessRemoteUpdateSession(completed_id);
         }
         if (remote_update_reconnect_banner_active_) {
           remote_update_reconnect_banner_active_ = false;
@@ -14361,14 +14678,19 @@ void GuiApplication::TickRemoteUpdateReconnect() {
       mode.view_only = target.view_only;
       mode.load_saved_password = target.password.empty();
       mode.remote_app = target.remote_app;
-      LOG_INFO("Remote update auto-reconnect attempt={} target={}",
+      mode.remote_update = target.remote_update_only;
+      LOG_INFO("Remote update auto-reconnect attempt={} target={} headless={}",
                remote_update_reconnect_.GetSnapshot(now).attempts,
-               target.remote_id);
+               target.remote_id, target.remote_update_only);
       if (target.is_lan && !target.lan_address.empty()) {
         ConnectLan(target.lan_address, target.lan_port, target.password,
                    target.remember_password, mode);
         if (lan_connecting_ && !lan_connecting_->key.empty()) {
           remote_update_reconnect_.UpdateSessionId(lan_connecting_->key);
+          if (ui_ && ui_->home_remote_update.open &&
+              ui_->home_remote_update.waiting_reconnect) {
+            ui_->home_remote_update.session_id = lan_connecting_->key;
+          }
         }
       } else {
         ConnectTo(target.remote_id, target.password.c_str(),
@@ -14379,25 +14701,1100 @@ void GuiApplication::TickRemoteUpdateReconnect() {
   }
 
   const auto snap = remote_update_reconnect_.GetSnapshot(now);
+  const bool handled_by_home_dialog =
+      ui_ && ui_->home_remote_update.open &&
+      (snap.remote_update_only || ui_->home_remote_update.waiting_reconnect);
   if (snap.phase == RemoteUpdateReconnectTracker::Phase::TimedOut) {
-    remote_update_reconnect_banner_active_ = true;
-    ui_->main->set_offline_warning(UiText(localization::Literal(
-        "等待被控端重启超时，请稍后手动重连。", lang)));
+    const std::string timeout_msg = localization::Literal(
+        "等待被控端重启超时，请稍后手动重连。", lang);
+    if (handled_by_home_dialog) {
+      ui_->home_remote_update.waiting_reconnect = false;
+      ui_->home_remote_update.phase =
+          SlintUi::HomeRemoteUpdateState::Phase::Failed;
+      ui_->home_remote_update.error_message = timeout_msg;
+    } else {
+      remote_update_reconnect_banner_active_ = true;
+      ui_->main->set_offline_warning(UiText(timeout_msg));
+    }
     remote_update_reconnect_.Cancel();
     return;
   }
 
   const std::string active_id = remote_update_reconnect_.target().remote_id;
-  if (remote_update_reconnect_.Active() && !FindStreamView(active_id)) {
+  if (remote_update_reconnect_.Active() && !FindStreamView(active_id) &&
+      !handled_by_home_dialog) {
     remote_update_reconnect_banner_active_ = true;
     ui_->main->set_offline_warning(UiText(replace_placeholder(
         localization::Literal("被控端正在升级并重启，等待自动重连… ({0}s)", lang),
         "{0}", std::to_string(snap.remaining_seconds))));
   } else if (remote_update_reconnect_banner_active_ &&
-             FindStreamView(active_id)) {
+             (FindStreamView(active_id) || handled_by_home_dialog)) {
     remote_update_reconnect_banner_active_ = false;
     ui_->main->set_offline_warning("");
   }
+}
+
+namespace {
+
+std::string ReplacePlaceholderToken(std::string text, const char* token,
+                                    const std::string& val) {
+  if (const auto pos = text.find(token); pos != std::string::npos) {
+    text.replace(pos, std::strlen(token), val);
+  }
+  return text;
+}
+
+std::string FormatHomeRemoteUpdateReason(const std::string& reason, int lang) {
+  if (reason == "remote_update_disabled") {
+    return localization::Literal("被控端已禁止远程升级。", lang);
+  }
+  if (reason == "portable_build") {
+    return localization::Literal("绿色便携版暂不支持远程自动升级。", lang);
+  }
+  if (reason == "non_interactive_elevation") {
+    return localization::Literal("无图形授权环境暂不支持远程升级。", lang);
+  }
+  if (reason == "already_running") {
+    return localization::Literal("被控端已有升级任务正在进行中。", lang);
+  }
+  if (reason == "unauthorized_session") {
+    return localization::Literal(
+        "当前会话未获远程升级授权，请重试或打开远控桌面。", lang);
+  }
+  if (reason == "unsupported" || reason == "unsupported_build" ||
+      reason == "updater_unavailable") {
+    return localization::Literal(
+        "当前被控端版本暂不支持远程自动升级，请升级至最新版被控端或手动更新。",
+        lang);
+  }
+  if (reason == "lan_unavailable") {
+    return localization::Literal("局域网直连暂不可用，请检查网络设置。", lang);
+  }
+  if (reason == "lan_busy") {
+    return localization::Literal("正在建立另一条局域网连接，请稍后重试。", lang);
+  }
+  if (!reason.empty()) {
+    return ReplacePlaceholderToken(
+        localization::Literal("远程升级失败：{0}", lang), "{0}", reason);
+  }
+  return localization::Literal("远程升级失败，请稍后重试。", lang);
+}
+
+std::string FormatExtendedDisplayReason(const std::string& reason, int lang) {
+  if (reason == kExtendedDisplayReasonUnsupported) {
+    return localization::Literal(
+        "远端宿主机暂不支持拓展屏模式（目前仅支持 Windows 宿主机）。", lang);
+  }
+  if (reason == kExtendedDisplayReasonDriverMissing) {
+    return localization::Literal(
+        "Windows 宿主机尚未安装虚拟显示器驱动（usbmmidd）。", lang);
+  }
+  if (reason == kExtendedDisplayReasonPackageMissing) {
+    return localization::Literal(
+        "Windows 宿主机安装包缺少虚拟显示器驱动组件，请重新安装最新版 CrossDeck。",
+        lang);
+  }
+  if (reason == kExtendedDisplayReasonRequiresElevation) {
+    return localization::Literal(
+        "宿主机当前缺少管理员权限或系统服务，无法直接创建/安装虚拟拓展屏。",
+        lang);
+  }
+  if (reason == kExtendedDisplayReasonPrivacyActive) {
+    return localization::Literal(
+        "宿主机当前已开启隐私屏，无法同时启用拓展屏模式。", lang);
+  }
+  if (reason == kExtendedDisplayReasonLimitReached) {
+    return localization::Literal("宿主机已达到拓展屏数量上限。", lang);
+  }
+  if (reason == kExtendedDisplayReasonInvalidParams) {
+    return localization::Literal(
+        "拓展屏分辨率或刷新率参数不受宿主机支持。", lang);
+  }
+  if (reason == kExtendedDisplayReasonTopologyFailed) {
+    return localization::Literal(
+        "宿主机应用虚拟拓展屏布局失败，请重试或检查显示设置。", lang);
+  }
+  if (reason == kExtendedDisplayReasonProvisionFailed) {
+    return localization::Literal(
+        "宿主机创建虚拟拓展屏失败，请重试。", lang);
+  }
+  if (reason == kExtendedDisplayReasonReleaseFailed) {
+    return localization::Literal("宿主机释放虚拟拓展屏失败。", lang);
+  }
+  if (reason == kExtendedDisplayReasonSessionUnauthorized) {
+    return localization::Literal("当前会话未获得拓展屏操作授权。", lang);
+  }
+  if (reason == kExtendedDisplayReasonBusy) {
+    return localization::Literal(
+        "宿主机正在处理另一项显示变更，请稍后重试。", lang);
+  }
+  if (reason == kExtendedDisplayReasonRebootRequired) {
+    return localization::Literal(
+        "虚拟显示器驱动安装完成，请在 Windows 宿主机重启后再连接拓展屏。",
+        lang);
+  }
+  if (!reason.empty()) {
+    return ReplacePlaceholderToken(
+        localization::Literal("拓展屏操作失败：{0}", lang), "{0}", reason);
+  }
+  return localization::Literal("拓展屏启动失败，请重试。", lang);
+}
+
+bool IsDesktopPlatformForRemoteUpdate(HostPlatform platform) noexcept {
+  return platform != HostPlatform::Android && platform != HostPlatform::IOS &&
+         platform != HostPlatform::HarmonyOS;
+}
+
+}  // namespace
+
+void GuiApplication::StartHomeRemoteUpdate(const std::string& remote_id) {
+  if (!ui_ || server_switching_ || remote_id.empty()) return;
+  if (ui_->home_remote_update.open) {
+    DismissHomeRemoteUpdate(false);
+  }
+  const int lang = localization_language_index_;
+  bool is_lan = remote_id.rfind("lan-", 0) == 0;
+  std::string lan_address;
+  unsigned lan_port = 0;
+  std::string display_name;
+  HostPlatform platform = HostPlatform::Unknown;
+  for (const auto& [_, recent] : recent_connections_) {
+    if (recent.remote_id == remote_id && recent.controller_id.empty()) {
+      display_name = settings_.RecentConnectionDisplayName(recent);
+      platform = recent.platform;
+      if (!recent.lan.address.empty() && recent.lan.port > 0) {
+        is_lan = true;
+        lan_address = recent.lan.address;
+        lan_port = recent.lan.port;
+      }
+      break;
+    }
+  }
+  if (display_name.empty()) {
+    display_name = is_lan && !lan_address.empty()
+        ? lan::FormatEndpoint(lan_address, lan_port)
+        : FormatPeerId(remote_id.c_str());
+  }
+
+  auto& hru = ui_->home_remote_update;
+  hru = {};
+  hru.open = true;
+  hru.target_id = remote_id;
+  hru.device_name = display_name;
+  hru.is_lan = is_lan;
+  hru.lan_address = lan_address;
+  hru.lan_port = lan_port;
+  hru.started_at = std::chrono::steady_clock::now();
+
+  if (!IsDesktopPlatformForRemoteUpdate(platform)) {
+    hru.phase = SlintUi::HomeRemoteUpdateState::Phase::Failed;
+    hru.error_message = localization::Literal(
+        "远程升级仅支持 Windows、macOS 与 Linux 桌面被控端。", lang);
+    SyncHomeRemoteUpdateDialog();
+    return;
+  }
+
+  if (!is_lan && !IdConnectionsAllowed()) {
+    hru.phase = SlintUi::HomeRemoteUpdateState::Phase::Failed;
+    hru.error_message = localization::ip_only_id_disabled[lang];
+    SyncHomeRemoteUpdateDialog();
+    return;
+  }
+
+  const auto res = OpenHeadlessRemoteUpdateSession(
+      remote_id, {}, false, is_lan, lan_address, lan_port);
+  if (res.ok) {
+    hru.session_id = res.session_id;
+    hru.reused_existing_session = res.reused_existing_session;
+    hru.phase = SlintUi::HomeRemoteUpdateState::Phase::Connecting;
+  } else if (is_lan && res.error == "password_required") {
+    hru.awaiting_lan_password = true;
+    hru.phase = SlintUi::HomeRemoteUpdateState::Phase::Connecting;
+    ui_->main->invoke_request_lan_remote_update(
+        UiText(lan::FormatEndpoint(lan_address, lan_port)), "", false);
+  } else {
+    hru.phase = SlintUi::HomeRemoteUpdateState::Phase::Failed;
+    hru.error_message = FormatHomeRemoteUpdateReason(res.error, lang);
+  }
+  SyncHomeRemoteUpdateDialog();
+}
+
+void GuiApplication::RetryHomeRemoteUpdate() {
+  if (!ui_ || !ui_->home_remote_update.open) return;
+  const std::string target_id = ui_->home_remote_update.target_id;
+  if (target_id.empty()) return;
+  auto& hru = ui_->home_remote_update;
+  if (!hru.session_id.empty()) {
+    const auto snap = GetRemoteUpdateSessionSnapshot(hru.session_id);
+    if (snap.connected && snap.host_info_received &&
+        snap.remote_update_supported) {
+      hru.legacy_local_result = false;
+      hru.check_sent = true;
+      hru.error_message.clear();
+      hru.progress = -1;
+      hru.phase = SlintUi::HomeRemoteUpdateState::Phase::Checking;
+      if (!SendRemoteUpdateCommandToSession(hru.session_id,
+                                            RemoteUpdateAction::check_only)) {
+        hru.phase = SlintUi::HomeRemoteUpdateState::Phase::Failed;
+        hru.error_message = localization::Literal(
+            "发送更新检查指令失败，请重试。", localization_language_index_);
+      }
+      SyncHomeRemoteUpdateDialog();
+      return;
+    }
+  }
+  StartHomeRemoteUpdate(target_id);
+}
+
+void GuiApplication::TriggerHomeRemoteUpdateUpgrade() {
+  if (!ui_ || !ui_->home_remote_update.open) return;
+  auto& hru = ui_->home_remote_update;
+  if (hru.session_id.empty()) return;
+  hru.legacy_local_result = false;
+  hru.check_sent = true;
+  hru.error_message.clear();
+  hru.progress = 0;
+  hru.phase = SlintUi::HomeRemoteUpdateState::Phase::Downloading;
+  if (!SendRemoteUpdateCommandToSession(hru.session_id,
+                                        RemoteUpdateAction::start_upgrade)) {
+    hru.phase = SlintUi::HomeRemoteUpdateState::Phase::Failed;
+    hru.progress = -1;
+    hru.error_message = localization::Literal(
+        "远程升级失败，请稍后重试。", localization_language_index_);
+  }
+  SyncHomeRemoteUpdateDialog();
+}
+
+void GuiApplication::PromoteHomeRemoteUpdateToDesktop() {
+  if (!ui_ || !ui_->home_remote_update.open) return;
+  const std::string session_id = ui_->home_remote_update.session_id;
+  if (session_id.empty()) return;
+  auto props = FindRemoteSession(session_id);
+  DismissHomeRemoteUpdate(/*keep_session=*/true);
+  if (props && !props->closing_) {
+    PromoteSessionToDesktop(props);
+  }
+}
+
+void GuiApplication::DismissHomeRemoteUpdate(bool keep_session) {
+  if (!ui_) return;
+  auto& hru = ui_->home_remote_update;
+  if (!keep_session) {
+    if (hru.waiting_reconnect && remote_update_reconnect_.Active() &&
+        remote_update_reconnect_.target().remote_update_only) {
+      remote_update_reconnect_.Cancel();
+    }
+    if (hru.awaiting_lan_password) {
+      if (lan_ && lan_connecting_) lan_->Close(lan_connecting_);
+      lan_connecting_.reset();
+      ui_->main->set_lan_connecting(false);
+      ui_->main->set_lan_open(false);
+    }
+    if (!hru.reused_existing_session && !hru.session_id.empty()) {
+      CloseHeadlessRemoteUpdateSession(hru.session_id);
+      if (connection_dialog_target_ == hru.session_id) {
+        show_connection_status_window_ = false;
+      }
+    }
+  }
+  hru = {};
+  ui_->main->set_home_remote_update_open(false);
+}
+
+void GuiApplication::SyncHomeRemoteUpdateDialog() {
+  if (!ui_) return;
+  auto& hru = ui_->home_remote_update;
+  if (!hru.open) {
+    if (ui_->main->get_home_remote_update_open()) {
+      ui_->main->set_home_remote_update_open(false);
+    }
+    return;
+  }
+
+  using Phase = SlintUi::HomeRemoteUpdateState::Phase;
+  const int lang = localization_language_index_;
+  const auto now = std::chrono::steady_clock::now();
+
+  if (hru.awaiting_lan_password) {
+    if (!ui_->main->get_lan_open() && !lan_connecting_ &&
+        hru.session_id.empty()) {
+      DismissHomeRemoteUpdate(false);
+      return;
+    }
+  } else if (hru.waiting_reconnect) {
+    if (remote_update_reconnect_.Active()) {
+      hru.phase = Phase::VerifyingReconnect;
+      hru.progress = -1;
+    } else if (hru.phase != Phase::Succeeded && hru.phase != Phase::Failed) {
+      hru.waiting_reconnect = false;
+      if (remote_update_completed_succeeded_ &&
+          remote_update_completed_remote_id_ == hru.session_id) {
+        hru.phase = Phase::Succeeded;
+        hru.error_message.clear();
+      } else if (!remote_update_completed_message_.empty() &&
+                 remote_update_completed_remote_id_ == hru.session_id) {
+        hru.phase = Phase::Failed;
+        hru.error_message = remote_update_completed_message_;
+      } else {
+        hru.phase = Phase::Failed;
+        hru.error_message = localization::Literal(
+            "等待被控端重启超时，请稍后手动重连。", lang);
+      }
+    }
+  } else if (!hru.session_id.empty() && hru.phase != Phase::Succeeded &&
+             hru.phase != Phase::Failed) {
+    RemoteUpdateReconnectTracker::Target restart_target{};
+    if (ConsumeRemoteUpdateRestartPending(hru.session_id, &restart_target)) {
+      const auto pre_snap = GetRemoteUpdateSessionSnapshot(hru.session_id);
+      if (!restart_target.previous_version.empty()) {
+        hru.current_version = restart_target.previous_version;
+      }
+      if (!restart_target.expected_version.empty()) {
+        hru.latest_version = restart_target.expected_version;
+      }
+      remote_update_reconnect_.Begin(std::move(restart_target), now);
+      hru.waiting_reconnect = true;
+      hru.phase = Phase::Restarting;
+      hru.progress = -1;
+      if (pre_snap.remote_update_only && pre_snap.legacy_downgraded) {
+        remote_update_reconnect_.OnDisconnected(now);
+        DisconnectSession(hru.session_id,
+                          /*preserve_remote_update_reconnect=*/true);
+      }
+    } else {
+      const auto snap = GetRemoteUpdateSessionSnapshot(hru.session_id);
+      if (!snap.session_exists) {
+        const bool pending_cleanup = pending_reconnects_.count(hru.session_id) > 0;
+        if (remote_update_reconnect_.Active() &&
+            remote_update_reconnect_.Matches(hru.session_id)) {
+          hru.waiting_reconnect = true;
+          hru.phase = Phase::VerifyingReconnect;
+          hru.progress = -1;
+        } else if (auto err_it = reconnect_errors_.find(hru.session_id);
+                   err_it != reconnect_errors_.end()) {
+          hru.phase = Phase::Failed;
+          hru.progress = -1;
+          hru.error_message = localization::Literal(err_it->second.message, lang);
+        } else if (!pending_cleanup && !lan_connecting_) {
+          if (hru.phase != Phase::UpToDate) {
+            hru.phase = Phase::Failed;
+            hru.progress = -1;
+            hru.error_message =
+                localization::Literal("与被控端的连接已断开，请重试。", lang);
+          }
+        }
+      } else {
+        if (!snap.current_version.empty()) {
+          hru.current_version = snap.current_version;
+        }
+        if (!snap.latest_version.empty()) {
+          hru.latest_version = snap.latest_version;
+        }
+        hru.silent_capable = snap.silent_capable;
+        hru.requires_local_auth = snap.requires_local_auth;
+
+        if (!snap.join_error.empty()) {
+          hru.phase = Phase::Failed;
+          hru.progress = -1;
+          hru.error_message =
+              localization::Literal(snap.join_error.c_str(), lang);
+        } else if (snap.password_required) {
+          hru.phase = Phase::Connecting;
+          hru.progress = -1;
+          connection_dialog_target_ = hru.session_id;
+          show_connection_status_window_ = true;
+        } else if (snap.connected) {
+          if (hru.connected_at == std::chrono::steady_clock::time_point{}) {
+            hru.connected_at = now;
+          }
+          if (!snap.host_info_received) {
+            hru.phase = Phase::Checking;
+            hru.progress = -1;
+            if (now - hru.connected_at > std::chrono::seconds(8)) {
+              hru.phase = Phase::Failed;
+              hru.error_message = localization::Literal(
+                  "获取被控端版本信息超时，请重试。", lang);
+            }
+          } else if (!IsDesktopPlatformForRemoteUpdate(snap.remote_platform)) {
+            hru.phase = Phase::Failed;
+            hru.progress = -1;
+            hru.error_message = localization::Literal(
+                "远程升级仅支持 Windows、macOS 与 Linux 桌面被控端。", lang);
+          } else if (!snap.remote_update_supported) {
+            bool local_up_to_date = false;
+            if (!hru.current_version.empty() && update_checker_ &&
+                update_checker_->latest()) {
+              local_up_to_date =
+                  !AvailableAppUpdate(hru.current_version,
+                                      *update_checker_->latest())
+                       .has_value();
+            }
+            if (local_up_to_date) {
+              hru.phase = Phase::UpToDate;
+              hru.progress = -1;
+            } else {
+              hru.phase = Phase::Failed;
+              hru.progress = -1;
+              hru.error_message =
+                  !snap.reason.empty()
+                      ? FormatHomeRemoteUpdateReason(snap.reason, lang)
+                      : localization::Literal(
+                            "当前被控端版本暂不支持远程自动升级，请升级至最新版被控端或手动更新。",
+                            lang);
+            }
+          } else {
+            if (!hru.check_sent) {
+              const bool already_in_progress =
+                  snap.stage == RemoteUpdateStage::downloading ||
+                  snap.stage == RemoteUpdateStage::verifying ||
+                  snap.stage == RemoteUpdateStage::ready_for_auth ||
+                  snap.stage == RemoteUpdateStage::installing ||
+                  snap.stage == RemoteUpdateStage::restarting;
+              if (already_in_progress) {
+                hru.check_sent = true;
+              } else if (!snap.supports_headless_remote_update &&
+                         snap.remote_update_only) {
+                if (update_checker_ && update_checker_->latest() &&
+                    !hru.current_version.empty()) {
+                  hru.check_sent = true;
+                  hru.legacy_local_result = true;
+                  if (AvailableAppUpdate(hru.current_version,
+                                         *update_checker_->latest())
+                          .has_value()) {
+                    hru.latest_version = update_checker_->latest()->version;
+                    hru.phase = Phase::Available;
+                  } else {
+                    hru.phase = Phase::UpToDate;
+                  }
+                } else {
+                  hru.phase = Phase::Checking;
+                  if (update_checker_ &&
+                      update_checker_->status() == UpdateChecker::Status::Idle) {
+                    update_checker_->RequestCheck();
+                  }
+                  if (now - hru.connected_at > std::chrono::seconds(4)) {
+                    hru.check_sent = true;
+                    if (!SendRemoteUpdateCommandToSession(
+                            hru.session_id, RemoteUpdateAction::check_only)) {
+                      hru.phase = Phase::Failed;
+                      hru.error_message = localization::Literal(
+                          "无法从本机获取最新版本清单，点击「重试」可直接通过被控端检查更新。",
+                          lang);
+                    }
+                  }
+                }
+              } else {
+                hru.check_sent = true;
+                hru.phase = Phase::Checking;
+                if (!SendRemoteUpdateCommandToSession(
+                        hru.session_id, RemoteUpdateAction::check_only)) {
+                  hru.phase = Phase::Failed;
+                  hru.error_message = localization::Literal(
+                      "发送更新检查指令失败，请重试。", lang);
+                }
+              }
+            }
+            if (hru.check_sent && !hru.legacy_local_result &&
+                hru.phase != Phase::Failed) {
+              switch (snap.stage) {
+                case RemoteUpdateStage::checking:
+                  hru.phase = Phase::Checking;
+                  hru.progress = -1;
+                  break;
+                case RemoteUpdateStage::up_to_date:
+                  hru.phase = Phase::UpToDate;
+                  hru.progress = -1;
+                  break;
+                case RemoteUpdateStage::available:
+                  hru.phase = Phase::Available;
+                  hru.progress = -1;
+                  break;
+                case RemoteUpdateStage::downloading:
+                  hru.phase = Phase::Downloading;
+                  hru.progress = (std::clamp)(snap.download_percent, 0, 100);
+                  break;
+                case RemoteUpdateStage::verifying:
+                  hru.phase = Phase::Verifying;
+                  hru.progress = 100;
+                  break;
+                case RemoteUpdateStage::ready_for_auth:
+                  hru.phase = Phase::ReadyForAuth;
+                  hru.progress = -1;
+                  break;
+                case RemoteUpdateStage::installing:
+                  hru.phase = Phase::Installing;
+                  hru.progress = -1;
+                  break;
+                case RemoteUpdateStage::restarting:
+                  hru.phase = Phase::Restarting;
+                  hru.progress = -1;
+                  break;
+                case RemoteUpdateStage::failed:
+                  hru.phase = Phase::Failed;
+                  hru.progress = -1;
+                  hru.error_message =
+                      FormatHomeRemoteUpdateReason(snap.reason, lang);
+                  break;
+                case RemoteUpdateStage::idle:
+                default:
+                  break;
+              }
+            }
+          }
+        } else if (!snap.connecting &&
+                   now - hru.started_at > std::chrono::milliseconds(300)) {
+          if (remote_update_reconnect_.Active() &&
+              remote_update_reconnect_.Matches(hru.session_id)) {
+            hru.waiting_reconnect = true;
+            hru.phase = Phase::VerifyingReconnect;
+            hru.progress = -1;
+          } else if (hru.phase != Phase::UpToDate) {
+            auto props = FindRemoteSession(hru.session_id);
+            const auto st = props ? props->connection_status_.load()
+                                  : MiniRtcConnectionFailed;
+            if (st != MiniRtcConnectionConnecting &&
+                st != MiniRtcConnectionGathering) {
+              hru.phase = Phase::Failed;
+              hru.progress = -1;
+              hru.error_message = ConnectionStatusText(st, lang);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  std::string version_text;
+  if (!hru.current_version.empty() && !hru.latest_version.empty() &&
+      hru.current_version != hru.latest_version &&
+      hru.phase != Phase::UpToDate && hru.phase != Phase::Succeeded) {
+    version_text = "v" + hru.current_version + "  →  v" + hru.latest_version;
+  } else if (!hru.confirmed_version.empty()) {
+    version_text = ReplacePlaceholderToken(
+        localization::Literal("当前版本：v{0}", lang), "{0}",
+        hru.confirmed_version);
+  } else if (!hru.current_version.empty()) {
+    version_text = ReplacePlaceholderToken(
+        localization::Literal("当前版本：v{0}", lang), "{0}",
+        hru.current_version);
+  }
+
+  std::string status_text;
+  std::string detail_text;
+  switch (hru.phase) {
+    case Phase::Connecting:
+      status_text = localization::Literal("正在无画面连接被控端…", lang);
+      detail_text = hru.reused_existing_session
+          ? localization::Literal("复用当前活跃连接，关闭此窗口不会断开原有会话。", lang)
+          : localization::Literal("全程不开启远程画面与音视频采集。", lang);
+      break;
+    case Phase::Checking:
+      status_text = localization::Literal("正在检查被控端可用更新…", lang);
+      break;
+    case Phase::UpToDate:
+      status_text = !hru.current_version.empty()
+          ? ReplacePlaceholderToken(
+                localization::Literal("被控端已是最新版本 (v{0})。", lang),
+                "{0}", hru.current_version)
+          : localization::Literal("被控端已是最新版本。", lang);
+      if (hru.reused_existing_session) {
+        detail_text = localization::Literal(
+            "复用当前活跃连接，关闭此窗口不会断开原有会话。", lang);
+      }
+      break;
+    case Phase::Available:
+      status_text = !hru.latest_version.empty()
+          ? ReplacePlaceholderToken(
+                localization::Literal("发现新版本 v{0}，点击即可开始升级。", lang),
+                "{0}", hru.latest_version)
+          : localization::Literal("发现可用新版本，点击即可开始升级。", lang);
+      detail_text = (hru.silent_capable && !hru.requires_local_auth)
+          ? localization::Literal(
+                "被控端支持后台静默升级，安装完成后将自动重启，控制端会自动重连。",
+                lang)
+          : localization::Literal(
+                "被控端将先在后台下载并验签更新包，安装时需要在远端桌面确认系统管理员授权。",
+                lang);
+      break;
+    case Phase::Downloading:
+      status_text = ReplacePlaceholderToken(
+          localization::Literal("正在下载被控端更新包… {0}%", lang), "{0}",
+          std::to_string((std::clamp)(hru.progress, 0, 100)));
+      break;
+    case Phase::Verifying:
+      status_text = localization::Literal("正在校验更新包签名与完整性…", lang);
+      break;
+    case Phase::ReadyForAuth:
+      status_text = localization::Literal(
+          "更新包已验签就绪，请在远端桌面确认系统管理员授权以继续安装。",
+          lang);
+      detail_text = localization::Literal(
+          "点击下方按钮可直接打开远控桌面以完成授权确认。", lang);
+      break;
+    case Phase::Installing:
+      status_text = localization::Literal("被控端正在静默安装更新…", lang);
+      break;
+    case Phase::Restarting:
+      status_text = localization::Literal(
+          "被控端正在升级并重启，等待自动重连…", lang);
+      detail_text = localization::Literal(
+          "将在后台无画面回连验证新版本，验证完成后自动断开临时连接。", lang);
+      break;
+    case Phase::VerifyingReconnect: {
+      const auto rsnap = remote_update_reconnect_.GetSnapshot(now);
+      status_text = ReplacePlaceholderToken(
+          localization::Literal("被控端正在升级并重启，等待自动重连… ({0}s)", lang),
+          "{0}", std::to_string(rsnap.remaining_seconds));
+      detail_text = hru.reused_existing_session
+          ? localization::Literal("正在重新连接以验证新版本…", lang)
+          : localization::Literal(
+                "将在后台无画面回连验证新版本，验证完成后自动断开临时连接。",
+                lang);
+      break;
+    }
+    case Phase::Succeeded:
+      status_text = !hru.confirmed_version.empty()
+          ? ReplacePlaceholderToken(
+                localization::Literal("被控端已成功升级至 v{0}！", lang),
+                "{0}", hru.confirmed_version)
+          : localization::Literal("被控端已成功完成远程升级。", lang);
+      if (!hru.reused_existing_session) {
+        detail_text = localization::Literal("临时升级会话已自动断开。", lang);
+      }
+      break;
+    case Phase::Failed:
+      status_text = !hru.error_message.empty()
+          ? hru.error_message
+          : localization::Literal("远程升级失败，请稍后重试。", lang);
+      break;
+    case Phase::Idle:
+    default:
+      break;
+  }
+
+  const bool busy =
+      hru.phase == Phase::Connecting || hru.phase == Phase::Checking ||
+      hru.phase == Phase::Downloading || hru.phase == Phase::Verifying ||
+      hru.phase == Phase::Installing || hru.phase == Phase::Restarting ||
+      hru.phase == Phase::VerifyingReconnect;
+
+  ui_->main->set_home_remote_update_open(true);
+  ui_->main->set_home_remote_update_device_name(UiText(hru.device_name));
+  ui_->main->set_home_remote_update_phase(static_cast<int>(hru.phase));
+  ui_->main->set_home_remote_update_version_text(UiText(version_text));
+  ui_->main->set_home_remote_update_status_text(UiText(status_text));
+  ui_->main->set_home_remote_update_detail_text(UiText(detail_text));
+  ui_->main->set_home_remote_update_progress(hru.progress);
+  ui_->main->set_home_remote_update_can_upgrade(hru.phase == Phase::Available);
+  ui_->main->set_home_remote_update_can_open_desktop(
+      hru.phase == Phase::ReadyForAuth);
+  ui_->main->set_home_remote_update_can_retry(hru.phase == Phase::Failed);
+  ui_->main->set_home_remote_update_busy(busy);
+}
+
+void GuiApplication::OpenExtendedDisplayConnectDialog(
+    const std::string& remote_id) {
+  if (!ui_ || server_switching_ || remote_id.empty()) return;
+  const int lang = localization_language_index_;
+  auto& dlg = ui_->extended_display_connect;
+  dlg = {};
+  dlg.open = true;
+  dlg.target_id = remote_id;
+  dlg.is_lan = remote_id.rfind("lan-", 0) == 0;
+  for (const auto& [_, recent] : recent_connections_) {
+    if (recent.remote_id == remote_id && recent.controller_id.empty()) {
+      dlg.device_name = settings_.RecentConnectionDisplayName(recent);
+      if (!recent.lan.address.empty() && recent.lan.port > 0) {
+        dlg.is_lan = true;
+        dlg.lan_address = recent.lan.address;
+        dlg.lan_port = recent.lan.port;
+        dlg.lan_endpoint =
+            lan::FormatEndpoint(recent.lan.address, recent.lan.port);
+      }
+      break;
+    }
+  }
+  if (dlg.device_name.empty()) {
+    dlg.device_name = !dlg.lan_endpoint.empty()
+        ? dlg.lan_endpoint
+        : FormatPeerId(remote_id.c_str());
+  }
+
+  DisplayResolution matched{kDefaultExtendedDisplayWidth,
+                            kDefaultExtendedDisplayHeight};
+  const SDL_DisplayID display =
+      window_work_area::DisplayOf(ui_->main->window());
+  if (const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(display)) {
+    const auto candidate =
+        ComputeLocalMatchResolution(mode->w, mode->h, mode->pixel_density);
+    if (ValidDisplayResolution(candidate)) {
+      matched = candidate;
+    }
+  }
+  NormalizeExtendedDisplayResolution(matched.width, matched.height,
+                                     &dlg.local_match_width,
+                                     &dlg.local_match_height);
+
+  const std::string auto_label =
+      localization::Literal("匹配本机", lang) + " (" +
+      std::to_string(dlg.local_match_width) + "×" +
+      std::to_string(dlg.local_match_height) + ")";
+  std::vector<slint::SharedString> res_options{
+      UiText(auto_label),
+      UiText("1920 × 1080"),
+      UiText("2560 × 1440"),
+      UiText("2560 × 1600"),
+      UiText("3840 × 2160"),
+  };
+
+  ui_->main->set_extended_display_connect_device_name(UiText(dlg.device_name));
+  ui_->main->set_extended_display_resolution_options(
+      std::make_shared<slint::VectorModel<slint::SharedString>>(
+          std::move(res_options)));
+  ui_->main->set_extended_display_connect_placement(
+      static_cast<int>(ExtendedDisplayPlacement::right));
+  ui_->main->set_extended_display_connect_resolution_index(0);
+  ui_->main->set_extended_display_connect_refresh_index(0);
+  ui_->main->set_extended_display_connect_allow_input(true);
+  ui_->main->set_extended_display_connect_error("");
+  ui_->main->set_extended_display_connect_open(true);
+}
+
+void GuiApplication::ConfirmExtendedDisplayConnect(int placement,
+                                                   int resolution_index,
+                                                   int refresh_index,
+                                                   bool allow_input) {
+  if (!ui_ || !ui_->extended_display_connect.open) return;
+  const int lang = localization_language_index_;
+  const auto dlg = ui_->extended_display_connect;
+
+  ExtendedDisplayCommand cmd{};
+  cmd.action = ExtendedDisplayAction::start;
+  cmd.placement = ValidExtendedDisplayPlacement(placement)
+      ? static_cast<ExtendedDisplayPlacement>(placement)
+      : ExtendedDisplayPlacement::right;
+  switch (resolution_index) {
+    case 1:
+      cmd.width = 1920;
+      cmd.height = 1080;
+      break;
+    case 2:
+      cmd.width = 2560;
+      cmd.height = 1440;
+      break;
+    case 3:
+      cmd.width = 2560;
+      cmd.height = 1600;
+      break;
+    case 4:
+      cmd.width = 3840;
+      cmd.height = 2160;
+      break;
+    case 0:
+    default:
+      cmd.width = dlg.local_match_width;
+      cmd.height = dlg.local_match_height;
+      break;
+  }
+  switch (refresh_index) {
+    case 1:
+      cmd.refresh_rate = 90;
+      break;
+    case 2:
+      cmd.refresh_rate = 120;
+      break;
+    case 0:
+    default:
+      cmd.refresh_rate = 60;
+      break;
+  }
+  cmd.allow_input = allow_input;
+  cmd = NormalizeExtendedDisplayCommand(cmd);
+
+  if (dlg.is_lan) {
+    if (!LanAvailable() || dlg.lan_endpoint.empty()) {
+      ui_->main->set_extended_display_connect_error(
+          UiText(localization::Literal("局域网直连暂不可用，请检查网络设置。", lang)));
+      return;
+    }
+    if (auto existing = FindActiveSessionForDevice(
+            dlg.target_id, dlg.lan_address, dlg.lan_port);
+        existing && !existing->closing_) {
+      if (existing->extended_display_only_.load()) {
+        CancelExtendedDisplayConnect();
+        if (existing->connection_established_) {
+          SendExtendedDisplayCommand(existing->remote_id_, cmd);
+        }
+        ShowStreamWindow(existing);
+        return;
+      }
+      ui_->main->set_extended_display_connect_error(UiText(localization::Literal(
+          "当前已有活跃连接，请先断开后再连接拓展屏。", lang)));
+      return;
+    }
+    ui_->pending_lan_extended_display_cmd = cmd;
+    CancelExtendedDisplayConnect();
+    ui_->main->invoke_request_lan_extended_display(UiText(dlg.lan_endpoint), "",
+                                                   false);
+    return;
+  }
+
+  if (!IdConnectionsAllowed()) {
+    ui_->main->set_extended_display_connect_error(
+        UiText(localization::ip_only_id_disabled[lang]));
+    return;
+  }
+  const std::string compact_id = CompactPeerId(dlg.target_id);
+  if (!gallery::Workspace::ValidId(compact_id)) {
+    ui_->main->set_extended_display_connect_error(
+        UiText(localization::Literal("请输入有效的 9 位设备 ID", lang)));
+    return;
+  }
+  if (auto existing = FindActiveSessionForDevice(compact_id);
+      existing && !existing->closing_) {
+    if (existing->extended_display_only_.load()) {
+      CancelExtendedDisplayConnect();
+      if (existing->connection_established_) {
+        SendExtendedDisplayCommand(existing->remote_id_, cmd);
+      }
+      ShowStreamWindow(existing);
+      return;
+    }
+    ui_->main->set_extended_display_connect_error(UiText(localization::Literal(
+        "当前已有活跃连接，请先断开后再连接拓展屏。", lang)));
+    return;
+  }
+
+  CancelExtendedDisplayConnect();
+  RemoteSession::StartMode mode{};
+  mode.load_saved_password = true;
+  mode.extended_display = true;
+  mode.extended_display_initial_cmd = cmd;
+  ConnectTo(compact_id, "", false, false, mode);
+}
+
+void GuiApplication::CancelExtendedDisplayConnect() {
+  if (!ui_) return;
+  ui_->extended_display_connect = {};
+  ui_->main->set_extended_display_connect_error("");
+  ui_->main->set_extended_display_connect_open(false);
+}
+
+void GuiApplication::OpenExtendedDisplayShareDialog() {
+  if (!ui_) return;
+  RefreshExtendedDisplayShareStatus();
+  ui_->main->set_extended_display_share_open(true);
+}
+
+void GuiApplication::RefreshExtendedDisplayShareStatus() {
+  if (!ui_) return;
+  const int lang = localization_language_index_;
+  const auto cap = QueryHostExtendedDisplayCapability();
+  bool ready = false;
+  bool warning = false;
+  std::string title;
+  std::string detail;
+  if (!cap.supported) {
+    title = localization::Literal("当前平台暂不支持作为拓展屏宿主机", lang);
+    detail = localization::Literal(
+        "当前拓展屏宿主机仅支持 Windows 电脑；本机仍可通过设备卡片三点菜单作为副屏连接其他 Windows 宿主机。",
+        lang);
+  } else if (cap.driver_ready && cap.can_provision_now) {
+    ready = true;
+    title = localization::Literal("本机已就绪，可接收拓展屏连接", lang);
+    detail = localization::Literal(
+        "虚拟显示器驱动与权限均已就绪，另一台设备连接后即可立即扩展本机桌面。",
+        lang);
+  } else if (cap.driver_ready && cap.requires_elevation) {
+    warning = true;
+    title = localization::Literal("需要宿主机管理员权限", lang);
+    detail = localization::Literal(
+        "虚拟显示器驱动已安装，但创建拓展屏需要管理员权限或先在设置中安装 CrossDeck 系统服务。",
+        lang);
+  } else if (cap.package_available) {
+    warning = true;
+    title = localization::Literal("宿主机缺少虚拟显示器驱动", lang);
+    detail = localization::Literal(
+        "尚未安装虚拟显示器驱动（usbmmidd）。另一台设备连接拓展屏时可点击「一键在宿主机安装虚拟屏驱动」自动安装。",
+        lang);
+  } else {
+    warning = true;
+    title = localization::Literal("宿主机缺少虚拟显示器驱动", lang);
+    detail = localization::Literal(
+        "Windows 宿主机安装包缺少虚拟显示器驱动组件，请重新安装最新版 CrossDeck。",
+        lang);
+  }
+  ui_->main->set_extended_display_share_supported(cap.supported);
+  ui_->main->set_extended_display_share_ready(ready);
+  ui_->main->set_extended_display_share_warning(warning);
+  ui_->main->set_extended_display_share_status_title(UiText(title));
+  ui_->main->set_extended_display_share_status_detail(UiText(detail));
+}
+
+void GuiApplication::SyncStreamExtendedDisplay(StreamView& view) {
+  auto& stream = view.window;
+  const auto& props = view.session;
+  const bool ext_mode = props->extended_display_only_.load();
+  stream->set_extended_display_mode(ext_mode);
+  if (!ext_mode) {
+    return;
+  }
+
+  const int lang = localization_language_index_;
+  const auto snap = GetExtendedDisplaySnapshot(props->remote_id_);
+  ExtendedDisplayCommand initial_cmd{};
+  {
+    std::lock_guard lock(props->extended_display_mutex_);
+    initial_cmd = props->extended_display_initial_cmd_;
+  }
+  const bool revision_changed =
+      snap.revision != view.extended_display_last_revision;
+  if (revision_changed) {
+    view.extended_display_last_revision = snap.revision;
+    const bool was_installing = view.extended_display_driver_installing;
+    if (snap.status.state != ExtendedDisplayState::provisioning) {
+      view.extended_display_driver_installing = false;
+    }
+    const bool auto_start_after_install =
+        was_installing && snap.status_received &&
+        snap.status.state == ExtendedDisplayState::idle &&
+        snap.status.reason.empty();
+    if (snap.status_received &&
+        snap.status.state != ExtendedDisplayState::idle) {
+      view.extended_display_applied_placement = snap.status.placement;
+      if (snap.status.applied_width > 0) {
+        view.extended_display_applied_width = snap.status.applied_width;
+      }
+      if (snap.status.applied_height > 0) {
+        view.extended_display_applied_height = snap.status.applied_height;
+      }
+      if (snap.status.refresh_rate > 0) {
+        view.extended_display_applied_refresh_rate = snap.status.refresh_rate;
+      }
+      view.extended_display_applied_allow_input = snap.status.allow_input;
+      props->control_mouse_ = snap.status.allow_input;
+      props->enable_mouse_control_ = snap.status.allow_input;
+    } else if (!snap.status_received || auto_start_after_install) {
+      view.extended_display_applied_placement = initial_cmd.placement;
+      view.extended_display_applied_width =
+          initial_cmd.width > 0 ? initial_cmd.width : kDefaultExtendedDisplayWidth;
+      view.extended_display_applied_height =
+          initial_cmd.height > 0 ? initial_cmd.height : kDefaultExtendedDisplayHeight;
+      view.extended_display_applied_refresh_rate =
+          initial_cmd.refresh_rate > 0 ? initial_cmd.refresh_rate
+                                       : kDefaultExtendedDisplayRefreshRate;
+      view.extended_display_applied_allow_input = initial_cmd.allow_input;
+    }
+    if (auto_start_after_install) {
+      ExtendedDisplayCommand start_cmd = initial_cmd;
+      start_cmd.action = ExtendedDisplayAction::start;
+      start_cmd = NormalizeExtendedDisplayCommand(start_cmd);
+      SendExtendedDisplayCommand(props->remote_id_, start_cmd);
+    }
+  }
+
+  const ExtendedDisplayState state = snap.status_received
+      ? snap.status.state
+      : ExtendedDisplayState::provisioning;
+  const ExtendedDisplayPlacement placement =
+      view.extended_display_applied_placement;
+  const int width = view.extended_display_applied_width;
+  const int height = view.extended_display_applied_height;
+  const int refresh_rate = view.extended_display_applied_refresh_rate;
+  const bool allow_input = view.extended_display_applied_allow_input;
+  view.extended_display_last_state = state;
+
+  const std::string spec = std::to_string(width) + "×" +
+                           std::to_string(height) + " · " +
+                           std::to_string(refresh_rate) + " Hz";
+
+  std::string status_title;
+  std::string status_message;
+  bool can_install_driver = false;
+  bool can_retry = false;
+
+  switch (state) {
+    case ExtendedDisplayState::active:
+      if (view.position_attempts == 0 &&
+          !view.extended_display_auto_fullscreen_done) {
+        view.extended_display_auto_fullscreen_done = true;
+        if (!view.Fullscreen()) {
+          SetStreamFullscreen(view, true);
+        }
+      }
+      break;
+    case ExtendedDisplayState::driver_missing:
+      status_title = localization::Literal("宿主机缺少虚拟显示器驱动", lang);
+      status_message = view.extended_display_driver_installing
+          ? localization::Literal("正在请求宿主机安装虚拟显示器驱动…", lang)
+          : localization::Literal(
+                "Windows 宿主机尚未安装虚拟显示器驱动（usbmmidd）。", lang) +
+                "\n" +
+                localization::Literal(
+                    "点击下方按钮将请求 Windows 宿主机自动安装虚拟显示器驱动（若未安装系统服务，宿主机端可能会弹出 UAC 授权提示）。",
+                    lang);
+      can_install_driver = true;
+      can_retry = true;
+      break;
+    case ExtendedDisplayState::requires_elevation:
+      status_title = localization::Literal("需要宿主机管理员权限", lang);
+      status_message = view.extended_display_driver_installing
+          ? localization::Literal("正在请求宿主机安装虚拟显示器驱动…", lang)
+          : localization::Literal(
+                "宿主机当前缺少管理员权限或系统服务，无法直接创建/安装虚拟拓展屏。",
+                lang) +
+                "\n" +
+                localization::Literal(
+                    "可点击下方按钮尝试在宿主机提权安装驱动，或在宿主机端安装 CrossDeck 系统服务后重试。",
+                    lang);
+      can_install_driver = true;
+      can_retry = true;
+      break;
+    case ExtendedDisplayState::stopping:
+      status_title = localization::Literal("正在退出拓展屏…", lang);
+      status_message = localization::Literal(
+          "正在通知宿主机安全回收虚拟显示器…", lang);
+      break;
+    case ExtendedDisplayState::failed:
+      status_title =
+          snap.status.reason == kExtendedDisplayReasonUnsupported
+              ? localization::Literal("宿主机不支持拓展屏", lang)
+              : localization::Literal("拓展屏启动失败", lang);
+      status_message = FormatExtendedDisplayReason(snap.status.reason, lang);
+      can_retry = snap.status.reason != kExtendedDisplayReasonUnsupported &&
+                  snap.status.reason != kExtendedDisplayReasonPackageMissing &&
+                  snap.status.reason != kExtendedDisplayReasonRebootRequired;
+      break;
+    case ExtendedDisplayState::idle:
+      status_title = localization::Literal("正在创建 Windows 虚拟拓展屏…", lang);
+      status_message = view.extended_display_driver_installing
+          ? localization::Literal("正在请求宿主机安装虚拟显示器驱动…", lang)
+          : localization::Literal(
+                "正在配置虚拟拓展屏分辨率与桌面排列，完成后将自动进入全屏显示。",
+                lang);
+      can_retry = !view.extended_display_driver_installing;
+      break;
+    case ExtendedDisplayState::provisioning:
+    default:
+      status_title = localization::Literal("正在创建 Windows 虚拟拓展屏…", lang);
+      status_message = view.extended_display_driver_installing
+          ? localization::Literal("正在请求宿主机安装虚拟显示器驱动…", lang)
+          : localization::Literal(
+                "正在配置虚拟拓展屏分辨率与桌面排列，完成后将自动进入全屏显示。",
+                lang);
+      break;
+  }
+
+  stream->set_extended_display_state(static_cast<int>(state));
+  stream->set_extended_display_placement(static_cast<int>(placement));
+  stream->set_extended_display_spec(UiText(spec));
+  stream->set_extended_display_allow_input(allow_input);
+  stream->set_extended_display_status_title(UiText(status_title));
+  stream->set_extended_display_status_message(UiText(status_message));
+  stream->set_extended_display_can_install_driver(can_install_driver);
+  stream->set_extended_display_driver_installing(
+      view.extended_display_driver_installing);
+  stream->set_extended_display_can_retry(can_retry);
 }
 
 bool GuiApplication::EnterGameMouseLock(StreamView& view) {
@@ -17234,6 +18631,7 @@ void GuiApplication::SyncGallery() {
 }
 
 void GuiApplication::Cleanup() {
+  SetExtendedDisplayStatusCallback({});
   drain_keyboard_.reset();
   // Deactivate queued presentation work before sessions/renderers are released.
   // This covers every platform: the wakeup may be invoked from a decoder thread

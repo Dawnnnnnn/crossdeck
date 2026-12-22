@@ -72,17 +72,15 @@ class TaskQueueLockFree {
   }
 
   void Stop() {
-    bool expected = false;
-    if (!stop_flag_.compare_exchange_strong(expected, true)) {
-      return;
-    }
-
-    cond_var_.notify_all();
-
     std::vector<std::thread> workers_to_join;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      if (stop_flag_.load(std::memory_order_relaxed)) {
+        return;
+      }
+      stop_flag_.store(true, std::memory_order_release);
       workers_to_join.swap(workers_);
+      cond_var_.notify_all();
     }
 
     for (std::thread& worker : workers_to_join) {
@@ -90,6 +88,14 @@ class TaskQueueLockFree {
         worker.join();
       }
     }
+
+    // Drain any queued closures so captured frames or native handles are
+    // destroyed before Stop() returns.
+    TaskItem leftover;
+    while (task_queue_.try_dequeue(leftover)) {
+      leftover.task = nullptr;
+    }
+    pending_tasks_.store(0, std::memory_order_release);
   }
 
   int PendingTasks() const {
@@ -131,7 +137,8 @@ class TaskQueueLockFree {
     }
     TaskItem item;
     while (true) {
-      while (task_queue_.try_dequeue(item)) {
+      while (!stop_flag_.load(std::memory_order_acquire) &&
+             task_queue_.try_dequeue(item)) {
         // A successful dequeue must always reduce the pending count.
         pending_tasks_.fetch_sub(1, std::memory_order_acq_rel);
 
@@ -186,15 +193,18 @@ class TaskQueueLockFree {
                       task_name_);
           }
         }
+        // Release captured resources immediately rather than retaining them
+        // while the worker thread sleeps waiting for the next task.
+        item.task = nullptr;
       }
 
       std::unique_lock<std::mutex> lock(mutex_);
       cond_var_.wait(lock, [this] {
-        return stop_flag_.load(std::memory_order_relaxed) ||
+        return stop_flag_.load(std::memory_order_acquire) ||
                pending_tasks_.load(std::memory_order_acquire) > 0;
       });
 
-      if (stop_flag_.load(std::memory_order_relaxed)) {
+      if (stop_flag_.load(std::memory_order_acquire)) {
         break;
       }
     }

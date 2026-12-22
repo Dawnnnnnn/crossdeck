@@ -9,8 +9,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cwctype>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -44,6 +46,12 @@ inline constexpr char kCrossDeskPrivacyDisplayPlugCommand[] = "virtual-display-p
 inline constexpr char kCrossDeskVirtualDisplayUnplugCommand[] =
     "virtual-display-unplug";
 inline constexpr char kCrossDeskPrivacyDisplayUnplugCommand[] = "virtual-display-unplug:privacy";
+inline constexpr char kCrossDeskExtendedDisplayPlugCommandPrefix[] =
+    "virtual-display-plug:extended:";
+inline constexpr char kCrossDeskExtendedDisplayUnplugCommand[] =
+    "virtual-display-unplug:extended";
+inline constexpr char kCrossDeskVirtualDisplayInstallDriverCommand[] =
+    "virtual-display-install-driver";
 
 struct VirtualDisplayMode {
   int width = 0;
@@ -141,6 +149,60 @@ inline bool ParseVirtualDisplayPlugCommand(const std::string& command,
   if (width <= 0 || height <= 0 || width > 16384 || height > 16384) return false;
   mode->width = static_cast<int>(width);
   mode->height = static_cast<int>(height);
+  return true;
+}
+
+// "virtual-display-plug:extended:1920x1080:12345"
+inline std::string BuildExtendedDisplayPlugCommand(VirtualDisplayMode mode,
+                                                   uint32_t caller_pid) {
+  return std::string(kCrossDeskExtendedDisplayPlugCommandPrefix) +
+         std::to_string(mode.width) + "x" + std::to_string(mode.height) + ":" +
+         std::to_string(caller_pid);
+}
+
+inline bool ParseExtendedDisplayPlugCommand(const std::string& command,
+                                            VirtualDisplayMode* mode,
+                                            uint32_t* caller_pid) {
+  if (mode == nullptr || caller_pid == nullptr) return false;
+  const std::string prefix(kCrossDeskExtendedDisplayPlugCommandPrefix);
+  if (command.rfind(prefix, 0) != 0) return false;
+  const std::string payload = command.substr(prefix.size());
+  const size_t x_pos = payload.find('x');
+  if (x_pos == std::string::npos || x_pos == 0) return false;
+  const size_t colon_pos = payload.find(':', x_pos + 1);
+  if (colon_pos == std::string::npos || colon_pos <= x_pos + 1 ||
+      colon_pos + 1 >= payload.size()) {
+    return false;
+  }
+
+  auto parse_uint = [](const std::string& text, size_t begin, size_t end,
+                       uint64_t max_value, uint64_t* out) -> bool {
+    if (begin >= end || end - begin > 10) return false;
+    uint64_t value = 0;
+    for (size_t i = begin; i < end; ++i) {
+      const unsigned char ch = static_cast<unsigned char>(text[i]);
+      if (ch < '0' || ch > '9') return false;
+      value = value * 10u + static_cast<uint64_t>(ch - '0');
+      if (value > max_value) return false;
+    }
+    *out = value;
+    return true;
+  };
+
+  uint64_t width = 0;
+  uint64_t height = 0;
+  uint64_t pid = 0;
+  if (!parse_uint(payload, 0, x_pos, 16384u, &width) ||
+      !parse_uint(payload, x_pos + 1, colon_pos, 16384u, &height) ||
+      !parse_uint(payload, colon_pos + 1, payload.size(),
+                  static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)()),
+                  &pid)) {
+    return false;
+  }
+  if (width == 0 || height == 0) return false;
+  mode->width = static_cast<int>(width);
+  mode->height = static_cast<int>(height);
+  *caller_pid = static_cast<uint32_t>(pid);
   return true;
 }
 

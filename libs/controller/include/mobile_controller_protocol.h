@@ -14,6 +14,7 @@
 #include <cstring>
 #include <cmath>
 #include <string>
+#include <string_view>
 
 namespace crossdesk::mobile_controller {
 inline std::string PrivacyMessage(int flag, bool block_local_input) {
@@ -126,6 +127,108 @@ inline std::string RemoteUpdateCommandMessage(RemoteUpdateAction update_action,
   RemoteAction action{};
   action.type = ControlType::remote_update_command;
   action.remote_update_cmd = {update_action, request_id};
+  return action.to_json();
+}
+inline std::string ReadyHostInfoMessage(
+    const std::string& app_version,
+    std::string_view preferred_display_resolutions_json,
+    bool tunnel_only,
+    bool file_transfer_only,
+    bool remote_update_only,
+    bool extended_display_only,
+    const std::string& host_name = "CrossDesk Android",
+    HostPlatform platform = HostPlatform::Android) {
+  auto action = MakeHostInformation(host_name, {}, true, app_version, platform);
+  action.i.supports_video_codec_status = true;
+  action.i.supports_cursor_image = true;
+  const bool no_screen_only =
+      tunnel_only || file_transfer_only || remote_update_only;
+  if (no_screen_only) {
+    action.i.file_transfer_only = true;
+    action.i.tunnel_only = tunnel_only;
+    action.i.remote_update_only = remote_update_only;
+  } else if (extended_display_only) {
+    action.i.extended_display_only = true;
+  } else if (!preferred_display_resolutions_json.empty()) {
+    ParseDisplayResolutionPreferences(
+        std::string(preferred_display_resolutions_json),
+        action.preferred_display_resolutions);
+  }
+  const std::string encoded = action.to_json();
+  FreeRemoteAction(action);
+  return encoded;
+}
+inline std::string PromoteHeadlessForLegacyUpdateHostInfoMessage(
+    const std::string& app_version,
+    const std::string& host_name = "CrossDesk Android",
+    HostPlatform platform = HostPlatform::Android) {
+  auto action = MakeHostInformation(host_name, {}, true, app_version, platform);
+  action.i.supports_video_codec_status = true;
+  action.i.supports_cursor_image = true;
+  action.i.file_transfer_only = false;
+  action.i.tunnel_only = false;
+  action.i.remote_update_only = false;
+  action.i.extended_display_only = false;
+  auto parsed = nlohmann::json::parse(action.to_json(), nullptr, false);
+  FreeRemoteAction(action);
+  if (!parsed.is_object() || !parsed.contains("host_info") ||
+      !parsed["host_info"].is_object()) {
+    return {};
+  }
+  parsed["host_info"]["file_transfer_only"] = false;
+  parsed["host_info"]["tunnel_only"] = false;
+  parsed["host_info"]["remote_update_only"] = false;
+  return parsed.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+inline std::string PausedPreviewSubscriptionMessage(uint32_t request_id) {
+  if (request_id == 0) return {};
+  const nlohmann::json value = {
+      {"type", "deskhub_preview"},
+      {"version", 1},
+      {"request_id", request_id},
+      {"fps", 0},
+      {"quality", 0},
+      {"frame_rate", 30},
+      {"preference", 0},
+      {"audio", false},
+  };
+  return value.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+inline std::string InteractivePreviewSubscriptionMessage(uint32_t request_id,
+                                                         bool audio = true) {
+  if (request_id == 0) return {};
+  const nlohmann::json value = {
+      {"type", "deskhub_preview"},
+      {"version", 1},
+      {"request_id", request_id},
+      {"fps", 60},
+      {"quality", 1},
+      {"frame_rate", 30},
+      {"preference", 1},
+      {"audio", audio},
+  };
+  return value.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+inline std::string ExtendedDisplayCommandMessage(
+    int action_value, const std::string& request_id, int placement_value,
+    int width, int height, int refresh_rate, int dpi_percent, bool allow_input) {
+  if (!ValidExtendedDisplayAction(static_cast<int64_t>(action_value)) ||
+      !ValidExtendedDisplayPlacement(static_cast<int64_t>(placement_value))) {
+    return {};
+  }
+  ExtendedDisplayCommand raw{};
+  raw.action = static_cast<ExtendedDisplayAction>(action_value);
+  raw.request_id = request_id;
+  raw.placement = static_cast<ExtendedDisplayPlacement>(placement_value);
+  raw.width = width;
+  raw.height = height;
+  raw.refresh_rate = refresh_rate;
+  raw.dpi_percent = dpi_percent;
+  raw.allow_input = allow_input;
+
+  RemoteAction action{};
+  action.type = ControlType::extended_display_command;
+  action.extended_display_cmd = NormalizeExtendedDisplayCommand(raw);
   return action.to_json();
 }
 

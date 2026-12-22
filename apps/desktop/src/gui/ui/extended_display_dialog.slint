@@ -1,0 +1,732 @@
+import { UiTheme } from "ui_theme.slint";
+import { UiRadius } from "ui_radius.slint";
+import { FlatSurface, UiSurface } from "ui_surface.slint";
+import { WorkbenchCard, WorkbenchStyle, WorkbenchButton } from "workbench_controls.slint";
+import { GroupFilter } from "group_filter.slint";
+import { FontAwesomeIcons, ButtonStyle, ControlStyle, ToggleSwitch } from "common.slint";
+
+component OptionPill inherits FlatSurface {
+    in property <string> label;
+    in property <bool> selected: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 30px;
+    border-radius: UiRadius.control;
+    background: !root.enabled ? ControlStyle.disabled
+        : root.selected ? (touch.pressed ? ButtonStyle.selected-pressed : touch.has-hover ? ButtonStyle.selected-hover : ButtonStyle.selected)
+        : touch.pressed ? ButtonStyle.pressed
+        : touch.has-hover ? ButtonStyle.hover : WorkbenchStyle.field-surface;
+    outline-color: root.selected ? ButtonStyle.selected
+        : touch.has-hover ? ButtonStyle.hover-border : ButtonStyle.border;
+    animate background, outline-color { duration: 100ms; }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checked: root.selected;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+
+    Text {
+        x: 6px;
+        width: parent.width - 12px;
+        height: parent.height;
+        text: root.label;
+        font-size: 12px;
+        font-weight: root.selected ? 600 : 500;
+        color: root.selected ? white : WorkbenchStyle.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DisplayRuleSelect inherits GroupFilter {
+    height: 32px;
+    system-count: 0;
+    confirm-navigation: true;
+    text-size: 12px;
+    text-color: WorkbenchStyle.text;
+    normal-background: WorkbenchStyle.field-surface;
+    normal-outline-color: ButtonStyle.border;
+}
+
+// Direction A: Configure and connect this computer as a wireless extended
+// display for a remote Windows host.
+export component ExtendedDisplayConnectDialog inherits Rectangle {
+    in property <string> title;
+    in property <string> device-name;
+    in property <string> placement-label;
+    in property <string> left-label;
+    in property <string> right-label;
+    in property <string> top-label;
+    in property <string> bottom-label;
+    in property <string> host-screen-label;
+    in property <string> extended-screen-label;
+    in property <string> resolution-label;
+    in property <[string]> resolution-options;
+    in property <string> refresh-rate-label;
+    in property <string> allow-input-label;
+    in property <string> allow-input-hint;
+    in property <string> cancel-label;
+    in property <string> connect-label;
+    in property <string> error-text;
+    // 0=left, 1=right, 2=top, 3=bottom
+    in-out property <int> placement: 1;
+    in-out property <int> resolution-index: 0;
+    // 0=60Hz, 1=90Hz, 2=120Hz
+    in-out property <int> refresh-rate-index: 0;
+    in-out property <bool> allow-input: true;
+    callback confirmed(int, int, int, bool);
+    callback cancelled();
+
+    background: UiTheme.scrim(#15223850);
+
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.cancelled();
+                return accept;
+            }
+            if event.text == Key.Return {
+                root.confirmed(root.placement, root.resolution-index,
+                    root.refresh-rate-index, root.allow-input);
+                return accept;
+            }
+            return reject;
+        }
+        TouchArea {
+            clicked => { root.cancelled(); }
+            scroll-event(event) => { accept }
+        }
+        popup := WorkbenchCard {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(parent.width - 36px, 432px);
+            height: contents.preferred-height;
+            TouchArea {
+                scroll-event(event) => { accept }
+            }
+            contents := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    Rectangle {
+                        width: 32px;
+                        height: 32px;
+                        border-radius: 16px;
+                        background: UiTheme.accent-fill(#dbeafe);
+                        Text {
+                            text: FontAwesomeIcons.display;
+                            font-family: "Font Awesome 6 Free";
+                            font-weight: 900;
+                            font-size: 13px;
+                            color: UiTheme.accent-text(#1d4ed8);
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        alignment: center;
+                        Text {
+                            text: root.title;
+                            font-size: 15px;
+                            font-weight: 600;
+                            color: WorkbenchStyle.text;
+                            overflow: elide;
+                        }
+                        if root.device-name != "": Text {
+                            text: root.device-name;
+                            font-size: 12px;
+                            color: WorkbenchStyle.muted-text;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                // Placement selector + live visual monitor arrangement diagram.
+                VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: root.placement-label;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: WorkbenchStyle.text;
+                    }
+                    diagram := FlatSurface {
+                        height: 84px;
+                        background: WorkbenchStyle.field-surface;
+                        outline-color: UiSurface.edge;
+                        border-radius: UiRadius.control;
+                        private property <length> host-w: 84px;
+                        private property <length> host-h: 34px;
+                        private property <length> ext-w: 76px;
+                        private property <length> ext-h: 30px;
+                        private property <length> gap: 6px;
+                        private property <length> host-x:
+                            root.placement == 0 ? (self.width - self.host-w - self.ext-w - self.gap) / 2 + self.ext-w + self.gap
+                            : root.placement == 1 ? (self.width - self.host-w - self.ext-w - self.gap) / 2
+                            : (self.width - self.host-w) / 2;
+                        private property <length> host-y:
+                            root.placement == 2 ? (self.height - self.host-h - self.ext-h - self.gap) / 2 + self.ext-h + self.gap
+                            : root.placement == 3 ? (self.height - self.host-h - self.ext-h - self.gap) / 2
+                            : (self.height - self.host-h) / 2;
+                        FlatSurface {
+                            x: diagram.host-x;
+                            y: diagram.host-y;
+                            width: diagram.host-w;
+                            height: diagram.host-h;
+                            background: UiTheme.surface;
+                            outline-color: ButtonStyle.border;
+                            border-radius: 5px;
+                            animate x, y { duration: 140ms; easing: ease-out; }
+                            Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: root.host-screen-label;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: WorkbenchStyle.muted-text;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                        FlatSurface {
+                            x: root.placement == 0 ? diagram.host-x - diagram.ext-w - diagram.gap
+                                : root.placement == 1 ? diagram.host-x + diagram.host-w + diagram.gap
+                                : (diagram.width - diagram.ext-w) / 2;
+                            y: root.placement == 2 ? diagram.host-y - diagram.ext-h - diagram.gap
+                                : root.placement == 3 ? diagram.host-y + diagram.host-h + diagram.gap
+                                : (diagram.height - diagram.ext-h) / 2;
+                            width: diagram.ext-w;
+                            height: diagram.ext-h;
+                            background: UiTheme.accent-fill(#dbeafe);
+                            outline-color: ButtonStyle.selected;
+                            border-radius: 5px;
+                            animate x, y { duration: 140ms; easing: ease-out; }
+                            Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: root.extended-screen-label;
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: UiTheme.accent-text(#1d4ed8);
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        OptionPill {
+                            horizontal-stretch: 1;
+                            label: root.left-label;
+                            selected: root.placement == 0;
+                            clicked => { root.placement = 0; }
+                        }
+                        OptionPill {
+                            horizontal-stretch: 1;
+                            label: root.right-label;
+                            selected: root.placement == 1;
+                            clicked => { root.placement = 1; }
+                        }
+                        OptionPill {
+                            horizontal-stretch: 1;
+                            label: root.top-label;
+                            selected: root.placement == 2;
+                            clicked => { root.placement = 2; }
+                        }
+                        OptionPill {
+                            horizontal-stretch: 1;
+                            label: root.bottom-label;
+                            selected: root.placement == 3;
+                            clicked => { root.placement = 3; }
+                        }
+                    }
+                }
+
+                // Resolution selector.
+                VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: root.resolution-label;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: WorkbenchStyle.text;
+                    }
+                    DisplayRuleSelect {
+                        width: parent.width;
+                        model: root.resolution-options;
+                        current-index <=> root.resolution-index;
+                        accessible-label: root.resolution-label;
+                    }
+                }
+
+                // Refresh rate selector.
+                VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: root.refresh-rate-label;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: WorkbenchStyle.text;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        OptionPill {
+                            horizontal-stretch: 1;
+                            label: "60 Hz";
+                            selected: root.refresh-rate-index == 0;
+                            clicked => { root.refresh-rate-index = 0; }
+                        }
+                        OptionPill {
+                            horizontal-stretch: 1;
+                            label: "90 Hz";
+                            selected: root.refresh-rate-index == 1;
+                            clicked => { root.refresh-rate-index = 1; }
+                        }
+                        OptionPill {
+                            horizontal-stretch: 1;
+                            label: "120 Hz";
+                            selected: root.refresh-rate-index == 2;
+                            clicked => { root.refresh-rate-index = 2; }
+                        }
+                    }
+                }
+
+                // Allow local keyboard/mouse reverse input toggle.
+                FlatSurface {
+                    height: input-row.preferred-height + 16px;
+                    background: WorkbenchStyle.field-surface;
+                    outline-color: UiSurface.edge;
+                    border-radius: UiRadius.control;
+                    input-row := HorizontalLayout {
+                        x: 12px;
+                        y: 8px;
+                        width: parent.width - 24px;
+                        spacing: 10px;
+                        alignment: space-between;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text {
+                                text: root.allow-input-label;
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: WorkbenchStyle.text;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: root.allow-input-hint;
+                                font-size: 11px;
+                                color: WorkbenchStyle.muted-text;
+                                wrap: word-wrap;
+                            }
+                        }
+                        Rectangle {
+                            width: 36px;
+                            ToggleSwitch {
+                                y: (parent.height - self.height) / 2;
+                                checked <=> root.allow-input;
+                            }
+                        }
+                    }
+                }
+
+                if root.error-text != "": Text {
+                    text: root.error-text;
+                    font-size: 12px;
+                    color: UiTheme.danger-text;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    padding-top: 2px;
+                    WorkbenchButton {
+                        width: max(84px, self.content-width + 8px);
+                        height: 34px;
+                        text: root.cancel-label;
+                        clicked => { root.cancelled(); }
+                    }
+                    WorkbenchButton {
+                        width: max(116px, self.content-width + 8px);
+                        height: 34px;
+                        primary: true;
+                        icon: FontAwesomeIcons.display;
+                        icon-size: 12px;
+                        text: root.connect-label;
+                        clicked => {
+                            root.confirmed(root.placement, root.resolution-index,
+                                root.refresh-rate-index, root.allow-input);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Direction B1: Guide modal showing this machine's host readiness and
+// credentials so another computer or Android tablet can attach as an extended display.
+export component ExtendedDisplayShareDialog inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> host-supported: false;
+    in property <bool> host-ready: false;
+    in property <bool> host-warning: false;
+    in property <string> status-title;
+    in property <string> status-detail;
+    in property <string> address-label;
+    in property <string> address-value;
+    in property <string> password-label;
+    in property <string> password-value;
+    in property <bool> can-create-invite: false;
+    in property <string> copy-label;
+    in property <string> copied-label;
+    in property <string> create-temp-password-label;
+    in property <string> steps-title;
+    in property <string> step-1-text;
+    in property <string> step-2-text;
+    in property <string> refresh-label;
+    in property <string> close-label;
+    callback copy-address() -> bool;
+    callback copy-password() -> bool;
+    callback create-temp-password();
+    callback refresh-status();
+    callback dismissed();
+
+    private property <bool> address-copied: false;
+    private property <bool> password-copied: false;
+
+    Timer {
+        interval: 2s;
+        running: root.address-copied || root.password-copied;
+        triggered => {
+            root.address-copied = false;
+            root.password-copied = false;
+        }
+    }
+
+    background: UiTheme.scrim(#15223850);
+
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.dismissed();
+                return accept;
+            }
+            return reject;
+        }
+        TouchArea {
+            clicked => { root.dismissed(); }
+            scroll-event(event) => { accept }
+        }
+        popup := WorkbenchCard {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(parent.width - 36px, 460px);
+            height: contents.preferred-height;
+            TouchArea {
+                scroll-event(event) => { accept }
+            }
+            contents := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    Rectangle {
+                        width: 32px;
+                        height: 32px;
+                        border-radius: 16px;
+                        background: UiTheme.accent-fill(#dbeafe);
+                        Text {
+                            text: FontAwesomeIcons.display;
+                            font-family: "Font Awesome 6 Free";
+                            font-weight: 900;
+                            font-size: 13px;
+                            color: UiTheme.accent-text(#1d4ed8);
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        alignment: center;
+                        Text {
+                            text: root.title;
+                            font-size: 15px;
+                            font-weight: 600;
+                            color: WorkbenchStyle.text;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.subtitle;
+                            font-size: 12px;
+                            color: WorkbenchStyle.muted-text;
+                            wrap: word-wrap;
+                        }
+                    }
+                    WorkbenchButton {
+                        width: 30px;
+                        height: 30px;
+                        quiet: true;
+                        icon: FontAwesomeIcons.rotate;
+                        icon-size: 12px;
+                        tooltip: root.refresh-label;
+                        clicked => { root.refresh-status(); }
+                    }
+                }
+
+                // Host capability readiness banner.
+                FlatSurface {
+                    height: status-box.preferred-height + 16px;
+                    background: root.host-ready ? UiTheme.success-fill(#e9f6ef)
+                        : root.host-warning ? UiTheme.warning-fill(#fff4d6)
+                        : WorkbenchStyle.field-surface;
+                    outline-color: root.host-ready ? UiTheme.pick(#a8dfc1, #2f694d)
+                        : root.host-warning ? UiTheme.pick(#e8c56a, #a27e42)
+                        : UiSurface.edge;
+                    border-radius: UiRadius.control;
+                    status-box := HorizontalLayout {
+                        x: 12px;
+                        y: 8px;
+                        width: parent.width - 24px;
+                        spacing: 10px;
+                        Text {
+                            width: 16px;
+                            text: root.host-ready ? FontAwesomeIcons.check
+                                : root.host-warning ? FontAwesomeIcons.triangle-exclamation
+                                : FontAwesomeIcons.circle-info;
+                            font-family: "Font Awesome 6 Free";
+                            font-weight: 900;
+                            font-size: 13px;
+                            color: root.host-ready ? UiTheme.success-text(#146c49)
+                                : root.host-warning ? UiTheme.warning-text(#805b12)
+                                : WorkbenchStyle.muted-text;
+                            vertical-alignment: top;
+                            accessible-role: none;
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text {
+                                text: root.status-title;
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: root.host-ready ? UiTheme.success-text(#146c49)
+                                    : root.host-warning ? UiTheme.warning-text(#805b12)
+                                    : WorkbenchStyle.text;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: root.status-detail;
+                                font-size: 11px;
+                                color: WorkbenchStyle.muted-text;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                // Local credentials card (ID / LAN endpoint + password / invite).
+                if root.host-supported: FlatSurface {
+                    height: creds-layout.preferred-height + 20px;
+                    background: WorkbenchStyle.field-surface;
+                    outline-color: UiSurface.edge;
+                    border-radius: UiRadius.control;
+                    creds-layout := VerticalLayout {
+                        x: 12px;
+                        y: 10px;
+                        width: parent.width - 24px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text {
+                                    text: root.address-label;
+                                    font-size: 11px;
+                                    color: WorkbenchStyle.muted-text;
+                                }
+                                Text {
+                                    text: root.address-value != "" ? root.address-value : "—";
+                                    font-size: 16px;
+                                    font-weight: 600;
+                                    letter-spacing: 0.8px;
+                                    color: WorkbenchStyle.text;
+                                    overflow: elide;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                WorkbenchButton {
+                                    width: max(74px, self.content-width + 6px);
+                                    height: 28px;
+                                    soft: true;
+                                    icon: root.address-copied ? FontAwesomeIcons.check : FontAwesomeIcons.copy;
+                                    icon-size: 11px;
+                                    text: root.address-copied ? root.copied-label : root.copy-label;
+                                    text-size: 12px;
+                                    enabled: root.address-value != "";
+                                    clicked => {
+                                        if root.copy-address() {
+                                            root.address-copied = true;
+                                            root.password-copied = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            height: 1px;
+                            background: UiSurface.separator;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text {
+                                    text: root.password-label;
+                                    font-size: 11px;
+                                    color: WorkbenchStyle.muted-text;
+                                }
+                                Text {
+                                    text: root.password-value != "" ? root.password-value : "—";
+                                    font-size: 15px;
+                                    font-weight: 600;
+                                    letter-spacing: 1px;
+                                    color: WorkbenchStyle.text;
+                                    overflow: elide;
+                                }
+                            }
+                            if root.can-create-invite: VerticalLayout {
+                                alignment: center;
+                                WorkbenchButton {
+                                    width: max(84px, self.content-width + 6px);
+                                    height: 28px;
+                                    quiet: true;
+                                    text: root.create-temp-password-label;
+                                    text-size: 12px;
+                                    text-color: WorkbenchStyle.accent;
+                                    clicked => { root.create-temp-password(); }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                WorkbenchButton {
+                                    width: max(74px, self.content-width + 6px);
+                                    height: 28px;
+                                    soft: true;
+                                    icon: root.password-copied ? FontAwesomeIcons.check : FontAwesomeIcons.copy;
+                                    icon-size: 11px;
+                                    text: root.password-copied ? root.copied-label : root.copy-label;
+                                    text-size: 12px;
+                                    enabled: root.password-value != "";
+                                    clicked => {
+                                        if root.copy-password() {
+                                            root.password-copied = true;
+                                            root.address-copied = false;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Concise two-step connection instructions.
+                VerticalLayout {
+                    spacing: 6px;
+                    Text {
+                        text: root.steps-title;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: WorkbenchStyle.text;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle {
+                            width: 18px;
+                            height: 18px;
+                            border-radius: 9px;
+                            background: UiTheme.accent-fill(#dbeafe);
+                            Text {
+                                text: "1";
+                                font-size: 11px;
+                                font-weight: 700;
+                                color: UiTheme.accent-text(#1d4ed8);
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.step-1-text;
+                            font-size: 12px;
+                            color: WorkbenchStyle.muted-text;
+                            wrap: word-wrap;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Rectangle {
+                            width: 18px;
+                            height: 18px;
+                            border-radius: 9px;
+                            background: UiTheme.accent-fill(#dbeafe);
+                            Text {
+                                text: "2";
+                                font-size: 11px;
+                                font-weight: 700;
+                                color: UiTheme.accent-text(#1d4ed8);
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.step-2-text;
+                            font-size: 12px;
+                            color: WorkbenchStyle.muted-text;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    padding-top: 2px;
+                    WorkbenchButton {
+                        width: max(88px, self.content-width + 8px);
+                        height: 34px;
+                        primary: true;
+                        text: root.close-label;
+                        clicked => { root.dismissed(); }
+                    }
+                }
+            }
+        }
+    }
+}

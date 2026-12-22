@@ -38,7 +38,9 @@ namespace crossdesk::unlock { struct HostExchange; }
 #include "runtime/disconnect_lock_policy.h"
 #include "runtime/display_dpi_runtime.h"
 #include "runtime/display_resolution_restoration.h"
+#include "application/remote_update_reconnect.h"
 #include "runtime/announcement_inbox.h"
+#include "runtime/extended_display_runtime.h"
 #include "runtime/peer_event_handler.h"
 #include "runtime/peer_transport.h"
 #include "runtime/port_forward_runtime.h"
@@ -66,10 +68,85 @@ namespace crossdesk {
 class DeviceRegistration;
 #endif
 
+// Thread-safe snapshot of a remote-update session (either a dedicated headless
+// remote_update_only session or a borrowed active session).
+struct RemoteUpdateSessionSnapshot {
+  bool session_exists = false;
+  bool connected = false;
+  bool connecting = false;
+  bool closing = false;
+  bool host_info_received = false;
+  bool remote_update_only = false;
+  bool supports_headless_remote_update = false;
+  bool remote_update_supported = false;
+  bool silent_capable = false;
+  bool requires_local_auth = false;
+  bool legacy_downgraded = false;
+  bool restarting_pending = false;
+  bool password_required = false;
+  std::string session_id;
+  std::string current_version;
+  std::string latest_version;
+  RemoteUpdateStage stage = RemoteUpdateStage::idle;
+  int download_percent = 0;
+  int estimated_restart_seconds = 0;
+  std::string reason;
+  std::string join_error;
+  HostPlatform remote_platform = HostPlatform::Unknown;
+  bool is_lan = false;
+  std::string lan_address;
+  unsigned lan_port = 0;
+};
+
+struct HeadlessRemoteUpdateConnectResult {
+  bool ok = false;
+  bool reused_existing_session = false;
+  std::string session_id;
+  std::string error;
+};
+
 // Shared GUI runtime. It owns subsystem controllers and cross-cutting session
 // state, but no window lifecycle, UI view, or transport callback methods.
 class GuiRuntime : protected gui_detail::GuiState {
  public:
+  // Thread-safe controller APIs for headless home remote update.
+  std::shared_ptr<gui_detail::RemoteSession> FindActiveSessionForDevice(
+      const std::string& remote_id, const std::string& lan_address = {},
+      unsigned lan_port = 0) const;
+  HeadlessRemoteUpdateConnectResult OpenHeadlessRemoteUpdateSession(
+      const std::string& remote_id, const std::string& password = {},
+      bool remember_password = false, bool is_lan = false,
+      const std::string& lan_address = {}, unsigned lan_port = 0,
+      bool bypass_presence_check = false);
+  bool SendRemoteUpdateCommandToSession(const std::string& session_id,
+                                        RemoteUpdateAction command_action);
+  RemoteUpdateSessionSnapshot GetRemoteUpdateSessionSnapshot(
+      const std::string& session_id) const;
+  void CloseHeadlessRemoteUpdateSession(const std::string& session_id);
+  bool ConsumeRemoteUpdateRestartPending(
+      const std::string& session_id,
+      RemoteUpdateReconnectTracker::Target* out_target = nullptr);
+
+  // Thread-safe controller & host APIs for Extended Display mode.
+  bool SendExtendedDisplayCommand(const std::string& remote_id,
+                                  ExtendedDisplayCommand cmd);
+  bool UpdateExtendedDisplayLayout(const std::string& remote_id,
+                                   ExtendedDisplayPlacement placement,
+                                   int width, int height, int refresh_rate,
+                                   bool allow_input, int dpi_percent = 0);
+  bool RequestExtendedDisplayDriverInstall(const std::string& remote_id);
+  bool StopExtendedDisplay(const std::string& remote_id);
+  ExtendedDisplayClientSnapshot GetExtendedDisplaySnapshot(
+      const std::string& remote_id) const;
+  void SetExtendedDisplayStatusCallback(
+      ExtendedDisplayRuntime::StatusCallback cb);
+  ExtendedDisplayHostCapability QueryHostExtendedDisplayCapability() const;
+  bool RemapHostExtendedDisplayCursor(const std::string& remote_id,
+                                      double abs_x, double abs_y,
+                                      float* norm_x, float* norm_y,
+                                      bool* in_bounds) const;
+  void TickExtendedDisplay();
+
   // Thread-safe controller APIs for RemoteApp (application-level remote control).
   bool RequestRemoteAppList(const std::string& remote_id);
   bool SelectRemoteAppWindow(const std::string& remote_id, uint64_t window_id,
@@ -423,7 +500,13 @@ class GuiRuntime : protected gui_detail::GuiState {
   void HandleSessionCleanup();
   void WaitForSessionCleanup();
   std::shared_ptr<RemoteSession> FindRemoteSession(
-      const std::string& remote_id);
+      const std::string& remote_id) const;
+  bool DowngradeHeadlessRemoteUpdateSession(
+      const std::shared_ptr<RemoteSession>& props);
+  bool PromoteReusedNoScreenSessionForRemoteUpdate(
+      const std::shared_ptr<RemoteSession>& props);
+  bool RetryHeadlessRemoteUpdateAfterUnauthorized(
+      const std::shared_ptr<RemoteSession>& props);
   enum class KeyboardSource { Physical, RemoteCommand };
   // UI thread: send mapped mouse/keyboard input to the current control target,
   // or every connected session while that target leads DeskHub group control.
@@ -693,6 +776,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   FileTransferManager transfers_;
   PortForwardRuntime port_forward_;
   RemoteAppRuntime remote_app_;
+  ExtendedDisplayRuntime extended_display_;
   SettingsManager settings_;
   RemoteDisplaySettingsStore remote_display_settings_;
   KeyboardController keyboard_;
@@ -717,6 +801,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   friend class FileTransferManager;
   friend class PortForwardRuntime;
   friend class RemoteAppRuntime;
+  friend class ExtendedDisplayRuntime;
   friend class SettingsManager;
   friend class KeyboardController;
   friend class PeerEventHandler;

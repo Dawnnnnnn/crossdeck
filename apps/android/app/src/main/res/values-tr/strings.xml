@@ -712,4 +712,71 @@
     <string name="text_dabb1667d88f3143" formatted="false">"Ağ rotası"</string>
     <string name="text_4e2a817d9b817d65" formatted="false">"Oyun kolu"</string>
     <string name="text_db43c41a66bda2a8" formatted="false">"Pano metni 4 MiB sınırını aşıyor"</string>
+    <string name="text_bd9890ee0dd4a7ec" formatted="false">"Denetle / Uzaktan Güncelle"</string>
+    <string name="text_a2b46fee094fadcc" formatted="false">"Uzaktan güncelleme yalnızca Windows, macOS ve Linux masaüstü ana bilgisayarlarda desteklenir."</string>
+    <string name="text_be4c81ac6de3c7be" formatted="false">"Uzak masaüstünü aç"</string>
+    <string name="text_5694a56c3deceb95" formatted="false">"Geçerli sürüm: v{0}"</string>
+    <string name="text_76d6615e2553f50b" formatted="false">"Ekran olmadan bağlanılıyor…"</string>
+    <string name="text_5faef11f78780a32" formatted="false">"Yeni sürümü doğrulamak için ekransız yeniden bağlanacak ve geçici bağlantıyı otomatik kapatacaktır."</string>
+    <string name="text_7fb1abbe89545815" formatted="false">"Uzak ana bilgisayar başarıyla güncellendi."</string>
+    <string name="text_95141843a2bd689a" formatted="false">"Bu oturum uzaktan güncelleme için yetkilendirilmedi. Tekrar deneyin veya Uzak Masaüstünü açın."</string>
+    <string name="text_facad25138baee5d" formatted="false">"Bu uzak ana bilgisayar sürümü otomatik uzaktan güncellemeyi desteklemiyor. Lütfen manuel olarak güncelleyin."</string>
+    <string name="text_a1b2638510a8886b" formatted="false">"En son sürüm bilgisi yerel olarak alınamadı. Doğrudan ana bilgisayardan denetlemek için Tekrar Dene\'ye tıklayın."</string>
+    <string name="text_6637eea366cecc86" formatted="false">"Arka planda bekle"</string>
+    <string name="text_ca05aae6c04090bd" formatted="false">"Bağlandı. Uzak ana bilgisayar sürümü okunuyor…"</string>
+    <string name="text_609e9297e213fda3" formatted="false">"Ana bilgisayar sürümü alınıyor…"</string>
+    <string name="text_4c4d67769947d677" formatted="false">"Ekran olmadan yeniden bağlanılıyor…"</string>
+    <string name="text_72ff7de9988e36d6" formatted="false">"Başka bir uzak oturum etkin. Başka bir cihazı denetlemeden önce bağlantıyı kesin."</string>
+    <string name="text_c1c804c0bf3787ef" formatted="false">"Genişletilmiş Ekran Olarak Bağlan"</string>
+    <string name="text_fdc1207cd2f9df04" formatted="false">"Ek Ekran"</string>
+    <string name="text_bd2b393267cef22d" formatted="false">"Ana bilgisayara göre konum"</string>
+    <string name="text_6a24b14f33c72be4" formatted="false">"Sol"</string>
+    <string name="text_1cf1d4d0b24b0b16" formatted="false">"Sağ"</string>
+    <string name="text_3e9f8413bca1bff8" formatted="false">"Üst"</string>
+    <string name="text_b399f3748fa231b7" formatted="false">"Alt"</string>
+    <string name="text_f48164ea8a3451e1" formatted="false">"Yenileme hızı"</string>
+    <string name="text_ab12b9f331f90d9d" formatted="false">"Yerel ekrana uyarla"</string>
+    <string name="text_f3a272f156efa705" formatted="false">"Dokunmatik ve klavye/fare girişine izin ver"</string>
+    <string name="text_e727eecd015e42d6" formatted="false">"Kapalıyken yalnızca görüntü ekranı olarak çalışır (ana bilgisayar imleci görünmeye devam eder)."</string>
+    <string name="text_9161d7dc365d10f8" formatted="false">"Ek Ekranı Bağla"</string>
+    <string name="text_e430c9e11ccb06f6" formatted="false">"Sürücüyü Yükle"</string>
+    <string name="text_ce6da56a6eeb0686" formatted="false">"Genişletilmiş ekran modu şu anda yalnızca Windows ana bilgisayarları destekler."</string>
+    <string name="text_74ff13f7d35173fa" formatted="false">"Genişletilmiş ekran modu yalnızca Windows ana bilgisayarları destekler (seçilen cihaz: {0})."</string>
+    <string name="text_fd8d8360181632aa" formatted="false">"Zaten etkin bir bağlantı var. Genişletilmiş ekranı başlatmadan önce bağlantıyı kesin."</string>
+    <string name="text_70d6ccb22290f3df" formatted="false">"Windows sanal genişletilmiş ekranı oluşturuluyor…"</string>
+    <string name="text_efe728c66216a8ee" formatted="false">"Windows sanal genişletilmiş ekranı hazırlanıyor…"</string>
+    <string name="text_87c96748338e9c9f" formatted="false">"Ana bilgisayardan sanal ekran sürücüsünü yüklemesi isteniyor…"</string>
+    <string name="text_be4f56b27fceb336" formatted="false">"Genişletilmiş ekrandan çıkılıyor…"</string>
+    <string name="text_7209a4671cd4ad67" formatted="false">"Sanal Ekran Sürücüsü Eksik"</string>
+    <string name="text_ac2bad600bc3cf8f" formatted="false">"Ana Bilgisayar Yönetici İzni Gerekli"</string>
+    <string name="text_8c674747c71fb756" formatted="false">"Genişletilmiş Ekran Desteklenmiyor"</string>
+    <string name="text_6c18e163a5272b45" formatted="false">"Genişletilmiş Ekran Başlatılamadı"</string>
+    <string name="text_a6f541cd75d82e91" formatted="false">"Genişletilmiş ekran başlatılamadı. Lütfen tekrar deneyin."</string>
+    <string name="text_42674c53f4ad0f70" formatted="false">"Genişletilmiş ekran hatası: {0}"</string>
+    <string name="text_9e8285b9cd3340ef" formatted="false">"Bu uzak ana bilgisayar genişletilmiş ekran modunu desteklemiyor (yalnızca Windows ana bilgisayarlar)."</string>
+    <string name="text_61867d3920da0cf8" formatted="false">"Windows ana bilgisayarda sanal ekran sürücüsü (usbmmidd) yüklü değil."</string>
+    <string name="text_f75e9ad68fa7382c" formatted="false">"Windows ana bilgisayarda sanal ekran sürücüsü dosyaları eksik. Lütfen en son CrossDeck sürümünü yeniden yükleyin."</string>
+    <string name="text_e6580da17d63a922" formatted="false">"Sanal genişletilmiş ekranı doğrudan oluşturmak/yüklemek için ana bilgisayarda yönetici izni veya sistem hizmeti gerekiyor."</string>
+    <string name="text_d598938b82f4fc42" formatted="false">"Windows ana bilgisayarın sürücüyü otomatik yüklemesini istemek için \"Sürücüyü Yükle\"ye dokunun (hizmet yoksa UAC istemi çıkabilir)."</string>
+    <string name="text_23239012f4f69ec7" formatted="false">"Ana bilgisayarda gizlilik ekranı etkin olduğundan genişletilmiş ekran moduyla birlikte kullanılamaz."</string>
+    <string name="text_d6fdba03a4175f20" formatted="false">"Ana bilgisayar etkin genişletilmiş ekran üst sınırına ulaştı."</string>
+    <string name="text_30c75e89bf881579" formatted="false">"İstenen çözünürlük veya yenileme hızı ana bilgisayar tarafından desteklenmiyor."</string>
+    <string name="text_ced760a1868e80e0" formatted="false">"Ana bilgisayarda sanal ekran düzeni uygulanamadı. Tekrar deneyin veya ekran ayarlarını kontrol edin."</string>
+    <string name="text_621c6287b9cf6288" formatted="false">"Ana bilgisayarda sanal genişletilmiş ekran oluşturulamadı. Lütfen tekrar deneyin."</string>
+    <string name="text_f92ac6671c3ff007" formatted="false">"Ana bilgisayarda sanal genişletilmiş ekran serbest bırakılamadı."</string>
+    <string name="text_fb4ee6f341a374a4" formatted="false">"Bu oturum genişletilmiş ekran kontrolü için yetkilendirilmedi."</string>
+    <string name="text_9d18cbeccf0f7e4f" formatted="false">"Ana bilgisayar başka bir ekran değişikliğini işliyor. Lütfen biraz sonra tekrar deneyin."</string>
+    <string name="text_273d6387abeef5f3" formatted="false">"Sanal ekran sürücüsü yüklendi. Bağlanmadan önce lütfen Windows ana bilgisayarı yeniden başlatın."</string>
+    <string name="text_c7fa6b0129b534f6" formatted="false">"Konum: "</string>
+    <string name="text_e737f0e30b57e3bc" formatted="false">"Dokunmatik: Açık"</string>
+    <string name="text_f30aa258fb2578ad" formatted="false">"Dokunmatik: Kapalı"</string>
+    <string name="text_55c96013b4e2e620" formatted="false">"Genişletilmiş ekran için ana bilgisayarda yönetici izni veya sistem hizmeti gerekir."</string>
+    <string name="text_f8dc62b5e0e0e936" formatted="false">"Genişletilmiş ekran arka planda etkin, dönmek için dokunun"</string>
+    <string name="text_6c2b6443c41fa934" formatted="false">"Genişletilmiş ekran bağlandı; uygulama değiştirirken bağlantı korunur"</string>
+    <string name="text_8c56f94626db85ef" formatted="false">"Bu Cihaz İçin Genişletilmiş Ekran Desteklenmiyor"</string>
+    <string name="text_a6388db8d1b03a18" formatted="false">"Uzak Windows ana bilgisayar sürümü çok eski. Genişletilmiş ekran için önce ana bilgisayarı güncelleyin."</string>
+    <string name="text_b2ba8b2032ffdd98" formatted="false">"Windows sanal ekranı hemen kaldırılacak ve ana sayfaya dönülecektir."</string>
+    <string name="text_df864861706a9f8f" formatted="false">"Ek Ekrandan Çık"</string>
+    <string name="text_37aae02dbde622d5" formatted="false">"Genişletilmiş ekran modundan çıkılsın mı?"</string>
+    <string name="text_87f80bd40d7156a4" formatted="false">" (otomatik yatay ekran)"</string>
 </resources>

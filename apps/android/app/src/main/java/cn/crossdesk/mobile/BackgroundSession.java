@@ -22,8 +22,10 @@ final class BackgroundSession implements NativeSession.Listener {
     RemoteDisplayDpi displayDpi = new RemoteDisplayDpi();
     RemoteHostUpdater hostUpdater = new RemoteHostUpdater();
     RemoteAutoMatchResolution autoMatchResolution = new RemoteAutoMatchResolution();
+    RemoteExtendedDisplay.Config extendedDisplayConfig;
+    RemoteExtendedDisplay.Status extendedDisplayStatus;
     int signalState, selectedDisplay, width, height, activePortForwardCount;
-    boolean muted, remoteServiceAvailable, background, ended, tunnelOnly, fileTransferOnly, hasActiveFileTransfers;
+    boolean muted, remoteServiceAvailable, background, ended, tunnelOnly, fileTransferOnly, remoteUpdateOnly, extendedDisplayOnly, hasActiveFileTransfers;
 
     BackgroundSession(Context context, NativeSession session, String host, int port, String remote) {
         this.context = context.getApplicationContext();
@@ -36,13 +38,15 @@ final class BackgroundSession implements NativeSession.Listener {
         background = value;
         tunnelOnly = session.isTunnelOnly();
         fileTransferOnly = session.isFileTransferOnly();
+        remoteUpdateOnly = session.isRemoteUpdateOnly();
+        extendedDisplayOnly = session.isExtendedDisplayOnly();
         activePortForwardCount = session.activePortForwardCount();
         hasActiveFileTransfers = session.hasActiveFileTransfers();
         // With no visible window, release rendering buffers and stop remote
         // audio. The RTC/control connection, file transfers and tunnels remain alive.
-        if (!tunnelOnly && !fileTransferOnly) {
+        if (!tunnelOnly && !fileTransferOnly && !remoteUpdateOnly) {
             if (value) session.surface(null);
-            session.control(2, value || muted ? 0 : 1);
+            if (!extendedDisplayOnly) session.control(2, value || muted ? 0 : 1);
         }
         RemoteSessionService.refresh(this);
     }
@@ -129,6 +133,13 @@ final class BackgroundSession implements NativeSession.Listener {
     }
     @Override public void gamepadHostStatusChanged() {
         if (view != null) view.gamepadHostStatusChanged();
+    }
+    @Override public void onExtendedDisplayStatus(RemoteExtendedDisplay.Status status) {
+        extendedDisplayStatus = status;
+        if (view != null) view.onExtendedDisplayStatus(status);
+    }
+    @Override public void extendedDisplayFailed(String requestId) {
+        if (view != null) view.extendedDisplayFailed(requestId);
     }
     @Override public void presence(JSONObject message) { if (view != null) view.presence(message); }
     @Override public void announcement(JSONObject message) { if (view != null) view.announcement(message); }

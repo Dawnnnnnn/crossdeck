@@ -18,7 +18,8 @@ final class RemoteVersionCheck {
 
     private final Fetcher fetcher;
     private final Runnable notify;
-    private boolean connected, receivedHostInfo, attempted, updateAvailable;
+    private Runnable onCompleted;
+    private boolean connected, receivedHostInfo, attempted, completed, fetchFailed, updateAvailable;
     private String version = "", latestVersion = "";
     private long generation;
     private Cancellation request;
@@ -29,7 +30,10 @@ final class RemoteVersionCheck {
         this.notify = notify;
     }
 
+    void setOnCompleted(Runnable listener) { onCompleted = listener; }
     boolean isUpdateAvailable() { return updateAvailable; }
+    boolean isCompleted() { return completed; }
+    boolean isFetchFailed() { return fetchFailed; }
     String hostVersion() { return version; }
     String latestVersion() { return latestVersion; }
 
@@ -47,17 +51,29 @@ final class RemoteVersionCheck {
         if (!connected || !receivedHostInfo || attempted) return;
         attempted = true;
         // iOS treats missing/invalid peer versions as legacy, without a request.
-        if (version.isEmpty()) { updateAvailable = true; notify.run(); return; }
+        if (version.isEmpty()) {
+            completed = true;
+            updateAvailable = true;
+            notify.run();
+            if (onCompleted != null) onCompleted.run();
+            return;
+        }
         long currentGeneration = generation;
         String currentVersion = version;
         request = fetcher.fetch(data -> {
             if (generation != currentGeneration || !connected) return;
             request = null;
-            if (data != null && NativeSession.nHasAppUpdate(currentVersion, data)) {
-                updateAvailable = true;
+            completed = true;
+            if (data == null) {
+                fetchFailed = true;
+            } else {
                 latestVersion = parseLatestVersion(data);
-                notify.run();
+                if (NativeSession.nHasAppUpdate(currentVersion, data)) {
+                    updateAvailable = true;
+                    notify.run();
+                }
             }
+            if (onCompleted != null) onCompleted.run();
         });
     }
 
@@ -67,7 +83,19 @@ final class RemoteVersionCheck {
             String candidate = obj.optString("latest_version", "");
             if (candidate.isEmpty()) candidate = obj.optString("version", "");
             if (candidate.startsWith("v") || candidate.startsWith("V")) candidate = candidate.substring(1);
-            return candidate.trim();
+            candidate = candidate.trim();
+            if (!candidate.isEmpty() && !candidate.contains("-")) {
+                int patch = obj.optInt("patch", -1);
+                if (patch < 0) {
+                    String patchStr = obj.optString("patch", "").trim();
+                    if (patchStr.matches("[0-9]{1,4}")) {
+                        try { patch = Integer.parseInt(patchStr); }
+                        catch (NumberFormatException ignored) { }
+                    }
+                }
+                if (patch > 0) candidate = candidate + "-" + patch;
+            }
+            return candidate;
         } catch (org.json.JSONException ignored) {
             return "";
         }
@@ -75,7 +103,7 @@ final class RemoteVersionCheck {
 
     void reset() {
         ++generation;
-        connected = receivedHostInfo = attempted = updateAvailable = false;
+        connected = receivedHostInfo = attempted = completed = fetchFailed = updateAvailable = false;
         version = "";
         latestVersion = "";
         if (request != null) request.cancel();

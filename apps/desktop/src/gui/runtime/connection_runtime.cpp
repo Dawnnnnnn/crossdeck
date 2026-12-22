@@ -138,9 +138,10 @@ void GuiRuntime::InitializeViewerPreferences(RemoteSession& session, std::string
   session.device_preference_key_ = std::move(device);
   session.clipboard_sync_enabled_ =
       config_center_->IsDeviceClipboardSyncEnabled(session.device_preference_key_);
-  // Apply mute before the first audio subscription. DeskHub and no-screen-only
-  // sessions start muted independently.
-  if (!session.wall_managed_ && !session.IsNoScreenOnly())
+  // Apply mute before the first audio subscription. DeskHub, no-screen-only,
+  // and extended-display sessions start muted independently.
+  if (!session.wall_managed_ && !session.IsNoScreenOnly() &&
+      !session.IsExtendedDisplayOnly())
     session.audio_capture_button_pressed_ =
         remote_display_settings_.GetToolbarPreferences(session.device_preference_key_).audio;
   {
@@ -193,6 +194,9 @@ void GuiRuntime::InitializeViewerPreferences(RemoteSession& session, std::string
     session.remote_update_supported_ = false;
     session.remote_update_silent_capable_ = false;
     session.remote_update_requires_local_auth_ = false;
+    session.supports_headless_remote_update_.store(false, std::memory_order_relaxed);
+    session.remote_update_legacy_downgraded_.store(false, std::memory_order_relaxed);
+    session.last_remote_update_action_ = RemoteUpdateAction::check_only;
     session.remote_update_current_version_.clear();
     session.remote_update_stage_ = RemoteUpdateStage::idle;
     session.remote_update_latest_version_.clear();
@@ -201,6 +205,16 @@ void GuiRuntime::InitializeViewerPreferences(RemoteSession& session, std::string
     session.remote_update_reason_.clear();
     session.active_remote_update_request_id_ = 0;
     session.remote_update_restarting_pending_ = false;
+  }
+  session.host_supports_extended_display_.store(false, std::memory_order_relaxed);
+  session.host_extended_display_driver_ready_.store(false, std::memory_order_relaxed);
+  session.host_extended_display_max_count_.store(0, std::memory_order_relaxed);
+  {
+    std::lock_guard lock(session.extended_display_mutex_);
+    session.extended_display_status_ = {};
+    session.extended_display_auto_start_sent_ = false;
+    session.extended_display_status_received_ = false;
+    ++session.extended_display_status_revision_;
   }
 }
 
@@ -319,6 +333,11 @@ void GuiRuntime::HandlePendingRejoins() {
     }
   }
   for (const auto& props : pending) {
+    ExtendedDisplayCommand ext_cmd{};
+    {
+      std::lock_guard lock(props->extended_display_mutex_);
+      ext_cmd = props->extended_display_initial_cmd_;
+    }
     // Password submission already entered the validating state. Let Join
     // report its result even when this device is absent from the presence
     // cache (for example, a newly added DeskHub device). A failed presence
@@ -327,7 +346,11 @@ void GuiRuntime::HandlePendingRejoins() {
               {.background = props->wall_managed_.load(),
                .view_only = props->view_only_.load(),
                .file_transfer = props->file_transfer_only_.load(),
-               .port_forward = props->tunnel_only_.load()});
+               .port_forward = props->tunnel_only_.load(),
+               .remote_app = props->remote_app_only_.load(),
+               .remote_update = props->remote_update_only_.load(),
+               .extended_display = props->extended_display_only_.load(),
+               .extended_display_initial_cmd = std::move(ext_cmd)});
   }
 }
 
@@ -419,6 +442,7 @@ void GuiRuntime::HandlePresenceProbeTimeout() {
 
 void GuiRuntime::HandleServerControllerDisconnected(
     const std::string& remote_id, const char* reason) {
+  extended_display_.OnControllerDisconnected(remote_id);
   gamepad_host_.OnControllerDisconnected(remote_id);
   port_forward_.RemoveHostSession(remote_id, /*async_stop=*/true);
   if (auto events = ControllerEvents(remote_id)) {
@@ -803,6 +827,19 @@ int GuiRuntime::ForceSignalReconnect(bool register_device) {
 void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
   if (!props) return;
   if (microphone_target_ == props) StopMicrophone();
+  if (props->extended_display_only_.load() && props->peer_ &&
+      props->connection_established_) {
+    // Explicit user close: request immediate virtual display teardown on host
+    // instead of waiting for the 10-second unexpected-disconnect grace period.
+    RemoteAction stop_action{};
+    stop_action.type = ControlType::extended_display_command;
+    stop_action.extended_display_cmd.action = ExtendedDisplayAction::stop;
+    const auto payload = stop_action.to_json();
+    if (!payload.empty()) {
+      MiniRtcSendReliableDataFrame(props->peer_, payload.data(), payload.size(),
+                                   props->control_data_label_.c_str());
+    }
+  }
   if (props->lan_session_ && !props->lan_session_->closing) {
     if (lan_) lan_->Close(props->lan_session_);
     return;
@@ -825,7 +862,8 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
   std::shared_ptr<std::vector<unsigned char>> frame_snapshot;
   int video_width = 0;
   int video_height = 0;
-  const bool save_preview = config_center_->IsSaveRemotePreviews();
+  const bool save_preview = config_center_->IsSaveRemotePreviews() &&
+                            !props->remote_update_only_.load();
   if (save_preview) {
     std::lock_guard<std::mutex> lock(props->video_frame_mutex_);
     frame_snapshot = props->front_frame_;
@@ -875,7 +913,8 @@ void GuiRuntime::CloseRemoteSession(std::shared_ptr<RemoteSession> props) {
        warned = props->password_save_warning_shown_, &warning = password_save_warning_]() mutable {
         if (peer_closed.valid()) peer_closed.get();
         else if (props->peer_events_) props->peer_events_->Deactivate();
-        if (thumbnail && props->was_connected_) {
+        if (thumbnail && props->was_connected_ &&
+            !props->remote_update_only_.load()) {
           const char* nv12 = frame_snapshot && !frame_snapshot->empty()
               ? reinterpret_cast<const char*>(frame_snapshot->data()) : nullptr;
           const auto direct = props->lan_session_;
@@ -1148,7 +1187,7 @@ void GuiRuntime::ResetRemoteSessionResources(
 }
 
 std::shared_ptr<GuiRuntime::RemoteSession> GuiRuntime::FindRemoteSession(
-    const std::string& remote_id) {
+    const std::string& remote_id) const {
   if (remote_id.empty()) {
     return nullptr;
   }
@@ -1207,11 +1246,18 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
     if (!background) {
       auto& queued = pending_reconnects_.at(remote_id);
       queued.mode.background = false;
-      queued.mode.view_only = mode.view_only && !mode.file_transfer && !mode.port_forward;
+      queued.mode.view_only = mode.view_only && !mode.file_transfer &&
+                              !mode.port_forward && !mode.remote_update;
       queued.mode.file_transfer = mode.file_transfer;
       queued.mode.port_forward = mode.port_forward;
-      connection_dialog_target_ = remote_id;
-      show_connection_status_window_ = true;
+      queued.mode.remote_app = mode.remote_app;
+      queued.mode.remote_update = mode.remote_update;
+      queued.mode.extended_display = mode.extended_display;
+      queued.mode.extended_display_initial_cmd = mode.extended_display_initial_cmd;
+      if (!mode.remote_update) {
+        connection_dialog_target_ = remote_id;
+        show_connection_status_window_ = true;
+      }
     }
     LOG_INFO("Reconnect queued until previous peer is destroyed");
     return 0;
@@ -1221,7 +1267,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
   if (!HasRegistration()) return -1;
   LOG_INFO("Connecting to remote device");
   LOG_DEBUG("Connect to [{}]", remote_id);
-  if (!background) connection_dialog_target_ = remote_id;
+  if (!background && !mode.remote_update) connection_dialog_target_ = remote_id;
 
   bool exists = stale != nullptr;
   if (stale) {
@@ -1315,7 +1361,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         props->peer_ = config_center_->CreateIdPeer(&props->params_, dll_log_path_.c_str(), preferred_video_codec_);
 
         props->connection_status_.store(MiniRtcConnectionConnecting);
-        if (!background) show_connection_status_window_ = true;
+        if (!background && !mode.remote_update) show_connection_status_window_ = true;
 
         if (!props->peer_) {
           props->join_error_ = "对等连接失败";
@@ -1380,10 +1426,36 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
     props->port_forward_auto_open_ = true;
     props->port_forward_unsupported_prompt_ = false;
     props->disconnect_when_transfers_finish_ = false;
+  } else if (mode.remote_update) {
+    if (!props->stream_window_open_ && !props->wall_managed_ &&
+        !props->file_transfer_only_ && !props->tunnel_only_ &&
+        !props->remote_app_only_ && !props->extended_display_only_) {
+      props->remote_update_only_ = true;
+    }
+  } else if (mode.extended_display) {
+    props->file_transfer_only_ = false;
+    props->tunnel_only_ = false;
+    props->remote_update_only_ = false;
+    props->remote_app_only_ = false;
+    props->extended_display_only_ = true;
+    props->stream_window_open_ = true;
+    {
+      std::lock_guard ext_lock(props->extended_display_mutex_);
+      props->extended_display_initial_cmd_ = mode.extended_display_initial_cmd;
+      props->extended_display_auto_start_sent_ = false;
+    }
+    const bool allow_input =
+        !props->view_only_ && mode.extended_display_initial_cmd.allow_input;
+    props->control_mouse_ = allow_input;
+    props->enable_mouse_control_ = allow_input;
+    props->audio_capture_button_pressed_ = false;
   } else {
     const bool was_file_only = props->file_transfer_only_.exchange(false);
     const bool was_tunnel_only = props->tunnel_only_.exchange(false);
-    const bool was_no_screen_only = was_file_only || was_tunnel_only;
+    const bool was_remote_update_only = props->remote_update_only_.exchange(false);
+    const bool was_no_screen_only =
+        was_file_only || was_tunnel_only || was_remote_update_only;
+    props->extended_display_only_ = false;
     props->file_browser_auto_open_ = false;
     props->file_browser_unsupported_prompt_ = false;
     props->file_browser_legacy_fallback_ = false;
@@ -1402,7 +1474,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
     }
   }
   if (!props->connection_established_) {
-    if (!background) show_connection_status_window_ = true;
+    if (!background && !mode.remote_update) show_connection_status_window_ = true;
 
     if (props->join_attempt_) return 0;  // A duplicate click shares the original deadline.
     props->remember_password_ = remember_password;
@@ -1414,6 +1486,10 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
 
     // Ask locally before Join; an empty-password round trip is no longer needed.
     if (!props->connection_auth_.Begin(props->remote_password_)) {
+      if (mode.remote_update && !background) {
+        connection_dialog_target_ = remote_id;
+        show_connection_status_window_ = true;
+      }
       props->rejoin_ = false;
       return 0;
     }

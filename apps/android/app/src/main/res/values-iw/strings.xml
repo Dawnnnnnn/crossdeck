@@ -712,4 +712,71 @@
     <string name="text_dabb1667d88f3143" formatted="false">"ניתוב רשת"</string>
     <string name="text_4e2a817d9b817d65" formatted="false">"בקר משחק"</string>
     <string name="text_db43c41a66bda2a8" formatted="false">"טקסט הלוח חורג מ-4 MiB"</string>
+    <string name="text_bd9890ee0dd4a7ec" formatted="false">"בדיקה / עדכון מרחוק"</string>
+    <string name="text_a2b46fee094fadcc" formatted="false">"עדכון מרחוק נתמך רק במארחי שולחן עבודה של Windows,‏ macOS ו-Linux."</string>
+    <string name="text_be4c81ac6de3c7be" formatted="false">"פתח שולחן עבודה מרוחק"</string>
+    <string name="text_5694a56c3deceb95" formatted="false">"גרסה נוכחית: v{0}"</string>
+    <string name="text_76d6615e2553f50b" formatted="false">"מתחבר ללא תצוגת מסך…"</string>
+    <string name="text_5faef11f78780a32" formatted="false">"יתבצע חיבור מחדש ברקע ללא מסך לאימות הגרסה החדשה ולאחריו ניתוק אוטומטי."</string>
+    <string name="text_7fb1abbe89545815" formatted="false">"המארח המרוחק עודכן בהצלחה."</string>
+    <string name="text_95141843a2bd689a" formatted="false">"להפעלה זו אין הרשאה לעדכון מרחוק. נסה שוב או פתח את שולחן העבודה המרוחק."</string>
+    <string name="text_facad25138baee5d" formatted="false">"גרסה זו של המארח המרוחק אינה תומכת בעדכון אוטומטי מרחוק. יש לעדכן ידנית."</string>
+    <string name="text_a1b2638510a8886b" formatted="false">"לא ניתן להשיג מקומית את פרטי הגרסה העדכנית. לחץ על נסה שוב כדי לבדוק ישירות דרך המארח."</string>
+    <string name="text_6637eea366cecc86" formatted="false">"המתן ברקע"</string>
+    <string name="text_ca05aae6c04090bd" formatted="false">"מחובר. קורא את גרסת המארח המרוחק…"</string>
+    <string name="text_609e9297e213fda3" formatted="false">"קורא את גרסת המארח…"</string>
+    <string name="text_4c4d67769947d677" formatted="false">"מתחבר מחדש ללא מסך…"</string>
+    <string name="text_72ff7de9988e36d6" formatted="false">"קיימת הפעלה מרוחקת פעילה אחרת. נתק אותה לפני בדיקת מכשיר אחר."</string>
+    <string name="text_c1c804c0bf3787ef" formatted="false">"התחבר כמסך מורחב"</string>
+    <string name="text_fdc1207cd2f9df04" formatted="false">"מסך מורחב"</string>
+    <string name="text_bd2b393267cef22d" formatted="false">"מיקום ביחס למארח"</string>
+    <string name="text_6a24b14f33c72be4" formatted="false">"שמאל"</string>
+    <string name="text_1cf1d4d0b24b0b16" formatted="false">"ימין"</string>
+    <string name="text_3e9f8413bca1bff8" formatted="false">"למעלה"</string>
+    <string name="text_b399f3748fa231b7" formatted="false">"למטה"</string>
+    <string name="text_f48164ea8a3451e1" formatted="false">"קצב רענון"</string>
+    <string name="text_ab12b9f331f90d9d" formatted="false">"התאם למסך המקומי"</string>
+    <string name="text_f3a272f156efa705" formatted="false">"אפשר קלט מגע, מקלדת ועכבר"</string>
+    <string name="text_e727eecd015e42d6" formatted="false">"כאשר כבוי, פועל כתצוגה בלבד תוך הצגת סמן העכבר של המארח."</string>
+    <string name="text_9161d7dc365d10f8" formatted="false">"חבר מסך מורחב"</string>
+    <string name="text_e430c9e11ccb06f6" formatted="false">"התקן דרייבר"</string>
+    <string name="text_ce6da56a6eeb0686" formatted="false">"מצב מסך מורחב תומך כעת במארחי Windows בלבד."</string>
+    <string name="text_74ff13f7d35173fa" formatted="false">"מצב מסך מורחב תומך במארחי Windows בלבד (המכשיר שנבחר: {0})."</string>
+    <string name="text_fd8d8360181632aa" formatted="false">"כבר קיים חיבור פעיל. נתק אותו לפני הפעלת מסך מורחב."</string>
+    <string name="text_70d6ccb22290f3df" formatted="false">"יוצר מסך מורחב וירטואלי ב-Windows…"</string>
+    <string name="text_efe728c66216a8ee" formatted="false">"מכין מסך מורחב וירטואלי ב-Windows…"</string>
+    <string name="text_87c96748338e9c9f" formatted="false">"מבקש מהמארח להתקין את דרייבר התצוגה הווירטואלית…"</string>
+    <string name="text_be4f56b27fceb336" formatted="false">"יוצא ממסך מורחב…"</string>
+    <string name="text_7209a4671cd4ad67" formatted="false">"חסר דרייבר תצוגה וירטואלית במארח"</string>
+    <string name="text_ac2bad600bc3cf8f" formatted="false">"נדרשות הרשאות מנהל במארח"</string>
+    <string name="text_8c674747c71fb756" formatted="false">"מסך מורחב אינו נתמך במארח"</string>
+    <string name="text_6c18e163a5272b45" formatted="false">"הפעלת המסך המורחב נכשלה"</string>
+    <string name="text_a6f541cd75d82e91" formatted="false">"הפעלת המסך המורחב נכשלה. נסה שוב."</string>
+    <string name="text_42674c53f4ad0f70" formatted="false">"שגיאת מסך מורחב: {0}"</string>
+    <string name="text_9e8285b9cd3340ef" formatted="false">"המארח המרוחק אינו תומך במצב מסך מורחב (מארחי Windows בלבד)."</string>
+    <string name="text_61867d3920da0cf8" formatted="false">"דרייבר התצוגה הווירטואלית (usbmmidd) אינו מותקן במארח ה-Windows."</string>
+    <string name="text_f75e9ad68fa7382c" formatted="false">"קבצי דרייבר התצוגה הווירטואלית חסרים במארח ה-Windows. התקן מחדש את הגרסה העדכנית של CrossDeck."</string>
+    <string name="text_e6580da17d63a922" formatted="false">"למארח חסרות הרשאות מנהל או שירות מערכת כדי ליצור או להתקין מסך מורחב וירטואלי."</string>
+    <string name="text_d598938b82f4fc42" formatted="false">"הקש על \"התקן דרייבר\" כדי לבקש ממארח ה-Windows להתקין אוטומטית (ייתכן שתופיע בקשת UAC אם השירות אינו מותקן)."</string>
+    <string name="text_23239012f4f69ec7" formatted="false">"מסך הפרטיות פעיל במארח ולא ניתן להפעיל במקביל מצב מסך מורחב."</string>
+    <string name="text_d6fdba03a4175f20" formatted="false">"המארח הגיע למספר המרבי של מסכים מורחבים פעילים."</string>
+    <string name="text_30c75e89bf881579" formatted="false">"הרזולוציה או קצב הרענון המבוקשים אינם נתמכים במארח."</string>
+    <string name="text_ced760a1868e80e0" formatted="false">"החלת פריסת המסך המורחב במארח נכשלה. נסה שוב או בדוק את הגדרות התצוגה."</string>
+    <string name="text_621c6287b9cf6288" formatted="false">"יצירת המסך המורחב הווירטואלי במארח נכשלה. נסה שוב."</string>
+    <string name="text_f92ac6671c3ff007" formatted="false">"שחרור המסך המורחב הווירטואלי במארח נכשל."</string>
+    <string name="text_fb4ee6f341a374a4" formatted="false">"להפעלה זו אין הרשאה לשליטה במסך מורחב."</string>
+    <string name="text_9d18cbeccf0f7e4f" formatted="false">"המארח מטפל כעת בשינוי תצוגה אחר. נסה שוב בעוד רגע."</string>
+    <string name="text_273d6387abeef5f3" formatted="false">"דרייבר התצוגה הווירטואלית הותקן. הפעל מחדש את מארח ה-Windows לפני החיבור."</string>
+    <string name="text_c7fa6b0129b534f6" formatted="false">"מיקום: "</string>
+    <string name="text_e737f0e30b57e3bc" formatted="false">"מגע: פעיל"</string>
+    <string name="text_f30aa258fb2578ad" formatted="false">"מגע: כבוי"</string>
+    <string name="text_55c96013b4e2e620" formatted="false">"נדרשות הרשאות מנהל או שירות מערכת במארח כדי להפעיל מסך מורחב."</string>
+    <string name="text_f8dc62b5e0e0e936" formatted="false">"מסך מורחב פעיל ברקע, הקש כדי לחזור"</string>
+    <string name="text_6c2b6443c41fa934" formatted="false">"מסך מורחב מחובר; נשאר פעיל גם בעת החלפת אפליקציות"</string>
+    <string name="text_8c56f94626db85ef" formatted="false">"מסך מורחב אינו נתמך במכשיר זה"</string>
+    <string name="text_a6388db8d1b03a18" formatted="false">"גרסת מארח ה-Windows ישנה מדי. עדכן תחילה את המארח לגרסה העדכנית לשימוש במסך מורחב."</string>
+    <string name="text_b2ba8b2032ffdd98" formatted="false">"המסך הווירטואלי של Windows ישוחרר מיד ותחזור למסך הבית."</string>
+    <string name="text_df864861706a9f8f" formatted="false">"צא ממסך מורחב"</string>
+    <string name="text_37aae02dbde622d5" formatted="false">"לצאת ממצב מסך מורחב?"</string>
+    <string name="text_87f80bd40d7156a4" formatted="false">" (התאמה אוטומטית לרוחב)"</string>
 </resources>

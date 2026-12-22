@@ -81,6 +81,10 @@ void ReleaseCaptureD3DDevice(
     device->SetPrivateDataInterface(
         __uuidof(minirtc::D3D11CaptureFeedback), nullptr);
   }
+  if (context) {
+    context->ClearState();
+    context->Flush();
+  }
   context.Reset();
   device.Reset();
 }
@@ -490,6 +494,7 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
               monitor_index, (int)hr);
     return false;
   }
+  ReleaseCaptureD3DDevice(d3d_device_, d3d_context_);
   d3d_context_ = std::move(output_context);
   d3d_device_ = std::move(output_device);
 

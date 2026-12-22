@@ -2,6 +2,14 @@
 #include "../../../desktop/src/gui/runtime/connection_mode_classifier.h"
 #include <gamepad_wire.h>
 #include <web_clipboard_protocol.h>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#endif
+#include <preview_subscription.h>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -391,5 +399,178 @@ int main() {
     assert(!web_clipboard::SendText(
         too_large, 0, web_clipboard::kChunkBytes,
         [](const std::string&) { return true; }, kMaxChunked));
+  }
+
+  // Issue #12: Headless remote_update_only & extended_display_only ready handshakes.
+  {
+    const auto ru_msg = mobile_controller::ReadyHostInfoMessage(
+        "1.7.13-29", R"([{"display_key":"main","width":1920,"height":1080}])",
+        /*tunnel_only=*/false, /*file_transfer_only=*/false,
+        /*remote_update_only=*/true, /*extended_display_only=*/false);
+    assert(!ru_msg.empty());
+    RemoteAction parsed_ru{};
+    assert(parsed_ru.from_json(ru_msg));
+    assert(parsed_ru.type == ControlType::host_infomation);
+    assert(parsed_ru.i.platform == HostPlatform::Android);
+    assert(parsed_ru.i.file_transfer_only);
+    assert(parsed_ru.i.remote_update_only);
+    assert(!parsed_ru.i.tunnel_only);
+    assert(!parsed_ru.i.extended_display_only);
+    assert(parsed_ru.preferred_display_resolutions.empty());
+    FreeRemoteAction(parsed_ru);
+
+    // extended_display_only must NOT set file_transfer_only so Display1 video flows.
+    const auto ext_msg = mobile_controller::ReadyHostInfoMessage(
+        "1.7.13-29", R"([{"display_key":"main","width":1920,"height":1080}])",
+        /*tunnel_only=*/false, /*file_transfer_only=*/false,
+        /*remote_update_only=*/false, /*extended_display_only=*/true);
+    assert(!ext_msg.empty());
+    RemoteAction parsed_ext{};
+    assert(parsed_ext.from_json(ext_msg));
+    assert(parsed_ext.type == ControlType::host_infomation);
+    assert(parsed_ext.i.extended_display_only);
+    assert(!parsed_ext.i.file_transfer_only);
+    assert(!parsed_ext.i.tunnel_only);
+    assert(!parsed_ext.i.remote_update_only);
+    assert(parsed_ext.preferred_display_resolutions.empty());
+    FreeRemoteAction(parsed_ext);
+
+    // HostInfo capability advertisement round-trip.
+    RemoteAction host_caps = MakeHostInformation(
+        "Win-Desktop", {}, true, "1.7.13-29", HostPlatform::Windows);
+    host_caps.i.supports_headless_remote_update = true;
+    host_caps.i.supports_extended_display = true;
+    host_caps.i.extended_display_driver_ready = true;
+    host_caps.i.extended_display_max_count = 2;
+    const std::string host_caps_json = host_caps.to_json();
+    FreeRemoteAction(host_caps);
+    RemoteAction parsed_caps{};
+    assert(parsed_caps.from_json(host_caps_json));
+    assert(parsed_caps.i.supports_headless_remote_update);
+    assert(parsed_caps.i.supports_extended_display);
+    assert(parsed_caps.i.extended_display_driver_ready);
+    assert(parsed_caps.i.extended_display_max_count == 2);
+    FreeRemoteAction(parsed_caps);
+  }
+
+  // Issue #12: Legacy headless remote-update promote + paused/interactive preview subscription.
+  {
+    const auto promote_msg =
+        mobile_controller::PromoteHeadlessForLegacyUpdateHostInfoMessage("1.7.13-29");
+    assert(!promote_msg.empty());
+    const auto promote_json = nlohmann::json::parse(promote_msg);
+    assert(promote_json.at("host_info").at("file_transfer_only") == false);
+    assert(promote_json.at("host_info").at("tunnel_only") == false);
+    assert(promote_json.at("host_info").at("remote_update_only") == false);
+    RemoteAction parsed_promote{};
+    assert(parsed_promote.from_json(promote_msg));
+    assert(parsed_promote.type == ControlType::host_infomation);
+    assert(!parsed_promote.i.file_transfer_only);
+    assert(!parsed_promote.i.tunnel_only);
+    assert(!parsed_promote.i.remote_update_only);
+    FreeRemoteAction(parsed_promote);
+
+    assert(mobile_controller::PausedPreviewSubscriptionMessage(0).empty());
+    const auto paused_msg = mobile_controller::PausedPreviewSubscriptionMessage(1);
+    assert(!paused_msg.empty());
+    const auto paused_sub = PreviewSubscription::Parse(nlohmann::json::parse(paused_msg));
+    assert(paused_sub.has_value());
+    assert(paused_sub->request_id == 1);
+    assert(paused_sub->fps == 0);
+    assert(!paused_sub->audio);
+
+    assert(mobile_controller::InteractivePreviewSubscriptionMessage(0).empty());
+    const auto resume_msg = mobile_controller::InteractivePreviewSubscriptionMessage(2, true);
+    assert(!resume_msg.empty());
+    const auto resume_sub = PreviewSubscription::Parse(nlohmann::json::parse(resume_msg));
+    assert(resume_sub.has_value());
+    assert(resume_sub->request_id == 2);
+    assert(resume_sub->fps == 60);
+    assert(resume_sub->audio);
+    assert(resume_sub->IsNewerThan(*paused_sub));
+  }
+
+  // Issue #12: Extended display command normalization, rejection, and status round-trip.
+  {
+    // Odd dimensions, out-of-range refresh rate, invalid request_id chars are normalized cleanly.
+    const auto start_msg = mobile_controller::ExtendedDisplayCommandMessage(
+        static_cast<int>(ExtendedDisplayAction::start), "req-1!@#_ok",
+        static_cast<int>(ExtendedDisplayPlacement::left), 2559, 1599, 115, 148, true);
+    assert(!start_msg.empty());
+    RemoteAction parsed_start{};
+    assert(parsed_start.from_json(start_msg));
+    assert(parsed_start.type == ControlType::extended_display_command);
+    assert(parsed_start.extended_display_cmd.action == ExtendedDisplayAction::start);
+    assert(parsed_start.extended_display_cmd.request_id == "req-1_ok");
+    assert(parsed_start.extended_display_cmd.placement == ExtendedDisplayPlacement::left);
+    assert(parsed_start.extended_display_cmd.width == 2558);
+    assert(parsed_start.extended_display_cmd.height == 1598);
+    assert(parsed_start.extended_display_cmd.refresh_rate == 120);
+    assert(parsed_start.extended_display_cmd.dpi_percent == 150);
+    assert(parsed_start.extended_display_cmd.allow_input);
+
+    // Stop command zeroes dimensions/refresh/dpi cleanly.
+    const auto stop_msg = mobile_controller::ExtendedDisplayCommandMessage(
+        static_cast<int>(ExtendedDisplayAction::stop), "stop-1",
+        static_cast<int>(ExtendedDisplayPlacement::right), 1920, 1080, 60, 100, false);
+    assert(!stop_msg.empty());
+    RemoteAction parsed_stop{};
+    assert(parsed_stop.from_json(stop_msg));
+    assert(parsed_stop.type == ControlType::extended_display_command);
+    assert(parsed_stop.extended_display_cmd.action == ExtendedDisplayAction::stop);
+    assert(parsed_stop.extended_display_cmd.width == 0);
+    assert(parsed_stop.extended_display_cmd.height == 0);
+    assert(parsed_stop.extended_display_cmd.refresh_rate == 0);
+    assert(parsed_stop.extended_display_cmd.dpi_percent == 0);
+
+    // Install driver & update layout commands round-trip.
+    const auto install_msg = mobile_controller::ExtendedDisplayCommandMessage(
+        static_cast<int>(ExtendedDisplayAction::install_driver), "drv-1",
+        static_cast<int>(ExtendedDisplayPlacement::top), 0, 0, 0, 0, false);
+    assert(!install_msg.empty());
+    RemoteAction parsed_install{};
+    assert(parsed_install.from_json(install_msg));
+    assert(parsed_install.extended_display_cmd.action == ExtendedDisplayAction::install_driver);
+
+    const auto update_msg = mobile_controller::ExtendedDisplayCommandMessage(
+        static_cast<int>(ExtendedDisplayAction::update_layout), "upd-2",
+        static_cast<int>(ExtendedDisplayPlacement::bottom), 2560, 1440, 90, 0, false);
+    assert(!update_msg.empty());
+    RemoteAction parsed_update{};
+    assert(parsed_update.from_json(update_msg));
+    assert(parsed_update.extended_display_cmd.action == ExtendedDisplayAction::update_layout);
+    assert(parsed_update.extended_display_cmd.placement == ExtendedDisplayPlacement::bottom);
+    assert(parsed_update.extended_display_cmd.width == 2560);
+    assert(parsed_update.extended_display_cmd.height == 1440);
+    assert(parsed_update.extended_display_cmd.refresh_rate == 90);
+    assert(!parsed_update.extended_display_cmd.allow_input);
+
+    // Out-of-range action or placement rejected.
+    assert(mobile_controller::ExtendedDisplayCommandMessage(-1, "x", 1, 1920, 1080, 60, 0, true).empty());
+    assert(mobile_controller::ExtendedDisplayCommandMessage(99, "x", 1, 1920, 1080, 60, 0, true).empty());
+    assert(mobile_controller::ExtendedDisplayCommandMessage(1, "x", -1, 1920, 1080, 60, 0, true).empty());
+    assert(mobile_controller::ExtendedDisplayCommandMessage(1, "x", 9, 1920, 1080, 60, 0, true).empty());
+
+    // ExtendedDisplayStatus round-trip (negative left coordinate for left-side display).
+    RemoteAction status{};
+    status.type = ControlType::extended_display_status;
+    status.extended_display_st.state = ExtendedDisplayState::active;
+    status.extended_display_st.request_id = "req-1_ok";
+    status.extended_display_st.placement = ExtendedDisplayPlacement::left;
+    status.extended_display_st.applied_width = 2560;
+    status.extended_display_st.applied_height = 1600;
+    status.extended_display_st.refresh_rate = 120;
+    status.extended_display_st.left = -2560;
+    status.extended_display_st.top = 0;
+    status.extended_display_st.right = 0;
+    status.extended_display_st.bottom = 1600;
+    status.extended_display_st.allow_input = true;
+    status.extended_display_st.reason = "";
+    const std::string status_json = status.to_json();
+    assert(!status_json.empty());
+    RemoteAction decoded_status{};
+    assert(decoded_status.from_json(status_json));
+    assert(decoded_status.type == ControlType::extended_display_status);
+    assert(decoded_status.extended_display_st == status.extended_display_st);
   }
 }

@@ -179,6 +179,12 @@ void ResetHostInfo(HostInfo& info) {
   info.supports_gamepad = false;
   info.gamepad_max_slots = 0;
   info.gamepad_driver_status[0] = '\0';
+  info.remote_update_only = false;
+  info.supports_headless_remote_update = false;
+  info.supports_extended_display = false;
+  info.extended_display_driver_ready = false;
+  info.extended_display_max_count = 0;
+  info.extended_display_only = false;
 }
 
 void CopyBoundedUtf8(char* dst, std::size_t capacity, const std::string& src) {
@@ -300,6 +306,65 @@ bool ContainsForbiddenUpdateKeys(const json& obj) {
   };
   for (const char* key : kForbiddenKeys) {
     if (obj.contains(key)) return true;
+  }
+  return false;
+}
+
+bool ParseExtendedDisplayPlacementValue(const json& value,
+                                        ExtendedDisplayPlacement& out) {
+  if (value.is_string()) {
+    return ParseExtendedDisplayPlacement(value.get_ref<const std::string&>(),
+                                         &out);
+  }
+  if (value.is_number_integer()) {
+    if (value.is_number_unsigned() &&
+        value.get<uint64_t>() >
+            static_cast<uint64_t>(ExtendedDisplayPlacement::bottom)) {
+      return false;
+    }
+    const int64_t v = value.get<int64_t>();
+    if (!ValidExtendedDisplayPlacement(v)) return false;
+    out = static_cast<ExtendedDisplayPlacement>(v);
+    return true;
+  }
+  return false;
+}
+
+bool ParseExtendedDisplayActionValue(const json& value,
+                                     ExtendedDisplayAction& out) {
+  if (value.is_string()) {
+    return ParseExtendedDisplayAction(value.get_ref<const std::string&>(),
+                                      &out);
+  }
+  if (value.is_number_integer()) {
+    if (value.is_number_unsigned() &&
+        value.get<uint64_t>() >
+            static_cast<uint64_t>(ExtendedDisplayAction::install_driver)) {
+      return false;
+    }
+    const int64_t v = value.get<int64_t>();
+    if (!ValidExtendedDisplayAction(v)) return false;
+    out = static_cast<ExtendedDisplayAction>(v);
+    return true;
+  }
+  return false;
+}
+
+bool ParseExtendedDisplayStateValue(const json& value,
+                                    ExtendedDisplayState& out) {
+  if (value.is_string()) {
+    return ParseExtendedDisplayState(value.get_ref<const std::string&>(), &out);
+  }
+  if (value.is_number_integer()) {
+    if (value.is_number_unsigned() &&
+        value.get<uint64_t>() >
+            static_cast<uint64_t>(ExtendedDisplayState::failed)) {
+      return false;
+    }
+    const int64_t v = value.get<int64_t>();
+    if (!ValidExtendedDisplayState(v)) return false;
+    out = static_cast<ExtendedDisplayState>(v);
+    return true;
   }
   return false;
 }
@@ -803,6 +868,51 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"reason", BoundedUtf8String(st.reason, kMaxGamepadReasonBytes - 1)}};
       break;
     }
+    case ControlType::extended_display_command: {
+      const auto& cmd = action.extended_display_cmd;
+      if (!ValidExtendedDisplayCommand(cmd)) return {};
+      const char* action_name = ExtendedDisplayActionName(cmd.action);
+      const char* placement_name = ExtendedDisplayPlacementName(cmd.placement);
+      if (!action_name || action_name[0] == '\0' || !placement_name ||
+          placement_name[0] == '\0') {
+        return {};
+      }
+      object["extended_display_command"] = {
+          {"action", action_name},
+          {"request_id", cmd.request_id},
+          {"placement", placement_name},
+          {"width", cmd.width},
+          {"height", cmd.height},
+          {"refresh_rate", cmd.refresh_rate},
+          {"dpi_percent", cmd.dpi_percent},
+          {"allow_input", cmd.allow_input}};
+      break;
+    }
+    case ControlType::extended_display_status: {
+      const auto& st = action.extended_display_st;
+      if (!ValidExtendedDisplayStatus(st)) return {};
+      const char* state_name = ExtendedDisplayStateName(st.state);
+      const char* placement_name = ExtendedDisplayPlacementName(st.placement);
+      if (!state_name || state_name[0] == '\0' || !placement_name ||
+          placement_name[0] == '\0') {
+        return {};
+      }
+      object["extended_display_status"] = {
+          {"state", state_name},
+          {"request_id", st.request_id},
+          {"placement", placement_name},
+          {"applied_width", st.applied_width},
+          {"applied_height", st.applied_height},
+          {"refresh_rate", st.refresh_rate},
+          {"left", st.left},
+          {"top", st.top},
+          {"right", st.right},
+          {"bottom", st.bottom},
+          {"allow_input", st.allow_input},
+          {"reason",
+           BoundedUtf8String(st.reason, kMaxExtendedDisplayReasonBytes - 1)}};
+      break;
+    }
     case ControlType::disconnect_lock_request:
     case ControlType::disconnect_lock_result:
       object["request_id"] = action.lock_request_id;
@@ -974,6 +1084,20 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           object["host_info"]["gamepad_driver_status"] = gp_status;
         }
       }
+      if (action.i.remote_update_only)
+        object["host_info"]["remote_update_only"] = true;
+      if (action.i.supports_headless_remote_update)
+        object["host_info"]["supports_headless_remote_update"] = true;
+      if (action.i.supports_extended_display)
+        object["host_info"]["supports_extended_display"] = true;
+      if (action.i.extended_display_driver_ready)
+        object["host_info"]["extended_display_driver_ready"] = true;
+      if (action.i.extended_display_max_count > 0 &&
+          action.i.extended_display_max_count <= kMaxExtendedDisplayCount)
+        object["host_info"]["extended_display_max_count"] =
+            action.i.extended_display_max_count;
+      if (action.i.extended_display_only)
+        object["host_info"]["extended_display_only"] = true;
       if (!action.display_resolutions.empty())
         object["host_info"]["display_resolutions"] =
             DisplayResolutionsJson(action.display_resolutions);
@@ -1704,6 +1828,151 @@ bool RemoteAction::FromJson(const std::string& json_string,
         }
         break;
       }
+      case ControlType::extended_display_command: {
+        const auto& cmd = object.at("extended_display_command");
+        if (!cmd.is_object() || !cmd.contains("action")) return false;
+        output.extended_display_cmd = {};
+        if (!ParseExtendedDisplayActionValue(
+                cmd.at("action"), output.extended_display_cmd.action)) {
+          return false;
+        }
+        if (cmd.contains("request_id")) {
+          if (!cmd.at("request_id").is_string()) return false;
+          const auto& req_id = cmd.at("request_id").get_ref<const std::string&>();
+          if (!ValidExtendedDisplayRequestId(req_id)) return false;
+          output.extended_display_cmd.request_id = req_id;
+        }
+        if (cmd.contains("placement")) {
+          if (!ParseExtendedDisplayPlacementValue(
+                  cmd.at("placement"), output.extended_display_cmd.placement)) {
+            return false;
+          }
+        }
+        const bool needs_geometry =
+            output.extended_display_cmd.action == ExtendedDisplayAction::start ||
+            output.extended_display_cmd.action ==
+                ExtendedDisplayAction::update_layout;
+        if (cmd.contains("width")) {
+          int64_t width = 0;
+          if (!ReadInteger(cmd, "width", 0, kMaxExtendedDisplayWidth, width)) {
+            return false;
+          }
+          output.extended_display_cmd.width = static_cast<int>(width);
+        } else if (needs_geometry) {
+          return false;
+        }
+        if (cmd.contains("height")) {
+          int64_t height = 0;
+          if (!ReadInteger(cmd, "height", 0, kMaxExtendedDisplayHeight, height)) {
+            return false;
+          }
+          output.extended_display_cmd.height = static_cast<int>(height);
+        } else if (needs_geometry) {
+          return false;
+        }
+        if (cmd.contains("refresh_rate")) {
+          int64_t rate = 0;
+          if (!ReadInteger(cmd, "refresh_rate", 0, 120, rate)) return false;
+          output.extended_display_cmd.refresh_rate = static_cast<int>(rate);
+        } else if (needs_geometry) {
+          output.extended_display_cmd.refresh_rate =
+              kDefaultExtendedDisplayRefreshRate;
+        }
+        if (cmd.contains("dpi_percent")) {
+          int64_t dpi = 0;
+          if (!ReadInteger(cmd, "dpi_percent", 0, kMaxWireDisplayDpiPercent,
+                           dpi)) {
+            return false;
+          }
+          output.extended_display_cmd.dpi_percent = static_cast<int>(dpi);
+        }
+        if (cmd.contains("allow_input")) {
+          if (!cmd.at("allow_input").is_boolean()) return false;
+          output.extended_display_cmd.allow_input =
+              cmd.at("allow_input").get<bool>();
+        }
+        if (!ValidExtendedDisplayCommand(output.extended_display_cmd)) {
+          return false;
+        }
+        break;
+      }
+      case ControlType::extended_display_status: {
+        const auto& st = object.at("extended_display_status");
+        if (!st.is_object() || !st.contains("state")) return false;
+        output.extended_display_st = {};
+        if (!ParseExtendedDisplayStateValue(st.at("state"),
+                                            output.extended_display_st.state)) {
+          return false;
+        }
+        if (st.contains("request_id")) {
+          if (!st.at("request_id").is_string()) return false;
+          const auto& req_id = st.at("request_id").get_ref<const std::string&>();
+          if (!ValidExtendedDisplayRequestId(req_id)) return false;
+          output.extended_display_st.request_id = req_id;
+        }
+        if (st.contains("placement")) {
+          if (!ParseExtendedDisplayPlacementValue(
+                  st.at("placement"), output.extended_display_st.placement)) {
+            return false;
+          }
+        }
+        if (st.contains("applied_width")) {
+          int64_t width = 0;
+          if (!ReadInteger(st, "applied_width", 0, kMaxExtendedDisplayWidth,
+                           width)) {
+            return false;
+          }
+          output.extended_display_st.applied_width = static_cast<int>(width);
+        }
+        if (st.contains("applied_height")) {
+          int64_t height = 0;
+          if (!ReadInteger(st, "applied_height", 0, kMaxExtendedDisplayHeight,
+                           height)) {
+            return false;
+          }
+          output.extended_display_st.applied_height = static_cast<int>(height);
+        }
+        if (st.contains("refresh_rate")) {
+          int64_t rate = 0;
+          if (!ReadInteger(st, "refresh_rate", 0, 120, rate)) return false;
+          output.extended_display_st.refresh_rate = static_cast<int>(rate);
+        }
+        auto read_coord = [&](const char* key, int& dest) -> bool {
+          if (!st.contains(key)) {
+            dest = 0;
+            return true;
+          }
+          int64_t coord = 0;
+          if (!ReadInteger(st, key, kMinExtendedDisplayCoord,
+                           kMaxExtendedDisplayCoord, coord)) {
+            return false;
+          }
+          dest = static_cast<int>(coord);
+          return true;
+        };
+        if (!read_coord("left", output.extended_display_st.left) ||
+            !read_coord("top", output.extended_display_st.top) ||
+            !read_coord("right", output.extended_display_st.right) ||
+            !read_coord("bottom", output.extended_display_st.bottom)) {
+          return false;
+        }
+        if (st.contains("allow_input")) {
+          if (!st.at("allow_input").is_boolean()) return false;
+          output.extended_display_st.allow_input =
+              st.at("allow_input").get<bool>();
+        }
+        if (st.contains("reason")) {
+          if (!st.at("reason").is_string()) return false;
+          const auto& reason = st.at("reason").get_ref<const std::string&>();
+          if (reason.size() > 4096) return false;
+          output.extended_display_st.reason =
+              BoundedUtf8String(reason, kMaxExtendedDisplayReasonBytes - 1);
+        }
+        if (!ValidExtendedDisplayStatus(output.extended_display_st)) {
+          return false;
+        }
+        break;
+      }
       case ControlType::disconnect_lock_request:
       case ControlType::disconnect_lock_result: {
         int64_t id;
@@ -1980,6 +2249,33 @@ bool RemoteAction::FromJson(const std::string& json_string,
                         status.size() + 1);
           }
         }
+        output.i.remote_update_only =
+            host_info_object.value("remote_update_only", json{}) == true;
+        output.i.supports_headless_remote_update =
+            host_info_object.value("supports_headless_remote_update", json{}) ==
+            true;
+        output.i.supports_extended_display =
+            host_info_object.value("supports_extended_display", json{}) == true;
+        output.i.extended_display_driver_ready =
+            host_info_object.value("extended_display_driver_ready", json{}) ==
+            true;
+        if (const auto ed_max =
+                host_info_object.find("extended_display_max_count");
+            ed_max != host_info_object.end() && ed_max->is_number_integer()) {
+          const bool ok_unsigned =
+              !ed_max->is_number_unsigned() ||
+              ed_max->get<uint64_t>() <=
+                  static_cast<uint64_t>(kMaxExtendedDisplayCount);
+          if (ok_unsigned) {
+            const int64_t count = ed_max->get<int64_t>();
+            if (count > 0 &&
+                count <= static_cast<int64_t>(kMaxExtendedDisplayCount)) {
+              output.i.extended_display_max_count = static_cast<uint8_t>(count);
+            }
+          }
+        }
+        output.i.extended_display_only =
+            host_info_object.value("extended_display_only", json{}) == true;
         const std::string host_name =
             host_info_object.at("host_name").get<std::string>();
         CopyHostName(output.i, host_name);

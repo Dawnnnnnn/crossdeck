@@ -39,6 +39,7 @@
 #include "shutdown_order.h"
 #include "shared_capture_lifecycle.h"
 #include "shared_capture_configuration.h"
+#include "extended_display_topology_win.h"
 #include "usbmmidd_policy.h"
 #include "usbmmidd_virtual_display.h"
 #include "windows_cursor_state.h"
@@ -468,6 +469,8 @@ std::string BuildHelperStatusResponse(HelperState* helper_state) {
 // Driver install and monitor plug/unplug take seconds. They run on a worker
 // so the status pipe stays responsive;
 // the GUI polls the status command until |busy| clears.
+enum class VirtualDisplaySlot { headless, privacy, extended, driver_install };
+
 struct VirtualDisplayJobState {
   std::mutex mutex;
   std::thread worker;
@@ -476,18 +479,102 @@ struct VirtualDisplayJobState {
   // only these, so a monitor the user plugged for other software survives.
   int plugged_by_helper = 0;
   int plugged_for_privacy = 0;
+  int plugged_for_extended = 0;
   crossdesk::UsbmmiddPlug privacy_plug;
-  int& OwnedMonitors(bool for_privacy) {
-    return for_privacy ? plugged_for_privacy : plugged_by_helper;
+  crossdesk::UsbmmiddPlug extended_plug;
+  DWORD extended_owner_pid = 0;
+  HANDLE extended_owner_process = nullptr;
+  HANDLE extended_watchdog_stop = nullptr;
+  std::thread extended_watchdog;
+  std::filesystem::path extended_recovery_path =
+      crossdesk::DefaultExtendedDisplayRecoveryPath(
+          L"extended_display_helper_recovery.json");
+
+  int* OwnedMonitorsPtr(VirtualDisplaySlot slot) {
+    switch (slot) {
+      case VirtualDisplaySlot::headless:
+        return &plugged_by_helper;
+      case VirtualDisplaySlot::privacy:
+        return &plugged_for_privacy;
+      case VirtualDisplaySlot::extended:
+        return &plugged_for_extended;
+      case VirtualDisplaySlot::driver_install:
+        return nullptr;
+    }
+    return nullptr;
   }
+
+  crossdesk::UsbmmiddPlug* PlugOwnerPtr(VirtualDisplaySlot slot) {
+    switch (slot) {
+      case VirtualDisplaySlot::privacy:
+        return &privacy_plug;
+      case VirtualDisplaySlot::extended:
+        return &extended_plug;
+      case VirtualDisplaySlot::headless:
+      case VirtualDisplaySlot::driver_install:
+        return nullptr;
+    }
+    return nullptr;
+  }
+
   // An unplug that arrived while a plug was running; the plug worker honours
   // it on completion so a cancelled session never leaves a monitor behind.
   bool unplug_queued = false;
   std::string last_action;
   std::string last_error;
 
+  void StopExtendedWatchdog() {
+    HANDLE stop_event = nullptr;
+    std::thread watchdog;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      stop_event = extended_watchdog_stop;
+      if (stop_event != nullptr) SetEvent(stop_event);
+      if (extended_watchdog.joinable() &&
+          extended_watchdog.get_id() != std::this_thread::get_id()) {
+        watchdog = std::move(extended_watchdog);
+      }
+    }
+    if (watchdog.joinable()) watchdog.join();
+    HANDLE owner_to_close = nullptr;
+    HANDLE stop_to_close = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!extended_watchdog.joinable()) {
+        owner_to_close = extended_owner_process;
+        extended_owner_process = nullptr;
+        stop_to_close = extended_watchdog_stop;
+        extended_watchdog_stop = nullptr;
+      }
+    }
+    if (owner_to_close != nullptr) CloseHandle(owner_to_close);
+    if (stop_to_close != nullptr) CloseHandle(stop_to_close);
+  }
+
   ~VirtualDisplayJobState() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (busy && last_action == "extended-plug") {
+        unplug_queued = true;
+      }
+    }
+    StopExtendedWatchdog();
     if (worker.joinable()) worker.join();
+    // An in-flight extended-plug worker may have armed a watchdog just before
+    // exiting; stop and join it so no joinable std::thread or handle leaks.
+    StopExtendedWatchdog();
+    if (plugged_for_extended > 0) {
+      std::string release_error;
+      if (crossdesk::ReleaseUsbmmiddDisplays(plugged_for_extended,
+                                             &release_error, &extended_plug)) {
+        crossdesk::RemoveExtendedDisplayRecoveryRecord(extended_recovery_path);
+        plugged_for_extended = 0;
+      } else {
+        LOG_WARN("Session helper shutdown: extended display release failed, "
+                 "error={}",
+                 release_error);
+      }
+    }
   }
 };
 
@@ -498,6 +585,80 @@ bool IsTrustedVirtualDisplayClient(HANDLE pipe) {
   return crossdesk::VerifyPrivilegedPipeClient(
       pipe, /*allow_client_exe=*/true, /*allow_service_exe=*/false,
       /*allow_impersonation_fallback_for_user_server=*/false);
+}
+
+void ArmExtendedOwnerWatchdog(VirtualDisplayJobState* job, HANDLE caller_handle,
+                              DWORD caller_pid) {
+  job->StopExtendedWatchdog();
+  if (caller_handle == nullptr) return;
+  HANDLE stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (stop_event == nullptr) {
+    CloseHandle(caller_handle);
+    return;
+  }
+  std::lock_guard<std::mutex> lock(job->mutex);
+  job->extended_owner_process = caller_handle;
+  job->extended_watchdog_stop = stop_event;
+  job->extended_owner_pid = caller_pid;
+  job->extended_watchdog = std::thread([job, stop_event, caller_handle,
+                                        caller_pid]() {
+    HANDLE wait_handles[2] = {stop_event, caller_handle};
+    const DWORD wait_res =
+        WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE);
+    if (wait_res != WAIT_OBJECT_0 + 1) {
+      return;
+    }
+    LOG_WARN("Session helper: extended display caller process (pid={}) exited "
+             "unexpectedly; auto-releasing extended virtual display",
+             caller_pid);
+    while (true) {
+      std::unique_lock<std::mutex> lock(job->mutex);
+      if (job->extended_watchdog_stop != stop_event) return;
+      if (job->plugged_for_extended <= 0 &&
+          !(job->busy && job->last_action == "extended-plug")) {
+        return;
+      }
+      if (job->busy) {
+        if (job->last_action == "extended-plug") {
+          job->unplug_queued = true;
+          return;
+        }
+        lock.unlock();
+        Sleep(50);
+        continue;
+      }
+      job->busy = true;
+      job->last_action = "extended-crash-cleanup";
+      job->last_error.clear();
+      const int count = job->plugged_for_extended;
+      const auto recovery_path = job->extended_recovery_path;
+      lock.unlock();
+
+      std::string release_error;
+      const bool released = crossdesk::ReleaseUsbmmiddDisplays(
+          count, &release_error, &job->extended_plug);
+      if (released) {
+        crossdesk::RemoveExtendedDisplayRecoveryRecord(recovery_path);
+      }
+
+      lock.lock();
+      if (released) {
+        job->plugged_for_extended = 0;
+        job->extended_owner_pid = 0;
+        LOG_INFO("Session helper: auto-released extended display after caller "
+                 "pid={} exit",
+                 caller_pid);
+      } else {
+        job->last_error = release_error.empty() ? "extended_crash_cleanup_failed"
+                                                : release_error;
+        LOG_WARN("Session helper: failed to auto-release extended display for "
+                 "exited pid={}, error={}",
+                 caller_pid, job->last_error);
+      }
+      job->busy = false;
+      return;
+    }
+  });
 }
 
 std::string BuildVirtualDisplayStatusResponse(VirtualDisplayJobState* job) {
@@ -512,11 +673,18 @@ std::string BuildVirtualDisplayStatusResponse(VirtualDisplayJobState* job) {
   json["busy"] = job->busy;
   json["last_action"] = job->last_action;
   json["last_error"] = job->last_error;
+  json["extended_plugged"] = job->plugged_for_extended;
+  json["extended_owner_pid"] = job->extended_owner_pid;
+  if (job->extended_plug.added) {
+    json["extended_target_luid_high"] = std::get<0>(*job->extended_plug.added);
+    json["extended_target_luid_low"] = std::get<1>(*job->extended_plug.added);
+    json["extended_target_id"] = std::get<2>(*job->extended_plug.added);
+  }
   return json.dump();
 }
 
 std::string StartVirtualDisplayJob(
-    VirtualDisplayJobState* job, const char* action, bool for_privacy,
+    VirtualDisplayJobState* job, const char* action, VirtualDisplaySlot slot,
     std::function<bool(std::string*)> work) {
   std::lock_guard<std::mutex> lock(job->mutex);
   if (job->busy) return BuildErrorJson("virtual_display_busy");
@@ -527,22 +695,34 @@ std::string StartVirtualDisplayJob(
   job->last_action = action;
   job->last_error.clear();
   LOG_INFO("Session helper virtual display job started: {}", action);
-  job->worker = std::thread([job, action, for_privacy, work = std::move(work)]() {
+  job->worker = std::thread([job, action, slot, work = std::move(work)]() {
     std::string error;
     bool ok = work(&error);
     // Consume cancellation and publish completion under the same lock. An
     // unplug that arrives later will start its own job and see the final count.
     std::unique_lock<std::mutex> lock(job->mutex);
-    int& owned = job->OwnedMonitors(for_privacy);
-    if (job->unplug_queued && owned > 0) {
-      const int count = owned;
+    int* owned = job->OwnedMonitorsPtr(slot);
+    if (job->unplug_queued && owned != nullptr && *owned > 0) {
+      const int count = *owned;
+      crossdesk::UsbmmiddPlug* plug_owner = job->PlugOwnerPtr(slot);
+      const auto recovery_path = job->extended_recovery_path;
       lock.unlock();
       std::string release_error;
-      const bool released = crossdesk::ReleaseUsbmmiddDisplays(
-          count, &release_error, for_privacy ? &job->privacy_plug : nullptr);
+      const bool released =
+          crossdesk::ReleaseUsbmmiddDisplays(count, &release_error, plug_owner);
+      if (released && slot == VirtualDisplaySlot::extended) {
+        crossdesk::RemoveExtendedDisplayRecoveryRecord(recovery_path);
+      }
       lock.lock();
-      if (released) owned = 0;
-      else {
+      if (released) {
+        *owned = 0;
+        if (slot == VirtualDisplaySlot::extended) {
+          job->extended_owner_pid = 0;
+          if (job->extended_watchdog_stop != nullptr) {
+            SetEvent(job->extended_watchdog_stop);
+          }
+        }
+      } else {
         ok = false;
         error = release_error;
       }
@@ -571,10 +751,17 @@ std::string HandleVirtualDisplayCommand(const std::string& command,
   if (command == crossdesk::kCrossDeskVirtualDisplayStatusCommand) {
     return BuildVirtualDisplayStatusResponse(job);
   }
-  const bool privacy_unplug = command == crossdesk::kCrossDeskPrivacyDisplayUnplugCommand;
-  const bool unplug = privacy_unplug || command == crossdesk::kCrossDeskVirtualDisplayUnplugCommand;
+  const bool extended_unplug =
+      command == crossdesk::kCrossDeskExtendedDisplayUnplugCommand;
+  const bool privacy_unplug =
+      command == crossdesk::kCrossDeskPrivacyDisplayUnplugCommand;
+  const bool unplug =
+      extended_unplug || privacy_unplug ||
+      command == crossdesk::kCrossDeskVirtualDisplayUnplugCommand;
+  const bool install_driver =
+      command == crossdesk::kCrossDeskVirtualDisplayInstallDriverCommand;
   const bool mutating =
-      unplug ||
+      unplug || install_driver ||
       command.rfind(crossdesk::kCrossDeskVirtualDisplayPlugCommandPrefix, 0) ==
           0;
   if (mutating && !IsTrustedVirtualDisplayClient(pipe)) {
@@ -584,10 +771,24 @@ std::string HandleVirtualDisplayCommand(const std::string& command,
     return BuildErrorJson("virtual_display_client_not_allowed",
                           ERROR_ACCESS_DENIED);
   }
-  if (unplug) {
+  if (install_driver) {
+    return StartVirtualDisplayJob(
+        job, "install-driver", VirtualDisplaySlot::driver_install,
+        [](std::string* error) {
+          const crossdesk::UsbmmiddPackage package =
+              crossdesk::LocateUsbmmiddPackage();
+          if (!package.Available()) {
+            if (error) *error = "usbmmidd_package_missing";
+            return false;
+          }
+          const DWORD rc = crossdesk::InstallUsbmmiddDriver(package, error);
+          return rc == ERROR_SUCCESS;
+        });
+  }
+  if (extended_unplug) {
     {
       std::lock_guard<std::mutex> lock(job->mutex);
-      if (job->busy && job->last_action == (privacy_unplug ? "privacy-plug" : "plug")) {
+      if (job->busy && job->last_action == "extended-plug") {
         job->unplug_queued = true;
         Json json;
         json["ok"] = true;
@@ -596,32 +797,183 @@ std::string HandleVirtualDisplayCommand(const std::string& command,
         return json.dump();
       }
     }
-    return StartVirtualDisplayJob(job, "unplug", privacy_unplug, [job, privacy_unplug](std::string* error) {
-      int count = 0;
-      {
-        std::lock_guard<std::mutex> lock(job->mutex);
-        count = job->OwnedMonitors(privacy_unplug);
-      }
-      if (!crossdesk::ReleaseUsbmmiddDisplays(count, error, privacy_unplug ? &job->privacy_plug : nullptr))
-        return false;
-      std::lock_guard<std::mutex> lock(job->mutex);
-      job->OwnedMonitors(privacy_unplug) = 0;
-      return true;
-    });
+    job->StopExtendedWatchdog();
+    return StartVirtualDisplayJob(
+        job, "extended-unplug", VirtualDisplaySlot::extended,
+        [job](std::string* error) {
+          int count = 0;
+          std::filesystem::path recovery_path;
+          {
+            std::lock_guard<std::mutex> lock(job->mutex);
+            count = job->plugged_for_extended;
+            recovery_path = job->extended_recovery_path;
+          }
+          if (!crossdesk::ReleaseUsbmmiddDisplays(count, error,
+                                                  &job->extended_plug)) {
+            return false;
+          }
+          crossdesk::RemoveExtendedDisplayRecoveryRecord(recovery_path);
+          std::lock_guard<std::mutex> lock(job->mutex);
+          job->plugged_for_extended = 0;
+          job->extended_owner_pid = 0;
+          return true;
+        });
   }
+  if (unplug) {
+    const VirtualDisplaySlot slot =
+        privacy_unplug ? VirtualDisplaySlot::privacy
+                       : VirtualDisplaySlot::headless;
+    {
+      std::lock_guard<std::mutex> lock(job->mutex);
+      if (job->busy &&
+          job->last_action == (privacy_unplug ? "privacy-plug" : "plug")) {
+        job->unplug_queued = true;
+        Json json;
+        json["ok"] = true;
+        json["pending"] = true;
+        json["queued"] = true;
+        return json.dump();
+      }
+    }
+    return StartVirtualDisplayJob(
+        job, "unplug", slot, [job, slot](std::string* error) {
+          int count = 0;
+          {
+            std::lock_guard<std::mutex> lock(job->mutex);
+            int* owned = job->OwnedMonitorsPtr(slot);
+            count = owned != nullptr ? *owned : 0;
+          }
+          if (!crossdesk::ReleaseUsbmmiddDisplays(count, error,
+                                                  job->PlugOwnerPtr(slot))) {
+            return false;
+          }
+          std::lock_guard<std::mutex> lock(job->mutex);
+          if (int* owned = job->OwnedMonitorsPtr(slot)) *owned = 0;
+          return true;
+        });
+  }
+
   crossdesk::VirtualDisplayMode mode;
-  const bool for_privacy = command == crossdesk::kCrossDeskPrivacyDisplayPlugCommand ||
+  uint32_t requested_caller_pid = 0;
+  if (crossdesk::ParseExtendedDisplayPlugCommand(command, &mode,
+                                                 &requested_caller_pid)) {
+    ULONG pipe_client_pid = 0;
+    if (!GetNamedPipeClientProcessId(pipe, &pipe_client_pid) ||
+        pipe_client_pid == 0) {
+      return BuildErrorJson("client_pid_unavailable", ERROR_ACCESS_DENIED);
+    }
+    if (requested_caller_pid != 0 &&
+        requested_caller_pid != static_cast<uint32_t>(pipe_client_pid)) {
+      LOG_WARN("Session helper rejected extended plug with mismatched caller "
+               "PID: requested={}, actual={}",
+               requested_caller_pid, pipe_client_pid);
+      return BuildErrorJson("caller_pid_mismatch", ERROR_ACCESS_DENIED);
+    }
+    {
+      std::lock_guard<std::mutex> lock(job->mutex);
+      if (job->plugged_for_privacy > 0) {
+        return BuildErrorJson("privacy_display_active");
+      }
+      if (job->plugged_for_extended > 0) {
+        return BuildErrorJson("extended_display_already_active");
+      }
+    }
+    HANDLE caller_handle = OpenProcess(SYNCHRONIZE, FALSE, pipe_client_pid);
+    if (caller_handle == nullptr) {
+      return BuildErrorJson("caller_process_open_failed", GetLastError());
+    }
+    const DWORD verified_pid = static_cast<DWORD>(pipe_client_pid);
+    const std::string reply = StartVirtualDisplayJob(
+        job, "extended-plug", VirtualDisplaySlot::extended,
+        [job, mode, caller_handle, verified_pid](std::string* error) {
+          std::filesystem::path recovery_path;
+          {
+            std::lock_guard<std::mutex> lock(job->mutex);
+            recovery_path = job->extended_recovery_path;
+          }
+          crossdesk::ExtendedDisplayRecoveryRecord rec{};
+          rec.version = crossdesk::kExtendedDisplayRecoveryVersion;
+          rec.owner_pid = static_cast<uint32_t>(verified_pid);
+          rec.plugged_count = 1;
+          rec.via_helper = true;
+          crossdesk::WriteExtendedDisplayRecoveryRecord(recovery_path, rec);
+
+          int plugged = 0;
+          crossdesk::ExtendedDisplayTargetInfo target{};
+          const bool ok = crossdesk::ProvisionExtendedUsbmmiddMonitorRaw(
+              mode, &plugged, &job->extended_plug, &target, error,
+              /*allow_driver_install=*/false);
+          if (!ok || plugged <= 0) {
+            crossdesk::RemoveExtendedDisplayRecoveryRecord(recovery_path);
+            CloseHandle(caller_handle);
+            return false;
+          }
+
+          if (target.Valid()) {
+            rec.target_luid_high =
+                static_cast<int32_t>(target.adapter_luid_high);
+            rec.target_luid_low =
+                static_cast<uint32_t>(target.adapter_luid_low);
+            rec.target_id = static_cast<uint32_t>(target.target_id);
+            crossdesk::WriteExtendedDisplayRecoveryRecord(recovery_path, rec);
+          }
+
+          // If the caller already exited while we were plugging, immediately
+          // release so no ghost display can survive a mid-plug crash.
+          if (WaitForSingleObject(caller_handle, 0) == WAIT_OBJECT_0) {
+            CloseHandle(caller_handle);
+            std::string release_err;
+            if (crossdesk::ReleaseUsbmmiddDisplays(plugged, &release_err,
+                                                   &job->extended_plug)) {
+              crossdesk::RemoveExtendedDisplayRecoveryRecord(recovery_path);
+            }
+            if (error) *error = "caller_exited_during_plug";
+            return false;
+          }
+
+          bool queued_unplug = false;
+          {
+            std::lock_guard<std::mutex> lock(job->mutex);
+            job->plugged_for_extended += plugged;
+            job->extended_owner_pid = verified_pid;
+            queued_unplug = job->unplug_queued;
+          }
+          if (queued_unplug) {
+            CloseHandle(caller_handle);
+          } else {
+            ArmExtendedOwnerWatchdog(job, caller_handle, verified_pid);
+          }
+          return true;
+        });
+    if (reply.find("\"ok\":true") == std::string::npos) {
+      CloseHandle(caller_handle);
+    }
+    return reply;
+  }
+
+  const bool for_privacy =
+      command == crossdesk::kCrossDeskPrivacyDisplayPlugCommand ||
       crossdesk::ParseVirtualDisplayPlugCommand(command, &mode, true);
   if (for_privacy || crossdesk::ParseVirtualDisplayPlugCommand(command, &mode)) {
-    const char* action = for_privacy ? "privacy-plug" : "plug";
-    return StartVirtualDisplayJob(job, action, for_privacy, [job, mode, for_privacy](std::string* error) {
-      int plugged = 0;
-      const bool ok = crossdesk::ProvisionUsbmmiddDisplay(
-          mode, &plugged, error, for_privacy ? &job->privacy_plug : nullptr, for_privacy);
+    if (for_privacy) {
       std::lock_guard<std::mutex> lock(job->mutex);
-      job->OwnedMonitors(for_privacy) += plugged;
-      return ok;
-    });
+      if (job->plugged_for_extended > 0) {
+        return BuildErrorJson("extended_display_active");
+      }
+    }
+    const VirtualDisplaySlot slot =
+        for_privacy ? VirtualDisplaySlot::privacy
+                    : VirtualDisplaySlot::headless;
+    const char* action = for_privacy ? "privacy-plug" : "plug";
+    return StartVirtualDisplayJob(
+        job, action, slot, [job, mode, for_privacy, slot](std::string* error) {
+          int plugged = 0;
+          const bool ok = crossdesk::ProvisionUsbmmiddDisplay(
+              mode, &plugged, error, job->PlugOwnerPtr(slot), for_privacy);
+          std::lock_guard<std::mutex> lock(job->mutex);
+          if (int* owned = job->OwnedMonitorsPtr(slot)) *owned += plugged;
+          return ok;
+        });
   }
   if (command.rfind(crossdesk::kCrossDeskVirtualDisplayPlugCommandPrefix, 0) ==
       0) {
@@ -2351,6 +2703,9 @@ int main(int argc, char* argv[]) {
 
   UpdateHelperStateLocked(&helper_state);
   VirtualDisplayJobState virtual_display_job;
+  crossdesk::CleanupStaleExtendedDisplayRecovery(
+      virtual_display_job.extended_recovery_path, {},
+      /*allow_helper_pipe=*/false);
   std::thread ipc_thread(HelperIpcServerLoop, stop_event, current_session_id,
                          &helper_state, &virtual_display_job);
 

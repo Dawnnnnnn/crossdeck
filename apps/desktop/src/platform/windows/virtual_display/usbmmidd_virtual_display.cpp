@@ -15,12 +15,15 @@
 
 #include <algorithm>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <set>
-#include <tuple>
 #include <string>
+#include <tuple>
 #include <vector>
 
+#include "named_pipe_deadline.h"
 #include "rd_log.h"
+#include "session_helper_shared.h"
 #include "../screen_capturer/display_presence.h"
 
 namespace crossdesk {
@@ -1138,6 +1141,832 @@ bool ReleaseUsbmmiddDisplays(int count, std::string* error, UsbmmiddPlug* owner)
   }
   if (owner) *owner = {};
   return true;
+}
+
+namespace {
+
+bool HasLocalProvisioningPrivileges() {
+  BYTE admin_sid[SECURITY_MAX_SID_SIZE]{};
+  DWORD size = sizeof(admin_sid);
+  BOOL member = FALSE;
+  if (CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admin_sid,
+                         &size) &&
+      CheckTokenMembership(nullptr, admin_sid, &member) && member) {
+    return true;
+  }
+  BYTE system_sid[SECURITY_MAX_SID_SIZE]{};
+  size = sizeof(system_sid);
+  member = FALSE;
+  return CreateWellKnownSid(WinLocalSystemSid, nullptr, system_sid, &size) &&
+         CheckTokenMembership(nullptr, system_sid, &member) && member;
+}
+
+std::wstring CurrentSessionHelperPipeName() {
+  DWORD session_id = 0xFFFFFFFF;
+  if (!ProcessIdToSessionId(GetCurrentProcessId(), &session_id)) return {};
+  return GetCrossDeskSessionHelperPipeName(session_id);
+}
+
+struct ExtendedHelperStatus {
+  bool ok = false;
+  bool package_available = false;
+  bool driver_installed = false;
+  int plugged_monitors = 0;
+  bool busy = false;
+  int extended_plugged = 0;
+  uint32_t extended_owner_pid = 0;
+  ExtendedDisplayTargetInfo extended_target;
+  std::string last_action;
+  std::string last_error;
+  std::string transport_error;
+  DWORD transport_error_code = ERROR_SUCCESS;
+};
+
+bool QuerySessionHelperPipe(const std::wstring& pipe,
+                            const std::string& command, DWORD timeout_ms,
+                            nlohmann::json* response_json, std::string* error,
+                            DWORD* error_code_out = nullptr) {
+  if (error_code_out) *error_code_out = ERROR_SUCCESS;
+  std::vector<uint8_t> raw;
+  std::string pipe_error;
+  DWORD code = ERROR_SUCCESS;
+  if (!QueryNamedPipeWithDeadline(pipe, command, timeout_ms, &raw, &pipe_error,
+                                  &code)) {
+    if (error_code_out) *error_code_out = code;
+    SetError(error, pipe_error + ":" + std::to_string(code));
+    return false;
+  }
+  auto parsed = nlohmann::json::parse(raw.begin(), raw.end(), nullptr, false);
+  if (parsed.is_discarded() || !parsed.is_object()) {
+    SetError(error, "invalid_helper_json");
+    return false;
+  }
+  if (!parsed.contains("ok") || !parsed["ok"].is_boolean() ||
+      !parsed["ok"].get<bool>()) {
+    if (error_code_out && parsed.contains("code") &&
+        parsed["code"].is_number_integer()) {
+      *error_code_out = static_cast<DWORD>(parsed["code"].get<int64_t>());
+    }
+    if (parsed.contains("error") && parsed["error"].is_string()) {
+      SetError(error, parsed["error"].get<std::string>());
+    } else {
+      SetError(error, "helper_error");
+    }
+    return false;
+  }
+  if (response_json) *response_json = std::move(parsed);
+  return true;
+}
+
+ExtendedHelperStatus QueryExtendedHelperStatus(const std::wstring& pipe) {
+  ExtendedHelperStatus st;
+  nlohmann::json json;
+  if (!QuerySessionHelperPipe(pipe, kCrossDeskVirtualDisplayStatusCommand, 500,
+                              &json, &st.transport_error,
+                              &st.transport_error_code)) {
+    return st;
+  }
+  auto read_bool = [&](const char* key) -> bool {
+    const auto it = json.find(key);
+    return it != json.end() && it->is_boolean() && it->get<bool>();
+  };
+  auto read_int64 = [&](const char* key) -> int64_t {
+    const auto it = json.find(key);
+    if (it == json.end() || !it->is_number_integer()) return 0;
+    return it->get<int64_t>();
+  };
+  auto read_uint64 = [&](const char* key) -> uint64_t {
+    const auto it = json.find(key);
+    if (it == json.end() || !it->is_number_integer()) return 0;
+    if (it->is_number_unsigned()) return it->get<uint64_t>();
+    const int64_t signed_val = it->get<int64_t>();
+    return signed_val >= 0 ? static_cast<uint64_t>(signed_val) : 0;
+  };
+  auto read_str = [&](const char* key) -> std::string {
+    const auto it = json.find(key);
+    return (it != json.end() && it->is_string()) ? it->get<std::string>()
+                                                 : std::string();
+  };
+  st.ok = true;
+  st.package_available = read_bool("package_available");
+  st.driver_installed = read_bool("driver_installed");
+  st.plugged_monitors = static_cast<int>(read_int64("plugged_monitors"));
+  st.busy = read_bool("busy");
+  st.extended_plugged = static_cast<int>(read_int64("extended_plugged"));
+  st.extended_owner_pid = static_cast<uint32_t>(read_uint64("extended_owner_pid"));
+  st.extended_target.adapter_luid_high =
+      static_cast<LONG>(read_int64("extended_target_luid_high"));
+  st.extended_target.adapter_luid_low =
+      static_cast<DWORD>(read_uint64("extended_target_luid_low"));
+  st.extended_target.target_id =
+      static_cast<UINT32>(read_uint64("extended_target_id"));
+  st.last_action = read_str("last_action");
+  st.last_error = read_str("last_error");
+  return st;
+}
+
+bool WaitForExtendedHelperJob(const std::wstring& pipe, DWORD timeout_ms,
+                              ExtendedHelperStatus* final_status,
+                              std::string* error) {
+  const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+  while (true) {
+    ExtendedHelperStatus st = QueryExtendedHelperStatus(pipe);
+    if (final_status) *final_status = st;
+    if (!st.ok) {
+      SetError(error, st.transport_error);
+      return false;
+    }
+    if (!st.busy) {
+      if (!st.last_error.empty()) {
+        SetError(error, st.last_error);
+        return false;
+      }
+      return true;
+    }
+    if (GetTickCount64() >= deadline) {
+      SetError(error, "helper_job_timeout");
+      return false;
+    }
+    Sleep(200);
+  }
+}
+
+bool IsElevationRelatedHelperError(const std::string& err, DWORD code) {
+  return code == ERROR_ACCESS_DENIED ||
+         err == "virtual_display_client_not_allowed" ||
+         err == "client_not_authorized" || err == "access_denied" ||
+         err.rfind("pipe_unavailable:", 0) == 0 ||
+         err.rfind("usbmmidd_installer_launch_failed:740", 0) == 0;
+}
+
+bool IsWindowsProcessStillAlive(DWORD pid) {
+  if (pid == 0 || pid == GetCurrentProcessId()) return false;
+  HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (proc == nullptr) {
+    const DWORD err = GetLastError();
+    // ERROR_ACCESS_DENIED means the PID exists under a higher privilege token.
+    return err == ERROR_ACCESS_DENIED;
+  }
+  DWORD exit_code = 0;
+  const BOOL queried = GetExitCodeProcess(proc, &exit_code);
+  CloseHandle(proc);
+  return queried != FALSE && exit_code == STILL_ACTIVE;
+}
+
+ExtendedDisplayTargetInfo TargetInfoFromPlug(const UsbmmiddPlug& plug) {
+  ExtendedDisplayTargetInfo info;
+  if (plug.added) {
+    info.adapter_luid_high = std::get<0>(*plug.added);
+    info.adapter_luid_low = std::get<1>(*plug.added);
+    info.target_id = std::get<2>(*plug.added);
+  }
+  return info;
+}
+
+}  // namespace
+
+bool ProvisionExtendedUsbmmiddMonitorRaw(
+    VirtualDisplayMode mode, int* plugged, UsbmmiddPlug* owner,
+    ExtendedDisplayTargetInfo* target_out, std::string* error,
+    bool allow_driver_install) {
+  if (plugged != nullptr) *plugged = 0;
+  if (target_out != nullptr) *target_out = {};
+  if (!ValidDisplayMode(mode)) {
+    SetError(error, "invalid_virtual_display_mode");
+    return false;
+  }
+  if (!owner || owner->previous) {
+    SetError(error, "usbmmidd_release_pending");
+    return false;
+  }
+  const UsbmmiddPackage package = LocateUsbmmiddPackage();
+  if (!package.Available()) {
+    SetError(error, "usbmmidd_package_missing");
+    return false;
+  }
+  if (!IsUsbmmiddDriverInstalled()) {
+    if (!allow_driver_install) {
+      SetError(error, "usbmmidd_driver_not_installed");
+      return false;
+    }
+    const DWORD install_res = InstallUsbmmiddDriver(package, error);
+    if (install_res != ERROR_SUCCESS) return false;
+  }
+
+  const auto previous = ConnectedUsbmmiddTargets();
+  if (!previous) {
+    SetError(error, "usbmmidd_display_query_failed");
+    return false;
+  }
+  const int before = static_cast<int>(previous->size());
+  if (before >= kUsbmmiddMaxMonitors) {
+    SetError(error, "usbmmidd_monitor_limit");
+    return false;
+  }
+
+  TemporaryMonitorMode custom_mode;
+  const LONG mode_reg = custom_mode.Prepare(mode);
+  if (mode_reg != ERROR_SUCCESS) {
+    LOG_WARN("usbmmidd: extended custom mode {}x{} table registration "
+             "returned error={}, continuing with driver table",
+             mode.width, mode.height, mode_reg);
+  }
+
+  int local_plugged = 0;
+  const auto arrived = [&] {
+    if (!owner->added) {
+      const auto connected = ConnectedUsbmmiddTargets();
+      if (connected && connected->size() == previous->size() + 1 &&
+          std::includes(connected->begin(), connected->end(), previous->begin(),
+                        previous->end())) {
+        owner->previous = *previous;
+        owner->added = *std::find_if(
+            connected->begin(), connected->end(),
+            [&](const auto& target) { return previous->count(target) == 0; });
+        return true;
+      }
+      owner->previous = *previous;
+      return false;
+    }
+    return true;
+  };
+  if (!PlugAndWait(package, 10000, before, arrived, error, &local_plugged)) {
+    if (local_plugged > 0) {
+      std::string release_err;
+      if (ReleaseUsbmmiddDisplays(local_plugged, &release_err, owner)) {
+        local_plugged = 0;
+      } else {
+        LOG_WARN("usbmmidd: extended plug rollback failed, error={}",
+                 release_err);
+      }
+    }
+    if (plugged) *plugged = local_plugged;
+    return false;
+  }
+
+  if (plugged) *plugged = local_plugged;
+  if (target_out) *target_out = TargetInfoFromPlug(*owner);
+  return true;
+}
+
+ExtendedDisplayHostReadiness QueryExtendedDisplayHostReadiness() {
+  ExtendedDisplayHostReadiness readiness;
+  readiness.supported = true;
+  readiness.max_extended_displays = kDefaultHostExtendedDisplayMaxCount;
+  readiness.has_local_privileges = HasLocalProvisioningPrivileges();
+
+  const UsbmmiddStatus local = QueryUsbmmiddStatus();
+  readiness.package_available = local.package_available;
+  readiness.driver_installed = local.driver_installed;
+  readiness.active_usbmmidd_monitors = local.plugged_monitors;
+
+  if (!readiness.has_local_privileges) {
+    const std::wstring pipe = CurrentSessionHelperPipeName();
+    if (!pipe.empty()) {
+      const ExtendedHelperStatus helper = QueryExtendedHelperStatus(pipe);
+      if (helper.ok) {
+        readiness.helper_available = true;
+        readiness.package_available =
+            readiness.package_available || helper.package_available;
+        readiness.driver_installed =
+            readiness.driver_installed || helper.driver_installed;
+      }
+    }
+  }
+
+  const bool has_privilege_path =
+      readiness.has_local_privileges || readiness.helper_available;
+  readiness.can_install_driver =
+      readiness.package_available && has_privilege_path;
+  readiness.can_provision_now = readiness.package_available &&
+                                readiness.driver_installed &&
+                                has_privilege_path;
+  return readiness;
+}
+
+ExtendedDisplayDriverInstallResult EnsureUsbmmiddDriverInstalled() {
+  ExtendedDisplayDriverInstallResult result;
+  if (IsUsbmmiddDriverInstalled()) {
+    result.ok = true;
+    return result;
+  }
+  const UsbmmiddPackage package = LocateUsbmmiddPackage();
+  if (!package.Available()) {
+    result.package_missing = true;
+    result.error = "usbmmidd_package_missing";
+    return result;
+  }
+  if (HasLocalProvisioningPrivileges()) {
+    std::string err;
+    const DWORD rc = InstallUsbmmiddDriver(package, &err);
+    if (rc == ERROR_SUCCESS) {
+      result.ok = true;
+      return result;
+    }
+    if (rc == ERROR_SUCCESS_REBOOT_REQUIRED) {
+      result.reboot_required = true;
+      result.error = kExtendedDisplayReasonRebootRequired;
+      return result;
+    }
+    result.error = err.empty() ? "usbmmidd_driver_install_failed" : err;
+    return result;
+  }
+
+  const std::wstring pipe = CurrentSessionHelperPipeName();
+  if (pipe.empty()) {
+    result.requires_elevation = true;
+    result.error = kExtendedDisplayReasonRequiresElevation;
+    return result;
+  }
+  ExtendedHelperStatus status = QueryExtendedHelperStatus(pipe);
+  if (!status.ok) {
+    result.requires_elevation = true;
+    result.error = kExtendedDisplayReasonRequiresElevation;
+    return result;
+  }
+  if (status.driver_installed) {
+    result.ok = true;
+    result.via_helper = true;
+    return result;
+  }
+  if (status.busy) {
+    std::string wait_err;
+    if (!WaitForExtendedHelperJob(pipe, 15000, &status, &wait_err)) {
+      result.error = wait_err;
+      return result;
+    }
+  }
+  nlohmann::json reply;
+  std::string cmd_err;
+  DWORD cmd_code = ERROR_SUCCESS;
+  if (!QuerySessionHelperPipe(pipe, kCrossDeskVirtualDisplayInstallDriverCommand,
+                              2000, &reply, &cmd_err, &cmd_code)) {
+    if (IsElevationRelatedHelperError(cmd_err, cmd_code)) {
+      result.requires_elevation = true;
+      result.error = kExtendedDisplayReasonRequiresElevation;
+    } else {
+      result.error = cmd_err;
+    }
+    return result;
+  }
+  result.via_helper = true;
+  std::string job_err;
+  if (!WaitForExtendedHelperJob(pipe, 120000, &status, &job_err)) {
+    if (job_err == "usbmmidd_driver_restart_required") {
+      result.reboot_required = true;
+      result.error = kExtendedDisplayReasonRebootRequired;
+    } else {
+      result.error = job_err;
+    }
+    return result;
+  }
+  result.ok = true;
+  return result;
+}
+
+ExtendedDisplayProvisionOutcome ProvisionExtendedUsbmmiddDisplay(
+    const ExtendedDisplayProvisionRequest& request) {
+  ExtendedDisplayProvisionOutcome outcome;
+  int norm_w = request.width;
+  int norm_h = request.height;
+  NormalizeExtendedDisplayResolution(request.width, request.height, &norm_w,
+                                     &norm_h);
+  const int norm_hz = NormalizeExtendedDisplayRefreshRate(request.refresh_rate);
+  const VirtualDisplayMode requested_mode{norm_w, norm_h};
+
+  const std::filesystem::path recovery_path =
+      request.recovery_file_path.empty() ? DefaultExtendedDisplayRecoveryPath()
+                                         : request.recovery_file_path;
+  outcome.handle.recovery_file_path = recovery_path;
+  outcome.handle.recovery_io = request.recovery_io;
+
+  const UsbmmiddPackage package = LocateUsbmmiddPackage();
+  if (!package.Available()) {
+    outcome.failure_state = ExtendedDisplayState::driver_missing;
+    outcome.reason = kExtendedDisplayReasonPackageMissing;
+    return outcome;
+  }
+
+  const bool driver_ready = IsUsbmmiddDriverInstalled();
+  if (!driver_ready && !request.allow_driver_install) {
+    outcome.failure_state = ExtendedDisplayState::driver_missing;
+    outcome.reason = kExtendedDisplayReasonDriverMissing;
+    return outcome;
+  }
+
+  const bool has_local_priv = HasLocalProvisioningPrivileges();
+  const uint32_t current_pid = static_cast<uint32_t>(GetCurrentProcessId());
+
+  ExtendedDisplayRecoveryRecord recovery{};
+  recovery.version = kExtendedDisplayRecoveryVersion;
+  recovery.owner_pid = current_pid;
+  recovery.plugged_count = 1;
+  recovery.via_helper = !has_local_priv;
+
+  auto write_recovery = [&]() {
+    if (!recovery_path.empty() &&
+        !WriteExtendedDisplayRecoveryRecord(recovery_path, recovery,
+                                            request.recovery_io)) {
+      LOG_WARN("usbmmidd: failed to persist extended display recovery file");
+    }
+  };
+  auto clear_recovery = [&]() {
+    if (!recovery_path.empty()) {
+      RemoveExtendedDisplayRecoveryRecord(recovery_path, request.recovery_io);
+    }
+  };
+
+  if (has_local_priv) {
+    if (!driver_ready) {
+      std::string install_err;
+      const DWORD rc = InstallUsbmmiddDriver(package, &install_err);
+      if (rc == ERROR_SUCCESS_REBOOT_REQUIRED) {
+        outcome.failure_state = ExtendedDisplayState::failed;
+        outcome.reason = kExtendedDisplayReasonRebootRequired;
+        return outcome;
+      }
+      if (rc != ERROR_SUCCESS) {
+        outcome.failure_state = ExtendedDisplayState::driver_missing;
+        outcome.reason = install_err.empty()
+                             ? kExtendedDisplayReasonDriverMissing
+                             : install_err;
+        return outcome;
+      }
+    }
+
+    // Persist recovery record BEFORE plugging so a crash leaves a cleanup clue.
+    write_recovery();
+
+    std::string plug_err;
+    if (!ProvisionExtendedUsbmmiddMonitorRaw(
+            requested_mode, &outcome.handle.plugged_count,
+            &outcome.handle.local_plug, &outcome.handle.target, &plug_err,
+            /*allow_driver_install=*/false)) {
+      clear_recovery();
+      if (plug_err == "usbmmidd_driver_not_installed") {
+        outcome.failure_state = ExtendedDisplayState::driver_missing;
+        outcome.reason = kExtendedDisplayReasonDriverMissing;
+      } else if (plug_err == "usbmmidd_monitor_limit") {
+        outcome.failure_state = ExtendedDisplayState::failed;
+        outcome.reason = kExtendedDisplayReasonLimitReached;
+      } else {
+        outcome.failure_state = ExtendedDisplayState::failed;
+        outcome.reason = plug_err.empty()
+                             ? kExtendedDisplayReasonProvisionFailed
+                             : plug_err;
+      }
+      return outcome;
+    }
+    outcome.handle.via_helper = false;
+  } else {
+    const std::wstring pipe = CurrentSessionHelperPipeName();
+    if (pipe.empty()) {
+      outcome.failure_state = ExtendedDisplayState::requires_elevation;
+      outcome.reason = kExtendedDisplayReasonRequiresElevation;
+      return outcome;
+    }
+    ExtendedHelperStatus st = QueryExtendedHelperStatus(pipe);
+    if (!st.ok) {
+      outcome.failure_state = ExtendedDisplayState::requires_elevation;
+      outcome.reason = kExtendedDisplayReasonRequiresElevation;
+      return outcome;
+    }
+    if (!st.package_available) {
+      outcome.failure_state = ExtendedDisplayState::driver_missing;
+      outcome.reason = kExtendedDisplayReasonPackageMissing;
+      return outcome;
+    }
+    if (!st.driver_installed) {
+      if (!request.allow_driver_install) {
+        outcome.failure_state = ExtendedDisplayState::driver_missing;
+        outcome.reason = kExtendedDisplayReasonDriverMissing;
+        return outcome;
+      }
+      const auto install_res = EnsureUsbmmiddDriverInstalled();
+      if (!install_res.ok) {
+        outcome.failure_state =
+            install_res.requires_elevation
+                ? ExtendedDisplayState::requires_elevation
+                : (install_res.package_missing
+                       ? ExtendedDisplayState::driver_missing
+                       : ExtendedDisplayState::failed);
+        outcome.reason = install_res.error.empty()
+                             ? kExtendedDisplayReasonDriverMissing
+                             : install_res.error;
+        return outcome;
+      }
+    }
+    if (st.busy) {
+      std::string wait_err;
+      if (!WaitForExtendedHelperJob(pipe, 15000, &st, &wait_err)) {
+        outcome.failure_state = ExtendedDisplayState::failed;
+        outcome.reason = kExtendedDisplayReasonBusy;
+        return outcome;
+      }
+    }
+
+    write_recovery();
+
+    nlohmann::json reply;
+    std::string cmd_err;
+    DWORD cmd_code = ERROR_SUCCESS;
+    const std::string plug_cmd =
+        BuildExtendedDisplayPlugCommand(requested_mode, current_pid);
+    if (!QuerySessionHelperPipe(pipe, plug_cmd, 2000, &reply, &cmd_err,
+                                &cmd_code)) {
+      clear_recovery();
+      if (IsElevationRelatedHelperError(cmd_err, cmd_code)) {
+        outcome.failure_state = ExtendedDisplayState::requires_elevation;
+        outcome.reason = kExtendedDisplayReasonRequiresElevation;
+      } else if (cmd_err == "privacy_display_active") {
+        outcome.failure_state = ExtendedDisplayState::failed;
+        outcome.reason = kExtendedDisplayReasonPrivacyActive;
+      } else if (cmd_err == "virtual_display_busy") {
+        outcome.failure_state = ExtendedDisplayState::failed;
+        outcome.reason = kExtendedDisplayReasonBusy;
+      } else {
+        outcome.failure_state = ExtendedDisplayState::failed;
+        outcome.reason = cmd_err.empty() ? kExtendedDisplayReasonProvisionFailed
+                                         : cmd_err;
+      }
+      return outcome;
+    }
+
+    std::string job_err;
+    if (!WaitForExtendedHelperJob(pipe, 25000, &st, &job_err)) {
+      clear_recovery();
+      if (job_err == "usbmmidd_driver_not_installed") {
+        outcome.failure_state = ExtendedDisplayState::driver_missing;
+        outcome.reason = kExtendedDisplayReasonDriverMissing;
+      } else if (job_err == "usbmmidd_monitor_limit") {
+        outcome.failure_state = ExtendedDisplayState::failed;
+        outcome.reason = kExtendedDisplayReasonLimitReached;
+      } else if (job_err == "privacy_display_active") {
+        outcome.failure_state = ExtendedDisplayState::failed;
+        outcome.reason = kExtendedDisplayReasonPrivacyActive;
+      } else {
+        outcome.failure_state = ExtendedDisplayState::failed;
+        outcome.reason = job_err.empty() ? kExtendedDisplayReasonProvisionFailed
+                                         : job_err;
+      }
+      return outcome;
+    }
+
+    outcome.handle.via_helper = true;
+    outcome.handle.plugged_count =
+        st.extended_plugged > 0 ? st.extended_plugged : 1;
+    outcome.handle.target = st.extended_target;
+  }
+
+  // Update recovery file with confirmed CCD target identity.
+  if (outcome.handle.target.Valid()) {
+    recovery.target_luid_high =
+        static_cast<int32_t>(outcome.handle.target.adapter_luid_high);
+    recovery.target_luid_low =
+        static_cast<uint32_t>(outcome.handle.target.adapter_luid_low);
+    recovery.target_id = static_cast<uint32_t>(outcome.handle.target.target_id);
+    write_recovery();
+  }
+
+  ExtendedDisplayPlacementResult placed{};
+  std::string topology_err;
+  if (!EnsureExtendedDisplayTopologyAndPlace(
+          outcome.handle.device_name, outcome.handle.target, request.placement,
+          norm_w, norm_h, norm_hz, &placed, &topology_err)) {
+    LOG_WARN("usbmmidd: extended display topology/placement failed ({}), "
+             "rolling back",
+             topology_err);
+    outcome.handle.active = true;
+    std::string rollback_err;
+    ReleaseExtendedUsbmmiddDisplay(&outcome.handle, &rollback_err);
+    outcome.failure_state = ExtendedDisplayState::failed;
+    outcome.reason = topology_err.empty()
+                         ? kExtendedDisplayReasonTopologyFailed
+                         : topology_err;
+    return outcome;
+  }
+
+  outcome.handle.active = true;
+  outcome.handle.device_name = std::move(placed.device_name);
+  outcome.handle.monitor = placed.monitor;
+  outcome.handle.bounds = placed.bounds;
+  outcome.handle.placement = request.placement;
+  outcome.handle.applied_width = placed.applied_width;
+  outcome.handle.applied_height = placed.applied_height;
+  outcome.handle.applied_refresh_rate = placed.applied_refresh_rate;
+  outcome.ok = true;
+  outcome.reason.clear();
+  LOG_INFO("usbmmidd: extended display ready via {} on '{}' ({}x{}@{} at "
+           "[{},{},{},{}])",
+           outcome.handle.via_helper ? "session helper" : "this process",
+           Narrow(outcome.handle.device_name), outcome.handle.applied_width,
+           outcome.handle.applied_height, outcome.handle.applied_refresh_rate,
+           outcome.handle.bounds.left, outcome.handle.bounds.top,
+           outcome.handle.bounds.right, outcome.handle.bounds.bottom);
+  return outcome;
+}
+
+bool UpdateExtendedUsbmmiddLayout(ExtendedDisplayHandle* handle,
+                                  ExtendedDisplayPlacement placement, int width,
+                                  int height, int refresh_rate,
+                                  std::string* error) {
+  if (handle == nullptr || !handle->active) {
+    SetError(error, "extended_display_not_active");
+    return false;
+  }
+  int norm_w = width;
+  int norm_h = height;
+  NormalizeExtendedDisplayResolution(width, height, &norm_w, &norm_h);
+  const int norm_hz = NormalizeExtendedDisplayRefreshRate(refresh_rate);
+
+  ExtendedDisplayPlacementResult placed{};
+  if (!EnsureExtendedDisplayTopologyAndPlace(
+          handle->device_name, handle->target, placement, norm_w, norm_h,
+          norm_hz, &placed, error)) {
+    return false;
+  }
+  handle->device_name = std::move(placed.device_name);
+  handle->monitor = placed.monitor;
+  handle->bounds = placed.bounds;
+  handle->placement = placement;
+  handle->applied_width = placed.applied_width;
+  handle->applied_height = placed.applied_height;
+  handle->applied_refresh_rate = placed.applied_refresh_rate;
+  return true;
+}
+
+bool ReleaseExtendedUsbmmiddDisplay(ExtendedDisplayHandle* handle,
+                                    std::string* error) {
+  if (handle == nullptr) return true;
+  if (!handle->active && handle->plugged_count <= 0) {
+    if (!handle->recovery_file_path.empty()) {
+      RemoveExtendedDisplayRecoveryRecord(handle->recovery_file_path,
+                                          handle->recovery_io);
+    }
+    return true;
+  }
+
+  bool ok = false;
+  if (handle->via_helper) {
+    const std::wstring pipe = CurrentSessionHelperPipeName();
+    nlohmann::json reply;
+    DWORD code = ERROR_SUCCESS;
+    if (!pipe.empty() &&
+        QuerySessionHelperPipe(pipe, kCrossDeskExtendedDisplayUnplugCommand,
+                               2000, &reply, error, &code)) {
+      ExtendedHelperStatus st;
+      ok = WaitForExtendedHelperJob(pipe, 15000, &st, error);
+    }
+  } else {
+    ok = ReleaseUsbmmiddDisplays(handle->plugged_count, error,
+                                 &handle->local_plug);
+  }
+
+  if (ok) {
+    if (!handle->recovery_file_path.empty()) {
+      RemoveExtendedDisplayRecoveryRecord(handle->recovery_file_path,
+                                          handle->recovery_io);
+    }
+    handle->active = false;
+    handle->via_helper = false;
+    handle->plugged_count = 0;
+    handle->target = {};
+    handle->device_name.clear();
+    handle->monitor = nullptr;
+    handle->bounds = RECT{0, 0, 0, 0};
+    handle->applied_width = 0;
+    handle->applied_height = 0;
+    handle->applied_refresh_rate = 0;
+    LOG_INFO("usbmmidd: extended virtual display released");
+  } else {
+    LOG_WARN("usbmmidd: extended virtual display release failed, error={}",
+             error ? *error : std::string("unknown"));
+  }
+  return ok;
+}
+
+ExtendedDisplayRecoveryCleanupResult CleanupStaleExtendedDisplayRecovery(
+    const std::filesystem::path& recovery_file_path,
+    const ExtendedDisplayRecoveryIo& recovery_io, bool allow_helper_pipe) {
+  ExtendedDisplayRecoveryCleanupResult result;
+  const std::filesystem::path path = recovery_file_path.empty()
+                                         ? DefaultExtendedDisplayRecoveryPath()
+                                         : recovery_file_path;
+  if (path.empty()) return result;
+
+  ExtendedDisplayRecoveryRecord record{};
+  bool file_present = false;
+  const bool parsed = ReadExtendedDisplayRecoveryRecord(
+      path, &record, &file_present, recovery_io);
+  if (!file_present) return result;
+  result.found_record = true;
+
+  if (!parsed) {
+    LOG_WARN("usbmmidd: removing corrupt extended display recovery record");
+    RemoveExtendedDisplayRecoveryRecord(path, recovery_io);
+    result.error = "invalid_recovery_record";
+    return result;
+  }
+
+  if (IsWindowsProcessStillAlive(static_cast<DWORD>(record.owner_pid))) {
+    result.owner_still_alive = true;
+    return result;
+  }
+
+  if (record.plugged_count <= 0) {
+    RemoveExtendedDisplayRecoveryRecord(path, recovery_io);
+    result.cleaned = true;
+    return result;
+  }
+
+  if (record.via_helper && allow_helper_pipe) {
+    const std::wstring pipe = CurrentSessionHelperPipeName();
+    if (!pipe.empty()) {
+      nlohmann::json reply;
+      std::string err;
+      DWORD code = ERROR_SUCCESS;
+      if (QuerySessionHelperPipe(pipe, kCrossDeskExtendedDisplayUnplugCommand,
+                                 2000, &reply, &err, &code)) {
+        ExtendedHelperStatus st;
+        if (WaitForExtendedHelperJob(pipe, 15000, &st, &err)) {
+          RemoveExtendedDisplayRecoveryRecord(path, recovery_io);
+          result.cleaned = true;
+          LOG_INFO("usbmmidd: cleaned stale helper extended display from "
+                   "exited pid={}",
+                   record.owner_pid);
+          return result;
+        }
+      }
+    }
+  }
+
+  const auto connected = ConnectedUsbmmiddTargets();
+  if (!connected) {
+    result.error = "usbmmidd_display_query_failed";
+    return result;
+  }
+  if (connected->empty()) {
+    RemoveExtendedDisplayRecoveryRecord(path, recovery_io);
+    result.cleaned = true;
+    return result;
+  }
+
+  if (record.HasTarget()) {
+    const UsbmmiddPlug::Target recorded_target(
+        static_cast<LONG>(record.target_luid_high),
+        static_cast<DWORD>(record.target_luid_low),
+        static_cast<UINT32>(record.target_id));
+    if (connected->count(recorded_target) == 0) {
+      // Our crashed display is already gone; do not touch unrelated monitors.
+      RemoveExtendedDisplayRecoveryRecord(path, recovery_io);
+      result.cleaned = true;
+      return result;
+    }
+    if (!HasLocalProvisioningPrivileges()) {
+      result.error = kExtendedDisplayReasonRequiresElevation;
+      return result;
+    }
+    UsbmmiddPlug recovered_owner;
+    TargetSet previous = *connected;
+    previous.erase(recorded_target);
+    recovered_owner.previous = std::move(previous);
+    recovered_owner.added = recorded_target;
+    std::string release_err;
+    if (ReleaseUsbmmiddDisplays(1, &release_err, &recovered_owner)) {
+      RemoveExtendedDisplayRecoveryRecord(path, recovery_io);
+      result.cleaned = true;
+      LOG_INFO("usbmmidd: cleaned stale extended display target from exited "
+               "pid={}",
+               record.owner_pid);
+      return result;
+    }
+    result.error = release_err;
+    return result;
+  }
+
+  // Crash happened before target identity was recorded. Release only when the
+  // plugged count matches unambiguously so user monitors are never disturbed.
+  if (static_cast<int>(connected->size()) != record.plugged_count) {
+    RemoveExtendedDisplayRecoveryRecord(path, recovery_io);
+    result.error = "usbmmidd_target_order_unknown";
+    return result;
+  }
+  if (!HasLocalProvisioningPrivileges()) {
+    result.error = kExtendedDisplayReasonRequiresElevation;
+    return result;
+  }
+  UsbmmiddPlug fallback_owner;
+  std::string release_err;
+  if (ReleaseUsbmmiddDisplays(record.plugged_count, &release_err,
+                              &fallback_owner)) {
+    RemoveExtendedDisplayRecoveryRecord(path, recovery_io);
+    result.cleaned = true;
+    LOG_INFO("usbmmidd: cleaned stale extended display from exited pid={}",
+             record.owner_pid);
+    return result;
+  }
+  result.error = release_err;
+  return result;
 }
 
 }  // namespace crossdesk
