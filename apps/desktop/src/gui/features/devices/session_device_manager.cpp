@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <shared_mutex>
 #include <utility>
 
@@ -925,14 +926,15 @@ int SessionDeviceManager::InitializeAudioOutput() {
 #if defined(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES) && !defined(__OHOS__)
   // Lower the SDL audio device period from the 1024-frame (21.3 ms) default
   // unless explicitly overridden via environment/hint.
-  // On macOS CoreAudio, SDL 3.2.26 allocates numAudioBuffers = ceil(15/ms)*2
-  // when ms < 15: 384 frames (8.0 ms @ 48 kHz) keeps the AudioQueue at 32 ms
-  // (4 x 8 ms) vs 64 ms (3 x 21.3 ms) while remaining safe across 44.1/48/96 kHz
-  // and Bluetooth outputs. On Windows/Linux, 480 frames aligns to 10 ms Opus.
+  // On macOS CoreAudio (fallback path when native AudioUnit is unavailable),
+  // SDL 3.2.26 allocates numAudioBuffers = ceil(15/ms)*2 when ms < 15:
+  // 384 frames (8.0 ms @ 48 kHz) keeps AudioQueue at 32 ms (4 x 8 ms).
+  // On Windows/Linux, 240 frames (5 ms @ 48 kHz) divides evenly into 10 ms
+  // Opus frames and substantially reduces WASAPI/PipeWire playback buffering.
 #if defined(__APPLE__)
   constexpr const char* kPreferredAudioSampleFrames = "384";
 #else
-  constexpr const char* kPreferredAudioSampleFrames = "480";
+  constexpr const char* kPreferredAudioSampleFrames = "240";
 #endif
   if (!SDL_GetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES)) {
     SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, kPreferredAudioSampleFrames);
@@ -950,9 +952,24 @@ int SessionDeviceManager::InitializeAudioOutput() {
 
   SDL_AudioSpec obtained_out{};
   int obtained_frames = 0;
+  sdl_output_latency_us_ = 10'000;
   if (SDL_GetAudioDeviceFormat(output_device_, &obtained_out, &obtained_frames)) {
-    LOG_INFO("Audio output opened: freq={} channels={} sample_frames={}",
-             obtained_out.freq, obtained_out.channels, obtained_frames);
+    if (obtained_out.freq > 0 && obtained_frames > 0) {
+      const double period_ms =
+          static_cast<double>(obtained_frames) * 1000.0 / obtained_out.freq;
+#if defined(__APPLE__)
+      const int buffers =
+          period_ms < 15.0 ? static_cast<int>(std::ceil(15.0 / period_ms)) * 2 : 3;
+#else
+      const int buffers = 2;
+#endif
+      sdl_output_latency_us_ = std::clamp<int64_t>(
+          static_cast<int64_t>(std::llround(period_ms * buffers * 1000.0)),
+          4'000, 120'000);
+    }
+    LOG_INFO("Audio output opened: freq={} channels={} sample_frames={} est_latency_us={}",
+             obtained_out.freq, obtained_out.channels, obtained_frames,
+             sdl_output_latency_us_);
   }
 
   if (!SDL_ResumeAudioDevice(output_device_)) {
@@ -982,17 +999,71 @@ void SessionDeviceManager::ClearAudio(const std::string& remote_id) {
   if (output_streams_.empty()) DestroyAudioOutput();
 }
 
+void SessionDeviceManager::ObserveVideoTiming(const std::string& remote_id,
+                                              int64_t captured_us,
+                                              int64_t present_us,
+                                              int64_t observed_us) {
+  if (remote_id.empty() || captured_us <= 0 || present_us <= captured_us) return;
+  const int64_t obs = observed_us > 0 ? observed_us : present_us;
+  std::lock_guard lock(av_sync_mutex_);
+  video_timings_[remote_id] = {captured_us, present_us, obs};
+}
+
 void SessionDeviceManager::PushAudio(const std::string& remote_id,
-                                     const char *data, size_t size) {
+                                     const char *data, size_t size,
+                                     int64_t audio_captured_us,
+                                     int64_t local_now_us) {
   if (!data || !size || size % sizeof(int16_t) || owner_.unattended_host_) return;
-  if (InitializeAudioOutput() != 0) return;
-  auto [it, inserted] = output_streams_.try_emplace(remote_id);
-  if (inserted && !it->second.Open(output_device_)) {
-    LOG_ERROR("Failed to open peer audio stream: {}", SDL_GetError());
-    ClearAudio(remote_id);
-    return;
+
+  PeerAudioStream::VideoTimingSnapshot video_timing{};
+  const PeerAudioStream::VideoTimingSnapshot* video_timing_ptr = nullptr;
+  {
+    std::lock_guard lock(av_sync_mutex_);
+    const auto vit = video_timings_.find(remote_id);
+    if (vit != video_timings_.end()) {
+      video_timing = vit->second;
+      video_timing_ptr = &video_timing;
+    }
   }
-  if (!it->second.Push(data, size)) {
+
+  auto [it, inserted] = output_streams_.try_emplace(remote_id);
+  if (inserted) {
+#ifdef __APPLE__
+    if (!it->second.OpenNative()) {
+      LOG_WARN("macOS AudioUnit init failed for {}; falling back to SDL3",
+               remote_id);
+      if (InitializeAudioOutput() != 0 ||
+          !it->second.Open(output_device_, sdl_output_latency_us_)) {
+        LOG_ERROR("Failed to open peer audio stream: {}", SDL_GetError());
+        ClearAudio(remote_id);
+        return;
+      }
+    }
+#else
+    if (InitializeAudioOutput() != 0 ||
+        !it->second.Open(output_device_, sdl_output_latency_us_)) {
+      LOG_ERROR("Failed to open peer audio stream: {}", SDL_GetError());
+      ClearAudio(remote_id);
+      return;
+    }
+#endif
+  }
+
+  if (!it->second.Push(data, size, audio_captured_us, local_now_us,
+                       video_timing_ptr)) {
+#ifdef __APPLE__
+    if (it->second.IsUsingNativeOutput()) {
+      LOG_WARN("macOS AudioUnit failed at runtime for {}; falling back to SDL3",
+               remote_id);
+      it->second.CloseNative();
+      if (InitializeAudioOutput() == 0 &&
+          it->second.Open(output_device_, sdl_output_latency_us_) &&
+          it->second.Push(data, size, audio_captured_us, local_now_us,
+                          video_timing_ptr)) {
+        return;
+      }
+    }
+#endif
     LOG_ERROR("Failed to queue peer audio: {}", SDL_GetError());
     ClearAudio(remote_id);
   }
@@ -1582,6 +1653,10 @@ std::vector<HostDisplay> SessionDeviceManager::host_display_list() const {
 }
 
 void SessionDeviceManager::DestroyDevices() {
+  {
+    std::lock_guard lock(av_sync_mutex_);
+    video_timings_.clear();
+  }
   owner_.remote_app_.Shutdown();
   {
     std::lock_guard lock(display_captures_mutex_);

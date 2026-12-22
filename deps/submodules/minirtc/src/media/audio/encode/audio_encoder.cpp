@@ -31,8 +31,11 @@ int AudioEncoder::Init(const MediaCodecConfig& config) {
   }
   int err;
   const bool system_audio = content_type_ == MiniRtcAudioContentTypeSystemAudio;
+  // Use RESTRICTED_LOWDELAY (CELT-only, 2.5 ms lookahead vs 6.5 ms in AUDIO)
+  // for desktop/system audio to shave 4 ms of coding latency while producing a
+  // 100% standard RFC 6716 Opus bitstream compatible with every decoder.
   const int application =
-      system_audio ? OPUS_APPLICATION_AUDIO : OPUS_APPLICATION_VOIP;
+      system_audio ? OPUS_APPLICATION_RESTRICTED_LOWDELAY : OPUS_APPLICATION_VOIP;
   opus_encoder_ = opus_encoder_create(sample_rate_, channel_num_, application,
                                       &err);
   if (err != OPUS_OK || opus_encoder_ == nullptr) {
@@ -40,23 +43,34 @@ int AudioEncoder::Init(const MediaCodecConfig& config) {
     return -1;
   }
 
-  // Opus FEC mode 2 lets music use CELT while retaining in-band FEC for
-  // speech. Mode 1 can force mixed playback into SILK/hybrid for redundancy.
-  const int fec_mode = config.audio_fec_enabled ? (system_audio ? 2 : 1) : 0;
   if (opus_encoder_ctl(opus_encoder_, OPUS_SET_LSB_DEPTH(16)) != OPUS_OK ||
       opus_encoder_ctl(opus_encoder_, OPUS_SET_EXPERT_FRAME_DURATION(
                                           OPUS_FRAMESIZE_10_MS)) != OPUS_OK ||
-      opus_encoder_ctl(opus_encoder_, OPUS_SET_INBAND_FEC(fec_mode)) !=
-          OPUS_OK ||
       opus_encoder_ctl(opus_encoder_, OPUS_SET_PACKET_LOSS_PERC(
                                           config.audio_fec_enabled ? 10 : 0)) !=
           OPUS_OK ||
       (config.audio_fec_enabled &&
        opus_encoder_ctl(opus_encoder_, OPUS_SET_BITRATE(32000)) != OPUS_OK)) {
-    LOG_ERROR("Failed configuring Opus FEC / frame duration");
+    LOG_ERROR("Failed configuring Opus encoder frame duration / bitrate");
     opus_encoder_destroy(opus_encoder_);
     opus_encoder_ = nullptr;
     return -1;
+  }
+
+  if (system_audio) {
+    // SILK in-band FEC does not apply in RESTRICTED_LOWDELAY (CELT-only) mode;
+    // transport loss recovery is handled by Opus RED. Best-effort disable
+    // in-band FEC without failing Init if libopus rejects the ctl here.
+    (void)opus_encoder_ctl(opus_encoder_, OPUS_SET_INBAND_FEC(0));
+  } else {
+    const int fec_mode = config.audio_fec_enabled ? 1 : 0;
+    if (opus_encoder_ctl(opus_encoder_, OPUS_SET_INBAND_FEC(fec_mode)) !=
+        OPUS_OK) {
+      LOG_ERROR("Failed configuring Opus speech in-band FEC");
+      opus_encoder_destroy(opus_encoder_);
+      opus_encoder_ = nullptr;
+      return -1;
+    }
   }
 
   return 0;

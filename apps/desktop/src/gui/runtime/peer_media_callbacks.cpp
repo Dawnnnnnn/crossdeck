@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -142,6 +143,21 @@ void PeerEventHandler::OnReceiveVideoBuffer(
     }
     const auto timing = props->video_latency_->Frame(
         video_frame->captured_timestamp, local_now_us, timing_now);
+    if (video_frame->captured_timestamp > 0 && local_now_us > 0) {
+      int64_t present_delay_us = 0;
+      if (const auto snap = props->video_latency_->Get(timing_now);
+          snap && snap->HasPresentBreakdown()) {
+        const double present_ms = snap->PresentMedianMs();
+        if (std::isfinite(present_ms) && present_ms > 0.0) {
+          present_delay_us = std::clamp<int64_t>(
+              static_cast<int64_t>(std::llround(present_ms * 1000.0)),
+              0, 120'000);
+        }
+      }
+      runtime->devices_.ObserveVideoTiming(
+          remote_id, static_cast<int64_t>(video_frame->captured_timestamp),
+          local_now_us + present_delay_us, local_now_us);
+    }
     bool background_snapshot_only = false;
     auto native_renderer = props->GetVideoRenderer();
     if (native_renderer && native_renderer->IsActive()) {
@@ -307,7 +323,12 @@ void PeerEventHandler::OnReceiveAudioBuffer(
        !session->wall_managed_))
     return;
 
-  runtime->devices_.PushAudio(session->remote_id_, data, size);
+  const int64_t audio_captured_us = MiniRtcGetCurrentAudioCaptureTimeUs();
+  const int64_t local_now_us =
+      MiniRtcGetSystemTimeMicros(handler->BoundPeer(session->peer_));
+  runtime->devices_.PushAudio(session->remote_id_, data, size,
+                              audio_captured_us,
+                              local_now_us > 0 ? local_now_us : 0);
 }
 
 }  // namespace crossdesk

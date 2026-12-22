@@ -51,6 +51,13 @@ void AudioChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
 
 void AudioChannelReceive::Destroy() {}
 
+int64_t AudioChannelReceive::MapTimestampToLocalUs(uint32_t rtp_timestamp,
+                                                   int64_t now_us) const {
+  return rtp_audio_receiver_
+             ? rtp_audio_receiver_->MapTimestampToLocalUs(rtp_timestamp, now_us)
+             : 0;
+}
+
 int AudioChannelReceive::OnReceiveRtpPacket(const char* data, size_t size) {
   if (rtp_audio_receiver_) {
     if (size < kFixedHeaderSize) {

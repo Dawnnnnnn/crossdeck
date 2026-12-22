@@ -494,6 +494,15 @@ MINIRTC_API int MiniRtcIsDirectAddressPair(
  */
 MINIRTC_API int64_t MiniRtcGetSystemTimeMicros(MiniRtcPeerPtr* peer_ptr);
 
+/**
+ * @brief Read the mapped local monotonic capture timestamp (in microseconds)
+ * of the audio frame currently being delivered inside MiniRtcOnReceiveAudioBuffer.
+ * @return Local monotonic capture time on the peer's SystemClock domain, or 0
+ * when RTCP SR/clock-offset calibration is unavailable or called outside an
+ * audio receive callback.
+ */
+MINIRTC_API int64_t MiniRtcGetCurrentAudioCaptureTimeUs(void);
+
 // -----------------------------------------------------------------------------
 // Legacy connection settings
 // -----------------------------------------------------------------------------

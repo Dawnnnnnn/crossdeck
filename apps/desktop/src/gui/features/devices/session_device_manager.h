@@ -134,10 +134,13 @@ public:
 
   int DestroyAudioOutput();
   // Serialized by GuiRuntime::audio_delivery_mutex_. Each peer has its own
-  // stream so SDL mixes simultaneous playback and muting clears only that peer.
-  // Open the output on the first frame and close it after the last stream ends.
+  // stream so simultaneous playback mixes cleanly and muting clears only that
+  // peer. Open the output on the first frame and close it after the last ends.
   void ClearAudio(const std::string& remote_id);
-  void PushAudio(const std::string& remote_id, const char *data, size_t size);
+  void ObserveVideoTiming(const std::string& remote_id, int64_t captured_us,
+                          int64_t present_us, int64_t observed_us = 0);
+  void PushAudio(const std::string& remote_id, const char *data, size_t size,
+                 int64_t audio_captured_us = 0, int64_t local_now_us = 0);
 
   bool SupportsTextInput() const;
 #ifdef __APPLE__
@@ -234,7 +237,11 @@ private:
 
   GuiRuntime &owner_;
   uint32_t output_device_ = 0;
+  int64_t sdl_output_latency_us_ = 10'000;
   std::unordered_map<std::string, PeerAudioStream> output_streams_;
+  std::mutex av_sync_mutex_;
+  std::unordered_map<std::string, PeerAudioStream::VideoTimingSnapshot>
+      video_timings_;
   std::chrono::steady_clock::time_point next_audio_output_retry_{};
   ScreenCapturerFactory *screen_capturer_factory_ = nullptr;
   ScreenCapturer *screen_capturer_ = nullptr;

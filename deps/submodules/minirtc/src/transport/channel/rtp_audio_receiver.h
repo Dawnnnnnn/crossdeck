@@ -8,6 +8,7 @@
 #define _RTP_AUDIO_RECEIVER_H_
 
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <mutex>
 
@@ -42,8 +43,43 @@ class RtpAudioReceiver {
   uint32_t GetRemoteSsrc() { return remote_ssrc_; }
 
   void OnSenderReport(const SenderReport& sender_report);
+  void OnClockOffset(int64_t offset_us, int64_t rtt_us);
+  void ResetClockOffset();
+  // Maps an audio RTP timestamp (48 kHz) into the local SystemClock monotonic
+  // microsecond domain using RTCP SR + transport RTT clock offset calibration.
+  // Returns 0 when calibration is unavailable or stale.
+  int64_t MapTimestampToLocalUs(uint32_t rtp_timestamp, int64_t now_us) const;
 
  private:
+  // Calibrated 48 kHz remote capture time estimator sharing the exact same
+  // transport RTT clock-offset domain as video's RemoteCaptureTimeEstimator.
+  class AudioCaptureTimeEstimator {
+   public:
+    void UpdateClockOffset(int64_t offset_us, int64_t rtt_us, int64_t now_us);
+    void UpdateSenderReport(uint32_t rtp, int64_t remote_utc_us,
+                            int64_t arrival_us);
+    int64_t Estimate(uint32_t rtp, int64_t now_us) const;
+    void ResetClockOffset();
+
+   private:
+    static int64_t RtpDelta(uint32_t a, uint32_t b);
+    static constexpr uint32_t kAudioClockRate = 48'000;
+    static constexpr int64_t kMaxAgeUs = 5'000'000;
+    struct Sample {
+      uint32_t rtp;
+      int64_t remote_us;
+      int64_t arrival_us;
+    };
+    struct Offset {
+      int64_t offset_us;
+      int64_t rtt_us;
+      int64_t time_us;
+    };
+    mutable std::mutex mutex_;
+    std::deque<Sample> samples_;
+    std::deque<Offset> offsets_;
+  };
+
   void UpdateReceiverReport(uint16_t sequence, uint32_t timestamp,
                             int64_t now_us);
 
@@ -55,6 +91,7 @@ class RtpAudioReceiver {
   std::shared_ptr<IOStatistics> io_statistics_ = nullptr;
   std::shared_ptr<SystemClock> clock_ = nullptr;
   RtpTimestampMapper rtp_timestamp_mapper_{48'000};
+  AudioCaptureTimeEstimator capture_time_estimator_;
   std::atomic<int64_t> last_mapped_capture_time_us_{0};
   uint32_t last_recv_bytes_ = 0;
   uint32_t total_rtp_payload_recv_ = 0;

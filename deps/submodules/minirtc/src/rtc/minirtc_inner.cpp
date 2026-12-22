@@ -12,6 +12,7 @@
 #include <system_error>
 
 #include "ice_agent.h"
+#include "ice_transport_controller.h"
 #include "log.h"
 #include "minirtc.h"
 #include "native_video_frame.h"
@@ -558,6 +559,10 @@ int64_t MiniRtcGetSystemTimeMicros(MiniRtcPeerPtr* peer_ptr) {
     return -1;
   }
   return peer_ptr->peer_connection->GetSystemTimeMicros();
+}
+
+int64_t MiniRtcGetCurrentAudioCaptureTimeUs(void) {
+  return minirtc::GetCurrentAudioCaptureTimeUs();
 }
 
 int MiniRtcSendSignalMessage(MiniRtcPeerPtr* peer_ptr, const char* message,

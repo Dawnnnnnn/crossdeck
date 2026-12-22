@@ -37,6 +37,17 @@ class AudioChannelReceive : public MediaChannel {
       rtp_audio_receiver_->OnSenderReport(sender_report);
     }
   }
+  void OnClockOffset(int64_t offset_us, int64_t rtt_us) override {
+    if (rtp_audio_receiver_) {
+      rtp_audio_receiver_->OnClockOffset(offset_us, rtt_us);
+    }
+  }
+  void ResetClockOffset() override {
+    if (rtp_audio_receiver_) {
+      rtp_audio_receiver_->ResetClockOffset();
+    }
+  }
+  int64_t MapTimestampToLocalUs(uint32_t rtp_timestamp, int64_t now_us) const;
 
  private:
   std::string channel_name_;

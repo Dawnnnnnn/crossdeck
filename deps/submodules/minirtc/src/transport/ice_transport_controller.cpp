@@ -36,6 +36,24 @@
 namespace minirtc {
 namespace {
 
+thread_local int64_t g_current_audio_capture_time_us = 0;
+
+class ScopedAudioCaptureTime {
+ public:
+  explicit ScopedAudioCaptureTime(int64_t capture_time_us) noexcept
+      : previous_(g_current_audio_capture_time_us) {
+    g_current_audio_capture_time_us = capture_time_us;
+  }
+  ~ScopedAudioCaptureTime() noexcept {
+    g_current_audio_capture_time_us = previous_;
+  }
+  ScopedAudioCaptureTime(const ScopedAudioCaptureTime&) = delete;
+  ScopedAudioCaptureTime& operator=(const ScopedAudioCaptureTime&) = delete;
+
+ private:
+  int64_t previous_;
+};
+
 constexpr int64_t kDesktopPacerQueueLimitMs = 150;
 constexpr int64_t kDesktopFrameAdmissionQueueMs = 120;
 // Tighter admission and pacer ceilings on healthy ultra-low-RTT direct paths
@@ -84,6 +102,10 @@ bool UsesKeyframeSizeBudget(const MediaCodecConfig& config) {
 }
 
 }  // namespace
+
+int64_t GetCurrentAudioCaptureTimeUs() noexcept {
+  return g_current_audio_capture_time_us;
+}
 
 IceTransportController::IceTransportController(
     std::shared_ptr<SystemClock> clock, std::shared_ptr<IceAgent> ice_agent,
@@ -3543,16 +3565,22 @@ void IceTransportController::DrainAudio(
   const auto generation = ++context->audio_drain_generation;
   // Destroy stops and joins this queue before releasing codecs or callbacks.
   const auto decoder = std::static_pointer_cast<AudioDecoder>(context->codec);
-  const auto deliver = [this, &context](uint8_t* pcm, int bytes) {
-    if (is_running_.load())
+  const auto audio_receiver =
+      std::static_pointer_cast<AudioChannelReceive>(context->transceiver);
+  int64_t current_capture_time_us = 0;
+  const auto deliver = [this, &context, &current_capture_time_us](
+                           uint8_t* pcm, int bytes) {
+    if (is_running_.load()) {
+      ScopedAudioCaptureTime scoped_capture_time(current_capture_time_us);
       on_receive_audio_(reinterpret_cast<const char*>(pcm), bytes,
                         remote_user_id_.data(), remote_user_id_.size(),
                         context->name.data(), context->name.size(), user_data_);
+    }
   };
   while (is_running_.load()) {
     int64_t delay_us;
-    auto packet = context->audio_jitter_buffer->Pop(clock_->CurrentTimeUs(),
-                                                    &delay_us);
+    const int64_t now_us = clock_->CurrentTimeUs();
+    auto packet = context->audio_jitter_buffer->Pop(now_us, &delay_us);
     if (!packet) {
       if (delay_us > 0)
         task_queue_audio_->PostDelayedHighPrecisionTask(
@@ -3562,6 +3590,10 @@ void IceTransportController::DrainAudio(
             std::chrono::microseconds(delay_us));
       return;
     }
+    current_capture_time_us =
+        audio_receiver
+            ? audio_receiver->MapTimestampToLocalUs(packet->timestamp, now_us)
+            : 0;
     if (packet->reset) decoder->ResetPlayout();
     if (packet->recovery) {
       decoder->DecodeMissingPacket(packet->payload.data(), packet->payload.size(),
@@ -4264,16 +4296,24 @@ void IceTransportController::OnTransportClockOffset(int64_t offset_us,
                                                     int64_t rtt_us) {
   std::shared_lock lock(stream_receivers_mutex_);
   for (const auto& [_, context] : stream_receivers_) {
-    if (context && context->type == StreamType::kVideo && context->transceiver)
+    if (context &&
+        (context->type == StreamType::kVideo ||
+         context->type == StreamType::kAudio) &&
+        context->transceiver) {
       context->transceiver->OnClockOffset(offset_us, rtt_us);
+    }
   }
 }
 
 void IceTransportController::ResetTransportClockOffset() {
   std::shared_lock lock(stream_receivers_mutex_);
   for (const auto& [_, context] : stream_receivers_) {
-    if (context && context->type == StreamType::kVideo && context->transceiver)
+    if (context &&
+        (context->type == StreamType::kVideo ||
+         context->type == StreamType::kAudio) &&
+        context->transceiver) {
       context->transceiver->ResetClockOffset();
+    }
   }
 }
 

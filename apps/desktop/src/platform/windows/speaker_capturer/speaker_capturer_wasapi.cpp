@@ -35,7 +35,7 @@ int SpeakerCapturerWasapi::Init(speaker_data_cb cb) {
 }
 
 bool SpeakerCapturerWasapi::StartEndpoint() {
-  const auto init_config = [&](bool low_latency) {
+  const auto init_config = [&](ma_uint32 period_frames) {
     ma_device_config config = ma_device_config_init(ma_device_type_loopback);
     // Reopening inside IMMNotificationClient can block MMDevice notification
     // delivery, including unregistration of the mute monitor during teardown.
@@ -43,12 +43,13 @@ bool SpeakerCapturerWasapi::StartEndpoint() {
     config.capture.format = ma_format_s16;
     config.capture.channels = 1;
     config.sampleRate = 48000;
-    if (low_latency) {
-      // Request 2 x 10 ms periods and deliver driver callbacks directly to
-      // SpeakerCaptureController::CaptureQueue, which slices arbitrary lengths
-      // into 480-sample Opus frames without extra intermediate buffering.
+    if (period_frames > 0) {
+      // Request 2 x 5 ms (240 frames) periods first to halve 10 ms capture
+      // slice alignment jitter, falling back to 2 x 10 ms (480 frames), then
+      // default buffering. SpeakerCaptureController::CaptureQueue slices
+      // arbitrary driver callback lengths into 480-sample Opus frames.
       config.performanceProfile = ma_performance_profile_low_latency;
-      config.periodSizeInFrames = 480;
+      config.periodSizeInFrames = period_frames;
       config.periods = 2;
       config.noFixedSizedCallback = MA_TRUE;
     }
@@ -63,16 +64,24 @@ bool SpeakerCapturerWasapi::StartEndpoint() {
   };
 
   ma_backend backends[] = {ma_backend_wasapi};
-  ma_device_config config = init_config(true);
-  ma_result result =
-      ma_device_init_ex(backends, 1, nullptr, &config, &impl_->device);
-  bool low_latency_active = (result == MA_SUCCESS);
-  if (result != MA_SUCCESS) {
-    LOG_WARN("WASAPI low-latency loopback init failed ({}); retrying default buffering",
-             static_cast<int>(result));
-    config = init_config(false);
+  const ma_uint32 period_candidates[] = {240, 480, 0};
+  ma_device_config config{};
+  ma_result result = MA_ERROR;
+  for (ma_uint32 candidate_frames : period_candidates) {
+    config = init_config(candidate_frames);
     result = ma_device_init_ex(backends, 1, nullptr, &config, &impl_->device);
+    if (result == MA_SUCCESS) {
+      break;
+    }
+    if (candidate_frames == 240) {
+      LOG_WARN("WASAPI 5 ms loopback init failed ({}); retrying 10 ms low-latency period",
+               static_cast<int>(result));
+    } else if (candidate_frames == 480) {
+      LOG_WARN("WASAPI 10 ms low-latency loopback init failed ({}); retrying default buffering",
+               static_cast<int>(result));
+    }
   }
+  const bool low_latency_active = (config.periodSizeInFrames > 0);
   if (result != MA_SUCCESS) {
     LOG_ERROR("Failed to initialize WASAPI loopback device: {}",
               static_cast<int>(result));

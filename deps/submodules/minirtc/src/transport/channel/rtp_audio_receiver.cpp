@@ -70,13 +70,134 @@ void RtpAudioReceiver::OnSenderReport(const SenderReport& sender_report) {
     return;
   }
 
+  const uint64_t ntp_timestamp = sender_report.NtpTimestamp();
   rtp_timestamp_mapper_.UpdateFromSenderReport(
       sender_report.Timestamp(),
-      clock_->NtpToMonotonicTimeUs(sender_report.NtpTimestamp()));
+      clock_->NtpToMonotonicTimeUs(ntp_timestamp));
+  capture_time_estimator_.UpdateSenderReport(
+      sender_report.Timestamp(), clock_->NtpToUtcTimeUs(ntp_timestamp),
+      clock_->CurrentTimeUs());
   std::lock_guard lock(report_mutex_);
   last_sr_ = sender_report.CompactNtpTimestamp();
   last_sender_report_arrival_ntp_ =
       SystemClock::CompactNtp(clock_->CurrentNtpTime());
+}
+
+void RtpAudioReceiver::OnClockOffset(int64_t offset_us, int64_t rtt_us) {
+  if (!clock_) return;
+  capture_time_estimator_.UpdateClockOffset(offset_us, rtt_us,
+                                            clock_->CurrentTimeUs());
+}
+
+void RtpAudioReceiver::ResetClockOffset() {
+  capture_time_estimator_.ResetClockOffset();
+}
+
+int64_t RtpAudioReceiver::MapTimestampToLocalUs(uint32_t rtp_timestamp,
+                                                int64_t now_us) const {
+  return capture_time_estimator_.Estimate(rtp_timestamp, now_us);
+}
+
+int64_t RtpAudioReceiver::AudioCaptureTimeEstimator::RtpDelta(uint32_t a,
+                                                              uint32_t b) {
+  const uint32_t delta = a - b;
+  return delta <= 0x7fffffff ? static_cast<int64_t>(delta)
+                             : static_cast<int64_t>(delta) -
+                                   (int64_t{1} << 32);
+}
+
+void RtpAudioReceiver::AudioCaptureTimeEstimator::UpdateClockOffset(
+    int64_t offset_us, int64_t rtt_us, int64_t now_us) {
+  if (rtt_us < 0 || rtt_us > 2'000'000) return;
+  std::lock_guard lock(mutex_);
+  if (!offsets_.empty() && now_us < offsets_.back().time_us) offsets_.clear();
+  offsets_.push_back({offset_us, rtt_us, now_us});
+  while (offsets_.size() > 8 ||
+         now_us - offsets_.front().time_us > kMaxAgeUs) {
+    offsets_.pop_front();
+  }
+}
+
+void RtpAudioReceiver::AudioCaptureTimeEstimator::UpdateSenderReport(
+    uint32_t rtp, int64_t remote_utc_us, int64_t arrival_us) {
+  std::lock_guard lock(mutex_);
+  if (!samples_.empty()) {
+    const auto& last = samples_.back();
+    if (rtp == last.rtp || remote_utc_us == last.remote_us) return;
+    const int64_t delta = RtpDelta(rtp, last.rtp);
+    const int64_t elapsed = remote_utc_us - last.remote_us;
+    constexpr double kNominalUsPerTick = 1'000'000.0 / kAudioClockRate;
+    const bool timeline_mismatch =
+        elapsed <= 0 ||
+        std::abs(static_cast<double>(elapsed) -
+                 static_cast<double>(delta) * kNominalUsPerTick) > 100'000.0;
+    if (delta <= 0 || elapsed > kMaxAgeUs || timeline_mismatch) {
+      samples_.clear();
+      if (timeline_mismatch) offsets_.clear();
+    }
+  }
+  samples_.push_back({rtp, remote_utc_us, arrival_us});
+  if (samples_.size() > 20) samples_.pop_front();
+}
+
+int64_t RtpAudioReceiver::AudioCaptureTimeEstimator::Estimate(
+    uint32_t rtp, int64_t now_us) const {
+  std::lock_guard lock(mutex_);
+  if (samples_.empty() || now_us < samples_.back().arrival_us ||
+      now_us - samples_.back().arrival_us > kMaxAgeUs) {
+    return 0;
+  }
+  const Offset* best = nullptr;
+  for (const auto& offset : offsets_) {
+    if (now_us < offset.time_us || now_us - offset.time_us > kMaxAgeUs) {
+      continue;
+    }
+    if (!best || offset.rtt_us <= best->rtt_us) best = &offset;
+  }
+  if (!best) return 0;
+
+  const auto& anchor = samples_.back();
+  int64_t mapped = 0;
+  if (samples_.size() >= 3) {
+    double x_mean = 0.0;
+    double y_mean = 0.0;
+    for (const auto& s : samples_) {
+      x_mean += static_cast<double>(RtpDelta(s.rtp, anchor.rtp));
+      y_mean += static_cast<double>(s.remote_us - anchor.remote_us);
+    }
+    x_mean /= static_cast<double>(samples_.size());
+    y_mean /= static_cast<double>(samples_.size());
+    double variance = 0.0;
+    double covariance = 0.0;
+    for (const auto& s : samples_) {
+      const double x = static_cast<double>(RtpDelta(s.rtp, anchor.rtp)) - x_mean;
+      variance += x * x;
+      covariance +=
+          x * (static_cast<double>(s.remote_us - anchor.remote_us) - y_mean);
+    }
+    if (variance == 0.0) return 0;
+    const double slope = covariance / variance;
+    // 48 kHz Opus RTP clock has nominal 20.8333 us/tick; reject >~1.2% drift.
+    if (slope < 20.55 || slope > 21.12) return 0;
+    mapped = anchor.remote_us + best->offset_us +
+             static_cast<int64_t>(std::llround(
+                 y_mean +
+                 slope * (static_cast<double>(RtpDelta(rtp, anchor.rtp)) -
+                          x_mean)));
+  } else {
+    mapped = anchor.remote_us + best->offset_us +
+             RtpTicksToMicroseconds(RtpDelta(rtp, anchor.rtp), kAudioClockRate);
+  }
+
+  if (mapped <= 0 || mapped > now_us || now_us - mapped > kMaxAgeUs) {
+    return 0;
+  }
+  return mapped;
+}
+
+void RtpAudioReceiver::AudioCaptureTimeEstimator::ResetClockOffset() {
+  std::lock_guard lock(mutex_);
+  offsets_.clear();
 }
 
 void RtpAudioReceiver::SetSendDataFunc(

@@ -62,6 +62,11 @@ typedef void (*OnReceiveData)(const char*, size_t, const char*, const size_t,
 namespace minirtc {
 class ResolutionAdapter;
 
+// Returns the local monotonic capture timestamp (microseconds) for the audio
+// frame currently being dispatched by DrainAudio on the calling thread, or 0
+// when unavailable or outside an audio callback.
+int64_t GetCurrentAudioCaptureTimeUs() noexcept;
+
 class IceTransportController
     : public std::enable_shared_from_this<IceTransportController> {
  public:
