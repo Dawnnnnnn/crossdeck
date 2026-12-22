@@ -1,6 +1,10 @@
 {
   "zh-CN": [
-    "1.7.13-26 更新内容",
+    "1.7.13-27 更新内容",
+    "Android 移动端全功能对齐：新增 Windows/macOS/Linux 三平台锁屏解锁、锁屏横幅与一键锁屏（Win+L）；网络诊断面板升级支持 13 种直连/中继类型、P2P/NAT/端口映射/降级深度诊断与 4 键实时切路由/重打洞；补齐实体游戏手柄开关/震动/连接数与被控端驱动告警、远端 Windows DPI 缩放（100%–300%）、一键静默远程升级与 90s 自动重连、自动匹配本机分辨率与虚拟屏、4 MiB 分片大文本剪贴板、首选视频编码偏好、诊断日志 ZIP 导出，并默认采用画质优先模式。",
+    "桌面端常态与断连常驻内存大幅瘦身：画廊副窗改为按需懒创建，取消启动预热采集器，停止采集后彻底释放高分 NV12/ARGB 帧池与采集后端，隐藏入托盘自动清理缩略图并按需触发空闲堆/工作集温和整理，按需启停 SDL 音频与空闲手柄后端，同时缩减异步日志缓冲。",
+    "应用级远控（RemoteApp）无边框无缝体验与 4 路多应用同时远控：默认启用无边框无缝模式（消除外层双窗体边框与黑边，支持双向缩放与微控球切换标准顶栏），并支持单主机最多同时远控 4 个独立应用窗口（独立本机窗口、精准焦点/输入/光标路由、关闭副窗不结束远端应用进程、空闲编码器自动释放）。",
+    "1.7.13-26 历史更新",
     "Windows 窗口态原生 D3D11 Flip Model 渲染：支持窗口态 D3D11 零拷贝直出（优先 DirectComposition，配合悬浮控制球透传浮层与 WGL 无缝无黑闪回退），进一步降低窗口模式延迟与拷贝开销。",
     "4 路实体游戏手柄透传与双马达震动反馈：桌面端（Windows/macOS/Linux）与 Android 移动端现支持最多 4 路实体手柄 250 Hz 低延迟输入透传与双马达震动回传，被控端原生对接 Windows ViGEmBus 与 Linux uinput 虚拟手柄，内置失焦归零、500 ms 看门狗与断连自动拔出保护，并提供流窗口手柄开关与驱动状态提示。",
     "1.7.13-25 历史更新",
@@ -101,7 +105,11 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-26",
+    "What’s New in 1.7.13-27",
+    "Full Android feature parity with desktop: added remote lock-screen unlock across Windows, macOS, and Linux along with a lock-screen banner and one-tap lock (Win+L); upgraded the network diagnostics panel with 13 granular direct/relay route types, deep P2P/NAT/port-mapping/fallback diagnostics, and 4 quick actions for live route switching and re-punching; added physical gamepad toggle/rumble/count and host driver warnings, remote Windows DPI scaling (100%–300%), one-tap silent remote host upgrade with 90s automatic reconnect, auto-match local resolution with on-demand virtual display, 4 MiB chunked large-text clipboard, preferred video codec selection, ZIP diagnostics log export, and Quality Priority by default.",
+    "Major desktop idle and post-disconnect memory reduction: switched gallery secondary windows to on-demand lazy creation, removed startup capture prewarming, fully released high-resolution NV12/ARGB frame pools and capture backends on stop, cleared thumbnails when minimized to tray with gentle on-demand heap/working-set trimming, started and stopped SDL audio and idle gamepad backends on demand, and trimmed async log buffers.",
+    "Borderless seamless RemoteApp and up to 4 concurrent remote apps: enabled borderless seamless mode by default (removing outer double-window frames and letterboxing, with bidirectional resizing and a micro control pill to toggle the standard title bar) and added support for controlling up to 4 independent application windows per host simultaneously (separate native local windows, accurate focus/input/cursor routing, closing a secondary window without terminating the remote app, and automatic idle encoder release).",
+    "Earlier in 1.7.13-26",
     "Native windowed Windows D3D11 Flip Model rendering: extends D3D11 zero-copy presentation to windowed mode (preferring DirectComposition with a pass-through floating control-ball overlay and seamless flicker-free fallback to WGL), further lowering windowed latency and copy overhead.",
     "4-slot physical gamepad passthrough with dual-motor rumble: desktop (Windows/macOS/Linux) and Android controllers now support up to 4 physical gamepads with 250 Hz low-latency input passthrough and dual-motor force-feedback rumble; hosts connect natively to Windows ViGEmBus and Linux uinput virtual controllers with focus-loss neutral reset, a 500 ms watchdog, automatic unplug on disconnect, plus an in-session gamepad toggle and driver status indicator.",
     "Earlier in 1.7.13-25",
@@ -202,7 +210,11 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-26 更新內容",
+    "1.7.13-27 更新內容",
+    "Android 行動端全功能對齊：新增 Windows/macOS/Linux 三平台鎖屏解鎖、鎖屏橫幅與一鍵鎖屏（Win+L）；網路診斷面板升級支援 13 種直連/中繼類型、P2P/NAT/連接埠映射/降級深度診斷與 4 鍵即時切換路由/重新打洞；補齊實體遊戲手把開關/震動/連線數與被控端驅動程式警示、遠端 Windows DPI 縮放（100%–300%）、一鍵靜默遠端升級與 90 秒自動重連、自動比對本機解析度與虛擬螢幕、4 MiB 分片大文字剪貼簿、首選視訊編碼偏好、診斷日誌 ZIP 匯出，並預設採用畫質優先模式。",
+    "桌面端常態與斷線常駐記憶體大幅瘦身：畫廊副視窗改為按需延遲建立，取消啟動預熱擷取器，停止擷取後徹底釋放高解析度 NV12/ARGB 幀池與擷取後端，隱藏至系統匣自動清理縮圖並按需觸發閒置堆積/工作集溫和整理，按需啟停 SDL 音訊與閒置手把後端，同時縮減非同步日誌緩衝區。",
+    "應用級遠控（RemoteApp）無邊框無縫體驗與 4 路多應用同時遠控：預設啟用無邊框無縫模式（消除外層雙視窗邊框與黑邊，支援雙向縮放與微控球切換標準標題列），並支援單一主機最多同時遠控 4 個獨立應用視窗（獨立本機視窗、精準焦點/輸入/游標路由、關閉副視窗不結束遠端應用處理程序、閒置編碼器自動釋放）。",
+    "1.7.13-26 歷史更新",
     "Windows 視窗態原生 D3D11 Flip Model 渲染：支援視窗態 D3D11 零拷貝直出（優先採用 DirectComposition，搭配懸浮控制球透傳浮層與 WGL 無縫無黑閃回退），進一步降低視窗模式延遲與拷貝開銷。",
     "4 路實體遊戲手把透傳與雙馬達震動回饋：桌面端（Windows/macOS/Linux）與 Android 行動端現支援最多 4 路實體手把 250 Hz 低延遲輸入透傳與雙馬達震動回傳，被控端原生對接 Windows ViGEmBus 與 Linux uinput 虛擬手把，內建失焦歸零、500 ms 看門狗與斷線自動拔除保護，並提供串流視窗手把開關與驅動程式狀態提示。",
     "1.7.13-25 歷史更新",
@@ -303,7 +315,11 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-26",
+    "Что нового в версии 1.7.13-27",
+    "Полное выравнивание возможностей Android с настольной версией: добавлена удалённая разблокировка экрана для Windows, macOS и Linux, баннер блокировки и быстрая блокировка (Win+L); панель диагностики сети обновлена и поддерживает 13 типов прямого/ретранслируемого соединения, углублённую диагностику P2P/NAT/проброса портов/понижения маршрута и 4 кнопки мгновенного переключения маршрута и повторного пробития; добавлены переключатель/вибрация/счётчик физических геймпадов и предупреждения о драйвере хоста, масштабирование DPI удалённого Windows (100%–300%), тихое удалённое обновление в одно нажатие с автопереподключением в течение 90 с, автоподбор локального разрешения с виртуальным экраном, фрагментированный буфер обмена до 4 МиБ для большого текста, выбор предпочтительного видеокодека, экспорт диагностических логов в ZIP и режим приоритета качества по умолчанию.",
+    "Существенное снижение потребления памяти на ПК в простое и после отключения: вспомогательные окна галереи создаются лениво по требованию, убран прогрев захвата при запуске, после остановки захвата полностью освобождаются пулы кадров NV12/ARGB высокого разрешения и бэкенды захвата, при сворачивании в трей автоматически очищаются миниатюры и при необходимости выполняется мягкая очистка кучи/рабочего набора, аудио SDL и неактивные бэкенды геймпада запускаются и останавливаются по требованию, а буферы асинхронного логирования уменьшены.",
+    "Безрамочный режим RemoteApp и одновременное управление до 4 приложений: по умолчанию включён бесшовный безрамочный режим (без двойных рамок и чёрных полос, с двусторонним изменением размера и компактной кнопкой для показа стандартного заголовка), а также поддержка одновременного управления до 4 независимыми окнами приложений с одного хоста (отдельные локальные окна, точная маршрутизация фокуса/ввода/курсора, закрытие дочернего окна без завершения удалённого процесса и автоматическое освобождение простаивающих кодеров).",
+    "Ранее в 1.7.13-26",
     "Нативный оконный рендеринг D3D11 Flip Model на Windows: вывод D3D11 без копирования теперь работает и в оконном режиме (с приоритетом DirectComposition, сквозным оверлеем плавающей кнопки управления и плавным переходом на WGL без чёрных вспышек), дополнительно снижая задержку и накладные расходы копирования в окне.",
     "Проброс до 4 физических геймпадов с двухмоторной вибрацией: клиенты для ПК (Windows/macOS/Linux) и Android поддерживают до 4 физических контроллеров с передачей ввода 250 Гц и возвратом двухмоторной вибрации; хост напрямую работает с виртуальными геймпадами Windows ViGEmBus и Linux uinput, сбрасывает ввод при потере фокуса, оснащён сторожевым таймером 500 мс и автоотключением при разрыве связи, а в окне сеанса доступны переключатель геймпада и статус драйвера.",
     "Ранее в 1.7.13-25",
@@ -404,6 +420,10 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-27 の更新内容",
+    "Android 版の機能をデスクトップ版と全面統一：Windows/macOS/Linux のロック画面解除・ロックバナー・ワンタップロック（Win+L）を追加；ネットワーク診断パネルを 13 種類の直結/中継ルート表示、P2P/NAT/ポートマッピング/フォールバック詳細診断、4 ボタンによるリアルタイム経路切替・再ホールパンチ対応へ強化；物理ゲームパッドのオン/オフ・振動・接続台数表示とホスト側ドライバ警告、リモート Windows DPI スケーリング（100%–300%）、ワンタップのサイレント遠隔アップデートと 90 秒自動再接続、ローカル解像度自動一致と仮想ディスプレイ、4 MiB 分割大容量テキストクリップボード、優先ビデオコーデック設定、診断ログ ZIP エクスポートを追加し、デフォルトを画質優先モードに統一しました。",
+    "デスクトップ版の待機時および切断後の常駐メモリを大幅に削減：ギャラリーのサブウィンドウを必要時の遅延生成に変更し、起動時のキャプチャ事前ウォームアップを廃止。キャプチャ停止時に高解像度 NV12/ARGB フレームプールとキャプチャバックエンドを完全解放し、トレイ格納時のサムネイル自動クリアおよび必要に応じたアイドル時ヒープ/ワーキングセットの穏やかな解放、SDL オーディオと待機中ゲームパッドバックエンドのオンデマンド起動/停止、非同期ログバッファの縮小を実施しました。",
+    "アプリ単位のリモート操作（RemoteApp）で枠なしシームレス表示と最大 4 アプリ同時操作に対応：デフォルトで枠なしシームレスモードを有効化（外側の二重ウィンドウ枠と黒帯を解消し、双方向リサイズおよびマイクロ操作ボタンからの標準タイトルバー切替に対応）。さらに 1 台のホスト上で最大 4 つの独立アプリウィンドウの同時操作に対応し、個別のローカルウィンドウ表示、正確なフォーカス/入力/カーソル振り分け、サブウィンドウを閉じてもリモートアプリを終了しない動作、待機エンコーダの自動解放を実現しました。",
     "1.7.13-26 の更新内容",
     "Windows ウィンドウ表示向けネイティブ D3D11 Flip Model 描画：ウィンドウモードでも D3D11 ゼロコピー直接出力に対応（DirectComposition 優先、フローティング操作ボールの透過オーバーレイおよび黒点滅なしの WGL シームレスフォールバックを搭載）し、ウィンドウ表示時の遅延とコピー負荷をさらに削減しました。",
     "最大 4 台の物理ゲームパッド透過入力とデュアルモーター振動フィードバック：デスクトップ（Windows/macOS/Linux）および Android 端末で最大 4 台の物理ゲームパッドによる 250 Hz 低遅延入力透過とデュアルモーター振動返送に対応しました。ホスト側は Windows ViGEmBus および Linux uinput 仮想コントローラにネイティブ連携し、フォーカス喪失時のニュートラル復帰、500 ms ウォッチドッグ、切断時の自動取り外し保護に加え、ストリーム画面でのゲームパッド切替とドライバ状態表示を備えています。",
@@ -505,7 +525,11 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-26 업데이트 내용",
+    "1.7.13-27 업데이트 내용",
+    "Android 모바일 기능의 데스크톱 전면 정렬: Windows/macOS/Linux 3개 플랫폼 잠금 화면 해제, 잠금 배너 및 원탭 잠금(Win+L)을 추가했습니다. 네트워크 진단 패널을 13가지 직결/중계 경로 유형, P2P/NAT/포트 매핑/다운그레이드 심층 진단 및 4버튼 실시간 경로 전환/재홀펀칭 지원으로 업그레이드했습니다. 물리 게임패드 토글/진동/연결 수 및 호스트 드라이버 경고, 원격 Windows DPI 배율(100%–300%), 원탭 무음 원격 업그레이드와 90초 자동 재연결, 로컬 해상도 자동 일치 및 가상 디스플레이, 4 MiB 분할 대용량 텍스트 클립보드, 선호 비디오 코덱 설정, 진단 로그 ZIP 내보내기를 보완하고 기본 화질 우선 모드를 적용했습니다.",
+    "데스크톱 대기 및 연결 해제 후 상주 메모리 대폭 절감: 갤러리 보조 창을 필요 시 지연 생성으로 전환하고 시작 시 캡처 사전 워밍업을 제거했습니다. 캡처 중지 후 고해상도 NV12/ARGB 프레임 풀과 캡처 백엔드를 완전히 해제하며, 트레이로 숨길 때 썸네일을 자동 정리하고 유휴 힙/워킹 셋을 온건하게 정리합니다. SDL 오디오와 유휴 게임패드 백엔드를 필요 시에만 구동·중지하고 비동기 로그 버퍼를 축소했습니다.",
+    "앱 단위 원격 제어(RemoteApp) 테두리 없는 심리스 환경 및 최대 4개 앱 동시 제어: 테두리 없는 심리스 모드를 기본 활성화해 이중 창 테두리와 레터박스를 제거했으며 양방향 크기 조절 및 미니 컨트롤 볼을 통한 표준 제목 표시줄 전환을 지원합니다. 또한 단일 호스트에서 최대 4개의 독립 앱 창을 동시에 제어할 수 있으며, 개별 로컬 창, 정확한 포커스/입력/커서 라우팅, 보조 창을 닫아도 원격 앱 프로세스를 유지하는 동작, 유휴 인코더 자동 해제를 지원합니다.",
+    "1.7.13-26 이전 업데이트",
     "Windows 창 모드 네이티브 D3D11 Flip Model 렌더링: 창 모드에서도 D3D11 제로카피 직접 출력을 지원(DirectComposition 우선, 플로팅 컨트롤 볼 투과 오버레이 및 검은 깜빡임 없는 WGL 매끄러운 폴백 결합)하여 창 모드 지연 시간과 복사 오버헤드를 한층 줄였습니다.",
     "4슬롯 물리 게임패드 패스스루 및 듀얼 모터 진동 피드백: 데스크톱(Windows/macOS/Linux)과 Android 모바일에서 최대 4대의 물리 게임패드 250 Hz 저지연 입력 전달과 듀얼 모터 진동 반환을 지원합니다. 호스트는 Windows ViGEmBus 및 Linux uinput 가상 게임패드와 네이티브로 연동되며, 포커스 상실 시 중립 초기화, 500 ms 워치독, 연결 해제 시 자동 분리 보호와 함께 스트림 창 게임패드 토글 및 드라이버 상태 안내를 제공합니다.",
     "1.7.13-25 이전 업데이트",
@@ -606,7 +630,11 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-26",
+    "Neuerungen in 1.7.13-27",
+    "Vollständige Funktionsangleichung der Android-App an den Desktop: Entsperren gesperrter Bildschirme unter Windows, macOS und Linux samt Sperrbildschirm-Banner und Ein-Tipp-Sperre (Win+L) ergänzt; das Netzwerkdiagnose-Panel unterstützt jetzt 13 Direkt-/Relay-Routentypen, tiefgehende P2P-/NAT-/Port-Mapping-/Fallback-Diagnosen sowie 4 Schnellaktionen für Live-Routenwechsel und erneutes Hole-Punching; ergänzt um Schalter/Vibration/Anzahl physischer Gamepads samt Host-Treiberwarnungen, Remote-Windows-DPI-Skalierung (100%–300%), stilles Remote-Upgrade mit einem Tipp und 90-s-Auto-Reconnect, automatische Anpassung an die lokale Auflösung inkl. virtuellem Display, 4-MiB-Chunked-Zwischenablage für große Texte, bevorzugten Videocodec, ZIP-Export der Diagnoseprotokolle sowie standardmäßigen Qualitätsfokus.",
+    "Deutlich geringerer Desktop-Speicherbedarf im Leerlauf und nach Verbindungsabbau: Galerie-Nebenfenster werden erst bei Bedarf verzögert erstellt, die Start-Vorwärmung des Capturers entfällt, hochauflösende NV12-/ARGB-Frame-Pools und Capture-Backends werden beim Stoppen vollständig freigegeben, beim Minimieren in den Systemtray werden Vorschaubilder geleert und Heap/Working-Set bei Bedarf schonend bereinigt, SDL-Audio und ungenutzte Gamepad-Backends starten/stoppen bedarfsgesteuert und asynchrone Log-Puffer wurden verkleinert.",
+    "Rahmenloses, nahtloses RemoteApp und bis zu 4 Remote-Apps gleichzeitig: Standardmäßig ist der rahmenlose Nahtlosmodus aktiv (ohne doppelte Fensterrahmen oder schwarze Balken, mit beidseitiger Größenänderung und Mikro-Steuerkugel zum Einblenden der Standard-Titelleiste). Zudem lassen sich bis zu 4 unabhängige Anwendungsfenster pro Host gleichzeitig steuern – mit eigenen nativen lokalen Fenstern, präziser Fokus-/Eingabe-/Cursor-Weiterleitung, Schließen von Nebenfenstern ohne Beenden der Remote-App sowie automatischer Freigabe ungenutzter Encoder.",
+    "Früher in 1.7.13-26",
     "Natives Windows-D3D11-Flip-Model-Rendering im Fenstermodus: Unterstützt jetzt Zero-Copy-D3D11-Direktausgabe auch im Fenster (vorrangig per DirectComposition, kombiniert mit einem durchlässigen schwebenden Steuerball-Overlay und nahtlosem, flimmerfreiem WGL-Fallback), wodurch Latenz und Kopieraufwand im Fenstermodus weiter sinken.",
     "4-Slot-Passthrough für physische Gamepads mit Dual-Motor-Vibration: Desktop-Clients (Windows/macOS/Linux) und Android unterstützen nun bis zu 4 physische Gamepads mit 250-Hz-Eingabeübertragung und Dual-Motor-Rumble-Rückmeldung; Hosts binden nativ Windows ViGEmBus und Linux uinput an – inklusive Neutralstellung bei Fokusverlust, 500-ms-Watchdog, automatischem Trennen bei Verbindungsabbruch sowie Gamepad-Schalter und Treiberstatus im Stream-Fenster.",
     "Früher in 1.7.13-25",
@@ -707,7 +735,11 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.7.13-26",
+    "Nouveautés de la 1.7.13-27",
+    "Parité complète des fonctionnalités Android avec le bureau : ajout du déverrouillage d’écran distant sous Windows, macOS et Linux avec bannière de verrouillage et verrouillage en un geste (Win+L) ; panneau de diagnostic réseau enrichi avec 13 types de trajets directs/relais, diagnostic approfondi P2P/NAT/redirection de ports/repli et 4 actions rapides de changement de route ou de reprise de traversée NAT ; ajout du commutateur/vibration/compteur des manettes physiques et des alertes de pilote hôte, de la mise à l’échelle DPI Windows distante (100%–300%), de la mise à niveau distante silencieuse en un clic avec reconnexion automatique sous 90 s, de l’adaptation automatique à la résolution locale avec écran virtuel, du presse-papiers texte volumineux fragmenté jusqu’à 4 Mio, du codec vidéo préféré, de l’export ZIP des journaux de diagnostic et du mode Priorité qualité par défaut.",
+    "Réduction majeure de la mémoire résidente sur bureau au repos et après déconnexion : création paresseuse à la demande des fenêtres secondaires de la galerie, suppression du préchauffage de capture au démarrage, libération complète des pools de trames NV12/ARGB haute définition et des moteurs de capture à l’arrêt, purge automatique des vignettes lors de la réduction dans la zone de notification avec compactage doux du tas/jeu de travail à la demande, démarrage/arrêt à la demande de l’audio SDL et des moteurs de manette inactifs, et réduction des tampons de journalisation asynchrone.",
+    "Expérience RemoteApp sans bordure et contrôle simultané de jusqu’à 4 applications : activation par défaut du mode sans bordure transparent (suppression des doubles bordures et bandes noires, redimensionnement bidirectionnel et mini-pastille pour afficher la barre de titre standard) et prise en charge de jusqu’à 4 fenêtres d’applications indépendantes par hôte en simultané (fenêtres locales natives distinctes, routage précis du focus/des entrées/du curseur, fermeture d’une fenêtre secondaire sans arrêter le processus distant et libération automatique des encodeurs inactifs).",
+    "Précédemment dans 1.7.13-26",
     "Rendu natif Windows D3D11 Flip Model en mode fenêtré : étend la sortie directe zéro-copie D3D11 au mode fenêtré (avec priorité à DirectComposition, superposition transparente pour la bulle de contrôle flottante et repli fluide sans flash noir vers WGL), réduisant encore la latence et le coût de copie en fenêtre.",
     "Passerelle pour 4 manettes physiques avec vibration double moteur : les clients bureau (Windows/macOS/Linux) et Android prennent désormais en charge jusqu’à 4 manettes physiques en transfert basse latence à 250 Hz avec retour haptique double moteur ; l’hôte s’interface nativement avec Windows ViGEmBus et Linux uinput, avec remise à zéro en cas de perte de focus, chien de garde 500 ms, déconnexion virtuelle automatique à la coupure, ainsi qu’un interrupteur manette et l’état du pilote dans la fenêtre de session.",
     "Précédemment dans 1.7.13-25",
@@ -808,7 +840,11 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-26",
+    "Novedades de la versión 1.7.13-27",
+    "Paridad completa de funciones en Android respecto al escritorio: se agregó el desbloqueo remoto de pantalla en Windows, macOS y Linux junto con el aviso de bloqueo y el bloqueo en un toque (Win+L); el panel de diagnóstico de red ahora muestra 13 tipos de rutas directas/retransmisión, diagnóstico profundo de P2P/NAT/mapeo de puertos/degradación y 4 botones de cambio de ruta o reintento P2P en vivo; incorpora control/vibración/conteo de mandos físicos con avisos de controlador en el host, escala DPI remota de Windows (100%–300%), actualización remota silenciosa en un toque con reconexión automática en 90 s, ajuste automático a la resolución local con pantalla virtual, portapapeles de texto grande fragmentado hasta 4 MiB, selección de códec de vídeo preferido, exportación ZIP de registros de diagnóstico y modo Prioridad de calidad por defecto.",
+    "Gran reducción de memoria residente en escritorio en reposo y tras desconectar: las ventanas secundarias de la galería ahora se crean bajo demanda, se eliminó el precalentamiento de captura al iniciar, al detener la captura se liberan por completo los pools de fotogramas NV12/ARGB de alta resolución y los motores de captura, al ocultar en la bandeja se limpian las miniaturas y se ejecuta un recorte suave del montón/conjunto de trabajo cuando corresponde, el audio SDL y los motores de mando inactivos se inician y detienen bajo demanda, y se redujeron los búferes de registro asíncrono.",
+    "RemoteApp sin bordes y control simultáneo de hasta 4 aplicaciones: el modo sin bordes integrado viene activado por defecto (elimina los dobles marcos y franjas negras, admite redimensionado bidireccional y ofrece un microbotón para alternar la barra de título estándar) y permite controlar hasta 4 ventanas de aplicaciones independientes a la vez en un mismo host (ventanas locales nativas propias, enrutamiento preciso de foco/entrada/cursor, cierre de ventanas secundarias sin finalizar la aplicación remota y liberación automática de codificadores inactivos).",
+    "Anteriormente en 1.7.13-26",
     "Renderizado nativo D3D11 Flip Model en modo ventana para Windows: lleva la salida directa D3D11 de copia cero al modo ventana (priorizando DirectComposition junto con una superposición transparente para el botón flotante de control y retorno fluido a WGL sin parpadeo negro), reduciendo aún más la latencia y la sobrecarga de copia.",
     "Soporte para hasta 4 mandos físicos con vibración de doble motor: los clientes de escritorio (Windows/macOS/Linux) y Android admiten ahora hasta 4 mandos físicos con envío de entrada de baja latencia a 250 Hz y retorno de vibración de doble motor; el host se integra de forma nativa con Windows ViGEmBus y Linux uinput, e incluye restablecimiento al perder foco, temporizador de vigilancia de 500 ms, desconexión automática al cortar la sesión, además de un interruptor de mando e indicador de estado del controlador en la ventana de transmisión.",
     "Anteriormente en 1.7.13-25",
@@ -909,7 +945,11 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-26",
+    "Novidades da versão 1.7.13-27",
+    "Alinhamento completo de recursos no Android com o desktop: adicionado desbloqueio remoto de tela para Windows, macOS e Linux, aviso de tela bloqueada e bloqueio com um toque (Win+L); painel de diagnóstico de rede atualizado com 13 tipos de rotas diretas/retransmissão, diagnóstico aprofundado de P2P/NAT/mapeamento de portas/fallback e 4 botões para troca de rota e novo hole punching em tempo real; inclui alternância/vibração/contagem de controles físicos com alertas de driver do host, escala de DPI remota do Windows (100%–300%), atualização remota silenciosa com um toque e reconexão automática em 90 s, ajuste automático à resolução local com tela virtual, área de transferência segmentada de até 4 MiB para textos grandes, codec de vídeo preferido, exportação de logs de diagnóstico em ZIP e modo Prioridade de qualidade por padrão.",
+    "Grande redução de memória residente no desktop em repouso e após desconexão: janelas secundárias da galeria agora são criadas sob demanda, o pré-aquecimento da captura na inicialização foi removido, os pools de quadros NV12/ARGB de alta resolução e backends de captura são totalmente liberados ao parar, miniaturas são limpas ao minimizar na bandeja com ajuste suave de heap/working set sob demanda, áudio SDL e backends de controle ociosos iniciam e param sob demanda, e os buffers de log assíncrono foram reduzidos.",
+    "RemoteApp sem bordas e controle simultâneo de até 4 aplicativos: o modo contínuo sem bordas agora é o padrão (eliminando bordas duplas e faixas pretas, com redimensionamento bidirecional e botão flutuante discreto para alternar a barra de título padrão) e permite controlar até 4 janelas de aplicativos independentes ao mesmo tempo no mesmo host (janelas locais nativas separadas, roteamento preciso de foco/entrada/cursor, fechamento de janela secundária sem encerrar o processo remoto e liberação automática de codificadores ociosos).",
+    "Anteriormente na versão 1.7.13-26",
     "Renderização nativa D3D11 Flip Model em modo janela no Windows: leva a saída direta D3D11 sem cópia ao modo janela (priorizando DirectComposition com overlay transparente para o botão flutuante de controle e retorno contínuo para WGL sem piscar em preto), reduzindo ainda mais a latência e a sobrecarga de cópia.",
     "Repasse de até 4 controles físicos com vibração de motor duplo: os clientes desktop (Windows/macOS/Linux) e Android agora suportam até 4 gamepads físicos com envio de entrada de baixa latência a 250 Hz e retorno de vibração de motor duplo; o host integra-se nativamente ao Windows ViGEmBus e Linux uinput, com zeramento ao perder foco, watchdog de 500 ms, desconexão virtual automática ao cair a sessão, além de alternador de controle e status do driver na janela de transmissão.",
     "Anteriormente na versão 1.7.13-25",
@@ -1010,7 +1050,11 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-26 sürümündeki yenilikler",
+    "1.7.13-27 sürümündeki yenilikler",
+    "Android uygulamasında masaüstüyle tam özellik eşitliği: Windows, macOS ve Linux için uzaktan kilit ekranı açma, kilit ekranı bandı ve tek dokunuşla kilitleme (Win+L) eklendi; ağ tanılama paneli 13 doğrudan/aktarma rota türü, derinlemesine P2P/NAT/port eşleme/geri dönüş tanılaması ve canlı rota değiştirme/yeniden delme için 4 hızlı işlemle yükseltildi; fiziksel oyun kumandası anahtarı/titreşimi/sayısı ile ana bilgisayar sürücü uyarıları, uzak Windows DPI ölçekleme (%100–%300), tek dokunuşla sessiz uzaktan yükseltme ve 90 sn otomatik yeniden bağlanma, yerel çözünürlüğe otomatik uyum ve sanal ekran, 4 MiB parçalı büyük metin panosu, tercih edilen video kodeği, ZIP tanılama günlüğü dışa aktarımı eklendi ve varsayılan olarak Kalite Önceliği modu etkinleştirildi.",
+    "Masaüstünde bekleme ve bağlantı kesildikten sonraki yerleşik bellek kullanımında büyük azalma: galeri ikincil pencereleri isteğe bağlı gecikmeli oluşturmaya geçirildi, başlangıçta yakalama ön ısıtması kaldırıldı, yakalama durduğunda yüksek çözünürlüklü NV12/ARGB kare havuzları ve yakalama arka uçları tamamen serbest bırakıldı, sistem tepsisine gizlendiğinde küçük resimler otomatik temizlenip gerektiğinde boşta yığın/çalışma kümesi nazikçe kırpıldı, SDL sesi ve boşta oyun kumandası arka uçları isteğe bağlı başlatılıp durduruldu ve eşzamansız günlük arabellekleri küçültüldü.",
+    "Çerçevesiz kesintisiz RemoteApp ve aynı anda 4 uygulamaya kadar uzaktan kontrol: varsayılan olarak çerçevesiz kesintisiz mod etkinleştirildi (dış çift pencere çerçevesi ve siyah kenarlar kaldırıldı; çift yönlü yeniden boyutlandırma ve standart başlık çubuğunu açıp kapatan mikro kontrol düğmesi eklendi) ve tek ana bilgisayarda aynı anda en fazla 4 bağımsız uygulama penceresini kontrol etme desteği sunuldu (ayrı yerel pencereler, hassas odak/giriş/imleç yönlendirmesi, ikincil pencere kapatıldığında uzak uygulamanın sonlanmaması ve boşta kodlayıcıların otomatik serbest bırakılması).",
+    "1.7.13-26 önceki değişiklikler",
     "Windows pencere modunda yerel D3D11 Flip Model oluşturma: pencere modunda D3D11 sıfır kopya doğrudan çıkışı destekler (öncelikli olarak DirectComposition, tıklama geçirgen yüzen kontrol topu katmanı ve siyah parlama olmadan kesintisiz WGL geri dönüşü ile), pencere modu gecikmesini ve kopyalama yükünü daha da düşürür.",
     "4 yuvalı fiziksel oyun kumandası aktarımı ve çift motorlu titreşim geri bildirimi: masaüstü (Windows/macOS/Linux) ve Android istemcileri artık 250 Hz düşük gecikmeli giriş aktarımı ve çift motorlu titreşim geri dönüşüyle en fazla 4 fiziksel oyun kumandasını destekler; ana bilgisayar Windows ViGEmBus ve Linux uinput sanal kumandalarına yerel olarak bağlanır, odak kaybında sıfırlama, 500 ms izleme zamanlayıcısı ve bağlantı kesildiğinde otomatik çıkarma koruması ile akış penceresinde kumanda anahtarı ve sürücü durumu göstergesi sunar.",
     "1.7.13-25 önceki değişiklikler",
@@ -1111,7 +1155,11 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-26",
+    "מה חדש בגרסה 1.7.13-27",
+    "יישור מלא של יכולות Android עם גרסת שולחן העבודה: נוספו פתיחת מסך נעילה מרחוק ב-Windows, macOS ו-Linux, באנר מסך נעילה ונעילה בלחיצה אחת (Win+L); חלונית אבחון הרשת שודרגה ל-13 סוגי נתיבים ישירים/ממסר, אבחון עומק ל-P2P/NAT/מיפוי פורטים/ירידת נתיב ו-4 פעולות מיידיות להחלפת נתיב וחידוש חדירת NAT; הושלמו מתג/רטט/מונה בקרי משחק פיזיים והתראות מנהל התקן במחשב המרוחק, התאמת קנה מידה DPI מרוחק ב-Windows ‏(100%–300%), שדרוג מרוחק שקט בלחיצה עם התחברות מחדש אוטומטית תוך 90 שניות, התאמה אוטומטית לרזולוציה המקומית ומסך וירטואלי, לוח גזירים מפוצל עד 4 MiB לטקסט גדול, בחירת מקודד וידאו מועדף, ייצוא יומני אבחון ל-ZIP ומצב עדיפות לאיכות כברירת מחדל.",
+    "צמצום ניכר בצריכת הזיכרון הקבועה בגרסת שולחן העבודה במצב סרק ולאחר ניתוק: חלונות המשנה של הגלריה נוצרים כעת בעצלנות לפי דרישה, בוטל חימום מוקדם של הלכידה בהפעלה, בעצירת לכידה משוחררים במלואם מאגרי פריימים NV12/ARGB ברזולוציה גבוהה ומנועי הלכידה, בהסתרה למגש המערכת מנוקות תמונות ממוזערות ומתבצע צמצום עדין של ה-heap/working set לפי צורך, שמע SDL ומנועי בקר לא פעילים מופעלים ונעצרים לפי דרישה, ומאגרי הרישום האסינכרוני הוקטנו.",
+    "חוויית RemoteApp ללא מסגרת ושליטה בו-זמנית בעד 4 יישומים: מצב חלק ללא מסגרת מופעל כברירת מחדל (מסיר מסגרות חלון כפולות ושוליים שחורים, עם שינוי גודל דו-כיווני וכפתור שליטה זעיר להחלפה לשורת כותרת רגילה), ונוספה תמיכה בשליטה בו-זמנית בעד 4 חלונות יישום עצמאיים מאותו מארח (חלונות מקומיים נפרדים, ניתוב מדויק של מיקוד/קלט/סמן, סגירת חלון משני ללא סיום תהליך היישום המרוחק ושחרור אוטומטי של מקודדים במצב סרק).",
+    "קודם בגרסה 1.7.13-26",
     "רינדור מקורי Windows D3D11 Flip Model במצב חלון: מרחיב את הפלט הישיר ללא העתקה של D3D11 גם למצב חלון (בעדיפות ל-DirectComposition, בשילוב שכבת מעבר לכדור הבקרה הצף וחזרה חלקה ל-WGL ללא הבהוב שחור), להפחתה נוספת של ההשהיה ותקורת ההעתקה במצב חלון.",
     "העברת עד 4 בקרי משחק פיזיים עם רטט דו-מנועי: לקוחות שולחן העבודה (Windows/macOS/Linux) ו-Android תומכים כעת בעד 4 בקרי משחק פיזיים בהעברת קלט דלת-השהיה של 250 Hz והחזרת רטט דו-מנועי; המארח מתחבר ישירות לבקרים וירטואליים ב-Windows ViGEmBus וב-Linux uinput, כולל איפוס בעת איבוד פוקוס, מנגנון השגחה של 500 ms וניתוק אוטומטי בעת ניתוק השיחה, לצד מתג בקר וחיווי מצב מנהל התקן בחלון ההזרמה.",
     "קודם בגרסה 1.7.13-25",
@@ -1212,7 +1260,11 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-26",
+    "Có gì mới trong phiên bản 1.7.13-27",
+    "Đồng bộ đầy đủ tính năng Android với bản máy tính: bổ sung mở khóa màn hình từ xa trên Windows/macOS/Linux, biểu ngữ trạng thái khóa và khóa nhanh một chạm (Win+L); nâng cấp bảng chẩn đoán mạng hỗ trợ 13 kiểu tuyến trực tiếp/chuyển tiếp, chẩn đoán chuyên sâu P2P/NAT/ánh xạ cổng/hạ cấp tuyến và 4 nút chuyển tuyến hoặc đục lỗ lại theo thời gian thực; hoàn thiện công tắc/rung/số lượng tay cầm vật lý cùng cảnh báo trình điều khiển máy đích, tỷ lệ DPI Windows từ xa (100%–300%), nâng cấp từ xa im lặng một chạm kèm tự kết nối lại trong 90 giây, tự khớp độ phân giải cục bộ và màn hình ảo, khay nhớ tạm văn bản lớn phân mảnh tới 4 MiB, chọn bộ mã hóa video ưu tiên, xuất gói ZIP nhật ký chẩn đoán và mặc định chế độ Ưu tiên chất lượng.",
+    "Giảm mạnh bộ nhớ thường trú trên máy tính khi nhàn rỗi và sau khi ngắt kết nối: chuyển cửa sổ phụ của thư viện thiết bị sang khởi tạo lười theo nhu cầu, bỏ làm nóng bộ chụp khi khởi động, giải phóng hoàn toàn vùng đệm khung hình NV12/ARGB độ phân giải cao và backend chụp khi dừng, tự dọn ảnh thu nhỏ khi ẩn xuống khay hệ thống kèm thu gọn nhẹ heap/working set khi cần, bật/tắt theo nhu cầu âm thanh SDL và backend tay cầm nhàn rỗi, đồng thời thu nhỏ bộ đệm nhật ký bất đồng bộ.",
+    "Trải nghiệm RemoteApp không viền liền mạch và điều khiển đồng thời tối đa 4 ứng dụng: mặc định bật chế độ không viền liền mạch (loại bỏ khung cửa sổ kép và viền đen, hỗ trợ đổi kích thước hai chiều cùng nút điều khiển nhỏ gọn để chuyển sang thanh tiêu đề tiêu chuẩn) và hỗ trợ điều khiển cùng lúc tối đa 4 cửa sổ ứng dụng độc lập trên một máy chủ (cửa sổ cục bộ riêng biệt, định tuyến chính xác tiêu điểm/nhập liệu/con trỏ, đóng cửa sổ phụ không kết thúc tiến trình ứng dụng từ xa và tự động giải phóng bộ mã hóa nhàn rỗi).",
+    "Trước đó trong bản 1.7.13-26",
     "Kết xuất gốc D3D11 Flip Model ở chế độ cửa sổ trên Windows: hỗ trợ xuất trực tiếp D3D11 không sao chép ngay cả khi ở chế độ cửa sổ (ưu tiên DirectComposition, kết hợp lớp phủ xuyên thấu cho nút điều khiển nổi và chuyển về WGL mượt mà không chớp đen), tiếp tục giảm độ trễ và chi phí sao chép.",
     "Truyền tối đa 4 tay cầm chơi game vật lý kèm rung hai mô-tơ: ứng dụng máy tính (Windows/macOS/Linux) và Android nay hỗ trợ tối đa 4 tay cầm vật lý với tốc độ truyền đầu vào độ trễ thấp 250 Hz cùng phản hồi rung hai mô-tơ; máy được điều khiển kết nối trực tiếp với tay cầm ảo Windows ViGEmBus và Linux uinput, tích hợp đưa trục về 0 khi mất tiêu điểm, bộ giám sát 500 ms và tự động ngắt tay cầm khi mất kết nối, kèm công tắc bật/tắt tay cầm và trạng thái trình điều khiển ngay trong cửa sổ truyền hình.",
     "Trước đó trong bản 1.7.13-25",
