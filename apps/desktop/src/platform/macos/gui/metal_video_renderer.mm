@@ -3595,8 +3595,11 @@ struct MacMetalVideoRenderer::Impl {
     geometry_dirty |= ApplyDirectScanoutOnMainThread(want_direct_scanout);
     geometry_dirty |= RestoreVideoViewOrder();
 
-    const CGFloat scale = (std::max)<CGFloat>(
-        1.0, slint_view.window ? slint_view.window.backingScaleFactor : 1.0);
+    const CGFloat scale = (std::max)(
+        static_cast<CGFloat>(1.0),
+        static_cast<CGFloat>(slint_view.window
+                                 ? slint_view.window.backingScaleFactor
+                                 : 1.0));
     if (metal_layer.contentsScale != scale) {
       metal_layer.contentsScale = scale;
       geometry_dirty = true;

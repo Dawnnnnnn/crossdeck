@@ -37,9 +37,10 @@ bool RemoteDisplaySettingsStore::Load(const std::filesystem::path &path) {
             !std::all_of(value.begin(), value.end(), [](const auto &v) {
               return v.is_number_integer() && v >= 0 && v <= kVideoFrameRates.back();
             })) continue;
-        const VideoSettings settings{value[0].get<int>(), value[1].get<int>(),
-                                     value[2].get<int>(), 0, false, false,
-                                     false, ""};
+        VideoSettings settings{};
+        settings.quality = value[0].get<int>();
+        settings.frame_rate = value[1].get<int>();
+        settings.preference = value[2].get<int>();
         if (ValidVideoSettings(settings)) video_.emplace(device, settings);
       }
     }

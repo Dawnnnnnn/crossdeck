@@ -873,8 +873,11 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
         !self->_state->controller_peer) return;
     RemoteAction action{};
     action.type = ControlType::video_settings;
-    action.vs = {static_cast<int>(quality), static_cast<int>(frameRate),
-                 static_cast<int>(preference), requestID, false};
+    action.vs = VideoSettings{};
+    action.vs.quality = static_cast<int>(quality);
+    action.vs.frame_rate = static_cast<int>(frameRate);
+    action.vs.preference = static_cast<int>(preference);
+    action.vs.request_id = requestID;
     const auto message = action.to_json();
     if (MiniRtcSendReliableDataFrame(self->_state->controller_peer, message.data(),
                               message.size(), kControlStream) != 0) {

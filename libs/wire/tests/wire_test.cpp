@@ -1862,7 +1862,11 @@ int main() {
     // VideoSettings request: default omits hdr_10bit and hdr_reason.
     crossdesk::RemoteAction vs_req{};
     vs_req.type = crossdesk::ControlType::video_settings;
-    vs_req.vs = {2, 60, 1, 7, false, false, false, ""};
+    vs_req.vs = crossdesk::VideoSettings{};
+    vs_req.vs.quality = 2;
+    vs_req.vs.frame_rate = 60;
+    vs_req.vs.preference = 1;
+    vs_req.vs.request_id = 7;
     const auto default_vs_json = vs_req.to_json();
     ok &= Expect(!default_vs_json.empty() &&
                      default_vs_json.find("chroma_444") == std::string::npos &&
@@ -1892,7 +1896,12 @@ int main() {
                                crossdesk::kHdrReasonHardwareAccelOff}) {
       crossdesk::RemoteAction vs_status{};
       vs_status.type = crossdesk::ControlType::video_settings_status;
-      vs_status.vs = {2, 120, 1, 11, true, false, false, ""};
+      vs_status.vs = crossdesk::VideoSettings{};
+      vs_status.vs.quality = 2;
+      vs_status.vs.frame_rate = 120;
+      vs_status.vs.preference = 1;
+      vs_status.vs.request_id = 11;
+      vs_status.vs.accepted = true;
       std::strcpy(vs_status.vs.hdr_reason, reason);
       const auto status_json = vs_status.to_json();
       ok &= Expect(status_json.find("hdr_10bit") == std::string::npos &&
@@ -1949,7 +1958,12 @@ int main() {
     // Non-NUL-terminated 64-byte hdr_reason buffer serializes safely within 63 bytes.
     crossdesk::RemoteAction unterminated_vs{};
     unterminated_vs.type = crossdesk::ControlType::video_settings_status;
-    unterminated_vs.vs = {2, 60, 1, 19, true, false, false, ""};
+    unterminated_vs.vs = crossdesk::VideoSettings{};
+    unterminated_vs.vs.quality = 2;
+    unterminated_vs.vs.frame_rate = 60;
+    unterminated_vs.vs.preference = 1;
+    unterminated_vs.vs.request_id = 19;
+    unterminated_vs.vs.accepted = true;
     std::memset(unterminated_vs.vs.hdr_reason, 'a', sizeof(unterminated_vs.vs.hdr_reason));
     ok &= Expect(vs_decoded.from_json(unterminated_vs.to_json()) &&
                      std::strlen(vs_decoded.vs.hdr_reason) == 63,

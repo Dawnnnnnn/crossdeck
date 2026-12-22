@@ -5241,8 +5241,10 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     RemoteAction action{};
     action.type = ControlType::video_settings;
     if (frame_rate_index < 0 || frame_rate_index >= int(kVideoFrameRates.size())) return;
-    action.vs = {quality, kVideoFrameRates[frame_rate_index], preference,
-                 0, false, false, false, ""};
+    action.vs = VideoSettings{};
+    action.vs.quality = quality;
+    action.vs.frame_rate = kVideoFrameRates[frame_rate_index];
+    action.vs.preference = preference;
     if (!ValidVideoSettings(action.vs) ||
         (action.vs.frame_rate > 60 && !props->high_frame_rate_supported_))
       return;
