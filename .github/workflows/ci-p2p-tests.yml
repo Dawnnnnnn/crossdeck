@@ -13,8 +13,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: p2p-unit-tests-${{ github.ref }}
-  cancel-in-progress: true
+  group: p2p-unit-tests-${{ github.event_name }}-${{ github.workflow == 'Build and Release' && 'release' || 'ci' }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.workflow != 'Build and Release' }}
 
 jobs:
   p2p-unit-tests:
@@ -412,7 +412,7 @@ jobs:
           path: |
             D:\xmake_global\.xmake\packages
             D:\xmake_global\.xmake\repositories
-          key: win-x86-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/thirdparty/glib/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
+          key: win-x86-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/thirdparty/glib/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/options.lua', 'apps/desktop/xmake/platform.lua') }}
           restore-keys: |
             win-x86-xmake-pkg-v1-
 

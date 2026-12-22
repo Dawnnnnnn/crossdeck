@@ -109,9 +109,32 @@ jobs:
           echo "version=${VERSION_NUM}" >> "$GITHUB_OUTPUT"
           echo "Resolved release version: ${VERSION_NUM}"
 
+  pre-prune-caches:
+    name: Pre-Prune Stale Caches (Keep Under 10 GB Quota)
+    needs: prepare-version
+    continue-on-error: true
+    permissions:
+      actions: write
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout cache prune script
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Prune superseded and duplicate caches before builds start
+        shell: bash
+        run: python3 -B .github/scripts/prune_ci_caches.py --phase pre
+
   build-linux:
     name: Build Linux (${{ matrix.arch }})
-    needs: prepare-version
+    needs:
+      - prepare-version
+      - pre-prune-caches
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -135,14 +158,23 @@ jobs:
       EXPECTED_RUST_VERSION: "1.92.0"
       CARGO_BUILD_JOBS: "4"
       MAKEFLAGS: "-j4"
-      # Cache only packages added or patched on top of the published buildenv image (~280 MB vs ~1.5 GB).
+      # Cache packages added or patched on top of the published buildenv image (~220 MB vs ~1.5 GB).
       LINUX_DELTA_PACKAGE_PATHS: |
-        /data/.xmake/packages/s/slint/1.19.1
-        /data/.xmake/packages/p/python/3.12.*
+        /data/.xmake/packages/c/crossdesk_sdl3/3.2.26
+        /data/.xmake/packages/g/gupnp-igd/1.6.0
+        /data/.xmake/packages/l/libcurl/8.21.0
         /data/.xmake/packages/l/libdatachannel/v0.24.5
         /data/.xmake/packages/l/libnice/0.1.24
+        /data/.xmake/packages/l/libopus/1.5.1
+        /data/.xmake/packages/l/libsrtp/v2.7.0
+        /data/.xmake/packages/m/meson/*
         /data/.xmake/packages/o/openssl/3.3.2
         /data/.xmake/packages/o/openssl3/3.3.2
+        /data/.xmake/packages/p/pcre2/10.50
+        /data/.xmake/packages/p/python/3.12.*
+        /data/.xmake/packages/s/slint/1.19.1
+        /data/.xmake/packages/s/sqlite3/*
+        /data/.xmake/packages/w/websocketpp/0.8.2
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
@@ -180,8 +212,9 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ${{ env.LINUX_DELTA_PACKAGE_PATHS }}
-          key: linux-${{ matrix.arch }}-xmake-pkg-v2-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/**', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/options.lua', 'apps/desktop/xmake/platform.lua') }}
+          key: linux-${{ matrix.arch }}-xmake-pkg-v3-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/**', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/options.lua', 'apps/desktop/xmake/platform.lua') }}
           restore-keys: |
+            linux-${{ matrix.arch }}-xmake-pkg-v3-
             linux-${{ matrix.arch }}-xmake-pkg-v2-
 
       - name: Restore Xmake build.ccache object cache
@@ -217,7 +250,7 @@ jobs:
           done
 
       - name: Save Xmake delta packages cache
-        if: always() && steps.xmake-pkg-cache.outputs.cache-hit != 'true'
+        if: success() && steps.xmake-pkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: ${{ env.LINUX_DELTA_PACKAGE_PATHS }}
@@ -230,6 +263,17 @@ jobs:
           xmake b -vy -j3 --root crossdesk_ui
           xmake b -vy -j4 --root crossdesk
           du -sh "${RUNNER_TEMP}/xmake-ccache" || true
+
+      - name: Prune Linux ${{ matrix.arch }} Xmake build.ccache (LRU cap)
+        if: always() && steps.xmake-ccache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          if [[ -f .github/scripts/prune_xmake_ccache.py ]]; then
+            python3 -B .github/scripts/prune_xmake_ccache.py \
+              --cache-dir "${RUNNER_TEMP}/xmake-ccache" \
+              --max-mb 1024 \
+              --active-objs-dir build/.objs
+          fi
 
       - name: Save Xmake build.ccache object cache
         if: always() && steps.xmake-ccache.outputs.cache-hit != 'true'
@@ -271,7 +315,9 @@ jobs:
 
   build-windows:
     name: Build Windows (${{ matrix.arch }})
-    needs: prepare-version
+    needs:
+      - prepare-version
+      - pre-prune-caches
     runs-on: windows-2022
     timeout-minutes: 75
     strategy:
@@ -280,13 +326,16 @@ jobs:
         include:
           - arch: x64
             use_cuda: "true"
+            ccache_max_mb: "1536"
           - arch: x86
             use_cuda: "false"
+            ccache_max_mb: "1280"
     env:
       VERSION_NUM: ${{ needs.prepare-version.outputs.version }}
       WINDOWS_ARCH: ${{ matrix.arch }}
       USE_CUDA: ${{ matrix.use_cuda }}
       AMD_AMF_SDK_DIR: ${{ github.workspace }}\build\amf-sdk
+      CUDA_HEADERS_DIR: ${{ github.workspace }}\build\cuda-headers
       XMAKE_GLOBALDIR: D:\xmake_global
       XMAKE_CCACHE_DIR: D:\xmake_ccache
     steps:
@@ -342,6 +391,14 @@ jobs:
           path: build\amf-sdk
           key: ${{ steps.amf-cache.outputs.cache-primary-key }}
 
+      - name: Restore minimal CUDA 12.6.3 headers cache
+        if: matrix.arch == 'x64'
+        id: cuda-headers-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: build\cuda-headers
+          key: win-x64-cuda-headers-v1-12.6.77
+
       - name: Restore Xmake packages cache
         id: xmake-pkg-cache
         uses: actions/cache/restore@v5
@@ -349,7 +406,7 @@ jobs:
           path: |
             D:\xmake_global\.xmake\packages
             D:\xmake_global\.xmake\repositories
-          key: win-${{ matrix.arch }}-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/thirdparty/glib/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
+          key: win-${{ matrix.arch }}-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/thirdparty/glib/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/options.lua', 'apps/desktop/xmake/platform.lua') }}
           restore-keys: |
             win-${{ matrix.arch }}-xmake-pkg-v1-
 
@@ -362,7 +419,7 @@ jobs:
           restore-keys: |
             win-${{ matrix.arch }}-ccache-v1-
 
-      - name: Prepare NSIS and optional CUDA 12.6.3 (cached fast path)
+      - name: Prepare NSIS and optional CUDA 12.6.3 (minimal headers)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -378,48 +435,78 @@ jobs:
             }
           }
 
+          # Remove any legacy full CUDA 12.6.3 toolchain (~1.5 GB) inherited from older pkg caches
+          # so it is never re-archived into win-x64-xmake-pkg.
+          $legacyCudaDir = Join-Path $env:XMAKE_GLOBALDIR ".xmake\packages\c\cuda"
+          if (Test-Path -LiteralPath $legacyCudaDir) {
+            Write-Host "Removing legacy full CUDA toolchain from Xmake pkg cache: $legacyCudaDir"
+            Remove-Item -LiteralPath $legacyCudaDir -Recurse -Force
+          }
+
           if ($env:USE_CUDA -ne "true") {
             Write-Host "CUDA disabled for Windows $env:WINDOWS_ARCH; skipping CUDA setup."
             return
           }
 
-          $cudaPath = $null
-          $cudaRoot = Join-Path $env:XMAKE_GLOBALDIR ".xmake\packages\c\cuda\12.6.3"
-          if (Test-Path -LiteralPath $cudaRoot) {
-            $cudaHeader = Get-ChildItem -Path $cudaRoot -Filter "cuda.h" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($cudaHeader) {
-              $cudaPath = Split-Path (Split-Path $cudaHeader.FullName -Parent) -Parent
-              Write-Host "Reusing cached CUDA 12.6.3 at $cudaPath"
+          $cudaPath = $env:CUDA_HEADERS_DIR
+          $cudaInclude = Join-Path $cudaPath "include"
+          $cudaLibX64 = Join-Path $cudaPath "lib\x64"
+          $cudaHeader = Join-Path $cudaInclude "cuda.h"
+          $cudaTypedefs = Join-Path $cudaInclude "cudaTypedefs.h"
+
+          if (-not ((Test-Path -LiteralPath $cudaHeader) -and (Test-Path -LiteralPath $cudaTypedefs))) {
+            $cudaUrl = "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.6.77-archive.zip"
+            $expectedSha = "7a313bc0c93b1a50bb03aa9783a199ae70c3b66e2d8084da65e8254a8577b925"
+            $cudaZip = Join-Path $env:RUNNER_TEMP "cuda_cudart-12.6.77.zip"
+            New-Item -ItemType Directory -Force -Path $cudaInclude | Out-Null
+
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              if (Test-Path -LiteralPath $cudaZip) { Remove-Item -LiteralPath $cudaZip -Force }
+              & curl.exe -fsSL --retry 3 --retry-delay 5 $cudaUrl -o $cudaZip
+              if ($LASTEXITCODE -eq 0) { break }
+              if ($attempt -eq 3) { throw "Failed to download NVIDIA cuda_cudart 12.6.77 archive after 3 attempts" }
+              Write-Host "CUDA header download attempt $attempt failed; retrying in 5s..."
+              Start-Sleep -Seconds 5
             }
+
+            $actualSha = (Get-FileHash -LiteralPath $cudaZip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualSha -ne $expectedSha) {
+              throw "CUDA archive SHA-256 mismatch: expected $expectedSha, got $actualSha"
+            }
+
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($cudaZip)
+            try {
+              foreach ($headerName in @("cuda.h", "cudaTypedefs.h")) {
+                $entry = $zip.Entries | Where-Object { $_.FullName -like "*/include/$headerName" } | Select-Object -First 1
+                if (-not $entry) {
+                  throw "Missing include/$headerName in downloaded CUDA archive"
+                }
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $cudaInclude $headerName), $true)
+              }
+            } finally {
+              $zip.Dispose()
+              Remove-Item -LiteralPath $cudaZip -Force -ErrorAction SilentlyContinue
+            }
+            Write-Host "Extracted minimal CUDA 12.6.3 driver headers to $cudaInclude"
+          } else {
+            Write-Host "Reusing cached minimal CUDA 12.6.3 driver headers at $cudaPath"
           }
 
-          if (-not $cudaPath) {
-            $cudaWork = Join-Path $env:RUNNER_TEMP "xmake-cuda-prep"
-            if (Test-Path $cudaWork) { Remove-Item -Recurse -Force $cudaWork }
-            New-Item -ItemType Directory -Force -Path $cudaWork | Out-Null
-            Push-Location $cudaWork
-            xmake repo -u
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            xmake create cuda
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Push-Location cuda
-            xmake g --theme=plain
-            xmake require -vy '--extra={system=false}' "cuda 12.6.3"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $info = xmake require --info '--extra={system=false}' "cuda 12.6.3"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $installed = $info | Select-String '-> installdir:\s*(.+)$' | Select-Object -First 1
-            if (-not $installed) { throw "Xmake did not report a CUDA installation directory" }
-            $cudaPath = $installed.Matches[0].Groups[1].Value.Trim()
-            Pop-Location
-            Pop-Location
-          }
-
-          if (-not (Test-Path -LiteralPath "$cudaPath\include\cuda.h")) {
+          New-Item -ItemType Directory -Force -Path $cudaLibX64 | Out-Null
+          if (-not (Test-Path -LiteralPath $cudaHeader)) {
             throw "Missing CUDA headers in $cudaPath"
           }
+          $cudaBytes = ((Get-ChildItem -LiteralPath $cudaInclude -File) | Measure-Object -Property Length -Sum).Sum
+          Write-Host ("Resolved CUDA_PATH = {0} (headers={1:N1} KiB)" -f $cudaPath, ($cudaBytes / 1KB))
           echo "CUDA_PATH=$cudaPath" >> $env:GITHUB_ENV
-          Write-Host "Resolved CUDA_PATH = $cudaPath"
+
+      - name: Save minimal CUDA 12.6.3 headers cache
+        if: matrix.arch == 'x64' && steps.cuda-headers-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: build\cuda-headers
+          key: ${{ steps.cuda-headers-cache.outputs.cache-primary-key }}
 
       - name: Configure Windows ${{ matrix.arch }} dependencies with build.ccache enabled
         shell: pwsh
@@ -464,7 +551,7 @@ jobs:
           }
 
       - name: Save Xmake packages cache
-        if: always() && steps.xmake-pkg-cache.outputs.cache-hit != 'true'
+        if: success() && steps.xmake-pkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: |
@@ -523,6 +610,20 @@ jobs:
             Get-ChildItem $stageDir
           }
 
+      - name: Prune Windows ${{ matrix.arch }} Xmake build.ccache (LRU cap)
+        if: always() && steps.xmake-ccache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath ".github\scripts\prune_xmake_ccache.py") {
+            $py = (Get-Command python, python3 -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+            if ($py) {
+              & $py -B .github\scripts\prune_xmake_ccache.py `
+                --cache-dir $env:XMAKE_CCACHE_DIR `
+                --max-mb ${{ matrix.ccache_max_mb }} `
+                --active-objs-dir build\.objs
+            }
+          }
+
       - name: Save Xmake build.ccache object cache
         if: always() && steps.xmake-ccache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
@@ -540,7 +641,9 @@ jobs:
 
   build-macos:
     name: Build macOS (${{ matrix.arch }})
-    needs: prepare-version
+    needs:
+      - prepare-version
+      - pre-prune-caches
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 100
     strategy:
@@ -580,7 +683,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ~/.xmake/packages
-          key: macos-${{ matrix.arch }}-min13-xmake-pkg-${{ matrix.pkg_cache_ver }}-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
+          key: macos-${{ matrix.arch }}-min13-xmake-pkg-${{ matrix.pkg_cache_ver }}-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/options.lua', 'apps/desktop/xmake/platform.lua') }}
           restore-keys: |
             macos-${{ matrix.arch }}-min13-xmake-pkg-${{ matrix.pkg_cache_ver }}-
             macos-${{ matrix.arch }}-min13-xmake-pkg-v1-
@@ -641,6 +744,17 @@ jobs:
           set -euo pipefail
           xmake b -vy crossdesk
           du -sh "${RUNNER_TEMP}/xmake-ccache" || true
+
+      - name: Prune macOS ${{ matrix.arch }} Xmake build.ccache (LRU cap)
+        if: always() && steps.xmake-ccache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          if [[ -f .github/scripts/prune_xmake_ccache.py ]]; then
+            python3 -B .github/scripts/prune_xmake_ccache.py \
+              --cache-dir "${RUNNER_TEMP}/xmake-ccache" \
+              --max-mb 1024 \
+              --active-objs-dir build/.objs
+          fi
 
       - name: Save Xmake build.ccache object cache
         if: always() && steps.xmake-ccache.outputs.cache-hit != 'true'
@@ -739,7 +853,9 @@ jobs:
 
   build-android-arm64:
     name: Build Android (arm64)
-    needs: prepare-version
+    needs:
+      - prepare-version
+      - pre-prune-caches
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -883,6 +999,17 @@ jobs:
             sleep "$delay"
           done
           du -sh "${XMAKE_ANDROID_CCACHE_DIR}" || true
+
+      - name: Prune Android arm64 Xmake build.ccache (LRU cap)
+        if: always() && steps.android-ccache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          if [[ -f .github/scripts/prune_xmake_ccache.py ]]; then
+            python3 -B .github/scripts/prune_xmake_ccache.py \
+              --cache-dir "${XMAKE_ANDROID_CCACHE_DIR}" \
+              --max-mb 512 \
+              --active-objs-dir apps/android/.native/build/.objs
+          fi
 
       - name: Save Android native ccache
         if: always() && steps.android-ccache.outputs.cache-hit != 'true'
@@ -1148,6 +1275,7 @@ jobs:
   prune-stale-caches:
     name: Prune Stale Caches (Keep Under 10 GB Quota)
     if: always()
+    continue-on-error: true
     permissions:
       actions: write
       contents: read
@@ -1162,79 +1290,11 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
+      - name: Checkout cache prune script
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/scripts
+
       - name: Keep latest default-branch caches and delete superseded/tag-isolated caches
         shell: bash
-        run: |
-          set -euo pipefail
-          python3 - << 'PY'
-          import json, os, subprocess
-
-          repo = os.environ["GITHUB_REPOSITORY"]
-          raw = subprocess.check_output(
-              ["gh", "cache", "list", "--repo", repo, "--limit", "100",
-               "--json", "id,key,ref,createdAt,sizeInBytes"],
-              text=True,
-          )
-          caches = json.loads(raw)
-          to_delete = []
-
-          # 1) Remove tag-scoped caches and superseded legacy v1 caches
-          legacy_prefixes = (
-              "linux-amd64-xmake-pkg-v1-",
-              "linux-arm64-xmake-pkg-v1-",
-              "macos-x64-min13-xmake-pkg-v1-",
-          )
-          has_macos_x64_v2 = any(c["key"].startswith("macos-x64-min13-xmake-pkg-v2-") for c in caches)
-          for c in caches:
-              if "/tags/" in (c.get("ref") or ""):
-                  to_delete.append(c)
-              elif c["key"].startswith(("linux-amd64-xmake-pkg-v1-", "linux-arm64-xmake-pkg-v1-")):
-                  to_delete.append(c)
-              elif has_macos_x64_v2 and c["key"].startswith("macos-x64-min13-xmake-pkg-v1-"):
-                  to_delete.append(c)
-
-          # 2) Keep strictly the single newest cache per prefix across all 7 platforms
-          single_gen_prefixes = (
-              "linux-amd64-ccache-v1-",
-              "linux-arm64-ccache-v1-",
-              "linux-amd64-xmake-pkg-v2-",
-              "linux-arm64-xmake-pkg-v2-",
-              "win-x64-ccache-v1-",
-              "win-x86-ccache-v1-",
-              "win-x64-xmake-pkg-v1-",
-              "win-x86-xmake-pkg-v1-",
-              "win-x64-amf-v1-",
-              "macos-arm64-ccache-v1-",
-              "macos-x64-ccache-v1-",
-              "macos-arm64-min13-xmake-pkg-v1-",
-              "macos-x64-min13-xmake-pkg-v2-",
-              "android-arm64-ccache-v1-",
-              "android-arm64-native-v1-",
-              "android-gradle-v1-",
-              "ubuntu24-android-sdk-v1-",
-              "ubuntu24-p2p-ccache-v1-",
-              "ubuntu24-libnice-0.1.24-abi5-v1-",
-          )
-          for prefix in single_gen_prefixes:
-              matched = sorted(
-                  [c for c in caches if c["key"].startswith(prefix) and "/tags/" not in (c.get("ref") or "")],
-                  key=lambda x: x.get("createdAt", ""),
-                  reverse=True,
-              )
-              to_delete.extend(matched[1:])
-
-          seen = set()
-          freed = 0
-          for c in to_delete:
-              cid = c["id"]
-              if cid in seen:
-                  continue
-              seen.add(cid)
-              freed += c.get("sizeInBytes", 0)
-              subprocess.run(
-                  ["gh", "cache", "delete", str(cid), "--repo", repo],
-                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-              )
-          remaining = sum(c.get("sizeInBytes", 0) for c in caches if c["id"] not in seen)
-          print(f"Pruned {len(seen)} stale caches ({freed / 1073741824:.2f} GiB); remaining ~{remaining / 1073741824:.2f} GiB")
-          PY
+        run: python3 -B .github/scripts/prune_ci_caches.py --phase post

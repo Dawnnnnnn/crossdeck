@@ -3,6 +3,7 @@
 #include <chrono>
 #include <thread>
 
+#include "common/build_flavor.h"
 #include "common/filesystem_utf8.h"
 #include "rd_log.h"
 #if CROSSDESK_HAS_UPDATER
@@ -81,6 +82,7 @@ Result StoredMachineStatus() {
 
 bool GuiRuntime::UpdateMaintenanceActive() const {
 #if CROSSDESK_HAS_UPDATER
+  if (IsPortableBuild()) return false;
   try {
     return updater::MaintenanceActive(updater::ExecutablePath());
   } catch (const std::exception&) {

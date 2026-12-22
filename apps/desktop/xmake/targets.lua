@@ -291,7 +291,14 @@ function setup_targets()
         -- Generated bindings are not the video/rendering hot path. Optimizing
         -- them for size avoids expensive inlining of the large UI object tree.
         if is_mode("release") then
-            set_optimize("smallest")
+            if is_plat("windows") then
+                -- Xmake maps "smallest" on MSVC to -O1 -GL, forcing single-threaded
+                -- /LTCG linking across the binary. Keep /O1 without /GL.
+                set_optimize("fast")
+                add_cxflags("/O1", "/GL-", {tools = "cl", force = true})
+            else
+                set_optimize("smallest")
+            end
         end
         add_packages("slint", {public = true})
         add_rules("slint")
@@ -768,16 +775,11 @@ function setup_targets()
         add_packages("libyuv", "tinyfiledialogs", "openssl3", "libsdl3", "nlohmann_json", "asio", "websocketpp")
         add_defines("ASIO_STANDALONE")
         add_files("apps/desktop/src/network/lan/*.cpp")
-        if not is_config("CROSSDESK_PORTABLE", true) then
-            add_defines("CROSSDESK_HAS_UPDATER=1", {public = true})
-            add_deps("updater_core")
-            add_files("apps/desktop/src/updater/update_controller.cpp")
-        end
-        if is_config("CROSSDESK_PORTABLE", true) then
-            -- RuntimeState changes layout in portable builds. Consumers of GUI
-            -- headers must see the same definition, without affecting its deps.
-            add_defines("CROSSDESK_PORTABLE=1", {public = true})
-        end
+        -- Keep GUI compile flags identical between installed and portable
+        -- builds so portable packaging reuses the compiled GUI objects.
+        add_defines("CROSSDESK_HAS_UPDATER=1", {public = true})
+        add_deps("updater_core")
+        add_files("apps/desktop/src/updater/update_controller.cpp")
         add_deps("rd_log", "desktop_common", "assets", "config_center", "minirtc",
             "single_instance",
             "path_manager", "screen_capturer", "speaker_capturer",
@@ -962,7 +964,9 @@ function setup_targets()
             set_basename("crossdeck")
         end
         add_deps("rd_log", "desktop_common", "gui", "single_instance")
-        if not is_config("CROSSDESK_PORTABLE", true) then
+        if is_config("CROSSDESK_PORTABLE", true) then
+            add_defines("CROSSDESK_PORTABLE=1")
+        else
             add_deps("crossdesk_updater", {inherit = false})
         end
         add_files("apps/desktop/src/app/*.cpp")

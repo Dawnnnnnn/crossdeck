@@ -13,46 +13,78 @@ jobs:
   touch-caches:
     name: Refresh Default-Branch Cache TTL
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
-        with:
-          sparse-checkout: |
-            xmake.lua
-            deps/submodules/minirtc/xmake.lua
-            deps/submodules/minirtc/thirdparty/libnice/xmake.lua
-            apps/desktop/xmake
-            apps/android/native/xmake.lua
-            apps/android/gradle.properties
-            apps/android/gradle/wrapper/gradle-wrapper.properties
-            apps/android/build.gradle
-            apps/android/app/build.gradle
+      - name: Checkout repository for exact hashFiles parity
+        uses: actions/checkout@v5
 
-      - name: Touch Linux xmake packages cache
+      - name: Touch Linux amd64 xmake delta packages cache
         uses: actions/cache/restore@v5
         with:
-          path: /tmp/keepalive-linux-pkg
-          key: linux-amd64-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
+          path: /tmp/keepalive-linux-amd64-pkg
+          key: linux-amd64-xmake-pkg-v3-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/**', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/options.lua', 'apps/desktop/xmake/platform.lua') }}
           restore-keys: |
-            linux-amd64-xmake-pkg-v1-
+            linux-amd64-xmake-pkg-v3-
+            linux-amd64-xmake-pkg-v2-
 
-      - name: Touch Windows xmake packages & CUDA cache
+      - name: Touch Linux arm64 xmake delta packages cache
         uses: actions/cache/restore@v5
         with:
-          path: /tmp/keepalive-win-pkg
-          key: win-x64-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
+          path: /tmp/keepalive-linux-arm64-pkg
+          key: linux-arm64-xmake-pkg-v3-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/**', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/options.lua', 'apps/desktop/xmake/platform.lua') }}
+          restore-keys: |
+            linux-arm64-xmake-pkg-v3-
+            linux-arm64-xmake-pkg-v2-
+
+      - name: Touch Windows x64 xmake packages cache
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-win-x64-pkg
+          key: win-x64-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/thirdparty/glib/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/options.lua', 'apps/desktop/xmake/platform.lua') }}
           restore-keys: |
             win-x64-xmake-pkg-v1-
 
-      - name: Touch macOS xmake packages cache
+      - name: Touch Windows x86 xmake packages cache
         uses: actions/cache/restore@v5
         with:
-          path: /tmp/keepalive-macos-pkg
-          key: macos-arm64-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/**') }}
+          path: /tmp/keepalive-win-x86-pkg
+          key: win-x86-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/thirdparty/glib/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/options.lua', 'apps/desktop/xmake/platform.lua') }}
           restore-keys: |
-            macos-arm64-xmake-pkg-v1-
+            win-x86-xmake-pkg-v1-
 
-      - name: Touch Android SDK/native/gradle caches
+      - name: Touch Windows x64 AMD AMF SDK cache
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-win-amf
+          key: win-x64-amf-v1-ba07d1b3c7c7ee0d846125cffc1d6d78a020c45a
+
+      - name: Touch Windows x64 minimal CUDA 12.6.3 headers cache
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-win-cuda-headers
+          key: win-x64-cuda-headers-v1-12.6.77
+
+      - name: Free disk after Linux & Windows pkg caches
+        run: rm -rf /tmp/keepalive-*
+
+      - name: Touch macOS arm64 xmake packages cache
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-macos-arm64-pkg
+          key: macos-arm64-min13-xmake-pkg-v1-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/options.lua', 'apps/desktop/xmake/platform.lua') }}
+          restore-keys: |
+            macos-arm64-min13-xmake-pkg-v1-
+
+      - name: Touch macOS x64 xmake packages cache
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-macos-x64-pkg
+          key: macos-x64-min13-xmake-pkg-v2-${{ hashFiles('xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'apps/desktop/xmake/options.lua', 'apps/desktop/xmake/platform.lua') }}
+          restore-keys: |
+            macos-x64-min13-xmake-pkg-v2-
+            macos-x64-min13-xmake-pkg-v1-
+
+      - name: Touch Android SDK/NDK cache
         uses: actions/cache/restore@v5
         with:
           path: /tmp/keepalive-android-sdk
@@ -74,32 +106,81 @@ jobs:
           restore-keys: |
             android-gradle-v1-
 
+      - name: Touch P2P unit-test patched libnice cache
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-p2p-libnice
+          key: ubuntu24-libnice-0.1.24-abi5-v1-${{ hashFiles('deps/submodules/minirtc/thirdparty/libnice/xmake.lua', 'deps/submodules/minirtc/thirdparty/libnice/patches/**') }}
+
       - name: Free disk before touching ccache caches
         run: rm -rf /tmp/keepalive-*
 
-      - name: Touch rolling ccache caches
+      - name: Touch Windows x64 ccache
         uses: actions/cache/restore@v5
         with:
-          path: /tmp/keepalive-win-ccache
+          path: /tmp/keepalive-win-x64-ccache
           key: win-x64-ccache-v1-keepalive
           restore-keys: |
             win-x64-ccache-v1-
 
-      - name: Touch Linux & macOS ccache caches
+      - name: Touch Windows x86 ccache
         uses: actions/cache/restore@v5
         with:
-          path: /tmp/keepalive-linux-ccache
+          path: /tmp/keepalive-win-x86-ccache
+          key: win-x86-ccache-v1-keepalive
+          restore-keys: |
+            win-x86-ccache-v1-
+
+      - name: Touch Linux amd64 ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-linux-amd64-ccache
           key: linux-amd64-ccache-v1-keepalive
           restore-keys: |
             linux-amd64-ccache-v1-
 
-      - name: Touch macOS ccache cache
+      - name: Touch Linux arm64 ccache
         uses: actions/cache/restore@v5
         with:
-          path: /tmp/keepalive-macos-ccache
+          path: /tmp/keepalive-linux-arm64-ccache
+          key: linux-arm64-ccache-v1-keepalive
+          restore-keys: |
+            linux-arm64-ccache-v1-
+
+      - name: Free disk before touching macOS & mobile ccache caches
+        run: rm -rf /tmp/keepalive-*
+
+      - name: Touch macOS arm64 ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-macos-arm64-ccache
           key: macos-arm64-ccache-v1-keepalive
           restore-keys: |
             macos-arm64-ccache-v1-
+
+      - name: Touch macOS x64 ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-macos-x64-ccache
+          key: macos-x64-ccache-v1-keepalive
+          restore-keys: |
+            macos-x64-ccache-v1-
+
+      - name: Touch Android arm64 ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-android-arm64-ccache
+          key: android-arm64-ccache-v1-keepalive
+          restore-keys: |
+            android-arm64-ccache-v1-
+
+      - name: Touch P2P unit-test ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: /tmp/keepalive-p2p-ccache
+          key: ubuntu24-p2p-ccache-v1-keepalive
+          restore-keys: |
+            ubuntu24-p2p-ccache-v1-
 
       - name: Cleanup temporary restore dirs
         run: rm -rf /tmp/keepalive-*

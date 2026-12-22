@@ -42,6 +42,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/build_flavor.h"
 #include "crossdesk_ui.h"
 #include "fa_solid_900.h"
 #include "features/about/about_catalog.h"
@@ -2578,11 +2579,13 @@ int GuiApplication::Run(bool login_launch) {
                                       config_center_->GetUpdateMirror());
       }));
 #if CROSSDESK_HAS_UPDATER
-  updater_ = std::make_unique<updater::Controller>(path_manager_->GetCachePath());
-  updater_->SetRemoteUpdateCallback(
-      [this](const updater::RemoteUpdateSnapshot& snap) {
-        BroadcastHostRemoteUpdateSnapshot(snap);
-      });
+  if (!IsPortableBuild()) {
+    updater_ = std::make_unique<updater::Controller>(path_manager_->GetCachePath());
+    updater_->SetRemoteUpdateCallback(
+        [this](const updater::RemoteUpdateSnapshot& snap) {
+          BroadcastHostRemoteUpdateSnapshot(snap);
+        });
+  }
 #endif
   InitializeUi();
 #ifdef _WIN32
@@ -3277,12 +3280,14 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
   main->set_daemon_enabled(enable_daemon_);
   main->set_save_remote_previews(config_center_->IsSaveRemotePreviews());
 #if CROSSDESK_HAS_UPDATER
-  const bool updates_supported = updater_ && updater_->Supported();
-  main->set_auto_download_updates_supported(updates_supported);
-  main->set_auto_install_updates_supported(updates_supported && updater::Controller::kSupportsIdleInstall);
-  main->set_auto_download_updates(config_center_->AutoDownloadUpdates());
-  main->set_auto_install_updates(main->get_auto_install_updates_supported() &&
-                                 config_center_->AutoInstallUpdates());
+  if (!IsPortableBuild()) {
+    const bool updates_supported = updater_ && updater_->Supported();
+    main->set_auto_download_updates_supported(updates_supported);
+    main->set_auto_install_updates_supported(updates_supported && updater::Controller::kSupportsIdleInstall);
+    main->set_auto_download_updates(config_center_->AutoDownloadUpdates());
+    main->set_auto_install_updates(main->get_auto_install_updates_supported() &&
+                                   config_center_->AutoInstallUpdates());
+  }
 #endif
   main->set_update_mirror_index(
       updater::UpdateMirrorToIndex(config_center_->GetUpdateMirror()));
@@ -4292,7 +4297,8 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
 #endif
   });
   main->on_open_portable_service([this] {
-#if _WIN32 && CROSSDESK_PORTABLE
+#if _WIN32
+    if (!IsPortableBuild()) return;
     if (portable_service_install_state_.load(std::memory_order_acquire) ==
         PortableServiceInstallState::installing) return;
     JoinPortableWindowsServiceInstallThread();
@@ -4307,7 +4313,8 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
 #endif
   });
   main->on_install_portable_service([this, main] {
-#if _WIN32 && CROSSDESK_PORTABLE
+#if _WIN32
+    if (!IsPortableBuild()) return;
     portable_service_do_not_remind_ = false;
     main->set_portable_service_do_not_remind(false);
     if (main->get_gallery_mode()) ui_->main->show();
@@ -4315,7 +4322,8 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
 #endif
   });
   main->on_cancel_portable_service([this, main] {
-#if _WIN32 && CROSSDESK_PORTABLE
+#if _WIN32
+    if (!IsPortableBuild()) return;
     if (portable_service_install_state_.load(std::memory_order_acquire) ==
         PortableServiceInstallState::installing) {
       return;
@@ -4331,7 +4339,8 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
 #endif
   });
   main->on_acknowledge_portable_service([this] {
-#if _WIN32 && CROSSDESK_PORTABLE
+#if _WIN32
+    if (!IsPortableBuild()) return;
     show_portable_service_install_window_ = false;
     portable_service_installed_ =
         portable_service_install_state_.load(std::memory_order_acquire) ==
@@ -4340,7 +4349,8 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
 #endif
   });
   main->on_acknowledge_portable_service_suppressed([this] {
-#if _WIN32 && CROSSDESK_PORTABLE
+#if _WIN32
+    if (!IsPortableBuild()) return;
     show_portable_service_prompt_suppressed_window_ = false;
 #endif
   });
@@ -7281,53 +7291,59 @@ void GuiApplication::SyncPlatformDialogs() {
         state != VbCableSetup::installing && state != VbCableSetup::restart_required);
   }
 #endif
-#if _WIN32 && CROSSDESK_PORTABLE
-  CheckPortableWindowsService();
-  const PortableServiceInstallState state =
-      portable_service_install_state_.load(std::memory_order_acquire);
-  if (state == PortableServiceInstallState::succeeded) {
-    portable_service_installed_ = true;
-  }
-  ui_->main->set_portable_service_settings_visible(true);
-  ui_->main->set_portable_service_dialog_open(
-      show_portable_service_install_window_);
-  ui_->main->set_portable_service_suppressed_notice_open(
-      show_portable_service_prompt_suppressed_window_);
-  ui_->main->set_portable_service_installed(portable_service_installed_);
-  ui_->wall->set_portable_service_settings_visible(true);
-  ui_->wall->set_portable_service_installed(portable_service_installed_);
-  ui_->main->set_portable_service_needs_repair(portable_service_needs_repair_);
-  ui_->wall->set_portable_service_needs_repair(portable_service_needs_repair_);
-  ui_->wall->set_portable_service_installing(
-      state == PortableServiceInstallState::installing);
-  ui_->main->set_portable_service_installing(
-      state == PortableServiceInstallState::installing);
-  ui_->main->set_portable_service_succeeded(
-      state == PortableServiceInstallState::succeeded);
-  const std::string* status = nullptr;
-  if (state == PortableServiceInstallState::installing) {
-    status = &(portable_service_needs_repair_
-                   ? localization::windows_service_repairing
-                   : localization::installing_windows_service)[localization_language_index_];
-  } else if (state == PortableServiceInstallState::succeeded) {
-    status = &(portable_service_needs_repair_
-                   ? localization::windows_service_repair_success
-                   : localization::windows_service_install_success)[localization_language_index_];
-  } else if (state == PortableServiceInstallState::failed) {
-    status = &(portable_service_needs_repair_
-                   ? localization::windows_service_repair_failed
-                   : localization::windows_service_install_failed)[localization_language_index_];
-  }
-  ui_->main->set_portable_service_status(status ? UiText(*status)
-                                                : slint::SharedString{});
-  if (show_portable_service_install_window_) {
-    if (!ui_->portable_service_dialog_initialized) {
-      ui_->main->set_portable_service_do_not_remind(
-          portable_service_do_not_remind_);
-      ui_->portable_service_dialog_initialized = true;
+#if _WIN32
+  if (IsPortableBuild()) {
+    CheckPortableWindowsService();
+    const PortableServiceInstallState state =
+        portable_service_install_state_.load(std::memory_order_acquire);
+    if (state == PortableServiceInstallState::succeeded) {
+      portable_service_installed_ = true;
+    }
+    ui_->main->set_portable_service_settings_visible(true);
+    ui_->main->set_portable_service_dialog_open(
+        show_portable_service_install_window_);
+    ui_->main->set_portable_service_suppressed_notice_open(
+        show_portable_service_prompt_suppressed_window_);
+    ui_->main->set_portable_service_installed(portable_service_installed_);
+    ui_->wall->set_portable_service_settings_visible(true);
+    ui_->wall->set_portable_service_installed(portable_service_installed_);
+    ui_->main->set_portable_service_needs_repair(portable_service_needs_repair_);
+    ui_->wall->set_portable_service_needs_repair(portable_service_needs_repair_);
+    ui_->wall->set_portable_service_installing(
+        state == PortableServiceInstallState::installing);
+    ui_->main->set_portable_service_installing(
+        state == PortableServiceInstallState::installing);
+    ui_->main->set_portable_service_succeeded(
+        state == PortableServiceInstallState::succeeded);
+    const std::string* status = nullptr;
+    if (state == PortableServiceInstallState::installing) {
+      status = &(portable_service_needs_repair_
+                     ? localization::windows_service_repairing
+                     : localization::installing_windows_service)[localization_language_index_];
+    } else if (state == PortableServiceInstallState::succeeded) {
+      status = &(portable_service_needs_repair_
+                     ? localization::windows_service_repair_success
+                     : localization::windows_service_install_success)[localization_language_index_];
+    } else if (state == PortableServiceInstallState::failed) {
+      status = &(portable_service_needs_repair_
+                     ? localization::windows_service_repair_failed
+                     : localization::windows_service_install_failed)[localization_language_index_];
+    }
+    ui_->main->set_portable_service_status(status ? UiText(*status)
+                                                  : slint::SharedString{});
+    if (show_portable_service_install_window_) {
+      if (!ui_->portable_service_dialog_initialized) {
+        ui_->main->set_portable_service_do_not_remind(
+            portable_service_do_not_remind_);
+        ui_->portable_service_dialog_initialized = true;
+      }
+    } else {
+      ui_->portable_service_dialog_initialized = false;
     }
   } else {
-    ui_->portable_service_dialog_initialized = false;
+    ui_->main->set_portable_service_settings_visible(false);
+    ui_->main->set_portable_service_dialog_open(false);
+    ui_->main->set_portable_service_suppressed_notice_open(false);
   }
 #else
   ui_->main->set_portable_service_settings_visible(false);
@@ -11597,7 +11613,7 @@ bool GuiApplication::PersistSettingsFromUi(bool gallery_window) {
   }
 #endif
 #if CROSSDESK_HAS_UPDATER
-  if (main->get_auto_download_updates_supported()) {
+  if (!IsPortableBuild() && main->get_auto_download_updates_supported()) {
     const bool download = main->get_auto_download_updates();
     const bool install = main->get_auto_install_updates_supported() && main->get_auto_install_updates();
     if (config_center_->SetUpdatePreferences(download, install) != 0) {
@@ -15574,8 +15590,10 @@ void GuiApplication::Cleanup() {
 #if defined(__APPLE__)
   for (auto& [_, view] : ui_->streams) view.raw_mouse.Stop();
 #endif
-#if _WIN32 && CROSSDESK_PORTABLE
-  JoinPortableWindowsServiceInstallThread();
+#if _WIN32
+  if (IsPortableBuild()) {
+    JoinPortableWindowsServiceInstallThread();
+  }
 #endif
   privacy_.Disable();
   clipboard_.Shutdown();

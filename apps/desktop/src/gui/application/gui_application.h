@@ -302,7 +302,7 @@ private:
   void EditDraftServer(bool gallery, int index);
   void RefreshServerDraft(bool gallery, int index);
   std::string ServerCommand(const std::string& command);
-#if _WIN32 && CROSSDESK_PORTABLE
+#if _WIN32
   void CheckPortableWindowsService();
   void StartPortableWindowsServiceInstall();
   void JoinPortableWindowsServiceInstallThread();

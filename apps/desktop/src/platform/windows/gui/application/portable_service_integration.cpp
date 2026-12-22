@@ -1,6 +1,6 @@
 #include "application/gui_application.h"
 
-#if _WIN32 && CROSSDESK_PORTABLE
+#if _WIN32
 
 #include <Windows.h>
 #include <shellapi.h>
@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <vector>
 
+#include "common/build_flavor.h"
 #include "rd_log.h"
 #include "service_host.h"
 
@@ -92,7 +93,7 @@ bool InstallServiceWithElevation() {
 } // namespace
 
 void GuiApplication::CheckPortableWindowsService() {
-  if (portable_service_prompt_checked_) {
+  if (!IsPortableBuild() || portable_service_prompt_checked_) {
     return;
   }
   portable_service_prompt_checked_ = true;
@@ -127,6 +128,9 @@ void GuiApplication::CheckPortableWindowsService() {
 }
 
 void GuiApplication::StartPortableWindowsServiceInstall() {
+  if (!IsPortableBuild()) {
+    return;
+  }
   portable_service_do_not_remind_ = false;
   PortableServiceInstallState expected = PortableServiceInstallState::idle;
   if (!portable_service_install_state_.compare_exchange_strong(

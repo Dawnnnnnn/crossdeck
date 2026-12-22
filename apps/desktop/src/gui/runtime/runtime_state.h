@@ -120,7 +120,6 @@ struct PlatformIntegrationState {
   uint32_t last_local_secure_input_block_log_tick_ = 0;
   uint32_t last_windows_service_status_tick_ = 0;
   uint32_t optimistic_windows_secure_desktop_until_tick_ = 0;
-#if CROSSDESK_PORTABLE
   enum class PortableServiceInstallState {
     idle,
     installing,
@@ -137,7 +136,6 @@ struct PlatformIntegrationState {
   std::atomic<PortableServiceInstallState> portable_service_install_state_{
       PortableServiceInstallState::idle};
   std::thread portable_service_install_thread_;
-#endif
 #endif
 
 #ifdef __APPLE__

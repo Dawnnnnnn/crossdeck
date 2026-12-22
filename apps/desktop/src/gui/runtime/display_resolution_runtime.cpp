@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 
+#include "common/build_flavor.h"
 #include "filesystem_utf8.h"
 #include "rd_log.h"
 #if !defined(__OHOS__)
@@ -140,12 +141,20 @@ GuiRuntime::QueryHostRemoteUpdateCapabilities() const {
   const bool allow_remote_update =
       !config_center_ || config_center_->IsAllowRemoteUpdateEnabled();
 #if CROSSDESK_HAS_UPDATER && !defined(__OHOS__)
-  const auto native = updater::QueryRemoteUpdateCapability();
-  caps.current_version = updater::CurrentUpdateVersion();
-  caps.supported = native.supported && allow_remote_update;
-  caps.silent_capable = caps.supported && native.silent_capable;
-  caps.requires_local_auth = caps.supported && native.requires_local_auth;
-  caps.reason = !allow_remote_update ? "remote_update_disabled" : native.reason;
+  if (IsPortableBuild()) {
+    caps.supported = false;
+    caps.silent_capable = false;
+    caps.requires_local_auth = false;
+    caps.current_version = updater::CurrentUpdateVersion();
+    caps.reason = allow_remote_update ? "portable_build" : "remote_update_disabled";
+  } else {
+    const auto native = updater::QueryRemoteUpdateCapability();
+    caps.current_version = updater::CurrentUpdateVersion();
+    caps.supported = native.supported && allow_remote_update;
+    caps.silent_capable = caps.supported && native.silent_capable;
+    caps.requires_local_auth = caps.supported && native.requires_local_auth;
+    caps.reason = !allow_remote_update ? "remote_update_disabled" : native.reason;
+  }
 #elif !defined(__OHOS__)
   caps.supported = false;
   caps.silent_capable = false;

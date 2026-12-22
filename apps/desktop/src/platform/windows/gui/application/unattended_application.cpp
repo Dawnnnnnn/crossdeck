@@ -4,6 +4,7 @@
 #include <Windows.h>
 #include <SDL3/SDL.h>
 
+#include "common/build_flavor.h"
 #include "filesystem_utf8.h"
 #include "rd_log.h"
 #include "unattended_config.h"
@@ -58,11 +59,13 @@ int GuiApplication::RunUnattended(void* stop_event, UnattendedPower& power) {
   devices_.Initialize();
   local_host_ = std::make_shared<LocalHostChannel>(true);
 #if CROSSDESK_HAS_UPDATER
-  updater_ = std::make_unique<updater::Controller>(shared_identity_->CachePath());
-  updater_->SetRemoteUpdateCallback(
-      [this](const updater::RemoteUpdateSnapshot& snap) {
-        BroadcastHostRemoteUpdateSnapshot(snap);
-      });
+  if (!IsPortableBuild()) {
+    updater_ = std::make_unique<updater::Controller>(shared_identity_->CachePath());
+    updater_->SetRemoteUpdateCallback(
+        [this](const updater::RemoteUpdateSnapshot& snap) {
+          BroadcastHostRemoteUpdateSnapshot(snap);
+        });
+  }
 #endif
   ULONGLONG next_heartbeat = 0;
   ULONGLONG next_status_check = 0;

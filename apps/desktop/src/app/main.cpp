@@ -37,6 +37,7 @@
 #if CROSSDESK_HAS_DEVICE_CLI
 #include "gui/cli/device_cli.h"
 #endif
+#include "common/build_flavor.h"
 #include "config_center.h"
 #include "path_manager.h"
 #include "platform/autostart_backend.h"
@@ -44,7 +45,7 @@
 #include "platform/single_instance.h"
 #include "rd_log.h"
 #include "render.h"
-#if CROSSDESK_HAS_UPDATER
+#if CROSSDESK_HAS_UPDATER && !(defined(CROSSDESK_PORTABLE) && CROSSDESK_PORTABLE)
 #include "updater/update_platform.h"
 #endif
 
@@ -522,7 +523,7 @@ int main(int argc, char* argv[]) {
 #endif
 
   using crossdesk::platform::InstanceResult;
-#if CROSSDESK_HAS_UPDATER
+#if CROSSDESK_HAS_UPDATER && !(defined(CROSSDESK_PORTABLE) && CROSSDESK_PORTABLE)
   // Installer CLI commands above stay available during maintenance. Ordinary
   // launches (including daemon restarts) must not reopen the installation.
   try {
@@ -585,3 +586,15 @@ int main(int argc, char* argv[]) {
   return RunApplication(argc, argv, login_launch);
 #endif
 }
+
+namespace crossdesk {
+
+bool IsPortableBuild() noexcept {
+#if defined(CROSSDESK_PORTABLE) && CROSSDESK_PORTABLE
+  return true;
+#else
+  return false;
+#endif
+}
+
+}  // namespace crossdesk

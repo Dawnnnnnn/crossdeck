@@ -31,13 +31,15 @@ function main(plat, portable)
             flatten(target:get_from("defines", "dep::*", {interface = true})))
     end
 
-    for _, name in ipairs({"minirtc", "media", "common", "crossdesk_wire", "rd_log"}) do
+    for _, name in ipairs({"minirtc", "media", "common", "crossdesk_wire", "rd_log", "gui"}) do
         for _, define in ipairs(effective_defines(targets[name])) do
             assert(not define:startswith("CROSSDESK_VERSION"), name .. " inherits version macros")
             assert(not define:startswith("CROSSDESK_PORTABLE"), name .. " inherits portable macros")
         end
     end
-    for _, name in ipairs({"gui", "crossdesk", "path_manager"}) do
+    assert(contains(effective_defines(targets.gui), "CROSSDESK_HAS_UPDATER=1"),
+        "gui must keep stable updater defines across installed and portable builds")
+    for _, name in ipairs({"crossdesk", "path_manager"}) do
         assert(contains(effective_defines(targets[name]), "CROSSDESK_PORTABLE=1") ==
             (portable == "true"), name .. " has inconsistent portable layout/configuration")
     end

@@ -26,6 +26,7 @@
 #endif
 
 #include "credential_store.h"
+#include "common/build_flavor.h"
 #include "common/filesystem_utf8.h"
 #include "common/private_file.h"
 #include "localization.h"
@@ -586,11 +587,13 @@ void SettingsManager::LoadPreferences() {
   owner_.enable_self_hosted_ = owner_.config_center_->IsSelfHosted();
   owner_.enable_autostart_ = owner_.config_center_->IsEnableAutostart();
   owner_.enable_daemon_ = owner_.config_center_->IsEnableDaemon();
-#if _WIN32 && CROSSDESK_PORTABLE
-  owner_.portable_service_prompt_suppressed_ =
-      owner_.config_center_->IsPortableServicePromptSuppressed();
-  owner_.portable_service_do_not_remind_ =
-      owner_.portable_service_prompt_suppressed_;
+#if _WIN32
+  if (IsPortableBuild()) {
+    owner_.portable_service_prompt_suppressed_ =
+        owner_.config_center_->IsPortableServicePromptSuppressed();
+    owner_.portable_service_do_not_remind_ =
+        owner_.portable_service_prompt_suppressed_;
+  }
 #endif
 
   const std::string saved_path =
