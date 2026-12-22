@@ -42,8 +42,10 @@
 namespace crossdesk {
 namespace {
 
+#if defined(_WIN32)
 constexpr const char* kExtendedDisplayStreamId = "Display1";
 constexpr auto kReadinessCacheTtl = std::chrono::seconds(15);
+#endif
 constexpr auto kScreenLockPollInterval = std::chrono::milliseconds(250);
 constexpr auto kCapturerRebuildCooldown = std::chrono::seconds(2);
 constexpr auto kCapturerStallThreshold = std::chrono::seconds(3);
@@ -158,25 +160,6 @@ struct ExtendedDisplayRuntime::PlatformHandle {
 #if defined(_WIN32)
   ExtendedDisplayHandle handle{};
 #endif
-};
-
-struct ExtendedDisplayRuntime::WorkerJob {
-  enum class Type {
-    CleanupRecovery,
-    Start,
-    UpdateLayout,
-    Stop,
-    InstallDriver,
-    RebuildCapturer,
-  };
-  Type type = Type::Stop;
-  std::string remote_id;
-  uint64_t epoch = 0;
-  uint64_t generation = 0;
-  ExtendedDisplayCommand cmd{};
-  bool send_reply = true;
-  bool prefer_gdi_fallback = false;
-  std::string reason;
 };
 
 ExtendedDisplayRuntime::ExtendedDisplayRuntime(GuiRuntime& owner)
@@ -1264,9 +1247,9 @@ bool ExtendedDisplayRuntime::StartCapturerForCurrentHandle(
 
       MiniRtcVideoFrame frame{};
       frame.data = reinterpret_cast<const char*>(data);
-      frame.size = size;
-      frame.width = width;
-      frame.height = height;
+      frame.size = size > 0 ? static_cast<size_t>(size) : 0;
+      frame.width = static_cast<uint32_t>(width);
+      frame.height = static_cast<uint32_t>(height);
       frame.native_frame = native;
       const bool need_keyframe =
           shared->keyframe_pending.exchange(false, std::memory_order_acq_rel);
@@ -1276,7 +1259,9 @@ bool ExtendedDisplayRuntime::StartCapturerForCurrentHandle(
             if (need_keyframe) {
               MiniRtcRequestVideoKeyFrame(peer, kExtendedDisplayStreamId);
             }
-            frame.captured_timestamp = MiniRtcGetSystemTimeMicros(peer);
+            const int64_t captured_ts = MiniRtcGetSystemTimeMicros(peer);
+            frame.captured_timestamp =
+                captured_ts > 0 ? static_cast<uint64_t>(captured_ts) : 0;
             return PeerSendVideoFrameToPeer(peer, &frame,
                                             kExtendedDisplayStreamId,
                                             wire.data(), wire.size());

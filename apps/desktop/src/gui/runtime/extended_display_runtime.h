@@ -363,7 +363,24 @@ class ExtendedDisplayRuntime {
  private:
   struct CaptureShared;
   struct PlatformHandle;
-  struct WorkerJob;
+  struct WorkerJob {
+    enum class Type {
+      CleanupRecovery,
+      Start,
+      UpdateLayout,
+      Stop,
+      InstallDriver,
+      RebuildCapturer,
+    };
+    Type type = Type::Stop;
+    std::string remote_id;
+    uint64_t epoch = 0;
+    uint64_t generation = 0;
+    ExtendedDisplayCommand cmd{};
+    bool send_reply = true;
+    bool prefer_gdi_fallback = false;
+    std::string reason;
+  };
 
   void EnsureWorkerStartedLocked();
   void EnqueueWorkerJob(WorkerJob job);
