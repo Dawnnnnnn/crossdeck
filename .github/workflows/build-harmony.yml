@@ -99,7 +99,7 @@ jobs:
           rm "$archive" "${archive}.aa" "${archive}.ab"
 
       - name: Save HarmonyOS Command Line Tools
-        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.sdk-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: ${{ runner.temp }}/harmony-cli
@@ -127,11 +127,12 @@ jobs:
         uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: ${{ env.XMAKE_MIN_VERSION }}
-          actions-cache-folder: .xmake-toolchain-cache
-          actions-cache-key: ubuntu24.04-x64-harmony-xmake${{ env.XMAKE_MIN_VERSION }}
+          actions-cache-folder: ${{ github.event_name != 'pull_request' && '.xmake-toolchain-cache' || '' }}
+          actions-cache-key: ${{ github.event_name != 'pull_request' && format('ubuntu24.04-x64-harmony-xmake{0}', env.XMAKE_MIN_VERSION) || '' }}
 
-      - name: Cache native dependency packages
-        uses: actions/cache@v5
+      - name: Restore native dependency packages
+        id: native-pkg-cache
+        uses: actions/cache/restore@v5
         with:
           path: apps/harmony/.native/packages
           key: harmony-${{ matrix.client }}-ubuntu24.04-x64-${{ env.HARMONY_CLT_SHA256 }}-xmake${{ env.XMAKE_MIN_VERSION }}-${{ hashFiles('apps/harmony/native/xmake.lua', 'deps/submodules/minirtc/xmake.lua', 'deps/submodules/minirtc/thirdparty/**') }}
@@ -170,6 +171,13 @@ jobs:
           # build.py runs verify_hap.py against the actual packaged ArkTS/ELF files.
           python3 apps/harmony/scripts/build.py "${args[@]}" 2>&1 \
             | tee "${RUNNER_TEMP}/harmony-${CLIENT}-build.log"
+
+      - name: Save native dependency packages
+        if: success() && github.event_name != 'pull_request' && steps.native-pkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: apps/harmony/.native/packages
+          key: ${{ steps.native-pkg-cache.outputs.cache-primary-key }}
 
       - name: Run host-side regression tests
         timeout-minutes: 10

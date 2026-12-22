@@ -35,8 +35,10 @@ runs:
       uses: xmake-io/github-action-setup-xmake@v1
       with:
         xmake-version: ${{ inputs.minimum-version }}
-        actions-cache-folder: ${{ runner.temp }}/crossdesk-xmake-toolchain
-        actions-cache-key: crossdesk-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-environment.outputs.image }}-${{ inputs.cache-key }}
+        # setup-xmake has no read-only input. Omit caching for PRs so this
+        # shared installer does not write from both push and PR contexts.
+        actions-cache-folder: ${{ github.event_name != 'pull_request' && format('{0}/crossdesk-xmake-toolchain', runner.temp) || '' }}
+        actions-cache-key: ${{ github.event_name != 'pull_request' && format('crossdesk-toolchain-v1-{0}-{1}-{2}-{3}', runner.os, runner.arch, steps.cache-environment.outputs.image, inputs.cache-key) || '' }}
 
     - name: Verify Xmake meets the minimum version
       id: verify

@@ -275,8 +275,14 @@ jobs:
               --active-objs-dir build/.objs
           fi
 
+      - name: Check pruned Linux ccache for content changes
+        id: cache-fingerprint
+        if: success() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.xmake-ccache.outputs.cache-hit != 'true'
+        shell: bash
+        run: python3 -B .github/scripts/cache_fingerprint.py --directory "${RUNNER_TEMP}/xmake-ccache"
+
       - name: Save Xmake build.ccache object cache
-        if: always() && steps.xmake-ccache.outputs.cache-hit != 'true'
+        if: success() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.xmake-ccache.outputs.cache-hit != 'true' && steps.cache-fingerprint.outputs.changed == 'true'
         uses: actions/cache/save@v5
         with:
           path: ${{ runner.temp }}/xmake-ccache
@@ -624,8 +630,21 @@ jobs:
             }
           }
 
+      - name: Check pruned Windows ccache for content changes
+        id: cache-fingerprint
+        if: success() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.xmake-ccache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $py = (Get-Command python, python3 -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+          if ($py) {
+            & $py -B .github\scripts\cache_fingerprint.py --directory $env:XMAKE_CCACHE_DIR
+          } else {
+            Write-Warning "Python interpreter not found; falling back to saving Windows ccache."
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "changed=true" -Encoding utf8NoBOM
+          }
+
       - name: Save Xmake build.ccache object cache
-        if: always() && steps.xmake-ccache.outputs.cache-hit != 'true'
+        if: success() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.xmake-ccache.outputs.cache-hit != 'true' && steps.cache-fingerprint.outputs.changed == 'true'
         uses: actions/cache/save@v5
         with:
           path: D:\xmake_ccache
@@ -756,8 +775,14 @@ jobs:
               --active-objs-dir build/.objs
           fi
 
+      - name: Check pruned macOS ccache for content changes
+        id: cache-fingerprint
+        if: success() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.xmake-ccache.outputs.cache-hit != 'true'
+        shell: bash
+        run: python3 -B .github/scripts/cache_fingerprint.py --directory "${RUNNER_TEMP}/xmake-ccache"
+
       - name: Save Xmake build.ccache object cache
-        if: always() && steps.xmake-ccache.outputs.cache-hit != 'true'
+        if: success() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.xmake-ccache.outputs.cache-hit != 'true' && steps.cache-fingerprint.outputs.changed == 'true'
         uses: actions/cache/save@v5
         with:
           path: ${{ runner.temp }}/xmake-ccache
@@ -1011,8 +1036,14 @@ jobs:
               --active-objs-dir apps/android/.native/build/.objs
           fi
 
+      - name: Check pruned Android ccache for content changes
+        id: cache-fingerprint
+        if: success() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.android-ccache.outputs.cache-hit != 'true'
+        shell: bash
+        run: python3 -B .github/scripts/cache_fingerprint.py --directory "${XMAKE_ANDROID_CCACHE_DIR}"
+
       - name: Save Android native ccache
-        if: always() && steps.android-ccache.outputs.cache-hit != 'true'
+        if: success() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.android-ccache.outputs.cache-hit != 'true' && steps.cache-fingerprint.outputs.changed == 'true'
         uses: actions/cache/save@v5
         with:
           path: ${{ env.XMAKE_ANDROID_CCACHE_DIR }}
