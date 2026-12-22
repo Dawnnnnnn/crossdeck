@@ -32,7 +32,10 @@ namespace crossdesk {
 
 class UpdateChecker;
 class UnattendedPower;
-namespace updater { class Controller; }
+namespace updater {
+class Controller;
+struct RemoteUpdateSnapshot;
+}
 namespace feedback { enum class ExportError; }
 
 // Slint application shell. GuiRuntime remains the owner of transport, media,
