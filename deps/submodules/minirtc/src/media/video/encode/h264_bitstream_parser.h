@@ -18,7 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include "sdr_color.h"
+#include "../../../shared/sdr_color.h"
 
 namespace minirtc {
 

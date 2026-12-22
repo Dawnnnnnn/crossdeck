@@ -14,7 +14,7 @@
 #include <utility>
 
 #include "minirtc_types.h"
-#include "sdr_color.h"
+#include "../shared/sdr_color.h"
 
 namespace minirtc {
 
