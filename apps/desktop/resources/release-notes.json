@@ -1,6 +1,9 @@
 {
   "zh-CN": [
-    "1.7.13-25 更新内容",
+    "1.7.13-26 更新内容",
+    "Windows 窗口态原生 D3D11 Flip Model 渲染：支持窗口态 D3D11 零拷贝直出（优先 DirectComposition，配合悬浮控制球透传浮层与 WGL 无缝无黑闪回退），进一步降低窗口模式延迟与拷贝开销。",
+    "4 路实体游戏手柄透传与双马达震动反馈：桌面端（Windows/macOS/Linux）与 Android 移动端现支持最多 4 路实体手柄 250 Hz 低延迟输入透传与双马达震动回传，被控端原生对接 Windows ViGEmBus 与 Linux uinput 虚拟手柄，内置失焦归零、500 ms 看门狗与断连自动拔出保护，并提供流窗口手柄开关与驱动状态提示。",
+    "1.7.13-25 历史更新",
     "Windows 控制端新增原生 D3D11 Flip Model 硬件直扫渲染：全屏与游戏模式无遮挡状态下自动启用原生独立翻页（FLIP_DISCARD + WaitableObject + ALLOW_TEARING，搭配 D3D11VA 零拷贝着色器与轻量统计浮窗），显著降低呈现延迟并消除 AMD 显卡全屏回读；呼出工具栏、弹窗或软光标时无缝回退且零闪烁。",
     "升级 Windows 隐私屏遮罩（彻底盖住输入法候选框）：安装系统服务时自动采用无注入 TokenUIAccess 高权限层级（ZBID_UIACCESS）并动态压制同层悬浮输入法候选窗，有效防止 Windows 11 及第三方输入法候选框穿透遮罩，同时保留「关闭实体显示器」物理熄屏与免服务回退路径。",
     "提升局域网起步清晰度并修复 Windows 空载 GPU 占用：P2P 局域网（RTT ≤ 5 ms）起步码率提至 5 Mbps 以实现连接即清晰（公网与中继保持原有防拥塞策略）；修复 Windows 未远控空载期间硬件编码探测未解除 D3D11 设备绑定及 DXGI 停采未释放设备导致的后台 GPU 占用问题。",
@@ -98,7 +101,10 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-25",
+    "What’s New in 1.7.13-26",
+    "Native windowed Windows D3D11 Flip Model rendering: extends D3D11 zero-copy presentation to windowed mode (preferring DirectComposition with a pass-through floating control-ball overlay and seamless flicker-free fallback to WGL), further lowering windowed latency and copy overhead.",
+    "4-slot physical gamepad passthrough with dual-motor rumble: desktop (Windows/macOS/Linux) and Android controllers now support up to 4 physical gamepads with 250 Hz low-latency input passthrough and dual-motor force-feedback rumble; hosts connect natively to Windows ViGEmBus and Linux uinput virtual controllers with focus-loss neutral reset, a 500 ms watchdog, automatic unplug on disconnect, plus an in-session gamepad toggle and driver status indicator.",
+    "Earlier in 1.7.13-25",
     "Native Windows D3D11 Flip Model direct-scanout rendering: in unobstructed fullscreen and Game Mode on Windows controllers, CrossDeck automatically enables native independent flip presentation (FLIP_DISCARD + WaitableObject + ALLOW_TEARING with a D3D11VA zero-copy shader and lightweight stats overlay), cutting presentation latency and eliminating AMD fullscreen readback while falling back seamlessly without flicker whenever toolbars, dialogs, or software cursors appear.",
     "Upgraded Windows privacy cover to block IME candidate windows: when the system service is installed, the privacy cover automatically runs at an injection-free TokenUIAccess band (ZBID_UIACCESS) and dynamically suppresses same-band floating IME candidate windows, preventing Windows 11 and third-party IME popups from leaking above the cover while preserving physical display-off and non-service fallback modes.",
     "Crisper LAN startup and zero idle GPU usage on Windows: raised the LAN P2P (RTT ≤ 5 ms) initial bitrate to 5 Mbps for instant clarity on connect while keeping existing WAN and relay congestion safeguards; fixed background Windows GPU usage while idle caused by unreleased D3D11 bindings after hardware encoder probing and DXGI capture teardown.",
@@ -196,7 +202,10 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-25 更新內容",
+    "1.7.13-26 更新內容",
+    "Windows 視窗態原生 D3D11 Flip Model 渲染：支援視窗態 D3D11 零拷貝直出（優先採用 DirectComposition，搭配懸浮控制球透傳浮層與 WGL 無縫無黑閃回退），進一步降低視窗模式延遲與拷貝開銷。",
+    "4 路實體遊戲手把透傳與雙馬達震動回饋：桌面端（Windows/macOS/Linux）與 Android 行動端現支援最多 4 路實體手把 250 Hz 低延遲輸入透傳與雙馬達震動回傳，被控端原生對接 Windows ViGEmBus 與 Linux uinput 虛擬手把，內建失焦歸零、500 ms 看門狗與斷線自動拔除保護，並提供串流視窗手把開關與驅動程式狀態提示。",
+    "1.7.13-25 歷史更新",
     "Windows 控制端新增原生 D3D11 Flip Model 硬體直掃渲染：全螢幕與遊戲模式無遮擋狀態下自動啟用原生獨立翻頁（FLIP_DISCARD + WaitableObject + ALLOW_TEARING，搭配 D3D11VA 零拷貝著色器與輕量統計浮窗），顯著降低呈現延遲並消除 AMD 顯示卡全螢幕回讀；呼出工具列、彈窗或軟體游標時無縫回退且零閃爍。",
     "升級 Windows 隱私屏遮罩（徹底遮蓋輸入法候選框）：安裝系統服務時自動採用無注入 TokenUIAccess 高權限層級（ZBID_UIACCESS）並動態壓制同層懸浮輸入法候選視窗，有效防止 Windows 11 及第三方輸入法候選框穿透遮罩，同時保留「關閉實體顯示器」物理熄屏與免服務回退路徑。",
     "提升區域網路起步清晰度並修復 Windows 空載 GPU 佔用：P2P 區域網路（RTT ≤ 5 ms）起步位元率提升至 5 Mbps，實現連線即清晰（公網與中繼維持原有防擁塞策略）；修復 Windows 未遠控空載期間硬體編碼探測未解除 D3D11 裝置綁定及 DXGI 停採未釋放裝置導致的背景 GPU 佔用問題。",
@@ -294,7 +303,10 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-25",
+    "Что нового в версии 1.7.13-26",
+    "Нативный оконный рендеринг D3D11 Flip Model на Windows: вывод D3D11 без копирования теперь работает и в оконном режиме (с приоритетом DirectComposition, сквозным оверлеем плавающей кнопки управления и плавным переходом на WGL без чёрных вспышек), дополнительно снижая задержку и накладные расходы копирования в окне.",
+    "Проброс до 4 физических геймпадов с двухмоторной вибрацией: клиенты для ПК (Windows/macOS/Linux) и Android поддерживают до 4 физических контроллеров с передачей ввода 250 Гц и возвратом двухмоторной вибрации; хост напрямую работает с виртуальными геймпадами Windows ViGEmBus и Linux uinput, сбрасывает ввод при потере фокуса, оснащён сторожевым таймером 500 мс и автоотключением при разрыве связи, а в окне сеанса доступны переключатель геймпада и статус драйвера.",
+    "Ранее в 1.7.13-25",
     "Нативный рендеринг D3D11 Flip Model с прямым выводом на Windows: в полноэкранном и игровом режимах без перекрытий клиент Windows автоматически включает независимое переключение кадров (FLIP_DISCARD + WaitableObject + ALLOW_TEARING, шейдер D3D11VA без копирования и лёгкий оверлей статистики), заметно снижая задержку вывода и устраняя обратное чтение с GPU AMD, с плавным переходом без мерцания при появлении панели, диалогов или программного курсора.",
     "Усиленный экран конфиденциальности Windows (перекрытие окон кандидатов IME): при установленной системной службе защитная шторка автоматически использует уровень TokenUIAccess (ZBID_UIACCESS) без инъекций и динамически подавляет плавающие окна IME в том же слое, предотвращая появление окон кандидатов Windows 11 и сторонних IME поверх экрана конфиденциальности с сохранением аппаратного отключения монитора и режима без службы.",
     "Мгновенная чёткость в локальной сети и нулевая нагрузка GPU в простое на Windows: начальный битрейт P2P в локальной сети (RTT ≤ 5 мс) увеличен до 5 Мбит/с при сохранении прежней защиты от перегрузок в глобальной сети и через ретрансляторы; устранена фоновая нагрузка GPU на Windows в режиме простоя из-за неосвобождённых привязок D3D11 при проверке аппаратного кодировщика и остановке захвата DXGI.",
@@ -392,6 +404,9 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-26 の更新内容",
+    "Windows ウィンドウ表示向けネイティブ D3D11 Flip Model 描画：ウィンドウモードでも D3D11 ゼロコピー直接出力に対応（DirectComposition 優先、フローティング操作ボールの透過オーバーレイおよび黒点滅なしの WGL シームレスフォールバックを搭載）し、ウィンドウ表示時の遅延とコピー負荷をさらに削減しました。",
+    "最大 4 台の物理ゲームパッド透過入力とデュアルモーター振動フィードバック：デスクトップ（Windows/macOS/Linux）および Android 端末で最大 4 台の物理ゲームパッドによる 250 Hz 低遅延入力透過とデュアルモーター振動返送に対応しました。ホスト側は Windows ViGEmBus および Linux uinput 仮想コントローラにネイティブ連携し、フォーカス喪失時のニュートラル復帰、500 ms ウォッチドッグ、切断時の自動取り外し保護に加え、ストリーム画面でのゲームパッド切替とドライバ状態表示を備えています。",
     "1.7.13-25 の更新内容",
     "Windows コントローラ向けネイティブ D3D11 Flip Model ダイレクトスキャンアウト描画を追加：フルスクリーンおよびゲームモードの無遮蔽時に独立フリップ表示（FLIP_DISCARD + WaitableObject + ALLOW_TEARING、D3D11VA ゼロコピーシェーダー、軽量統計オーバーレイ）を自動有効化し、表示遅延の大幅削減と AMD GPU でのフルスクリーンリードバック解消を実現しました。ツールバー・ダイアログ・ソフトカーソル表示時はちらつきなくシームレスにフォールバックします。",
     "Windows プライバシー画面カバーを強化（IME 変換候補ウィンドウを確実に遮蔽）：システムサービス導入時はインジェクション不要の TokenUIAccess 階層（ZBID_UIACCESS）を自動採用し、同レイヤーのフローティング IME 候補ウィンドウを動的に抑制することで Windows 11 やサードパーティ製 IME 候補の透過を防止します（物理ディスプレイ消灯および非サービス時のフォールバックも維持）。",
@@ -490,7 +505,10 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-25 업데이트 내용",
+    "1.7.13-26 업데이트 내용",
+    "Windows 창 모드 네이티브 D3D11 Flip Model 렌더링: 창 모드에서도 D3D11 제로카피 직접 출력을 지원(DirectComposition 우선, 플로팅 컨트롤 볼 투과 오버레이 및 검은 깜빡임 없는 WGL 매끄러운 폴백 결합)하여 창 모드 지연 시간과 복사 오버헤드를 한층 줄였습니다.",
+    "4슬롯 물리 게임패드 패스스루 및 듀얼 모터 진동 피드백: 데스크톱(Windows/macOS/Linux)과 Android 모바일에서 최대 4대의 물리 게임패드 250 Hz 저지연 입력 전달과 듀얼 모터 진동 반환을 지원합니다. 호스트는 Windows ViGEmBus 및 Linux uinput 가상 게임패드와 네이티브로 연동되며, 포커스 상실 시 중립 초기화, 500 ms 워치독, 연결 해제 시 자동 분리 보호와 함께 스트림 창 게임패드 토글 및 드라이버 상태 안내를 제공합니다.",
+    "1.7.13-25 이전 업데이트",
     "Windows 컨트롤러 네이티브 D3D11 Flip Model 직접 스캔아웃 렌더링 추가: 가림 없는 전체 화면 및 게임 모드에서 네이티브 독립 플립 표시(FLIP_DISCARD + WaitableObject + ALLOW_TEARING, D3D11VA 제로카피 셰이더 및 경량 통계 오버레이)를 자동 활성화하여 표시 지연을 크게 낮추고 AMD GPU 전체 화면 리드백을 제거했습니다. 도구 모음, 대화 상자 또는 소프트웨어 커서가 표시될 때는 깜빡임 없이 부드럽게 전환됩니다.",
     "Windows 프라이버시 화면 가림막 강화(IME 후보 창 완전 차단): 시스템 서비스가 설치된 경우 인젝션 없는 TokenUIAccess 권한 계층(ZBID_UIACCESS)을 자동 적용하고 동일 계층의 플로팅 IME 후보 창을 동적으로 억제해 Windows 11 및 서드파티 IME 후보 창이 가림막 위로 노출되는 문제를 방지합니다(물리 모니터 끄기 및 비서비스 폴백 유지).",
     "LAN 초기 화질 즉시 선명화 및 Windows 유휴 GPU 점유 해결: P2P LAN(RTT ≤ 5 ms) 시작 비트레이트를 5 Mbps로 상향해 연결 직후 선명한 화면을 제공하며(WAN 및 릴레이는 기존 혼잡 제어 유지), 원격 제어 미사용 유휴 상태에서 하드웨어 인코더 탐색의 D3D11 바인딩 미해제 및 DXGI 캡처 중지 후 디바이스 미해제로 발생하던 Windows GPU 점유 문제를 수정했습니다.",
@@ -588,7 +606,10 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-25",
+    "Neuerungen in 1.7.13-26",
+    "Natives Windows-D3D11-Flip-Model-Rendering im Fenstermodus: Unterstützt jetzt Zero-Copy-D3D11-Direktausgabe auch im Fenster (vorrangig per DirectComposition, kombiniert mit einem durchlässigen schwebenden Steuerball-Overlay und nahtlosem, flimmerfreiem WGL-Fallback), wodurch Latenz und Kopieraufwand im Fenstermodus weiter sinken.",
+    "4-Slot-Passthrough für physische Gamepads mit Dual-Motor-Vibration: Desktop-Clients (Windows/macOS/Linux) und Android unterstützen nun bis zu 4 physische Gamepads mit 250-Hz-Eingabeübertragung und Dual-Motor-Rumble-Rückmeldung; Hosts binden nativ Windows ViGEmBus und Linux uinput an – inklusive Neutralstellung bei Fokusverlust, 500-ms-Watchdog, automatischem Trennen bei Verbindungsabbruch sowie Gamepad-Schalter und Treiberstatus im Stream-Fenster.",
+    "Früher in 1.7.13-25",
     "Natives Windows-D3D11-Flip-Model-Direct-Scanout-Rendering: Im unverdeckten Vollbild- und Spielmodus aktiviert der Windows-Client automatisch Independent Flip (FLIP_DISCARD + WaitableObject + ALLOW_TEARING mit D3D11VA-Zero-Copy-Shader und leichtem Statistik-Overlay), senkt die Darstellungslatenz deutlich und beseitigt AMD-Vollbild-Readbacks; beim Einblenden von Symbolleisten, Dialogen oder Software-Cursorn erfolgt ein nahtloser, flimmerfreier Fallback.",
     "Verbesserter Windows-Datenschutzbildschirm (blockiert IME-Kandidatenfenster): Bei installiertem Systemdienst nutzt die Abdeckung automatisch die injektionsfreie TokenUIAccess-Ebene (ZBID_UIACCESS) und unterdrückt schwebende IME-Kandidatenfenster derselben Ebene dynamisch, sodass Windows-11- und Drittanbieter-IME-Fenster nicht mehr durchscheinen; das physische Abschalten des Monitors und der Fallback ohne Dienst bleiben erhalten.",
     "Sofort scharfer LAN-Start und null Leerlauf-GPU-Last unter Windows: Die P2P-LAN-Startbitrate (RTT ≤ 5 ms) wurde auf 5 Mbit/s erhöht, während WAN- und Relay-Verbindungen ihre bisherige Staukontrolle behalten; zudem wurde eine Hintergrund-GPU-Auslastung im Windows-Leerlauf durch nicht gelöste D3D11-Bindungen beim Hardware-Encoder-Test und bei der DXGI-Erfassungsfreigabe behoben.",
@@ -686,7 +707,10 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.7.13-25",
+    "Nouveautés de la 1.7.13-26",
+    "Rendu natif Windows D3D11 Flip Model en mode fenêtré : étend la sortie directe zéro-copie D3D11 au mode fenêtré (avec priorité à DirectComposition, superposition transparente pour la bulle de contrôle flottante et repli fluide sans flash noir vers WGL), réduisant encore la latence et le coût de copie en fenêtre.",
+    "Passerelle pour 4 manettes physiques avec vibration double moteur : les clients bureau (Windows/macOS/Linux) et Android prennent désormais en charge jusqu’à 4 manettes physiques en transfert basse latence à 250 Hz avec retour haptique double moteur ; l’hôte s’interface nativement avec Windows ViGEmBus et Linux uinput, avec remise à zéro en cas de perte de focus, chien de garde 500 ms, déconnexion virtuelle automatique à la coupure, ainsi qu’un interrupteur manette et l’état du pilote dans la fenêtre de session.",
+    "Précédemment dans 1.7.13-25",
     "Rendu natif Windows D3D11 Flip Model en scanout direct : en plein écran et en mode Jeu sans obstruction, le client Windows active automatiquement le basculement indépendant natif (FLIP_DISCARD + WaitableObject + ALLOW_TEARING avec shader zéro-copie D3D11VA et superposition de statistiques légère), réduisant fortement la latence d’affichage et supprimant les lectures retour plein écran sur GPU AMD, avec repli transparent sans scintillement dès l’apparition de la barre d’outils, d’une boîte de dialogue ou d’un curseur logiciel.",
     "Écran de confidentialité Windows renforcé (masque les fenêtres candidates IME) : lorsque le service système est installé, le voile utilise automatiquement la couche TokenUIAccess sans injection (ZBID_UIACCESS) et masque dynamiquement les fenêtres IME flottantes du même niveau, empêchant les fenêtres candidates Windows 11 et tierces de passer au-dessus tout en conservant l’extinction physique de l’écran et le repli sans service.",
     "Netteté immédiate en réseau local et consommation GPU nulle au repos sous Windows : le débit initial P2P en LAN (RTT ≤ 5 ms) passe à 5 Mbit/s tout en préservant les protections anti-congestion en WAN et relais ; correction de l’utilisation GPU au repos sous Windows causée par des liaisons D3D11 non libérées après la détection d’encodeurs matériels et l’arrêt de la capture DXGI.",
@@ -784,7 +808,10 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-25",
+    "Novedades de la versión 1.7.13-26",
+    "Renderizado nativo D3D11 Flip Model en modo ventana para Windows: lleva la salida directa D3D11 de copia cero al modo ventana (priorizando DirectComposition junto con una superposición transparente para el botón flotante de control y retorno fluido a WGL sin parpadeo negro), reduciendo aún más la latencia y la sobrecarga de copia.",
+    "Soporte para hasta 4 mandos físicos con vibración de doble motor: los clientes de escritorio (Windows/macOS/Linux) y Android admiten ahora hasta 4 mandos físicos con envío de entrada de baja latencia a 250 Hz y retorno de vibración de doble motor; el host se integra de forma nativa con Windows ViGEmBus y Linux uinput, e incluye restablecimiento al perder foco, temporizador de vigilancia de 500 ms, desconexión automática al cortar la sesión, además de un interruptor de mando e indicador de estado del controlador en la ventana de transmisión.",
+    "Anteriormente en 1.7.13-25",
     "Renderizado nativo D3D11 Flip Model con escaneo directo en Windows: en pantalla completa y modo Juego sin obstrucciones, el cliente de Windows activa automáticamente el volteo independiente nativo (FLIP_DISCARD + WaitableObject + ALLOW_TEARING con shader D3D11VA de copia cero y superposición ligera de estadísticas), reduciendo drásticamente la latencia de presentación y eliminando las lecturas de retorno en pantalla completa en GPU AMD, con retorno fluido y sin parpadeos al mostrar barras de herramientas, diálogos o cursores por software.",
     "Pantalla de privacidad mejorada en Windows (oculta las ventanas candidatas IME): con el servicio del sistema instalado, la cobertura utiliza automáticamente el nivel TokenUIAccess sin inyección (ZBID_UIACCESS) y suprime dinámicamente las ventanas IME flotantes de la misma capa, evitando que los cuadros candidatos de Windows 11 y de terceros aparezcan sobre la máscara y conservando el apagado físico del monitor y el modo sin servicio.",
     "Inicio nítido al instante en LAN y uso cero de GPU en reposo en Windows: se elevó la tasa de bits inicial P2P en LAN (RTT ≤ 5 ms) a 5 Mbps manteniendo el control de congestión existente en WAN y relé; se corrigió el uso de GPU en reposo en Windows provocado por vínculos D3D11 no liberados tras sondear codificadores por hardware y al detener la captura DXGI.",
@@ -882,7 +909,10 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-25",
+    "Novidades da versão 1.7.13-26",
+    "Renderização nativa D3D11 Flip Model em modo janela no Windows: leva a saída direta D3D11 sem cópia ao modo janela (priorizando DirectComposition com overlay transparente para o botão flutuante de controle e retorno contínuo para WGL sem piscar em preto), reduzindo ainda mais a latência e a sobrecarga de cópia.",
+    "Repasse de até 4 controles físicos com vibração de motor duplo: os clientes desktop (Windows/macOS/Linux) e Android agora suportam até 4 gamepads físicos com envio de entrada de baixa latência a 250 Hz e retorno de vibração de motor duplo; o host integra-se nativamente ao Windows ViGEmBus e Linux uinput, com zeramento ao perder foco, watchdog de 500 ms, desconexão virtual automática ao cair a sessão, além de alternador de controle e status do driver na janela de transmissão.",
+    "Anteriormente na versão 1.7.13-25",
     "Renderização nativa D3D11 Flip Model com direct scanout no Windows: em tela cheia e no Modo Jogo sem obstruções, o controlador Windows ativa automaticamente a troca independente nativa (FLIP_DISCARD + WaitableObject + ALLOW_TEARING com shader D3D11VA sem cópia e overlay leve de estatísticas), reduzindo bastante a latência de apresentação e eliminando readback em tela cheia em GPUs AMD, com retorno contínuo e sem cintilação ao exibir barras de ferramentas, diálogos ou cursores por software.",
     "Tela de privacidade aprimorada no Windows (bloqueia janelas candidatas de IME): com o serviço do sistema instalado, a cobertura usa automaticamente o nível TokenUIAccess sem injeção (ZBID_UIACCESS) e suprime dinamicamente janelas flutuantes de IME na mesma camada, impedindo que candidatos do Windows 11 e de IMEs de terceiros apareçam sobre a máscara, mantendo o desligamento físico do monitor e o fallback sem serviço.",
     "Início nítido imediato em LAN e zero uso de GPU em repouso no Windows: a taxa de bits inicial P2P em LAN (RTT ≤ 5 ms) subiu para 5 Mbps mantendo as proteções de congestionamento em WAN e relay; corrigido o uso de GPU em segundo plano no Windows em repouso causado por vínculos D3D11 não liberados após sondar codificadores de hardware e ao encerrar a captura DXGI.",
@@ -980,7 +1010,10 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-25 sürümündeki yenilikler",
+    "1.7.13-26 sürümündeki yenilikler",
+    "Windows pencere modunda yerel D3D11 Flip Model oluşturma: pencere modunda D3D11 sıfır kopya doğrudan çıkışı destekler (öncelikli olarak DirectComposition, tıklama geçirgen yüzen kontrol topu katmanı ve siyah parlama olmadan kesintisiz WGL geri dönüşü ile), pencere modu gecikmesini ve kopyalama yükünü daha da düşürür.",
+    "4 yuvalı fiziksel oyun kumandası aktarımı ve çift motorlu titreşim geri bildirimi: masaüstü (Windows/macOS/Linux) ve Android istemcileri artık 250 Hz düşük gecikmeli giriş aktarımı ve çift motorlu titreşim geri dönüşüyle en fazla 4 fiziksel oyun kumandasını destekler; ana bilgisayar Windows ViGEmBus ve Linux uinput sanal kumandalarına yerel olarak bağlanır, odak kaybında sıfırlama, 500 ms izleme zamanlayıcısı ve bağlantı kesildiğinde otomatik çıkarma koruması ile akış penceresinde kumanda anahtarı ve sürücü durumu göstergesi sunar.",
+    "1.7.13-25 önceki değişiklikler",
     "Windows denetleyicisinde yerel D3D11 Flip Model doğrudan tarama (direct scanout) oluşturma: engelsiz tam ekran ve Oyun Modu sırasında yerel bağımsız sayfa çevirme (FLIP_DISCARD + WaitableObject + ALLOW_TEARING, D3D11VA sıfır kopya gölgelendiricisi ve hafif istatistik katmanı) otomatik olarak etkinleştirilir; görüntüleme gecikmesi belirgin biçimde düşer, AMD GPU tam ekran geri okuması ortadan kalkar ve araç çubuğu, iletişim kutusu veya yazılım imleci göründüğünde titreşimsiz biçimde geri dönülür.",
     "Geliştirilmiş Windows gizlilik ekranı (IME aday pencerelerini tamamen gizler): sistem hizmeti kurulu olduğunda enjeksiyonsuz TokenUIAccess katmanı (ZBID_UIACCESS) otomatik kullanılır ve aynı katmandaki yüzen IME aday pencereleri dinamik olarak bastırılır; böylece Windows 11 ve üçüncü taraf IME pencerelerinin gizlilik ekranının üzerine çıkması önlenirken fiziksel ekran kapatma ve hizmet dışı yedek mod korunur.",
     "LAN’da anında net başlangıç ve Windows’ta boşta sıfır GPU kullanımı: P2P LAN (RTT ≤ 5 ms) başlangıç bit hızı 5 Mbps’ye çıkarıldı (WAN ve aktarma bağlantıları mevcut tıkanıklık korumasını korur); ayrıca uzak oturum yokken donanım kodlayıcı yoklamasındaki serbest bırakılmayan D3D11 bağları ve DXGI yakalama durdurma sonrası aygıt serbest bırakılmaması nedeniyle oluşan boşta GPU kullanımı giderildi.",
@@ -1078,7 +1111,10 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-25",
+    "מה חדש בגרסה 1.7.13-26",
+    "רינדור מקורי Windows D3D11 Flip Model במצב חלון: מרחיב את הפלט הישיר ללא העתקה של D3D11 גם למצב חלון (בעדיפות ל-DirectComposition, בשילוב שכבת מעבר לכדור הבקרה הצף וחזרה חלקה ל-WGL ללא הבהוב שחור), להפחתה נוספת של ההשהיה ותקורת ההעתקה במצב חלון.",
+    "העברת עד 4 בקרי משחק פיזיים עם רטט דו-מנועי: לקוחות שולחן העבודה (Windows/macOS/Linux) ו-Android תומכים כעת בעד 4 בקרי משחק פיזיים בהעברת קלט דלת-השהיה של 250 Hz והחזרת רטט דו-מנועי; המארח מתחבר ישירות לבקרים וירטואליים ב-Windows ViGEmBus וב-Linux uinput, כולל איפוס בעת איבוד פוקוס, מנגנון השגחה של 500 ms וניתוק אוטומטי בעת ניתוק השיחה, לצד מתג בקר וחיווי מצב מנהל התקן בחלון ההזרמה.",
+    "קודם בגרסה 1.7.13-25",
     "רינדור מקורי Windows D3D11 Flip Model בסריקה ישירה: במסך מלא ובמצב משחק ללא חסימות, לקוח Windows מפעיל אוטומטית החלפת פריימים עצמאית (FLIP_DISCARD + WaitableObject + ALLOW_TEARING עם הצללת D3D11VA ללא העתקה ושכבת סטטיסטיקה קלה), מפחית משמעותית את השהיית ההצגה ומבטל קריאה חוזרת ב-AMD GPU, עם חזרה חלקה ללא הבהוב בעת הצגת סרגל כלים, חלונות דו-שיח או סמן תוכנה.",
     "שדרוג מסך הפרטיות ב-Windows (חסימה מלאה של חלונות מועמדי IME): כאשר שירות המערכת מותקן, הכיסוי פועל אוטומטית בשכבת TokenUIAccess ללא הזרקה (ZBID_UIACCESS) ומדכא דינמית חלונות IME צפים באותה שכבה, כך שמועמדי IME של Windows 11 ושל צד שלישי אינם חודרים מעל הכיסוי, תוך שמירה על כיבוי מסך פיזי וחלופה ללא שירות.",
     "חדות מיידית ברשת המקומית ותיקון שימוש ב-GPU במצב סרק ב-Windows: קצב הסיביות ההתחלתי ב-P2P LAN (RTT ≤ 5 ms) הועלה ל-5 Mbps תוך שמירה על מנגנוני מניעת עומס ב-WAN ובממסר; תוקנה צריכת GPU ברקע במצב סרק ב-Windows שנגרמה מקישורי D3D11 שלא שוחררו בבדיקת מקודד חומרה ומאי-שחרור התקן בעצירת לכידת DXGI.",
@@ -1176,7 +1212,10 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-25",
+    "Có gì mới trong phiên bản 1.7.13-26",
+    "Kết xuất gốc D3D11 Flip Model ở chế độ cửa sổ trên Windows: hỗ trợ xuất trực tiếp D3D11 không sao chép ngay cả khi ở chế độ cửa sổ (ưu tiên DirectComposition, kết hợp lớp phủ xuyên thấu cho nút điều khiển nổi và chuyển về WGL mượt mà không chớp đen), tiếp tục giảm độ trễ và chi phí sao chép.",
+    "Truyền tối đa 4 tay cầm chơi game vật lý kèm rung hai mô-tơ: ứng dụng máy tính (Windows/macOS/Linux) và Android nay hỗ trợ tối đa 4 tay cầm vật lý với tốc độ truyền đầu vào độ trễ thấp 250 Hz cùng phản hồi rung hai mô-tơ; máy được điều khiển kết nối trực tiếp với tay cầm ảo Windows ViGEmBus và Linux uinput, tích hợp đưa trục về 0 khi mất tiêu điểm, bộ giám sát 500 ms và tự động ngắt tay cầm khi mất kết nối, kèm công tắc bật/tắt tay cầm và trạng thái trình điều khiển ngay trong cửa sổ truyền hình.",
+    "Trước đó trong bản 1.7.13-25",
     "Bổ sung kết xuất quét trực tiếp D3D11 Flip Model gốc cho máy điều khiển Windows: ở chế độ toàn màn hình và Chế độ chơi game không bị che khuất, CrossDeck tự động bật lật khung độc lập gốc (FLIP_DISCARD + WaitableObject + ALLOW_TEARING cùng shader D3D11VA không sao chép và lớp phủ thống kê gọn nhẹ), giảm mạnh độ trễ hiển thị và loại bỏ hoàn toàn hiện tượng đọc ngược toàn màn hình trên GPU AMD; tự động chuyển về mượt mà không nhấp nháy khi hiện thanh công cụ, hộp thoại hoặc con trỏ phần mềm.",
     "Nâng cấp màn hình riêng tư Windows (che kín hoàn toàn hộp gợi ý bộ gõ IME): khi đã cài dịch vụ hệ thống, lớp che tự động dùng mức quyền cao TokenUIAccess không chèn mã (ZBID_UIACCESS) và chủ động ẩn các cửa sổ gợi ý IME nổi cùng lớp, ngăn hộp gợi ý bộ gõ Windows 11 và bộ gõ bên thứ ba xuyên qua lớp che, đồng thời giữ nguyên chế độ tắt màn hình vật lý và cơ chế dự phòng không cần dịch vụ.",
     "Khởi đầu sắc nét tức thì trên mạng LAN và khắc phục chiếm dụng GPU khi nhàn rỗi trên Windows: nâng tốc độ bit khởi điểm P2P LAN (RTT ≤ 5 ms) lên 5 Mbps (WAN và máy chủ chuyển tiếp giữ nguyên cơ chế chống nghẽn cũ); khắc phục lỗi Windows vẫn chiếm dụng GPU khi không điều khiển từ xa do chưa gỡ liên kết D3D11 sau khi dò bộ mã hóa phần cứng và chưa giải phóng thiết bị khi dừng chụp DXGI.",
