@@ -182,6 +182,18 @@ class GuiRuntime : protected gui_detail::GuiState {
   // UI thread: mute this receiver without stopping audio for other controllers.
   void MuteRemoteAudio(const std::shared_ptr<RemoteSession>& props);
   void UnmuteRemoteAudio(const std::shared_ptr<RemoteSession>& props);
+  bool EffectiveMuteLocalAudio() const;
+  bool SupportsRemoteHostAudioMute() const;
+  void HandleHostAudioCommand(const std::string& remote_id,
+                              const HostAudioCommand& command);
+  void ResetRemoteHostAudioOverride(bool refresh_capture = true);
+  void SyncHostAudioAfterLocalSettingChange();
+  bool HandleLocalAudioMuteFailure();
+  void SendHostAudioStatus(const std::string& remote_id,
+                           const HostAudioStatus& status);
+  void SendCurrentHostAudioStatus(const std::string& remote_id);
+  void BroadcastHostAudioStatus(const HostAudioStatus& status);
+  void RefreshHostSpeakerCaptureOptions();
   void ToggleMicrophone(const std::shared_ptr<RemoteSession>& session);
   void TickMicrophone();
   void StopMicrophone(RemoteSession::MicrophoneUi result = RemoteSession::MicrophoneUi::off);
@@ -216,6 +228,11 @@ class GuiRuntime : protected gui_detail::GuiState {
 #endif
   std::string incoming_microphone_controller_;
   uint32_t incoming_microphone_request_ = 0;
+  mutable std::mutex host_audio_mutex_;
+  std::optional<bool> remote_mute_local_audio_override_;
+  uint32_t host_audio_status_revision_ = 0;
+  bool last_local_mute_audio_setting_ = false;
+  bool last_local_mute_audio_initialized_ = false;
   int RequestSingleDevicePresence(const std::string& remote_id,
                                   const char* password, bool remember_password,
                                   RemoteSession::StartMode mode);

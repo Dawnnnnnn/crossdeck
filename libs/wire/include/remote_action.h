@@ -46,6 +46,8 @@ enum ControlType {
   display_windows = 21,
   disconnect_lock_request = 22,
   disconnect_lock_result = 23,
+  host_audio_command = 24,
+  host_audio_status = 25,
 };
 
 enum class MicrophoneState { off, ready, busy, unavailable };
@@ -284,6 +286,9 @@ struct HostInfo {
   bool supports_remote_app;
   bool remote_app_only;
   int remote_app_version;
+  // Optional host capability and state for remote control of local host speaker output.
+  bool supports_remote_host_audio_mute;
+  bool host_local_audio_muted;
 };
 
 struct ServiceStatus {
@@ -330,6 +335,19 @@ struct VideoCodecStatus {
   char capture_method[64];
 };
 
+struct HostAudioCommand {
+  bool mute_local_output;
+  uint32_t request_id;
+};
+
+struct HostAudioStatus {
+  bool supported;
+  bool muted;
+  uint32_t revision;
+  bool failed;
+  char reason[128];
+};
+
 inline bool ValidVideoSettings(const VideoSettings& settings) {
   return settings.quality >= 0 && settings.quality <= 2 &&
          IsVideoFrameRate(settings.frame_rate) &&
@@ -355,6 +373,8 @@ struct RemoteAction {
     PrivacyStatus ps;
     VideoSettings vs;
     VideoCodecStatus vcs;
+    HostAudioCommand hac;
+    HostAudioStatus has;
   };
 
   // A host accepting committed text can separately request IME keystrokes.

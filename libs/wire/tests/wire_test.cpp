@@ -37,7 +37,11 @@ int main() {
                    static_cast<int>(crossdesk::ControlType::cursor_state) == 8 &&
                    static_cast<int>(crossdesk::ControlType::privacy_command) == 9 &&
                    static_cast<int>(crossdesk::ControlType::privacy_status) == 10 &&
-                   static_cast<int>(crossdesk::ControlType::cursor_image) == 20,
+                   static_cast<int>(crossdesk::ControlType::cursor_image) == 20 &&
+                   static_cast<int>(crossdesk::ControlType::disconnect_lock_request) == 22 &&
+                   static_cast<int>(crossdesk::ControlType::disconnect_lock_result) == 23 &&
+                   static_cast<int>(crossdesk::ControlType::host_audio_command) == 24 &&
+                   static_cast<int>(crossdesk::ControlType::host_audio_status) == 25,
                "ControlType wire values changed");
   ok &= Expect(static_cast<int>(crossdesk::RemoteCursorShape::default_cursor) ==
                        0 &&
@@ -928,6 +932,166 @@ int main() {
     ok &= Expect(!crossdesk::IsRemoteAppJsonPayload(huge_msg) &&
                      !crossdesk::DecodeRemoteAppMessage(huge_msg, &decoded),
                  "oversized RemoteApp payload must be rejected");
+  }
+
+  // Host audio mute command / status / HostInfo backward-compatible wire tests.
+  {
+    crossdesk::RemoteAction cmd{};
+    cmd.type = crossdesk::ControlType::host_audio_command;
+    cmd.hac = {true, 42};
+    crossdesk::RemoteAction decoded_cmd{};
+    ok &= Expect(decoded_cmd.from_json(cmd.to_json()) &&
+                     decoded_cmd.type == crossdesk::ControlType::host_audio_command &&
+                     decoded_cmd.hac.mute_local_output &&
+                     decoded_cmd.hac.request_id == 42,
+                 "host_audio_command round trip failed");
+
+    cmd.hac = {false, UINT32_MAX};
+    ok &= Expect(decoded_cmd.from_json(cmd.to_json()) &&
+                     !decoded_cmd.hac.mute_local_output &&
+                     decoded_cmd.hac.request_id == UINT32_MAX,
+                 "host_audio_command max request_id round trip failed");
+
+    ok &= Expect(decoded_cmd.from_json(
+                     R"({"type":24,"host_audio_command":{"mute_local_output":true}})") &&
+                     decoded_cmd.hac.mute_local_output &&
+                     decoded_cmd.hac.request_id == 0,
+                 "host_audio_command missing request_id should default to 0");
+
+    for (const auto& bad_cmd : std::vector<std::string>{
+             R"({"type":24})",
+             R"({"type":24,"host_audio_command":null})",
+             R"({"type":24,"host_audio_command":{}})",
+             R"({"type":24,"host_audio_command":{"mute_local_output":1}})",
+             R"({"type":24,"host_audio_command":{"mute_local_output":"true"}})",
+             R"({"type":24,"host_audio_command":{"mute_local_output":true,"request_id":-1}})",
+             R"({"type":24,"host_audio_command":{"mute_local_output":true,"request_id":4294967296}})",
+             R"({"type":24,"host_audio_command":{"mute_local_output":true,"request_id":"1"}})",
+             R"({"type":24,"host_audio_command":{"mute_local_output":true,"request_id":true}})"}) {
+      ok &= Expect(!decoded_cmd.from_json(bad_cmd),
+                   "malformed host_audio_command must be rejected");
+    }
+
+    crossdesk::RemoteAction status{};
+    status.type = crossdesk::ControlType::host_audio_status;
+    status.has = {true, true, 7, false, ""};
+    crossdesk::RemoteAction decoded_status{};
+    ok &= Expect(decoded_status.from_json(status.to_json()) &&
+                     decoded_status.type == crossdesk::ControlType::host_audio_status &&
+                     decoded_status.has.supported &&
+                     decoded_status.has.muted &&
+                     decoded_status.has.revision == 7 &&
+                     !decoded_status.has.failed &&
+                     std::string(decoded_status.has.reason).empty(),
+                 "host_audio_status round trip failed");
+
+    status.has = {true, false, UINT32_MAX, true, ""};
+    std::strcpy(status.has.reason, "mute_local_audio_failed");
+    ok &= Expect(decoded_status.from_json(status.to_json()) &&
+                     decoded_status.has.supported &&
+                     !decoded_status.has.muted &&
+                     decoded_status.has.revision == UINT32_MAX &&
+                     decoded_status.has.failed &&
+                     std::string(decoded_status.has.reason) == "mute_local_audio_failed",
+                 "host_audio_status failed payload round trip failed");
+
+    // Boundary truncation for ASCII and multibyte UTF-8 reason strings.
+    const std::string long_ascii(200, 'A');
+    ok &= Expect(decoded_status.from_json(
+                     std::string(R"({"type":25,"host_audio_status":{"supported":true,"muted":false,"revision":3,"failed":true,"reason":")") +
+                     long_ascii + R"("}})") &&
+                     std::strlen(decoded_status.has.reason) == sizeof(decoded_status.has.reason) - 1 &&
+                     std::string(decoded_status.has.reason) == std::string(127, 'A'),
+                 "oversized ASCII host_audio_status reason must truncate safely to 127 bytes");
+
+    // 43 * 3 = 129 bytes of UTF-8 '音'; truncating to <= 127 bytes must stop at 42 * 3 = 126 bytes.
+    std::string long_utf8;
+    for (int i = 0; i < 43; ++i) long_utf8 += "音";
+    ok &= Expect(decoded_status.from_json(
+                     std::string(R"({"type":25,"host_audio_status":{"supported":true,"muted":false,"revision":4,"failed":true,"reason":")") +
+                     long_utf8 + R"("}})") &&
+                     std::strlen(decoded_status.has.reason) == 126,
+                 "oversized UTF-8 host_audio_status reason must truncate at UTF-8 character boundary");
+
+    // Embedded NUL stops truncation cleanly without leaking bytes after NUL.
+    ok &= Expect(decoded_status.from_json(
+                     R"({"type":25,"host_audio_status":{"supported":false,"muted":false,"revision":5,"failed":true,"reason":"err\u0000tail"}})") &&
+                     std::string(decoded_status.has.reason) == "err",
+                 "embedded NUL in host_audio_status reason must terminate safely");
+
+    // Omitted optional fields default safely.
+    ok &= Expect(decoded_status.from_json(
+                     R"({"type":25,"host_audio_status":{"supported":true,"muted":true}})") &&
+                     decoded_status.has.supported &&
+                     decoded_status.has.muted &&
+                     decoded_status.has.revision == 0 &&
+                     !decoded_status.has.failed &&
+                     decoded_status.has.reason[0] == '\0',
+                 "host_audio_status omitted optional fields should default safely");
+
+    // Malformed / oversized / invalid host_audio_status rejected.
+    const std::string huge_reason(4097, 'x');
+    for (const auto& bad_status : std::vector<std::string>{
+             R"({"type":25})",
+             R"({"type":25,"host_audio_status":null})",
+             R"({"type":25,"host_audio_status":{"supported":true}})",
+             R"({"type":25,"host_audio_status":{"supported":"true","muted":false}})",
+             R"({"type":25,"host_audio_status":{"supported":true,"muted":1}})",
+             R"({"type":25,"host_audio_status":{"supported":true,"muted":false,"failed":"no"}})",
+             R"({"type":25,"host_audio_status":{"supported":true,"muted":false,"revision":-1}})",
+             R"({"type":25,"host_audio_status":{"supported":true,"muted":false,"revision":4294967296}})",
+             R"({"type":25,"host_audio_status":{"supported":true,"muted":false,"reason":123}})",
+             std::string(R"({"type":25,"host_audio_status":{"supported":true,"muted":false,"reason":")") +
+                 huge_reason + R"("}})"}) {
+      ok &= Expect(!decoded_status.from_json(bad_status),
+                   "malformed host_audio_status must be rejected");
+    }
+
+    // HostInfo remote host audio mute capability & legacy default compatibility.
+    auto ha_host = crossdesk::MakeHostInformation("AudioHost", {}, false);
+    ok &= Expect(!ha_host.i.supports_remote_host_audio_mute &&
+                     !ha_host.i.host_local_audio_muted,
+                 "MakeHostInformation must zero-initialize host audio mute fields");
+    const auto ha_default_json = ha_host.to_json();
+    ok &= Expect(ha_default_json.find("supports_remote_host_audio_mute") == std::string::npos &&
+                     ha_default_json.find("host_local_audio_muted") == std::string::npos,
+                 "default HostInfo must omit false host audio mute fields");
+
+    ha_host.i.supports_remote_host_audio_mute = true;
+    ha_host.i.host_local_audio_muted = false;
+    crossdesk::RemoteAction ha_decoded{};
+    ok &= Expect(ha_decoded.from_json(ha_host.to_json()) &&
+                     ha_decoded.i.supports_remote_host_audio_mute &&
+                     !ha_decoded.i.host_local_audio_muted,
+                 "HostInfo host audio capability (unmuted) round trip failed");
+    crossdesk::FreeRemoteAction(ha_decoded);
+
+    ha_host.i.host_local_audio_muted = true;
+    ok &= Expect(ha_decoded.from_json(ha_host.to_json()) &&
+                     ha_decoded.i.supports_remote_host_audio_mute &&
+                     ha_decoded.i.host_local_audio_muted,
+                 "HostInfo host audio capability (muted) round trip failed");
+    crossdesk::FreeRemoteAction(ha_decoded);
+    crossdesk::FreeRemoteAction(ha_host);
+
+    for (const auto& bad : std::vector<std::string>{
+             "",
+             R"(,"supports_remote_host_audio_mute":false,"host_local_audio_muted":false)",
+             R"(,"supports_remote_host_audio_mute":null,"host_local_audio_muted":null)",
+             R"(,"supports_remote_host_audio_mute":1,"host_local_audio_muted":"true")",
+             R"(,"supports_remote_host_audio_mute":[],"host_local_audio_muted":{})"}) {
+      const auto msg =
+          R"({"type":3,"host_info":{"host_name":"Legacy","display_num":0,"displays":[])" +
+          bad + "}}";
+      crossdesk::RemoteAction legacy{};
+      legacy.i.supports_remote_host_audio_mute = true;
+      legacy.i.host_local_audio_muted = true;
+      ok &= Expect(legacy.from_json(msg) &&
+                       !legacy.i.supports_remote_host_audio_mute &&
+                       !legacy.i.host_local_audio_muted,
+                   "missing or malformed host audio HostInfo fields must default safely to false");
+      crossdesk::FreeRemoteAction(legacy);
+    }
   }
   return ok ? 0 : 1;
 }

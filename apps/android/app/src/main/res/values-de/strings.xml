@@ -602,4 +602,8 @@
     <string name="text_f04af0dcf3967980" formatted="false">"Hintergrund-Keep-Alive aktiviert ({0} Weiterleitungen aktiv)"</string>
     <string name="text_57693fb17ecf58ea" formatted="false">"Portweiterleitung trennen?"</string>
     <string name="text_7e0e8c6a4c3edc2e" formatted="false">"Beim Trennen werden alle lokalen Port-Listener gestoppt und Sie kehren zum Startbildschirm zurück"</string>
+    <string name="text_debf36fd5bb17b71" formatted="false">"Remote-Ton"</string>
+    <string name="text_595d7f6281217a39" formatted="false">"Remote stumm"</string>
+    <string name="text_3181f396575483c5" formatted="false">"Das Remote-Gerät unterstützt das Stummschalten der lokalen Ausgabe nicht"</string>
+    <string name="text_1d7d54645c557c28" formatted="false">"Remote-Tonausgabe konnte nicht geändert werden"</string>
 </resources>

@@ -608,6 +608,10 @@ final class LocalizationKeys {
         IDS.put("已启用后台保活（{0} 条转发运行中）", R.string.text_f04af0dcf3967980);
         IDS.put("断开端口转发连接？", R.string.text_57693fb17ecf58ea);
         IDS.put("断开后将停止所有本地端口监听并返回首页", R.string.text_7e0e8c6a4c3edc2e);
+        IDS.put("被控端外放", R.string.text_debf36fd5bb17b71);
+        IDS.put("被控端静音", R.string.text_595d7f6281217a39);
+        IDS.put("被控端当前不支持控制外放声音", R.string.text_3181f396575483c5);
+        IDS.put("切换被控端外放声音失败", R.string.text_1d7d54645c557c28);
     }
     private LocalizationKeys() {}
 }

@@ -602,4 +602,8 @@
     <string name="text_f04af0dcf3967980" formatted="false">"Đã bật giữ kết nối nền ({0} chuyển tiếp đang chạy)"</string>
     <string name="text_57693fb17ecf58ea" formatted="false">"Ngắt kết nối chuyển tiếp cổng?"</string>
     <string name="text_7e0e8c6a4c3edc2e" formatted="false">"Ngắt kết nối sẽ dừng toàn bộ cổng lắng nghe cục bộ và quay về trang chủ"</string>
+    <string name="text_debf36fd5bb17b71" formatted="false">"Loa từ xa"</string>
+    <string name="text_595d7f6281217a39" formatted="false">"Tắt loa từ xa"</string>
+    <string name="text_3181f396575483c5" formatted="false">"Thiết bị từ xa không hỗ trợ tắt loa cục bộ"</string>
+    <string name="text_1d7d54645c557c28" formatted="false">"Không thể thay đổi trạng thái loa máy từ xa"</string>
 </resources>

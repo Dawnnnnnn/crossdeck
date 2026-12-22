@@ -602,4 +602,8 @@
     <string name="text_f04af0dcf3967980" formatted="false">"Conexión en segundo plano activada ({0} reenvíos activos)"</string>
     <string name="text_57693fb17ecf58ea" formatted="false">"¿Desconectar el reenvío de puertos?"</string>
     <string name="text_7e0e8c6a4c3edc2e" formatted="false">"Al desconectar se detendrán todos los puertos locales y volverás a la pantalla inicial"</string>
+    <string name="text_debf36fd5bb17b71" formatted="false">"Sonido remoto"</string>
+    <string name="text_595d7f6281217a39" formatted="false">"Remoto silenciado"</string>
+    <string name="text_3181f396575483c5" formatted="false">"El dispositivo remoto no admite silenciar su altavoz local"</string>
+    <string name="text_1d7d54645c557c28" formatted="false">"No se pudo cambiar el sonido del dispositivo remoto"</string>
 </resources>

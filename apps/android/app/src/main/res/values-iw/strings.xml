@@ -602,4 +602,8 @@
     <string name="text_f04af0dcf3967980" formatted="false">"שמירת חיבור ברקע מופעלת ({0} העברות פעילות)"</string>
     <string name="text_57693fb17ecf58ea" formatted="false">"לנתק את העברת הפורטים?"</string>
     <string name="text_7e0e8c6a4c3edc2e" formatted="false">"הניתוק יעצור את כל ההאזנות לפורטים מקומיים ויחזיר למסך הבית"</string>
+    <string name="text_debf36fd5bb17b71" formatted="false">"שמע מרוחק"</string>
+    <string name="text_595d7f6281217a39" formatted="false">"מרוחק מושתק"</string>
+    <string name="text_3181f396575483c5" formatted="false">"המכשיר המרוחק אינו תומך בהשתקת הרמקול המקומי"</string>
+    <string name="text_1d7d54645c557c28" formatted="false">"לא ניתן לשנות את מצב השמע במכשיר המרוחק"</string>
 </resources>

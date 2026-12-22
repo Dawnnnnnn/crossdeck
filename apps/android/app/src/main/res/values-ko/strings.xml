@@ -602,4 +602,8 @@
     <string name="text_f04af0dcf3967980" formatted="false">"백그라운드 연결 유지 활성화됨(전달 {0}개 실행 중)"</string>
     <string name="text_57693fb17ecf58ea" formatted="false">"포트 포워딩 연결을 끊으시겠습니까?"</string>
     <string name="text_7e0e8c6a4c3edc2e" formatted="false">"연결을 끊으면 모든 로컬 포트 수신이 중지되고 홈 화면으로 돌아갑니다"</string>
+    <string name="text_debf36fd5bb17b71" formatted="false">"원격 스피커"</string>
+    <string name="text_595d7f6281217a39" formatted="false">"원격 음소거"</string>
+    <string name="text_3181f396575483c5" formatted="false">"원격 기기가 로컬 스피커 음소거를 지원하지 않습니다"</string>
+    <string name="text_1d7d54645c557c28" formatted="false">"원격 기기 스피커 상태를 변경하지 못했습니다"</string>
 </resources>

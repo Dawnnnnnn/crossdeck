@@ -515,6 +515,31 @@ void PeerEventHandler::OnReceiveDataBuffer(
       runtime->QueuePrivacyCommand(remote_id, remote_action.pc);
     return;
   }
+  if (remote_action.type == ControlType::host_audio_command) {
+    if (!viewer && (source_id == runtime->control_data_label_ ||
+                    source_id == kWebControlStream)) {
+      runtime->HandleHostAudioCommand(remote_id, remote_action.hac);
+    }
+    return;
+  }
+  if (remote_action.type == ControlType::host_audio_status) {
+    if (viewer && source_id == viewer->control_data_label_) {
+      std::lock_guard lock(viewer->host_audio_status_mutex_);
+      const bool accept =
+          !viewer->host_audio_status_received_ ||
+          static_cast<int32_t>(remote_action.has.revision -
+                               viewer->host_audio_status_revision_) >= 0;
+      if (accept) {
+        viewer->host_audio_mute_supported_ = remote_action.has.supported;
+        viewer->host_audio_muted_ =
+            remote_action.has.supported && remote_action.has.muted;
+        viewer->host_audio_mute_failed_ = remote_action.has.failed;
+        viewer->host_audio_status_revision_ = remote_action.has.revision;
+        viewer->host_audio_status_received_ = true;
+      }
+    }
+    return;
+  }
   if (RemoteInputDispatcher::Accepts(remote_action)) {
     if (!runtime->IsAuthorizedController(remote_id)) return;
     {
@@ -694,6 +719,20 @@ void PeerEventHandler::OnReceiveDataBuffer(
         props->remote_app_supported_ = ra_supported;
         props->remote_app_protocol_version_ =
             ra_supported ? remote_action.i.remote_app_version : 0;
+        {
+          std::lock_guard audio_lock(props->host_audio_status_mutex_);
+          props->host_audio_mute_supported_ =
+              remote_action.i.supports_remote_host_audio_mute;
+          if (!props->host_audio_mute_supported_) {
+            props->host_audio_muted_ = false;
+            props->host_audio_mute_failed_ = false;
+            props->host_audio_status_received_ = false;
+            props->host_audio_status_revision_ = 0;
+          } else if (!props->host_audio_status_received_) {
+            props->host_audio_muted_ = remote_action.i.host_local_audio_muted;
+            props->host_audio_mute_failed_ = false;
+          }
+        }
         const auto platform = remote_action.i.platform;
         auto layout_mode = KeyboardLayoutMode::Physical;
         if (remote_action.i.supports_text_input) {
@@ -849,6 +888,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
         const bool remote_app_only =
             !no_screen_only && remote_action.i.remote_app_only;
         bool was_no_screen_only = false;
+        bool reset_host_audio = false;
         {
           std::unique_lock lock(runtime->connection_status_mutex_);
           const auto found = runtime->connection_status_.find(remote_id);
@@ -872,6 +912,10 @@ void PeerEventHandler::OnReceiveDataBuffer(
               runtime->start_mouse_controller_ = true;
             if (no_screen_only || was_no_screen_only)
               runtime->ApplyPrivacyAdmission(auto_privacy);
+            if (no_screen_only && !runtime->privacy_sessions_.HasInteractiveControllers()) {
+              runtime->ResetRemoteHostAudioOverride(/*refresh_capture=*/false);
+              reset_host_audio = true;
+            }
           } else if (found != runtime->connection_status_.end() &&
                      (found->second == MiniRtcConnectionConnecting ||
                       found->second == MiniRtcConnectionGathering)) {
@@ -879,6 +923,9 @@ void PeerEventHandler::OnReceiveDataBuffer(
             runtime->privacy_sessions_.RememberRemoteAppOnly(remote_id, remote_app_only);
             runtime->disconnect_lock_.SetNoScreenOnly(remote_id, no_screen_only);
           }
+        }
+        if (reset_host_audio) {
+          runtime->RefreshHostSpeakerCaptureOptions();
         }
         runtime->remote_app_.NoteControllerCapabilities(remote_id, remote_app_only);
         // Admit automatic privacy before the same hello can release capture.

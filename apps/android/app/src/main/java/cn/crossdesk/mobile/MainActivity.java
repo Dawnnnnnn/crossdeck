@@ -941,6 +941,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             }
             public boolean preImeKey(KeyEvent event){ return forwardRemoteKey(event, true); }
             public void toggleMicrophone(){MainActivity.this.toggleMicrophone();}
+            public void toggleHostAudio(){if(ready&&session!=null)session.toggleHostAudioMute();}
             public void togglePrivacy(){if(ready&&session!=null)session.togglePrivacy();}
             public void portForward(){showPortForwardDialog();}
             public void key(int code){sendKeyChord(code);}
@@ -2150,6 +2151,9 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         microphonePermissionSession = null;
     }
     @Override public void microphoneChanged() {
+        if (controls != null) controls.refreshSessionControls();
+    }
+    @Override public void hostAudioChanged() {
         if (controls != null) controls.refreshSessionControls();
     }
     @Override public void privacyChanged() {

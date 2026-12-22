@@ -106,6 +106,7 @@ public:
   void StopSpeakerCapturer();
   void StopIdleSpeakerCapturer() { speaker_capture_.StopIfIdle(); }
   bool TakeLocalMuteFailure() { return speaker_capture_.TakeMuteFailure(); }
+  void UpdateSpeakerCaptureOptions(const std::vector<std::string>& controllers);
   int StartMouseController();
   // Returns 1 while background releases are pending. force is only used
   // during final destruction after the input dispatcher has been stopped.
@@ -193,7 +194,6 @@ private:
   bool ShouldCaptureCursor() const;
   bool SyncDisplayInfo();
   void RefreshIdleDisplays();
-  void UpdateSpeakerCaptureOptions(const std::vector<std::string>& controllers);
   std::vector<std::string> DisplayViewers(int slot, std::optional<bool> separate_cursor = {}) const;
   int SwitchPrimaryDisplay(int slot);
   void FollowPrimaryDisplay(int slot);

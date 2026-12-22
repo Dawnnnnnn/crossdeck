@@ -549,6 +549,14 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
       case MiniRtcConnectionConnected: {
         if (previous_status != MiniRtcConnectionConnected) {
           runtime->ResetRemoteServiceStatus(*props);
+          {
+            std::lock_guard lock(props->host_audio_status_mutex_);
+            props->host_audio_mute_supported_ = false;
+            props->host_audio_muted_ = false;
+            props->host_audio_mute_failed_ = false;
+            props->host_audio_status_received_ = false;
+            props->host_audio_status_revision_ = 0;
+          }
           std::lock_guard lock(props->remote_cursor_state_mutex_);
           props->remote_cursor_state_ = {};
           props->cursor_images_.Clear();
@@ -642,6 +650,14 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
           std::lock_guard lock(props->microphone_reply_mutex_);
           props->microphone_request_id_ = 0;
           props->microphone_reply_.reset();
+        }
+        {
+          std::lock_guard lock(props->host_audio_status_mutex_);
+          props->host_audio_mute_supported_ = false;
+          props->host_audio_muted_ = false;
+          props->host_audio_mute_failed_ = false;
+          props->host_audio_status_received_ = false;
+          props->host_audio_status_revision_ = 0;
         }
         handler->ClipboardText().Forget(remote_id);
         {
@@ -793,6 +809,8 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
 #endif
       if (!runtime->UsesHostMirror(remote_id))
         runtime->AnnounceHostCapabilities(remote_id);
+      else
+        runtime->SendCurrentHostAudioStatus(remote_id);
 
       runtime->is_server_mode_ = true;
       runtime->remote_client_id_ = remote_id;
@@ -942,6 +960,10 @@ nlohmann::json GuiRuntime::BuildHostInformation(bool advertise_trust,
   action.i.remote_app_only = false;
   action.i.remote_app_version =
       action.i.supports_remote_app ? kRemoteAppProtocolVersion : 0;
+  action.i.supports_remote_host_audio_mute =
+      UserSessionFeaturesAvailable() && SpeakerCapturer::SupportsMutedOutput();
+  action.i.host_local_audio_muted =
+      action.i.supports_remote_host_audio_mute && EffectiveMuteLocalAudio();
   for (std::size_t i = 0; i < action.i.display_num; ++i)
     LOG_INFO("Local display [{}:{}] {}x{}", i + 1, action.i.display_list[i],
              action.i.right[i] - action.i.left[i], action.i.bottom[i] - action.i.top[i]);
@@ -1038,6 +1060,11 @@ void GuiRuntime::SendHostInformation(const std::string& id, nlohmann::json infor
     } else {
       host.erase("remote_app_version");
     }
+    const bool host_audio_supported =
+        UserSessionFeaturesAvailable() && SpeakerCapturer::SupportsMutedOutput();
+    host["supports_remote_host_audio_mute"] = host_audio_supported;
+    host["host_local_audio_muted"] =
+        host_audio_supported && EffectiveMuteLocalAudio();
   }
 #endif
 #ifdef __APPLE__

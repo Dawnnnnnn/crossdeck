@@ -4611,6 +4611,35 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     SyncAudioPlayback();
     SaveToolbarPreference(*props, &ToolbarPreferences::audio, props->audio_capture_button_pressed_);
   });
+  stream->on_toggle_host_audio([this, &view] {
+    const auto& props = view.session;
+    if (!props || props->closing_ || props->view_only_.load() ||
+        props->connection_status_.load() != MiniRtcConnectionConnected ||
+        !props->peer_) {
+      return;
+    }
+    RemoteAction action{};
+    action.type = ControlType::host_audio_command;
+    {
+      std::lock_guard lock(props->host_audio_status_mutex_);
+      if (!props->host_audio_mute_supported_) return;
+      if (++props->next_host_audio_request_id_ == 0)
+        ++props->next_host_audio_request_id_;
+      action.hac.mute_local_output = !props->host_audio_muted_;
+      action.hac.request_id = props->next_host_audio_request_id_;
+      props->host_audio_mute_failed_ = false;
+    }
+    const auto message = action.to_json();
+    if (message.empty()) return;
+    const int ret = MiniRtcSendReliableDataFrame(
+        props->peer_, message.data(), message.size(),
+        props->control_data_label_.c_str());
+    if (ret != 0) {
+      LOG_WARN("Host audio command send failed, ret={}", ret);
+      std::lock_guard lock(props->host_audio_status_mutex_);
+      props->host_audio_mute_failed_ = true;
+    }
+  });
   stream->on_toggle_microphone([this, &view] { ToggleMicrophone(view.session); });
   stream->on_select_file([this, &view] {
     OpenFileManager(view.session->remote_id_);
@@ -5387,8 +5416,11 @@ void GuiApplication::Tick() {
   devices_.UpdateInteractions(WindowFullscreenKeyDown(),
                               !ui_->gallery_control_id.empty() && !controlled_remote_id_.empty() &&
                                   !ui_->gallery_transition.Active());
-  if (devices_.TakeLocalMuteFailure())
-    ui_->main->set_offline_warning(UiText(localization::mute_local_audio_failed[localization_language_index_]));
+  if (devices_.TakeLocalMuteFailure()) {
+    if (!HandleLocalAudioMuteFailure()) {
+      ui_->main->set_offline_warning(UiText(localization::mute_local_audio_failed[localization_language_index_]));
+    }
+  }
   if (!ui_->cursor_share_timer.running()) {
     ShareLocalCursorState();
   }
@@ -8405,6 +8437,14 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   }
   if (restore_privacy) view.SendPrivacy(StreamView::PrivacyAction::Restore);
   stream->set_audio_enabled(props->audio_capture_button_pressed_);
+  {
+    std::lock_guard lock(props->host_audio_status_mutex_);
+    const bool connected = status == MiniRtcConnectionConnected;
+    stream->set_host_audio_mute_supported(connected && props->host_audio_mute_supported_);
+    stream->set_host_audio_muted(connected && props->host_audio_mute_supported_ &&
+                                 props->host_audio_muted_);
+    stream->set_host_audio_mute_failed(connected && props->host_audio_mute_failed_);
+  }
   stream->set_port_forward_visible(
       status == MiniRtcConnectionConnected && !props->view_only_.load() &&
       props->port_forward_supported_.load());
@@ -10519,11 +10559,16 @@ bool GuiApplication::PersistSettingsFromUi(bool gallery_window) {
   }
   reload_recent_connections_ = true;
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
+  const bool previous_mute_local_audio = config_center_->IsMuteLocalAudio();
   if (main->get_mute_local_audio_available() &&
       config_center_->SetMuteLocalAudio(main->get_mute_local_audio()) != 0) {
     main->set_settings_save_error(UiText(
         localization::Literal("保存失败，请重试", localization_language_index_)));
     return false;
+  }
+  if (main->get_mute_local_audio_available() &&
+      previous_mute_local_audio != config_center_->IsMuteLocalAudio()) {
+    SyncHostAudioAfterLocalSettingChange();
   }
   if (config_center_->SetPrivacyScreen(main->get_privacy_on_connect_enabled()) !=
       0) {
@@ -10683,6 +10728,13 @@ void GuiApplication::ApplySettingsFromConfig(bool reconnect) {
   enable_daemon_ = config_center_->IsEnableDaemon();
   SyncPrivacyScreenSettings();
   SyncHostPortForwardPolicy(/*announce_capabilities=*/true);
+  const bool current_mute_local_audio = config_center_->IsMuteLocalAudio();
+  if (!last_local_mute_audio_initialized_) {
+    last_local_mute_audio_setting_ = current_mute_local_audio;
+    last_local_mute_audio_initialized_ = true;
+  } else if (last_local_mute_audio_setting_ != current_mute_local_audio) {
+    SyncHostAudioAfterLocalSettingChange();
+  }
   const auto path = config_center_->GetFileTransferSavePath();
   std::snprintf(file_transfer_save_path_buf_, sizeof(file_transfer_save_path_buf_), "%s", path.c_str());
   const auto host = config_center_->GetSignalServerHost();

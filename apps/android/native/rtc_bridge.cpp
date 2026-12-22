@@ -944,6 +944,15 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPrivacy)(
   return !data.empty() &&
       MiniRtcSendReliableDataFrame(s->controller, data.data(), data.size(), kControlStream) == 0;
 }
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nHostAudioMute)(
+    JNIEnv*, jclass, jlong handle, jboolean mute_local_output, jlong request_id) {
+  auto* s = From(handle);
+  if (!s || !s->controller || s->stopping || request_id < 0 || request_id > UINT32_MAX) return false;
+  const auto data = android_controller::HostAudioCommandMessage(
+      mute_local_output != JNI_FALSE, static_cast<uint32_t>(request_id));
+  return !data.empty() &&
+      MiniRtcSendReliableDataFrame(s->controller, data.data(), data.size(), kControlStream) == 0;
+}
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nFileDirectory)(JNIEnv* env, jclass, jlong handle, jstring directory) {
   auto* s = From(handle); if (s) s->files.SetDirectory(String(env, directory));
 }

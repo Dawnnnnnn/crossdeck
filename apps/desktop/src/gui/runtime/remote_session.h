@@ -252,6 +252,13 @@ struct RemoteSession {
   std::mutex microphone_reply_mutex_;
   uint32_t microphone_request_id_ = 0;
   std::optional<MicrophoneState> microphone_reply_;
+  std::mutex host_audio_status_mutex_;
+  bool host_audio_mute_supported_ = false;
+  bool host_audio_muted_ = false;
+  bool host_audio_mute_failed_ = false;
+  bool host_audio_status_received_ = false;
+  uint32_t host_audio_status_revision_ = 0;
+  uint32_t next_host_audio_request_id_ = 0;
   // Explicit viewer choice. DeskHub background previews also start without mouse focus.
   std::atomic<bool> view_only_{false};
   bool control_mouse_ = true;

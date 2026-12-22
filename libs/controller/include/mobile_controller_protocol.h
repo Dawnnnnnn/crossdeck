@@ -64,6 +64,12 @@ inline std::string DisplayResolutionMessage(int display_id, const std::string& d
   action.resolution_change = {display_id, display_key, {width, height}, request_id, false};
   return action.to_json();
 }
+inline std::string HostAudioCommandMessage(bool mute_local_output, uint32_t request_id) {
+  RemoteAction action{};
+  action.type = host_audio_command;
+  action.hac = {mute_local_output, request_id};
+  return action.to_json();
+}
 
 inline nlohmann::json NetworkReport(const MiniRtcNetTrafficStats& stats, MiniRtcTraversalMode mode) {
   const auto bounded = [](const char* text, size_t capacity) {

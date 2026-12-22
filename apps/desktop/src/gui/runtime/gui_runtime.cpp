@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -195,6 +196,171 @@ bool GuiRuntime::RemapCursorStateForController(
 }
 
 void GuiRuntime::TickRemoteApp() { remote_app_.TickHost(); }
+
+bool GuiRuntime::EffectiveMuteLocalAudio() const {
+  std::lock_guard lock(host_audio_mutex_);
+  if (remote_mute_local_audio_override_.has_value()) {
+    return *remote_mute_local_audio_override_;
+  }
+  return config_center_ && config_center_->IsMuteLocalAudio();
+}
+
+bool GuiRuntime::SupportsRemoteHostAudioMute() const {
+  return !unattended_host_ && SpeakerCapturer::SupportsMutedOutput();
+}
+
+void GuiRuntime::RefreshHostSpeakerCaptureOptions() {
+  auto controllers = ConnectedControllers();
+  std::vector<std::string> interactive;
+  {
+    std::shared_lock lock(connection_status_mutex_);
+    for (const auto& id : controllers) {
+      if (!privacy_sessions_.IsNoScreenOnly(id)) {
+        interactive.push_back(id);
+      }
+    }
+  }
+  devices_.UpdateSpeakerCaptureOptions(interactive);
+}
+
+void GuiRuntime::SendHostAudioStatus(const std::string& remote_id,
+                                     const HostAudioStatus& status) {
+  RemoteAction action{};
+  action.type = ControlType::host_audio_status;
+  action.has = status;
+  const auto message = action.to_json();
+  if (message.empty()) return;
+  const int ret = SendControllerData(remote_id, message.data(), message.size(),
+                                     control_data_label_.c_str());
+  if (ret != 0) {
+    LOG_WARN("Host audio status send failed, ret={}", ret);
+  }
+}
+
+void GuiRuntime::SendCurrentHostAudioStatus(const std::string& remote_id) {
+  if (!SupportsRemoteHostAudioMute() || !IsAuthorizedController(remote_id)) {
+    return;
+  }
+  HostAudioStatus status{};
+  {
+    std::lock_guard lock(host_audio_mutex_);
+    status.supported = true;
+    status.muted = remote_mute_local_audio_override_.has_value()
+                       ? *remote_mute_local_audio_override_
+                       : (config_center_ && config_center_->IsMuteLocalAudio());
+    status.revision = host_audio_status_revision_;
+    status.failed = false;
+    status.reason[0] = '\0';
+  }
+  SendHostAudioStatus(remote_id, status);
+}
+
+void GuiRuntime::BroadcastHostAudioStatus(const HostAudioStatus& status) {
+  const auto controllers = ConnectedControllers();
+  for (const auto& id : controllers) {
+    if (IsAuthorizedController(id)) {
+      SendHostAudioStatus(id, status);
+    }
+  }
+}
+
+void GuiRuntime::HandleHostAudioCommand(const std::string& remote_id,
+                                        const HostAudioCommand& command) {
+  if (remote_id.empty() || !IsAuthorizedController(remote_id)) return;
+  bool no_screen_only = false;
+  {
+    std::shared_lock lock(connection_status_mutex_);
+    no_screen_only = privacy_sessions_.IsNoScreenOnly(remote_id);
+  }
+  if (no_screen_only) return;
+
+  if (!SupportsRemoteHostAudioMute()) {
+    HostAudioStatus status{};
+    status.supported = false;
+    status.muted = false;
+    {
+      std::lock_guard lock(host_audio_mutex_);
+      status.revision = ++host_audio_status_revision_;
+    }
+    status.failed = true;
+    std::snprintf(status.reason, sizeof(status.reason), "%s", "unsupported");
+    SendHostAudioStatus(remote_id, status);
+    return;
+  }
+
+  HostAudioStatus status{};
+  {
+    std::lock_guard lock(host_audio_mutex_);
+    remote_mute_local_audio_override_ = command.mute_local_output;
+    status.supported = true;
+    status.muted = *remote_mute_local_audio_override_;
+    status.revision = ++host_audio_status_revision_;
+    status.failed = false;
+    status.reason[0] = '\0';
+  }
+  LOG_INFO("Host audio command: request={} mute_local_output={} revision={}",
+           command.request_id, status.muted, status.revision);
+  RefreshHostSpeakerCaptureOptions();
+  BroadcastHostAudioStatus(status);
+}
+
+void GuiRuntime::ResetRemoteHostAudioOverride(bool refresh_capture) {
+  bool had_override = false;
+  {
+    std::lock_guard lock(host_audio_mutex_);
+    had_override = remote_mute_local_audio_override_.has_value();
+    remote_mute_local_audio_override_.reset();
+  }
+  if (had_override) {
+    LOG_INFO("Reset remote host audio mute override after interactive disconnect");
+  }
+  if (refresh_capture) {
+    RefreshHostSpeakerCaptureOptions();
+  }
+}
+
+void GuiRuntime::SyncHostAudioAfterLocalSettingChange() {
+  const bool local_muted = config_center_ && config_center_->IsMuteLocalAudio();
+  last_local_mute_audio_setting_ = local_muted;
+  last_local_mute_audio_initialized_ = true;
+  HostAudioStatus status{};
+  {
+    std::lock_guard lock(host_audio_mutex_);
+    remote_mute_local_audio_override_.reset();
+    status.supported = SupportsRemoteHostAudioMute();
+    status.muted = status.supported && local_muted;
+    status.revision = ++host_audio_status_revision_;
+    status.failed = false;
+    status.reason[0] = '\0';
+  }
+  RefreshHostSpeakerCaptureOptions();
+  if (status.supported) {
+    BroadcastHostAudioStatus(status);
+  }
+}
+
+bool GuiRuntime::HandleLocalAudioMuteFailure() {
+  bool was_remote_override = false;
+  HostAudioStatus status{};
+  {
+    std::lock_guard lock(host_audio_mutex_);
+    was_remote_override = remote_mute_local_audio_override_.has_value() &&
+                          *remote_mute_local_audio_override_;
+    remote_mute_local_audio_override_ = false;
+    status.supported = SupportsRemoteHostAudioMute();
+    status.muted = false;
+    status.revision = ++host_audio_status_revision_;
+    status.failed = true;
+    std::snprintf(status.reason, sizeof(status.reason), "%s",
+                  "mute_local_audio_failed");
+  }
+  if (was_remote_override) {
+    LOG_WARN("Remote host local audio mute failed; reverted to unmuted output");
+  }
+  RefreshHostSpeakerCaptureOptions();
+  BroadcastHostAudioStatus(status);
+  return was_remote_override;
+}
 
 void GuiRuntime::SendRemoteInput(RemoteAction action, float wheel_delta, bool precise_scroll,
                                  const std::string& relay_target, KeyboardSource keyboard_source) {

@@ -160,6 +160,20 @@ void ResetHostInfo(HostInfo& info) {
   info.supports_remote_app = false;
   info.remote_app_only = false;
   info.remote_app_version = 0;
+  info.supports_remote_host_audio_mute = false;
+  info.host_local_audio_muted = false;
+}
+
+void CopyBoundedUtf8(char* dst, std::size_t capacity, const std::string& src) {
+  if (!dst || capacity == 0) return;
+  std::size_t size = std::min({src.size(), src.find('\0'), capacity - 1});
+  // Keep fixed-size UTF-8 fields from ending inside a multibyte character.
+  while (size > 0 && size < src.size() &&
+         (static_cast<unsigned char>(src[size]) & 0xC0) == 0x80) {
+    --size;
+  }
+  std::memcpy(dst, src.data(), size);
+  dst[size] = '\0';
 }
 
 void CopyHostName(HostInfo& info, const std::string& host_name) {
@@ -422,6 +436,29 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
     case ControlType::audio_capture:
       object["audio_capture"] = action.a;
       break;
+    case ControlType::host_audio_command:
+      object["host_audio_command"] = {
+          {"mute_local_output", action.hac.mute_local_output},
+          {"request_id", action.hac.request_id}};
+      break;
+    case ControlType::host_audio_status: {
+      std::size_t reason_len = 0;
+      while (reason_len < sizeof(action.has.reason) - 1 &&
+             action.has.reason[reason_len] != '\0') {
+        ++reason_len;
+      }
+      while (reason_len > 0 && reason_len < sizeof(action.has.reason) &&
+             (static_cast<unsigned char>(action.has.reason[reason_len]) & 0xC0) == 0x80) {
+        --reason_len;
+      }
+      object["host_audio_status"] = {
+          {"supported", action.has.supported},
+          {"muted", action.has.muted},
+          {"revision", action.has.revision},
+          {"failed", action.has.failed},
+          {"reason", std::string(action.has.reason, reason_len)}};
+      break;
+    }
     case ControlType::disconnect_lock_request:
     case ControlType::disconnect_lock_result:
       object["request_id"] = action.lock_request_id;
@@ -533,6 +570,12 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
         object["host_info"]["remote_app_only"] = true;
       if (action.i.remote_app_version > 0)
         object["host_info"]["remote_app_version"] = action.i.remote_app_version;
+      if (action.i.supports_remote_host_audio_mute)
+        object["host_info"]["supports_remote_host_audio_mute"] = true;
+      if (action.i.supports_remote_host_audio_mute ||
+          action.i.host_local_audio_muted)
+        object["host_info"]["host_local_audio_muted"] =
+            action.i.host_local_audio_muted;
       if (!action.display_resolutions.empty())
         object["host_info"]["display_resolutions"] =
             DisplayResolutionsJson(action.display_resolutions);
@@ -797,6 +840,52 @@ bool RemoteAction::FromJson(const std::string& json_string,
       case ControlType::audio_capture:
         output.a = object.at("audio_capture").get<bool>();
         break;
+      case ControlType::host_audio_command: {
+        const auto& cmd = object.at("host_audio_command");
+        if (!cmd.is_object() || !cmd.contains("mute_local_output") ||
+            !cmd.at("mute_local_output").is_boolean()) {
+          return false;
+        }
+        output.hac = {};
+        output.hac.mute_local_output = cmd.at("mute_local_output").get<bool>();
+        if (cmd.contains("request_id")) {
+          int64_t request_id = 0;
+          if (!ReadInteger(cmd, "request_id", 0, UINT32_MAX, request_id)) {
+            return false;
+          }
+          output.hac.request_id = static_cast<uint32_t>(request_id);
+        }
+        break;
+      }
+      case ControlType::host_audio_status: {
+        const auto& status = object.at("host_audio_status");
+        if (!status.is_object() ||
+            !status.contains("supported") || !status.at("supported").is_boolean() ||
+            !status.contains("muted") || !status.at("muted").is_boolean()) {
+          return false;
+        }
+        output.has = {};
+        output.has.supported = status.at("supported").get<bool>();
+        output.has.muted = status.at("muted").get<bool>();
+        if (status.contains("failed")) {
+          if (!status.at("failed").is_boolean()) return false;
+          output.has.failed = status.at("failed").get<bool>();
+        }
+        if (status.contains("revision")) {
+          int64_t revision = 0;
+          if (!ReadInteger(status, "revision", 0, UINT32_MAX, revision)) {
+            return false;
+          }
+          output.has.revision = static_cast<uint32_t>(revision);
+        }
+        if (status.contains("reason")) {
+          if (!status.at("reason").is_string()) return false;
+          const auto& reason = status.at("reason").get_ref<const std::string&>();
+          if (reason.size() > 4096) return false;
+          CopyBoundedUtf8(output.has.reason, sizeof(output.has.reason), reason);
+        }
+        break;
+      }
       case ControlType::disconnect_lock_request:
       case ControlType::disconnect_lock_result: {
         int64_t id;
@@ -1001,6 +1090,10 @@ bool RemoteAction::FromJson(const std::string& json_string,
             }
           }
         }
+        output.i.supports_remote_host_audio_mute =
+            host_info_object.value("supports_remote_host_audio_mute", json{}) == true;
+        output.i.host_local_audio_muted =
+            host_info_object.value("host_local_audio_muted", json{}) == true;
         const std::string host_name =
             host_info_object.at("host_name").get<std::string>();
         CopyHostName(output.i, host_name);

@@ -102,6 +102,7 @@ final class BackgroundSession implements NativeSession.Listener {
     @Override public void controlFeedback(String text) { if (view != null) view.controlFeedback(text); }
     @Override public void displayResolutionFailed(long requestId) { if(view!=null)view.displayResolutionFailed(requestId);else displayResolutions.expire(requestId); }
     @Override public void microphoneChanged() { if (view != null) view.microphoneChanged(); }
+    @Override public void hostAudioChanged() { if (view != null) view.hostAudioChanged(); }
     @Override public void windowsUnlockChanged() { if (view != null) view.windowsUnlockChanged(); }
     @Override public void privacyChanged() { if (view != null) view.privacyChanged(); }
     @Override public void portForwardChanged() {

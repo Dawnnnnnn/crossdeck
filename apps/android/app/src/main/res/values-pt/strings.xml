@@ -602,4 +602,8 @@
     <string name="text_f04af0dcf3967980" formatted="false">"Conexão em segundo plano ativada ({0} encaminhamentos ativos)"</string>
     <string name="text_57693fb17ecf58ea" formatted="false">"Desconectar o encaminhamento de portas?"</string>
     <string name="text_7e0e8c6a4c3edc2e" formatted="false">"Desconectar interromperá todas as escutas locais e voltará à tela inicial"</string>
+    <string name="text_debf36fd5bb17b71" formatted="false">"Som remoto"</string>
+    <string name="text_595d7f6281217a39" formatted="false">"Remoto mudo"</string>
+    <string name="text_3181f396575483c5" formatted="false">"O dispositivo remoto não oferece suporte para silenciar o som local"</string>
+    <string name="text_1d7d54645c557c28" formatted="false">"Não foi possível alterar o som do dispositivo remoto"</string>
 </resources>

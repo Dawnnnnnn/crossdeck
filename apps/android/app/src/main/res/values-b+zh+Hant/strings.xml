@@ -602,4 +602,8 @@
     <string name="text_f04af0dcf3967980" formatted="false">"已啟用背景保活（{0} 條轉發執行中）"</string>
     <string name="text_57693fb17ecf58ea" formatted="false">"斷開連接埠轉發連線？"</string>
     <string name="text_7e0e8c6a4c3edc2e" formatted="false">"斷開後將停止所有本機連接埠監聽並返回首頁"</string>
+    <string name="text_debf36fd5bb17b71" formatted="false">"被控端外放"</string>
+    <string name="text_595d7f6281217a39" formatted="false">"被控端靜音"</string>
+    <string name="text_3181f396575483c5" formatted="false">"被控端目前不支援控制外放聲音"</string>
+    <string name="text_1d7d54645c557c28" formatted="false">"切換被控端外放聲音失敗"</string>
 </resources>

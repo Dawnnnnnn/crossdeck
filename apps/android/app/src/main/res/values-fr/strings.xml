@@ -602,4 +602,8 @@
     <string name="text_f04af0dcf3967980" formatted="false">"Maintien en arrière-plan activé ({0} redirections actives)"</string>
     <string name="text_57693fb17ecf58ea" formatted="false">"Déconnecter la redirection de port ?"</string>
     <string name="text_7e0e8c6a4c3edc2e" formatted="false">"La déconnexion arrêtera toutes les écoutes de ports locaux et reviendra à l\'accueil"</string>
+    <string name="text_debf36fd5bb17b71" formatted="false">"Son distant"</string>
+    <string name="text_595d7f6281217a39" formatted="false">"Distant muet"</string>
+    <string name="text_3181f396575483c5" formatted="false">"L’appareil distant ne prend pas en charge la coupure de son locale"</string>
+    <string name="text_1d7d54645c557c28" formatted="false">"Impossible de modifier le son de l’appareil distant"</string>
 </resources>

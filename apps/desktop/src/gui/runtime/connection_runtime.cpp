@@ -371,6 +371,7 @@ void GuiRuntime::HandleServerControllerDisconnected(
   }
 
   bool has_connected_controller = false;
+  bool reset_host_audio = false;
   std::string remaining_controller_id;
   {
     std::unique_lock lock(connection_status_mutex_);
@@ -419,10 +420,17 @@ void GuiRuntime::HandleServerControllerDisconnected(
       // Serialize recovery with privacy admission on a concurrent reconnect.
       privacy_.Disconnected();
       if (managed_host_frontend_) privacy_.CaptureChanged(false);
+      ResetRemoteHostAudioOverride(/*refresh_capture=*/false);
+      reset_host_audio = true;
     } else if (!privacy_sessions_.HasInteractiveControllers()) {
       privacy_.Disconnected();
       if (managed_host_frontend_) privacy_.CaptureChanged(false);
+      ResetRemoteHostAudioOverride(/*refresh_capture=*/false);
+      reset_host_audio = true;
     }
+  }
+  if (reset_host_audio) {
+    RefreshHostSpeakerCaptureOptions();
   }
   clipboard_.ForgetWeb(remote_id);
   ReleaseIncomingMicrophone(remote_id);

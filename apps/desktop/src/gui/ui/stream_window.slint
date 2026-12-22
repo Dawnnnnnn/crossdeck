@@ -80,6 +80,11 @@ export global StreamStrings {
     in-out property <string> enable-view-only: "Turn on view-only mode";
     in-out property <string> resume-control: "Resume control";
     in-out property <string> audio: "Play audio";
+    in-out property <string> receive-remote-audio: "Receive remote audio";
+    in-out property <string> host-local-audio: "Play sound on remote device";
+    in-out property <string> host-local-audio-on: "Remote speaker on";
+    in-out property <string> host-local-audio-muted: "Remote speaker muted";
+    in-out property <string> host-audio-mute-failed: "Could not change remote speaker state";
     in-out property <string> clipboard-enable: "Turn on clipboard sync for this device";
     in-out property <string> clipboard-disable: "Turn off clipboard sync";
     in-out property <string> clipboard-global-off: "Turn on clipboard sync in Settings first";
@@ -1488,6 +1493,9 @@ export component StreamWindow inherits Window {
     private property <length> remote-drag-x;
     private property <length> remote-drag-y;
     in property <bool> audio-enabled: true;
+    in property <bool> host-audio-mute-supported: false;
+    in property <bool> host-audio-muted: false;
+    in property <bool> host-audio-mute-failed: false;
     in property <bool> microphone-visible;
     in property <bool> microphone-active;
     in property <bool> microphone-pending;
@@ -1618,6 +1626,7 @@ export component StreamWindow inherits Window {
     callback toggle-mouse-control;
     callback toggle-privacy;
     callback toggle-audio;
+    callback toggle-host-audio;
     in property <bool> clipboard-globally-enabled: true;
     in property <bool> clipboard-enabled: true;
     in property <string> clipboard-save-error;
@@ -1735,6 +1744,19 @@ export component StreamWindow inherits Window {
     private property <length> shortcut-menu-x: clamp(control.x + shortcut-button.x, 4px, video.width - root.shortcut-menu-width - 4px);
     private property <length> shortcut-menu-y: root.control-panel-y(root.shortcut-menu-height);
     changed shortcuts-enabled => { if !root.shortcuts-enabled { root.shortcut-menu-open = false; } }
+    private property <bool> audio-menu-open: false;
+    changed host-audio-mute-supported => {
+        if !root.host-audio-mute-supported { root.audio-menu-open = false; }
+    }
+    private property <length> audio-menu-width:
+        min(audio-menu-probe.content-width, max(0px, video.width - 8px));
+    private property <length> audio-menu-height:
+        20px + 30px + 6px + 30px
+        + (root.host-audio-mute-failed ? 6px + audio-menu-probe.error-height : 0px);
+    private property <length> audio-menu-x:
+        min(max(4px, control.x + audio-button.x + (audio-button.width - root.audio-menu-width) / 2),
+            max(4px, video.width - root.audio-menu-width - 4px));
+    private property <length> audio-menu-y: root.control-panel-y(root.audio-menu-height);
     in-out property <bool> video-menu-open: false;
     changed video-menu-open => { if !self.video-menu-open { root.commit-input-sensitivity(); } }
     private property <length> video-menu-width: min(320px, video.width - 8px);
@@ -1752,7 +1774,7 @@ export component StreamWindow inherits Window {
     private property <bool> disconnect-menu-open: false;
     private property <bool> lock-selected: root.manual-disconnect-lock && lock-option.checked;
     changed disconnect-menu-open => {
-        if root.disconnect-menu-open || (root.window-active && !root.modal-visible && !root.video-menu-open) {
+        if root.disconnect-menu-open || (root.window-active && !root.modal-visible && !root.video-menu-open && !root.audio-menu-open) {
             input-focus-timer.running = true;
             input-focus-timer.restart();
         }
@@ -1768,7 +1790,7 @@ export component StreamWindow inherits Window {
         video.width - root.disconnect-menu-width - 4px);
     private property <length> disconnect-menu-y: root.control-panel-y(root.disconnect-menu-height);
     private property <bool> control-menu-open:
-        root.shortcut-menu-open || root.video-menu-open || root.disconnect-menu-open;
+        root.shortcut-menu-open || root.audio-menu-open || root.video-menu-open || root.disconnect-menu-open;
     out property <bool> local-input-active: root.modal-visible || root.control-menu-open;
     changed control-menu-open => {
         root.keyboard-focus-changed(!root.control-menu-open && !root.modal-visible && input-focus.has-focus);
@@ -1937,6 +1959,7 @@ export component StreamWindow inherits Window {
 
     function close-control-menus() {
         root.shortcut-menu-open = false;
+        root.audio-menu-open = false;
         root.video-menu-open = false;
         root.disconnect-menu-open = false;
     }
@@ -2149,6 +2172,9 @@ export component StreamWindow inherits Window {
         let over-shortcut-menu = root.shortcut-menu-open
             && pointer-x >= root.shortcut-menu-x && pointer-x <= root.shortcut-menu-x + root.shortcut-menu-width
             && pointer-y >= root.shortcut-menu-y && pointer-y <= root.shortcut-menu-y + root.shortcut-menu-height;
+        let over-audio-menu = root.audio-menu-open
+            && pointer-x >= root.audio-menu-x && pointer-x <= root.audio-menu-x + root.audio-menu-width
+            && pointer-y >= root.audio-menu-y && pointer-y <= root.audio-menu-y + root.audio-menu-height;
         let over-video-menu = root.video-menu-open
             && pointer-x >= root.video-menu-x && pointer-x <= root.video-menu-x + root.video-menu-width
             && pointer-y >= root.video-menu-y && pointer-y <= root.video-menu-y + root.video-menu-height;
@@ -2165,7 +2191,7 @@ export component StreamWindow inherits Window {
             && pointer-y >= remote-app-status-card.y
             && pointer-y <= remote-app-status-card.y + remote-app-status-card.height;
         return over-control || over-stats || over-shortcut-menu
-            || over-video-menu || over-disconnect-menu || over-file-panel
+            || over-audio-menu || over-video-menu || over-disconnect-menu || over-file-panel
             || over-remote-app-status;
     }
 
@@ -2305,7 +2331,7 @@ export component StreamWindow inherits Window {
                                 if event.text == Key.Escape { root.cancel-session-unlock(); }
                             } else if root.privacy-unlock-visible { root.dismiss-privacy-unlock(); } else { root.dismiss-remote-update(); }
                         }
-                    } else if root.shortcut-menu-open && event.text == Key.Escape {
+                    } else if (root.shortcut-menu-open || root.audio-menu-open) && event.text == Key.Escape {
                         root.close-control-menus();
                     } else if !root.keyboard-pointer-inside() {
                         return reject;
@@ -2532,9 +2558,28 @@ export component StreamWindow inherits Window {
                     action-enabled: root.control-expanded;
                     x: game-button.x + root.control-game-width;
                     y: (parent.height - self.height) / 2;
-                    icon: FontAwesomeIcons.volume-high; slashed: !root.audio-enabled;
-                    tooltip: root.audio-enabled ? StreamStrings.mute : StreamStrings.audio;
-                    clicked => { root.close-control-menus(); root.toggle-audio(); }
+                    icon: FontAwesomeIcons.volume-high;
+                    slashed: !root.audio-enabled;
+                    selected: root.audio-menu-open;
+                    tooltip: !root.host-audio-mute-supported
+                        ? (root.audio-enabled ? StreamStrings.mute : StreamStrings.audio)
+                        : (root.audio-enabled ? StreamStrings.receive-remote-audio : StreamStrings.mute)
+                            + " · "
+                            + (root.host-audio-muted ? StreamStrings.host-local-audio-muted : StreamStrings.host-local-audio-on);
+                    accessible-role: button;
+                    accessible-label: self.tooltip;
+                    accessible-expanded: root.audio-menu-open;
+                    accessible-action-default => { if self.action-enabled { self.clicked(); } }
+                    clicked => {
+                        if root.host-audio-mute-supported {
+                            let open = !root.audio-menu-open;
+                            root.close-control-menus();
+                            root.audio-menu-open = open;
+                        } else {
+                            root.close-control-menus();
+                            root.toggle-audio();
+                        }
+                    }
                 }
                 microphone-button := ControlBarButton {
                     reveal-progress: root.control-content-progress;
@@ -3391,6 +3436,127 @@ export component StreamWindow inherits Window {
                             scroll-event(event) => { accept }
                             clicked => { row.choose(); }
                         }
+                    }
+                }
+            }
+            audio-menu-probe := Rectangle {
+                visible: false;
+                accessible-role: none;
+                out property <length> content-width: clamp(
+                    max(receive-audio-probe.preferred-width, host-audio-probe.preferred-width) + 76px,
+                    220px, min(300px, max(220px, video.width - 8px)));
+                out property <length> error-height: max(16px, audio-error-probe.preferred-height);
+                receive-audio-probe := Text {
+                    accessible-role: none;
+                    text: StreamStrings.receive-remote-audio;
+                    font-size: ImGuiFontStyle.body;
+                }
+                host-audio-probe := Text {
+                    accessible-role: none;
+                    text: StreamStrings.host-local-audio;
+                    font-size: ImGuiFontStyle.body;
+                }
+                audio-error-probe := Text {
+                    accessible-role: none;
+                    width: max(1px, min(parent.content-width, max(80px, video.width - 8px)) - 20px);
+                    text: StreamStrings.host-audio-mute-failed;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+            }
+            if root.audio-menu-open && root.host-audio-mute-supported: StreamControlSurface {
+                x: root.audio-menu-x; y: root.audio-menu-y;
+                width: root.audio-menu-width; height: root.audio-menu-height;
+                z: 11;
+                TouchArea { mouse-cursor: default; scroll-event(event) => { accept } }
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 6px;
+                    Rectangle {
+                        height: 30px;
+                        border-radius: UiRadius.control;
+                        background: receive-audio-touch.pressed ? ControlStyle.pressed
+                            : receive-audio-touch.has-hover ? ControlStyle.hover : transparent;
+                        accessible-role: checkbox;
+                        accessible-label: StreamStrings.receive-remote-audio;
+                        accessible-checkable: true;
+                        accessible-checked: root.audio-enabled;
+                        accessible-action-default => { root.toggle-audio(); }
+                        receive-audio-touch := TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            scroll-event(event) => { accept }
+                            clicked => { root.toggle-audio(); }
+                        }
+                        HorizontalLayout {
+                            padding-left: 6px; padding-right: 4px; spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text: StreamStrings.receive-remote-audio;
+                                color: UiTheme.text;
+                                font-size: ImGuiFontStyle.body;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                accessible-role: none;
+                            }
+                            Rectangle {
+                                width: 36px; height: parent.height; horizontal-stretch: 0;
+                                ToggleSwitch {
+                                    x: 0px; y: (parent.height - self.height) / 2;
+                                    checked: root.audio-enabled;
+                                    toggle-on-click: false;
+                                    clicked => { root.toggle-audio(); }
+                                }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        height: 30px;
+                        border-radius: UiRadius.control;
+                        background: root.view-only ? transparent
+                            : host-audio-touch.pressed ? ControlStyle.pressed
+                            : host-audio-touch.has-hover ? ControlStyle.hover : transparent;
+                        accessible-role: checkbox;
+                        accessible-label: StreamStrings.host-local-audio;
+                        accessible-checkable: true;
+                        accessible-checked: !root.host-audio-muted;
+                        accessible-enabled: !root.view-only;
+                        accessible-action-default => { if !root.view-only { root.toggle-host-audio(); } }
+                        host-audio-touch := TouchArea {
+                            enabled: !root.view-only;
+                            mouse-cursor: !root.view-only ? MouseCursor.pointer : default;
+                            scroll-event(event) => { accept }
+                            clicked => { if !root.view-only { root.toggle-host-audio(); } }
+                        }
+                        HorizontalLayout {
+                            padding-left: 6px; padding-right: 4px; spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text: StreamStrings.host-local-audio;
+                                color: root.view-only ? UiTheme.disabled-text : UiTheme.text;
+                                font-size: ImGuiFontStyle.body;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                accessible-role: none;
+                            }
+                            Rectangle {
+                                width: 36px; height: parent.height; horizontal-stretch: 0;
+                                ToggleSwitch {
+                                    x: 0px; y: (parent.height - self.height) / 2;
+                                    checked: !root.host-audio-muted;
+                                    enabled: !root.view-only;
+                                    toggle-on-click: false;
+                                    clicked => { if !root.view-only { root.toggle-host-audio(); } }
+                                }
+                            }
+                        }
+                    }
+                    if root.host-audio-mute-failed: Text {
+                        text: StreamStrings.host-audio-mute-failed;
+                        color: UiTheme.danger-text;
+                        font-size: 11px;
+                        wrap: word-wrap;
                     }
                 }
             }

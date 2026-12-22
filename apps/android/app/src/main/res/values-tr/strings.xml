@@ -602,4 +602,8 @@
     <string name="text_f04af0dcf3967980" formatted="false">"Arka plan bağlantısı etkin ({0} yönlendirme etkin)"</string>
     <string name="text_57693fb17ecf58ea" formatted="false">"Port yönlendirme bağlantısı kesilsin mi?"</string>
     <string name="text_7e0e8c6a4c3edc2e" formatted="false">"Bağlantı kesildiğinde tüm yerel port dinleyicileri durdurulur ve ana ekrana dönülür"</string>
+    <string name="text_debf36fd5bb17b71" formatted="false">"Uzak ses"</string>
+    <string name="text_595d7f6281217a39" formatted="false">"Uzak sessiz"</string>
+    <string name="text_3181f396575483c5" formatted="false">"Uzak cihaz yerel hoparlörü sessize almayı desteklemiyor"</string>
+    <string name="text_1d7d54645c557c28" formatted="false">"Uzak cihazın ses durumu değiştirilemedi"</string>
 </resources>

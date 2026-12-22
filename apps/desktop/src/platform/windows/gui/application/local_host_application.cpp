@@ -63,6 +63,16 @@ std::optional<std::pair<std::string, std::string>> RelayFailure(
                        {"id", request["id"]}, {"ok", false}, {"error", "disconnected"}};
       return std::pair{stream, reply.dump()};
     }
+  } else if ((stream == kControlStream || stream == kWebControlStream) && size <= 65536 &&
+             std::string_view(data, size).find("host_audio_command") != std::string_view::npos) {
+    const auto request = ParseBoundedJson(std::string_view(data, size));
+    if (request.is_object() &&
+        request.value("type", Json{}) == static_cast<int>(ControlType::host_audio_command)) {
+      RemoteAction reply{};
+      reply.type = ControlType::host_audio_status;
+      reply.has = {false, false, 0, true, "unavailable"};
+      return std::pair{stream, reply.to_json()};
+    }
   }
   return {};
 }
@@ -162,9 +172,11 @@ bool GuiRuntime::ForwardUserSessionData(const std::string& id,
   }
   const bool host_info = type == static_cast<int>(ControlType::host_infomation);
   const bool preview = type == "deskhub_preview";
+  const bool host_audio = type == static_cast<int>(ControlType::host_audio_command);
   const bool user_control = type == "file_browser" ||
       (stream == control_data_label_ && type == static_cast<int>(ControlType::microphone_request)) ||
-      type == static_cast<int>(ControlType::privacy_command);
+      type == static_cast<int>(ControlType::privacy_command) ||
+      host_audio;
   const bool audio = type == static_cast<int>(ControlType::audio_capture) &&
       action.contains("audio_capture") && action.at("audio_capture").is_boolean();
   uint64_t epoch = 0;
@@ -188,6 +200,16 @@ bool GuiRuntime::ForwardUserSessionData(const std::string& id,
     connected_at = found->second.value("connected_at", int64_t{0});
     if (host_info) found->second["host_info"] = action;
     if (preview) found->second["preview"] = action;
+  }
+  if (host_audio && (!local_gui_ready_ || !local_host_)) {
+    RemoteAction reply{};
+    reply.type = ControlType::host_audio_status;
+    reply.has = {false, false, 0, true, "unavailable"};
+    const auto payload = reply.to_json();
+    if (!payload.empty()) {
+      SendControllerData(id, payload.data(), payload.size(), stream.c_str());
+    }
+    return true;
   }
   if (local_gui_ready_ && local_host_ &&
       (user_stream || user_control || host_info || preview || audio)) {

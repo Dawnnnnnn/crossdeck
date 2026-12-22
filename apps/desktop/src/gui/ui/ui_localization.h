@@ -502,6 +502,11 @@ inline int ApplyStreamWindowStrings(
   strings.set_priority_balanced(
       Text(localization::video_priority_balanced[language]));
   strings.set_audio(Text(localization::audio_capture[language]));
+  strings.set_receive_remote_audio(Text(localization::Literal("接收远程声音", language)));
+  strings.set_host_local_audio(Text(localization::Literal("被控端外放声音", language)));
+  strings.set_host_local_audio_on(Text(localization::Literal("被控端外放已开启", language)));
+  strings.set_host_local_audio_muted(Text(localization::Literal("被控端已静音", language)));
+  strings.set_host_audio_mute_failed(Text(localization::Literal("切换被控端外放声音失败", language)));
   strings.set_clipboard_enable(Text(localization::clipboard_enable[language]));
   strings.set_clipboard_disable(Text(localization::clipboard_disable[language]));
   strings.set_clipboard_global_off(Text(localization::Literal("请先在设置中开启剪贴板同步", language)));

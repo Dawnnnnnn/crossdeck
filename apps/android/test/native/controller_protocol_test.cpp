@@ -36,4 +36,11 @@ int main() {
   stats.rtt_ms = -1; stats.srtp_active = false;
   json = android_controller::NetworkReport(stats, MiniRtcTraversalUnknown);
   assert(json.at("mode") == 2 && json.at("srtp") == false && json.at("rtt") == -1);
+  for (bool mute : {true, false}) {
+    const auto message = android_controller::HostAudioCommandMessage(mute, 17);
+    assert(!message.empty());
+    RemoteAction desktop{};
+    assert(desktop.from_json(message) && desktop.type == host_audio_command);
+    assert(desktop.hac.mute_local_output == mute && desktop.hac.request_id == 17);
+  }
 }

@@ -1101,7 +1101,7 @@ void SessionDeviceManager::RefreshIdleDisplays() {
 void SessionDeviceManager::UpdateSpeakerCaptureOptions(const std::vector<std::string>& controllers) {
   SpeakerCaptureController::Options options;
   options.mute_local_output = !owner_.unattended_host_ && SpeakerCapturer::SupportsMutedOutput() &&
-      owner_.config_center_->IsMuteLocalAudio() && owner_.preview_subscriptions_.WantsAudio(controllers);
+      owner_.EffectiveMuteLocalAudio() && owner_.preview_subscriptions_.WantsAudio(controllers);
 #ifdef _WIN32
   options.capture_all_outputs = owner_.config_center_->IsCaptureAllAudioOutputsEnabled();
 #endif

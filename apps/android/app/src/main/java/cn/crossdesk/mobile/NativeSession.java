@@ -41,6 +41,7 @@ final class NativeSession implements AutoCloseable {
         default void controlFeedback(String message) { }
         default void disconnectLockChanged() { }
         default void microphoneChanged() { }
+        default void hostAudioChanged() { }
         default void windowsUnlockChanged() { }
         default void privacyChanged() { }
         default void portForwardChanged() { }
@@ -104,6 +105,15 @@ final class NativeSession implements AutoCloseable {
     private volatile int portForwardVersion;
     private volatile JSONObject portForwardSnapshot = new JSONObject();
     private boolean portForwardAutoStarted;
+    private volatile boolean supportsRemoteHostAudioMute;
+    private volatile boolean hostLocalAudioMuted;
+    private volatile boolean hostAudioMuteFailed;
+    private boolean hostAudioStatusReceived;
+    private long hostAudioStatusRevision;
+    private long nextHostAudioRequestId;
+    boolean supportsRemoteHostAudioMute() { return supportsRemoteHostAudioMute; }
+    boolean isHostLocalAudioMuted() { return hostLocalAudioMuted; }
+    boolean isHostAudioMuteFailed() { return hostAudioMuteFailed; }
     String serverKey() { return scope; }
     String remoteId() { return remote; }
     boolean isTunnelOnly() { return tunnelOnly; }
@@ -149,6 +159,7 @@ final class NativeSession implements AutoCloseable {
             listener.windowsUnlockChanged();
         }
         listener.disconnectLockChanged();
+        listener.hostAudioChanged();
     }
     void setUnlockForeground(boolean foreground) {
         unlockForeground = foreground;
@@ -663,6 +674,19 @@ final class NativeSession implements AutoCloseable {
                             supportsMicrophone = info.optBoolean("supports_microphone");
                             windowsMicrophone = "windows".equals(info.optString("platform"));
                             if (!supportsMicrophone && microphonePending()) stopMicrophone();
+                            boolean hostAudioSupported = info.optBoolean("supports_remote_host_audio_mute", false);
+                            boolean hostAudioMuted = info.optBoolean("host_local_audio_muted", false);
+                            supportsRemoteHostAudioMute = hostAudioSupported;
+                            if (!hostAudioSupported) {
+                                hostLocalAudioMuted = false;
+                                hostAudioMuteFailed = false;
+                                hostAudioStatusReceived = false;
+                                hostAudioStatusRevision = 0;
+                            } else if (!hostAudioStatusReceived) {
+                                hostLocalAudioMuted = hostAudioMuted;
+                                hostAudioMuteFailed = false;
+                            }
+                            listener.hostAudioChanged();
                             listener.portForwardChanged();
                             if (supportsPortForward && portForwardAllowed && !viewOnly && !fileTransferOnly && !portForwardAutoStarted) {
                                 portForwardAutoStarted = true;
@@ -671,6 +695,30 @@ final class NativeSession implements AutoCloseable {
                         }
                         if (event.optInt("type", -1) == 23) {
                             completeDisconnectLock(event.optLong("request_id"), event.optBoolean("accepted"));
+                            return;
+                        }
+                        if (event.optInt("type", -1) == 25) {
+                            JSONObject status = event.optJSONObject("host_audio_status");
+                            if (status != null) {
+                                long revision = status.optLong("revision", 0);
+                                if (revision >= 0 && revision <= 0xffffffffL &&
+                                        (!hostAudioStatusReceived || (int)(revision - hostAudioStatusRevision) >= 0)) {
+                                    boolean supported = status.optBoolean("supported", false);
+                                    boolean mutedValue = supported && status.optBoolean("muted", false);
+                                    boolean failed = status.optBoolean("failed", false);
+                                    supportsRemoteHostAudioMute = supported;
+                                    hostLocalAudioMuted = mutedValue;
+                                    hostAudioMuteFailed = failed;
+                                    hostAudioStatusRevision = revision;
+                                    hostAudioStatusReceived = true;
+                                    listener.hostAudioChanged();
+                                    if (failed) {
+                                        listener.controlFeedback(L10n.tr(supported
+                                                ? "切换被控端外放声音失败"
+                                                : "被控端当前不支持控制外放声音"));
+                                    }
+                                }
+                            }
                             return;
                         }
                         if(event.optInt("type",-1)==10){
@@ -858,6 +906,31 @@ final class NativeSession implements AutoCloseable {
     }
     void lockPrivacy() { sendPrivacy(true); }
     void togglePrivacy() { sendPrivacy(false); }
+    void toggleHostAudioMute() { sendHostAudioMute(!hostLocalAudioMuted); }
+    void sendHostAudioMute(boolean muteLocalOutput) {
+        if (closed || !connected) return;
+        if (viewOnly) {
+            listener.controlFeedback(L10n.tr("当前处于仅观看模式"));
+            return;
+        }
+        if (!supportsRemoteHostAudioMute) {
+            listener.controlFeedback(L10n.tr("被控端当前不支持控制外放声音"));
+            return;
+        }
+        nextHostAudioRequestId = nextHostAudioRequestId % 0xffffffffL + 1;
+        long requestId = nextHostAudioRequestId;
+        hostAudioMuteFailed = false;
+        listener.hostAudioChanged();
+        execute(() -> {
+            if (closed || !connected || viewOnly || !nHostAudioMute(handle, muteLocalOutput, requestId)) {
+                ui(() -> {
+                    hostAudioMuteFailed = true;
+                    listener.hostAudioChanged();
+                    listener.controlFeedback(L10n.tr("切换被控端外放声音失败"));
+                });
+            }
+        });
+    }
     private void sendPrivacy(boolean lock) {
         if (viewOnly || closed || !connected) return;
         boolean enable=!privacyScreen.active();
@@ -1106,6 +1179,7 @@ final class NativeSession implements AutoCloseable {
     private static native boolean nClipboard(long handle, byte[] data);
     private static native boolean nSecureAttention(long handle);
     private static native boolean nPrivacy(long handle,int flag,boolean blockLocalInput);
+    private static native boolean nHostAudioMute(long handle, boolean muteLocalOutput, long requestId);
     private static native void nFileDirectory(long handle,String directory);
     private static native boolean nSendFile(long handle,String path,byte[] name);
     private static native void nFileBrowser(long handle, byte[] bytes, boolean incoming, boolean supported);

@@ -602,4 +602,8 @@
     <string name="text_f04af0dcf3967980" formatted="false">"Background keep-alive enabled ({0} forwarding rules active)"</string>
     <string name="text_57693fb17ecf58ea" formatted="false">"Disconnect port forwarding?"</string>
     <string name="text_7e0e8c6a4c3edc2e" formatted="false">"Disconnecting will stop all local port listeners and return to the home screen"</string>
+    <string name="text_debf36fd5bb17b71" formatted="false">"Remote sound"</string>
+    <string name="text_595d7f6281217a39" formatted="false">"Remote muted"</string>
+    <string name="text_3181f396575483c5" formatted="false">"The remote device does not support muting its local speaker"</string>
+    <string name="text_1d7d54645c557c28" formatted="false">"Could not change remote speaker state"</string>
 </resources>
