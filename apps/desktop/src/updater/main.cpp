@@ -3,10 +3,15 @@
 #include "platform/single_instance.h"
 
 #include <nlohmann/json.hpp>
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <future>
 #include <iostream>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <thread>
 #ifdef _WIN32
 #include <windows.h>
@@ -258,6 +263,315 @@ int Coordinate(const fs::path& job) {
   }
   return success ? 0 : 1;
 }
+
+#ifdef _WIN32
+struct ServiceUpdateOptions {
+  fs::path job;
+  fs::path application;
+  UpdateMirror mirror = UpdateMirror::Auto;
+  bool restart_interactive = false;
+  std::uint32_t restart_session_id = 0xFFFFFFFFu;
+};
+
+bool ParseStrictUint32(std::string_view text, std::uint32_t* out) {
+  if (!out || text.empty() || text.size() > 10) return false;
+  std::uint64_t value = 0;
+  for (char c : text) {
+    if (c < '0' || c > '9') return false;
+    value = value * 10 + static_cast<std::uint64_t>(c - '0');
+    if (value > 0xFFFFFFFFULL) return false;
+  }
+  *out = static_cast<std::uint32_t>(value);
+  return true;
+}
+
+bool ParseServiceUpdateArgs(const std::vector<std::string>& args,
+                            ServiceUpdateOptions* options) {
+  if (!options || args.size() < 4 || args.size() > 7 || args[1] != "--service-update") {
+    return false;
+  }
+  ServiceUpdateOptions parsed;
+  parsed.job = fs::u8path(args[2]);
+  parsed.application = fs::u8path(args[3]);
+  if (!parsed.job.is_absolute() || fs::is_symlink(parsed.job) || !fs::is_directory(parsed.job) ||
+      !parsed.application.is_absolute() || fs::is_symlink(parsed.application)) {
+    return false;
+  }
+
+  bool seen_mirror = false;
+  bool seen_mode = false;
+  bool seen_session = false;
+  for (std::size_t i = 4; i < args.size(); ++i) {
+    const std::string_view arg(args[i]);
+    constexpr std::string_view kMirrorPrefix = "--mirror=";
+    constexpr std::string_view kModePrefix = "--restart-mode=";
+    constexpr std::string_view kSessionPrefix = "--restart-session=";
+    if (arg.rfind(kMirrorPrefix, 0) == 0) {
+      if (seen_mirror) return false;
+      seen_mirror = true;
+      const auto parsed_mirror = TryParseUpdateMirror(arg.substr(kMirrorPrefix.size()));
+      if (!parsed_mirror) return false;
+      parsed.mirror = *parsed_mirror;
+    } else if (arg.rfind(kModePrefix, 0) == 0) {
+      if (seen_mode) return false;
+      seen_mode = true;
+      const auto mode = arg.substr(kModePrefix.size());
+      if (mode == "service") {
+        parsed.restart_interactive = false;
+      } else if (mode == "interactive") {
+        parsed.restart_interactive = true;
+      } else {
+        return false;
+      }
+    } else if (arg.rfind(kSessionPrefix, 0) == 0) {
+      if (seen_session) return false;
+      seen_session = true;
+      if (!ParseStrictUint32(arg.substr(kSessionPrefix.size()), &parsed.restart_session_id)) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  *options = std::move(parsed);
+  return true;
+}
+
+void WriteServiceUpdateStatus(const fs::path& job,
+                              const std::string& stage,
+                              int progress,
+                              const std::string& current_version,
+                              const std::string& target_version,
+                              int estimated_restart_seconds,
+                              const std::string& error_code = {},
+                              const std::string& reason = {}) {
+  try {
+    const nlohmann::json payload = {
+        {"stage", stage},
+        {"progress", (std::max)(0, (std::min)(100, progress))},
+        {"current_version", current_version},
+        {"target_version", target_version},
+        {"estimated_restart_seconds", (std::max)(0, estimated_restart_seconds)},
+        {"error_code", error_code},
+        {"reason", reason},
+    };
+    const fs::path temp = job / "status.json.tmp";
+    const fs::path target = job / "status.json";
+    WriteText(temp, payload.dump());
+    MoveFileExW(temp.c_str(), target.c_str(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+  } catch (const std::exception&) {}
+}
+
+int ServiceUpdate(const ServiceUpdateOptions& options) {
+  if (!IsPrivileged() || !OwnedJobDirectory(options.job) ||
+      !SupportedInstallation(options.application)) {
+    return 2;
+  }
+
+  const std::string current_version = CurrentUpdateVersion();
+  std::string target_version;
+  int result = 1;
+  bool service_stopped = false;
+  bool restore_services = false;
+  fs::path staged_package;
+  fs::path partial_package;
+
+  try {
+    auto pinned = PinHelper(ExecutablePath());
+    std::unique_ptr<MaintenanceLock> maintenance;
+    try {
+      maintenance = std::make_unique<MaintenanceLock>(options.application);
+    } catch (const std::exception& lock_error) {
+      WriteServiceUpdateStatus(options.job, "failed", 0, current_version, "", 0,
+                               "already_running", lock_error.what());
+      return 1;
+    }
+
+    const std::string platform = PlatformKey(options.application);
+    if (platform.empty() || platform.find("portable") != std::string::npos) {
+      WriteServiceUpdateStatus(options.job, "failed", 0, current_version, "", 0,
+                               "unsupported_platform", "Unsupported Windows platform key");
+      return 1;
+    }
+
+    WriteServiceUpdateStatus(options.job, "checking", 0, current_version, "", 0);
+    if (fs::exists(options.job / "cancel")) {
+      WriteServiceUpdateStatus(options.job, "failed", 0, current_version, "", 0,
+                               "cancelled", "Update cancelled before manifest check");
+      return 1;
+    }
+
+    std::atomic<bool> cancel_flag{false};
+    std::atomic<bool> watcher_stop{false};
+    std::atomic<int> download_progress{0};
+    std::atomic<bool> publish_download{false};
+
+    std::thread watcher([&] {
+      int last_published = -1;
+      while (!watcher_stop.load()) {
+        if (fs::exists(options.job / "cancel")) {
+          cancel_flag.store(true);
+        }
+        if (publish_download.load()) {
+          const int pct = (std::max)(0, (std::min)(99, download_progress.load()));
+          if (pct != last_published) {
+            last_published = pct;
+            WriteServiceUpdateStatus(options.job, "downloading", pct, current_version,
+                                     target_version, 0);
+          }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      }
+    });
+
+    struct WatcherJoiner {
+      std::atomic<bool>& stop;
+      std::thread& thread;
+      ~WatcherJoiner() {
+        stop.store(true);
+        if (thread.joinable()) thread.join();
+      }
+    } watcher_guard{watcher_stop, watcher};
+
+    // Zero-Trust: fetch strictly from hardcoded official channel + Ed25519 verify.
+    const auto checked = FetchOfficialSignedUpdate(
+        platform, current_version, {}, options.mirror, std::nullopt, &cancel_flag);
+    if (cancel_flag.load()) {
+      WriteServiceUpdateStatus(options.job, "failed", 0, current_version, "", 0,
+                               "cancelled", "Update cancelled");
+      return 1;
+    }
+    if (checked.status == OfficialManifestCheck::Status::UpToDate) {
+      WriteServiceUpdateStatus(options.job, "up_to_date", 100, current_version,
+                               checked.latest_version, 0);
+      WriteText(options.job / "result.json",
+                nlohmann::json{{"success", true}, {"up_to_date", true},
+                               {"version", checked.latest_version}}
+                    .dump(2));
+      return 0;
+    }
+    if (checked.status != OfficialManifestCheck::Status::UpdateAvailable ||
+        !checked.artifact.has_value()) {
+      WriteServiceUpdateStatus(
+          options.job, "failed", 0, current_version, "", 0,
+          checked.error_code.empty() ? "manifest_check_failed" : checked.error_code,
+          checked.error_message);
+      return 1;
+    }
+
+    const Artifact artifact = *checked.artifact;
+    target_version = artifact.version;
+    staged_package = options.job / artifact.filename;
+    partial_package = options.job / (artifact.filename + ".partial");
+
+    WriteServiceUpdateStatus(options.job, "downloading", 0, current_version, target_version, 0);
+    publish_download.store(true);
+    DownloadPackage(artifact, partial_package, download_progress, cancel_flag, {},
+                    options.mirror, checked.effective_mirror);
+    publish_download.store(false);
+
+    if (cancel_flag.load()) {
+      WriteServiceUpdateStatus(options.job, "failed", 0, current_version, target_version, 0,
+                               "cancelled", "Update cancelled");
+      std::error_code ignored;
+      fs::remove(partial_package, ignored);
+      return 1;
+    }
+
+    WriteServiceUpdateStatus(options.job, "verifying", 100, current_version, target_version, 0);
+    VerifyPackage(partial_package, artifact);
+    if (!MoveFileExW(partial_package.c_str(), staged_package.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      throw std::runtime_error("Cannot finalize verified service update package");
+    }
+    VerifyPackage(staged_package, artifact);
+
+    if (cancel_flag.load() || fs::exists(options.job / "cancel")) {
+      WriteServiceUpdateStatus(options.job, "failed", 0, current_version, target_version, 0,
+                               "cancelled", "Update cancelled before install");
+      std::error_code ignored;
+      fs::remove(staged_package, ignored);
+      return 1;
+    }
+
+    // Stop watcher before restart grace so status writes remain strictly ordered.
+    watcher_stop.store(true);
+    if (watcher.joinable()) watcher.join();
+
+    // Notify host so it can flush `restarting` to remote controllers before exit.
+    WriteServiceUpdateStatus(options.job, "restarting", 100, current_version,
+                             target_version, 30);
+    const auto grace_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3500);
+    while (std::chrono::steady_clock::now() < grace_deadline) {
+      if (fs::exists(options.job / "cancel")) {
+        WriteServiceUpdateStatus(options.job, "failed", 0, current_version, target_version, 0,
+                                 "cancelled", "Update cancelled before restart");
+        std::error_code ignored;
+        fs::remove(staged_package, ignored);
+        return 1;
+      }
+      if (fs::exists(options.job / "restart-acked")) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    WriteServiceUpdateStatus(options.job, "installing", 100, current_version,
+                             target_version, 30);
+    service_stopped = true;
+    restore_services = true;
+    WaitForApplicationExit(options.application);
+    InstallPackage(staged_package, options.application);
+
+    std::error_code ignored;
+    fs::remove(staged_package, ignored);
+    staged_package.clear();
+    maintenance.reset();
+
+    RestoreServices();
+    restore_services = false;
+    if (options.restart_interactive) {
+      LaunchApplicationInConsoleSession(options.application, options.restart_session_id);
+    }
+
+    WriteServiceUpdateStatus(options.job, "idle", 100, target_version, target_version, 0);
+    try {
+      WriteText(options.job / "result.json",
+                nlohmann::json{{"success", true}, {"target_version", target_version}}.dump(2));
+    } catch (const std::exception&) {}
+    result = 0;
+  } catch (const FileInstallFailure& error) {
+    std::cerr << error.what() << '\n';
+    result = error.exit_code;
+    restore_services = service_stopped && (result != FileInstallFailure::restore_failed);
+    WriteServiceUpdateStatus(options.job, "failed", 0, current_version, target_version, 0,
+                             result == FileInstallFailure::restore_failed ? "restore_failed"
+                                                                          : "install_failed",
+                             error.what());
+  } catch (const ServiceUpgradeIncomplete& error) {
+    std::cerr << error.what() << '\n';
+    result = ServiceUpgradeIncomplete::exit_code;
+    restore_services = service_stopped;
+    WriteServiceUpdateStatus(options.job, "failed", 0, current_version, target_version, 0,
+                             "service_upgrade_incomplete", error.what());
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    restore_services = service_stopped;
+    const std::string msg = error.what();
+    const std::string code =
+        msg.find("cancelled") != std::string::npos ? "cancelled"
+        : msg.find("verification") != std::string::npos ? "verification_failed"
+                                                        : "service_update_failed";
+    WriteServiceUpdateStatus(options.job, "failed", 0, current_version, target_version, 0,
+                             code, msg);
+  }
+
+  std::error_code ignored;
+  if (!partial_package.empty()) fs::remove(partial_package, ignored);
+  if (!staged_package.empty()) fs::remove(staged_package, ignored);
+  if (restore_services) RestoreServices();
+  return result;
+}
+#endif
 }  // namespace
 }  // namespace crossdesk::updater
 
@@ -272,6 +586,11 @@ int main(int argc, char** argv) {
     for (int i = 0; i < count; ++i) args.push_back(fs::path(wide[i]).u8string());
     LocalFree(wide);
     (void)argc; (void)argv;
+    if (args.size() >= 4 && args[1] == "--service-update") {
+      ServiceUpdateOptions options;
+      if (!ParseServiceUpdateArgs(args, &options)) return 2;
+      return ServiceUpdate(options);
+    }
 #else
     for (int i = 0; i < argc; ++i) args.emplace_back(argv[i]);
 #endif

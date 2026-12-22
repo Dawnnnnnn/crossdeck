@@ -41,6 +41,7 @@ class WmfVideoEncoder final : public MediaCodec {
 
  private:
   int Init(const MediaCodecConfig& config, bool allow_cpu_amf);
+  bool ProbeSupport();
   class Impl;
   std::unique_ptr<Impl> impl_;
   EncoderResolutionSelector resolution_selector_;

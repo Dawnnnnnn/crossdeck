@@ -1546,6 +1546,14 @@ struct GuiApplication::StreamView {
   std::shared_ptr<slint::VectorModel<slint::SharedString>> resolution_model =
       std::make_shared<slint::VectorModel<slint::SharedString>>();
   DisplayResolutionInfo resolution_choices;
+  std::shared_ptr<slint::VectorModel<slint::SharedString>> dpi_model =
+      std::make_shared<slint::VectorModel<slint::SharedString>>();
+  std::vector<int> dpi_choices;
+  std::string dpi_choice_key;
+  int dpi_choice_display_id = -1;
+  int dpi_last_queried_display = -1;
+  bool remote_update_toast_dismissed = false;
+  RemoteUpdateStage remote_update_toast_stage = RemoteUpdateStage::idle;
   struct DisplayWindow {
     explicit DisplayWindow(std::shared_ptr<gui_detail::DisplayWindowFrame> frame)
         : frame(std::move(frame)), presenter(this->frame->renderer, this->frame->stream) {
@@ -1561,11 +1569,11 @@ struct GuiApplication::StreamView {
     FirstFrameRetry::Clock::time_point visible_since = FirstFrameRetry::Clock::now();
 #if defined(__APPLE__)
     bool titlebar_ready = false;
-    bool was_fullscreen = false;
-    std::chrono::steady_clock::time_point fullscreen_entered_at{};
-    std::chrono::steady_clock::time_point top_exit_overlay_until{};
 #elif defined(__linux__) && !defined(__OHOS__)
     WindowDragState drag;
+#endif
+#if defined(__APPLE__) || defined(_WIN32)
+    DisplayDirectScanoutPolicy direct_scanout_policy;
 #endif
     std::weak_ptr<const CapturedCursorImage> cursor_pixels;
     void* native_cursor_window = nullptr;
@@ -1576,10 +1584,8 @@ struct GuiApplication::StreamView {
       frame->visible = false;
       presenter.SetDirectScanoutAllowed(false);
       presenter.SetLowLatencyMode(false);
-#if defined(__APPLE__)
-      was_fullscreen = false;
-      fullscreen_entered_at = {};
-      top_exit_overlay_until = {};
+#if defined(__APPLE__) || defined(_WIN32)
+      direct_scanout_policy.Reset();
 #endif
       presenter.Detach();
       DetachCursor();
@@ -1652,10 +1658,12 @@ struct GuiApplication::StreamView {
   slint::SharedString titlebar_open_help;
   bool titlebar_can_open = false;
   int titlebar_selection = -1;
+  MacRawMouseCapture raw_mouse;
+#endif
+#if defined(__APPLE__) || defined(_WIN32)
   MainDirectScanoutPolicy direct_scanout_policy;
   std::chrono::steady_clock::time_point drop_error_until{};
   std::chrono::steady_clock::time_point last_metal_stats_sync{};
-  MacRawMouseCapture raw_mouse;
 #endif
   std::future<std::shared_ptr<unlock::SavedPassword>> unlock_lookup;
   std::string lookup_nonce;
@@ -1809,7 +1817,7 @@ struct GuiApplication::StreamView {
   }
 
   void ShowDropError(const slint::SharedString& message) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     drop_error_until =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(5500);
     presenter.SetDirectScanoutAllowed(false);
@@ -1818,13 +1826,16 @@ struct GuiApplication::StreamView {
   }
 
   void ResetPresentationModes() {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     direct_scanout_policy.Reset();
 #endif
     presenter.SetDirectScanoutAllowed(false);
     presenter.UpdateDirectScanoutStatsOverlay({});
     presenter.SetLowLatencyMode(false);
     for (auto& [_, display] : display_windows) {
+#if defined(__APPLE__) || defined(_WIN32)
+      display.direct_scanout_policy.Reset();
+#endif
       display.presenter.SetDirectScanoutAllowed(false);
       display.presenter.UpdateDirectScanoutStatsOverlay({});
       display.presenter.SetLowLatencyMode(false);
@@ -1844,53 +1855,53 @@ struct GuiApplication::StreamView {
     display.presenter.SetLowLatencyMode(display_ready && game_mode_enabled);
 
     bool direct_scanout = false;
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     const auto now = std::chrono::steady_clock::now();
-    constexpr auto kDisplayExitIntroDelay = std::chrono::milliseconds(3400);
-    constexpr auto kDisplayExitHoverReleaseDelay = std::chrono::milliseconds(500);
-    constexpr float kDisplayExitTopGuardPoints = 48.0f;
+    bool native_fullscreen = false;
+    bool native_active = false;
+    bool pointer_in_top_wake_zone = false;
+#if defined(__APPLE__)
     void* appkit_view = native.appkit_view();
-    const bool fullscreen =
-        display.window->get_fullscreen_enabled() &&
+    native_fullscreen =
         appkit_view != nullptr &&
         IsStreamWindowFullscreen(appkit_view) &&
         !IsStreamWindowFullscreenTransitioning(appkit_view);
-    if (!fullscreen) {
-      display.was_fullscreen = false;
-      display.fullscreen_entered_at = {};
-      display.top_exit_overlay_until = {};
-    } else {
-      if (!display.was_fullscreen) {
-        display.was_fullscreen = true;
-        display.fullscreen_entered_at = now;
-      }
+    native_active = appkit_view != nullptr && IsStreamWindowActive(appkit_view);
+    if (native_fullscreen) {
       float pointer_x = 0.0f;
       float pointer_y = 0.0f;
       if (GetMacStreamPointerPosition(appkit_view, pointer_x, pointer_y) &&
-          pointer_y <= kDisplayExitTopGuardPoints) {
-        display.top_exit_overlay_until = now + kDisplayExitHoverReleaseDelay;
+          pointer_y <= DisplayDirectScanoutPolicy::kTopWakeGuardPoints) {
+        pointer_in_top_wake_zone = true;
       }
-      const bool intro_cleared =
-          display.fullscreen_entered_at != std::chrono::steady_clock::time_point{} &&
-          now - display.fullscreen_entered_at >= kDisplayExitIntroDelay;
-      const bool top_exit_active =
-          display.top_exit_overlay_until != std::chrono::steady_clock::time_point{} &&
-          now < display.top_exit_overlay_until;
-      const bool slint_cursor_visible =
-          (display.window->get_native_cursor_wants_bitmap() &&
-           !display.window->get_native_cursor_active()) ||
-          (!display.window->get_control_enabled() &&
-           display.window->get_host_cursor().valid);
-      direct_scanout =
-          display_ready &&
-          display.window->get_native_video_enabled() &&
-          display.window->get_video_area_top() <= 0.5f &&
-          display.window->get_window_active() &&
-          IsStreamWindowActive(appkit_view) &&
-          intro_cleared &&
-          !top_exit_active &&
-          !slint_cursor_visible;
     }
+#elif defined(_WIN32)
+    const HWND hwnd = native.win32_hwnd();
+    native_fullscreen = hwnd != nullptr && native.is_fullscreen();
+    native_active = hwnd != nullptr && GetForegroundWindow() == hwnd;
+    if (native_fullscreen) {
+      if (const auto pos = StreamPointerPosition(native);
+          pos && pos->y <= DisplayDirectScanoutPolicy::kTopWakeGuardPoints) {
+        pointer_in_top_wake_zone = true;
+      }
+    }
+#endif
+    const bool slint_cursor_visible =
+        (display.window->get_native_cursor_wants_bitmap() &&
+         !display.window->get_native_cursor_active()) ||
+        (!display.window->get_control_enabled() &&
+         display.window->get_host_cursor().valid);
+    DisplayDirectScanoutInput display_in{};
+    display_in.display_ready = display_ready;
+    display_in.native_video_enabled = display.window->get_native_video_enabled();
+    display_in.fullscreen_enabled = display.window->get_fullscreen_enabled();
+    display_in.native_fullscreen = native_fullscreen;
+    display_in.video_area_top_zero = display.window->get_video_area_top() <= 0.5f;
+    display_in.window_active = display.window->get_window_active();
+    display_in.native_active = native_active;
+    display_in.has_slint_cursor = slint_cursor_visible;
+    display_in.pointer_in_top_wake_zone = pointer_in_top_wake_zone;
+    direct_scanout = display.direct_scanout_policy.Evaluate(display_in, now);
 #endif
     display.presenter.SetDirectScanoutAllowed(direct_scanout);
   }
@@ -1906,19 +1917,24 @@ struct GuiApplication::StreamView {
     presenter.SetLowLatencyMode(low_latency_mode);
 
     bool main_direct_scanout = false;
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     const auto now = std::chrono::steady_clock::now();
     const bool game_mouse_active = window->get_game_mouse_active();
     const bool drop_error_active =
         drop_error_until != std::chrono::steady_clock::time_point{} &&
         now < drop_error_until;
+    bool platform_fullscreen = false;
+    bool platform_active = false;
+    bool pointer_in_top_wake_zone = false;
+    bool video_area_top_zero = window->get_video_area_top() <= 0.5f;
+#if defined(__APPLE__)
     void* appkit_view = window->window().appkit_view();
-    const bool appkit_fullscreen =
+    platform_fullscreen =
         appkit_view != nullptr &&
         IsStreamWindowFullscreen(appkit_view) &&
         !IsStreamWindowFullscreenTransitioning(appkit_view);
-    bool pointer_in_top_wake_zone = false;
-    if (appkit_fullscreen && !game_mouse_active) {
+    platform_active = appkit_view != nullptr && IsStreamWindowActive(appkit_view);
+    if (platform_fullscreen && !game_mouse_active) {
       float pointer_x = 0.0f;
       float pointer_y = 0.0f;
       if (GetMacStreamPointerPosition(appkit_view, pointer_x, pointer_y) &&
@@ -1926,17 +1942,36 @@ struct GuiApplication::StreamView {
         pointer_in_top_wake_zone = true;
       }
     }
+#elif defined(_WIN32)
+    const HWND hwnd = window->window().win32_hwnd();
+    platform_fullscreen = hwnd != nullptr && window->window().is_fullscreen();
+    platform_active = hwnd != nullptr && GetForegroundWindow() == hwnd;
+    if (platform_fullscreen && !game_mouse_active) {
+      if (const auto pos = StreamPointerPosition(window->window());
+          pos && pos->y <= MainDirectScanoutPolicy::kTopWakeGuardPoints) {
+        pointer_in_top_wake_zone = true;
+      }
+    }
+    // WGL fullscreen adds a 1 physical pixel clipped top padding while not in
+    // direct scanout; subtract that padding so the first entry into D3D11
+    // DirectScanout is not self-blocked before WindowsStreamFullscreen clears it.
+    const float scale = window->window().scale_factor();
+    const float top_pad =
+        (window->get_fullscreen_top_padding() && scale > 0.0f)
+            ? (1.0f / scale)
+            : 0.0f;
+    video_area_top_zero = (window->get_video_area_top() - top_pad) <= 0.5f;
+#endif
     // Only block direct scanout when Slint is actually painting a software
     // cursor (e.g. Always-Lock AdjustedPointer, sensitivity capture, or fallback
-    // bitmap when native NSCursor is inactive). Native hardware cursors composite
-    // cleanly over Direct-to-Display with zero extra latency.
+    // bitmap when native hardware cursor is inactive). Native hardware cursors
+    // composite cleanly over DirectScanout with zero extra latency.
     const bool has_slint_cursor =
         window->get_slint_software_cursor_visible() ||
         (window->get_native_cursor_wants_bitmap() &&
          !window->get_native_cursor_active());
-    // On macOS, opening the stats overlay no longer blocks direct-to-display
-    // scanout; a lightweight native NSPanel renders the stats card while the
-    // full-screen Slint overlay layer stays hidden.
+    // Opening the stats overlay does not block direct scanout; a lightweight
+    // native overlay renders the stats card while the Slint overlay stays hidden.
     const bool has_slint_overlay =
         window->get_modal_visible() ||
         window->get_local_input_active() ||
@@ -1945,6 +1980,7 @@ struct GuiApplication::StreamView {
         window->get_disconnect_lock_pending() ||
         window->get_microphone_setup_needed() ||
         window->get_view_only() ||
+        window->get_remote_update_toast_visible() ||
         !window->get_service_warning().empty() ||
         !window->get_video_warning().empty() ||
         !window->get_remote_app_status_message().empty() ||
@@ -1962,11 +1998,10 @@ struct GuiApplication::StreamView {
         !window->get_receiving_text().empty();
     scanout_in.fullscreen_enabled = window->get_fullscreen_enabled();
     scanout_in.fullscreen_transitioning = window->get_fullscreen_transitioning();
-    scanout_in.video_area_top_zero = window->get_video_area_top() <= 0.5f;
+    scanout_in.video_area_top_zero = video_area_top_zero;
     scanout_in.window_active = window->get_window_active();
-    scanout_in.appkit_fullscreen = appkit_fullscreen;
-    scanout_in.appkit_active =
-        appkit_view != nullptr && IsStreamWindowActive(appkit_view);
+    scanout_in.native_fullscreen = platform_fullscreen;
+    scanout_in.native_active = platform_active;
     scanout_in.game_mode_enabled = game_mode_enabled;
     scanout_in.game_mouse_active = game_mouse_active;
     scanout_in.game_exit_requested = game_exit_requested;
@@ -2446,6 +2481,10 @@ int GuiApplication::Run(bool login_launch) {
       }));
 #if CROSSDESK_HAS_UPDATER
   updater_ = std::make_unique<updater::Controller>(path_manager_->GetCachePath());
+  updater_->SetRemoteUpdateCallback(
+      [this](const updater::RemoteUpdateSnapshot& snap) {
+        BroadcastHostRemoteUpdateSnapshot(snap);
+      });
 #endif
   InitializeUi();
 #ifdef _WIN32
@@ -4336,7 +4375,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     view.window->invoke_reset_pressed_input();
     ResetPointerMotion();
     view.smart_game_mouse.Reset();
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     view.direct_scanout_policy.OnGameModeEnabled(std::chrono::steady_clock::now());
 #endif
     view.window->set_game_mode_enabled(true);
@@ -4459,6 +4498,101 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   stream->on_dismiss_remote_update([&view] {
     std::lock_guard lock(view.session->remote_version_mutex_);
     view.session->remote_update_dismissed_ = true;
+  });
+  stream->on_trigger_remote_update_button([this, &view] {
+    const auto& props = view.session;
+    if (!props || !props->peer_ || props->closing_ || props->view_only_.load() ||
+        props->connection_status_.load() != MiniRtcConnectionConnected) {
+      return;
+    }
+    bool supported = false;
+    bool silent_capable = false;
+    bool requires_auth = false;
+    RemoteUpdateStage stage = RemoteUpdateStage::idle;
+    std::string current_ver;
+    std::string latest_ver;
+    {
+      std::lock_guard lock(props->remote_update_mutex_);
+      supported = props->remote_update_supported_;
+      silent_capable = props->remote_update_silent_capable_;
+      requires_auth = props->remote_update_requires_local_auth_;
+      stage = props->remote_update_stage_;
+      current_ver = props->remote_update_current_version_;
+      latest_ver = props->remote_update_latest_version_;
+    }
+    if (!supported) return;
+    if (stage == RemoteUpdateStage::checking ||
+        stage == RemoteUpdateStage::downloading ||
+        stage == RemoteUpdateStage::verifying ||
+        stage == RemoteUpdateStage::installing ||
+        stage == RemoteUpdateStage::restarting) {
+      return;
+    }
+    bool known_outdated = (stage == RemoteUpdateStage::available);
+    if (!known_outdated && update_checker_ && update_checker_->latest()) {
+      std::string host_ver = current_ver;
+      if (host_ver.empty()) {
+        std::lock_guard lock(props->remote_version_mutex_);
+        host_ver = props->remote_app_version_;
+      }
+      if (!host_ver.empty() &&
+          AvailableAppUpdate(host_ver, *update_checker_->latest()).has_value()) {
+        known_outdated = true;
+        if (latest_ver.empty()) latest_ver = update_checker_->latest()->version;
+      }
+    }
+    if (!known_outdated) {
+      view.remote_update_toast_dismissed = false;
+      SendRemoteUpdateCommand(view, RemoteUpdateAction::check_only);
+      return;
+    }
+    const int lang = localization_language_index_;
+    std::string message;
+    if (!latest_ver.empty()) {
+      message = localization::Literal(
+          "将把被控端升级至 v{0}。", lang);
+      if (const auto pos = message.find("{0}"); pos != std::string::npos) {
+        message.replace(pos, 3, latest_ver);
+      }
+    } else {
+      message = localization::Literal("将把被控端升级至官方最新签名版本。", lang);
+    }
+    message += "\n";
+    if (silent_capable && !requires_auth) {
+      message += localization::Literal(
+          "被控端支持后台静默升级，安装完成后将自动重启，控制端会自动重连。",
+          lang);
+    } else {
+      message += localization::Literal(
+          "被控端将先在后台下载并验签更新包，安装时需要在远端桌面确认系统管理员授权。",
+          lang);
+    }
+    view.window->set_remote_update_confirm_message(UiText(message));
+    view.window->set_remote_update_confirm_open(true);
+    view.SyncPresentationModes();
+  });
+  stream->on_confirm_start_remote_update([this, &view] {
+    view.remote_update_toast_dismissed = false;
+    SendRemoteUpdateCommand(view, RemoteUpdateAction::start_upgrade);
+  });
+  stream->on_cancel_remote_update_reconnect([this, &view] {
+    if (remote_update_reconnect_.Matches(view.session->remote_id_)) {
+      remote_update_reconnect_.Cancel();
+      if (remote_update_reconnect_banner_active_) {
+        remote_update_reconnect_banner_active_ = false;
+        ui_->main->set_offline_warning("");
+      }
+    }
+  });
+  stream->on_dismiss_remote_update_toast([this, &view] {
+    view.remote_update_toast_dismissed = true;
+    if (remote_update_completed_remote_id_ == view.session->remote_id_) {
+      remote_update_completed_remote_id_.clear();
+      remote_update_completed_message_.clear();
+      remote_update_completed_succeeded_ = false;
+      remote_update_completed_failed_ = false;
+      remote_update_completed_until_ = {};
+    }
   });
   const auto close_window = [this, &view] {
     const auto& props = view.session;
@@ -4731,6 +4865,16 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
         props->display_resolution_.failed = true;
       }
     }
+  });
+  stream->on_change_remote_dpi([this, &view](int index) {
+    const auto& props = view.session;
+    if (!props || !props->peer_ || props->closing_ || props->view_only_.load() ||
+        props->connection_status_.load() != MiniRtcConnectionConnected ||
+        index < 0 || index >= static_cast<int>(view.dpi_choices.size()) ||
+        view.dpi_choice_display_id != props->selected_display_.load()) {
+      return;
+    }
+    SendDisplayDpiChange(view, view.dpi_choices[static_cast<std::size_t>(index)]);
   });
   stream->on_toggle_audio([this, &view] {
     const auto& props = view.session;
@@ -5049,7 +5193,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     }
     const auto mouse_button = static_cast<int>(button);
     const bool relative = view.window->get_game_mouse_active();
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     if (!relative && view.window->get_fullscreen_enabled() &&
         y <= MainDirectScanoutPolicy::kTopWakeGuardPoints) {
       view.SyncPresentationModes();
@@ -5565,6 +5709,7 @@ void GuiApplication::Tick() {
   }
 
   CloseDisconnectedSessions();
+  TickRemoteUpdateReconnect();
   UpdateLocalization();
   SyncMainWindow();
   SyncGallery();
@@ -5619,6 +5764,7 @@ void GuiApplication::Tick() {
 
 #if CROSSDESK_HAS_UPDATER
 bool GuiApplication::IdleForUpdate() {
+  if (updater_ && updater_->remote_update_active()) return false;
   if (exit_ || server_switching_ || lan_connecting_ || show_connection_status_window_ ||
       !ui_->batch_operations.empty() || ui_->transfers_pending || ui_->file_dialog_open ||
       ui_->diagnostic_export.valid() || !session_cleanup_tasks_.empty() ||
@@ -5645,6 +5791,7 @@ bool GuiApplication::IdleForUpdate() {
 #endif
 
 void GuiApplication::PollUpdateCheck() {
+  HandleHostRemoteUpdateCommands();
   const bool checked = update_checker_->Poll();
 #if CROSSDESK_HAS_UPDATER
   if (updater_) {
@@ -5653,6 +5800,11 @@ void GuiApplication::PollUpdateCheck() {
     if (!startup_confirmed) {
       updater_->ConfirmStartup();
       startup_confirmed = true;
+    }
+    if (updater_->PollRemoteUpdate()) {
+      exit_ = true;
+      BeginShutdown();
+      return;
     }
     const auto& latest = update_checker_->latest();
     const bool can_install = update_checker_->update_available() && latest &&
@@ -7612,6 +7764,7 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
   stream->set_display_full_names(view.display_model);
   stream->set_displays(view.display_tab_model);
   stream->set_remote_resolutions(view.resolution_model);
+  stream->set_remote_dpi_options(view.dpi_model);
   stream->set_stats_rows(view.stats_model);
   stream->set_remote_app_windows(view.remote_app_model);
   stream->set_game_hud_style(config_center_->GetGameModeHudStyle());
@@ -7662,6 +7815,9 @@ void GuiApplication::SetStreamFullscreen(StreamView& view, bool fullscreen) {
 #if defined(__APPLE__)
   view.presenter.SetDirectScanoutAllowed(false);
 #else
+#if defined(_WIN32)
+  view.presenter.SetDirectScanoutAllowed(false);
+#endif
   stream->set_fullscreen_enabled(fullscreen);
 #endif
   if (!fullscreen && !view.session->net_traffic_stats_button_pressed_) {
@@ -7800,6 +7956,9 @@ void GuiApplication::BindDisplayWindowInput(StreamView& view, int slot) {
     display.presenter.SetDirectScanoutAllowed(false);
     ToggleMacDisplayWindowFullscreen(native.appkit_view());
 #else
+#if defined(_WIN32)
+    display.presenter.SetDirectScanoutAllowed(false);
+#endif
     native.set_fullscreen(!native.is_fullscreen());
 #endif
   });
@@ -7836,11 +7995,12 @@ void GuiApplication::BindDisplayWindowInput(StreamView& view, int slot) {
   });
   window->on_pointer_input([this, &view, slot](slint::PointerEventButton button,
       slint::PointerEventKind kind, float x, float y, bool shift) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
     if (auto it = view.display_windows.find(slot);
-        it != view.display_windows.end() && y <= 48.0f) {
-      it->second.top_exit_overlay_until =
-          std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        it != view.display_windows.end() &&
+        y <= DisplayDirectScanoutPolicy::kTopWakeGuardPoints) {
+      it->second.direct_scanout_policy.TriggerTopWake(
+          std::chrono::steady_clock::now());
       it->second.presenter.SetDirectScanoutAllowed(false);
     }
 #endif
@@ -8470,6 +8630,254 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     stream->invoke_open_disconnect_menu();
   }
   stream->set_remote_update_visible(remote_update_available);
+  {
+    const auto now_tp = std::chrono::steady_clock::now();
+    bool ru_supported = false;
+    bool ru_silent = false;
+    bool ru_requires_auth = false;
+    RemoteUpdateStage ru_stage = RemoteUpdateStage::idle;
+    std::string ru_current_ver;
+    std::string ru_latest_ver;
+    int ru_progress = 0;
+    int ru_restart_secs = 0;
+    std::string ru_reason;
+    bool trigger_reconnect_now = false;
+    {
+      std::lock_guard lock(props->remote_update_mutex_);
+      ru_supported = props->remote_update_supported_;
+      ru_silent = props->remote_update_silent_capable_;
+      ru_requires_auth = props->remote_update_requires_local_auth_;
+      ru_stage = props->remote_update_stage_;
+      ru_current_ver = props->remote_update_current_version_;
+      ru_latest_ver = props->remote_update_latest_version_;
+      ru_progress = props->remote_update_download_percent_;
+      ru_restart_secs = props->remote_update_estimated_restart_seconds_;
+      ru_reason = props->remote_update_reason_;
+      if (props->remote_update_restarting_pending_) {
+        props->remote_update_restarting_pending_ = false;
+        trigger_reconnect_now = true;
+      }
+    }
+    if (trigger_reconnect_now && !props->view_only_.load()) {
+      RemoteUpdateReconnectTracker::Target target{};
+      target.remote_id = props->remote_id_;
+      if (props->lan_session_) {
+        target.is_lan = true;
+        target.lan_address = props->lan_session_->target.address;
+        target.lan_port = props->lan_session_->target.port;
+      }
+      target.password = props->remote_password_;
+      target.remember_password = props->remember_password_.load();
+      target.background = props->wall_managed_.load();
+      target.view_only = props->view_only_.load();
+      target.remote_app = props->remote_app_only_.load();
+      target.previous_version = ru_current_ver;
+      if (target.previous_version.empty()) {
+        std::lock_guard vlock(props->remote_version_mutex_);
+        target.previous_version = props->remote_app_version_;
+      }
+      target.expected_version = ru_latest_ver;
+      target.estimated_restart_seconds = ru_restart_secs > 0 ? ru_restart_secs : 30;
+      remote_update_reconnect_.Begin(std::move(target), now_tp);
+      view.remote_update_toast_dismissed = false;
+    }
+
+    const bool can_control_update =
+        connected && ru_supported && !props->view_only_.load();
+    stream->set_remote_update_banner_can_upgrade(can_control_update);
+    stream->set_remote_update_action_visible(can_control_update);
+
+    const bool ru_busy =
+        ru_stage == RemoteUpdateStage::checking ||
+        ru_stage == RemoteUpdateStage::downloading ||
+        ru_stage == RemoteUpdateStage::verifying ||
+        ru_stage == RemoteUpdateStage::installing ||
+        ru_stage == RemoteUpdateStage::restarting;
+    stream->set_remote_update_action_enabled(can_control_update && !ru_busy);
+
+    const int lang = localization_language_index_;
+    auto replace_placeholder = [](std::string text, const char* token,
+                                  const std::string& val) {
+      if (const auto pos = text.find(token); pos != std::string::npos) {
+        text.replace(pos, std::strlen(token), val);
+      }
+      return text;
+    };
+
+    bool known_outdated = (ru_stage == RemoteUpdateStage::available);
+    std::string target_ver_hint = ru_latest_ver;
+    if (!known_outdated && update_checker_ && update_checker_->latest()) {
+      std::string host_ver = ru_current_ver;
+      if (host_ver.empty()) {
+        std::lock_guard vlock(props->remote_version_mutex_);
+        host_ver = props->remote_app_version_;
+      }
+      if (!host_ver.empty() &&
+          AvailableAppUpdate(host_ver, *update_checker_->latest()).has_value()) {
+        known_outdated = true;
+        if (target_ver_hint.empty()) {
+          target_ver_hint = update_checker_->latest()->version;
+        }
+      }
+    }
+
+    std::string btn_text;
+    std::string status_text;
+    int progress_bar = -1;
+    bool is_failed = false;
+    bool is_succeeded = false;
+    bool show_toast = false;
+    std::string toast_text;
+    bool reconnecting_here =
+        remote_update_reconnect_.Active() &&
+        remote_update_reconnect_.Matches(props->remote_id_);
+
+    if (ru_stage != view.remote_update_toast_stage) {
+      view.remote_update_toast_stage = ru_stage;
+      view.remote_update_toast_dismissed = false;
+    }
+
+    switch (ru_stage) {
+      case RemoteUpdateStage::checking:
+        btn_text = localization::Literal("正在检查更新…", lang);
+        status_text = localization::Literal("正在检查被控端可用更新…", lang);
+        break;
+      case RemoteUpdateStage::up_to_date:
+        btn_text = localization::Literal("检查被控端更新", lang);
+        status_text = !ru_current_ver.empty()
+            ? replace_placeholder(
+                  localization::Literal("被控端已是最新版本 (v{0})。", lang),
+                  "{0}", ru_current_ver)
+            : localization::Literal("被控端已是最新版本。", lang);
+        is_succeeded = true;
+        break;
+      case RemoteUpdateStage::available:
+        btn_text = !target_ver_hint.empty()
+            ? replace_placeholder(
+                  localization::Literal("升级至 v{0}", lang),
+                  "{0}", target_ver_hint)
+            : localization::Literal("立即远程升级", lang);
+        status_text = !target_ver_hint.empty()
+            ? replace_placeholder(
+                  localization::Literal("发现新版本 v{0}，点击即可开始升级。", lang),
+                  "{0}", target_ver_hint)
+            : localization::Literal("发现可用新版本，点击即可开始升级。", lang);
+        show_toast = !view.remote_update_toast_dismissed;
+        toast_text = status_text;
+        break;
+      case RemoteUpdateStage::downloading:
+        btn_text = replace_placeholder(
+            localization::Literal("下载中 {0}%", lang),
+            "{0}", std::to_string(ru_progress));
+        status_text = replace_placeholder(
+            localization::Literal("正在下载被控端更新包… {0}%", lang),
+            "{0}", std::to_string(ru_progress));
+        progress_bar = (std::clamp)(ru_progress, 0, 100);
+        show_toast = !view.remote_update_toast_dismissed;
+        toast_text = status_text;
+        break;
+      case RemoteUpdateStage::verifying:
+        btn_text = localization::Literal("正在验签…", lang);
+        status_text = localization::Literal("正在校验更新包签名与完整性…", lang);
+        progress_bar = 100;
+        show_toast = !view.remote_update_toast_dismissed;
+        toast_text = status_text;
+        break;
+      case RemoteUpdateStage::ready_for_auth:
+        btn_text = localization::Literal("等待远端授权", lang);
+        status_text = localization::Literal(
+            "更新包已验签就绪，请在远端桌面确认系统管理员授权以继续安装。",
+            lang);
+        show_toast = !view.remote_update_toast_dismissed;
+        toast_text = status_text;
+        break;
+      case RemoteUpdateStage::installing:
+        btn_text = localization::Literal("正在安装…", lang);
+        status_text = localization::Literal("被控端正在静默安装更新…", lang);
+        show_toast = !view.remote_update_toast_dismissed;
+        toast_text = status_text;
+        break;
+      case RemoteUpdateStage::restarting:
+        btn_text = localization::Literal("正在重启…", lang);
+        status_text = localization::Literal(
+            "被控端正在升级并重启，等待自动重连…", lang);
+        show_toast = true;
+        toast_text = status_text;
+        break;
+      case RemoteUpdateStage::failed:
+        btn_text = localization::Literal("重试远程升级", lang);
+        if (ru_reason == "remote_update_disabled") {
+          status_text = localization::Literal("被控端已禁止远程升级。", lang);
+        } else if (ru_reason == "portable_build") {
+          status_text = localization::Literal("绿色便携版暂不支持远程自动升级。", lang);
+        } else if (ru_reason == "non_interactive_elevation") {
+          status_text = localization::Literal("无图形授权环境暂不支持远程升级。", lang);
+        } else if (ru_reason == "already_running") {
+          status_text = localization::Literal("被控端已有升级任务正在进行中。", lang);
+        } else if (!ru_reason.empty()) {
+          status_text = replace_placeholder(
+              localization::Literal("远程升级失败：{0}", lang), "{0}", ru_reason);
+        } else {
+          status_text = localization::Literal("远程升级失败，请稍后重试。", lang);
+        }
+        is_failed = true;
+        show_toast = !view.remote_update_toast_dismissed;
+        toast_text = status_text;
+        break;
+      case RemoteUpdateStage::idle:
+      default:
+        if (known_outdated && !target_ver_hint.empty()) {
+          btn_text = replace_placeholder(
+              localization::Literal("升级至 v{0}", lang),
+              "{0}", target_ver_hint);
+        } else {
+          btn_text = localization::Literal("检查被控端更新", lang);
+        }
+        if (ru_silent && !ru_requires_auth) {
+          status_text = localization::Literal("支持后台静默升级并自动重连。", lang);
+        } else if (ru_requires_auth) {
+          status_text = localization::Literal("支持后台下载验签，安装时需远端授权。", lang);
+        }
+        break;
+    }
+
+    if (reconnecting_here) {
+      const auto rsnap = remote_update_reconnect_.GetSnapshot(now_tp);
+      toast_text = replace_placeholder(
+          localization::Literal(
+              "被控端正在升级并重启，等待自动重连… ({0}s)", lang),
+          "{0}", std::to_string(rsnap.remaining_seconds));
+      show_toast = true;
+    } else if (remote_update_completed_remote_id_ == props->remote_id_ &&
+               !remote_update_completed_message_.empty()) {
+      if (remote_update_completed_until_ != std::chrono::steady_clock::time_point{} &&
+          now_tp >= remote_update_completed_until_) {
+        remote_update_completed_remote_id_.clear();
+        remote_update_completed_message_.clear();
+        remote_update_completed_succeeded_ = false;
+        remote_update_completed_failed_ = false;
+        remote_update_completed_until_ = {};
+      } else {
+        show_toast = true;
+        toast_text = remote_update_completed_message_;
+        is_succeeded = remote_update_completed_succeeded_;
+        is_failed = remote_update_completed_failed_;
+        if (status_text.empty() || ru_stage == RemoteUpdateStage::idle) {
+          status_text = remote_update_completed_message_;
+        }
+      }
+    }
+
+    stream->set_remote_update_button_text(UiText(btn_text));
+    stream->set_remote_update_status_text(UiText(status_text));
+    stream->set_remote_update_progress(progress_bar);
+    stream->set_remote_update_requires_auth(ru_requires_auth);
+    stream->set_remote_update_failed(is_failed);
+    stream->set_remote_update_succeeded(is_succeeded);
+    stream->set_remote_update_reconnecting(reconnecting_here);
+    stream->set_remote_update_toast_visible(show_toast && !toast_text.empty());
+    stream->set_remote_update_toast_text(UiText(toast_text));
+  }
 #ifndef __OHOS__
   const bool game_mouse_available = visible && props->relative_mouse_supported_ &&
       props->control_mouse_ && !props->view_only_ &&
@@ -8674,6 +9082,8 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   stream->set_stats_visible(props->net_traffic_stats_button_pressed_);
 
   bool trigger_initial_auto_match = false;
+  bool need_dpi_query = false;
+  int dpi_query_slot = -1;
   {
     std::lock_guard lock(props->display_resolution_mutex_);
     auto& state = props->display_resolution_;
@@ -8742,6 +9152,80 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
       props->auto_match_resolution_initial_sent_ = true;
       trigger_initial_auto_match = true;
     }
+
+    // Remote display DPI scaling options for the selected display.
+    const int selected_slot = props->selected_display_.load();
+    view.dpi_choices.clear();
+    view.dpi_choice_key.clear();
+    view.dpi_choice_display_id = -1;
+    std::vector<slint::SharedString> dpi_options;
+    int selected_dpi_idx = -1;
+    bool dpi_visible = false;
+    bool dpi_enabled = false;
+    std::string dpi_feedback;
+    if (connected && props->remote_dpi_supported_) {
+      auto dpi_it = props->remote_dpi_by_display_.find(selected_slot);
+      if (dpi_it == props->remote_dpi_by_display_.end()) {
+        if (view.dpi_last_queried_display != selected_slot) {
+          view.dpi_last_queried_display = selected_slot;
+          need_dpi_query = true;
+          dpi_query_slot = selected_slot;
+        }
+      } else {
+        auto& entry = dpi_it->second;
+        if (entry.pending_request_id != 0 &&
+            SDL_GetTicks() - entry.pending_request_tick >= 10000) {
+          entry.pending_request_id = 0;
+          entry.pending_request_tick = 0;
+          entry.failed = true;
+          entry.reason = "timeout";
+        }
+        if (entry.supported && !entry.supported_dpi_scales.empty()) {
+          dpi_visible = true;
+          dpi_enabled =
+              !props->view_only_.load() && entry.pending_request_id == 0;
+          view.dpi_choice_display_id = entry.display_id;
+          view.dpi_choice_key = entry.display_key;
+          const std::string rec_suffix =
+              " (" + localization::Literal("推荐", lang) + ")";
+          for (int scale : entry.supported_dpi_scales) {
+            if (scale == entry.current_dpi_percent) {
+              selected_dpi_idx = static_cast<int>(dpi_options.size());
+            }
+            view.dpi_choices.push_back(scale);
+            std::string label = std::to_string(scale) + "%";
+            if (scale == entry.recommended_dpi_percent) {
+              label += rec_suffix;
+            }
+            dpi_options.emplace_back(UiText(label));
+          }
+          if (entry.pending_request_id != 0) {
+            dpi_feedback = localization::Literal("正在应用缩放比例…", lang);
+          } else if (entry.failed) {
+            if (entry.reason == "desktop_inactive") {
+              dpi_feedback = localization::Literal(
+                  "远端处于锁屏或非活动桌面，无法修改缩放比例。", lang);
+            } else if (entry.reason == "custom_dpi_active") {
+              dpi_feedback = localization::Literal(
+                  "远端已启用自定义缩放，无法自动调节。", lang);
+            } else {
+              dpi_feedback = localization::Literal(
+                  "切换缩放比例失败，请重试。", lang);
+            }
+          }
+        }
+      }
+    } else {
+      view.dpi_last_queried_display = -1;
+    }
+    ui::UpdateModelRows(*view.dpi_model, std::move(dpi_options));
+    stream->set_remote_dpi_visible(dpi_visible);
+    stream->set_remote_dpi_enabled(dpi_enabled);
+    stream->set_remote_dpi_index(selected_dpi_idx);
+    stream->set_remote_dpi_feedback(UiText(dpi_feedback));
+  }
+  if (need_dpi_query && dpi_query_slot >= 0) {
+    SendDisplayDpiQuery(props, dpi_query_slot);
   }
   if (trigger_initial_auto_match) {
     SendAutoMatchResolution(view, true);
@@ -8841,9 +9325,10 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     stream->set_stats_target_fps(UiText(view.confirmed_frame_rate ? std::to_string(*view.confirmed_frame_rate) : "—"));
   }
   const auto now = std::chrono::steady_clock::now();
-#if defined(__APPLE__)
-  // Drain asynchronously presented Metal frame counts at 4 Hz so Display FPS
-  // stays exact while avoiding per-frame AppKit main-thread wakeups.
+#if defined(__APPLE__) || defined(_WIN32)
+  // Drain asynchronously presented Metal / Windows D3D11 Flip DirectScanout
+  // frame counts at 4 Hz so Display FPS stays exact while avoiding per-frame
+  // UI main-thread wakeups.
   if (connected && visible && props->streaming_ &&
       (view.last_metal_stats_sync == std::chrono::steady_clock::time_point{} ||
        now - view.last_metal_stats_sync >= 250ms)) {
@@ -11188,7 +11673,13 @@ void GuiApplication::CloseDisconnectedSessions() {
           : FormatPeerId(props->remote_id_.c_str());
       ui_->Window(props->wall_managed_)->set_untrusted_target(UiText(target));
     }
-    DisconnectSession(props->remote_id_);
+    const bool preserve_reconnect =
+        remote_update_reconnect_.Active() &&
+        remote_update_reconnect_.Matches(props->remote_id_);
+    if (preserve_reconnect) {
+      remote_update_reconnect_.OnDisconnected(std::chrono::steady_clock::now());
+    }
+    DisconnectSession(props->remote_id_, preserve_reconnect);
   }
 }
 
@@ -11218,9 +11709,18 @@ bool GuiApplication::TryRequestDisconnectLock(StreamView& view) {
   return true;
 }
 
-void GuiApplication::DisconnectSession(const std::string& id) {
+void GuiApplication::DisconnectSession(const std::string& id,
+                                       bool preserve_remote_update_reconnect) {
   const auto props = FindRemoteSession(id);
   const std::string remote_id = props ? props->remote_id_ : id;
+  if (!preserve_remote_update_reconnect &&
+      remote_update_reconnect_.Matches(remote_id)) {
+    remote_update_reconnect_.Cancel();
+    if (remote_update_reconnect_banner_active_) {
+      remote_update_reconnect_banner_active_ = false;
+      ui_->main->set_offline_warning("");
+    }
+  }
   // A user disconnect also cancels work that could reconnect this device.
   // Mark in place: this can run while SyncGallery is iterating the queue.
   for (auto& operation : ui_->batch_operations) {
@@ -11660,6 +12160,391 @@ void GuiApplication::SendAutoMatchResolution(StreamView& view, bool enabled) {
   }
 }
 
+void GuiApplication::SendDisplayDpiQuery(
+    const std::shared_ptr<RemoteSession>& props, int display_id) {
+  if (!props || !props->peer_ || props->closing_ ||
+      props->connection_status_.load() != MiniRtcConnectionConnected ||
+      display_id < 0 || display_id >= kMaxResolutionDisplays) {
+    return;
+  }
+  RemoteAction action{};
+  action.type = ControlType::display_dpi_command;
+  action.display_dpi_cmd.action = DisplayDpiCommandAction::query;
+  action.display_dpi_cmd.display_id = display_id;
+  action.display_dpi_cmd.request_id = 0;
+  const auto message = action.to_json();
+  if (message.empty()) return;
+  MiniRtcSendReliableDataFrame(props->peer_, message.data(), message.size(),
+                               props->control_data_label_.c_str());
+}
+
+void GuiApplication::SendDisplayDpiChange(StreamView& view,
+                                          int target_dpi_percent) {
+  const auto& props = view.session;
+  if (!props || !props->peer_ || props->closing_ || props->view_only_.load() ||
+      props->connection_status_.load() != MiniRtcConnectionConnected) {
+    return;
+  }
+  if (target_dpi_percent < kMinWireDisplayDpiPercent ||
+      target_dpi_percent > kMaxWireDisplayDpiPercent) {
+    return;
+  }
+  const int display_id = props->selected_display_.load();
+  RemoteAction action{};
+  action.type = ControlType::display_dpi_command;
+  action.display_dpi_cmd.action = DisplayDpiCommandAction::set;
+  action.display_dpi_cmd.display_id = display_id;
+  action.display_dpi_cmd.display_key = view.dpi_choice_key;
+  action.display_dpi_cmd.dpi_percent = target_dpi_percent;
+  {
+    std::lock_guard lock(props->display_resolution_mutex_);
+    auto it = props->remote_dpi_by_display_.find(display_id);
+    if (it == props->remote_dpi_by_display_.end() || !it->second.supported ||
+        it->second.pending_request_id != 0 ||
+        it->second.current_dpi_percent == target_dpi_percent) {
+      return;
+    }
+    if (++props->next_display_dpi_request_id_ == 0) {
+      ++props->next_display_dpi_request_id_;
+    }
+    action.display_dpi_cmd.request_id = props->next_display_dpi_request_id_;
+    it->second.pending_request_id = action.display_dpi_cmd.request_id;
+    it->second.pending_request_tick = SDL_GetTicks();
+    it->second.failed = false;
+    it->second.reason.clear();
+  }
+  const auto message = action.to_json();
+  if (message.empty()) return;
+  const int ret = MiniRtcSendReliableDataFrame(
+      props->peer_, message.data(), message.size(),
+      props->control_data_label_.c_str());
+  if (ret != 0) {
+    LOG_WARN("Display DPI command send failed: slot={} target={}% ret={}",
+             display_id, target_dpi_percent, ret);
+    std::lock_guard lock(props->display_resolution_mutex_);
+    auto it = props->remote_dpi_by_display_.find(display_id);
+    if (it != props->remote_dpi_by_display_.end() &&
+        it->second.pending_request_id == action.display_dpi_cmd.request_id) {
+      it->second.pending_request_id = 0;
+      it->second.pending_request_tick = 0;
+      it->second.failed = true;
+      it->second.reason = "send_failed";
+    }
+  }
+}
+
+void GuiApplication::SendRemoteUpdateCommand(StreamView& view,
+                                             RemoteUpdateAction command_action) {
+  const auto& props = view.session;
+  if (!props || !props->peer_ || props->closing_ || props->view_only_.load() ||
+      props->connection_status_.load() != MiniRtcConnectionConnected) {
+    return;
+  }
+  RemoteAction action{};
+  action.type = ControlType::remote_update_command;
+  action.remote_update_cmd.action = command_action;
+  {
+    std::lock_guard lock(props->remote_update_mutex_);
+    if (!props->remote_update_supported_) return;
+    if (++props->next_remote_update_request_id_ == 0) {
+      ++props->next_remote_update_request_id_;
+    }
+    action.remote_update_cmd.request_id = props->next_remote_update_request_id_;
+    props->active_remote_update_request_id_ =
+        action.remote_update_cmd.request_id;
+    props->remote_update_stage_ = RemoteUpdateStage::checking;
+    props->remote_update_download_percent_ = 0;
+    props->remote_update_reason_.clear();
+  }
+  const auto message = action.to_json();
+  if (message.empty()) return;
+  const int ret = MiniRtcSendReliableDataFrame(
+      props->peer_, message.data(), message.size(),
+      props->control_data_label_.c_str());
+  if (ret != 0) {
+    LOG_WARN("Remote update command send failed: action={} ret={}",
+             RemoteUpdateActionName(command_action), ret);
+    std::lock_guard lock(props->remote_update_mutex_);
+    if (props->active_remote_update_request_id_ ==
+        action.remote_update_cmd.request_id) {
+      props->remote_update_stage_ = RemoteUpdateStage::failed;
+      props->remote_update_reason_ = "send_failed";
+    }
+  }
+}
+
+#if CROSSDESK_HAS_UPDATER
+namespace {
+RemoteUpdateStage MapUpdaterStateToWireStage(updater::RemoteUpdateState state) {
+  switch (state) {
+    case updater::RemoteUpdateState::Idle: return RemoteUpdateStage::idle;
+    case updater::RemoteUpdateState::Checking: return RemoteUpdateStage::checking;
+    case updater::RemoteUpdateState::UpToDate: return RemoteUpdateStage::up_to_date;
+    case updater::RemoteUpdateState::Available: return RemoteUpdateStage::available;
+    case updater::RemoteUpdateState::Downloading: return RemoteUpdateStage::downloading;
+    case updater::RemoteUpdateState::Verifying: return RemoteUpdateStage::verifying;
+    case updater::RemoteUpdateState::ReadyForAuth: return RemoteUpdateStage::ready_for_auth;
+    case updater::RemoteUpdateState::Installing: return RemoteUpdateStage::installing;
+    case updater::RemoteUpdateState::Restarting: return RemoteUpdateStage::restarting;
+    case updater::RemoteUpdateState::Failed: return RemoteUpdateStage::failed;
+    default: return RemoteUpdateStage::failed;
+  }
+}
+}  // namespace
+
+void GuiApplication::BroadcastHostRemoteUpdateSnapshot(
+    const updater::RemoteUpdateSnapshot& snap) {
+  const auto stage = MapUpdaterStateToWireStage(snap.state);
+  if (stage == RemoteUpdateStage::downloading &&
+      stage == host_remote_update_last_stage_ &&
+      snap.progress > 0 && snap.progress < 100 &&
+      host_remote_update_last_progress_ >= 0 &&
+      std::abs(snap.progress - host_remote_update_last_progress_) < 2) {
+    return;
+  }
+  host_remote_update_last_stage_ = stage;
+  host_remote_update_last_progress_ = snap.progress;
+
+  RemoteUpdateStatus status{};
+  status.stage = stage;
+  status.request_id = host_remote_update_request_id_;
+  status.latest_version = snap.target_version;
+  status.download_percent = (std::clamp)(snap.progress, 0, 100);
+  status.estimated_restart_seconds =
+      (std::clamp)(snap.estimated_restart_seconds, 0,
+                   kMaxWireEstimatedRestartSeconds);
+  status.silent_capable = snap.silent_capable;
+  status.requires_local_auth = snap.requires_local_auth;
+  status.reason = !snap.error_code.empty() ? snap.error_code : snap.reason;
+
+  const auto controllers = ConnectedControllers();
+  if (stage == RemoteUpdateStage::restarting) {
+    for (const auto& id : controllers) {
+      if (!UsesHostMirror(id) && IsAuthorizedController(id)) {
+        RemoteUpdateStatus notify = status;
+        if (id != host_remote_update_requester_id_) notify.request_id = 0;
+        SendRemoteUpdateStatus(id, notify);
+      }
+    }
+    if (updater_) updater_->AcknowledgeRemoteRestart();
+  } else if (!host_remote_update_requester_id_.empty()) {
+    const bool still_connected =
+        std::find(controllers.begin(), controllers.end(),
+                  host_remote_update_requester_id_) != controllers.end();
+    if (still_connected && IsAuthorizedController(host_remote_update_requester_id_)) {
+      SendRemoteUpdateStatus(host_remote_update_requester_id_, status);
+    }
+  }
+}
+#endif
+
+void GuiApplication::HandleHostRemoteUpdateCommands() {
+  for (size_t budget = 8; budget > 0; --budget) {
+    PendingRemoteUpdateCommand item;
+    {
+      std::lock_guard lock(remote_update_commands_mutex_);
+      if (remote_update_commands_.empty()) break;
+      item = std::move(remote_update_commands_.front());
+      remote_update_commands_.pop_front();
+    }
+    const auto source = item.source.lock();
+    const bool active =
+        !stopping_ && source && source->IsActive() &&
+        source == ControllerEvents(item.remote_id) &&
+        IsAuthorizedController(item.remote_id) &&
+        !UsesHostMirror(item.remote_id);
+    if (!active) continue;
+
+    const auto caps = QueryHostRemoteUpdateCapabilities();
+    if (!caps.supported) {
+      RemoteUpdateStatus denied{};
+      denied.stage = RemoteUpdateStage::failed;
+      denied.request_id = item.command.request_id;
+      denied.silent_capable = false;
+      denied.requires_local_auth = false;
+      denied.reason = caps.reason.empty() ? "unsupported" : caps.reason;
+      SendRemoteUpdateStatus(item.remote_id, denied);
+      continue;
+    }
+
+#if CROSSDESK_HAS_UPDATER
+    if (!updater_) {
+      RemoteUpdateStatus denied{};
+      denied.stage = RemoteUpdateStage::failed;
+      denied.request_id = item.command.request_id;
+      denied.reason = "updater_unavailable";
+      SendRemoteUpdateStatus(item.remote_id, denied);
+      continue;
+    }
+    updater::RemoteUpdateRequest req{};
+    req.check_only = (item.command.action == RemoteUpdateAction::check_only);
+    req.mirror = config_center_->GetUpdateMirror();
+    req.preferred_mirror =
+        update_checker_ ? update_checker_->last_effective_mirror() : std::nullopt;
+    req.proxy = config_center_->GetUpdateProxy();
+    req.auto_launch_auth_install = !unattended_host_;
+
+    const std::string prev_requester = host_remote_update_requester_id_;
+    const uint32_t prev_req_id = host_remote_update_request_id_;
+    host_remote_update_requester_id_ = item.remote_id;
+    host_remote_update_request_id_ = item.command.request_id;
+    host_remote_update_last_progress_ = -1;
+    host_remote_update_last_stage_ = RemoteUpdateStage::idle;
+    if (!updater_->TriggerRemoteUpdate(req)) {
+      host_remote_update_requester_id_ = prev_requester;
+      host_remote_update_request_id_ = prev_req_id;
+      const auto current = updater_->RemoteSnapshot();
+      RemoteUpdateStatus reply{};
+      reply.stage = RemoteUpdateStage::failed;
+      reply.request_id = item.command.request_id;
+      reply.latest_version = current.target_version;
+      reply.download_percent = (std::clamp)(current.progress, 0, 100);
+      reply.silent_capable = caps.silent_capable;
+      reply.requires_local_auth = caps.requires_local_auth;
+      reply.reason = !current.error_code.empty() ? current.error_code
+                     : updater_->remote_update_active() ? "already_running"
+                     : "rejected";
+      SendRemoteUpdateStatus(item.remote_id, reply);
+    }
+#else
+    RemoteUpdateStatus denied{};
+    denied.stage = RemoteUpdateStage::failed;
+    denied.request_id = item.command.request_id;
+    denied.reason = "unsupported_build";
+    SendRemoteUpdateStatus(item.remote_id, denied);
+#endif
+  }
+}
+
+void GuiApplication::TickRemoteUpdateReconnect() {
+  if (!remote_update_reconnect_.Active()) return;
+  const auto now = std::chrono::steady_clock::now();
+  const auto& target = remote_update_reconnect_.target();
+  auto props = FindRemoteSession(target.remote_id);
+  if (!props && target.is_lan && !target.lan_address.empty()) {
+    std::shared_lock lock(remote_sessions_mutex_);
+    for (const auto& [_, candidate] : remote_sessions_) {
+      if (candidate && candidate->lan_session_ &&
+          candidate->lan_session_->target.address == target.lan_address &&
+          candidate->lan_session_->target.port == target.lan_port) {
+        props = candidate;
+        break;
+      }
+    }
+    if (props) {
+      remote_update_reconnect_.UpdateSessionId(props->remote_id_);
+    }
+  }
+  const int lang = localization_language_index_;
+  auto replace_placeholder = [](std::string text, const char* token,
+                                const std::string& val) {
+    if (const auto pos = text.find(token); pos != std::string::npos) {
+      text.replace(pos, std::strlen(token), val);
+    }
+    return text;
+  };
+
+  if (props) {
+    const auto status = props->connection_status_.load();
+    if (status == MiniRtcConnectionConnected && !props->closing_) {
+      bool host_info_ready = false;
+      std::string current_ver;
+      {
+        std::lock_guard lock(props->remote_version_mutex_);
+        host_info_ready = props->remote_host_info_received_;
+        current_ver = props->remote_app_version_;
+      }
+      {
+        std::lock_guard lock(props->remote_update_mutex_);
+        if (!props->remote_update_current_version_.empty()) {
+          current_ver = props->remote_update_current_version_;
+        }
+      }
+      if (host_info_ready && remote_update_reconnect_.GetSnapshot(now).attempts > 0) {
+        const auto phase =
+            remote_update_reconnect_.OnReconnectedWithVersion(current_ver);
+        remote_update_completed_remote_id_ = props->remote_id_;
+        remote_update_completed_until_ = now + std::chrono::seconds(12);
+        if (phase == RemoteUpdateReconnectTracker::Phase::Succeeded) {
+          remote_update_completed_succeeded_ = true;
+          remote_update_completed_failed_ = false;
+          remote_update_completed_message_ = replace_placeholder(
+              localization::Literal("被控端已成功升级至 v{0}！", lang),
+              "{0}", current_ver);
+        } else {
+          remote_update_completed_succeeded_ = false;
+          remote_update_completed_failed_ = false;
+          remote_update_completed_message_ = !current_ver.empty()
+              ? replace_placeholder(
+                    localization::Literal(
+                        "已重新连接，被控端当前版本仍为 v{0}。", lang),
+                    "{0}", current_ver)
+              : localization::Literal("已重新连接至被控端。", lang);
+        }
+        if (remote_update_reconnect_banner_active_) {
+          remote_update_reconnect_banner_active_ = false;
+          ui_->main->set_offline_warning("");
+        }
+        return;
+      }
+    } else if (props->closing_ || props->join_error_ != nullptr ||
+               status == MiniRtcConnectionDisconnected ||
+               status == MiniRtcConnectionFailed ||
+               status == MiniRtcConnectionClosed) {
+      remote_update_reconnect_.OnDisconnected(now);
+      if (!props->closing_) {
+        DisconnectSession(props->remote_id_, /*preserve_remote_update_reconnect=*/true);
+      }
+    }
+  } else {
+    if (remote_update_reconnect_.GetSnapshot(now).attempt_in_flight) {
+      remote_update_reconnect_.OnAttemptFailed(now);
+    }
+    if (remote_update_reconnect_.PollShouldAttempt(now)) {
+      RemoteSession::StartMode mode{};
+      mode.background = target.background;
+      mode.view_only = target.view_only;
+      mode.load_saved_password = target.password.empty();
+      mode.remote_app = target.remote_app;
+      LOG_INFO("Remote update auto-reconnect attempt={} target={}",
+               remote_update_reconnect_.GetSnapshot(now).attempts,
+               target.remote_id);
+      if (target.is_lan && !target.lan_address.empty()) {
+        ConnectLan(target.lan_address, target.lan_port, target.password,
+                   target.remember_password, mode);
+        if (lan_connecting_ && !lan_connecting_->key.empty()) {
+          remote_update_reconnect_.UpdateSessionId(lan_connecting_->key);
+        }
+      } else {
+        ConnectTo(target.remote_id, target.password.c_str(),
+                  target.remember_password, /*bypass_presence_check=*/true,
+                  mode);
+      }
+    }
+  }
+
+  const auto snap = remote_update_reconnect_.GetSnapshot(now);
+  if (snap.phase == RemoteUpdateReconnectTracker::Phase::TimedOut) {
+    remote_update_reconnect_banner_active_ = true;
+    ui_->main->set_offline_warning(UiText(localization::Literal(
+        "等待被控端重启超时，请稍后手动重连。", lang)));
+    remote_update_reconnect_.Cancel();
+    return;
+  }
+
+  const std::string active_id = remote_update_reconnect_.target().remote_id;
+  if (remote_update_reconnect_.Active() && !FindStreamView(active_id)) {
+    remote_update_reconnect_banner_active_ = true;
+    ui_->main->set_offline_warning(UiText(replace_placeholder(
+        localization::Literal("被控端正在升级并重启，等待自动重连… ({0}s)", lang),
+        "{0}", std::to_string(snap.remaining_seconds))));
+  } else if (remote_update_reconnect_banner_active_ &&
+             FindStreamView(active_id)) {
+    remote_update_reconnect_banner_active_ = false;
+    ui_->main->set_offline_warning("");
+  }
+}
+
 bool GuiApplication::EnterGameMouseLock(StreamView& view) {
 #ifndef __OHOS__
   if (view.window->get_game_mouse_active()) return true;
@@ -11793,7 +12678,7 @@ void GuiApplication::SyncSmartGameMouse(StreamView& view) {
   bool pointer_in_video =
       stream->get_remote_cursor_over_frame() &&
       !stream->get_control_overlay_active();
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
   if (view.direct_scanout_policy.IsTopWakeActive(now)) {
     pointer_in_video = false;
   }
@@ -11827,8 +12712,10 @@ void GuiApplication::EndGameMouse(StreamView& view) {
   view.game_exit_requested = false;
   view.smart_game_mouse.Reset();
   view.next_game_mouse_send = {};
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(_WIN32)
   view.direct_scanout_policy.OnGameModeDisabled();
+#endif
+#if defined(__APPLE__)
   view.raw_mouse.Stop();
 #endif
   view.window->set_game_mode_enabled(false);

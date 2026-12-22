@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -400,6 +401,35 @@ struct RemoteSession {
       AutoMatchResolutionMode::off;
   uint32_t auto_match_resolution_request_id_ = 0;
   std::string auto_match_resolution_reason_;
+  struct RemoteDisplayDpiView {
+    int display_id = -1;
+    std::string display_key;
+    bool supported = false;
+    int current_dpi_percent = 0;
+    int recommended_dpi_percent = 0;
+    std::vector<int> supported_dpi_scales;
+    uint32_t pending_request_id = 0;
+    uint64_t pending_request_tick = 0;
+    bool failed = false;
+    std::string reason;
+  };
+  bool remote_dpi_supported_ = false;
+  std::map<int, RemoteDisplayDpiView> remote_dpi_by_display_;
+  uint32_t next_display_dpi_request_id_ = 0;
+
+  std::mutex remote_update_mutex_;
+  bool remote_update_supported_ = false;
+  bool remote_update_silent_capable_ = false;
+  bool remote_update_requires_local_auth_ = false;
+  std::string remote_update_current_version_;
+  RemoteUpdateStage remote_update_stage_ = RemoteUpdateStage::idle;
+  std::string remote_update_latest_version_;
+  int remote_update_download_percent_ = 0;
+  int remote_update_estimated_restart_seconds_ = 0;
+  std::string remote_update_reason_;
+  uint32_t next_remote_update_request_id_ = 0;
+  uint32_t active_remote_update_request_id_ = 0;
+  bool remote_update_restarting_pending_ = false;
   // Cursor snapshots arrive on the transport callback thread and are applied
   // by the Slint UI thread. Keep the snapshot atomic as a unit so visibility
   // and shape cannot briefly come from different protocol messages.

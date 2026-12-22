@@ -1,6 +1,10 @@
 #include "video_decoder_factory.h"
 
 #include <exception>
+#if defined(_WIN32) || defined(_WIN64)
+#include <array>
+#include <mutex>
+#endif
 
 #include "dav1d/dav1d_av1_decoder.h"
 #if defined(_WIN32) || defined(_WIN64)
@@ -181,13 +185,42 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateInitializedVideoDecoder(
 
 bool VideoDecoderFactory::CheckIsHardwareAccelerationSupported(
     VideoCodecType codec_type) {
+#if defined(_WIN32) || defined(_WIN64)
+  if (codec_type != VideoCodecType::H264 &&
+      codec_type != VideoCodecType::H265 &&
+      codec_type != VideoCodecType::AV1) {
+    return false;
+  }
+  const size_t cache_index = static_cast<size_t>(codec_type);
+  static std::mutex cache_mutex;
+  static std::array<int8_t, 3> cached_support = {-1, -1, -1};
+  if (cache_index < cached_support.size()) {
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    if (cached_support[cache_index] >= 0) {
+      return cached_support[cache_index] != 0;
+    }
+  }
+  const bool supported = [&]() -> bool {
+#if MINIRTC_HAS_CUDA_DECODER
+    if (codec_type == VideoCodecType::H264) {
+      if (CheckIsCudaDecodeSupported()) return true;
+    } else if (CheckIsCudaDecodeSupported(CudaDecoderCodec(codec_type))) {
+      return true;
+    }
+#endif
+    return D3D11VideoDecoder::IsSupported(codec_type);
+  }();
+  if (cache_index < cached_support.size()) {
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    cached_support[cache_index] = supported ? 1 : 0;
+  }
+  return supported;
+#else
   if (codec_type == VideoCodecType::H265 || codec_type == VideoCodecType::AV1) {
 #if MINIRTC_HAS_CUDA_DECODER
     if (CheckIsCudaDecodeSupported(CudaDecoderCodec(codec_type))) return true;
 #endif
-#if defined(_WIN32) || defined(_WIN64)
-    return D3D11VideoDecoder::IsSupported(codec_type);
-#elif defined(__APPLE__) && (TARGET_OS_OSX || TARGET_OS_IOS)
+#if defined(__APPLE__) && (TARGET_OS_OSX || TARGET_OS_IOS)
     if (codec_type == VideoCodecType::AV1) {
 #if TARGET_OS_SIMULATOR
       return false;
@@ -215,17 +248,13 @@ bool VideoDecoderFactory::CheckIsHardwareAccelerationSupported(
   if (codec_type != VideoCodecType::H264) {
     return false;
   }
-#if defined(_WIN32) || defined(_WIN64)
-#if MINIRTC_HAS_CUDA_DECODER
-  if (CheckIsCudaDecodeSupported()) return true;
-#endif
-  return D3D11VideoDecoder::IsSupported(codec_type);
-#elif defined(__APPLE__)
+#if defined(__APPLE__)
   return VTIsHardwareDecodeSupported(kCMVideoCodecType_H264);
 #elif MINIRTC_HAS_CUDA_DECODER
   return CheckIsCudaDecodeSupported();
 #else
   return false;
+#endif
 #endif
 #endif
 }

@@ -1,6 +1,7 @@
 #include "service_host.h"
 
 #include <Aclapi.h>
+#include <ShlObj.h>
 #include <TlHelp32.h>
 #include <Userenv.h>
 #include <WtsApi32.h>
@@ -10,7 +11,9 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstring>
 #include <ctime>
+#include <cwctype>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -21,6 +24,7 @@
 #include <thread>
 #include <type_traits>
 
+#include "../../../updater/update_mirror.h"
 #include "interactive_state.h"
 #include "interactive_desktop.h"
 #include "desktop_transition_policy.h"
@@ -46,6 +50,14 @@ using Json = nlohmann::json;
 constexpr char kSecureDesktopKeyboardIpcCommandPrefix[] = "secure-input-key:";
 constexpr char kSecureDesktopMouseIpcCommandPrefix[] = "secure-input-mouse:";
 constexpr char kRelativeMouseIpcCommandPrefix[] = "secure-input-relative-mouse:";
+constexpr char kTriggerOfficialUpdateCommand[] = "trigger-official-update";
+constexpr char kTriggerOfficialUpdateCommandPrefix[] = "trigger-official-update:";
+constexpr char kServiceUpdateStatusCommand[] = "update-status";
+constexpr char kServiceUpdateCancelCommand[] = "update-cancel";
+constexpr char kServiceUpdateAckRestartCommand[] = "update-ack-restart";
+#if !(defined(CROSSDESK_PORTABLE) && CROSSDESK_PORTABLE)
+constexpr ULONGLONG kServiceUpdateCooldownMs = 3000;
+#endif
 constexpr wchar_t kCrossDeskClientProcessName[] = L"CrossDeck.exe";
 constexpr DWORD kCrossDeskClientMonitorIntervalMs = 1000;
 constexpr ULONGLONG kCrossDeskClientMonitorStartupGraceMs = 5000;
@@ -1126,6 +1138,17 @@ void CrossDeskServiceHost::ShutdownRuntime() {
 
   if (ipc_thread_.joinable()) {
     ipc_thread_.join();
+  }
+  privacy_uiaccess_launcher_.Shutdown();
+  {
+    std::lock_guard<std::mutex> lock(service_update_mutex_);
+    // Never terminate an in-flight --service-update updater here: it stops
+    // CrossDeckService itself before running the silent NSIS installer.
+    if (service_update_process_handle_ != nullptr) {
+      CloseHandle(service_update_process_handle_);
+      service_update_process_handle_ = nullptr;
+      service_update_process_id_ = 0;
+    }
   }
   if (session_state_thread_.joinable()) session_state_thread_.join();
   StopSecureInputHelper();
@@ -2249,6 +2272,7 @@ void CrossDeskServiceHost::RefreshSessionHelperReportedState() {
 
 void CrossDeskServiceHost::RecordSessionEvent(DWORD event_type,
                                               DWORD session_id) {
+  privacy_uiaccess_launcher_.OnSessionEvent(event_type, session_id);
   if (event_type == WTS_SESSION_LOGOFF) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     if (session_id == active_session_id_) ++unattended_logoff_generation_;
@@ -2316,6 +2340,17 @@ std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
     return {};
   };
 
+  // Privacy overlay hints are case/whitespace sensitive; parse before
+  // normalizing legacy verbs and strictly enforce privileged pipe auth.
+  if (IsPrivacyOverlayIpcCommand(command)) {
+    if (auto denied = authorize_privileged("privacy-overlay"); !denied.empty()) {
+      return denied;
+    }
+    return privacy_uiaccess_launcher_.HandleIpcCommand(
+        command, client_session_id, client_pipe, lifetime_mutex_name_,
+        console_mode_);
+  }
+
   // Password text is case/whitespace sensitive. Parse before normalizing the
   // legacy command verbs, and never accept the caller's desktop selection.
   if (command.rfind(kSecureTextInputCommandPrefix, 0) == 0) {
@@ -2348,9 +2383,35 @@ std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
   if (auto denied = authorize_privileged(
           normalized == kRdpHandoffCommand ? "rdp-handoff"
           : normalized == "sas"            ? "sas"
+          : (normalized == kTriggerOfficialUpdateCommand ||
+             normalized.rfind(kTriggerOfficialUpdateCommandPrefix, 0) == 0)
+                                           ? "trigger-official-update"
+          : normalized == kServiceUpdateStatusCommand
+                                           ? "update-status"
+          : normalized == kServiceUpdateCancelCommand
+                                           ? "update-cancel"
+          : normalized == kServiceUpdateAckRestartCommand
+                                           ? "update-ack-restart"
                                            : "privileged-ipc");
       !denied.empty()) {
     return denied;
+  }
+  if (normalized == kTriggerOfficialUpdateCommand) {
+    return HandleTriggerOfficialUpdate("", client_session_id, client_pipe);
+  }
+  if (normalized.rfind(kTriggerOfficialUpdateCommandPrefix, 0) == 0) {
+    return HandleTriggerOfficialUpdate(
+        normalized.substr(sizeof(kTriggerOfficialUpdateCommandPrefix) - 1),
+        client_session_id, client_pipe);
+  }
+  if (normalized == kServiceUpdateStatusCommand) {
+    return HandleServiceUpdateStatus();
+  }
+  if (normalized == kServiceUpdateCancelCommand) {
+    return HandleServiceUpdateCancel();
+  }
+  if (normalized == kServiceUpdateAckRestartCommand) {
+    return HandleServiceUpdateAckRestart();
   }
   if (normalized == kRdpHandoffCommand) {
     bool observed_rdp = false;
@@ -2808,6 +2869,383 @@ std::string CrossDeskServiceHost::SendSecureDesktopTextInput(
   return QueryNamedPipeMessage(
       GetCrossDeskSecureInputHelperPipeName(target.session_id),
       BuildSecureTextInputCommand(text, target.stage, target.desktop), 1000);
+}
+
+namespace {
+
+#if !(defined(CROSSDESK_PORTABLE) && CROSSDESK_PORTABLE)
+std::wstring NormalizeCanonicalLowerPath(const std::filesystem::path& path) {
+  std::error_code ec;
+  std::filesystem::path canonical = std::filesystem::weakly_canonical(path, ec);
+  std::wstring value = (ec || canonical.empty())
+                           ? path.lexically_normal().wstring()
+                           : canonical.wstring();
+  std::transform(value.begin(), value.end(), value.begin(), [](wchar_t ch) {
+    return static_cast<wchar_t>(towlower(static_cast<wint_t>(ch)));
+  });
+  return value;
+}
+
+bool IsRegularNonSymlinkFile(const std::filesystem::path& path) {
+  const DWORD attrs = GetFileAttributesW(path.c_str());
+  return attrs != INVALID_FILE_ATTRIBUTES &&
+         (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+         (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+}
+
+bool VerifyInstalledServiceDirectory(const std::filesystem::path& application) {
+  wchar_t directory[32768]{};
+  DWORD bytes = sizeof(directory);
+  if (RegGetValueW(
+          HKEY_LOCAL_MACHINE,
+          L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\CrossDeck",
+          L"InstallLocation", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, nullptr,
+          directory, &bytes) != ERROR_SUCCESS) {
+    return false;
+  }
+  return NormalizeCanonicalLowerPath(std::filesystem::path(directory) /
+                                     L"CrossDeck.exe") ==
+         NormalizeCanonicalLowerPath(application);
+}
+#endif
+
+bool ReadSharedSmallFile(const std::filesystem::path& path, size_t max_bytes,
+                         std::string* content_out) {
+  if (!content_out) return false;
+  content_out->clear();
+  HANDLE file = CreateFileW(
+      path.c_str(), GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return false;
+  std::string buffer;
+  buffer.resize(max_bytes + 1);
+  DWORD bytes_read = 0;
+  const BOOL ok = ReadFile(file, buffer.data(),
+                           static_cast<DWORD>(buffer.size()), &bytes_read,
+                           nullptr);
+  CloseHandle(file);
+  if (!ok || bytes_read == 0 || bytes_read > max_bytes) return false;
+  buffer.resize(bytes_read);
+  *content_out = std::move(buffer);
+  return true;
+}
+
+bool WriteMarkerFile(const std::filesystem::path& path, const char* text) {
+  HANDLE file = CreateFileW(
+      path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+      FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return false;
+  const DWORD length = static_cast<DWORD>(std::strlen(text));
+  DWORD written = 0;
+  const BOOL ok = WriteFile(file, text, length, &written, nullptr);
+  CloseHandle(file);
+  return ok != FALSE && written == length;
+}
+
+}  // namespace
+
+void CrossDeskServiceHost::ReapServiceUpdateProcessLocked() {
+  if (service_update_process_handle_ == nullptr) return;
+  if (WaitForSingleObject(service_update_process_handle_, 0) != WAIT_OBJECT_0) {
+    return;
+  }
+  DWORD exit_code = 1;
+  GetExitCodeProcess(service_update_process_handle_, &exit_code);
+  CloseHandle(service_update_process_handle_);
+  service_update_process_handle_ = nullptr;
+  service_update_process_id_ = 0;
+  service_update_exit_code_ = exit_code;
+}
+
+std::string CrossDeskServiceHost::HandleTriggerOfficialUpdate(
+    const std::string& mirror_arg, DWORD client_session_id,
+    HANDLE client_pipe) {
+#if defined(CROSSDESK_PORTABLE) && CROSSDESK_PORTABLE
+  (void)mirror_arg;
+  (void)client_session_id;
+  (void)client_pipe;
+  return BuildErrorJson("portable_build", ERROR_NOT_SUPPORTED);
+#else
+  if (console_mode_ || !IsLocalSystemProcess()) {
+    return BuildErrorJson("service_not_local_system", ERROR_ACCESS_DENIED);
+  }
+
+  updater::UpdateMirror mirror = updater::UpdateMirror::Auto;
+  if (!mirror_arg.empty()) {
+    const auto parsed = updater::TryParseUpdateMirror(mirror_arg);
+    if (!parsed) {
+      return BuildErrorJson("invalid_update_mirror", ERROR_INVALID_PARAMETER);
+    }
+    mirror = *parsed;
+  }
+
+  std::lock_guard<std::mutex> lock(service_update_mutex_);
+  ReapServiceUpdateProcessLocked();
+  if (service_update_process_handle_ != nullptr) {
+    return BuildErrorJson("already_running", ERROR_BUSY);
+  }
+  const ULONGLONG now = GetTickCount64();
+  if (service_update_last_trigger_tick_ != 0 &&
+      now >= service_update_last_trigger_tick_ &&
+      now - service_update_last_trigger_tick_ < kServiceUpdateCooldownMs) {
+    return BuildErrorJson("update_rate_limited", ERROR_BUSY);
+  }
+
+  const std::wstring own_exe_str = platform::CurrentExecutablePath();
+  if (own_exe_str.empty()) {
+    return BuildErrorJson("service_path_unavailable", ERROR_PATH_NOT_FOUND);
+  }
+  const std::filesystem::path own_dir =
+      std::filesystem::path(own_exe_str).parent_path();
+  const std::filesystem::path app_exe = own_dir / L"CrossDeck.exe";
+  const std::filesystem::path updater_exe = own_dir / L"crossdeck_updater.exe";
+  if (!IsRegularNonSymlinkFile(app_exe) ||
+      !IsRegularNonSymlinkFile(updater_exe) ||
+      NormalizeCanonicalLowerPath(updater_exe.parent_path()) !=
+          NormalizeCanonicalLowerPath(app_exe.parent_path()) ||
+      !VerifyInstalledServiceDirectory(app_exe)) {
+    return BuildErrorJson("unsupported_installation", ERROR_NOT_SUPPORTED);
+  }
+
+  if (!service_update_job_dir_.empty()) {
+    const std::filesystem::path previous_dir(service_update_job_dir_);
+    if (previous_dir.filename().wstring().rfind(L"CrossDeck-service-update-",
+                                                0) == 0) {
+      std::error_code ignored;
+      std::filesystem::remove_all(previous_dir, ignored);
+    }
+    service_update_job_dir_.clear();
+  }
+
+  // Create a SY/BA-only private job directory in ProgramData.
+  PWSTR program_data = nullptr;
+  if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr,
+                                  &program_data)) ||
+      program_data == nullptr) {
+    return BuildErrorJson("program_data_unavailable", ERROR_PATH_NOT_FOUND);
+  }
+  const std::filesystem::path base_dir(program_data);
+  CoTaskMemFree(program_data);
+
+  GUID job_guid{};
+  wchar_t guid_text[40]{};
+  if (FAILED(CoCreateGuid(&job_guid)) ||
+      StringFromGUID2(job_guid, guid_text, 40) == 0) {
+    return BuildErrorJson("create_guid_failed", ERROR_GEN_FAILURE);
+  }
+  const std::filesystem::path job_dir =
+      base_dir / (L"CrossDeck-service-update-" + std::wstring(guid_text));
+
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  constexpr wchar_t kPrivateUpdateDirSddl[] =
+      L"O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          kPrivateUpdateDirSddl, SDDL_REVISION_1, &descriptor, nullptr)) {
+    return BuildErrorJson("update_dir_acl_failed", GetLastError());
+  }
+  SECURITY_ATTRIBUTES dir_sa{sizeof(dir_sa), descriptor, FALSE};
+  const BOOL created_dir = CreateDirectoryW(job_dir.c_str(), &dir_sa);
+  const DWORD dir_err = created_dir ? ERROR_SUCCESS : GetLastError();
+  LocalFree(descriptor);
+  if (!created_dir) {
+    return BuildErrorJson("create_update_dir_failed", dir_err);
+  }
+
+  const DWORD dir_attrs = GetFileAttributesW(job_dir.c_str());
+  if (dir_attrs == INVALID_FILE_ATTRIBUTES ||
+      (dir_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+      (dir_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    std::error_code ignored;
+    std::filesystem::remove_all(job_dir, ignored);
+    return BuildErrorJson("update_dir_reparse_rejected", ERROR_ACCESS_DENIED);
+  }
+
+  const std::filesystem::path relocated_updater =
+      job_dir / L"crossdeck_updater.exe";
+  if (!CopyFileW(updater_exe.c_str(), relocated_updater.c_str(), TRUE)) {
+    const DWORD copy_err = GetLastError();
+    std::error_code ignored;
+    std::filesystem::remove_all(job_dir, ignored);
+    return BuildErrorJson("stage_updater_failed", copy_err);
+  }
+
+  // Pin the relocated helper read-only while launching so it cannot be swapped.
+  HANDLE pin_handle = CreateFileW(
+      relocated_updater.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (pin_handle == INVALID_HANDLE_VALUE) {
+    const DWORD pin_err = GetLastError();
+    std::error_code ignored;
+    std::filesystem::remove_all(job_dir, ignored);
+    return BuildErrorJson("pin_updater_failed", pin_err);
+  }
+
+  ULONG caller_pid = 0;
+  GetNamedPipeClientProcessId(client_pipe, &caller_pid);
+  const bool service_restart_mode =
+      (caller_pid != 0 && caller_pid == unattended_process_id_.load()) ||
+      IsUnattendedEnabled();
+  const std::wstring restart_mode =
+      service_restart_mode ? L"service" : L"interactive";
+  const std::string mirror_key(updater::UpdateMirrorToKey(mirror));
+
+  std::wstring command_line =
+      QuoteWindowsArgument(relocated_updater.wstring()) +
+      L" --service-update " + QuoteWindowsArgument(job_dir.wstring()) + L" " +
+      QuoteWindowsArgument(app_exe.wstring()) + L" --mirror=" +
+      Utf8ToWide(mirror_key) + L" --restart-mode=" + restart_mode +
+      L" --restart-session=" + std::to_wstring(client_session_id);
+
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  PROCESS_INFORMATION process{};
+  const BOOL launched = CreateProcessW(
+      relocated_updater.c_str(), command_line.data(), nullptr, nullptr, FALSE,
+      CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, job_dir.c_str(), &startup,
+      &process);
+  const DWORD launch_err = launched ? ERROR_SUCCESS : GetLastError();
+  CloseHandle(pin_handle);
+  if (!launched) {
+    std::error_code ignored;
+    std::filesystem::remove_all(job_dir, ignored);
+    return BuildErrorJson("launch_updater_failed", launch_err);
+  }
+
+  CloseHandle(process.hThread);
+  service_update_process_handle_ = process.hProcess;
+  service_update_process_id_ = process.dwProcessId;
+  service_update_exit_code_ = STILL_ACTIVE;
+  service_update_last_trigger_tick_ = now;
+  service_update_job_dir_ = job_dir.wstring();
+
+  LOG_INFO(
+      "Started silent official service update: pid={}, mirror={}, "
+      "restart_mode={}, session_id={}",
+      process.dwProcessId, mirror_key,
+      service_restart_mode ? "service" : "interactive", client_session_id);
+  return Json{{"ok", true},
+              {"started", true},
+              {"pid", process.dwProcessId},
+              {"mirror", mirror_key}}
+      .dump();
+#endif
+}
+
+std::string CrossDeskServiceHost::HandleServiceUpdateStatus() {
+  std::lock_guard<std::mutex> lock(service_update_mutex_);
+  ReapServiceUpdateProcessLocked();
+  const bool active = service_update_process_handle_ != nullptr;
+
+  if (service_update_job_dir_.empty()) {
+    return Json{{"ok", true},
+                {"active", false},
+                {"stage", "idle"},
+                {"progress", 0},
+                {"current_version", ""},
+                {"target_version", ""},
+                {"estimated_restart_seconds", 0},
+                {"error_code", ""},
+                {"reason", ""}}
+        .dump();
+  }
+
+  std::string raw;
+  const std::filesystem::path status_path =
+      std::filesystem::path(service_update_job_dir_) / L"status.json";
+  if (ReadSharedSmallFile(status_path, 16384, &raw) &&
+      IsJsonNestingWithinLimit(raw)) {
+    auto parsed = Json::parse(raw, nullptr, false);
+    if (parsed.is_object()) {
+      std::string stage = parsed.value("stage", std::string("checking"));
+      int progress = parsed.value("progress", 0);
+      std::string current_version = parsed.value("current_version", std::string());
+      std::string target_version = parsed.value("target_version", std::string());
+      int restart_seconds = parsed.value("estimated_restart_seconds", 0);
+      std::string error_code = parsed.value("error_code", std::string());
+      std::string reason = parsed.value("reason", std::string());
+      if (!active && stage != "up_to_date" && stage != "failed" &&
+          stage != "idle" && service_update_exit_code_ != 0) {
+        stage = "failed";
+        if (error_code.empty()) error_code = "updater_exited";
+        if (reason.empty()) {
+          reason = "Service updater exited with code " +
+                   std::to_string(service_update_exit_code_);
+        }
+      }
+      return Json{{"ok", true},
+                  {"active", active},
+                  {"stage", stage},
+                  {"progress", (std::max)(0, (std::min)(100, progress))},
+                  {"current_version", current_version},
+                  {"target_version", target_version},
+                  {"estimated_restart_seconds", (std::max)(0, restart_seconds)},
+                  {"error_code", error_code},
+                  {"reason", reason}}
+          .dump();
+    }
+  }
+
+  if (active) {
+    return Json{{"ok", true},
+                {"active", true},
+                {"stage", "checking"},
+                {"progress", 0},
+                {"current_version", ""},
+                {"target_version", ""},
+                {"estimated_restart_seconds", 0},
+                {"error_code", ""},
+                {"reason", ""}}
+        .dump();
+  }
+
+  if (service_update_exit_code_ == 0) {
+    return Json{{"ok", true},
+                {"active", false},
+                {"stage", "idle"},
+                {"progress", 100},
+                {"current_version", ""},
+                {"target_version", ""},
+                {"estimated_restart_seconds", 0},
+                {"error_code", ""},
+                {"reason", ""}}
+        .dump();
+  }
+
+  return Json{{"ok", true},
+              {"active", false},
+              {"stage", "failed"},
+              {"progress", 0},
+              {"current_version", ""},
+              {"target_version", ""},
+              {"estimated_restart_seconds", 0},
+              {"error_code", "updater_exited"},
+              {"reason", "Service updater exited with code " +
+                             std::to_string(service_update_exit_code_)}}
+      .dump();
+}
+
+std::string CrossDeskServiceHost::HandleServiceUpdateCancel() {
+  std::lock_guard<std::mutex> lock(service_update_mutex_);
+  ReapServiceUpdateProcessLocked();
+  if (service_update_job_dir_.empty()) {
+    return Json{{"ok", true}, {"cancelled", false}}.dump();
+  }
+  const bool written = WriteMarkerFile(
+      std::filesystem::path(service_update_job_dir_) / L"cancel", "cancel\n");
+  return Json{{"ok", written}, {"cancelled", written}}.dump();
+}
+
+std::string CrossDeskServiceHost::HandleServiceUpdateAckRestart() {
+  std::lock_guard<std::mutex> lock(service_update_mutex_);
+  ReapServiceUpdateProcessLocked();
+  if (service_update_job_dir_.empty()) {
+    return Json{{"ok", true}, {"acked", false}}.dump();
+  }
+  const bool written = WriteMarkerFile(
+      std::filesystem::path(service_update_job_dir_) / L"restart-acked",
+      "acked\n");
+  return Json{{"ok", written}, {"acked", written}}.dump();
 }
 
 ServiceRegistrationState QueryCrossDeskServiceRegistration(

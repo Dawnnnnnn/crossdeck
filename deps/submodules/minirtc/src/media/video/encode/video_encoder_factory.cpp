@@ -1,6 +1,10 @@
 #include "video_encoder_factory.h"
 
 #include <exception>
+#ifdef _WIN32
+#include <array>
+#include <mutex>
+#endif
 
 #include "avt/svt_av1_encoder.h"
 #if !defined(MINIRTC_IOS)
@@ -213,17 +217,46 @@ bool VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
     VideoCodecType codec_type) {
 #ifdef _WIN32
   if (codec_type != VideoCodecType::H264 && codec_type != VideoCodecType::H265 &&
-      codec_type != VideoCodecType::AV1) return false;
+      codec_type != VideoCodecType::AV1) {
+    return false;
+  }
+  const size_t cache_index = static_cast<size_t>(codec_type);
+  static std::mutex cache_mutex;
+  static std::array<int8_t, 3> cached_support = {-1, -1, -1};
+  if (cache_index < cached_support.size()) {
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    if (cached_support[cache_index] >= 0) {
+      return cached_support[cache_index] != 0;
+    }
+  }
+  const bool supported = [&]() -> bool {
 #if MINIRTC_HAS_CUDA_ENCODER
-  if (CheckIsCudaEncodeSupported(codec_type)) return true;
+    if (CheckIsCudaEncodeSupported(codec_type)) return true;
 #endif
-  if (WmfVideoEncoder::IsSupported(codec_type)) return true;
 #if defined(MINIRTC_USE_AMF)
-  return CreateAmfVideoEncoder(std::make_shared<SystemClock>(), codec_type, nullptr,
-                               MediaCodecConfig{}) != nullptr;
-#else
-  return false;
+    // On pure AMD systems (no NVIDIA GPU), probe native AMF first to skip
+    // cold-starting a redundant Media Foundation MFT (e.g. AMDh265Encoder).
+    const bool prefer_native_amf = HasAmdAdapterWithoutNvidia();
+    if (prefer_native_amf &&
+        CreateAmfVideoEncoder(std::make_shared<SystemClock>(), codec_type,
+                              nullptr, MediaCodecConfig{}) != nullptr) {
+      return true;
+    }
 #endif
+    if (WmfVideoEncoder::IsSupported(codec_type)) return true;
+#if defined(MINIRTC_USE_AMF)
+    if (!prefer_native_amf) {
+      return CreateAmfVideoEncoder(std::make_shared<SystemClock>(), codec_type,
+                                   nullptr, MediaCodecConfig{}) != nullptr;
+    }
+#endif
+    return false;
+  }();
+  if (cache_index < cached_support.size()) {
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    cached_support[cache_index] = supported ? 1 : 0;
+  }
+  return supported;
 #else
   if (codec_type == VideoCodecType::H265 || codec_type == VideoCodecType::AV1) {
 #if MINIRTC_HAS_CUDA_ENCODER

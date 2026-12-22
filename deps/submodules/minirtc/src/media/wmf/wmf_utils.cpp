@@ -109,9 +109,10 @@ HRESULT ReadBytes(IMFSample* sample, std::vector<uint8_t>& bytes) {
 
 void ShutdownTransform(ComPtr<IMFTransform>& transform) {
   if (!transform) return;
-  transform->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
   transform->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
   transform->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+  transform->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+  transform->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
   ComPtr<IMFShutdown> shutdown;
   if (SUCCEEDED(transform.As(&shutdown))) shutdown->Shutdown();
   transform.Reset();

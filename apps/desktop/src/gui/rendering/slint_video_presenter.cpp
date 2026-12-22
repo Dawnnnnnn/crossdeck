@@ -102,6 +102,20 @@ struct SlintVideoPresenter<Window>::Impl : std::enable_shared_from_this<Impl> {
   bool gl_low_latency_mode = false;
   uint64_t gl_last_counted_sequence = 0;
   int gl_presented_since_sync = 0;
+#if defined(_WIN32)
+  bool d3d11_attached = false;
+  bool d3d11_was_active = false;
+
+  bool EnsureWindowsDirectScanoutAttached() {
+    if (!stream || d3d11_attached) return false;
+    auto* opengl_renderer = dynamic_cast<OpenGlVideoRenderer*>(renderer.get());
+    if (!opengl_renderer) return false;
+    HWND hwnd = (*stream)->window().win32_hwnd();
+    if (!hwnd) return false;
+    d3d11_attached = true;
+    return opengl_renderer->AttachDirectScanoutHost(hwnd, dirty_callback);
+  }
+#endif
 #endif
 
   void MarkDirty() const {
@@ -186,6 +200,15 @@ struct SlintVideoPresenter<Window>::Impl : std::enable_shared_from_this<Impl> {
           if (state == slint::RenderingState::BeforeRendering && stream &&
               opengl_renderer && opengl_renderer->IsReady() &&
               (*stream)->get_native_video_enabled()) {
+#if defined(_WIN32)
+            if (opengl_renderer->IsDirectScanoutActive()) {
+              // D3D11 Flip Model owns the surface; skip redundant WGL drawing
+              // and keep a redraw queued for instant zero-flash exit fallback.
+              gl_requested_sequence = 0;
+              gl_redraw_pending = true;
+              return;
+            }
+#endif
             const auto window_size = (*stream)->window().size();
             const float scale_factor =
                 std::max(1.0f, (*stream)->window().scale_factor());
@@ -362,6 +385,8 @@ bool SlintVideoPresenter<Window>::EnsureAttached() {
     LOG_WARN("No compatible Slint surface for Metal video, using CPU rendering "
              "with Slint pixel buffers");
   }
+#elif defined(_WIN32)
+  return impl_->EnsureWindowsDirectScanoutAttached();
 #endif
   return false;
 }
@@ -377,6 +402,16 @@ bool SlintVideoPresenter<Window>::NeedsRedraw() const {
   const auto* opengl_renderer =
       dynamic_cast<const OpenGlVideoRenderer*>(impl_->renderer.get());
   const bool native_gl_ready = opengl_renderer && opengl_renderer->IsReady();
+#if defined(_WIN32)
+  if (native_gl_ready) {
+    if (opengl_renderer->HasDirectScanoutPendingUpdate()) {
+      return true;
+    }
+    if (opengl_renderer->IsDirectScanoutActive()) {
+      return false;
+    }
+  }
+#endif
   if (native_gl_ready && opengl_renderer->HasPendingFrame(impl_->remote_id)) {
     return true;
   }
@@ -392,6 +427,11 @@ template <typename Window>
 void SlintVideoPresenter<Window>::OnVisibilityChanged([[maybe_unused]] bool visible) {
 #if !defined(__APPLE__) && !defined(__OHOS__)
   auto* opengl_renderer = dynamic_cast<OpenGlVideoRenderer*>(impl_->renderer.get());
+#if defined(_WIN32)
+  if (opengl_renderer) {
+    opengl_renderer->SyncDirectScanoutUi(visible);
+  }
+#endif
   std::lock_guard lock(impl_->gl_mutex);
   if (opengl_renderer) opengl_renderer->SetSuspended(!visible);
   impl_->gl_requested_sequence = 0;
@@ -424,7 +464,34 @@ void SlintVideoPresenter<Window>::SetLowLatencyMode(bool enabled) {
 template <typename Window>
 void SlintVideoPresenter<Window>::SetDirectScanoutAllowed(bool allowed) {
   if (!impl_ || !impl_->renderer) return;
+#if defined(_WIN32)
+  if (allowed) {
+    impl_->EnsureWindowsDirectScanoutAttached();
+  }
+  const bool was_active =
+      impl_->d3d11_was_active || impl_->renderer->IsDirectScanoutActive();
   impl_->renderer->SetDirectScanoutAllowed(allowed);
+  auto* opengl_renderer =
+      dynamic_cast<OpenGlVideoRenderer*>(impl_->renderer.get());
+  if (opengl_renderer && impl_->stream) {
+    const bool visible = (*impl_->stream)->window().is_visible() &&
+                         !(*impl_->stream)->window().is_minimized();
+    opengl_renderer->SyncDirectScanoutUi(visible);
+  }
+  const bool active_now = impl_->renderer->IsDirectScanoutActive();
+  impl_->d3d11_was_active = active_now;
+  if (was_active && !active_now && impl_->stream) {
+    {
+      std::lock_guard lock(impl_->gl_mutex);
+      impl_->gl_requested_sequence = 0;
+      impl_->gl_redraw_pending = true;
+    }
+    (*impl_->stream)->window().request_redraw_now();
+    impl_->MarkDirty();
+  }
+#else
+  impl_->renderer->SetDirectScanoutAllowed(allowed);
+#endif
 }
 
 template <typename Window>
@@ -506,6 +573,36 @@ typename SlintVideoPresenter<Window>::PresentResult SlintVideoPresenter<Window>:
     return result;
   }
   if (opengl_renderer && opengl_renderer->IsReady()) {
+#if defined(_WIN32)
+    impl_->EnsureWindowsDirectScanoutAttached();
+    const bool win_visible = (*impl_->stream)->window().is_visible() &&
+                             !(*impl_->stream)->window().is_minimized();
+    opengl_renderer->SyncDirectScanoutUi(win_visible);
+    const bool direct_active = opengl_renderer->IsDirectScanoutActive();
+    const bool exited_direct = impl_->d3d11_was_active && !direct_active;
+    impl_->d3d11_was_active = direct_active;
+    if (exited_direct) {
+      std::lock_guard lock(impl_->gl_mutex);
+      impl_->gl_requested_sequence = 0;
+      impl_->gl_redraw_pending = true;
+    }
+    if (direct_active) {
+      if (!(*impl_->stream)->get_native_video_enabled()) {
+        (*impl_->stream)->set_native_video_enabled(true);
+      }
+      int d3d_presented = 0;
+      const auto d3d_outcome =
+          opengl_renderer->PollDirectScanoutOutcome(&d3d_presented);
+      result.new_frames += d3d_presented;
+      if (d3d_outcome.result == VideoRenderer::RenderResult::rendered) {
+        (*impl_->stream)->set_has_frame(true);
+        ClearReceiving(**impl_->stream);
+        result.width = d3d_outcome.width;
+        result.height = d3d_outcome.height;
+      }
+      return result;
+    }
+#endif
     bool needs_redraw = opengl_renderer->SetSelectedStream(impl_->remote_id);
     if (!(*impl_->stream)->get_native_video_enabled()) {
       (*impl_->stream)->set_native_video_enabled(true);
@@ -676,6 +773,13 @@ void SlintVideoPresenter<Window>::Detach() {
   }
   impl_->attachment_attempts = 0;
   impl_->skip_attachment_once = false;
+#elif defined(_WIN32)
+  if (auto* opengl_renderer =
+          dynamic_cast<OpenGlVideoRenderer*>(impl_->renderer.get())) {
+    opengl_renderer->DetachDirectScanoutHost();
+  }
+  impl_->d3d11_attached = false;
+  impl_->d3d11_was_active = false;
 #endif
   impl_->stream = nullptr;
   impl_->dirty_callback = {};

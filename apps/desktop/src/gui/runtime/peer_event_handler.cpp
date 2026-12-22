@@ -687,6 +687,22 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
           props->auto_match_resolution_initial_sent_ = false;
           props->auto_match_resolution_mode_ = AutoMatchResolutionMode::off;
           props->auto_match_resolution_reason_.clear();
+          props->remote_dpi_supported_ = false;
+          props->remote_dpi_by_display_.clear();
+        }
+        {
+          std::lock_guard lock(props->remote_update_mutex_);
+          props->remote_update_supported_ = false;
+          props->remote_update_silent_capable_ = false;
+          props->remote_update_requires_local_auth_ = false;
+          props->remote_update_current_version_.clear();
+          props->remote_update_stage_ = RemoteUpdateStage::idle;
+          props->remote_update_latest_version_.clear();
+          props->remote_update_download_percent_ = 0;
+          props->remote_update_estimated_restart_seconds_ = 0;
+          props->remote_update_reason_.clear();
+          props->active_remote_update_request_id_ = 0;
+          props->remote_update_restarting_pending_ = false;
         }
         {
           std::lock_guard lock(props->remote_app_mutex_);
@@ -817,10 +833,12 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
 #if _WIN32
       runtime->last_windows_service_status_tick_ = 0;
 #endif
-      if (!runtime->UsesHostMirror(remote_id))
+      if (!runtime->UsesHostMirror(remote_id)) {
         runtime->AnnounceHostCapabilities(remote_id);
-      else
+        runtime->ScheduleDisplayDpiAnnounce(remote_id);
+      } else {
         runtime->SendCurrentHostAudioStatus(remote_id);
+      }
 
       runtime->is_server_mode_ = true;
       runtime->remote_client_id_ = remote_id;
@@ -981,6 +999,20 @@ nlohmann::json GuiRuntime::BuildHostInformation(bool advertise_trust,
   action.i.supports_hevc_444_decode = caps_ok && video_caps.hevc_444_hw_decode;
   action.i.supports_auto_match_resolution =
       !unattended_host_ && UserSessionFeaturesAvailable();
+  action.i.supports_remote_dpi =
+      !unattended_host_ && UserSessionFeaturesAvailable() &&
+      DisplayDpiRuntime::PlatformSupportsRemoteDpi();
+  const auto update_caps = QueryHostRemoteUpdateCapabilities();
+  action.i.remote_update_supported = update_caps.supported;
+  action.i.remote_update_silent_capable = update_caps.silent_capable;
+  action.i.remote_update_requires_local_auth = update_caps.requires_local_auth;
+  if (!update_caps.current_version.empty() &&
+      update_caps.current_version.size() <
+          sizeof(action.i.remote_update_current_version)) {
+    std::memcpy(action.i.remote_update_current_version,
+                update_caps.current_version.c_str(),
+                update_caps.current_version.size() + 1);
+  }
   for (std::size_t i = 0; i < action.i.display_num; ++i)
     LOG_INFO("Local display [{}:{}] {}x{}", i + 1, action.i.display_list[i],
              action.i.right[i] - action.i.left[i], action.i.bottom[i] - action.i.top[i]);

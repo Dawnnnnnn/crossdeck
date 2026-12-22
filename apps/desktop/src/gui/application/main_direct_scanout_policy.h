@@ -22,6 +22,8 @@ struct MainDirectScanoutInput {
   bool window_active = false;
   bool appkit_fullscreen = false;
   bool appkit_active = false;
+  bool native_fullscreen = false;
+  bool native_active = false;
   bool game_mode_enabled = false;
   bool game_mouse_active = false;
   bool game_exit_requested = false;
@@ -31,7 +33,7 @@ struct MainDirectScanoutInput {
   bool pointer_in_top_wake_zone = false;
 };
 
-// Pure gating policy for macOS main-screen Direct-to-Display scanout.
+// Pure gating policy for macOS and Windows main-screen DirectScanout.
 // Unlocks direct scanout for both normal fullscreen (with native hardware
 // cursor) and game mode, while ensuring top-edge menu bar access, toolbar
 // expansion, overlays, and software-drawn cursors always exit scanout cleanly.
@@ -75,8 +77,10 @@ class MainDirectScanoutPolicy {
 
   bool Evaluate(const MainDirectScanoutInput& in,
                 Clock::time_point now) noexcept {
+    const bool platform_fullscreen = in.appkit_fullscreen || in.native_fullscreen;
+    const bool platform_active = in.appkit_active || in.native_active;
     const bool fullscreen =
-        in.fullscreen_enabled && !in.fullscreen_transitioning && in.appkit_fullscreen;
+        in.fullscreen_enabled && !in.fullscreen_transitioning && platform_fullscreen;
     if (!fullscreen) {
       was_fullscreen_ = false;
       fullscreen_entered_at_ = {};
@@ -145,7 +149,7 @@ class MainDirectScanoutPolicy {
            fullscreen &&
            in.video_area_top_zero &&
            in.window_active &&
-           in.appkit_active &&
+           platform_active &&
            !in.game_exit_requested &&
            !in.has_slint_overlay &&
            fullscreen_intro_cleared &&
@@ -165,6 +169,75 @@ class MainDirectScanoutPolicy {
   Clock::time_point game_mode_enabled_at_{};
   bool saw_slint_cursor_ = false;
   Clock::time_point slint_cursor_hidden_at_{};
+};
+
+struct DisplayDirectScanoutInput {
+  bool display_ready = false;
+  bool native_video_enabled = false;
+  bool fullscreen_enabled = false;
+  bool native_fullscreen = false;
+  bool video_area_top_zero = false;
+  bool window_active = false;
+  bool native_active = false;
+  bool has_slint_cursor = false;
+  bool pointer_in_top_wake_zone = false;
+};
+
+// Pure gating policy for secondary detached DisplayWindow fullscreen scanout
+// shared by macOS Metal and Windows D3D11 Flip Model.
+class DisplayDirectScanoutPolicy {
+ public:
+  using Clock = std::chrono::steady_clock;
+  static constexpr float kTopWakeGuardPoints = 48.0f;
+  static constexpr auto kFullscreenIntroDelay = std::chrono::milliseconds(3400);
+  static constexpr auto kTopWakeReleaseDelay = std::chrono::milliseconds(500);
+
+  void Reset() noexcept {
+    was_fullscreen_ = false;
+    fullscreen_entered_at_ = {};
+    top_exit_overlay_until_ = {};
+  }
+
+  void TriggerTopWake(Clock::time_point now) noexcept {
+    top_exit_overlay_until_ = now + kTopWakeReleaseDelay;
+  }
+
+  bool IsTopWakeActive(Clock::time_point now) const noexcept {
+    return top_exit_overlay_until_ != Clock::time_point{} &&
+           now < top_exit_overlay_until_;
+  }
+
+  bool Evaluate(const DisplayDirectScanoutInput& in,
+                Clock::time_point now) noexcept {
+    const bool fullscreen = in.fullscreen_enabled && in.native_fullscreen;
+    if (!fullscreen) {
+      Reset();
+      return false;
+    }
+    if (!was_fullscreen_) {
+      was_fullscreen_ = true;
+      fullscreen_entered_at_ = now;
+    }
+    if (in.pointer_in_top_wake_zone) {
+      TriggerTopWake(now);
+    }
+    const bool intro_cleared =
+        fullscreen_entered_at_ != Clock::time_point{} &&
+        now - fullscreen_entered_at_ >= kFullscreenIntroDelay;
+    return in.display_ready &&
+           in.native_video_enabled &&
+           in.video_area_top_zero &&
+           in.window_active &&
+           in.native_active &&
+           intro_cleared &&
+           !IsTopWakeActive(now) &&
+           !in.has_slint_cursor;
+  }
+
+ private:
+  bool was_fullscreen_ = false;
+  Clock::time_point fullscreen_entered_at_{};
+  Clock::time_point top_exit_overlay_until_{};
 };
 
 }  // namespace crossdesk

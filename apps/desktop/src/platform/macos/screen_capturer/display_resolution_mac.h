@@ -283,6 +283,62 @@ CaptureMacDisplayResolution(const std::vector<DisplayInfo> &displays,
   };
 }
 
+struct MacDisplayHidpiInfo {
+  std::string display_key;
+  int current_scale_percent = 100;
+  int recommended_scale_percent = 100;
+  bool is_hidpi = false;
+  DisplayResolution logical_resolution;
+  DisplayResolution pixel_resolution;
+  std::vector<DisplayResolution> hidpi_logical_modes;
+};
+
+inline bool QueryMacDisplayHidpiScale(const DisplayInfo &display,
+                                      MacDisplayHidpiInfo &out) {
+  out = {};
+  CGDirectDisplayID id = 0;
+  if (!ResolveMacResolutionDisplay(display, id, out.display_key))
+    return false;
+  MacResolutionModes modes(id);
+  const auto logical = MacDisplayResolution(modes.current);
+  const auto pixels = MacDisplayPixelSize(modes.current);
+  if (!ValidDisplayResolution(logical))
+    return false;
+  out.logical_resolution = logical;
+  if (pixels) {
+    out.pixel_resolution = *pixels;
+    out.is_hidpi = pixels->width > logical.width || pixels->height > logical.height;
+    const double ratio =
+        static_cast<double>(pixels->width) / static_cast<double>(logical.width);
+    const int pct = static_cast<int>(std::lround(ratio * 100.0));
+    out.current_scale_percent = (std::max)(100, (std::min)(400, pct));
+  } else {
+    out.pixel_resolution = logical;
+    out.is_hidpi = false;
+    out.current_scale_percent = 100;
+  }
+
+  // Collect HiDPI logical modes (backing pixels > logical points) so callers
+  // can present macOS scaling alongside logical resolution choices.
+  std::map<std::pair<int, int>, DisplayResolution> hidpi_modes;
+  for (auto mode : modes.Choices()) {
+    const auto mode_logical = MacDisplayResolution(mode);
+    const auto mode_pixels = MacDisplayPixelSize(mode);
+    if (!ValidDisplayResolution(mode_logical) || !mode_pixels)
+      continue;
+    if (mode_pixels->width > mode_logical.width ||
+        mode_pixels->height > mode_logical.height) {
+      hidpi_modes[{mode_logical.width, mode_logical.height}] = mode_logical;
+    }
+  }
+  for (auto it = hidpi_modes.rbegin(); it != hidpi_modes.rend(); ++it) {
+    out.hidpi_logical_modes.push_back(it->second);
+  }
+  out.recommended_scale_percent =
+      (out.is_hidpi || !out.hidpi_logical_modes.empty()) ? 200 : 100;
+  return true;
+}
+
 } // namespace crossdesk
 
 #endif

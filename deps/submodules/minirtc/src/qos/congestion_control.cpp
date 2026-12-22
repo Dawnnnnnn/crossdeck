@@ -80,15 +80,26 @@ CongestionControl::~CongestionControl() {}
 
 NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
                                                      Timestamp at_time,
-                                                     bool route_changed) {
+                                                     bool route_changed,
+                                                     bool lan_direct,
+                                                     bool host_lan_pair) {
   NetworkControlUpdate update;
-  if (relay_path_ == relay_path && !route_changed) return update;
+  const bool effective_lan_direct = !relay_path && lan_direct;
+  const bool effective_host_lan = !relay_path && host_lan_pair;
+  if (relay_path_ == relay_path &&
+      lan_direct_path_ == effective_lan_direct &&
+      host_lan_pair_ == effective_host_lan && !route_changed) {
+    return update;
+  }
   relay_path_ = relay_path;
+  lan_direct_path_ = effective_lan_direct;
+  host_lan_pair_ = effective_host_lan;
+  lan_startup_promoted_ = effective_lan_direct;
+  route_started_at_ = at_time;
   ResetDirectFeedback();
   probe_controller_->SetRelayPath(relay_path);
-  const DataRate start =
-      DataRate::BitsPerSec(relay_path ? starting_bitrates_.relay_bps
-                                      : starting_bitrates_.direct_bps);
+  const DataRate start = DataRate::BitsPerSec(
+      starting_bitrates_.EffectiveStartBitrate(relay_path, lan_direct_path_));
   bandwidth_estimation_->OnRouteChange(
       relay_path ? relay_config_.loss_recovery_max_increase : 1.3);
   if (relay_path) {
@@ -140,7 +151,70 @@ NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
   // Also publish when the new route happens to start at the previous target.
   update.pacer_config = GetPacingRates(at_time);
   LOG_INFO("Congestion-control route reset: path={} starting_bitrate_bps={}",
-           relay_path ? "relay" : "direct", start.bps());
+           relay_path ? "relay" : (lan_direct_path_ ? "lan_direct" : "direct"),
+           start.bps());
+  return update;
+}
+
+bool CongestionControl::TryPromoteLanStartupLocked(Timestamp at_time,
+                                                   TimeDelta measured_rtt) {
+  if (relay_path_ || lan_startup_promoted_) return false;
+  if (!measured_rtt.IsFinite() || measured_rtt <= TimeDelta::Zero() ||
+      !IsLanStartupEligible(/*relay_path=*/false, measured_rtt.us(),
+                            host_lan_pair_)) {
+    return false;
+  }
+  const Timestamp window_anchor =
+      first_video_send_.IsFinite() ? first_video_send_ : route_started_at_;
+  if (window_anchor.IsFinite() &&
+      (at_time < window_anchor ||
+       at_time - window_anchor > TimeDelta::Millis(500))) {
+    return false;
+  }
+  if (burst_hold_active_ || bandwidth_estimation_->fraction_loss() != 0 ||
+      loss_tracker_.recent().lost > 0 || last_unsettled_loss_at_.IsFinite() ||
+      delay_based_bwe_->last_state() != BandwidthUsage::kBwNormal) {
+    return false;
+  }
+
+  const DataRate lan_start = DataRate::BitsPerSec(
+      starting_bitrates_.EffectiveStartBitrate(/*relay_path=*/false,
+                                               /*lan_direct=*/true));
+  if (lan_start <= DataRate::Zero()) return false;
+
+  if (initial_constraints_) {
+    lan_direct_path_ = true;
+    lan_startup_promoted_ = true;
+    if (!initial_constraints_->starting_rate ||
+        lan_start > *initial_constraints_->starting_rate) {
+      initial_constraints_->starting_rate = lan_start;
+    }
+    return false;
+  }
+
+  const DataRate clamped_start =
+      std::clamp(lan_start, min_data_rate_, max_data_rate_);
+  lan_direct_path_ = true;
+  lan_startup_promoted_ = true;
+  if (bandwidth_estimation_->target_rate() >= clamped_start) {
+    return false;
+  }
+
+  starting_rate_ = clamped_start;
+  bandwidth_estimation_->SetSendBitrate(clamped_start, at_time);
+  bandwidth_estimation_->UpdateDelayBasedEstimate(at_time, clamped_start);
+  delay_based_bwe_->SetStartBitrate(clamped_start);
+  LOG_INFO("Promoted LAN startup bitrate: measured_rtt_us={} starting_bitrate_bps={}",
+           measured_rtt.us(), clamped_start.bps());
+  return true;
+}
+
+NetworkControlUpdate CongestionControl::PromoteLanStartupBitrate(
+    Timestamp at_time, TimeDelta measured_rtt) {
+  NetworkControlUpdate update;
+  if (!TryPromoteLanStartupLocked(at_time, measured_rtt)) return update;
+  MaybeTriggerOnNetworkChanged(&update, at_time);
+  update.pacer_config = GetPacingRates(at_time);
   return update;
 }
 
@@ -784,6 +858,14 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
                  current_data_window_ ? (measured + *current_data_window_) / 2
                                       : measured);
   }
+  if (direct_video && !lan_startup_promoted_ && min_wire_rtt.IsFinite() &&
+      !feedbacks.empty() && feedbacks.size() == report.packet_feedbacks.size() &&
+      !recent.lost && !bandwidth_estimation_->fraction_loss() &&
+      !queue_growing && report.feedback_time >= burst_hold_until_ &&
+      result.delay_detector_state == BandwidthUsage::kBwNormal) {
+    const TimeDelta measured_rtt = (std::max)(min_wire_rtt, TimeDelta::Micros(1));
+    TryPromoteLanStartupLocked(report.feedback_time, measured_rtt);
+  }
   MaybeTriggerOnNetworkChanged(&update, report.feedback_time);
 
   if (result.recovered_from_overuse) {
@@ -946,13 +1028,24 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
                                     refresh_floor));
   // An AP can absorb the padding probe but not an IDR paced at 2.5x its
   // measured rate. Keep a small margin until media feedback confirms an
-  // empty queue, or the first loss window has had time to settle.
-  if (wait_for_video_ && !relay_path_ && starting_rate_ &&
-      loss_based_target_rate > *starting_rate_ && first_video_send_.IsFinite() &&
+  // empty queue, or the first loss window has had time to settle. On a
+  // confirmed clean LAN path (<= 5 ms, lossless), lift the cold-start cap so
+  // the opening high-detail IDR drains immediately at 2.5x pacing.
+  const bool confirmed_clean_lan =
+      lan_direct_path_ && !relay_path_ && !hold && !fraction_loss &&
+      !recent.lost && !last_unsettled_loss_at_.IsFinite() &&
+      direct_min_rtt_.IsFinite() &&
+      direct_min_rtt_ <= TimeDelta::Micros(kLanStartupHostMaxRttUs) &&
+      (!last_wire_rtt_.IsFinite() ||
+       last_wire_rtt_ <= direct_min_rtt_ + kLowQueueDelay);
+  if (wait_for_video_ && !relay_path_ && !confirmed_clean_lan &&
+      starting_rate_ && loss_based_target_rate > *starting_rate_ &&
+      first_video_send_.IsFinite() &&
       at_time - first_video_send_ < TimeDelta::Millis(300) &&
       (!clean_direct_since_.IsFinite() || hold || recent.lost ||
        last_wire_rtt_ > direct_min_rtt_ + kLowQueueDelay)) {
-    alr_pacing_limit_ = std::min(alr_pacing_limit_, loss_based_target_rate * 1.15);
+    alr_pacing_limit_ =
+        (std::min)(alr_pacing_limit_, loss_based_target_rate * 1.15);
   }
 
   const TimeDelta effective_rtt_for_pacer =

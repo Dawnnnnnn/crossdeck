@@ -165,11 +165,16 @@ void ResetHostInfo(HostInfo& info) {
   info.supports_hevc_444_encode = false;
   info.supports_hevc_444_decode = false;
   info.supports_auto_match_resolution = false;
+  info.supports_remote_dpi = false;
+  info.remote_update_supported = false;
+  info.remote_update_silent_capable = false;
+  info.remote_update_requires_local_auth = false;
+  info.remote_update_current_version[0] = '\0';
 }
 
 void CopyBoundedUtf8(char* dst, std::size_t capacity, const std::string& src) {
   if (!dst || capacity == 0) return;
-  std::size_t size = std::min({src.size(), src.find('\0'), capacity - 1});
+  std::size_t size = (std::min)({src.size(), src.find('\0'), capacity - 1});
   // Keep fixed-size UTF-8 fields from ending inside a multibyte character.
   while (size > 0 && size < src.size() &&
          (static_cast<unsigned char>(src[size]) & 0xC0) == 0x80) {
@@ -177,6 +182,117 @@ void CopyBoundedUtf8(char* dst, std::size_t capacity, const std::string& src) {
   }
   std::memcpy(dst, src.data(), size);
   dst[size] = '\0';
+}
+
+std::string BoundedUtf8String(const std::string& src, std::size_t max_bytes) {
+  if (max_bytes == 0 || src.empty()) return {};
+  std::size_t size = (std::min)({src.size(), src.find('\0'), max_bytes});
+  while (size > 0 && size < src.size() &&
+         (static_cast<unsigned char>(src[size]) & 0xC0) == 0x80) {
+    --size;
+  }
+  return src.substr(0, size);
+}
+
+bool ValidWireVersionString(const std::string& value, std::size_t max_len = 63) {
+  if (value.size() > max_len || value.find('\0') != std::string::npos) return false;
+  return std::all_of(value.begin(), value.end(), [](unsigned char c) {
+    return c >= 33 && c <= 126;
+  });
+}
+
+bool ParseDisplayDpiAction(const json& value, DisplayDpiCommandAction& out) {
+  if (value.is_string()) {
+    const auto& s = value.get_ref<const std::string&>();
+    if (s == "query") {
+      out = DisplayDpiCommandAction::query;
+      return true;
+    }
+    if (s == "set") {
+      out = DisplayDpiCommandAction::set;
+      return true;
+    }
+    return false;
+  }
+  if (value.is_number_integer()) {
+    if (value.is_number_unsigned() && value.get<uint64_t>() > 1) return false;
+    const int64_t v = value.get<int64_t>();
+    if (v == 0) {
+      out = DisplayDpiCommandAction::query;
+      return true;
+    }
+    if (v == 1) {
+      out = DisplayDpiCommandAction::set;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ParseRemoteUpdateActionValue(const json& value, RemoteUpdateAction& out) {
+  if (value.is_string()) {
+    const auto& s = value.get_ref<const std::string&>();
+    if (s == "check_only") {
+      out = RemoteUpdateAction::check_only;
+      return true;
+    }
+    if (s == "start_upgrade") {
+      out = RemoteUpdateAction::start_upgrade;
+      return true;
+    }
+    return false;
+  }
+  if (value.is_number_integer()) {
+    if (value.is_number_unsigned() && value.get<uint64_t>() > 1) return false;
+    const int64_t v = value.get<int64_t>();
+    if (v == 0) {
+      out = RemoteUpdateAction::check_only;
+      return true;
+    }
+    if (v == 1) {
+      out = RemoteUpdateAction::start_upgrade;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ParseRemoteUpdateStageValue(const json& value, RemoteUpdateStage& out) {
+  if (value.is_string()) {
+    const auto& s = value.get_ref<const std::string&>();
+    if (s == "idle") { out = RemoteUpdateStage::idle; return true; }
+    if (s == "checking") { out = RemoteUpdateStage::checking; return true; }
+    if (s == "up_to_date") { out = RemoteUpdateStage::up_to_date; return true; }
+    if (s == "available") { out = RemoteUpdateStage::available; return true; }
+    if (s == "downloading") { out = RemoteUpdateStage::downloading; return true; }
+    if (s == "verifying") { out = RemoteUpdateStage::verifying; return true; }
+    if (s == "ready_for_auth") { out = RemoteUpdateStage::ready_for_auth; return true; }
+    if (s == "installing") { out = RemoteUpdateStage::installing; return true; }
+    if (s == "restarting") { out = RemoteUpdateStage::restarting; return true; }
+    if (s == "failed") { out = RemoteUpdateStage::failed; return true; }
+    return false;
+  }
+  if (value.is_number_integer()) {
+    constexpr uint64_t kMaxStage = static_cast<uint64_t>(RemoteUpdateStage::failed);
+    if (value.is_number_unsigned() && value.get<uint64_t>() > kMaxStage) return false;
+    const int64_t v = value.get<int64_t>();
+    if (v < 0 || v > static_cast<int64_t>(kMaxStage)) return false;
+    out = static_cast<RemoteUpdateStage>(v);
+    return true;
+  }
+  return false;
+}
+
+bool ContainsForbiddenUpdateKeys(const json& obj) {
+  static constexpr const char* kForbiddenKeys[] = {
+      "url",           "download_url",   "installer_url", "package_url",
+      "manifest_url",  "package_path",   "installer_path", "target_path",
+      "file_path",     "command",        "args",
+  };
+  for (const char* key : kForbiddenKeys) {
+    if (obj.contains(key)) return true;
+  }
+  return false;
 }
 
 void CopyHostName(HostInfo& info, const std::string& host_name) {
@@ -241,6 +357,30 @@ HostPlatform ParseHostPlatform(const std::string& platform) {
   if (platform == "android") return HostPlatform::Android;
   if (platform == "harmonyos") return HostPlatform::HarmonyOS;
   return HostPlatform::Unknown;
+}
+
+const char* RemoteUpdateActionName(RemoteUpdateAction action) {
+  switch (action) {
+    case RemoteUpdateAction::check_only: return "check_only";
+    case RemoteUpdateAction::start_upgrade: return "start_upgrade";
+    default: return "";
+  }
+}
+
+const char* RemoteUpdateStageName(RemoteUpdateStage stage) {
+  switch (stage) {
+    case RemoteUpdateStage::idle: return "idle";
+    case RemoteUpdateStage::checking: return "checking";
+    case RemoteUpdateStage::up_to_date: return "up_to_date";
+    case RemoteUpdateStage::available: return "available";
+    case RemoteUpdateStage::downloading: return "downloading";
+    case RemoteUpdateStage::verifying: return "verifying";
+    case RemoteUpdateStage::ready_for_auth: return "ready_for_auth";
+    case RemoteUpdateStage::installing: return "installing";
+    case RemoteUpdateStage::restarting: return "restarting";
+    case RemoteUpdateStage::failed: return "failed";
+    default: return "";
+  }
 }
 
 RemoteAction MakeHostInformation(const std::string& host_name,
@@ -499,6 +639,100 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"reason", std::string(action.amrs.reason, reason_len)}};
       break;
     }
+    case ControlType::display_dpi_command: {
+      const auto& cmd = action.display_dpi_cmd;
+      if (cmd.display_id < 0 || cmd.display_id >= kMaxResolutionDisplays ||
+          cmd.display_key.size() > 1024 ||
+          cmd.display_key.find('\0') != std::string::npos) {
+        return {};
+      }
+      const char* action_name = nullptr;
+      if (cmd.action == DisplayDpiCommandAction::query) {
+        action_name = "query";
+      } else if (cmd.action == DisplayDpiCommandAction::set) {
+        if (cmd.dpi_percent < kMinWireDisplayDpiPercent ||
+            cmd.dpi_percent > kMaxWireDisplayDpiPercent) {
+          return {};
+        }
+        action_name = "set";
+      } else {
+        return {};
+      }
+      object["display_dpi_command"] = {
+          {"action", action_name},
+          {"display_id", cmd.display_id},
+          {"display_key", cmd.display_key},
+          {"dpi_percent",
+           cmd.action == DisplayDpiCommandAction::set ? cmd.dpi_percent : 0},
+          {"request_id", cmd.request_id}};
+      break;
+    }
+    case ControlType::display_dpi_status: {
+      const auto& st = action.display_dpi_st;
+      if (st.display_id < 0 || st.display_id >= kMaxResolutionDisplays ||
+          st.display_key.size() > 1024 ||
+          st.display_key.find('\0') != std::string::npos ||
+          st.supported_dpi_scales.size() > kMaxWireDisplayDpiScales) {
+        return {};
+      }
+      if ((st.current_dpi_percent != 0 &&
+           (st.current_dpi_percent < kMinWireDisplayDpiPercent ||
+            st.current_dpi_percent > kMaxWireObservedDpiPercent)) ||
+          (st.recommended_dpi_percent != 0 &&
+           (st.recommended_dpi_percent < kMinWireDisplayDpiPercent ||
+            st.recommended_dpi_percent > kMaxWireObservedDpiPercent))) {
+        return {};
+      }
+      json scales = json::array();
+      for (int scale : st.supported_dpi_scales) {
+        if (scale < kMinWireDisplayDpiPercent || scale > kMaxWireDisplayDpiPercent) {
+          return {};
+        }
+        scales.push_back(scale);
+      }
+      object["display_dpi_status"] = {
+          {"display_id", st.display_id},
+          {"display_key", st.display_key},
+          {"supported", st.supported},
+          {"current_dpi_percent", st.current_dpi_percent},
+          {"recommended_dpi_percent", st.recommended_dpi_percent},
+          {"supported_dpi_scales", std::move(scales)},
+          {"request_id", st.request_id},
+          {"accepted", st.accepted},
+          {"failed", st.failed},
+          {"reason", BoundedUtf8String(st.reason, 255)}};
+      break;
+    }
+    case ControlType::remote_update_command: {
+      const auto& cmd = action.remote_update_cmd;
+      const char* action_name = RemoteUpdateActionName(cmd.action);
+      if (!action_name || action_name[0] == '\0') return {};
+      object["remote_update_command"] = {
+          {"action", action_name},
+          {"request_id", cmd.request_id}};
+      break;
+    }
+    case ControlType::remote_update_status: {
+      const auto& st = action.remote_update_st;
+      const char* stage_name = RemoteUpdateStageName(st.stage);
+      if (!stage_name || stage_name[0] == '\0' ||
+          !ValidWireVersionString(st.latest_version) ||
+          st.download_percent < 0 || st.download_percent > 100 ||
+          st.estimated_restart_seconds < 0 ||
+          st.estimated_restart_seconds > kMaxWireEstimatedRestartSeconds) {
+        return {};
+      }
+      object["remote_update_status"] = {
+          {"stage", stage_name},
+          {"request_id", st.request_id},
+          {"latest_version", st.latest_version},
+          {"download_percent", st.download_percent},
+          {"estimated_restart_seconds", st.estimated_restart_seconds},
+          {"silent_capable", st.silent_capable},
+          {"requires_local_auth", st.requires_local_auth},
+          {"reason", BoundedUtf8String(st.reason, 255)}};
+      break;
+    }
     case ControlType::disconnect_lock_request:
     case ControlType::disconnect_lock_result:
       object["request_id"] = action.lock_request_id;
@@ -622,6 +856,26 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
         object["host_info"]["supports_hevc_444_decode"] = true;
       if (action.i.supports_auto_match_resolution)
         object["host_info"]["supports_auto_match_resolution"] = true;
+      if (action.i.supports_remote_dpi)
+        object["host_info"]["supports_remote_dpi"] = true;
+      if (action.i.remote_update_supported)
+        object["host_info"]["remote_update_supported"] = true;
+      if (action.i.remote_update_silent_capable)
+        object["host_info"]["remote_update_silent_capable"] = true;
+      if (action.i.remote_update_requires_local_auth)
+        object["host_info"]["remote_update_requires_local_auth"] = true;
+      if (action.i.remote_update_current_version[0] != '\0') {
+        std::size_t ver_len = 0;
+        while (ver_len < sizeof(action.i.remote_update_current_version) &&
+               action.i.remote_update_current_version[ver_len] != '\0') {
+          ++ver_len;
+        }
+        const std::string cur_ver(action.i.remote_update_current_version, ver_len);
+        if (ValidWireVersionString(
+                cur_ver, sizeof(action.i.remote_update_current_version) - 1)) {
+          object["host_info"]["remote_update_current_version"] = cur_ver;
+        }
+      }
       if (!action.display_resolutions.empty())
         object["host_info"]["display_resolutions"] =
             DisplayResolutionsJson(action.display_resolutions);
@@ -1014,6 +1268,208 @@ bool RemoteAction::FromJson(const std::string& json_string,
         }
         break;
       }
+      case ControlType::display_dpi_command: {
+        const auto& cmd = object.at("display_dpi_command");
+        if (!cmd.is_object() || !cmd.contains("action")) return false;
+        output.display_dpi_cmd = {};
+        if (!ParseDisplayDpiAction(cmd.at("action"), output.display_dpi_cmd.action)) {
+          return false;
+        }
+        int64_t display_id = 0;
+        if (cmd.contains("display_id")) {
+          if (!ReadInteger(cmd, "display_id", 0, kMaxResolutionDisplays - 1,
+                           display_id)) {
+            return false;
+          }
+        }
+        output.display_dpi_cmd.display_id = static_cast<int>(display_id);
+        if (cmd.contains("display_key")) {
+          if (!cmd.at("display_key").is_string()) return false;
+          const auto& key = cmd.at("display_key").get_ref<const std::string&>();
+          if (key.size() > 1024 || key.find('\0') != std::string::npos) return false;
+          output.display_dpi_cmd.display_key = key;
+        }
+        if (cmd.contains("dpi_percent")) {
+          int64_t pct = 0;
+          const int64_t min_pct =
+              output.display_dpi_cmd.action == DisplayDpiCommandAction::set
+                  ? kMinWireDisplayDpiPercent
+                  : 0;
+          if (!ReadInteger(cmd, "dpi_percent", min_pct, kMaxWireDisplayDpiPercent, pct)) {
+            return false;
+          }
+          output.display_dpi_cmd.dpi_percent = static_cast<int>(pct);
+        } else if (output.display_dpi_cmd.action == DisplayDpiCommandAction::set) {
+          return false;
+        }
+        if (cmd.contains("request_id")) {
+          int64_t request_id = 0;
+          if (!ReadInteger(cmd, "request_id", 0, UINT32_MAX, request_id)) {
+            return false;
+          }
+          output.display_dpi_cmd.request_id = static_cast<uint32_t>(request_id);
+        }
+        break;
+      }
+      case ControlType::display_dpi_status: {
+        const auto& st = object.at("display_dpi_status");
+        if (!st.is_object() || !st.contains("supported") ||
+            !st.at("supported").is_boolean()) {
+          return false;
+        }
+        output.display_dpi_st = {};
+        output.display_dpi_st.supported = st.at("supported").get<bool>();
+        if (st.contains("display_id")) {
+          int64_t display_id = 0;
+          if (!ReadInteger(st, "display_id", 0, kMaxResolutionDisplays - 1,
+                           display_id)) {
+            return false;
+          }
+          output.display_dpi_st.display_id = static_cast<int>(display_id);
+        }
+        if (st.contains("display_key")) {
+          if (!st.at("display_key").is_string()) return false;
+          const auto& key = st.at("display_key").get_ref<const std::string&>();
+          if (key.size() > 1024 || key.find('\0') != std::string::npos) return false;
+          output.display_dpi_st.display_key = key;
+        }
+        if (st.contains("current_dpi_percent")) {
+          int64_t pct = 0;
+          if (!ReadInteger(st, "current_dpi_percent", 0, kMaxWireObservedDpiPercent,
+                           pct) ||
+              (pct != 0 && pct < kMinWireDisplayDpiPercent)) {
+            return false;
+          }
+          output.display_dpi_st.current_dpi_percent = static_cast<int>(pct);
+        }
+        if (st.contains("recommended_dpi_percent")) {
+          int64_t pct = 0;
+          if (!ReadInteger(st, "recommended_dpi_percent", 0,
+                           kMaxWireObservedDpiPercent, pct) ||
+              (pct != 0 && pct < kMinWireDisplayDpiPercent)) {
+            return false;
+          }
+          output.display_dpi_st.recommended_dpi_percent = static_cast<int>(pct);
+        }
+        if (st.contains("supported_dpi_scales")) {
+          const auto& scales = st.at("supported_dpi_scales");
+          if (!scales.is_array() || scales.size() > kMaxWireDisplayDpiScales) {
+            return false;
+          }
+          for (const auto& item : scales) {
+            if (!item.is_number_integer() ||
+                (item.is_number_unsigned() &&
+                 item.get<uint64_t>() > static_cast<uint64_t>(kMaxWireDisplayDpiPercent))) {
+              return false;
+            }
+            const int64_t val = item.get<int64_t>();
+            if (val < kMinWireDisplayDpiPercent || val > kMaxWireDisplayDpiPercent) {
+              return false;
+            }
+            const int pct = static_cast<int>(val);
+            if (std::find(output.display_dpi_st.supported_dpi_scales.begin(),
+                          output.display_dpi_st.supported_dpi_scales.end(),
+                          pct) ==
+                output.display_dpi_st.supported_dpi_scales.end()) {
+              output.display_dpi_st.supported_dpi_scales.push_back(pct);
+            }
+          }
+        }
+        if (st.contains("request_id")) {
+          int64_t request_id = 0;
+          if (!ReadInteger(st, "request_id", 0, UINT32_MAX, request_id)) {
+            return false;
+          }
+          output.display_dpi_st.request_id = static_cast<uint32_t>(request_id);
+        }
+        if (st.contains("accepted")) {
+          if (!st.at("accepted").is_boolean()) return false;
+          output.display_dpi_st.accepted = st.at("accepted").get<bool>();
+        }
+        if (st.contains("failed")) {
+          if (!st.at("failed").is_boolean()) return false;
+          output.display_dpi_st.failed = st.at("failed").get<bool>();
+        }
+        if (st.contains("reason")) {
+          if (!st.at("reason").is_string()) return false;
+          const auto& reason = st.at("reason").get_ref<const std::string&>();
+          if (reason.size() > 4096) return false;
+          output.display_dpi_st.reason = BoundedUtf8String(reason, 255);
+        }
+        break;
+      }
+      case ControlType::remote_update_command: {
+        const auto& cmd = object.at("remote_update_command");
+        if (!cmd.is_object() || !cmd.contains("action") ||
+            ContainsForbiddenUpdateKeys(cmd)) {
+          return false;
+        }
+        output.remote_update_cmd = {};
+        if (!ParseRemoteUpdateActionValue(cmd.at("action"),
+                                          output.remote_update_cmd.action)) {
+          return false;
+        }
+        if (cmd.contains("request_id")) {
+          int64_t request_id = 0;
+          if (!ReadInteger(cmd, "request_id", 0, UINT32_MAX, request_id)) {
+            return false;
+          }
+          output.remote_update_cmd.request_id = static_cast<uint32_t>(request_id);
+        }
+        break;
+      }
+      case ControlType::remote_update_status: {
+        const auto& st = object.at("remote_update_status");
+        if (!st.is_object() || !st.contains("stage")) return false;
+        output.remote_update_st = {};
+        if (!ParseRemoteUpdateStageValue(st.at("stage"),
+                                         output.remote_update_st.stage)) {
+          return false;
+        }
+        if (st.contains("request_id")) {
+          int64_t request_id = 0;
+          if (!ReadInteger(st, "request_id", 0, UINT32_MAX, request_id)) {
+            return false;
+          }
+          output.remote_update_st.request_id = static_cast<uint32_t>(request_id);
+        }
+        if (st.contains("latest_version")) {
+          if (!st.at("latest_version").is_string()) return false;
+          const auto& ver = st.at("latest_version").get_ref<const std::string&>();
+          if (!ValidWireVersionString(ver)) return false;
+          output.remote_update_st.latest_version = ver;
+        }
+        if (st.contains("download_percent")) {
+          int64_t pct = 0;
+          if (!ReadInteger(st, "download_percent", 0, 100, pct)) return false;
+          output.remote_update_st.download_percent = static_cast<int>(pct);
+        }
+        if (st.contains("estimated_restart_seconds")) {
+          int64_t secs = 0;
+          if (!ReadInteger(st, "estimated_restart_seconds", 0,
+                           kMaxWireEstimatedRestartSeconds, secs)) {
+            return false;
+          }
+          output.remote_update_st.estimated_restart_seconds = static_cast<int>(secs);
+        }
+        if (st.contains("silent_capable")) {
+          if (!st.at("silent_capable").is_boolean()) return false;
+          output.remote_update_st.silent_capable =
+              st.at("silent_capable").get<bool>();
+        }
+        if (st.contains("requires_local_auth")) {
+          if (!st.at("requires_local_auth").is_boolean()) return false;
+          output.remote_update_st.requires_local_auth =
+              st.at("requires_local_auth").get<bool>();
+        }
+        if (st.contains("reason")) {
+          if (!st.at("reason").is_string()) return false;
+          const auto& reason = st.at("reason").get_ref<const std::string&>();
+          if (reason.size() > 4096) return false;
+          output.remote_update_st.reason = BoundedUtf8String(reason, 255);
+        }
+        break;
+      }
       case ControlType::disconnect_lock_request:
       case ControlType::disconnect_lock_result: {
         int64_t id;
@@ -1228,6 +1684,23 @@ bool RemoteAction::FromJson(const std::string& json_string,
             host_info_object.value("supports_hevc_444_decode", json{}) == true;
         output.i.supports_auto_match_resolution =
             host_info_object.value("supports_auto_match_resolution", json{}) == true;
+        output.i.supports_remote_dpi =
+            host_info_object.value("supports_remote_dpi", json{}) == true;
+        output.i.remote_update_supported =
+            host_info_object.value("remote_update_supported", json{}) == true;
+        output.i.remote_update_silent_capable =
+            host_info_object.value("remote_update_silent_capable", json{}) == true;
+        output.i.remote_update_requires_local_auth =
+            host_info_object.value("remote_update_requires_local_auth", json{}) == true;
+        if (const auto ru_ver = host_info_object.find("remote_update_current_version");
+            ru_ver != host_info_object.end() && ru_ver->is_string()) {
+          const auto& version = ru_ver->get_ref<const std::string&>();
+          if (ValidWireVersionString(
+                  version, sizeof(output.i.remote_update_current_version) - 1)) {
+            std::memcpy(output.i.remote_update_current_version, version.c_str(),
+                        version.size() + 1);
+          }
+        }
         const std::string host_name =
             host_info_object.at("host_name").get<std::string>();
         CopyHostName(output.i, host_name);

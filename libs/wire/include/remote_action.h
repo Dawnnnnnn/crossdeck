@@ -50,6 +50,10 @@ enum ControlType {
   host_audio_status = 25,
   auto_match_resolution_command = 26,
   auto_match_resolution_status = 27,
+  display_dpi_command = 28,
+  display_dpi_status = 29,
+  remote_update_command = 30,
+  remote_update_status = 31,
 };
 
 enum class MicrophoneState { off, ready, busy, unavailable };
@@ -295,6 +299,12 @@ struct HostInfo {
   bool supports_hevc_444_encode;
   bool supports_hevc_444_decode;
   bool supports_auto_match_resolution;
+  // Optional remote DPI scaling and Zero-Trust remote update capabilities.
+  bool supports_remote_dpi;
+  bool remote_update_supported;
+  bool remote_update_silent_capable;
+  bool remote_update_requires_local_auth;
+  char remote_update_current_version[64];
 };
 
 struct ServiceStatus {
@@ -381,6 +391,79 @@ struct AutoMatchResolutionStatus {
   char reason[128];
 };
 
+inline constexpr int kMinWireDisplayDpiPercent = 100;
+inline constexpr int kMaxWireDisplayDpiPercent = 300;
+inline constexpr int kMaxWireObservedDpiPercent = 500;
+inline constexpr std::size_t kMaxWireDisplayDpiScales = 16;
+inline constexpr int kMaxWireEstimatedRestartSeconds = 600;
+
+enum class DisplayDpiCommandAction : uint8_t {
+  query = 0,
+  set = 1,
+};
+
+struct DisplayDpiCommand {
+  DisplayDpiCommandAction action = DisplayDpiCommandAction::query;
+  int display_id = 0;
+  std::string display_key;
+  int dpi_percent = 0;
+  uint32_t request_id = 0;
+};
+
+struct DisplayDpiStatus {
+  int display_id = 0;
+  std::string display_key;
+  bool supported = false;
+  int current_dpi_percent = 0;
+  int recommended_dpi_percent = 0;
+  std::vector<int> supported_dpi_scales;
+  uint32_t request_id = 0;
+  bool accepted = false;
+  bool failed = false;
+  std::string reason;
+};
+
+// Zero-Trust remote update command: intentionally contains no URL, path or
+// installer arguments; the host always fetches and verifies official signed
+// metadata itself.
+enum class RemoteUpdateAction : uint8_t {
+  check_only = 0,
+  start_upgrade = 1,
+};
+
+const char* RemoteUpdateActionName(RemoteUpdateAction action);
+
+struct RemoteUpdateCommand {
+  RemoteUpdateAction action = RemoteUpdateAction::check_only;
+  uint32_t request_id = 0;
+};
+
+enum class RemoteUpdateStage : uint8_t {
+  idle = 0,
+  checking = 1,
+  up_to_date = 2,
+  available = 3,
+  downloading = 4,
+  verifying = 5,
+  ready_for_auth = 6,
+  installing = 7,
+  restarting = 8,
+  failed = 9,
+};
+
+const char* RemoteUpdateStageName(RemoteUpdateStage stage);
+
+struct RemoteUpdateStatus {
+  RemoteUpdateStage stage = RemoteUpdateStage::idle;
+  uint32_t request_id = 0;
+  std::string latest_version;
+  int download_percent = 0;
+  int estimated_restart_seconds = 0;
+  bool silent_capable = false;
+  bool requires_local_auth = false;
+  std::string reason;
+};
+
 inline bool ValidVideoSettings(const VideoSettings& settings) {
   return settings.quality >= 0 && settings.quality <= 2 &&
          IsVideoFrameRate(settings.frame_rate) &&
@@ -445,6 +528,11 @@ struct RemoteAction {
   DisplayResolutionChange resolution_change;
   // Controller preferences sent with its initial host information.
   std::vector<DisplayResolutionPreference> preferred_display_resolutions;
+  // Optional remote DPI scaling and Zero-Trust remote update payloads.
+  DisplayDpiCommand display_dpi_cmd;
+  DisplayDpiStatus display_dpi_st;
+  RemoteUpdateCommand remote_update_cmd;
+  RemoteUpdateStatus remote_update_st;
 
   std::string to_json() const;
   bool from_json(const std::string& json_string);

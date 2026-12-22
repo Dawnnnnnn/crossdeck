@@ -1,7 +1,11 @@
 #include <cassert>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <optional>
+#include <sstream>
+#include <string>
 
 #include "amf_rate_control_policy.h"
 #include "encoder_input_timing.h"
@@ -149,12 +153,164 @@ void TestVideoSendDiagnosticsSpikeDetection() {
   assert(VideoSendDiagnostics::ShouldLogSendLatencySpike(key_spike));
 }
 
+std::string ReadFileText(const std::filesystem::path& path) {
+  std::ifstream input(path, std::ios::binary);
+  assert(input.good());
+  std::ostringstream buffer;
+  buffer << input.rdbuf();
+  return buffer.str();
+}
+
+void TestWmfAmfAndD3d11CleanupSourceContracts() {
+  const auto minirtc_root =
+      std::filesystem::path(__FILE__).parent_path().parent_path();
+
+  // 1. WMF ShutdownTransform strict teardown order including D3D manager unbind.
+  {
+    const auto src = ReadFileText(minirtc_root / "src/media/wmf/wmf_utils.cpp");
+    const auto fn = src.find("void ShutdownTransform(");
+    assert(fn != std::string::npos);
+    const auto eos = src.find("MFT_MESSAGE_NOTIFY_END_OF_STREAM", fn);
+    const auto end_stream = src.find("MFT_MESSAGE_NOTIFY_END_STREAMING", fn);
+    const auto flush = src.find("MFT_MESSAGE_COMMAND_FLUSH", fn);
+    const auto unbind_d3d =
+        src.find("ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0)", fn);
+    const auto shutdown = src.find("shutdown->Shutdown()", fn);
+    const auto reset = src.find("transform.Reset()", fn);
+    assert(eos != std::string::npos && end_stream != std::string::npos &&
+           flush != std::string::npos && unbind_d3d != std::string::npos &&
+           shutdown != std::string::npos && reset != std::string::npos);
+    assert(eos < end_stream && end_stream < flush && flush < unbind_d3d &&
+           unbind_d3d < shutdown && shutdown < reset);
+  }
+
+  // 2. WMF video encoder: allocator uninit before reset, and probe_only skips
+  // streaming messages and DetachObject().
+  {
+    const auto src = ReadFileText(
+        minirtc_root / "src/media/video/encode/wmf/wmf_video_encoder.cpp");
+    const auto reset_fn = src.find("void Reset()");
+    assert(reset_fn != std::string::npos);
+    const auto uninit_alloc =
+        src.find("surface_allocator_->UninitializeSampleAllocator()", reset_fn);
+    const auto reset_alloc = src.find("surface_allocator_.Reset()", reset_fn);
+    assert(uninit_alloc != std::string::npos &&
+           reset_alloc != std::string::npos && uninit_alloc < reset_alloc);
+
+    const auto cfg_fn = src.find("HRESULT Configure(");
+    assert(cfg_fn != std::string::npos);
+    const auto probe_ret = src.find("if (probe_only) return S_OK;", cfg_fn);
+    const auto begin_stream =
+        src.find("MFT_MESSAGE_NOTIFY_BEGIN_STREAMING", cfg_fn);
+    const auto start_stream =
+        src.find("MFT_MESSAGE_NOTIFY_START_OF_STREAM", cfg_fn);
+    assert(probe_ret != std::string::npos && begin_stream != std::string::npos &&
+           start_stream != std::string::npos && probe_ret < begin_stream &&
+           begin_stream < start_stream);
+
+    const auto open_fn = src.find("HRESULT OpenCandidate(");
+    assert(open_fn != std::string::npos);
+    const auto probe_branch = src.find("if (probe_only)", open_fn);
+    const auto probe_shutdown =
+        src.find("activation->ShutdownObject();", probe_branch);
+    const auto detach_obj = src.find("activation->DetachObject();", open_fn);
+    assert(probe_branch != std::string::npos &&
+           probe_shutdown != std::string::npos &&
+           detach_obj != std::string::npos && probe_branch < probe_shutdown &&
+           probe_shutdown < detach_obj);
+
+    const auto is_sup = src.find("bool WmfVideoEncoder::IsSupported(");
+    assert(is_sup != std::string::npos);
+    assert(src.find("probe.ProbeSupport()", is_sup) != std::string::npos);
+  }
+
+  // 3. VideoEncoderFactory / VideoDecoderFactory: pure AMD prefers native AMF
+  // before WMF MFT probe, and hardware support probes are cached.
+  {
+    const auto enc_src = ReadFileText(
+        minirtc_root / "src/media/video/encode/video_encoder_factory.cpp");
+    const auto fn = enc_src.find(
+        "VideoEncoderFactory::CheckIsHardwareAccelerationSupported(");
+    assert(fn != std::string::npos);
+    const auto cache = enc_src.find("cached_support", fn);
+    const auto pure_amd = enc_src.find("HasAmdAdapterWithoutNvidia()", fn);
+    const auto wmf_probe = enc_src.find("WmfVideoEncoder::IsSupported(", fn);
+    assert(cache != std::string::npos && pure_amd != std::string::npos &&
+           wmf_probe != std::string::npos && pure_amd < wmf_probe);
+
+    const auto dec_src = ReadFileText(
+        minirtc_root / "src/media/video/decode/video_decoder_factory.cpp");
+    const auto dec_fn = dec_src.find(
+        "VideoDecoderFactory::CheckIsHardwareAccelerationSupported(");
+    assert(dec_fn != std::string::npos);
+    assert(dec_src.find("cached_support", dec_fn) != std::string::npos);
+  }
+
+  // 4. D3D11VideoDecoder: Mode::Probe skips streaming startup & DetachObject,
+  // and DecodedTexture probes DXGI_FORMAT_NV12 shader-sample support for SRV.
+  {
+    const auto src = ReadFileText(
+        minirtc_root / "src/media/video/decode/wmf/d3d11_video_decoder.cpp");
+    const auto store_fn = src.find("NativeVideoFrameRef Store(");
+    assert(store_fn != std::string::npos);
+    const auto check_fmt =
+        src.find("CheckFormatSupport(DXGI_FORMAT_NV12", store_fn);
+    const auto shader_sample =
+        src.find("D3D11_FORMAT_SUPPORT_SHADER_SAMPLE", store_fn);
+    const auto srv_flag = src.find("D3D11_BIND_SHADER_RESOURCE", store_fn);
+    const auto fallback_zero = src.find("desc.BindFlags = 0;", store_fn);
+    assert(check_fmt != std::string::npos &&
+           shader_sample != std::string::npos &&
+           srv_flag != std::string::npos &&
+           fallback_zero != std::string::npos && check_fmt < shader_sample &&
+           shader_sample < srv_flag && srv_flag < fallback_zero);
+
+    const auto cfg_fn = src.find("HRESULT Configure(Mode mode)");
+    assert(cfg_fn != std::string::npos);
+    const auto probe_ret = src.find("if (mode == Mode::Probe) return S_OK;", cfg_fn);
+    const auto begin_stream =
+        src.find("MFT_MESSAGE_NOTIFY_BEGIN_STREAMING", cfg_fn);
+    const auto start_stream =
+        src.find("MFT_MESSAGE_NOTIFY_START_OF_STREAM", cfg_fn);
+    assert(probe_ret != std::string::npos && begin_stream != std::string::npos &&
+           start_stream != std::string::npos && probe_ret < begin_stream &&
+           begin_stream < start_stream);
+  }
+
+  // 5. AmfVideoEncoder: ResetComponent flushes before Terminate/Release and
+  // destructor releases context -> immediate -> device in strict order.
+  {
+    const auto src = ReadFileText(
+        minirtc_root / "src/media/video/encode/amf/amf_video_encoder.cpp");
+    const auto dtor = src.find("~AmfVideoEncoder() override");
+    assert(dtor != std::string::npos);
+    const auto dtor_reset = src.find("ResetComponent();", dtor);
+    const auto ctx_term = src.find("context_->Terminate();", dtor);
+    const auto ctx_rel = src.find("context_.Release();", dtor);
+    const auto imm_reset = src.find("immediate_.Reset();", dtor);
+    const auto dev_reset = src.find("device_.Reset();", dtor);
+    assert(dtor_reset != std::string::npos && ctx_term != std::string::npos &&
+           ctx_rel != std::string::npos && imm_reset != std::string::npos &&
+           dev_reset != std::string::npos && dtor_reset < ctx_term &&
+           ctx_term < ctx_rel && ctx_rel < imm_reset && imm_reset < dev_reset);
+
+    const auto reset_comp = src.find("void ResetComponent()");
+    assert(reset_comp != std::string::npos);
+    const auto flush = src.find("component_->Flush();", reset_comp);
+    const auto term = src.find("component_->Terminate();", reset_comp);
+    const auto rel = src.find("component_.Release();", reset_comp);
+    assert(flush != std::string::npos && term != std::string::npos &&
+           rel != std::string::npos && flush < term && term < rel);
+  }
+}
+
 }  // namespace
 
 int main() {
   TestAmfScreenVbvAndRateControl();
   TestIdleResumeCadenceRequiresAdmissionRatePreference();
   TestVideoSendDiagnosticsSpikeDetection();
+  TestWmfAmfAndD3d11CleanupSourceContracts();
   std::cout << "amf_low_latency_rate_control_test: PASS\n";
   return 0;
 }

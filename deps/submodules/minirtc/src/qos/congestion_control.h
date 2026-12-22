@@ -60,7 +60,15 @@ class CongestionControl {
   std::optional<DataRate> VideoPacingLimit(Timestamp at_time) const;
 
   NetworkControlUpdate SetRelayPath(bool relay_path, Timestamp at_time,
-                                    bool route_changed = false);
+                                    bool route_changed = false,
+                                    bool lan_direct = false,
+                                    bool host_lan_pair = false);
+
+  // One-shot startup promotion when ICE selected-pair had no STUN RTT sample
+  // (`rtt_us == 0`) and early lossless feedback/RTT within the first 500 ms
+  // confirms a LAN path.
+  NetworkControlUpdate PromoteLanStartupBitrate(Timestamp at_time,
+                                                TimeDelta measured_rtt);
 
   bool IsOverusing() const {
     return delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing;
@@ -75,6 +83,7 @@ class CongestionControl {
       TargetRateConstraints new_constraints);
   void UpdatePacketLoss(Timestamp at_time);
   void ResetDirectFeedback();
+  bool TryPromoteLanStartupLocked(Timestamp at_time, TimeDelta measured_rtt);
 
  private:
   const RelayQosConfig relay_config_;
@@ -139,6 +148,10 @@ class CongestionControl {
   bool previously_in_alr_ = false;
   bool last_reported_in_alr_ = false;
   bool relay_path_ = false;
+  bool lan_direct_path_ = false;
+  bool host_lan_pair_ = false;
+  bool lan_startup_promoted_ = false;
+  Timestamp route_started_at_ = Timestamp::MinusInfinity();
   std::optional<BandwidthLimitedCause> last_probe_limited_cause_;
   Timestamp last_diagnostic_time_ = Timestamp::MinusInfinity();
   DataSize outstanding_data_ = DataSize::Zero();

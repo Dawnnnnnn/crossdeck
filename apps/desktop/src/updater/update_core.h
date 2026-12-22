@@ -82,6 +82,86 @@ struct InstallActions {
   std::function<void()> install;
 };
 void ExecuteInstall(const InstallActions& actions);
+
+struct RemoteUpdateCapability {
+  bool supported = false;
+  bool silent_capable = false;
+  bool requires_local_auth = false;
+  std::string reason;
+};
+
+enum class RemoteUpdateState {
+  Idle = 0,
+  Checking,
+  UpToDate,
+  Available,
+  Downloading,
+  Verifying,
+  ReadyForAuth,
+  Installing,
+  Restarting,
+  Failed,
+};
+
+struct RemoteUpdateSnapshot {
+  RemoteUpdateState state = RemoteUpdateState::Idle;
+  int progress = 0;
+  std::string current_version;
+  std::string target_version;
+  int estimated_restart_seconds = 0;
+  bool silent_capable = false;
+  bool requires_local_auth = false;
+  bool should_exit_for_update = false;
+  std::string error_code;
+  std::string reason;
+};
+
+struct RemoteUpdateRequest {
+  bool check_only = false;
+  UpdateMirror mirror = UpdateMirror::Auto;
+  std::optional<UpdateMirror> preferred_mirror = std::nullopt;
+  HttpProxyRoute proxy = {};
+  bool auto_launch_auth_install = true;
+};
+
+using RemoteUpdateCallback = std::function<void(const RemoteUpdateSnapshot&)>;
+
+struct OfficialManifestCheck {
+  enum class Status { UpToDate, UpdateAvailable, Failed, CertificateError };
+  Status status = Status::Failed;
+  std::string latest_version;
+  std::string envelope;
+  std::optional<Artifact> artifact;
+  std::optional<UpdateMirror> effective_mirror;
+  std::string error_code;
+  std::string error_message;
+};
+
+std::string_view RemoteUpdateStateToString(RemoteUpdateState state) noexcept;
+std::string CurrentUpdateVersion();
+RemoteUpdateCapability QueryRemoteUpdateCapabilityForBuild(bool portable_build);
+
+inline RemoteUpdateCapability QueryRemoteUpdateCapability() {
+#if defined(CROSSDESK_PORTABLE) && CROSSDESK_PORTABLE
+  return QueryRemoteUpdateCapabilityForBuild(true);
+#else
+  return QueryRemoteUpdateCapabilityForBuild(false);
+#endif
+}
+
+OfficialManifestCheck ParseOfficialManifestAndVerify(
+    const std::string& manifest_body,
+    const std::string& public_key,
+    const std::string& platform,
+    const std::string& current_version);
+
+OfficialManifestCheck FetchOfficialSignedUpdate(
+    const std::string& platform,
+    const std::string& current_version,
+    const HttpProxyRoute& proxy = {},
+    UpdateMirror mirror = UpdateMirror::Auto,
+    std::optional<UpdateMirror> preferred_mirror = std::nullopt,
+    const std::atomic<bool>* cancel = nullptr);
 }  // namespace crossdesk::updater
 
 #endif

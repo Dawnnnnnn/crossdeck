@@ -45,6 +45,13 @@ export global StreamStrings {
     in-out property <string> remote-update-title: "Remote update recommended";
     in-out property <string> remote-update: "Update the remote device to the latest version for improved features and performance.";
     in-out property <string> remote-update-dismiss: "Got it";
+    in-out property <string> remote-dpi: "Scale (DPI)";
+    in-out property <string> remote-update-action: "Remote host upgrade";
+    in-out property <string> remote-update-check-button: "Check for host update";
+    in-out property <string> remote-update-upgrade-now: "Upgrade now";
+    in-out property <string> remote-update-confirm-title: "Confirm remote host upgrade";
+    in-out property <string> remote-update-confirm-start: "Start upgrade";
+    in-out property <string> remote-update-cancel-reconnect: "Cancel reconnect";
     in-out property <string> settings: "Settings";
     in-out property <string> game-mode: "Game mode";
     in-out property <string> exit-game-mode: "Exit game mode";
@@ -1341,6 +1348,24 @@ export component StreamWindow inherits Window {
         if root.service-warning == "" { root.service-warning-expired = false; }
     }
     in property <bool> remote-update-visible: false;
+    in property <bool> remote-update-banner-can-upgrade: false;
+    in-out property <bool> remote-update-confirm-open: false;
+    in property <string> remote-update-confirm-message: "";
+    in property <bool> remote-update-action-visible: false;
+    in property <bool> remote-update-action-enabled: false;
+    in property <string> remote-update-button-text: "";
+    in property <string> remote-update-status-text: "";
+    in property <int> remote-update-progress: -1;
+    in property <bool> remote-update-requires-auth: false;
+    in property <bool> remote-update-failed: false;
+    in property <bool> remote-update-succeeded: false;
+    in property <bool> remote-update-reconnecting: false;
+    in property <bool> remote-update-toast-visible: false;
+    in property <string> remote-update-toast-text: "";
+    callback trigger-remote-update-button();
+    callback confirm-start-remote-update();
+    callback cancel-remote-update-reconnect();
+    callback dismiss-remote-update-toast();
     out property <Point> remote-update-dismiss-center: {
         x: remote-update-dismiss-button.absolute-position.x + remote-update-dismiss-button.width / 2,
         y: remote-update-dismiss-button.absolute-position.y + remote-update-dismiss-button.height / 2,
@@ -1372,11 +1397,12 @@ export component StreamWindow inherits Window {
     in property <string> mapping-error;
     in property <string> mapping-platform;
     callback mapping-command(string, int);
-    out property <bool> modal-visible: root.unlock-dialog-visible || root.remote-update-visible || root.mapping-open || root.remote-app-picker-open;
+    out property <bool> modal-visible: root.unlock-dialog-visible || root.remote-update-visible || root.remote-update-confirm-open || root.mapping-open || root.remote-app-picker-open;
     changed unlock-dialog-visible => {
         if root.unlock-dialog-visible {
             root.mapping-open = false;
             root.remote-app-picker-open = false;
+            root.remote-update-confirm-open = false;
         }
     }
     callback dismiss-privacy-unlock;
@@ -1592,6 +1618,26 @@ export component StreamWindow inherits Window {
     in property <bool> remote-resolution-enabled: false;
     in property <string> remote-resolution-feedback: "";
     callback change-remote-resolution(int);
+    in property <[string]> remote-dpi-options;
+    in property <bool> remote-dpi-visible: false;
+    in property <int> remote-dpi-index: -1;
+    private property <int> dpi-selection: -1;
+    changed remote-dpi-index => { root.dpi-selection = root.remote-dpi-index; }
+    dpi-confirmation-timer := Timer {
+        interval: 1ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.dpi-selection = root.remote-dpi-index;
+        }
+    }
+    function restore-confirmed-dpi() {
+        dpi-confirmation-timer.running = true;
+        dpi-confirmation-timer.restart();
+    }
+    in property <bool> remote-dpi-enabled: false;
+    in property <string> remote-dpi-feedback: "";
+    callback change-remote-dpi(int);
     in property <bool> fullscreen-enabled: false;
     in property <bool> immersive-fullscreen: false;
     in property <string> fullscreen-shortcut-label;
@@ -1797,6 +1843,11 @@ export component StreamWindow inherits Window {
     private property <length> settings-content-height:
         2 * 10px + StreamSettingsStyle.labeled-row-height
         + (root.remote-resolution-visible ? 8 : 7) * (StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing)
+        + (root.remote-dpi-visible ? StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing : 0px)
+        + (root.remote-dpi-visible && root.remote-dpi-feedback != "" ? 32px + StreamSettingsStyle.row-spacing : 0px)
+        + (root.remote-update-action-visible ? StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing : 0px)
+        + (root.remote-update-action-visible && root.remote-update-progress >= 0 ? 10px + StreamSettingsStyle.row-spacing : 0px)
+        + (root.remote-update-action-visible && root.remote-update-status-text != "" ? 42px + StreamSettingsStyle.row-spacing : 0px)
         + (root.global-keyboard-hook-visible ? 5 : 4) * (28px + StreamSettingsStyle.row-spacing)
         + 46px + StreamSettingsStyle.row-spacing
         + (root.auto-match-resolution-feedback != "" ? 42px + StreamSettingsStyle.row-spacing : 0px)
@@ -2236,9 +2287,15 @@ export component StreamWindow inherits Window {
             && pointer-x <= remote-app-status-card.x + remote-app-status-card.width
             && pointer-y >= remote-app-status-card.y
             && pointer-y <= remote-app-status-card.y + remote-app-status-card.height;
+        let over-remote-update-toast = root.remote-update-toast-visible
+            && !root.modal-visible
+            && pointer-x >= remote-update-toast.x
+            && pointer-x <= remote-update-toast.x + remote-update-toast.width
+            && pointer-y >= remote-update-toast.y
+            && pointer-y <= remote-update-toast.y + remote-update-toast.height;
         return over-control || over-stats || over-shortcut-menu
             || over-audio-menu || over-video-menu || over-disconnect-menu || over-file-panel
-            || over-remote-app-status;
+            || over-remote-app-status || over-remote-update-toast;
     }
 
     begin-control-drag(press-x, press-y) => {
@@ -2375,6 +2432,8 @@ export component StreamWindow inherits Window {
                                 }
                             } else if root.session-unlock-prompt || root.session-unlock-notice != "" {
                                 if event.text == Key.Escape { root.cancel-session-unlock(); }
+                            } else if root.remote-update-confirm-open {
+                                if event.text == Key.Escape { root.remote-update-confirm-open = false; }
                             } else if root.privacy-unlock-visible { root.dismiss-privacy-unlock(); } else { root.dismiss-remote-update(); }
                         }
                     } else if (root.shortcut-menu-open || root.audio-menu-open) && event.text == Key.Escape {
@@ -3646,6 +3705,26 @@ export component StreamWindow inherits Window {
                             text: root.remote-resolution-feedback; wrap: word-wrap;
                             color: UiTheme.disabled-text; font-size: 11px; height: 24px;
                         }
+                        if root.remote-dpi-visible: VerticalLayout {
+                            spacing: 4px;
+                            Text { text: StreamStrings.remote-dpi; color: UiTheme.secondary-text(#5c626c); font-size: 11px; height: 18px; }
+                            SettingsSelect {
+                                height: StreamSettingsStyle.control-height;
+                                width: parent.width;
+                                maximum-popup-height: 240px;
+                                model: root.remote-dpi-options;
+                                current-index <=> root.dpi-selection;
+                                enabled: root.remote-dpi-enabled;
+                                selected(index) => {
+                                    root.change-remote-dpi(index);
+                                    root.restore-confirmed-dpi();
+                                }
+                            }
+                        }
+                        if root.remote-dpi-visible && root.remote-dpi-feedback != "": Text {
+                            text: root.remote-dpi-feedback; wrap: word-wrap;
+                            color: UiTheme.disabled-text; font-size: 11px; height: 24px;
+                        }
                         StreamToggleRow {
                             label: StreamStrings.auto-match-resolution;
                             enabled: root.auto-match-resolution-available;
@@ -3750,6 +3829,41 @@ export component StreamWindow inherits Window {
                         }
                         if root.sensitivity-error != "": Text {
                             text: root.sensitivity-error; color: UiTheme.secondary-text(#59636d); font-size: 11px; wrap: word-wrap;
+                        }
+                        if root.remote-update-action-visible: StreamSettingRow {
+                            label: StreamStrings.remote-update-action;
+                            SettingsButton {
+                                width: parent.width; height: StreamSettingsStyle.control-height;
+                                text: root.remote-update-button-text != "" ? root.remote-update-button-text : StreamStrings.remote-update-check-button;
+                                normal-outline-color: UiSurface.edge; hover-outline-color: UiSurface.hover;
+                                text-size: ImGuiFontStyle.body; text-color: UiTheme.text;
+                                enabled: root.remote-update-action-enabled;
+                                clicked => {
+                                    root.video-menu-open = false;
+                                    root.trigger-remote-update-button();
+                                }
+                            }
+                        }
+                        if root.remote-update-action-visible && root.remote-update-progress >= 0: Rectangle {
+                            height: 6px;
+                            border-radius: 3px;
+                            background: UiTheme.neutral-fill(#e4e7ec);
+                            clip: true;
+                            Rectangle {
+                                x: 0px; y: 0px;
+                                width: parent.width * clamp(root.remote-update-progress, 0, 100) / 100;
+                                height: parent.height;
+                                border-radius: 3px;
+                                background: UiTheme.accent-text(#2563eb);
+                            }
+                        }
+                        if root.remote-update-action-visible && root.remote-update-status-text != "": Text {
+                            text: root.remote-update-status-text;
+                            wrap: word-wrap;
+                            color: root.remote-update-failed ? UiTheme.danger-text
+                                : root.remote-update-succeeded ? UiTheme.accent-text(#1b7a46)
+                                : UiTheme.secondary-text(#5c626c);
+                            font-size: 11px;
                         }
                     }
                 }
@@ -4352,6 +4466,17 @@ export component StreamWindow inherits Window {
                     normal-background: ControlStyle.surface;
                     clicked => { root.dismiss-remote-update(); }
                 }
+                if root.remote-update-banner-can-upgrade: PrimaryButton {
+                    x: parent.width - 268px; y: parent.height - 60px;
+                    width: 128px; height: 36px;
+                    border-radius: UiRadius.control;
+                    text: StreamStrings.remote-update-upgrade-now;
+                    text-size: 14px;
+                    clicked => {
+                        root.dismiss-remote-update();
+                        root.trigger-remote-update-button();
+                    }
+                }
                 remote-update-dismiss-button := PrimaryButton {
                     x: parent.width - 128px; y: parent.height - 60px;
                     width: 104px; height: 36px;
@@ -4359,6 +4484,125 @@ export component StreamWindow inherits Window {
                     text: StreamStrings.remote-update-dismiss;
                     text-size: 14px;
                     clicked => { root.dismiss-remote-update(); }
+                }
+            }
+
+            remote-update-confirm-dialog := DialogSurface {
+                visible: root.remote-update-confirm-open && !root.privacy-unlock-visible && !root.unlock-dialog-visible;
+                x: (parent.width - self.width) / 2;
+                y: min(max(64px, parent.height * 0.20), max(16px, parent.height - self.height - 16px));
+                width: min(420px, parent.width - 48px);
+                height: remote-update-confirm-msg.y + remote-update-confirm-msg.height + 84px;
+                outline-color: UiSurface.edge;
+                border-radius: UiRadius.surface;
+                z: 15;
+                TouchArea {
+                    mouse-cursor: default;
+                    scroll-event(event) => { accept }
+                }
+                remote-update-confirm-title-text := Text {
+                    x: 24px; y: 24px; width: parent.width - 80px;
+                    height: max(28px, self.preferred-height);
+                    text: StreamStrings.remote-update-confirm-title;
+                    color: UiTheme.primary-text(#1b2433); font-size: 19px; font-weight: 600;
+                    wrap: word-wrap;
+                }
+                remote-update-confirm-msg := Text {
+                    x: remote-update-confirm-title-text.x;
+                    y: remote-update-confirm-title-text.y + remote-update-confirm-title-text.height + 10px;
+                    width: parent.width - 48px;
+                    height: max(36px, self.preferred-height);
+                    text: root.remote-update-confirm-message;
+                    color: UiTheme.secondary-text(#667085); font-size: 14px;
+                    wrap: word-wrap;
+                }
+                IconButton {
+                    x: parent.width - 44px; y: 12px; width: 32px; height: 32px;
+                    icon: FontAwesomeIcons.xmark; icon-size: 14px;
+                    icon-color: ControlStyle.icon;
+                    normal-background: ControlStyle.surface;
+                    clicked => { root.remote-update-confirm-open = false; }
+                }
+                SecondaryButton {
+                    x: parent.width - 244px; y: parent.height - 60px;
+                    width: 104px; height: 36px;
+                    border-radius: UiRadius.control;
+                    text: StreamStrings.cancel;
+                    text-size: 14px;
+                    clicked => { root.remote-update-confirm-open = false; }
+                }
+                PrimaryButton {
+                    x: parent.width - 128px; y: parent.height - 60px;
+                    width: 104px; height: 36px;
+                    border-radius: UiRadius.control;
+                    text: StreamStrings.remote-update-confirm-start;
+                    text-size: 14px;
+                    clicked => {
+                        root.remote-update-confirm-open = false;
+                        root.confirm-start-remote-update();
+                    }
+                }
+            }
+
+            remote-update-toast := FlatSurface {
+                visible: root.remote-update-toast-visible && !root.modal-visible;
+                x: (parent.width - self.width) / 2;
+                y: 56px;
+                width: min(460px, parent.width - 32px);
+                height: toast-layout.preferred-height;
+                background: UiTheme.surface;
+                outline-color: root.remote-update-failed ? UiTheme.danger-text : UiSurface.edge;
+                border-radius: UiRadius.surface;
+                z: 13;
+                TouchArea {
+                    mouse-cursor: default;
+                    scroll-event(event) => { accept }
+                }
+                toast-layout := VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.remote-update-toast-text;
+                            color: root.remote-update-failed ? UiTheme.danger-text
+                                : root.remote-update-succeeded ? UiTheme.accent-text(#1b7a46)
+                                : UiTheme.primary-text(#1b2433);
+                            font-size: 13px;
+                            font-weight: 500;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                        if root.remote-update-reconnecting: SecondaryButton {
+                            height: 28px;
+                            width: 96px;
+                            border-radius: UiRadius.control;
+                            text: StreamStrings.remote-update-cancel-reconnect;
+                            text-size: 12px;
+                            clicked => { root.cancel-remote-update-reconnect(); }
+                        }
+                        if !root.remote-update-reconnecting: IconButton {
+                            width: 24px; height: 24px;
+                            icon: FontAwesomeIcons.xmark; icon-size: 12px;
+                            icon-color: ControlStyle.icon;
+                            normal-background: transparent;
+                            clicked => { root.dismiss-remote-update-toast(); }
+                        }
+                    }
+                    if root.remote-update-progress >= 0: Rectangle {
+                        height: 5px;
+                        border-radius: 3px;
+                        background: UiTheme.neutral-fill(#e4e7ec);
+                        clip: true;
+                        Rectangle {
+                            x: 0px; y: 0px;
+                            width: parent.width * clamp(root.remote-update-progress, 0, 100) / 100;
+                            height: parent.height;
+                            border-radius: 3px;
+                            background: UiTheme.accent-text(#2563eb);
+                        }
+                    }
                 }
             }
 

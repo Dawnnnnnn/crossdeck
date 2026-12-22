@@ -161,7 +161,9 @@ class IceTransportController
   void FullIntraRequestAllVideoStreams();
 
   void UpdateNetworkAvaliablity(bool network_available);
-  void SetRelayPath(bool relay_path, int64_t rtt_ms, size_t network_overhead_bytes);
+  void SetRelayPath(bool relay_path, int64_t rtt_ms,
+                    size_t network_overhead_bytes, int64_t rtt_us = -1,
+                    bool host_lan_pair = false);
 
   int DecryptIncomingPacket(uint8_t* buffer, int* size, uint32_t* out_ssrc);
 
@@ -205,6 +207,7 @@ class IceTransportController
   void UpdateTransportOverhead();
   void UpdateVideoMaxPayloadSize();
   bool IsLowLatencyDirectPath() const;
+  bool IsLanDirectPath() const;
   void SyncAudioJitterBufferMode();
   int64_t DesktopFrameAdmissionQueueMs() const;
   int64_t DesktopPacerQueueLimitMs() const;
@@ -721,9 +724,12 @@ class IceTransportController
   std::atomic<bool> dtls_ready_{false};
   std::atomic<bool> media_transport_ready_{false};
   std::atomic<int64_t> startup_rtt_ms_{0};
+  std::atomic<int64_t> startup_rtt_us_{0};
   std::atomic<size_t> network_overhead_bytes_{28};  // IPv4/UDP until ICE selects a pair.
   // -1 means ICE has not selected a pair yet, 0 direct, 1 relay.
   std::atomic<int> relay_path_state_{-1};
+  std::atomic<bool> host_lan_pair_state_{false};
+  std::atomic<bool> lan_direct_path_state_{false};
   std::atomic<uint32_t> last_video_max_payload_size_{0};
   int64_t last_pacer_queue_limit_ms_ = 0;  // Accessed only on task_queue_cc_.
   uint64_t cc_route_id_ = 0;      // Accessed only on task_queue_cc_.

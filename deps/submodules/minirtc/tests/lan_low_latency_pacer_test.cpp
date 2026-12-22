@@ -1,4 +1,5 @@
 // c++ -std=c++17 -Isrc/common -Isrc/qos tests/lan_low_latency_pacer_test.cpp src/common/api/units/*.cc -o lan-pacer-test
+#include "bitrate_limits.h"
 #include "pacing_policy.h"
 #include "video_recovery_timing.h"
 
@@ -473,6 +474,77 @@ int main() {
     ok &= Expect(ComputeMinFeedbackInterval(TimeDelta::PlusInfinity()) ==
                      TimeDelta::Millis(25),
                  "unknown RTT must preserve default 25ms CCFB min interval");
+  }
+
+  // Sub-millisecond RTT normalization, LAN 5 Mbps startup gate, and
+  // burst-ceiling tier preservation (<= 3 ms wired vs 3-5 ms Wi-Fi 6 LAN).
+  {
+    using minirtc::IsLanStartupEligible;
+    using minirtc::NormalizeRttUsToMs;
+    using minirtc::StartingBitrates;
+
+    // Sub-ms Gigabit LAN RTT (400 us) must never truncate to 0 ms.
+    ok &= Expect(NormalizeRttUsToMs(400) == 1,
+                 "400 us sub-ms RTT must normalize to 1 ms, not 0");
+    ok &= Expect(NormalizeRttUsToMs(1) == 1,
+                 "1 us positive RTT must normalize to 1 ms");
+    ok &= Expect(NormalizeRttUsToMs(999) == 1,
+                 "999 us sub-ms RTT must normalize to 1 ms");
+    ok &= Expect(NormalizeRttUsToMs(5000) == 5,
+                 "5000 us RTT must normalize to 5 ms");
+    ok &= Expect(NormalizeRttUsToMs(0) == 0,
+                 "0 us (no RTT sample) must remain 0 ms");
+    ok &= Expect(NormalizeRttUsToMs(-100) == 0,
+                 "negative RTT must remain 0 ms");
+    ok &= Expect(NormalizeRttUsToMs(5'000'000) == 2000,
+                 "huge RTT must clamp to 2000 ms ceiling");
+
+    const StartingBitrates defaults;
+    // host+host <= 5 ms (including sub-ms 400 us) -> 5 Mbps.
+    ok &= Expect(IsLanStartupEligible(/*relay=*/false, 400, /*host=*/true),
+                 "host+host 400 us must qualify for LAN startup");
+    ok &= Expect(defaults.EffectiveStartBitrate(false, true) == 5'000'000,
+                 "default LAN startup bitrate must be 5 Mbps");
+    ok &= Expect(IsLanStartupEligible(/*relay=*/false, 5000, /*host=*/true),
+                 "host+host 5000 us (Wi-Fi 6 LAN) must qualify for LAN startup");
+    ok &= Expect(!IsLanStartupEligible(/*relay=*/false, 5001, /*host=*/true),
+                 "host+host > 5 ms must not qualify for LAN startup");
+
+    // srflx WAN 20 ms -> 2.5 Mbps; non-host 4 ms stays 2.5 Mbps; <= 3 ms qualifies.
+    ok &= Expect(!IsLanStartupEligible(/*relay=*/false, 20'000, /*host=*/false),
+                 "srflx 20 ms WAN must stay at 2.5 Mbps");
+    ok &= Expect(defaults.EffectiveStartBitrate(false, false) == 2'500'000,
+                 "WAN direct startup bitrate must remain 2.5 Mbps");
+    ok &= Expect(!IsLanStartupEligible(/*relay=*/false, 4000, /*host=*/false),
+                 "non-host 4 ms direct pair must stay conservative at 2.5 Mbps");
+    ok &= Expect(IsLanStartupEligible(/*relay=*/false, 2000, /*host=*/false),
+                 "ultra-low-RTT <= 3 ms direct pair qualifies for 5 Mbps startup");
+
+    // TURN relay at 3 ms -> strictly 1.5 Mbps.
+    ok &= Expect(!IsLanStartupEligible(/*relay=*/true, 3000, /*host=*/true),
+                 "relay 3 ms must never qualify for LAN startup");
+    ok &= Expect(defaults.EffectiveStartBitrate(true, true) == 1'500'000,
+                 "relay startup bitrate must remain strictly 1.5 Mbps");
+
+    // No RTT sample (rtt_us == 0) -> strictly conservative 2.5 Mbps.
+    ok &= Expect(!IsLanStartupEligible(/*relay=*/false, 0, /*host=*/true),
+                 "rtt_us == 0 (no sample) must stay conservative at 2.5 Mbps");
+
+    // Explicit user override of direct_start_bitrate_bps must be respected.
+    const auto user_capped = StartingBitrates::Normalize(1'800'000, 1'500'000);
+    ok &= Expect(user_capped.EffectiveStartBitrate(false, true) == 1'800'000,
+                 "explicit lower direct_bps override must not be raised to 5 Mbps");
+    const auto user_high = StartingBitrates::Normalize(8'000'000, 1'500'000);
+    ok &= Expect(user_high.EffectiveStartBitrate(false, true) == 8'000'000,
+                 "explicit higher direct_bps override must not be lowered to 5 Mbps");
+
+    // Burst ceiling tiering preserved: <= 3 ms wired = 128 KB, 3-5 ms Wi-Fi 6 = 32 KB.
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Micros(400), 0) ==
+                     kAimdBurstCeiling,
+                 "sub-ms 400 us wired LAN must keep 128 KB whole-frame burst ceiling");
+    ok &= Expect(ComputeAimdBurstCeiling(false, TimeDelta::Millis(4), 0) ==
+                     kAimdBurstLowRttWanCeiling,
+                 "4 ms Wi-Fi 6 LAN must keep gentle 32 KB micro-burst ceiling");
   }
 
   return ok ? 0 : 1;

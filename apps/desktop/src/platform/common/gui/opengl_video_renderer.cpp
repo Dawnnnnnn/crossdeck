@@ -7,6 +7,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #include "platform/windows/gui/d3d11_opengl_video.h"
+#include "rendering/d3d11_flip_video_renderer.h"
 #elif defined(__linux__)
 #include <dlfcn.h>
 #endif
@@ -456,6 +457,9 @@ struct OpenGlVideoRenderer::Impl {
   GLint upscale_sharpness_location = -1;
 #if defined(_WIN32)
   D3D11OpenGlVideo d3d_video;
+  std::unique_ptr<D3D11FlipVideoRenderer> d3d11_flip;
+  bool d3d11_synced_active = false;
+  std::atomic<bool> d3d11_stored_unrendered_frame{false};
   GLuint displayed_d3d_texture = 0;
   std::atomic<bool> d3d_cpu_fallback{false};
   HWND swap_window = nullptr;
@@ -463,6 +467,59 @@ struct OpenGlVideoRenderer::Impl {
   PFNWGLSWAPINTERVALEXTPROC set_swap_interval = nullptr;
   bool window_moving = false;
   std::optional<int> saved_swap_interval;
+
+  void SeedD3D11FlipFromLatestSlot() {
+    if (!d3d11_flip) return;
+    std::string stream;
+    std::vector<unsigned char> cpu_bytes;
+    NativeVideoFrameRef native_ref;
+    VideoRenderer::VideoColorSpace color{};
+    int w = 0;
+    int h = 0;
+    VideoLatencyFrame timing{};
+    {
+      std::lock_guard lock(frames->mutex);
+      stream = frames->selected_stream;
+      const FrameSlot *newest = nullptr;
+      for (const auto &slot : frames->slots) {
+        if (slot.valid && slot.remote_id == stream &&
+            (!newest || slot.sequence > newest->sequence)) {
+          newest = &slot;
+        }
+      }
+      if (!newest) return;
+      w = newest->width;
+      h = newest->height;
+      color = newest->color;
+      timing = newest->timing;
+      native_ref = newest->native_frame;
+      if (!native_ref && !newest->bytes.empty()) {
+        cpu_bytes = newest->bytes;
+      }
+    }
+    if (const MiniRtcNativeVideoFrame *native = native_ref.Get()) {
+      d3d11_flip->SeedFromNativeFrame(stream, *native, timing);
+    } else if (!cpu_bytes.empty()) {
+      d3d11_flip->SeedFromNv12(stream, cpu_bytes.data(), cpu_bytes.size(), w, h,
+                               color, timing);
+    }
+  }
+
+  void PromoteLatestSlotForGlRedraw() {
+    d3d11_stored_unrendered_frame.store(false, std::memory_order_release);
+    std::lock_guard lock(frames->mutex);
+    FrameSlot *newest = nullptr;
+    for (auto &slot : frames->slots) {
+      if (slot.valid && slot.remote_id == frames->selected_stream &&
+          slot.use != SlotUse::uploading &&
+          (!newest || slot.sequence > newest->sequence)) {
+        newest = &slot;
+      }
+    }
+    if (newest && newest->use == SlotUse::available) {
+      newest->use = SlotUse::pending;
+    }
+  }
 
   void ApplySwapInterval(bool force_restore = false) {
     if (!swap_window || !get_swap_interval || !set_swap_interval) return;
@@ -1483,17 +1540,121 @@ void OpenGlVideoRenderer::SetWindowMoving(bool moving) {
   impl_->window_moving = moving;
   impl_->ApplySwapInterval();
 }
+
+void OpenGlVideoRenderer::SetDirectScanoutAllowed(bool allowed) {
+  if (!impl_->d3d11_flip) return;
+  const bool was_active =
+      impl_->d3d11_synced_active || impl_->d3d11_flip->IsDirectScanoutActive();
+  if (allowed) {
+    impl_->SeedD3D11FlipFromLatestSlot();
+  }
+  impl_->d3d11_flip->SetDirectScanoutAllowed(allowed);
+  const bool now_active = impl_->d3d11_flip->IsDirectScanoutActive();
+  const bool exited =
+      (was_active && !now_active) ||
+      (!now_active &&
+       impl_->d3d11_stored_unrendered_frame.load(std::memory_order_acquire));
+  impl_->d3d11_synced_active = now_active;
+  if (exited) {
+    impl_->PromoteLatestSlotForGlRedraw();
+  }
+}
+
+bool OpenGlVideoRenderer::IsDirectScanoutActive() const {
+  return impl_->d3d11_flip && impl_->d3d11_flip->IsDirectScanoutActive();
+}
+
+void OpenGlVideoRenderer::UpdateDirectScanoutStatsOverlay(
+    const DirectScanoutStatsOverlay &overlay) {
+  if (impl_->d3d11_flip) {
+    impl_->d3d11_flip->UpdateDirectScanoutStatsOverlay(overlay);
+  }
+}
+
+bool OpenGlVideoRenderer::AttachDirectScanoutHost(
+    void *hwnd, std::function<void()> dirty_callback) {
+  if (!hwnd || !D3D11FlipVideoRenderer::IsFlipModelSupported()) {
+    return false;
+  }
+  if (!impl_->d3d11_flip) {
+    impl_->d3d11_flip = std::make_unique<D3D11FlipVideoRenderer>();
+  }
+  const bool attached_now =
+      impl_->d3d11_flip->Attach(hwnd, std::move(dirty_callback));
+  std::string current_stream;
+  {
+    std::lock_guard lock(impl_->frames->mutex);
+    current_stream = impl_->frames->selected_stream;
+  }
+  if (!current_stream.empty()) {
+    impl_->d3d11_flip->SetSelectedStream(std::move(current_stream));
+  }
+  impl_->d3d11_flip->SetLowLatencyMode(
+      impl_->low_latency_mode.load(std::memory_order_acquire));
+  return attached_now;
+}
+
+void OpenGlVideoRenderer::DetachDirectScanoutHost() {
+  if (impl_->d3d11_flip) {
+    const bool was_active =
+        impl_->d3d11_synced_active || impl_->d3d11_flip->IsDirectScanoutActive();
+    impl_->d3d11_flip->Detach();
+    impl_->d3d11_synced_active = false;
+    if (was_active ||
+        impl_->d3d11_stored_unrendered_frame.load(std::memory_order_acquire)) {
+      impl_->PromoteLatestSlotForGlRedraw();
+    }
+  }
+}
+
+void OpenGlVideoRenderer::SyncDirectScanoutUi(bool window_visible) {
+  if (!impl_->d3d11_flip) return;
+  const bool exited_ui = impl_->d3d11_flip->SyncOnUiThread(window_visible);
+  const bool now_active = impl_->d3d11_flip->IsDirectScanoutActive();
+  const bool transitioned_out =
+      exited_ui ||
+      (impl_->d3d11_synced_active && !now_active) ||
+      (!now_active &&
+       impl_->d3d11_stored_unrendered_frame.load(std::memory_order_acquire));
+  impl_->d3d11_synced_active = now_active;
+  if (transitioned_out) {
+    impl_->PromoteLatestSlotForGlRedraw();
+  }
+}
+
+bool OpenGlVideoRenderer::HasDirectScanoutPendingUpdate() const {
+  return impl_->d3d11_flip && impl_->d3d11_flip->HasPendingUiUpdate();
+}
+
+VideoRenderer::RenderOutcome OpenGlVideoRenderer::PollDirectScanoutOutcome(
+    int *presented_frames) {
+  if (!impl_->d3d11_flip) {
+    if (presented_frames) *presented_frames = 0;
+    return {RenderResult::empty};
+  }
+  return impl_->d3d11_flip->PollOutcome(presented_frames);
+}
 #endif
 
 void OpenGlVideoRenderer::SetLowLatencyMode(bool enabled) {
   // Applied on the GL thread in Setup/SetWindowMoving/RenderLatest/Teardown
   // so WGL swap state is never touched concurrently from the UI thread.
   impl_->low_latency_mode.store(enabled, std::memory_order_release);
+#if defined(_WIN32)
+  if (impl_->d3d11_flip) {
+    impl_->d3d11_flip->SetLowLatencyMode(enabled);
+  }
+#endif
 }
 
 void OpenGlVideoRenderer::Teardown() {
   impl_->ready.store(false, std::memory_order_release);
 #if defined(_WIN32)
+  if (impl_->d3d11_flip) {
+    impl_->d3d11_flip->SetDirectScanoutAllowed(false);
+  }
+  impl_->d3d11_synced_active = false;
+  impl_->d3d11_stored_unrendered_frame.store(false, std::memory_order_release);
   impl_->window_moving = false;
   impl_->ApplySwapInterval(/*force_restore=*/true);
   impl_->d3d_video.Reset();
@@ -1555,6 +1716,11 @@ void OpenGlVideoRenderer::TrimIdleUploads() {
 }
 
 bool OpenGlVideoRenderer::HasPendingFrame(std::string_view remote_id) const {
+#if defined(_WIN32)
+  if (IsDirectScanoutActive()) {
+    return false;
+  }
+#endif
   std::lock_guard lock(impl_->frames->mutex);
   for (const auto &slot : impl_->frames->slots) {
     if (slot.valid && slot.use == SlotUse::pending &&
@@ -1566,6 +1732,11 @@ bool OpenGlVideoRenderer::HasPendingFrame(std::string_view remote_id) const {
 }
 
 bool OpenGlVideoRenderer::SetSelectedStream(std::string remote_id) {
+#if defined(_WIN32)
+  if (impl_->d3d11_flip) {
+    impl_->d3d11_flip->SetSelectedStream(remote_id);
+  }
+#endif
   std::lock_guard lock(impl_->frames->mutex);
   if (impl_->frames->selected_stream == remote_id) {
     return false;
@@ -1586,6 +1757,11 @@ bool OpenGlVideoRenderer::SetSelectedStream(std::string remote_id) {
 }
 
 void OpenGlVideoRenderer::DiscardStream(std::string_view remote_id) {
+#if defined(_WIN32)
+  if (impl_->d3d11_flip) {
+    impl_->d3d11_flip->DiscardStream(remote_id);
+  }
+#endif
   std::lock_guard lock(impl_->frames->mutex);
   for (auto &slot : impl_->frames->slots) {
     if (slot.remote_id != remote_id) continue;
@@ -1645,6 +1821,16 @@ OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNv12Internal(
   }
 
   auto &frames = *impl_->frames;
+#if defined(_WIN32)
+  const bool d3d_accept =
+      impl_->d3d11_flip && impl_->d3d11_flip->ShouldAcceptFrames();
+  const bool d3d_active =
+      d3d_accept && impl_->d3d11_flip->IsDirectScanoutActive();
+  if (d3d_accept) {
+    impl_->d3d11_flip->SubmitNv12(remote_id, data, size, width, height, live,
+                                  color, timing);
+  }
+#endif
   std::lock_guard lock(frames.mutex);
   if (!IsReady()) {
     return SubmitResult::failed;
@@ -1652,6 +1838,15 @@ OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNv12Internal(
   if (frames.selected_stream != remote_id) {
     return SubmitResult::not_selected;
   }
+#if defined(_WIN32)
+  if (!live && d3d_active) {
+    for (const auto &slot : frames.slots) {
+      if (slot.valid && slot.remote_id == remote_id) {
+        return SubmitResult::dropped;
+      }
+    }
+  }
+#endif
 
   auto *target = frames.WritableSlot(live, timing);
   if (!target) {
@@ -1663,6 +1858,15 @@ OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNv12Internal(
   target->native_frame.Reset();
   target->color = color;
   frames.Queue(*target, width, height, timing);
+#if defined(_WIN32)
+  if (d3d_active) {
+    // Retain only the newest frame for instant WGL fallback/snapshots without
+    // waking WGL while D3D11 Flip Model DirectScanout owns presentation.
+    target->use = SlotUse::available;
+    frames.DiscardOlderFrames(target->sequence);
+    impl_->d3d11_stored_unrendered_frame.store(true, std::memory_order_release);
+  }
+#endif
   return SubmitResult::submitted;
 }
 
@@ -1673,9 +1877,40 @@ OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNativeFrame(
     return SubmitResult::failed;
   }
   const MiniRtcNativeVideoFrame *native = GetOpenGlNativeFrame(frame);
+#if defined(_WIN32)
+  const bool d3d_accept =
+      impl_->d3d11_flip && impl_->d3d11_flip->ShouldAcceptFrames();
+  const bool d3d_active =
+      d3d_accept && impl_->d3d11_flip->IsDirectScanoutActive();
+  if (!native &&
+      (frame.type == MiniRtcNativeVideoFrameD3D11Ayuv444 ||
+       frame.type == MiniRtcNativeVideoFrameD3D11Nv12) &&
+      frame.struct_size >= static_cast<uint32_t>(sizeof(MiniRtcNativeVideoFrame)) &&
+      frame.owner && frame.retain && frame.release &&
+      frame.width > 0 && frame.height > 0 &&
+      (frame.width & 1u) == 0 && (frame.height & 1u) == 0 &&
+      (d3d_accept || frame.copy_to_nv12 != nullptr)) {
+    native = &frame;
+  }
+#endif
   if (!native) {
     return SubmitResult::failed;
   }
+
+#if defined(_WIN32)
+  if (d3d_accept) {
+    const auto d3d_result =
+        impl_->d3d11_flip->SubmitNativeFrame(remote_id, *native, timing);
+    if (d3d_result == SubmitResult::not_selected) {
+      return SubmitResult::not_selected;
+    }
+    if (!native->copy_to_nv12 &&
+        (native->type == MiniRtcNativeVideoFrameD3D11Ayuv444 ||
+         native->type == MiniRtcNativeVideoFrameD3D11Nv12)) {
+      return d3d_result;
+    }
+  }
+#endif
 
   auto &frames = *impl_->frames;
   std::lock_guard lock(frames.mutex);
@@ -1693,12 +1928,19 @@ OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNativeFrame(
 
   bool materialize = false;
 #if defined(_WIN32)
-  materialize = native->type == MiniRtcNativeVideoFrameD3D11DecodedNv12 &&
+  // During D3D11 Flip DirectScanout, skip AMD #423 CPU readback completely;
+  // OpenGL retains the lightweight GPU handle for instant exit redraws.
+  materialize = !d3d_accept &&
+                native->type == MiniRtcNativeVideoFrameD3D11DecodedNv12 &&
                 impl_->d3d_cpu_fallback.load(std::memory_order_acquire);
 #endif
 #if CROSSDESK_OPENGL_CUDA_INTEROP
-  materialize |= native->type == MiniRtcNativeVideoFrameCudaNv12 &&
-                 impl_->cuda_cpu_fallback.load(std::memory_order_acquire);
+  materialize |=
+#if defined(_WIN32)
+      !d3d_accept &&
+#endif
+      native->type == MiniRtcNativeVideoFrameCudaNv12 &&
+      impl_->cuda_cpu_fallback.load(std::memory_order_acquire);
 #endif
   if (materialize) {
     const size_t required_size =
@@ -1721,6 +1963,13 @@ OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNativeFrame(
   }
   frames.Queue(*target, static_cast<int>(native->width),
                static_cast<int>(native->height), timing);
+#if defined(_WIN32)
+  if (d3d_active) {
+    target->use = SlotUse::available;
+    frames.DiscardOlderFrames(target->sequence);
+    impl_->d3d11_stored_unrendered_frame.store(true, std::memory_order_release);
+  }
+#endif
   return SubmitResult::submitted;
 }
 
@@ -1936,7 +2185,8 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
 
       if (should_upload && !use_pixel_unpack_buffer && (!y_data || !uv_data)) {
         cpu_fallback.resize(required_size);
-        if (native->copy_to_nv12(native->owner, cpu_fallback.data(),
+        if (native->copy_to_nv12 &&
+            native->copy_to_nv12(native->owner, cpu_fallback.data(),
                                  cpu_fallback.size()) == 0) {
           y_data = cpu_fallback.data();
           uv_data = cpu_fallback.data() + y_size;
@@ -2347,6 +2597,7 @@ bool OpenGlVideoRenderer::CopyLatestNv12(
     return true;
   }
   if (const MiniRtcNativeVideoFrame *native = native_frame.Get()) {
+    if (!native->copy_to_nv12) return false;
     const size_t required_size =
         static_cast<size_t>(native->width) * native->height * 3U / 2U;
     output->resize(required_size);

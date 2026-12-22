@@ -10,6 +10,9 @@
 #include "unattended_power.h"
 #include "shared_identity.h"
 #include "platform/windows/winrt_apartment.h"
+#if CROSSDESK_HAS_UPDATER
+#include "updater/update_controller.h"
+#endif
 
 namespace crossdesk {
 
@@ -54,6 +57,13 @@ int GuiApplication::RunUnattended(void* stop_event, UnattendedPower& power) {
   if (!SDL_Init(SDL_INIT_EVENTS)) return 1;
   devices_.Initialize();
   local_host_ = std::make_shared<LocalHostChannel>(true);
+#if CROSSDESK_HAS_UPDATER
+  updater_ = std::make_unique<updater::Controller>(shared_identity_->CachePath());
+  updater_->SetRemoteUpdateCallback(
+      [this](const updater::RemoteUpdateSnapshot& snap) {
+        BroadcastHostRemoteUpdateSnapshot(snap);
+      });
+#endif
   ULONGLONG next_heartbeat = 0;
   ULONGLONG next_status_check = 0;
   ULONGLONG next_status_heartbeat = 0;
@@ -107,6 +117,13 @@ int GuiApplication::RunUnattended(void* stop_event, UnattendedPower& power) {
     // Publishing an empty headless subscription would replace its device list.
     HandleScreenLock();
     HandleWindowsServiceIntegration();
+    HandleHostRemoteUpdateCommands();
+#if CROSSDESK_HAS_UPDATER
+    if (updater_ && updater_->PollRemoteUpdate()) {
+      LOG_INFO("Unattended host exiting for remote update installation");
+      break;
+    }
+#endif
     devices_.UpdateInteractions();
     ShareLocalCursorState();
     if (now >= next_heartbeat) {
@@ -151,6 +168,9 @@ int GuiApplication::RunUnattended(void* stop_event, UnattendedPower& power) {
   while (!ShutdownDrained()) Sleep(5);
   lan_.reset();
   WaitForSessionCleanup();
+#if CROSSDESK_HAS_UPDATER
+  updater_.reset();
+#endif
   local_host_.reset();
   keyboard_.ReleaseAllRemotePressedKeys("unattended_host_exit");
   devices_.DestroyDevices();

@@ -1,5 +1,10 @@
 #include "updater/update_platform.h"
 
+#include "platform/windows/service/named_pipe_deadline.h"
+
+#include <bounded_json.h>
+#include <nlohmann/json.hpp>
+
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -171,7 +176,10 @@ bool OwnedJobDirectory(const fs::path& job) {
   if (GetNamedSecurityInfoW(job.c_str(), SE_FILE_OBJECT,
       OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
       &owner, nullptr, &acl, nullptr, &descriptor) != ERROR_SUCCESS) return false;
-  bool safe = owner && IsWellKnownSid(owner, WinBuiltinAdministratorsSid) && acl;
+  bool safe = owner &&
+              (IsWellKnownSid(owner, WinBuiltinAdministratorsSid) ||
+               IsWellKnownSid(owner, WinLocalSystemSid)) &&
+              acl;
   for (DWORD i = 0; safe && i < acl->AceCount; ++i) {
     void* raw = nullptr;
     if (!GetAce(acl, i, &raw)) { safe = false; break; }
@@ -310,5 +318,292 @@ bool MaintenanceActive(const fs::path& application) {
   HANDLE mutex = OpenMutexW(SYNCHRONIZE, FALSE, LockName(application).c_str());
   if (mutex) { CloseHandle(mutex); return true; }
   return GetLastError() != ERROR_FILE_NOT_FOUND;
+}
+
+namespace {
+
+constexpr wchar_t kServicePipeName[] = L"\\\\.\\pipe\\CrossDeckService";
+
+bool QueryServicePipeJson(const std::string& command, DWORD timeout_ms,
+                          nlohmann::json* json_out, std::string* error_out) {
+  std::vector<std::uint8_t> raw;
+  std::string pipe_error;
+  DWORD pipe_code = ERROR_SUCCESS;
+  if (!crossdesk::QueryNamedPipeWithDeadline(kServicePipeName, command, timeout_ms,
+                                             &raw, &pipe_error, &pipe_code)) {
+    if (error_out) *error_out = pipe_error.empty() ? "pipe_unavailable" : pipe_error;
+    return false;
+  }
+  const std::string text(raw.begin(), raw.end());
+  if (text.empty() || text.size() > 65536 || !crossdesk::WithinJsonDepth(text)) {
+    if (error_out) *error_out = "invalid_service_response";
+    return false;
+  }
+  auto parsed = nlohmann::json::parse(text, nullptr, false);
+  if (parsed.is_discarded() || !parsed.is_object()) {
+    if (error_out) *error_out = "invalid_service_response";
+    return false;
+  }
+  if (json_out) *json_out = std::move(parsed);
+  return true;
+}
+
+bool ServiceConfigMatchesBinary(SC_HANDLE service, const fs::path& expected_service_exe) {
+  alignas(QUERY_SERVICE_CONFIGW) BYTE buffer[8192]{};
+  auto* config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buffer);
+  DWORD needed = 0;
+  if (!QueryServiceConfigW(service, config, sizeof(buffer), &needed) ||
+      !config->lpBinaryPathName) {
+    return false;
+  }
+  const DWORD expanded_size =
+      ExpandEnvironmentStringsW(config->lpBinaryPathName, nullptr, 0);
+  if (expanded_size == 0) return false;
+  std::vector<wchar_t> expanded(expanded_size);
+  const DWORD expanded_len = ExpandEnvironmentStringsW(
+      config->lpBinaryPathName, expanded.data(), expanded_size);
+  if (expanded_len == 0 || expanded_len > expanded_size) return false;
+  const std::wstring cmd(expanded.data());
+  const auto first = cmd.find_first_not_of(L" \t");
+  if (first == std::wstring::npos) return false;
+  int argc = 0;
+  LPWSTR* argv = CommandLineToArgvW(cmd.c_str() + first, &argc);
+  if (!argv) return false;
+  const bool valid =
+      argc == 2 && std::wstring(argv[1]) == L"--service" &&
+      Normalized(fs::path(argv[0])) == Normalized(expected_service_exe);
+  LocalFree(argv);
+  return valid;
+}
+
+}  // namespace
+
+bool IsWindowsServiceUpdateAvailable(const fs::path& application) {
+  try {
+    if (!SupportedInstallation(application)) return false;
+    const fs::path service_exe = application.parent_path() / L"crossdeck_service.exe";
+    std::error_code ec;
+    if (!fs::is_regular_file(service_exe, ec) || ec) return false;
+    SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!manager) return false;
+    SC_HANDLE service = OpenServiceW(
+        manager, L"CrossDeckService", SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG);
+    CloseServiceHandle(manager);
+    if (!service) return false;
+    SERVICE_STATUS_PROCESS status{};
+    DWORD bytes = 0;
+    const bool running =
+        QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
+                             reinterpret_cast<BYTE*>(&status), sizeof(status), &bytes) != FALSE &&
+        status.dwCurrentState == SERVICE_RUNNING;
+    const bool matches = running && ServiceConfigMatchesBinary(service, service_exe);
+    CloseServiceHandle(service);
+    return matches;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+RemoteUpdateCapability QueryRemoteUpdateCapabilityForBuild(bool portable_build) {
+  RemoteUpdateCapability cap;
+  if (portable_build) {
+    cap.reason = "portable_build";
+    return cap;
+  }
+  if (PublicKey().size() != 64) {
+    cap.reason = "update_key_unavailable";
+    return cap;
+  }
+  try {
+    const auto application = ExecutablePath();
+    if (!SupportedInstallation(application)) {
+      cap.reason = "portable_build";
+      return cap;
+    }
+    cap.supported = true;
+    if (IsWindowsServiceUpdateAvailable(application)) {
+      cap.silent_capable = true;
+      cap.requires_local_auth = false;
+      cap.reason.clear();
+    } else {
+      cap.silent_capable = false;
+      cap.requires_local_auth = true;
+      cap.reason = "service_not_running";
+    }
+    return cap;
+  } catch (const std::exception&) {
+    cap.reason = "unsupported_installation";
+    return cap;
+  }
+}
+
+bool TriggerWindowsServiceUpdate(UpdateMirror mirror, std::string* error_code,
+                                 std::string* reason) {
+  const std::string command =
+      "trigger-official-update:" + std::string(UpdateMirrorToKey(NormalizeUpdateMirror(mirror)));
+  nlohmann::json response;
+  std::string transport_error;
+  if (!QueryServicePipeJson(command, 2000, &response, &transport_error)) {
+    if (error_code) *error_code = transport_error;
+    if (reason) *reason = "Failed to contact CrossDeckService for silent update";
+    return false;
+  }
+  if (response.value("ok", false)) {
+    if (error_code) error_code->clear();
+    if (reason) reason->clear();
+    return true;
+  }
+  if (error_code) *error_code = response.value("error", std::string("service_trigger_failed"));
+  if (reason) {
+    *reason = response.value("reason",
+                             response.value("error", std::string("Service rejected update")));
+  }
+  return false;
+}
+
+ServiceUpdateIpcStatus QueryWindowsServiceUpdateStatus() {
+  ServiceUpdateIpcStatus status;
+  nlohmann::json response;
+  std::string transport_error;
+  if (!QueryServicePipeJson("update-status", 800, &response, &transport_error)) {
+    status.ok = false;
+    status.error_code = transport_error;
+    status.reason = transport_error;
+    return status;
+  }
+  status.ok = response.value("ok", false);
+  if (!status.ok) {
+    status.error_code = response.value("error", std::string("service_status_failed"));
+    status.reason = response.value("reason", status.error_code);
+    return status;
+  }
+  status.active = response.value("active", false);
+  status.stage = response.value("stage", std::string("idle"));
+  status.progress = (std::max)(0, (std::min)(100, response.value("progress", 0)));
+  status.current_version = response.value("current_version", std::string());
+  status.target_version = response.value("target_version", std::string());
+  status.estimated_restart_seconds =
+      (std::max)(0, response.value("estimated_restart_seconds", 0));
+  status.error_code = response.value("error_code", std::string());
+  status.reason = response.value("reason", std::string());
+  return status;
+}
+
+bool CancelWindowsServiceUpdate() {
+  nlohmann::json response;
+  return QueryServicePipeJson("update-cancel", 1000, &response, nullptr) &&
+         response.value("ok", false);
+}
+
+bool AcknowledgeWindowsServiceRestart() {
+  nlohmann::json response;
+  return QueryServicePipeJson("update-ack-restart", 1000, &response, nullptr) &&
+         response.value("ok", false);
+}
+
+bool LaunchApplicationInConsoleSession(const fs::path& application,
+                                       std::uint32_t preferred_session_id) {
+  if (!SupportedInstallation(application)) return false;
+
+  // SYSTEM inherits SE_TCB_NAME / SE_ASSIGNPRIMARYTOKEN_NAME / SE_INCREASE_QUOTA_NAME
+  // but they may start disabled; enable them before WTSQueryUserToken / CreateProcessAsUserW.
+  {
+    HANDLE self_token = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                         &self_token) &&
+        self_token) {
+      const wchar_t* privileges[] = {
+          SE_TCB_NAME, SE_ASSIGNPRIMARYTOKEN_NAME, SE_INCREASE_QUOTA_NAME};
+      for (const wchar_t* name : privileges) {
+        LUID luid{};
+        if (LookupPrivilegeValueW(nullptr, name, &luid)) {
+          TOKEN_PRIVILEGES tp{};
+          tp.PrivilegeCount = 1;
+          tp.Privileges[0].Luid = luid;
+          tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+          AdjustTokenPrivileges(self_token, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+        }
+      }
+      CloseHandle(self_token);
+    }
+  }
+
+  DWORD target_session = WTSGetActiveConsoleSessionId();
+  if (target_session == 0xFFFFFFFF || target_session == 0) {
+    if (preferred_session_id != 0 && preferred_session_id != 0xFFFFFFFF) {
+      target_session = static_cast<DWORD>(preferred_session_id);
+    } else {
+      return false;
+    }
+  }
+
+  HMODULE wts_mod = LoadLibraryExW(L"wtsapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  HMODULE userenv_mod = LoadLibraryExW(L"userenv.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!wts_mod) {
+    if (userenv_mod) FreeLibrary(userenv_mod);
+    return false;
+  }
+
+  using WtsQueryUserTokenFn = BOOL(WINAPI*)(ULONG, PHANDLE);
+  using CreateEnvBlockFn = BOOL(WINAPI*)(LPVOID*, HANDLE, BOOL);
+  using DestroyEnvBlockFn = BOOL(WINAPI*)(LPVOID);
+
+  const auto query_user_token = reinterpret_cast<WtsQueryUserTokenFn>(
+      GetProcAddress(wts_mod, "WTSQueryUserToken"));
+  const auto create_env_block = userenv_mod
+      ? reinterpret_cast<CreateEnvBlockFn>(GetProcAddress(userenv_mod, "CreateEnvironmentBlock"))
+      : nullptr;
+  const auto destroy_env_block = userenv_mod
+      ? reinterpret_cast<DestroyEnvBlockFn>(GetProcAddress(userenv_mod, "DestroyEnvironmentBlock"))
+      : nullptr;
+
+  bool launched = false;
+  if (query_user_token) {
+    HANDLE user_token = nullptr;
+    if (query_user_token(target_session, &user_token) && user_token) {
+      // CrossDeck.exe declares requireAdministrator. When UAC split token is
+      // active for an administrator console user, launch with the linked
+      // elevated token so CreateProcessAsUserW does not fail with error 740.
+      HANDLE source_token = user_token;
+      TOKEN_LINKED_TOKEN linked{};
+      DWORD linked_size = sizeof(linked);
+      if (GetTokenInformation(user_token, TokenLinkedToken, &linked, sizeof(linked),
+                              &linked_size) &&
+          linked.LinkedToken) {
+        source_token = linked.LinkedToken;
+      }
+
+      HANDLE primary_token = nullptr;
+      if (DuplicateTokenEx(source_token,
+                           TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY |
+                               TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
+                           nullptr, SecurityImpersonation, TokenPrimary, &primary_token)) {
+        LPVOID env = nullptr;
+        if (create_env_block) create_env_block(&env, primary_token, FALSE);
+        STARTUPINFOW startup{sizeof(startup)};
+        wchar_t desktop[] = L"winsta0\\default";
+        startup.lpDesktop = desktop;
+        PROCESS_INFORMATION process{};
+        std::wstring command = Quote(application.wstring());
+        const auto cwd = application.parent_path();
+        const DWORD flags = env ? CREATE_UNICODE_ENVIRONMENT : 0;
+        if (CreateProcessAsUserW(primary_token, application.c_str(), command.data(),
+                                 nullptr, nullptr, FALSE, flags, env, cwd.c_str(),
+                                 &startup, &process)) {
+          CloseHandle(process.hThread);
+          CloseHandle(process.hProcess);
+          launched = true;
+        }
+        if (env && destroy_env_block) destroy_env_block(env);
+        CloseHandle(primary_token);
+      }
+      if (linked.LinkedToken) CloseHandle(linked.LinkedToken);
+      CloseHandle(user_token);
+    }
+  }
+
+  if (userenv_mod) FreeLibrary(userenv_mod);
+  FreeLibrary(wts_mod);
+  return launched;
 }
 }  // namespace crossdesk::updater

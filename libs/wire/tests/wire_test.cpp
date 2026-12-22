@@ -41,7 +41,13 @@ int main() {
                    static_cast<int>(crossdesk::ControlType::disconnect_lock_request) == 22 &&
                    static_cast<int>(crossdesk::ControlType::disconnect_lock_result) == 23 &&
                    static_cast<int>(crossdesk::ControlType::host_audio_command) == 24 &&
-                   static_cast<int>(crossdesk::ControlType::host_audio_status) == 25,
+                   static_cast<int>(crossdesk::ControlType::host_audio_status) == 25 &&
+                   static_cast<int>(crossdesk::ControlType::auto_match_resolution_command) == 26 &&
+                   static_cast<int>(crossdesk::ControlType::auto_match_resolution_status) == 27 &&
+                   static_cast<int>(crossdesk::ControlType::display_dpi_command) == 28 &&
+                   static_cast<int>(crossdesk::ControlType::display_dpi_status) == 29 &&
+                   static_cast<int>(crossdesk::ControlType::remote_update_command) == 30 &&
+                   static_cast<int>(crossdesk::ControlType::remote_update_status) == 31,
                "ControlType wire values changed");
   ok &= Expect(static_cast<int>(crossdesk::RemoteCursorShape::default_cursor) ==
                        0 &&
@@ -1091,6 +1097,220 @@ int main() {
                        !legacy.i.host_local_audio_muted,
                    "missing or malformed host audio HostInfo fields must default safely to false");
       crossdesk::FreeRemoteAction(legacy);
+    }
+  }
+
+  // Remote DPI and Zero-Trust remote update HostInfo capabilities + commands/statuses.
+  {
+    auto cap_host = crossdesk::MakeHostInformation("DpiUpdateHost", {}, false, "1.7.13-25");
+    ok &= Expect(!cap_host.i.supports_remote_dpi &&
+                     !cap_host.i.remote_update_supported &&
+                     !cap_host.i.remote_update_silent_capable &&
+                     !cap_host.i.remote_update_requires_local_auth &&
+                     cap_host.i.remote_update_current_version[0] == '\0',
+                 "MakeHostInformation must default DPI and remote update fields safely");
+    const auto default_json = cap_host.to_json();
+    ok &= Expect(default_json.find("supports_remote_dpi") == std::string::npos &&
+                     default_json.find("remote_update_supported") == std::string::npos &&
+                     default_json.find("remote_update_silent_capable") == std::string::npos &&
+                     default_json.find("remote_update_requires_local_auth") == std::string::npos &&
+                     default_json.find("remote_update_current_version") == std::string::npos,
+                 "default HostInfo must omit false/empty DPI and remote update fields");
+
+    cap_host.i.supports_remote_dpi = true;
+    cap_host.i.remote_update_supported = true;
+    cap_host.i.remote_update_silent_capable = true;
+    cap_host.i.remote_update_requires_local_auth = false;
+    std::strcpy(cap_host.i.remote_update_current_version, "1.7.13-25");
+    crossdesk::RemoteAction cap_decoded{};
+    ok &= Expect(cap_decoded.from_json(cap_host.to_json()) &&
+                     cap_decoded.i.supports_remote_dpi &&
+                     cap_decoded.i.remote_update_supported &&
+                     cap_decoded.i.remote_update_silent_capable &&
+                     !cap_decoded.i.remote_update_requires_local_auth &&
+                     std::string(cap_decoded.i.remote_update_current_version) == "1.7.13-25",
+                 "HostInfo DPI & remote update fields must survive round trip");
+    crossdesk::FreeRemoteAction(cap_decoded);
+
+    cap_host.i.remote_update_silent_capable = false;
+    cap_host.i.remote_update_requires_local_auth = true;
+    ok &= Expect(cap_decoded.from_json(cap_host.to_json()) &&
+                     !cap_decoded.i.remote_update_silent_capable &&
+                     cap_decoded.i.remote_update_requires_local_auth,
+                 "HostInfo remote_update_requires_local_auth must survive round trip");
+    crossdesk::FreeRemoteAction(cap_decoded);
+    crossdesk::FreeRemoteAction(cap_host);
+
+    for (const auto& bad : std::vector<std::string>{
+             "",
+             R"(,"supports_remote_dpi":null,"remote_update_supported":"true","remote_update_silent_capable":1,"remote_update_requires_local_auth":[],"remote_update_current_version":123)",
+             R"(,"remote_update_current_version":"1.7.13\u0000bad")",
+             R"(,"remote_update_current_version":"bad version with spaces")",
+             R"(,"remote_update_current_version":")" + std::string(64, '1') + R"(")"}) {
+      const auto msg =
+          R"({"type":3,"host_info":{"host_name":"Legacy","display_num":0,"displays":[])" +
+          bad + "}}";
+      crossdesk::RemoteAction legacy{};
+      legacy.i.supports_remote_dpi = true;
+      legacy.i.remote_update_supported = true;
+      legacy.i.remote_update_silent_capable = true;
+      legacy.i.remote_update_requires_local_auth = true;
+      std::strcpy(legacy.i.remote_update_current_version, "stale");
+      ok &= Expect(legacy.from_json(msg) &&
+                       !legacy.i.supports_remote_dpi &&
+                       !legacy.i.remote_update_supported &&
+                       !legacy.i.remote_update_silent_capable &&
+                       !legacy.i.remote_update_requires_local_auth &&
+                       legacy.i.remote_update_current_version[0] == '\0',
+                   "missing or malformed DPI/update HostInfo fields must default safely");
+      crossdesk::FreeRemoteAction(legacy);
+    }
+
+    // display_dpi_command round trip & bounds validation.
+    crossdesk::RemoteAction dpi_query{};
+    dpi_query.type = crossdesk::ControlType::display_dpi_command;
+    dpi_query.display_dpi_cmd = {crossdesk::DisplayDpiCommandAction::query, 1,
+                                 "\\\\.\\DISPLAY2|MONITOR\\DEL", 0, 11};
+    crossdesk::RemoteAction dpi_decoded{};
+    ok &= Expect(dpi_decoded.from_json(dpi_query.to_json()) &&
+                     dpi_decoded.type == crossdesk::ControlType::display_dpi_command &&
+                     dpi_decoded.display_dpi_cmd.action == crossdesk::DisplayDpiCommandAction::query &&
+                     dpi_decoded.display_dpi_cmd.display_id == 1 &&
+                     dpi_decoded.display_dpi_cmd.display_key == "\\\\.\\DISPLAY2|MONITOR\\DEL" &&
+                     dpi_decoded.display_dpi_cmd.dpi_percent == 0 &&
+                     dpi_decoded.display_dpi_cmd.request_id == 11,
+                 "display_dpi_command query round trip failed");
+
+    crossdesk::RemoteAction dpi_set{};
+    dpi_set.type = crossdesk::ControlType::display_dpi_command;
+    dpi_set.display_dpi_cmd = {crossdesk::DisplayDpiCommandAction::set, 0,
+                               "disp0", 150, 12};
+    ok &= Expect(dpi_decoded.from_json(dpi_set.to_json()) &&
+                     dpi_decoded.display_dpi_cmd.action == crossdesk::DisplayDpiCommandAction::set &&
+                     dpi_decoded.display_dpi_cmd.dpi_percent == 150 &&
+                     dpi_decoded.display_dpi_cmd.request_id == 12,
+                 "display_dpi_command set round trip failed");
+
+    // Out-of-range DPI percent rejected on encode & decode.
+    dpi_set.display_dpi_cmd.dpi_percent = 75;
+    ok &= Expect(dpi_set.to_json().empty(), "DPI percent below 100 must not encode");
+    dpi_set.display_dpi_cmd.dpi_percent = 350;
+    ok &= Expect(dpi_set.to_json().empty(), "DPI percent above 300 must not encode");
+    for (const auto& bad_dpi_cmd : std::vector<std::string>{
+             R"({"type":28})",
+             R"({"type":28,"display_dpi_command":{}})",
+             R"({"type":28,"display_dpi_command":{"action":"unknown","display_id":0}})",
+             R"({"type":28,"display_dpi_command":{"action":"set","display_id":0}})",
+             R"({"type":28,"display_dpi_command":{"action":"set","display_id":0,"dpi_percent":50}})",
+             R"({"type":28,"display_dpi_command":{"action":"set","display_id":0,"dpi_percent":400}})",
+             R"({"type":28,"display_dpi_command":{"action":"query","display_id":-1}})",
+             R"({"type":28,"display_dpi_command":{"action":"query","display_id":32}})",
+             R"({"type":28,"display_dpi_command":{"action":"query","display_id":0,"request_id":-1}})"}) {
+      ok &= Expect(!dpi_decoded.from_json(bad_dpi_cmd),
+                   "malformed display_dpi_command must be rejected");
+    }
+
+    // display_dpi_status round trip & validation.
+    crossdesk::RemoteAction dpi_st{};
+    dpi_st.type = crossdesk::ControlType::display_dpi_status;
+    dpi_st.display_dpi_st = {0, "disp0", true, 150, 125, {100, 125, 150, 175, 200},
+                             12, true, false, ""};
+    ok &= Expect(dpi_decoded.from_json(dpi_st.to_json()) &&
+                     dpi_decoded.type == crossdesk::ControlType::display_dpi_status &&
+                     dpi_decoded.display_dpi_st.display_id == 0 &&
+                     dpi_decoded.display_dpi_st.display_key == "disp0" &&
+                     dpi_decoded.display_dpi_st.supported &&
+                     dpi_decoded.display_dpi_st.current_dpi_percent == 150 &&
+                     dpi_decoded.display_dpi_st.recommended_dpi_percent == 125 &&
+                     dpi_decoded.display_dpi_st.supported_dpi_scales ==
+                         (std::vector<int>{100, 125, 150, 175, 200}) &&
+                     dpi_decoded.display_dpi_st.request_id == 12 &&
+                     dpi_decoded.display_dpi_st.accepted &&
+                     !dpi_decoded.display_dpi_st.failed,
+                 "display_dpi_status round trip failed");
+
+    for (const auto& bad_dpi_st : std::vector<std::string>{
+             R"({"type":29})",
+             R"({"type":29,"display_dpi_status":{}})",
+             R"({"type":29,"display_dpi_status":{"supported":"yes"}})",
+             R"({"type":29,"display_dpi_status":{"supported":true,"supported_dpi_scales":[50]}})",
+             R"({"type":29,"display_dpi_status":{"supported":true,"supported_dpi_scales":[350]}})",
+             R"({"type":29,"display_dpi_status":{"supported":true,"current_dpi_percent":50}})",
+             R"({"type":29,"display_dpi_status":{"supported":true,"display_id":32}})"}) {
+      ok &= Expect(!dpi_decoded.from_json(bad_dpi_st),
+                   "malformed display_dpi_status must be rejected");
+    }
+
+    // Zero-Trust remote_update_command round trip & URL/path injection rejection.
+    crossdesk::RemoteAction ru_cmd{};
+    ru_cmd.type = crossdesk::ControlType::remote_update_command;
+    ru_cmd.remote_update_cmd = {crossdesk::RemoteUpdateAction::check_only, 21};
+    crossdesk::RemoteAction ru_decoded{};
+    ok &= Expect(ru_decoded.from_json(ru_cmd.to_json()) &&
+                     ru_decoded.type == crossdesk::ControlType::remote_update_command &&
+                     ru_decoded.remote_update_cmd.action == crossdesk::RemoteUpdateAction::check_only &&
+                     ru_decoded.remote_update_cmd.request_id == 21,
+                 "remote_update_command check_only round trip failed");
+
+    ru_cmd.remote_update_cmd = {crossdesk::RemoteUpdateAction::start_upgrade, 22};
+    const auto ru_start_json = ru_cmd.to_json();
+    ok &= Expect(ru_start_json.find("url") == std::string::npos &&
+                     ru_decoded.from_json(ru_start_json) &&
+                     ru_decoded.remote_update_cmd.action == crossdesk::RemoteUpdateAction::start_upgrade &&
+                     ru_decoded.remote_update_cmd.request_id == 22,
+                 "remote_update_command start_upgrade round trip failed");
+
+    for (const auto& hostile_cmd : std::vector<std::string>{
+             R"({"type":30})",
+             R"({"type":30,"remote_update_command":{}})",
+             R"({"type":30,"remote_update_command":{"action":"download_custom"}})",
+             R"({"type":30,"remote_update_command":{"action":"start_upgrade","url":"https://evil.example/a.exe"}})",
+             R"({"type":30,"remote_update_command":{"action":"start_upgrade","download_url":"https://evil.example/a.exe"}})",
+             R"({"type":30,"remote_update_command":{"action":"start_upgrade","package_path":"C:\\evil.exe"}})",
+             R"({"type":30,"remote_update_command":{"action":"start_upgrade","command":"calc.exe"}})",
+             R"({"type":30,"remote_update_command":{"action":"start_upgrade","request_id":-1}})"}) {
+      ok &= Expect(!ru_decoded.from_json(hostile_cmd),
+                   "Zero-Trust remote_update_command must reject URL/path/malformed payloads");
+    }
+
+    // remote_update_status round trip across all stages + bounds protection.
+    for (const auto stage : {crossdesk::RemoteUpdateStage::idle,
+                             crossdesk::RemoteUpdateStage::checking,
+                             crossdesk::RemoteUpdateStage::up_to_date,
+                             crossdesk::RemoteUpdateStage::available,
+                             crossdesk::RemoteUpdateStage::downloading,
+                             crossdesk::RemoteUpdateStage::verifying,
+                             crossdesk::RemoteUpdateStage::ready_for_auth,
+                             crossdesk::RemoteUpdateStage::installing,
+                             crossdesk::RemoteUpdateStage::restarting,
+                             crossdesk::RemoteUpdateStage::failed}) {
+      crossdesk::RemoteAction ru_st{};
+      ru_st.type = crossdesk::ControlType::remote_update_status;
+      ru_st.remote_update_st = {stage, 30, "1.7.13-26", 68, 30, true, false, "ok"};
+      ok &= Expect(ru_decoded.from_json(ru_st.to_json()) &&
+                       ru_decoded.type == crossdesk::ControlType::remote_update_status &&
+                       ru_decoded.remote_update_st.stage == stage &&
+                       ru_decoded.remote_update_st.request_id == 30 &&
+                       ru_decoded.remote_update_st.latest_version == "1.7.13-26" &&
+                       ru_decoded.remote_update_st.download_percent == 68 &&
+                       ru_decoded.remote_update_st.estimated_restart_seconds == 30 &&
+                       ru_decoded.remote_update_st.silent_capable &&
+                       !ru_decoded.remote_update_st.requires_local_auth &&
+                       ru_decoded.remote_update_st.reason == "ok",
+                   "remote_update_status stage round trip failed");
+    }
+
+    for (const auto& bad_ru_st : std::vector<std::string>{
+             R"({"type":31})",
+             R"({"type":31,"remote_update_status":{}})",
+             R"({"type":31,"remote_update_status":{"stage":"bogus"}})",
+             R"({"type":31,"remote_update_status":{"stage":99}})",
+             R"({"type":31,"remote_update_status":{"stage":"downloading","download_percent":101}})",
+             R"({"type":31,"remote_update_status":{"stage":"downloading","download_percent":-1}})",
+             R"({"type":31,"remote_update_status":{"stage":"restarting","estimated_restart_seconds":999}})",
+             R"({"type":31,"remote_update_status":{"stage":"checking","latest_version":"bad ver"}})"}) {
+      ok &= Expect(!ru_decoded.from_json(bad_ru_st),
+                   "malformed remote_update_status must be rejected");
     }
   }
   return ok ? 0 : 1;

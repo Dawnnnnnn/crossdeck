@@ -463,4 +463,221 @@ void DownloadPackage(const Artifact& artifact, const fs::path& destination,
   if (last_transient) throw *last_transient;
   throw std::runtime_error(last_error.empty() ? "Update download failed" : last_error);
 }
+
+namespace {
+
+struct OfficialManifestTransfer {
+  CURL* handle = nullptr;
+  UpdateMirror active_mirror = UpdateMirror::Direct;
+  const std::atomic<bool>* cancel = nullptr;
+  std::string body;
+  bool disallowed_redirect = false;
+  bool cancelled = false;
+
+  static size_t Header(char* data, size_t size, size_t count, void* context) {
+    auto& t = *static_cast<OfficialManifestTransfer*>(context);
+    if (t.cancel && t.cancel->load()) {
+      t.cancelled = true;
+      return 0;
+    }
+    const size_t length = size * count;
+    constexpr std::string_view location_name = "Location:";
+    if (length >= location_name.size() &&
+        curl_strnequal(data, location_name.data(), location_name.size())) {
+      long status = 0;
+      curl_easy_getinfo(t.handle, CURLINFO_RESPONSE_CODE, &status);
+      if (status >= 300 && status < 400) {
+        std::string_view value(data + location_name.size(), length - location_name.size());
+        const auto start = value.find_first_not_of(" \t");
+        const auto end = value.find_last_not_of(" \t\r\n");
+        if (start == value.npos || end == value.npos ||
+            !IsAllowedManifestRedirectForMirror(value.substr(start, end - start + 1),
+                                                t.active_mirror)) {
+          t.disallowed_redirect = true;
+          return 0;
+        }
+      }
+    }
+    return length;
+  }
+
+  static size_t Write(char* data, size_t size, size_t count, void* context) {
+    auto& t = *static_cast<OfficialManifestTransfer*>(context);
+    if (t.cancel && t.cancel->load()) {
+      t.cancelled = true;
+      return 0;
+    }
+    constexpr size_t kMaxManifestBytes = 1024 * 1024;
+    char* raw_url = nullptr;
+    const bool allowed_url =
+        t.handle &&
+        curl_easy_getinfo(t.handle, CURLINFO_EFFECTIVE_URL, &raw_url) == CURLE_OK &&
+        raw_url && IsAllowedManifestUrlForMirror(raw_url, t.active_mirror);
+    if (size != 1 || count > kMaxManifestBytes - t.body.size() || !allowed_url ||
+        t.disallowed_redirect) {
+      return 0;
+    }
+    try {
+      t.body.append(data, count);
+      return count;
+    } catch (...) {
+      return 0;
+    }
+  }
+
+  static int Progress(void* context, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    auto& t = *static_cast<OfficialManifestTransfer*>(context);
+    if (t.cancel && t.cancel->load()) {
+      t.cancelled = true;
+      return 1;
+    }
+    return 0;
+  }
+};
+
+}  // namespace
+
+OfficialManifestCheck FetchOfficialSignedUpdate(
+    const std::string& platform,
+    const std::string& current_version,
+    const HttpProxyRoute& proxy,
+    UpdateMirror mirror,
+    std::optional<UpdateMirror> preferred_mirror,
+    const std::atomic<bool>* cancel) {
+  OfficialManifestCheck outcome;
+  if (cancel && cancel->load()) {
+    outcome.error_code = "cancelled";
+    outcome.error_message = "Update check cancelled";
+    return outcome;
+  }
+  if (!proxy.valid) {
+    outcome.error_code = "proxy_invalid";
+    outcome.error_message = "Update proxy configuration unavailable";
+    return outcome;
+  }
+  const std::string public_key = PublicKey();
+  if (public_key.size() != 64) {
+    outcome.error_code = "update_key_unavailable";
+    outcome.error_message = "Official update verification key is unavailable";
+    return outcome;
+  }
+  if (!InitializeCurl()) {
+    outcome.error_code = "network_init_failed";
+    outcome.error_message = "Cannot initialize HTTPS client";
+    return outcome;
+  }
+
+  const auto configured_mirror = NormalizeUpdateMirror(mirror);
+  const bool auto_mode = (configured_mirror == UpdateMirror::Auto);
+  const auto candidates = BuildMirrorAttemptOrder(configured_mirror, preferred_mirror);
+
+  bool saw_cert_error = false;
+  std::string last_error_code = "network_error";
+  std::string last_error_message = "Failed to fetch official update manifest";
+
+  for (const auto candidate : candidates) {
+    if (cancel && cancel->load()) {
+      outcome.error_code = "cancelled";
+      outcome.error_message = "Update check cancelled";
+      return outcome;
+    }
+    const std::string url = RewriteManifestUrl(kOfficialManifestUrl, candidate);
+    if (url.empty()) continue;
+
+    const long timeout_s = auto_mode ? 6L : 12L;
+    auto request = MakeHttpsRequest(proxy, url, true, timeout_s);
+    auto* c = request.get();
+    OfficialManifestTransfer transfer{c, candidate, cancel, {}, false, false};
+    if (!c ||
+        curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, (std::min)(timeout_s, 6L)) != CURLE_OK ||
+        curl_easy_setopt(c, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L) != CURLE_OK ||
+        curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, &OfficialManifestTransfer::Header) !=
+            CURLE_OK ||
+        curl_easy_setopt(c, CURLOPT_HEADERDATA, &transfer) != CURLE_OK ||
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, &OfficialManifestTransfer::Write) !=
+            CURLE_OK ||
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, &transfer) != CURLE_OK ||
+        curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L) != CURLE_OK ||
+        curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, &OfficialManifestTransfer::Progress) !=
+            CURLE_OK ||
+        curl_easy_setopt(c, CURLOPT_XFERINFODATA, &transfer) != CURLE_OK) {
+      last_error_code = "network_error";
+      last_error_message = "Cannot configure update manifest request";
+      continue;
+    }
+#if defined(__linux__) && !defined(__OHOS__)
+    for (const char* path :
+         {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+          "/etc/ssl/cert.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"}) {
+      if (fs::exists(path)) {
+        curl_easy_setopt(c, CURLOPT_CAINFO, path);
+        break;
+      }
+    }
+#endif
+
+    const CURLcode code = curl_easy_perform(c);
+    if (transfer.cancelled || (cancel && cancel->load())) {
+      outcome.error_code = "cancelled";
+      outcome.error_message = "Update check cancelled";
+      return outcome;
+    }
+
+    long status = 0;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+    char* raw_url = nullptr;
+    const bool allowed_effective =
+        curl_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &raw_url) == CURLE_OK && raw_url &&
+        IsAllowedManifestUrlForMirror(raw_url, candidate);
+
+    if (transfer.disallowed_redirect) {
+      last_error_code = "disallowed_redirect";
+      last_error_message = "Official manifest redirected to disallowed host";
+      if (!auto_mode) break;
+      continue;
+    }
+
+    if (code == CURLE_OK && status == 200 && allowed_effective) {
+      auto verified = ParseOfficialManifestAndVerify(
+          transfer.body, public_key, platform, current_version);
+      if (verified.status == OfficialManifestCheck::Status::UpToDate ||
+          verified.status == OfficialManifestCheck::Status::UpdateAvailable) {
+        verified.effective_mirror = candidate;
+        return verified;
+      }
+      last_error_code = verified.error_code;
+      last_error_message = verified.error_message;
+      // If direct official origin failed cryptographic/version validation, do not
+      // silently mask it with a mirror unless running in Auto fallback over a mirror.
+      if (!auto_mode || candidate == UpdateMirror::Direct) {
+        if (verified.error_code == "signature_invalid" ||
+            verified.error_code == "version_not_newer" ||
+            verified.error_code == "untrusted_url") {
+          return verified;
+        }
+      }
+      continue;
+    }
+
+    if (code == CURLE_PEER_FAILED_VERIFICATION || code == CURLE_SSL_CACERT_BADFILE) {
+      saw_cert_error = true;
+      last_error_code = "certificate_error";
+      last_error_message = "TLS certificate verification failed for update manifest";
+      if (!auto_mode) break;
+      continue;
+    }
+
+    last_error_code = "network_error";
+    last_error_message = status >= 400
+                             ? ("Update manifest HTTP " + std::to_string(status))
+                             : std::string("Update manifest request failed: ") +
+                                   curl_easy_strerror(code);
+  }
+
+  outcome.status = saw_cert_error ? OfficialManifestCheck::Status::CertificateError
+                                  : OfficialManifestCheck::Status::Failed;
+  outcome.error_code = last_error_code;
+  outcome.error_message = last_error_message;
+  return outcome;
+}
 }  // namespace crossdesk::updater

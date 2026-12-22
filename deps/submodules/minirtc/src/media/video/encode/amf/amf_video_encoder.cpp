@@ -164,7 +164,12 @@ class AmfVideoEncoder final : public MediaCodec {
 
   ~AmfVideoEncoder() override {
     ResetComponent();
-    if (context_) context_->Terminate();
+    if (context_) {
+      context_->Terminate();
+      context_.Release();
+    }
+    immediate_.Reset();
+    device_.Reset();
   }
 
   int Init(const MediaCodecConfig& config) override {
@@ -359,7 +364,12 @@ class AmfVideoEncoder final : public MediaCodec {
       return false;
     }
     ResetComponent();
-    if (context_) context_->Terminate();
+    if (context_) {
+      context_->Terminate();
+      context_.Release();
+    }
+    immediate_.Reset();
+    device_.Reset();
     context_ = std::move(context);
     immediate_ = std::move(immediate);
     device_ = device;
@@ -412,9 +422,12 @@ class AmfVideoEncoder final : public MediaCodec {
     ResetComponent();
     amf::AMFComponentPtr component;
     auto result = AmfFactory()->CreateComponent(context_, properties_.component, &component);
-    // Terminate before the AMF smart pointer releases the component, including
-    // when a property or Init fails partway through configuration.
-    auto terminate = [](amf::AMFComponent* failed) { failed->Terminate(); };
+    // Flush and terminate before the AMF smart pointer releases the component,
+    // including when a property or Init fails partway through configuration.
+    auto terminate = [](amf::AMFComponent* failed) {
+      failed->Flush();
+      failed->Terminate();
+    };
     std::unique_ptr<amf::AMFComponent, decltype(terminate)> terminate_on_failure(component, terminate);
     if (result != AMF_OK || !component) {
       LOG_WARN("{} unavailable (AMF status {})", properties_.name, static_cast<int>(result));
@@ -670,7 +683,10 @@ class AmfVideoEncoder final : public MediaCodec {
   }
 
   void ResetComponent() {
-    if (component_) component_->Terminate();
+    if (component_) {
+      component_->Flush();
+      component_->Terminate();
+    }
     component_.Release();
     dx11_surface_pool_.clear();
     surface_pool_size_ = {0, 0};
@@ -856,6 +872,24 @@ class AmfVideoEncoder final : public MediaCodec {
   SdrColor active_color_{};
 };
 }  // namespace
+
+bool HasAmdAdapterWithoutNvidia() {
+  ComPtr<IDXGIFactory1> factory;
+  if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+  bool has_amd = false;
+  for (UINT index = 0;; ++index) {
+    ComPtr<IDXGIAdapter1> adapter;
+    if (FAILED(factory->EnumAdapters1(index, &adapter))) break;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (FAILED(adapter->GetDesc1(&desc)) ||
+        (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+      continue;
+    }
+    if (desc.VendorId == kNvidiaAdapterVendorId) return false;
+    if (desc.VendorId == kAmdAdapterVendorId) has_amd = true;
+  }
+  return has_amd;
+}
 
 std::unique_ptr<MediaCodec> CreateAmfVideoEncoder(
     const std::shared_ptr<SystemClock>& clock, VideoCodecType codec,

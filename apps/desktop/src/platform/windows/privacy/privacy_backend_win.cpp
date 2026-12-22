@@ -22,6 +22,9 @@
 #include "privacy_display_off.h"
 #include "privacy_input_guard.h"
 #include "privacy_topology.h"
+#include "privacy_uiaccess_guard.h"
+#include "privacy_uiaccess_policy.h"
+#include "privacy_uiaccess_protocol.h"
 #include "rd_log.h"
 
 namespace crossdesk {
@@ -111,11 +114,15 @@ class WindowsPrivacyBackend final : public PrivacyBackend {
               "Exclusive fullscreen or unknown display presentation cannot "
               "guarantee privacy coverage"};
     }
-    std::string high_band_error;
-    if (!PrivacyBandGuard::Available(high_band_error))
-      return {false, false, high_band_error};
-    return {true, true,
-            "High-band privacy screen available"};
+    PrivacyTierCapabilities tier_caps;
+    tier_caps.uiaccess_available =
+        PrivacyUiAccessGuard::Available(tier_caps.uiaccess_reason);
+    if (!tier_caps.uiaccess_available) {
+      tier_caps.band18_available =
+          PrivacyBandGuard::Available(tier_caps.band18_reason);
+    }
+    const PrivacyTierSelection selection = SelectPrivacyOverlayTier(tier_caps);
+    return {selection.supported, selection.supported, selection.reason};
   }
 
   bool Enable(bool block_input, const PrivacyScreenText& text,
@@ -144,19 +151,81 @@ class WindowsPrivacyBackend final : public PrivacyBackend {
     if (block_input && !input_guard_.Start(sink_, kEmergency, error))
       return false;
     if (text.display_off) return display_off_.Start(error);
-    if (!band_guard_.Start(text, error)) return false;
-    return ReconcileMonitors(error);
+
+    std::string uiaccess_failure_reason;
+    const auto activation = ActivatePrivacyOverlayWithFallback(
+        [&](std::string& tier_error) {
+          if (!uiaccess_guard_.Start(text, tier_error)) {
+            uiaccess_failure_reason = tier_error;
+            return false;
+          }
+          active_tier_ = PrivacyOverlayTier::uiaccess_zbid2;
+          if (!ReconcileMonitors(tier_error)) {
+            uiaccess_failure_reason = tier_error;
+            std::string stop_err;
+            uiaccess_guard_.Stop(stop_err);
+            windows_.clear();
+            active_tier_ = PrivacyOverlayTier::none;
+            return false;
+          }
+          return true;
+        },
+        [&](std::string& tier_error) {
+          LOG_WARN(
+              "Privacy: tier=uiaccess_zbid2 unavailable ({}); trying "
+              "tier=band18_fallback",
+              uiaccess_failure_reason.empty() ? "unavailable"
+                                              : uiaccess_failure_reason);
+          if (!band_guard_.Start(text, tier_error)) return false;
+          active_tier_ = PrivacyOverlayTier::band18_fallback;
+          if (!ReconcileMonitors(tier_error)) {
+            std::string stop_err;
+            band_guard_.Stop(stop_err);
+            windows_.clear();
+            active_tier_ = PrivacyOverlayTier::none;
+            return false;
+          }
+          return true;
+        });
+
+    if (activation.active_tier == PrivacyOverlayTier::none) {
+      error = activation.final_error;
+      return false;
+    }
+
+    if (activation.fell_back) {
+      LOG_WARN(
+          "Privacy: software overlay fell back after UIAccess error ({}): "
+          "tier={}, pid={}, band={}",
+          activation.uiaccess_error, PrivacyOverlayTierName(active_tier_),
+          ActiveOverlayProcessId(), ExpectedWindowBandForTier(active_tier_));
+    } else {
+      LOG_INFO(
+          "Privacy: software overlay activated: tier={}, pid={}, band={}",
+          PrivacyOverlayTierName(active_tier_), ActiveOverlayProcessId(),
+          ExpectedWindowBandForTier(active_tier_));
+    }
+    return true;
   }
 
   void UpdateText(const PrivacyScreenText& text) override {
     allow_local_unlock_ = text.allow_local_unlock;
-    band_guard_.UpdateCoverStyle(text);
+    if (active_tier_ == PrivacyOverlayTier::uiaccess_zbid2) {
+      uiaccess_guard_.UpdateCoverStyle(text);
+    } else if (active_tier_ == PrivacyOverlayTier::band18_fallback) {
+      band_guard_.UpdateCoverStyle(text);
+    }
   }
   void Recover() override {
     display_off_.Stop();
+    std::string uiaccess_error;
+    uiaccess_guard_.Stop(uiaccess_error);
     std::string band_error;
     band_guard_.Stop(band_error);
-    if (band_guard_.stopped()) windows_.clear();
+    if (uiaccess_guard_.stopped() && band_guard_.stopped()) {
+      windows_.clear();
+      active_tier_ = PrivacyOverlayTier::none;
+    }
     input_guard_.Stop();
     block_input_ = false;
     if (hotkey_) {
@@ -190,7 +259,8 @@ class WindowsPrivacyBackend final : public PrivacyBackend {
   bool RecoveryPending() const override { return display_off_.active(); }
 
   bool IsRecovered() const override {
-    return !display_off_.active() && band_guard_.stopped() && windows_.empty() &&
+    return !display_off_.active() && uiaccess_guard_.stopped() &&
+           band_guard_.stopped() && windows_.empty() &&
            input_guard_.stopped() && !hotkey_ &&
            cursor_guard_.stopped();
   }
@@ -234,7 +304,7 @@ class WindowsPrivacyBackend final : public PrivacyBackend {
       }
       return health;
     }
-    if (band_guard_.stopped()) return {health_error_, false};
+    if (active_tier_ == PrivacyOverlayTier::none) return {health_error_, false};
     // Input messages wake the thread immediately; expensive health queries
     // must retain their own cadence instead of running once per input event.
     if (!layout_changed_ && GetTickCount64() - last_check_ < 100) {
@@ -286,7 +356,7 @@ class WindowsPrivacyBackend final : public PrivacyBackend {
 
   PrivacyHealth CheckHealth() {
     if (!health_error_.empty()) return {health_error_, false};
-    if (!band_guard_.Healthy(health_error_)) return {health_error_, false};
+    if (!ActiveOverlayHealthy(health_error_)) return {health_error_, false};
     if (!IsWindowsPrivacyDesktopAvailable()) {
       std::string cursor_error;
       cursor_guard_.Stop(cursor_error);
@@ -329,6 +399,10 @@ class WindowsPrivacyBackend final : public PrivacyBackend {
     const auto get_band = reinterpret_cast<GetPrivacyWindowBand>(
         GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetWindowBand"));
     if (!get_band) return {"High-band window API became unavailable", false};
+    const DWORD expected_band = ExpectedWindowBandForTier(active_tier_);
+    if (expected_band == 0) {
+      return {"No active software privacy overlay tier", false};
+    }
     for (const auto& w : windows_) {
       DWORD band = 0;
       DWORD affinity = 0;
@@ -336,7 +410,7 @@ class WindowsPrivacyBackend final : public PrivacyBackend {
       DWORD layered_flags = 0;
       RECT rect{};
       DWORD cloaked = 0;
-      if (!get_band(w.cover, &band) || band != kPrivacyWindowBand ||
+      if (!get_band(w.cover, &band) || band != expected_band ||
           !IsWindowVisible(w.cover) || !GetWindowRect(w.cover, &rect) ||
           !SameRect(rect, w.rect) ||
           !(GetWindowLongPtrW(w.cover, GWL_EXSTYLE) & WS_EX_TOPMOST) ||
@@ -394,11 +468,44 @@ class WindowsPrivacyBackend final : public PrivacyBackend {
     return true;
   }
 
+  DWORD ActiveOverlayProcessId() const {
+    if (active_tier_ == PrivacyOverlayTier::uiaccess_zbid2) {
+      return uiaccess_guard_.process_id();
+    }
+    if (active_tier_ == PrivacyOverlayTier::band18_fallback) {
+      return band_guard_.process_id();
+    }
+    return 0;
+  }
+
+  bool ActiveOverlayHealthy(std::string& error) {
+    if (active_tier_ == PrivacyOverlayTier::uiaccess_zbid2) {
+      return uiaccess_guard_.Healthy(error);
+    }
+    if (active_tier_ == PrivacyOverlayTier::band18_fallback) {
+      return band_guard_.Healthy(error);
+    }
+    error = "No active software privacy overlay tier";
+    return false;
+  }
+
+  bool ActiveOverlayWindows(std::vector<PrivacyBandWindow>& covers,
+                            std::string& error) {
+    if (active_tier_ == PrivacyOverlayTier::uiaccess_zbid2) {
+      return uiaccess_guard_.Windows(covers, error);
+    }
+    if (active_tier_ == PrivacyOverlayTier::band18_fallback) {
+      return band_guard_.Windows(covers, error);
+    }
+    error = "No active software privacy overlay tier";
+    return false;
+  }
+
   bool ReconcileMonitors(std::string& error) {
     const auto wait_for_broker = [&] {
       topology_pending_ = true;
-      // Preserve intent while a healthy broker reconciles hotplug. Broker
-      // failure/heartbeat checks still detect real faults independently.
+      // Preserve intent while a healthy overlay reconciles hotplug. Failure and
+      // heartbeat checks still detect real faults independently.
       error.clear();
       return true;
     };
@@ -409,7 +516,7 @@ class WindowsPrivacyBackend final : public PrivacyBackend {
       return false;
     }
     std::vector<PrivacyBandWindow> covers;
-    if (!band_guard_.Windows(covers, error)) {
+    if (!ActiveOverlayWindows(covers, error)) {
       if (GetLastError() == ERROR_RETRY) return wait_for_broker();
       return false;
     }
@@ -417,12 +524,14 @@ class WindowsPrivacyBackend final : public PrivacyBackend {
 
     std::vector<Window> updated;
     for (const auto& cover : covers) {
-      HWND hwnd = reinterpret_cast<HWND>(cover.hwnd);
+      HWND hwnd = PrivacyU64ToHwnd(cover.hwnd);
       if (std::none_of(windows_.begin(), windows_.end(), [&](const auto& old) {
             return old.cover == hwnd && SameRect(old.rect, cover.rect);
           })) {
         LOG_INFO("Privacy: reconciled local cover without changing session state: "
-                 "bounds=({}, {})-({}, {}), affinity=0x11",
+                 "tier={}, band={}, bounds=({}, {})-({}, {}), affinity=0x11",
+                 PrivacyOverlayTierName(active_tier_),
+                 ExpectedWindowBandForTier(active_tier_),
                  cover.rect.left, cover.rect.top, cover.rect.right, cover.rect.bottom);
       }
       updated.push_back({cover.rect, hwnd});
@@ -470,7 +579,9 @@ class WindowsPrivacyBackend final : public PrivacyBackend {
   bool block_input_ = false;
   WindowsPrivacyDisplayOff display_off_;
   PrivacyCursorGuard cursor_guard_;
+  PrivacyUiAccessGuard uiaccess_guard_;
   PrivacyBandGuard band_guard_;
+  PrivacyOverlayTier active_tier_ = PrivacyOverlayTier::none;
   std::unique_ptr<ScopedWindowsPhysicalCoordinates> dpi_scope_;
   bool registered_ = false;
   bool hotkey_ = false;

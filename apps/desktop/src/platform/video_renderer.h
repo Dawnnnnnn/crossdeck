@@ -74,7 +74,16 @@ public:
     std::vector<std::pair<std::string, std::string>> rows;
     // Optional per-row value semantic tone matching rows[i] (defaults to Neutral).
     std::vector<Tone> row_tones;
-    bool operator==(const DirectScanoutStatsOverlay&) const = default;
+    bool operator==(const DirectScanoutStatsOverlay& other) const {
+      return visible == other.visible && style == other.style &&
+             compact == other.compact && header_text == other.header_text &&
+             header_tone == other.header_tone &&
+             header_badge == other.header_badge && rows == other.rows &&
+             row_tones == other.row_tones;
+    }
+    bool operator!=(const DirectScanoutStatsOverlay& other) const {
+      return !(*this == other);
+    }
   };
 
   virtual ~VideoRenderer() = default;
@@ -94,7 +103,8 @@ public:
   virtual void SetLowLatencyMode(bool /*enabled*/) {}
 
   // Allows or disallows direct-to-display scanout bypass when fullscreen with
-  // no active UI overlays (e.g. macOS Metal direct scanout). Defaults to false.
+  // no active UI overlays (e.g. macOS Metal direct scanout or Windows D3D11
+  // Flip Model DirectScanout). Defaults to false.
   virtual void SetDirectScanoutAllowed(bool /*allowed*/) {}
   virtual bool IsDirectScanoutActive() const { return false; }
   virtual void UpdateDirectScanoutStatsOverlay(

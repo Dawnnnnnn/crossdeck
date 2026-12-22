@@ -1,6 +1,7 @@
 #include "updater/update_core.h"
 
 #include <app_version.h>
+#include <bounded_json.h>
 #include <nlohmann/json.hpp>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
@@ -78,9 +79,12 @@ std::string ExpectedDownloadUrl(const std::string& version, const std::string& f
 
 Artifact VerifyEnvelope(const std::string& envelope, const std::string& public_key,
                         const std::string& platform, const std::string& current_version) {
-  if (envelope.size() > 65536) throw std::runtime_error("Update envelope is too large");
+  if (envelope.size() > 65536 || !WithinJsonDepth(envelope))
+    throw std::runtime_error("Update envelope is too large or deeply nested");
   const auto wrapper = nlohmann::json::parse(envelope);
   const auto payload = wrapper.at("payload").get<std::string>();
+  if (payload.size() > 65536 || !WithinJsonDepth(payload))
+    throw std::runtime_error("Update payload is too large or deeply nested");
   const auto signature = Unhex(wrapper.at("signature").get<std::string>(), 64);
   const auto key_bytes = Unhex(public_key, 32);
   std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
@@ -240,5 +244,177 @@ void ExecuteInstall(const InstallActions& actions) {
   actions.verify();
   actions.wait_for_exit();
   actions.install();
+}
+
+std::string_view RemoteUpdateStateToString(RemoteUpdateState state) noexcept {
+  switch (state) {
+    case RemoteUpdateState::Idle:
+      return "idle";
+    case RemoteUpdateState::Checking:
+      return "checking";
+    case RemoteUpdateState::UpToDate:
+      return "up_to_date";
+    case RemoteUpdateState::Available:
+      return "available";
+    case RemoteUpdateState::Downloading:
+      return "downloading";
+    case RemoteUpdateState::Verifying:
+      return "verifying";
+    case RemoteUpdateState::ReadyForAuth:
+      return "ready_for_auth";
+    case RemoteUpdateState::Installing:
+      return "installing";
+    case RemoteUpdateState::Restarting:
+      return "restarting";
+    case RemoteUpdateState::Failed:
+      return "failed";
+  }
+  return "failed";
+}
+
+std::string CurrentUpdateVersion() {
+  std::string version = BuildVersion();
+  if (!version.empty() && (version.front() == 'v' || version.front() == 'V')) {
+    version.erase(0, 1);
+  }
+  return version;
+}
+
+OfficialManifestCheck ParseOfficialManifestAndVerify(
+    const std::string& manifest_body,
+    const std::string& public_key,
+    const std::string& platform,
+    const std::string& current_version) {
+  OfficialManifestCheck result;
+  constexpr std::size_t kMaxManifestBytes = 1024 * 1024;
+  if (manifest_body.empty() || manifest_body.size() > kMaxManifestBytes ||
+      !WithinJsonDepth(manifest_body)) {
+    result.error_code = "manifest_invalid";
+    result.error_message = "Update manifest is empty, oversized, or deeply nested";
+    return result;
+  }
+  if (platform.empty() || platform.find("portable") != std::string::npos) {
+    result.error_code = "unsupported_platform";
+    result.error_message = "Remote update is not supported for this platform variant";
+    return result;
+  }
+  if (public_key.size() != 64) {
+    result.error_code = "update_key_unavailable";
+    result.error_message = "Official update verification key is unavailable";
+    return result;
+  }
+  if (!IsValidAppVersion(current_version)) {
+    result.error_code = "invalid_current_version";
+    result.error_message = "Current application version is not comparable";
+    return result;
+  }
+
+  nlohmann::json manifest;
+  try {
+    manifest = nlohmann::json::parse(manifest_body);
+  } catch (const std::exception& e) {
+    result.error_code = "manifest_invalid";
+    result.error_message = std::string("Invalid update manifest JSON: ") + e.what();
+    return result;
+  }
+  if (!manifest.is_object()) {
+    result.error_code = "manifest_invalid";
+    result.error_message = "Update manifest root is not an object";
+    return result;
+  }
+
+  const auto root_info = ParseVersionInfoJSON(manifest_body);
+  if (!root_info || !IsValidAppVersion(root_info->version)) {
+    result.error_code = "manifest_invalid";
+    result.error_message = "Update manifest does not contain a valid version";
+    return result;
+  }
+
+  const auto normalize_ver = [](std::string v) {
+    if (!v.empty() && (v.front() == 'v' || v.front() == 'V')) v.erase(0, 1);
+    return v;
+  };
+
+  std::string platform_version;
+  std::string platform_url;
+  bool has_platform_entry = false;
+  if (auto downloads = manifest.find("downloads");
+      downloads != manifest.end() && downloads->is_object()) {
+    if (auto entry = downloads->find(platform);
+        entry != downloads->end() && entry->is_object()) {
+      has_platform_entry = true;
+      if (auto ver_it = entry->find("version");
+          ver_it != entry->end() && ver_it->is_string()) {
+        platform_version = normalize_ver(ver_it->get<std::string>());
+      }
+      if (auto url_it = entry->find("url");
+          url_it != entry->end() && url_it->is_string()) {
+        platform_url = url_it->get<std::string>();
+      }
+    }
+  }
+
+  const std::string effective_latest =
+      !platform_version.empty() && IsValidAppVersion(platform_version)
+          ? platform_version
+          : AvailableAppUpdate("0.0.0", *root_info).value_or(root_info->version);
+
+  // Strict monotonic version check: equal or older versions never trigger an update.
+  if (!IsNewerVersion(current_version, effective_latest)) {
+    result.status = OfficialManifestCheck::Status::UpToDate;
+    result.latest_version = effective_latest;
+    return result;
+  }
+
+  if (!has_platform_entry) {
+    result.error_code = "platform_artifact_missing";
+    result.error_message = "Official manifest does not include an artifact for this platform";
+    return result;
+  }
+
+  // Reject any non-canonical download URL in the manifest metadata early.
+  if (!platform_url.empty() && !IsCanonicalGitHubDownloadUrl(platform_url)) {
+    result.error_code = "untrusted_url";
+    result.error_message = "Manifest download URL is outside the official release origin";
+    return result;
+  }
+
+  const std::string envelope = SignedDownload(manifest_body, platform);
+  if (envelope.empty()) {
+    result.error_code = "signature_missing";
+    result.error_message = "Official manifest is missing a signed update envelope";
+    return result;
+  }
+
+  try {
+    const Artifact artifact =
+        VerifyEnvelope(envelope, public_key, platform, current_version);
+    if (DownloadUrl(manifest_body, platform, artifact.version) != artifact.url) {
+      result.error_code = "untrusted_url";
+      result.error_message = "Manifest download metadata does not match verified artifact";
+      return result;
+    }
+    result.status = OfficialManifestCheck::Status::UpdateAvailable;
+    result.latest_version = artifact.version;
+    result.envelope = envelope;
+    result.artifact = artifact;
+    return result;
+  } catch (const std::exception& e) {
+    const std::string msg = e.what();
+    if (msg.find("signature") != std::string::npos ||
+        msg.find("hexadecimal") != std::string::npos ||
+        msg.find("key size") != std::string::npos) {
+      result.error_code = "signature_invalid";
+    } else if (msg.find("platform/version") != std::string::npos) {
+      result.error_code = "version_not_newer";
+    } else if (msg.find("metadata") != std::string::npos ||
+               msg.find("coordinates") != std::string::npos) {
+      result.error_code = "untrusted_url";
+    } else {
+      result.error_code = "verification_failed";
+    }
+    result.error_message = msg;
+    return result;
+  }
 }
 }  // namespace crossdesk::updater

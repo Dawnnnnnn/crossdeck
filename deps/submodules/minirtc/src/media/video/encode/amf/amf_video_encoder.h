@@ -13,6 +13,10 @@ struct ID3D11Device;
 
 namespace minirtc {
 
+// Returns true when at least one hardware AMD adapter is present and no
+// hardware NVIDIA adapter is installed.
+bool HasAmdAdapterWithoutNvidia();
+
 // A null device selects an AMD adapter for CPU input.
 std::unique_ptr<MediaCodec> CreateAmfVideoEncoder(
     const std::shared_ptr<SystemClock>& clock, VideoCodecType codec,

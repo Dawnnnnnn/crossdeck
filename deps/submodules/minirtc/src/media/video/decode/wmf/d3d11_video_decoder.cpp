@@ -137,12 +137,25 @@ class DecodedTexture {
     source->GetDesc(&desc);
     if (texture_) texture_->GetDesc(&previous);
     if (!texture_ || previous.Width != desc.Width ||
-        previous.Height != desc.Height) {
+        previous.Height != desc.Height || previous.Format != desc.Format) {
       texture_.Reset();
       desc.MipLevels = desc.ArraySize = 1;
       desc.Usage = D3D11_USAGE_DEFAULT;
-      desc.BindFlags = desc.CPUAccessFlags = desc.MiscFlags = 0;
-      if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture_))) return {};
+      UINT bind_flags = 0;
+      UINT format_support = 0;
+      if (SUCCEEDED(device->CheckFormatSupport(DXGI_FORMAT_NV12,
+                                               &format_support)) &&
+          (format_support & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) != 0) {
+        bind_flags = D3D11_BIND_SHADER_RESOURCE;
+      }
+      desc.BindFlags = bind_flags;
+      desc.CPUAccessFlags = desc.MiscFlags = 0;
+      if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture_))) {
+        if (bind_flags == 0) return {};
+        desc.BindFlags = 0;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture_)))
+          return {};
+      }
     }
     context->CopySubresourceRegion(texture_.Get(), 0, 0, 0, 0, source,
                                    subresource, nullptr);
@@ -311,7 +324,12 @@ class D3D11VideoDecoder::Impl {
         hr = activations[i]->ActivateObject(IID_PPV_ARGS(&decoder_));
         if (SUCCEEDED(hr)) hr = Configure(mode);
         if (SUCCEEDED(hr)) {
-          activations[i]->DetachObject();
+          if (mode == Mode::Probe) {
+            wmf::ShutdownTransform(decoder_);
+            activations[i]->ShutdownObject();
+          } else {
+            activations[i]->DetachObject();
+          }
         } else {
           wmf::ShutdownTransform(decoder_);
           activations[i]->ShutdownObject();
@@ -374,13 +392,12 @@ class D3D11VideoDecoder::Impl {
     if (FAILED(hr)) return hr;
     hr = SetOutputType();
     if (FAILED(hr)) return hr;
-    // The HEVC Video Extension leaks a semaphore when streaming starts.
-    // Skip allocation for probes. During decoding, request it here so
-    // Initialize can try the next transform if allocation fails.
-    if (mode != Mode::Probe || codec_ != VideoCodecType::H265) {
-      hr = decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-      if (FAILED(hr)) return hr;
-    }
+    // Skip streaming startup messages during capability probes so hardware
+    // decoder MFTs do not allocate streaming pipelines or leak semaphores/VCN
+    // contexts when zero frames are submitted.
+    if (mode == Mode::Probe) return S_OK;
+    hr = decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+    if (FAILED(hr)) return hr;
     return decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
   }
 

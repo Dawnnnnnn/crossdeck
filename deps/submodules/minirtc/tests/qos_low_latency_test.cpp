@@ -1762,6 +1762,182 @@ bool TestHevc444SpsDetection() {
   return ok;
 }
 
+bool TestLanFiveMbpsStartupAndDeferredPromotion() {
+  using namespace minirtc;
+  using namespace minirtc::webrtc;
+  bool ok = true;
+
+  // 1. host+host <= 5 ms LAN starts immediately at 5 Mbps, bases initial
+  // exponential probes on 5 Mbps (>= 15 Mbps), and lifts the 1.15x first-300ms
+  // pacer cap on confirmed clean LAN.
+  {
+    CongestionControl cc(StartingBitrates{},
+                         /*disable_receiver_padding_probing=*/true);
+    int64_t now_ms = 50'000;
+    const bool lan_eligible =
+        IsLanStartupEligible(/*relay=*/false, /*rtt_us=*/400, /*host=*/true);
+    ok &= Expect(lan_eligible, "400 us host+host must be LAN-eligible");
+    cc.SetRelayPath(/*relay_path=*/false, Timestamp::Millis(now_ms),
+                    /*route_changed=*/false, /*lan_direct=*/lan_eligible,
+                    /*host_lan_pair=*/true);
+
+    ProcessInterval tick;
+    tick.at_time = Timestamp::Millis(now_ms);
+    tick.data_in_flight = DataSize::Zero();
+    auto init_update = cc.OnProcessInterval(tick);
+    ok &= Expect(init_update.target_rate.has_value() &&
+                     init_update.target_rate->target_rate ==
+                         DataRate::BitsPerSec(5'000'000),
+                 "confirmed <=5ms host+host LAN must start at 5 Mbps");
+
+    NetworkAvailability avail;
+    avail.at_time = Timestamp::Millis(now_ms);
+    avail.network_available = true;
+    cc.OnNetworkAvailability(avail);
+
+    // Trigger video send and confirm clean 1 ms LAN feedback within first 300 ms:
+    // pacing rate must not be clamped to 1.15x once clean LAN is confirmed.
+    int64_t seq = 1;
+    now_ms += 20;
+    cc.OnSentPacket(1200, Timestamp::Millis(now_ms), PacedPacketInfo::kNotAProbe,
+                    /*is_video=*/true, DataSize::Bytes(1200), /*is_keyframe=*/true);
+    auto fb = MakeFeedback(now_ms + 10, /*wire_rtt_ms=*/1, /*count=*/8, 1200, 1,
+                           &seq);
+    auto fb_update = cc.OnTransportPacketsFeedback(fb);
+    const auto pacer = fb_update.pacer_config.value_or(
+        cc.GetPacingRates(Timestamp::Millis(now_ms + 10)));
+    ok &= Expect(pacer.adaptive_burst_enabled &&
+                     pacer.max_burst_size == kAimdBurstCeiling,
+                 "<=3ms clean LAN must keep 128 KB whole-frame burst ceiling");
+    ok &= Expect(pacer.data_rate() >= DataRate::BitsPerSec(12'000'000),
+                 "clean LAN startup must allow 2.5x pacing without 1.15x clamp");
+  }
+
+  // 2. 4 ms Wi-Fi 6 host+host LAN starts at 5 Mbps while keeping gentle 32 KB
+  // micro-burst ceiling in PacerConfig.
+  {
+    CongestionControl cc(StartingBitrates{}, true);
+    int64_t now_ms = 60'000;
+    const bool lan_eligible =
+        IsLanStartupEligible(/*relay=*/false, /*rtt_us=*/4000, /*host=*/true);
+    ok &= Expect(lan_eligible, "4 ms host+host must be LAN-eligible");
+    cc.SetRelayPath(false, Timestamp::Millis(now_ms), false, lan_eligible, true);
+    ProcessInterval tick;
+    tick.at_time = Timestamp::Millis(now_ms);
+    tick.data_in_flight = DataSize::Zero();
+    auto init_update = cc.OnProcessInterval(tick);
+    ok &= Expect(init_update.target_rate.has_value() &&
+                     init_update.target_rate->target_rate ==
+                         DataRate::BitsPerSec(5'000'000),
+                 "4 ms Wi-Fi 6 host+host LAN must start at 5 Mbps");
+
+    int64_t seq = 1;
+    now_ms += 20;
+    cc.OnSentPacket(1200, Timestamp::Millis(now_ms), PacedPacketInfo::kNotAProbe,
+                    true, DataSize::Bytes(1200), true);
+    auto fb = MakeFeedback(now_ms + 10, /*wire_rtt_ms=*/4, /*count=*/8, 1200, 1,
+                           &seq);
+    auto fb_update = cc.OnTransportPacketsFeedback(fb);
+    const auto pacer = fb_update.pacer_config.value_or(
+        cc.GetPacingRates(Timestamp::Millis(now_ms + 10)));
+    ok &= Expect(pacer.adaptive_burst_enabled &&
+                     pacer.max_burst_size == kAimdBurstLowRttWanCeiling,
+                 "4 ms Wi-Fi 6 LAN must keep 32 KB gentle micro-burst ceiling");
+  }
+
+  // 3. srflx 20 ms WAN strictly stays at 2.5 Mbps and rejects promotion.
+  {
+    CongestionControl cc(StartingBitrates{}, true);
+    int64_t now_ms = 70'000;
+    const bool lan_eligible =
+        IsLanStartupEligible(/*relay=*/false, /*rtt_us=*/20'000, /*host=*/false);
+    ok &= Expect(!lan_eligible, "srflx 20 ms must not be LAN-eligible");
+    cc.SetRelayPath(false, Timestamp::Millis(now_ms), false, lan_eligible, false);
+    ProcessInterval tick;
+    tick.at_time = Timestamp::Millis(now_ms);
+    tick.data_in_flight = DataSize::Zero();
+    auto init_update = cc.OnProcessInterval(tick);
+    ok &= Expect(init_update.target_rate.has_value() &&
+                     init_update.target_rate->target_rate ==
+                         DataRate::BitsPerSec(2'500'000),
+                 "srflx 20 ms WAN must start at 2.5 Mbps");
+    auto promo = cc.PromoteLanStartupBitrate(Timestamp::Millis(now_ms + 50),
+                                             TimeDelta::Millis(20));
+    ok &= Expect(!promo.target_rate.has_value(),
+                 "20 ms RTT must never promote startup bitrate");
+  }
+
+  // 4. TURN relay at 3 ms strictly stays at 1.5 Mbps even if lan_direct=true is
+  // passed erroneously, and PromoteLanStartupBitrate is ignored on relay.
+  {
+    CongestionControl cc(StartingBitrates{}, true);
+    int64_t now_ms = 80'000;
+    cc.SetRelayPath(/*relay_path=*/true, Timestamp::Millis(now_ms),
+                    /*route_changed=*/true, /*lan_direct=*/true,
+                    /*host_lan_pair=*/true);
+    ProcessInterval tick;
+    tick.at_time = Timestamp::Millis(now_ms);
+    tick.data_in_flight = DataSize::Zero();
+    auto init_update = cc.OnProcessInterval(tick);
+    ok &= Expect(init_update.target_rate.has_value() &&
+                     init_update.target_rate->target_rate ==
+                         DataRate::BitsPerSec(1'500'000),
+                 "TURN relay at 3 ms must remain strictly 1.5 Mbps");
+    auto promo = cc.PromoteLanStartupBitrate(Timestamp::Millis(now_ms + 50),
+                                             TimeDelta::Millis(3));
+    ok &= Expect(!promo.target_rate.has_value(),
+                 "TURN relay must never promote startup bitrate");
+  }
+
+  // 5. rtt_us == 0 starts conservatively at 2.5 Mbps; early lossless <=5 ms
+  // measurement within first 500 ms triggers one-shot promotion to 5 Mbps,
+  // while measurements after 500 ms do not promote.
+  {
+    CongestionControl cc(StartingBitrates{}, true);
+    int64_t now_ms = 90'000;
+    const bool initial_lan =
+        IsLanStartupEligible(/*relay=*/false, /*rtt_us=*/0, /*host=*/true);
+    ok &= Expect(!initial_lan, "rtt_us == 0 must start conservatively");
+    cc.SetRelayPath(false, Timestamp::Millis(now_ms), false, initial_lan,
+                    /*host_lan_pair=*/true);
+    ProcessInterval tick;
+    tick.at_time = Timestamp::Millis(now_ms);
+    tick.data_in_flight = DataSize::Zero();
+    auto init_update = cc.OnProcessInterval(tick);
+    ok &= Expect(init_update.target_rate.has_value() &&
+                     init_update.target_rate->target_rate ==
+                         DataRate::BitsPerSec(2'500'000),
+                 "rtt_us == 0 must start conservatively at 2.5 Mbps");
+
+    auto promo = cc.PromoteLanStartupBitrate(Timestamp::Millis(now_ms + 120),
+                                             TimeDelta::Micros(400));
+    ok &= Expect(promo.target_rate.has_value() &&
+                     promo.target_rate->target_rate ==
+                         DataRate::BitsPerSec(5'000'000),
+                 "early 400 us measurement within 500 ms must promote to 5 Mbps");
+
+    // Second call must be a strict one-shot no-op.
+    auto repeat = cc.PromoteLanStartupBitrate(Timestamp::Millis(now_ms + 150),
+                                              TimeDelta::Micros(400));
+    ok &= Expect(!repeat.target_rate.has_value(),
+                 "PromoteLanStartupBitrate must be one-shot");
+
+    // Late measurement (> 500 ms after route start) must not promote.
+    CongestionControl late_cc(StartingBitrates{}, true);
+    late_cc.SetRelayPath(false, Timestamp::Millis(now_ms), false, false, true);
+    ProcessInterval late_tick;
+    late_tick.at_time = Timestamp::Millis(now_ms);
+    late_tick.data_in_flight = DataSize::Zero();
+    late_cc.OnProcessInterval(late_tick);
+    auto late_promo = late_cc.PromoteLanStartupBitrate(
+        Timestamp::Millis(now_ms + 600), TimeDelta::Micros(400));
+    ok &= Expect(!late_promo.target_rate.has_value(),
+                 "RTT measurement after 500 ms window must not promote startup");
+  }
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1779,6 +1955,7 @@ int main() {
   ok &= TestNvencMinQpVuiAnd444Policy();
   ok &= TestNativeVideoFrameColorAndAyuv444Contract();
   ok &= TestHevc444SpsDetection();
+  ok &= TestLanFiveMbpsStartupAndDeferredPromotion();
   if (ok) {
     std::cout << "ALL qos_low_latency_test checks passed.\n";
   }

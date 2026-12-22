@@ -35,6 +35,7 @@ namespace crossdesk::unlock { struct HostExchange; }
 #include "privacy_controller.h"
 #include "runtime/gui_state.h"
 #include "runtime/disconnect_lock_policy.h"
+#include "runtime/display_dpi_runtime.h"
 #include "runtime/display_resolution_restoration.h"
 #include "runtime/announcement_inbox.h"
 #include "runtime/peer_event_handler.h"
@@ -345,6 +346,25 @@ class GuiRuntime : protected gui_detail::GuiState {
   void QueueAutoMatchResolutionCommand(
       const std::string& id, PeerEventHandler* source,
       const AutoMatchResolutionCommand& command);
+  void QueueDisplayDpiCommand(const std::string& id, PeerEventHandler* source,
+                              const DisplayDpiCommand& command);
+  void ScheduleDisplayDpiAnnounce(const std::string& id);
+  void HandleDisplayDpiChanges();
+  void RestoreHostDisplayDpi(bool force = false);
+  void SendHostDisplayDpiStatus(const std::string& remote_id,
+                                const DisplayDpiStatus& status);
+  struct HostRemoteUpdateCapabilities {
+    bool supported = false;
+    bool silent_capable = false;
+    bool requires_local_auth = false;
+    std::string current_version;
+    std::string reason;
+  };
+  HostRemoteUpdateCapabilities QueryHostRemoteUpdateCapabilities() const;
+  void QueueRemoteUpdateCommand(const std::string& id, PeerEventHandler* source,
+                                const RemoteUpdateCommand& command);
+  void SendRemoteUpdateStatus(const std::string& remote_id,
+                              const RemoteUpdateStatus& status);
   void SetControllerTrueColor444(const std::string& id, bool enabled);
   void HandleDisplayResolutionChanges();
   void HandleAutoMatchResolutionChanges();
@@ -573,6 +593,26 @@ class GuiRuntime : protected gui_detail::GuiState {
   std::mutex auto_match_commands_mutex_;
   std::deque<PendingAutoMatchResolution> auto_match_commands_;
   std::string auto_match_owner_remote_id_;
+  struct PendingDisplayDpiCommand {
+    std::string remote_id;
+    std::weak_ptr<PeerEventHandler> source;
+    DisplayDpiCommand command;
+    uint64_t epoch;
+  };
+  std::mutex display_dpi_commands_mutex_;
+  std::deque<PendingDisplayDpiCommand> display_dpi_commands_;
+  std::set<std::string> pending_dpi_announce_controllers_;
+  DisplayDpiRuntime display_dpi_;
+  bool display_dpi_startup_recovered_ = false;
+  uint64_t handled_display_dpi_epoch_ = 0;
+  uint64_t next_display_dpi_restore_ = 0;
+  struct PendingRemoteUpdateCommand {
+    std::string remote_id;
+    std::weak_ptr<PeerEventHandler> source;
+    RemoteUpdateCommand command;
+  };
+  std::mutex remote_update_commands_mutex_;
+  std::deque<PendingRemoteUpdateCommand> remote_update_commands_;
 #ifdef _WIN32
   std::unique_ptr<AdaptiveDisplayMatcher> adaptive_display_matcher_;
 #endif

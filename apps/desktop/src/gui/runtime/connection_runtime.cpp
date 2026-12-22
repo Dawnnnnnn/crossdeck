@@ -169,6 +169,22 @@ void GuiRuntime::InitializeViewerPreferences(RemoteSession& session, std::string
     session.auto_match_resolution_save_failed_ = false;
     session.auto_match_resolution_mode_ = AutoMatchResolutionMode::off;
     session.auto_match_resolution_reason_.clear();
+    session.remote_dpi_supported_ = false;
+    session.remote_dpi_by_display_.clear();
+  }
+  {
+    std::lock_guard lock(session.remote_update_mutex_);
+    session.remote_update_supported_ = false;
+    session.remote_update_silent_capable_ = false;
+    session.remote_update_requires_local_auth_ = false;
+    session.remote_update_current_version_.clear();
+    session.remote_update_stage_ = RemoteUpdateStage::idle;
+    session.remote_update_latest_version_.clear();
+    session.remote_update_download_percent_ = 0;
+    session.remote_update_estimated_restart_seconds_ = 0;
+    session.remote_update_reason_.clear();
+    session.active_remote_update_request_id_ = 0;
+    session.remote_update_restarting_pending_ = false;
   }
 }
 
@@ -399,6 +415,19 @@ void GuiRuntime::HandleServerControllerDisconnected(
   {
     std::lock_guard lock(auto_match_commands_mutex_);
     std::erase_if(auto_match_commands_, [&](const PendingAutoMatchResolution& item) {
+      return item.remote_id == remote_id;
+    });
+  }
+  {
+    std::lock_guard lock(display_dpi_commands_mutex_);
+    std::erase_if(display_dpi_commands_, [&](const PendingDisplayDpiCommand& item) {
+      return item.remote_id == remote_id;
+    });
+    pending_dpi_announce_controllers_.erase(remote_id);
+  }
+  {
+    std::lock_guard lock(remote_update_commands_mutex_);
+    std::erase_if(remote_update_commands_, [&](const PendingRemoteUpdateCommand& item) {
       return item.remote_id == remote_id;
     });
   }

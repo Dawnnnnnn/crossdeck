@@ -74,6 +74,17 @@ bool HasIntelAndNvidiaAdapters(IDXGIAdapter* output_adapter) {
   return false;
 }
 
+void ReleaseCaptureD3DDevice(
+    Microsoft::WRL::ComPtr<ID3D11Device>& device,
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext>& context) {
+  if (device) {
+    device->SetPrivateDataInterface(
+        __uuidof(minirtc::D3D11CaptureFeedback), nullptr);
+  }
+  context.Reset();
+  device.Reset();
+}
+
 }  // namespace
 
 struct ScreenCapturerDxgi::FrameCursor {
@@ -139,8 +150,7 @@ int ScreenCapturerDxgi::Destroy() {
   outputs_.clear();
   display_info_list_.clear();
   display_slots_.Reset();
-  d3d_context_.Reset();
-  d3d_device_.Reset();
+  ReleaseCaptureD3DDevice(d3d_device_, d3d_context_);
   if (nv12_frame_) {
     delete[] nv12_frame_;
     nv12_frame_ = nullptr;
@@ -159,6 +169,7 @@ int ScreenCapturerDxgi::Start(bool show_cursor) {
   cpu_readback_monitors_.clear();
 
   if (!CreateDuplicationForMonitor(monitor_index_)) {
+    ReleaseCaptureD3DDevice(d3d_device_, d3d_context_);
     if (RequestedFallback() == ScreenCaptureMethod::Auto)
       LOG_ERROR("DXGI: create duplication failed for monitor {}",
                 monitor_index_.load());
@@ -172,10 +183,14 @@ int ScreenCapturerDxgi::Start(bool show_cursor) {
 }
 
 int ScreenCapturerDxgi::Stop() {
-  if (!running_) return 0;
+  if (!running_) {
+    ReleaseCaptureD3DDevice(d3d_device_, d3d_context_);
+    return 0;
+  }
   running_ = false;
   if (thread_.joinable()) thread_.join();
   ReleaseDuplication();
+  ReleaseCaptureD3DDevice(d3d_device_, d3d_context_);
   return 0;
 }
 

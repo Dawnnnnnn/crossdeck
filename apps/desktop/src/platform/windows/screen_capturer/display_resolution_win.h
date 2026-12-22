@@ -252,16 +252,38 @@ inline bool RecoverWindowsResolutionMode(const wchar_t *device, const std::strin
   return false;
 }
 
-inline bool RecoverWindowsDisplayResolution(const std::string &key, const DisplayModeRecord &record) {
+inline std::vector<std::wstring> EnumerateWindowsAttachedDisplayDevices() {
+  std::vector<std::wstring> devices;
   for (DWORD index = 0; index < 256; ++index) {
     DISPLAY_DEVICEW adapter{};
     adapter.cb = sizeof(adapter);
     if (!EnumDisplayDevicesW(nullptr, index, &adapter, 0)) break;
-    std::string current_key;
     if ((adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) &&
-        WindowsResolutionDeviceKey(adapter.DeviceName, current_key) && current_key == key)
-      return RecoverWindowsResolutionMode(adapter.DeviceName, key, record);
+        adapter.DeviceName[0]) {
+      devices.emplace_back(adapter.DeviceName);
+    }
   }
+  return devices;
+}
+
+inline bool FindWindowsDisplayDeviceByKey(const std::string &key,
+                                          std::wstring &device) {
+  if (key.empty()) return false;
+  for (const auto &candidate : EnumerateWindowsAttachedDisplayDevices()) {
+    std::string current_key;
+    if (WindowsResolutionDeviceKey(candidate, current_key) &&
+        current_key == key) {
+      device = candidate;
+      return true;
+    }
+  }
+  return false;
+}
+
+inline bool RecoverWindowsDisplayResolution(const std::string &key, const DisplayModeRecord &record) {
+  std::wstring device;
+  if (FindWindowsDisplayDeviceByKey(key, device))
+    return RecoverWindowsResolutionMode(device.c_str(), key, record);
   return false;
 }
 

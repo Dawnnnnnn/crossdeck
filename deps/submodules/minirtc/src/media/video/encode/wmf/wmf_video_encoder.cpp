@@ -174,7 +174,10 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     output_poll_timer_.Close();
     api_.Reset();
     wmf::ShutdownTransform(encoder_);
-    surface_allocator_.Reset();
+    if (surface_allocator_) {
+      surface_allocator_->UninitializeSampleAllocator();
+      surface_allocator_.Reset();
+    }
     device_manager_.Reset();
     encoder_device_.Reset();
     input_credit_ = 0;
@@ -448,7 +451,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
   HRESULT Configure(IMFActivate* activation, ID3D11Device* encoder_device,
                     bool configure_buffer,
                     bool* applied_tuning = nullptr,
-                    bool* applied_reference_limit = nullptr) {
+                    bool* applied_reference_limit = nullptr,
+                    bool probe_only = false) {
     WCHAR vendor[32]{};
     const bool has_vendor = SUCCEEDED(activation->GetString(
         MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, vendor, ARRAYSIZE(vendor), nullptr));
@@ -460,8 +464,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     UpdateAdmissionRatePreference();
     // Avoid dynamic HRD limits on Intel. They can truncate AVC or reject
     // an entire HEVC picture. HEVC uses a static allowance below.
-    buffer_control_requested_ = configure_buffer && buffer_duration_ms_ > 0 &&
-        screen_content && !quick_sync_desktop_;
+    buffer_control_requested_ = !probe_only && configure_buffer &&
+        buffer_duration_ms_ > 0 && screen_content && !quick_sync_desktop_;
     if (!buffer_control_requested_) burst_control_.Reset(0);
     HRESULT hr = activation->ActivateObject(IID_PPV_ARGS(&encoder_));
     if (FAILED(hr)) return hr;
@@ -473,11 +477,13 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     if (MFGetAttributeUINT32(attributes.Get(), MF_TRANSFORM_ASYNC, FALSE)) {
       hr = attributes->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
       if (FAILED(hr)) return hr;
-      ComPtr<IMFMediaEventGenerator> events;
-      hr = encoder_.As(&events);
-      if (FAILED(hr)) return hr;
-      event_reader_ = Microsoft::WRL::Make<MftEventReader>(events.Get());
-      if (!event_reader_) return E_OUTOFMEMORY;
+      if (!probe_only) {
+        ComPtr<IMFMediaEventGenerator> events;
+        hr = encoder_.As(&events);
+        if (FAILED(hr)) return hr;
+        event_reader_ = Microsoft::WRL::Make<MftEventReader>(events.Get());
+        if (!event_reader_) return E_OUTOFMEMORY;
+      }
     }
     if (encoder_device) {
       if (!MFGetAttributeUINT32(attributes.Get(), MF_SA_D3D11_AWARE, FALSE))
@@ -650,6 +656,10 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       hr = encoder_->SetInputType(input_id_, input.Get(), 0);
     }
     if (FAILED(hr)) return hr;
+    // Capability probes only verify MFT activation and media-type negotiation;
+    // never start streaming so hardware drivers (e.g. AMD VCN) do not keep an
+    // active codec context alive when zero frames are submitted.
+    if (probe_only) return S_OK;
     if (capture_device_) {
       hr = MFCreateVideoSampleAllocatorEx(IID_PPV_ARGS(&surface_allocator_));
       if (SUCCEEDED(hr)) hr = surface_allocator_->SetDirectXManager(device_manager_.Get());
@@ -742,7 +752,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     return codec_ == VideoCodecType::H265 ? "H.265" : "H.264";
   }
 
-  HRESULT OpenCandidate(const wmf::EncoderCandidate& candidate) {
+  HRESULT OpenCandidate(const wmf::EncoderCandidate& candidate,
+                        bool probe_only = false) {
     auto* activation = candidate.activation.Get();
     ComPtr<ID3D11Device> encoder_device = capture_device_;
     if (capture_vendor_ == kIntelAdapterVendorId &&
@@ -769,6 +780,14 @@ class WmfVideoEncoder::Impl : public WmfTransform {
         LOG_WARN("Could not create AMD HEVC D3D11 device (0x{:08x})", static_cast<uint32_t>(hr));
         return MF_E_UNSUPPORTED_D3D_TYPE;
       }
+    }
+    if (probe_only) {
+      const HRESULT probe_hr = Configure(
+          activation, encoder_device.Get(), /*configure_buffer=*/false,
+          nullptr, nullptr, /*probe_only=*/true);
+      Reset();
+      activation->ShutdownObject();
+      return probe_hr;
     }
     bool applied_tuning = false;
     bool applied_reference_limit = false;
@@ -825,7 +844,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     return S_OK;
   }
 
-  HRESULT Initialize() {
+  HRESULT Initialize(bool probe_only = false) {
     Reset();
     const auto size = std::make_pair(config_.init_width, config_.init_height);
     if (failed_amd_size_ != size) {
@@ -850,7 +869,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       if (candidate.adapter && std::find(failed_amd_pairs_.begin(), failed_amd_pairs_.end(),
                                          candidate.pair) != failed_amd_pairs_.end())
         continue;
-      hr = OpenCandidate(candidate);
+      hr = OpenCandidate(candidate, probe_only);
       if (SUCCEEDED(hr)) return hr;
       format_rejected |= hr == MF_E_INVALIDMEDIATYPE || hr == E_INVALIDARG ||
                          hr == E_OUTOFMEMORY;
@@ -1773,10 +1792,11 @@ bool WmfVideoEncoder::SupportsNativeFrameInput(MiniRtcNativeVideoFrameType type)
 
 bool WmfVideoEncoder::IsSupported(VideoCodecType codec) {
   if (codec == VideoCodecType::H265 || codec == VideoCodecType::AV1) {
-    // A registered encoder may reject NV12 / Main or fail to start. Probe
-    // with the same initial configuration used by native sessions.
+    // A registered encoder may reject NV12 / Main media types. Probe
+    // activation and media-type negotiation only, without starting streaming
+    // or detaching the activation object.
     WmfVideoEncoder probe(std::make_shared<SystemClock>(), codec);
-    return probe.Init(MediaCodecConfig{}, false) == 0;
+    return probe.ProbeSupport();
   }
   if (codec != VideoCodecType::H264) return false;
   wmf::CodecThread worker;
@@ -1788,6 +1808,38 @@ bool WmfVideoEncoder::IsSupported(VideoCodecType codec) {
     for (UINT32 i = 0; i < count; ++i) activations[i]->Release();
     CoTaskMemFree(activations);
     return SUCCEEDED(hr) && count > 0;
+  });
+}
+
+bool WmfVideoEncoder::ProbeSupport() {
+  MediaCodecConfig bounded{};
+  const auto [width, height] = FitVideoResolution(
+      bounded.init_width, bounded.init_height, 0, 0, kWmfResolutionLimits);
+  bounded.init_width = width;
+  bounded.init_height = height;
+  if (!ValidConfig(bounded)) return false;
+  bounded.init_bitrate =
+      ClampEncoderTargetBitrate(bounded.init_bitrate, bounded.max_bitrate);
+  return impl_->worker_.Call([&] {
+    impl_->Reset();
+    impl_->fallback_.reset();
+    impl_->cpu_amf_limits_.store({0, 0});
+    impl_->retry_after_ = {};
+    impl_->using_svt_ = false;
+    impl_->quick_sync_desktop_ = false;
+    impl_->UpdateAdmissionRatePreference();
+    impl_->initialized_ = false;
+    impl_->active_color_ = {};
+    impl_->failed_amd_pairs_.clear();
+    impl_->use_driver_buffer_ = false;
+    impl_->consecutive_hevc_timeouts_ = 0;
+    impl_->hevc_timed_out_ = false;
+    impl_->config_ = bounded;
+    impl_->cadence_changes_supported_ = true;
+    impl_->input_frame_rate_ = bounded.max_frame_rate;
+    const HRESULT hr = impl_->Initialize(/*probe_only=*/true);
+    impl_->Reset();
+    return SUCCEEDED(hr);
   });
 }
 

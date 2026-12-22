@@ -212,9 +212,13 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   if (!video_codec_configured_) {
     // The first capture may precede the first congestion-control tick.
     // Keep its encoder and keyframe budgets within the startup estimate.
-    target_bitrate_ = relay_path_state_.load() == 1
-                          ? starting_bitrates_.relay_bps
-                          : starting_bitrates_.direct_bps;
+    const bool relay_initial =
+        relay_path_state_.load(std::memory_order_acquire) == 1;
+    const bool lan_direct_initial =
+        !relay_initial &&
+        lan_direct_path_state_.load(std::memory_order_acquire);
+    target_bitrate_ = starting_bitrates_.EffectiveStartBitrate(
+        relay_initial, lan_direct_initial);
     media_config_.init_bitrate = StartupMediaBitrate(
         video_fec_enabled_ ? fec_mode_.load() : FecMode::kOff, target_bitrate_);
     media_config_.average_bitrate = media_config_.init_bitrate;
@@ -244,9 +248,15 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   const int relay_path_state =
       relay_path_state_.load(std::memory_order_acquire);
   if (relay_path_state >= 0) {
+    const bool relay = relay_path_state == 1;
+    const bool lan_direct =
+        !relay && lan_direct_path_state_.load(std::memory_order_acquire);
+    const bool host_lan_pair =
+        !relay && host_lan_pair_state_.load(std::memory_order_acquire);
     controller_->SetRelayPath(
-        relay_path_state == 1,
-        webrtc::Timestamp::Millis(webrtc_clock_->TimeInMilliseconds()));
+        relay,
+        webrtc::Timestamp::Millis(webrtc_clock_->TimeInMilliseconds()),
+        /*route_changed=*/false, lan_direct, host_lan_pair);
   }
   paced_sender_ = std::make_shared<PacedSender>(
       ice_agent_, webrtc_clock_, task_queue_pacer_,
@@ -728,8 +738,17 @@ uint32_t IceTransportController::AddDataSendChannel(
 
 bool IceTransportController::IsLowLatencyDirectPath() const {
   const int64_t rtt_ms = startup_rtt_ms_.load(std::memory_order_acquire);
+  const int64_t rtt_us = startup_rtt_us_.load(std::memory_order_acquire);
+  const bool has_low_rtt =
+      (rtt_us > 0 && rtt_us <= kLowLatencyDirectMaxRttMs * 1000) ||
+      (rtt_ms > 0 && rtt_ms <= kLowLatencyDirectMaxRttMs);
   return relay_path_state_.load(std::memory_order_acquire) == 0 &&
-         rtt_ms > 0 && rtt_ms <= kLowLatencyDirectMaxRttMs &&
+         has_low_rtt && !is_congested_.load(std::memory_order_acquire);
+}
+
+bool IceTransportController::IsLanDirectPath() const {
+  return relay_path_state_.load(std::memory_order_acquire) == 0 &&
+         lan_direct_path_state_.load(std::memory_order_acquire) &&
          !is_congested_.load(std::memory_order_acquire);
 }
 
@@ -1561,15 +1580,20 @@ bool IceTransportController::PrepareStartupKeyframe(
       // hardware preference and its normal resolution and IDR budgets.
       const bool high_detail_avc = video_codec_type_ == VideoCodecType::H264 &&
           video_codec_hardware_ && video_quality_ == MiniRtcVideoQualityHigh;
-      if ((high_detail || high_detail_avc) && !is_congested_.load() &&
-          cwnd_reduce_ratio_ <= 0.01) {
+      const bool lan_direct = IsLanDirectPath();
+      if ((lan_direct || high_detail || high_detail_avc) &&
+          !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01) {
         int mapped_width = 0, mapped_height = 0;
         if (resolution_adapter_->GetResolution(
                 static_cast<int>(frame_bitrate), context->source_width,
                 context->source_height, &mapped_width, &mapped_height) == 0 &&
             mapped_width > width && mapped_height > height) {
+          const int max_startup_pixels =
+              lan_direct ? resolution_adapter_->GetMaxPixelsForQuality()
+                         : 1920 * 1080;
           std::tie(width, height) = FitVideoResolution(
-              mapped_width, mapped_height, 0, 0, context->encoder_limits, 1920 * 1080);
+              mapped_width, mapped_height, 0, 0, context->encoder_limits,
+              max_startup_pixels);
         }
       }
       // Preserve a working HEVC encoder on a live switch.
@@ -3133,9 +3157,23 @@ void IceTransportController::UpdateVideoMaxPayloadSize() {
 }
 
 void IceTransportController::SetRelayPath(bool relay_path, int64_t rtt_ms,
-                                          size_t network_overhead_bytes) {
-  startup_rtt_ms_.store(std::clamp<int64_t>(rtt_ms, 0, 2000));
+                                          size_t network_overhead_bytes,
+                                          int64_t rtt_us, bool host_lan_pair) {
+  const int64_t effective_rtt_us =
+      rtt_us >= 0 ? (std::min<int64_t>)(rtt_us, 2'000'000)
+                  : (rtt_ms > 0 ? (std::min<int64_t>)(rtt_ms, 2000) * 1000 : 0);
+  const int64_t normalized_rtt_ms =
+      effective_rtt_us > 0 ? NormalizeRttUsToMs(effective_rtt_us)
+                           : std::clamp<int64_t>(rtt_ms, 0, 2000);
+  const bool effective_host_lan = !relay_path && host_lan_pair;
+  const bool lan_direct =
+      IsLanStartupEligible(relay_path, effective_rtt_us, effective_host_lan);
+
+  startup_rtt_us_.store(effective_rtt_us, std::memory_order_release);
+  startup_rtt_ms_.store(normalized_rtt_ms, std::memory_order_release);
   relay_path_state_.store(relay_path ? 1 : 0, std::memory_order_release);
+  host_lan_pair_state_.store(effective_host_lan, std::memory_order_release);
+  lan_direct_path_state_.store(lan_direct, std::memory_order_release);
   SyncAudioJitterBufferMode();
 
   // Queue the reset while holding the adapter lock, before any packet on the
@@ -3148,14 +3186,15 @@ void IceTransportController::SetRelayPath(bool relay_path, int64_t rtt_ms,
   route.local = route.local.CreateWithTurn(relay_path);
   const uint64_t route_id = transport_feedback_adapter_.SetNetworkRoute(route);
   task_queue_cc_->PostTask(
-      [this, relay_path, route_id] {
+      [this, relay_path, route_id, lan_direct, effective_host_lan] {
         if (!controller_) return;
         cc_route_id_ = route_id;
         UpdateTransportOverhead();
         ResetFecAdaptation(false);
         const auto now = webrtc_clock_->CurrentTime();
         if (paced_sender_) paced_sender_->PauseProbingUntil(now);
-        PostUpdates(controller_->SetRelayPath(relay_path, now, true),
+        PostUpdates(controller_->SetRelayPath(relay_path, now, true, lan_direct,
+                                              effective_host_lan),
                     /*route_changed=*/true);
       });
 }
@@ -4536,8 +4575,28 @@ void IceTransportController::OnSenderReport(const SenderReport& sender_report) {
 void IceTransportController::OnTransportRtt(double rtt_ms) {
   if (!std::isfinite(rtt_ms) || rtt_ms < 0 || rtt_ms > 2000) return;
   if (ice_io_statistics_) ice_io_statistics_->RecordRtt(rtt_ms);
-  const int64_t receiver_rtt_ms = std::llround(rtt_ms);
-  if (receiver_rtt_ms > 0) startup_rtt_ms_.store(receiver_rtt_ms);
+  const int64_t receiver_rtt_ms =
+      (std::max<int64_t>)(1, static_cast<int64_t>(std::llround(rtt_ms)));
+  const int64_t receiver_rtt_us = (std::max<int64_t>)(
+      1, static_cast<int64_t>(std::llround(rtt_ms * 1000.0)));
+  startup_rtt_ms_.store(receiver_rtt_ms, std::memory_order_release);
+  startup_rtt_us_.store(receiver_rtt_us, std::memory_order_release);
+  const bool direct_confirmed =
+      relay_path_state_.load(std::memory_order_acquire) == 0;
+  const bool host_lan_pair =
+      host_lan_pair_state_.load(std::memory_order_acquire);
+  if (direct_confirmed &&
+      IsLanStartupEligible(/*relay_path=*/false, receiver_rtt_us,
+                           host_lan_pair) &&
+      !lan_direct_path_state_.exchange(true, std::memory_order_acq_rel) &&
+      task_queue_cc_ && controller_) {
+    task_queue_cc_->PostTask([this, receiver_rtt_us] {
+      if (!controller_) return;
+      const auto now = webrtc_clock_->CurrentTime();
+      PostUpdates(controller_->PromoteLanStartupBitrate(
+          now, TimeDelta::Micros(receiver_rtt_us)));
+    });
+  }
   const bool low_latency_audio = IsLowLatencyDirectPath();
   std::shared_lock lock(stream_receivers_mutex_);
   for (const auto& [_, context] : stream_receivers_) {

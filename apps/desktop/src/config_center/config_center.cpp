@@ -501,6 +501,8 @@ int ConfigCenter::Load(LoadMode mode) {
       ini_->GetBoolValue(section_, "true_color_444", false));
   auto_match_resolution_.store(
       ini_->GetBoolValue(section_, "auto_match_resolution", false));
+  allow_remote_update_.store(
+      ini_->GetBoolValue(section_, "allow_remote_update", true));
 
   const char* file_transfer_save_path_value =
       ini_->GetValue(section_, "file_transfer_save_path", nullptr);
@@ -694,6 +696,8 @@ int ConfigCenter::Save() {
   ini_->SetBoolValue(section_, "true_color_444", true_color_444_.load());
   ini_->SetBoolValue(section_, "auto_match_resolution",
                      auto_match_resolution_.load());
+  ini_->SetBoolValue(section_, "allow_remote_update",
+                     allow_remote_update_.load());
 
   ini_->SetValue(section_, "file_transfer_save_path",
                 file_transfer_save_path_.c_str());
@@ -734,6 +738,7 @@ std::string ConfigCenter::ExportSharedHostConfig(std::optional<bool> ip_only,
   host.SetBoolValue(section_, "enable_roughtime", IsRoughtimeEnabled());
   host.SetBoolValue(section_, "trusted_devices_only", trusted_devices_only_.load());
   host.SetBoolValue(section_, "lock_on_disconnect", lock_on_disconnect_.load());
+  host.SetBoolValue(section_, "allow_remote_update", allow_remote_update_.load());
   host.SetLongValue(section_, "port_forward_mode", GetPortForwardMode());
   host.SetValue(section_, "keep_awake", KeepAwakeName(GetKeepAwakeMode()));
   host.SetBoolValue(section_, "enable_privacy_screen", false);
@@ -784,6 +789,8 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
   const bool roughtime = host.GetBoolValue(section_, "enable_roughtime", false);
   const bool trusted = host.GetBoolValue(section_, "trusted_devices_only", false);
   const bool lock = host.GetBoolValue(section_, "lock_on_disconnect", lock_on_disconnect_.load());
+  const bool allow_remote_update = host.GetBoolValue(
+      section_, "allow_remote_update", allow_remote_update_.load());
   const int port_forward_mode = static_cast<int>(std::clamp<long>(
       host.GetLongValue(section_, "port_forward_mode", GetPortForwardMode()),
       kPortForwardModeDisabled, kPortForwardModeLan));
@@ -816,6 +823,7 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
                    {"trusted_devices_only", trusted ? "true" : "false"},
                    {"keep_awake", KeepAwakeName(*keep_awake)},
                    {"lock_on_disconnect", lock ? "true" : "false"},
+                   {"allow_remote_update", allow_remote_update ? "true" : "false"},
                    {"port_forward_mode", std::to_string(port_forward_mode)}}) != 0) {
 #ifdef _WIN32
     if (old_proxy.credential != proxy.credential) RemoveProxyPassword(proxy, directory);
@@ -841,6 +849,7 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
   roughtime_enabled_.store(roughtime);
   trusted_devices_only_.store(trusted);
   lock_on_disconnect_.store(lock);
+  allow_remote_update_.store(allow_remote_update);
   port_forward_mode_.store(port_forward_mode);
   keep_awake_ = *keep_awake;
   return 0;
@@ -1629,6 +1638,15 @@ int ConfigCenter::SetAutoMatchResolution(bool enabled) {
     return -1;
   }
   auto_match_resolution_.store(enabled);
+  return 0;
+}
+
+int ConfigCenter::SetAllowRemoteUpdate(bool enabled) {
+  if (allow_remote_update_.load() == enabled) return 0;
+  if (StoreValues({{"allow_remote_update", enabled ? "true" : "false"}}) != 0) {
+    return -1;
+  }
+  allow_remote_update_.store(enabled);
   return 0;
 }
 

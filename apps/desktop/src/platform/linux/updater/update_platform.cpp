@@ -132,4 +132,113 @@ std::vector<std::string> RestartArguments() {
 void Restart(const fs::path&, const std::vector<std::string>& arguments) {
   Launch("/usr/bin/crossdeck", HeadlessArguments(arguments));
 }
+
+namespace {
+
+std::string ReadEnvString(const char* name) {
+  const char* value = std::getenv(name);
+  return value ? std::string(value) : std::string{};
+}
+
+bool HasHeadlessCmdlineFlag() {
+  try {
+    const auto args = RestartArguments();
+    bool headless = false;
+    for (const auto& arg : args) {
+      if (arg == "--headless") headless = true;
+      else if (arg == "--no-headless") headless = false;
+    }
+    return headless;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+bool IsKnownPolkitAgentComm(std::string_view comm) noexcept {
+  // /proc/<pid>/comm is truncated to 15 chars by the Linux kernel.
+  constexpr const char* kPrefixes[] = {
+      "gnome-shell",
+      "cinnamon",
+      "polkit-gnome",
+      "polkit-kde",
+      "polkit-mate",
+      "lxqt-policykit",
+      "lxpolkit",
+      "xfce-polkit",
+      "hyprpolkitagent",
+      "pantheon-agent",
+      "ukui-polkit",
+      "dde-polkit",
+      "polkit-dumb",
+      "mate-polkit",
+      "cosmic-osd",
+  };
+  for (const char* prefix : kPrefixes) {
+    const std::string_view p(prefix);
+    if (comm.size() >= p.size() && comm.substr(0, p.size()) == p) return true;
+  }
+  return false;
+}
+
+bool DetectRunningPolkitAgent() {
+  std::error_code ec;
+  for (const auto& entry : fs::directory_iterator("/proc", ec)) {
+    if (ec) break;
+    const auto name = entry.path().filename().string();
+    if (name.empty() || name.find_first_not_of("0123456789") != std::string::npos) continue;
+    std::ifstream comm_file(entry.path() / "comm");
+    std::string comm;
+    if (std::getline(comm_file, comm) && IsKnownPolkitAgentComm(comm)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+RemoteUpdateCapability QueryRemoteUpdateCapabilityForBuild(bool portable_build) {
+  RemoteUpdateCapability cap;
+  if (portable_build) {
+    cap.reason = "portable_build";
+    return cap;
+  }
+  if (PublicKey().size() != 64) {
+    cap.reason = "update_key_unavailable";
+    return cap;
+  }
+  try {
+    if (!SupportedInstallation(ExecutablePath())) {
+      cap.reason = "unsupported_installation";
+      return cap;
+    }
+  } catch (const std::exception&) {
+    cap.reason = "unsupported_installation";
+    return cap;
+  }
+
+  LinuxDesktopEnvironmentProbe probe;
+  probe.headless_flag = HasHeadlessCmdlineFlag();
+  probe.display = ReadEnvString("DISPLAY");
+  probe.wayland_display = ReadEnvString("WAYLAND_DISPLAY");
+  probe.xdg_session_type = ReadEnvString("XDG_SESSION_TYPE");
+  probe.xdg_current_desktop = ReadEnvString("XDG_CURRENT_DESKTOP");
+  probe.ssh_tty = ReadEnvString("SSH_TTY");
+  probe.ssh_connection = ReadEnvString("SSH_CONNECTION");
+  probe.has_polkit_agent_process = DetectRunningPolkitAgent();
+
+  if (!HasLinuxGraphicalPolkitEnvironment(probe)) {
+    cap.supported = false;
+    cap.silent_capable = false;
+    cap.requires_local_auth = false;
+    cap.reason = "non_interactive_elevation";
+    return cap;
+  }
+
+  cap.supported = true;
+  cap.silent_capable = false;
+  cap.requires_local_auth = true;
+  cap.reason = "polkit_auth_required";
+  return cap;
+}
 }  // namespace crossdesk::updater

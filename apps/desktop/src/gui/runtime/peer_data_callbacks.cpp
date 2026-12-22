@@ -436,6 +436,86 @@ void PeerEventHandler::OnReceiveDataBuffer(
     }
     return;
   }
+  if (remote_action.type == ControlType::display_dpi_command) {
+    if (!viewer && (source_id == runtime->control_data_label_ ||
+                    source_id == kWebControlStream)) {
+      runtime->QueueDisplayDpiCommand(remote_id, handler,
+                                      remote_action.display_dpi_cmd);
+    }
+    return;
+  }
+  if (remote_action.type == ControlType::display_dpi_status) {
+    if (auto props = runtime->FindRemoteSession(remote_id);
+        props && source_id == props->control_data_label_ && !props->closing_ &&
+        props->connection_status_ == MiniRtcConnectionConnected) {
+      std::lock_guard lock(props->display_resolution_mutex_);
+      const auto& st = remote_action.display_dpi_st;
+      auto& entry = props->remote_dpi_by_display_[st.display_id];
+      if (st.request_id != 0 && entry.pending_request_id != 0 &&
+          st.request_id != entry.pending_request_id) {
+        return;
+      }
+      entry.display_id = st.display_id;
+      entry.display_key = st.display_key;
+      entry.supported = st.supported;
+      entry.current_dpi_percent = st.current_dpi_percent;
+      entry.recommended_dpi_percent = st.recommended_dpi_percent;
+      entry.supported_dpi_scales = st.supported_dpi_scales;
+      if (st.request_id != 0 && st.request_id == entry.pending_request_id) {
+        entry.pending_request_id = 0;
+        entry.pending_request_tick = 0;
+        entry.failed = st.failed || !st.accepted;
+        entry.reason = st.reason;
+      } else if (st.request_id == 0) {
+        entry.failed = false;
+        entry.reason = st.reason;
+      }
+      if (st.supported) props->remote_dpi_supported_ = true;
+      LOG_INFO("Display DPI status: slot={} supported={} current={}% rec={}% scales={} req={} accepted={} failed={} reason={}",
+               st.display_id, st.supported, st.current_dpi_percent,
+               st.recommended_dpi_percent, st.supported_dpi_scales.size(),
+               st.request_id, st.accepted, st.failed, st.reason);
+    }
+    return;
+  }
+  if (remote_action.type == ControlType::remote_update_command) {
+    if (!viewer && source_id == runtime->control_data_label_) {
+      runtime->QueueRemoteUpdateCommand(remote_id, handler,
+                                        remote_action.remote_update_cmd);
+    }
+    return;
+  }
+  if (remote_action.type == ControlType::remote_update_status) {
+    if (auto props = runtime->FindRemoteSession(remote_id);
+        props && source_id == props->control_data_label_ && !props->closing_ &&
+        props->connection_status_ == MiniRtcConnectionConnected) {
+      std::lock_guard lock(props->remote_update_mutex_);
+      const auto& st = remote_action.remote_update_st;
+      if (st.request_id != 0 && props->active_remote_update_request_id_ != 0 &&
+          st.request_id != props->active_remote_update_request_id_) {
+        return;
+      }
+      props->remote_update_stage_ = st.stage;
+      if (!st.latest_version.empty()) {
+        props->remote_update_latest_version_ = st.latest_version;
+      }
+      props->remote_update_download_percent_ = st.download_percent;
+      props->remote_update_estimated_restart_seconds_ =
+          st.estimated_restart_seconds;
+      props->remote_update_silent_capable_ =
+          props->remote_update_silent_capable_ || st.silent_capable;
+      props->remote_update_requires_local_auth_ = st.requires_local_auth;
+      props->remote_update_reason_ = st.reason;
+      if (st.stage == RemoteUpdateStage::restarting) {
+        props->remote_update_restarting_pending_ = true;
+      }
+      LOG_INFO("Remote update status: stage={} req={} latest={} pct={} restart_s={} silent={} auth={} reason={}",
+               RemoteUpdateStageName(st.stage), st.request_id, st.latest_version,
+               st.download_percent, st.estimated_restart_seconds,
+               st.silent_capable, st.requires_local_auth, st.reason);
+    }
+    return;
+  }
   if (remote_action.type == ControlType::video_codec_status) {
     if (auto props = runtime->FindRemoteSession(remote_id);
         props && source_id == props->control_data_label_ &&
@@ -749,12 +829,28 @@ void PeerEventHandler::OnReceiveDataBuffer(
         std::lock_guard lock(props->display_resolution_mutex_);
         props->auto_match_resolution_supported_ =
             remote_action.i.supports_auto_match_resolution;
+        props->remote_dpi_supported_ = remote_action.i.supports_remote_dpi;
         auto& state = props->display_resolution_;
         if (const auto confirmed = state.UpdateDisplays(std::move(remote_action.display_resolutions))) {
           LOG_INFO("Display resolution: request={} confirmed by host information",
                    state.requested.request_id);
           if (!runtime->remote_display_settings_.RememberResolution(props->device_preference_key_, *confirmed))
             LOG_WARN("Could not save remote display resolution");
+        }
+      }
+      if (props && source_id == props->control_data_label_) {
+        std::lock_guard lock(props->remote_update_mutex_);
+        props->remote_update_supported_ =
+            remote_action.i.remote_update_supported;
+        props->remote_update_silent_capable_ =
+            remote_action.i.remote_update_silent_capable;
+        props->remote_update_requires_local_auth_ =
+            remote_action.i.remote_update_requires_local_auth;
+        if (remote_action.i.remote_update_current_version[0] != '\0') {
+          props->remote_update_current_version_ =
+              remote_action.i.remote_update_current_version;
+        } else if (IsValidAppVersion(remote_action.i.app_version)) {
+          props->remote_update_current_version_ = remote_action.i.app_version;
         }
       }
       if (props && source_id == props->control_data_label_) {

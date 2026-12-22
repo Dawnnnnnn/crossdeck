@@ -141,4 +141,30 @@ std::vector<std::string> RestartArguments() { return {}; }
 void Restart(const fs::path&, const std::vector<std::string>&) {
   Launch("/usr/bin/open", {"/Applications/CrossDeck.app"});
 }
+
+RemoteUpdateCapability QueryRemoteUpdateCapabilityForBuild(bool portable_build) {
+  RemoteUpdateCapability cap;
+  if (portable_build) {
+    cap.reason = "portable_build";
+    return cap;
+  }
+  if (PublicKey().size() != 64) {
+    cap.reason = "update_key_unavailable";
+    return cap;
+  }
+  try {
+    if (!SupportedInstallation(ExecutablePath())) {
+      cap.reason = "unsupported_installation";
+      return cap;
+    }
+    cap.supported = true;
+    cap.silent_capable = false;
+    cap.requires_local_auth = true;
+    cap.reason = "macos_admin_auth_required";
+    return cap;
+  } catch (const std::exception&) {
+    cap.reason = "unsupported_installation";
+    return cap;
+  }
+}
 }  // namespace crossdesk::updater

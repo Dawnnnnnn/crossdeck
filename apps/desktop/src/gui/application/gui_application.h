@@ -18,6 +18,7 @@
 
 #include <remote_action.h>
 
+#include "application/remote_update_reconnect.h"
 #include "application/signal_connection_indicator.h"
 #include "rendering/video_geometry.h"
 #include "runtime/cursor_state_provider.h"
@@ -118,6 +119,11 @@ private:
   bool service_host_in_other_session_ = false;
 #endif
   void PollUpdateCheck();
+  void HandleHostRemoteUpdateCommands();
+  void TickRemoteUpdateReconnect();
+#if CROSSDESK_HAS_UPDATER
+  void BroadcastHostRemoteUpdateSnapshot(const updater::RemoteUpdateSnapshot& snap);
+#endif
   bool SessionWorkPending();
 #if CROSSDESK_HAS_UPDATER
   bool IdleForUpdate();
@@ -163,6 +169,10 @@ private:
   void EndGameMouse(StreamView& view);
   bool FlushGameMouseMotion(StreamView& view, bool force = true);
   void SendAutoMatchResolution(StreamView& view, bool enabled);
+  void SendDisplayDpiQuery(const std::shared_ptr<RemoteSession>& props,
+                           int display_id);
+  void SendDisplayDpiChange(StreamView& view, int target_dpi_percent);
+  void SendRemoteUpdateCommand(StreamView& view, RemoteUpdateAction action);
 #ifndef __OHOS__
   void UpdateRelativeMouseTimer();
   void PollRelativeMouseMotion();
@@ -288,7 +298,8 @@ private:
                      bool file_transfer = false, bool port_forward = false,
                      bool remote_app = false);
   void SetSessionViewOnly(const std::shared_ptr<RemoteSession>& session, bool view_only);
-  void DisconnectSession(const std::string &remote_id);
+  void DisconnectSession(const std::string &remote_id,
+                         bool preserve_remote_update_reconnect = false);
   // True defers disconnect until SyncStreamWindow consumes the lock result.
   bool TryRequestDisconnectLock(StreamView& view);
   uint32_t next_disconnect_lock_request_ = 0;
@@ -327,6 +338,17 @@ private:
 #if CROSSDESK_HAS_UPDATER
   std::unique_ptr<updater::Controller> updater_;
 #endif
+  std::string host_remote_update_requester_id_;
+  uint32_t host_remote_update_request_id_ = 0;
+  int host_remote_update_last_progress_ = -1;
+  RemoteUpdateStage host_remote_update_last_stage_ = RemoteUpdateStage::idle;
+  RemoteUpdateReconnectTracker remote_update_reconnect_;
+  std::string remote_update_completed_remote_id_;
+  std::string remote_update_completed_message_;
+  bool remote_update_completed_succeeded_ = false;
+  bool remote_update_completed_failed_ = false;
+  std::chrono::steady_clock::time_point remote_update_completed_until_{};
+  bool remote_update_reconnect_banner_active_ = false;
   CursorStateProvider cursor_state_provider_;
   std::unordered_map<std::string, CursorDeliveryState>
       cursor_delivery_states_;

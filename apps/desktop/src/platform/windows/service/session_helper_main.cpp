@@ -46,6 +46,7 @@
 #include "windows_keyboard_input.h"
 #include "windows_text_input.h"
 #include "../windows_thread_dpi.h"
+#include "../privacy/privacy_uiaccess_overlay.h"
 
 namespace {
 
@@ -2183,8 +2184,12 @@ void PrintUsage() {
   std::cout << "CrossDeck session helper\n"
             << "  --session-helper             Run helper loop\n"
             << "  --secure-input-helper        Run Winlogon input helper\n"
+            << "  --privacy-uiaccess-overlay   Run TokenUIAccess=1 privacy overlay\n"
             << "  --session-id <id>            Expected target session id\n"
-            << "  --stop-event <name>          Global stop event name\n";
+            << "  --stop-event <name>          Global stop event name\n"
+            << "  --shared <name>              Global shared memory name\n"
+            << "  --ready-event <name>         Global ready event name\n"
+            << "  --update-event <name>        Global update event name\n";
 }
 
 }  // namespace
@@ -2202,9 +2207,13 @@ int main(int argc, char* argv[]) {
 
   bool run_helper = false;
   bool run_secure_input_helper = false;
+  bool run_privacy_uiaccess_overlay = false;
   DWORD expected_session_id = 0xFFFFFFFF;
   std::wstring stop_event_name;
   std::wstring service_lifetime_name;
+  std::wstring shared_name;
+  std::wstring ready_event_name;
+  std::wstring update_event_name;
   for (int index = 1; index < argc; ++index) {
     std::string argument = argv[index];
     if (argument == "--session-helper") {
@@ -2215,8 +2224,17 @@ int main(int argc, char* argv[]) {
       run_secure_input_helper = true;
       continue;
     }
+    if (argument == "--privacy-uiaccess-overlay") {
+      run_privacy_uiaccess_overlay = true;
+      continue;
+    }
     if (argument == "--session-id" && index + 1 < argc) {
-      expected_session_id = static_cast<DWORD>(std::stoul(argv[++index]));
+      try {
+        expected_session_id = static_cast<DWORD>(std::stoul(argv[++index]));
+      } catch (...) {
+        LOG_ERROR("Invalid --session-id argument");
+        return 1;
+      }
       continue;
     }
     if (argument == "--stop-event" && index + 1 < argc) {
@@ -2227,9 +2245,22 @@ int main(int argc, char* argv[]) {
       service_lifetime_name = Utf8ToWide(argv[++index]);
       continue;
     }
+    if (argument == "--shared" && index + 1 < argc) {
+      shared_name = Utf8ToWide(argv[++index]);
+      continue;
+    }
+    if (argument == "--ready-event" && index + 1 < argc) {
+      ready_event_name = Utf8ToWide(argv[++index]);
+      continue;
+    }
+    if (argument == "--update-event" && index + 1 < argc) {
+      update_event_name = Utf8ToWide(argv[++index]);
+      continue;
+    }
   }
 
-  if (!run_helper && !run_secure_input_helper) {
+  if (!run_helper && !run_secure_input_helper &&
+      !run_privacy_uiaccess_overlay) {
     PrintUsage();
     return 0;
   }
@@ -2246,6 +2277,25 @@ int main(int argc, char* argv[]) {
       LOG_ERROR("OpenEventW failed for stop event, error={}", GetLastError());
       return 1;
     }
+  }
+
+  if (run_privacy_uiaccess_overlay) {
+    LOG_INFO(
+        "Privacy UIAccess overlay starting: pid={}, current_session_id={}, "
+        "expected_session_id={}",
+        GetCurrentProcessId(), current_session_id, expected_session_id);
+    crossdesk::PrivacyUiAccessOverlayArgs overlay_args;
+    overlay_args.expected_session_id = expected_session_id;
+    overlay_args.shared_name = shared_name;
+    overlay_args.stop_event_name = stop_event_name;
+    overlay_args.ready_event_name = ready_event_name;
+    overlay_args.update_event_name = update_event_name;
+    overlay_args.external_stop_event = stop_event;
+    const int exit_code = crossdesk::RunPrivacyUiAccessOverlay(overlay_args);
+    if (stop_event != nullptr) {
+      CloseHandle(stop_event);
+    }
+    return exit_code;
   }
 
   if (run_secure_input_helper) {

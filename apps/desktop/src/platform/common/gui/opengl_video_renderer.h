@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -33,6 +34,18 @@ public:
 #if defined(_WIN32)
   // Called with the window's GL context current, including idle repaints.
   void SetWindowMoving(bool moving);
+
+  // Windows D3D11 Flip Model DirectScanout hooks driven by SlintVideoPresenter.
+  void SetDirectScanoutAllowed(bool allowed) override;
+  bool IsDirectScanoutActive() const override;
+  void UpdateDirectScanoutStatsOverlay(
+      const DirectScanoutStatsOverlay &overlay) override;
+  bool AttachDirectScanoutHost(void *hwnd,
+                               std::function<void()> dirty_callback);
+  void DetachDirectScanoutHost();
+  void SyncDirectScanoutUi(bool window_visible);
+  bool HasDirectScanoutPendingUpdate() const;
+  RenderOutcome PollDirectScanoutOutcome(int *presented_frames);
 #endif
   void SetLowLatencyMode(bool enabled) override;
   bool IsReady() const override;

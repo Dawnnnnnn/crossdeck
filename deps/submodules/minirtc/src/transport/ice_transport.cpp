@@ -15,6 +15,7 @@
 #include <string_view>
 #include <thread>
 
+#include "bitrate_limits.h"
 #include "common.h"
 #include "log.h"
 #include "nice/punch.h"
@@ -719,8 +720,13 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
     ice_transport_controller_->ResetTransportClockOffset();
     const auto rtt_us =
         nice_agent_get_selected_rtt_us(agent, stream_id, component_id);
+    const bool host_lan_pair =
+        local->type == NICE_CANDIDATE_TYPE_HOST &&
+        remote->type == NICE_CANDIDATE_TYPE_HOST;
     ice_transport_controller_->SetRelayPath(
-        relay, rtt_us / 1000, NetworkOverheadBytes(*local, relay_protocol));
+        relay, NormalizeRttUsToMs(rtt_us),
+        NetworkOverheadBytes(*local, relay_protocol),
+        rtt_us > 0 ? static_cast<int64_t>(rtt_us) : 0, host_lan_pair);
   }
   if (ice_agent_) {
     RouteTier tier = RouteTier::P2P;

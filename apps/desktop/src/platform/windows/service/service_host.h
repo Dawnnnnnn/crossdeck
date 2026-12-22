@@ -18,6 +18,7 @@
 #include <thread>
 #include <unordered_set>
 
+#include "privacy_uiaccess_launcher.h"
 #include "unattended_policy.h"
 
 namespace crossdesk {
@@ -99,6 +100,13 @@ class CrossDeskServiceHost {
                                           bool relative);
   std::string SendSecureDesktopTextInput(DWORD client_session_id,
                                          const std::string& text);
+  void ReapServiceUpdateProcessLocked();
+  std::string HandleTriggerOfficialUpdate(const std::string& mirror_arg,
+                                          DWORD client_session_id,
+                                          HANDLE client_pipe);
+  std::string HandleServiceUpdateStatus();
+  std::string HandleServiceUpdateCancel();
+  std::string HandleServiceUpdateAckRestart();
 
   static void WINAPI ServiceMain(DWORD argc, LPWSTR* argv);
   static BOOL WINAPI ConsoleControlHandler(DWORD control_type);
@@ -196,6 +204,14 @@ class CrossDeskServiceHost {
   std::string secure_input_helper_last_error_;
   std::string secure_input_helper_interactive_stage_;
   std::string secure_input_helper_interactive_desktop_;
+
+  PrivacyUiAccessLauncher privacy_uiaccess_launcher_;
+  std::mutex service_update_mutex_;
+  HANDLE service_update_process_handle_ = nullptr;
+  DWORD service_update_process_id_ = 0;
+  DWORD service_update_exit_code_ = 0;
+  ULONGLONG service_update_last_trigger_tick_ = 0;
+  std::wstring service_update_job_dir_;
 
   static CrossDeskServiceHost* instance_;
 };

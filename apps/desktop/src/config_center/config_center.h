@@ -198,6 +198,7 @@ class ConfigCenter {
   int SetGameMouseAlwaysLock(bool enabled);
   int SetTrueColor444(bool enabled);
   int SetAutoMatchResolution(bool enabled);
+  int SetAllowRemoteUpdate(bool enabled);
   int SetFileTransferSavePath(const std::string& path);
 
   // read config
@@ -275,6 +276,9 @@ class ConfigCenter {
   bool IsTrueColor444Enabled() const { return true_color_444_.load(); }
   bool IsAutoMatchResolutionEnabled() const {
     return auto_match_resolution_.load();
+  }
+  bool IsAllowRemoteUpdateEnabled() const {
+    return allow_remote_update_.load();
   }
   std::string GetFileTransferSavePath() const;
 
@@ -368,6 +372,7 @@ class ConfigCenter {
   std::atomic<bool> game_mouse_always_lock_{false};
   std::atomic<bool> true_color_444_{false};
   std::atomic<bool> auto_match_resolution_{false};
+  std::atomic<bool> allow_remote_update_{true};
   std::string file_transfer_save_path_ = "";
 };
 }  // namespace crossdesk

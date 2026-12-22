@@ -7,6 +7,9 @@
 
 #include "filesystem_utf8.h"
 #include "rd_log.h"
+#if !defined(__OHOS__)
+#include "updater/update_core.h"
+#endif
 
 #ifdef _WIN32
 #include "interactive_desktop.h"
@@ -23,6 +26,23 @@ namespace {
 // Serialize native queries on transport threads with mode changes on the
 // application thread (EnumDisplaySettings also caches its enumeration).
 std::mutex native_display_resolution_mutex;
+
+DisplayDpiStatus MakeWireDisplayDpiStatus(
+    const DisplayDpiInfo &info, uint32_t request_id, bool accepted, bool failed,
+    const std::string &reason_override = {}) {
+  DisplayDpiStatus status{};
+  status.display_id = info.display_id;
+  status.display_key = info.display_key;
+  status.supported = info.IsAdjustable();
+  status.current_dpi_percent = info.current_percent;
+  status.recommended_dpi_percent = info.recommended_percent;
+  status.supported_dpi_scales = info.supported_scales;
+  status.request_id = request_id;
+  status.accepted = accepted;
+  status.failed = failed;
+  status.reason = !reason_override.empty() ? reason_override : info.reason;
+  return status;
+}
 } // namespace
 
 std::vector<DisplayResolutionInfo> GuiRuntime::QueryHostDisplayResolutions() {
@@ -68,6 +88,267 @@ void GuiRuntime::QueueAutoMatchResolutionCommand(
     auto_match_commands_.pop_front();
   }
   auto_match_commands_.push_back({id, events, command, epoch});
+}
+
+void GuiRuntime::QueueDisplayDpiCommand(const std::string &id,
+                                        PeerEventHandler *source,
+                                        const DisplayDpiCommand &command) {
+  const auto epoch = display_resolution_epoch_.load();
+  const auto events = ControllerEvents(id);
+  if (events.get() != source || !IsAuthorizedController(id) ||
+      UsesHostMirror(id)) {
+    return;
+  }
+  if (command.action == DisplayDpiCommandAction::set) {
+    std::shared_lock status_lock(connection_status_mutex_);
+    if (privacy_sessions_.IsNoScreenOnly(id)) return;
+  }
+  std::lock_guard lock(display_dpi_commands_mutex_);
+  if (display_dpi_commands_.size() >= kMaxDisplayResolutionCommands) {
+    display_dpi_commands_.pop_front();
+  }
+  display_dpi_commands_.push_back({id, events, command, epoch});
+}
+
+void GuiRuntime::ScheduleDisplayDpiAnnounce(const std::string &id) {
+  std::lock_guard lock(display_dpi_commands_mutex_);
+  if (id.empty()) {
+    pending_dpi_announce_controllers_.insert("*");
+  } else {
+    pending_dpi_announce_controllers_.insert(id);
+  }
+}
+
+void GuiRuntime::SendHostDisplayDpiStatus(const std::string &remote_id,
+                                          const DisplayDpiStatus &status) {
+  RemoteAction reply{};
+  reply.type = ControlType::display_dpi_status;
+  reply.display_dpi_st = status;
+  const auto message = reply.to_json();
+  if (message.empty()) return;
+  const int ret = SendControllerData(remote_id, message.data(), message.size(),
+                                     control_data_label_.c_str());
+  if (ret != 0) {
+    LOG_WARN("Display DPI status send failed: remote={} slot={} ret={}",
+             remote_id, status.display_id, ret);
+  }
+}
+
+GuiRuntime::HostRemoteUpdateCapabilities
+GuiRuntime::QueryHostRemoteUpdateCapabilities() const {
+  HostRemoteUpdateCapabilities caps{};
+  const bool allow_remote_update =
+      !config_center_ || config_center_->IsAllowRemoteUpdateEnabled();
+#if CROSSDESK_HAS_UPDATER && !defined(__OHOS__)
+  const auto native = updater::QueryRemoteUpdateCapability();
+  caps.current_version = updater::CurrentUpdateVersion();
+  caps.supported = native.supported && allow_remote_update;
+  caps.silent_capable = caps.supported && native.silent_capable;
+  caps.requires_local_auth = caps.supported && native.requires_local_auth;
+  caps.reason = !allow_remote_update ? "remote_update_disabled" : native.reason;
+#elif !defined(__OHOS__)
+  caps.supported = false;
+  caps.silent_capable = false;
+  caps.requires_local_auth = false;
+  caps.current_version = updater::CurrentUpdateVersion();
+  caps.reason = allow_remote_update ? "portable_build" : "remote_update_disabled";
+#else
+  caps.supported = false;
+  caps.silent_capable = false;
+  caps.requires_local_auth = false;
+  caps.current_version = CROSSDESK_VERSION;
+  caps.reason = allow_remote_update ? "unsupported_build" : "remote_update_disabled";
+#endif
+  return caps;
+}
+
+void GuiRuntime::QueueRemoteUpdateCommand(const std::string &id,
+                                          PeerEventHandler *source,
+                                          const RemoteUpdateCommand &command) {
+  const auto events = ControllerEvents(id);
+  if (events.get() != source || !IsAuthorizedController(id) ||
+      UsesHostMirror(id)) {
+    return;
+  }
+  {
+    std::shared_lock status_lock(connection_status_mutex_);
+    if (privacy_sessions_.IsNoScreenOnly(id)) {
+      RemoteUpdateStatus denied{};
+      denied.stage = RemoteUpdateStage::failed;
+      denied.request_id = command.request_id;
+      denied.reason = "unauthorized_session";
+      SendRemoteUpdateStatus(id, denied);
+      return;
+    }
+  }
+  std::lock_guard lock(remote_update_commands_mutex_);
+  if (remote_update_commands_.size() >= 8) {
+    remote_update_commands_.pop_front();
+  }
+  remote_update_commands_.push_back({id, events, command});
+}
+
+void GuiRuntime::SendRemoteUpdateStatus(const std::string &remote_id,
+                                        const RemoteUpdateStatus &status) {
+  RemoteAction reply{};
+  reply.type = ControlType::remote_update_status;
+  reply.remote_update_st = status;
+  const auto message = reply.to_json();
+  if (message.empty()) return;
+  const int ret = SendControllerData(remote_id, message.data(), message.size(),
+                                     control_data_label_.c_str());
+  if (ret != 0) {
+    LOG_WARN("Remote update status send failed: remote={} stage={} ret={}",
+             remote_id, RemoteUpdateStageName(status.stage), ret);
+  }
+}
+
+void GuiRuntime::RestoreHostDisplayDpi(bool force) {
+  const auto epoch = display_resolution_epoch_.load();
+  const bool disconnected = epoch != handled_display_dpi_epoch_;
+  if (!display_dpi_.IsInitialized() && !cache_path_.empty()) {
+    display_dpi_.Initialize(PathFromUtf8(cache_path_));
+  }
+  if (!display_dpi_.HasPendingRestore()) {
+    handled_display_dpi_epoch_ = epoch;
+    return;
+  }
+  const auto now = SDL_GetTicks();
+  if (!disconnected && !force &&
+      (now < next_display_dpi_restore_ || !ConnectedControllers().empty())) {
+    return;
+  }
+  next_display_dpi_restore_ = now + 2000;
+  handled_display_dpi_epoch_ = epoch;
+  const auto outcome = display_dpi_.RestoreAll();
+  if (outcome.restored_count > 0) {
+    LOG_INFO("Display DPI: restored={} skipped_local={} skipped_virtual={} pending={}",
+             outcome.restored_count, outcome.skipped_local_change_count,
+             outcome.skipped_virtual_removed_count, outcome.pending_count);
+    next_display_resolution_poll_ = 0;
+  } else if (!outcome.all_restored && (disconnected || force)) {
+    LOG_WARN("Display DPI: restore deferred/incomplete pending={} reason={}",
+             outcome.pending_count, outcome.reason);
+  }
+}
+
+void GuiRuntime::HandleDisplayDpiChanges() {
+  if (!display_dpi_.IsInitialized() && !cache_path_.empty()) {
+    display_dpi_.Initialize(PathFromUtf8(cache_path_));
+  }
+  if (!display_dpi_startup_recovered_ && display_dpi_.IsInitialized()) {
+    const auto now = SDL_GetTicks();
+    if (now >= next_display_dpi_restore_) {
+      const auto outcome = display_dpi_.RecoverOnStartup();
+      if (outcome.all_restored || !display_dpi_.HasPendingRestore()) {
+        display_dpi_startup_recovered_ = true;
+        if (outcome.restored_count > 0) {
+          LOG_INFO("Display DPI: startup crash recovery restored {} display(s)",
+                   outcome.restored_count);
+        }
+      } else {
+        next_display_dpi_restore_ = now + 2000;
+        LOG_WARN("Display DPI: startup recovery deferred pending={} reason={}",
+                 outcome.pending_count, outcome.reason);
+      }
+    }
+  }
+  RestoreHostDisplayDpi();
+
+  std::set<std::string> announce_targets;
+  {
+    std::lock_guard lock(display_dpi_commands_mutex_);
+    announce_targets.swap(pending_dpi_announce_controllers_);
+  }
+  if (!announce_targets.empty() && !stopping_) {
+    const bool broadcast = announce_targets.count("*") > 0;
+    const auto controllers = ConnectedControllers();
+    std::vector<std::string> targets;
+    for (const auto &id : controllers) {
+      if ((broadcast || announce_targets.count(id) > 0) &&
+          !UsesHostMirror(id) && IsAuthorizedController(id)) {
+        targets.push_back(id);
+      }
+    }
+    if (!targets.empty()) {
+      const auto displays = devices_.display_info_list();
+      const auto snapshots = display_dpi_.QueryAll(displays);
+      for (const auto &id : targets) {
+        for (const auto &info : snapshots) {
+          SendHostDisplayDpiStatus(
+              id, MakeWireDisplayDpiStatus(info, 0, true, false));
+        }
+      }
+    }
+  }
+
+  for (size_t budget = kMaxDisplayResolutionCommands; budget > 0; --budget) {
+    PendingDisplayDpiCommand item;
+    {
+      std::lock_guard lock(display_dpi_commands_mutex_);
+      if (display_dpi_commands_.empty()) break;
+      item = std::move(display_dpi_commands_.front());
+      display_dpi_commands_.pop_front();
+    }
+    const auto source = item.source.lock();
+    const bool active =
+        !stopping_ && item.epoch == display_resolution_epoch_.load() &&
+        source && source->IsActive() &&
+        source == ControllerEvents(item.remote_id) &&
+        IsAuthorizedController(item.remote_id) &&
+        !UsesHostMirror(item.remote_id);
+    if (!active) continue;
+
+    const auto displays = devices_.display_info_list();
+    if (item.command.action == DisplayDpiCommandAction::query) {
+      const auto info = display_dpi_.QueryDisplay(displays, item.command.display_id);
+      SendHostDisplayDpiStatus(
+          item.remote_id,
+          MakeWireDisplayDpiStatus(info, item.command.request_id, true, false));
+      continue;
+    }
+
+    if (unattended_host_ || !UserSessionFeaturesAvailable() ||
+        !DisplayDpiRuntime::PlatformSupportsRemoteDpi()) {
+      DisplayDpiStatus denied{};
+      denied.display_id = item.command.display_id;
+      denied.display_key = item.command.display_key;
+      denied.supported = false;
+      denied.request_id = item.command.request_id;
+      denied.accepted = false;
+      denied.failed = true;
+      denied.reason = "unsupported";
+      SendHostDisplayDpiStatus(item.remote_id, denied);
+      continue;
+    }
+
+    DisplayDpiChangeRequest req{};
+    req.display_id = item.command.display_id;
+    req.display_key = item.command.display_key;
+    req.target_dpi_percent = item.command.dpi_percent;
+    req.request_id = item.command.request_id;
+    const auto outcome = display_dpi_.Apply(displays, req);
+    const auto wire_status = MakeWireDisplayDpiStatus(
+        outcome.display_info, item.command.request_id, outcome.accepted,
+        !outcome.accepted, outcome.reason);
+    LOG_INFO("Display DPI: request={} slot={} target={}% accepted={} changed={} applied={}% reason={}",
+             req.request_id, req.display_id, req.target_dpi_percent,
+             outcome.accepted, outcome.changed, outcome.applied_percent,
+             outcome.reason);
+    SendHostDisplayDpiStatus(item.remote_id, wire_status);
+    if (outcome.changed) {
+      devices_.RequestDesktopKeyframe();
+      next_display_resolution_poll_ = 0;
+      const auto broadcast_status =
+          MakeWireDisplayDpiStatus(outcome.display_info, 0, true, false);
+      for (const auto &other_id : ConnectedControllers()) {
+        if (other_id != item.remote_id && !UsesHostMirror(other_id) &&
+            IsAuthorizedController(other_id)) {
+          SendHostDisplayDpiStatus(other_id, broadcast_status);
+        }
+      }
+    }
+  }
 }
 
 void GuiRuntime::BeginDisplayResolutionStartup(const std::string &id,
@@ -163,6 +444,7 @@ bool GuiRuntime::ApplyHostDisplayResolution(const DisplayResolutionChange &chang
 }
 
 void GuiRuntime::RestoreHostDisplayResolutions(bool force) {
+  RestoreHostDisplayDpi(force);
   const auto epoch = display_resolution_epoch_.load();
   const bool disconnected = epoch != handled_display_resolution_epoch_;
   if (display_resolution_restoration_.Empty()) {
@@ -351,6 +633,7 @@ void GuiRuntime::HandleAutoMatchResolutionChanges() {
                restored.reason);
       if (restored.restored) {
         next_display_resolution_poll_ = 0;
+        ScheduleDisplayDpiAnnounce("");
         devices_.RequestDesktopKeyframe();
       }
       send_status(item.remote_id, status);
@@ -390,6 +673,7 @@ void GuiRuntime::HandleAutoMatchResolutionChanges() {
         result.active_mode != AdaptiveMatchMode::kInactive) {
       auto_match_owner_remote_id_ = item.remote_id;
       next_display_resolution_poll_ = 0;
+      ScheduleDisplayDpiAnnounce("");
       devices_.RequestDesktopKeyframe();
     }
     LOG_INFO("Auto-match resolution: request={} target={}x{} status={} mode={} applied={}x{} reason={}",
@@ -454,6 +738,7 @@ void GuiRuntime::HandleAutoMatchResolutionChanges() {
 
 void GuiRuntime::HandleDisplayResolutionChanges() {
   HandleAutoMatchResolutionChanges();
+  HandleDisplayDpiChanges();
   // Recover before a fast reconnect can establish a new baseline. The
   // unattended host uses its own cache and may start on the lock screen.
   bool startup_recovery = false;
@@ -643,6 +928,7 @@ void GuiRuntime::HandleDisplayResolutionChanges() {
     if (IsAuthorizedController(id))
       SendHostInformation(id, message);
   }
+  ScheduleDisplayDpiAnnounce("");
 }
 
 } // namespace crossdesk
