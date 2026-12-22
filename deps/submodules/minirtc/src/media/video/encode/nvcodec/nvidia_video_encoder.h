@@ -11,6 +11,7 @@
 #include "av1_temporal_unit.h"
 #include "log.h"
 #include "media_codec.h"
+#include "nvidia_desktop_rate_policy.h"
 #include "nvcodec_common.h"
 
 namespace minirtc {
@@ -99,7 +100,8 @@ class NvidiaVideoEncoder : public MediaCodec {
  private:
   int EncodeHardware(const RawFrame& frame,
                      const std::function<int(const EncodedFrame&)>& callback);
-  int InitBackend(const MediaCodecConfig& config, bool use_directx);
+  int InitBackend(const MediaCodecConfig& config, bool use_directx,
+                  bool allow_single_pass_aq = true);
   int ReconfigureRate(uint32_t bitrate, uint32_t fps, uint32_t max_delta_qp);
   bool UsesDesktopFrameBudget() const;
   void UpdateDesktopDetail(const RawFrame& frame, bool key_frame);
@@ -142,10 +144,10 @@ class NvidiaVideoEncoder : public MediaCodec {
   uint32_t max_bitrate_ = kDefaultMaxEncoderBitrateBps;
   uint32_t max_fps_ = 60;
   uint32_t admission_fps_ = 60;
-  static constexpr uint32_t kMotionDeltaQp = 46;
+  static constexpr uint32_t kMotionDeltaQp = kDesktopMotionDeltaQp;
   uint32_t max_delta_qp_ = kMotionDeltaQp;
-  int64_t last_input_ms_ = -1;
-  std::optional<uint64_t> idle_signature_;
+  NvidiaDesktopDetailState detail_state_;
+  bool single_pass_aq_supported_ = true;
   MediaCodecConfig initial_config_;
   NvEncoder* encoder_ = nullptr;
   std::shared_ptr<MediaCodec> fallback_;  // Published to the stats thread.
