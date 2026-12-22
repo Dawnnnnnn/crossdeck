@@ -1,6 +1,10 @@
 {
   "zh-CN": [
-    "1.7.13-21 更新内容",
+    "1.7.13-22 更新内容",
+    "彻底修复全屏游戏模式下鼠标速度过快、飘移且不跟手的问题：Windows 被控端对相对鼠标注入实现精准分流（隐藏光标/锁指针 3D 游戏直通原始相对位移，可见光标的桌面、菜单及 2D/MOBA 场景改为 1:1 线性推进并尊重 ClipCursor 与多屏边界，彻底绕过 Windows 指针速度与「提高指针精确度」二次加速）；macOS 控制端在已授输入监控权限时通过原生 Raw HID 直接读取无加速硬件鼠标位移（触控板或未授权时无缝回退）；游戏模式发包节奏提速至 500 Hz（2 ms），新增独立的「游戏鼠标灵敏度」设置与普通模式彻底解耦，并加入 macOS Direct-to-Display 450 ms 光标闪烁防抖。",
+    "全面升级全屏放大画面清晰度（macOS Metal + Windows/Linux OpenGL）：macOS Metal 解除非直出全屏放大时的 1.0 倍分辨率封顶，直接以物理显示分辨率渲染以消除 WindowServer 二次拉伸模糊，并将放大着色器升级为 5-tap Catmull-Rom Bicubic 亮度放大 + 自适应对比度锐化（CAS），1:1 原生显示保持零干预；Windows/Linux OpenGL 同步为 NV12 与 D3D11 共享 RGB 放大路径补齐单遍 Bicubic + CAS 锐化。",
+    "大幅提升 Windows NVIDIA NVENC（H.265 / H.264）桌面编码清晰度：60 fps 及以下桌面流将 H.265 提升至 Preset P2 并启用轻量 Spatial AQ（支持老驱动自动回退）；收紧 1080p / 1440p 关键帧 QP 上限并放宽桌面 VBV 缓冲至 2 帧；为 H.265 补齐低频滚动文字恢复，同时将静止画面精修下限由 QP 36 下探至 QP 24 并兼容 DXGI 零拷贝多槽轮转，让全屏文字与界面边缘迅速收敛到接近真机的锐利效果。",
+    "1.7.13-21 历史更新",
     "控制栏新增被控端外放声音远程开关（桌面端与 Android 端同步支持）：桌面端远程控制栏音量按钮升级为紧凑音频菜单（不增加工具栏宽度），支持分别控制「接收远程声音」与「被控端外放声音」，Android 端悬浮控制菜单同步新增「被控端声音」切换；被控端采用会话级覆盖并严格遵循只读与权限校验，断开最后一位控制端时自动恢复被控端原始外放状态，旧版被控端无缝保持原有体验。",
     "深度根治端到端音频延迟并新增双端音频延迟分段诊断日志：Windows 端系统音频采集升级为原生直连低延迟 WASAPI Loopback（显式禁用硬件卸载、启用 Pro Audio 实时线程优先级并即时排空陈旧积压，保留回退路径）；修复静音断流后音频 RTP 时间戳漂移导致的音画基准失准；按直连低 RTT 动态收紧音频抖动缓冲上限与排空速率；将播放预缓冲对齐 10 ms Opus 帧节拍（11 ms 起步消除开播假欠载），并改用视频 P50 中位数延迟驱动音画同步、收紧音频等画面上限至 20 ms 以防视频毛刺拖慢声音；双端新增 5 秒周期性音频延迟诊断日志便于精确定位各环节耗时。",
     "1.7.13-20 历史更新",
@@ -81,7 +85,11 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-21",
+    "What’s New in 1.7.13-22",
+    "Fixed overly fast, floaty mouse behavior in fullscreen Game Mode: Windows hosts now route relative mouse input smartly (raw MOUSEEVENTF_MOVE passthrough for hidden/locked 3D game pointers, and 1:1 linear positioning honoring ClipCursor and multi-monitor bounds for visible desktop, menu, and 2D/MOBA cursors to completely bypass Windows pointer speed and Enhance Pointer Precision double-acceleration); macOS controllers read unaccelerated hardware mouse deltas via native Raw HID when Input Monitoring is already granted (seamlessly falling back for trackpads without prompting); increased game-mode input cadence to 500 Hz (2 ms), added an independent Game Mouse Sensitivity slider decoupled from normal pointer sensitivity, and added 450 ms hysteresis to prevent macOS Direct-to-Display cursor flicker.",
+    "Upgraded fullscreen upscaling sharpness across macOS Metal and Windows/Linux OpenGL: removed the 1.0x drawable size cap on macOS Metal during non-direct-scanout enlargement so scaling renders directly at physical display resolution without WindowServer double-bilinear blur, upgraded the upscaling shader to 5-tap Catmull-Rom Bicubic luma interpolation with Contrast Adaptive Sharpening (CAS) while leaving 1:1 native output untouched, and brought matching single-pass Bicubic + CAS upscaling to OpenGL for both NV12 and D3D11-shared RGB textures.",
+    "Improved Windows NVIDIA NVENC (H.265 / H.264) desktop clarity: promoted H.265 desktop streams at <= 60 fps to Preset P2 with lightweight Spatial AQ (plus automatic single-retry fallback), tightened 1080p/1440p intra QP ceilings and relaxed desktop VBV to 2 frame intervals, extended low-frequency text recovery to H.265, and lowered static-screen refinement from QP 36 down to QP 24 with DXGI multi-slot zero-copy awareness so fullscreen text converges rapidly to crisp native-like edges.",
+    "Earlier in 1.7.13-21",
     "Added remote host speaker mute control in the session toolbar (Desktop & Android): the desktop toolbar audio button now opens a compact audio popover menu (without widening the toolbar) to toggle both local remote-audio playback and host local speaker output independently, and the Android floating control menu adds a matching host-audio toggle. Host-side changes use session-scoped overrides with authorization and view-only guards, automatically restore the host's original speaker state when the last controller disconnects, and gracefully fall back on older hosts.",
     "Eliminated hidden end-to-end audio latency sources and added per-stage audio latency diagnostics: switched Windows system audio capture to a native low-latency WASAPI Loopback path (explicitly disabling hardware audio offloading, enabling Pro Audio MMCSS thread priority, and draining stale wake backlogs while keeping a safe fallback); fixed audio RTP timestamp drift after silence gaps so RTCP SR A/V sync stays locked; tightened AudioJitterBuffer hold and decay bounds on low-RTT direct links; aligned playout prebuffering to 11 ms to eliminate initial 10 ms Opus cadence underruns; fed median (P50) video latency into A/V sync with a 20 ms slowdown cap so single-frame video spikes never bloat audio queues; and added 5-second periodic sender/receiver audio latency logs.",
     "Earlier in 1.7.13-20",
@@ -162,7 +170,11 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-21 更新內容",
+    "1.7.13-22 更新內容",
+    "徹底修復全螢幕遊戲模式下滑鼠速度過快且不跟手的問題：Windows 被控端對相對滑鼠注入精準分流（隱藏游標/鎖指標 3D 遊戲直通原始位移，可見游標的桌面、選單與 2D 場景改為 1:1 線性推進並遵循 ClipCursor 與多螢幕邊界，繞過 Windows 指標加速）；macOS 控制端於已授權輸入監控時透過原生 Raw HID 讀取無加速硬體位移（觸控板無縫回退）；遊戲模式發送頻率提升至 500 Hz（2 ms），新增獨立的「遊戲滑鼠靈敏度」設定並加入 macOS Direct-to-Display 450 ms 游標防抖。",
+    "全面升級全螢幕放大畫面清晰度（macOS Metal + Windows/Linux OpenGL）：macOS Metal 解除非直出全螢幕放大時的 1.0 倍尺寸上限，改以實體顯示解析度直接渲染消除二次雙線性模糊，並將放大著色器升級為 5-tap Catmull-Rom Bicubic 亮度放大與自適應對比度銳化（CAS），1:1 原生解析度零干預；Windows/Linux OpenGL 同步為 NV12 與 D3D11 共享 RGB 放大路徑補齊 Bicubic + CAS 銳化。",
+    "大幅提升 Windows NVIDIA NVENC（H.265 / H.264）桌面編碼清晰度：60 fps 以下桌面串流將 H.265 提升至 Preset P2 並啟用輕量 Spatial AQ（含自動安全回退）；收緊 1080p / 1440p 關鍵幀 QP 上限並放寬桌面 VBV 緩衝至 2 幀；為 H.265 補齊低頻文字恢復，將靜止畫面精修下限由 QP 36 下探至 QP 24 且相容 DXGI 多槽零拷貝輪轉。",
+    "1.7.13-21 歷史更新",
     "控制列新增被控端外放聲音遠端開關（桌面端與 Android 端同步支援）：桌面端控制列音量按鈕升級為緊湊音訊選單（不增加工具列寬度），可分別切換「接收遠端聲音」與「被控端外放聲音」，Android 端懸浮控制選單同步新增「被控端聲音」切換；被控端採工作階段層級覆寫並嚴格遵守唯讀與權限校驗，最後一位控制端斷線時自動還原原本外放狀態。",
     "深度降低端到端音訊延遲並新增雙端分段延遲診斷日誌：Windows 端系統音訊擷取改用原生直連低延遲 WASAPI Loopback（明確停用硬體卸載、啟用 Pro Audio 即時優先級並即時排空積壓）；修復靜音斷流後音訊 RTP 時間戳漂移；依低 RTT 直連收緊音訊抖動緩衝與回落速度；將預緩衝對齊 11 ms 消除開播假欠載，並改用視訊 P50 中位數延遲驅動音畫同步、收緊音訊等待視訊上限至 20 ms。",
     "1.7.13-20 歷史更新",
@@ -243,7 +255,11 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-21",
+    "Что нового в версии 1.7.13-22",
+    "Исправлена слишком высокая и непредсказуемая скорость мыши в полноэкранном игровом режиме: Windows-хост теперь разделяет скрытый/захваченный 3D-курсор (прямой raw-ввод) и видимый курсор рабочего стола/меню (линейный сдвиг 1:1 в обход ускорения Windows EPP с учётом ClipCursor); на macOS при наличии разрешения Input Monitoring используются неискажённые аппаратные Raw HID дельты (с прозрачным откатом для трекпада); частота отправки повышена до 500 Гц (2 мс), добавлена отдельная настройка «Чувствительность игровой мыши» и гистерезис 450 мс для macOS Direct-to-Display.",
+    "Повышена чёткость при полноэкранном масштабировании в macOS Metal и Windows/Linux OpenGL: снято ограничение размера drawable 1.0x на macOS Metal для исключения двойного размытия композитором, а шейдеры увеличения на Metal и OpenGL (NV12 и D3D11 RGB) переведены на 5-tap Catmull-Rom Bicubic с адаптивной резкостью CAS (при 1:1 изображение не изменяется).",
+    "Улучшено качество текста при кодировании рабочего стола через Windows NVIDIA NVENC (H.265 / H.264): H.265 при <= 60 к/с переведён на Preset P2 с лёгким Spatial AQ (и безопасным откатом), снижен потолок Intra QP для 1080p/1440p, буфер VBV расширен до 2 кадров, а доводка статичного текста углублена с QP 36 до QP 24 с поддержкой DXGI zero-copy.",
+    "Ранее в 1.7.13-21",
     "Добавлено удалённое управление воспроизведением звука на управляемом устройстве с панели управления (ПК и Android): кнопка звука на панели ПК открывает компактное меню с раздельным управлением приёмом звука и динамиками хоста, а в мобильном меню Android появился аналогичный переключатель. Изменение действует на уровне сессии с проверкой прав и режима только просмотра и автоматически восстанавливает исходное состояние звука хоста после отключения последнего контроллера.",
     "Устранены скрытые источники сквозной задержки звука и добавлена покаскадная диагностика задержки: на Windows внедрён нативный низколатентный захват WASAPI Loopback без аппаратной разгрузки и с приоритетом Pro Audio; исправлен дрейф RTP-меток звука после пауз тишины; сокращены лимиты джиттер-буфера на прямых LAN-соединениях; стартовый предбуфер выровнен до 11 мс под шаг фреймов Opus, а синхронизация звука и видео переведена на медианную задержку P50 с ограничением замедления до 20 мс.",
     "Ранее в 1.7.13-20",
@@ -324,6 +340,10 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-22 の更新内容",
+    "全画面ゲームモードでマウス速度が速すぎる・追従しにくい問題を修正：Windows ホスト側で非表示/ロック中の 3D ゲーム用カーソルは生移動をそのまま通し、デスクトップやメニュー等の表示カーソルは Windows ポインター精度（EPP）二重加速を回避する 1:1 線形移動へ切替（ClipCursor・マルチモニター対応）。macOS クライアントは入力監視許可済みの場合に Raw HID で未加速デルタを取得（トラックパッドは自動フォールバック）。送信間隔を 500 Hz（2 ms）に短縮し、独立した「ゲームマウス感度」と macOS Direct-to-Display の 450 ms ちらつき防止を追加しました。",
+    "全画面拡大時の画質を macOS Metal と Windows/Linux OpenGL の両方で大幅改善：macOS Metal の非直出拡大時における 1.0 倍描画サイズ上限を撤廃して物理解像度で直接描画し、WindowServer による二重ぼやけを解消。Metal と OpenGL（NV12 / D3D11 RGB）の拡大処理に 5-tap Catmull-Rom Bicubic 補間と適応型コントラスト鮮鋭化（CAS）を導入しました（1:1 等倍時は無加工）。",
+    "Windows NVIDIA NVENC（H.265 / H.264）のデスクトップ文字鮮明度を強化：60 fps 以下の H.265 を Preset P2 に引き上げて軽量 Spatial AQ（安全フォールバック付き）を有効化し、1080p/1440p の Intra QP 上限引き締めと 2 フレーム VBV を適用。H.265 でも低頻度テキスト復元を有効にし、静止画面の精細化下限を QP 36 から QP 24 へ引き下げました。",
     "1.7.13-21 の更新内容",
     "ツールバーから操作先デバイスのスピーカー出力を遠隔でオン／オフできる機能を追加（デスクトップ・Android 対応）：デスクトップ版ツールバーの音量ボタンをコンパクトなオーディオメニューに刷新し、「リモート音声の受信」と「操作先スピーカー出力」を個別に切り替え可能にしました（Android 版の操作メニューにも対応）。セッション単位の一時上書きとして動作し、最後の操作端末が切断すると元の設定へ自動復元されます。",
     "エンドツーエンドの音声遅延要因を徹底解消し、段階別の遅延診断ログを追加：Windows のシステム音声取得をネイティブ低遅延 WASAPI Loopback へ移行（ハードウェアオフロードを明示的に無効化し Pro Audio 優先度と遅延滞留の即時排出を実装）；無音区間後の RTP タイムスタンプずれを修正；低 RTT 直結時のジッターバッファ上限を短縮；11 ms プリバッファ整合と映像 P50 中央値による A/V 同期（最大 20 ms 上限）で映像スパイクによる音声遅延膨張を防止しました。",
@@ -405,7 +425,11 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-21 업데이트 내용",
+    "1.7.13-22 업데이트 내용",
+    "전체 화면 게임 모드에서 마우스 속도가 지나치게 빠르고 이질적인 문제를 해결했습니다: Windows 호스트에서 숨김/고정 3D 게임 커서는 원시 상대 이동을 그대로 전달하고, 바탕화면·메뉴 등 표시 커서는 Windows 포인터 정밀도(EPP) 이중 가속을 우회하는 1:1 선형 이동으로 처리합니다(ClipCursor 및 다중 모니터 경계 준수). macOS에서는 입력 모니터링 권한이 있는 경우 Raw HID 비가속 하드웨어 델타를 직접 수집하며(트랙패드는 자동 폴백), 500 Hz(2 ms) 전송 주기와 별도의 '게임 마우스 감도' 설정 및 Direct-to-Display 450 ms 깜박임 방지를 추가했습니다.",
+    "macOS Metal 및 Windows/Linux OpenGL 전체 화면 확대 선명도를 대폭 개선했습니다: macOS Metal 비직접 출력 확대 시 1.0배 드로어블 상한을 해제해 물리 해상도로 직접 렌더링하여 이중 블러를 제거했고, Metal 및 OpenGL(NV12/D3D11 RGB) 확대 경로에 5-tap Catmull-Rom Bicubic 보간과 CAS 적응형 선명화를 적용했습니다(1:1 원본 배율은 무간섭).",
+    "Windows NVIDIA NVENC(H.265 / H.264) 데스크톱 텍스트 화질을 향상했습니다: 60 fps 이하 H.265를 Preset P2로 올리고 경량 Spatial AQ(자동 안전 폴백 포함)를 활성화했으며, 1080p/1440p Intra QP 상한 강화, 2프레임 VBV 완화, H.265 저빈도 텍스트 복원 및 정지 화면 정밀화 하한 QP 36 → QP 24 하향을 적용했습니다.",
+    "1.7.13-21 이전 업데이트",
     "제어 막대에서 원격 기기 스피커 출력을 켜고 끌 수 있는 기능 추가(데스크톱 및 Android 지원): 데스크톱 제어 막대의 오디오 버튼이 툴바 너비를 늘리지 않는 컴팩트 메뉴로 업그레이드되어 원격 소리 수신과 원격 기기 스피커 출력을 각각 제어할 수 있으며, Android 제어 메뉴에도 동일 토글이 추가되었습니다. 세션 단위로만 적용되며 마지막 제어 기기 연결 해제 시 원래 상태로 자동 복원됩니다.",
     "종단 간 오디오 지연의 숨은 원인을 제거하고 구간별 지연 진단 로그 추가: Windows 시스템 오디오 캡처를 네이티브 저지연 WASAPI Loopback으로 전환(하드웨어 오프로딩 비활성화, Pro Audio 실시간 우선순위, 적체 즉시 배출); 무음 구간 이후 오디오 RTP 타임스탬프 드리프트 수정; 저지연 직접 연결의 지터 버퍼 상한 축소; 11 ms 프리버퍼 정렬 및 비디오 P50 중앙값 기반 A/V 동기화(최대 20 ms 상한)로 단일 프레임 스파이크에 의한 오디오 지연 누적을 방지했습니다.",
     "1.7.13-20 이전 업데이트",
@@ -486,7 +510,11 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-21",
+    "Neuerungen in 1.7.13-22",
+    "Übermäßig schnelle und schwammige Maussteuerung im Vollbild-Spielmodus behoben: Windows-Hosts leiten versteckte/gesperrte 3D-Spielzeiger direkt als Rohbewegung durch und bewegen sichtbare Desktop-/Menü-Cursor linear im Verhältnis 1:1 unter Umgehung der Windows-Zeigerbeschleunigung (EPP) inklusive ClipCursor- und Multi-Monitor-Grenzen. macOS-Clients lesen bei erteilter Eingabeüberwachung unbeschleunigte Hardware-Mausdeltas per nativem Raw HID (mit automatischem Trackpad-Fallback); die Abtastrate wurde auf 500 Hz (2 ms) erhöht, ein eigener Regler „Spielmaus-Empfindlichkeit“ hinzugefügt und macOS Direct-to-Display gegen 450-ms-Cursorflackern stabilisiert.",
+    "Vollbild-Skalierungsschärfe unter macOS Metal und Windows/Linux OpenGL verbessert: Die 1,0x-Drawable-Grenze beim Vergrößern ohne Direct-Scanout unter macOS Metal wurde aufgehoben, um doppelte Compositor-Unschärfe zu vermeiden; sowohl Metal als auch OpenGL (NV12 und D3D11-RGB) nutzen nun 5-Tap Catmull-Rom Bicubic mit adaptiver Kontrastschärfung (CAS), während 1:1-Darstellung unverändert bleibt.",
+    "Textschärfe bei Windows NVIDIA NVENC (H.265 / H.264) gesteigert: H.265-Desktop-Streams bis 60 fps nutzen jetzt Preset P2 mit leichtem Spatial AQ (inkl. automatischem Fallback), strafferem Intra-QP für 1080p/1440p, 2-Frame-VBV, Text-Wiederherstellung auch für H.265 sowie tieferer Standbild-Verfeinerung bis QP 24 (zuvor QP 36).",
+    "Früher in 1.7.13-21",
     "Fernsteuerung der Lautsprecherausgabe auf dem Host direkt über die Steuerleiste (Desktop & Android): Die Audio-Schaltfläche auf dem Desktop öffnet nun ein kompaktes Audio-Menü (ohne die Leiste zu verbreitern) zum getrennten Umschalten von lokalem Empfang und Host-Lautsprechern; Android erhält denselben Schalter im Steuerungsmenü. Änderungen gelten nur für die Sitzung und stellen den ursprünglichen Zustand beim Trennen automatisch wieder her.",
     "Versteckte Quellen für Audio-Latenz beseitigt und mehrstufige Audio-Latenzdiagnose ergänzt: Native Low-Latency-WASAPI-Loopback-Erfassung unter Windows (ohne Hardware-Offloading, mit Pro-Audio-Priorität und sofortigem Abbau alter Rückstände), Korrektur der Audio-RTP-Zeitstempel nach Stillepausen, straffere Jitter-Buffer-Grenzen bei Low-RTT-Direktverbindungen, 11-ms-Vorlaufpuffer gegen Start-Underruns sowie P50-Median-A/V-Synchronisation mit 20-ms-Obergrenze.",
     "Früher in 1.7.13-20",
@@ -567,7 +595,11 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de 1.7.13-21",
+    "Nouveautés de la 1.7.13-22",
+    "Correction de la souris trop rapide et flottante en mode Jeu plein écran : les hôtes Windows transmettent désormais directement les déplacements bruts aux jeux 3D à curseur masqué/verrouillé, tout en utilisant un déplacement linéaire 1:1 contournant la double accélération Windows (EPP) et respectant ClipCursor pour les curseurs visibles ; sur macOS, les déplacements matériels non accélérés sont lus via Raw HID lorsque la surveillance d’entrée est autorisée (repli transparent pour trackpad). La cadence passe à 500 Hz (2 ms) avec un réglage indépendant « Sensibilité souris jeu » et un anti-scintillement de 450 ms pour macOS Direct-to-Display.",
+    "Netteté nettement améliorée lors de l’agrandissement plein écran sur macOS Metal et Windows/Linux OpenGL : suppression du plafond 1,0x du drawable sur macOS Metal hors scanout direct afin d’éliminer le double flou bilinéaire, et passage au filtrage bicubique Catmull-Rom 5-tap avec accentuation adaptative du contraste (CAS) sur Metal et OpenGL (NV12 et RGB D3D11), sans altérer l’affichage natif 1:1.",
+    "Qualité du texte améliorée sous Windows NVIDIA NVENC (H.265 / H.264) : passage du H.265 <= 60 ips au préréglage P2 avec Spatial AQ léger (repli automatique sûr), plafond Intra QP resserré en 1080p/1440p, tampon VBV à 2 images, récupération de texte étendue au H.265 et affinage statique abaissé de QP 36 à QP 24.",
+    "Précédemment dans 1.7.13-21",
     "Ajout du contrôle à distance de la sortie audio de l’hôte depuis la barre de contrôle (ordinateur et Android) : le bouton audio ouvre un menu compact (sans élargir la barre) permettant d’activer ou de couper séparément l’audio reçu et les haut-parleurs de l’hôte, avec un réglage équivalent dans le menu Android. Le réglage est limité à la session et rétablit automatiquement l’état initial de l’hôte à la déconnexion.",
     "Réduction approfondie de la latence audio de bout en bout et ajout de journaux de diagnostic par étape : capture système Windows via WASAPI Loopback natif basse latence (déchargement matériel désactivé, priorité Pro Audio et vidage immédiat des retards), correction de la dérive des horodatages RTP audio après un silence, réduction des bornes du tampon de gigue sur lien direct à faible RTT, pré-tampon aligné à 11 ms et synchronisation A/V basée sur la médiane P50 vidéo plafonnée à 20 ms.",
     "Précédemment dans 1.7.13-20",
@@ -648,7 +680,11 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-21",
+    "Novedades de la versión 1.7.13-22",
+    "Se corrigió la velocidad excesiva e imprecisa del ratón en el modo de juego a pantalla completa: los hosts Windows ahora envían movimiento bruto directo cuando el cursor 3D está oculto o bloqueado y aplican desplazamiento lineal 1:1 evitando la doble aceleración de Windows (EPP) con soporte para ClipCursor cuando el cursor es visible; en macOS se leen deltas de hardware sin aceleración mediante Raw HID si ya hay permiso de monitorización de entrada (con respaldo automático para trackpad). La cadencia sube a 500 Hz (2 ms), se añade «Sensibilidad del ratón en juego» independiente y un filtro antirebote de 450 ms para Direct-to-Display en macOS.",
+    "Mayor nitidez al ampliar a pantalla completa en macOS Metal y Windows/Linux OpenGL: se eliminó el límite de tamaño 1,0x en macOS Metal fuera de scanout directo para evitar el doble desenfoque del compositor, y tanto Metal como OpenGL (NV12 y RGB D3D11) aplican ahora escalado bicúbico Catmull-Rom de 5 muestras con enfoque adaptativo CAS (sin alterar la escala nativa 1:1).",
+    "Mejor claridad de texto con Windows NVIDIA NVENC (H.265 / H.264): H.265 a <= 60 fps sube al preajuste P2 con Spatial AQ ligero (con respaldo seguro), se ajusta el límite Intra QP en 1080p/1440p, se amplía el VBV de escritorio a 2 fotogramas, se extiende la recuperación de texto a H.265 y el refinado estático baja de QP 36 a QP 24.",
+    "Anteriormente en 1.7.13-21",
     "Control remoto del sonido local del equipo controlado desde la barra de control (escritorio y Android): el botón de audio en escritorio abre un menú compacto (sin ensanchar la barra) para alternar por separado la recepción de audio y los altavoces del equipo controlado, con el mismo ajuste en el menú flotante de Android. El cambio es temporal por sesión y restaura automáticamente el estado original al desconectar el último controlador.",
     "Eliminación de fuentes ocultas de latencia de audio y diagnóstico periódico por etapas: captura nativa WASAPI Loopback de baja latencia en Windows (sin descarga por hardware, prioridad Pro Audio y drenaje inmediato de retrasos), corrección de la deriva de marcas RTP de audio tras silencios, límites más estrictos del búfer de jitter en conexiones directas de bajo RTT, prebúfer alineado a 11 ms y sincronización A/V con mediana P50 de vídeo limitada a 20 ms.",
     "Anteriormente en 1.7.13-20",
@@ -729,7 +765,11 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-21",
+    "Novidades da versão 1.7.13-22",
+    "Corrigido o mouse rápido demais e impreciso no modo de jogo em tela cheia: hosts Windows agora enviam delta bruto direto quando o cursor 3D está oculto/travado e usam movimento linear 1:1 ignorando a dupla aceleração do Windows (EPP) com respeito a ClipCursor para cursores visíveis; no macOS, deltas de hardware sem aceleração são lidos via Raw HID quando o Monitoramento de Entrada já está autorizado (com fallback automático para trackpad). A taxa subiu para 500 Hz (2 ms), com ajuste independente de «Sensibilidade do mouse no jogo» e histerese de 450 ms no macOS Direct-to-Display.",
+    "Nitidez aprimorada ao ampliar em tela cheia no macOS Metal e Windows/Linux OpenGL: removido o limite 1,0x do drawable no macOS Metal fora de scanout direto para eliminar o desfoque duplo do compositor, e atualizado o escalonamento em Metal e OpenGL (NV12 e RGB D3D11) para Catmull-Rom Bicubic 5-tap com nitidez adaptativa CAS (mantendo 1:1 intacto).",
+    "Mais clareza de texto no Windows NVIDIA NVENC (H.265 / H.264): H.265 em <= 60 fps promovido para Preset P2 com Spatial AQ leve (com fallback automático), limite Intra QP reduzido em 1080p/1440p, VBV ajustado para 2 quadros, recuperação de texto estendida ao H.265 e refinamento estático aprofundado de QP 36 para QP 24.",
+    "Anteriormente na versão 1.7.13-21",
     "Controle remoto da saída de som do host diretamente na barra de controle (Desktop e Android): o botão de áudio no desktop abre um menu compacto (sem alargar a barra) para alternar separadamente o áudio recebido e os alto-falantes do host, com o mesmo controle no menu do Android. A alteração vale apenas durante a sessão e restaura automaticamente o estado original do host ao desconectar.",
     "Eliminação de fontes ocultas de latência de áudio e diagnóstico periódico por etapa: captura nativa WASAPI Loopback de baixa latência no Windows (desativando hardware offloading, com prioridade Pro Audio e descarte de atrasos acumulados), correção de deriva nos timestamps RTP após silêncio, limites reduzidos no buffer de jitter em conexões diretas de baixo RTT, pré-buffer de 11 ms e sincronização A/V baseada na mediana P50 de vídeo com teto de 20 ms.",
     "Anteriormente na versão 1.7.13-20",
@@ -810,7 +850,11 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-21 sürümündeki yenilikler",
+    "1.7.13-22 sürümündeki yenilikler",
+    "Tam ekran Oyun Modunda farenin aşırı hızlı ve kontrolsüz olması düzeltildi: Windows ana bilgisayarlar gizli/kilitli 3B oyun imleçleri için ham hareketi doğrudan iletirken, masaüstü ve menüdeki görünür imleçlerde Windows EPP çift hızlanmasını atlayan 1:1 doğrusal konumlandırma uygular (ClipCursor ve çoklu ekran uyumlu). macOS istemciler Giriş İzleme izni varsa Raw HID üzerinden hızlanmasız donanım hareketi okur (izleme dörtgeni için otomatik geri dönüş); gönderim sıklığı 500 Hz (2 ms) yapıldı, bağımsız «Oyun faresi hassasiyeti» ayarı ve macOS Direct-to-Display 450 ms titreşim önleme eklendi.",
+    "macOS Metal ve Windows/Linux OpenGL için tam ekran büyütme netliği yükseltildi: macOS Metal’de doğrudan tarama dışındaki büyütmelerde 1.0x çizim boyutu sınırı kaldırılarak çift bulanıklık giderildi; Metal ve OpenGL (NV12 ve D3D11 RGB) büyütme yollarına 5-tap Catmull-Rom Bicubic ve uyarlanabilir CAS keskinleştirme eklendi (1:1 doğal çözünürlük korunur).",
+    "Windows NVIDIA NVENC (H.265 / H.264) masaüstü metin keskinliği iyileştirildi: <= 60 fps H.265 akışları Preset P2 ve hafif Spatial AQ (güvenli geri dönüşlü) düzeyine çıkarıldı; 1080p/1440p Intra QP üst sınırı sıkılaştırıldı, VBV 2 kareye çıkarıldı, H.265 düşük frekanslı metin kurtarma eklendi ve durağan ekran iyileştirme tabanı QP 36’dan QP 24’e düşürüldü.",
+    "1.7.13-21 önceki değişiklikler",
     "Kontrol çubuğundan uzak bilgisayar hoparlör sesini açıp kapatma eklendi (Masaüstü ve Android): Masaüstü kontrol çubuğundaki ses düğmesi artık araç çubuğunu genişletmeden kompakt bir ses menüsü açarak uzak ses alımını ve kontrol edilen cihaz hoparlörünü ayrı ayrı yönetmenizi sağlar; Android kontrol menüsüne de aynı seçenek eklendi. Değişiklik yalnızca oturum süresince geçerlidir ve son bağlantı kapandığında uzak cihazın özgün ses durumu otomatik geri yüklenir.",
     "Uçtan uca ses gecikmesinin gizli nedenleri giderildi ve aşamalı gecikme tanılama günlükleri eklendi: Windows sistem sesi yakalama yerel düşük gecikmeli WASAPI Loopback yoluna geçirildi (donanım yük boşaltma devre dışı, Pro Audio önceliği ve birikme tahliyesi); sessizlik aralıklarından sonra ses RTP zaman damgası kayması düzeltildi; düşük RTT doğrudan bağlantılarda jitter tampon sınırları daraltıldı; 11 ms ön tampon hizalaması ve 20 ms tavanlı P50 medyan video A/V eşitlemesi uygulandı.",
     "1.7.13-20 önceki değişiklikler",
@@ -891,7 +935,11 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-21",
+    "מה חדש בגרסה 1.7.13-22",
+    "תוקנה בעיית עכבר מהיר ולא מדויק במצב משחק במסך מלא: מארחי Windows מעבירים כעת תנועה גולמית ישירה למשחקי 3D עם סמן מוסתר/נעול, ומשתמשים בתנועה ליניארית 1:1 העוקפת האצה כפולה של Windows (EPP) עם תמיכה ב-ClipCursor עבור סמנים גלויים; ב-macOS נקראות תזוזות חומרה ללא האצה דרך Raw HID כאשר הרשאת ניטור קלט כבר ניתנה (עם נפילה חלקה למשטח מגע). קצב השליחה עלה ל-500 Hz (2 ms), נוספה הגדרה עצמאית ל«רגישות עכבר במצב משחק» ומניעת ריצוד של 450 ms ב-Direct-to-Display.",
+    "שודרגה חדות ההגדלה במסך מלא ב-macOS Metal וב-Windows/Linux OpenGL: הוסרה מגבלת 1.0x לגודל הציור ב-macOS Metal כדי למנוע טשטוש כפול, ונוסף שיידר הגדלה Catmull-Rom Bicubic 5-tap עם חידוד ניגודיות אדפטיבי (CAS) ב-Metal וב-OpenGL (ל-NV12 ול-D3D11 RGB), ללא פגיעה בתצוגת 1:1 טבעית.",
+    "שופרה חדות הטקסט בקידוד Windows NVIDIA NVENC (H.265 / H.264): שדרוג H.265 עד 60 fps ל-Preset P2 עם Spatial AQ קל (כולל גיבוי אוטומטי), הידוק Intra QP ב-1080p/1440p, הרחבת VBV ל-2 פריימים, הוספת שחזור טקסט ל-H.265 והעמקת חידוד תמונה סטטית מ-QP 36 ל-QP 24.",
+    "קודם בגרסה 1.7.13-21",
     "נוספה שליטה מרחוק בהשתקת הרמקולים של המחשב הנשלט מסרגל הבקרה (שולחן עבודה ו-Android): כפתור השמע בשולחן העבודה פותח כעת תפריט קומפקטי לשליטה נפרדת בקבלת השמע ובהשמעת השמע במחשב הנשלט, עם מתג תואם בתפריט הבקרה של Android. השינוי תקף לסשן בלבד ומשחזר אוטומטית את המצב המקורי של המארח עם ניתוק הבקר האחרון.",
     "טופלו מקורות השהיית שמע נסתרים ונוספו יומני אבחון השהיה לפי שלבים: לכידת השמע ב-Windows עברה ל-WASAPI Loopback טבעי בעל השהיה נמוכה (ללא hardware offloading, בעדיפות Pro Audio ועם ניקוז מיידי של עיכובים), תוקנה סחיפת חותמות הזמן של RTP לאחר שקט, צומצמו גבולות ה-Jitter Buffer בחיבור ישיר בעל RTT נמוך, הותאם מאגר מקדים של 11 מ״ש והסנכרון עם הווידאו עבר לחציון P50 בתקרה של 20 מ״ש.",
     "קודם בגרסה 1.7.13-20",
@@ -972,7 +1020,11 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-21",
+    "Có gì mới trong phiên bản 1.7.13-22",
+    "Khắc phục chuột quá nhanh và thiếu chính xác ở chế độ Trò chơi toàn màn hình: máy chủ Windows nay truyền trực tiếp dữ liệu thô cho con trỏ 3D ẩn/khóa và dùng dịch chuyển tuyến tính 1:1 bỏ qua tăng tốc kép Windows (EPP) có tôn trọng ClipCursor cho con trỏ hiển thị; trên macOS đọc độ dịch chuyển phần cứng không tăng tốc qua Raw HID khi đã có quyền Giám sát nhập liệu (tự động dự phòng cho bàn di chuột). Tần số gửi nâng lên 500 Hz (2 ms), thêm mục «Độ nhạy chuột chế độ chơi game» độc lập và chống nhấp nháy 450 ms cho macOS Direct-to-Display.",
+    "Nâng cấp độ sắc nét khi phóng to toàn màn hình trên macOS Metal và Windows/Linux OpenGL: gỡ giới hạn kích thước vẽ 1.0x trên macOS Metal ngoài chế độ xuất trực tiếp để loại bỏ nhòe hai lớp, đồng thời nâng cấp bộ đổ bóng phóng to trên Metal và OpenGL (NV12 và D3D11 RGB) sang Catmull-Rom Bicubic 5-tap kèm làm nét thích ứng CAS (giữ nguyên bản 1:1 không can thiệp).",
+    "Tăng rõ rệt độ nét chữ của Windows NVIDIA NVENC (H.265 / H.264): nâng H.265 <= 60 fps lên Preset P2 cùng Spatial AQ nhẹ (có tự động hạ cấp an toàn), siết trần Intra QP ở 1080p/1440p, nới VBV lên 2 khung hình, bổ sung phục hồi chữ tần số thấp cho H.265 và hạ sàn tinh chỉnh khung tĩnh từ QP 36 xuống QP 24.",
+    "Trước đó trong bản 1.7.13-21",
     "Thêm nút bật/tắt loa ngoài của máy bị điều khiển ngay trên thanh công cụ (Desktop & Android): nút âm thanh trên desktop mở menu gọn (không làm rộng thanh công cụ) để bật/tắt riêng âm thanh nhận về và loa ngoài của máy chủ; menu điều khiển trên Android cũng được bổ sung nút tương ứng. Thay đổi chỉ áp dụng theo phiên, có kiểm soát quyền chỉ-xem và tự động khôi phục trạng thái loa gốc khi bộ điều khiển cuối cùng ngắt kết nối.",
     "Khắc phục sâu các nguồn trễ âm thanh đầu-cuối và bổ sung nhật ký chẩn đoán độ trễ theo từng chặng: chuyển thu âm hệ thống Windows sang WASAPI Loopback gốc độ trễ thấp (tắt hardware offloading, ưu tiên luồng Pro Audio và xả ngay gói tồn đọng); sửa lỗi trôi dấu thời gian RTP âm thanh sau khoảng lặng; siết chặt giới hạn jitter buffer trên kết nối trực tiếp RTT thấp; căn chỉnh bộ đệm trước 11 ms và đồng bộ A/V theo trung vị P50 video với trần giữ 20 ms.",
     "Trước đó trong bản 1.7.13-20",
