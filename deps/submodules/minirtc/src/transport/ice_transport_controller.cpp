@@ -5683,7 +5683,7 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
                   : std::nullopt;
   const auto backlog = paced_sender_ ? paced_sender_->GetVideoBacklog()
                                      : PacedSender::VideoBacklog{};
-  constexpr int64_t kIdleRemoteAppEncoderReleaseMs = 8000;
+  static constexpr int64_t kIdleRemoteAppEncoderReleaseMs = 8000;
   std::vector<std::pair<std::string, std::shared_ptr<StreamContext>>>
       idle_remote_app_encoders;
   {
@@ -5781,11 +5781,11 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
   }
 
   if (task_queue_encode_) {
-    for (const auto& [channel_name, context] : idle_remote_app_encoders) {
+    for (const auto& entry : idle_remote_app_encoders) {
       std::weak_ptr<IceTransportController> weak_self = shared_from_this();
-      std::weak_ptr<StreamContext> weak_context = context;
+      std::weak_ptr<StreamContext> weak_context = entry.second;
       task_queue_encode_->PostTask(
-          [weak_self, weak_context, channel_name]() mutable {
+          [weak_self, weak_context, channel_name = entry.first]() mutable {
             auto self = weak_self.lock();
             auto ctx = weak_context.lock();
             if (!self || !ctx || !self->is_running_.load()) return;

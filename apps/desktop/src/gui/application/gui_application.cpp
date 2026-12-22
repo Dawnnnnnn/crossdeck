@@ -9868,7 +9868,7 @@ void GuiApplication::SyncStreamRemoteApp(StreamView& view, bool connected,
     view.remote_app_window_id = 0;
     view.remote_app_adapted_width = 0;
     view.remote_app_adapted_height = 0;
-    view.remote_app_last_observed_size = {};
+    view.remote_app_last_observed_size = slint::PhysicalSize({0u, 0u});
     view.remote_app_pending_resize_w = 0;
     view.remote_app_pending_resize_h = 0;
     view.pre_remote_app_size.reset();
