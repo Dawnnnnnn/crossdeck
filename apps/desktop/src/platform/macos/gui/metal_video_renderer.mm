@@ -1481,7 +1481,9 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
 
   // In direct-scanout mode, align drawableSize 1:1 to physical display pixels
   // so WindowServer can bypass composition and scan out CAMetalLayer directly.
-  // Otherwise keep letterboxing in the compositor and match source aspect ratio.
+  // Otherwise keep letterboxing in the compositor while sizing the drawable to
+  // the physical video region (preserving source aspect ratio) so upscaling
+  // runs in our shader instead of WindowServer bilinear stretching.
   if (direct_scanout) {
     const CGSize size = CGSizeMake(
         std::max<CGFloat>(1.0, std::round(raster_width)),
@@ -1493,11 +1495,16 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
       [CATransaction commit];
     }
   } else if (source_width > 0 && source_height > 0) {
+    constexpr CGFloat kMaxDrawableDimension = 16384.0;
+    const CGFloat max_width = std::clamp<CGFloat>(
+        std::round(raster_width), 1.0, kMaxDrawableDimension);
+    const CGFloat max_height = std::clamp<CGFloat>(
+        std::round(raster_height), 1.0, kMaxDrawableDimension);
     const CGFloat scale = std::min<CGFloat>(
-        {1.0, raster_width / source_width, raster_height / source_height});
+        max_width / source_width, max_height / source_height);
     const CGSize size = CGSizeMake(
-        std::max<CGFloat>(1.0, std::round(source_width * scale)),
-        std::max<CGFloat>(1.0, std::round(source_height * scale)));
+        std::clamp<CGFloat>(std::round(source_width * scale), 1.0, max_width),
+        std::clamp<CGFloat>(std::round(source_height * scale), 1.0, max_height));
     if (!CGSizeEqualToSize(layer.drawableSize, size)) {
       [CATransaction begin];
       [CATransaction setDisableActions:YES];
@@ -1697,11 +1704,20 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     [encoder setViewport:direct_viewport];
   }
 
-  // Leave native-size and reduced video unchanged. Fade the filter in
+  // Leave native-size and reduced video unchanged. Fade the upscale filter in
   // over the first 25% of enlargement to avoid a jump on window resize.
-  const double enlargement = std::min(raster_width / y_texture.width,
-                                      raster_height / y_texture.height);
-  color.detail = 0.18f * std::clamp((enlargement - 1.0) * 4.0, 0.0, 1.0);
+  const double target_video_w = use_direct_viewport
+      ? direct_viewport.width
+      : static_cast<double>(drawable.texture.width);
+  const double target_video_h = use_direct_viewport
+      ? direct_viewport.height
+      : static_cast<double>(drawable.texture.height);
+  const double enlargement = std::min(
+      target_video_w / std::max<double>(1.0, static_cast<double>(y_texture.width)),
+      target_video_h / std::max<double>(1.0, static_cast<double>(y_texture.height)));
+  color.detail = enlargement > 1.001
+      ? static_cast<float>(std::clamp((enlargement - 1.0) * 4.0, 0.0, 1.0))
+      : 0.0f;
   [encoder setRenderPipelineState:pipeline];
   [encoder setFragmentBytes:&color length:sizeof(color) atIndex:0];
   [encoder setFragmentTexture:y_texture atIndex:0];
@@ -1891,22 +1907,67 @@ fragment half4 nv12_fragment(
   constexpr sampler video_sampler(coord::normalized,
                                   address::clamp_to_edge,
                                   filter::linear);
-  float y = y_texture.sample(video_sampler, in.texcoord).r;
-  // The compositor enlarges a source-sized drawable. Restore some luma
-  // contrast before interpolation, without sharpening chroma or flat areas.
+  float y;
+  // Upscale luma with 5-tap Catmull-Rom Bicubic and contrast-adaptive
+  // sharpening (CAS), keeping 1:1/downscaled frames on the fast linear path
+  // and leaving chroma linear to avoid color fringing.
   if (color.detail > 0.0) {
-    float4 adjacent = float4(
-        y_texture.sample(video_sampler, in.texcoord, int2(-1, 0)).r,
-        y_texture.sample(video_sampler, in.texcoord, int2( 1, 0)).r,
-        y_texture.sample(video_sampler, in.texcoord, int2( 0,-1)).r,
-        y_texture.sample(video_sampler, in.texcoord, int2( 0, 1)).r);
-    float low = min(y, min(min(adjacent.x, adjacent.y), min(adjacent.z, adjacent.w)));
-    float high = max(y, max(max(adjacent.x, adjacent.y), max(adjacent.z, adjacent.w)));
-    float edge = smoothstep(8.0 / 255.0, 32.0 / 255.0, high - low);
-    float delta = color.detail * edge * (4.0 * y - dot(adjacent, float4(1.0)));
-    // Limit both the correction and overshoot around high-contrast glyphs.
-    y = clamp(y + clamp(delta, -16.0 / 255.0, 16.0 / 255.0),
-              low - 10.0 / 255.0, high + 10.0 / 255.0);
+    float2 tex_size = float2(float(y_texture.get_width()),
+                             float(y_texture.get_height()));
+    float2 inv_tex_size = float2(1.0) / max(tex_size, float2(1.0));
+    float2 sample_pos = in.texcoord * tex_size;
+    float2 p1 = floor(sample_pos - 0.5);
+    float2 f = (sample_pos - 0.5) - p1;
+    float2 f2 = f * f;
+
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f2 * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f2 * (-0.5 + 0.5 * f);
+
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / w12;
+
+    float2 min_tc = inv_tex_size * 0.5;
+    float2 max_tc = float2(1.0) - min_tc;
+    float2 tc0 = clamp((p1 - 0.5) * inv_tex_size, min_tc, max_tc);
+    float2 tc12 = clamp((p1 + 0.5 + offset12) * inv_tex_size, min_tc, max_tc);
+    float2 tc3 = clamp((p1 + 2.5) * inv_tex_size, min_tc, max_tc);
+
+    float wt = w12.x * w0.y;
+    float wl = w0.x * w12.y;
+    float wc = w12.x * w12.y;
+    float wr = w3.x * w12.y;
+    float wb = w12.x * w3.y;
+
+    float bicubic_y =
+        y_texture.sample(video_sampler, float2(tc12.x, tc0.y)).r * wt +
+        y_texture.sample(video_sampler, float2(tc0.x, tc12.y)).r * wl +
+        y_texture.sample(video_sampler, float2(tc12.x, tc12.y)).r * wc +
+        y_texture.sample(video_sampler, float2(tc3.x, tc12.y)).r * wr +
+        y_texture.sample(video_sampler, float2(tc12.x, tc3.y)).r * wb;
+    y = saturate(bicubic_y / (wt + wl + wc + wr + wb));
+
+    float2 cas_step = clamp(
+        float2(abs(dfdx(in.texcoord.x)), abs(dfdy(in.texcoord.y))),
+        inv_tex_size * 0.5, inv_tex_size);
+    float y_n = y_texture.sample(
+        video_sampler, clamp(in.texcoord + float2(0.0, -cas_step.y), min_tc, max_tc)).r;
+    float y_s = y_texture.sample(
+        video_sampler, clamp(in.texcoord + float2(0.0,  cas_step.y), min_tc, max_tc)).r;
+    float y_w = y_texture.sample(
+        video_sampler, clamp(in.texcoord + float2(-cas_step.x, 0.0), min_tc, max_tc)).r;
+    float y_e = y_texture.sample(
+        video_sampler, clamp(in.texcoord + float2( cas_step.x, 0.0), min_tc, max_tc)).r;
+
+    float min_luma = min(y, min(min(y_n, y_s), min(y_w, y_e)));
+    float max_luma = max(y, max(max(y_n, y_s), max(y_w, y_e)));
+    float amp = sqrt(clamp(
+        min(min_luma, 1.0 - max_luma) / max(max_luma, 0.0001), 0.0, 1.0));
+    float weight = amp * (-0.15 * color.detail);
+    y = saturate((y + weight * (y_n + y_s + y_w + y_e)) / (1.0 + 4.0 * weight));
+  } else {
+    y = y_texture.sample(video_sampler, in.texcoord).r;
   }
   float2 uv = uv_texture.sample(video_sampler, in.texcoord).rg - 128.0 / 255.0;
   if (!color.full_range) {

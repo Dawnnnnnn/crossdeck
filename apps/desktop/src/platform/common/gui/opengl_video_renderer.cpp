@@ -426,6 +426,7 @@ struct OpenGlVideoRenderer::Impl {
   GLint rgb_video_location = -1;
   GLint full_range_location = -1;
   GLint bt709_location = -1;
+  GLint upscale_sharpness_location = -1;
 #if defined(_WIN32)
   D3D11OpenGlVideo d3d_video;
   GLuint displayed_d3d_texture = 0;
@@ -820,7 +821,7 @@ struct OpenGlVideoRenderer::Impl {
                  int target_width, int target_height, int video_x, int video_y,
                  int video_width, int video_height, int corner_radius,
                  bool enabled, bool packed, float filter_x = 0.0f,
-                 float filter_y = 0.0f) {
+                 float filter_y = 0.0f, float upscale_sharpness = 0.0f) {
     gl.active_texture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, y);
     gl.active_texture(GL_TEXTURE1);
@@ -836,6 +837,7 @@ struct OpenGlVideoRenderer::Impl {
     gl.uniform_1f(video_enabled_location, enabled ? 1.0f : 0.0f);
     gl.uniform_1f(packed_video_location, packed ? 1.0f : 0.0f);
     gl.uniform_2f(filter_direction_location, filter_x, filter_y);
+    gl.uniform_1f(upscale_sharpness_location, upscale_sharpness);
     glViewport(0, 0, target_width, target_height);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
   }
@@ -949,6 +951,7 @@ struct OpenGlVideoRenderer::Impl {
     rgb_video_location = -1;
     full_range_location = -1;
     bt709_location = -1;
+    upscale_sharpness_location = -1;
 #if defined(_WIN32)
     displayed_d3d_texture = 0;
     d3d_cpu_fallback = false;
@@ -1094,6 +1097,7 @@ uniform float packed_video;
 uniform float rgb_video;
 uniform float full_range;
 uniform float bt709;
+uniform float upscale_sharpness;
 uniform vec4 video_rect;
 uniform float corner_radius;
 uniform float video_enabled;
@@ -1146,7 +1150,82 @@ vec4 sample_plane(sampler2D plane, vec2 size, vec2 coord) {
   }
   return sum / weight_sum;
 }
+vec4 sample_catmull_rom(sampler2D plane, vec2 size, vec2 coord) {
+  vec2 inv_size = vec2(1.0) / max(size, vec2(1.0));
+  vec2 sample_pos = coord * size;
+  vec2 p1 = floor(sample_pos - vec2(0.5));
+  vec2 f = (sample_pos - vec2(0.5)) - p1;
+  vec2 f2 = f * f;
+
+  vec2 w0 = f * (vec2(-0.5) + f * (vec2(1.0) - 0.5 * f));
+  vec2 w1 = vec2(1.0) + f2 * (vec2(-2.5) + 1.5 * f);
+  vec2 w2 = f * (vec2(0.5) + f * (vec2(2.0) - 1.5 * f));
+  vec2 w3 = f2 * (vec2(-0.5) + 0.5 * f);
+
+  vec2 w12 = w1 + w2;
+  vec2 offset12 = w2 / w12;
+
+  vec2 min_tc = inv_size * 0.5;
+  vec2 max_tc = vec2(1.0) - min_tc;
+  vec2 tc0 = clamp((p1 - vec2(0.5)) * inv_size, min_tc, max_tc);
+  vec2 tc12 = clamp((p1 + vec2(0.5) + offset12) * inv_size, min_tc, max_tc);
+  vec2 tc3 = clamp((p1 + vec2(2.5)) * inv_size, min_tc, max_tc);
+
+  float wt = w12.x * w0.y;
+  float wl = w0.x * w12.y;
+  float wc = w12.x * w12.y;
+  float wr = w3.x * w12.y;
+  float wb = w12.x * w3.y;
+
+  vec4 sum =
+      SAMPLE(plane, vec2(tc12.x, tc0.y)) * wt +
+      SAMPLE(plane, vec2(tc0.x, tc12.y)) * wl +
+      SAMPLE(plane, vec2(tc12.x, tc12.y)) * wc +
+      SAMPLE(plane, vec2(tc3.x, tc12.y)) * wr +
+      SAMPLE(plane, vec2(tc12.x, tc3.y)) * wb;
+  return clamp(sum / (wt + wl + wc + wr + wb), 0.0, 1.0);
+}
+float cas_sharpen_luma(float c, float n, float s, float w, float e,
+                       float sharpness) {
+  float min_luma = min(c, min(min(n, s), min(w, e)));
+  float max_luma = max(c, max(max(n, s), max(w, e)));
+  float amp = sqrt(clamp(
+      min(min_luma, 1.0 - max_luma) / max(max_luma, 0.0001), 0.0, 1.0));
+  float weight = amp * (-0.15 * sharpness);
+  return clamp((c + weight * (n + s + w + e)) / (1.0 + 4.0 * weight), 0.0, 1.0);
+}
 vec3 sample_video(vec2 coord) {
+  if (upscale_sharpness > 0.0 && filter_direction.x + filter_direction.y < 0.5 &&
+      packed_video < 0.5) {
+    vec2 inv_size = vec2(1.0) / max(source_size, vec2(1.0));
+    vec2 min_tc = inv_size * 0.5;
+    vec2 max_tc = vec2(1.0) - min_tc;
+    vec2 cas_step = clamp(vec2(1.0) / max(video_rect.zw, vec2(1.0)),
+                          inv_size * 0.5, inv_size);
+    vec2 tc_n = clamp(coord + vec2(0.0, -cas_step.y), min_tc, max_tc);
+    vec2 tc_s = clamp(coord + vec2(0.0,  cas_step.y), min_tc, max_tc);
+    vec2 tc_w = clamp(coord + vec2(-cas_step.x, 0.0), min_tc, max_tc);
+    vec2 tc_e = clamp(coord + vec2( cas_step.x, 0.0), min_tc, max_tc);
+    vec4 bicubic = sample_catmull_rom(y_texture, source_size, coord);
+    if (rgb_video > 0.5) {
+      vec3 luma_weights = vec3(0.2126, 0.7152, 0.0722);
+      float lc = dot(bicubic.rgb, luma_weights);
+      float ln = dot(SAMPLE(y_texture, tc_n).rgb, luma_weights);
+      float ls = dot(SAMPLE(y_texture, tc_s).rgb, luma_weights);
+      float lw = dot(SAMPLE(y_texture, tc_w).rgb, luma_weights);
+      float le = dot(SAMPLE(y_texture, tc_e).rgb, luma_weights);
+      float sharp_luma =
+          cas_sharpen_luma(lc, ln, ls, lw, le, upscale_sharpness);
+      return clamp(bicubic.rgb + vec3(sharp_luma - lc), 0.0, 1.0);
+    }
+    float y_n = SAMPLE(y_texture, tc_n).r;
+    float y_s = SAMPLE(y_texture, tc_s).r;
+    float y_w = SAMPLE(y_texture, tc_w).r;
+    float y_e = SAMPLE(y_texture, tc_e).r;
+    float sharp_y =
+        cas_sharpen_luma(bicubic.r, y_n, y_s, y_w, y_e, upscale_sharpness);
+    return vec3(sharp_y, SAMPLE(uv_texture, coord).UV_CHANNELS);
+  }
   vec4 y_sample = sample_plane(y_texture, source_size, coord);
   if (packed_video > 0.5 || rgb_video > 0.5) return y_sample.rgb;
   return vec3(y_sample.r,
@@ -1269,6 +1348,8 @@ void main() {
       impl_->gl.get_uniform_location(impl_->program, "full_range");
   impl_->bt709_location =
       impl_->gl.get_uniform_location(impl_->program, "bt709");
+  impl_->upscale_sharpness_location =
+      impl_->gl.get_uniform_location(impl_->program, "upscale_sharpness");
   if (impl_->position_location < 0 || impl_->texcoord_location < 0 ||
       impl_->y_texture_location < 0 || impl_->uv_texture_location < 0 ||
       impl_->target_size_location < 0 || impl_->video_rect_location < 0 ||
@@ -1276,7 +1357,7 @@ void main() {
       impl_->video_enabled_location < 0 || impl_->source_size_location < 0 ||
       impl_->filter_direction_location < 0 || impl_->packed_video_location < 0 ||
       impl_->rgb_video_location < 0 || impl_->full_range_location < 0 ||
-      impl_->bt709_location < 0) {
+      impl_->bt709_location < 0 || impl_->upscale_sharpness_location < 0) {
     LOG_ERROR("OpenGL NV12 program is missing required shader bindings");
     impl_->gl.delete_program(impl_->program);
     impl_->ResetGlHandles();
@@ -2051,6 +2132,17 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       (source_width > video_width || source_height > video_height) &&
       impl_->ScaleVideo(displayed_y_texture, displayed_uv_texture, source_width,
                         source_height, video_width, video_height);
+  float upscale_sharpness = 0.0f;
+  if (has_video && !downscaled &&
+      (video_width > source_width || video_height > source_height)) {
+    const float enlargement = std::min(
+        static_cast<float>(video_width) / static_cast<float>(source_width),
+        static_cast<float>(video_height) / static_cast<float>(source_height));
+    if (enlargement > 1.001f) {
+      upscale_sharpness = std::clamp((enlargement - 1.0f) * 4.0f, 0.0f, 1.0f);
+    }
+  }
+  const bool upscaled = upscale_sharpness > 0.0f;
   // Leave the top inset to Slint, including when clearing a failed video draw.
   if (transparent_top_inset && content_y > 0) {
     glEnable(GL_SCISSOR_TEST);
@@ -2062,13 +2154,14 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       downscaled ? video_height : source_height, target_width, target_height,
       video_x, video_y, video_width, video_height,
       std::clamp(corner_radius_pixels, 0, std::min(target_width, target_height) / 2),
-      has_video, downscaled);
+      has_video, downscaled, 0.0f, 0.0f, upscale_sharpness);
   const std::array<int, 4> render_size{
       source_width, source_height, video_width, video_height};
   if (has_video && impl_->logged_render_size != render_size) {
     LOG_INFO("OpenGL video presentation: source={}x{}, display={}x{} physical "
              "pixels, filter={}", source_width, source_height, video_width,
-             video_height, downscaled ? "Lanczos2" : "linear");
+             video_height,
+             downscaled ? "Lanczos2" : (upscaled ? "Bicubic+CAS" : "linear"));
     impl_->logged_render_size = render_size;
   }
 #if CROSSDESK_OPENGL_CUDA_INTEROP
