@@ -1,0 +1,111 @@
+name: "Experiment: cross-compile macOS on Linux"
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/macos-linux-cross-probe.yml"
+      - "apps/desktop/scripts/macos/linux-cross/build_probe.sh"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-linux-cross-probe-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  MACOSX_DEPLOYMENT_TARGET: "13.0"
+  SDK_VERSION: "15.5"
+
+jobs:
+  probe:
+    name: Linux to macOS ${{ matrix.arch }} probe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            rust_target: x86_64-apple-darwin
+          - arch: arm64
+            rust_target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install OSXCross build requirements
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm git curl xz-utils \
+            libssl-dev libxml2-dev python3
+          clang --version
+          ld64.lld --version
+
+      - name: Build an experimental OSXCross compiler wrapper
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The LLVM flavor builds only the wrapper using the host LLVM linker.
+          # Do not cache this setup yet: first measure whether it pays for itself.
+          toolroot="$RUNNER_TEMP/crossdeck-osxcross"
+          mkdir -p "$toolroot/src" "$toolroot/target/bin"
+          git clone --filter=blob:none --no-checkout https://github.com/tpoechtrager/osxcross.git "$toolroot/src"
+          git -C "$toolroot/src" checkout --detach 76d9dc15fec98fb87ec3dab9701251a8a37f3bd7
+          rm -rf "$toolroot/src/target" "$toolroot/src/build"
+          mkdir -p "$toolroot/src/target/bin"
+          # The SDK archive is only used by the disposable probe target.
+          curl -fsSL --retry 2 \
+            "https://github.com/joseluisq/macosx-sdks/releases/download/${SDK_VERSION}/MacOSX${SDK_VERSION}.sdk.tar.xz" \
+            -o "$toolroot/src/tarballs/MacOSX${SDK_VERSION}.sdk.tar.xz"
+          printf '%s  %s\n' \
+            'c15cf0f3f17d714d1aa5a642da8e118db53d79429eb015771ba816aa7c6c1cbd' \
+            "$toolroot/src/tarballs/MacOSX${SDK_VERSION}.sdk.tar.xz" | sha256sum -c -
+          export CC=clang CXX=clang++
+          cd "$toolroot/src"
+          TARGET_DIR="$toolroot/target" \
+          UNATTENDED=1 \
+          DEFAULT_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+          BUILD_FLAVOR=llvm ENABLE_REPLACEMENT_LIPO=0 \
+          SDK_VERSION="$SDK_VERSION" ENABLE_ARCHS="x86_64 arm64" JOBS=4 \
+            ./build.sh
+          export OSXCROSS_TARGET_DIR="$toolroot/target"
+          export OSXCROSS_SDK_DIR="$toolroot/target/SDK"
+          "$toolroot/target/bin/osxcross-conf"
+
+      - name: Download pinned header for the shared wire sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$PROBE_ROOT/nlohmann/include/nlohmann"
+          curl -fsSL --retry 2 \
+            https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp \
+            -o "$PROBE_ROOT/nlohmann/include/nlohmann/json.hpp"
+          printf '%s  %s\n' \
+            '9bea4c8066ef4a1c206b2be5a36302f8926f7fdc6087af5d20b417d0cf103ea6' \
+            "$PROBE_ROOT/nlohmann/include/nlohmann/json.hpp" | sha256sum -c -
+
+      - name: "Probe: Apple frameworks, Objective-C++ and real app sources"
+        shell: bash
+        env:
+          PROBE_ROOT: ${{ runner.temp }}/crossdeck-cross-probe
+        run: |
+          set -euo pipefail
+          export OSXCROSS_TARGET_DIR="$RUNNER_TEMP/crossdeck-osxcross/target"
+          export OSXCROSS_SDK_DIR="$RUNNER_TEMP/crossdeck-osxcross/target/SDK"
+          export OSXCROSS_DEFAULT_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET"
+          bash apps/desktop/scripts/macos/linux-cross/build_probe.sh "${{ matrix.arch }}" "$PROBE_ROOT"
+
+      - name: Upload Mach-O probe results
+        uses: actions/upload-artifact@v6
+        with:
+          name: crossdeck-linux-cross-probe-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/crossdeck-cross-probe/objects
+            ${{ runner.temp }}/crossdeck-cross-probe/metal-probe
+            ${{ runner.temp }}/crossdeck-cross-probe/probe.txt
+          if-no-files-found: error
+          retention-days: 7
