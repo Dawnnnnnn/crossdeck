@@ -1,6 +1,10 @@
 {
   "zh-CN": [
-    "1.7.13-22 更新内容",
+    "1.7.13-23 更新内容",
+    "修复上版升级后部分场景画面延迟升高的问题：Windows NVIDIA NVENC H.265 桌面流恢复超低延迟 Preset P1、关闭单通 Spatial AQ、恢复 1.5 帧（25 KB 地板）紧致 VBV，并取消稀疏交互下高频硬件管线重配，同时保留真正静止（≥600 ms）后的温和 QP 30 文字精修与均衡关键帧上限，兼顾低延迟与文字清晰度；macOS Metal 非直出合成模式恢复源尺寸上限以稳稳落在单 VSync 周期内，并升级为轻量 5-tap 源分辨率 CAS 预锐化，Direct-to-Display 硬件直扫下则将 Catmull-Rom + CAS 合并优化为 6 次纹理采样（降低 40% 着色器带宽）。",
+    "彻底修复 macOS 游戏模式全屏时偶发画面短暂拉伸后恢复的问题：消除切入/切出 Direct-to-Display 硬件直扫时主线程提前修改 contentsGravity 导致的 1 帧比例错配，改为在渲染线程以单帧 CATransaction 原子同步提交新画面与新比例属性，同时补齐黑边背景底色与缩放态静态重绘兜底。",
+    "加固 Windows 高优先级隐私屏遮罩的同层置顶保活：周期性检测同 Band（ZBID_ABOVELOCK_UX）内是否存在重叠可见窗口并在必要时自动重申 HWND_TOPMOST（稳态零开销）；如需彻底物理熄屏以防 Windows 11 系统输入法候选框浮现，建议在设置 →「隐私屏模式」中选择内置的「关闭实体显示器」模式。",
+    "1.7.13-22 历史更新",
     "彻底修复全屏游戏模式下鼠标速度过快、飘移且不跟手的问题：Windows 被控端对相对鼠标注入实现精准分流（隐藏光标/锁指针 3D 游戏直通原始相对位移，可见光标的桌面、菜单及 2D/MOBA 场景改为 1:1 线性推进并尊重 ClipCursor 与多屏边界，彻底绕过 Windows 指针速度与「提高指针精确度」二次加速）；macOS 控制端在已授输入监控权限时通过原生 Raw HID 直接读取无加速硬件鼠标位移（触控板或未授权时无缝回退）；游戏模式发包节奏提速至 500 Hz（2 ms），新增独立的「游戏鼠标灵敏度」设置与普通模式彻底解耦，并加入 macOS Direct-to-Display 450 ms 光标闪烁防抖。",
     "全面升级全屏放大画面清晰度（macOS Metal + Windows/Linux OpenGL）：macOS Metal 解除非直出全屏放大时的 1.0 倍分辨率封顶，直接以物理显示分辨率渲染以消除 WindowServer 二次拉伸模糊，并将放大着色器升级为 5-tap Catmull-Rom Bicubic 亮度放大 + 自适应对比度锐化（CAS），1:1 原生显示保持零干预；Windows/Linux OpenGL 同步为 NV12 与 D3D11 共享 RGB 放大路径补齐单遍 Bicubic + CAS 锐化。",
     "大幅提升 Windows NVIDIA NVENC（H.265 / H.264）桌面编码清晰度：60 fps 及以下桌面流将 H.265 提升至 Preset P2 并启用轻量 Spatial AQ（支持老驱动自动回退）；收紧 1080p / 1440p 关键帧 QP 上限并放宽桌面 VBV 缓冲至 2 帧；为 H.265 补齐低频滚动文字恢复，同时将静止画面精修下限由 QP 36 下探至 QP 24 并兼容 DXGI 零拷贝多槽轮转，让全屏文字与界面边缘迅速收敛到接近真机的锐利效果。",
@@ -85,7 +89,11 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-22",
+    "What’s New in 1.7.13-23",
+    "Fixed increased video latency introduced in the previous release while preserving text sharpness: Windows NVIDIA NVENC H.265 desktop streams now return to ultra-low-latency Preset P1 with single-pass Spatial AQ disabled, tight 1.5-frame (25 KB floor) VBV, and no frequent pipeline reconfigurations on sparse input, while retaining gentle QP 30 refinement on truly static screens (>= 600 ms); on macOS Metal, non-direct-scanout compositor mode caps drawableSize to source dimensions to stay cleanly within a single VSync interval with a lightweight 5-tap source-resolution CAS pre-sharpen pass, and Direct-to-Display merges Catmull-Rom + CAS into 6 texture fetches (40% lower shader bandwidth).",
+    "Fixed brief occasional video stretching and snapping back during macOS fullscreen Game Mode: removed premature main-thread contentsGravity flips when entering or leaving Direct-to-Display scanout, replacing them with an atomic single-frame CATransaction commit on the render queue that swaps the new drawable and contentsGravity together in the same VSync.",
+    "Hardened Windows high-band privacy cover topmost keepalive: periodically checks for overlapping visible windows within the same band (ZBID_ABOVELOCK_UX) and re-asserts HWND_TOPMOST only when occluded (zero steady-state overhead). For a true hardware blackout that also prevents Windows 11 system IME candidate windows from appearing, select the built-in Turn Off Physical Display mode under Privacy Screen Mode.",
+    "Earlier in 1.7.13-22",
     "Fixed overly fast, floaty mouse behavior in fullscreen Game Mode: Windows hosts now route relative mouse input smartly (raw MOUSEEVENTF_MOVE passthrough for hidden/locked 3D game pointers, and 1:1 linear positioning honoring ClipCursor and multi-monitor bounds for visible desktop, menu, and 2D/MOBA cursors to completely bypass Windows pointer speed and Enhance Pointer Precision double-acceleration); macOS controllers read unaccelerated hardware mouse deltas via native Raw HID when Input Monitoring is already granted (seamlessly falling back for trackpads without prompting); increased game-mode input cadence to 500 Hz (2 ms), added an independent Game Mouse Sensitivity slider decoupled from normal pointer sensitivity, and added 450 ms hysteresis to prevent macOS Direct-to-Display cursor flicker.",
     "Upgraded fullscreen upscaling sharpness across macOS Metal and Windows/Linux OpenGL: removed the 1.0x drawable size cap on macOS Metal during non-direct-scanout enlargement so scaling renders directly at physical display resolution without WindowServer double-bilinear blur, upgraded the upscaling shader to 5-tap Catmull-Rom Bicubic luma interpolation with Contrast Adaptive Sharpening (CAS) while leaving 1:1 native output untouched, and brought matching single-pass Bicubic + CAS upscaling to OpenGL for both NV12 and D3D11-shared RGB textures.",
     "Improved Windows NVIDIA NVENC (H.265 / H.264) desktop clarity: promoted H.265 desktop streams at <= 60 fps to Preset P2 with lightweight Spatial AQ (plus automatic single-retry fallback), tightened 1080p/1440p intra QP ceilings and relaxed desktop VBV to 2 frame intervals, extended low-frequency text recovery to H.265, and lowered static-screen refinement from QP 36 down to QP 24 with DXGI multi-slot zero-copy awareness so fullscreen text converges rapidly to crisp native-like edges.",
@@ -170,7 +178,11 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-22 更新內容",
+    "1.7.13-23 更新內容",
+    "修復上版升級後部分場景畫面延遲升高的問題：Windows NVIDIA NVENC H.265 桌面串流恢復超低延遲 Preset P1、停用單通 Spatial AQ 與恢復 1.5 幀緊緻 VBV，取消稀疏互動下高頻管線重配，並保留真正靜止（≥600 ms）後的溫和 QP 30 文字精修；macOS Metal 非直出合成模式恢復源尺寸上限以維持單 VSync 延遲，搭配輕量 5-tap CAS 預銳化，Direct-to-Display 直掃則將 Catmull-Rom + CAS 合併為 6 次取樣。",
+    "徹底修復 macOS 遊戲模式全螢幕偶發畫面短暫拉伸後恢復的問題：改由渲染執行緒以單幀 CATransaction 原子同步提交新畫面與新 contentsGravity 比例屬性，消除切換 Direct-to-Display 時的單幀比例錯配。",
+    "強化 Windows 高優先級隱私遮罩同層置頂保活：週期檢測同 Band 內重疊可見視窗並在受遮擋時自動重申 HWND_TOPMOST（穩態零開銷）；如需完全實體熄屏防止 Windows 11 輸入法候選框浮現，請於設定中切換為「關閉實體顯示器」模式。",
+    "1.7.13-22 歷史更新",
     "徹底修復全螢幕遊戲模式下滑鼠速度過快且不跟手的問題：Windows 被控端對相對滑鼠注入精準分流（隱藏游標/鎖指標 3D 遊戲直通原始位移，可見游標的桌面、選單與 2D 場景改為 1:1 線性推進並遵循 ClipCursor 與多螢幕邊界，繞過 Windows 指標加速）；macOS 控制端於已授權輸入監控時透過原生 Raw HID 讀取無加速硬體位移（觸控板無縫回退）；遊戲模式發送頻率提升至 500 Hz（2 ms），新增獨立的「遊戲滑鼠靈敏度」設定並加入 macOS Direct-to-Display 450 ms 游標防抖。",
     "全面升級全螢幕放大畫面清晰度（macOS Metal + Windows/Linux OpenGL）：macOS Metal 解除非直出全螢幕放大時的 1.0 倍尺寸上限，改以實體顯示解析度直接渲染消除二次雙線性模糊，並將放大著色器升級為 5-tap Catmull-Rom Bicubic 亮度放大與自適應對比度銳化（CAS），1:1 原生解析度零干預；Windows/Linux OpenGL 同步為 NV12 與 D3D11 共享 RGB 放大路徑補齊 Bicubic + CAS 銳化。",
     "大幅提升 Windows NVIDIA NVENC（H.265 / H.264）桌面編碼清晰度：60 fps 以下桌面串流將 H.265 提升至 Preset P2 並啟用輕量 Spatial AQ（含自動安全回退）；收緊 1080p / 1440p 關鍵幀 QP 上限並放寬桌面 VBV 緩衝至 2 幀；為 H.265 補齊低頻文字恢復，將靜止畫面精修下限由 QP 36 下探至 QP 24 且相容 DXGI 多槽零拷貝輪轉。",
@@ -255,7 +267,11 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-22",
+    "Что нового в версии 1.7.13-23",
+    "Исправлен рост задержки видео из предыдущей версии при сохранении чёткости текста: для потоков рабочего стола Windows NVIDIA NVENC H.265 возвращён сверхбыстрый Preset P1, отключён однопроходный Spatial AQ, восстановлен жёсткий буфер VBV 1.5 кадра и устранены частые перенастройки конвейера при редком вводе (с сохранением плавной доводки статики >= 600 мс до QP 30). В macOS Metal вне Direct-to-Display возвращён предел drawableSize для удержания одного VSync с лёгким 5-tap CAS, а в Direct-to-Display Catmull-Rom + CAS объединены в 6 выборок.",
+    "Устранено кратковременное растягивание изображения в игровом режиме macOS: переключение contentsGravity при входе и выходе из Direct-to-Display теперь выполняется атомарно в одной транзакции CATransaction вместе с новым кадром.",
+    "Усилена защита поверх окон для экрана приватности Windows: периодическая проверка перекрытий в том же слое (ZBID_ABOVELOCK_UX) с возвратом HWND_TOPMOST только при перекрытии; для полного аппаратного гашения экрана (включая окна IME Windows 11) используйте встроенный режим отключения физического дисплея.",
+    "Ранее в 1.7.13-22",
     "Исправлена слишком высокая и непредсказуемая скорость мыши в полноэкранном игровом режиме: Windows-хост теперь разделяет скрытый/захваченный 3D-курсор (прямой raw-ввод) и видимый курсор рабочего стола/меню (линейный сдвиг 1:1 в обход ускорения Windows EPP с учётом ClipCursor); на macOS при наличии разрешения Input Monitoring используются неискажённые аппаратные Raw HID дельты (с прозрачным откатом для трекпада); частота отправки повышена до 500 Гц (2 мс), добавлена отдельная настройка «Чувствительность игровой мыши» и гистерезис 450 мс для macOS Direct-to-Display.",
     "Повышена чёткость при полноэкранном масштабировании в macOS Metal и Windows/Linux OpenGL: снято ограничение размера drawable 1.0x на macOS Metal для исключения двойного размытия композитором, а шейдеры увеличения на Metal и OpenGL (NV12 и D3D11 RGB) переведены на 5-tap Catmull-Rom Bicubic с адаптивной резкостью CAS (при 1:1 изображение не изменяется).",
     "Улучшено качество текста при кодировании рабочего стола через Windows NVIDIA NVENC (H.265 / H.264): H.265 при <= 60 к/с переведён на Preset P2 с лёгким Spatial AQ (и безопасным откатом), снижен потолок Intra QP для 1080p/1440p, буфер VBV расширен до 2 кадров, а доводка статичного текста углублена с QP 36 до QP 24 с поддержкой DXGI zero-copy.",
@@ -340,6 +356,10 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-23 の更新内容",
+    "前バージョンで発生した映像遅延の増加を修正しつつ文字鮮明度を維持：Windows NVIDIA NVENC H.265 を超低遅延 Preset P1・単パス Spatial AQ オフ・1.5 フレーム VBV に戻して疎な操作時の頻繁な再構成を解消し、完全静止（600 ms 以上）時のみ穏やかな QP 30 精細化を維持しました。macOS Metal は非直出時の描画サイズ上限を戻して単一 VSync 内に収めつつ軽量 5-tap CAS を適用し、Direct-to-Display 時は Catmull-Rom + CAS を 6 サンプルに統合しました。",
+    "macOS 全画面ゲームモードで画面が一瞬引き伸ばされて戻る不具合を修正：Direct-to-Display 切替時の contentsGravity 変更をレンダーキュー上の単一フレーム CATransaction で新フレームと原子的に同時コミットするよう変更しました。",
+    "Windows 高優先度プライバシーカバーの同一バンド最前面維持を強化：同一バンド（ZBID_ABOVELOCK_UX）内で重なる可視ウィンドウを検出した場合のみ HWND_TOPMOST を再適用します。Windows 11 の IME 候補ウィンドウも完全に防ぐ真の黒画面には、設定の「物理ディスプレイをオフにする」をご利用ください。",
     "1.7.13-22 の更新内容",
     "全画面ゲームモードでマウス速度が速すぎる・追従しにくい問題を修正：Windows ホスト側で非表示/ロック中の 3D ゲーム用カーソルは生移動をそのまま通し、デスクトップやメニュー等の表示カーソルは Windows ポインター精度（EPP）二重加速を回避する 1:1 線形移動へ切替（ClipCursor・マルチモニター対応）。macOS クライアントは入力監視許可済みの場合に Raw HID で未加速デルタを取得（トラックパッドは自動フォールバック）。送信間隔を 500 Hz（2 ms）に短縮し、独立した「ゲームマウス感度」と macOS Direct-to-Display の 450 ms ちらつき防止を追加しました。",
     "全画面拡大時の画質を macOS Metal と Windows/Linux OpenGL の両方で大幅改善：macOS Metal の非直出拡大時における 1.0 倍描画サイズ上限を撤廃して物理解像度で直接描画し、WindowServer による二重ぼやけを解消。Metal と OpenGL（NV12 / D3D11 RGB）の拡大処理に 5-tap Catmull-Rom Bicubic 補間と適応型コントラスト鮮鋭化（CAS）を導入しました（1:1 等倍時は無加工）。",
@@ -425,7 +445,11 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-22 업데이트 내용",
+    "1.7.13-23 업데이트 내용",
+    "이전 버전에서 영상 지연이 증가하던 문제를 해결하면서 텍스트 선명도를 유지했습니다: Windows NVIDIA NVENC H.265를 초저지연 Preset P1, 단일 패스 Spatial AQ 비활성화, 1.5프레임 VBV로 복원해 빈번한 파이프라인 재구성을 제거하고, 600 ms 이상 정지 화면에서만 완만한 QP 30 정밀화를 유지했습니다. macOS Metal 비직접 출력은 단일 VSync 유지를 위해 원본 크기 상한과 경량 5-tap CAS를 적용하고, Direct-to-Display는 Catmull-Rom + CAS를 6샘플로 통합했습니다.",
+    "macOS 전체 화면 게임 모드에서 화면이 잠깐 늘어났다가 복구되는 현상을 수정했습니다: Direct-to-Display 전환 시 새 프레임과 contentsGravity를 단일 CATransaction으로 원자적 동시 커밋해 1프레임 비율 왜곡을 완전히 제거했습니다.",
+    "Windows 고우선순위 프라이버시 커버의 동일 밴드 최상위 유지를 강화했습니다: 동일 밴드(ZBID_ABOVELOCK_UX) 내 겹치는 창이 감지될 때만 HWND_TOPMOST를 재적용하며, Windows 11 IME 후보창까지 완전히 차단하려면 설정의 '물리 디스플레이 끄기' 모드를 선택하세요.",
+    "1.7.13-22 이전 업데이트",
     "전체 화면 게임 모드에서 마우스 속도가 지나치게 빠르고 이질적인 문제를 해결했습니다: Windows 호스트에서 숨김/고정 3D 게임 커서는 원시 상대 이동을 그대로 전달하고, 바탕화면·메뉴 등 표시 커서는 Windows 포인터 정밀도(EPP) 이중 가속을 우회하는 1:1 선형 이동으로 처리합니다(ClipCursor 및 다중 모니터 경계 준수). macOS에서는 입력 모니터링 권한이 있는 경우 Raw HID 비가속 하드웨어 델타를 직접 수집하며(트랙패드는 자동 폴백), 500 Hz(2 ms) 전송 주기와 별도의 '게임 마우스 감도' 설정 및 Direct-to-Display 450 ms 깜박임 방지를 추가했습니다.",
     "macOS Metal 및 Windows/Linux OpenGL 전체 화면 확대 선명도를 대폭 개선했습니다: macOS Metal 비직접 출력 확대 시 1.0배 드로어블 상한을 해제해 물리 해상도로 직접 렌더링하여 이중 블러를 제거했고, Metal 및 OpenGL(NV12/D3D11 RGB) 확대 경로에 5-tap Catmull-Rom Bicubic 보간과 CAS 적응형 선명화를 적용했습니다(1:1 원본 배율은 무간섭).",
     "Windows NVIDIA NVENC(H.265 / H.264) 데스크톱 텍스트 화질을 향상했습니다: 60 fps 이하 H.265를 Preset P2로 올리고 경량 Spatial AQ(자동 안전 폴백 포함)를 활성화했으며, 1080p/1440p Intra QP 상한 강화, 2프레임 VBV 완화, H.265 저빈도 텍스트 복원 및 정지 화면 정밀화 하한 QP 36 → QP 24 하향을 적용했습니다.",
@@ -510,7 +534,11 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-22",
+    "Neuerungen in 1.7.13-23",
+    "Erhöhte Videolatenz aus der Vorversion bei gleichbleibender Textschärfe behoben: Windows NVIDIA NVENC H.265 nutzt wieder das latenzminimale Preset P1 ohne Single-Pass Spatial AQ mit straffem 1,5-Frame-VBV ohne häufige Pipeline-Neukonfiguration, während echte Standbilder (>= 600 ms) sanft bis QP 30 verfeinert werden. Unter macOS Metal bleibt der Compositor-Modus dank Quellgrößenlimit und leichtem 5-Tap-CAS innerhalb eines VSync, und Direct-to-Display vereint Catmull-Rom + CAS in 6 Texturabfragen.",
+    "Gelegentliches kurzes Strecken des Bildes im macOS-Vollbild-Spielmodus behoben: Beim Wechsel von Direct-to-Display werden neuer Frame und contentsGravity jetzt atomar in einer einzigen CATransaction synchron übergeben.",
+    "Topmost-Absicherung der Windows-Datenschutzabdeckung im selben Band (ZBID_ABOVELOCK_UX) verstärkt: HWND_TOPMOST wird gezielt bei Überdeckung erneuert; für echte Hardware-Abdunklung ohne Windows-11-IME-Einblendung steht in den Einstellungen der Modus „Physischen Monitor ausschalten“ bereit.",
+    "Früher in 1.7.13-22",
     "Übermäßig schnelle und schwammige Maussteuerung im Vollbild-Spielmodus behoben: Windows-Hosts leiten versteckte/gesperrte 3D-Spielzeiger direkt als Rohbewegung durch und bewegen sichtbare Desktop-/Menü-Cursor linear im Verhältnis 1:1 unter Umgehung der Windows-Zeigerbeschleunigung (EPP) inklusive ClipCursor- und Multi-Monitor-Grenzen. macOS-Clients lesen bei erteilter Eingabeüberwachung unbeschleunigte Hardware-Mausdeltas per nativem Raw HID (mit automatischem Trackpad-Fallback); die Abtastrate wurde auf 500 Hz (2 ms) erhöht, ein eigener Regler „Spielmaus-Empfindlichkeit“ hinzugefügt und macOS Direct-to-Display gegen 450-ms-Cursorflackern stabilisiert.",
     "Vollbild-Skalierungsschärfe unter macOS Metal und Windows/Linux OpenGL verbessert: Die 1,0x-Drawable-Grenze beim Vergrößern ohne Direct-Scanout unter macOS Metal wurde aufgehoben, um doppelte Compositor-Unschärfe zu vermeiden; sowohl Metal als auch OpenGL (NV12 und D3D11-RGB) nutzen nun 5-Tap Catmull-Rom Bicubic mit adaptiver Kontrastschärfung (CAS), während 1:1-Darstellung unverändert bleibt.",
     "Textschärfe bei Windows NVIDIA NVENC (H.265 / H.264) gesteigert: H.265-Desktop-Streams bis 60 fps nutzen jetzt Preset P2 mit leichtem Spatial AQ (inkl. automatischem Fallback), strafferem Intra-QP für 1080p/1440p, 2-Frame-VBV, Text-Wiederherstellung auch für H.265 sowie tieferer Standbild-Verfeinerung bis QP 24 (zuvor QP 36).",
@@ -595,7 +623,11 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.7.13-22",
+    "Nouveautés de la 1.7.13-23",
+    "Correction de la hausse de latence vidéo de la version précédente tout en préservant la netteté du texte : Windows NVIDIA NVENC H.265 revient au préréglage ultra-faible latence P1 sans Spatial AQ simple passe avec VBV serré à 1,5 image et sans reconfigurations fréquentes, tout en conservant un affinage doux à QP 30 sur image réellement fixe (>= 600 ms). Sur macOS Metal, le mode compositeur reste dans un seul VSync avec un pré-accentuateur CAS 5-tap léger, et Direct-to-Display fusionne Catmull-Rom + CAS en 6 échantillons.",
+    "Correction de l’étirement bref occasionnel de l’image en mode Jeu plein écran sur macOS : le changement de contentsGravity lors de l’entrée/sortie de Direct-to-Display est désormais commité atomiquement dans la même CATransaction que la nouvelle image.",
+    "Renforcement du maintien au premier plan du masque de confidentialité Windows dans la même bande (ZBID_ABOVELOCK_UX) : réassertion de HWND_TOPMOST uniquement en cas de recouvrement ; pour une extinction matérielle complète empêchant même l’IME Windows 11, utilisez le mode intégré « Éteindre l’écran physique ».",
+    "Précédemment dans 1.7.13-22",
     "Correction de la souris trop rapide et flottante en mode Jeu plein écran : les hôtes Windows transmettent désormais directement les déplacements bruts aux jeux 3D à curseur masqué/verrouillé, tout en utilisant un déplacement linéaire 1:1 contournant la double accélération Windows (EPP) et respectant ClipCursor pour les curseurs visibles ; sur macOS, les déplacements matériels non accélérés sont lus via Raw HID lorsque la surveillance d’entrée est autorisée (repli transparent pour trackpad). La cadence passe à 500 Hz (2 ms) avec un réglage indépendant « Sensibilité souris jeu » et un anti-scintillement de 450 ms pour macOS Direct-to-Display.",
     "Netteté nettement améliorée lors de l’agrandissement plein écran sur macOS Metal et Windows/Linux OpenGL : suppression du plafond 1,0x du drawable sur macOS Metal hors scanout direct afin d’éliminer le double flou bilinéaire, et passage au filtrage bicubique Catmull-Rom 5-tap avec accentuation adaptative du contraste (CAS) sur Metal et OpenGL (NV12 et RGB D3D11), sans altérer l’affichage natif 1:1.",
     "Qualité du texte améliorée sous Windows NVIDIA NVENC (H.265 / H.264) : passage du H.265 <= 60 ips au préréglage P2 avec Spatial AQ léger (repli automatique sûr), plafond Intra QP resserré en 1080p/1440p, tampon VBV à 2 images, récupération de texte étendue au H.265 et affinage statique abaissé de QP 36 à QP 24.",
@@ -680,7 +712,11 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-22",
+    "Novedades de la versión 1.7.13-23",
+    "Se corrigió el aumento de latencia de vídeo de la versión anterior manteniendo la nitidez del texto: Windows NVIDIA NVENC H.265 vuelve al preajuste ultrabaja latencia P1 sin Spatial AQ de una pasada, con VBV ajustado de 1,5 fotogramas y sin reconfiguraciones frecuentes, conservando el refinado suave a QP 30 en pantallas realmente estáticas (>= 600 ms). En macOS Metal, el modo compositor se mantiene dentro de un único VSync con CAS ligero de 5 muestras, y Direct-to-Display combina Catmull-Rom + CAS en 6 lecturas.",
+    "Se corrigió el estiramiento breve ocasional de la imagen en el modo de juego a pantalla completa en macOS: el cambio de contentsGravity al activar o desactivar Direct-to-Display ahora se aplica de forma atómica junto al nuevo fotograma en una sola CATransaction.",
+    "Se reforzó la permanencia en primer plano de la cubierta de privacidad de Windows dentro de su banda (ZBID_ABOVELOCK_UX) al detectar solapamientos; para un apagado físico real que evite incluso ventanas IME en Windows 11, seleccione el modo integrado «Apagar pantalla física».",
+    "Anteriormente en 1.7.13-22",
     "Se corrigió la velocidad excesiva e imprecisa del ratón en el modo de juego a pantalla completa: los hosts Windows ahora envían movimiento bruto directo cuando el cursor 3D está oculto o bloqueado y aplican desplazamiento lineal 1:1 evitando la doble aceleración de Windows (EPP) con soporte para ClipCursor cuando el cursor es visible; en macOS se leen deltas de hardware sin aceleración mediante Raw HID si ya hay permiso de monitorización de entrada (con respaldo automático para trackpad). La cadencia sube a 500 Hz (2 ms), se añade «Sensibilidad del ratón en juego» independiente y un filtro antirebote de 450 ms para Direct-to-Display en macOS.",
     "Mayor nitidez al ampliar a pantalla completa en macOS Metal y Windows/Linux OpenGL: se eliminó el límite de tamaño 1,0x en macOS Metal fuera de scanout directo para evitar el doble desenfoque del compositor, y tanto Metal como OpenGL (NV12 y RGB D3D11) aplican ahora escalado bicúbico Catmull-Rom de 5 muestras con enfoque adaptativo CAS (sin alterar la escala nativa 1:1).",
     "Mejor claridad de texto con Windows NVIDIA NVENC (H.265 / H.264): H.265 a <= 60 fps sube al preajuste P2 con Spatial AQ ligero (con respaldo seguro), se ajusta el límite Intra QP en 1080p/1440p, se amplía el VBV de escritorio a 2 fotogramas, se extiende la recuperación de texto a H.265 y el refinado estático baja de QP 36 a QP 24.",
@@ -765,7 +801,11 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-22",
+    "Novidades da versão 1.7.13-23",
+    "Corrigido o aumento de latência de vídeo da versão anterior preservando a nitidez do texto: Windows NVIDIA NVENC H.265 volta ao Preset P1 de latência ultrabaixa sem Spatial AQ de passagem única, com VBV compacto de 1,5 quadro e sem reconfigurações frequentes, mantendo o refinamento suave até QP 30 em telas realmente estáticas (>= 600 ms). No macOS Metal, o modo compositor permanece dentro de um único VSync com CAS leve de 5 amostras, e o Direct-to-Display unifica Catmull-Rom + CAS em 6 leituras.",
+    "Corrigido o esticamento breve ocasional da tela no modo de jogo em tela cheia no macOS: a troca de contentsGravity ao entrar ou sair do Direct-to-Display agora ocorre de forma atômica junto ao novo quadro em uma única CATransaction.",
+    "Reforçada a manutenção no topo da cobertura de privacidade do Windows na mesma camada (ZBID_ABOVELOCK_UX) quando houver sobreposição; para apagamento físico completo que impeça inclusive janelas de IME no Windows 11, selecione o modo integrado «Desligar monitor físico».",
+    "Anteriormente na versão 1.7.13-22",
     "Corrigido o mouse rápido demais e impreciso no modo de jogo em tela cheia: hosts Windows agora enviam delta bruto direto quando o cursor 3D está oculto/travado e usam movimento linear 1:1 ignorando a dupla aceleração do Windows (EPP) com respeito a ClipCursor para cursores visíveis; no macOS, deltas de hardware sem aceleração são lidos via Raw HID quando o Monitoramento de Entrada já está autorizado (com fallback automático para trackpad). A taxa subiu para 500 Hz (2 ms), com ajuste independente de «Sensibilidade do mouse no jogo» e histerese de 450 ms no macOS Direct-to-Display.",
     "Nitidez aprimorada ao ampliar em tela cheia no macOS Metal e Windows/Linux OpenGL: removido o limite 1,0x do drawable no macOS Metal fora de scanout direto para eliminar o desfoque duplo do compositor, e atualizado o escalonamento em Metal e OpenGL (NV12 e RGB D3D11) para Catmull-Rom Bicubic 5-tap com nitidez adaptativa CAS (mantendo 1:1 intacto).",
     "Mais clareza de texto no Windows NVIDIA NVENC (H.265 / H.264): H.265 em <= 60 fps promovido para Preset P2 com Spatial AQ leve (com fallback automático), limite Intra QP reduzido em 1080p/1440p, VBV ajustado para 2 quadros, recuperação de texto estendida ao H.265 e refinamento estático aprofundado de QP 36 para QP 24.",
@@ -850,7 +890,11 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-22 sürümündeki yenilikler",
+    "1.7.13-23 sürümündeki yenilikler",
+    "Önceki sürümde oluşan video gecikmesi artışı metin keskinliği korunarak giderildi: Windows NVIDIA NVENC H.265 ultra düşük gecikmeli Preset P1, tek geçişli Spatial AQ kapalı, 1,5 karelik sıkı VBV ve sık yeniden yapılandırma olmadan çalışacak şekilde düzenlendi; gerçek durağan ekranlarda (>= 600 ms) yumuşak QP 30 iyileştirmesi korundu. macOS Metal bileştirici modu tek VSync içinde kalacak şekilde hafif 5-tap CAS kullanır; Direct-to-Display ise Catmull-Rom + CAS işlemini 6 örnekte birleştirir.",
+    "macOS tam ekran Oyun Modunda görüntünün zaman zaman kısa süre esneyip geri dönmesi düzeltildi: Direct-to-Display geçişlerinde yeni kare ve contentsGravity tek bir CATransaction içinde atomik olarak uygulanır.",
+    "Windows yüksek katmanlı gizlilik örtüsünün aynı bantta (ZBID_ABOVELOCK_UX) en üstte kalma koruması güçlendirildi; Windows 11 IME penceresini de tamamen engelleyen gerçek karartma için ayarlardaki yerleşik «Fiziksel ekranı kapat» modunu seçin.",
+    "1.7.13-22 önceki değişiklikler",
     "Tam ekran Oyun Modunda farenin aşırı hızlı ve kontrolsüz olması düzeltildi: Windows ana bilgisayarlar gizli/kilitli 3B oyun imleçleri için ham hareketi doğrudan iletirken, masaüstü ve menüdeki görünür imleçlerde Windows EPP çift hızlanmasını atlayan 1:1 doğrusal konumlandırma uygular (ClipCursor ve çoklu ekran uyumlu). macOS istemciler Giriş İzleme izni varsa Raw HID üzerinden hızlanmasız donanım hareketi okur (izleme dörtgeni için otomatik geri dönüş); gönderim sıklığı 500 Hz (2 ms) yapıldı, bağımsız «Oyun faresi hassasiyeti» ayarı ve macOS Direct-to-Display 450 ms titreşim önleme eklendi.",
     "macOS Metal ve Windows/Linux OpenGL için tam ekran büyütme netliği yükseltildi: macOS Metal’de doğrudan tarama dışındaki büyütmelerde 1.0x çizim boyutu sınırı kaldırılarak çift bulanıklık giderildi; Metal ve OpenGL (NV12 ve D3D11 RGB) büyütme yollarına 5-tap Catmull-Rom Bicubic ve uyarlanabilir CAS keskinleştirme eklendi (1:1 doğal çözünürlük korunur).",
     "Windows NVIDIA NVENC (H.265 / H.264) masaüstü metin keskinliği iyileştirildi: <= 60 fps H.265 akışları Preset P2 ve hafif Spatial AQ (güvenli geri dönüşlü) düzeyine çıkarıldı; 1080p/1440p Intra QP üst sınırı sıkılaştırıldı, VBV 2 kareye çıkarıldı, H.265 düşük frekanslı metin kurtarma eklendi ve durağan ekran iyileştirme tabanı QP 36’dan QP 24’e düşürüldü.",
@@ -935,7 +979,11 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-22",
+    "מה חדש בגרסה 1.7.13-23",
+    "תוקנה העלייה בהשהיית הווידאו מהגרסה הקודמת תוך שמירה על חדות הטקסט: Windows NVIDIA NVENC H.265 חוזר ל-Preset P1 בהשהיה נמוכה במיוחד ללא Spatial AQ חד-מעברי, עם VBV הדוק של 1.5 פריימים וללא הגדרות מחדש תכופות, תוך שמירה על חידוד עדין ל-QP 30 במסך סטטי (>= 600 ms). ב-macOS Metal מצב הקומפוזיטור נשאר בתוך VSync יחיד עם CAS קל של 5 דגימות, וב-Direct-to-Display אוחדו Catmull-Rom + CAS ל-6 דגימות.",
+    "תוקנה מתיחה קצרה אקראית של התמונה במצב משחק במסך מלא ב-macOS: החלפת contentsGravity בכניסה ויציאה מ-Direct-to-Display מתבצעת כעת אטומית יחד עם הפריים החדש באותה CATransaction.",
+    "חוזקה שמירת העדיפות העליונה של כיסוי הפרטיות ב-Windows בתוך שכבת ZBID_ABOVELOCK_UX; להשחרה פיזית מלאה המונעת גם חלונות IME ב-Windows 11, בחרו בהגדרות במצב המובנה «כיבוי צג פיזי».",
+    "קודם בגרסה 1.7.13-22",
     "תוקנה בעיית עכבר מהיר ולא מדויק במצב משחק במסך מלא: מארחי Windows מעבירים כעת תנועה גולמית ישירה למשחקי 3D עם סמן מוסתר/נעול, ומשתמשים בתנועה ליניארית 1:1 העוקפת האצה כפולה של Windows (EPP) עם תמיכה ב-ClipCursor עבור סמנים גלויים; ב-macOS נקראות תזוזות חומרה ללא האצה דרך Raw HID כאשר הרשאת ניטור קלט כבר ניתנה (עם נפילה חלקה למשטח מגע). קצב השליחה עלה ל-500 Hz (2 ms), נוספה הגדרה עצמאית ל«רגישות עכבר במצב משחק» ומניעת ריצוד של 450 ms ב-Direct-to-Display.",
     "שודרגה חדות ההגדלה במסך מלא ב-macOS Metal וב-Windows/Linux OpenGL: הוסרה מגבלת 1.0x לגודל הציור ב-macOS Metal כדי למנוע טשטוש כפול, ונוסף שיידר הגדלה Catmull-Rom Bicubic 5-tap עם חידוד ניגודיות אדפטיבי (CAS) ב-Metal וב-OpenGL (ל-NV12 ול-D3D11 RGB), ללא פגיעה בתצוגת 1:1 טבעית.",
     "שופרה חדות הטקסט בקידוד Windows NVIDIA NVENC (H.265 / H.264): שדרוג H.265 עד 60 fps ל-Preset P2 עם Spatial AQ קל (כולל גיבוי אוטומטי), הידוק Intra QP ב-1080p/1440p, הרחבת VBV ל-2 פריימים, הוספת שחזור טקסט ל-H.265 והעמקת חידוד תמונה סטטית מ-QP 36 ל-QP 24.",
@@ -1020,7 +1068,11 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-22",
+    "Có gì mới trong phiên bản 1.7.13-23",
+    "Khắc phục tình trạng tăng độ trễ hình ảnh ở bản trước mà vẫn giữ độ nét chữ: Windows NVIDIA NVENC H.265 trở lại Preset P1 độ trễ cực thấp, tắt Spatial AQ một lượt, VBV gọn 1,5 khung và loại bỏ tái cấu hình liên tục khi thao tác thưa, đồng thời giữ tinh chỉnh mượt QP 30 khi màn hình thực sự tĩnh (>= 600 ms). Trên macOS Metal, chế độ tổng hợp giữ kích thước nguồn để nằm gọn trong 1 chu kỳ VSync kèm CAS 5-tap nhẹ, còn Direct-to-Display gộp Catmull-Rom + CAS thành 6 lần lấy mẫu.",
+    "Khắc phục lỗi hình ảnh thỉnh thoảng bị kéo giãn thoáng qua rồi khôi phục ở chế độ Trò chơi toàn màn hình trên macOS: việc đổi contentsGravity khi bật/tắt Direct-to-Display nay được cam kết nguyên tử cùng khung hình mới trong một CATransaction duy nhất.",
+    "Tăng cường giữ lớp trên cùng cho màn che riêng tư Windows trong cùng tầng (ZBID_ABOVELOCK_UX) khi có cửa sổ chồng lên; để tắt đen phần cứng hoàn toàn tránh cả khung gõ IME trên Windows 11, hãy chọn chế độ «Tắt màn hình vật lý» có sẵn trong cài đặt.",
+    "Trước đó trong bản 1.7.13-22",
     "Khắc phục chuột quá nhanh và thiếu chính xác ở chế độ Trò chơi toàn màn hình: máy chủ Windows nay truyền trực tiếp dữ liệu thô cho con trỏ 3D ẩn/khóa và dùng dịch chuyển tuyến tính 1:1 bỏ qua tăng tốc kép Windows (EPP) có tôn trọng ClipCursor cho con trỏ hiển thị; trên macOS đọc độ dịch chuyển phần cứng không tăng tốc qua Raw HID khi đã có quyền Giám sát nhập liệu (tự động dự phòng cho bàn di chuột). Tần số gửi nâng lên 500 Hz (2 ms), thêm mục «Độ nhạy chuột chế độ chơi game» độc lập và chống nhấp nháy 450 ms cho macOS Direct-to-Display.",
     "Nâng cấp độ sắc nét khi phóng to toàn màn hình trên macOS Metal và Windows/Linux OpenGL: gỡ giới hạn kích thước vẽ 1.0x trên macOS Metal ngoài chế độ xuất trực tiếp để loại bỏ nhòe hai lớp, đồng thời nâng cấp bộ đổ bóng phóng to trên Metal và OpenGL (NV12 và D3D11 RGB) sang Catmull-Rom Bicubic 5-tap kèm làm nét thích ứng CAS (giữ nguyên bản 1:1 không can thiệp).",
     "Tăng rõ rệt độ nét chữ của Windows NVIDIA NVENC (H.265 / H.264): nâng H.265 <= 60 fps lên Preset P2 cùng Spatial AQ nhẹ (có tự động hạ cấp an toàn), siết trần Intra QP ở 1080p/1440p, nới VBV lên 2 khung hình, bổ sung phục hồi chữ tần số thấp cho H.265 và hạ sàn tinh chỉnh khung tĩnh từ QP 36 xuống QP 24.",
