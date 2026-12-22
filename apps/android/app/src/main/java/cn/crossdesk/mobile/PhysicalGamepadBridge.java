@@ -731,7 +731,7 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
             int effectAmp = vibrator.hasAmplitudeControl() ? amplitude : VibrationEffect.DEFAULT_AMPLITUDE;
             vibrator.vibrate(VibrationEffect.createOneShot(durationMs, effectAmp));
             return true;
-        } catch (SecurityException | RuntimeException ignored) {
+        } catch (RuntimeException ignored) {
             return false;
         }
     }
@@ -743,7 +743,7 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
             if (vibrator != null && vibrator.hasVibrator()) {
                 vibrator.cancel();
             }
-        } catch (SecurityException | RuntimeException ignored) {
+        } catch (RuntimeException ignored) {
         }
     }
 
@@ -763,7 +763,7 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
                 return Api31Rumble.defaultPhoneVibrator(appContext);
             }
             return appContext.getSystemService(Vibrator.class);
-        } catch (SecurityException | RuntimeException ignored) {
+        } catch (RuntimeException ignored) {
             return null;
         }
     }
@@ -778,7 +778,7 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
             int effectAmp = vibrator.hasAmplitudeControl() ? amplitude : VibrationEffect.DEFAULT_AMPLITUDE;
             vibrator.vibrate(VibrationEffect.createOneShot(durationMs, effectAmp));
             return true;
-        } catch (SecurityException | RuntimeException ignored) {
+        } catch (RuntimeException ignored) {
             return false;
         }
     }
@@ -790,7 +790,7 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
             if (vibrator.hasVibrator()) {
                 vibrator.cancel();
             }
-        } catch (SecurityException | RuntimeException ignored) {
+        } catch (RuntimeException ignored) {
         }
     }
 
@@ -849,7 +849,7 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
                 }
                 manager.vibrate(combination.combine());
                 return true;
-            } catch (SecurityException | RuntimeException ignored) {
+            } catch (RuntimeException ignored) {
                 return false;
             }
         }
@@ -860,7 +860,7 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
                 if (manager != null) {
                     manager.cancel();
                 }
-            } catch (SecurityException | RuntimeException ignored) {
+            } catch (RuntimeException ignored) {
             }
         }
 
