@@ -100,6 +100,8 @@ jobs:
           "$toolroot/target/bin/osxcross-conf"
 
       - name: Download pinned header for the shared wire sources
+        env:
+          PROBE_ROOT: ${{ runner.temp }}/crossdeck-cross-probe
         shell: bash
         run: |
           set -euo pipefail
