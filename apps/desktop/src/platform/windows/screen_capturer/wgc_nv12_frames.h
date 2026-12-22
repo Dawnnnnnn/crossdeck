@@ -67,8 +67,9 @@ inline bool PinWgcPluginModule() {
   return pinned;
 }
 
-// Matches DxgiNv12Frames: some Intel video processors sample only the left
-// column of each 2x2 block, turning ClearType subpixels into colored strokes.
+// Matches DxgiNv12Frames: hardware video processors across GPU vendors
+// (Intel, AMD, NVIDIA) can point-sample a single column of each 2x2 block,
+// turning Windows ClearType subpixels into cyan/orange color fringes.
 // Write limited-range BT.601 directly to NV12 with full-resolution Y and
 // centered 2x2 averaged UV.
 inline constexpr char kWgcBgraToNv12Shader[] = R"hlsl(
@@ -223,6 +224,7 @@ class WgcNv12Frame {
       return false;
     }
     if (video) {
+      if (!enumerator) return false;
       D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC view{};
       view.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
       if (FAILED(video->CreateVideoProcessorOutputView(
@@ -405,31 +407,46 @@ class WgcNv12Frames {
   inline bool Init(const D3D11_TEXTURE2D_DESC& desc, UINT width, UINT height);
 
   bool InitBgraShaders() {
+    bgra_view_.Reset();
+    vertex_shader_.Reset();
+    y_shader_.Reset();
+    uv_shader_.Reset();
     const auto compile = [](const char* entry, const char* profile,
                             ID3DBlob** code) {
       return D3DCompile(detail::kWgcBgraToNv12Shader,
                         sizeof(detail::kWgcBgraToNv12Shader) - 1, nullptr,
                         nullptr, nullptr, entry, profile, 0, 0, code, nullptr);
     };
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> bgra_view;
     Microsoft::WRL::ComPtr<ID3DBlob> vertex;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader;
     if (FAILED(device_->CreateShaderResourceView(source_.Get(), nullptr,
-                                                 &bgra_view_)) ||
+                                                 &bgra_view)) ||
         FAILED(compile("FullscreenTriangle", "vs_4_0", &vertex)) ||
         FAILED(device_->CreateVertexShader(vertex->GetBufferPointer(),
                                            vertex->GetBufferSize(), nullptr,
-                                           &vertex_shader_))) {
+                                           &vertex_shader))) {
       return false;
     }
-    const auto create_pixel_shader = [&](const char* entry,
-                                         ID3D11PixelShader** shader) {
-      Microsoft::WRL::ComPtr<ID3DBlob> code;
-      return SUCCEEDED(compile(entry, "ps_4_0", &code)) &&
-             SUCCEEDED(device_->CreatePixelShader(code->GetBufferPointer(),
-                                                  code->GetBufferSize(),
-                                                  nullptr, shader));
-    };
-    return create_pixel_shader("Luma", &y_shader_) &&
-           create_pixel_shader("Chroma", &uv_shader_);
+    const auto create_pixel_shader =
+        [&](const char* entry,
+            Microsoft::WRL::ComPtr<ID3D11PixelShader>& shader) {
+          Microsoft::WRL::ComPtr<ID3DBlob> code;
+          return SUCCEEDED(compile(entry, "ps_4_0", &code)) &&
+                 SUCCEEDED(device_->CreatePixelShader(code->GetBufferPointer(),
+                                                      code->GetBufferSize(),
+                                                      nullptr, &shader));
+        };
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> y_shader, uv_shader;
+    if (!create_pixel_shader("Luma", y_shader) ||
+        !create_pixel_shader("Chroma", uv_shader)) {
+      return false;
+    }
+    bgra_view_ = std::move(bgra_view);
+    vertex_shader_ = std::move(vertex_shader);
+    y_shader_ = std::move(y_shader);
+    uv_shader_ = std::move(uv_shader);
+    return true;
   }
 
   void DrawNv12(const WgcNv12Frame& slot) {
@@ -608,20 +625,32 @@ inline bool WgcNv12Frames::Init(const D3D11_TEXTURE2D_DESC& desc, UINT width,
   output_width_ = width;
   output_height_ = height;
   if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
-    const bool intel = detail::WgcD3D11AdapterVendorId(device_.Get()) ==
-                       detail::kWgcIntelAdapterVendorId;
+    scaler_ = std::make_shared<WgcNv12Scaler>();
     auto source_desc = desc;
     source_desc.Width = width;
     source_desc.Height = height;
     source_desc.Usage = D3D11_USAGE_DEFAULT;
     source_desc.CPUAccessFlags = source_desc.MiscFlags = 0;
-    source_desc.BindFlags =
-        intel ? D3D11_BIND_SHADER_RESOURCE : D3D11_BIND_RENDER_TARGET;
+    if ((desc.Width & ~1u) == width && (desc.Height & ~1u) == height) {
+      source_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      if (SUCCEEDED(device_->CreateTexture2D(&source_desc, nullptr, &source_)) &&
+          InitBgraShaders()) {
+        return true;
+      }
+      bgra_view_.Reset();
+      vertex_shader_.Reset();
+      y_shader_.Reset();
+      uv_shader_.Reset();
+      source_.Reset();
+      LOG_WARN(
+          "WGC: BGRA->NV12 shader init failed ({}x{} -> {}x{}); falling back "
+          "to video processor",
+          desc.Width, desc.Height, width, height);
+    }
+    source_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
     if (FAILED(device_->CreateTexture2D(&source_desc, nullptr, &source_))) {
       return false;
     }
-    scaler_ = std::make_shared<WgcNv12Scaler>();
-    if (intel) return InitBgraShaders();
   }
 
   if (FAILED(device_.As(&video_)) || FAILED(context_.As(&video_context_))) {

@@ -15,9 +15,10 @@ using Microsoft::WRL::ComPtr;
 namespace {
 constexpr unsigned kReadbackFailureLimit = 3;
 
-// Some Intel video processors sample only the left column of each 2x2
-// block, turning ClearType subpixels into colored strokes. Write limited
-// range BT.601 directly to NV12 with full-resolution Y and centered UV.
+// Hardware video processors across GPU vendors (Intel, AMD, NVIDIA) can
+// point-sample a single column of each 2x2 block, turning Windows ClearType
+// subpixels into cyan/orange color fringes. Write limited-range BT.601
+// directly to NV12 with full-resolution Y and 2x2 centered averaged UV.
 constexpr char kBgraToNv12[] = R"hlsl(
 Texture2D<float4> desktop : register(t0);
 
@@ -120,6 +121,7 @@ bool DxgiNv12Frame::Init(ID3D11Device* device, ID3D11VideoDevice* video,
       FAILED(dxgi->GetSharedHandle(&handle)) || !handle)
     return false;
   if (video) {
+    if (!enumerator) return false;
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC view{};
     view.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
     if (FAILED(video->CreateVideoProcessorOutputView(
@@ -211,27 +213,37 @@ int DxgiNv12Frame::Readback(void* owner, uint8_t* destination, size_t size) {
 }
 
 bool DxgiNv12Frames::InitBgraShaders() {
+  vertex_shader_.Reset();
+  y_shader_.Reset();
+  uv_shader_.Reset();
   const auto compile = [](const char* entry, const char* profile,
                           ID3DBlob** code) {
     return D3DCompile(kBgraToNv12, sizeof(kBgraToNv12) - 1, nullptr, nullptr,
                       nullptr, entry, profile, 0, 0, code, nullptr);
   };
   ComPtr<ID3DBlob> vertex;
+  ComPtr<ID3D11VertexShader> vertex_shader;
   if (FAILED(compile("FullscreenTriangle", "vs_4_0", &vertex)) ||
       FAILED(device_->CreateVertexShader(vertex->GetBufferPointer(),
                                          vertex->GetBufferSize(), nullptr,
-                                         &vertex_shader_)))
+                                         &vertex_shader)))
     return false;
   const auto create_pixel_shader = [&](const char* entry,
-                                       ID3D11PixelShader** shader) {
+                                       ComPtr<ID3D11PixelShader>& shader) {
     ComPtr<ID3DBlob> code;
     return SUCCEEDED(compile(entry, "ps_4_0", &code)) &&
            SUCCEEDED(device_->CreatePixelShader(code->GetBufferPointer(),
                                                 code->GetBufferSize(), nullptr,
-                                                shader));
+                                                &shader));
   };
-  return create_pixel_shader("Luma", &y_shader_) &&
-         create_pixel_shader("Chroma", &uv_shader_);
+  ComPtr<ID3D11PixelShader> y_shader, uv_shader;
+  if (!create_pixel_shader("Luma", y_shader) ||
+      !create_pixel_shader("Chroma", uv_shader))
+    return false;
+  vertex_shader_ = std::move(vertex_shader);
+  y_shader_ = std::move(y_shader);
+  uv_shader_ = std::move(uv_shader);
+  return true;
 }
 
 bool DxgiNv12Frames::EnsureCopyFallback(const D3D11_TEXTURE2D_DESC& desc) {
@@ -263,13 +275,20 @@ bool DxgiNv12Frames::EnsureCopyFallback(const D3D11_TEXTURE2D_DESC& desc) {
 
 void DxgiNv12Frames::DrawNv12(const DxgiNv12Frame& slot,
                               ID3D11ShaderResourceView* bgra_view) {
+  context_->IASetInputLayout(nullptr);
   context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   context_->VSSetShader(vertex_shader_.Get(), nullptr, 0);
+  context_->GSSetShader(nullptr, nullptr, 0);
+  context_->RSSetState(nullptr);
+  context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+  context_->OMSetDepthStencilState(nullptr, 0);
   context_->PSSetShaderResources(0, 1, &bgra_view);
   const auto draw = [&](ID3D11RenderTargetView* target,
                         ID3D11PixelShader* shader, float scale) {
-    const D3D11_VIEWPORT viewport{0, 0, source_width_ * scale,
-                                  source_height_ * scale, 0, 1};
+    const D3D11_VIEWPORT viewport{0.0f, 0.0f,
+                                  static_cast<float>(source_width_) * scale,
+                                  static_cast<float>(source_height_) * scale,
+                                  0.0f, 1.0f};
     context_->RSSetViewports(1, &viewport);
     context_->OMSetRenderTargets(1, &target, nullptr);
     context_->PSSetShader(shader, nullptr, 0);
@@ -293,13 +312,17 @@ bool DxgiNv12Frames::Init(const D3D11_TEXTURE2D_DESC& desc, UINT width,
   source_width_ = desc.Width;
   source_height_ = desc.Height;
   if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
-    const bool intel = minirtc::D3D11AdapterVendorId(device_.Get()) ==
-                       minirtc::kIntelAdapterVendorId;
     scaler_ = std::make_shared<DxgiNv12Scaler>();
-    if (intel) return InitBgraShaders();
+    if (desc.Width == width && desc.Height == height) {
+      if (InitBgraShaders()) return true;
+      LOG_WARN(
+          "DXGI: BGRA->NV12 shader init failed ({}x{}); falling back to "
+          "video processor",
+          width, height);
+    }
   }
 
-  // Keep the video processor for other adapters and NV12 scaling.
+  // Keep the video processor for NV12 scaling, resized BGRA, or shader fallback.
   if (FAILED(device_.As(&video_)) || FAILED(context_.As(&video_context_)))
     return false;
   const auto init_enumerator = [&](D3D11_VIDEO_USAGE usage) -> bool {

@@ -442,10 +442,87 @@ class AmfVideoEncoder final : public MediaCodec {
         config_.video_content_type == MiniRtcVideoContentTypeScreenContent;
     if (screen_content)
       SetProperty(component, properties_.filler_data, false);
-    // The capture GPU converter and libyuv's CPU path produce studio-range BT.601.
+    // The capture GPU converter and libyuv's CPU path produce studio-range BT.601
+    // from sRGB (BT.709 primaries) desktop frames. Explicitly signal studio range
+    // and color metadata so decoders (notably Apple VideoToolbox at >=1080p) do
+    // not infer BT.709 matrix coefficients from resolution alone.
     const amf_int64 bt601 = AMF_VIDEO_CONVERTER_COLOR_PROFILE_601;
     if (!SetProperty(component, properties_.input_color, bt601) ||
         !SetProperty(component, properties_.output_color, bt601)) return false;
+    if (codec_ == VideoCodecType::H265) {
+#ifdef AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE
+      component->SetProperty(
+          AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE,
+          amf_int64(AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_STUDIO));
+#elif defined(AMF_VIDEO_ENCODER_HEVC_OUTPUT_FULL_RANGE_COLOR)
+      component->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_FULL_RANGE_COLOR,
+                             false);
+#endif
+#ifdef AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PRIMARIES
+      component->SetProperty(AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PRIMARIES,
+                             amf_int64(AMF_COLOR_PRIMARIES_BT709));
+#endif
+#ifdef AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES
+      component->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES,
+                             amf_int64(AMF_COLOR_PRIMARIES_BT709));
+#endif
+#ifdef AMF_VIDEO_ENCODER_HEVC_INPUT_TRANSFER_CHARACTERISTIC
+      component->SetProperty(
+          AMF_VIDEO_ENCODER_HEVC_INPUT_TRANSFER_CHARACTERISTIC,
+          amf_int64(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
+#endif
+#ifdef AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC
+      component->SetProperty(
+          AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,
+          amf_int64(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
+#endif
+    } else if (codec_ == VideoCodecType::H264) {
+#ifdef AMF_VIDEO_ENCODER_INPUT_FULL_RANGE_COLOR
+      component->SetProperty(AMF_VIDEO_ENCODER_INPUT_FULL_RANGE_COLOR, false);
+#endif
+#ifdef AMF_VIDEO_ENCODER_OUTPUT_FULL_RANGE_COLOR
+      component->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_FULL_RANGE_COLOR, false);
+#elif defined(AMF_VIDEO_ENCODER_FULL_RANGE_COLOR)
+      component->SetProperty(AMF_VIDEO_ENCODER_FULL_RANGE_COLOR, false);
+#endif
+#ifdef AMF_VIDEO_ENCODER_INPUT_COLOR_PRIMARIES
+      component->SetProperty(AMF_VIDEO_ENCODER_INPUT_COLOR_PRIMARIES,
+                             amf_int64(AMF_COLOR_PRIMARIES_BT709));
+#endif
+#ifdef AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES
+      component->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES,
+                             amf_int64(AMF_COLOR_PRIMARIES_BT709));
+#endif
+#ifdef AMF_VIDEO_ENCODER_INPUT_TRANSFER_CHARACTERISTIC
+      component->SetProperty(
+          AMF_VIDEO_ENCODER_INPUT_TRANSFER_CHARACTERISTIC,
+          amf_int64(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
+#endif
+#ifdef AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC
+      component->SetProperty(
+          AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC,
+          amf_int64(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
+#endif
+    } else if (codec_ == VideoCodecType::AV1) {
+#ifdef AMF_VIDEO_ENCODER_AV1_INPUT_COLOR_PRIMARIES
+      component->SetProperty(AMF_VIDEO_ENCODER_AV1_INPUT_COLOR_PRIMARIES,
+                             amf_int64(AMF_COLOR_PRIMARIES_BT709));
+#endif
+#ifdef AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PRIMARIES
+      component->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PRIMARIES,
+                             amf_int64(AMF_COLOR_PRIMARIES_BT709));
+#endif
+#ifdef AMF_VIDEO_ENCODER_AV1_INPUT_TRANSFER_CHARACTERISTIC
+      component->SetProperty(
+          AMF_VIDEO_ENCODER_AV1_INPUT_TRANSFER_CHARACTERISTIC,
+          amf_int64(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
+#endif
+#ifdef AMF_VIDEO_ENCODER_AV1_OUTPUT_TRANSFER_CHARACTERISTIC
+      component->SetProperty(
+          AMF_VIDEO_ENCODER_AV1_OUTPUT_TRANSFER_CHARACTERISTIC,
+          amf_int64(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
+#endif
+    }
     if (codec_ == VideoCodecType::H264 &&
         !SetProperty(component, AMF_VIDEO_ENCODER_B_PIC_PATTERN, amf_int64(0)))
       return false;

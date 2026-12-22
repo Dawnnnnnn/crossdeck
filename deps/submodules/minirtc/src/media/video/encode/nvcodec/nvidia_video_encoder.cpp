@@ -269,6 +269,20 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     const uint32_t intra_refresh_period = std::max<uint32_t>(max_fps_ * 5u, 300u);
     const uint32_t intra_refresh_cnt =
         std::min(intra_refresh_period - 1u, std::max<uint32_t>(max_fps_ / 2u, 30u));
+    // Capture NV12 inputs are studio-range BT.601 converted from sRGB
+    // (BT.709 primaries). Tag VUI / sequence-header colorimetry explicitly so
+    // decoders (notably Apple VideoToolbox at >=1080p) do not infer BT.709
+    // matrix coefficients from resolution alone.
+    const auto configure_bt601_vui =
+        [](NV_ENC_CONFIG_H264_VUI_PARAMETERS& vui) {
+          vui.videoSignalTypePresentFlag = 1;
+          vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+          vui.videoFullRangeFlag = 0;  // Studio / limited range (16-235 / 16-240).
+          vui.colourDescriptionPresentFlag = 1;
+          vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+          vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+          vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M;  // BT.601.
+        };
     if (codec_ == VideoCodecType::AV1) {
       // Bound the sequence's advertised maximum dimensions and level to this
       // stream. A resize creates a new sequence and starts with a key frame.
@@ -285,6 +299,10 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       av1.disableSeqHdr = 0;
       av1.repeatSeqHdr = 1;
       av1.idrPeriod = encodeConfig.gopLength;
+      av1.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+      av1.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+      av1.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M;
+      av1.colorRange = 0;  // Studio swing (limited range).
       if (enable_intra_refresh) {
         av1.enableIntraRefresh = 1;
         av1.intraRefreshPeriod = intra_refresh_period;
@@ -315,6 +333,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       hevc.repeatSPSPPS = 1;
       hevc.outputAUD = 1;
       hevc.enableFillerDataInsertion = 0;
+      configure_bt601_vui(hevc.hevcVUIParameters);
       if (enable_intra_refresh) {
         hevc.enableIntraRefresh = 1;
         hevc.intraRefreshPeriod = intra_refresh_period;
@@ -327,6 +346,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       h264.disableSPSPPS = 0;
       h264.repeatSPSPPS = 1;
       h264.enableFillerDataInsertion = 0;
+      configure_bt601_vui(h264.h264VUIParameters);
       if (enable_intra_refresh) {
         h264.enableIntraRefresh = 1;
         h264.intraRefreshPeriod = intra_refresh_period;

@@ -595,7 +595,36 @@ class WmfVideoEncoder::Impl : public WmfTransform {
         : FrameRateCeiling();
     MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE, fps, 1);
     MFSetAttributeRatio(output.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+    // Capture NV12 surfaces use studio-range BT.601 derived from sRGB (BT.709
+    // primaries). Tag colorimetry explicitly so decoders (e.g. VideoToolbox at
+    // >=1080p) do not infer BT.709 matrix coefficients, while falling back
+    // gracefully if a strict MFT rejects extended color attributes.
+    const auto set_full_bt601_color = [](IMFMediaType* type) {
+      type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601);
+      type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+      type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+      type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+    };
+    const auto clear_primaries_and_transfer = [](IMFMediaType* type) {
+      type->DeleteItem(MF_MT_VIDEO_PRIMARIES);
+      type->DeleteItem(MF_MT_TRANSFER_FUNCTION);
+    };
+    const auto clear_all_color = [](IMFMediaType* type) {
+      type->DeleteItem(MF_MT_YUV_MATRIX);
+      type->DeleteItem(MF_MT_VIDEO_NOMINAL_RANGE);
+      type->DeleteItem(MF_MT_VIDEO_PRIMARIES);
+      type->DeleteItem(MF_MT_TRANSFER_FUNCTION);
+    };
+    set_full_bt601_color(output.Get());
     hr = encoder_->SetOutputType(output_id_, output.Get(), 0);
+    if (FAILED(hr)) {
+      clear_primaries_and_transfer(output.Get());
+      hr = encoder_->SetOutputType(output_id_, output.Get(), 0);
+    }
+    if (FAILED(hr)) {
+      clear_all_color(output.Get());
+      hr = encoder_->SetOutputType(output_id_, output.Get(), 0);
+    }
     if (FAILED(hr)) return hr;
     hr = MFCreateMediaType(&input);
     if (FAILED(hr)) return hr;
@@ -605,7 +634,16 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     input->DeleteItem(MF_MT_MPEG2_LEVEL);
     input->DeleteItem(MF_MT_AVG_BITRATE);
     input->SetUINT32(MF_MT_DEFAULT_STRIDE, config_.init_width);
+    set_full_bt601_color(input.Get());
     hr = encoder_->SetInputType(input_id_, input.Get(), 0);
+    if (FAILED(hr)) {
+      clear_primaries_and_transfer(input.Get());
+      hr = encoder_->SetInputType(input_id_, input.Get(), 0);
+    }
+    if (FAILED(hr)) {
+      clear_all_color(input.Get());
+      hr = encoder_->SetInputType(input_id_, input.Get(), 0);
+    }
     if (FAILED(hr)) return hr;
     if (capture_device_) {
       hr = MFCreateVideoSampleAllocatorEx(IID_PPV_ARGS(&surface_allocator_));

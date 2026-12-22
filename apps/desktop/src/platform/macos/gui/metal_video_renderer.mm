@@ -612,6 +612,14 @@ NSDictionary<NSAttributedStringKey, id>* CrossDeskOverlayTextAttrs(
     self.layer.masksToBounds = YES;
     _surface = [CAMetalLayer layer];
     _surface.contentsGravity = kCAGravityResizeAspect;
+    // Desktop capture pixels are in sRGB primaries. Tagging CAMetalLayer
+    // explicitly lets macOS map sRGB accurately on Display P3 panels
+    // (including Direct-to-Display scanout) instead of oversaturating.
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (srgb) {
+      _surface.colorspace = srgb;
+      CGColorSpaceRelease(srgb);
+    }
     [self.layer addSublayer:_surface];
   }
   return self;
@@ -2973,6 +2981,7 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNv12Internal(
                   uv_source + static_cast<size_t>(row) * width, width);
     }
 
+    target->color = {};
     target->remote_id.assign(remote_id);
     target->sequence = frames.next_sequence++;
     target->timing = timing;
