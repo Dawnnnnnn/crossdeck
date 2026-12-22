@@ -386,6 +386,8 @@ bool MacRawMouseCapture::TakeDelta(double& dx, double& dy) {
   }
   const int64_t now_ms = MonotonicNowMs();
   if (now_ms < last_ms || now_ms - last_ms > kRawMouseActiveWindowMs) {
+    impl_->delta_x.store(0, std::memory_order_relaxed);
+    impl_->delta_y.store(0, std::memory_order_relaxed);
     return false;
   }
   const int64_t x = impl_->delta_x.exchange(0, std::memory_order_acq_rel);

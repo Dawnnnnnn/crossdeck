@@ -111,12 +111,12 @@ inline constexpr uint32_t ComputeDesktopMaxIntraQp(NvencDesktopCodec codec,
 inline uint32_t ComputeDesktopVbvBits(uint64_t bitrate_bps, uint32_t fps) {
   const uint64_t safe_fps = std::clamp<uint64_t>(fps, 15u, 240u);
   const uint64_t frame_budget_bits = (bitrate_bps * 2u) / safe_fps;
-  const uint64_t max_vbv_bits = std::max<uint64_t>(1u, bitrate_bps / 6u);
-  const uint64_t min_vbv_bits = std::min(kMinDesktopVbvBits, max_vbv_bits);
+  const uint64_t max_vbv_bits = (std::max<uint64_t>)(1u, bitrate_bps / 6u);
+  const uint64_t min_vbv_bits = (std::min)(kMinDesktopVbvBits, max_vbv_bits);
   const uint64_t clamped_bits =
       std::clamp<uint64_t>(frame_budget_bits, min_vbv_bits, max_vbv_bits);
   return static_cast<uint32_t>(std::clamp<uint64_t>(
-      clamped_bits, 1u, std::numeric_limits<uint32_t>::max()));
+      clamped_bits, 1u, (std::numeric_limits<uint32_t>::max)()));
 }
 
 inline bool ShouldSampleDesktopIdleSignature(
@@ -154,7 +154,7 @@ inline NvidiaDesktopDetailDecision EvaluateDesktopDetail(
     // tighten QP when the previous frame was coarse and within budget.
     const uint32_t budget_fps =
         interval_ms >= kDesktopLowFreqSlowIntervalMs ? 10u : 15u;
-    fps = std::min(fps, budget_fps);
+    fps = (std::min)(fps, budget_fps);
     const uint64_t single_frame_budget_bytes =
         static_cast<uint64_t>(input.average_bitrate_bps) /
         (8ull * static_cast<uint64_t>(budget_fps));
