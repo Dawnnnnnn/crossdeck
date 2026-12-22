@@ -45,7 +45,9 @@ public:
   struct VideoColorSpace {
     bool full_range = false;
     bool bt709 = false;
-    bool operator==(const VideoColorSpace&) const = default;
+    bool operator==(const VideoColorSpace& other) const {
+      return full_range == other.full_range && bt709 == other.bt709;
+    }
   };
 
   struct DirectScanoutStatsOverlay {

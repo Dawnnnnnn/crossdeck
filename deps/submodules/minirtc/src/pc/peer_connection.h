@@ -37,7 +37,7 @@
 
 namespace minirtc {
 
-typedef struct {
+struct PeerConnectionParams {
   bool use_cfg_file;
   std::string cfg_path;
 
@@ -76,7 +76,7 @@ typedef struct {
   bool disable_receiver_padding_probing;
   MiniRtcDesktopEncodingMode desktop_encoding_mode;
   MiniRtcVideoChromaFormat video_chroma_format = MiniRtcVideoChroma420;
-} PeerConnectionParams;
+};
 
 class PeerConnection {
  public:

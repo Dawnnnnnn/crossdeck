@@ -141,7 +141,7 @@ class NativeVideoFrameRef {
       const size_t copy_size =
           (std::min)(static_cast<size_t>(frame->struct_size), sizeof(frame_));
       std::memcpy(&frame_, frame, copy_size);
-      frame_.struct_size = sizeof(frame_);
+      frame_.struct_size = static_cast<uint32_t>(sizeof(frame_));
       frame_.retain(frame_.owner);
       valid_ = true;
     }
