@@ -11,6 +11,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <guiddef.h>
+#include <mmeapi.h>
 #include <mmreg.h>
 #endif
 

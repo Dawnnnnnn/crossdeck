@@ -388,6 +388,9 @@ class SpeakerCapturerWasapi::Impl {
             hr = rel_hr;
             break;
           }
+          if (frames == 0u) {
+            break;
+          }
         }
 
         const auto now = std::chrono::steady_clock::now();

@@ -183,6 +183,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   void MuteRemoteAudio(const std::shared_ptr<RemoteSession>& props);
   void UnmuteRemoteAudio(const std::shared_ptr<RemoteSession>& props);
   bool EffectiveMuteLocalAudio() const;
+  bool RemoteForceMuteLocalAudio() const;
   bool SupportsRemoteHostAudioMute() const;
   void HandleHostAudioCommand(const std::string& remote_id,
                               const HostAudioCommand& command);

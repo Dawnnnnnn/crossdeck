@@ -525,8 +525,11 @@ void PeerEventHandler::OnReceiveDataBuffer(
   if (remote_action.type == ControlType::host_audio_status) {
     if (viewer && source_id == viewer->control_data_label_) {
       std::lock_guard lock(viewer->host_audio_status_mutex_);
+      const bool out_of_band_unavailable =
+          remote_action.has.revision == 0 && remote_action.has.failed &&
+          !remote_action.has.supported;
       const bool accept =
-          !viewer->host_audio_status_received_ ||
+          out_of_band_unavailable || !viewer->host_audio_status_received_ ||
           static_cast<int32_t>(remote_action.has.revision -
                                viewer->host_audio_status_revision_) >= 0;
       if (accept) {
@@ -534,8 +537,9 @@ void PeerEventHandler::OnReceiveDataBuffer(
         viewer->host_audio_muted_ =
             remote_action.has.supported && remote_action.has.muted;
         viewer->host_audio_mute_failed_ = remote_action.has.failed;
-        viewer->host_audio_status_revision_ = remote_action.has.revision;
-        viewer->host_audio_status_received_ = true;
+        viewer->host_audio_status_revision_ =
+            out_of_band_unavailable ? 0 : remote_action.has.revision;
+        viewer->host_audio_status_received_ = !out_of_band_unavailable;
       }
     }
     return;
@@ -978,7 +982,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
                                          wire_id.size(), paused);
       if (remote_action.a)
         runtime->devices_.StartSpeakerCapturer();
-      else if (ret != 0 && !runtime->preview_subscriptions_.WantsAudio(runtime->ConnectedControllers()))
+      else if (ret != 0 && !runtime->RemoteForceMuteLocalAudio() &&
+               !runtime->preview_subscriptions_.WantsAudio(runtime->ConnectedControllers()))
         // On legacy transports stop shared capture only after the last listener.
         runtime->devices_.StopSpeakerCapturer();
     }

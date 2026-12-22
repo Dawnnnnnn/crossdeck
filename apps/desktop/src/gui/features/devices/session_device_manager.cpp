@@ -1100,8 +1100,13 @@ void SessionDeviceManager::RefreshIdleDisplays() {
 
 void SessionDeviceManager::UpdateSpeakerCaptureOptions(const std::vector<std::string>& controllers) {
   SpeakerCaptureController::Options options;
-  options.mute_local_output = !owner_.unattended_host_ && SpeakerCapturer::SupportsMutedOutput() &&
-      owner_.EffectiveMuteLocalAudio() && owner_.preview_subscriptions_.WantsAudio(controllers);
+  const bool remote_force_mute =
+      !controllers.empty() && owner_.RemoteForceMuteLocalAudio();
+  options.mute_local_output =
+      !owner_.unattended_host_ && SpeakerCapturer::SupportsMutedOutput() &&
+      (remote_force_mute ||
+       (owner_.EffectiveMuteLocalAudio() &&
+        owner_.preview_subscriptions_.WantsAudio(controllers)));
 #ifdef _WIN32
   options.capture_all_outputs = owner_.config_center_->IsCaptureAllAudioOutputsEnabled();
 #endif
@@ -1133,7 +1138,8 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
     if (all_interactive.empty()) {
       StopIdleSpeakerCapturer();
     } else if (owner_.DisplayResolutionsReadyForCapture()) {
-      bool start_speaker = false;
+      const bool remote_force_mute = owner_.RemoteForceMuteLocalAudio();
+      bool start_speaker = remote_force_mute && !speaker_capture_.IsRunning();
       bool all_subscribed = true;
       {
         std::lock_guard lock(capture_demand_->mutex);
@@ -1149,7 +1155,8 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
       }
       if (start_speaker) {
         StartSpeakerCapturer();
-      } else if (all_subscribed && !owner_.preview_subscriptions_.WantsAudio(all_interactive)) {
+      } else if (all_subscribed && !remote_force_mute &&
+                 !owner_.preview_subscriptions_.WantsAudio(all_interactive)) {
         StopSpeakerCapturer();
       }
     }

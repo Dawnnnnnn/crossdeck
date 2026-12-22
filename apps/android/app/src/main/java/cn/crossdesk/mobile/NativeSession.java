@@ -701,16 +701,18 @@ final class NativeSession implements AutoCloseable {
                             JSONObject status = event.optJSONObject("host_audio_status");
                             if (status != null) {
                                 long revision = status.optLong("revision", 0);
+                                boolean supported = status.optBoolean("supported", false);
+                                boolean failed = status.optBoolean("failed", false);
+                                boolean outOfBandUnavailable = (revision == 0 && failed && !supported);
                                 if (revision >= 0 && revision <= 0xffffffffL &&
-                                        (!hostAudioStatusReceived || (int)(revision - hostAudioStatusRevision) >= 0)) {
-                                    boolean supported = status.optBoolean("supported", false);
+                                        (outOfBandUnavailable || !hostAudioStatusReceived ||
+                                                (int)(revision - hostAudioStatusRevision) >= 0)) {
                                     boolean mutedValue = supported && status.optBoolean("muted", false);
-                                    boolean failed = status.optBoolean("failed", false);
                                     supportsRemoteHostAudioMute = supported;
                                     hostLocalAudioMuted = mutedValue;
                                     hostAudioMuteFailed = failed;
-                                    hostAudioStatusRevision = revision;
-                                    hostAudioStatusReceived = true;
+                                    hostAudioStatusRevision = outOfBandUnavailable ? 0 : revision;
+                                    hostAudioStatusReceived = !outOfBandUnavailable;
                                     listener.hostAudioChanged();
                                     if (failed) {
                                         listener.controlFeedback(L10n.tr(supported

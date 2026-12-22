@@ -205,6 +205,11 @@ bool GuiRuntime::EffectiveMuteLocalAudio() const {
   return config_center_ && config_center_->IsMuteLocalAudio();
 }
 
+bool GuiRuntime::RemoteForceMuteLocalAudio() const {
+  std::lock_guard lock(host_audio_mutex_);
+  return remote_mute_local_audio_override_.value_or(false);
+}
+
 bool GuiRuntime::SupportsRemoteHostAudioMute() const {
   return !unattended_host_ && SpeakerCapturer::SupportsMutedOutput();
 }
