@@ -180,6 +180,21 @@
       "he": "רגישות הסמן",
       "vi": "Độ nhạy con trỏ"
     },
+    "游戏鼠标灵敏度": {
+      "zh-Hans": "游戏鼠标灵敏度",
+      "en": "Game mouse sensitivity",
+      "ru": "Чувствительность мыши в игре",
+      "zh-Hant": "遊戲滑鼠靈敏度",
+      "ja": "ゲームマウス感度",
+      "ko": "게임 마우스 민감도",
+      "de": "Spielmaus-Empfindlichkeit",
+      "fr": "Sensibilité souris (jeu)",
+      "es": "Sensibilidad del ratón (juego)",
+      "pt-BR": "Sensibilidade do mouse (jogo)",
+      "tr": "Oyun fare hassasiyeti",
+      "he": "רגישות עכבר במשחק",
+      "vi": "Độ nhạy chuột chế độ game"
+    },
     "滚轮灵敏度": {
       "zh-Hans": "滚轮灵敏度",
       "en": "Scroll sensitivity",
@@ -22068,6 +22083,7 @@
   },
   "desktop": {
     "mouse_sensitivity": "鼠标灵敏度",
+    "game_mouse_sensitivity": "游戏鼠标灵敏度",
     "wheel_sensitivity": "滚轮灵敏度",
     "window_minimize": "最小化",
     "window_maximize": "最大化",
@@ -22780,6 +22796,7 @@
   "platforms": {
     "desktop": [
       "鼠标灵敏度",
+      "游戏鼠标灵敏度",
       "滚轮灵敏度",
       "翻转滚轮方向",
       "",

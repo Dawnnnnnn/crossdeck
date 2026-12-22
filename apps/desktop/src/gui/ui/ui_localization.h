@@ -466,6 +466,8 @@ inline int ApplyStreamWindowStrings(
     exit_hint.replace(pos, 3, exit_shortcut);
   strings.set_game_mode_exit_hint(Text(exit_hint));
   strings.set_mouse_sensitivity(Text(localization::mouse_sensitivity[language]));
+  strings.set_game_mouse_sensitivity(
+      Text(localization::game_mouse_sensitivity[language]));
   strings.set_wheel_sensitivity(Text(localization::wheel_sensitivity[language]));
   strings.set_keyboard(Text(localization::Literal("键盘", language)));
   auto& mapping = window->template global<ui::MappingStrings>();
