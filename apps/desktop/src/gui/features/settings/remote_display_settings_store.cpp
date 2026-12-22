@@ -38,7 +38,8 @@ bool RemoteDisplaySettingsStore::Load(const std::filesystem::path &path) {
               return v.is_number_integer() && v >= 0 && v <= kVideoFrameRates.back();
             })) continue;
         const VideoSettings settings{value[0].get<int>(), value[1].get<int>(),
-                                     value[2].get<int>(), 0, false, false};
+                                     value[2].get<int>(), 0, false, false,
+                                     false, ""};
         if (ValidVideoSettings(settings)) video_.emplace(device, settings);
       }
     }
@@ -59,6 +60,14 @@ bool RemoteDisplaySettingsStore::Load(const std::filesystem::path &path) {
         if (const auto it = value.find("true_color_444");
             it != value.end() && it->is_boolean()) {
           saved.true_color_444 = it->get<bool>();
+        }
+        if (const auto it = value.find("hdr_10bit");
+            it != value.end() && it->is_boolean()) {
+          saved.hdr_10bit = it->get<bool>();
+        }
+        if (saved.hdr_10bit.value_or(false) &&
+            saved.true_color_444.value_or(false)) {
+          saved.true_color_444 = false;
         }
         if (const auto it = value.find("auto_match_resolution");
             it != value.end() && it->is_boolean()) {
@@ -121,7 +130,7 @@ bool RemoteDisplaySettingsStore::RememberVideoSettings(
       it->second.preference == settings.preference) return true;
   auto updated = video_;
   updated[device] = {settings.quality, settings.frame_rate, settings.preference,
-                     0, false, false};
+                     0, false, false, false, ""};
   if (!Save(resolutions_, updated, toolbars_)) return false;
   video_ = std::move(updated);
   return true;
@@ -160,9 +169,48 @@ bool RemoteDisplaySettingsStore::RememberTrueColor444(
   if (device.empty()) return false;
   std::lock_guard lock(mutex_);
   const auto it = toolbars_.find(device);
-  if (it != toolbars_.end() && it->second.true_color_444 == enabled) return true;
+  const bool clears_hdr =
+      enabled && (it == toolbars_.end() || !it->second.hdr_10bit.has_value() ||
+                  *it->second.hdr_10bit);
+  if (it != toolbars_.end() && it->second.true_color_444 == enabled &&
+      !clears_hdr) {
+    return true;
+  }
   auto updated = toolbars_;
   updated[device].true_color_444 = enabled;
+  if (enabled) {
+    updated[device].hdr_10bit = false;
+  }
+  if (!Save(resolutions_, video_, updated)) return false;
+  toolbars_ = std::move(updated);
+  return true;
+}
+
+std::optional<bool> RemoteDisplaySettingsStore::GetHdr10Bit(
+    const std::string &device) const {
+  std::lock_guard lock(mutex_);
+  const auto it = toolbars_.find(device);
+  return it == toolbars_.end() ? std::nullopt : it->second.hdr_10bit;
+}
+
+bool RemoteDisplaySettingsStore::RememberHdr10Bit(
+    const std::string &device, bool enabled) {
+  if (device.empty()) return false;
+  std::lock_guard lock(mutex_);
+  const auto it = toolbars_.find(device);
+  const bool clears_444 =
+      enabled && (it == toolbars_.end() ||
+                  !it->second.true_color_444.has_value() ||
+                  *it->second.true_color_444);
+  if (it != toolbars_.end() && it->second.hdr_10bit == enabled &&
+      !clears_444) {
+    return true;
+  }
+  auto updated = toolbars_;
+  updated[device].hdr_10bit = enabled;
+  if (enabled) {
+    updated[device].true_color_444 = false;
+  }
   if (!Save(resolutions_, video_, updated)) return false;
   toolbars_ = std::move(updated);
   return true;
@@ -207,6 +255,9 @@ bool RemoteDisplaySettingsStore::Save(const Resolutions &resolutions,
                            {"lock_remote", saved.lock_remote}};
       if (saved.true_color_444.has_value()) {
         entry["true_color_444"] = *saved.true_color_444;
+      }
+      if (saved.hdr_10bit.has_value()) {
+        entry["hdr_10bit"] = *saved.hdr_10bit;
       }
       if (saved.auto_match_resolution.has_value()) {
         entry["auto_match_resolution"] = *saved.auto_match_resolution;

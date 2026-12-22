@@ -71,6 +71,7 @@ export global StreamStrings {
     in-out property <string> remote-resolution: "Resolution";
     in-out property <string> auto-match-resolution: "Auto-match local resolution";
     in-out property <string> true-color-444: "True color (4:4:4)";
+    in-out property <string> hdr-10bit: "HDR 10-bit";
     in-out property <string> video-settings-unavailable: "The remote device does not support live video settings";
     in-out property <string> video-quality: "Video quality";
     in-out property <string> frame-rate: "Capture frame rate";
@@ -595,6 +596,7 @@ component GameModeHud inherits Rectangle {
     in property <string> fps-text;
     in property <string> bitrate-loss;
     in property <bool> direct-badge: false;
+    in property <bool> hdr-badge: false;
     private property <bool> transparent-mode: root.hud-style == 2;
     private property <color> tone-color:
         root.mode-tone == 1 ? #59e68c
@@ -610,7 +612,8 @@ component GameModeHud inherits Rectangle {
     private property <string> display-fps: root.fps-text != "" ? root.fps-text : "—";
     private property <string> display-bitrate: root.bitrate-loss != "" ? root.bitrate-loss : "—";
     private property <length> measured-header: 13px + mode-probe.preferred-width
-        + (root.direct-badge ? 8px + direct-probe.preferred-width + 10px : 0px);
+        + (root.direct-badge ? 8px + direct-probe.preferred-width + 10px : 0px)
+        + (root.hdr-badge ? 8px + hdr-probe.preferred-width + 10px : 0px);
     private property <length> measured-rows: max(
         video-label-probe.preferred-width + 12px + video-val-probe.preferred-width,
         rtt-label-probe.preferred-width + 12px + rtt-val-probe.preferred-width,
@@ -626,6 +629,7 @@ component GameModeHud inherits Rectangle {
 
     mode-probe := Text { visible: false; accessible-role: none; text: root.display-mode; font-size: 12px; font-weight: 600; }
     direct-probe := Text { visible: false; accessible-role: none; text: "Direct"; font-size: 10px; font-weight: 600; }
+    hdr-probe := Text { visible: false; accessible-role: none; text: "HDR10"; font-size: 10px; font-weight: 700; }
     video-label-probe := Text { visible: false; accessible-role: none; text: StreamStrings.game-hud-video-label; font-size: 11px; }
     video-val-probe := Text { visible: false; accessible-role: none; text: root.display-video; font-size: 11px; font-weight: 600; }
     rtt-label-probe := Text { visible: false; accessible-role: none; text: StreamStrings.game-hud-rtt-label; font-size: 11px; }
@@ -683,6 +687,30 @@ component GameModeHud inherits Rectangle {
                         text-color: #70c7ff;
                         font-size: 10px;
                         font-weight: 600;
+                        horizontal-alignment: center;
+                        shadow-enabled: root.transparent-mode;
+                    }
+                }
+            }
+            if root.hdr-badge: Rectangle {
+                width: hdr-probe.preferred-width + (root.transparent-mode ? 4px : 10px);
+                height: parent.height;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: parent.width;
+                    height: 16px;
+                    border-radius: 4px;
+                    background: root.transparent-mode ? transparent : #f59e0b2b;
+                    border-width: root.transparent-mode ? 0px : 1px;
+                    border-color: root.transparent-mode ? transparent : #fbbf2470;
+                    HudShadowText {
+                        x: root.transparent-mode ? 1px : 5px;
+                        width: max(0px, parent.width - (root.transparent-mode ? 2px : 10px));
+                        height: parent.height;
+                        text: "HDR10";
+                        text-color: #fbbf24;
+                        font-size: 10px;
+                        font-weight: 700;
                         horizontal-alignment: center;
                         shadow-enabled: root.transparent-mode;
                     }
@@ -962,6 +990,7 @@ component StreamTitlebar inherits Rectangle {
     in property <bool> display-windows-supported;
     in property <bool> show-fullscreen-button;
     in property <string> display-window-tooltip;
+    in property <bool> hdr-badge: false;
     private property <bool> draws-caption: root.custom-titlebar || root.windows-titlebar;
     private property <length> caption-controls-width: root.windows-titlebar
         ? root.windows-buttons-width : LinuxTitlebarStyle.controls-width(true);
@@ -1060,6 +1089,32 @@ component StreamTitlebar inherits Rectangle {
         open-tooltip: root.display-window-tooltip;
         select(index) => { root.activate-display-tab(index, false); }
         open(index) => { root.activate-display-tab(index, true); }
+    }
+    if root.hdr-badge && root.width >= root.tabs-width + (root.draws-caption ? root.caption-controls-width : 0px) + 64px: Rectangle {
+        x: root.draws-caption
+            ? root.width - root.caption-controls-width - self.width - 8px
+            : root.width - self.width - 8px;
+        y: (root.height - self.height) / 2;
+        width: titlebar-hdr-text.preferred-width + 10px;
+        height: 16px;
+        z: 101;
+        border-radius: 4px;
+        background: UiTheme.pick(#fffbeb, #f59e0b26);
+        border-width: 1px;
+        border-color: UiTheme.pick(#f59e0b80, #fbbf2466);
+        accessible-role: none;
+        titlebar-hdr-text := Text {
+            x: 5px;
+            width: self.preferred-width;
+            height: parent.height;
+            text: "HDR10";
+            color: UiTheme.pick(#b45309, #fbbf24);
+            font-size: 10px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
     }
 }
 
@@ -1835,6 +1890,12 @@ export component StreamWindow inherits Window {
     in-out property <bool> true-color-444-enabled: false;
     in property <string> true-color-444-feedback: "";
     callback toggle-true-color-444(bool);
+    in property <bool> hdr-10bit-available: false;
+    in-out property <bool> hdr-10bit-enabled: false;
+    in property <string> hdr-10bit-feedback: "";
+    in property <bool> hdr-10bit-active: false;
+    in property <bool> hdr-10bit-tone-mapped: false;
+    callback toggle-hdr-10bit(bool);
     in property <bool> auto-match-resolution-available: false;
     in-out property <bool> auto-match-resolution-enabled: false;
     in property <string> auto-match-resolution-feedback: "";
@@ -2112,12 +2173,13 @@ export component StreamWindow inherits Window {
         + (root.remote-update-action-visible ? StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing : 0px)
         + (root.remote-update-action-visible && root.remote-update-progress >= 0 ? 10px + StreamSettingsStyle.row-spacing : 0px)
         + (root.remote-update-action-visible && root.remote-update-status-text != "" ? 42px + StreamSettingsStyle.row-spacing : 0px)
-        + (root.global-keyboard-hook-visible ? 7 : 6) * (28px + StreamSettingsStyle.row-spacing)
+        + (root.global-keyboard-hook-visible ? 8 : 7) * (28px + StreamSettingsStyle.row-spacing)
         + 46px + StreamSettingsStyle.row-spacing
         + (root.gamepad-connected-text != "" ? 20px + StreamSettingsStyle.row-spacing : 0px)
         + (root.gamepad-status-hint != "" ? 72px + StreamSettingsStyle.row-spacing : 0px)
         + (root.auto-match-resolution-feedback != "" ? 42px + StreamSettingsStyle.row-spacing : 0px)
-        + (root.true-color-444-feedback != "" ? 40px + StreamSettingsStyle.row-spacing : 0px)
+        + (root.true-color-444-feedback != "" ? 48px + StreamSettingsStyle.row-spacing : 0px)
+        + (root.hdr-10bit-feedback != "" ? 60px + StreamSettingsStyle.row-spacing : 0px)
         + (root.video-settings-enabled && root.video-settings-feedback == "" ? 0px : 38px)
         + (root.sensitivity-error == "" ? 0px : 28px)
         + (root.remote-resolution-visible && root.remote-resolution-feedback != "" ? 32px : 0px);
@@ -2635,6 +2697,7 @@ export component StreamWindow inherits Window {
             selected-display: root.selected-display;
             display-windows-supported: root.display-windows-supported;
             display-window-tooltip: root.display-window-tooltip;
+            hdr-badge: root.hdr-10bit-active;
             activate-display-tab(index, open) => { root.activate-display-tab(index, open); }
             stream-title-drag(phase, x, y) => { root.stream-title-drag(phase, x, y); }
             minimize-stream-window => { root.minimize-stream-window(); }
@@ -3210,6 +3273,34 @@ export component StreamWindow inherits Window {
                 }
             }
 
+            if root.hdr-10bit-active && root.titlebar-height == 0px
+                && root.control-content-visible && !root.modal-visible
+                && !root.fullscreen-transitioning: Rectangle {
+                x: parent.width - self.width - 12px;
+                y: 10px;
+                width: top-hdr-text.preferred-width + 14px;
+                height: 22px;
+                z: 10;
+                border-radius: 6px;
+                background: #141923cc;
+                border-width: 1px;
+                border-color: #fbbf2480;
+                opacity: root.control-content-progress;
+                accessible-role: none;
+                top-hdr-text := Text {
+                    x: 7px;
+                    width: self.preferred-width;
+                    height: parent.height;
+                    text: "HDR10";
+                    color: #fbbf24;
+                    font-size: 11px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+
             stats-bounds := Rectangle {
                 visible: false;
                 out property <length> left-width: left-label-width-probe.preferred-width + 6px
@@ -3312,6 +3403,28 @@ export component StreamWindow inherits Window {
                         height: root.stats-header-height;
                         background: UiTheme.neutral-fill(#f5f7fa);
                         border-radius: UiRadius.control;
+                        if root.hdr-10bit-active: Rectangle {
+                            x: 4px;
+                            y: 1px;
+                            width: min(stats-table.label-column-width - 8px, stats-hdr-text.preferred-width + 10px);
+                            height: 16px;
+                            border-radius: 4px;
+                            background: UiTheme.pick(#fffbeb, #f59e0b26);
+                            border-width: 1px;
+                            border-color: UiTheme.pick(#f59e0b80, #fbbf2466);
+                            stats-hdr-text := Text {
+                                x: 4px;
+                                width: max(0px, parent.width - 8px);
+                                height: parent.height;
+                                text: "HDR10";
+                                color: UiTheme.pick(#b45309, #fbbf24);
+                                font-size: 10px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
                         Text {
                             x: stats-table.label-column-width + 4px;
                             width: stats-table.value-column-width - 8px;
@@ -4090,6 +4203,17 @@ export component StreamWindow inherits Window {
                             text: root.true-color-444-feedback; wrap: word-wrap;
                             color: UiTheme.disabled-text; font-size: 11px;
                         }
+                        StreamToggleRow {
+                            label: StreamStrings.hdr-10bit;
+                            enabled: root.hdr-10bit-available;
+                            checked <=> root.hdr-10bit-enabled;
+                            toggled(enabled) => { root.toggle-hdr-10bit(enabled); }
+                        }
+                        if root.hdr-10bit-feedback != "": Text {
+                            text: root.hdr-10bit-feedback; wrap: word-wrap;
+                            color: root.hdr-10bit-active ? UiTheme.accent-text(#275188) : UiTheme.disabled-text;
+                            font-size: 11px;
+                        }
                         if !root.video-settings-enabled || root.video-settings-feedback != "": Text {
                             text: root.video-settings-enabled ? root.video-settings-feedback : StreamStrings.video-settings-unavailable; wrap: word-wrap;
                             color: UiTheme.disabled-text; font-size: 11px;
@@ -4268,6 +4392,7 @@ export component StreamWindow inherits Window {
                 fps-text: root.game-hud-fps;
                 bitrate-loss: root.game-hud-bitrate-loss;
                 direct-badge: root.game-hud-direct-badge;
+                hdr-badge: root.hdr-10bit-active;
             }
 
             // RemoteApp minimized/closed/unsupported status overlay card with quick recovery actions.

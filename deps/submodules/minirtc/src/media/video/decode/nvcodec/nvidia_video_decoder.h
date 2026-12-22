@@ -37,8 +37,13 @@ class NvidiaVideoDecoder : public MediaCodec {
   std::string GetDecoderName() const override {
     if (using_software_decoder_.load(std::memory_order_acquire))
       return software_decoder_->GetDecoderName();
-    if (codec_ == VideoCodecType::AV1) return "NVDEC (AV1)";
-    if (codec_ == VideoCodecType::H265) return "NVDEC (H.265)";
+    const bool is_10bit = active_10bit_.load(std::memory_order_acquire);
+    if (codec_ == VideoCodecType::AV1) {
+      return is_10bit ? "NVDEC (AV1 10-bit)" : "NVDEC (AV1)";
+    }
+    if (codec_ == VideoCodecType::H265) {
+      return is_10bit ? "NVDEC (H.265 10-bit)" : "NVDEC (H.265)";
+    }
     return "NVDEC (H.264)";
   }
 
@@ -49,6 +54,7 @@ class NvidiaVideoDecoder : public MediaCodec {
   std::shared_ptr<NvidiaVideoDecoderState> state_;
   std::unique_ptr<MediaCodec> software_decoder_;
   std::atomic<bool> using_software_decoder_{false};
+  std::atomic<bool> active_10bit_{false};
   CUdevice cuda_device_ = 0;
   DecodedFrame* decoded_frame_ = nullptr;
   bool get_first_keyframe_ = false;

@@ -134,6 +134,7 @@ class PeerConnection {
                           MiniRtcVideoDegradationPreference preference);
   int UpdateVideoChromaFormat(const std::string& remote_id,
                               MiniRtcVideoChromaFormat chroma_format);
+  int UpdateVideoHdrMode(const std::string& remote_id, bool hdr_10bit);
   int SendAudioFrame(const MiniRtcAudioFrame* audio_frame, const char* stream_id);
   int SendDataFrame(const char* data, size_t size, const char* stream_id);
   int SendReliableDataFrame(const char* data, size_t size,
@@ -239,6 +240,7 @@ class PeerConnection {
   MiniRtcVideoDegradationPreference video_degradation_preference_ =
       MiniRtcVideoDegradationPreferenceMaintainResolution;
   MiniRtcVideoChromaFormat video_chroma_format_ = MiniRtcVideoChroma420;
+  bool video_hdr_10bit_ = false;
   bool trickle_ice_ = true;
   bool reliable_ice_ = false;
   bool try_rejoin_with_turn_ = false;

@@ -29,6 +29,7 @@
 #include "display_label.h"
 #include "virtual_display_binding.h"
 #include "dxgi_cursor_state.h"
+#include "hdr_capture.h"
 #include "interactive_desktop.h"
 #include "interactive_state.h"
 #include "named_pipe_deadline.h"
@@ -566,6 +567,75 @@ bool ScreenCapturerWin::IsTrueColor444Enabled() const {
   return true_color_444_.load(std::memory_order_relaxed);
 }
 
+bool ScreenCapturerWin::SetHdrPassthroughEnabled(bool enabled) {
+  hdr_passthrough_.store(enabled, std::memory_order_release);
+  std::lock_guard<std::mutex> lock(impl_mutex_);
+  if (!impl_) return true;
+  return impl_->SetHdrPassthroughEnabled(enabled);
+}
+
+bool ScreenCapturerWin::IsHdrPassthroughEnabled() const {
+  return hdr_passthrough_.load(std::memory_order_acquire);
+}
+
+bool ScreenCapturerWin::IsCurrentDisplayHdr() const {
+  if (running_.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lock(impl_mutex_);
+    if (auto* dxgi = dynamic_cast<const ScreenCapturerDxgi*>(impl_.get())) {
+      return dxgi->IsCurrentDisplayHdr();
+    }
+  }
+  HMONITOR monitor = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(alias_mutex_);
+    const int idx = monitor_index_.load(std::memory_order_relaxed);
+    if (idx >= 0 && idx < static_cast<int>(canonical_displays_.size())) {
+      monitor = static_cast<HMONITOR>(canonical_displays_[idx].handle);
+    } else if (!canonical_displays_.empty()) {
+      monitor = static_cast<HMONITOR>(canonical_displays_.front().handle);
+    }
+  }
+  if (!monitor) {
+    monitor = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+  }
+  return ReadHdrOutputInfo(monitor).is_hdr;
+}
+
+bool ScreenCapturerWin::GetCurrentDisplayHdrMetadata(
+    MiniRtcHdrMetadata* out_metadata) const {
+  if (!out_metadata) return false;
+  if (running_.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lock(impl_mutex_);
+    if (auto* dxgi = dynamic_cast<const ScreenCapturerDxgi*>(impl_.get())) {
+      return dxgi->GetCurrentDisplayHdrMetadata(out_metadata);
+    }
+  }
+  HMONITOR monitor = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(alias_mutex_);
+    const int idx = monitor_index_.load(std::memory_order_relaxed);
+    if (idx >= 0 && idx < static_cast<int>(canonical_displays_.size())) {
+      monitor = static_cast<HMONITOR>(canonical_displays_[idx].handle);
+    } else if (!canonical_displays_.empty()) {
+      monitor = static_cast<HMONITOR>(canonical_displays_.front().handle);
+    }
+  }
+  if (!monitor) {
+    monitor = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+  }
+  const HdrOutputInfo info = ReadHdrOutputInfo(monitor);
+  *out_metadata = {};
+  if (!info.is_hdr) return false;
+  out_metadata->max_cll = info.max_cll;
+  out_metadata->max_fall = info.max_fall;
+  out_metadata->max_display_mastering_luminance =
+      info.max_display_mastering_luminance;
+  out_metadata->min_display_mastering_luminance =
+      info.min_display_mastering_luminance;
+  out_metadata->valid = true;
+  return true;
+}
+
 void ScreenCapturerWin::SaveAdaptiveStreamMappingLocked() {
   if (pre_adaptive_monitor_ >= 0) return;
   pre_adaptive_displays_ = canonical_displays_;
@@ -887,6 +957,8 @@ int ScreenCapturerWin::Init(const int fps, cb_desktop_data cb) {
     if (ret == 0) {
       candidate->SetTrueColor444Enabled(
           true_color_444_.load(std::memory_order_relaxed));
+      candidate->SetHdrPassthroughEnabled(
+          hdr_passthrough_.load(std::memory_order_acquire));
       impl_ = std::move(candidate);
       break;
     }
@@ -1147,6 +1219,8 @@ bool ScreenCapturerWin::PrepareBackend(std::unique_ptr<ScreenCapturer> candidate
   if (ret == 0) {
     candidate->SetTrueColor444Enabled(
         true_color_444_.load(std::memory_order_relaxed));
+    candidate->SetHdrPassthroughEnabled(
+        hdr_passthrough_.load(std::memory_order_acquire));
   }
   if (ret == 0 && start_capture) {
     if (!running_.load(std::memory_order_relaxed)) return false;

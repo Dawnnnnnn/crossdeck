@@ -146,16 +146,32 @@ void GuiRuntime::InitializeViewerPreferences(RemoteSession& session, std::string
   {
     MiniRtcVideoCapabilities caps{};
     caps.struct_size = sizeof(caps);
-    const bool local_444_decode =
-        (MiniRtcQueryVideoCapabilities(&caps) == 0) && caps.hevc_444_hw_decode;
+    const bool caps_ok = (MiniRtcQueryVideoCapabilities(&caps) == 0);
+    const bool local_444_decode = caps_ok && caps.hevc_444_hw_decode;
+    const bool local_hdr10_decode =
+        caps_ok && (caps.hevc_10bit_hw_decode || caps.av1_10bit_hw_decode);
     std::lock_guard lock(session.video_settings_mutex_);
     session.local_hevc_444_decode_supported_ = local_444_decode;
+    session.local_hdr10_decode_supported_ = local_hdr10_decode;
     session.true_color_444_requested_ =
         remote_display_settings_.GetTrueColor444(session.device_preference_key_)
             .value_or(config_center_->IsTrueColor444Enabled());
+    session.hdr_10bit_requested_ =
+        remote_display_settings_.GetHdr10Bit(session.device_preference_key_)
+            .value_or(config_center_->IsHdr10BitEnabled());
+    if (session.hdr_10bit_requested_ && session.true_color_444_requested_) {
+      session.true_color_444_requested_ = false;
+    }
     session.true_color_444_active_ = false;
     session.true_color_444_fallback_ = false;
     session.true_color_444_save_failed_ = false;
+    session.true_color_444_switched_from_hdr_ = false;
+    session.hdr_10bit_active_ = false;
+    session.hdr_10bit_fallback_ = false;
+    session.hdr_10bit_save_failed_ = false;
+    session.hdr_10bit_switched_from_444_ = false;
+    session.hdr_10bit_reason_.clear();
+    session.receiving_hdr_10bit_frame_.store(false, std::memory_order_relaxed);
   }
   {
     std::lock_guard lock(session.display_resolution_mutex_);
@@ -433,6 +449,8 @@ void GuiRuntime::HandleServerControllerDisconnected(
     });
   }
   SetControllerTrueColor444(remote_id, false);
+  SetControllerHdr10Bit(remote_id, false);
+  ForgetHostControllerVideoSettings(remote_id);
 
   bool has_connected_controller = false;
   bool reset_host_audio = false;
@@ -951,6 +969,7 @@ void GuiRuntime::CloseConnectionPeer() {
   }
   for (const auto& id : controllers)
     HandleServerControllerDisconnected(id, "peer_closed");
+  ResetHostHdr10Bit();
 #ifdef _WIN32
   {
     std::lock_guard lock(local_host_state_mutex_);
@@ -982,6 +1001,7 @@ void GuiRuntime::CloseConnectionPeer() {
 }
 
 void GuiRuntime::CloseAllRemoteSessions() {
+  ResetHostHdr10Bit();
   CloseConnectionPeer();
   is_client_mode_ = false;
   pending_reconnects_.clear();
@@ -1000,6 +1020,7 @@ void GuiRuntime::CloseAllRemoteSessions() {
 
 void GuiRuntime::HandleSessionCleanup() {
   TickGamepadHost();
+  TickHostHdrState();
   transfers_.Poll();
   PollIdPeerCloses();
   auto completed = [](auto& task) {

@@ -5241,7 +5241,8 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     RemoteAction action{};
     action.type = ControlType::video_settings;
     if (frame_rate_index < 0 || frame_rate_index >= int(kVideoFrameRates.size())) return;
-    action.vs = {quality, kVideoFrameRates[frame_rate_index], preference};
+    action.vs = {quality, kVideoFrameRates[frame_rate_index], preference,
+                 0, false, false, false, ""};
     if (!ValidVideoSettings(action.vs) ||
         (action.vs.frame_rate > 60 && !props->high_frame_rate_supported_))
       return;
@@ -5249,10 +5250,19 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       std::lock_guard lock(props->video_settings_mutex_);
       if (!props->video_settings_supported_) return;
       action.vs.request_id = props->video_settings_.request_id + 1;
+      const bool want_hdr10 =
+          props->hdr_10bit_requested_ &&
+          !props->true_color_444_requested_ &&
+          props->local_hdr10_decode_supported_ &&
+          props->remote_hdr10_encode_supported_ &&
+          props->remote_host_display_hdr_active_;
+      action.vs.hdr_10bit = want_hdr10;
       action.vs.chroma_444 =
+          !want_hdr10 &&
           props->true_color_444_requested_ &&
           props->local_hevc_444_decode_supported_ &&
           props->remote_hevc_444_encode_supported_;
+      action.vs.hdr_reason[0] = '\0';
       const auto message = action.to_json();
       if (MiniRtcSendReliableDataFrame(props->peer_, message.data(), message.size(),
                                 props->control_data_label_.c_str()) != 0)
@@ -5276,16 +5286,27 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
         view.window->set_true_color_444_enabled(props->true_color_444_requested_);
         return;
       }
+      const bool was_hdr =
+          enabled && (props->hdr_10bit_requested_ || props->hdr_10bit_active_);
       props->true_color_444_requested_ = enabled;
+      props->true_color_444_switched_from_hdr_ = was_hdr;
       if (!enabled) {
         props->true_color_444_fallback_ = false;
+      } else {
+        // Mutually exclusive with HDR 10-bit: disable HDR automatically.
+        props->hdr_10bit_requested_ = false;
+        props->hdr_10bit_active_ = false;
+        props->hdr_10bit_fallback_ = false;
+        props->hdr_10bit_switched_from_444_ = false;
+        props->hdr_10bit_reason_.clear();
+        view.window->set_hdr_10bit_enabled(false);
       }
       const bool both_supported =
           props->local_hevc_444_decode_supported_ &&
           props->remote_hevc_444_encode_supported_;
       if (!props->peer_ ||
           props->connection_status_.load() != MiniRtcConnectionConnected ||
-          !props->video_settings_supported_ || !both_supported) {
+          !props->video_settings_supported_ || (enabled && !both_supported)) {
         if (!enabled) props->true_color_444_active_ = false;
         return;
       }
@@ -5294,6 +5315,66 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       action.vs = props->video_settings_;
       action.vs.request_id = props->video_settings_.request_id + 1;
       action.vs.chroma_444 = enabled;
+      action.vs.hdr_10bit = false;
+      action.vs.hdr_reason[0] = '\0';
+      message = action.to_json();
+      if (message.empty()) return;
+      if (MiniRtcSendReliableDataFrame(props->peer_, message.data(), message.size(),
+                                       props->control_data_label_.c_str()) != 0) {
+        props->video_settings_failed_ = true;
+        return;
+      }
+      props->video_settings_ = action.vs;
+      props->video_settings_pending_ = true;
+      props->video_settings_failed_ = false;
+      props->video_settings_request_tick_ = SDL_GetTicks();
+    }
+  });
+  stream->on_toggle_hdr_10bit([this, &view](bool enabled) {
+    const auto& props = view.session;
+    if (!props || props->closing_) return;
+    const bool saved = remote_display_settings_.RememberHdr10Bit(
+        props->device_preference_key_, enabled);
+    std::string message;
+    {
+      std::lock_guard lock(props->video_settings_mutex_);
+      props->hdr_10bit_save_failed_ = !saved;
+      if (!saved) {
+        view.window->set_hdr_10bit_enabled(props->hdr_10bit_requested_);
+        return;
+      }
+      const bool was_444 =
+          enabled &&
+          (props->true_color_444_requested_ || props->true_color_444_active_);
+      props->hdr_10bit_requested_ = enabled;
+      props->hdr_10bit_switched_from_444_ = was_444;
+      props->hdr_10bit_fallback_ = false;
+      props->hdr_10bit_reason_.clear();
+      if (enabled) {
+        // Mutually exclusive with True Color 4:4:4: disable 4:4:4 automatically.
+        props->true_color_444_requested_ = false;
+        props->true_color_444_active_ = false;
+        props->true_color_444_fallback_ = false;
+        props->true_color_444_switched_from_hdr_ = false;
+        view.window->set_true_color_444_enabled(false);
+      }
+      const bool hdr_capable =
+          props->local_hdr10_decode_supported_ &&
+          props->remote_hdr10_encode_supported_ &&
+          props->remote_host_display_hdr_active_;
+      if (!props->peer_ ||
+          props->connection_status_.load() != MiniRtcConnectionConnected ||
+          !props->video_settings_supported_ || (enabled && !hdr_capable)) {
+        if (!enabled) props->hdr_10bit_active_ = false;
+        return;
+      }
+      RemoteAction action{};
+      action.type = ControlType::video_settings;
+      action.vs = props->video_settings_;
+      action.vs.request_id = props->video_settings_.request_id + 1;
+      action.vs.chroma_444 = false;
+      action.vs.hdr_10bit = enabled;
+      action.vs.hdr_reason[0] = '\0';
       message = action.to_json();
       if (message.empty()) return;
       if (MiniRtcSendReliableDataFrame(props->peer_, message.data(), message.size(),
@@ -10573,6 +10654,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   stream->set_microphone_tooltip(UiText(mic_tooltip()));
   stream->set_microphone_setup_needed(windows_host && mic == MicUi::remote_error &&
                                      stream->get_microphone_visible() && !props->view_only_);
+  bool hdr_badge_active = false;
   {
     std::lock_guard lock(props->video_settings_mutex_);
     // Preview subscriptions share the requested settings. Reverting on a
@@ -10618,10 +10700,85 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     } else if (props->true_color_444_fallback_) {
       tc_feedback = localization::Literal(
           "当前编码未启用 H.265 4:4:4，已回退 4:2:0。", lang);
+    } else if (props->true_color_444_switched_from_hdr_ &&
+               (props->true_color_444_active_ || props->true_color_444_requested_)) {
+      tc_feedback = localization::Literal(
+          "已自动关闭 HDR 10-bit 并切换至真彩 4:4:4。", lang);
     } else if (props->true_color_444_active_) {
       tc_feedback = localization::Literal("已启用 H.265 4:4:4 真彩输出。", lang);
     }
     stream->set_true_color_444_feedback(UiText(tc_feedback));
+
+    const bool local_hdr10 = props->local_hdr10_decode_supported_;
+    const bool remote_hdr10 = props->remote_hdr10_encode_supported_;
+    const bool host_display_hdr = props->remote_host_display_hdr_active_;
+    const bool local_display_hdr = view.presenter.IsLocalDisplayHdrCapable();
+    const bool hdr_output_active = view.presenter.IsHdrOutputActive();
+    const bool renderer_receiving_hdr = view.presenter.IsReceivingHdrContent();
+    const bool hdr_available = connected && props->video_settings_supported_ &&
+                               local_hdr10 && remote_hdr10 && host_display_hdr;
+    const bool hdr_active =
+        connected &&
+        (props->hdr_10bit_active_ ||
+         (props->hdr_10bit_requested_ &&
+          (renderer_receiving_hdr ||
+           props->receiving_hdr_10bit_frame_.load(std::memory_order_relaxed))));
+    const bool hdr_tone_mapped =
+        hdr_active && (!local_display_hdr || !hdr_output_active);
+    hdr_badge_active = hdr_active;
+    stream->set_hdr_10bit_available(hdr_available);
+    stream->set_hdr_10bit_enabled(
+        hdr_available ? props->hdr_10bit_requested_ : false);
+    stream->set_hdr_10bit_active(hdr_active);
+    stream->set_hdr_10bit_tone_mapped(hdr_tone_mapped);
+    std::string hdr_feedback;
+    if (props->hdr_10bit_save_failed_) {
+      hdr_feedback = localization::Literal("保存失败，请重试", lang);
+    } else if (!connected || !props->video_settings_supported_) {
+      hdr_feedback = "";
+    } else if (!local_hdr10 && !remote_hdr10) {
+      hdr_feedback = localization::Literal(
+          "需要双端支持 10-bit 硬件编解码（HEVC Main10 / AV1），暂保持 8-bit SDR。",
+          lang);
+    } else if (!local_hdr10) {
+      hdr_feedback = localization::Literal(
+          "本机不支持 10-bit 硬件解码，暂保持 8-bit SDR。", lang);
+    } else if (!remote_hdr10) {
+      hdr_feedback = localization::Literal(
+          "被控端不支持 10-bit 硬件编码，暂保持 8-bit SDR。", lang);
+    } else if (!host_display_hdr) {
+      if (props->hdr_10bit_reason_ == kHdrReasonHostDisplaySdr ||
+          props->hdr_10bit_fallback_) {
+        hdr_feedback = localization::Literal(
+            "被控端显示器未开启 HDR，已自动回退至 8-bit SDR。", lang);
+      } else {
+        hdr_feedback = localization::Literal(
+            "被控端当前显示器未开启 HDR，开启后可用。", lang);
+      }
+    } else if (props->hdr_10bit_reason_ == kHdrReasonChroma444Conflict) {
+      hdr_feedback = localization::Literal(
+          "HDR 10-bit 与真彩 4:4:4 互斥，已保持 8-bit SDR。", lang);
+    } else if (props->hdr_10bit_fallback_) {
+      hdr_feedback = localization::Literal(
+          "当前编码未启用 HDR 10-bit，已回退至 8-bit SDR。", lang);
+    } else if (hdr_active ||
+               (props->hdr_10bit_requested_ && props->hdr_10bit_switched_from_444_)) {
+      if (props->hdr_10bit_switched_from_444_) {
+        hdr_feedback = !local_display_hdr
+            ? localization::Literal(
+                  "已自动关闭真彩 4:4:4 并切换至 HDR 10-bit（本机为 SDR 屏，已自动启用色调映射）。",
+                  lang)
+            : localization::Literal(
+                  "已自动关闭真彩 4:4:4 并切换至 HDR 10-bit。", lang);
+      } else if (hdr_tone_mapped) {
+        hdr_feedback = localization::Literal(
+            "已启用 HDR 10-bit（本机为 SDR 屏，已自动启用色调映射）。", lang);
+      } else {
+        hdr_feedback = localization::Literal(
+            "已启用 HDR 10-bit 原生高动态范围输出。", lang);
+      }
+    }
+    stream->set_hdr_10bit_feedback(UiText(hdr_feedback));
   }
   view.ObserveWindowState();
   stream->set_stats_visible(props->net_traffic_stats_button_pressed_);
@@ -11021,6 +11178,9 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     const auto& strings = stream->global<ui::StreamStrings>();
     VideoRenderer::DirectScanoutStatsOverlay overlay;
     overlay.visible = true;
+    if (hdr_badge_active) {
+      overlay.header_badge = "HDR10";
+    }
     overlay.rows.reserve(7);
     overlay.rows.emplace_back(
         std::string(strings.get_stats_video_latency()), video_latency_text);
@@ -11052,7 +11212,10 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
             ? std::string(strings.get_game_mode())
             : connection_mode_text;
     overlay.header_tone = hud_mode_tone;
-    overlay.header_badge = direct_scanout ? "Direct" : "";
+    overlay.header_badge =
+        (direct_scanout && hdr_badge_active)
+            ? "Direct · HDR10"
+            : direct_scanout ? "Direct" : hdr_badge_active ? "HDR10" : "";
     overlay.rows.reserve(4);
     overlay.row_tones.reserve(4);
     overlay.rows.emplace_back(

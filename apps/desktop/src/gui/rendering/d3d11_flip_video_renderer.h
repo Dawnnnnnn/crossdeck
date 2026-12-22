@@ -19,6 +19,34 @@ enum class InputPixelFormat : uint32_t {
   Nv12BiPlanar = 0,
   Ayuv444 = 1,
   BgraRgb = 2,
+  P010BiPlanar = 3,
+};
+
+enum class ColorMatrix : uint32_t {
+  Bt601 = 0,
+  Bt709 = 1,
+  Bt2020 = 2,
+};
+
+enum class ColorTransfer : uint32_t {
+  Sdr = 0,
+  PqSt2084 = 1,
+  Hlg = 2,
+};
+
+enum class SwapChainColorMode : uint32_t {
+  SdrBgra8 = 0,
+  Hdr10Rgb10A2 = 1,
+};
+
+enum class MacEdrLayerMode : uint32_t {
+  SdrBgra8 = 0,
+  EdrRgba16Float = 1,
+};
+
+struct HdrToneMapParams {
+  float content_peak_nits = 1000.0f;
+  float target_peak_nits = 203.0f;
 };
 
 enum class FilterMode : uint32_t {
@@ -228,6 +256,53 @@ UvCropRect ComputeUvCropRect(uint32_t texture_width, uint32_t texture_height,
 
 RgbFloat YuvToRgb(float y, float u, float v, bool full_range, bool bt709);
 
+// ST.2084 PQ EOTF ([0..1] -> linear [0..1] where 1.0 == 10000 nits).
+float EvalPqEotf(float pq) noexcept;
+// ST.2084 PQ inverse EOTF / OETF (linear [0..1] -> PQ [0..1]).
+float EvalPqOetf(float linear_norm) noexcept;
+// ITU-R BT.2390 EETF soft-shoulder roll-off in PQ domain.
+float EvalBt2390Eetf(float pq_value, float src_peak_nits,
+                     float dst_peak_nits) noexcept;
+// Reference 10-bit P010 (MSB-aligned R16_UNORM / RG16_UNORM) -> BT.2020/709/601
+// -> PQ/HLG EOTF -> BT.2390 -> BT.709 -> sRGB [0..1] tone-mapping pipeline.
+RgbFloat DecodeP010UnormToSdrRgb(float y_unorm16, float u_unorm16,
+                                 float v_unorm16, bool full_range,
+                                 ColorMatrix matrix, ColorTransfer transfer,
+                                 HdrToneMapParams params = {}) noexcept;
+// Reference BT.2020 PQ -> macOS Extended Linear BT.2020 EDR (1.0 == 203 nits).
+RgbFloat ToneMapPqToEdrLinear2020(RgbFloat rgb_pq, float content_peak_nits,
+                                  float edr_headroom) noexcept;
+// Pure mode selection helpers for Windows HDR10 Flip SwapChain and macOS EDR.
+SwapChainColorMode SelectSwapChainColorMode(
+    bool frame_is_hdr, bool display_is_hdr,
+    bool hdr10_swapchain_supported) noexcept;
+MacEdrLayerMode SelectMacEdrLayerMode(bool frame_is_hdr,
+                                      bool screen_edr_capable,
+                                      bool hdr_pipeline_ready) noexcept;
+
+// Pure state machine governing HDR10 SwapChain promotion, seamless fallback to
+// SDR BGRA8 + shader BT.2390 tone-mapping, and monitor/device change recovery.
+class HdrSwapChainStateMachine {
+ public:
+  void SetDisplayHdrCapable(bool capable) noexcept;
+  void SetFrameIsHdr(bool is_hdr) noexcept;
+  void OnHdr10SwapChainFailed() noexcept;
+  void OnDisplayOrDeviceChanged() noexcept;
+
+  bool IsDisplayHdrCapable() const noexcept { return display_hdr_capable_; }
+  bool IsFrameHdr() const noexcept { return frame_is_hdr_; }
+  bool IsHdr10SwapChainFailed() const noexcept { return hdr10_failed_; }
+
+  SwapChainColorMode DesiredSwapChainMode() const noexcept;
+  bool NeedsShaderToneMapToSdr() const noexcept;
+  bool IsNativeHdrOutputActive() const noexcept;
+
+ private:
+  bool display_hdr_capable_ = false;
+  bool frame_is_hdr_ = false;
+  bool hdr10_failed_ = false;
+};
+
 // Unpacks DXGI_FORMAT_AYUV sampled via DXGI_FORMAT_R8G8B8A8_UNORM:
 // word 0xAAYYUUVV maps in little-endian to R=V (Cr), G=U (Cb), B=Y (Luma).
 YuvFloat UnpackAyuv444(float r, float g, float b, float a);
@@ -404,6 +479,9 @@ class D3D11FlipVideoRenderer {
 
   static bool IsFlipModelSupported();
   static bool IsWindowedFlipSupported();
+  // Queries whether the monitor hosting |hwnd_or_null| (or the primary display
+  // when null) currently has Windows HDR (G2084_NONE_P2020) active.
+  static bool QueryLocalDisplayHdrCapable(void* hwnd_or_null);
 
   // UI-thread lifecycle. |parent_hwnd| is a Win32 HWND kept opaque here.
   bool Attach(void* parent_hwnd, std::function<void()> dirty_callback);
@@ -436,6 +514,10 @@ class D3D11FlipVideoRenderer {
   d3d11_flip::WindowedSurfaceBackend ActiveWindowedBackend() const;
   // True while any D3D11 Flip mode is warming up or actively presenting.
   bool ShouldAcceptFrames() const;
+  // Local display HDR capability and active HDR10 swapchain telemetry.
+  bool IsLocalDisplayHdrCapable() const;
+  bool IsHdrOutputActive() const;
+  bool IsReceivingHdrContent() const;
 
   void UpdateDirectScanoutStatsOverlay(
       const VideoRenderer::DirectScanoutStatsOverlay& overlay);

@@ -57,6 +57,8 @@ class RawFrame : public VideoFrame {
       scale_fn = source->payload.d3d11_nv12.scale;
     } else if (source->type == MiniRtcNativeVideoFrameD3D11Ayuv444) {
       scale_fn = source->payload.d3d11_ayuv444.scale;
+    } else if (source->type == MiniRtcNativeVideoFrameD3D11P010) {
+      scale_fn = source->payload.d3d11_p010.scale;
     }
     if (!scale_fn) return false;
     const auto* scaled = scale_fn(source->owner, width, height);

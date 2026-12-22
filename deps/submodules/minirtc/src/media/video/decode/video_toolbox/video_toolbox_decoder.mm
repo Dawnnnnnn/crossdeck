@@ -160,6 +160,36 @@ constexpr uint8_t kProbeHevc444Sps[] = {
     0x29, 0x72, 0x49, 0x84, 0x4D, 0xC0, 0x40, 0x40, 0x40, 0x20};
 constexpr uint8_t kProbeHevc444Pps[] = {0x44, 0x01, 0xC0, 0x71, 0x81, 0x12};
 
+// Minimal ITU-T H.265 Main 10 (10-bit 4:2:0, 128x128, BT.2020 + ST.2084 PQ)
+// parameter sets for probing real VideoToolbox HEVC Main10 hardware decode.
+constexpr uint8_t kProbeHevc10BitVps[] = {
+    0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00,
+    0xB0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0x2C, 0x09};
+constexpr uint8_t kProbeHevc10BitSps[] = {
+    0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0xB0, 0x00,
+    0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0xA0, 0x10, 0x20, 0x20,
+    0x4D, 0x94, 0xB9, 0x24, 0xCA, 0x66, 0xA1, 0x22, 0x01, 0x20, 0x10};
+constexpr uint8_t kProbeHevc10BitPps[] = {0x44, 0x01, 0xC0, 0x38, 0xC0, 0x08};
+
+inline uint32_t PackVideoColor(const VideoColorInfo& color) {
+  return static_cast<uint32_t>(color.matrix) |
+         (static_cast<uint32_t>(color.range) << 8) |
+         (static_cast<uint32_t>(color.transfer) << 16) |
+         (static_cast<uint32_t>(color.bit_depth) << 24);
+}
+
+inline VideoColorInfo UnpackVideoColor(uint32_t packed) {
+  VideoColorInfo color{};
+  color.matrix = static_cast<MiniRtcColorMatrix>(packed & 0xFFu);
+  color.range = static_cast<MiniRtcColorRange>((packed >> 8) & 0xFFu);
+  color.transfer = static_cast<MiniRtcColorTransfer>((packed >> 16) & 0xFFu);
+  const uint8_t depth = static_cast<uint8_t>((packed >> 24) & 0xFFu);
+  color.bit_depth = depth == MiniRtcVideoBitDepth10
+                        ? static_cast<MiniRtcVideoBitDepth>(MiniRtcVideoBitDepth10)
+                        : static_cast<MiniRtcVideoBitDepth>(MiniRtcVideoBitDepth8);
+  return color;
+}
+
 std::string FourCcString(OSType code) {
   char buf[5] = {
       static_cast<char>((code >> 24) & 0xFFu),
@@ -353,6 +383,7 @@ class VideoToolboxDecoder::Impl {
     std::atomic<uint64_t> decoded_frame_count{0};
     std::atomic<uint64_t> session_generation{0};
     std::atomic<Recovery> recovery{Recovery::None};
+    std::atomic<uint32_t> packed_stream_color{0};
     std::mutex mutex;
     std::condition_variable cv;
     std::unordered_map<uintptr_t, FrameTimestamps> pending_timestamps;
@@ -391,6 +422,7 @@ class VideoToolboxDecoder::Impl {
   VTDecompressionSessionRef decompression_session_;
   CMVideoFormatDescriptionRef format_desc_;
   std::atomic<bool> stream_is_444_{false};
+  std::atomic<bool> stream_is_10bit_{false};
   bool stream_full_range_ = false;
   std::array<std::unordered_map<uint32_t, ParameterSetRef>, 3> parameter_sets_;
   PictureParameterSets format_sets_{};
@@ -505,8 +537,19 @@ int VideoToolboxDecoder::Impl::Decode(
       return fallback->Decode(std::move(received_frame), std::move(on_receive_decoded_frame));
     Av1TemporalUnit unit;
     if (!ReadAv1TemporalUnit(data, size, av1_sequence_, unit)) return -1;
-    if (unit.sequence_changed && decompression_session_)
-      callback_state_->RequestRecovery(Recovery::FormatChanged);
+    if (unit.sequence_changed) {
+      stream_is_10bit_.store(av1_sequence_.high_bitdepth, std::memory_order_relaxed);
+      stream_full_range_ = av1_sequence_.color_range_full;
+      const VideoColorInfo seq_color = VideoColorInfo::FromH273(
+          av1_sequence_.color_range_full, av1_sequence_.color_primaries,
+          av1_sequence_.color_transfer, av1_sequence_.color_matrix,
+          av1_sequence_.high_bitdepth);
+      callback_state_->packed_stream_color.store(PackVideoColor(seq_color),
+                                                 std::memory_order_release);
+      if (decompression_session_) {
+        callback_state_->RequestRecovery(Recovery::FormatChanged);
+      }
+    }
     if (!unit.has_picture) return 0;
     is_keyframe = unit.key_frame;
     if (callback_state_->decode_failed.load())
@@ -720,8 +763,10 @@ int VideoToolboxDecoder::Impl::UseSoftware(std::unique_ptr<ReceivedFrame> frame,
 
 std::string VideoToolboxDecoder::Impl::GetDecoderName() const {
   if (auto decoder = std::atomic_load(&fallback_)) return decoder->GetDecoderName();
-  if (av1_) return "VideoToolbox (AV1)";
+  const bool is_10bit = stream_is_10bit_.load(std::memory_order_relaxed);
+  if (av1_) return is_10bit ? "VideoToolbox (AV1 10-bit)" : "VideoToolbox (AV1)";
   if (hevc_) {
+    if (is_10bit) return "VideoToolbox (H.265 10-bit)";
     return stream_is_444_.load(std::memory_order_relaxed)
                ? "VideoToolbox (H.265 4:4:4)"
                : "VideoToolbox (H.265)";
@@ -770,15 +815,35 @@ bool VideoToolboxDecoder::Impl::UpdateH26xFormat(const PictureParameterSets& set
     LOG_ERROR("Failed to create {} format description: {}", GetDecoderName(), status);
     return false;
   }
-  const bool next_is_444 =
+  h26x::HevcSpsHeaderInfo sps_info{};
+  const bool parsed_hevc_sps =
       hevc_ && sets[kSps] &&
-      h26x::IsHevc444SpsNalu(sets[kSps]->bytes.data(), sets[kSps]->bytes.size());
-  const bool next_full_range = IsFormatFullRange(candidate);
-  const bool chroma_or_range_changed =
+      h26x::ParseHevcSpsNalu(sets[kSps]->bytes.data(), sets[kSps]->bytes.size(),
+                             &sps_info);
+  const bool next_is_444 = parsed_hevc_sps && sps_info.chroma_format_idc == 3u;
+  const bool next_is_10bit = parsed_hevc_sps && sps_info.Is10Bit();
+  const bool next_full_range =
+      (parsed_hevc_sps && sps_info.video_signal_type_present)
+          ? sps_info.video_full_range_flag
+          : IsFormatFullRange(candidate);
+  const VideoColorInfo next_color =
+      parsed_hevc_sps
+          ? VideoColorInfo::FromH273(
+                next_full_range,
+                sps_info.colour_description_present ? sps_info.colour_primaries : 2u,
+                sps_info.colour_description_present ? sps_info.transfer_characteristics : 2u,
+                sps_info.colour_description_present ? sps_info.matrix_coeffs : 2u,
+                next_is_10bit)
+          : VideoColorInfo{MiniRtcColorMatrixBt601,
+                           next_full_range ? MiniRtcColorRangeFull : MiniRtcColorRangeLimited,
+                           MiniRtcColorTransferSdr, MiniRtcVideoBitDepth8,
+                           {0, 0, 0, 0, false}};
+  const bool format_mode_changed =
       next_is_444 != stream_is_444_.load(std::memory_order_relaxed) ||
+      next_is_10bit != stream_is_10bit_.load(std::memory_order_relaxed) ||
       next_full_range != stream_full_range_;
   if (decompression_session_ &&
-      (chroma_or_range_changed ||
+      (format_mode_changed ||
        (!CMFormatDescriptionEqual(format_desc_, candidate) &&
         !VTDecompressionSessionCanAcceptFormatDescription(
             decompression_session_, candidate)))) {
@@ -788,7 +853,10 @@ bool VideoToolboxDecoder::Impl::UpdateH26xFormat(const PictureParameterSets& set
   format_desc_ = candidate;
   format_sets_ = sets;
   stream_is_444_.store(next_is_444, std::memory_order_relaxed);
+  stream_is_10bit_.store(next_is_10bit, std::memory_order_relaxed);
   stream_full_range_ = next_full_range;
+  callback_state_->packed_stream_color.store(PackVideoColor(next_color),
+                                             std::memory_order_release);
   return true;
 }
 
@@ -808,8 +876,21 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
   }
 
   const bool is_hevc_444 = hevc_ && stream_is_444_.load(std::memory_order_relaxed);
+  const bool is_10bit = (hevc_ || av1_) && stream_is_10bit_.load(std::memory_order_relaxed);
   std::vector<OSType> candidate_formats;
-  if (is_hevc_444) {
+  if (is_10bit) {
+    if (stream_full_range_) {
+      candidate_formats = {
+          kPixelFormat420BiPlanar10FullRange,
+          kPixelFormat420BiPlanar10VideoRange,
+      };
+    } else {
+      candidate_formats = {
+          kPixelFormat420BiPlanar10VideoRange,
+          kPixelFormat420BiPlanar10FullRange,
+      };
+    }
+  } else if (is_hevc_444) {
     if (stream_full_range_) {
       candidate_formats = {
           kPixelFormat444BiPlanarFullRange,
@@ -866,13 +947,13 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
   };
 
   bool created = try_pass(primary_require_hw);
-  if (!created && is_hevc_444 && primary_require_hw) {
-    // Last-resort software decode fallback if an HEVC 4:4:4 stream arrives on
-    // a Mac whose hardware block declines RExt, preventing a black screen.
+  if (!created && (is_hevc_444 || (hevc_ && is_10bit)) && primary_require_hw) {
+    // Last-resort software decode fallback if an HEVC 4:4:4 or Main10 stream
+    // arrives on a Mac whose hardware block declines it, preventing black screen.
     LOG_WARN(
-        "{} hardware HEVC 4:4:4 session unavailable (last_status={}); retrying "
+        "{} hardware HEVC {} session unavailable (last_status={}); retrying "
         "with software fallback allowed",
-        GetDecoderName(), last_status);
+        GetDecoderName(), is_10bit ? "10-bit" : "4:4:4", last_status);
     created = try_pass(false);
   }
 
@@ -881,11 +962,11 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
                          kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
     LOG_INFO(
         "{} decompression session ready: hardware={}, pixel_format='{}', "
-        "chroma={}, full_range={}",
+        "chroma={}, bit_depth={}, full_range={}",
         GetDecoderName(),
         IsUsingHardwareAcceleratedDecoder(decompression_session_),
         FourCcString(selected_format), is_hevc_444 ? "4:4:4" : "4:2:0",
-        stream_full_range_);
+        is_10bit ? 10 : 8, stream_full_range_);
     return true;
   }
 
@@ -967,8 +1048,12 @@ void VideoToolboxDecoder::Impl::HandleDecodeOutput(
   MiniRtcNativeVideoFrame native_frame{};
   if (state->native_video_output) {
     // The IOSurface carries its range and color attachments to the display
-    // layer. Only consumers requesting untagged NV12 need CPU normalization.
-    native_frame = DescribePixelBuffer(pixel_buffer);
+    // layer; merge parsed SPS/sequence VUI fallback so BT.2020/PQ/10-bit
+    // metadata is always populated even when attachments are omitted.
+    const uint32_t packed =
+        state->packed_stream_color.load(std::memory_order_acquire);
+    const VideoColorInfo stream_color = UnpackVideoColor(packed);
+    native_frame = DescribePixelBuffer(pixel_buffer, packed ? &stream_color : nullptr);
     decoded_frame.SetNativeFrame(&native_frame);
     decoded_frame.SetSize(frame_size);
   } else {
@@ -1076,6 +1161,84 @@ bool VideoToolboxDecoder::IsHardwareHevc444DecodeSupported() {
       LOG_INFO("VideoToolbox HEVC 4:4:4 hardware decode unavailable");
     }
     return hw_ok;
+#else
+    return false;
+#endif
+  }();
+  return supported;
+}
+
+bool VideoToolboxDecoder::IsHardwareHevc10BitDecodeSupported() {
+  static const bool supported = []() -> bool {
+#if (TARGET_OS_OSX || TARGET_OS_IOS) && !TARGET_OS_SIMULATOR
+    if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)) {
+      return false;
+    }
+    const uint8_t* param_ptrs[3] = {kProbeHevc10BitVps, kProbeHevc10BitSps,
+                                    kProbeHevc10BitPps};
+    const size_t param_sizes[3] = {sizeof(kProbeHevc10BitVps),
+                                   sizeof(kProbeHevc10BitSps),
+                                   sizeof(kProbeHevc10BitPps)};
+    CMVideoFormatDescriptionRef format_desc = nullptr;
+    const OSStatus fmt_status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        kCFAllocatorDefault, 3, param_ptrs, param_sizes, 4, nullptr,
+        &format_desc);
+    if (fmt_status != noErr || !format_desc) {
+      LOG_WARN(
+          "VideoToolbox HEVC Main10 probe format description failed (status={})",
+          fmt_status);
+      if (format_desc) CFRelease(format_desc);
+      return false;
+    }
+    constexpr OSType kCandidateFormats[2] = {
+        kPixelFormat420BiPlanar10VideoRange,
+        kPixelFormat420BiPlanar10FullRange,
+    };
+    bool hw_ok = false;
+    OSType matched_format = 0;
+    for (OSType fmt : kCandidateFormats) {
+      VTDecompressionSessionRef session = nullptr;
+      const OSStatus st =
+          TryCreateDecompressionSession(format_desc, fmt, true, &session);
+      if (st == noErr && session) {
+        const bool is_hw = IsUsingHardwareAcceleratedDecoder(session);
+        VTDecompressionSessionInvalidate(session);
+        CFRelease(session);
+        if (is_hw) {
+          hw_ok = true;
+          matched_format = fmt;
+          break;
+        }
+      } else if (session) {
+        VTDecompressionSessionInvalidate(session);
+        CFRelease(session);
+      }
+    }
+    CFRelease(format_desc);
+    if (hw_ok) {
+      LOG_INFO(
+          "VideoToolbox HEVC Main10 10-bit hardware decode supported (pixel_format='{}')",
+          FourCcString(matched_format));
+    } else {
+      LOG_INFO("VideoToolbox HEVC Main10 10-bit hardware decode unavailable");
+    }
+    return hw_ok;
+#else
+    return false;
+#endif
+  }();
+  return supported;
+}
+
+bool VideoToolboxDecoder::IsHardwareAv1_10BitDecodeSupported() {
+  static const bool supported = []() -> bool {
+#if (TARGET_OS_OSX || TARGET_OS_IOS) && !TARGET_OS_SIMULATOR
+    if (__builtin_available(macOS 14.0, iOS 17.0, *)) {
+      // Apple Silicon hardware AV1 decode (M3+/A17 Pro+) supports Main Profile
+      // 8-bit and 10-bit 4:2:0 natively.
+      return VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1);
+    }
+    return false;
 #else
     return false;
 #endif

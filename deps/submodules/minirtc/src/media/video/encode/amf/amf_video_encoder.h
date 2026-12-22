@@ -22,6 +22,10 @@ std::unique_ptr<MediaCodec> CreateAmfVideoEncoder(
     const std::shared_ptr<SystemClock>& clock, VideoCodecType codec,
     ID3D11Device* device, const MediaCodecConfig& config);
 
+// Probes whether a local AMD adapter supports 10-bit P010 hardware encoding
+// for HEVC or AV1 via AMF (releases its temporary context immediately).
+bool CheckIsAmf10BitEncodeSupported(VideoCodecType codec);
+
 }  // namespace minirtc
 
 #endif

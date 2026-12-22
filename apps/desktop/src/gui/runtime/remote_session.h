@@ -363,7 +363,7 @@ struct RemoteSession {
   std::mutex video_settings_mutex_;
   ConfirmedVideoFrameRate confirmed_frame_rate_;
   // Requested and confirmed settings for this remote session only.
-  static constexpr VideoSettings kDefaultVideoSettings{2, 60, 1};
+  static constexpr VideoSettings kDefaultVideoSettings{2, 60, 1, 0, false, false, false, ""};
   VideoSettings video_settings_ = kDefaultVideoSettings;
   // The initial capability negotiation is automatic. Only later requests
   // come from the user's video settings menu.
@@ -380,6 +380,17 @@ struct RemoteSession {
   bool true_color_444_active_ = false;
   bool true_color_444_fallback_ = false;
   bool true_color_444_save_failed_ = false;
+  bool true_color_444_switched_from_hdr_ = false;
+  bool remote_hdr10_encode_supported_ = false;
+  bool local_hdr10_decode_supported_ = false;
+  bool remote_host_display_hdr_active_ = false;
+  bool hdr_10bit_requested_ = false;
+  bool hdr_10bit_active_ = false;
+  bool hdr_10bit_fallback_ = false;
+  bool hdr_10bit_save_failed_ = false;
+  bool hdr_10bit_switched_from_444_ = false;
+  std::string hdr_10bit_reason_;
+  std::atomic<bool> receiving_hdr_10bit_frame_{false};
   std::mutex privacy_status_mutex_;
   PrivacyStatus privacy_status_{};
   bool privacy_status_received_ = false;

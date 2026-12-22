@@ -13,8 +13,11 @@
 
 namespace crossdesk {
 
-// Used only with the renderer's WGL context current. The returned texture is
-// readable by GL until the next Convert or Reset, including on expose/redraw.
+// Used only with the renderer's WGL context current. Supports both 8-bit NV12
+// (via ID3D11VideoProcessor) and 10-bit P010 HDR/SDR (via D3D11 HLSL
+// BT.2020 PQ/HLG -> BT.2390 -> BT.709 -> sRGB tone-mapping into BGRA8).
+// The returned texture is readable by GL until the next Convert or Reset,
+// including on expose/redraw.
 class D3D11OpenGlVideo {
  public:
   D3D11OpenGlVideo();

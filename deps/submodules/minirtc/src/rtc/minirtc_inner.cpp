@@ -1,5 +1,7 @@
 #define MINIRTC_TURN_INLINE
 #include "minirtc_inner.h"
+
+#include "../shared/hdr_mode_policy.h"
 #include "../common/verification_clock.h"
 #include "video_frame_rate.h"
 
@@ -423,21 +425,31 @@ int MiniRtcRequestRemoteVideoKeyFrame(MiniRtcPeerPtr* peer_ptr,
 }
 
 int MiniRtcQueryVideoCapabilities(MiniRtcVideoCapabilities* caps) {
-  if (!caps || caps->struct_size < sizeof(*caps)) return -1;
-  const uint32_t saved_size = caps->struct_size;
-  *caps = {};
-  caps->struct_size = saved_size;
-  caps->hevc_hw_encode =
+  if (!caps || caps->struct_size < minirtc::kLegacyVideoCapabilitiesStructSize) {
+    return -1;
+  }
+  minirtc::ProbedVideoCapabilities probed{};
+  probed.hevc_hw_encode =
       minirtc::VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
           minirtc::VideoCodecType::H265);
-  caps->hevc_hw_decode =
+  probed.hevc_hw_decode =
       minirtc::VideoDecoderFactory::CheckIsHardwareAccelerationSupported(
           minirtc::VideoCodecType::H265);
-  caps->hevc_444_hw_encode =
+  probed.hevc_444_hw_encode =
       minirtc::VideoEncoderFactory::CheckIsHevc444HardwareEncodeSupported();
-  caps->hevc_444_hw_decode =
+  probed.hevc_444_hw_decode =
       minirtc::VideoDecoderFactory::CheckIsHevc444HardwareDecodeSupported();
-  return 0;
+  if (caps->struct_size >= minirtc::kHdrVideoCapabilitiesStructSize) {
+    probed.hevc_10bit_hw_encode =
+        minirtc::VideoEncoderFactory::CheckIsHevc10BitHardwareEncodeSupported();
+    probed.hevc_10bit_hw_decode =
+        minirtc::VideoDecoderFactory::CheckIsHevc10BitHardwareDecodeSupported();
+    probed.av1_10bit_hw_encode =
+        minirtc::VideoEncoderFactory::CheckIsAv1_10BitHardwareEncodeSupported();
+    probed.av1_10bit_hw_decode =
+        minirtc::VideoDecoderFactory::CheckIsAv1_10BitHardwareDecodeSupported();
+  }
+  return minirtc::PopulateVideoCapabilities(caps, probed);
 }
 
 int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char* remote_id,
@@ -466,6 +478,22 @@ int MiniRtcUpdateVideoChromaFormat(MiniRtcPeerPtr* peer_ptr,
   return peer_ptr->peer_connection->UpdateVideoChromaFormat(
       remote_id ? std::string(remote_id, remote_id_size) : std::string(),
       chroma_format);
+}
+
+int MiniRtcUpdateVideoHdrMode(MiniRtcPeerPtr* peer_ptr, bool hdr_10bit) {
+  return MiniRtcUpdateVideoHdrModeForPeer(peer_ptr, nullptr, 0, hdr_10bit);
+}
+
+int MiniRtcUpdateVideoHdrModeForPeer(MiniRtcPeerPtr* peer_ptr,
+                                     const char* remote_id,
+                                     size_t remote_id_size, bool hdr_10bit) {
+  if (!peer_ptr || !peer_ptr->peer_connection ||
+      ((remote_id == nullptr) != (remote_id_size == 0))) {
+    return -1;
+  }
+  return peer_ptr->peer_connection->UpdateVideoHdrMode(
+      remote_id ? std::string(remote_id, remote_id_size) : std::string(),
+      hdr_10bit);
 }
 
 int MiniRtcUpdateVideoBitrateLimit(MiniRtcPeerPtr* peer_ptr,

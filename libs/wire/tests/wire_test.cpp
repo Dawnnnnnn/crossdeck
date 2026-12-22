@@ -1808,5 +1808,152 @@ int main() {
                    "malformed resize_window or exit_remote_app must be rejected");
     }
   }
+
+  // HDR 10-bit HostInfo capability fields and VideoSettings extensions:
+  // default omission, full round-trip, UTF-8 truncation, and legacy/malformed safety.
+  {
+    auto hdr_host = crossdesk::MakeHostInformation("HdrHost", {}, false);
+    ok &= Expect(!hdr_host.i.supports_hdr10_encode &&
+                     !hdr_host.i.supports_hdr10_decode &&
+                     !hdr_host.i.host_display_hdr_active,
+                 "MakeHostInformation must default HDR10 fields to false");
+    const auto default_hdr_json = hdr_host.to_json();
+    ok &= Expect(default_hdr_json.find("supports_hdr10_encode") == std::string::npos &&
+                     default_hdr_json.find("supports_hdr10_decode") == std::string::npos &&
+                     default_hdr_json.find("host_display_hdr_active") == std::string::npos,
+                 "default HostInfo must omit false HDR10 fields");
+
+    hdr_host.i.supports_hdr10_encode = true;
+    hdr_host.i.supports_hdr10_decode = true;
+    hdr_host.i.host_display_hdr_active = true;
+    const auto full_hdr_json = hdr_host.to_json();
+    crossdesk::RemoteAction decoded_hdr_host{};
+    ok &= Expect(full_hdr_json.find("\"supports_hdr10_encode\":true") != std::string::npos &&
+                     full_hdr_json.find("\"supports_hdr10_decode\":true") != std::string::npos &&
+                     full_hdr_json.find("\"host_display_hdr_active\":true") != std::string::npos &&
+                     decoded_hdr_host.from_json(full_hdr_json) &&
+                     decoded_hdr_host.i.supports_hdr10_encode &&
+                     decoded_hdr_host.i.supports_hdr10_decode &&
+                     decoded_hdr_host.i.host_display_hdr_active,
+                 "HostInfo HDR10 fields must survive JSON round trip");
+    crossdesk::FreeRemoteAction(decoded_hdr_host);
+    crossdesk::FreeRemoteAction(hdr_host);
+
+    for (const auto& bad : std::vector<std::string>{
+             "",
+             R"(,"supports_hdr10_encode":false,"supports_hdr10_decode":false,"host_display_hdr_active":false)",
+             R"(,"supports_hdr10_encode":null,"supports_hdr10_decode":"true","host_display_hdr_active":1)",
+             R"(,"supports_hdr10_encode":[],"supports_hdr10_decode":{},"host_display_hdr_active":"yes")"}) {
+      const auto msg =
+          R"({"type":3,"host_info":{"host_name":"Legacy","display_num":0,"displays":[])" +
+          bad + "}}";
+      crossdesk::RemoteAction legacy{};
+      legacy.i.supports_hdr10_encode = true;
+      legacy.i.supports_hdr10_decode = true;
+      legacy.i.host_display_hdr_active = true;
+      ok &= Expect(legacy.from_json(msg) &&
+                       !legacy.i.supports_hdr10_encode &&
+                       !legacy.i.supports_hdr10_decode &&
+                       !legacy.i.host_display_hdr_active,
+                   "missing or malformed HostInfo HDR10 fields must default safely to false");
+      crossdesk::FreeRemoteAction(legacy);
+    }
+
+    // VideoSettings request: default omits hdr_10bit and hdr_reason.
+    crossdesk::RemoteAction vs_req{};
+    vs_req.type = crossdesk::ControlType::video_settings;
+    vs_req.vs = {2, 60, 1, 7, false, false, false, ""};
+    const auto default_vs_json = vs_req.to_json();
+    ok &= Expect(!default_vs_json.empty() &&
+                     default_vs_json.find("chroma_444") == std::string::npos &&
+                     default_vs_json.find("hdr_10bit") == std::string::npos &&
+                     default_vs_json.find("hdr_reason") == std::string::npos,
+                 "default VideoSettings must omit chroma_444, hdr_10bit, and hdr_reason");
+
+    // Request with hdr_10bit=true round trips; hdr_reason is omitted on requests.
+    vs_req.vs.hdr_10bit = true;
+    std::strcpy(vs_req.vs.hdr_reason, "ignored_on_request");
+    const auto hdr_req_json = vs_req.to_json();
+    crossdesk::RemoteAction vs_decoded{};
+    ok &= Expect(hdr_req_json.find("\"hdr_10bit\":true") != std::string::npos &&
+                     hdr_req_json.find("hdr_reason") == std::string::npos &&
+                     vs_decoded.from_json(hdr_req_json) &&
+                     vs_decoded.type == crossdesk::ControlType::video_settings &&
+                     vs_decoded.vs.hdr_10bit &&
+                     !vs_decoded.vs.chroma_444 &&
+                     vs_decoded.vs.hdr_reason[0] == '\0',
+                 "video_settings hdr_10bit request round trip failed");
+
+    // video_settings_status with hdr_reason round trips and resets stale fields on reuse.
+    for (const char* reason : {crossdesk::kHdrReasonHostDisplaySdr,
+                               crossdesk::kHdrReasonCodecUnsupported,
+                               crossdesk::kHdrReasonChroma444Conflict,
+                               crossdesk::kHdrReasonEncoderInitFailed,
+                               crossdesk::kHdrReasonHardwareAccelOff}) {
+      crossdesk::RemoteAction vs_status{};
+      vs_status.type = crossdesk::ControlType::video_settings_status;
+      vs_status.vs = {2, 120, 1, 11, true, false, false, ""};
+      std::strcpy(vs_status.vs.hdr_reason, reason);
+      const auto status_json = vs_status.to_json();
+      ok &= Expect(status_json.find("hdr_10bit") == std::string::npos &&
+                       status_json.find(std::string("\"hdr_reason\":\"") + reason + "\"") !=
+                           std::string::npos &&
+                       vs_decoded.from_json(status_json) &&
+                       vs_decoded.type == crossdesk::ControlType::video_settings_status &&
+                       vs_decoded.vs.accepted &&
+                       !vs_decoded.vs.hdr_10bit &&
+                       std::string(vs_decoded.vs.hdr_reason) == reason,
+                   "video_settings_status hdr_reason round trip failed");
+    }
+
+    // Reusing vs_decoded with a legacy video_settings_status clears hdr_10bit and hdr_reason.
+    vs_decoded.vs.hdr_10bit = true;
+    std::strcpy(vs_decoded.vs.hdr_reason, "stale_reason");
+    ok &= Expect(vs_decoded.from_json(
+                     R"({"type":12,"video_settings":{"quality":2,"frame_rate":60,"preference":1,"request_id":12,"accepted":true}})") &&
+                     !vs_decoded.vs.hdr_10bit &&
+                     !vs_decoded.vs.chroma_444 &&
+                     vs_decoded.vs.hdr_reason[0] == '\0',
+                 "legacy video_settings_status must reset hdr_10bit and hdr_reason");
+
+    // Malformed optional HDR fields in video_settings_status default safely without rejecting packet.
+    for (const auto& bad_vs : std::vector<std::string>{
+             R"({"type":12,"video_settings":{"quality":2,"frame_rate":60,"preference":1,"request_id":13,"accepted":true,"hdr_10bit":"true","hdr_reason":123}})",
+             R"({"type":12,"video_settings":{"quality":2,"frame_rate":60,"preference":1,"request_id":14,"accepted":true,"hdr_10bit":null,"hdr_reason":null}})",
+             R"({"type":12,"video_settings":{"quality":2,"frame_rate":60,"preference":1,"request_id":15,"accepted":true,"hdr_10bit":1,"hdr_reason":[]}})",
+             std::string(R"({"type":12,"video_settings":{"quality":2,"frame_rate":60,"preference":1,"request_id":16,"accepted":true,"hdr_reason":")") +
+                 std::string(4097, 'x') + R"("}})"}) {
+      vs_decoded.vs.hdr_10bit = true;
+      std::strcpy(vs_decoded.vs.hdr_reason, "stale");
+      ok &= Expect(vs_decoded.from_json(bad_vs) &&
+                       !vs_decoded.vs.hdr_10bit &&
+                       vs_decoded.vs.hdr_reason[0] == '\0',
+                   "malformed optional VideoSettings HDR fields must default safely");
+    }
+
+    // Oversized UTF-8 hdr_reason truncates cleanly on character boundary (<= 63 bytes).
+    std::string long_hdr_reason;
+    for (int i = 0; i < 25; ++i) long_hdr_reason += "色";  // 75 bytes
+    ok &= Expect(vs_decoded.from_json(
+                     std::string(R"({"type":12,"video_settings":{"quality":2,"frame_rate":60,"preference":1,"request_id":17,"accepted":true,"hdr_reason":")") +
+                     long_hdr_reason + R"("}})") &&
+                     std::strlen(vs_decoded.vs.hdr_reason) == 63,
+                 "oversized UTF-8 hdr_reason must truncate cleanly to 63 bytes on UTF-8 boundary");
+
+    // Embedded NUL in hdr_reason is truncated safely.
+    ok &= Expect(vs_decoded.from_json(
+                     R"({"type":12,"video_settings":{"quality":2,"frame_rate":60,"preference":1,"request_id":18,"accepted":true,"hdr_reason":"host_display_sdr\u0000tail"}})") &&
+                     std::string(vs_decoded.vs.hdr_reason) == "host_display_sdr",
+                 "embedded NUL in hdr_reason must truncate cleanly");
+
+    // Non-NUL-terminated 64-byte hdr_reason buffer serializes safely within 63 bytes.
+    crossdesk::RemoteAction unterminated_vs{};
+    unterminated_vs.type = crossdesk::ControlType::video_settings_status;
+    unterminated_vs.vs = {2, 60, 1, 19, true, false, false, ""};
+    std::memset(unterminated_vs.vs.hdr_reason, 'a', sizeof(unterminated_vs.vs.hdr_reason));
+    ok &= Expect(vs_decoded.from_json(unterminated_vs.to_json()) &&
+                     std::strlen(vs_decoded.vs.hdr_reason) == 63,
+                 "non-NUL-terminated hdr_reason must serialize safely up to 63 bytes");
+  }
   return ok ? 0 : 1;
 }

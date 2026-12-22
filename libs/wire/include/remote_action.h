@@ -306,6 +306,10 @@ struct HostInfo {
   bool supports_hevc_444_encode;
   bool supports_hevc_444_decode;
   bool supports_auto_match_resolution;
+  // Optional HDR 10-bit hardware capabilities and active display HDR state.
+  bool supports_hdr10_encode;
+  bool supports_hdr10_decode;
+  bool host_display_hdr_active;
   // Optional remote DPI scaling and Zero-Trust remote update capabilities.
   bool supports_remote_dpi;
   bool remote_update_supported;
@@ -348,13 +352,21 @@ struct PrivacyStatus {
   bool lock_screen_supported;
 };
 
+inline constexpr const char* kHdrReasonHostDisplaySdr = "host_display_sdr";
+inline constexpr const char* kHdrReasonCodecUnsupported = "codec_unsupported";
+inline constexpr const char* kHdrReasonChroma444Conflict = "chroma_444_conflict";
+inline constexpr const char* kHdrReasonEncoderInitFailed = "encoder_init_failed";
+inline constexpr const char* kHdrReasonHardwareAccelOff = "hardware_accel_off";
+
 struct VideoSettings {
   int quality;     // 0: low, 1: medium, 2: high
   int frame_rate;  // One of kVideoFrameRates.
   int preference;  // 0: frame rate, 1: quality, 2: balanced
   uint32_t request_id;
-  bool accepted;    // Only meaningful in video_settings_status.
-  bool chroma_444;  // Optional true color (4:4:4) request or active state.
+  bool accepted;        // Only meaningful in video_settings_status.
+  bool chroma_444;      // Optional true color (4:4:4) request or active state.
+  bool hdr_10bit;       // Optional HDR 10-bit request or active state.
+  char hdr_reason[64];  // Optional HDR fallback/rejection reason in status.
 };
 
 struct VideoCodecStatus {

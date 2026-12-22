@@ -698,6 +698,10 @@ NSDictionary<NSAttributedStringKey, id>* CrossDeskOverlayTextAttrs(
                    name:NSWindowDidUpdateNotification object:window];
     [center addObserver:self selector:@selector(windowBackingPropertiesChanged:)
                    name:NSWindowDidChangeBackingPropertiesNotification object:window];
+    [center addObserver:self selector:@selector(windowBackingPropertiesChanged:)
+                   name:NSWindowDidChangeScreenNotification object:window];
+    [center addObserver:self selector:@selector(windowBackingPropertiesChanged:)
+                   name:NSApplicationDidChangeScreenParametersNotification object:nil];
     [center addObserver:self selector:@selector(windowDidToggleFullscreen:)
                    name:NSWindowDidEnterFullScreenNotification object:window];
     [center addObserver:self selector:@selector(windowWillExitFullscreen:)
@@ -1045,6 +1049,11 @@ constexpr OSType kMacCvFmt420BiPlanarVideoRange =
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;  // '420v'
 constexpr OSType kMacCvFmt420BiPlanarFullRange =
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;   // '420f'
+// CoreVideo 10-bit 4:2:0 bi-planar (MSB-aligned P010 equivalent):
+// kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ('x420')
+// kCVPixelFormatType_420YpCbCr10BiPlanarFullRange  ('xf20')
+constexpr OSType kMacCvFmt420BiPlanar10VideoRange = 0x78343230U;  // 'x420'
+constexpr OSType kMacCvFmt420BiPlanar10FullRange = 0x78663230U;   // 'xf20'
 // CoreVideo 8-bit 4:4:4 bi-planar FourCCs (macOS 12+ SDK); explicit literals
 // remain portable across SDK versions without macro collisions.
 constexpr OSType kMacCvFmt444BiPlanarVideoRange = 0x34343476U;  // '444v'
@@ -1055,9 +1064,13 @@ constexpr OSType kMacCvFmt32Bgra = kCVPixelFormatType_32BGRA;         // 'BGRA'
 const char* NativePixelFormatLabel(OSType format) {
   switch (format) {
     case kMacCvFmt420BiPlanarVideoRange:
-      return "420v (4:2:0 video range)";
+      return "420v (4:2:0 8-bit video range)";
     case kMacCvFmt420BiPlanarFullRange:
-      return "420f (4:2:0 full range)";
+      return "420f (4:2:0 8-bit full range)";
+    case kMacCvFmt420BiPlanar10VideoRange:
+      return "x420 (4:2:0 10-bit P010 video range)";
+    case kMacCvFmt420BiPlanar10FullRange:
+      return "xf20 (4:2:0 10-bit P010 full range)";
     case kMacCvFmt444BiPlanarVideoRange:
       return "444v (4:4:4 video range)";
     case kMacCvFmt444BiPlanarFullRange:
@@ -1143,7 +1156,7 @@ class NativeVideoFrameRef {
         frame->owner && frame->retain && frame->release) {
       frame_ = {};
       const size_t copy_size =
-          std::min(static_cast<size_t>(frame->struct_size), sizeof(frame_));
+          (std::min)(static_cast<size_t>(frame->struct_size), sizeof(frame_));
       std::memcpy(&frame_, frame, copy_size);
       frame_.struct_size = static_cast<uint32_t>(copy_size);
       frame_.retain(frame_.owner);
@@ -1288,22 +1301,66 @@ enum class SlotUse {
 struct Nv12Color {
   uint32_t full_range = 0;
   uint32_t bt709 = 0;
-  float detail = 0;
+  float detail = 0.0f;
   uint32_t upscale_mode = 0;
-  // 0 = bi-planar YCbCr (4:2:0 NV12 or full-res 4:4:4 NV24), 1 = BGRA/RGB.
+  // 0 = bi-planar YCbCr (4:2:0 NV12/P010 or full-res 4:4:4 NV24), 1 = BGRA/RGB.
   uint32_t pixel_mode = 0;
   // Non-zero for exact 1:1 or integer-multiple pixel-aligned presentation.
   uint32_t point_sample = 0;
+  // 0 = BT.601, 1 = BT.709, 2 = BT.2020.
+  uint32_t color_matrix = 0;
+  // 0 = SDR, 1 = ST.2084 PQ, 2 = HLG.
+  uint32_t transfer = 0;
+  // 0 = 8-bit, 1 = 10-bit MSB-aligned ('x420'/'xf20').
+  uint32_t is_10bit = 0;
+  // 0 = SDR sRGB [0..1], 1 = EDR Extended Linear BT.2020 (1.0 = 203 nits).
+  uint32_t output_mode = 0;
+  // Source mastering / CLL peak luminance in nits (default 1000.0 for HDR).
+  float content_peak_nits = 1000.0f;
+  // Live display EDR headroom (>= 1.0).
+  float edr_headroom = 1.0f;
 };
-static_assert(sizeof(Nv12Color) == 24, "Nv12Color must match MSL uniform layout");
+static_assert(sizeof(Nv12Color) == 48, "Nv12Color must match MSL uniform layout");
+
+void QueryScreenEdrState(NSWindow* window, bool* out_hdr_capable,
+                         float* out_edr_headroom) {
+  bool capable = false;
+  float headroom = 1.0f;
+  NSScreen* screen = (window != nil && window.screen != nil) ? window.screen
+                                                             : NSScreen.mainScreen;
+  if (screen != nil) {
+    if (@available(macOS 10.15, *)) {
+      const double potential = static_cast<double>(
+          screen.maximumPotentialExtendedDynamicRangeColorComponentValue);
+      const double current = static_cast<double>(
+          screen.maximumExtendedDynamicRangeColorComponentValue);
+      capable = (potential > 1.01);
+      if (current > 1.05) {
+        headroom = static_cast<float>(current);
+      } else if (capable) {
+        // Before wantsExtendedDynamicRangeContent is first enabled on the
+        // layer, AppKit can briefly report current headroom as 1.0 while
+        // potential > 1.0. Seed with a safe headroom until the screen update
+        // notification supplies the live brightness-adjusted headroom.
+        headroom = static_cast<float>((std::min)(potential, 8.0));
+      }
+    }
+  }
+  if (out_hdr_capable) *out_hdr_capable = capable;
+  if (out_edr_headroom) *out_edr_headroom = (std::max)(1.0f, headroom);
+}
 
 Nv12Color ResolveCvPixelBufferColor(CVPixelBufferRef pixel_buffer,
                                     OSType pixel_format,
                                     const MiniRtcNativeVideoFrame* native) {
   Nv12Color color{};
+  const VideoRenderer::VideoColorSpace native_cs =
+      VideoRenderer::ColorSpaceFromMiniRtc(native);
+
   if (pixel_format == kMacCvFmt32Bgra) {
     color.full_range = 1u;
     color.bt709 = 1u;
+    color.color_matrix = 1u;
     color.pixel_mode = 1u;
     return color;
   }
@@ -1311,13 +1368,20 @@ Nv12Color ResolveCvPixelBufferColor(CVPixelBufferRef pixel_buffer,
   const bool has_native_meta =
       native != nullptr &&
       native->struct_size >= kColorMetadataNativeFrameStructSize;
+  const bool is_10bit_fmt =
+      pixel_format == kMacCvFmt420BiPlanar10VideoRange ||
+      pixel_format == kMacCvFmt420BiPlanar10FullRange;
 
   color.pixel_mode = 0u;
+  color.is_10bit = (is_10bit_fmt || native_cs.bit_depth_10) ? 1u : 0u;
+
   if (pixel_format == kMacCvFmt420BiPlanarFullRange ||
-      pixel_format == kMacCvFmt444BiPlanarFullRange) {
+      pixel_format == kMacCvFmt444BiPlanarFullRange ||
+      pixel_format == kMacCvFmt420BiPlanar10FullRange) {
     color.full_range = 1u;
   } else if (pixel_format == kMacCvFmt420BiPlanarVideoRange ||
-             pixel_format == kMacCvFmt444BiPlanarVideoRange) {
+             pixel_format == kMacCvFmt444BiPlanarVideoRange ||
+             pixel_format == kMacCvFmt420BiPlanar10VideoRange) {
     color.full_range = 0u;
   } else if (pixel_format == kMacCvFmt444Packed) {
     ScopedCfRef<CFTypeRef> full_range_att(
@@ -1325,20 +1389,61 @@ Nv12Color ResolveCvPixelBufferColor(CVPixelBufferRef pixel_buffer,
     if (full_range_att) {
       color.full_range = (full_range_att.Get() == kCFBooleanTrue) ? 1u : 0u;
     } else if (has_native_meta) {
-      color.full_range =
-          (native->color_range == MiniRtcColorRangeFull) ? 1u : 0u;
+      color.full_range = native_cs.full_range ? 1u : 0u;
     }
   }
 
   ScopedCfRef<CFTypeRef> matrix(CVBufferCopyAttachment(
       pixel_buffer, kCVImageBufferYCbCrMatrixKey, nullptr));
   if (matrix) {
-    color.bt709 =
-        CFEqual(matrix.Get(), kCVImageBufferYCbCrMatrix_ITU_R_709_2) ? 1u : 0u;
+    if (CFEqual(matrix.Get(), kCVImageBufferYCbCrMatrix_ITU_R_2020)) {
+      color.color_matrix = 2u;
+      color.bt709 = 0u;
+    } else if (CFEqual(matrix.Get(), kCVImageBufferYCbCrMatrix_ITU_R_709_2)) {
+      color.color_matrix = 1u;
+      color.bt709 = 1u;
+    } else {
+      color.color_matrix = 0u;
+      color.bt709 = 0u;
+    }
   } else if (has_native_meta) {
-    color.bt709 = (native->color_matrix == MiniRtcColorMatrixBt709) ? 1u : 0u;
+    if (native_cs.bt2020) {
+      color.color_matrix = 2u;
+      color.bt709 = 0u;
+    } else if (native_cs.bt709) {
+      color.color_matrix = 1u;
+      color.bt709 = 1u;
+    }
   }
 
+  ScopedCfRef<CFTypeRef> transfer(CVBufferCopyAttachment(
+      pixel_buffer, kCVImageBufferTransferFunctionKey, nullptr));
+  if (transfer) {
+    if (CFEqual(transfer.Get(), kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)) {
+      color.transfer = 1u;
+    } else if (CFEqual(transfer.Get(), kCVImageBufferTransferFunction_ITU_R_2100_HLG)) {
+      color.transfer = 2u;
+    }
+  }
+  if (color.transfer == 0u) {
+    if (native_cs.pq_st2084) {
+      color.transfer = 1u;
+    } else if (native_cs.hlg) {
+      color.transfer = 2u;
+    }
+  }
+  if (color.transfer != 0u && color.color_matrix == 0u) {
+    // HDR PQ/HLG streams without explicit matrix attachment use BT.2020.
+    color.color_matrix = 2u;
+  }
+
+  float peak = 1000.0f;
+  if (native_cs.max_cll_nits > 0.0f) {
+    peak = native_cs.max_cll_nits;
+  } else if (native_cs.max_mastering_luminance_nits > 0.0f) {
+    peak = native_cs.max_mastering_luminance_nits;
+  }
+  color.content_peak_nits = std::clamp(peak, 203.0f, 10000.0f);
   return color;
 }
 
@@ -1398,6 +1503,9 @@ struct SharedFrameState {
   mutable std::mutex mutex;
   id<MTLCommandQueue> command_queue = nil;
   id<MTLRenderPipelineState> pipeline = nil;
+  id<MTLRenderPipelineState> hdr_pipeline = nil;
+  CGColorSpaceRef srgb_colorspace = nullptr;
+  CGColorSpaceRef edr_colorspace = nullptr;
   dispatch_queue_t render_queue = nil;
 
   std::array<FrameSlot, kFrameSlotCount> slots;
@@ -1415,6 +1523,9 @@ struct SharedFrameState {
   double raster_height = 0.0;
   bool surface_visible = false;
   bool direct_scanout_active = false;
+  bool local_display_hdr_capable = false;
+  float local_display_edr_headroom = 1.0f;
+  bool layer_edr_active = false;
   bool allow_cached_redraw = true;
   std::string rendered_stream;
   uint64_t rendered_content_generation = 0;
@@ -1427,6 +1538,20 @@ struct SharedFrameState {
   std::function<void()> notify_ui;
   std::shared_ptr<std::atomic<bool>> native_surface_needs_redraw =
       std::make_shared<std::atomic<bool>>(true);
+  std::atomic<bool> local_display_hdr_capable_atomic{false};
+  std::atomic<bool> hdr_output_active_atomic{false};
+  std::atomic<bool> receiving_hdr_atomic{false};
+
+  ~SharedFrameState() {
+    if (srgb_colorspace != nullptr) {
+      CGColorSpaceRelease(srgb_colorspace);
+      srgb_colorspace = nullptr;
+    }
+    if (edr_colorspace != nullptr) {
+      CGColorSpaceRelease(edr_colorspace);
+      edr_colorspace = nullptr;
+    }
+  }
 
   // Prefer the first free slots so steady playback only allocates the surfaces
   // it needs. Keep the latest valid snapshot if another slot is writable.
@@ -1588,12 +1713,18 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
   double raster_height = 0.0;
   bool visible_at_submit = false;
   bool direct_scanout = false;
+  bool display_hdr_capable = false;
+  float edr_headroom = 1.0f;
+  bool preview_is_hdr = false;
   bool redraw_cached_frame = false;
   int source_width = 0;
   int source_height = 0;
   CAMetalLayer* layer = nil;
   id<MTLCommandQueue> command_queue = nil;
   id<MTLRenderPipelineState> pipeline = nil;
+  id<MTLRenderPipelineState> hdr_pipeline = nil;
+  CGColorSpaceRef srgb_colorspace = nullptr;
+  CGColorSpaceRef edr_colorspace = nullptr;
 
   {
     std::lock_guard lock(frames->mutex);
@@ -1614,9 +1745,14 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     raster_height = frames->raster_height;
     visible_at_submit = frames->surface_visible;
     direct_scanout = frames->direct_scanout_active;
+    display_hdr_capable = frames->local_display_hdr_capable;
+    edr_headroom = frames->local_display_edr_headroom;
     layer = frames->metal_layer;
     command_queue = frames->command_queue;
     pipeline = frames->pipeline;
+    hdr_pipeline = frames->hdr_pipeline;
+    srgb_colorspace = frames->srgb_colorspace;
+    edr_colorspace = frames->edr_colorspace;
 
     const bool stream_changed = frames->rendered_stream != remote_id;
     redraw_cached_frame = frames->allow_cached_redraw &&
@@ -1635,6 +1771,47 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     if (preview_slot != kFrameSlotCount) {
       source_width = frames->slots[preview_slot].width;
       source_height = frames->slots[preview_slot].height;
+      preview_is_hdr = frames->slots[preview_slot].color.transfer != 0u;
+    }
+  }
+
+  // Atomically switch CAMetalLayer between native 16-bit float EDR (for HDR
+  // frames on EDR-capable displays) and 8-bit BGRA sRGB (for SDR frames or SDR
+  // screens) before acquiring the next drawable.
+  const bool want_edr =
+      preview_is_hdr && display_hdr_capable && hdr_pipeline != nil &&
+      edr_colorspace != nullptr;
+  const MTLPixelFormat desired_pixel_format =
+      want_edr ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
+  BOOL current_wants_edr = NO;
+  if (@available(macOS 10.11, *)) {
+    current_wants_edr = layer.wantsExtendedDynamicRangeContent;
+  }
+  const bool needs_edr_transition =
+      (layer.pixelFormat != desired_pixel_format) ||
+      ((current_wants_edr != NO) != want_edr);
+  if (needs_edr_transition) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.pixelFormat = desired_pixel_format;
+    if (@available(macOS 10.11, *)) {
+      layer.wantsExtendedDynamicRangeContent = want_edr ? YES : NO;
+    }
+    CGColorSpaceRef target_cs = want_edr ? edr_colorspace : srgb_colorspace;
+    if (target_cs != nullptr) {
+      layer.colorspace = target_cs;
+    }
+    [CATransaction commit];
+    {
+      std::lock_guard lock(frames->mutex);
+      frames->layer_edr_active = want_edr;
+    }
+    if (want_edr) {
+      LOG_INFO("macOS Metal output switched to native EDR "
+               "(RGBA16Float, ExtendedLinearITUR_2020, headroom={:.2f})",
+               edr_headroom);
+    } else {
+      LOG_INFO("macOS Metal output restored to SDR (BGRA8Unorm, sRGB)");
     }
   }
 
@@ -1805,6 +1982,8 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
       if (epoch == frames->render_epoch) {
         frames->rendered_stream.assign(remote_id);
         frames->rendered_content_generation = content_generation;
+        frames->hdr_output_active_atomic.store(false, std::memory_order_release);
+        frames->receiving_hdr_atomic.store(false, std::memory_order_release);
         const VideoRenderer::RenderOutcome outcome{VideoRenderer::RenderResult::empty};
         const bool outcome_changed =
             frames->latest_outcome.result != outcome.result ||
@@ -1949,7 +2128,32 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     color.upscale_mode = 0u;
     color.point_sample = 0u;
   }
-  [encoder setRenderPipelineState:pipeline];
+  const bool drawable_is_fp16 =
+      drawable.texture.pixelFormat == MTLPixelFormatRGBA16Float;
+  id<MTLRenderPipelineState> active_pipeline =
+      (drawable_is_fp16 && hdr_pipeline != nil) ? hdr_pipeline : pipeline;
+  color.output_mode = drawable_is_fp16 ? 1u : 0u;
+  color.edr_headroom = edr_headroom;
+  const bool slot_is_hdr = color.transfer != 0u;
+  const bool want_edr_for_slot =
+      slot_is_hdr && display_hdr_capable && hdr_pipeline != nil &&
+      edr_colorspace != nullptr;
+  const bool prev_receiving_hdr =
+      frames->receiving_hdr_atomic.exchange(slot_is_hdr,
+                                            std::memory_order_acq_rel);
+  const bool prev_hdr_active = frames->hdr_output_active_atomic.exchange(
+      drawable_is_fp16 && slot_is_hdr, std::memory_order_acq_rel);
+  const bool hdr_state_changed =
+      (prev_receiving_hdr != slot_is_hdr) ||
+      (prev_hdr_active != (drawable_is_fp16 && slot_is_hdr)) ||
+      needs_edr_transition;
+  if (drawable_is_fp16 != want_edr_for_slot) {
+    // Frame SDR/HDR polarity raced with drawable acquisition; current frame
+    // still renders with accurate transfer/tone-map, and we schedule an
+    // immediate follow-up pass to flip CAMetalLayer pixelFormat cleanly.
+    frames->native_surface_needs_redraw->store(true, std::memory_order_release);
+  }
+  [encoder setRenderPipelineState:active_pipeline];
   [encoder setFragmentBytes:&color length:sizeof(color) atIndex:0];
   [encoder setFragmentTexture:y_texture atIndex:0];
   [encoder setFragmentTexture:uv_texture atIndex:1];
@@ -1979,7 +2183,7 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
         frames->last_counted_sequence = sequence;
         ++frames->presented_since_sync;
       }
-      if (outcome_changed) {
+      if (outcome_changed || hdr_state_changed) {
         frames->ui_outcome_dirty = true;
         notify = frames->notify_ui;
       }
@@ -2154,7 +2358,135 @@ struct Nv12Color {
   uint upscale_mode;
   uint pixel_mode;
   uint point_sample;
+  uint color_matrix;
+  uint transfer;
+  uint is_10bit;
+  uint output_mode;
+  float content_peak_nits;
+  float edr_headroom;
 };
+
+static inline float pq_eotf_scalar(float pq) {
+  constexpr float m1 = 2610.0 / 16384.0;
+  constexpr float m2 = 2523.0 / 4096.0 * 128.0;
+  constexpr float c1 = 3424.0 / 4096.0;
+  constexpr float c2 = 2413.0 / 4096.0 * 32.0;
+  constexpr float c3 = 2392.0 / 4096.0 * 32.0;
+  float n = pow(clamp(pq, 0.0, 1.0), 1.0 / m2);
+  float num = max(n - c1, 0.0);
+  float den = max(c2 - c3 * n, 1e-6);
+  return pow(num / den, 1.0 / m1);
+}
+
+static inline float3 pq_eotf(float3 pq) {
+  return float3(pq_eotf_scalar(pq.r), pq_eotf_scalar(pq.g), pq_eotf_scalar(pq.b));
+}
+
+static inline float pq_oetf_scalar(float lin) {
+  constexpr float m1 = 2610.0 / 16384.0;
+  constexpr float m2 = 2523.0 / 4096.0 * 128.0;
+  constexpr float c1 = 3424.0 / 4096.0;
+  constexpr float c2 = 2413.0 / 4096.0 * 32.0;
+  constexpr float c3 = 2392.0 / 4096.0 * 32.0;
+  float y = pow(clamp(lin, 0.0, 1.0), m1);
+  return pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+}
+
+static inline float hlg_inv_oetf_scalar(float e) {
+  constexpr float a = 0.17883277;
+  constexpr float b = 0.28466892;
+  constexpr float c = 0.55991073;
+  e = clamp(e, 0.0, 1.0);
+  return (e <= 0.5) ? (e * e) / 3.0 : (exp((e - c) / a) + b) / 12.0;
+}
+
+static inline float3 hlg_to_linear_nits(float3 hlg) {
+  float3 lin = float3(hlg_inv_oetf_scalar(hlg.r),
+                      hlg_inv_oetf_scalar(hlg.g),
+                      hlg_inv_oetf_scalar(hlg.b));
+  float ys = dot(lin, float3(0.2627, 0.6780, 0.0593));
+  float ootf = 1000.0 * pow(max(ys, 1e-6), 0.2);
+  return lin * ootf;
+}
+
+// ITU-R BT.2390 EETF soft-shoulder roll-off in PQ domain.
+static inline float bt2390_eetf(float e_pq, float src_peak_nits, float dst_peak_nits) {
+  if (src_peak_nits <= dst_peak_nits + 1.0) {
+    return clamp(e_pq, 0.0, 1.0);
+  }
+  float e_src_max = max(pq_oetf_scalar(src_peak_nits / 10000.0), 1e-5);
+  float e_dst_max = pq_oetf_scalar(dst_peak_nits / 10000.0);
+  float e1 = clamp(e_pq / e_src_max, 0.0, 1.0);
+  float max_lum = clamp(e_dst_max / e_src_max, 0.01, 1.0);
+  float ks = 1.5 * max_lum - 0.5;
+  float e2 = e1;
+  if (e1 > ks && ks < 1.0) {
+    float span = max(1.0 - ks, 1e-5);
+    float b = clamp((e1 - ks) / span, 0.0, 1.0);
+    float b2 = b * b;
+    float b3 = b2 * b;
+    float h00 = 2.0 * b3 - 3.0 * b2 + 1.0;
+    float h10 = b3 - 2.0 * b2 + b;
+    float h01 = -2.0 * b3 + 3.0 * b2;
+    e2 = h00 * ks + h10 * span + h01 * max_lum;
+  }
+  return clamp(e2 * e_src_max, 0.0, e_dst_max);
+}
+
+static inline float3 bt2020_to_bt709(float3 rgb2020) {
+  float3 rgb709 = float3(
+      dot(rgb2020, float3( 1.6604910, -0.5876411, -0.0728499)),
+      dot(rgb2020, float3(-0.1245505,  1.1328999, -0.0083494)),
+      dot(rgb2020, float3(-0.0181508, -0.1005789,  1.1187297)));
+  float lowest = min(rgb709.r, min(rgb709.g, rgb709.b));
+  if (lowest < 0.0) {
+    float lum = dot(rgb709, float3(0.2126, 0.7152, 0.0722));
+    if (lum <= 0.0) {
+      rgb709 = float3(0.0);
+    } else {
+      float scale = lum / (lum - lowest);
+      rgb709 = mix(float3(lum), rgb709, scale);
+    }
+  }
+  return saturate(rgb709);
+}
+
+static inline float3 bt709_to_bt2020(float3 rgb709) {
+  return max(float3(
+      dot(rgb709, float3(0.6274040, 0.3292820, 0.0433136)),
+      dot(rgb709, float3(0.0690970, 0.9195400, 0.0113612)),
+      dot(rgb709, float3(0.0163916, 0.0880132, 0.8955950))), float3(0.0));
+}
+
+static inline float3 linear_to_srgb(float3 lin) {
+  lin = saturate(lin);
+  float3 lo = 12.92 * lin;
+  float3 hi = 1.055 * pow(max(lin, float3(0.0031308)), float3(1.0 / 2.4)) - 0.055;
+  return select(hi, lo, lin <= float3(0.0031308));
+}
+
+static inline float3 srgb_to_linear(float3 srgb) {
+  srgb = saturate(srgb);
+  float3 lo = srgb / 12.92;
+  float3 hi = pow(max((srgb + 0.055) / 1.055, float3(0.0)), float3(2.4));
+  return select(hi, lo, srgb <= float3(0.04045));
+}
+
+static inline float3 map_linear2020_nits_bt2390(float3 rgb_nits, float src_peak, float dst_peak) {
+  rgb_nits = max(rgb_nits, float3(0.0));
+  if (src_peak <= dst_peak + 1.0) {
+    return min(rgb_nits, float3(dst_peak));
+  }
+  float max_c = max(rgb_nits.r, max(rgb_nits.g, rgb_nits.b));
+  if (max_c <= 1e-5) {
+    return float3(0.0);
+  }
+  float pq_max = pq_oetf_scalar(max_c / 10000.0);
+  float pq_mapped = bt2390_eetf(pq_max, src_peak, dst_peak);
+  float mapped_max_nits = pq_eotf_scalar(pq_mapped) * 10000.0;
+  float scale = mapped_max_nits / max_c;
+  return min(rgb_nits * scale, float3(dst_peak));
+}
 
 fragment half4 nv12_fragment(
     RasterData in [[stage_in]],
@@ -2248,10 +2580,13 @@ fragment half4 nv12_fragment(
           ? y_texture.sample(point_sampler, in.texcoord).rgb
           : y_texture.sample(video_sampler, in.texcoord).rgb;
     }
+    if (color.output_mode == 1u) {
+      return half4(half3(bt709_to_bt2020(srgb_to_linear(rgb))), 1.0h);
+    }
     return half4(half3(saturate(rgb)), 1.0h);
   }
 
-  // pixel_mode == 0u: bi-planar YCbCr (4:2:0 NV12 or full-res 4:4:4 NV24).
+  // pixel_mode == 0u: bi-planar YCbCr (4:2:0 NV12/P010 or full-res 4:4:4 NV24).
   float y;
   // Mode 2 (Direct-to-Display physical-pixel enlargement): 5-tap Catmull-Rom
   // Bicubic luma reusing the 4 cardinal samples for CAS (6 fetches total with UV).
@@ -2324,18 +2659,80 @@ fragment half4 nv12_fragment(
   const bool full_res_uv =
       uv_texture.get_width() == y_texture.get_width() &&
       uv_texture.get_height() == y_texture.get_height();
-  float2 uv = (color.point_sample && full_res_uv
-                   ? uv_texture.sample(point_sampler, in.texcoord).rg
-                   : uv_texture.sample(video_sampler, in.texcoord).rg) -
-              128.0 / 255.0;
-  if (!color.full_range) {
-    y = (y - 16.0 / 255.0) * (255.0 / 219.0);
-    uv *= 255.0 / 224.0;
+  float2 uv_raw = (color.point_sample && full_res_uv)
+                      ? uv_texture.sample(point_sampler, in.texcoord).rg
+                      : uv_texture.sample(video_sampler, in.texcoord).rg;
+  float2 uv;
+  if (color.is_10bit != 0u) {
+    // 10-bit MSB-aligned P010 / 'x420' / 'xf20' sampled via R16Unorm/RG16Unorm:
+    // code10 << 6 mapped onto [0, 65535].
+    uv = uv_raw - float2(32768.0 / 65535.0);
+    if (color.full_range == 0u) {
+      y = (y - (4096.0 / 65535.0)) * (65535.0 / 56064.0);
+      uv *= (65535.0 / 57344.0);
+    } else {
+      y *= (65535.0 / 65472.0);
+      uv *= (65535.0 / 65472.0);
+    }
+  } else {
+    uv = uv_raw - float2(128.0 / 255.0);
+    if (color.full_range == 0u) {
+      y = (y - (16.0 / 255.0)) * (255.0 / 219.0);
+      uv *= (255.0 / 224.0);
+    }
   }
-  const float3 rgb = color.bt709
-      ? float3(y + 1.5748 * uv.y, y - .187324 * uv.x - .468124 * uv.y, y + 1.8556 * uv.x)
-      : float3(y + 1.402 * uv.y, y - .344136 * uv.x - .714136 * uv.y, y + 1.772 * uv.x);
-  return half4(half3(saturate(rgb)), 1.0h);
+
+  float3 rgb;
+  if (color.color_matrix == 2u) {
+    // ITU-R BT.2020 Non-Constant Luminance
+    rgb = float3(
+        y + 1.4746 * uv.y,
+        y - 0.164553 * uv.x - 0.571353 * uv.y,
+        y + 1.8814 * uv.x);
+  } else if (color.color_matrix == 1u || color.bt709 != 0u) {
+    // ITU-R BT.709
+    rgb = float3(
+        y + 1.5748 * uv.y,
+        y - 0.187324 * uv.x - 0.468124 * uv.y,
+        y + 1.8556 * uv.x);
+  } else {
+    // ITU-R BT.601
+    rgb = float3(
+        y + 1.402 * uv.y,
+        y - .344136 * uv.x - .714136 * uv.y,
+        y + 1.772 * uv.x);
+  }
+  rgb = saturate(rgb);
+
+  if (color.transfer != 0u) {
+    constexpr float kRefWhiteNits = 203.0;
+    float3 linear_2020_nits = (color.transfer == 1u)
+        ? (pq_eotf(rgb) * 10000.0)
+        : hlg_to_linear_nits(rgb);
+    float src_peak = clamp(color.content_peak_nits, kRefWhiteNits, 10000.0);
+    if (color.output_mode == 1u) {
+      // Native macOS EDR output (MTLPixelFormatRGBA16Float, ExtendedLinearITUR_2020):
+      // 1.0 == referenceWhite (203 nits). Apply gentle BT.2390 shoulder only if
+      // content peak exceeds live display EDR headroom.
+      float edr_peak_nits = max(color.edr_headroom, 1.0) * kRefWhiteNits;
+      float3 mapped_nits = map_linear2020_nits_bt2390(
+          linear_2020_nits, src_peak, edr_peak_nits);
+      return half4(half3(mapped_nits / kRefWhiteNits), 1.0h);
+    }
+    // SDR screen: BT.2390 soft-shoulder Tone-Map -> BT.2020->BT.709 -> sRGB OETF.
+    float3 mapped_nits = map_linear2020_nits_bt2390(
+        linear_2020_nits, src_peak, kRefWhiteNits);
+    float3 lin_709 = bt2020_to_bt709(mapped_nits / kRefWhiteNits);
+    return half4(half3(linear_to_srgb(lin_709)), 1.0h);
+  }
+
+  if (color.output_mode == 1u) {
+    // Transient SDR frame rendered on an FP16 ExtendedLinearITUR_2020 drawable.
+    float3 lin = srgb_to_linear(rgb);
+    float3 lin_2020 = (color.color_matrix == 2u) ? lin : bt709_to_bt2020(lin);
+    return half4(half3(lin_2020), 1.0h);
+  }
+  return half4(half3(rgb), 1.0h);
 }
 )metal";
 }
@@ -2648,6 +3045,7 @@ struct MacMetalVideoRenderer::Impl {
   id<MTLDevice> device = nil;
   id<MTLCommandQueue> command_queue = nil;
   id<MTLRenderPipelineState> pipeline = nil;
+  id<MTLRenderPipelineState> hdr_pipeline = nil;
   CVMetalTextureCacheRef texture_cache = nullptr;
   std::shared_ptr<SharedFrameState> frames =
       std::make_shared<SharedFrameState>();
@@ -2741,6 +3139,18 @@ struct MacMetalVideoRenderer::Impl {
         return;
       }
 
+      // Companion RGBA16Float pipeline for native macOS EDR HDR10 output.
+      descriptor.label = @"CrossDeck HDR10 EDR";
+      descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+      NSError* hdr_pipeline_error = nil;
+      hdr_pipeline = [device newRenderPipelineStateWithDescriptor:descriptor
+                                                            error:&hdr_pipeline_error];
+      if (hdr_pipeline == nil) {
+        const char* message = hdr_pipeline_error.localizedDescription.UTF8String;
+        LOG_WARN("Metal HDR10 EDR pipeline unavailable (will use SDR tone-mapping): {}",
+                 message ? message : "unknown error");
+      }
+
       dispatch_queue_attr_t queue_attr =
           dispatch_queue_attr_make_with_autorelease_frequency(
               dispatch_queue_attr_make_with_qos_class(
@@ -2748,8 +3158,21 @@ struct MacMetalVideoRenderer::Impl {
               DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
       frames->command_queue = command_queue;
       frames->pipeline = pipeline;
+      frames->hdr_pipeline = hdr_pipeline;
+      frames->srgb_colorspace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+      frames->edr_colorspace =
+          CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearITUR_2020);
       frames->render_queue =
           dispatch_queue_create("io.crossdeck.metal.render", queue_attr);
+
+      // Seed initial local display EDR capability from the main screen.
+      bool initial_hdr = false;
+      float initial_headroom = 1.0f;
+      QueryScreenEdrState(nil, &initial_hdr, &initial_headroom);
+      frames->local_display_hdr_capable = initial_hdr;
+      frames->local_display_edr_headroom = initial_headroom;
+      frames->local_display_hdr_capable_atomic.store(initial_hdr,
+                                                     std::memory_order_release);
     }
   }
 
@@ -2875,8 +3298,12 @@ struct MacMetalVideoRenderer::Impl {
       add_observer(NSApplicationDidResignActiveNotification, app, true);
     }
     add_observer(NSWindowDidBecomeKeyNotification, window, false);
+    add_observer(NSWindowDidChangeScreenNotification, window, false);
+    add_observer(NSWindowDidChangeBackingPropertiesNotification, window, false);
     if (app != nil) {
       add_observer(NSApplicationDidBecomeActiveNotification, app, false);
+      add_observer(NSApplicationDidChangeScreenParametersNotification, app,
+                   false);
     }
   }
 
@@ -2913,6 +3340,9 @@ struct MacMetalVideoRenderer::Impl {
         frames->notify_ui = {};
         frames->surface_visible = false;
         frames->direct_scanout_active = false;
+        frames->layer_edr_active = false;
+        frames->hdr_output_active_atomic.store(false, std::memory_order_release);
+        frames->receiving_hdr_atomic.store(false, std::memory_order_release);
         frames->raster_width = 0.0;
         frames->raster_height = 0.0;
         frames->rendered_stream.clear();
@@ -2952,6 +3382,18 @@ struct MacMetalVideoRenderer::Impl {
         NSView* frame_view = window.contentView.superview;
         frame_view.needsLayout = YES;
         [frame_view layoutSubtreeIfNeeded];
+      }
+      if (metal_layer != nil) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        metal_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        if (@available(macOS 10.11, *)) {
+          metal_layer.wantsExtendedDynamicRangeContent = NO;
+        }
+        if (frames && frames->srgb_colorspace != nullptr) {
+          metal_layer.colorspace = frames->srgb_colorspace;
+        }
+        [CATransaction commit];
       }
       video_top = nil;
       video_view = nil;
@@ -3153,11 +3595,28 @@ struct MacMetalVideoRenderer::Impl {
     geometry_dirty |= ApplyDirectScanoutOnMainThread(want_direct_scanout);
     geometry_dirty |= RestoreVideoViewOrder();
 
-    const CGFloat scale = std::max<CGFloat>(
+    const CGFloat scale = (std::max)<CGFloat>(
         1.0, slint_view.window ? slint_view.window.backingScaleFactor : 1.0);
     if (metal_layer.contentsScale != scale) {
       metal_layer.contentsScale = scale;
       geometry_dirty = true;
+    }
+
+    bool hdr_capable = false;
+    float edr_headroom = 1.0f;
+    QueryScreenEdrState(slint_view.window, &hdr_capable, &edr_headroom);
+    if (frames) {
+      std::lock_guard lock(frames->mutex);
+      const bool hdr_changed =
+          (frames->local_display_hdr_capable != hdr_capable) ||
+          (std::abs(frames->local_display_edr_headroom - edr_headroom) >= 0.05f);
+      frames->local_display_hdr_capable = hdr_capable;
+      frames->local_display_edr_headroom = edr_headroom;
+      frames->local_display_hdr_capable_atomic.store(hdr_capable,
+                                                     std::memory_order_release);
+      if (hdr_changed) {
+        geometry_dirty = true;
+      }
     }
     if (changed) *changed = geometry_dirty;
     const NSSize limit = [video_view updateViewport];
@@ -3293,6 +3752,33 @@ bool MacMetalVideoRenderer::IsDirectScanoutActive() const {
          impl_->direct_scanout_active_atomic.load(std::memory_order_acquire);
 }
 
+bool MacMetalVideoRenderer::IsLocalDisplayHdrCapable() const {
+  if (!impl_ || !impl_->frames) return false;
+  if (!IsAttached() && [NSThread isMainThread]) {
+    @autoreleasepool {
+      bool capable = false;
+      float headroom = 1.0f;
+      QueryScreenEdrState(nil, &capable, &headroom);
+      impl_->frames->local_display_hdr_capable_atomic.store(
+          capable, std::memory_order_release);
+      return capable;
+    }
+  }
+  return impl_->frames->local_display_hdr_capable_atomic.load(
+      std::memory_order_acquire);
+}
+
+bool MacMetalVideoRenderer::IsHdrOutputActive() const {
+  return impl_ && impl_->frames &&
+         impl_->frames->hdr_output_active_atomic.load(
+             std::memory_order_acquire);
+}
+
+bool MacMetalVideoRenderer::IsReceivingHdrContent() const {
+  return impl_ && impl_->frames &&
+         impl_->frames->receiving_hdr_atomic.load(std::memory_order_acquire);
+}
+
 void MacMetalVideoRenderer::UpdateDirectScanoutStatsOverlay(
     const DirectScanoutStatsOverlay& overlay) {
   if (!impl_ || !impl_->stats_state) return;
@@ -3394,13 +3880,17 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNativeFrame(
   const bool is_420_biplanar =
       pixel_format == kMacCvFmt420BiPlanarVideoRange ||
       pixel_format == kMacCvFmt420BiPlanarFullRange;
+  const bool is_420_10bit_biplanar =
+      pixel_format == kMacCvFmt420BiPlanar10VideoRange ||
+      pixel_format == kMacCvFmt420BiPlanar10FullRange;
   const bool is_444_biplanar =
       pixel_format == kMacCvFmt444BiPlanarVideoRange ||
       pixel_format == kMacCvFmt444BiPlanarFullRange;
   const bool is_bgra = pixel_format == kMacCvFmt32Bgra;
   const bool is_v308 = pixel_format == kMacCvFmt444Packed;
 
-  if (!is_420_biplanar && !is_444_biplanar && !is_bgra && !is_v308) {
+  if (!is_420_biplanar && !is_420_10bit_biplanar && !is_444_biplanar &&
+      !is_bgra && !is_v308) {
     return submit_cpu_fallback();
   }
 
@@ -3411,12 +3901,24 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNativeFrame(
     const OSType prev = impl_->logged_native_pixel_format.exchange(
         pixel_format, std::memory_order_acq_rel);
     if (prev != pixel_format) {
+      const char* matrix_label =
+          resolved_color.pixel_mode
+              ? "RGB"
+              : (resolved_color.color_matrix == 2u
+                     ? "BT.2020"
+                     : (resolved_color.color_matrix == 1u ||
+                                resolved_color.bt709
+                            ? "BT.709"
+                            : "BT.601"));
+      const char* transfer_label =
+          resolved_color.transfer == 1u
+              ? "PQ-ST2084"
+              : (resolved_color.transfer == 2u ? "HLG" : "SDR");
       LOG_INFO("macOS VideoToolbox-to-Metal native path active: format={}, "
-               "matrix={}, range={}",
-               NativePixelFormatLabel(pixel_format),
-               resolved_color.pixel_mode ? "RGB"
-                                         : (resolved_color.bt709 ? "BT.709" : "BT.601"),
-               resolved_color.full_range ? "full" : "limited");
+               "matrix={}, range={}, transfer={}, bit_depth={}",
+               NativePixelFormatLabel(pixel_format), matrix_label,
+               resolved_color.full_range ? "full" : "limited", transfer_label,
+               resolved_color.is_10bit ? 10 : 8);
     }
   };
 
@@ -3546,16 +4048,20 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNativeFrame(
         CVPixelBufferGetHeightOfPlane(pixel_buffer, 1) != uv_height) {
       return submit_cpu_fallback();
     }
+    const MTLPixelFormat y_format =
+        is_420_10bit_biplanar ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
+    const MTLPixelFormat uv_format =
+        is_420_10bit_biplanar ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
     const CVReturn y_status = CVMetalTextureCacheCreateTextureFromImage(
         kCFAllocatorDefault, impl_->texture_cache, pixel_buffer, nullptr,
-        MTLPixelFormatR8Unorm, native->width, native->height, 0,
+        y_format, native->width, native->height, 0,
         y_cv_texture.Receive());
     if (y_status != kCVReturnSuccess || !y_cv_texture) {
       return submit_cpu_fallback();
     }
     const CVReturn uv_status = CVMetalTextureCacheCreateTextureFromImage(
         kCFAllocatorDefault, impl_->texture_cache, pixel_buffer, nullptr,
-        MTLPixelFormatRG8Unorm, uv_width, uv_height, 1,
+        uv_format, uv_width, uv_height, 1,
         uv_cv_texture.Receive());
     if (uv_status != kCVReturnSuccess || !uv_cv_texture) {
       return submit_cpu_fallback();
@@ -3678,8 +4184,22 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNv12Internal(
                   uv_source + static_cast<size_t>(row) * width, width);
     }
 
-    target->color = {color.full_range ? 1u : 0u, color.bt709 ? 1u : 0u, 0.0f, 0u,
-                     0u, 0u};
+    Nv12Color slot_color{};
+    slot_color.full_range = color.full_range ? 1u : 0u;
+    slot_color.bt709 = color.bt709 ? 1u : 0u;
+    slot_color.color_matrix =
+        color.bt2020 ? 2u : (color.bt709 ? 1u : 0u);
+    slot_color.transfer =
+        color.pq_st2084 ? 1u : (color.hlg ? 2u : 0u);
+    slot_color.is_10bit = color.bit_depth_10 ? 1u : 0u;
+    float peak = 1000.0f;
+    if (color.max_cll_nits > 0.0f) {
+      peak = color.max_cll_nits;
+    } else if (color.max_mastering_luminance_nits > 0.0f) {
+      peak = color.max_mastering_luminance_nits;
+    }
+    slot_color.content_peak_nits = std::clamp(peak, 203.0f, 10000.0f);
+    target->color = slot_color;
     target->remote_id.assign(remote_id);
     target->sequence = frames.next_sequence++;
     target->timing = timing;

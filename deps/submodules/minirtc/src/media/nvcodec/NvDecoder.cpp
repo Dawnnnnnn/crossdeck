@@ -251,15 +251,23 @@ int NvDecoder::HandleVideoSequence(CUVIDEOFORMAT *pVideoFormat) {
   if (m_hDecoder) {
     const bool isH264OrHevc = pVideoFormat->codec == cudaVideoCodec_H264 ||
                               pVideoFormat->codec == cudaVideoCodec_HEVC;
-    if (!isH264OrHevc || (pVideoFormat->coded_width <= m_nMaxWidth &&
-                          pVideoFormat->coded_height <= m_nMaxHeight))
+    const bool formatChanged =
+        pVideoFormat->bit_depth_luma_minus8 !=
+            m_videoFormat.bit_depth_luma_minus8 ||
+        pVideoFormat->bit_depth_chroma_minus8 !=
+            m_videoFormat.bit_depth_chroma_minus8 ||
+        pVideoFormat->chroma_format != m_videoFormat.chroma_format;
+    if (!formatChanged &&
+        (!isH264OrHevc || (pVideoFormat->coded_width <= m_nMaxWidth &&
+                           pVideoFormat->coded_height <= m_nMaxHeight)))
       return ReconfigureDecoder(pVideoFormat);
 
-    // The sequence fits this GPU but exceeds the session's allocation.
-    // Keep the parser on this keyframe and retire the old output pool;
-    // retained native frames are freed by UnlockFrame on their last release.
+    // The sequence fits this GPU but changed bit-depth/chroma or exceeded the
+    // session's allocation. Keep the parser on this keyframe and retire the old
+    // output pool; retained native frames are freed by UnlockFrame on release.
     setReconfigParams(nullptr, nullptr);
     m_bReconfigExternal = false;
+    m_nDeviceFramePitch = 0;
     CUDA_DRVAPI_CALL(cuCtxPushCurrent_ld(m_cuContext));
     const CUresult destroyResult = cuvidDestroyDecoder_ld(m_hDecoder);
     CUDA_DRVAPI_CALL(cuCtxPopCurrent_ld(nullptr));

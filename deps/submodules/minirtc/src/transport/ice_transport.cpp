@@ -380,14 +380,17 @@ int IceTransport::SetLocalCapabilities(
     std::vector<int>& audio_payload_types,
     StartingBitrates starting_bitrates, bool disable_receiver_padding_probing,
     bool desktop_realtime_rate_control,
-    MiniRtcVideoChromaFormat video_chroma_format) {
+    MiniRtcVideoChromaFormat video_chroma_format, bool video_hdr_10bit) {
   starting_bitrates_ = starting_bitrates;
   disable_receiver_padding_probing_ = disable_receiver_padding_probing;
   desktop_realtime_rate_control_ = desktop_realtime_rate_control;
+  video_hdr_10bit_ = video_hdr_10bit;
   video_chroma_format_ =
-      video_chroma_format <= MiniRtcVideoChroma444
-          ? video_chroma_format
-          : static_cast<MiniRtcVideoChromaFormat>(MiniRtcVideoChroma420);
+      video_hdr_10bit_
+          ? static_cast<MiniRtcVideoChromaFormat>(MiniRtcVideoChroma420)
+          : (video_chroma_format <= MiniRtcVideoChroma444
+                 ? video_chroma_format
+                 : static_cast<MiniRtcVideoChromaFormat>(MiniRtcVideoChroma420));
   hardware_acceleration_ = hardware_acceleration;
   native_video_output_ = native_video_output;
   use_trickle_ice_ = use_trickle_ice;
@@ -508,7 +511,7 @@ int IceTransport::InitIceTransmission(
       clock_, ice_agent_, ice_io_statistics_, enable_srtp_, video_quality_,
       video_frame_rate_, video_content_type_, video_degradation_preference_,
       starting_bitrates_, disable_receiver_padding_probing_,
-      desktop_realtime_rate_control_, video_chroma_format_);
+      desktop_realtime_rate_control_, video_chroma_format_, video_hdr_10bit_);
 
   return 0;
 }
@@ -2151,6 +2154,12 @@ int IceTransport::UpdateVideoChromaFormat(
     MiniRtcVideoChromaFormat chroma_format) {
   return ice_transport_controller_
              ? ice_transport_controller_->UpdateVideoChromaFormat(chroma_format)
+             : -1;
+}
+
+int IceTransport::UpdateVideoHdrMode(bool hdr_10bit) {
+  return ice_transport_controller_
+             ? ice_transport_controller_->UpdateVideoHdrMode(hdr_10bit)
              : -1;
 }
 

@@ -22,6 +22,7 @@ class WmfVideoEncoder final : public MediaCodec {
                   ID3D11Device* capture_device = nullptr);
   ~WmfVideoEncoder() override;
   static bool IsSupported(VideoCodecType codec);
+  static bool Is10BitSupported(VideoCodecType codec);
   int Init(const MediaCodecConfig& config) override;
   VideoResolutionLimits GetEncoderResolutionLimits() const override;
   std::pair<int, int> PrepareEncodeResolution(int width, int height) override;
@@ -34,6 +35,7 @@ class WmfVideoEncoder final : public MediaCodec {
   bool SupportsInputFrameRateUpdates() const override;
   bool PrefersAdmissionFrameRate() const override;
   bool SupportsNativeFrameInput(MiniRtcNativeVideoFrameType type) const override;
+  bool IsVideoHdr10Active() const override;
   int SetInputFrameRate(int frame_rate) override;
   int GetResolution(int* width, int* height) const override;
   std::string GetEncoderName() const override;
@@ -41,7 +43,7 @@ class WmfVideoEncoder final : public MediaCodec {
 
  private:
   int Init(const MediaCodecConfig& config, bool allow_cpu_amf);
-  bool ProbeSupport();
+  bool ProbeSupport(bool hdr_10bit = false);
   class Impl;
   std::unique_ptr<Impl> impl_;
   EncoderResolutionSelector resolution_selector_;

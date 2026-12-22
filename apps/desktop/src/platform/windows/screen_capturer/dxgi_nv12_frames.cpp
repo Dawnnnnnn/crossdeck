@@ -70,6 +70,88 @@ float2 ChromaBt601Limited(float4 position : SV_Position) : SV_Target {
   return (float2(u, v) + 128.0) / 255.0;
 }
 )hlsl";
+
+// FP16 scRGB (1.0 == 80 nits, linear BT.709 primaries with negative wide-gamut
+// excursions) -> linear BT.2020 -> SMPTE ST 2084 PQ -> 10-bit BT.2020 YCbCr
+// packed MSB-aligned (bits 15..6, low 6 bits zero) into DXGI_FORMAT_P010 via
+// R16_UNORM (Y) and R16G16_UNORM (UV) render target views.
+constexpr char kScRgbToP010[] = R"hlsl(
+Texture2D<float4> scRgbFrame : register(t0);
+cbuffer HdrP010Constants : register(b0) {
+  float scRgbToPqScale;
+  float fullRangeFlag;
+  float2 reserved;
+};
+
+float4 FullscreenTriangle(uint vertex : SV_VertexID) : SV_Position {
+  return float4(float2((vertex << 1) & 2, vertex & 2) * float2(2, -2)
+                    + float2(-1, 1), 0, 1);
+}
+
+float SanitizeScRgb(float channel) {
+  uint bits = asuint(channel);
+  if ((bits & 0x7f800000u) == 0x7f800000u)
+    return bits == 0x7f800000u ? 125.0 : 0.0;
+  return channel;
+}
+
+float3 CompressNegativeBt2020(float3 rgb) {
+  float lowest = min(rgb.r, min(rgb.g, rgb.b));
+  if (lowest >= -1e-5) return max(rgb, float3(0.0, 0.0, 0.0));
+  float luminance = dot(rgb, float3(0.2627, 0.6780, 0.0593));
+  if (luminance <= 0.0) return float3(0.0, 0.0, 0.0);
+  float chromaScale = luminance / (luminance - lowest);
+  return max((rgb - lowest) * chromaScale, float3(0.0, 0.0, 0.0));
+}
+
+float3 LinearToPqSt2084(float3 linearRgb) {
+  const float m1 = 0.1593017578125;
+  const float m2 = 78.84375;
+  const float c1 = 0.8359375;
+  const float c2 = 18.8515625;
+  const float c3 = 18.6875;
+  float3 y = saturate(linearRgb);
+  float3 ym1 = pow(max(y, float3(1e-12, 1e-12, 1e-12)), m1);
+  float3 pq = pow(saturate((c1 + c2 * ym1) / (1.0 + c3 * ym1)), m2);
+  return lerp(float3(0.0, 0.0, 0.0), pq, step(1e-12, y));
+}
+
+float3 LoadPqBt2020(int3 coord) {
+  float3 raw = scRgbFrame.Load(coord).rgb;
+  float3 sc = float3(SanitizeScRgb(raw.r), SanitizeScRgb(raw.g), SanitizeScRgb(raw.b));
+  float3 bt2020;
+  bt2020.r = dot(sc, float3(0.6274039, 0.3292830, 0.0433131));
+  bt2020.g = dot(sc, float3(0.0690973, 0.9195404, 0.0113623));
+  bt2020.b = dot(sc, float3(0.0163914, 0.0880133, 0.8955953));
+  bt2020 = CompressNegativeBt2020(bt2020) * scRgbToPqScale;
+  return LinearToPqSt2084(bt2020);
+}
+
+float QuantizeP010(float code10) {
+  float c = floor(clamp(code10, 0.0, 1023.0) + 0.5);
+  return (c * 64.0) / 65535.0;
+}
+
+float LumaP010(float4 position : SV_Position) : SV_Target {
+  float3 pq = LoadPqBt2020(int3(int2(position.xy), 0));
+  float y = dot(pq, float3(0.2627, 0.6780, 0.0593));
+  float code10 = lerp(64.0 + 876.0 * y, 1023.0 * y, fullRangeFlag);
+  return QuantizeP010(code10);
+}
+
+float2 ChromaP010(float4 position : SV_Position) : SV_Target {
+  int3 p = int3(int2(position.xy) * 2, 0);
+  float3 pq = (LoadPqBt2020(p) +
+               LoadPqBt2020(p + int3(1, 0, 0)) +
+               LoadPqBt2020(p + int3(0, 1, 0)) +
+               LoadPqBt2020(p + int3(1, 1, 0))) * 0.25;
+  float cb = dot(pq, float3(-0.1396300627, -0.3603699373, 0.5));
+  float cr = dot(pq, float3(0.5, -0.4597857046, -0.0402142954));
+  float u10 = lerp(512.0 + 896.0 * cb, 512.0 + 1022.0 * cb, fullRangeFlag);
+  float v10 = lerp(512.0 + 896.0 * cr, 512.0 + 1022.0 * cr, fullRangeFlag);
+  return float2(QuantizeP010(u10), QuantizeP010(v10));
+}
+)hlsl";
 }  // namespace
 
 bool WmfCaptureDemand::TryNative() {
@@ -97,8 +179,9 @@ struct DxgiNv12Scaler {
 const MiniRtcNativeVideoFrame* DxgiNv12Frame::Scale(void* owner, uint32_t width,
                                                     uint32_t height) {
   auto& slot = *static_cast<DxgiNv12Frame*>(owner);
-  if (slot.is_ayuv444_ || !width || !height || ((width | height) & 1) ||
-      width > slot.frame_.width || height > slot.frame_.height || !slot.scaler_)
+  if (slot.is_ayuv444_ || slot.is_p010_ || !width || !height ||
+      ((width | height) & 1) || width > slot.frame_.width ||
+      height > slot.frame_.height || !slot.scaler_)
     return nullptr;
   auto& scaler = *slot.scaler_;
   std::lock_guard lock(scaler.mutex);
@@ -180,6 +263,8 @@ bool DxgiNv12Frame::Init(ID3D11Device* device, ID3D11VideoDevice* video,
     key_ = output_key_;
   }
   is_ayuv444_ = false;
+  is_p010_ = false;
+  p010_full_range_ = false;
   bt709_full_range_ = bt709_full_range;
   frame_ = {};
   frame_.struct_size = sizeof(frame_);
@@ -195,6 +280,8 @@ bool DxgiNv12Frame::Init(ID3D11Device* device, ID3D11VideoDevice* video,
       bt709_full_range ? MiniRtcColorMatrixBt709 : MiniRtcColorMatrixBt601;
   frame_.color_range =
       bt709_full_range ? MiniRtcColorRangeFull : MiniRtcColorRangeLimited;
+  frame_.color_transfer = MiniRtcColorTransferSdr;
+  frame_.bit_depth = MiniRtcVideoBitDepth8;
   feedback_ = minirtc::D3D11CaptureFeedback::Find(consumer_device ? consumer_device : device);
   return true;
 }
@@ -237,6 +324,8 @@ bool DxgiNv12Frame::InitAyuv444(ID3D11Device* device, UINT width, UINT height,
     key_ = output_key_;
   }
   is_ayuv444_ = true;
+  is_p010_ = false;
+  p010_full_range_ = false;
   bt709_full_range_ = true;
   frame_ = {};
   frame_.struct_size = sizeof(frame_);
@@ -250,6 +339,85 @@ bool DxgiNv12Frame::InitAyuv444(ID3D11Device* device, UINT width, UINT height,
   frame_.copy_to_nv12 = &Readback;
   frame_.color_matrix = MiniRtcColorMatrixBt709;
   frame_.color_range = MiniRtcColorRangeFull;
+  frame_.color_transfer = MiniRtcColorTransferSdr;
+  frame_.bit_depth = MiniRtcVideoBitDepth8;
+  feedback_ = minirtc::D3D11CaptureFeedback::Find(consumer_device ? consumer_device : device);
+  return true;
+}
+
+bool DxgiNv12Frame::InitP010(ID3D11Device* device, UINT width, UINT height,
+                             ID3D11Device* consumer_device, bool full_range,
+                             float sdr_white_nits,
+                             const MiniRtcHdrMetadata& hdr_metadata) {
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = width;
+  desc.Height = height;
+  desc.Format = DXGI_FORMAT_P010;
+  desc.ArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+  desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+  desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+  ComPtr<ID3D11Texture2D> output_texture;
+  if (FAILED(device->CreateTexture2D(&desc, nullptr, &output_texture))) {
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, &output_texture))) {
+      return false;
+    }
+  }
+  ComPtr<IDXGIResource> dxgi;
+  HANDLE handle = nullptr;
+  if (FAILED(output_texture.As(&output_key_)) ||
+      FAILED(output_texture.As(&dxgi)) ||
+      FAILED(dxgi->GetSharedHandle(&handle)) || !handle) {
+    return false;
+  }
+  // D3D11 selects the Y and interleaved UV planes of a P010 texture via
+  // R16_UNORM and R16G16_UNORM render target views respectively.
+  D3D11_RENDER_TARGET_VIEW_DESC view{};
+  view.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+  view.Format = DXGI_FORMAT_R16_UNORM;
+  if (FAILED(device->CreateRenderTargetView(output_texture.Get(), &view,
+                                            &y_target_))) {
+    return false;
+  }
+  view.Format = DXGI_FORMAT_R16G16_UNORM;
+  if (FAILED(device->CreateRenderTargetView(output_texture.Get(), &view,
+                                            &uv_target_))) {
+    return false;
+  }
+  if (consumer_device) {
+    if (FAILED(consumer_device->OpenSharedResource(handle,
+                                                   IID_PPV_ARGS(&texture_))) ||
+        FAILED(texture_.As(&key_))) {
+      return false;
+    }
+  } else {
+    texture_ = std::move(output_texture);
+    key_ = output_key_;
+  }
+  is_ayuv444_ = false;
+  is_p010_ = true;
+  p010_full_range_ = full_range;
+  bt709_full_range_ = false;
+  hdr_sdr_white_nits_ =
+      (std::isfinite(sdr_white_nits) && sdr_white_nits >= 40.0f)
+          ? sdr_white_nits
+          : dxgi_color::kDefaultSdrWhiteNits;
+  frame_ = {};
+  frame_.struct_size = sizeof(frame_);
+  frame_.type = MiniRtcNativeVideoFrameD3D11P010;
+  frame_.width = width;
+  frame_.height = height;
+  frame_.payload.d3d11_p010 = {texture_.Get(), handle, nullptr};
+  frame_.owner = this;
+  frame_.retain = [](void* p) { static_cast<DxgiNv12Frame*>(p)->AddRef(); };
+  frame_.release = [](void* p) { static_cast<DxgiNv12Frame*>(p)->Release(); };
+  frame_.copy_to_nv12 = &Readback;
+  frame_.color_matrix = MiniRtcColorMatrixBt2020;
+  frame_.color_range =
+      full_range ? MiniRtcColorRangeFull : MiniRtcColorRangeLimited;
+  frame_.color_transfer = MiniRtcColorTransferPqSt2084;
+  frame_.bit_depth = MiniRtcVideoBitDepth10;
+  frame_.hdr_metadata = hdr_metadata;
   feedback_ = minirtc::D3D11CaptureFeedback::Find(consumer_device ? consumer_device : device);
   return true;
 }
@@ -265,8 +433,8 @@ int DxgiNv12Frame::Readback(void* owner, uint8_t* destination, size_t size) {
     if (slot.readback_failures_->fetch_add(1, std::memory_order_relaxed) + 1 ==
         kReadbackFailureLimit) {
       LOG_WARN("DXGI: repeated native {} readback failure, size={}x{}, hr=0x{:08X}",
-               slot.is_ayuv444_ ? "AYUV444" : "NV12", w, h,
-               static_cast<uint32_t>(hr));
+               slot.is_p010_ ? "P010" : slot.is_ayuv444_ ? "AYUV444" : "NV12",
+               w, h, static_cast<uint32_t>(hr));
     }
     return -1;
   };
@@ -297,9 +465,15 @@ int DxgiNv12Frame::Readback(void* owner, uint8_t* destination, size_t size) {
   if (FAILED(hr)) return failed(hr);
   const auto* src = static_cast<const uint8_t*>(map.pData);
   bool ok = false;
-  // copy_to_nv12 always produces untagged BT.601 Limited NV12 so CPU
-  // compositors, web cursor frames, and software encoders stay color-accurate.
-  if (slot.is_ayuv444_) {
+  // copy_to_nv12 always produces untagged BT.601 Limited 8-bit NV12 so CPU
+  // compositors, thumbnails, web cursor frames, and software encoders stay
+  // color-accurate without washed-out HDR highlights.
+  if (slot.is_p010_) {
+    ok = dxgi_color::ConvertBt2020PqP010ToBt601LimitedNv12(
+        src, map.RowPitch, src + static_cast<size_t>(map.RowPitch) * h,
+        map.RowPitch, destination, size, w, h, slot.p010_full_range_,
+        slot.hdr_sdr_white_nits_);
+  } else if (slot.is_ayuv444_) {
     ok = dxgi_color::ConvertBt709FullAyuvToBt601LimitedNv12(
         src, map.RowPitch, destination, size, w, h);
   } else if (slot.bt709_full_range_) {
@@ -361,6 +535,147 @@ bool DxgiNv12Frames::InitBgraShaders() {
   uv_shader_ = std::move(uv_shader);
   ayuv_shader_ = std::move(ayuv_shader);
   return true;
+}
+
+bool DxgiNv12Frames::EnsureContext() {
+  if (context_) return true;
+  if (!device_) return false;
+  ComPtr<ID3D11DeviceContext> ctx;
+  device_->GetImmediateContext(&ctx);
+  if (!ctx) return false;
+  ComPtr<ID3D10Multithread> multithread;
+  if (FAILED(ctx.As(&multithread))) return false;
+  // Software/scaled consumers can materialize a retained frame on another
+  // thread.
+  multithread->SetMultithreadProtected(TRUE);
+  context_ = std::move(ctx);
+  return true;
+}
+
+bool DxgiNv12Frames::InitP010Shaders() {
+  if (p010_vertex_shader_ && p010_y_shader_ && p010_uv_shader_ &&
+      p010_constants_) {
+    return true;
+  }
+  p010_vertex_shader_.Reset();
+  p010_y_shader_.Reset();
+  p010_uv_shader_.Reset();
+  p010_constants_.Reset();
+  const auto compile = [](const char* entry, const char* profile,
+                          ID3DBlob** code) {
+    return D3DCompile(kScRgbToP010, sizeof(kScRgbToP010) - 1, nullptr, nullptr,
+                      nullptr, entry, profile, 0, 0, code, nullptr);
+  };
+  ComPtr<ID3DBlob> vertex;
+  ComPtr<ID3D11VertexShader> vertex_shader;
+  if (FAILED(compile("FullscreenTriangle", "vs_4_0", &vertex)) ||
+      FAILED(device_->CreateVertexShader(vertex->GetBufferPointer(),
+                                         vertex->GetBufferSize(), nullptr,
+                                         &vertex_shader))) {
+    return false;
+  }
+  const auto create_pixel_shader = [&](const char* entry,
+                                       ComPtr<ID3D11PixelShader>& shader) {
+    ComPtr<ID3DBlob> code;
+    return SUCCEEDED(compile(entry, "ps_4_0", &code)) &&
+           SUCCEEDED(device_->CreatePixelShader(code->GetBufferPointer(),
+                                                code->GetBufferSize(), nullptr,
+                                                &shader));
+  };
+  ComPtr<ID3D11PixelShader> y_shader, uv_shader;
+  if (!create_pixel_shader("LumaP010", y_shader) ||
+      !create_pixel_shader("ChromaP010", uv_shader)) {
+    return false;
+  }
+  D3D11_BUFFER_DESC cb_desc{};
+  cb_desc.ByteWidth = 4 * sizeof(float);
+  cb_desc.Usage = D3D11_USAGE_DEFAULT;
+  cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+  ComPtr<ID3D11Buffer> constants;
+  if (FAILED(device_->CreateBuffer(&cb_desc, nullptr, &constants))) {
+    return false;
+  }
+  p010_vertex_shader_ = std::move(vertex_shader);
+  p010_y_shader_ = std::move(y_shader);
+  p010_uv_shader_ = std::move(uv_shader);
+  p010_constants_ = std::move(constants);
+  return true;
+}
+
+bool DxgiNv12Frames::EnsureHdrCopyFallback(const D3D11_TEXTURE2D_DESC& desc) {
+  if (!hdr_source_) {
+    auto source_desc = desc;
+    source_desc.Usage = D3D11_USAGE_DEFAULT;
+    source_desc.CPUAccessFlags = source_desc.MiscFlags = 0;
+    source_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(device_->CreateTexture2D(&source_desc, nullptr, &hdr_source_))) {
+      return false;
+    }
+  }
+  if (!hdr_view_ &&
+      FAILED(device_->CreateShaderResourceView(hdr_source_.Get(), nullptr,
+                                               &hdr_view_))) {
+    return false;
+  }
+  return true;
+}
+
+void DxgiNv12Frames::DrawP010(const DxgiNv12Frame& slot,
+                              ID3D11ShaderResourceView* hdr_view) {
+  const float constants[4] = {dxgi_color::kScRgbToPqScale,
+                              p010_full_range_ ? 1.0f : 0.0f, 0.0f, 0.0f};
+  context_->UpdateSubresource(p010_constants_.Get(), 0, nullptr, constants, 0,
+                              0);
+  context_->IASetInputLayout(nullptr);
+  context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  context_->VSSetShader(p010_vertex_shader_.Get(), nullptr, 0);
+  context_->GSSetShader(nullptr, nullptr, 0);
+  context_->RSSetState(nullptr);
+  context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+  context_->OMSetDepthStencilState(nullptr, 0);
+  context_->PSSetConstantBuffers(0, 1, p010_constants_.GetAddressOf());
+  context_->PSSetShaderResources(0, 1, &hdr_view);
+  const auto draw = [&](ID3D11RenderTargetView* target,
+                        ID3D11PixelShader* shader, float scale) {
+    const D3D11_VIEWPORT viewport{0.0f, 0.0f,
+                                  static_cast<float>(p010_width_) * scale,
+                                  static_cast<float>(p010_height_) * scale,
+                                  0.0f, 1.0f};
+    context_->RSSetViewports(1, &viewport);
+    context_->OMSetRenderTargets(1, &target, nullptr);
+    context_->PSSetShader(shader, nullptr, 0);
+    context_->Draw(3, 0);
+  };
+  draw(slot.y_target_.Get(), p010_y_shader_.Get(), 1.0f);
+  draw(slot.uv_target_.Get(), p010_uv_shader_.Get(), 0.5f);
+  ID3D11ShaderResourceView* no_input = nullptr;
+  ID3D11Buffer* no_cb = nullptr;
+  context_->PSSetShaderResources(0, 1, &no_input);
+  context_->PSSetConstantBuffers(0, 1, &no_cb);
+  context_->OMSetRenderTargets(0, nullptr, nullptr);
+}
+
+void DxgiNv12Frames::ReleaseP010Resources() {
+  p010_slots_ = {};
+  hdr_view_.Reset();
+  hdr_source_.Reset();
+  p010_vertex_shader_.Reset();
+  p010_y_shader_.Reset();
+  p010_uv_shader_.Reset();
+  p010_constants_.Reset();
+  p010_width_ = 0;
+  p010_height_ = 0;
+  p010_logged_ = false;
+  direct_hdr_input_supported_ = true;
+}
+
+bool DxgiNv12Frames::HasAvailableP010Output() const {
+  if (disabled_ || p010_disabled_ || HasPersistentReadbackFailure())
+    return false;
+  return std::any_of(p010_slots_.begin(), p010_slots_.end(),
+                     [](const auto& slot) {
+                       return !slot || slot->refs_.load() == 1;
+                     });
 }
 
 bool DxgiNv12Frames::EnsureCopyFallback(const D3D11_TEXTURE2D_DESC& desc) {
@@ -442,12 +757,7 @@ void DxgiNv12Frames::DrawAyuv(const DxgiNv12Frame& slot,
 
 bool DxgiNv12Frames::Init(const D3D11_TEXTURE2D_DESC& desc, UINT width,
                           UINT height) {
-  device_->GetImmediateContext(&context_);
-  ComPtr<ID3D10Multithread> multithread;
-  if (FAILED(context_.As(&multithread))) return false;
-  // Software/scaled consumers can materialize a retained frame on another
-  // thread.
-  multithread->SetMultithreadProtected(TRUE);
+  if (!EnsureContext()) return false;
   source_width_ = desc.Width;
   source_height_ = desc.Height;
   if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
@@ -725,18 +1035,21 @@ ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* texture,
                                               const D3D11_TEXTURE2D_DESC& desc,
                                               UINT width, UINT height) {
   if (disabled_) return {};
-  if (context_ &&
+  if (sdr_initialized_ &&
       (source_width_ != desc.Width || source_height_ != desc.Height)) {
     *this = DxgiNv12Frames(device_.Get(), consumer_device_.Get(),
                            readback_failures_, prefer_bt709_full_range_,
                            prefer_ayuv444_);
   }
-  if (!context_ && !Init(desc, width, height)) {
-    disabled_ = true;
-    LOG_WARN(
-        "DXGI: BGRA to NV12 video processing unavailable; using CPU "
-        "conversion");
-    return {};
+  if (!sdr_initialized_) {
+    if (!Init(desc, width, height)) {
+      disabled_ = true;
+      LOG_WARN(
+          "DXGI: BGRA to NV12 video processing unavailable; using CPU "
+          "conversion");
+      return {};
+    }
+    sdr_initialized_ = true;
   }
   if (prefer_ayuv444_ && !ayuv_disabled_ && vertex_shader_ && ayuv_shader_ &&
       desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && desc.Width == width &&
@@ -784,6 +1097,117 @@ ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* texture,
           "DXGI: NV12 video processing failed ({:#x}, {:#x}); using CPU "
           "conversion",
           static_cast<unsigned>(blt), static_cast<unsigned>(released));
+      return {};
+    }
+    return slot;
+  }
+  return {};
+}
+
+HRESULT DxgiNv12Frames::ProcessP010Frame(ID3D11Texture2D* texture,
+                                         const D3D11_TEXTURE2D_DESC& desc,
+                                         const DxgiNv12Frame& slot) {
+  if (!p010_vertex_shader_ || !p010_y_shader_ || !p010_uv_shader_ ||
+      !p010_constants_) {
+    return E_FAIL;
+  }
+  if (direct_hdr_input_supported_ &&
+      (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0) {
+    ComPtr<ID3D11ShaderResourceView> direct_view;
+    if (SUCCEEDED(
+            device_->CreateShaderResourceView(texture, nullptr, &direct_view))) {
+      DrawP010(slot, direct_view.Get());
+      if (!p010_logged_) {
+        p010_logged_ = true;
+        LOG_INFO("DXGI: direct zero-copy shader FP16->P010 (BT.2020 PQ {}) "
+                 "enabled ({}x{})",
+                 p010_full_range_ ? "Full" : "Limited", desc.Width,
+                 desc.Height);
+      }
+      return S_OK;
+    }
+    direct_hdr_input_supported_ = false;
+  }
+  if (!EnsureHdrCopyFallback(desc)) return E_FAIL;
+  context_->CopyResource(hdr_source_.Get(), texture);
+  DrawP010(slot, hdr_view_.Get());
+  if (!p010_logged_) {
+    p010_logged_ = true;
+    LOG_INFO("DXGI: shader FP16->P010 (BT.2020 PQ {}) enabled ({}x{})",
+             p010_full_range_ ? "Full" : "Limited", desc.Width, desc.Height);
+  }
+  return S_OK;
+}
+
+ComPtr<DxgiNv12Frame> DxgiNv12Frames::ConvertP010(
+    ID3D11Texture2D* fp16_desktop, float sdr_white_scale,
+    const MiniRtcHdrMetadata& hdr_metadata) {
+  if (disabled_ || p010_disabled_ || !fp16_desktop) return {};
+  D3D11_TEXTURE2D_DESC desc{};
+  fp16_desktop->GetDesc(&desc);
+  if (desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || !desc.Width ||
+      !desc.Height || ((desc.Width | desc.Height) & 1u) != 0) {
+    return {};
+  }
+  if (!EnsureContext()) {
+    p010_disabled_ = true;
+    ReleaseP010Resources();
+    return {};
+  }
+  if (p010_width_ != 0 &&
+      (p010_width_ != desc.Width || p010_height_ != desc.Height)) {
+    ReleaseP010Resources();
+  }
+  p010_width_ = desc.Width;
+  p010_height_ = desc.Height;
+  if (!InitP010Shaders()) {
+    p010_disabled_ = true;
+    ReleaseP010Resources();
+    LOG_WARN("DXGI: FP16->P010 shader init failed ({}x{}); falling back to "
+             "SDR tone-mapping",
+             desc.Width, desc.Height);
+    return {};
+  }
+  const float sdr_white_nits =
+      (std::isfinite(sdr_white_scale) && sdr_white_scale > 0.0f)
+          ? (sdr_white_scale * dxgi_color::kScRgbReferenceWhiteNits)
+          : dxgi_color::kDefaultSdrWhiteNits;
+  for (auto& slot : p010_slots_) {
+    if (!slot) {
+      slot.Attach(new DxgiNv12Frame);
+      if (!slot->InitP010(device_.Get(), desc.Width, desc.Height,
+                          consumer_device_.Get(), p010_full_range_,
+                          sdr_white_nits, hdr_metadata)) {
+        p010_disabled_ = true;
+        ReleaseP010Resources();
+        LOG_WARN("DXGI: shared P010 output unavailable ({}x{}); falling back "
+                 "to SDR tone-mapping",
+                 desc.Width, desc.Height);
+        return {};
+      }
+      slot->readback_failures_ = readback_failures_;
+    }
+    if (slot->refs_.load(std::memory_order_acquire) != 1) continue;
+    const HRESULT acquired = slot->output_key_->AcquireSync(0, 0);
+    if (acquired == WAIT_TIMEOUT) continue;
+    if (acquired != S_OK) {
+      p010_disabled_ = true;
+      ReleaseP010Resources();
+      LOG_WARN("DXGI: acquiring shared P010 surface failed ({:#x}); falling "
+               "back to SDR tone-mapping",
+               static_cast<unsigned>(acquired));
+      return {};
+    }
+    slot->hdr_sdr_white_nits_ = sdr_white_nits;
+    slot->frame_.hdr_metadata = hdr_metadata;
+    const HRESULT blt = ProcessP010Frame(fp16_desktop, desc, *slot.Get());
+    const HRESULT released = slot->output_key_->ReleaseSync(0);
+    if (FAILED(blt) || FAILED(released)) {
+      p010_disabled_ = true;
+      ReleaseP010Resources();
+      LOG_WARN("DXGI: FP16->P010 conversion failed ({:#x}, {:#x}); falling "
+               "back to SDR tone-mapping",
+               static_cast<unsigned>(blt), static_cast<unsigned>(released));
       return {};
     }
     return slot;

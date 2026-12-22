@@ -23,6 +23,7 @@ struct ToolbarPreferences {
   bool fullscreen = false;
   bool lock_remote = false;
   std::optional<bool> true_color_444;
+  std::optional<bool> hdr_10bit;
   std::optional<bool> auto_match_resolution;
 };
 
@@ -41,6 +42,8 @@ public:
                               bool ToolbarPreferences::*setting, bool enabled);
   std::optional<bool> GetTrueColor444(const std::string &device) const;
   bool RememberTrueColor444(const std::string &device, bool enabled);
+  std::optional<bool> GetHdr10Bit(const std::string &device) const;
+  bool RememberHdr10Bit(const std::string &device, bool enabled);
   std::optional<bool> GetAutoMatchResolution(const std::string &device) const;
   bool RememberAutoMatchResolution(const std::string &device, bool enabled);
 

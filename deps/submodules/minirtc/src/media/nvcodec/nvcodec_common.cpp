@@ -233,6 +233,68 @@ bool CheckIsCudaHevc444EncodeSupported() {
   return supported;
 }
 
+static bool ProbeNvenc10Bit(VideoCodecType codec) {
+  if (codec != VideoCodecType::H265 && codec != VideoCodecType::AV1) {
+    return false;
+  }
+  if (LoadNvEncodeApi() != 0) return false;
+  constexpr int width = 1920, height = 1080;
+  const GUID guid = NvEncoderGuid(codec);
+  const auto supports = [guid](NvEncoder& encoder) {
+    return encoder.SupportsCodec(guid, NV_ENC_BUFFER_FORMAT_YUV420_10BIT) &&
+           encoder.GetCapabilityValue(guid, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE) != 0 &&
+           encoder.GetCapabilityValue(guid, NV_ENC_CAPS_WIDTH_MAX) >= 1920 &&
+           encoder.GetCapabilityValue(guid, NV_ENC_CAPS_HEIGHT_MAX) >= 1080;
+  };
+#ifdef _WIN32
+  try {
+    auto encoder = NvEncoderD3D11::Create(
+        width, height, NV_ENC_BUFFER_FORMAT_YUV420_10BIT);
+    if (encoder) {
+      const bool ok = supports(*encoder);
+      LOG_INFO("D3D11 NVENC {} 10-bit capability probe: supported={}",
+               VideoCodecMime(codec), ok);
+      return ok;
+    }
+  } catch (const std::exception& error) {
+    LOG_WARN("D3D11 NVENC {} 10-bit capability query failed: {}",
+             VideoCodecMime(codec), error.what());
+  } catch (...) {
+  }
+#endif
+  if (!CudaInitializer::Init()) return false;
+  CUdevice device;
+  CUcontext context;
+  if (cuDeviceGet_ld(&device, 0) != CUDA_SUCCESS ||
+      cuCtxCreate_ld(&context, 0, device) != CUDA_SUCCESS) {
+    return false;
+  }
+  bool available = false;
+  try {
+    NvEncoderCuda encoder(context, width, height,
+                          NV_ENC_BUFFER_FORMAT_YUV420_10BIT, 0);
+    available = supports(encoder);
+  } catch (const std::exception& error) {
+    LOG_WARN("CUDA NVENC {} 10-bit capability query failed: {}",
+             VideoCodecMime(codec), error.what());
+  } catch (...) {
+  }
+  cuCtxDestroy_ld(context);
+  return available;
+}
+
+bool CheckIsCuda10BitEncodeSupported(VideoCodecType codec) {
+  if (codec == VideoCodecType::H265) {
+    static const bool hevc_10bit = ProbeNvenc10Bit(VideoCodecType::H265);
+    return hevc_10bit;
+  }
+  if (codec == VideoCodecType::AV1) {
+    static const bool av1_10bit = ProbeNvenc10Bit(VideoCodecType::AV1);
+    return av1_10bit;
+  }
+  return false;
+}
+
 bool CheckIsCudaDecodeSupported(cudaVideoCodec codec) {
   if (codec != cudaVideoCodec_H264 && codec != cudaVideoCodec_HEVC &&
       codec != cudaVideoCodec_AV1) return false;
@@ -290,6 +352,61 @@ bool CheckIsCudaDecodeSupported(cudaVideoCodec codec) {
                   (codec != cudaVideoCodec_AV1 ||
                    (caps.nOutputFormatMask & (1U << cudaVideoSurfaceFormat_NV12))) &&
                   pop_result == CUDA_SUCCESS && destroy_result == CUDA_SUCCESS;
+  return cached_result.value();
+}
+
+bool CheckIsCuda10BitDecodeSupported(cudaVideoCodec codec) {
+  if (codec != cudaVideoCodec_HEVC && codec != cudaVideoCodec_AV1) {
+    return false;
+  }
+  static std::optional<bool> hevc_10bit, av1_10bit;
+  auto& cached_result = (codec == cudaVideoCodec_AV1) ? av1_10bit : hevc_10bit;
+  static std::mutex mtx_decoder_10bit;
+
+  std::lock_guard<std::mutex> lock(mtx_decoder_10bit);
+  if (cached_result.has_value()) {
+    return cached_result.value();
+  }
+
+  if (LoadNvDecodeApi() != 0 || !CudaInitializer::Init()) {
+    cached_result = false;
+    return false;
+  }
+
+  int deviceCount = 0;
+  if (cuDeviceGetCount_ld(&deviceCount) != CUDA_SUCCESS || deviceCount == 0) {
+    cached_result = false;
+    return false;
+  }
+
+  CUdevice cuDevice;
+  if (cuDeviceGet_ld(&cuDevice, 0) != CUDA_SUCCESS) {
+    cached_result = false;
+    return false;
+  }
+
+  CUcontext context = nullptr;
+  if (cuCtxCreate_ld(&context, 0, cuDevice) != CUDA_SUCCESS) {
+    cached_result = false;
+    return false;
+  }
+
+  CUVIDDECODECAPS caps{};
+  caps.eCodecType = codec;
+  caps.eChromaFormat = cudaVideoChromaFormat_420;
+  caps.nBitDepthMinus8 = 2;
+  const CUresult capability_result = cuvidGetDecoderCaps_ld(&caps);
+  CUcontext popped = nullptr;
+  const CUresult pop_result = cuCtxPopCurrent_ld(&popped);
+  const CUresult destroy_result = cuCtxDestroy_ld(context);
+  const bool supports_p016 =
+      (caps.nOutputFormatMask & (1U << cudaVideoSurfaceFormat_P016)) != 0;
+  cached_result = capability_result == CUDA_SUCCESS && caps.bIsSupported &&
+                  supports_p016 && pop_result == CUDA_SUCCESS &&
+                  destroy_result == CUDA_SUCCESS;
+  LOG_INFO("NVDEC {} 10-bit P010 capability probe: supported={}",
+           codec == cudaVideoCodec_AV1 ? "AV1" : "HEVC",
+           cached_result.value());
   return cached_result.value();
 }
 }  // namespace minirtc

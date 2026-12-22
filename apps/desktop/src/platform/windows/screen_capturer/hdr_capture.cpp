@@ -99,24 +99,76 @@ float4 MapToSdr(float4 position : SV_Position) : SV_Target {
 }
 )hlsl";
 
+void PopulateHdrLuminanceMetadata(float max_luminance, float min_luminance,
+                                  float max_full_frame_luminance,
+                                  HdrOutputInfo* info) {
+  if (!info) return;
+  if (std::isfinite(max_luminance) && max_luminance > 0.0f) {
+    const float clamped_max = (std::clamp)(max_luminance, 1.0f, 10000.0f);
+    info->max_luminance = clamped_max;
+    const uint32_t rounded_max =
+        static_cast<uint32_t>(std::lround(clamped_max));
+    info->max_display_mastering_luminance = rounded_max;
+    info->max_cll = static_cast<uint16_t>(rounded_max);
+  } else {
+    info->max_luminance = 1000.0f;
+    info->max_display_mastering_luminance = 1000u;
+    info->max_cll = 0u;
+  }
+
+  if (std::isfinite(max_full_frame_luminance) &&
+      max_full_frame_luminance > 0.0f) {
+    const float clamped_fall =
+        (std::clamp)(max_full_frame_luminance, 1.0f, info->max_luminance);
+    info->max_full_frame_luminance = clamped_fall;
+    info->max_fall = static_cast<uint16_t>(std::lround(clamped_fall));
+  } else {
+    info->max_full_frame_luminance = 0.0f;
+    info->max_fall = 0u;
+  }
+
+  if (std::isfinite(min_luminance) && min_luminance >= 0.0f) {
+    const float clamped_min = (std::clamp)(min_luminance, 0.0f, 5.0f);
+    info->min_luminance = clamped_min;
+    if (clamped_min > 0.0f) {
+      const float scaled =
+          (std::clamp)(clamped_min * 10000.0f, 1.0f, 65535.0f);
+      info->min_display_mastering_luminance =
+          static_cast<uint32_t>(std::lround(scaled));
+    } else {
+      info->min_display_mastering_luminance = 1u;
+    }
+  } else {
+    info->min_luminance = 0.005f;
+    info->min_display_mastering_luminance = 50u;
+  }
+}
+
 }  // namespace
 
-float ReadHdrWhiteScale(IDXGIOutput* output) {
-  if (!output) return 0;
+HdrOutputInfo ReadHdrOutputInfo(IDXGIOutput* output) {
+  HdrOutputInfo info{};
+  if (!output) return info;
   ComPtr<IDXGIOutput6> output6;
   DXGI_OUTPUT_DESC1 desc{};
   if (FAILED(output->QueryInterface(IID_PPV_ARGS(output6.GetAddressOf()))) ||
       FAILED(output6->GetDesc1(&desc)) ||
       desc.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
-    return 0;
-  return ReadSdrWhiteScale(desc.DeviceName);
+    return info;
+  info.is_hdr = true;
+  info.sdr_white_scale = ReadSdrWhiteScale(desc.DeviceName);
+  PopulateHdrLuminanceMetadata(desc.MaxLuminance, desc.MinLuminance,
+                               desc.MaxFullFrameLuminance, &info);
+  return info;
 }
 
-float ReadHdrWhiteScale(HMONITOR monitor) {
-  if (!monitor) return 0;
+HdrOutputInfo ReadHdrOutputInfo(HMONITOR monitor) {
+  HdrOutputInfo info{};
+  if (!monitor) return info;
   ScopedWindowsPhysicalCoordinates physical_coordinates;
   ComPtr<IDXGIFactory1> factory;
-  if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) return 0;
+  if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()))))
+    return info;
   ComPtr<IDXGIAdapter1> adapter;
   for (UINT a = 0; SUCCEEDED(factory->EnumAdapters1(
                        a, adapter.ReleaseAndGetAddressOf())); ++a) {
@@ -126,12 +178,20 @@ float ReadHdrWhiteScale(HMONITOR monitor) {
       DXGI_OUTPUT_DESC desc{};
       if (SUCCEEDED(output->GetDesc(&desc)) && desc.AttachedToDesktop &&
           desc.Monitor == monitor) {
-        const float white_scale = ReadHdrWhiteScale(output.Get());
-        if (white_scale > 0) return white_scale;
+        const HdrOutputInfo candidate = ReadHdrOutputInfo(output.Get());
+        if (candidate.is_hdr) return candidate;
       }
     }
   }
-  return 0;
+  return info;
+}
+
+float ReadHdrWhiteScale(IDXGIOutput* output) {
+  return ReadHdrOutputInfo(output).sdr_white_scale;
+}
+
+float ReadHdrWhiteScale(HMONITOR monitor) {
+  return ReadHdrOutputInfo(monitor).sdr_white_scale;
 }
 
 HRESULT DuplicateDesktopOutput(IDXGIOutput* output, ID3D11Device* device,

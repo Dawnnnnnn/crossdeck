@@ -43,6 +43,7 @@ class MiniRtcConnection : public ConnectionInterface {
   int UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rate,
                           MiniRtcVideoDegradationPreference preference) override;
   int UpdateVideoChromaFormat(MiniRtcVideoChromaFormat chroma_format) override;
+  int UpdateVideoHdrMode(bool hdr_10bit) override;
   int SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
                      const char* stream_id) override;
   int SendDataFrame(const char* data, size_t size,

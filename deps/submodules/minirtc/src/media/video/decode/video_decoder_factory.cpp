@@ -267,4 +267,38 @@ bool VideoDecoderFactory::CheckIsHevc444HardwareDecodeSupported() {
 #endif
 }
 
+static bool Probe10BitHardwareDecode(VideoCodecType codec_type) {
+  if (codec_type != VideoCodecType::H265 && codec_type != VideoCodecType::AV1) {
+    return false;
+  }
+#if defined(_WIN32) || defined(_WIN64)
+#if MINIRTC_HAS_CUDA_DECODER
+  if (CheckIsCuda10BitDecodeSupported(CudaDecoderCodec(codec_type))) {
+    return true;
+  }
+#endif
+  return D3D11VideoDecoder::Is10BitSupported(codec_type);
+#elif defined(__APPLE__) && (TARGET_OS_OSX || TARGET_OS_IOS) && !TARGET_OS_SIMULATOR
+  return codec_type == VideoCodecType::H265
+             ? VideoToolboxDecoder::IsHardwareHevc10BitDecodeSupported()
+             : VideoToolboxDecoder::IsHardwareAv1_10BitDecodeSupported();
+#elif MINIRTC_HAS_CUDA_DECODER
+  return CheckIsCuda10BitDecodeSupported(CudaDecoderCodec(codec_type));
+#elif defined(__ANDROID__)
+  return !FindAndroidCodecs(codec_type, false).empty();
+#else
+  return false;
+#endif
+}
+
+bool VideoDecoderFactory::CheckIsHevc10BitHardwareDecodeSupported() {
+  static const bool supported = Probe10BitHardwareDecode(VideoCodecType::H265);
+  return supported;
+}
+
+bool VideoDecoderFactory::CheckIsAv1_10BitHardwareDecodeSupported() {
+  static const bool supported = Probe10BitHardwareDecode(VideoCodecType::AV1);
+  return supported;
+}
+
 }  // namespace minirtc

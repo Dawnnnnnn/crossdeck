@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -25,6 +26,7 @@
 #include "d3d11_capture_feedback.h"
 #include "encoder_input_timing.h"
 #include "h264_bitstream_parser.h"
+#include "../../../../shared/sdr_color.h"
 #include "wmf/wmf_utils.h"
 
 namespace minirtc {
@@ -176,13 +178,23 @@ class AmfVideoEncoder final : public MediaCodec {
     std::lock_guard lock(mutex_);
     consecutive_failures_ = 0;
     active_color_ = {};
+    hdr_10bit_disabled_ = false;
+    active_hdr_10bit_.store(false, std::memory_order_release);
     config_ = config;
     if (!BindDevice(device_.Get())) {
       LOG_WARN("{} could not bind the {} D3D11 device", properties_.name,
                capture_device_ ? "capture" : "CPU upload");
       return -1;
     }
-    return Configure(config.init_width, config.init_height, true) ? 0 : -1;
+    if (Configure(config.init_width, config.init_height, true)) return 0;
+    if (config_.video_hdr_10bit && !hdr_10bit_disabled_) {
+      hdr_10bit_disabled_ = true;
+      active_hdr_10bit_.store(false, std::memory_order_release);
+      LOG_WARN("{} 10-bit HDR P010 init failed; falling back to 8-bit NV12",
+               properties_.name);
+      return Configure(config.init_width, config.init_height, true) ? 0 : -1;
+    }
+    return -1;
   }
 
   std::pair<int, int> PrepareEncodeResolution(int width, int height) override {
@@ -192,7 +204,14 @@ class AmfVideoEncoder final : public MediaCodec {
   }
 
   bool SupportsNativeFrameInput(MiniRtcNativeVideoFrameType type) const override {
-    return capture_device_ && type == MiniRtcNativeVideoFrameD3D11Nv12;
+    if (!capture_device_) return false;
+    return active_hdr_10bit_.load(std::memory_order_acquire)
+               ? (type == MiniRtcNativeVideoFrameD3D11P010)
+               : (type == MiniRtcNativeVideoFrameD3D11Nv12);
+  }
+
+  bool IsVideoHdr10Active() const override {
+    return active_hdr_10bit_.load(std::memory_order_acquire);
   }
 
   VideoResolutionLimits GetEncoderResolutionLimits() const override {
@@ -200,7 +219,13 @@ class AmfVideoEncoder final : public MediaCodec {
     return resolution_limits_;
   }
 
-  std::string GetEncoderName() const override { return properties_.name; }
+  std::string GetEncoderName() const override {
+    if (active_hdr_10bit_.load(std::memory_order_acquire)) {
+      if (codec_ == VideoCodecType::H265) return "AMD AMF (H.265 10-bit)";
+      if (codec_ == VideoCodecType::AV1) return "AMD AMF (AV1 10-bit)";
+    }
+    return properties_.name;
+  }
 
   bool HasPersistentHevcTimeout() const override {
     // The capture-adapter selector can still try WMF. Only the final HEVC
@@ -282,17 +307,38 @@ class AmfVideoEncoder final : public MediaCodec {
       if (!raw.Buffer() || !GetNv12FrameSize(raw.Width(), raw.Height(), &bytes) || raw.Size() < bytes)
         return -1;
     }
-    const SdrColor frame_color = GetNativeVideoFrameColor(raw.NativeFrame());
-    const bool color_changed = frame_color.full_range != active_color_.full_range ||
-                               frame_color.bt709 != active_color_.bt709;
+    const bool hdr10_active = active_hdr_10bit_.load(std::memory_order_acquire);
+    VideoColorInfo frame_color = GetNativeVideoFrameVideoColor(raw.NativeFrame());
+    if (hdr10_active) {
+      if (!frame_color.IsHdr()) {
+        frame_color = active_color_.IsHdr()
+                          ? active_color_
+                          : VideoColorInfo::Hdr10Default(false);
+      } else {
+        frame_color.bit_depth = MiniRtcVideoBitDepth10;
+      }
+    }
+    const bool color_changed = !frame_color.SameSignaling(active_color_);
     if (color_changed) {
       active_color_ = frame_color;
-      LOG_INFO("{} updating colorimetry: matrix={} range={}", properties_.name,
-               active_color_.bt709 ? "BT.709" : "BT.601",
-               active_color_.full_range ? "full" : "limited");
+      LOG_INFO("{} updating colorimetry: matrix={} transfer={} range={}",
+               GetEncoderName(),
+               active_color_.IsBt2020() ? "BT.2020"
+                                        : (active_color_.IsBt709() ? "BT.709" : "BT.601"),
+               active_color_.transfer == MiniRtcColorTransferPqSt2084
+                   ? "PQ-ST2084"
+                   : (active_color_.transfer == MiniRtcColorTransferHlg ? "HLG" : "SDR"),
+               active_color_.IsFullRange() ? "full" : "limited");
       if (!Configure(width, height, true)) return -1;
-    } else if (!EnsureConfigured(width, height)) {
-      return -1;
+    } else {
+      if (frame_color.hdr_metadata.valid &&
+          frame_color != active_color_) {
+        active_color_.hdr_metadata = frame_color.hdr_metadata;
+        ApplyHdrMetadata(component_.GetPtr());
+      }
+      if (!EnsureConfigured(width, height)) {
+        return -1;
+      }
     }
     amf::AMFSurfacePtr surface;
     if (!FillSurface(raw, surface)) {
@@ -456,114 +502,148 @@ class AmfVideoEncoder final : public MediaCodec {
     const int gop = (desktop_realtime ||
                      (codec_ != VideoCodecType::AV1 && config_.key_frame_interval > 1000))
                         ? 0 : config_.key_frame_interval;
-    if (!SetProperty(component, properties_.profile, properties_.profile_value) ||
+    const bool use_10bit =
+        config_.video_hdr_10bit && !hdr_10bit_disabled_ &&
+        (codec_ == VideoCodecType::H265 || codec_ == VideoCodecType::AV1);
+    if (use_10bit && !active_color_.IsHdr()) {
+      active_color_ = VideoColorInfo::Hdr10Default(false);
+    }
+    const amf_int64 selected_profile =
+        (use_10bit && codec_ == VideoCodecType::H265)
+            ? amf_int64(AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10)
+            : properties_.profile_value;
+    if (!SetProperty(component, properties_.profile, selected_profile) ||
         !SetProperty(component, properties_.rate_control, properties_.cbr) ||
         !SetProperty(component, properties_.bitrate, amf_int64(bitrate)) ||
         !SetProperty(component, properties_.frame_rate, AMFConstructRate(fps, 1)) ||
         !SetProperty(component, properties_.frame_size, AMFConstructSize(width, height)) ||
         !SetProperty(component, properties_.gop, amf_int64(gop)))
       return false;
+    if (use_10bit) {
+      if (codec_ == VideoCodecType::H265) {
+#ifdef AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH
+        if (!SetProperty(component, AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH,
+                         amf_int64(AMF_COLOR_BIT_DEPTH_10))) {
+          return false;
+        }
+#endif
+      } else if (codec_ == VideoCodecType::AV1) {
+#ifdef AMF_VIDEO_ENCODER_AV1_COLOR_BIT_DEPTH
+        if (!SetProperty(component, AMF_VIDEO_ENCODER_AV1_COLOR_BIT_DEPTH,
+                         amf_int64(AMF_COLOR_BIT_DEPTH_10))) {
+          return false;
+        }
+#endif
+      }
+    }
     const bool screen_content =
         config_.video_content_type == MiniRtcVideoContentTypeScreenContent;
     if (screen_content)
       SetProperty(component, properties_.filler_data, false);
     // Tag VUI/color profile explicitly from the active frame color metadata
-    // (BT.709 full-range for upgraded DXGI capture, BT.601 limited-range by
-    // default for legacy/CPU NV12 inputs).
-    const amf_int64 color_profile =
-        active_color_.bt709
-            ? (active_color_.full_range
-                   ? AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709
-                   : AMF_VIDEO_CONVERTER_COLOR_PROFILE_709)
-            : (active_color_.full_range
-                   ? AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_601
-                   : AMF_VIDEO_CONVERTER_COLOR_PROFILE_601);
-    const amf_int64 fallback_profile =
-        active_color_.bt709 ? AMF_VIDEO_CONVERTER_COLOR_PROFILE_709
-                            : AMF_VIDEO_CONVERTER_COLOR_PROFILE_601;
+    // (BT.2020 PQ for HDR 10-bit, BT.709 full-range for SDR DXGI capture,
+    // BT.601 limited-range for legacy/CPU NV12 inputs).
+    const bool use_2020 = use_10bit || active_color_.IsBt2020();
+    const bool is_full = active_color_.IsFullRange();
+    amf_int64 color_profile = AMF_VIDEO_CONVERTER_COLOR_PROFILE_601;
+    amf_int64 fallback_profile = AMF_VIDEO_CONVERTER_COLOR_PROFILE_601;
+    if (use_2020) {
+      color_profile = is_full ? AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_2020
+                              : AMF_VIDEO_CONVERTER_COLOR_PROFILE_2020;
+      fallback_profile = AMF_VIDEO_CONVERTER_COLOR_PROFILE_2020;
+    } else if (active_color_.IsBt709()) {
+      color_profile = is_full ? AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709
+                              : AMF_VIDEO_CONVERTER_COLOR_PROFILE_709;
+      fallback_profile = AMF_VIDEO_CONVERTER_COLOR_PROFILE_709;
+    } else {
+      color_profile = is_full ? AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_601
+                              : AMF_VIDEO_CONVERTER_COLOR_PROFILE_601;
+      fallback_profile = AMF_VIDEO_CONVERTER_COLOR_PROFILE_601;
+    }
     if (!SetProperty(component, properties_.input_color, color_profile) &&
         !SetProperty(component, properties_.input_color, fallback_profile))
       return false;
     if (!SetProperty(component, properties_.output_color, color_profile) &&
         !SetProperty(component, properties_.output_color, fallback_profile))
       return false;
+
+    const amf_int64 amf_primaries =
+        use_2020 ? amf_int64(AMF_COLOR_PRIMARIES_BT2020)
+                 : amf_int64(AMF_COLOR_PRIMARIES_BT709);
+    amf_int64 amf_transfer = amf_int64(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709);
+    if (use_10bit || active_color_.transfer == MiniRtcColorTransferPqSt2084) {
+      amf_transfer = amf_int64(AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084);
+    } else if (active_color_.transfer == MiniRtcColorTransferHlg) {
+      amf_transfer = amf_int64(AMF_COLOR_TRANSFER_CHARACTERISTIC_ARIB_STD_B67);
+    }
+
     if (codec_ == VideoCodecType::H265) {
 #ifdef AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE
       component->SetProperty(
           AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE,
-          amf_int64(active_color_.full_range
-                        ? AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_FULL
-                        : AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_STUDIO));
+          amf_int64(is_full ? AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_FULL
+                            : AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_STUDIO));
 #elif defined(AMF_VIDEO_ENCODER_HEVC_OUTPUT_FULL_RANGE_COLOR)
       component->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_FULL_RANGE_COLOR,
-                             active_color_.full_range);
+                             is_full);
 #endif
 #ifdef AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PRIMARIES
       component->SetProperty(AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PRIMARIES,
-                             amf_int64(AMF_COLOR_PRIMARIES_BT709));
+                             amf_primaries);
 #endif
 #ifdef AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES
       component->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES,
-                             amf_int64(AMF_COLOR_PRIMARIES_BT709));
+                             amf_primaries);
 #endif
 #ifdef AMF_VIDEO_ENCODER_HEVC_INPUT_TRANSFER_CHARACTERISTIC
       component->SetProperty(
-          AMF_VIDEO_ENCODER_HEVC_INPUT_TRANSFER_CHARACTERISTIC,
-          amf_int64(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
+          AMF_VIDEO_ENCODER_HEVC_INPUT_TRANSFER_CHARACTERISTIC, amf_transfer);
 #endif
 #ifdef AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC
       component->SetProperty(
-          AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,
-          amf_int64(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
+          AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC, amf_transfer);
 #endif
     } else if (codec_ == VideoCodecType::H264) {
 #ifdef AMF_VIDEO_ENCODER_INPUT_FULL_RANGE_COLOR
-      component->SetProperty(AMF_VIDEO_ENCODER_INPUT_FULL_RANGE_COLOR,
-                             active_color_.full_range);
+      component->SetProperty(AMF_VIDEO_ENCODER_INPUT_FULL_RANGE_COLOR, is_full);
 #endif
 #ifdef AMF_VIDEO_ENCODER_OUTPUT_FULL_RANGE_COLOR
-      component->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_FULL_RANGE_COLOR,
-                             active_color_.full_range);
+      component->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_FULL_RANGE_COLOR, is_full);
 #elif defined(AMF_VIDEO_ENCODER_FULL_RANGE_COLOR)
-      component->SetProperty(AMF_VIDEO_ENCODER_FULL_RANGE_COLOR,
-                             active_color_.full_range);
+      component->SetProperty(AMF_VIDEO_ENCODER_FULL_RANGE_COLOR, is_full);
 #endif
 #ifdef AMF_VIDEO_ENCODER_INPUT_COLOR_PRIMARIES
       component->SetProperty(AMF_VIDEO_ENCODER_INPUT_COLOR_PRIMARIES,
-                             amf_int64(AMF_COLOR_PRIMARIES_BT709));
+                             amf_primaries);
 #endif
 #ifdef AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES
       component->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES,
-                             amf_int64(AMF_COLOR_PRIMARIES_BT709));
+                             amf_primaries);
 #endif
 #ifdef AMF_VIDEO_ENCODER_INPUT_TRANSFER_CHARACTERISTIC
       component->SetProperty(
-          AMF_VIDEO_ENCODER_INPUT_TRANSFER_CHARACTERISTIC,
-          amf_int64(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
+          AMF_VIDEO_ENCODER_INPUT_TRANSFER_CHARACTERISTIC, amf_transfer);
 #endif
 #ifdef AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC
       component->SetProperty(
-          AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC,
-          amf_int64(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
+          AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC, amf_transfer);
 #endif
     } else if (codec_ == VideoCodecType::AV1) {
 #ifdef AMF_VIDEO_ENCODER_AV1_INPUT_COLOR_PRIMARIES
       component->SetProperty(AMF_VIDEO_ENCODER_AV1_INPUT_COLOR_PRIMARIES,
-                             amf_int64(AMF_COLOR_PRIMARIES_BT709));
+                             amf_primaries);
 #endif
 #ifdef AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PRIMARIES
       component->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PRIMARIES,
-                             amf_int64(AMF_COLOR_PRIMARIES_BT709));
+                             amf_primaries);
 #endif
 #ifdef AMF_VIDEO_ENCODER_AV1_INPUT_TRANSFER_CHARACTERISTIC
       component->SetProperty(
-          AMF_VIDEO_ENCODER_AV1_INPUT_TRANSFER_CHARACTERISTIC,
-          amf_int64(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
+          AMF_VIDEO_ENCODER_AV1_INPUT_TRANSFER_CHARACTERISTIC, amf_transfer);
 #endif
 #ifdef AMF_VIDEO_ENCODER_AV1_OUTPUT_TRANSFER_CHARACTERISTIC
       component->SetProperty(
-          AMF_VIDEO_ENCODER_AV1_OUTPUT_TRANSFER_CHARACTERISTIC,
-          amf_int64(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
+          AMF_VIDEO_ENCODER_AV1_OUTPUT_TRANSFER_CHARACTERISTIC, amf_transfer);
 #endif
     }
     if (codec_ == VideoCodecType::H264 &&
@@ -638,10 +718,16 @@ class AmfVideoEncoder final : public MediaCodec {
             amf_int64(AMF_VIDEO_ENCODER_AV1_INTRA_REFRESH_MODE__CONTINUOUS));
       }
     }
-    result = component->Init(amf::AMF_SURFACE_NV12, width, height);
+    const amf::AMF_SURFACE_FORMAT surface_format =
+        use_10bit ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12;
+    if (use_10bit) {
+      ApplyHdrMetadata(component.GetPtr());
+    }
+    result = component->Init(surface_format, width, height);
     if (result != AMF_OK) {
-      LOG_WARN("{} rejected {}x{} (AMF status {})", properties_.name,
-               width, height, static_cast<int>(result));
+      LOG_WARN("{} rejected {}x{} ({}, AMF status {})", properties_.name,
+               width, height, use_10bit ? "P010 10-bit" : "NV12",
+               static_cast<int>(result));
       return false;
     }
     component->SetProperty(properties_.query_timeout, amf_int64(4));
@@ -650,11 +736,84 @@ class AmfVideoEncoder final : public MediaCodec {
                                                TIMER_MODIFY_STATE | SYNCHRONIZE));
     component_ = std::move(component);
     terminate_on_failure.release();
+    active_hdr_10bit_.store(use_10bit, std::memory_order_release);
     size_ = {width, height};
     frame_rate_ = fps;
     config_.init_bitrate = bitrate;
     force_idr_ = true;
     return true;
+  }
+
+  void ApplyHdrMetadata(amf::AMFComponent* component) const {
+    if (!component || !context_) return;
+    if (!active_hdr_10bit_.load(std::memory_order_acquire) &&
+        !(config_.video_hdr_10bit && !hdr_10bit_disabled_)) {
+      return;
+    }
+#if defined(AMF_VIDEO_ENCODER_HEVC_INPUT_HDR_METADATA) ||  \
+    defined(AMF_VIDEO_ENCODER_HEVC_OUTPUT_HDR_METADATA) || \
+    defined(AMF_VIDEO_ENCODER_AV1_INPUT_HDR_METADATA) ||   \
+    defined(AMF_VIDEO_ENCODER_AV1_OUTPUT_HDR_METADATA)
+    amf::AMFBufferPtr hdr_buffer;
+    if (context_->AllocBuffer(amf::AMF_MEMORY_HOST, sizeof(AMFHDRMetadata),
+                              &hdr_buffer) != AMF_OK ||
+        !hdr_buffer || !hdr_buffer->GetNative()) {
+      return;
+    }
+    auto* hdr = static_cast<AMFHDRMetadata*>(hdr_buffer->GetNative());
+    std::memset(hdr, 0, sizeof(*hdr));
+    // BT.2020 primaries & D65 white point in 0.00002 units.
+    hdr->redPrimary[0] = 35400u;
+    hdr->redPrimary[1] = 14600u;
+    hdr->greenPrimary[0] = 8500u;
+    hdr->greenPrimary[1] = 39850u;
+    hdr->bluePrimary[0] = 6550u;
+    hdr->bluePrimary[1] = 2300u;
+    hdr->whitePoint[0] = 15635u;
+    hdr->whitePoint[1] = 16450u;
+    const auto& meta = active_color_.hdr_metadata;
+    const uint32_t max_nits =
+        (meta.valid && meta.max_display_mastering_luminance > 0u)
+            ? (meta.max_display_mastering_luminance <= 10000u
+                   ? meta.max_display_mastering_luminance
+                   : 10000u)
+            : 1000u;
+    hdr->maxMasteringLuminance = max_nits * 10000u;
+    hdr->minMasteringLuminance =
+        (meta.valid && meta.min_display_mastering_luminance > 0u &&
+         meta.min_display_mastering_luminance < hdr->maxMasteringLuminance)
+            ? meta.min_display_mastering_luminance
+            : 50u;
+    hdr->maxContentLightLevel =
+        static_cast<amf_uint16>((meta.valid && meta.max_cll > 0u)
+                                    ? meta.max_cll
+                                    : static_cast<uint16_t>(1000u));
+    hdr->maxFrameAverageLightLevel =
+        static_cast<amf_uint16>((meta.valid && meta.max_fall > 0u)
+                                    ? meta.max_fall
+                                    : static_cast<uint16_t>(400u));
+    const amf::AMFVariant hdr_variant(
+        static_cast<amf::AMFInterface*>(hdr_buffer.GetPtr()));
+    if (codec_ == VideoCodecType::H265) {
+#ifdef AMF_VIDEO_ENCODER_HEVC_INPUT_HDR_METADATA
+      component->SetProperty(AMF_VIDEO_ENCODER_HEVC_INPUT_HDR_METADATA,
+                             hdr_variant);
+#endif
+#ifdef AMF_VIDEO_ENCODER_HEVC_OUTPUT_HDR_METADATA
+      component->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_HDR_METADATA,
+                             hdr_variant);
+#endif
+    } else if (codec_ == VideoCodecType::AV1) {
+#ifdef AMF_VIDEO_ENCODER_AV1_INPUT_HDR_METADATA
+      component->SetProperty(AMF_VIDEO_ENCODER_AV1_INPUT_HDR_METADATA,
+                             hdr_variant);
+#endif
+#ifdef AMF_VIDEO_ENCODER_AV1_OUTPUT_HDR_METADATA
+      component->SetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_HDR_METADATA,
+                             hdr_variant);
+#endif
+    }
+#endif
   }
 
   bool EnsureConfigured(int width, int height) {
@@ -718,9 +877,15 @@ class AmfVideoEncoder final : public MediaCodec {
   }
 
   bool AcquireDx11Surface(int width, int height, amf::AMFSurfacePtr& surface) {
-    if (surface_pool_size_ != std::make_pair(width, height)) {
+    const amf::AMF_SURFACE_FORMAT desired_fmt =
+        active_hdr_10bit_.load(std::memory_order_acquire)
+            ? amf::AMF_SURFACE_P010
+            : amf::AMF_SURFACE_NV12;
+    if (surface_pool_size_ != std::make_pair(width, height) ||
+        surface_pool_format_ != desired_fmt) {
       dx11_surface_pool_.clear();
       surface_pool_size_ = {width, height};
+      surface_pool_format_ = desired_fmt;
     }
     for (auto& candidate : dx11_surface_pool_) {
       if (!candidate) continue;
@@ -737,7 +902,7 @@ class AmfVideoEncoder final : public MediaCodec {
       }
     }
     amf::AMFSurfacePtr fresh;
-    if (context_->AllocSurface(amf::AMF_MEMORY_DX11, amf::AMF_SURFACE_NV12,
+    if (context_->AllocSurface(amf::AMF_MEMORY_DX11, desired_fmt,
                                width, height, &fresh) != AMF_OK ||
         !fresh) {
       return false;
@@ -753,7 +918,12 @@ class AmfVideoEncoder final : public MediaCodec {
     const auto* native = raw.NativeFrame();
     if (!native) return UploadCpuSurface(raw, surface);
     if (!SupportsNativeFrameInput(native->type)) return false;
-    auto* texture = static_cast<ID3D11Texture2D*>(native->payload.d3d11_nv12.texture);
+    const bool is_p010 = active_hdr_10bit_.load(std::memory_order_acquire);
+    const DXGI_FORMAT expected_dxgi =
+        is_p010 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+    auto* texture = static_cast<ID3D11Texture2D*>(
+        is_p010 ? native->payload.d3d11_p010.texture
+                : native->payload.d3d11_nv12.texture);
     if (!texture ||
         !AcquireDx11Surface(static_cast<int>(raw.Width()),
                             static_cast<int>(raw.Height()), surface))
@@ -764,13 +934,13 @@ class AmfVideoEncoder final : public MediaCodec {
     if (!target) return false;
     D3D11_TEXTURE2D_DESC desc{};
     target->GetDesc(&desc);
-    if (desc.Format != DXGI_FORMAT_NV12 || desc.Width < raw.Width() || desc.Height < raw.Height()) return false;
+    if (desc.Format != expected_dxgi || desc.Width < raw.Width() || desc.Height < raw.Height()) return false;
     const D3D11_BOX box{0, 0, 0, raw.Width(), raw.Height(), 1};
     ComPtr<ID3D11Device> source_device;
     texture->GetDevice(&source_device);
     texture->GetDesc(&desc);
     ComPtr<IDXGIKeyedMutex> sync;
-    if (source_device.Get() != device_.Get() || desc.Format != DXGI_FORMAT_NV12 ||
+    if (source_device.Get() != device_.Get() || desc.Format != expected_dxgi ||
         desc.Width != raw.Width() || desc.Height != raw.Height() ||
         FAILED(texture->QueryInterface(IID_PPV_ARGS(&sync))) || sync->AcquireSync(0, 100) != S_OK)
       return false;
@@ -784,21 +954,44 @@ class AmfVideoEncoder final : public MediaCodec {
     const int width = static_cast<int>(raw.Width());
     const int height = static_cast<int>(raw.Height());
     const auto* pixels = raw.Buffer();
-    if (context_->AllocSurface(amf::AMF_MEMORY_HOST, amf::AMF_SURFACE_NV12,
+    const bool is_p010 = active_hdr_10bit_.load(std::memory_order_acquire);
+    const amf::AMF_SURFACE_FORMAT fmt =
+        is_p010 ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12;
+    if (context_->AllocSurface(amf::AMF_MEMORY_HOST, fmt,
                                width, height, &surface) != AMF_OK || !surface)
       return false;
 
     auto* y = surface->GetPlaneAt(0);
     auto* uv = surface->GetPlaneAt(1);
-    if (!y || !uv || y->GetHPitch() < width || uv->GetHPitch() < width ||
+    const int min_pitch = is_p010 ? width * 2 : width;
+    if (!y || !uv || y->GetHPitch() < min_pitch || uv->GetHPitch() < min_pitch ||
         y->GetHeight() < height || uv->GetHeight() < height / 2)
       return false;
     auto* y_pixels = static_cast<uint8_t*>(y->GetNative());
     auto* uv_pixels = static_cast<uint8_t*>(uv->GetNative());
     if (!y_pixels || !uv_pixels) return false;
 
-    // AMF owns the plane offsets and padding, including during the DX11 upload.
     const auto* source_uv = pixels + static_cast<size_t>(width) * height;
+    if (is_p010) {
+      for (int row = 0; row < height; ++row) {
+        const uint8_t* src_row = pixels + static_cast<size_t>(row) * width;
+        auto* dst_row = reinterpret_cast<uint16_t*>(y_pixels + static_cast<size_t>(row) * y->GetHPitch());
+        for (int col = 0; col < width; ++col) {
+          dst_row[col] = static_cast<uint16_t>(static_cast<uint16_t>(src_row[col]) << 8);
+        }
+      }
+      for (int row = 0; row < height / 2; ++row) {
+        const uint8_t* src_row = source_uv + static_cast<size_t>(row) * width;
+        auto* dst_row = reinterpret_cast<uint16_t*>(uv_pixels + static_cast<size_t>(row) * uv->GetHPitch());
+        for (int col = 0; col < width; ++col) {
+          dst_row[col] = static_cast<uint16_t>(static_cast<uint16_t>(src_row[col]) << 8);
+        }
+      }
+      return surface->Convert(amf::AMF_MEMORY_DX11) == AMF_OK &&
+             SUCCEEDED(device_->GetDeviceRemovedReason());
+    }
+
+    // AMF owns the plane offsets and padding, including during the DX11 upload.
     return libyuv::NV12Copy(pixels, width, source_uv, width, y_pixels, y->GetHPitch(),
                             uv_pixels, uv->GetHPitch(), width, height) == 0 &&
            surface->Convert(amf::AMF_MEMORY_DX11) == AMF_OK &&
@@ -856,6 +1049,7 @@ class AmfVideoEncoder final : public MediaCodec {
   static constexpr size_t kMaxSurfacePoolSize = 4;
   std::vector<amf::AMFSurfacePtr> dx11_surface_pool_;
   std::pair<int, int> surface_pool_size_{0, 0};
+  amf::AMF_SURFACE_FORMAT surface_pool_format_ = amf::AMF_SURFACE_NV12;
   Microsoft::WRL::Wrappers::HandleT<Microsoft::WRL::Wrappers::HandleTraits::HANDLENullTraits> poll_timer_;
   mutable std::mutex mutex_;
   MediaCodecConfig config_;
@@ -869,7 +1063,9 @@ class AmfVideoEncoder final : public MediaCodec {
   uint64_t frame_number_ = 0;
   int frame_rate_ = 60;
   bool force_idr_ = true;
-  SdrColor active_color_{};
+  std::atomic<bool> active_hdr_10bit_{false};
+  bool hdr_10bit_disabled_ = false;
+  VideoColorInfo active_color_{};
 };
 }  // namespace
 
@@ -921,5 +1117,16 @@ std::unique_ptr<MediaCodec> CreateAmfVideoEncoder(
     if (encoder->Init(config) == 0) return encoder;
   }
   return nullptr;
+}
+
+bool CheckIsAmf10BitEncodeSupported(VideoCodecType codec) {
+  if (codec != VideoCodecType::H265 && codec != VideoCodecType::AV1) {
+    return false;
+  }
+  MediaCodecConfig probe_config{};
+  probe_config.video_hdr_10bit = true;
+  auto encoder = CreateAmfVideoEncoder(std::make_shared<SystemClock>(), codec,
+                                       nullptr, probe_config);
+  return encoder != nullptr && encoder->IsVideoHdr10Active();
 }
 }  // namespace minirtc

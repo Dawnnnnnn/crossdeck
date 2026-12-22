@@ -499,6 +499,8 @@ int ConfigCenter::Load(LoadMode mode) {
       ini_->GetBoolValue(section_, "game_mouse_always_lock", false));
   true_color_444_.store(
       ini_->GetBoolValue(section_, "true_color_444", false));
+  hdr_10bit_.store(
+      ini_->GetBoolValue(section_, "hdr_10bit", false));
   auto_match_resolution_.store(
       ini_->GetBoolValue(section_, "auto_match_resolution", false));
   allow_remote_update_.store(
@@ -698,6 +700,7 @@ int ConfigCenter::Save() {
   ini_->SetBoolValue(section_, "game_mouse_always_lock",
                      game_mouse_always_lock_.load());
   ini_->SetBoolValue(section_, "true_color_444", true_color_444_.load());
+  ini_->SetBoolValue(section_, "hdr_10bit", hdr_10bit_.load());
   ini_->SetBoolValue(section_, "auto_match_resolution",
                      auto_match_resolution_.load());
   ini_->SetBoolValue(section_, "allow_remote_update",
@@ -1637,6 +1640,15 @@ int ConfigCenter::SetTrueColor444(bool enabled) {
     return -1;
   }
   true_color_444_.store(enabled);
+  return 0;
+}
+
+int ConfigCenter::SetHdr10Bit(bool enabled) {
+  if (hdr_10bit_.load() == enabled) return 0;
+  if (StoreValues({{"hdr_10bit", enabled ? "true" : "false"}}) != 0) {
+    return -1;
+  }
+  hdr_10bit_.store(enabled);
   return 0;
 }
 

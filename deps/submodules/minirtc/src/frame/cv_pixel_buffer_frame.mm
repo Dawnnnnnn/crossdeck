@@ -14,6 +14,22 @@ inline uint8_t ClampByte(int value) {
   return static_cast<uint8_t>(std::clamp(value, 0, 255));
 }
 
+inline uint16_t ReadBe16(const uint8_t* p) {
+  return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+inline uint32_t ReadBe32(const uint8_t* p) {
+  return (static_cast<uint32_t>(p[0]) << 24) |
+         (static_cast<uint32_t>(p[1]) << 16) |
+         (static_cast<uint32_t>(p[2]) << 8) |
+         static_cast<uint32_t>(p[3]);
+}
+
+bool Is10BitPixelFormat(OSType pixel_format) {
+  return pixel_format == kPixelFormat420BiPlanar10VideoRange ||
+         pixel_format == kPixelFormat420BiPlanar10FullRange;
+}
+
 }  // namespace
 
 bool IsSupportedVideoToolboxPixelBuffer(CVPixelBufferRef buffer) {
@@ -22,6 +38,8 @@ bool IsSupportedVideoToolboxPixelBuffer(CVPixelBufferRef buffer) {
   switch (pixel_format) {
     case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
     case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+    case kPixelFormat420BiPlanar10VideoRange:
+    case kPixelFormat420BiPlanar10FullRange:
     case kPixelFormat444BiPlanarVideoRange:
     case kPixelFormat444BiPlanarFullRange:
       return CVPixelBufferIsPlanar(buffer) &&
@@ -34,26 +52,108 @@ bool IsSupportedVideoToolboxPixelBuffer(CVPixelBufferRef buffer) {
   }
 }
 
-SdrColor PixelColor(CVPixelBufferRef buffer) {
-  if (!buffer) return {};
+VideoColorInfo PixelVideoColor(CVPixelBufferRef buffer,
+                               const VideoColorInfo* fallback) {
+  VideoColorInfo info{};
+  if (fallback) info = *fallback;
+  if (!buffer) return info;
   const OSType pixel_format = CVPixelBufferGetPixelFormatType(buffer);
   if (pixel_format == kCVPixelFormatType_32BGRA) {
-    return {true, true};
+    info.matrix = MiniRtcColorMatrixBt709;
+    info.range = MiniRtcColorRangeFull;
+    info.transfer = MiniRtcColorTransferSdr;
+    info.bit_depth = MiniRtcVideoBitDepth8;
+    return info;
   }
-  CFTypeRef matrix = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nullptr);
-  const bool bt709 = matrix && CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
-  if (matrix) CFRelease(matrix);
-  bool full_range = false;
+
+  const bool is_10bit = Is10BitPixelFormat(pixel_format);
+  if (is_10bit) {
+    info.bit_depth = MiniRtcVideoBitDepth10;
+  }
+
+  CFTypeRef matrix =
+      CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nullptr);
+  if (matrix) {
+    if (CFEqual(matrix, CFSTR("ITU_R_2020"))) {
+      info.matrix = MiniRtcColorMatrixBt2020;
+    } else if (CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)) {
+      info.matrix = MiniRtcColorMatrixBt709;
+    } else if (CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4)) {
+      info.matrix = MiniRtcColorMatrixBt601;
+    }
+    CFRelease(matrix);
+  }
+
+  CFTypeRef transfer =
+      CVBufferCopyAttachment(buffer, kCVImageBufferTransferFunctionKey, nullptr);
+  if (transfer) {
+    if (CFEqual(transfer, CFSTR("SMPTE_ST_2084_PQ"))) {
+      info.transfer = MiniRtcColorTransferPqSt2084;
+    } else if (CFEqual(transfer, CFSTR("ITU_R_2100_HLG"))) {
+      info.transfer = MiniRtcColorTransferHlg;
+    } else if (!fallback) {
+      info.transfer = MiniRtcColorTransferSdr;
+    }
+    CFRelease(transfer);
+  }
+
   if (pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
-      pixel_format == kPixelFormat444BiPlanarFullRange) {
-    full_range = true;
+      pixel_format == kPixelFormat444BiPlanarFullRange ||
+      pixel_format == kPixelFormat420BiPlanar10FullRange) {
+    info.range = MiniRtcColorRangeFull;
+  } else if (pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+             pixel_format == kPixelFormat444BiPlanarVideoRange ||
+             pixel_format == kPixelFormat420BiPlanar10VideoRange) {
+    info.range = MiniRtcColorRangeLimited;
   } else if (pixel_format == kCVPixelFormatType_444YpCbCr8) {
     CFTypeRef full_range_attachment =
         CVBufferCopyAttachment(buffer, CFSTR("FullRangeVideo"), nullptr);
-    full_range = (full_range_attachment == kCFBooleanTrue);
-    if (full_range_attachment) CFRelease(full_range_attachment);
+    if (full_range_attachment) {
+      info.range = (full_range_attachment == kCFBooleanTrue)
+                       ? MiniRtcColorRangeFull
+                       : MiniRtcColorRangeLimited;
+      CFRelease(full_range_attachment);
+    }
   }
-  return {full_range, bt709};
+
+  CFTypeRef mastering = CVBufferCopyAttachment(
+      buffer, CFSTR("MasteringDisplayColorVolume"), nullptr);
+  if (mastering) {
+    if (CFGetTypeID(mastering) == CFDataGetTypeID()) {
+      auto data = static_cast<CFDataRef>(mastering);
+      if (CFDataGetLength(data) >= 24) {
+        const uint8_t* bytes = CFDataGetBytePtr(data);
+        const uint32_t max_lum_10000 = ReadBe32(bytes + 16);
+        const uint32_t min_lum_10000 = ReadBe32(bytes + 20);
+        info.hdr_metadata.max_display_mastering_luminance =
+            max_lum_10000 / 10000u;
+        info.hdr_metadata.min_display_mastering_luminance = min_lum_10000;
+        info.hdr_metadata.valid = true;
+      }
+    }
+    CFRelease(mastering);
+  }
+
+  CFTypeRef cll = CVBufferCopyAttachment(
+      buffer, CFSTR("ContentLightLevelInfo"), nullptr);
+  if (cll) {
+    if (CFGetTypeID(cll) == CFDataGetTypeID()) {
+      auto data = static_cast<CFDataRef>(cll);
+      if (CFDataGetLength(data) >= 4) {
+        const uint8_t* bytes = CFDataGetBytePtr(data);
+        info.hdr_metadata.max_cll = ReadBe16(bytes);
+        info.hdr_metadata.max_fall = ReadBe16(bytes + 2);
+        info.hdr_metadata.valid = true;
+      }
+    }
+    CFRelease(cll);
+  }
+
+  return info;
+}
+
+SdrColor PixelColor(CVPixelBufferRef buffer) {
+  return PixelVideoColor(buffer).ToSdrColor();
 }
 
 static void RetainPixelBufferOwner(void* owner) {
@@ -90,8 +190,24 @@ int CopyPixelBufferToNv12(void* owner, uint8_t* destination,
 
   int result = 0;
   bool needs_normalize = true;
-  if (pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
-      pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+  if (pixel_format == kPixelFormat420BiPlanar10VideoRange ||
+      pixel_format == kPixelFormat420BiPlanar10FullRange) {
+    const auto* y_plane = static_cast<const uint16_t*>(
+        CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 0));
+    const auto* uv_plane = static_cast<const uint16_t*>(
+        CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 1));
+    const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 0);
+    const size_t uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 1);
+    const VideoColorInfo color = PixelVideoColor(pixel_buffer);
+    needs_normalize = false;
+    if (!ConvertP010ToSdrBt601Nv12(y_plane, y_stride, uv_plane, uv_stride,
+                                   static_cast<int>(width),
+                                   static_cast<int>(height), color,
+                                   destination)) {
+      result = -1;
+    }
+  } else if (pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+             pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
     const auto* y_plane = static_cast<const uint8_t*>(
         CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 0));
     const auto* uv_plane = static_cast<const uint8_t*>(
@@ -214,7 +330,8 @@ int CopyPixelBufferToNv12(void* owner, uint8_t* destination,
   return result;
 }
 
-MiniRtcNativeVideoFrame DescribePixelBuffer(CVPixelBufferRef pixel_buffer) {
+MiniRtcNativeVideoFrame DescribePixelBuffer(
+    CVPixelBufferRef pixel_buffer, const VideoColorInfo* fallback_color) {
   MiniRtcNativeVideoFrame native_frame{};
   native_frame.struct_size = sizeof(native_frame);
   native_frame.type = MiniRtcNativeVideoFrameCVPixelBuffer;
@@ -225,11 +342,8 @@ MiniRtcNativeVideoFrame DescribePixelBuffer(CVPixelBufferRef pixel_buffer) {
   native_frame.retain = &RetainPixelBufferOwner;
   native_frame.release = &ReleasePixelBufferOwner;
   native_frame.copy_to_nv12 = &CopyPixelBufferToNv12;
-  const SdrColor color = PixelColor(pixel_buffer);
-  native_frame.color_matrix =
-      color.bt709 ? MiniRtcColorMatrixBt709 : MiniRtcColorMatrixBt601;
-  native_frame.color_range =
-      color.full_range ? MiniRtcColorRangeFull : MiniRtcColorRangeLimited;
+  const VideoColorInfo color = PixelVideoColor(pixel_buffer, fallback_color);
+  MiniRtcNativeVideoFrameSetColorSpace(&native_frame, color.ToAbi());
   return native_frame;
 }
 

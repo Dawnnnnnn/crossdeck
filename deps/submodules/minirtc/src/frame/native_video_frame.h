@@ -26,9 +26,23 @@ inline constexpr uint32_t kColorMetadataNativeVideoFrameStructSize =
     static_cast<uint32_t>(offsetof(MiniRtcNativeVideoFrame, color_range) +
                           sizeof(MiniRtcNativeVideoFrame::color_range));
 
+inline constexpr uint32_t kHdrMetadataNativeVideoFrameStructSize =
+    static_cast<uint32_t>(offsetof(MiniRtcNativeVideoFrame, hdr_metadata) +
+                          sizeof(MiniRtcNativeVideoFrame::hdr_metadata));
+
 inline bool NativeVideoFrameHasColorMetadata(
     const MiniRtcNativeVideoFrame* frame) {
   return frame && frame->struct_size >= kColorMetadataNativeVideoFrameStructSize;
+}
+
+inline bool NativeVideoFrameHasHdrMetadata(
+    const MiniRtcNativeVideoFrame* frame) {
+  return frame && frame->struct_size >= kHdrMetadataNativeVideoFrameStructSize;
+}
+
+inline VideoColorInfo GetNativeVideoFrameVideoColor(
+    const MiniRtcNativeVideoFrame* frame) {
+  return VideoColorInfo::FromNativeFrame(frame);
 }
 
 inline SdrColor GetNativeVideoFrameColor(const MiniRtcNativeVideoFrame* frame) {
@@ -94,14 +108,28 @@ inline const MiniRtcNativeVideoFrame* GetNativeVideoFrame(
                      frame->payload.cuda_nv12.context
                  ? frame
                  : nullptr;
+    case MiniRtcNativeVideoFrameCudaP010:
+      return frame->width <= std::numeric_limits<uint32_t>::max() / 2U &&
+                     frame->payload.cuda_p010.y_device_pointer != 0 &&
+                     frame->payload.cuda_p010.uv_device_pointer != 0 &&
+                     frame->payload.cuda_p010.y_stride >= frame->width * 2U &&
+                     frame->payload.cuda_p010.uv_stride >= frame->width * 2U &&
+                     frame->payload.cuda_p010.context
+                 ? frame
+                 : nullptr;
     case MiniRtcNativeVideoFrameD3D11Nv12:
       return frame->payload.d3d11_nv12.texture &&
                      frame->payload.d3d11_nv12.shared_handle ? frame : nullptr;
     case MiniRtcNativeVideoFrameD3D11Ayuv444:
       return frame->payload.d3d11_ayuv444.texture &&
                      frame->payload.d3d11_ayuv444.shared_handle ? frame : nullptr;
+    case MiniRtcNativeVideoFrameD3D11P010:
+      return frame->payload.d3d11_p010.texture &&
+                     frame->payload.d3d11_p010.shared_handle ? frame : nullptr;
     case MiniRtcNativeVideoFrameD3D11DecodedNv12:
       return frame->payload.d3d11_decoded_nv12.texture ? frame : nullptr;
+    case MiniRtcNativeVideoFrameD3D11DecodedP010:
+      return frame->payload.d3d11_decoded_p010.texture ? frame : nullptr;
     case MiniRtcNativeVideoFrameCVPixelBuffer:
       return frame->payload.cv_pixel_buffer ? frame : nullptr;
     case MiniRtcNativeVideoFrameNone:

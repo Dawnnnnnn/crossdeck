@@ -58,6 +58,11 @@ class ScreenCapturerWin : public ScreenCapturer {
   const char* CaptureMethod() const override { return delivered_method_.load(); }
   bool SetTrueColor444Enabled(bool enabled) override;
   bool IsTrueColor444Enabled() const override;
+  bool SetHdrPassthroughEnabled(bool enabled) override;
+  bool IsHdrPassthroughEnabled() const override;
+  bool IsCurrentDisplayHdr() const override;
+  bool GetCurrentDisplayHdrMetadata(
+      MiniRtcHdrMetadata* out_metadata) const override;
   bool BindAdaptiveVirtualDisplay(const std::string& display_name,
                                   int slot = 0) override;
   void ClearAdaptiveVirtualDisplay() override;
@@ -99,7 +104,7 @@ class ScreenCapturerWin : public ScreenCapturer {
   // Serializes backend replacement (secure-desktop recovery runs on the
   // management thread) against the public entry points that dereference it.
   // Lock order: impl_mutex_ before alias_mutex_; never the reverse.
-  std::mutex impl_mutex_;
+  mutable std::mutex impl_mutex_;
   bool unattended_host_ = false;
   bool web_cursor_frames_ = false;
   CaptureDib web_cursor_patch_;
@@ -120,7 +125,7 @@ class ScreenCapturerWin : public ScreenCapturer {
 
   std::unordered_map<void*, size_t> handle_to_canonical_index_;
   std::unordered_map<std::string, std::string> stream_id_alias_;
-  std::mutex alias_mutex_;
+  mutable std::mutex alias_mutex_;
   std::vector<DisplayInfo> canonical_displays_;
   std::vector<int> backend_to_canonical_;
   std::atomic<bool> invalid_stream_id_logged_{false};
@@ -149,6 +154,7 @@ class ScreenCapturerWin : public ScreenCapturer {
   std::atomic<bool> show_cursor_{true};
   bool applied_show_cursor_ = true;
   std::atomic<bool> true_color_444_{false};
+  std::atomic<bool> hdr_passthrough_{false};
   // Adaptive virtual display binding coexists with physical displays and
   // keeps strict separation from headless and privacy virtual displays.
   std::atomic<bool> adaptive_virtual_active_{false};

@@ -55,6 +55,7 @@ class NvEncoderD3D11 final : public NvEncoder {
   Input upload_;
   std::vector<uint8_t> scratch_;
   std::vector<uint8_t> ayuv_scratch_;
+  std::vector<uint16_t> p010_scratch_;
   bool shared_logged_ = false;
 };
 

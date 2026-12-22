@@ -714,6 +714,24 @@ void SlintVideoPresenter<Window>::UpdateDirectScanoutStatsOverlay(
 }
 
 template <typename Window>
+bool SlintVideoPresenter<Window>::IsLocalDisplayHdrCapable() const {
+  if (!impl_ || !impl_->renderer) return false;
+  return impl_->renderer->IsLocalDisplayHdrCapable();
+}
+
+template <typename Window>
+bool SlintVideoPresenter<Window>::IsHdrOutputActive() const {
+  if (!impl_ || !impl_->renderer) return false;
+  return impl_->renderer->IsHdrOutputActive();
+}
+
+template <typename Window>
+bool SlintVideoPresenter<Window>::IsReceivingHdrContent() const {
+  if (!impl_ || !impl_->renderer) return false;
+  return impl_->renderer->IsReceivingHdrContent();
+}
+
+template <typename Window>
 typename SlintVideoPresenter<Window>::PresentResult SlintVideoPresenter<Window>::Present(
     const Frame& incoming_frame) {
 #if !defined(__APPLE__) && !defined(__OHOS__)
@@ -729,8 +747,11 @@ typename SlintVideoPresenter<Window>::PresentResult SlintVideoPresenter<Window>:
   if (impl_->renderer->IsActive() && frame.nv12 && frame.width > 0 &&
       frame.height > 0 && frame.sequence > 0 &&
       impl_->seeded_frame_sequence != frame.sequence) {
+    const bool has_custom_color = frame.color.full_range || frame.color.bt709 ||
+                                  frame.color.bt2020 || frame.color.IsHdr() ||
+                                  frame.color.bit_depth_10;
     const auto submit_result =
-        (frame.color.full_range || frame.color.bt709)
+        has_custom_color
             ? impl_->renderer->SubmitCachedNv12WithColor(
                   impl_->remote_id, frame.nv12->data(), frame.nv12->size(),
                   frame.width, frame.height, frame.color, frame.timing)

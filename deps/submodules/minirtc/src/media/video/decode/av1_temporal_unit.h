@@ -13,16 +13,21 @@
 
 namespace minirtc {
 
-// The negotiated format is AV1 Main, 8-bit 4:2:0, in low-overhead OBU format.
+// Negotiated AV1 Main profile (8-bit or 10-bit 4:2:0) in low-overhead OBU format.
 struct Av1Sequence {
   std::vector<uint8_t> obu;
   std::vector<uint8_t> ConfigurationRecord() const;
   int level_index = 0;
   bool high_tier = false;
+  bool high_bitdepth = false;
   uint8_t chroma_position = 0;
   int width = 0;
   int height = 0;
   bool reduced_header = false;
+  bool color_range_full = false;
+  uint8_t color_primaries = 2;
+  uint8_t color_transfer = 2;
+  uint8_t color_matrix = 2;
 };
 
 struct Av1TemporalUnit {

@@ -1,4 +1,6 @@
 #include "ice_transport_controller.h"
+
+#include "../shared/hdr_mode_policy.h"
 #include "video_frame_rate.h"
 
 #include <algorithm>
@@ -116,7 +118,7 @@ IceTransportController::IceTransportController(
     MiniRtcVideoDegradationPreference video_degradation_preference,
     StartingBitrates starting_bitrates, bool disable_receiver_padding_probing,
     bool desktop_realtime_rate_control,
-    MiniRtcVideoChromaFormat video_chroma_format)
+    MiniRtcVideoChromaFormat video_chroma_format, bool video_hdr_10bit)
     : clock_(clock),
       ice_agent_(ice_agent),
       enable_srtp_(enable_srtp),
@@ -139,10 +141,13 @@ IceTransportController::IceTransportController(
     media_config_.max_bitrate = kMaxScreenEncoderBitrateBps;
   media_config_.video_degradation_preference =
       video_degradation_preference;
+  media_config_.video_hdr_10bit = video_hdr_10bit;
   media_config_.video_chroma_format =
-      video_chroma_format <= MiniRtcVideoChroma444
-          ? video_chroma_format
-          : static_cast<MiniRtcVideoChromaFormat>(MiniRtcVideoChroma420);
+      video_hdr_10bit
+          ? static_cast<MiniRtcVideoChromaFormat>(MiniRtcVideoChroma420)
+          : (video_chroma_format <= MiniRtcVideoChroma444
+                 ? video_chroma_format
+                 : static_cast<MiniRtcVideoChromaFormat>(MiniRtcVideoChroma420));
 }
 
 IceTransportController::~IceTransportController() {
@@ -4197,6 +4202,9 @@ int IceTransportController::UpdateVideoChromaFormat(
       }
       auto config = current_config;
       config.video_chroma_format = chroma_format;
+      if (want_444) {
+        config.video_hdr_10bit = false;
+      }
       config.init_width = context->target_width.value_or(
           context->source_width > 0 ? context->source_width : config.init_width);
       config.init_height = context->target_height.value_or(
@@ -4237,6 +4245,9 @@ int IceTransportController::UpdateVideoChromaFormat(
         return;
       }
       self->media_config_.video_chroma_format = chroma_format;
+      if (want_444) {
+        self->media_config_.video_hdr_10bit = false;
+      }
       LOG_INFO("Video chroma preference updated to {} before encoder start",
                want_444 ? "4:4:4" : "4:2:0");
       completion->set_value(0);
@@ -4303,6 +4314,9 @@ int IceTransportController::UpdateVideoChromaFormat(
       }
     }
     self->media_config_.video_chroma_format = chroma_format;
+    if (want_444) {
+      self->media_config_.video_hdr_10bit = false;
+    }
     std::vector<StreamContext::PendingEncodeFrame> discarded_pending_frames;
     for (auto& prepared : encoders) {
       auto& context = prepared.context;
@@ -4328,6 +4342,219 @@ int IceTransportController::UpdateVideoChromaFormat(
     discarded_pending_frames.clear();
     LOG_INFO("Live video chroma format switched to {}",
              want_444 ? "4:4:4" : "4:2:0");
+    completion->set_value(0);
+  });
+  completion.reset();
+  try {
+    return result.get();
+  } catch (const std::future_error&) {
+    return -1;
+  }
+}
+
+int IceTransportController::UpdateVideoHdrMode(bool hdr_10bit) {
+  if (!is_running_.load() || !task_queue_encode_) return -1;
+  if (!hdr_10bit) {
+    std::shared_lock lock(stream_senders_mutex_);
+    bool any_active_hdr = false;
+    for (const auto& [_, context] : stream_senders_) {
+      if (context && context->type == StreamType::kVideo && context->codec &&
+          context->codec->IsVideoHdr10Active()) {
+        any_active_hdr = true;
+        break;
+      }
+    }
+    if (!media_config_.video_hdr_10bit && !any_active_hdr) {
+      return 0;
+    }
+  }
+  auto completion = std::make_shared<std::promise<int>>();
+  auto result = completion->get_future();
+  std::weak_ptr<IceTransportController> weak = shared_from_this();
+  task_queue_encode_->PostTask([weak, hdr_10bit, completion] {
+    auto self = weak.lock();
+    if (!self || !self->is_running_.load()) {
+      completion->set_value(-1);
+      return;
+    }
+    struct PreparedEncoder {
+      std::string name;
+      std::shared_ptr<StreamContext> context;
+      std::shared_ptr<MediaCodec> previous;
+      MediaCodecConfig config;
+      std::shared_ptr<MediaCodec> codec;
+      bool speed_priority = false;
+    };
+    std::vector<PreparedEncoder> encoders;
+    std::vector<std::shared_ptr<MediaCodec>> retired_encoders;
+    std::unique_lock lock(self->stream_senders_mutex_);
+    const bool supports_hdr_codec =
+        self->video_codec_configured_ &&
+        self->video_codec_hardware_ &&
+        (self->video_codec_type_ == VideoCodecType::H265 ||
+         self->video_codec_type_ == VideoCodecType::AV1);
+    if (!supports_hdr_codec) {
+      self->media_config_.video_hdr_10bit = false;
+      if (hdr_10bit) {
+        LOG_WARN(
+            "Live HDR 10-bit rejected on non-HEVC/AV1 or software session; "
+            "keeping 8-bit SDR");
+        completion->set_value(-1);
+      } else {
+        completion->set_value(0);
+      }
+      return;
+    }
+    const auto transition = ApplyHdrModeRequest(
+        {self->media_config_.video_chroma_format,
+         self->media_config_.video_hdr_10bit},
+        hdr_10bit);
+    bool all_already_match = true;
+    const auto current_config = self->media_config_;
+    for (auto& [name, context] : self->stream_senders_) {
+      if (!context || context->type != StreamType::kVideo || !context->codec) {
+        continue;
+      }
+      if (context->codec->IsVideoHdr10Active() != hdr_10bit ||
+          (hdr_10bit && context->codec->IsVideoChroma444Active())) {
+        all_already_match = false;
+      }
+      auto config = current_config;
+      config.video_hdr_10bit = transition.next.hdr_10bit;
+      config.video_chroma_format = transition.next.chroma_format;
+      config.init_width = context->target_width.value_or(
+          context->source_width > 0 ? context->source_width : config.init_width);
+      config.init_height = context->target_height.value_or(
+          context->source_height > 0 ? context->source_height : config.init_height);
+      config.init_bitrate = context->desired_target_bitrate.value_or(
+          context->applied_target_bitrate.value_or(MINIRTC_INIT_BITRATE));
+      config.average_bitrate = config.init_bitrate;
+      if (self->resolution_adapter_) {
+        const int ceiling = self->resolution_adapter_->MaxMediaBitrate(
+            config.init_width, config.init_height);
+        config.init_bitrate = config.average_bitrate =
+            (std::min)(config.init_bitrate, ceiling);
+      }
+      encoders.push_back({name, context, context->codec, config, nullptr, false});
+    }
+    if (!encoders.empty() && all_already_match &&
+        self->media_config_.video_hdr_10bit == transition.next.hdr_10bit &&
+        self->media_config_.video_chroma_format == transition.next.chroma_format) {
+      completion->set_value(0);
+      return;
+    }
+    const VideoCodecType active_codec = self->video_codec_type_;
+    lock.unlock();
+
+    if (encoders.empty()) {
+      const bool hw_10bit_ready =
+          !hdr_10bit ||
+          (active_codec == VideoCodecType::H265
+               ? VideoEncoderFactory::CheckIsHevc10BitHardwareEncodeSupported()
+               : VideoEncoderFactory::CheckIsAv1_10BitHardwareEncodeSupported());
+      lock.lock();
+      if (!self->is_running_.load()) {
+        completion->set_value(-1);
+        return;
+      }
+      if (hdr_10bit && !hw_10bit_ready) {
+        self->media_config_.video_hdr_10bit = false;
+        LOG_WARN(
+            "Live HDR 10-bit unavailable before encoder start; keeping 8-bit SDR");
+        completion->set_value(-1);
+        return;
+      }
+      self->media_config_.video_hdr_10bit = transition.next.hdr_10bit;
+      self->media_config_.video_chroma_format = transition.next.chroma_format;
+      LOG_INFO("Video HDR 10-bit preference updated to {} before encoder start",
+               hdr_10bit ? "ON" : "OFF");
+      completion->set_value(0);
+      return;
+    }
+
+    bool any_active_hdr = false;
+    for (auto& prepared : encoders) {
+      prepared.codec = VideoEncoderFactory::CreateInitializedVideoEncoder(
+          self->clock_, prepared.config, self->video_codec_hardware_,
+          self->video_codec_type_);
+      if (!prepared.codec) {
+        LOG_ERROR("Live HDR 10-bit switch: encoder creation failed for [{}]",
+                  prepared.name);
+        encoders.clear();
+        completion->set_value(-1);
+        return;
+      }
+      if (prepared.codec->IsVideoHdr10Active()) {
+        any_active_hdr = true;
+      }
+      prepared.speed_priority =
+          (prepared.config.video_degradation_preference ==
+               MiniRtcVideoDegradationPreferenceMaintainFrameRate ||
+           (prepared.config.video_degradation_preference ==
+                MiniRtcVideoDegradationPreferenceBalanced &&
+            prepared.config.video_content_type ==
+                MiniRtcVideoContentTypeScreenContent)) &&
+          prepared.codec->SupportsDynamicEncodingSpeedPriority() &&
+          prepared.codec->SetPrioritizeEncodingSpeedOverQuality(true) == 0;
+    }
+
+    if (hdr_10bit && !any_active_hdr) {
+      {
+        std::unique_lock relock(self->stream_senders_mutex_);
+        self->media_config_.video_hdr_10bit = false;
+      }
+      encoders.clear();
+      LOG_WARN(
+          "Live HDR 10-bit fell back to 8-bit SDR in hardware encoder; "
+          "keeping active SDR session");
+      completion->set_value(-1);
+      return;
+    }
+
+    lock.lock();
+    if (!self->is_running_.load()) {
+      lock.unlock();
+      encoders.clear();
+      completion->set_value(-1);
+      return;
+    }
+    for (const auto& prepared : encoders) {
+      const auto it = self->stream_senders_.find(prepared.name);
+      if (it == self->stream_senders_.end() || it->second != prepared.context ||
+          it->second->codec != prepared.previous) {
+        lock.unlock();
+        encoders.clear();
+        completion->set_value(-1);
+        return;
+      }
+    }
+    self->media_config_.video_hdr_10bit = transition.next.hdr_10bit;
+    self->media_config_.video_chroma_format = transition.next.chroma_format;
+    std::vector<StreamContext::PendingEncodeFrame> discarded_pending_frames;
+    for (auto& prepared : encoders) {
+      auto& context = prepared.context;
+      retired_encoders.push_back(std::move(context->codec));
+      context->codec = std::move(prepared.codec);
+      context->encoder_limits = context->codec->GetEncoderResolutionLimits();
+      context->encoding_speed_priority_enabled = prepared.speed_priority;
+      ++context->video_settings_generation;
+      if (context->pending_encode_frame.has_value()) {
+        discarded_pending_frames.push_back(
+            std::move(*context->pending_encode_frame));
+        context->pending_encode_frame.reset();
+      }
+      context->video_rate_control.Reset();
+      context->bitrate_update_queued = false;
+      context->bitrate_retry_after_ms = 0;
+      context->last_static_detail_refresh_ms = -1;
+      self->FullIntraRequest(prepared.name);
+    }
+    lock.unlock();
+    encoders.clear();
+    retired_encoders.clear();
+    discarded_pending_frames.clear();
+    LOG_INFO("Live video HDR 10-bit mode switched to {} (chroma_444_cleared={})",
+             hdr_10bit ? "ON" : "OFF", transition.cleared_chroma_444);
     completion->set_value(0);
   });
   completion.reset();

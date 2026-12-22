@@ -11,7 +11,7 @@ namespace {
 bool ReadSequence(const uint8_t* data, size_t size, Av1Sequence& sequence) {
   Dav1dSequenceHeader header{};
   if (dav1d_parse_sequence_header(&header, data, size) != 0 ||
-      header.profile != 0 || header.hbd != 0 ||
+      header.profile != 0 || header.hbd > 1 ||
       header.layout != DAV1D_PIXEL_LAYOUT_I420)
     return false;
   const auto& op = header.operating_points[0];
@@ -23,15 +23,22 @@ bool ReadSequence(const uint8_t* data, size_t size, Av1Sequence& sequence) {
   sequence.reduced_header = header.reduced_still_picture_header;
   sequence.obu.assign(data, data + size);
   sequence.high_tier = op.tier;
+  sequence.high_bitdepth = header.hbd == 1;
   sequence.chroma_position = header.chr;
+  sequence.color_range_full = header.color_range != 0;
+  sequence.color_primaries = static_cast<uint8_t>(header.pri);
+  sequence.color_transfer = static_cast<uint8_t>(header.trc);
+  sequence.color_matrix = static_cast<uint8_t>(header.mtrx);
   return true;
 }
 }  // namespace
 
 std::vector<uint8_t> Av1Sequence::ConfigurationRecord() const {
-  // ISO/IEC 14496-12 av1C, Main profile with 8-bit 4:2:0 chroma.
-  std::vector<uint8_t> record{0x81, static_cast<uint8_t>(level_index),
-      static_cast<uint8_t>((high_tier << 7) | 0x0c | chroma_position), 0};
+  // ISO/IEC 14496-12 av1C, Main profile (8-bit or 10-bit 4:2:0 chroma).
+  const uint8_t flags = static_cast<uint8_t>(
+      (high_tier ? 0x80u : 0x00u) | (high_bitdepth ? 0x40u : 0x00u) | 0x0cu |
+      (chroma_position & 0x03u));
+  std::vector<uint8_t> record{0x81, static_cast<uint8_t>(level_index), flags, 0};
   record.insert(record.end(), obu.begin(), obu.end());
   return record;
 }

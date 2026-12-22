@@ -265,6 +265,7 @@ typedef uint8_t MiniRtcColorMatrix;
 enum {
   MiniRtcColorMatrixBt601 = 0,
   MiniRtcColorMatrixBt709 = 1,
+  MiniRtcColorMatrixBt2020 = 2,
 };
 
 /// Video color range for native video frames. Zero selects limited/video range (legacy default).
@@ -273,6 +274,45 @@ enum {
   MiniRtcColorRangeLimited = 0,
   MiniRtcColorRangeFull = 1,
 };
+
+/// Video transfer function (EOTF/OETF). Zero selects standard SDR (legacy default).
+typedef uint8_t MiniRtcColorTransfer;
+enum {
+  MiniRtcColorTransferSdr = 0,
+  MiniRtcColorTransferPqSt2084 = 1,
+  MiniRtcColorTransferHlg = 2,
+};
+
+/// Video component bit depth. Zero in legacy descriptors is interpreted as 8-bit.
+typedef uint8_t MiniRtcVideoBitDepth;
+enum {
+  MiniRtcVideoBitDepth8 = 8,
+  MiniRtcVideoBitDepth10 = 10,
+};
+
+/// Static HDR10 mastering display and content light level metadata
+/// (CTA-861.3 / SMPTE ST 2086).
+/// Units match DXGI_HDR_METADATA_HDR10:
+/// - max_cll, max_fall: 1 cd/m^2 (nits); 0 = unspecified.
+/// - max_display_mastering_luminance: 1 cd/m^2 (nits); 0 = unspecified (default 1000).
+/// - min_display_mastering_luminance: 0.0001 cd/m^2 (10^-4 nits), e.g. 50 = 0.005 nits.
+/// - valid: true when HDR10 static metadata fields are populated.
+typedef struct MiniRtcHdrMetadata {
+  uint16_t max_cll;
+  uint16_t max_fall;
+  uint32_t max_display_mastering_luminance;
+  uint32_t min_display_mastering_luminance;
+  bool valid;
+} MiniRtcHdrMetadata;
+
+/// Full video color space descriptor for SDR and HDR10 frames.
+typedef struct MiniRtcVideoColorSpace {
+  MiniRtcColorMatrix matrix;
+  MiniRtcColorRange range;
+  MiniRtcColorTransfer transfer;
+  MiniRtcVideoBitDepth bit_depth;
+  MiniRtcHdrMetadata hdr_metadata;
+} MiniRtcVideoColorSpace;
 
 /// Preferred/active video chroma subsampling mode. Zero selects standard 4:2:0 (default).
 typedef uint8_t MiniRtcVideoChromaFormat;
@@ -294,6 +334,14 @@ typedef struct MiniRtcVideoCapabilities {
   bool hevc_444_hw_encode;
   /// True when local hardware HEVC (H.265) 4:4:4 (RExt) decoding is supported.
   bool hevc_444_hw_decode;
+  /// True when local hardware HEVC (H.265) Main10 (10-bit 4:2:0) encoding is supported.
+  bool hevc_10bit_hw_encode;
+  /// True when local hardware HEVC (H.265) Main10 (10-bit 4:2:0) decoding is supported.
+  bool hevc_10bit_hw_decode;
+  /// True when local hardware AV1 10-bit 4:2:0 encoding is supported.
+  bool av1_10bit_hw_encode;
+  /// True when local hardware AV1 10-bit 4:2:0 decoding is supported.
+  bool av1_10bit_hw_decode;
 } MiniRtcVideoCapabilities;
 
 typedef struct MiniRtcNativeVideoFrame MiniRtcNativeVideoFrame;
@@ -321,6 +369,15 @@ enum {
   /// DXGI shared handle (Windows input). When rendered via DXGI_FORMAT_R8G8B8A8_UNORM,
   /// channel mapping is R=V (Cr), G=U (Cb), B=Y (Luma), A=255 (word 0xAAYYUUVV).
   MiniRtcNativeVideoFrameD3D11Ayuv444 = 8,
+  /// Immutable D3D11 DXGI_FORMAT_P010 (10-bit 4:2:0 bi-planar, MSB-aligned) texture
+  /// with a DXGI shared handle (Windows HDR input). Readers acquire and release
+  /// keyed mutex key 0 while accessing the pixels.
+  MiniRtcNativeVideoFrameD3D11P010 = 9,
+  /// Decoded DXGI_FORMAT_P010 texture on the decoder device (Windows HDR output,
+  /// created with D3D11_BIND_SHADER_RESOURCE for zero-copy rendering).
+  MiniRtcNativeVideoFrameD3D11DecodedP010 = 10,
+  /// 10-bit P010 planes in CUDA device memory (Windows NVDEC HDR output).
+  MiniRtcNativeVideoFrameCudaP010 = 11,
 };
 
 /// NV12 planes in CPU memory. Strides are bytes per row, including padding.
@@ -354,6 +411,28 @@ typedef struct {
   uint32_t bt709;
 } MiniRtcCudaNv12Frame;
 
+/// 10-bit P010 in CUDA memory (16-bit per component, 10-bit MSB-aligned);
+/// device addresses must not be dereferenced on the CPU.
+/// Strides are in bytes (at least width * 2).
+typedef struct MiniRtcCudaP010Frame {
+  /// CUdeviceptr-compatible luma address.
+  uint64_t y_device_pointer;
+  /// CUdeviceptr-compatible interleaved UV address.
+  uint64_t uv_device_pointer;
+  /// Device luma pitch in bytes, at least width * 2.
+  uint32_t y_stride;
+  /// Device chroma pitch in bytes, at least width * 2.
+  uint32_t uv_stride;
+  /// Owning CUcontext; borrowed with the frame.
+  void* context;
+  /// Non-zero when the CUDA P010 planes use full-range YUV levels.
+  uint32_t full_range;
+  /// Color matrix of the CUDA P010 planes (typically MiniRtcColorMatrixBt2020).
+  MiniRtcColorMatrix color_matrix;
+  /// Transfer function of the CUDA P010 planes (typically MiniRtcColorTransferPqSt2084).
+  MiniRtcColorTransfer color_transfer;
+} MiniRtcCudaP010Frame;
+
 /// Output-only MediaCodec buffer. render(owner, ANativeWindow*) consumes the
 /// buffer once; null detaches its codec from the previous window. Return 0 on
 /// success, negative on failure. release(owner) discards unrendered buffers.
@@ -374,6 +453,7 @@ typedef union {
     const void* decoder;  /// Stable identity while any output token is retained.
   } harmony_codec;
   MiniRtcCudaNv12Frame cuda_nv12;
+  MiniRtcCudaP010Frame cuda_p010;
   /// ID3D11Texture2D and its borrowed IDXGIResource::GetSharedHandle value.
   /// Readers acquire and release keyed mutex key 0 while accessing the pixels.
   struct {
@@ -392,6 +472,15 @@ typedef union {
     /// Release it through the returned descriptor, including on validation failure.
     const MiniRtcNativeVideoFrame* (*scale)(void* owner, uint32_t width, uint32_t height);
   } d3d11_ayuv444;
+  /// ID3D11Texture2D (DXGI_FORMAT_P010) and its borrowed IDXGIResource::GetSharedHandle value.
+  /// Readers acquire and release keyed mutex key 0 while accessing the pixels.
+  struct {
+    void* texture;
+    void* shared_handle;
+    /// Optional. Returns one owned reference to an immutable scaled P010 texture.
+    /// Release it through the returned descriptor, including on validation failure.
+    const MiniRtcNativeVideoFrame* (*scale)(void* owner, uint32_t width, uint32_t height);
+  } d3d11_p010;
   /// Immutable ID3D11Texture2D, subresource 0. Use its owning device.
   /// width/height describe the visible aperture. copy_to_nv12 crops and
   /// converts to the API's standard BT.601 limited range.
@@ -400,8 +489,18 @@ typedef union {
     uint32_t crop_x, crop_y;
     uint32_t full_range, bt709;
   } d3d11_decoded_nv12;
-  /// Apple CVPixelBufferRef (4:2:0 NV12, 4:4:4 bi-planar '444f'/'444v',
-  /// packed 'v308', or 'BGRA'); use Apple CoreVideo APIs for plane access.
+  /// Immutable ID3D11Texture2D (DXGI_FORMAT_P010, D3D11_BIND_SHADER_RESOURCE),
+  /// subresource 0. Use its owning device. width/height describe the visible aperture.
+  /// copy_to_nv12 crops and tone-maps/downsamples to 8-bit BT.601 limited NV12.
+  struct {
+    void* texture;
+    uint32_t crop_x, crop_y;
+    uint32_t full_range;
+    MiniRtcColorMatrix color_matrix;
+    MiniRtcColorTransfer color_transfer;
+  } d3d11_decoded_p010;
+  /// Apple CVPixelBufferRef (4:2:0 NV12, 10-bit 'x420'/'xf20', 4:4:4 bi-planar
+  /// '444f'/'444v', packed 'v308', or 'BGRA'); use Apple CoreVideo APIs for plane access.
   void* cv_pixel_buffer;
 } MiniRtcNativeVideoFramePayload;
 
@@ -444,7 +543,129 @@ struct MiniRtcNativeVideoFrame {
   /// Color range of the native payload. Zero means limited/video range (legacy default).
   /// Present when struct_size includes this field.
   MiniRtcColorRange color_range;
+  /// Color transfer function. Zero means MiniRtcColorTransferSdr (legacy default).
+  /// Present when struct_size includes this field.
+  MiniRtcColorTransfer color_transfer;
+  /// Component bit depth (8 or 10). Zero is interpreted as 8-bit.
+  /// Present when struct_size includes this field.
+  MiniRtcVideoBitDepth bit_depth;
+  /// Static HDR10 mastering/CLL metadata (valid when hdr_metadata.valid is true).
+  /// Present when struct_size includes this field.
+  MiniRtcHdrMetadata hdr_metadata;
 };
+
+/// Extract normalized color space metadata from a native video frame descriptor,
+/// safely guarding extended fields by struct_size for backwards compatibility.
+static inline MiniRtcVideoColorSpace MiniRtcNativeVideoFrameGetColorSpace(
+    const MiniRtcNativeVideoFrame* frame) {
+#ifdef __cplusplus
+  MiniRtcVideoColorSpace cs{};
+#else
+  MiniRtcVideoColorSpace cs = {0};
+#endif
+  cs.matrix = MiniRtcColorMatrixBt601;
+  cs.range = MiniRtcColorRangeLimited;
+  cs.transfer = MiniRtcColorTransferSdr;
+  cs.bit_depth = MiniRtcVideoBitDepth8;
+  if (!frame) return cs;
+
+  const bool is_p010_type =
+      frame->type == MiniRtcNativeVideoFrameD3D11P010 ||
+      frame->type == MiniRtcNativeVideoFrameD3D11DecodedP010 ||
+      frame->type == MiniRtcNativeVideoFrameCudaP010;
+  if (is_p010_type) {
+    cs.bit_depth = MiniRtcVideoBitDepth10;
+  }
+
+  const size_t sdr_end =
+      offsetof(MiniRtcNativeVideoFrame, color_range) +
+      sizeof(frame->color_range);
+  const size_t hdr_end =
+      offsetof(MiniRtcNativeVideoFrame, hdr_metadata) +
+      sizeof(frame->hdr_metadata);
+
+  if (frame->struct_size >= sdr_end) {
+    cs.matrix = frame->color_matrix;
+    cs.range = frame->color_range;
+  }
+  if (frame->struct_size >= hdr_end) {
+    cs.transfer = frame->color_transfer;
+    if (frame->bit_depth == MiniRtcVideoBitDepth10) {
+      cs.bit_depth = MiniRtcVideoBitDepth10;
+    } else if (frame->bit_depth == MiniRtcVideoBitDepth8) {
+      cs.bit_depth = MiniRtcVideoBitDepth8;
+    }
+    cs.hdr_metadata = frame->hdr_metadata;
+  }
+
+  // Legacy payload fallback when top-level matrix/range/transfer are default.
+  if (frame->type == MiniRtcNativeVideoFrameD3D11DecodedNv12 &&
+      cs.matrix == MiniRtcColorMatrixBt601 &&
+      cs.range == MiniRtcColorRangeLimited) {
+    cs.range = frame->payload.d3d11_decoded_nv12.full_range
+                   ? MiniRtcColorRangeFull
+                   : MiniRtcColorRangeLimited;
+    cs.matrix = frame->payload.d3d11_decoded_nv12.bt709
+                    ? MiniRtcColorMatrixBt709
+                    : MiniRtcColorMatrixBt601;
+  } else if (frame->type == MiniRtcNativeVideoFrameCudaNv12 &&
+             cs.matrix == MiniRtcColorMatrixBt601 &&
+             cs.range == MiniRtcColorRangeLimited) {
+    cs.range = frame->payload.cuda_nv12.full_range ? MiniRtcColorRangeFull
+                                                   : MiniRtcColorRangeLimited;
+    cs.matrix = frame->payload.cuda_nv12.bt709 ? MiniRtcColorMatrixBt709
+                                               : MiniRtcColorMatrixBt601;
+  } else if (frame->type == MiniRtcNativeVideoFrameD3D11DecodedP010 &&
+             frame->struct_size < hdr_end) {
+    cs.range = frame->payload.d3d11_decoded_p010.full_range
+                   ? MiniRtcColorRangeFull
+                   : MiniRtcColorRangeLimited;
+    cs.matrix = frame->payload.d3d11_decoded_p010.color_matrix;
+    cs.transfer = frame->payload.d3d11_decoded_p010.color_transfer;
+  } else if (frame->type == MiniRtcNativeVideoFrameCudaP010 &&
+             frame->struct_size < hdr_end) {
+    cs.range = frame->payload.cuda_p010.full_range ? MiniRtcColorRangeFull
+                                                   : MiniRtcColorRangeLimited;
+    cs.matrix = frame->payload.cuda_p010.color_matrix;
+    cs.transfer = frame->payload.cuda_p010.color_transfer;
+  }
+  return cs;
+}
+
+static inline bool MiniRtcNativeVideoFrameIsHdr(
+    const MiniRtcNativeVideoFrame* frame) {
+  const MiniRtcVideoColorSpace cs = MiniRtcNativeVideoFrameGetColorSpace(frame);
+  return cs.transfer == MiniRtcColorTransferPqSt2084 ||
+         cs.transfer == MiniRtcColorTransferHlg;
+}
+
+static inline bool MiniRtcNativeVideoFrameIs10Bit(
+    const MiniRtcNativeVideoFrame* frame) {
+  const MiniRtcVideoColorSpace cs = MiniRtcNativeVideoFrameGetColorSpace(frame);
+  return cs.bit_depth == MiniRtcVideoBitDepth10;
+}
+
+static inline void MiniRtcNativeVideoFrameSetColorSpace(
+    MiniRtcNativeVideoFrame* frame, MiniRtcVideoColorSpace color) {
+  if (!frame) return;
+  const size_t sdr_end =
+      offsetof(MiniRtcNativeVideoFrame, color_range) +
+      sizeof(frame->color_range);
+  const size_t hdr_end =
+      offsetof(MiniRtcNativeVideoFrame, hdr_metadata) +
+      sizeof(frame->hdr_metadata);
+  if (frame->struct_size >= sdr_end) {
+    frame->color_matrix = color.matrix;
+    frame->color_range = color.range;
+  }
+  if (frame->struct_size >= hdr_end) {
+    frame->color_transfer = color.transfer;
+    frame->bit_depth = color.bit_depth
+                           ? color.bit_depth
+                           : (MiniRtcVideoBitDepth)MiniRtcVideoBitDepth8;
+    frame->hdr_metadata = color.hdr_metadata;
+  }
+}
 
 /**
  * @brief Captured input or decoded output video frame; no storage ownership.

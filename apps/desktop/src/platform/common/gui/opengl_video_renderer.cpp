@@ -5,6 +5,9 @@
 #endif
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include "platform/windows/gui/d3d11_opengl_video.h"
 #include "rendering/d3d11_flip_video_renderer.h"
@@ -26,6 +29,18 @@
 #ifndef GL_MAP_INVALIDATE_BUFFER_BIT
 #define GL_MAP_INVALIDATE_BUFFER_BIT 0x0004
 #endif
+#ifndef GL_R16
+#define GL_R16 0x822A
+#endif
+#ifndef GL_RG16
+#define GL_RG16 0x822C
+#endif
+#ifndef GL_RGBA16
+#define GL_RGBA16 0x805B
+#endif
+#ifndef GL_NUM_EXTENSIONS
+#define GL_NUM_EXTENSIONS 0x821D
+#endif
 
 #include <algorithm>
 #include <array>
@@ -36,6 +51,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <utility>
@@ -47,6 +63,7 @@
     (defined(_WIN32) ||                                                  \
      (defined(__linux__) && (defined(__x86_64__) || defined(__amd64__))))
 #define CROSSDESK_OPENGL_CUDA_INTEROP 1
+#include "platform/common/gui/cuda_driver.h"
 #else
 #define CROSSDESK_OPENGL_CUDA_INTEROP 0
 #endif
@@ -62,6 +79,204 @@ constexpr size_t kCpuUploadPboCount = 2;
 #if CROSSDESK_OPENGL_CUDA_INTEROP
 constexpr size_t kCudaUploadSlotCount = 3;
 
+#if defined(CROSSDESK_HAS_CUDA_DRIVER) && CROSSDESK_HAS_CUDA_DRIVER
+class ScopedCudaP010Context {
+ public:
+  ScopedCudaP010Context(const CudaDriver &driver, CUcontext ctx)
+      : cuda_(driver),
+        active_(cuda_.Check(cuda_.context_push(ctx), "cuCtxPushCurrent")) {}
+  ~ScopedCudaP010Context() { Pop(); }
+  explicit operator bool() const { return active_; }
+  bool Pop() {
+    if (!active_) return true;
+    active_ = false;
+    CUcontext popped = nullptr;
+    return cuda_.Check(cuda_.context_pop(&popped), "cuCtxPopCurrent");
+  }
+
+ private:
+  const CudaDriver &cuda_;
+  bool active_ = false;
+};
+
+struct CudaP010GlBuffer {
+  const CudaDriver *driver = nullptr;
+  CUcontext context = nullptr;
+  CUstream stream = nullptr;
+  CUgraphicsResource resource = nullptr;
+  bool mapped = false;
+  bool failed = false;
+  NativeVideoFrameRef source_frame;
+};
+
+CudaBufferRelease ReleaseCudaP010GlBuffer(CudaP010GlBuffer *buffer, bool wait) {
+  if (!wait && (buffer->mapped || buffer->failed)) {
+    return CudaBufferRelease::failed;
+  }
+  const auto &cuda = *buffer->driver;
+  ScopedCudaP010Context ctx(cuda, buffer->context);
+  if (!ctx) return CudaBufferRelease::failed;
+  if (buffer->stream) {
+    if (wait) {
+      cuda.Check(cuda.stream_synchronize(buffer->stream),
+                 "cuStreamSynchronize (p010 destroy)");
+    } else {
+      const CUresult query = cuda.stream_query(buffer->stream);
+      if (query == CUDA_ERROR_NOT_READY) return CudaBufferRelease::busy;
+      if (!cuda.Check(query, "cuStreamQuery (p010)")) {
+        return CudaBufferRelease::failed;
+      }
+    }
+  }
+  if (buffer->mapped) {
+    cuda.Check(cuda.unmap_resources(1, &buffer->resource, buffer->stream),
+               "cuGraphicsUnmapResources (p010 destroy)");
+    cuda.Check(cuda.stream_synchronize(buffer->stream),
+               "cuStreamSynchronize (p010 unmap)");
+  }
+  if (buffer->resource) {
+    const bool unregistered =
+        cuda.Check(cuda.unregister_resource(buffer->resource),
+                   "cuGraphicsUnregisterResource (p010)");
+    if (!unregistered && !wait) return CudaBufferRelease::failed;
+    buffer->resource = nullptr;
+  }
+  if (buffer->stream) {
+    if (!cuda.Check(cuda.stream_destroy(buffer->stream),
+                    "cuStreamDestroy (p010)")) {
+      return CudaBufferRelease::failed;
+    }
+    buffer->stream = nullptr;
+  }
+  return CudaBufferRelease::released;
+}
+
+void DestroyCudaP010GlBuffer(CudaP010GlBuffer *buffer) {
+  if (!buffer) return;
+  ReleaseCudaP010GlBuffer(buffer, true);
+  delete buffer;
+}
+
+CudaBufferRelease TryReleaseCudaP010GlBuffer(CudaP010GlBuffer *&buffer) {
+  if (!buffer) return CudaBufferRelease::released;
+  const CudaBufferRelease result = ReleaseCudaP010GlBuffer(buffer, false);
+  if (result == CudaBufferRelease::released) {
+    delete buffer;
+    buffer = nullptr;
+  }
+  return result;
+}
+
+CudaP010GlBuffer *CreateCudaP010GlBuffer(const MiniRtcNativeVideoFrame *frame,
+                                         uint32_t gl_buffer) {
+  const auto *driver = CudaDriver::Get();
+  if (!frame || frame->type != MiniRtcNativeVideoFrameCudaP010 ||
+      !frame->payload.cuda_p010.context || gl_buffer == 0 || !driver) {
+    return nullptr;
+  }
+  std::unique_ptr<CudaP010GlBuffer, decltype(&DestroyCudaP010GlBuffer)> buffer(
+      new (std::nothrow) CudaP010GlBuffer, &DestroyCudaP010GlBuffer);
+  if (!buffer) return nullptr;
+  buffer->driver = driver;
+  buffer->context = static_cast<CUcontext>(frame->payload.cuda_p010.context);
+  buffer->source_frame = NativeVideoFrameRef(frame);
+  const auto &cuda = *driver;
+  ScopedCudaP010Context ctx(cuda, buffer->context);
+  if (!ctx ||
+      !cuda.Check(cuda.stream_create(&buffer->stream, CU_STREAM_NON_BLOCKING),
+                  "cuStreamCreate (p010)") ||
+      !cuda.Check(cuda.register_gl_buffer(
+                      &buffer->resource, gl_buffer,
+                      CU_GRAPHICS_REGISTER_FLAGS_WRITE_DISCARD),
+                  "cuGraphicsGLRegisterBuffer (p010)") ||
+      !ctx.Pop()) {
+    return nullptr;
+  }
+  return buffer.release();
+}
+
+int UploadCudaP010ToGlBuffer(CudaP010GlBuffer *buffer,
+                             const MiniRtcNativeVideoFrame *frame) {
+  if (!buffer || buffer->failed || !frame ||
+      frame->type != MiniRtcNativeVideoFrameCudaP010 ||
+      frame->payload.cuda_p010.context != buffer->context) {
+    return -1;
+  }
+  const auto &cuda = *buffer->driver;
+  ScopedCudaP010Context ctx(cuda, buffer->context);
+  if (!ctx) {
+    buffer->failed = true;
+    return -1;
+  }
+  buffer->source_frame = NativeVideoFrameRef(frame);
+  const char *operation = "cuGraphicsMapResources (p010)";
+  CUresult result = cuda.map_resources(1, &buffer->resource, buffer->stream);
+  buffer->mapped = (result == CUDA_SUCCESS);
+  CUdeviceptr destination = 0;
+  size_t mapped_size = 0;
+  if (result == CUDA_SUCCESS) {
+    operation = "cuGraphicsResourceGetMappedPointer (p010)";
+    result = cuda.mapped_pointer(&destination, &mapped_size, buffer->resource);
+  }
+  const size_t row_bytes = static_cast<size_t>(frame->width) * 2U;
+  const size_t y_size = row_bytes * frame->height;
+  const size_t required_size = y_size + y_size / 2U;
+  if (result == CUDA_SUCCESS && mapped_size < required_size) {
+    operation = "validate mapped P010 buffer size";
+    result = CUDA_ERROR_INVALID_VALUE;
+  }
+  if (result == CUDA_SUCCESS) {
+    CUDA_MEMCPY2D copy{};
+    copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+    copy.srcDevice = frame->payload.cuda_p010.y_device_pointer;
+    copy.srcPitch = frame->payload.cuda_p010.y_stride;
+    copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+    copy.dstDevice = destination;
+    copy.dstPitch = row_bytes;
+    copy.WidthInBytes = row_bytes;
+    copy.Height = frame->height;
+    operation = "cuMemcpy2DAsync (P010 Y plane)";
+    result = cuda.memcpy_2d_async(&copy, buffer->stream);
+    if (result == CUDA_SUCCESS) {
+      copy.srcDevice = frame->payload.cuda_p010.uv_device_pointer;
+      copy.srcPitch = frame->payload.cuda_p010.uv_stride;
+      copy.dstDevice = destination + y_size;
+      copy.Height = frame->height / 2U;
+      operation = "cuMemcpy2DAsync (P010 UV plane)";
+      result = cuda.memcpy_2d_async(&copy, buffer->stream);
+    }
+  }
+  if (buffer->mapped) {
+    const CUresult unmap =
+        cuda.unmap_resources(1, &buffer->resource, buffer->stream);
+    buffer->mapped = (unmap != CUDA_SUCCESS);
+    if (result == CUDA_SUCCESS) {
+      operation = "cuGraphicsUnmapResources (p010)";
+      result = unmap;
+    } else {
+      cuda.Check(unmap, "cuGraphicsUnmapResources (p010 cleanup)");
+    }
+  }
+  const bool copied = cuda.Check(result, operation);
+  const bool popped = ctx.Pop();
+  buffer->failed = !copied || !popped;
+  return buffer->failed ? -1 : 0;
+}
+#else
+struct CudaP010GlBuffer {};
+CudaP010GlBuffer *CreateCudaP010GlBuffer(const MiniRtcNativeVideoFrame *,
+                                         uint32_t) {
+  return nullptr;
+}
+int UploadCudaP010ToGlBuffer(CudaP010GlBuffer *,
+                             const MiniRtcNativeVideoFrame *) {
+  return -1;
+}
+CudaBufferRelease TryReleaseCudaP010GlBuffer(CudaP010GlBuffer *&) {
+  return CudaBufferRelease::released;
+}
+void DestroyCudaP010GlBuffer(CudaP010GlBuffer *) {}
+#endif
 #endif
 
 enum class SlotUse {
@@ -74,6 +289,7 @@ struct FrameSlot {
   std::vector<unsigned char> bytes;
   NativeVideoFrameRef native_frame;
   VideoRenderer::VideoColorSpace color;
+  bool source_is_hdr = false;
   int width = 0;
   int height = 0;
   std::string remote_id;
@@ -83,29 +299,32 @@ struct FrameSlot {
   bool valid = false;
 };
 
-void ResolveOpenGlNativeColor(const MiniRtcNativeVideoFrame *native,
-                              bool *full_range, bool *bt709) {
-  *full_range = false;
-  *bt709 = false;
-  if (!native) return;
-  const bool has_color_meta =
-      native->struct_size >=
-      static_cast<uint32_t>(offsetof(MiniRtcNativeVideoFrame, color_range) +
-                            sizeof(native->color_range));
-  if (has_color_meta &&
-      (native->color_matrix != MiniRtcColorMatrixBt601 ||
-       native->color_range != MiniRtcColorRangeLimited)) {
-    *full_range = native->color_range == MiniRtcColorRangeFull;
-    *bt709 = native->color_matrix == MiniRtcColorMatrixBt709;
-    return;
+VideoRenderer::VideoColorSpace ResolveOpenGlNativeColorSpace(
+    const MiniRtcNativeVideoFrame *native) {
+  if (!native) return VideoRenderer::VideoColorSpace{};
+  return VideoRenderer::ColorSpaceFromMiniRtc(native);
+}
+
+float ResolveContentPeakNits(const VideoRenderer::VideoColorSpace &color) {
+  float peak = 1000.0f;
+  if (color.max_cll_nits > 0) {
+    peak = static_cast<float>(color.max_cll_nits);
+  } else if (color.max_mastering_luminance_nits > 0) {
+    peak = static_cast<float>(color.max_mastering_luminance_nits);
   }
-  if (native->type == MiniRtcNativeVideoFrameCudaNv12) {
-    *full_range = native->payload.cuda_nv12.full_range != 0;
-    *bt709 = native->payload.cuda_nv12.bt709 != 0;
-  } else if (native->type == MiniRtcNativeVideoFrameD3D11DecodedNv12) {
-    *full_range = native->payload.d3d11_decoded_nv12.full_range != 0;
-    *bt709 = native->payload.d3d11_decoded_nv12.bt709 != 0;
-  }
+  return (std::max)(203.0f, (std::min)(peak, 10000.0f));
+}
+
+float EncodeColorMatrixUniform(const VideoRenderer::VideoColorSpace &color) {
+  if (color.bt2020) return 2.0f;
+  if (color.bt709) return 1.0f;
+  return 0.0f;
+}
+
+float EncodeColorTransferUniform(const VideoRenderer::VideoColorSpace &color) {
+  if (color.pq_st2084) return 1.0f;
+  if (color.hlg) return 2.0f;
+  return 0.0f;
 }
 
 struct SharedFrameState {
@@ -352,7 +571,7 @@ GLuint CompileShader(const OpenGlFunctions &gl, GLenum type,
 
   GLint log_length = 0;
   gl.get_shader_iv(shader, GL_INFO_LOG_LENGTH, &log_length);
-  std::string log(static_cast<size_t>(std::max(log_length, 1)), '\0');
+  std::string log(static_cast<size_t>((std::max)(log_length, 1)), '\0');
   GLsizei written = 0;
   gl.get_shader_info_log(shader, static_cast<GLsizei>(log.size()), &written,
                          log.data());
@@ -443,6 +662,10 @@ struct OpenGlVideoRenderer::Impl {
   GLuint vertex_buffer = 0;
   GLuint vertex_array = 0;
   bool modern_gl = false;
+  bool is_gles = false;
+  bool r16_texture_supported = false;
+  std::atomic<bool> r16_texture_supported_atomic{false};
+  std::atomic<bool> receiving_hdr_atomic{false};
   bool select_after_query = false;
   GLuint y_texture = 0;
   GLuint uv_texture = 0;
@@ -460,6 +683,10 @@ struct OpenGlVideoRenderer::Impl {
   GLint rgb_video_location = -1;
   GLint full_range_location = -1;
   GLint bt709_location = -1;
+  GLint color_matrix_location = -1;
+  GLint color_transfer_location = -1;
+  GLint is_10bit_location = -1;
+  GLint content_peak_nits_location = -1;
   GLint upscale_sharpness_location = -1;
 #if defined(_WIN32)
   D3D11OpenGlVideo d3d_video;
@@ -556,6 +783,7 @@ struct OpenGlVideoRenderer::Impl {
   GLuint scale_framebuffer = 0;
   std::array<GLuint, 2> scale_textures{};
   std::array<std::pair<int, int>, 2> scale_sizes{};
+  std::array<bool, 2> scale_is_16bit{};
   uint64_t scaled_sequence = 0;
   bool scaling_available = false;
   GLenum framebuffer_target = GL_FRAMEBUFFER;
@@ -565,6 +793,7 @@ struct OpenGlVideoRenderer::Impl {
   int texture_height = 0;
   int cpu_texture_width = 0;
   int cpu_texture_height = 0;
+  bool cpu_texture_is_10bit = false;
   bool pixel_unpack_buffer_available = false;
   bool unpack_subimage_available = false;
   bool map_buffer_range_available = false;
@@ -573,8 +802,9 @@ struct OpenGlVideoRenderer::Impl {
   std::array<GLuint, kCpuUploadPboCount> cpu_pbos{};
   size_t next_cpu_pbo = 0;
   uint64_t uploaded_sequence = 0;
-  bool uploaded_full_range = false;
-  bool uploaded_bt709 = false;
+  VideoRenderer::VideoColorSpace uploaded_color{};
+  bool uploaded_is_10bit = false;
+  bool uploaded_source_is_hdr = false;
   VideoLatencyFrame uploaded_timing;
 
   void ReleaseCpuPbos() {
@@ -686,7 +916,10 @@ struct OpenGlVideoRenderer::Impl {
     size_t capacity = 0;
     int texture_width = 0;
     int texture_height = 0;
+    bool texture_is_10bit = false;
     CudaOpenGlVideoBuffer *resource = nullptr;
+    CudaP010GlBuffer *p010_resource = nullptr;
+    bool resource_is_p010 = false;
     void *context = nullptr;
     GLsync fence = nullptr;
   };
@@ -748,6 +981,7 @@ struct OpenGlVideoRenderer::Impl {
 
     for (auto &slot : cuda_upload_slots) {
       DestroyCudaOpenGlVideoBuffer(slot.resource);
+      DestroyCudaP010GlBuffer(slot.p010_resource);
       if (slot.buffer != 0 && gl.delete_buffers) {
         gl.delete_buffers(1, &slot.buffer);
       }
@@ -766,18 +1000,27 @@ struct OpenGlVideoRenderer::Impl {
   // A PBO belongs to the GL context, but its registration belongs to one
   // decoder. Rebind only a completed slot, leaving in-flight draws alone.
   bool RetireCudaRegistration(CudaUploadSlot &slot) {
-    const auto result = TryReleaseCudaOpenGlVideoBuffer(slot.resource);
-    if (result == CudaBufferRelease::failed) DisableCudaInterop();
-    if (result != CudaBufferRelease::released) return false;
+    if (slot.resource) {
+      const auto result = TryReleaseCudaOpenGlVideoBuffer(slot.resource);
+      if (result == CudaBufferRelease::failed) DisableCudaInterop();
+      if (result != CudaBufferRelease::released) return false;
+    }
+    if (slot.p010_resource) {
+      const auto result = TryReleaseCudaP010GlBuffer(slot.p010_resource);
+      if (result == CudaBufferRelease::failed) DisableCudaInterop();
+      if (result != CudaBufferRelease::released) return false;
+    }
     slot.context = nullptr;
+    slot.resource_is_p010 = false;
     return true;
   }
 
   void TrimIdleCudaUploads() {
     for (auto &slot : cuda_upload_slots) {
       if (cuda_interop_disabled) break;
-      if (!slot.resource || !IsCudaSlotAvailable(slot) ||
-          !RetireCudaRegistration(slot)) continue;
+      if ((!slot.resource && !slot.p010_resource) ||
+          !IsCudaSlotAvailable(slot) || !RetireCudaRegistration(slot))
+        continue;
       // Only the displayed texture pair is needed to repaint a static desktop.
       gl.delete_buffers(1, &slot.buffer);
       slot.buffer = 0;
@@ -792,7 +1035,7 @@ struct OpenGlVideoRenderer::Impl {
   }
 
   bool PrepareCudaSlot(CudaUploadSlot &slot, size_t required_size,
-                       const MiniRtcNativeVideoFrame *frame) {
+                       const MiniRtcNativeVideoFrame *frame, bool is_p010) {
     if (slot.buffer == 0) {
       gl.gen_buffers(1, &slot.buffer);
     }
@@ -818,9 +1061,23 @@ struct OpenGlVideoRenderer::Impl {
       slot.capacity = required_size;
     }
 
+    if (is_p010) {
+      if (!slot.p010_resource) {
+        slot.p010_resource = CreateCudaP010GlBuffer(frame, slot.buffer);
+        if (slot.p010_resource) {
+          slot.context = frame->payload.cuda_p010.context;
+          slot.resource_is_p010 = true;
+        }
+      }
+      return slot.p010_resource != nullptr;
+    }
+
     if (!slot.resource) {
       slot.resource = CreateCudaOpenGlVideoBuffer(frame, slot.buffer);
-      if (slot.resource) slot.context = frame->payload.cuda_nv12.context;
+      if (slot.resource) {
+        slot.context = frame->payload.cuda_nv12.context;
+        slot.resource_is_p010 = false;
+      }
     }
     return slot.resource != nullptr;
   }
@@ -856,16 +1113,26 @@ struct OpenGlVideoRenderer::Impl {
   CudaUploadResult CopyCudaFrameToUploadBuffer(
       const NativeVideoFrameRef &native_frame, size_t *upload_slot_index) {
     const MiniRtcNativeVideoFrame *frame = native_frame.Get();
-    if (!upload_slot_index || !frame || !frame->payload.cuda_nv12.context ||
-        cuda_interop_disabled) {
+    if (!upload_slot_index || !frame || cuda_interop_disabled) {
+      return CudaUploadResult::unavailable;
+    }
+    const bool is_p010 = frame->type == MiniRtcNativeVideoFrameCudaP010;
+    if (is_p010 && !r16_texture_supported) {
+      return CudaUploadResult::unavailable;
+    }
+    void *const frame_context =
+        is_p010 ? frame->payload.cuda_p010.context
+                : frame->payload.cuda_nv12.context;
+    if (!frame_context) {
       return CudaUploadResult::unavailable;
     }
 
     const size_t packed_size =
-        static_cast<size_t>(frame->width) * frame->height * 3U / 2U;
+        is_p010 ? (static_cast<size_t>(frame->width) * frame->height * 3U)
+                : (static_cast<size_t>(frame->width) * frame->height * 3U / 2U);
     const auto previous_context = displayed_cuda_upload_slot < cuda_upload_slots.size()
         ? cuda_upload_slots[displayed_cuda_upload_slot].context : nullptr;
-    const bool switching = previous_context && previous_context != frame->payload.cuda_nv12.context;
+    const bool switching = previous_context && previous_context != frame_context;
     const auto start = switching ? std::chrono::steady_clock::now()
                                  : std::chrono::steady_clock::time_point{};
     size_t selected_index = kCudaUploadSlotCount;
@@ -873,8 +1140,10 @@ struct OpenGlVideoRenderer::Impl {
       const size_t index =
           (next_cuda_upload_slot + offset) % cuda_upload_slots.size();
       auto &slot = cuda_upload_slots[index];
-      const bool rebind = slot.resource &&
-          (slot.context != frame->payload.cuda_nv12.context || slot.capacity < packed_size);
+      const bool has_resource = slot.resource != nullptr || slot.p010_resource != nullptr;
+      const bool rebind = has_resource &&
+          (slot.context != frame_context || slot.capacity < packed_size ||
+           slot.resource_is_p010 != is_p010);
       if (IsCudaSlotAvailable(slot) && (!rebind || RetireCudaRegistration(slot))) {
         selected_index = index;
         break;
@@ -893,8 +1162,12 @@ struct OpenGlVideoRenderer::Impl {
     }
 
     CudaUploadSlot &slot = cuda_upload_slots[selected_index];
-    if (!PrepareCudaSlot(slot, packed_size, frame) ||
-        UploadCudaFrameToOpenGlBuffer(slot.resource, frame) != 0) {
+    const bool prepared = PrepareCudaSlot(slot, packed_size, frame, is_p010);
+    const int upload_rc =
+        !prepared ? -1
+                  : (is_p010 ? UploadCudaP010ToGlBuffer(slot.p010_resource, frame)
+                             : UploadCudaFrameToOpenGlBuffer(slot.resource, frame));
+    if (upload_rc != 0) {
       DisableCudaInterop();
       return CudaUploadResult::unavailable;
     }
@@ -938,13 +1211,31 @@ struct OpenGlVideoRenderer::Impl {
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
   }
 
-  bool PrepareScaleTarget(size_t index, int width, int height) {
+  bool PrepareScaleTarget(size_t index, int width, int height, bool use_16bit) {
     gl.active_texture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, scale_textures[index]);
-    if (scale_sizes[index] != std::pair{width, height}) {
+    const bool want_16bit = use_16bit && r16_texture_supported && !is_gles;
+    if (scale_sizes[index] != std::pair{width, height} ||
+        scale_is_16bit[index] != want_16bit) {
+      if (want_16bit) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16, width, height, 0, GL_RGBA,
+                     GL_UNSIGNED_SHORT, nullptr);
+        gl.framebuffer_texture_2d(framebuffer_target, GL_COLOR_ATTACHMENT0,
+                                  GL_TEXTURE_2D, scale_textures[index], 0);
+        if (gl.check_framebuffer_status(framebuffer_target) ==
+                GL_FRAMEBUFFER_COMPLETE &&
+            glGetError() == GL_NO_ERROR) {
+          scale_sizes[index] = {width, height};
+          scale_is_16bit[index] = true;
+          return true;
+        }
+        while (glGetError() != GL_NO_ERROR) {
+        }
+      }
       glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA,
                    GL_UNSIGNED_BYTE, nullptr);
       scale_sizes[index] = {width, height};
+      scale_is_16bit[index] = false;
     }
     gl.framebuffer_texture_2d(framebuffer_target, GL_COLOR_ATTACHMENT0,
                               GL_TEXTURE_2D, scale_textures[index], 0);
@@ -958,11 +1249,15 @@ struct OpenGlVideoRenderer::Impl {
     // A collapsing window can briefly present 4K video at e.g. 9 x 5.
     // Use the final linear draw instead of reallocating both intermediate
     // textures for every reduction pass on every incoming frame.
-    if (!scaling_available || std::max(output_width, output_height) <= 64) {
+    if (!scaling_available || (std::max)(output_width, output_height) <= 64) {
       return false;
     }
+    const bool use_16bit_scale =
+        r16_texture_supported && !is_gles &&
+        (uploaded_is_10bit || uploaded_color.IsHdr());
     if (scaled_sequence == uploaded_sequence &&
-        scale_sizes[1] == std::pair{output_width, output_height}) {
+        scale_sizes[1] == std::pair{output_width, output_height} &&
+        scale_is_16bit[1] == use_16bit_scale) {
       return true;
     }
 
@@ -992,15 +1287,15 @@ struct OpenGlVideoRenderer::Impl {
     bool packed = false;
     while (success && (width != output_width || height != output_height)) {
       // Bound shader work without truncating the filter for very small windows.
-      const int next_width = std::max(output_width, (width + 3) / 4);
-      const int next_height = std::max(output_height, (height + 3) / 4);
-      if (!PrepareScaleTarget(0, next_width, height)) {
+      const int next_width = (std::max)(output_width, (width + 3) / 4);
+      const int next_height = (std::max)(output_height, (height + 3) / 4);
+      if (!PrepareScaleTarget(0, next_width, height, use_16bit_scale)) {
         success = false;
         break;
       }
       DrawVideo(y, uv, width, height, next_width, height, 0, 0, next_width,
                 height, 0, true, packed, 1.0f, 0.0f);
-      if (!PrepareScaleTarget(1, next_width, next_height)) {
+      if (!PrepareScaleTarget(1, next_width, next_height, use_16bit_scale)) {
         success = false;
         break;
       }
@@ -1037,6 +1332,7 @@ struct OpenGlVideoRenderer::Impl {
     }
     scale_textures = {};
     scale_sizes = {};
+    scale_is_16bit = {};
     scaled_sequence = 0;
   }
 
@@ -1045,6 +1341,10 @@ struct OpenGlVideoRenderer::Impl {
     vertex_buffer = 0;
     vertex_array = 0;
     modern_gl = false;
+    is_gles = false;
+    r16_texture_supported = false;
+    r16_texture_supported_atomic.store(false, std::memory_order_release);
+    receiving_hdr_atomic.store(false, std::memory_order_release);
     y_texture = 0;
     uv_texture = 0;
     position_location = -1;
@@ -1061,6 +1361,10 @@ struct OpenGlVideoRenderer::Impl {
     rgb_video_location = -1;
     full_range_location = -1;
     bt709_location = -1;
+    color_matrix_location = -1;
+    color_transfer_location = -1;
+    is_10bit_location = -1;
+    content_peak_nits_location = -1;
     upscale_sharpness_location = -1;
 #if defined(_WIN32)
     displayed_d3d_texture = 0;
@@ -1072,6 +1376,7 @@ struct OpenGlVideoRenderer::Impl {
     scale_framebuffer = 0;
     scale_textures = {};
     scale_sizes = {};
+    scale_is_16bit = {};
     scaled_sequence = 0;
     scaling_available = false;
     logged_render_size = {};
@@ -1079,6 +1384,7 @@ struct OpenGlVideoRenderer::Impl {
     texture_height = 0;
     cpu_texture_width = 0;
     cpu_texture_height = 0;
+    cpu_texture_is_10bit = false;
     pixel_unpack_buffer_available = false;
     unpack_subimage_available = false;
     map_buffer_range_available = false;
@@ -1087,8 +1393,9 @@ struct OpenGlVideoRenderer::Impl {
     cpu_pbos = {};
     next_cpu_pbo = 0;
     uploaded_sequence = 0;
-    uploaded_full_range = false;
-    uploaded_bt709 = false;
+    uploaded_color = {};
+    uploaded_is_10bit = false;
+    uploaded_source_is_hdr = false;
 #if CROSSDESK_OPENGL_CUDA_INTEROP
     displayed_cuda_upload_slot = kCudaUploadSlotCount;
 #endif
@@ -1128,6 +1435,7 @@ bool OpenGlVideoRenderer::Setup() {
   }
   // Slint may fall back from GLES to a desktop core context. In that context
   // VAO 0, legacy luminance textures and legacy shader inputs are not usable.
+  impl_->is_gles = is_gles;
   impl_->modern_gl = major >= 3;
   if (impl_->modern_gl && !impl_->gl.LoadVertexArrayFunctions()) {
     LOG_WARN("OpenGL NV12 underlay unavailable: vertex array functions missing");
@@ -1135,6 +1443,30 @@ bool OpenGlVideoRenderer::Setup() {
   }
   const auto *extensions = major < 3
       ? reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS)) : nullptr;
+  bool r16_supported = !is_gles && impl_->modern_gl;
+  if (!r16_supported && is_gles) {
+    if (major >= 3) {
+      PFNGLGETSTRINGIPROC get_stringi = nullptr;
+      if (LoadOpenGlFunction(&get_stringi, "glGetStringi") && get_stringi) {
+        GLint ext_count = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &ext_count);
+        for (GLint i = 0; i < ext_count; ++i) {
+          const auto *ext = reinterpret_cast<const char *>(
+              get_stringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+          if (ext && std::strcmp(ext, "GL_EXT_texture_norm16") == 0) {
+            r16_supported = true;
+            break;
+          }
+        }
+      }
+    } else if (extensions &&
+               HasOpenGlExtension(extensions, "GL_EXT_texture_norm16")) {
+      r16_supported = true;
+    }
+  }
+  impl_->r16_texture_supported = r16_supported;
+  impl_->r16_texture_supported_atomic.store(r16_supported,
+                                            std::memory_order_release);
   impl_->pixel_unpack_buffer_available = major >= 3 ||
       (!is_gles && ((major == 2 && minor >= 1) ||
                     HasOpenGlExtension(extensions, "GL_ARB_pixel_buffer_object")));
@@ -1207,11 +1539,104 @@ uniform float packed_video;
 uniform float rgb_video;
 uniform float full_range;
 uniform float bt709;
+uniform float color_matrix;
+uniform float color_transfer;
+uniform float is_10bit;
+uniform float content_peak_nits;
 uniform float upscale_sharpness;
 uniform vec4 video_rect;
 uniform float corner_radius;
 uniform float video_enabled;
 INPUT vec2 video_texcoord;
+// ST.2084 PQ / HLG / ITU-R BT.2390 EETF SDR Tone-Mapping helpers
+// (strictly compatible with GLSL 1.10 / 1.30 / 1.50 / 100 es / 300 es).
+float pq_eotf_scalar(float pq) {
+  float n = pow(max(clamp(pq, 0.0, 1.0), 0.0), 0.012683313515655966);
+  float num = max(n - 0.8359375, 0.0);
+  float den = max(18.8515625 - 18.6875 * n, 0.000001);
+  return pow(max(num / den, 0.0), 6.277394636015326);
+}
+vec3 pq_eotf(vec3 pq) {
+  return vec3(pq_eotf_scalar(pq.r), pq_eotf_scalar(pq.g), pq_eotf_scalar(pq.b));
+}
+float pq_oetf_scalar(float lin) {
+  float y = pow(max(clamp(lin, 0.0, 1.0), 0.0), 0.1593017578125);
+  return pow(max((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 0.0),
+             78.84375);
+}
+float hlg_inv_oetf_scalar(float e) {
+  e = clamp(e, 0.0, 1.0);
+  if (e <= 0.5) return (e * e) / 3.0;
+  return (exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+}
+vec3 hlg_to_linear_nits(vec3 hlg) {
+  vec3 lin = vec3(hlg_inv_oetf_scalar(hlg.r),
+                  hlg_inv_oetf_scalar(hlg.g),
+                  hlg_inv_oetf_scalar(hlg.b));
+  float ys = dot(lin, vec3(0.2627, 0.6780, 0.0593));
+  float ootf = 1000.0 * pow(max(ys, 0.000001), 0.2);
+  return lin * ootf;
+}
+float bt2390_eetf(float e_pq, float src_peak, float dst_peak) {
+  if (src_peak <= dst_peak + 1.0) return clamp(e_pq, 0.0, 1.0);
+  float e_src_max = max(pq_oetf_scalar(src_peak / 10000.0), 0.00001);
+  float e_dst_max = pq_oetf_scalar(dst_peak / 10000.0);
+  float e1 = clamp(e_pq / e_src_max, 0.0, 1.0);
+  float max_lum = clamp(e_dst_max / e_src_max, 0.01, 1.0);
+  float ks = 1.5 * max_lum - 0.5;
+  float e2 = e1;
+  if (e1 > ks && ks < 1.0) {
+    float span = max(1.0 - ks, 0.00001);
+    float b = clamp((e1 - ks) / span, 0.0, 1.0);
+    float b2 = b * b;
+    float b3 = b2 * b;
+    float h00 = 2.0 * b3 - 3.0 * b2 + 1.0;
+    float h10 = b3 - 2.0 * b2 + b;
+    float h01 = -2.0 * b3 + 3.0 * b2;
+    e2 = h00 * ks + h10 * span + h01 * max_lum;
+  }
+  return clamp(e2 * e_src_max, 0.0, e_dst_max);
+}
+vec3 bt2020_to_bt709(vec3 c) {
+  vec3 rgb709 = vec3(
+      dot(c, vec3( 1.6604910, -0.5876411, -0.0728499)),
+      dot(c, vec3(-0.1245505,  1.1328999, -0.0083494)),
+      dot(c, vec3(-0.0181508, -0.1005789,  1.1187297)));
+  float lowest = min(rgb709.r, min(rgb709.g, rgb709.b));
+  if (lowest < 0.0) {
+    float lum = dot(rgb709, vec3(0.2126, 0.7152, 0.0722));
+    if (lum <= 0.0) {
+      rgb709 = vec3(0.0);
+    } else {
+      float scale = lum / (lum - lowest);
+      rgb709 = mix(vec3(lum), rgb709, scale);
+    }
+  }
+  return clamp(rgb709, 0.0, 1.0);
+}
+vec3 linear_to_srgb(vec3 lin) {
+  lin = clamp(lin, 0.0, 1.0);
+  vec3 lo = 12.92 * lin;
+  vec3 hi = 1.055 * pow(max(lin, vec3(0.0031308)), vec3(1.0 / 2.4)) - vec3(0.055);
+  return mix(lo, hi, step(vec3(0.0031308), lin));
+}
+vec3 map_linear_2020_nits_to_sdr_srgb(vec3 rgb_nits, float src_peak) {
+  float dst_peak = 203.0;
+  rgb_nits = max(rgb_nits, vec3(0.0));
+  float clamped_src = clamp(src_peak, dst_peak, 10000.0);
+  float max_c = max(rgb_nits.r, max(rgb_nits.g, rgb_nits.b));
+  vec3 mapped_nits = rgb_nits;
+  if (max_c > 0.00001 && clamped_src > dst_peak + 1.0) {
+    float pq_max = pq_oetf_scalar(max_c / 10000.0);
+    float pq_mapped = bt2390_eetf(pq_max, clamped_src, dst_peak);
+    float mapped_max_nits = pq_eotf_scalar(pq_mapped) * 10000.0;
+    mapped_nits = min(rgb_nits * (mapped_max_nits / max_c), vec3(dst_peak));
+  } else {
+    mapped_nits = min(rgb_nits, vec3(dst_peak));
+  }
+  vec3 lin709 = bt2020_to_bt709(mapped_nits / dst_peak);
+  return linear_to_srgb(lin709);
+}
 // A separable Lanczos-2 low-pass filter. Each pass reduces by at most 4x,
 // so 16 taps cover its complete support even for non-integer scale ratios.
 float lanczos2(float x) {
@@ -1361,12 +1786,29 @@ void main() {
       rgb = sample_color;
     } else {
       float y = sample_color.x;
-      vec2 uv = sample_color.yz - vec2(128.0 / 255.0);
-      if (full_range < 0.5) {
-        y = (y - 16.0 / 255.0) * (255.0 / 219.0);
-        uv *= 255.0 / 224.0;
+      vec2 uv;
+      if (is_10bit > 0.5) {
+        uv = sample_color.yz - vec2(32768.0 / 65535.0);
+        if (full_range < 0.5) {
+          y = (y - 4096.0 / 65535.0) * (65535.0 / 56064.0);
+          uv *= 65535.0 / 57344.0;
+        } else {
+          y *= 65535.0 / 65472.0;
+          uv *= 65535.0 / 65472.0;
+        }
+      } else {
+        uv = sample_color.yz - vec2(128.0 / 255.0);
+        if (full_range < 0.5) {
+          y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+          uv *= 255.0 / 224.0;
+        }
       }
-      if (bt709 > 0.5) {
+      if (color_matrix > 1.5) {
+        rgb = clamp(vec3(y + 1.4746 * uv.y,
+                         y - 0.164553 * uv.x - 0.571353 * uv.y,
+                         y + 1.8814 * uv.x),
+                    0.0, 1.0);
+      } else if (color_matrix > 0.5 || bt709 > 0.5) {
         rgb = clamp(vec3(y + 1.5748 * uv.y,
                          y - 0.187324 * uv.x - 0.468124 * uv.y,
                          y + 1.8556 * uv.x),
@@ -1376,6 +1818,12 @@ void main() {
                          y - 0.344136 * uv.x - 0.714136 * uv.y,
                          y + 1.772 * uv.x),
                     0.0, 1.0);
+      }
+      if (color_transfer > 0.5) {
+        vec3 lin_nits = (color_transfer < 1.5)
+                            ? (pq_eotf(rgb) * 10000.0)
+                            : hlg_to_linear_nits(rgb);
+        rgb = map_linear_2020_nits_to_sdr_srgb(lin_nits, content_peak_nits);
       }
     }
   }
@@ -1417,7 +1865,7 @@ void main() {
   if (linked != GL_TRUE) {
     GLint log_length = 0;
     impl_->gl.get_program_iv(impl_->program, GL_INFO_LOG_LENGTH, &log_length);
-    std::string log(static_cast<size_t>(std::max(log_length, 1)), '\0');
+    std::string log(static_cast<size_t>((std::max)(log_length, 1)), '\0');
     GLsizei written = 0;
     impl_->gl.get_program_info_log(
         impl_->program, static_cast<GLsizei>(log.size()), &written, log.data());
@@ -1458,6 +1906,14 @@ void main() {
       impl_->gl.get_uniform_location(impl_->program, "full_range");
   impl_->bt709_location =
       impl_->gl.get_uniform_location(impl_->program, "bt709");
+  impl_->color_matrix_location =
+      impl_->gl.get_uniform_location(impl_->program, "color_matrix");
+  impl_->color_transfer_location =
+      impl_->gl.get_uniform_location(impl_->program, "color_transfer");
+  impl_->is_10bit_location =
+      impl_->gl.get_uniform_location(impl_->program, "is_10bit");
+  impl_->content_peak_nits_location =
+      impl_->gl.get_uniform_location(impl_->program, "content_peak_nits");
   impl_->upscale_sharpness_location =
       impl_->gl.get_uniform_location(impl_->program, "upscale_sharpness");
   if (impl_->position_location < 0 || impl_->texcoord_location < 0 ||
@@ -1467,7 +1923,10 @@ void main() {
       impl_->video_enabled_location < 0 || impl_->source_size_location < 0 ||
       impl_->filter_direction_location < 0 || impl_->packed_video_location < 0 ||
       impl_->rgb_video_location < 0 || impl_->full_range_location < 0 ||
-      impl_->bt709_location < 0 || impl_->upscale_sharpness_location < 0) {
+      impl_->bt709_location < 0 || impl_->color_matrix_location < 0 ||
+      impl_->color_transfer_location < 0 || impl_->is_10bit_location < 0 ||
+      impl_->content_peak_nits_location < 0 ||
+      impl_->upscale_sharpness_location < 0) {
     LOG_ERROR("OpenGL NV12 program is missing required shader bindings");
     impl_->gl.delete_program(impl_->program);
     impl_->ResetGlHandles();
@@ -1563,12 +2022,12 @@ void main() {
   if (!is_gles && (major > 3 || (major == 3 && minor >= 2))) {
     glGetIntegerv(GL_CONTEXT_PROFILE_MASK, &profile);
   }
-  LOG_INFO("OpenGL NV12 underlay initialized ({}), vendor={}, renderer={}, "
-           "profile={}, textures={}, vao={}",
+  LOG_INFO("OpenGL NV12/P010 underlay initialized ({}), vendor={}, renderer={}, "
+           "profile={}, textures={}, r16={}, vao={}",
            version ? version : "unknown OpenGL version",
            vendor ? vendor : "unknown", renderer ? renderer : "unknown",
            profile, impl_->modern_gl ? "R/RG" : "luminance",
-           impl_->vertex_array);
+           impl_->r16_texture_supported, impl_->vertex_array);
   return true;
 }
 
@@ -1898,6 +2357,34 @@ void OpenGlVideoRenderer::SetLowLatencyMode(bool enabled) {
 #endif
 }
 
+bool OpenGlVideoRenderer::IsLocalDisplayHdrCapable() const {
+#if defined(_WIN32)
+  if (impl_->d3d11_flip) {
+    return impl_->d3d11_flip->IsLocalDisplayHdrCapable();
+  }
+  return D3D11FlipVideoRenderer::QueryLocalDisplayHdrCapable(impl_->swap_window);
+#else
+  return false;
+#endif
+}
+
+bool OpenGlVideoRenderer::IsHdrOutputActive() const {
+#if defined(_WIN32)
+  return impl_->d3d11_flip && impl_->d3d11_flip->IsHdrOutputActive();
+#else
+  return false;
+#endif
+}
+
+bool OpenGlVideoRenderer::IsReceivingHdrContent() const {
+#if defined(_WIN32)
+  if (impl_->d3d11_flip && impl_->d3d11_flip->IsD3D11PresentationActive()) {
+    return impl_->d3d11_flip->IsReceivingHdrContent();
+  }
+#endif
+  return impl_->receiving_hdr_atomic.load(std::memory_order_acquire);
+}
+
 void OpenGlVideoRenderer::Teardown() {
   impl_->ready.store(false, std::memory_order_release);
 #if defined(_WIN32)
@@ -2041,6 +2528,7 @@ void OpenGlVideoRenderer::DiscardStream(std::string_view remote_id) {
   }
   if (impl_->frames->selected_stream == remote_id) {
     impl_->frames->selected_stream.clear();
+    impl_->receiving_hdr_atomic.store(false, std::memory_order_release);
   }
 }
 
@@ -2125,6 +2613,7 @@ OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNv12Internal(
   std::memcpy(target->bytes.data(), data, required_size);
   target->native_frame.Reset();
   target->color = color;
+  target->source_is_hdr = color.IsHdr();
   frames.Queue(*target, width, height, timing);
 #if defined(_WIN32)
   if (d3d_active) {
@@ -2194,21 +2683,33 @@ OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNativeFrame(
     return SubmitResult::dropped;
   }
 
+  const VideoColorSpace native_color = ResolveOpenGlNativeColorSpace(native);
   bool materialize = false;
 #if defined(_WIN32)
   // During D3D11 Flip DirectScanout, skip AMD #423 CPU readback completely;
   // OpenGL retains the lightweight GPU handle for instant exit redraws.
-  materialize = !d3d_accept &&
-                native->type == MiniRtcNativeVideoFrameD3D11DecodedNv12 &&
+  const bool is_d3d11_wgl_native =
+      native->type == MiniRtcNativeVideoFrameD3D11DecodedNv12 ||
+      native->type == MiniRtcNativeVideoFrameD3D11DecodedP010 ||
+      native->type == MiniRtcNativeVideoFrameD3D11P010;
+  materialize = !d3d_accept && is_d3d11_wgl_native &&
+                native->copy_to_nv12 != nullptr &&
                 impl_->d3d_cpu_fallback.load(std::memory_order_acquire);
 #endif
 #if CROSSDESK_OPENGL_CUDA_INTEROP
+  const bool is_cuda_native =
+      native->type == MiniRtcNativeVideoFrameCudaNv12 ||
+      native->type == MiniRtcNativeVideoFrameCudaP010;
+  const bool cuda_p010_needs_cpu =
+      native->type == MiniRtcNativeVideoFrameCudaP010 &&
+      !impl_->r16_texture_supported_atomic.load(std::memory_order_acquire);
   materialize |=
 #if defined(_WIN32)
       !d3d_accept &&
 #endif
-      native->type == MiniRtcNativeVideoFrameCudaNv12 &&
-      impl_->cuda_cpu_fallback.load(std::memory_order_acquire);
+      is_cuda_native && native->copy_to_nv12 != nullptr &&
+      (impl_->cuda_cpu_fallback.load(std::memory_order_acquire) ||
+       cuda_p010_needs_cpu);
 #endif
   if (materialize) {
     const size_t required_size =
@@ -2223,14 +2724,17 @@ OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNativeFrame(
       return SubmitResult::failed;
     }
     target->native_frame.Reset();
+    // copy_to_nv12 always normalizes P010 HDR to 8-bit SDR BT.601 limited.
     target->color = {};
+    target->source_is_hdr = native_color.IsHdr();
   } else {
     target->bytes.clear();
     if (target->bytes.capacity() > 0) {
       target->bytes.shrink_to_fit();
     }
     target->native_frame = NativeVideoFrameRef(native);
-    target->color = {};
+    target->color = native_color;
+    target->source_is_hdr = native_color.IsHdr();
   }
   frames.Queue(*target, static_cast<int>(native->width),
                static_cast<int>(native->height), timing);
@@ -2264,7 +2768,7 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
 #endif
   if (impl_->frames->suspended.load(std::memory_order_relaxed) ||
       target_width < minimum_extent || target_height < minimum_extent ||
-      target_height - std::max(0, top_inset_pixels) < minimum_extent) {
+      target_height - (std::max)(0, top_inset_pixels) < minimum_extent) {
     TrimIdleUploads();
     return {RenderResult::idle};
   }
@@ -2284,6 +2788,7 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
   const unsigned char *uv_data = nullptr;
   NativeVideoFrameRef active_native_frame;
   VideoColorSpace slot_color{};
+  bool slot_source_is_hdr = false;
   VideoLatencyFrame timing;
   {
     std::lock_guard lock(impl_->frames->mutex);
@@ -2296,6 +2801,7 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       source_height = selected.height;
       active_native_frame = selected.native_frame;
       slot_color = selected.color;
+      slot_source_is_hdr = selected.source_is_hdr;
       timing = selected.timing;
       if (!selected.bytes.empty()) {
         const size_t y_size = static_cast<size_t>(source_width) * source_height;
@@ -2392,58 +2898,76 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
     GLuint d3d_texture = 0;
 #endif
     bool use_pixel_unpack_buffer = false;
-    bool source_full_range = slot_color.full_range;
-    bool source_bt709 = slot_color.bt709;
+    bool upload_is_10bit = false;
+    VideoColorSpace source_color = slot_color;
+    bool source_is_hdr = slot_source_is_hdr || slot_color.IsHdr();
     size_t cuda_upload_slot = 0;
     std::vector<unsigned char> cpu_fallback;
     if (const MiniRtcNativeVideoFrame *native = active_native_frame.Get()) {
+      const VideoColorSpace native_color = ResolveOpenGlNativeColorSpace(native);
+      source_is_hdr = native_color.IsHdr();
       if (native->type == MiniRtcNativeVideoFrameCpuNv12 &&
           native->payload.cpu_nv12.y_stride == native->width &&
           native->payload.cpu_nv12.uv_stride == native->width) {
         y_data = native->payload.cpu_nv12.y_plane;
         uv_data = native->payload.cpu_nv12.uv_plane;
-        ResolveOpenGlNativeColor(native, &source_full_range, &source_bt709);
+        source_color = native_color;
 #if defined(_WIN32)
-      } else if (native->type == MiniRtcNativeVideoFrameD3D11DecodedNv12 &&
+      } else if ((native->type == MiniRtcNativeVideoFrameD3D11DecodedNv12 ||
+                  native->type == MiniRtcNativeVideoFrameD3D11DecodedP010 ||
+                  native->type == MiniRtcNativeVideoFrameD3D11P010) &&
                  !impl_->d3d_cpu_fallback.load(std::memory_order_acquire)) {
         impl_->gl.active_texture(GL_TEXTURE0);
-        MiniRtcNativeVideoFrame normalized_native = *native;
-        bool resolved_full_range = false;
-        bool resolved_bt709 = false;
-        ResolveOpenGlNativeColor(native, &resolved_full_range, &resolved_bt709);
-        if (resolved_full_range) {
-          normalized_native.payload.d3d11_decoded_nv12.full_range = 1;
+        if (native->type == MiniRtcNativeVideoFrameD3D11DecodedNv12) {
+          MiniRtcNativeVideoFrame normalized_native = *native;
+          if (native_color.full_range) {
+            normalized_native.payload.d3d11_decoded_nv12.full_range = 1;
+          }
+          if (native_color.bt709) {
+            normalized_native.payload.d3d11_decoded_nv12.bt709 = 1;
+          }
+          d3d_texture = impl_->d3d_video.Convert(normalized_native);
+        } else {
+          // D3D11OpenGlVideo runs HLSL BT.2020 PQ/HLG -> BT.2390 -> sRGB
+          // tone-mapping into BGRA8 for WGL presentation.
+          d3d_texture = impl_->d3d_video.Convert(*native);
         }
-        if (resolved_bt709) {
-          normalized_native.payload.d3d11_decoded_nv12.bt709 = 1;
-        }
-        d3d_texture = impl_->d3d_video.Convert(normalized_native);
         if (d3d_texture) {
-          if (!impl_->displayed_d3d_texture)
-            LOG_INFO("Rendering native D3D11 decoder textures through WGL");
+          if (!impl_->displayed_d3d_texture) {
+            LOG_INFO("Rendering native D3D11 {} textures through WGL",
+                     native->type == MiniRtcNativeVideoFrameD3D11DecodedNv12
+                         ? "NV12"
+                         : "P010");
+          }
 #if CROSSDESK_OPENGL_CUDA_INTEROP
           impl_->displayed_cuda_upload_slot = kCudaUploadSlotCount;
 #endif
+          // Output texture is already BGRA8 sRGB; skip shader YUV/HDR pass.
+          source_color = {};
+          upload_is_10bit = false;
           should_upload = false;
         } else {
           impl_->d3d_cpu_fallback.store(true, std::memory_order_release);
           LOG_WARN("D3D11/OpenGL interop unavailable; using CPU fallback");
         }
 #endif
-      } else if (native->type == MiniRtcNativeVideoFrameCudaNv12) {
+      } else if (native->type == MiniRtcNativeVideoFrameCudaNv12 ||
+                 native->type == MiniRtcNativeVideoFrameCudaP010) {
 #if CROSSDESK_OPENGL_CUDA_INTEROP
         const auto cuda_result = impl_->CopyCudaFrameToUploadBuffer(
             active_native_frame, &cuda_upload_slot);
         use_pixel_unpack_buffer =
             cuda_result == OpenGlVideoRenderer::Impl::CudaUploadResult::ready;
         if (use_pixel_unpack_buffer) {
-          ResolveOpenGlNativeColor(native, &source_full_range, &source_bt709);
+          source_color = native_color;
+          upload_is_10bit = (native->type == MiniRtcNativeVideoFrameCudaP010);
         }
         upload_deferred =
             cuda_result == OpenGlVideoRenderer::Impl::CudaUploadResult::busy;
         should_upload = !upload_deferred;
         if (use_pixel_unpack_buffer && !impl_->cuda_native_logged) {
-          LOG_INFO("Native NV12 using asynchronous CUDA/OpenGL ring");
+          LOG_INFO("Native {} using asynchronous CUDA/OpenGL ring",
+                   upload_is_10bit ? "P010" : "NV12");
           impl_->cuda_native_logged = true;
         }
         if (should_upload && !use_pixel_unpack_buffer &&
@@ -2461,9 +2985,10 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
                                  cpu_fallback.size()) == 0) {
           y_data = cpu_fallback.data();
           uv_data = cpu_fallback.data() + y_size;
-          // copy_to_nv12 always normalizes to standard BT.601 limited range.
-          source_full_range = false;
-          source_bt709 = false;
+          // copy_to_nv12 always normalizes (and tone-maps P010 HDR) to
+          // standard 8-bit SDR BT.601 limited range.
+          source_color = {};
+          upload_is_10bit = false;
         } else {
           upload_succeeded = false;
         }
@@ -2505,50 +3030,68 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       }
       int uploaded_texture_width = impl_->cpu_texture_width;
       int uploaded_texture_height = impl_->cpu_texture_height;
+      bool uploaded_texture_is_10bit = impl_->cpu_texture_is_10bit;
 #if CROSSDESK_OPENGL_CUDA_INTEROP
       if (use_pixel_unpack_buffer) {
         uploaded_texture_width =
             impl_->cuda_upload_slots[cuda_upload_slot].texture_width;
         uploaded_texture_height =
             impl_->cuda_upload_slots[cuda_upload_slot].texture_height;
+        uploaded_texture_is_10bit =
+            impl_->cuda_upload_slots[cuda_upload_slot].texture_is_10bit;
       }
 #endif
-      const auto issue_nv12_upload = [&](const void *y_src, const void *uv_src) {
+      const GLint y_internal_format =
+          upload_is_10bit
+              ? GL_R16
+              : (impl_->modern_gl ? GL_R8 : GL_LUMINANCE);
+      const GLenum y_pixel_format =
+          upload_is_10bit
+              ? GL_RED
+              : (impl_->modern_gl ? GL_RED : GL_LUMINANCE);
+      const GLint uv_internal_format =
+          upload_is_10bit
+              ? GL_RG16
+              : (impl_->modern_gl ? GL_RG8 : GL_LUMINANCE_ALPHA);
+      const GLenum uv_pixel_format =
+          upload_is_10bit
+              ? GL_RG
+              : (impl_->modern_gl ? GL_RG : GL_LUMINANCE_ALPHA);
+      const GLenum pixel_type =
+          upload_is_10bit ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
+      const auto issue_planar_upload = [&](const void *y_src,
+                                           const void *uv_src) {
         if (uploaded_texture_width != source_width ||
-            uploaded_texture_height != source_height) {
+            uploaded_texture_height != source_height ||
+            uploaded_texture_is_10bit != upload_is_10bit) {
           impl_->gl.active_texture(GL_TEXTURE0);
-          glTexImage2D(GL_TEXTURE_2D, 0,
-                       impl_->modern_gl ? GL_R8 : GL_LUMINANCE, source_width,
-                       source_height, 0,
-                       impl_->modern_gl ? GL_RED : GL_LUMINANCE, GL_UNSIGNED_BYTE,
-                       y_src);
+          glTexImage2D(GL_TEXTURE_2D, 0, y_internal_format, source_width,
+                       source_height, 0, y_pixel_format, pixel_type, y_src);
           impl_->gl.active_texture(GL_TEXTURE1);
-          glTexImage2D(GL_TEXTURE_2D, 0,
-                       impl_->modern_gl ? GL_RG8 : GL_LUMINANCE_ALPHA,
-                       source_width / 2, source_height / 2, 0,
-                       impl_->modern_gl ? GL_RG : GL_LUMINANCE_ALPHA,
-                       GL_UNSIGNED_BYTE, uv_src);
+          glTexImage2D(GL_TEXTURE_2D, 0, uv_internal_format, source_width / 2,
+                       source_height / 2, 0, uv_pixel_format, pixel_type,
+                       uv_src);
         } else {
           impl_->gl.active_texture(GL_TEXTURE0);
           glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, source_width, source_height,
-                          impl_->modern_gl ? GL_RED : GL_LUMINANCE,
-                          GL_UNSIGNED_BYTE, y_src);
+                          y_pixel_format, pixel_type, y_src);
           impl_->gl.active_texture(GL_TEXTURE1);
           glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, source_width / 2,
-                          source_height / 2,
-                          impl_->modern_gl ? GL_RG : GL_LUMINANCE_ALPHA,
-                          GL_UNSIGNED_BYTE, uv_src);
+                          source_height / 2, uv_pixel_format, pixel_type,
+                          uv_src);
         }
       };
 
+      const size_t y_byte_size = upload_is_10bit ? (y_size * 2U) : y_size;
       const bool bound_pbo = use_pixel_unpack_buffer || use_cpu_pbo;
       const void *y_pixels =
           bound_pbo ? nullptr : static_cast<const void *>(y_data);
       const void *uv_pixels =
           bound_pbo
-              ? reinterpret_cast<const void *>(static_cast<uintptr_t>(y_size))
+              ? reinterpret_cast<const void *>(
+                    static_cast<uintptr_t>(y_byte_size))
               : static_cast<const void *>(uv_data);
-      issue_nv12_upload(y_pixels, uv_pixels);
+      issue_planar_upload(y_pixels, uv_pixels);
       if (bound_pbo) {
         impl_->gl.bind_buffer(GL_PIXEL_UNPACK_BUFFER, 0);
       }
@@ -2561,8 +3104,8 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
         }
         impl_->ReleaseCpuPbos();
         impl_->cpu_pbo_enabled = false;
-        issue_nv12_upload(static_cast<const void *>(y_data),
-                          static_cast<const void *>(uv_data));
+        issue_planar_upload(static_cast<const void *>(y_data),
+                            static_cast<const void *>(uv_data));
         upload_error = glGetError();
       }
       upload_succeeded = upload_error == GL_NO_ERROR;
@@ -2570,19 +3113,22 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
         if (!use_pixel_unpack_buffer) {
           impl_->cpu_texture_width = source_width;
           impl_->cpu_texture_height = source_height;
+          impl_->cpu_texture_is_10bit = upload_is_10bit;
         }
 #if CROSSDESK_OPENGL_CUDA_INTEROP
         if (use_pixel_unpack_buffer) {
           auto &cuda_slot = impl_->cuda_upload_slots[cuda_upload_slot];
           cuda_slot.texture_width = source_width;
           cuda_slot.texture_height = source_height;
+          cuda_slot.texture_is_10bit = upload_is_10bit;
           impl_->displayed_cuda_upload_slot = cuda_upload_slot;
         } else {
           impl_->displayed_cuda_upload_slot = kCudaUploadSlotCount;
         }
 #endif
       } else {
-        LOG_WARN("OpenGL NV12 texture upload failed, error={}", upload_error);
+        LOG_WARN("OpenGL {} texture upload failed, error={}",
+                 upload_is_10bit ? "P010" : "NV12", upload_error);
 #if CROSSDESK_OPENGL_CUDA_INTEROP
         if (use_pixel_unpack_buffer) {
           // No draw fence will cover this failed upload. The upload handle retains its source
@@ -2601,8 +3147,9 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       impl_->texture_width = source_width;
       impl_->texture_height = source_height;
       impl_->uploaded_sequence = sequence;
-      impl_->uploaded_full_range = source_full_range;
-      impl_->uploaded_bt709 = source_bt709;
+      impl_->uploaded_color = source_color;
+      impl_->uploaded_is_10bit = upload_is_10bit;
+      impl_->uploaded_source_is_hdr = source_is_hdr;
       impl_->uploaded_timing = timing;
     }
   }
@@ -2655,6 +3202,8 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
   int video_width = target_width;
   int video_height = content_height;
   if (has_video) {
+    impl_->receiving_hdr_atomic.store(impl_->uploaded_source_is_hdr,
+                                      std::memory_order_release);
     source_width = impl_->texture_width;
     source_height = impl_->texture_height;
     sequence = impl_->uploaded_sequence;
@@ -2664,13 +3213,15 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
         static_cast<double>(target_width) / content_height;
     if (source_aspect > target_aspect) {
       video_height =
-          std::max(1, static_cast<int>(target_width / source_aspect + 0.5));
+          (std::max)(1, static_cast<int>(target_width / source_aspect + 0.5));
       video_y = content_y + (content_height - video_height) / 2;
     } else {
       video_width =
-          std::max(1, static_cast<int>(content_height * source_aspect + 0.5));
+          (std::max)(1, static_cast<int>(content_height * source_aspect + 0.5));
       video_x = (target_width - video_width) / 2;
     }
+  } else if (!current_texture) {
+    impl_->receiving_hdr_atomic.store(false, std::memory_order_release);
   }
 
   while (glGetError() != GL_NO_ERROR) {
@@ -2696,9 +3247,17 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
   impl_->gl.uniform_1f(impl_->rgb_video_location, 0.0f);
 #endif
   impl_->gl.uniform_1f(impl_->full_range_location,
-                       impl_->uploaded_full_range ? 1.0f : 0.0f);
+                       impl_->uploaded_color.full_range ? 1.0f : 0.0f);
   impl_->gl.uniform_1f(impl_->bt709_location,
-                       impl_->uploaded_bt709 ? 1.0f : 0.0f);
+                       impl_->uploaded_color.bt709 ? 1.0f : 0.0f);
+  impl_->gl.uniform_1f(impl_->color_matrix_location,
+                       EncodeColorMatrixUniform(impl_->uploaded_color));
+  impl_->gl.uniform_1f(impl_->color_transfer_location,
+                       EncodeColorTransferUniform(impl_->uploaded_color));
+  impl_->gl.uniform_1f(impl_->is_10bit_location,
+                       impl_->uploaded_is_10bit ? 1.0f : 0.0f);
+  impl_->gl.uniform_1f(impl_->content_peak_nits_location,
+                       ResolveContentPeakNits(impl_->uploaded_color));
   impl_->gl.uniform_1i(impl_->y_texture_location, 0);
   impl_->gl.uniform_1i(impl_->uv_texture_location, 1);
   impl_->gl.bind_buffer(GL_ARRAY_BUFFER, impl_->vertex_buffer);
@@ -2720,7 +3279,7 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
   float upscale_sharpness = 0.0f;
   if (has_video && !downscaled &&
       (video_width > source_width || video_height > source_height)) {
-    const float enlargement = std::min(
+    const float enlargement = (std::min)(
         static_cast<float>(video_width) / static_cast<float>(source_width),
         static_cast<float>(video_height) / static_cast<float>(source_height));
     if (enlargement > 1.001f) {
@@ -2738,7 +3297,7 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       displayed_uv_texture, downscaled ? video_width : source_width,
       downscaled ? video_height : source_height, target_width, target_height,
       video_x, video_y, video_width, video_height,
-      std::clamp(corner_radius_pixels, 0, std::min(target_width, target_height) / 2),
+      std::clamp(corner_radius_pixels, 0, (std::min)(target_width, target_height) / 2),
       has_video, downscaled, 0.0f, 0.0f, upscale_sharpness);
   const std::array<int, 4> render_size{
       source_width, source_height, video_width, video_height};

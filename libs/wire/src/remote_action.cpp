@@ -168,6 +168,9 @@ void ResetHostInfo(HostInfo& info) {
   info.supports_hevc_444_encode = false;
   info.supports_hevc_444_decode = false;
   info.supports_auto_match_resolution = false;
+  info.supports_hdr10_encode = false;
+  info.supports_hdr10_decode = false;
+  info.host_display_hdr_active = false;
   info.supports_remote_dpi = false;
   info.remote_update_supported = false;
   info.remote_update_silent_capable = false;
@@ -592,6 +595,23 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
       if (action.vs.chroma_444) {
         object["video_settings"]["chroma_444"] = true;
       }
+      if (action.vs.hdr_10bit) {
+        object["video_settings"]["hdr_10bit"] = true;
+      }
+      if (action.type == ControlType::video_settings_status &&
+          action.vs.hdr_reason[0] != '\0') {
+        std::size_t raw_len = 0;
+        while (raw_len < sizeof(action.vs.hdr_reason) &&
+               action.vs.hdr_reason[raw_len] != '\0') {
+          ++raw_len;
+        }
+        const std::string bounded = BoundedUtf8String(
+            std::string(action.vs.hdr_reason, raw_len),
+            sizeof(action.vs.hdr_reason) - 1);
+        if (!bounded.empty()) {
+          object["video_settings"]["hdr_reason"] = bounded;
+        }
+      }
       break;
     case ControlType::audio_capture:
       object["audio_capture"] = action.a;
@@ -912,6 +932,12 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
         object["host_info"]["supports_hevc_444_decode"] = true;
       if (action.i.supports_auto_match_resolution)
         object["host_info"]["supports_auto_match_resolution"] = true;
+      if (action.i.supports_hdr10_encode)
+        object["host_info"]["supports_hdr10_encode"] = true;
+      if (action.i.supports_hdr10_decode)
+        object["host_info"]["supports_hdr10_decode"] = true;
+      if (action.i.host_display_hdr_active)
+        object["host_info"]["host_display_hdr_active"] = true;
       if (action.i.supports_remote_dpi)
         object["host_info"]["supports_remote_dpi"] = true;
       if (action.i.remote_update_supported)
@@ -1208,9 +1234,10 @@ bool RemoteAction::FromJson(const std::string& json_string,
           const auto value = settings.at(field).get<int64_t>();
           if (value < 0 || value > kVideoFrameRates.back()) return false;
         }
-        output.vs = {settings.at("quality").get<int>(),
-                     settings.at("frame_rate").get<int>(),
-                     settings.at("preference").get<int>(), 0, false, false};
+        output.vs = {};
+        output.vs.quality = settings.at("quality").get<int>();
+        output.vs.frame_rate = settings.at("frame_rate").get<int>();
+        output.vs.preference = settings.at("preference").get<int>();
         if (!ValidVideoSettings(output.vs)) return false;
         const auto& request_id = settings.at("request_id");
         if (!request_id.is_number_integer() || request_id.get<int64_t>() < 0 ||
@@ -1219,6 +1246,15 @@ bool RemoteAction::FromJson(const std::string& json_string,
         output.vs.request_id = request_id.get<uint32_t>();
         output.vs.accepted = settings.value("accepted", false);
         output.vs.chroma_444 = settings.value("chroma_444", json{}) == true;
+        output.vs.hdr_10bit = settings.value("hdr_10bit", json{}) == true;
+        if (const auto reason_it = settings.find("hdr_reason");
+            reason_it != settings.end() && reason_it->is_string()) {
+          const auto& reason = reason_it->get_ref<const std::string&>();
+          if (reason.size() <= 4096) {
+            CopyBoundedUtf8(output.vs.hdr_reason, sizeof(output.vs.hdr_reason),
+                            reason);
+          }
+        }
         break;
       }
       case ControlType::audio_capture:
@@ -1897,6 +1933,12 @@ bool RemoteAction::FromJson(const std::string& json_string,
             host_info_object.value("supports_hevc_444_decode", json{}) == true;
         output.i.supports_auto_match_resolution =
             host_info_object.value("supports_auto_match_resolution", json{}) == true;
+        output.i.supports_hdr10_encode =
+            host_info_object.value("supports_hdr10_encode", json{}) == true;
+        output.i.supports_hdr10_decode =
+            host_info_object.value("supports_hdr10_decode", json{}) == true;
+        output.i.host_display_hdr_active =
+            host_info_object.value("host_display_hdr_active", json{}) == true;
         output.i.supports_remote_dpi =
             host_info_object.value("supports_remote_dpi", json{}) == true;
         output.i.remote_update_supported =

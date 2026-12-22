@@ -82,6 +82,23 @@ class ScreenCapturer {
     return false;
   }
   virtual void ClearAdaptiveVirtualDisplay() {}
+  // Enable/query 10-bit HDR GPU zero-copy passthrough (e.g. DXGI FP16 -> P010).
+  // Backends without HDR passthrough support return false and keep SDR output.
+  virtual bool SetHdrPassthroughEnabled(bool enabled) {
+    (void)enabled;
+    return false;
+  }
+  virtual bool IsHdrPassthroughEnabled() const { return false; }
+  // Query whether the currently selected capture display is actively in HDR
+  // mode (e.g. Windows DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020).
+  virtual bool IsCurrentDisplayHdr() const { return false; }
+  // Populate static HDR10 metadata for the currently selected display when HDR
+  // is active. Returns false when SDR or unavailable.
+  virtual bool GetCurrentDisplayHdrMetadata(
+      MiniRtcHdrMetadata* out_metadata) const {
+    (void)out_metadata;
+    return false;
+  }
 };
 }  // namespace crossdesk
 #endif

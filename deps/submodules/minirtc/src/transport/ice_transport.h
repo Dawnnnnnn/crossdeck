@@ -65,7 +65,8 @@ class IceTransport {
                            bool disable_receiver_padding_probing = false,
                            bool desktop_realtime_rate_control = true,
                            MiniRtcVideoChromaFormat video_chroma_format =
-                               MiniRtcVideoChroma420);
+                               MiniRtcVideoChroma420,
+                           bool video_hdr_10bit = false);
 
   void SetDirectPolicy(const DirectIcePolicy& policy,
                        std::function<void(MiniRtcDirectError)> error) {
@@ -118,6 +119,7 @@ class IceTransport {
   int UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rate,
                           MiniRtcVideoDegradationPreference preference);
   int UpdateVideoChromaFormat(MiniRtcVideoChromaFormat chroma_format);
+  int UpdateVideoHdrMode(bool hdr_10bit);
 
   int SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
                      const std::string& stream_name);
@@ -249,6 +251,7 @@ class IceTransport {
   MiniRtcVideoDegradationPreference video_degradation_preference_ =
       MiniRtcVideoDegradationPreferenceMaintainResolution;
   MiniRtcVideoChromaFormat video_chroma_format_ = MiniRtcVideoChroma420;
+  bool video_hdr_10bit_ = false;
 
   std::vector<std::string> video_stream_ids_;
   std::vector<std::pair<std::string, MiniRtcAudioContentType>> audio_stream_ids_;

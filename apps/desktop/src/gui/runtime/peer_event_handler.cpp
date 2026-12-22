@@ -682,6 +682,14 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
           props->remote_hevc_444_encode_supported_ = false;
           props->true_color_444_active_ = false;
           props->true_color_444_fallback_ = false;
+          props->true_color_444_switched_from_hdr_ = false;
+          props->remote_hdr10_encode_supported_ = false;
+          props->remote_host_display_hdr_active_ = false;
+          props->hdr_10bit_active_ = false;
+          props->hdr_10bit_fallback_ = false;
+          props->hdr_10bit_switched_from_444_ = false;
+          props->hdr_10bit_reason_.clear();
+          props->receiving_hdr_10bit_frame_.store(false, std::memory_order_relaxed);
         }
         {
           std::lock_guard lock(props->display_resolution_mutex_);
@@ -1008,6 +1016,13 @@ nlohmann::json GuiRuntime::BuildHostInformation(bool advertise_trust,
   const bool caps_ok = (MiniRtcQueryVideoCapabilities(&video_caps) == 0);
   action.i.supports_hevc_444_encode = caps_ok && video_caps.hevc_444_hw_encode;
   action.i.supports_hevc_444_decode = caps_ok && video_caps.hevc_444_hw_decode;
+  action.i.supports_hdr10_encode =
+      caps_ok && params_.hardware_acceleration &&
+      (video_caps.hevc_10bit_hw_encode || video_caps.av1_10bit_hw_encode);
+  action.i.supports_hdr10_decode =
+      caps_ok &&
+      (video_caps.hevc_10bit_hw_decode || video_caps.av1_10bit_hw_decode);
+  action.i.host_display_hdr_active = QueryHostDisplayHdrActive();
   action.i.supports_auto_match_resolution =
       !unattended_host_ && UserSessionFeaturesAvailable();
   action.i.supports_remote_dpi =

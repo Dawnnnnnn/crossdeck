@@ -122,6 +122,12 @@ public:
   void UpdateDirectScanoutStatsOverlay(
       const VideoRenderer::DirectScanoutStatsOverlay& overlay);
 
+  // Local display HDR capability and live HDR presentation status forwarded
+  // from the underlying native video renderer.
+  bool IsLocalDisplayHdrCapable() const;
+  bool IsHdrOutputActive() const;
+  bool IsReceivingHdrContent() const;
+
   PresentResult Present(const Frame& frame);
   void Detach();
 

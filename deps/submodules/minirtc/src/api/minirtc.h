@@ -341,6 +341,35 @@ MINIRTC_API int MiniRtcUpdateVideoChromaFormat(
     MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size,
     MiniRtcVideoChromaFormat chroma_format);
 
+/**
+ * @brief Enable or disable HDR 10-bit (BT.2020 + PQ ST.2084, 4:2:0) video
+ * encoding across the peer's default preference and all active sessions.
+ *
+ * Enabling HDR 10-bit automatically resets chroma subsampling to 4:2:0
+ * (mutually exclusive with 4:4:4), triggers a clean encoder rebuild when
+ * needed, and requests a fresh IDR keyframe.
+ *
+ * @return 0 on success, -1 for an invalid peer.
+ */
+MINIRTC_API int MiniRtcUpdateVideoHdrMode(MiniRtcPeerPtr* peer_ptr,
+                                          bool hdr_10bit);
+
+/**
+ * @brief Enable or disable HDR 10-bit video encoding for one connected peer
+ * (or default preference + all active peers when remote_id is NULL and
+ * remote_id_size is 0).
+ *
+ * Enabling HDR 10-bit automatically resets chroma subsampling to 4:2:0
+ * (mutually exclusive with 4:4:4), triggers a clean encoder rebuild when
+ * needed, and requests a fresh IDR keyframe.
+ *
+ * @return 0 on success, -1 for invalid arguments, unknown peer, or unsupported transport.
+ */
+MINIRTC_API int MiniRtcUpdateVideoHdrModeForPeer(MiniRtcPeerPtr* peer_ptr,
+                                                 const char* remote_id,
+                                                 size_t remote_id_size,
+                                                 bool hdr_10bit);
+
 /** Set the combined video bandwidth budget for one peer, including FEC/RTX.
  * 0 removes the limit; otherwise accepts [1, 100000000] bits per second.
  * Congestion control may allocate less. This is a sustained video target,

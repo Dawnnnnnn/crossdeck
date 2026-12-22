@@ -31,6 +31,14 @@ class VideoToolboxDecoder : public MediaCodec {
   // 4:4:4 (RExt) decompression to a Metal-compatible pixel format.
   static bool IsHardwareHevc444DecodeSupported();
 
+  // Returns true when VideoToolbox confirms hardware-accelerated HEVC Main10
+  // (10-bit 4:2:0) decompression to a Metal-compatible 'x420'/'xf20' format.
+  static bool IsHardwareHevc10BitDecodeSupported();
+
+  // Returns true when VideoToolbox confirms hardware-accelerated AV1 10-bit
+  // decompression (macOS 14+ Apple Silicon M3+ / iOS 17+ A17 Pro+).
+  static bool IsHardwareAv1_10BitDecodeSupported();
+
  private:
   class Impl;
   std::shared_ptr<Impl> impl_;

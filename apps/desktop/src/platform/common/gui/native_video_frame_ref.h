@@ -7,6 +7,9 @@
 #ifndef _NATIVE_VIDEO_FRAME_REF_H_
 #define _NATIVE_VIDEO_FRAME_REF_H_
 
+#include <algorithm>
+#include <cstddef>
+#include <cstring>
 #include <limits>
 #include <utility>
 
@@ -19,9 +22,16 @@ public:
   NativeVideoFrameRef() = default;
 
   explicit NativeVideoFrameRef(const MiniRtcNativeVideoFrame *frame) {
-    if (frame && frame->owner && frame->retain && frame->release) {
-      frame_ = *frame;
-      frame_.struct_size = sizeof(frame_);
+    constexpr uint32_t kMinStructSize = static_cast<uint32_t>(
+        offsetof(MiniRtcNativeVideoFrame, copy_to_nv12) +
+        sizeof(MiniRtcNativeVideoFrame::copy_to_nv12));
+    if (frame && frame->struct_size >= kMinStructSize && frame->owner &&
+        frame->retain && frame->release) {
+      frame_ = {};
+      const size_t copy_size =
+          (std::min)(static_cast<size_t>(frame->struct_size), sizeof(frame_));
+      std::memcpy(&frame_, frame, copy_size);
+      frame_.struct_size = static_cast<uint32_t>(copy_size);
       frame_.retain(frame_.owner);
       valid_ = true;
     }
@@ -65,13 +75,18 @@ private:
 
 inline const MiniRtcNativeVideoFrame *GetOpenGlNativeFrame(
     const MiniRtcNativeVideoFrame &frame) {
+  constexpr uint32_t kMinStructSize = static_cast<uint32_t>(
+      offsetof(MiniRtcNativeVideoFrame, copy_to_nv12) +
+      sizeof(MiniRtcNativeVideoFrame::copy_to_nv12));
   const MiniRtcNativeVideoFrame *native = &frame;
-  if (native->struct_size < static_cast<uint32_t>(sizeof(MiniRtcNativeVideoFrame)) ||
+  if (native->struct_size < kMinStructSize ||
       !native->owner || !native->retain || !native->release ||
       !native->copy_to_nv12 || native->width == 0 || native->height == 0 ||
       (native->width & 1U) != 0 || (native->height & 1U) != 0 ||
-      native->width > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
-      native->height > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+      native->width >
+          static_cast<uint32_t>((std::numeric_limits<int>::max)()) ||
+      native->height >
+          static_cast<uint32_t>((std::numeric_limits<int>::max)())) {
     return nullptr;
   }
   if (native->type == MiniRtcNativeVideoFrameCpuNv12) {
@@ -91,9 +106,30 @@ inline const MiniRtcNativeVideoFrame *GetOpenGlNativeFrame(
                ? native
                : nullptr;
   }
+  if (native->type == MiniRtcNativeVideoFrameCudaP010) {
+    const uint64_t min_stride = static_cast<uint64_t>(native->width) * 2ULL;
+    return native->payload.cuda_p010.y_device_pointer != 0 &&
+                   native->payload.cuda_p010.uv_device_pointer != 0 &&
+                   static_cast<uint64_t>(native->payload.cuda_p010.y_stride) >=
+                       min_stride &&
+                   static_cast<uint64_t>(native->payload.cuda_p010.uv_stride) >=
+                       min_stride &&
+                   native->payload.cuda_p010.context
+               ? native
+               : nullptr;
+  }
 #if defined(_WIN32)
   if (native->type == MiniRtcNativeVideoFrameD3D11DecodedNv12) {
     return native->payload.d3d11_decoded_nv12.texture ? native : nullptr;
+  }
+  if (native->type == MiniRtcNativeVideoFrameD3D11DecodedP010) {
+    return native->payload.d3d11_decoded_p010.texture ? native : nullptr;
+  }
+  if (native->type == MiniRtcNativeVideoFrameD3D11P010) {
+    return (native->payload.d3d11_p010.texture ||
+            native->payload.d3d11_p010.shared_handle)
+               ? native
+               : nullptr;
   }
 #endif
   return nullptr;

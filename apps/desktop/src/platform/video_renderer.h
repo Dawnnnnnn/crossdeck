@@ -45,10 +45,73 @@ public:
   struct VideoColorSpace {
     bool full_range = false;
     bool bt709 = false;
+    bool bt2020 = false;
+    bool pq_st2084 = false;
+    bool hlg = false;
+    bool bit_depth_10 = false;
+    float max_cll_nits = 0.0f;
+    float max_fall_nits = 0.0f;
+    float max_mastering_luminance_nits = 0.0f;
+    float min_mastering_luminance_nits = 0.0f;
+
+    bool IsHdr() const noexcept { return pq_st2084 || hlg; }
+
     bool operator==(const VideoColorSpace& other) const {
-      return full_range == other.full_range && bt709 == other.bt709;
+      return full_range == other.full_range && bt709 == other.bt709 &&
+             bt2020 == other.bt2020 && pq_st2084 == other.pq_st2084 &&
+             hlg == other.hlg && bit_depth_10 == other.bit_depth_10 &&
+             max_cll_nits == other.max_cll_nits &&
+             max_fall_nits == other.max_fall_nits &&
+             max_mastering_luminance_nits ==
+                 other.max_mastering_luminance_nits &&
+             min_mastering_luminance_nits ==
+                 other.min_mastering_luminance_nits;
     }
   };
+
+  static inline VideoColorSpace ColorSpaceFromMiniRtc(
+      const MiniRtcNativeVideoFrame* native) noexcept {
+    VideoColorSpace out{};
+    if (!native) return out;
+    MiniRtcVideoColorSpace cs = MiniRtcNativeVideoFrameGetColorSpace(native);
+    // Fallback to payload-specific HDR fields if top-level metadata was left at
+    // default zeros on a P010 descriptor.
+    if (native->type == MiniRtcNativeVideoFrameD3D11DecodedP010 &&
+        cs.matrix == MiniRtcColorMatrixBt601 &&
+        cs.transfer == MiniRtcColorTransferSdr &&
+        cs.range == MiniRtcColorRangeLimited) {
+      cs.range = native->payload.d3d11_decoded_p010.full_range
+                     ? MiniRtcColorRangeFull
+                     : MiniRtcColorRangeLimited;
+      cs.matrix = native->payload.d3d11_decoded_p010.color_matrix;
+      cs.transfer = native->payload.d3d11_decoded_p010.color_transfer;
+    } else if (native->type == MiniRtcNativeVideoFrameCudaP010 &&
+               cs.matrix == MiniRtcColorMatrixBt601 &&
+               cs.transfer == MiniRtcColorTransferSdr &&
+               cs.range == MiniRtcColorRangeLimited) {
+      cs.range = native->payload.cuda_p010.full_range
+                     ? MiniRtcColorRangeFull
+                     : MiniRtcColorRangeLimited;
+      cs.matrix = native->payload.cuda_p010.color_matrix;
+      cs.transfer = native->payload.cuda_p010.color_transfer;
+    }
+    out.full_range = (cs.range == MiniRtcColorRangeFull);
+    out.bt709 = (cs.matrix == MiniRtcColorMatrixBt709);
+    out.bt2020 = (cs.matrix == MiniRtcColorMatrixBt2020);
+    out.pq_st2084 = (cs.transfer == MiniRtcColorTransferPqSt2084);
+    out.hlg = (cs.transfer == MiniRtcColorTransferHlg);
+    out.bit_depth_10 = (cs.bit_depth == MiniRtcVideoBitDepth10);
+    if (cs.hdr_metadata.valid) {
+      out.max_cll_nits = static_cast<float>(cs.hdr_metadata.max_cll);
+      out.max_fall_nits = static_cast<float>(cs.hdr_metadata.max_fall);
+      out.max_mastering_luminance_nits =
+          static_cast<float>(cs.hdr_metadata.max_display_mastering_luminance);
+      out.min_mastering_luminance_nits =
+          static_cast<float>(cs.hdr_metadata.min_display_mastering_luminance) *
+          0.0001f;
+    }
+    return out;
+  }
 
   struct DirectScanoutStatsOverlay {
     enum class Style {
@@ -109,6 +172,15 @@ public:
   virtual bool IsDirectScanoutActive() const { return false; }
   virtual void UpdateDirectScanoutStatsOverlay(
       const DirectScanoutStatsOverlay& /*overlay*/) {}
+
+  // True when the local display currently hosting this renderer supports
+  // native HDR output (macOS EDR headroom > 1.0 or Windows HDR10 display).
+  virtual bool IsLocalDisplayHdrCapable() const { return false; }
+  // True when actively presenting native HDR output (macOS RGBA16Float EDR or
+  // Windows D3D11 Flip R10G10B10A2 + G2084_NONE_P2020).
+  virtual bool IsHdrOutputActive() const { return false; }
+  // True when the most recently presented frame carried HDR (PQ/HLG) content.
+  virtual bool IsReceivingHdrContent() const { return false; }
 
   virtual SubmitResult SubmitNv12(std::string_view remote_id,
                                   const uint8_t* data, size_t size, int width,

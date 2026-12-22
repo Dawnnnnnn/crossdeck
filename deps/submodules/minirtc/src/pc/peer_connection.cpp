@@ -1,5 +1,7 @@
 #include "peer_connection.h"
 
+#include "../shared/hdr_mode_policy.h"
+
 #include "../common/json_guard.h"
 #include "video_frame_rate.h"
 
@@ -261,6 +263,8 @@ int PeerConnection::Init(PeerConnectionParams params, std::function<int(const st
   connection_info_.video_degradation_preference =
       video_degradation_preference_;
   connection_info_.video_chroma_format = video_chroma_format_;
+  video_hdr_10bit_ = false;
+  connection_info_.video_hdr_10bit = false;
 
   LOG_INFO("Read config success, use configure file [{}]", params.use_cfg_file);
 
@@ -383,8 +387,12 @@ int PeerConnection::UpdateConnectionSettings(
   if (desktop_realtime_rate_control.has_value())
     connection_info_.desktop_realtime_rate_control = *desktop_realtime_rate_control;
   if (video_chroma_format.has_value()) {
-    video_chroma_format_ = *video_chroma_format;
-    connection_info_.video_chroma_format = *video_chroma_format;
+    const auto transition = ApplyChromaFormatRequest(
+        {video_chroma_format_, video_hdr_10bit_}, *video_chroma_format);
+    video_chroma_format_ = transition.next.chroma_format;
+    video_hdr_10bit_ = transition.next.hdr_10bit;
+    connection_info_.video_chroma_format = video_chroma_format_;
+    connection_info_.video_hdr_10bit = video_hdr_10bit_;
   }
   return 0;
 }
@@ -729,8 +737,12 @@ int PeerConnection::UpdateVideoChromaFormat(
   if (remote_id.empty()) {
     {
       std::lock_guard lock(connection_info_mutex_);
-      video_chroma_format_ = chroma_format;
-      connection_info_.video_chroma_format = chroma_format;
+      const auto transition = ApplyChromaFormatRequest(
+          {video_chroma_format_, video_hdr_10bit_}, chroma_format);
+      video_chroma_format_ = transition.next.chroma_format;
+      video_hdr_10bit_ = transition.next.hdr_10bit;
+      connection_info_.video_chroma_format = video_chroma_format_;
+      connection_info_.video_hdr_10bit = video_hdr_10bit_;
     }
     std::vector<std::shared_ptr<ConnectionInterface>> connections;
     {
@@ -753,6 +765,44 @@ int PeerConnection::UpdateVideoChromaFormat(
     connection = it->second;
   }
   return connection->UpdateVideoChromaFormat(chroma_format);
+}
+
+int PeerConnection::UpdateVideoHdrMode(const std::string& remote_id,
+                                       bool hdr_10bit) {
+  if (remote_id.empty()) {
+    {
+      std::lock_guard lock(connection_info_mutex_);
+      const auto transition = ApplyHdrModeRequest(
+          {video_chroma_format_, video_hdr_10bit_}, hdr_10bit);
+      video_chroma_format_ = transition.next.chroma_format;
+      video_hdr_10bit_ = transition.next.hdr_10bit;
+      connection_info_.video_chroma_format = video_chroma_format_;
+      connection_info_.video_hdr_10bit = video_hdr_10bit_;
+    }
+    std::vector<std::shared_ptr<ConnectionInterface>> connections;
+    {
+      std::shared_lock lock(peer_connection_map_mutex_);
+      connections.reserve(peer_connection_map_.size());
+      for (const auto& [_, conn] : peer_connection_map_) {
+        if (conn) connections.push_back(conn);
+      }
+    }
+    int result = 0;
+    for (const auto& conn : connections) {
+      if (conn->UpdateVideoHdrMode(hdr_10bit) != 0) {
+        result = -1;
+      }
+    }
+    return connections.empty() ? 0 : result;
+  }
+  std::shared_ptr<ConnectionInterface> connection;
+  {
+    std::shared_lock lock(peer_connection_map_mutex_);
+    const auto it = peer_connection_map_.find(remote_id);
+    if (it == peer_connection_map_.end() || !it->second) return -1;
+    connection = it->second;
+  }
+  return connection->UpdateVideoHdrMode(hdr_10bit);
 }
 
 int PeerConnection::RequestAllVideoKeyFrames() {

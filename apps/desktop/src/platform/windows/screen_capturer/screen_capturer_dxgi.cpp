@@ -85,6 +85,17 @@ void ReleaseCaptureD3DDevice(
   device.Reset();
 }
 
+MiniRtcHdrMetadata MakeHdrMetadata(const HdrOutputInfo& info) {
+  MiniRtcHdrMetadata meta{};
+  if (!info.is_hdr) return meta;
+  meta.max_cll = info.max_cll;
+  meta.max_fall = info.max_fall;
+  meta.max_display_mastering_luminance = info.max_display_mastering_luminance;
+  meta.min_display_mastering_luminance = info.min_display_mastering_luminance;
+  meta.valid = true;
+  return meta;
+}
+
 }  // namespace
 
 struct ScreenCapturerDxgi::FrameCursor {
@@ -141,7 +152,53 @@ int ScreenCapturerDxgi::Init(const int fps, cb_desktop_data cb) {
   }
 
   monitor_index_ = 0;
+  UpdateSelectedMonitorHandle(
+      static_cast<HMONITOR>(display_info_list_[0].handle));
+  UpdatePublishedHdrState(
+      outputs_.empty() ? HdrOutputInfo{} : ReadHdrOutputInfo(outputs_[0].Get()));
   return 0;
+}
+
+void ScreenCapturerDxgi::UpdatePublishedHdrState(const HdrOutputInfo& info) {
+  current_display_hdr_.store(info.is_hdr, std::memory_order_release);
+  std::lock_guard<std::mutex> lock(hdr_state_mutex_);
+  published_hdr_info_ = info;
+}
+
+void ScreenCapturerDxgi::UpdateSelectedMonitorHandle(HMONITOR monitor) {
+  std::lock_guard<std::mutex> lock(hdr_state_mutex_);
+  selected_monitor_handle_ = monitor;
+}
+
+HdrOutputInfo ScreenCapturerDxgi::QueryCurrentHdrState() const {
+  if (running_.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lock(hdr_state_mutex_);
+    return published_hdr_info_;
+  }
+  HMONITOR monitor = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(hdr_state_mutex_);
+    monitor = selected_monitor_handle_;
+  }
+  if (!monitor) {
+    monitor = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+  }
+  return ReadHdrOutputInfo(monitor);
+}
+
+bool ScreenCapturerDxgi::IsCurrentDisplayHdr() const {
+  if (running_.load(std::memory_order_acquire)) {
+    return current_display_hdr_.load(std::memory_order_acquire);
+  }
+  return QueryCurrentHdrState().is_hdr;
+}
+
+bool ScreenCapturerDxgi::GetCurrentDisplayHdrMetadata(
+    MiniRtcHdrMetadata* out_metadata) const {
+  if (!out_metadata) return false;
+  const HdrOutputInfo info = QueryCurrentHdrState();
+  *out_metadata = MakeHdrMetadata(info);
+  return info.is_hdr;
 }
 
 int ScreenCapturerDxgi::Destroy() {
@@ -205,6 +262,7 @@ int ScreenCapturerDxgi::Stop() {
     if (thread_.joinable()) thread_.join();
   }
   ReleaseDuplication();
+  UpdatePublishedHdrState({});
   ReleaseCaptureD3DDevice(d3d_device_, d3d_context_);
   {
     std::lock_guard<std::mutex> lock(switch_mutex_);
@@ -249,6 +307,14 @@ int ScreenCapturerDxgi::SwitchTo(int monitor_index) {
   // Select before Start without allocating a second D3D device/duplication.
   if (!running_) {
     monitor_index_ = monitor_index;
+    UpdateSelectedMonitorHandle(
+        static_cast<HMONITOR>(display_info_list_[monitor_index].handle));
+    UpdatePublishedHdrState(
+        monitor_index < static_cast<int>(outputs_.size()) &&
+                outputs_[monitor_index]
+            ? ReadHdrOutputInfo(outputs_[monitor_index].Get())
+            : ReadHdrOutputInfo(static_cast<HMONITOR>(
+                  display_info_list_[monitor_index].handle)));
     return 0;
   }
   paused_ = true;
@@ -353,6 +419,12 @@ bool ScreenCapturerDxgi::EnumerateDisplays() {
   }
   display_info_list_ = std::move(displays);
   outputs_ = std::move(outputs);
+  const int selected_slot = monitor_index_.load(std::memory_order_relaxed);
+  if (selected_slot >= 0 &&
+      selected_slot < static_cast<int>(display_info_list_.size())) {
+    UpdateSelectedMonitorHandle(
+        static_cast<HMONITOR>(display_info_list_[selected_slot].handle));
+  }
   if (changed) {
     for (size_t slot = 0; slot < display_info_list_.size(); ++slot) {
       const auto& display = display_info_list_[slot];
@@ -422,7 +494,14 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
   d3d_device_ = std::move(output_device);
 
   auto* output = outputs_[monitor_index].Get();
-  hdr_white_scale_ = ReadHdrWhiteScale(output);
+  if (monitor_index >= 0 &&
+      monitor_index < static_cast<int>(display_info_list_.size())) {
+    UpdateSelectedMonitorHandle(
+        static_cast<HMONITOR>(display_info_list_[monitor_index].handle));
+  }
+  hdr_output_info_ = ReadHdrOutputInfo(output);
+  hdr_white_scale_ = hdr_output_info_.sdr_white_scale;
+  UpdatePublishedHdrState(hdr_output_info_);
   duplication_.Reset();
   hr = DuplicateDesktopOutput(output, d3d_device_.Get(), hdr_white_scale_ > 0,
                                duplication_.GetAddressOf());
@@ -441,17 +520,25 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
   DXGI_OUTDUPL_DESC desc{};
   duplication_->GetDesc(&desc);
   rotation_ = desc.Rotation;
-  if (hdr_white_scale_ > 0) {
-    hdr_tone_mapper_ = std::make_unique<HdrToneMapper>();
-    LOG_INFO("DXGI: HDR output {}, format={}, SDR white={:.1f} nits",
-             monitor_index, static_cast<int>(desc.ModeDesc.Format),
-             hdr_white_scale_ * 80.0f);
-  }
   if (cpu_readback_monitors_.count(monitor_index) == 0 &&
       (rotation_ == DXGI_MODE_ROTATION_IDENTITY || rotation_ == DXGI_MODE_ROTATION_UNSPECIFIED)) {
     gpu_frames_ = DxgiNv12Frames::CreateForCapture(
         d3d_device_.Get(), adapter_desc.VendorId, wmf_demand_, nullptr,
         true_color_444_.load(std::memory_order_relaxed));
+  }
+  if (hdr_white_scale_ > 0) {
+    const bool passthrough_ready =
+        hdr_passthrough_.load(std::memory_order_acquire) &&
+        gpu_frames_ != nullptr &&
+        desc.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (!passthrough_ready) {
+      hdr_tone_mapper_ = std::make_unique<HdrToneMapper>();
+    }
+    LOG_INFO("DXGI: HDR output {}, format={}, SDR white={:.1f} nits, "
+             "max_lum={:.0f} nits, passthrough={}",
+             monitor_index, static_cast<int>(desc.ModeDesc.Format),
+             hdr_white_scale_ * 80.0f, hdr_output_info_.max_luminance,
+             passthrough_ready);
   }
   int refresh_hz = 0;
   if (has_output_desc) {
@@ -477,6 +564,7 @@ void ScreenCapturerDxgi::ReleaseDuplication() {
   ++duplication_generation_;
   gpu_frames_.reset();
   hdr_tone_mapper_.reset();
+  hdr_output_info_ = {};
   hdr_white_scale_ = 0;
   display_refresh_hz_.store(0, std::memory_order_relaxed);
   requested_fallback_ = ScreenCaptureMethod::Auto;
@@ -784,11 +872,14 @@ void ScreenCapturerDxgi::CaptureLoop() {
           (FAILED(device_status) || (gpu_frames_ && gpu_frames_->HasPersistentReadbackFailure()));
       const bool changed = EnumerateDisplays();
       const int selected = monitor_index_.load();
-      const float white_scale =
+      const HdrOutputInfo probed_hdr =
           selected >= 0 && selected < static_cast<int>(outputs_.size())
-              ? ReadHdrWhiteScale(outputs_[selected].Get()) : 0;
+              ? ReadHdrOutputInfo(outputs_[selected].Get())
+              : HdrOutputInfo{};
+      const float white_scale = probed_hdr.sdr_white_scale;
+      UpdatePublishedHdrState(probed_hdr);
       const bool was_hdr = lost_output ? lost_output->hdr : hdr_white_scale_ > 0;
-      const bool hdr_changed = was_hdr != (white_scale > 0);
+      const bool hdr_changed = was_hdr != probed_hdr.is_hdr;
       if (changed || refresh || hdr_changed || recover_frames ||
           (!duplication_ && RequestedFallback() == ScreenCaptureMethod::Auto)) {
         cached_frame_valid = false;
@@ -824,7 +915,12 @@ void ScreenCapturerDxgi::CaptureLoop() {
                     0, 0, "", nullptr);
         continue;
       }
-      remap_hdr = white_scale != hdr_white_scale_ && hdr_tone_mapper_ &&
+      hdr_output_info_ = probed_hdr;
+      const bool passthrough_active =
+          hdr_passthrough_.load(std::memory_order_acquire) && cached_gpu &&
+          cached_gpu->Descriptor()->type == MiniRtcNativeVideoFrameD3D11P010;
+      remap_hdr = !passthrough_active && white_scale != hdr_white_scale_ &&
+                  hdr_tone_mapper_ &&
                   (cached_frame_valid || pending_readbacks_);
       hdr_white_scale_ = white_scale;
     }
@@ -917,7 +1013,35 @@ void ScreenCapturerDxgi::CaptureLoop() {
                           (cursor.draw && pointer_shape_changed);
       const bool refresh_pointer = refresh_pointer_.load(std::memory_order_relaxed) &&
           (pointer_shape_changed || CursorImageChanged(cached_cursor.info, cursor.info));
-      if (gpu_frames_) {
+      const bool want_hdr_p010 =
+          hdr_white_scale_ > 0 &&
+          hdr_passthrough_.load(std::memory_order_acquire) &&
+          !cursor.draw && gpu_frames_ &&
+          (!wmf_demand_ || wmf_demand_->TryNative()) &&
+          !gpu_frames_->IsP010Disabled();
+      const bool cached_is_p010 =
+          cached_gpu &&
+          cached_gpu->Descriptor()->type == MiniRtcNativeVideoFrameD3D11P010;
+      bool hdr_mode_switched = false;
+      if (want_hdr_p010 && !cached_is_p010) {
+        if (hdr_tone_mapper_ && hdr_tone_mapper_->Input()) {
+          if (auto converted = gpu_frames_->ConvertP010(
+                  hdr_tone_mapper_->Input(), hdr_white_scale_,
+                  MakeHdrMetadata(hdr_output_info_))) {
+            cached_gpu = std::move(converted);
+            cached_cpu.reset();
+            hdr_tone_mapper_.reset();
+            hdr_mode_switched = true;
+            LOG_INFO("DXGI: switched cached HDR frame to zero-copy P010 passthrough");
+          }
+        }
+      } else if (!want_hdr_p010 && cached_is_p010) {
+        hdr_mode_switched = true;
+      } else if (!want_hdr_p010 && gpu_frames_ &&
+                 gpu_frames_->HasP010Resources()) {
+        gpu_frames_->ReleaseP010Resources();
+      }
+      if (gpu_frames_ && !want_hdr_p010 && !cached_is_p010) {
         const bool want_444 = true_color_444_.load(std::memory_order_relaxed);
         if (gpu_frames_->PreferAyuv444() != want_444) {
           gpu_frames_->SetPreferAyuv444(want_444);
@@ -935,7 +1059,8 @@ void ScreenCapturerDxgi::CaptureLoop() {
       // A throttled viewer may have missed the last present. Offer it once
       // after a 15 fps preview period, then use the idle cadence.
       const auto interval = final_refresh_pending ? kFinalFrameRefreshDelay : kIdleRefreshInterval;
-      if (!redraw && !refresh_pointer && !need_cpu && std::chrono::steady_clock::now() - last_delivery < interval)
+      if (!hdr_mode_switched && !redraw && !refresh_pointer && !need_cpu &&
+          std::chrono::steady_clock::now() - last_delivery < interval)
         return false;
       const auto materialize_clean_cpu_from_gpu = [&]() -> bool {
         const auto* desc = cached_gpu ? cached_gpu->Descriptor() : nullptr;
@@ -995,20 +1120,28 @@ void ScreenCapturerDxgi::CaptureLoop() {
                    clean_argb_width_, clean_argb_width_,
                    clean_argb_height_) == 0;
       };
-      if (cached_gpu && ((redraw && cursor.draw) || need_cpu)) {
-        if (ID3D11Texture2D* clean = gpu_frames_->CleanDesktop()) {
-          if (!QueueReadback(clean, cached_cursor.already_embedded,
-                             redraw || refresh_pointer))
-            return false;
-          cached_gpu.Reset();
-          cached_frame_valid = false;
-          return drain_readback();
+      if (cached_gpu &&
+          ((!want_hdr_p010 && cached_is_p010) || (redraw && cursor.draw) ||
+           need_cpu)) {
+        if (!cached_is_p010) {
+          if (ID3D11Texture2D* clean = gpu_frames_->CleanDesktop()) {
+            if (!QueueReadback(clean, cached_cursor.already_embedded,
+                               redraw || refresh_pointer))
+              return false;
+            cached_gpu.Reset();
+            cached_frame_valid = false;
+            return drain_readback();
+          }
         }
-        // Direct zero-copy mode skipped the staging BGRA copy; materialize CPU
-        // pixels on demand from the retained NV12 GPU frame.
+        // Direct zero-copy mode skipped the staging BGRA copy (or P010 needs
+        // tone-mapped SDR readback); materialize CPU pixels on demand.
         if (!materialize_clean_cpu_from_gpu()) return false;
         cached_gpu.Reset();
         cached_cpu.reset();
+        if (cached_is_p010 && gpu_frames_) {
+          gpu_frames_->ReleaseP010Resources();
+          LOG_INFO("DXGI: switched cached HDR frame from P010 back to SDR tone-map");
+        }
         clean_cpu_from_gpu = true;
         bool embedded = cursor.already_embedded;
         if ((redraw && cursor.draw) && !composite_clean_argb(&embedded)) {
@@ -1016,8 +1149,8 @@ void ScreenCapturerDxgi::CaptureLoop() {
           clean_cpu_from_gpu = false;
           return false;
         }
-        publish(cursor, embedded, redraw || refresh_pointer);
-        return redraw || refresh_pointer;
+        publish(cursor, embedded, hdr_mode_switched || redraw || refresh_pointer);
+        return hdr_mode_switched || redraw || refresh_pointer;
       }
       bool embedded = cached_cursor_embedded;
       if (!cached_gpu && (redraw || (cursor.draw && !embedded))) {
@@ -1251,8 +1384,53 @@ void ScreenCapturerDxgi::CaptureLoop() {
     if (cursor_probe_deadline)
       LOG_DEBUG("DXGI: confirmed cursor-free present on monitor {}", frame_monitor);
     cursor_probe_deadline.reset();
+    const bool want_hdr_passthrough =
+        hdr_white_scale_ > 0 &&
+        hdr_passthrough_.load(std::memory_order_acquire) &&
+        !cursor.draw && gpu_frames_ &&
+        (!wmf_demand_ || wmf_demand_->TryNative()) &&
+        !gpu_frames_->IsP010Disabled();
+    if (want_hdr_passthrough) {
+      D3D11_TEXTURE2D_DESC acq_desc{};
+      acquired_tex->GetDesc(&acq_desc);
+      if (acq_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        cached_gpu.Reset();
+        clean_cpu_from_gpu = false;
+        clean_argb_width_ = clean_argb_height_ = 0;
+        auto p010 = gpu_frames_->ConvertP010(
+            acquired_tex.Get(), hdr_white_scale_,
+            MakeHdrMetadata(hdr_output_info_));
+        if (p010) {
+          hdr_tone_mapper_.reset();
+          acquired_tex.Reset();
+          desktop_resource.Reset();
+          if (!release_frame()) {
+            last_outcome = DxgiAcquireOutcome::kError;
+            continue;
+          }
+          cached_gpu = std::move(p010);
+          pending_readbacks_ = 0;
+          cached_cpu.reset();
+          last_desktop_cursor_embedded = cursor.already_embedded;
+          publish(cursor, cursor.already_embedded, true);
+          last_outcome = DxgiAcquireOutcome::kPresented;
+          continue;
+        }
+        if (!gpu_frames_->IsP010Disabled()) {
+          acquired_tex.Reset();
+          desktop_resource.Reset();
+          last_outcome = release_frame() ? DxgiAcquireOutcome::kPresented
+                                         : DxgiAcquireOutcome::kError;
+          continue;
+        }
+      }
+    }
+    if (gpu_frames_ && gpu_frames_->HasP010Resources()) {
+      gpu_frames_->ReleaseP010Resources();
+    }
     ID3D11Texture2D* sdr_texture = acquired_tex.Get();
-    if (hdr_tone_mapper_) {
+    if (hdr_white_scale_ > 0) {
+      if (!hdr_tone_mapper_) hdr_tone_mapper_ = std::make_unique<HdrToneMapper>();
       const HRESULT result = hdr_tone_mapper_->Convert(
           d3d_context_.Get(), sdr_texture, hdr_white_scale_);
       if (FAILED(result)) {

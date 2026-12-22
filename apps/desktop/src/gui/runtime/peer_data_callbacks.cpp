@@ -610,11 +610,30 @@ void PeerEventHandler::OnReceiveDataBuffer(
             props->local_hevc_444_decode_supported_ &&
             props->remote_hevc_444_encode_supported_ &&
             !remote_action.vs.chroma_444;
+        props->hdr_10bit_active_ = remote_action.vs.hdr_10bit;
+        props->hdr_10bit_reason_ = remote_action.vs.hdr_reason;
+        if (remote_action.vs.hdr_10bit) {
+          props->hdr_10bit_fallback_ = false;
+        } else {
+          props->hdr_10bit_fallback_ =
+              !props->hdr_10bit_reason_.empty() ||
+              (props->hdr_10bit_requested_ &&
+               props->local_hdr10_decode_supported_ &&
+               props->remote_hdr10_encode_supported_ &&
+               props->remote_host_display_hdr_active_);
+          if (props->hdr_10bit_reason_ == kHdrReasonHostDisplaySdr) {
+            props->remote_host_display_hdr_active_ = false;
+          }
+          if (!props->hdr_10bit_reason_.empty()) {
+            props->hdr_10bit_switched_from_444_ = false;
+          }
+        }
       } else {
         const auto request_id = props->video_settings_.request_id;
         props->video_settings_ = props->applied_video_settings_;
         props->video_settings_.request_id = request_id;
         props->true_color_444_active_ = props->applied_video_settings_.chroma_444;
+        props->hdr_10bit_active_ = props->applied_video_settings_.hdr_10bit;
       }
     }
     return;
@@ -628,6 +647,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
       return;
     const auto& settings = remote_action.vs;
     const auto preview = runtime->preview_subscriptions_.Get(remote_id);
+    remote_action.vs.hdr_reason[0] = '\0';
     remote_action.vs.accepted =
         (settings.frame_rate <= 60 || ScreenCapturer::kSupportsHighFrameRate) &&
         MiniRtcUpdateVideoSettings(
@@ -641,28 +661,84 @@ void PeerEventHandler::OnReceiveDataBuffer(
       MiniRtcVideoCapabilities caps{};
       caps.struct_size = sizeof(caps);
       const bool caps_ok = (MiniRtcQueryVideoCapabilities(&caps) == 0);
-      const bool want_444 =
-          settings.chroma_444 && caps_ok && caps.hevc_444_hw_encode &&
-          runtime->params_.hardware_acceleration &&
-          !runtime->UsesHostMirror(remote_id);
+      const bool host_hdr10_hw_encode =
+          caps_ok && (caps.hevc_10bit_hw_encode || caps.av1_10bit_hw_encode);
+      const bool host_display_hdr = runtime->QueryHostDisplayHdrActive();
+      const bool mirror = runtime->UsesHostMirror(remote_id);
+
       bool active_444 = false;
-      if (want_444) {
-        active_444 = MiniRtcUpdateVideoChromaFormat(
-                         bound_peer, wire_id.data(), wire_id.size(),
-                         MiniRtcVideoChroma444) == 0;
-      } else {
+      bool active_hdr10 = false;
+      const char* hdr_reason = nullptr;
+
+      // Double-enforced mutual exclusion on host: HDR 10-bit and 4:4:4 cannot
+      // both be enabled in the same request.
+      if (settings.hdr_10bit && settings.chroma_444) {
+        hdr_reason = kHdrReasonChroma444Conflict;
+      }
+
+      if (settings.hdr_10bit && !settings.chroma_444) {
         MiniRtcUpdateVideoChromaFormat(
             bound_peer, wire_id.data(), wire_id.size(), MiniRtcVideoChroma420);
+        runtime->SetControllerTrueColor444(remote_id, false);
+        if (mirror || !runtime->params_.hardware_acceleration) {
+          hdr_reason = !runtime->params_.hardware_acceleration
+                           ? kHdrReasonHardwareAccelOff
+                           : kHdrReasonCodecUnsupported;
+        } else if (!host_hdr10_hw_encode) {
+          hdr_reason = kHdrReasonCodecUnsupported;
+        } else if (!host_display_hdr) {
+          hdr_reason = kHdrReasonHostDisplaySdr;
+        } else if (!runtime->SetControllerHdr10Bit(remote_id, true)) {
+          hdr_reason = kHdrReasonHostDisplaySdr;
+        } else if (MiniRtcUpdateVideoHdrModeForPeer(
+                       bound_peer, wire_id.data(), wire_id.size(), true) == 0) {
+          active_hdr10 = true;
+        } else {
+          runtime->SetControllerHdr10Bit(remote_id, false);
+          hdr_reason = kHdrReasonEncoderInitFailed;
+        }
+        if (!active_hdr10) {
+          MiniRtcUpdateVideoHdrModeForPeer(
+              bound_peer, wire_id.data(), wire_id.size(), false);
+          runtime->SetControllerHdr10Bit(remote_id, false);
+        }
+      } else {
+        MiniRtcUpdateVideoHdrModeForPeer(
+            bound_peer, wire_id.data(), wire_id.size(), false);
+        runtime->SetControllerHdr10Bit(remote_id, false);
+        const bool want_444 =
+            settings.chroma_444 && caps_ok && caps.hevc_444_hw_encode &&
+            runtime->params_.hardware_acceleration && !mirror;
+        if (want_444) {
+          active_444 = MiniRtcUpdateVideoChromaFormat(
+                           bound_peer, wire_id.data(), wire_id.size(),
+                           MiniRtcVideoChroma444) == 0;
+        } else {
+          MiniRtcUpdateVideoChromaFormat(
+              bound_peer, wire_id.data(), wire_id.size(), MiniRtcVideoChroma420);
+        }
+        runtime->SetControllerTrueColor444(remote_id, active_444);
       }
-      runtime->SetControllerTrueColor444(remote_id, active_444);
+
       remote_action.vs.chroma_444 = active_444;
+      remote_action.vs.hdr_10bit = active_hdr10;
+      if (hdr_reason && hdr_reason[0] != '\0') {
+        const std::size_t len =
+            (std::min)(std::strlen(hdr_reason),
+                       sizeof(remote_action.vs.hdr_reason) - 1);
+        std::memcpy(remote_action.vs.hdr_reason, hdr_reason, len);
+        remote_action.vs.hdr_reason[len] = '\0';
+      }
+      runtime->RememberHostControllerVideoSettings(remote_id, remote_action.vs);
     } else {
       remote_action.vs.chroma_444 = false;
+      remote_action.vs.hdr_10bit = false;
     }
     LOG_INFO(
-        "Video settings: source={} request={} quality={} fps={} preference={} chroma_444={} accepted={}",
+        "Video settings: source={} request={} quality={} fps={} preference={} chroma_444={} hdr_10bit={} hdr_reason={} accepted={}",
         source_id, settings.request_id, settings.quality, settings.frame_rate,
         settings.preference, remote_action.vs.chroma_444,
+        remote_action.vs.hdr_10bit, remote_action.vs.hdr_reason,
         remote_action.vs.accepted);
     remote_action.type = ControlType::video_settings_status;
     const auto message = remote_action.to_json();
@@ -1023,28 +1099,68 @@ void PeerEventHandler::OnReceiveDataBuffer(
         std::lock_guard lock(props->video_settings_mutex_);
         const bool restore_settings =
             remote_action.i.supports_video_settings && !props->video_settings_supported_;
+        const bool prev_host_display_hdr = props->remote_host_display_hdr_active_;
         props->remote_hevc_444_encode_supported_ =
             remote_action.i.supports_hevc_444_encode;
+        props->remote_hdr10_encode_supported_ =
+            remote_action.i.supports_hdr10_encode;
+        props->remote_host_display_hdr_active_ =
+            remote_action.i.host_display_hdr_active;
         props->preview_subscription_supported_ =
             remote_action.i.supports_deskhub_preview;
         props->preview_resolution_supported_ =
             remote_action.i.supports_deskhub_resolution;
         props->high_frame_rate_supported_ = remote_action.i.supports_high_frame_rate;
+        const bool can_request_hdr10 =
+            props->hdr_10bit_requested_ &&
+            !props->true_color_444_requested_ &&
+            props->local_hdr10_decode_supported_ &&
+            props->remote_hdr10_encode_supported_ &&
+            props->remote_host_display_hdr_active_;
+        const bool can_request_444 =
+            !can_request_hdr10 &&
+            props->true_color_444_requested_ &&
+            props->local_hevc_444_decode_supported_ &&
+            props->remote_hevc_444_encode_supported_;
+        bool send_video_settings = false;
         if (restore_settings) {
           const auto next_id = props->video_settings_.request_id + 1;
           const auto saved = runtime->remote_display_settings_.GetVideoSettings(
               props->device_preference_key_);
           props->video_settings_ = saved.value_or(GuiRuntime::RemoteSession::kDefaultVideoSettings);
           props->video_settings_.request_id = next_id;
-          props->video_settings_.chroma_444 =
-              props->true_color_444_requested_ &&
-              props->local_hevc_444_decode_supported_ &&
-              props->remote_hevc_444_encode_supported_;
+          props->video_settings_.chroma_444 = can_request_444;
+          props->video_settings_.hdr_10bit = can_request_hdr10;
+          props->video_settings_.hdr_reason[0] = '\0';
           props->initial_video_settings_request_ = next_id;
           props->applied_video_settings_ = GuiRuntime::RemoteSession::kDefaultVideoSettings;
           props->video_settings_save_failed_ = false;
           props->true_color_444_active_ = false;
           props->true_color_444_fallback_ = false;
+          props->hdr_10bit_active_ = false;
+          props->hdr_10bit_fallback_ = false;
+          props->hdr_10bit_reason_.clear();
+          send_video_settings = true;
+        } else if (remote_action.i.supports_video_settings &&
+                   !prev_host_display_hdr &&
+                   props->remote_host_display_hdr_active_ &&
+                   can_request_hdr10 && !props->hdr_10bit_active_ &&
+                   (props->hdr_10bit_reason_.empty() ||
+                    props->hdr_10bit_reason_ == kHdrReasonHostDisplaySdr)) {
+          props->video_settings_.request_id = props->video_settings_.request_id + 1;
+          props->video_settings_.chroma_444 = false;
+          props->video_settings_.hdr_10bit = true;
+          props->video_settings_.hdr_reason[0] = '\0';
+          props->hdr_10bit_fallback_ = false;
+          props->hdr_10bit_reason_.clear();
+          send_video_settings = true;
+        }
+        if (!props->remote_host_display_hdr_active_ && props->hdr_10bit_active_) {
+          props->hdr_10bit_active_ = false;
+          if (props->hdr_10bit_reason_.empty()) {
+            props->hdr_10bit_reason_ = kHdrReasonHostDisplaySdr;
+          }
+          props->hdr_10bit_fallback_ = true;
         }
         if (!props->high_frame_rate_supported_) {
           props->video_settings_.frame_rate = (std::min)(60, props->video_settings_.frame_rate);
@@ -1054,7 +1170,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
         props->preview_bandwidth_supported_ = remote_action.i.supports_deskhub_bandwidth;
         props->video_settings_supported_ =
             remote_action.i.supports_video_settings;
-        if (restore_settings) {
+        if (send_video_settings) {
           RemoteAction settings{};
           settings.type = ControlType::video_settings;
           props->video_settings_pending_ = true;
@@ -1336,7 +1452,10 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
     return keyboard_.ApplyRemoteState(remote_id, remote_action);
   } else if (remote_action.type == ControlType::display_id) {
     const int ret = devices_.SwitchDisplay(remote_id, remote_action.d);
-    if (ret == 0) return InputOutcome::applied;
+    if (ret == 0) {
+      MarkHostHdrStateDirty();
+      return InputOutcome::applied;
+    }
     LOG_WARN("Display switch failed, display_id={}", remote_action.d);
     return InputOutcome::failed;
   }

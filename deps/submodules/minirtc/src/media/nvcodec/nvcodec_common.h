@@ -51,10 +51,12 @@ bool CheckIsCudaEncodeSupported();
 
 bool CheckIsCudaEncodeSupported(VideoCodecType codec);
 bool CheckIsCudaHevc444EncodeSupported();
+bool CheckIsCuda10BitEncodeSupported(VideoCodecType codec);
 GUID NvEncoderGuid(VideoCodecType codec);
 cudaVideoCodec CudaDecoderCodec(VideoCodecType codec);
 
 bool CheckIsCudaDecodeSupported(cudaVideoCodec codec = cudaVideoCodec_H264);
+bool CheckIsCuda10BitDecodeSupported(cudaVideoCodec codec);
 
 }  // namespace minirtc
 #endif

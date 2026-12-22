@@ -121,6 +121,252 @@ RgbFloat YuvToRgb(float y, float u, float v, bool full_range, bool bt709) {
   };
 }
 
+float EvalPqEotf(float pq) noexcept {
+  constexpr float kM1 = 2610.0f / 16384.0f;
+  constexpr float kM2 = (2523.0f / 4096.0f) * 128.0f;
+  constexpr float kC1 = 3424.0f / 4096.0f;
+  constexpr float kC2 = (2413.0f / 4096.0f) * 32.0f;
+  constexpr float kC3 = (2392.0f / 4096.0f) * 32.0f;
+  const float clamped = std::clamp(pq, 0.0f, 1.0f);
+  if (clamped <= 0.0f) return 0.0f;
+  const float n = std::pow(clamped, 1.0f / kM2);
+  const float num = (std::max)(n - kC1, 0.0f);
+  const float den = (std::max)(kC2 - kC3 * n, 1e-6f);
+  return std::clamp(std::pow(num / den, 1.0f / kM1), 0.0f, 1.0f);
+}
+
+float EvalPqOetf(float linear_norm) noexcept {
+  constexpr float kM1 = 2610.0f / 16384.0f;
+  constexpr float kM2 = (2523.0f / 4096.0f) * 128.0f;
+  constexpr float kC1 = 3424.0f / 4096.0f;
+  constexpr float kC2 = (2413.0f / 4096.0f) * 32.0f;
+  constexpr float kC3 = (2392.0f / 4096.0f) * 32.0f;
+  const float clamped = std::clamp(linear_norm, 0.0f, 1.0f);
+  if (clamped <= 0.0f) return 0.0f;
+  const float y = std::pow(clamped, kM1);
+  return std::clamp(std::pow((kC1 + kC2 * y) / (1.0f + kC3 * y), kM2), 0.0f,
+                    1.0f);
+}
+
+float EvalBt2390Eetf(float pq_value, float src_peak_nits,
+                     float dst_peak_nits) noexcept {
+  const float safe_dst = std::clamp(dst_peak_nits, 80.0f, 10000.0f);
+  const float safe_src = std::clamp(src_peak_nits, safe_dst, 10000.0f);
+  const float pq = std::clamp(pq_value, 0.0f, 1.0f);
+  if (safe_src <= safe_dst + 1.0f) {
+    return pq;
+  }
+  const float e_src_max = (std::max)(EvalPqOetf(safe_src / 10000.0f), 1e-5f);
+  const float e_dst_max = EvalPqOetf(safe_dst / 10000.0f);
+  const float e1 = std::clamp(pq / e_src_max, 0.0f, 1.0f);
+  const float max_lum = std::clamp(e_dst_max / e_src_max, 0.01f, 1.0f);
+  const float ks = 1.5f * max_lum - 0.5f;
+  float e2 = e1;
+  if (e1 > ks && ks < 1.0f) {
+    const float span = (std::max)(1.0f - ks, 1e-5f);
+    const float b = std::clamp((e1 - ks) / span, 0.0f, 1.0f);
+    const float b2 = b * b;
+    const float b3 = b2 * b;
+    const float h00 = 2.0f * b3 - 3.0f * b2 + 1.0f;
+    const float h10 = b3 - 2.0f * b2 + b;
+    const float h01 = -2.0f * b3 + 3.0f * b2;
+    e2 = h00 * ks + h10 * span + h01 * max_lum;
+  }
+  return std::clamp(e2 * e_src_max, 0.0f, e_dst_max);
+}
+
+namespace {
+
+float EvalHlgInvOetf(float e) noexcept {
+  constexpr float kA = 0.17883277f;
+  constexpr float kB = 0.28466892f;
+  constexpr float kC = 0.55991073f;
+  const float v = std::clamp(e, 0.0f, 1.0f);
+  return (v <= 0.5f) ? (v * v) / 3.0f : (std::exp((v - kC) / kA) + kB) / 12.0f;
+}
+
+RgbFloat MapLinear2020NitsBt2390(RgbFloat rgb_nits, float src_peak,
+                                 float dst_peak) noexcept {
+  rgb_nits.r = (std::max)(rgb_nits.r, 0.0f);
+  rgb_nits.g = (std::max)(rgb_nits.g, 0.0f);
+  rgb_nits.b = (std::max)(rgb_nits.b, 0.0f);
+  if (src_peak <= dst_peak + 1.0f) {
+    return {(std::min)(rgb_nits.r, dst_peak),
+            (std::min)(rgb_nits.g, dst_peak),
+            (std::min)(rgb_nits.b, dst_peak)};
+  }
+  const float max_c =
+      (std::max)(rgb_nits.r, (std::max)(rgb_nits.g, rgb_nits.b));
+  if (max_c <= 1e-5f) {
+    return {0.0f, 0.0f, 0.0f};
+  }
+  const float pq_max = EvalPqOetf(max_c / 10000.0f);
+  const float pq_mapped = EvalBt2390Eetf(pq_max, src_peak, dst_peak);
+  const float mapped_max_nits = EvalPqEotf(pq_mapped) * 10000.0f;
+  const float scale = mapped_max_nits / max_c;
+  return {(std::min)(rgb_nits.r * scale, dst_peak),
+          (std::min)(rgb_nits.g * scale, dst_peak),
+          (std::min)(rgb_nits.b * scale, dst_peak)};
+}
+
+RgbFloat ConvertLinear2020ToLinear709(RgbFloat c) noexcept {
+  float r = 1.6604910f * c.r - 0.5876411f * c.g - 0.0728499f * c.b;
+  float g = -0.1245505f * c.r + 1.1328999f * c.g - 0.0083494f * c.b;
+  float b = -0.0181508f * c.r - 0.1005789f * c.g + 1.1187297f * c.b;
+  const float lowest = (std::min)(r, (std::min)(g, b));
+  if (lowest < 0.0f) {
+    const float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+    if (lum <= 0.0f) {
+      return {0.0f, 0.0f, 0.0f};
+    }
+    const float scale = lum / (lum - lowest);
+    r = lum + (r - lum) * scale;
+    g = lum + (g - lum) * scale;
+    b = lum + (b - lum) * scale;
+  }
+  return {std::clamp(r, 0.0f, 1.0f), std::clamp(g, 0.0f, 1.0f),
+          std::clamp(b, 0.0f, 1.0f)};
+}
+
+float LinearToSrgbChannel(float lin) noexcept {
+  const float v = std::clamp(lin, 0.0f, 1.0f);
+  if (v <= 0.0031308f) {
+    return 12.92f * v;
+  }
+  return 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+}
+
+}  // namespace
+
+RgbFloat DecodeP010UnormToSdrRgb(float y_unorm16, float u_unorm16,
+                                 float v_unorm16, bool full_range,
+                                 ColorMatrix matrix, ColorTransfer transfer,
+                                 HdrToneMapParams params) noexcept {
+  float y = y_unorm16;
+  float cb = u_unorm16 - (32768.0f / 65535.0f);
+  float cr = v_unorm16 - (32768.0f / 65535.0f);
+  if (!full_range) {
+    y = (y - (4096.0f / 65535.0f)) * (65535.0f / 56064.0f);
+    cb *= (65535.0f / 57344.0f);
+    cr *= (65535.0f / 57344.0f);
+  } else {
+    y *= (65535.0f / 65472.0f);
+    cb *= (65535.0f / 65472.0f);
+    cr *= (65535.0f / 65472.0f);
+  }
+
+  float r = 0.0f;
+  float g = 0.0f;
+  float b = 0.0f;
+  if (matrix == ColorMatrix::Bt2020) {
+    r = y + 1.4746f * cr;
+    g = y - 0.164553f * cb - 0.571353f * cr;
+    b = y + 1.8814f * cb;
+  } else if (matrix == ColorMatrix::Bt709) {
+    r = y + 1.5748f * cr;
+    g = y - 0.187324f * cb - 0.468124f * cr;
+    b = y + 1.8556f * cb;
+  } else {
+    r = y + 1.402f * cr;
+    g = y - 0.344136f * cb - 0.714136f * cr;
+    b = y + 1.772f * cb;
+  }
+  r = std::clamp(r, 0.0f, 1.0f);
+  g = std::clamp(g, 0.0f, 1.0f);
+  b = std::clamp(b, 0.0f, 1.0f);
+
+  if (transfer == ColorTransfer::Sdr) {
+    return {r, g, b};
+  }
+
+  RgbFloat lin_nits{};
+  if (transfer == ColorTransfer::PqSt2084) {
+    lin_nits = {EvalPqEotf(r) * 10000.0f, EvalPqEotf(g) * 10000.0f,
+                EvalPqEotf(b) * 10000.0f};
+  } else {
+    const float hr = EvalHlgInvOetf(r);
+    const float hg = EvalHlgInvOetf(g);
+    const float hb = EvalHlgInvOetf(b);
+    const float ys = 0.2627f * hr + 0.6780f * hg + 0.0593f * hb;
+    const float ootf = 1000.0f * std::pow((std::max)(ys, 1e-6f), 0.2f);
+    lin_nits = {hr * ootf, hg * ootf, hb * ootf};
+  }
+
+  const float dst_peak = std::clamp(params.target_peak_nits, 80.0f, 10000.0f);
+  const float src_peak =
+      std::clamp(params.content_peak_nits, dst_peak, 10000.0f);
+  const RgbFloat mapped = MapLinear2020NitsBt2390(lin_nits, src_peak, dst_peak);
+  const RgbFloat norm2020{mapped.r / dst_peak, mapped.g / dst_peak,
+                          mapped.b / dst_peak};
+  const RgbFloat lin709 = ConvertLinear2020ToLinear709(norm2020);
+  return {LinearToSrgbChannel(lin709.r), LinearToSrgbChannel(lin709.g),
+          LinearToSrgbChannel(lin709.b)};
+}
+
+RgbFloat ToneMapPqToEdrLinear2020(RgbFloat rgb_pq, float content_peak_nits,
+                                  float edr_headroom) noexcept {
+  constexpr float kRefWhiteNits = 203.0f;
+  const RgbFloat lin_nits{EvalPqEotf(rgb_pq.r) * 10000.0f,
+                          EvalPqEotf(rgb_pq.g) * 10000.0f,
+                          EvalPqEotf(rgb_pq.b) * 10000.0f};
+  const float safe_headroom = (std::max)(1.0f, edr_headroom);
+  const float dst_peak = safe_headroom * kRefWhiteNits;
+  const float src_peak = std::clamp(content_peak_nits, kRefWhiteNits, 10000.0f);
+  const RgbFloat mapped = MapLinear2020NitsBt2390(lin_nits, src_peak, dst_peak);
+  return {mapped.r / kRefWhiteNits, mapped.g / kRefWhiteNits,
+          mapped.b / kRefWhiteNits};
+}
+
+SwapChainColorMode SelectSwapChainColorMode(
+    bool frame_is_hdr, bool display_is_hdr,
+    bool hdr10_swapchain_supported) noexcept {
+  if (frame_is_hdr && display_is_hdr && hdr10_swapchain_supported) {
+    return SwapChainColorMode::Hdr10Rgb10A2;
+  }
+  return SwapChainColorMode::SdrBgra8;
+}
+
+MacEdrLayerMode SelectMacEdrLayerMode(bool frame_is_hdr,
+                                      bool screen_edr_capable,
+                                      bool hdr_pipeline_ready) noexcept {
+  if (frame_is_hdr && screen_edr_capable && hdr_pipeline_ready) {
+    return MacEdrLayerMode::EdrRgba16Float;
+  }
+  return MacEdrLayerMode::SdrBgra8;
+}
+
+void HdrSwapChainStateMachine::SetDisplayHdrCapable(bool capable) noexcept {
+  display_hdr_capable_ = capable;
+}
+
+void HdrSwapChainStateMachine::SetFrameIsHdr(bool is_hdr) noexcept {
+  frame_is_hdr_ = is_hdr;
+}
+
+void HdrSwapChainStateMachine::OnHdr10SwapChainFailed() noexcept {
+  hdr10_failed_ = true;
+}
+
+void HdrSwapChainStateMachine::OnDisplayOrDeviceChanged() noexcept {
+  hdr10_failed_ = false;
+}
+
+SwapChainColorMode HdrSwapChainStateMachine::DesiredSwapChainMode()
+    const noexcept {
+  return SelectSwapChainColorMode(frame_is_hdr_, display_hdr_capable_,
+                                  !hdr10_failed_);
+}
+
+bool HdrSwapChainStateMachine::NeedsShaderToneMapToSdr() const noexcept {
+  return frame_is_hdr_ &&
+         DesiredSwapChainMode() == SwapChainColorMode::SdrBgra8;
+}
+
+bool HdrSwapChainStateMachine::IsNativeHdrOutputActive() const noexcept {
+  return frame_is_hdr_ &&
+         DesiredSwapChainMode() == SwapChainColorMode::Hdr10Rgb10A2;
+}
+
 YuvFloat UnpackAyuv444(float r, float g, float b, float /*a*/) {
   // DXGI_FORMAT_AYUV word 0xAAYYUUVV accessed as R8G8B8A8_UNORM on little-endian:
   // R = V (Cr), G = U (Cb), B = Y (Luma), A = Alpha.
@@ -644,17 +890,21 @@ namespace crossdesk {
 namespace {
 
 using Microsoft::WRL::ComPtr;
+using d3d11_flip::ColorMatrix;
+using d3d11_flip::ColorTransfer;
 using d3d11_flip::ControlHandleOverlayRect;
 using d3d11_flip::DCompEnvPreference;
 using d3d11_flip::DCompProbeDecision;
 using d3d11_flip::DCompProbeInput;
 using d3d11_flip::DirectScanoutStateMachine;
 using d3d11_flip::FilterMode;
+using d3d11_flip::HdrSwapChainStateMachine;
 using d3d11_flip::InputPixelFormat;
 using d3d11_flip::PresentationGeometry;
 using d3d11_flip::PresentationMode;
 using d3d11_flip::StatsCardMetrics;
 using d3d11_flip::StatsCardRect;
+using d3d11_flip::SwapChainColorMode;
 using d3d11_flip::UvCropRect;
 using d3d11_flip::WindowedControlHandleState;
 using d3d11_flip::WindowedSurfaceBackend;
@@ -1003,34 +1253,95 @@ bool IsDeviceLostHresult(HRESULT hr) {
          hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
 }
 
-void ResolveD3D11NativeColor(const MiniRtcNativeVideoFrame* native,
-                             bool* full_range, bool* bt709) {
-  *full_range = false;
-  *bt709 = false;
-  if (!native) return;
-  const bool has_color_meta =
-      native->struct_size >=
-      static_cast<uint32_t>(offsetof(MiniRtcNativeVideoFrame, color_range) +
-                            sizeof(native->color_range));
-  if (has_color_meta &&
-      (native->color_matrix != MiniRtcColorMatrixBt601 ||
-       native->color_range != MiniRtcColorRangeLimited)) {
-    *full_range = native->color_range == MiniRtcColorRangeFull;
-    *bt709 = native->color_matrix == MiniRtcColorMatrixBt709;
-    return;
+bool QueryMonitorHdrInfoUncached(HWND hwnd, bool* out_is_hdr,
+                                 HMONITOR* out_monitor,
+                                 float* out_max_luminance = nullptr,
+                                 float* out_min_luminance = nullptr) {
+  HMONITOR monitor = (hwnd && IsWindow(hwnd))
+                         ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                         : MonitorFromPoint(POINT{0, 0},
+                                            MONITOR_DEFAULTTOPRIMARY);
+  if (out_monitor) *out_monitor = monitor;
+  if (out_is_hdr) *out_is_hdr = false;
+  if (out_max_luminance) *out_max_luminance = 0.0f;
+  if (out_min_luminance) *out_min_luminance = 0.0f;
+  if (!monitor) return false;
+
+  ComPtr<IDXGIFactory1> factory;
+  if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) {
+    return false;
   }
-  if (native->type == MiniRtcNativeVideoFrameCudaNv12) {
-    *full_range = native->payload.cuda_nv12.full_range != 0;
-    *bt709 = native->payload.cuda_nv12.bt709 != 0;
-  } else if (native->type == MiniRtcNativeVideoFrameD3D11DecodedNv12) {
-    *full_range = native->payload.d3d11_decoded_nv12.full_range != 0;
-    *bt709 = native->payload.d3d11_decoded_nv12.bt709 != 0;
+  ComPtr<IDXGIAdapter1> adapter;
+  for (UINT a = 0; SUCCEEDED(factory->EnumAdapters1(
+                       a, adapter.ReleaseAndGetAddressOf()));
+       ++a) {
+    ComPtr<IDXGIOutput> output;
+    for (UINT o = 0; SUCCEEDED(adapter->EnumOutputs(
+                         o, output.ReleaseAndGetAddressOf()));
+         ++o) {
+      DXGI_OUTPUT_DESC desc{};
+      if (SUCCEEDED(output->GetDesc(&desc)) && desc.AttachedToDesktop &&
+          desc.Monitor == monitor) {
+        ComPtr<IDXGIOutput6> output6;
+        DXGI_OUTPUT_DESC1 desc1{};
+        if (SUCCEEDED(output.As(&output6)) &&
+            SUCCEEDED(output6->GetDesc1(&desc1))) {
+          const bool hdr =
+              desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+          if (out_is_hdr) *out_is_hdr = hdr;
+          if (out_max_luminance) *out_max_luminance = desc1.MaxLuminance;
+          if (out_min_luminance) *out_min_luminance = desc1.MinLuminance;
+          return true;
+        }
+        return false;
+      }
+    }
   }
+  return false;
+}
+
+bool QueryMonitorHdrCached(HWND hwnd, bool force_refresh = false) {
+  static std::mutex cache_mutex;
+  static HMONITOR cached_monitor = nullptr;
+  static bool cached_hdr = false;
+  static std::chrono::steady_clock::time_point cached_at{};
+
+  const HMONITOR monitor =
+      (hwnd && IsWindow(hwnd))
+          ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+          : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+  const auto now = std::chrono::steady_clock::now();
+  {
+    std::lock_guard lock(cache_mutex);
+    if (!force_refresh && monitor == cached_monitor &&
+        cached_at != std::chrono::steady_clock::time_point{} &&
+        (now - cached_at) < std::chrono::milliseconds(500)) {
+      return cached_hdr;
+    }
+  }
+  bool hdr = false;
+  HMONITOR queried_monitor = monitor;
+  QueryMonitorHdrInfoUncached(hwnd, &hdr, &queried_monitor);
+  {
+    std::lock_guard lock(cache_mutex);
+    cached_monitor = queried_monitor;
+    cached_hdr = hdr;
+    cached_at = now;
+  }
+  return hdr;
+}
+
+VideoRenderer::VideoColorSpace ResolveD3D11ColorSpace(
+    const MiniRtcNativeVideoFrame* native,
+    const VideoRenderer::VideoColorSpace& fallback) {
+  if (!native) return fallback;
+  return VideoRenderer::ColorSpaceFromMiniRtc(native);
 }
 
 bool IsValidD3D11NativeFrame(const MiniRtcNativeVideoFrame& frame) {
-  if (frame.struct_size < static_cast<uint32_t>(offsetof(MiniRtcNativeVideoFrame, copy_to_nv12) +
-                                                sizeof(frame.copy_to_nv12)) ||
+  if (frame.struct_size <
+          static_cast<uint32_t>(offsetof(MiniRtcNativeVideoFrame, copy_to_nv12) +
+                                sizeof(frame.copy_to_nv12)) ||
       !frame.owner || !frame.retain || !frame.release ||
       frame.width == 0 || frame.height == 0 ||
       (frame.width & 1u) != 0 || (frame.height & 1u) != 0 ||
@@ -1041,18 +1352,33 @@ bool IsValidD3D11NativeFrame(const MiniRtcNativeVideoFrame& frame) {
   switch (frame.type) {
     case MiniRtcNativeVideoFrameD3D11DecodedNv12:
       return frame.payload.d3d11_decoded_nv12.texture != nullptr;
+    case MiniRtcNativeVideoFrameD3D11DecodedP010:
+      return frame.payload.d3d11_decoded_p010.texture != nullptr;
     case MiniRtcNativeVideoFrameD3D11Ayuv444:
       return frame.payload.d3d11_ayuv444.texture != nullptr ||
              frame.payload.d3d11_ayuv444.shared_handle != nullptr;
     case MiniRtcNativeVideoFrameD3D11Nv12:
       return frame.payload.d3d11_nv12.texture != nullptr ||
              frame.payload.d3d11_nv12.shared_handle != nullptr;
+    case MiniRtcNativeVideoFrameD3D11P010:
+      return frame.payload.d3d11_p010.texture != nullptr ||
+             frame.payload.d3d11_p010.shared_handle != nullptr;
     case MiniRtcNativeVideoFrameCudaNv12:
       return frame.payload.cuda_nv12.y_device_pointer != 0 &&
              frame.payload.cuda_nv12.uv_device_pointer != 0 &&
              frame.payload.cuda_nv12.y_stride >= frame.width &&
              frame.payload.cuda_nv12.uv_stride >= frame.width &&
              frame.payload.cuda_nv12.context != nullptr;
+    case MiniRtcNativeVideoFrameCudaP010: {
+      const uint64_t min_stride = static_cast<uint64_t>(frame.width) * 2ULL;
+      return frame.payload.cuda_p010.y_device_pointer != 0 &&
+             frame.payload.cuda_p010.uv_device_pointer != 0 &&
+             static_cast<uint64_t>(frame.payload.cuda_p010.y_stride) >=
+                 min_stride &&
+             static_cast<uint64_t>(frame.payload.cuda_p010.uv_stride) >=
+                 min_stride &&
+             frame.payload.cuda_p010.context != nullptr;
+    }
     case MiniRtcNativeVideoFrameCpuNv12:
       return frame.payload.cpu_nv12.y_plane != nullptr &&
              frame.payload.cpu_nv12.uv_plane != nullptr &&
@@ -1076,9 +1402,13 @@ struct VideoConstants {
   float upscale_sharpness;
   uint32_t output_yuv_passthrough;
   uint32_t input_is_packed_yuv;
-  float padding;
+  uint32_t color_matrix;     // 0=BT.601, 1=BT.709, 2=BT.2020
+  uint32_t color_transfer;   // 0=SDR, 1=PQ ST.2084, 2=HLG
+  uint32_t is_10bit;         // 0=8-bit, 1=10-bit P010 MSB-aligned
+  uint32_t output_hdr10_pq;  // 0=SDR sRGB [0..1], 1=HDR10 BT.2020 PQ [0..1]
+  float content_peak_nits;   // Mastering/CLL peak nits (default 1000.0)
 };
-static_assert(sizeof(VideoConstants) == 80,
+static_assert(sizeof(VideoConstants) == 96,
               "VideoConstants must match HLSL cbuffer layout");
 static_assert((sizeof(VideoConstants) % 16) == 0,
               "VideoConstants must be 16-byte aligned for D3D11");
@@ -1102,7 +1432,11 @@ cbuffer VideoConstants : register(b0) {
   float  upscale_sharpness;
   uint   output_yuv_passthrough;
   uint   input_is_packed_yuv;
-  float  padding;
+  uint   color_matrix;
+  uint   color_transfer;
+  uint   is_10bit;
+  uint   output_hdr10_pq;
+  float  content_peak_nits;
 };
 
 struct VSOut {
@@ -1145,23 +1479,193 @@ float CasSharpenLuma(float c, float t, float b, float l, float r, float detail) 
   return saturate((c + weight * (t + b + l + r)) / (1.0 + 4.0 * weight));
 }
 
-float3 YuvToRgb(float3 yuv) {
-  float y = yuv.x;
-  float2 uv = yuv.yz - float2(128.0 / 255.0, 128.0 / 255.0);
-  if (full_range == 0u) {
-    y = (y - 16.0 / 255.0) * (255.0 / 219.0);
-    uv *= (255.0 / 224.0);
+float PqEotfScalar(float pq) {
+  const float m1 = 2610.0 / 16384.0;
+  const float m2 = 2523.0 / 4096.0 * 128.0;
+  const float c1 = 3424.0 / 4096.0;
+  const float c2 = 2413.0 / 4096.0 * 32.0;
+  const float c3 = 2392.0 / 4096.0 * 32.0;
+  float n = pow(max(saturate(pq), 0.0), 1.0 / m2);
+  float num = max(n - c1, 0.0);
+  float den = max(c2 - c3 * n, 1e-6);
+  return pow(max(num / den, 0.0), 1.0 / m1);
+}
+
+float3 PqEotf(float3 pq) {
+  return float3(PqEotfScalar(pq.r), PqEotfScalar(pq.g), PqEotfScalar(pq.b));
+}
+
+float PqOetfScalar(float lin) {
+  const float m1 = 2610.0 / 16384.0;
+  const float m2 = 2523.0 / 4096.0 * 128.0;
+  const float c1 = 3424.0 / 4096.0;
+  const float c2 = 2413.0 / 4096.0 * 32.0;
+  const float c3 = 2392.0 / 4096.0 * 32.0;
+  float y = pow(max(saturate(lin), 0.0), m1);
+  return pow(max((c1 + c2 * y) / (1.0 + c3 * y), 0.0), m2);
+}
+
+float3 PqOetf(float3 lin) {
+  return float3(PqOetfScalar(lin.r), PqOetfScalar(lin.g), PqOetfScalar(lin.b));
+}
+
+float HlgInvOetfScalar(float e) {
+  const float a = 0.17883277;
+  const float b = 0.28466892;
+  const float c = 0.55991073;
+  e = saturate(e);
+  return (e <= 0.5) ? (e * e) / 3.0 : (exp((e - c) / a) + b) / 12.0;
+}
+
+float3 HlgToLinearNits(float3 hlg) {
+  float3 lin = float3(HlgInvOetfScalar(hlg.r),
+                      HlgInvOetfScalar(hlg.g),
+                      HlgInvOetfScalar(hlg.b));
+  float ys = dot(lin, float3(0.2627, 0.6780, 0.0593));
+  float ootf = 1000.0 * pow(max(ys, 1e-6), 0.2);
+  return lin * ootf;
+}
+
+float Bt2390Eetf(float e_pq, float src_peak, float dst_peak) {
+  if (src_peak <= dst_peak + 1.0) return saturate(e_pq);
+  float e_src_max = max(PqOetfScalar(src_peak / 10000.0), 1e-5);
+  float e_dst_max = PqOetfScalar(dst_peak / 10000.0);
+  float e1 = saturate(e_pq / e_src_max);
+  float max_lum = clamp(e_dst_max / e_src_max, 0.01, 1.0);
+  float ks = 1.5 * max_lum - 0.5;
+  float e2 = e1;
+  if (e1 > ks && ks < 1.0) {
+    float span = max(1.0 - ks, 1e-5);
+    float b = saturate((e1 - ks) / span);
+    float b2 = b * b;
+    float b3 = b2 * b;
+    float h00 = 2.0 * b3 - 3.0 * b2 + 1.0;
+    float h10 = b3 - 2.0 * b2 + b;
+    float h01 = -2.0 * b3 + 3.0 * b2;
+    e2 = h00 * ks + h10 * span + h01 * max_lum;
   }
-  if (bt709 != 0u) {
-    return saturate(float3(
+  return clamp(e2 * e_src_max, 0.0, e_dst_max);
+}
+
+float3 Bt2020ToBt709(float3 c) {
+  float3 rgb709 = float3(
+      dot(c, float3( 1.6604910, -0.5876411, -0.0728499)),
+      dot(c, float3(-0.1245505,  1.1328999, -0.0083494)),
+      dot(c, float3(-0.0181508, -0.1005789,  1.1187297)));
+  float lowest = min(rgb709.r, min(rgb709.g, rgb709.b));
+  if (lowest < 0.0) {
+    float lum = dot(rgb709, float3(0.2126, 0.7152, 0.0722));
+    if (lum <= 0.0) {
+      rgb709 = float3(0.0, 0.0, 0.0);
+    } else {
+      float scale = lum / (lum - lowest);
+      rgb709 = lerp(float3(lum, lum, lum), rgb709, scale);
+    }
+  }
+  return saturate(rgb709);
+}
+
+float3 Bt709ToBt2020(float3 c) {
+  return max(float3(
+      dot(c, float3(0.6274040, 0.3292820, 0.0433136)),
+      dot(c, float3(0.0690970, 0.9195400, 0.0113612)),
+      dot(c, float3(0.0163916, 0.0880132, 0.8955950))), float3(0.0, 0.0, 0.0));
+}
+
+float3 LinearToSrgb(float3 lin) {
+  lin = saturate(lin);
+  float3 lo = 12.92 * lin;
+  float3 hi = 1.055 * pow(max(lin, float3(0.0031308, 0.0031308, 0.0031308)), 1.0 / 2.4) - 0.055;
+  return lerp(lo, hi, step(0.0031308, lin));
+}
+
+float3 SrgbToLinear(float3 srgb) {
+  srgb = saturate(srgb);
+  float3 lo = srgb / 12.92;
+  float3 hi = pow(max((srgb + 0.055) / 1.055, float3(0.0, 0.0, 0.0)), 2.4);
+  return lerp(lo, hi, step(0.04045, srgb));
+}
+
+float3 MapLinear2020NitsToSdrSrgb(float3 rgb_nits, float src_peak) {
+  const float dst_peak = 203.0;
+  rgb_nits = max(rgb_nits, float3(0.0, 0.0, 0.0));
+  float clamped_src = clamp(src_peak, dst_peak, 10000.0);
+  float max_c = max(rgb_nits.r, max(rgb_nits.g, rgb_nits.b));
+  float3 mapped_nits = rgb_nits;
+  if (max_c > 1e-5 && clamped_src > dst_peak + 1.0) {
+    float pq_max = PqOetfScalar(max_c / 10000.0);
+    float pq_mapped = Bt2390Eetf(pq_max, clamped_src, dst_peak);
+    float mapped_max_nits = PqEotfScalar(pq_mapped) * 10000.0;
+    mapped_nits = min(rgb_nits * (mapped_max_nits / max_c), float3(dst_peak, dst_peak, dst_peak));
+  } else {
+    mapped_nits = min(rgb_nits, float3(dst_peak, dst_peak, dst_peak));
+  }
+  float3 lin709 = Bt2020ToBt709(mapped_nits / dst_peak);
+  return LinearToSrgb(lin709);
+}
+
+float3 YuvToRgbAndMap(float3 yuv) {
+  float y = yuv.x;
+  float2 uv;
+  if (is_10bit != 0u || pixel_format == 3u) {
+    uv = yuv.yz - float2(32768.0 / 65535.0, 32768.0 / 65535.0);
+    if (full_range == 0u) {
+      y = (y - (4096.0 / 65535.0)) * (65535.0 / 56064.0);
+      uv *= (65535.0 / 57344.0);
+    } else {
+      y *= (65535.0 / 65472.0);
+      uv *= (65535.0 / 65472.0);
+    }
+  } else {
+    uv = yuv.yz - float2(128.0 / 255.0, 128.0 / 255.0);
+    if (full_range == 0u) {
+      y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+      uv *= (255.0 / 224.0);
+    }
+  }
+
+  float3 rgb;
+  if (color_matrix == 2u) {
+    rgb = saturate(float3(
+        y + 1.4746 * uv.y,
+        y - 0.164553 * uv.x - 0.571353 * uv.y,
+        y + 1.8814 * uv.x));
+  } else if (color_matrix == 1u || bt709 != 0u) {
+    rgb = saturate(float3(
         y + 1.5748 * uv.y,
         y - 0.187324 * uv.x - 0.468124 * uv.y,
         y + 1.8556 * uv.x));
+  } else {
+    rgb = saturate(float3(
+        y + 1.402 * uv.y,
+        y - 0.344136 * uv.x - 0.714136 * uv.y,
+        y + 1.772 * uv.x));
   }
-  return saturate(float3(
-      y + 1.402 * uv.y,
-      y - 0.344136 * uv.x - 0.714136 * uv.y,
-      y + 1.772 * uv.x));
+
+  if (color_transfer != 0u) {
+    if (output_hdr10_pq != 0u) {
+      // Native HDR10 SwapChain (R10G10B10A2_UNORM + G2084_NONE_P2020):
+      // ST.2084 PQ passes through bit-accurately; HLG converts to PQ.
+      if (color_transfer == 1u) {
+        return rgb;
+      }
+      float3 hlg_nits = HlgToLinearNits(rgb);
+      return PqOetf(hlg_nits / 10000.0);
+    }
+    // SDR display: ST.2084 PQ / HLG -> BT.2390 Tone-Map -> BT.709 -> sRGB.
+    float3 lin_nits = (color_transfer == 1u)
+        ? (PqEotf(rgb) * 10000.0)
+        : HlgToLinearNits(rgb);
+    return MapLinear2020NitsToSdrSrgb(lin_nits, content_peak_nits);
+  }
+
+  if (output_hdr10_pq != 0u) {
+    // Transient SDR frame rendered on HDR10 PQ swapchain.
+    float3 lin = SrgbToLinear(rgb);
+    float3 lin2020 = (color_matrix == 2u) ? lin : Bt709ToBt2020(lin);
+    return PqOetf(lin2020 * (203.0 / 10000.0));
+  }
+  return rgb;
 }
 
 float2 ClampYCoord(float2 logical_uv) {
@@ -1180,7 +1684,7 @@ float2 ClampUvCoord(float2 logical_uv) {
 
 float3 SampleLogicalLinear(float2 logical_uv) {
   float2 tc_y = ClampYCoord(logical_uv);
-  if (pixel_format == 0u) {
+  if (pixel_format == 0u || pixel_format == 3u) {
     float y = tex_y.SampleLevel(linear_sampler, tc_y, 0.0).r;
     float2 uv = tex_uv.SampleLevel(linear_sampler, ClampUvCoord(logical_uv), 0.0).rg;
     return float3(y, uv.x, uv.y);
@@ -1241,7 +1745,7 @@ float3 SampleCatmullRomCas(float2 logical_uv) {
   float wb = w12.x * w3.y;
   float inv_w = 1.0 / (wt + wl + wc + wr + wb);
 
-  if (pixel_format == 0u) {
+  if (pixel_format == 0u || pixel_format == 3u) {
     // 5-tap Catmull-Rom Bicubic luma reusing cardinal taps for CAS + 1 UV fetch (6 fetches total).
     float y_t = tex_y.SampleLevel(linear_sampler, ClampYCoord(float2(tc12.x, tc0.y)), 0.0).r;
     float y_l = tex_y.SampleLevel(linear_sampler, ClampYCoord(float2(tc0.x, tc12.y)), 0.0).r;
@@ -1286,7 +1790,7 @@ float4 VideoPS(VSOut input) : SV_Target {
     sample_color = SampleCatmullRomCas(input.uv);
   } else if (filter_mode == 1u) {
     float2 tc_y = ClampYCoord(input.uv);
-    if (pixel_format == 0u) {
+    if (pixel_format == 0u || pixel_format == 3u) {
       // Exact point-sampled luma + smooth linear 4:2:0 chroma.
       float y = tex_y.SampleLevel(point_sampler, tc_y, 0.0).r;
       float2 uv = tex_uv.SampleLevel(linear_sampler, ClampUvCoord(input.uv), 0.0).rg;
@@ -1306,9 +1810,12 @@ float4 VideoPS(VSOut input) : SV_Target {
   }
 
   if (pixel_format == 2u && input_is_packed_yuv == 0u) {
+    if (output_hdr10_pq != 0u) {
+      return float4(PqOetf(Bt709ToBt2020(SrgbToLinear(sample_color)) * (203.0 / 10000.0)), 1.0);
+    }
     return float4(saturate(sample_color), 1.0);
   }
-  return float4(YuvToRgb(sample_color), 1.0);
+  return float4(YuvToRgbAndMap(sample_color), 1.0);
 }
 )hlsl";
 
@@ -2462,28 +2969,33 @@ class CudaD3D11Uploader {
     device_.Reset();
     width_ = 0;
     height_ = 0;
+    is_p010_ = false;
   }
 
   bool Upload(ID3D11Device* device, const MiniRtcNativeVideoFrame& frame,
               ID3D11ShaderResourceView** out_y_srv,
               ID3D11ShaderResourceView** out_uv_srv) {
-    if (disabled_ || !device || frame.type != MiniRtcNativeVideoFrameCudaNv12) {
+    const bool is_nv12 = (frame.type == MiniRtcNativeVideoFrameCudaNv12);
+    const bool is_p010 = (frame.type == MiniRtcNativeVideoFrameCudaP010);
+    if (disabled_ || !device || (!is_nv12 && !is_p010)) {
       return false;
     }
     if (!EnsureApiLoaded()) {
       disabled_ = true;
       return false;
     }
-    const auto& cuda_frame = frame.payload.cuda_nv12;
-    auto target_ctx = static_cast<CUcontext>(cuda_frame.context);
+    auto target_ctx = static_cast<CUcontext>(
+        is_p010 ? frame.payload.cuda_p010.context
+                : frame.payload.cuda_nv12.context);
     if (!target_ctx || frame.width == 0 || frame.height == 0) return false;
 
     const UINT w = frame.width;
     const UINT h = frame.height;
     if (device_.Get() != device || context_ != target_ctx ||
-        width_ != w || height_ != h || !res_y_ || !res_uv_) {
+        width_ != w || height_ != h || is_p010_ != is_p010 ||
+        !res_y_ || !res_uv_) {
       Reset();
-      if (!InitializeForDevice(device, target_ctx, w, h)) {
+      if (!InitializeForDevice(device, target_ctx, w, h, is_p010)) {
         Reset();
         disabled_ = true;
         return false;
@@ -2495,6 +3007,19 @@ class CudaD3D11Uploader {
       disabled_ = true;
       return false;
     }
+    const CUdeviceptr y_ptr = static_cast<CUdeviceptr>(
+        is_p010 ? frame.payload.cuda_p010.y_device_pointer
+                : frame.payload.cuda_nv12.y_device_pointer);
+    const CUdeviceptr uv_ptr = static_cast<CUdeviceptr>(
+        is_p010 ? frame.payload.cuda_p010.uv_device_pointer
+                : frame.payload.cuda_nv12.uv_device_pointer);
+    const size_t y_pitch = is_p010 ? frame.payload.cuda_p010.y_stride
+                                   : frame.payload.cuda_nv12.y_stride;
+    const size_t uv_pitch = is_p010 ? frame.payload.cuda_p010.uv_stride
+                                    : frame.payload.cuda_nv12.uv_stride;
+    const size_t row_bytes = is_p010 ? static_cast<size_t>(w) * 2u
+                                     : static_cast<size_t>(w);
+
     CUgraphicsResource resources[2] = {res_y_, res_uv_};
     CUresult res = api_.map_resources(2, resources, stream_);
     bool mapped = (res == CUDA_SUCCESS);
@@ -2509,22 +3034,22 @@ class CudaD3D11Uploader {
     if (res == CUDA_SUCCESS) {
       CUDA_MEMCPY2D copy_y{};
       copy_y.srcMemoryType = CU_MEMORYTYPE_DEVICE;
-      copy_y.srcDevice = static_cast<CUdeviceptr>(cuda_frame.y_device_pointer);
-      copy_y.srcPitch = cuda_frame.y_stride;
+      copy_y.srcDevice = y_ptr;
+      copy_y.srcPitch = y_pitch;
       copy_y.dstMemoryType = CU_MEMORYTYPE_ARRAY;
       copy_y.dstArray = y_array;
-      copy_y.WidthInBytes = w;
+      copy_y.WidthInBytes = row_bytes;
       copy_y.Height = h;
       res = api_.memcpy_2d_async(&copy_y, stream_);
     }
     if (res == CUDA_SUCCESS) {
       CUDA_MEMCPY2D copy_uv{};
       copy_uv.srcMemoryType = CU_MEMORYTYPE_DEVICE;
-      copy_uv.srcDevice = static_cast<CUdeviceptr>(cuda_frame.uv_device_pointer);
-      copy_uv.srcPitch = cuda_frame.uv_stride;
+      copy_uv.srcDevice = uv_ptr;
+      copy_uv.srcPitch = uv_pitch;
       copy_uv.dstMemoryType = CU_MEMORYTYPE_ARRAY;
       copy_uv.dstArray = uv_array;
-      copy_uv.WidthInBytes = w;
+      copy_uv.WidthInBytes = row_bytes;
       copy_uv.Height = h / 2u;
       res = api_.memcpy_2d_async(&copy_uv, stream_);
     }
@@ -2539,15 +3064,17 @@ class CudaD3D11Uploader {
     api_.ctx_pop(&popped);
 
     if (res != CUDA_SUCCESS) {
-      LOG_WARN("D3D11 Flip CUDA interop upload failed (code={}); falling back to CPU NV12 upload",
+      LOG_WARN("D3D11 Flip CUDA interop upload failed (code={}); falling back to CPU upload",
                static_cast<int>(res));
       Reset();
       disabled_ = true;
       return false;
     }
-    if (!logged_success_) {
+    if (!logged_success_ || logged_p010_ != is_p010) {
       logged_success_ = true;
-      LOG_INFO("D3D11 Flip: zero-copy CUDA->D3D11 NV12 upload enabled ({}x{})", w, h);
+      logged_p010_ = is_p010;
+      LOG_INFO("D3D11 Flip: zero-copy CUDA->D3D11 {} upload enabled ({}x{})",
+               is_p010 ? "P010 10-bit" : "NV12", w, h);
     }
     *out_y_srv = y_srv_.Get();
     *out_uv_srv = uv_srv_.Get();
@@ -2601,13 +3128,14 @@ class CudaD3D11Uploader {
     return api_.loaded;
   }
 
-  bool InitializeForDevice(ID3D11Device* device, CUcontext ctx, UINT w, UINT h) {
+  bool InitializeForDevice(ID3D11Device* device, CUcontext ctx, UINT w, UINT h,
+                           bool is_p010) {
     D3D11_TEXTURE2D_DESC y_desc{};
     y_desc.Width = w;
     y_desc.Height = h;
     y_desc.MipLevels = 1;
     y_desc.ArraySize = 1;
-    y_desc.Format = DXGI_FORMAT_R8_UNORM;
+    y_desc.Format = is_p010 ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
     y_desc.SampleDesc.Count = 1;
     y_desc.Usage = D3D11_USAGE_DEFAULT;
     y_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -2615,7 +3143,7 @@ class CudaD3D11Uploader {
     D3D11_TEXTURE2D_DESC uv_desc = y_desc;
     uv_desc.Width = w / 2u;
     uv_desc.Height = h / 2u;
-    uv_desc.Format = DXGI_FORMAT_R8G8_UNORM;
+    uv_desc.Format = is_p010 ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
 
     if (FAILED(device->CreateTexture2D(&y_desc, nullptr, y_tex_.GetAddressOf())) ||
         FAILED(device->CreateTexture2D(&uv_desc, nullptr, uv_tex_.GetAddressOf())) ||
@@ -2640,7 +3168,7 @@ class CudaD3D11Uploader {
     api_.ctx_pop(&popped);
     if (res != CUDA_SUCCESS) {
       LOG_WARN("D3D11 Flip cuGraphicsD3D11RegisterResource failed (code={}); "
-               "using CPU NV12 upload fallback",
+               "using CPU upload fallback",
                static_cast<int>(res));
       return false;
     }
@@ -2648,6 +3176,7 @@ class CudaD3D11Uploader {
     context_ = ctx;
     width_ = w;
     height_ = h;
+    is_p010_ = is_p010;
     return true;
   }
 
@@ -2663,8 +3192,10 @@ class CudaD3D11Uploader {
   CUgraphicsResource res_uv_ = nullptr;
   UINT width_ = 0;
   UINT height_ = 0;
+  bool is_p010_ = false;
   bool disabled_ = false;
   bool logged_success_ = false;
+  bool logged_p010_ = false;
 };
 #endif  // defined(USE_CUDA) && USE_CUDA
 
@@ -2833,6 +3364,75 @@ class SameDeviceVideoProcessor {
   bool last_full_range_ = false;
 };
 
+// Same-device GPU P010 copy texture used only if a decoder P010 texture lacks
+// D3D11_BIND_SHADER_RESOURCE, preserving full 10-bit HDR without CPU readback.
+class SameDeviceP010Copy {
+ public:
+  void Reset() {
+    uv_srv_.Reset();
+    y_srv_.Reset();
+    tex_.Reset();
+    device_.Reset();
+    width_ = 0;
+    height_ = 0;
+  }
+
+  bool Copy(ID3D11Device* device, ID3D11DeviceContext* context,
+            ID3D11Texture2D* input, UINT tex_w, UINT tex_h,
+            ID3D11ShaderResourceView** out_y_srv,
+            ID3D11ShaderResourceView** out_uv_srv) {
+    if (!device || !context || !input || tex_w == 0 || tex_h == 0) {
+      return false;
+    }
+    if (device_.Get() != device || width_ != tex_w || height_ != tex_h ||
+        !tex_ || !y_srv_ || !uv_srv_) {
+      Reset();
+      D3D11_TEXTURE2D_DESC td{};
+      td.Width = tex_w;
+      td.Height = tex_h;
+      td.MipLevels = 1;
+      td.ArraySize = 1;
+      td.Format = DXGI_FORMAT_P010;
+      td.SampleDesc.Count = 1;
+      td.Usage = D3D11_USAGE_DEFAULT;
+      td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+      D3D11_SHADER_RESOURCE_VIEW_DESC y_desc{};
+      y_desc.Format = DXGI_FORMAT_R16_UNORM;
+      y_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      y_desc.Texture2D.MipLevels = 1;
+      D3D11_SHADER_RESOURCE_VIEW_DESC uv_desc{};
+      uv_desc.Format = DXGI_FORMAT_R16G16_UNORM;
+      uv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      uv_desc.Texture2D.MipLevels = 1;
+
+      if (FAILED(device->CreateTexture2D(&td, nullptr, tex_.GetAddressOf())) ||
+          FAILED(device->CreateShaderResourceView(tex_.Get(), &y_desc,
+                                                  y_srv_.GetAddressOf())) ||
+          FAILED(device->CreateShaderResourceView(tex_.Get(), &uv_desc,
+                                                  uv_srv_.GetAddressOf()))) {
+        Reset();
+        return false;
+      }
+      device_ = device;
+      width_ = tex_w;
+      height_ = tex_h;
+    }
+    context->CopySubresourceRegion(tex_.Get(), 0, 0, 0, 0, input, 0, nullptr);
+    *out_y_srv = y_srv_.Get();
+    *out_uv_srv = uv_srv_.Get();
+    return true;
+  }
+
+ private:
+  ComPtr<ID3D11Device> device_;
+  ComPtr<ID3D11Texture2D> tex_;
+  ComPtr<ID3D11ShaderResourceView> y_srv_;
+  ComPtr<ID3D11ShaderResourceView> uv_srv_;
+  UINT width_ = 0;
+  UINT height_ = 0;
+};
+
 struct QueuedFrame {
   std::vector<uint8_t> cpu_nv12;
   NativeVideoFrameRef native_frame;
@@ -2867,6 +3467,7 @@ struct ScaleTarget {
   ComPtr<ID3D11ShaderResourceView> srv;
   UINT width = 0;
   UINT height = 0;
+  DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 
   void Reset() {
     srv.Reset();
@@ -2874,6 +3475,7 @@ struct ScaleTarget {
     texture.Reset();
     width = 0;
     height = 0;
+    format = DXGI_FORMAT_UNKNOWN;
   }
 };
 
@@ -2945,6 +3547,9 @@ struct D3D11FlipVideoRenderer::Impl {
   std::atomic<uint32_t> active_windowed_backend_atomic{
       static_cast<uint32_t>(WindowedSurfaceBackend::None)};
   std::atomic<bool> ui_update_pending{false};
+  std::atomic<bool> local_display_hdr_capable_atomic{false};
+  std::atomic<bool> hdr_output_active_atomic{false};
+  std::atomic<bool> receiving_hdr_atomic{false};
 
   // Render-thread synchronization & lifetime.
   HANDLE wake_event = nullptr;
@@ -2974,6 +3579,7 @@ struct D3D11FlipVideoRenderer::Impl {
   size_t next_cpu_slot = 0;
   std::array<ScaleTarget, 2> scale_targets{};
   SameDeviceVideoProcessor video_processor;
+  SameDeviceP010Copy p010_copy;
 #if defined(USE_CUDA) && USE_CUDA
   CudaD3D11Uploader cuda_uploader;
 #endif
@@ -2983,11 +3589,21 @@ struct D3D11FlipVideoRenderer::Impl {
   UINT swap_chain_flags = 0;
   HWND swap_chain_hwnd = nullptr;
   bool swap_chain_is_composition = false;
+  SwapChainColorMode swap_chain_color_mode = SwapChainColorMode::SdrBgra8;
+  HdrSwapChainStateMachine hdr_state_machine;
+  HMONITOR last_hdr_monitor = nullptr;
+  std::chrono::steady_clock::time_point last_hdr_probe_at{};
+  bool hdr_metadata_applied = false;
+  uint16_t applied_max_cll = 0;
+  uint16_t applied_max_fall = 0;
+  uint32_t applied_max_mastering = 0;
+  uint32_t applied_min_mastering = 0;
   bool tearing_supported = false;
   bool swapchain_allows_tearing = false;
   bool presented_once_on_swapchain = false;
   bool nv12_direct_srv_failed = false;
   bool logged_nv12_srv_path = false;
+  bool logged_p010_srv_path = false;
   bool logged_vp_blt_path = false;
   bool logged_ayuv_path = false;
   bool logged_cpu_path = false;
@@ -3154,6 +3770,7 @@ struct D3D11FlipVideoRenderer::Impl {
       child_visible = false;
       dcomp_visible = false;
       visible_mode = PresentationMode::Disabled;
+      hdr_output_active_atomic.store(false, std::memory_order_release);
       UpdateAtomicsLocked();
     }
     if (child_copy && IsWindow(child_copy) && IsWindowVisible(child_copy)) {
@@ -3195,6 +3812,8 @@ struct D3D11FlipVideoRenderer::Impl {
       control_handle_state = {};
       control_handle_create_failed = false;
       host_transparent_dcomp_ready = false;
+      hdr_output_active_atomic.store(false, std::memory_order_release);
+      receiving_hdr_atomic.store(false, std::memory_order_release);
       UpdateAtomicsLocked();
     }
     JoinRenderThreadOnUiThread();
@@ -3253,6 +3872,8 @@ struct D3D11FlipVideoRenderer::Impl {
     const bool hwnd_visible =
         window_visible && IsWindowVisible(host_copy) && !IsIconic(host_copy);
     const bool foreground = (GetForegroundWindow() == host_copy);
+    local_display_hdr_capable_atomic.store(QueryMonitorHdrCached(host_copy),
+                                           std::memory_order_release);
 
     GUITHREADINFO gti{};
     gti.cbSize = sizeof(gti);
@@ -3662,6 +4283,12 @@ struct D3D11FlipVideoRenderer::Impl {
     swap_chain_flags = 0;
     swap_chain_hwnd = nullptr;
     swap_chain_is_composition = false;
+    swap_chain_color_mode = SwapChainColorMode::SdrBgra8;
+    hdr_metadata_applied = false;
+    applied_max_cll = 0;
+    applied_max_fall = 0;
+    applied_max_mastering = 0;
+    applied_min_mastering = 0;
     swapchain_allows_tearing = false;
     presented_once_on_swapchain = false;
   }
@@ -3673,6 +4300,10 @@ struct D3D11FlipVideoRenderer::Impl {
     for (auto& cs : cpu_slots) cs.Reset();
     next_cpu_slot = 0;
     video_processor.Reset();
+    p010_copy.Reset();
+    hdr_state_machine.OnDisplayOrDeviceChanged();
+    last_hdr_monitor = nullptr;
+    last_hdr_probe_at = {};
 #if defined(USE_CUDA) && USE_CUDA
     cuda_uploader.Reset();
 #endif
@@ -3838,9 +4469,109 @@ struct D3D11FlipVideoRenderer::Impl {
     return SUCCEEDED(hr);
   }
 
+  bool ConfigureSwapChainColorSpaceOnRenderThread(SwapChainColorMode mode) {
+    if (!swap_chain) return false;
+    ComPtr<IDXGISwapChain3> sc3;
+    if (FAILED(swap_chain.As(&sc3))) {
+      return mode == SwapChainColorMode::SdrBgra8;
+    }
+    if (mode == SwapChainColorMode::Hdr10Rgb10A2) {
+      UINT support = 0;
+      const HRESULT check_hr = sc3->CheckColorSpaceSupport(
+          DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, &support);
+      if (FAILED(check_hr) ||
+          (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) == 0u) {
+        LOG_WARN("D3D11 Flip: HDR10 color space G2084_NONE_P2020 not supported "
+                 "(hr=0x{:08x}, support=0x{:x}); falling back to SDR BT.2390",
+                 static_cast<uint32_t>(check_hr), support);
+        return false;
+      }
+      const HRESULT set_hr =
+          sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+      if (FAILED(set_hr)) {
+        LOG_WARN("D3D11 Flip: SetColorSpace1(G2084_NONE_P2020) failed "
+                 "(hr=0x{:08x}); falling back to SDR BT.2390",
+                 static_cast<uint32_t>(set_hr));
+        return false;
+      }
+      return true;
+    }
+    // Restore standard SDR color space and clear any prior HDR10 static metadata.
+    sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    ComPtr<IDXGISwapChain4> sc4;
+    if (SUCCEEDED(swap_chain.As(&sc4))) {
+      sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr);
+    }
+    return true;
+  }
+
+  void ApplyHdr10MetadataOnRenderThread(
+      const VideoRenderer::VideoColorSpace& color) {
+    if (!swap_chain || swap_chain_color_mode != SwapChainColorMode::Hdr10Rgb10A2) {
+      return;
+    }
+    const uint32_t max_mastering =
+        color.max_mastering_luminance_nits > 0.0f
+            ? static_cast<uint32_t>(std::clamp(
+                  std::lround(color.max_mastering_luminance_nits), 100L,
+                  10000L))
+            : 1000u;
+    const uint32_t min_mastering =
+        color.min_mastering_luminance_nits > 0.0f
+            ? static_cast<uint32_t>(std::clamp(
+                  std::lround(color.min_mastering_luminance_nits * 10000.0f),
+                  1L, 100000L))
+            : 50u;
+    const uint16_t max_cll =
+        color.max_cll_nits > 0.0f
+            ? static_cast<uint16_t>(
+                  std::clamp(std::lround(color.max_cll_nits), 100L, 10000L))
+            : static_cast<uint16_t>(max_mastering);
+    const uint16_t max_fall =
+        color.max_fall_nits > 0.0f
+            ? static_cast<uint16_t>(std::clamp(
+                  std::lround(color.max_fall_nits), 1L,
+                  static_cast<long>(max_cll)))
+            : static_cast<uint16_t>((std::min)(400u, max_mastering));
+
+    if (hdr_metadata_applied && applied_max_cll == max_cll &&
+        applied_max_fall == max_fall &&
+        applied_max_mastering == max_mastering &&
+        applied_min_mastering == min_mastering) {
+      return;
+    }
+    ComPtr<IDXGISwapChain4> sc4;
+    if (FAILED(swap_chain.As(&sc4))) {
+      return;
+    }
+    DXGI_HDR_METADATA_HDR10 meta{};
+    // ITU-R BT.2020 chromaticity primaries and D65 white point (units: 0.00002).
+    meta.RedPrimary[0] = 35400u;
+    meta.RedPrimary[1] = 14600u;
+    meta.GreenPrimary[0] = 8500u;
+    meta.GreenPrimary[1] = 39850u;
+    meta.BluePrimary[0] = 6550u;
+    meta.BluePrimary[1] = 2300u;
+    meta.WhitePoint[0] = 15635u;
+    meta.WhitePoint[1] = 16450u;
+    meta.MaxMasteringLuminance = max_mastering;
+    meta.MinMasteringLuminance = min_mastering;
+    meta.MaxContentLightLevel = max_cll;
+    meta.MaxFrameAverageLightLevel = max_fall;
+    if (SUCCEEDED(sc4->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10,
+                                      sizeof(meta), &meta))) {
+      hdr_metadata_applied = true;
+      applied_max_cll = max_cll;
+      applied_max_fall = max_fall;
+      applied_max_mastering = max_mastering;
+      applied_min_mastering = min_mastering;
+    }
+  }
+
   bool EnsureSwapChainOnRenderThread(PresentationMode mode,
                                      WindowedSurfaceBackend backend, HWND host,
                                      HWND child, UINT width, UINT height,
+                                     SwapChainColorMode desired_color_mode,
                                      bool* out_device_lost,
                                      bool* out_dcomp_failed) {
     *out_device_lost = false;
@@ -3854,7 +4585,8 @@ struct D3D11FlipVideoRenderer::Impl {
     if (!target_hwnd) return false;
 
     if (swap_chain && swap_chain_is_composition == use_composition &&
-        swap_chain_hwnd == target_hwnd) {
+        swap_chain_hwnd == target_hwnd &&
+        swap_chain_color_mode == desired_color_mode) {
       if (swap_chain_width == width && swap_chain_height == height &&
           back_buffer_rtv) {
         return true;
@@ -3897,6 +4629,11 @@ struct D3D11FlipVideoRenderer::Impl {
       return false;
     }
 
+    const DXGI_FORMAT desired_format =
+        (desired_color_mode == SwapChainColorMode::Hdr10Rgb10A2)
+            ? DXGI_FORMAT_R10G10B10A2_UNORM
+            : DXGI_FORMAT_B8G8R8A8_UNORM;
+
     if (use_composition) {
       if (!dcomp_surface.EnsureInitialized(device.Get(), host)) {
         *out_dcomp_failed = true;
@@ -3920,7 +4657,7 @@ struct D3D11FlipVideoRenderer::Impl {
         DXGI_SWAP_CHAIN_DESC1 desc{};
         desc.Width = width;
         desc.Height = height;
-        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.Format = desired_format;
         desc.SampleDesc.Count = 1;
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.BufferCount = attempt.buffer_count;
@@ -3941,6 +4678,15 @@ struct D3D11FlipVideoRenderer::Impl {
         }
       }
       if (FAILED(hr) || !swap_chain) {
+        if (desired_color_mode == SwapChainColorMode::Hdr10Rgb10A2) {
+          LOG_WARN("D3D11 DComp HDR10 R10G10B10A2 swapchain failed (hr=0x{:08x}); "
+                   "retrying SDR BGRA8 with BT.2390 tone-mapping",
+                   static_cast<uint32_t>(hr));
+          hdr_state_machine.OnHdr10SwapChainFailed();
+          return EnsureSwapChainOnRenderThread(
+              mode, backend, host, child, width, height,
+              SwapChainColorMode::SdrBgra8, out_device_lost, out_dcomp_failed);
+        }
         LOG_WARN(
             "D3D11 Flip CreateSwapChainForComposition failed (hr=0x{:08x}); "
             "falling back to cropped WS_CHILD Flip Model",
@@ -3950,11 +4696,20 @@ struct D3D11FlipVideoRenderer::Impl {
         return false;
       }
 
+      if (!ConfigureSwapChainColorSpaceOnRenderThread(desired_color_mode)) {
+        ReleaseSwapChainOnRenderThread();
+        hdr_state_machine.OnHdr10SwapChainFailed();
+        return EnsureSwapChainOnRenderThread(
+            mode, backend, host, child, width, height,
+            SwapChainColorMode::SdrBgra8, out_device_lost, out_dcomp_failed);
+      }
+
       swap_chain_width = width;
       swap_chain_height = height;
       swap_chain_flags = chosen.flags;
       swap_chain_hwnd = host;
       swap_chain_is_composition = true;
+      swap_chain_color_mode = desired_color_mode;
       tearing_supported = false;
       swapchain_allows_tearing = false;
       presented_once_on_swapchain = false;
@@ -3983,13 +4738,17 @@ struct D3D11FlipVideoRenderer::Impl {
         }
         UpdateAtomicsLocked();
       }
-      if (!logged_dcomp_swapchain_config) {
+      if (!logged_dcomp_swapchain_config ||
+          desired_color_mode == SwapChainColorMode::Hdr10Rgb10A2) {
         logged_dcomp_swapchain_config = true;
         LOG_INFO(
-            "D3D11 DirectComposition SwapChain ready: {}x{}, buffers={}, "
-            "waitable={}",
-            width, height, chosen.buffer_count,
-            frame_latency_waitable != nullptr);
+            "D3D11 DirectComposition SwapChain ready: {}x{}, format={}, "
+            "buffers={}, waitable={}",
+            width, height,
+            desired_color_mode == SwapChainColorMode::Hdr10Rgb10A2
+                ? "R10G10B10A2_HDR10"
+                : "BGRA8_SDR",
+            chosen.buffer_count, frame_latency_waitable != nullptr);
       }
       return true;
     }
@@ -4026,7 +4785,7 @@ struct D3D11FlipVideoRenderer::Impl {
       DXGI_SWAP_CHAIN_DESC1 desc{};
       desc.Width = width;
       desc.Height = height;
-      desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+      desc.Format = desired_format;
       desc.SampleDesc.Count = 1;
       desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
       desc.BufferCount = attempt.buffer_count;
@@ -4047,10 +4806,27 @@ struct D3D11FlipVideoRenderer::Impl {
       }
     }
     if (FAILED(hr) || !swap_chain) {
+      if (desired_color_mode == SwapChainColorMode::Hdr10Rgb10A2) {
+        LOG_WARN("D3D11 Flip HDR10 R10G10B10A2 swapchain failed (hr=0x{:08x}); "
+                 "retrying SDR BGRA8 with BT.2390 tone-mapping",
+                 static_cast<uint32_t>(hr));
+        hdr_state_machine.OnHdr10SwapChainFailed();
+        return EnsureSwapChainOnRenderThread(
+            mode, backend, host, child, width, height,
+            SwapChainColorMode::SdrBgra8, out_device_lost, out_dcomp_failed);
+      }
       LOG_WARN("D3D11 Flip CreateSwapChainForHwnd failed (hr=0x{:08x}); "
                "disabling DirectScanout",
                static_cast<uint32_t>(hr));
       return false;
+    }
+
+    if (!ConfigureSwapChainColorSpaceOnRenderThread(desired_color_mode)) {
+      ReleaseSwapChainOnRenderThread();
+      hdr_state_machine.OnHdr10SwapChainFailed();
+      return EnsureSwapChainOnRenderThread(
+          mode, backend, host, child, width, height,
+          SwapChainColorMode::SdrBgra8, out_device_lost, out_dcomp_failed);
     }
 
     factory2->MakeWindowAssociation(
@@ -4062,6 +4838,7 @@ struct D3D11FlipVideoRenderer::Impl {
     swap_chain_flags = chosen.flags;
     swap_chain_hwnd = child;
     swap_chain_is_composition = false;
+    swap_chain_color_mode = desired_color_mode;
     swapchain_allows_tearing = chosen.has_tearing;
     presented_once_on_swapchain = false;
 
@@ -4078,11 +4855,17 @@ struct D3D11FlipVideoRenderer::Impl {
       return false;
     }
 
-    if (!logged_swapchain_config) {
+    if (!logged_swapchain_config ||
+        desired_color_mode == SwapChainColorMode::Hdr10Rgb10A2) {
       logged_swapchain_config = true;
-      LOG_INFO("D3D11 Flip SwapChain ready: {}x{}, buffers={}, waitable={}, allow_tearing={}",
-               width, height, chosen.buffer_count,
-               frame_latency_waitable != nullptr, swapchain_allows_tearing);
+      LOG_INFO("D3D11 Flip SwapChain ready: {}x{}, format={}, buffers={}, "
+               "waitable={}, allow_tearing={}",
+               width, height,
+               desired_color_mode == SwapChainColorMode::Hdr10Rgb10A2
+                   ? "R10G10B10A2_HDR10"
+                   : "BGRA8_SDR",
+               chosen.buffer_count, frame_latency_waitable != nullptr,
+               swapchain_allows_tearing);
     }
     return true;
   }
@@ -4171,16 +4954,23 @@ struct D3D11FlipVideoRenderer::Impl {
     return true;
   }
 
-  bool EnsureScaleTargetOnRenderThread(size_t index, UINT width, UINT height) {
+  bool EnsureScaleTargetOnRenderThread(size_t index, UINT width, UINT height,
+                                       bool high_precision = false) {
+    const DXGI_FORMAT desired_fmt = high_precision
+                                        ? DXGI_FORMAT_R16G16B16A16_UNORM
+                                        : DXGI_FORMAT_R8G8B8A8_UNORM;
     auto& st = scale_targets[index];
-    if (st.texture && st.width == width && st.height == height) return true;
+    if (st.texture && st.width == width && st.height == height &&
+        st.format == desired_fmt) {
+      return true;
+    }
     st.Reset();
     D3D11_TEXTURE2D_DESC td{};
     td.Width = width;
     td.Height = height;
     td.MipLevels = 1;
     td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.Format = desired_fmt;
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -4194,6 +4984,7 @@ struct D3D11FlipVideoRenderer::Impl {
     }
     st.width = width;
     st.height = height;
+    st.format = desired_fmt;
     return true;
   }
 
@@ -4258,6 +5049,12 @@ struct D3D11FlipVideoRenderer::Impl {
             native->payload.d3d11_decoded_nv12.texture);
         tex->GetDevice(retained_decoder_device.GetAddressOf());
         preferred_device = retained_decoder_device.Get();
+      } else if (native->type == MiniRtcNativeVideoFrameD3D11DecodedP010 &&
+                 native->payload.d3d11_decoded_p010.texture) {
+        auto* tex = static_cast<ID3D11Texture2D*>(
+            native->payload.d3d11_decoded_p010.texture);
+        tex->GetDevice(retained_decoder_device.GetAddressOf());
+        preferred_device = retained_decoder_device.Get();
       }
     }
 
@@ -4266,17 +5063,53 @@ struct D3D11FlipVideoRenderer::Impl {
                                         /*disable_permanently=*/true);
       return;
     }
+
+    VideoRenderer::VideoColorSpace color_space =
+        ResolveD3D11ColorSpace(frame.native_frame.Get(), frame.color);
+    const bool incoming_is_hdr = color_space.IsHdr();
+
+    // Real-time monitor HDR probe via IDXGIOutput6::GetDesc1() (re-probed
+    // immediately on monitor move, otherwise every 500ms).
+    HWND probe_hwnd = host ? host : child;
+    const HMONITOR current_monitor =
+        (probe_hwnd && IsWindow(probe_hwnd))
+            ? MonitorFromWindow(probe_hwnd, MONITOR_DEFAULTTONEAREST)
+            : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    const auto now_probe = std::chrono::steady_clock::now();
+    if (current_monitor != last_hdr_monitor ||
+        last_hdr_probe_at == std::chrono::steady_clock::time_point{} ||
+        (now_probe - last_hdr_probe_at) >= std::chrono::milliseconds(500)) {
+      if (current_monitor != last_hdr_monitor) {
+        hdr_state_machine.OnDisplayOrDeviceChanged();
+      }
+      bool display_hdr = false;
+      HMONITOR queried_mon = current_monitor;
+      QueryMonitorHdrInfoUncached(probe_hwnd, &display_hdr, &queried_mon);
+      last_hdr_monitor = queried_mon;
+      last_hdr_probe_at = now_probe;
+      hdr_state_machine.SetDisplayHdrCapable(display_hdr);
+      local_display_hdr_capable_atomic.store(display_hdr,
+                                             std::memory_order_release);
+    }
+    hdr_state_machine.SetFrameIsHdr(incoming_is_hdr);
+    const SwapChainColorMode desired_sc_mode =
+        hdr_state_machine.DesiredSwapChainMode();
+
     bool device_lost = false;
     bool dcomp_failed = false;
     if (!EnsureSwapChainOnRenderThread(
             mode, backend, host, child, static_cast<UINT>(dst_w),
-            static_cast<UINT>(dst_h), &device_lost, &dcomp_failed)) {
+            static_cast<UINT>(dst_h), desired_sc_mode, &device_lost,
+            &dcomp_failed)) {
       if (dcomp_failed) {
         HandleDirectCompositionFailureOnRenderThread();
       } else {
         HandleRenderFailureOnRenderThread(device_lost, !device_lost);
       }
       return;
+    }
+    if (swap_chain_color_mode == SwapChainColorMode::Hdr10Rgb10A2) {
+      ApplyHdr10MetadataOnRenderThread(color_space);
     }
 
     // Prepare SRVs for the active frame format.
@@ -4290,8 +5123,6 @@ struct D3D11FlipVideoRenderer::Impl {
     uint32_t tex_h = static_cast<uint32_t>(frame.height);
     uint32_t crop_x = 0;
     uint32_t crop_y = 0;
-    bool full_range = frame.color.full_range;
-    bool bt709 = frame.color.bt709;
     bool prepared = false;
 
     struct ScopedKeyedMutexRelease {
@@ -4302,7 +5133,8 @@ struct D3D11FlipVideoRenderer::Impl {
     } keyed_mutex_guard{acquired_mutex};
 
     if (const MiniRtcNativeVideoFrame* native = frame.native_frame.Get()) {
-      ResolveD3D11NativeColor(native, &full_range, &bt709);
+      const bool full_range = color_space.full_range;
+      const bool bt709 = color_space.bt709;
 
       if (native->type == MiniRtcNativeVideoFrameD3D11DecodedNv12 &&
           native->payload.d3d11_decoded_nv12.texture) {
@@ -4370,6 +5202,118 @@ struct D3D11FlipVideoRenderer::Impl {
                 LOG_INFO("D3D11 Flip: same-device VideoProcessorBlt NV12->BGRA "
                          "zero-readback path enabled ({}x{})",
                          native->width, native->height);
+              }
+            }
+          }
+        }
+      } else if (native->type == MiniRtcNativeVideoFrameD3D11DecodedP010 &&
+                 native->payload.d3d11_decoded_p010.texture) {
+        auto* input_tex = static_cast<ID3D11Texture2D*>(
+            native->payload.d3d11_decoded_p010.texture);
+        D3D11_TEXTURE2D_DESC td{};
+        input_tex->GetDesc(&td);
+        const auto& src = native->payload.d3d11_decoded_p010;
+        if (td.Format == DXGI_FORMAT_P010 &&
+            native->width <= td.Width && native->height <= td.Height &&
+            src.crop_x <= td.Width - native->width &&
+            src.crop_y <= td.Height - native->height) {
+          if ((td.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC y_srv_desc{};
+            y_srv_desc.Format = DXGI_FORMAT_R16_UNORM;
+            y_srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            y_srv_desc.Texture2D.MipLevels = 1;
+            D3D11_SHADER_RESOURCE_VIEW_DESC uv_srv_desc{};
+            uv_srv_desc.Format = DXGI_FORMAT_R16G16_UNORM;
+            uv_srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            uv_srv_desc.Texture2D.MipLevels = 1;
+            if (SUCCEEDED(device->CreateShaderResourceView(
+                    input_tex, &y_srv_desc, owned_y_srv.GetAddressOf())) &&
+                SUCCEEDED(device->CreateShaderResourceView(
+                    input_tex, &uv_srv_desc, owned_uv_srv.GetAddressOf()))) {
+              srv_y = owned_y_srv.Get();
+              srv_uv = owned_uv_srv.Get();
+              pixel_fmt = InputPixelFormat::P010BiPlanar;
+              tex_w = td.Width;
+              tex_h = td.Height;
+              crop_x = src.crop_x;
+              crop_y = src.crop_y;
+              prepared = true;
+              if (!logged_p010_srv_path) {
+                logged_p010_srv_path = true;
+                LOG_INFO("D3D11 Flip: direct zero-copy P010 10-bit SRV enabled "
+                         "(tex={}x{}, visible={}x{}, hdr_swapchain={})",
+                         td.Width, td.Height, native->width, native->height,
+                         swap_chain_color_mode == SwapChainColorMode::Hdr10Rgb10A2);
+              }
+            } else {
+              owned_y_srv.Reset();
+              owned_uv_srv.Reset();
+            }
+          }
+          if (!prepared &&
+              p010_copy.Copy(device.Get(), context.Get(), input_tex, td.Width,
+                             td.Height, &srv_y, &srv_uv)) {
+            pixel_fmt = InputPixelFormat::P010BiPlanar;
+            tex_w = td.Width;
+            tex_h = td.Height;
+            crop_x = src.crop_x;
+            crop_y = src.crop_y;
+            prepared = true;
+          }
+        }
+      } else if (native->type == MiniRtcNativeVideoFrameD3D11P010) {
+        ComPtr<ID3D11Texture2D> shared_p010;
+        if (native->payload.d3d11_p010.shared_handle) {
+          device->OpenSharedResource(
+              native->payload.d3d11_p010.shared_handle,
+              IID_PPV_ARGS(shared_p010.GetAddressOf()));
+        } else if (native->payload.d3d11_p010.texture) {
+          auto* raw = static_cast<ID3D11Texture2D*>(
+              native->payload.d3d11_p010.texture);
+          ComPtr<ID3D11Device> raw_dev;
+          raw->GetDevice(raw_dev.GetAddressOf());
+          if (raw_dev.Get() == device.Get()) shared_p010 = raw;
+        }
+        if (shared_p010) {
+          ComPtr<IDXGIKeyedMutex> km;
+          bool locked = true;
+          if (SUCCEEDED(shared_p010.As(&km))) {
+            locked = (km->AcquireSync(0, 16) == S_OK);
+            if (locked) acquired_mutex = km;
+          }
+          if (locked) {
+            D3D11_TEXTURE2D_DESC td{};
+            shared_p010->GetDesc(&td);
+            if (td.Format == DXGI_FORMAT_P010) {
+              if ((td.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC yd{};
+                yd.Format = DXGI_FORMAT_R16_UNORM;
+                yd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                yd.Texture2D.MipLevels = 1;
+                D3D11_SHADER_RESOURCE_VIEW_DESC uvd{};
+                uvd.Format = DXGI_FORMAT_R16G16_UNORM;
+                uvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                uvd.Texture2D.MipLevels = 1;
+                if (SUCCEEDED(device->CreateShaderResourceView(
+                        shared_p010.Get(), &yd, owned_y_srv.GetAddressOf())) &&
+                    SUCCEEDED(device->CreateShaderResourceView(
+                        shared_p010.Get(), &uvd,
+                        owned_uv_srv.GetAddressOf()))) {
+                  srv_y = owned_y_srv.Get();
+                  srv_uv = owned_uv_srv.Get();
+                  pixel_fmt = InputPixelFormat::P010BiPlanar;
+                  tex_w = td.Width;
+                  tex_h = td.Height;
+                  prepared = true;
+                }
+              }
+              if (!prepared &&
+                  p010_copy.Copy(device.Get(), context.Get(), shared_p010.Get(),
+                                 td.Width, td.Height, &srv_y, &srv_uv)) {
+                pixel_fmt = InputPixelFormat::P010BiPlanar;
+                tex_w = td.Width;
+                tex_h = td.Height;
+                prepared = true;
               }
             }
           }
@@ -4494,10 +5438,13 @@ struct D3D11FlipVideoRenderer::Impl {
             }
           }
         }
-      } else if (native->type == MiniRtcNativeVideoFrameCudaNv12) {
+      } else if (native->type == MiniRtcNativeVideoFrameCudaNv12 ||
+                 native->type == MiniRtcNativeVideoFrameCudaP010) {
 #if defined(USE_CUDA) && USE_CUDA
         if (cuda_uploader.Upload(device.Get(), *native, &srv_y, &srv_uv)) {
-          pixel_fmt = InputPixelFormat::Nv12BiPlanar;
+          pixel_fmt = (native->type == MiniRtcNativeVideoFrameCudaP010)
+                          ? InputPixelFormat::P010BiPlanar
+                          : InputPixelFormat::Nv12BiPlanar;
           tex_w = native->width;
           tex_h = native->height;
           prepared = true;
@@ -4525,9 +5472,8 @@ struct D3D11FlipVideoRenderer::Impl {
         readback_scratch.resize(total);
         if (native->copy_to_nv12(native->owner, readback_scratch.data(),
                                  readback_scratch.size()) == 0) {
-          // copy_to_nv12 normalizes to BT.601 limited range.
-          full_range = false;
-          bt709 = false;
+          // copy_to_nv12 always normalizes/tone-maps to 8-bit SDR BT.601 limited.
+          color_space = {};
           if (UploadCpuNv12OnRenderThread(
                   readback_scratch.data(), native->width,
                   readback_scratch.data() + y_size, native->width,
@@ -4559,6 +5505,28 @@ struct D3D11FlipVideoRenderer::Impl {
     if (!prepared || !srv_y) {
       return;
     }
+
+    const uint32_t cb_full_range = color_space.full_range ? 1u : 0u;
+    const uint32_t cb_bt709 = color_space.bt709 ? 1u : 0u;
+    const uint32_t cb_color_matrix =
+        color_space.bt2020 ? 2u : (color_space.bt709 ? 1u : 0u);
+    const uint32_t cb_color_transfer =
+        color_space.pq_st2084 ? 1u : (color_space.hlg ? 2u : 0u);
+    const uint32_t cb_is_10bit =
+        (pixel_fmt == InputPixelFormat::P010BiPlanar ||
+         color_space.bit_depth_10)
+            ? 1u
+            : 0u;
+    const uint32_t cb_output_hdr10_pq =
+        (swap_chain_color_mode == SwapChainColorMode::Hdr10Rgb10A2) ? 1u : 0u;
+    float content_peak = 1000.0f;
+    if (color_space.max_cll_nits > 0.0f) {
+      content_peak = color_space.max_cll_nits;
+    } else if (color_space.max_mastering_luminance_nits > 0.0f) {
+      content_peak = color_space.max_mastering_luminance_nits;
+    }
+    const float cb_content_peak = std::clamp(content_peak, 203.0f, 10000.0f);
+    const bool high_precision_scale = (cb_is_10bit != 0u || cb_color_transfer != 0u);
 
     const PresentationGeometry geom = d3d11_flip::ComputePresentationGeometry(
         frame.width, frame.height, dst_w, dst_h);
@@ -4601,7 +5569,8 @@ struct D3D11FlipVideoRenderer::Impl {
             (next_w == geom.viewport_width && next_h == geom.viewport_height);
 
         if (!EnsureScaleTargetOnRenderThread(0, static_cast<UINT>(next_w),
-                                             static_cast<UINT>(cur_h))) {
+                                             static_cast<UINT>(cur_h),
+                                             high_precision_scale)) {
           lanczos_ok = false;
           break;
         }
@@ -4621,11 +5590,16 @@ struct D3D11FlipVideoRenderer::Impl {
         cb_h.filter_direction[1] = 0.0f;
         cb_h.pixel_format = static_cast<uint32_t>(cur_fmt);
         cb_h.filter_mode = static_cast<uint32_t>(FilterMode::Lanczos2Downscale);
-        cb_h.full_range = full_range ? 1u : 0u;
-        cb_h.bt709 = bt709 ? 1u : 0u;
+        cb_h.full_range = cb_full_range;
+        cb_h.bt709 = cb_bt709;
         cb_h.output_yuv_passthrough = 1u;
         cb_h.input_is_packed_yuv =
             (cur_fmt == InputPixelFormat::BgraRgb && packed_yuv_flag) ? 1u : 0u;
+        cb_h.color_matrix = cb_color_matrix;
+        cb_h.color_transfer = cb_color_transfer;
+        cb_h.is_10bit = cb_is_10bit;
+        cb_h.output_hdr10_pq = cb_output_hdr10_pq;
+        cb_h.content_peak_nits = cb_content_peak;
         const D3D11_VIEWPORT vp_h{
             0.0f, 0.0f, static_cast<float>(next_w), static_cast<float>(cur_h),
             0.0f, 1.0f};
@@ -4640,7 +5614,8 @@ struct D3D11FlipVideoRenderer::Impl {
         D3D11_VIEWPORT vp_v = final_vp;
         if (!is_final_step) {
           if (!EnsureScaleTargetOnRenderThread(1, static_cast<UINT>(next_w),
-                                               static_cast<UINT>(next_h))) {
+                                               static_cast<UINT>(next_h),
+                                               high_precision_scale)) {
             lanczos_ok = false;
             break;
           }
@@ -4664,10 +5639,15 @@ struct D3D11FlipVideoRenderer::Impl {
         cb_v.filter_direction[1] = 1.0f;
         cb_v.pixel_format = static_cast<uint32_t>(InputPixelFormat::BgraRgb);
         cb_v.filter_mode = static_cast<uint32_t>(FilterMode::Lanczos2Downscale);
-        cb_v.full_range = full_range ? 1u : 0u;
-        cb_v.bt709 = bt709 ? 1u : 0u;
+        cb_v.full_range = cb_full_range;
+        cb_v.bt709 = cb_bt709;
         cb_v.output_yuv_passthrough = is_final_step ? 0u : 1u;
         cb_v.input_is_packed_yuv = packed_yuv_flag;
+        cb_v.color_matrix = cb_color_matrix;
+        cb_v.color_transfer = cb_color_transfer;
+        cb_v.is_10bit = cb_is_10bit;
+        cb_v.output_hdr10_pq = cb_output_hdr10_pq;
+        cb_v.content_peak_nits = cb_content_peak;
         if (!DrawPassOnRenderThread(v_rtv, vp_v, scale_targets[0].srv.Get(),
                                     nullptr, cb_v)) {
           lanczos_ok = false;
@@ -4705,11 +5685,16 @@ struct D3D11FlipVideoRenderer::Impl {
           geom.filter_mode == FilterMode::Lanczos2Downscale
               ? FilterMode::Linear
               : geom.filter_mode);
-      cb.full_range = full_range ? 1u : 0u;
-      cb.bt709 = bt709 ? 1u : 0u;
+      cb.full_range = cb_full_range;
+      cb.bt709 = cb_bt709;
       cb.upscale_sharpness = geom.upscale_sharpness;
       cb.output_yuv_passthrough = 0u;
       cb.input_is_packed_yuv = 0u;
+      cb.color_matrix = cb_color_matrix;
+      cb.color_transfer = cb_color_transfer;
+      cb.is_10bit = cb_is_10bit;
+      cb.output_hdr10_pq = cb_output_hdr10_pq;
+      cb.content_peak_nits = cb_content_peak;
       drawn = DrawPassOnRenderThread(back_buffer_rtv.Get(), final_vp, srv_y,
                                      srv_uv, cb);
     }
@@ -4751,6 +5736,16 @@ struct D3D11FlipVideoRenderer::Impl {
     }
 
     presented_once_on_swapchain = true;
+    const bool hdr_now =
+        (swap_chain_color_mode == SwapChainColorMode::Hdr10Rgb10A2) &&
+        incoming_is_hdr;
+    const bool prev_receiving_hdr =
+        receiving_hdr_atomic.exchange(incoming_is_hdr,
+                                      std::memory_order_acq_rel);
+    const bool prev_hdr_active =
+        hdr_output_active_atomic.exchange(hdr_now, std::memory_order_acq_rel);
+    const bool hdr_state_changed =
+        (prev_receiving_hdr != incoming_is_hdr) || (prev_hdr_active != hdr_now);
     const auto present_now = VideoLatencyFrame::Clock::now();
     frame.timing.MarkStage(VideoFrameStage::committed, commit_now,
                            waitable_wait_ms);
@@ -4780,7 +5775,8 @@ struct D3D11FlipVideoRenderer::Impl {
       const bool need_dcomp_rebind =
           swap_chain_is_composition && !dcomp_visible &&
           state_machine.IsWindowedFlipActive();
-      if (was_warming || outcome_changed || need_dcomp_rebind) {
+      if (was_warming || outcome_changed || need_dcomp_rebind ||
+          hdr_state_changed) {
         notify_cb = dirty_callback;
       }
     }
@@ -4941,6 +5937,10 @@ bool D3D11FlipVideoRenderer::IsFlipModelSupported() {
 bool D3D11FlipVideoRenderer::IsWindowedFlipSupported() {
   static const bool supported = QueryWindowsWindowedFlipSupport();
   return supported;
+}
+
+bool D3D11FlipVideoRenderer::QueryLocalDisplayHdrCapable(void* hwnd_or_null) {
+  return QueryMonitorHdrCached(static_cast<HWND>(hwnd_or_null));
 }
 
 bool D3D11FlipVideoRenderer::Attach(void* parent_hwnd,
@@ -5193,6 +6193,23 @@ WindowedSurfaceBackend D3D11FlipVideoRenderer::ActiveWindowedBackend() const {
 
 bool D3D11FlipVideoRenderer::ShouldAcceptFrames() const {
   return impl_->should_accept_atomic.load(std::memory_order_acquire);
+}
+
+bool D3D11FlipVideoRenderer::IsLocalDisplayHdrCapable() const {
+  if (impl_->attached_atomic.load(std::memory_order_acquire)) {
+    return impl_->local_display_hdr_capable_atomic.load(
+        std::memory_order_acquire);
+  }
+  return QueryMonitorHdrCached(nullptr);
+}
+
+bool D3D11FlipVideoRenderer::IsHdrOutputActive() const {
+  return impl_->active_atomic.load(std::memory_order_acquire) &&
+         impl_->hdr_output_active_atomic.load(std::memory_order_acquire);
+}
+
+bool D3D11FlipVideoRenderer::IsReceivingHdrContent() const {
+  return impl_->receiving_hdr_atomic.load(std::memory_order_acquire);
 }
 
 void D3D11FlipVideoRenderer::UpdateDirectScanoutStatsOverlay(

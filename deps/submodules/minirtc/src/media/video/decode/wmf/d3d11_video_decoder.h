@@ -18,6 +18,7 @@ class D3D11VideoDecoder final : public MediaCodec {
                     bool native_video_output, VideoCodecType codec);
   ~D3D11VideoDecoder() override;
   static bool IsSupported(VideoCodecType codec);
+  static bool Is10BitSupported(VideoCodecType codec);
   int Init() override;
   int Decode(std::unique_ptr<ReceivedFrame> frame,
              std::function<void(const DecodedFrame*)> callback) override;

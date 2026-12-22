@@ -46,6 +46,9 @@ class MacMetalVideoRenderer final : public VideoRenderer {
   bool IsDirectScanoutActive() const override;
   void UpdateDirectScanoutStatsOverlay(
       const DirectScanoutStatsOverlay& overlay) override;
+  bool IsLocalDisplayHdrCapable() const override;
+  bool IsHdrOutputActive() const override;
+  bool IsReceivingHdrContent() const override;
 
   // Copies one tightly packed NV12 frame into a free shared Metal slot.
   SubmitResult SubmitNv12(std::string_view remote_id, const uint8_t* data,

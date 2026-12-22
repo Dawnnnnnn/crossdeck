@@ -56,7 +56,7 @@ inline std::string VideoSettingsMessage(int quality, int frame_rate, int prefere
                                         uint32_t request_id) {
   RemoteAction action{};
   action.type = video_settings;
-  action.vs = {quality, frame_rate, preference, request_id, false, false};
+  action.vs = {quality, frame_rate, preference, request_id, false, false, false, ""};
   return action.to_json();
 }
 

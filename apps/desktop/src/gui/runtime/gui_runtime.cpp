@@ -20,6 +20,7 @@
 #include <web_clipboard_protocol.h>
 #include "localization.h"
 #include "rd_log.h"
+#include "screen_capturer.h"
 #ifdef _WIN32
 #include "platform/single_instance.h"
 #include "platform/windows/executable_path.h"
@@ -365,17 +366,273 @@ void GuiRuntime::BroadcastGamepadHostStatus(const GamepadHostStatus& status) {
 }
 
 void GuiRuntime::SetControllerTrueColor444(const std::string& id, bool enabled) {
-  bool any_active = false;
+  bool any_444 = false;
+  bool any_hdr = false;
   {
     std::lock_guard lock(true_color_444_controllers_mutex_);
     if (enabled) {
       true_color_444_controllers_.insert(id);
+      hdr_10bit_controllers_.erase(id);
     } else {
       true_color_444_controllers_.erase(id);
     }
-    any_active = !true_color_444_controllers_.empty();
+    any_444 = !true_color_444_controllers_.empty();
+    any_hdr = !hdr_10bit_controllers_.empty();
   }
-  devices_.SetDesiredTrueColor444(any_active);
+  desired_hdr_passthrough_.store(any_hdr, std::memory_order_relaxed);
+  devices_.SetDesiredTrueColor444(any_444 && !any_hdr);
+  if (!any_hdr && !stopping_) {
+    if (auto* capturer = devices_.screen_capturer()) {
+      if (capturer->IsHdrPassthroughEnabled()) {
+        capturer->SetHdrPassthroughEnabled(false);
+      }
+      last_synced_hdr_passthrough_.store(false, std::memory_order_relaxed);
+    }
+  }
+}
+
+bool GuiRuntime::SetControllerHdr10Bit(const std::string& id, bool enabled) {
+  bool had_hdr = false;
+  bool any_hdr = false;
+  bool any_444 = false;
+  {
+    std::lock_guard lock(true_color_444_controllers_mutex_);
+    had_hdr = !hdr_10bit_controllers_.empty();
+    if (enabled) {
+      hdr_10bit_controllers_.insert(id);
+      true_color_444_controllers_.erase(id);
+    } else {
+      hdr_10bit_controllers_.erase(id);
+    }
+    any_hdr = !hdr_10bit_controllers_.empty();
+    any_444 = !true_color_444_controllers_.empty();
+  }
+  desired_hdr_passthrough_.store(any_hdr, std::memory_order_relaxed);
+  devices_.SetDesiredTrueColor444(any_444 && !any_hdr);
+  if (!stopping_) {
+    if (auto* capturer = devices_.screen_capturer()) {
+      const bool applied = capturer->SetHdrPassthroughEnabled(any_hdr);
+      last_synced_hdr_passthrough_.store(any_hdr ? applied : false,
+                                         std::memory_order_relaxed);
+      if (enabled && !applied) {
+        {
+          std::lock_guard lock(true_color_444_controllers_mutex_);
+          hdr_10bit_controllers_.erase(id);
+          any_hdr = !hdr_10bit_controllers_.empty();
+          any_444 = !true_color_444_controllers_.empty();
+        }
+        desired_hdr_passthrough_.store(any_hdr, std::memory_order_relaxed);
+        devices_.SetDesiredTrueColor444(any_444 && !any_hdr);
+        if (!any_hdr && capturer->IsHdrPassthroughEnabled()) {
+          capturer->SetHdrPassthroughEnabled(false);
+        }
+        return false;
+      }
+      if (any_hdr) {
+        devices_.RequestDesktopKeyframe();
+      }
+    }
+  }
+  if (had_hdr && !any_hdr) {
+    MiniRtcPeerPtr* peer = nullptr;
+    {
+      std::shared_lock lock(remote_sessions_mutex_);
+      peer = peer_;
+    }
+    if (peer) {
+      MiniRtcUpdateVideoHdrMode(peer, false);
+    }
+  }
+  return true;
+}
+
+void GuiRuntime::RememberHostControllerVideoSettings(
+    const std::string& id, const VideoSettings& settings) {
+  std::lock_guard lock(true_color_444_controllers_mutex_);
+  host_controller_video_settings_[id] = settings;
+}
+
+void GuiRuntime::ForgetHostControllerVideoSettings(const std::string& id) {
+  std::lock_guard lock(true_color_444_controllers_mutex_);
+  host_controller_video_settings_.erase(id);
+}
+
+bool GuiRuntime::QueryHostDisplayHdrActive() const {
+  if (stopping_) return false;
+  if (auto* capturer = devices_.screen_capturer()) {
+    const bool active = capturer->IsCurrentDisplayHdr();
+    host_display_hdr_active_cached_.store(active, std::memory_order_relaxed);
+    return active;
+  }
+  return host_display_hdr_active_cached_.load(std::memory_order_relaxed);
+}
+
+void GuiRuntime::MarkHostHdrStateDirty() {
+  host_hdr_state_dirty_.store(true, std::memory_order_relaxed);
+}
+
+void GuiRuntime::ResetHostHdr10Bit() {
+  {
+    std::lock_guard lock(true_color_444_controllers_mutex_);
+    hdr_10bit_controllers_.clear();
+    host_controller_video_settings_.clear();
+  }
+  desired_hdr_passthrough_.store(false, std::memory_order_relaxed);
+  last_synced_hdr_passthrough_.store(false, std::memory_order_relaxed);
+  if (auto* capturer = devices_.screen_capturer()) {
+    if (capturer->IsHdrPassthroughEnabled()) {
+      capturer->SetHdrPassthroughEnabled(false);
+    }
+  }
+  MiniRtcPeerPtr* peer = nullptr;
+  {
+    std::shared_lock lock(remote_sessions_mutex_);
+    peer = peer_;
+  }
+  if (peer) {
+    MiniRtcUpdateVideoHdrMode(peer, false);
+  }
+}
+
+void GuiRuntime::DowngradeHostHdrControllers(const char* reason) {
+  std::vector<std::pair<std::string, VideoSettings>> targets;
+  bool any_444 = false;
+  {
+    std::lock_guard lock(true_color_444_controllers_mutex_);
+    for (const auto& id : hdr_10bit_controllers_) {
+      VideoSettings vs = RemoteSession::kDefaultVideoSettings;
+      if (const auto it = host_controller_video_settings_.find(id);
+          it != host_controller_video_settings_.end()) {
+        vs = it->second;
+      }
+      vs.accepted = true;
+      vs.chroma_444 = false;
+      vs.hdr_10bit = false;
+      vs.hdr_reason[0] = '\0';
+      if (reason && reason[0] != '\0') {
+        const std::size_t len =
+            (std::min)(std::strlen(reason), sizeof(vs.hdr_reason) - 1);
+        std::memcpy(vs.hdr_reason, reason, len);
+        vs.hdr_reason[len] = '\0';
+      }
+      host_controller_video_settings_[id] = vs;
+      targets.emplace_back(id, vs);
+    }
+    hdr_10bit_controllers_.clear();
+    any_444 = !true_color_444_controllers_.empty();
+  }
+  desired_hdr_passthrough_.store(false, std::memory_order_relaxed);
+  last_synced_hdr_passthrough_.store(false, std::memory_order_relaxed);
+  devices_.SetDesiredTrueColor444(any_444);
+  if (!stopping_) {
+    if (auto* capturer = devices_.screen_capturer()) {
+      capturer->SetHdrPassthroughEnabled(false);
+    }
+  }
+  for (const auto& [id, vs] : targets) {
+    WithController(id, [](MiniRtcPeerPtr* bound_peer, const std::string& wire_id) {
+      return MiniRtcUpdateVideoHdrModeForPeer(
+          bound_peer, wire_id.data(), wire_id.size(), false);
+    });
+    RemoteAction status{};
+    status.type = ControlType::video_settings_status;
+    status.vs = vs;
+    const auto message = status.to_json();
+    if (!message.empty()) {
+      SendControllerData(id, message.data(), message.size(),
+                         control_data_label_.c_str());
+    }
+    LOG_INFO("Host HDR 10-bit automatically downgraded to 8-bit SDR for controller={}, reason={}",
+             id, reason ? reason : "");
+  }
+  MiniRtcPeerPtr* peer = nullptr;
+  {
+    std::shared_lock lock(remote_sessions_mutex_);
+    peer = peer_;
+  }
+  if (peer) {
+    MiniRtcUpdateVideoHdrMode(peer, false);
+  }
+}
+
+void GuiRuntime::TickHostHdrState() {
+  if (stopping_) return;
+  const auto now = std::chrono::steady_clock::now();
+  const bool dirty = host_hdr_state_dirty_.exchange(false, std::memory_order_relaxed);
+  const bool want_hdr = desired_hdr_passthrough_.load(std::memory_order_relaxed);
+  const bool synced_hdr = last_synced_hdr_passthrough_.load(std::memory_order_relaxed);
+  if (!dirty && want_hdr == synced_hdr && !want_hdr &&
+      last_host_hdr_poll_ != std::chrono::steady_clock::time_point{} &&
+      now - last_host_hdr_poll_ < std::chrono::milliseconds(250)) {
+    return;
+  }
+  last_host_hdr_poll_ = now;
+
+  auto* capturer = devices_.screen_capturer();
+  const auto controllers = ConnectedControllers();
+  if (controllers.empty()) {
+    bool had_hdr = false;
+    {
+      std::lock_guard lock(true_color_444_controllers_mutex_);
+      had_hdr = !hdr_10bit_controllers_.empty();
+      hdr_10bit_controllers_.clear();
+      host_controller_video_settings_.clear();
+    }
+    desired_hdr_passthrough_.store(false, std::memory_order_relaxed);
+    if (capturer) {
+      const bool current_hdr = capturer->IsCurrentDisplayHdr();
+      host_display_hdr_active_cached_.store(current_hdr, std::memory_order_relaxed);
+      last_host_display_hdr_active_ = current_hdr;
+      if (had_hdr || synced_hdr || capturer->IsHdrPassthroughEnabled()) {
+        capturer->SetHdrPassthroughEnabled(false);
+        last_synced_hdr_passthrough_.store(false, std::memory_order_relaxed);
+      }
+    } else {
+      last_synced_hdr_passthrough_.store(false, std::memory_order_relaxed);
+    }
+    return;
+  }
+
+  if (!capturer) {
+    last_synced_hdr_passthrough_.store(false, std::memory_order_relaxed);
+    return;
+  }
+
+  const bool current_hdr = capturer->IsCurrentDisplayHdr();
+  host_display_hdr_active_cached_.store(current_hdr, std::memory_order_relaxed);
+
+  bool has_hdr_controllers = false;
+  {
+    std::lock_guard lock(true_color_444_controllers_mutex_);
+    has_hdr_controllers = !hdr_10bit_controllers_.empty();
+  }
+
+  bool hdr_downgraded = false;
+  if ((want_hdr || has_hdr_controllers) && !current_hdr) {
+    DowngradeHostHdrControllers(kHdrReasonHostDisplaySdr);
+    hdr_downgraded = true;
+  } else if (want_hdr && current_hdr && !synced_hdr) {
+    const bool ok = capturer->SetHdrPassthroughEnabled(true);
+    last_synced_hdr_passthrough_.store(ok, std::memory_order_relaxed);
+    if (ok) {
+      devices_.RequestDesktopKeyframe();
+    } else {
+      DowngradeHostHdrControllers(kHdrReasonCodecUnsupported);
+      hdr_downgraded = true;
+    }
+  } else if (!want_hdr && (synced_hdr || capturer->IsHdrPassthroughEnabled())) {
+    capturer->SetHdrPassthroughEnabled(false);
+    last_synced_hdr_passthrough_.store(false, std::memory_order_relaxed);
+  }
+
+  const bool hdr_state_changed =
+      !last_host_display_hdr_active_.has_value()
+          ? current_hdr
+          : (*last_host_display_hdr_active_ != current_hdr);
+  last_host_display_hdr_active_ = current_hdr;
+  if (hdr_state_changed || hdr_downgraded) {
+    RefreshHostCapabilities();
+  }
 }
 
 bool GuiRuntime::EffectiveMuteLocalAudio() const {

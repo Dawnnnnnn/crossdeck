@@ -13,6 +13,7 @@
 #include "media_codec.h"
 #include "nvidia_desktop_rate_policy.h"
 #include "nvcodec_common.h"
+#include "../../../../shared/sdr_color.h"
 
 namespace minirtc {
 
@@ -51,6 +52,9 @@ class NvidiaVideoEncoder : public MediaCodec {
       MiniRtcNativeVideoFrameType frame_type) const override {
 #ifdef _WIN32
     if (directx_ != nullptr) {
+      if (active_hdr_10bit_.load(std::memory_order_acquire)) {
+        return frame_type == MiniRtcNativeVideoFrameD3D11P010;
+      }
       return active_chroma_444_.load(std::memory_order_acquire)
                  ? (frame_type == MiniRtcNativeVideoFrameD3D11Ayuv444)
                  : (frame_type == MiniRtcNativeVideoFrameD3D11Nv12);
@@ -64,6 +68,13 @@ class NvidiaVideoEncoder : public MediaCodec {
       return fallback->IsVideoChroma444Active();
     }
     return active_chroma_444_.load(std::memory_order_acquire);
+  }
+
+  bool IsVideoHdr10Active() const override {
+    if (auto fallback = std::atomic_load(&fallback_)) {
+      return fallback->IsVideoHdr10Active();
+    }
+    return active_hdr_10bit_.load(std::memory_order_acquire);
   }
 
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
@@ -103,8 +114,12 @@ class NvidiaVideoEncoder : public MediaCodec {
 
   std::string GetEncoderName() const override {
     if (auto fallback = std::atomic_load(&fallback_)) return fallback->GetEncoderName();
-    if (codec_ == VideoCodecType::AV1) return "NVENC (AV1)";
+    const bool is_hdr10 = active_hdr_10bit_.load(std::memory_order_acquire);
+    if (codec_ == VideoCodecType::AV1) {
+      return is_hdr10 ? "NVENC (AV1 10-bit)" : "NVENC (AV1)";
+    }
     if (codec_guid_ == NV_ENC_CODEC_HEVC_GUID) {
+      if (is_hdr10) return "NVENC (H.265 10-bit)";
       return active_chroma_444_.load(std::memory_order_acquire)
                  ? "NVENC (H.265 4:4:4)"
                  : "NVENC (H.265)";
@@ -116,8 +131,8 @@ class NvidiaVideoEncoder : public MediaCodec {
   int EncodeHardware(const RawFrame& frame,
                      const std::function<int(const EncodedFrame&)>& callback);
   int InitBackend(const MediaCodecConfig& config, bool use_directx,
-                  bool allow_444 = true);
-  int UpdateColorimetry(SdrColor color);
+                  bool allow_444 = true, bool allow_10bit = true);
+  int UpdateColorimetry(const VideoColorInfo& color);
   int ReconfigureRate(uint32_t bitrate, uint32_t fps, uint32_t max_delta_qp);
   bool UsesDesktopFrameBudget() const;
   void UpdateDesktopDetail(const RawFrame& frame, bool key_frame);
@@ -145,8 +160,11 @@ class NvidiaVideoEncoder : public MediaCodec {
   NV_ENC_BUFFER_FORMAT buffer_format_ =
       NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12;
   std::atomic<bool> active_chroma_444_{false};
+  std::atomic<bool> active_hdr_10bit_{false};
   bool chroma_444_disabled_ = false;
-  SdrColor active_color_{};
+  bool hdr_10bit_disabled_ = false;
+  VideoColorInfo active_color_{};
+  std::vector<uint16_t> p010_upload_scratch_;
 
   VideoResolutionLimits resolution_limits_;
   uint32_t frame_width_min_ = 0;

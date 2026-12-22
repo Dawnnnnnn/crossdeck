@@ -67,6 +67,9 @@ public:
                                      int top_inset_pixels = 0);
 #endif
   void SetLowLatencyMode(bool enabled) override;
+  bool IsLocalDisplayHdrCapable() const override;
+  bool IsHdrOutputActive() const override;
+  bool IsReceivingHdrContent() const override;
   bool IsReady() const override;
   bool IsActive() const override;
   bool HasPendingFrame(std::string_view remote_id) const;

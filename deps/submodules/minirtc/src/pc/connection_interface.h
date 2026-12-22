@@ -51,6 +51,7 @@ struct ConnectionInfo {
   int video_frame_rate;
   MiniRtcVideoDegradationPreference video_degradation_preference;
   MiniRtcVideoChromaFormat video_chroma_format = MiniRtcVideoChroma420;
+  bool video_hdr_10bit = false;
 };
 
 inline bool ConnectionIceConfigFresh(const ConnectionInfo& info) {
@@ -123,6 +124,7 @@ class ConnectionInterface {
     return -1;
   }
   virtual int UpdateVideoChromaFormat(MiniRtcVideoChromaFormat) { return -1; }
+  virtual int UpdateVideoHdrMode(bool) { return -1; }
   virtual int SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
                              const char* stream_id) = 0;
   virtual int SendDataFrame(const char* data, size_t size,

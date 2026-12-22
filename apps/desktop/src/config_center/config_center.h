@@ -197,6 +197,7 @@ class ConfigCenter {
   int SetGameModeHudStyle(int style);
   int SetGameMouseAlwaysLock(bool enabled);
   int SetTrueColor444(bool enabled);
+  int SetHdr10Bit(bool enabled);
   int SetAutoMatchResolution(bool enabled);
   int SetAllowRemoteUpdate(bool enabled);
   int SetGamepadPassthroughEnabled(bool enabled);
@@ -276,6 +277,7 @@ class ConfigCenter {
     return game_mouse_always_lock_.load();
   }
   bool IsTrueColor444Enabled() const { return true_color_444_.load(); }
+  bool IsHdr10BitEnabled() const { return hdr_10bit_.load(); }
   bool IsAutoMatchResolutionEnabled() const {
     return auto_match_resolution_.load();
   }
@@ -379,6 +381,7 @@ class ConfigCenter {
   std::atomic<int> game_mode_hud_style_{kDefaultGameModeHudStyle};
   std::atomic<bool> game_mouse_always_lock_{false};
   std::atomic<bool> true_color_444_{false};
+  std::atomic<bool> hdr_10bit_{false};
   std::atomic<bool> auto_match_resolution_{false};
   std::atomic<bool> allow_remote_update_{true};
   std::atomic<bool> gamepad_passthrough_enabled_{true};

@@ -295,4 +295,42 @@ bool VideoEncoderFactory::CheckIsHevc444HardwareEncodeSupported() {
   return false;
 #endif
 }
+
+static bool Probe10BitHardwareEncode(VideoCodecType codec_type) {
+  if (codec_type != VideoCodecType::H265 && codec_type != VideoCodecType::AV1) {
+    return false;
+  }
+#if defined(_WIN32) || defined(_WIN64)
+#if MINIRTC_HAS_CUDA_ENCODER
+  if (CheckIsCuda10BitEncodeSupported(codec_type)) return true;
+#endif
+#if defined(MINIRTC_USE_AMF)
+  const bool prefer_native_amf = HasAmdAdapterWithoutNvidia();
+  if (prefer_native_amf && CheckIsAmf10BitEncodeSupported(codec_type)) {
+    return true;
+  }
+#endif
+  if (WmfVideoEncoder::Is10BitSupported(codec_type)) return true;
+#if defined(MINIRTC_USE_AMF)
+  if (!prefer_native_amf && CheckIsAmf10BitEncodeSupported(codec_type)) {
+    return true;
+  }
+#endif
+  return false;
+#elif MINIRTC_HAS_CUDA_ENCODER
+  return CheckIsCuda10BitEncodeSupported(codec_type);
+#else
+  return false;
+#endif
+}
+
+bool VideoEncoderFactory::CheckIsHevc10BitHardwareEncodeSupported() {
+  static const bool supported = Probe10BitHardwareEncode(VideoCodecType::H265);
+  return supported;
+}
+
+bool VideoEncoderFactory::CheckIsAv1_10BitHardwareEncodeSupported() {
+  static const bool supported = Probe10BitHardwareEncode(VideoCodecType::AV1);
+  return supported;
+}
 }  // namespace minirtc

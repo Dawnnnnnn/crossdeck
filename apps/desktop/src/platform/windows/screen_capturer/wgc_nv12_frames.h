@@ -256,6 +256,8 @@ class WgcNv12Frame {
     frame_.retain = [](void* p) { static_cast<WgcNv12Frame*>(p)->AddRef(); };
     frame_.release = [](void* p) { static_cast<WgcNv12Frame*>(p)->Release(); };
     frame_.copy_to_nv12 = &Readback;
+    frame_.color_transfer = MiniRtcColorTransferSdr;
+    frame_.bit_depth = MiniRtcVideoBitDepth8;
     feedback_ = WgcD3D11CaptureFeedback::Find(device);
     return true;
   }

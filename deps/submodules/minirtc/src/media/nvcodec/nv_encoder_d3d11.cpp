@@ -32,6 +32,43 @@ void ConvertNv12ToAyuv(const uint8_t* nv12, uint32_t width, uint32_t height,
   }
 }
 
+// Promote packed 8-bit NV12 into MSB-aligned 10-bit P010 (16-bit per sample).
+void ConvertNv12ToP010(const uint8_t* nv12, uint32_t width, uint32_t height,
+                       std::vector<uint16_t>& out) {
+  const size_t sample_count =
+      static_cast<size_t>(width) * static_cast<size_t>(height) * 3u / 2u;
+  out.resize(sample_count);
+  for (size_t i = 0; i < sample_count; ++i) {
+    out[i] = static_cast<uint16_t>(static_cast<uint16_t>(nv12[i]) << 8);
+  }
+}
+
+MiniRtcNativeVideoFrameType ExpectedFrameType(NV_ENC_BUFFER_FORMAT format) {
+  if (format == NV_ENC_BUFFER_FORMAT_AYUV) {
+    return MiniRtcNativeVideoFrameD3D11Ayuv444;
+  }
+  if (format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT) {
+    return MiniRtcNativeVideoFrameD3D11P010;
+  }
+  return MiniRtcNativeVideoFrameD3D11Nv12;
+}
+
+DXGI_FORMAT ExpectedDxgiFormat(NV_ENC_BUFFER_FORMAT format) {
+  if (format == NV_ENC_BUFFER_FORMAT_AYUV) {
+    return DXGI_FORMAT_AYUV;
+  }
+  if (format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT) {
+    return DXGI_FORMAT_P010;
+  }
+  return DXGI_FORMAT_NV12;
+}
+
+const char* FormatLabel(NV_ENC_BUFFER_FORMAT format) {
+  if (format == NV_ENC_BUFFER_FORMAT_AYUV) return "AYUV 4:4:4";
+  if (format == NV_ENC_BUFFER_FORMAT_YUV420_10BIT) return "P010 10-bit";
+  return "NV12";
+}
+
 }  // namespace
 
 std::unique_ptr<NvEncoderD3D11> NvEncoderD3D11::Create(
@@ -91,17 +128,22 @@ void NvEncoderD3D11::ReleaseInputBuffers() {
 
 NvEncoderD3D11::Input* NvEncoderD3D11::OpenShared(
     const MiniRtcNativeVideoFrame& frame) {
-  const bool is_ayuv = GetPixelFormat() == NV_ENC_BUFFER_FORMAT_AYUV;
-  const MiniRtcNativeVideoFrameType expected_type =
-      is_ayuv ? MiniRtcNativeVideoFrameD3D11Ayuv444
-              : MiniRtcNativeVideoFrameD3D11Nv12;
+  const NV_ENC_BUFFER_FORMAT fmt = GetPixelFormat();
+  const MiniRtcNativeVideoFrameType expected_type = ExpectedFrameType(fmt);
   if (frame.type != expected_type) return nullptr;
 
-  auto* source = static_cast<ID3D11Texture2D*>(
-      is_ayuv ? frame.payload.d3d11_ayuv444.texture
-              : frame.payload.d3d11_nv12.texture);
-  void* shared_handle = is_ayuv ? frame.payload.d3d11_ayuv444.shared_handle
-                                : frame.payload.d3d11_nv12.shared_handle;
+  ID3D11Texture2D* source = nullptr;
+  void* shared_handle = nullptr;
+  if (fmt == NV_ENC_BUFFER_FORMAT_AYUV) {
+    source = static_cast<ID3D11Texture2D*>(frame.payload.d3d11_ayuv444.texture);
+    shared_handle = frame.payload.d3d11_ayuv444.shared_handle;
+  } else if (fmt == NV_ENC_BUFFER_FORMAT_YUV420_10BIT) {
+    source = static_cast<ID3D11Texture2D*>(frame.payload.d3d11_p010.texture);
+    shared_handle = frame.payload.d3d11_p010.shared_handle;
+  } else {
+    source = static_cast<ID3D11Texture2D*>(frame.payload.d3d11_nv12.texture);
+    shared_handle = frame.payload.d3d11_nv12.shared_handle;
+  }
   for (auto& input : shared_) {
     if (input.source.Get() == source)
       return input.registered ? &input : nullptr;
@@ -116,15 +158,14 @@ NvEncoderD3D11::Input* NvEncoderD3D11::OpenShared(
     return nullptr;
   D3D11_TEXTURE2D_DESC desc{};
   input.texture->GetDesc(&desc);
-  const DXGI_FORMAT expected_dxgi =
-      is_ayuv ? DXGI_FORMAT_AYUV : DXGI_FORMAT_NV12;
+  const DXGI_FORMAT expected_dxgi = ExpectedDxgiFormat(fmt);
   if (desc.Format != expected_dxgi || desc.Width != frame.width ||
       desc.Height != frame.height || desc.ArraySize != 1 || desc.MipLevels != 1)
     return nullptr;
   try {
     input.registered = RegisterResource(
         input.texture.Get(), NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX, desc.Width,
-        desc.Height, 0, GetPixelFormat());
+        desc.Height, 0, fmt);
   } catch (const NVENCException& e) {
     LOG_WARN("NVENC shared texture registration failed: {}", e.what());
     return nullptr;
@@ -133,10 +174,8 @@ NvEncoderD3D11::Input* NvEncoderD3D11::OpenShared(
 }
 
 bool NvEncoderD3D11::Prepare(const RawFrame& frame) {
-  const bool is_ayuv = GetPixelFormat() == NV_ENC_BUFFER_FORMAT_AYUV;
-  const MiniRtcNativeVideoFrameType expected_type =
-      is_ayuv ? MiniRtcNativeVideoFrameD3D11Ayuv444
-              : MiniRtcNativeVideoFrameD3D11Nv12;
+  const NV_ENC_BUFFER_FORMAT fmt = GetPixelFormat();
+  const MiniRtcNativeVideoFrameType expected_type = ExpectedFrameType(fmt);
   const auto* native = frame.NativeFrame();
   if (native && native->type == expected_type) {
     auto* input = OpenShared(*native);
@@ -151,8 +190,7 @@ bool NvEncoderD3D11::Prepare(const RawFrame& frame) {
       m_vRegisteredResources[0] = input->registered;
       if (!shared_logged_) {
         LOG_INFO("NVENC consuming shared DXGI {} textures directly ({}x{})",
-                 is_ayuv ? "AYUV 4:4:4" : "NV12", frame.Width(),
-                 frame.Height());
+                 FormatLabel(fmt), frame.Width(), frame.Height());
         shared_logged_ = true;
       }
       return true;
@@ -160,7 +198,7 @@ bool NvEncoderD3D11::Prepare(const RawFrame& frame) {
   }
   if (shared_logged_) {
     LOG_INFO("NVENC switching to CPU {} upload input ({}x{})",
-             is_ayuv ? "AYUV 4:4:4" : "NV12", frame.Width(), frame.Height());
+             FormatLabel(fmt), frame.Width(), frame.Height());
     shared_logged_ = false;
   }
   return Upload(frame);
@@ -168,9 +206,8 @@ bool NvEncoderD3D11::Prepare(const RawFrame& frame) {
 
 bool NvEncoderD3D11::Upload(const RawFrame& frame) {
   const auto w = frame.Width(), h = frame.Height();
-  const bool is_ayuv = GetPixelFormat() == NV_ENC_BUFFER_FORMAT_AYUV;
-  const DXGI_FORMAT expected_dxgi =
-      is_ayuv ? DXGI_FORMAT_AYUV : DXGI_FORMAT_NV12;
+  const NV_ENC_BUFFER_FORMAT fmt = GetPixelFormat();
+  const DXGI_FORMAT expected_dxgi = ExpectedDxgiFormat(fmt);
   D3D11_TEXTURE2D_DESC desc{};
   if (upload_.texture) upload_.texture->GetDesc(&desc);
   if (!upload_.registered || w != desc.Width || h != desc.Height ||
@@ -185,7 +222,7 @@ bool NvEncoderD3D11::Upload(const RawFrame& frame) {
       NVENC_THROW_ERROR("NVENC upload texture allocation failed", NV_ENC_ERR_OUT_OF_MEMORY);
     upload_.registered = RegisterResource(upload_.texture.Get(),
                                           NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX, w,
-                                          h, 0, GetPixelFormat());
+                                          h, 0, fmt);
   }
   const uint8_t* pixels = frame.Buffer();
   const auto* native = frame.NativeFrame();
@@ -203,10 +240,14 @@ bool NvEncoderD3D11::Upload(const RawFrame& frame) {
     }
   }
   if (!pixels) return false;
-  if (is_ayuv) {
+  if (fmt == NV_ENC_BUFFER_FORMAT_AYUV) {
     ConvertNv12ToAyuv(pixels, w, h, ayuv_scratch_);
     context_->UpdateSubresource(upload_.texture.Get(), 0, nullptr,
                                 ayuv_scratch_.data(), w * 4u, 0);
+  } else if (fmt == NV_ENC_BUFFER_FORMAT_YUV420_10BIT) {
+    ConvertNv12ToP010(pixels, w, h, p010_scratch_);
+    context_->UpdateSubresource(upload_.texture.Get(), 0, nullptr,
+                                p010_scratch_.data(), w * 2u, 0);
   } else {
     context_->UpdateSubresource(upload_.texture.Get(), 0, nullptr, pixels, w,
                                 0);

@@ -48,6 +48,8 @@ class VideoEncoderFactory {
 
   static bool CheckIsHardwareAccelerationSupported(VideoCodecType codec_type);
   static bool CheckIsHevc444HardwareEncodeSupported();
+  static bool CheckIsHevc10BitHardwareEncodeSupported();
+  static bool CheckIsAv1_10BitHardwareEncodeSupported();
 
  private:
 #ifdef _WIN32

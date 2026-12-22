@@ -116,6 +116,7 @@ class MediaCodecConfig {
   MiniRtcVideoContentType video_content_type;
   MiniRtcVideoDegradationPreference video_degradation_preference;
   MiniRtcVideoChromaFormat video_chroma_format = MiniRtcVideoChroma420;
+  bool video_hdr_10bit = false;
 };
 
 class MediaCodec {
@@ -245,6 +246,8 @@ class MediaCodec {
   virtual std::string GetEncoderName() const { return ""; }
 
   virtual bool IsVideoChroma444Active() const { return false; }
+
+  virtual bool IsVideoHdr10Active() const { return false; }
 
   virtual std::string GetDecoderName() const { return ""; }
 

@@ -24,6 +24,7 @@
 #include <thread>
 #include <vector>
 
+#include "hdr_capture.h"
 #include "rd_log.h"
 #include "screen_capture_method.h"
 #include "screen_capturer.h"
@@ -81,6 +82,16 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   bool IsTrueColor444Enabled() const override {
     return true_color_444_.load(std::memory_order_relaxed);
   }
+  bool SetHdrPassthroughEnabled(bool enabled) override {
+    hdr_passthrough_.store(enabled, std::memory_order_release);
+    return true;
+  }
+  bool IsHdrPassthroughEnabled() const override {
+    return hdr_passthrough_.load(std::memory_order_acquire);
+  }
+  bool IsCurrentDisplayHdr() const override;
+  bool GetCurrentDisplayHdrMetadata(
+      MiniRtcHdrMetadata* out_metadata) const override;
 
  private:
   struct FrameCursor;
@@ -94,6 +105,9 @@ class ScreenCapturerDxgi : public ScreenCapturer {
                        CursorFrameCompositor& compositor);
   void ReleaseDuplication();
   HRESULT ReleaseAcquiredFrame();
+  void UpdatePublishedHdrState(const HdrOutputInfo& info);
+  void UpdateSelectedMonitorHandle(HMONITOR monitor);
+  HdrOutputInfo QueryCurrentHdrState() const;
 
  private:
   std::vector<DisplayInfo> display_info_list_;
@@ -118,7 +132,13 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   std::set<int> cpu_readback_monitors_;
   std::unique_ptr<DxgiNv12Frames> gpu_frames_;
   std::unique_ptr<HdrToneMapper> hdr_tone_mapper_;
+  HdrOutputInfo hdr_output_info_{};
   float hdr_white_scale_ = 0;
+  mutable std::mutex hdr_state_mutex_;
+  HdrOutputInfo published_hdr_info_{};
+  HMONITOR selected_monitor_handle_ = nullptr;
+  std::atomic<bool> current_display_hdr_{false};
+  std::atomic<bool> hdr_passthrough_{false};
   std::atomic<bool> cursor_fallback_{false};
   std::atomic<ScreenCaptureMethod> requested_fallback_{ScreenCaptureMethod::Auto};
   Microsoft::WRL::ComPtr<WmfCaptureDemand> wmf_demand_;

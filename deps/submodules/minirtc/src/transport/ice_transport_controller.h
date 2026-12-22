@@ -82,7 +82,8 @@ class IceTransportController
                          bool disable_receiver_padding_probing = false,
                          bool desktop_realtime_rate_control = true,
                          MiniRtcVideoChromaFormat video_chroma_format =
-                             MiniRtcVideoChroma420);
+                             MiniRtcVideoChroma420,
+                         bool video_hdr_10bit = false);
   ~IceTransportController();
 
  public:
@@ -146,6 +147,7 @@ class IceTransportController
   int UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rate,
                           MiniRtcVideoDegradationPreference preference);
   int UpdateVideoChromaFormat(MiniRtcVideoChromaFormat chroma_format);
+  int UpdateVideoHdrMode(bool hdr_10bit);
 
   int RequestRemoteVideoKeyFrame(const std::string& channel_name);
   void FullIntraRequest();

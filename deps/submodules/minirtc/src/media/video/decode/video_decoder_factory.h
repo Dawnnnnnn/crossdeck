@@ -29,6 +29,8 @@ class VideoDecoderFactory {
 
   static bool CheckIsHardwareAccelerationSupported(VideoCodecType codec_type);
   static bool CheckIsHevc444HardwareDecodeSupported();
+  static bool CheckIsHevc10BitHardwareDecodeSupported();
+  static bool CheckIsAv1_10BitHardwareDecodeSupported();
 
  private:
   static std::unique_ptr<MediaCodec> TryInitDecoder(

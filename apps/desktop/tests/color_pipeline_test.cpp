@@ -446,37 +446,50 @@ bool TestSourceContracts() {
                    metal.find("CGColorSpaceRelease(srgb);") != std::string::npos,
                "metal_video_renderer.mm must set _surface.colorspace = sRGB and release CGColorSpaceRef");
 
-  // 4. All three Windows hardware encoders dynamically tag BT.709 Full Range
-  //    or BT.601 Limited VUI based on frame color metadata (default BT.601 Limited).
+  // 4. All three Windows hardware encoders dynamically tag BT.2020 PQ ST.2084 (HDR 10-bit),
+  //    BT.709 Full Range, or BT.601 Limited VUI based on frame color metadata (default BT.601 Limited).
   ok &= Expect(dxgi.find("LumaBt709Full") != std::string::npos &&
                    dxgi.find("ChromaBt709Full") != std::string::npos &&
                    dxgi.find("AyuvBt709Full") != std::string::npos &&
                    dxgi.find("MiniRtcColorMatrixBt709") != std::string::npos &&
-                   dxgi.find("MiniRtcColorRangeFull") != std::string::npos,
-               "dxgi_nv12_frames.cpp must provide BT.709 Full Range NV12 & AYUV444 shaders with metadata");
+                   dxgi.find("MiniRtcColorRangeFull") != std::string::npos &&
+                   dxgi.find("MiniRtcNativeVideoFrameD3D11P010") != std::string::npos &&
+                   dxgi.find("MiniRtcColorMatrixBt2020") != std::string::npos &&
+                   dxgi.find("MiniRtcColorTransferPqSt2084") != std::string::npos,
+               "dxgi_nv12_frames.cpp must provide BT.709 Full Range NV12/AYUV444 and BT.2020 PQ P010 shaders with metadata");
 
-  ok &= Expect(amf.find("GetNativeVideoFrameColor(") != std::string::npos &&
+  ok &= Expect(amf.find("GetNativeVideoFrameVideoColor(") != std::string::npos &&
                    amf.find("AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709") != std::string::npos &&
                    amf.find("AMF_VIDEO_CONVERTER_COLOR_PROFILE_601") != std::string::npos &&
+                   amf.find("AMF_VIDEO_CONVERTER_COLOR_PROFILE_2020") != std::string::npos &&
                    amf.find("#ifdef AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE") != std::string::npos &&
                    amf.find("AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_FULL") != std::string::npos &&
                    amf.find("AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_STUDIO") != std::string::npos &&
                    amf.find("#ifdef AMF_VIDEO_ENCODER_OUTPUT_FULL_RANGE_COLOR") != std::string::npos &&
                    amf.find("AMF_COLOR_PRIMARIES_BT709") != std::string::npos &&
-                   amf.find("AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709") != std::string::npos,
-               "amf_video_encoder.cpp must guard and dynamically apply BT.709 Full / BT.601 Studio VUI metadata");
+                   amf.find("AMF_COLOR_PRIMARIES_BT2020") != std::string::npos &&
+                   amf.find("AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709") != std::string::npos &&
+                   amf.find("AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084") != std::string::npos,
+               "amf_video_encoder.cpp must guard and dynamically apply BT.2020 PQ / BT.709 Full / BT.601 Studio VUI metadata");
 
-  ok &= Expect(wmf.find("GetNativeVideoFrameColor(") != std::string::npos &&
+  ok &= Expect(wmf.find("GetNativeVideoFrameVideoColor(") != std::string::npos &&
                    wmf.find("MFVideoTransferMatrix_BT709") != std::string::npos &&
                    wmf.find("MFVideoTransferMatrix_BT601") != std::string::npos &&
+                   wmf.find("MFVideoTransferMatrix_BT2020_10") != std::string::npos &&
                    wmf.find("MFNominalRange_0_255") != std::string::npos &&
                    wmf.find("MFNominalRange_16_235") != std::string::npos &&
-                   wmf.find("MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709") != std::string::npos &&
-                   wmf.find("MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709") != std::string::npos,
-               "wmf_video_encoder.cpp must dynamically tag BT.709 Full / BT.601 Studio colorimetry with fallback");
+                   wmf.find("MF_MT_VIDEO_PRIMARIES") != std::string::npos &&
+                   wmf.find("MFVideoPrimaries_BT709") != std::string::npos &&
+                   wmf.find("MFVideoPrimaries_BT2020") != std::string::npos &&
+                   wmf.find("MF_MT_TRANSFER_FUNCTION") != std::string::npos &&
+                   wmf.find("MFVideoTransFunc_709") != std::string::npos &&
+                   wmf.find("MFVideoTransFunc_2084") != std::string::npos,
+               "wmf_video_encoder.cpp must dynamically tag BT.2020 PQ / BT.709 Full / BT.601 Studio colorimetry with fallback");
 
-  ok &= Expect(nvenc.find("GetNativeVideoFrameColor(") != std::string::npos &&
+  ok &= Expect(nvenc.find("GetNativeVideoFrameVideoColor(") != std::string::npos &&
                    nvenc.find("ComputeNvencVuiColorSpec(") != std::string::npos &&
+                   nvenc.find("MiniRtcColorMatrixBt2020") != std::string::npos &&
+                   nvenc.find("MiniRtcColorTransferPqSt2084") != std::string::npos &&
                    nvenc.find("vui.videoSignalTypePresentFlag = 1;") != std::string::npos &&
                    nvenc.find("vui.videoFullRangeFlag = spec.full_range_flag;") != std::string::npos &&
                    nvenc.find("vui.colourDescriptionPresentFlag = 1;") != std::string::npos &&
@@ -486,7 +499,7 @@ bool TestSourceContracts() {
                        std::string::npos &&
                    nvenc.find("ConfigureAv1Colorimetry(av1, active_color_);") !=
                        std::string::npos,
-               "nvidia_video_encoder.cpp must dynamically tag BT.709 Full / BT.601 Studio VUI across H.264/H.265/AV1");
+               "nvidia_video_encoder.cpp must dynamically tag BT.2020 PQ / BT.709 Full / BT.601 Studio VUI across H.264/H.265/AV1");
 
   return ok;
 }

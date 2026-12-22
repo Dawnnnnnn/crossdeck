@@ -49,6 +49,12 @@ struct NvencHevcChromaDecision {
   uint32_t chroma_format_idc = 1u;
 };
 
+struct Nvenc10BitDecision {
+  bool use_10bit = false;
+  bool fell_back_to_8bit = false;
+  uint32_t pixel_bit_depth_minus8 = 0u;
+};
+
 struct NvencSpatialAqConfig {
   uint32_t enable_aq = 0;
   uint32_t aq_strength = 0;
@@ -140,6 +146,43 @@ inline constexpr NvencVuiColorSpec ComputeNvencVuiColorSpec(bool full_range,
       1u,
       bt709 ? 1u : 6u,
   };
+}
+
+inline constexpr NvencVuiColorSpec ComputeNvencVuiColorSpec(
+    MiniRtcColorMatrix matrix, MiniRtcColorRange range,
+    MiniRtcColorTransfer transfer) {
+  uint32_t primaries = 1u;  // BT.709
+  uint32_t matrix_coeffs = 6u;  // SMPTE 170M (BT.601)
+  if (matrix == MiniRtcColorMatrixBt2020) {
+    primaries = 9u;      // ITU-R BT.2020
+    matrix_coeffs = 9u;  // ITU-R BT.2020 NCL
+  } else if (matrix == MiniRtcColorMatrixBt709) {
+    primaries = 1u;
+    matrix_coeffs = 1u;
+  }
+  uint32_t trc = 1u;  // BT.709
+  if (transfer == MiniRtcColorTransferPqSt2084) {
+    trc = 16u;  // SMPTE ST 2084 (PQ)
+  } else if (transfer == MiniRtcColorTransferHlg) {
+    trc = 18u;  // ARIB STD-B67 (HLG)
+  }
+  return {
+      range == MiniRtcColorRangeFull ? 1u : 0u,
+      primaries,
+      trc,
+      matrix_coeffs,
+  };
+}
+
+inline constexpr Nvenc10BitDecision ResolveNvenc10BitMode(
+    NvencDesktopCodec codec, bool requested_hdr_10bit, bool hw_supports_10bit,
+    bool hw_supports_p010) {
+  const bool codec_ok =
+      codec == NvencDesktopCodec::kH265 || codec == NvencDesktopCodec::kAv1;
+  if (requested_hdr_10bit && codec_ok && hw_supports_10bit && hw_supports_p010) {
+    return {true, false, 2u};
+  }
+  return {false, requested_hdr_10bit, 0u};
 }
 
 inline constexpr NvencHevcChromaDecision ResolveNvencHevcChromaMode(

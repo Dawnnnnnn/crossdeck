@@ -487,6 +487,8 @@ inline int ApplyStreamWindowStrings(
   strings.set_wheel_sensitivity(Text(localization::wheel_sensitivity[language]));
   strings.set_true_color_444(
       Text(localization::Literal("真彩模式 (4:4:4)", language)));
+  strings.set_hdr_10bit(
+      Text(localization::Literal("HDR 10-bit", language)));
   strings.set_auto_match_resolution(
       Text(localization::Literal("自动匹配本机分辨率", language)));
   strings.set_keyboard(Text(localization::Literal("键盘", language)));

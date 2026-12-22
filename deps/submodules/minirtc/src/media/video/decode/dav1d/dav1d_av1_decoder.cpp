@@ -11,7 +11,7 @@
 
 #include "libyuv.h"
 #include "native_video_frame.h"
-#include "sdr_color.h"
+#include "../../../../shared/sdr_color.h"
 #if defined(_WIN32) || defined(__linux__)
 #include "native_nv12_frame.h"
 #endif
@@ -180,7 +180,8 @@ int Dav1dAv1Decoder::Decode(
   }
 
   const auto& format = dav1d_picture.p;
-  if (format.bpc != 8 || format.layout != DAV1D_PIXEL_LAYOUT_I420 ||
+  if ((format.bpc != 8 && format.bpc != 10) ||
+      format.layout != DAV1D_PIXEL_LAYOUT_I420 ||
       format.w <= 0 || format.h <= 0 ||
       !GetNv12FrameSize(format.w, format.h, &nv12_frame_size_)) {
     LOG_ERROR("Unsupported dav1d output: {}x{}, layout={}, bit depth={}",
@@ -188,10 +189,68 @@ int Dav1dAv1Decoder::Decode(
     return -1;
   }
   const auto* sequence = dav1d_picture.seq_hdr;
-  const SdrColor color{sequence && sequence->color_range,
-                       sequence && sequence->mtrx == DAV1D_MC_BT709};
+  VideoColorInfo video_color =
+      sequence ? VideoColorInfo::FromH273(
+                     sequence->color_range != 0,
+                     static_cast<uint32_t>(sequence->pri),
+                     static_cast<uint32_t>(sequence->trc),
+                     static_cast<uint32_t>(sequence->mtrx), format.bpc == 10)
+               : VideoColorInfo{};
+  if (dav1d_picture.content_light) {
+    video_color.hdr_metadata.max_cll = dav1d_picture.content_light->max_content;
+    video_color.hdr_metadata.max_fall =
+        dav1d_picture.content_light->max_frame_average;
+    video_color.hdr_metadata.valid = true;
+  }
+  if (dav1d_picture.mastering_display) {
+    // dav1d stores max_luminance in 24.8 fixed-point nits and min_luminance in
+    // 18.14 fixed-point nits.
+    video_color.hdr_metadata.max_display_mastering_luminance =
+        dav1d_picture.mastering_display->max_luminance >> 8;
+    video_color.hdr_metadata.min_display_mastering_luminance =
+        static_cast<uint32_t>(
+            (static_cast<uint64_t>(dav1d_picture.mastering_display->min_luminance) *
+             10000ULL) >>
+            14);
+    video_color.hdr_metadata.valid = true;
+  }
+  const SdrColor color = video_color.ToSdrColor();
+  const bool is_10bit = (format.bpc == 10);
   frame_width_ = format.w;
   frame_height_ = format.h;
+
+  auto convert_to_sdr_nv12 = [&](uint8_t* dst_y, uint8_t* dst_uv) -> bool {
+    if (is_10bit) {
+      // Safe BT.2020/PQ -> BT.2390 -> BT.709 -> sRGB -> BT.601 limited 8-bit
+      // NV12 down-conversion so CPU/8-bit renderers never display washed-out HDR.
+      return ConvertI420_10BitToSdrBt601Nv12(
+          static_cast<const uint16_t*>(dav1d_picture.data[0]),
+          static_cast<size_t>(dav1d_picture.stride[0]),
+          static_cast<const uint16_t*>(dav1d_picture.data[1]),
+          static_cast<size_t>(dav1d_picture.stride[1]),
+          static_cast<const uint16_t*>(dav1d_picture.data[2]),
+          static_cast<size_t>(dav1d_picture.stride[1]),
+          static_cast<int>(frame_width_), static_cast<int>(frame_height_),
+          video_color, dst_y);
+    }
+    const int conversion_result = libyuv::I420ToNV12(
+        static_cast<const uint8_t*>(dav1d_picture.data[0]),
+        static_cast<int>(dav1d_picture.stride[0]),
+        static_cast<const uint8_t*>(dav1d_picture.data[1]),
+        static_cast<int>(dav1d_picture.stride[1]),
+        static_cast<const uint8_t*>(dav1d_picture.data[2]),
+        static_cast<int>(dav1d_picture.stride[1]), dst_y,
+        static_cast<int>(frame_width_), dst_uv, static_cast<int>(frame_width_),
+        static_cast<int>(frame_width_), static_cast<int>(frame_height_));
+    if (conversion_result != 0) {
+      LOG_ERROR("dav1d I420 to NV12 conversion failed, ret {}",
+                conversion_result);
+      return false;
+    }
+    color.Normalize(dst_y, static_cast<int>(frame_width_),
+                    static_cast<int>(frame_height_));
+    return true;
+  };
 
 #if defined(_WIN32) || defined(__linux__)
   if (native_video_output_) {
@@ -203,23 +262,11 @@ int Dav1dAv1Decoder::Decode(
       LOG_ERROR("Failed to acquire pooled dav1d NV12 frame");
       return -1;
     }
-    const int conversion_result = libyuv::I420ToNV12(
-        static_cast<const uint8_t*>(dav1d_picture.data[0]),
-        static_cast<int>(dav1d_picture.stride[0]),
-        static_cast<const uint8_t*>(dav1d_picture.data[1]),
-        static_cast<int>(dav1d_picture.stride[1]),
-        static_cast<const uint8_t*>(dav1d_picture.data[2]),
-        static_cast<int>(dav1d_picture.stride[1]), native_frame->YPlane(),
-        frame_width_, native_frame->UvPlane(), frame_width_, frame_width_,
-        frame_height_);
-    if (conversion_result != 0) {
+    if (!convert_to_sdr_nv12(native_frame->YPlane(), native_frame->UvPlane())) {
       native_frame->Release();
-      LOG_ERROR("dav1d I420 to pooled NV12 conversion failed, ret {}",
-                conversion_result);
       return -1;
     }
 
-    color.Normalize(native_frame->YPlane(), frame_width_, frame_height_);
     DecodedFrame native_decoded_frame;
     native_decoded_frame.SetSize(native_frame->Size());
     native_decoded_frame.SetWidth(received_frame->Width());
@@ -254,14 +301,8 @@ int Dav1dAv1Decoder::Decode(
     nv12_frame_ = new unsigned char[nv12_frame_capacity_];
   }
 
-  const int conversion_result = libyuv::I420ToNV12(
-      (const uint8_t *)dav1d_picture.data[0], (int)dav1d_picture.stride[0],
-      (const uint8_t *)dav1d_picture.data[1], (int)dav1d_picture.stride[1],
-      (const uint8_t *)dav1d_picture.data[2], (int)dav1d_picture.stride[1],
-      nv12_frame_, frame_width_, nv12_frame_ + frame_width_ * frame_height_,
-      frame_width_, frame_width_, frame_height_);
-  if (conversion_result != 0) {
-    LOG_ERROR("dav1d I420 to NV12 conversion failed, ret {}", conversion_result);
+  if (!convert_to_sdr_nv12(nv12_frame_,
+                           nv12_frame_ + frame_width_ * frame_height_)) {
     return -1;
   }
 
@@ -272,7 +313,6 @@ int Dav1dAv1Decoder::Decode(
 
   // A smaller frame may reuse a larger allocation after a resolution change.
   // Publish only the decoded pixels, never the allocation's stale tail.
-  color.Normalize(nv12_frame_, frame_width_, frame_height_);
   decoded_frame_->UpdateBuffer(nv12_frame_, nv12_frame_size_);
   decoded_frame_->SetWidth(frame_width_);
   decoded_frame_->SetHeight(frame_height_);

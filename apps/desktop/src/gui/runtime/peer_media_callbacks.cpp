@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -25,9 +26,10 @@ const MiniRtcNativeVideoFrame* GetNativeVideoFrame(const MiniRtcVideoFrame* fram
     return nullptr;
   }
   const auto* native = frame->native_frame;
-  return native->struct_size >=
-                     static_cast<uint32_t>(sizeof(MiniRtcNativeVideoFrame)) &&
-                 native->owner && native->copy_to_nv12
+  const uint32_t min_size = static_cast<uint32_t>(
+      offsetof(MiniRtcNativeVideoFrame, copy_to_nv12) +
+      sizeof(native->copy_to_nv12));
+  return native->struct_size >= min_size && native->owner && native->copy_to_nv12
              ? native
              : nullptr;
 }
@@ -67,6 +69,9 @@ void PeerEventHandler::OnReceiveVideoBuffer(
     const int selected = props->display_windows_.Deliver(source, *video_frame);
     if (selected < 0) return;
     props->received_display_ = selected;
+    props->receiving_hdr_10bit_frame_.store(
+        received_native != nullptr && MiniRtcNativeVideoFrameIsHdr(received_native),
+        std::memory_order_relaxed);
     const auto timing_now = VideoLatencyFrame::Clock::now();
     // Pair the clocks before preview conversion so its cost is included.
     const auto local_now_us = MiniRtcGetSystemTimeMicros(
@@ -198,9 +203,12 @@ void PeerEventHandler::OnReceiveVideoBuffer(
           if (fallback.size() != frame_size) fallback.resize(frame_size);
           if (native->copy_to_nv12(native->owner, fallback.data(),
                                    fallback.size()) == 0) {
+            const MiniRtcVideoColorSpace cs =
+                MiniRtcNativeVideoFrameGetColorSpace(native);
+            const bool is_sdr = (cs.transfer == MiniRtcColorTransferSdr);
             const VideoRenderer::VideoColorSpace color{
-                native->color_range == MiniRtcColorRangeFull,
-                native->color_matrix == MiniRtcColorMatrixBt709};
+                is_sdr && cs.range == MiniRtcColorRangeFull,
+                is_sdr && cs.matrix == MiniRtcColorMatrixBt709};
             submit_result = native_renderer->SubmitNv12WithColor(
                 remote_id, fallback.data(), fallback.size(),
                 static_cast<int>(native->width),

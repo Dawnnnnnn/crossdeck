@@ -395,6 +395,15 @@ class GuiRuntime : protected gui_detail::GuiState {
   void SendRemoteUpdateStatus(const std::string& remote_id,
                               const RemoteUpdateStatus& status);
   void SetControllerTrueColor444(const std::string& id, bool enabled);
+  bool SetControllerHdr10Bit(const std::string& id, bool enabled);
+  void RememberHostControllerVideoSettings(const std::string& id,
+                                           const VideoSettings& settings);
+  void ForgetHostControllerVideoSettings(const std::string& id);
+  bool QueryHostDisplayHdrActive() const;
+  void MarkHostHdrStateDirty();
+  void ResetHostHdr10Bit();
+  void TickHostHdrState();
+  void DowngradeHostHdrControllers(const char* reason);
   void HandleDisplayResolutionChanges();
   void HandleAutoMatchResolutionChanges();
   void RestoreHostDisplayResolutions(bool force = false);
@@ -647,6 +656,14 @@ class GuiRuntime : protected gui_detail::GuiState {
 #endif
   std::mutex true_color_444_controllers_mutex_;
   std::set<std::string> true_color_444_controllers_;
+  std::set<std::string> hdr_10bit_controllers_;
+  std::map<std::string, VideoSettings> host_controller_video_settings_;
+  std::atomic<bool> desired_hdr_passthrough_{false};
+  std::atomic<bool> last_synced_hdr_passthrough_{false};
+  mutable std::atomic<bool> host_display_hdr_active_cached_{false};
+  std::atomic<bool> host_hdr_state_dirty_{true};
+  std::optional<bool> last_host_display_hdr_active_;
+  std::chrono::steady_clock::time_point last_host_hdr_poll_{};
   struct InitialDisplayResolutions {
     std::weak_ptr<PeerEventHandler> source;
     DisplayResolutionStartup state;

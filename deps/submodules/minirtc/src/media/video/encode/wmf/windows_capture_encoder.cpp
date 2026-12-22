@@ -160,6 +160,10 @@ class WindowsCaptureEncoder final : public MediaCodec {
     auto active = Active();
     return active && active->IsVideoChroma444Active();
   }
+  bool IsVideoHdr10Active() const override {
+    auto active = Active();
+    return active && active->IsVideoHdr10Active();
+  }
   bool HasPersistentHevcTimeout() const override {
     auto active = Active();
     return active && active->HasPersistentHevcTimeout();
@@ -199,30 +203,39 @@ class WindowsCaptureEncoder final : public MediaCodec {
     }
     const auto* frame = raw.NativeFrame();
     if (w < 2 || h < 2) return;
-    if (!frame || frame->type != MiniRtcNativeVideoFrameD3D11Nv12) {
+    const bool is_d3d11_nv12 =
+        frame && frame->type == MiniRtcNativeVideoFrameD3D11Nv12;
+    const bool is_d3d11_p010 =
+        frame && frame->type == MiniRtcNativeVideoFrameD3D11P010;
+    if (!is_d3d11_nv12 && !is_d3d11_p010) {
       // Keep the hardware encoder for short cursor-composition gaps. A sustained switch to
       // WGC/GDI or a CPU-only output should return to normal backend selection.
       if (using_capture_adapter_ &&
           Clock::now() - last_texture_ >= std::chrono::seconds(1)) {
-        LOG_INFO("No D3D11 NV12 capture texture for one second; restoring the default {} encoder",
+        LOG_INFO("No D3D11 capture texture for one second; restoring the default {} encoder",
                  VideoCodecMime(codec_));
         observed_device_.Reset();
         RestoreDefault(w, h);
       }
       return;
     }
-    auto* texture = static_cast<ID3D11Texture2D*>(frame->payload.d3d11_nv12.texture);
+    const MiniRtcNativeVideoFrameType expected_native_type =
+        is_d3d11_p010 ? MiniRtcNativeVideoFrameD3D11P010
+                      : MiniRtcNativeVideoFrameD3D11Nv12;
+    auto* texture = static_cast<ID3D11Texture2D*>(
+        is_d3d11_p010 ? frame->payload.d3d11_p010.texture
+                      : frame->payload.d3d11_nv12.texture);
     if (!texture) return;
     last_texture_ = Clock::now();
     ComPtr<ID3D11Device> device;
     texture->GetDevice(&device);
     if (device.Get() == observed_device_.Get()) {
       // Keep software fallback encoders (e.g., SVT-AV1 on GPUs without HW AV1
-      // encode) on the CPU capture path instead of bouncing back to D3D11 NV12
+      // encode) on the CPU capture path instead of bouncing back to D3D11
       // textures and stalling the encode thread on synchronous readback.
       if (!using_capture_adapter_) {
         auto active = Active();
-        if (!active || !active->SupportsNativeFrameInput(MiniRtcNativeVideoFrameD3D11Nv12)) {
+        if (!active || !active->SupportsNativeFrameInput(expected_native_type)) {
           if (auto feedback = D3D11CaptureFeedback::Find(device.Get()))
             feedback->RequestCpuFrames();
         }
@@ -239,7 +252,7 @@ class WindowsCaptureEncoder final : public MediaCodec {
     if (using_capture_adapter_) RestoreDefault(w, h);
     auto active = Active();
     if (!using_capture_adapter_ &&
-        (!active || !active->SupportsNativeFrameInput(MiniRtcNativeVideoFrameD3D11Nv12))) {
+        (!active || !active->SupportsNativeFrameInput(expected_native_type))) {
       if (auto feedback = D3D11CaptureFeedback::Find(device.Get()))
         feedback->RequestCpuFrames();
     }
