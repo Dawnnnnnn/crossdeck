@@ -834,10 +834,14 @@ bool VideoToolboxDecoder::Impl::UpdateH26xFormat(const PictureParameterSets& set
                 sps_info.colour_description_present ? sps_info.transfer_characteristics : 2u,
                 sps_info.colour_description_present ? sps_info.matrix_coeffs : 2u,
                 next_is_10bit)
-          : VideoColorInfo{MiniRtcColorMatrixBt601,
-                           next_full_range ? MiniRtcColorRangeFull : MiniRtcColorRangeLimited,
-                           MiniRtcColorTransferSdr, MiniRtcVideoBitDepth8,
-                           {0, 0, 0, 0, false}};
+          : VideoColorInfo{
+                static_cast<MiniRtcColorMatrix>(MiniRtcColorMatrixBt601),
+                static_cast<MiniRtcColorRange>(next_full_range
+                                                   ? MiniRtcColorRangeFull
+                                                   : MiniRtcColorRangeLimited),
+                static_cast<MiniRtcColorTransfer>(MiniRtcColorTransferSdr),
+                static_cast<MiniRtcVideoBitDepth>(MiniRtcVideoBitDepth8),
+                {0, 0, 0, 0, false}};
   const bool format_mode_changed =
       next_is_444 != stream_is_444_.load(std::memory_order_relaxed) ||
       next_is_10bit != stream_is_10bit_.load(std::memory_order_relaxed) ||

@@ -197,9 +197,10 @@ int Dav1dAv1Decoder::Decode(
                      static_cast<uint32_t>(sequence->mtrx), format.bpc == 10)
                : VideoColorInfo{};
   if (dav1d_picture.content_light) {
-    video_color.hdr_metadata.max_cll = dav1d_picture.content_light->max_content;
+    video_color.hdr_metadata.max_cll =
+        dav1d_picture.content_light->max_content_light_level;
     video_color.hdr_metadata.max_fall =
-        dav1d_picture.content_light->max_frame_average;
+        dav1d_picture.content_light->max_frame_average_light_level;
     video_color.hdr_metadata.valid = true;
   }
   if (dav1d_picture.mastering_display) {

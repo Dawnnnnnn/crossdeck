@@ -109,7 +109,7 @@ inline const MiniRtcNativeVideoFrame* GetNativeVideoFrame(
                  ? frame
                  : nullptr;
     case MiniRtcNativeVideoFrameCudaP010:
-      return frame->width <= std::numeric_limits<uint32_t>::max() / 2U &&
+      return frame->width <= (std::numeric_limits<uint32_t>::max)() / 2U &&
                      frame->payload.cuda_p010.y_device_pointer != 0 &&
                      frame->payload.cuda_p010.uv_device_pointer != 0 &&
                      frame->payload.cuda_p010.y_stride >= frame->width * 2U &&
