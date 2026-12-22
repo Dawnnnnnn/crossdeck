@@ -54,6 +54,7 @@ final class RemoteShortcuts {
         if(os.equals("windows")){
             result.add(preset("switch","切换窗口",os,"system",9,18));result.add(preset("desktop","显示桌面",os,"system",68,91));result.add(preset("task","任务管理器",os,"system",27,17,16));
             result.add(new Item("sas","安全选项",os,"system",46,new int[]{17,18},true,false));
+            result.add(new Item("lock","锁定远端",os,"system",76,new int[]{91},true,false));
         }else if(os.equals("macos")){
             result.add(preset("switch","切换应用",os,"system",9,91));result.add(preset("search","聚焦搜索",os,"system",32,91));result.add(preset("forcequit","强制退出面板",os,"system",27,18,91));
         }else if(os.equals("linux")&&!desktop().isEmpty()){

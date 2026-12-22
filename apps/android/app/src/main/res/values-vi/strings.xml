@@ -606,4 +606,110 @@
     <string name="text_595d7f6281217a39" formatted="false">"Tắt loa từ xa"</string>
     <string name="text_3181f396575483c5" formatted="false">"Thiết bị từ xa không hỗ trợ tắt loa cục bộ"</string>
     <string name="text_1d7d54645c557c28" formatted="false">"Không thể thay đổi trạng thái loa máy từ xa"</string>
+    <string name="text_047aff92b8beda5c" formatted="false">"Phiên macOS từ xa đã khóa"</string>
+    <string name="text_0de6073cce5855e2" formatted="false">"Phiên Linux từ xa đã khóa"</string>
+    <string name="text_62c925178b3b7baf" formatted="false">"Mật khẩu tài khoản macOS"</string>
+    <string name="text_f9bf576fbff3cb82" formatted="false">"Mật khẩu tài khoản Linux"</string>
+    <string name="text_1bb6aaaad8fea2bc" formatted="false">"Xác nhận dùng mật khẩu đã lưu để mở khóa tài khoản macOS này"</string>
+    <string name="text_c3d022f9b4a5b300" formatted="false">"Xác nhận dùng mật khẩu đã lưu để mở khóa tài khoản Linux này"</string>
+    <string name="text_ae0c098b7ced1f9c" formatted="false">"macOS từ chối mật khẩu. Thử lại trên màn hình khóa của thiết bị từ xa."</string>
+    <string name="text_305fcbca44f894a1" formatted="false">"Linux từ chối mật khẩu. Thử lại trên màn hình đăng nhập của thiết bị từ xa."</string>
+    <string name="text_4932e171edaff2d1" formatted="false">"Không thể gửi mật khẩu macOS."</string>
+    <string name="text_99c6a13d87bcdc33" formatted="false">"Không thể gửi mật khẩu Linux."</string>
+    <string name="text_d302319202b09dd2" formatted="false">"Khóa thiết bị từ xa"</string>
+    <string name="text_01be8dc9050e952b" formatted="false">"Gửi Ctrl+Alt+Del"</string>
+    <string name="text_18a8c49e320a5a38" formatted="false">"LAN trực tiếp"</string>
+    <string name="text_58fe5c5814ff6292" formatted="false">"LAN ảo"</string>
+    <string name="text_473289db16cd0531" formatted="false">"IPv6 trực tiếp"</string>
+    <string name="text_db07f4cdf8fcd89e" formatted="false">"IPv6 trực tiếp (TCP)"</string>
+    <string name="text_fa12d8848d98cb34" formatted="false">"Trực tiếp WAN"</string>
+    <string name="text_f7e20f290fd0d2e5" formatted="false">"Trực tiếp (IP)"</string>
+    <string name="text_c4212d577fbb77e6" formatted="false">"Trực tiếp (TCP)"</string>
+    <string name="text_4b64ab7a96263ffa" formatted="false">"Chuyển tiếp UDP"</string>
+    <string name="text_806ee289bd42cd4a" formatted="false">"Chuyển tiếp TCP"</string>
+    <string name="text_02df7b8b0b05ba6d" formatted="false">"Chuyển tiếp TLS"</string>
+    <string name="text_b17f4ac1e2106058" formatted="false">"Chuyển tiếp (đối tác)"</string>
+    <string name="text_715ce81251a45319" formatted="false">"Chuyển tiếp"</string>
+    <string name="text_7eb336e42cb5076b" formatted="false">"Tự động"</string>
+    <string name="text_aaddfc2983ceeb6f" formatted="false">"FPS mục tiêu"</string>
+    <string name="text_c77c3bc90fa721f4" formatted="false">"Truyền thẳng tay cầm chơi game"</string>
+    <string name="text_f680924d90ae397c" formatted="false">"Phản hồi rung tay cầm"</string>
+    <string name="text_d3524db15c26ee38" formatted="false">"Đã kết nối {0} tay cầm"</string>
+    <string name="text_9c39b3b8bcc95cd2" formatted="false">"Không phát hiện tay cầm cục bộ"</string>
+    <string name="text_80cb751aeffb0af7" formatted="false">"Đầu vào tay cầm đang tạm dừng ở chế độ chỉ xem."</string>
+    <string name="text_d1fc88e48689abcb" formatted="false">"Thiết bị được điều khiển chưa cài đặt trình điều khiển tay cầm ảo mã nguồn mở ViGEmBus. Vui lòng cài ViGEmBus trên thiết bị đó rồi thử lại."</string>
+    <string name="text_a09518327ab5a045" formatted="false">"Thiết bị được điều khiển thiếu quyền ghi vào /dev/uinput. Vui lòng cấu hình quyền /dev/uinput trên thiết bị đó rồi thử lại."</string>
+    <string name="text_2c548a4e790a1514" formatted="false">"Hệ điều hành của thiết bị được điều khiển hiện chưa hỗ trợ mô phỏng tay cầm ảo."</string>
+    <string name="text_7e868fd793a5c088" formatted="false">"Phiên bản hiện tại của thiết bị được điều khiển chưa hỗ trợ truyền thẳng tay cầm."</string>
+    <string name="text_4416e6921816ce02" formatted="false">"Tỷ lệ thu phóng (DPI)"</string>
+    <string name="text_1452deafc6d96546" formatted="false">"Khuyên dùng"</string>
+    <string name="text_d97bf7258d51089e" formatted="false">"Đang áp dụng tỷ lệ thu phóng…"</string>
+    <string name="text_4dee8d808a3a979f" formatted="false">"Không thể thay đổi tỷ lệ thu phóng khi màn hình từ xa đang khóa hoặc không hoạt động."</string>
+    <string name="text_2ae31d5c7ee8ec96" formatted="false">"Màn hình từ xa đang bật tỷ lệ tùy chỉnh nên không thể tự động điều chỉnh."</string>
+    <string name="text_a47894e4f38d6901" formatted="false">"Thay đổi tỷ lệ thu phóng thất bại. Vui lòng thử lại."</string>
+    <string name="text_030e28ea3c0b83b9" formatted="false">"Nâng cấp máy chủ từ xa"</string>
+    <string name="text_deb09a0f686f5700" formatted="false">"Kiểm tra cập nhật máy chủ"</string>
+    <string name="text_deeb6fc329e07cf2" formatted="false">"Nâng cấp ngay"</string>
+    <string name="text_cd7385e86793d070" formatted="false">"Xác nhận nâng cấp máy chủ từ xa"</string>
+    <string name="text_d107bae3c1bb4f82" formatted="false">"Bắt đầu nâng cấp"</string>
+    <string name="text_e56402ddd85020a5" formatted="false">"Hủy kết nối lại"</string>
+    <string name="text_658d3f692b7a4934" formatted="false">"Đang kiểm tra cập nhật cho máy chủ…"</string>
+    <string name="text_84e3495a6a992c7c" formatted="false">"Máy chủ từ xa đã ở phiên bản mới nhất (v{0})."</string>
+    <string name="text_af16c3caac3a32cb" formatted="false">"Máy chủ từ xa đã ở phiên bản mới nhất."</string>
+    <string name="text_9d8c25d46dd41088" formatted="false">"Nâng cấp lên v{0}"</string>
+    <string name="text_a9f2f936df102503" formatted="false">"Đã có phiên bản mới v{0}. Nhấp để bắt đầu nâng cấp."</string>
+    <string name="text_baddea56732b569e" formatted="false">"Có phiên bản mới khả dụng. Nhấp để bắt đầu nâng cấp."</string>
+    <string name="text_4a36c2b80ba01733" formatted="false">"Đang tải xuống {0}%"</string>
+    <string name="text_bdce01a89534a0b8" formatted="false">"Đang tải gói cập nhật máy chủ… {0}%"</string>
+    <string name="text_30bfc354f6729ead" formatted="false">"Đang xác minh…"</string>
+    <string name="text_d98dd8280742df20" formatted="false">"Đang kiểm tra chữ ký và tính toàn vẹn của gói cập nhật…"</string>
+    <string name="text_03a68e6a7a5a7aaf" formatted="false">"Đang chờ cấp quyền từ xa"</string>
+    <string name="text_cd9716a779e2f9a9" formatted="false">"Gói cập nhật đã được xác minh và sẵn sàng. Vui lòng xác nhận quyền quản trị viên trên màn hình từ xa để tiếp tục cài đặt."</string>
+    <string name="text_fc08f57a54c06c12" formatted="false">"Đang cài đặt…"</string>
+    <string name="text_1c9c86912a19c74b" formatted="false">"Máy chủ từ xa đang cài đặt bản cập nhật ở chế độ im lặng…"</string>
+    <string name="text_97f48cbf73984790" formatted="false">"Đang khởi động lại…"</string>
+    <string name="text_90c5a85fdf95eaca" formatted="false">"Máy chủ từ xa đang nâng cấp và khởi động lại, đang chờ tự động kết nối lại…"</string>
+    <string name="text_4d89534be8d27cb9" formatted="false">"Máy chủ từ xa đang nâng cấp và khởi động lại, chờ tự động kết nối lại… ({0}s)"</string>
+    <string name="text_356929aea5e770a6" formatted="false">"Thử lại nâng cấp từ xa"</string>
+    <string name="text_afc25a9750333a61" formatted="false">"Máy chủ từ xa đã tắt tính năng nâng cấp từ xa."</string>
+    <string name="text_c919fd54e6c39b31" formatted="false">"Phiên bản di động (portable) chưa hỗ trợ tự động nâng cấp từ xa."</string>
+    <string name="text_6a24e526a7d5263f" formatted="false">"Không thể nâng cấp từ xa khi thiếu môi trường cấp quyền đồ họa."</string>
+    <string name="text_a05e1547e32266a5" formatted="false">"Máy chủ từ xa đang có một tiến trình nâng cấp đang chạy."</string>
+    <string name="text_098d3764a98ff094" formatted="false">"Nâng cấp từ xa thất bại: {0}"</string>
+    <string name="text_84d35234c55f4281" formatted="false">"Nâng cấp từ xa thất bại. Vui lòng thử lại sau."</string>
+    <string name="text_9c02a1cc73574815" formatted="false">"Hỗ trợ nâng cấp im lặng ở chế độ nền và tự động kết nối lại."</string>
+    <string name="text_f93d570cbd8cdbd9" formatted="false">"Hỗ trợ tải và xác minh ở chế độ nền; cần cấp quyền từ xa khi cài đặt."</string>
+    <string name="text_413db14d74943b7a" formatted="false">"Máy chủ từ xa sẽ được nâng cấp lên v{0}."</string>
+    <string name="text_7438043189143d7b" formatted="false">"Máy chủ từ xa sẽ được nâng cấp lên phiên bản chính thức có chữ ký mới nhất."</string>
+    <string name="text_f43e8868bf6a168a" formatted="false">"Máy chủ hỗ trợ nâng cấp im lặng ở chế độ nền và sẽ tự động khởi động lại; trình điều khiển sẽ tự động kết nối lại."</string>
+    <string name="text_cc9b6cf24f5ff7eb" formatted="false">"Máy chủ sẽ tải xuống và xác minh gói có chữ ký ở chế độ nền; cần xác nhận quyền quản trị viên trên màn hình từ xa khi cài đặt."</string>
+    <string name="text_da17698405f721f8" formatted="false">"Hết thời gian chờ máy chủ từ xa khởi động lại. Vui lòng kết nối lại thủ công sau."</string>
+    <string name="text_d27fa961ca7fe1fa" formatted="false">"Đã nâng cấp thành công máy chủ từ xa lên v{0}!"</string>
+    <string name="text_6147b0c3c1f3410c" formatted="false">"Đã kết nối lại, nhưng máy chủ từ xa vẫn đang ở phiên bản v{0}."</string>
+    <string name="text_ffb5c14f295b6b88" formatted="false">"Đã kết nối lại với máy chủ từ xa."</string>
+    <string name="text_871251acbfa22829" formatted="false">"Tự động khớp độ phân giải cục bộ"</string>
+    <string name="text_422285e8677763ff" formatted="false">"Phiên bản máy được điều khiển chưa hỗ trợ tự động khớp độ phân giải."</string>
+    <string name="text_8776eb9ecfd78720" formatted="false">"Không thể chuyển sang độ phân giải cục bộ; giữ nguyên độ phân giải hiện tại."</string>
+    <string name="text_aadeef86dbf29b9e" formatted="false">"Đã khớp độ phân giải qua màn hình ảo; sẽ tự khôi phục màn hình gốc khi ngắt kết nối."</string>
+    <string name="text_ea81fd9ed3ccec7f" formatted="false">"Tự dùng màn hình ảo khi màn hình vật lý không hỗ trợ và tự khôi phục khi ngắt kết nối."</string>
+    <string name="text_b4a2900945e66e5c" formatted="false">"Codec video"</string>
+    <string name="text_45e7ab36bfde0c1f" formatted="false">"Xuất nhật ký chẩn đoán"</string>
+    <string name="text_62731d95bc805803" formatted="false">"Đang xuất…"</string>
+    <string name="text_b843e0b637037234" formatted="false">"Lưu nhật ký CrossDeck và MiniRTC cùng thông tin phiên bản cơ bản vào tệp ZIP."</string>
+    <string name="text_b314ac5278970bdd" formatted="false">"Đã xuất nhật ký chẩn đoán. Hãy đính kèm tệp ZIP vào issue trên GitHub."</string>
+    <string name="text_3c59357820e4db09" formatted="false">"Tệp nhật ký quá lớn để xuất."</string>
+    <string name="text_976b015a13541795" formatted="false">"Không tìm thấy nhật ký để xuất."</string>
+    <string name="text_186671e8dbefec09" formatted="false">"Màn hình từ xa đang bị khóa"</string>
+    <string name="text_3d7a8ebef97a656c" formatted="false">"Đã khóa máy tính từ xa"</string>
+    <string name="text_095d7d3cc16f4617" formatted="false">"Xuyên NAT"</string>
+    <string name="text_c263674112e4f7fe" formatted="false">"Ánh xạ cổng"</string>
+    <string name="text_e36cdd570f98cc50" formatted="false">"Bị tường lửa chặn"</string>
+    <string name="text_5afdac77e6a215ff" formatted="false">"Tự hạ cấp"</string>
+    <string name="text_8831dec1a24b017b" formatted="false">"Tự hạ cấp {0} lần"</string>
+    <string name="text_0191875c594f3bd2" formatted="false">"Thử lại P2P"</string>
+    <string name="text_dbf995773dcaf37b" formatted="false">"Đã yêu cầu thử lại P2P"</string>
+    <string name="text_a8f5d96c7362d225" formatted="false">"Chuyển tuyến thất bại. Vui lòng thử lại."</string>
+    <string name="text_dabb1667d88f3143" formatted="false">"Tuyến mạng"</string>
+    <string name="text_4e2a817d9b817d65" formatted="false">"Tay cầm chơi game"</string>
+    <string name="text_db43c41a66bda2a8" formatted="false">"Văn bản khay nhớ tạm vượt quá 4 MiB"</string>
 </resources>

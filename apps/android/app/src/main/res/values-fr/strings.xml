@@ -606,4 +606,110 @@
     <string name="text_595d7f6281217a39" formatted="false">"Distant muet"</string>
     <string name="text_3181f396575483c5" formatted="false">"L’appareil distant ne prend pas en charge la coupure de son locale"</string>
     <string name="text_1d7d54645c557c28" formatted="false">"Impossible de modifier le son de l’appareil distant"</string>
+    <string name="text_047aff92b8beda5c" formatted="false">"La session macOS distante est verrouillée"</string>
+    <string name="text_0de6073cce5855e2" formatted="false">"La session Linux distante est verrouillée"</string>
+    <string name="text_62c925178b3b7baf" formatted="false">"Mot de passe du compte macOS"</string>
+    <string name="text_f9bf576fbff3cb82" formatted="false">"Mot de passe du compte Linux"</string>
+    <string name="text_1bb6aaaad8fea2bc" formatted="false">"Confirmer l’utilisation du mot de passe enregistré pour ce compte macOS"</string>
+    <string name="text_c3d022f9b4a5b300" formatted="false">"Confirmer l’utilisation du mot de passe enregistré pour ce compte Linux"</string>
+    <string name="text_ae0c098b7ced1f9c" formatted="false">"macOS a refusé le mot de passe. Réessayez sur l’écran de verrouillage distant."</string>
+    <string name="text_305fcbca44f894a1" formatted="false">"Linux a refusé le mot de passe. Réessayez sur l’écran de connexion distant."</string>
+    <string name="text_4932e171edaff2d1" formatted="false">"Impossible d’envoyer le mot de passe macOS."</string>
+    <string name="text_99c6a13d87bcdc33" formatted="false">"Impossible d’envoyer le mot de passe Linux."</string>
+    <string name="text_d302319202b09dd2" formatted="false">"Verrouiller l’appareil distant"</string>
+    <string name="text_01be8dc9050e952b" formatted="false">"Envoyer Ctrl+Alt+Del"</string>
+    <string name="text_18a8c49e320a5a38" formatted="false">"LAN direct"</string>
+    <string name="text_58fe5c5814ff6292" formatted="false">"LAN virtuel"</string>
+    <string name="text_473289db16cd0531" formatted="false">"IPv6 direct"</string>
+    <string name="text_db07f4cdf8fcd89e" formatted="false">"IPv6 direct (TCP)"</string>
+    <string name="text_fa12d8848d98cb34" formatted="false">"Direct public"</string>
+    <string name="text_f7e20f290fd0d2e5" formatted="false">"Direct (IP)"</string>
+    <string name="text_c4212d577fbb77e6" formatted="false">"Direct (TCP)"</string>
+    <string name="text_4b64ab7a96263ffa" formatted="false">"Relais UDP"</string>
+    <string name="text_806ee289bd42cd4a" formatted="false">"Relais TCP"</string>
+    <string name="text_02df7b8b0b05ba6d" formatted="false">"Relais TLS"</string>
+    <string name="text_b17f4ac1e2106058" formatted="false">"Relais (pair)"</string>
+    <string name="text_715ce81251a45319" formatted="false">"Relais"</string>
+    <string name="text_7eb336e42cb5076b" formatted="false">"Automatique"</string>
+    <string name="text_aaddfc2983ceeb6f" formatted="false">"FPS cibles"</string>
+    <string name="text_c77c3bc90fa721f4" formatted="false">"Transmission de manette"</string>
+    <string name="text_f680924d90ae397c" formatted="false">"Retour de vibration de la manette"</string>
+    <string name="text_d3524db15c26ee38" formatted="false">"Manettes connectées : {0}"</string>
+    <string name="text_9c39b3b8bcc95cd2" formatted="false">"Aucune manette locale détectée"</string>
+    <string name="text_80cb751aeffb0af7" formatted="false">"L\'entrée de la manette est en pause en mode lecture seule."</string>
+    <string name="text_d1fc88e48689abcb" formatted="false">"Le pilote de manette virtuelle open source ViGEmBus n\'est pas installé sur l\'appareil distant. Veuillez installer ViGEmBus sur l\'appareil distant et réessayer."</string>
+    <string name="text_a09518327ab5a045" formatted="false">"L\'appareil distant ne dispose pas des droits d\'écriture sur /dev/uinput. Veuillez configurer les permissions /dev/uinput sur l\'appareil distant et réessayer."</string>
+    <string name="text_2c548a4e790a1514" formatted="false">"Le système d\'exploitation de l\'appareil distant ne prend pas encore en charge les manettes virtuelles."</string>
+    <string name="text_7e868fd793a5c088" formatted="false">"Cette version de l\'appareil distant ne prend pas en charge la transmission de manette."</string>
+    <string name="text_4416e6921816ce02" formatted="false">"Mise à l\'échelle (DPI)"</string>
+    <string name="text_1452deafc6d96546" formatted="false">"Recommandé"</string>
+    <string name="text_d97bf7258d51089e" formatted="false">"Application de la mise à l\'échelle…"</string>
+    <string name="text_4dee8d808a3a979f" formatted="false">"Impossible de modifier l\'échelle lorsque le bureau distant est verrouillé ou inactif."</string>
+    <string name="text_2ae31d5c7ee8ec96" formatted="false">"Une mise à l\'échelle personnalisée est active sur l\'écran distant et ne peut pas être modifiée automatiquement."</string>
+    <string name="text_a47894e4f38d6901" formatted="false">"Échec du changement de mise à l\'échelle. Veuillez réessayer."</string>
+    <string name="text_030e28ea3c0b83b9" formatted="false">"Mise à niveau distante de l\'hôte"</string>
+    <string name="text_deb09a0f686f5700" formatted="false">"Vérifier les mises à jour de l\'hôte"</string>
+    <string name="text_deeb6fc329e07cf2" formatted="false">"Mettre à niveau maintenant"</string>
+    <string name="text_cd7385e86793d070" formatted="false">"Confirmer la mise à niveau distante"</string>
+    <string name="text_d107bae3c1bb4f82" formatted="false">"Lancer la mise à niveau"</string>
+    <string name="text_e56402ddd85020a5" formatted="false">"Annuler la reconnexion"</string>
+    <string name="text_658d3f692b7a4934" formatted="false">"Recherche des mises à jour de l\'hôte…"</string>
+    <string name="text_84e3495a6a992c7c" formatted="false">"L\'hôte distant est déjà à jour (v{0})."</string>
+    <string name="text_af16c3caac3a32cb" formatted="false">"L\'hôte distant est déjà à jour."</string>
+    <string name="text_9d8c25d46dd41088" formatted="false">"Mettre à niveau vers v{0}"</string>
+    <string name="text_a9f2f936df102503" formatted="false">"La version v{0} est disponible. Cliquez pour lancer la mise à niveau."</string>
+    <string name="text_baddea56732b569e" formatted="false">"Une nouvelle version est disponible. Cliquez pour lancer la mise à niveau."</string>
+    <string name="text_4a36c2b80ba01733" formatted="false">"Téléchargement {0}%"</string>
+    <string name="text_bdce01a89534a0b8" formatted="false">"Téléchargement du paquet de mise à jour de l\'hôte… {0}%"</string>
+    <string name="text_30bfc354f6729ead" formatted="false">"Vérification…"</string>
+    <string name="text_d98dd8280742df20" formatted="false">"Vérification de la signature et de l\'intégrité du paquet…"</string>
+    <string name="text_03a68e6a7a5a7aaf" formatted="false">"En attente d\'autorisation distante"</string>
+    <string name="text_cd9716a779e2f9a9" formatted="false">"Le paquet est vérifié et prêt. Veuillez confirmer l\'autorisation administrateur sur le bureau distant pour poursuivre l\'installation."</string>
+    <string name="text_fc08f57a54c06c12" formatted="false">"Installation…"</string>
+    <string name="text_1c9c86912a19c74b" formatted="false">"L\'hôte distant installe la mise à jour silencieusement…"</string>
+    <string name="text_97f48cbf73984790" formatted="false">"Redémarrage…"</string>
+    <string name="text_90c5a85fdf95eaca" formatted="false">"L\'hôte distant se met à niveau et redémarre ; reconnexion automatique en attente…"</string>
+    <string name="text_4d89534be8d27cb9" formatted="false">"L\'hôte distant se met à niveau et redémarre ; reconnexion automatique… ({0}s)"</string>
+    <string name="text_356929aea5e770a6" formatted="false">"Réessayer la mise à niveau"</string>
+    <string name="text_afc25a9750333a61" formatted="false">"Les mises à niveau distantes sont désactivées sur l\'hôte."</string>
+    <string name="text_c919fd54e6c39b31" formatted="false">"Les versions portables ne prennent pas en charge la mise à niveau automatique distante."</string>
+    <string name="text_6a24e526a7d5263f" formatted="false">"La mise à niveau distante est indisponible sans environnement d\'autorisation graphique."</string>
+    <string name="text_a05e1547e32266a5" formatted="false">"Une mise à niveau est déjà en cours sur l\'hôte distant."</string>
+    <string name="text_098d3764a98ff094" formatted="false">"Échec de la mise à niveau distante : {0}"</string>
+    <string name="text_84d35234c55f4281" formatted="false">"La mise à niveau distante a échoué. Veuillez réessayer plus tard."</string>
+    <string name="text_9c02a1cc73574815" formatted="false">"Prend en charge la mise à niveau silencieuse en arrière-plan avec reconnexion automatique."</string>
+    <string name="text_f93d570cbd8cdbd9" formatted="false">"Prend en charge le téléchargement et la vérification en arrière-plan ; autorisation distante requise pour installer."</string>
+    <string name="text_413db14d74943b7a" formatted="false">"L\'hôte distant sera mis à niveau vers la version v{0}."</string>
+    <string name="text_7438043189143d7b" formatted="false">"L\'hôte distant sera mis à niveau vers la dernière version officielle signée."</string>
+    <string name="text_f43e8868bf6a168a" formatted="false">"L\'hôte prend en charge la mise à niveau silencieuse en arrière-plan et redémarrera automatiquement ; la reconnexion sera automatique."</string>
+    <string name="text_cc9b6cf24f5ff7eb" formatted="false">"L\'hôte téléchargera et vérifiera le paquet signé en arrière-plan ; une autorisation administrateur sur le bureau distant sera requise pour l\'installation."</string>
+    <string name="text_da17698405f721f8" formatted="false">"Délai dépassé en attendant le redémarrage de l\'hôte distant. Veuillez vous reconnecter manuellement plus tard."</string>
+    <string name="text_d27fa961ca7fe1fa" formatted="false">"L\'hôte distant a été mis à niveau vers v{0} avec succès !"</string>
+    <string name="text_6147b0c3c1f3410c" formatted="false">"Reconnecté, mais l\'hôte distant est toujours en version v{0}."</string>
+    <string name="text_ffb5c14f295b6b88" formatted="false">"Reconnecté à l\'hôte distant."</string>
+    <string name="text_871251acbfa22829" formatted="false">"Adapter à la résolution locale"</string>
+    <string name="text_422285e8677763ff" formatted="false">"La version de l\'hôte distant ne prend pas en charge l\'adaptation automatique de la résolution."</string>
+    <string name="text_8776eb9ecfd78720" formatted="false">"Impossible de passer à la résolution locale ; résolution actuelle conservée."</string>
+    <string name="text_aadeef86dbf29b9e" formatted="false">"Résolution adaptée via un écran virtuel ; l\'affichage d\'origine sera restauré à la déconnexion."</string>
+    <string name="text_ea81fd9ed3ccec7f" formatted="false">"Utilise un écran virtuel à la demande si l\'écran physique ne la prend pas en charge ; restauration automatique à la déconnexion."</string>
+    <string name="text_b4a2900945e66e5c" formatted="false">"Codec vidéo"</string>
+    <string name="text_45e7ab36bfde0c1f" formatted="false">"Exporter les journaux de diagnostic"</string>
+    <string name="text_62731d95bc805803" formatted="false">"Exportation…"</string>
+    <string name="text_b843e0b637037234" formatted="false">"Enregistrez les journaux CrossDeck et MiniRTC et les informations de version dans un fichier ZIP."</string>
+    <string name="text_b314ac5278970bdd" formatted="false">"Journaux de diagnostic exportés. Joignez le ZIP à votre ticket GitHub."</string>
+    <string name="text_3c59357820e4db09" formatted="false">"Le fichier journal est trop volumineux pour être exporté."</string>
+    <string name="text_976b015a13541795" formatted="false">"Aucun journal à exporter trouvé."</string>
+    <string name="text_186671e8dbefec09" formatted="false">"L\'écran distant est verrouillé"</string>
+    <string name="text_3d7a8ebef97a656c" formatted="false">"Ordinateur distant verrouillé"</string>
+    <string name="text_095d7d3cc16f4617" formatted="false">"Traversée NAT"</string>
+    <string name="text_c263674112e4f7fe" formatted="false">"Mappage de ports"</string>
+    <string name="text_e36cdd570f98cc50" formatted="false">"Bloqué par pare-feu"</string>
+    <string name="text_5afdac77e6a215ff" formatted="false">"Dégradation"</string>
+    <string name="text_8831dec1a24b017b" formatted="false">"Rétrogradé auto. {0}×"</string>
+    <string name="text_0191875c594f3bd2" formatted="false">"Relancer P2P"</string>
+    <string name="text_dbf995773dcaf37b" formatted="false">"Relance P2P demandée"</string>
+    <string name="text_a8f5d96c7362d225" formatted="false">"Échec du changement de route. Veuillez réessayer."</string>
+    <string name="text_dabb1667d88f3143" formatted="false">"Route réseau"</string>
+    <string name="text_4e2a817d9b817d65" formatted="false">"Manette"</string>
+    <string name="text_db43c41a66bda2a8" formatted="false">"Le texte du presse-papiers dépasse 4 Mio"</string>
 </resources>

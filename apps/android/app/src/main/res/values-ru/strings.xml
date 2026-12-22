@@ -606,4 +606,110 @@
     <string name="text_595d7f6281217a39" formatted="false">"Удалённо тихо"</string>
     <string name="text_3181f396575483c5" formatted="false">"Удалённое устройство не поддерживает управление локальным звуком"</string>
     <string name="text_1d7d54645c557c28" formatted="false">"Не удалось переключить звук на удалённом устройстве"</string>
+    <string name="text_047aff92b8beda5c" formatted="false">"Удалённый сеанс macOS заблокирован"</string>
+    <string name="text_0de6073cce5855e2" formatted="false">"Удалённый сеанс Linux заблокирован"</string>
+    <string name="text_62c925178b3b7baf" formatted="false">"Пароль учётной записи macOS"</string>
+    <string name="text_f9bf576fbff3cb82" formatted="false">"Пароль учётной записи Linux"</string>
+    <string name="text_1bb6aaaad8fea2bc" formatted="false">"Подтвердите использование сохранённого пароля для этой учётной записи macOS"</string>
+    <string name="text_c3d022f9b4a5b300" formatted="false">"Подтвердите использование сохранённого пароля для этой учётной записи Linux"</string>
+    <string name="text_ae0c098b7ced1f9c" formatted="false">"macOS отклонила пароль. Повторите попытку на удалённом экране входа."</string>
+    <string name="text_305fcbca44f894a1" formatted="false">"Linux отклонила пароль. Повторите попытку на удалённом экране входа."</string>
+    <string name="text_4932e171edaff2d1" formatted="false">"Не удалось отправить пароль macOS."</string>
+    <string name="text_99c6a13d87bcdc33" formatted="false">"Не удалось отправить пароль Linux."</string>
+    <string name="text_d302319202b09dd2" formatted="false">"Заблокировать удалённое устройство"</string>
+    <string name="text_01be8dc9050e952b" formatted="false">"Отправить Ctrl+Alt+Del"</string>
+    <string name="text_18a8c49e320a5a38" formatted="false">"LAN прямо"</string>
+    <string name="text_58fe5c5814ff6292" formatted="false">"Вирт. LAN"</string>
+    <string name="text_473289db16cd0531" formatted="false">"IPv6 прямо"</string>
+    <string name="text_db07f4cdf8fcd89e" formatted="false">"IPv6 прямо (TCP)"</string>
+    <string name="text_fa12d8848d98cb34" formatted="false">"Прямой P2P"</string>
+    <string name="text_f7e20f290fd0d2e5" formatted="false">"Прямой (IP)"</string>
+    <string name="text_c4212d577fbb77e6" formatted="false">"Прямой (TCP)"</string>
+    <string name="text_4b64ab7a96263ffa" formatted="false">"Реле UDP"</string>
+    <string name="text_806ee289bd42cd4a" formatted="false">"Реле TCP"</string>
+    <string name="text_02df7b8b0b05ba6d" formatted="false">"Реле TLS"</string>
+    <string name="text_b17f4ac1e2106058" formatted="false">"Реле (пир)"</string>
+    <string name="text_715ce81251a45319" formatted="false">"Ретрансляция"</string>
+    <string name="text_7eb336e42cb5076b" formatted="false">"Авто"</string>
+    <string name="text_aaddfc2983ceeb6f" formatted="false">"Целевой FPS"</string>
+    <string name="text_c77c3bc90fa721f4" formatted="false">"Проброс геймпада"</string>
+    <string name="text_f680924d90ae397c" formatted="false">"Вибрация геймпада"</string>
+    <string name="text_d3524db15c26ee38" formatted="false">"Подключено геймпадов: {0}"</string>
+    <string name="text_9c39b3b8bcc95cd2" formatted="false">"Локальные геймпады не обнаружены"</string>
+    <string name="text_80cb751aeffb0af7" formatted="false">"В режиме только просмотра ввод с геймпада приостановлен."</string>
+    <string name="text_d1fc88e48689abcb" formatted="false">"На удалённом устройстве не установлен драйвер виртуального геймпада ViGEmBus с открытым исходным кодом. Установите ViGEmBus на удалённом устройстве и повторите попытку."</string>
+    <string name="text_a09518327ab5a045" formatted="false">"На удалённом устройстве нет прав на запись в /dev/uinput. Настройте права доступа к /dev/uinput на удалённом устройстве и повторите попытку."</string>
+    <string name="text_2c548a4e790a1514" formatted="false">"Операционная система удалённого устройства пока не поддерживает виртуальные геймпады."</string>
+    <string name="text_7e868fd793a5c088" formatted="false">"Текущая версия удалённого устройства не поддерживает проброс геймпада."</string>
+    <string name="text_4416e6921816ce02" formatted="false">"Масштаб (DPI)"</string>
+    <string name="text_1452deafc6d96546" formatted="false">"Рекомендуется"</string>
+    <string name="text_d97bf7258d51089e" formatted="false">"Применение масштаба экрана…"</string>
+    <string name="text_4dee8d808a3a979f" formatted="false">"Нельзя изменить масштаб, пока удалённый рабочий стол заблокирован или неактивен."</string>
+    <string name="text_2ae31d5c7ee8ec96" formatted="false">"На удалённом дисплее включён пользовательский масштаб; автоматическое изменение недоступно."</string>
+    <string name="text_a47894e4f38d6901" formatted="false">"Не удалось изменить масштаб экрана. Повторите попытку."</string>
+    <string name="text_030e28ea3c0b83b9" formatted="false">"Удалённое обновление хоста"</string>
+    <string name="text_deb09a0f686f5700" formatted="false">"Проверить обновления хоста"</string>
+    <string name="text_deeb6fc329e07cf2" formatted="false">"Обновить сейчас"</string>
+    <string name="text_cd7385e86793d070" formatted="false">"Подтвердите обновление хоста"</string>
+    <string name="text_d107bae3c1bb4f82" formatted="false">"Начать обновление"</string>
+    <string name="text_e56402ddd85020a5" formatted="false">"Отменить переподключение"</string>
+    <string name="text_658d3f692b7a4934" formatted="false">"Проверка обновлений хоста…"</string>
+    <string name="text_84e3495a6a992c7c" formatted="false">"На удалённом хосте уже установлена последняя версия (v{0})."</string>
+    <string name="text_af16c3caac3a32cb" formatted="false">"На удалённом хосте уже установлена последняя версия."</string>
+    <string name="text_9d8c25d46dd41088" formatted="false">"Обновить до v{0}"</string>
+    <string name="text_a9f2f936df102503" formatted="false">"Доступна версия v{0}. Нажмите, чтобы начать обновление."</string>
+    <string name="text_baddea56732b569e" formatted="false">"Доступна новая версия. Нажмите, чтобы начать обновление."</string>
+    <string name="text_4a36c2b80ba01733" formatted="false">"Загрузка {0}%"</string>
+    <string name="text_bdce01a89534a0b8" formatted="false">"Загрузка пакета обновления хоста… {0}%"</string>
+    <string name="text_30bfc354f6729ead" formatted="false">"Проверка подписи…"</string>
+    <string name="text_d98dd8280742df20" formatted="false">"Проверка подписи и целостности пакета обновления…"</string>
+    <string name="text_03a68e6a7a5a7aaf" formatted="false">"Ожидание подтверждения на хосте"</string>
+    <string name="text_cd9716a779e2f9a9" formatted="false">"Пакет проверен и готов. Подтвердите запрос прав администратора на удалённом рабочем столе для продолжения установки."</string>
+    <string name="text_fc08f57a54c06c12" formatted="false">"Установка…"</string>
+    <string name="text_1c9c86912a19c74b" formatted="false">"Удалённый хост выполняет тихую установку обновления…"</string>
+    <string name="text_97f48cbf73984790" formatted="false">"Перезапуск…"</string>
+    <string name="text_90c5a85fdf95eaca" formatted="false">"Удалённый хост обновляется и перезапускается, ожидание автопереподключения…"</string>
+    <string name="text_4d89534be8d27cb9" formatted="false">"Удалённый хост обновляется и перезапускается, ожидание автопереподключения… ({0}с)"</string>
+    <string name="text_356929aea5e770a6" formatted="false">"Повторить обновление"</string>
+    <string name="text_afc25a9750333a61" formatted="false">"Удалённое обновление отключено на хосте."</string>
+    <string name="text_c919fd54e6c39b31" formatted="false">"Портативные сборки не поддерживают удалённое автообновление."</string>
+    <string name="text_6a24e526a7d5263f" formatted="false">"Удалённое обновление недоступно без графической среды подтверждения прав."</string>
+    <string name="text_a05e1547e32266a5" formatted="false">"На удалённом хосте уже выполняется обновление."</string>
+    <string name="text_098d3764a98ff094" formatted="false">"Ошибка удалённого обновления: {0}"</string>
+    <string name="text_84d35234c55f4281" formatted="false">"Удалённое обновление не удалось. Повторите попытку позже."</string>
+    <string name="text_9c02a1cc73574815" formatted="false">"Поддерживается тихое фоновое обновление с автопереподключением."</string>
+    <string name="text_f93d570cbd8cdbd9" formatted="false">"Поддерживается фоновая загрузка и проверка; для установки нужно подтверждение на хосте."</string>
+    <string name="text_413db14d74943b7a" formatted="false">"Удалённый хост будет обновлён до версии v{0}."</string>
+    <string name="text_7438043189143d7b" formatted="false">"Удалённый хост будет обновлён до последней официальной подписанной версии."</string>
+    <string name="text_f43e8868bf6a168a" formatted="false">"Хост поддерживает тихое обновление в фоне с автоматическим перезапуском; клиент переподключится автоматически."</string>
+    <string name="text_cc9b6cf24f5ff7eb" formatted="false">"Хост загрузит и проверит подпись пакета в фоне; для установки потребуется подтвердить права администратора на удалённом рабочем столе."</string>
+    <string name="text_da17698405f721f8" formatted="false">"Истекло время ожидания перезапуска удалённого хоста. Переподключитесь вручную позже."</string>
+    <string name="text_d27fa961ca7fe1fa" formatted="false">"Удалённый хост успешно обновлён до версии v{0}!"</string>
+    <string name="text_6147b0c3c1f3410c" formatted="false">"Подключение восстановлено, но версия хоста по-прежнему v{0}."</string>
+    <string name="text_ffb5c14f295b6b88" formatted="false">"Подключение к удалённому хосту восстановлено."</string>
+    <string name="text_871251acbfa22829" formatted="false">"Автоподбор локального разрешения"</string>
+    <string name="text_422285e8677763ff" formatted="false">"Текущая версия удалённого хоста не поддерживает автоподбор разрешения."</string>
+    <string name="text_8776eb9ecfd78720" formatted="false">"Не удалось переключиться на локальное разрешение; сохранено текущее."</string>
+    <string name="text_aadeef86dbf29b9e" formatted="false">"Разрешение подобрано через виртуальный дисплей; исходный экран восстановится при отключении."</string>
+    <string name="text_ea81fd9ed3ccec7f" formatted="false">"При необходимости использует виртуальный дисплей, если физический не поддерживает разрешение; автоматически восстанавливается при отключении."</string>
+    <string name="text_b4a2900945e66e5c" formatted="false">"Видеокодек"</string>
+    <string name="text_45e7ab36bfde0c1f" formatted="false">"Экспорт журналов диагностики"</string>
+    <string name="text_62731d95bc805803" formatted="false">"Экспорт…"</string>
+    <string name="text_b843e0b637037234" formatted="false">"Сохраните журналы CrossDeck и MiniRTC и сведения о версии в ZIP-файл."</string>
+    <string name="text_b314ac5278970bdd" formatted="false">"Журналы диагностики экспортированы. Прикрепите ZIP-файл к обращению на GitHub."</string>
+    <string name="text_3c59357820e4db09" formatted="false">"Файл журнала слишком велик для экспорта."</string>
+    <string name="text_976b015a13541795" formatted="false">"Журналы для экспорта не найдены."</string>
+    <string name="text_186671e8dbefec09" formatted="false">"Удалённый экран заблокирован"</string>
+    <string name="text_3d7a8ebef97a656c" formatted="false">"Удалённый компьютер заблокирован"</string>
+    <string name="text_095d7d3cc16f4617" formatted="false">"Пробитие NAT"</string>
+    <string name="text_c263674112e4f7fe" formatted="false">"Проброс портов"</string>
+    <string name="text_e36cdd570f98cc50" formatted="false">"Заблокировано брандмауэром"</string>
+    <string name="text_5afdac77e6a215ff" formatted="false">"Понижение"</string>
+    <string name="text_8831dec1a24b017b" formatted="false">"Автопонижений: {0}"</string>
+    <string name="text_0191875c594f3bd2" formatted="false">"Повторить NAT"</string>
+    <string name="text_dbf995773dcaf37b" formatted="false">"Запрошено повторное P2P-соединение"</string>
+    <string name="text_a8f5d96c7362d225" formatted="false">"Не удалось переключить маршрут. Повторите попытку."</string>
+    <string name="text_dabb1667d88f3143" formatted="false">"Сетевой маршрут"</string>
+    <string name="text_4e2a817d9b817d65" formatted="false">"Геймпад"</string>
+    <string name="text_db43c41a66bda2a8" formatted="false">"Текст буфера обмена превышает 4 МиБ"</string>
 </resources>

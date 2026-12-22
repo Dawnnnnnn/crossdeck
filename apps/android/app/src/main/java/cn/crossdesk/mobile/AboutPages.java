@@ -77,6 +77,8 @@ final class AboutPages {
         checkButton=ui.action(L10n.tr("检查更新"),ui.blue,activity::checkAppUpdates);version.addView(checkButton);renderUpdates();ui.gap(content,28);
         actionLink(version,L10n.tr("复制诊断 ID"),()->activity.copyDiagnostics(false));
         actionLink(version,L10n.tr("复制最近故障信息"),()->activity.copyDiagnostics(true));
+        actionLink(version,L10n.tr("导出诊断日志"),activity::exportDiagnostics);
+        paragraph(version,L10n.tr("将 CrossDesk、MiniRTC 日志和基本版本信息保存为 ZIP 文件。"),ui.secondary);
         if(catalog==null){unavailable(content);return;}
         LinearLayout links=activity.section(content,"");
         activity.link(links,L10n.tr("软件许可"),"",()->component(catalog.find("crossdesk"),this::show));ui.divider(links);

@@ -292,10 +292,13 @@ struct HostInfo {
   bool port_forward_allowed;
   bool port_forward_lan_allowed;
   int port_forward_version;
-  // Optional host/controller capabilities for RemoteApp (single-window remote control).
+  // Optional host/controller capabilities for RemoteApp (single- and multi-window remote control).
   bool supports_remote_app;
   bool remote_app_only;
   int remote_app_version;
+  bool supports_multi_remote_app;
+  int remote_app_max_slots;
+  bool supports_remote_app_resize;
   // Optional host capability and state for remote control of local host speaker output.
   bool supports_remote_host_audio_mute;
   bool host_local_audio_muted;
@@ -520,6 +523,9 @@ struct RemoteAction {
   // Optional order of pointer events across the motion and reliable streams.
   uint64_t pointer_sequence = 0;
   int mouse_display = -1;  // An absolute pointer target, or the host-selected display.
+  // Optional RemoteApp window slot for mouse and cursor_state routing.
+  // Negative (-1) means unspecified and is omitted on the wire.
+  int remote_app_slot = -1;
   // An absolute left release can request a minimum press for polling apps.
   bool mouse_click_compatibility = false;
 

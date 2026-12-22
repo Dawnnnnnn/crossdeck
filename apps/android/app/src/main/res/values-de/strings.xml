@@ -606,4 +606,110 @@
     <string name="text_595d7f6281217a39" formatted="false">"Remote stumm"</string>
     <string name="text_3181f396575483c5" formatted="false">"Das Remote-Gerät unterstützt das Stummschalten der lokalen Ausgabe nicht"</string>
     <string name="text_1d7d54645c557c28" formatted="false">"Remote-Tonausgabe konnte nicht geändert werden"</string>
+    <string name="text_047aff92b8beda5c" formatted="false">"Die macOS-Remotesitzung ist gesperrt"</string>
+    <string name="text_0de6073cce5855e2" formatted="false">"Die Linux-Remotesitzung ist gesperrt"</string>
+    <string name="text_62c925178b3b7baf" formatted="false">"macOS-Kontokennwort"</string>
+    <string name="text_f9bf576fbff3cb82" formatted="false">"Linux-Kontokennwort"</string>
+    <string name="text_1bb6aaaad8fea2bc" formatted="false">"Gespeichertes Passwort für dieses macOS-Konto verwenden?"</string>
+    <string name="text_c3d022f9b4a5b300" formatted="false">"Gespeichertes Passwort für dieses Linux-Konto verwenden?"</string>
+    <string name="text_ae0c098b7ced1f9c" formatted="false">"macOS hat das Kennwort abgelehnt. Versuchen Sie es am Remote-Sperrbildschirm erneut."</string>
+    <string name="text_305fcbca44f894a1" formatted="false">"Linux hat das Kennwort abgelehnt. Versuchen Sie es am Remote-Anmeldebildschirm erneut."</string>
+    <string name="text_4932e171edaff2d1" formatted="false">"Das macOS-Kennwort konnte nicht gesendet werden."</string>
+    <string name="text_99c6a13d87bcdc33" formatted="false">"Das Linux-Kennwort konnte nicht gesendet werden."</string>
+    <string name="text_d302319202b09dd2" formatted="false">"Entferntes Gerät sperren"</string>
+    <string name="text_01be8dc9050e952b" formatted="false">"Ctrl+Alt+Del senden"</string>
+    <string name="text_18a8c49e320a5a38" formatted="false">"LAN direkt"</string>
+    <string name="text_58fe5c5814ff6292" formatted="false">"Virt. LAN"</string>
+    <string name="text_473289db16cd0531" formatted="false">"IPv6 direkt"</string>
+    <string name="text_db07f4cdf8fcd89e" formatted="false">"IPv6 direkt (TCP)"</string>
+    <string name="text_fa12d8848d98cb34" formatted="false">"Direkt (WAN)"</string>
+    <string name="text_f7e20f290fd0d2e5" formatted="false">"Direkt (IP)"</string>
+    <string name="text_c4212d577fbb77e6" formatted="false">"Direkt (TCP)"</string>
+    <string name="text_4b64ab7a96263ffa" formatted="false">"UDP-Relais"</string>
+    <string name="text_806ee289bd42cd4a" formatted="false">"TCP-Relais"</string>
+    <string name="text_02df7b8b0b05ba6d" formatted="false">"TLS-Relais"</string>
+    <string name="text_b17f4ac1e2106058" formatted="false">"Relais (Peer)"</string>
+    <string name="text_715ce81251a45319" formatted="false">"Relais"</string>
+    <string name="text_7eb336e42cb5076b" formatted="false">"Automatisch"</string>
+    <string name="text_aaddfc2983ceeb6f" formatted="false">"Ziel-FPS"</string>
+    <string name="text_c77c3bc90fa721f4" formatted="false">"Gamepad-Passthrough"</string>
+    <string name="text_f680924d90ae397c" formatted="false">"Gamepad-Vibrationsfeedback"</string>
+    <string name="text_d3524db15c26ee38" formatted="false">"Verbundene Gamepads: {0}"</string>
+    <string name="text_9c39b3b8bcc95cd2" formatted="false">"Kein lokales Gamepad erkannt"</string>
+    <string name="text_80cb751aeffb0af7" formatted="false">"Im Nur-Ansehen-Modus ist die Gamepad-Eingabe pausiert."</string>
+    <string name="text_d1fc88e48689abcb" formatted="false">"Auf dem Remote-Gerät ist der Open-Source-Treiber ViGEmBus für virtuelle Gamepads nicht installiert. Bitte installieren Sie ViGEmBus auf dem Remote-Gerät und versuchen Sie es erneut."</string>
+    <string name="text_a09518327ab5a045" formatted="false">"Auf dem Remote-Gerät fehlt die Schreibberechtigung für /dev/uinput. Bitte konfigurieren Sie die /dev/uinput-Berechtigungen auf dem Remote-Gerät und versuchen Sie es erneut."</string>
+    <string name="text_2c548a4e790a1514" formatted="false">"Das Betriebssystem des Remote-Geräts unterstützt derzeit keine virtuellen Gamepads."</string>
+    <string name="text_7e868fd793a5c088" formatted="false">"Diese Version des Remote-Geräts unterstützt kein Gamepad-Passthrough."</string>
+    <string name="text_4416e6921816ce02" formatted="false">"Skalierung (DPI)"</string>
+    <string name="text_1452deafc6d96546" formatted="false">"Empfohlen"</string>
+    <string name="text_d97bf7258d51089e" formatted="false">"Skalierung wird angewendet…"</string>
+    <string name="text_4dee8d808a3a979f" formatted="false">"Skalierung kann nicht geändert werden, solange der Remote-Desktop gesperrt oder inaktiv ist."</string>
+    <string name="text_2ae31d5c7ee8ec96" formatted="false">"Auf dem Remote-Display ist eine benutzerdefinierte Skalierung aktiv und kann nicht automatisch geändert werden."</string>
+    <string name="text_a47894e4f38d6901" formatted="false">"Ändern der Skalierung fehlgeschlagen. Bitte erneut versuchen."</string>
+    <string name="text_030e28ea3c0b83b9" formatted="false">"Remote-Host aktualisieren"</string>
+    <string name="text_deb09a0f686f5700" formatted="false">"Nach Host-Update suchen"</string>
+    <string name="text_deeb6fc329e07cf2" formatted="false">"Jetzt aktualisieren"</string>
+    <string name="text_cd7385e86793d070" formatted="false">"Remote-Host-Update bestätigen"</string>
+    <string name="text_d107bae3c1bb4f82" formatted="false">"Update starten"</string>
+    <string name="text_e56402ddd85020a5" formatted="false">"Wiederverbindung abbrechen"</string>
+    <string name="text_658d3f692b7a4934" formatted="false">"Suche nach Host-Updates…"</string>
+    <string name="text_84e3495a6a992c7c" formatted="false">"Der Remote-Host ist bereits auf dem neuesten Stand (v{0})."</string>
+    <string name="text_af16c3caac3a32cb" formatted="false">"Der Remote-Host ist bereits auf dem neuesten Stand."</string>
+    <string name="text_9d8c25d46dd41088" formatted="false">"Auf v{0} aktualisieren"</string>
+    <string name="text_a9f2f936df102503" formatted="false">"Version v{0} ist verfügbar. Klicken Sie, um das Update zu starten."</string>
+    <string name="text_baddea56732b569e" formatted="false">"Eine neue Version ist verfügbar. Klicken Sie, um das Update zu starten."</string>
+    <string name="text_4a36c2b80ba01733" formatted="false">"Herunterladen {0}%"</string>
+    <string name="text_bdce01a89534a0b8" formatted="false">"Host-Update-Paket wird heruntergeladen… {0}%"</string>
+    <string name="text_30bfc354f6729ead" formatted="false">"Signatur wird geprüft…"</string>
+    <string name="text_d98dd8280742df20" formatted="false">"Signatur und Integrität des Update-Pakets werden geprüft…"</string>
+    <string name="text_03a68e6a7a5a7aaf" formatted="false">"Warte auf Remote-Autorisierung"</string>
+    <string name="text_cd9716a779e2f9a9" formatted="false">"Das Update-Paket ist verifiziert und bereit. Bitte bestätigen Sie die Administratorabfrage auf dem Remote-Desktop, um fortzufahren."</string>
+    <string name="text_fc08f57a54c06c12" formatted="false">"Wird installiert…"</string>
+    <string name="text_1c9c86912a19c74b" formatted="false">"Der Remote-Host installiert das Update still im Hintergrund…"</string>
+    <string name="text_97f48cbf73984790" formatted="false">"Neustart…"</string>
+    <string name="text_90c5a85fdf95eaca" formatted="false">"Remote-Host wird aktualisiert und neu gestartet; automatische Wiederverbindung läuft…"</string>
+    <string name="text_4d89534be8d27cb9" formatted="false">"Remote-Host wird aktualisiert und neu gestartet; automatische Wiederverbindung… ({0}s)"</string>
+    <string name="text_356929aea5e770a6" formatted="false">"Remote-Update wiederholen"</string>
+    <string name="text_afc25a9750333a61" formatted="false">"Remote-Updates sind auf dem Host deaktiviert."</string>
+    <string name="text_c919fd54e6c39b31" formatted="false">"Portable Versionen unterstützen keine automatischen Remote-Updates."</string>
+    <string name="text_6a24e526a7d5263f" formatted="false">"Remote-Update ist ohne grafische Autorisierungsumgebung nicht verfügbar."</string>
+    <string name="text_a05e1547e32266a5" formatted="false">"Auf dem Remote-Host läuft bereits ein Update."</string>
+    <string name="text_098d3764a98ff094" formatted="false">"Remote-Update fehlgeschlagen: {0}"</string>
+    <string name="text_84d35234c55f4281" formatted="false">"Remote-Update fehlgeschlagen. Bitte später erneut versuchen."</string>
+    <string name="text_9c02a1cc73574815" formatted="false">"Unterstützt stille Hintergrund-Updates mit automatischer Wiederverbindung."</string>
+    <string name="text_f93d570cbd8cdbd9" formatted="false">"Unterstützt Hintergrund-Download und Prüfung; zur Installation ist eine Remote-Autorisierung nötig."</string>
+    <string name="text_413db14d74943b7a" formatted="false">"Der Remote-Host wird auf v{0} aktualisiert."</string>
+    <string name="text_7438043189143d7b" formatted="false">"Der Remote-Host wird auf die neueste offiziell signierte Version aktualisiert."</string>
+    <string name="text_f43e8868bf6a168a" formatted="false">"Der Host unterstützt stille Hintergrund-Updates und startet automatisch neu; die Verbindung wird automatisch wiederhergestellt."</string>
+    <string name="text_cc9b6cf24f5ff7eb" formatted="false">"Der Host lädt das signierte Paket im Hintergrund herunter und prüft es; für die Installation ist eine Administratorbestätigung auf dem Remote-Desktop erforderlich."</string>
+    <string name="text_da17698405f721f8" formatted="false">"Zeitüberschreitung beim Warten auf den Neustart des Remote-Hosts. Bitte später manuell verbinden."</string>
+    <string name="text_d27fa961ca7fe1fa" formatted="false">"Der Remote-Host wurde erfolgreich auf v{0} aktualisiert!"</string>
+    <string name="text_6147b0c3c1f3410c" formatted="false">"Wieder verbunden, aber der Remote-Host läuft weiterhin auf v{0}."</string>
+    <string name="text_ffb5c14f295b6b88" formatted="false">"Verbindung zum Remote-Host wiederhergestellt."</string>
+    <string name="text_871251acbfa22829" formatted="false">"Lokale Auflösung automatisch anpassen"</string>
+    <string name="text_422285e8677763ff" formatted="false">"Die entfernte Host-Version unterstützt keine automatische Auflösungsanpassung."</string>
+    <string name="text_8776eb9ecfd78720" formatted="false">"Wechsel zur lokalen Auflösung fehlgeschlagen; aktuelle Auflösung wird beibehalten."</string>
+    <string name="text_aadeef86dbf29b9e" formatted="false">"Über virtuelles Display an die lokale Auflösung angepasst; ursprüngliche Anzeige wird beim Trennen wiederhergestellt."</string>
+    <string name="text_ea81fd9ed3ccec7f" formatted="false">"Verwendet bei Bedarf ein virtuelles Display, falls der physische Bildschirm nicht unterstützt wird; automatische Wiederherstellung beim Trennen."</string>
+    <string name="text_b4a2900945e66e5c" formatted="false">"Videocodec"</string>
+    <string name="text_45e7ab36bfde0c1f" formatted="false">"Diagnoseprotokolle exportieren"</string>
+    <string name="text_62731d95bc805803" formatted="false">"Export wird erstellt…"</string>
+    <string name="text_b843e0b637037234" formatted="false">"Speichern Sie CrossDeck- und MiniRTC-Protokolle mit Versionsinformationen als ZIP-Datei."</string>
+    <string name="text_b314ac5278970bdd" formatted="false">"Diagnoseprotokolle exportiert. Hängen Sie die ZIP-Datei an Ihr GitHub-Issue an."</string>
+    <string name="text_3c59357820e4db09" formatted="false">"Die Protokolldatei ist zu groß für den Export."</string>
+    <string name="text_976b015a13541795" formatted="false">"Keine Protokolle zum Exportieren gefunden."</string>
+    <string name="text_186671e8dbefec09" formatted="false">"Entfernter Bildschirm ist gesperrt"</string>
+    <string name="text_3d7a8ebef97a656c" formatted="false">"Entfernter Computer gesperrt"</string>
+    <string name="text_095d7d3cc16f4617" formatted="false">"Hole-Punching"</string>
+    <string name="text_c263674112e4f7fe" formatted="false">"Portweiterleitung"</string>
+    <string name="text_e36cdd570f98cc50" formatted="false">"Firewall blockiert"</string>
+    <string name="text_5afdac77e6a215ff" formatted="false">"Fallback"</string>
+    <string name="text_8831dec1a24b017b" formatted="false">"Auto-Fallback {0}×"</string>
+    <string name="text_0191875c594f3bd2" formatted="false">"Neu verbinden"</string>
+    <string name="text_dbf995773dcaf37b" formatted="false">"P2P-Neuverbindung angefordert"</string>
+    <string name="text_a8f5d96c7362d225" formatted="false">"Routenwechsel fehlgeschlagen. Bitte erneut versuchen."</string>
+    <string name="text_dabb1667d88f3143" formatted="false">"Netzwerkroute"</string>
+    <string name="text_4e2a817d9b817d65" formatted="false">"Gamepad"</string>
+    <string name="text_db43c41a66bda2a8" formatted="false">"Zwischenablage-Text überschreitet 4 MiB"</string>
 </resources>

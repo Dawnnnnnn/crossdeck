@@ -1582,5 +1582,231 @@ int main() {
                    "malformed or out-of-bounds gamepad_host_status must be rejected");
     }
   }
+
+  // Multi-RemoteApp stream IDs, HostInfo capabilities, remote_app_slot routing,
+  // and ResizeWindow / multi-slot protocol extensions.
+  {
+    ok &= Expect(crossdesk::kMaxRemoteAppSlots == 4 &&
+                     crossdesk::MakeRemoteAppStreamId(0) == "Display1" &&
+                     crossdesk::MakeRemoteAppStreamId(1) == "RemoteApp2" &&
+                     crossdesk::MakeRemoteAppStreamId(2) == "RemoteApp3" &&
+                     crossdesk::MakeRemoteAppStreamId(3) == "RemoteApp4" &&
+                     crossdesk::MakeRemoteAppStreamId(-1).empty() &&
+                     crossdesk::MakeRemoteAppStreamId(4).empty(),
+                 "MakeRemoteAppStreamId slot mapping mismatch");
+
+    int parsed_slot = -1;
+    ok &= Expect(crossdesk::ParseRemoteAppStreamSlot("RemoteApp2", &parsed_slot) &&
+                     parsed_slot == 1 &&
+                     crossdesk::ParseRemoteAppStreamSlot("RemoteApp3", &parsed_slot) &&
+                     parsed_slot == 2 &&
+                     crossdesk::ParseRemoteAppStreamSlot("RemoteApp4", &parsed_slot) &&
+                     parsed_slot == 3 &&
+                     crossdesk::IsRemoteAppSecondaryStreamId("RemoteApp4") &&
+                     crossdesk::IsRemoteAppStreamPrefix("RemoteApp2") &&
+                     !crossdesk::IsRemoteAppStreamPrefix("Display1"),
+                 "ParseRemoteAppStreamSlot failed on valid secondary streams");
+
+    for (const char* bad_stream :
+         {"", "Display1", "Display2", "RemoteApp", "RemoteApp0", "RemoteApp1",
+          "RemoteApp02", "RemoteApp5", "RemoteApp-1", "RemoteApp2x", "RemoteApp999999999999"}) {
+      parsed_slot = 99;
+      ok &= Expect(!crossdesk::ParseRemoteAppStreamSlot(bad_stream, &parsed_slot) &&
+                       parsed_slot == 99 &&
+                       !crossdesk::IsRemoteAppSecondaryStreamId(bad_stream),
+                   "ParseRemoteAppStreamSlot must reject invalid or primary stream IDs");
+    }
+
+    // HostInfo multi-RemoteApp and resize capability fields.
+    auto multi_host = crossdesk::MakeHostInformation("MultiAppHost", {}, false);
+    ok &= Expect(!multi_host.i.supports_multi_remote_app &&
+                     multi_host.i.remote_app_max_slots == 0 &&
+                     !multi_host.i.supports_remote_app_resize,
+                 "MakeHostInformation must default multi-RemoteApp fields to false/0");
+    const auto default_host_json = multi_host.to_json();
+    ok &= Expect(default_host_json.find("supports_multi_remote_app") == std::string::npos &&
+                     default_host_json.find("remote_app_max_slots") == std::string::npos &&
+                     default_host_json.find("supports_remote_app_resize") == std::string::npos,
+                 "default HostInfo must omit optional multi-RemoteApp fields");
+
+    multi_host.i.supports_remote_app = true;
+    multi_host.i.remote_app_version = crossdesk::kRemoteAppProtocolVersion;
+    multi_host.i.supports_multi_remote_app = true;
+    multi_host.i.remote_app_max_slots = crossdesk::kMaxRemoteAppSlots;
+    multi_host.i.supports_remote_app_resize = true;
+    crossdesk::RemoteAction decoded_host{};
+    ok &= Expect(decoded_host.from_json(multi_host.to_json()) &&
+                     decoded_host.i.supports_multi_remote_app &&
+                     decoded_host.i.remote_app_max_slots == 4 &&
+                     decoded_host.i.supports_remote_app_resize,
+                 "HostInfo multi-RemoteApp and resize capabilities must round trip");
+    crossdesk::FreeRemoteAction(decoded_host);
+    crossdesk::FreeRemoteAction(multi_host);
+
+    for (const auto& bad : std::vector<std::string>{
+             "",
+             R"(,"supports_multi_remote_app":null,"remote_app_max_slots":"4","supports_remote_app_resize":1)",
+             R"(,"supports_multi_remote_app":"true","remote_app_max_slots":-1,"supports_remote_app_resize":[])",
+             R"(,"remote_app_max_slots":0,"supports_remote_app_resize":false)",
+             R"(,"remote_app_max_slots":17)",
+             R"(,"remote_app_max_slots":9999999999999999999)",
+             R"(,"remote_app_max_slots":true)"}) {
+      const auto msg =
+          R"({"type":3,"host_info":{"host_name":"Legacy","display_num":0,"displays":[])" +
+          bad + "}}";
+      crossdesk::RemoteAction legacy{};
+      legacy.i.supports_multi_remote_app = true;
+      legacy.i.remote_app_max_slots = 4;
+      legacy.i.supports_remote_app_resize = true;
+      ok &= Expect(legacy.from_json(msg) &&
+                       !legacy.i.supports_multi_remote_app &&
+                       legacy.i.remote_app_max_slots == 0 &&
+                       !legacy.i.supports_remote_app_resize,
+                   "missing or malformed multi-RemoteApp HostInfo fields must default safely");
+      crossdesk::FreeRemoteAction(legacy);
+    }
+
+    // RemoteAction::remote_app_slot on mouse and cursor_state without polluting mouse_display.
+    crossdesk::RemoteAction ra_mouse{};
+    ra_mouse.type = crossdesk::ControlType::mouse;
+    ra_mouse.m = {0.4f, 0.6f, 0, crossdesk::MouseFlag::left_down, false, 0.0f, 0.0f, 0};
+    const auto legacy_mouse_json = ra_mouse.to_json();
+    ok &= Expect(legacy_mouse_json.find("remote_app_slot") == std::string::npos &&
+                     legacy_mouse_json.find("\"display\"") == std::string::npos,
+                 "default mouse JSON must omit remote_app_slot and display");
+
+    ra_mouse.remote_app_slot = 2;
+    const auto slot_mouse_json = ra_mouse.to_json();
+    crossdesk::RemoteAction parsed_ra_mouse{};
+    ok &= Expect(slot_mouse_json.find("\"remote_app_slot\":2") != std::string::npos &&
+                     slot_mouse_json.find("\"display\"") == std::string::npos &&
+                     parsed_ra_mouse.from_json(slot_mouse_json) &&
+                     parsed_ra_mouse.remote_app_slot == 2 &&
+                     parsed_ra_mouse.mouse_display == -1,
+                 "mouse remote_app_slot must round trip without polluting mouse_display");
+
+    // Reusing the same RemoteAction object for a legacy mouse packet must reset remote_app_slot to -1.
+    ok &= Expect(parsed_ra_mouse.from_json(legacy_mouse_json) &&
+                     parsed_ra_mouse.remote_app_slot == -1 &&
+                     parsed_ra_mouse.mouse_display == -1,
+                 "legacy mouse decode must reset remote_app_slot to -1");
+
+    ra_mouse.remote_app_slot = 16;
+    ok &= Expect(ra_mouse.to_json().empty(), "mouse remote_app_slot > 15 must not encode");
+    ra_mouse.remote_app_slot = 1;
+    ra_mouse.m.relative = true;
+    ok &= Expect(ra_mouse.to_json().empty(), "relative mouse with remote_app_slot must not encode");
+
+    for (const auto& bad_mouse : std::vector<std::string>{
+             R"({"type":0,"mouse":{"x":0.5,"y":0.5,"s":0,"flag":0,"remote_app_slot":-1}})",
+             R"({"type":0,"mouse":{"x":0.5,"y":0.5,"s":0,"flag":0,"remote_app_slot":16}})",
+             R"({"type":0,"mouse":{"x":0.5,"y":0.5,"s":0,"flag":0,"remote_app_slot":"1"}})",
+             R"({"type":0,"mouse":{"x":0.5,"y":0.5,"s":0,"flag":0,"relative":true,"remote_app_slot":0}})"}) {
+      ok &= Expect(!parsed_ra_mouse.from_json(bad_mouse),
+                   "malformed mouse remote_app_slot must be rejected");
+    }
+
+    crossdesk::RemoteAction ra_cursor{};
+    ra_cursor.type = crossdesk::ControlType::cursor_state;
+    ra_cursor.cs = {7, true, crossdesk::RemoteCursorShape::pointer,
+                    true, 0.3f, 0.7f, 0.0f, 0.0f, 0, true,
+                    crossdesk::CursorRenderMode::separate,
+                    crossdesk::CursorHiddenReason::unspecified, 0};
+    ok &= Expect(ra_cursor.to_json().find("remote_app_slot") == std::string::npos,
+                 "default cursor_state must omit remote_app_slot");
+    ra_cursor.remote_app_slot = 3;
+    const auto slot_cursor_json = ra_cursor.to_json();
+    crossdesk::RemoteAction parsed_ra_cursor{};
+    ok &= Expect(slot_cursor_json.find("\"remote_app_slot\":3") != std::string::npos &&
+                     parsed_ra_cursor.from_json(slot_cursor_json) &&
+                     parsed_ra_cursor.remote_app_slot == 3,
+                 "cursor_state remote_app_slot must round trip");
+    ok &= Expect(parsed_ra_cursor.from_json(
+                     R"({"type":8,"cursor_state":{"seq":8,"visible":true,"shape":0}})") &&
+                     parsed_ra_cursor.remote_app_slot == -1,
+                 "legacy cursor_state without remote_app_slot must default to -1");
+    ra_cursor.remote_app_slot = 16;
+    ok &= Expect(ra_cursor.to_json().empty(), "cursor_state remote_app_slot > 15 must not encode");
+    ok &= Expect(!parsed_ra_cursor.from_json(
+                     R"({"type":8,"cursor_state":{"seq":9,"visible":true,"shape":0,"remote_app_slot":-1}})") &&
+                     !parsed_ra_cursor.from_json(
+                     R"({"type":8,"cursor_state":{"seq":9,"visible":true,"shape":0,"remote_app_slot":16}})"),
+                 "out-of-bounds cursor_state remote_app_slot must be rejected");
+
+    // RemoteAppProtocol: ResizeWindow, multi-slot Select/Focus/Exit(all), and bounds rejection.
+    crossdesk::RemoteAppMessage ra_decoded{};
+    const auto resize_req = crossdesk::MakeResizeWindowRequest(0xABCD1234ULL, 1024, 768, 88, 2);
+    const auto resize_wire = crossdesk::EncodeRemoteAppMessage(resize_req);
+    ok &= Expect(!resize_wire.empty() &&
+                     resize_wire.find("\"action\":\"resize_window\"") != std::string::npos &&
+                     crossdesk::DecodeRemoteAppMessage(resize_wire, &ra_decoded) &&
+                     ra_decoded == resize_req &&
+                     ra_decoded.slot == 2 &&
+                     ra_decoded.window_id == 0xABCD1234ULL &&
+                     ra_decoded.width == 1024 &&
+                     ra_decoded.height == 768,
+                 "resize_window round trip failed");
+
+    const auto exit_slot_req = crossdesk::MakeExitRemoteAppRequest(89, 1, false);
+    const auto exit_slot_wire = crossdesk::EncodeRemoteAppMessage(exit_slot_req);
+    ok &= Expect(exit_slot_wire.find("\"all\"") == std::string::npos &&
+                     crossdesk::DecodeRemoteAppMessage(exit_slot_wire, &ra_decoded) &&
+                     ra_decoded == exit_slot_req &&
+                     ra_decoded.slot == 1 && !ra_decoded.exit_all,
+                 "single-slot exit_remote_app must omit all flag and round trip");
+
+    const auto exit_all_req = crossdesk::MakeExitRemoteAppRequest(90, 0, true);
+    const auto exit_all_wire = crossdesk::EncodeRemoteAppMessage(exit_all_req);
+    ok &= Expect(exit_all_wire.find("\"all\":true") != std::string::npos &&
+                     crossdesk::DecodeRemoteAppMessage(exit_all_wire, &ra_decoded) &&
+                     ra_decoded == exit_all_req && ra_decoded.exit_all,
+                 "exit_remote_app with exit_all=true must round trip");
+
+    // Multi-slot focus/select/state round trips (slots 1..3).
+    for (int slot = 0; slot < crossdesk::kMaxRemoteAppSlots; ++slot) {
+      const auto sel = crossdesk::MakeSelectWindowRequest(1000u + static_cast<uint64_t>(slot), 100u + static_cast<uint32_t>(slot), slot);
+      const auto foc = crossdesk::MakeFocusWindowRequest(1000u + static_cast<uint64_t>(slot), 200u + static_cast<uint32_t>(slot), slot);
+      crossdesk::RemoteAppState st{};
+      st.active = true;
+      st.slot = slot;
+      st.window_id = 1000u + static_cast<uint64_t>(slot);
+      st.title = "App Slot " + std::to_string(slot);
+      st.width = 800;
+      st.height = 600;
+      const auto evt = crossdesk::MakeWindowStateEvent(st, 300u + static_cast<uint32_t>(slot));
+      for (const auto& m : {sel, foc, evt}) {
+        const auto w = crossdesk::EncodeRemoteAppMessage(m);
+        ok &= Expect(!w.empty() &&
+                         crossdesk::DecodeRemoteAppMessage(w, &ra_decoded) &&
+                         ra_decoded == m && ra_decoded.slot == slot,
+                     "multi-slot RemoteApp message round trip failed");
+      }
+    }
+
+    // Invalid ResizeWindow payloads rejected on encode and decode.
+    ok &= Expect(crossdesk::EncodeRemoteAppMessage(
+                     crossdesk::MakeResizeWindowRequest(0, 800, 600, 1, 0)).empty() &&
+                 crossdesk::EncodeRemoteAppMessage(
+                     crossdesk::MakeResizeWindowRequest(1, 50, 600, 1, 0)).empty() &&
+                 crossdesk::EncodeRemoteAppMessage(
+                     crossdesk::MakeResizeWindowRequest(1, 800, 40, 1, 0)).empty() &&
+                 crossdesk::EncodeRemoteAppMessage(
+                     crossdesk::MakeResizeWindowRequest(1, 20000, 600, 1, 0)).empty() &&
+                 crossdesk::EncodeRemoteAppMessage(
+                     crossdesk::MakeResizeWindowRequest(1, 800, 600, 1, 16)).empty(),
+                 "invalid resize_window messages must not encode");
+
+    for (const auto& bad_resize : std::vector<std::string>{
+             R"({"type":"remote_app","version":1,"action":"resize_window","slot":0,"window_id":1})",
+             R"({"type":"remote_app","version":1,"action":"resize_window","slot":0,"window_id":0,"width":800,"height":600})",
+             R"({"type":"remote_app","version":1,"action":"resize_window","slot":0,"window_id":1,"width":119,"height":600})",
+             R"({"type":"remote_app","version":1,"action":"resize_window","slot":0,"window_id":1,"width":800,"height":79})",
+             R"({"type":"remote_app","version":1,"action":"resize_window","slot":0,"window_id":1,"width":16385,"height":600})",
+             R"({"type":"remote_app","version":1,"action":"resize_window","slot":0,"window_id":1,"width":"800","height":600})",
+             R"({"type":"remote_app","version":1,"action":"exit_remote_app","slot":0,"all":"true"})"}) {
+      ok &= Expect(!crossdesk::DecodeRemoteAppMessage(bad_resize, &ra_decoded),
+                   "malformed resize_window or exit_remote_app must be rejected");
+    }
+  }
   return ok ? 0 : 1;
 }

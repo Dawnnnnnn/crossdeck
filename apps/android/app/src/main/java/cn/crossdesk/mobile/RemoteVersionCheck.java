@@ -18,8 +18,8 @@ final class RemoteVersionCheck {
 
     private final Fetcher fetcher;
     private final Runnable notify;
-    private boolean connected, receivedHostInfo, attempted;
-    private String version = "";
+    private boolean connected, receivedHostInfo, attempted, updateAvailable;
+    private String version = "", latestVersion = "";
     private long generation;
     private Cancellation request;
 
@@ -28,6 +28,10 @@ final class RemoteVersionCheck {
         this.fetcher = fetcher;
         this.notify = notify;
     }
+
+    boolean isUpdateAvailable() { return updateAvailable; }
+    String hostVersion() { return version; }
+    String latestVersion() { return latestVersion; }
 
     void connected() { connected = true; check(); }
 
@@ -43,20 +47,37 @@ final class RemoteVersionCheck {
         if (!connected || !receivedHostInfo || attempted) return;
         attempted = true;
         // iOS treats missing/invalid peer versions as legacy, without a request.
-        if (version.isEmpty()) { notify.run(); return; }
+        if (version.isEmpty()) { updateAvailable = true; notify.run(); return; }
         long currentGeneration = generation;
         String currentVersion = version;
         request = fetcher.fetch(data -> {
             if (generation != currentGeneration || !connected) return;
             request = null;
-            if (data != null && NativeSession.nHasAppUpdate(currentVersion, data)) notify.run();
+            if (data != null && NativeSession.nHasAppUpdate(currentVersion, data)) {
+                updateAvailable = true;
+                latestVersion = parseLatestVersion(data);
+                notify.run();
+            }
         });
+    }
+
+    private static String parseLatestVersion(byte[] data) {
+        try {
+            JSONObject obj = new JSONObject(new String(data, java.nio.charset.StandardCharsets.UTF_8));
+            String candidate = obj.optString("latest_version", "");
+            if (candidate.isEmpty()) candidate = obj.optString("version", "");
+            if (candidate.startsWith("v") || candidate.startsWith("V")) candidate = candidate.substring(1);
+            return candidate.trim();
+        } catch (org.json.JSONException ignored) {
+            return "";
+        }
     }
 
     void reset() {
         ++generation;
-        connected = receivedHostInfo = attempted = false;
+        connected = receivedHostInfo = attempted = updateAvailable = false;
         version = "";
+        latestVersion = "";
         if (request != null) request.cancel();
         request = null;
     }

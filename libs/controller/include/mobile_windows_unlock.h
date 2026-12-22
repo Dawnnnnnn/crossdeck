@@ -24,6 +24,7 @@ class WindowsUnlock {
     std::string reply;
     std::string event, target;
     bool allow_blank = false;
+    std::string platform;
   };
   WindowsUnlock();
   ~WindowsUnlock();

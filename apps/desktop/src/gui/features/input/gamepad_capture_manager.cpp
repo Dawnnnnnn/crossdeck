@@ -1080,6 +1080,28 @@ void GamepadCaptureManager::ResetAndStopAll(bool emit_disconnect,
   DispatchEvents(events, cb);
 }
 
+void GamepadCaptureManager::ReleaseBackendIfIdle() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (enabled_) {
+    return;
+  }
+  StopAllRumbleLocked();
+  if (backend_ && backend_initialized_) {
+    backend_->Shutdown();
+    backend_initialized_ = false;
+  }
+  backend_init_failed_ = false;
+  has_passive_refresh_ = false;
+  last_passive_refresh_ = {};
+  for (uint8_t slot_idx = 0; slot_idx < kMaxGamepadSlots; ++slot_idx) {
+    SlotState& slot = slots_[slot_idx];
+    const uint32_t next_seq = slot.next_sequence;
+    slot = SlotState{};
+    slot.next_sequence = next_seq;
+    slot.device_name.shrink_to_fit();
+  }
+}
+
 std::size_t GamepadCaptureManager::ConnectedCount() const noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
   std::size_t count = 0;

@@ -26,6 +26,12 @@ import javax.net.ssl.X509TrustManager;
 
 final class NativeSession implements AutoCloseable {
     static final int MAX_CLIPBOARD_BYTES = 128 * 1024;
+    static final int MAX_CHUNKED_CLIPBOARD_BYTES = 4 * 1024 * 1024;
+    static final String PREFERRED_VIDEO_CODEC_PREFERENCE = "preferredVideoCodec";
+    static final int ROUTE_AUTO = 0;
+    static final int ROUTE_FORCE_P2P = 1;
+    static final int ROUTE_FORCE_RELAY_UDP = 2;
+    static final int ROUTE_FORCE_RELAY_TCP_TLS = 3;
     static { System.loadLibrary("crossdesk_android"); }
     interface Listener {
         void status(String message);
@@ -43,11 +49,15 @@ final class NativeSession implements AutoCloseable {
         default void microphoneChanged() { }
         default void hostAudioChanged() { }
         default void windowsUnlockChanged() { }
+        default void interactiveStageChanged() { }
         default void privacyChanged() { }
         default void portForwardChanged() { }
         default void gamepadRumble(int slot, int largeMotor, int smallMotor, int durationMs) { }
         default void gamepadHostStatusChanged() { }
         default void displayResolutionFailed(long requestId) { }
+        default void displayDpiFailed(long requestId) { }
+        default void remoteUpdateFailed() { }
+        default void autoMatchResolutionFailed(long requestId) { }
         default void signaling(int state, String deviceId) { }
         default void signalingEnded(String reason) { ended(reason); }
         default void presence(JSONObject message) { }
@@ -72,6 +82,7 @@ final class NativeSession implements AutoCloseable {
     static final String FORCE_RELAY_PREFERENCE = "forceRelay";
     final boolean proxyRemoteSession;
     private final boolean forceRelay;
+    private final int preferredVideoCodec;
     private final String host, scope;
     private final boolean direct;
     private final String remote;
@@ -79,14 +90,25 @@ final class NativeSession implements AutoCloseable {
     String expectedKey = "", verifiedKey = "";
     boolean savedCredential, windowsUnlockEnabled;
     private volatile String unlockTarget = "";
+    private volatile String unlockPlatform = "windows";
     private String unlockToSave = "";
     private String unlockDraft = "";
     boolean hasUnlockDraft() { return !unlockDraft.isEmpty(); }
     boolean hasBlankUnlockDraft() { return unlockDraft.equals("B"); }
+    String unlockPlatform() { return unlockPlatform; }
+    boolean isDirectSession() { return direct; }
     private boolean unlockSubmitted, unlockFromStore;
     boolean unlockAllowsBlank;
     private final Runnable unlockTimeout = () -> finishWindowsUnlock("expired");
     private volatile boolean unlockForeground;
+    private volatile String interactiveStage = "";
+    private volatile boolean supportsChunkedClipboardText;
+    String interactiveStage() { return interactiveStage; }
+    boolean isRemoteLocked() {
+        return "lock-screen".equals(interactiveStage)
+                || "credential-ui".equals(interactiveStage)
+                || "secure-desktop".equals(interactiveStage);
+    }
 
     private final int port;
     private long handle;
@@ -184,8 +206,10 @@ final class NativeSession implements AutoCloseable {
             return;
         }
         if (!windowsUnlockEnabled || viewOnly || !unlockForeground) return;
+        String platform = event.optString("platform", "");
+        unlockPlatform = "macos".equals(platform) || "linux".equals(platform) ? platform : "windows";
         unlockTarget = target;
-        unlockAllowsBlank = event.optBoolean("blank");
+        unlockAllowsBlank = event.optBoolean("blank") && "windows".equals(unlockPlatform);
         main.postDelayed(unlockTimeout, 120000);
         listener.windowsUnlockChanged();
     }
@@ -197,7 +221,12 @@ final class NativeSession implements AutoCloseable {
             String saved = secrets.get(unlockKey());
             boolean pending = saved.startsWith(RecentConnections.PENDING_UNLOCK);
             String prefix = pending ? RecentConnections.PENDING_UNLOCK : unlockTarget + ":";
-            if (!saved.startsWith(prefix)) return false;
+            if (!saved.startsWith(prefix)) {
+                String legacyPrefix = !pending && unlockTarget.startsWith("CrossDeck/")
+                        ? "CrossDesk/" + unlockTarget.substring("CrossDeck/".length()) + ":" : "";
+                if (legacyPrefix.isEmpty() || !saved.startsWith(legacyPrefix)) return false;
+                prefix = legacyPrefix;
+            }
             String value = saved.substring(prefix.length());
             boolean blank = value.equals("B") && unlockAllowsBlank;
             if (!blank && (!value.startsWith("P") || value.length() < 2)) return false;
@@ -241,17 +270,29 @@ final class NativeSession implements AutoCloseable {
         return true;
     }
     private void finishWindowsUnlock(String state) {
+        String platform = unlockPlatform;
         if (unlockSubmitted) {
             if ("accepted".equals(state) && !unlockToSave.isEmpty() && !viewOnly && unlockForeground) {
                 try { secrets.put(unlockKey(), unlockToSave); }
-                catch (Exception error) { listener.controlFeedback(L10n.tr("无法更新本机保存的 Windows 密码。")); }
+                catch (Exception error) {
+                    listener.controlFeedback(L10n.tr("windows".equals(platform)
+                            ? "无法更新本机保存的 Windows 密码。"
+                            : "无法保存密码，请检查系统凭据库后重试。"));
+                }
             } else if ("accepted".equals(state) && hasUnlockDraft()) {
                 secrets.remove(unlockKey());
             } else if ("rejected".equals(state)) {
                 if (unlockFromStore) secrets.remove(unlockKey());
-                listener.controlFeedback(L10n.tr("Windows 拒绝了账号密码。请关闭此提示，在远端登录界面重试或选择 PIN。"));
-            } else if ("failed".equals(state)) listener.controlFeedback(L10n.tr("无法提交 Windows 密码。"));
-            else if ("expired".equals(state)) listener.controlFeedback(L10n.tr("请在远端登录界面完成解锁。"));
+                listener.controlFeedback(L10n.tr("macos".equals(platform)
+                        ? "macOS 拒绝了密码，请在远端登录界面重试。"
+                        : "linux".equals(platform)
+                        ? "Linux 拒绝了密码，请在远端登录界面重试。"
+                        : "Windows 拒绝了账号密码。请关闭此提示，在远端登录界面重试或选择 PIN。"));
+            } else if ("failed".equals(state)) {
+                listener.controlFeedback(RecentConnections.unlockSubmitError(platform));
+            } else if ("expired".equals(state)) {
+                listener.controlFeedback(L10n.tr("请在远端登录界面完成解锁。"));
+            }
         }
         cancelWindowsUnlock();
         listener.windowsUnlockChanged();
@@ -259,6 +300,7 @@ final class NativeSession implements AutoCloseable {
     void cancelWindowsUnlock() {
         main.removeCallbacks(unlockTimeout);
         unlockTarget = unlockToSave = unlockDraft = "";
+        unlockPlatform = "windows";
         unlockSubmitted = unlockFromStore = false;
     }
 
@@ -441,6 +483,7 @@ final class NativeSession implements AutoCloseable {
         this.host = host; this.port = port; this.remote = remote; this.password = password;
         settings = this.context.getSharedPreferences("settings", Context.MODE_PRIVATE);
         forceRelay = settings.getBoolean(FORCE_RELAY_PREFERENCE, false);
+        preferredVideoCodec = Math.max(0, Math.min(3, settings.getInt(PREFERRED_VIDEO_CODEC_PREFERENCE, 0)));
         proxyRemoteSession = settings.getBoolean(SESSION_PROXY_PREFERENCE, false);
         signalingProxy = settings.getString(PROXY_PREFERENCE, "");
         timeout = () -> fail(remote.isEmpty() ? L10n.tr("服务器连接超时，请检查服务器地址和网络")
@@ -540,6 +583,7 @@ final class NativeSession implements AutoCloseable {
     private void join(String deviceId) {
         if (handle == 0 || joining) return;
         joining = true;
+        nSetPreferredVideoCodec(handle, preferredVideoCodec);
         if (!nConnect(handle, deviceId, remote, password, expectedKey, savedCredential, forceRelay,
                 windowsUnlockEnabled && !viewOnly && !isNoScreenOnly())) fail(L10n.tr("无法发起远程连接"));
         password = "";
@@ -675,6 +719,7 @@ final class NativeSession implements AutoCloseable {
                         prefersImeKeys = "windows".equals(platform) ||
                                 ("macos".equals(platform) && info.optBoolean("prefers_ime_keys", true));
                         supportsTextInput=info.optBoolean("supports_text_input",false);
+                        supportsChunkedClipboardText = info.optBoolean("supports_chunked_clipboard_text", false);
                         supportsNativePen = info.optBoolean("supports_native_pen", false);
                         supportsNativeTouch = info.optBoolean("supports_native_touch", false);
                         supportsRelativeMouse = info.optBoolean("supports_relative_mouse", false);
@@ -764,8 +809,12 @@ final class NativeSession implements AutoCloseable {
                             listener.privacyChanged();
                         } else if(event.optInt("type",-1)==5){
                             JSONObject service=event.optJSONObject("service_status");
-                            privacyScreen.setInteractiveStage(service==null?"":service.optString("interactive_stage",""));
+                            String stage = service == null ? "" : service.optString("interactive_stage", "");
+                            boolean stageChanged = !stage.equals(interactiveStage);
+                            interactiveStage = stage;
+                            privacyScreen.setInteractiveStage(stage);
                             listener.privacyChanged();
+                            if (stageChanged) listener.interactiveStageChanged();
                         }
                         listener.data(event);
                     });
@@ -845,6 +894,46 @@ final class NativeSession implements AutoCloseable {
     }
     void displayResolution(RemoteDisplayResolutions.Request request){
         execute(()->{if(viewOnly||!connected||!nDisplayResolution(handle,request.displayId,request.displayKey,request.mode.width,request.mode.height,request.id))ui(()->listener.displayResolutionFailed(request.id));});
+    }
+    void displayDpi(RemoteDisplayDpi.Request request) {
+        if (request == null || closed || !connected) return;
+        if (request.isSet && viewOnly) return;
+        execute(() -> {
+            boolean ok = connected && handle != 0 && (!request.isSet || !viewOnly)
+                    && (request.isSet
+                    ? nDisplayDpiSet(handle, request.displayId, request.displayKey, request.dpiPercent, request.id)
+                    : nDisplayDpiQuery(handle, request.displayId, request.displayKey, request.id));
+            if (!ok) ui(() -> listener.displayDpiFailed(request.id));
+        });
+    }
+    void remoteUpdate(int action, long requestId) {
+        if (closed || !connected || viewOnly) return;
+        execute(() -> {
+            boolean ok = connected && !viewOnly && handle != 0 && nRemoteUpdate(handle, action, requestId);
+            if (!ok) ui(() -> listener.remoteUpdateFailed());
+        });
+    }
+    void autoMatchResolution(boolean enabled, int width, int height, boolean allowVirtualDisplay, long requestId) {
+        if (closed || !connected || viewOnly) return;
+        execute(() -> {
+            boolean ok = connected && !viewOnly && handle != 0
+                    && nAutoMatchResolution(handle, enabled, width, height, allowVirtualDisplay, requestId);
+            if (!ok) ui(() -> listener.autoMatchResolutionFailed(requestId));
+        });
+    }
+    void switchNetworkRoute(int preference) {
+        if (closed || !connected || direct || preference < ROUTE_AUTO || preference > ROUTE_FORCE_RELAY_TCP_TLS) return;
+        execute(() -> {
+            boolean ok = connected && handle != 0 && nSwitchNetworkRoute(handle, preference);
+            if (!ok) ui(() -> listener.controlFeedback(L10n.tr("路由切换失败，请重试。")));
+        });
+    }
+    void restartP2pPunch() {
+        if (closed || !connected || direct) return;
+        execute(() -> {
+            boolean ok = connected && handle != 0 && nRestartP2pPunch(handle);
+            ui(() -> listener.controlFeedback(L10n.tr(ok ? "已请求重新打洞" : "路由切换失败，请重试。")));
+        });
     }
     void rememberDisplayResolution(RemoteDisplayResolutions.Display display){
         if(!closed&&connected)resolutionStore.remember(host,port,remote,display);
@@ -1011,7 +1100,12 @@ final class NativeSession implements AutoCloseable {
         if (value.isEmpty()) { completion.accept(L10n.tr("剪贴板中没有文本")); return; }
         if (value.indexOf(0) >= 0) { completion.accept(L10n.tr("指令发送失败，请重试")); return; }
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-        if (bytes.length > MAX_CLIPBOARD_BYTES) { completion.accept(L10n.tr("剪贴板文本超过 128 KiB")); return; }
+        boolean chunked = supportsChunkedClipboardText;
+        int maxBytes = chunked ? MAX_CHUNKED_CLIPBOARD_BYTES : MAX_CLIPBOARD_BYTES;
+        if (bytes.length > maxBytes) {
+            completion.accept(L10n.tr(chunked ? "剪贴板文本超过 4 MiB" : "剪贴板文本超过 128 KiB"));
+            return;
+        }
         execute(() -> {
             boolean sent = !viewOnly && connected && nClipboard(handle, bytes);
             ui(() -> completion.accept(sent ? "" : L10n.tr("指令发送失败，请重试")));
@@ -1022,6 +1116,13 @@ final class NativeSession implements AutoCloseable {
         execute(() -> {
             boolean sent = connected && nSecureAttention(handle);
             ui(() -> listener.controlFeedback(sent ? L10n.tr("已发送 Ctrl+Alt+Del") : L10n.tr("指令发送失败，请重试")));
+        });
+    }
+    void lockWorkstation() {
+        if (viewOnly || closed || !connected) return;
+        execute(() -> {
+            boolean sent = connected && !viewOnly && nLockWorkstation(handle);
+            ui(() -> listener.controlFeedback(sent ? L10n.tr("已锁定远程电脑") : L10n.tr("指令发送失败，请重试")));
         });
     }
     void sendFiles(Collection<Uri> uris){
@@ -1240,6 +1341,14 @@ final class NativeSession implements AutoCloseable {
     private static native boolean nPresenceRequest(long handle,byte[] data);
     private static native boolean nClipboard(long handle, byte[] data);
     private static native boolean nSecureAttention(long handle);
+    private static native boolean nLockWorkstation(long handle);
+    private static native boolean nSwitchNetworkRoute(long handle, int preference);
+    private static native boolean nRestartP2pPunch(long handle);
+    private static native boolean nDisplayDpiQuery(long handle, int displayId, String displayKey, long requestId);
+    private static native boolean nDisplayDpiSet(long handle, int displayId, String displayKey, int dpiPercent, long requestId);
+    private static native boolean nRemoteUpdate(long handle, int action, long requestId);
+    private static native boolean nAutoMatchResolution(long handle, boolean enabled, int width, int height, boolean allowVirtualDisplay, long requestId);
+    private static native boolean nSetPreferredVideoCodec(long handle, int codec);
     private static native boolean nPrivacy(long handle,int flag,boolean blockLocalInput);
     private static native boolean nHostAudioMute(long handle, boolean muteLocalOutput, long requestId);
     private static native void nFileDirectory(long handle,String directory);

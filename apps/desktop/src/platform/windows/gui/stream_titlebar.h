@@ -26,6 +26,10 @@ void ConfigureWindowsNativeTitlebar(const slint::ComponentHandle<Window>& window
 template <typename Window>
 bool ConfigureWindowsStreamTitlebar(const slint::ComponentHandle<Window>& stream);
 
+template <typename Window>
+bool SetWindowsStreamSeamless(const slint::ComponentHandle<Window>& stream,
+                              bool enabled);
+
 }  // namespace crossdesk
 
 #endif

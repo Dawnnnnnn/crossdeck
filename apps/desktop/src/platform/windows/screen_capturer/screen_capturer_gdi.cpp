@@ -218,9 +218,16 @@ int ScreenCapturerGdi::Start(bool show_cursor) {
 }
 
 int ScreenCapturerGdi::Stop() {
-  if (!running_) return 0;
-  running_ = false;
-  if (thread_.joinable()) thread_.join();
+  if (running_) {
+    running_ = false;
+    if (thread_.joinable()) thread_.join();
+  }
+  if (nv12_frame_) {
+    delete[] nv12_frame_;
+    nv12_frame_ = nullptr;
+    nv12_width_ = 0;
+    nv12_height_ = 0;
+  }
   return 0;
 }
 

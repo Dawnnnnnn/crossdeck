@@ -99,6 +99,10 @@ bool IsStreamWindowFullscreenKeyDown(void* slint_view);
 bool IsStreamWindowFullscreen(void* slint_view);
 // Minimize the stream window and restore its fullscreen mode on Dock activation.
 void MinimizeMacStreamWindow(void* slint_view);
+// Enables or restores borderless seamless presentation for a macOS RemoteApp
+// stream window while keeping native resizing and shadow.
+bool SetMacStreamWindowSeamless(void* slint_view, bool enabled);
+bool IsMacStreamWindowSeamless(void* slint_view);
 // Signed top inset for an aspect-fit video in the moving control window.
 float StreamWindowVideoTransitionInset(void* view, float content_width, float content_height,
                                       bool* transitioning = nullptr);

@@ -34,6 +34,19 @@ final class SessionControls extends FrameLayout {
         default void toggleHostAudio() { }
         default void togglePrivacy() { }
         default void portForward() { }
+        default void lockWorkstation() { }
+        default void switchNetworkRoute(int preference) { }
+        default void restartP2pPunch() { }
+        default void toggleGamepadPassthrough(boolean enabled) { }
+        default void toggleGamepadRumble(boolean enabled) { }
+        default boolean isGamepadPassthroughEnabled() { return true; }
+        default boolean isGamepadRumbleEnabled() { return true; }
+        default int connectedGamepadCount() { return 0; }
+        default void displayDpi(int dpiPercent) { }
+        default void triggerRemoteUpdate() { }
+        default void cancelRemoteUpdateReconnect() { }
+        default void dismissRemoteUpdateBanner() { }
+        default void toggleAutoMatchResolution(boolean enabled) { }
     }
     private final MobileUi ui;
     private final Actions actions;
@@ -57,16 +70,39 @@ final class SessionControls extends FrameLayout {
     private TextView videoFeedback,resolutionButton,resolutionFeedback;
     private RemoteDisplayResolutions resolutions=new RemoteDisplayResolutions();
     private int resolutionDisplay;
-    private android.app.AlertDialog resolutionDialog;
+    private android.app.AlertDialog resolutionDialog, dpiDialog;
+    private RemoteDisplayDpi displayDpi = new RemoteDisplayDpi();
+    private LinearLayout dpiSection;
+    private TextView dpiButton, dpiFeedback;
+    private RemoteAutoMatchResolution autoMatch = new RemoteAutoMatchResolution();
+    private Switch autoMatchSwitch;
+    private TextView autoMatchFeedback;
+    private boolean updatingAutoMatchSwitch;
+    private RemoteHostUpdater hostUpdater = new RemoteHostUpdater();
+    private String remoteUpdateFallbackVersion = "";
+    private boolean remoteUpdateVersionOutdated;
+    private LinearLayout remoteUpdateSection;
+    private TextView remoteUpdateButton, remoteUpdateStatus;
+    private ProgressBar remoteUpdateProgress;
     private RemotePrivacyScreen privacy=new RemotePrivacyScreen();
     private final LinearLayout privacyNotice;
     private final TextView privacyNoticeText;
+    private final LinearLayout lockBanner;
+    private final TextView lockBannerText, lockSasButton, lockKeyboardButton;
+    private final LinearLayout updateBanner;
+    private final TextView updateBannerText, updateBannerCancel;
+    private final ImageButton updateBannerDismiss;
+    private final ProgressBar updateBannerProgress;
+    private boolean remoteLocked, unlockDialogShowing, lockBannerDismissed;
     private TextView viewOnlyNotice;
     private int videoBottom;
     private View privacyButton;
     private MobileUi.Icon privacyIcon;
     private View pointerShackle;
     private TextView privacyFeedback,privacyCaption;
+    private TextView gamepadCountView, gamepadStatusView;
+    private Switch gamepadPassthroughSwitch, gamepadRumbleSwitch;
+    private boolean updatingGamepadSwitches;
     private TextView sendLabel, receiveLabel, transferButton;
     private SessionFileList fileList;
     private RemoteFileList remoteList;
@@ -89,8 +125,11 @@ final class SessionControls extends FrameLayout {
     private final java.util.List<SettingRow> settingRows=new java.util.ArrayList<>();
     private TextView[][] trafficCells;
     private LinearLayout[] trafficRows;
-    private static final int CONNECTION_MODE = 4, LOCAL_ENDPOINT = 5, REMOTE_ENDPOINT = 6, ENCRYPTION = 7;
+    private static final int TARGET_FPS = 1, CONNECTION_MODE = 5, LOCAL_ENDPOINT = 6, REMOTE_ENDPOINT = 7, ENCRYPTION = 8;
     private TextView[] networkDetails;
+    private LinearLayout p2pDiagSection, natRow, punchRow, portMapRow, degradeRow, routeSection;
+    private TextView natValue, punchValue, firewallBadge, portMapValue, degradeValue;
+    private TextView[] routeButtons;
     private boolean endpointsExpanded;
     private View encryptionLock,encryptionOpen;
     private boolean muted,relative=true;
@@ -140,6 +179,91 @@ final class SessionControls extends FrameLayout {
         noticeLayout.setMargins(ui.dp(12), 0, ui.dp(12), 0);
         privacyNotice.setVisibility(GONE);
         addView(privacyNotice, noticeLayout);
+
+        updateBanner = ui.column();
+        GradientDrawable updateBg = ui.background(0xF224262B, 14);
+        updateBg.setStroke(ui.dp(1), 0xFF46494F);
+        updateBanner.setBackground(updateBg);
+        updateBanner.setPadding(ui.dp(12), ui.dp(8), ui.dp(6), ui.dp(8));
+        updateBanner.setClickable(true);
+        updateBanner.setOnGenericMotionListener(CONSUME_MOUSE_BUTTONS);
+        LinearLayout updateTopRow = ui.row();
+        updateBannerText = ui.text("", 13, false);
+        updateBannerText.setTextColor(Color.WHITE);
+        updateBannerText.setMaxWidth(ui.dp(320));
+        updateBannerText.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+        updateTopRow.addView(updateBannerText, new LinearLayout.LayoutParams(-2, -2, 1));
+        updateBannerCancel = ui.action(L10n.tr("取消重连"), 0xFF82ADFF, actions::cancelRemoteUpdateReconnect);
+        updateBannerCancel.setTextSize(12);
+        updateBannerCancel.setMinHeight(ui.dp(32));
+        updateBannerCancel.setPadding(ui.dp(10), 0, ui.dp(10), 0);
+        updateBannerCancel.setVisibility(GONE);
+        updateTopRow.addView(updateBannerCancel, ui.size(-2, 32));
+        updateBannerDismiss = new ImageButton(context, null, android.R.attr.borderlessButtonStyle);
+        updateBannerDismiss.setImageResource(android.R.drawable.ic_menu_close_clear_cancel);
+        updateBannerDismiss.setColorFilter(0xFFD4D6DA);
+        updateBannerDismiss.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        updateBannerDismiss.setPadding(ui.dp(10), ui.dp(10), ui.dp(10), ui.dp(10));
+        updateBannerDismiss.setContentDescription(L10n.tr("知道了"));
+        updateBannerDismiss.setOnClickListener(v -> actions.dismissRemoteUpdateBanner());
+        updateTopRow.addView(updateBannerDismiss, ui.size(36, 36));
+        updateBanner.addView(updateTopRow);
+        updateBannerProgress = new ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal);
+        updateBannerProgress.setMax(100);
+        updateBannerProgress.setVisibility(GONE);
+        LinearLayout.LayoutParams progressParams = new LinearLayout.LayoutParams(-1, ui.dp(6));
+        progressParams.topMargin = ui.dp(6);
+        progressParams.rightMargin = ui.dp(6);
+        updateBanner.addView(updateBannerProgress, progressParams);
+        LayoutParams updateLayout = new LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        updateLayout.setMargins(ui.dp(12), ui.dp(10), ui.dp(12), 0);
+        updateBanner.setVisibility(GONE);
+        addView(updateBanner, updateLayout);
+
+        lockBanner = ui.row();
+        GradientDrawable lockBg = ui.background(0xF224262B, 14);
+        lockBg.setStroke(ui.dp(1), 0xFF46494F);
+        lockBanner.setBackground(lockBg);
+        lockBanner.setPadding(ui.dp(12), ui.dp(4), ui.dp(4), ui.dp(4));
+        lockBanner.setClickable(true);
+        lockBanner.setOnGenericMotionListener(CONSUME_MOUSE_BUTTONS);
+        lockBanner.addView(ui.icon("lock", 0xFFFFC56D), ui.size(18, 18));
+        lockBannerText = ui.text(L10n.tr("远端已锁屏"), 13, true);
+        lockBannerText.setTextColor(Color.WHITE);
+        lockBannerText.setPadding(ui.dp(8), 0, ui.dp(8), 0);
+        lockBannerText.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+        lockBanner.addView(lockBannerText);
+        lockSasButton = ui.action("Ctrl+Alt+Del", Color.WHITE, actions::secureAttention);
+        lockSasButton.setContentDescription(L10n.tr("发送 Ctrl+Alt+Del"));
+        lockSasButton.setTextSize(12);
+        lockSasButton.setMinHeight(ui.dp(32));
+        lockSasButton.setPadding(ui.dp(10), 0, ui.dp(10), 0);
+        lockSasButton.setBackground(ui.background(0xFF3A4E73, 8));
+        LinearLayout.LayoutParams sasParams = ui.size(-2, 32);
+        sasParams.rightMargin = ui.dp(6);
+        lockBanner.addView(lockSasButton, sasParams);
+        lockKeyboardButton = ui.action(L10n.tr("键盘"), Color.WHITE, () -> {
+            if (!keyboard.isOpen()) toggleKeyboard();
+        });
+        lockKeyboardButton.setTextSize(12);
+        lockKeyboardButton.setMinHeight(ui.dp(32));
+        lockKeyboardButton.setPadding(ui.dp(10), 0, ui.dp(10), 0);
+        lockKeyboardButton.setBackground(ui.background(0xFF3B3E46, 8));
+        LinearLayout.LayoutParams kbParams = ui.size(-2, 32);
+        kbParams.rightMargin = ui.dp(2);
+        lockBanner.addView(lockKeyboardButton, kbParams);
+        ImageButton dismissLock = new ImageButton(context, null, android.R.attr.borderlessButtonStyle);
+        dismissLock.setImageResource(android.R.drawable.ic_menu_close_clear_cancel);
+        dismissLock.setColorFilter(0xFFD4D6DA);
+        dismissLock.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        dismissLock.setPadding(ui.dp(10), ui.dp(10), ui.dp(10), ui.dp(10));
+        dismissLock.setContentDescription(L10n.tr("知道了"));
+        dismissLock.setOnClickListener(v -> { lockBannerDismissed = true; renderLockBanner(); });
+        lockBanner.addView(dismissLock, ui.size(36, 36));
+        LayoutParams lockLayout = new LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        lockLayout.setMargins(ui.dp(12), ui.dp(10), ui.dp(12), 0);
+        lockBanner.setVisibility(GONE);
+        addView(lockBanner, lockLayout);
         orb = new FrameLayout(context);
         orb.setContentDescription(L10n.tr("展开远程控制菜单"));
         orb.setFocusable(true);
@@ -168,10 +292,14 @@ final class SessionControls extends FrameLayout {
     }
     void setRelative(boolean value){relative=value;if(menu!=null&&menuPage.equals("controls"))openMenu("controls");}
     void setHostPlatform(String platform){
-        keyboard.setPlatform(platform);
-        macHost = "macos".equals(platform);
-        knownHost = !platform.isEmpty() && !"unknown".equals(platform);
+        hostPlatform = platform == null ? "" : platform;
+        keyboard.setPlatform(hostPlatform);
+        macHost = "macos".equals(hostPlatform);
+        knownHost = !hostPlatform.isEmpty() && !"unknown".equals(hostPlatform);
+        renderLockBanner();
+        refreshGamepadStatus();
     }
+    private String hostPlatform = "";
     private boolean macHost, knownHost;
     static final String SWAP_MAC_CTRL_CMD_KEY = "swapMacCtrlCmd";
     boolean swapMacCtrlCmd() {
@@ -193,6 +321,7 @@ final class SessionControls extends FrameLayout {
     private static final int PORT_FORWARD = 20;
     private static final int REMOTE_FILES = 21;
     private static final int HOST_AUDIO = 22;
+    private static final int LOCK_WORKSTATION = 23;
     boolean gameModeActive() { return gameActive; }
     boolean isEditingGameControls() { return gamePad != null && gamePad.isEditing(); }
     boolean toggleGameMouse() {
@@ -255,6 +384,11 @@ final class SessionControls extends FrameLayout {
         gameVideo.updateGestureExclusion();
         setGameActive(!enable && inputDefaults.getBoolean("gameMode", false));
         refreshTouchCapability();
+        renderLockBanner();
+        refreshGamepadStatus();
+        renderAutoMatch();
+        renderDpi();
+        renderRemoteUpdate();
     }
     private void toggleGame() {
         closeMenu(); closeKeyboard(); cancelMouseInput();
@@ -292,6 +426,53 @@ final class SessionControls extends FrameLayout {
         pictureInPicture=value;
         if(value){cancelMouseInput();closeMenu();closeKeyboard();}
         setVisibility(value?GONE:VISIBLE);updateGamePadVisibility();positionMouse();updateOrbIdleTimer();
+        renderLockBanner();
+    }
+    void setRemoteLocked(boolean locked) {
+        if (locked && !remoteLocked) lockBannerDismissed = false;
+        remoteLocked = locked;
+        renderLockBanner();
+    }
+    void setUnlockDialogShowing(boolean showing) {
+        unlockDialogShowing = showing;
+        renderLockBanner();
+    }
+    private void renderLockBanner() {
+        boolean show = remoteLocked && !unlockDialogShowing && !lockBannerDismissed && !pictureInPicture;
+        lockBanner.setVisibility(show ? VISIBLE : GONE);
+        if (!show) return;
+        boolean canControl = gameSession != null && !gameSession.isViewOnly();
+        lockSasButton.setVisibility(canControl && "windows".equals(hostPlatform) ? VISIBLE : GONE);
+        lockKeyboardButton.setVisibility(canControl ? VISIBLE : GONE);
+        positionTopBanners();
+    }
+    void updateRemoteUpdateBanner(String text, int progress, boolean reconnecting, boolean dismissible) {
+        boolean show = !pictureInPicture && text != null && !text.isEmpty();
+        updateBanner.setVisibility(show ? VISIBLE : GONE);
+        if (show) {
+            if (!android.text.TextUtils.equals(updateBannerText.getText(), text)) {
+                updateBannerText.setText(text);
+            }
+            updateBannerCancel.setVisibility(reconnecting ? VISIBLE : GONE);
+            updateBannerDismiss.setVisibility(!reconnecting && dismissible ? VISIBLE : GONE);
+            boolean showBar = progress >= 0 && progress <= 100;
+            updateBannerProgress.setVisibility(showBar ? VISIBLE : GONE);
+            if (showBar) updateBannerProgress.setProgress(progress);
+        }
+        positionTopBanners();
+    }
+    private void positionTopBanners() {
+        int topMargin = ui.dp(10);
+        if (updateBanner.getVisibility() == VISIBLE && lockBanner.getVisibility() == VISIBLE) {
+            int offset = updateBanner.getHeight() > 0 ? updateBanner.getHeight() + ui.dp(8) : ui.dp(56);
+            lockBanner.setTranslationY(offset);
+        } else {
+            lockBanner.setTranslationY(0);
+        }
+        if (updateBanner.getLayoutParams() instanceof LayoutParams p && p.topMargin != topMargin) {
+            p.topMargin = topMargin;
+            updateBanner.setLayoutParams(p);
+        }
     }
     private boolean mouseVisible() { return gameActive ? gameMouseVisible : regularMouseVisible; }
     private void toggleMouse() {
@@ -349,6 +530,66 @@ final class SessionControls extends FrameLayout {
         renderVideoSettings();
     }
     void displayResolutions(RemoteDisplayResolutions value,int display){resolutions=value;resolutionDisplay=display;renderResolutions();}
+    void displayDpi(RemoteDisplayDpi value, int display) { displayDpi = value; resolutionDisplay = display; renderDpi(); }
+    void autoMatchResolution(RemoteAutoMatchResolution value) { autoMatch = value; renderAutoMatch(); }
+    void remoteHostUpdater(RemoteHostUpdater value, String fallbackLatestVersion, boolean versionCheckOutdated) {
+        hostUpdater = value;
+        remoteUpdateFallbackVersion = fallbackLatestVersion == null ? "" : fallbackLatestVersion;
+        remoteUpdateVersionOutdated = versionCheckOutdated;
+        renderRemoteUpdate();
+    }
+    void refreshGamepadStatus() {
+        if (gamepadCountView == null) return;
+        boolean passthrough = actions.isGamepadPassthroughEnabled();
+        boolean rumble = actions.isGamepadRumbleEnabled();
+        updatingGamepadSwitches = true;
+        if (gamepadPassthroughSwitch != null && gamepadPassthroughSwitch.isChecked() != passthrough) {
+            gamepadPassthroughSwitch.setChecked(passthrough);
+        }
+        if (gamepadRumbleSwitch != null) {
+            if (gamepadRumbleSwitch.isChecked() != rumble) gamepadRumbleSwitch.setChecked(rumble);
+            gamepadRumbleSwitch.setEnabled(passthrough);
+            gamepadRumbleSwitch.setAlpha(passthrough ? 1f : 0.45f);
+        }
+        updatingGamepadSwitches = false;
+        int count = actions.connectedGamepadCount();
+        String countText = count > 0 ? L10n.format("已连接 {0} 个手柄", count)
+                : passthrough ? L10n.tr("未检测到本地手柄") : "";
+        gamepadCountView.setText(countText);
+        gamepadCountView.setVisibility(countText.isEmpty() ? GONE : VISIBLE);
+        if (gamepadStatusView == null) return;
+        String hint = "";
+        boolean warning = false;
+        if (passthrough && gameSession != null && gameSession.isConnected()) {
+            String driver = gameSession.gamepadDriverStatus();
+            if (gameSession.isViewOnly()) {
+                hint = L10n.tr("当前为仅观看模式，游戏手柄输入已暂停。");
+            } else if ("missing".equals(driver)) {
+                hint = L10n.tr("被控端未安装 ViGEmBus 虚拟手柄驱动，请在被控端安装开源 ViGEmBus 驱动后重试。");
+                warning = true;
+            } else if ("permission_denied".equals(driver)) {
+                hint = L10n.tr("被控端缺少 /dev/uinput 写权限，请在被控端配置 uinput 权限后重试。");
+                warning = true;
+            } else if ("unsupported".equals(driver)) {
+                hint = L10n.tr("当前被控端系统暂不支持虚拟游戏手柄注入。");
+            } else if (gameSession.hasHostInfo() && !gameSession.supportsGamepad()) {
+                hint = L10n.tr("macos".equals(hostPlatform)
+                        ? "当前被控端系统暂不支持虚拟游戏手柄注入。"
+                        : "当前被控端版本暂不支持游戏手柄透传。");
+            }
+        }
+        gamepadStatusView.setText(hint);
+        gamepadStatusView.setVisibility(hint.isEmpty() ? GONE : VISIBLE);
+        if (warning) {
+            gamepadStatusView.setTextColor(ui.warning);
+            gamepadStatusView.setBackground(ui.background(ui.warningSurface, 8));
+            gamepadStatusView.setPadding(ui.dp(8), ui.dp(6), ui.dp(8), ui.dp(6));
+        } else {
+            gamepadStatusView.setTextColor(ui.secondary);
+            gamepadStatusView.setBackground(null);
+            gamepadStatusView.setPadding(0, ui.dp(4), 0, 0);
+        }
+    }
     void privacyScreen(RemotePrivacyScreen value){privacy=value;renderPrivacy();}
     void videoBottomChanged(int bottom) {
         if (bottom == videoBottom) return;
@@ -405,7 +646,15 @@ final class SessionControls extends FrameLayout {
     private void closeMenu(boolean restoreMouse){
         if (remoteList != null) { remoteList.close(); remoteList = null; }
         if (resolutionDialog != null) { resolutionDialog.dismiss(); resolutionDialog = null; }
+        if (dpiDialog != null) { dpiDialog.dismiss(); dpiDialog = null; }
         resolutionButton = resolutionFeedback = null;
+        dpiSection = null;
+        dpiButton = dpiFeedback = null;
+        autoMatchSwitch = null;
+        autoMatchFeedback = null;
+        remoteUpdateSection = null;
+        remoteUpdateButton = remoteUpdateStatus = null;
+        remoteUpdateProgress = null;
         if (menu != null) { removeView(menu); menu = null; menuScroll = null; }
         if (shield != null) { removeView(shield); shield = null; }
         videoFeedback = sendLabel = receiveLabel = transferButton = null;
@@ -414,9 +663,14 @@ final class SessionControls extends FrameLayout {
         privacyButton = null;
         privacyIcon = null;
         pointerShackle = null;
+        gamepadCountView = gamepadStatusView = null;
+        gamepadPassthroughSwitch = gamepadRumbleSwitch = null;
         trafficCells = null;
         trafficRows = null;
         networkDetails = null;
+        p2pDiagSection = natRow = punchRow = portMapRow = degradeRow = routeSection = null;
+        natValue = punchValue = firewallBadge = portMapValue = degradeValue = null;
+        routeButtons = null;
         encryptionLock = encryptionOpen = null;
         settingRows.clear();
         orb.setContentDescription(L10n.tr("展开远程控制菜单"));
@@ -493,9 +747,9 @@ final class SessionControls extends FrameLayout {
             String[] labels={L10n.tr("键盘"),mouseVisible()?L10n.tr("收起鼠标"):L10n.tr("虚拟鼠标"),relative?L10n.tr("相对鼠标"):L10n.tr("绝对鼠标"),L10n.tr("显示器"),L10n.tr("画面设置"),muted?L10n.tr("静音"):L10n.tr("声音"),L10n.tr("文件传输"),L10n.tr("网络状态"),L10n.tr("剪贴板"),L10n.tr("隐私屏"),L10n.tr(gameActive?"退出游戏模式":"游戏模式"),L10n.tr("原生触控"),L10n.tr("仅观看"),L10n.tr("自动旋转屏幕"),L10n.tr("编辑游戏按键"),
                     L10n.tr(gameSession != null && gameSession.microphoneSharing ? "停止共享麦克风" :
                             gameSession != null && gameSession.microphonePending() ? "连接中…" : "共享麦克风"), L10n.tr("固定指针"), L10n.tr("翻转滚轮方向"), L10n.tr("跟随指针"), L10n.tr("按键映射"), L10n.tr("端口转发"), L10n.tr("远端文件"),
-                    L10n.tr(hostAudioMuted ? "被控端静音" : "被控端外放")};
+                    L10n.tr(hostAudioMuted ? "被控端静音" : "被控端外放"), L10n.tr("锁定远端")};
             String[] icons={"keyboard","mouse","mouse","display","sliders","audio","folder","chart","clipboard","eye","gamepad","mouse","monitor_eye","rotate","settings","microphone","cursor_lock","invert_wheel","cursor_follow","keyboard","tunnel","download",
-                    hostAudioMuted ? "audio_off" : "audio"};
+                    hostAudioMuted ? "audio_off" : "audio", "lock"};
             Runnable[] clicks={()->{closeMenu();toggleKeyboard();},this::toggleMouse,actions::mouse,actions::display,()->openMenu("video"),actions::mute,()->openMenu("files"),()->openMenu("network"),actions::clipboard,actions::togglePrivacy,this::toggleGame,this::toggleNativeTouch,this::toggleViewOnly,
                     () -> { actions.setAutoRotate(!actions.autoRotate()); openMenu("controls"); },
                     () -> { closeMenu(); gamePad.setEditing(true); }, actions::toggleMicrophone,
@@ -523,10 +777,11 @@ final class SessionControls extends FrameLayout {
                     () -> { closeMenu(); actions.releasePhysicalKeys(); actions.keyboardMapping(); },
                     () -> { closeMenu(); actions.releasePhysicalKeys(); actions.portForward(); },
                     () -> { browserReturnPage = "controls"; openMenu("browser"); },
-                    actions::toggleHostAudio};
+                    actions::toggleHostAudio,
+                    () -> { closeMenu(); actions.lockWorkstation(); }};
             menuColumns=controlColumns();
             java.util.List<Integer> visibleControls=new java.util.ArrayList<>();
-            int[] controlOrder = {12, 0, 1, PIN_POINTER, FOLLOW_POINTER, INVERT_WHEEL, KEYBOARD_MAPPING, 2, 11, 10, EDIT_GAME_CONTROLS, 3, 4, 13, 5, HOST_AUDIO, 15, 8, REMOTE_FILES, 6, PORT_FORWARD, 7, 9};
+            int[] controlOrder = {12, 0, 1, PIN_POINTER, FOLLOW_POINTER, INVERT_WHEEL, KEYBOARD_MAPPING, 2, 11, 10, EDIT_GAME_CONTROLS, 3, 4, 13, 5, HOST_AUDIO, 15, 8, REMOTE_FILES, 6, PORT_FORWARD, 7, 9, LOCK_WORKSTATION};
             for (int index : controlOrder) {
                 if (index == EDIT_GAME_CONTROLS && !gameActive) continue;
                 if ((index == PIN_POINTER || index == FOLLOW_POINTER) && (gameActive || gameVideo == null)) continue;
@@ -535,6 +790,7 @@ final class SessionControls extends FrameLayout {
                 if (index == PORT_FORWARD && gameSession == null) continue;
                 if (index == REMOTE_FILES && (gameSession == null || gameSession.isViewOnly())) continue;
                 if (index == HOST_AUDIO && gameSession == null) continue;
+                if (index == LOCK_WORKSTATION && (gameSession == null || gameSession.isViewOnly() || !"windows".equals(hostPlatform))) continue;
 
                 if (index == 12 && gameSession == null) continue;
                 if (gameSession != null && gameSession.isViewOnly() &&
@@ -575,6 +831,49 @@ final class SessionControls extends FrameLayout {
                     LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,ui.dp(52),1);if(col>0)p.leftMargin=ui.dp(7);line.addView(control,p);
                 }body.addView(line);if((row+1)*menuColumns<controlCount)ui.gap(body,7);}
             privacyFeedback=ui.text("",11,false);privacyFeedback.setTextColor(ui.secondary);privacyFeedback.setPadding(0,ui.dp(7),0,0);privacyFeedback.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(privacyFeedback);renderPrivacy();
+            if (gameSession != null) {
+                ui.gap(body, 8);
+                LinearLayout gpCard = ui.column();
+                gpCard.setBackground(ui.background(ui.dark ? ui.control : 0xFFF0F0F2, 10));
+                gpCard.setPadding(ui.dp(10), ui.dp(8), ui.dp(10), ui.dp(8));
+                LinearLayout gpHeader = ui.row();
+                gpHeader.addView(ui.icon("gamepad", ui.ink), ui.size(16, 16));
+                TextView gpTitle = ui.text(L10n.tr("游戏手柄"), 12, true);
+                gpTitle.setPadding(ui.dp(6), 0, ui.dp(6), 0);
+                gpHeader.addView(gpTitle, new LinearLayout.LayoutParams(0, -2, 1));
+                gamepadCountView = ui.text("", 11, false);
+                gamepadCountView.setTextColor(ui.secondary);
+                gpHeader.addView(gamepadCountView);
+                gpCard.addView(gpHeader);
+                ui.gap(gpCard, 4);
+                gamepadPassthroughSwitch = new Switch(getContext());
+                gamepadPassthroughSwitch.setText(L10n.tr("游戏手柄透传"));
+                gamepadPassthroughSwitch.setTextSize(12);
+                gamepadPassthroughSwitch.setTextColor(ui.ink);
+                gamepadPassthroughSwitch.setOnCheckedChangeListener((btn, checked) -> {
+                    if (updatingGamepadSwitches) return;
+                    actions.toggleGamepadPassthrough(checked);
+                    refreshGamepadStatus();
+                });
+                gpCard.addView(gamepadPassthroughSwitch, ui.size(-1, 34));
+                gamepadRumbleSwitch = new Switch(getContext());
+                gamepadRumbleSwitch.setText(L10n.tr("手柄震动反馈"));
+                gamepadRumbleSwitch.setTextSize(12);
+                gamepadRumbleSwitch.setTextColor(ui.ink);
+                gamepadRumbleSwitch.setOnCheckedChangeListener((btn, checked) -> {
+                    if (updatingGamepadSwitches) return;
+                    actions.toggleGamepadRumble(checked);
+                    refreshGamepadStatus();
+                });
+                gpCard.addView(gamepadRumbleSwitch, ui.size(-1, 34));
+                gamepadStatusView = ui.text("", 11, false);
+                gamepadStatusView.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+                LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(-1, -2);
+                statusLp.topMargin = ui.dp(4);
+                gpCard.addView(gamepadStatusView, statusLp);
+                body.addView(gpCard);
+                refreshGamepadStatus();
+            }
             ui.gap(body,7);
             sendLabel=ui.text("",11,false);sendLabel.setTextColor(ui.secondary);sendLabel.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(sendLabel);
             receiveLabel=ui.text("",11,false);receiveLabel.setTextColor(ui.secondary);receiveLabel.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(receiveLabel);
@@ -587,10 +886,71 @@ final class SessionControls extends FrameLayout {
         }else if(page.equals("video")){
             TextView resolutionTitle=ui.text(L10n.tr("被控端分辨率"),12,false);resolutionTitle.setTextColor(ui.secondary);body.addView(resolutionTitle);ui.gap(body,5);
             resolutionButton=ui.action("",ui.ink,this::chooseResolution);resolutionButton.setTextSize(13);resolutionButton.setBackground(ui.background(ui.dark?ui.control:0xFFF0F0F2,7));body.addView(resolutionButton,ui.size(-1,34));
-            resolutionFeedback=ui.text("",12,false);resolutionFeedback.setTextColor(ui.secondary);resolutionFeedback.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(resolutionFeedback);ui.gap(body,12);renderResolutions();
+            resolutionFeedback=ui.text("",12,false);resolutionFeedback.setTextColor(ui.secondary);resolutionFeedback.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);body.addView(resolutionFeedback);ui.gap(body,10);renderResolutions();
+
+            autoMatchSwitch = new Switch(getContext());
+            autoMatchSwitch.setText(L10n.tr("自动匹配本机分辨率"));
+            autoMatchSwitch.setTextSize(13);
+            autoMatchSwitch.setTextColor(ui.ink);
+            autoMatchSwitch.setOnCheckedChangeListener((btn, checked) -> {
+                if (updatingAutoMatchSwitch) return;
+                actions.toggleAutoMatchResolution(checked);
+            });
+            body.addView(autoMatchSwitch, ui.size(-1, 36));
+            autoMatchFeedback = ui.text("", 11, false);
+            autoMatchFeedback.setTextColor(ui.secondary);
+            autoMatchFeedback.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+            body.addView(autoMatchFeedback);
+            ui.gap(body, 12);
+            renderAutoMatch();
+
+            dpiSection = ui.column();
+            TextView dpiTitle = ui.text(L10n.tr("缩放比例 (DPI)"), 12, false);
+            dpiTitle.setTextColor(ui.secondary);
+            dpiSection.addView(dpiTitle);
+            ui.gap(dpiSection, 5);
+            dpiButton = ui.action("", ui.ink, this::chooseDpi);
+            dpiButton.setTextSize(13);
+            dpiButton.setBackground(ui.background(ui.dark ? ui.control : 0xFFF0F0F2, 7));
+            dpiSection.addView(dpiButton, ui.size(-1, 34));
+            dpiFeedback = ui.text("", 12, false);
+            dpiFeedback.setTextColor(ui.secondary);
+            dpiFeedback.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+            dpiSection.addView(dpiFeedback);
+            ui.gap(dpiSection, 12);
+            body.addView(dpiSection);
+            renderDpi();
+
             settingRows.add(new SettingRow(body,0,L10n.tr("画面质量"),new String[]{L10n.tr("低"),L10n.tr("中"),L10n.tr("高")},new int[]{0,1,2}));ui.gap(body,12);
             settingRows.add(new SettingRow(body,1,L10n.tr("画面采集帧率"),new String[]{"30 fps","60 fps","120 fps","144 fps"},new int[]{30,60,120,144}));ui.gap(body,12);
             settingRows.add(new SettingRow(body,2,L10n.tr("画面偏好"),RemoteVideoSettings.preferences(),new int[]{0,1,2}));renderVideoSettings();
+
+            remoteUpdateSection = ui.column();
+            ui.gap(remoteUpdateSection, 12);
+            ui.divider(remoteUpdateSection);
+            ui.gap(remoteUpdateSection, 10);
+            TextView ruTitle = ui.text(L10n.tr("远程升级被控端"), 12, false);
+            ruTitle.setTextColor(ui.secondary);
+            remoteUpdateSection.addView(ruTitle);
+            ui.gap(remoteUpdateSection, 6);
+            remoteUpdateButton = ui.action("", ui.blue, actions::triggerRemoteUpdate);
+            remoteUpdateButton.setTextSize(13);
+            remoteUpdateButton.setMinHeight(ui.dp(34));
+            remoteUpdateButton.setBackground(ui.background(ui.dark ? ui.control : 0xFFF0F0F2, 7));
+            remoteUpdateSection.addView(remoteUpdateButton, ui.size(-1, 34));
+            remoteUpdateProgress = new ProgressBar(getContext(), null, android.R.attr.progressBarStyleHorizontal);
+            remoteUpdateProgress.setMax(100);
+            remoteUpdateProgress.setVisibility(GONE);
+            LinearLayout.LayoutParams ruProgParams = new LinearLayout.LayoutParams(-1, ui.dp(6));
+            ruProgParams.topMargin = ui.dp(6);
+            remoteUpdateSection.addView(remoteUpdateProgress, ruProgParams);
+            remoteUpdateStatus = ui.text("", 11, false);
+            remoteUpdateStatus.setTextColor(ui.secondary);
+            remoteUpdateStatus.setPadding(0, ui.dp(4), 0, 0);
+            remoteUpdateStatus.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+            remoteUpdateSection.addView(remoteUpdateStatus);
+            body.addView(remoteUpdateSection);
+            renderRemoteUpdate();
         }
         if (!filePage) {
             ui.gap(menu, 9);
@@ -674,6 +1034,74 @@ final class SessionControls extends FrameLayout {
                 if(current!=null&&current.id==display.id&&current.key.equals(display.key))actions.displayResolution(display.modes.get(index));
             }).setNegativeButton(L10n.tr("取消"),null).show();
     }
+    private void renderAutoMatch() {
+        if (autoMatchSwitch == null || autoMatchFeedback == null) return;
+        boolean available = (gameSession == null || !gameSession.isViewOnly())
+                && autoMatch.supported && !autoMatch.pending;
+        updatingAutoMatchSwitch = true;
+        autoMatchSwitch.setChecked(autoMatch.enabled);
+        autoMatchSwitch.setEnabled(available);
+        autoMatchSwitch.setAlpha(available ? 1f : 0.45f);
+        updatingAutoMatchSwitch = false;
+        String feedback = autoMatch.feedback();
+        autoMatchFeedback.setText(feedback);
+        autoMatchFeedback.setVisibility(feedback.isEmpty() ? GONE : VISIBLE);
+    }
+    private void renderDpi() {
+        if (dpiSection == null || dpiButton == null || dpiFeedback == null) return;
+        RemoteDisplayDpi.Entry entry = displayDpi.entry(resolutionDisplay);
+        boolean visible = displayDpi.isHostSupported() && entry != null && entry.hasChoices();
+        dpiSection.setVisibility(visible ? VISIBLE : GONE);
+        if (!visible) return;
+        boolean enabled = (gameSession == null || !gameSession.isViewOnly()) && !entry.isPending();
+        dpiButton.setText(displayDpi.currentLabel(resolutionDisplay) + " ▾");
+        dpiButton.setEnabled(enabled);
+        dpiButton.setAlpha(enabled ? 1f : 0.45f);
+        String feedback = displayDpi.feedback(resolutionDisplay);
+        dpiFeedback.setText(feedback);
+        dpiFeedback.setVisibility(feedback.isEmpty() ? GONE : VISIBLE);
+    }
+    private void chooseDpi() {
+        RemoteDisplayDpi.Entry entry = displayDpi.entry(resolutionDisplay);
+        if (entry == null || !entry.hasChoices() || entry.isPending()) return;
+        java.util.List<Integer> scales = entry.supportedScales;
+        String[] labels = new String[scales.size()];
+        int selected = -1;
+        for (int i = 0; i < scales.size(); i++) {
+            int scale = scales.get(i);
+            labels[i] = RemoteDisplayDpi.scaleLabel(scale, entry.recommendedDpiPercent);
+            if (scale == entry.currentDpiPercent) selected = i;
+        }
+        dpiDialog = new android.app.AlertDialog.Builder(getContext())
+                .setTitle(L10n.tr("缩放比例 (DPI)"))
+                .setSingleChoiceItems(labels, selected, (dialog, index) -> {
+                    dialog.dismiss();
+                    dpiDialog = null;
+                    actions.displayDpi(scales.get(index));
+                })
+                .setNegativeButton(L10n.tr("取消"), null)
+                .show();
+    }
+    private void renderRemoteUpdate() {
+        if (remoteUpdateSection == null || remoteUpdateButton == null) return;
+        boolean visible = hostUpdater != null && hostUpdater.isSupported()
+                && (gameSession == null || !gameSession.isViewOnly());
+        remoteUpdateSection.setVisibility(visible ? VISIBLE : GONE);
+        if (!visible) return;
+        boolean enabled = !hostUpdater.isBusy();
+        remoteUpdateButton.setText(hostUpdater.buttonText(remoteUpdateFallbackVersion, remoteUpdateVersionOutdated));
+        remoteUpdateButton.setEnabled(enabled);
+        remoteUpdateButton.setAlpha(enabled ? 1f : 0.45f);
+        int progress = hostUpdater.progressBarPercent();
+        boolean showBar = progress >= 0 && progress <= 100;
+        remoteUpdateProgress.setVisibility(showBar ? VISIBLE : GONE);
+        if (showBar) remoteUpdateProgress.setProgress(progress);
+        String status = hostUpdater.statusText(remoteUpdateFallbackVersion);
+        remoteUpdateStatus.setText(status);
+        remoteUpdateStatus.setVisibility(status.isEmpty() ? GONE : VISIBLE);
+        remoteUpdateStatus.setTextColor(hostUpdater.stage() == RemoteHostUpdater.Stage.FAILED ? ui.red
+                : hostUpdater.stage() == RemoteHostUpdater.Stage.UP_TO_DATE ? ui.green : ui.secondary);
+    }
     private void renderVideoSettings(){
         if (videoFeedback != null) {
             String feedback = settings.feedback();
@@ -691,7 +1119,7 @@ final class SessionControls extends FrameLayout {
         for(int i=0;i<heading.getChildCount();i++)((TextView)heading.getChildAt(i)).setTextColor(ui.secondary);
         for(int i=0;i<4;i++)trafficRows[i]=trafficRow(body,names[i],trafficCells[i],i==3);
         ui.gap(body,10);ui.divider(body);ui.gap(body,10);
-        String[] titles={L10n.tr("帧率"),L10n.tr("分辨率"),L10n.tr("画面延时"),L10n.tr("连接延时（RTT）"),L10n.tr("连接方式"),L10n.tr("本端地址"),L10n.tr("对端地址"),L10n.tr("媒体加密"),L10n.tr("控制端"),L10n.tr("被控端"),L10n.tr("采集方式"),L10n.tr("被控端编码器"),L10n.tr("控制端解码器")};networkDetails=new TextView[titles.length];
+        String[] titles={L10n.tr("帧率"),L10n.tr("目标帧率"),L10n.tr("分辨率"),L10n.tr("画面延时"),L10n.tr("连接延时（RTT）"),L10n.tr("连接方式"),L10n.tr("本端地址"),L10n.tr("对端地址"),L10n.tr("媒体加密"),L10n.tr("控制端"),L10n.tr("被控端"),L10n.tr("采集方式"),L10n.tr("被控端编码器"),L10n.tr("控制端解码器")};networkDetails=new TextView[titles.length];
         for(int i=0;i<titles.length;i++){LinearLayout row=ui.row();
             boolean longValue=i>=LOCAL_ENDPOINT && i!=ENCRYPTION;
             TextView title=ui.text(titles[i],12,false);title.setTextColor(ui.secondary);row.addView(title,longValue?new LinearLayout.LayoutParams(-2,-2):new LinearLayout.LayoutParams(0,-2,1));
@@ -706,7 +1134,85 @@ final class SessionControls extends FrameLayout {
             if(i>0)layout.topMargin=ui.dp(7);
             body.addView(row,layout);
         }
+
+        p2pDiagSection = ui.column();
+        ui.gap(p2pDiagSection, 10);
+        ui.divider(p2pDiagSection);
+        ui.gap(p2pDiagSection, 8);
+        LinearLayout diagCard = ui.column();
+        diagCard.setBackground(ui.background(ui.dark ? ui.control : 0xFFF4F5F8, 8));
+        diagCard.setPadding(ui.dp(8), ui.dp(6), ui.dp(8), ui.dp(6));
+        natValue = ui.text("", 11, false);
+        natRow = diagRow(diagCard, "NAT", natValue, false);
+        punchValue = ui.text("", 11, false);
+        punchRow = diagRow(diagCard, L10n.tr("打洞"), punchValue, true);
+        firewallBadge = ui.text(L10n.tr("防火墙拦截"), 10, true);
+        firewallBadge.setTextColor(Color.WHITE);
+        firewallBadge.setBackground(ui.background(DANGER_FILL, 6));
+        firewallBadge.setPadding(ui.dp(6), ui.dp(2), ui.dp(6), ui.dp(2));
+        firewallBadge.setVisibility(GONE);
+        LinearLayout.LayoutParams fwLp = ui.size(-2, -2);
+        fwLp.leftMargin = ui.dp(6);
+        punchRow.addView(firewallBadge, fwLp);
+        portMapValue = ui.text("", 11, false);
+        portMapRow = diagRow(diagCard, L10n.tr("端口映射"), portMapValue, true);
+        degradeValue = ui.text("", 11, false);
+        degradeValue.setTextColor(ui.warning);
+        degradeRow = diagRow(diagCard, L10n.tr("自动降级"), degradeValue, true);
+        p2pDiagSection.addView(diagCard);
+        p2pDiagSection.setVisibility(GONE);
+        body.addView(p2pDiagSection);
+
+        routeSection = ui.column();
+        ui.gap(routeSection, 10);
+        ui.divider(routeSection);
+        ui.gap(routeSection, 8);
+        TextView routeTitle = ui.text(L10n.tr("网络路由"), 12, false);
+        routeTitle.setTextColor(ui.secondary);
+        routeSection.addView(routeTitle);
+        ui.gap(routeSection, 6);
+        LinearLayout routeRow = ui.row();
+        String[] routeLabels = {L10n.tr("自动"), L10n.tr("UDP 中继"), L10n.tr("TCP 中继"), L10n.tr("重打洞")};
+        Runnable[] routeActions = {
+                () -> actions.switchNetworkRoute(NativeSession.ROUTE_AUTO),
+                () -> actions.switchNetworkRoute(NativeSession.ROUTE_FORCE_RELAY_UDP),
+                () -> actions.switchNetworkRoute(NativeSession.ROUTE_FORCE_RELAY_TCP_TLS),
+                actions::restartP2pPunch
+        };
+        routeButtons = new TextView[4];
+        for (int i = 0; i < 4; i++) {
+            TextView btn = ui.action(routeLabels[i], ui.ink, routeActions[i]);
+            btn.setTextSize(11);
+            btn.setSingleLine();
+            btn.setAutoSizeTextTypeUniformWithConfiguration(8, 11, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+            btn.setMinHeight(ui.dp(32));
+            btn.setPadding(ui.dp(4), 0, ui.dp(4), 0);
+            btn.setBackground(ui.background(ui.dark ? ui.control : 0xFFF0F0F2, 7));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ui.dp(32), 1);
+            if (i > 0) lp.leftMargin = ui.dp(5);
+            routeRow.addView(btn, lp);
+            routeButtons[i] = btn;
+        }
+        routeSection.addView(routeRow);
+        routeSection.setVisibility(gameSession != null && !gameSession.isDirectSession() ? VISIBLE : GONE);
+        body.addView(routeSection);
         renderNetwork();
+    }
+    private LinearLayout diagRow(LinearLayout parent, String labelText, TextView valueView, boolean topGap) {
+        LinearLayout row = ui.row();
+        TextView label = ui.text(labelText, 11, false);
+        label.setTextColor(ui.secondary);
+        row.addView(label, new LinearLayout.LayoutParams(-2, -2));
+        valueView.setFontFeatureSettings("tnum");
+        valueView.setGravity(Gravity.END);
+        valueView.setMaxLines(2);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
+        lp.leftMargin = ui.dp(8);
+        row.addView(valueView, lp);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(-1, -2);
+        if (topGap) rowLp.topMargin = ui.dp(4);
+        parent.addView(row, rowLp);
+        return row;
     }
     private LinearLayout trafficRow(LinearLayout body,String title,TextView[] cells,boolean total){
         LinearLayout row=ui.row();row.setPadding(ui.dp(4),ui.dp(5),ui.dp(4),ui.dp(5));body.addView(row);if(total)row.setBackground(ui.background(ui.dark?ui.control:0x122E7ADB,5));
@@ -723,7 +1229,7 @@ final class SessionControls extends FrameLayout {
             String in=RemoteNetworkStatistics.bitrate(traffic==null?-1:traffic.inbound),out=RemoteNetworkStatistics.bitrate(traffic==null?-1:traffic.outbound),loss=RemoteNetworkStatistics.loss(traffic==null?Double.NaN:traffic.loss);
             trafficCells[i][0].setText(in);trafficCells[i][1].setText(out);trafficCells[i][2].setText(loss);trafficRows[i].setContentDescription(L10n.format("{0}，接收 {1}，发送 {2}，丢包率 {3}",names[i],in,out,loss));
         }
-        boolean direct=network.report!=null && network.report.mode==0
+        boolean direct = network.isDirect() && network.report != null
                 && !network.report.localEndpoint.isEmpty() && !network.report.remoteEndpoint.isEmpty();
         if(!direct) endpointsExpanded=false;
         View modeRow=(View)networkDetails[CONNECTION_MODE].getParent();
@@ -731,7 +1237,9 @@ final class SessionControls extends FrameLayout {
         modeRow.setFocusable(direct);
         String mode=network.mode();
         if(direct) mode+=endpointsExpanded?"  ▾":"  ▸";
-        String[] values={network.fps+" FPS",network.resolution(),RemoteNetworkStatistics.latency(network.latency),
+        String targetFps = settings != null && settings.appliedRequestId >= 0 && settings.applied.frameRate > 0
+                ? settings.applied.frameRate + " FPS" : "—";
+        String[] values={network.fps+" FPS",targetFps,network.resolution(),RemoteNetworkStatistics.latency(network.latency),
                 RemoteNetworkStatistics.latency(network.rtt),mode,direct?network.report.localEndpoint:"",
                 direct?network.report.remoteEndpoint:"",network.report==null?"—":network.report.srtp?L10n.tr("SRTP 已启用"):L10n.tr("未启用"),
                 "Android / "+BuildConfig.VERSION_NAME,network.host,network.captureMethod.isEmpty()?"—":network.captureMethod,
@@ -743,6 +1251,55 @@ final class SessionControls extends FrameLayout {
         networkDetails[CONNECTION_MODE].setTextColor(direct?ui.blue:ui.ink);
         networkDetails[ENCRYPTION].setTextColor(network.report!=null&&network.report.srtp?ui.green:ui.secondary);
         encryptionLock.setVisibility(network.report!=null&&network.report.srtp?VISIBLE:GONE);encryptionOpen.setVisibility(network.report!=null&&!network.report.srtp?VISIBLE:GONE);
+
+        boolean isDirectIpSession = gameSession != null && gameSession.isDirectSession();
+        if (p2pDiagSection != null) {
+            RemoteNetworkStatistics.Report rep = network.report;
+            boolean showDiag = !isDirectIpSession && rep != null && rep.hasP2pDiagnostics();
+            p2pDiagSection.setVisibility(showDiag ? VISIBLE : GONE);
+            if (showDiag) {
+                String nat = rep.natSummary();
+                natRow.setVisibility(nat.isEmpty() ? GONE : VISIBLE);
+                if (!nat.isEmpty()) natValue.setText(nat);
+                String punch = rep.punchSummary();
+                boolean showPunch = !punch.isEmpty() || rep.punchFirewallBlocked;
+                punchRow.setVisibility(showPunch ? VISIBLE : GONE);
+                if (showPunch) {
+                    punchValue.setText(punch);
+                    firewallBadge.setVisibility(rep.punchFirewallBlocked ? VISIBLE : GONE);
+                }
+                String portMap = rep.portMappingSummary();
+                portMapRow.setVisibility(portMap.isEmpty() ? GONE : VISIBLE);
+                if (!portMap.isEmpty()) portMapValue.setText(portMap);
+                String degrade = rep.degradeSummary();
+                degradeRow.setVisibility(degrade.isEmpty() ? GONE : VISIBLE);
+                if (!degrade.isEmpty()) degradeValue.setText(degrade);
+                boolean firstVisible = true;
+                for (LinearLayout diagItem : new LinearLayout[] { natRow, punchRow, portMapRow, degradeRow }) {
+                    if (diagItem.getVisibility() != VISIBLE) continue;
+                    LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) diagItem.getLayoutParams();
+                    int margin = firstVisible ? 0 : ui.dp(4);
+                    if (lp.topMargin != margin) {
+                        lp.topMargin = margin;
+                        diagItem.setLayoutParams(lp);
+                    }
+                    firstVisible = false;
+                }
+            }
+        }
+        if (routeSection != null && routeButtons != null) {
+            routeSection.setVisibility(gameSession != null && !isDirectIpSession ? VISIBLE : GONE);
+            int pref = network.report != null ? network.report.routePreference : NativeSession.ROUTE_AUTO;
+            int activeIdx = pref == NativeSession.ROUTE_FORCE_RELAY_UDP ? 1
+                    : pref == NativeSession.ROUTE_FORCE_RELAY_TCP_TLS ? 2 : 0;
+            for (int i = 0; i < 3; i++) {
+                boolean selected = i == activeIdx;
+                routeButtons[i].setSelected(selected);
+                routeButtons[i].setBackground(ui.background(
+                        selected ? ui.accentSurface : (ui.dark ? ui.control : 0xFFF0F0F2), 7));
+                routeButtons[i].setTextColor(selected ? ui.blue : ui.ink);
+            }
+        }
     }
     private View pointerLockIcon(MobileUi.Icon body, boolean pinned) {
         FrameLayout icon = new FrameLayout(getContext());
@@ -910,6 +1467,7 @@ final class SessionControls extends FrameLayout {
         positionMenu();
         positionMouse();
         positionPrivacyNotice();
+        positionTopBanners();
     }
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);

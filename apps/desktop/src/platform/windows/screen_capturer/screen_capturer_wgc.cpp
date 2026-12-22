@@ -1083,6 +1083,23 @@ int ScreenCapturerWgc::StopOnWorker() {
     session.running_ = false;
   }
 
+  {
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    cached_monitor_ = -1;
+    cached_frame_is_native_ = false;
+    if (nv12_frame_) {
+      delete[] nv12_frame_;
+      nv12_frame_ = nullptr;
+      nv12_buffer_size_ = 0;
+      nv12_width_ = 0;
+      nv12_height_ = 0;
+    }
+    if (nv12_frame_scaled_) {
+      delete[] nv12_frame_scaled_;
+      nv12_frame_scaled_ = nullptr;
+    }
+  }
+
   return 0;
 }
 

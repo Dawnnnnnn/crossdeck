@@ -26,6 +26,9 @@ inline constexpr int kMinRemoteAppCoord = -32768;
 inline constexpr int kMaxRemoteAppCoord = 32768;
 inline constexpr int kMaxRemoteAppDimension = 16384;
 inline constexpr int kMaxRemoteAppSlot = 15;
+inline constexpr int kDefaultRemoteAppMaxSlots = 4;
+inline constexpr int kMinRemoteAppResizeWidth = 120;
+inline constexpr int kMinRemoteAppResizeHeight = 80;
 
 struct RemoteAppRect {
   int left = 0;
@@ -111,6 +114,7 @@ enum class RemoteAppAction {
   CloseWindow,
   WindowList,
   WindowState,
+  ResizeWindow,
 };
 
 struct RemoteAppMessage {
@@ -119,6 +123,9 @@ struct RemoteAppMessage {
   uint32_t request_id = 0;
   int slot = 0;
   uint64_t window_id = 0;
+  int width = 0;
+  int height = 0;
+  bool exit_all = false;
   std::vector<RemoteAppWindowInfo> windows;
   RemoteAppState state{};
   bool accepted = true;
@@ -127,9 +134,10 @@ struct RemoteAppMessage {
   bool operator==(const RemoteAppMessage& other) const {
     return version == other.version && action == other.action &&
            request_id == other.request_id && slot == other.slot &&
-           window_id == other.window_id && windows == other.windows &&
-           state == other.state && accepted == other.accepted &&
-           error == other.error;
+           window_id == other.window_id && width == other.width &&
+           height == other.height && exit_all == other.exit_all &&
+           windows == other.windows && state == other.state &&
+           accepted == other.accepted && error == other.error;
   }
   bool operator!=(const RemoteAppMessage& other) const {
     return !(*this == other);
@@ -164,7 +172,8 @@ RemoteAppMessage MakeListWindowsRequest(uint32_t request_id = 0, int slot = 0);
 RemoteAppMessage MakeSelectWindowRequest(uint64_t window_id,
                                          uint32_t request_id = 0, int slot = 0);
 RemoteAppMessage MakeExitRemoteAppRequest(uint32_t request_id = 0,
-                                          int slot = 0);
+                                          int slot = 0,
+                                          bool exit_all = false);
 RemoteAppMessage MakeRestoreWindowRequest(uint64_t window_id,
                                           uint32_t request_id = 0,
                                           int slot = 0);
@@ -172,6 +181,9 @@ RemoteAppMessage MakeFocusWindowRequest(uint64_t window_id,
                                         uint32_t request_id = 0, int slot = 0);
 RemoteAppMessage MakeCloseWindowRequest(uint64_t window_id,
                                         uint32_t request_id = 0, int slot = 0);
+RemoteAppMessage MakeResizeWindowRequest(uint64_t window_id, int width,
+                                         int height, uint32_t request_id = 0,
+                                         int slot = 0);
 RemoteAppMessage MakeWindowListResponse(std::vector<RemoteAppWindowInfo> windows,
                                         uint32_t request_id = 0, int slot = 0,
                                         bool accepted = true,

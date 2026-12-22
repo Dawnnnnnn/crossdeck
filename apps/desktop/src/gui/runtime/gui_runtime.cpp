@@ -105,6 +105,9 @@ GuiRuntime::~GuiRuntime() {
   transfers_.Shutdown();
   WaitForSessionCleanup();
   port_forward_.Shutdown();
+  if (host_microphone_audio_acquired_.exchange(false)) {
+    devices_.ReleaseAudioSubsystem();
+  }
 #ifdef _WIN32
   if (adaptive_display_matcher_) {
     adaptive_display_matcher_->Restore();
@@ -171,27 +174,34 @@ bool GuiRuntime::RequestRemoteAppList(const std::string& remote_id) {
 }
 
 bool GuiRuntime::SelectRemoteAppWindow(const std::string& remote_id,
-                                       uint64_t window_id) {
-  return remote_app_.SelectWindow(remote_id, window_id);
+                                       uint64_t window_id, int slot) {
+  return remote_app_.SelectWindow(remote_id, window_id, slot);
 }
 
-bool GuiRuntime::ExitRemoteApp(const std::string& remote_id) {
-  return remote_app_.ExitRemoteApp(remote_id);
+bool GuiRuntime::ExitRemoteApp(const std::string& remote_id, int slot,
+                               bool exit_all) {
+  return remote_app_.ExitRemoteApp(remote_id, slot, exit_all);
 }
 
 bool GuiRuntime::RestoreRemoteAppWindow(const std::string& remote_id,
-                                        uint64_t window_id) {
-  return remote_app_.RestoreWindow(remote_id, window_id);
+                                        uint64_t window_id, int slot) {
+  return remote_app_.RestoreWindow(remote_id, window_id, slot);
 }
 
 bool GuiRuntime::FocusRemoteAppWindow(const std::string& remote_id,
-                                      uint64_t window_id) {
-  return remote_app_.FocusWindow(remote_id, window_id);
+                                      uint64_t window_id, int slot) {
+  return remote_app_.FocusWindow(remote_id, window_id, slot);
 }
 
 bool GuiRuntime::CloseRemoteAppWindow(const std::string& remote_id,
-                                      uint64_t window_id) {
-  return remote_app_.CloseWindow(remote_id, window_id);
+                                      uint64_t window_id, int slot) {
+  return remote_app_.CloseWindow(remote_id, window_id, slot);
+}
+
+bool GuiRuntime::ResizeRemoteAppWindow(const std::string& remote_id,
+                                       uint64_t window_id, int width,
+                                       int height, int slot) {
+  return remote_app_.ResizeWindow(remote_id, window_id, width, height, slot);
 }
 
 RemoteAppSnapshot GuiRuntime::GetRemoteAppSnapshot(
@@ -204,13 +214,77 @@ bool GuiRuntime::IsRemoteAppSupported(const std::string& remote_id) const {
 }
 
 bool GuiRuntime::IsRemoteAppActive(const std::string& remote_id) const {
-  return remote_app_.GetSnapshot(remote_id).active;
+  const auto snap = remote_app_.GetSnapshot(remote_id);
+  return snap.any_active || snap.active;
 }
 
 bool GuiRuntime::RemapCursorStateForController(
     const std::string& remote_id, const std::vector<DisplayInfo>& displays,
-    CursorState* state) const {
-  return remote_app_.RemapCursorStateForController(remote_id, displays, state);
+    CursorState* state, int* out_remote_app_slot) const {
+  return remote_app_.RemapCursorStateForController(remote_id, displays, state,
+                                                   out_remote_app_slot);
+}
+
+void GuiRuntime::QueueMicrophoneRequest(const std::string& id,
+                                        PeerEventHandler* source,
+                                        MicrophoneControl request) {
+  if (unattended_host_ || id.empty() || !source) return;
+  auto events = ControllerEvents(id);
+  if (!events || events.get() != source) return;
+  std::lock_guard lock(pending_microphone_requests_mutex_);
+  constexpr size_t kMaxPendingMicrophoneRequests = 64;
+  if (pending_microphone_requests_.size() >= kMaxPendingMicrophoneRequests) {
+    pending_microphone_requests_.pop_front();
+  }
+  pending_microphone_requests_.push_back({id, events, request});
+}
+
+void GuiRuntime::FlushPendingMicrophoneRequests() {
+  std::deque<PendingMicrophoneRequest> batch;
+  {
+    std::lock_guard lock(pending_microphone_requests_mutex_);
+    batch.swap(pending_microphone_requests_);
+  }
+  for (auto& item : batch) {
+    auto source = item.source.lock();
+    if (!source) continue;
+    if (item.request.state != MicrophoneState::off) {
+      EnsureHostMicrophoneAudioSubsystem();
+    }
+    HandleMicrophoneRequest(item.remote_id, source.get(), item.request);
+    ReleaseHostMicrophoneAudioSubsystemIfIdle();
+  }
+}
+
+void GuiRuntime::ClearPendingMicrophoneRequests(const std::string& id) {
+  if (id.empty()) return;
+  std::lock_guard lock(pending_microphone_requests_mutex_);
+  std::erase_if(pending_microphone_requests_,
+                [&](const PendingMicrophoneRequest& item) {
+                  return item.remote_id == id;
+                });
+}
+
+void GuiRuntime::EnsureHostMicrophoneAudioSubsystem() {
+  if (!host_microphone_audio_acquired_.exchange(true)) {
+    if (!devices_.AcquireAudioSubsystem()) {
+      host_microphone_audio_acquired_.store(false);
+    }
+  }
+}
+
+void GuiRuntime::ReleaseHostMicrophoneAudioSubsystemIfIdle() {
+  bool idle = false;
+  {
+    std::lock_guard lock(incoming_microphone_mutex_);
+    idle = incoming_microphone_controller_.empty();
+#ifdef _WIN32
+    idle = idle && !pending_microphone_.has_value() && !vb_cable_job_.valid();
+#endif
+  }
+  if (idle && host_microphone_audio_acquired_.exchange(false)) {
+    devices_.ReleaseAudioSubsystem();
+  }
 }
 
 void GuiRuntime::TickRemoteApp() { remote_app_.TickHost(); }
@@ -545,6 +619,7 @@ void GuiRuntime::SendRemoteInput(RemoteAction action, float wheel_delta, bool pr
       scaled.type = ControlType::mouse;
       scaled.m = action.m;
       scaled.mouse_display = action.mouse_display;
+      scaled.remote_app_slot = action.remote_app_slot;
       scaled.m.s = precise ? 0 : amount;
       scaled.m.wheel_delta = precise ? amount : 0;
       message = scaled.to_json();
@@ -641,6 +716,7 @@ void GuiRuntime::SendRemoteInput(RemoteAction action, float wheel_delta, bool pr
       state.x = action.m.x;
       state.y = action.m.y;
       state.position_valid = true;
+      props->remote_cursor_remote_app_slot_ = action.remote_app_slot;
     }
   }
 }
@@ -1060,9 +1136,9 @@ int GuiRuntime::CreateConnectionPeer() {
 #endif
 
     // An incoming connection snapshots the stream names as soon as signaling
-    // starts. Register them before Init can deliver the first join.
-    devices_.EnsureCaptureReady();
-    RegisterStreams(peer_, std::max<size_t>(1, devices_.display_info_list().size()));
+    // starts. Enumerate displays without instantiating heavy capture backends.
+    const auto lightweight_displays = devices_.EnumerateDisplaysLightweight();
+    RegisterStreams(peer_, (std::max)(size_t{1}, lightweight_displays.size()));
     MiniRtcAddDataStream(peer_, web_clipboard::kStream, true);
     MiniRtcSetDiagnosticDirectory(peer_, DiagnosticDirectory().c_str());
     const auto announcement_cache = path_manager_->GetCachePath() / "announcement_catalog";

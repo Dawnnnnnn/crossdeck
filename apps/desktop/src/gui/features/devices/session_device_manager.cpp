@@ -3,6 +3,10 @@
 #include <SDL3/SDL_audio.h>
 #include <SDL3/SDL_error.h>
 #include <SDL3/SDL_hints.h>
+#ifndef __OHOS__
+#include <SDL3/SDL_init.h>
+#include <SDL3/SDL_video.h>
+#endif
 #include <SDL3/SDL_timer.h>
 
 #include <display_stream_id.h>
@@ -36,8 +40,10 @@
 #include "platform/windows/input/mouse/mouse_controller.h"
 #include "platform/windows/input/windows_input_injector.h"
 #include "platform/windows/privacy/privacy_display_off.h"
+#include "platform/windows/screen_capturer/display_label.h"
 #include "platform/windows/screen_capturer/screen_capturer_win.h"
 #include "platform/windows/service/interactive_desktop.h"
+#include "platform/windows/windows_thread_dpi.h"
 #include "service_host.h"
 #include "session_helper_shared.h"
 #endif
@@ -64,6 +70,73 @@ constexpr auto kFrameDeadlineTolerance = std::chrono::milliseconds(1);
 #if defined(_WIN32) || defined(__OHOS__) || defined(__APPLE__)
 constexpr auto kKeyboardCaptureRetryDelay = std::chrono::seconds(1);
 #endif
+
+#ifdef _WIN32
+BOOL CALLBACK CollectLightweightDisplayProc(HMONITOR monitor, HDC, LPRECT,
+                                            LPARAM context) {
+  auto* displays = reinterpret_cast<std::vector<DisplayInfo>*>(context);
+  MONITORINFOEXW info{};
+  info.cbSize = sizeof(info);
+  if (!GetMonitorInfoW(monitor, &info)) {
+    return TRUE;
+  }
+  const bool primary = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
+  std::string name = GetDisplayLabel(info.szDevice);
+  DisplayInfo entry(static_cast<void*>(monitor), std::move(name), primary,
+                    info.rcMonitor.left, info.rcMonitor.top,
+                    info.rcMonitor.right, info.rcMonitor.bottom);
+  if (primary) {
+    displays->insert(displays->begin(), std::move(entry));
+  } else {
+    displays->push_back(std::move(entry));
+  }
+  return TRUE;
+}
+#endif
+
+std::vector<DisplayInfo> QueryOsDisplaysLightweight() {
+  std::vector<DisplayInfo> displays;
+#if defined(_WIN32)
+  ScopedWindowsPhysicalCoordinates physical_coordinates;
+  if (!EnumDisplayMonitors(nullptr, nullptr, CollectLightweightDisplayProc,
+                           reinterpret_cast<LPARAM>(&displays))) {
+    displays.clear();
+  }
+#elif !defined(__OHOS__)
+  int count = 0;
+  SDL_DisplayID* ids = SDL_GetDisplays(&count);
+  const SDL_DisplayID primary_id = SDL_GetPrimaryDisplay();
+  if (ids && count > 0) {
+    displays.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+      SDL_Rect bounds{};
+      if (!SDL_GetDisplayBounds(ids[i], &bounds) ||
+          bounds.w <= 0 || bounds.h <= 0) {
+        continue;
+      }
+      const char* raw_name = SDL_GetDisplayName(ids[i]);
+      std::string name = (raw_name && raw_name[0] != '\0')
+                             ? std::string(raw_name)
+                             : ("Display" + std::to_string(i + 1));
+      const bool is_primary =
+          (primary_id != 0) ? (ids[i] == primary_id) : (i == 0);
+      DisplayInfo entry(
+          reinterpret_cast<void*>(static_cast<uintptr_t>(ids[i])),
+          std::move(name), is_primary, bounds.x, bounds.y,
+          bounds.x + bounds.w, bounds.y + bounds.h);
+      if (is_primary) {
+        displays.insert(displays.begin(), std::move(entry));
+      } else {
+        displays.push_back(std::move(entry));
+      }
+    }
+  }
+  if (ids) {
+    SDL_free(ids);
+  }
+#endif
+  return displays;
+}
 
 } // namespace
 
@@ -272,6 +345,30 @@ void SessionDeviceManager::Initialize() {
 
 int SessionDeviceManager::EnsureCaptureReady() {
   return screen_capturer_ ? 0 : InitializeScreenCapturer();
+}
+
+std::vector<DisplayInfo> SessionDeviceManager::EnumerateDisplaysLightweight() {
+  if (screen_capturer_) {
+    auto cached = display_info_list();
+    if (!cached.empty()) {
+      return cached;
+    }
+    auto from_capturer = screen_capturer_->GetDisplayInfoList();
+    if (!from_capturer.empty()) {
+      registered_display_stream_count_.store(from_capturer.size(),
+                                             std::memory_order_relaxed);
+      SetDisplayInfoList(from_capturer);
+    }
+    return from_capturer;
+  }
+
+  auto displays = QueryOsDisplaysLightweight();
+  if (!displays.empty()) {
+    registered_display_stream_count_.store(displays.size(),
+                                           std::memory_order_relaxed);
+    SetDisplayInfoList(displays);
+  }
+  return displays;
 }
 
 int SessionDeviceManager::InitializeScreenCapturer() {
@@ -918,12 +1015,59 @@ int SessionDeviceManager::StopKeyboardCapturer() {
   return 0;
 }
 
+bool SessionDeviceManager::AcquireAudioSubsystem() {
+#ifdef __OHOS__
+  return true;
+#else
+  std::lock_guard<std::mutex> lock(audio_subsystem_mutex_);
+  if (audio_subsystem_refcount_ == 0) {
+    const bool already_init =
+        (SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) != 0;
+    if (!already_init) {
+      if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        LOG_ERROR("Failed to initialize SDL audio subsystem: {}",
+                  SDL_GetError());
+        return false;
+      }
+      audio_subsystem_owned_ = true;
+      LOG_INFO("SDL audio subsystem initialized on demand");
+    } else {
+      audio_subsystem_owned_ = false;
+    }
+  }
+  ++audio_subsystem_refcount_;
+  return true;
+#endif
+}
+
+void SessionDeviceManager::ReleaseAudioSubsystem() {
+#ifndef __OHOS__
+  std::lock_guard<std::mutex> lock(audio_subsystem_mutex_);
+  if (audio_subsystem_refcount_ == 0) {
+    return;
+  }
+  --audio_subsystem_refcount_;
+  if (audio_subsystem_refcount_ == 0 && audio_subsystem_owned_) {
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    audio_subsystem_owned_ = false;
+    LOG_INFO("SDL audio subsystem released");
+  }
+#endif
+}
+
 int SessionDeviceManager::InitializeAudioOutput() {
   if (output_device_) return 0;
   const auto now = std::chrono::steady_clock::now();
   if (now < next_audio_output_retry_) return -1;
   // A missing/unavailable playback device must not be reopened for every frame.
   next_audio_output_retry_ = now + std::chrono::seconds(1);
+
+  if (!audio_output_holds_subsystem_) {
+    if (!AcquireAudioSubsystem()) {
+      return -1;
+    }
+    audio_output_holds_subsystem_ = true;
+  }
 
   SDL_AudioSpec desired_out{};
   desired_out.freq = 48000;
@@ -954,6 +1098,10 @@ int SessionDeviceManager::InitializeAudioOutput() {
     // Capture and playback share SDL's audio subsystem. Retry playback on
     // its own schedule without invalidating an active recording stream.
     LOG_ERROR("Failed to open output stream: {}", SDL_GetError());
+    if (audio_output_holds_subsystem_) {
+      audio_output_holds_subsystem_ = false;
+      ReleaseAudioSubsystem();
+    }
     return -1;
   }
 
@@ -993,6 +1141,10 @@ int SessionDeviceManager::DestroyAudioOutput() {
   if (output_device_) {
     SDL_CloseAudioDevice(output_device_);
     output_device_ = 0;
+  }
+  if (audio_output_holds_subsystem_) {
+    audio_output_holds_subsystem_ = false;
+    ReleaseAudioSubsystem();
   }
   return 0;
 }
@@ -1097,6 +1249,22 @@ void SessionDeviceManager::RefreshIdleDisplays() {
     recreate_peer = owner_.peer_ && count != registered_display_stream_count_.load();
     return !recreate_peer || owner_.peer_events_->StopAcceptingIfIdle();
   };
+  if (!screen_capturer_) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next_lightweight_display_probe_) return;
+    next_lightweight_display_probe_ = now + std::chrono::seconds(2);
+    auto displays = QueryOsDisplaysLightweight();
+    if (displays.empty() || displays == display_info_list() ||
+        !accept(displays.size())) {
+      return;
+    }
+    SetDisplayInfoList(std::move(displays));
+    registered_display_stream_count_ = display_count;
+    owner_.selected_display_ = 0;
+    admission.unlock();
+    if (recreate_peer) owner_.CloseConnectionPeer();
+    return;
+  }
   if (!screen_capturer_->RefreshIdleDisplays(accept)) return;
   SyncDisplayInfo();
   registered_display_stream_count_ = display_count;
@@ -1244,7 +1412,8 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
 #if defined(__linux__) && !defined(__OHOS__)
   const bool share_was_ended = WaylandShareEnded();
   auto* linux_capture = static_cast<ScreenCapturerLinux*>(screen_capturer_);
-  if (owner_.screen_capturer_is_started_ && linux_capture->WaylandWorkerExited()) {
+  if (owner_.screen_capturer_is_started_ && linux_capture &&
+      linux_capture->WaylandWorkerExited()) {
     if (!TryDetachEndedWaylandPointer()) return;
     StopScreenCapturer();
     SyncDisplayInfo();
@@ -1258,7 +1427,7 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
       (newest_epoch > wayland_failed_epoch_ && !owner_.mouse_controller_is_started_);
   // Preserve a running Wayland portal across reconnects.
   capture_needed = capture_needed || (owner_.screen_capturer_is_started_ &&
-      linux_capture->UsesWaylandPortal());
+      linux_capture && linux_capture->UsesWaylandPortal());
 #endif
   if (screen_capturer_) {
     const bool want_444 =
@@ -1293,11 +1462,12 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
   } else if ((!capture_needed || capture_stop_pending_) && owner_.screen_capturer_is_started_) {
     if (StopScreenCapturer() == 0) owner_.privacy_.IdleCaptureStopped();
   }
-  if (!capture_needed && !owner_.screen_capturer_is_started_ && screen_capturer_)
+  if (!capture_needed && !owner_.screen_capturer_is_started_)
     RefreshIdleDisplays();
   if (!capture_needed) next_capture_start_retry_ = {};
-  capture_method_.store(owner_.screen_capturer_is_started_ && !capture_stop_pending_
-                            ? screen_capturer_->CaptureMethod() : "");
+  capture_method_.store(
+      owner_.screen_capturer_is_started_ && !capture_stop_pending_ && screen_capturer_
+          ? screen_capturer_->CaptureMethod() : "");
 
 #if defined(__linux__) && !defined(__OHOS__)
   if (share_was_ended != WaylandShareEnded()) {
@@ -1363,7 +1533,8 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
   const bool publish_display = owner_.display_publication_pending_ &&
                                !owner_.WaitingForPrivacyDisplay();
 #endif
-  if (owner_.screen_capturer_is_started_ && !capture_stop_pending_ && SyncDisplayInfo()) {
+  if (owner_.screen_capturer_is_started_ && !capture_stop_pending_ &&
+      screen_capturer_ && SyncDisplayInfo()) {
 #if defined(_WIN32) || defined(__OHOS__) || defined(__linux__)
     std::unique_lock captures_lock(display_captures_mutex_, std::try_to_lock);
     const int active_display = captures_lock ? screen_capturer_->GetCurrentMonitorIndex() : -1;
@@ -1703,6 +1874,7 @@ void SessionDeviceManager::DestroyDevices() {
   capture_stop_pending_ = false;
   owner_.screen_capturer_is_started_ = false;
   screen_sharing_power_.Reset();
+  DestroyAudioOutput();
   speaker_capture_.Shutdown();
   StopMouseController(true);
   if (screen_capturer_) {

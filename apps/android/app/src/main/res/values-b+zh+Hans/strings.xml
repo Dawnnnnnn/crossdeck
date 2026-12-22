@@ -606,4 +606,110 @@
     <string name="text_595d7f6281217a39" formatted="false">"被控端静音"</string>
     <string name="text_3181f396575483c5" formatted="false">"被控端当前不支持控制外放声音"</string>
     <string name="text_1d7d54645c557c28" formatted="false">"切换被控端外放声音失败"</string>
+    <string name="text_047aff92b8beda5c" formatted="false">"远端 macOS 已锁屏"</string>
+    <string name="text_0de6073cce5855e2" formatted="false">"远端 Linux 已锁屏"</string>
+    <string name="text_62c925178b3b7baf" formatted="false">"macOS 账号密码"</string>
+    <string name="text_f9bf576fbff3cb82" formatted="false">"Linux 账号密码"</string>
+    <string name="text_1bb6aaaad8fea2bc" formatted="false">"确认使用已填写的密码解锁此 macOS 账号"</string>
+    <string name="text_c3d022f9b4a5b300" formatted="false">"确认使用已填写的密码解锁此 Linux 账号"</string>
+    <string name="text_ae0c098b7ced1f9c" formatted="false">"macOS 拒绝了密码，请在远端登录界面重试。"</string>
+    <string name="text_305fcbca44f894a1" formatted="false">"Linux 拒绝了密码，请在远端登录界面重试。"</string>
+    <string name="text_4932e171edaff2d1" formatted="false">"无法提交 macOS 密码。"</string>
+    <string name="text_99c6a13d87bcdc33" formatted="false">"无法提交 Linux 密码。"</string>
+    <string name="text_d302319202b09dd2" formatted="false">"锁定远端"</string>
+    <string name="text_01be8dc9050e952b" formatted="false">"发送 Ctrl+Alt+Del"</string>
+    <string name="text_18a8c49e320a5a38" formatted="false">"LAN 直连"</string>
+    <string name="text_58fe5c5814ff6292" formatted="false">"虚拟内网直连"</string>
+    <string name="text_473289db16cd0531" formatted="false">"IPv6 直连"</string>
+    <string name="text_db07f4cdf8fcd89e" formatted="false">"IPv6 直连 (TCP)"</string>
+    <string name="text_fa12d8848d98cb34" formatted="false">"公网直连"</string>
+    <string name="text_f7e20f290fd0d2e5" formatted="false">"公网直连 (IP)"</string>
+    <string name="text_c4212d577fbb77e6" formatted="false">"公网直连 (TCP)"</string>
+    <string name="text_4b64ab7a96263ffa" formatted="false">"UDP 中继"</string>
+    <string name="text_806ee289bd42cd4a" formatted="false">"TCP 中继"</string>
+    <string name="text_02df7b8b0b05ba6d" formatted="false">"TLS 中继"</string>
+    <string name="text_b17f4ac1e2106058" formatted="false">"中继 (对端)"</string>
+    <string name="text_715ce81251a45319" formatted="false">"中继"</string>
+    <string name="text_7eb336e42cb5076b" formatted="false">"自动"</string>
+    <string name="text_aaddfc2983ceeb6f" formatted="false">"目标帧率"</string>
+    <string name="text_c77c3bc90fa721f4" formatted="false">"游戏手柄透传"</string>
+    <string name="text_f680924d90ae397c" formatted="false">"手柄震动反馈"</string>
+    <string name="text_d3524db15c26ee38" formatted="false">"已连接 {0} 个手柄"</string>
+    <string name="text_9c39b3b8bcc95cd2" formatted="false">"未检测到本地手柄"</string>
+    <string name="text_80cb751aeffb0af7" formatted="false">"当前为仅观看模式，游戏手柄输入已暂停。"</string>
+    <string name="text_d1fc88e48689abcb" formatted="false">"被控端未安装 ViGEmBus 虚拟手柄驱动，请在被控端安装开源 ViGEmBus 驱动后重试。"</string>
+    <string name="text_a09518327ab5a045" formatted="false">"被控端缺少 /dev/uinput 写权限，请在被控端配置 uinput 权限后重试。"</string>
+    <string name="text_2c548a4e790a1514" formatted="false">"当前被控端系统暂不支持虚拟游戏手柄注入。"</string>
+    <string name="text_7e868fd793a5c088" formatted="false">"当前被控端版本暂不支持游戏手柄透传。"</string>
+    <string name="text_4416e6921816ce02" formatted="false">"缩放比例 (DPI)"</string>
+    <string name="text_1452deafc6d96546" formatted="false">"推荐"</string>
+    <string name="text_d97bf7258d51089e" formatted="false">"正在应用缩放比例…"</string>
+    <string name="text_4dee8d808a3a979f" formatted="false">"远端处于锁屏或非活动桌面，无法修改缩放比例。"</string>
+    <string name="text_2ae31d5c7ee8ec96" formatted="false">"远端已启用自定义缩放，无法自动调节。"</string>
+    <string name="text_a47894e4f38d6901" formatted="false">"切换缩放比例失败，请重试。"</string>
+    <string name="text_030e28ea3c0b83b9" formatted="false">"远程升级被控端"</string>
+    <string name="text_deb09a0f686f5700" formatted="false">"检查被控端更新"</string>
+    <string name="text_deeb6fc329e07cf2" formatted="false">"立即远程升级"</string>
+    <string name="text_cd7385e86793d070" formatted="false">"确认远程升级被控端"</string>
+    <string name="text_d107bae3c1bb4f82" formatted="false">"开始升级"</string>
+    <string name="text_e56402ddd85020a5" formatted="false">"取消重连"</string>
+    <string name="text_658d3f692b7a4934" formatted="false">"正在检查被控端可用更新…"</string>
+    <string name="text_84e3495a6a992c7c" formatted="false">"被控端已是最新版本 (v{0})。"</string>
+    <string name="text_af16c3caac3a32cb" formatted="false">"被控端已是最新版本。"</string>
+    <string name="text_9d8c25d46dd41088" formatted="false">"升级至 v{0}"</string>
+    <string name="text_a9f2f936df102503" formatted="false">"发现新版本 v{0}，点击即可开始升级。"</string>
+    <string name="text_baddea56732b569e" formatted="false">"发现可用新版本，点击即可开始升级。"</string>
+    <string name="text_4a36c2b80ba01733" formatted="false">"下载中 {0}%"</string>
+    <string name="text_bdce01a89534a0b8" formatted="false">"正在下载被控端更新包… {0}%"</string>
+    <string name="text_30bfc354f6729ead" formatted="false">"正在验签…"</string>
+    <string name="text_d98dd8280742df20" formatted="false">"正在校验更新包签名与完整性…"</string>
+    <string name="text_03a68e6a7a5a7aaf" formatted="false">"等待远端授权"</string>
+    <string name="text_cd9716a779e2f9a9" formatted="false">"更新包已验签就绪，请在远端桌面确认系统管理员授权以继续安装。"</string>
+    <string name="text_fc08f57a54c06c12" formatted="false">"正在安装…"</string>
+    <string name="text_1c9c86912a19c74b" formatted="false">"被控端正在静默安装更新…"</string>
+    <string name="text_97f48cbf73984790" formatted="false">"正在重启…"</string>
+    <string name="text_90c5a85fdf95eaca" formatted="false">"被控端正在升级并重启，等待自动重连…"</string>
+    <string name="text_4d89534be8d27cb9" formatted="false">"被控端正在升级并重启，等待自动重连… ({0}s)"</string>
+    <string name="text_356929aea5e770a6" formatted="false">"重试远程升级"</string>
+    <string name="text_afc25a9750333a61" formatted="false">"被控端已禁止远程升级。"</string>
+    <string name="text_c919fd54e6c39b31" formatted="false">"绿色便携版暂不支持远程自动升级。"</string>
+    <string name="text_6a24e526a7d5263f" formatted="false">"无图形授权环境暂不支持远程升级。"</string>
+    <string name="text_a05e1547e32266a5" formatted="false">"被控端已有升级任务正在进行中。"</string>
+    <string name="text_098d3764a98ff094" formatted="false">"远程升级失败：{0}"</string>
+    <string name="text_84d35234c55f4281" formatted="false">"远程升级失败，请稍后重试。"</string>
+    <string name="text_9c02a1cc73574815" formatted="false">"支持后台静默升级并自动重连。"</string>
+    <string name="text_f93d570cbd8cdbd9" formatted="false">"支持后台下载验签，安装时需远端授权。"</string>
+    <string name="text_413db14d74943b7a" formatted="false">"将把被控端升级至 v{0}。"</string>
+    <string name="text_7438043189143d7b" formatted="false">"将把被控端升级至官方最新签名版本。"</string>
+    <string name="text_f43e8868bf6a168a" formatted="false">"被控端支持后台静默升级，安装完成后将自动重启，控制端会自动重连。"</string>
+    <string name="text_cc9b6cf24f5ff7eb" formatted="false">"被控端将先在后台下载并验签更新包，安装时需要在远端桌面确认系统管理员授权。"</string>
+    <string name="text_da17698405f721f8" formatted="false">"等待被控端重启超时，请稍后手动重连。"</string>
+    <string name="text_d27fa961ca7fe1fa" formatted="false">"被控端已成功升级至 v{0}！"</string>
+    <string name="text_6147b0c3c1f3410c" formatted="false">"已重新连接，被控端当前版本仍为 v{0}。"</string>
+    <string name="text_ffb5c14f295b6b88" formatted="false">"已重新连接至被控端。"</string>
+    <string name="text_871251acbfa22829" formatted="false">"自动匹配本机分辨率"</string>
+    <string name="text_422285e8677763ff" formatted="false">"当前被控端版本不支持自动匹配分辨率。"</string>
+    <string name="text_8776eb9ecfd78720" formatted="false">"未能切换到本机分辨率，已保留当前分辨率。"</string>
+    <string name="text_aadeef86dbf29b9e" formatted="false">"已通过虚拟屏匹配本机分辨率，断开后自动恢复。"</string>
+    <string name="text_ea81fd9ed3ccec7f" formatted="false">"物理屏不支持时按需使用虚拟屏，断开自动恢复。"</string>
+    <string name="text_b4a2900945e66e5c" formatted="false">"视频编码格式"</string>
+    <string name="text_45e7ab36bfde0c1f" formatted="false">"导出诊断日志"</string>
+    <string name="text_62731d95bc805803" formatted="false">"正在导出…"</string>
+    <string name="text_b843e0b637037234" formatted="false">"将 CrossDeck、MiniRTC 日志和基本版本信息保存为 ZIP 文件。"</string>
+    <string name="text_b314ac5278970bdd" formatted="false">"诊断日志已导出，请将 ZIP 附到 GitHub Issue。"</string>
+    <string name="text_3c59357820e4db09" formatted="false">"日志文件过大，无法导出。"</string>
+    <string name="text_976b015a13541795" formatted="false">"没有找到可导出的日志。"</string>
+    <string name="text_186671e8dbefec09" formatted="false">"远端已锁屏"</string>
+    <string name="text_3d7a8ebef97a656c" formatted="false">"已锁定远程电脑"</string>
+    <string name="text_095d7d3cc16f4617" formatted="false">"打洞"</string>
+    <string name="text_c263674112e4f7fe" formatted="false">"端口映射"</string>
+    <string name="text_e36cdd570f98cc50" formatted="false">"防火墙拦截"</string>
+    <string name="text_5afdac77e6a215ff" formatted="false">"自动降级"</string>
+    <string name="text_8831dec1a24b017b" formatted="false">"自动降级 {0} 次"</string>
+    <string name="text_0191875c594f3bd2" formatted="false">"重打洞"</string>
+    <string name="text_dbf995773dcaf37b" formatted="false">"已请求重新打洞"</string>
+    <string name="text_a8f5d96c7362d225" formatted="false">"路由切换失败，请重试。"</string>
+    <string name="text_dabb1667d88f3143" formatted="false">"网络路由"</string>
+    <string name="text_4e2a817d9b817d65" formatted="false">"游戏手柄"</string>
+    <string name="text_db43c41a66bda2a8" formatted="false">"剪贴板文本超过 4 MiB"</string>
 </resources>

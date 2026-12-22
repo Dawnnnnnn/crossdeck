@@ -108,6 +108,32 @@ void DisplayWindowFrames::Close(int display) {
   windows_.erase(MakeDisplayStreamId(display));
 }
 
+std::shared_ptr<DisplayWindowFrame> DisplayWindowFrames::OpenRemoteApp(
+    int slot, DisplayWindowFrame::Wakeup wakeup) {
+  if (slot <= 0 || slot >= kMaxRemoteAppSlots) return {};
+  const auto stream = MakeRemoteAppStreamId(slot);
+  if (stream.empty()) return {};
+  std::lock_guard lock(mutex_);
+  auto& target = remote_app_windows_[stream];
+  if (!target) {
+    target = std::make_shared<DisplayWindowFrame>(stream, std::move(wakeup));
+  }
+  return target;
+}
+
+void DisplayWindowFrames::CloseRemoteApp(int slot) {
+  if (slot <= 0 || slot >= kMaxRemoteAppSlots) return;
+  const auto stream = MakeRemoteAppStreamId(slot);
+  if (stream.empty()) return;
+  std::lock_guard lock(mutex_);
+  remote_app_windows_.erase(stream);
+}
+
+void DisplayWindowFrames::CloseAllRemoteApps() {
+  std::lock_guard lock(mutex_);
+  remote_app_windows_.clear();
+}
+
 void DisplayWindowFrames::Unsubscribed() {
   std::lock_guard lock(mutex_);
   // Media and reliable control are independent. Drain queued secondary
@@ -119,6 +145,7 @@ void DisplayWindowFrames::Unsubscribed() {
 void DisplayWindowFrames::Reset() {
   std::lock_guard lock(mutex_);
   windows_.clear();
+  remote_app_windows_.clear();
   routing_ = false;
   follow_after_ = {};
   selection_.pending = -1;
@@ -126,6 +153,18 @@ void DisplayWindowFrames::Reset() {
 }
 
 int DisplayWindowFrames::Deliver(std::string_view stream, const MiniRtcVideoFrame& frame) {
+  if (IsRemoteAppStreamPrefix(stream)) {
+    int ra_slot = -1;
+    if (!ParseRemoteAppStreamSlot(stream, &ra_slot)) return -1;
+    std::shared_ptr<DisplayWindowFrame> target;
+    {
+      std::lock_guard lock(mutex_);
+      const auto found = remote_app_windows_.find(std::string(stream));
+      if (found != remote_app_windows_.end()) target = found->second;
+    }
+    if (target) target->Update(frame);
+    return -1;
+  }
   int slot = -1;
   if (stream.starts_with("Display")) {
     const auto digits = stream.substr(7);

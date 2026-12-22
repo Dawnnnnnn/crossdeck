@@ -5,12 +5,23 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <optional>
 #include <utility>
 
 #include "ui/ui_theme.h"
+
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+#ifndef DWMWA_COLOR_NONE
+#define DWMWA_COLOR_NONE 0xFFFFFFFEu
+#endif
+#ifndef DWMWA_COLOR_DEFAULT
+#define DWMWA_COLOR_DEFAULT 0xFFFFFFFFu
+#endif
 
 namespace crossdesk {
 namespace {
@@ -41,6 +52,14 @@ bool ApplyCaptionAppearance(HWND window, ui_theme::ColorScheme scheme, bool high
       (scheme == ui_theme::ColorScheme::Unknown && ReadSetting(kPersonalize, L"AppsUseLightTheme").value_or(1) == 0));
   DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
   return dark;
+}
+
+void ApplySeamlessBorderColor(HWND window, bool seamless) {
+  // Windows 11 (22000+) supports DWMWA_BORDER_COLOR to suppress the 1px outer
+  // border while keeping native shadow and rounded corners. Older Windows 10
+  // builds safely ignore the attribute with an error HRESULT.
+  const COLORREF color = seamless ? DWMWA_COLOR_NONE : DWMWA_COLOR_DEFAULT;
+  DwmSetWindowAttribute(window, DWMWA_BORDER_COLOR, &color, sizeof(color));
 }
 
 // Winit can restore the system appearance when Windows broadcasts a theme
@@ -95,6 +114,7 @@ struct Titlebar {
   DWORD frame_style = 0;
   std::optional<ui_theme::ColorScheme> color_scheme;
   bool multiple_displays = false;
+  bool seamless = false;
 };
 
 WindowsStreamMove NativeMoveState(HWND window) {
@@ -151,6 +171,13 @@ bool UpdateFrame(HWND window, const auto& stream, auto& bar) {
   const DWORD frame_style = style & (WS_THICKFRAME | WS_MAXIMIZE);
   const UINT dpi = GetDpiForWindow(window);
   if (dpi == bar.dpi && frame_style == bar.frame_style) return true;
+  if (bar.seamless) {
+    bar.height = 0;
+    bar.dpi = dpi;
+    bar.frame_style = frame_style;
+    stream.set_windows_caption_height(0.0f);
+    return true;
+  }
   RECT frame{};
   // Use the standard caption height even though Slint draws the titlebar.
   if ((style & WS_THICKFRAME) &&
@@ -174,7 +201,27 @@ LRESULT HitTest(HWND window, const auto& stream, const auto& bar, LPARAM lparam)
   if (!ScreenToClient(window, &point) || !GetClientRect(window, &client) ||
       !PtInRect(&client, point)) return HTNOWHERE;
 
-  const float scale = stream.window().scale_factor();
+  const float scale = (std::max)(stream.window().scale_factor(), 1.0f);
+  if (bar.seamless) {
+    if (!IsZoomed(window)) {
+      const int border = (std::max)(6, static_cast<int>(std::lround(6.0f * scale)));
+      const bool left = point.x < border;
+      const bool right = point.x >= client.right - border;
+      const bool top = point.y < border;
+      const bool bottom = point.y >= client.bottom - border;
+      if (top && left) return HTTOPLEFT;
+      if (top && right) return HTTOPRIGHT;
+      if (bottom && left) return HTBOTTOMLEFT;
+      if (bottom && right) return HTBOTTOMRIGHT;
+      if (top) return HTTOP;
+      if (bottom) return HTBOTTOM;
+      if (left) return HTLEFT;
+      if (right) return HTRIGHT;
+    }
+    // Seamless mode intentionally omits HTCAPTION so all interior clicks pass
+    // through to the remote application's titlebar and window buttons.
+    return HTCLIENT;
+  }
   if (!IsZoomed(window)) {
     const int padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, bar.dpi);
     const int x = GetSystemMetricsForDpi(SM_CXSIZEFRAME, bar.dpi) + padding;
@@ -212,7 +259,7 @@ LRESULT CALLBACK TitlebarProc(HWND window, UINT message, WPARAM wparam, LPARAM l
       bar->changing_dpi = previous;
     return result;
   }
-  if (framed && message == WM_NCHITTEST && bar->height > 0) {
+  if (framed && message == WM_NCHITTEST && (bar->height > 0 || bar->seamless)) {
     if (auto stream = bar->stream.lock()) {
       const auto hit = HitTest(window, **stream, *bar, lparam);
       if (hit != HTNOWHERE) return hit;
@@ -283,6 +330,7 @@ LRESULT CALLBACK TitlebarProc(HWND window, UINT message, WPARAM wparam, LPARAM l
     case WM_DWMCOMPOSITIONCHANGED:
       if (auto stream = bar->stream.lock()) {
         ApplyTitlebarTheme(window, **stream, bar->multiple_displays);
+        if (bar->seamless) ApplySeamlessBorderColor(window, true);
         bar->frame_style = ~DWORD{0};
       }
       break;
@@ -296,6 +344,7 @@ void ResetCaptionFrame(HWND window) {
   if (!GetWindowSubclass(window, TitlebarProc<Window>, kTitlebarSubclassId, &data) ||
       !RemoveWindowSubclass(window, TitlebarProc<Window>, kTitlebarSubclassId)) return;
   std::unique_ptr<Titlebar<Window>> bar(reinterpret_cast<Titlebar<Window>*>(data));
+  ApplySeamlessBorderColor(window, false);
   SetWindowLongW(window, GWL_STYLE, GetWindowLongW(window, GWL_STYLE) | WS_CAPTION);
   SetWindowPos(window, nullptr, 0, 0, 0, 0,
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
@@ -385,5 +434,41 @@ bool ConfigureWindowsStreamTitlebar(const slint::ComponentHandle<Window>& stream
 }
 template bool ConfigureWindowsStreamTitlebar(const slint::ComponentHandle<ui::StreamWindow>&);
 template bool ConfigureWindowsStreamTitlebar(const slint::ComponentHandle<ui::DisplayWindow>&);
+
+template <typename Window>
+bool SetWindowsStreamSeamless(const slint::ComponentHandle<Window>& stream,
+                              bool enabled) {
+  const HWND window = stream->window().win32_hwnd();
+  if (!window) return false;
+  DWORD_PTR data = 0;
+  if (!GetWindowSubclass(window, TitlebarProc<Window>, kTitlebarSubclassId, &data)) {
+    if (!enabled) {
+      ApplySeamlessBorderColor(window, false);
+      return true;
+    }
+    if (!ConfigureWindowsStreamTitlebar(stream) ||
+        !GetWindowSubclass(window, TitlebarProc<Window>, kTitlebarSubclassId, &data)) {
+      return false;
+    }
+  }
+  auto* bar = reinterpret_cast<Titlebar<Window>*>(data);
+  if (bar->seamless == enabled) {
+    if (enabled && bar->height != 0) {
+      bar->height = 0;
+      stream->set_windows_caption_height(0.0f);
+    }
+    return true;
+  }
+  bar->seamless = enabled;
+  bar->frame_style = ~DWORD{0};
+  ApplySeamlessBorderColor(window, enabled);
+  const bool ok = UpdateFrame(window, *stream, *bar);
+  SetWindowPos(window, nullptr, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                   SWP_FRAMECHANGED);
+  return ok;
+}
+template bool SetWindowsStreamSeamless(const slint::ComponentHandle<ui::StreamWindow>&, bool);
+template bool SetWindowsStreamSeamless(const slint::ComponentHandle<ui::DisplayWindow>&, bool);
 
 }  // namespace crossdesk

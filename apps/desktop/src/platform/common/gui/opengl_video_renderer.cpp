@@ -152,7 +152,7 @@ struct SharedFrameState {
     return target;
   }
 
-  void DiscardOlderFrames(uint64_t sequence) {
+  void DiscardOlderFrames(uint64_t sequence, bool shrink_storage = false) {
     for (auto &slot : slots) {
       if (slot.valid && slot.use != SlotUse::uploading &&
           slot.remote_id == selected_stream && slot.sequence < sequence) {
@@ -162,6 +162,10 @@ struct SharedFrameState {
         slot.use = SlotUse::available;
         slot.valid = false;
         slot.native_frame.Reset();
+        if (shrink_storage) {
+          slot.bytes.clear();
+          slot.bytes.shrink_to_fit();
+        }
       }
     }
   }
@@ -176,7 +180,9 @@ struct SharedFrameState {
     slot.use = SlotUse::pending;
     slot.valid = true;
     timing.MarkStage(VideoFrameStage::accepted);
-    if (suspended.load(std::memory_order_relaxed)) DiscardOlderFrames(slot.sequence);
+    if (suspended.load(std::memory_order_relaxed)) {
+      DiscardOlderFrames(slot.sequence, /*shrink_storage=*/true);
+    }
   }
 
   size_t NextPendingSlot(std::string_view remote_id) {
@@ -1018,6 +1024,20 @@ struct OpenGlVideoRenderer::Impl {
     }
     scaled_sequence = uploaded_sequence;
     return true;
+  }
+
+  void ReleaseScaleResources() {
+    if (scale_framebuffer != 0 && gl.delete_framebuffers) {
+      gl.delete_framebuffers(1, &scale_framebuffer);
+    }
+    scale_framebuffer = 0;
+    if (scale_textures[0] != 0 || scale_textures[1] != 0) {
+      glDeleteTextures(static_cast<GLsizei>(scale_textures.size()),
+                       scale_textures.data());
+    }
+    scale_textures = {};
+    scale_sizes = {};
+    scaled_sequence = 0;
   }
 
   void ResetGlHandles() {
@@ -1896,11 +1916,7 @@ void OpenGlVideoRenderer::Teardown() {
   impl_->ApplySwapInterval(/*force_restore=*/true);
   impl_->d3d_video.Reset();
 #endif
-  if (impl_->scale_framebuffer != 0) {
-    impl_->gl.delete_framebuffers(1, &impl_->scale_framebuffer);
-  }
-  glDeleteTextures(static_cast<GLsizei>(impl_->scale_textures.size()),
-                    impl_->scale_textures.data());
+  impl_->ReleaseScaleResources();
 #if CROSSDESK_OPENGL_CUDA_INTEROP
   impl_->ReleaseCudaInterop();
 #endif
@@ -1922,6 +1938,9 @@ void OpenGlVideoRenderer::Teardown() {
     std::lock_guard lock(impl_->frames->mutex);
     for (auto &slot : impl_->frames->slots) {
       slot.native_frame.Reset();
+      slot.bytes.clear();
+      slot.bytes.shrink_to_fit();
+      slot.remote_id.clear();
       slot.valid = false;
       slot.use = SlotUse::available;
     }
@@ -1940,12 +1959,20 @@ void OpenGlVideoRenderer::SetSuspended(bool suspended) {
   std::lock_guard lock(frames.mutex);
   frames.suspended = suspended;
   if (suspended) {
-    frames.DiscardOlderFrames(frames.next_sequence - 1);
+    frames.DiscardOlderFrames(frames.next_sequence - 1,
+                              /*shrink_storage=*/true);
+    for (auto &slot : frames.slots) {
+      if (!slot.valid && slot.use == SlotUse::available) {
+        slot.bytes.clear();
+        slot.bytes.shrink_to_fit();
+      }
+    }
   }
 }
 
 void OpenGlVideoRenderer::TrimIdleUploads() {
   if (!IsReady()) return;
+  impl_->ReleaseScaleResources();
   impl_->ReleaseCpuPbos();
 #if CROSSDESK_OPENGL_CUDA_INTEROP
   impl_->TrimIdleCudaUploads();
@@ -2004,7 +2031,11 @@ void OpenGlVideoRenderer::DiscardStream(std::string_view remote_id) {
     if (slot.remote_id != remote_id) continue;
     slot.valid = false;
     // An upload retains its own native frame but still borrows slot.bytes.
-    if (slot.use != SlotUse::uploading) slot.use = SlotUse::available;
+    if (slot.use != SlotUse::uploading) {
+      slot.use = SlotUse::available;
+      slot.bytes.clear();
+      slot.bytes.shrink_to_fit();
+    }
     slot.remote_id.clear();
     slot.native_frame.Reset();
   }
@@ -2195,6 +2226,9 @@ OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNativeFrame(
     target->color = {};
   } else {
     target->bytes.clear();
+    if (target->bytes.capacity() > 0) {
+      target->bytes.shrink_to_fit();
+    }
     target->native_frame = NativeVideoFrameRef(native);
     target->color = {};
   }
@@ -2601,6 +2635,10 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
             slot.timing.MarkStage(VideoFrameStage::replaced);
           }
           slot.use = SlotUse::available;
+          if (!slot.valid) {
+            slot.bytes.clear();
+            slot.bytes.shrink_to_fit();
+          }
         }
       }
     }

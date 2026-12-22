@@ -5,10 +5,12 @@
 #ifndef _REMOTE_APP_RUNTIME_H_
 #define _REMOTE_APP_RUNTIME_H_
 
+#include <display_stream_id.h>
 #include <remote_action.h>
 #include <remote_app_protocol.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -54,6 +56,44 @@ struct RemoteAppPolicyDecision {
   std::string reason;
 };
 
+inline constexpr int kRemoteAppSafeMinWidth = 200;
+inline constexpr int kRemoteAppSafeMinHeight = 120;
+inline constexpr int kRemoteAppUnfocusedMinFps = 15;
+inline constexpr int kRemoteAppUnfocusedMaxFps = 24;
+
+inline constexpr bool IsValidRemoteAppSlot(int slot) {
+  return slot >= 0 && slot < kMaxRemoteAppSlots;
+}
+
+// Clamps a controller-requested visible window size to safe interactive bounds
+// and the containing monitor's work area.
+inline bool ClampRemoteAppResizeTarget(int requested_w, int requested_h,
+                                       int work_area_w, int work_area_h,
+                                       int* out_w, int* out_h) {
+  if (!out_w || !out_h || requested_w <= 0 || requested_h <= 0) return false;
+  const int max_w = work_area_w > 0
+                        ? (std::max)(kRemoteAppSafeMinWidth, work_area_w)
+                        : kMaxRemoteAppDimension;
+  const int max_h = work_area_h > 0
+                        ? (std::max)(kRemoteAppSafeMinHeight, work_area_h)
+                        : kMaxRemoteAppDimension;
+  *out_w = (std::clamp)(requested_w, kRemoteAppSafeMinWidth, max_w);
+  *out_h = (std::clamp)(requested_h, kRemoteAppSafeMinHeight, max_h);
+  return true;
+}
+
+// Focused RemoteApp slots run at the full target frame rate; unfocused
+// secondary slots throttle to 15..24 fps when multiple apps are active.
+inline int ComputeRemoteAppSlotTargetFps(int base_fps, bool is_focused_slot,
+                                         int active_slot_count) {
+  const int clamped_base = (std::clamp)(base_fps, 15, 144);
+  if (active_slot_count <= 1 || is_focused_slot) {
+    return clamped_base;
+  }
+  const int reduced = (std::min)(clamped_base / 2, kRemoteAppUnfocusedMaxFps);
+  return (std::clamp)(reduced, kRemoteAppUnfocusedMinFps, clamped_base);
+}
+
 // Pure policy evaluator for host-side RemoteApp security boundaries.
 inline RemoteAppPolicyDecision EvaluateRemoteAppPolicy(
     const RemoteAppAccessContext& context, const RemoteAppMessage& message) {
@@ -81,7 +121,7 @@ inline RemoteAppPolicyDecision EvaluateRemoteAppPolicy(
   if (message.version != kRemoteAppProtocolVersion) {
     return {false, true, "unsupported_version"};
   }
-  if (message.slot != 0) {
+  if (!IsValidRemoteAppSlot(message.slot)) {
     return {false, true, "unsupported_slot"};
   }
 
@@ -109,6 +149,17 @@ inline RemoteAppPolicyDecision EvaluateRemoteAppPolicy(
     case RemoteAppAction::CloseWindow:
       if (message.window_id == 0) {
         return {false, true, "invalid_window_id"};
+      }
+      return {true, false, {}};
+    case RemoteAppAction::ResizeWindow:
+      if (message.window_id == 0) {
+        return {false, true, "invalid_window_id"};
+      }
+      if (message.width < kMinRemoteAppResizeWidth ||
+          message.width > kMaxRemoteAppDimension ||
+          message.height < kMinRemoteAppResizeHeight ||
+          message.height > kMaxRemoteAppDimension) {
+        return {false, true, "invalid_size"};
       }
       return {true, false, {}};
     case RemoteAppAction::WindowList:
@@ -203,8 +254,8 @@ inline bool MapScreenPointToDisplayNormalized(
 
   if (chosen < 0) return false;
   const auto& display = displays[static_cast<std::size_t>(chosen)];
-  const double width = std::max(display.width, 1);
-  const double height = std::max(display.height, 1);
+  const double width = (std::max)(display.width, 1);
+  const double height = (std::max)(display.height, 1);
   *out_display = chosen;
   *out_norm_x = static_cast<float>(
       std::clamp((screen_x - display.left) / width, 0.0, 1.0));
@@ -232,14 +283,44 @@ struct RemoteAppSnapshot {
   bool supported = false;
   int protocol_version = 0;
   bool remote_app_only = false;
+  bool multi_app_supported = false;
+  int max_slots = 1;
+  bool resize_supported = false;
   bool active = false;
+  bool any_active = false;
+  int focused_slot = 0;
   bool loading = false;
   uint32_t list_request_id = 0;
   uint32_t pending_request_id = 0;
   uint64_t revision = 0;
   std::vector<RemoteAppWindowInfo> windows;
   RemoteAppState state{};
+  std::array<RemoteAppState, kMaxRemoteAppSlots> slots{};
   std::string last_error;
+
+  RemoteAppSnapshot() {
+    for (int i = 0; i < kMaxRemoteAppSlots; ++i) {
+      slots[static_cast<std::size_t>(i)].slot = i;
+    }
+  }
+
+  int FindActiveSlotForWindow(uint64_t window_id) const {
+    if (window_id == 0) return -1;
+    for (int i = 0; i < kMaxRemoteAppSlots; ++i) {
+      const auto& s = slots[static_cast<std::size_t>(i)];
+      if (s.active && !s.closed && s.window_id == window_id) return i;
+    }
+    return -1;
+  }
+
+  int FirstFreeSecondarySlot() const {
+    const int limit =
+        multi_app_supported ? (std::clamp)(max_slots, 1, kMaxRemoteAppSlots) : 1;
+    for (int i = 1; i < limit; ++i) {
+      if (!slots[static_cast<std::size_t>(i)].active) return i;
+    }
+    return -1;
+  }
 };
 
 // Mutable controller-side state owned by RemoteSession (guarded by
@@ -249,21 +330,40 @@ struct RemoteAppClientState {
   uint32_t list_request_id = 0;
   uint32_t pending_request_id = 0;
   uint64_t revision = 0;
+  bool multi_app_supported = false;
+  int max_slots = 1;
+  bool resize_supported = false;
   bool active = false;
+  int focused_slot = 0;
   bool loading = false;
   bool auto_list_requested = false;
   std::vector<RemoteAppWindowInfo> windows;
   RemoteAppState state{};
+  std::array<RemoteAppState, kMaxRemoteAppSlots> slots{};
   std::string last_error;
+
+  RemoteAppClientState() {
+    for (int i = 0; i < kMaxRemoteAppSlots; ++i) {
+      slots[static_cast<std::size_t>(i)].slot = i;
+    }
+  }
 
   void Reset() {
     list_request_id = 0;
     pending_request_id = 0;
+    multi_app_supported = false;
+    max_slots = 1;
+    resize_supported = false;
     active = false;
+    focused_slot = 0;
     loading = false;
     auto_list_requested = false;
     windows.clear();
     state = {};
+    for (int i = 0; i < kMaxRemoteAppSlots; ++i) {
+      slots[static_cast<std::size_t>(i)] = {};
+      slots[static_cast<std::size_t>(i)].slot = i;
+    }
     last_error.clear();
     ++revision;
   }
@@ -306,29 +406,43 @@ class RemoteAppRuntime {
   // Host video/input/cursor integration queries.
   bool SuppressesDesktopVideo(const std::string& remote_id) const;
   bool HasActiveHostSession(const std::string& remote_id) const;
+  bool HasActiveHostSlot(const std::string& remote_id, int slot) const;
   bool MapHostPointerEvent(const std::string& remote_id, const Mouse& mouse,
                            const std::vector<DisplayInfo>& displays,
                            int* out_display, float* out_norm_x,
-                           float* out_norm_y, bool* out_should_activate);
-  void ActivateHostTargetWindow(const std::string& remote_id);
-  void ResetDragAnchor(const std::string& remote_id);
+                           float* out_norm_y, bool* out_should_activate,
+                           int remote_app_slot = -1);
+  void ActivateHostTargetWindow(const std::string& remote_id, int slot = -1);
+  void ResetDragAnchor(const std::string& remote_id, int slot = -1);
   bool RemapCursorStateForController(const std::string& remote_id,
                                      const std::vector<DisplayInfo>& displays,
-                                     CursorState* state) const;
+                                     CursorState* state,
+                                     int* out_remote_app_slot = nullptr) const;
 
-  // Controller-side request APIs (thread-safe).
+  // Controller-side capability & request APIs (thread-safe).
+  void NoteHostCapabilities(const std::string& remote_id,
+                            bool multi_app_supported, int max_slots,
+                            bool resize_supported);
   bool RequestWindowList(const std::string& remote_id);
-  bool SelectWindow(const std::string& remote_id, uint64_t window_id);
-  bool ExitRemoteApp(const std::string& remote_id);
-  bool RestoreWindow(const std::string& remote_id, uint64_t window_id = 0);
-  bool FocusWindow(const std::string& remote_id, uint64_t window_id = 0);
-  bool CloseWindow(const std::string& remote_id, uint64_t window_id = 0);
+  bool SelectWindow(const std::string& remote_id, uint64_t window_id,
+                    int slot = 0);
+  bool ExitRemoteApp(const std::string& remote_id, int slot = 0,
+                     bool exit_all = false);
+  bool RestoreWindow(const std::string& remote_id, uint64_t window_id = 0,
+                     int slot = 0);
+  bool FocusWindow(const std::string& remote_id, uint64_t window_id = 0,
+                   int slot = 0);
+  bool CloseWindow(const std::string& remote_id, uint64_t window_id = 0,
+                   int slot = 0);
+  bool ResizeWindow(const std::string& remote_id, uint64_t window_id,
+                    int width, int height, int slot = 0);
   RemoteAppSnapshot GetSnapshot(const std::string& remote_id) const;
 
   void Shutdown();
 
  private:
   struct CaptureShared;
+  struct SlotSession;
   struct HostSession;
   struct PendingCommand {
     std::string remote_id;
@@ -353,11 +467,16 @@ class RemoteAppRuntime {
                             const RemoteAppMessage& request);
   void ExecuteWindowControl(const std::string& remote_id,
                             const RemoteAppMessage& request);
+  void ExecuteResizeWindow(const std::string& remote_id,
+                           const RemoteAppMessage& request);
+  void UpdateSessionSlotFrameRates(const std::string& remote_id,
+                                   const std::shared_ptr<HostSession>& session);
   void SetControllerDesktopSuppression(const std::string& remote_id,
                                        bool suppress_desktop,
                                        bool remote_app_active,
                                        bool reset_main_slot_to_primary);
-  bool StartWindowCapturer(const std::string& remote_id, uint64_t window_id,
+  bool StartWindowCapturer(const std::string& remote_id, int slot,
+                           uint64_t window_id,
                            const RemoteAppFrameGeometry& initial_geometry,
                            int target_fps, bool show_cursor,
                            std::unique_ptr<ScreenCapturer>* out_capturer,

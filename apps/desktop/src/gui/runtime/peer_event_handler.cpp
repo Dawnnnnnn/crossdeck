@@ -1,5 +1,6 @@
 #include "runtime/peer_event_handler.h"
 #include <bounded_json.h>
+#include <display_stream_id.h>
 #include <port_forward_protocol.h>
 
 #include <remote_action.h>
@@ -559,6 +560,7 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
           }
           std::lock_guard lock(props->remote_cursor_state_mutex_);
           props->remote_cursor_state_ = {};
+          props->remote_cursor_remote_app_slot_ = -1;
           props->cursor_images_.Clear();
           props->remote_cursor_state_received_ = false;
           props->cursor_presentation_ = {};
@@ -606,6 +608,7 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
           props->display_windows_reported_ = false;
           props->display_info_list_.clear();
           props->display_windows_.SetDisplayCount(0);
+          props->display_windows_.CloseAllRemoteApps();
           props->wayland_share_ended_ = false;
           props->relative_mouse_supported_ = false;
           props->precise_wheel_supported_ = false;
@@ -616,6 +619,9 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
           props->port_forward_version_ = 0;
           props->remote_app_supported_ = false;
           props->remote_app_protocol_version_ = 0;
+          props->remote_app_multi_supported_ = false;
+          props->remote_app_max_slots_ = 1;
+          props->remote_app_resize_supported_ = false;
           props->supports_text_input_ = false;
           props->keyboard_layout_mode_ = KeyboardLayoutMode::Physical;
           props->remote_app_version_.clear();
@@ -711,6 +717,7 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
         {
           std::lock_guard lock(props->remote_cursor_state_mutex_);
           props->remote_cursor_state_ = {};
+          props->remote_cursor_remote_app_slot_ = -1;
           props->cursor_images_.Clear();
           props->remote_cursor_state_received_ = false;
           props->cursor_presentation_ = {};
@@ -988,6 +995,10 @@ nlohmann::json GuiRuntime::BuildHostInformation(bool advertise_trust,
   action.i.remote_app_only = false;
   action.i.remote_app_version =
       action.i.supports_remote_app ? kRemoteAppProtocolVersion : 0;
+  action.i.supports_multi_remote_app = action.i.supports_remote_app;
+  action.i.remote_app_max_slots =
+      action.i.supports_remote_app ? kMaxRemoteAppSlots : 0;
+  action.i.supports_remote_app_resize = action.i.supports_remote_app;
   action.i.supports_remote_host_audio_mute =
       UserSessionFeaturesAvailable() && SpeakerCapturer::SupportsMutedOutput();
   action.i.host_local_audio_muted =
@@ -1119,8 +1130,14 @@ void GuiRuntime::SendHostInformation(const std::string& id, nlohmann::json infor
     host["supports_remote_app"] = remote_app_supported;
     if (remote_app_supported) {
       host["remote_app_version"] = kRemoteAppProtocolVersion;
+      host["supports_multi_remote_app"] = true;
+      host["remote_app_max_slots"] = kMaxRemoteAppSlots;
+      host["supports_remote_app_resize"] = true;
     } else {
       host.erase("remote_app_version");
+      host.erase("supports_multi_remote_app");
+      host.erase("remote_app_max_slots");
+      host.erase("supports_remote_app_resize");
     }
     const bool host_audio_supported =
         UserSessionFeaturesAvailable() && SpeakerCapturer::SupportsMutedOutput();

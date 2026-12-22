@@ -1,10 +1,13 @@
 #include "controller_protocol.h"
+#include "../../../desktop/src/gui/runtime/connection_mode_classifier.h"
 #include <gamepad_wire.h>
+#include <web_clipboard_protocol.h>
 #include <cassert>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <vector>
 
 int main() {
   using namespace crossdesk;
@@ -180,4 +183,213 @@ int main() {
   assert(FloatToGamepadAxis(0.0f) == 0);
   assert(FloatToGamepadTrigger(1.0f) == 255);
   assert(FloatToGamepadTrigger(0.0f) == 0);
+
+  // P0-A: Lock workstation command round-trip.
+  {
+    const auto msg = mobile_controller::LockWorkstationMessage();
+    assert(!msg.empty());
+    RemoteAction parsed{};
+    assert(parsed.from_json(msg));
+    assert(parsed.type == ControlType::service_command);
+    assert(parsed.c.flag == ServiceCommandFlag::lock_workstation);
+  }
+
+  // P0-B: Extended NetworkReport diagnostic fields + bounded C-string safety.
+  {
+    MiniRtcNetTrafficStats diag{};
+    diag.rtt_ms = 18.5;
+    diag.srtp_active = true;
+    std::strncpy(diag.local_endpoint, "192.168.1.10:50000", sizeof(diag.local_endpoint) - 1);
+    std::strncpy(diag.remote_endpoint, "192.168.1.20:50001", sizeof(diag.remote_endpoint) - 1);
+    std::strncpy(diag.local_candidate_type, "host", sizeof(diag.local_candidate_type) - 1);
+    std::strncpy(diag.remote_candidate_type, "host", sizeof(diag.remote_candidate_type) - 1);
+    std::strncpy(diag.p2p_transport, "UDP", sizeof(diag.p2p_transport) - 1);
+    std::strncpy(diag.local_nat_type, "cone", sizeof(diag.local_nat_type) - 1);
+    std::strncpy(diag.remote_nat_type, "linear-symmetric", sizeof(diag.remote_nat_type) - 1);
+    diag.local_nat_step = 1;
+    diag.remote_nat_step = 2;
+    std::strncpy(diag.local_nat_filter, "port-restricted", sizeof(diag.local_nat_filter) - 1);
+    std::strncpy(diag.tcp_nat_type, "cone", sizeof(diag.tcp_nat_type) - 1);
+    std::strncpy(diag.punch_strategy, "birthday", sizeof(diag.punch_strategy) - 1);
+    std::strncpy(diag.punch_stage, "succeeded", sizeof(diag.punch_stage) - 1);
+    diag.punch_epoch = 3;
+    diag.punch_elapsed_ms = 145;
+    diag.punch_firewall_blocked = true;
+    std::strncpy(diag.port_mapping_protocol, "PCP", sizeof(diag.port_mapping_protocol) - 1);
+    std::strncpy(diag.port_mapping_endpoint, "203.0.113.5:41234", sizeof(diag.port_mapping_endpoint) - 1);
+    diag.port_mapping_injected = true;
+    diag.port_mapping_renew_count = 4;
+    diag.route_degrade_count = 2;
+    std::strncpy(diag.route_degrade_reason, "high_loss", sizeof(diag.route_degrade_reason) - 1);
+    diag.route_preference = MiniRtcRouteForceRelayUdp;
+    diag.multi_egress_ip_count = 2;
+    diag.captive_portal_detected = true;
+    diag.path_mtu = 1420;
+    diag.roam_rebind_count = 5;
+
+    const auto report = mobile_controller::NetworkReport(diag, MiniRtcTraversalP2P);
+    assert(report.at("mode") == 0 && report.at("srtp") == true);
+    assert(report.at("localNatType") == "cone");
+    assert(report.at("remoteNatType") == "linear-symmetric");
+    assert(report.at("localNatStep") == 1 && report.at("remoteNatStep") == 2);
+    assert(report.at("localNatFilter") == "port-restricted");
+    assert(report.at("tcpNatType") == "cone");
+    assert(report.at("punchStrategy") == "birthday");
+    assert(report.at("punchStage") == "succeeded");
+    assert(report.at("punchEpoch") == 3 && report.at("punchElapsedMs") == 145);
+    assert(report.at("punchFirewallBlocked") == true);
+    assert(report.at("portMappingProtocol") == "PCP");
+    assert(report.at("portMappingEndpoint") == "203.0.113.5:41234");
+    assert(report.at("portMappingInjected") == true);
+    assert(report.at("portMappingRenewCount") == 4);
+    assert(report.at("routeDegradeCount") == 2);
+    assert(report.at("routeDegradeReason") == "high_loss");
+    assert(report.at("routePreference") == static_cast<int>(MiniRtcRouteForceRelayUdp));
+    assert(report.at("multiEgressIpCount") == 2);
+    assert(report.at("captivePortalDetected") == true);
+    assert(report.at("pathMtu") == 1420);
+    assert(report.at("roamRebindCount") == 5);
+
+    // Verify all 13 fine-grained connection mode keys and direct classification.
+    auto check_mode = [](MiniRtcTraversalMode mode, const char* local_ep, const char* remote_ep,
+                         const char* local_cand, const char* remote_cand, const char* relay_proto,
+                         const char* p2p_trans, bool direct_ip, const char* target,
+                         const char* expected_key, bool expected_direct) {
+      MiniRtcNetTrafficStats s{};
+      if (local_ep) std::strncpy(s.local_endpoint, local_ep, sizeof(s.local_endpoint) - 1);
+      if (remote_ep) std::strncpy(s.remote_endpoint, remote_ep, sizeof(s.remote_endpoint) - 1);
+      if (local_cand) std::strncpy(s.local_candidate_type, local_cand, sizeof(s.local_candidate_type) - 1);
+      if (remote_cand) std::strncpy(s.remote_candidate_type, remote_cand, sizeof(s.remote_candidate_type) - 1);
+      if (relay_proto) std::strncpy(s.relay_protocol, relay_proto, sizeof(s.relay_protocol) - 1);
+      if (p2p_trans) std::strncpy(s.p2p_transport, p2p_trans, sizeof(s.p2p_transport) - 1);
+      const auto kind = gui_detail::ClassifyConnectionMode(
+          mode, s, direct_ip, target ? std::string_view(target) : std::string_view{});
+      assert(gui_detail::ConnectionModeKey(kind) == expected_key);
+      assert(gui_detail::IsDirectConnectionMode(kind) == expected_direct);
+    };
+    check_mode(MiniRtcTraversalP2P, "192.168.1.2:5000", "192.168.1.3:5001", "host", "host", "", "UDP", false, "", "lan_direct", true);
+    check_mode(MiniRtcTraversalP2P, "100.64.0.2:5000", "100.64.0.3:5001", "host", "host", "", "UDP", false, "", "virtual_lan_direct", true);
+    check_mode(MiniRtcTraversalP2P, "[2001:db8::1]:5000", "[2001:db8::2]:5001", "host", "host", "", "UDP", false, "", "ipv6_direct", true);
+    check_mode(MiniRtcTraversalP2P, "[2001:db8::1]:5000", "[2001:db8::2]:5001", "host", "host", "", "TCP", false, "", "ipv6_direct_tcp", true);
+    check_mode(MiniRtcTraversalP2P, "198.51.100.2:5000", "203.0.113.3:5001", "srflx", "srflx", "", "UDP", false, "", "public_direct", true);
+    check_mode(MiniRtcTraversalP2P, "", "", "", "", "", "UDP", true, "203.0.113.3:9099", "public_direct_ip", true);
+    check_mode(MiniRtcTraversalP2P, "198.51.100.2:5000", "203.0.113.3:5001", "srflx", "srflx", "", "TCP", false, "", "public_direct_tcp", true);
+    check_mode(MiniRtcTraversalRelay, "", "", "relay", "host", "UDP", "", false, "", "relay_udp", false);
+    check_mode(MiniRtcTraversalRelay, "", "", "relay", "host", "TCP", "", false, "", "relay_tcp", false);
+    check_mode(MiniRtcTraversalRelay, "", "", "relay", "host", "TLS", "", false, "", "relay_tls", false);
+    check_mode(MiniRtcTraversalRelay, "", "", "srflx", "relay", "", "", false, "", "relay_peer", false);
+    check_mode(MiniRtcTraversalRelay, "", "", "", "", "", "", false, "", "relay_unknown", false);
+    check_mode(MiniRtcTraversalUnknown, "", "", "", "", "", "", false, "", "unknown", false);
+  }
+
+  // P0-D: Remote Windows DPI query & set round-trip + validation.
+  {
+    const auto q = mobile_controller::DisplayDpiQueryMessage(1, "\\\\.\\DISPLAY2", 0);
+    assert(!q.empty());
+    RemoteAction parsed_q{};
+    assert(parsed_q.from_json(q));
+    assert(parsed_q.type == ControlType::display_dpi_command);
+    assert(parsed_q.display_dpi_cmd.action == DisplayDpiCommandAction::query);
+    assert(parsed_q.display_dpi_cmd.display_id == 1);
+    assert(parsed_q.display_dpi_cmd.display_key == "\\\\.\\DISPLAY2");
+    assert(parsed_q.display_dpi_cmd.dpi_percent == 0);
+    assert(parsed_q.display_dpi_cmd.request_id == 0);
+
+    const auto s = mobile_controller::DisplayDpiSetMessage(0, "disp-0", 175, 42);
+    assert(!s.empty());
+    RemoteAction parsed_s{};
+    assert(parsed_s.from_json(s));
+    assert(parsed_s.type == ControlType::display_dpi_command);
+    assert(parsed_s.display_dpi_cmd.action == DisplayDpiCommandAction::set);
+    assert(parsed_s.display_dpi_cmd.display_id == 0);
+    assert(parsed_s.display_dpi_cmd.display_key == "disp-0");
+    assert(parsed_s.display_dpi_cmd.dpi_percent == 175);
+    assert(parsed_s.display_dpi_cmd.request_id == 42);
+
+    assert(mobile_controller::DisplayDpiQueryMessage(-1, "", 1).empty());
+    assert(mobile_controller::DisplayDpiQueryMessage(kMaxResolutionDisplays, "", 1).empty());
+    assert(mobile_controller::DisplayDpiQueryMessage(0, std::string(1025, 'a'), 1).empty());
+    assert(mobile_controller::DisplayDpiSetMessage(0, "disp", 75, 1).empty());
+    assert(mobile_controller::DisplayDpiSetMessage(0, "disp", 325, 1).empty());
+    assert(mobile_controller::DisplayDpiSetMessage(0, std::string("a\0b", 3), 150, 1).empty());
+  }
+
+  // P0-E: Zero-Trust remote update command round-trip + validation.
+  {
+    for (RemoteUpdateAction act : {RemoteUpdateAction::check_only, RemoteUpdateAction::start_upgrade}) {
+      const auto msg = mobile_controller::RemoteUpdateCommandMessage(act, 99);
+      assert(!msg.empty());
+      RemoteAction parsed{};
+      assert(parsed.from_json(msg));
+      assert(parsed.type == ControlType::remote_update_command);
+      assert(parsed.remote_update_cmd.action == act);
+      assert(parsed.remote_update_cmd.request_id == 99);
+    }
+    assert(mobile_controller::RemoteUpdateCommandMessage(static_cast<RemoteUpdateAction>(9), 1).empty());
+  }
+
+  // P1: Auto-match resolution & virtual display command round-trip + validation.
+  {
+    const auto on_msg = mobile_controller::AutoMatchResolutionMessage(true, 2560, 1600, true, 77);
+    assert(!on_msg.empty());
+    RemoteAction parsed_on{};
+    assert(parsed_on.from_json(on_msg));
+    assert(parsed_on.type == ControlType::auto_match_resolution_command);
+    assert(parsed_on.amr.enabled);
+    assert(parsed_on.amr.target_width == 2560 && parsed_on.amr.target_height == 1600);
+    assert(parsed_on.amr.allow_virtual_display);
+    assert(parsed_on.amr.request_id == 77);
+
+    const auto off_msg = mobile_controller::AutoMatchResolutionMessage(false, 2560, 1600, false, 78);
+    assert(!off_msg.empty());
+    RemoteAction parsed_off{};
+    assert(parsed_off.from_json(off_msg));
+    assert(parsed_off.type == ControlType::auto_match_resolution_command);
+    assert(!parsed_off.amr.enabled);
+    assert(parsed_off.amr.target_width == 0 && parsed_off.amr.target_height == 0);
+    assert(!parsed_off.amr.allow_virtual_display);
+    assert(parsed_off.amr.request_id == 78);
+
+    assert(mobile_controller::AutoMatchResolutionMessage(true, 0, 1080, true, 1).empty());
+    assert(mobile_controller::AutoMatchResolutionMessage(true, 40000, 1080, true, 1).empty());
+  }
+
+  // P1: 4 MiB chunked clipboard text round-trip & limit checks.
+  {
+    constexpr size_t kMaxChunked = 4 * 1024 * 1024;
+    // Multi-byte UTF-8 payload crossing multiple 16 KiB chunk boundaries (> 256 KiB).
+    std::string large_text;
+    const std::string unit = "CrossDeck剪贴板😀";
+    while (large_text.size() < 300 * 1024) large_text += unit;
+    std::vector<std::string> frames;
+    assert(web_clipboard::SendText(
+        large_text, 0, web_clipboard::kChunkBytes,
+        [&](const std::string& frame) {
+          assert(frame.size() <= web_clipboard::kChunkBytes);
+          frames.push_back(frame);
+          return true;
+        },
+        kMaxChunked));
+    assert(frames.size() > 16);
+    web_clipboard::Assembler assembler;
+    std::string reassembled;
+    for (size_t i = 0; i < frames.size(); ++i) {
+      const auto out = assembler.ReceiveText(frames[i], kMaxChunked);
+      if (i + 1 < frames.size()) {
+        assert(out.empty());
+      } else {
+        reassembled = out;
+      }
+    }
+    assert(reassembled == large_text);
+
+    // Exact 4 MiB boundary passes; 4 MiB + 1 byte is rejected.
+    std::string max_text(kMaxChunked, 'x');
+    assert(web_clipboard::ValidText(max_text, kMaxChunked));
+    std::string too_large(kMaxChunked + 1, 'x');
+    assert(!web_clipboard::ValidText(too_large, kMaxChunked));
+    assert(!web_clipboard::SendText(
+        too_large, 0, web_clipboard::kChunkBytes,
+        [](const std::string&) { return true; }, kMaxChunked));
+  }
 }

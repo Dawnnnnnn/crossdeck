@@ -5683,11 +5683,26 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
                   : std::nullopt;
   const auto backlog = paced_sender_ ? paced_sender_->GetVideoBacklog()
                                      : PacedSender::VideoBacklog{};
+  constexpr int64_t kIdleRemoteAppEncoderReleaseMs = 8000;
+  std::vector<std::pair<std::string, std::shared_ptr<StreamContext>>>
+      idle_remote_app_encoders;
   {
     std::unique_lock lock(stream_senders_mutex_);
 
     for (const auto& [channel_name, context] : stream_senders_) {
-      if (!context || context->type != StreamType::kVideo || !IsStreamActive(*context, now_ms)) {
+      if (!context || context->type != StreamType::kVideo) {
+        continue;
+      }
+      if (!IsStreamActive(*context, now_ms)) {
+        if (channel_name.rfind("RemoteApp", 0) == 0 && context->codec &&
+            !context->encode_task_scheduled &&
+            !context->pending_encode_frame.has_value() &&
+            !context->bitrate_update_queued &&
+            context->last_capture_time.has_value() &&
+            now_ms - *context->last_capture_time >=
+                kIdleRemoteAppEncoderReleaseMs) {
+          idle_remote_app_encoders.emplace_back(channel_name, context);
+        }
         continue;
       }
 
@@ -5763,6 +5778,47 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
 
   for (const auto& task : pending_tasks) {
     PostVideoBitrateUpdate(task.channel_name, task.context, task.codec);
+  }
+
+  if (task_queue_encode_) {
+    for (const auto& [channel_name, context] : idle_remote_app_encoders) {
+      std::weak_ptr<IceTransportController> weak_self = shared_from_this();
+      std::weak_ptr<StreamContext> weak_context = context;
+      task_queue_encode_->PostTask(
+          [weak_self, weak_context, channel_name]() mutable {
+            auto self = weak_self.lock();
+            auto ctx = weak_context.lock();
+            if (!self || !ctx || !self->is_running_.load()) return;
+            std::shared_ptr<MediaCodec> released;
+            {
+              std::unique_lock lock(self->stream_senders_mutex_);
+              auto it = self->stream_senders_.find(channel_name);
+              if (it == self->stream_senders_.end() || it->second != ctx) {
+                return;
+              }
+              const int64_t check_now_ms = self->clock_->CurrentTimeMs();
+              if (!ctx->codec || ctx->encode_task_scheduled ||
+                  ctx->pending_encode_frame.has_value() ||
+                  ctx->bitrate_update_queued ||
+                  !ctx->last_capture_time.has_value() ||
+                  check_now_ms - *ctx->last_capture_time <
+                      kIdleRemoteAppEncoderReleaseMs) {
+                return;
+              }
+              released = std::move(ctx->codec);
+              ctx->last_capture_time.reset();
+              ctx->last_active_time.reset();
+              ctx->applied_target_bitrate.reset();
+              ctx->last_sent_keyframe.reset();
+              ctx->startup = {};
+            }
+            if (released) {
+              LOG_INFO("Released idle RemoteApp video encoder for [{}]",
+                       channel_name);
+              released.reset();
+            }
+          });
+    }
   }
 }
 

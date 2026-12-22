@@ -579,6 +579,7 @@ DataChannelConnection::CreateDataChannelConnection(
       preferred_codec = MiniRtcVideoCodecH264;
     }
     for (auto& video_stream_id : media_stream_ids_.video) {
+      if (video_stream_id.rfind("RemoteApp", 0) == 0) continue;
       dc_transport->AddVideoStream(
           video_stream_id,
           AddVideo(peer_connection, GenerateUniqueSsrc(), video_stream_id,

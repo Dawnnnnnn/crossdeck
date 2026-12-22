@@ -58,6 +58,7 @@ private:
   StreamView* FindStreamView(const std::string& id);
   struct CursorDeliveryState {
     CursorState last_sent{};
+    int last_sent_remote_app_slot = -1;
     uint64_t connection_epoch = 0;
     CursorImageCache<bool> sent_images;
     bool has_sent = false;
@@ -76,6 +77,9 @@ private:
   void PresentInitialMainWindow();
   void ShowMainWindow(const std::string& activation_token = {});
   bool MinimizeMainWindowToTray();
+  void PurgeRecentPreviewCacheForTray();
+  void TickIdleMemoryMaintenance();
+  void EnsureWallWindow();
   void BindMainCallbacks(bool gallery_window = false);
   void BindTrustedDeviceCallbacks(bool gallery_window = false);
 #ifndef __OHOS__
@@ -206,8 +210,19 @@ private:
   void SyncStreamRemoteApp(StreamView& view, bool connected,
                            HostPlatform remote_platform,
                            bool host_info_received);
+  void ApplyRemoteAppSeamlessMode(StreamView& view, bool enabled);
   void AdaptStreamWindowForRemoteApp(StreamView& view, int target_width,
                                      int target_height);
+  void SyncRemoteAppSubWindows(StreamView& view, const RemoteAppSnapshot& ra,
+                               bool connected);
+  bool OpenRemoteAppSubWindow(StreamView& view, int slot,
+                              uint64_t target_window_id = 0);
+  void CloseRemoteAppSubWindow(StreamView& view, int slot,
+                               bool notify_host = true);
+  void BindRemoteAppSubWindowInput(StreamView& view, int slot);
+  void AdaptRemoteAppSubWindowSize(StreamView& view, int slot, int target_width,
+                                   int target_height);
+  void HandleRemoteAppLocalResize(StreamView& view, const RemoteAppSnapshot& ra);
   void SyncDisplayWindows(StreamView& view);
   void BindDisplayWindowInput(StreamView& view, int slot);
   bool SwitchStreamDisplay(StreamView& view, int slot);
@@ -230,13 +245,15 @@ private:
   void SyncStreamKeyboardFocus();
   bool RequestWindowFullscreen(StreamView& view);
   bool WindowFullscreenKeyDown();
-  void SetStreamKeyboardFocus(StreamView& view, bool focused, int slot = -1);
+  void SetStreamKeyboardFocus(StreamView& view, bool focused, int slot = -1,
+                              int remote_app_slot = -1);
   void CaptureClipboard(const std::shared_ptr<RemoteSession>& viewer,
                         RemoteSession::ClipboardTarget target);
   void RestoreClipboardFocus(RemoteSession& session);
   bool UpdateStreamKeyboardCapture(StreamView& view);
   void SyncKeyboardLocks();
-  bool AcceptStreamInput(StreamView& view, int slot = -1);
+  bool AcceptStreamInput(StreamView& view, int slot = -1,
+                         int remote_app_slot = -1);
   void SyncIncomingControllers();
   void SyncTrustedDevices();
   void SyncFileTransferNotifications();
@@ -379,6 +396,15 @@ private:
   std::string gamepad_bound_remote_id_;
   std::string gamepad_target_remote_id_;
   std::chrono::steady_clock::time_point last_gamepad_menu_refresh_{};
+  bool viewer_audio_subsystem_acquired_ = false;
+  bool had_active_session_for_trim_ = false;
+  bool session_idle_trimmed_ = false;
+  bool tray_idle_trimmed_ = false;
+  std::chrono::steady_clock::time_point sessions_idle_since_{};
+  std::chrono::steady_clock::time_point tray_hidden_since_{};
+  std::string last_focused_remote_app_peer_;
+  int last_focused_remote_app_slot_ = -1;
+  uint64_t last_focused_remote_app_window_id_ = 0;
 #if (defined(__linux__) && !defined(__OHOS__)) && !defined(__APPLE__)
   bool use_xwayland_gui_ = false;
   bool use_x11_custom_titlebar_ = false;

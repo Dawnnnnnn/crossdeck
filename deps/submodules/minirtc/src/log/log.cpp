@@ -118,7 +118,7 @@ std::shared_ptr<spdlog::logger> get_logger() {
     g_log_dir = NormalizeLogDirectory(g_log_dir);
     auto output = std::make_shared<spdlog::sinks::dist_sink_mt>();
     output->set_sinks(Outputs(g_log_dir, g_level, g_callback, g_callback_data));
-    g_log_pool = std::make_shared<spdlog::details::thread_pool>(8192, 1);
+    g_log_pool = std::make_shared<spdlog::details::thread_pool>(1024, 1);
     auto logger = std::make_shared<spdlog::async_logger>(
         LOGGER_NAME, output, g_log_pool,
         spdlog::async_overflow_policy::overrun_oldest);

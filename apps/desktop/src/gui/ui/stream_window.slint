@@ -34,6 +34,8 @@ export struct RemoteAppWindowItem {
     height: int,
     minimized: bool,
     active: bool,
+    open-slot: int,
+    open-slot-label: string,
 }
 
 export global StreamStrings {
@@ -169,6 +171,12 @@ export global StreamStrings {
     in-out property <string> remote-app-empty: "No remote application windows available";
     in-out property <string> remote-app-minimized: "Minimized";
     in-out property <string> remote-app-current: "Active";
+    in-out property <string> remote-app-seamless: "Seamless borderless mode";
+    in-out property <string> remote-app-show-titlebar: "Show window titlebar";
+    in-out property <string> remote-app-enter-seamless: "Switch to seamless mode";
+    in-out property <string> remote-app-move-window: "Move window";
+    in-out property <string> remote-app-open-new-window: "Open in new window";
+    in-out property <string> remote-app-close-window: "Close app window";
 }
 
 struct ControlBarTooltip {
@@ -1116,6 +1124,127 @@ component DisplayFullscreenExit inherits Rectangle {
     }
 }
 
+component X11ResizeHandles inherits Rectangle {
+    in property <length> edge: 5px;
+    in property <length> corner: 8px;
+    callback request-window-resize(int);
+    background: transparent;
+    // Directions follow EWMH _NET_WM_MOVERESIZE:
+    // TopLeft=0, Top=1, TopRight=2, Right=3, BottomRight=4, Bottom=5, BottomLeft=6, Left=7.
+    TouchArea {
+        x: 0px; y: 0px; width: root.corner; height: root.corner;
+        mouse-cursor: MouseCursor.nwse-resize;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.request-window-resize(0);
+            }
+        }
+    }
+    TouchArea {
+        x: root.corner; y: 0px; width: max(0px, parent.width - 2 * root.corner); height: root.edge;
+        mouse-cursor: MouseCursor.ns-resize;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.request-window-resize(1);
+            }
+        }
+    }
+    TouchArea {
+        x: parent.width - root.corner; y: 0px; width: root.corner; height: root.corner;
+        mouse-cursor: MouseCursor.nesw-resize;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.request-window-resize(2);
+            }
+        }
+    }
+    TouchArea {
+        x: parent.width - root.edge; y: root.corner; width: root.edge; height: max(0px, parent.height - 2 * root.corner);
+        mouse-cursor: MouseCursor.ew-resize;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.request-window-resize(3);
+            }
+        }
+    }
+    TouchArea {
+        x: parent.width - root.corner; y: parent.height - root.corner; width: root.corner; height: root.corner;
+        mouse-cursor: MouseCursor.nwse-resize;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.request-window-resize(4);
+            }
+        }
+    }
+    TouchArea {
+        x: root.corner; y: parent.height - root.edge; width: max(0px, parent.width - 2 * root.corner); height: root.edge;
+        mouse-cursor: MouseCursor.ns-resize;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.request-window-resize(5);
+            }
+        }
+    }
+    TouchArea {
+        x: 0px; y: parent.height - root.corner; width: root.corner; height: root.corner;
+        mouse-cursor: MouseCursor.nesw-resize;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.request-window-resize(6);
+            }
+        }
+    }
+    TouchArea {
+        x: 0px; y: root.corner; width: root.edge; height: max(0px, parent.height - 2 * root.corner);
+        mouse-cursor: MouseCursor.ew-resize;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.request-window-resize(7);
+            }
+        }
+    }
+}
+
+component SeamlessMoveGrip inherits Rectangle {
+    in property <string> tooltip;
+    in property <bool> hand-cursor-supported: true;
+    in property <float> reveal-progress: 1;
+    out property <bool> has-hover: touch.has-hover;
+    out property <ControlBarTooltip> tooltip-info: {
+        text: root.visible && touch.has-hover && !touch.pressed ? root.tooltip : "",
+        anchor-x: root.x + root.width / 2,
+    };
+    callback drag-window(int, length, length);
+    width: 30px;
+    height: 30px;
+    border-radius: 15px;
+    opacity: root.reveal-progress;
+    background: touch.pressed ? ControlStyle.pressed
+        : touch.has-hover ? ControlStyle.hover : transparent;
+    animate background { duration: 100ms; }
+    accessible-role: button;
+    accessible-label: root.tooltip;
+    // 2x3 grip dots rendered natively so it never depends on external font glyphs.
+    Rectangle { x: 11px; y: 8px; width: 2px; height: 2px; border-radius: 1px; background: ControlStyle.icon; }
+    Rectangle { x: 17px; y: 8px; width: 2px; height: 2px; border-radius: 1px; background: ControlStyle.icon; }
+    Rectangle { x: 11px; y: 14px; width: 2px; height: 2px; border-radius: 1px; background: ControlStyle.icon; }
+    Rectangle { x: 17px; y: 14px; width: 2px; height: 2px; border-radius: 1px; background: ControlStyle.icon; }
+    Rectangle { x: 11px; y: 20px; width: 2px; height: 2px; border-radius: 1px; background: ControlStyle.icon; }
+    Rectangle { x: 17px; y: 20px; width: 2px; height: 2px; border-radius: 1px; background: ControlStyle.icon; }
+    touch := TouchArea {
+        mouse-cursor: root.hand-cursor-supported ? MouseCursor.grab : MouseCursor.default;
+        property <int> phase: self.pressed ? 1 : 0;
+        changed phase => {
+            root.drag-window(self.phase, self.mouse-x, self.mouse-y);
+        }
+        moved => {
+            if self.pressed {
+                root.drag-window(2, self.mouse-x, self.mouse-y);
+            }
+        }
+    }
+}
+
 export component DisplayWindow inherits Window {
     in property <image> frame;
     in property <string> status;
@@ -1131,18 +1260,51 @@ export component DisplayWindow inherits Window {
     in property <bool> show-display-tab;
     in property <bool> custom-titlebar;
     in property <bool> windows-titlebar;
+    in property <bool> x11-resize-supported: false;
     in property <bool> window-maximized;
     in property <bool> fullscreen-enabled;
+    in property <bool> remote-app-mode: false;
+    in property <bool> remote-app-seamless: false;
+    in property <bool> control-hand-cursor-supported: true;
+    private property <bool> seamless-active: root.remote-app-mode && root.remote-app-seamless && !root.fullscreen-enabled;
     in property <length> windows-caption-height: 30px;
     in property <length> windows-buttons-width: 138px;
     out property <length> windows-tabs-width: titlebar.visible ? titlebar.tabs-width : 0px;
-    private property <length> titlebar-height: !root.show-display-tab || root.fullscreen-enabled ? 0px
+    private property <length> titlebar-height: !root.show-display-tab || root.fullscreen-enabled || root.seamless-active ? 0px
         : root.windows-titlebar ? root.windows-caption-height : LinuxTitlebarStyle.height;
     callback stream-title-drag(int, length, length);
+    callback request-window-resize(int);
+    callback start-seamless-window-move(int, length, length);
+    callback toggle-remote-app-seamless();
+    callback open-remote-app-picker();
     callback minimize-stream-window();
     callback toggle-maximize-stream-window();
     callback toggle-fullscreen();
     callback close-stream-window();
+    private property <bool> micro-expanded: false;
+    private property <bool> micro-idle: false;
+    private property <length> micro-size: 34px;
+    private property <bool> micro-can-idle: root.remote-app-mode && !root.micro-expanded && !micro-logo.has-hover;
+    changed micro-can-idle => { if !root.micro-can-idle { root.micro-idle = false; } }
+    Timer {
+        interval: 3s;
+        running: root.micro-can-idle && !root.micro-idle;
+        triggered => { root.micro-idle = true; }
+    }
+    private property <length> micro-edge-offset: root.micro-idle ? root.micro-size / 2 : 0px;
+    animate micro-edge-offset { duration: 160ms; easing: ease-out; }
+    out property <bool> control-overlay-active: root.remote-app-mode && !root.fullscreen-enabled
+        && (root.micro-expanded || micro-logo.has-hover);
+    out property <length> control-handle-x: micro-control.x;
+    out property <length> control-handle-y: root.video-area-top + micro-control.y;
+    out property <length> control-handle-size: root.micro-size;
+    out property <bool> control-handle-docked-left: true;
+    out property <bool> control-handle-idle: root.micro-idle;
+    out property <float> control-handle-opacity: micro-control.opacity;
+    out property <bool> control-handle-visible: root.remote-app-mode && !root.fullscreen-enabled && !root.micro-expanded;
+    callback presentation-overlay-changed();
+    changed control-overlay-active => { root.presentation-overlay-changed(); }
+    changed window-active => { if !root.window-active { root.micro-expanded = false; } }
     in property <bool> control-enabled;
     in property <bool> owns-pointer;
     in property <bool> suppress-local-cursor;
@@ -1194,15 +1356,15 @@ export component DisplayWindow inherits Window {
     in property <length> work-area-height: 16384px;
     preferred-width: min(960px, root.work-area-width);
     preferred-height: min(540px + root.titlebar-height, root.work-area-height);
-    min-width: min(240px, root.work-area-width);
-    min-height: min(135px + root.titlebar-height, root.work-area-height);
+    min-width: min(root.seamless-active ? 200px : 240px, root.work-area-width);
+    min-height: min((root.seamless-active ? 120px : 135px) + root.titlebar-height, root.work-area-height);
     no-frame: root.custom-titlebar;
     background: root.native-video-enabled || root.custom-titlebar || root.windows-titlebar ? transparent : black;
     Rectangle {
         width: root.width; height: root.height;
-        border-radius: root.custom-titlebar && !root.fullscreen-enabled && !root.window-maximized
+        border-radius: root.custom-titlebar && !root.fullscreen-enabled && !root.window-maximized && !root.seamless-active
             ? LinuxTitlebarStyle.corner-radius : 0px;
-        clip: root.custom-titlebar && !root.fullscreen-enabled;
+        clip: root.custom-titlebar && !root.fullscreen-enabled && !root.seamless-active;
         titlebar := StreamTitlebar {
             visible: root.titlebar-height > 0px;
             width: parent.width; height: root.titlebar-height;
@@ -1283,6 +1445,84 @@ export component DisplayWindow inherits Window {
                     }
                 }
             }
+            // Lightweight corner micro-control capsule for secondary RemoteApp windows.
+            micro-control := Rectangle {
+                visible: root.remote-app-mode && !root.fullscreen-enabled;
+                x: -root.micro-edge-offset;
+                y: 8px;
+                width: root.micro-expanded ? (root.seamless-active ? 168px : 136px) : root.micro-size;
+                height: root.micro-size;
+                z: 103;
+                opacity: root.micro-idle ? 0.5 : 1;
+                animate opacity { duration: 160ms; easing: ease-out; }
+                StreamControlSurface {
+                    width: parent.width;
+                    height: parent.height;
+                    border-radius: root.micro-size / 2;
+                }
+                TouchArea {
+                    mouse-cursor: default;
+                    scroll-event(event) => { accept }
+                }
+                micro-logo := ControlBarButton {
+                    x: 0px; y: 0px;
+                    width: root.micro-size; height: root.micro-size;
+                    show-logo: true;
+                    hand-cursor-supported: root.control-hand-cursor-supported;
+                    tooltip: root.micro-expanded ? StreamStrings.collapse-control : StreamStrings.expand-control;
+                    clicked => { root.micro-expanded = !root.micro-expanded; }
+                }
+                if root.micro-expanded && root.seamless-active: SeamlessMoveGrip {
+                    x: root.micro-size + 2px;
+                    y: (parent.height - self.height) / 2;
+                    tooltip: StreamStrings.remote-app-move-window;
+                    hand-cursor-supported: root.control-hand-cursor-supported;
+                    drag-window(phase, px, py) => { root.start-seamless-window-move(phase, px, py); }
+                }
+                if root.micro-expanded: ControlBarButton {
+                    x: root.micro-size + 2px + (root.seamless-active ? 32px : 0px);
+                    y: (parent.height - self.height) / 2;
+                    width: 30px; height: 30px;
+                    icon: FontAwesomeIcons.layer-group;
+                    icon-size: 13px;
+                    tooltip: StreamStrings.remote-app-switch;
+                    clicked => {
+                        root.micro-expanded = false;
+                        root.open-remote-app-picker();
+                    }
+                }
+                if root.micro-expanded: ControlBarButton {
+                    x: root.micro-size + 34px + (root.seamless-active ? 32px : 0px);
+                    y: (parent.height - self.height) / 2;
+                    width: 30px; height: 30px;
+                    icon: root.remote-app-seamless ? FontAwesomeIcons.bars : FontAwesomeIcons.expand;
+                    icon-size: 13px;
+                    selected: root.remote-app-seamless;
+                    tooltip: root.remote-app-seamless ? StreamStrings.remote-app-show-titlebar : StreamStrings.remote-app-enter-seamless;
+                    clicked => {
+                        root.micro-expanded = false;
+                        root.toggle-remote-app-seamless();
+                    }
+                }
+                if root.micro-expanded: ControlBarButton {
+                    x: root.micro-size + 66px + (root.seamless-active ? 32px : 0px);
+                    y: (parent.height - self.height) / 2;
+                    width: 30px; height: 30px;
+                    icon: FontAwesomeIcons.xmark;
+                    icon-size: 13px;
+                    danger: true;
+                    tooltip: StreamStrings.remote-app-close-window;
+                    clicked => {
+                        root.micro-expanded = false;
+                        root.close-stream-window();
+                    }
+                }
+            }
+        }
+        if root.custom-titlebar && root.x11-resize-supported && !root.fullscreen-enabled && !root.window-maximized: X11ResizeHandles {
+            width: parent.width; height: parent.height;
+            z: 205;
+            request-window-resize(direction) => { root.request-window-resize(direction); }
         }
     }
 }
@@ -1295,14 +1535,16 @@ export component StreamWindow inherits Window {
     in property <length> work-area-height: 16384px;
     preferred-width: min(1280px, root.work-area-width);
     preferred-height: min(720px + root.titlebar-height, root.work-area-height);
-    min-width: min(640px, root.work-area-width);
-    min-height: min(360px + root.titlebar-height, root.work-area-height);
+    min-width: min(root.seamless-active ? 200px : 640px, root.work-area-width);
+    min-height: min((root.seamless-active ? 120px : 360px) + root.titlebar-height, root.work-area-height);
     no-frame: root.custom-titlebar;
     background: root.native-video-enabled || root.draws-caption ? transparent : black;
     default-font-size: ImGuiFontStyle.base;
 
     in property <bool> custom-titlebar: false;
     in property <bool> windows-titlebar;
+    in property <bool> x11-resize-supported: false;
+    callback request-window-resize(int);
     private property <bool> draws-caption: root.custom-titlebar || root.windows-titlebar;
     in property <length> windows-caption-height: 30px;
     in property <length> windows-buttons-width: 138px;
@@ -1448,6 +1690,10 @@ export component StreamWindow inherits Window {
     }
     in property <bool> remote-app-supported: false;
     in property <bool> remote-app-active: false;
+    in property <bool> remote-app-seamless: false;
+    in property <bool> remote-app-multi-supported: false;
+    in property <int> remote-app-max-slots: 1;
+    in property <int> remote-app-open-count: 0;
     in property <bool> remote-app-minimized: false;
     in-out property <bool> remote-app-picker-open: false;
     in property <bool> remote-app-loading: false;
@@ -1455,8 +1701,12 @@ export component StreamWindow inherits Window {
     in property <string> remote-app-name;
     in property <string> remote-app-status-message;
     in property <[RemoteAppWindowItem]> remote-app-windows;
+    private property <bool> seamless-active: root.remote-app-active && root.remote-app-seamless && !root.fullscreen-enabled;
     callback request-remote-app-list();
     callback select-remote-app-window(string);
+    callback open-remote-app-in-new-window(string);
+    callback toggle-remote-app-seamless();
+    callback start-seamless-window-move(int, length, length);
     callback restore-remote-app-window();
     callback exit-remote-app();
     callback close-remote-app-picker();
@@ -1780,6 +2030,9 @@ export component StreamWindow inherits Window {
     private property <length> control-microphone-width: root.microphone-visible ? root.control-button-step : 0px;
     private property <length> control-port-forward-width: root.port-forward-visible ? root.control-button-step : 0px;
     private property <length> control-remote-app-width: root.remote-app-supported ? root.control-button-step : 0px;
+    private property <length> control-seamless-move-width: root.seamless-active ? root.control-button-step : 0px;
+    private property <length> control-seamless-toggle-width: root.remote-app-active && !root.fullscreen-enabled ? root.control-button-step : 0px;
+    private property <length> control-remote-app-exit-width: root.remote-app-active ? root.control-button-step : 0px;
     private property <length> control-minimize-width: root.fullscreen-enabled ? root.control-button-step : 0px;
     private property <length> control-disconnect-gap: 8px;
     private property <length> control-buttons-x: root.control-docked-left ? 43px : 7px;
@@ -2024,6 +2277,9 @@ export component StreamWindow inherits Window {
                 if file-button.has-hover { return file-button.tooltip-info; }
                 if root.port-forward-visible && port-forward-button.has-hover { return port-forward-button.tooltip-info; }
                 if root.remote-app-supported && remote-app-button.has-hover { return remote-app-button.tooltip-info; }
+                if root.seamless-active && seamless-move-grip.has-hover { return seamless-move-grip.tooltip-info; }
+                if root.remote-app-active && !root.fullscreen-enabled && seamless-toggle-button.has-hover { return seamless-toggle-button.tooltip-info; }
+                if root.remote-app-active && remote-app-exit-button.has-hover { return remote-app-exit-button.tooltip-info; }
                 if stats-button.has-hover { return stats-button.tooltip-info; }
                 if root.fullscreen-enabled && minimize-button.has-hover { return minimize-button.tooltip-info; }
                 if fullscreen-button.has-hover { return fullscreen-button.tooltip-info; }
@@ -2056,7 +2312,8 @@ export component StreamWindow inherits Window {
     private property <length> control-press-x: 0px;
     private property <length> control-press-y: 0px;
     private property <length> titlebar-height:
-        root.fullscreen-enabled || root.native-display-tabs ? 0px : root.windows-titlebar ? root.windows-caption-height : LinuxTitlebarStyle.height;
+        root.fullscreen-enabled || root.native-display-tabs || root.seamless-active ? 0px
+        : root.windows-titlebar ? root.windows-caption-height : LinuxTitlebarStyle.height;
     callback begin-control-drag(length, length);
     callback move-control-drag(length, length);
     callback end-control-drag;
@@ -2360,9 +2617,9 @@ export component StreamWindow inherits Window {
         height: root.height - self.y;
         background: root.native-video-enabled || root.windows-titlebar ? transparent : black;
         border-radius:
-            root.custom-titlebar && !root.fullscreen-enabled && !root.window-maximized
+            root.custom-titlebar && !root.fullscreen-enabled && !root.window-maximized && !root.seamless-active
                 ? LinuxTitlebarStyle.corner-radius : 0px;
-        clip: root.custom-titlebar && !root.fullscreen-enabled;
+        clip: root.custom-titlebar && !root.fullscreen-enabled && !root.seamless-active;
 
         titlebar := StreamTitlebar {
             visible: root.titlebar-height > 0px;
@@ -2597,6 +2854,8 @@ export component StreamWindow inherits Window {
                     ? min(80px + 7 * root.control-button-step + root.control-shortcut-width
                         + root.control-privacy-width + root.control-game-width + root.control-microphone-width
                         + root.control-port-forward-width + root.control-remote-app-width
+                        + root.control-seamless-move-width + root.control-seamless-toggle-width
+                        + root.control-remote-app-exit-width
                         + root.control-minimize-width + root.control-disconnect-gap, parent.width)
                     : root.control-toolbar-height;
                 height: root.control-toolbar-height;
@@ -2775,12 +3034,58 @@ export component StreamWindow inherits Window {
                         root.request-remote-app-list();
                     }
                 }
+                seamless-move-grip := SeamlessMoveGrip {
+                    reveal-progress: root.control-content-progress;
+                    visible: root.control-content-visible && root.seamless-active;
+                    x: remote-app-button.x + root.control-remote-app-width;
+                    y: (parent.height - self.height) / 2;
+                    tooltip: StreamStrings.remote-app-move-window;
+                    hand-cursor-supported: root.control-hand-cursor-supported;
+                    drag-window(phase, px, py) => { root.start-seamless-window-move(phase, px, py); }
+                }
+                seamless-toggle-button := ControlBarButton {
+                    reveal-progress: root.control-content-progress;
+                    visible: root.control-content-visible && root.remote-app-active && !root.fullscreen-enabled;
+                    action-enabled: root.control-expanded && self.visible;
+                    x: seamless-move-grip.x + root.control-seamless-move-width;
+                    y: (parent.height - self.height) / 2;
+                    icon: root.remote-app-seamless ? FontAwesomeIcons.bars : FontAwesomeIcons.expand;
+                    icon-size: 13px;
+                    selected: root.remote-app-seamless;
+                    tooltip: root.remote-app-seamless ? StreamStrings.remote-app-show-titlebar : StreamStrings.remote-app-enter-seamless;
+                    accessible-role: button;
+                    accessible-label: self.tooltip;
+                    accessible-enabled: self.action-enabled;
+                    accessible-action-default => { if self.action-enabled { self.clicked(); } }
+                    clicked => {
+                        root.close-control-menus();
+                        root.toggle-remote-app-seamless();
+                    }
+                }
+                remote-app-exit-button := ControlBarButton {
+                    reveal-progress: root.control-content-progress;
+                    visible: root.control-content-visible && root.remote-app-active;
+                    action-enabled: root.control-expanded && self.visible;
+                    x: seamless-toggle-button.x + root.control-seamless-toggle-width;
+                    y: (parent.height - self.height) / 2;
+                    icon: FontAwesomeIcons.display;
+                    icon-size: 13px;
+                    tooltip: StreamStrings.remote-app-exit;
+                    accessible-role: button;
+                    accessible-label: self.tooltip;
+                    accessible-enabled: self.action-enabled;
+                    accessible-action-default => { if self.action-enabled { self.clicked(); } }
+                    clicked => {
+                        root.close-control-menus();
+                        root.exit-remote-app();
+                    }
+                }
                 clipboard-button := ControlBarButton {
                     reveal-progress: root.control-content-progress;
                     visible: root.control-content-visible;
                     action-enabled: root.control-expanded && !root.view-only && root.clipboard-globally-enabled;
                     muted: root.view-only || !root.clipboard-globally-enabled;
-                    x: remote-app-button.x + root.control-remote-app-width;
+                    x: remote-app-exit-button.x + root.control-remote-app-exit-width;
                     y: (parent.height - self.height) / 2;
                     icon: FontAwesomeIcons.clipboard; slashed: !root.clipboard-globally-enabled || !root.clipboard-enabled;
                     danger: root.clipboard-save-error != "";
@@ -4127,13 +4432,25 @@ export component StreamWindow inherits Window {
                         }
                     }
 
-                    if root.remote-app-active && (root.remote-app-title != "" || root.remote-app-name != ""): Text {
-                        text: root.remote-app-name != "" && root.remote-app-title != "" && root.remote-app-name != root.remote-app-title
-                            ? root.remote-app-name + " · " + root.remote-app-title
-                            : (root.remote-app-title != "" ? root.remote-app-title : root.remote-app-name);
-                        color: UiTheme.secondary-text(#5c6470);
-                        font-size: 11px;
-                        overflow: elide;
+                    if root.remote-app-active && (root.remote-app-title != "" || root.remote-app-name != "" || root.remote-app-open-count > 0): HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: root.remote-app-name != "" && root.remote-app-title != "" && root.remote-app-name != root.remote-app-title
+                                ? root.remote-app-name + " · " + root.remote-app-title
+                                : (root.remote-app-title != "" ? root.remote-app-title : root.remote-app-name);
+                            color: UiTheme.secondary-text(#5c6470);
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                        if root.remote-app-multi-supported && root.remote-app-open-count > 0: Text {
+                            horizontal-stretch: 0;
+                            text: root.remote-app-open-count + " / " + root.remote-app-max-slots;
+                            color: UiTheme.accent-text(#1d4ed8);
+                            font-size: 11px;
+                            font-weight: 600;
+                        }
                     }
 
                     FlatSurface {
@@ -4196,13 +4513,18 @@ export component StreamWindow inherits Window {
                                         border-radius: UiRadius.control;
                                         background: item-touch.pressed ? ControlStyle.pressed
                                             : item-touch.has-hover ? ControlStyle.hover
-                                            : item.active ? UiTheme.accent-fill(#edf4ff) : UiTheme.surface;
-                                        outline-color: item.active ? UiSurface.focus : UiSurface.edge;
+                                            : (item.active || item.open-slot >= 0) ? UiTheme.accent-fill(#edf4ff) : UiTheme.surface;
+                                        outline-color: (item.active || item.open-slot >= 0) ? UiSurface.focus : UiSurface.edge;
                                         animate background, outline-color { duration: 100ms; }
                                         accessible-role: button;
                                         accessible-label: (item.title != "" ? item.title : item.app-name)
                                             + (item.app-name != "" ? " · " + item.app-name : "");
                                         accessible-action-default => { root.select-remote-app-window(item.window-id); }
+
+                                        item-touch := TouchArea {
+                                            mouse-cursor: MouseCursor.pointer;
+                                            clicked => { root.select-remote-app-window(item.window-id); }
+                                        }
 
                                         HorizontalLayout {
                                             padding-left: 10px; padding-right: 10px;
@@ -4215,13 +4537,13 @@ export component StreamWindow inherits Window {
                                                     y: (parent.height - self.height) / 2;
                                                     width: 28px; height: 28px;
                                                     border-radius: 6px;
-                                                    background: item.active ? UiTheme.pick(#dbeafe, #263c63) : ControlStyle.surface;
+                                                    background: (item.active || item.open-slot >= 0) ? UiTheme.pick(#dbeafe, #263c63) : ControlStyle.surface;
                                                     Text {
-                                                        text: item.active ? FontAwesomeIcons.check : FontAwesomeIcons.layer-group;
+                                                        text: (item.active || item.open-slot >= 0) ? FontAwesomeIcons.check : FontAwesomeIcons.layer-group;
                                                         font-family: "Font Awesome 6 Free";
                                                         font-weight: 900;
                                                         font-size: 12px;
-                                                        color: item.active ? UiSurface.focus : ControlStyle.icon;
+                                                        color: (item.active || item.open-slot >= 0) ? UiSurface.focus : ControlStyle.icon;
                                                         horizontal-alignment: center;
                                                         vertical-alignment: center;
                                                         accessible-role: none;
@@ -4265,18 +4587,18 @@ export component StreamWindow inherits Window {
                                                             }
                                                         }
                                                     }
-                                                    if item.active: Rectangle {
+                                                    if item.open-slot-label != "" || item.active: Rectangle {
                                                         width: act-badge.preferred-width + 10px;
                                                         height: parent.height;
                                                         Rectangle {
                                                             y: (parent.height - self.height) / 2;
                                                             width: parent.width; height: 16px;
                                                             border-radius: 4px;
-                                                            background: UiTheme.accent-fill(#dbeafe);
+                                                            background: item.open-slot > 0 ? UiTheme.pick(#dcfce7, #1c3a2b) : UiTheme.accent-fill(#dbeafe);
                                                             act-badge := Text {
                                                                 x: 5px; width: max(0px, parent.width - 10px); height: parent.height;
-                                                                text: StreamStrings.remote-app-current;
-                                                                color: UiTheme.accent-text(#1d4ed8);
+                                                                text: item.open-slot-label != "" ? item.open-slot-label : StreamStrings.remote-app-current;
+                                                                color: item.open-slot > 0 ? UiTheme.pick(#15803d, #86efac) : UiTheme.accent-text(#1d4ed8);
                                                                 font-size: 10px; font-weight: 600;
                                                                 horizontal-alignment: center; vertical-alignment: center;
                                                                 overflow: elide;
@@ -4306,11 +4628,21 @@ export component StreamWindow inherits Window {
                                                     }
                                                 }
                                             }
-                                        }
 
-                                        item-touch := TouchArea {
-                                            mouse-cursor: MouseCursor.pointer;
-                                            clicked => { root.select-remote-app-window(item.window-id); }
+                                            if root.remote-app-multi-supported && root.remote-app-active && item.open-slot < 0: Rectangle {
+                                                width: new-win-btn.width;
+                                                new-win-btn := WorkbenchButton {
+                                                    y: (parent.height - self.height) / 2;
+                                                    width: max(88px, self.content-width);
+                                                    height: 28px;
+                                                    icon: FontAwesomeIcons.arrow-up-right-from-square;
+                                                    icon-size: 11px;
+                                                    text: StreamStrings.remote-app-open-new-window;
+                                                    text-size: 11px;
+                                                    enabled: root.remote-app-open-count < root.remote-app-max-slots;
+                                                    clicked => { root.open-remote-app-in-new-window(item.window-id); }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -4752,7 +5084,7 @@ export component StreamWindow inherits Window {
             }
         }
 
-        if root.custom-titlebar && !root.fullscreen-enabled: FlatSurface {
+        if root.custom-titlebar && !root.fullscreen-enabled && !root.seamless-active: FlatSurface {
             width: parent.width;
             height: parent.height;
             background: transparent;
@@ -4760,6 +5092,12 @@ export component StreamWindow inherits Window {
             border-radius:
                 root.window-maximized ? 0px : LinuxTitlebarStyle.corner-radius;
             z: 200;
+        }
+        if root.custom-titlebar && root.x11-resize-supported && !root.fullscreen-enabled && !root.window-maximized: X11ResizeHandles {
+            width: parent.width;
+            height: parent.height;
+            z: 205;
+            request-window-resize(direction) => { root.request-window-resize(direction); }
         }
     }
     }

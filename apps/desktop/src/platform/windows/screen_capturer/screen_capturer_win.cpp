@@ -927,9 +927,15 @@ int ScreenCapturerWin::Destroy() {
   Stop();
   if (unattended_host_) ReleaseVirtualDisplay();
   paused_.store(false, std::memory_order_relaxed);
-  if (impl_) {
-    impl_->Destroy();
-    impl_.reset();
+  {
+    std::unique_ptr<ScreenCapturer> to_destroy;
+    {
+      std::lock_guard<std::mutex> lock(impl_mutex_);
+      to_destroy = std::move(impl_);
+    }
+    if (to_destroy) {
+      to_destroy->Destroy();
+    }
   }
   {
     std::lock_guard<std::mutex> lock(alias_mutex_);
@@ -937,7 +943,15 @@ int ScreenCapturerWin::Destroy() {
     handle_to_canonical_index_.clear();
     canonical_displays_.clear();
   }
-  native_frame_pool_.reset();
+  if (native_frame_pool_) {
+    native_frame_pool_->Clear();
+    native_frame_pool_.reset();
+  }
+  web_cursor_nv12_.clear();
+  web_cursor_nv12_.shrink_to_fit();
+  web_cursor_patch_.Reset();
+  cb_ = nullptr;
+  cb_orig_ = nullptr;
   return 0;
 }
 
@@ -1221,9 +1235,16 @@ int ScreenCapturerWin::Start(bool show_cursor) {
   // consumes the previous capture task before reusing its backend.
   if (capture_task_.valid()) return running_.load() ? 0 : -1;
   delivered_method_.store("");
-  if (!impl_) {
+  if (!cb_) {
     ReleaseNativeCursor();
     return -1;
+  }
+  if (!native_frame_pool_) {
+    try {
+      native_frame_pool_ = CapturedNv12FramePool::Create();
+    } catch (...) {
+      LOG_WARN("Windows capturer: failed to recreate native NV12 frame pool");
+    }
   }
   ResolveVirtualDisplayMode(!physical_mode_recovery_pending_ && physical_mode_restore_attempts_ == 0);
   native_cursor_enabled_.store(native_cursor_default_.load());
@@ -1336,10 +1357,27 @@ int ScreenCapturerWin::FinishStop() {
   ResetPostSecureDesktopState();
   physical_display_since_ = 0;
   int ret = 0;
+  std::unique_ptr<ScreenCapturer> stopped_impl;
   {
     std::lock_guard lock(impl_mutex_);
-    if (impl_) ret = impl_->Stop();
+    if (impl_) {
+      ret = impl_->Stop();
+      if (!running_.load(std::memory_order_acquire)) {
+        stopped_impl = std::move(impl_);
+      }
+    }
   }
+  if (stopped_impl) {
+    stopped_impl->Destroy();
+    stopped_impl.reset();
+  }
+  if (native_frame_pool_) {
+    native_frame_pool_->Clear();
+    native_frame_pool_.reset();
+  }
+  web_cursor_nv12_.clear();
+  web_cursor_nv12_.shrink_to_fit();
+  web_cursor_patch_.Reset();
   privacy_virtual_capture_.store(false);
   if (pre_privacy_monitor_ >= 0) RestorePrivacyStreamMapping();
   ReleaseNativeCursor();
@@ -1450,7 +1488,6 @@ int ScreenCapturerWin::Resume(int monitor_index) {
 
 int ScreenCapturerWin::SwitchTo(int monitor_index) {
   std::lock_guard<std::mutex> impl_lock(impl_mutex_);
-  if (!impl_) return -1;
   int backend_index = -1;
   {
     std::lock_guard<std::mutex> lock(alias_mutex_);
@@ -1458,6 +1495,11 @@ int ScreenCapturerWin::SwitchTo(int monitor_index) {
         monitor_index >= static_cast<int>(canonical_displays_.size()) ||
         canonical_displays_[monitor_index].width <= 0 ||
         canonical_displays_[monitor_index].height <= 0) return -1;
+    if (!impl_) {
+      if (running_.load(std::memory_order_acquire)) return -1;
+      monitor_index_.store(monitor_index, std::memory_order_relaxed);
+      return 0;
+    }
     const auto found = std::find(backend_to_canonical_.begin(),
                                   backend_to_canonical_.end(), monitor_index);
     if (found != backend_to_canonical_.end())
@@ -1474,7 +1516,11 @@ int ScreenCapturerWin::SwitchTo(int monitor_index) {
 int ScreenCapturerWin::ResetToInitialMonitor() {
   if (unattended_host_ && virtual_display_.active()) return SwitchTo(0);
   std::lock_guard<std::mutex> lock(impl_mutex_);
-  if (!impl_) return -1;
+  if (!impl_) {
+    if (running_.load(std::memory_order_acquire)) return -1;
+    monitor_index_.store(0, std::memory_order_relaxed);
+    return 0;
+  }
   const int ret = impl_->ResetToInitialMonitor();
   RebuildAliasesFromImpl(true);
   return ret;
@@ -1491,7 +1537,7 @@ int ScreenCapturerWin::GetCurrentMonitorIndex() const {
 
 bool ScreenCapturerWin::RefreshIdleDisplays(const std::function<bool(size_t)>& accept) {
   const auto now = GetTickCount64();
-  if (capture_task_.valid() || !impl_ || now < next_idle_display_probe_) return false;
+  if (capture_task_.valid() || !cb_ || now < next_idle_display_probe_) return false;
   next_idle_display_probe_ = now + 1000;
 
   if (virtual_display_busy_.load(std::memory_order_acquire)) return false;
@@ -1538,15 +1584,20 @@ bool ScreenCapturerWin::RefreshIdleDisplays(const std::function<bool(size_t)>& a
   if (displays.empty() || displays == GetDisplayInfoList() || !accept(displays.size()))
     return false;
 
-  std::lock_guard lock(impl_mutex_);
-  impl_ = std::move(desktop);
+  std::unique_ptr<ScreenCapturer> previous_impl;
   {
-    std::lock_guard alias_lock(alias_mutex_);
-    replacement_display_name_.clear();
-    replacement_display_slot_ = -1;
+    std::lock_guard lock(impl_mutex_);
+    previous_impl = std::move(impl_);
+    {
+      std::lock_guard alias_lock(alias_mutex_);
+      replacement_display_name_.clear();
+      replacement_display_slot_ = -1;
+    }
+    BuildCanonicalFromImpl(std::move(displays));
+    monitor_index_.store(0);
   }
-  BuildCanonicalFromImpl(std::move(displays));
-  monitor_index_.store(0);
+  if (previous_impl) previous_impl->Destroy();
+  desktop->Destroy();
   return true;
 }
 
@@ -1555,7 +1606,8 @@ void ScreenCapturerWin::BuildCanonicalFromImpl(std::vector<DisplayInfo> displays
   handle_to_canonical_index_.clear();
   stream_id_alias_.clear();
   canonical_displays_ = std::move(displays);
-  const auto backend_displays = impl_->GetDisplayInfoList();
+  const auto backend_displays =
+      impl_ ? impl_->GetDisplayInfoList() : canonical_displays_;
   backend_to_canonical_.assign(backend_displays.size(), -1);
   std::unordered_map<std::string, size_t> name_counts;
   for (const auto& display : canonical_displays_) {
@@ -1583,6 +1635,7 @@ void ScreenCapturerWin::BuildCanonicalFromImpl(std::vector<DisplayInfo> displays
 }
 
 void ScreenCapturerWin::RebuildAliasesFromImpl(bool preserve_backend_slots) {
+  if (!impl_) return;
   std::lock_guard<std::mutex> lock(alias_mutex_);
   stream_id_alias_.clear();
   auto current = impl_->GetDisplayInfoList();
@@ -1688,13 +1741,13 @@ bool ScreenCapturerWin::RestartCaptureBackendAfterSecureDesktop(bool isolated) {
     privacy_->CaptureDisplayLost();
   else
     NotifyPrivacyCapture(false);
-  if (!impl_ || !running_.load(std::memory_order_relaxed)) return false;
+  if (!running_.load(std::memory_order_relaxed)) return false;
   const int monitor = monitor_index_.load(std::memory_order_relaxed);
   // Isolation can start or change during secure capture. Pin the live IDD
   // on this restart so the next topology probe won't tear it down again.
   if (isolated && !BindIsolatedDisplay(monitor)) return false;
   LOG_INFO("Windows capturer: restarting DXGI/WGC/GDI after secure desktop");
-  impl_->Stop();
+  if (impl_) impl_->Stop();
   if (StartPreferredBackend(monitor)) {
     NotifyPrivacyCapture(true);
     return true;

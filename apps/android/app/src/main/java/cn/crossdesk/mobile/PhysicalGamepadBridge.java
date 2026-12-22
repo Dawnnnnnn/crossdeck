@@ -87,6 +87,8 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
     private boolean rumbleEnabled = true;
     private boolean heartbeatScheduled;
     private int phoneFallbackOwnerSlot = -1;
+    private volatile Runnable connectedCountListener;
+    private int lastReportedConnectedCount = -1;
 
     private final Runnable heartbeatTask = new Runnable() {
         @Override public void run() {
@@ -167,11 +169,30 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
         return rumbleEnabled;
     }
 
+    void setOnConnectedCountChanged(Runnable listener) {
+        connectedCountListener = listener;
+    }
+
+    static boolean isDriverReady(String driverStatus) {
+        return driverStatus == null || driverStatus.isEmpty() || "ready".equals(driverStatus);
+    }
+
+    private void notifyConnectedCountChanged() {
+        int count = connectedGamepadCount();
+        if (count == lastReportedConnectedCount) return;
+        lastReportedConnectedCount = count;
+        Runnable listener = connectedCountListener;
+        if (listener != null) {
+            mainHandler.post(listener);
+        }
+    }
+
     void start() {
         if (registered || inputManager == null) return;
         registered = true;
         inputManager.registerInputDeviceListener(this, mainHandler);
         scanConnectedDevices();
+        notifyConnectedCountChanged();
     }
 
     void stop() {
@@ -183,6 +204,7 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
         for (SlotState s : slots) {
             s.clearDevice();
         }
+        notifyConnectedCountChanged();
     }
 
     int connectedGamepadCount() {
@@ -516,6 +538,7 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
         if (wasSent) {
             emitState(slot, false, true);
         }
+        notifyConnectedCountChanged();
     }
 
     private void submitSlot(SlotState slot, boolean immediate) {
@@ -606,6 +629,7 @@ final class PhysicalGamepadBridge implements InputManager.InputDeviceListener {
         for (SlotState s : slots) {
             if (s.deviceId < 0) {
                 s.assignDevice(device);
+                notifyConnectedCountChanged();
                 return s;
             }
         }

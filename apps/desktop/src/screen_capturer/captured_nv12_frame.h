@@ -33,6 +33,17 @@ class CapturedNv12FramePool final
   CapturedNv12Frame* CopyFrom(const uint8_t* data, size_t size,
                               uint32_t width, uint32_t height);
 
+  // Thread-safely releases all cached idle NV12 buffers back to the heap.
+  // In-flight frames remain valid and subsequent CopyFrom() calls allocate
+  // fresh storage on demand.
+  void Clear() {
+    std::vector<std::vector<uint8_t>> discarded;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      discarded.swap(free_buffers_);
+    }
+  }
+
  private:
   explicit CapturedNv12FramePool(size_t max_cached_buffers);
   void Recycle(std::vector<uint8_t> storage);

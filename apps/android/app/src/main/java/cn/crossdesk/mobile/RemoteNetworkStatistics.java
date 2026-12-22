@@ -1,78 +1,373 @@
 package cn.crossdesk.mobile;
 
-import org.json.JSONObject;
 import java.util.ArrayDeque;
 import java.util.Locale;
+import org.json.JSONObject;
 
 /** Monotonic, thread-safe measurements; the UI samples these once a second, as on iOS. */
 final class RemoteNetworkStatistics {
     static final class Traffic {
-        final long inbound,outbound;final double loss;
-        Traffic(JSONObject json){inbound=json.optLong("inbound",-1);outbound=json.optLong("outbound",-1);loss=json.optDouble("loss",Double.NaN);}
+        final long inbound, outbound;
+        final double loss;
+
+        Traffic(JSONObject json) {
+            inbound = json.optLong("inbound", -1);
+            outbound = json.optLong("outbound", -1);
+            loss = json.optDouble("loss", Double.NaN);
+        }
     }
+
     static final class Report {
-        final Traffic[] traffic=new Traffic[4];final int mode;final boolean srtp;final double rtt;
-        final String decoder,localEndpoint,remoteEndpoint,relayProtocol;
-        Report(JSONObject json){
-            String[] keys={"video","audio","data","total"};
-            for(int i=0;i<keys.length;i++){JSONObject item=json.optJSONObject(keys[i]);traffic[i]=item==null?null:new Traffic(item);}
-            mode=json.optInt("mode",2);srtp=json.optBoolean("srtp");rtt=json.optDouble("rtt",Double.NaN);
-            decoder=json.optString("decoder","");
-            relayProtocol=json.optString("relayProtocol","");
-            localEndpoint=json.optString("localEndpoint","");
-            remoteEndpoint=json.optString("remoteEndpoint","");
+        final Traffic[] traffic = new Traffic[4];
+        final int mode;
+        final boolean srtp;
+        final double rtt;
+        final String decoder, localEndpoint, remoteEndpoint, relayProtocol;
+        final String p2pTransport, localCandidateType, remoteCandidateType;
+        final String connectionModeKey;
+        final boolean isDirect;
+        final String localNatType, remoteNatType, localNatFilter, tcpNatType;
+        final int localNatStep, remoteNatStep;
+        final String punchStrategy, punchStage;
+        final int punchEpoch;
+        final long punchElapsedMs;
+        final boolean punchFirewallBlocked;
+        final String portMappingProtocol, portMappingEndpoint;
+        final boolean portMappingInjected;
+        final int portMappingRenewCount;
+        final int routeDegradeCount;
+        final String routeDegradeReason;
+        final int routePreference;
+        final int multiEgressIpCount;
+        final boolean captivePortalDetected;
+        final int pathMtu;
+        final int roamRebindCount;
+
+        Report(JSONObject json) {
+            String[] keys = {"video", "audio", "data", "total"};
+            for (int i = 0; i < keys.length; i++) {
+                JSONObject item = json.optJSONObject(keys[i]);
+                traffic[i] = item == null ? null : new Traffic(item);
+            }
+            mode = json.optInt("mode", 2);
+            srtp = json.optBoolean("srtp");
+            rtt = json.optDouble("rtt", Double.NaN);
+            decoder = json.optString("decoder", "");
+            relayProtocol = json.optString("relayProtocol", "");
+            p2pTransport = json.optString("p2pTransport", "");
+            localEndpoint = json.optString("localEndpoint", "");
+            remoteEndpoint = json.optString("remoteEndpoint", "");
+            localCandidateType = json.optString("localCandidateType", "");
+            remoteCandidateType = json.optString("remoteCandidateType", "");
+            connectionModeKey = json.optString("connectionModeKey", "");
+            isDirect = json.has("isDirect")
+                    ? json.optBoolean("isDirect", false)
+                    : (connectionModeKey.isEmpty() ? mode == 0 : isDirectModeKey(connectionModeKey));
+
+            localNatType = json.optString("localNatType", "");
+            remoteNatType = json.optString("remoteNatType", "");
+            localNatStep = json.optInt("localNatStep", 0);
+            remoteNatStep = json.optInt("remoteNatStep", 0);
+            localNatFilter = json.optString("localNatFilter", "");
+            tcpNatType = json.optString("tcpNatType", "");
+
+            punchStrategy = json.optString("punchStrategy", "");
+            punchStage = json.optString("punchStage", "");
+            punchEpoch = json.optInt("punchEpoch", 0);
+            punchElapsedMs = json.optLong("punchElapsedMs", 0L);
+            punchFirewallBlocked = json.optBoolean("punchFirewallBlocked", false);
+
+            portMappingProtocol = json.optString("portMappingProtocol", "");
+            portMappingEndpoint = json.optString("portMappingEndpoint", "");
+            portMappingInjected = json.optBoolean("portMappingInjected", false);
+            portMappingRenewCount = json.optInt("portMappingRenewCount", 0);
+
+            routeDegradeCount = json.optInt("routeDegradeCount", 0);
+            routeDegradeReason = json.optString("routeDegradeReason", "");
+            routePreference = json.optInt("routePreference", 0);
+            multiEgressIpCount = json.optInt("multiEgressIpCount", 0);
+            captivePortalDetected = json.optBoolean("captivePortalDetected", false);
+            pathMtu = json.optInt("pathMtu", 0);
+            roamRebindCount = json.optInt("roamRebindCount", 0);
+        }
+
+        boolean isDirectConnection() {
+            return isDirect;
+        }
+
+        String modeLabel() {
+            if (!connectionModeKey.isEmpty()) {
+                return switch (connectionModeKey) {
+                    case "lan_direct" -> L10n.tr("LAN 直连");
+                    case "virtual_lan_direct" -> L10n.tr("虚拟内网直连");
+                    case "ipv6_direct" -> L10n.tr("IPv6 直连");
+                    case "ipv6_direct_tcp" -> L10n.tr("IPv6 直连 (TCP)");
+                    case "public_direct" -> L10n.tr("公网直连");
+                    case "public_direct_ip" -> L10n.tr("公网直连 (IP)");
+                    case "public_direct_tcp" -> L10n.tr("公网直连 (TCP)");
+                    case "relay_udp" -> L10n.tr("UDP 中继");
+                    case "relay_tcp" -> L10n.tr("TCP 中继");
+                    case "relay_tls" -> L10n.tr("TLS 中继");
+                    case "relay_peer" -> L10n.tr("中继 (对端)");
+                    case "relay_unknown", "relay" -> L10n.tr("中继");
+                    case "unknown" -> L10n.tr("未知");
+                    default -> "—";
+                };
+            }
+            if (mode == 0) return L10n.tr("P2P 直连");
+            if (mode == 1) {
+                return L10n.tr("TURN 中继") + (relayProtocol.isEmpty() ? "" : " (" + relayProtocol + ")");
+            }
+            return "—";
+        }
+
+        String natSummary() {
+            String local = formatNatEndpoint(localNatType, localNatStep);
+            String filterBadge = formatNatFilterBadge(localNatFilter);
+            if (!local.isEmpty() && !filterBadge.isEmpty()) local += filterBadge;
+            String remote = formatNatEndpoint(remoteNatType, remoteNatStep);
+            if (local.isEmpty() && remote.isEmpty()) return "";
+            String out = (local.isEmpty() ? "?" : local) + " ↔ " + (remote.isEmpty() ? "?" : remote);
+            if (!tcpNatType.isEmpty() && !"unknown".equals(tcpNatType)) {
+                out += " · TCP:" + formatNatEndpoint(tcpNatType, 0);
+            }
+            return out;
+        }
+
+        String punchSummary() {
+            StringBuilder summary = new StringBuilder();
+            if ("TCP".equalsIgnoreCase(p2pTransport)) {
+                summary.append("[TCP P2P]");
+            }
+            if (!punchStrategy.isEmpty()) {
+                if (summary.length() > 0) summary.append(' ');
+                summary.append(punchStrategy);
+            }
+            if (!punchStage.isEmpty()) {
+                if (summary.length() > 0) summary.append(" · ");
+                summary.append(punchStage);
+            }
+            StringBuilder detail = new StringBuilder();
+            if (punchEpoch > 0) {
+                detail.append('E').append(punchEpoch);
+            }
+            if (multiEgressIpCount > 1) {
+                appendDetail(detail, multiEgressIpCount + "IP");
+            }
+            if (pathMtu > 1200) {
+                appendDetail(detail, "MTU " + pathMtu);
+            }
+            if (roamRebindCount > 0) {
+                appendDetail(detail, "Roam×" + roamRebindCount);
+            }
+            if (captivePortalDetected) {
+                appendDetail(detail, "CaptivePortal");
+            }
+            if (punchElapsedMs > 0) {
+                appendDetail(detail, punchElapsedMs >= 1000
+                        ? (punchElapsedMs / 1000) + "s" : punchElapsedMs + "ms");
+            }
+            if (detail.length() > 0) {
+                if (summary.length() > 0) {
+                    summary.append(" (").append(detail).append(')');
+                } else {
+                    summary.append(detail);
+                }
+            }
+            return summary.toString();
+        }
+
+        String portMappingSummary() {
+            if (portMappingProtocol.isEmpty() && portMappingEndpoint.isEmpty()) return "";
+            StringBuilder result = new StringBuilder();
+            if (portMappingProtocol.isEmpty()) {
+                result.append(portMappingEndpoint);
+            } else if (portMappingEndpoint.isEmpty()) {
+                result.append(portMappingProtocol);
+            } else {
+                result.append(portMappingProtocol).append(' ').append(portMappingEndpoint);
+            }
+            if (portMappingInjected) result.append(" ✓");
+            if (portMappingRenewCount > 0) result.append(" (↻").append(portMappingRenewCount).append(')');
+            return result.toString();
+        }
+
+        String degradeSummary() {
+            if (routeDegradeCount <= 0) return "";
+            String summary = L10n.format("自动降级 {0} 次", routeDegradeCount);
+            if (!routeDegradeReason.isEmpty()) {
+                summary += " (" + routeDegradeReason + ")";
+            }
+            return summary;
+        }
+
+        boolean hasP2pDiagnostics() {
+            return !natSummary().isEmpty() || !punchSummary().isEmpty() || punchFirewallBlocked
+                    || !portMappingSummary().isEmpty() || !degradeSummary().isEmpty();
+        }
+
+        private static void appendDetail(StringBuilder builder, String token) {
+            if (builder.length() > 0) builder.append(" · ");
+            builder.append(token);
+        }
+
+        private static boolean isDirectModeKey(String key) {
+            return switch (key) {
+                case "lan_direct", "virtual_lan_direct", "ipv6_direct", "ipv6_direct_tcp",
+                        "public_direct", "public_direct_ip", "public_direct_tcp" -> true;
+                default -> false;
+            };
+        }
+
+        private static String formatNatStep(int step) {
+            if (step == 0) return "";
+            return "(" + (step > 0 ? "+" : "") + step + ")";
+        }
+
+        private static String formatNatEndpoint(String natType, int step) {
+            if (natType == null || natType.isEmpty()) return "";
+            return switch (natType) {
+                case "none" -> "None";
+                case "cone" -> "Cone";
+                case "linear-symmetric" -> "Linear" + formatNatStep(step);
+                case "random-symmetric" -> "Random";
+                case "unknown" -> "Unknown";
+                default -> step != 0 ? natType + formatNatStep(step) : natType;
+            };
+        }
+
+        private static String formatNatFilterBadge(String filter) {
+            if (filter == null) return "";
+            return switch (filter) {
+                case "full-cone" -> "(FC)";
+                case "restricted" -> "(AR)";
+                case "port-restricted" -> "(PR)";
+                default -> "";
+            };
         }
     }
+
     static final class Snapshot {
-        final Report report;final int fps,width,height;final double latency,rtt;
-        final String remoteEncoder,localDecoder,host,captureMethod;
-        Snapshot(Report report,int fps,int width,int height,double latency,double rtt,
-                 String remoteEncoder,String localDecoder,String host,String captureMethod) {
-            this.report=report;this.fps=fps;this.width=width;this.height=height;
-            this.latency=latency;this.rtt=rtt;this.remoteEncoder=remoteEncoder;
-            this.localDecoder=localDecoder;this.host=host;this.captureMethod=captureMethod;
+        final Report report;
+        final int fps, width, height;
+        final double latency, rtt;
+        final String remoteEncoder, localDecoder, host, captureMethod;
+
+        Snapshot(Report report, int fps, int width, int height, double latency, double rtt,
+                 String remoteEncoder, String localDecoder, String host, String captureMethod) {
+            this.report = report;
+            this.fps = fps;
+            this.width = width;
+            this.height = height;
+            this.latency = latency;
+            this.rtt = rtt;
+            this.remoteEncoder = remoteEncoder;
+            this.localDecoder = localDecoder;
+            this.host = host;
+            this.captureMethod = captureMethod;
         }
-        String mode(){return report==null?"—":report.mode==0?L10n.tr("P2P 直连"):report.mode==1?L10n.tr("TURN 中继")+(report.relayProtocol.isEmpty()?"":" ("+report.relayProtocol+")"):"—";}
-        String resolution(){return width>0&&height>0?width+" × "+height:"—";}
+
+        String mode() {
+            return report == null ? "—" : report.modeLabel();
+        }
+
+        boolean isDirect() {
+            return report != null && report.isDirectConnection();
+        }
+
+        String resolution() {
+            return width > 0 && height > 0 ? width + " × " + height : "—";
+        }
     }
+
     private static final class Frame {
-        final double time,latency;Frame(double time,double latency){this.time=time;this.latency=latency;}
+        final double time, latency;
+
+        Frame(double time, double latency) {
+            this.time = time;
+            this.latency = latency;
+        }
     }
+
     private Report report;
-    private String remoteEncoder="", host="—", captureMethod="";
-    private double reportTime,rttTime,averageRtt=Double.NaN;
+    private String remoteEncoder = "", host = "—", captureMethod = "";
+    private double reportTime, rttTime, averageRtt = Double.NaN;
     private long lastFrameId;
-    private int width,height;
-    private final ArrayDeque<Frame> frames=new ArrayDeque<>();
-    static double now(){return System.nanoTime()/1_000_000_000.0;}
+    private int width, height;
+    private final ArrayDeque<Frame> frames = new ArrayDeque<>();
+
+    static double now() {
+        return System.nanoTime() / 1_000_000_000.0;
+    }
+
     synchronized void receiveHost(String platform, String version) {
         String name = platform.isEmpty() || platform.equals("unknown") ? "—" : RemoteShortcuts.platformName(platform);
         host = name.equals("—") && version.isEmpty() ? "—" : name + " / " + (version.isEmpty() ? "—" : version);
     }
+
     synchronized void receiveVideoStatus(String encoder, String method) {
         remoteEncoder = encoder;
         captureMethod = method;
     }
-    synchronized void receive(Report value,double now){
-        report=value;reportTime=now;
-        if(!Double.isFinite(value.rtt)||value.rtt<0||value.rtt>2000)return;
-        averageRtt=Double.isFinite(averageRtt)&&now-rttTime<3?averageRtt+.25*(value.rtt-averageRtt):value.rtt;rttTime=now;
+
+    synchronized void receive(Report value, double now) {
+        report = value;
+        reportTime = now;
+        if (!Double.isFinite(value.rtt) || value.rtt < 0 || value.rtt > 2000) return;
+        averageRtt = Double.isFinite(averageRtt) && now - rttTime < 3
+                ? averageRtt + .25 * (value.rtt - averageRtt) : value.rtt;
+        rttTime = now;
     }
-    synchronized void frame(long id,double latency,int width,int height,double now){
-        if(id<=lastFrameId||width<=0||height<=0)return;lastFrameId=id;this.width=width;this.height=height;
+
+    synchronized void frame(long id, double latency, int width, int height, double now) {
+        if (id <= lastFrameId || width <= 0 || height <= 0) return;
+        lastFrameId = id;
+        this.width = width;
+        this.height = height;
         // Native code validates clock calibration before adding local decode/render waits.
         // A valid but slow frame must not disappear just because its delay exceeds 5 s.
-        prune(now);frames.addLast(new Frame(now,Double.isFinite(latency)&&latency>=0?latency:Double.NaN));
-        while(frames.size()>240)frames.removeFirst();
+        prune(now);
+        frames.addLast(new Frame(now, Double.isFinite(latency) && latency >= 0 ? latency : Double.NaN));
+        while (frames.size() > 240) frames.removeFirst();
     }
-    synchronized void resetVideo(){frames.clear();width=height=0;}
-    synchronized Snapshot snapshot(double now){
-        prune(now);double total=0;int count=0;
-        for(Frame frame:frames)if(Double.isFinite(frame.latency)){total+=frame.latency;count++;}
-        return new Snapshot(now-reportTime<3?report:null,frames.size(),width,height,count==0?Double.NaN:total/count,now-rttTime<3?averageRtt:Double.NaN,remoteEncoder,report==null?"":report.decoder,host,captureMethod);
+
+    synchronized void resetVideo() {
+        frames.clear();
+        width = height = 0;
     }
-    private void prune(double now){while(!frames.isEmpty()&&now-frames.peekFirst().time>=1)frames.removeFirst();}
-    static String bitrate(long value){return value<0?"—":value>=1_000_000?String.format(Locale.ROOT,"%.1f Mbps",value/1_000_000.0):value>=1000?String.format(Locale.ROOT,"%.0f Kbps",value/1000.0):value+" bps";}
-    static String loss(double value){return Double.isFinite(value)&&value>=0?String.format(Locale.ROOT,"%.1f%%",value*100):"—";}
-    static String latency(double value){return !Double.isFinite(value)||value<0?"—":value<1?"<1 ms":String.format(Locale.ROOT,"%.0f ms",value);}
+
+    synchronized Snapshot snapshot(double now) {
+        prune(now);
+        double total = 0;
+        int count = 0;
+        for (Frame frame : frames) {
+            if (Double.isFinite(frame.latency)) {
+                total += frame.latency;
+                count++;
+            }
+        }
+        return new Snapshot(now - reportTime < 3 ? report : null, frames.size(), width, height,
+                count == 0 ? Double.NaN : total / count, now - rttTime < 3 ? averageRtt : Double.NaN,
+                remoteEncoder, report == null ? "" : report.decoder, host, captureMethod);
+    }
+
+    private void prune(double now) {
+        while (!frames.isEmpty() && now - frames.peekFirst().time >= 1) frames.removeFirst();
+    }
+
+    static String bitrate(long value) {
+        return value < 0 ? "—"
+                : value >= 1_000_000 ? String.format(Locale.ROOT, "%.1f Mbps", value / 1_000_000.0)
+                : value >= 1000 ? String.format(Locale.ROOT, "%.0f Kbps", value / 1000.0)
+                : value + " bps";
+    }
+
+    static String loss(double value) {
+        return Double.isFinite(value) && value >= 0 ? String.format(Locale.ROOT, "%.1f%%", value * 100) : "—";
+    }
+
+    static String latency(double value) {
+        return !Double.isFinite(value) || value < 0 ? "—"
+                : value < 1 ? "<1 ms" : String.format(Locale.ROOT, "%.0f ms", value);
+    }
 }

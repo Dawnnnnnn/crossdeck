@@ -606,4 +606,110 @@
     <string name="text_595d7f6281217a39" formatted="false">"Remote muted"</string>
     <string name="text_3181f396575483c5" formatted="false">"The remote device does not support muting its local speaker"</string>
     <string name="text_1d7d54645c557c28" formatted="false">"Could not change remote speaker state"</string>
+    <string name="text_047aff92b8beda5c" formatted="false">"Remote macOS session is locked"</string>
+    <string name="text_0de6073cce5855e2" formatted="false">"Remote Linux session is locked"</string>
+    <string name="text_62c925178b3b7baf" formatted="false">"macOS account password"</string>
+    <string name="text_f9bf576fbff3cb82" formatted="false">"Linux account password"</string>
+    <string name="text_1bb6aaaad8fea2bc" formatted="false">"Confirm use of the saved password for this macOS account"</string>
+    <string name="text_c3d022f9b4a5b300" formatted="false">"Confirm use of the saved password for this Linux account"</string>
+    <string name="text_ae0c098b7ced1f9c" formatted="false">"macOS rejected the password. Try again on the remote lock screen."</string>
+    <string name="text_305fcbca44f894a1" formatted="false">"Linux rejected the password. Try again on the remote sign-in screen."</string>
+    <string name="text_4932e171edaff2d1" formatted="false">"Could not submit the macOS password."</string>
+    <string name="text_99c6a13d87bcdc33" formatted="false">"Could not submit the Linux password."</string>
+    <string name="text_d302319202b09dd2" formatted="false">"Lock remote device"</string>
+    <string name="text_01be8dc9050e952b" formatted="false">"Send Ctrl+Alt+Del"</string>
+    <string name="text_18a8c49e320a5a38" formatted="false">"LAN Direct"</string>
+    <string name="text_58fe5c5814ff6292" formatted="false">"Virtual LAN"</string>
+    <string name="text_473289db16cd0531" formatted="false">"IPv6 Direct"</string>
+    <string name="text_db07f4cdf8fcd89e" formatted="false">"IPv6 Direct (TCP)"</string>
+    <string name="text_fa12d8848d98cb34" formatted="false">"Public Direct"</string>
+    <string name="text_f7e20f290fd0d2e5" formatted="false">"Public Direct (IP)"</string>
+    <string name="text_c4212d577fbb77e6" formatted="false">"Public Direct (TCP)"</string>
+    <string name="text_4b64ab7a96263ffa" formatted="false">"UDP Relay"</string>
+    <string name="text_806ee289bd42cd4a" formatted="false">"TCP Relay"</string>
+    <string name="text_02df7b8b0b05ba6d" formatted="false">"TLS Relay"</string>
+    <string name="text_b17f4ac1e2106058" formatted="false">"Relay (Peer)"</string>
+    <string name="text_715ce81251a45319" formatted="false">"Relay"</string>
+    <string name="text_7eb336e42cb5076b" formatted="false">"Auto"</string>
+    <string name="text_aaddfc2983ceeb6f" formatted="false">"Target FPS"</string>
+    <string name="text_c77c3bc90fa721f4" formatted="false">"Gamepad passthrough"</string>
+    <string name="text_f680924d90ae397c" formatted="false">"Gamepad vibration feedback"</string>
+    <string name="text_d3524db15c26ee38" formatted="false">"Connected gamepads: {0}"</string>
+    <string name="text_9c39b3b8bcc95cd2" formatted="false">"No local gamepad detected"</string>
+    <string name="text_80cb751aeffb0af7" formatted="false">"Gamepad input is paused in view-only mode."</string>
+    <string name="text_d1fc88e48689abcb" formatted="false">"The remote host does not have the open-source ViGEmBus virtual gamepad driver installed. Please install ViGEmBus on the remote device and try again."</string>
+    <string name="text_a09518327ab5a045" formatted="false">"The remote host lacks write permission for /dev/uinput. Please configure /dev/uinput permissions on the remote device and try again."</string>
+    <string name="text_2c548a4e790a1514" formatted="false">"The remote host operating system does not currently support virtual gamepad injection."</string>
+    <string name="text_7e868fd793a5c088" formatted="false">"This remote host version does not support gamepad passthrough."</string>
+    <string name="text_4416e6921816ce02" formatted="false">"Scale (DPI)"</string>
+    <string name="text_1452deafc6d96546" formatted="false">"Recommended"</string>
+    <string name="text_d97bf7258d51089e" formatted="false">"Applying display scale…"</string>
+    <string name="text_4dee8d808a3a979f" formatted="false">"Cannot change scale while the remote desktop is locked or inactive."</string>
+    <string name="text_2ae31d5c7ee8ec96" formatted="false">"Custom scaling is active on the remote display and cannot be changed automatically."</string>
+    <string name="text_a47894e4f38d6901" formatted="false">"Failed to change display scale. Please try again."</string>
+    <string name="text_030e28ea3c0b83b9" formatted="false">"Remote host upgrade"</string>
+    <string name="text_deb09a0f686f5700" formatted="false">"Check for host update"</string>
+    <string name="text_deeb6fc329e07cf2" formatted="false">"Upgrade now"</string>
+    <string name="text_cd7385e86793d070" formatted="false">"Confirm remote host upgrade"</string>
+    <string name="text_d107bae3c1bb4f82" formatted="false">"Start upgrade"</string>
+    <string name="text_e56402ddd85020a5" formatted="false">"Cancel reconnect"</string>
+    <string name="text_658d3f692b7a4934" formatted="false">"Checking for host updates…"</string>
+    <string name="text_84e3495a6a992c7c" formatted="false">"The remote host is already up to date (v{0})."</string>
+    <string name="text_af16c3caac3a32cb" formatted="false">"The remote host is already up to date."</string>
+    <string name="text_9d8c25d46dd41088" formatted="false">"Upgrade to v{0}"</string>
+    <string name="text_a9f2f936df102503" formatted="false">"Version v{0} is available. Click to start upgrading."</string>
+    <string name="text_baddea56732b569e" formatted="false">"A new version is available. Click to start upgrading."</string>
+    <string name="text_4a36c2b80ba01733" formatted="false">"Downloading {0}%"</string>
+    <string name="text_bdce01a89534a0b8" formatted="false">"Downloading host update package… {0}%"</string>
+    <string name="text_30bfc354f6729ead" formatted="false">"Verifying…"</string>
+    <string name="text_d98dd8280742df20" formatted="false">"Verifying update package signature and integrity…"</string>
+    <string name="text_03a68e6a7a5a7aaf" formatted="false">"Awaiting remote authorization"</string>
+    <string name="text_cd9716a779e2f9a9" formatted="false">"The update package is verified and ready. Please approve the administrator prompt on the remote desktop to continue."</string>
+    <string name="text_fc08f57a54c06c12" formatted="false">"Installing…"</string>
+    <string name="text_1c9c86912a19c74b" formatted="false">"Remote host is silently installing the update…"</string>
+    <string name="text_97f48cbf73984790" formatted="false">"Restarting…"</string>
+    <string name="text_90c5a85fdf95eaca" formatted="false">"Remote host is upgrading and restarting; waiting to reconnect automatically…"</string>
+    <string name="text_4d89534be8d27cb9" formatted="false">"Remote host is upgrading and restarting; waiting to reconnect automatically… ({0}s)"</string>
+    <string name="text_356929aea5e770a6" formatted="false">"Retry remote upgrade"</string>
+    <string name="text_afc25a9750333a61" formatted="false">"Remote upgrades are disabled on the host."</string>
+    <string name="text_c919fd54e6c39b31" formatted="false">"Portable builds do not support remote automatic upgrades."</string>
+    <string name="text_6a24e526a7d5263f" formatted="false">"Remote upgrade is unavailable without a graphical authorization environment."</string>
+    <string name="text_a05e1547e32266a5" formatted="false">"An upgrade is already in progress on the remote host."</string>
+    <string name="text_098d3764a98ff094" formatted="false">"Remote upgrade failed: {0}"</string>
+    <string name="text_84d35234c55f4281" formatted="false">"Remote upgrade failed. Please try again later."</string>
+    <string name="text_9c02a1cc73574815" formatted="false">"Supports silent background upgrades with automatic reconnect."</string>
+    <string name="text_f93d570cbd8cdbd9" formatted="false">"Supports background download and verification; remote authorization is needed to install."</string>
+    <string name="text_413db14d74943b7a" formatted="false">"The remote host will be upgraded to v{0}."</string>
+    <string name="text_7438043189143d7b" formatted="false">"The remote host will be upgraded to the latest signed official release."</string>
+    <string name="text_f43e8868bf6a168a" formatted="false">"The host supports silent background upgrades and will restart automatically; this viewer will reconnect automatically."</string>
+    <string name="text_cc9b6cf24f5ff7eb" formatted="false">"The host will download and verify the signed package in the background; administrator authorization on the remote desktop will be required to install."</string>
+    <string name="text_da17698405f721f8" formatted="false">"Timed out waiting for the remote host to restart. Please reconnect manually later."</string>
+    <string name="text_d27fa961ca7fe1fa" formatted="false">"Remote host upgraded to v{0} successfully!"</string>
+    <string name="text_6147b0c3c1f3410c" formatted="false">"Reconnected, but the remote host is still on v{0}."</string>
+    <string name="text_ffb5c14f295b6b88" formatted="false">"Reconnected to the remote host."</string>
+    <string name="text_871251acbfa22829" formatted="false">"Auto-match local resolution"</string>
+    <string name="text_422285e8677763ff" formatted="false">"The remote host version does not support automatic resolution matching."</string>
+    <string name="text_8776eb9ecfd78720" formatted="false">"Could not switch to local resolution; keeping the current display mode."</string>
+    <string name="text_aadeef86dbf29b9e" formatted="false">"Matched via virtual display; original display will restore automatically on disconnect."</string>
+    <string name="text_ea81fd9ed3ccec7f" formatted="false">"Uses a virtual display on demand when the physical screen does not support it; restores automatically on disconnect."</string>
+    <string name="text_b4a2900945e66e5c" formatted="false">"Video codec"</string>
+    <string name="text_45e7ab36bfde0c1f" formatted="false">"Export diagnostic logs"</string>
+    <string name="text_62731d95bc805803" formatted="false">"Exporting…"</string>
+    <string name="text_b843e0b637037234" formatted="false">"Save CrossDeck and MiniRTC logs with basic version information as a ZIP file."</string>
+    <string name="text_b314ac5278970bdd" formatted="false">"Diagnostic logs exported. Attach the ZIP to your GitHub issue."</string>
+    <string name="text_3c59357820e4db09" formatted="false">"The log file is too large to export."</string>
+    <string name="text_976b015a13541795" formatted="false">"No logs were found to export."</string>
+    <string name="text_186671e8dbefec09" formatted="false">"Remote screen is locked"</string>
+    <string name="text_3d7a8ebef97a656c" formatted="false">"Remote computer locked"</string>
+    <string name="text_095d7d3cc16f4617" formatted="false">"Punch"</string>
+    <string name="text_c263674112e4f7fe" formatted="false">"Port map"</string>
+    <string name="text_e36cdd570f98cc50" formatted="false">"Firewall blocked"</string>
+    <string name="text_5afdac77e6a215ff" formatted="false">"Degrade"</string>
+    <string name="text_8831dec1a24b017b" formatted="false">"Auto-downgraded {0}x"</string>
+    <string name="text_0191875c594f3bd2" formatted="false">"Re-punch"</string>
+    <string name="text_dbf995773dcaf37b" formatted="false">"P2P re-punch requested"</string>
+    <string name="text_a8f5d96c7362d225" formatted="false">"Failed to switch route. Please try again."</string>
+    <string name="text_dabb1667d88f3143" formatted="false">"Network route"</string>
+    <string name="text_4e2a817d9b817d65" formatted="false">"Gamepad"</string>
+    <string name="text_db43c41a66bda2a8" formatted="false">"Clipboard text exceeds 4 MiB"</string>
 </resources>

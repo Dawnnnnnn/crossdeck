@@ -606,4 +606,110 @@
     <string name="text_595d7f6281217a39" formatted="false">"Uzak sessiz"</string>
     <string name="text_3181f396575483c5" formatted="false">"Uzak cihaz yerel hoparlörü sessize almayı desteklemiyor"</string>
     <string name="text_1d7d54645c557c28" formatted="false">"Uzak cihazın ses durumu değiştirilemedi"</string>
+    <string name="text_047aff92b8beda5c" formatted="false">"Uzak macOS oturumu kilitli"</string>
+    <string name="text_0de6073cce5855e2" formatted="false">"Uzak Linux oturumu kilitli"</string>
+    <string name="text_62c925178b3b7baf" formatted="false">"macOS hesabı parolası"</string>
+    <string name="text_f9bf576fbff3cb82" formatted="false">"Linux hesabı parolası"</string>
+    <string name="text_1bb6aaaad8fea2bc" formatted="false">"Bu macOS hesabı için kayıtlı parolanın kullanımını onaylayın"</string>
+    <string name="text_c3d022f9b4a5b300" formatted="false">"Bu Linux hesabı için kayıtlı parolanın kullanımını onaylayın"</string>
+    <string name="text_ae0c098b7ced1f9c" formatted="false">"macOS parolayı reddetti. Uzak kilit ekranında yeniden deneyin."</string>
+    <string name="text_305fcbca44f894a1" formatted="false">"Linux parolayı reddetti. Uzak oturum açma ekranında yeniden deneyin."</string>
+    <string name="text_4932e171edaff2d1" formatted="false">"macOS parolası gönderilemedi."</string>
+    <string name="text_99c6a13d87bcdc33" formatted="false">"Linux parolası gönderilemedi."</string>
+    <string name="text_d302319202b09dd2" formatted="false">"Uzak cihazı kilitle"</string>
+    <string name="text_01be8dc9050e952b" formatted="false">"Ctrl+Alt+Del gönder"</string>
+    <string name="text_18a8c49e320a5a38" formatted="false">"LAN doğrudan"</string>
+    <string name="text_58fe5c5814ff6292" formatted="false">"Sanal LAN"</string>
+    <string name="text_473289db16cd0531" formatted="false">"IPv6 doğrudan"</string>
+    <string name="text_db07f4cdf8fcd89e" formatted="false">"IPv6 doğrudan (TCP)"</string>
+    <string name="text_fa12d8848d98cb34" formatted="false">"Genel doğrudan"</string>
+    <string name="text_f7e20f290fd0d2e5" formatted="false">"Doğrudan (IP)"</string>
+    <string name="text_c4212d577fbb77e6" formatted="false">"Doğrudan (TCP)"</string>
+    <string name="text_4b64ab7a96263ffa" formatted="false">"UDP Aktarıcı"</string>
+    <string name="text_806ee289bd42cd4a" formatted="false">"TCP Aktarıcı"</string>
+    <string name="text_02df7b8b0b05ba6d" formatted="false">"TLS Aktarıcı"</string>
+    <string name="text_b17f4ac1e2106058" formatted="false">"Aktarıcı (uç)"</string>
+    <string name="text_715ce81251a45319" formatted="false">"Aktarıcı"</string>
+    <string name="text_7eb336e42cb5076b" formatted="false">"Otomatik"</string>
+    <string name="text_aaddfc2983ceeb6f" formatted="false">"Hedef FPS"</string>
+    <string name="text_c77c3bc90fa721f4" formatted="false">"Oyun kumandası aktarımı"</string>
+    <string name="text_f680924d90ae397c" formatted="false">"Kumanda titreşim geri bildirimi"</string>
+    <string name="text_d3524db15c26ee38" formatted="false">"Bağlı oyun kumandası: {0}"</string>
+    <string name="text_9c39b3b8bcc95cd2" formatted="false">"Yerel oyun kumandası algılanmadı"</string>
+    <string name="text_80cb751aeffb0af7" formatted="false">"Yalnızca görüntüleme modunda oyun kumandası girişi duraklatıldı."</string>
+    <string name="text_d1fc88e48689abcb" formatted="false">"Uzak cihazda açık kaynaklı ViGEmBus sanal oyun kumandası sürücüsü yüklü değil. Lütfen uzak cihaza ViGEmBus yükleyip tekrar deneyin."</string>
+    <string name="text_a09518327ab5a045" formatted="false">"Uzak cihazda /dev/uinput yazma izni yok. Lütfen uzak cihazda /dev/uinput izinlerini yapılandırıp tekrar deneyin."</string>
+    <string name="text_2c548a4e790a1514" formatted="false">"Uzak cihazın işletim sistemi şu anda sanal oyun kumandası girişini desteklemiyor."</string>
+    <string name="text_7e868fd793a5c088" formatted="false">"Bu uzak cihaz sürümü oyun kumandası aktarımını desteklemiyor."</string>
+    <string name="text_4416e6921816ce02" formatted="false">"Ölçek (DPI)"</string>
+    <string name="text_1452deafc6d96546" formatted="false">"Önerilen"</string>
+    <string name="text_d97bf7258d51089e" formatted="false">"Ekran ölçeği uygulanıyor…"</string>
+    <string name="text_4dee8d808a3a979f" formatted="false">"Uzak masaüstü kilitli veya etkin değilken ölçek değiştirilemez."</string>
+    <string name="text_2ae31d5c7ee8ec96" formatted="false">"Uzak ekranda özel ölçeklendirme etkin olduğundan otomatik değiştirilemez."</string>
+    <string name="text_a47894e4f38d6901" formatted="false">"Ekran ölçeği değiştirilemedi. Lütfen tekrar deneyin."</string>
+    <string name="text_030e28ea3c0b83b9" formatted="false">"Uzak ana bilgisayarı yükselt"</string>
+    <string name="text_deb09a0f686f5700" formatted="false">"Ana bilgisayar güncellemesini denetle"</string>
+    <string name="text_deeb6fc329e07cf2" formatted="false">"Şimdi yükselt"</string>
+    <string name="text_cd7385e86793d070" formatted="false">"Uzak yükseltmeyi onayla"</string>
+    <string name="text_d107bae3c1bb4f82" formatted="false">"Yükseltmeyi başlat"</string>
+    <string name="text_e56402ddd85020a5" formatted="false">"Yeniden bağlanmayı iptal et"</string>
+    <string name="text_658d3f692b7a4934" formatted="false">"Ana bilgisayar güncellemeleri denetleniyor…"</string>
+    <string name="text_84e3495a6a992c7c" formatted="false">"Uzak ana bilgisayar zaten güncel (v{0})."</string>
+    <string name="text_af16c3caac3a32cb" formatted="false">"Uzak ana bilgisayar zaten güncel."</string>
+    <string name="text_9d8c25d46dd41088" formatted="false">"v{0} sürümüne yükselt"</string>
+    <string name="text_a9f2f936df102503" formatted="false">"v{0} sürümü mevcut. Yükseltmeyi başlatmak için tıklayın."</string>
+    <string name="text_baddea56732b569e" formatted="false">"Yeni bir sürüm mevcut. Yükseltmeyi başlatmak için tıklayın."</string>
+    <string name="text_4a36c2b80ba01733" formatted="false">"İndiriliyor %{0}"</string>
+    <string name="text_bdce01a89534a0b8" formatted="false">"Ana bilgisayar güncelleme paketi indiriliyor… %{0}"</string>
+    <string name="text_30bfc354f6729ead" formatted="false">"Doğrulanıyor…"</string>
+    <string name="text_d98dd8280742df20" formatted="false">"Güncelleme paketinin imzası ve bütünlüğü doğrulanıyor…"</string>
+    <string name="text_03a68e6a7a5a7aaf" formatted="false">"Uzak yetki bekleniyor"</string>
+    <string name="text_cd9716a779e2f9a9" formatted="false">"Güncelleme paketi doğrulandı ve hazır. Kuruluma devam etmek için uzak masaüstündeki yönetici onayını verin."</string>
+    <string name="text_fc08f57a54c06c12" formatted="false">"Yükleniyor…"</string>
+    <string name="text_1c9c86912a19c74b" formatted="false">"Uzak ana bilgisayar güncellemeyi sessizce kuruyor…"</string>
+    <string name="text_97f48cbf73984790" formatted="false">"Yeniden başlatılıyor…"</string>
+    <string name="text_90c5a85fdf95eaca" formatted="false">"Uzak ana bilgisayar yükseltiliyor ve yeniden başlatılıyor; otomatik yeniden bağlantı bekleniyor…"</string>
+    <string name="text_4d89534be8d27cb9" formatted="false">"Uzak ana bilgisayar yükseltiliyor ve yeniden başlatılıyor; otomatik yeniden bağlantı… ({0}sn)"</string>
+    <string name="text_356929aea5e770a6" formatted="false">"Uzak yükseltmeyi yeniden dene"</string>
+    <string name="text_afc25a9750333a61" formatted="false">"Ana bilgisayarda uzak yükseltme devre dışı bırakılmış."</string>
+    <string name="text_c919fd54e6c39b31" formatted="false">"Taşınabilir sürümler uzaktan otomatik yükseltmeyi desteklemez."</string>
+    <string name="text_6a24e526a7d5263f" formatted="false">"Grafiksel yetkilendirme ortamı olmadan uzak yükseltme desteklenmiyor."</string>
+    <string name="text_a05e1547e32266a5" formatted="false">"Uzak ana bilgisayarda zaten bir yükseltme işlemi devam ediyor."</string>
+    <string name="text_098d3764a98ff094" formatted="false">"Uzak yükseltme başarısız: {0}"</string>
+    <string name="text_84d35234c55f4281" formatted="false">"Uzak yükseltme başarısız oldu. Lütfen daha sonra tekrar deneyin."</string>
+    <string name="text_9c02a1cc73574815" formatted="false">"Otomatik yeniden bağlanmalı sessiz arka plan yükseltmesini destekler."</string>
+    <string name="text_f93d570cbd8cdbd9" formatted="false">"Arka planda indirme ve doğrulamayı destekler; kurulum için uzak onay gerekir."</string>
+    <string name="text_413db14d74943b7a" formatted="false">"Uzak ana bilgisayar v{0} sürümüne yükseltilecek."</string>
+    <string name="text_7438043189143d7b" formatted="false">"Uzak ana bilgisayar en son imzalı resmi sürüme yükseltilecek."</string>
+    <string name="text_f43e8868bf6a168a" formatted="false">"Ana bilgisayar arka planda sessiz yükseltmeyi destekler ve otomatik olarak yeniden başlar; otomatik yeniden bağlanılır."</string>
+    <string name="text_cc9b6cf24f5ff7eb" formatted="false">"Ana bilgisayar imzalı paketi arka planda indirip doğrular; kurulum için uzak masaüstünde yönetici onayı gerekecektir."</string>
+    <string name="text_da17698405f721f8" formatted="false">"Uzak ana bilgisayarın yeniden başlaması beklenirken zaman aşımına uğradı. Lütfen daha sonra elle bağlanın."</string>
+    <string name="text_d27fa961ca7fe1fa" formatted="false">"Uzak ana bilgisayar başarıyla v{0} sürümüne yükseltildi!"</string>
+    <string name="text_6147b0c3c1f3410c" formatted="false">"Yeniden bağlanıldı ancak uzak ana bilgisayar hâlâ v{0} sürümünde."</string>
+    <string name="text_ffb5c14f295b6b88" formatted="false">"Uzak ana bilgisayara yeniden bağlanıldı."</string>
+    <string name="text_871251acbfa22829" formatted="false">"Yerel çözünürlüğe otomatik eşle"</string>
+    <string name="text_422285e8677763ff" formatted="false">"Uzak ana bilgisayar sürümü otomatik çözünürlük eşlemeyi desteklemiyor."</string>
+    <string name="text_8776eb9ecfd78720" formatted="false">"Yerel çözünürlüğe geçilemedi; mevcut çözünürlük korunuyor."</string>
+    <string name="text_aadeef86dbf29b9e" formatted="false">"Sanal ekran ile yerel çözünürlüğe eşlendi; bağlantı kesilince özgün ekran geri yüklenir."</string>
+    <string name="text_ea81fd9ed3ccec7f" formatted="false">"Fiziksel ekran desteklemiyorsa gerektiğinde sanal ekran kullanır; bağlantı kesilince otomatik geri yüklenir."</string>
+    <string name="text_b4a2900945e66e5c" formatted="false">"Video kodlama biçimi"</string>
+    <string name="text_45e7ab36bfde0c1f" formatted="false">"Tanılama günlüklerini dışa aktar"</string>
+    <string name="text_62731d95bc805803" formatted="false">"Dışa aktarılıyor…"</string>
+    <string name="text_b843e0b637037234" formatted="false">"CrossDeck ve MiniRTC günlüklerini temel sürüm bilgileriyle birlikte bir ZIP dosyasına kaydeder."</string>
+    <string name="text_b314ac5278970bdd" formatted="false">"Tanılama günlükleri dışa aktarıldı. ZIP dosyasını GitHub’daki sorun bildiriminize ekleyin."</string>
+    <string name="text_3c59357820e4db09" formatted="false">"Günlük dosyası dışa aktarılamayacak kadar büyük."</string>
+    <string name="text_976b015a13541795" formatted="false">"Dışa aktarılacak günlük bulunamadı."</string>
+    <string name="text_186671e8dbefec09" formatted="false">"Uzak ekran kilitli"</string>
+    <string name="text_3d7a8ebef97a656c" formatted="false">"Uzak bilgisayar kilitlendi"</string>
+    <string name="text_095d7d3cc16f4617" formatted="false">"NAT delme"</string>
+    <string name="text_c263674112e4f7fe" formatted="false">"Port eşleme"</string>
+    <string name="text_e36cdd570f98cc50" formatted="false">"Güvenlik duvarı engelledi"</string>
+    <string name="text_5afdac77e6a215ff" formatted="false">"Otomatik düşürme"</string>
+    <string name="text_8831dec1a24b017b" formatted="false">"Otomatik düşürme {0}×"</string>
+    <string name="text_0191875c594f3bd2" formatted="false">"Yeniden dene"</string>
+    <string name="text_dbf995773dcaf37b" formatted="false">"P2P yeniden deneme istendi"</string>
+    <string name="text_a8f5d96c7362d225" formatted="false">"Rota değiştirilemedi. Lütfen tekrar deneyin."</string>
+    <string name="text_dabb1667d88f3143" formatted="false">"Ağ rotası"</string>
+    <string name="text_4e2a817d9b817d65" formatted="false">"Oyun kolu"</string>
+    <string name="text_db43c41a66bda2a8" formatted="false">"Pano metni 4 MiB sınırını aşıyor"</string>
 </resources>

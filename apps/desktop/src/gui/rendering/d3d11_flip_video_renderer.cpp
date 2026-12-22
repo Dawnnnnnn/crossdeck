@@ -2847,11 +2847,13 @@ struct QueuedFrame {
 
   void Reset() {
     cpu_nv12.clear();
+    cpu_nv12.shrink_to_fit();
     native_frame.Reset();
     color = {};
     width = 0;
     height = 0;
     remote_id.clear();
+    remote_id.shrink_to_fit();
     sequence = 0;
     timing = {};
     is_seeded = false;
@@ -3684,6 +3686,8 @@ struct D3D11FlipVideoRenderer::Impl {
     context.Reset();
     device.Reset();
     nv12_direct_srv_failed = false;
+    readback_scratch.clear();
+    readback_scratch.shrink_to_fit();
   }
 
   bool CreatePipelineOnRenderThread() {

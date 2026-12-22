@@ -583,23 +583,17 @@ inline int ApplyStreamWindowStrings(
       Text(localization::transport_encryption_enabled[language]));
   strings.set_stats_encryption_disabled(
       Text(localization::transport_encryption_disabled[language]));
-  const bool zh_hans = language == 0;
-  const bool zh_hant = language == 3;
-  const auto pick_label = [zh_hans, zh_hant](const char* hans,
-                                             const char* hant,
-                                             const char* en) {
-    return Text(zh_hans ? hans : zh_hant ? hant : en);
-  };
   strings.set_stats_nat(Text("NAT"));
-  strings.set_stats_punch(pick_label("打洞", "打洞", "Punch"));
-  strings.set_stats_port_mapping_label(pick_label("端口映射", "埠映射", "Port map"));
-  strings.set_stats_degrade(pick_label("降级", "降級", "Degrade"));
+  strings.set_stats_punch(Text(localization::Literal("打洞", language)));
+  strings.set_stats_port_mapping_label(
+      Text(localization::Literal("端口映射", language)));
+  strings.set_stats_degrade(Text(localization::Literal("自动降级", language)));
   strings.set_stats_firewall_blocked(
-      pick_label("防火墙熔断", "防火牆熔斷", "Firewall blocked"));
+      Text(localization::Literal("防火墙拦截", language)));
   strings.set_stats_route_auto(Text(localization::Literal("自动", language)));
   strings.set_stats_route_relay_udp(Text(localization::Literal("UDP 中继", language)));
   strings.set_stats_route_relay_tcp(Text(localization::Literal("TCP 中继", language)));
-  strings.set_stats_route_repunch(pick_label("重打洞", "重打洞", "Re-punch"));
+  strings.set_stats_route_repunch(Text(localization::Literal("重打洞", language)));
 #ifdef __APPLE__
   constexpr auto hud_shortcut = "Control+Option+H";
 #else
@@ -623,6 +617,12 @@ inline int ApplyStreamWindowStrings(
   strings.set_remote_app_empty(Text(localization::Literal("暂无可选择的远端应用窗口", language)));
   strings.set_remote_app_minimized(Text(localization::Literal("已最小化", language)));
   strings.set_remote_app_current(Text(localization::Literal("当前", language)));
+  strings.set_remote_app_seamless(Text(localization::Literal("无边框无缝模式", language)));
+  strings.set_remote_app_show_titlebar(Text(localization::Literal("切换标准顶栏", language)));
+  strings.set_remote_app_enter_seamless(Text(localization::Literal("切换无缝模式", language)));
+  strings.set_remote_app_move_window(Text(localization::Literal("拖动窗口", language)));
+  strings.set_remote_app_open_new_window(Text(localization::Literal("在新窗口打开", language)));
+  strings.set_remote_app_close_window(Text(localization::Literal("关闭应用窗口", language)));
   return language;
 }
 

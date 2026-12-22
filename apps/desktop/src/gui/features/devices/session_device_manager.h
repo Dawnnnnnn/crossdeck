@@ -71,6 +71,10 @@ public:
 
   int InitializeScreenCapturer();
   int EnsureCaptureReady();
+  // Lightweight OS display enumeration without creating ScreenCapturer or GPU
+  // capture resources. Updates display_info_list_ and stream count when no
+  // capturer has been initialized yet.
+  std::vector<DisplayInfo> EnumerateDisplaysLightweight();
   int StartScreenCapturer();
   int StopScreenCapturer();
   bool ReleaseRemoteMouseButtons();
@@ -133,6 +137,8 @@ public:
   void RequestFullscreenToggle() { ++fullscreen_toggles_; }
   bool TakeFullscreenToggle() { return fullscreen_toggles_.exchange(0) % 2 != 0; }
 
+  bool AcquireAudioSubsystem();
+  void ReleaseAudioSubsystem();
   int DestroyAudioOutput();
   // Serialized by GuiRuntime::audio_delivery_mutex_. Each peer has its own
   // stream so simultaneous playback mixes cleanly and muting clears only that
@@ -241,6 +247,10 @@ private:
                                 int fps, bool from_secure_desktop);
 
   GuiRuntime &owner_;
+  std::mutex audio_subsystem_mutex_;
+  size_t audio_subsystem_refcount_ = 0;
+  bool audio_subsystem_owned_ = false;
+  bool audio_output_holds_subsystem_ = false;
   uint32_t output_device_ = 0;
   int64_t sdl_output_latency_us_ = 10'000;
   std::unordered_map<std::string, PeerAudioStream> output_streams_;
@@ -278,6 +288,7 @@ private:
   mutable std::mutex display_info_mutex_;
   std::vector<DisplayInfo> display_info_list_;
   std::atomic<size_t> registered_display_stream_count_{0};
+  std::chrono::steady_clock::time_point next_lightweight_display_probe_{};
   CapturedKeyboardQueue captured_keyboard_inputs_;
   std::function<void()> keyboard_wakeup_;  // Installed before capture starts.
   std::atomic<unsigned> fullscreen_toggles_{0};

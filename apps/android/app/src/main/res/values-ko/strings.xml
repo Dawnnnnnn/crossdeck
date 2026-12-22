@@ -606,4 +606,110 @@
     <string name="text_595d7f6281217a39" formatted="false">"원격 음소거"</string>
     <string name="text_3181f396575483c5" formatted="false">"원격 기기가 로컬 스피커 음소거를 지원하지 않습니다"</string>
     <string name="text_1d7d54645c557c28" formatted="false">"원격 기기 스피커 상태를 변경하지 못했습니다"</string>
+    <string name="text_047aff92b8beda5c" formatted="false">"원격 macOS가 잠겨 있습니다"</string>
+    <string name="text_0de6073cce5855e2" formatted="false">"원격 Linux가 잠겨 있습니다"</string>
+    <string name="text_62c925178b3b7baf" formatted="false">"macOS 계정 암호"</string>
+    <string name="text_f9bf576fbff3cb82" formatted="false">"Linux 계정 암호"</string>
+    <string name="text_1bb6aaaad8fea2bc" formatted="false">"저장한 암호로 이 macOS 계정의 잠금을 해제할지 확인하세요"</string>
+    <string name="text_c3d022f9b4a5b300" formatted="false">"저장한 암호로 이 Linux 계정의 잠금을 해제할지 확인하세요"</string>
+    <string name="text_ae0c098b7ced1f9c" formatted="false">"macOS가 암호를 거부했습니다. 원격 잠금 화면에서 다시 시도하세요."</string>
+    <string name="text_305fcbca44f894a1" formatted="false">"Linux가 암호를 거부했습니다. 원격 로그인 화면에서 다시 시도하세요."</string>
+    <string name="text_4932e171edaff2d1" formatted="false">"macOS 암호를 전송할 수 없습니다."</string>
+    <string name="text_99c6a13d87bcdc33" formatted="false">"Linux 암호를 전송할 수 없습니다."</string>
+    <string name="text_d302319202b09dd2" formatted="false">"원격 기기 잠금"</string>
+    <string name="text_01be8dc9050e952b" formatted="false">"Ctrl+Alt+Del 보내기"</string>
+    <string name="text_18a8c49e320a5a38" formatted="false">"LAN 직결"</string>
+    <string name="text_58fe5c5814ff6292" formatted="false">"가상 LAN"</string>
+    <string name="text_473289db16cd0531" formatted="false">"IPv6 직결"</string>
+    <string name="text_db07f4cdf8fcd89e" formatted="false">"IPv6 직결 (TCP)"</string>
+    <string name="text_fa12d8848d98cb34" formatted="false">"공인 직결"</string>
+    <string name="text_f7e20f290fd0d2e5" formatted="false">"공인 직결 (IP)"</string>
+    <string name="text_c4212d577fbb77e6" formatted="false">"공인 직결 (TCP)"</string>
+    <string name="text_4b64ab7a96263ffa" formatted="false">"UDP 릴레이"</string>
+    <string name="text_806ee289bd42cd4a" formatted="false">"TCP 릴레이"</string>
+    <string name="text_02df7b8b0b05ba6d" formatted="false">"TLS 릴레이"</string>
+    <string name="text_b17f4ac1e2106058" formatted="false">"릴레이 (상대)"</string>
+    <string name="text_715ce81251a45319" formatted="false">"릴레이"</string>
+    <string name="text_7eb336e42cb5076b" formatted="false">"자동"</string>
+    <string name="text_aaddfc2983ceeb6f" formatted="false">"목표 FPS"</string>
+    <string name="text_c77c3bc90fa721f4" formatted="false">"게임패드 패스스루"</string>
+    <string name="text_f680924d90ae397c" formatted="false">"게임패드 진동 피드백"</string>
+    <string name="text_d3524db15c26ee38" formatted="false">"연결된 게임패드: {0}개"</string>
+    <string name="text_9c39b3b8bcc95cd2" formatted="false">"로컬 게임패드가 감지되지 않음"</string>
+    <string name="text_80cb751aeffb0af7" formatted="false">"보기 전용 모드에서는 게임패드 입력이 일시 중지됩니다."</string>
+    <string name="text_d1fc88e48689abcb" formatted="false">"원격 호스트에 오픈 소스 가상 게임패드 드라이버인 ViGEmBus가 설치되어 있지 않습니다. 원격 기기에 ViGEmBus를 설치한 후 다시 시도하세요."</string>
+    <string name="text_a09518327ab5a045" formatted="false">"원격 호스트에 /dev/uinput 쓰기 권한이 없습니다. 원격 기기에서 /dev/uinput 권한을 설정한 후 다시 시도하세요."</string>
+    <string name="text_2c548a4e790a1514" formatted="false">"원격 호스트 운영체제는 현재 가상 게임패드 입력을 지원하지 않습니다."</string>
+    <string name="text_7e868fd793a5c088" formatted="false">"현재 원격 호스트 버전은 게임패드 패스스루를 지원하지 않습니다."</string>
+    <string name="text_4416e6921816ce02" formatted="false">"배율 (DPI)"</string>
+    <string name="text_1452deafc6d96546" formatted="false">"권장"</string>
+    <string name="text_d97bf7258d51089e" formatted="false">"디스플레이 배율 적용 중…"</string>
+    <string name="text_4dee8d808a3a979f" formatted="false">"원격 데스크톱이 잠겨 있거나 비활성 상태에서는 배율을 변경할 수 없습니다."</string>
+    <string name="text_2ae31d5c7ee8ec96" formatted="false">"원격 디스플레이에 사용자 지정 배율이 설정되어 있어 자동으로 변경할 수 없습니다."</string>
+    <string name="text_a47894e4f38d6901" formatted="false">"디스플레이 배율 변경에 실패했습니다. 다시 시도하세요."</string>
+    <string name="text_030e28ea3c0b83b9" formatted="false">"원격 호스트 업그레이드"</string>
+    <string name="text_deb09a0f686f5700" formatted="false">"호스트 업데이트 확인"</string>
+    <string name="text_deeb6fc329e07cf2" formatted="false">"지금 업그레이드"</string>
+    <string name="text_cd7385e86793d070" formatted="false">"원격 호스트 업그레이드 확인"</string>
+    <string name="text_d107bae3c1bb4f82" formatted="false">"업그레이드 시작"</string>
+    <string name="text_e56402ddd85020a5" formatted="false">"재연결 취소"</string>
+    <string name="text_658d3f692b7a4934" formatted="false">"호스트 업데이트를 확인하는 중…"</string>
+    <string name="text_84e3495a6a992c7c" formatted="false">"원격 호스트가 이미 최신 버전(v{0})입니다."</string>
+    <string name="text_af16c3caac3a32cb" formatted="false">"원격 호스트가 이미 최신 버전입니다."</string>
+    <string name="text_9d8c25d46dd41088" formatted="false">"v{0}(으)로 업그레이드"</string>
+    <string name="text_a9f2f936df102503" formatted="false">"새 버전 v{0}을(를) 사용할 수 있습니다. 클릭하여 업그레이드를 시작하세요."</string>
+    <string name="text_baddea56732b569e" formatted="false">"새 버전을 사용할 수 있습니다. 클릭하여 업그레이드를 시작하세요."</string>
+    <string name="text_4a36c2b80ba01733" formatted="false">"다운로드 중 {0}%"</string>
+    <string name="text_bdce01a89534a0b8" formatted="false">"호스트 업데이트 패키지 다운로드 중… {0}%"</string>
+    <string name="text_30bfc354f6729ead" formatted="false">"서명 확인 중…"</string>
+    <string name="text_d98dd8280742df20" formatted="false">"업데이트 패키지의 서명 및 무결성을 확인하는 중…"</string>
+    <string name="text_03a68e6a7a5a7aaf" formatted="false">"원격 승인 대기 중"</string>
+    <string name="text_cd9716a779e2f9a9" formatted="false">"업데이트 패키지 검증이 완료되었습니다. 원격 데스크톱에서 관리자 권한을 승인해 설치를 계속하세요."</string>
+    <string name="text_fc08f57a54c06c12" formatted="false">"설치 중…"</string>
+    <string name="text_1c9c86912a19c74b" formatted="false">"원격 호스트에서 업데이트를 무인 설치하는 중…"</string>
+    <string name="text_97f48cbf73984790" formatted="false">"재시작 중…"</string>
+    <string name="text_90c5a85fdf95eaca" formatted="false">"원격 호스트를 업그레이드하고 재시작하는 중입니다. 자동 재연결 대기 중…"</string>
+    <string name="text_4d89534be8d27cb9" formatted="false">"원격 호스트를 업그레이드하고 재시작하는 중입니다. 자동 재연결 대기 중… ({0}초)"</string>
+    <string name="text_356929aea5e770a6" formatted="false">"원격 업그레이드 재시도"</string>
+    <string name="text_afc25a9750333a61" formatted="false">"호스트에서 원격 업그레이드가 비활성화되어 있습니다."</string>
+    <string name="text_c919fd54e6c39b31" formatted="false">"포터블 빌드에서는 원격 자동 업그레이드가 지원되지 않습니다."</string>
+    <string name="text_6a24e526a7d5263f" formatted="false">"그래픽 인증 환경이 없어 원격 업그레이드를 지원하지 않습니다."</string>
+    <string name="text_a05e1547e32266a5" formatted="false">"원격 호스트에서 이미 업그레이드가 진행 중입니다."</string>
+    <string name="text_098d3764a98ff094" formatted="false">"원격 업그레이드 실패: {0}"</string>
+    <string name="text_84d35234c55f4281" formatted="false">"원격 업그레이드에 실패했습니다. 나중에 다시 시도하세요."</string>
+    <string name="text_9c02a1cc73574815" formatted="false">"백그라운드 무인 업그레이드 및 자동 재연결을 지원합니다."</string>
+    <string name="text_f93d570cbd8cdbd9" formatted="false">"백그라운드 다운로드 및 검증을 지원하며 설치 시 원격 승인이 필요합니다."</string>
+    <string name="text_413db14d74943b7a" formatted="false">"원격 호스트가 v{0}(으)로 업그레이드됩니다."</string>
+    <string name="text_7438043189143d7b" formatted="false">"원격 호스트가 최신 공식 서명 버전으로 업그레이드됩니다."</string>
+    <string name="text_f43e8868bf6a168a" formatted="false">"호스트가 백그라운드 무인 업그레이드를 지원합니다. 설치 후 자동으로 재시작되며 뷰어가 자동 재연결됩니다."</string>
+    <string name="text_cc9b6cf24f5ff7eb" formatted="false">"호스트가 백그라운드에서 서명된 패키지를 다운로드하고 검증합니다. 설치 시 원격 데스크톱에서 관리자 승인이 필요합니다."</string>
+    <string name="text_da17698405f721f8" formatted="false">"원격 호스트 재시작 대기 시간이 초과되었습니다. 나중에 수동으로 다시 연결하세요."</string>
+    <string name="text_d27fa961ca7fe1fa" formatted="false">"원격 호스트가 v{0}(으)로 성공적으로 업그레이드되었습니다!"</string>
+    <string name="text_6147b0c3c1f3410c" formatted="false">"재연결되었지만 원격 호스트 버전은 여전히 v{0}입니다."</string>
+    <string name="text_ffb5c14f295b6b88" formatted="false">"원격 호스트에 다시 연결되었습니다."</string>
+    <string name="text_871251acbfa22829" formatted="false">"로컬 해상도 자동 맞춤"</string>
+    <string name="text_422285e8677763ff" formatted="false">"현재 원격 호스트 버전은 해상도 자동 맞춤을 지원하지 않습니다."</string>
+    <string name="text_8776eb9ecfd78720" formatted="false">"로컬 해상도로 전환하지 못해 현재 해상도를 유지합니다."</string>
+    <string name="text_aadeef86dbf29b9e" formatted="false">"가상 디스플레이로 로컬 해상도에 맞췄습니다. 연결 해제 시 원래 화면으로 자동 복원됩니다."</string>
+    <string name="text_ea81fd9ed3ccec7f" formatted="false">"물리 모니터가 지원하지 않으면 필요 시 가상 디스플레이를 사용하며, 연결 해제 시 자동 복원됩니다."</string>
+    <string name="text_b4a2900945e66e5c" formatted="false">"비디오 코덱"</string>
+    <string name="text_45e7ab36bfde0c1f" formatted="false">"진단 로그 내보내기"</string>
+    <string name="text_62731d95bc805803" formatted="false">"내보내는 중…"</string>
+    <string name="text_b843e0b637037234" formatted="false">"CrossDeck 및 MiniRTC 로그와 기본 버전 정보를 ZIP 파일로 저장합니다."</string>
+    <string name="text_b314ac5278970bdd" formatted="false">"진단 로그를 내보냈습니다. GitHub 이슈에 ZIP을 첨부하세요."</string>
+    <string name="text_3c59357820e4db09" formatted="false">"로그 파일이 너무 커서 내보낼 수 없습니다."</string>
+    <string name="text_976b015a13541795" formatted="false">"내보낼 로그를 찾을 수 없습니다."</string>
+    <string name="text_186671e8dbefec09" formatted="false">"원격 화면이 잠겨 있습니다"</string>
+    <string name="text_3d7a8ebef97a656c" formatted="false">"원격 컴퓨터를 잠갔습니다"</string>
+    <string name="text_095d7d3cc16f4617" formatted="false">"홀 펀칭"</string>
+    <string name="text_c263674112e4f7fe" formatted="false">"포트 매핑"</string>
+    <string name="text_e36cdd570f98cc50" formatted="false">"방화벽 차단됨"</string>
+    <string name="text_5afdac77e6a215ff" formatted="false">"자동 전환"</string>
+    <string name="text_8831dec1a24b017b" formatted="false">"자동 전환 {0}회"</string>
+    <string name="text_0191875c594f3bd2" formatted="false">"재시도"</string>
+    <string name="text_dbf995773dcaf37b" formatted="false">"P2P 재연결을 요청했습니다"</string>
+    <string name="text_a8f5d96c7362d225" formatted="false">"경로 전환에 실패했습니다. 다시 시도해 주세요."</string>
+    <string name="text_dabb1667d88f3143" formatted="false">"네트워크 경로"</string>
+    <string name="text_4e2a817d9b817d65" formatted="false">"게임패드"</string>
+    <string name="text_db43c41a66bda2a8" formatted="false">"클립보드 텍스트가 4 MiB를 초과했습니다"</string>
 </resources>

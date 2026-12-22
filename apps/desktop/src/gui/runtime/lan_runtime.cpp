@@ -18,6 +18,12 @@ void GuiRuntime::RegisterStreams(MiniRtcPeerPtr* peer, size_t displays) {
     const auto id = MakeDisplayStreamId(i);
     MiniRtcAddVideoStream(peer, id.c_str());
   }
+  if (displays > 0 && SupportsRemoteApp()) {
+    for (int slot = 1; slot < kMaxRemoteAppSlots; ++slot) {
+      const auto id = MakeRemoteAppStreamId(slot);
+      if (!id.empty()) MiniRtcAddVideoStream(peer, id.c_str());
+    }
+  }
   MiniRtcAddAudioStreamWithContentType(peer, audio_label_.c_str(),
                                        MiniRtcAudioContentTypeSystemAudio);
   MiniRtcAddDataStream(peer, data_label_.c_str(), false);
@@ -332,7 +338,7 @@ std::vector<std::string> GuiRuntime::ConnectedControllers(uint64_t* newest_epoch
     if (newest_epoch) {
       const auto it = controller_connection_epochs_.find(id);
       if (it != controller_connection_epochs_.end())
-        *newest_epoch = std::max(*newest_epoch, it->second);
+        *newest_epoch = (std::max)(*newest_epoch, it->second);
     }
   }
   return ids;

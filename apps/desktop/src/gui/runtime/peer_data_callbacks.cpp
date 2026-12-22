@@ -4,6 +4,7 @@
 
 #include <app_version.h>
 #include <bounded_json.h>
+#include <display_stream_id.h>
 #include <remote_action.h>
 #include <remote_app_protocol.h>
 #include <stream_names.h>
@@ -363,8 +364,10 @@ void PeerEventHandler::OnReceiveDataBuffer(
     return;
   }
   if (remote_action.type == ControlType::microphone_request) {
-    if (!viewer && source_id == runtime->control_data_label_)
-      runtime->HandleMicrophoneRequest(remote_id, handler, remote_action.microphone);
+    if (!viewer && source_id == runtime->control_data_label_) {
+      runtime->QueueMicrophoneRequest(remote_id, handler,
+                                      remote_action.microphone);
+    }
     return;
   }
   if (remote_action.type == ControlType::microphone_status) {
@@ -807,8 +810,17 @@ void PeerEventHandler::OnReceiveDataBuffer(
                 remote_action.cs.render_mode ||
             props->remote_cursor_state_.hidden_reason !=
                 remote_action.cs.hidden_reason;
+        const int merged_remote_app_slot =
+            remote_action.remote_app_slot >= 0
+                ? remote_action.remote_app_slot
+                : (remote_action.cs.position_update
+                       ? -1
+                       : (props->remote_cursor_state_received_
+                              ? props->remote_cursor_remote_app_slot_
+                              : -1));
         const bool visual_changed =
             changed ||
+            props->remote_cursor_remote_app_slot_ != merged_remote_app_slot ||
             props->remote_cursor_state_.image_id != remote_action.cs.image_id ||
             (remote_action.cs.position_update &&
              (props->remote_cursor_state_.position_valid !=
@@ -826,6 +838,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
           merged.display_id = props->remote_cursor_state_.display_id;
         }
         props->remote_cursor_state_ = merged;
+        props->remote_cursor_remote_app_slot_ = merged_remote_app_slot;
         props->remote_cursor_state_received_ = true;
         props->cursor_presentation_.Observe(merged, SDL_GetTicks());
         if (visual_changed) refresh = props->refresh_cursor_image_;
@@ -933,9 +946,22 @@ void PeerEventHandler::OnReceiveDataBuffer(
         const bool ra_supported =
             remote_action.i.supports_remote_app &&
             remote_action.i.remote_app_version >= 1;
+        const bool ra_multi =
+            ra_supported && remote_action.i.supports_multi_remote_app &&
+            remote_action.i.remote_app_max_slots > 1;
+        const int ra_max_slots =
+            ra_multi
+                ? (std::max)(1, (std::min)(kMaxRemoteAppSlots,
+                                           remote_action.i.remote_app_max_slots))
+                : 1;
+        const bool ra_resize =
+            ra_supported && remote_action.i.supports_remote_app_resize;
         props->remote_app_supported_ = ra_supported;
         props->remote_app_protocol_version_ =
             ra_supported ? remote_action.i.remote_app_version : 0;
+        props->remote_app_multi_supported_ = ra_multi;
+        props->remote_app_max_slots_ = ra_max_slots;
+        props->remote_app_resize_supported_ = ra_resize;
         {
           std::lock_guard audio_lock(props->host_audio_status_mutex_);
           props->host_audio_mute_supported_ =
@@ -985,6 +1011,12 @@ void PeerEventHandler::OnReceiveDataBuffer(
         props->remote_app_version_ = IsValidAppVersion(remote_action.i.app_version)
                                         ? remote_action.i.app_version : "";
       }
+      if (props && source_id == props->control_data_label_) {
+        runtime->remote_app_.NoteHostCapabilities(
+            remote_id, props->remote_app_multi_supported_.load(),
+            props->remote_app_max_slots_.load(),
+            props->remote_app_resize_supported_.load());
+      }
       // Negotiate live settings only on the reliable control stream. Old
       // hosts omit this capability and retain their existing video behavior.
       if (props && source_id == props->control_data_label_) {
@@ -1015,8 +1047,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
           props->true_color_444_fallback_ = false;
         }
         if (!props->high_frame_rate_supported_) {
-          props->video_settings_.frame_rate = std::min(60, props->video_settings_.frame_rate);
-          props->applied_video_settings_.frame_rate = std::min(60, props->applied_video_settings_.frame_rate);
+          props->video_settings_.frame_rate = (std::min)(60, props->video_settings_.frame_rate);
+          props->applied_video_settings_.frame_rate = (std::min)(60, props->applied_video_settings_.frame_rate);
         }
         props->preview_fps15_supported_ = remote_action.i.supports_deskhub_fps15;
         props->preview_bandwidth_supported_ = remote_action.i.supports_deskhub_bandwidth;
@@ -1323,11 +1355,13 @@ InputOutcome GuiRuntime::InjectRemoteMouse(const std::string& remote_id,
     bool should_activate = false;
     if (!remote_app_.MapHostPointerEvent(
             remote_id, remote_action.m, devices_.display_info_list(),
-            &mapped_display, &mapped_x, &mapped_y, &should_activate)) {
+            &mapped_display, &mapped_x, &mapped_y, &should_activate,
+            remote_action.remote_app_slot)) {
       return InputOutcome::ignored;
     }
     if (should_activate) {
-      remote_app_.ActivateHostTargetWindow(remote_id);
+      remote_app_.ActivateHostTargetWindow(remote_id,
+                                           remote_action.remote_app_slot);
     }
     remote_action.m.x = mapped_x;
     remote_action.m.y = mapped_y;

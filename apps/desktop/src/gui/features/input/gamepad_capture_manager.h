@@ -121,6 +121,11 @@ class GamepadCaptureManager {
   void ResetAndStopAll(bool emit_disconnect = true,
                        TimePoint now = Clock::now());
 
+  // Releases backend resources (e.g. SDL gamepad subsystem / macOS haptic
+  // engines) when forwarding is disabled and idle. Safe no-op while enabled;
+  // re-initializes lazily on the next active Poll() or RefreshDevices().
+  void ReleaseBackendIfIdle();
+
   std::size_t ConnectedCount() const noexcept;
   uint8_t ActiveSlotMask() const noexcept;
   std::string SlotDeviceName(uint8_t slot) const;

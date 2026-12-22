@@ -273,6 +273,7 @@ bool ActionRequiresWindowId(RemoteAppAction action) {
     case RemoteAppAction::RestoreWindow:
     case RemoteAppAction::FocusWindow:
     case RemoteAppAction::CloseWindow:
+    case RemoteAppAction::ResizeWindow:
       return true;
     default:
       return false;
@@ -315,6 +316,8 @@ const char* RemoteAppActionName(RemoteAppAction action) {
       return "window_list";
     case RemoteAppAction::WindowState:
       return "window_state";
+    case RemoteAppAction::ResizeWindow:
+      return "resize_window";
     case RemoteAppAction::Invalid:
     default:
       return "";
@@ -330,6 +333,7 @@ RemoteAppAction ParseRemoteAppAction(std::string_view name) {
   if (name == "close_window") return RemoteAppAction::CloseWindow;
   if (name == "window_list") return RemoteAppAction::WindowList;
   if (name == "window_state") return RemoteAppAction::WindowState;
+  if (name == "resize_window") return RemoteAppAction::ResizeWindow;
   return RemoteAppAction::Invalid;
 }
 
@@ -419,6 +423,17 @@ bool ValidateRemoteAppMessage(const RemoteAppMessage& message) {
   if (ActionRequiresWindowId(message.action) && message.window_id == 0) {
     return false;
   }
+  if (message.exit_all && message.action != RemoteAppAction::ExitRemoteApp) {
+    return false;
+  }
+  if (message.action == RemoteAppAction::ResizeWindow) {
+    if (message.width < kMinRemoteAppResizeWidth ||
+        message.width > kMaxRemoteAppDimension ||
+        message.height < kMinRemoteAppResizeHeight ||
+        message.height > kMaxRemoteAppDimension) {
+      return false;
+    }
+  }
   if (message.action == RemoteAppAction::WindowList) {
     if (message.windows.size() > kMaxRemoteAppWindows) return false;
     for (const auto& item : message.windows) {
@@ -445,13 +460,20 @@ std::string EncodeRemoteAppMessage(const RemoteAppMessage& message) {
 
     switch (message.action) {
       case RemoteAppAction::ListWindows:
+        break;
       case RemoteAppAction::ExitRemoteApp:
+        if (message.exit_all) envelope["all"] = true;
         break;
       case RemoteAppAction::SelectWindow:
       case RemoteAppAction::RestoreWindow:
       case RemoteAppAction::FocusWindow:
       case RemoteAppAction::CloseWindow:
         envelope["window_id"] = message.window_id;
+        break;
+      case RemoteAppAction::ResizeWindow:
+        envelope["window_id"] = message.window_id;
+        envelope["width"] = message.width;
+        envelope["height"] = message.height;
         break;
       case RemoteAppAction::WindowList: {
         envelope["accepted"] = message.accepted;
@@ -518,7 +540,11 @@ bool DecodeRemoteAppMessage(std::string_view json_text,
 
   switch (parsed.action) {
     case RemoteAppAction::ListWindows:
+      break;
     case RemoteAppAction::ExitRemoteApp:
+      if (!ReadBool(envelope, "all", false, false, &parsed.exit_all)) {
+        return false;
+      }
       break;
     case RemoteAppAction::SelectWindow:
     case RemoteAppAction::RestoreWindow:
@@ -526,6 +552,16 @@ bool DecodeRemoteAppMessage(std::string_view json_text,
     case RemoteAppAction::CloseWindow:
       if (!ReadWindowId(envelope, "window_id", true, &parsed.window_id) ||
           parsed.window_id == 0) {
+        return false;
+      }
+      break;
+    case RemoteAppAction::ResizeWindow:
+      if (!ReadWindowId(envelope, "window_id", true, &parsed.window_id) ||
+          parsed.window_id == 0 ||
+          !ReadBoundedInt(envelope, "width", kMinRemoteAppResizeWidth,
+                          kMaxRemoteAppDimension, &parsed.width) ||
+          !ReadBoundedInt(envelope, "height", kMinRemoteAppResizeHeight,
+                          kMaxRemoteAppDimension, &parsed.height)) {
         return false;
       }
       break;
@@ -580,11 +616,13 @@ RemoteAppMessage MakeSelectWindowRequest(uint64_t window_id,
   return msg;
 }
 
-RemoteAppMessage MakeExitRemoteAppRequest(uint32_t request_id, int slot) {
+RemoteAppMessage MakeExitRemoteAppRequest(uint32_t request_id, int slot,
+                                          bool exit_all) {
   RemoteAppMessage msg{};
   msg.action = RemoteAppAction::ExitRemoteApp;
   msg.request_id = request_id;
   msg.slot = slot;
+  msg.exit_all = exit_all;
   return msg;
 }
 
@@ -615,6 +653,19 @@ RemoteAppMessage MakeCloseWindowRequest(uint64_t window_id, uint32_t request_id,
   msg.request_id = request_id;
   msg.slot = slot;
   msg.window_id = window_id;
+  return msg;
+}
+
+RemoteAppMessage MakeResizeWindowRequest(uint64_t window_id, int width,
+                                         int height, uint32_t request_id,
+                                         int slot) {
+  RemoteAppMessage msg{};
+  msg.action = RemoteAppAction::ResizeWindow;
+  msg.request_id = request_id;
+  msg.slot = slot;
+  msg.window_id = window_id;
+  msg.width = width;
+  msg.height = height;
   return msg;
 }
 

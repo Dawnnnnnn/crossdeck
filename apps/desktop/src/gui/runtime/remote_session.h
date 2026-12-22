@@ -347,6 +347,9 @@ struct RemoteSession {
   std::atomic<int> port_forward_version_{0};
   std::atomic<bool> remote_app_supported_{false};
   std::atomic<int> remote_app_protocol_version_{0};
+  std::atomic<bool> remote_app_multi_supported_{false};
+  std::atomic<int> remote_app_max_slots_{1};
+  std::atomic<bool> remote_app_resize_supported_{false};
   mutable std::mutex remote_app_mutex_;
   RemoteAppClientState remote_app_{};
   bool supports_text_input_ = false;  // Guarded by remote_version_mutex_.
@@ -445,6 +448,7 @@ struct RemoteSession {
   // and shape cannot briefly come from different protocol messages.
   std::mutex remote_cursor_state_mutex_;
   CursorState remote_cursor_state_{};
+  int remote_cursor_remote_app_slot_ = -1;
   bool remote_cursor_state_received_ = false;
   CursorPresentation cursor_presentation_;
   CursorImageCache<std::shared_ptr<const CapturedCursorImage>> cursor_images_;

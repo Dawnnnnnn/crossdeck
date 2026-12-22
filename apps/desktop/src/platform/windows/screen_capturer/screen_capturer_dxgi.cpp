@@ -157,7 +157,10 @@ int ScreenCapturerDxgi::Destroy() {
     nv12_width_ = 0;
     nv12_height_ = 0;
   }
+  rotated_frame_.clear();
+  rotated_frame_.shrink_to_fit();
   clean_argb_.clear();
+  clean_argb_.shrink_to_fit();
   clean_argb_width_ = 0;
   clean_argb_height_ = 0;
   return 0;
@@ -167,6 +170,20 @@ int ScreenCapturerDxgi::Start(bool show_cursor) {
   if (running_) return 0;
   show_cursor_ = show_cursor;
   cpu_readback_monitors_.clear();
+
+  {
+    std::lock_guard<std::mutex> lock(switch_mutex_);
+    if (outputs_.empty()) {
+      EnumerateDisplays();
+    }
+    if (outputs_.empty()) {
+      LOG_ERROR("DXGI: no outputs available on start");
+      return -1;
+    }
+    if (monitor_index_ < 0 || monitor_index_ >= static_cast<int>(outputs_.size())) {
+      monitor_index_ = 0;
+    }
+  }
 
   if (!CreateDuplicationForMonitor(monitor_index_)) {
     ReleaseCaptureD3DDevice(d3d_device_, d3d_context_);
@@ -183,14 +200,29 @@ int ScreenCapturerDxgi::Start(bool show_cursor) {
 }
 
 int ScreenCapturerDxgi::Stop() {
-  if (!running_) {
-    ReleaseCaptureD3DDevice(d3d_device_, d3d_context_);
-    return 0;
+  if (running_) {
+    running_ = false;
+    if (thread_.joinable()) thread_.join();
   }
-  running_ = false;
-  if (thread_.joinable()) thread_.join();
   ReleaseDuplication();
   ReleaseCaptureD3DDevice(d3d_device_, d3d_context_);
+  {
+    std::lock_guard<std::mutex> lock(switch_mutex_);
+    outputs_.clear();
+    outputs_.shrink_to_fit();
+    if (nv12_frame_) {
+      delete[] nv12_frame_;
+      nv12_frame_ = nullptr;
+      nv12_width_ = 0;
+      nv12_height_ = 0;
+    }
+    rotated_frame_.clear();
+    rotated_frame_.shrink_to_fit();
+    clean_argb_.clear();
+    clean_argb_.shrink_to_fit();
+    clean_argb_width_ = 0;
+    clean_argb_height_ = 0;
+  }
   return 0;
 }
 

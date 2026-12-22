@@ -78,7 +78,21 @@ final class RecentConnections {
     }
     static boolean supportsWindowsUnlock(JSONObject item) {
         String platform = item.optString("platform");
-        return platform.isEmpty() || platform.equals("unknown") || platform.equals("windows");
+        return platform.isEmpty() || platform.equals("unknown")
+                || platform.equals("windows") || platform.equals("macos") || platform.equals("linux");
+    }
+
+    static String normalizeUnlockTarget(String target) {
+        if (target == null || !target.matches("CrossDe[cs]k/(Windows|Mac|Linux)Unlock/viewer/[0-9a-f]{64}")) {
+            return "";
+        }
+        return target.startsWith("CrossDesk/") ? "CrossDeck/" + target.substring("CrossDesk/".length()) : target;
+    }
+
+    static String unlockSubmitError(String platform) {
+        if ("macos".equals(platform)) return L10n.tr("无法提交 macOS 密码。");
+        if ("linux".equals(platform)) return L10n.tr("无法提交 Linux 密码。");
+        return L10n.tr("无法提交 Windows 密码。");
     }
 
     String editPassword(String server, String id, boolean lock, String password, boolean blank) {
@@ -87,15 +101,17 @@ final class RecentConnections {
         if (item == null) return L10n.tr("保存失败，请重试");
         try {
             if (lock) {
-                if (!supportsWindowsUnlock(item) || (blank && !"windows".equals(item.optString("platform"))) ||
-                        !validUnlockPassword(password, blank)) return L10n.tr("无法提交 Windows 密码。");
+                String platform = item.optString("platform");
+                if (!supportsWindowsUnlock(item) || (blank && !"windows".equals(platform)) ||
+                        !validUnlockPassword(password, blank)) return unlockSubmitError(platform);
                 String key = unlockKey(server, id);
                 String previous = secrets.get(key);
                 int separator = previous.indexOf(':');
                 String target = separator < 0 ? "" : previous.substring(0, separator);
+                String normalizedTarget = normalizeUnlockTarget(target);
                 // Only reuse an existing account binding. A blank choice always needs confirmation.
-                String prefix = !blank && target.matches("CrossDesk/WindowsUnlock/viewer/[0-9a-f]{64}")
-                        ? target + ":" : PENDING_UNLOCK;
+                String prefix = !blank && !normalizedTarget.isEmpty()
+                        ? normalizedTarget + ":" : PENDING_UNLOCK;
                 secrets.put(key, prefix + (blank ? "B" : "P" + password));
             } else {
                 boolean direct = id.contains(":");

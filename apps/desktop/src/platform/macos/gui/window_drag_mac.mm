@@ -20,6 +20,19 @@
 #include <utility>
 
 static char stream_transition_key;
+static char stream_seamless_key;
+
+@interface CrossDeskStreamSeamlessState : NSObject
+@property(nonatomic) BOOL enabled;
+@property(nonatomic) BOOL hasSavedState;
+@property(nonatomic) NSWindowStyleMask savedStyleMask;
+@property(nonatomic) BOOL savedTitlebarAppearsTransparent;
+@property(nonatomic) NSWindowTitleVisibility savedTitleVisibility;
+@property(nonatomic) BOOL savedHasShadow;
+@end
+
+@implementation CrossDeskStreamSeamlessState
+@end
 
 namespace {
 bool immersive_stream_fullscreen = true;
@@ -425,6 +438,25 @@ static void AnimateStreamWindowFrame(NSWindow* window, NSRect start,
     _windowedFrame = NSZeroRect;
     _windowedTitle = nil;
     [self releaseFullscreenPresentation:window];
+    auto* seamless = (CrossDeskStreamSeamlessState*)
+        objc_getAssociatedObject(window, &stream_seamless_key);
+    if (seamless && seamless.enabled) {
+      window.styleMask =
+          (window.styleMask | NSWindowStyleMaskFullSizeContentView |
+           NSWindowStyleMaskResizable);
+      window.titlebarAppearsTransparent = YES;
+      window.titleVisibility = NSWindowTitleHidden;
+      window.hasShadow = YES;
+      [window standardWindowButton:NSWindowCloseButton].hidden = YES;
+      [window standardWindowButton:NSWindowMiniaturizeButton].hidden = YES;
+      [window standardWindowButton:NSWindowZoomButton].hidden = YES;
+      for (NSTitlebarAccessoryViewController* controller in window.titlebarAccessoryViewControllers) {
+        controller.view.hidden = YES;
+      }
+      NSView* frame_view = window.contentView.superview;
+      frame_view.needsLayout = YES;
+      [frame_view layoutSubtreeIfNeeded];
+    }
     if (_minimizedFromFullscreen) {
       const NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 2;
       __weak CrossDeskStreamTransitionDelegate* weakSelf = self;
@@ -505,6 +537,56 @@ void SetTitlebarButtonsHidden(NSWindow *window, BOOL hidden) {
   [window standardWindowButton:NSWindowCloseButton].hidden = hidden;
   [window standardWindowButton:NSWindowMiniaturizeButton].hidden = hidden;
   [window standardWindowButton:NSWindowZoomButton].hidden = hidden;
+}
+
+void ApplyMacSeamlessChrome(NSWindow *window, CrossDeskStreamSeamlessState *state) {
+  if (!window || !state) return;
+  const BOOL is_fullscreen = (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+  if (state.enabled) {
+    if (!state.hasSavedState && !is_fullscreen) {
+      state.savedStyleMask = window.styleMask;
+      state.savedTitlebarAppearsTransparent = window.titlebarAppearsTransparent;
+      state.savedTitleVisibility = window.titleVisibility;
+      state.savedHasShadow = window.hasShadow;
+      state.hasSavedState = YES;
+    }
+    if (!is_fullscreen) {
+      window.styleMask =
+          (window.styleMask | NSWindowStyleMaskFullSizeContentView |
+           NSWindowStyleMaskResizable);
+      window.titlebarAppearsTransparent = YES;
+      window.titleVisibility = NSWindowTitleHidden;
+      window.hasShadow = YES;
+    }
+    SetTitlebarButtonsHidden(window, YES);
+    for (NSTitlebarAccessoryViewController *controller in window.titlebarAccessoryViewControllers) {
+      controller.view.hidden = YES;
+    }
+  } else {
+    if (state.hasSavedState && !is_fullscreen) {
+      window.styleMask =
+          (state.savedStyleMask & ~NSWindowStyleMaskFullScreen) |
+          NSWindowStyleMaskResizable;
+      window.titlebarAppearsTransparent = state.savedTitlebarAppearsTransparent;
+      window.titleVisibility = state.savedTitleVisibility;
+      window.hasShadow = state.savedHasShadow;
+      state.hasSavedState = NO;
+    } else if (!is_fullscreen) {
+      window.styleMask =
+          (window.styleMask & ~NSWindowStyleMaskFullSizeContentView) |
+          NSWindowStyleMaskResizable;
+    }
+    SetTitlebarButtonsHidden(window, NO);
+    for (NSTitlebarAccessoryViewController *controller in window.titlebarAccessoryViewControllers) {
+      controller.view.hidden = NO;
+    }
+  }
+  NSView *frame_view = window.contentView.superview;
+  if (frame_view) {
+    frame_view.needsLayout = YES;
+    [frame_view layoutSubtreeIfNeeded];
+  }
+  window.contentView.needsDisplay = YES;
 }
 
 void HideMainWindowZoomButton(NSWindow *window) {
@@ -957,6 +1039,38 @@ void MinimizeMacStreamWindow(void* slint_view) {
     [delegate minimizeFullscreenWindow:window];
   } else {
     [window miniaturize:nil];
+  }
+}
+
+bool SetMacStreamWindowSeamless(void* slint_view, bool enabled) {
+  @autoreleasepool {
+    if (!slint_view) return false;
+    NSView* view = (__bridge NSView*)slint_view;
+    NSWindow* window = view.window;
+    if (!window) return false;
+    auto* state = (CrossDeskStreamSeamlessState*)
+        objc_getAssociatedObject(window, &stream_seamless_key);
+    if (!state) {
+      if (!enabled) return true;
+      state = [[CrossDeskStreamSeamlessState alloc] init];
+      objc_setAssociatedObject(window, &stream_seamless_key, state,
+                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    state.enabled = enabled ? YES : NO;
+    ApplyMacSeamlessChrome(window, state);
+    return true;
+  }
+}
+
+bool IsMacStreamWindowSeamless(void* slint_view) {
+  @autoreleasepool {
+    if (!slint_view) return false;
+    NSView* view = (__bridge NSView*)slint_view;
+    NSWindow* window = view.window;
+    if (!window) return false;
+    auto* state = (CrossDeskStreamSeamlessState*)
+        objc_getAssociatedObject(window, &stream_seamless_key);
+    return state && state.enabled;
   }
 }
 

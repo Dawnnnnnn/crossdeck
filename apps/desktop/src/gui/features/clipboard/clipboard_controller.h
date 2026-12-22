@@ -49,6 +49,9 @@ public:
   void SetSyncEnabled(bool enabled);
   void SetDeviceSyncEnabled(const std::string& device, bool enabled);
   void SetInputCaptured(const std::shared_ptr<gui_detail::RemoteSession>& viewer);
+  // UI thread. Releases cached clipboard payloads (images/text/files) after all
+  // remote sessions disconnect without disabling clipboard synchronization.
+  void ClearCachedContent();
   void Shutdown();
   void ReceiveNativeText(const char* data, size_t size, const std::string& remote,
                          PeerEventHandler& source,

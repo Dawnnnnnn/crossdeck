@@ -100,10 +100,10 @@ void PeerEventHandler::OnReceiveVideoBuffer(
         } else if (video_frame->size < bytes)
           data = nullptr;
         if (data) {
-          const double scale = std::min(
+          const double scale = (std::min)(
               {1.0, double(preview_width) / w, double(preview_width) / h});
-          const int dw = std::max(2, int(w * scale) & ~1);
-          const int dh = std::max(2, int(h * scale) & ~1);
+          const int dw = (std::max)(2, int(w * scale) & ~1);
+          const int dh = (std::max)(2, int(h * scale) & ~1);
           auto& scaled = props->gallery_scaled_;
           scaled.resize(static_cast<size_t>(dw) * dh * 3 / 2);
           if (ScaleNv12ViaI420(data, w, data + w * h, w, w, h, scaled.data(),

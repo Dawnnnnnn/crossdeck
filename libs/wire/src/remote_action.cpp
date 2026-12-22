@@ -160,6 +160,9 @@ void ResetHostInfo(HostInfo& info) {
   info.supports_remote_app = false;
   info.remote_app_only = false;
   info.remote_app_version = 0;
+  info.supports_multi_remote_app = false;
+  info.remote_app_max_slots = 0;
+  info.supports_remote_app_resize = false;
   info.supports_remote_host_audio_mute = false;
   info.host_local_audio_muted = false;
   info.supports_hevc_444_encode = false;
@@ -484,6 +487,10 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
             action.mouse_display >= kMaxResolutionDisplays) return {};
         object["mouse"]["display"] = action.mouse_display;
       }
+      if (action.remote_app_slot >= 0) {
+        if (action.m.relative || action.remote_app_slot > 15) return {};
+        object["mouse"]["remote_app_slot"] = action.remote_app_slot;
+      }
       if (action.pointer_sequence) object["mouse"]["seq"] = action.pointer_sequence;
       break;
     case ControlType::text_input:
@@ -531,6 +538,10 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
            {"hidden_reason", static_cast<int>(action.cs.hidden_reason)}};
       if (action.cs.image_id != 0)
         object["cursor_state"]["image_id"] = std::to_string(action.cs.image_id);
+      if (action.remote_app_slot >= 0) {
+        if (action.remote_app_slot > 15) return {};
+        object["cursor_state"]["remote_app_slot"] = action.remote_app_slot;
+      }
       break;
     case ControlType::cursor_image: {
       const auto& image = action.cursor_bitmap;
@@ -883,6 +894,12 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
         object["host_info"]["remote_app_only"] = true;
       if (action.i.remote_app_version > 0)
         object["host_info"]["remote_app_version"] = action.i.remote_app_version;
+      if (action.i.supports_multi_remote_app)
+        object["host_info"]["supports_multi_remote_app"] = true;
+      if (action.i.remote_app_max_slots > 0 && action.i.remote_app_max_slots <= 16)
+        object["host_info"]["remote_app_max_slots"] = action.i.remote_app_max_slots;
+      if (action.i.supports_remote_app_resize)
+        object["host_info"]["supports_remote_app_resize"] = true;
       if (action.i.supports_remote_host_audio_mute)
         object["host_info"]["supports_remote_host_audio_mute"] = true;
       if (action.i.supports_remote_host_audio_mute ||
@@ -954,6 +971,7 @@ bool RemoteAction::FromJson(const std::string& json_string,
     const json object = json::parse(json_string);
     output.display_resolutions.clear();
     output.preferred_display_resolutions.clear();
+    output.remote_app_slot = -1;
     output.type = static_cast<ControlType>(object.at("type").get<int>());
     switch (output.type) {
       case ControlType::display_resolution:
@@ -1025,6 +1043,10 @@ bool RemoteAction::FromJson(const std::string& json_string,
         if (mouse.contains("display") && (output.m.relative ||
             !ReadInteger(mouse, "display", 0, kMaxResolutionDisplays - 1, display))) return false;
         output.mouse_display = static_cast<int>(display);
+        int64_t ra_slot = -1;
+        if (mouse.contains("remote_app_slot") && (output.m.relative ||
+            !ReadInteger(mouse, "remote_app_slot", 0, 15, ra_slot))) return false;
+        output.remote_app_slot = static_cast<int>(ra_slot);
         if (!ReadMouseDelta(mouse, "dx", output.m.dx) ||
             !ReadMouseDelta(mouse, "dy", output.m.dy)) return false;
         break;
@@ -1149,6 +1171,12 @@ bool RemoteAction::FromJson(const std::string& json_string,
             std::clamp(output.cs.visual_offset_x, -1.0f, 1.0f);
         output.cs.visual_offset_y =
             std::clamp(output.cs.visual_offset_y, -1.0f, 1.0f);
+        int64_t ra_slot = -1;
+        if (cursor_state_object.contains("remote_app_slot") &&
+            !ReadInteger(cursor_state_object, "remote_app_slot", 0, 15, ra_slot)) {
+          return false;
+        }
+        output.remote_app_slot = static_cast<int>(ra_slot);
         break;
       }
       case ControlType::video_codec_status: {
@@ -1844,6 +1872,21 @@ bool RemoteAction::FromJson(const std::string& json_string,
             }
           }
         }
+        output.i.supports_multi_remote_app =
+            host_info_object.value("supports_multi_remote_app", json{}) == true;
+        if (const auto ra_slots = host_info_object.find("remote_app_max_slots");
+            ra_slots != host_info_object.end() && ra_slots->is_number_integer()) {
+          const bool ok_unsigned =
+              !ra_slots->is_number_unsigned() || ra_slots->get<uint64_t>() <= 16;
+          if (ok_unsigned) {
+            const int64_t slots = ra_slots->get<int64_t>();
+            if (slots > 0 && slots <= 16) {
+              output.i.remote_app_max_slots = static_cast<int>(slots);
+            }
+          }
+        }
+        output.i.supports_remote_app_resize =
+            host_info_object.value("supports_remote_app_resize", json{}) == true;
         output.i.supports_remote_host_audio_mute =
             host_info_object.value("supports_remote_host_audio_mute", json{}) == true;
         output.i.host_local_audio_muted =

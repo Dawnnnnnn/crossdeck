@@ -39,11 +39,38 @@
 #include "latest_frame_worker.h"
 #include "video_picture.h"
 #include "video_timing.h"
+#include "runtime/connection_mode_classifier.h"
 
 namespace {
 using namespace crossdesk;
 using nlohmann::json;
+constexpr size_t kMaxChunkedClipboardBytes = 4 * 1024 * 1024;
 JavaVM* vm = nullptr;
+
+MiniRtcPeerPtr* CreateControllerPeer(const MiniRtcParams& params, const std::string& url,
+                                     bool proxy_remote_session, const char* cache_directory,
+                                     MiniRtcVideoCodec codec) {
+  MiniRtcPeerPtr* peer = nullptr;
+  if (url.empty() || !proxy_remote_session) {
+    peer = MiniRtcCreatePeerWithSignalingProxy(&params, nullptr, codec, url.c_str());
+  } else {
+    const MiniRtcNetworkProxy proxy{sizeof(proxy), MiniRtcNetworkProxyVersion, url.c_str(), nullptr, nullptr};
+    peer = MiniRtcCreatePeerWithNetworkProxy(&params, nullptr, codec, &proxy);
+  }
+  if (peer) MiniRtcSetIcePathCacheDirectory(peer, cache_directory);
+  return peer;
+}
+
+std::string AdvertiseReadyCapabilities(const std::string& payload) {
+  if (payload.empty()) return {};
+  auto parsed = json::parse(payload, nullptr, false);
+  if (parsed.is_object() && parsed.contains("host_info") && parsed["host_info"].is_object()) {
+    parsed["host_info"]["supports_chunked_clipboard_text"] = true;
+    return mobile_controller::DeviceTrustIdentity::Advertise(
+        parsed.dump(-1, ' ', false, json::error_handler_t::replace));
+  }
+  return mobile_controller::DeviceTrustIdentity::Advertise(payload);
+}
 struct Environment {
   JNIEnv* env = nullptr;
   bool attached = false;
@@ -87,7 +114,10 @@ struct Session {
   std::atomic<int> display{0};
   std::atomic<bool> surface_ready{false};
   std::atomic<uint64_t> video_generation{0};
-  std::mutex render_mutex, cursor_mutex, peer_send_mutex, port_forward_mutex;
+  std::atomic<bool> remote_supports_chunked_clipboard{false};
+  std::atomic<MiniRtcVideoCodec> preferred_video_codec{MiniRtcVideoCodecH264};
+  std::mutex render_mutex, cursor_mutex, peer_send_mutex, port_forward_mutex, clipboard_mutex;
+  web_clipboard::Assembler clipboard_assembler;
   std::shared_ptr<android_controller::PortForwardBridge> port_forward;
   std::shared_ptr<android_controller::PortForwardBridge> PortForward() {
     std::lock_guard<std::mutex> lock(port_forward_mutex);
@@ -219,7 +249,8 @@ struct Session {
       [this](const std::string& event) { Event(15, event.data(), event.size()); }};
 
   void Event(int type, const char* data, size_t size) {
-    if (stopping || size > 1024 * 1024) return;
+    const size_t limit = (type == 6) ? kMaxChunkedClipboardBytes : (1024 * 1024);
+    if (stopping || size > limit) return;
     Environment scope;
     if (!scope.env) return;
     jbyteArray bytes = scope.env->NewByteArray(static_cast<jsize>(size));
@@ -281,7 +312,7 @@ struct Session {
         } else {
           RemoteAction action{};
           action.type = mouse;
-          action.m = {game_pointer.x, game_pointer.y, 0, flag};
+          action.m = {game_pointer.x, game_pointer.y, 0, flag, false, 0.f, 0.f, 0};
           Send(kMouseStream, action.to_json());
         }
       }
@@ -357,6 +388,10 @@ void SignalMessage(const char* data, size_t size, void* user) {
 }
 void Connection(MiniRtcConnectionStatus status, const char*, size_t, void* user) {
   auto* ctx = static_cast<CallbackContext*>(user);
+  if (ctx->controller && status >= MiniRtcConnectionDisconnected) {
+    std::lock_guard<std::mutex> lock(ctx->owner->clipboard_mutex);
+    ctx->owner->clipboard_assembler.Cancel();
+  }
   if (ctx->controller && !ctx->owner->direct.Status(status)) ctx->owner->Event(2, {{"status", status}});
 }
 void Network(const char* id, size_t size, MiniRtcTraversalMode mode,
@@ -365,14 +400,24 @@ void Network(const char* id, size_t size, MiniRtcTraversalMode mode,
   if (!ctx->controller && mode == MiniRtcTraversalUnknown && id && size) {
     ctx->owner->Event(3, id, size);
   } else if (ctx->controller && stats) {
-    ctx->owner->Event(7, android_controller::NetworkReport(*stats, mode));
+    auto report = android_controller::NetworkReport(*stats, mode);
+    const bool is_direct_ip = ctx->owner->remote.find(':') != std::string::npos;
+    const MiniRtcTraversalMode effective_mode = is_direct_ip ? MiniRtcTraversalP2P : mode;
+    const auto kind = gui_detail::ClassifyConnectionMode(
+        effective_mode, *stats, is_direct_ip,
+        is_direct_ip ? std::string_view(ctx->owner->remote) : std::string_view{});
+    const auto mode_key = gui_detail::ConnectionModeKey(kind);
+    report["connectionModeKey"] = std::string(mode_key.data(), mode_key.size());
+    report["isDirect"] = gui_detail::IsDirectConnectionMode(kind);
+    ctx->owner->Event(7, report);
   }
 }
 void Data(const char* data, size_t size, const char* sender, size_t sender_size,
           const char* stream, size_t stream_size, void* user) {
   auto* ctx = static_cast<CallbackContext*>(user);
-  if (!ctx->controller || !data || !stream || size > kMaxClipboardBytes) return;
+  if (!ctx->controller || !data || !stream || size > 512 * 1024) return;
   const std::string name(stream, stream_size);
+  if (name != kControlStream && size > kMaxClipboardBytes) return;
   if (name == kTunnelStream) {
     if (auto pf = ctx->owner->PortForward()) pf->OnReceiveFrame(data, size);
     return;
@@ -419,11 +464,14 @@ void Data(const char* data, size_t size, const char* sender, size_t sender_size,
         s->controller_login.substr(2), "CrossDesk Android", s->direct);
     if (!response.reply.empty()) s->Send(kControlStream, response.reply);
     if (!response.event.empty())
-      s->Event(13, {{"state", response.event}, {"target", response.target}, {"blank", response.allow_blank}});
+      s->Event(13, {{"state", response.event}, {"target", response.target},
+                    {"blank", response.allow_blank}, {"platform", response.platform}});
     if (response.consumed) return;
     RemoteAction action{};
     if (action.from_json(std::string(data, size))) {
       if (action.type == ControlType::host_infomation) {
+        ctx->owner->remote_supports_chunked_clipboard.store(
+            action.i.supports_chunked_clipboard_text, std::memory_order_release);
         if (auto pf = ctx->owner->PortForward()) {
           pf->SetRemotePolicy(action.i.supports_port_forward,
                               action.i.port_forward_allowed,
@@ -446,9 +494,27 @@ void Data(const char* data, size_t size, const char* sender, size_t sender_size,
       ctx->owner->Event(4, message.data(), message.size());
       FreeRemoteAction(action);
     }
+    return;
   }
-  if (name == kClipboardStream && web_clipboard::ValidText({data, size}, kMaxClipboardBytes))
-    ctx->owner->Event(6, data, size);
+  if (name == kClipboardStream) {
+    const std::string_view packet(data, size);
+    if (packet.size() >= web_clipboard::kHeaderBytes &&
+        web_clipboard::Read32(packet.data()) == web_clipboard::kText) {
+      std::string text;
+      {
+        std::lock_guard<std::mutex> lock(ctx->owner->clipboard_mutex);
+        text = ctx->owner->clipboard_assembler.ReceiveText(packet, kMaxChunkedClipboardBytes);
+      }
+      if (!text.empty()) ctx->owner->Event(6, text.data(), text.size());
+    } else {
+      {
+        std::lock_guard<std::mutex> lock(ctx->owner->clipboard_mutex);
+        ctx->owner->clipboard_assembler.Cancel();
+      }
+      if (web_clipboard::ValidText(packet, kMaxClipboardBytes))
+        ctx->owner->Event(6, data, size);
+    }
+  }
 }
 void Audio(const char* data, size_t size, const char*, size_t,
            const char* stream, size_t stream_size, void* user) {
@@ -566,7 +632,7 @@ MiniRtcParams Parameters(Session* s, bool controller) {
   p.video_content_type = MiniRtcVideoContentTypeScreenContent;
   p.video_quality = MiniRtcVideoQualityMedium;
   p.video_frame_rate = 30;
-  p.video_degradation_preference = MiniRtcVideoDegradationPreferenceBalanced;
+  p.video_degradation_preference = MiniRtcVideoDegradationPreferenceMaintainResolution;
   p.on_signal_status = Signal; p.on_connection_status = Connection;
   p.on_signal_message = SignalMessage;
   p.on_net_status_report = Network; p.on_receive_data_buffer = Data;
@@ -716,6 +782,21 @@ extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(directEndpoint)(JNIEnv* env, jcl
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(isDomainEndpoint)(JNIEnv* env, jclass, jstring input) {
   return mobile_controller::DirectConnection::IsDomain(String(env, input));
 }
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nSetPreferredVideoCodec)(
+    JNIEnv*, jclass, jlong handle, jint codec) {
+  auto* s = From(handle);
+  if (!s || s->stopping) return JNI_FALSE;
+  MiniRtcVideoCodec mapped = MiniRtcVideoCodecH264;
+  switch (codec) {
+    case 0: mapped = MiniRtcVideoCodecH264; break;
+    case 1: mapped = MiniRtcVideoCodecH264Only; break;
+    case 2: mapped = MiniRtcVideoCodecH265; break;
+    case 3: mapped = MiniRtcVideoCodecAV1; break;
+    default: return JNI_FALSE;
+  }
+  s->preferred_video_codec.store(mapped, std::memory_order_release);
+  return JNI_TRUE;
+}
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
     JNIEnv* env, jclass, jlong handle, jstring identity, jstring remote, jstring password, jstring expectedKey, jboolean saved, jboolean force_relay, jboolean unlock) {
   auto* s = From(handle);
@@ -724,9 +805,11 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
   s->remote = String(env, remote);
   s->windows_unlock.Start(unlock, s->host, s->port, s->remote);
   auto params = Parameters(s, true);
+  const auto codec = s->preferred_video_codec.load(std::memory_order_acquire);
+  params.av1_encoding = (codec == MiniRtcVideoCodecAV1);
   if (force_relay && s->remote.find(':') == std::string::npos) params.turn_mode = MiniRtcTurnForceUdpTcp;
-  s->controller = mobile_controller::CreateIdPeer(params, s->proxy, s->proxy_remote_session,
-                                                 s->cache_directory.c_str());
+  s->controller = CreateControllerPeer(params, s->proxy, s->proxy_remote_session,
+                                       s->cache_directory.c_str(), codec);
   if (!s->controller) return false;
   MiniRtcSetDiagnosticDirectory(s->controller, (std::filesystem::path(s->log_path).parent_path() / "diagnostics").c_str());
   MiniRtcAddAudioStream(s->controller, kAudioStream);
@@ -774,7 +857,7 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nReady)(
   const auto payload = android_controller::BuildReadyHostInfoMessage(
       String(env, version), pref_bytes, tunnel_only != JNI_FALSE,
       file_transfer_only != JNI_FALSE);
-  s->Send(kControlStream, mobile_controller::DeviceTrustIdentity::Advertise(payload));
+  s->Send(kControlStream, AdvertiseReadyCapabilities(payload));
 }
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPromoteToDesktop)(
     JNIEnv* env, jclass, jlong handle, jstring version, jbyteArray preferences) {
@@ -788,7 +871,7 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPromoteToDesktop)(
   }
   const auto payload = android_controller::BuildPromoteToDesktopMessage(String(env, version), pref_bytes);
   if (payload.empty()) return false;
-  const auto message = mobile_controller::DeviceTrustIdentity::Advertise(payload);
+  const auto message = AdvertiseReadyCapabilities(payload);
   return MiniRtcSendReliableDataFrame(s->controller, message.data(), message.size(), kControlStream) == 0;
 }
 extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(nPortForwardAddRule)(
@@ -863,7 +946,8 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nPointer)(
     JNIEnv*, jclass, jlong handle, jfloat x, jfloat y, jint flag, jint wheel, jboolean compatibility_click) {
   auto* s = From(handle); if (!s || flag < 0 || flag > 8) return;
   RemoteAction action{}; action.type = mouse;
-  action.m = {std::clamp(x, 0.f, 1.f), std::clamp(y, 0.f, 1.f), wheel, static_cast<MouseFlag>(flag)};
+  action.m = {std::clamp(x, 0.f, 1.f), std::clamp(y, 0.f, 1.f), wheel, static_cast<MouseFlag>(flag),
+              false, 0.f, 0.f, 0};
   action.mouse_click_compatibility = compatibility_click;
   s->game_pointer.x = action.m.x; s->game_pointer.y = action.m.y;
   s->NotePointerInput();
@@ -1033,6 +1117,88 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nSecureAttention)(JNIEnv*, jcla
   const auto data = android_controller::SecureAttentionMessage();
   return MiniRtcSendReliableDataFrame(s->controller, data.data(), data.size(), kControlStream) == 0;
 }
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nLockWorkstation)(JNIEnv*, jclass, jlong handle) {
+  auto* s = From(handle);
+  if (!s || !s->controller || s->stopping) return JNI_FALSE;
+  const auto data = mobile_controller::LockWorkstationMessage();
+  return !data.empty() &&
+      MiniRtcSendReliableDataFrame(s->controller, data.data(), data.size(), kControlStream) == 0
+      ? JNI_TRUE : JNI_FALSE;
+}
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nSwitchNetworkRoute)(
+    JNIEnv*, jclass, jlong handle, jint preference) {
+  auto* s = From(handle);
+  if (!s || !s->controller || s->stopping || s->remote.find(':') != std::string::npos ||
+      preference < static_cast<jint>(MiniRtcRouteAuto) ||
+      preference > static_cast<jint>(MiniRtcRouteForceRelayTcpTls)) {
+    return JNI_FALSE;
+  }
+  return MiniRtcSwitchNetworkRoute(
+             s->controller, static_cast<MiniRtcRoutePreference>(preference)) == 0
+             ? JNI_TRUE
+             : JNI_FALSE;
+}
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nRestartP2pPunch)(JNIEnv*, jclass, jlong handle) {
+  auto* s = From(handle);
+  if (!s || !s->controller || s->stopping || s->remote.find(':') != std::string::npos) {
+    return JNI_FALSE;
+  }
+  return MiniRtcRestartP2pPunch(s->controller) == 0 ? JNI_TRUE : JNI_FALSE;
+}
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nDisplayDpiQuery)(
+    JNIEnv* env, jclass, jlong handle, jint display_id, jstring display_key, jlong request_id) {
+  auto* s = From(handle);
+  if (!s || !s->controller || s->stopping || request_id < 0 || request_id > UINT32_MAX) {
+    return JNI_FALSE;
+  }
+  const auto data = mobile_controller::DisplayDpiQueryMessage(
+      static_cast<int>(display_id), String(env, display_key), static_cast<uint32_t>(request_id));
+  return !data.empty() &&
+      MiniRtcSendReliableDataFrame(s->controller, data.data(), data.size(), kControlStream) == 0
+      ? JNI_TRUE : JNI_FALSE;
+}
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nDisplayDpiSet)(
+    JNIEnv* env, jclass, jlong handle, jint display_id, jstring display_key, jint dpi_percent,
+    jlong request_id) {
+  auto* s = From(handle);
+  if (!s || !s->controller || s->stopping || request_id < 0 || request_id > UINT32_MAX) {
+    return JNI_FALSE;
+  }
+  const auto data = mobile_controller::DisplayDpiSetMessage(
+      static_cast<int>(display_id), String(env, display_key), static_cast<int>(dpi_percent),
+      static_cast<uint32_t>(request_id));
+  return !data.empty() &&
+      MiniRtcSendReliableDataFrame(s->controller, data.data(), data.size(), kControlStream) == 0
+      ? JNI_TRUE : JNI_FALSE;
+}
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nRemoteUpdate)(
+    JNIEnv*, jclass, jlong handle, jint action, jlong request_id) {
+  auto* s = From(handle);
+  if (!s || !s->controller || s->stopping || request_id < 0 || request_id > UINT32_MAX ||
+      (action != static_cast<jint>(RemoteUpdateAction::check_only) &&
+       action != static_cast<jint>(RemoteUpdateAction::start_upgrade))) {
+    return JNI_FALSE;
+  }
+  const auto data = mobile_controller::RemoteUpdateCommandMessage(
+      static_cast<RemoteUpdateAction>(action), static_cast<uint32_t>(request_id));
+  return !data.empty() &&
+      MiniRtcSendReliableDataFrame(s->controller, data.data(), data.size(), kControlStream) == 0
+      ? JNI_TRUE : JNI_FALSE;
+}
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nAutoMatchResolution)(
+    JNIEnv*, jclass, jlong handle, jboolean enabled, jint width, jint height,
+    jboolean allow_virtual_display, jlong request_id) {
+  auto* s = From(handle);
+  if (!s || !s->controller || s->stopping || request_id < 0 || request_id > UINT32_MAX) {
+    return JNI_FALSE;
+  }
+  const auto data = mobile_controller::AutoMatchResolutionMessage(
+      enabled != JNI_FALSE, static_cast<int>(width), static_cast<int>(height),
+      allow_virtual_display != JNI_FALSE, static_cast<uint32_t>(request_id));
+  return !data.empty() &&
+      MiniRtcSendReliableDataFrame(s->controller, data.data(), data.size(), kControlStream) == 0
+      ? JNI_TRUE : JNI_FALSE;
+}
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPrivacy)(
     JNIEnv*, jclass, jlong handle, jint flag, jboolean block_input) {
   auto* s = From(handle);
@@ -1116,15 +1282,33 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPresenceRequest)(
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nClipboard)(
     JNIEnv* env, jclass, jlong handle, jbyteArray data) {
   auto* s = From(handle);
-  if (!s || !s->controller || s->stopping || !data) return false;
+  if (!s || !s->controller || s->stopping || !data) return JNI_FALSE;
   const auto size = env->GetArrayLength(data);
-  if (!size || size > static_cast<int>(kMaxClipboardBytes)) return false;
-  std::string bytes(size, '\0');
+  if (size <= 0 || static_cast<size_t>(size) > kMaxChunkedClipboardBytes) return JNI_FALSE;
+  std::string bytes(static_cast<size_t>(size), '\0');
   env->GetByteArrayRegion(data, 0, size, reinterpret_cast<jbyte*>(bytes.data()));
-  if (env->ExceptionCheck() || bytes.find('\0') != std::string::npos) return false;
+  if (env->ExceptionCheck() || !web_clipboard::ValidText(bytes, kMaxChunkedClipboardBytes)) {
+    return JNI_FALSE;
+  }
   const auto id = s->remote.find(':') == std::string::npos ? s->remote : s->direct.RemotePeerId();
-  return !id.empty() && MiniRtcSendReliableDataFrameToPeer(
-      s->controller, bytes.data(), bytes.size(), kClipboardStream, id.data(), id.size()) == 0;
+  if (id.empty()) return JNI_FALSE;
+  if (bytes.size() <= kMaxClipboardBytes) {
+    return MiniRtcSendReliableDataFrameToPeer(
+               s->controller, bytes.data(), bytes.size(), kClipboardStream, id.data(), id.size()) == 0
+               ? JNI_TRUE
+               : JNI_FALSE;
+  }
+  if (!s->remote_supports_chunked_clipboard.load(std::memory_order_acquire)) return JNI_FALSE;
+  const bool sent = web_clipboard::SendText(
+      bytes, 0, web_clipboard::kChunkBytes,
+      [&](const std::string& frame) {
+        if (s->stopping.load(std::memory_order_acquire) || !s->controller) return false;
+        return MiniRtcSendReliableDataFrameToPeer(
+                   s->controller, frame.data(), frame.size(), kClipboardStream,
+                   id.data(), id.size()) == 0;
+      },
+      kMaxChunkedClipboardBytes);
+  return sent ? JNI_TRUE : JNI_FALSE;
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nSurface)(JNIEnv* env, jclass, jlong handle, jobject surface) {
   if (auto* s = From(handle)) s->Surface(env, surface);

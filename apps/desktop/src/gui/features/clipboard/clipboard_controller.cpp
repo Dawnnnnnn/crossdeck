@@ -118,11 +118,35 @@ void ClipboardController::ResetLocalSamples(bool enabled) {
   excluded_text_changes_.clear();
   next_poll_ = {};
   last_text_.clear();
+  last_text_.shrink_to_fit();
   pending_text_devices_.clear();
   last_files_.clear();
+  last_files_.shrink_to_fit();
   last_image_ = {};
   local_files_ = false;
   deferred_file_session_.reset();
+}
+
+void ClipboardController::ClearCachedContent() {
+  ResetLocalSamples(SyncEnabled());
+  oversized_text_bytes_ = 0;
+  failed_text_revision_.reset();
+  ClearFileOffer();
+  std::function<void(bool)> write;
+  {
+    std::lock_guard<std::mutex> lock(pending_mutex_);
+    if (pending_write_) {
+      write = std::move(pending_write_->complete);
+    }
+    pending_write_.reset();
+    remote_copy_notices_.clear();
+    pending_files_.reset();
+    captured_file_session_.reset();
+    released_file_session_.reset();
+  }
+  if (write) {
+    write(false);
+  }
 }
 
 void ClipboardController::Initialize(bool sync_enabled) {

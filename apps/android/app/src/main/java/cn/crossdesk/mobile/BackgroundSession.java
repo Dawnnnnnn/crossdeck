@@ -19,6 +19,9 @@ final class BackgroundSession implements NativeSession.Listener {
     JSONArray displays = new JSONArray();
     RemoteVideoSettings videoSettings;
     RemoteDisplayResolutions displayResolutions=new RemoteDisplayResolutions();
+    RemoteDisplayDpi displayDpi = new RemoteDisplayDpi();
+    RemoteHostUpdater hostUpdater = new RemoteHostUpdater();
+    RemoteAutoMatchResolution autoMatchResolution = new RemoteAutoMatchResolution();
     int signalState, selectedDisplay, width, height, activePortForwardCount;
     boolean muted, remoteServiceAvailable, background, ended, tunnelOnly, fileTransferOnly, hasActiveFileTransfers;
 
@@ -71,6 +74,9 @@ final class BackgroundSession implements NativeSession.Listener {
         if (view != null) { view.data(message); return; }
         RemoteDisplayResolutions.Display confirmed=displayResolutions.receive(message);
         if(confirmed!=null)session.rememberDisplayResolution(confirmed);
+        displayDpi.receive(message);
+        hostUpdater.receive(message);
+        autoMatchResolution.receive(message);
         if (message.optInt("type", -1) == 12 && videoSettings != null) videoSettings.receive(message);
         if (message.optInt("type", -1) == 5) {
             JSONObject service = message.optJSONObject("service_status");
@@ -101,9 +107,13 @@ final class BackgroundSession implements NativeSession.Listener {
     }
     @Override public void controlFeedback(String text) { if (view != null) view.controlFeedback(text); }
     @Override public void displayResolutionFailed(long requestId) { if(view!=null)view.displayResolutionFailed(requestId);else displayResolutions.expire(requestId); }
+    @Override public void displayDpiFailed(long requestId) { if (view != null) view.displayDpiFailed(requestId); else displayDpi.expire(requestId); }
+    @Override public void remoteUpdateFailed() { if (view != null) view.remoteUpdateFailed(); else hostUpdater.markRequestFailed(); }
+    @Override public void autoMatchResolutionFailed(long requestId) { if (view != null) view.autoMatchResolutionFailed(requestId); else autoMatchResolution.expire(requestId); }
     @Override public void microphoneChanged() { if (view != null) view.microphoneChanged(); }
     @Override public void hostAudioChanged() { if (view != null) view.hostAudioChanged(); }
     @Override public void windowsUnlockChanged() { if (view != null) view.windowsUnlockChanged(); }
+    @Override public void interactiveStageChanged() { if (view != null) view.interactiveStageChanged(); }
     @Override public void privacyChanged() { if (view != null) view.privacyChanged(); }
     @Override public void portForwardChanged() {
         tunnelOnly = session.isTunnelOnly();

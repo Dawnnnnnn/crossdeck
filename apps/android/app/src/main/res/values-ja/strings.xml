@@ -606,4 +606,110 @@
     <string name="text_595d7f6281217a39" formatted="false">"接続先ミュート"</string>
     <string name="text_3181f396575483c5" formatted="false">"接続先はローカル音声出力の制御に対応していません"</string>
     <string name="text_1d7d54645c557c28" formatted="false">"接続先の音声出力を切り替えられませんでした"</string>
+    <string name="text_047aff92b8beda5c" formatted="false">"リモートの macOS はロックされています"</string>
+    <string name="text_0de6073cce5855e2" formatted="false">"リモートの Linux はロックされています"</string>
+    <string name="text_62c925178b3b7baf" formatted="false">"macOS アカウントのパスワード"</string>
+    <string name="text_f9bf576fbff3cb82" formatted="false">"Linux アカウントのパスワード"</string>
+    <string name="text_1bb6aaaad8fea2bc" formatted="false">"保存したパスワードでこの macOS アカウントのロックを解除しますか？"</string>
+    <string name="text_c3d022f9b4a5b300" formatted="false">"保存したパスワードでこの Linux アカウントのロックを解除しますか？"</string>
+    <string name="text_ae0c098b7ced1f9c" formatted="false">"macOS がパスワードを拒否しました。リモートのロック画面で再試行してください。"</string>
+    <string name="text_305fcbca44f894a1" formatted="false">"Linux がパスワードを拒否しました。リモートのサインイン画面で再試行してください。"</string>
+    <string name="text_4932e171edaff2d1" formatted="false">"macOS パスワードを送信できませんでした。"</string>
+    <string name="text_99c6a13d87bcdc33" formatted="false">"Linux パスワードを送信できませんでした。"</string>
+    <string name="text_d302319202b09dd2" formatted="false">"リモート端末をロックする"</string>
+    <string name="text_01be8dc9050e952b" formatted="false">"Ctrl+Alt+Delの送信"</string>
+    <string name="text_18a8c49e320a5a38" formatted="false">"LAN 直接"</string>
+    <string name="text_58fe5c5814ff6292" formatted="false">"仮想 LAN"</string>
+    <string name="text_473289db16cd0531" formatted="false">"IPv6 直接"</string>
+    <string name="text_db07f4cdf8fcd89e" formatted="false">"IPv6 直接 (TCP)"</string>
+    <string name="text_fa12d8848d98cb34" formatted="false">"公開直接"</string>
+    <string name="text_f7e20f290fd0d2e5" formatted="false">"公開直接 (IP)"</string>
+    <string name="text_c4212d577fbb77e6" formatted="false">"公開直接 (TCP)"</string>
+    <string name="text_4b64ab7a96263ffa" formatted="false">"UDP リレー"</string>
+    <string name="text_806ee289bd42cd4a" formatted="false">"TCP リレー"</string>
+    <string name="text_02df7b8b0b05ba6d" formatted="false">"TLS リレー"</string>
+    <string name="text_b17f4ac1e2106058" formatted="false">"リレー (相手)"</string>
+    <string name="text_715ce81251a45319" formatted="false">"リレー"</string>
+    <string name="text_7eb336e42cb5076b" formatted="false">"オート"</string>
+    <string name="text_aaddfc2983ceeb6f" formatted="false">"目標 FPS"</string>
+    <string name="text_c77c3bc90fa721f4" formatted="false">"ゲームパッドパススルー"</string>
+    <string name="text_f680924d90ae397c" formatted="false">"ゲームパッド振動フィードバック"</string>
+    <string name="text_d3524db15c26ee38" formatted="false">"接続済みゲームパッド: {0}"</string>
+    <string name="text_9c39b3b8bcc95cd2" formatted="false">"ローカルのゲームパッドが検出されません"</string>
+    <string name="text_80cb751aeffb0af7" formatted="false">"閲覧専用モードのため、ゲームパッド入力は一時停止しています。"</string>
+    <string name="text_d1fc88e48689abcb" formatted="false">"リモート端末にオープンソースの仮想ゲームパッドドライバー ViGEmBus がインストールされていません。リモート端末に ViGEmBus をインストールして再試行してください。"</string>
+    <string name="text_a09518327ab5a045" formatted="false">"リモート端末に /dev/uinput への書き込み権限がありません。リモート端末で /dev/uinput の権限を設定してから再試行してください。"</string>
+    <string name="text_2c548a4e790a1514" formatted="false">"リモート端末の OS は現在、仮想ゲームパッド入力に対応していません。"</string>
+    <string name="text_7e868fd793a5c088" formatted="false">"このリモート端末のバージョンはゲームパッドパススルーに対応していません。"</string>
+    <string name="text_4416e6921816ce02" formatted="false">"拡大縮小 (DPI)"</string>
+    <string name="text_1452deafc6d96546" formatted="false">"推奨"</string>
+    <string name="text_d97bf7258d51089e" formatted="false">"拡大縮小を適用中…"</string>
+    <string name="text_4dee8d808a3a979f" formatted="false">"リモートデスクトップがロック中または非アクティブのため、拡大縮小を変更できません。"</string>
+    <string name="text_2ae31d5c7ee8ec96" formatted="false">"リモートディスプレイでカスタムスケーリングが有効なため、自動変更できません。"</string>
+    <string name="text_a47894e4f38d6901" formatted="false">"拡大縮小の変更に失敗しました。再試行してください。"</string>
+    <string name="text_030e28ea3c0b83b9" formatted="false">"リモートホストの更新"</string>
+    <string name="text_deb09a0f686f5700" formatted="false">"ホストの更新を確認"</string>
+    <string name="text_deeb6fc329e07cf2" formatted="false">"今すぐ更新"</string>
+    <string name="text_cd7385e86793d070" formatted="false">"リモートホスト更新の確認"</string>
+    <string name="text_d107bae3c1bb4f82" formatted="false">"更新を開始"</string>
+    <string name="text_e56402ddd85020a5" formatted="false">"再接続をキャンセル"</string>
+    <string name="text_658d3f692b7a4934" formatted="false">"ホストの更新を確認中…"</string>
+    <string name="text_84e3495a6a992c7c" formatted="false">"リモートホストはすでに最新バージョン (v{0}) です。"</string>
+    <string name="text_af16c3caac3a32cb" formatted="false">"リモートホストはすでに最新バージョンです。"</string>
+    <string name="text_9d8c25d46dd41088" formatted="false">"v{0} に更新"</string>
+    <string name="text_a9f2f936df102503" formatted="false">"新バージョン v{0} が利用可能です。クリックして更新を開始できます。"</string>
+    <string name="text_baddea56732b569e" formatted="false">"利用可能な新バージョンがあります。クリックして更新を開始できます。"</string>
+    <string name="text_4a36c2b80ba01733" formatted="false">"ダウンロード中 {0}%"</string>
+    <string name="text_bdce01a89534a0b8" formatted="false">"ホストの更新パッケージをダウンロード中… {0}%"</string>
+    <string name="text_30bfc354f6729ead" formatted="false">"署名を検証中…"</string>
+    <string name="text_d98dd8280742df20" formatted="false">"更新パッケージの署名と整合性を検証中…"</string>
+    <string name="text_03a68e6a7a5a7aaf" formatted="false">"リモート承認待ち"</string>
+    <string name="text_cd9716a779e2f9a9" formatted="false">"更新パッケージの検証が完了しました。リモートデスクトップで管理者承認を行ってインストールを続行してください。"</string>
+    <string name="text_fc08f57a54c06c12" formatted="false">"インストール中…"</string>
+    <string name="text_1c9c86912a19c74b" formatted="false">"リモートホストが更新をサイレントインストール中…"</string>
+    <string name="text_97f48cbf73984790" formatted="false">"再起動中…"</string>
+    <string name="text_90c5a85fdf95eaca" formatted="false">"リモートホストを更新・再起動しています。自動再接続を待機中…"</string>
+    <string name="text_4d89534be8d27cb9" formatted="false">"リモートホストを更新・再起動しています。自動再接続を待機中… ({0}秒)"</string>
+    <string name="text_356929aea5e770a6" formatted="false">"リモート更新を再試行"</string>
+    <string name="text_afc25a9750333a61" formatted="false">"リモートホストではリモート更新が無効になっています。"</string>
+    <string name="text_c919fd54e6c39b31" formatted="false">"ポータブル版はリモート自動更新に対応していません。"</string>
+    <string name="text_6a24e526a7d5263f" formatted="false">"GUI 承認環境がないためリモート更新は利用できません。"</string>
+    <string name="text_a05e1547e32266a5" formatted="false">"リモートホストではすでに更新処理が実行中です。"</string>
+    <string name="text_098d3764a98ff094" formatted="false">"リモート更新に失敗しました: {0}"</string>
+    <string name="text_84d35234c55f4281" formatted="false">"リモート更新に失敗しました。しばらくしてから再試行してください。"</string>
+    <string name="text_9c02a1cc73574815" formatted="false">"バックグラウンドでのサイレント更新と自動再接続に対応しています。"</string>
+    <string name="text_f93d570cbd8cdbd9" formatted="false">"バックグラウンドでのダウンロードと検証に対応。インストール時にリモート承認が必要です。"</string>
+    <string name="text_413db14d74943b7a" formatted="false">"リモートホストを v{0} に更新します。"</string>
+    <string name="text_7438043189143d7b" formatted="false">"リモートホストを最新の公式署名版に更新します。"</string>
+    <string name="text_f43e8868bf6a168a" formatted="false">"ホストはバックグラウンドでのサイレント更新に対応しています。完了後に自動再起動し、自動で再接続します。"</string>
+    <string name="text_cc9b6cf24f5ff7eb" formatted="false">"ホストは更新パッケージをバックグラウンドでダウンロード・署名検証します。インストール時にリモートデスクトップで管理者承認が必要です。"</string>
+    <string name="text_da17698405f721f8" formatted="false">"リモートホストの再起動待機がタイムアウトしました。しばらくしてから手動で再接続してください。"</string>
+    <string name="text_d27fa961ca7fe1fa" formatted="false">"リモートホストを v{0} に更新しました！"</string>
+    <string name="text_6147b0c3c1f3410c" formatted="false">"再接続しましたが、リモートホストのバージョンは v{0} のままです。"</string>
+    <string name="text_ffb5c14f295b6b88" formatted="false">"リモートホストに再接続しました。"</string>
+    <string name="text_871251acbfa22829" formatted="false">"ローカル解像度に自動一致"</string>
+    <string name="text_422285e8677763ff" formatted="false">"接続先のバージョンは解像度の自動一致に対応していません。"</string>
+    <string name="text_8776eb9ecfd78720" formatted="false">"ローカル解像度へ切り替えできなかったため、現在の解像度を維持します。"</string>
+    <string name="text_aadeef86dbf29b9e" formatted="false">"仮想ディスプレイでローカル解像度に一致させました。切断時に元の表示へ自動復元します。"</string>
+    <string name="text_ea81fd9ed3ccec7f" formatted="false">"物理ディスプレイ非対応時は必要に応じて仮想ディスプレイを使用し、切断時に自動復元します。"</string>
+    <string name="text_b4a2900945e66e5c" formatted="false">"ビデオコーデック"</string>
+    <string name="text_45e7ab36bfde0c1f" formatted="false">"診断ログをエクスポート"</string>
+    <string name="text_62731d95bc805803" formatted="false">"エクスポート中…"</string>
+    <string name="text_b843e0b637037234" formatted="false">"CrossDeck・MiniRTC のログと基本的なバージョン情報を ZIP ファイルに保存します。"</string>
+    <string name="text_b314ac5278970bdd" formatted="false">"診断ログをエクスポートしました。ZIP を GitHub Issue に添付してください。"</string>
+    <string name="text_3c59357820e4db09" formatted="false">"ログファイルが大きすぎるためエクスポートできません。"</string>
+    <string name="text_976b015a13541795" formatted="false">"エクスポートできるログが見つかりません。"</string>
+    <string name="text_186671e8dbefec09" formatted="false">"リモート画面がロックされています"</string>
+    <string name="text_3d7a8ebef97a656c" formatted="false">"リモート PC をロックしました"</string>
+    <string name="text_095d7d3cc16f4617" formatted="false">"ホールパンチ"</string>
+    <string name="text_c263674112e4f7fe" formatted="false">"ポートマッピング"</string>
+    <string name="text_e36cdd570f98cc50" formatted="false">"ファイアウォールで遮断"</string>
+    <string name="text_5afdac77e6a215ff" formatted="false">"自動フォールバック"</string>
+    <string name="text_8831dec1a24b017b" formatted="false">"自動フォールバック {0} 回"</string>
+    <string name="text_0191875c594f3bd2" formatted="false">"再試行"</string>
+    <string name="text_dbf995773dcaf37b" formatted="false">"P2P 再試行をリクエストしました"</string>
+    <string name="text_a8f5d96c7362d225" formatted="false">"ルートの切り替えに失敗しました。もう一度お試しください。"</string>
+    <string name="text_dabb1667d88f3143" formatted="false">"ネットワークルート"</string>
+    <string name="text_4e2a817d9b817d65" formatted="false">"ゲームパッド"</string>
+    <string name="text_db43c41a66bda2a8" formatted="false">"クリップボードのテキストが 4 MiB を超えています"</string>
 </resources>

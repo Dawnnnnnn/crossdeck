@@ -72,14 +72,19 @@ class GuiRuntime : protected gui_detail::GuiState {
  public:
   // Thread-safe controller APIs for RemoteApp (application-level remote control).
   bool RequestRemoteAppList(const std::string& remote_id);
-  bool SelectRemoteAppWindow(const std::string& remote_id, uint64_t window_id);
-  bool ExitRemoteApp(const std::string& remote_id);
+  bool SelectRemoteAppWindow(const std::string& remote_id, uint64_t window_id,
+                             int slot = 0);
+  bool ExitRemoteApp(const std::string& remote_id, int slot = 0,
+                     bool exit_all = false);
   bool RestoreRemoteAppWindow(const std::string& remote_id,
-                              uint64_t window_id = 0);
+                              uint64_t window_id = 0, int slot = 0);
   bool FocusRemoteAppWindow(const std::string& remote_id,
-                            uint64_t window_id = 0);
+                            uint64_t window_id = 0, int slot = 0);
   bool CloseRemoteAppWindow(const std::string& remote_id,
-                            uint64_t window_id = 0);
+                            uint64_t window_id = 0, int slot = 0);
+  bool ResizeRemoteAppWindow(const std::string& remote_id,
+                             uint64_t window_id, int width, int height,
+                             int slot = 0);
   RemoteAppSnapshot GetRemoteAppSnapshot(const std::string& remote_id) const;
   bool IsRemoteAppSupported(const std::string& remote_id) const;
   bool IsRemoteAppActive(const std::string& remote_id) const;
@@ -89,7 +94,8 @@ class GuiRuntime : protected gui_detail::GuiState {
   // coordinates; returns false when |remote_id| is in desktop mode.
   bool RemapCursorStateForController(const std::string& remote_id,
                                      const std::vector<DisplayInfo>& displays,
-                                     CursorState* state) const;
+                                     CursorState* state,
+                                     int* out_remote_app_slot = nullptr) const;
   void TickRemoteApp();
   void TickGamepadHost();
 
@@ -212,11 +218,25 @@ class GuiRuntime : protected gui_detail::GuiState {
   void StopMicrophone(RemoteSession::MicrophoneUi result = RemoteSession::MicrophoneUi::off);
   void HandleMicrophoneRequest(const std::string& id, PeerEventHandler* source,
                                MicrophoneControl request);
+  void QueueMicrophoneRequest(const std::string& id, PeerEventHandler* source,
+                              MicrophoneControl request);
+  void FlushPendingMicrophoneRequests();
+  void ClearPendingMicrophoneRequests(const std::string& id);
   void ReceiveMicrophoneAudio(const std::string& id, PeerEventHandler* source,
                               const char* data, size_t size, uint32_t ipc_request = 0);
   void ReleaseIncomingMicrophone(const std::string& id);
   void HandleMicrophoneDeviceRemoved(uint32_t device);
   void SendMicrophoneStatus(const std::string& id, MicrophoneControl status);
+  void EnsureHostMicrophoneAudioSubsystem();
+  void ReleaseHostMicrophoneAudioSubsystemIfIdle();
+  struct PendingMicrophoneRequest {
+    std::string remote_id;
+    std::weak_ptr<PeerEventHandler> source;
+    MicrophoneControl request{};
+  };
+  std::mutex pending_microphone_requests_mutex_;
+  std::deque<PendingMicrophoneRequest> pending_microphone_requests_;
+  std::atomic<bool> host_microphone_audio_acquired_{false};
   MicrophoneCapture microphone_capture_;
   std::shared_ptr<RemoteSession> microphone_target_;  // UI thread.
   uint32_t next_microphone_request_ = 0;

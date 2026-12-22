@@ -35,6 +35,10 @@ class DisplayWindowFrames {
   std::shared_ptr<DisplayWindowFrame> Open(
       int display, std::shared_ptr<const std::function<void()>> wakeup);
   void Close(int display);
+  std::shared_ptr<DisplayWindowFrame> OpenRemoteApp(
+      int slot, std::shared_ptr<const std::function<void()>> wakeup);
+  void CloseRemoteApp(int slot);
+  void CloseAllRemoteApps();
   void Unsubscribed();
   void Reset();
   bool RoutesByDisplay() const { return routing_.load(); }
@@ -51,6 +55,7 @@ class DisplayWindowFrames {
   Clock::time_point follow_after_{};
   uint64_t last_received_ = 0;
   std::unordered_map<std::string, std::shared_ptr<DisplayWindowFrame>> windows_;
+  std::unordered_map<std::string, std::shared_ptr<DisplayWindowFrame>> remote_app_windows_;
 };
 
 }  // namespace crossdesk::gui_detail

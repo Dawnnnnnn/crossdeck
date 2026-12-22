@@ -146,7 +146,11 @@ final class RemoteKeyboard extends LinearLayout {
     }
     private void sendShortcut(RemoteShortcuts.Item item){
         if(!opened||switching||!item.platform.equals(hostPlatform)||!prepareShortcut())return;
-        modifiers.clear();if(item.service)actions.secureAttention();else actions.chord(item.key,item.modifiers);
+        modifiers.clear();
+        if(item.service){
+            if("lock".equals(item.id))actions.lockWorkstation();
+            else actions.secureAttention();
+        }else actions.chord(item.key,item.modifiers);
     }
     private void finishSwitch(){
         if(!switching)return;switching=false;
