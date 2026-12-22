@@ -130,8 +130,11 @@ bool RemoteDisplaySettingsStore::RememberVideoSettings(
       it->second.frame_rate == settings.frame_rate &&
       it->second.preference == settings.preference) return true;
   auto updated = video_;
-  updated[device] = {settings.quality, settings.frame_rate, settings.preference,
-                     0, false, false, false, ""};
+  VideoSettings sanitized{};
+  sanitized.quality = settings.quality;
+  sanitized.frame_rate = settings.frame_rate;
+  sanitized.preference = settings.preference;
+  updated[device] = sanitized;
   if (!Save(resolutions_, updated, toolbars_)) return false;
   video_ = std::move(updated);
   return true;
