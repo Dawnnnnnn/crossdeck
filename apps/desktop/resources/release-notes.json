@@ -1,6 +1,10 @@
 {
   "zh-CN": [
-    "1.7.13-19 更新内容",
+    "1.7.13-20 更新内容",
+    "大幅再压低端到端音频延迟并新增 RTCP SR 音画动态时间戳同步：系统音频启用 Opus 低延迟模式（前瞻从 6.5 ms 降至 2.5 ms，100% 兼容旧版），macOS 控制端新增原生 AudioUnit 极低延迟播放后端（绕过 SDL3 AudioQueue 32 ms 固定缓冲，硬件延迟降至 ~5 ms 并支持故障自动回退），桌面端引入 6–8 ms 起步的自适应预缓冲与 Windows WASAPI 5 ms 采集周期，Android 端启用低延迟 AudioTrack（12 ms 起步）；同时打通 RTCP SR 共享时钟音画同步闭环，在不拖慢画面的前提下将声音动态对齐视频呈帧时刻。",
+    "根治 Windows 远控文字彩边与 macOS 广色域偏色问题：Windows DXGI 与 WGC 采集对 AMD / NVIDIA / Intel 全显卡统一启用 2×2 四像素居中均值 BGRA→NV12 GPU 着色器，消除 AMD 等显卡点采样导致的 ClearType 暗底白字左蓝右橙彩边；macOS Metal 渲染层显式声明 sRGB 色彩空间以修正 Display P3 广色域屏幕整体过饱和偏色；同步加固 AMF / WMF / NVENC 的 BT.601 Studio VUI 显式标定，防止解码端误判色彩矩阵。",
+    "完善 Android 端按钮排版并新增无投屏直达远程文件浏览与下载：修复首页「端口转发」等按钮在宽屏下文字误折行的问题；首页连接卡片与最近设备菜单新增「文件传输」无投屏直达入口（零采集零编码，默认直接打开远端文件浏览并支持按设备记住上次远端目录、一键下载保存与一键热切远程桌面不断流），远控悬浮菜单内同步强化「远端文件」直达展示。",
+    "1.7.13-19 历史更新",
     "新增应用级远程控制（RemoteApp）：支持直接连接到远端单个应用窗口而非完整桌面，Windows 端基于 WGC D3D11 NV12 零拷贝窗口采集、macOS 端基于 ScreenCaptureKit 独立窗口无遮挡采集、Linux X11 支持窗口裁切（Wayland 自动提示并安全保持全桌面模式）；会话内支持随时挑选/切换窗口、动态同步远端应用标题及一键返回完整桌面。",
     "Android 端新增无投屏 SSH 与 TCP 端口转发模式：可从首页、最近设备或远控悬浮球直接发起或管理端口转发，纯隧道模式免启音视频且启用前台服务保活本地 127.0.0.1 端口；内置 SSH / RDP / HTTP / HTTPS / Web 预设与按设备规则存储，支持一键拉起终端（ssh:// 失败自动复制 ssh -p 兼容 Termux）、浏览器打开以及一键热切远程桌面不断流。",
     "桌面端新增 macOS 锁屏自动解锁、主窗口自由缩放与内置更新加速源：macOS 被控端现支持复用 X25519 / Ed25519 端到端加密协议远程解锁锁屏（被控端不落盘明文密码）；主界面非设备墙模式支持自由拖拽缩放与响应式多行最近连接排版，并持久化窗口尺寸与最大化状态（不改变连接后的远程会话窗口行为）；检查更新新增「自动选择（5 秒直连优先并自动切换 5 个验证镜像） / GitHub 直连 / 内置镜像节点」切换，完整保留 Ed25519 签名与 SHA-256 校验。",
@@ -74,7 +78,11 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-19",
+    "What’s New in 1.7.13-20",
+    "Further slashed end-to-end audio latency and added RTCP SR dynamic A/V timestamp sync: switched system audio to Opus RESTRICTED_LOWDELAY (cutting lookahead from 6.5 ms to 2.5 ms with full legacy compatibility), added a native macOS AudioUnit low-latency playback backend (~5 ms hardware buffer bypassing SDL3 AudioQueue’s 32 ms floor with automatic fallback), introduced an adaptive 6–8 ms prebuffer and 5 ms WASAPI capture period on desktop plus low-latency AudioTrack (12 ms start) on Android, and closed the RTCP SR shared-clock A/V sync loop so audio tracks video presentation smoothly without ever delaying video frames.",
+    "Fixed ClearType text color fringing and macOS wide-gamut color shift: unified the 2×2 centered-average BGRA-to-NV12 GPU pixel shader across AMD, NVIDIA, and Intel GPUs in both Windows DXGI and WGC capture (eliminating cyan/orange ClearType stroke fringing caused by single-column VideoProcessor sampling), tagged macOS CAMetalLayer explicitly as sRGB to prevent Display P3 oversaturation, and hardened explicit BT.601 Studio VUI signaling across AMF, WMF, and NVENC encoders.",
+    "Fixed Android button text wrapping and added direct headless remote file browsing: resolved spurious two-line wrapping on Android action buttons (such as Port Forwarding); added direct headless File Transfer entry points on the home connect card and recent device menu (zero screen capture, opens remote file browsing directly with per-device last remote directory memory, download/save management, and one-tap hot-upgrade to full remote desktop) plus a direct Remote Files shortcut in the in-session floating menu.",
+    "Earlier in 1.7.13-19",
     "Added application-level remote control (RemoteApp): connect directly to a single remote application window without exposing the entire desktop, powered by Windows WGC D3D11 NV12 zero-copy window capture, macOS ScreenCaptureKit desktop-independent window capture, and Linux X11 tracked window cropping (Wayland safely reports unsupported and keeps full-desktop mode). Switch windows on the fly, sync the active remote app title, or return to the full desktop in one click.",
     "Added headless SSH and TCP port forwarding on Android: launch and manage port-forwarding rules directly from the home screen, recent devices, or an active desktop session without starting screen capture, backed by a foreground service keepalive for local 127.0.0.1 tunnels. Includes SSH/RDP/HTTP/HTTPS/Web presets, per-device rule storage, one-tap terminal launch (ssh:// with automatic ssh -p clipboard fallback for Termux), browser launch, and seamless hot-upgrade to full remote desktop.",
     "Added macOS lock-screen auto-unlock, freely resizable desktop workbench, and built-in GitHub update mirrors: macOS hosts now support end-to-end X25519/Ed25519 encrypted remote unlock with zero plaintext stored on the host; the desktop MainWindow (outside gallery mode) is now freely resizable with a responsive multi-row recent-device grid and persisted size/maximize state without altering post-connect StreamWindow behavior; Settings adds built-in GitHub update acceleration mirrors (Auto 5s direct-first fallback across 5 verified mirrors, Direct, or manual mirror selection) with full Ed25519 signature and SHA-256 verification intact.",
@@ -148,7 +156,11 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-19 更新內容",
+    "1.7.13-20 更新內容",
+    "進一步壓低端到端音訊延遲並新增 RTCP SR 音畫動態時間戳同步：系統音訊改用 Opus 低延遲模式（前瞻由 6.5 ms 降至 2.5 ms 且完整相容舊版），macOS 控制端新增原生 AudioUnit 極低延遲播放後端（繞過 SDL3 AudioQueue 32 ms 固定緩衝，硬體延遲降至 ~5 ms 並可自動回退），桌面端採用 6–8 ms 自適應預緩衝與 Windows WASAPI 5 ms 擷取週期，Android 啟用低延遲 AudioTrack；同時接入 RTCP SR 共享時鐘音畫閉環，在不拖慢畫面的前提下讓聲音精準對齊呈幀時刻。",
+    "根治 Windows 遠控文字彩邊與 macOS 廣色域偏色問題：Windows DXGI 與 WGC 擷取對 AMD／NVIDIA／Intel 全顯示卡統一啟用 2×2 居中均值 BGRA→NV12 GPU 著色器，消除 ClearType 暗底白字左藍右橙彩邊；macOS Metal 渲染層顯式標定 sRGB 色彩空間修正 Display P3 螢幕過飽和偏色；同步強化 AMF／WMF／NVENC 的 BT.601 Studio VUI 顯式標定。",
+    "修正 Android 按鈕排版並新增無畫面直達遠端檔案瀏覽與下載：修復首頁「連接埠轉發」等按鈕文字誤折行的問題；首頁連線卡片與最近裝置選單新增「檔案傳輸」無畫面直達入口（零擷取零編碼，預設開啟遠端檔案瀏覽並依裝置記憶上次遠端目錄，支援一鍵熱切遠端桌面不斷線），遠控懸浮選單同步強化「遠端檔案」直達入口。",
+    "1.7.13-19 歷史更新",
     "新增應用程式層級遠端控制（RemoteApp）：可直接連線至遠端單一應用程式視窗而不曝露完整桌面，Windows 採 WGC D3D11 NV12 零拷貝視窗擷取、macOS 採 ScreenCaptureKit 獨立視窗無遮蔽擷取、Linux X11 支援視窗裁切（Wayland 自動提示並保持全桌面模式）；連線中可即時切換視窗、同步遠端視窗標題並一鍵返回完整桌面。",
     "Android 端新增無畫面 SSH 與 TCP 連接埠轉發模式：可由首頁、最近裝置或遠控懸浮球直接開啟並管理連接埠轉發，純通道模式免啟音視訊且啟用前景服務保活本機 127.0.0.1 連接埠；內建 SSH／RDP／HTTP／HTTPS／Web 預設與依裝置儲存規則，支援一鍵開啟終端機（ssh:// 失敗自動複製 ssh -p 相容 Termux）、瀏覽器開啟及一鍵熱切遠端桌面不斷線。",
     "桌面端新增 macOS 鎖定畫面自動解鎖、主視窗自由縮放與內建更新加速來源：macOS 被控端現支援沿用 X25519／Ed25519 端到端加密協議遠端解鎖（被控端不留存明文密碼）；非裝置牆主視窗支援自由拖拽縮放與響應式多列最近連線排版並記憶尺寸與最大化狀態（不影響連線後的遠端桌面視窗）；檢查更新新增「自動選擇（5 秒直連優先並自動切換 5 個驗證鏡像）／GitHub 直連／內建鏡像節點」切換，完整保留 Ed25519 簽章與 SHA-256 校驗。",
@@ -222,7 +234,11 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-19",
+    "Что нового в версии 1.7.13-20",
+    "Дополнительно снижена сквозная задержка звука и добавлена динамическая синхронизация аудио и видео по RTCP SR: системный звук переведён на Opus RESTRICTED_LOWDELAY (предпросмотр снижен с 6,5 до 2,5 мс с полной совместимостью), на macOS добавлен нативный AudioUnit (~5 мс вместо 32 мс у SDL3 AudioQueue с автооткатом), внедрён адаптивный пребуфер 6–8 мс, 5-мс захват WASAPI и низколатентный AudioTrack на Android; контур синхронизации RTCP SR подстраивает звук под вывод видео без задержки кадров.",
+    "Устранены цветная окантовка текста ClearType и сдвиг цветов на экранах Display P3: для всех GPU (AMD, NVIDIA, Intel) в Windows DXGI и WGC включён 2×2 усредняющий пиксельный шейдер BGRA→NV12; для CAMetalLayer на macOS явно задано цветовое пространство sRGB; усилена явная маркировка VUI BT.601 Studio в кодерах AMF, WMF и NVENC.",
+    "Исправлен перенос текста кнопок и добавлен прямой доступ к удалённым файлам на Android: устранён ошибочный перенос в две строки на кнопке проброса портов; на главном экране и в меню недавних устройств добавлен прямой запуск передачи файлов без трансляции экрана (с запоминанием последней удалённой папки на устройство и переходом к рабочему столу в один клик).",
+    "Ранее в 1.7.13-19",
     "Добавлено удалённое управление отдельными приложениями (RemoteApp): подключайтесь напрямую к одному окну без показа всего рабочего стола — с аппаратным захватом окна без копирования WGC D3D11 NV12 в Windows, независимым захватом окон ScreenCaptureKit в macOS и обрезкой окна в Linux X11 (на Wayland безопасно сохраняется режим рабочего стола). Переключайте окна на лету, синхронизируйте заголовок и возвращайтесь к полному экрану в один клик.",
     "В Android добавлены SSH и проброс TCP-портов без трансляции экрана: запускайте туннели прямо с главного экрана, из недавних устройств или активной сессии без захвата видео и аудио с удержанием локального порта 127.0.0.1 через foreground-сервис. Поддерживаются шаблоны SSH/RDP/HTTP/HTTPS/Web, сохранение правил по устройствам, запуск терминала (ssh:// с автокопированием ssh -p для Termux), открытие в браузере и мгновенный переход к рабочему столу без разрыва туннеля.",
     "Добавлены авторазблокировка экрана macOS, свободное изменение размера главного окна и встроенные зеркала обновлений GitHub: хосты macOS поддерживают сквозную шифрованную разблокировку X25519/Ed25519 без хранения пароля на хосте; главное окно вне режима галереи свободно меняет размер с адаптивной сеткой и сохранением геометрии; в настройках доступны встроенные ускоренные зеркала GitHub (Авто с 5-секундным переключением на 5 проверенных узлов, Прямой или ручной выбор) с полной проверкой подписи Ed25519 и SHA-256.",
@@ -296,6 +312,10 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-20 の更新内容",
+    "エンドツーエンド音声遅延をさらに短縮し RTCP SR による音画動的タイムスタンプ同期を追加：システム音声に Opus RESTRICTED_LOWDELAY（先読み 6.5 ms → 2.5 ms、旧版互換）を採用し、macOS にネイティブ AudioUnit 低遅延再生（約 5 ms、自動フォールバック付き）、デスクトップに 6–8 ms 適応型プリバッファと 5 ms WASAPI 取得、Android に低遅延 AudioTrack を導入。映像を遅らせずに音声をフレーム表示時刻へ滑らかに同期します。",
+    "Windows 遠隔時の文字の色にじみと macOS 広色域の色ズレを修正：Windows DXGI／WGC の全 GPU（AMD・NVIDIA・Intel）で 2×2 中央平均 BGRA→NV12 シェーダーを統一有効化して ClearType の青／橙エッジにじみを解消し、macOS CAMetalLayer に sRGB 色空間を明示設定して Display P3 過飽和を防止、さらに AMF／WMF／NVENC の BT.601 Studio VUI 設定を強化しました。",
+    "Android のボタン折り返し崩れを修正し、画面転送なしのリモートファイル閲覧を追加：ホームのポート転送ボタン等の不正な 2 行折り返しを解消。ホーム接続カードと最近のデバイスメニューに「ファイル転送」直行入口を追加し（画面キャプチャなし、デバイス別の前回リモートフォルダ記憶、ワンタップでデスクトップ切替対応）、セッション内メニューからもリモートファイルへ素早くアクセスできます。",
     "1.7.13-19 の更新内容",
     "アプリケーション単位のリモート操作（RemoteApp）を追加：デスクトップ全体を表示せず単一のアプリウィンドウに直接接続できます（Windows WGC D3D11 NV12 ゼロコピー、macOS ScreenCaptureKit 独立ウィンドウ取得、Linux X11 ウィンドウ切り出し対応。Wayland では安全に全画面デスクトップを維持）。セッション中のウィンドウ切替、タイトル同期、ワンクリックでのデスクトップ復帰に対応します。",
     "Android に画面転送なしの SSH・TCP ポートフォワーディングを追加：ホーム画面、最近の接続、またはリモート操作メニューから画面キャプチャなしでトンネルを開始でき、フォアグラウンドサービスでローカル 127.0.0.1 転送を維持します。SSH/RDP/HTTP/HTTPS/Web プリセット、デバイス別ルール保存、端末起動（ssh:// 失敗時は Termux 向けに ssh -p を自動コピー）、ブラウザ起動、トンネル維持のままデスクトップへ切替に対応します。",
@@ -370,7 +390,11 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-19 업데이트 내용",
+    "1.7.13-20 업데이트 내용",
+    "종단간 오디오 지연을 추가로 단축하고 RTCP SR 동적 오디오/비디오 타임스탬프 동기화를 도입했습니다: 시스템 오디오에 Opus RESTRICTED_LOWDELAY(룩어헤드 6.5 ms → 2.5 ms, 구버전 완벽 호환)를 적용하고, macOS 네이티브 AudioUnit 초저지연 재생(~5 ms, 자동 폴백 지원), 데스크톱 6–8 ms 적응형 프리버퍼 및 5 ms WASAPI 캡처, Android 저지연 AudioTrack을 적용했으며 영상을 지연시키지 않고 소리를 화면 출력 시점에 부드럽게 맞춥니다.",
+    "Windows 원격 텍스트 색 번짐과 macOS 광색역 색 왜곡을 해결했습니다: Windows DXGI 및 WGC 캡처에서 AMD·NVIDIA·Intel 전 GPU에 2×2 중앙 평균 BGRA→NV12 셰이더를 통합 적용해 ClearType 청/주황 테두리 번짐을 제거하고, macOS CAMetalLayer에 sRGB 색 공간을 명시해 Display P3 과포화를 수정했으며 AMF·WMF·NVENC의 BT.601 Studio VUI 표기를 강화했습니다.",
+    "Android 버튼 줄바꿈 오류를 수정하고 무화면 원격 파일 탐색 바로가기를 추가했습니다: 홈 포트 포워딩 버튼 등의 비정상 줄바꿈을 해결하고, 홈 연결 카드와 최근 기기 메뉴에 화면 전송 없는 파일 전송 바로가기를 추가해 기기별 마지막 원격 폴더 기억, 다운로드 저장 및 원탭 원격 데스크톱 전환을 지원합니다.",
+    "1.7.13-19 이전 업데이트",
     "앱 단위 원격 제어(RemoteApp) 추가: 전체 바탕화면 없이 원격 단일 앱 창에 직접 연결합니다(Windows WGC D3D11 NV12 제로카피, macOS ScreenCaptureKit 독립 창 캡처, Linux X11 창 크롭 지원; Wayland는 안전하게 전체 바탕화면 유지). 세션 중 창 선택·전환, 창 제목 동기화 및 원클릭 바탕화면 복귀를 지원합니다.",
     "Android 무화면 SSH 및 TCP 포트 포워딩 추가: 홈, 최근 기기 또는 원격 세션 메뉴에서 화면 캡처 없이 터널을 시작·관리하며 포그라운드 서비스로 로컬 127.0.0.1 포트를 유지합니다. SSH/RDP/HTTP/HTTPS/Web 프리셋, 기기별 규칙 저장, 원탭 터미널 실행(ssh:// 실패 시 Termux용 ssh -p 자동 복사), 브라우저 열기 및 연결 유지 바탕화면 전환을 지원합니다.",
     "macOS 잠금 화면 자동 해제, 메인 창 자유 크기 조절 및 내장 GitHub 업데이트 미러 추가: macOS 호스트에 평문 저장 없는 X25519/Ed25519 종단간 암호화 원격 잠금 해제를 지원합니다. 갤러리 외 메인 창은 반응형 최근 기기 격자와 크기·최대화 상태 저장을 지원하며(연결 후 세션 창 동작 유지), 설정에 5초 자동 폴백 내장 업데이트 미러(5개 검증 노드/직접 연결)를 추가해 Ed25519 서명과 SHA-256 검증을 그대로 유지합니다.",
@@ -444,7 +468,11 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-19",
+    "Neuerungen in 1.7.13-20",
+    "Audiolatenz weiter gesenkt und dynamische RTCP-SR-Audio/Video-Synchronisierung ergänzt: Systemaudio nutzt jetzt Opus RESTRICTED_LOWDELAY (2,5 ms statt 6,5 ms Lookahead, voll kompatibel), macOS erhält ein natives AudioUnit-Backend (~5 ms Hardwarepuffer mit automatischem Fallback), Desktop nutzt einen adaptiven 6–8-ms-Vorpuffer samt 5-ms-WASAPI-Abtastung und Android Low-Latency-AudioTrack; die RTCP-SR-Regelschleife synchronisiert Ton und Bild ohne Videoverzögerung.",
+    "ClearType-Farbsäume und macOS-Display-P3-Farbverschiebung behoben: Windows DXGI und WGC verwenden nun auf AMD-, NVIDIA- und Intel-GPUs einheitlich den 2×2-gemittelten BGRA-zu-NV12-Pixelshader; macOS CAMetalLayer deklariert explizit sRGB gegen P3-Übersättigung; AMF, WMF und NVENC signalisieren BT.601-Studio-VUI konsistent.",
+    "Android-Button-Umbruch behoben und direkten Remote-Dateibrowser ohne Bildschirmübertragung ergänzt: Fehlerhafter Zeilenumbruch bei Aktionsbuttons beseitigt; Startseite und letzte Geräte bieten nun direkten Zugriff auf Remote-Dateien inkl. Ordner-Verlauf pro Gerät, Download-Verwaltung und nahtlosem Wechsel zum Remote-Desktop.",
+    "Früher in 1.7.13-19",
     "Anwendungsbasierte Fernsteuerung (RemoteApp) hinzugefügt: Verbinden Sie sich direkt mit einem einzelnen Anwendungsfenster statt dem gesamten Desktop — mit Windows WGC D3D11 NV12 Zero-Copy, macOS ScreenCaptureKit unabhängiger Fensteraufnahme und Linux X11-Fensterzuschnitt (Wayland bleibt sicher im Desktop-Modus). Fenster lassen sich laufend wechseln, Titel werden synchronisiert und ein Klick führt zum Vollbild-Desktop zurück.",
     "Headless-SSH und TCP-Portweiterleitung für Android hinzugefügt: Starten und verwalten Sie Tunnel direkt über Startseite, letzte Geräte oder aktive Sitzungen ohne Bildschirmübertragung — abgesichert per Vordergrunddienst für lokale 127.0.0.1-Ports. Mit SSH/RDP/HTTP/HTTPS/Web-Vorlagen, gerätebezogener Regelspeicherung, Terminalstart (ssh:// mit automatischer ssh -p-Zwischenablage für Termux), Browser-Öffnung und nahtlosem Wechsel zum Remote-Desktop.",
     "macOS-Sperrbildschirm-Entsperrung, frei skalierbares Hauptfenster und integrierte GitHub-Update-Mirrors: macOS-Hosts unterstützen nun Ende-zu-Ende-verschlüsselte X25519/Ed25519-Entsperrung ohne Klartextspeicherung; das Hauptfenster außerhalb der Galerie lässt sich frei vergrößern und merkt sich Größe/Maximierung; integrierte Update-Mirrors (Auto mit 5s-Fallback auf 5 geprüfte Knoten, Direkt oder manuelle Auswahl) behalten volle Ed25519-Signatur- und SHA-256-Prüfung bei.",
@@ -518,7 +546,11 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de 1.7.13-19",
+    "Nouveautés de 1.7.13-20",
+    "Latence audio encore réduite et synchronisation dynamique A/V par RTCP SR : l’audio système passe en Opus RESTRICTED_LOWDELAY (anticipation de 2,5 ms au lieu de 6,5 ms, rétrocompatible), macOS intègre un moteur natif AudioUnit basse latence (~5 ms avec repli automatique), le bureau adopte un pré-tampon adaptatif de 6–8 ms et une capture WASAPI 5 ms, Android active AudioTrack basse latence, et la boucle RTCP SR aligne le son sur l’affichage vidéo sans jamais retarder l’image.",
+    "Correction des franges de couleur ClearType et de la dérive chromatique macOS : DXGI et WGC sous Windows unifient le shader GPU BGRA→NV12 à moyenne 2×2 sur AMD, NVIDIA et Intel ; CAMetalLayer sur macOS déclare explicitement l’espace sRGB (corrigeant la sursaturation Display P3) ; la signalisation VUI BT.601 Studio est renforcée sur AMF, WMF et NVENC.",
+    "Correction du retour à la ligne des boutons Android et ajout de l’explorateur de fichiers distant direct : suppression du passage à deux lignes sur le bouton de transfert de ports ; ajout d’accès directs Transfert de fichiers sur l’accueil et les appareils récents (sans capture d’écran, mémorisation du dernier dossier distant par appareil et bascule en un clic vers le bureau distant).",
+    "Précédemment dans 1.7.13-19",
     "Contrôle à distance par application (RemoteApp) : connectez-vous directement à une fenêtre applicative unique sans exposer tout le bureau (capture zéro copie WGC D3D11 NV12 sur Windows, fenêtre indépendante ScreenCaptureKit sur macOS, recadrage fenêtre X11 sur Linux ; Wayland conserve en sécurité le mode bureau complet). Changez de fenêtre à la volée, synchronisez le titre et revenez au bureau complet en un clic.",
     "Transfert de ports TCP et SSH sans écran sur Android : démarrez et gérez des tunnels depuis l’accueil, les appareils récents ou une session active sans capture d’écran, maintenus en arrière-plan par un service de premier plan sur 127.0.0.1. Préréglages SSH/RDP/HTTP/HTTPS/Web, règles enregistrées par appareil, lancement de terminal (ssh:// avec copie automatique de ssh -p pour Termux), ouverture navigateur et bascule à chaud vers le bureau complet.",
     "Déverrouillage auto macOS, fenêtre principale redimensionnable et miroirs de mise à jour GitHub intégrés : les hôtes macOS prennent en charge le déverrouillage chiffré de bout en bout X25519/Ed25519 sans mot de passe en clair ; la fenêtre principale hors galerie est librement redimensionnable avec grille adaptative et géométrie mémorisée ; les paramètres ajoutent des miroirs GitHub intégrés (Auto avec bascule après 5 s sur 5 nœuds vérifiés, Direct ou choix manuel) avec vérification Ed25519 et SHA-256 intacte.",
@@ -592,7 +624,11 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-19",
+    "Novedades de la versión 1.7.13-20",
+    "Menor latencia de audio y sincronización dinámica A/V por RTCP SR: el audio del sistema usa ahora Opus RESTRICTED_LOWDELAY (2,5 ms frente a 6,5 ms de anticipación, compatible con versiones anteriores), macOS añade reproducción nativa con AudioUnit (~5 ms con respaldo automático), escritorio adopta un prebúfer adaptativo de 6–8 ms y captura WASAPI de 5 ms, Android activa AudioTrack de baja latencia y el lazo RTCP SR alinea el sonido con cada fotograma sin retrasar el vídeo.",
+    "Corregidos los bordes de color ClearType y la desviación cromática en macOS: Windows DXGI y WGC unifican el shader GPU BGRA→NV12 con promedio 2×2 en GPU AMD, NVIDIA e Intel; CAMetalLayer en macOS declara explícitamente sRGB para evitar la sobresaturación Display P3; se refuerza la señalización VUI BT.601 Studio en AMF, WMF y NVENC.",
+    "Corregido el salto de línea en botones de Android y añadido acceso directo al explorador de archivos remoto: resuelto el ajuste en dos líneas del botón de reenvío de puertos; la pantalla inicial y dispositivos recientes incorporan acceso directo sin captura de pantalla a los archivos remotos con memoria de última carpeta por dispositivo y cambio instantáneo al escritorio remoto.",
+    "Anteriormente en 1.7.13-19",
     "Control remoto por aplicación (RemoteApp): conéctate directamente a una sola ventana remota sin mostrar todo el escritorio, con captura WGC D3D11 NV12 sin copias en Windows, captura independiente ScreenCaptureKit en macOS y recorte de ventana en Linux X11 (Wayland mantiene con seguridad el escritorio completo). Cambia de ventana al instante, sincroniza el título y vuelve al escritorio completo con un clic.",
     "SSH y reenvío de puertos TCP sin pantalla en Android: inicia y gestiona túneles desde la pantalla principal, dispositivos recientes o sesiones activas sin captura de pantalla, con servicio en primer plano para mantener activos los puertos locales 127.0.0.1. Incluye ajustes SSH/RDP/HTTP/HTTPS/Web, reglas por dispositivo, apertura de terminal (ssh:// con copia automática de ssh -p para Termux), apertura en navegador y cambio en caliente al escritorio remoto.",
     "Desbloqueo automático en macOS, ventana principal redimensionable y espejos integrados de GitHub: los hosts macOS admiten desbloqueo cifrado de extremo a extremo X25519/Ed25519 sin texto plano en el host; la ventana principal fuera de galería se redimensiona libremente con cuadrícula adaptable y guarda tamaño/maximización; los ajustes añaden espejos integrados de actualización de GitHub (Automático con respaldo en 5 s entre 5 nodos verificados, Directo o manual) manteniendo la verificación Ed25519 y SHA-256.",
@@ -666,7 +702,11 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-19",
+    "Novidades da versão 1.7.13-20",
+    "Latência de áudio ainda menor e sincronização dinâmica de A/V via RTCP SR: o áudio do sistema passa a usar Opus RESTRICTED_LOWDELAY (2,5 ms em vez de 6,5 ms, totalmente compatível), o macOS ganha saída nativa via AudioUnit (~5 ms com fallback automático), o desktop adota pré-buffer adaptativo de 6–8 ms com captura WASAPI de 5 ms, o Android ativa AudioTrack de baixa latência e o controle RTCP SR alinha o áudio à exibição de vídeo sem atrasar a imagem.",
+    "Corrigidos os contornos coloridos em texto ClearType e a saturação excessiva no macOS: DXGI e WGC no Windows unificam o shader GPU BGRA→NV12 com média 2×2 em placas AMD, NVIDIA e Intel; CAMetalLayer no macOS declara explicitamente sRGB para evitar desvio de cor em telas Display P3; sinalização VUI BT.601 Studio reforçada em AMF, WMF e NVENC.",
+    "Corrigida a quebra de linha nos botões do Android e adicionado acesso direto aos arquivos remotos sem transmissão de tela: resolvido o texto em duas linhas no botão de redirecionamento de portas; a tela inicial e os dispositivos recentes agora abrem diretamente o navegador de arquivos remoto com memória da última pasta por dispositivo e transição imediata para a área de trabalho remota.",
+    "Anteriormente na versão 1.7.13-19",
     "Controle remoto por aplicativo (RemoteApp): conecte-se diretamente a uma única janela remota sem expor toda a área de trabalho, com captura WGC D3D11 NV12 zero-copy no Windows, captura independente ScreenCaptureKit no macOS e recorte de janela no Linux X11 (Wayland mantém com segurança o modo área de trabalho). Troque de janela na hora, sincronize o título e volte à área de trabalho completa com um clique.",
     "SSH e redirecionamento de portas TCP sem tela no Android: abra e gerencie túneis a partir da tela inicial, dispositivos recentes ou sessão ativa sem transmissão de tela, mantidos em segundo plano por serviço em primeiro plano na porta 127.0.0.1. Inclui predefinições SSH/RDP/HTTP/HTTPS/Web, regras por dispositivo, abertura de terminal (ssh:// com cópia automática de ssh -p para Termux), abertura no navegador e transição a quente para a área de trabalho remota.",
     "Desbloqueio automático no macOS, janela principal redimensionável e espelhos integrados do GitHub: hosts macOS agora suportam desbloqueio criptografado ponta a ponta X25519/Ed25519 sem senha em texto puro no host; a janela principal fora do modo galeria redimensiona livremente com grade responsiva e memória de tamanho/maximização; as configurações adicionam espelhos integrados do GitHub (Automático com fallback em 5 s entre 5 nós verificados, Direto ou manual) preservando verificação Ed25519 e SHA-256.",
@@ -740,7 +780,11 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-19 sürümündeki yenilikler",
+    "1.7.13-20 sürümündeki yenilikler",
+    "Uçtan uca ses gecikmesi daha da düşürüldü ve RTCP SR dinamik ses/görüntü senkronizasyonu eklendi: Sistem sesi tam uyumlu Opus RESTRICTED_LOWDELAY moduna (6,5 ms yerine 2,5 ms) geçirildi, macOS’a ~5 ms donanım tamponlu yerel AudioUnit oynatma eklendi, masaüstünde 6–8 ms uyarlamalı ön tampon ve 5 ms WASAPI yakalama ile Android’de düşük gecikmeli AudioTrack etkinleştirildi; RTCP SR döngüsü görüntüyü geciktirmeden sesi kare gösterimine hizalar.",
+    "ClearType metin renk saçılması ve macOS geniş gamut renk kayması düzeltildi: Windows DXGI ve WGC yakalamada AMD, NVIDIA ve Intel GPU’ların tamamı için 2×2 ortalamalı BGRA→NV12 piksel gölgelendiricisi birleştirildi; macOS CAMetalLayer açıkça sRGB olarak etiketlendi ve AMF/WMF/NVENC BT.601 Studio VUI sinyalleri güçlendirildi.",
+    "Android düğme metin kayması düzeltildi ve ekransız doğrudan uzak dosya tarayıcısı eklendi: Port yönlendirme düğmesindeki iki satıra bölünme giderildi; ana ekrana ve son cihazlar menüsüne ekran yakalamadan doğrudan uzak dosya gezgini, cihaz bazlı son klasör belleği ve tek dokunuşla uzak masaüstüne geçiş eklendi.",
+    "1.7.13-19 önceki değişiklikler",
     "Uygulama düzeyinde uzaktan kontrol (RemoteApp) eklendi: Tüm masaüstünü göstermeden doğrudan tek bir uzak uygulama penceresine bağlanın (Windows WGC D3D11 NV12 sıfır kopya, macOS ScreenCaptureKit bağımsız pencere yakalama, Linux X11 pencere kırpma; Wayland güvenle tam masaüstü modunda kalır). Oturum içinde pencere değiştirin, başlığı eşitleyin ve tek tıkla tam masaüstüne dönün.",
     "Android’e ekransız SSH ve TCP port yönlendirme eklendi: Ana ekrandan, son cihazlardan veya etkin oturumdan ekran paylaşımı başlatmadan tünel açıp yönetin; ön plan servisi yerel 127.0.0.1 portlarını canlı tutar. SSH/RDP/HTTP/HTTPS/Web ön ayarları, cihaz bazlı kural kaydı, tek dokunuşla terminal başlatma (ssh:// başarısız olursa Termux için otomatik ssh -p kopyalama), tarayıcı açma ve tüneli kesmeden uzak masaüstüne geçiş sunar.",
     "macOS kilit ekranı otomatik açma, serbest boyutlandırılabilir ana pencere ve yerleşik GitHub güncelleme yansıları eklendi: macOS ana bilgisayarları düz metin saklamadan uçtan uca X25519/Ed25519 şifreli uzaktan kilit açmayı destekler; galeri dışı ana pencere duyarlı ızgara ve boyut/ekranı kaplama belleğiyle serbestçe boyutlandırılır; yerleşik GitHub güncelleme yansıları (5 doğrulanmış düğüme 5 sn otomatik geçiş, Doğrudan veya manuel seçim) Ed25519 imza ve SHA-256 doğrulamasını eksiksiz korur.",
@@ -814,7 +858,11 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-19",
+    "מה חדש בגרסה 1.7.13-20",
+    "השהיית השמע קוצצה עוד יותר ונוסף סנכרון אודיו/וידאו דינמי מבוסס RTCP SR: שמע המערכת עבר ל-Opus RESTRICTED_LOWDELAY (2.5 מ\"ש במקום 6.5 מ\"ש בתאימות מלאה), ב-macOS נוסף מנוע AudioUnit מקומי (~5 מ\"ש עם גיבוי אוטומטי), במחשב הוטמע חוצץ קדם מסתגל של 6–8 מ\"ש ולכידת WASAPI של 5 מ\"ש, וב-Android הופעל AudioTrack בהשהיה נמוכה תוך יישור השמע לזמן הצגת התמונה מבלי לעכב וידאו.",
+    "תוקנו שוליים צבעוניים בטקסט ClearType וסטיית צבע במסכי Display P3 ב-macOS: לכידת DXGI ו-WGC ב-Windows מאחדת כעת הצללת GPU של ממוצע 2×2 לכל כרטיסי AMD/NVIDIA/Intel; שכבת CAMetalLayer ב-macOS מוגדרת במפורש כ-sRGB וסימון VUI BT.601 Studio חוזק ב-AMF, WMF ו-NVENC.",
+    "תוקנה שבירת שורות בכפתורי Android ונוספה גישה ישירה לדפדפן קבצים מרוחק ללא שידור מסך: תוקן פיצול הטקסט בכפתור העברת פורטים; למסך הבית ולמכשירים האחרונים נוספה כניסה ישירה להעברת קבצים ודפדוף מרוחק עם זכירת תיקייה אחרונה לפי מכשיר ומעבר מיידי לשולחן עבודה מרוחק.",
+    "קודם בגרסה 1.7.13-19",
     "נוספה שליטה מרחוק ברמת יישום (RemoteApp): התחברות ישירה לחלון יישום יחיד מבלי לחשוף את כל שולחן העבודה, באמצעות לכידת WGC D3D11 NV12 ללא העתקה ב-Windows, לכידת חלון עצמאי ScreenCaptureKit ב-macOS וחיתוך חלון ב-Linux X11 (ב-Wayland נשמר בבטחה מצב שולחן עבודה מלא). ניתן להחליף חלונות בזמן אמת, לסנכרן כותרות ולחזור לשולחן העבודה המלא בלחיצה אחת.",
     "נוספו SSH והעברת פורטים TCP ללא שידור מסך ב-Android: הפעלה וניהול של מנהרות ישירות ממסך הבית, מכשירים אחרונים או הפעלה פעילה ללא לכידת וידאו, עם שירות קדמה לשמירת פורטים מקומיים 127.0.0.1. כולל תבניות SSH/RDP/HTTP/HTTPS/Web, שמירת כללים לפי מכשיר, פתיחת מסוף בלחיצה (ssh:// עם העתקה אוטומטית של ssh -p עבור Termux), פתיחה בדפדפן ומעבר חלק לשולחן עבודה מרוחק.",
     "נוספו פתיחת מסך נעילה אוטומטית ב-macOS, שינוי גודל חופשי לחלון הראשי ומראות עדכון מובנות ל-GitHub: מארחי macOS תומכים כעת בפתיחה מוצפנת מקצה לקצה X25519/Ed25519 ללא שמירת סיסמה גלויה במארח; החלון הראשי (מחוץ למצב גלריה) ניתן לשינוי גודל חופשי עם רשת מסתגלת ושמירת גודל ומצב מסך מלא; בהגדרות נוספו מראות עדכון מובנות של GitHub (בחירה אוטומטית עם מעבר תוך 5 שניות בין 5 צמתים מאומתים, ישיר או ידני) תוך שמירה מלאה על אימות חתימת Ed25519 ו-SHA-256.",
@@ -888,7 +936,11 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-19",
+    "Có gì mới trong phiên bản 1.7.13-20",
+    "Giảm sâu hơn nữa độ trễ âm thanh đầu cuối và bổ sung đồng bộ dấu thời gian âm/hình động qua RTCP SR: âm thanh hệ thống chuyển sang Opus RESTRICTED_LOWDELAY (2,5 ms thay vì 6,5 ms, tương thích hoàn toàn phiên bản cũ), macOS bổ sung đầu ra AudioUnit gốc (~5 ms kèm dự phòng tự động), máy tính dùng bộ đệm thích ứng 6–8 ms và chu kỳ WASAPI 5 ms, Android bật AudioTrack độ trễ thấp; vòng đồng bộ RTCP SR khớp âm thanh theo khung hình mà không bao giờ làm chậm video.",
+    "Khắc phục viền màu chữ ClearType và sai lệch màu trên màn hình gam rộng macOS: Windows DXGI và WGC thống nhất dùng shader GPU BGRA→NV12 trung bình 2×2 trên toàn bộ GPU AMD, NVIDIA và Intel; macOS CAMetalLayer gắn rõ không gian màu sRGB để tránh quá bão hòa trên Display P3; củng cố thẻ VUI BT.601 Studio trên AMF, WMF và NVENC.",
+    "Sửa lỗi xuống dòng nút bấm Android và thêm truy cập trực tiếp trình duyệt tệp từ xa không cần truyền màn hình: khắc phục lỗi chữ nút Chuyển tiếp cổng bị tách 2 dòng; bổ sung lối vào Chuyển tệp trực tiếp ở màn hình chính và thiết bị gần đây (không ghi màn hình, ghi nhớ thư mục từ xa gần nhất theo từng thiết bị và chuyển nhanh sang màn hình từ xa không gián đoạn).",
+    "Trước đó trong bản 1.7.13-19",
     "Bổ sung điều khiển từ xa theo ứng dụng (RemoteApp): kết nối trực tiếp tới một cửa sổ ứng dụng mà không hiển thị toàn bộ màn hình, dùng ghi hình không sao chép WGC D3D11 NV12 trên Windows, ghi cửa sổ độc lập ScreenCaptureKit trên macOS và cắt cửa sổ trên Linux X11 (Wayland tự động giữ chế độ toàn màn hình an toàn). Hỗ trợ chọn/chuyển cửa sổ tức thì, đồng bộ tiêu đề và quay lại toàn màn hình bằng một cú nhấp.",
     "Bổ sung SSH và chuyển tiếp cổng TCP không cần truyền màn hình trên Android: khởi tạo và quản lý đường hầm trực tiếp từ trang chủ, thiết bị gần đây hoặc phiên đang mở mà không bật ghi màn hình, kèm dịch vụ tiền cảnh giữ kết nối 127.0.0.1 ổn định. Hỗ trợ mẫu SSH/RDP/HTTP/HTTPS/Web, lưu quy tắc theo thiết bị, mở terminal một chạm (tự sao chép ssh -p cho Termux nếu ssh:// không khả dụng), mở trình duyệt và chuyển mượt sang màn hình từ xa không gián đoạn đường hầm.",
     "Bổ sung tự động mở khóa màn hình macOS, tùy chỉnh kích thước cửa sổ chính và máy chủ tăng tốc cập nhật GitHub tích hợp: máy chủ macOS hỗ trợ mở khóa mã hóa đầu cuối X25519/Ed25519 không lưu mật khẩu dạng rõ trên máy đích; cửa sổ chính ngoài chế độ lưới thiết bị nay kéo thả thay đổi kích thước tự do, tự điều chỉnh lưới gần đây và lưu kích thước/phóng to; phần cài đặt bổ sung nguồn tăng tốc GitHub tích hợp (Tự động ưu tiên trực tiếp 5 giây rồi chuyển qua 5 gương đã xác minh, Trực tiếp hoặc chọn thủ công) với xác thực chữ ký Ed25519 và SHA-256 nguyên vẹn.",
