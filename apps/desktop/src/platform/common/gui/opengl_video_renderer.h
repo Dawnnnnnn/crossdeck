@@ -35,17 +35,36 @@ public:
   // Called with the window's GL context current, including idle repaints.
   void SetWindowMoving(bool moving);
 
-  // Windows D3D11 Flip Model DirectScanout hooks driven by SlintVideoPresenter.
+  // Windows D3D11 Flip Model DirectScanout & windowed Flip hooks driven by
+  // SlintVideoPresenter.
   void SetDirectScanoutAllowed(bool allowed) override;
   bool IsDirectScanoutActive() const override;
+  void SetWindowedD3D11Allowed(bool allowed, int x = 0, int y = 0,
+                               int width = 0, int height = 0,
+                               int corner_radius = 0);
+  void SetWindowedControlHandleRequired(bool required);
+  void SetWindowedControlHandle(bool visible, int x, int y, int size,
+                                bool docked_left, bool idle, float opacity);
+  bool IsWindowedD3D11Active() const;
+  bool IsD3D11PresentationActive() const;
   void UpdateDirectScanoutStatsOverlay(
       const DirectScanoutStatsOverlay &overlay) override;
   bool AttachDirectScanoutHost(void *hwnd,
                                std::function<void()> dirty_callback);
   void DetachDirectScanoutHost();
   void SyncDirectScanoutUi(bool window_visible);
+  void SyncDirectScanoutUi(bool window_visible, int fallback_video_x,
+                           int fallback_video_y, int fallback_video_width,
+                           int fallback_video_height, int corner_radius,
+                           bool window_moving_or_resizing);
   bool HasDirectScanoutPendingUpdate() const;
   RenderOutcome PollDirectScanoutOutcome(int *presented_frames);
+  // Transparent clear for the WGL surface while windowed D3D11 owns the video
+  // rect and Slint repaints its titlebar / chrome above it. For ChildHwndFlip,
+  // scissors strictly to the top titlebar band [0, top_inset_pixels] so the
+  // underlying WGL video frame is preserved without a 1-frame black flash.
+  void ClearForExternalVideoUnderlay(int target_width, int target_height,
+                                     int top_inset_pixels = 0);
 #endif
   void SetLowLatencyMode(bool enabled) override;
   bool IsReady() const override;

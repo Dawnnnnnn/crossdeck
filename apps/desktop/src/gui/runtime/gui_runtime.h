@@ -27,6 +27,7 @@ namespace crossdesk::unlock { struct HostExchange; }
 #include "features/devices/microphone_capture.h"
 #include "features/devices/virtual_microphone.h"
 #include "features/file_transfer/file_transfer_manager.h"
+#include "features/input/gamepad_host_manager.h"
 #include "features/input/keyboard_controller.h"
 #include "features/input/remote_input_dispatcher.h"
 #include "features/settings/settings_manager.h"
@@ -90,6 +91,7 @@ class GuiRuntime : protected gui_detail::GuiState {
                                      const std::vector<DisplayInfo>& displays,
                                      CursorState* state) const;
   void TickRemoteApp();
+  void TickGamepadHost();
 
  protected:
   using FileTransferState = gui_detail::FileTransferState;
@@ -190,6 +192,13 @@ class GuiRuntime : protected gui_detail::GuiState {
   bool SupportsRemoteHostAudioMute() const;
   void HandleHostAudioCommand(const std::string& remote_id,
                               const HostAudioCommand& command);
+  void HandleGamepadState(const std::string& remote_id,
+                          const GamepadState& state);
+  void SendGamepadRumble(const std::string& remote_id,
+                         const GamepadRumble& rumble);
+  void SendGamepadHostStatus(const std::string& remote_id,
+                             const GamepadHostStatus& status);
+  void BroadcastGamepadHostStatus(const GamepadHostStatus& status);
   void ResetRemoteHostAudioOverride(bool refresh_capture = true);
   void SyncHostAudioAfterLocalSettingChange();
   bool HandleLocalAudioMuteFailure();
@@ -650,6 +659,7 @@ class GuiRuntime : protected gui_detail::GuiState {
   SettingsManager settings_;
   RemoteDisplaySettingsStore remote_display_settings_;
   KeyboardController keyboard_;
+  GamepadHostManager gamepad_host_;
   RemoteInputDispatcher remote_input_;
   std::shared_ptr<PeerEventHandler> peer_events_;
   // Wakes the UI thread so a decoded frame is presented immediately instead of

@@ -516,6 +516,52 @@ void PeerEventHandler::OnReceiveDataBuffer(
     }
     return;
   }
+  if (remote_action.type == ControlType::gamepad_state) {
+    if (!viewer &&
+        (source_id == runtime->data_label_ ||
+         source_id == runtime->control_data_label_ ||
+         source_id == runtime->mouse_label_ ||
+         source_id == runtime->keyboard_label_ ||
+         source_id == kWebControlStream)) {
+      runtime->HandleGamepadState(remote_id, remote_action.gamepad);
+    }
+    return;
+  }
+  if (remote_action.type == ControlType::gamepad_rumble) {
+    if (auto props = runtime->FindRemoteSession(remote_id);
+        props &&
+        (source_id == props->control_data_label_ ||
+         source_id == props->data_label_) &&
+        !props->closing_ &&
+        props->connection_status_ == MiniRtcConnectionConnected &&
+        ValidGamepadRumble(remote_action.rumble)) {
+      std::lock_guard lock(props->gamepad_mutex_);
+      props->pending_gamepad_rumbles_[remote_action.rumble.slot] =
+          remote_action.rumble;
+    }
+    return;
+  }
+  if (remote_action.type == ControlType::gamepad_host_status) {
+    if (auto props = runtime->FindRemoteSession(remote_id);
+        props && source_id == props->control_data_label_ && !props->closing_ &&
+        props->connection_status_ == MiniRtcConnectionConnected &&
+        ValidGamepadHostStatus(remote_action.gamepad_status)) {
+      std::lock_guard lock(props->gamepad_mutex_);
+      const auto& st = remote_action.gamepad_status;
+      props->remote_supports_gamepad_ = st.supported;
+      if (st.supported && props->remote_gamepad_max_slots_ <= 0) {
+        props->remote_gamepad_max_slots_ = static_cast<int>(kMaxGamepadSlots);
+      } else if (!st.supported) {
+        props->remote_gamepad_max_slots_ = 0;
+      }
+      props->remote_gamepad_driver_status_ = st.driver_status;
+      props->remote_gamepad_active_slots_ = st.active_slots;
+      props->remote_gamepad_reason_ = st.reason;
+      LOG_INFO("Gamepad host status: supported={} driver_status={} active_slots=0x{:x} reason={}",
+               st.supported, st.driver_status, st.active_slots, st.reason);
+    }
+    return;
+  }
   if (remote_action.type == ControlType::video_codec_status) {
     if (auto props = runtime->FindRemoteSession(remote_id);
         props && source_id == props->control_data_label_ &&
@@ -854,6 +900,15 @@ void PeerEventHandler::OnReceiveDataBuffer(
         }
       }
       if (props && source_id == props->control_data_label_) {
+        std::lock_guard lock(props->gamepad_mutex_);
+        props->remote_supports_gamepad_ = remote_action.i.supports_gamepad;
+        props->remote_gamepad_max_slots_ =
+            (std::max)(0, (std::min)(static_cast<int>(kMaxGamepadSlots),
+                                     remote_action.i.gamepad_max_slots));
+        props->remote_gamepad_driver_status_ =
+            remote_action.i.gamepad_driver_status;
+      }
+      if (props && source_id == props->control_data_label_) {
         std::lock_guard lock(props->remote_version_mutex_);
         props->remote_host_info_received_ = true;
         props->lock_on_disconnect_ = remote_action.lock_on_disconnect;
@@ -1102,6 +1157,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
         runtime->SetControllerPrivacySupport(
             remote_id, remote_action.i.supports_privacy_screen);
         if (no_screen_only) {
+          runtime->gamepad_host_.OnControllerDisconnected(remote_id);
           // Pure file-transfer or tunnel-only sessions do not alter host display
           // resolutions or hold up capture startup for interactive controllers.
           if (!runtime->UsesHostMirror(remote_id) &&

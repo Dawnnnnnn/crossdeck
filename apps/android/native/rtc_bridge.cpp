@@ -6,6 +6,7 @@
 #include <libyuv.h>
 #include <minirtc.h>
 #include <remote_action.h>
+#include <gamepad_wire.h>
 #include <app_version.h>
 #include <stream_names.h>
 #include <web_clipboard_protocol.h>
@@ -15,6 +16,7 @@
 #include <atomic>
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -65,7 +67,10 @@ void RenderVideo(Session* s, VideoPicture picture);
 struct CallbackContext { Session* owner; bool controller; };
 struct Session {
   jobject owner = nullptr;
-  jmethodID event_method, audio_method, frame_method, cursor_method;
+  jmethodID event_method = nullptr, audio_method = nullptr, frame_method = nullptr,
+            cursor_method = nullptr, rumble_method = nullptr;
+  std::array<bool, kMaxGamepadSlots> active_gamepads{};
+  std::array<uint32_t, kMaxGamepadSlots> gamepad_sequences{};
   mobile_controller::MobileMicrophone<android_controller::MicrophoneInput> microphone;
   mobile_controller::DirectConnection direct;
   mobile_controller::WindowsUnlock windows_unlock;
@@ -227,6 +232,22 @@ struct Session {
   void Event(int type, const json& value) {
     const std::string data = value.dump(-1, ' ', false, json::error_handler_t::replace); Event(type, data.data(), data.size());
   }
+  void PublishGamepadRumble(const GamepadRumble& rumble) {
+    if (stopping.load(std::memory_order_acquire) || !rumble_method ||
+        !ValidGamepadRumble(rumble)) {
+      return;
+    }
+    Environment scope;
+    auto* env = scope.env;
+    if (!env || stopping.load(std::memory_order_acquire)) return;
+    env->CallVoidMethod(
+        owner, rumble_method,
+        static_cast<jint>(rumble.slot),
+        static_cast<jint>(rumble.large_motor),
+        static_cast<jint>(rumble.small_motor),
+        static_cast<jint>(ClampGamepadRumbleDuration(rumble.duration_ms)));
+    if (env->ExceptionCheck()) env->ExceptionClear();
+  }
   void Send(const char* stream, const std::string& data) {
     if (controller && !stopping && !data.empty())
       MiniRtcSendReliableDataFrame(controller, data.data(), data.size(), stream);
@@ -263,6 +284,15 @@ struct Session {
           action.m = {game_pointer.x, game_pointer.y, 0, flag};
           Send(kMouseStream, action.to_json());
         }
+      }
+      for (uint8_t slot = 0; slot < kMaxGamepadSlots; ++slot) {
+        if (!active_gamepads[slot]) continue;
+        RemoteAction action{};
+        action.type = ControlType::gamepad_state;
+        action.gamepad = MakeNeutralGamepadState(
+            slot, false, gamepad_sequences[slot] + 1u);
+        Send(kControlStream, action.to_json());
+        active_gamepads[slot] = false;
       }
     }
     stopping = true;
@@ -349,6 +379,18 @@ void Data(const char* data, size_t size, const char* sender, size_t sender_size,
   }
   if (name == kFileStream) { ctx->owner->files.Receive(data, size); return; }
   if (name == kFileFeedbackStream) { ctx->owner->files.Ack(data, size); return; }
+  if (name == kDataStream) {
+    if (size <= 2048) {
+      RemoteAction action{};
+      if (action.from_json(std::string(data, size))) {
+        if (action.type == ControlType::gamepad_rumble) {
+          ctx->owner->PublishGamepadRumble(action.rumble);
+        }
+        FreeRemoteAction(action);
+      }
+    }
+    return;
+  }
   if (name == kMouseStream || name == kCursorImageStream) {
     if (size > kMaxCursorImageBase64 + 1024) return;
     RemoteAction action{};
@@ -393,6 +435,11 @@ void Data(const char* data, size_t size, const char* sender, size_t sender_size,
       }
       if (action.type == microphone_status) {
         if (sender) ctx->owner->microphone.Reply(std::string_view(sender, sender_size), action.microphone);
+        return;
+      }
+      if (action.type == ControlType::gamepad_rumble) {
+        ctx->owner->PublishGamepadRumble(action.rumble);
+        FreeRemoteAction(action);
         return;
       }
       const auto message = action.to_json();
@@ -596,6 +643,11 @@ extern "C" JNIEXPORT jlong JNICALL JNI_METHOD(nCreate)(
     s->cursor_method = env->GetMethodID(cls, "onNativeCursor", "(I[IIIIIFZZIFFFF)V");
     s->audio_method = env->GetMethodID(cls, "onNativeAudio", "([B)V");
     s->frame_method = env->GetMethodID(cls, "onNativeVideoFrame", "(JDII)V");
+    s->rumble_method = env->GetMethodID(cls, "onNativeGamepadRumble", "(IIII)V");
+    if (!s->event_method || !s->cursor_method || !s->audio_method ||
+        !s->frame_method || !s->rumble_method || env->ExceptionCheck()) {
+      return 0;
+    }
     auto proxy_field = env->GetFieldID(cls, "signalingProxy", "Ljava/lang/String;");
     if (!proxy_field) return 0;
     auto full = env->GetFieldID(cls, "proxyRemoteSession", "Z");
@@ -831,6 +883,51 @@ extern "C" JNIEXPORT void JNICALL JNI_METHOD(nGameInput)(
     s->game_pointer.relative = relative;
     s->GameEvent(control, x, y, binding);
   }
+}
+extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nGamepadState)(
+    JNIEnv*, jclass, jlong handle, jint slot, jboolean connected, jint sequence,
+    jint buttons, jint left_x, jint left_y, jint right_x, jint right_y,
+    jint left_trigger, jint right_trigger, jboolean reliable) {
+  auto* s = From(handle);
+  if (!s || !s->controller || s->stopping ||
+      !ValidGamepadSlot(static_cast<int64_t>(slot))) {
+    return JNI_FALSE;
+  }
+  const uint8_t slot_index = static_cast<uint8_t>(slot);
+  const bool is_connected = connected != JNI_FALSE;
+  const uint32_t seq = static_cast<uint32_t>(sequence);
+  GamepadState state = MakeNeutralGamepadState(slot_index, is_connected, seq);
+  if (is_connected) {
+    state.buttons = static_cast<uint32_t>(buttons) & GamepadButton::kKnownMask;
+    state.left_x = static_cast<int16_t>(std::clamp<int>(
+        left_x, (std::numeric_limits<int16_t>::min)(),
+        (std::numeric_limits<int16_t>::max)()));
+    state.left_y = static_cast<int16_t>(std::clamp<int>(
+        left_y, (std::numeric_limits<int16_t>::min)(),
+        (std::numeric_limits<int16_t>::max)()));
+    state.right_x = static_cast<int16_t>(std::clamp<int>(
+        right_x, (std::numeric_limits<int16_t>::min)(),
+        (std::numeric_limits<int16_t>::max)()));
+    state.right_y = static_cast<int16_t>(std::clamp<int>(
+        right_y, (std::numeric_limits<int16_t>::min)(),
+        (std::numeric_limits<int16_t>::max)()));
+    state.left_trigger = static_cast<uint8_t>(std::clamp<int>(left_trigger, 0, 255));
+    state.right_trigger = static_cast<uint8_t>(std::clamp<int>(right_trigger, 0, 255));
+  }
+  RemoteAction action{};
+  action.type = ControlType::gamepad_state;
+  action.gamepad = state;
+  const std::string payload = action.to_json();
+  if (payload.empty()) return JNI_FALSE;
+  const bool send_reliable = reliable != JNI_FALSE || !is_connected ||
+                             !s->active_gamepads[slot_index];
+  const int sent = send_reliable
+      ? MiniRtcSendReliableDataFrame(s->controller, payload.data(), payload.size(), kControlStream)
+      : MiniRtcSendDataFrame(s->controller, payload.data(), payload.size(), kDataStream);
+  if (sent != 0) return JNI_FALSE;
+  s->active_gamepads[slot_index] = is_connected;
+  s->gamepad_sequences[slot_index] = seq;
+  return JNI_TRUE;
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nPointerRelative)(
     JNIEnv*, jclass, jlong handle, jint flag, jfloat dx, jfloat dy, jint wheel) {

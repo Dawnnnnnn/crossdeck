@@ -47,7 +47,10 @@ int main() {
                    static_cast<int>(crossdesk::ControlType::display_dpi_command) == 28 &&
                    static_cast<int>(crossdesk::ControlType::display_dpi_status) == 29 &&
                    static_cast<int>(crossdesk::ControlType::remote_update_command) == 30 &&
-                   static_cast<int>(crossdesk::ControlType::remote_update_status) == 31,
+                   static_cast<int>(crossdesk::ControlType::remote_update_status) == 31 &&
+                   static_cast<int>(crossdesk::ControlType::gamepad_state) == 32 &&
+                   static_cast<int>(crossdesk::ControlType::gamepad_rumble) == 33 &&
+                   static_cast<int>(crossdesk::ControlType::gamepad_host_status) == 34,
                "ControlType wire values changed");
   ok &= Expect(static_cast<int>(crossdesk::RemoteCursorShape::default_cursor) ==
                        0 &&
@@ -1311,6 +1314,272 @@ int main() {
              R"({"type":31,"remote_update_status":{"stage":"checking","latest_version":"bad ver"}})"}) {
       ok &= Expect(!ru_decoded.from_json(bad_ru_st),
                    "malformed remote_update_status must be rejected");
+    }
+  }
+
+  // Physical gamepad passthrough protocol (HostInfo + ControlType 32/33/34).
+  {
+    ok &= Expect(crossdesk::kMaxGamepadSlots == 4 &&
+                     crossdesk::kGamepadActiveSlotsMask == 0x0Fu &&
+                     crossdesk::kMaxGamepadRumbleDurationMs == 5000 &&
+                     crossdesk::GamepadButton::kDpadUp == 0x0001u &&
+                     crossdesk::GamepadButton::kDpadDown == 0x0002u &&
+                     crossdesk::GamepadButton::kDpadLeft == 0x0004u &&
+                     crossdesk::GamepadButton::kDpadRight == 0x0008u &&
+                     crossdesk::GamepadButton::kStart == 0x0010u &&
+                     crossdesk::GamepadButton::kBack == 0x0020u &&
+                     crossdesk::GamepadButton::kLeftThumb == 0x0040u &&
+                     crossdesk::GamepadButton::kRightThumb == 0x0080u &&
+                     crossdesk::GamepadButton::kLeftShoulder == 0x0100u &&
+                     crossdesk::GamepadButton::kRightShoulder == 0x0200u &&
+                     crossdesk::GamepadButton::kGuide == 0x0400u &&
+                     crossdesk::GamepadButton::kA == 0x1000u &&
+                     crossdesk::GamepadButton::kB == 0x2000u &&
+                     crossdesk::GamepadButton::kX == 0x4000u &&
+                     crossdesk::GamepadButton::kY == 0x8000u &&
+                     crossdesk::GamepadButton::kKnownMask == 0xF7FFu,
+                 "gamepad XInput button bitmasks or constants changed");
+
+    ok &= Expect(crossdesk::InvertGamepadAxis(INT16_MIN) == INT16_MAX &&
+                     crossdesk::InvertGamepadAxis(INT16_MAX) == -32767 &&
+                     crossdesk::InvertGamepadAxis(0) == 0 &&
+                     crossdesk::InvertGamepadAxis(-1234) == 1234 &&
+                     crossdesk::FloatToGamepadAxis(1.0f) == 32767 &&
+                     crossdesk::FloatToGamepadAxis(-1.0f) == -32768 &&
+                     crossdesk::FloatToGamepadAxis(0.0f) == 0 &&
+                     crossdesk::FloatToGamepadAxis(std::numeric_limits<float>::quiet_NaN()) == 0 &&
+                     crossdesk::FloatToGamepadTrigger(0.0f) == 0 &&
+                     crossdesk::FloatToGamepadTrigger(-0.5f) == 0 &&
+                     crossdesk::FloatToGamepadTrigger(1.0f) == 255 &&
+                     crossdesk::FloatToGamepadTrigger(2.0f) == 255 &&
+                     crossdesk::IsNewerGamepadSequence(2, 1) &&
+                     !crossdesk::IsNewerGamepadSequence(1, 1) &&
+                     !crossdesk::IsNewerGamepadSequence(1, 2) &&
+                     crossdesk::IsNewerGamepadSequence(0, UINT32_MAX) &&
+                     !crossdesk::IsNewerGamepadSequence(UINT32_MAX, 0),
+                 "gamepad wire helper utilities failed");
+
+    // HostInfo optional gamepad capabilities: default omission, round trip, and legacy safety.
+    auto gp_host = crossdesk::MakeHostInformation("GamepadHost", {}, false, "1.7.13-26");
+    ok &= Expect(!gp_host.i.supports_gamepad &&
+                     gp_host.i.gamepad_max_slots == 0 &&
+                     gp_host.i.gamepad_driver_status[0] == '\0',
+                 "MakeHostInformation must default gamepad fields safely");
+    const auto gp_default_json = gp_host.to_json();
+    ok &= Expect(gp_default_json.find("supports_gamepad") == std::string::npos &&
+                     gp_default_json.find("gamepad_max_slots") == std::string::npos &&
+                     gp_default_json.find("gamepad_driver_status") == std::string::npos,
+                 "default HostInfo must omit false/zero/empty gamepad fields");
+
+    gp_host.i.supports_gamepad = true;
+    gp_host.i.gamepad_max_slots = 4;
+    std::strcpy(gp_host.i.gamepad_driver_status, crossdesk::kGamepadDriverStatusReady);
+    crossdesk::RemoteAction gp_host_decoded{};
+    ok &= Expect(gp_host_decoded.from_json(gp_host.to_json()) &&
+                     gp_host_decoded.i.supports_gamepad &&
+                     gp_host_decoded.i.gamepad_max_slots == 4 &&
+                     std::string(gp_host_decoded.i.gamepad_driver_status) == "ready",
+                 "HostInfo gamepad ready capability round trip failed");
+    crossdesk::FreeRemoteAction(gp_host_decoded);
+
+    gp_host.i.supports_gamepad = false;
+    gp_host.i.gamepad_max_slots = 0;
+    std::strcpy(gp_host.i.gamepad_driver_status, crossdesk::kGamepadDriverStatusMissing);
+    ok &= Expect(gp_host_decoded.from_json(gp_host.to_json()) &&
+                     !gp_host_decoded.i.supports_gamepad &&
+                     gp_host_decoded.i.gamepad_max_slots == 0 &&
+                     std::string(gp_host_decoded.i.gamepad_driver_status) == "driver_missing",
+                 "HostInfo gamepad driver_missing status round trip failed");
+    crossdesk::FreeRemoteAction(gp_host_decoded);
+    crossdesk::FreeRemoteAction(gp_host);
+
+    for (const auto& bad : std::vector<std::string>{
+             "",
+             R"(,"supports_gamepad":null,"gamepad_max_slots":"4","gamepad_driver_status":123)",
+             R"(,"supports_gamepad":1,"gamepad_max_slots":-1,"gamepad_driver_status":"bad status!")",
+             R"(,"gamepad_max_slots":5,"gamepad_driver_status":"ready\u0000evil")",
+             R"(,"gamepad_max_slots":9999999999999999999,"gamepad_driver_status":")" +
+                 std::string(40, 'a') + R"(")",
+             R"(,"gamepad_max_slots":true,"gamepad_driver_status":[])"}) {
+      const auto msg =
+          R"({"type":3,"host_info":{"host_name":"Legacy","display_num":0,"displays":[])" +
+          bad + "}}";
+      crossdesk::RemoteAction legacy{};
+      legacy.i.supports_gamepad = true;
+      legacy.i.gamepad_max_slots = 4;
+      std::strcpy(legacy.i.gamepad_driver_status, "stale");
+      ok &= Expect(legacy.from_json(msg) &&
+                       !legacy.i.supports_gamepad &&
+                       legacy.i.gamepad_max_slots == 0 &&
+                       legacy.i.gamepad_driver_status[0] == '\0',
+                   "missing or malformed HostInfo gamepad fields must default safely");
+      crossdesk::FreeRemoteAction(legacy);
+    }
+
+    // ControlType::gamepad_state (32) round trip & strict bounds validation.
+    crossdesk::RemoteAction gp_state{};
+    gp_state.type = crossdesk::ControlType::gamepad_state;
+    gp_state.gamepad = {
+        3,
+        true,
+        UINT32_MAX,
+        crossdesk::GamepadButton::kA | crossdesk::GamepadButton::kGuide |
+            crossdesk::GamepadButton::kLeftShoulder |
+            crossdesk::GamepadButton::kDpadUp,
+        INT16_MIN,
+        INT16_MAX,
+        -12345,
+        23456,
+        128,
+        255};
+    crossdesk::RemoteAction gp_decoded{};
+    ok &= Expect(gp_decoded.from_json(gp_state.to_json()) &&
+                     gp_decoded.type == crossdesk::ControlType::gamepad_state &&
+                     gp_decoded.gamepad == gp_state.gamepad,
+                 "gamepad_state full payload round trip failed");
+
+    gp_state.gamepad = crossdesk::MakeNeutralGamepadState(0, false, 77);
+    ok &= Expect(gp_decoded.from_json(gp_state.to_json()) &&
+                     gp_decoded.gamepad == gp_state.gamepad &&
+                     !gp_decoded.gamepad.connected &&
+                     gp_decoded.gamepad.buttons == 0,
+                 "gamepad_state neutral disconnect frame round trip failed");
+
+    // Omitted optional numeric fields default cleanly to zero.
+    ok &= Expect(gp_decoded.from_json(
+                     R"({"type":32,"gamepad_state":{"slot":1,"connected":true}})") &&
+                     gp_decoded.gamepad == crossdesk::MakeNeutralGamepadState(1, true, 0),
+                 "gamepad_state minimal payload should default axes/buttons to zero");
+
+    // Out-of-bounds slot rejected on encode.
+    gp_state.gamepad.slot = crossdesk::kMaxGamepadSlots;
+    ok &= Expect(gp_state.to_json().empty(),
+                 "gamepad_state with slot >= 4 must not encode");
+
+    for (const auto& bad_state : std::vector<std::string>{
+             R"({"type":32})",
+             R"({"type":32,"gamepad_state":null})",
+             R"({"type":32,"gamepad_state":{"slot":0}})",
+             R"({"type":32,"gamepad_state":{"connected":true}})",
+             R"({"type":32,"gamepad_state":{"slot":-1,"connected":true}})",
+             R"({"type":32,"gamepad_state":{"slot":4,"connected":true}})",
+             R"({"type":32,"gamepad_state":{"slot":"0","connected":true}})",
+             R"({"type":32,"gamepad_state":{"slot":0,"connected":1}})",
+             R"({"type":32,"gamepad_state":{"slot":0,"connected":true,"sequence":-1}})",
+             R"({"type":32,"gamepad_state":{"slot":0,"connected":true,"sequence":4294967296}})",
+             R"({"type":32,"gamepad_state":{"slot":0,"connected":true,"buttons":-1}})",
+             R"({"type":32,"gamepad_state":{"slot":0,"connected":true,"buttons":4294967296}})",
+             R"({"type":32,"gamepad_state":{"slot":0,"connected":true,"left_x":-32769}})",
+             R"({"type":32,"gamepad_state":{"slot":0,"connected":true,"left_x":32768}})",
+             R"({"type":32,"gamepad_state":{"slot":0,"connected":true,"left_y":1.5}})",
+             R"({"type":32,"gamepad_state":{"slot":0,"connected":true,"right_x":"0"}})",
+             R"({"type":32,"gamepad_state":{"slot":0,"connected":true,"right_y":true}})",
+             R"({"type":32,"gamepad_state":{"slot":0,"connected":true,"left_trigger":-1}})",
+             R"({"type":32,"gamepad_state":{"slot":0,"connected":true,"left_trigger":256}})",
+             R"({"type":32,"gamepad_state":{"slot":0,"connected":true,"right_trigger":300}})"}) {
+      ok &= Expect(!gp_decoded.from_json(bad_state),
+                   "malformed or out-of-bounds gamepad_state must be rejected");
+    }
+
+    // ControlType::gamepad_rumble (33) round trip, duration clamping, & bounds validation.
+    crossdesk::RemoteAction gp_rumble{};
+    gp_rumble.type = crossdesk::ControlType::gamepad_rumble;
+    gp_rumble.rumble = {2, 240, 120, 750};
+    ok &= Expect(gp_decoded.from_json(gp_rumble.to_json()) &&
+                     gp_decoded.type == crossdesk::ControlType::gamepad_rumble &&
+                     gp_decoded.rumble == gp_rumble.rumble &&
+                     !crossdesk::IsGamepadRumbleStop(gp_decoded.rumble),
+                 "gamepad_rumble round trip failed");
+
+    // Duration > 5000ms must clamp safely to 5000ms on both encode and decode.
+    gp_rumble.rumble = {0, 255, 255, 12000};
+    ok &= Expect(gp_decoded.from_json(gp_rumble.to_json()) &&
+                     gp_decoded.rumble.duration_ms ==
+                         crossdesk::kMaxGamepadRumbleDurationMs,
+                 "gamepad_rumble encode must clamp duration_ms to 5000ms");
+    ok &= Expect(gp_decoded.from_json(
+                     R"({"type":33,"gamepad_rumble":{"slot":1,"large_motor":100,"small_motor":50,"duration_ms":60000}})") &&
+                     gp_decoded.rumble.duration_ms ==
+                         crossdesk::kMaxGamepadRumbleDurationMs,
+                 "gamepad_rumble decode must clamp uint16 duration_ms to 5000ms");
+
+    gp_rumble.rumble = {0, 0, 0, 0};
+    ok &= Expect(gp_decoded.from_json(gp_rumble.to_json()) &&
+                     crossdesk::IsGamepadRumbleStop(gp_decoded.rumble),
+                 "gamepad_rumble zero stop frame round trip failed");
+
+    gp_rumble.rumble.slot = 4;
+    ok &= Expect(gp_rumble.to_json().empty(),
+                 "gamepad_rumble with slot >= 4 must not encode");
+
+    for (const auto& bad_rumble : std::vector<std::string>{
+             R"({"type":33})",
+             R"({"type":33,"gamepad_rumble":null})",
+             R"({"type":33,"gamepad_rumble":{"slot":0,"large_motor":10}})",
+             R"({"type":33,"gamepad_rumble":{"slot":-1,"large_motor":10,"small_motor":10,"duration_ms":100}})",
+             R"({"type":33,"gamepad_rumble":{"slot":4,"large_motor":10,"small_motor":10,"duration_ms":100}})",
+             R"({"type":33,"gamepad_rumble":{"slot":0,"large_motor":-1,"small_motor":10,"duration_ms":100}})",
+             R"({"type":33,"gamepad_rumble":{"slot":0,"large_motor":256,"small_motor":10,"duration_ms":100}})",
+             R"({"type":33,"gamepad_rumble":{"slot":0,"large_motor":10,"small_motor":256,"duration_ms":100}})",
+             R"({"type":33,"gamepad_rumble":{"slot":0,"large_motor":10,"small_motor":10,"duration_ms":-1}})",
+             R"({"type":33,"gamepad_rumble":{"slot":0,"large_motor":10,"small_motor":10,"duration_ms":65536}})",
+             R"({"type":33,"gamepad_rumble":{"slot":0,"large_motor":"10","small_motor":10,"duration_ms":100}})"}) {
+      ok &= Expect(!gp_decoded.from_json(bad_rumble),
+                   "malformed or out-of-bounds gamepad_rumble must be rejected");
+    }
+
+    // ControlType::gamepad_host_status (34) round trip, UTF-8 truncation, & validation.
+    crossdesk::RemoteAction gp_status{};
+    gp_status.type = crossdesk::ControlType::gamepad_host_status;
+    gp_status.gamepad_status = {true, crossdesk::kGamepadDriverStatusReady, 0x05u, "ok"};
+    ok &= Expect(gp_decoded.from_json(gp_status.to_json()) &&
+                     gp_decoded.type == crossdesk::ControlType::gamepad_host_status &&
+                     gp_decoded.gamepad_status == gp_status.gamepad_status,
+                 "gamepad_host_status round trip failed");
+
+    for (const char* drv : {crossdesk::kGamepadDriverStatusReady,
+                            crossdesk::kGamepadDriverStatusMissing,
+                            crossdesk::kGamepadDriverStatusPermissionDenied,
+                            crossdesk::kGamepadDriverStatusUnsupported}) {
+      gp_status.gamepad_status = {drv == std::string("ready"), drv, 0, ""};
+      ok &= Expect(crossdesk::IsKnownGamepadDriverStatus(drv) &&
+                       gp_decoded.from_json(gp_status.to_json()) &&
+                       gp_decoded.gamepad_status.driver_status == drv,
+                   "canonical gamepad driver_status round trip failed");
+    }
+
+    // Oversized UTF-8 reason truncates cleanly on character boundary (<= 127 bytes).
+    std::string long_gp_reason;
+    for (int i = 0; i < 45; ++i) long_gp_reason += "柄";  // 135 bytes
+    ok &= Expect(gp_decoded.from_json(
+                     std::string(R"({"type":34,"gamepad_host_status":{"supported":false,"driver_status":"driver_missing","active_slots":0,"reason":")") +
+                     long_gp_reason + R"("}})") &&
+                     gp_decoded.gamepad_status.reason.size() == 126,
+                 "oversized UTF-8 gamepad_host_status reason must truncate on UTF-8 boundary");
+
+    gp_status.gamepad_status = {true, "ready", 0x10u, ""};
+    ok &= Expect(gp_status.to_json().empty(),
+                 "gamepad_host_status with active_slots > 0x0F must not encode");
+    gp_status.gamepad_status = {false, "INVALID SPACE", 0, ""};
+    ok &= Expect(gp_status.to_json().empty(),
+                 "gamepad_host_status with invalid driver_status must not encode");
+
+    for (const auto& bad_status : std::vector<std::string>{
+             R"({"type":34})",
+             R"({"type":34,"gamepad_host_status":null})",
+             R"({"type":34,"gamepad_host_status":{}})",
+             R"({"type":34,"gamepad_host_status":{"supported":"true"}})",
+             R"({"type":34,"gamepad_host_status":{"supported":true,"active_slots":-1}})",
+             R"({"type":34,"gamepad_host_status":{"supported":true,"active_slots":16}})",
+             R"({"type":34,"gamepad_host_status":{"supported":true,"driver_status":123}})",
+             R"({"type":34,"gamepad_host_status":{"supported":false,"driver_status":"Bad Status!"}})",
+             R"({"type":34,"gamepad_host_status":{"supported":false,"driver_status":")" +
+                 std::string(32, 'a') + R"("}})",
+             R"({"type":34,"gamepad_host_status":{"supported":false,"reason":123}})",
+             R"({"type":34,"gamepad_host_status":{"supported":false,"reason":")" +
+                 std::string(4097, 'x') + R"("}})"}) {
+      ok &= Expect(!gp_decoded.from_json(bad_status),
+                   "malformed or out-of-bounds gamepad_host_status must be rejected");
     }
   }
   return ok ? 0 : 1;

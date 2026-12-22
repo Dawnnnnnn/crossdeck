@@ -7,6 +7,7 @@
 #ifndef _REMOTE_SESSION_H_
 #define _REMOTE_SESSION_H_
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -430,6 +431,15 @@ struct RemoteSession {
   uint32_t next_remote_update_request_id_ = 0;
   uint32_t active_remote_update_request_id_ = 0;
   bool remote_update_restarting_pending_ = false;
+
+  std::mutex gamepad_mutex_;
+  bool remote_supports_gamepad_ = false;
+  int remote_gamepad_max_slots_ = 0;
+  std::string remote_gamepad_driver_status_;
+  uint8_t remote_gamepad_active_slots_ = 0;
+  std::string remote_gamepad_reason_;
+  std::array<std::optional<GamepadRumble>, kMaxGamepadSlots>
+      pending_gamepad_rumbles_;
   // Cursor snapshots arrive on the transport callback thread and are applied
   // by the Slint UI thread. Keep the snapshot atomic as a unit so visibility
   // and shape cannot briefly come from different protocol messages.

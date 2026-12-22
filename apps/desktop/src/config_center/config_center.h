@@ -199,6 +199,8 @@ class ConfigCenter {
   int SetTrueColor444(bool enabled);
   int SetAutoMatchResolution(bool enabled);
   int SetAllowRemoteUpdate(bool enabled);
+  int SetGamepadPassthroughEnabled(bool enabled);
+  int SetGamepadRumbleEnabled(bool enabled);
   int SetFileTransferSavePath(const std::string& path);
 
   // read config
@@ -279,6 +281,12 @@ class ConfigCenter {
   }
   bool IsAllowRemoteUpdateEnabled() const {
     return allow_remote_update_.load();
+  }
+  bool IsGamepadPassthroughEnabled() const {
+    return gamepad_passthrough_enabled_.load();
+  }
+  bool IsGamepadRumbleEnabled() const {
+    return gamepad_rumble_enabled_.load();
   }
   std::string GetFileTransferSavePath() const;
 
@@ -373,6 +381,8 @@ class ConfigCenter {
   std::atomic<bool> true_color_444_{false};
   std::atomic<bool> auto_match_resolution_{false};
   std::atomic<bool> allow_remote_update_{true};
+  std::atomic<bool> gamepad_passthrough_enabled_{true};
+  std::atomic<bool> gamepad_rumble_enabled_{true};
   std::string file_transfer_save_path_ = "";
 };
 }  // namespace crossdesk

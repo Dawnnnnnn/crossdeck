@@ -73,7 +73,16 @@ GuiRuntime::GuiRuntime()
 #endif
             return devices_.ReleaseRemoteMouseButtons(id, mask)
                        ? InputOutcome::applied : InputOutcome::failed;
-          }) {}
+          }) {
+  gamepad_host_.SetRumbleCallback(
+      [this](const std::string& remote_id, const GamepadRumble& rumble) {
+        SendGamepadRumble(remote_id, rumble);
+      });
+  gamepad_host_.SetStatusCallback(
+      [this](const GamepadHostStatus& status) {
+        BroadcastGamepadHostStatus(status);
+      });
+}
 
 GuiRuntime::~GuiRuntime() {
   {
@@ -81,6 +90,9 @@ GuiRuntime::~GuiRuntime() {
     automation_closing_ = true;
     automation_tasks_.clear();
   }
+  gamepad_host_.SetRumbleCallback({});
+  gamepad_host_.SetStatusCallback({});
+  gamepad_host_.ResetAll();
   remote_input_.Stop();
   remote_app_.Shutdown();
 #if _WIN32
@@ -202,6 +214,81 @@ bool GuiRuntime::RemapCursorStateForController(
 }
 
 void GuiRuntime::TickRemoteApp() { remote_app_.TickHost(); }
+
+void GuiRuntime::TickGamepadHost() { gamepad_host_.Tick(); }
+
+void GuiRuntime::HandleGamepadState(const std::string& remote_id,
+                                    const GamepadState& state) {
+  if (remote_id.empty() || UsesHostMirror(remote_id) ||
+      !IsAuthorizedController(remote_id) || !ValidGamepadState(state)) {
+    return;
+  }
+  bool interactive_connected = false;
+  {
+    std::shared_lock lock(connection_status_mutex_);
+    const auto it = connection_status_.find(remote_id);
+    interactive_connected =
+        it != connection_status_.end() &&
+        it->second == MiniRtcConnectionConnected &&
+        !privacy_sessions_.IsNoScreenOnly(remote_id) &&
+        privacy_sessions_.HasInteractiveControllers();
+  }
+  if (!interactive_connected) {
+    return;
+  }
+  if (remote_app_.SuppressesDesktopVideo(remote_id) &&
+      !remote_app_.HasActiveHostSession(remote_id)) {
+    return;
+  }
+  gamepad_host_.HandleGamepadState(remote_id, state);
+}
+
+void GuiRuntime::SendGamepadRumble(const std::string& remote_id,
+                                   const GamepadRumble& rumble) {
+  if (remote_id.empty() || UsesHostMirror(remote_id) ||
+      !ValidGamepadRumble(rumble) || !IsAuthorizedController(remote_id)) {
+    return;
+  }
+  RemoteAction action{};
+  action.type = ControlType::gamepad_rumble;
+  action.rumble = rumble;
+  action.rumble.duration_ms = ClampGamepadRumbleDuration(rumble.duration_ms);
+  const auto message = action.to_json();
+  if (message.empty()) return;
+  const int ret = SendControllerData(remote_id, message.data(), message.size(),
+                                     control_data_label_.c_str());
+  if (ret != 0) {
+    LOG_DEBUG("Gamepad rumble send failed, ret={}", ret);
+  }
+}
+
+void GuiRuntime::SendGamepadHostStatus(const std::string& remote_id,
+                                       const GamepadHostStatus& status) {
+  if (remote_id.empty() || UsesHostMirror(remote_id) ||
+      !ValidGamepadHostStatus(status) || !IsAuthorizedController(remote_id)) {
+    return;
+  }
+  RemoteAction action{};
+  action.type = ControlType::gamepad_host_status;
+  action.gamepad_status = status;
+  const auto message = action.to_json();
+  if (message.empty()) return;
+  const int ret = SendControllerData(remote_id, message.data(), message.size(),
+                                     control_data_label_.c_str());
+  if (ret != 0) {
+    LOG_DEBUG("Gamepad host status send failed, ret={}", ret);
+  }
+}
+
+void GuiRuntime::BroadcastGamepadHostStatus(const GamepadHostStatus& status) {
+  if (!ValidGamepadHostStatus(status)) return;
+  const auto controllers = ConnectedControllers();
+  for (const auto& id : controllers) {
+    if (!UsesHostMirror(id) && IsAuthorizedController(id)) {
+      SendGamepadHostStatus(id, status);
+    }
+  }
+}
 
 void GuiRuntime::SetControllerTrueColor444(const std::string& id, bool enabled) {
   bool any_active = false;

@@ -103,8 +103,13 @@ struct SlintVideoPresenter<Window>::Impl : std::enable_shared_from_this<Impl> {
   uint64_t gl_last_counted_sequence = 0;
   int gl_presented_since_sync = 0;
 #if defined(_WIN32)
+  static constexpr bool kRequiresWindowedControlHandle =
+      std::is_same_v<Window, ui::StreamWindow>;
   bool d3d11_attached = false;
   bool d3d11_was_active = false;
+  bool d3d11_windowed_allowed = false;
+  WindowedVideoRect d3d11_windowed_rect_override{};
+  WindowedControlHandle d3d11_control_handle{};
 
   bool EnsureWindowsDirectScanoutAttached() {
     if (!stream || d3d11_attached) return false;
@@ -113,7 +118,89 @@ struct SlintVideoPresenter<Window>::Impl : std::enable_shared_from_this<Impl> {
     HWND hwnd = (*stream)->window().win32_hwnd();
     if (!hwnd) return false;
     d3d11_attached = true;
+    opengl_renderer->SetWindowedControlHandleRequired(
+        kRequiresWindowedControlHandle);
+    opengl_renderer->SetWindowedControlHandle(
+        d3d11_control_handle.visible, d3d11_control_handle.x,
+        d3d11_control_handle.y, d3d11_control_handle.size,
+        d3d11_control_handle.docked_left, d3d11_control_handle.idle,
+        d3d11_control_handle.opacity);
     return opengl_renderer->AttachDirectScanoutHost(hwnd, dirty_callback);
+  }
+
+  void ComputeWindowsVideoAreaRect(int* out_x, int* out_y, int* out_w,
+                                   int* out_h, int* out_corner_radius,
+                                   bool* out_moving_or_resizing) const {
+    *out_x = 0;
+    *out_y = 0;
+    *out_w = 0;
+    *out_h = 0;
+    *out_corner_radius = 0;
+    *out_moving_or_resizing = false;
+    if (!stream) return;
+    const auto move = PollWindowsStreamMove(*stream, /*consume_finished=*/false);
+    *out_moving_or_resizing = (move == WindowsStreamMove::Active);
+    const auto window_size = (*stream)->window().size();
+    const int win_w = static_cast<int>(window_size.width);
+    const int win_h = static_cast<int>(window_size.height);
+    if (win_w <= 0 || win_h <= 0) return;
+    const float scale_factor =
+        (std::max)(1.0f, (*stream)->window().scale_factor());
+    const int top_inset = std::clamp(
+        static_cast<int>(
+            std::lround((*stream)->get_video_area_top() * scale_factor)),
+        0, win_h);
+    int corner_radius = 0;
+    if ((*stream)->get_custom_titlebar() &&
+        !(*stream)->get_fullscreen_enabled() &&
+        !(*stream)->window().is_maximized()) {
+      corner_radius = static_cast<int>(
+          std::lround(kStreamWindowCornerRadius * scale_factor));
+    }
+    *out_x = 0;
+    *out_y = top_inset;
+    *out_w = win_w;
+    *out_h = win_h - top_inset;
+    *out_corner_radius = corner_radius;
+  }
+
+  void SyncWindowsD3D11Ui(OpenGlVideoRenderer* opengl_renderer,
+                          bool window_visible) {
+    if (!opengl_renderer) return;
+    opengl_renderer->SetWindowedControlHandleRequired(
+        kRequiresWindowedControlHandle);
+    opengl_renderer->SetWindowedControlHandle(
+        d3d11_control_handle.visible, d3d11_control_handle.x,
+        d3d11_control_handle.y, d3d11_control_handle.size,
+        d3d11_control_handle.docked_left, d3d11_control_handle.idle,
+        d3d11_control_handle.opacity);
+    int vx = 0;
+    int vy = 0;
+    int vw = 0;
+    int vh = 0;
+    int corner_radius = 0;
+    bool moving = false;
+    ComputeWindowsVideoAreaRect(&vx, &vy, &vw, &vh, &corner_radius, &moving);
+    const bool fullscreen =
+        stream && ((*stream)->get_fullscreen_enabled() ||
+                   (*stream)->window().is_fullscreen());
+    const bool effective_windowed =
+        d3d11_windowed_allowed && !fullscreen && !moving && window_visible;
+    if (d3d11_windowed_rect_override.width > 0 &&
+        d3d11_windowed_rect_override.height > 0) {
+      opengl_renderer->SetWindowedD3D11Allowed(
+          effective_windowed, d3d11_windowed_rect_override.x,
+          d3d11_windowed_rect_override.y, d3d11_windowed_rect_override.width,
+          d3d11_windowed_rect_override.height,
+          d3d11_windowed_rect_override.corner_radius > 0
+              ? d3d11_windowed_rect_override.corner_radius
+              : corner_radius);
+    } else {
+      opengl_renderer->SetWindowedD3D11Allowed(effective_windowed, vx, vy, vw,
+                                               vh, corner_radius);
+    }
+    opengl_renderer->SyncDirectScanoutUi(window_visible, vx, vy, vw, vh,
+                                         corner_radius, moving);
   }
 #endif
 #endif
@@ -200,20 +287,32 @@ struct SlintVideoPresenter<Window>::Impl : std::enable_shared_from_this<Impl> {
           if (state == slint::RenderingState::BeforeRendering && stream &&
               opengl_renderer && opengl_renderer->IsReady() &&
               (*stream)->get_native_video_enabled()) {
+            const auto window_size = (*stream)->window().size();
+            const float scale_factor =
+                (std::max)(1.0f, (*stream)->window().scale_factor());
+            const int top_inset = static_cast<int>(std::lround(
+                (*stream)->get_video_area_top() * scale_factor));
 #if defined(_WIN32)
             if (opengl_renderer->IsDirectScanoutActive()) {
-              // D3D11 Flip Model owns the surface; skip redundant WGL drawing
-              // and keep a redraw queued for instant zero-flash exit fallback.
+              // Fullscreen D3D11 Independent Flip owns the whole surface; skip
+              // redundant WGL drawing and keep a redraw queued for zero-flash exit.
+              gl_requested_sequence = 0;
+              gl_redraw_pending = true;
+              return;
+            }
+            if (opengl_renderer->IsWindowedD3D11Active()) {
+              // Windowed D3D11 Flip owns the video rect while Slint still paints
+              // the custom Windows titlebar above it. For ChildHwndFlip, scissor
+              // strictly to the top titlebar strip so the underlying WGL video
+              // frame stays preserved with zero 1-frame black flash on exit.
+              opengl_renderer->ClearForExternalVideoUnderlay(
+                  static_cast<int>(window_size.width),
+                  static_cast<int>(window_size.height), top_inset);
               gl_requested_sequence = 0;
               gl_redraw_pending = true;
               return;
             }
 #endif
-            const auto window_size = (*stream)->window().size();
-            const float scale_factor =
-                std::max(1.0f, (*stream)->window().scale_factor());
-            const int top_inset = static_cast<int>(std::lround(
-                (*stream)->get_video_area_top() * scale_factor));
             int corner_radius = 0;
             if ((*stream)->get_custom_titlebar() && !(*stream)->get_fullscreen_enabled() &&
                 !(*stream)->window().is_maximized()) {
@@ -407,7 +506,7 @@ bool SlintVideoPresenter<Window>::NeedsRedraw() const {
     if (opengl_renderer->HasDirectScanoutPendingUpdate()) {
       return true;
     }
-    if (opengl_renderer->IsDirectScanoutActive()) {
+    if (opengl_renderer->IsD3D11PresentationActive()) {
       return false;
     }
   }
@@ -429,7 +528,8 @@ void SlintVideoPresenter<Window>::OnVisibilityChanged([[maybe_unused]] bool visi
   auto* opengl_renderer = dynamic_cast<OpenGlVideoRenderer*>(impl_->renderer.get());
 #if defined(_WIN32)
   if (opengl_renderer) {
-    opengl_renderer->SyncDirectScanoutUi(visible);
+    impl_->SyncWindowsD3D11Ui(opengl_renderer, visible);
+    impl_->d3d11_was_active = opengl_renderer->IsD3D11PresentationActive();
   }
 #endif
   std::lock_guard lock(impl_->gl_mutex);
@@ -468,17 +568,26 @@ void SlintVideoPresenter<Window>::SetDirectScanoutAllowed(bool allowed) {
   if (allowed) {
     impl_->EnsureWindowsDirectScanoutAttached();
   }
-  const bool was_active =
-      impl_->d3d11_was_active || impl_->renderer->IsDirectScanoutActive();
-  impl_->renderer->SetDirectScanoutAllowed(allowed);
   auto* opengl_renderer =
       dynamic_cast<OpenGlVideoRenderer*>(impl_->renderer.get());
+  const bool was_active =
+      impl_->d3d11_was_active ||
+      (opengl_renderer ? opengl_renderer->IsD3D11PresentationActive()
+                       : impl_->renderer->IsDirectScanoutActive());
+  if (!allowed && was_active) {
+    std::lock_guard lock(impl_->gl_mutex);
+    impl_->gl_requested_sequence = 0;
+    impl_->gl_redraw_pending = true;
+  }
+  impl_->renderer->SetDirectScanoutAllowed(allowed);
   if (opengl_renderer && impl_->stream) {
     const bool visible = (*impl_->stream)->window().is_visible() &&
                          !(*impl_->stream)->window().is_minimized();
-    opengl_renderer->SyncDirectScanoutUi(visible);
+    impl_->SyncWindowsD3D11Ui(opengl_renderer, visible);
   }
-  const bool active_now = impl_->renderer->IsDirectScanoutActive();
+  const bool active_now =
+      opengl_renderer ? opengl_renderer->IsD3D11PresentationActive()
+                      : impl_->renderer->IsDirectScanoutActive();
   impl_->d3d11_was_active = active_now;
   if (was_active && !active_now && impl_->stream) {
     {
@@ -498,6 +607,103 @@ template <typename Window>
 bool SlintVideoPresenter<Window>::IsDirectScanoutActive() const {
   if (!impl_ || !impl_->renderer) return false;
   return impl_->renderer->IsDirectScanoutActive();
+}
+
+template <typename Window>
+void SlintVideoPresenter<Window>::SetWindowedD3D11Allowed(
+    [[maybe_unused]] bool allowed,
+    [[maybe_unused]] WindowedVideoRect video_rect) {
+#if defined(_WIN32)
+  if (!impl_ || !impl_->renderer) return;
+  if (allowed) {
+    impl_->EnsureWindowsDirectScanoutAttached();
+  }
+  auto* opengl_renderer =
+      dynamic_cast<OpenGlVideoRenderer*>(impl_->renderer.get());
+  if (!opengl_renderer) return;
+  const bool was_active =
+      impl_->d3d11_was_active || opengl_renderer->IsD3D11PresentationActive();
+  if (!allowed && was_active) {
+    std::lock_guard lock(impl_->gl_mutex);
+    impl_->gl_requested_sequence = 0;
+    impl_->gl_redraw_pending = true;
+  }
+  impl_->d3d11_windowed_allowed = allowed;
+  impl_->d3d11_windowed_rect_override = video_rect;
+  if (impl_->stream) {
+    const bool visible = (*impl_->stream)->window().is_visible() &&
+                         !(*impl_->stream)->window().is_minimized();
+    impl_->SyncWindowsD3D11Ui(opengl_renderer, visible);
+  } else {
+    opengl_renderer->SetWindowedD3D11Allowed(
+        allowed, video_rect.x, video_rect.y, video_rect.width,
+        video_rect.height, video_rect.corner_radius);
+  }
+  const bool active_now = opengl_renderer->IsD3D11PresentationActive();
+  impl_->d3d11_was_active = active_now;
+  if (was_active && !active_now && impl_->stream) {
+    {
+      std::lock_guard lock(impl_->gl_mutex);
+      impl_->gl_requested_sequence = 0;
+      impl_->gl_redraw_pending = true;
+    }
+    (*impl_->stream)->window().request_redraw_now();
+    impl_->MarkDirty();
+  }
+#endif
+}
+
+template <typename Window>
+void SlintVideoPresenter<Window>::SetWindowedControlHandle(
+    [[maybe_unused]] const WindowedControlHandle& handle) {
+#if defined(_WIN32)
+  if (!impl_ || !impl_->renderer) return;
+  if (impl_->d3d11_control_handle == handle) return;
+  impl_->d3d11_control_handle = handle;
+  auto* opengl_renderer =
+      dynamic_cast<OpenGlVideoRenderer*>(impl_->renderer.get());
+  if (!opengl_renderer) return;
+  const bool was_active =
+      impl_->d3d11_was_active || opengl_renderer->IsD3D11PresentationActive();
+  if (!handle.visible && Impl::kRequiresWindowedControlHandle && was_active) {
+    std::lock_guard lock(impl_->gl_mutex);
+    impl_->gl_requested_sequence = 0;
+    impl_->gl_redraw_pending = true;
+  }
+  opengl_renderer->SetWindowedControlHandleRequired(
+      Impl::kRequiresWindowedControlHandle);
+  opengl_renderer->SetWindowedControlHandle(
+      handle.visible, handle.x, handle.y, handle.size, handle.docked_left,
+      handle.idle, handle.opacity);
+  if (impl_->stream) {
+    const bool visible = (*impl_->stream)->window().is_visible() &&
+                         !(*impl_->stream)->window().is_minimized();
+    impl_->SyncWindowsD3D11Ui(opengl_renderer, visible);
+  }
+  const bool active_now = opengl_renderer->IsD3D11PresentationActive();
+  impl_->d3d11_was_active = active_now;
+  if (was_active && !active_now && impl_->stream) {
+    {
+      std::lock_guard lock(impl_->gl_mutex);
+      impl_->gl_requested_sequence = 0;
+      impl_->gl_redraw_pending = true;
+    }
+    (*impl_->stream)->window().request_redraw_now();
+    impl_->MarkDirty();
+  }
+#endif
+}
+
+template <typename Window>
+bool SlintVideoPresenter<Window>::IsWindowedD3D11Active() const {
+#if defined(_WIN32)
+  if (!impl_ || !impl_->renderer) return false;
+  const auto* opengl_renderer =
+      dynamic_cast<const OpenGlVideoRenderer*>(impl_->renderer.get());
+  return opengl_renderer && opengl_renderer->IsWindowedD3D11Active();
+#else
+  return false;
+#endif
 }
 
 template <typename Window>
@@ -577,16 +783,16 @@ typename SlintVideoPresenter<Window>::PresentResult SlintVideoPresenter<Window>:
     impl_->EnsureWindowsDirectScanoutAttached();
     const bool win_visible = (*impl_->stream)->window().is_visible() &&
                              !(*impl_->stream)->window().is_minimized();
-    opengl_renderer->SyncDirectScanoutUi(win_visible);
-    const bool direct_active = opengl_renderer->IsDirectScanoutActive();
-    const bool exited_direct = impl_->d3d11_was_active && !direct_active;
-    impl_->d3d11_was_active = direct_active;
-    if (exited_direct) {
+    impl_->SyncWindowsD3D11Ui(opengl_renderer, win_visible);
+    const bool d3d_active = opengl_renderer->IsD3D11PresentationActive();
+    const bool exited_d3d = impl_->d3d11_was_active && !d3d_active;
+    impl_->d3d11_was_active = d3d_active;
+    if (exited_d3d) {
       std::lock_guard lock(impl_->gl_mutex);
       impl_->gl_requested_sequence = 0;
       impl_->gl_redraw_pending = true;
     }
-    if (direct_active) {
+    if (d3d_active) {
       if (!(*impl_->stream)->get_native_video_enabled()) {
         (*impl_->stream)->set_native_video_enabled(true);
       }
@@ -780,6 +986,9 @@ void SlintVideoPresenter<Window>::Detach() {
   }
   impl_->d3d11_attached = false;
   impl_->d3d11_was_active = false;
+  impl_->d3d11_windowed_allowed = false;
+  impl_->d3d11_windowed_rect_override = {};
+  impl_->d3d11_control_handle = {};
 #endif
   impl_->stream = nullptr;
   impl_->dirty_callback = {};

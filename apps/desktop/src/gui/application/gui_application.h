@@ -18,8 +18,10 @@
 
 #include <remote_action.h>
 
+#include "application/gamepad_control_policy.h"
 #include "application/remote_update_reconnect.h"
 #include "application/signal_connection_indicator.h"
+#include "features/input/gamepad_capture_manager.h"
 #include "rendering/video_geometry.h"
 #include "runtime/cursor_state_provider.h"
 #include "runtime/cursor_image.h"
@@ -180,6 +182,14 @@ private:
   void UpdateRelativeMouseTimer();
   void PollRelativeMouseMotion();
 #endif
+  void SendGamepadState(const std::string& remote_id, const GamepadState& state,
+                        bool reliable);
+  void SyncGamepadCapture();
+  void PollGamepadCapture();
+  void UpdateGamepadPollTimer();
+  void ReleaseGamepadForSession(const std::string& remote_id,
+                                bool emit_disconnect);
+  void ReleaseAllGamepadState(bool emit_disconnect);
   void ReleaseInput(bool preserve_local_ui = false);
   void ReleaseControl(bool preserve_local_ui = false);
   void SyncAudioPlayback();
@@ -364,6 +374,11 @@ private:
   std::atomic<bool> video_present_queued_{false};
   std::atomic<bool> video_present_enabled_{false};
   SignalConnectionIndicator signal_connection_indicator_;
+  std::unique_ptr<GamepadCaptureManager> gamepad_capture_;
+  GamepadControlGate gamepad_gate_;
+  std::string gamepad_bound_remote_id_;
+  std::string gamepad_target_remote_id_;
+  std::chrono::steady_clock::time_point last_gamepad_menu_refresh_{};
 #if (defined(__linux__) && !defined(__OHOS__)) && !defined(__APPLE__)
   bool use_xwayland_gui_ = false;
   bool use_x11_custom_titlebar_ = false;

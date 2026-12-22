@@ -49,6 +49,49 @@ public:
     int new_frames = 0;
   };
 
+  // Physical-pixel video viewport rectangle inside the host window client area.
+  // When width or height is <= 0, the presenter derives the exact video bounds
+  // from window size, DPI scale factor, and video_area_top automatically.
+  struct WindowedVideoRect {
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+    int corner_radius = 0;
+
+    bool operator==(const WindowedVideoRect& other) const noexcept {
+      return x == other.x && y == other.y && width == other.width &&
+             height == other.height && corner_radius == other.corner_radius;
+    }
+
+    bool operator!=(const WindowedVideoRect& other) const noexcept {
+      return !(*this == other);
+    }
+  };
+
+  // Physical-pixel geometry & visual state of the collapsed StreamWindow
+  // floating control handle mirrored above windowed ChildHwndFlip so the
+  // toolbar entry button stays visible and 100% hover/click-through.
+  struct WindowedControlHandle {
+    bool visible = false;
+    int x = 0;
+    int y = 0;
+    int size = 0;
+    bool docked_left = true;
+    bool idle = false;
+    float opacity = 1.0f;
+
+    bool operator==(const WindowedControlHandle& other) const noexcept {
+      return visible == other.visible && x == other.x && y == other.y &&
+             size == other.size && docked_left == other.docked_left &&
+             idle == other.idle && opacity == other.opacity;
+    }
+
+    bool operator!=(const WindowedControlHandle& other) const noexcept {
+      return !(*this == other);
+    }
+  };
+
   using DirtyCallback = std::function<void()>;
 
   SlintVideoPresenter(std::shared_ptr<VideoRenderer> renderer, std::string remote_id);
@@ -71,6 +114,11 @@ public:
   void SetLowLatencyMode(bool enabled);
   void SetDirectScanoutAllowed(bool allowed);
   bool IsDirectScanoutActive() const;
+  // Allows or disallows Windows windowed D3D11 Flip Model presentation inside
+  // the unoccluded video area. Safe no-op on non-Windows platforms.
+  void SetWindowedD3D11Allowed(bool allowed, WindowedVideoRect video_rect = {});
+  void SetWindowedControlHandle(const WindowedControlHandle& handle);
+  bool IsWindowedD3D11Active() const;
   void UpdateDirectScanoutStatsOverlay(
       const VideoRenderer::DirectScanoutStatsOverlay& overlay);
 

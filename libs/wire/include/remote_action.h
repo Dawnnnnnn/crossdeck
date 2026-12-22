@@ -17,6 +17,7 @@
 #include <remote_cursor_shape.h>
 #include <video_frame_rates.h>
 #include <display_resolution.h>
+#include <gamepad_wire.h>
 
 namespace crossdesk {
 
@@ -54,6 +55,9 @@ enum ControlType {
   display_dpi_status = 29,
   remote_update_command = 30,
   remote_update_status = 31,
+  gamepad_state = 32,
+  gamepad_rumble = 33,
+  gamepad_host_status = 34,
 };
 
 enum class MicrophoneState { off, ready, busy, unavailable };
@@ -305,6 +309,10 @@ struct HostInfo {
   bool remote_update_silent_capable;
   bool remote_update_requires_local_auth;
   char remote_update_current_version[64];
+  // Optional virtual gamepad passthrough capabilities advertised by host.
+  bool supports_gamepad;
+  int gamepad_max_slots;
+  char gamepad_driver_status[32];
 };
 
 struct ServiceStatus {
@@ -533,6 +541,10 @@ struct RemoteAction {
   DisplayDpiStatus display_dpi_st;
   RemoteUpdateCommand remote_update_cmd;
   RemoteUpdateStatus remote_update_st;
+  // Optional physical gamepad passthrough payloads.
+  GamepadState gamepad;
+  GamepadRumble rumble;
+  GamepadHostStatus gamepad_status;
 
   std::string to_json() const;
   bool from_json(const std::string& json_string);

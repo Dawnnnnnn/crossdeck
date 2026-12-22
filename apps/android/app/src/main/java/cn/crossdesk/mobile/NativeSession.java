@@ -45,6 +45,8 @@ final class NativeSession implements AutoCloseable {
         default void windowsUnlockChanged() { }
         default void privacyChanged() { }
         default void portForwardChanged() { }
+        default void gamepadRumble(int slot, int largeMotor, int smallMotor, int durationMs) { }
+        default void gamepadHostStatusChanged() { }
         default void displayResolutionFailed(long requestId) { }
         default void signaling(int state, String deviceId) { }
         default void signalingEnded(String reason) { ended(reason); }
@@ -111,9 +113,17 @@ final class NativeSession implements AutoCloseable {
     private boolean hostAudioStatusReceived;
     private long hostAudioStatusRevision;
     private long nextHostAudioRequestId;
+    private volatile boolean supportsGamepad;
+    private volatile int gamepadMaxSlots;
+    private volatile String gamepadDriverStatus = "";
+    private volatile int gamepadActiveSlots;
     boolean supportsRemoteHostAudioMute() { return supportsRemoteHostAudioMute; }
     boolean isHostLocalAudioMuted() { return hostLocalAudioMuted; }
     boolean isHostAudioMuteFailed() { return hostAudioMuteFailed; }
+    boolean supportsGamepad() { return supportsGamepad && gamepadMaxSlots > 0; }
+    int gamepadMaxSlots() { return gamepadMaxSlots; }
+    String gamepadDriverStatus() { return gamepadDriverStatus; }
+    int gamepadActiveSlots() { return gamepadActiveSlots; }
     String serverKey() { return scope; }
     String remoteId() { return remote; }
     boolean isTunnelOnly() { return tunnelOnly; }
@@ -160,6 +170,7 @@ final class NativeSession implements AutoCloseable {
         }
         listener.disconnectLockChanged();
         listener.hostAudioChanged();
+        listener.gamepadHostStatusChanged();
     }
     void setUnlockForeground(boolean foreground) {
         unlockForeground = foreground;
@@ -627,6 +638,24 @@ final class NativeSession implements AutoCloseable {
                         if (!error.isEmpty()) listener.controlFeedback(L10n.tr(error));
                     });
                 } else if (type == 4) {
+                    if (event.optInt("type", -1) == 34) {
+                        JSONObject gpStatus = event.optJSONObject("gamepad_host_status");
+                        if (gpStatus != null) {
+                            boolean supported = gpStatus.optBoolean("supported", false);
+                            String driverStatus = gpStatus.optString("driver_status", "");
+                            int activeSlots = gpStatus.optInt("active_slots", 0) & 0x0F;
+                            supportsGamepad = supported;
+                            if (supported && gamepadMaxSlots <= 0) {
+                                gamepadMaxSlots = PhysicalGamepadBridge.MAX_SLOTS;
+                            } else if (!supported) {
+                                gamepadMaxSlots = 0;
+                            }
+                            gamepadDriverStatus = driverStatus;
+                            gamepadActiveSlots = activeSlots;
+                            ui(() -> listener.gamepadHostStatusChanged());
+                        }
+                        return;
+                    }
                     if(event.optInt("type",-1)==14){
                         JSONObject codec = event.getJSONObject("video_codec");
                         networkStatistics.receiveVideoStatus(codec.getString("encoder"), codec.optString("capture_method"));
@@ -657,6 +686,12 @@ final class NativeSession implements AutoCloseable {
                         portForwardAllowed = pfAllowed;
                         portForwardLanAllowed = pfLanAllowed;
                         portForwardVersion = info.optInt("port_forward_version", 0);
+                        boolean gpSupported = info.optBoolean("supports_gamepad", false);
+                        int gpMaxSlots = Math.max(0, Math.min(PhysicalGamepadBridge.MAX_SLOTS,
+                                info.optInt("gamepad_max_slots", gpSupported ? PhysicalGamepadBridge.MAX_SLOTS : 0)));
+                        supportsGamepad = gpSupported && gpMaxSlots > 0;
+                        gamepadMaxSlots = supportsGamepad ? gpMaxSlots : 0;
+                        gamepadDriverStatus = info.optString("gamepad_driver_status", "");
                         if ("linux".equals(platform)) {
                             // Linux hosts predating the backend hint use the X11 wheel convention here.
                             wheelBackend = info.optBoolean("uses_wayland_pointer")
@@ -688,6 +723,7 @@ final class NativeSession implements AutoCloseable {
                             }
                             listener.hostAudioChanged();
                             listener.portForwardChanged();
+                            listener.gamepadHostStatusChanged();
                             if (supportsPortForward && portForwardAllowed && !viewOnly && !fileTransferOnly && !portForwardAutoStarted) {
                                 portForwardAutoStarted = true;
                                 autoStartSavedPortForwardRules();
@@ -794,6 +830,15 @@ final class NativeSession implements AutoCloseable {
     @SuppressWarnings("unused") private void onNativeVideoFrame(long id,double latency,int width,int height){
         if(!closed)networkStatistics.frame(id,latency,width,height,RemoteNetworkStatistics.now());
     }
+    @SuppressWarnings("unused") private void onNativeGamepadRumble(
+            int slot, int largeMotor, int smallMotor, int durationMs) {
+        if (closed || viewOnly) return;
+        ui(() -> {
+            if (!closed && connected && !viewOnly) {
+                listener.gamepadRumble(slot, largeMotor, smallMotor, durationMs);
+            }
+        });
+    }
     void videoSettings(RemoteVideoSettings.Values settings,long requestId){
         if(!settings.valid()||requestId<0||requestId>0xffffffffL)return;
         execute(()->{if(connected&&!nVideoSettings(handle,settings.quality,settings.frameRate,settings.preference,requestId))ui(()->listener.data(settings.status(requestId,false)));});
@@ -856,6 +901,18 @@ final class NativeSession implements AutoCloseable {
         execute(() -> {
             if (connected && (control != 2 || supportsRelativeMouse))
                 nGameInput(handle, control, x, y, binding, supportsRelativeMouse);
+        });
+    }
+    void gamepadState(int slot, boolean connectedState, int sequence, int buttons,
+                      int leftX, int leftY, int rightX, int rightY,
+                      int leftTrigger, int rightTrigger, boolean reliable) {
+        if (closed) return;
+        if (connectedState && (viewOnly || !supportsGamepad())) return;
+        execute(() -> {
+            if (!connected || handle == 0) return;
+            if (connectedState && (viewOnly || !supportsGamepad())) return;
+            nGamepadState(handle, slot, connectedState, sequence, buttons,
+                    leftX, leftY, rightX, rightY, leftTrigger, rightTrigger, reliable);
         });
     }
     void key(int code, boolean down, String profile, boolean swap) {
@@ -1166,6 +1223,9 @@ final class NativeSession implements AutoCloseable {
     private static native void nTouch(long handle, int display, float[] points, boolean pen);
     private static native void nPointer(long handle, float x, float y, int flag, int wheel, boolean compatibilityClick);
     private static native void nGameInput(long handle, int control, float x, float y, int binding, boolean relative);
+    private static native boolean nGamepadState(long handle, int slot, boolean connected, int sequence,
+            int buttons, int leftX, int leftY, int rightX, int rightY,
+            int leftTrigger, int rightTrigger, boolean reliable);
     private static native void nPointerRelative(long handle,int flag,float dx,float dy,int wheel);
     private static native void nPhysicalKey(long handle, int code, boolean down, String profile, boolean swap);
     private static native void nKey(long handle, int code, boolean down);

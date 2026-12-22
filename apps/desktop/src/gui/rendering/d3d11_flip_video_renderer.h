@@ -28,6 +28,128 @@ enum class FilterMode : uint32_t {
   Lanczos2Downscale = 3,
 };
 
+enum class PresentationMode : uint32_t {
+  Disabled = 0,
+  WindowedFlip = 1,
+  FullscreenDirectScanout = 2,
+};
+
+enum class WindowedSurfaceBackend : uint32_t {
+  None = 0,
+  DirectComposition = 1,
+  ChildHwndFlip = 2,
+};
+
+enum class DCompEnvPreference : uint32_t {
+  Auto = 0,
+  ForceDisable = 1,
+  ForceEnable = 2,
+};
+
+struct WindowedSurfaceRect {
+  int x = 0;
+  int y = 0;
+  int width = 0;
+  int height = 0;
+  int corner_radius = 0;
+
+  bool IsValid() const noexcept { return width >= 16 && height >= 16; }
+
+  bool operator==(const WindowedSurfaceRect& other) const noexcept {
+    return x == other.x && y == other.y && width == other.width &&
+           height == other.height && corner_radius == other.corner_radius;
+  }
+
+  bool operator!=(const WindowedSurfaceRect& other) const noexcept {
+    return !(*this == other);
+  }
+};
+
+struct DCompProbeInput {
+  bool os_supports_flip = false;
+  bool windowed_enabled = true;
+  bool dwm_composition_enabled = false;
+  bool dcomp_dll_available = false;
+  bool host_has_no_redirection_bitmap = false;
+  bool host_is_layered = false;
+  int wgl_alpha_bits = 0;
+  bool dcomp_runtime_failed = false;
+  DCompEnvPreference dcomp_preference = DCompEnvPreference::Auto;
+};
+
+struct DCompProbeDecision {
+  WindowedSurfaceBackend backend = WindowedSurfaceBackend::None;
+  bool host_transparent_composition_ready = false;
+  const char* reason = "disabled";
+};
+
+struct WindowedControlHandleState {
+  bool visible = false;
+  int x = 0;
+  int y = 0;
+  int size = 0;
+  bool docked_left = true;
+  bool idle = false;
+  float opacity = 1.0f;
+
+  bool IsValid() const noexcept { return visible && size >= 8; }
+
+  bool operator==(const WindowedControlHandleState& other) const noexcept {
+    return visible == other.visible && x == other.x && y == other.y &&
+           size == other.size && docked_left == other.docked_left &&
+           idle == other.idle && opacity == other.opacity;
+  }
+
+  bool operator!=(const WindowedControlHandleState& other) const noexcept {
+    return !(*this == other);
+  }
+};
+
+struct ControlHandleOverlayRect {
+  int screen_x = 0;
+  int screen_y = 0;
+  int width = 0;
+  int height = 0;
+  int circle_offset_x = 0;
+  int circle_offset_y = 0;
+  int circle_size = 0;
+  uint8_t alpha = 255;
+
+  bool IsValid() const noexcept {
+    return width > 0 && height > 0 && circle_size >= 8;
+  }
+
+  bool operator==(const ControlHandleOverlayRect& other) const noexcept {
+    return screen_x == other.screen_x && screen_y == other.screen_y &&
+           width == other.width && height == other.height &&
+           circle_offset_x == other.circle_offset_x &&
+           circle_offset_y == other.circle_offset_y &&
+           circle_size == other.circle_size && alpha == other.alpha;
+  }
+
+  bool operator!=(const ControlHandleOverlayRect& other) const noexcept {
+    return !(*this == other);
+  }
+};
+
+struct ScissorRect {
+  int x = 0;
+  int y = 0;
+  int width = 0;
+  int height = 0;
+
+  bool IsValid() const noexcept { return width > 0 && height > 0; }
+
+  bool operator==(const ScissorRect& other) const noexcept {
+    return x == other.x && y == other.y && width == other.width &&
+           height == other.height;
+  }
+
+  bool operator!=(const ScissorRect& other) const noexcept {
+    return !(*this == other);
+  }
+};
+
 struct PresentationGeometry {
   int viewport_x = 0;
   int viewport_y = 0;
@@ -122,6 +244,31 @@ PresentSyncParams ComputePresentParams(bool low_latency_mode,
                                        bool swapchain_allows_tearing,
                                        bool warmup_hidden_present);
 
+PresentSyncParams ComputePresentParams(bool low_latency_mode,
+                                       bool tearing_supported,
+                                       bool swapchain_allows_tearing,
+                                       bool warmup_hidden_present,
+                                       bool is_composition_swapchain);
+
+DCompProbeDecision EvaluateWindowedBackendProbe(
+    const DCompProbeInput& input) noexcept;
+
+WindowedSurfaceRect ComputeWindowedSurfaceRect(
+    int client_width, int client_height,
+    const WindowedSurfaceRect& requested_rect, int fallback_top_inset_px,
+    int fallback_corner_radius_px) noexcept;
+
+ControlHandleOverlayRect ComputeControlHandleOverlayRect(
+    int host_screen_left, int host_screen_top,
+    const WindowedSurfaceRect& video_rect,
+    const WindowedControlHandleState& handle) noexcept;
+
+// Computes the bottom-left-origin OpenGL glScissor box covering only the top
+// titlebar band [0, top_inset_pixels] so ChildHwndFlip never erases the
+// underlying WGL video frame.
+ScissorRect ComputeOpenGlTopStripScissor(int target_width, int target_height,
+                                         int top_inset_pixels) noexcept;
+
 StatsCardMetrics GetStatsCardMetrics(bool compact);
 
 StatsCardRect ComputeStatsCardAnchorRect(int host_screen_left,
@@ -131,51 +278,105 @@ StatsCardRect ComputeStatsCardAnchorRect(int host_screen_left,
                                          int card_width, int card_height,
                                          float dpi_scale);
 
-// Pure gating and recovery state machine for Windows DirectScanout Flip Model.
+// Pure 3-state gating and recovery state machine for Windows D3D11 Flip Model:
+//   - Disabled (WGL OpenGL fallback)
+//   - WindowedFlip (Channel 1: DComp composition or cropped WS_CHILD Flip Model)
+//   - FullscreenDirectScanout (Channel 2: WS_CHILD Independent Flip + iFlip)
+// Any mode or backend transition resets hidden warmup readiness so a frame at
+// the new geometry/backend is always presented before revealing.
 class DirectScanoutStateMachine {
  public:
   static constexpr int kMaxDeviceLostRetries = 3;
 
   void SetSupported(bool supported) noexcept;
+  void SetWindowedSupported(bool supported) noexcept;
   void SetAttached(bool attached) noexcept;
   void SetVisible(bool visible) noexcept;
   void SetHostForeground(bool foreground) noexcept;
   void SetAllowed(bool allowed) noexcept;
+  void SetWindowedAllowed(bool allowed) noexcept;
+  void SetWindowedRectValid(bool valid) noexcept;
+  void SetWindowedControlHandleRequired(bool required) noexcept;
+  void SetWindowedControlHandleReady(bool ready) noexcept;
+  void SetWindowMovingOrResizing(bool moving) noexcept;
+  void SetWindowedBackend(WindowedSurfaceBackend backend) noexcept;
   void SetStatsOverlayState(bool visible, bool has_content) noexcept;
 
-  // Marks that at least one frame has been rendered to the hidden child
-  // swapchain so the child HWND can be revealed without a black flash.
+  // Marks that at least one frame has been rendered to the hidden surface so
+  // it can be revealed without a black flash.
   void OnFirstFramePresented() noexcept;
+  void OnFirstFramePresented(PresentationMode presented_mode,
+                             WindowedSurfaceBackend presented_backend) noexcept;
+
+  // Records a runtime DirectComposition failure (e.g. CreateTargetForHwnd,
+  // CreateSwapChainForComposition, or Commit error). Latches permanent DComp
+  // disable for this instance and degrades windowed mode to ChildHwndFlip.
+  // Returns true if ChildHwndFlip windowed fallback remains available.
+  bool OnDirectCompositionFailed() noexcept;
 
   // Records a DXGI_ERROR_DEVICE_REMOVED / DXGI_ERROR_DEVICE_RESET fault.
-  // Immediately leaves active direct scanout for instant WGL fallback.
+  // Immediately leaves active presentation for instant WGL fallback.
   // Returns true if automatic recovery retries remain.
   bool OnDeviceLost() noexcept;
 
-  // Permanently disables DirectScanout for this renderer instance (e.g. Flip
-  // Model swapchain creation unsupported on the current adapter/driver).
+  // Permanently disables D3D11 Flip presentation for this renderer instance.
   void MarkPermanentlyDisabled() noexcept;
 
   bool IsSupported() const noexcept { return supported_; }
+  bool IsWindowedSupported() const noexcept { return windowed_supported_; }
   bool IsAttached() const noexcept { return attached_; }
   bool IsVisible() const noexcept { return visible_; }
   bool IsAllowed() const noexcept { return allowed_; }
+  bool IsWindowedAllowed() const noexcept { return windowed_allowed_; }
+  bool IsWindowedRectValid() const noexcept { return windowed_rect_valid_; }
+  bool IsWindowedControlHandleRequired() const noexcept {
+    return windowed_handle_required_;
+  }
+  bool IsWindowedControlHandleReady() const noexcept {
+    return windowed_handle_ready_;
+  }
+  bool IsWindowMovingOrResizing() const noexcept {
+    return window_moving_or_resizing_;
+  }
   bool IsHostForeground() const noexcept { return host_foreground_; }
   bool IsPermanentlyDisabled() const noexcept { return permanently_disabled_; }
+  bool IsDirectCompositionFailed() const noexcept { return dcomp_failed_; }
   int DeviceLostCount() const noexcept { return device_lost_count_; }
+  WindowedSurfaceBackend WindowedBackend() const noexcept {
+    return windowed_backend_;
+  }
+
+  PresentationMode DesiredMode() const noexcept;
+  PresentationMode ActiveMode() const noexcept;
 
   bool ShouldAcceptFrames() const noexcept;
   bool IsWarmingUp() const noexcept;
   bool IsActive() const noexcept;
+  bool IsFullscreenDirectScanoutActive() const noexcept;
+  bool IsWindowedFlipActive() const noexcept;
+  bool ShouldShowWindowedControlHandle() const noexcept;
   bool ShouldShowStatsOverlay() const noexcept;
 
  private:
+  void ReconcileWarmupState() noexcept;
+
   bool supported_ = false;
+  bool windowed_supported_ = true;
   bool attached_ = false;
   bool visible_ = false;
   bool host_foreground_ = false;
   bool allowed_ = false;
+  bool windowed_allowed_ = false;
+  bool windowed_rect_valid_ = false;
+  bool windowed_handle_required_ = false;
+  bool windowed_handle_ready_ = true;
+  bool window_moving_or_resizing_ = false;
+  bool dcomp_failed_ = false;
+  WindowedSurfaceBackend windowed_backend_ =
+      WindowedSurfaceBackend::ChildHwndFlip;
   bool first_frame_ready_ = false;
+  PresentationMode warmed_mode_ = PresentationMode::Disabled;
+  WindowedSurfaceBackend warmed_backend_ = WindowedSurfaceBackend::None;
   bool permanently_disabled_ = false;
   bool stats_overlay_requested_ = false;
   bool stats_overlay_has_content_ = false;
@@ -186,13 +387,13 @@ class DirectScanoutStateMachine {
 
 #if defined(_WIN32)
 
-// Windows-native D3D11 Flip Model DirectScanout renderer (Route 1B).
+// Windows-native D3D11 Flip Model renderer supporting dual-channel windowed
+// presentation (DirectComposition visual when host transparency probe passes,
+// or cropped WS_CHILD Flip Model) and fullscreen Independent Flip DirectScanout.
 //
-// Mounts a hidden WS_CHILD window over the Slint stream host HWND and only
-// activates during unoccluded fullscreen / game-mode DirectScanout. All mouse
-// input passes through to the parent Slint window via WM_NCHITTEST ->
-// HTTRANSPARENT, and any UI overlay, focus loss, or device-lost event
-// immediately hides the child HWND for zero-flicker WGL OpenGL fallback.
+// Any UI overlay, titlebar hover, menu/popup, live resize drag, focus loss
+// (fullscreen), or device-lost event immediately hides the native surface and
+// triggers zero-flash WGL OpenGL fallback.
 class D3D11FlipVideoRenderer {
  public:
   D3D11FlipVideoRenderer();
@@ -202,29 +403,52 @@ class D3D11FlipVideoRenderer {
   D3D11FlipVideoRenderer& operator=(const D3D11FlipVideoRenderer&) = delete;
 
   static bool IsFlipModelSupported();
+  static bool IsWindowedFlipSupported();
 
   // UI-thread lifecycle. |parent_hwnd| is a Win32 HWND kept opaque here.
   bool Attach(void* parent_hwnd, std::function<void()> dirty_callback);
   void Detach();
   bool IsAttached() const;
 
+  // Reports the host WGL framebuffer alpha bit depth observed during OpenGL
+  // setup so the DirectComposition transparency probe can evaluate safely.
+  void SetHostWglAlphaBits(int alpha_bits);
+
   bool SetSelectedStream(std::string remote_id);
   void DiscardStream(std::string_view remote_id);
 
   void SetLowLatencyMode(bool enabled);
   void SetDirectScanoutAllowed(bool allowed);
+  void SetWindowedFlipAllowed(
+      bool allowed, const d3d11_flip::WindowedSurfaceRect& video_rect = {});
+  void SetWindowedControlHandleRequired(bool required);
+  void SetWindowedControlHandle(
+      const d3d11_flip::WindowedControlHandleState& handle);
+  void SetWindowMovingOrResizing(bool moving);
+
+  // True only while fullscreen Channel 2 DirectScanout is active.
   bool IsDirectScanoutActive() const;
-  // True while DirectScanout is warming up or actively presenting.
+  // True only while windowed Channel 1 D3D11 Flip presentation is active.
+  bool IsWindowedFlipActive() const;
+  // True while either windowed or fullscreen D3D11 Flip presentation is active.
+  bool IsD3D11PresentationActive() const;
+  d3d11_flip::PresentationMode ActivePresentationMode() const;
+  d3d11_flip::WindowedSurfaceBackend ActiveWindowedBackend() const;
+  // True while any D3D11 Flip mode is warming up or actively presenting.
   bool ShouldAcceptFrames() const;
 
   void UpdateDirectScanoutStatsOverlay(
       const VideoRenderer::DirectScanoutStatsOverlay& overlay);
 
-  // UI-thread synchronization for child HWND visibility/size, fullscreen
-  // SetWindowRgn bypass, layered stats overlay, and device-lost fallback.
-  // Returns true when this call transitioned out of an active/visible
-  // DirectScanout state (including render-thread device-lost self-exit).
+  // UI-thread synchronization for DComp visual / child HWND visibility &
+  // geometry, fullscreen SetWindowRgn bypass, layered stats overlay, and
+  // device-lost fallback. Returns true when this call transitioned out of an
+  // active/visible D3D11 surface state (including render-thread self-exit).
   bool SyncOnUiThread(bool window_visible);
+  bool SyncOnUiThread(
+      bool window_visible,
+      const d3d11_flip::WindowedSurfaceRect& fallback_video_rect,
+      bool window_moving_or_resizing);
   bool HasPendingUiUpdate() const;
 
   // Polls the latest committed outcome and drains unique frames presented on

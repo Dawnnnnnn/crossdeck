@@ -240,6 +240,223 @@ class DisplayDirectScanoutPolicy {
   Clock::time_point top_exit_overlay_until_{};
 };
 
+struct MainWindowedD3D11Input {
+  bool connected = false;
+  bool visible = false;
+  bool waiting_for_peer = false;
+  bool native_video_enabled = false;
+  bool has_frame = false;
+  bool has_status_overlay = false;
+  bool fullscreen_enabled = false;
+  bool fullscreen_transitioning = false;
+  bool platform_fullscreen = false;
+  bool game_mode_enabled = false;
+  bool game_exit_requested = false;
+  bool has_slint_overlay = false;
+  bool control_overlay_active = false;
+  bool stats_visible = false;
+  bool has_slint_cursor = false;
+  bool pointer_in_titlebar_zone = false;
+  bool moving_or_resizing = false;
+};
+
+// Pure gating policy for Windows windowed-mode D3D11 Flip Model presentation.
+// Drops immediately back to WGL on any modal, dropdown, expanded top bar, stats
+// card, titlebar hover, resize/move drag, or Slint software cursor, with
+// symmetric debounce delays before re-entering D3D11 to avoid flicker.
+class MainWindowedD3D11Policy {
+ public:
+  using Clock = std::chrono::steady_clock;
+  static constexpr float kTitlebarHoverMarginPoints = 4.0f;
+  static constexpr auto kControlCollapseClearDelay =
+      std::chrono::milliseconds(200);
+  static constexpr auto kTitlebarLeaveClearDelay =
+      std::chrono::milliseconds(200);
+  static constexpr auto kGameModeHintClearDelay =
+      std::chrono::milliseconds(3600);
+  static constexpr auto kSlintCursorHideDebounce =
+      std::chrono::milliseconds(450);
+
+  void Reset() noexcept {
+    was_control_overlay_active_ = false;
+    control_overlay_cleared_at_ = {};
+    was_titlebar_hover_ = false;
+    titlebar_hover_cleared_at_ = {};
+    was_game_mode_ = false;
+    game_mode_enabled_at_ = {};
+    saw_slint_cursor_ = false;
+    slint_cursor_hidden_at_ = {};
+  }
+
+  void OnGameModeEnabled(Clock::time_point now) noexcept {
+    was_game_mode_ = true;
+    game_mode_enabled_at_ = now;
+    slint_cursor_hidden_at_ = {};
+  }
+
+  void OnGameModeDisabled() noexcept {
+    was_game_mode_ = false;
+    game_mode_enabled_at_ = {};
+    slint_cursor_hidden_at_ = {};
+  }
+
+  bool Evaluate(const MainWindowedD3D11Input& in,
+                Clock::time_point now) noexcept {
+    if (in.control_overlay_active) {
+      was_control_overlay_active_ = true;
+      control_overlay_cleared_at_ = {};
+    } else if (was_control_overlay_active_ &&
+               control_overlay_cleared_at_ == Clock::time_point{}) {
+      control_overlay_cleared_at_ = now;
+    }
+
+    if (in.pointer_in_titlebar_zone) {
+      was_titlebar_hover_ = true;
+      titlebar_hover_cleared_at_ = {};
+    } else if (was_titlebar_hover_ &&
+               titlebar_hover_cleared_at_ == Clock::time_point{}) {
+      titlebar_hover_cleared_at_ = now;
+    }
+
+    if (in.game_mode_enabled) {
+      if (!was_game_mode_) {
+        was_game_mode_ = true;
+        game_mode_enabled_at_ = now;
+      }
+    } else if (was_game_mode_) {
+      was_game_mode_ = false;
+      game_mode_enabled_at_ = {};
+    }
+
+    if (in.has_slint_cursor) {
+      saw_slint_cursor_ = true;
+      slint_cursor_hidden_at_ = {};
+    } else if (saw_slint_cursor_ &&
+               slint_cursor_hidden_at_ == Clock::time_point{}) {
+      slint_cursor_hidden_at_ = now;
+    }
+
+    const bool control_collapse_cleared =
+        !in.control_overlay_active &&
+        (!was_control_overlay_active_ ||
+         (control_overlay_cleared_at_ != Clock::time_point{} &&
+          now - control_overlay_cleared_at_ >= kControlCollapseClearDelay));
+    const bool titlebar_hover_cleared =
+        !in.pointer_in_titlebar_zone &&
+        (!was_titlebar_hover_ ||
+         (titlebar_hover_cleared_at_ != Clock::time_point{} &&
+          now - titlebar_hover_cleared_at_ >= kTitlebarLeaveClearDelay));
+    const bool game_hint_cleared =
+        !in.game_mode_enabled ||
+        (game_mode_enabled_at_ != Clock::time_point{} &&
+         now - game_mode_enabled_at_ >= kGameModeHintClearDelay);
+    const bool slint_cursor_cleared =
+        !in.has_slint_cursor &&
+        (!saw_slint_cursor_ ||
+         (slint_cursor_hidden_at_ != Clock::time_point{} &&
+          now - slint_cursor_hidden_at_ >= kSlintCursorHideDebounce));
+
+    return in.connected &&
+           in.visible &&
+           !in.waiting_for_peer &&
+           in.native_video_enabled &&
+           in.has_frame &&
+           !in.has_status_overlay &&
+           !in.fullscreen_enabled &&
+           !in.fullscreen_transitioning &&
+           !in.platform_fullscreen &&
+           !in.game_exit_requested &&
+           !in.has_slint_overlay &&
+           !in.stats_visible &&
+           !in.moving_or_resizing &&
+           control_collapse_cleared &&
+           titlebar_hover_cleared &&
+           game_hint_cleared &&
+           slint_cursor_cleared;
+  }
+
+ private:
+  bool was_control_overlay_active_ = false;
+  Clock::time_point control_overlay_cleared_at_{};
+  bool was_titlebar_hover_ = false;
+  Clock::time_point titlebar_hover_cleared_at_{};
+  bool was_game_mode_ = false;
+  Clock::time_point game_mode_enabled_at_{};
+  bool saw_slint_cursor_ = false;
+  Clock::time_point slint_cursor_hidden_at_{};
+};
+
+struct DisplayWindowedD3D11Input {
+  bool display_ready = false;
+  bool native_video_enabled = false;
+  bool fullscreen_enabled = false;
+  bool native_fullscreen = false;
+  bool has_slint_cursor = false;
+  bool pointer_in_titlebar_zone = false;
+  bool moving_or_resizing = false;
+};
+
+class DisplayWindowedD3D11Policy {
+ public:
+  using Clock = std::chrono::steady_clock;
+  static constexpr float kTitlebarHoverMarginPoints = 4.0f;
+  static constexpr auto kTitlebarLeaveClearDelay =
+      std::chrono::milliseconds(200);
+  static constexpr auto kSlintCursorHideDebounce =
+      std::chrono::milliseconds(450);
+
+  void Reset() noexcept {
+    was_titlebar_hover_ = false;
+    titlebar_hover_cleared_at_ = {};
+    saw_slint_cursor_ = false;
+    slint_cursor_hidden_at_ = {};
+  }
+
+  bool Evaluate(const DisplayWindowedD3D11Input& in,
+                Clock::time_point now) noexcept {
+    if (in.pointer_in_titlebar_zone) {
+      was_titlebar_hover_ = true;
+      titlebar_hover_cleared_at_ = {};
+    } else if (was_titlebar_hover_ &&
+               titlebar_hover_cleared_at_ == Clock::time_point{}) {
+      titlebar_hover_cleared_at_ = now;
+    }
+
+    if (in.has_slint_cursor) {
+      saw_slint_cursor_ = true;
+      slint_cursor_hidden_at_ = {};
+    } else if (saw_slint_cursor_ &&
+               slint_cursor_hidden_at_ == Clock::time_point{}) {
+      slint_cursor_hidden_at_ = now;
+    }
+
+    const bool titlebar_hover_cleared =
+        !in.pointer_in_titlebar_zone &&
+        (!was_titlebar_hover_ ||
+         (titlebar_hover_cleared_at_ != Clock::time_point{} &&
+          now - titlebar_hover_cleared_at_ >= kTitlebarLeaveClearDelay));
+    const bool slint_cursor_cleared =
+        !in.has_slint_cursor &&
+        (!saw_slint_cursor_ ||
+         (slint_cursor_hidden_at_ != Clock::time_point{} &&
+          now - slint_cursor_hidden_at_ >= kSlintCursorHideDebounce));
+
+    return in.display_ready &&
+           in.native_video_enabled &&
+           !in.fullscreen_enabled &&
+           !in.native_fullscreen &&
+           !in.moving_or_resizing &&
+           titlebar_hover_cleared &&
+           slint_cursor_cleared;
+  }
+
+ private:
+  bool was_titlebar_hover_ = false;
+  Clock::time_point titlebar_hover_cleared_at_{};
+  bool saw_slint_cursor_ = false;
+  Clock::time_point slint_cursor_hidden_at_{};
+};
+
 }  // namespace crossdesk
 
 #endif

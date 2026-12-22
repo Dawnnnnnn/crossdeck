@@ -170,6 +170,9 @@ void ResetHostInfo(HostInfo& info) {
   info.remote_update_silent_capable = false;
   info.remote_update_requires_local_auth = false;
   info.remote_update_current_version[0] = '\0';
+  info.supports_gamepad = false;
+  info.gamepad_max_slots = 0;
+  info.gamepad_driver_status[0] = '\0';
 }
 
 void CopyBoundedUtf8(char* dst, std::size_t capacity, const std::string& src) {
@@ -733,6 +736,42 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"reason", BoundedUtf8String(st.reason, 255)}};
       break;
     }
+    case ControlType::gamepad_state: {
+      const auto& gp = action.gamepad;
+      if (!ValidGamepadState(gp)) return {};
+      object["gamepad_state"] = {
+          {"slot", gp.slot},
+          {"connected", gp.connected},
+          {"sequence", gp.sequence},
+          {"buttons", gp.buttons},
+          {"left_x", gp.left_x},
+          {"left_y", gp.left_y},
+          {"right_x", gp.right_x},
+          {"right_y", gp.right_y},
+          {"left_trigger", gp.left_trigger},
+          {"right_trigger", gp.right_trigger}};
+      break;
+    }
+    case ControlType::gamepad_rumble: {
+      const auto& rb = action.rumble;
+      if (!ValidGamepadRumble(rb)) return {};
+      object["gamepad_rumble"] = {
+          {"slot", rb.slot},
+          {"large_motor", rb.large_motor},
+          {"small_motor", rb.small_motor},
+          {"duration_ms", ClampGamepadRumbleDuration(rb.duration_ms)}};
+      break;
+    }
+    case ControlType::gamepad_host_status: {
+      const auto& st = action.gamepad_status;
+      if (!ValidGamepadHostStatus(st)) return {};
+      object["gamepad_host_status"] = {
+          {"supported", st.supported},
+          {"driver_status", st.driver_status},
+          {"active_slots", st.active_slots},
+          {"reason", BoundedUtf8String(st.reason, kMaxGamepadReasonBytes - 1)}};
+      break;
+    }
     case ControlType::disconnect_lock_request:
     case ControlType::disconnect_lock_result:
       object["request_id"] = action.lock_request_id;
@@ -874,6 +913,22 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
         if (ValidWireVersionString(
                 cur_ver, sizeof(action.i.remote_update_current_version) - 1)) {
           object["host_info"]["remote_update_current_version"] = cur_ver;
+        }
+      }
+      if (action.i.supports_gamepad)
+        object["host_info"]["supports_gamepad"] = true;
+      if (action.i.gamepad_max_slots > 0 &&
+          action.i.gamepad_max_slots <= static_cast<int>(kMaxGamepadSlots))
+        object["host_info"]["gamepad_max_slots"] = action.i.gamepad_max_slots;
+      if (action.i.gamepad_driver_status[0] != '\0') {
+        std::size_t st_len = 0;
+        while (st_len < sizeof(action.i.gamepad_driver_status) &&
+               action.i.gamepad_driver_status[st_len] != '\0') {
+          ++st_len;
+        }
+        const std::string gp_status(action.i.gamepad_driver_status, st_len);
+        if (ValidGamepadDriverStatus(gp_status)) {
+          object["host_info"]["gamepad_driver_status"] = gp_status;
         }
       }
       if (!action.display_resolutions.empty())
@@ -1470,6 +1525,121 @@ bool RemoteAction::FromJson(const std::string& json_string,
         }
         break;
       }
+      case ControlType::gamepad_state: {
+        const auto& gp = object.at("gamepad_state");
+        if (!gp.is_object() || !gp.contains("slot") ||
+            !gp.contains("connected") || !gp.at("connected").is_boolean()) {
+          return false;
+        }
+        int64_t slot = 0;
+        if (!ReadInteger(gp, "slot", 0,
+                         static_cast<int64_t>(kMaxGamepadSlots) - 1, slot)) {
+          return false;
+        }
+        output.gamepad = {};
+        output.gamepad.slot = static_cast<uint8_t>(slot);
+        output.gamepad.connected = gp.at("connected").get<bool>();
+        if (gp.contains("sequence")) {
+          int64_t seq = 0;
+          if (!ReadInteger(gp, "sequence", 0, UINT32_MAX, seq)) return false;
+          output.gamepad.sequence = static_cast<uint32_t>(seq);
+        }
+        if (gp.contains("buttons")) {
+          int64_t buttons = 0;
+          if (!ReadInteger(gp, "buttons", 0, UINT32_MAX, buttons)) return false;
+          output.gamepad.buttons = static_cast<uint32_t>(buttons);
+        }
+        auto read_axis = [&](const char* key, int16_t& dest) -> bool {
+          if (!gp.contains(key)) {
+            dest = 0;
+            return true;
+          }
+          int64_t val = 0;
+          if (!ReadInteger(gp, key, INT16_MIN, INT16_MAX, val)) return false;
+          dest = static_cast<int16_t>(val);
+          return true;
+        };
+        auto read_trigger = [&](const char* key, uint8_t& dest) -> bool {
+          if (!gp.contains(key)) {
+            dest = 0;
+            return true;
+          }
+          int64_t val = 0;
+          if (!ReadInteger(gp, key, 0, UINT8_MAX, val)) return false;
+          dest = static_cast<uint8_t>(val);
+          return true;
+        };
+        if (!read_axis("left_x", output.gamepad.left_x) ||
+            !read_axis("left_y", output.gamepad.left_y) ||
+            !read_axis("right_x", output.gamepad.right_x) ||
+            !read_axis("right_y", output.gamepad.right_y) ||
+            !read_trigger("left_trigger", output.gamepad.left_trigger) ||
+            !read_trigger("right_trigger", output.gamepad.right_trigger)) {
+          return false;
+        }
+        break;
+      }
+      case ControlType::gamepad_rumble: {
+        const auto& rb = object.at("gamepad_rumble");
+        if (!rb.is_object() || !rb.contains("slot") ||
+            !rb.contains("large_motor") || !rb.contains("small_motor")) {
+          return false;
+        }
+        int64_t slot = 0;
+        int64_t large = 0;
+        int64_t small = 0;
+        if (!ReadInteger(rb, "slot", 0,
+                         static_cast<int64_t>(kMaxGamepadSlots) - 1, slot) ||
+            !ReadInteger(rb, "large_motor", 0, UINT8_MAX, large) ||
+            !ReadInteger(rb, "small_motor", 0, UINT8_MAX, small)) {
+          return false;
+        }
+        int64_t duration = 0;
+        if (rb.contains("duration_ms")) {
+          if (!ReadInteger(rb, "duration_ms", 0, UINT16_MAX, duration)) {
+            return false;
+          }
+        }
+        output.rumble = {};
+        output.rumble.slot = static_cast<uint8_t>(slot);
+        output.rumble.large_motor = static_cast<uint8_t>(large);
+        output.rumble.small_motor = static_cast<uint8_t>(small);
+        output.rumble.duration_ms =
+            ClampGamepadRumbleDuration(static_cast<uint32_t>(duration));
+        break;
+      }
+      case ControlType::gamepad_host_status: {
+        const auto& st = object.at("gamepad_host_status");
+        if (!st.is_object() || !st.contains("supported") ||
+            !st.at("supported").is_boolean()) {
+          return false;
+        }
+        output.gamepad_status = {};
+        output.gamepad_status.supported = st.at("supported").get<bool>();
+        if (st.contains("driver_status")) {
+          if (!st.at("driver_status").is_string()) return false;
+          const auto& drv = st.at("driver_status").get_ref<const std::string&>();
+          if (!ValidGamepadDriverStatus(drv)) return false;
+          output.gamepad_status.driver_status = drv;
+        }
+        if (st.contains("active_slots")) {
+          int64_t mask = 0;
+          if (!ReadInteger(st, "active_slots", 0,
+                           static_cast<int64_t>(kGamepadActiveSlotsMask),
+                           mask)) {
+            return false;
+          }
+          output.gamepad_status.active_slots = static_cast<uint8_t>(mask);
+        }
+        if (st.contains("reason")) {
+          if (!st.at("reason").is_string()) return false;
+          const auto& reason = st.at("reason").get_ref<const std::string&>();
+          if (reason.size() > 4096) return false;
+          output.gamepad_status.reason =
+              BoundedUtf8String(reason, kMaxGamepadReasonBytes - 1);
+        }
+        break;
+      }
       case ControlType::disconnect_lock_request:
       case ControlType::disconnect_lock_result: {
         int64_t id;
@@ -1699,6 +1869,30 @@ bool RemoteAction::FromJson(const std::string& json_string,
                   version, sizeof(output.i.remote_update_current_version) - 1)) {
             std::memcpy(output.i.remote_update_current_version, version.c_str(),
                         version.size() + 1);
+          }
+        }
+        output.i.supports_gamepad =
+            host_info_object.value("supports_gamepad", json{}) == true;
+        if (const auto gp_slots = host_info_object.find("gamepad_max_slots");
+            gp_slots != host_info_object.end() && gp_slots->is_number_integer()) {
+          const bool ok_unsigned =
+              !gp_slots->is_number_unsigned() ||
+              gp_slots->get<uint64_t>() <=
+                  static_cast<uint64_t>(kMaxGamepadSlots);
+          if (ok_unsigned) {
+            const int64_t slots = gp_slots->get<int64_t>();
+            if (slots >= 0 && slots <= static_cast<int64_t>(kMaxGamepadSlots)) {
+              output.i.gamepad_max_slots = static_cast<int>(slots);
+            }
+          }
+        }
+        if (const auto gp_drv = host_info_object.find("gamepad_driver_status");
+            gp_drv != host_info_object.end() && gp_drv->is_string()) {
+          const auto& status = gp_drv->get_ref<const std::string&>();
+          if (ValidGamepadDriverStatus(status) &&
+              status.size() < sizeof(output.i.gamepad_driver_status)) {
+            std::memcpy(output.i.gamepad_driver_status, status.c_str(),
+                        status.size() + 1);
           }
         }
         const std::string host_name =

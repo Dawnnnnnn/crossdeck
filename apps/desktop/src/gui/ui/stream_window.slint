@@ -60,6 +60,8 @@ export global StreamStrings {
     in-out property <string> game-mouse-sensitivity: "Game mouse sensitivity";
     in-out property <string> game-mouse-always-lock: "Always lock game mouse";
     in-out property <string> game-mouse-always-lock-hint: "Keep relative mouse lock active at all times (for games with custom cursors); off auto-switches by remote cursor visibility.";
+    in-out property <string> gamepad-passthrough: "Gamepad passthrough";
+    in-out property <string> gamepad-rumble: "Gamepad vibration feedback";
     in-out property <string> wheel-sensitivity: "Scroll sensitivity";
     in-out property <string> keyboard: "Keyboard";
     in-out property <string> invert-wheel: "Reverse scroll direction";
@@ -1417,6 +1419,15 @@ export component StreamWindow inherits Window {
     in property <bool> game-mode-enabled;
     in-out property <bool> game-mouse-always-lock: false;
     callback save-game-mouse-always-lock(bool);
+    in property <bool> gamepad-passthrough-available: true;
+    in-out property <bool> gamepad-passthrough-enabled: true;
+    in property <bool> gamepad-rumble-available: true;
+    in-out property <bool> gamepad-rumble-enabled: true;
+    in property <string> gamepad-connected-text: "";
+    in property <string> gamepad-status-hint: "";
+    in property <bool> gamepad-status-warning: false;
+    callback save-gamepad-passthrough(bool);
+    callback save-gamepad-rumble(bool);
     in-out property <int> game-hud-style: 1;
     callback game-hud-style-changed(int);
     in property <bool> direct-scanout-active: false;
@@ -1848,8 +1859,10 @@ export component StreamWindow inherits Window {
         + (root.remote-update-action-visible ? StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing : 0px)
         + (root.remote-update-action-visible && root.remote-update-progress >= 0 ? 10px + StreamSettingsStyle.row-spacing : 0px)
         + (root.remote-update-action-visible && root.remote-update-status-text != "" ? 42px + StreamSettingsStyle.row-spacing : 0px)
-        + (root.global-keyboard-hook-visible ? 5 : 4) * (28px + StreamSettingsStyle.row-spacing)
+        + (root.global-keyboard-hook-visible ? 7 : 6) * (28px + StreamSettingsStyle.row-spacing)
         + 46px + StreamSettingsStyle.row-spacing
+        + (root.gamepad-connected-text != "" ? 20px + StreamSettingsStyle.row-spacing : 0px)
+        + (root.gamepad-status-hint != "" ? 72px + StreamSettingsStyle.row-spacing : 0px)
         + (root.auto-match-resolution-feedback != "" ? 42px + StreamSettingsStyle.row-spacing : 0px)
         + (root.true-color-444-feedback != "" ? 40px + StreamSettingsStyle.row-spacing : 0px)
         + (root.video-settings-enabled && root.video-settings-feedback == "" ? 0px : 38px)
@@ -1885,6 +1898,16 @@ export component StreamWindow inherits Window {
         || root.control-dragging || root.control-drag-pending
         || logo-button.has-hover
         || root.hovered-control.text != "";
+    out property <length> control-handle-x: control.x + logo-button.x;
+    out property <length> control-handle-y: root.video-area-top + control.y + logo-button.y;
+    out property <length> control-handle-size: root.control-toolbar-height;
+    out property <bool> control-handle-docked-left: root.control-docked-left;
+    out property <bool> control-handle-idle: root.control-idle;
+    out property <float> control-handle-opacity: control.opacity;
+    out property <bool> control-handle-visible: control.visible && !root.control-visual-expanded;
+    callback presentation-overlay-changed();
+    changed control-overlay-active => { root.presentation-overlay-changed(); }
+    changed local-input-active => { root.presentation-overlay-changed(); }
     changed control-menu-open => {
         root.keyboard-focus-changed(!root.control-menu-open && !root.modal-visible && input-focus.has-focus);
     }
@@ -3816,6 +3839,26 @@ export component StreamWindow inherits Window {
                             label: StreamStrings.invert-wheel;
                             checked <=> root.invert-wheel;
                             toggled(enabled) => { root.save-invert-wheel(enabled); }
+                        }
+                        StreamToggleRow {
+                            label: StreamStrings.gamepad-passthrough;
+                            enabled: root.gamepad-passthrough-available;
+                            checked <=> root.gamepad-passthrough-enabled;
+                            toggled(enabled) => { root.save-gamepad-passthrough(enabled); }
+                        }
+                        StreamToggleRow {
+                            label: StreamStrings.gamepad-rumble;
+                            enabled: root.gamepad-passthrough-available && root.gamepad-passthrough-enabled && root.gamepad-rumble-available;
+                            checked <=> root.gamepad-rumble-enabled;
+                            toggled(enabled) => { root.save-gamepad-rumble(enabled); }
+                        }
+                        if root.gamepad-connected-text != "": Text {
+                            text: root.gamepad-connected-text; wrap: word-wrap;
+                            color: UiTheme.secondary-text(#5c626c); font-size: 11px;
+                        }
+                        if root.gamepad-status-hint != "": Text {
+                            text: root.gamepad-status-hint; wrap: word-wrap;
+                            color: root.gamepad-status-warning ? UiTheme.danger-text : UiTheme.disabled-text; font-size: 11px;
                         }
                         VideoSettingRow {
                             label: StreamStrings.game-hud-label;

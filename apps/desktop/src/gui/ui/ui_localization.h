@@ -480,6 +480,10 @@ inline int ApplyStreamWindowStrings(
   strings.set_game_mouse_always_lock_hint(Text(localization::Literal(
       "开启后全程使用相对锁定（适合自绘指针的游戏）；关闭则按远端指针显隐智能切换。",
       language)));
+  strings.set_gamepad_passthrough(
+      Text(localization::Literal("游戏手柄透传", language)));
+  strings.set_gamepad_rumble(
+      Text(localization::Literal("手柄震动反馈", language)));
   strings.set_wheel_sensitivity(Text(localization::wheel_sensitivity[language]));
   strings.set_true_color_444(
       Text(localization::Literal("真彩模式 (4:4:4)", language)));

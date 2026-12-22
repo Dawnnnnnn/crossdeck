@@ -1013,6 +1013,19 @@ nlohmann::json GuiRuntime::BuildHostInformation(bool advertise_trust,
                 update_caps.current_version.c_str(),
                 update_caps.current_version.size() + 1);
   }
+  const auto gamepad_caps = gamepad_host_.QueryHostCapability();
+  action.i.supports_gamepad = gamepad_caps.supported;
+  action.i.gamepad_max_slots =
+      (std::max)(0, (std::min)(static_cast<int>(kMaxGamepadSlots),
+                               gamepad_caps.max_slots));
+  action.i.gamepad_driver_status[0] = '\0';
+  if (!gamepad_caps.driver_status.empty() &&
+      gamepad_caps.driver_status.size() <
+          sizeof(action.i.gamepad_driver_status)) {
+    std::memcpy(action.i.gamepad_driver_status,
+                gamepad_caps.driver_status.c_str(),
+                gamepad_caps.driver_status.size() + 1);
+  }
   for (std::size_t i = 0; i < action.i.display_num; ++i)
     LOG_INFO("Local display [{}:{}] {}x{}", i + 1, action.i.display_list[i],
              action.i.right[i] - action.i.left[i], action.i.bottom[i] - action.i.top[i]);

@@ -459,6 +459,12 @@ struct OpenGlVideoRenderer::Impl {
   D3D11OpenGlVideo d3d_video;
   std::unique_ptr<D3D11FlipVideoRenderer> d3d11_flip;
   bool d3d11_synced_active = false;
+  bool d3d11_fullscreen_allowed = false;
+  bool d3d11_windowed_allowed = false;
+  bool d3d11_control_handle_required = false;
+  d3d11_flip::WindowedSurfaceRect d3d11_windowed_rect{};
+  d3d11_flip::WindowedControlHandleState d3d11_control_handle{};
+  int wgl_alpha_bits = 0;
   std::atomic<bool> d3d11_stored_unrendered_frame{false};
   GLuint displayed_d3d_texture = 0;
   std::atomic<bool> d3d_cpu_fallback{false};
@@ -1518,6 +1524,19 @@ void main() {
     LOG_INFO("Using NV12 readback for D3D11 frames on AMD OpenGL ({})",
              renderer ? renderer : "unknown");
   }
+  int wgl_alpha_bits = 0;
+  if (const HDC dc = wglGetCurrentDC()) {
+    const int pixel_format = GetPixelFormat(dc);
+    PIXELFORMATDESCRIPTOR pfd{};
+    if (pixel_format > 0 &&
+        DescribePixelFormat(dc, pixel_format, sizeof(pfd), &pfd) > 0) {
+      wgl_alpha_bits = static_cast<int>(pfd.cAlphaBits);
+    }
+  }
+  impl_->wgl_alpha_bits = wgl_alpha_bits;
+  if (impl_->d3d11_flip) {
+    impl_->d3d11_flip->SetHostWglAlphaBits(wgl_alpha_bits);
+  }
 #endif
   impl_->ready.store(true, std::memory_order_release);
   GLint profile = 0;
@@ -1539,17 +1558,50 @@ void OpenGlVideoRenderer::SetWindowMoving(bool moving) {
   // rendered since the move message, so only change our own current window.
   impl_->window_moving = moving;
   impl_->ApplySwapInterval();
+  if (impl_->d3d11_flip) {
+    const bool was_active =
+        impl_->d3d11_synced_active ||
+        impl_->d3d11_flip->IsD3D11PresentationActive();
+    // Promote the retained frame BEFORE hiding the native surface so any
+    // immediate GL redraw sees the latest frame with zero stale/black gap.
+    if (moving &&
+        (was_active ||
+         impl_->d3d11_stored_unrendered_frame.load(std::memory_order_acquire))) {
+      impl_->PromoteLatestSlotForGlRedraw();
+    }
+    impl_->d3d11_flip->SetWindowMovingOrResizing(moving);
+    const bool now_active = impl_->d3d11_flip->IsD3D11PresentationActive();
+    const bool exited =
+        (was_active && !now_active) ||
+        (!now_active &&
+         impl_->d3d11_stored_unrendered_frame.load(std::memory_order_acquire));
+    impl_->d3d11_synced_active = now_active;
+    if (exited) {
+      impl_->PromoteLatestSlotForGlRedraw();
+    }
+  }
 }
 
 void OpenGlVideoRenderer::SetDirectScanoutAllowed(bool allowed) {
   if (!impl_->d3d11_flip) return;
   const bool was_active =
-      impl_->d3d11_synced_active || impl_->d3d11_flip->IsDirectScanoutActive();
-  if (allowed) {
+      impl_->d3d11_synced_active ||
+      impl_->d3d11_flip->IsD3D11PresentationActive();
+  const bool rising_edge = allowed && !impl_->d3d11_fullscreen_allowed;
+  const bool state_changed = (allowed != impl_->d3d11_fullscreen_allowed);
+  impl_->d3d11_fullscreen_allowed = allowed;
+  if (rising_edge) {
     impl_->SeedD3D11FlipFromLatestSlot();
   }
-  impl_->d3d11_flip->SetDirectScanoutAllowed(allowed);
-  const bool now_active = impl_->d3d11_flip->IsDirectScanoutActive();
+  if (!allowed && state_changed &&
+      (was_active ||
+       impl_->d3d11_stored_unrendered_frame.load(std::memory_order_acquire))) {
+    impl_->PromoteLatestSlotForGlRedraw();
+  }
+  if (state_changed) {
+    impl_->d3d11_flip->SetDirectScanoutAllowed(allowed);
+  }
+  const bool now_active = impl_->d3d11_flip->IsD3D11PresentationActive();
   const bool exited =
       (was_active && !now_active) ||
       (!now_active &&
@@ -1562,6 +1614,102 @@ void OpenGlVideoRenderer::SetDirectScanoutAllowed(bool allowed) {
 
 bool OpenGlVideoRenderer::IsDirectScanoutActive() const {
   return impl_->d3d11_flip && impl_->d3d11_flip->IsDirectScanoutActive();
+}
+
+void OpenGlVideoRenderer::SetWindowedD3D11Allowed(bool allowed, int x, int y,
+                                                  int width, int height,
+                                                  int corner_radius) {
+  if (!impl_->d3d11_flip) return;
+  const bool was_active =
+      impl_->d3d11_synced_active ||
+      impl_->d3d11_flip->IsD3D11PresentationActive();
+  const d3d11_flip::WindowedSurfaceRect rect{x, y, width, height,
+                                             corner_radius};
+  const bool rising_edge = allowed && !impl_->d3d11_windowed_allowed;
+  const bool state_changed =
+      (allowed != impl_->d3d11_windowed_allowed) ||
+      (allowed && rect != impl_->d3d11_windowed_rect);
+  impl_->d3d11_windowed_allowed = allowed;
+  impl_->d3d11_windowed_rect = allowed ? rect : d3d11_flip::WindowedSurfaceRect{};
+  if (rising_edge) {
+    impl_->SeedD3D11FlipFromLatestSlot();
+  }
+  if (!allowed && state_changed &&
+      (was_active ||
+       impl_->d3d11_stored_unrendered_frame.load(std::memory_order_acquire))) {
+    impl_->PromoteLatestSlotForGlRedraw();
+  }
+  if (state_changed) {
+    impl_->d3d11_flip->SetWindowedFlipAllowed(allowed, rect);
+  }
+  const bool now_active = impl_->d3d11_flip->IsD3D11PresentationActive();
+  const bool exited =
+      (was_active && !now_active) ||
+      (!now_active &&
+       impl_->d3d11_stored_unrendered_frame.load(std::memory_order_acquire));
+  impl_->d3d11_synced_active = now_active;
+  if (exited) {
+    impl_->PromoteLatestSlotForGlRedraw();
+  }
+}
+
+void OpenGlVideoRenderer::SetWindowedControlHandleRequired(bool required) {
+  impl_->d3d11_control_handle_required = required;
+  if (!impl_->d3d11_flip) return;
+  const bool was_active =
+      impl_->d3d11_synced_active ||
+      impl_->d3d11_flip->IsD3D11PresentationActive();
+  if (required && !impl_->d3d11_control_handle.IsValid() &&
+      (was_active ||
+       impl_->d3d11_stored_unrendered_frame.load(std::memory_order_acquire))) {
+    impl_->PromoteLatestSlotForGlRedraw();
+  }
+  impl_->d3d11_flip->SetWindowedControlHandleRequired(required);
+  const bool now_active = impl_->d3d11_flip->IsD3D11PresentationActive();
+  const bool exited =
+      (was_active && !now_active) ||
+      (!now_active &&
+       impl_->d3d11_stored_unrendered_frame.load(std::memory_order_acquire));
+  impl_->d3d11_synced_active = now_active;
+  if (exited) {
+    impl_->PromoteLatestSlotForGlRedraw();
+  }
+}
+
+void OpenGlVideoRenderer::SetWindowedControlHandle(bool visible, int x, int y,
+                                                   int size, bool docked_left,
+                                                   bool idle, float opacity) {
+  const d3d11_flip::WindowedControlHandleState handle{
+      visible, x, y, size, docked_left, idle, opacity};
+  const bool changed = (impl_->d3d11_control_handle != handle);
+  impl_->d3d11_control_handle = handle;
+  if (!impl_->d3d11_flip || !changed) return;
+  const bool was_active =
+      impl_->d3d11_synced_active ||
+      impl_->d3d11_flip->IsD3D11PresentationActive();
+  if (!handle.IsValid() && impl_->d3d11_control_handle_required &&
+      (was_active ||
+       impl_->d3d11_stored_unrendered_frame.load(std::memory_order_acquire))) {
+    impl_->PromoteLatestSlotForGlRedraw();
+  }
+  impl_->d3d11_flip->SetWindowedControlHandle(handle);
+  const bool now_active = impl_->d3d11_flip->IsD3D11PresentationActive();
+  const bool exited =
+      (was_active && !now_active) ||
+      (!now_active &&
+       impl_->d3d11_stored_unrendered_frame.load(std::memory_order_acquire));
+  impl_->d3d11_synced_active = now_active;
+  if (exited) {
+    impl_->PromoteLatestSlotForGlRedraw();
+  }
+}
+
+bool OpenGlVideoRenderer::IsWindowedD3D11Active() const {
+  return impl_->d3d11_flip && impl_->d3d11_flip->IsWindowedFlipActive();
+}
+
+bool OpenGlVideoRenderer::IsD3D11PresentationActive() const {
+  return impl_->d3d11_flip && impl_->d3d11_flip->IsD3D11PresentationActive();
 }
 
 void OpenGlVideoRenderer::UpdateDirectScanoutStatsOverlay(
@@ -1579,6 +1727,10 @@ bool OpenGlVideoRenderer::AttachDirectScanoutHost(
   if (!impl_->d3d11_flip) {
     impl_->d3d11_flip = std::make_unique<D3D11FlipVideoRenderer>();
   }
+  impl_->d3d11_flip->SetHostWglAlphaBits(impl_->wgl_alpha_bits);
+  impl_->d3d11_flip->SetWindowedControlHandleRequired(
+      impl_->d3d11_control_handle_required);
+  impl_->d3d11_flip->SetWindowedControlHandle(impl_->d3d11_control_handle);
   const bool attached_now =
       impl_->d3d11_flip->Attach(hwnd, std::move(dirty_callback));
   std::string current_stream;
@@ -1597,20 +1749,47 @@ bool OpenGlVideoRenderer::AttachDirectScanoutHost(
 void OpenGlVideoRenderer::DetachDirectScanoutHost() {
   if (impl_->d3d11_flip) {
     const bool was_active =
-        impl_->d3d11_synced_active || impl_->d3d11_flip->IsDirectScanoutActive();
-    impl_->d3d11_flip->Detach();
-    impl_->d3d11_synced_active = false;
+        impl_->d3d11_synced_active ||
+        impl_->d3d11_flip->IsD3D11PresentationActive();
     if (was_active ||
         impl_->d3d11_stored_unrendered_frame.load(std::memory_order_acquire)) {
+      impl_->PromoteLatestSlotForGlRedraw();
+    }
+    impl_->d3d11_flip->Detach();
+    impl_->d3d11_synced_active = false;
+    impl_->d3d11_fullscreen_allowed = false;
+    impl_->d3d11_windowed_allowed = false;
+    impl_->d3d11_windowed_rect = {};
+    impl_->d3d11_control_handle = {};
+    if (impl_->d3d11_stored_unrendered_frame.load(std::memory_order_acquire)) {
       impl_->PromoteLatestSlotForGlRedraw();
     }
   }
 }
 
 void OpenGlVideoRenderer::SyncDirectScanoutUi(bool window_visible) {
+  SyncDirectScanoutUi(window_visible, 0, 0, 0, 0, 0, false);
+}
+
+void OpenGlVideoRenderer::SyncDirectScanoutUi(
+    bool window_visible, int fallback_video_x, int fallback_video_y,
+    int fallback_video_width, int fallback_video_height, int corner_radius,
+    bool window_moving_or_resizing) {
   if (!impl_->d3d11_flip) return;
-  const bool exited_ui = impl_->d3d11_flip->SyncOnUiThread(window_visible);
-  const bool now_active = impl_->d3d11_flip->IsDirectScanoutActive();
+  const bool was_active =
+      impl_->d3d11_synced_active ||
+      impl_->d3d11_flip->IsD3D11PresentationActive();
+  if ((!window_visible || window_moving_or_resizing) &&
+      (was_active ||
+       impl_->d3d11_stored_unrendered_frame.load(std::memory_order_acquire))) {
+    impl_->PromoteLatestSlotForGlRedraw();
+  }
+  const d3d11_flip::WindowedSurfaceRect fallback_rect{
+      fallback_video_x, fallback_video_y, fallback_video_width,
+      fallback_video_height, corner_radius};
+  const bool exited_ui = impl_->d3d11_flip->SyncOnUiThread(
+      window_visible, fallback_rect, window_moving_or_resizing);
+  const bool now_active = impl_->d3d11_flip->IsD3D11PresentationActive();
   const bool transitioned_out =
       exited_ui ||
       (impl_->d3d11_synced_active && !now_active) ||
@@ -1634,6 +1813,58 @@ VideoRenderer::RenderOutcome OpenGlVideoRenderer::PollDirectScanoutOutcome(
   }
   return impl_->d3d11_flip->PollOutcome(presented_frames);
 }
+
+void OpenGlVideoRenderer::ClearForExternalVideoUnderlay(int target_width,
+                                                        int target_height,
+                                                        int top_inset_pixels) {
+  if (!IsReady() || target_width <= 0 || target_height <= 0) return;
+  const bool full_transparent_dcomp =
+      impl_->d3d11_flip &&
+      impl_->d3d11_flip->ActiveWindowedBackend() ==
+          d3d11_flip::WindowedSurfaceBackend::DirectComposition;
+
+  d3d11_flip::ScissorRect strip{};
+  if (!full_transparent_dcomp) {
+    strip = d3d11_flip::ComputeOpenGlTopStripScissor(
+        target_width, target_height, top_inset_pixels);
+    if (!strip.IsValid()) {
+      // No titlebar band to clear; preserve the underlying WGL video buffer so
+      // hiding ChildHwndFlip never exposes a cleared black frame.
+      return;
+    }
+  }
+
+  GLint previous_viewport[4] = {};
+  GLint previous_scissor_box[4] = {};
+  GLfloat previous_clear_color[4] = {};
+  GLboolean previous_color_mask[4] = {};
+  glGetIntegerv(GL_VIEWPORT, previous_viewport);
+  glGetIntegerv(GL_SCISSOR_BOX, previous_scissor_box);
+  glGetFloatv(GL_COLOR_CLEAR_VALUE, previous_clear_color);
+  glGetBooleanv(GL_COLOR_WRITEMASK, previous_color_mask);
+  const bool scissor_enabled = IsEnabled(GL_SCISSOR_TEST);
+
+  if (full_transparent_dcomp) {
+    glDisable(GL_SCISSOR_TEST);
+  } else {
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(strip.x, strip.y, strip.width, strip.height);
+  }
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  glViewport(0, 0, target_width, target_height);
+  glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+  glClear(GL_COLOR_BUFFER_BIT);
+
+  glViewport(previous_viewport[0], previous_viewport[1], previous_viewport[2],
+             previous_viewport[3]);
+  glScissor(previous_scissor_box[0], previous_scissor_box[1],
+            previous_scissor_box[2], previous_scissor_box[3]);
+  glClearColor(previous_clear_color[0], previous_clear_color[1],
+               previous_clear_color[2], previous_clear_color[3]);
+  glColorMask(previous_color_mask[0], previous_color_mask[1],
+              previous_color_mask[2], previous_color_mask[3]);
+  RestoreCapability(GL_SCISSOR_TEST, scissor_enabled);
+}
 #endif
 
 void OpenGlVideoRenderer::SetLowLatencyMode(bool enabled) {
@@ -1652,8 +1883,14 @@ void OpenGlVideoRenderer::Teardown() {
 #if defined(_WIN32)
   if (impl_->d3d11_flip) {
     impl_->d3d11_flip->SetDirectScanoutAllowed(false);
+    impl_->d3d11_flip->SetWindowedFlipAllowed(false);
   }
   impl_->d3d11_synced_active = false;
+  impl_->d3d11_fullscreen_allowed = false;
+  impl_->d3d11_windowed_allowed = false;
+  impl_->d3d11_windowed_rect = {};
+  impl_->d3d11_control_handle = {};
+  impl_->wgl_alpha_bits = 0;
   impl_->d3d11_stored_unrendered_frame.store(false, std::memory_order_release);
   impl_->window_moving = false;
   impl_->ApplySwapInterval(/*force_restore=*/true);
@@ -1717,7 +1954,7 @@ void OpenGlVideoRenderer::TrimIdleUploads() {
 
 bool OpenGlVideoRenderer::HasPendingFrame(std::string_view remote_id) const {
 #if defined(_WIN32)
-  if (IsDirectScanoutActive()) {
+  if (IsD3D11PresentationActive()) {
     return false;
   }
 #endif
@@ -1825,7 +2062,7 @@ OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNv12Internal(
   const bool d3d_accept =
       impl_->d3d11_flip && impl_->d3d11_flip->ShouldAcceptFrames();
   const bool d3d_active =
-      d3d_accept && impl_->d3d11_flip->IsDirectScanoutActive();
+      d3d_accept && impl_->d3d11_flip->IsD3D11PresentationActive();
   if (d3d_accept) {
     impl_->d3d11_flip->SubmitNv12(remote_id, data, size, width, height, live,
                                   color, timing);
@@ -1881,7 +2118,7 @@ OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNativeFrame(
   const bool d3d_accept =
       impl_->d3d11_flip && impl_->d3d11_flip->ShouldAcceptFrames();
   const bool d3d_active =
-      d3d_accept && impl_->d3d11_flip->IsDirectScanoutActive();
+      d3d_accept && impl_->d3d11_flip->IsD3D11PresentationActive();
   if (!native &&
       (frame.type == MiniRtcNativeVideoFrameD3D11Ayuv444 ||
        frame.type == MiniRtcNativeVideoFrameD3D11Nv12) &&

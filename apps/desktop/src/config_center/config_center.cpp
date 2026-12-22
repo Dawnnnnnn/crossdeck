@@ -503,6 +503,10 @@ int ConfigCenter::Load(LoadMode mode) {
       ini_->GetBoolValue(section_, "auto_match_resolution", false));
   allow_remote_update_.store(
       ini_->GetBoolValue(section_, "allow_remote_update", true));
+  gamepad_passthrough_enabled_.store(
+      ini_->GetBoolValue(section_, "gamepad_passthrough_enabled", true));
+  gamepad_rumble_enabled_.store(
+      ini_->GetBoolValue(section_, "gamepad_rumble_enabled", true));
 
   const char* file_transfer_save_path_value =
       ini_->GetValue(section_, "file_transfer_save_path", nullptr);
@@ -698,6 +702,10 @@ int ConfigCenter::Save() {
                      auto_match_resolution_.load());
   ini_->SetBoolValue(section_, "allow_remote_update",
                      allow_remote_update_.load());
+  ini_->SetBoolValue(section_, "gamepad_passthrough_enabled",
+                     gamepad_passthrough_enabled_.load());
+  ini_->SetBoolValue(section_, "gamepad_rumble_enabled",
+                     gamepad_rumble_enabled_.load());
 
   ini_->SetValue(section_, "file_transfer_save_path",
                 file_transfer_save_path_.c_str());
@@ -1647,6 +1655,24 @@ int ConfigCenter::SetAllowRemoteUpdate(bool enabled) {
     return -1;
   }
   allow_remote_update_.store(enabled);
+  return 0;
+}
+
+int ConfigCenter::SetGamepadPassthroughEnabled(bool enabled) {
+  if (gamepad_passthrough_enabled_.load() == enabled) return 0;
+  if (StoreValues({{"gamepad_passthrough_enabled", enabled ? "true" : "false"}}) != 0) {
+    return -1;
+  }
+  gamepad_passthrough_enabled_.store(enabled);
+  return 0;
+}
+
+int ConfigCenter::SetGamepadRumbleEnabled(bool enabled) {
+  if (gamepad_rumble_enabled_.load() == enabled) return 0;
+  if (StoreValues({{"gamepad_rumble_enabled", enabled ? "true" : "false"}}) != 0) {
+    return -1;
+  }
+  gamepad_rumble_enabled_.store(enabled);
   return 0;
 }
 

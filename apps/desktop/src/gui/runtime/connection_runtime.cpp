@@ -403,6 +403,7 @@ void GuiRuntime::HandlePresenceProbeTimeout() {
 
 void GuiRuntime::HandleServerControllerDisconnected(
     const std::string& remote_id, const char* reason) {
+  gamepad_host_.OnControllerDisconnected(remote_id);
   port_forward_.RemoveHostSession(remote_id, /*async_stop=*/true);
   if (auto events = ControllerEvents(remote_id)) {
     events->ClipboardText().Forget(remote_id);
@@ -516,6 +517,7 @@ void GuiRuntime::HandleServerControllerDisconnected(
 
   LOG_INFO("Last remote controller disconnected; recovering privacy, reason={}",
            reason ? reason : "unknown");
+  gamepad_host_.ResetAll();
   is_server_mode_ = false;
   // Direct sends hold a callback lease. SessionManager::Dispose drains it
   // off the UI thread before destroying the peer.
@@ -996,6 +998,7 @@ void GuiRuntime::CloseAllRemoteSessions() {
 }
 
 void GuiRuntime::HandleSessionCleanup() {
+  TickGamepadHost();
   transfers_.Poll();
   PollIdPeerCloses();
   auto completed = [](auto& task) {

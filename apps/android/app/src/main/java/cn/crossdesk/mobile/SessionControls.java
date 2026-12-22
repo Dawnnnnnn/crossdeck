@@ -194,6 +194,7 @@ final class SessionControls extends FrameLayout {
     private static final int REMOTE_FILES = 21;
     private static final int HOST_AUDIO = 22;
     boolean gameModeActive() { return gameActive; }
+    boolean isEditingGameControls() { return gamePad != null && gamePad.isEditing(); }
     boolean toggleGameMouse() {
         return gameActive && gamePad.toggleGameMouse();
     }
@@ -423,6 +424,7 @@ final class SessionControls extends FrameLayout {
         updateOrbIdleTimer();
     }
     private void openMenu(String page){
+        actions.releasePhysicalKeys();
         cancelMouseInput();
         closeMenu(false);menuPage=page;
         shield=new View(getContext());

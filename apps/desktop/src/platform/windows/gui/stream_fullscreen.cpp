@@ -104,7 +104,7 @@ bool WindowsStreamFullscreen::SyncFullscreenRegionForDirectScanout(
     bool was_clipped = false;
     bool covers_monitor = false;
     MONITORINFO monitor{};
-  monitor.cbSize = sizeof(monitor);
+    monitor.cbSize = sizeof(monitor);
     RECT current{};
     if (IsWindow(window) && !IsIconic(window) &&
         GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
@@ -170,6 +170,7 @@ bool WindowsStreamFullscreen::Update(HWND window, bool fullscreen,
   if (window != clipped_window_) clipped_window_ = nullptr;
   if (!window) return false;
   if (!fullscreen) {
+    SetDirectScanoutBypass(window, false);
     if (clipped_window_ || HasWindowRegion(window)) {
       SetWindowRgn(window, nullptr, TRUE);
       clipped_window_ = nullptr;

@@ -112,6 +112,14 @@ final class BackgroundSession implements NativeSession.Listener {
         RemoteSessionService.refresh(this);
         if (view != null) view.portForwardChanged();
     }
+    @Override public void gamepadRumble(int slot, int largeMotor, int smallMotor, int durationMs) {
+        if (view != null && !background) {
+            view.gamepadRumble(slot, largeMotor, smallMotor, durationMs);
+        }
+    }
+    @Override public void gamepadHostStatusChanged() {
+        if (view != null) view.gamepadHostStatusChanged();
+    }
     @Override public void presence(JSONObject message) { if (view != null) view.presence(message); }
     @Override public void announcement(JSONObject message) { if (view != null) view.announcement(message); }
     @Override public void announcementFailed(String id) { if (view != null) view.announcementFailed(id); }

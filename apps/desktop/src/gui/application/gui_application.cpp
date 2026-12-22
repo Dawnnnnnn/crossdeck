@@ -1554,6 +1554,7 @@ struct GuiApplication::StreamView {
   int dpi_last_queried_display = -1;
   bool remote_update_toast_dismissed = false;
   RemoteUpdateStage remote_update_toast_stage = RemoteUpdateStage::idle;
+  bool gamepad_save_failed = false;
   struct DisplayWindow {
     explicit DisplayWindow(std::shared_ptr<gui_detail::DisplayWindowFrame> frame)
         : frame(std::move(frame)), presenter(this->frame->renderer, this->frame->stream) {
@@ -1575,6 +1576,9 @@ struct GuiApplication::StreamView {
 #if defined(__APPLE__) || defined(_WIN32)
     DisplayDirectScanoutPolicy direct_scanout_policy;
 #endif
+#if defined(_WIN32)
+    DisplayWindowedD3D11Policy windowed_d3d11_policy;
+#endif
     std::weak_ptr<const CapturedCursorImage> cursor_pixels;
     void* native_cursor_window = nullptr;
     void DetachCursor() {
@@ -1583,9 +1587,13 @@ struct GuiApplication::StreamView {
     void Hide() {
       frame->visible = false;
       presenter.SetDirectScanoutAllowed(false);
+      presenter.SetWindowedD3D11Allowed(false);
       presenter.SetLowLatencyMode(false);
 #if defined(__APPLE__) || defined(_WIN32)
       direct_scanout_policy.Reset();
+#endif
+#if defined(_WIN32)
+      windowed_d3d11_policy.Reset();
 #endif
       presenter.Detach();
       DetachCursor();
@@ -1664,6 +1672,9 @@ struct GuiApplication::StreamView {
   MainDirectScanoutPolicy direct_scanout_policy;
   std::chrono::steady_clock::time_point drop_error_until{};
   std::chrono::steady_clock::time_point last_metal_stats_sync{};
+#endif
+#if defined(_WIN32)
+  MainWindowedD3D11Policy windowed_d3d11_policy;
 #endif
   std::future<std::shared_ptr<unlock::SavedPassword>> unlock_lookup;
   std::string lookup_nonce;
@@ -1822,6 +1833,10 @@ struct GuiApplication::StreamView {
         std::chrono::steady_clock::now() + std::chrono::milliseconds(5500);
     presenter.SetDirectScanoutAllowed(false);
 #endif
+#if defined(_WIN32)
+    presenter.SetWindowedControlHandle({});
+    presenter.SetWindowedD3D11Allowed(false);
+#endif
     window->invoke_show_drop_error(message);
   }
 
@@ -1829,14 +1844,23 @@ struct GuiApplication::StreamView {
 #if defined(__APPLE__) || defined(_WIN32)
     direct_scanout_policy.Reset();
 #endif
+#if defined(_WIN32)
+    windowed_d3d11_policy.Reset();
+#endif
     presenter.SetDirectScanoutAllowed(false);
+    presenter.SetWindowedControlHandle({});
+    presenter.SetWindowedD3D11Allowed(false);
     presenter.UpdateDirectScanoutStatsOverlay({});
     presenter.SetLowLatencyMode(false);
     for (auto& [_, display] : display_windows) {
 #if defined(__APPLE__) || defined(_WIN32)
       display.direct_scanout_policy.Reset();
 #endif
+#if defined(_WIN32)
+      display.windowed_d3d11_policy.Reset();
+#endif
       display.presenter.SetDirectScanoutAllowed(false);
+      display.presenter.SetWindowedD3D11Allowed(false);
       display.presenter.UpdateDirectScanoutStatsOverlay({});
       display.presenter.SetLowLatencyMode(false);
     }
@@ -1902,6 +1926,30 @@ struct GuiApplication::StreamView {
     display_in.has_slint_cursor = slint_cursor_visible;
     display_in.pointer_in_top_wake_zone = pointer_in_top_wake_zone;
     direct_scanout = display.direct_scanout_policy.Evaluate(display_in, now);
+#if defined(_WIN32)
+    bool pointer_in_titlebar_zone = false;
+    if (!native_fullscreen) {
+      if (const auto pos = StreamPointerPosition(native);
+          pos && pos->y <= display.window->get_video_area_top() +
+                               DisplayWindowedD3D11Policy::kTitlebarHoverMarginPoints) {
+        pointer_in_titlebar_zone = true;
+      }
+    }
+    const bool moving_or_resizing =
+        PollWindowsStreamMove(display.window, /*consume_finished=*/false) ==
+        WindowsStreamMove::Active;
+    DisplayWindowedD3D11Input win_in{};
+    win_in.display_ready = display_ready;
+    win_in.native_video_enabled = display.window->get_native_video_enabled();
+    win_in.fullscreen_enabled = display.window->get_fullscreen_enabled();
+    win_in.native_fullscreen = native_fullscreen;
+    win_in.has_slint_cursor = slint_cursor_visible;
+    win_in.pointer_in_titlebar_zone = pointer_in_titlebar_zone;
+    win_in.moving_or_resizing = moving_or_resizing;
+    const bool display_windowed_d3d11 =
+        display.windowed_d3d11_policy.Evaluate(win_in, now);
+    display.presenter.SetWindowedD3D11Allowed(display_windowed_d3d11);
+#endif
 #endif
     display.presenter.SetDirectScanoutAllowed(direct_scanout);
   }
@@ -2010,6 +2058,55 @@ struct GuiApplication::StreamView {
     scanout_in.has_slint_cursor = has_slint_cursor;
     scanout_in.pointer_in_top_wake_zone = pointer_in_top_wake_zone;
     main_direct_scanout = direct_scanout_policy.Evaluate(scanout_in, now);
+#if defined(_WIN32)
+    bool pointer_in_titlebar_zone = false;
+    if (!platform_fullscreen && !game_mouse_active) {
+      if (const auto pos = StreamPointerPosition(window->window());
+          pos && pos->y <= window->get_video_area_top() +
+                               MainWindowedD3D11Policy::kTitlebarHoverMarginPoints) {
+        pointer_in_titlebar_zone = true;
+      }
+    }
+    const bool moving_or_resizing =
+        PollWindowsStreamMove(window, /*consume_finished=*/false) ==
+        WindowsStreamMove::Active;
+    MainWindowedD3D11Input win_in{};
+    win_in.connected = scanout_in.connected;
+    win_in.visible = scanout_in.visible;
+    win_in.waiting_for_peer = scanout_in.waiting_for_peer;
+    win_in.native_video_enabled = scanout_in.native_video_enabled;
+    win_in.has_frame = scanout_in.has_frame;
+    win_in.has_status_overlay = scanout_in.has_status_overlay;
+    win_in.fullscreen_enabled = scanout_in.fullscreen_enabled;
+    win_in.fullscreen_transitioning = scanout_in.fullscreen_transitioning;
+    win_in.platform_fullscreen = platform_fullscreen;
+    win_in.game_mode_enabled = game_mode_enabled;
+    win_in.game_exit_requested = game_exit_requested;
+    win_in.has_slint_overlay = has_slint_overlay;
+    win_in.control_overlay_active = scanout_in.control_overlay_active;
+    win_in.stats_visible = window->get_stats_visible();
+    win_in.has_slint_cursor = has_slint_cursor;
+    win_in.pointer_in_titlebar_zone = pointer_in_titlebar_zone;
+    win_in.moving_or_resizing = moving_or_resizing;
+    const bool windowed_d3d11 = windowed_d3d11_policy.Evaluate(win_in, now);
+    SlintVideoPresenter<>::WindowedControlHandle control_handle{};
+    if (windowed_d3d11 && window->get_control_handle_visible() &&
+        !window->get_fullscreen_transitioning()) {
+      const float scale = (std::max)(1.0f, window->window().scale_factor());
+      control_handle.visible = true;
+      control_handle.x =
+          static_cast<int>(std::lround(window->get_control_handle_x() * scale));
+      control_handle.y =
+          static_cast<int>(std::lround(window->get_control_handle_y() * scale));
+      control_handle.size = static_cast<int>(
+          std::lround(window->get_control_handle_size() * scale));
+      control_handle.docked_left = window->get_control_handle_docked_left();
+      control_handle.idle = window->get_control_handle_idle();
+      control_handle.opacity = window->get_control_handle_opacity();
+    }
+    presenter.SetWindowedControlHandle(control_handle);
+    presenter.SetWindowedD3D11Allowed(windowed_d3d11);
+#endif
 #endif
     presenter.SetDirectScanoutAllowed(main_direct_scanout);
 
@@ -2045,6 +2142,7 @@ struct GuiApplication::SlintUi {
 #ifndef __OHOS__
   slint::Timer relative_mouse_timer;
 #endif
+  slint::Timer gamepad_poll_timer;
   std::optional<RemoteAction> pending_move;
   std::weak_ptr<RemoteSession> move_session;
   std::chrono::steady_clock::time_point next_pointer_send{};
@@ -2682,6 +2780,16 @@ void GuiApplication::InitializeUi() {
   slint::set_xdg_app_id("crossdeck");
 #endif
   ui_ = std::make_unique<SlintUi>();
+  gamepad_capture_ = std::make_unique<GamepadCaptureManager>();
+  gamepad_capture_->SetRumbleEnabled(
+      config_center_ ? config_center_->IsGamepadRumbleEnabled() : true);
+  gamepad_capture_->SetStateCallback([this](const GamepadState& state) {
+    const std::string target = gamepad_target_remote_id_;
+    if (target.empty()) return;
+    const bool reliable =
+        !state.connected || !gamepad_capture_ || !gamepad_capture_->IsActive();
+    SendGamepadState(target, state, reliable);
+  });
 #ifdef _WIN32
   // The probe runs in a different process. Identify the actual main window's
   // GL renderer on its first draw after Windows has shown the HWND.
@@ -2717,6 +2825,10 @@ void GuiApplication::InitializeUi() {
     // press. Finish that input before releasing the captured mouse.
     view->game_exit_requested = true;
     view->presenter.SetDirectScanoutAllowed(false);
+#if defined(_WIN32)
+    view->presenter.SetWindowedControlHandle({});
+    view->presenter.SetWindowedD3D11Allowed(false);
+#endif
     return true;
   });
   keyboard_.SetToggleGameHudCallback([this] {
@@ -4376,7 +4488,11 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     ResetPointerMotion();
     view.smart_game_mouse.Reset();
 #if defined(__APPLE__) || defined(_WIN32)
-    view.direct_scanout_policy.OnGameModeEnabled(std::chrono::steady_clock::now());
+    const auto now = std::chrono::steady_clock::now();
+    view.direct_scanout_policy.OnGameModeEnabled(now);
+#if defined(_WIN32)
+    view.windowed_d3d11_policy.OnGameModeEnabled(now);
+#endif
 #endif
     view.window->set_game_mode_enabled(true);
     SyncSmartGameMouse(view);
@@ -4405,6 +4521,9 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   });
   stream->on_native_cursor_changed([&view] {
     view.SyncNativeCursor();
+    view.SyncPresentationModes();
+  });
+  stream->on_presentation_overlay_changed([&view] {
     view.SyncPresentationModes();
   });
   stream->on_place_control_pointer([&view](float x, float y) {
@@ -4477,6 +4596,44 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       if (other.session->device_preference_key_ != device) continue;
       other.window->set_invert_wheel(inverted);
       other.window->set_sensitivity_error("");
+    }
+  });
+#ifndef __OHOS__
+  stream->set_gamepad_passthrough_available(true);
+  stream->set_gamepad_rumble_available(true);
+#else
+  stream->set_gamepad_passthrough_available(false);
+  stream->set_gamepad_rumble_available(false);
+#endif
+  stream->set_gamepad_passthrough_enabled(
+      config_center_->IsGamepadPassthroughEnabled());
+  stream->set_gamepad_rumble_enabled(config_center_->IsGamepadRumbleEnabled());
+  stream->on_save_gamepad_passthrough([this, &view](bool enabled) {
+    if (config_center_->SetGamepadPassthroughEnabled(enabled) != 0) {
+      view.window->set_gamepad_passthrough_enabled(
+          config_center_->IsGamepadPassthroughEnabled());
+      view.gamepad_save_failed = true;
+      return;
+    }
+    for (auto& [_, other] : ui_->streams) {
+      other.window->set_gamepad_passthrough_enabled(enabled);
+      other.gamepad_save_failed = false;
+    }
+    SyncGamepadCapture();
+  });
+  stream->on_save_gamepad_rumble([this, &view](bool enabled) {
+    if (config_center_->SetGamepadRumbleEnabled(enabled) != 0) {
+      view.window->set_gamepad_rumble_enabled(
+          config_center_->IsGamepadRumbleEnabled());
+      view.gamepad_save_failed = true;
+      return;
+    }
+    for (auto& [_, other] : ui_->streams) {
+      other.window->set_gamepad_rumble_enabled(enabled);
+      other.gamepad_save_failed = false;
+    }
+    if (gamepad_capture_) {
+      gamepad_capture_->SetRumbleEnabled(enabled);
     }
   });
 #ifdef _WIN32
@@ -5199,6 +5356,12 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       view.SyncPresentationModes();
     }
 #endif
+#if defined(_WIN32)
+    if (!relative && !view.window->get_fullscreen_enabled() &&
+        y <= MainWindowedD3D11Policy::kTitlebarHoverMarginPoints) {
+      view.SyncPresentationModes();
+    }
+#endif
     const bool accepted = AcceptStreamInput(view);
 #ifndef __OHOS__
     const auto drag_position = view.sensitivity_capture == StreamView::SensitivityCapture::Active
@@ -5730,6 +5893,7 @@ void GuiApplication::Tick() {
     }
   }
   SyncStreamWindows();
+  SyncGamepadCapture();
   SyncSessionVideoStats();
   UpdateVideoFrameScheduler();
   SyncIncomingControllers();
@@ -7817,6 +7981,8 @@ void GuiApplication::SetStreamFullscreen(StreamView& view, bool fullscreen) {
 #else
 #if defined(_WIN32)
   view.presenter.SetDirectScanoutAllowed(false);
+  view.presenter.SetWindowedControlHandle({});
+  view.presenter.SetWindowedD3D11Allowed(false);
 #endif
   stream->set_fullscreen_enabled(fullscreen);
 #endif
@@ -7958,6 +8124,7 @@ void GuiApplication::BindDisplayWindowInput(StreamView& view, int slot) {
 #else
 #if defined(_WIN32)
     display.presenter.SetDirectScanoutAllowed(false);
+    display.presenter.SetWindowedD3D11Allowed(false);
 #endif
     native.set_fullscreen(!native.is_fullscreen());
 #endif
@@ -7981,6 +8148,7 @@ void GuiApplication::BindDisplayWindowInput(StreamView& view, int slot) {
 #endif
   window->window().on_close_requested([&display] {
     display.presenter.SetDirectScanoutAllowed(false);
+    display.presenter.SetWindowedD3D11Allowed(false);
     display.presenter.SetLowLatencyMode(false);
     display.DetachCursor();
     return slint::CloseRequestResponse::HideWindow;
@@ -8002,6 +8170,14 @@ void GuiApplication::BindDisplayWindowInput(StreamView& view, int slot) {
       it->second.direct_scanout_policy.TriggerTopWake(
           std::chrono::steady_clock::now());
       it->second.presenter.SetDirectScanoutAllowed(false);
+    }
+#endif
+#if defined(_WIN32)
+    if (auto it = view.display_windows.find(slot);
+        it != view.display_windows.end() &&
+        !it->second.window->get_fullscreen_enabled() &&
+        y <= DisplayWindowedD3D11Policy::kTitlebarHoverMarginPoints) {
+      it->second.presenter.SetWindowedD3D11Allowed(false);
     }
 #endif
     if (kind == slint::PointerEventKind::Cancel) {
@@ -8163,6 +8339,7 @@ void GuiApplication::SyncDisplayWindows(StreamView& view) {
     }
     if (!visible) {
       display.presenter.SetDirectScanoutAllowed(false);
+      display.presenter.SetWindowedD3D11Allowed(false);
       display.presenter.SetLowLatencyMode(false);
       continue;
     }
@@ -9229,6 +9406,88 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   }
   if (trigger_initial_auto_match) {
     SendAutoMatchResolution(view, true);
+  }
+
+  {
+    const int lang = localization_language_index_;
+    const bool passthrough_on = config_center_->IsGamepadPassthroughEnabled();
+    const bool rumble_on = config_center_->IsGamepadRumbleEnabled();
+#ifndef __OHOS__
+    stream->set_gamepad_passthrough_available(true);
+    stream->set_gamepad_rumble_available(true);
+#else
+    stream->set_gamepad_passthrough_available(false);
+    stream->set_gamepad_rumble_available(false);
+#endif
+    stream->set_gamepad_passthrough_enabled(passthrough_on);
+    stream->set_gamepad_rumble_enabled(rumble_on);
+
+    std::string connected_text;
+#ifndef __OHOS__
+    std::size_t local_gamepad_count = 0;
+    if (gamepad_capture_) {
+      if (stream->get_video_menu_open() && !gamepad_capture_->IsActive()) {
+        const auto refresh_now = std::chrono::steady_clock::now();
+        if (last_gamepad_menu_refresh_ == std::chrono::steady_clock::time_point{} ||
+            refresh_now - last_gamepad_menu_refresh_ >= 500ms) {
+          last_gamepad_menu_refresh_ = refresh_now;
+          gamepad_capture_->RefreshDevices(refresh_now);
+        }
+      }
+      local_gamepad_count = gamepad_capture_->ConnectedCount();
+    }
+    if (local_gamepad_count > 0) {
+      connected_text = localization::Literal("已连接 {0} 个手柄", lang);
+      if (const auto pos = connected_text.find("{0}");
+          pos != std::string::npos) {
+        connected_text.replace(pos, 3, std::to_string(local_gamepad_count));
+      }
+    } else if (passthrough_on) {
+      connected_text = localization::Literal("未检测到本地手柄", lang);
+    }
+#endif
+    stream->set_gamepad_connected_text(UiText(connected_text));
+
+    bool remote_supported = false;
+    std::string remote_driver_status;
+    {
+      std::lock_guard lock(props->gamepad_mutex_);
+      remote_supported = props->remote_supports_gamepad_;
+      remote_driver_status = props->remote_gamepad_driver_status_;
+    }
+
+    std::string gp_hint;
+    bool gp_warning = false;
+    if (view.gamepad_save_failed) {
+      gp_hint = localization::Literal("保存失败，请重试", lang);
+      gp_warning = true;
+    } else if (connected && passthrough_on) {
+      if (props->view_only_.load()) {
+        gp_hint = localization::Literal(
+            "当前为仅观看模式，游戏手柄输入已暂停。", lang);
+      } else if (remote_driver_status == kGamepadDriverStatusMissing) {
+        gp_hint = localization::Literal(
+            "被控端未安装 ViGEmBus 虚拟手柄驱动，请在被控端安装开源 ViGEmBus 驱动后重试。",
+            lang);
+        gp_warning = true;
+      } else if (remote_driver_status == kGamepadDriverStatusPermissionDenied) {
+        gp_hint = localization::Literal(
+            "被控端缺少 /dev/uinput 写权限，请在被控端配置 uinput 权限后重试。",
+            lang);
+        gp_warning = true;
+      } else if (remote_driver_status == kGamepadDriverStatusUnsupported) {
+        gp_hint = localization::Literal(
+            "当前被控端系统暂不支持虚拟游戏手柄注入。", lang);
+      } else if (host_info_received && !remote_supported) {
+        gp_hint = localization::Literal(
+            remote_platform == HostPlatform::MacOS
+                ? "当前被控端系统暂不支持虚拟游戏手柄注入。"
+                : "当前被控端版本暂不支持游戏手柄透传。",
+            lang);
+      }
+    }
+    stream->set_gamepad_status_hint(UiText(gp_hint));
+    stream->set_gamepad_status_warning(gp_warning);
   }
 
   SyncStreamCursor(view);
@@ -11584,6 +11843,7 @@ void GuiApplication::SetSessionViewOnly(const std::shared_ptr<RemoteSession>& se
       !gallery_group_control_id_.empty())
     ReleaseControl();
   if (view_only) {
+    ReleaseGamepadForSession(session->remote_id_, /*emit_disconnect=*/true);
     session->microphone_restore_pending_ = false;
     if (microphone_target_ == session) StopMicrophone();
     session->clipboard_focused_ = false;
@@ -11739,6 +11999,7 @@ void GuiApplication::DisconnectSession(const std::string& id,
   if (!props) {
     return;
   }
+  ReleaseGamepadForSession(remote_id, /*emit_disconnect=*/true);
   if (controlled_remote_id_ == remote_id || ui_->gallery_control_id == remote_id)
     ReleaseControl();
   else if (!gallery_group_control_id_.empty())
@@ -12715,6 +12976,9 @@ void GuiApplication::EndGameMouse(StreamView& view) {
 #if defined(__APPLE__) || defined(_WIN32)
   view.direct_scanout_policy.OnGameModeDisabled();
 #endif
+#if defined(_WIN32)
+  view.windowed_d3d11_policy.OnGameModeDisabled();
+#endif
 #if defined(__APPLE__)
   view.raw_mouse.Stop();
 #endif
@@ -12806,6 +13070,223 @@ void GuiApplication::PollRelativeMouseMotion() {
   UpdateRelativeMouseTimer();
 }
 #endif
+
+void GuiApplication::SendGamepadState(const std::string& remote_id,
+                                      const GamepadState& state,
+                                      bool reliable) {
+  if (remote_id.empty() || !ValidGamepadState(state)) return;
+  const auto props = FindRemoteSession(remote_id);
+  if (!props || !props->peer_ || props->closing_ ||
+      props->connection_status_.load() != MiniRtcConnectionConnected) {
+    return;
+  }
+  const bool is_release_or_disconnect =
+      !state.connected ||
+      (state.buttons == 0 && state.left_x == 0 && state.left_y == 0 &&
+       state.right_x == 0 && state.right_y == 0 && state.left_trigger == 0 &&
+       state.right_trigger == 0);
+  if (props->view_only_.load() && !is_release_or_disconnect) {
+    return;
+  }
+  RemoteAction action{};
+  action.type = ControlType::gamepad_state;
+  action.gamepad = state;
+  const auto payload = action.to_json();
+  if (payload.empty()) return;
+  const int result =
+      reliable
+          ? MiniRtcSendReliableDataFrame(props->peer_, payload.data(),
+                                         payload.size(),
+                                         props->control_data_label_.c_str())
+          : MiniRtcSendDataFrame(props->peer_, payload.data(), payload.size(),
+                                 props->data_label_.c_str());
+  if (result != 0) {
+    LOG_DEBUG("Send gamepad state failed, reliable={} ret={}", reliable,
+              result);
+  }
+}
+
+void GuiApplication::ReleaseGamepadForSession(const std::string& remote_id,
+                                              bool emit_disconnect) {
+  if (remote_id.empty()) return;
+  gamepad_gate_.OnSessionClosed(remote_id);
+  if (gamepad_capture_ && gamepad_bound_remote_id_ == remote_id) {
+    const auto now = std::chrono::steady_clock::now();
+    gamepad_target_remote_id_ = remote_id;
+    gamepad_capture_->ResetAndStopAll(emit_disconnect, now);
+    gamepad_capture_->SetFocused(false, now);
+    gamepad_capture_->SetEnabled(false, now);
+    gamepad_target_remote_id_.clear();
+    gamepad_bound_remote_id_.clear();
+  }
+  if (auto props = FindRemoteSession(remote_id)) {
+    std::lock_guard lock(props->gamepad_mutex_);
+    props->pending_gamepad_rumbles_.fill(std::nullopt);
+  }
+  UpdateGamepadPollTimer();
+}
+
+void GuiApplication::ReleaseAllGamepadState(bool emit_disconnect) {
+  gamepad_gate_.Reset();
+  if (gamepad_capture_) {
+    const auto now = std::chrono::steady_clock::now();
+    gamepad_target_remote_id_ = gamepad_bound_remote_id_;
+    gamepad_capture_->ResetAndStopAll(emit_disconnect, now);
+    gamepad_capture_->SetFocused(false, now);
+    gamepad_capture_->SetEnabled(false, now);
+    gamepad_target_remote_id_.clear();
+  }
+  gamepad_bound_remote_id_.clear();
+  if (ui_) {
+    ui_->gamepad_poll_timer.stop();
+  }
+}
+
+void GuiApplication::UpdateGamepadPollTimer() {
+  if (!ui_) return;
+  const bool should_poll =
+      !exit_ && gamepad_capture_ && gamepad_capture_->IsActive();
+  if (should_poll) {
+    constexpr auto kInterval = 4ms;
+    if (!ui_->gamepad_poll_timer.running() ||
+        ui_->gamepad_poll_timer.interval() != kInterval) {
+      ui_->gamepad_poll_timer.start(slint::TimerMode::Repeated, kInterval,
+                                    [this] { PollGamepadCapture(); });
+    }
+  } else if (ui_->gamepad_poll_timer.running()) {
+    ui_->gamepad_poll_timer.stop();
+  }
+}
+
+void GuiApplication::SyncGamepadCapture() {
+  if (exit_ || !ui_ || !gamepad_capture_) return;
+  if (ui_->streams.empty() && gamepad_bound_remote_id_.empty()) {
+    UpdateGamepadPollTimer();
+    return;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  const bool passthrough_enabled =
+      config_center_ && config_center_->IsGamepadPassthroughEnabled();
+  const bool rumble_enabled =
+      config_center_ && config_center_->IsGamepadRumbleEnabled();
+  gamepad_capture_->SetRumbleEnabled(rumble_enabled);
+
+  const auto build_input = [&](const StreamView& view) {
+    GamepadControlInput in{};
+    const auto& props = view.session;
+    if (!props || props->closing_) return in;
+    in.connected =
+        props->connection_status_.load() == MiniRtcConnectionConnected;
+    const bool main_visible = view.Visible();
+    bool display_visible = false;
+    if (ui_->input_display >= 0) {
+      if (const auto dit = view.display_windows.find(ui_->input_display);
+          dit != view.display_windows.end()) {
+        auto& dwin = dit->second.window->window();
+        display_visible = dwin.is_visible() && !dwin.is_minimized();
+      }
+    }
+    in.window_visible = main_visible || display_visible;
+    in.window_focused = focus_on_stream_window_ &&
+                        ui_->gallery_control_id.empty() &&
+                        controlled_remote_id_ == props->remote_id_;
+    in.local_input_active = view.window->get_local_input_active();
+    in.file_transfer_overlay_open = view.window->get_file_transfer_visible();
+    in.view_only = props->view_only_.load();
+    in.control_enabled = props->control_mouse_;
+    in.wall_managed = props->wall_managed_.load();
+    in.no_screen_only = props->IsNoScreenOnly();
+    in.passthrough_enabled = passthrough_enabled;
+    {
+      std::lock_guard lock(props->gamepad_mutex_);
+      in.remote_supports_gamepad = props->remote_supports_gamepad_;
+      in.remote_max_slots = props->remote_gamepad_max_slots_;
+      in.remote_driver_status = props->remote_gamepad_driver_status_;
+    }
+    return in;
+  };
+
+  std::string candidate_id;
+  GamepadControlInput candidate_in{};
+  if (focus_on_stream_window_ && ui_->gallery_control_id.empty() &&
+      !controlled_remote_id_.empty()) {
+    if (auto* focused = FindStreamView(controlled_remote_id_)) {
+      candidate_id = controlled_remote_id_;
+      candidate_in = build_input(*focused);
+    }
+  }
+
+  const auto decision = gamepad_gate_.Evaluate(candidate_id, candidate_in);
+
+  if (!gamepad_bound_remote_id_.empty()) {
+    bool keep_bound = false;
+    if (decision.active && decision.active_remote_id == gamepad_bound_remote_id_) {
+      keep_bound = true;
+    } else if (!decision.active) {
+      if (auto* bound_view = FindStreamView(gamepad_bound_remote_id_)) {
+        const auto bound_in = build_input(*bound_view);
+        keep_bound = bound_in.connected && !bound_in.view_only &&
+                     bound_in.control_enabled && !bound_in.wall_managed &&
+                     !bound_in.no_screen_only && bound_in.passthrough_enabled &&
+                     bound_in.remote_supports_gamepad &&
+                     bound_in.remote_max_slots > 0 &&
+                     IsGamepadDriverReady(bound_in.remote_driver_status);
+      }
+    }
+    if (!keep_bound) {
+      gamepad_target_remote_id_ = gamepad_bound_remote_id_;
+      gamepad_capture_->ResetAndStopAll(/*emit_disconnect=*/true, now);
+      gamepad_capture_->SetFocused(false, now);
+      gamepad_capture_->SetEnabled(false, now);
+      gamepad_target_remote_id_.clear();
+      gamepad_bound_remote_id_.clear();
+    }
+  }
+
+  if (decision.active) {
+    gamepad_bound_remote_id_ = decision.active_remote_id;
+    gamepad_target_remote_id_ = decision.active_remote_id;
+    gamepad_capture_->SetEnabled(true, now);
+    gamepad_capture_->SetFocused(true, now);
+  } else if (!gamepad_bound_remote_id_.empty()) {
+    gamepad_target_remote_id_ = gamepad_bound_remote_id_;
+    gamepad_capture_->SetFocused(false, now);
+  } else {
+    gamepad_capture_->SetFocused(false, now);
+    gamepad_capture_->SetEnabled(false, now);
+  }
+
+  for (auto& [id, view] : ui_->streams) {
+    std::array<std::optional<GamepadRumble>, kMaxGamepadSlots> rumbles{};
+    {
+      std::lock_guard lock(view.session->gamepad_mutex_);
+      rumbles.swap(view.session->pending_gamepad_rumbles_);
+    }
+    for (const auto& opt : rumbles) {
+      if (!opt) continue;
+      const bool is_stop = IsGamepadRumbleStop(*opt);
+      if (is_stop) {
+        if (id == gamepad_bound_remote_id_ || gamepad_bound_remote_id_.empty()) {
+          gamepad_capture_->ApplyRumble(*opt, now);
+        }
+      } else if (decision.active && id == decision.active_remote_id &&
+                 CanApplyGamepadRumble(candidate_in, rumble_enabled, false)) {
+        gamepad_capture_->ApplyRumble(*opt, now);
+      }
+    }
+  }
+
+  gamepad_capture_->Poll(now);
+  UpdateGamepadPollTimer();
+}
+
+void GuiApplication::PollGamepadCapture() {
+  if (exit_ || !ui_ || !gamepad_capture_) {
+    if (ui_) ui_->gamepad_poll_timer.stop();
+    return;
+  }
+  SyncGamepadCapture();
+}
 
 bool GuiApplication::FlushGameMouseMotion(StreamView& view, bool force) {
 #ifndef __OHOS__
@@ -13342,6 +13823,11 @@ void GuiApplication::ReleaseInput(bool preserve_local_ui) {
 #endif
   clipboard_.SetInputCaptured(nullptr);
   focus_on_stream_window_ = false;
+  if (gamepad_capture_ && !gamepad_bound_remote_id_.empty()) {
+    gamepad_target_remote_id_ = gamepad_bound_remote_id_;
+    gamepad_capture_->SetFocused(false);
+    UpdateGamepadPollTimer();
+  }
   devices_.StopKeyboardCapturer();
 #if defined(__linux__) && !defined(__OHOS__)
   keyboard_.SetWaylandSurface(nullptr);
@@ -15031,11 +15517,19 @@ void GuiApplication::Cleanup() {
   if (ui_) ui_->video_scheduler.Stop();
 #endif
   if (ui_) {
+    ui_->gamepad_poll_timer.stop();
     ui_->cursor_share_timer.stop();
 #if _WIN32
     ui_->SetViewerTimerPeriodActive(false);
 #endif
   }
+  ReleaseAllGamepadState(/*emit_disconnect=*/true);
+  if (gamepad_capture_) {
+    gamepad_capture_->SetStateCallback({});
+  }
+  gamepad_host_.SetRumbleCallback({});
+  gamepad_host_.SetStatusCallback({});
+  gamepad_host_.ResetAll();
   BeginShutdown();
   while (!ShutdownDrained())
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -15051,6 +15545,7 @@ void GuiApplication::Cleanup() {
   HeadlessConsole::Instance().BindSettings(nullptr, {}, {});
 #endif
   if (!ui_) {
+    gamepad_capture_.reset();
     SDL_Quit();
     return;
   }
@@ -15111,6 +15606,7 @@ void GuiApplication::Cleanup() {
 #if CROSSDESK_HAS_UPDATER
   updater_.reset();
 #endif
+  gamepad_capture_.reset();
   SDL_Quit();
 }
 

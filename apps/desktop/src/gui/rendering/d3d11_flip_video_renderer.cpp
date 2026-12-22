@@ -165,10 +165,25 @@ PresentSyncParams ComputePresentParams(bool low_latency_mode,
                                        bool tearing_supported,
                                        bool swapchain_allows_tearing,
                                        bool warmup_hidden_present) {
+  return ComputePresentParams(low_latency_mode, tearing_supported,
+                              swapchain_allows_tearing, warmup_hidden_present,
+                              /*is_composition_swapchain=*/false);
+}
+
+PresentSyncParams ComputePresentParams(bool low_latency_mode,
+                                       bool tearing_supported,
+                                       bool swapchain_allows_tearing,
+                                       bool warmup_hidden_present,
+                                       bool is_composition_swapchain) {
   if (warmup_hidden_present) {
     // Hidden pre-show warm-up must complete immediately without blocking on
-    // VSync or invoking ALLOW_TEARING before the swapchain is visible.
+    // VSync or invoking ALLOW_TEARING before the surface is visible.
     return {0u, 0u};
+  }
+  if (is_composition_swapchain) {
+    // DXGI forbids DXGI_PRESENT_ALLOW_TEARING on CreateSwapChainForComposition
+    // (returns DXGI_ERROR_INVALID_CALL).
+    return {low_latency_mode ? 0u : 1u, 0u};
   }
   if (low_latency_mode) {
     if (tearing_supported && swapchain_allows_tearing) {
@@ -176,9 +191,167 @@ PresentSyncParams ComputePresentParams(bool low_latency_mode,
     }
     return {0u, 0u};
   }
-  // Standard fullscreen DirectScanout: smooth tear-free VSync with
-  // MaximumFrameLatency(1) + waitable object + Hardware Independent Flip.
+  // Standard Flip Model / DirectScanout: smooth tear-free VSync with
+  // MaximumFrameLatency(1) + waitable object + Hardware Independent Flip / MPO.
   return {1u, 0u};
+}
+
+DCompProbeDecision EvaluateWindowedBackendProbe(
+    const DCompProbeInput& input) noexcept {
+  if (!input.os_supports_flip || !input.windowed_enabled) {
+    return {WindowedSurfaceBackend::None, false, "windowed_disabled"};
+  }
+
+  const bool dcomp_caps_ok = input.dwm_composition_enabled &&
+                             input.dcomp_dll_available &&
+                             !input.host_is_layered &&
+                             !input.dcomp_runtime_failed;
+  // On Win32 DWM, CreateTargetForHwnd(hwnd, FALSE) sits above the host HWND's
+  // own WGL redirection bitmap unless the host uses WS_EX_NOREDIRECTIONBITMAP.
+  const bool host_transparent_ready =
+      dcomp_caps_ok && input.host_has_no_redirection_bitmap &&
+      input.wgl_alpha_bits >= 0;
+
+  if (input.dcomp_preference == DCompEnvPreference::ForceDisable) {
+    return {WindowedSurfaceBackend::ChildHwndFlip, false,
+            "dcomp_disabled_by_env"};
+  }
+  if (input.dcomp_preference == DCompEnvPreference::ForceEnable) {
+    if (dcomp_caps_ok) {
+      return {WindowedSurfaceBackend::DirectComposition,
+              host_transparent_ready, "dcomp_forced_by_env"};
+    }
+    return {WindowedSurfaceBackend::ChildHwndFlip, false,
+            input.dcomp_runtime_failed ? "dcomp_runtime_failed_fallback_child"
+                                       : "dcomp_unavailable_fallback_child"};
+  }
+
+  // Auto mode: prefer DirectComposition when host transparent composition is
+  // verified ready; otherwise select cropped WS_CHILD Flip Model to avoid
+  // WGL/DComp dual-swapchain flicker on standard WGL redirection HWNDs.
+  if (host_transparent_ready) {
+    return {WindowedSurfaceBackend::DirectComposition, true,
+            "dcomp_transparent_host_ready"};
+  }
+  if (!dcomp_caps_ok) {
+    return {WindowedSurfaceBackend::ChildHwndFlip, false,
+            input.dcomp_runtime_failed ? "dcomp_runtime_failed_fallback_child"
+                                       : "dcomp_caps_missing_fallback_child"};
+  }
+  return {WindowedSurfaceBackend::ChildHwndFlip, false,
+          "wgl_redirection_surface_use_cropped_child"};
+}
+
+WindowedSurfaceRect ComputeWindowedSurfaceRect(
+    int client_width, int client_height,
+    const WindowedSurfaceRect& requested_rect, int fallback_top_inset_px,
+    int fallback_corner_radius_px) noexcept {
+  WindowedSurfaceRect out{};
+  if (client_width < 16 || client_height < 16) {
+    return out;
+  }
+
+  const int safe_top_inset = std::clamp(fallback_top_inset_px, 0, client_height);
+  int x = 0;
+  int y = safe_top_inset;
+  int w = client_width;
+  int h = client_height - safe_top_inset;
+  int radius = fallback_corner_radius_px;
+
+  if (requested_rect.width > 0 && requested_rect.height > 0) {
+    x = std::clamp(requested_rect.x, 0, client_width);
+    const int min_y = safe_top_inset;
+    y = std::clamp(requested_rect.y, min_y, client_height);
+    const int req_right =
+        requested_rect.x > client_width - requested_rect.width
+            ? client_width
+            : requested_rect.x + requested_rect.width;
+    const int req_bottom =
+        requested_rect.y > client_height - requested_rect.height
+            ? client_height
+            : requested_rect.y + requested_rect.height;
+    const int right = std::clamp(req_right, x, client_width);
+    const int bottom = std::clamp(req_bottom, y, client_height);
+    w = right - x;
+    h = bottom - y;
+    if (requested_rect.corner_radius > 0) {
+      radius = requested_rect.corner_radius;
+    }
+  }
+
+  if (w < 16 || h < 16) {
+    return {};
+  }
+  out.x = x;
+  out.y = y;
+  out.width = w;
+  out.height = h;
+  out.corner_radius = std::clamp(radius, 0, (std::min)(w, h) / 2);
+  return out;
+}
+
+ControlHandleOverlayRect ComputeControlHandleOverlayRect(
+    int host_screen_left, int host_screen_top,
+    const WindowedSurfaceRect& video_rect,
+    const WindowedControlHandleState& handle) noexcept {
+  ControlHandleOverlayRect out{};
+  if (!video_rect.IsValid() || !handle.IsValid()) {
+    return out;
+  }
+  const int v_left = video_rect.x;
+  const int v_top = video_rect.y;
+  const int v_right = video_rect.x + video_rect.width;
+  const int v_bottom = video_rect.y + video_rect.height;
+
+  const int h_left = handle.x;
+  const int h_top = handle.y;
+  const int h_right = handle.x + handle.size;
+  const int h_bottom = handle.y + handle.size;
+
+  const int clip_left = (std::max)(h_left, v_left);
+  const int clip_top = (std::max)(h_top, v_top);
+  const int clip_right = (std::min)(h_right, v_right);
+  const int clip_bottom = (std::min)(h_bottom, v_bottom);
+  const int clip_w = clip_right - clip_left;
+  const int clip_h = clip_bottom - clip_top;
+  if (clip_w <= 0 || clip_h <= 0) {
+    return out;
+  }
+
+  const float clamped_opacity = std::clamp(handle.opacity, 0.0f, 1.0f);
+  const int alpha_int =
+      std::clamp(static_cast<int>(std::lround(clamped_opacity * 255.0f)), 0, 255);
+  if (alpha_int <= 0) {
+    return out;
+  }
+
+  out.screen_x = host_screen_left + clip_left;
+  out.screen_y = host_screen_top + clip_top;
+  out.width = clip_w;
+  out.height = clip_h;
+  out.circle_offset_x = h_left - clip_left;
+  out.circle_offset_y = h_top - clip_top;
+  out.circle_size = handle.size;
+  out.alpha = static_cast<uint8_t>(alpha_int);
+  return out;
+}
+
+ScissorRect ComputeOpenGlTopStripScissor(int target_width, int target_height,
+                                         int top_inset_pixels) noexcept {
+  ScissorRect out{};
+  if (target_width <= 0 || target_height <= 0 || top_inset_pixels <= 0) {
+    return out;
+  }
+  const int clamped_top = std::clamp(top_inset_pixels, 0, target_height);
+  if (clamped_top <= 0) {
+    return out;
+  }
+  // OpenGL window coordinates originate at the bottom-left corner.
+  out.x = 0;
+  out.y = target_height - clamped_top;
+  out.width = target_width;
+  out.height = clamped_top;
+  return out;
 }
 
 StatsCardMetrics GetStatsCardMetrics(bool compact) {
@@ -229,25 +402,35 @@ StatsCardRect ComputeStatsCardAnchorRect(int host_screen_left,
   return {x, y, safe_card_w, safe_card_h};
 }
 
+void DirectScanoutStateMachine::ReconcileWarmupState() noexcept {
+  const PresentationMode desired = DesiredMode();
+  if (desired == PresentationMode::Disabled || desired != warmed_mode_ ||
+      (desired == PresentationMode::WindowedFlip &&
+       windowed_backend_ != warmed_backend_)) {
+    first_frame_ready_ = false;
+    warmed_mode_ = PresentationMode::Disabled;
+    warmed_backend_ = WindowedSurfaceBackend::None;
+  }
+}
+
 void DirectScanoutStateMachine::SetSupported(bool supported) noexcept {
   supported_ = supported;
-  if (!supported_) {
-    first_frame_ready_ = false;
-  }
+  ReconcileWarmupState();
+}
+
+void DirectScanoutStateMachine::SetWindowedSupported(bool supported) noexcept {
+  windowed_supported_ = supported;
+  ReconcileWarmupState();
 }
 
 void DirectScanoutStateMachine::SetAttached(bool attached) noexcept {
   attached_ = attached;
-  if (!attached_) {
-    first_frame_ready_ = false;
-  }
+  ReconcileWarmupState();
 }
 
 void DirectScanoutStateMachine::SetVisible(bool visible) noexcept {
   visible_ = visible;
-  if (!visible_) {
-    first_frame_ready_ = false;
-  }
+  ReconcileWarmupState();
 }
 
 void DirectScanoutStateMachine::SetHostForeground(bool foreground) noexcept {
@@ -256,9 +439,43 @@ void DirectScanoutStateMachine::SetHostForeground(bool foreground) noexcept {
 
 void DirectScanoutStateMachine::SetAllowed(bool allowed) noexcept {
   allowed_ = allowed;
-  if (!allowed_) {
-    first_frame_ready_ = false;
+  ReconcileWarmupState();
+}
+
+void DirectScanoutStateMachine::SetWindowedAllowed(bool allowed) noexcept {
+  windowed_allowed_ = allowed;
+  ReconcileWarmupState();
+}
+
+void DirectScanoutStateMachine::SetWindowedRectValid(bool valid) noexcept {
+  windowed_rect_valid_ = valid;
+  ReconcileWarmupState();
+}
+
+void DirectScanoutStateMachine::SetWindowedControlHandleRequired(
+    bool required) noexcept {
+  windowed_handle_required_ = required;
+  ReconcileWarmupState();
+}
+
+void DirectScanoutStateMachine::SetWindowedControlHandleReady(
+    bool ready) noexcept {
+  windowed_handle_ready_ = ready;
+  ReconcileWarmupState();
+}
+
+void DirectScanoutStateMachine::SetWindowMovingOrResizing(bool moving) noexcept {
+  window_moving_or_resizing_ = moving;
+  ReconcileWarmupState();
+}
+
+void DirectScanoutStateMachine::SetWindowedBackend(
+    WindowedSurfaceBackend backend) noexcept {
+  if (dcomp_failed_ && backend == WindowedSurfaceBackend::DirectComposition) {
+    backend = WindowedSurfaceBackend::ChildHwndFlip;
   }
+  windowed_backend_ = backend;
+  ReconcileWarmupState();
 }
 
 void DirectScanoutStateMachine::SetStatsOverlayState(bool visible,
@@ -268,13 +485,43 @@ void DirectScanoutStateMachine::SetStatsOverlayState(bool visible,
 }
 
 void DirectScanoutStateMachine::OnFirstFramePresented() noexcept {
-  if (ShouldAcceptFrames()) {
-    first_frame_ready_ = true;
+  const PresentationMode desired = DesiredMode();
+  OnFirstFramePresented(desired, desired == PresentationMode::WindowedFlip
+                                     ? windowed_backend_
+                                     : WindowedSurfaceBackend::ChildHwndFlip);
+}
+
+void DirectScanoutStateMachine::OnFirstFramePresented(
+    PresentationMode presented_mode,
+    WindowedSurfaceBackend presented_backend) noexcept {
+  const PresentationMode desired = DesiredMode();
+  if (desired == PresentationMode::Disabled || presented_mode != desired) {
+    return;
   }
+  if (desired == PresentationMode::WindowedFlip &&
+      presented_backend != windowed_backend_) {
+    return;
+  }
+  first_frame_ready_ = true;
+  warmed_mode_ = desired;
+  warmed_backend_ = desired == PresentationMode::WindowedFlip
+                        ? windowed_backend_
+                        : WindowedSurfaceBackend::ChildHwndFlip;
+}
+
+bool DirectScanoutStateMachine::OnDirectCompositionFailed() noexcept {
+  dcomp_failed_ = true;
+  if (windowed_backend_ == WindowedSurfaceBackend::DirectComposition) {
+    windowed_backend_ = WindowedSurfaceBackend::ChildHwndFlip;
+  }
+  ReconcileWarmupState();
+  return supported_ && windowed_supported_ && !permanently_disabled_;
 }
 
 bool DirectScanoutStateMachine::OnDeviceLost() noexcept {
   first_frame_ready_ = false;
+  warmed_mode_ = PresentationMode::Disabled;
+  warmed_backend_ = WindowedSurfaceBackend::None;
   ++device_lost_count_;
   if (device_lost_count_ >= kMaxDeviceLostRetries) {
     permanently_disabled_ = true;
@@ -285,23 +532,67 @@ bool DirectScanoutStateMachine::OnDeviceLost() noexcept {
 
 void DirectScanoutStateMachine::MarkPermanentlyDisabled() noexcept {
   first_frame_ready_ = false;
+  warmed_mode_ = PresentationMode::Disabled;
+  warmed_backend_ = WindowedSurfaceBackend::None;
   permanently_disabled_ = true;
 }
 
+PresentationMode DirectScanoutStateMachine::DesiredMode() const noexcept {
+  if (!supported_ || !attached_ || !visible_ || permanently_disabled_) {
+    return PresentationMode::Disabled;
+  }
+  if (allowed_) {
+    return PresentationMode::FullscreenDirectScanout;
+  }
+  if (windowed_supported_ && windowed_allowed_ && windowed_rect_valid_ &&
+      (!windowed_handle_required_ || windowed_handle_ready_) &&
+      !window_moving_or_resizing_ &&
+      windowed_backend_ != WindowedSurfaceBackend::None) {
+    return PresentationMode::WindowedFlip;
+  }
+  return PresentationMode::Disabled;
+}
+
+PresentationMode DirectScanoutStateMachine::ActiveMode() const noexcept {
+  const PresentationMode desired = DesiredMode();
+  if (desired == PresentationMode::Disabled || !first_frame_ready_ ||
+      warmed_mode_ != desired) {
+    return PresentationMode::Disabled;
+  }
+  if (desired == PresentationMode::WindowedFlip &&
+      warmed_backend_ != windowed_backend_) {
+    return PresentationMode::Disabled;
+  }
+  return desired;
+}
+
 bool DirectScanoutStateMachine::ShouldAcceptFrames() const noexcept {
-  return supported_ && attached_ && visible_ && allowed_ && !permanently_disabled_;
+  return DesiredMode() != PresentationMode::Disabled;
 }
 
 bool DirectScanoutStateMachine::IsWarmingUp() const noexcept {
-  return ShouldAcceptFrames() && !first_frame_ready_;
+  return ShouldAcceptFrames() && ActiveMode() == PresentationMode::Disabled;
 }
 
 bool DirectScanoutStateMachine::IsActive() const noexcept {
-  return ShouldAcceptFrames() && first_frame_ready_;
+  return ActiveMode() != PresentationMode::Disabled;
+}
+
+bool DirectScanoutStateMachine::IsFullscreenDirectScanoutActive() const noexcept {
+  return ActiveMode() == PresentationMode::FullscreenDirectScanout;
+}
+
+bool DirectScanoutStateMachine::IsWindowedFlipActive() const noexcept {
+  return ActiveMode() == PresentationMode::WindowedFlip;
+}
+
+bool DirectScanoutStateMachine::ShouldShowWindowedControlHandle() const noexcept {
+  return IsWindowedFlipActive() && windowed_handle_required_ &&
+         windowed_handle_ready_;
 }
 
 bool DirectScanoutStateMachine::ShouldShowStatsOverlay() const noexcept {
-  return IsActive() && host_foreground_ &&
+  return IsFullscreenDirectScanoutActive() && host_foreground_ &&
          stats_overlay_requested_ && stats_overlay_has_content_;
 }
 
@@ -318,10 +609,15 @@ bool DirectScanoutStateMachine::ShouldShowStatsOverlay() const noexcept {
 #include <d2d1.h>
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
+#include <dcomp.h>
 #include <dwmapi.h>
 #include <dwrite.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+
+#ifndef WS_EX_NOREDIRECTIONBITMAP
+#define WS_EX_NOREDIRECTIONBITMAP 0x00200000L
+#endif
 
 #if defined(USE_CUDA) && USE_CUDA
 #include <cuda.h>
@@ -348,16 +644,26 @@ namespace crossdesk {
 namespace {
 
 using Microsoft::WRL::ComPtr;
+using d3d11_flip::ControlHandleOverlayRect;
+using d3d11_flip::DCompEnvPreference;
+using d3d11_flip::DCompProbeDecision;
+using d3d11_flip::DCompProbeInput;
 using d3d11_flip::DirectScanoutStateMachine;
 using d3d11_flip::FilterMode;
 using d3d11_flip::InputPixelFormat;
 using d3d11_flip::PresentationGeometry;
+using d3d11_flip::PresentationMode;
 using d3d11_flip::StatsCardMetrics;
 using d3d11_flip::StatsCardRect;
 using d3d11_flip::UvCropRect;
+using d3d11_flip::WindowedControlHandleState;
+using d3d11_flip::WindowedSurfaceBackend;
+using d3d11_flip::WindowedSurfaceRect;
 
 constexpr wchar_t kFlipChildWindowClass[] = L"CrossDeckD3D11FlipChildWindow";
 constexpr wchar_t kStatsOverlayWindowClass[] = L"CrossDeckD3D11StatsOverlayWindow";
+constexpr wchar_t kControlHandleWindowClass[] =
+    L"CrossDeckD3D11ControlHandleWindow";
 
 struct RtlOsVersionInfoW {
   ULONG dwOSVersionInfoSize;
@@ -380,6 +686,38 @@ bool IsFlipEnvDisabled() {
          _wcsicmp(buffer, L"disable") == 0;
 }
 
+bool IsWindowedFlipEnvDisabled() {
+  wchar_t buffer[32] = {};
+  const DWORD len = GetEnvironmentVariableW(
+      L"CROSSDESK_WINDOWS_D3D11_WINDOWED", buffer,
+      static_cast<DWORD>(std::size(buffer)));
+  if (len == 0 || len >= std::size(buffer)) return false;
+  return _wcsicmp(buffer, L"0") == 0 ||
+         _wcsicmp(buffer, L"false") == 0 ||
+         _wcsicmp(buffer, L"off") == 0 ||
+         _wcsicmp(buffer, L"disable") == 0;
+}
+
+DCompEnvPreference QueryDCompEnvPreference() {
+  wchar_t buffer[32] = {};
+  const DWORD len = GetEnvironmentVariableW(
+      L"CROSSDESK_WINDOWS_D3D11_DCOMP", buffer,
+      static_cast<DWORD>(std::size(buffer)));
+  if (len == 0 || len >= std::size(buffer)) {
+    return DCompEnvPreference::Auto;
+  }
+  if (_wcsicmp(buffer, L"0") == 0 || _wcsicmp(buffer, L"false") == 0 ||
+      _wcsicmp(buffer, L"off") == 0 || _wcsicmp(buffer, L"disable") == 0) {
+    return DCompEnvPreference::ForceDisable;
+  }
+  if (_wcsicmp(buffer, L"1") == 0 || _wcsicmp(buffer, L"true") == 0 ||
+      _wcsicmp(buffer, L"on") == 0 || _wcsicmp(buffer, L"enable") == 0 ||
+      _wcsicmp(buffer, L"force") == 0) {
+    return DCompEnvPreference::ForceEnable;
+  }
+  return DCompEnvPreference::Auto;
+}
+
 bool QueryWindows10FlipSupport() {
   if (IsFlipEnvDisabled()) {
     LOG_INFO("Windows D3D11 Flip Model disabled by CROSSDESK_WINDOWS_D3D11_FLIP");
@@ -397,6 +735,252 @@ bool QueryWindows10FlipSupport() {
   return d3d11_flip::IsWindows10FlipBuild(
       info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber);
 }
+
+bool QueryWindowsWindowedFlipSupport() {
+  if (!QueryWindows10FlipSupport()) return false;
+  if (IsWindowedFlipEnvDisabled()) {
+    LOG_INFO(
+        "Windows windowed D3D11 Flip Model disabled by "
+        "CROSSDESK_WINDOWS_D3D11_WINDOWED");
+    return false;
+  }
+  return true;
+}
+
+// Dynamically loads dcomp.dll and dwmapi.dll from System32 so zero import
+// libraries or xmake changes are needed.
+class DirectCompositionRuntime {
+ public:
+  static DirectCompositionRuntime& Get() {
+    static DirectCompositionRuntime instance;
+    return instance;
+  }
+
+  bool IsDCompAvailable() const { return create_device_ != nullptr; }
+
+  bool IsDwmCompositionEnabled() const {
+    if (!dwm_is_composition_enabled_) return false;
+    BOOL enabled = FALSE;
+    return SUCCEEDED(dwm_is_composition_enabled_(&enabled)) && enabled != FALSE;
+  }
+
+  HRESULT CreateDevice(IDXGIDevice* dxgi_device,
+                       IDCompositionDevice** out_device) const {
+    if (!create_device_ || !dxgi_device || !out_device) {
+      return E_NOINTERFACE;
+    }
+    return create_device_(dxgi_device, __uuidof(IDCompositionDevice),
+                          reinterpret_cast<void**>(out_device));
+  }
+
+ private:
+  using DCompositionCreateDeviceFn = HRESULT(WINAPI*)(IDXGIDevice*, REFIID,
+                                                      void**);
+  using DwmIsCompositionEnabledFn = HRESULT(WINAPI*)(BOOL*);
+
+  DirectCompositionRuntime() {
+    dcomp_module_ =
+        LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (dcomp_module_) {
+      create_device_ = reinterpret_cast<DCompositionCreateDeviceFn>(
+          GetProcAddress(dcomp_module_, "DCompositionCreateDevice"));
+    }
+    dwmapi_module_ =
+        LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (dwmapi_module_) {
+      dwm_is_composition_enabled_ = reinterpret_cast<DwmIsCompositionEnabledFn>(
+          GetProcAddress(dwmapi_module_, "DwmIsCompositionEnabled"));
+    }
+  }
+
+  // Keep loaded for process lifetime.
+  HMODULE dcomp_module_ = nullptr;
+  HMODULE dwmapi_module_ = nullptr;
+  DCompositionCreateDeviceFn create_device_ = nullptr;
+  DwmIsCompositionEnabledFn dwm_is_composition_enabled_ = nullptr;
+};
+
+// Thread-safe wrapper for DirectComposition target + visual tree bound to a
+// host HWND with topmost = FALSE. Leaf lock only: never acquires Impl::mutex.
+class DirectCompositionSurface {
+ public:
+  bool EnsureInitialized(ID3D11Device* d3d_device, HWND host_hwnd) {
+    if (!d3d_device || !host_hwnd || !IsWindow(host_hwnd)) return false;
+    auto& runtime = DirectCompositionRuntime::Get();
+    if (!runtime.IsDCompAvailable() || !runtime.IsDwmCompositionEnabled()) {
+      return false;
+    }
+    std::lock_guard lock(mutex_);
+    if (bound_device_.Get() == d3d_device && bound_hwnd_ == host_hwnd &&
+        dcomp_device_ && target_ && root_visual_ && video_visual_ && clip_) {
+      return true;
+    }
+    ResetLocked();
+
+    ComPtr<IDXGIDevice> dxgi_device;
+    if (FAILED(d3d_device->QueryInterface(
+            IID_PPV_ARGS(dxgi_device.GetAddressOf())))) {
+      return false;
+    }
+    ComPtr<IDCompositionDevice> dev;
+    HRESULT hr = runtime.CreateDevice(dxgi_device.Get(), dev.GetAddressOf());
+    if (FAILED(hr) || !dev) {
+      LOG_WARN("D3D11 Flip DCompositionCreateDevice failed (hr=0x{:08x})",
+               static_cast<uint32_t>(hr));
+      return false;
+    }
+    ComPtr<IDCompositionTarget> target;
+    hr = dev->CreateTargetForHwnd(host_hwnd, FALSE, target.GetAddressOf());
+    if (FAILED(hr) || !target) {
+      LOG_WARN(
+          "D3D11 Flip CreateTargetForHwnd(topmost=FALSE) failed (hr=0x{:08x})",
+          static_cast<uint32_t>(hr));
+      return false;
+    }
+    ComPtr<IDCompositionVisual> root;
+    ComPtr<IDCompositionVisual> video;
+    ComPtr<IDCompositionRectangleClip> clip;
+    if (FAILED(dev->CreateVisual(root.GetAddressOf())) ||
+        FAILED(dev->CreateVisual(video.GetAddressOf())) ||
+        FAILED(dev->CreateRectangleClip(clip.GetAddressOf())) ||
+        FAILED(root->AddVisual(video.Get(), FALSE, nullptr)) ||
+        FAILED(video->SetContent(nullptr)) ||
+        FAILED(target->SetRoot(nullptr)) || FAILED(dev->Commit())) {
+      LOG_WARN("D3D11 Flip DirectComposition visual setup failed");
+      return false;
+    }
+
+    bound_device_ = d3d_device;
+    bound_hwnd_ = host_hwnd;
+    dcomp_device_ = std::move(dev);
+    target_ = std::move(target);
+    root_visual_ = std::move(root);
+    video_visual_ = std::move(video);
+    clip_ = std::move(clip);
+    revealed_ = false;
+    last_rect_ = {};
+    return true;
+  }
+
+  void SetSwapChainContent(IUnknown* content) {
+    std::lock_guard lock(mutex_);
+    swap_chain_content_ = content;
+    if (revealed_ && dcomp_device_ && video_visual_ && target_) {
+      video_visual_->SetContent(swap_chain_content_.Get());
+      dcomp_device_->Commit();
+    }
+  }
+
+  bool RevealOrUpdate(const WindowedSurfaceRect& rect) {
+    if (!rect.IsValid()) return false;
+    std::lock_guard lock(mutex_);
+    if (!dcomp_device_ || !target_ || !root_visual_ || !video_visual_ ||
+        !clip_ || !swap_chain_content_) {
+      return false;
+    }
+    if (revealed_ && last_rect_ == rect) {
+      return true;
+    }
+
+    const float offset_x = static_cast<float>(rect.x);
+    const float offset_y = static_cast<float>(rect.y);
+    const float width_f = static_cast<float>(rect.width);
+    const float height_f = static_cast<float>(rect.height);
+    const float bot_radius = static_cast<float>(rect.corner_radius);
+    const float top_radius = (rect.y == 0) ? bot_radius : 0.0f;
+
+    HRESULT hr = video_visual_->SetOffsetX(offset_x);
+    if (SUCCEEDED(hr)) hr = video_visual_->SetOffsetY(offset_y);
+    if (SUCCEEDED(hr)) hr = clip_->SetLeft(0.0f);
+    if (SUCCEEDED(hr)) hr = clip_->SetTop(0.0f);
+    if (SUCCEEDED(hr)) hr = clip_->SetRight(width_f);
+    if (SUCCEEDED(hr)) hr = clip_->SetBottom(height_f);
+    if (SUCCEEDED(hr)) hr = clip_->SetTopLeftRadiusX(top_radius);
+    if (SUCCEEDED(hr)) hr = clip_->SetTopLeftRadiusY(top_radius);
+    if (SUCCEEDED(hr)) hr = clip_->SetTopRightRadiusX(top_radius);
+    if (SUCCEEDED(hr)) hr = clip_->SetTopRightRadiusY(top_radius);
+    if (SUCCEEDED(hr)) hr = clip_->SetBottomLeftRadiusX(bot_radius);
+    if (SUCCEEDED(hr)) hr = clip_->SetBottomLeftRadiusY(bot_radius);
+    if (SUCCEEDED(hr)) hr = clip_->SetBottomRightRadiusX(bot_radius);
+    if (SUCCEEDED(hr)) hr = clip_->SetBottomRightRadiusY(bot_radius);
+    if (SUCCEEDED(hr)) {
+      hr = video_visual_->SetClip(static_cast<IDCompositionClip*>(clip_.Get()));
+    }
+    if (SUCCEEDED(hr)) {
+      hr = video_visual_->SetContent(swap_chain_content_.Get());
+    }
+    if (SUCCEEDED(hr)) {
+      hr = target_->SetRoot(root_visual_.Get());
+    }
+    if (SUCCEEDED(hr)) {
+      hr = dcomp_device_->Commit();
+    }
+    if (FAILED(hr)) {
+      LOG_WARN("D3D11 Flip DirectComposition Commit failed (hr=0x{:08x})",
+               static_cast<uint32_t>(hr));
+      HideLocked();
+      return false;
+    }
+    revealed_ = true;
+    last_rect_ = rect;
+    return true;
+  }
+
+  void Hide() {
+    std::lock_guard lock(mutex_);
+    HideLocked();
+  }
+
+  void ClearContentAndHide() {
+    std::lock_guard lock(mutex_);
+    HideLocked();
+    swap_chain_content_.Reset();
+  }
+
+  void Reset() {
+    std::lock_guard lock(mutex_);
+    ResetLocked();
+  }
+
+ private:
+  void HideLocked() {
+    if (video_visual_) {
+      video_visual_->SetContent(nullptr);
+    }
+    if (target_) {
+      target_->SetRoot(nullptr);
+    }
+    if (dcomp_device_) {
+      dcomp_device_->Commit();
+    }
+    revealed_ = false;
+    last_rect_ = {};
+  }
+
+  void ResetLocked() {
+    HideLocked();
+    swap_chain_content_.Reset();
+    clip_.Reset();
+    video_visual_.Reset();
+    root_visual_.Reset();
+    target_.Reset();
+    dcomp_device_.Reset();
+    bound_device_.Reset();
+    bound_hwnd_ = nullptr;
+  }
+
+  mutable std::mutex mutex_;
+  ComPtr<ID3D11Device> bound_device_;
+  HWND bound_hwnd_ = nullptr;
+  ComPtr<IDCompositionDevice> dcomp_device_;
+  ComPtr<IDCompositionTarget> target_;
+  ComPtr<IDCompositionVisual> root_visual_;
+  ComPtr<IDCompositionVisual> video_visual_;
+  ComPtr<IDCompositionRectangleClip> clip_;
+  ComPtr<IUnknown> swap_chain_content_;
+  bool revealed_ = false;
+  WindowedSurfaceRect last_rect_{};
+};
 
 UINT QueryWindowDpi(HWND hwnd) {
   using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
@@ -780,6 +1364,16 @@ bool EnsureWindowClassesRegistered() {
     overlay_wc.lpszClassName = kStatsOverlayWindowClass;
     const ATOM overlay_atom = RegisterClassExW(&overlay_wc);
     if (!overlay_atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+      return false;
+    }
+
+    WNDCLASSEXW handle_wc{};
+    handle_wc.cbSize = sizeof(handle_wc);
+    handle_wc.lpfnWndProc = StatsOverlayWndProc;
+    handle_wc.hInstance = instance;
+    handle_wc.lpszClassName = kControlHandleWindowClass;
+    const ATOM handle_atom = RegisterClassExW(&handle_wc);
+    if (!handle_atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
       return false;
     }
     return true;
@@ -1526,6 +2120,319 @@ class LayeredStatsOverlay {
   bool has_rendered_ = false;
 };
 
+// Lightweight click-through WS_EX_LAYERED mirror of the collapsed StreamWindow
+// floating control handle while windowed ChildHwndFlip covers the video rect.
+// Owned by host_hwnd (non-topmost) so it stays directly over the stream window
+// and behind other foreground apps, and passes 100% of hover/click events to
+// Slint's logo-button to trigger instant WGL expansion.
+class LayeredControlHandleOverlay {
+ public:
+  LayeredControlHandleOverlay() = default;
+  ~LayeredControlHandleOverlay() { Destroy(); }
+
+  void Destroy() {
+    Hide();
+    if (hwnd_) {
+      DestroyWindow(hwnd_);
+      hwnd_ = nullptr;
+    }
+    owner_hwnd_ = nullptr;
+    rendered_placement_ = {};
+    has_rendered_ = false;
+  }
+
+  void Hide() {
+    if (hwnd_ && visible_) {
+      ShowWindow(hwnd_, SW_HIDE);
+    }
+    visible_ = false;
+  }
+
+  // Returns false when the overlay cannot be created or updated; callers treat
+  // false as a fuse to fall back safely to WGL so the control handle is never
+  // hidden from the user.
+  bool Sync(HWND host_hwnd, bool should_show,
+            const WindowedSurfaceRect& video_rect,
+            const WindowedControlHandleState& handle) {
+    if (!should_show) {
+      Hide();
+      return true;
+    }
+    if (!host_hwnd || !IsWindow(host_hwnd) || !video_rect.IsValid() ||
+        !handle.IsValid()) {
+      Hide();
+      return false;
+    }
+
+    POINT origin{0, 0};
+    if (!ClientToScreen(host_hwnd, &origin)) {
+      Hide();
+      return false;
+    }
+    const ControlHandleOverlayRect placement =
+        d3d11_flip::ComputeControlHandleOverlayRect(
+            static_cast<int>(origin.x), static_cast<int>(origin.y), video_rect,
+            handle);
+    if (!placement.IsValid()) {
+      Hide();
+      return false;
+    }
+    if (!EnsureWindow(host_hwnd)) {
+      Hide();
+      return false;
+    }
+
+    const bool surface_dirty =
+        !has_rendered_ ||
+        rendered_placement_.width != placement.width ||
+        rendered_placement_.height != placement.height ||
+        rendered_placement_.circle_offset_x != placement.circle_offset_x ||
+        rendered_placement_.circle_offset_y != placement.circle_offset_y ||
+        rendered_placement_.circle_size != placement.circle_size ||
+        rendered_placement_.alpha != placement.alpha;
+    if (surface_dirty) {
+      if (!RenderAndCommit(placement)) {
+        Hide();
+        return false;
+      }
+      rendered_placement_ = placement;
+      has_rendered_ = true;
+    } else if (rendered_placement_.screen_x != placement.screen_x ||
+               rendered_placement_.screen_y != placement.screen_y) {
+      SetWindowPos(hwnd_, HWND_TOP, placement.screen_x, placement.screen_y,
+                   placement.width, placement.height,
+                   SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
+      rendered_placement_.screen_x = placement.screen_x;
+      rendered_placement_.screen_y = placement.screen_y;
+    }
+
+    if (!visible_) {
+      SetWindowPos(hwnd_, HWND_TOP, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+      visible_ = true;
+    }
+    return true;
+  }
+
+ private:
+  static HICON LoadAppHandleIcon(int icon_px) {
+    const HINSTANCE module = GetModuleHandleW(nullptr);
+    if (!module || icon_px <= 0) return nullptr;
+    HICON icon = static_cast<HICON>(LoadImageW(
+        module, L"IDI_ICON1", IMAGE_ICON, icon_px, icon_px, 0));
+    if (!icon) {
+      icon = static_cast<HICON>(LoadImageW(
+          module, L"IDI_CROSSDESK_LOGO", IMAGE_ICON, icon_px, icon_px, 0));
+    }
+    return icon;
+  }
+
+  bool EnsureWindow(HWND host_hwnd) {
+    if (hwnd_ && owner_hwnd_ == host_hwnd && IsWindow(hwnd_)) {
+      return true;
+    }
+    Destroy();
+    if (!EnsureWindowClassesRegistered()) return false;
+    const DWORD ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT |
+                           WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+    hwnd_ = CreateWindowExW(ex_style, kControlHandleWindowClass, L"", WS_POPUP,
+                            0, 0, 1, 1, host_hwnd, nullptr,
+                            GetModuleHandleW(nullptr), nullptr);
+    if (!hwnd_) return false;
+    owner_hwnd_ = host_hwnd;
+    has_rendered_ = false;
+    return true;
+  }
+
+  bool RenderAndCommit(const ControlHandleOverlayRect& placement) {
+    const int width = placement.width;
+    const int height = placement.height;
+    if (width <= 0 || height <= 0) return false;
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height;  // Top-down premultiplied BGRA DIB.
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    HDC screen_dc = GetDC(nullptr);
+    if (!screen_dc) return false;
+    HDC mem_dc = CreateCompatibleDC(screen_dc);
+    void* bits = nullptr;
+    HBITMAP dib =
+        mem_dc ? CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0)
+               : nullptr;
+    if (!mem_dc || !dib || !bits) {
+      if (dib) DeleteObject(dib);
+      if (mem_dc) DeleteDC(mem_dc);
+      ReleaseDC(nullptr, screen_dc);
+      return false;
+    }
+
+    auto* dst_pixels = static_cast<uint32_t*>(bits);
+    const size_t pixel_count =
+        static_cast<size_t>(width) * static_cast<size_t>(height);
+    std::vector<uint8_t> plate_alpha(pixel_count, 0u);
+
+    const float cx = static_cast<float>(placement.circle_offset_x) +
+                     static_cast<float>(placement.circle_size) * 0.5f;
+    const float cy = static_cast<float>(placement.circle_offset_y) +
+                     static_cast<float>(placement.circle_size) * 0.5f;
+    const float outer_r =
+        (std::max)(3.0f, static_cast<float>(placement.circle_size) * 0.5f - 1.0f);
+    const float rim_inner_r = (std::max)(1.0f, outer_r - 1.0f);
+
+    for (int py = 0; py < height; ++py) {
+      const float dy = (static_cast<float>(py) + 0.5f) - cy;
+      for (int px = 0; px < width; ++px) {
+        const float dx = (static_cast<float>(px) + 0.5f) - cx;
+        const float dist = std::sqrt(dx * dx + dy * dy);
+        const float cov = std::clamp(outer_r + 0.5f - dist, 0.0f, 1.0f);
+        const size_t idx =
+            static_cast<size_t>(py) * static_cast<size_t>(width) +
+            static_cast<size_t>(px);
+        if (cov <= 0.0f) {
+          dst_pixels[idx] = 0u;
+          continue;
+        }
+        // Subtle light-gray 1px rim around the crisp white circular plate.
+        const float rim_t = std::clamp(dist - rim_inner_r, 0.0f, 1.0f);
+        const float r_val = 255.0f - rim_t * 32.0f;
+        const float g_val = 255.0f - rim_t * 28.0f;
+        const float b_val = 255.0f - rim_t * 22.0f;
+        const uint8_t a = static_cast<uint8_t>(std::lround(cov * 255.0f));
+        const uint8_t r = static_cast<uint8_t>(std::lround(r_val * cov));
+        const uint8_t g = static_cast<uint8_t>(std::lround(g_val * cov));
+        const uint8_t b = static_cast<uint8_t>(std::lround(b_val * cov));
+        plate_alpha[idx] = a;
+        dst_pixels[idx] = (static_cast<uint32_t>(a) << 24) |
+                          (static_cast<uint32_t>(r) << 16) |
+                          (static_cast<uint32_t>(g) << 8) |
+                          static_cast<uint32_t>(b);
+      }
+    }
+
+    // Composite the embedded CrossDeck app icon centered inside the circular
+    // plate while preserving exact circular premultiplied alpha.
+    const int icon_px = std::clamp(
+        static_cast<int>(
+            std::lround(static_cast<float>(placement.circle_size) * 24.0f / 38.0f)),
+        12, (std::max)(12, placement.circle_size - 6));
+    const int icon_left =
+        placement.circle_offset_x + (placement.circle_size - icon_px) / 2;
+    const int icon_top =
+        placement.circle_offset_y + (placement.circle_size - icon_px) / 2;
+
+    bool drew_icon = false;
+    if (HICON icon = LoadAppHandleIcon(icon_px)) {
+      BITMAPINFO icon_bmi{};
+      icon_bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+      icon_bmi.bmiHeader.biWidth = icon_px;
+      icon_bmi.bmiHeader.biHeight = -icon_px;
+      icon_bmi.bmiHeader.biPlanes = 1;
+      icon_bmi.bmiHeader.biBitCount = 32;
+      icon_bmi.bmiHeader.biCompression = BI_RGB;
+      HDC icon_dc = CreateCompatibleDC(screen_dc);
+      void* icon_bits = nullptr;
+      HBITMAP icon_dib =
+          icon_dc ? CreateDIBSection(screen_dc, &icon_bmi, DIB_RGB_COLORS,
+                                     &icon_bits, nullptr, 0)
+                  : nullptr;
+      if (icon_dc && icon_dib && icon_bits) {
+        auto* icon_pixels = static_cast<uint32_t*>(icon_bits);
+        std::fill(icon_pixels,
+                  icon_pixels +
+                      static_cast<size_t>(icon_px) * static_cast<size_t>(icon_px),
+                  0xFFFFFFFFu);
+        HGDIOBJ old_icon_bmp = SelectObject(icon_dc, icon_dib);
+        if (DrawIconEx(icon_dc, 0, 0, icon, icon_px, icon_px, 0, nullptr,
+                       DI_NORMAL)) {
+          drew_icon = true;
+          for (int iy = 0; iy < icon_px; ++iy) {
+            const int dy_px = icon_top + iy;
+            if (dy_px < 0 || dy_px >= height) continue;
+            for (int ix = 0; ix < icon_px; ++ix) {
+              const int dx_px = icon_left + ix;
+              if (dx_px < 0 || dx_px >= width) continue;
+              const size_t dst_idx =
+                  static_cast<size_t>(dy_px) * static_cast<size_t>(width) +
+                  static_cast<size_t>(dx_px);
+              const uint8_t a = plate_alpha[dst_idx];
+              if (a == 0u) continue;
+              const uint32_t src =
+                  icon_pixels[static_cast<size_t>(iy) * static_cast<size_t>(icon_px) +
+                              static_cast<size_t>(ix)];
+              const uint32_t sr = (src >> 16) & 0xFFu;
+              const uint32_t sg = (src >> 8) & 0xFFu;
+              const uint32_t sb = src & 0xFFu;
+              const uint32_t pr = (sr * a + 127u) / 255u;
+              const uint32_t pg = (sg * a + 127u) / 255u;
+              const uint32_t pb = (sb * a + 127u) / 255u;
+              dst_pixels[dst_idx] = (static_cast<uint32_t>(a) << 24) |
+                                    (pr << 16) | (pg << 8) | pb;
+            }
+          }
+        }
+        SelectObject(icon_dc, old_icon_bmp);
+      }
+      if (icon_dib) DeleteObject(icon_dib);
+      if (icon_dc) DeleteDC(icon_dc);
+      DestroyIcon(icon);
+    }
+
+    if (!drew_icon) {
+      // Clean geometric CrossDeck brand mark fallback if executable has no
+      // embedded icon resource.
+      const float mark_r = (std::max)(3.0f, outer_r * 0.45f);
+      const float stroke = (std::max)(1.6f, outer_r * 0.14f);
+      for (int py = 0; py < height; ++py) {
+        const float dy = (static_cast<float>(py) + 0.5f) - cy;
+        for (int px = 0; px < width; ++px) {
+          const float dx = (static_cast<float>(px) + 0.5f) - cx;
+          const size_t idx =
+              static_cast<size_t>(py) * static_cast<size_t>(width) +
+              static_cast<size_t>(px);
+          const uint8_t a = plate_alpha[idx];
+          if (a == 0u) continue;
+          const float ring = std::abs(std::sqrt(dx * dx + dy * dy) - mark_r);
+          if (ring <= stroke) {
+            const uint32_t pr = (37u * a + 127u) / 255u;
+            const uint32_t pg = (99u * a + 127u) / 255u;
+            const uint32_t pb = (235u * a + 127u) / 255u;
+            dst_pixels[idx] = (static_cast<uint32_t>(a) << 24) |
+                              (pr << 16) | (pg << 8) | pb;
+          }
+        }
+      }
+    }
+
+    HGDIOBJ old_bitmap = SelectObject(mem_dc, dib);
+    POINT pt_dst{placement.screen_x, placement.screen_y};
+    POINT pt_src{0, 0};
+    SIZE sz{width, height};
+    BLENDFUNCTION blend{};
+    blend.BlendOp = AC_SRC_OVER;
+    blend.SourceConstantAlpha = placement.alpha;
+    blend.AlphaFormat = AC_SRC_ALPHA;
+    const bool ok =
+        UpdateLayeredWindow(hwnd_, screen_dc, &pt_dst, &sz, mem_dc, &pt_src, 0,
+                            &blend, ULW_ALPHA) != FALSE;
+    SelectObject(mem_dc, old_bitmap);
+    DeleteObject(dib);
+    DeleteDC(mem_dc);
+    ReleaseDC(nullptr, screen_dc);
+    return ok;
+  }
+
+  HWND hwnd_ = nullptr;
+  HWND owner_hwnd_ = nullptr;
+  ControlHandleOverlayRect rendered_placement_{};
+  bool visible_ = false;
+  bool has_rendered_ = false;
+};
+
 #if defined(USE_CUDA) && USE_CUDA
 // Dynamic CUDA->D3D11 zero-copy uploader (loads nvcuda.dll from System32).
 class CudaD3D11Uploader {
@@ -1935,6 +2842,7 @@ struct QueuedFrame {
   std::string remote_id;
   uint64_t sequence = 0;
   VideoLatencyFrame timing;
+  bool is_seeded = false;
   bool valid = false;
 
   void Reset() {
@@ -1946,6 +2854,7 @@ struct QueuedFrame {
     remote_id.clear();
     sequence = 0;
     timing = {};
+    is_seeded = false;
     valid = false;
   }
 };
@@ -1998,12 +2907,21 @@ struct D3D11FlipVideoRenderer::Impl {
   bool stop_requested = false;
   bool release_resources_requested = false;
   bool low_latency_mode = false;
-  int target_width = 0;
-  int target_height = 0;
+  WindowedSurfaceRect requested_windowed_rect{};
+  WindowedSurfaceRect target_rect{};
+  WindowedControlHandleState control_handle_state{};
+  bool control_handle_create_failed = false;
+  bool host_transparent_dcomp_ready = false;
   HWND host_hwnd = nullptr;
   HWND child_hwnd = nullptr;
   bool child_visible = false;
+  bool dcomp_visible = false;
+  PresentationMode visible_mode = PresentationMode::Disabled;
   bool fullscreen_bypass_active = false;
+  int wgl_alpha_bits = 0;
+  bool windowed_env_supported = false;
+  DCompEnvPreference dcomp_preference = DCompEnvPreference::Auto;
+  bool probed_backend_logged = false;
   std::function<void()> dirty_callback;
 
   // Outcome & stats reported back to UI thread.
@@ -2018,14 +2936,25 @@ struct D3D11FlipVideoRenderer::Impl {
   std::atomic<bool> attached_atomic{false};
   std::atomic<bool> should_accept_atomic{false};
   std::atomic<bool> active_atomic{false};
+  std::atomic<bool> fullscreen_active_atomic{false};
+  std::atomic<bool> windowed_active_atomic{false};
+  std::atomic<uint32_t> active_mode_atomic{
+      static_cast<uint32_t>(PresentationMode::Disabled)};
+  std::atomic<uint32_t> active_windowed_backend_atomic{
+      static_cast<uint32_t>(WindowedSurfaceBackend::None)};
   std::atomic<bool> ui_update_pending{false};
 
   // Render-thread synchronization & lifetime.
   HANDLE wake_event = nullptr;
   std::thread render_thread;
 
-  // UI-thread-only layered stats card.
+  // UI-thread-only layered overlays (stats card in fullscreen Channel 2;
+  // collapsed floating control handle mirror in windowed StreamWindow).
   LayeredStatsOverlay stats_window;
+  LayeredControlHandleOverlay control_handle_window;
+
+  // Leaf-locked DirectComposition surface (Channel 1A when probe passes).
+  DirectCompositionSurface dcomp_surface;
 
   // Render-thread-only D3D11/DXGI resources (never touched on UI thread).
   ComPtr<ID3D11Device> device;
@@ -2051,6 +2980,7 @@ struct D3D11FlipVideoRenderer::Impl {
   UINT swap_chain_height = 0;
   UINT swap_chain_flags = 0;
   HWND swap_chain_hwnd = nullptr;
+  bool swap_chain_is_composition = false;
   bool tearing_supported = false;
   bool swapchain_allows_tearing = false;
   bool presented_once_on_swapchain = false;
@@ -2060,12 +2990,16 @@ struct D3D11FlipVideoRenderer::Impl {
   bool logged_ayuv_path = false;
   bool logged_cpu_path = false;
   bool logged_swapchain_config = false;
+  bool logged_dcomp_swapchain_config = false;
   std::vector<uint8_t> readback_scratch;
 
   Impl() {
     const bool supported = QueryWindows10FlipSupport();
+    windowed_env_supported = QueryWindowsWindowedFlipSupport();
+    dcomp_preference = QueryDCompEnvPreference();
     supported_atomic.store(supported, std::memory_order_release);
     state_machine.SetSupported(supported);
+    state_machine.SetWindowedSupported(windowed_env_supported);
     wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   }
 
@@ -2081,8 +3015,29 @@ struct D3D11FlipVideoRenderer::Impl {
     attached_atomic.store(state_machine.IsAttached(), std::memory_order_release);
     should_accept_atomic.store(state_machine.ShouldAcceptFrames(),
                                std::memory_order_release);
-    active_atomic.store(state_machine.IsActive() && child_visible,
-                        std::memory_order_release);
+    const PresentationMode machine_mode = state_machine.ActiveMode();
+    const bool fs_active =
+        machine_mode == PresentationMode::FullscreenDirectScanout &&
+        visible_mode == PresentationMode::FullscreenDirectScanout &&
+        child_visible;
+    const bool win_active =
+        machine_mode == PresentationMode::WindowedFlip &&
+        visible_mode == PresentationMode::WindowedFlip &&
+        (dcomp_visible || child_visible);
+    fullscreen_active_atomic.store(fs_active, std::memory_order_release);
+    windowed_active_atomic.store(win_active, std::memory_order_release);
+    active_atomic.store(fs_active || win_active, std::memory_order_release);
+    active_mode_atomic.store(
+        static_cast<uint32_t>(fs_active
+                                  ? PresentationMode::FullscreenDirectScanout
+                                  : (win_active ? PresentationMode::WindowedFlip
+                                                : PresentationMode::Disabled)),
+        std::memory_order_release);
+    active_windowed_backend_atomic.store(
+        static_cast<uint32_t>(
+            win_active ? state_machine.WindowedBackend()
+                       : WindowedSurfaceBackend::None),
+        std::memory_order_release);
   }
 
   void WakeRenderThread() const {
@@ -2127,7 +3082,7 @@ struct D3D11FlipVideoRenderer::Impl {
     return true;
   }
 
-  bool EnsureChildWindowOnUiThread(HWND host, int width, int height) {
+  bool EnsureChildWindowOnUiThread(HWND host, const WindowedSurfaceRect& rect) {
     if (child_hwnd && IsWindow(child_hwnd) && GetParent(child_hwnd) == host) {
       return true;
     }
@@ -2135,8 +3090,8 @@ struct D3D11FlipVideoRenderer::Impl {
     const DWORD style = WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
     const DWORD ex_style = WS_EX_NOPARENTNOTIFY;
     HWND child = CreateWindowExW(
-        ex_style, kFlipChildWindowClass, L"", style, 0, 0,
-        (std::max)(1, width), (std::max)(1, height), host, nullptr,
+        ex_style, kFlipChildWindowClass, L"", style, rect.x, rect.y,
+        (std::max)(1, rect.width), (std::max)(1, rect.height), host, nullptr,
         GetModuleHandleW(nullptr), nullptr);
     if (!child) {
       LOG_WARN("D3D11 Flip child window creation failed (err={})",
@@ -2182,8 +3137,10 @@ struct D3D11FlipVideoRenderer::Impl {
     render_thread.join();
   }
 
-  void HideChildAndRestoreFullscreenOnUiThread() {
+  void HideActiveSurfaceAndRestoreFullscreenOnUiThread() {
     stats_window.Hide();
+    control_handle_window.Hide();
+    dcomp_surface.Hide();
     HWND host_copy = nullptr;
     HWND child_copy = nullptr;
     bool was_bypass = false;
@@ -2193,6 +3150,8 @@ struct D3D11FlipVideoRenderer::Impl {
       child_copy = child_hwnd;
       was_bypass = std::exchange(fullscreen_bypass_active, false);
       child_visible = false;
+      dcomp_visible = false;
+      visible_mode = PresentationMode::Disabled;
       UpdateAtomicsLocked();
     }
     if (child_copy && IsWindow(child_copy) && IsWindowVisible(child_copy)) {
@@ -2205,8 +3164,9 @@ struct D3D11FlipVideoRenderer::Impl {
   }
 
   void DetachOnUiThread() {
-    HideChildAndRestoreFullscreenOnUiThread();
+    HideActiveSurfaceAndRestoreFullscreenOnUiThread();
     stats_window.Destroy();
+    control_handle_window.Destroy();
     HWND host_to_clear = nullptr;
     HWND child_to_destroy = nullptr;
     {
@@ -2215,6 +3175,10 @@ struct D3D11FlipVideoRenderer::Impl {
       child_to_destroy = child_hwnd;
       state_machine.SetAttached(false);
       state_machine.SetAllowed(false);
+      state_machine.SetWindowedAllowed(false);
+      state_machine.SetWindowedRectValid(false);
+      state_machine.SetWindowedControlHandleReady(true);
+      state_machine.SetWindowMovingOrResizing(false);
       state_machine.SetVisible(false);
       state_machine.SetHostForeground(false);
       pending_frame.Reset();
@@ -2224,15 +3188,20 @@ struct D3D11FlipVideoRenderer::Impl {
       latest_outcome_stream.clear();
       last_counted_sequence = 0;
       presented_since_sync = 0;
+      requested_windowed_rect = {};
+      target_rect = {};
+      control_handle_state = {};
+      control_handle_create_failed = false;
+      host_transparent_dcomp_ready = false;
       UpdateAtomicsLocked();
     }
     JoinRenderThreadOnUiThread();
+    dcomp_surface.Reset();
     {
       std::lock_guard lock(mutex);
       child_hwnd = nullptr;
       host_hwnd = nullptr;
-      target_width = 0;
-      target_height = 0;
+      target_rect = {};
       UpdateAtomicsLocked();
     }
     if (child_to_destroy && IsWindow(child_to_destroy)) {
@@ -2243,30 +3212,117 @@ struct D3D11FlipVideoRenderer::Impl {
     }
   }
 
-  bool SyncOnUiThread(bool window_visible) {
+  bool SyncOnUiThread(bool window_visible,
+                      const WindowedSurfaceRect& fallback_video_rect,
+                      bool window_moving_or_resizing) {
     HWND host_copy = nullptr;
     bool had_visible_or_bypass = false;
+    int wgl_alpha_copy = 0;
+    bool dcomp_failed_copy = false;
+    DCompEnvPreference dcomp_pref_copy = DCompEnvPreference::Auto;
+    bool windowed_supported_copy = false;
+    bool fs_allowed_copy = false;
+    bool win_allowed_copy = false;
+    bool handle_required_copy = false;
+    bool handle_failed_copy = false;
+    WindowedSurfaceRect req_rect_copy{};
+    WindowedControlHandleState handle_state_copy{};
     {
       std::lock_guard lock(mutex);
       host_copy = host_hwnd;
-      had_visible_or_bypass = child_visible || fullscreen_bypass_active;
+      had_visible_or_bypass =
+          child_visible || dcomp_visible || fullscreen_bypass_active;
+      wgl_alpha_copy = wgl_alpha_bits;
+      dcomp_failed_copy = state_machine.IsDirectCompositionFailed();
+      dcomp_pref_copy = dcomp_preference;
+      windowed_supported_copy = windowed_env_supported;
+      fs_allowed_copy = state_machine.IsAllowed();
+      win_allowed_copy = state_machine.IsWindowedAllowed();
+      handle_required_copy = state_machine.IsWindowedControlHandleRequired();
+      handle_failed_copy = control_handle_create_failed;
+      req_rect_copy = requested_windowed_rect;
+      handle_state_copy = control_handle_state;
     }
     if (!host_copy || !IsWindow(host_copy)) {
-      HideChildAndRestoreFullscreenOnUiThread();
+      HideActiveSurfaceAndRestoreFullscreenOnUiThread();
       return had_visible_or_bypass;
     }
 
     const bool hwnd_visible =
         window_visible && IsWindowVisible(host_copy) && !IsIconic(host_copy);
     const bool foreground = (GetForegroundWindow() == host_copy);
-    int desired_w = 0;
-    int desired_h = 0;
-    const bool has_valid_size =
-        hwnd_visible && ComputeTargetClientSize(host_copy, &desired_w, &desired_h);
 
-    bool need_hide = false;
-    bool need_reveal = false;
-    bool need_resize_child = false;
+    GUITHREADINFO gti{};
+    gti.cbSize = sizeof(gti);
+    const bool native_move_size =
+        GetGUIThreadInfo(GetCurrentThreadId(), &gti) != FALSE &&
+        gti.hwndMoveSize == host_copy;
+    const bool moving_now = window_moving_or_resizing || native_move_size;
+
+    const LONG_PTR ex_style = GetWindowLongPtrW(host_copy, GWL_EXSTYLE);
+    DCompProbeInput probe_input{};
+    probe_input.os_supports_flip =
+        supported_atomic.load(std::memory_order_acquire);
+    probe_input.windowed_enabled = windowed_supported_copy;
+    probe_input.dwm_composition_enabled =
+        DirectCompositionRuntime::Get().IsDwmCompositionEnabled();
+    probe_input.dcomp_dll_available =
+        DirectCompositionRuntime::Get().IsDCompAvailable();
+    probe_input.host_has_no_redirection_bitmap =
+        (ex_style & WS_EX_NOREDIRECTIONBITMAP) != 0;
+    probe_input.host_is_layered = (ex_style & WS_EX_LAYERED) != 0;
+    probe_input.wgl_alpha_bits = wgl_alpha_copy;
+    probe_input.dcomp_runtime_failed = dcomp_failed_copy;
+    probe_input.dcomp_preference = dcomp_pref_copy;
+    const DCompProbeDecision probe_decision =
+        d3d11_flip::EvaluateWindowedBackendProbe(probe_input);
+
+    WindowedSurfaceRect desired_rect{};
+    bool has_valid_size = false;
+    if (hwnd_visible) {
+      if (fs_allowed_copy) {
+        int fw = 0;
+        int fh = 0;
+        if (ComputeTargetClientSize(host_copy, &fw, &fh)) {
+          desired_rect = {0, 0, fw, fh, 0};
+          has_valid_size = true;
+        }
+      } else if (win_allowed_copy && !moving_now) {
+        RECT client{};
+        if (GetClientRect(host_copy, &client)) {
+          const int cw = static_cast<int>(client.right - client.left);
+          const int ch = static_cast<int>(client.bottom - client.top);
+          const WindowedSurfaceRect effective_req =
+              req_rect_copy.IsValid() ? req_rect_copy : fallback_video_rect;
+          const int top_floor =
+              fallback_video_rect.y > 0 ? fallback_video_rect.y : 0;
+          desired_rect = d3d11_flip::ComputeWindowedSurfaceRect(
+              cw, ch, effective_req, top_floor,
+              fallback_video_rect.corner_radius);
+          has_valid_size = desired_rect.IsValid();
+        }
+      }
+    }
+
+    const bool needs_handle_overlay =
+        handle_required_copy && !probe_decision.host_transparent_composition_ready;
+    const bool handle_placement_ok =
+        !needs_handle_overlay ||
+        (!handle_failed_copy && has_valid_size && handle_state_copy.IsValid() &&
+         d3d11_flip::ComputeControlHandleOverlayRect(
+             0, 0, desired_rect, handle_state_copy)
+             .IsValid());
+
+    enum class UiAction {
+      None,
+      HideAll,
+      RevealFullscreen,
+      RepositionFullscreen,
+      RevealOrUpdateDComp,
+      RevealWindowedChild,
+      RepositionWindowedChild,
+    };
+    UiAction action = UiAction::None;
     bool need_wake = false;
     bool show_stats = false;
     HWND child_copy = nullptr;
@@ -2276,19 +3332,47 @@ struct D3D11FlipVideoRenderer::Impl {
     {
       std::lock_guard lock(mutex);
       const bool prev_active = active_atomic.load(std::memory_order_acquire);
+      if (win_allowed_copy && !probed_backend_logged) {
+        probed_backend_logged = true;
+        LOG_INFO(
+            "Windows windowed D3D11 probe: backend={}, transparent_ready={}, "
+            "reason={}, wgl_alpha_bits={}, no_redirection_bitmap={}",
+            probe_decision.backend == WindowedSurfaceBackend::DirectComposition
+                ? "DirectComposition"
+                : (probe_decision.backend == WindowedSurfaceBackend::ChildHwndFlip
+                       ? "ChildHwndFlip"
+                       : "None"),
+            probe_decision.host_transparent_composition_ready,
+            probe_decision.reason, wgl_alpha_copy,
+            probe_input.host_has_no_redirection_bitmap);
+      }
+
+      state_machine.SetWindowedBackend(probe_decision.backend);
+      host_transparent_dcomp_ready =
+          probe_decision.host_transparent_composition_ready;
+      state_machine.SetWindowMovingOrResizing(moving_now);
+      state_machine.SetWindowedRectValid(!fs_allowed_copy && has_valid_size);
+      state_machine.SetWindowedControlHandleReady(handle_placement_ok);
       state_machine.SetVisible(hwnd_visible && has_valid_size);
       state_machine.SetHostForeground(foreground);
 
-      if (state_machine.ShouldAcceptFrames()) {
-        if (!EnsureChildWindowOnUiThread(host_copy, desired_w, desired_h)) {
+      const PresentationMode desired_mode = state_machine.DesiredMode();
+      const WindowedSurfaceBackend desired_backend =
+          state_machine.WindowedBackend();
+      bool rect_changed = false;
+
+      if (desired_mode != PresentationMode::Disabled) {
+        const bool needs_child =
+            desired_mode == PresentationMode::FullscreenDirectScanout ||
+            desired_backend == WindowedSurfaceBackend::ChildHwndFlip;
+        if (needs_child && !EnsureChildWindowOnUiThread(host_copy, desired_rect)) {
           state_machine.MarkPermanentlyDisabled();
         } else {
           EnsureRenderThreadStartedLocked();
-          if (target_width != desired_w || target_height != desired_h) {
-            target_width = desired_w;
-            target_height = desired_h;
+          if (target_rect != desired_rect) {
+            target_rect = desired_rect;
             cached_redraw_requested = true;
-            need_resize_child = true;
+            rect_changed = true;
             need_wake = true;
           }
           if (state_machine.IsWarmingUp() && latest_frame.valid &&
@@ -2299,45 +3383,77 @@ struct D3D11FlipVideoRenderer::Impl {
         }
       }
 
-      const bool want_visible_child =
-          state_machine.IsActive() && child_hwnd != nullptr;
-      if (want_visible_child && !child_visible) {
-        need_reveal = true;
-      } else if (!want_visible_child && (child_visible || fullscreen_bypass_active)) {
-        need_hide = true;
+      const PresentationMode active_mode = state_machine.ActiveMode();
+      if (active_mode == PresentationMode::Disabled) {
+        if (child_visible || dcomp_visible || fullscreen_bypass_active) {
+          action = UiAction::HideAll;
+        }
+      } else if (active_mode == PresentationMode::FullscreenDirectScanout) {
+        if (!child_hwnd) {
+          action = UiAction::HideAll;
+        } else if (!child_visible ||
+                   visible_mode != PresentationMode::FullscreenDirectScanout) {
+          action = UiAction::RevealFullscreen;
+        } else if (rect_changed) {
+          action = UiAction::RepositionFullscreen;
+        }
+      } else if (active_mode == PresentationMode::WindowedFlip) {
+        if (desired_backend == WindowedSurfaceBackend::DirectComposition) {
+          if (!dcomp_visible ||
+              visible_mode != PresentationMode::WindowedFlip || rect_changed) {
+            action = UiAction::RevealOrUpdateDComp;
+          }
+        } else {
+          if (!child_hwnd) {
+            action = UiAction::HideAll;
+          } else if (!child_visible ||
+                     visible_mode != PresentationMode::WindowedFlip) {
+            action = UiAction::RevealWindowedChild;
+          } else if (rect_changed) {
+            action = UiAction::RepositionWindowedChild;
+          }
+        }
       }
+
       child_copy = child_hwnd;
       show_stats = state_machine.ShouldShowStatsOverlay();
       overlay_copy = stats_overlay;
-      if (!want_visible_child && (prev_active || need_hide)) {
+      if (action == UiAction::HideAll || (prev_active && active_mode == PresentationMode::Disabled)) {
         notify_cb = dirty_callback;
       }
       UpdateAtomicsLocked();
     }
 
-    if (need_hide) {
-      HideChildAndRestoreFullscreenOnUiThread();
+    if (action == UiAction::HideAll) {
+      HideActiveSurfaceAndRestoreFullscreenOnUiThread();
+      if (need_wake) WakeRenderThread();
       if (notify_cb) NotifyUi(notify_cb);
       return true;
     }
 
-    if (need_reveal && child_copy && IsWindow(child_copy)) {
+    if (action == UiAction::RevealFullscreen && child_copy && IsWindow(child_copy)) {
+      control_handle_window.Hide();
+      dcomp_surface.Hide();
       // Remove 1px SetWindowRgn and snap parent to exact monitor bounds BEFORE
       // showing the child HWND so DWM promotes straight to Hardware Independent Flip.
       WindowsStreamFullscreen::SyncFullscreenRegionForDirectScanout(
           host_copy, true);
       RECT client{};
       if (GetClientRect(host_copy, &client)) {
-        const int cw = (std::max)(1, static_cast<int>(client.right - client.left));
-        const int ch = (std::max)(1, static_cast<int>(client.bottom - client.top));
+        const int cw =
+            (std::max)(1, static_cast<int>(client.right - client.left));
+        const int ch =
+            (std::max)(1, static_cast<int>(client.bottom - client.top));
         SetWindowPos(child_copy, HWND_TOP, 0, 0, cw, ch,
                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
         std::lock_guard lock(mutex);
         fullscreen_bypass_active = true;
         child_visible = true;
-        if (target_width != cw || target_height != ch) {
-          target_width = cw;
-          target_height = ch;
+        dcomp_visible = false;
+        visible_mode = PresentationMode::FullscreenDirectScanout;
+        const WindowedSurfaceRect actual_rect{0, 0, cw, ch, 0};
+        if (target_rect != actual_rect) {
+          target_rect = actual_rect;
           cached_redraw_requested = true;
           need_wake = true;
         }
@@ -2345,21 +3461,171 @@ struct D3D11FlipVideoRenderer::Impl {
         notify_cb = dirty_callback;
       }
       LOG_INFO("Windows D3D11 Flip Model DirectScanout activated ({}x{})",
-               desired_w, desired_h);
-    } else if (need_resize_child && child_copy && IsWindow(child_copy)) {
-      SetWindowPos(child_copy, HWND_TOP, 0, 0, desired_w, desired_h,
+               desired_rect.width, desired_rect.height);
+    } else if (action == UiAction::RepositionFullscreen && child_copy &&
+               IsWindow(child_copy)) {
+      SetWindowPos(child_copy, HWND_TOP, 0, 0, desired_rect.width,
+                   desired_rect.height, SWP_NOACTIVATE | SWP_NOZORDER);
+    } else if (action == UiAction::RevealOrUpdateDComp) {
+      stats_window.Hide();
+      bool was_bypass = false;
+      {
+        std::lock_guard lock(mutex);
+        was_bypass = std::exchange(fullscreen_bypass_active, false);
+        child_visible = false;
+      }
+      if (child_copy && IsWindow(child_copy) && IsWindowVisible(child_copy)) {
+        ShowWindow(child_copy, SW_HIDE);
+      }
+      if (was_bypass) {
+        WindowsStreamFullscreen::SyncFullscreenRegionForDirectScanout(
+            host_copy, false);
+      }
+      if (needs_handle_overlay &&
+          !control_handle_window.Sync(host_copy, true, desired_rect,
+                                      handle_state_copy)) {
+        LOG_WARN(
+            "Windows windowed control handle overlay creation failed; falling "
+            "back to WGL so the floating toolbar button stays visible");
+        std::function<void()> fail_cb;
+        {
+          std::lock_guard lock(mutex);
+          control_handle_create_failed = true;
+          state_machine.SetWindowedControlHandleReady(false);
+          UpdateAtomicsLocked();
+          fail_cb = dirty_callback;
+        }
+        HideActiveSurfaceAndRestoreFullscreenOnUiThread();
+        if (fail_cb) NotifyUi(fail_cb);
+        return true;
+      }
+      if (dcomp_surface.RevealOrUpdate(desired_rect)) {
+        bool newly_revealed = false;
+        {
+          std::lock_guard lock(mutex);
+          newly_revealed =
+              !dcomp_visible || visible_mode != PresentationMode::WindowedFlip;
+          dcomp_visible = true;
+          visible_mode = PresentationMode::WindowedFlip;
+          UpdateAtomicsLocked();
+          if (newly_revealed) notify_cb = dirty_callback;
+        }
+        if (newly_revealed) {
+          LOG_INFO(
+              "Windows windowed D3D11 Flip activated via DirectComposition "
+              "({}x{} at {},{})",
+              desired_rect.width, desired_rect.height, desired_rect.x,
+              desired_rect.y);
+        }
+      } else {
+        // DirectComposition Commit/bind failed at runtime: atomically degrade
+        // to cropped WS_CHILD Flip Model while letting WGL bridge warmup.
+        LOG_WARN(
+            "Windows DirectComposition reveal failed; degrading windowed D3D11 "
+            "to cropped WS_CHILD Flip Model");
+        dcomp_surface.Hide();
+        std::function<void()> fail_cb;
+        {
+          std::lock_guard lock(mutex);
+          dcomp_visible = false;
+          visible_mode = PresentationMode::Disabled;
+          if (state_machine.OnDirectCompositionFailed() &&
+              EnsureChildWindowOnUiThread(host_copy, desired_rect)) {
+            cached_redraw_requested = true;
+            need_wake = true;
+          }
+          UpdateAtomicsLocked();
+          fail_cb = dirty_callback;
+        }
+        if (need_wake) WakeRenderThread();
+        if (fail_cb) NotifyUi(fail_cb);
+        return true;
+      }
+    } else if (action == UiAction::RevealWindowedChild && child_copy &&
+               IsWindow(child_copy)) {
+      stats_window.Hide();
+      dcomp_surface.Hide();
+      bool was_bypass = false;
+      {
+        std::lock_guard lock(mutex);
+        was_bypass = std::exchange(fullscreen_bypass_active, false);
+        dcomp_visible = false;
+      }
+      if (was_bypass) {
+        WindowsStreamFullscreen::SyncFullscreenRegionForDirectScanout(
+            host_copy, false);
+      }
+      if (needs_handle_overlay &&
+          !control_handle_window.Sync(host_copy, true, desired_rect,
+                                      handle_state_copy)) {
+        LOG_WARN(
+            "Windows windowed control handle overlay creation failed; falling "
+            "back to WGL so the floating toolbar button stays visible");
+        std::function<void()> fail_cb;
+        {
+          std::lock_guard lock(mutex);
+          control_handle_create_failed = true;
+          state_machine.SetWindowedControlHandleReady(false);
+          UpdateAtomicsLocked();
+          fail_cb = dirty_callback;
+        }
+        HideActiveSurfaceAndRestoreFullscreenOnUiThread();
+        if (fail_cb) NotifyUi(fail_cb);
+        return true;
+      }
+      SetWindowPos(child_copy, HWND_TOP, desired_rect.x, desired_rect.y,
+                   desired_rect.width, desired_rect.height,
+                   SWP_NOACTIVATE | SWP_SHOWWINDOW);
+      {
+        std::lock_guard lock(mutex);
+        child_visible = true;
+        visible_mode = PresentationMode::WindowedFlip;
+        UpdateAtomicsLocked();
+        notify_cb = dirty_callback;
+      }
+      LOG_INFO(
+          "Windows windowed D3D11 Flip activated via cropped WS_CHILD "
+          "({}x{} at {},{})",
+          desired_rect.width, desired_rect.height, desired_rect.x,
+          desired_rect.y);
+    } else if (action == UiAction::RepositionWindowedChild && child_copy &&
+               IsWindow(child_copy)) {
+      SetWindowPos(child_copy, HWND_TOP, desired_rect.x, desired_rect.y,
+                   desired_rect.width, desired_rect.height,
                    SWP_NOACTIVATE | SWP_NOZORDER);
     }
 
     bool stats_visible_now = false;
+    bool show_handle_now = false;
     {
       std::lock_guard lock(mutex);
       stats_visible_now =
-          active_atomic.load(std::memory_order_acquire) &&
+          fullscreen_active_atomic.load(std::memory_order_acquire) &&
           state_machine.ShouldShowStatsOverlay();
+      show_handle_now =
+          windowed_active_atomic.load(std::memory_order_acquire) &&
+          needs_handle_overlay &&
+          state_machine.ShouldShowWindowedControlHandle();
       show_stats = stats_visible_now;
     }
     stats_window.Sync(host_copy, show_stats, overlay_copy);
+    if (!control_handle_window.Sync(host_copy, show_handle_now, desired_rect,
+                                    handle_state_copy)) {
+      LOG_WARN(
+          "Windows windowed control handle overlay update failed; falling back "
+          "to WGL");
+      std::function<void()> fail_cb;
+      {
+        std::lock_guard lock(mutex);
+        control_handle_create_failed = true;
+        state_machine.SetWindowedControlHandleReady(false);
+        UpdateAtomicsLocked();
+        fail_cb = dirty_callback;
+      }
+      HideActiveSurfaceAndRestoreFullscreenOnUiThread();
+      if (fail_cb) NotifyUi(fail_cb);
+      return true;
+    }
 
     if (need_wake) {
       WakeRenderThread();
@@ -2373,6 +3639,9 @@ struct D3D11FlipVideoRenderer::Impl {
   // ---- Render-thread-only helpers ----
 
   void ReleaseSwapChainOnRenderThread() {
+    if (swap_chain_is_composition) {
+      dcomp_surface.ClearContentAndHide();
+    }
     back_buffer_rtv.Reset();
     if (context) {
       context->ClearState();
@@ -2390,12 +3659,14 @@ struct D3D11FlipVideoRenderer::Impl {
     swap_chain_height = 0;
     swap_chain_flags = 0;
     swap_chain_hwnd = nullptr;
+    swap_chain_is_composition = false;
     swapchain_allows_tearing = false;
     presented_once_on_swapchain = false;
   }
 
   void ReleaseDeviceResourcesOnRenderThread() {
     ReleaseSwapChainOnRenderThread();
+    dcomp_surface.Reset();
     for (auto& st : scale_targets) st.Reset();
     for (auto& cs : cpu_slots) cs.Reset();
     next_cpu_slot = 0;
@@ -2563,12 +3834,23 @@ struct D3D11FlipVideoRenderer::Impl {
     return SUCCEEDED(hr);
   }
 
-  bool EnsureSwapChainOnRenderThread(HWND child, UINT width, UINT height,
-                                     bool* out_device_lost) {
+  bool EnsureSwapChainOnRenderThread(PresentationMode mode,
+                                     WindowedSurfaceBackend backend, HWND host,
+                                     HWND child, UINT width, UINT height,
+                                     bool* out_device_lost,
+                                     bool* out_dcomp_failed) {
     *out_device_lost = false;
-    if (!device || !child || width == 0 || height == 0) return false;
+    *out_dcomp_failed = false;
+    if (!device || width == 0 || height == 0) return false;
 
-    if (swap_chain && swap_chain_hwnd == child) {
+    const bool use_composition =
+        (mode == PresentationMode::WindowedFlip &&
+         backend == WindowedSurfaceBackend::DirectComposition);
+    HWND target_hwnd = use_composition ? host : child;
+    if (!target_hwnd) return false;
+
+    if (swap_chain && swap_chain_is_composition == use_composition &&
+        swap_chain_hwnd == target_hwnd) {
       if (swap_chain_width == width && swap_chain_height == height &&
           back_buffer_rtv) {
         return true;
@@ -2585,8 +3867,10 @@ struct D3D11FlipVideoRenderer::Impl {
           *out_device_lost = true;
           return false;
         }
-        LOG_WARN("D3D11 Flip ResizeBuffers({}x{}) failed (hr=0x{:08x}); recreating swapchain",
-                 width, height, static_cast<uint32_t>(hr));
+        LOG_WARN(
+            "D3D11 Flip ResizeBuffers({}x{}, composition={}) failed "
+            "(hr=0x{:08x}); recreating swapchain",
+            width, height, use_composition, static_cast<uint32_t>(hr));
         ReleaseSwapChainOnRenderThread();
       } else {
         swap_chain_width = width;
@@ -2596,6 +3880,10 @@ struct D3D11FlipVideoRenderer::Impl {
     }
 
     ReleaseSwapChainOnRenderThread();
+    if (!use_composition) {
+      dcomp_surface.Reset();
+    }
+
     ComPtr<IDXGIDevice> dxgi_device;
     ComPtr<IDXGIAdapter> adapter;
     ComPtr<IDXGIFactory2> factory2;
@@ -2603,6 +3891,103 @@ struct D3D11FlipVideoRenderer::Impl {
         FAILED(dxgi_device->GetAdapter(adapter.GetAddressOf())) ||
         FAILED(adapter->GetParent(IID_PPV_ARGS(factory2.GetAddressOf())))) {
       return false;
+    }
+
+    if (use_composition) {
+      if (!dcomp_surface.EnsureInitialized(device.Get(), host)) {
+        *out_dcomp_failed = true;
+        return false;
+      }
+      struct CompAttempt {
+        UINT buffer_count;
+        UINT flags;
+        bool has_waitable;
+      };
+      const UINT waitable_flag =
+          DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+      const std::array<CompAttempt, 3> comp_attempts = {{
+          {2u, waitable_flag, true},
+          {3u, waitable_flag, true},
+          {2u, 0u, false},
+      }};
+      HRESULT hr = E_FAIL;
+      CompAttempt chosen{};
+      for (const auto& attempt : comp_attempts) {
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount = attempt.buffer_count;
+        desc.Scaling = DXGI_SCALING_STRETCH;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        desc.Flags = attempt.flags;
+        hr = factory2->CreateSwapChainForComposition(
+            device.Get(), &desc, nullptr,
+            swap_chain.ReleaseAndGetAddressOf());
+        if (SUCCEEDED(hr)) {
+          chosen = attempt;
+          break;
+        }
+        if (IsDeviceLostHresult(hr)) {
+          *out_device_lost = true;
+          return false;
+        }
+      }
+      if (FAILED(hr) || !swap_chain) {
+        LOG_WARN(
+            "D3D11 Flip CreateSwapChainForComposition failed (hr=0x{:08x}); "
+            "falling back to cropped WS_CHILD Flip Model",
+            static_cast<uint32_t>(hr));
+        dcomp_surface.Reset();
+        *out_dcomp_failed = true;
+        return false;
+      }
+
+      swap_chain_width = width;
+      swap_chain_height = height;
+      swap_chain_flags = chosen.flags;
+      swap_chain_hwnd = host;
+      swap_chain_is_composition = true;
+      tearing_supported = false;
+      swapchain_allows_tearing = false;
+      presented_once_on_swapchain = false;
+
+      if (chosen.has_waitable) {
+        ComPtr<IDXGISwapChain2> swap_chain2;
+        if (SUCCEEDED(swap_chain.As(&swap_chain2))) {
+          swap_chain2->SetMaximumFrameLatency(1);
+          frame_latency_waitable = swap_chain2->GetFrameLatencyWaitableObject();
+        }
+      }
+
+      if (!RefreshBackBufferRtvOnRenderThread()) {
+        ReleaseSwapChainOnRenderThread();
+        dcomp_surface.Reset();
+        *out_dcomp_failed = true;
+        return false;
+      }
+
+      dcomp_surface.SetSwapChainContent(swap_chain.Get());
+      {
+        std::lock_guard lock(mutex);
+        dcomp_visible = false;
+        if (visible_mode == PresentationMode::WindowedFlip) {
+          visible_mode = PresentationMode::Disabled;
+        }
+        UpdateAtomicsLocked();
+      }
+      if (!logged_dcomp_swapchain_config) {
+        logged_dcomp_swapchain_config = true;
+        LOG_INFO(
+            "D3D11 DirectComposition SwapChain ready: {}x{}, buffers={}, "
+            "waitable={}",
+            width, height, chosen.buffer_count,
+            frame_latency_waitable != nullptr);
+      }
+      return true;
     }
 
     BOOL allow_tearing = FALSE;
@@ -2672,6 +4057,7 @@ struct D3D11FlipVideoRenderer::Impl {
     swap_chain_height = height;
     swap_chain_flags = chosen.flags;
     swap_chain_hwnd = child;
+    swap_chain_is_composition = false;
     swapchain_allows_tearing = chosen.has_tearing;
     presented_once_on_swapchain = false;
 
@@ -2843,12 +4229,19 @@ struct D3D11FlipVideoRenderer::Impl {
     return true;
   }
 
-  void RenderSingleFrameOnRenderThread(const QueuedFrame& frame, HWND child,
-                                       int dst_w, int dst_h, bool low_latency,
-                                       bool child_is_visible,
+  void RenderSingleFrameOnRenderThread(const QueuedFrame& frame,
+                                       PresentationMode mode,
+                                       WindowedSurfaceBackend backend,
+                                       HWND host, HWND child, int dst_w,
+                                       int dst_h, bool low_latency,
+                                       bool surface_is_visible,
                                        double waitable_wait_ms) {
+    const bool use_composition =
+        (mode == PresentationMode::WindowedFlip &&
+         backend == WindowedSurfaceBackend::DirectComposition);
     if (!frame.valid || frame.width <= 0 || frame.height <= 0 ||
-        dst_w <= 0 || dst_h <= 0 || !child) {
+        dst_w <= 0 || dst_h <= 0 ||
+        (use_composition ? (host == nullptr) : (child == nullptr))) {
       return;
     }
 
@@ -2870,10 +4263,15 @@ struct D3D11FlipVideoRenderer::Impl {
       return;
     }
     bool device_lost = false;
+    bool dcomp_failed = false;
     if (!EnsureSwapChainOnRenderThread(
-            child, static_cast<UINT>(dst_w), static_cast<UINT>(dst_h),
-            &device_lost)) {
-      HandleRenderFailureOnRenderThread(device_lost, !device_lost);
+            mode, backend, host, child, static_cast<UINT>(dst_w),
+            static_cast<UINT>(dst_h), &device_lost, &dcomp_failed)) {
+      if (dcomp_failed) {
+        HandleDirectCompositionFailureOnRenderThread();
+      } else {
+        HandleRenderFailureOnRenderThread(device_lost, !device_lost);
+      }
       return;
     }
 
@@ -3316,7 +4714,8 @@ struct D3D11FlipVideoRenderer::Impl {
 
     const auto present_params = d3d11_flip::ComputePresentParams(
         low_latency, tearing_supported, swapchain_allows_tearing,
-        /*warmup_hidden_present=*/!child_is_visible);
+        /*warmup_hidden_present=*/!surface_is_visible,
+        /*is_composition_swapchain=*/swap_chain_is_composition);
     const auto commit_now = VideoLatencyFrame::Clock::now();
     const HRESULT hr =
         swap_chain->Present(present_params.sync_interval, present_params.flags);
@@ -3332,6 +4731,14 @@ struct D3D11FlipVideoRenderer::Impl {
       return;
     }
     if (FAILED(hr) && hr != DXGI_STATUS_OCCLUDED) {
+      if (swap_chain_is_composition) {
+        LOG_WARN(
+            "D3D11 DirectComposition Present failed (hr=0x{:08x}); degrading "
+            "windowed D3D11 to cropped WS_CHILD Flip Model",
+            static_cast<uint32_t>(hr));
+        HandleDirectCompositionFailureOnRenderThread();
+        return;
+      }
       LOG_WARN("D3D11 Flip Present failed (hr=0x{:08x}); falling back to WGL",
                static_cast<uint32_t>(hr));
       HandleRenderFailureOnRenderThread(/*device_lost=*/false,
@@ -3349,7 +4756,7 @@ struct D3D11FlipVideoRenderer::Impl {
     {
       std::lock_guard lock(mutex);
       const bool was_warming = state_machine.IsWarmingUp();
-      state_machine.OnFirstFramePresented();
+      state_machine.OnFirstFramePresented(mode, backend);
       const VideoRenderer::RenderOutcome outcome{
           VideoRenderer::RenderResult::rendered, frame.width, frame.height,
           frame.sequence};
@@ -3360,14 +4767,34 @@ struct D3D11FlipVideoRenderer::Impl {
           latest_outcome_stream != frame.remote_id;
       latest_outcome = outcome;
       latest_outcome_stream = frame.remote_id;
-      if (frame.sequence != 0 && last_counted_sequence != frame.sequence) {
+      if (!frame.is_seeded && frame.sequence != 0 &&
+          last_counted_sequence != frame.sequence) {
         last_counted_sequence = frame.sequence;
         ++presented_since_sync;
       }
       UpdateAtomicsLocked();
-      if (was_warming || outcome_changed) {
+      const bool need_dcomp_rebind =
+          swap_chain_is_composition && !dcomp_visible &&
+          state_machine.IsWindowedFlipActive();
+      if (was_warming || outcome_changed || need_dcomp_rebind) {
         notify_cb = dirty_callback;
       }
+    }
+    if (notify_cb) NotifyUi(notify_cb);
+  }
+
+  void HandleDirectCompositionFailureOnRenderThread() {
+    ReleaseSwapChainOnRenderThread();
+    dcomp_surface.Reset();
+    std::function<void()> notify_cb;
+    {
+      std::lock_guard lock(mutex);
+      state_machine.OnDirectCompositionFailed();
+      if (latest_frame.valid) {
+        cached_redraw_requested = true;
+      }
+      UpdateAtomicsLocked();
+      notify_cb = dirty_callback;
     }
     if (notify_cb) NotifyUi(notify_cb);
   }
@@ -3396,15 +4823,24 @@ struct D3D11FlipVideoRenderer::Impl {
       bool release_now = false;
       bool accept_frames = false;
       bool has_work = false;
-      bool child_is_visible = false;
+      bool surface_is_visible = false;
       {
         std::lock_guard lock(mutex);
         should_stop = stop_requested;
         release_now = std::exchange(release_resources_requested, false);
-        accept_frames = state_machine.ShouldAcceptFrames() &&
-                        child_hwnd != nullptr &&
-                        target_width > 0 && target_height > 0;
-        child_is_visible = child_visible;
+        const PresentationMode desired_mode = state_machine.DesiredMode();
+        const WindowedSurfaceBackend desired_backend =
+            state_machine.WindowedBackend();
+        const bool use_composition =
+            (desired_mode == PresentationMode::WindowedFlip &&
+             desired_backend == WindowedSurfaceBackend::DirectComposition);
+        const bool has_surface =
+            use_composition ? (host_hwnd != nullptr) : (child_hwnd != nullptr);
+        accept_frames = desired_mode != PresentationMode::Disabled &&
+                        has_surface && target_rect.IsValid();
+        surface_is_visible =
+            (visible_mode == desired_mode) &&
+            (use_composition ? dcomp_visible : child_visible);
         has_work = accept_frames &&
                    (pending_frame.valid ||
                     (cached_redraw_requested && latest_frame.valid));
@@ -3425,7 +4861,7 @@ struct D3D11FlipVideoRenderer::Impl {
       // frame so any frames arriving during VBlank supersede older ones.
       double wait_ms = 0.0;
       if (frame_latency_waitable && presented_once_on_swapchain &&
-          child_is_visible) {
+          surface_is_visible) {
         const auto t0 = VideoLatencyFrame::Clock::now();
         WaitForSingleObjectEx(frame_latency_waitable, 16, TRUE);
         wait_ms = std::chrono::duration<double, std::milli>(
@@ -3434,6 +4870,9 @@ struct D3D11FlipVideoRenderer::Impl {
       }
 
       QueuedFrame work_frame;
+      PresentationMode mode = PresentationMode::Disabled;
+      WindowedSurfaceBackend backend = WindowedSurfaceBackend::None;
+      HWND host = nullptr;
       HWND child = nullptr;
       int dst_w = 0;
       int dst_h = 0;
@@ -3445,15 +4884,24 @@ struct D3D11FlipVideoRenderer::Impl {
           ReleaseDeviceResourcesOnRenderThread();
           return;
         }
-        if (!state_machine.ShouldAcceptFrames() || !child_hwnd ||
-            target_width <= 0 || target_height <= 0) {
+        mode = state_machine.DesiredMode();
+        backend = state_machine.WindowedBackend();
+        const bool use_composition =
+            (mode == PresentationMode::WindowedFlip &&
+             backend == WindowedSurfaceBackend::DirectComposition);
+        if (mode == PresentationMode::Disabled ||
+            (use_composition ? (host_hwnd == nullptr)
+                             : (child_hwnd == nullptr)) ||
+            !target_rect.IsValid()) {
           continue;
         }
+        host = host_hwnd;
         child = child_hwnd;
-        dst_w = target_width;
-        dst_h = target_height;
+        dst_w = target_rect.width;
+        dst_h = target_rect.height;
         low_latency = low_latency_mode;
-        visible_now = child_visible;
+        visible_now = (visible_mode == mode) &&
+                      (use_composition ? dcomp_visible : child_visible);
 
         if (pending_frame.valid &&
             pending_frame.remote_id == selected_stream) {
@@ -3468,8 +4916,9 @@ struct D3D11FlipVideoRenderer::Impl {
       }
 
       if (work_frame.valid) {
-        RenderSingleFrameOnRenderThread(work_frame, child, dst_w, dst_h,
-                                        low_latency, visible_now, wait_ms);
+        RenderSingleFrameOnRenderThread(work_frame, mode, backend, host, child,
+                                        dst_w, dst_h, low_latency, visible_now,
+                                        wait_ms);
       }
     }
   }
@@ -3482,6 +4931,11 @@ D3D11FlipVideoRenderer::~D3D11FlipVideoRenderer() = default;
 
 bool D3D11FlipVideoRenderer::IsFlipModelSupported() {
   static const bool supported = QueryWindows10FlipSupport();
+  return supported;
+}
+
+bool D3D11FlipVideoRenderer::IsWindowedFlipSupported() {
+  static const bool supported = QueryWindowsWindowedFlipSupport();
   return supported;
 }
 
@@ -3507,6 +4961,11 @@ void D3D11FlipVideoRenderer::Detach() { impl_->DetachOnUiThread(); }
 
 bool D3D11FlipVideoRenderer::IsAttached() const {
   return impl_->attached_atomic.load(std::memory_order_acquire);
+}
+
+void D3D11FlipVideoRenderer::SetHostWglAlphaBits(int alpha_bits) {
+  std::lock_guard lock(impl_->mutex);
+  impl_->wgl_alpha_bits = (std::max)(0, alpha_bits);
 }
 
 bool D3D11FlipVideoRenderer::SetSelectedStream(std::string remote_id) {
@@ -3545,28 +5004,187 @@ void D3D11FlipVideoRenderer::SetDirectScanoutAllowed(bool allowed) {
     std::lock_guard lock(impl_->mutex);
     const bool prev_allowed = impl_->state_machine.IsAllowed();
     impl_->state_machine.SetAllowed(allowed);
+    const PresentationMode desired = impl_->state_machine.DesiredMode();
     if (!allowed) {
-      need_hide = impl_->child_visible || impl_->fullscreen_bypass_active;
-      impl_->pending_frame.Reset();
-      impl_->latest_frame.Reset();
-    } else if (!prev_allowed && impl_->latest_frame.valid) {
-      impl_->cached_redraw_requested = true;
-      need_wake = true;
+      need_hide = impl_->visible_mode == PresentationMode::FullscreenDirectScanout ||
+                  impl_->fullscreen_bypass_active ||
+                  (desired == PresentationMode::Disabled &&
+                   (impl_->child_visible || impl_->dcomp_visible));
+      if (desired == PresentationMode::Disabled) {
+        impl_->pending_frame.Reset();
+        impl_->latest_frame.Reset();
+      } else if (impl_->latest_frame.valid) {
+        impl_->cached_redraw_requested = true;
+        need_wake = true;
+      }
+    } else if (!prev_allowed) {
+      if (impl_->visible_mode == PresentationMode::WindowedFlip &&
+          (impl_->child_visible || impl_->dcomp_visible)) {
+        need_hide = true;
+      }
+      if (impl_->latest_frame.valid) {
+        impl_->cached_redraw_requested = true;
+        need_wake = true;
+      }
     }
     impl_->UpdateAtomicsLocked();
   }
   if (need_hide) {
-    impl_->HideChildAndRestoreFullscreenOnUiThread();
-  } else if (allowed) {
-    impl_->SyncOnUiThread(/*window_visible=*/true);
+    impl_->HideActiveSurfaceAndRestoreFullscreenOnUiThread();
+  }
+  if (allowed) {
+    impl_->SyncOnUiThread(/*window_visible=*/true, {},
+                          /*window_moving_or_resizing=*/false);
   }
   if (need_wake) {
     impl_->WakeRenderThread();
   }
 }
 
+void D3D11FlipVideoRenderer::SetWindowedFlipAllowed(
+    bool allowed, const WindowedSurfaceRect& video_rect) {
+  bool need_hide = false;
+  bool need_wake = false;
+  {
+    std::lock_guard lock(impl_->mutex);
+    const bool prev_allowed = impl_->state_machine.IsWindowedAllowed();
+    const bool rect_changed = (impl_->requested_windowed_rect != video_rect);
+    impl_->requested_windowed_rect = video_rect;
+    impl_->state_machine.SetWindowedAllowed(allowed);
+    if (allowed && video_rect.IsValid()) {
+      impl_->state_machine.SetWindowedRectValid(true);
+    } else if (!allowed) {
+      impl_->state_machine.SetWindowedRectValid(false);
+    }
+    const PresentationMode desired = impl_->state_machine.DesiredMode();
+    if (!allowed) {
+      need_hide = (impl_->visible_mode == PresentationMode::WindowedFlip) &&
+                  (impl_->child_visible || impl_->dcomp_visible);
+      if (desired == PresentationMode::Disabled) {
+        impl_->pending_frame.Reset();
+        impl_->latest_frame.Reset();
+      }
+    } else if ((!prev_allowed || rect_changed) && impl_->latest_frame.valid) {
+      impl_->cached_redraw_requested = true;
+      need_wake = true;
+    }
+    impl_->UpdateAtomicsLocked();
+  }
+  if (need_hide) {
+    impl_->HideActiveSurfaceAndRestoreFullscreenOnUiThread();
+  }
+  if (need_wake) {
+    impl_->WakeRenderThread();
+  }
+}
+
+void D3D11FlipVideoRenderer::SetWindowedControlHandleRequired(bool required) {
+  bool need_hide = false;
+  {
+    std::lock_guard lock(impl_->mutex);
+    impl_->state_machine.SetWindowedControlHandleRequired(required);
+    if (required &&
+        (impl_->control_handle_create_failed ||
+         !impl_->control_handle_state.IsValid())) {
+      impl_->state_machine.SetWindowedControlHandleReady(false);
+      need_hide = (impl_->visible_mode == PresentationMode::WindowedFlip) &&
+                  (impl_->child_visible || impl_->dcomp_visible);
+    } else if (!required) {
+      impl_->state_machine.SetWindowedControlHandleReady(true);
+    }
+    impl_->UpdateAtomicsLocked();
+  }
+  if (need_hide) {
+    impl_->HideActiveSurfaceAndRestoreFullscreenOnUiThread();
+  }
+}
+
+void D3D11FlipVideoRenderer::SetWindowedControlHandle(
+    const WindowedControlHandleState& handle) {
+  bool need_hide = false;
+  HWND host_copy = nullptr;
+  WindowedSurfaceRect rect_copy{};
+  bool sync_handle_now = false;
+  std::function<void()> notify_cb;
+  {
+    std::lock_guard lock(impl_->mutex);
+    impl_->control_handle_state = handle;
+    if (impl_->state_machine.IsWindowedControlHandleRequired() &&
+        !impl_->host_transparent_dcomp_ready) {
+      const bool ready = !impl_->control_handle_create_failed && handle.IsValid();
+      impl_->state_machine.SetWindowedControlHandleReady(ready);
+      if (!ready && impl_->visible_mode == PresentationMode::WindowedFlip &&
+          (impl_->child_visible || impl_->dcomp_visible)) {
+        need_hide = true;
+        notify_cb = impl_->dirty_callback;
+      }
+    }
+    host_copy = impl_->host_hwnd;
+    rect_copy = impl_->target_rect;
+    sync_handle_now =
+        !need_hide && !impl_->host_transparent_dcomp_ready &&
+        impl_->windowed_active_atomic.load(std::memory_order_acquire) &&
+        impl_->state_machine.ShouldShowWindowedControlHandle();
+    impl_->UpdateAtomicsLocked();
+  }
+  if (need_hide) {
+    impl_->HideActiveSurfaceAndRestoreFullscreenOnUiThread();
+    if (notify_cb) impl_->NotifyUi(notify_cb);
+  } else if (sync_handle_now && host_copy) {
+    if (!impl_->control_handle_window.Sync(host_copy, true, rect_copy, handle)) {
+      std::function<void()> fail_cb;
+      {
+        std::lock_guard lock(impl_->mutex);
+        impl_->control_handle_create_failed = true;
+        impl_->state_machine.SetWindowedControlHandleReady(false);
+        impl_->UpdateAtomicsLocked();
+        fail_cb = impl_->dirty_callback;
+      }
+      impl_->HideActiveSurfaceAndRestoreFullscreenOnUiThread();
+      if (fail_cb) impl_->NotifyUi(fail_cb);
+    }
+  }
+}
+
+void D3D11FlipVideoRenderer::SetWindowMovingOrResizing(bool moving) {
+  bool need_hide = false;
+  std::function<void()> notify_cb;
+  {
+    std::lock_guard lock(impl_->mutex);
+    impl_->state_machine.SetWindowMovingOrResizing(moving);
+    if (moving && impl_->visible_mode == PresentationMode::WindowedFlip &&
+        (impl_->child_visible || impl_->dcomp_visible)) {
+      need_hide = true;
+      notify_cb = impl_->dirty_callback;
+    }
+    impl_->UpdateAtomicsLocked();
+  }
+  if (need_hide) {
+    impl_->HideActiveSurfaceAndRestoreFullscreenOnUiThread();
+    if (notify_cb) impl_->NotifyUi(notify_cb);
+  }
+}
+
 bool D3D11FlipVideoRenderer::IsDirectScanoutActive() const {
+  return impl_->fullscreen_active_atomic.load(std::memory_order_acquire);
+}
+
+bool D3D11FlipVideoRenderer::IsWindowedFlipActive() const {
+  return impl_->windowed_active_atomic.load(std::memory_order_acquire);
+}
+
+bool D3D11FlipVideoRenderer::IsD3D11PresentationActive() const {
   return impl_->active_atomic.load(std::memory_order_acquire);
+}
+
+PresentationMode D3D11FlipVideoRenderer::ActivePresentationMode() const {
+  return static_cast<PresentationMode>(
+      impl_->active_mode_atomic.load(std::memory_order_acquire));
+}
+
+WindowedSurfaceBackend D3D11FlipVideoRenderer::ActiveWindowedBackend() const {
+  return static_cast<WindowedSurfaceBackend>(
+      impl_->active_windowed_backend_atomic.load(std::memory_order_acquire));
 }
 
 bool D3D11FlipVideoRenderer::ShouldAcceptFrames() const {
@@ -3584,14 +5202,23 @@ void D3D11FlipVideoRenderer::UpdateDirectScanoutStatsOverlay(
     impl_->stats_overlay = overlay;
     impl_->state_machine.SetStatsOverlayState(overlay.visible, has_content);
     host_copy = impl_->host_hwnd;
-    show_stats = impl_->active_atomic.load(std::memory_order_acquire) &&
-                 impl_->state_machine.ShouldShowStatsOverlay();
+    show_stats =
+        impl_->fullscreen_active_atomic.load(std::memory_order_acquire) &&
+        impl_->state_machine.ShouldShowStatsOverlay();
   }
   impl_->stats_window.Sync(host_copy, show_stats, overlay);
 }
 
 bool D3D11FlipVideoRenderer::SyncOnUiThread(bool window_visible) {
-  return impl_->SyncOnUiThread(window_visible);
+  return impl_->SyncOnUiThread(window_visible, {},
+                               /*window_moving_or_resizing=*/false);
+}
+
+bool D3D11FlipVideoRenderer::SyncOnUiThread(
+    bool window_visible, const WindowedSurfaceRect& fallback_video_rect,
+    bool window_moving_or_resizing) {
+  return impl_->SyncOnUiThread(window_visible, fallback_video_rect,
+                               window_moving_or_resizing);
 }
 
 bool D3D11FlipVideoRenderer::HasPendingUiUpdate() const {
@@ -3713,6 +5340,7 @@ bool D3D11FlipVideoRenderer::SeedFromNv12(
     q.remote_id.assign(remote_id);
     q.sequence = impl_->next_sequence++;
     q.timing = timing;
+    q.is_seeded = true;
     q.valid = true;
     impl_->latest_frame = q;
     if (!impl_->pending_frame.valid) {
@@ -3739,6 +5367,7 @@ bool D3D11FlipVideoRenderer::SeedFromNativeFrame(
     q.remote_id.assign(remote_id);
     q.sequence = impl_->next_sequence++;
     q.timing = timing;
+    q.is_seeded = true;
     q.valid = true;
     impl_->latest_frame = q;
     if (!impl_->pending_frame.valid) {
