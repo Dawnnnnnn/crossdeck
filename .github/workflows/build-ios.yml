@@ -159,7 +159,7 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-          cache: pip
+          cache: ${{ github.event_name != 'pull_request' && 'pip' || '' }}
           cache-dependency-path: .github/workflows/build-ios.yml
 
       - name: Check shared client version
@@ -196,8 +196,8 @@ jobs:
         uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: "${{ env.XMAKE_MIN_VERSION }}"
-          actions-cache-folder: ${{ runner.temp }}/crossdesk-ios-xmake-toolchain
-          actions-cache-key: ios-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-image${{ steps.native-cache-key.outputs.image }}-xcode27.1
+          actions-cache-folder: ${{ github.event_name != 'pull_request' && format('{0}/crossdesk-ios-xmake-toolchain', runner.temp) || '' }}
+          actions-cache-key: ${{ github.event_name != 'pull_request' && format('ios-toolchain-v1-{0}-{1}-image{2}-xcode27.1', runner.os, runner.arch, steps.native-cache-key.outputs.image) || '' }}
 
       # Keep recipe/patch and toolchain changes outside the fallback boundary.
       - name: Restore native dependencies
@@ -230,7 +230,7 @@ jobs:
             tee "${RUNNER_TEMP}/ios-native-prepare.log"
 
       - name: Save native dependencies
-        if: steps.native-cache-key.outputs.incremental == 'true' && steps.native-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.native-cache-key.outputs.incremental == 'true' && steps.native-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: apps/ios/.xmake/packages
@@ -266,7 +266,7 @@ jobs:
             tee "${RUNNER_TEMP}/ios-native-build.log"
 
       - name: Save legacy native dependencies
-        if: steps.native-cache-key.outputs.incremental != 'true' && steps.native-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.native-cache-key.outputs.incremental != 'true' && steps.native-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: apps/ios/.xmake/packages

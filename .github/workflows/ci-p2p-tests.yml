@@ -112,7 +112,7 @@ jobs:
           test -f "${NICE_PREFIX}/include/nice/punch.h"
 
       - name: Save patched ABI=5 libnice cache
-        if: steps.libnice-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.libnice-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: ~/.cache/crossdesk-ci/nice-install
@@ -364,8 +364,14 @@ jobs:
           sys.exit(1 if failures else 0)
           PY
 
+      - name: Check unit-test ccache for content changes
+        id: cache-fingerprint
+        if: success() && github.event_name != 'pull_request' && steps.unit-ccache.outputs.cache-hit != 'true'
+        shell: bash
+        run: node .github/scripts/cache_fingerprint.mjs --directory "$HOME/.cache/crossdesk-p2p-ccache"
+
       - name: Save unit-test ccache
-        if: always() && steps.unit-ccache.outputs.cache-hit != 'true'
+        if: success() && github.event_name != 'pull_request' && steps.unit-ccache.outputs.cache-hit != 'true' && steps.cache-fingerprint.outputs.changed == 'true'
         uses: actions/cache/save@v5
         with:
           path: ~/.cache/crossdesk-p2p-ccache
@@ -455,7 +461,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Save Windows x86 Xmake packages cache
-        if: steps.xmake-pkg-cache.outputs.cache-hit != 'true'
+        if: success() && github.event_name != 'pull_request' && steps.xmake-pkg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: |

@@ -74,7 +74,7 @@ jobs:
         uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-          cache: pip
+          cache: ${{ github.event_name != 'pull_request' && 'pip' || '' }}
           # Python build dependencies are declared in this workflow. This file
           # also exists when source_tag checks out an older Android release.
           cache-dependency-path: .github/workflows/build-android.yml
@@ -123,7 +123,7 @@ jobs:
 
       # Save immediately after installation, even if a later APK build fails.
       - name: Save Android SDK
-        if: steps.android-sdk-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.android-sdk-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: ${{ env.ANDROID_HOME }}
@@ -138,8 +138,8 @@ jobs:
         uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: ${{ env.XMAKE_MIN_VERSION }}
-          actions-cache-folder: .xmake-toolchain-cache
-          actions-cache-key: ${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-android-xmake${{ env.XMAKE_MIN_VERSION }}
+          actions-cache-folder: ${{ github.event_name != 'pull_request' && '.xmake-toolchain-cache' || '' }}
+          actions-cache-key: ${{ github.event_name != 'pull_request' && format('{0}-{1}-ubuntu24.04-android-xmake{2}', runner.os, runner.arch, env.XMAKE_MIN_VERSION) || '' }}
 
       - name: Set native dependency cache key
         id: native-cache-key
@@ -170,7 +170,7 @@ jobs:
         run: python3 -B apps/android/scripts/build_native.py --configure-only
 
       - name: Save native dependencies
-        if: steps.native-cache-key.outputs.incremental == 'true' && steps.native-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.native-cache-key.outputs.incremental == 'true' && steps.native-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: apps/android/.native/packages
@@ -256,7 +256,7 @@ jobs:
           done
 
       - name: Save legacy native dependencies
-        if: steps.native-cache-key.outputs.incremental != 'true' && steps.native-cache.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && steps.native-cache-key.outputs.incremental != 'true' && steps.native-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
           path: apps/android/.native/packages
