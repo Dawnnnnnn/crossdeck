@@ -8,7 +8,7 @@ set -euo pipefail
 
 arch="${1:?arch is required (x86_64 or arm64)}"
 out="${2:?probe output directory is required}"
-root="$(cd "$(dirname "$0")/../../../../../.." && pwd)"
+root="$(cd "$(dirname "$0")/../../../../.." && pwd)"
 
 case "$arch" in
   x86_64) osx_arch=x86_64 ;;

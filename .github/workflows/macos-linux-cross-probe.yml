@@ -125,6 +125,7 @@ jobs:
           bash apps/desktop/scripts/macos/linux-cross/build_probe.sh "${{ matrix.arch }}" "$PROBE_ROOT"
 
       - name: Upload Mach-O probe results
+        if: always()
         uses: actions/upload-artifact@v6
         with:
           name: crossdeck-linux-cross-probe-${{ matrix.arch }}
@@ -132,5 +133,5 @@ jobs:
             ${{ runner.temp }}/crossdeck-cross-probe/objects
             ${{ runner.temp }}/crossdeck-cross-probe/metal-probe
             ${{ runner.temp }}/crossdeck-cross-probe/probe.txt
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 7
