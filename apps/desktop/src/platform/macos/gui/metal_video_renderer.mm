@@ -611,6 +611,7 @@ NSDictionary<NSAttributedStringKey, id>* CrossDeskOverlayTextAttrs(
     self.layer.backgroundColor = NSColor.blackColor.CGColor;
     self.layer.masksToBounds = YES;
     _surface = [CAMetalLayer layer];
+    _surface.backgroundColor = NSColor.blackColor.CGColor;
     _surface.contentsGravity = kCAGravityResizeAspect;
     // Desktop capture pixels are in sRGB primaries. Tagging CAMetalLayer
     // explicitly lets macOS map sRGB accurately on Display P3 panels
@@ -1183,6 +1184,7 @@ struct Nv12Color {
   uint32_t full_range = 0;
   uint32_t bt709 = 0;
   float detail = 0;
+  uint32_t upscale_mode = 0;
 };
 
 struct FrameSlot {
@@ -1481,9 +1483,9 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
 
   // In direct-scanout mode, align drawableSize 1:1 to physical display pixels
   // so WindowServer can bypass composition and scan out CAMetalLayer directly.
-  // Otherwise keep letterboxing in the compositor while sizing the drawable to
-  // the physical video region (preserving source aspect ratio) so upscaling
-  // runs in our shader instead of WindowServer bilinear stretching.
+  // Otherwise keep the drawable bounded by source dimensions so WindowServer
+  // composition finishes cleanly within a single VSync interval while our
+  // lightweight source-resolution CAS pass preserves text contrast.
   if (direct_scanout) {
     const CGSize size = CGSizeMake(
         std::max<CGFloat>(1.0, std::round(raster_width)),
@@ -1495,16 +1497,11 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
       [CATransaction commit];
     }
   } else if (source_width > 0 && source_height > 0) {
-    constexpr CGFloat kMaxDrawableDimension = 16384.0;
-    const CGFloat max_width = std::clamp<CGFloat>(
-        std::round(raster_width), 1.0, kMaxDrawableDimension);
-    const CGFloat max_height = std::clamp<CGFloat>(
-        std::round(raster_height), 1.0, kMaxDrawableDimension);
     const CGFloat scale = std::min<CGFloat>(
-        max_width / source_width, max_height / source_height);
+        {1.0, raster_width / source_width, raster_height / source_height});
     const CGSize size = CGSizeMake(
-        std::clamp<CGFloat>(std::round(source_width * scale), 1.0, max_width),
-        std::clamp<CGFloat>(std::round(source_height * scale), 1.0, max_height));
+        std::max<CGFloat>(1.0, std::round(source_width * scale)),
+        std::max<CGFloat>(1.0, std::round(source_height * scale)));
     if (!CGSizeEqualToSize(layer.drawableSize, size)) {
       [CATransaction begin];
       [CATransaction setDisableActions:YES];
@@ -1522,6 +1519,30 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
       layer.drawableSize = fallback;
       [CATransaction commit];
     }
+  }
+
+  NSString* desired_gravity =
+      direct_scanout ? kCAGravityResize : kCAGravityResizeAspect;
+  const bool needs_gravity_transition =
+      ![layer.contentsGravity isEqualToString:desired_gravity];
+  struct ScopedTransactionPresent {
+    CAMetalLayer* target = nil;
+    bool active = false;
+    ~ScopedTransactionPresent() {
+      if (active && target != nil) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        target.presentsWithTransaction = NO;
+        [CATransaction commit];
+      }
+    }
+  } transaction_present{layer, false};
+  if (needs_gravity_transition) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.presentsWithTransaction = YES;
+    [CATransaction commit];
+    transaction_present.active = true;
   }
 
   const auto start = VideoLatencyFrame::Clock::now();
@@ -1645,8 +1666,23 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     [clear_command addCompletedHandler:^(id<MTLCommandBuffer>) {
       OnGpuCompleted(completion_frames, kFrameSlotCount, 0, epoch);
     }];
-    [clear_command presentDrawable:drawable];
-    [clear_command commit];
+    if (transaction_present.active) {
+      [clear_command commit];
+      [clear_command waitUntilScheduled];
+      [CATransaction begin];
+      [CATransaction setDisableActions:YES];
+      layer.contentsGravity = desired_gravity;
+      [drawable present];
+      [CATransaction commit];
+      [CATransaction begin];
+      [CATransaction setDisableActions:YES];
+      layer.presentsWithTransaction = NO;
+      [CATransaction commit];
+      transaction_present.active = false;
+    } else {
+      [clear_command presentDrawable:drawable];
+      [clear_command commit];
+    }
     if (notify) notify();
     return;
   }
@@ -1706,18 +1742,27 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
 
   // Leave native-size and reduced video unchanged. Fade the upscale filter in
   // over the first 25% of enlargement to avoid a jump on window resize.
+  // Direct-to-Display renders at physical display pixels (mode 2: 5-tap
+  // Catmull-Rom + reused-sample CAS); compositor mode renders at source size
+  // (mode 1: lightweight 5-tap source-resolution CAS pre-sharpen) to stay
+  // within a single VSync interval.
   const double target_video_w = use_direct_viewport
       ? direct_viewport.width
-      : static_cast<double>(drawable.texture.width);
+      : raster_width;
   const double target_video_h = use_direct_viewport
       ? direct_viewport.height
-      : static_cast<double>(drawable.texture.height);
+      : raster_height;
   const double enlargement = std::min(
       target_video_w / std::max<double>(1.0, static_cast<double>(y_texture.width)),
       target_video_h / std::max<double>(1.0, static_cast<double>(y_texture.height)));
-  color.detail = enlargement > 1.001
-      ? static_cast<float>(std::clamp((enlargement - 1.0) * 4.0, 0.0, 1.0))
-      : 0.0f;
+  if (enlargement > 1.001) {
+    color.detail =
+        static_cast<float>(std::clamp((enlargement - 1.0) * 4.0, 0.0, 1.0));
+    color.upscale_mode = use_direct_viewport ? 2u : 1u;
+  } else {
+    color.detail = 0.0f;
+    color.upscale_mode = 0u;
+  }
   [encoder setRenderPipelineState:pipeline];
   [encoder setFragmentBytes:&color length:sizeof(color) atIndex:0];
   [encoder setFragmentTexture:y_texture atIndex:0];
@@ -1789,10 +1834,30 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
       timing.MarkPresented(*presented_at);
     }
   }];
-  [command_buffer presentDrawable:drawable];
-  timing.MarkStage(VideoFrameStage::committed, VideoLatencyFrame::Clock::now(),
-                   drawable_wait_ms);
-  [command_buffer commit];
+  if (transaction_present.active) {
+    // Atomically commit the new drawable together with the matching
+    // contentsGravity on the single mode-transition frame so WindowServer
+    // never stretches the previous drawable across a mismatched aspect ratio.
+    timing.MarkStage(VideoFrameStage::committed, VideoLatencyFrame::Clock::now(),
+                     drawable_wait_ms);
+    [command_buffer commit];
+    [command_buffer waitUntilScheduled];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.contentsGravity = desired_gravity;
+    [drawable present];
+    [CATransaction commit];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.presentsWithTransaction = NO;
+    [CATransaction commit];
+    transaction_present.active = false;
+  } else {
+    [command_buffer presentDrawable:drawable];
+    timing.MarkStage(VideoFrameStage::committed, VideoLatencyFrame::Clock::now(),
+                     drawable_wait_ms);
+    [command_buffer commit];
+  }
   if (notify) notify();
 }
 
@@ -1897,6 +1962,7 @@ struct Nv12Color {
   uint full_range;
   uint bt709;
   float detail;
+  uint upscale_mode;
 };
 
 fragment half4 nv12_fragment(
@@ -1908,10 +1974,11 @@ fragment half4 nv12_fragment(
                                   address::clamp_to_edge,
                                   filter::linear);
   float y;
-  // Upscale luma with 5-tap Catmull-Rom Bicubic and contrast-adaptive
-  // sharpening (CAS), keeping 1:1/downscaled frames on the fast linear path
-  // and leaving chroma linear to avoid color fringing.
-  if (color.detail > 0.0) {
+  // Mode 2 (Direct-to-Display physical-pixel enlargement): 5-tap Catmull-Rom
+  // Bicubic luma reusing the 4 cardinal samples for CAS (6 fetches total).
+  // Mode 1 (compositor source-size enlargement): lightweight 5-tap source-res
+  // CAS pre-sharpen (6 fetches total). Mode 0: untouched single linear fetch.
+  if (color.upscale_mode == 2u && color.detail > 0.0) {
     float2 tex_size = float2(float(y_texture.get_width()),
                              float(y_texture.get_height()));
     float2 inv_tex_size = float2(1.0) / max(tex_size, float2(1.0));
@@ -1940,31 +2007,32 @@ fragment half4 nv12_fragment(
     float wr = w3.x * w12.y;
     float wb = w12.x * w3.y;
 
-    float bicubic_y =
-        y_texture.sample(video_sampler, float2(tc12.x, tc0.y)).r * wt +
-        y_texture.sample(video_sampler, float2(tc0.x, tc12.y)).r * wl +
-        y_texture.sample(video_sampler, float2(tc12.x, tc12.y)).r * wc +
-        y_texture.sample(video_sampler, float2(tc3.x, tc12.y)).r * wr +
-        y_texture.sample(video_sampler, float2(tc12.x, tc3.y)).r * wb;
+    float y_t = y_texture.sample(video_sampler, float2(tc12.x, tc0.y)).r;
+    float y_l = y_texture.sample(video_sampler, float2(tc0.x, tc12.y)).r;
+    float y_c = y_texture.sample(video_sampler, float2(tc12.x, tc12.y)).r;
+    float y_r = y_texture.sample(video_sampler, float2(tc3.x, tc12.y)).r;
+    float y_b = y_texture.sample(video_sampler, float2(tc12.x, tc3.y)).r;
+
+    float bicubic_y = y_t * wt + y_l * wl + y_c * wc + y_r * wr + y_b * wb;
     y = saturate(bicubic_y / (wt + wl + wc + wr + wb));
 
-    float2 cas_step = clamp(
-        float2(abs(dfdx(in.texcoord.x)), abs(dfdy(in.texcoord.y))),
-        inv_tex_size * 0.5, inv_tex_size);
-    float y_n = y_texture.sample(
-        video_sampler, clamp(in.texcoord + float2(0.0, -cas_step.y), min_tc, max_tc)).r;
-    float y_s = y_texture.sample(
-        video_sampler, clamp(in.texcoord + float2(0.0,  cas_step.y), min_tc, max_tc)).r;
-    float y_w = y_texture.sample(
-        video_sampler, clamp(in.texcoord + float2(-cas_step.x, 0.0), min_tc, max_tc)).r;
-    float y_e = y_texture.sample(
-        video_sampler, clamp(in.texcoord + float2( cas_step.x, 0.0), min_tc, max_tc)).r;
-
+    float min_luma = min(y, min(min(y_t, y_b), min(y_l, y_r)));
+    float max_luma = max(y, max(max(y_t, y_b), max(y_l, y_r)));
+    float amp = sqrt(clamp(
+        min(min_luma, 1.0 - max_luma) / max(max_luma, 0.0001), 0.0, 1.0));
+    float weight = amp * (-0.14 * color.detail);
+    y = saturate((y + weight * (y_t + y_b + y_l + y_r)) / (1.0 + 4.0 * weight));
+  } else if (color.upscale_mode == 1u && color.detail > 0.0) {
+    y = y_texture.sample(video_sampler, in.texcoord).r;
+    float y_n = y_texture.sample(video_sampler, in.texcoord, int2( 0, -1)).r;
+    float y_s = y_texture.sample(video_sampler, in.texcoord, int2( 0,  1)).r;
+    float y_w = y_texture.sample(video_sampler, in.texcoord, int2(-1,  0)).r;
+    float y_e = y_texture.sample(video_sampler, in.texcoord, int2( 1,  0)).r;
     float min_luma = min(y, min(min(y_n, y_s), min(y_w, y_e)));
     float max_luma = max(y, max(max(y_n, y_s), max(y_w, y_e)));
     float amp = sqrt(clamp(
         min(min_luma, 1.0 - max_luma) / max(max_luma, 0.0001), 0.0, 1.0));
-    float weight = amp * (-0.15 * color.detail);
+    float weight = amp * (-0.16 * color.detail);
     y = saturate((y + weight * (y_n + y_s + y_w + y_e)) / (1.0 + 4.0 * weight));
   } else {
     y = y_texture.sample(video_sampler, in.texcoord).r;
@@ -2599,11 +2667,12 @@ struct MacMetalVideoRenderer::Impl {
         video_view.layer.zPosition = 1;
       }
       if (metal_layer != nil) {
-        metal_layer.contentsGravity = kCAGravityResize;
+        // contentsGravity switches atomically on the render queue with the
+        // first frame rendered for this mode so the previous drawable is never
+        // stretched across a mismatched aspect ratio.
         metal_layer.opaque = YES;
         metal_layer.framebufferOnly = YES;
         metal_layer.displaySyncEnabled = NO;
-        metal_layer.presentsWithTransaction = NO;
       }
       LOG_INFO("macOS Metal Direct-to-Display scanout enabled");
     } else {
@@ -2620,9 +2689,6 @@ struct MacMetalVideoRenderer::Impl {
         RestoreVideoViewOrder();
       } else if (video_view != nil) {
         video_view.layer.zPosition = -1;
-      }
-      if (metal_layer != nil) {
-        metal_layer.contentsGravity = kCAGravityResizeAspect;
       }
       if (slint_view != nil) {
         slint_view.needsDisplay = YES;
@@ -3193,7 +3259,8 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
           impl_->frames->raster_height = raster_limit.height;
           impl_->frames->surface_visible = true;
           impl_->frames->direct_scanout_active = direct_scanout;
-          dispatch_epoch = impl_->frames->TryScheduleLocked(false);
+          dispatch_epoch =
+              impl_->frames->TryScheduleLocked(geometry_dirty || size_changed);
         }
         DispatchRender(impl_->frames, dispatch_epoch);
       };

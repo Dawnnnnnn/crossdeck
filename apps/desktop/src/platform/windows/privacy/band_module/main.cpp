@@ -55,6 +55,27 @@ class Windows {
     atom_ = RegisterClassExW(&cls);
     return atom_ ? Reconcile() : Fail(L"Register high-band window class");
   }
+  bool HasObscuringWindowInBand(HWND hwnd, const RECT& cover_rect) const {
+    constexpr int kMaxWalkSteps = 512;
+    HWND cursor = GetWindow(hwnd, GW_HWNDPREV);
+    for (int step = 0; cursor && step < kMaxWalkSteps;
+         ++step, cursor = GetWindow(cursor, GW_HWNDPREV)) {
+      const auto is_own_cover = std::any_of(
+          windows_.begin(), windows_.end(), [&](const PrivacyBandWindow& w) {
+            return reinterpret_cast<HWND>(w.hwnd) == cursor;
+          });
+      if (is_own_cover || !IsWindowVisible(cursor)) continue;
+      DWORD band = 0;
+      if (!get_band_(cursor, &band) || band != kPrivacyWindowBand) continue;
+      RECT other_rect{};
+      RECT overlap{};
+      if (GetWindowRect(cursor, &other_rect) &&
+          IntersectRect(&overlap, &other_rect, &cover_rect)) {
+        return true;
+      }
+    }
+    return false;
+  }
   bool Reconcile() {
     InterlockedExchange(&shared_->topology_pending, 1);
     std::vector<RECT> monitors;
@@ -86,14 +107,19 @@ class Windows {
                        [&](const auto& w) { return SameRect(w.rect, rect); });
       if (found != windows_.end()) {
         // Windows can reposition a top-level window during DPI/hotplug before
-        // delivering WM_DISPLAYCHANGE. Restore the intended monitor bounds.
+        // delivering WM_DISPLAYCHANGE, or raise another window in the same
+        // band above our cover. Restore bounds and topmost Z-order only when
+        // drift or same-band occlusion is observed.
         HWND hwnd = reinterpret_cast<HWND>(found->hwnd);
         RECT actual{};
-        if ((!GetWindowRect(hwnd, &actual) || !SameRect(actual, rect) ||
-             !IsWindowVisible(hwnd)) &&
-            !SetWindowPos(hwnd, nullptr, rect.left, rect.top,
+        const bool geometry_drifted = !GetWindowRect(hwnd, &actual) ||
+                                      !SameRect(actual, rect) ||
+                                      !IsWindowVisible(hwnd);
+        if ((geometry_drifted || HasObscuringWindowInBand(hwnd, rect)) &&
+            !SetWindowPos(hwnd, HWND_TOPMOST, rect.left, rect.top,
                           rect.right - rect.left, rect.bottom - rect.top,
-                          SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW))
+                          SWP_NOACTIVATE | SWP_SHOWWINDOW |
+                              SWP_NOOWNERZORDER))
           return Fail(L"Reposition high-band cover");
         continue;
       }
@@ -111,9 +137,10 @@ class Windows {
       const HRESULT peek = DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK,
                                                  &yes, sizeof(yes));
       if (FAILED(peek)) return Fail(L"Exclude high-band cover from Peek", peek);
-      if (!SetWindowPos(hwnd, nullptr, rect.left, rect.top,
+      if (!SetWindowPos(hwnd, HWND_TOPMOST, rect.left, rect.top,
                         rect.right - rect.left, rect.bottom - rect.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW) ||
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW |
+                            SWP_NOOWNERZORDER) ||
           !RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW))
         return Fail(L"Present high-band cover");
     }
