@@ -9,6 +9,7 @@
 #include "audio_jitter_buffer.h"
 #include "features/devices/mac_audio_unit_output.h"
 #include "features/devices/peer_audio_stream.h"
+#include "../src/platform/windows/speaker_capturer/wasapi_pcm_converter.h"
 
 namespace {
 
@@ -26,8 +27,9 @@ bool TestPeerAudioStreamConstants() {
   using Stream = crossdesk::PeerAudioStream;
   bool ok = true;
   ok &= Expect(Stream::kBytesPerMs == 96, "48 kHz mono S16 must be 96 bytes/ms");
-  ok &= Expect(Stream::kInitialPrebufferMs == 6, "adaptive prebuffer must start at 6 ms");
-  ok &= Expect(Stream::kHealthyPrebufferMs == 8, "healthy prebuffer ceiling must be 8 ms");
+  ok &= Expect(Stream::kMinPrebufferMs == 11, "adaptive prebuffer floor must be 11 ms");
+  ok &= Expect(Stream::kInitialPrebufferMs == 11, "adaptive prebuffer must start at 11 ms");
+  ok &= Expect(Stream::kHealthyPrebufferMs == 11, "healthy prebuffer target must be 11 ms");
   ok &= Expect(Stream::kMaxPrebufferMs == 30, "adaptive prebuffer max ceiling must be 30 ms");
   ok &= Expect(Stream::kNormalRecoverMs < Stream::kMildCatchupEnterMs,
                "normal recovery threshold must stay below mild catch-up entry");
@@ -35,9 +37,11 @@ bool TestPeerAudioStreamConstants() {
                "mild catch-up entry must stay below fast catch-up exit");
   ok &= Expect(Stream::kFastCatchupExitMs < Stream::kFastCatchupEnterMs,
                "fast catch-up exit must provide hysteresis below fast entry");
-  ok &= Expect(Stream::kMaxQueuedMs == 140, "backlog cap must be tightened to 140 ms");
-  ok &= Expect(Stream::kAvSyncMaxTargetQueueMs == 55,
-               "A/V sync relaxed audio target cap must be 55 ms");
+  ok &= Expect(Stream::kMaxQueuedMs == 70, "backlog cap must be tightened to 70 ms");
+  ok &= Expect(Stream::kAvSyncMaxTargetQueueMs == 20,
+               "A/V sync relaxed audio target cap must be 20 ms");
+  ok &= Expect(std::fabs(Stream::kAvSyncExtremeBehindMs - 50.0) < 1e-6,
+               "A/V sync extreme behind fast-cut threshold must be 50 ms");
   ok &= Expect(Stream::kAvSyncMinSlowRatio >= 0.984f &&
                    Stream::kAvSyncMaxFastRatio <= 1.036f,
                "A/V sync ratio range must stay within 0.985x-1.035x");
@@ -97,35 +101,35 @@ bool TestPeerAudioStreamHysteresis() {
                     Stream::kNormalRatio),
                "fast catch-up must immediately recover to 1.0x if queue drops to 20 ms");
 
-  // Parameterized 6 ms clean-LAN queue policy:
-  // steady 0..19 ms stays 1.0x; >= 20 ms enters mild 1.02x; <= 9 ms exits to 1.0x;
-  // >= 50 ms enters fast 1.04x; <= 32 ms steps back to mild.
-  for (int ms : {0, 6, 9, 14, 19}) {
+  // Parameterized 11 ms clean-LAN queue policy:
+  // steady 0..24 ms stays 1.0x; >= 25 ms enters mild 1.02x; <= 14 ms exits to 1.0x;
+  // >= 55 ms enters fast 1.04x; <= 37 ms steps back to mild.
+  for (int ms : {0, 11, 14, 20, 24}) {
     ok &= Expect(Near(Stream::ComputeQueueFrequencyRatio(false, ms * kBpm,
-                                                         Stream::kNormalRatio, 6),
+                                                         Stream::kNormalRatio, 11),
                       Stream::kNormalRatio),
-                 "6 ms target steady-state must stay locked at 1.0x");
+                 "11 ms target steady-state must stay locked at 1.0x");
   }
-  ok &= Expect(Near(Stream::ComputeQueueFrequencyRatio(false, 20 * kBpm,
-                                                       Stream::kNormalRatio, 6),
+  ok &= Expect(Near(Stream::ComputeQueueFrequencyRatio(false, 25 * kBpm,
+                                                       Stream::kNormalRatio, 11),
                     Stream::kMildCatchupRatio),
-               "6 ms target must enter mild catch-up at 20 ms");
-  ok &= Expect(Near(Stream::ComputeQueueFrequencyRatio(false, 10 * kBpm,
-                                                       Stream::kMildCatchupRatio, 6),
+               "11 ms target must enter mild catch-up at 25 ms");
+  ok &= Expect(Near(Stream::ComputeQueueFrequencyRatio(false, 15 * kBpm,
+                                                       Stream::kMildCatchupRatio, 11),
                     Stream::kMildCatchupRatio),
-               "6 ms target must hold mild catch-up at 10 ms");
-  ok &= Expect(Near(Stream::ComputeQueueFrequencyRatio(false, 9 * kBpm,
-                                                       Stream::kMildCatchupRatio, 6),
+               "11 ms target must hold mild catch-up at 15 ms");
+  ok &= Expect(Near(Stream::ComputeQueueFrequencyRatio(false, 14 * kBpm,
+                                                       Stream::kMildCatchupRatio, 11),
                     Stream::kNormalRatio),
-               "6 ms target must recover to 1.0x at 9 ms");
-  ok &= Expect(Near(Stream::ComputeQueueFrequencyRatio(false, 50 * kBpm,
-                                                       Stream::kMildCatchupRatio, 6),
+               "11 ms target must recover to 1.0x at 14 ms");
+  ok &= Expect(Near(Stream::ComputeQueueFrequencyRatio(false, 55 * kBpm,
+                                                       Stream::kMildCatchupRatio, 11),
                     Stream::kFastCatchupRatio),
-               "6 ms target must enter fast catch-up at 50 ms");
-  ok &= Expect(Near(Stream::ComputeQueueFrequencyRatio(false, 32 * kBpm,
-                                                       Stream::kFastCatchupRatio, 6),
+               "11 ms target must enter fast catch-up at 55 ms");
+  ok &= Expect(Near(Stream::ComputeQueueFrequencyRatio(false, 37 * kBpm,
+                                                       Stream::kFastCatchupRatio, 11),
                     Stream::kMildCatchupRatio),
-               "6 ms target must step down from fast catch-up at 32 ms");
+               "11 ms target must step down from fast catch-up at 37 ms");
   return ok;
 }
 
@@ -160,21 +164,21 @@ bool TestPeerAudioStreamConvergenceSimulation() {
   ok &= Expect(converged_at_ms > 0 && converged_at_ms <= 2500,
                "85 ms backlog must converge back to <=22 ms within 2.5 s");
 
-  // Clean LAN 6 ms target: 35 ms jitter spike must converge back to <= 9 ms within 1.5 s.
-  queued_ms = 35.0;
+  // Clean LAN 11 ms target: 40 ms jitter spike must converge back to <= 14 ms within 1.5 s.
+  queued_ms = 40.0;
   ratio = Stream::kNormalRatio;
   int lan_converged_ms = -1;
   for (int t_ms = 0; t_ms < 2500; t_ms += 10) {
     const int queued_bytes = static_cast<int>(queued_ms * Stream::kBytesPerMs);
-    ratio = Stream::ComputeQueueFrequencyRatio(false, queued_bytes, ratio, 6);
+    ratio = Stream::ComputeQueueFrequencyRatio(false, queued_bytes, ratio, 11);
     queued_ms = std::max(0.0, queued_ms + 10.0 - 10.0 * ratio);
     if (lan_converged_ms < 0 && Near(ratio, Stream::kNormalRatio) &&
-        queued_bytes <= 9 * Stream::kBytesPerMs) {
+        queued_bytes <= 14 * Stream::kBytesPerMs) {
       lan_converged_ms = t_ms;
     }
   }
   ok &= Expect(lan_converged_ms > 0 && lan_converged_ms <= 1500,
-               "6 ms LAN target must drain 35 ms spike back to <=9 ms within 1.5 s");
+               "11 ms LAN target must drain 40 ms spike back to <=14 ms within 1.5 s");
   return ok;
 }
 
@@ -183,20 +187,20 @@ bool TestPeerAudioStreamBacklogAndFadeIn() {
   constexpr int kBpm = Stream::kBytesPerMs;
   bool ok = true;
 
-  ok &= Expect(!Stream::ExceedsBacklogLimit(130 * kBpm, 0, 10 * kBpm),
-               "140 ms exact total must not trigger backlog reset");
-  ok &= Expect(Stream::ExceedsBacklogLimit(131 * kBpm, 0, 10 * kBpm),
-               "141 ms total must trigger backlog reset");
-  ok &= Expect(Stream::ExceedsBacklogLimit(125 * kBpm, 10 * kBpm, 10 * kBpm),
-               "pending bytes must be accounted in backlog cap");
+  ok &= Expect(!Stream::ExceedsBacklogLimit(60 * kBpm, 0, 10 * kBpm),
+               "70 ms exact total must not trigger backlog reset");
+  ok &= Expect(Stream::ExceedsBacklogLimit(61 * kBpm, 0, 10 * kBpm),
+               "71 ms total must trigger backlog reset");
+  ok &= Expect(Stream::ExceedsBacklogLimit(55 * kBpm, 10 * kBpm, 10 * kBpm),
+               "pending bytes must be accounted in 70 ms backlog cap");
 
   ok &= Expect(Stream::BacklogRetainBytes(10 * kBpm) == 10 * kBpm,
                "10 ms packet after reset must be retained in full at 20 ms default");
-  ok &= Expect(Stream::BacklogRetainBytes(10 * kBpm, 6) == 6 * kBpm,
-               "10 ms packet with 6 ms retain must trim to 6 ms");
+  ok &= Expect(Stream::BacklogRetainBytes(20 * kBpm, 11) == 11 * kBpm,
+               "20 ms packet with 11 ms retain must trim to 11 ms");
   ok &= Expect(Stream::BacklogRetainBytes(80 * kBpm) == 20 * kBpm,
                "oversized burst after reset must trim down to 20 ms");
-  ok &= Expect(Stream::BacklogRetainBytes(80 * kBpm, 6) % static_cast<int>(sizeof(int16_t)) == 0,
+  ok &= Expect(Stream::BacklogRetainBytes(80 * kBpm, 11) % static_cast<int>(sizeof(int16_t)) == 0,
                "retained byte count must stay S16-aligned");
 
   // Fade-in ramp must start smoothly near zero and leave tail untouched without overflow.
@@ -227,40 +231,40 @@ bool TestAdaptivePrebufferUpAndDown() {
   bool ok = true;
 
   Ctrl ctrl;
-  ok &= Expect(ctrl.TargetMs() == 6, "initial adaptive prebuffer must be 6 ms");
+  ok &= Expect(ctrl.TargetMs() == 11, "initial adaptive prebuffer must be 11 ms");
 
-  // Clean LAN: steady 10 ms frames with zero underrun must hold 6 ms indefinitely.
+  // Clean LAN: steady 10 ms frames with zero underrun must hold 11 ms indefinitely.
   int64_t now_us = 1'000'000;
   for (int i = 0; i < 200; ++i) {
     ctrl.ObservePacket(now_us, false);
     now_us += 10'000;
   }
-  ok &= Expect(ctrl.TargetMs() == 6, "healthy LAN must keep prebuffer at 6 ms");
+  ok &= Expect(ctrl.TargetMs() == 11, "healthy LAN must keep prebuffer at 11 ms");
 
   // Idle silence gap (> 80 ms) followed by drain event must NOT inflate prebuffer.
   now_us += 250'000;
   ctrl.ObservePacket(now_us, true);
-  ok &= Expect(ctrl.TargetMs() == 6,
+  ok &= Expect(ctrl.TargetMs() == 11,
                "silence-gap drain must not be treated as active underrun");
 
-  // Active-stream confirmed underrun steps 6 -> 12 -> 20 -> 30 ms with cooldown.
+  // Active-stream confirmed underrun steps 11 -> 14 -> 20 -> 30 ms with cooldown.
   now_us += 10'000;
   ctrl.ObservePacket(now_us, true);
-  ok &= Expect(ctrl.TargetMs() == 12, "first active underrun must raise 6 ms -> 12 ms");
+  ok &= Expect(ctrl.TargetMs() == 14, "first active underrun must raise 11 ms -> 14 ms");
 
   // Rapid burst within 150 ms cooldown must not skip multiple tiers at once.
   now_us += 20'000;
   ctrl.ObservePacket(now_us, true);
-  ok &= Expect(ctrl.TargetMs() == 12, "underrun within cooldown must hold 12 ms");
+  ok &= Expect(ctrl.TargetMs() == 14, "underrun within cooldown must hold 14 ms");
 
-  // After cooldown, consecutive active underruns step 12 -> 20 -> 30 ms and cap at 30 ms.
+  // After cooldown, consecutive active underruns step 14 -> 20 -> 30 ms and cap at 30 ms.
   for (int i = 0; i < 20; ++i) {
     now_us += 10'000;
     ctrl.ObservePacket(now_us, false);
   }
   now_us += 10'000;
   ctrl.ObservePacket(now_us, true);
-  ok &= Expect(ctrl.TargetMs() == 20, "second active underrun must raise 12 ms -> 20 ms");
+  ok &= Expect(ctrl.TargetMs() == 20, "second active underrun must raise 14 ms -> 20 ms");
 
   for (int i = 0; i < 20; ++i) {
     now_us += 10'000;
@@ -278,8 +282,8 @@ bool TestAdaptivePrebufferUpAndDown() {
   ctrl.ObservePacket(now_us, true);
   ok &= Expect(ctrl.TargetMs() == 30, "adaptive prebuffer must cap at 30 ms");
 
-  // Sustained stability decays smoothly 30 -> 20 -> 12 -> 8 -> 6 ms (8 s per step).
-  const std::array<int, 4> expected_steps = {20, 12, 8, 6};
+  // Sustained stability decays smoothly 30 -> 20 -> 14 -> 11 ms (8 s per step).
+  const std::array<int, 3> expected_steps = {20, 14, 11};
   for (int expected : expected_steps) {
     for (int i = 0; i < 805; ++i) {
       now_us += 10'000;
@@ -289,16 +293,23 @@ bool TestAdaptivePrebufferUpAndDown() {
                  "sustained stability must step down prebuffer tier smoothly");
   }
 
-  // Single isolated jitter spike must not inflate, while repeated spikes step 6 -> 8 ms.
+  // Single isolated jitter spike must not inflate, while repeated spikes step 11 -> 14 -> 20 ms
+  // and never reach 30 ms without an actual underrun.
   now_us += 35'000;
   ctrl.ObservePacket(now_us, false);
-  ok &= Expect(ctrl.TargetMs() == 6, "single jitter spike must not raise prebuffer");
+  ok &= Expect(ctrl.TargetMs() == 11, "single jitter spike must not raise prebuffer");
   now_us += 35'000;
   ctrl.ObservePacket(now_us, false);
   now_us += 35'000;
   ctrl.ObservePacket(now_us, false);
-  ok &= Expect(ctrl.TargetMs() == 8,
-               "repeated active jitter spikes must gently raise 6 ms -> 8 ms");
+  ok &= Expect(ctrl.TargetMs() == 14,
+               "repeated active jitter spikes must gently raise 11 ms -> 14 ms");
+  for (int burst = 0; burst < 6; ++burst) {
+    now_us += 35'000;
+    ctrl.ObservePacket(now_us, false);
+  }
+  ok &= Expect(ctrl.TargetMs() == 20,
+               "persistent jitter spikes without underrun must cap at 20 ms");
   return ok;
 }
 
@@ -493,31 +504,31 @@ bool TestAvSyncClosedLoop() {
   using Sync = Stream::AvSyncController;
   bool ok = true;
 
-  // 1. Clean LAN aligned within deadband: video_age=18 ms, audio_age=20 ms (+2 ms).
+  // 1. Clean LAN aligned within deadband: video_age=23 ms, audio_age=25 ms (+2 ms).
   {
     Sync sync;
     Sync::Input in{};
     in.now_us = 10'000'000;
     in.audio_captured_us = in.now_us - 8'000;
-    in.queued_us = 6'000;
-    in.output_device_latency_us = 6'000;  // audio_age = 8 + 6 + 6 = 20 ms.
-    in.video = {in.now_us - 14'000, in.now_us + 4'000, in.now_us};  // video_age = 18 ms.
-    in.base_prebuffer_ms = 6;
+    in.queued_us = 11'000;
+    in.output_device_latency_us = 6'000;  // audio_age = 8 + 11 + 6 = 25 ms.
+    in.video = {in.now_us - 19'000, in.now_us + 4'000, in.now_us};  // video_age = 23 ms.
+    in.base_prebuffer_ms = 11;
     in.current_ratio = 1.0f;
     const auto d = sync.Evaluate(in);
     ok &= Expect(d.av_sync_active, "valid fresh RTCP SR timestamps must enable A/V sync");
     ok &= Expect(!d.request_fast_cut, "aligned LAN must not request fast cut");
     ok &= Expect(Near(d.frequency_ratio, 1.0f),
                  "aligned +2 ms behind must stay locked at 1.0x");
-    ok &= Expect(d.target_queue_ms == 6, "aligned LAN target queue must remain 6 ms");
+    ok &= Expect(d.target_queue_ms == 11, "aligned LAN target queue must remain 11 ms");
   }
 
   // 2. Audio lagging behind video (+25 ms): speeds up in [1.015x, 1.035x] and converges.
   {
     Sync sync;
-    double queued_ms = 32.0;
+    double queued_ms = 36.0;
     float ratio = 1.0f;
-    const double video_age_ms = 18.0;
+    const double video_age_ms = 22.0;
     const double audio_non_queue_ms = 11.0;  // network + encode + AudioUnit HW.
     int64_t now_us = 20'000'000;
     bool saw_speedup = false;
@@ -530,7 +541,7 @@ bool TestAvSyncClosedLoop() {
       in.queued_us = static_cast<int64_t>(queued_ms * 1000.0);
       in.output_device_latency_us = 0;
       in.video = {now_us - static_cast<int64_t>(video_age_ms * 1000.0), now_us, now_us};
-      in.base_prebuffer_ms = 6;
+      in.base_prebuffer_ms = 11;
       in.current_ratio = ratio;
 
       const auto d = sync.Evaluate(in);
@@ -555,38 +566,54 @@ bool TestAvSyncClosedLoop() {
                  "lagging audio must converge within +/-4 ms of video and return to 1.0x");
   }
 
-  // 3. Audio lagging behind video when queue is already at floor (6 ms): must NOT starve.
+  // 3. Audio lagging behind video when queue is already at floor (11 ms): must NOT starve.
   {
     Sync sync;
     Sync::Input in{};
     in.now_us = 30'000'000;
     in.audio_captured_us = in.now_us - 10'000;
-    in.queued_us = 6'000;
-    in.output_device_latency_us = 32'000;  // audio_age = 48 ms.
-    in.video = {in.now_us - 20'000, in.now_us, in.now_us};  // video_age = 20 ms -> behind=+28 ms.
-    in.base_prebuffer_ms = 6;
+    in.queued_us = 11'000;
+    in.output_device_latency_us = 32'000;  // audio_age = 53 ms.
+    in.video = {in.now_us - 20'000, in.now_us, in.now_us};  // video_age = 20 ms -> behind=+33 ms.
+    in.base_prebuffer_ms = 11;
     in.current_ratio = 1.0f;
     const auto d = sync.Evaluate(in);
     ok &= Expect(d.av_sync_active && Near(d.frequency_ratio, 1.0f),
-                 "must not speed up when queue is already at prebuffer floor");
+                 "must not speed up when queue is already at 11 ms prebuffer floor");
   }
 
-  // 4. Extreme audio lag (> 80 ms): fast-cut with cooldown, and no cut if queue lacks surplus.
+  // 4. Extreme audio lag (> 50 ms): fast-cut with cooldown, no cut <= 50 ms, no cut without surplus.
   {
+    // 45 ms behind (<= 50 ms): smooth speed-up, must NOT fast-cut.
+    Sync mild_sync;
+    Sync::Input mild{};
+    mild.now_us = 39'000'000;
+    mild.audio_captured_us = mild.now_us - 15'000;
+    mild.queued_us = 44'000;  // audio_age = 65 ms vs video 20 ms -> behind=+45 ms.
+    mild.output_device_latency_us = 6'000;
+    mild.video = {mild.now_us - 20'000, mild.now_us, mild.now_us};
+    mild.base_prebuffer_ms = 11;
+    mild.current_ratio = 1.0f;
+    const auto d_mild = mild_sync.Evaluate(mild);
+    ok &= Expect(d_mild.av_sync_active && !d_mild.request_fast_cut &&
+                     d_mild.frequency_ratio > 1.01f,
+                 "45 ms lag (<=50 ms) must use smooth speedup instead of fast-cut");
+
+    // 58 ms behind (> 50 ms) with surplus (>= 11 + 15 = 26 ms): fast-cut back to 11 ms.
     Sync sync;
     int64_t now_us = 40'000'000;
     Sync::Input in{};
     in.now_us = now_us;
     in.audio_captured_us = now_us - 15'000;
-    in.queued_us = 95'000;  // audio_age = 116 ms.
+    in.queued_us = 57'000;  // audio_age = 78 ms vs video 20 ms -> behind=+58 ms.
     in.output_device_latency_us = 6'000;
-    in.video = {now_us - 20'000, now_us, now_us};  // video_age = 20 ms -> behind=+96 ms.
-    in.base_prebuffer_ms = 6;
+    in.video = {now_us - 20'000, now_us, now_us};
+    in.base_prebuffer_ms = 11;
     in.current_ratio = 1.0f;
 
     const auto d1 = sync.Evaluate(in);
-    ok &= Expect(d1.av_sync_active && d1.request_fast_cut && d1.retain_ms == 6,
-                 "extreme >80 ms lag with queue surplus must request fast-cut to 6 ms");
+    ok &= Expect(d1.av_sync_active && d1.request_fast_cut && d1.retain_ms == 11,
+                 "extreme >50 ms lag with queue surplus must request fast-cut to 11 ms");
 
     // Second check inside 500 ms cooldown must not trigger another immediate cut.
     in.now_us += 100'000;
@@ -595,47 +622,47 @@ bool TestAvSyncClosedLoop() {
     const auto d2 = sync.Evaluate(in);
     ok &= Expect(!d2.request_fast_cut, "fast-cut must respect 500 ms cooldown");
 
-    // High hardware latency (e.g. Bluetooth 110 ms) with tiny 6 ms queue: never cut!
+    // High hardware latency (e.g. Bluetooth 90 ms) with tiny 11 ms queue: never cut!
     Sync bt_sync;
     Sync::Input bt{};
     bt.now_us = 50'000'000;
     bt.audio_captured_us = bt.now_us - 10'000;
-    bt.queued_us = 6'000;
-    bt.output_device_latency_us = 110'000;  // audio_age = 126 ms vs video 20 ms (+106 ms).
+    bt.queued_us = 11'000;
+    bt.output_device_latency_us = 90'000;  // audio_age = 111 ms vs video 20 ms (+91 ms).
     bt.video = {bt.now_us - 20'000, bt.now_us, bt.now_us};
-    bt.base_prebuffer_ms = 6;
+    bt.base_prebuffer_ms = 11;
     const auto d_bt = bt_sync.Evaluate(bt);
     ok &= Expect(!d_bt.request_fast_cut,
                  "extreme lag caused purely by HW latency (no queue surplus) must not fast-cut");
   }
 
-  // 5. Audio leading video (-30 ms, WAN/software decode video): gentle slow-down
-  //    in [0.985x, 0.992x], relaxed target up to 55 ms, settles inside +/-8 ms with 0 oscillation.
+  // 5. Audio leading video (-11 ms, within 20 ms cap): gentle slow-down in [0.985x, 0.992x],
+  //    relaxed target capped at 20 ms, settles inside deadband with zero oscillation.
   {
     Sync sync;
-    double queued_ms = 6.0;
+    double queued_ms = 11.0;
     float ratio = 1.0f;
-    const double video_age_ms = 52.0;
-    const double audio_non_queue_ms = 16.0;  // Initial behind = (16+6)-52 = -30 ms.
+    const double video_age_ms = 35.0;
+    const double audio_non_queue_ms = 13.0;  // Initial behind = (13+11)-35 = -11 ms, ideal queue = 22 -> capped 20.
     int64_t now_us = 60'000'000;
     bool saw_slowdown = false;
     int converged_step = -1;
     int post_converge_oscillations = 0;
 
-    for (int step = 0; step < 500; ++step) {
+    for (int step = 0; step < 300; ++step) {
       Sync::Input in{};
       in.now_us = now_us;
       in.audio_captured_us = now_us - static_cast<int64_t>(audio_non_queue_ms * 1000.0);
       in.queued_us = static_cast<int64_t>(queued_ms * 1000.0);
       in.output_device_latency_us = 0;
       in.video = {now_us - static_cast<int64_t>(video_age_ms * 1000.0), now_us, now_us};
-      in.base_prebuffer_ms = 6;
+      in.base_prebuffer_ms = 11;
       in.current_ratio = ratio;
 
       const auto d = sync.Evaluate(in);
       ok &= Expect(d.av_sync_active, "audio-leading simulation must remain active");
       ok &= Expect(d.target_queue_ms <= Stream::kAvSyncMaxTargetQueueMs,
-                   "relaxed audio queue target must never exceed 55 ms");
+                   "relaxed audio queue target must never exceed 20 ms");
       if (d.frequency_ratio < 0.999f) {
         saw_slowdown = true;
         ok &= Expect(d.frequency_ratio >= Stream::kAvSyncMinSlowRatio - 1e-4f &&
@@ -654,29 +681,40 @@ bool TestAvSyncClosedLoop() {
       }
       now_us += 10'000;
     }
-    ok &= Expect(saw_slowdown, "audio leading -30 ms must trigger gentle slow-down");
-    ok &= Expect(converged_step > 0 && converged_step < 400,
-                 "audio leading -30 ms must align within +/-8 ms of video");
+    ok &= Expect(saw_slowdown, "audio leading -11 ms must trigger gentle slow-down");
+    ok &= Expect(converged_step > 0 && converged_step < 200,
+                 "audio leading -11 ms must align within +/-8 ms of video");
     ok &= Expect(post_converge_oscillations == 0,
                  "once aligned inside deadband, audio must lock at 1.0x with zero oscillation");
   }
 
-  // 6. Very high WAN video latency (120 ms): slow-down must stop at 55 ms queue cap.
+  // 6. Very high video latency / jitter spike (120 ms): slow-down must stop at 20 ms queue cap,
+  //    and base_prebuffer_ms=30 (> 20 ms cap) must clamp safely without UB.
   {
     Sync sync;
     Sync::Input in{};
     in.now_us = 70'000'000;
     in.audio_captured_us = in.now_us - 12'000;
-    in.queued_us = 54'000;  // Already at 55 ms cap ceiling.
+    in.queued_us = 19'000;  // Already at 20 ms cap ceiling (>= 20 - 2).
     in.output_device_latency_us = 6'000;
     in.video = {in.now_us - 120'000, in.now_us, in.now_us};
-    in.base_prebuffer_ms = 6;
+    in.base_prebuffer_ms = 11;
     in.current_ratio = 0.985f;
     const auto d = sync.Evaluate(in);
-    ok &= Expect(d.av_sync_active && d.target_queue_ms == 55,
-                 "high video latency target must cap at 55 ms");
+    ok &= Expect(d.av_sync_active && d.target_queue_ms == 20,
+                 "high video latency target must cap strictly at 20 ms");
     ok &= Expect(d.frequency_ratio >= 1.0f - 1e-4f,
-                 "must stop slowing down once audio queue hits 55 ms cap");
+                 "must stop slowing down once audio queue hits 20 ms cap");
+
+    // Adaptive prebuffer at 30 ms (> 20 ms AvSync cap) must stay well-defined.
+    Sync high_base_sync;
+    Sync::Input hb = in;
+    hb.base_prebuffer_ms = 30;
+    hb.queued_us = 30'000;
+    const auto d_hb = high_base_sync.Evaluate(hb);
+    ok &= Expect(d_hb.av_sync_active && d_hb.target_queue_ms == 30 &&
+                     d_hb.frequency_ratio >= 1.0f - 1e-4f,
+                 "30 ms adaptive prebuffer must not UB or slow down above 20 ms cap");
   }
 
   // 7. Invalid / stale / out-of-range timestamps gracefully fall back to queue-only policy.
@@ -685,10 +723,10 @@ bool TestAvSyncClosedLoop() {
     Sync::Input base{};
     base.now_us = 80'000'000;
     base.audio_captured_us = base.now_us - 10'000;
-    base.queued_us = 25'000;  // Exceeds 6 ms + 14 ms -> queue fallback should output 1.02x.
+    base.queued_us = 26'000;  // Exceeds 11 ms + 14 ms -> queue fallback should output 1.02x.
     base.output_device_latency_us = 6'000;
     base.video = {base.now_us - 20'000, base.now_us, base.now_us};
-    base.base_prebuffer_ms = 6;
+    base.base_prebuffer_ms = 11;
     base.current_ratio = 1.0f;
 
     // Missing audio SR mapping.
@@ -859,16 +897,16 @@ bool TestAudioJitterBufferReorderRedPlcAndAge() {
                  "real successor seq 22 must follow PLC");
   }
 
-  // 4. Stale packets older than kMaxAgeUs (120 ms) are discarded with reset=true.
+  // 4. Stale packets older than max_age_us are discarded with reset=true.
   {
     minirtc::AudioJitterBuffer jb;
     int64_t now = 5'000'000;
     jb.Insert(p1, sizeof(p1), 30, 14400, now);
-    jb.Insert(p2, sizeof(p2), 31, 14880, now + 10'000);
+    jb.Insert(p2, sizeof(p2), 31, 14880, now + 40'000);
     int64_t delay = 0;
     auto out = jb.Pop(now + 130'000, &delay);
     ok &= Expect(out.has_value() && out->sequence == 31 && out->reset,
-                 "packet older than 120 ms must be discarded and mark reset");
+                 "stale packet older than max_age_us must be discarded and mark reset");
   }
 
   // 5. Idle restart (> 1.5 s gap) resets sequence space cleanly.
@@ -889,6 +927,266 @@ bool TestAudioJitterBufferReorderRedPlcAndAge() {
   return ok;
 }
 
+bool TestWasapiPcmConverter() {
+  using crossdesk::ParseWasapiFormatHeader;
+  using crossdesk::WasapiFormatDesc;
+  using crossdesk::WasapiPcmConverter;
+  using crossdesk::WasapiSampleFormat;
+  bool ok = true;
+
+  // 1. Format header parsing (PCM, IEEE_FLOAT, WAVE_FORMAT_EXTENSIBLE, invalid).
+  {
+    const auto f32_ext = ParseWasapiFormatHeader(
+        crossdesk::kWaveFormatTagExtensible, 2, 48000, 32, 8, 22, 32,
+        crossdesk::kKsSubtypeIeeeFloatBytes.data());
+    ok &= Expect(f32_ext.IsValid() &&
+                     f32_ext.sample_format == WasapiSampleFormat::kFloat32,
+                 "EXTENSIBLE IEEE_FLOAT 32-bit must parse validly");
+
+    const auto pcm24_in_32 = ParseWasapiFormatHeader(
+        crossdesk::kWaveFormatTagExtensible, 2, 48000, 32, 8, 22, 24,
+        crossdesk::kKsSubtypePcmBytes.data());
+    ok &= Expect(pcm24_in_32.IsValid() &&
+                     pcm24_in_32.sample_format == WasapiSampleFormat::kPcm32,
+                 "EXTENSIBLE 24-in-32 MSB-aligned PCM must parse as kPcm32");
+
+    const auto pcm24_packed = ParseWasapiFormatHeader(
+        crossdesk::kWaveFormatTagPcm, 2, 48000, 24, 6, 0, 0, nullptr);
+    ok &= Expect(pcm24_packed.IsValid() &&
+                     pcm24_packed.sample_format == WasapiSampleFormat::kPcm24,
+                 "packed 24-bit PCM must parse as kPcm24");
+
+    const auto pcm16 = ParseWasapiFormatHeader(
+        crossdesk::kWaveFormatTagPcm, 1, 48000, 16, 2, 0, 0, nullptr);
+    ok &= Expect(pcm16.IsValid() &&
+                     pcm16.sample_format == WasapiSampleFormat::kPcm16,
+                 "16-bit PCM must parse as kPcm16");
+
+    const auto bad_tag = ParseWasapiFormatHeader(
+        0x0055, 2, 48000, 16, 4, 0, 0, nullptr);
+    ok &= Expect(!bad_tag.IsValid(), "non-PCM/float tag must be rejected");
+
+    const std::array<uint8_t, 16> bad_guid{};
+    const auto bad_ext = ParseWasapiFormatHeader(
+        crossdesk::kWaveFormatTagExtensible, 2, 48000, 32, 8, 22, 32,
+        bad_guid.data());
+    ok &= Expect(!bad_ext.IsValid(), "unknown EXTENSIBLE subformat must be rejected");
+
+    const auto bad_align = ParseWasapiFormatHeader(
+        crossdesk::kWaveFormatTagIeeeFloat, 2, 48000, 32, 4, 0, 0, nullptr);
+    ok &= Expect(!bad_align.IsValid(), "undersized block_align must be rejected");
+  }
+
+  // 2. 48 kHz mono S16 zero-resampling bit-exact pass-through.
+  {
+    const auto desc = ParseWasapiFormatHeader(
+        crossdesk::kWaveFormatTagPcm, 1, 48000, 16, 2, 0, 0, nullptr);
+    WasapiPcmConverter conv;
+    ok &= Expect(conv.Configure(desc) && conv.IsDirect48k(),
+                 "48 kHz S16 mono must use direct zero-resampling path");
+
+    const std::vector<int16_t> input = {
+        std::numeric_limits<int16_t>::min(), -12345, -1, 0, 1, 12345,
+        std::numeric_limits<int16_t>::max()};
+    std::vector<int16_t> out;
+    const size_t n = conv.Convert(
+        reinterpret_cast<const uint8_t*>(input.data()), input.size(), false, out);
+    ok &= Expect(n == input.size() && out == input,
+                 "48 kHz mono S16 pass-through must be bit-exact");
+
+    // Silent flag must output exact zeros without reading data.
+    const size_t ns = conv.Convert(nullptr, 480, true, out);
+    ok &= Expect(ns == 480 && out.size() == 480, "silent 48 kHz chunk must emit 480 zeros");
+    for (int16_t v : out) ok &= Expect(v == 0, "silent output sample must be 0");
+  }
+
+  // 3. 48 kHz multi-format & multi-channel downmix (float32 clamp/NaN, 5.1 S16, PCM24, PCM32).
+  {
+    // Stereo float32 with out-of-range clamp and NaN guard.
+    const auto desc_f32 = ParseWasapiFormatHeader(
+        crossdesk::kWaveFormatTagIeeeFloat, 2, 48000, 32, 8, 0, 0, nullptr);
+    WasapiPcmConverter conv;
+    ok &= Expect(conv.Configure(desc_f32), "configure 48 kHz stereo float32");
+    const std::vector<float> f32 = {
+        1.5f, 1.5f,                                        // clamp +1 -> 32767
+        -1.5f, -1.5f,                                      // clamp -1 -> -32768
+        1.0f, -0.5f,                                       // avg +0.25 -> 8192
+        std::numeric_limits<float>::quiet_NaN(), 0.5f};    // NaN ignored -> avg 0.25 -> 8192
+    std::vector<int16_t> out;
+    ok &= Expect(conv.Convert(reinterpret_cast<const uint8_t*>(f32.data()), 4,
+                              false, out) == 4,
+                 "4 stereo float32 frames must yield 4 mono S16 samples");
+    ok &= Expect(out[0] == 32767, "float32 > +1 must clamp to +32767");
+    ok &= Expect(out[1] == -32768, "float32 < -1 must clamp to -32768");
+    ok &= Expect(std::abs(out[2] - 8192) <= 1, "stereo float32 average downmix accuracy");
+    ok &= Expect(std::abs(out[3] - 8192) <= 1, "NaN channel must not poison float32 downmix");
+
+    // 5.1 (6-channel) quiet negative S16 must not corrupt sign.
+    const auto desc_51 = ParseWasapiFormatHeader(
+        crossdesk::kWaveFormatTagPcm, 6, 48000, 16, 12, 0, 0, nullptr);
+    ok &= Expect(conv.Configure(desc_51), "configure 48 kHz 5.1 S16");
+    const std::vector<int16_t> six_ch = {-100, -100, -100, -100, -100, -100,
+                                         -32768, -32768, -32768, -32768, -32768, -32768};
+    ok &= Expect(conv.Convert(reinterpret_cast<const uint8_t*>(six_ch.data()), 2,
+                              false, out) == 2,
+                 "5.1 S16 convert");
+    ok &= Expect(out[0] == -100 && out[1] == -32768,
+                 "5.1 negative S16 downmix must stay exact without sign bugs");
+
+    // Packed 24-bit stereo PCM (3 bytes/sample little-endian signed).
+    const auto desc_24 = ParseWasapiFormatHeader(
+        crossdesk::kWaveFormatTagPcm, 2, 48000, 24, 6, 0, 0, nullptr);
+    ok &= Expect(conv.Configure(desc_24), "configure 48 kHz stereo PCM24");
+    auto encode24 = [](int32_t v, std::vector<uint8_t>& dst) {
+      const uint32_t u = static_cast<uint32_t>(v);
+      dst.push_back(static_cast<uint8_t>(u & 0xFFu));
+      dst.push_back(static_cast<uint8_t>((u >> 8u) & 0xFFu));
+      dst.push_back(static_cast<uint8_t>((u >> 16u) & 0xFFu));
+    };
+    std::vector<uint8_t> pcm24_bytes;
+    encode24(0x7FFFFF, pcm24_bytes);    // +1.0
+    encode24(0x7FFFFF, pcm24_bytes);    // +1.0
+    encode24(-0x800000, pcm24_bytes);   // -1.0
+    encode24(-0x800000, pcm24_bytes);   // -1.0
+    encode24(-0x400000, pcm24_bytes);   // -0.5
+    encode24(0x000000, pcm24_bytes);    //  0.0 -> avg -0.25 -> -8192
+    ok &= Expect(conv.Convert(pcm24_bytes.data(), 3, false, out) == 3,
+                 "packed PCM24 convert");
+    ok &= Expect(out[0] == 32767 && out[1] == -32768 && std::abs(out[2] + 8192) <= 1,
+                 "packed PCM24 sign-extension and downmix must be accurate");
+
+    // 32-bit stereo PCM (including 24-in-32 MSB-aligned layout).
+    const auto desc_32 = ParseWasapiFormatHeader(
+        crossdesk::kWaveFormatTagExtensible, 2, 48000, 32, 8, 22, 24,
+        crossdesk::kKsSubtypePcmBytes.data());
+    ok &= Expect(conv.Configure(desc_32), "configure 48 kHz stereo PCM32");
+    const std::vector<int32_t> pcm32 = {
+        std::numeric_limits<int32_t>::max(), std::numeric_limits<int32_t>::max(),
+        std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::min(),
+        static_cast<int32_t>(1 << 30), static_cast<int32_t>(1 << 30)};  // +0.5 -> +16384
+    ok &= Expect(conv.Convert(reinterpret_cast<const uint8_t*>(pcm32.data()), 3,
+                              false, out) == 3,
+                 "PCM32 convert");
+    ok &= Expect(out[0] == 32767 && out[1] == -32768 && std::abs(out[2] - 16384) <= 1,
+                 "PCM32 downmix must be accurate");
+  }
+
+  // 4. 44.1 kHz -> 48 kHz phase-continuous linear interpolation & chunk-boundary continuity.
+  {
+    const auto desc_441 = ParseWasapiFormatHeader(
+        crossdesk::kWaveFormatTagIeeeFloat, 2, 44100, 32, 8, 0, 0, nullptr);
+    constexpr size_t kTotalFrames = 44100;  // 1.0 s @ 44.1 kHz.
+    constexpr double kFreqHz = 440.0;
+    constexpr double kPi = 3.14159265358979323846;
+    std::vector<float> stereo(kTotalFrames * 2u);
+    for (size_t i = 0; i < kTotalFrames; ++i) {
+      const float v = static_cast<float>(
+          0.5 * std::sin(2.0 * kPi * kFreqHz * static_cast<double>(i) / 44100.0));
+      stereo[i * 2u] = v;
+      stereo[i * 2u + 1u] = v;
+    }
+
+    WasapiPcmConverter whole;
+    ok &= Expect(whole.Configure(desc_441) && !whole.IsDirect48k(),
+                 "44.1 kHz must configure resampling path");
+    std::vector<int16_t> out_whole;
+    whole.Convert(reinterpret_cast<const uint8_t*>(stereo.data()), kTotalFrames,
+                  false, out_whole);
+    ok &= Expect(out_whole.size() >= 47998 && out_whole.size() <= 48000,
+                 "1.0 s of 44.1 kHz audio must resample to ~48000 samples");
+
+    // Feed the exact same signal in irregular chunk sizes (including 1-frame chunks).
+    WasapiPcmConverter chunked;
+    ok &= Expect(chunked.Configure(desc_441), "configure chunked 44.1 kHz");
+    std::vector<int16_t> out_chunked;
+    const std::array<size_t, 7> pattern = {1, 7, 13, 441, 100, 17, 512};
+    size_t offset = 0;
+    size_t p_idx = 0;
+    while (offset < kTotalFrames) {
+      const size_t take = std::min(pattern[p_idx % pattern.size()],
+                                   kTotalFrames - offset);
+      chunked.ConvertAndAppend(
+          reinterpret_cast<const uint8_t*>(stereo.data() + offset * 2u),
+          take, false, out_chunked);
+      offset += take;
+      ++p_idx;
+    }
+    ok &= Expect(out_chunked.size() == out_whole.size(),
+                 "44.1->48 kHz chunked output length must match whole-buffer output");
+    int max_diff = 0;
+    for (size_t i = 0; i < std::min(out_whole.size(), out_chunked.size()); ++i) {
+      max_diff = std::max(max_diff, std::abs(out_whole[i] - out_chunked[i]));
+    }
+    ok &= Expect(max_diff <= 1,
+                 "44.1->48 kHz chunk-boundary resampling must stay phase-continuous (<=1 LSB)");
+
+    // Spot-check analytical sine accuracy at 0.25 s (index 12000 @ 48 kHz).
+    const double expected_s =
+        0.5 * std::sin(2.0 * kPi * kFreqHz * (12000.0 / 48000.0)) * 32768.0;
+    ok &= Expect(std::fabs(static_cast<double>(out_chunked[12000]) - expected_s) <= 40.0,
+                 "44.1->48 kHz resampled 440 Hz sine must track exact phase/amplitude");
+  }
+
+  // 5. 96 kHz -> 48 kHz and 192 kHz -> 48 kHz downsampling with chunk-boundary continuity.
+  {
+    const auto desc_96 = ParseWasapiFormatHeader(
+        crossdesk::kWaveFormatTagIeeeFloat, 2, 96000, 32, 8, 0, 0, nullptr);
+    constexpr size_t kFrames96 = 1920;  // 20 ms @ 96 kHz -> 960 samples @ 48 kHz.
+    std::vector<float> ramp96(kFrames96 * 2u);
+    for (size_t i = 0; i < kFrames96; ++i) {
+      const float v = static_cast<float>(static_cast<double>(i) / 4000.0);
+      ramp96[i * 2u] = v;
+      ramp96[i * 2u + 1u] = v;
+    }
+    WasapiPcmConverter whole96;
+    WasapiPcmConverter chunk96;
+    ok &= Expect(whole96.Configure(desc_96) && chunk96.Configure(desc_96),
+                 "configure 96 kHz resampler");
+    std::vector<int16_t> out_w96;
+    std::vector<int16_t> out_c96;
+    whole96.Convert(reinterpret_cast<const uint8_t*>(ramp96.data()), kFrames96,
+                    false, out_w96);
+    const std::array<size_t, 5> cuts = {1, 3, 5, 951, 960};
+    size_t pos = 0;
+    for (size_t c : cuts) {
+      chunk96.ConvertAndAppend(
+          reinterpret_cast<const uint8_t*>(ramp96.data() + pos * 2u),
+          c, false, out_c96);
+      pos += c;
+    }
+    ok &= Expect(out_w96.size() == 960 && out_c96 == out_w96,
+                 "96->48 kHz chunked ramp must match whole-buffer 960 samples bit-for-bit");
+
+    const auto desc_192 = ParseWasapiFormatHeader(
+        crossdesk::kWaveFormatTagIeeeFloat, 1, 192000, 32, 4, 0, 0, nullptr);
+    constexpr size_t kFrames192 = 1920;  // 10 ms @ 192 kHz -> 480 samples @ 48 kHz.
+    std::vector<float> ramp192(kFrames192);
+    for (size_t i = 0; i < kFrames192; ++i) {
+      ramp192[i] = static_cast<float>(static_cast<double>(i) / 4000.0);
+    }
+    WasapiPcmConverter whole192;
+    WasapiPcmConverter chunk192;
+    ok &= Expect(whole192.Configure(desc_192) && chunk192.Configure(desc_192),
+                 "configure 192 kHz resampler");
+    std::vector<int16_t> out_w192;
+    std::vector<int16_t> out_c192;
+    whole192.Convert(reinterpret_cast<const uint8_t*>(ramp192.data()),
+                     kFrames192, false, out_w192);
+    const std::array<size_t, 5> cuts192 = {1, 2, 1, 7, 1909};
+    pos = 0;
+    for (size_t c : cuts192) {
+      chunk192.ConvertAndAppend(
+          reinterpret_cast<const uint8_t*>(ramp192.data() + pos),
+          c, false, out_c192);
+      pos += c;
+    }
+    ok &= Expect(out_w192.size() == 480 && out_c192 == out_w192,
+                 "192->48 kHz chunked ramp must match whole-buffer 480 samples bit-for-bit");
+  }
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -902,6 +1200,7 @@ int main() {
   ok &= TestAvSyncClosedLoop();
   ok &= TestAudioJitterBufferFastDecay();
   ok &= TestAudioJitterBufferReorderRedPlcAndAge();
+  ok &= TestWasapiPcmConverter();
   if (!ok) {
     std::cerr << "audio_latency_policy_test FAILED\n";
     return 1;

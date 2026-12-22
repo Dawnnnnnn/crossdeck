@@ -19,9 +19,10 @@ using AudioFrame = std::array<int16_t, 480>;
 
 class CaptureQueue {
  public:
-  void Push(const unsigned char* data, size_t size) {
+  bool Push(const unsigned char* data, size_t size) {
     // Keep the most recent 80 ms if delivery stalls. The producer never
     // waits for space, and a large native callback takes bounded copy time.
+    const bool overflow = size > (bytes_.size() - queued_);
     const size_t count = std::min(size, bytes_.size());
     data += size - count;
     const size_t first = std::min(count, bytes_.size() - write_);
@@ -29,9 +30,11 @@ class CaptureQueue {
     std::memcpy(bytes_.data(), data + first, count - first);
     write_ = (write_ + count) % bytes_.size();
     queued_ = std::min(bytes_.size(), queued_ + count);
+    return overflow;
   }
 
   bool HasFrame() const { return queued_ >= sizeof(AudioFrame); }
+  size_t QueuedBytes() const { return queued_; }
 
   void Pop(AudioFrame& frame) {
     const size_t read = (write_ + bytes_.size() - queued_) % bytes_.size();
@@ -48,6 +51,12 @@ class CaptureQueue {
   std::array<unsigned char, 8 * sizeof(AudioFrame)> bytes_{};
   size_t write_ = 0;
   size_t queued_ = 0;
+};
+
+struct QueueDiagSnapshot {
+  uint64_t delivered = 0;
+  double queued_max_ms = 0.0;
+  uint64_t overflow_drops = 0;
 };
 }  // namespace
 
@@ -70,6 +79,45 @@ struct SpeakerCaptureController::State {
   std::condition_variable delivery_idle;
   uint64_t delivering_attempt = 0;
   uint64_t callback_attempt = 0;
+  std::chrono::steady_clock::time_point queue_diag_window_start{};
+  uint64_t queue_diag_delivered = 0;
+  size_t queue_diag_queued_max_bytes = 0;
+  uint64_t queue_diag_overflow_drops = 0;
+
+  void ResetQueueDiag(std::chrono::steady_clock::time_point now) {
+    queue_diag_window_start = now;
+    queue_diag_delivered = 0;
+    queue_diag_queued_max_bytes = 0;
+    queue_diag_overflow_drops = 0;
+  }
+
+  QueueDiagSnapshot TakeQueueDiagIfDue(
+      std::chrono::steady_clock::time_point now) {
+    QueueDiagSnapshot snap{};
+    if (queue_diag_window_start == std::chrono::steady_clock::time_point{}) {
+      queue_diag_window_start = now;
+      return snap;
+    }
+    if (now < queue_diag_window_start ||
+        now - queue_diag_window_start < std::chrono::seconds(5)) {
+      return snap;
+    }
+    snap.delivered = queue_diag_delivered;
+    snap.queued_max_ms =
+        static_cast<double>(queue_diag_queued_max_bytes) /
+        (static_cast<double>(sizeof(AudioFrame)) / 10.0);
+    snap.overflow_drops = queue_diag_overflow_drops;
+    ResetQueueDiag(now);
+    return snap;
+  }
+
+  static void LogQueueDiag(const QueueDiagSnapshot& snap) {
+    if (snap.delivered == 0) return;
+    LOG_INFO(
+        "Audio capture queue: delivered={} queued_max_ms={:.1f} "
+        "overflow_drops={}",
+        snap.delivered, snap.queued_max_ms, snap.overflow_drops);
+  }
 
   void StopIfIdle() {
     if (!enabled || !needed || needed()) return;
@@ -84,8 +132,11 @@ struct SpeakerCaptureController::State {
     AudioFrame frame;
     queue.Pop(frame);
     if (!callback) return;
+    ++queue_diag_delivered;
+    const auto diag = TakeQueueDiagIfDue(std::chrono::steady_clock::now());
     delivering_attempt = callback_attempt;
     lock.unlock();
+    LogQueueDiag(diag);
     callback(reinterpret_cast<unsigned char*>(frame.data()), sizeof(frame), "audio");
     lock.lock();
     delivering_attempt = 0;
@@ -194,7 +245,12 @@ void SpeakerCaptureController::Run(const std::shared_ptr<State>& state) {
           if (current->shutdown || current->generation != generation ||
               current->callback_attempt != current_attempt) return;
           const bool had_frame = current->queue.HasFrame();
-          current->queue.Push(data, size);
+          if (current->queue.Push(data, size)) {
+            ++current->queue_diag_overflow_drops;
+          }
+          current->queue_diag_queued_max_bytes = std::max(
+              current->queue_diag_queued_max_bytes,
+              current->queue.QueuedBytes());
           if (!had_frame && current->queue.HasFrame()) current->wake.notify_one();
         }
       };
@@ -210,10 +266,12 @@ void SpeakerCaptureController::Run(const std::shared_ptr<State>& state) {
       lock.lock();
       if (started && !cancelled()) {
         state->running = true;
+        const auto started_at = std::chrono::steady_clock::now();
+        state->ResetQueueDiag(started_at);
         LOG_INFO("System audio capture started (attempt {}, mute local output: {})",
                  attempt, options.mute_local_output);
-        const auto stable_after = std::chrono::steady_clock::now() + state->policy.initial_delay;
-        auto next_health_check = std::chrono::steady_clock::now() + state->policy.health_interval;
+        const auto stable_after = started_at + state->policy.initial_delay;
+        auto next_health_check = started_at + state->policy.health_interval;
         while (!cancelled()) {
           state->wake.wait_until(lock, next_health_check, [&] {
             return cancelled() || state->queue.HasFrame();
@@ -221,7 +279,9 @@ void SpeakerCaptureController::Run(const std::shared_ptr<State>& state) {
           if (cancelled()) break;
           const auto now = std::chrono::steady_clock::now();
           if (now >= next_health_check) {
+            const auto diag = state->TakeQueueDiagIfDue(now);
             lock.unlock();
+            State::LogQueueDiag(diag);
             const bool healthy = capturer->RefreshCapture();
             lock.lock();
             if (!healthy) {
@@ -237,6 +297,7 @@ void SpeakerCaptureController::Run(const std::shared_ptr<State>& state) {
       }
       state->callback_attempt = 0;
       state->queue.Clear();
+      state->ResetQueueDiag({});
       state->running = false;
       lock.unlock();
       // Recreate on every attempt/reconnection to discard stale displays,

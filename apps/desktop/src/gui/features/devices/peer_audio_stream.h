@@ -30,12 +30,13 @@ class PeerAudioStream {
       (kSampleRate / 1000) * static_cast<int>(sizeof(int16_t));
   static constexpr int kSamplesPerMs = kSampleRate / 1000;
 
-  // Adaptive prebuffer tiers: clean LAN starts at 6 ms (holding 6-8 ms while
-  // healthy) and steps up smoothly through 12 -> 20 -> 30 ms only on confirmed
-  // active-stream underruns/jitter, slowly decaying back to 6-8 ms when stable.
-  static constexpr int kMinPrebufferMs = 6;
-  static constexpr int kInitialPrebufferMs = 6;
-  static constexpr int kHealthyPrebufferMs = 8;
+  // Adaptive prebuffer tiers: clean LAN starts at 11 ms (matching 10 ms Opus
+  // frame cadence plus 5.33 ms CoreAudio callback phase margin) and steps up
+  // smoothly through 14 -> 20 -> 30 ms only on confirmed active-stream
+  // underruns/jitter, slowly decaying back to 11 ms when stable.
+  static constexpr int kMinPrebufferMs = 11;
+  static constexpr int kInitialPrebufferMs = 11;
+  static constexpr int kHealthyPrebufferMs = 11;
   static constexpr int kMaxPrebufferMs = 30;
   static constexpr int kPrebufferMs = kInitialPrebufferMs;
 
@@ -50,7 +51,7 @@ class PeerAudioStream {
   static constexpr int kMildCatchupEnterMs = 38;
   static constexpr int kFastCatchupExitMs = 48;
   static constexpr int kFastCatchupEnterMs = 70;
-  static constexpr int kMaxQueuedMs = 140;
+  static constexpr int kMaxQueuedMs = 70;
   static constexpr int kResetRetainMs = 20;
   static constexpr size_t kFadeInSamples = 96;  // 2 ms linear ramp after cut.
 
@@ -66,8 +67,8 @@ class PeerAudioStream {
   static constexpr double kAvSyncBehindExitMs = 2.0;
   static constexpr double kAvSyncAheadEnterMs = -10.0;
   static constexpr double kAvSyncAheadExitMs = -4.0;
-  static constexpr double kAvSyncExtremeBehindMs = 80.0;
-  static constexpr int kAvSyncMaxTargetQueueMs = 55;
+  static constexpr double kAvSyncExtremeBehindMs = 50.0;
+  static constexpr int kAvSyncMaxTargetQueueMs = 20;
   static constexpr float kAvSyncMinSlowRatio = 0.985f;
   static constexpr float kAvSyncMildSlowRatio = 0.992f;
   static constexpr float kAvSyncMildFastRatio = 1.015f;
@@ -82,7 +83,7 @@ class PeerAudioStream {
   // Pure adaptive prebuffer policy (unit-testable without OS audio devices).
   class AdaptivePrebufferController {
    public:
-    static constexpr std::array<int, 5> kTiersMs = {6, 8, 12, 20, 30};
+    static constexpr std::array<int, 4> kTiersMs = {11, 14, 20, 30};
     static constexpr int64_t kActiveStreamMaxGapUs = 80'000;      // 80 ms.
     static constexpr int64_t kUnderrunCooldownUs = 150'000;       // 150 ms.
     static constexpr int64_t kStepDownStableIntervalUs = 8'000'000;  // 8 s.
@@ -134,7 +135,7 @@ class PeerAudioStream {
         if (jitter_hits_ >= kJitterHitsToStepUp) {
           // Mildly step up to absorb persistent jitter (capped at 20 ms unless
           // an actual underrun requires 30 ms).
-          if (tier_index_ < 3) {
+          if (tier_index_ + 2 < kTiersMs.size()) {
             ++tier_index_;
           }
           stable_since_us_ = now_us;
@@ -156,11 +157,7 @@ class PeerAudioStream {
         return;
       }
       last_underrun_step_us_ = now_us;
-      if (tier_index_ == 0) {
-        // Jump from 6 ms directly to 12 ms on first real underrun so the
-        // stream immediately clears a 10 ms jitter boundary, then 20 -> 30 ms.
-        tier_index_ = 2;
-      } else if (tier_index_ + 1 < kTiersMs.size()) {
+      if (tier_index_ + 1 < kTiersMs.size()) {
         ++tier_index_;
       }
     }
@@ -188,8 +185,8 @@ class PeerAudioStream {
 
   // Pure RTCP SR closed-loop A/V synchronization controller. Never delays
   // video rendering; only steers audio resampling (0.985x - 1.035x), target
-  // audio buffer headroom (up to 55 ms when audio leads video), or fast-cut
-  // with 2 ms fade-in on extreme audio lag (> 80 ms).
+  // audio buffer headroom (capped at 20 ms when audio leads video), or fast-cut
+  // with 2 ms fade-in on extreme audio lag (> 50 ms).
   class AvSyncController {
    public:
     struct Input {
@@ -285,10 +282,11 @@ class PeerAudioStream {
       out.smoothed_behind_ms = behind_ms;
 
       // Desired steady-state audio queue depth that places audio playout right
-      // at video presentation, clamped to [base_prebuffer_ms, 55 ms].
+      // at video presentation, clamped to [base_prebuffer_ms, max(base, 20 ms)].
+      const int max_target_ms = std::max(base_ms, kAvSyncMaxTargetQueueMs);
       const int ideal_queue_ms = std::clamp(
           static_cast<int>(std::lround(queued_ms - behind_ms)),
-          base_ms, kAvSyncMaxTargetQueueMs);
+          base_ms, max_target_ms);
       out.target_queue_ms = ideal_queue_ms;
 
       if (in.priming) {
@@ -297,7 +295,7 @@ class PeerAudioStream {
         return out;
       }
 
-      // Extreme audio lag (> 80 ms): fast-cut back to base prebuffer with 2 ms
+      // Extreme audio lag (> 50 ms): fast-cut back to base prebuffer with 2 ms
       // fade-in only if the queue actually holds trimmable surplus (>= +15 ms),
       // avoiding repeated cuts when hardware latency itself dominates.
       const bool cut_cooldown_elapsed =
@@ -347,8 +345,8 @@ class PeerAudioStream {
       }
 
       if (mode_ == Mode::kSlowDown) {
-        // Stop slowing down once the audio queue reaches the 55 ms sync cap so
-        // high-latency WAN video can never bloat the audio queue unboundedly.
+        // Stop slowing down once the audio queue reaches the 20 ms sync cap so
+        // video spikes or WAN video latency can never bloat the audio queue.
         if (queued_ms >= static_cast<double>(kAvSyncMaxTargetQueueMs - 2)) {
           out.frequency_ratio = queue_guard_ratio;
         } else {
@@ -480,9 +478,123 @@ class PeerAudioStream {
                   const VideoTimingSnapshot* video_timing);
 #endif
 #ifndef __OHOS__
+  struct PlayoutLatencySnapshot {
+    uint64_t samples = 0;
+    double queued_avg_ms = 0.0;
+    double queued_max_ms = 0.0;
+    int prebuffer_ms = kInitialPrebufferMs;
+    uint64_t underruns = 0;
+    double audio_e2e_avg_ms = -1.0;
+    double video_p50_ms = -1.0;
+    double behind_ms = 0.0;
+    float ratio = kNormalRatio;
+    double dev_latency_ms = 0.0;
+  };
+
+  struct PlayoutLatencyWindow {
+    std::chrono::steady_clock::time_point window_start{};
+    uint64_t samples = 0;
+    double queued_sum_ms = 0.0;
+    double queued_max_ms = 0.0;
+    uint64_t underruns = 0;
+    uint64_t audio_e2e_samples = 0;
+    double audio_e2e_sum_ms = 0.0;
+    uint64_t video_samples = 0;
+    double video_p50_sum_ms = 0.0;
+    uint64_t behind_samples = 0;
+    double behind_sum_ms = 0.0;
+    int last_prebuffer_ms = kInitialPrebufferMs;
+    float last_ratio = kNormalRatio;
+    double last_dev_latency_ms = 0.0;
+
+    void Reset() noexcept { *this = PlayoutLatencyWindow{}; }
+
+    PlayoutLatencySnapshot RecordAndTakeIfDue(
+        std::chrono::steady_clock::time_point steady_now,
+        const AvSyncController::Input& sync_in,
+        const AvSyncController::Decision& decision,
+        uint64_t underrun_delta) noexcept {
+      if (window_start == std::chrono::steady_clock::time_point{}) {
+        window_start = steady_now;
+      }
+      ++samples;
+      const double queued_ms =
+          static_cast<double>(std::max<int64_t>(0, sync_in.queued_us)) / 1000.0;
+      queued_sum_ms += queued_ms;
+      queued_max_ms = std::max(queued_max_ms, queued_ms);
+      underruns += underrun_delta;
+
+      if (sync_in.now_us > 0 && sync_in.audio_captured_us > 0) {
+        const int64_t audio_e2e_us =
+            (sync_in.now_us + std::max<int64_t>(0, sync_in.queued_us) +
+             std::max<int64_t>(0, sync_in.output_device_latency_us)) -
+            sync_in.audio_captured_us;
+        if (audio_e2e_us > 0 && audio_e2e_us < kAvSyncMaxValidAgeUs) {
+          audio_e2e_sum_ms += static_cast<double>(audio_e2e_us) / 1000.0;
+          ++audio_e2e_samples;
+        }
+      }
+
+      if (sync_in.now_us > 0 && sync_in.video.captured_us > 0 &&
+          sync_in.video.present_us > sync_in.video.captured_us &&
+          sync_in.video.observed_us > 0 &&
+          (sync_in.now_us - sync_in.video.observed_us <= kAvSyncFreshnessUs) &&
+          (sync_in.video.observed_us - sync_in.now_us <=
+           kAvSyncClockSkewToleranceUs)) {
+        const int64_t video_age_us =
+            sync_in.video.present_us - sync_in.video.captured_us;
+        if (video_age_us > 0 && video_age_us < kAvSyncMaxValidAgeUs) {
+          video_p50_sum_ms += static_cast<double>(video_age_us) / 1000.0;
+          ++video_samples;
+        }
+      }
+
+      if (decision.av_sync_active) {
+        behind_sum_ms += decision.smoothed_behind_ms;
+        ++behind_samples;
+      }
+      last_prebuffer_ms = sync_in.base_prebuffer_ms;
+      last_ratio = decision.frequency_ratio;
+      last_dev_latency_ms =
+          static_cast<double>(
+              std::max<int64_t>(0, sync_in.output_device_latency_us)) /
+          1000.0;
+
+      PlayoutLatencySnapshot snap{};
+      if (steady_now < window_start ||
+          steady_now - window_start < std::chrono::seconds(5)) {
+        return snap;
+      }
+      snap.samples = samples;
+      snap.queued_avg_ms =
+          samples > 0 ? queued_sum_ms / static_cast<double>(samples) : 0.0;
+      snap.queued_max_ms = queued_max_ms;
+      snap.prebuffer_ms = last_prebuffer_ms;
+      snap.underruns = underruns;
+      snap.audio_e2e_avg_ms =
+          audio_e2e_samples > 0
+              ? audio_e2e_sum_ms / static_cast<double>(audio_e2e_samples)
+              : -1.0;
+      snap.video_p50_ms =
+          video_samples > 0
+              ? video_p50_sum_ms / static_cast<double>(video_samples)
+              : -1.0;
+      snap.behind_ms =
+          behind_samples > 0
+              ? behind_sum_ms / static_cast<double>(behind_samples)
+              : 0.0;
+      snap.ratio = last_ratio;
+      snap.dev_latency_ms = last_dev_latency_ms;
+
+      Reset();
+      window_start = steady_now;
+      return snap;
+    }
+  };
+
   // Both the producer and the SDL device callback access these under SDL's
   // stream lock. Prebuffer storage is sized for the adaptive 30 ms ceiling;
-  // active priming release threshold tracks prebuffer_.TargetBytes() (6-30 ms).
+  // active priming release threshold tracks prebuffer_.TargetBytes() (11-30 ms).
   std::array<char, kMaxPrebufferMs * kBytesPerMs> pending_{};
   size_t pending_bytes_ = 0;
   int current_prebuffer_ms_ = kInitialPrebufferMs;
@@ -494,6 +606,9 @@ class PeerAudioStream {
   bool underrun_pending_ = false;
   AdaptivePrebufferController prebuffer_;
   AvSyncController av_sync_;
+  PlayoutLatencyWindow playout_stats_;
+  static void LogPlayoutLatency(const char* backend,
+                                const PlayoutLatencySnapshot& snap);
   bool SubmitPending();
   bool PutStreamData(const char* data, int size);
   void OnGet(int missing_bytes);

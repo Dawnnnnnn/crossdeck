@@ -12,13 +12,27 @@ namespace crossdesk {
 #ifndef __OHOS__
 namespace {
 
-int64_t SteadyNowUs() {
+int64_t SteadyNowUs(std::chrono::steady_clock::time_point now) {
   return std::chrono::duration_cast<std::chrono::microseconds>(
-             std::chrono::steady_clock::now().time_since_epoch())
+             now.time_since_epoch())
       .count();
 }
 
 }  // namespace
+
+void PeerAudioStream::LogPlayoutLatency(const char* backend,
+                                        const PlayoutLatencySnapshot& snap) {
+  if (snap.samples == 0) return;
+  (void)backend;
+  LOG_INFO(
+      "Audio playout latency: backend={} samples={} queued_avg_ms={:.1f} "
+      "queued_max_ms={:.1f} prebuffer_ms={} underruns={} "
+      "audio_e2e_avg_ms={:.1f} video_p50_ms={:.1f} behind_ms={:.1f} "
+      "ratio={:.3f} dev_latency_ms={:.1f}",
+      backend, snap.samples, snap.queued_avg_ms, snap.queued_max_ms,
+      snap.prebuffer_ms, snap.underruns, snap.audio_e2e_avg_ms,
+      snap.video_p50_ms, snap.behind_ms, snap.ratio, snap.dev_latency_ms);
+}
 #endif
 
 PeerAudioStream::~PeerAudioStream() {
@@ -34,6 +48,7 @@ bool PeerAudioStream::OpenNative() {
   CloseNative();
   prebuffer_.Reset();
   av_sync_.Reset();
+  playout_stats_.Reset();
   last_native_underruns_ = 0;
   native_first_unprimed_input_ = {};
 
@@ -52,6 +67,7 @@ void PeerAudioStream::CloseNative() {
     native_output_->Close();
     native_output_.reset();
   }
+  playout_stats_.Reset();
   last_native_underruns_ = 0;
   native_first_unprimed_input_ = {};
 }
@@ -81,7 +97,10 @@ bool PeerAudioStream::PushNative(const char* data, size_t size,
 
   auto& ring = native_output_->Ring();
   const uint64_t underruns = ring.UnderrunEvents();
-  const bool underrun_detected = (underruns != last_native_underruns_);
+  const uint64_t underrun_delta =
+      underruns >= last_native_underruns_ ? (underruns - last_native_underruns_)
+                                          : 0;
+  const bool underrun_detected = (underrun_delta > 0);
   last_native_underruns_ = underruns;
   prebuffer_.ObservePacket(steady_now_us, underrun_detected);
   ring.SetMinStartSamples(prebuffer_.TargetSamples());
@@ -138,6 +157,9 @@ bool PeerAudioStream::PushNative(const char* data, size_t size,
     do_fast_cut(decision.retain_ms, "av-sync lag reset");
   }
   ring.SetPlaybackRatio(decision.frequency_ratio);
+  const auto diag_snap = playout_stats_.RecordAndTakeIfDue(
+      steady_now, sync_in, decision, underrun_delta);
+  LogPlayoutLatency("audiounit", diag_snap);
 
   const size_t incoming_samples =
       static_cast<size_t>(incoming) / sizeof(int16_t);
@@ -175,6 +197,7 @@ bool PeerAudioStream::Open(uint32_t device, int64_t output_device_latency_us) {
   pending_bytes_ = 0;
   prebuffer_.Reset();
   av_sync_.Reset();
+  playout_stats_.Reset();
   current_prebuffer_ms_ = prebuffer_.TargetMs();
   sdl_output_latency_us_ = std::max<int64_t>(0, output_device_latency_us);
   first_input_ = {};
@@ -298,7 +321,8 @@ bool PeerAudioStream::Push(const char* data, size_t size,
   data += size - static_cast<size_t>(incoming);
 
   if (!SDL_LockAudioStream(stream_)) return false;
-  const int64_t steady_now_us = SteadyNowUs();
+  const auto steady_now = std::chrono::steady_clock::now();
+  const int64_t steady_now_us = SteadyNowUs(steady_now);
   const bool underrun_detected = underrun_pending_;
   underrun_pending_ = false;
   prebuffer_.ObservePacket(steady_now_us, underrun_detected);
@@ -308,6 +332,7 @@ bool PeerAudioStream::Push(const char* data, size_t size,
 
   int queued = SDL_GetAudioStreamQueued(stream_);
   bool ok = queued >= 0;
+  PlayoutLatencySnapshot diag_snap{};
 
   const auto reset_queue_with_fade = [&](int retain_ms, const char* reason) {
     const int dropped_ms =
@@ -322,10 +347,9 @@ bool PeerAudioStream::Push(const char* data, size_t size,
       data += static_cast<size_t>(incoming - retain);
       incoming = retain;
     }
-    const auto now = std::chrono::steady_clock::now();
     if (last_reset_log_ == std::chrono::steady_clock::time_point{} ||
-        now - last_reset_log_ >= std::chrono::seconds(2)) {
-      last_reset_log_ = now;
+        steady_now - last_reset_log_ >= std::chrono::seconds(2)) {
+      last_reset_log_ = steady_now;
       (void)dropped_ms;
       (void)reason;
       LOG_WARN("PeerAudioStream {}: dropped={}ms retained={}ms limit={}ms prebuffer={}ms",
@@ -355,6 +379,8 @@ bool PeerAudioStream::Push(const char* data, size_t size,
     sync_in.current_ratio = current_ratio;
 
     const auto decision = av_sync_.Evaluate(sync_in);
+    diag_snap = playout_stats_.RecordAndTakeIfDue(
+        steady_now, sync_in, decision, underrun_detected ? 1u : 0u);
     if (decision.request_fast_cut) {
       reset_queue_with_fade(decision.retain_ms, "av-sync lag reset");
     }
@@ -366,7 +392,7 @@ bool PeerAudioStream::Push(const char* data, size_t size,
       if (priming_ &&
           pending_bytes_ + static_cast<size_t>(incoming) <
               target_prebuffer_bytes) {
-        if (!pending_bytes_) first_input_ = std::chrono::steady_clock::now();
+        if (!pending_bytes_) first_input_ = steady_now;
         std::memcpy(pending_.data() + pending_bytes_, data,
                     static_cast<size_t>(incoming));
         pending_bytes_ += static_cast<size_t>(incoming);
@@ -376,6 +402,7 @@ bool PeerAudioStream::Push(const char* data, size_t size,
     }
   }
   SDL_UnlockAudioStream(stream_);
+  LogPlayoutLatency("sdl3", diag_snap);
   return ok;
 #endif
 }

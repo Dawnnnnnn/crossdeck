@@ -145,8 +145,8 @@ void PeerEventHandler::OnReceiveVideoBuffer(
         video_frame->captured_timestamp, local_now_us, timing_now);
     if (video_frame->captured_timestamp > 0 && local_now_us > 0) {
       int64_t present_delay_us = 0;
-      if (const auto snap = props->video_latency_->Get(timing_now);
-          snap && snap->HasPresentBreakdown()) {
+      const auto snap = props->video_latency_->Get(timing_now);
+      if (snap && snap->HasPresentBreakdown()) {
         const double present_ms = snap->PresentMedianMs();
         if (std::isfinite(present_ms) && present_ms > 0.0) {
           present_delay_us = std::clamp<int64_t>(
@@ -154,9 +154,28 @@ void PeerEventHandler::OnReceiveVideoBuffer(
               0, 120'000);
         }
       }
-      runtime->devices_.ObserveVideoTiming(
-          remote_id, static_cast<int64_t>(video_frame->captured_timestamp),
-          local_now_us + present_delay_us, local_now_us);
+      const int64_t present_us = local_now_us + present_delay_us;
+      int64_t effective_captured_us = 0;
+      if (snap && snap->samples > 0 &&
+          std::isfinite(snap->MedianE2eMs()) && snap->MedianE2eMs() > 0.0) {
+        const int64_t median_e2e_us =
+            static_cast<int64_t>(std::llround(snap->MedianE2eMs() * 1000.0));
+        if (median_e2e_us > 0 && present_us > median_e2e_us) {
+          effective_captured_us = present_us - median_e2e_us;
+        }
+      } else {
+        const int64_t raw_captured_us =
+            static_cast<int64_t>(video_frame->captured_timestamp);
+        const int64_t raw_e2e_us = present_us - raw_captured_us;
+        constexpr int64_t kMaxRawVideoSpikeUs = 80'000;
+        if (raw_e2e_us > 0 && raw_e2e_us <= kMaxRawVideoSpikeUs) {
+          effective_captured_us = raw_captured_us;
+        }
+      }
+      if (effective_captured_us > 0 && present_us > effective_captured_us) {
+        runtime->devices_.ObserveVideoTiming(
+            remote_id, effective_captured_us, present_us, local_now_us);
+      }
     }
     bool background_snapshot_only = false;
     auto native_renderer = props->GetVideoRenderer();
