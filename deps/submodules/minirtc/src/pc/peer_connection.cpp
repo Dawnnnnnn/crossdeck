@@ -236,6 +236,10 @@ int PeerConnection::Init(PeerConnectionParams params, std::function<int(const st
     video_frame_rate_ = NormalizeVideoFrameRate(params.video_frame_rate);
     video_degradation_preference_ = NormalizeVideoDegradationPreference(
         params.video_degradation_preference);
+    video_chroma_format_ =
+        params.video_chroma_format <= MiniRtcVideoChroma444
+            ? params.video_chroma_format
+            : static_cast<MiniRtcVideoChromaFormat>(MiniRtcVideoChroma420);
 
     cfg_signal_server_port_ = std::to_string(signal_server_port_);
   }
@@ -256,6 +260,7 @@ int PeerConnection::Init(PeerConnectionParams params, std::function<int(const st
   connection_info_.video_frame_rate = video_frame_rate_;
   connection_info_.video_degradation_preference =
       video_degradation_preference_;
+  connection_info_.video_chroma_format = video_chroma_format_;
 
   LOG_INFO("Read config success, use configure file [{}]", params.use_cfg_file);
 
@@ -362,17 +367,25 @@ int PeerConnection::Init(PeerConnectionParams params, std::function<int(const st
   return 0;
 }
 
-int PeerConnection::UpdateConnectionSettings(bool hardware_acceleration,
-                                            MiniRtcVideoCodec codec,
-                                            MiniRtcTurnMode turn_mode,
-                                            std::optional<bool> desktop_realtime_rate_control) {
-  if (!MiniRtcIsValidTurnMode(turn_mode) || codec > MiniRtcVideoCodecH264Only) return -1;
+int PeerConnection::UpdateConnectionSettings(
+    bool hardware_acceleration, MiniRtcVideoCodec codec,
+    MiniRtcTurnMode turn_mode, std::optional<bool> desktop_realtime_rate_control,
+    std::optional<MiniRtcVideoChromaFormat> video_chroma_format) {
+  if (!MiniRtcIsValidTurnMode(turn_mode) || codec > MiniRtcVideoCodecH264Only ||
+      (video_chroma_format.has_value() &&
+       *video_chroma_format > MiniRtcVideoChroma444)) {
+    return -1;
+  }
   std::lock_guard lock(connection_info_mutex_);
   connection_info_.hardware_acceleration = hardware_acceleration;
   connection_info_.video_codec = codec;
   connection_info_.turn_mode = network_proxy_ ? MiniRtcTurnForceTcp : turn_mode;
   if (desktop_realtime_rate_control.has_value())
     connection_info_.desktop_realtime_rate_control = *desktop_realtime_rate_control;
+  if (video_chroma_format.has_value()) {
+    video_chroma_format_ = *video_chroma_format;
+    connection_info_.video_chroma_format = *video_chroma_format;
+  }
   return 0;
 }
 
@@ -708,6 +721,38 @@ int PeerConnection::UpdateVideoSettings(const std::string& remote_id,
   const auto it = peer_connection_map_.find(remote_id);
   if (it == peer_connection_map_.end() || !it->second) return -1;
   return it->second->UpdateVideoSettings(quality, frame_rate, preference);
+}
+
+int PeerConnection::UpdateVideoChromaFormat(
+    const std::string& remote_id, MiniRtcVideoChromaFormat chroma_format) {
+  if (chroma_format > MiniRtcVideoChroma444) return -1;
+  if (remote_id.empty()) {
+    {
+      std::lock_guard lock(connection_info_mutex_);
+      video_chroma_format_ = chroma_format;
+      connection_info_.video_chroma_format = chroma_format;
+    }
+    std::vector<std::shared_ptr<ConnectionInterface>> connections;
+    {
+      std::shared_lock lock(peer_connection_map_mutex_);
+      connections.reserve(peer_connection_map_.size());
+      for (const auto& [_, conn] : peer_connection_map_) {
+        if (conn) connections.push_back(conn);
+      }
+    }
+    for (const auto& conn : connections) {
+      conn->UpdateVideoChromaFormat(chroma_format);
+    }
+    return 0;
+  }
+  std::shared_ptr<ConnectionInterface> connection;
+  {
+    std::shared_lock lock(peer_connection_map_mutex_);
+    const auto it = peer_connection_map_.find(remote_id);
+    if (it == peer_connection_map_.end() || !it->second) return -1;
+    connection = it->second;
+  }
+  return connection->UpdateVideoChromaFormat(chroma_format);
 }
 
 int PeerConnection::RequestAllVideoKeyFrames() {

@@ -51,11 +51,15 @@ export global StreamStrings {
     in-out property <string> game-mode-exit-hint: StreamStrings.exit-game-mode;
     in-out property <string> mouse-sensitivity: "Pointer sensitivity";
     in-out property <string> game-mouse-sensitivity: "Game mouse sensitivity";
+    in-out property <string> game-mouse-always-lock: "Always lock game mouse";
+    in-out property <string> game-mouse-always-lock-hint: "Keep relative mouse lock active at all times (for games with custom cursors); off auto-switches by remote cursor visibility.";
     in-out property <string> wheel-sensitivity: "Scroll sensitivity";
     in-out property <string> keyboard: "Keyboard";
     in-out property <string> invert-wheel: "Reverse scroll direction";
     in-out property <string> global-keyboard-hook: "Forward system shortcuts";
     in-out property <string> remote-resolution: "Resolution";
+    in-out property <string> auto-match-resolution: "Auto-match local resolution";
+    in-out property <string> true-color-444: "True color (4:4:4)";
     in-out property <string> video-settings-unavailable: "The remote device does not support live video settings";
     in-out property <string> video-quality: "Video quality";
     in-out property <string> frame-rate: "Capture frame rate";
@@ -350,18 +354,20 @@ component StreamSettingRow inherits VerticalLayout {
 
 component StreamToggleRow inherits HorizontalLayout {
     in property <string> label;
+    in property <bool> enabled: true;
     in-out property <bool> checked;
     callback toggled(bool);
     height: 28px; spacing: 8px;
     Text {
         text: root.label;
-        color: UiTheme.secondary-text(#5c626c); font-size: 11px; overflow: elide;
+        color: root.enabled ? UiTheme.secondary-text(#5c626c) : UiTheme.disabled-text; font-size: 11px; overflow: elide;
         vertical-alignment: center;
     }
     Rectangle {
         width: 36px; height: 28px; horizontal-stretch: 0;
         ToggleSwitch {
             x: 0px; y: (parent.height - self.height) / 2;
+            enabled: root.enabled;
             checked <=> root.checked;
             toggled(enabled) => { root.toggled(enabled); }
         }
@@ -1383,6 +1389,8 @@ export component StreamWindow inherits Window {
     in property <bool> game-mouse-available;
     in property <bool> game-mouse-active;
     in property <bool> game-mode-enabled;
+    in-out property <bool> game-mouse-always-lock: false;
+    callback save-game-mouse-always-lock(bool);
     in-out property <int> game-hud-style: 1;
     callback game-hud-style-changed(int);
     in property <bool> direct-scanout-active: false;
@@ -1395,6 +1403,9 @@ export component StreamWindow inherits Window {
     in property <bool> game-hud-direct-badge: false;
     callback toggle-game-mode;
     callback capture-game-mouse(length, length);
+    changed game-mode-enabled => {
+        if root.game-mode-enabled { root.control-expanded = false; }
+    }
     changed game-mouse-active => {
         if root.game-mouse-active { root.control-expanded = false; }
     }
@@ -1455,6 +1466,19 @@ export component StreamWindow inherits Window {
     in property <bool> sensitivity-capture-active: false;
     callback pointer-left-video;
     out property <bool> remote-cursor-over-frame: cursor-bitmap.over-frame;
+    out property <bool> slint-software-cursor-visible:
+        (root.game-mouse-active && root.game-cursor-x >= 0px && !root.modal-visible)
+        || cursor-bitmap.visible
+        || (!root.mouse-control-enabled && root.host-cursor.valid
+            && !cursor-bitmap.over-frame && !root.game-mouse-active
+            && root.show-frame && !root.modal-visible)
+        || (cursor-bitmap.adjusted-pointer
+            && (root.sensitivity-capture-active
+                || (!root.native-cursor-active
+                    && (!root.native-cursor-supported || root.native-cursor-transparent)))
+            && !(root.use-remote-cursor && root.remote-cursor-use-bitmap)
+            && !cursor-bitmap.suppressed)
+        || root.sensitivity-capture-active;
     in property <float> remote-cursor-bitmap-scale: 1;
     out property <NativeCursorFrame> video-frame: {
         x: cursor-bitmap.frame-x, y: cursor-bitmap.frame-y,
@@ -1520,6 +1544,14 @@ export component StreamWindow inherits Window {
         : !root.service-warning-expired ? root.service-warning : "";
     in property <bool> video-settings-enabled: false;
     in property <string> video-settings-feedback: "";
+    in property <bool> true-color-444-available: false;
+    in-out property <bool> true-color-444-enabled: false;
+    in property <string> true-color-444-feedback: "";
+    callback toggle-true-color-444(bool);
+    in property <bool> auto-match-resolution-available: false;
+    in-out property <bool> auto-match-resolution-enabled: false;
+    in property <string> auto-match-resolution-feedback: "";
+    callback toggle-auto-match-resolution(bool);
     in-out property <int> video-quality-index: 2;
     in property <bool> high-frame-rate-supported;
     private property <[string]> standard-frame-rates: ["30 fps", "60 fps"];
@@ -1765,7 +1797,10 @@ export component StreamWindow inherits Window {
     private property <length> settings-content-height:
         2 * 10px + StreamSettingsStyle.labeled-row-height
         + (root.remote-resolution-visible ? 8 : 7) * (StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing)
-        + (root.global-keyboard-hook-visible ? 2 : 1) * (28px + StreamSettingsStyle.row-spacing)
+        + (root.global-keyboard-hook-visible ? 5 : 4) * (28px + StreamSettingsStyle.row-spacing)
+        + 46px + StreamSettingsStyle.row-spacing
+        + (root.auto-match-resolution-feedback != "" ? 42px + StreamSettingsStyle.row-spacing : 0px)
+        + (root.true-color-444-feedback != "" ? 40px + StreamSettingsStyle.row-spacing : 0px)
         + (root.video-settings-enabled && root.video-settings-feedback == "" ? 0px : 38px)
         + (root.sensitivity-error == "" ? 0px : 28px)
         + (root.remote-resolution-visible && root.remote-resolution-feedback != "" ? 32px : 0px);
@@ -1794,6 +1829,11 @@ export component StreamWindow inherits Window {
     private property <bool> control-menu-open:
         root.shortcut-menu-open || root.audio-menu-open || root.video-menu-open || root.disconnect-menu-open;
     out property <bool> local-input-active: root.modal-visible || root.control-menu-open;
+    out property <bool> control-overlay-active:
+        root.control-expanded || root.control-visual-expanded
+        || root.control-dragging || root.control-drag-pending
+        || logo-button.has-hover
+        || root.hovered-control.text != "";
     changed control-menu-open => {
         root.keyboard-focus-changed(!root.control-menu-open && !root.modal-visible && input-focus.has-focus);
     }
@@ -2078,9 +2118,12 @@ export component StreamWindow inherits Window {
             }
             let remote-target = root.sensitivity-capture-active || root.remote-pointer-active
                 || (!root.control-menu-open && !root.is-local-control-area(x, y));
-            if root.game-mode-enabled && remote-target {
+            if root.game-mouse-active {
+                return;
+            }
+            if root.game-mode-enabled && root.game-mouse-always-lock && remote-target {
                 // Keep the toolbar usable until the pointer enters the game.
-                if !root.game-mouse-active { root.capture-game-mouse(x, y); }
+                root.capture-game-mouse(x, y);
                 return;
             }
             if kind == PointerEventKind.down && remote-target
@@ -2108,7 +2151,8 @@ export component StreamWindow inherits Window {
     }
 
     function route-remote-scroll(dx: length, dy: length, x: length, y: length, shift: bool) {
-        if !root.game-mode-enabled && root.window-active && root.mouse-control-enabled && !root.control-menu-open && !root.awaiting-control-hover
+        if !root.game-mouse-active && !(root.game-mode-enabled && root.game-mouse-always-lock)
+            && root.window-active && root.mouse-control-enabled && !root.control-menu-open && !root.awaiting-control-hover
             && (root.sensitivity-capture-active || (root.inside-video-surface(x, y) && !root.is-local-control-area(x, y))) {
             root.native-approach-distance = -1px;
             root.pointer-shift = shift;
@@ -3602,6 +3646,16 @@ export component StreamWindow inherits Window {
                             text: root.remote-resolution-feedback; wrap: word-wrap;
                             color: UiTheme.disabled-text; font-size: 11px; height: 24px;
                         }
+                        StreamToggleRow {
+                            label: StreamStrings.auto-match-resolution;
+                            enabled: root.auto-match-resolution-available;
+                            checked <=> root.auto-match-resolution-enabled;
+                            toggled(enabled) => { root.toggle-auto-match-resolution(enabled); }
+                        }
+                        if root.auto-match-resolution-feedback != "": Text {
+                            text: root.auto-match-resolution-feedback; wrap: word-wrap;
+                            color: UiTheme.disabled-text; font-size: 11px;
+                        }
                         VideoSettingRow {
                             label: StreamStrings.video-quality;
                             options: [StreamStrings.quality-low, StreamStrings.quality-medium, StreamStrings.quality-high];
@@ -3618,6 +3672,16 @@ export component StreamWindow inherits Window {
                             options: [StreamStrings.priority-frame-rate, StreamStrings.priority-quality, StreamStrings.priority-balanced];
                             selected: root.adaptation-policy-index; enabled: root.video-settings-enabled;
                             choose(index) => { root.change-video-settings(root.video-quality-index, root.frame-rate-index, index); }
+                        }
+                        StreamToggleRow {
+                            label: StreamStrings.true-color-444;
+                            enabled: root.true-color-444-available;
+                            checked <=> root.true-color-444-enabled;
+                            toggled(enabled) => { root.toggle-true-color-444(enabled); }
+                        }
+                        if root.true-color-444-feedback != "": Text {
+                            text: root.true-color-444-feedback; wrap: word-wrap;
+                            color: UiTheme.disabled-text; font-size: 11px;
                         }
                         if !root.video-settings-enabled || root.video-settings-feedback != "": Text {
                             text: root.video-settings-enabled ? root.video-settings-feedback : StreamStrings.video-settings-unavailable; wrap: word-wrap;
@@ -3654,6 +3718,15 @@ export component StreamWindow inherits Window {
                             label: StreamStrings.game-mouse-sensitivity;
                             percent <=> root.game-mouse-sensitivity-percent;
                             commit => { root.commit-input-sensitivity(); }
+                        }
+                        StreamToggleRow {
+                            label: StreamStrings.game-mouse-always-lock;
+                            checked <=> root.game-mouse-always-lock;
+                            toggled(enabled) => { root.save-game-mouse-always-lock(enabled); }
+                        }
+                        Text {
+                            text: StreamStrings.game-mouse-always-lock-hint; wrap: word-wrap;
+                            color: UiTheme.disabled-text; font-size: 11px;
                         }
                         SensitivityRow {
                             label: StreamStrings.wheel-sensitivity;

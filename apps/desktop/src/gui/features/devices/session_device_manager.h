@@ -173,6 +173,11 @@ public:
   void RequestDesktopKeyframe() {
     capture_restart_pending_.store(true, std::memory_order_relaxed);
   }
+  ScreenCapturer* screen_capturer() const { return screen_capturer_; }
+  void SetDesiredTrueColor444(bool enabled) {
+    desired_true_color_444_.store(enabled, std::memory_order_relaxed);
+  }
+  bool IsTrueColor444CaptureActive() const;
 
   // Snapshot of the capture displays. The UI thread refreshes the list every
   // tick while transport threads build host information and map mouse input
@@ -291,6 +296,8 @@ private:
 #endif
   std::mutex capture_delivery_mutex_;
   std::atomic<bool> capture_restart_pending_{true};
+  std::atomic<bool> desired_true_color_444_{false};
+  bool last_synced_true_color_444_ = false;
   bool last_frame_from_secure_desktop_ = false;
   std::atomic<int> capture_frame_rate_{60};
   std::chrono::steady_clock::time_point next_frame_deadline_{};

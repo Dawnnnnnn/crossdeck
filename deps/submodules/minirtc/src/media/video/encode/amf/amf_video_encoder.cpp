@@ -170,6 +170,7 @@ class AmfVideoEncoder final : public MediaCodec {
   int Init(const MediaCodecConfig& config) override {
     std::lock_guard lock(mutex_);
     consecutive_failures_ = 0;
+    active_color_ = {};
     config_ = config;
     if (!BindDevice(device_.Get())) {
       LOG_WARN("{} could not bind the {} D3D11 device", properties_.name,
@@ -276,7 +277,18 @@ class AmfVideoEncoder final : public MediaCodec {
       if (!raw.Buffer() || !GetNv12FrameSize(raw.Width(), raw.Height(), &bytes) || raw.Size() < bytes)
         return -1;
     }
-    if (!EnsureConfigured(width, height)) return -1;
+    const SdrColor frame_color = GetNativeVideoFrameColor(raw.NativeFrame());
+    const bool color_changed = frame_color.full_range != active_color_.full_range ||
+                               frame_color.bt709 != active_color_.bt709;
+    if (color_changed) {
+      active_color_ = frame_color;
+      LOG_INFO("{} updating colorimetry: matrix={} range={}", properties_.name,
+               active_color_.bt709 ? "BT.709" : "BT.601",
+               active_color_.full_range ? "full" : "limited");
+      if (!Configure(width, height, true)) return -1;
+    } else if (!EnsureConfigured(width, height)) {
+      return -1;
+    }
     amf::AMFSurfacePtr surface;
     if (!FillSurface(raw, surface)) {
       if (FAILED(device_->GetDeviceRemovedReason())) return FailEncoder("D3D11 device lost during upload");
@@ -442,21 +454,36 @@ class AmfVideoEncoder final : public MediaCodec {
         config_.video_content_type == MiniRtcVideoContentTypeScreenContent;
     if (screen_content)
       SetProperty(component, properties_.filler_data, false);
-    // The capture GPU converter and libyuv's CPU path produce studio-range BT.601
-    // from sRGB (BT.709 primaries) desktop frames. Explicitly signal studio range
-    // and color metadata so decoders (notably Apple VideoToolbox at >=1080p) do
-    // not infer BT.709 matrix coefficients from resolution alone.
-    const amf_int64 bt601 = AMF_VIDEO_CONVERTER_COLOR_PROFILE_601;
-    if (!SetProperty(component, properties_.input_color, bt601) ||
-        !SetProperty(component, properties_.output_color, bt601)) return false;
+    // Tag VUI/color profile explicitly from the active frame color metadata
+    // (BT.709 full-range for upgraded DXGI capture, BT.601 limited-range by
+    // default for legacy/CPU NV12 inputs).
+    const amf_int64 color_profile =
+        active_color_.bt709
+            ? (active_color_.full_range
+                   ? AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709
+                   : AMF_VIDEO_CONVERTER_COLOR_PROFILE_709)
+            : (active_color_.full_range
+                   ? AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_601
+                   : AMF_VIDEO_CONVERTER_COLOR_PROFILE_601);
+    const amf_int64 fallback_profile =
+        active_color_.bt709 ? AMF_VIDEO_CONVERTER_COLOR_PROFILE_709
+                            : AMF_VIDEO_CONVERTER_COLOR_PROFILE_601;
+    if (!SetProperty(component, properties_.input_color, color_profile) &&
+        !SetProperty(component, properties_.input_color, fallback_profile))
+      return false;
+    if (!SetProperty(component, properties_.output_color, color_profile) &&
+        !SetProperty(component, properties_.output_color, fallback_profile))
+      return false;
     if (codec_ == VideoCodecType::H265) {
 #ifdef AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE
       component->SetProperty(
           AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE,
-          amf_int64(AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_STUDIO));
+          amf_int64(active_color_.full_range
+                        ? AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_FULL
+                        : AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_STUDIO));
 #elif defined(AMF_VIDEO_ENCODER_HEVC_OUTPUT_FULL_RANGE_COLOR)
       component->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_FULL_RANGE_COLOR,
-                             false);
+                             active_color_.full_range);
 #endif
 #ifdef AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PRIMARIES
       component->SetProperty(AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PRIMARIES,
@@ -478,12 +505,15 @@ class AmfVideoEncoder final : public MediaCodec {
 #endif
     } else if (codec_ == VideoCodecType::H264) {
 #ifdef AMF_VIDEO_ENCODER_INPUT_FULL_RANGE_COLOR
-      component->SetProperty(AMF_VIDEO_ENCODER_INPUT_FULL_RANGE_COLOR, false);
+      component->SetProperty(AMF_VIDEO_ENCODER_INPUT_FULL_RANGE_COLOR,
+                             active_color_.full_range);
 #endif
 #ifdef AMF_VIDEO_ENCODER_OUTPUT_FULL_RANGE_COLOR
-      component->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_FULL_RANGE_COLOR, false);
+      component->SetProperty(AMF_VIDEO_ENCODER_OUTPUT_FULL_RANGE_COLOR,
+                             active_color_.full_range);
 #elif defined(AMF_VIDEO_ENCODER_FULL_RANGE_COLOR)
-      component->SetProperty(AMF_VIDEO_ENCODER_FULL_RANGE_COLOR, false);
+      component->SetProperty(AMF_VIDEO_ENCODER_FULL_RANGE_COLOR,
+                             active_color_.full_range);
 #endif
 #ifdef AMF_VIDEO_ENCODER_INPUT_COLOR_PRIMARIES
       component->SetProperty(AMF_VIDEO_ENCODER_INPUT_COLOR_PRIMARIES,
@@ -823,6 +853,7 @@ class AmfVideoEncoder final : public MediaCodec {
   uint64_t frame_number_ = 0;
   int frame_rate_ = 60;
   bool force_idr_ = true;
+  SdrColor active_color_{};
 };
 }  // namespace
 

@@ -14,6 +14,7 @@
 #include <deque>
 #include <future>
 #include <memory>
+#include <set>
 #include <string>
 
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
@@ -52,6 +53,7 @@ namespace crossdesk::unlock { struct HostExchange; }
 #include "platform/windows/gui/runtime/session_microphone_defaults.h"
 #include "platform/windows/gui/runtime/vb_cable_setup.h"
 #include "platform/windows/input/locked_mouse_motion.h"
+#include "platform/windows/virtual_display/adaptive_display_matcher.h"
 #include "runtime/host_ip_policy.h"
 #include "runtime/local_host_status.h"
 #endif
@@ -340,7 +342,12 @@ class GuiRuntime : protected gui_detail::GuiState {
   void QueueDisplayResolutionChange(const std::string& id,
                                     PeerEventHandler* source,
                                     const DisplayResolutionChange& change);
+  void QueueAutoMatchResolutionCommand(
+      const std::string& id, PeerEventHandler* source,
+      const AutoMatchResolutionCommand& command);
+  void SetControllerTrueColor444(const std::string& id, bool enabled);
   void HandleDisplayResolutionChanges();
+  void HandleAutoMatchResolutionChanges();
   void RestoreHostDisplayResolutions(bool force = false);
   bool ApplyHostDisplayResolution(const DisplayResolutionChange& change,
                                   std::optional<DisplayResolution> pixel_size = std::nullopt,
@@ -557,6 +564,20 @@ class GuiRuntime : protected gui_detail::GuiState {
   static constexpr size_t kMaxDisplayResolutionCommands = 32;
   std::mutex display_resolution_commands_mutex_;
   std::deque<PendingDisplayResolution> display_resolution_commands_;
+  struct PendingAutoMatchResolution {
+    std::string remote_id;
+    std::weak_ptr<PeerEventHandler> source;
+    AutoMatchResolutionCommand command;
+    uint64_t epoch;
+  };
+  std::mutex auto_match_commands_mutex_;
+  std::deque<PendingAutoMatchResolution> auto_match_commands_;
+  std::string auto_match_owner_remote_id_;
+#ifdef _WIN32
+  std::unique_ptr<AdaptiveDisplayMatcher> adaptive_display_matcher_;
+#endif
+  std::mutex true_color_444_controllers_mutex_;
+  std::set<std::string> true_color_444_controllers_;
   struct InitialDisplayResolutions {
     std::weak_ptr<PeerEventHandler> source;
     DisplayResolutionStartup state;

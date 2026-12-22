@@ -115,6 +115,7 @@ class MediaCodecConfig {
   int max_payload_size;
   MiniRtcVideoContentType video_content_type;
   MiniRtcVideoDegradationPreference video_degradation_preference;
+  MiniRtcVideoChromaFormat video_chroma_format = MiniRtcVideoChroma420;
 };
 
 class MediaCodec {
@@ -242,6 +243,8 @@ class MediaCodec {
   }
 
   virtual std::string GetEncoderName() const { return ""; }
+
+  virtual bool IsVideoChroma444Active() const { return false; }
 
   virtual std::string GetDecoderName() const { return ""; }
 

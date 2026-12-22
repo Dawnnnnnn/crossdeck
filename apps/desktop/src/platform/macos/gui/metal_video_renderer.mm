@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -1033,14 +1034,118 @@ namespace {
 constexpr size_t kMaxPendingFrames = 1;
 constexpr size_t kFrameSlotCount = 4;
 
+constexpr uint32_t kMinNativeFrameStructSize =
+    static_cast<uint32_t>(offsetof(MiniRtcNativeVideoFrame, copy_to_nv12) +
+                          sizeof(MiniRtcNativeVideoFrame::copy_to_nv12));
+constexpr uint32_t kColorMetadataNativeFrameStructSize =
+    static_cast<uint32_t>(offsetof(MiniRtcNativeVideoFrame, color_range) +
+                          sizeof(MiniRtcNativeVideoFrame::color_range));
+
+constexpr OSType kMacCvFmt420BiPlanarVideoRange =
+    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;  // '420v'
+constexpr OSType kMacCvFmt420BiPlanarFullRange =
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;   // '420f'
+// CoreVideo 8-bit 4:4:4 bi-planar FourCCs (macOS 12+ SDK); explicit literals
+// remain portable across SDK versions without macro collisions.
+constexpr OSType kMacCvFmt444BiPlanarVideoRange = 0x34343476U;  // '444v'
+constexpr OSType kMacCvFmt444BiPlanarFullRange = 0x34343466U;   // '444f'
+constexpr OSType kMacCvFmt444Packed = kCVPixelFormatType_444YpCbCr8;  // 'v308'
+constexpr OSType kMacCvFmt32Bgra = kCVPixelFormatType_32BGRA;         // 'BGRA'
+
+const char* NativePixelFormatLabel(OSType format) {
+  switch (format) {
+    case kMacCvFmt420BiPlanarVideoRange:
+      return "420v (4:2:0 video range)";
+    case kMacCvFmt420BiPlanarFullRange:
+      return "420f (4:2:0 full range)";
+    case kMacCvFmt444BiPlanarVideoRange:
+      return "444v (4:4:4 video range)";
+    case kMacCvFmt444BiPlanarFullRange:
+      return "444f (4:4:4 full range)";
+    case kMacCvFmt444Packed:
+      return "v308 (4:4:4 packed)";
+    case kMacCvFmt32Bgra:
+      return "BGRA (zero-copy RGB)";
+    default:
+      return "unknown";
+  }
+}
+
+template <typename T>
+class ScopedCfRef {
+ public:
+  ScopedCfRef() = default;
+  explicit ScopedCfRef(T ref) : ref_(ref) {}
+  ScopedCfRef(const ScopedCfRef&) = delete;
+  ScopedCfRef& operator=(const ScopedCfRef&) = delete;
+  ScopedCfRef(ScopedCfRef&& other) noexcept
+      : ref_(std::exchange(other.ref_, nullptr)) {}
+  ScopedCfRef& operator=(ScopedCfRef&& other) noexcept {
+    if (this != &other) {
+      Reset();
+      ref_ = std::exchange(other.ref_, nullptr);
+    }
+    return *this;
+  }
+  ~ScopedCfRef() { Reset(); }
+
+  void Reset(T next = nullptr) {
+    if (ref_ != nullptr) {
+      CFRelease(ref_);
+    }
+    ref_ = next;
+  }
+
+  T Release() { return std::exchange(ref_, nullptr); }
+  T Get() const { return ref_; }
+  T* Receive() {
+    Reset();
+    return &ref_;
+  }
+  explicit operator bool() const { return ref_ != nullptr; }
+
+ private:
+  T ref_ = nullptr;
+};
+
+class ScopedPixelBufferReadLock {
+ public:
+  explicit ScopedPixelBufferReadLock(CVPixelBufferRef buffer) {
+    if (buffer != nullptr &&
+        CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly) ==
+            kCVReturnSuccess) {
+      buffer_ = buffer;
+    }
+  }
+  ScopedPixelBufferReadLock(const ScopedPixelBufferReadLock&) = delete;
+  ScopedPixelBufferReadLock& operator=(const ScopedPixelBufferReadLock&) = delete;
+  ~ScopedPixelBufferReadLock() { Unlock(); }
+
+  void Unlock() {
+    if (buffer_ != nullptr) {
+      CVPixelBufferUnlockBaseAddress(buffer_, kCVPixelBufferLock_ReadOnly);
+      buffer_ = nullptr;
+    }
+  }
+
+  explicit operator bool() const { return buffer_ != nullptr; }
+
+ private:
+  CVPixelBufferRef buffer_ = nullptr;
+};
+
 class NativeVideoFrameRef {
  public:
   NativeVideoFrameRef() = default;
 
   explicit NativeVideoFrameRef(const MiniRtcNativeVideoFrame* frame) {
-    if (frame && frame->owner && frame->retain && frame->release) {
-      frame_ = *frame;
-      frame_.struct_size = sizeof(frame_);
+    if (frame && frame->struct_size >= kMinNativeFrameStructSize &&
+        frame->owner && frame->retain && frame->release) {
+      frame_ = {};
+      const size_t copy_size =
+          std::min(static_cast<size_t>(frame->struct_size), sizeof(frame_));
+      std::memcpy(&frame_, frame, copy_size);
+      frame_.struct_size = static_cast<uint32_t>(copy_size);
       frame_.retain(frame_.owner);
       valid_ = true;
     }
@@ -1087,7 +1192,7 @@ class NativeVideoFrameRef {
 const MiniRtcNativeVideoFrame* GetMacNativeFrame(
     const MiniRtcNativeVideoFrame& frame) {
   const MiniRtcNativeVideoFrame* native = &frame;
-  if (native->struct_size < static_cast<uint32_t>(sizeof(*native)) ||
+  if (native->struct_size < kMinNativeFrameStructSize ||
       native->type != MiniRtcNativeVideoFrameCVPixelBuffer ||
       !native->payload.cv_pixel_buffer || !native->owner || !native->retain ||
       !native->release || !native->copy_to_nv12 || native->width == 0 ||
@@ -1185,7 +1290,57 @@ struct Nv12Color {
   uint32_t bt709 = 0;
   float detail = 0;
   uint32_t upscale_mode = 0;
+  // 0 = bi-planar YCbCr (4:2:0 NV12 or full-res 4:4:4 NV24), 1 = BGRA/RGB.
+  uint32_t pixel_mode = 0;
+  // Non-zero for exact 1:1 or integer-multiple pixel-aligned presentation.
+  uint32_t point_sample = 0;
 };
+static_assert(sizeof(Nv12Color) == 24, "Nv12Color must match MSL uniform layout");
+
+Nv12Color ResolveCvPixelBufferColor(CVPixelBufferRef pixel_buffer,
+                                    OSType pixel_format,
+                                    const MiniRtcNativeVideoFrame* native) {
+  Nv12Color color{};
+  if (pixel_format == kMacCvFmt32Bgra) {
+    color.full_range = 1u;
+    color.bt709 = 1u;
+    color.pixel_mode = 1u;
+    return color;
+  }
+
+  const bool has_native_meta =
+      native != nullptr &&
+      native->struct_size >= kColorMetadataNativeFrameStructSize;
+
+  color.pixel_mode = 0u;
+  if (pixel_format == kMacCvFmt420BiPlanarFullRange ||
+      pixel_format == kMacCvFmt444BiPlanarFullRange) {
+    color.full_range = 1u;
+  } else if (pixel_format == kMacCvFmt420BiPlanarVideoRange ||
+             pixel_format == kMacCvFmt444BiPlanarVideoRange) {
+    color.full_range = 0u;
+  } else if (pixel_format == kMacCvFmt444Packed) {
+    ScopedCfRef<CFTypeRef> full_range_att(
+        CVBufferCopyAttachment(pixel_buffer, CFSTR("FullRangeVideo"), nullptr));
+    if (full_range_att) {
+      color.full_range = (full_range_att.Get() == kCFBooleanTrue) ? 1u : 0u;
+    } else if (has_native_meta) {
+      color.full_range =
+          (native->color_range == MiniRtcColorRangeFull) ? 1u : 0u;
+    }
+  }
+
+  ScopedCfRef<CFTypeRef> matrix(CVBufferCopyAttachment(
+      pixel_buffer, kCVImageBufferYCbCrMatrixKey, nullptr));
+  if (matrix) {
+    color.bt709 =
+        CFEqual(matrix.Get(), kCVImageBufferYCbCrMatrix_ITU_R_709_2) ? 1u : 0u;
+  } else if (has_native_meta) {
+    color.bt709 = (native->color_matrix == MiniRtcColorMatrixBt709) ? 1u : 0u;
+  }
+
+  return color;
+}
 
 struct FrameSlot {
   Nv12Color color;
@@ -1200,6 +1355,7 @@ struct FrameSlot {
   size_t uv_stride = 0;
   int width = 0;
   int height = 0;
+  bool chroma_444 = false;
   std::string remote_id;
   uint64_t sequence = 0;
   VideoLatencyFrame timing;
@@ -1225,6 +1381,7 @@ struct FrameSlot {
     uv_stride = 0;
     width = 0;
     height = 0;
+    chroma_444 = false;
     valid = false;
   }
 
@@ -1687,6 +1844,19 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     return;
   }
 
+  if (y_texture == nil || uv_texture == nil) {
+    std::lock_guard lock(frames->mutex);
+    auto& slot = frames->slots[slot_index];
+    if (slot.sequence == sequence && slot.use == SlotUse::in_flight) {
+      slot.use = SlotUse::available;
+    }
+    if (epoch == frames->render_epoch) {
+      frames->native_surface_needs_redraw->store(true, std::memory_order_release);
+      frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
+    }
+    return;
+  }
+
   MTLViewport direct_viewport{};
   bool use_direct_viewport = false;
   bool full_drawable_opaque_cover = true;
@@ -1740,28 +1910,44 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     [encoder setViewport:direct_viewport];
   }
 
-  // Leave native-size and reduced video unchanged. Fade the upscale filter in
-  // over the first 25% of enlargement to avoid a jump on window resize.
-  // Direct-to-Display renders at physical display pixels (mode 2: 5-tap
-  // Catmull-Rom + reused-sample CAS); compositor mode renders at source size
-  // (mode 1: lightweight 5-tap source-resolution CAS pre-sharpen) to stay
-  // within a single VSync interval.
+  // Leave native-size and reduced video unchanged. Use bit-exact nearest
+  // sampling when 1:1 or integer-multiple pixel-aligned (Direct-to-Display
+  // physical pixels, or 1:1 compositor drawable) for crisp text and lower
+  // texture-unit cost. Fade the fractional upscale filter in over the first
+  // 25% of enlargement to avoid a jump on window resize.
+  const double src_w = std::max<double>(1.0, static_cast<double>(y_texture.width));
+  const double src_h = std::max<double>(1.0, static_cast<double>(y_texture.height));
   const double target_video_w = use_direct_viewport
       ? direct_viewport.width
       : raster_width;
   const double target_video_h = use_direct_viewport
       ? direct_viewport.height
       : raster_height;
-  const double enlargement = std::min(
-      target_video_w / std::max<double>(1.0, static_cast<double>(y_texture.width)),
-      target_video_h / std::max<double>(1.0, static_cast<double>(y_texture.height)));
-  if (enlargement > 1.001) {
+  const double enlargement = std::min(target_video_w / src_w,
+                                      target_video_h / src_h);
+  const double int_scale = std::round(enlargement);
+  const bool exact_integer_direct =
+      use_direct_viewport && int_scale >= 1.0 &&
+      std::abs(target_video_w - int_scale * src_w) < 0.5 &&
+      std::abs(target_video_h - int_scale * src_h) < 0.5;
+  const bool exact_1to1_compositor =
+      !use_direct_viewport &&
+      enlargement <= 1.001 &&
+      std::abs(static_cast<double>(drawable.texture.width) - src_w) < 0.5 &&
+      std::abs(static_cast<double>(drawable.texture.height) - src_h) < 0.5;
+  if (exact_integer_direct || exact_1to1_compositor) {
+    color.detail = 0.0f;
+    color.upscale_mode = 0u;
+    color.point_sample = 1u;
+  } else if (enlargement > 1.001) {
     color.detail =
         static_cast<float>(std::clamp((enlargement - 1.0) * 4.0, 0.0, 1.0));
     color.upscale_mode = use_direct_viewport ? 2u : 1u;
+    color.point_sample = 0u;
   } else {
     color.detail = 0.0f;
     color.upscale_mode = 0u;
+    color.point_sample = 0u;
   }
   [encoder setRenderPipelineState:pipeline];
   [encoder setFragmentBytes:&color length:sizeof(color) atIndex:0];
@@ -1873,25 +2059,27 @@ void DispatchRender(const std::shared_ptr<SharedFrameState>& frames,
 }
 
 bool AllocateSlot(id<MTLDevice> device, FrameSlot& slot, int width,
-                  int height) {
+                  int height, bool chroma_444 = false) {
   if (slot.y_buffer != nil && slot.uv_buffer != nil &&
       slot.y_texture != nil && slot.uv_texture != nil &&
-      slot.width == width && slot.height == height) {
+      slot.width == width && slot.height == height &&
+      slot.chroma_444 == chroma_444) {
     return true;
   }
 
   slot.ReleaseResources();
 
+  const int uv_width = chroma_444 ? width : (width / 2);
+  const int uv_height = chroma_444 ? height : (height / 2);
   const size_t y_alignment = std::max<size_t>(
       1, [device minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatR8Unorm]);
   const size_t uv_alignment = std::max<size_t>(
       1, [device minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatRG8Unorm]);
   slot.y_stride = AlignUp(static_cast<size_t>(width), y_alignment);
-  slot.uv_stride = AlignUp(static_cast<size_t>(width), uv_alignment);
+  slot.uv_stride = AlignUp(static_cast<size_t>(uv_width) * 2U, uv_alignment);
 
   const size_t y_length = slot.y_stride * static_cast<size_t>(height);
-  const size_t uv_length =
-      slot.uv_stride * static_cast<size_t>(height / 2);
+  const size_t uv_length = slot.uv_stride * static_cast<size_t>(uv_height);
   const MTLResourceOptions options =
       MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined;
   slot.y_buffer = [device newBufferWithLength:y_length options:options];
@@ -1915,8 +2103,8 @@ bool AllocateSlot(id<MTLDevice> device, FrameSlot& slot, int width,
 
   MTLTextureDescriptor* uv_descriptor =
       [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm
-                                                         width:width / 2
-                                                        height:height / 2
+                                                         width:uv_width
+                                                        height:uv_height
                                                      mipmapped:NO];
   uv_descriptor.resourceOptions = options;
   uv_descriptor.usage = MTLTextureUsageShaderRead;
@@ -1930,6 +2118,7 @@ bool AllocateSlot(id<MTLDevice> device, FrameSlot& slot, int width,
 
   slot.width = width;
   slot.height = height;
+  slot.chroma_444 = chroma_444;
   return true;
 }
 
@@ -1963,6 +2152,8 @@ struct Nv12Color {
   uint bt709;
   float detail;
   uint upscale_mode;
+  uint pixel_mode;
+  uint point_sample;
 };
 
 fragment half4 nv12_fragment(
@@ -1973,11 +2164,100 @@ fragment half4 nv12_fragment(
   constexpr sampler video_sampler(coord::normalized,
                                   address::clamp_to_edge,
                                   filter::linear);
+  constexpr sampler point_sampler(coord::normalized,
+                                  address::clamp_to_edge,
+                                  filter::nearest);
+
+  // pixel_mode == 1u: zero-copy BGRA/RGB texture (hardware swizzled to RGB).
+  if (color.pixel_mode == 1u) {
+    float3 rgb;
+    if (color.upscale_mode == 2u && color.detail > 0.0) {
+      float2 tex_size = float2(float(y_texture.get_width()),
+                               float(y_texture.get_height()));
+      float2 inv_tex_size = float2(1.0) / max(tex_size, float2(1.0));
+      float2 sample_pos = in.texcoord * tex_size;
+      float2 p1 = floor(sample_pos - 0.5);
+      float2 f = (sample_pos - 0.5) - p1;
+      float2 f2 = f * f;
+
+      float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+      float2 w1 = 1.0 + f2 * (-2.5 + 1.5 * f);
+      float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+      float2 w3 = f2 * (-0.5 + 0.5 * f);
+
+      float2 w12 = w1 + w2;
+      float2 offset12 = w2 / w12;
+
+      float2 min_tc = inv_tex_size * 0.5;
+      float2 max_tc = float2(1.0) - min_tc;
+      float2 tc0 = clamp((p1 - 0.5) * inv_tex_size, min_tc, max_tc);
+      float2 tc12 = clamp((p1 + 0.5 + offset12) * inv_tex_size, min_tc, max_tc);
+      float2 tc3 = clamp((p1 + 2.5) * inv_tex_size, min_tc, max_tc);
+
+      float wt = w12.x * w0.y;
+      float wl = w0.x * w12.y;
+      float wc = w12.x * w12.y;
+      float wr = w3.x * w12.y;
+      float wb = w12.x * w3.y;
+
+      float3 rgb_t = y_texture.sample(video_sampler, float2(tc12.x, tc0.y)).rgb;
+      float3 rgb_l = y_texture.sample(video_sampler, float2(tc0.x, tc12.y)).rgb;
+      float3 rgb_c = y_texture.sample(video_sampler, float2(tc12.x, tc12.y)).rgb;
+      float3 rgb_r = y_texture.sample(video_sampler, float2(tc3.x, tc12.y)).rgb;
+      float3 rgb_b = y_texture.sample(video_sampler, float2(tc12.x, tc3.y)).rgb;
+
+      rgb = saturate((rgb_t * wt + rgb_l * wl + rgb_c * wc + rgb_r * wr + rgb_b * wb) /
+                     (wt + wl + wc + wr + wb));
+
+      const float3 luma_w = float3(0.2126, 0.7152, 0.0722);
+      float lc = dot(rgb, luma_w);
+      float lt = dot(rgb_t, luma_w);
+      float ll = dot(rgb_l, luma_w);
+      float lr = dot(rgb_r, luma_w);
+      float lb = dot(rgb_b, luma_w);
+      float min_luma = min(lc, min(min(lt, lb), min(ll, lr)));
+      float max_luma = max(lc, max(max(lt, lb), max(ll, lr)));
+      float amp = sqrt(clamp(
+          min(min_luma, 1.0 - max_luma) / max(max_luma, 0.0001), 0.0, 1.0));
+      float weight = amp * (-0.14 * color.detail);
+      float sharp_luma =
+          saturate((lc + weight * (lt + lb + ll + lr)) / (1.0 + 4.0 * weight));
+      rgb = saturate(rgb + float3(sharp_luma - lc));
+    } else if (color.upscale_mode == 1u && color.detail > 0.0) {
+      float3 rgb_c = y_texture.sample(video_sampler, in.texcoord).rgb;
+      float3 rgb_n = y_texture.sample(video_sampler, in.texcoord, int2( 0, -1)).rgb;
+      float3 rgb_s = y_texture.sample(video_sampler, in.texcoord, int2( 0,  1)).rgb;
+      float3 rgb_w = y_texture.sample(video_sampler, in.texcoord, int2(-1,  0)).rgb;
+      float3 rgb_e = y_texture.sample(video_sampler, in.texcoord, int2( 1,  0)).rgb;
+      const float3 luma_w = float3(0.2126, 0.7152, 0.0722);
+      float lc = dot(rgb_c, luma_w);
+      float ln = dot(rgb_n, luma_w);
+      float ls = dot(rgb_s, luma_w);
+      float lw = dot(rgb_w, luma_w);
+      float le = dot(rgb_e, luma_w);
+      float min_luma = min(lc, min(min(ln, ls), min(lw, le)));
+      float max_luma = max(lc, max(max(ln, ls), max(lw, le)));
+      float amp = sqrt(clamp(
+          min(min_luma, 1.0 - max_luma) / max(max_luma, 0.0001), 0.0, 1.0));
+      float weight = amp * (-0.16 * color.detail);
+      float sharp_luma =
+          saturate((lc + weight * (ln + ls + lw + le)) / (1.0 + 4.0 * weight));
+      rgb = saturate(rgb_c + float3(sharp_luma - lc));
+    } else {
+      rgb = color.point_sample
+          ? y_texture.sample(point_sampler, in.texcoord).rgb
+          : y_texture.sample(video_sampler, in.texcoord).rgb;
+    }
+    return half4(half3(saturate(rgb)), 1.0h);
+  }
+
+  // pixel_mode == 0u: bi-planar YCbCr (4:2:0 NV12 or full-res 4:4:4 NV24).
   float y;
   // Mode 2 (Direct-to-Display physical-pixel enlargement): 5-tap Catmull-Rom
-  // Bicubic luma reusing the 4 cardinal samples for CAS (6 fetches total).
+  // Bicubic luma reusing the 4 cardinal samples for CAS (6 fetches total with UV).
   // Mode 1 (compositor source-size enlargement): lightweight 5-tap source-res
-  // CAS pre-sharpen (6 fetches total). Mode 0: untouched single linear fetch.
+  // CAS pre-sharpen (6 fetches total with UV). Mode 0: untouched single fetch
+  // (point_sampler when 1:1 or integer-multiple aligned, linear otherwise).
   if (color.upscale_mode == 2u && color.detail > 0.0) {
     float2 tex_size = float2(float(y_texture.get_width()),
                              float(y_texture.get_height()));
@@ -2035,9 +2315,19 @@ fragment half4 nv12_fragment(
     float weight = amp * (-0.16 * color.detail);
     y = saturate((y + weight * (y_n + y_s + y_w + y_e)) / (1.0 + 4.0 * weight));
   } else {
-    y = y_texture.sample(video_sampler, in.texcoord).r;
+    y = color.point_sample
+        ? y_texture.sample(point_sampler, in.texcoord).r
+        : y_texture.sample(video_sampler, in.texcoord).r;
   }
-  float2 uv = uv_texture.sample(video_sampler, in.texcoord).rg - 128.0 / 255.0;
+  // Use nearest chroma only when chroma is full-resolution 4:4:4; keep smooth
+  // linear interpolation for subsampled 4:2:0 chroma planes.
+  const bool full_res_uv =
+      uv_texture.get_width() == y_texture.get_width() &&
+      uv_texture.get_height() == y_texture.get_height();
+  float2 uv = (color.point_sample && full_res_uv
+                   ? uv_texture.sample(point_sampler, in.texcoord).rg
+                   : uv_texture.sample(video_sampler, in.texcoord).rg) -
+              128.0 / 255.0;
   if (!color.full_range) {
     y = (y - 16.0 / 255.0) * (255.0 / 219.0);
     uv *= 255.0 / 224.0;
@@ -2369,13 +2659,17 @@ struct MacMetalVideoRenderer::Impl {
   NSTitlebarAccessoryViewController* title_accessory_controller = nil;
   CAMetalLayer* metal_layer = nil;
   NSMutableArray<CALayer*>* hidden_slint_layers = nil;
+  NSMutableArray<id<NSObject>>* lifecycle_observers = nil;
+  std::shared_ptr<std::atomic<bool>> observer_alive =
+      std::make_shared<std::atomic<bool>>(true);
   double last_top_inset_points = 0.0;
   bool main_window_attached = true;
   bool direct_scanout_active = false;
   std::atomic<bool> direct_scanout_active_atomic{false};
   std::atomic<bool> direct_scanout_allowed{false};
   std::atomic<bool> attached{false};
-  std::atomic<bool> native_path_logged{false};
+  std::atomic<OSType> logged_native_pixel_format{0};
+  std::atomic<uint64_t> native_submissions_since_flush{0};
   std::atomic<bool> native_fallback_logged{false};
 
   Impl() {
@@ -2460,6 +2754,9 @@ struct MacMetalVideoRenderer::Impl {
   }
 
   ~Impl() {
+    if (observer_alive) {
+      observer_alive->store(false, std::memory_order_release);
+    }
     if (stats_state) {
       stats_state->alive.store(false, std::memory_order_release);
     }
@@ -2471,6 +2768,115 @@ struct MacMetalVideoRenderer::Impl {
       CVMetalTextureCacheFlush(texture_cache, 0);
       CFRelease(texture_cache);
       texture_cache = nullptr;
+    }
+  }
+
+  void RemoveLifecycleObserversOnMainThread() {
+    if (lifecycle_observers == nil) return;
+    NSNotificationCenter* center = NSNotificationCenter.defaultCenter;
+    for (id<NSObject> token in lifecycle_observers) {
+      [center removeObserver:token];
+    }
+    [lifecycle_observers removeAllObjects];
+    lifecycle_observers = nil;
+  }
+
+  void ExitDirectScanoutOnMainThread() {
+    const bool restored = ApplyDirectScanoutOnMainThread(false);
+    uint64_t dispatch_epoch = 0;
+    std::function<void()> notify;
+    {
+      std::lock_guard lock(frames->mutex);
+      if (restored || frames->direct_scanout_active) {
+        frames->direct_scanout_active = false;
+        ++frames->geometry_generation;
+        frames->allow_cached_redraw = true;
+        frames->native_surface_needs_redraw->store(
+            true, std::memory_order_release);
+        dispatch_epoch = frames->TryScheduleLocked(true);
+        notify = frames->notify_ui;
+      }
+    }
+    DispatchRender(frames, dispatch_epoch);
+    if (notify) notify();
+  }
+
+  void InstallLifecycleObserversOnMainThread(NSWindow* window) {
+    RemoveLifecycleObserversOnMainThread();
+    if (window == nil) return;
+    observer_alive = std::make_shared<std::atomic<bool>>(true);
+    NSMutableArray<id<NSObject>>* observer_list = [NSMutableArray array];
+    lifecycle_observers = observer_list;
+    NSNotificationCenter* center = NSNotificationCenter.defaultCenter;
+    std::weak_ptr<std::atomic<bool>> weak_alive = observer_alive;
+    std::shared_ptr<SharedFrameState> shared_frames = frames;
+    Impl* self_ptr = this;
+
+    const auto add_observer = [center, observer_list, weak_alive, shared_frames,
+                               self_ptr](NSNotificationName name, id object,
+                                         bool force_exit) {
+      std::weak_ptr<std::atomic<bool>> callback_weak = weak_alive;
+      std::shared_ptr<SharedFrameState> callback_frames = shared_frames;
+      Impl* callback_self = self_ptr;
+      id<NSObject> token = [center
+          addObserverForName:name
+                      object:object
+                       queue:nil
+                  usingBlock:^(NSNotification*) {
+                    auto execute_on_main =
+                        [](const std::weak_ptr<std::atomic<bool>>& alive_ref,
+                           const std::shared_ptr<SharedFrameState>& state,
+                           Impl* target_impl, bool exit_scanout) {
+                          auto alive = alive_ref.lock();
+                          if (!alive ||
+                              !alive->load(std::memory_order_acquire)) {
+                            return;
+                          }
+                          if (exit_scanout) {
+                            target_impl->ExitDirectScanoutOnMainThread();
+                          } else {
+                            std::function<void()> notify;
+                            {
+                              std::lock_guard lock(state->mutex);
+                              state->allow_cached_redraw = true;
+                              state->native_surface_needs_redraw->store(
+                                  true, std::memory_order_release);
+                              notify = state->notify_ui;
+                            }
+                            if (notify) notify();
+                          }
+                        };
+                    if ([NSThread isMainThread]) {
+                      execute_on_main(callback_weak, callback_frames,
+                                      callback_self, force_exit);
+                      return;
+                    }
+                    std::weak_ptr<std::atomic<bool>> async_weak = callback_weak;
+                    std::shared_ptr<SharedFrameState> async_frames =
+                        callback_frames;
+                    Impl* async_self = callback_self;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                      @autoreleasepool {
+                        execute_on_main(async_weak, async_frames, async_self,
+                                        force_exit);
+                      }
+                    });
+                  }];
+      if (token != nil) {
+        [observer_list addObject:token];
+      }
+    };
+
+    NSApplication* app = NSApplication.sharedApplication;
+    add_observer(NSWindowWillExitFullScreenNotification, window, true);
+    add_observer(NSWindowDidResignKeyNotification, window, true);
+    add_observer(NSWindowWillMiniaturizeNotification, window, true);
+    if (app != nil) {
+      add_observer(NSApplicationDidResignActiveNotification, app, true);
+    }
+    add_observer(NSWindowDidBecomeKeyNotification, window, false);
+    if (app != nil) {
+      add_observer(NSApplicationDidBecomeActiveNotification, app, false);
     }
   }
 
@@ -2489,6 +2895,10 @@ struct MacMetalVideoRenderer::Impl {
 
   void DetachViews() {
     @autoreleasepool {
+      if (observer_alive) {
+        observer_alive->store(false, std::memory_order_release);
+      }
+      RemoveLifecycleObserversOnMainThread();
       ApplyDirectScanoutOnMainThread(false);
       direct_scanout_active_atomic.store(false, std::memory_order_release);
       DirectScanoutStatsState::DetachState(stats_state, /*mark_dead=*/false);
@@ -2621,6 +3031,11 @@ struct MacMetalVideoRenderer::Impl {
         (window.styleMask & NSWindowStyleMaskFullScreen) == 0) {
       return false;
     }
+    NSApplication* app = NSApplication.sharedApplication;
+    if (app == nil || !app.isActive || !window.isKeyWindow ||
+        window.attachedSheet != nil || app.modalWindow != nil) {
+      return false;
+    }
     if (IsStreamWindowFullscreenTransitioning((__bridge void*)slint_view)) {
       return false;
     }
@@ -2647,6 +3062,9 @@ struct MacMetalVideoRenderer::Impl {
           adjusted = true;
         }
         [CATransaction commit];
+        if (adjusted && slint_view != nil && slint_view.window != nil) {
+          [slint_view.window invalidateCursorRectsForView:slint_view];
+        }
         return adjusted;
       }
       return false;
@@ -2672,6 +3090,7 @@ struct MacMetalVideoRenderer::Impl {
         // stretched across a mismatched aspect ratio.
         metal_layer.opaque = YES;
         metal_layer.framebufferOnly = YES;
+        metal_layer.maximumDrawableCount = 2;
         metal_layer.displaySyncEnabled = NO;
       }
       LOG_INFO("macOS Metal Direct-to-Display scanout enabled");
@@ -2696,6 +3115,9 @@ struct MacMetalVideoRenderer::Impl {
       LOG_INFO("macOS Metal Direct-to-Display scanout disabled");
     }
     [CATransaction commit];
+    if (slint_view != nil && slint_view.window != nil) {
+      [slint_view.window invalidateCursorRectsForView:slint_view];
+    }
     if (stats_state) {
       if (enable) {
         stats_state->SyncOnMainThread();
@@ -2914,7 +3336,15 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNv12(std::strin
                                                                       size_t size, int width,
                                                                       int height,
                                                                       VideoLatencyFrame timing) {
-  return SubmitNv12Internal(remote_id, data, size, width, height, true, timing);
+  return SubmitNv12Internal(remote_id, data, size, width, height, true,
+                            VideoColorSpace{}, timing);
+}
+
+MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNv12WithColor(
+    std::string_view remote_id, const uint8_t* data, size_t size, int width,
+    int height, VideoColorSpace color, VideoLatencyFrame timing) {
+  return SubmitNv12Internal(remote_id, data, size, width, height, true, color,
+                            timing);
 }
 
 MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNativeFrame(
@@ -2956,45 +3386,185 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNativeFrame(
   CVPixelBufferRef pixel_buffer =
       static_cast<CVPixelBufferRef>(native->payload.cv_pixel_buffer);
   const OSType pixel_format = CVPixelBufferGetPixelFormatType(pixel_buffer);
-  if (!CVPixelBufferIsPlanar(pixel_buffer) ||
-      CVPixelBufferGetPlaneCount(pixel_buffer) < 2 ||
-      CVPixelBufferGetWidth(pixel_buffer) != native->width ||
-      CVPixelBufferGetHeight(pixel_buffer) != native->height ||
-      (pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
-       pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) {
+  if (CVPixelBufferGetWidth(pixel_buffer) != native->width ||
+      CVPixelBufferGetHeight(pixel_buffer) != native->height) {
     return submit_cpu_fallback();
   }
 
+  const bool is_420_biplanar =
+      pixel_format == kMacCvFmt420BiPlanarVideoRange ||
+      pixel_format == kMacCvFmt420BiPlanarFullRange;
+  const bool is_444_biplanar =
+      pixel_format == kMacCvFmt444BiPlanarVideoRange ||
+      pixel_format == kMacCvFmt444BiPlanarFullRange;
+  const bool is_bgra = pixel_format == kMacCvFmt32Bgra;
+  const bool is_v308 = pixel_format == kMacCvFmt444Packed;
+
+  if (!is_420_biplanar && !is_444_biplanar && !is_bgra && !is_v308) {
+    return submit_cpu_fallback();
+  }
+
+  const Nv12Color resolved_color =
+      ResolveCvPixelBufferColor(pixel_buffer, pixel_format, native);
+
+  const auto log_active_format = [&]() {
+    const OSType prev = impl_->logged_native_pixel_format.exchange(
+        pixel_format, std::memory_order_acq_rel);
+    if (prev != pixel_format) {
+      LOG_INFO("macOS VideoToolbox-to-Metal native path active: format={}, "
+               "matrix={}, range={}",
+               NativePixelFormatLabel(pixel_format),
+               resolved_color.pixel_mode ? "RGB"
+                                         : (resolved_color.bt709 ? "BT.709" : "BT.601"),
+               resolved_color.full_range ? "full" : "limited");
+    }
+  };
+
+  // Packed 4:4:4 'v308' (24-bit [Cr, Y, Cb] per pixel) has no native 24-bit
+  // Metal pixel format; unpack directly into full-res 4:4:4 shared Metal slots.
+  if (is_v308) {
+    if (CVPixelBufferIsPlanar(pixel_buffer)) {
+      return submit_cpu_fallback();
+    }
+    ScopedPixelBufferReadLock pb_lock(pixel_buffer);
+    if (!pb_lock) {
+      return submit_cpu_fallback();
+    }
+    const auto* src_base =
+        static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(pixel_buffer));
+    const size_t src_stride = CVPixelBufferGetBytesPerRow(pixel_buffer);
+    if (!src_base || src_stride < static_cast<size_t>(width) * 3U) {
+      pb_lock.Unlock();
+      return submit_cpu_fallback();
+    }
+
+    auto& frames = *impl_->frames;
+    uint64_t dispatch_epoch = 0;
+    bool allocate_failed = false;
+    {
+      std::lock_guard lock(frames.mutex);
+      if (frames.selected_stream != remote_id) {
+        return SubmitResult::not_selected;
+      }
+      FrameSlot* target = frames.WritableSlot();
+      if (!target) {
+        timing.MarkStage(VideoFrameStage::busy);
+        return SubmitResult::dropped;
+      }
+      const VideoLatencyFrame replaced_timing =
+          target->use == SlotUse::pending ? target->timing : VideoLatencyFrame{};
+      if (!AllocateSlot(impl_->device, *target, width, height,
+                        /*chroma_444=*/true)) {
+        target->use = SlotUse::available;
+        replaced_timing.MarkStage(VideoFrameStage::replaced);
+        allocate_failed = true;
+      } else {
+        replaced_timing.MarkStage(VideoFrameStage::replaced);
+
+        auto* y_dst = static_cast<uint8_t*>(target->y_buffer.contents);
+        auto* uv_dst = static_cast<uint8_t*>(target->uv_buffer.contents);
+        for (int row = 0; row < height; ++row) {
+          const uint8_t* src_row =
+              src_base + static_cast<size_t>(row) * src_stride;
+          uint8_t* y_row = y_dst + static_cast<size_t>(row) * target->y_stride;
+          uint8_t* uv_row =
+              uv_dst + static_cast<size_t>(row) * target->uv_stride;
+          for (int col = 0; col < width; ++col) {
+            const size_t src_off = static_cast<size_t>(col) * 3U;
+            // CoreVideo kCVPixelFormatType_444YpCbCr8 ('v308'): [Cr, Y, Cb].
+            uv_row[static_cast<size_t>(col) * 2U + 1U] = src_row[src_off + 0U];
+            y_row[col] = src_row[src_off + 1U];
+            uv_row[static_cast<size_t>(col) * 2U + 0U] = src_row[src_off + 2U];
+          }
+        }
+
+        target->color = resolved_color;
+        target->remote_id.assign(remote_id);
+        target->sequence = frames.next_sequence++;
+        target->timing = timing;
+        target->use = SlotUse::pending;
+        target->valid = true;
+        timing.MarkStage(VideoFrameStage::accepted);
+        dispatch_epoch = frames.TryScheduleLocked(false);
+      }
+    }
+    pb_lock.Unlock();
+    if (allocate_failed) {
+      return submit_cpu_fallback();
+    }
+    DispatchRender(impl_->frames, dispatch_epoch);
+    log_active_format();
+    return SubmitResult::submitted;
+  }
+
+  // Zero-copy IOSurface -> CVMetalTextureCache path for 4:2:0, 4:4:4 bi-planar,
+  // and 32BGRA CVPixelBuffers.
   NativeVideoFrameRef retained(native);
   if (!retained) {
     return submit_cpu_fallback();
   }
 
-  CVMetalTextureRef y_cv_texture = nullptr;
-  CVReturn y_status = CVMetalTextureCacheCreateTextureFromImage(
-      kCFAllocatorDefault, impl_->texture_cache, pixel_buffer, nullptr,
-      MTLPixelFormatR8Unorm, native->width, native->height, 0,
-      &y_cv_texture);
-  if (y_status != kCVReturnSuccess || !y_cv_texture) {
-    return submit_cpu_fallback();
+  const bool format_changed =
+      impl_->logged_native_pixel_format.load(std::memory_order_acquire) !=
+      pixel_format;
+  const uint64_t flush_count = impl_->native_submissions_since_flush.fetch_add(
+      1, std::memory_order_relaxed);
+  if (format_changed || (flush_count & 31U) == 0U) {
+    CVMetalTextureCacheFlush(impl_->texture_cache, 0);
   }
 
-  CVMetalTextureRef uv_cv_texture = nullptr;
-  CVReturn uv_status = CVMetalTextureCacheCreateTextureFromImage(
-      kCFAllocatorDefault, impl_->texture_cache, pixel_buffer, nullptr,
-      MTLPixelFormatRG8Unorm, native->width / 2U, native->height / 2U, 1,
-      &uv_cv_texture);
-  if (uv_status != kCVReturnSuccess || !uv_cv_texture) {
-    CFRelease(y_cv_texture);
-    return submit_cpu_fallback();
-  }
+  ScopedCfRef<CVMetalTextureRef> y_cv_texture;
+  ScopedCfRef<CVMetalTextureRef> uv_cv_texture;
+  id<MTLTexture> y_texture = nil;
+  id<MTLTexture> uv_texture = nil;
 
-  id<MTLTexture> y_texture = CVMetalTextureGetTexture(y_cv_texture);
-  id<MTLTexture> uv_texture = CVMetalTextureGetTexture(uv_cv_texture);
-  if (y_texture == nil || uv_texture == nil) {
-    CFRelease(y_cv_texture);
-    CFRelease(uv_cv_texture);
-    return submit_cpu_fallback();
+  if (is_bgra) {
+    if (CVPixelBufferIsPlanar(pixel_buffer)) {
+      return submit_cpu_fallback();
+    }
+    const CVReturn bgra_status = CVMetalTextureCacheCreateTextureFromImage(
+        kCFAllocatorDefault, impl_->texture_cache, pixel_buffer, nullptr,
+        MTLPixelFormatBGRA8Unorm, native->width, native->height, 0,
+        y_cv_texture.Receive());
+    if (bgra_status != kCVReturnSuccess || !y_cv_texture) {
+      return submit_cpu_fallback();
+    }
+    y_texture = CVMetalTextureGetTexture(y_cv_texture.Get());
+    if (y_texture == nil) {
+      return submit_cpu_fallback();
+    }
+    // Bind texture slot 1 to the same valid texture so Metal validation stays clean.
+    uv_texture = y_texture;
+  } else {
+    const size_t uv_width = is_444_biplanar ? native->width : (native->width / 2U);
+    const size_t uv_height = is_444_biplanar ? native->height : (native->height / 2U);
+    if (!CVPixelBufferIsPlanar(pixel_buffer) ||
+        CVPixelBufferGetPlaneCount(pixel_buffer) < 2 ||
+        CVPixelBufferGetWidthOfPlane(pixel_buffer, 0) != native->width ||
+        CVPixelBufferGetHeightOfPlane(pixel_buffer, 0) != native->height ||
+        CVPixelBufferGetWidthOfPlane(pixel_buffer, 1) != uv_width ||
+        CVPixelBufferGetHeightOfPlane(pixel_buffer, 1) != uv_height) {
+      return submit_cpu_fallback();
+    }
+    const CVReturn y_status = CVMetalTextureCacheCreateTextureFromImage(
+        kCFAllocatorDefault, impl_->texture_cache, pixel_buffer, nullptr,
+        MTLPixelFormatR8Unorm, native->width, native->height, 0,
+        y_cv_texture.Receive());
+    if (y_status != kCVReturnSuccess || !y_cv_texture) {
+      return submit_cpu_fallback();
+    }
+    const CVReturn uv_status = CVMetalTextureCacheCreateTextureFromImage(
+        kCFAllocatorDefault, impl_->texture_cache, pixel_buffer, nullptr,
+        MTLPixelFormatRG8Unorm, uv_width, uv_height, 1,
+        uv_cv_texture.Receive());
+    if (uv_status != kCVReturnSuccess || !uv_cv_texture) {
+      return submit_cpu_fallback();
+    }
+    y_texture = CVMetalTextureGetTexture(y_cv_texture.Get());
+    uv_texture = CVMetalTextureGetTexture(uv_cv_texture.Get());
+    if (y_texture == nil || uv_texture == nil) {
+      return submit_cpu_fallback();
+    }
   }
 
   auto& frames = *impl_->frames;
@@ -3002,15 +3572,11 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNativeFrame(
   {
     std::lock_guard lock(frames.mutex);
     if (frames.selected_stream != remote_id) {
-      CFRelease(y_cv_texture);
-      CFRelease(uv_cv_texture);
       return SubmitResult::not_selected;
     }
 
     FrameSlot* target = frames.WritableSlot();
     if (!target) {
-      CFRelease(y_cv_texture);
-      CFRelease(uv_cv_texture);
       timing.MarkStage(VideoFrameStage::busy);
       return SubmitResult::dropped;
     }
@@ -3019,17 +3585,15 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNativeFrame(
       target->timing.MarkStage(VideoFrameStage::replaced);
     }
     target->ReleaseResources();
-    target->y_cv_texture = y_cv_texture;
-    target->uv_cv_texture = uv_cv_texture;
+    target->y_cv_texture = y_cv_texture.Release();
+    target->uv_cv_texture = uv_cv_texture.Release();
     target->y_texture = y_texture;
     target->uv_texture = uv_texture;
     target->native_frame = std::move(retained);
-    CFTypeRef matrix = CVBufferCopyAttachment(pixel_buffer, kCVImageBufferYCbCrMatrixKey, nullptr);
-    target->color = {pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                     matrix && CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)};
-    if (matrix) CFRelease(matrix);
+    target->color = resolved_color;
     target->width = width;
     target->height = height;
+    target->chroma_444 = is_444_biplanar || is_bgra;
     target->remote_id.assign(remote_id);
     target->sequence = frames.next_sequence++;
     target->timing = timing;
@@ -3039,21 +3603,27 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNativeFrame(
     dispatch_epoch = frames.TryScheduleLocked(false);
   }
   DispatchRender(impl_->frames, dispatch_epoch);
-  if (!impl_->native_path_logged.exchange(true, std::memory_order_acq_rel)) {
-    LOG_INFO("macOS VideoToolbox-to-Metal native NV12 path enabled");
-  }
+  log_active_format();
   return SubmitResult::submitted;
 }
 
 MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitCachedNv12(
     std::string_view remote_id, const uint8_t* data, size_t size, int width, int height,
     VideoLatencyFrame timing) {
-  return SubmitNv12Internal(remote_id, data, size, width, height, false, timing);
+  return SubmitNv12Internal(remote_id, data, size, width, height, false,
+                            VideoColorSpace{}, timing);
+}
+
+MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitCachedNv12WithColor(
+    std::string_view remote_id, const uint8_t* data, size_t size, int width,
+    int height, VideoColorSpace color, VideoLatencyFrame timing) {
+  return SubmitNv12Internal(remote_id, data, size, width, height, false, color,
+                            timing);
 }
 
 MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNv12Internal(
     std::string_view remote_id, const uint8_t* data, size_t size, int width, int height,
-    bool replace_pending, VideoLatencyFrame timing) {
+    bool replace_pending, VideoColorSpace color, VideoLatencyFrame timing) {
   if (!IsReady()) {
     return SubmitResult::failed;
   }
@@ -3108,7 +3678,8 @@ MacMetalVideoRenderer::SubmitResult MacMetalVideoRenderer::SubmitNv12Internal(
                   uv_source + static_cast<size_t>(row) * width, width);
     }
 
-    target->color = {};
+    target->color = {color.full_range ? 1u : 0u, color.bt709 ? 1u : 0u, 0.0f, 0u,
+                     0u, 0u};
     target->remote_id.assign(remote_id);
     target->sequence = frames.next_sequence++;
     target->timing = timing;
@@ -3172,9 +3743,10 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
     impl_->metal_layer.framebufferOnly = YES;
     impl_->metal_layer.opaque = YES;
     impl_->metal_layer.backgroundColor = NSColor.blackColor.CGColor;
-    // Skip VSync wait for immediate presentation and use triple buffering with
-    // non-blocking timeout so nextDrawable never stalls bursts or occluded windows.
-    impl_->metal_layer.maximumDrawableCount = 3;
+    // Skip VSync wait for immediate presentation and use double buffering with
+    // non-blocking timeout so swapchain queuing stays at most 1 frame while
+    // latest-frame-first mailbox drops superseded bursts without stalling.
+    impl_->metal_layer.maximumDrawableCount = 2;
     impl_->metal_layer.displaySyncEnabled = NO;
     impl_->metal_layer.allowsNextDrawableTimeout = YES;
     impl_->metal_layer.presentsWithTransaction = NO;
@@ -3196,6 +3768,8 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
         [video.trailingAnchor constraintEqualToAnchor:requested_view.trailingAnchor],
     ]];
 
+    impl_->InstallLifecycleObserversOnMainThread(window);
+
     if (main_window) {
       impl_->title_accessory_controller = InstallStreamTitlebar(window);
       auto* title_view = static_cast<CrossDeskStreamTitleView*>(impl_->title_accessory_controller.view);
@@ -3212,26 +3786,14 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
         }
         if (notify) notify();
       };
+      std::weak_ptr<std::atomic<bool>> weak_alive = impl_->observer_alive;
+      Impl* impl_ptr = impl_.get();
       title_view.willExitFullscreenHandler = ^{
         // Restore any hidden Slint overlay layers immediately before AppKit
         // runs the fullscreen exit animation.
-        const bool restored = impl_->ApplyDirectScanoutOnMainThread(false);
-        uint64_t dispatch_epoch = 0;
-        std::function<void()> notify;
-        {
-          std::lock_guard lock(frames->mutex);
-          if (restored || frames->direct_scanout_active) {
-            frames->direct_scanout_active = false;
-            ++frames->geometry_generation;
-            frames->allow_cached_redraw = true;
-            frames->native_surface_needs_redraw->store(
-                true, std::memory_order_release);
-            dispatch_epoch = frames->TryScheduleLocked(true);
-            notify = frames->notify_ui;
-          }
-        }
-        DispatchRender(frames, dispatch_epoch);
-        if (notify) notify();
+        auto alive = weak_alive.lock();
+        if (!alive || !alive->load(std::memory_order_acquire)) return;
+        impl_ptr->ExitDirectScanoutOnMainThread();
       };
       title_view.resizeVideoHandler = ^(NSWindow* resized_window) {
         // Native zoom runs a nested AppKit loop. Update geometry on the main
@@ -3440,11 +4002,36 @@ bool MacMetalVideoRenderer::CopyLatestNv12(
                     newest->width);
       }
       uint8_t* uv_destination = output->data() + y_size;
-      for (int row = 0; row < newest->height / 2; ++row) {
-        std::memcpy(uv_destination +
-                        static_cast<size_t>(row) * newest->width,
-                    uv_source + static_cast<size_t>(row) * newest->uv_stride,
-                    newest->width);
+      if (!newest->chroma_444) {
+        for (int row = 0; row < newest->height / 2; ++row) {
+          std::memcpy(uv_destination +
+                          static_cast<size_t>(row) * newest->width,
+                      uv_source + static_cast<size_t>(row) * newest->uv_stride,
+                      newest->width);
+        }
+      } else {
+        const int uv_rows = newest->height / 2;
+        const int uv_cols = newest->width / 2;
+        for (int row = 0; row < uv_rows; ++row) {
+          const uint8_t* src0 =
+              uv_source + static_cast<size_t>(row * 2) * newest->uv_stride;
+          const uint8_t* src1 =
+              uv_source + static_cast<size_t>(row * 2 + 1) * newest->uv_stride;
+          uint8_t* dst =
+              uv_destination + static_cast<size_t>(row) * newest->width;
+          for (int col = 0; col < uv_cols; ++col) {
+            const size_t s0 = static_cast<size_t>(col * 2) * 2U;
+            const size_t s1 = static_cast<size_t>(col * 2 + 1) * 2U;
+            const unsigned u = static_cast<unsigned>(src0[s0]) + src0[s1] +
+                               src1[s0] + src1[s1];
+            const unsigned v = static_cast<unsigned>(src0[s0 + 1U]) +
+                               src0[s1 + 1U] + src1[s0 + 1U] + src1[s1 + 1U];
+            dst[static_cast<size_t>(col) * 2U] =
+                static_cast<uint8_t>((u + 2U) >> 2);
+            dst[static_cast<size_t>(col) * 2U + 1U] =
+                static_cast<uint8_t>((v + 2U) >> 2);
+          }
+        }
       }
       return true;
     }

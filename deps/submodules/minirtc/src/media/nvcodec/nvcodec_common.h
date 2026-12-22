@@ -50,6 +50,7 @@ void ParseCommandLine(int argc, char *argv[], char *szInputFileName,
 bool CheckIsCudaEncodeSupported();
 
 bool CheckIsCudaEncodeSupported(VideoCodecType codec);
+bool CheckIsCudaHevc444EncodeSupported();
 GUID NvEncoderGuid(VideoCodecType codec);
 cudaVideoCodec CudaDecoderCodec(VideoCodecType codec);
 

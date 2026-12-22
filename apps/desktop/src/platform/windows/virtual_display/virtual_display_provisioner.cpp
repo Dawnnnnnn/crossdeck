@@ -8,15 +8,24 @@
 
 #include <algorithm>
 #include <functional>
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "adaptive_display_matcher.h"
+#include "display_info.h"
+#include "display_label.h"
 #include "display_presence.h"
+#include "display_resolution_win.h"
+#include "interactive_desktop.h"
 #include "named_pipe_deadline.h"
 #include "rd_log.h"
+#include "screen_capturer.h"
 #include "session_helper_shared.h"
 #include "usbmmidd_virtual_display.h"
+#include "../privacy/privacy_display_off.h"
 
 namespace crossdesk {
 
@@ -303,6 +312,274 @@ void VirtualDisplayProvisioner::Release() {
     // Keep the owner eligible to retry after a physical-monitor hotplug.
     active_.store(was_active, std::memory_order_relaxed);
   }
+}
+
+namespace {
+
+std::wstring Utf8ToWideLocal(const std::string& utf8) {
+  if (utf8.empty()) return {};
+  const int needed = MultiByteToWideChar(
+      CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+  if (needed <= 0) return {};
+  std::wstring result(static_cast<size_t>(needed), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
+                      result.data(), needed);
+  return result;
+}
+
+struct AdaptiveVirtualOwnership {
+  UsbmmiddPlug plug;
+  int plugged = 0;
+};
+
+bool ResolveAdaptivePhysicalTarget(
+    const std::function<ScreenCapturer*()>& capturer_provider,
+    int display_slot, const std::string& requested_key,
+    AdaptivePhysicalTarget* out) {
+  if (!out) return false;
+  *out = {};
+
+  std::wstring device;
+  std::string key;
+
+  // Prefer resolving through the active capturer's logical display list so
+  // multi-monitor slot numbering stays consistent with remote actions.
+  if (capturer_provider) {
+    if (ScreenCapturer* capturer = capturer_provider()) {
+      const auto displays = capturer->GetDisplayInfoList();
+      if (!requested_key.empty()) {
+        for (const auto& display : displays) {
+          std::wstring candidate_device;
+          std::string candidate_key;
+          if (ResolveWindowsResolutionDisplay(display, candidate_device,
+                                              candidate_key) &&
+              candidate_key == requested_key &&
+              !IsUsbmmiddDisplayDevice(candidate_device)) {
+            device = std::move(candidate_device);
+            key = std::move(candidate_key);
+            break;
+          }
+        }
+      } else if (display_slot >= 0 &&
+                 display_slot < static_cast<int>(displays.size())) {
+        std::wstring candidate_device;
+        std::string candidate_key;
+        if (ResolveWindowsResolutionDisplay(displays[display_slot],
+                                            candidate_device, candidate_key) &&
+            !IsUsbmmiddDisplayDevice(candidate_device)) {
+          device = std::move(candidate_device);
+          key = std::move(candidate_key);
+        }
+      }
+    }
+  }
+
+  // Fall back to direct Win32 enumeration of attached physical displays.
+  if (device.empty()) {
+    std::wstring fallback_device;
+    std::string fallback_key;
+    for (DWORD index = 0; index < 256; ++index) {
+      DISPLAY_DEVICEW adapter{};
+      adapter.cb = sizeof(adapter);
+      if (!EnumDisplayDevicesW(nullptr, index, &adapter, 0)) break;
+      if (!(adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) ||
+          (adapter.StateFlags &
+           (DISPLAY_DEVICE_MIRRORING_DRIVER | DISPLAY_DEVICE_REMOTE)) ||
+          IsUsbmmiddAdapter(adapter.DeviceString, adapter.DeviceID)) {
+        continue;
+      }
+      std::wstring candidate_device = adapter.DeviceName;
+      std::string candidate_key;
+      if (!WindowsResolutionDeviceKey(candidate_device, candidate_key)) continue;
+      if (!requested_key.empty()) {
+        if (candidate_key == requested_key) {
+          device = std::move(candidate_device);
+          key = std::move(candidate_key);
+          break;
+        }
+        continue;
+      }
+      if (adapter.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) {
+        device = std::move(candidate_device);
+        key = std::move(candidate_key);
+        break;
+      }
+      if (fallback_device.empty()) {
+        fallback_device = std::move(candidate_device);
+        fallback_key = std::move(candidate_key);
+      }
+    }
+    if (device.empty() && requested_key.empty() && !fallback_device.empty()) {
+      device = std::move(fallback_device);
+      key = std::move(fallback_key);
+    }
+  }
+
+  if (device.empty() || key.empty()) return false;
+
+  DEVMODEW current{};
+  if (!QueryWindowsCurrentResolution(device.c_str(), &current)) return false;
+
+  out->device_name = WideToUtf8(device);
+  out->display_key = key;
+  out->current_width = static_cast<int>(current.dmPelsWidth);
+  out->current_height = static_cast<int>(current.dmPelsHeight);
+  for (const auto& mode : WindowsResolutionModes(device.c_str(), current)) {
+    out->supported_modes.emplace_back(static_cast<int>(mode.dmPelsWidth),
+                                      static_cast<int>(mode.dmPelsHeight));
+  }
+  out->capture_restore_fn = [device, key, original = current]() -> bool {
+    std::string current_key;
+    if (!WindowsResolutionDeviceKey(device, current_key) || current_key != key)
+      return false;
+    DEVMODEW live{};
+    live.dmSize = sizeof(live);
+    if (!EnumDisplaySettingsW(device.c_str(), ENUM_CURRENT_SETTINGS, &live))
+      return false;
+    if (SameWindowsResolutionMode(live, original)) return true;
+    return RestoreWindowsResolutionMode(device.c_str(), original, {});
+  };
+  return true;
+}
+
+}  // namespace
+
+AdaptiveDisplayBackend MakeWindowsAdaptiveDisplayBackend(
+    std::function<ScreenCapturer*()> capturer_provider) {
+  AdaptiveDisplayBackend backend;
+
+  backend.is_user_desktop_active = []() {
+    return IsCurrentSessionUserDesktopActive();
+  };
+
+  backend.is_privacy_display_active = []() {
+    return GetWindowsPrivacyOutputState() != PrivacyOutputState::inactive;
+  };
+
+  backend.resolve_physical_target =
+      [capturer_provider](int display_slot, const std::string& display_key,
+                          AdaptivePhysicalTarget* out) {
+        return ResolveAdaptivePhysicalTarget(capturer_provider, display_slot,
+                                             display_key, out);
+      };
+
+  backend.apply_physical_mode = [](const std::string& device_utf8,
+                                   const std::string& expected_key, int width,
+                                   int height, std::string* error) -> bool {
+    const std::wstring device = Utf8ToWideLocal(device_utf8);
+    if (device.empty()) {
+      if (error) *error = "invalid_display_device";
+      return false;
+    }
+    std::string live_key;
+    if (!WindowsResolutionDeviceKey(device, live_key) ||
+        live_key != expected_key) {
+      if (error) *error = "display_identity_mismatch";
+      return false;
+    }
+    const bool ok = ApplyWindowsResolutionMode(
+        device.c_str(), {width, height}, {},
+        [&](const DisplayModeRecord&) {
+          std::string check_key;
+          return WindowsResolutionDeviceKey(device, check_key) &&
+                 check_key == expected_key;
+        },
+        /*defer_verification=*/false);
+    if (!ok && error) *error = "physical_mode_change_failed";
+    return ok;
+  };
+
+  backend.query_virtual_driver_status = []() {
+    AdaptiveVirtualDriverStatus status;
+    status.has_admin_privileges = HasProvisioningPrivileges();
+    const UsbmmiddStatus driver = QueryUsbmmiddStatus();
+    status.package_available = driver.package_available;
+    status.driver_installed = driver.driver_installed;
+    status.plugged_monitors = driver.plugged_monitors;
+    return status;
+  };
+
+  backend.provision_virtual_display =
+      [](int width, int height, bool allow_driver_install,
+         AdaptiveVirtualProvisionOutput* out, std::string* error) -> bool {
+    if (!out) return false;
+    *out = {};
+    auto ownership = std::make_shared<AdaptiveVirtualOwnership>();
+    std::wstring device_name;
+    VirtualDisplayMode applied{};
+    if (!ProvisionAdaptiveUsbmmiddDisplay({width, height}, &ownership->plugged,
+                                          &device_name, &applied, error,
+                                          &ownership->plug,
+                                          allow_driver_install)) {
+      return false;
+    }
+    out->device_name = WideToUtf8(device_name);
+    out->display_label = GetDisplayLabel(device_name);
+    out->applied_width = applied.width;
+    out->applied_height = applied.height;
+    out->ownership_token = std::move(ownership);
+    return !out->display_label.empty();
+  };
+
+  backend.resize_virtual_display =
+      [](const std::string& device_utf8, int width, int height,
+         int* applied_width, int* applied_height, std::string* error) -> bool {
+    const std::wstring device = Utf8ToWideLocal(device_utf8);
+    if (device.empty()) {
+      if (error) *error = "invalid_virtual_device";
+      return false;
+    }
+    VirtualDisplayMode applied{};
+    if (!ApplyUsbmmiddDisplayModeOnDevice(device, {width, height}, &applied,
+                                          error)) {
+      return false;
+    }
+    if (applied_width) *applied_width = applied.width;
+    if (applied_height) *applied_height = applied.height;
+    return true;
+  };
+
+  backend.release_virtual_display =
+      [](const std::shared_ptr<void>& token, bool* deferred,
+         std::string* error) -> bool {
+    if (deferred) *deferred = false;
+    auto ownership = std::static_pointer_cast<AdaptiveVirtualOwnership>(token);
+    if (!ownership || ownership->plugged <= 0) return true;
+    if (GetWindowsPrivacyOutputState() != PrivacyOutputState::inactive) {
+      if (deferred) *deferred = true;
+      if (error) *error = "privacy_display_active";
+      return false;
+    }
+    std::string release_err;
+    if (ReleaseUsbmmiddDisplays(ownership->plugged, &release_err,
+                                &ownership->plug)) {
+      ownership->plugged = 0;
+      return true;
+    }
+    if (release_err == "usbmmidd_target_order_changed" ||
+        release_err == "usbmmidd_target_order_unknown") {
+      if (deferred) *deferred = true;
+    }
+    if (error) *error = release_err;
+    return false;
+  };
+
+  if (capturer_provider) {
+    backend.bind_virtual_capture =
+        [capturer_provider](const std::string& display_label,
+                            int display_slot) -> bool {
+      ScreenCapturer* capturer = capturer_provider();
+      return capturer != nullptr &&
+             capturer->BindAdaptiveVirtualDisplay(display_label, display_slot);
+    };
+    backend.unbind_virtual_capture = [capturer_provider]() {
+      if (ScreenCapturer* capturer = capturer_provider()) {
+        capturer->ClearAdaptiveVirtualDisplay();
+      }
+    };
+  }
+
+  return backend;
 }
 
 }  // namespace crossdesk

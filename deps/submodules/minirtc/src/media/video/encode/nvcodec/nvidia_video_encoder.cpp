@@ -30,6 +30,34 @@ NvencDesktopCodec ToDesktopCodec(VideoCodecType codec) {
   return NvencDesktopCodec::kH264;
 }
 
+void ConfigureVuiColorimetry(NV_ENC_CONFIG_H264_VUI_PARAMETERS& vui,
+                             SdrColor color) {
+  const auto spec = ComputeNvencVuiColorSpec(color.full_range, color.bt709);
+  vui.videoSignalTypePresentFlag = 1;
+  vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+  vui.videoFullRangeFlag = spec.full_range_flag;
+  vui.colourDescriptionPresentFlag = 1;
+  vui.colourPrimaries =
+      static_cast<NV_ENC_VUI_COLOR_PRIMARIES>(spec.color_primaries);
+  vui.transferCharacteristics =
+      static_cast<NV_ENC_VUI_TRANSFER_CHARACTERISTIC>(
+          spec.transfer_characteristics);
+  vui.colourMatrix =
+      static_cast<NV_ENC_VUI_MATRIX_COEFFS>(spec.matrix_coeffs);
+}
+
+void ConfigureAv1Colorimetry(NV_ENC_CONFIG_AV1& av1, SdrColor color) {
+  const auto spec = ComputeNvencVuiColorSpec(color.full_range, color.bt709);
+  av1.colorPrimaries =
+      static_cast<NV_ENC_VUI_COLOR_PRIMARIES>(spec.color_primaries);
+  av1.transferCharacteristics =
+      static_cast<NV_ENC_VUI_TRANSFER_CHARACTERISTIC>(
+          spec.transfer_characteristics);
+  av1.matrixCoefficients =
+      static_cast<NV_ENC_VUI_MATRIX_COEFFS>(spec.matrix_coeffs);
+  av1.colorRange = spec.full_range_flag;
+}
+
 void ConfigureDesktopBuffer(NV_ENC_RC_PARAMS& rc, uint32_t fps) {
   // Tighten VBV to ~1.5 frame intervals with a 25 KB floor so interactive
   // frames do not burst-spike the pacer queue, still capped at the 1/6 s
@@ -107,10 +135,14 @@ void NvidiaVideoEncoder::ReleaseEncoderResources() {
     cuCtxDestroy_ld(cuda_context_);
     cuda_context_ = nullptr;
   }
+  active_chroma_444_.store(false, std::memory_order_release);
+  buffer_format_ = NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12;
 }
 
 int NvidiaVideoEncoder::Init(const MediaCodecConfig& config) {
   initial_config_ = config;
+  active_color_ = {};
+  chroma_444_disabled_ = false;
 #ifdef _WIN32
   if (InitBackend(config, true) == 0) return 0;
 #endif
@@ -123,7 +155,8 @@ bool NvidiaVideoEncoder::UsesDesktopFrameBudget() const {
 }
 
 int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
-                                    [[maybe_unused]] bool use_directx) {
+                                    [[maybe_unused]] bool use_directx,
+                                    bool allow_444) {
   frame_width_ = config.init_width;
   frame_height_ = config.init_height;
   key_frame_interval_ = config.key_frame_interval;
@@ -133,7 +166,25 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
   admission_fps_ = max_fps_ = config.max_frame_rate;
   max_delta_qp_ = kMotionDeltaQp;
   detail_state_.Reset();
+  active_chroma_444_.store(false, std::memory_order_release);
+  buffer_format_ = NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12;
+
   const NvencDesktopCodec desktop_codec = ToDesktopCodec(codec_);
+  const MiniRtcVideoChromaFormat requested_chroma =
+      (allow_444 && !chroma_444_disabled_)
+          ? config.video_chroma_format
+          : static_cast<MiniRtcVideoChromaFormat>(MiniRtcVideoChroma420);
+  const bool attempt_444 =
+      requested_chroma == MiniRtcVideoChroma444 &&
+      codec_ == VideoCodecType::H265 && use_directx;
+  if (requested_chroma == MiniRtcVideoChroma444 && !attempt_444) {
+    chroma_444_disabled_ = true;
+    LOG_WARN(
+        "NVENC 4:4:4 chroma requested for {} (directx={}); falling back to "
+        "4:2:0 NV12",
+        GetEncoderName(), use_directx);
+  }
+
   // P2 preserves sharper scrolling text for desktop H.264 (<= 60 fps). Keep
   // H.265, AV1, and high refresh rates (> 60 fps) on P1 for minimum encode
   // latency and jitter.
@@ -146,9 +197,43 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     if (LoadNvEncodeApi() != 0) return -1;
 #ifdef _WIN32
     if (use_directx) {
-      directx_ = NvEncoderD3D11::Create(frame_width_, frame_height_).release();
-      if (!directx_) return -1;
+      const NV_ENC_BUFFER_FORMAT d3d11_format =
+          attempt_444 ? NV_ENC_BUFFER_FORMAT_AYUV : NV_ENC_BUFFER_FORMAT_NV12;
+      directx_ =
+          NvEncoderD3D11::Create(frame_width_, frame_height_, d3d11_format)
+              .release();
+      if (!directx_) {
+        if (attempt_444) {
+          chroma_444_disabled_ = true;
+          LOG_WARN(
+              "NVENC D3D11 AYUV 4:4:4 session open failed; falling back to "
+              "4:2:0 NV12");
+          return InitBackend(config, use_directx, false);
+        }
+        return -1;
+      }
       encoder_ = directx_;
+      if (attempt_444) {
+        const bool hw_yuv444 =
+            encoder_->GetCapabilityValue(NV_ENC_CODEC_HEVC_GUID,
+                                         NV_ENC_CAPS_SUPPORT_YUV444_ENCODE) !=
+            0;
+        const bool hw_ayuv = encoder_->SupportsCodec(NV_ENC_CODEC_HEVC_GUID,
+                                                     NV_ENC_BUFFER_FORMAT_AYUV);
+        const auto chroma_decision = ResolveNvencHevcChromaMode(
+            desktop_codec, requested_chroma, true, hw_yuv444, hw_ayuv);
+        if (!chroma_decision.use_444) {
+          chroma_444_disabled_ = true;
+          LOG_WARN(
+              "NVENC GPU lacks HEVC 4:4:4 support (yuv444_cap={}, ayuv={}); "
+              "falling back to 4:2:0 NV12",
+              hw_yuv444, hw_ayuv);
+          ReleaseEncoderResources();
+          return InitBackend(config, use_directx, false);
+        }
+        active_chroma_444_.store(true, std::memory_order_release);
+        buffer_format_ = NV_ENC_BUFFER_FORMAT_AYUV;
+      }
     } else
 #endif
     {
@@ -248,9 +333,11 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
         encoder_->GetCapabilityValue(codec_guid_, NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ) != 0;
     encodeConfig.rcParams.enableMinQP = 1;
     encodeConfig.rcParams.enableMaxQP = 1;
-    encodeConfig.rcParams.minQP.qpIntra = 18;
-    encodeConfig.rcParams.minQP.qpInterP = 20;
-    encodeConfig.rcParams.minQP.qpInterB = 22;
+    const auto min_qp = ComputeDesktopMinQp(
+        initial_config_.video_degradation_preference, desktop);
+    encodeConfig.rcParams.minQP.qpIntra = min_qp.qp_intra;
+    encodeConfig.rcParams.minQP.qpInterP = min_qp.qp_inter_p;
+    encodeConfig.rcParams.minQP.qpInterB = min_qp.qp_inter_b;
     encodeConfig.rcParams.maxQP.qpIntra = 35;
     encodeConfig.rcParams.maxQP.qpInterP = 37;
     encodeConfig.rcParams.maxQP.qpInterB = 40;
@@ -283,20 +370,10 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     const uint32_t intra_refresh_period = std::max<uint32_t>(max_fps_ * 5u, 300u);
     const uint32_t intra_refresh_cnt =
         std::min(intra_refresh_period - 1u, std::max<uint32_t>(max_fps_ / 2u, 30u));
-    // Capture NV12 inputs are studio-range BT.601 converted from sRGB
-    // (BT.709 primaries). Tag VUI / sequence-header colorimetry explicitly so
-    // decoders (notably Apple VideoToolbox at >=1080p) do not infer BT.709
-    // matrix coefficients from resolution alone.
-    const auto configure_bt601_vui =
-        [](NV_ENC_CONFIG_H264_VUI_PARAMETERS& vui) {
-          vui.videoSignalTypePresentFlag = 1;
-          vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-          vui.videoFullRangeFlag = 0;  // Studio / limited range (16-235 / 16-240).
-          vui.colourDescriptionPresentFlag = 1;
-          vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-          vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
-          vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M;  // BT.601.
-        };
+    // Tag VUI / sequence-header colorimetry explicitly from the active frame
+    // color metadata (BT.709 full-range for upgraded GPU capture, BT.601
+    // limited-range by default for legacy/CPU NV12 inputs) so decoders never
+    // guess matrix coefficients from resolution alone.
     if (codec_ == VideoCodecType::AV1) {
       // Bound the sequence's advertised maximum dimensions and level to this
       // stream. A resize creates a new sequence and starts with a key frame.
@@ -313,10 +390,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       av1.disableSeqHdr = 0;
       av1.repeatSeqHdr = 1;
       av1.idrPeriod = encodeConfig.gopLength;
-      av1.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-      av1.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
-      av1.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M;
-      av1.colorRange = 0;  // Studio swing (limited range).
+      ConfigureAv1Colorimetry(av1, active_color_);
       if (enable_intra_refresh) {
         av1.enableIntraRefresh = 1;
         av1.intraRefreshPeriod = intra_refresh_period;
@@ -338,16 +412,19 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       }
       av1_sequence_ = {};
     } else if (codec_ == VideoCodecType::H265) {
+      const bool use_444 = active_chroma_444_.load(std::memory_order_acquire);
       auto& hevc = encodeConfig.encodeCodecConfig.hevcConfig;
-      encodeConfig.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
-      hevc.chromaFormatIDC = 1;
+      encodeConfig.profileGUID = use_444
+                                     ? NV_ENC_HEVC_PROFILE_FREXT_GUID
+                                     : NV_ENC_HEVC_PROFILE_MAIN_GUID;
+      hevc.chromaFormatIDC = use_444 ? 3 : 1;
       hevc.pixelBitDepthMinus8 = 0;
       hevc.idrPeriod = encodeConfig.gopLength;
       hevc.disableSPSPPS = 0;
       hevc.repeatSPSPPS = 1;
       hevc.outputAUD = 1;
       hevc.enableFillerDataInsertion = 0;
-      configure_bt601_vui(hevc.hevcVUIParameters);
+      ConfigureVuiColorimetry(hevc.hevcVUIParameters, active_color_);
       if (enable_intra_refresh) {
         hevc.enableIntraRefresh = 1;
         hevc.intraRefreshPeriod = intra_refresh_period;
@@ -360,7 +437,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       h264.disableSPSPPS = 0;
       h264.repeatSPSPPS = 1;
       h264.enableFillerDataInsertion = 0;
-      configure_bt601_vui(h264.h264VUIParameters);
+      ConfigureVuiColorimetry(h264.h264VUIParameters, active_color_);
       if (enable_intra_refresh) {
         h264.enableIntraRefresh = 1;
         h264.intraRefreshPeriod = intra_refresh_period;
@@ -369,18 +446,53 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     }
 
     encoder_->CreateEncoder(&init_params);
+    if (active_chroma_444_.load(std::memory_order_acquire)) {
+      LOG_INFO(
+          "{}: initialized HEVC 4:4:4 (FREXT, AYUV) {}x{} @ {} fps, "
+          "minQP={}/{}, color={}/{}",
+          GetEncoderName(), frame_width_, frame_height_, max_fps_,
+          min_qp.qp_intra, min_qp.qp_inter_p,
+          active_color_.bt709 ? "BT.709" : "BT.601",
+          active_color_.full_range ? "full" : "limited");
+    }
   } catch (const NVENCException& exception) {
+    const bool was_444 = active_chroma_444_.load(std::memory_order_acquire);
+    ReleaseEncoderResources();
+    if (was_444) {
+      chroma_444_disabled_ = true;
+      LOG_WARN(
+          "NVENC HEVC 4:4:4 initialization failed (status={}: {}); falling "
+          "back to 4:2:0 NV12",
+          static_cast<int>(exception.getErrorCode()), exception.what());
+      return InitBackend(config, use_directx, false);
+    }
     LOG_ERROR("NVENC encoder init failed, status=[{}]: {}",
               static_cast<int>(exception.getErrorCode()), exception.what());
-    ReleaseEncoderResources();
     return -1;
   } catch (const std::exception& exception) {
-    LOG_ERROR("NVENC encoder init failed: {}", exception.what());
+    const bool was_444 = active_chroma_444_.load(std::memory_order_acquire);
     ReleaseEncoderResources();
+    if (was_444) {
+      chroma_444_disabled_ = true;
+      LOG_WARN(
+          "NVENC HEVC 4:4:4 initialization failed ({}); falling back to 4:2:0 "
+          "NV12",
+          exception.what());
+      return InitBackend(config, use_directx, false);
+    }
+    LOG_ERROR("NVENC encoder init failed: {}", exception.what());
     return -1;
   } catch (...) {
-    LOG_ERROR("NVENC encoder init failed with an unknown exception");
+    const bool was_444 = active_chroma_444_.load(std::memory_order_acquire);
     ReleaseEncoderResources();
+    if (was_444) {
+      chroma_444_disabled_ = true;
+      LOG_WARN(
+          "NVENC HEVC 4:4:4 initialization failed with an unknown exception; "
+          "falling back to 4:2:0 NV12");
+      return InitBackend(config, use_directx, false);
+    }
+    LOG_ERROR("NVENC encoder init failed with an unknown exception");
     return -1;
   }
 
@@ -493,6 +605,12 @@ int NvidiaVideoEncoder::EncodeHardware(
   if (raw_frame.Width() != frame_width_ ||
       raw_frame.Height() != frame_height_) {
     if (ResetEncodeResolution(raw_frame.Width(), raw_frame.Height()) != 0) return -1;
+  }
+
+  const SdrColor frame_color = GetNativeVideoFrameColor(raw_frame.NativeFrame());
+  if (frame_color.full_range != active_color_.full_range ||
+      frame_color.bt709 != active_color_.bt709) {
+    if (UpdateColorimetry(frame_color) != 0) return -1;
   }
 
   const bool periodic_idr =
@@ -661,7 +779,9 @@ void NvidiaVideoEncoder::UpdateDesktopDetail(const RawFrame& frame, bool key_fra
     input.last_packet_qp = encoded_packet_qps_.back();
   }
   input.is_d3d11_native_frame =
-      native != nullptr && native->type == MiniRtcNativeVideoFrameD3D11Nv12;
+      native != nullptr &&
+      (native->type == MiniRtcNativeVideoFrameD3D11Nv12 ||
+       native->type == MiniRtcNativeVideoFrameD3D11Ayuv444);
   if (ShouldSampleDesktopIdleSignature(detail_state_, now_ms, key_frame,
                                        average_bitrate_, has_last_packet,
                                        MINIRTC_MIN_BITRATE)) {
@@ -671,6 +791,62 @@ void NvidiaVideoEncoder::UpdateDesktopDetail(const RawFrame& frame, bool key_fra
   const auto decision = EvaluateDesktopDetail(input, detail_state_);
   if (decision.target_fps != max_fps_ || decision.max_delta_qp != max_delta_qp_)
     ReconfigureRate(average_bitrate_, decision.target_fps, decision.max_delta_qp);
+}
+
+int NvidiaVideoEncoder::UpdateColorimetry(SdrColor color) {
+  if (!encoder_) return -1;
+  if (color.full_range == active_color_.full_range &&
+      color.bt709 == active_color_.bt709) {
+    return 0;
+  }
+  const SdrColor previous_color = active_color_;
+  active_color_ = color;
+  if (codec_ != VideoCodecType::AV1) {
+    NV_ENC_RECONFIGURE_PARAMS reconfig_params{};
+    reconfig_params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+    NV_ENC_INITIALIZE_PARAMS init_params = {NV_ENC_INITIALIZE_PARAMS_VER};
+    NV_ENC_CONFIG encode_config = {NV_ENC_CONFIG_VER};
+    init_params.encodeConfig = &encode_config;
+    encoder_->GetInitializeParams(&init_params);
+    if (codec_ == VideoCodecType::H265) {
+      ConfigureVuiColorimetry(
+          encode_config.encodeCodecConfig.hevcConfig.hevcVUIParameters, color);
+    } else {
+      ConfigureVuiColorimetry(
+          encode_config.encodeCodecConfig.h264Config.h264VUIParameters, color);
+    }
+    reconfig_params.reInitEncodeParams = init_params;
+    reconfig_params.forceIDR = 1;
+    try {
+      if (encoder_->Reconfigure(&reconfig_params)) {
+        next_frame_is_key_ = true;
+        LOG_INFO("{} VUI colorimetry updated: matrix={} range={}",
+                 GetEncoderName(), color.bt709 ? "BT.709" : "BT.601",
+                 color.full_range ? "full" : "limited");
+        return 0;
+      }
+    } catch (const NVENCException& error) {
+      LOG_WARN("NVENC VUI reconfigure failed ({}); rebuilding encoder session",
+               error.what());
+    }
+  }
+  const auto config = CurrentConfig(frame_width_, frame_height_);
+#ifdef _WIN32
+  const bool use_directx = directx_ != nullptr;
+#else
+  const bool use_directx = false;
+#endif
+  ReleaseEncoderResources();
+  if (InitBackend(config, use_directx) != 0) {
+    active_color_ = previous_color;
+    return -1;
+  }
+  seq_ = 0;
+  next_frame_is_key_ = true;
+  LOG_INFO("{} reopened with colorimetry: matrix={} range={}",
+           GetEncoderName(), color.bt709 ? "BT.709" : "BT.601",
+           color.full_range ? "full" : "limited");
+  return 0;
 }
 
 int NvidiaVideoEncoder::ReconfigureRate(uint32_t bitrate, uint32_t fps,

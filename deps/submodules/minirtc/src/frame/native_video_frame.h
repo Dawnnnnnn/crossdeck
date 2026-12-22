@@ -7,12 +7,48 @@
 #ifndef _NATIVE_VIDEO_FRAME_H_
 #define _NATIVE_VIDEO_FRAME_H_
 
+#include <algorithm>
+#include <cstddef>
+#include <cstring>
 #include <limits>
 #include <utility>
 
 #include "minirtc_types.h"
+#include "sdr_color.h"
 
 namespace minirtc {
+
+inline constexpr uint32_t kMinNativeVideoFrameStructSize =
+    static_cast<uint32_t>(offsetof(MiniRtcNativeVideoFrame, copy_to_nv12) +
+                          sizeof(MiniRtcNativeVideoFrame::copy_to_nv12));
+
+inline constexpr uint32_t kColorMetadataNativeVideoFrameStructSize =
+    static_cast<uint32_t>(offsetof(MiniRtcNativeVideoFrame, color_range) +
+                          sizeof(MiniRtcNativeVideoFrame::color_range));
+
+inline bool NativeVideoFrameHasColorMetadata(
+    const MiniRtcNativeVideoFrame* frame) {
+  return frame && frame->struct_size >= kColorMetadataNativeVideoFrameStructSize;
+}
+
+inline SdrColor GetNativeVideoFrameColor(const MiniRtcNativeVideoFrame* frame) {
+  if (!frame) return {};
+  if (NativeVideoFrameHasColorMetadata(frame) &&
+      (frame->color_matrix != MiniRtcColorMatrixBt601 ||
+       frame->color_range != MiniRtcColorRangeLimited)) {
+    return {frame->color_range == MiniRtcColorRangeFull,
+            frame->color_matrix == MiniRtcColorMatrixBt709};
+  }
+  if (frame->type == MiniRtcNativeVideoFrameD3D11DecodedNv12) {
+    return {frame->payload.d3d11_decoded_nv12.full_range != 0,
+            frame->payload.d3d11_decoded_nv12.bt709 != 0};
+  }
+  if (frame->type == MiniRtcNativeVideoFrameCudaNv12) {
+    return {frame->payload.cuda_nv12.full_range != 0,
+            frame->payload.cuda_nv12.bt709 != 0};
+  }
+  return {};
+}
 
 inline bool GetNv12FrameSize(uint32_t width, uint32_t height, size_t* size) {
   if (!size || width == 0 || height == 0 || (width & 1U) != 0 ||
@@ -33,7 +69,7 @@ inline const MiniRtcNativeVideoFrame* GetNativeVideoFrame(
     const MiniRtcNativeVideoFrame* frame) {
   size_t frame_size = 0;
   if (!frame ||
-      frame->struct_size < static_cast<uint32_t>(sizeof(*frame)) ||
+      frame->struct_size < kMinNativeVideoFrameStructSize ||
       !frame->owner || !frame->retain || !frame->release ||
       !frame->copy_to_nv12 ||
       frame->width > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
@@ -61,6 +97,9 @@ inline const MiniRtcNativeVideoFrame* GetNativeVideoFrame(
     case MiniRtcNativeVideoFrameD3D11Nv12:
       return frame->payload.d3d11_nv12.texture &&
                      frame->payload.d3d11_nv12.shared_handle ? frame : nullptr;
+    case MiniRtcNativeVideoFrameD3D11Ayuv444:
+      return frame->payload.d3d11_ayuv444.texture &&
+                     frame->payload.d3d11_ayuv444.shared_handle ? frame : nullptr;
     case MiniRtcNativeVideoFrameD3D11DecodedNv12:
       return frame->payload.d3d11_decoded_nv12.texture ? frame : nullptr;
     case MiniRtcNativeVideoFrameCVPixelBuffer:
@@ -98,7 +137,10 @@ class NativeVideoFrameRef {
   explicit NativeVideoFrameRef(const MiniRtcNativeVideoFrame* frame) {
     frame = GetNativeVideoFrame(frame);
     if (frame) {
-      frame_ = *frame;
+      frame_ = {};
+      const size_t copy_size =
+          (std::min)(static_cast<size_t>(frame->struct_size), sizeof(frame_));
+      std::memcpy(&frame_, frame, copy_size);
       frame_.struct_size = sizeof(frame_);
       frame_.retain(frame_.owner);
       valid_ = true;

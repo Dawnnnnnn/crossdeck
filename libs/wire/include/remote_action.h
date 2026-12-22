@@ -48,6 +48,8 @@ enum ControlType {
   disconnect_lock_result = 23,
   host_audio_command = 24,
   host_audio_status = 25,
+  auto_match_resolution_command = 26,
+  auto_match_resolution_status = 27,
 };
 
 enum class MicrophoneState { off, ready, busy, unavailable };
@@ -289,6 +291,10 @@ struct HostInfo {
   // Optional host capability and state for remote control of local host speaker output.
   bool supports_remote_host_audio_mute;
   bool host_local_audio_muted;
+  // Optional HEVC 4:4:4 hardware capabilities and auto-match resolution support.
+  bool supports_hevc_444_encode;
+  bool supports_hevc_444_decode;
+  bool supports_auto_match_resolution;
 };
 
 struct ServiceStatus {
@@ -326,7 +332,8 @@ struct VideoSettings {
   int frame_rate;  // One of kVideoFrameRates.
   int preference;  // 0: frame rate, 1: quality, 2: balanced
   uint32_t request_id;
-  bool accepted;  // Only meaningful in video_settings_status.
+  bool accepted;    // Only meaningful in video_settings_status.
+  bool chroma_444;  // Optional true color (4:4:4) request or active state.
 };
 
 struct VideoCodecStatus {
@@ -344,6 +351,32 @@ struct HostAudioStatus {
   bool supported;
   bool muted;
   uint32_t revision;
+  bool failed;
+  char reason[128];
+};
+
+struct AutoMatchResolutionCommand {
+  bool enabled;
+  int target_width;
+  int target_height;
+  bool allow_virtual_display;
+  uint32_t request_id;
+};
+
+enum class AutoMatchResolutionMode : uint8_t {
+  off = 0,
+  physical = 1,
+  virtual_display = 2,
+  unchanged = 3,
+};
+
+struct AutoMatchResolutionStatus {
+  bool supported;
+  bool active;
+  AutoMatchResolutionMode mode;
+  int applied_width;
+  int applied_height;
+  uint32_t request_id;
   bool failed;
   char reason[128];
 };
@@ -375,6 +408,8 @@ struct RemoteAction {
     VideoCodecStatus vcs;
     HostAudioCommand hac;
     HostAudioStatus has;
+    AutoMatchResolutionCommand amr;
+    AutoMatchResolutionStatus amrs;
   };
 
   // A host accepting committed text can separately request IME keystrokes.

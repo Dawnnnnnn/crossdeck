@@ -195,6 +195,9 @@ class ConfigCenter {
                : kDefaultGameModeHudStyle;
   }
   int SetGameModeHudStyle(int style);
+  int SetGameMouseAlwaysLock(bool enabled);
+  int SetTrueColor444(bool enabled);
+  int SetAutoMatchResolution(bool enabled);
   int SetFileTransferSavePath(const std::string& path);
 
   // read config
@@ -266,6 +269,13 @@ class ConfigCenter {
   bool AutoInstallUpdates() const { return auto_install_updates_; }
   updater::UpdateMirror GetUpdateMirror() const;
   int GetGameModeHudStyle() const;
+  bool IsGameMouseAlwaysLockEnabled() const {
+    return game_mouse_always_lock_.load();
+  }
+  bool IsTrueColor444Enabled() const { return true_color_444_.load(); }
+  bool IsAutoMatchResolutionEnabled() const {
+    return auto_match_resolution_.load();
+  }
   std::string GetFileTransferSavePath() const;
 
   int Load(LoadMode mode = LoadMode::RepairFile);
@@ -355,6 +365,9 @@ class ConfigCenter {
   bool auto_install_updates_ = false;
   std::atomic<updater::UpdateMirror> update_mirror_{updater::UpdateMirror::Auto};
   std::atomic<int> game_mode_hud_style_{kDefaultGameModeHudStyle};
+  std::atomic<bool> game_mouse_always_lock_{false};
+  std::atomic<bool> true_color_444_{false};
+  std::atomic<bool> auto_match_resolution_{false};
   std::string file_transfer_save_path_ = "";
 };
 }  // namespace crossdesk

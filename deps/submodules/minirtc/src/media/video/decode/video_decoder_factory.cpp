@@ -230,4 +230,12 @@ bool VideoDecoderFactory::CheckIsHardwareAccelerationSupported(
 #endif
 }
 
+bool VideoDecoderFactory::CheckIsHevc444HardwareDecodeSupported() {
+#if defined(__APPLE__) && TARGET_OS_OSX && !TARGET_OS_SIMULATOR
+  return VideoToolboxDecoder::IsHardwareHevc444DecodeSupported();
+#else
+  return false;
+#endif
+}
+
 }  // namespace minirtc

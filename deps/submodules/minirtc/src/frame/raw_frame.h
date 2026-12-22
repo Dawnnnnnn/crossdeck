@@ -51,11 +51,18 @@ class RawFrame : public VideoFrame {
 
   bool TryScaleNativeFrame(uint32_t width, uint32_t height) {
     const auto* source = NativeFrame();
-    if (!source || source->type != MiniRtcNativeVideoFrameD3D11Nv12 ||
-        !source->payload.d3d11_nv12.scale) return false;
-    const auto* scaled = source->payload.d3d11_nv12.scale(source->owner, width, height);
-    if (!scaled || scaled->struct_size < sizeof(*scaled) || !scaled->owner ||
-        !scaled->release) return false;
+    if (!source) return false;
+    const MiniRtcNativeVideoFrame* (*scale_fn)(void*, uint32_t, uint32_t) = nullptr;
+    if (source->type == MiniRtcNativeVideoFrameD3D11Nv12) {
+      scale_fn = source->payload.d3d11_nv12.scale;
+    } else if (source->type == MiniRtcNativeVideoFrameD3D11Ayuv444) {
+      scale_fn = source->payload.d3d11_ayuv444.scale;
+    }
+    if (!scale_fn) return false;
+    const auto* scaled = scale_fn(source->owner, width, height);
+    if (!scaled || scaled->struct_size < kMinNativeVideoFrameStructSize ||
+        !scaled->owner || !scaled->release)
+      return false;
     RawFrame result(*scaled);
     scaled->release(scaled->owner);
     if (!result.NativeFrame() || result.Width() != width || result.Height() != height)

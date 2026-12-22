@@ -25,10 +25,29 @@ inline constexpr uint32_t kDesktopLowFreqRecoverTargetQp = 36u;
 inline constexpr int64_t kDesktopLowFreqIntervalMs = 65;
 inline constexpr int64_t kDesktopLowFreqSlowIntervalMs = 100;
 inline constexpr int64_t kDesktopIdleRefineIntervalMs = 600;
-inline constexpr uint32_t kDesktopIdleFloorQpMaintainResolution = 30u;
+inline constexpr uint32_t kDesktopIdleFloorQpMaintainResolution = 26u;
 inline constexpr uint32_t kDesktopIdleFloorQpDefault = 34u;
 inline constexpr uint32_t kDesktopIdleStep = 2u;
 inline constexpr uint32_t kDesktopRefineMinBitrateBps = 1'000'000u;
+
+struct NvencMinQpConfig {
+  uint32_t qp_intra = 18u;
+  uint32_t qp_inter_p = 20u;
+  uint32_t qp_inter_b = 22u;
+};
+
+struct NvencVuiColorSpec {
+  uint32_t full_range_flag = 0u;
+  uint32_t color_primaries = 1u;          // ITU-R BT.709
+  uint32_t transfer_characteristics = 1u;  // ITU-R BT.709
+  uint32_t matrix_coeffs = 6u;            // SMPTE 170M (BT.601) or 1 (BT.709)
+};
+
+struct NvencHevcChromaDecision {
+  bool use_444 = false;
+  bool fell_back_to_420 = false;
+  uint32_t chroma_format_idc = 1u;
+};
 
 struct NvencSpatialAqConfig {
   uint32_t enable_aq = 0;
@@ -102,6 +121,36 @@ inline constexpr uint32_t ComputeDesktopMaxIntraQp(NvencDesktopCodec codec,
     return is_4k_or_above ? 44u : 42u;
   }
   return is_4k_or_above ? 45u : 42u;
+}
+
+inline constexpr NvencMinQpConfig ComputeDesktopMinQp(
+    MiniRtcVideoDegradationPreference preference, bool desktop) {
+  if (desktop &&
+      preference == MiniRtcVideoDegradationPreferenceMaintainResolution) {
+    return {12u, 14u, 16u};
+  }
+  return {18u, 20u, 22u};
+}
+
+inline constexpr NvencVuiColorSpec ComputeNvencVuiColorSpec(bool full_range,
+                                                            bool bt709) {
+  return {
+      full_range ? 1u : 0u,
+      1u,
+      1u,
+      bt709 ? 1u : 6u,
+  };
+}
+
+inline constexpr NvencHevcChromaDecision ResolveNvencHevcChromaMode(
+    NvencDesktopCodec codec, MiniRtcVideoChromaFormat requested,
+    bool use_directx, bool hw_supports_yuv444, bool hw_supports_ayuv) {
+  const bool want_444 = (requested == MiniRtcVideoChroma444);
+  if (want_444 && codec == NvencDesktopCodec::kH265 && use_directx &&
+      hw_supports_yuv444 && hw_supports_ayuv) {
+    return {true, false, 3u};
+  }
+  return {false, want_444, 1u};
 }
 
 inline uint32_t ComputeDesktopVbvBits(uint64_t bitrate_bps, uint32_t fps) {

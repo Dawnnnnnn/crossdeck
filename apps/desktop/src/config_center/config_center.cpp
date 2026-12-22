@@ -495,6 +495,12 @@ int ConfigCenter::Load(LoadMode mode) {
   } else {
     game_mode_hud_style_.store(kDefaultGameModeHudStyle);
   }
+  game_mouse_always_lock_.store(
+      ini_->GetBoolValue(section_, "game_mouse_always_lock", false));
+  true_color_444_.store(
+      ini_->GetBoolValue(section_, "true_color_444", false));
+  auto_match_resolution_.store(
+      ini_->GetBoolValue(section_, "auto_match_resolution", false));
 
   const char* file_transfer_save_path_value =
       ini_->GetValue(section_, "file_transfer_save_path", nullptr);
@@ -683,6 +689,11 @@ int ConfigCenter::Save() {
   const std::string update_mirror_key(updater::UpdateMirrorToKey(GetUpdateMirror()));
   ini_->SetValue(section_, "update_mirror", update_mirror_key.c_str());
   ini_->SetLongValue(section_, "game_mode_hud_style", GetGameModeHudStyle());
+  ini_->SetBoolValue(section_, "game_mouse_always_lock",
+                     game_mouse_always_lock_.load());
+  ini_->SetBoolValue(section_, "true_color_444", true_color_444_.load());
+  ini_->SetBoolValue(section_, "auto_match_resolution",
+                     auto_match_resolution_.load());
 
   ini_->SetValue(section_, "file_transfer_save_path",
                 file_transfer_save_path_.c_str());
@@ -1592,6 +1603,33 @@ int ConfigCenter::SetGameModeHudStyle(int style) {
 
 int ConfigCenter::GetGameModeHudStyle() const {
   return NormalizeGameModeHudStyle(game_mode_hud_style_.load());
+}
+
+int ConfigCenter::SetGameMouseAlwaysLock(bool enabled) {
+  if (game_mouse_always_lock_.load() == enabled) return 0;
+  if (StoreValues({{"game_mouse_always_lock", enabled ? "true" : "false"}}) != 0) {
+    return -1;
+  }
+  game_mouse_always_lock_.store(enabled);
+  return 0;
+}
+
+int ConfigCenter::SetTrueColor444(bool enabled) {
+  if (true_color_444_.load() == enabled) return 0;
+  if (StoreValues({{"true_color_444", enabled ? "true" : "false"}}) != 0) {
+    return -1;
+  }
+  true_color_444_.store(enabled);
+  return 0;
+}
+
+int ConfigCenter::SetAutoMatchResolution(bool enabled) {
+  if (auto_match_resolution_.load() == enabled) return 0;
+  if (StoreValues({{"auto_match_resolution", enabled ? "true" : "false"}}) != 0) {
+    return -1;
+  }
+  auto_match_resolution_.store(enabled);
+  return 0;
 }
 
 int ConfigCenter::SetLastPresentedRelease(const std::string& version) {

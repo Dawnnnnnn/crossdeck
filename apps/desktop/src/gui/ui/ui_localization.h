@@ -468,7 +468,16 @@ inline int ApplyStreamWindowStrings(
   strings.set_mouse_sensitivity(Text(localization::mouse_sensitivity[language]));
   strings.set_game_mouse_sensitivity(
       Text(localization::game_mouse_sensitivity[language]));
+  strings.set_game_mouse_always_lock(
+      Text(localization::Literal("始终锁定游戏鼠标", language)));
+  strings.set_game_mouse_always_lock_hint(Text(localization::Literal(
+      "开启后全程使用相对锁定（适合自绘指针的游戏）；关闭则按远端指针显隐智能切换。",
+      language)));
   strings.set_wheel_sensitivity(Text(localization::wheel_sensitivity[language]));
+  strings.set_true_color_444(
+      Text(localization::Literal("真彩模式 (4:4:4)", language)));
+  strings.set_auto_match_resolution(
+      Text(localization::Literal("自动匹配本机分辨率", language)));
   strings.set_keyboard(Text(localization::Literal("键盘", language)));
   auto& mapping = window->template global<ui::MappingStrings>();
   mapping.set_title(Text(localization::Literal("按键映射", language)));

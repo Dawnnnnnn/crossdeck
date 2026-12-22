@@ -260,6 +260,42 @@ enum {
   MiniRtcVideoDegradationPreferenceBalanced = 2,
 };
 
+/// Video color matrix for native video frames. Zero selects BT.601 (legacy default).
+typedef uint8_t MiniRtcColorMatrix;
+enum {
+  MiniRtcColorMatrixBt601 = 0,
+  MiniRtcColorMatrixBt709 = 1,
+};
+
+/// Video color range for native video frames. Zero selects limited/video range (legacy default).
+typedef uint8_t MiniRtcColorRange;
+enum {
+  MiniRtcColorRangeLimited = 0,
+  MiniRtcColorRangeFull = 1,
+};
+
+/// Preferred/active video chroma subsampling mode. Zero selects standard 4:2:0 (default).
+typedef uint8_t MiniRtcVideoChromaFormat;
+enum {
+  MiniRtcVideoChroma420 = 0,
+  MiniRtcVideoChroma444 = 1,
+};
+
+/// Local hardware video codec capability snapshot populated by
+/// MiniRtcQueryVideoCapabilities().
+typedef struct MiniRtcVideoCapabilities {
+  /// Set to sizeof(MiniRtcVideoCapabilities) before calling.
+  uint32_t struct_size;
+  /// True when local hardware HEVC (H.265) 4:2:0 encoding is supported.
+  bool hevc_hw_encode;
+  /// True when local hardware HEVC (H.265) 4:2:0 decoding is supported.
+  bool hevc_hw_decode;
+  /// True when local hardware HEVC (H.265) 4:4:4 (RExt) encoding is supported.
+  bool hevc_444_hw_encode;
+  /// True when local hardware HEVC (H.265) 4:4:4 (RExt) decoding is supported.
+  bool hevc_444_hw_decode;
+} MiniRtcVideoCapabilities;
+
 typedef struct MiniRtcNativeVideoFrame MiniRtcNativeVideoFrame;
 
 /// Tag selecting exactly one MiniRtcNativeVideoFramePayload member.
@@ -281,6 +317,10 @@ enum {
   MiniRtcNativeVideoFrameD3D11DecodedNv12 = 6,
   /// Output-only OHCodec buffer. See harmony_codec in the payload.
   MiniRtcNativeVideoFrameHarmonyCodec = 7,
+  /// Immutable D3D11 DXGI_FORMAT_AYUV (packed 4:4:4 A8Y8U8V8) texture with a
+  /// DXGI shared handle (Windows input). When rendered via DXGI_FORMAT_R8G8B8A8_UNORM,
+  /// channel mapping is R=V (Cr), G=U (Cb), B=Y (Luma), A=255 (word 0xAAYYUUVV).
+  MiniRtcNativeVideoFrameD3D11Ayuv444 = 8,
 };
 
 /// NV12 planes in CPU memory. Strides are bytes per row, including padding.
@@ -343,6 +383,15 @@ typedef union {
     /// Release it through the returned descriptor, including on validation failure.
     const MiniRtcNativeVideoFrame* (*scale)(void* owner, uint32_t width, uint32_t height);
   } d3d11_nv12;
+  /// ID3D11Texture2D (DXGI_FORMAT_AYUV) and its borrowed IDXGIResource::GetSharedHandle value.
+  /// Readers acquire and release keyed mutex key 0 while accessing the pixels.
+  struct {
+    void* texture;
+    void* shared_handle;
+    /// Optional. Returns one owned reference to an immutable scaled texture.
+    /// Release it through the returned descriptor, including on validation failure.
+    const MiniRtcNativeVideoFrame* (*scale)(void* owner, uint32_t width, uint32_t height);
+  } d3d11_ayuv444;
   /// Immutable ID3D11Texture2D, subresource 0. Use its owning device.
   /// width/height describe the visible aperture. copy_to_nv12 crops and
   /// converts to the API's standard BT.601 limited range.
@@ -351,7 +400,8 @@ typedef union {
     uint32_t crop_x, crop_y;
     uint32_t full_range, bt709;
   } d3d11_decoded_nv12;
-  /// NV12 CVPixelBufferRef; use Apple APIs for plane access.
+  /// Apple CVPixelBufferRef (4:2:0 NV12, 4:4:4 bi-planar '444f'/'444v',
+  /// packed 'v308', or 'BGRA'); use Apple CoreVideo APIs for plane access.
   void* cv_pixel_buffer;
 } MiniRtcNativeVideoFramePayload;
 
@@ -388,6 +438,12 @@ struct MiniRtcNativeVideoFrame {
   /// Copy to packed CPU NV12 (Y then UV, no row padding). Destination must hold
   /// at least width * height * 3 / 2 bytes. Return 0 on success, negative on error.
   int (*copy_to_nv12)(void* owner, uint8_t* destination, size_t destination_size);
+  /// Color matrix of the native payload. Zero means BT.601 (legacy default).
+  /// Present when struct_size includes this field.
+  MiniRtcColorMatrix color_matrix;
+  /// Color range of the native payload. Zero means limited/video range (legacy default).
+  /// Present when struct_size includes this field.
+  MiniRtcColorRange color_range;
 };
 
 /**
@@ -776,16 +832,20 @@ typedef struct {
   /// Zero initialization selects MiniRtcDesktopEncodingModeLowLoad.
   /// INI mode reads [video encoding] disable_desktop_realtime_rate_control.
   MiniRtcDesktopEncodingMode desktop_encoding_mode;
+  /// Preferred outgoing video chroma subsampling mode. Zero initialization
+  /// selects MiniRtcVideoChroma420.
+  MiniRtcVideoChromaFormat video_chroma_format;
 } MiniRtcParams;
 
 /// Parameters updated together by MiniRtcUpdateConnectionParams.
-/// With zero initialization the codec is H.264, hardware acceleration and TURN are off, and
-/// desktop encoding uses LowLoad.
+/// With zero initialization the codec is H.264, hardware acceleration and TURN are off,
+/// desktop encoding uses LowLoad, and video chroma uses 4:2:0.
 typedef struct {
   MiniRtcVideoCodec video_codec;
   bool hardware_acceleration;
   MiniRtcTurnMode turn_mode;
   MiniRtcDesktopEncodingMode desktop_encoding_mode;
+  MiniRtcVideoChromaFormat video_chroma_format;
 } MiniRtcConnectionParams;
 
 // -----------------------------------------------------------------------------

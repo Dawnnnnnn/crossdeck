@@ -153,6 +153,10 @@ class DecodedTexture {
     frame.height = height_ = height;
     frame.payload.d3d11_decoded_nv12 = {texture_.Get(), x, y, color.full_range,
                                         color.bt709};
+    frame.color_matrix =
+        color.bt709 ? MiniRtcColorMatrixBt709 : MiniRtcColorMatrixBt601;
+    frame.color_range =
+        color.full_range ? MiniRtcColorRangeFull : MiniRtcColorRangeLimited;
     x_ = x;
     y_ = y;
     color_ = color;

@@ -76,6 +76,10 @@ class NvidiaNativeNv12Frame final {
     descriptor_.retain = &RetainOwner;
     descriptor_.release = &ReleaseOwner;
     descriptor_.copy_to_nv12 = &CopyToNv12;
+    descriptor_.color_matrix =
+        color_.bt709 ? MiniRtcColorMatrixBt709 : MiniRtcColorMatrixBt601;
+    descriptor_.color_range =
+        color_.full_range ? MiniRtcColorRangeFull : MiniRtcColorRangeLimited;
   }
 
   ~NvidiaNativeNv12Frame() {

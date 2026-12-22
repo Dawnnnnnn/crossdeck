@@ -1,5 +1,7 @@
 #include "application/gui_application.h"
+#include "application/local_resolution_match.h"
 #include "application/login_launch_policy.h"
+#include "application/main_direct_scanout_policy.h"
 
 #include <SDL3/SDL.h>
 #include <display_stream_id.h>
@@ -54,6 +56,7 @@
 #include "features/gallery/preview_bandwidth.h"
 #include "features/gallery/preview_resolution.h"
 #include "features/input/pointer_motion.h"
+#include "features/input/smart_game_mouse.h"
 #include "relative_mouse_motion.h"
 #include "features/input/stream_keyboard_focus.h"
 #include "drop_directory.h"
@@ -950,6 +953,18 @@ std::string RemoteAppErrorMessage(std::string_view code, HostPlatform platform,
     return localization::Literal(
         "远端应用窗口已关闭，请选择其他应用或切回全桌面。", language);
   }
+  if (code == "capture_failed" || code == "capture_start_failed") {
+    return localization::Literal(
+        "远端应用窗口捕获失败，请重试、选择其他应用或切回全桌面。", language);
+  }
+  if (code == "screen_locked") {
+    return localization::Literal(
+        "远端设备已锁屏，请先解锁后再使用应用远控。", language);
+  }
+  if (code == "privacy_paused") {
+    return localization::Literal(
+        "远端隐私保护已暂停远程会话，请恢复隐私屏状态后再使用应用远控。", language);
+  }
   if (code == "remote_app_unsupported" || code == "host_mirror_unsupported" ||
       code == "local_system_forbidden" || code == "unattended_host_forbidden" ||
       code == "unsupported_version" || code == "unsupported_slot") {
@@ -1615,6 +1630,7 @@ struct GuiApplication::StreamView {
   RelativeMouseMotion game_motion;
   std::chrono::steady_clock::time_point next_game_mouse_send{};
   bool game_exit_requested = false;
+  SmartGameMouseStateMachine smart_game_mouse;
   enum class SensitivityCapture { Ready, Active, Unavailable, Handoff, HandoffInside, WarpedEdge };
   SensitivityCapture sensitivity_capture = SensitivityCapture::Ready;
   std::optional<VideoEdge> sensitivity_exit_edge;
@@ -1636,10 +1652,9 @@ struct GuiApplication::StreamView {
   slint::SharedString titlebar_open_help;
   bool titlebar_can_open = false;
   int titlebar_selection = -1;
-  std::chrono::steady_clock::time_point game_mode_enabled_at{};
-  std::chrono::steady_clock::time_point game_mouse_activated_at{};
-  std::chrono::steady_clock::time_point game_cursor_hidden_at{};
+  MainDirectScanoutPolicy direct_scanout_policy;
   std::chrono::steady_clock::time_point drop_error_until{};
+  std::chrono::steady_clock::time_point last_metal_stats_sync{};
   MacRawMouseCapture raw_mouse;
 #endif
   std::future<std::shared_ptr<unlock::SavedPassword>> unlock_lookup;
@@ -1803,6 +1818,9 @@ struct GuiApplication::StreamView {
   }
 
   void ResetPresentationModes() {
+#if defined(__APPLE__)
+    direct_scanout_policy.Reset();
+#endif
     presenter.SetDirectScanoutAllowed(false);
     presenter.UpdateDirectScanoutStatsOverlay({});
     presenter.SetLowLatencyMode(false);
@@ -1890,32 +1908,32 @@ struct GuiApplication::StreamView {
     bool main_direct_scanout = false;
 #if defined(__APPLE__)
     const auto now = std::chrono::steady_clock::now();
-    constexpr auto kGameModeHintClearDelay = std::chrono::milliseconds(3600);
-    constexpr auto kControlCollapseClearDelay = std::chrono::milliseconds(400);
-    constexpr auto kGameCursorHideDebounce = std::chrono::milliseconds(450);
     const bool game_mouse_active = window->get_game_mouse_active();
-    const bool game_hint_cleared =
-        game_mode_enabled_at != std::chrono::steady_clock::time_point{} &&
-        now - game_mode_enabled_at >= kGameModeHintClearDelay;
-    const bool control_collapse_cleared =
-        game_mouse_activated_at != std::chrono::steady_clock::time_point{} &&
-        now - game_mouse_activated_at >= kControlCollapseClearDelay;
     const bool drop_error_active =
         drop_error_until != std::chrono::steady_clock::time_point{} &&
         now < drop_error_until;
-    const bool has_slint_cursor =
-        window->get_game_cursor_x() >= 0.0f ||
-        window->get_remote_cursor_over_frame() ||
-        window->get_sensitivity_capture_active();
-    if (!game_mouse_active || has_slint_cursor) {
-      game_cursor_hidden_at = {};
-    } else if (game_cursor_hidden_at == std::chrono::steady_clock::time_point{}) {
-      game_cursor_hidden_at = now;
+    void* appkit_view = window->window().appkit_view();
+    const bool appkit_fullscreen =
+        appkit_view != nullptr &&
+        IsStreamWindowFullscreen(appkit_view) &&
+        !IsStreamWindowFullscreenTransitioning(appkit_view);
+    bool pointer_in_top_wake_zone = false;
+    if (appkit_fullscreen && !game_mouse_active) {
+      float pointer_x = 0.0f;
+      float pointer_y = 0.0f;
+      if (GetMacStreamPointerPosition(appkit_view, pointer_x, pointer_y) &&
+          pointer_y <= MainDirectScanoutPolicy::kTopWakeGuardPoints) {
+        pointer_in_top_wake_zone = true;
+      }
     }
-    const bool game_cursor_hidden_stable =
-        !has_slint_cursor &&
-        game_cursor_hidden_at != std::chrono::steady_clock::time_point{} &&
-        now - game_cursor_hidden_at >= kGameCursorHideDebounce;
+    // Only block direct scanout when Slint is actually painting a software
+    // cursor (e.g. Always-Lock AdjustedPointer, sensitivity capture, or fallback
+    // bitmap when native NSCursor is inactive). Native hardware cursors composite
+    // cleanly over Direct-to-Display with zero extra latency.
+    const bool has_slint_cursor =
+        window->get_slint_software_cursor_visible() ||
+        (window->get_native_cursor_wants_bitmap() &&
+         !window->get_native_cursor_active());
     // On macOS, opening the stats overlay no longer blocks direct-to-display
     // scanout; a lightweight native NSPanel renders the stats card while the
     // full-screen Slint overlay layer stays hidden.
@@ -1931,33 +1949,32 @@ struct GuiApplication::StreamView {
         !window->get_video_warning().empty() ||
         !window->get_remote_app_status_message().empty() ||
         window->get_native_display_hint_x() >= 0.0f ||
-        drop_error_active ||
-        has_slint_cursor;
-    void* appkit_view = window->window().appkit_view();
-    main_direct_scanout =
-        connected &&
-        visible &&
-        !waiting_for_peer &&
-        window->get_native_video_enabled() &&
-        window->get_has_frame() &&
-        window->get_status_text().empty() &&
-        window->get_recovery_text().empty() &&
-        window->get_receiving_text().empty() &&
-        window->get_fullscreen_enabled() &&
-        !window->get_fullscreen_transitioning() &&
-        window->get_video_area_top() <= 0.5f &&
-        window->get_window_active() &&
-        appkit_view != nullptr &&
-        IsStreamWindowFullscreen(appkit_view) &&
-        !IsStreamWindowFullscreenTransitioning(appkit_view) &&
-        IsStreamWindowActive(appkit_view) &&
-        game_mode_enabled &&
-        game_mouse_active &&
-        !game_exit_requested &&
-        game_hint_cleared &&
-        control_collapse_cleared &&
-        game_cursor_hidden_stable &&
-        !has_slint_overlay;
+        drop_error_active;
+    MainDirectScanoutInput scanout_in{};
+    scanout_in.connected = connected;
+    scanout_in.visible = visible;
+    scanout_in.waiting_for_peer = waiting_for_peer;
+    scanout_in.native_video_enabled = window->get_native_video_enabled();
+    scanout_in.has_frame = window->get_has_frame();
+    scanout_in.has_status_overlay =
+        !window->get_status_text().empty() ||
+        !window->get_recovery_text().empty() ||
+        !window->get_receiving_text().empty();
+    scanout_in.fullscreen_enabled = window->get_fullscreen_enabled();
+    scanout_in.fullscreen_transitioning = window->get_fullscreen_transitioning();
+    scanout_in.video_area_top_zero = window->get_video_area_top() <= 0.5f;
+    scanout_in.window_active = window->get_window_active();
+    scanout_in.appkit_fullscreen = appkit_fullscreen;
+    scanout_in.appkit_active =
+        appkit_view != nullptr && IsStreamWindowActive(appkit_view);
+    scanout_in.game_mode_enabled = game_mode_enabled;
+    scanout_in.game_mouse_active = game_mouse_active;
+    scanout_in.game_exit_requested = game_exit_requested;
+    scanout_in.control_overlay_active = window->get_control_overlay_active();
+    scanout_in.has_slint_overlay = has_slint_overlay;
+    scanout_in.has_slint_cursor = has_slint_cursor;
+    scanout_in.pointer_in_top_wake_zone = pointer_in_top_wake_zone;
+    main_direct_scanout = direct_scanout_policy.Evaluate(scanout_in, now);
 #endif
     presenter.SetDirectScanoutAllowed(main_direct_scanout);
 
@@ -4291,6 +4308,24 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
 #endif
 #ifndef __OHOS__
   stream->set_sensitivity_capture_enabled(true);
+  stream->set_game_mouse_always_lock(
+      config_center_->IsGameMouseAlwaysLockEnabled());
+  stream->on_save_game_mouse_always_lock([this, &view](bool enabled) {
+    if (config_center_->SetGameMouseAlwaysLock(enabled) != 0) {
+      view.window->set_game_mouse_always_lock(
+          config_center_->IsGameMouseAlwaysLockEnabled());
+      view.window->set_sensitivity_error(UiText(localization::Literal(
+          "保存失败，请重试", localization_language_index_)));
+      return;
+    }
+    for (auto& [_, other] : ui_->streams) {
+      other.window->set_game_mouse_always_lock(enabled);
+      other.window->set_sensitivity_error("");
+      other.smart_game_mouse.Reset();
+      SyncGameCursorPosition(other);
+      other.SyncPresentationModes();
+    }
+  });
   stream->on_toggle_game_mode([this, &view] {
     if (view.window->get_game_mode_enabled()) {
       EndGameMouse(view);
@@ -4300,12 +4335,12 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     ReleasePressedMouseButtons();
     view.window->invoke_reset_pressed_input();
     ResetPointerMotion();
+    view.smart_game_mouse.Reset();
 #if defined(__APPLE__)
-    view.game_mode_enabled_at = std::chrono::steady_clock::now();
-    view.game_mouse_activated_at = {};
-    view.game_cursor_hidden_at = {};
+    view.direct_scanout_policy.OnGameModeEnabled(std::chrono::steady_clock::now());
 #endif
     view.window->set_game_mode_enabled(true);
+    SyncSmartGameMouse(view);
     view.SyncPresentationModes();
   });
   stream->on_capture_game_mouse([this, &view](float x, float y) {
@@ -4314,22 +4349,11 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     // Capture begins over the actual video, even with custom desktop pointer gain.
     if (!MapRemotePointer(*view.session, x, y, false)) return;
     FlushPointerMove();
-    if (!view.window->window().set_relative_mouse_capture(true)) {
+    if (!EnterGameMouseLock(view)) {
       EndGameMouse(view);
       view.ShowDropError(UiText(localization::Literal(
           "无法捕获游戏鼠标", localization_language_index_)));
-      return;
     }
-    view.game_motion = {};
-    view.next_game_mouse_send = {};
-#if defined(__APPLE__)
-    view.game_mouse_activated_at = std::chrono::steady_clock::now();
-    view.game_cursor_hidden_at = {};
-    view.raw_mouse.Start();
-#endif
-    view.window->set_game_mouse_active(true);
-    view.SyncPresentationModes();
-    UpdateRelativeMouseTimer();
   });
 #endif
   stream->on_pointer_left_video([&view] {
@@ -4579,6 +4603,10 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       std::lock_guard lock(props->video_settings_mutex_);
       if (!props->video_settings_supported_) return;
       action.vs.request_id = props->video_settings_.request_id + 1;
+      action.vs.chroma_444 =
+          props->true_color_444_requested_ &&
+          props->local_hevc_444_decode_supported_ &&
+          props->remote_hevc_444_encode_supported_;
       const auto message = action.to_json();
       if (MiniRtcSendReliableDataFrame(props->peer_, message.data(), message.size(),
                                 props->control_data_label_.c_str()) != 0)
@@ -4587,6 +4615,80 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       props->video_settings_pending_ = true;
       props->video_settings_failed_ = false;
       props->video_settings_request_tick_ = SDL_GetTicks();
+    }
+  });
+  stream->on_toggle_true_color_444([this, &view](bool enabled) {
+    const auto& props = view.session;
+    if (!props || props->closing_) return;
+    const bool saved = remote_display_settings_.RememberTrueColor444(
+        props->device_preference_key_, enabled);
+    std::string message;
+    {
+      std::lock_guard lock(props->video_settings_mutex_);
+      props->true_color_444_save_failed_ = !saved;
+      if (!saved) {
+        view.window->set_true_color_444_enabled(props->true_color_444_requested_);
+        return;
+      }
+      props->true_color_444_requested_ = enabled;
+      if (!enabled) {
+        props->true_color_444_fallback_ = false;
+      }
+      const bool both_supported =
+          props->local_hevc_444_decode_supported_ &&
+          props->remote_hevc_444_encode_supported_;
+      if (!props->peer_ ||
+          props->connection_status_.load() != MiniRtcConnectionConnected ||
+          !props->video_settings_supported_ || !both_supported) {
+        if (!enabled) props->true_color_444_active_ = false;
+        return;
+      }
+      RemoteAction action{};
+      action.type = ControlType::video_settings;
+      action.vs = props->video_settings_;
+      action.vs.request_id = props->video_settings_.request_id + 1;
+      action.vs.chroma_444 = enabled;
+      message = action.to_json();
+      if (message.empty()) return;
+      if (MiniRtcSendReliableDataFrame(props->peer_, message.data(), message.size(),
+                                       props->control_data_label_.c_str()) != 0) {
+        props->video_settings_failed_ = true;
+        return;
+      }
+      props->video_settings_ = action.vs;
+      props->video_settings_pending_ = true;
+      props->video_settings_failed_ = false;
+      props->video_settings_request_tick_ = SDL_GetTicks();
+    }
+  });
+  stream->on_toggle_auto_match_resolution([this, &view](bool enabled) {
+    const auto& props = view.session;
+    if (!props || props->closing_ || props->view_only_.load()) return;
+    const bool saved = remote_display_settings_.RememberAutoMatchResolution(
+        props->device_preference_key_, enabled);
+    bool should_send = false;
+    {
+      std::lock_guard lock(props->display_resolution_mutex_);
+      props->auto_match_resolution_save_failed_ = !saved;
+      if (!saved) {
+        view.window->set_auto_match_resolution_enabled(
+            props->auto_match_resolution_enabled_);
+        return;
+      }
+      props->auto_match_resolution_enabled_ = enabled;
+      props->auto_match_resolution_initial_sent_ = true;
+      props->auto_match_resolution_failed_ = false;
+      props->auto_match_resolution_reason_.clear();
+      should_send =
+          props->connection_status_.load() == MiniRtcConnectionConnected &&
+          props->auto_match_resolution_supported_;
+      if (!enabled && !should_send) {
+        props->auto_match_resolution_active_ = false;
+        props->auto_match_resolution_mode_ = AutoMatchResolutionMode::off;
+      }
+    }
+    if (should_send) {
+      SendAutoMatchResolution(view, enabled);
     }
   });
   stream->on_change_remote_resolution([this, &view](int index) {
@@ -4947,6 +5049,12 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     }
     const auto mouse_button = static_cast<int>(button);
     const bool relative = view.window->get_game_mouse_active();
+#if defined(__APPLE__)
+    if (!relative && view.window->get_fullscreen_enabled() &&
+        y <= MainDirectScanoutPolicy::kTopWakeGuardPoints) {
+      view.SyncPresentationModes();
+    }
+#endif
     const bool accepted = AcceptStreamInput(view);
 #ifndef __OHOS__
     const auto drag_position = view.sensitivity_capture == StreamView::SensitivityCapture::Active
@@ -7341,6 +7449,7 @@ void GuiApplication::SyncStreamCursor(StreamView& view) {
     }
     SyncWindowCursor(window, display.native_cursor_window, bitmap.get(), id);
   }
+  SyncSmartGameMouse(view);
   SyncGameCursorPosition(view);
   view.SyncPresentationModes();
 }
@@ -7349,7 +7458,8 @@ void GuiApplication::SyncGameCursorPosition(StreamView& view) {
   auto& stream = view.window;
   const auto& props = view.session;
   std::optional<VideoPoint> game_cursor;
-  if (stream->get_game_mouse_active()) {
+  if (stream->get_game_mouse_active() &&
+      config_center_->IsGameMouseAlwaysLockEnabled()) {
     const auto status = props->connection_status_.load();
     std::lock_guard lock(props->remote_cursor_state_mutex_);
     const bool remote_cursor_active =
@@ -8366,11 +8476,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
       status == MiniRtcConnectionConnected;
   stream->set_game_mouse_available(game_mouse_available);
   if (stream->get_game_mode_enabled()) {
-    if (game_mouse_available && focus_on_stream_window_ && ui_->input_display < 0 &&
-        controlled_remote_id_ == props->remote_id_ && !stream->get_local_input_active())
-      FlushGameMouseMotion(view);
-    else
-      EndGameMouse(view);
+    SyncSmartGameMouse(view);
   }
   if (view.sensitivity_capture == StreamView::SensitivityCapture::Active) {
     if (visible && focus_on_stream_window_ && ui_->input_display < 0 && controlled_remote_id_ == props->remote_id_ &&
@@ -8534,10 +8640,40 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     stream->set_frame_rate_index(int(std::find(kVideoFrameRates.begin(), kVideoFrameRates.end(),
         props->video_settings_.frame_rate) - kVideoFrameRates.begin()));
     stream->set_adaptation_policy_index(props->video_settings_.preference);
+    const bool local_444 = props->local_hevc_444_decode_supported_;
+    const bool remote_444 = props->remote_hevc_444_encode_supported_;
+    const bool tc_available = connected && props->video_settings_supported_ &&
+                              local_444 && remote_444;
+    stream->set_true_color_444_available(tc_available);
+    stream->set_true_color_444_enabled(
+        tc_available ? props->true_color_444_requested_ : false);
+    const int lang = localization_language_index_;
+    std::string tc_feedback;
+    if (props->true_color_444_save_failed_) {
+      tc_feedback = localization::Literal("保存失败，请重试", lang);
+    } else if (!connected || !props->video_settings_supported_) {
+      tc_feedback = "";
+    } else if (!local_444 && !remote_444) {
+      tc_feedback = localization::Literal(
+          "需要双端支持 H.265 4:4:4 硬件编解码，暂保持 4:2:0。", lang);
+    } else if (!local_444) {
+      tc_feedback = localization::Literal(
+          "本机不支持 H.265 4:4:4 硬件解码，保持 4:2:0。", lang);
+    } else if (!remote_444) {
+      tc_feedback = localization::Literal(
+          "被控端不支持 H.265 4:4:4 硬件编码，保持 4:2:0。", lang);
+    } else if (props->true_color_444_fallback_) {
+      tc_feedback = localization::Literal(
+          "当前编码未启用 H.265 4:4:4，已回退 4:2:0。", lang);
+    } else if (props->true_color_444_active_) {
+      tc_feedback = localization::Literal("已启用 H.265 4:4:4 真彩输出。", lang);
+    }
+    stream->set_true_color_444_feedback(UiText(tc_feedback));
   }
   view.ObserveWindowState();
   stream->set_stats_visible(props->net_traffic_stats_button_pressed_);
 
+  bool trigger_initial_auto_match = false;
   {
     std::lock_guard lock(props->display_resolution_mutex_);
     auto& state = props->display_resolution_;
@@ -8567,6 +8703,48 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     stream->set_remote_resolution_index(selected);
     stream->set_remote_resolution_feedback(UiText(
         state.failed ? localization::video_settings_failed[localization_language_index_] : ""));
+
+    const bool auto_match_available =
+        connected && !props->view_only_.load() &&
+        props->auto_match_resolution_supported_ &&
+        !props->auto_match_resolution_pending_;
+    stream->set_auto_match_resolution_available(auto_match_available);
+    stream->set_auto_match_resolution_enabled(
+        props->auto_match_resolution_enabled_);
+    const int lang = localization_language_index_;
+    std::string amr_feedback;
+    if (props->auto_match_resolution_save_failed_) {
+      amr_feedback = localization::Literal("保存失败，请重试", lang);
+    } else if (connected && host_info_received &&
+               !props->auto_match_resolution_supported_) {
+      amr_feedback = localization::Literal(
+          "当前被控端版本不支持自动匹配分辨率。", lang);
+    } else if (props->auto_match_resolution_failed_) {
+      amr_feedback = localization::Literal(
+          "未能切换到本机分辨率，已保留当前分辨率。", lang);
+    } else if (props->auto_match_resolution_active_ &&
+               props->auto_match_resolution_mode_ ==
+                   AutoMatchResolutionMode::virtual_display) {
+      amr_feedback = localization::Literal(
+          "已通过虚拟屏匹配本机分辨率，断开后自动恢复。", lang);
+    } else {
+      amr_feedback = localization::Literal(
+          "物理屏不支持时按需使用虚拟屏，断开自动恢复。", lang);
+    }
+    stream->set_auto_match_resolution_feedback(UiText(amr_feedback));
+
+    if (connected && !props->view_only_.load() && !props->wall_managed_.load() &&
+        !props->remote_app_only_.load() &&
+        props->auto_match_resolution_supported_ &&
+        props->auto_match_resolution_enabled_ &&
+        !props->auto_match_resolution_initial_sent_ &&
+        view.position_attempts == 0) {
+      props->auto_match_resolution_initial_sent_ = true;
+      trigger_initial_auto_match = true;
+    }
+  }
+  if (trigger_initial_auto_match) {
+    SendAutoMatchResolution(view, true);
   }
 
   SyncStreamCursor(view);
@@ -8663,6 +8841,16 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     stream->set_stats_target_fps(UiText(view.confirmed_frame_rate ? std::to_string(*view.confirmed_frame_rate) : "—"));
   }
   const auto now = std::chrono::steady_clock::now();
+#if defined(__APPLE__)
+  // Drain asynchronously presented Metal frame counts at 4 Hz so Display FPS
+  // stays exact while avoiding per-frame AppKit main-thread wakeups.
+  if (connected && visible && props->streaming_ &&
+      (view.last_metal_stats_sync == std::chrono::steady_clock::time_point{} ||
+       now - view.last_metal_stats_sync >= 250ms)) {
+    view.last_metal_stats_sync = now;
+    SyncStreamVideoFrame(view, std::nullopt);
+  }
+#endif
   const int game_hud_style =
       ConfigCenter::NormalizeGameModeHudStyle(stream->get_game_hud_style());
   const bool game_hud_enabled =
@@ -11418,14 +11606,229 @@ void GuiApplication::SyncPointerShift(bool shift) {
   }
 }
 
+void GuiApplication::SendAutoMatchResolution(StreamView& view, bool enabled) {
+  const auto& props = view.session;
+  if (!props || !props->peer_ || props->closing_ || props->view_only_.load() ||
+      props->connection_status_.load() != MiniRtcConnectionConnected) {
+    return;
+  }
+  DisplayResolution target{};
+  if (enabled) {
+    const SDL_DisplayID display =
+        window_work_area::DisplayOf(view.window->window());
+    if (const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(display)) {
+      target = ComputeLocalMatchResolution(mode->w, mode->h,
+                                           mode->pixel_density);
+    }
+    if (!ValidDisplayResolution(target)) {
+      std::lock_guard lock(props->display_resolution_mutex_);
+      props->auto_match_resolution_failed_ = true;
+      props->auto_match_resolution_reason_ = "local_display_unavailable";
+      return;
+    }
+  }
+  RemoteAction action{};
+  action.type = ControlType::auto_match_resolution_command;
+  action.amr = {};
+  action.amr.enabled = enabled;
+  action.amr.target_width = target.width;
+  action.amr.target_height = target.height;
+  action.amr.allow_virtual_display = enabled;
+  {
+    std::lock_guard lock(props->display_resolution_mutex_);
+    if (!props->auto_match_resolution_supported_) return;
+    if (++props->auto_match_resolution_request_id_ == 0) {
+      ++props->auto_match_resolution_request_id_;
+    }
+    action.amr.request_id = props->auto_match_resolution_request_id_;
+    props->auto_match_resolution_pending_ = true;
+    props->auto_match_resolution_failed_ = false;
+    props->auto_match_resolution_reason_.clear();
+  }
+  const auto message = action.to_json();
+  if (message.empty()) return;
+  const int ret = MiniRtcSendReliableDataFrame(
+      props->peer_, message.data(), message.size(),
+      props->control_data_label_.c_str());
+  if (ret != 0) {
+    LOG_WARN("Auto-match resolution command send failed, ret={}", ret);
+    std::lock_guard lock(props->display_resolution_mutex_);
+    if (props->auto_match_resolution_request_id_ == action.amr.request_id) {
+      props->auto_match_resolution_pending_ = false;
+      props->auto_match_resolution_failed_ = true;
+    }
+  }
+}
+
+bool GuiApplication::EnterGameMouseLock(StreamView& view) {
+#ifndef __OHOS__
+  if (view.window->get_game_mouse_active()) return true;
+  if (!view.window->window().set_relative_mouse_capture(true)) {
+    return false;
+  }
+  view.game_motion = {};
+  view.next_game_mouse_send = {};
+#if defined(__APPLE__)
+  view.raw_mouse.Start();
+#endif
+  view.window->set_game_mouse_active(true);
+  SyncGameCursorPosition(view);
+  view.SyncPresentationModes();
+  UpdateRelativeMouseTimer();
+  return true;
+#else
+  (void)view;
+  return false;
+#endif
+}
+
+void GuiApplication::ReleaseGameMouseLock(StreamView& view, bool align_pointer) {
+  view.next_game_mouse_send = {};
+  view.game_motion = {};
+#if defined(__APPLE__)
+  view.raw_mouse.Stop();
+#endif
+  if (!view.window->get_game_mouse_active()) return;
+  if (!ui_->pressed_mouse_buttons.empty() &&
+      controlled_remote_id_ == view.session->remote_id_ &&
+      ui_->gallery_control_id.empty()) {
+    ReleasePressedMouseButtons(true);
+  }
+  view.window->set_game_mouse_active(false);
+  view.window->set_game_cursor_x(-1);
+#ifndef __OHOS__
+  view.window->window().set_relative_mouse_capture(false);
+#endif
+  if (align_pointer) {
+    const auto& props = view.session;
+    std::optional<VideoPoint> remote_cursor;
+    {
+      std::lock_guard lock(props->remote_cursor_state_mutex_);
+      if (props->connection_status_.load() == MiniRtcConnectionConnected &&
+          props->remote_cursor_state_received_) {
+        const auto& cursor = props->remote_cursor_state_;
+        if (cursor.position_valid &&
+            cursor.display_id == props->selected_display_.load()) {
+          remote_cursor = VideoPoint{
+              std::clamp(cursor.x + cursor.visual_offset_x, 0.0f, 1.0f),
+              std::clamp(cursor.y + cursor.visual_offset_y, 0.0f, 1.0f)};
+        }
+      }
+    }
+    if (remote_cursor) {
+      int video_w = 0;
+      int video_h = 0;
+      {
+        std::lock_guard lock(props->video_frame_mutex_);
+        video_w = props->video_width_;
+        video_h = props->video_height_;
+      }
+      if (video_w > 0 && video_h > 0) {
+        const float area_w = view.window->get_video_area_width();
+        const float area_h = view.window->get_video_area_height();
+        const float scale = (std::min)(area_w / video_w, area_h / video_h);
+        if (scale > 0.0f) {
+          const float local_x =
+              area_w * 0.5f + (remote_cursor->x - 0.5f) * video_w * scale;
+          const float local_y =
+              area_h * 0.5f + (remote_cursor->y - 0.5f) * video_h * scale;
+          PlaceStreamControlPointer(
+              view.window->window(), local_x,
+              view.window->get_video_area_top() + local_y);
+        }
+      }
+    }
+  }
+  view.SyncNativeCursor();
+  view.SyncPresentationModes();
+#ifndef __OHOS__
+  UpdateRelativeMouseTimer();
+#endif
+}
+
+void GuiApplication::SyncSmartGameMouse(StreamView& view) {
+#ifndef __OHOS__
+  auto& stream = view.window;
+  if (!stream->get_game_mode_enabled()) {
+    view.smart_game_mouse.Reset();
+    return;
+  }
+  if (view.game_exit_requested) {
+    EndGameMouse(view);
+    return;
+  }
+  const auto& props = view.session;
+  const bool game_mouse_available =
+      view.Visible() && props->relative_mouse_supported_ &&
+      props->control_mouse_ && !props->view_only_ &&
+      props->connection_status_.load() == MiniRtcConnectionConnected;
+  if (!game_mouse_available) {
+    EndGameMouse(view);
+    return;
+  }
+  const bool always_lock = config_center_->IsGameMouseAlwaysLockEnabled();
+  const bool eligible =
+      focus_on_stream_window_ && ui_->input_display < 0 &&
+      controlled_remote_id_ == props->remote_id_ &&
+      ui_->gallery_control_id.empty() && !stream->get_local_input_active() &&
+      !stream->get_fullscreen_transitioning();
+  if (always_lock) {
+    view.smart_game_mouse.Reset();
+    if (!eligible) {
+      EndGameMouse(view);
+    } else if (stream->get_game_mouse_active()) {
+      FlushGameMouseMotion(view);
+    }
+    return;
+  }
+
+  SmartGameCursorVisibility cursor_visibility =
+      SmartGameCursorVisibility::Unknown;
+  {
+    std::lock_guard lock(props->remote_cursor_state_mutex_);
+    cursor_visibility = ClassifySmartGameCursor(
+        props->remote_cursor_state_received_, props->remote_cursor_state_);
+  }
+  const auto now = std::chrono::steady_clock::now();
+  bool pointer_in_video =
+      stream->get_remote_cursor_over_frame() &&
+      !stream->get_control_overlay_active();
+#if defined(__APPLE__)
+  if (view.direct_scanout_policy.IsTopWakeActive(now)) {
+    pointer_in_video = false;
+  }
+#endif
+  SmartGameMouseInput sm_in{};
+  sm_in.game_mode_enabled = true;
+  sm_in.always_lock = false;
+  sm_in.eligible = eligible;
+  sm_in.pointer_in_video = pointer_in_video;
+  sm_in.currently_locked = stream->get_game_mouse_active();
+  sm_in.cursor = cursor_visibility;
+
+  const auto action = view.smart_game_mouse.Update(sm_in, now);
+  if (action == SmartGameMouseAction::EnterRelativeLock) {
+    FlushPointerMove();
+    if (!EnterGameMouseLock(view)) {
+      LOG_WARN("Smart game mouse could not acquire relative capture; staying on hardware cursor");
+    }
+  } else if (action == SmartGameMouseAction::ReleaseToHardware) {
+    ReleaseGameMouseLock(view, /*align_pointer=*/eligible);
+  } else if (stream->get_game_mouse_active()) {
+    FlushGameMouseMotion(view);
+  }
+#else
+  (void)view;
+#endif
+}
+
 void GuiApplication::EndGameMouse(StreamView& view) {
   if (!view.window->get_game_mode_enabled()) return;
   view.game_exit_requested = false;
+  view.smart_game_mouse.Reset();
   view.next_game_mouse_send = {};
 #if defined(__APPLE__)
-  view.game_mode_enabled_at = {};
-  view.game_mouse_activated_at = {};
-  view.game_cursor_hidden_at = {};
+  view.direct_scanout_policy.OnGameModeDisabled();
   view.raw_mouse.Stop();
 #endif
   view.window->set_game_mode_enabled(false);
@@ -11433,11 +11836,13 @@ void GuiApplication::EndGameMouse(StreamView& view) {
     if (controlled_remote_id_ == view.session->remote_id_ && ui_->gallery_control_id.empty())
       ReleasePressedMouseButtons(true);
     view.window->set_game_mouse_active(false);
+    view.window->set_game_cursor_x(-1);
 #ifndef __OHOS__
     view.window->window().set_relative_mouse_capture(false);
 #endif
   }
   view.window->invoke_reset_pressed_input();
+  view.SyncNativeCursor();
   view.SyncPresentationModes();
   if (!view.session->net_traffic_stats_button_pressed_) {
     view.presenter.UpdateDirectScanoutStatsOverlay({});
@@ -11491,8 +11896,11 @@ void GuiApplication::PollRelativeMouseMotion() {
           controlled_remote_id_ == props->remote_id_ &&
           !view.window->get_local_input_active()) {
         FlushGameMouseMotion(view, true);
-      } else {
+      } else if (!game_mouse_available ||
+                 config_center_->IsGameMouseAlwaysLockEnabled()) {
         EndGameMouse(view);
+      } else {
+        ReleaseGameMouseLock(view, false);
       }
     }
     if (view.sensitivity_capture == StreamView::SensitivityCapture::Active) {
@@ -12005,7 +12413,14 @@ void GuiApplication::ReleasePressedInput(bool preserve_local_ui) {
 #ifndef __OHOS__
   if (view) view->file_drag.reset();
 #endif
-  if (view && ui_->gallery_control_id.empty()) EndGameMouse(*view);
+  if (view && ui_->gallery_control_id.empty()) {
+    if (preserve_local_ui && view->window->get_game_mode_enabled() &&
+        !config_center_->IsGameMouseAlwaysLockEnabled()) {
+      ReleaseGameMouseLock(*view, false);
+    } else {
+      EndGameMouse(*view);
+    }
+  }
   ReleasePressedMouseButtons();
   if (view && ui_->gallery_control_id.empty()) {
     if (preserve_local_ui) view->window->invoke_reset_pressed_input();

@@ -115,7 +115,8 @@ IceTransportController::IceTransportController(
     MiniRtcVideoContentType video_content_type,
     MiniRtcVideoDegradationPreference video_degradation_preference,
     StartingBitrates starting_bitrates, bool disable_receiver_padding_probing,
-    bool desktop_realtime_rate_control)
+    bool desktop_realtime_rate_control,
+    MiniRtcVideoChromaFormat video_chroma_format)
     : clock_(clock),
       ice_agent_(ice_agent),
       enable_srtp_(enable_srtp),
@@ -138,6 +139,10 @@ IceTransportController::IceTransportController(
     media_config_.max_bitrate = kMaxScreenEncoderBitrateBps;
   media_config_.video_degradation_preference =
       video_degradation_preference;
+  media_config_.video_chroma_format =
+      video_chroma_format <= MiniRtcVideoChroma444
+          ? video_chroma_format
+          : static_cast<MiniRtcVideoChromaFormat>(MiniRtcVideoChroma420);
 }
 
 IceTransportController::~IceTransportController() {
@@ -4078,6 +4083,214 @@ int IceTransportController::UpdateVideoSettings(
   });
   // PostTask may reject during shutdown. Drop our promise reference so a
   // discarded task yields broken_promise rather than waiting forever.
+  completion.reset();
+  try {
+    return result.get();
+  } catch (const std::future_error&) {
+    return -1;
+  }
+}
+
+int IceTransportController::UpdateVideoChromaFormat(
+    MiniRtcVideoChromaFormat chroma_format) {
+  if (chroma_format > MiniRtcVideoChroma444) return -1;
+  if (!is_running_.load() || !task_queue_encode_) return -1;
+  const bool want_444 = (chroma_format == MiniRtcVideoChroma444);
+  if (!want_444) {
+    std::shared_lock lock(stream_senders_mutex_);
+    bool any_active_444 = false;
+    for (const auto& [_, context] : stream_senders_) {
+      if (context && context->type == StreamType::kVideo && context->codec &&
+          context->codec->IsVideoChroma444Active()) {
+        any_active_444 = true;
+        break;
+      }
+    }
+    if (media_config_.video_chroma_format == MiniRtcVideoChroma420 &&
+        !any_active_444) {
+      return 0;
+    }
+  }
+  auto completion = std::make_shared<std::promise<int>>();
+  auto result = completion->get_future();
+  std::weak_ptr<IceTransportController> weak = shared_from_this();
+  task_queue_encode_->PostTask([weak, chroma_format, want_444, completion] {
+    auto self = weak.lock();
+    if (!self || !self->is_running_.load()) {
+      completion->set_value(-1);
+      return;
+    }
+    struct PreparedEncoder {
+      std::string name;
+      std::shared_ptr<StreamContext> context;
+      std::shared_ptr<MediaCodec> previous;
+      MediaCodecConfig config;
+      std::shared_ptr<MediaCodec> codec;
+      bool speed_priority = false;
+    };
+    std::vector<PreparedEncoder> encoders;
+    std::vector<std::shared_ptr<MediaCodec>> retired_encoders;
+    std::unique_lock lock(self->stream_senders_mutex_);
+    const bool rebuild_hevc =
+        self->video_codec_configured_ &&
+        self->video_codec_type_ == VideoCodecType::H265 &&
+        self->video_codec_hardware_;
+    if (!rebuild_hevc) {
+      self->media_config_.video_chroma_format = MiniRtcVideoChroma420;
+      if (want_444) {
+        LOG_WARN(
+            "Live video chroma 4:4:4 rejected on non-HEVC/SW session; keeping "
+            "4:2:0");
+        completion->set_value(-1);
+      } else {
+        completion->set_value(0);
+      }
+      return;
+    }
+    bool all_already_match = true;
+    const auto current_config = self->media_config_;
+    for (auto& [name, context] : self->stream_senders_) {
+      if (!context || context->type != StreamType::kVideo || !context->codec) {
+        continue;
+      }
+      if (context->codec->IsVideoChroma444Active() != want_444) {
+        all_already_match = false;
+      }
+      auto config = current_config;
+      config.video_chroma_format = chroma_format;
+      config.init_width = context->target_width.value_or(
+          context->source_width > 0 ? context->source_width : config.init_width);
+      config.init_height = context->target_height.value_or(
+          context->source_height > 0 ? context->source_height : config.init_height);
+      config.init_bitrate = context->desired_target_bitrate.value_or(
+          context->applied_target_bitrate.value_or(MINIRTC_INIT_BITRATE));
+      config.average_bitrate = config.init_bitrate;
+      if (self->resolution_adapter_) {
+        const int ceiling = self->resolution_adapter_->MaxMediaBitrate(
+            config.init_width, config.init_height);
+        config.init_bitrate = config.average_bitrate =
+            (std::min)(config.init_bitrate, ceiling);
+      }
+      encoders.push_back({name, context, context->codec, config, nullptr, false});
+    }
+    if (!encoders.empty() && all_already_match &&
+        self->media_config_.video_chroma_format == chroma_format) {
+      completion->set_value(0);
+      return;
+    }
+    lock.unlock();
+
+    if (encoders.empty()) {
+      const bool hw_444_ready =
+          !want_444 ||
+          VideoEncoderFactory::CheckIsHevc444HardwareEncodeSupported();
+      lock.lock();
+      if (!self->is_running_.load()) {
+        completion->set_value(-1);
+        return;
+      }
+      if (want_444 && !hw_444_ready) {
+        self->media_config_.video_chroma_format = MiniRtcVideoChroma420;
+        LOG_WARN(
+            "Live video chroma 4:4:4 unavailable before first frame; keeping "
+            "4:2:0");
+        completion->set_value(-1);
+        return;
+      }
+      self->media_config_.video_chroma_format = chroma_format;
+      LOG_INFO("Video chroma preference updated to {} before encoder start",
+               want_444 ? "4:4:4" : "4:2:0");
+      completion->set_value(0);
+      return;
+    }
+
+    bool any_active_444 = false;
+    for (auto& prepared : encoders) {
+      prepared.codec = VideoEncoderFactory::CreateInitializedVideoEncoder(
+          self->clock_, prepared.config, self->video_codec_hardware_,
+          self->video_codec_type_);
+      if (!prepared.codec) {
+        LOG_ERROR("Live video chroma switch: encoder creation failed for [{}]",
+                  prepared.name);
+        encoders.clear();
+        completion->set_value(-1);
+        return;
+      }
+      if (prepared.codec->IsVideoChroma444Active()) {
+        any_active_444 = true;
+      }
+      prepared.speed_priority =
+          (prepared.config.video_degradation_preference ==
+               MiniRtcVideoDegradationPreferenceMaintainFrameRate ||
+           (prepared.config.video_degradation_preference ==
+                MiniRtcVideoDegradationPreferenceBalanced &&
+            prepared.config.video_content_type ==
+                MiniRtcVideoContentTypeScreenContent)) &&
+          prepared.codec->SupportsDynamicEncodingSpeedPriority() &&
+          prepared.codec->SetPrioritizeEncodingSpeedOverQuality(true) == 0;
+    }
+
+    if (want_444 && !any_active_444) {
+      // No rebuilt encoder actually activated HEVC 4:4:4 (e.g., WMF/AMF or
+      // NVENC fallback to 4:2:0). Keep the running 4:2:0 encoders untouched so
+      // capture stays on NV12 zero-copy without triggering CPU readback.
+      {
+        std::unique_lock relock(self->stream_senders_mutex_);
+        self->media_config_.video_chroma_format = MiniRtcVideoChroma420;
+      }
+      encoders.clear();
+      LOG_WARN(
+          "Live video chroma 4:4:4 fell back to 4:2:0 in hardware encoder; "
+          "keeping active 4:2:0 session");
+      completion->set_value(-1);
+      return;
+    }
+
+    lock.lock();
+    if (!self->is_running_.load()) {
+      lock.unlock();
+      encoders.clear();
+      completion->set_value(-1);
+      return;
+    }
+    for (const auto& prepared : encoders) {
+      const auto it = self->stream_senders_.find(prepared.name);
+      if (it == self->stream_senders_.end() || it->second != prepared.context ||
+          it->second->codec != prepared.previous) {
+        lock.unlock();
+        encoders.clear();
+        completion->set_value(-1);
+        return;
+      }
+    }
+    self->media_config_.video_chroma_format = chroma_format;
+    std::vector<StreamContext::PendingEncodeFrame> discarded_pending_frames;
+    for (auto& prepared : encoders) {
+      auto& context = prepared.context;
+      retired_encoders.push_back(std::move(context->codec));
+      context->codec = std::move(prepared.codec);
+      context->encoder_limits = context->codec->GetEncoderResolutionLimits();
+      context->encoding_speed_priority_enabled = prepared.speed_priority;
+      ++context->video_settings_generation;
+      if (context->pending_encode_frame.has_value()) {
+        discarded_pending_frames.push_back(
+            std::move(*context->pending_encode_frame));
+        context->pending_encode_frame.reset();
+      }
+      context->video_rate_control.Reset();
+      context->bitrate_update_queued = false;
+      context->bitrate_retry_after_ms = 0;
+      context->last_static_detail_refresh_ms = -1;
+      self->FullIntraRequest(prepared.name);
+    }
+    lock.unlock();
+    encoders.clear();
+    retired_encoders.clear();
+    discarded_pending_frames.clear();
+    LOG_INFO("Live video chroma format switched to {}",
+             want_444 ? "4:4:4" : "4:2:0");
+    completion->set_value(0);
+  });
   completion.reset();
   try {
     return result.get();

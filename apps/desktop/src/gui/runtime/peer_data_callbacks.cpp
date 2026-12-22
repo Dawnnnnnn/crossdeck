@@ -405,6 +405,37 @@ void PeerEventHandler::OnReceiveDataBuffer(
       runtime->QueueDisplayResolutionChange(remote_id, handler, remote_action.resolution_change);
     return;
   }
+  if (remote_action.type == ControlType::auto_match_resolution_command) {
+    if (!viewer && (source_id == runtime->control_data_label_ ||
+                    source_id == kWebControlStream)) {
+      runtime->QueueAutoMatchResolutionCommand(remote_id, handler,
+                                               remote_action.amr);
+    }
+    return;
+  }
+  if (remote_action.type == ControlType::auto_match_resolution_status) {
+    if (auto props = runtime->FindRemoteSession(remote_id);
+        props && source_id == props->control_data_label_ && !props->closing_ &&
+        props->connection_status_ == MiniRtcConnectionConnected) {
+      std::lock_guard lock(props->display_resolution_mutex_);
+      const auto& status = remote_action.amrs;
+      if (status.request_id != 0 &&
+          props->auto_match_resolution_request_id_ != 0 &&
+          status.request_id != props->auto_match_resolution_request_id_) {
+        return;
+      }
+      props->auto_match_resolution_pending_ = false;
+      props->auto_match_resolution_active_ = status.active;
+      props->auto_match_resolution_mode_ = status.mode;
+      props->auto_match_resolution_failed_ = status.failed;
+      props->auto_match_resolution_reason_ = status.reason;
+      LOG_INFO("Auto-match resolution status: request={} supported={} active={} mode={} applied={}x{} failed={} reason={}",
+               status.request_id, status.supported, status.active,
+               static_cast<int>(status.mode), status.applied_width,
+               status.applied_height, status.failed, status.reason);
+    }
+    return;
+  }
   if (remote_action.type == ControlType::video_codec_status) {
     if (auto props = runtime->FindRemoteSession(remote_id);
         props && source_id == props->control_data_label_ &&
@@ -444,10 +475,17 @@ void PeerEventHandler::OnReceiveDataBuffer(
       if (remote_action.vs.accepted) {
         props->video_settings_ = remote_action.vs;
         props->applied_video_settings_ = remote_action.vs;
+        props->true_color_444_active_ = remote_action.vs.chroma_444;
+        props->true_color_444_fallback_ =
+            props->true_color_444_requested_ &&
+            props->local_hevc_444_decode_supported_ &&
+            props->remote_hevc_444_encode_supported_ &&
+            !remote_action.vs.chroma_444;
       } else {
         const auto request_id = props->video_settings_.request_id;
         props->video_settings_ = props->applied_video_settings_;
         props->video_settings_.request_id = request_id;
+        props->true_color_444_active_ = props->applied_video_settings_.chroma_444;
       }
     }
     return;
@@ -469,12 +507,34 @@ void PeerEventHandler::OnReceiveDataBuffer(
             preview && preview->fps == 15 ? 15 : settings.frame_rate,
             static_cast<MiniRtcVideoDegradationPreference>(
                 settings.preference)) == 0;
-    if (remote_action.vs.accepted)
+    if (remote_action.vs.accepted) {
       runtime->preview_subscriptions_.SetVideoFrameRate(remote_id, settings.frame_rate);
+      MiniRtcVideoCapabilities caps{};
+      caps.struct_size = sizeof(caps);
+      const bool caps_ok = (MiniRtcQueryVideoCapabilities(&caps) == 0);
+      const bool want_444 =
+          settings.chroma_444 && caps_ok && caps.hevc_444_hw_encode &&
+          runtime->params_.hardware_acceleration &&
+          !runtime->UsesHostMirror(remote_id);
+      bool active_444 = false;
+      if (want_444) {
+        active_444 = MiniRtcUpdateVideoChromaFormat(
+                         bound_peer, wire_id.data(), wire_id.size(),
+                         MiniRtcVideoChroma444) == 0;
+      } else {
+        MiniRtcUpdateVideoChromaFormat(
+            bound_peer, wire_id.data(), wire_id.size(), MiniRtcVideoChroma420);
+      }
+      runtime->SetControllerTrueColor444(remote_id, active_444);
+      remote_action.vs.chroma_444 = active_444;
+    } else {
+      remote_action.vs.chroma_444 = false;
+    }
     LOG_INFO(
-        "Video settings: source={} request={} quality={} fps={} preference={} accepted={}",
+        "Video settings: source={} request={} quality={} fps={} preference={} chroma_444={} accepted={}",
         source_id, settings.request_id, settings.quality, settings.frame_rate,
-        settings.preference, remote_action.vs.accepted);
+        settings.preference, remote_action.vs.chroma_444,
+        remote_action.vs.accepted);
     remote_action.type = ControlType::video_settings_status;
     const auto message = remote_action.to_json();
     PeerSendReliableDataFrameToPeer(bound_peer, message.data(), message.size(),
@@ -687,6 +747,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
     if (is_client_mode) {
       if (props && source_id == props->control_data_label_) {
         std::lock_guard lock(props->display_resolution_mutex_);
+        props->auto_match_resolution_supported_ =
+            remote_action.i.supports_auto_match_resolution;
         auto& state = props->display_resolution_;
         if (const auto confirmed = state.UpdateDisplays(std::move(remote_action.display_resolutions))) {
           LOG_INFO("Display resolution: request={} confirmed by host information",
@@ -778,6 +840,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
         std::lock_guard lock(props->video_settings_mutex_);
         const bool restore_settings =
             remote_action.i.supports_video_settings && !props->video_settings_supported_;
+        props->remote_hevc_444_encode_supported_ =
+            remote_action.i.supports_hevc_444_encode;
         props->preview_subscription_supported_ =
             remote_action.i.supports_deskhub_preview;
         props->preview_resolution_supported_ =
@@ -789,9 +853,15 @@ void PeerEventHandler::OnReceiveDataBuffer(
               props->device_preference_key_);
           props->video_settings_ = saved.value_or(GuiRuntime::RemoteSession::kDefaultVideoSettings);
           props->video_settings_.request_id = next_id;
+          props->video_settings_.chroma_444 =
+              props->true_color_444_requested_ &&
+              props->local_hevc_444_decode_supported_ &&
+              props->remote_hevc_444_encode_supported_;
           props->initial_video_settings_request_ = next_id;
           props->applied_video_settings_ = GuiRuntime::RemoteSession::kDefaultVideoSettings;
           props->video_settings_save_failed_ = false;
+          props->true_color_444_active_ = false;
+          props->true_color_444_fallback_ = false;
         }
         if (!props->high_frame_rate_supported_) {
           props->video_settings_.frame_rate = std::min(60, props->video_settings_.frame_rate);
@@ -1092,7 +1162,7 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
 InputOutcome GuiRuntime::InjectRemoteMouse(const std::string& remote_id,
                                           RemoteAction remote_action, int display) {
   if (remote_app_.HasActiveHostSession(remote_id) && !remote_action.m.relative) {
-    if (privacy_.Snapshot().input_blocked) {
+    if (privacy_.Snapshot().remote_paused) {
       return InputOutcome::ignored;
     }
     int mapped_display = display;

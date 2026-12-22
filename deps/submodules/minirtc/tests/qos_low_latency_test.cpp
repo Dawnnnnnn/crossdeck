@@ -1,5 +1,6 @@
 #include "audio_jitter_buffer.h"
 #include "congestion_control.h"
+#include "h26x_bitstream.h"
 #include "nack_requester.h"
 #include "native_video_frame.h"
 #include "nvidia_desktop_rate_policy.h"
@@ -1447,17 +1448,18 @@ bool TestNvencDesktopSharpnessAndRatePolicy() {
                  "first 600 ms idle frame arms refinement while keeping H.265 at 60 fps and QP 46");
 
     // Consecutive >= 600 ms idle frames with rotating DXGI slots (0x1001..0x1003)
-    // and small packets (<= 2.5M / 160 = 15,625 B) gently converge 46 -> 30 in -2 steps.
-    const uint32_t expected_qps[] = {44u, 42u, 40u, 38u, 36u, 34u, 32u, 30u, 30u};
+    // and small packets (<= 2.5M / 160 = 15,625 B) gently converge 46 -> 26 in -2 steps.
+    const uint32_t expected_qps[] = {44u, 42u, 40u, 38u, 36u, 34u,
+                                     32u, 30u, 28u, 26u, 26u};
     for (size_t i = 0; i < sizeof(expected_qps) / sizeof(expected_qps[0]); ++i) {
       const uint64_t rotating_slot = 0x1001u + (i % 3u);
       auto dec = step_d3d11(600, rotating_slot, 8'000u, current_qp);
       ok &= Expect(dec.target_fps == 60u && dec.max_delta_qp == expected_qps[i],
-                   "H.265 D3D11 rotating slots at 600 ms must gently refine QP 46 -> 30 without lowering fps");
+                   "H.265 D3D11 rotating slots at 600 ms must gently refine QP 46 -> 26 without lowering fps");
     }
 
     // Resume motion (< 600 ms): immediately resets back to 60 fps and kMotionDeltaQp (46).
-    auto resume_motion = step_d3d11(16, 0x1002, 4'000u, 30u);
+    auto resume_motion = step_d3d11(16, 0x1002, 4'000u, 26u);
     ok &= Expect(resume_motion.target_fps == 60u &&
                      resume_motion.max_delta_qp == kDesktopMotionDeltaQp,
                  "resuming 60 fps motion must immediately revert to kMotionDeltaQp (46)");
@@ -1527,7 +1529,7 @@ bool TestNvencDesktopSharpnessAndRatePolicy() {
     ok &= Expect(hold.max_delta_qp == 38u,
                  "oversized refinement packet must hold current QP without stepping down");
 
-    // H.264 static refinement in MaintainResolution also converges to QP 30.
+    // H.264 static refinement in MaintainResolution also converges to QP 26.
     state.Reset();
     current_qp = kDesktopMotionDeltaQp;
     step_cpu(NvencDesktopCodec::kH264, 0, 0xCCCC, 8'000u,
@@ -1536,14 +1538,226 @@ bool TestNvencDesktopSharpnessAndRatePolicy() {
                              MiniRtcVideoDegradationPreferenceMaintainResolution);
     ok &= Expect(h264_arm.target_fps == 10u && h264_arm.max_delta_qp == 46u,
                  "H.264 first 650 ms static frame arms idle refinement at 10 fps");
-    const uint32_t h264_qps[] = {44u, 42u, 40u, 38u, 36u, 34u, 32u, 30u, 30u};
+    const uint32_t h264_qps[] = {44u, 42u, 40u, 38u, 36u, 34u,
+                                 32u, 30u, 28u, 26u, 26u};
     for (uint32_t expected : h264_qps) {
       auto dec = step_cpu(NvencDesktopCodec::kH264, 650, 0xCCCC, 8'000u,
                           MiniRtcVideoDegradationPreferenceMaintainResolution);
       ok &= Expect(dec.target_fps == 10u && dec.max_delta_qp == expected,
-                   "H.264 static refinement in MaintainResolution must gently converge to QP 30");
+                   "H.264 static refinement in MaintainResolution must gently converge to QP 26");
     }
   }
+
+  return ok;
+}
+
+bool TestNvencMinQpVuiAnd444Policy() {
+  using namespace minirtc;
+  bool ok = true;
+
+  // 1. Desktop MaintainResolution unlocks deeper minQP (12/14/16) for sharp
+  //    text when bandwidth is abundant, while other modes keep 18/20/22.
+  const auto sharp_min = ComputeDesktopMinQp(
+      MiniRtcVideoDegradationPreferenceMaintainResolution, true);
+  ok &= Expect(sharp_min.qp_intra == 12u && sharp_min.qp_inter_p == 14u &&
+                   sharp_min.qp_inter_b == 16u,
+               "desktop MaintainResolution must use minQP 12/14/16");
+
+  const auto balanced_min =
+      ComputeDesktopMinQp(MiniRtcVideoDegradationPreferenceBalanced, true);
+  const auto fps_min = ComputeDesktopMinQp(
+      MiniRtcVideoDegradationPreferenceMaintainFrameRate, true);
+  const auto camera_min = ComputeDesktopMinQp(
+      MiniRtcVideoDegradationPreferenceMaintainResolution, false);
+  ok &= Expect(balanced_min.qp_intra == 18u && balanced_min.qp_inter_p == 20u &&
+                   balanced_min.qp_inter_b == 22u &&
+                   fps_min.qp_intra == 18u && fps_min.qp_inter_p == 20u &&
+                   camera_min.qp_intra == 18u && camera_min.qp_inter_p == 20u,
+               "non-MaintainResolution or realtime video must keep minQP 18/20/22");
+
+  // 2. VUI colorimetry mapping: BT.601 Limited default vs BT.709 Full Range.
+  const auto bt601_lim = ComputeNvencVuiColorSpec(false, false);
+  ok &= Expect(bt601_lim.full_range_flag == 0u &&
+                   bt601_lim.color_primaries == 1u &&
+                   bt601_lim.transfer_characteristics == 1u &&
+                   bt601_lim.matrix_coeffs == 6u,
+               "default VUI must tag BT.601 limited range with BT.709 primaries");
+
+  const auto bt709_full = ComputeNvencVuiColorSpec(true, true);
+  ok &= Expect(bt709_full.full_range_flag == 1u &&
+                   bt709_full.color_primaries == 1u &&
+                   bt709_full.transfer_characteristics == 1u &&
+                   bt709_full.matrix_coeffs == 1u,
+               "BT.709 full-range VUI must tag full_range=1 and matrix=BT709(1)");
+
+  const auto bt709_lim = ComputeNvencVuiColorSpec(false, true);
+  const auto bt601_full = ComputeNvencVuiColorSpec(true, false);
+  ok &= Expect(bt709_lim.full_range_flag == 0u && bt709_lim.matrix_coeffs == 1u &&
+                   bt601_full.full_range_flag == 1u &&
+                   bt601_full.matrix_coeffs == 6u,
+               "mixed range/matrix VUI flags must map independently");
+
+  // 3. HEVC 4:4:4 selection and graceful 4:2:0 fallback matrix.
+  const auto ok_444 = ResolveNvencHevcChromaMode(
+      NvencDesktopCodec::kH265, MiniRtcVideoChroma444, true, true, true);
+  ok &= Expect(ok_444.use_444 && !ok_444.fell_back_to_420 &&
+                   ok_444.chroma_format_idc == 3u,
+               "H.265 + 4:4:4 + D3D11 + YUV444/AYUV caps must enable chromaFormatIDC=3");
+
+  const auto no_yuv444 = ResolveNvencHevcChromaMode(
+      NvencDesktopCodec::kH265, MiniRtcVideoChroma444, true, false, true);
+  const auto no_ayuv = ResolveNvencHevcChromaMode(
+      NvencDesktopCodec::kH265, MiniRtcVideoChroma444, true, true, false);
+  const auto no_d3d11 = ResolveNvencHevcChromaMode(
+      NvencDesktopCodec::kH265, MiniRtcVideoChroma444, false, true, true);
+  const auto h264_req = ResolveNvencHevcChromaMode(
+      NvencDesktopCodec::kH264, MiniRtcVideoChroma444, true, true, true);
+  const auto av1_req = ResolveNvencHevcChromaMode(
+      NvencDesktopCodec::kAv1, MiniRtcVideoChroma444, true, true, true);
+  ok &= Expect(!no_yuv444.use_444 && no_yuv444.fell_back_to_420 &&
+                   no_yuv444.chroma_format_idc == 1u &&
+                   !no_ayuv.use_444 && no_ayuv.fell_back_to_420 &&
+                   !no_d3d11.use_444 && no_d3d11.fell_back_to_420 &&
+                   !h264_req.use_444 && h264_req.fell_back_to_420 &&
+                   !av1_req.use_444 && av1_req.fell_back_to_420,
+               "missing 4:4:4 capability, non-D3D11, or non-HEVC must cleanly fall back to 4:2:0");
+
+  const auto std_420 = ResolveNvencHevcChromaMode(
+      NvencDesktopCodec::kH265, MiniRtcVideoChroma420, true, true, true);
+  ok &= Expect(!std_420.use_444 && !std_420.fell_back_to_420 &&
+                   std_420.chroma_format_idc == 1u,
+               "explicit 4:2:0 request must select chromaFormatIDC=1 without fallback");
+
+  return ok;
+}
+
+bool TestNativeVideoFrameColorAndAyuv444Contract() {
+  using namespace minirtc;
+  bool ok = true;
+
+  // Zero-initialized ABI structs keep backward-compatible defaults.
+  MiniRtcParams params{};
+  MiniRtcConnectionParams conn_params{};
+  MiniRtcVideoCapabilities caps{};
+  caps.struct_size = sizeof(caps);
+  ok &= Expect(params.video_chroma_format == MiniRtcVideoChroma420 &&
+                   conn_params.video_chroma_format == MiniRtcVideoChroma420 &&
+                   !caps.hevc_444_hw_encode && !caps.hevc_444_hw_decode,
+               "zero-initialized C ABI structs must default to 4:2:0 and false caps");
+
+  int ref_count = 1;
+  auto retain_fn = [](void* p) { ++(*static_cast<int*>(p)); };
+  auto release_fn = [](void* p) { --(*static_cast<int*>(p)); };
+  auto copy_fn = [](void*, uint8_t*, size_t) { return 0; };
+
+  int dummy_tex = 1;
+  int dummy_handle = 2;
+
+  // 1. Zero-initialized D3D11 NV12 frame defaults to BT.601 Limited.
+  MiniRtcNativeVideoFrame nv12_default{};
+  nv12_default.struct_size = sizeof(nv12_default);
+  nv12_default.type = MiniRtcNativeVideoFrameD3D11Nv12;
+  nv12_default.width = 1920;
+  nv12_default.height = 1080;
+  nv12_default.payload.d3d11_nv12.texture = &dummy_tex;
+  nv12_default.payload.d3d11_nv12.shared_handle = &dummy_handle;
+  nv12_default.owner = &ref_count;
+  nv12_default.retain = retain_fn;
+  nv12_default.release = release_fn;
+  nv12_default.copy_to_nv12 = copy_fn;
+  ok &= Expect(GetNativeVideoFrame(&nv12_default) == &nv12_default,
+               "valid D3D11 NV12 descriptor must pass GetNativeVideoFrame");
+  const SdrColor default_color = GetNativeVideoFrameColor(&nv12_default);
+  ok &= Expect(!default_color.bt709 && !default_color.full_range,
+               "zero-initialized native frame must default to BT.601 limited range");
+
+  // 2. BT.709 Full Range D3D11 AYUV 4:4:4 descriptor validation & refcount.
+  MiniRtcNativeVideoFrame ayuv = nv12_default;
+  ayuv.type = MiniRtcNativeVideoFrameD3D11Ayuv444;
+  ayuv.payload.d3d11_ayuv444.texture = &dummy_tex;
+  ayuv.payload.d3d11_ayuv444.shared_handle = &dummy_handle;
+  ayuv.color_matrix = MiniRtcColorMatrixBt709;
+  ayuv.color_range = MiniRtcColorRangeFull;
+  ok &= Expect(GetNativeVideoFrame(&ayuv) == &ayuv,
+               "valid D3D11 AYUV 4:4:4 descriptor must pass GetNativeVideoFrame");
+  {
+    NativeVideoFrameRef ref(&ayuv);
+    ok &= Expect(static_cast<bool>(ref) && ref_count == 2,
+                 "NativeVideoFrameRef must retain D3D11 AYUV 4:4:4 owner");
+    const SdrColor ayuv_color = GetNativeVideoFrameColor(ref.Get());
+    ok &= Expect(ayuv_color.bt709 && ayuv_color.full_range &&
+                     ref.Get()->type == MiniRtcNativeVideoFrameD3D11Ayuv444,
+                 "NativeVideoFrameRef must preserve BT.709 full-range metadata and AYUV type");
+  }
+  ok &= Expect(ref_count == 1,
+               "destroying NativeVideoFrameRef must release D3D11 AYUV owner");
+
+  // Missing handle/texture on AYUV444 must be rejected.
+  MiniRtcNativeVideoFrame bad_ayuv = ayuv;
+  bad_ayuv.payload.d3d11_ayuv444.shared_handle = nullptr;
+  ok &= Expect(GetNativeVideoFrame(&bad_ayuv) == nullptr,
+               "AYUV 4:4:4 descriptor without shared_handle must be rejected");
+
+  // 3. Legacy pre-color-metadata struct_size compatibility (no OOB reads).
+  std::vector<uint8_t> legacy_buf(kMinNativeVideoFrameStructSize, 0);
+  MiniRtcNativeVideoFrame legacy_src = nv12_default;
+  legacy_src.struct_size = kMinNativeVideoFrameStructSize;
+  std::memcpy(legacy_buf.data(), &legacy_src, kMinNativeVideoFrameStructSize);
+  const auto* legacy_ptr =
+      reinterpret_cast<const MiniRtcNativeVideoFrame*>(legacy_buf.data());
+  ok &= Expect(GetNativeVideoFrame(legacy_ptr) == legacy_ptr,
+               "legacy struct_size up to copy_to_nv12 must remain accepted");
+  const SdrColor legacy_color = GetNativeVideoFrameColor(legacy_ptr);
+  ok &= Expect(!legacy_color.bt709 && !legacy_color.full_range,
+               "legacy struct_size must safely default to BT.601 limited without reading past struct_size");
+  {
+    NativeVideoFrameRef legacy_ref(legacy_ptr);
+    ok &= Expect(static_cast<bool>(legacy_ref) && ref_count == 2 &&
+                     legacy_ref.Get()->struct_size == sizeof(MiniRtcNativeVideoFrame) &&
+                     legacy_ref.Get()->color_matrix == MiniRtcColorMatrixBt601 &&
+                     legacy_ref.Get()->color_range == MiniRtcColorRangeLimited,
+                 "NativeVideoFrameRef must safely zero-extend legacy struct_size");
+  }
+  ok &= Expect(ref_count == 1, "legacy NativeVideoFrameRef must release owner");
+
+  return ok;
+}
+
+bool TestHevc444SpsDetection() {
+  using namespace minirtc::h26x;
+  bool ok = true;
+
+  // Exact ITU-T H.265 Main 4:4:4 (RExt, 8-bit, 128x128) SPS used by the
+  // VideoToolbox capability probe.
+  constexpr uint8_t kHevc444Sps[] = {
+      0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0xBE, 0x08,
+      0x00, 0x00, 0x03, 0x00, 0x00, 0x78, 0x90, 0x02, 0x04, 0x04, 0x0B,
+      0x29, 0x72, 0x49, 0x84, 0x4D, 0xC0, 0x40, 0x40, 0x40, 0x20};
+  HevcSpsHeaderInfo info444{};
+  ok &= Expect(ParseHevcSpsNalu(kHevc444Sps, sizeof(kHevc444Sps), &info444) &&
+                   info444.vps_id == 0u && info444.sps_id == 0u &&
+                   info444.chroma_format_idc == 3u &&
+                   IsHevc444SpsNalu(kHevc444Sps, sizeof(kHevc444Sps)),
+               "HEVC RExt 4:4:4 SPS must parse as chroma_format_idc=3");
+
+  // Standard HEVC Main 4:2:0 SPS (sps_id=0 -> '1', chroma_format_idc=1 -> '010',
+  // byte after level_idc = 0b1010_0000 = 0xA0).
+  constexpr uint8_t kHevc420Sps[] = {
+      0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00,
+      0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78, 0xA0, 0x03, 0xC0, 0x80};
+  HevcSpsHeaderInfo info420{};
+  ok &= Expect(ParseHevcSpsNalu(kHevc420Sps, sizeof(kHevc420Sps), &info420) &&
+                   info420.vps_id == 0u && info420.sps_id == 0u &&
+                   info420.chroma_format_idc == 1u &&
+                   !IsHevc444SpsNalu(kHevc420Sps, sizeof(kHevc420Sps)),
+               "HEVC Main 4:2:0 SPS must parse as chroma_format_idc=1");
+
+  // Non-SPS (VPS/PPS) and truncated inputs must safely return false.
+  constexpr uint8_t kVpsNalu[] = {0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF};
+  ok &= Expect(!IsHevc444SpsNalu(kVpsNalu, sizeof(kVpsNalu)) &&
+                   !IsHevc444SpsNalu(kHevc444Sps, 8) &&
+                   !IsHevc444SpsNalu(nullptr, 0),
+               "non-SPS or truncated NALUs must safely return false");
 
   return ok;
 }
@@ -1562,6 +1776,9 @@ int main() {
   ok &= TestRtpSampleTimestampGeneratorSilenceReanchor();
   ok &= TestAudioJitterBufferLowLatencyAndStats();
   ok &= TestNvencDesktopSharpnessAndRatePolicy();
+  ok &= TestNvencMinQpVuiAnd444Policy();
+  ok &= TestNativeVideoFrameColorAndAyuv444Contract();
+  ok &= TestHevc444SpsDetection();
   if (ok) {
     std::cout << "ALL qos_low_latency_test checks passed.\n";
   }

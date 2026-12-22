@@ -342,6 +342,35 @@ ApplyWindowsDisplayResolution(const std::vector<DisplayInfo> &displays,
       }, defer_verification);
 }
 
+inline bool QueryWindowsCurrentResolution(const wchar_t *device, DEVMODEW *out,
+                                          const WindowsResolutionApi &api = {}) {
+  if (!device || !device[0] || !out)
+    return false;
+  DEVMODEW current{};
+  current.dmSize = sizeof(current);
+  if (!api.enumerate(device, ENUM_CURRENT_SETTINGS, &current))
+    return false;
+  *out = current;
+  return ValidDisplayResolution(
+      {int(current.dmPelsWidth), int(current.dmPelsHeight)});
+}
+
+inline bool SupportsWindowsResolutionMode(const wchar_t *device,
+                                          DisplayResolution requested,
+                                          const WindowsResolutionApi &api = {}) {
+  if (!device || !device[0] || !ValidDisplayResolution(requested))
+    return false;
+  DEVMODEW current{};
+  if (!QueryWindowsCurrentResolution(device, &current, api))
+    return false;
+  for (const auto &mode : WindowsResolutionModes(device, current, api)) {
+    if (int(mode.dmPelsWidth) == requested.width &&
+        int(mode.dmPelsHeight) == requested.height)
+      return true;
+  }
+  return false;
+}
+
 } // namespace crossdesk
 
 #endif

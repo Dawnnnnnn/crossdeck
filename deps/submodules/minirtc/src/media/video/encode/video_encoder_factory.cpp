@@ -254,4 +254,12 @@ bool VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
 #endif
 #endif
 }
+
+bool VideoEncoderFactory::CheckIsHevc444HardwareEncodeSupported() {
+#if MINIRTC_HAS_CUDA_ENCODER
+  return CheckIsCudaHevc444EncodeSupported();
+#else
+  return false;
+#endif
+}
 }  // namespace minirtc

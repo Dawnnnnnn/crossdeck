@@ -10,6 +10,7 @@
 #include <Windows.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -55,6 +56,11 @@ class ScreenCapturerWin : public ScreenCapturer {
   void SetCaptureNeeded(std::function<bool()> needed) { capture_needed_ = std::move(needed); }
   void SetCaptureFrameRate(int fps) override;
   const char* CaptureMethod() const override { return delivered_method_.load(); }
+  bool SetTrueColor444Enabled(bool enabled) override;
+  bool IsTrueColor444Enabled() const override;
+  bool BindAdaptiveVirtualDisplay(const std::string& display_name,
+                                  int slot = 0) override;
+  void ClearAdaptiveVirtualDisplay() override;
   // Desktop controllers draw their local pointer. Prepare a separate image for
   // Web peers that require cursor pixels, without switching the desktop stream.
   void EnableWebCursorFrames() { web_cursor_frames_ = true; }  // Before Init.
@@ -142,6 +148,30 @@ class ScreenCapturerWin : public ScreenCapturer {
   std::atomic<bool> paused_{false};
   std::atomic<bool> show_cursor_{true};
   bool applied_show_cursor_ = true;
+  std::atomic<bool> true_color_444_{false};
+  // Adaptive virtual display binding coexists with physical displays and
+  // keeps strict separation from headless and privacy virtual displays.
+  std::atomic<bool> adaptive_virtual_active_{false};
+  std::vector<DisplayInfo> pre_adaptive_displays_;
+  std::string pre_adaptive_replacement_;
+  int pre_adaptive_replacement_slot_ = -1;
+  int pre_adaptive_monitor_ = -1;
+  std::string adaptive_display_name_;
+  int adaptive_display_slot_ = -1;
+  enum class AdaptiveRebindAction { kNone, kBind, kClear };
+  struct AdaptiveRebindRequest {
+    AdaptiveRebindAction action = AdaptiveRebindAction::kNone;
+    std::string display_name;
+    int slot = 0;
+    bool pending = false;
+    bool done = true;
+    bool succeeded = false;
+  };
+  std::mutex adaptive_rebind_mutex_;
+  std::condition_variable adaptive_rebind_cv_;
+  AdaptiveRebindRequest adaptive_rebind_;
+  std::atomic<bool> adaptive_rebind_pending_{false};
+  std::thread::id management_thread_id_{};
   // GUI sessions provision on a worker and release after Stop(). Machine
   // hosts prepare before signaling, revalidate before capture, and retain
   // the monitor until a physical screen returns or Destroy() runs.
@@ -204,6 +234,9 @@ class ScreenCapturerWin : public ScreenCapturer {
   void SavePrivacyStreamMappingLocked();
   bool BindIsolatedDisplay(int monitor_index);
   int RestorePrivacyStreamMapping();
+  void SaveAdaptiveStreamMappingLocked();
+  int RestoreAdaptiveStreamMapping();
+  void MaybeApplyAdaptiveVirtualDisplayRebind(bool desktop_available);
   void RestorePhysicalDisplayMode();
   // Virtual display provisioning runs off the caller's thread.
   void JoinVirtualDisplayThread();

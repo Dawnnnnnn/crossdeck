@@ -198,10 +198,13 @@ void PeerEventHandler::OnReceiveVideoBuffer(
           if (fallback.size() != frame_size) fallback.resize(frame_size);
           if (native->copy_to_nv12(native->owner, fallback.data(),
                                    fallback.size()) == 0) {
-            submit_result = native_renderer->SubmitNv12(
+            const VideoRenderer::VideoColorSpace color{
+                native->color_range == MiniRtcColorRangeFull,
+                native->color_matrix == MiniRtcColorMatrixBt709};
+            submit_result = native_renderer->SubmitNv12WithColor(
                 remote_id, fallback.data(), fallback.size(),
                 static_cast<int>(native->width),
-                static_cast<int>(native->height), timing);
+                static_cast<int>(native->height), color, timing);
           }
         }
       } else
@@ -211,29 +214,44 @@ void PeerEventHandler::OnReceiveVideoBuffer(
             video_frame->size, video_frame->width, video_frame->height, timing);
       }
       if (submit_result == VideoRenderer::SubmitResult::submitted) {
-        std::unique_lock lock(props->video_frame_mutex_);
-        if (sequence <= props->video_frame_sequence_ ||
-            !props->connection_established_) return;
-        const bool size_changed = (props->video_width_ != video_frame->width) ||
-                                  (props->video_height_ != video_frame->height);
-        if (size_changed) {
-          props->render_rect_dirty_ = true;
+        bool notify_ui = true;
+        {
+          std::unique_lock lock(props->video_frame_mutex_);
+          if (sequence <= props->video_frame_sequence_ ||
+              !props->connection_established_) return;
+          const bool first_frame =
+              !props->streaming_ || props->video_width_ == 0 ||
+              props->video_height_ == 0;
+          const bool size_changed = (props->video_width_ != video_frame->width) ||
+                                    (props->video_height_ != video_frame->height);
+          if (size_changed) {
+            props->render_rect_dirty_ = true;
+          }
+          props->video_width_ = video_frame->width;
+          props->video_height_ = video_frame->height;
+          props->video_size_ = video_frame->size;
+          // Once the native renderer owns the current stream, do not leave an
+          // older CPU frame ahead of the renderer's close snapshot.
+          props->front_frame_.reset();
+          props->back_frame_.reset();
+          props->thumbnail_frame_.reset();
+          props->thumbnail_width_ = 0;
+          props->thumbnail_height_ = 0;
+          props->background_snapshot_time_ = {};
+          props->video_frame_sequence_ = sequence;
+          props->streaming_ = true;
+#if defined(__APPLE__)
+          // MacMetalVideoRenderer presents on its dedicated render queue and
+          // invokes notify_ui on outcome/geometry transitions. Skip redundant
+          // per-frame AppKit main-thread wakeups during steady-state playback.
+          notify_ui = first_frame || size_changed;
+#else
+          (void)first_frame;
+#endif
         }
-        props->video_width_ = video_frame->width;
-        props->video_height_ = video_frame->height;
-        props->video_size_ = video_frame->size;
-        // Once the native renderer owns the current stream, do not leave an
-        // older CPU frame ahead of the renderer's close snapshot.
-        props->front_frame_.reset();
-        props->back_frame_.reset();
-        props->thumbnail_frame_.reset();
-        props->thumbnail_width_ = 0;
-        props->thumbnail_height_ = 0;
-        props->background_snapshot_time_ = {};
-        props->video_frame_sequence_ = sequence;
-        props->streaming_ = true;
-        lock.unlock();
-        runtime->NotifyVideoFrameReady(*props);
+        if (notify_ui) {
+          runtime->NotifyVideoFrameReady(*props);
+        }
         return;
       }
       if (submit_result == VideoRenderer::SubmitResult::dropped ||

@@ -179,6 +179,10 @@ class WindowsCaptureEncoder final : public MediaCodec {
     auto active = Active();
     return active ? active->GetEncoderName() : "Windows hardware encoder";
   }
+  bool IsVideoChroma444Active() const override {
+    auto active = Active();
+    return active && active->IsVideoChroma444Active();
+  }
   bool HasPersistentHevcTimeout() const override {
     auto active = Active();
     return active && active->HasPersistentHevcTimeout();
@@ -208,6 +212,14 @@ class WindowsCaptureEncoder final : public MediaCodec {
   }
 
   void SelectSource(const RawFrame& raw, int w, int h) {
+    auto current_active = Active();
+    if (current_active && current_active->IsVideoChroma444Active()) {
+      // Keep the active HEVC 4:4:4 encoder (NVENC D3D11 AYUV) intact.
+      // Transient in-flight D3D11 NV12 frames during a live 4:2:0 -> 4:4:4
+      // switch must not trigger RequestCpuFrames() or hijack to a 4:2:0
+      // capture-adapter MFT.
+      return;
+    }
     const auto* frame = raw.NativeFrame();
     if (w < 2 || h < 2) return;
     if (!frame || frame->type != MiniRtcNativeVideoFrameD3D11Nv12) {

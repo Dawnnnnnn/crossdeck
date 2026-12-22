@@ -18,11 +18,12 @@ bool ConfigureDetachedDisplayTab(void* slint_view, const std::string& label,
                                  const std::string& full_name, const std::string& fullscreen_label);
 void ToggleMacDisplayWindowFullscreen(void* slint_view);
 
-// macOS video compositor used by CrossDesk only. VideoToolbox CVPixelBuffers
-// are sampled directly through CVMetalTextureCache; packed CPU NV12 remains a
-// fallback for software decoding and cached snapshots. AppKit attachment and
-// rendering are main-thread operations, while frame submission is safe from
-// MiniRTC's decode callback thread.
+// macOS video compositor used by CrossDeck. VideoToolbox CVPixelBuffers
+// (4:2:0 NV12, 4:4:4 bi-planar, BGRA, and packed 4:4:4) are sampled directly
+// through CVMetalTextureCache / Metal; packed CPU NV12 remains a fallback for
+// software decoding and cached snapshots. AppKit attachment and rendering are
+// main-thread operations, while frame submission is safe from MiniRTC's decode
+// callback thread.
 class MacMetalVideoRenderer final : public VideoRenderer {
  public:
   MacMetalVideoRenderer();
@@ -62,6 +63,16 @@ class MacMetalVideoRenderer final : public VideoRenderer {
   SubmitResult SubmitCachedNv12(std::string_view remote_id, const uint8_t* data,
                                 size_t size, int width, int height,
                                 VideoLatencyFrame timing = {}) override;
+
+  SubmitResult SubmitNv12WithColor(std::string_view remote_id,
+                                   const uint8_t* data, size_t size, int width,
+                                   int height, VideoColorSpace color,
+                                   VideoLatencyFrame timing = {}) override;
+
+  SubmitResult SubmitCachedNv12WithColor(
+      std::string_view remote_id, const uint8_t* data, size_t size, int width,
+      int height, VideoColorSpace color,
+      VideoLatencyFrame timing = {}) override;
 
   // Presents video beneath Slint. The main window also installs its tab controls.
   // |slint_view| is an NSView* kept opaque so this header remains valid C++.
@@ -110,6 +121,7 @@ class MacMetalVideoRenderer final : public VideoRenderer {
   SubmitResult SubmitNv12Internal(std::string_view remote_id,
                                   const uint8_t* data, size_t size, int width,
                                   int height, bool replace_pending,
+                                  VideoColorSpace color,
                                   VideoLatencyFrame timing);
 
   struct Impl;

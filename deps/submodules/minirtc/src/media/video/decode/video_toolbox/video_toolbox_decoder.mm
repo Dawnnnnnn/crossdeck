@@ -149,6 +149,135 @@ std::vector<NaluUnit> ExtractNalUnits(const uint8_t* buffer, size_t size) {
   return nalus;
 }
 
+// Minimal ITU-T H.265 Main 4:4:4 (RExt, 8-bit, 128x128, BT.709 full-range)
+// parameter sets for probing real VideoToolbox HEVC 4:4:4 hardware decode.
+constexpr uint8_t kProbeHevc444Vps[] = {
+    0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x04, 0x08, 0x00, 0x00, 0x03,
+    0x00, 0xBE, 0x08, 0x00, 0x00, 0x03, 0x00, 0x00, 0x78, 0x2C, 0x09};
+constexpr uint8_t kProbeHevc444Sps[] = {
+    0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0xBE, 0x08,
+    0x00, 0x00, 0x03, 0x00, 0x00, 0x78, 0x90, 0x02, 0x04, 0x04, 0x0B,
+    0x29, 0x72, 0x49, 0x84, 0x4D, 0xC0, 0x40, 0x40, 0x40, 0x20};
+constexpr uint8_t kProbeHevc444Pps[] = {0x44, 0x01, 0xC0, 0x71, 0x81, 0x12};
+
+std::string FourCcString(OSType code) {
+  char buf[5] = {
+      static_cast<char>((code >> 24) & 0xFFu),
+      static_cast<char>((code >> 16) & 0xFFu),
+      static_cast<char>((code >> 8) & 0xFFu),
+      static_cast<char>(code & 0xFFu),
+      '\0',
+  };
+  return std::string(buf);
+}
+
+bool IsFormatFullRange(CMVideoFormatDescriptionRef desc) {
+  if (!desc) return false;
+  CFPropertyListRef value = CMFormatDescriptionGetExtension(
+      desc, kCMFormatDescriptionExtension_FullRangeVideo);
+  return value == kCFBooleanTrue;
+}
+
+OSStatus TryCreateDecompressionSession(CMVideoFormatDescriptionRef format_desc,
+                                       OSType pixel_format,
+                                       [[maybe_unused]] bool require_hardware,
+                                       VTDecompressionSessionRef* out_session) {
+  if (!format_desc || !out_session) return paramErr;
+  *out_session = nullptr;
+
+  CFMutableDictionaryRef decoder_spec = CFDictionaryCreateMutable(
+      kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks,
+      &kCFTypeDictionaryValueCallBacks);
+  // Leave the simulator free to select its available software decoder.
+#if TARGET_OS_IOS && !TARGET_OS_SIMULATOR
+  if (@available(iOS 17.0, *)) {
+    CFDictionarySetValue(
+        decoder_spec,
+        require_hardware
+            ? kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
+            : kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
+        kCFBooleanTrue);
+  }
+#elif !TARGET_OS_IOS
+  CFDictionarySetValue(
+      decoder_spec,
+      require_hardware
+          ? kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
+          : kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
+      kCFBooleanTrue);
+#endif
+
+  CFMutableDictionaryRef output_attributes = CFDictionaryCreateMutable(
+      kCFAllocatorDefault, 3, &kCFTypeDictionaryKeyCallBacks,
+      &kCFTypeDictionaryValueCallBacks);
+  int32_t fmt = static_cast<int32_t>(pixel_format);
+  CFNumberRef pixel_format_number =
+      CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &fmt);
+  CFDictionarySetValue(output_attributes, kCVPixelBufferPixelFormatTypeKey,
+                       pixel_format_number);
+  CFDictionarySetValue(output_attributes, kCVPixelBufferMetalCompatibilityKey,
+                       kCFBooleanTrue);
+  CFDictionaryRef io_surface_properties = CFDictionaryCreate(
+      kCFAllocatorDefault, nullptr, nullptr, 0,
+      &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  CFDictionarySetValue(output_attributes, kCVPixelBufferIOSurfacePropertiesKey,
+                       io_surface_properties);
+
+  const OSStatus status = VTDecompressionSessionCreate(
+      nullptr, format_desc, decoder_spec, output_attributes, nullptr,
+      out_session);
+  CFRelease(io_surface_properties);
+  CFRelease(pixel_format_number);
+  CFRelease(output_attributes);
+  CFRelease(decoder_spec);
+  return status;
+}
+
+void FreeOwnedVectorBlock(void* refcon, void* /*memory_block*/,
+                          size_t /*size_in_bytes*/) {
+  delete static_cast<std::vector<uint8_t>*>(refcon);
+}
+
+void FreeOwnedReceivedFrameBlock(void* refcon, void* /*memory_block*/,
+                                 size_t /*size_in_bytes*/) {
+  delete static_cast<ReceivedFrame*>(refcon);
+}
+
+OSStatus CreateZeroCopyVectorBlockBuffer(
+    std::unique_ptr<std::vector<uint8_t>>& payload,
+    CMBlockBufferRef* out_buffer) {
+  if (!payload || payload->empty() || !out_buffer) return paramErr;
+  CMBlockBufferCustomBlockSource block_source{};
+  block_source.version = kCMBlockBufferCustomBlockSourceVersion;
+  block_source.FreeBlock = &FreeOwnedVectorBlock;
+  block_source.refCon = payload.get();
+  const OSStatus status = CMBlockBufferCreateWithMemoryBlock(
+      kCFAllocatorDefault, payload->data(), payload->size(), kCFAllocatorNull,
+      &block_source, 0, payload->size(), 0, out_buffer);
+  if (status == kCMBlockBufferNoErr) {
+    payload.release();
+  }
+  return status;
+}
+
+OSStatus CreateZeroCopyReceivedFrameBlockBuffer(
+    std::unique_ptr<ReceivedFrame>& frame, CMBlockBufferRef* out_buffer) {
+  if (!frame || !frame->Buffer() || !frame->Size() || !out_buffer) {
+    return paramErr;
+  }
+  CMBlockBufferCustomBlockSource block_source{};
+  block_source.version = kCMBlockBufferCustomBlockSourceVersion;
+  block_source.FreeBlock = &FreeOwnedReceivedFrameBlock;
+  block_source.refCon = frame.get();
+  const OSStatus status = CMBlockBufferCreateWithMemoryBlock(
+      kCFAllocatorDefault, const_cast<uint8_t*>(frame->Buffer()), frame->Size(),
+      kCFAllocatorNull, &block_source, 0, frame->Size(), 0, out_buffer);
+  if (status == kCMBlockBufferNoErr) {
+    frame.release();
+  }
+  return status;
+}
+
 OSStatus CreateAv1Description(const Av1Sequence& sequence,
                               CMVideoFormatDescriptionRef* description) {
   const auto record = sequence.ConfigurationRecord();
@@ -258,10 +387,11 @@ class VideoToolboxDecoder::Impl {
   std::shared_ptr<Dav1dAv1Decoder> fallback_;
   std::atomic<uint64_t> submitted_frame_count_{0};
   uintptr_t next_frame_id_ = 0;
-  std::vector<uint8_t> nal_sample_buffer_;
 
   VTDecompressionSessionRef decompression_session_;
   CMVideoFormatDescriptionRef format_desc_;
+  std::atomic<bool> stream_is_444_{false};
+  bool stream_full_range_ = false;
   std::array<std::unordered_map<uint32_t, ParameterSetRef>, 3> parameter_sets_;
   PictureParameterSets format_sets_{};
 
@@ -358,6 +488,8 @@ int VideoToolboxDecoder::Impl::Decode(
 
   const uint8_t* data = received_frame->Buffer();
   size_t size = received_frame->Size();
+  const int64_t captured_us = received_frame->CapturedTimestamp();
+  const int64_t received_us = received_frame->ReceivedTimestamp();
 
 #ifdef SAVE_RECEIVED_H264_STREAM
   if (file_h264_) {
@@ -367,6 +499,7 @@ int VideoToolboxDecoder::Impl::Decode(
 
   if (!data || !size) return -1;
   bool is_keyframe = false;
+  std::unique_ptr<std::vector<uint8_t>> avcc_payload;
   if (av1_) {
     if (auto fallback = std::atomic_load(&fallback_))
       return fallback->Decode(std::move(received_frame), std::move(on_receive_decoded_frame));
@@ -380,12 +513,11 @@ int VideoToolboxDecoder::Impl::Decode(
       return UseSoftware(std::move(received_frame), std::move(on_receive_decoded_frame), is_keyframe);
   } else {
     PictureParameterSets sets{};
-    nal_sample_buffer_.clear();
-    if (!PrepareNalus(data, size, nal_sample_buffer_, is_keyframe, sets)) return -1;
-    if (!sets[kPps]) return 0;  // Parameter sets can arrive before the picture.
+    avcc_payload = std::make_unique<std::vector<uint8_t>>();
+    if (!PrepareNalus(data, size, *avcc_payload, is_keyframe, sets)) return -1;
+    if (!sets[kPps] || avcc_payload->empty()) return 0;  // Parameter sets can arrive before the picture.
     if (sets != format_sets_ && !UpdateH26xFormat(sets)) return -1;
-    data = nal_sample_buffer_.data();
-    size = nal_sample_buffer_.size();
+    size = avcc_payload->size();
   }
 
   const Recovery reason = callback_state_->recovery.load();
@@ -403,24 +535,18 @@ int VideoToolboxDecoder::Impl::Decode(
   }
 
   CMBlockBufferRef block_buffer = nullptr;
-  OSStatus status = CMBlockBufferCreateWithMemoryBlock(
-      kCFAllocatorDefault, nullptr, size, kCFAllocatorDefault,
-      nullptr, 0, size, 0, &block_buffer);
-  if (status != kCMBlockBufferNoErr) {
-    LOG_ERROR("Failed to create block buffer, status: {}", status);
-    return -1;
-  }
-  status = CMBlockBufferReplaceDataBytes(data, block_buffer, 0, size);
-  if (status != kCMBlockBufferNoErr) {
-    LOG_ERROR("Failed to copy sample data into block buffer, status: {}", status);
-    CFRelease(block_buffer);
+  OSStatus status = av1_
+      ? CreateZeroCopyReceivedFrameBlockBuffer(received_frame, &block_buffer)
+      : CreateZeroCopyVectorBlockBuffer(avcc_payload, &block_buffer);
+  if (status != kCMBlockBufferNoErr || !block_buffer) {
+    LOG_ERROR("Failed to create zero-copy block buffer, status: {}", status);
     return -1;
   }
 
   CMSampleBufferRef sample_buffer = nullptr;
   CMSampleTimingInfo timing = {};
   timing.duration = kCMTimeInvalid;
-  timing.presentationTimeStamp = CMTimeMake(received_frame->ReceivedTimestamp(), 1'000'000);
+  timing.presentationTimeStamp = CMTimeMake(received_us, 1'000'000);
   timing.decodeTimeStamp = kCMTimeInvalid;
   // A compressed video access unit is one sample. Supplying zero sample-size
   // entries creates a formally valid CMSampleBuffer whose sample size can be
@@ -454,8 +580,8 @@ int VideoToolboxDecoder::Impl::Decode(
       std::lock_guard lock(callback_state_->mutex);
       frame_id = ++next_frame_id_;
       callback_state_->pending_timestamps[frame_id] = {
-          received_frame->CapturedTimestamp(),
-          received_frame->ReceivedTimestamp(),
+          captured_us,
+          received_us,
           generation,
           std::move(cb)};
     }
@@ -595,7 +721,12 @@ int VideoToolboxDecoder::Impl::UseSoftware(std::unique_ptr<ReceivedFrame> frame,
 std::string VideoToolboxDecoder::Impl::GetDecoderName() const {
   if (auto decoder = std::atomic_load(&fallback_)) return decoder->GetDecoderName();
   if (av1_) return "VideoToolbox (AV1)";
-  return hevc_ ? "VideoToolbox (H.265)" : "VideoToolbox (H.264)";
+  if (hevc_) {
+    return stream_is_444_.load(std::memory_order_relaxed)
+               ? "VideoToolbox (H.265 4:4:4)"
+               : "VideoToolbox (H.265)";
+  }
+  return "VideoToolbox (H.264)";
 }
 
 void VideoToolboxDecoder::Impl::CloseSession(bool wait_for_frames) {
@@ -639,13 +770,25 @@ bool VideoToolboxDecoder::Impl::UpdateH26xFormat(const PictureParameterSets& set
     LOG_ERROR("Failed to create {} format description: {}", GetDecoderName(), status);
     return false;
   }
-  if (decompression_session_ && !CMFormatDescriptionEqual(format_desc_, candidate) &&
-      !VTDecompressionSessionCanAcceptFormatDescription(decompression_session_, candidate)) {
+  const bool next_is_444 =
+      hevc_ && sets[kSps] &&
+      h26x::IsHevc444SpsNalu(sets[kSps]->bytes.data(), sets[kSps]->bytes.size());
+  const bool next_full_range = IsFormatFullRange(candidate);
+  const bool chroma_or_range_changed =
+      next_is_444 != stream_is_444_.load(std::memory_order_relaxed) ||
+      next_full_range != stream_full_range_;
+  if (decompression_session_ &&
+      (chroma_or_range_changed ||
+       (!CMFormatDescriptionEqual(format_desc_, candidate) &&
+        !VTDecompressionSessionCanAcceptFormatDescription(
+            decompression_session_, candidate)))) {
     callback_state_->RequestRecovery(Recovery::FormatChanged);
   }
   if (format_desc_) CFRelease(format_desc_);
   format_desc_ = candidate;
   format_sets_ = sets;
+  stream_is_444_.store(next_is_444, std::memory_order_relaxed);
+  stream_full_range_ = next_full_range;
   return true;
 }
 
@@ -664,58 +807,91 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
     }
   }
 
-  CFMutableDictionaryRef decoder_spec = CFDictionaryCreateMutable(
-      kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-  // Leave the simulator free to select its available software decoder.
-#if TARGET_OS_IOS && !TARGET_OS_SIMULATOR
-  if (@available(iOS 17.0, *)) {
-    CFDictionarySetValue(
-        decoder_spec,
-        (hevc_ || av1_) ? kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
-              : kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
-        kCFBooleanTrue);
+  const bool is_hevc_444 = hevc_ && stream_is_444_.load(std::memory_order_relaxed);
+  std::vector<OSType> candidate_formats;
+  if (is_hevc_444) {
+    if (stream_full_range_) {
+      candidate_formats = {
+          kPixelFormat444BiPlanarFullRange,
+          kPixelFormat444BiPlanarVideoRange,
+          kCVPixelFormatType_444YpCbCr8,
+          kCVPixelFormatType_32BGRA,
+      };
+    } else {
+      candidate_formats = {
+          kPixelFormat444BiPlanarVideoRange,
+          kPixelFormat444BiPlanarFullRange,
+          kCVPixelFormatType_444YpCbCr8,
+          kCVPixelFormatType_32BGRA,
+      };
+    }
+  } else if (!av1_ && stream_full_range_) {
+    candidate_formats = {
+        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    };
+  } else {
+    candidate_formats = {
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    };
   }
-#elif !TARGET_OS_IOS
-  CFDictionarySetValue(
-      decoder_spec, (hevc_ || av1_) ? kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder
-                          : kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
-      kCFBooleanTrue);
-#endif
 
-  CFMutableDictionaryRef output_attributes = CFDictionaryCreateMutable(
-      kCFAllocatorDefault, 3, &kCFTypeDictionaryKeyCallBacks,
-      &kCFTypeDictionaryValueCallBacks);
-  int32_t pixel_format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-  CFNumberRef pixel_format_number = CFNumberCreate(
-      kCFAllocatorDefault, kCFNumberSInt32Type, &pixel_format);
-  CFDictionarySetValue(output_attributes, kCVPixelBufferPixelFormatTypeKey,
-                       pixel_format_number);
-  CFDictionarySetValue(output_attributes, kCVPixelBufferMetalCompatibilityKey,
-                       kCFBooleanTrue);
-  CFDictionaryRef io_surface_properties = CFDictionaryCreate(
-      kCFAllocatorDefault, nullptr, nullptr, 0,
-      &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-  CFDictionarySetValue(output_attributes, kCVPixelBufferIOSurfacePropertiesKey,
-                       io_surface_properties);
+  const bool primary_require_hw = hevc_ || av1_;
+  OSStatus last_status = paramErr;
+  OSType selected_format = 0;
 
-  const OSStatus status = VTDecompressionSessionCreate(nullptr, format_desc_, decoder_spec,
-                                                       output_attributes, nullptr,
-                                                       &decompression_session_);
-  if (status == noErr && decompression_session_) {
+  auto try_pass = [&](bool require_hw) -> bool {
+    for (OSType fmt : candidate_formats) {
+      VTDecompressionSessionRef session = nullptr;
+      const OSStatus st = TryCreateDecompressionSession(
+          format_desc_, fmt, require_hw, &session);
+      if (st == noErr && session) {
+        decompression_session_ = session;
+        selected_format = fmt;
+        return true;
+      }
+      last_status = st;
+      if (session) {
+        VTDecompressionSessionInvalidate(session);
+        CFRelease(session);
+      }
+      if (candidate_formats.size() > 1) {
+        LOG_WARN(
+            "{} session creation failed for pixel_format='{}' (require_hw={}, "
+            "status={}); trying next fallback format",
+            GetDecoderName(), FourCcString(fmt), require_hw, st);
+      }
+    }
+    return false;
+  };
+
+  bool created = try_pass(primary_require_hw);
+  if (!created && is_hevc_444 && primary_require_hw) {
+    // Last-resort software decode fallback if an HEVC 4:4:4 stream arrives on
+    // a Mac whose hardware block declines RExt, preventing a black screen.
+    LOG_WARN(
+        "{} hardware HEVC 4:4:4 session unavailable (last_status={}); retrying "
+        "with software fallback allowed",
+        GetDecoderName(), last_status);
+    created = try_pass(false);
+  }
+
+  if (created && decompression_session_) {
     VTSessionSetProperty(decompression_session_,
                          kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
-    LOG_INFO("{} decompression session ready: hardware={}", GetDecoderName(),
-             IsUsingHardwareAcceleratedDecoder(decompression_session_));
+    LOG_INFO(
+        "{} decompression session ready: hardware={}, pixel_format='{}', "
+        "chroma={}, full_range={}",
+        GetDecoderName(),
+        IsUsingHardwareAcceleratedDecoder(decompression_session_),
+        FourCcString(selected_format), is_hevc_444 ? "4:4:4" : "4:2:0",
+        stream_full_range_);
+    return true;
   }
-  CFRelease(io_surface_properties);
-  CFRelease(pixel_format_number);
-  CFRelease(output_attributes);
-  CFRelease(decoder_spec);
-  if (status != noErr) {
-    LOG_ERROR("Failed to create VideoToolbox decompression session, status: {}",
-              status);
-  }
-  return status == noErr;
+
+  LOG_ERROR("Failed to create VideoToolbox decompression session, status: {}",
+            last_status);
+  return false;
 }
 
 void VideoToolboxDecoder::Impl::HandleDecodeOutput(
@@ -775,12 +951,10 @@ void VideoToolboxDecoder::Impl::HandleDecodeOutput(
 
   CVPixelBufferRef pixel_buffer = static_cast<CVPixelBufferRef>(image_buffer);
   const OSType pixel_format = CVPixelBufferGetPixelFormatType(pixel_buffer);
-  if (!CVPixelBufferIsPlanar(pixel_buffer) ||
-      CVPixelBufferGetPlaneCount(pixel_buffer) < 2 ||
-      (pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
-       pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) {
-    LOG_ERROR("Unexpected VideoToolbox output pixel format: {}, planes: {}",
-              pixel_format, CVPixelBufferGetPlaneCount(pixel_buffer));
+  if (!IsSupportedVideoToolboxPixelBuffer(pixel_buffer)) {
+    LOG_ERROR("Unexpected VideoToolbox output pixel format: '{}' (0x{:08x}), planes: {}",
+              FourCcString(pixel_format), static_cast<uint32_t>(pixel_format),
+              CVPixelBufferGetPlaneCount(pixel_buffer));
     return;
   }
 
@@ -844,5 +1018,69 @@ int VideoToolboxDecoder::Decode(std::unique_ptr<ReceivedFrame> received_frame,
 }
 
 std::string VideoToolboxDecoder::GetDecoderName() const { return impl_->GetDecoderName(); }
+
+bool VideoToolboxDecoder::IsHardwareHevc444DecodeSupported() {
+  static const bool supported = []() -> bool {
+#if TARGET_OS_OSX && !TARGET_OS_SIMULATOR
+    if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)) {
+      return false;
+    }
+    const uint8_t* param_ptrs[3] = {kProbeHevc444Vps, kProbeHevc444Sps,
+                                    kProbeHevc444Pps};
+    const size_t param_sizes[3] = {sizeof(kProbeHevc444Vps),
+                                   sizeof(kProbeHevc444Sps),
+                                   sizeof(kProbeHevc444Pps)};
+    CMVideoFormatDescriptionRef format_desc = nullptr;
+    const OSStatus fmt_status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        kCFAllocatorDefault, 3, param_ptrs, param_sizes, 4, nullptr,
+        &format_desc);
+    if (fmt_status != noErr || !format_desc) {
+      LOG_WARN(
+          "VideoToolbox HEVC 4:4:4 probe format description failed (status={})",
+          fmt_status);
+      if (format_desc) CFRelease(format_desc);
+      return false;
+    }
+    constexpr OSType kCandidateFormats[4] = {
+        kPixelFormat444BiPlanarFullRange,
+        kPixelFormat444BiPlanarVideoRange,
+        kCVPixelFormatType_444YpCbCr8,
+        kCVPixelFormatType_32BGRA,
+    };
+    bool hw_ok = false;
+    OSType matched_format = 0;
+    for (OSType fmt : kCandidateFormats) {
+      VTDecompressionSessionRef session = nullptr;
+      const OSStatus st =
+          TryCreateDecompressionSession(format_desc, fmt, true, &session);
+      if (st == noErr && session) {
+        const bool is_hw = IsUsingHardwareAcceleratedDecoder(session);
+        VTDecompressionSessionInvalidate(session);
+        CFRelease(session);
+        if (is_hw) {
+          hw_ok = true;
+          matched_format = fmt;
+          break;
+        }
+      } else if (session) {
+        VTDecompressionSessionInvalidate(session);
+        CFRelease(session);
+      }
+    }
+    CFRelease(format_desc);
+    if (hw_ok) {
+      LOG_INFO(
+          "VideoToolbox HEVC 4:4:4 hardware decode supported (pixel_format='{}')",
+          FourCcString(matched_format));
+    } else {
+      LOG_INFO("VideoToolbox HEVC 4:4:4 hardware decode unavailable");
+    }
+    return hw_ok;
+#else
+    return false;
+#endif
+  }();
+  return supported;
+}
 
 }  // namespace minirtc

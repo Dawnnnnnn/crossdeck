@@ -40,6 +40,7 @@ public:
     int height = 0;
     uint64_t sequence = 0;
     VideoLatencyFrame timing;
+    VideoRenderer::VideoColorSpace color;
   };
 
   struct PresentResult {

@@ -22,6 +22,8 @@ struct ToolbarPreferences {
   bool microphone = false;
   bool fullscreen = false;
   bool lock_remote = false;
+  std::optional<bool> true_color_444;
+  std::optional<bool> auto_match_resolution;
 };
 
 class RemoteDisplaySettingsStore {
@@ -37,6 +39,10 @@ public:
   ToolbarPreferences GetToolbarPreferences(const std::string &device) const;
   bool RememberToolbarSetting(const std::string &device,
                               bool ToolbarPreferences::*setting, bool enabled);
+  std::optional<bool> GetTrueColor444(const std::string &device) const;
+  bool RememberTrueColor444(const std::string &device, bool enabled);
+  std::optional<bool> GetAutoMatchResolution(const std::string &device) const;
+  bool RememberAutoMatchResolution(const std::string &device, bool enabled);
 
 private:
   using Resolutions = std::map<std::string, std::vector<DisplayResolutionPreference>>;

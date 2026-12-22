@@ -369,6 +369,12 @@ struct RemoteSession {
   bool video_settings_failed_ = false;
   bool video_settings_save_failed_ = false;
   uint64_t video_settings_request_tick_ = 0;
+  bool remote_hevc_444_encode_supported_ = false;
+  bool local_hevc_444_decode_supported_ = false;
+  bool true_color_444_requested_ = false;
+  bool true_color_444_active_ = false;
+  bool true_color_444_fallback_ = false;
+  bool true_color_444_save_failed_ = false;
   std::mutex privacy_status_mutex_;
   PrivacyStatus privacy_status_{};
   bool privacy_status_received_ = false;
@@ -383,6 +389,17 @@ struct RemoteSession {
   std::vector<DisplayInfo> display_info_list_;
   std::mutex display_resolution_mutex_;
   DisplayResolutionState display_resolution_;
+  bool auto_match_resolution_supported_ = false;
+  bool auto_match_resolution_enabled_ = false;
+  bool auto_match_resolution_pending_ = false;
+  bool auto_match_resolution_active_ = false;
+  bool auto_match_resolution_failed_ = false;
+  bool auto_match_resolution_save_failed_ = false;
+  bool auto_match_resolution_initial_sent_ = false;
+  AutoMatchResolutionMode auto_match_resolution_mode_ =
+      AutoMatchResolutionMode::off;
+  uint32_t auto_match_resolution_request_id_ = 0;
+  std::string auto_match_resolution_reason_;
   // Cursor snapshots arrive on the transport callback thread and are applied
   // by the Slint UI thread. Keep the snapshot atomic as a unit so visibility
   // and shape cannot briefly come from different protocol messages.

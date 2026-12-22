@@ -673,10 +673,20 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
           props->video_settings_supported_ = false;
           props->video_settings_pending_ = false;
           props->video_settings_failed_ = false;
+          props->remote_hevc_444_encode_supported_ = false;
+          props->true_color_444_active_ = false;
+          props->true_color_444_fallback_ = false;
         }
         {
           std::lock_guard lock(props->display_resolution_mutex_);
           props->display_resolution_ = {};
+          props->auto_match_resolution_supported_ = false;
+          props->auto_match_resolution_pending_ = false;
+          props->auto_match_resolution_active_ = false;
+          props->auto_match_resolution_failed_ = false;
+          props->auto_match_resolution_initial_sent_ = false;
+          props->auto_match_resolution_mode_ = AutoMatchResolutionMode::off;
+          props->auto_match_resolution_reason_.clear();
         }
         {
           std::lock_guard lock(props->remote_app_mutex_);
@@ -964,6 +974,13 @@ nlohmann::json GuiRuntime::BuildHostInformation(bool advertise_trust,
       UserSessionFeaturesAvailable() && SpeakerCapturer::SupportsMutedOutput();
   action.i.host_local_audio_muted =
       action.i.supports_remote_host_audio_mute && EffectiveMuteLocalAudio();
+  MiniRtcVideoCapabilities video_caps{};
+  video_caps.struct_size = sizeof(video_caps);
+  const bool caps_ok = (MiniRtcQueryVideoCapabilities(&video_caps) == 0);
+  action.i.supports_hevc_444_encode = caps_ok && video_caps.hevc_444_hw_encode;
+  action.i.supports_hevc_444_decode = caps_ok && video_caps.hevc_444_hw_decode;
+  action.i.supports_auto_match_resolution =
+      !unattended_host_ && UserSessionFeaturesAvailable();
   for (std::size_t i = 0; i < action.i.display_num; ++i)
     LOG_INFO("Local display [{}:{}] {}x{}", i + 1, action.i.display_list[i],
              action.i.right[i] - action.i.left[i], action.i.bottom[i] - action.i.top[i]);

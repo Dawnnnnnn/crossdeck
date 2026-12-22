@@ -60,6 +60,19 @@ std::array<double, 2> HlslChromaNorm(Vec3 rgb) {
   return {(u + 128.0) / 255.0, (v + 128.0) / 255.0};
 }
 
+// Mirrors HLSL LumaBt709Full / ChromaBt709Full / AyuvBt709Full.
+double HlslBt709FullLumaNorm(Vec3 rgb) {
+  return rgb.r * 0.2126 + rgb.g * 0.7152 + rgb.b * 0.0722;
+}
+
+std::array<double, 2> HlslBt709FullChromaNorm(Vec3 rgb) {
+  const double u =
+      rgb.r * -0.114572106 + rgb.g * -0.385427894 + rgb.b * 0.5 + 128.0 / 255.0;
+  const double v =
+      rgb.r * 0.5 + rgb.g * -0.454152908 + rgb.b * -0.045847092 + 128.0 / 255.0;
+  return {u, v};
+}
+
 uint8_t QuantizeUnorm8(double value) {
   const double clamped = std::clamp(value, 0.0, 1.0);
   return static_cast<uint8_t>(std::lround(clamped * 255.0));
@@ -188,6 +201,83 @@ bool TestBt601MatrixAndRoundtrip() {
             << ", mean_8bit_err=" << mean_quant_error_rgb * 255.0 << "/255"
             << ", max_8bit_err=" << max_quant_error_rgb * 255.0 << "/255"
             << ", bt709_mismatch_green_err=" << wrong_err * 255.0 << "/255\n";
+  return ok;
+}
+
+bool TestBt709FullRangeMatrixAndRoundtrip() {
+  bool ok = true;
+
+  // 1. Float-domain inverse matrix exactness for BT.709 Full Range.
+  double max_float_error = 0.0;
+  for (int r = 0; r <= 255; r += 15) {
+    for (int g = 0; g <= 255; g += 15) {
+      for (int b = 0; b <= 255; b += 15) {
+        const Vec3 src{r / 255.0, g / 255.0, b / 255.0};
+        const double y = HlslBt709FullLumaNorm(src);
+        const auto uv = HlslBt709FullChromaNorm(src);
+        const double u = uv[0] - 128.0 / 255.0;
+        const double v = uv[1] - 128.0 / 255.0;
+        const Vec3 dst{y + 1.5748 * v, y - 0.187324 * u - 0.468124 * v,
+                       y + 1.8556 * u};
+        max_float_error =
+            std::max({max_float_error, std::abs(dst.r - src.r),
+                      std::abs(dst.g - src.g), std::abs(dst.b - src.b)});
+      }
+    }
+  }
+  ok &= Expect(max_float_error < 1e-4,
+               "BT.709 full-range float encode->decode roundtrip error must be < 1e-4");
+
+  // 2. Neutral gray ramp spans full [0, 255] luma with exact neutral chroma (128, 128).
+  for (int gray = 0; gray <= 255; ++gray) {
+    const Vec3 src{gray / 255.0, gray / 255.0, gray / 255.0};
+    const uint8_t y_code = QuantizeUnorm8(HlslBt709FullLumaNorm(src));
+    const auto uv = HlslBt709FullChromaNorm(src);
+    const uint8_t u_code = QuantizeUnorm8(uv[0]);
+    const uint8_t v_code = QuantizeUnorm8(uv[1]);
+    ok &= Expect(y_code == gray && u_code == 128 && v_code == 128,
+                 "BT.709 full-range neutral gray must preserve exact 0-255 luma and neutral UV");
+    const Vec3 dst = RendererDecodeNv12(y_code, u_code, v_code, true, true);
+    const double err = std::max({std::abs(dst.r - src.r),
+                                 std::abs(dst.g - src.g),
+                                 std::abs(dst.b - src.b)});
+    ok &= Expect(err < 1e-6,
+                 "BT.709 full-range neutral gray roundtrip must be exact");
+  }
+
+  // 3. Full RGB cube quantized 8-bit UNORM closed-loop roundtrip.
+  double max_quant_error_rgb = 0.0;
+  double sum_quant_error_rgb = 0.0;
+  size_t sample_count = 0;
+  for (int r = 0; r <= 255; r += 5) {
+    for (int g = 0; g <= 255; g += 5) {
+      for (int b = 0; b <= 255; b += 5) {
+        const Vec3 src{r / 255.0, g / 255.0, b / 255.0};
+        const uint8_t y = QuantizeUnorm8(HlslBt709FullLumaNorm(src));
+        const auto uv = HlslBt709FullChromaNorm(src);
+        const uint8_t u = QuantizeUnorm8(uv[0]);
+        const uint8_t v = QuantizeUnorm8(uv[1]);
+        const Vec3 dst = RendererDecodeNv12(y, u, v, true, true);
+        const double err = std::max({std::abs(dst.r - src.r),
+                                     std::abs(dst.g - src.g),
+                                     std::abs(dst.b - src.b)});
+        max_quant_error_rgb = std::max(max_quant_error_rgb, err);
+        sum_quant_error_rgb += err;
+        ++sample_count;
+      }
+    }
+  }
+  const double mean_quant_error_rgb =
+      sum_quant_error_rgb / static_cast<double>(sample_count);
+  ok &= Expect(mean_quant_error_rgb < 1.0 / 255.0,
+               "Mean 8-bit full-range BT.709 roundtrip error must be < 1/255");
+  ok &= Expect(max_quant_error_rgb < 2.0 / 255.0,
+               "Worst-case 8-bit full-range BT.709 roundtrip error must be < 2/255");
+
+  std::cout << std::fixed << std::setprecision(6)
+            << "BT.709 full-range matrix check: max_float_err=" << max_float_error
+            << ", mean_8bit_err=" << mean_quant_error_rgb * 255.0 << "/255"
+            << ", max_8bit_err=" << max_quant_error_rgb * 255.0 << "/255\n";
   return ok;
 }
 
@@ -356,27 +446,47 @@ bool TestSourceContracts() {
                    metal.find("CGColorSpaceRelease(srgb);") != std::string::npos,
                "metal_video_renderer.mm must set _surface.colorspace = sRGB and release CGColorSpaceRef");
 
-  // 4. All three Windows hardware encoders explicitly tag BT.601 Studio VUI.
-  ok &= Expect(amf.find("AMF_VIDEO_CONVERTER_COLOR_PROFILE_601") != std::string::npos &&
+  // 4. All three Windows hardware encoders dynamically tag BT.709 Full Range
+  //    or BT.601 Limited VUI based on frame color metadata (default BT.601 Limited).
+  ok &= Expect(dxgi.find("LumaBt709Full") != std::string::npos &&
+                   dxgi.find("ChromaBt709Full") != std::string::npos &&
+                   dxgi.find("AyuvBt709Full") != std::string::npos &&
+                   dxgi.find("MiniRtcColorMatrixBt709") != std::string::npos &&
+                   dxgi.find("MiniRtcColorRangeFull") != std::string::npos,
+               "dxgi_nv12_frames.cpp must provide BT.709 Full Range NV12 & AYUV444 shaders with metadata");
+
+  ok &= Expect(amf.find("GetNativeVideoFrameColor(") != std::string::npos &&
+                   amf.find("AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709") != std::string::npos &&
+                   amf.find("AMF_VIDEO_CONVERTER_COLOR_PROFILE_601") != std::string::npos &&
                    amf.find("#ifdef AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE") != std::string::npos &&
+                   amf.find("AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_FULL") != std::string::npos &&
+                   amf.find("AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_STUDIO") != std::string::npos &&
                    amf.find("#ifdef AMF_VIDEO_ENCODER_OUTPUT_FULL_RANGE_COLOR") != std::string::npos &&
                    amf.find("AMF_COLOR_PRIMARIES_BT709") != std::string::npos &&
                    amf.find("AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709") != std::string::npos,
-               "amf_video_encoder.cpp must guard and apply BT.601 Studio VUI metadata");
+               "amf_video_encoder.cpp must guard and dynamically apply BT.709 Full / BT.601 Studio VUI metadata");
 
-  ok &= Expect(wmf.find("MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601") != std::string::npos &&
-                   wmf.find("MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235") != std::string::npos &&
+  ok &= Expect(wmf.find("GetNativeVideoFrameColor(") != std::string::npos &&
+                   wmf.find("MFVideoTransferMatrix_BT709") != std::string::npos &&
+                   wmf.find("MFVideoTransferMatrix_BT601") != std::string::npos &&
+                   wmf.find("MFNominalRange_0_255") != std::string::npos &&
+                   wmf.find("MFNominalRange_16_235") != std::string::npos &&
                    wmf.find("MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709") != std::string::npos &&
                    wmf.find("MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709") != std::string::npos,
-               "wmf_video_encoder.cpp must tag BT.601 Studio colorimetry with fallback");
+               "wmf_video_encoder.cpp must dynamically tag BT.709 Full / BT.601 Studio colorimetry with fallback");
 
-  ok &= Expect(nvenc.find("vui.videoSignalTypePresentFlag = 1;") != std::string::npos &&
-                   nvenc.find("vui.videoFullRangeFlag = 0;") != std::string::npos &&
+  ok &= Expect(nvenc.find("GetNativeVideoFrameColor(") != std::string::npos &&
+                   nvenc.find("ComputeNvencVuiColorSpec(") != std::string::npos &&
+                   nvenc.find("vui.videoSignalTypePresentFlag = 1;") != std::string::npos &&
+                   nvenc.find("vui.videoFullRangeFlag = spec.full_range_flag;") != std::string::npos &&
                    nvenc.find("vui.colourDescriptionPresentFlag = 1;") != std::string::npos &&
-                   nvenc.find("NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M") != std::string::npos &&
-                   nvenc.find("av1.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M;") !=
+                   nvenc.find("ConfigureVuiColorimetry(hevc.hevcVUIParameters, active_color_);") !=
+                       std::string::npos &&
+                   nvenc.find("ConfigureVuiColorimetry(h264.h264VUIParameters, active_color_);") !=
+                       std::string::npos &&
+                   nvenc.find("ConfigureAv1Colorimetry(av1, active_color_);") !=
                        std::string::npos,
-               "nvidia_video_encoder.cpp must tag BT.601 Studio VUI across H.264/H.265/AV1");
+               "nvidia_video_encoder.cpp must dynamically tag BT.709 Full / BT.601 Studio VUI across H.264/H.265/AV1");
 
   return ok;
 }
@@ -386,6 +496,7 @@ bool TestSourceContracts() {
 int main() {
   bool ok = true;
   ok &= TestBt601MatrixAndRoundtrip();
+  ok &= TestBt709FullRangeMatrixAndRoundtrip();
   ok &= TestClearTypeSubpixel2x2AveragingVsPointSample();
   ok &= TestSdrColorNormalizationConsistency();
   ok &= TestSourceContracts();

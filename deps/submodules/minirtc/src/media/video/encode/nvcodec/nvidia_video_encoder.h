@@ -50,9 +50,20 @@ class NvidiaVideoEncoder : public MediaCodec {
   bool SupportsNativeFrameInput(
       MiniRtcNativeVideoFrameType frame_type) const override {
 #ifdef _WIN32
-    if (frame_type == MiniRtcNativeVideoFrameD3D11Nv12) return directx_ != nullptr;
+    if (directx_ != nullptr) {
+      return active_chroma_444_.load(std::memory_order_acquire)
+                 ? (frame_type == MiniRtcNativeVideoFrameD3D11Ayuv444)
+                 : (frame_type == MiniRtcNativeVideoFrameD3D11Nv12);
+    }
 #endif
     return encoder_ && frame_type == MiniRtcNativeVideoFrameCpuNv12;
+  }
+
+  bool IsVideoChroma444Active() const override {
+    if (auto fallback = std::atomic_load(&fallback_)) {
+      return fallback->IsVideoChroma444Active();
+    }
+    return active_chroma_444_.load(std::memory_order_acquire);
   }
 
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG
@@ -93,14 +104,20 @@ class NvidiaVideoEncoder : public MediaCodec {
   std::string GetEncoderName() const override {
     if (auto fallback = std::atomic_load(&fallback_)) return fallback->GetEncoderName();
     if (codec_ == VideoCodecType::AV1) return "NVENC (AV1)";
-    return codec_guid_ == NV_ENC_CODEC_HEVC_GUID ? "NVENC (H.265)"
-                                                 : "NVENC (H.264)";
+    if (codec_guid_ == NV_ENC_CODEC_HEVC_GUID) {
+      return active_chroma_444_.load(std::memory_order_acquire)
+                 ? "NVENC (H.265 4:4:4)"
+                 : "NVENC (H.265)";
+    }
+    return "NVENC (H.264)";
   }
 
  private:
   int EncodeHardware(const RawFrame& frame,
                      const std::function<int(const EncodedFrame&)>& callback);
-  int InitBackend(const MediaCodecConfig& config, bool use_directx);
+  int InitBackend(const MediaCodecConfig& config, bool use_directx,
+                  bool allow_444 = true);
+  int UpdateColorimetry(SdrColor color);
   int ReconfigureRate(uint32_t bitrate, uint32_t fps, uint32_t max_delta_qp);
   bool UsesDesktopFrameBudget() const;
   void UpdateDesktopDetail(const RawFrame& frame, bool key_frame);
@@ -127,6 +144,9 @@ class NvidiaVideoEncoder : public MediaCodec {
       NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
   NV_ENC_BUFFER_FORMAT buffer_format_ =
       NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12;
+  std::atomic<bool> active_chroma_444_{false};
+  bool chroma_444_disabled_ = false;
+  SdrColor active_color_{};
 
   VideoResolutionLimits resolution_limits_;
   uint32_t frame_width_min_ = 0;

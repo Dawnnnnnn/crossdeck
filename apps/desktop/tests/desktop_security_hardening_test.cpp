@@ -884,7 +884,8 @@ bool TestRemoteAppRuntimeSecurityPolicy() {
                  "no-screen-only controller must deny RemoteApp");
   }
 
-  // 6. Screen lock and privacy pause/input block deny window ops, allow ExitRemoteApp.
+  // 6. Screen lock and privacy remote pause deny window ops, allow ExitRemoteApp;
+  // host-local privacy input blocking must not deny RemoteApp.
   {
     auto ctx = base;
     ctx.screen_locked = true;
@@ -899,6 +900,13 @@ bool TestRemoteAppRuntimeSecurityPolicy() {
     ok &= Expect(!EvaluateRemoteAppPolicy(ctx, select_req).allowed &&
                      EvaluateRemoteAppPolicy(ctx, exit_req).allowed,
                  "privacy pause must deny window ops while allowing ExitRemoteApp");
+  }
+  {
+    auto ctx = base;
+    ctx.privacy_input_blocked = true;
+    ok &= Expect(EvaluateRemoteAppPolicy(ctx, list_req).allowed &&
+                     EvaluateRemoteAppPolicy(ctx, select_req).allowed,
+                 "privacy local input block must still allow RemoteApp");
   }
 
   // 7. Illegal window IDs, invalid slot/version, and forged target IDs rejected.
@@ -943,10 +951,11 @@ bool TestRemoteAppRuntimeSecurityPolicy() {
                  "PrivacySessionPolicy must retain early remote_app_only flag");
     ok &= Expect(policy.AllowsRemoteApp("peer-ra", false, false, false),
                  "connected interactive peer should be allowed RemoteApp");
+    ok &= Expect(policy.AllowsRemoteApp("peer-ra", false, true, false),
+                 "privacy local input block must allow RemoteApp");
     ok &= Expect(!policy.AllowsRemoteApp("peer-ra", true, false, false) &&
-                     !policy.AllowsRemoteApp("peer-ra", false, true, false) &&
                      !policy.AllowsRemoteApp("peer-ra", false, false, true),
-                 "privacy pause, input block, or lock screen must block RemoteApp");
+                 "privacy pause or lock screen must block RemoteApp");
     policy.SetRemoteAppActive("peer-ra", true);
     ok &= Expect(policy.IsRemoteAppActive("peer-ra") &&
                      policy.HasActiveRemoteAppControllers(),

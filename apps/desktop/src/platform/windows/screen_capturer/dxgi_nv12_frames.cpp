@@ -17,8 +17,11 @@ constexpr unsigned kReadbackFailureLimit = 3;
 
 // Hardware video processors across GPU vendors (Intel, AMD, NVIDIA) can
 // point-sample a single column of each 2x2 block, turning Windows ClearType
-// subpixels into cyan/orange color fringes. Write limited-range BT.601
-// directly to NV12 with full-resolution Y and 2x2 centered averaged UV.
+// subpixels into cyan/orange color fringes. Render directly via pixel shaders:
+//   - BT.709 Full Range NV12 (full-resolution Y + 2x2 centered averaged UV)
+//   - BT.709 Full Range AYUV 4:4:4 (DXGI_FORMAT_AYUV via R8G8B8A8_UNORM RTV:
+//     R=V, G=U, B=Y, A=1.0 -> little-endian word 0xAAYYUUVV matching NVENC)
+//   - Legacy BT.601 Limited NV12 for capture-adapter MFTs without VUI metadata.
 constexpr char kBgraToNv12[] = R"hlsl(
 Texture2D<float4> desktop : register(t0);
 
@@ -27,12 +30,36 @@ float4 FullscreenTriangle(uint vertex : SV_VertexID) : SV_Position {
                     + float2(-1, 1), 0, 1);
 }
 
-float Luma(float4 position : SV_Position) : SV_Target {
+float LumaBt709Full(float4 position : SV_Position) : SV_Target {
+  float3 rgb = desktop.Load(int3(int2(position.xy), 0)).rgb;
+  return saturate(dot(rgb, float3(0.2126, 0.7152, 0.0722)));
+}
+
+float2 ChromaBt709Full(float4 position : SV_Position) : SV_Target {
+  int3 p = int3(int2(position.xy) * 2, 0);
+  float3 rgb = (desktop.Load(p).rgb +
+                desktop.Load(p, int2(1, 0)).rgb +
+                desktop.Load(p, int2(0, 1)).rgb +
+                desktop.Load(p, int2(1, 1)).rgb) * 0.25;
+  float u = dot(rgb, float3(-0.114572106, -0.385427894, 0.5)) + (128.0 / 255.0);
+  float v = dot(rgb, float3(0.5, -0.454152908, -0.045847092)) + (128.0 / 255.0);
+  return saturate(float2(u, v));
+}
+
+float4 AyuvBt709Full(float4 position : SV_Position) : SV_Target {
+  float3 rgb = desktop.Load(int3(int2(position.xy), 0)).rgb;
+  float y = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+  float u = dot(rgb, float3(-0.114572106, -0.385427894, 0.5)) + (128.0 / 255.0);
+  float v = dot(rgb, float3(0.5, -0.454152908, -0.045847092)) + (128.0 / 255.0);
+  return float4(saturate(v), saturate(u), saturate(y), 1.0);
+}
+
+float LumaBt601Limited(float4 position : SV_Position) : SV_Target {
   float3 rgb = desktop.Load(int3(int2(position.xy), 0)).rgb;
   return (dot(rgb, float3(65.481, 128.553, 24.966)) + 16.0) / 255.0;
 }
 
-float2 Chroma(float4 position : SV_Position) : SV_Target {
+float2 ChromaBt601Limited(float4 position : SV_Position) : SV_Target {
   int3 p = int3(int2(position.xy) * 2, 0);
   float3 rgb = (desktop.Load(p).rgb +
                 desktop.Load(p, int2(1, 0)).rgb +
@@ -70,7 +97,7 @@ struct DxgiNv12Scaler {
 const MiniRtcNativeVideoFrame* DxgiNv12Frame::Scale(void* owner, uint32_t width,
                                                     uint32_t height) {
   auto& slot = *static_cast<DxgiNv12Frame*>(owner);
-  if (!width || !height || ((width | height) & 1) ||
+  if (slot.is_ayuv444_ || !width || !height || ((width | height) & 1) ||
       width > slot.frame_.width || height > slot.frame_.height || !slot.scaler_)
     return nullptr;
   auto& scaler = *slot.scaler_;
@@ -85,8 +112,10 @@ const MiniRtcNativeVideoFrame* DxgiNv12Frame::Scale(void* owner, uint32_t width,
     slot.texture_->GetDevice(&device);
     auto& size = scaler.sizes[scaler.next];
     scaler.next = (scaler.next + 1) % scaler.sizes.size();
-    size = {width, height, std::make_unique<DxgiNv12Frames>(
-                               device.Get(), nullptr, slot.readback_failures_)};
+    size = {width, height,
+            std::make_unique<DxgiNv12Frames>(device.Get(), nullptr,
+                                             slot.readback_failures_,
+                                             slot.bt709_full_range_, false)};
     outputs = size.outputs.get();
   }
   if (slot.key_->AcquireSync(0, 100) != S_OK) return nullptr;
@@ -105,7 +134,8 @@ ULONG DxgiNv12Frame::Release() {
 
 bool DxgiNv12Frame::Init(ID3D11Device* device, ID3D11VideoDevice* video,
                          ID3D11VideoProcessorEnumerator* enumerator, UINT width,
-                         UINT height, ID3D11Device* consumer_device) {
+                         UINT height, ID3D11Device* consumer_device,
+                         bool bt709_full_range) {
   D3D11_TEXTURE2D_DESC desc{};
   desc.Width = width;
   desc.Height = height;
@@ -149,15 +179,77 @@ bool DxgiNv12Frame::Init(ID3D11Device* device, ID3D11VideoDevice* video,
     texture_ = std::move(output_texture);
     key_ = output_key_;
   }
+  is_ayuv444_ = false;
+  bt709_full_range_ = bt709_full_range;
+  frame_ = {};
   frame_.struct_size = sizeof(frame_);
   frame_.type = MiniRtcNativeVideoFrameD3D11Nv12;
   frame_.width = width;
   frame_.height = height;
-  frame_.payload.d3d11_nv12 = {texture_.Get(), handle};
+  frame_.payload.d3d11_nv12 = {texture_.Get(), handle, nullptr};
   frame_.owner = this;
   frame_.retain = [](void* p) { static_cast<DxgiNv12Frame*>(p)->AddRef(); };
   frame_.release = [](void* p) { static_cast<DxgiNv12Frame*>(p)->Release(); };
   frame_.copy_to_nv12 = &Readback;
+  frame_.color_matrix =
+      bt709_full_range ? MiniRtcColorMatrixBt709 : MiniRtcColorMatrixBt601;
+  frame_.color_range =
+      bt709_full_range ? MiniRtcColorRangeFull : MiniRtcColorRangeLimited;
+  feedback_ = minirtc::D3D11CaptureFeedback::Find(consumer_device ? consumer_device : device);
+  return true;
+}
+
+bool DxgiNv12Frame::InitAyuv444(ID3D11Device* device, UINT width, UINT height,
+                                ID3D11Device* consumer_device) {
+  D3D11_TEXTURE2D_DESC desc{};
+  desc.Width = width;
+  desc.Height = height;
+  desc.Format = DXGI_FORMAT_AYUV;
+  desc.ArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+  desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+  desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+  ComPtr<IDXGIResource> dxgi;
+  HANDLE handle = nullptr;
+  ComPtr<ID3D11Texture2D> output_texture;
+  if (FAILED(device->CreateTexture2D(&desc, nullptr, &output_texture)) ||
+      FAILED(output_texture.As(&output_key_)) ||
+      FAILED(output_texture.As(&dxgi)) ||
+      FAILED(dxgi->GetSharedHandle(&handle)) || !handle) {
+    return false;
+  }
+  // D3D11 video format DXGI_FORMAT_AYUV accepts R8G8B8A8_UNORM RTVs, mapping
+  // R=Byte0(V), G=Byte1(U), B=Byte2(Y), A=Byte3(A) on little-endian hosts.
+  D3D11_RENDER_TARGET_VIEW_DESC view{};
+  view.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+  view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  if (FAILED(device->CreateRenderTargetView(output_texture.Get(), &view,
+                                            &ayuv_target_))) {
+    return false;
+  }
+  if (consumer_device) {
+    if (FAILED(consumer_device->OpenSharedResource(handle,
+                                                   IID_PPV_ARGS(&texture_))) ||
+        FAILED(texture_.As(&key_))) {
+      return false;
+    }
+  } else {
+    texture_ = std::move(output_texture);
+    key_ = output_key_;
+  }
+  is_ayuv444_ = true;
+  bt709_full_range_ = true;
+  frame_ = {};
+  frame_.struct_size = sizeof(frame_);
+  frame_.type = MiniRtcNativeVideoFrameD3D11Ayuv444;
+  frame_.width = width;
+  frame_.height = height;
+  frame_.payload.d3d11_ayuv444 = {texture_.Get(), handle, nullptr};
+  frame_.owner = this;
+  frame_.retain = [](void* p) { static_cast<DxgiNv12Frame*>(p)->AddRef(); };
+  frame_.release = [](void* p) { static_cast<DxgiNv12Frame*>(p)->Release(); };
+  frame_.copy_to_nv12 = &Readback;
+  frame_.color_matrix = MiniRtcColorMatrixBt709;
+  frame_.color_range = MiniRtcColorRangeFull;
   feedback_ = minirtc::D3D11CaptureFeedback::Find(consumer_device ? consumer_device : device);
   return true;
 }
@@ -172,8 +264,9 @@ int DxgiNv12Frame::Readback(void* owner, uint8_t* destination, size_t size) {
   const auto failed = [&](HRESULT hr) {
     if (slot.readback_failures_->fetch_add(1, std::memory_order_relaxed) + 1 ==
         kReadbackFailureLimit) {
-      LOG_WARN("DXGI: repeated native NV12 readback failure, size={}x{}, hr=0x{:08X}",
-               w, h, static_cast<uint32_t>(hr));
+      LOG_WARN("DXGI: repeated native {} readback failure, size={}x{}, hr=0x{:08X}",
+               slot.is_ayuv444_ ? "AYUV444" : "NV12", w, h,
+               static_cast<uint32_t>(hr));
     }
     return -1;
   };
@@ -202,12 +295,25 @@ int DxgiNv12Frame::Readback(void* owner, uint8_t* destination, size_t size) {
   D3D11_MAPPED_SUBRESOURCE map{};
   const HRESULT hr = context->Map(slot.staging_.Get(), 0, D3D11_MAP_READ, 0, &map);
   if (FAILED(hr)) return failed(hr);
-  const auto* y = static_cast<const uint8_t*>(map.pData);
-  const int result = libyuv::NV12Copy(
-      y, map.RowPitch, y + size_t(map.RowPitch) * h, map.RowPitch, destination,
-      w, destination + pixels, w, w, h);
+  const auto* src = static_cast<const uint8_t*>(map.pData);
+  bool ok = false;
+  // copy_to_nv12 always produces untagged BT.601 Limited NV12 so CPU
+  // compositors, web cursor frames, and software encoders stay color-accurate.
+  if (slot.is_ayuv444_) {
+    ok = dxgi_color::ConvertBt709FullAyuvToBt601LimitedNv12(
+        src, map.RowPitch, destination, size, w, h);
+  } else if (slot.bt709_full_range_) {
+    ok = dxgi_color::ConvertBt709FullNv12ToBt601LimitedNv12(
+        src, map.RowPitch, src + static_cast<size_t>(map.RowPitch) * h,
+        map.RowPitch, destination, size, w, h);
+  } else {
+    ok = libyuv::NV12Copy(src, map.RowPitch,
+                          src + static_cast<size_t>(map.RowPitch) * h,
+                          map.RowPitch, destination, w, destination + pixels, w,
+                          w, h) == 0;
+  }
   context->Unmap(slot.staging_.Get(), 0);
-  if (result != 0) return failed(E_FAIL);
+  if (!ok) return failed(E_FAIL);
   slot.readback_failures_->store(0, std::memory_order_relaxed);
   return 0;
 }
@@ -216,6 +322,7 @@ bool DxgiNv12Frames::InitBgraShaders() {
   vertex_shader_.Reset();
   y_shader_.Reset();
   uv_shader_.Reset();
+  ayuv_shader_.Reset();
   const auto compile = [](const char* entry, const char* profile,
                           ID3DBlob** code) {
     return D3DCompile(kBgraToNv12, sizeof(kBgraToNv12) - 1, nullptr, nullptr,
@@ -236,13 +343,23 @@ bool DxgiNv12Frames::InitBgraShaders() {
                                                 code->GetBufferSize(), nullptr,
                                                 &shader));
   };
+  const char* luma_entry =
+      prefer_bt709_full_range_ ? "LumaBt709Full" : "LumaBt601Limited";
+  const char* chroma_entry =
+      prefer_bt709_full_range_ ? "ChromaBt709Full" : "ChromaBt601Limited";
   ComPtr<ID3D11PixelShader> y_shader, uv_shader;
-  if (!create_pixel_shader("Luma", y_shader) ||
-      !create_pixel_shader("Chroma", uv_shader))
+  if (!create_pixel_shader(luma_entry, y_shader) ||
+      !create_pixel_shader(chroma_entry, uv_shader))
     return false;
+  ComPtr<ID3D11PixelShader> ayuv_shader;
+  if (!create_pixel_shader("AyuvBt709Full", ayuv_shader)) {
+    ayuv_disabled_ = true;
+    LOG_WARN("DXGI: BGRA->AYUV444 pixel shader init failed; keeping NV12");
+  }
   vertex_shader_ = std::move(vertex_shader);
   y_shader_ = std::move(y_shader);
   uv_shader_ = std::move(uv_shader);
+  ayuv_shader_ = std::move(ayuv_shader);
   return true;
 }
 
@@ -301,6 +418,28 @@ void DxgiNv12Frames::DrawNv12(const DxgiNv12Frame& slot,
   context_->OMSetRenderTargets(0, nullptr, nullptr);
 }
 
+void DxgiNv12Frames::DrawAyuv(const DxgiNv12Frame& slot,
+                              ID3D11ShaderResourceView* bgra_view) {
+  context_->IASetInputLayout(nullptr);
+  context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  context_->VSSetShader(vertex_shader_.Get(), nullptr, 0);
+  context_->GSSetShader(nullptr, nullptr, 0);
+  context_->RSSetState(nullptr);
+  context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+  context_->OMSetDepthStencilState(nullptr, 0);
+  context_->PSSetShaderResources(0, 1, &bgra_view);
+  const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(source_width_),
+                                static_cast<float>(source_height_), 0.0f, 1.0f};
+  ID3D11RenderTargetView* target = slot.ayuv_target_.Get();
+  context_->RSSetViewports(1, &viewport);
+  context_->OMSetRenderTargets(1, &target, nullptr);
+  context_->PSSetShader(ayuv_shader_.Get(), nullptr, 0);
+  context_->Draw(3, 0);
+  ID3D11ShaderResourceView* no_input = nullptr;
+  context_->PSSetShaderResources(0, 1, &no_input);
+  context_->OMSetRenderTargets(0, nullptr, nullptr);
+}
+
 bool DxgiNv12Frames::Init(const D3D11_TEXTURE2D_DESC& desc, UINT width,
                           UINT height) {
   device_->GetImmediateContext(&context_);
@@ -352,8 +491,13 @@ bool DxgiNv12Frames::Init(const D3D11_TEXTURE2D_DESC& desc, UINT width,
 
   D3D11_VIDEO_PROCESSOR_COLOR_SPACE rgb{}, yuv{};
   rgb.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
-  yuv.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
-  yuv.YCbCr_Matrix = 0;  // BT.601, matching libyuv::ARGBToNV12.
+  if (prefer_bt709_full_range_) {
+    yuv.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+    yuv.YCbCr_Matrix = 1;  // BT.709 Full Range.
+  } else {
+    yuv.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+    yuv.YCbCr_Matrix = 0;  // BT.601 Limited, matching libyuv::ARGBToNV12.
+  }
   video_context_->VideoProcessorSetStreamColorSpace(
       processor_.Get(), 0, desc.Format == DXGI_FORMAT_NV12 ? &yuv : &rgb);
   video_context_->VideoProcessorSetOutputColorSpace(processor_.Get(), &yuv);
@@ -375,7 +519,7 @@ bool DxgiNv12Frames::Init(const D3D11_TEXTURE2D_DESC& desc, UINT width,
 
 std::unique_ptr<DxgiNv12Frames> DxgiNv12Frames::CreateForCapture(
     ID3D11Device* device, UINT vendor_id, ComPtr<WmfCaptureDemand>& demand,
-    ID3D11Device* consumer) {
+    ID3D11Device* consumer, bool prefer_ayuv444) {
   demand.Reset();
   // GDI passes a separate consumer device. Keep its AMD path on CPU until
   // NV12 sharing and keyed-mutex handoff across devices are validated there.
@@ -387,16 +531,39 @@ std::unique_ptr<DxgiNv12Frames> DxgiNv12Frames::CreateForCapture(
             __uuidof(minirtc::D3D11CaptureFeedback), feedback.Get())))
       return nullptr;
     demand = std::move(feedback);
-    return std::make_unique<DxgiNv12Frames>(device, consumer);
+    return std::make_unique<DxgiNv12Frames>(
+        device, consumer, std::make_shared<std::atomic_uint>(0),
+        /*prefer_bt709_full_range=*/true,
+        /*prefer_ayuv444=*/!consumer && prefer_ayuv444);
   }
 #if USE_CUDA
-  if (vendor_id == 0x10DE) return std::make_unique<DxgiNv12Frames>(device, consumer);
+  if (vendor_id == 0x10DE) {
+    return std::make_unique<DxgiNv12Frames>(
+        device, consumer, std::make_shared<std::atomic_uint>(0),
+        /*prefer_bt709_full_range=*/true, prefer_ayuv444);
+  }
 #endif
+  (void)prefer_ayuv444;
   return nullptr;
+}
+
+void DxgiNv12Frames::SetPreferAyuv444(bool enabled) {
+  if (prefer_ayuv444_ == enabled) return;
+  prefer_ayuv444_ = enabled;
+  if (!enabled) {
+    ayuv_slots_ = {};
+    ayuv_logged_ = false;
+  }
 }
 
 bool DxgiNv12Frames::HasAvailableOutput() const {
   if (disabled_ || HasPersistentReadbackFailure()) return false;
+  if (IsAyuv444Active()) {
+    return std::any_of(ayuv_slots_.begin(), ayuv_slots_.end(),
+                       [](const auto& slot) {
+                         return !slot || slot->refs_.load() == 1;
+                       });
+  }
   return std::any_of(slots_.begin(), slots_.end(), [](const auto& slot) {
     return !slot || slot->refs_.load() == 1;
   });
@@ -418,7 +585,8 @@ HRESULT DxgiNv12Frames::ProcessFrame(ID3D11Texture2D* texture,
         DrawNv12(slot, direct_view.Get());
         if (!direct_input_logged_) {
           direct_input_logged_ = true;
-          LOG_INFO("DXGI: direct zero-copy shader BGRA->NV12 enabled ({}x{})",
+          LOG_INFO("DXGI: direct zero-copy shader BGRA->NV12 ({}) enabled ({}x{})",
+                   prefer_bt709_full_range_ ? "BT.709 Full" : "BT.601 Limited",
                    desc.Width, desc.Height);
         }
         return S_OK;
@@ -469,10 +637,85 @@ HRESULT DxgiNv12Frames::ProcessFrame(ID3D11Texture2D* texture,
                                            0, 1, &stream);
 }
 
+HRESULT DxgiNv12Frames::ProcessAyuvFrame(ID3D11Texture2D* texture,
+                                         const D3D11_TEXTURE2D_DESC& desc,
+                                         const DxgiNv12Frame& slot) {
+  if (!vertex_shader_ || !ayuv_shader_) return E_FAIL;
+  if (direct_input_supported_ &&
+      (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0) {
+    ComPtr<ID3D11ShaderResourceView> direct_view;
+    if (SUCCEEDED(
+            device_->CreateShaderResourceView(texture, nullptr, &direct_view))) {
+      DrawAyuv(slot, direct_view.Get());
+      if (!ayuv_logged_) {
+        ayuv_logged_ = true;
+        LOG_INFO("DXGI: direct zero-copy shader BGRA->AYUV444 (BT.709 Full) "
+                 "enabled ({}x{})",
+                 desc.Width, desc.Height);
+      }
+      return S_OK;
+    }
+    direct_input_supported_ = false;
+  }
+  if (!EnsureCopyFallback(desc)) return E_FAIL;
+  context_->CopyResource(source_.Get(), texture);
+  DrawAyuv(slot, bgra_view_.Get());
+  if (!ayuv_logged_) {
+    ayuv_logged_ = true;
+    LOG_INFO("DXGI: shader BGRA->AYUV444 (BT.709 Full) enabled ({}x{})",
+             desc.Width, desc.Height);
+  }
+  return S_OK;
+}
+
+ComPtr<DxgiNv12Frame> DxgiNv12Frames::ConvertAyuv(
+    ID3D11Texture2D* texture, const D3D11_TEXTURE2D_DESC& desc, UINT width,
+    UINT height) {
+  for (auto& slot : ayuv_slots_) {
+    if (!slot) {
+      slot.Attach(new DxgiNv12Frame);
+      if (!slot->InitAyuv444(device_.Get(), width, height,
+                             consumer_device_.Get())) {
+        ayuv_disabled_ = true;
+        ayuv_slots_ = {};
+        LOG_WARN("DXGI: shared AYUV 4:4:4 output unavailable ({}x{}); falling "
+                 "back to NV12 zero-copy",
+                 width, height);
+        return {};
+      }
+      slot->readback_failures_ = readback_failures_;
+    }
+    if (slot->refs_.load(std::memory_order_acquire) != 1) continue;
+    const HRESULT acquired = slot->output_key_->AcquireSync(0, 0);
+    if (acquired == WAIT_TIMEOUT) continue;
+    if (acquired != S_OK) {
+      ayuv_disabled_ = true;
+      ayuv_slots_ = {};
+      LOG_WARN("DXGI: acquiring shared AYUV 4:4:4 surface failed ({:#x}); "
+               "falling back to NV12 zero-copy",
+               static_cast<unsigned>(acquired));
+      return {};
+    }
+    const HRESULT blt = ProcessAyuvFrame(texture, desc, *slot.Get());
+    const HRESULT released = slot->output_key_->ReleaseSync(0);
+    if (FAILED(blt) || FAILED(released)) {
+      ayuv_disabled_ = true;
+      ayuv_slots_ = {};
+      LOG_WARN("DXGI: AYUV 4:4:4 conversion failed ({:#x}, {:#x}); falling "
+               "back to NV12 zero-copy",
+               static_cast<unsigned>(blt), static_cast<unsigned>(released));
+      return {};
+    }
+    return slot;
+  }
+  return {};
+}
+
 ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* desktop) {
+  if (!desktop) return {};
   D3D11_TEXTURE2D_DESC desc{};
   desktop->GetDesc(&desc);
-  if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
+  if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || !desc.Width || !desc.Height ||
       ((desc.Width | desc.Height) & 1))
     return {};
   return Convert(desktop, desc, desc.Width, desc.Height);
@@ -483,8 +726,11 @@ ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* texture,
                                               UINT width, UINT height) {
   if (disabled_) return {};
   if (context_ &&
-      (source_width_ != desc.Width || source_height_ != desc.Height))
-    *this = DxgiNv12Frames(device_.Get(), consumer_device_.Get(), readback_failures_);
+      (source_width_ != desc.Width || source_height_ != desc.Height)) {
+    *this = DxgiNv12Frames(device_.Get(), consumer_device_.Get(),
+                           readback_failures_, prefer_bt709_full_range_,
+                           prefer_ayuv444_);
+  }
   if (!context_ && !Init(desc, width, height)) {
     disabled_ = true;
     LOG_WARN(
@@ -492,11 +738,22 @@ ComPtr<DxgiNv12Frame> DxgiNv12Frames::Convert(ID3D11Texture2D* texture,
         "conversion");
     return {};
   }
+  if (prefer_ayuv444_ && !ayuv_disabled_ && vertex_shader_ && ayuv_shader_ &&
+      desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && desc.Width == width &&
+      desc.Height == height) {
+    auto ayuv = ConvertAyuv(texture, desc, width, height);
+    if (ayuv) return ayuv;
+    // If AYUV was disabled due to creation/driver error, seamlessly fall
+    // through to NV12 in the same frame; if all AYUV slots are simply in use,
+    // honor backpressure like the NV12 pool.
+    if (!ayuv_disabled_) return {};
+  }
   for (auto& slot : slots_) {
     if (!slot) {
       slot.Attach(new DxgiNv12Frame);
       if (!slot->Init(device_.Get(), video_.Get(), enumerator_.Get(), width,
-                      height, consumer_device_.Get())) {
+                      height, consumer_device_.Get(),
+                      prefer_bt709_full_range_)) {
         disabled_ = true;
         LOG_WARN("DXGI: shared NV12 output unavailable; using CPU conversion");
         return {};

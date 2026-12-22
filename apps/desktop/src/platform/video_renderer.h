@@ -42,6 +42,12 @@ public:
     uint64_t sequence = 0;
   };
 
+  struct VideoColorSpace {
+    bool full_range = false;
+    bool bt709 = false;
+    bool operator==(const VideoColorSpace&) const = default;
+  };
+
   struct DirectScanoutStatsOverlay {
     enum class Style {
       Translucent = 0,
@@ -100,6 +106,20 @@ public:
                                         const uint8_t* data, size_t size,
                                         int width, int height,
                                         VideoLatencyFrame timing = {}) = 0;
+  // Color-tagged variants preserving BT.709 / Full Range metadata for GPU
+  // renderers while keeping default forwarding for software/legacy backends.
+  virtual SubmitResult SubmitNv12WithColor(std::string_view remote_id,
+                                           const uint8_t* data, size_t size,
+                                           int width, int height,
+                                           VideoColorSpace /*color*/,
+                                           VideoLatencyFrame timing = {}) {
+    return SubmitNv12(remote_id, data, size, width, height, timing);
+  }
+  virtual SubmitResult SubmitCachedNv12WithColor(
+      std::string_view remote_id, const uint8_t* data, size_t size, int width,
+      int height, VideoColorSpace /*color*/, VideoLatencyFrame timing = {}) {
+    return SubmitCachedNv12(remote_id, data, size, width, height, timing);
+  }
   // Retains a platform-native decoded frame when the backend supports its
   // storage and handle types. Unsupported backends keep the default fallback.
   virtual SubmitResult SubmitNativeFrame(std::string_view,

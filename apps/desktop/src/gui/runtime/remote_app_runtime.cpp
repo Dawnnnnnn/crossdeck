@@ -338,6 +338,7 @@ struct RemoteAppRuntime::CaptureShared {
   std::atomic<bool> stopped{false};
   std::atomic<bool> keyframe_pending{true};
   std::atomic<bool> backend_reset{false};
+  std::atomic<bool> frame_delivered{false};
   std::atomic<int> target_fps{60};
   std::atomic<int> frame_width{0};
   std::atomic<int> frame_height{0};
@@ -352,6 +353,8 @@ struct RemoteAppRuntime::HostSession {
   bool view_only = false;
   bool active = false;
   bool retired = false;
+  bool rebuild_pending = false;
+  int backend_reset_retries = 0;
   uint64_t target_window_id = 0;
   uint32_t target_pid = 0;
   RemoteAppState last_state{};
@@ -579,86 +582,22 @@ void RemoteAppRuntime::DestroyCapturerOutsideLock(
   shared.reset();
 }
 
-void RemoteAppRuntime::ExecuteListWindows(const std::string& remote_id,
-                                          const RemoteAppMessage& request) {
-  auto windows = EnumeratePlatformWindows(/*exclude_current_process=*/true);
-  if (windows.size() > kMaxRemoteAppWindows) {
-    windows.resize(kMaxRemoteAppWindows);
-  }
-  SendHostReply(remote_id,
-                MakeWindowListResponse(std::move(windows), request.request_id,
-                                       request.slot, true));
-}
-
-void RemoteAppRuntime::ExecuteSelectWindow(const std::string& remote_id,
-                                           uint64_t epoch,
-                                           const RemoteAppMessage& request) {
-  const auto allowed =
-      EnumeratePlatformWindows(/*exclude_current_process=*/true);
-  if (!ValidateRemoteAppTargetWindowId(request.window_id, allowed)) {
-    RemoteAppState err_state{};
-    err_state.active = false;
-    err_state.slot = request.slot;
-    err_state.window_id = request.window_id;
-    err_state.reason = "window_not_found";
-    SendHostReply(remote_id, MakeWindowStateEvent(err_state, request.request_id,
-                                                  false, "window_not_found"));
-    return;
-  }
-
-  RemoteAppWindowInfo target_info{};
-  bool found_info = false;
-  for (const auto& win : allowed) {
-    if (win.window_id == request.window_id) {
-      target_info = win;
-      found_info = true;
-      break;
-    }
-  }
-  if (!found_info && !QueryPlatformWindowInfo(request.window_id, &target_info)) {
-    RemoteAppState err_state{};
-    err_state.active = false;
-    err_state.slot = request.slot;
-    err_state.window_id = request.window_id;
-    err_state.reason = "window_not_found";
-    SendHostReply(remote_id, MakeWindowStateEvent(err_state, request.request_id,
-                                                  false, "window_not_found"));
-    return;
-  }
-
-  if (target_info.minimized) {
-    RestorePlatformWindow(request.window_id, target_info.pid);
-  }
-  ActivatePlatformWindow(request.window_id, target_info.pid);
-
-  // Stop any previous window capturer for this controller outside the lock.
-  std::unique_ptr<ScreenCapturer> old_capturer;
-  std::shared_ptr<CaptureShared> old_shared;
-  {
-    std::lock_guard lock(mutex_);
-    if (const auto it = host_sessions_.find(remote_id);
-        it != host_sessions_.end() && it->second) {
-      old_capturer = std::move(it->second->capturer);
-      old_shared = std::move(it->second->shared);
-      it->second->active = false;
-      it->second->drag_anchor.Reset();
-    }
-  }
-  DestroyCapturerOutsideLock(std::move(old_capturer), std::move(old_shared));
-
-  const int target_fps = std::clamp(
-      owner_.preview_subscriptions_.CaptureFrameRate({remote_id}), 15, 144);
-  const bool show_cursor = PrivacySessionPolicy::IsWebController(remote_id);
+bool RemoteAppRuntime::StartWindowCapturer(
+    const std::string& remote_id, uint64_t window_id,
+    const RemoteAppFrameGeometry& initial_geometry, int target_fps,
+    bool show_cursor, std::unique_ptr<ScreenCapturer>* out_capturer,
+    std::shared_ptr<CaptureShared>* out_shared) {
+  if (!out_capturer || !out_shared || window_id == 0) return false;
 
   auto shared = std::make_shared<CaptureShared>();
   shared->target_fps.store(target_fps, std::memory_order_relaxed);
   {
     std::lock_guard geom_lock(shared->geom_mutex);
-    shared->geometry = BuildInitialGeometry(target_info);
+    shared->geometry = initial_geometry;
   }
 
   const std::string wire_stream = MakeDisplayStreamId(0);
-  auto frame_cb = [this, remote_id, wire_stream, shared](
+  auto frame_cb = [this, remote_id, window_id, wire_stream, shared](
                       unsigned char* data, int size, int width, int height,
                       const char* /*source*/,
                       const MiniRtcNativeVideoFrame* native_frame) {
@@ -667,7 +606,10 @@ void RemoteAppRuntime::ExecuteSelectWindow(const std::string& remote_id,
       return;
     }
     if (size == ScreenCapturer::kBackendReset) {
-      shared->backend_reset.store(true, std::memory_order_release);
+      if (!shared->backend_reset.exchange(true, std::memory_order_acq_rel)) {
+        LOG_WARN("RemoteApp: capturer signaled backend_reset for window_id={}",
+                 window_id);
+      }
       return;
     }
     if (!data && !native_frame) return;
@@ -677,8 +619,9 @@ void RemoteAppRuntime::ExecuteSelectWindow(const std::string& remote_id,
     if (owner_.DeferDisplayPublication()) return;
 #endif
     const auto privacy_snap = owner_.privacy_.Snapshot();
-    if (privacy_snap.remote_paused || privacy_snap.input_blocked) return;
+    if (privacy_snap.remote_paused) return;
 
+    shared->frame_delivered.store(true, std::memory_order_release);
     shared->frame_width.store(width, std::memory_order_relaxed);
     shared->frame_height.store(height, std::memory_order_relaxed);
     {
@@ -717,36 +660,65 @@ void RemoteAppRuntime::ExecuteSelectWindow(const std::string& remote_id,
 #if defined(_WIN32)
   {
     const HWND hwnd =
-        reinterpret_cast<HWND>(static_cast<uintptr_t>(request.window_id));
+        reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id));
     auto wgc = WgcPluginCapturer::CreateForWindow(hwnd, &shared->target_fps);
-    if (wgc && wgc->SupportsWindowCapture() &&
-        wgc->Init(target_fps, frame_cb) == 0 && wgc->Start(show_cursor) == 0) {
-      capturer = std::move(wgc);
-      started = true;
-    } else if (wgc) {
+    if (!wgc) {
+      LOG_WARN("RemoteApp: failed to create WGC window capturer for window_id={}",
+               window_id);
+    } else if (!wgc->SupportsWindowCapture()) {
+      LOG_WARN("RemoteApp: WGC plugin does not support window capture");
       wgc->Destroy();
+    } else {
+      const int init_ret = wgc->Init(target_fps, frame_cb);
+      if (init_ret != 0) {
+        LOG_WARN("RemoteApp: WGC Init failed for window_id={}, ret={}",
+                 window_id, init_ret);
+        wgc->Destroy();
+      } else {
+        const int start_ret = wgc->Start(show_cursor);
+        if (start_ret != 0) {
+          LOG_WARN("RemoteApp: WGC Start failed for window_id={}, ret={}",
+                   window_id, start_ret);
+          wgc->Destroy();
+        } else {
+          capturer = std::move(wgc);
+          started = true;
+        }
+      }
     }
   }
 #elif defined(__APPLE__)
   {
     auto sck = std::make_unique<ScreenCapturerSck>();
     sck->SetPrivacyController(&owner_.privacy_);
-    if (sck->SetTargetWindow(request.window_id) == 0 &&
-        sck->Init(target_fps, frame_cb) == 0 && sck->Start(show_cursor) == 0) {
+    const int target_ret = sck->SetTargetWindow(window_id);
+    const int init_ret = target_ret == 0 ? sck->Init(target_fps, frame_cb) : -1;
+    const int start_ret = init_ret == 0 ? sck->Start(show_cursor) : -1;
+    if (target_ret == 0 && init_ret == 0 && start_ret == 0) {
       capturer = std::move(sck);
       started = true;
     } else {
+      LOG_WARN(
+          "RemoteApp: SCK start failed for window_id={}, target_ret={}, "
+          "init_ret={}, start_ret={}",
+          window_id, target_ret, init_ret, start_ret);
       sck->Destroy();
     }
   }
 #elif defined(__linux__) && !defined(__OHOS__)
   if (!IsWaylandSession()) {
     auto x11 = std::make_unique<ScreenCapturerX11>();
-    if (x11->SetTargetWindow(request.window_id) == 0 &&
-        x11->Init(target_fps, frame_cb) == 0 && x11->Start(show_cursor) == 0) {
+    const int target_ret = x11->SetTargetWindow(window_id);
+    const int init_ret = target_ret == 0 ? x11->Init(target_fps, frame_cb) : -1;
+    const int start_ret = init_ret == 0 ? x11->Start(show_cursor) : -1;
+    if (target_ret == 0 && init_ret == 0 && start_ret == 0) {
       capturer = std::move(x11);
       started = true;
     } else {
+      LOG_WARN(
+          "RemoteApp: X11 start failed for window_id={}, target_ret={}, "
+          "init_ret={}, start_ret={}",
+          window_id, target_ret, init_ret, start_ret);
       x11->Destroy();
     }
   }
@@ -757,6 +729,108 @@ void RemoteAppRuntime::ExecuteSelectWindow(const std::string& remote_id,
 
   if (!started || !capturer) {
     shared->stopped.store(true, std::memory_order_release);
+    return false;
+  }
+
+  *out_capturer = std::move(capturer);
+  *out_shared = std::move(shared);
+  return true;
+}
+
+void RemoteAppRuntime::ExecuteListWindows(const std::string& remote_id,
+                                          const RemoteAppMessage& request) {
+  auto windows = EnumeratePlatformWindows(/*exclude_current_process=*/true);
+  if (windows.size() > kMaxRemoteAppWindows) {
+    windows.resize(kMaxRemoteAppWindows);
+  }
+  SendHostReply(remote_id,
+                MakeWindowListResponse(std::move(windows), request.request_id,
+                                       request.slot, true));
+}
+
+void RemoteAppRuntime::ExecuteSelectWindow(const std::string& remote_id,
+                                           uint64_t epoch,
+                                           const RemoteAppMessage& request) {
+  const auto allowed =
+      EnumeratePlatformWindows(/*exclude_current_process=*/true);
+  if (!ValidateRemoteAppTargetWindowId(request.window_id, allowed)) {
+    LOG_WARN("RemoteApp: select window rejected, window_id={} not found",
+             request.window_id);
+    RemoteAppState err_state{};
+    err_state.active = false;
+    err_state.slot = request.slot;
+    err_state.window_id = request.window_id;
+    err_state.reason = "window_not_found";
+    SendHostReply(remote_id, MakeWindowStateEvent(err_state, request.request_id,
+                                                  false, "window_not_found"));
+    return;
+  }
+
+  RemoteAppWindowInfo target_info{};
+  bool found_info = false;
+  for (const auto& win : allowed) {
+    if (win.window_id == request.window_id) {
+      target_info = win;
+      found_info = true;
+      break;
+    }
+  }
+  if (!found_info && !QueryPlatformWindowInfo(request.window_id, &target_info)) {
+    LOG_WARN(
+        "RemoteApp: select window rejected, window_id={} unavailable on query",
+        request.window_id);
+    RemoteAppState err_state{};
+    err_state.active = false;
+    err_state.slot = request.slot;
+    err_state.window_id = request.window_id;
+    err_state.reason = "window_not_found";
+    SendHostReply(remote_id, MakeWindowStateEvent(err_state, request.request_id,
+                                                  false, "window_not_found"));
+    return;
+  }
+
+  if (target_info.minimized) {
+    RestorePlatformWindow(request.window_id, target_info.pid);
+  }
+  ActivatePlatformWindow(request.window_id, target_info.pid);
+
+  // Stop any previous window capturer for this controller outside the lock.
+  std::unique_ptr<ScreenCapturer> old_capturer;
+  std::shared_ptr<CaptureShared> old_shared;
+  {
+    std::lock_guard lock(mutex_);
+    if (const auto it = host_sessions_.find(remote_id);
+        it != host_sessions_.end() && it->second) {
+      old_capturer = std::move(it->second->capturer);
+      old_shared = std::move(it->second->shared);
+      it->second->active = false;
+      it->second->rebuild_pending = false;
+      it->second->backend_reset_retries = 0;
+      it->second->drag_anchor.Reset();
+    }
+  }
+  DestroyCapturerOutsideLock(std::move(old_capturer), std::move(old_shared));
+
+  const int target_fps = (std::clamp)(
+      owner_.preview_subscriptions_.CaptureFrameRate({remote_id}), 15, 144);
+  const bool show_cursor = PrivacySessionPolicy::IsWebController(remote_id);
+
+  LOG_INFO(
+      "RemoteApp: selecting window_id={} app='{}' bounds=({},{},{}x{}) "
+      "minimized={} fps={}",
+      request.window_id, target_info.app_name, target_info.left,
+      target_info.top, target_info.width, target_info.height,
+      target_info.minimized, target_fps);
+
+  std::unique_ptr<ScreenCapturer> capturer;
+  std::shared_ptr<CaptureShared> shared;
+  const bool started = StartWindowCapturer(
+      remote_id, request.window_id, BuildInitialGeometry(target_info),
+      target_fps, show_cursor, &capturer, &shared);
+
+  if (!started || !capturer || !shared) {
+    LOG_WARN("RemoteApp: capture start failed for window_id={} app='{}'",
+             request.window_id, target_info.app_name);
     RemoteAppState err_state{};
     err_state.active = false;
     err_state.slot = request.slot;
@@ -808,6 +882,8 @@ void RemoteAppRuntime::ExecuteSelectWindow(const std::string& remote_id,
     session->connection_epoch = epoch;
     session->retired = false;
     session->active = true;
+    session->rebuild_pending = false;
+    session->backend_reset_retries = 0;
     session->target_window_id = request.window_id;
     session->target_pid = target_info.pid;
     session->last_state = active_state;
@@ -821,6 +897,8 @@ void RemoteAppRuntime::ExecuteSelectWindow(const std::string& remote_id,
   SetControllerDesktopSuppression(remote_id, /*suppress_desktop=*/true,
                                   /*remote_app_active=*/true,
                                   /*reset_main_slot_to_primary=*/true);
+  LOG_INFO("RemoteApp: capture started for window_id={} app='{}'",
+           request.window_id, target_info.app_name);
   SendHostReply(remote_id,
                 MakeWindowStateEvent(active_state, request.request_id, true));
 }
@@ -829,13 +907,17 @@ void RemoteAppRuntime::ExecuteExitRemoteApp(const std::string& remote_id,
                                             const RemoteAppMessage& request) {
   std::unique_ptr<ScreenCapturer> old_capturer;
   std::shared_ptr<CaptureShared> old_shared;
+  uint64_t exited_window_id = 0;
   {
     std::lock_guard lock(mutex_);
     if (const auto it = host_sessions_.find(remote_id);
         it != host_sessions_.end() && it->second) {
+      exited_window_id = it->second->target_window_id;
       old_capturer = std::move(it->second->capturer);
       old_shared = std::move(it->second->shared);
       it->second->active = false;
+      it->second->rebuild_pending = false;
+      it->second->backend_reset_retries = 0;
       it->second->remote_app_only = false;
       it->second->target_window_id = 0;
       it->second->target_pid = 0;
@@ -843,6 +925,8 @@ void RemoteAppRuntime::ExecuteExitRemoteApp(const std::string& remote_id,
       it->second->drag_anchor.Reset();
     }
   }
+  LOG_INFO("RemoteApp: exiting RemoteApp mode for window_id={}",
+           exited_window_id);
   DestroyCapturerOutsideLock(std::move(old_capturer), std::move(old_shared));
 
   SetControllerDesktopSuppression(remote_id, /*suppress_desktop=*/false,
@@ -1073,8 +1157,7 @@ void RemoteAppRuntime::TickHost() {
 
   const bool screen_locked = IsHostScreenLocked();
   const auto privacy_snap = owner_.privacy_.Snapshot();
-  const bool privacy_blocked =
-      privacy_snap.remote_paused || privacy_snap.input_blocked;
+  const bool privacy_blocked = privacy_snap.remote_paused;
 
   for (const auto& id : active_ids) {
     if (screen_locked) {
@@ -1093,6 +1176,8 @@ void RemoteAppRuntime::TickHost() {
         old_capturer = std::move(it->second->capturer);
         old_shared = std::move(it->second->shared);
         it->second->active = false;
+        it->second->rebuild_pending = false;
+        it->second->backend_reset_retries = 0;
         it->second->target_window_id = 0;
         it->second->drag_anchor.Reset();
         it->second->last_poll = now;
@@ -1126,7 +1211,7 @@ void RemoteAppRuntime::TickHost() {
     if (privacy_blocked) continue;
 
     // Update target FPS dynamically if controller changed video settings.
-    const int desired_fps = std::clamp(
+    const int desired_fps = (std::clamp)(
         owner_.preview_subscriptions_.CaptureFrameRate({id}), 15, 144);
     if (session->shared) {
       const int prev_fps =
@@ -1137,8 +1222,12 @@ void RemoteAppRuntime::TickHost() {
     }
 
     const bool backend_reset =
+        session->rebuild_pending ||
+        (session->shared &&
+         session->shared->backend_reset.load(std::memory_order_acquire));
+    const bool frame_delivered =
         session->shared &&
-        session->shared->backend_reset.load(std::memory_order_acquire);
+        session->shared->frame_delivered.load(std::memory_order_acquire);
     const int fw = session->shared
                        ? session->shared->frame_width.load(std::memory_order_relaxed)
                        : 0;
@@ -1149,49 +1238,208 @@ void RemoteAppRuntime::TickHost() {
     PolledWindowSnapshot polled = PollCapturerWindowState(
         session->capturer.get(), session->target_window_id, fw, fh,
         session->last_state);
-    if (backend_reset) {
-      polled.closed = true;
+    if (backend_reset && !polled.closed) {
+      // Double-check live OS window existence before deciding between genuine
+      // closure and capture backend recovery.
+      RemoteAppWindowInfo probe_info{};
+      if (!QueryPlatformWindowInfo(session->target_window_id, &probe_info)) {
+        polled.valid = true;
+        polled.closed = true;
+      }
     }
     if (!polled.valid) continue;
 
-    if (polled.closed) {
+    if (!polled.closed && !backend_reset && frame_delivered &&
+        session->backend_reset_retries > 0) {
+      session->backend_reset_retries = 0;
+    }
+
+    const auto finish_session = [&](bool is_window_closed,
+                                    const char* reason_code,
+                                    bool accepted_event,
+                                    const char* error_code) {
       std::unique_ptr<ScreenCapturer> old_capturer;
       std::shared_ptr<CaptureShared> old_shared;
       bool keep_suppressing = false;
-      uint64_t closed_id = 0;
-      std::string closed_title;
-      std::string closed_app;
+      uint64_t ended_id = 0;
+      std::string ended_title;
+      std::string ended_app;
+      int retries_used = 0;
       {
         std::lock_guard lock(mutex_);
         const auto it = host_sessions_.find(id);
-        if (it == host_sessions_.end() || it->second != session) continue;
-        closed_id = session->target_window_id;
-        closed_title = session->last_state.title;
-        closed_app = session->last_state.app_name;
+        if (it == host_sessions_.end() || it->second != session) return;
+        ended_id = session->target_window_id;
+        ended_title = session->last_state.title;
+        ended_app = session->last_state.app_name;
+        retries_used = session->backend_reset_retries;
         keep_suppressing = session->remote_app_only;
         old_capturer = std::move(session->capturer);
         old_shared = std::move(session->shared);
         session->active = false;
+        session->rebuild_pending = false;
+        session->backend_reset_retries = 0;
         session->target_window_id = 0;
         session->target_pid = 0;
         session->drag_anchor.Reset();
         session->last_state = {};
+      }
+      if (is_window_closed) {
+        LOG_INFO(
+            "RemoteApp: target window closed window_id={} app='{}' "
+            "backend_reset={}",
+            ended_id, ended_app, backend_reset);
+      } else {
+        LOG_WARN(
+            "RemoteApp: capture failed for alive window_id={} app='{}' after "
+            "{} retries; reporting {}",
+            ended_id, ended_app, retries_used, reason_code);
       }
       DestroyCapturerOutsideLock(std::move(old_capturer), std::move(old_shared));
       SetControllerDesktopSuppression(id, keep_suppressing, false, false);
       if (!keep_suppressing) {
         owner_.devices_.RequestDesktopKeyframe();
       }
-      RemoteAppState closed_state{};
-      closed_state.active = false;
-      closed_state.slot = 0;
-      closed_state.window_id = closed_id;
-      closed_state.title = std::move(closed_title);
-      closed_state.app_name = std::move(closed_app);
-      closed_state.closed = true;
-      closed_state.minimized = false;
-      closed_state.reason = "window_closed";
-      SendHostReply(id, MakeWindowStateEvent(closed_state));
+      RemoteAppState end_state{};
+      end_state.active = false;
+      end_state.slot = 0;
+      end_state.window_id = ended_id;
+      end_state.title = std::move(ended_title);
+      end_state.app_name = std::move(ended_app);
+      end_state.closed = is_window_closed;
+      end_state.minimized = false;
+      end_state.reason = reason_code;
+      SendHostReply(id, MakeWindowStateEvent(end_state, /*request_id=*/0,
+                                             accepted_event, error_code));
+    };
+
+    const auto action = DecideRemoteAppBackendResetAction(
+        polled.closed, backend_reset, session->backend_reset_retries);
+
+    if (action == RemoteAppBackendResetAction::ReportWindowClosed) {
+      finish_session(/*is_window_closed=*/true, "window_closed",
+                     /*accepted_event=*/true, "");
+      continue;
+    }
+
+    if (action == RemoteAppBackendResetAction::RetryCaptureRebuild) {
+      const int attempt = session->backend_reset_retries + 1;
+      const uint64_t retry_window_id = session->target_window_id;
+      const uint64_t retry_epoch = session->connection_epoch;
+      const std::string retry_app = session->last_state.app_name;
+      RemoteAppFrameGeometry initial_geom = polled.geometry;
+      if (!initial_geom.window_bounds.valid() && session->shared) {
+        std::lock_guard geom_lock(session->shared->geom_mutex);
+        initial_geom = session->shared->geometry;
+      }
+
+      LOG_WARN(
+          "RemoteApp: backend_reset on alive window_id={} app='{}', "
+          "rebuilding capturer attempt {}/{}",
+          retry_window_id, retry_app, attempt,
+          kMaxRemoteAppBackendResetRetries);
+
+      std::unique_ptr<ScreenCapturer> old_capturer;
+      std::shared_ptr<CaptureShared> old_shared;
+      bool still_active = false;
+      {
+        std::lock_guard lock(mutex_);
+        const auto it = host_sessions_.find(id);
+        if (it != host_sessions_.end() && it->second == session &&
+            session->active && !session->retired &&
+            session->target_window_id == retry_window_id) {
+          still_active = true;
+          session->backend_reset_retries = attempt;
+          session->rebuild_pending = false;
+          old_capturer = std::move(session->capturer);
+          old_shared = std::move(session->shared);
+        }
+      }
+      if (!still_active) continue;
+      DestroyCapturerOutsideLock(std::move(old_capturer), std::move(old_shared));
+
+      const bool show_cursor = PrivacySessionPolicy::IsWebController(id);
+      std::unique_ptr<ScreenCapturer> new_capturer;
+      std::shared_ptr<CaptureShared> new_shared;
+      const bool rebuilt = StartWindowCapturer(
+          id, retry_window_id, initial_geom, desired_fps, show_cursor,
+          &new_capturer, &new_shared);
+
+      bool still_same_connection = false;
+      {
+        std::shared_lock lock(owner_.connection_status_mutex_);
+        const auto status_it = owner_.connection_status_.find(id);
+        const auto epoch_it = owner_.controller_connection_epochs_.find(id);
+        still_same_connection =
+            status_it != owner_.connection_status_.end() &&
+            status_it->second == MiniRtcConnectionConnected &&
+            epoch_it != owner_.controller_connection_epochs_.end() &&
+            epoch_it->second == retry_epoch;
+      }
+      if (!still_same_connection ||
+          shutting_down_.load(std::memory_order_acquire)) {
+        DestroyCapturerOutsideLock(std::move(new_capturer),
+                                   std::move(new_shared));
+        continue;
+      }
+
+      if (rebuilt && new_capturer && new_shared) {
+        bool installed = false;
+        {
+          std::lock_guard lock(mutex_);
+          const auto it = host_sessions_.find(id);
+          if (it != host_sessions_.end() && it->second == session &&
+              session->active && !session->retired &&
+              session->target_window_id == retry_window_id) {
+            session->capturer = std::move(new_capturer);
+            session->shared = std::move(new_shared);
+            session->rebuild_pending = false;
+            session->last_poll = std::chrono::steady_clock::now();
+            installed = true;
+          }
+        }
+        if (!installed) {
+          DestroyCapturerOutsideLock(std::move(new_capturer),
+                                     std::move(new_shared));
+        } else {
+          LOG_INFO(
+              "RemoteApp: capturer rebuild succeeded for window_id={} "
+              "(attempt {}/{})",
+              retry_window_id, attempt, kMaxRemoteAppBackendResetRetries);
+        }
+        continue;
+      }
+
+      LOG_WARN(
+          "RemoteApp: capturer rebuild failed for window_id={} (attempt {}/{})",
+          retry_window_id, attempt, kMaxRemoteAppBackendResetRetries);
+
+      RemoteAppWindowInfo post_retry_info{};
+      if (!QueryPlatformWindowInfo(retry_window_id, &post_retry_info)) {
+        finish_session(/*is_window_closed=*/true, "window_closed",
+                       /*accepted_event=*/true, "");
+        continue;
+      }
+      if (attempt < kMaxRemoteAppBackendResetRetries) {
+        std::lock_guard lock(mutex_);
+        const auto it = host_sessions_.find(id);
+        if (it != host_sessions_.end() && it->second == session &&
+            session->active && !session->retired &&
+            session->target_window_id == retry_window_id) {
+          session->rebuild_pending = true;
+          session->last_poll = std::chrono::steady_clock::now();
+        }
+        continue;
+      }
+
+      finish_session(/*is_window_closed=*/false, "capture_failed",
+                     /*accepted_event=*/false, "capture_failed");
+      continue;
+    }
+
+    if (action == RemoteAppBackendResetAction::ReportCaptureFailed) {
+      finish_session(/*is_window_closed=*/false, "capture_failed",
+                     /*accepted_event=*/false, "capture_failed");
       continue;
     }
 
@@ -1389,11 +1637,15 @@ void RemoteAppRuntime::HandleHostMessage(const std::string& remote_id,
         props->selected_display_ = 0;
       }
     } else {
-      state.last_error = msg.error;
+      if (msg.request_id == 0) {
+        state.active = msg.state.active;
+        state.state = msg.state;
+      }
+      state.last_error = !msg.error.empty() ? msg.error : msg.state.reason;
       if (!msg.state.reason.empty()) {
         state.state.reason = msg.state.reason;
       } else {
-        state.state.reason = msg.error;
+        state.state.reason = state.last_error;
       }
     }
     if (msg.request_id == 0 || msg.request_id == state.pending_request_id) {

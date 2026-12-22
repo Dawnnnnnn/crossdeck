@@ -17,6 +17,8 @@
 #include "minirtc.h"
 #include "native_video_frame.h"
 #include "network_proxy.h"
+#include "video_decoder_factory.h"
+#include "video_encoder_factory.h"
 #include "ws_client.h"
 
 using nlohmann::json;
@@ -67,6 +69,11 @@ bool IsValidDesktopEncodingMode(MiniRtcDesktopEncodingMode mode) {
          mode == MiniRtcDesktopEncodingModeEncoderDefault;
 }
 
+bool IsValidVideoChromaFormat(MiniRtcVideoChromaFormat chroma_format) {
+  return chroma_format == MiniRtcVideoChroma420 ||
+         chroma_format == MiniRtcVideoChroma444;
+}
+
 bool IsValidAudioFrameInput(const MiniRtcAudioFrame* audio_frame) {
   return audio_frame && audio_frame->data && audio_frame->size > 0;
 }
@@ -94,7 +101,9 @@ MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(const MiniRtcParams* params,
       !(params->use_cfg_file ? terminated(params->cfg_path) : terminated(params->signal_server_ip)))
     return nullptr;
 
-  if (!params->use_cfg_file && !IsValidDesktopEncodingMode(params->desktop_encoding_mode))
+  if (!params->use_cfg_file &&
+      (!IsValidDesktopEncodingMode(params->desktop_encoding_mode) ||
+       !IsValidVideoChromaFormat(params->video_chroma_format)))
     return nullptr;
 
   const char* directory = log_directory ? log_directory : params->log_path;
@@ -114,6 +123,7 @@ MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(const MiniRtcParams* params,
     peer_ptr->pc_params.enable_srtp = params->enable_srtp;
     peer_ptr->pc_params.video_content_type = params->video_content_type;
     peer_ptr->pc_params.desktop_encoding_mode = params->desktop_encoding_mode;
+    peer_ptr->pc_params.video_chroma_format = params->video_chroma_format;
     peer_ptr->pc_params.video_quality = params->video_quality;
     peer_ptr->pc_params.video_frame_rate = params->video_frame_rate;
     peer_ptr->pc_params.video_degradation_preference =
@@ -310,10 +320,12 @@ int MiniRtcUpdateConnectionSettingsWithCodec(MiniRtcPeerPtr* peer_ptr,
 
 int MiniRtcUpdateConnectionParams(MiniRtcPeerPtr* peer, const MiniRtcConnectionParams* params) {
   if (!peer || !peer->peer_connection || !params ||
-      !IsValidDesktopEncodingMode(params->desktop_encoding_mode)) return -1;
+      !IsValidDesktopEncodingMode(params->desktop_encoding_mode) ||
+      !IsValidVideoChromaFormat(params->video_chroma_format)) return -1;
   return peer->peer_connection->UpdateConnectionSettings(
       params->hardware_acceleration, params->video_codec, params->turn_mode,
-      params->desktop_encoding_mode == MiniRtcDesktopEncodingModeLowLoad);
+      params->desktop_encoding_mode == MiniRtcDesktopEncodingModeLowLoad,
+      params->video_chroma_format);
 }
 
 int MiniRtcSwitchNetworkRoute(MiniRtcPeerPtr* peer_ptr,
@@ -410,6 +422,24 @@ int MiniRtcRequestRemoteVideoKeyFrame(MiniRtcPeerPtr* peer_ptr,
       std::string(remote_id, remote_id_size), stream_id);
 }
 
+int MiniRtcQueryVideoCapabilities(MiniRtcVideoCapabilities* caps) {
+  if (!caps || caps->struct_size < sizeof(*caps)) return -1;
+  const uint32_t saved_size = caps->struct_size;
+  *caps = {};
+  caps->struct_size = saved_size;
+  caps->hevc_hw_encode =
+      minirtc::VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
+          minirtc::VideoCodecType::H265);
+  caps->hevc_hw_decode =
+      minirtc::VideoDecoderFactory::CheckIsHardwareAccelerationSupported(
+          minirtc::VideoCodecType::H265);
+  caps->hevc_444_hw_encode =
+      minirtc::VideoEncoderFactory::CheckIsHevc444HardwareEncodeSupported();
+  caps->hevc_444_hw_decode =
+      minirtc::VideoDecoderFactory::CheckIsHevc444HardwareDecodeSupported();
+  return 0;
+}
+
 int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char* remote_id,
                                size_t remote_id_size,
                                MiniRtcVideoQuality quality, int frame_rate,
@@ -422,6 +452,20 @@ int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char* remote_id,
     return -1;
   return peer_ptr->peer_connection->UpdateVideoSettings(
       std::string(remote_id, remote_id_size), quality, frame_rate, preference);
+}
+
+int MiniRtcUpdateVideoChromaFormat(MiniRtcPeerPtr* peer_ptr,
+                                   const char* remote_id,
+                                   size_t remote_id_size,
+                                   MiniRtcVideoChromaFormat chroma_format) {
+  if (!peer_ptr || !peer_ptr->peer_connection ||
+      !IsValidVideoChromaFormat(chroma_format) ||
+      ((remote_id == nullptr) != (remote_id_size == 0))) {
+    return -1;
+  }
+  return peer_ptr->peer_connection->UpdateVideoChromaFormat(
+      remote_id ? std::string(remote_id, remote_id_size) : std::string(),
+      chroma_format);
 }
 
 int MiniRtcUpdateVideoBitrateLimit(MiniRtcPeerPtr* peer_ptr,

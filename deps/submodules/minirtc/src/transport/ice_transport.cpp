@@ -378,10 +378,15 @@ int IceTransport::SetLocalCapabilities(
     std::vector<int>& video_payload_types,
     std::vector<int>& audio_payload_types,
     StartingBitrates starting_bitrates, bool disable_receiver_padding_probing,
-    bool desktop_realtime_rate_control) {
+    bool desktop_realtime_rate_control,
+    MiniRtcVideoChromaFormat video_chroma_format) {
   starting_bitrates_ = starting_bitrates;
   disable_receiver_padding_probing_ = disable_receiver_padding_probing;
   desktop_realtime_rate_control_ = desktop_realtime_rate_control;
+  video_chroma_format_ =
+      video_chroma_format <= MiniRtcVideoChroma444
+          ? video_chroma_format
+          : static_cast<MiniRtcVideoChromaFormat>(MiniRtcVideoChroma420);
   hardware_acceleration_ = hardware_acceleration;
   native_video_output_ = native_video_output;
   use_trickle_ice_ = use_trickle_ice;
@@ -501,7 +506,8 @@ int IceTransport::InitIceTransmission(
   ice_transport_controller_ = std::make_shared<IceTransportController>(
       clock_, ice_agent_, ice_io_statistics_, enable_srtp_, video_quality_,
       video_frame_rate_, video_content_type_, video_degradation_preference_,
-      starting_bitrates_, disable_receiver_padding_probing_, desktop_realtime_rate_control_);
+      starting_bitrates_, disable_receiver_padding_probing_,
+      desktop_realtime_rate_control_, video_chroma_format_);
 
   return 0;
 }
@@ -2132,6 +2138,13 @@ int IceTransport::UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rat
   return ice_transport_controller_
              ? ice_transport_controller_->UpdateVideoSettings(
                    quality, frame_rate, preference)
+             : -1;
+}
+
+int IceTransport::UpdateVideoChromaFormat(
+    MiniRtcVideoChromaFormat chroma_format) {
+  return ice_transport_controller_
+             ? ice_transport_controller_->UpdateVideoChromaFormat(chroma_format)
              : -1;
 }
 

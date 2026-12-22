@@ -3,6 +3,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -51,7 +53,9 @@ class ScreenCapturerWgc : public ScreenCapturer,
   int ResetToInitialMonitor() override;
 
   void OnFrame(const WgcSession::wgc_session_frame& frame, int id) override;
-  void FrameAvailable() override { SetEvent(frame_event_->get()); }
+  void FrameAvailable() override {
+    if (frame_event_ && *frame_event_) SetEvent(frame_event_->get());
+  }
   void RepeatFrame(int id,
                    const MiniRtcNativeVideoFrame* native_frame = nullptr) override;
   void OnWindowClosed(int id) override;
@@ -62,6 +66,38 @@ class ScreenCapturerWgc : public ScreenCapturer,
   int StartSessions(bool show_cursor);
 
  private:
+  struct WorkerTask {
+    std::function<void()> fn;
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool executed = false;
+    bool done = false;
+  };
+
+  bool EnsureMtaWorkerStartedLocked(std::unique_lock<std::mutex>& lock);
+  bool RunOnMta(std::function<void()> fn);
+  void StopMtaWorker();
+  void WorkerThreadMain();
+  bool DrainWorkerTasksOnWorker();
+  bool HasPendingWorkerWork() const {
+    return worker_work_pending_.load(std::memory_order_acquire);
+  }
+
+  bool IsWgcSupportedOnWorker();
+  int InitOnWorker(const int fps, cb_desktop_data cb);
+  int StartOnWorker(bool show_cursor);
+  int StopOnWorker();
+  int SetCursorCaptureOnWorker(bool enabled);
+  int SetTargetWindowOnWorker(HWND hwnd);
+  void SetNativeOutputOnWorker(bool enabled);
+  int PauseOnWorker(int monitor_index);
+  int ResumeOnWorker(int monitor_index);
+  int SwitchToOnWorker(int monitor_index);
+  int ResetToInitialMonitorOnWorker();
+  void CleanUpOnWorker();
+  int RebuildSessionsOnWorker(int preferred_monitor_index);
+  int StartSessionsOnWorker(bool show_cursor);
+
   void RefreshDisplayBounds(bool resized);
   void RefreshWindowState(bool force_bounds_query, int frame_width = -1,
                           int frame_height = -1);
@@ -93,10 +129,25 @@ class ScreenCapturerWgc : public ScreenCapturer,
   std::atomic_bool native_output_enabled_{true};
   std::atomic_bool inited_{false};
 
+  // Persistent MTA worker owning all WinRT/WGC creation, sampling, and teardown
+  // so callers on STA GUI threads never cross COM/WinRT apartment boundaries.
+  std::mutex worker_mutex_;
+  std::condition_variable worker_startup_cv_;
+  std::thread worker_thread_;
+  std::thread::id worker_thread_id_{};
+  std::deque<std::shared_ptr<WorkerTask>> worker_tasks_;
+  HANDLE command_event_ = nullptr;
+  bool worker_launching_ = false;
+  bool worker_started_ = false;
+  bool worker_mta_ready_ = false;
+  bool worker_stop_requested_ = false;
+  bool worker_exited_ = false;
+  std::atomic_bool worker_work_pending_{false};
+  bool sampling_reset_requested_ = false;
+
   int fps_ = 60;
   CrossDeskWgcReadFrameRate read_rate_;
   const void* rate_context_;
-  std::thread sampling_thread_;
   std::shared_ptr<winrt::handle> frame_event_ =
       std::make_shared<winrt::handle>(CreateEventW(nullptr, FALSE, FALSE, nullptr));
   int cached_monitor_ = -1;

@@ -27,6 +27,10 @@ class VideoToolboxDecoder : public MediaCodec {
       override;
   std::string GetDecoderName() const override;
 
+  // Returns true only when VideoToolbox confirms hardware-accelerated HEVC
+  // 4:4:4 (RExt) decompression to a Metal-compatible pixel format.
+  static bool IsHardwareHevc444DecodeSupported();
+
  private:
   class Impl;
   std::shared_ptr<Impl> impl_;

@@ -75,6 +75,11 @@ int PeerConnection::InitDirect(PeerConnectionParams params,
   connection_info_.video_frame_rate = NormalizeVideoFrameRate(params.video_frame_rate);
   connection_info_.video_degradation_preference =
       params.video_degradation_preference;
+  video_chroma_format_ =
+      params.video_chroma_format <= MiniRtcVideoChroma444
+          ? params.video_chroma_format
+          : static_cast<MiniRtcVideoChromaFormat>(MiniRtcVideoChroma420);
+  connection_info_.video_chroma_format = video_chroma_format_;
   clock_ = std::make_shared<SystemClock>();
   signal_sender_ = std::make_shared<CallbackSignalSender>(
       [this, send = options.send_signal,

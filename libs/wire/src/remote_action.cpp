@@ -162,6 +162,9 @@ void ResetHostInfo(HostInfo& info) {
   info.remote_app_version = 0;
   info.supports_remote_host_audio_mute = false;
   info.host_local_audio_muted = false;
+  info.supports_hevc_444_encode = false;
+  info.supports_hevc_444_decode = false;
+  info.supports_auto_match_resolution = false;
 }
 
 void CopyBoundedUtf8(char* dst, std::size_t capacity, const std::string& src) {
@@ -432,6 +435,9 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
                                   {"preference", action.vs.preference},
                                   {"request_id", action.vs.request_id},
                                   {"accepted", action.vs.accepted}};
+      if (action.vs.chroma_444) {
+        object["video_settings"]["chroma_444"] = true;
+      }
       break;
     case ControlType::audio_capture:
       object["audio_capture"] = action.a;
@@ -457,6 +463,40 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"revision", action.has.revision},
           {"failed", action.has.failed},
           {"reason", std::string(action.has.reason, reason_len)}};
+      break;
+    }
+    case ControlType::auto_match_resolution_command: {
+      if (action.amr.enabled &&
+          !ValidDisplayResolution({action.amr.target_width, action.amr.target_height})) {
+        return {};
+      }
+      object["auto_match_resolution"] = {
+          {"enabled", action.amr.enabled},
+          {"target_width", action.amr.enabled ? action.amr.target_width : 0},
+          {"target_height", action.amr.enabled ? action.amr.target_height : 0},
+          {"allow_virtual_display", action.amr.allow_virtual_display},
+          {"request_id", action.amr.request_id}};
+      break;
+    }
+    case ControlType::auto_match_resolution_status: {
+      std::size_t reason_len = 0;
+      while (reason_len < sizeof(action.amrs.reason) - 1 &&
+             action.amrs.reason[reason_len] != '\0') {
+        ++reason_len;
+      }
+      while (reason_len > 0 && reason_len < sizeof(action.amrs.reason) &&
+             (static_cast<unsigned char>(action.amrs.reason[reason_len]) & 0xC0) == 0x80) {
+        --reason_len;
+      }
+      object["auto_match_resolution_status"] = {
+          {"supported", action.amrs.supported},
+          {"active", action.amrs.active},
+          {"mode", static_cast<int>(action.amrs.mode)},
+          {"applied_width", action.amrs.applied_width},
+          {"applied_height", action.amrs.applied_height},
+          {"request_id", action.amrs.request_id},
+          {"failed", action.amrs.failed},
+          {"reason", std::string(action.amrs.reason, reason_len)}};
       break;
     }
     case ControlType::disconnect_lock_request:
@@ -576,6 +616,12 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           action.i.host_local_audio_muted)
         object["host_info"]["host_local_audio_muted"] =
             action.i.host_local_audio_muted;
+      if (action.i.supports_hevc_444_encode)
+        object["host_info"]["supports_hevc_444_encode"] = true;
+      if (action.i.supports_hevc_444_decode)
+        object["host_info"]["supports_hevc_444_decode"] = true;
+      if (action.i.supports_auto_match_resolution)
+        object["host_info"]["supports_auto_match_resolution"] = true;
       if (!action.display_resolutions.empty())
         object["host_info"]["display_resolutions"] =
             DisplayResolutionsJson(action.display_resolutions);
@@ -827,7 +873,7 @@ bool RemoteAction::FromJson(const std::string& json_string,
         }
         output.vs = {settings.at("quality").get<int>(),
                      settings.at("frame_rate").get<int>(),
-                     settings.at("preference").get<int>()};
+                     settings.at("preference").get<int>(), 0, false, false};
         if (!ValidVideoSettings(output.vs)) return false;
         const auto& request_id = settings.at("request_id");
         if (!request_id.is_number_integer() || request_id.get<int64_t>() < 0 ||
@@ -835,6 +881,7 @@ bool RemoteAction::FromJson(const std::string& json_string,
           return false;
         output.vs.request_id = request_id.get<uint32_t>();
         output.vs.accepted = settings.value("accepted", false);
+        output.vs.chroma_444 = settings.value("chroma_444", json{}) == true;
         break;
       }
       case ControlType::audio_capture:
@@ -883,6 +930,87 @@ bool RemoteAction::FromJson(const std::string& json_string,
           const auto& reason = status.at("reason").get_ref<const std::string&>();
           if (reason.size() > 4096) return false;
           CopyBoundedUtf8(output.has.reason, sizeof(output.has.reason), reason);
+        }
+        break;
+      }
+      case ControlType::auto_match_resolution_command: {
+        const auto& cmd = object.at("auto_match_resolution");
+        if (!cmd.is_object() || !cmd.contains("enabled") ||
+            !cmd.at("enabled").is_boolean()) {
+          return false;
+        }
+        output.amr = {};
+        output.amr.enabled = cmd.at("enabled").get<bool>();
+        if (cmd.contains("target_width")) {
+          int64_t width = 0;
+          if (!ReadInteger(cmd, "target_width", 0, 32768, width)) return false;
+          output.amr.target_width = static_cast<int>(width);
+        }
+        if (cmd.contains("target_height")) {
+          int64_t height = 0;
+          if (!ReadInteger(cmd, "target_height", 0, 32768, height)) return false;
+          output.amr.target_height = static_cast<int>(height);
+        }
+        if (output.amr.enabled &&
+            !ValidDisplayResolution({output.amr.target_width, output.amr.target_height})) {
+          return false;
+        }
+        output.amr.allow_virtual_display =
+            cmd.value("allow_virtual_display", json{}) == true;
+        if (cmd.contains("request_id")) {
+          int64_t request_id = 0;
+          if (!ReadInteger(cmd, "request_id", 0, UINT32_MAX, request_id)) {
+            return false;
+          }
+          output.amr.request_id = static_cast<uint32_t>(request_id);
+        }
+        break;
+      }
+      case ControlType::auto_match_resolution_status: {
+        const auto& status = object.at("auto_match_resolution_status");
+        if (!status.is_object() ||
+            !status.contains("supported") || !status.at("supported").is_boolean() ||
+            !status.contains("active") || !status.at("active").is_boolean()) {
+          return false;
+        }
+        output.amrs = {};
+        output.amrs.supported = status.at("supported").get<bool>();
+        output.amrs.active = status.at("active").get<bool>();
+        if (status.contains("mode")) {
+          int64_t mode = 0;
+          if (!ReadInteger(status, "mode", 0,
+                           static_cast<int64_t>(AutoMatchResolutionMode::unchanged),
+                           mode)) {
+            return false;
+          }
+          output.amrs.mode = static_cast<AutoMatchResolutionMode>(mode);
+        }
+        if (status.contains("applied_width")) {
+          int64_t width = 0;
+          if (!ReadInteger(status, "applied_width", 0, 32768, width)) return false;
+          output.amrs.applied_width = static_cast<int>(width);
+        }
+        if (status.contains("applied_height")) {
+          int64_t height = 0;
+          if (!ReadInteger(status, "applied_height", 0, 32768, height)) return false;
+          output.amrs.applied_height = static_cast<int>(height);
+        }
+        if (status.contains("request_id")) {
+          int64_t request_id = 0;
+          if (!ReadInteger(status, "request_id", 0, UINT32_MAX, request_id)) {
+            return false;
+          }
+          output.amrs.request_id = static_cast<uint32_t>(request_id);
+        }
+        if (status.contains("failed")) {
+          if (!status.at("failed").is_boolean()) return false;
+          output.amrs.failed = status.at("failed").get<bool>();
+        }
+        if (status.contains("reason")) {
+          if (!status.at("reason").is_string()) return false;
+          const auto& reason = status.at("reason").get_ref<const std::string&>();
+          if (reason.size() > 4096) return false;
+          CopyBoundedUtf8(output.amrs.reason, sizeof(output.amrs.reason), reason);
         }
         break;
       }
@@ -1094,6 +1222,12 @@ bool RemoteAction::FromJson(const std::string& json_string,
             host_info_object.value("supports_remote_host_audio_mute", json{}) == true;
         output.i.host_local_audio_muted =
             host_info_object.value("host_local_audio_muted", json{}) == true;
+        output.i.supports_hevc_444_encode =
+            host_info_object.value("supports_hevc_444_encode", json{}) == true;
+        output.i.supports_hevc_444_decode =
+            host_info_object.value("supports_hevc_444_decode", json{}) == true;
+        output.i.supports_auto_match_resolution =
+            host_info_object.value("supports_auto_match_resolution", json{}) == true;
         const std::string host_name =
             host_info_object.at("host_name").get<std::string>();
         CopyHostName(output.i, host_name);

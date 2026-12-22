@@ -30,6 +30,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -71,6 +72,7 @@ enum class SlotUse {
 struct FrameSlot {
   std::vector<unsigned char> bytes;
   NativeVideoFrameRef native_frame;
+  VideoRenderer::VideoColorSpace color;
   int width = 0;
   int height = 0;
   std::string remote_id;
@@ -79,6 +81,31 @@ struct FrameSlot {
   SlotUse use = SlotUse::available;
   bool valid = false;
 };
+
+void ResolveOpenGlNativeColor(const MiniRtcNativeVideoFrame *native,
+                              bool *full_range, bool *bt709) {
+  *full_range = false;
+  *bt709 = false;
+  if (!native) return;
+  const bool has_color_meta =
+      native->struct_size >=
+      static_cast<uint32_t>(offsetof(MiniRtcNativeVideoFrame, color_range) +
+                            sizeof(native->color_range));
+  if (has_color_meta &&
+      (native->color_matrix != MiniRtcColorMatrixBt601 ||
+       native->color_range != MiniRtcColorRangeLimited)) {
+    *full_range = native->color_range == MiniRtcColorRangeFull;
+    *bt709 = native->color_matrix == MiniRtcColorMatrixBt709;
+    return;
+  }
+  if (native->type == MiniRtcNativeVideoFrameCudaNv12) {
+    *full_range = native->payload.cuda_nv12.full_range != 0;
+    *bt709 = native->payload.cuda_nv12.bt709 != 0;
+  } else if (native->type == MiniRtcNativeVideoFrameD3D11DecodedNv12) {
+    *full_range = native->payload.d3d11_decoded_nv12.full_range != 0;
+    *bt709 = native->payload.d3d11_decoded_nv12.bt709 != 0;
+  }
+}
 
 struct SharedFrameState {
   mutable std::mutex mutex;
@@ -1576,19 +1603,34 @@ void OpenGlVideoRenderer::DiscardStream(std::string_view remote_id) {
 OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNv12(
     std::string_view remote_id, const uint8_t *data, size_t size, int width,
     int height, VideoLatencyFrame timing) {
-  return SubmitNv12Internal(remote_id, data, size, width, height, true, timing);
+  return SubmitNv12Internal(remote_id, data, size, width, height, true,
+                            VideoColorSpace{}, timing);
 }
 
 OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitCachedNv12(
     std::string_view remote_id, const uint8_t *data, size_t size, int width,
     int height, VideoLatencyFrame timing) {
   return SubmitNv12Internal(remote_id, data, size, width, height, false,
+                            VideoColorSpace{}, timing);
+}
+
+OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNv12WithColor(
+    std::string_view remote_id, const uint8_t *data, size_t size, int width,
+    int height, VideoColorSpace color, VideoLatencyFrame timing) {
+  return SubmitNv12Internal(remote_id, data, size, width, height, true, color,
+                            timing);
+}
+
+OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitCachedNv12WithColor(
+    std::string_view remote_id, const uint8_t *data, size_t size, int width,
+    int height, VideoColorSpace color, VideoLatencyFrame timing) {
+  return SubmitNv12Internal(remote_id, data, size, width, height, false, color,
                             timing);
 }
 
 OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNv12Internal(
     std::string_view remote_id, const uint8_t *data, size_t size, int width,
-    int height, bool live, VideoLatencyFrame timing) {
+    int height, bool live, VideoColorSpace color, VideoLatencyFrame timing) {
   if (!IsReady()) {
     return SubmitResult::failed;
   }
@@ -1619,6 +1661,7 @@ OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNv12Internal(
   target->bytes.resize(required_size);
   std::memcpy(target->bytes.data(), data, required_size);
   target->native_frame.Reset();
+  target->color = color;
   frames.Queue(*target, width, height, timing);
   return SubmitResult::submitted;
 }
@@ -1670,9 +1713,11 @@ OpenGlVideoRenderer::SubmitResult OpenGlVideoRenderer::SubmitNativeFrame(
       return SubmitResult::failed;
     }
     target->native_frame.Reset();
+    target->color = {};
   } else {
     target->bytes.clear();
     target->native_frame = NativeVideoFrameRef(native);
+    target->color = {};
   }
   frames.Queue(*target, static_cast<int>(native->width),
                static_cast<int>(native->height), timing);
@@ -1718,6 +1763,7 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
   const unsigned char *y_data = nullptr;
   const unsigned char *uv_data = nullptr;
   NativeVideoFrameRef active_native_frame;
+  VideoColorSpace slot_color{};
   VideoLatencyFrame timing;
   {
     std::lock_guard lock(impl_->frames->mutex);
@@ -1729,6 +1775,7 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       source_width = selected.width;
       source_height = selected.height;
       active_native_frame = selected.native_frame;
+      slot_color = selected.color;
       timing = selected.timing;
       if (!selected.bytes.empty()) {
         const size_t y_size = static_cast<size_t>(source_width) * source_height;
@@ -1825,8 +1872,8 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
     GLuint d3d_texture = 0;
 #endif
     bool use_pixel_unpack_buffer = false;
-    bool source_full_range = false;
-    bool source_bt709 = false;
+    bool source_full_range = slot_color.full_range;
+    bool source_bt709 = slot_color.bt709;
     size_t cuda_upload_slot = 0;
     std::vector<unsigned char> cpu_fallback;
     if (const MiniRtcNativeVideoFrame *native = active_native_frame.Get()) {
@@ -1835,11 +1882,22 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
           native->payload.cpu_nv12.uv_stride == native->width) {
         y_data = native->payload.cpu_nv12.y_plane;
         uv_data = native->payload.cpu_nv12.uv_plane;
+        ResolveOpenGlNativeColor(native, &source_full_range, &source_bt709);
 #if defined(_WIN32)
       } else if (native->type == MiniRtcNativeVideoFrameD3D11DecodedNv12 &&
                  !impl_->d3d_cpu_fallback.load(std::memory_order_acquire)) {
         impl_->gl.active_texture(GL_TEXTURE0);
-        d3d_texture = impl_->d3d_video.Convert(*native);
+        MiniRtcNativeVideoFrame normalized_native = *native;
+        bool resolved_full_range = false;
+        bool resolved_bt709 = false;
+        ResolveOpenGlNativeColor(native, &resolved_full_range, &resolved_bt709);
+        if (resolved_full_range) {
+          normalized_native.payload.d3d11_decoded_nv12.full_range = 1;
+        }
+        if (resolved_bt709) {
+          normalized_native.payload.d3d11_decoded_nv12.bt709 = 1;
+        }
+        d3d_texture = impl_->d3d_video.Convert(normalized_native);
         if (d3d_texture) {
           if (!impl_->displayed_d3d_texture)
             LOG_INFO("Rendering native D3D11 decoder textures through WGL");
@@ -1859,8 +1917,7 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
         use_pixel_unpack_buffer =
             cuda_result == OpenGlVideoRenderer::Impl::CudaUploadResult::ready;
         if (use_pixel_unpack_buffer) {
-          source_full_range = native->payload.cuda_nv12.full_range != 0;
-          source_bt709 = native->payload.cuda_nv12.bt709 != 0;
+          ResolveOpenGlNativeColor(native, &source_full_range, &source_bt709);
         }
         upload_deferred =
             cuda_result == OpenGlVideoRenderer::Impl::CudaUploadResult::busy;
@@ -1883,6 +1940,9 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
                                  cpu_fallback.size()) == 0) {
           y_data = cpu_fallback.data();
           uv_data = cpu_fallback.data() + y_size;
+          // copy_to_nv12 always normalizes to standard BT.601 limited range.
+          source_full_range = false;
+          source_bt709 = false;
         } else {
           upload_succeeded = false;
         }

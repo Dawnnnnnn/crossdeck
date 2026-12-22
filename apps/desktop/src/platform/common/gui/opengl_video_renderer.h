@@ -55,6 +55,14 @@ public:
   SubmitResult SubmitCachedNv12(std::string_view remote_id, const uint8_t *data,
                                 size_t size, int width, int height,
                                 VideoLatencyFrame timing = {}) override;
+  SubmitResult SubmitNv12WithColor(std::string_view remote_id,
+                                   const uint8_t *data, size_t size, int width,
+                                   int height, VideoColorSpace color,
+                                   VideoLatencyFrame timing = {}) override;
+  SubmitResult SubmitCachedNv12WithColor(
+      std::string_view remote_id, const uint8_t *data, size_t size, int width,
+      int height, VideoColorSpace color,
+      VideoLatencyFrame timing = {}) override;
   SubmitResult SubmitNativeFrame(std::string_view remote_id,
                                  const MiniRtcNativeVideoFrame &frame,
                                  VideoLatencyFrame timing = {}) override;
@@ -75,7 +83,7 @@ public:
 private:
   SubmitResult SubmitNv12Internal(std::string_view remote_id,
                                   const uint8_t *data, size_t size, int width,
-                                  int height, bool live,
+                                  int height, bool live, VideoColorSpace color,
                                   VideoLatencyFrame timing);
 
   struct Impl;

@@ -595,13 +595,18 @@ class WmfVideoEncoder::Impl : public WmfTransform {
         : FrameRateCeiling();
     MFSetAttributeRatio(output.Get(), MF_MT_FRAME_RATE, fps, 1);
     MFSetAttributeRatio(output.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-    // Capture NV12 surfaces use studio-range BT.601 derived from sRGB (BT.709
-    // primaries). Tag colorimetry explicitly so decoders (e.g. VideoToolbox at
-    // >=1080p) do not infer BT.709 matrix coefficients, while falling back
-    // gracefully if a strict MFT rejects extended color attributes.
-    const auto set_full_bt601_color = [](IMFMediaType* type) {
-      type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601);
-      type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+    // Tag colorimetry explicitly from the active frame color metadata
+    // (BT.709 full-range for upgraded DXGI capture, BT.601 limited-range by
+    // default for legacy/CPU NV12 inputs), falling back gracefully if a strict
+    // MFT rejects extended color attributes.
+    const SdrColor color = active_color_;
+    const auto set_active_color = [color](IMFMediaType* type) {
+      type->SetUINT32(MF_MT_YUV_MATRIX, color.bt709
+                                            ? MFVideoTransferMatrix_BT709
+                                            : MFVideoTransferMatrix_BT601);
+      type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE,
+                      color.full_range ? MFNominalRange_0_255
+                                       : MFNominalRange_16_235);
       type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
       type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
     };
@@ -615,7 +620,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       type->DeleteItem(MF_MT_VIDEO_PRIMARIES);
       type->DeleteItem(MF_MT_TRANSFER_FUNCTION);
     };
-    set_full_bt601_color(output.Get());
+    set_active_color(output.Get());
     hr = encoder_->SetOutputType(output_id_, output.Get(), 0);
     if (FAILED(hr)) {
       clear_primaries_and_transfer(output.Get());
@@ -634,7 +639,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     input->DeleteItem(MF_MT_MPEG2_LEVEL);
     input->DeleteItem(MF_MT_AVG_BITRATE);
     input->SetUINT32(MF_MT_DEFAULT_STRIDE, config_.init_width);
-    set_full_bt601_color(input.Get());
+    set_active_color(input.Get());
     hr = encoder_->SetInputType(input_id_, input.Get(), 0);
     if (FAILED(hr)) {
       clear_primaries_and_transfer(input.Get());
@@ -1463,6 +1468,15 @@ class WmfVideoEncoder::Impl : public WmfTransform {
         codec_ == VideoCodecType::H265 &&
         (config_.init_bitrate >= 3LL * opening_bitrate_ ||
          (!same_idr_allowance && opening_bitrate_ >= 2LL * config_.init_bitrate));
+    const SdrColor frame_color = GetNativeVideoFrameColor(raw.NativeFrame());
+    if (frame_color.full_range != active_color_.full_range ||
+        frame_color.bt709 != active_color_.bt709) {
+      active_color_ = frame_color;
+      reconfigure_ = true;
+      LOG_INFO("WMF {} updating colorimetry: matrix={} range={}", CodecName(),
+               active_color_.bt709 ? "BT.709" : "BT.601",
+               active_color_.full_range ? "full" : "limited");
+    }
     const bool geometry_changed = raw.Width() != static_cast<uint32_t>(config_.init_width) ||
                                   raw.Height() != static_cast<uint32_t>(config_.init_height);
     const bool preparing = !geometry_changed && !reconfigure_ &&
@@ -1733,6 +1747,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
   int last_buffer_request_bitrate_ = 0;
   int opening_bitrate_ = 0;
   bool force_idr_ = true, reconfigure_ = false;
+  SdrColor active_color_{};
   bool initialized_ = false;
   uint64_t sequence_ = 0;
   int input_frame_rate_ = 60;
@@ -1798,6 +1813,7 @@ int WmfVideoEncoder::Init(const MediaCodecConfig& config, bool allow_cpu_amf) {
     impl_->quick_sync_desktop_ = false;
     impl_->UpdateAdmissionRatePreference();
     impl_->initialized_ = false;
+    impl_->active_color_ = {};
     impl_->failed_amd_pairs_.clear();
     impl_->use_driver_buffer_ = false;
     impl_->consecutive_hevc_timeouts_ = 0;

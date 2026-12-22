@@ -443,6 +443,13 @@ int SessionDeviceManager::InitializeScreenCapturer() {
 
   if (init_ret == 0) {
     LOG_INFO("Init screen capturer success");
+    last_synced_true_color_444_ = false;
+    if (desired_true_color_444_.load(std::memory_order_relaxed)) {
+      last_synced_true_color_444_ = true;
+      if (!screen_capturer_->SetTrueColor444Enabled(true)) {
+        LOG_WARN("Screen capturer does not support 4:4:4 capture; keeping 4:2:0");
+      }
+    }
     auto latest_display_info = screen_capturer_->GetDisplayInfoList();
     registered_display_stream_count_ = latest_display_info.size();
     if (!latest_display_info.empty()) {
@@ -1253,6 +1260,21 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
   capture_needed = capture_needed || (owner_.screen_capturer_is_started_ &&
       linux_capture->UsesWaylandPortal());
 #endif
+  if (screen_capturer_) {
+    const bool want_444 =
+        desired_true_color_444_.load(std::memory_order_relaxed);
+    if (want_444 != last_synced_true_color_444_) {
+      last_synced_true_color_444_ = want_444;
+      const bool ok = screen_capturer_->SetTrueColor444Enabled(want_444);
+      if (want_444 && !ok) {
+        LOG_WARN("Screen capturer does not support 4:4:4 capture; keeping 4:2:0");
+      } else {
+        LOG_INFO("Screen capturer 4:4:4 capture {}",
+                 want_444 ? "enabled" : "disabled");
+        RequestDesktopKeyframe();
+      }
+    }
+  }
   if (screen_capturer_ && capture_needed) {
     capture_frame_rate_.store(capture_rate, std::memory_order_relaxed);
     screen_capturer_->SetCaptureFrameRate(capture_rate);
@@ -1659,6 +1681,11 @@ std::vector<HostDisplay> SessionDeviceManager::host_display_list() const {
   return displays;
 }
 
+bool SessionDeviceManager::IsTrueColor444CaptureActive() const {
+  return screen_capturer_ != nullptr &&
+         screen_capturer_->IsTrueColor444Enabled();
+}
+
 void SessionDeviceManager::DestroyDevices() {
   {
     std::lock_guard lock(av_sync_mutex_);
@@ -1679,10 +1706,13 @@ void SessionDeviceManager::DestroyDevices() {
   speaker_capture_.Shutdown();
   StopMouseController(true);
   if (screen_capturer_) {
+    screen_capturer_->SetTrueColor444Enabled(false);
+    screen_capturer_->ClearAdaptiveVirtualDisplay();
     screen_capturer_->Destroy();
     delete screen_capturer_;
     screen_capturer_ = nullptr;
   }
+  last_synced_true_color_444_ = false;
 #ifdef __APPLE__
   headless_display_.Release();
   window_key_monitor_.reset();

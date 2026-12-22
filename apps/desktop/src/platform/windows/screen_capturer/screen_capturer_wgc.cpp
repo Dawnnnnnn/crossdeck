@@ -6,7 +6,9 @@
 #include <winrt/Windows.Graphics.Capture.h>
 
 #include <algorithm>
+#include <exception>
 #include <iostream>
+#include <optional>
 #include <utility>
 
 #include <display_stream_id.h>
@@ -50,6 +52,78 @@ std::vector<DisplayInfo> EnumerateDisplays() {
     displays.clear();
   return displays;
 }
+
+// High-resolution frame pacer that wakes immediately when the worker receives
+// a control command or shutdown request.
+class InterruptibleFramePacer {
+ public:
+  using Clock = CaptureFramePacer::Clock;
+
+  explicit InterruptibleFramePacer(HANDLE command_event)
+      : command_event_(command_event) {
+    constexpr DWORD kHighResolution = 0x00000002;
+    timer_ = CreateWaitableTimerExW(nullptr, nullptr, kHighResolution,
+                                    TIMER_MODIFY_STATE | SYNCHRONIZE);
+    if (!timer_) timer_ = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+  }
+
+  ~InterruptibleFramePacer() {
+    if (timer_) CloseHandle(timer_);
+  }
+
+  InterruptibleFramePacer(const InterruptibleFramePacer&) = delete;
+  InterruptibleFramePacer& operator=(const InterruptibleFramePacer&) = delete;
+
+  void Reset() { deadline_ = Clock::time_point{}; }
+
+  void WaitUntil(Clock::time_point target) {
+    deadline_ = Clock::time_point{};
+    SleepUntil(target);
+  }
+
+  void Wait(Clock::time_point frame_started, int fps) {
+    const auto now = Clock::now();
+    const auto interval = std::chrono::nanoseconds(
+        1000000000LL / (std::clamp)(fps > 0 ? fps : 30, 1, 1000));
+    if (deadline_ == Clock::time_point{} ||
+        frame_started >= deadline_ + interval) {
+      deadline_ = frame_started;
+    }
+    deadline_ += interval;
+    if (deadline_ <= now) {
+      deadline_ = now;
+      return;
+    }
+    SleepUntil(deadline_);
+  }
+
+ private:
+  void SleepUntil(Clock::time_point target) {
+    const auto now = Clock::now();
+    if (target <= now) return;
+    LARGE_INTEGER due{};
+    const auto ticks = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           target - now)
+                           .count() /
+                       100;
+    due.QuadPart = -(ticks > 0 ? ticks : 1);
+    if (timer_ && SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
+      HANDLE handles[2] = {command_event_, timer_};
+      WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+      CancelWaitableTimer(timer_);
+      return;
+    }
+    const auto wait_ms = static_cast<DWORD>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            (target - now) + std::chrono::microseconds(999))
+            .count());
+    WaitForSingleObject(command_event_, wait_ms > 0 ? wait_ms : 1);
+  }
+
+  HANDLE command_event_ = nullptr;
+  HANDLE timer_ = nullptr;
+  Clock::time_point deadline_{};
+};
 }  // namespace
 
 ScreenCapturerWgc::ScreenCapturerWgc(CrossDeskWgcReadFrameRate read_rate,
@@ -65,17 +139,380 @@ ScreenCapturerWgc::ScreenCapturerWgc(CrossDeskWgcReadFrameRate read_rate,
   }
 }
 
+bool ScreenCapturerWgc::EnsureMtaWorkerStartedLocked(
+    std::unique_lock<std::mutex>& lock) {
+  if (worker_stop_requested_ || worker_exited_) {
+    return false;
+  }
+  if (worker_started_) {
+    return worker_mta_ready_;
+  }
+  if (worker_launching_) {
+    worker_startup_cv_.wait(
+        lock, [this] { return worker_started_ || !worker_launching_; });
+    return worker_started_ && worker_mta_ready_ && !worker_stop_requested_ &&
+           !worker_exited_;
+  }
+
+  if (!command_event_) {
+    command_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!command_event_) {
+      LOG_ERROR("WGC: failed to create MTA worker command event, err={}",
+                GetLastError());
+      return false;
+    }
+  }
+
+  worker_launching_ = true;
+  try {
+    worker_thread_ = std::thread(&ScreenCapturerWgc::WorkerThreadMain, this);
+    worker_thread_id_ = worker_thread_.get_id();
+  } catch (const std::exception& error) {
+    worker_launching_ = false;
+    worker_startup_cv_.notify_all();
+    LOG_ERROR("WGC: failed to spawn MTA worker thread: {}", error.what());
+    return false;
+  } catch (...) {
+    worker_launching_ = false;
+    worker_startup_cv_.notify_all();
+    LOG_ERROR("WGC: failed to spawn MTA worker thread");
+    return false;
+  }
+
+  worker_startup_cv_.wait(
+      lock, [this] { return worker_started_ || !worker_launching_; });
+  return worker_started_ && worker_mta_ready_ && !worker_stop_requested_ &&
+         !worker_exited_;
+}
+
+bool ScreenCapturerWgc::RunOnMta(std::function<void()> fn) {
+  if (!fn) return true;
+  std::shared_ptr<WorkerTask> task;
+  {
+    std::unique_lock<std::mutex> lock(worker_mutex_);
+    if (worker_started_ && std::this_thread::get_id() == worker_thread_id_) {
+      lock.unlock();
+      fn();
+      return true;
+    }
+    if (!EnsureMtaWorkerStartedLocked(lock)) {
+      return false;
+    }
+    if (worker_stop_requested_ || worker_exited_) {
+      return false;
+    }
+    task = std::make_shared<WorkerTask>();
+    task->fn = std::move(fn);
+    worker_tasks_.push_back(task);
+    worker_work_pending_.store(true, std::memory_order_release);
+    SetEvent(command_event_);
+  }
+
+  std::unique_lock<std::mutex> task_lock(task->mutex);
+  task->cv.wait(task_lock, [&task] { return task->done; });
+  return task->executed;
+}
+
+void ScreenCapturerWgc::StopMtaWorker() {
+  std::thread thread_to_join;
+  bool run_local_cleanup = false;
+  {
+    std::unique_lock<std::mutex> lock(worker_mutex_);
+    if (worker_launching_) {
+      worker_startup_cv_.wait(
+          lock, [this] { return worker_started_ || !worker_launching_; });
+    }
+    running_.store(false, std::memory_order_release);
+    worker_stop_requested_ = true;
+    worker_work_pending_.store(true, std::memory_order_release);
+    if (command_event_) {
+      SetEvent(command_event_);
+    }
+    if (worker_thread_.joinable()) {
+      if (std::this_thread::get_id() != worker_thread_id_) {
+        thread_to_join = std::move(worker_thread_);
+      }
+    } else {
+      run_local_cleanup = true;
+    }
+  }
+
+  FrameAvailable();
+  if (thread_to_join.joinable()) {
+    thread_to_join.join();
+  } else if (run_local_cleanup) {
+    CleanUpOnWorker();
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(worker_mutex_);
+    worker_thread_id_ = std::thread::id{};
+    if (command_event_) {
+      CloseHandle(command_event_);
+      command_event_ = nullptr;
+    }
+  }
+}
+
+bool ScreenCapturerWgc::DrainWorkerTasksOnWorker() {
+  for (;;) {
+    std::shared_ptr<WorkerTask> task;
+    bool stop_now = false;
+    {
+      std::lock_guard<std::mutex> lock(worker_mutex_);
+      if (!worker_tasks_.empty()) {
+        task = std::move(worker_tasks_.front());
+        worker_tasks_.pop_front();
+      } else {
+        stop_now = worker_stop_requested_;
+        if (!stop_now) {
+          worker_work_pending_.store(false, std::memory_order_release);
+          if (command_event_) {
+            ResetEvent(command_event_);
+          }
+        }
+      }
+    }
+    if (!task) {
+      return stop_now;
+    }
+
+    bool ok = false;
+    try {
+      if (task->fn) {
+        task->fn();
+      }
+      ok = true;
+    } catch (const winrt::hresult_error& error) {
+      LOG_ERROR("WGC: unhandled WinRT error in MTA task, hr=0x{:08X}",
+                static_cast<uint32_t>(error.code().value));
+    } catch (const std::exception& error) {
+      LOG_ERROR("WGC: unhandled exception in MTA task: {}", error.what());
+    } catch (...) {
+      LOG_ERROR("WGC: unhandled unknown exception in MTA task");
+    }
+
+    // Release lambda captures before waking the caller so caller-owned stack
+    // references cannot outlive task->fn destruction.
+    task->fn = nullptr;
+    {
+      std::lock_guard<std::mutex> task_lock(task->mutex);
+      task->executed = ok;
+      task->done = true;
+      task->cv.notify_all();
+    }
+  }
+}
+
+void ScreenCapturerWgc::WorkerThreadMain() {
+  ScopedWinRtApartment apartment;
+  {
+    std::lock_guard<std::mutex> lock(worker_mutex_);
+    worker_thread_id_ = std::this_thread::get_id();
+    worker_mta_ready_ = apartment.ready();
+    worker_started_ = true;
+    worker_launching_ = false;
+    if (!worker_mta_ready_) {
+      worker_exited_ = true;
+      worker_startup_cv_.notify_all();
+      return;
+    }
+    worker_startup_cv_.notify_all();
+  }
+
+  InterruptibleFramePacer pacer(command_event_);
+  std::optional<TimerPeriodGuard> timer_period;
+  std::optional<ScopedThreadPriority> thread_priority;
+  std::chrono::steady_clock::time_point next_repeat{};
+  CURSORINFO previous{sizeof(CURSORINFO)};
+  bool was_sampling = false;
+
+  const auto enter_idle = [&]() {
+    if (was_sampling) {
+      was_sampling = false;
+      pacer.Reset();
+      next_repeat = {};
+      previous = {sizeof(CURSORINFO)};
+      thread_priority.reset();
+      timer_period.reset();
+    }
+  };
+
+  for (;;) {
+    if (DrainWorkerTasksOnWorker()) {
+      break;
+    }
+
+    const bool should_sample =
+        running_.load(std::memory_order_acquire) &&
+        !(window_mode_ && window_closed_.load(std::memory_order_acquire));
+
+    if (!should_sample) {
+      enter_idle();
+      WaitForSingleObject(command_event_, INFINITE);
+      continue;
+    }
+
+    if (!was_sampling || sampling_reset_requested_) {
+      sampling_reset_requested_ = false;
+      pacer.Reset();
+      next_repeat = {};
+      previous = {sizeof(CURSORINFO)};
+      if (!was_sampling) {
+        timer_period.emplace();
+        thread_priority.emplace(THREAD_PRIORITY_ABOVE_NORMAL);
+        was_sampling = true;
+      }
+    }
+
+    const DWORD max_idle_wait_ms = window_mode_
+        ? DWORD{250}
+        : static_cast<DWORD>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  ScreenCapturer::kIdleRefreshInterval)
+                  .count());
+
+    if (!refresh_pointer_.load(std::memory_order_relaxed)) {
+      HANDLE wait_handles[2] = {command_event_, frame_event_->get()};
+      if (next_repeat == std::chrono::steady_clock::time_point{}) {
+        const DWORD wait_ret = WaitForMultipleObjects(
+            2, wait_handles, FALSE,
+            window_mode_ ? max_idle_wait_ms : INFINITE);
+        if (wait_ret == WAIT_OBJECT_0) {
+          continue;
+        }
+      } else {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_repeat) {
+          const auto remaining = next_repeat - now;
+          const auto wait_ms = static_cast<DWORD>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  remaining + std::chrono::microseconds(999))
+                  .count());
+          const DWORD wait_ret = WaitForMultipleObjects(
+              2, wait_handles, FALSE,
+              (std::clamp)(wait_ms, DWORD{1}, max_idle_wait_ms));
+          if (wait_ret == WAIT_OBJECT_0) {
+            continue;
+          }
+        }
+      }
+    }
+
+    if (HasPendingWorkerWork()) {
+      continue;
+    }
+
+    if (!running_.load(std::memory_order_acquire) ||
+        (window_mode_ && window_closed_.load(std::memory_order_acquire))) {
+      continue;
+    }
+
+    const auto started = CaptureFramePacer::Clock::now();
+    const int fps = (std::clamp)(
+        read_rate_ ? read_rate_(rate_context_) : fps_, 1, 1000);
+    bool pointer_changed = false;
+    if (refresh_pointer_.load(std::memory_order_relaxed)) {
+      CURSORINFO cursor{sizeof(CURSORINFO)};
+      if (GetCursorInfo(&cursor)) {
+        pointer_changed = CursorImageChanged(previous, cursor);
+        previous = cursor;
+      }
+    } else {
+      previous = {sizeof(CURSORINFO)};
+    }
+    next_repeat = {};
+    bool delivered_frame = false;
+    bool delivered_cursor_frame = false;
+    int active_refresh_hz = 0;
+    for (const auto& session : sessions_) {
+      if (!session.session_) continue;
+      const auto sample = session.session_->Sample(fps, pointer_changed);
+      if (sample.next_repeat != std::chrono::steady_clock::time_point{} &&
+          (next_repeat == std::chrono::steady_clock::time_point{} ||
+           sample.next_repeat < next_repeat)) {
+        next_repeat = sample.next_repeat;
+      }
+      if (sample.delivered_frame) {
+        delivered_frame = true;
+        active_refresh_hz =
+            (std::max)(active_refresh_hz, sample.display_refresh_hz);
+      } else if (sample.delivered_cursor_frame) {
+        delivered_cursor_frame = true;
+      }
+    }
+    if (window_mode_) {
+      RefreshWindowState(false);
+      if (window_closed_.load(std::memory_order_acquire)) {
+        continue;
+      }
+    }
+    if (HasPendingWorkerWork()) {
+      continue;
+    }
+    const DxgiAcquireOutcome outcome =
+        delivered_frame
+            ? DxgiAcquireOutcome::kPresented
+            : (delivered_cursor_frame ? DxgiAcquireOutcome::kCursorFrame
+                                      : DxgiAcquireOutcome::kTimeout);
+    const auto pace_plan =
+        ComputeDxgiPacePlan(outcome, fps, active_refresh_hz);
+    if (pace_plan.mode == DxgiPaceMode::kFullFrame) {
+      pacer.Wait(started, fps);
+    } else if (pace_plan.mode == DxgiPaceMode::kMinInterval) {
+      pacer.WaitUntil(started + pace_plan.min_interval);
+    } else {
+      // Do not sleep a full frame after idle timeouts or non-producing wakes,
+      // so desktop motion wakes capture immediately without beat delay.
+      pacer.Reset();
+      if (refresh_pointer_.load(std::memory_order_relaxed)) {
+        const DWORD poll_ms =
+            static_cast<DWORD>((std::clamp)(1000 / (fps * 2), 1, 4));
+        HANDLE wait_handles[2] = {command_event_, frame_event_->get()};
+        WaitForMultipleObjects(2, wait_handles, FALSE, poll_ms);
+      }
+    }
+  }
+
+  enter_idle();
+  // Release all WinRT/WGC sessions on this MTA thread before
+  // ~ScopedWinRtApartment() calls RoUninitialize().
+  CleanUpOnWorker();
+
+  std::deque<std::shared_ptr<WorkerTask>> leftover;
+  {
+    std::lock_guard<std::mutex> lock(worker_mutex_);
+    worker_exited_ = true;
+    leftover.swap(worker_tasks_);
+  }
+  for (auto& task : leftover) {
+    task->fn = nullptr;
+    std::lock_guard<std::mutex> task_lock(task->mutex);
+    task->executed = false;
+    task->done = true;
+    task->cv.notify_all();
+  }
+}
+
 int ScreenCapturerWgc::SetTargetWindow(HWND hwnd) {
+  int ret = -1;
+  if (!RunOnMta([this, hwnd, &ret]() { ret = SetTargetWindowOnWorker(hwnd); })) {
+    return -1;
+  }
+  return ret;
+}
+
+int ScreenCapturerWgc::SetTargetWindowOnWorker(HWND hwnd) {
   if (hwnd != nullptr && (IsCurrentProcessLocalSystem() || !IsWindow(hwnd))) {
     LOG_WARN("WGC: refusing invalid or LocalSystem target window");
     return -1;
   }
 
-  const bool was_running = running_.load();
-  const bool was_inited = inited_.load();
+  const bool was_running = running_.load(std::memory_order_acquire);
+  const bool was_inited = inited_.load(std::memory_order_acquire);
   const bool show_cursor = last_show_cursor_;
 
-  CleanUp();
+  CleanUpOnWorker();
   window_closed_.store(false, std::memory_order_release);
   {
     std::lock_guard lock(window_state_mutex_);
@@ -88,11 +525,11 @@ int ScreenCapturerWgc::SetTargetWindow(HWND hwnd) {
   }
 
   if (was_inited) {
-    const int ret = RebuildSessions(0);
+    const int ret = RebuildSessionsOnWorker(0);
     if (ret != 0) return ret;
   }
   if (was_running) {
-    return Start(show_cursor);
+    return StartOnWorker(show_cursor);
   }
   return 0;
 }
@@ -198,9 +635,19 @@ void ScreenCapturerWgc::RefreshWindowState(bool force_bounds_query,
 }
 
 int ScreenCapturerWgc::SetCursorCapture(bool enabled) {
+  int ret = -1;
+  if (!RunOnMta(
+          [this, enabled, &ret]() { ret = SetCursorCaptureOnWorker(enabled); })) {
+    return -1;
+  }
+  return ret;
+}
+
+int ScreenCapturerWgc::SetCursorCaptureOnWorker(bool enabled) {
+  last_show_cursor_ = enabled;
   int result = 0;
   for (auto& session : sessions_) {
-    if (!session.inited_ || !session.running_) continue;
+    if (!session.inited_ || !session.running_ || !session.session_) continue;
     const int ret = session.session_->Start(enabled);
     if (ret != 0) result = ret;
   }
@@ -209,13 +656,17 @@ int ScreenCapturerWgc::SetCursorCapture(bool enabled) {
 
 void ScreenCapturerWgc::SetNativeOutput(bool enabled) {
   native_output_enabled_.store(enabled, std::memory_order_relaxed);
+  RunOnMta([this, enabled]() { SetNativeOutputOnWorker(enabled); });
+}
+
+void ScreenCapturerWgc::SetNativeOutputOnWorker(bool enabled) {
   for (auto& session : sessions_) {
     if (session.session_) session.session_->SetNativeOutput(enabled);
   }
 }
 
 ScreenCapturerWgc::~ScreenCapturerWgc() {
-  CleanUp();
+  StopMtaWorker();
 
   if (nv12_frame_) {
     delete[] nv12_frame_;
@@ -232,6 +683,14 @@ ScreenCapturerWgc::~ScreenCapturerWgc() {
 }
 
 bool ScreenCapturerWgc::IsWgcSupported() {
+  bool supported = false;
+  if (!RunOnMta([this, &supported]() { supported = IsWgcSupportedOnWorker(); })) {
+    return false;
+  }
+  return supported;
+}
+
+bool ScreenCapturerWgc::IsWgcSupportedOnWorker() {
   try {
     /* no contract for IGraphicsCaptureItemInterop, verify 10.0.18362.0 */
     return winrt::Windows::Foundation::Metadata::ApiInformation::
@@ -244,27 +703,45 @@ bool ScreenCapturerWgc::IsWgcSupported() {
 }
 
 int ScreenCapturerWgc::Init(const int fps, cb_desktop_data cb) {
-  if (inited_ == true) return 0;
+  int ret = -1;
+  auto callback = std::move(cb);
+  if (!RunOnMta([this, fps, &callback, &ret]() {
+        ret = InitOnWorker(fps, std::move(callback));
+      })) {
+    LOG_ERROR("WGC: MTA worker unavailable during Init");
+    return -1;
+  }
+  return ret;
+}
 
-  // nv12_frame_ = new unsigned char[rect.right * rect.bottom * 3 / 2];
-  // nv12_frame_scaled_ = new unsigned char[1280 * 720 * 3 / 2];
+int ScreenCapturerWgc::InitOnWorker(const int fps, cb_desktop_data cb) {
+  if (inited_.load(std::memory_order_acquire)) return 0;
 
   fps_ = fps;
+  on_data_ = std::move(cb);
 
-  on_data_ = cb;
-
-  if (!IsWgcSupported()) {
+  if (!IsWgcSupportedOnWorker()) {
     LOG_ERROR("WGC not supported");
     return 2;
   }
 
-  return RebuildSessions(monitor_index_);
+  return RebuildSessionsOnWorker(monitor_index_);
 }
 
 int ScreenCapturerWgc::RebuildSessions(int preferred_monitor_index) {
-  CleanUp();
+  int ret = -1;
+  if (!RunOnMta([this, preferred_monitor_index, &ret]() {
+        ret = RebuildSessionsOnWorker(preferred_monitor_index);
+      })) {
+    return -1;
+  }
+  return ret;
+}
 
-  if (!IsWgcSupported()) {
+int ScreenCapturerWgc::RebuildSessionsOnWorker(int preferred_monitor_index) {
+  CleanUpOnWorker();
+
+  if (!IsWgcSupportedOnWorker()) {
     LOG_ERROR("WGC not supported");
     return 2;
   }
@@ -287,7 +764,7 @@ int ScreenCapturerWgc::RebuildSessions(int preferred_monitor_index) {
     const int error = sessions_.back().session_->Initialize(target_hwnd_);
     if (error != 0) {
       LOG_ERROR("WGC: initialize window session failed, ret={}", error);
-      CleanUp();
+      CleanUpOnWorker();
       return error;
     }
     sessions_[0].inited_ = true;
@@ -304,7 +781,7 @@ int ScreenCapturerWgc::RebuildSessions(int preferred_monitor_index) {
     monitor_index_ = 0;
     initial_monitor_index_ = 0;
     RefreshWindowState(true, 0, 0);
-    inited_ = true;
+    inited_.store(true, std::memory_order_release);
     return 0;
   }
 
@@ -337,7 +814,7 @@ int ScreenCapturerWgc::RebuildSessions(int preferred_monitor_index) {
     error = sessions_.back().session_->Initialize((HMONITOR)display.handle);
     if (error != 0) {
       LOG_ERROR("WGC: initialize session {} failed, ret={}", i, error);
-      CleanUp();
+      CleanUpOnWorker();
       return error;
     }
     sessions_[i].inited_ = true;
@@ -354,7 +831,7 @@ int ScreenCapturerWgc::RebuildSessions(int preferred_monitor_index) {
     std::lock_guard lock(displays_mutex_);
     display_info_list_ = std::move(displays);
   }
-  inited_ = true;
+  inited_.store(true, std::memory_order_release);
   return 0;
 }
 
@@ -405,12 +882,16 @@ int ScreenCapturerWgc::Destroy() {
 }
 
 int ScreenCapturerWgc::Start(bool show_cursor) {
-  last_show_cursor_ = show_cursor;
-  if (running_ == true) {
-    LOG_ERROR("Screen capturer already running");
-    return 0;
+  int ret = -1;
+  if (!RunOnMta([this, show_cursor, &ret]() { ret = StartOnWorker(show_cursor); })) {
+    LOG_ERROR("WGC: MTA worker unavailable during Start");
+    return -1;
   }
+  return ret;
+}
 
+int ScreenCapturerWgc::StartOnWorker(bool show_cursor) {
+  last_show_cursor_ = show_cursor;
   if (window_mode_ &&
       (window_closed_.load(std::memory_order_acquire) || !target_hwnd_ ||
        !IsWindow(target_hwnd_))) {
@@ -418,15 +899,20 @@ int ScreenCapturerWgc::Start(bool show_cursor) {
     return -1;
   }
 
-  if (inited_ == false) {
-    const int ret = RebuildSessions(monitor_index_);
+  if (running_.load(std::memory_order_acquire)) {
+    LOG_ERROR("Screen capturer already running");
+    return 0;
+  }
+
+  if (!inited_.load(std::memory_order_acquire)) {
+    const int ret = RebuildSessionsOnWorker(monitor_index_);
     if (ret != 0) {
       LOG_ERROR("Screen capturer not inited");
       return ret;
     }
   }
 
-  int ret = StartSessions(show_cursor);
+  int ret = StartSessionsOnWorker(show_cursor);
   if (ret == 0) {
     return 0;
   }
@@ -438,15 +924,24 @@ int ScreenCapturerWgc::Start(bool show_cursor) {
   }
 
   LOG_WARN("WGC: start failed, rebuilding sessions");
-  ret = RebuildSessions(monitor_index_);
+  ret = RebuildSessionsOnWorker(monitor_index_);
   if (ret != 0) {
     return ret;
   }
-  return StartSessions(show_cursor);
+  return StartSessionsOnWorker(show_cursor);
 }
 
 int ScreenCapturerWgc::StartSessions(bool show_cursor) {
-  if (!*frame_event_) return -1;
+  int ret = -1;
+  if (!RunOnMta(
+          [this, show_cursor, &ret]() { ret = StartSessionsOnWorker(show_cursor); })) {
+    return -1;
+  }
+  return ret;
+}
+
+int ScreenCapturerWgc::StartSessionsOnWorker(bool show_cursor) {
+  if (!frame_event_ || !*frame_event_) return -1;
   bool any_started = false;
   bool active_started = false;
   int last_error = 0;
@@ -457,7 +952,7 @@ int ScreenCapturerWgc::StartSessions(bool show_cursor) {
     monitor_index_ = 0;
   }
   for (int i = 0; i < static_cast<int>(sessions_.size()); i++) {
-    if (sessions_[i].inited_ == false) {
+    if (!sessions_[i].inited_ || !sessions_[i].session_) {
       LOG_ERROR("Session {} not inited", i);
       continue;
     }
@@ -487,127 +982,37 @@ int ScreenCapturerWgc::StartSessions(bool show_cursor) {
     }
   }
 
-  running_ = active_started;
   if (!active_started) {
     LOG_ERROR("WGC: active session did not start successfully");
-    Stop();
+    StopOnWorker();
     return last_error != 0 ? last_error : -1;
   }
   if (!any_started) {
     LOG_ERROR("WGC: no session started successfully");
+    StopOnWorker();
     return last_error != 0 ? last_error : -1;
   }
-  sampling_thread_ = std::thread([this] {
-    TimerPeriodGuard timer_period;
-    ScopedThreadPriority thread_priority(THREAD_PRIORITY_ABOVE_NORMAL);
-    ScopedWinRtApartment apartment;
-    if (!apartment.ready()) {
-      OnFrame({}, 0);
-      return;
-    }
-    CaptureFramePacer pacer;
-    std::chrono::steady_clock::time_point next_repeat{};
-    const DWORD max_idle_wait_ms = window_mode_
-        ? DWORD{250}
-        : static_cast<DWORD>(
-              std::chrono::duration_cast<std::chrono::milliseconds>(
-                  ScreenCapturer::kIdleRefreshInterval)
-                  .count());
-    CURSORINFO previous{sizeof(CURSORINFO)};
-    while (running_) {
-      if (window_mode_ && window_closed_.load(std::memory_order_acquire)) {
-        break;
-      }
-      if (!refresh_pointer_.load()) {
-        if (next_repeat == std::chrono::steady_clock::time_point{}) {
-          WaitForSingleObject(frame_event_->get(),
-                              window_mode_ ? max_idle_wait_ms : INFINITE);
-        } else {
-          const auto now = std::chrono::steady_clock::now();
-          if (now < next_repeat) {
-            const auto remaining = next_repeat - now;
-            const auto wait_ms = static_cast<DWORD>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                    remaining + std::chrono::microseconds(999))
-                    .count());
-            WaitForSingleObject(
-                frame_event_->get(),
-                (std::clamp)(wait_ms, DWORD{1}, max_idle_wait_ms));
-          }
-        }
-      }
-      if (!running_) break;
-      if (window_mode_ && window_closed_.load(std::memory_order_acquire)) {
-        break;
-      }
-      const auto started = CaptureFramePacer::Clock::now();
-      const int fps = (std::clamp)(read_rate_ ? read_rate_(rate_context_) : fps_, 1, 1000);
-      bool pointer_changed = false;
-      if (refresh_pointer_.load()) {
-        CURSORINFO cursor{sizeof(CURSORINFO)};
-        if (GetCursorInfo(&cursor)) {
-          pointer_changed = CursorImageChanged(previous, cursor);
-          previous = cursor;
-        }
-      } else {
-        previous = {sizeof(CURSORINFO)};
-      }
-      next_repeat = {};
-      bool delivered_frame = false;
-      bool delivered_cursor_frame = false;
-      int active_refresh_hz = 0;
-      for (const auto& session : sessions_) {
-        const auto sample = session.session_->Sample(fps, pointer_changed);
-        if (sample.next_repeat != std::chrono::steady_clock::time_point{} &&
-            (next_repeat == std::chrono::steady_clock::time_point{} ||
-             sample.next_repeat < next_repeat)) {
-          next_repeat = sample.next_repeat;
-        }
-        if (sample.delivered_frame) {
-          delivered_frame = true;
-          active_refresh_hz =
-              (std::max)(active_refresh_hz, sample.display_refresh_hz);
-        } else if (sample.delivered_cursor_frame) {
-          delivered_cursor_frame = true;
-        }
-      }
-      if (window_mode_) {
-        RefreshWindowState(false);
-        if (window_closed_.load(std::memory_order_acquire)) break;
-      }
-      const DxgiAcquireOutcome outcome =
-          delivered_frame
-              ? DxgiAcquireOutcome::kPresented
-              : (delivered_cursor_frame ? DxgiAcquireOutcome::kCursorFrame
-                                        : DxgiAcquireOutcome::kTimeout);
-      const auto pace_plan =
-          ComputeDxgiPacePlan(outcome, fps, active_refresh_hz);
-      if (pace_plan.mode == DxgiPaceMode::kFullFrame) {
-        pacer.Wait(started, fps);
-      } else if (pace_plan.mode == DxgiPaceMode::kMinInterval) {
-        pacer.WaitUntil(started + pace_plan.min_interval);
-      } else {
-        // Do not sleep a full frame after idle timeouts or non-producing wakes,
-        // so desktop motion wakes capture immediately without beat delay.
-        pacer.Reset();
-        if (refresh_pointer_.load()) {
-          const DWORD poll_ms =
-              static_cast<DWORD>((std::clamp)(1000 / (fps * 2), 1, 4));
-          WaitForSingleObject(frame_event_->get(), poll_ms);
-        }
-      }
-    }
-  });
+  sampling_reset_requested_ = true;
+  running_.store(true, std::memory_order_release);
   return 0;
 }
 
 int ScreenCapturerWgc::Pause(int monitor_index) {
-  if (monitor_index >= sessions_.size() || monitor_index < 0) {
+  int ret = -1;
+  if (!RunOnMta(
+          [this, monitor_index, &ret]() { ret = PauseOnWorker(monitor_index); })) {
+    return -1;
+  }
+  return ret;
+}
+
+int ScreenCapturerWgc::PauseOnWorker(int monitor_index) {
+  if (monitor_index >= static_cast<int>(sessions_.size()) || monitor_index < 0) {
     LOG_ERROR("Invalid session index: {}", monitor_index);
     return -1;
   }
 
-  if (!sessions_[monitor_index].paused_) {
+  if (!sessions_[monitor_index].paused_ && sessions_[monitor_index].session_) {
     sessions_[monitor_index].session_->Pause();
     sessions_[monitor_index].paused_ = true;
     {
@@ -623,12 +1028,21 @@ int ScreenCapturerWgc::Pause(int monitor_index) {
 }
 
 int ScreenCapturerWgc::Resume(int monitor_index) {
-  if (monitor_index >= sessions_.size() || monitor_index < 0) {
+  int ret = -1;
+  if (!RunOnMta(
+          [this, monitor_index, &ret]() { ret = ResumeOnWorker(monitor_index); })) {
+    return -1;
+  }
+  return ret;
+}
+
+int ScreenCapturerWgc::ResumeOnWorker(int monitor_index) {
+  if (monitor_index >= static_cast<int>(sessions_.size()) || monitor_index < 0) {
     LOG_ERROR("Invalid session index: {}", monitor_index);
     return -1;
   }
 
-  if (sessions_[monitor_index].paused_) {
+  if (sessions_[monitor_index].paused_ && sessions_[monitor_index].session_) {
     sessions_[monitor_index].session_->Resume();
     sessions_[monitor_index].paused_ = false;
     LOG_INFO("Resuming session {}", monitor_index);
@@ -637,10 +1051,23 @@ int ScreenCapturerWgc::Resume(int monitor_index) {
 }
 
 int ScreenCapturerWgc::Stop() {
-  running_ = false;
-  if (sampling_thread_.joinable()) {
-    FrameAvailable();
-    sampling_thread_.join();
+  running_.store(false, std::memory_order_release);
+  FrameAvailable();
+  {
+    std::lock_guard<std::mutex> lock(worker_mutex_);
+    if (!worker_started_ && !worker_launching_) {
+      return 0;
+    }
+  }
+  RunOnMta([this]() { StopOnWorker(); });
+  return 0;
+}
+
+int ScreenCapturerWgc::StopOnWorker() {
+  running_.store(false, std::memory_order_release);
+  sampling_reset_requested_ = true;
+  if (frame_event_ && *frame_event_) {
+    ResetEvent(frame_event_->get());
   }
 
   {
@@ -650,7 +1077,9 @@ int ScreenCapturerWgc::Stop() {
   }
 
   for (auto& session : sessions_) {
-    session.session_->Stop();
+    if (session.session_) {
+      session.session_->Stop();
+    }
     session.running_ = false;
   }
 
@@ -658,8 +1087,18 @@ int ScreenCapturerWgc::Stop() {
 }
 
 int ScreenCapturerWgc::SwitchTo(int monitor_index) {
+  int ret = -1;
+  if (!RunOnMta(
+          [this, monitor_index, &ret]() { ret = SwitchToOnWorker(monitor_index); })) {
+    return -1;
+  }
+  return ret;
+}
+
+int ScreenCapturerWgc::SwitchToOnWorker(int monitor_index) {
   const auto displays = GetDisplayInfoList();
-  if (monitor_index < 0 || monitor_index >= static_cast<int>(displays.size())) {
+  if (monitor_index < 0 || monitor_index >= static_cast<int>(displays.size()) ||
+      monitor_index >= static_cast<int>(sessions_.size())) {
     LOG_ERROR("Invalid monitor index: {}", monitor_index);
     return -1;
   }
@@ -674,34 +1113,44 @@ int ScreenCapturerWgc::SwitchTo(int monitor_index) {
     return -1;
   }
 
-  Pause(monitor_index_);
+  PauseOnWorker(monitor_index_);
 
   monitor_index_ = monitor_index;
   LOG_INFO("Switching to monitor {}:{}", monitor_index_,
            displays[monitor_index_].name);
 
-  Resume(monitor_index);
+  ResumeOnWorker(monitor_index);
 
   return 0;
 }
 
 int ScreenCapturerWgc::ResetToInitialMonitor() {
+  int ret = -1;
+  if (!RunOnMta([this, &ret]() { ret = ResetToInitialMonitorOnWorker(); })) {
+    return -1;
+  }
+  return ret;
+}
+
+int ScreenCapturerWgc::ResetToInitialMonitorOnWorker() {
   const auto displays = GetDisplayInfoList();
   if (initial_monitor_index_ < 0 ||
-      initial_monitor_index_ >= static_cast<int>(displays.size())) {
+      initial_monitor_index_ >= static_cast<int>(displays.size()) ||
+      initial_monitor_index_ >= static_cast<int>(sessions_.size())) {
     return -1;
   }
   if (monitor_index_ == initial_monitor_index_) {
     return 0;
   }
-  if (running_) {
-    Pause(monitor_index_);
+  const bool is_running = running_.load(std::memory_order_acquire);
+  if (is_running) {
+    PauseOnWorker(monitor_index_);
   }
   monitor_index_ = initial_monitor_index_;
   LOG_INFO("Reset to initial monitor {}:{}", monitor_index_,
            displays[monitor_index_].name);
-  if (running_) {
-    Resume(monitor_index_);
+  if (is_running) {
+    ResumeOnWorker(monitor_index_);
   }
   return 0;
 }
@@ -855,7 +1304,20 @@ void ScreenCapturerWgc::OnWindowClosed(int id) {
 }
 
 void ScreenCapturerWgc::CleanUp() {
-  Stop();
+  running_.store(false, std::memory_order_release);
+  FrameAvailable();
+  {
+    std::lock_guard<std::mutex> lock(worker_mutex_);
+    if (!worker_started_ && !worker_launching_) {
+      CleanUpOnWorker();
+      return;
+    }
+  }
+  RunOnMta([this]() { CleanUpOnWorker(); });
+}
+
+void ScreenCapturerWgc::CleanUpOnWorker() {
+  StopOnWorker();
   sessions_.clear();
   cached_monitor_ = -1;
   cached_frame_is_native_ = false;
@@ -863,6 +1325,6 @@ void ScreenCapturerWgc::CleanUp() {
     std::lock_guard lock(displays_mutex_);
     display_info_list_.clear();
   }
-  inited_ = false;
+  inited_.store(false, std::memory_order_release);
 }
 }  // namespace crossdesk

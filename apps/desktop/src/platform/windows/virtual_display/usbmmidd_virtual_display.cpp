@@ -635,7 +635,7 @@ std::optional<TargetSet> ConnectedUsbmmiddTargets() {
 
 // usbmmidd reads numbered REG_SZ values when enableidd plugs a connector.
 // Keep a free slot just for that operation, including the wait for arrival.
-struct PrivacyMonitorMode {
+struct TemporaryMonitorMode {
   HANDLE mutex = nullptr;
   bool locked = false;
   HKEY key = nullptr;
@@ -675,7 +675,7 @@ struct PrivacyMonitorMode {
     return result;
   }
 
-  ~PrivacyMonitorMode() {
+  ~TemporaryMonitorMode() {
     wchar_t current[32]{};
     if (!slot.empty() && Read(slot.c_str(), current) == ERROR_SUCCESS && value == current) {
       const LONG result = RegDeleteValueW(key, slot.c_str());
@@ -686,6 +686,79 @@ struct PrivacyMonitorMode {
     if (mutex) CloseHandle(mutex);
   }
 };
+
+// Finds the active GDI device name for a specific usbmmidd CCD target and
+// rejects any target sharing its source with another active display (clone).
+bool FindUnclonedUsbmmiddDeviceForTarget(const UsbmmiddPlug::Target& target,
+                                         std::wstring* device_out,
+                                         bool* cloned_out) {
+  if (device_out) device_out->clear();
+  if (cloned_out) *cloned_out = false;
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+  if (!ReadWindowsDisplayConfig(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE,
+                                paths, modes)) {
+    return false;
+  }
+  for (const auto& path : paths) {
+    if (!(path.flags & DISPLAYCONFIG_PATH_ACTIVE) ||
+        !path.targetInfo.targetAvailable) {
+      continue;
+    }
+    const UsbmmiddPlug::Target candidate(path.targetInfo.adapterId.HighPart,
+                                         path.targetInfo.adapterId.LowPart,
+                                         path.targetInfo.id);
+    if (candidate != target) continue;
+    const auto shared_count = std::count_if(
+        paths.begin(), paths.end(), [&](const DISPLAYCONFIG_PATH_INFO& other) {
+          return (other.flags & DISPLAYCONFIG_PATH_ACTIVE) &&
+                 other.sourceInfo.id == path.sourceInfo.id &&
+                 other.sourceInfo.adapterId.LowPart ==
+                     path.sourceInfo.adapterId.LowPart &&
+                 other.sourceInfo.adapterId.HighPart ==
+                     path.sourceInfo.adapterId.HighPart;
+        });
+    if (shared_count > 1) {
+      if (cloned_out) *cloned_out = true;
+      return false;
+    }
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+    source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source),
+                     path.sourceInfo.adapterId, path.sourceInfo.id};
+    if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) {
+      return false;
+    }
+    const std::wstring gdi_name = source.viewGdiDeviceName;
+    if (gdi_name.empty() || !IsUsbmmiddDisplayDevice(gdi_name)) return false;
+    if (device_out) *device_out = gdi_name;
+    return true;
+  }
+  return false;
+}
+
+bool IsUsbmmiddDeviceClonedWithPhysical(const std::wstring& device_name) {
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+  if (!ReadWindowsDisplayConfig(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE,
+                                paths, modes)) {
+    return true;  // Fail closed when display topology cannot be inspected.
+  }
+  bool matched = false;
+  for (const auto& path : paths) {
+    if (!(path.flags & DISPLAYCONFIG_PATH_ACTIVE) ||
+        !path.targetInfo.targetAvailable) {
+      continue;
+    }
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+    source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source),
+                     path.sourceInfo.adapterId, path.sourceInfo.id};
+    if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) continue;
+    if (_wcsicmp(source.viewGdiDeviceName, device_name.c_str()) != 0) continue;
+    matched = true;
+    if (!IsUsbmmiddDisplayTarget(path.targetInfo)) return true;
+  }
+  return !matched;
+}
 
 template <typename Arrived>
 bool PlugAndWait(const UsbmmiddPackage& package, DWORD timeout_ms, int before,
@@ -797,6 +870,77 @@ bool ApplyUsbmmiddDisplayMode(VirtualDisplayMode requested,
   return true;
 }
 
+bool ApplyUsbmmiddDisplayModeOnDevice(const std::wstring& device_name,
+                                      VirtualDisplayMode requested,
+                                      VirtualDisplayMode* applied_mode_out,
+                                      std::string* error) {
+  if (applied_mode_out) *applied_mode_out = {};
+  if (device_name.empty() || !IsUsbmmiddDisplayDevice(device_name)) {
+    SetError(error, "usbmmidd_monitor_not_attached");
+    return false;
+  }
+  if (IsUsbmmiddDeviceClonedWithPhysical(device_name)) {
+    SetError(error, "usbmmidd_target_cloned");
+    return false;
+  }
+  VirtualDisplayMode chosen;
+  if (!ChooseUsbmmiddDisplayMode(device_name, requested, &chosen)) {
+    SetError(error, "usbmmidd_no_display_modes");
+    return false;
+  }
+  DEVMODEW current{};
+  current.dmSize = sizeof(current);
+  if (EnumDisplaySettingsExW(device_name.c_str(), ENUM_CURRENT_SETTINGS,
+                             &current, 0) &&
+      static_cast<int>(current.dmPelsWidth) == chosen.width &&
+      static_cast<int>(current.dmPelsHeight) == chosen.height) {
+    if (applied_mode_out) *applied_mode_out = chosen;
+    return true;
+  }
+  DEVMODEW mode{};
+  mode.dmSize = sizeof(mode);
+  mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+  mode.dmPelsWidth = static_cast<DWORD>(chosen.width);
+  mode.dmPelsHeight = static_cast<DWORD>(chosen.height);
+  mode.dmBitsPerPel = 32;
+  if (current.dmFields & DM_POSITION) {
+    mode.dmPosition = current.dmPosition;
+    mode.dmFields |= DM_POSITION;
+  }
+  if (current.dmFields & DM_DISPLAYORIENTATION) {
+    mode.dmDisplayOrientation = current.dmDisplayOrientation;
+    mode.dmFields |= DM_DISPLAYORIENTATION;
+  }
+  // Test first and apply dynamically (dwFlags = 0); never persist in registry.
+  const LONG test =
+      ChangeDisplaySettingsExW(device_name.c_str(), &mode, nullptr, CDS_TEST,
+                               nullptr);
+  if (test != DISP_CHANGE_SUCCESSFUL) {
+    SetError(error, "usbmmidd_mode_test_failed:" + std::to_string(test));
+    return false;
+  }
+  const LONG result =
+      ChangeDisplaySettingsExW(device_name.c_str(), &mode, nullptr, 0, nullptr);
+  if (result != DISP_CHANGE_SUCCESSFUL) {
+    SetError(error, "usbmmidd_mode_change_failed:" + std::to_string(result));
+    return false;
+  }
+  DEVMODEW applied{};
+  applied.dmSize = sizeof(applied);
+  if (!EnumDisplaySettingsExW(device_name.c_str(), ENUM_CURRENT_SETTINGS,
+                              &applied, 0) ||
+      static_cast<int>(applied.dmPelsWidth) != chosen.width ||
+      static_cast<int>(applied.dmPelsHeight) != chosen.height) {
+    SetError(error, "usbmmidd_mode_verify_failed");
+    return false;
+  }
+  if (applied_mode_out) *applied_mode_out = chosen;
+  LOG_INFO("usbmmidd: adaptive display '{}' set to {}x{} (requested {}x{})",
+           Narrow(device_name), chosen.width, chosen.height, requested.width,
+           requested.height);
+  return true;
+}
+
 bool ProvisionUsbmmiddDisplay(VirtualDisplayMode mode, int* plugged,
                               std::string* error, UsbmmiddPlug* owner, bool for_privacy) {
   if (plugged != nullptr) *plugged = 0;
@@ -812,7 +956,7 @@ bool ProvisionUsbmmiddDisplay(VirtualDisplayMode mode, int* plugged,
   }
   // A sized privacy request means the guard already tried any existing
   // target at this size. The next connector reads the mode table at arrival.
-  PrivacyMonitorMode custom_mode;
+  TemporaryMonitorMode custom_mode;
   bool mode_available = false;
   if (for_privacy && ValidDisplayMode(mode)) {
     const LONG result = custom_mode.Prepare(mode);
@@ -853,6 +997,116 @@ bool ProvisionUsbmmiddDisplay(VirtualDisplayMode mode, int* plugged,
   if (!ApplyUsbmmiddDisplayMode(mode, &mode_error)) {
     LOG_WARN("usbmmidd: keeping the driver default mode, error={}", mode_error);
   }
+  return true;
+}
+
+bool ProvisionAdaptiveUsbmmiddDisplay(VirtualDisplayMode mode, int* plugged,
+                                      std::wstring* device_name_out,
+                                      VirtualDisplayMode* applied_mode_out,
+                                      std::string* error, UsbmmiddPlug* owner,
+                                      bool allow_driver_install) {
+  if (plugged != nullptr) *plugged = 0;
+  if (device_name_out != nullptr) device_name_out->clear();
+  if (applied_mode_out != nullptr) *applied_mode_out = {};
+  if (!ValidDisplayMode(mode)) {
+    SetError(error, "invalid_virtual_display_mode");
+    return false;
+  }
+  if (!owner || owner->previous) {
+    SetError(error, "usbmmidd_release_pending");
+    return false;
+  }
+  const UsbmmiddPackage package = LocateUsbmmiddPackage();
+  if (!package.Available()) {
+    SetError(error, "usbmmidd_package_missing");
+    return false;
+  }
+  if (!IsUsbmmiddDriverInstalled()) {
+    if (!allow_driver_install) {
+      SetError(error, "usbmmidd_driver_not_installed");
+      return false;
+    }
+    if (InstallUsbmmiddDriver(package, error) != ERROR_SUCCESS) return false;
+  }
+
+  const auto previous = ConnectedUsbmmiddTargets();
+  if (!previous) {
+    SetError(error, "usbmmidd_display_query_failed");
+    return false;
+  }
+  const int before = static_cast<int>(previous->size());
+  if (before >= kUsbmmiddMaxMonitors) {
+    SetError(error, "usbmmidd_monitor_limit");
+    return false;
+  }
+
+  // Register a temporary mode entry (e.g., 2880x1800 / 3024x1964) while
+  // plugging the connector; RAII restores the mode table on scope exit.
+  TemporaryMonitorMode custom_mode;
+  const LONG mode_reg = custom_mode.Prepare(mode);
+  if (mode_reg != ERROR_SUCCESS) {
+    LOG_WARN("usbmmidd: adaptive custom mode {}x{} table registration "
+             "returned error={}, continuing with driver table",
+             mode.width, mode.height, mode_reg);
+  }
+
+  int local_plugged = 0;
+  auto rollback = [&]() {
+    if (local_plugged > 0) {
+      std::string release_err;
+      if (ReleaseUsbmmiddDisplays(local_plugged, &release_err, owner)) {
+        local_plugged = 0;
+      } else {
+        LOG_WARN("usbmmidd: adaptive rollback failed, error={}", release_err);
+      }
+    }
+    if (plugged) *plugged = local_plugged;
+  };
+
+  const auto arrived = [&] {
+    if (!owner->added) {
+      const auto connected = ConnectedUsbmmiddTargets();
+      if (connected && connected->size() == previous->size() + 1 &&
+          std::includes(connected->begin(), connected->end(), previous->begin(),
+                        previous->end())) {
+        owner->previous = *previous;
+        owner->added = *std::find_if(
+            connected->begin(), connected->end(),
+            [&](const auto& target) { return previous->count(target) == 0; });
+        return true;
+      }
+      owner->previous = *previous;
+      return false;
+    }
+    return true;
+  };
+  if (!PlugAndWait(package, 10000, before, arrived, error, &local_plugged)) {
+    rollback();
+    return false;
+  }
+
+  std::wstring device_name;
+  bool cloned = false;
+  if (!owner->added ||
+      !WaitUntil(3500, [&] {
+        return FindUnclonedUsbmmiddDeviceForTarget(*owner->added, &device_name,
+                                                   &cloned);
+      })) {
+    SetError(error, cloned ? "usbmmidd_target_cloned"
+                           : "usbmmidd_device_not_active");
+    rollback();
+    return false;
+  }
+
+  VirtualDisplayMode applied{};
+  if (!ApplyUsbmmiddDisplayModeOnDevice(device_name, mode, &applied, error)) {
+    rollback();
+    return false;
+  }
+
+  if (plugged) *plugged = local_plugged;
+  if (device_name_out) *device_name_out = std::move(device_name);
+  if (applied_mode_out) *applied_mode_out = applied;
   return true;
 }
 

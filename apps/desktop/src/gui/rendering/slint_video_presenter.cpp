@@ -456,9 +456,14 @@ typename SlintVideoPresenter<Window>::PresentResult SlintVideoPresenter<Window>:
   if (impl_->renderer->IsActive() && frame.nv12 && frame.width > 0 &&
       frame.height > 0 && frame.sequence > 0 &&
       impl_->seeded_frame_sequence != frame.sequence) {
-    const auto submit_result = impl_->renderer->SubmitCachedNv12(
-        impl_->remote_id, frame.nv12->data(), frame.nv12->size(), frame.width,
-        frame.height, frame.timing);
+    const auto submit_result =
+        (frame.color.full_range || frame.color.bt709)
+            ? impl_->renderer->SubmitCachedNv12WithColor(
+                  impl_->remote_id, frame.nv12->data(), frame.nv12->size(),
+                  frame.width, frame.height, frame.color, frame.timing)
+            : impl_->renderer->SubmitCachedNv12(
+                  impl_->remote_id, frame.nv12->data(), frame.nv12->size(),
+                  frame.width, frame.height, frame.timing);
     if (submit_result == VideoRenderer::SubmitResult::submitted ||
         submit_result == VideoRenderer::SubmitResult::dropped) {
       impl_->seeded_frame_sequence = frame.sequence;

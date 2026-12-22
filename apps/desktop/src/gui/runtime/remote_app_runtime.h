@@ -94,7 +94,9 @@ inline RemoteAppPolicyDecision EvaluateRemoteAppPolicy(
   if (context.screen_locked) {
     return {false, true, "screen_locked"};
   }
-  if (context.privacy_remote_paused || context.privacy_input_blocked) {
+  // Privacy screen sets privacy_input_blocked when blocking host-local
+  // physical input; only privacy_remote_paused suspends remote sessions.
+  if (context.privacy_remote_paused) {
     return {false, true, "privacy_paused"};
   }
 
@@ -131,6 +133,32 @@ inline bool ValidateRemoteAppTargetWindowId(
     }
   }
   return false;
+}
+
+inline constexpr int kMaxRemoteAppBackendResetRetries = 2;
+
+enum class RemoteAppBackendResetAction {
+  None = 0,
+  ReportWindowClosed,
+  RetryCaptureRebuild,
+  ReportCaptureFailed,
+};
+
+// Pure decision function separating genuine window closure from transient
+// capture backend resets on a still-alive window with bounded rebuild retries.
+inline RemoteAppBackendResetAction DecideRemoteAppBackendResetAction(
+    bool window_closed, bool backend_reset, int retries_used,
+    int max_retries = kMaxRemoteAppBackendResetRetries) {
+  if (window_closed) {
+    return RemoteAppBackendResetAction::ReportWindowClosed;
+  }
+  if (!backend_reset) {
+    return RemoteAppBackendResetAction::None;
+  }
+  if (retries_used < max_retries) {
+    return RemoteAppBackendResetAction::RetryCaptureRebuild;
+  }
+  return RemoteAppBackendResetAction::ReportCaptureFailed;
 }
 
 // Converts a host virtual-desktop point into normalized [0, 1] coordinates on
@@ -329,6 +357,11 @@ class RemoteAppRuntime {
                                        bool suppress_desktop,
                                        bool remote_app_active,
                                        bool reset_main_slot_to_primary);
+  bool StartWindowCapturer(const std::string& remote_id, uint64_t window_id,
+                           const RemoteAppFrameGeometry& initial_geometry,
+                           int target_fps, bool show_cursor,
+                           std::unique_ptr<ScreenCapturer>* out_capturer,
+                           std::shared_ptr<CaptureShared>* out_shared);
   void DestroyCapturerOutsideLock(std::unique_ptr<ScreenCapturer> capturer,
                                   std::shared_ptr<CaptureShared> shared);
   bool SendClientRequest(const std::string& remote_id,

@@ -198,6 +198,41 @@ bool CheckIsCudaEncodeSupported(VideoCodecType codec) {
   return false;
 }
 
+static bool ProbeNvencHevc444() {
+#ifdef _WIN32
+  if (LoadNvEncodeApi() != 0) return false;
+  constexpr int width = 1920, height = 1080;
+  try {
+    auto encoder =
+        NvEncoderD3D11::Create(width, height, NV_ENC_BUFFER_FORMAT_AYUV);
+    if (!encoder) return false;
+    const bool ok =
+        encoder->SupportsCodec(NV_ENC_CODEC_HEVC_GUID,
+                               NV_ENC_BUFFER_FORMAT_AYUV) &&
+        encoder->GetCapabilityValue(NV_ENC_CODEC_HEVC_GUID,
+                                    NV_ENC_CAPS_SUPPORT_YUV444_ENCODE) != 0 &&
+        encoder->GetCapabilityValue(NV_ENC_CODEC_HEVC_GUID,
+                                    NV_ENC_CAPS_WIDTH_MAX) >= width &&
+        encoder->GetCapabilityValue(NV_ENC_CODEC_HEVC_GUID,
+                                    NV_ENC_CAPS_HEIGHT_MAX) >= height;
+    LOG_INFO("D3D11 NVENC HEVC 4:4:4 capability probe: supported={}", ok);
+    return ok;
+  } catch (const std::exception& error) {
+    LOG_WARN("D3D11 NVENC HEVC 4:4:4 capability query failed: {}", error.what());
+    return false;
+  } catch (...) {
+    return false;
+  }
+#else
+  return false;
+#endif
+}
+
+bool CheckIsCudaHevc444EncodeSupported() {
+  static const bool supported = ProbeNvencHevc444();
+  return supported;
+}
+
 bool CheckIsCudaDecodeSupported(cudaVideoCodec codec) {
   if (codec != cudaVideoCodec_H264 && codec != cudaVideoCodec_HEVC &&
       codec != cudaVideoCodec_AV1) return false;

@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <functional>
+#include <string>
 
 #include "display_info.h"
 #include "minirtc.h"
@@ -65,6 +66,22 @@ class ScreenCapturer {
   virtual void SetCaptureFrameRate(int fps) {}
   // Name with static lifetime for the active capture backend, or empty if unknown.
   virtual const char* CaptureMethod() const { return ""; }
+  // Enable/query true-color 4:4:4 GPU zero-copy capture (e.g. DXGI AYUV).
+  // Backends without 4:4:4 support return false and stay on 4:2:0 NV12.
+  virtual bool SetTrueColor444Enabled(bool enabled) {
+    (void)enabled;
+    return false;
+  }
+  virtual bool IsTrueColor444Enabled() const { return false; }
+  // Bind/release an on-demand adaptive virtual display on the logical stream
+  // slot without triggering headless physical-return recovery.
+  virtual bool BindAdaptiveVirtualDisplay(const std::string& display_name,
+                                          int slot = 0) {
+    (void)display_name;
+    (void)slot;
+    return false;
+  }
+  virtual void ClearAdaptiveVirtualDisplay() {}
 };
 }  // namespace crossdesk
 #endif

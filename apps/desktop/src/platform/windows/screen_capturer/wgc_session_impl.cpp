@@ -376,6 +376,14 @@ int WgcSessionImpl::StartCaptureLocked(bool show_cursor) {
   try {
     if (!capture_session_) {
       auto current_size = capture_item_.Size();
+      if (current_size.Width < 2 || current_size.Height < 2) {
+        LOG_WARN(
+            "WGC: session {} initial capture size {}x{} too small, clamping "
+            "to >=2x2",
+            id_, current_size.Width, current_size.Height);
+        if (current_size.Width < 2) current_size.Width = 2;
+        if (current_size.Height < 2) current_size.Height = 2;
+      }
       display_refresh_hz_ = QueryDisplayRefreshHz();
       hdr_white_scale_ = target_.is_window ? 0 : ReadHdrWhiteScale(target_.hmonitor);
       next_hdr_check_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
@@ -424,8 +432,12 @@ int WgcSessionImpl::StartCaptureLocked(bool show_cursor) {
 
     ApplyCaptureBorderPreference(capture_session_);
     capture_session_.IsCursorCaptureEnabled(show_cursor);
-    LOG_INFO("WGC: session {} cursor capture enabled={}", id_,
-             capture_session_.IsCursorCaptureEnabled());
+    LOG_INFO(
+        "WGC: session {} cursor capture enabled={} (window={}, size={}x{}, "
+        "thread={})",
+        id_, capture_session_.IsCursorCaptureEnabled(), target_.is_window,
+        capture_frame_size_.Width, capture_frame_size_.Height,
+        GetCurrentThreadId());
     if (native_output_enabled_ && is_hardware_device_ && !gpu_frames_ &&
         d3d11_device_) {
       gpu_frames_ = WgcNv12Frames::CreateForCapture(
@@ -483,6 +495,7 @@ int WgcSessionImpl::StartLocked(bool show_cursor) {
 void WgcSessionImpl::StopLocked() {
   is_running_ = false;
   restart_on_sample_ = false;
+  frame_failure_reported_ = false;
 
   // Release buffered surfaces before closing the pool. An in-flight callback
   // may still own the mailbox, but cannot publish into the next generation.
@@ -625,7 +638,10 @@ WgcSession::SampleResult WgcSessionImpl::Sample(
 bool WgcSessionImpl::ReadFrameLocked(
     const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame) {
   const auto frame_size = frame.ContentSize();
-  if (frame_size.Width < 2 || frame_size.Height < 2) return false;
+  if (frame_size.Width < 2 || frame_size.Height < 2) {
+    frame.Close();
+    return false;
+  }
 
   bool hdr_changed = false;
   const auto now = std::chrono::steady_clock::now();
@@ -656,6 +672,7 @@ bool WgcSessionImpl::ReadFrameLocked(
   frame_captured->GetDesc(&desc);
   if (desc.Width != static_cast<UINT>(frame_size.Width) ||
       desc.Height != static_cast<UINT>(frame_size.Height)) {
+    frame.Close();
     return false;
   }
   auto* sdr_texture = frame_captured.get();
@@ -664,11 +681,13 @@ bool WgcSessionImpl::ReadFrameLocked(
     const HRESULT result = hdr_tone_mapper_->Convert(
         d3d11_device_context_.get(), sdr_texture, hdr_white_scale_);
     if (FAILED(result)) {
+      frame.Close();
       ReportFrameFailure(result);
       return false;
     }
     sdr_texture = hdr_tone_mapper_->Output();
   } else if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+    frame.Close();
     return false;
   }
 
@@ -748,7 +767,11 @@ void WgcSessionImpl::ReportFrameFailure(HRESULT error) {
   repeat_after_ = {};
   if (frame_failure_reported_) return;
   frame_failure_reported_ = true;
-  LOG_WARN("WGC: frame processing failed, hr=0x{:08X}", static_cast<uint32_t>(error));
+  LOG_WARN(
+      "WGC: frame processing failed, session={}, window={}, hr=0x{:08X}, "
+      "thread={}",
+      id_, target_.is_window, static_cast<uint32_t>(error),
+      GetCurrentThreadId());
   // Let both normal and secure capture advance to GDI rather than replay a
   // stale image indefinitely after a readback/device failure.
   if (observer_) observer_->OnFrame({}, id_);
@@ -756,7 +779,8 @@ void WgcSessionImpl::ReportFrameFailure(HRESULT error) {
 
 void WgcSessionImpl::HandleWindowClosedLocked() {
   window_closed_.store(true, std::memory_order_release);
-  LOG_INFO("WGC: target window closed on session {}", id_);
+  LOG_INFO("WGC: target window closed on session {}, is_window={}", id_,
+           target_.hwnd != nullptr && IsWindow(target_.hwnd) != FALSE);
   StopLocked();
   capture_item_ = nullptr;
   is_initialized_ = false;
@@ -788,6 +812,7 @@ void WgcSessionImpl::RecoverClosedItemLocked() {
 int WgcSessionImpl::InitializeLocked() {
   if (is_initialized_) return 0;
 
+  frame_failure_reported_ = false;
   d3d11_texture_mapped_ = nullptr;
   cached_gpu_frame_.Reset();
   gpu_frames_.reset();

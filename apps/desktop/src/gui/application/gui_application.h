@@ -157,8 +157,12 @@ private:
   bool DeleteGroup(const std::string& name);
   void ReleasePressedInput(bool preserve_local_ui = false);
   void ReleasePressedMouseButtons(bool relative = false, int only_button = 0);
+  bool EnterGameMouseLock(StreamView& view);
+  void ReleaseGameMouseLock(StreamView& view, bool align_pointer);
+  void SyncSmartGameMouse(StreamView& view);
   void EndGameMouse(StreamView& view);
   bool FlushGameMouseMotion(StreamView& view, bool force = true);
+  void SendAutoMatchResolution(StreamView& view, bool enabled);
 #ifndef __OHOS__
   void UpdateRelativeMouseTimer();
   void PollRelativeMouseMotion();

@@ -22,8 +22,9 @@ namespace minirtc {
 
 class NvEncoderD3D11 final : public NvEncoder {
  public:
-  static std::unique_ptr<NvEncoderD3D11> Create(uint32_t width,
-                                                uint32_t height);
+  static std::unique_ptr<NvEncoderD3D11> Create(
+      uint32_t width, uint32_t height,
+      NV_ENC_BUFFER_FORMAT format = NV_ENC_BUFFER_FORMAT_NV12);
   // Close the NVENC session while its D3D11 device is still alive.
   ~NvEncoderD3D11() override { DestroyEncoder(); }
   bool Prepare(const RawFrame& frame);
@@ -33,7 +34,8 @@ class NvEncoderD3D11 final : public NvEncoder {
   }
 
  private:
-  NvEncoderD3D11(ID3D11Device* device, uint32_t width, uint32_t height);
+  NvEncoderD3D11(ID3D11Device* device, uint32_t width, uint32_t height,
+                 NV_ENC_BUFFER_FORMAT format);
   void AllocateInputBuffers(int32_t count) override;
   void ReleaseInputBuffers() override;
 
@@ -52,6 +54,7 @@ class NvEncoderD3D11 final : public NvEncoder {
   size_t next_ = 0;
   Input upload_;
   std::vector<uint8_t> scratch_;
+  std::vector<uint8_t> ayuv_scratch_;
   bool shared_logged_ = false;
 };
 

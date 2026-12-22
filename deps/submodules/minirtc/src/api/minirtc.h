@@ -256,6 +256,15 @@ MINIRTC_API int MiniRtcAddDataStream(
 // -----------------------------------------------------------------------------
 
 /**
+ * @brief Probe local hardware video codec capabilities, including HEVC 4:4:4 (RExt).
+ *
+ * Zero-initialize caps and set caps->struct_size = sizeof(*caps) before calling.
+ * Probe results are cached in-process and safe to call before peer creation.
+ * @return 0 on success, -1 for a null argument or invalid struct_size.
+ */
+MINIRTC_API int MiniRtcQueryVideoCapabilities(MiniRtcVideoCapabilities* caps);
+
+/**
  * @brief Estimate video payload rates without creating a peer.
  *
  * Supply positive dimensions or 0 for both to use the quality preset's pixel
@@ -312,6 +321,25 @@ MINIRTC_API int MiniRtcSendVideoFrameToPeer(MiniRtcPeerPtr* peer_ptr,
 MINIRTC_API int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char* remote_id,
     size_t remote_id_size, MiniRtcVideoQuality quality, int frame_rate,
     MiniRtcVideoDegradationPreference preference);
+
+/**
+ * @brief Switch outgoing video chroma subsampling mode (4:2:0 vs 4:4:4) at runtime.
+ *
+ * When remote_id is non-null and remote_id_size > 0, updates that connected peer
+ * (waits for its encode queue; safe from the received-data callback, never from an
+ * encoder or encoded-frame callback). When remote_id is NULL and remote_id_size is 0,
+ * updates the peer's default chroma preference for future connections and all active peers.
+ *
+ * Requesting MiniRtcVideoChroma444 enables HEVC 4:4:4 hardware encoding only when
+ * the negotiated codec is H.265 and the local hardware encoder supports YUV 4:4:4;
+ * otherwise the encoder safely continues in 4:2:0. Triggers safe encoder rebuild
+ * and a fresh IDR keyframe when the active chroma mode changes.
+ *
+ * @return 0 on success, -1 for invalid arguments, unknown peer, or unsupported transport.
+ */
+MINIRTC_API int MiniRtcUpdateVideoChromaFormat(
+    MiniRtcPeerPtr* peer_ptr, const char* remote_id, size_t remote_id_size,
+    MiniRtcVideoChromaFormat chroma_format);
 
 /** Set the combined video bandwidth budget for one peer, including FEC/RTX.
  * 0 removes the limit; otherwise accepts [1, 100000000] bits per second.

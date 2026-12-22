@@ -125,7 +125,10 @@ class PrivacySessionPolicy {
 
   bool AllowsRemoteApp(const std::string& remote_id, bool privacy_remote_paused,
                        bool privacy_input_blocked, bool screen_locked) const {
-    if (screen_locked || privacy_remote_paused || privacy_input_blocked) {
+    // privacy_input_blocked locks host-local physical input while privacy
+    // screen is active; authorized remote sessions remain permitted.
+    (void)privacy_input_blocked;
+    if (screen_locked || privacy_remote_paused) {
       return false;
     }
     if (no_screen_only_.contains(remote_id)) return false;

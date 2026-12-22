@@ -74,6 +74,13 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   int GetCurrentMonitorIndex() const override {
     return monitor_index_.load(std::memory_order_relaxed);
   }
+  bool SetTrueColor444Enabled(bool enabled) override {
+    true_color_444_.store(enabled, std::memory_order_relaxed);
+    return true;
+  }
+  bool IsTrueColor444Enabled() const override {
+    return true_color_444_.load(std::memory_order_relaxed);
+  }
 
  private:
   struct FrameCursor;
@@ -127,6 +134,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   std::atomic<int> monitor_index_{0};
   std::atomic<bool> show_cursor_{true};
   std::atomic<bool> refresh_pointer_{false};
+  std::atomic<bool> true_color_444_{false};
   std::thread thread_;
   int fps_ = 60;
   const std::atomic<int>* const live_frame_rate_;

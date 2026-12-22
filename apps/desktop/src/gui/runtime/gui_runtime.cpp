@@ -93,6 +93,12 @@ GuiRuntime::~GuiRuntime() {
   transfers_.Shutdown();
   WaitForSessionCleanup();
   port_forward_.Shutdown();
+#ifdef _WIN32
+  if (adaptive_display_matcher_) {
+    adaptive_display_matcher_->Restore();
+    adaptive_display_matcher_.reset();
+  }
+#endif
   RestoreHostDisplayResolutions(true);
 }
 
@@ -196,6 +202,20 @@ bool GuiRuntime::RemapCursorStateForController(
 }
 
 void GuiRuntime::TickRemoteApp() { remote_app_.TickHost(); }
+
+void GuiRuntime::SetControllerTrueColor444(const std::string& id, bool enabled) {
+  bool any_active = false;
+  {
+    std::lock_guard lock(true_color_444_controllers_mutex_);
+    if (enabled) {
+      true_color_444_controllers_.insert(id);
+    } else {
+      true_color_444_controllers_.erase(id);
+    }
+    any_active = !true_color_444_controllers_.empty();
+  }
+  devices_.SetDesiredTrueColor444(any_active);
+}
 
 bool GuiRuntime::EffectiveMuteLocalAudio() const {
   std::lock_guard lock(host_audio_mutex_);

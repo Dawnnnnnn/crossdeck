@@ -187,6 +187,49 @@ inline std::vector<uint8_t> ParseRbsp(const uint8_t* data, size_t size) {
   return rbsp;
 }
 
+struct HevcSpsHeaderInfo {
+  uint32_t vps_id = 0;
+  uint32_t sps_id = 0;
+  uint32_t chroma_format_idc = 1;
+};
+
+inline bool ParseHevcSpsHeader(const uint8_t* rbsp, size_t size,
+                               HevcSpsHeaderInfo* info) {
+  if (!rbsp || !size || !info) return false;
+  BitReader bits(rbsp, size);
+  uint32_t vps_id = 0;
+  uint32_t max_sub_layers_minus1 = 0;
+  uint32_t sps_id = 0;
+  uint32_t chroma_format_idc = 0;
+  if (!bits.ReadBits(4, &vps_id) ||
+      !bits.ReadBits(3, &max_sub_layers_minus1) || !bits.SkipBits(1) ||
+      !SkipHevcProfileTierLevel(bits, max_sub_layers_minus1) ||
+      !bits.ReadUnsignedGolomb(&sps_id) || sps_id > 15u ||
+      !bits.ReadUnsignedGolomb(&chroma_format_idc) || chroma_format_idc > 3u) {
+    return false;
+  }
+  info->vps_id = vps_id;
+  info->sps_id = sps_id;
+  info->chroma_format_idc = chroma_format_idc;
+  return true;
+}
+
+inline bool ParseHevcSpsNalu(const uint8_t* nalu, size_t size,
+                             HevcSpsHeaderInfo* info) {
+  if (!nalu || size <= 2 || !info) return false;
+  const unsigned nal_type = (nalu[0] >> 1) & 0x3fu;
+  if (nal_type != 33u) return false;
+  // VPS ID + PTL (max 6 sub-layers <= ~100 bytes) + SPS ID + chroma_format_idc.
+  const size_t prefix = size - 2 < 128 ? size - 2 : 128;
+  const auto rbsp = ParseRbsp(nalu + 2, prefix);
+  return ParseHevcSpsHeader(rbsp.data(), rbsp.size(), info);
+}
+
+inline bool IsHevc444SpsNalu(const uint8_t* nalu, size_t size) {
+  HevcSpsHeaderInfo info{};
+  return ParseHevcSpsNalu(nalu, size, &info) && info.chroma_format_idc == 3u;
+}
+
 }  // namespace minirtc::h26x
 
 #endif

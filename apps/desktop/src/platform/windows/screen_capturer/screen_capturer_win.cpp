@@ -555,6 +555,208 @@ void ScreenCapturerWin::SetCaptureFrameRate(int fps) {
   LOG_INFO("Windows capturer: target frame rate {} fps", fps);
 }
 
+bool ScreenCapturerWin::SetTrueColor444Enabled(bool enabled) {
+  true_color_444_.store(enabled, std::memory_order_relaxed);
+  std::lock_guard<std::mutex> lock(impl_mutex_);
+  if (!impl_) return true;
+  return impl_->SetTrueColor444Enabled(enabled);
+}
+
+bool ScreenCapturerWin::IsTrueColor444Enabled() const {
+  return true_color_444_.load(std::memory_order_relaxed);
+}
+
+void ScreenCapturerWin::SaveAdaptiveStreamMappingLocked() {
+  if (pre_adaptive_monitor_ >= 0) return;
+  pre_adaptive_displays_ = canonical_displays_;
+  pre_adaptive_replacement_ = replacement_display_name_;
+  pre_adaptive_replacement_slot_ = replacement_display_slot_;
+  pre_adaptive_monitor_ = monitor_index_.load(std::memory_order_relaxed);
+}
+
+int ScreenCapturerWin::RestoreAdaptiveStreamMapping() {
+  adaptive_virtual_active_.store(false, std::memory_order_release);
+  std::lock_guard<std::mutex> lock(alias_mutex_);
+  if (pre_adaptive_monitor_ < 0) {
+    adaptive_display_name_.clear();
+    adaptive_display_slot_ = -1;
+    return monitor_index_.load(std::memory_order_relaxed);
+  }
+  if (!pre_adaptive_displays_.empty()) {
+    canonical_displays_ = std::move(pre_adaptive_displays_);
+  }
+  replacement_display_name_ = std::move(pre_adaptive_replacement_);
+  replacement_display_slot_ = pre_adaptive_replacement_slot_;
+  adaptive_display_name_.clear();
+  adaptive_display_slot_ = -1;
+  handle_to_canonical_index_.clear();
+  for (size_t i = 0; i < canonical_displays_.size(); ++i) {
+    if (canonical_displays_[i].handle)
+      handle_to_canonical_index_[canonical_displays_[i].handle] = i;
+  }
+  const int restored = std::exchange(pre_adaptive_monitor_, -1);
+  if (restored >= 0) monitor_index_.store(restored, std::memory_order_relaxed);
+  return restored;
+}
+
+bool ScreenCapturerWin::BindAdaptiveVirtualDisplay(
+    const std::string& display_name, int slot) {
+  if (display_name.empty() || slot < 0) return false;
+  if (GetWindowsPrivacyOutputState() != PrivacyOutputState::inactive) {
+    LOG_INFO("Windows capturer: skipping adaptive virtual display '{}' while "
+             "privacy isolation is active",
+             display_name);
+    return false;
+  }
+  if (!running_.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lock(alias_mutex_);
+    if (!canonical_displays_.empty() &&
+        slot >= static_cast<int>(canonical_displays_.size())) {
+      return false;
+    }
+    SaveAdaptiveStreamMappingLocked();
+    adaptive_display_name_ = display_name;
+    adaptive_display_slot_ = slot;
+    replacement_display_name_ = display_name;
+    replacement_display_slot_ = slot;
+    adaptive_virtual_active_.store(true, std::memory_order_release);
+    return true;
+  }
+
+  std::unique_lock<std::mutex> lock(adaptive_rebind_mutex_);
+  if (std::this_thread::get_id() == management_thread_id_) {
+    lock.unlock();
+    return false;
+  }
+  adaptive_rebind_.action = AdaptiveRebindAction::kBind;
+  adaptive_rebind_.display_name = display_name;
+  adaptive_rebind_.slot = slot;
+  adaptive_rebind_.pending = true;
+  adaptive_rebind_.done = false;
+  adaptive_rebind_.succeeded = false;
+  adaptive_rebind_pending_.store(true, std::memory_order_release);
+  const bool finished = adaptive_rebind_cv_.wait_for(
+      lock, std::chrono::milliseconds(3000), [this]() {
+        return adaptive_rebind_.done ||
+               !running_.load(std::memory_order_acquire);
+      });
+  if (!finished || !adaptive_rebind_.done) {
+    adaptive_rebind_.pending = false;
+    adaptive_rebind_.done = true;
+    adaptive_rebind_pending_.store(false, std::memory_order_release);
+    LOG_WARN("Windows capturer: adaptive virtual display '{}' bind timed out",
+             display_name);
+    return false;
+  }
+  return adaptive_rebind_.succeeded;
+}
+
+void ScreenCapturerWin::ClearAdaptiveVirtualDisplay() {
+  if (!adaptive_virtual_active_.load(std::memory_order_acquire)) return;
+  if (!running_.load(std::memory_order_acquire)) {
+    RestoreAdaptiveStreamMapping();
+    return;
+  }
+
+  std::unique_lock<std::mutex> lock(adaptive_rebind_mutex_);
+  if (std::this_thread::get_id() == management_thread_id_) {
+    lock.unlock();
+    RestoreAdaptiveStreamMapping();
+    return;
+  }
+  adaptive_rebind_.action = AdaptiveRebindAction::kClear;
+  adaptive_rebind_.display_name.clear();
+  adaptive_rebind_.slot = 0;
+  adaptive_rebind_.pending = true;
+  adaptive_rebind_.done = false;
+  adaptive_rebind_.succeeded = false;
+  adaptive_rebind_pending_.store(true, std::memory_order_release);
+  adaptive_rebind_cv_.wait_for(lock, std::chrono::milliseconds(3000), [this]() {
+    return adaptive_rebind_.done || !running_.load(std::memory_order_acquire);
+  });
+  if (!adaptive_rebind_.done) {
+    adaptive_rebind_.pending = false;
+    adaptive_rebind_.done = true;
+    adaptive_rebind_pending_.store(false, std::memory_order_release);
+    lock.unlock();
+    RestoreAdaptiveStreamMapping();
+  }
+}
+
+void ScreenCapturerWin::MaybeApplyAdaptiveVirtualDisplayRebind(
+    bool desktop_available) {
+  if (!adaptive_rebind_pending_.exchange(false, std::memory_order_acq_rel)) {
+    return;
+  }
+  AdaptiveRebindAction action = AdaptiveRebindAction::kNone;
+  std::string display_name;
+  int slot = 0;
+  {
+    std::lock_guard<std::mutex> lock(adaptive_rebind_mutex_);
+    if (!adaptive_rebind_.pending) return;
+    action = adaptive_rebind_.action;
+    display_name = adaptive_rebind_.display_name;
+    slot = adaptive_rebind_.slot;
+    adaptive_rebind_.pending = false;
+  }
+
+  bool ok = false;
+  if (action == AdaptiveRebindAction::kBind) {
+    if (desktop_available &&
+        GetWindowsPrivacyOutputState() == PrivacyOutputState::inactive &&
+        !display_name.empty()) {
+      bool slot_valid = false;
+      {
+        std::lock_guard<std::mutex> lock(alias_mutex_);
+        slot_valid = slot >= 0 &&
+                     (canonical_displays_.empty() ||
+                      slot < static_cast<int>(canonical_displays_.size()));
+        if (slot_valid) {
+          SaveAdaptiveStreamMappingLocked();
+          adaptive_display_name_ = display_name;
+          adaptive_display_slot_ = slot;
+          replacement_display_name_ = display_name;
+          replacement_display_slot_ = slot;
+          adaptive_virtual_active_.store(true, std::memory_order_release);
+        }
+      }
+      if (slot_valid) {
+        LOG_INFO("Windows capturer: binding adaptive virtual display '{}' to "
+                 "stream slot {}",
+                 display_name, slot);
+        if (impl_) impl_->Stop();
+        ok = StartPreferredBackend(slot);
+        if (!ok) {
+          LOG_WARN("Windows capturer: failed to start capture on adaptive "
+                   "virtual display '{}'; restoring previous output",
+                   display_name);
+          const int restored = RestoreAdaptiveStreamMapping();
+          StartPreferredBackend(restored >= 0 ? restored : 0);
+        }
+        NotifyPrivacyCapture(ok && desktop_available);
+      }
+    }
+  } else if (action == AdaptiveRebindAction::kClear) {
+    LOG_INFO("Windows capturer: releasing adaptive virtual display binding");
+    if (impl_) impl_->Stop();
+    const int restored = RestoreAdaptiveStreamMapping();
+    if (desktop_available && running_.load(std::memory_order_relaxed)) {
+      const bool restarted = StartPreferredBackend(restored >= 0 ? restored : 0);
+      NotifyPrivacyCapture(restarted && desktop_available);
+      ok = restarted;
+    } else {
+      ok = true;
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(adaptive_rebind_mutex_);
+    adaptive_rebind_.succeeded = ok;
+    adaptive_rebind_.done = true;
+  }
+  adaptive_rebind_cv_.notify_all();
+}
+
 int ScreenCapturerWin::Init(const int fps, cb_desktop_data cb) {
   ResolveVirtualDisplayMode();  // Remember the attached mode before a later unplug/reboot.
   NotifyPrivacyCapture(false);
@@ -683,6 +885,8 @@ int ScreenCapturerWin::Init(const int fps, cb_desktop_data cb) {
     auto candidate = CreateCaptureBackend(backend, capture_frame_rate_);
     ret = candidate ? candidate->Init(fps_, cb_) : -1;
     if (ret == 0) {
+      candidate->SetTrueColor444Enabled(
+          true_color_444_.load(std::memory_order_relaxed));
       impl_ = std::move(candidate);
       break;
     }
@@ -926,6 +1130,10 @@ bool ScreenCapturerWin::PrepareBackend(std::unique_ptr<ScreenCapturer> candidate
       ret = -1;
   }
   bool capture_cursor = false;
+  if (ret == 0) {
+    candidate->SetTrueColor444Enabled(
+        true_color_444_.load(std::memory_order_relaxed));
+  }
   if (ret == 0 && start_capture) {
     if (!running_.load(std::memory_order_relaxed)) return false;
     UpdateNativeCursor(candidate.get());
@@ -1037,7 +1245,8 @@ int ScreenCapturerWin::Start(bool show_cursor) {
   // the backend for the desktop as it is now, not as it was at Init.
   JoinVirtualDisplayThread();
   // Reconcile the live target, not the display name cached at process startup.
-  if (!PrepareUnattendedDisplay()) {
+  if (!PrepareUnattendedDisplay() &&
+      !adaptive_virtual_active_.load(std::memory_order_acquire)) {
     std::lock_guard<std::mutex> lock(alias_mutex_);
     replacement_display_name_.clear();
     replacement_display_slot_ = -1;
@@ -1094,6 +1303,7 @@ int ScreenCapturerWin::Start(bool show_cursor) {
 void ScreenCapturerWin::RequestStop() {
   if (running_.exchange(false)) NotifyPrivacyCapture(false);
   virtual_display_.RequestCancel();
+  adaptive_rebind_cv_.notify_all();
 }
 
 std::optional<int> ScreenCapturerWin::TryStop() {
@@ -1112,6 +1322,14 @@ int ScreenCapturerWin::Stop() {
 int ScreenCapturerWin::FinishStop() {
   // Management and backend teardown share the capture thread and its WinRT
   // apartment. Publish completion only after the final callback has drained.
+  {
+    std::lock_guard<std::mutex> lock(adaptive_rebind_mutex_);
+    adaptive_rebind_.pending = false;
+    adaptive_rebind_.done = true;
+    adaptive_rebind_.succeeded = false;
+    adaptive_rebind_pending_.store(false, std::memory_order_release);
+  }
+  adaptive_rebind_cv_.notify_all();
   last_capture_progress_tick_.store(0, std::memory_order_relaxed);
   NotifyPrivacyCapture(false);
   JoinVirtualDisplayThread();
@@ -1567,6 +1785,13 @@ void ScreenCapturerWin::CheckDisplayPresence(ULONGLONG now) {
     if (impl_) impl_->Stop();
     const bool started = StartPreferredBackend(RestorePrivacyStreamMapping());
     NotifyPrivacyCapture(started && desktop_available);
+  }
+  if (adaptive_virtual_active_.load(std::memory_order_acquire)) {
+    // Adaptive virtual displays intentionally coexist with physical screens;
+    // do not let headless physical-return recovery tear them down.
+    headless_recovery_.ShouldProvision(now, false, false, false);
+    physical_display_since_ = 0;
+    return;
   }
   const bool provisioning =
       virtual_display_busy_.load(std::memory_order_acquire);
@@ -2104,6 +2329,20 @@ int ScreenCapturerWin::SecureDesktopCaptureLoop(bool normal_backend_suspended) {
   TimerPeriodGuard timer_period;
   // Recovery can construct or close WGC on this worker.
   ScopedWinRtApartment apartment;
+  struct ClearManagementThreadId {
+    std::thread::id* slot;
+    std::mutex* mutex;
+    ~ClearManagementThreadId() {
+      std::lock_guard<std::mutex> lock(*mutex);
+      *slot = std::thread::id{};
+    }
+  };
+  {
+    std::lock_guard<std::mutex> lock(adaptive_rebind_mutex_);
+    management_thread_id_ = std::this_thread::get_id();
+  }
+  ClearManagementThreadId clear_management_id{&management_thread_id_,
+                                              &adaptive_rebind_mutex_};
   ULONGLONG last_error_tick = 0;
   ULONGLONG capture_stage_started_tick = 0;
   bool post_secure_restart_pending = false;
@@ -2178,6 +2417,7 @@ int ScreenCapturerWin::SecureDesktopCaptureLoop(bool normal_backend_suspended) {
       if (privacy_) privacy_->SuspendForDesktop();
     }
     if (paused_.load(std::memory_order_relaxed)) {
+      MaybeApplyAdaptiveVirtualDisplayRebind(false);
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
       continue;
     }
@@ -2295,6 +2535,7 @@ int ScreenCapturerWin::SecureDesktopCaptureLoop(bool normal_backend_suspended) {
       // no longer depend on the removed virtual display.
       if (output == PrivacyOutputState::inactive && pre_privacy_monitor_ >= 0)
         RestorePrivacyStreamMapping();
+      MaybeApplyAdaptiveVirtualDisplayRebind(false);
       if (!desktop_available) {
         ReleaseNativeCursor();
         if (unattended_host_ && output == PrivacyOutputState::inactive) {
@@ -2310,6 +2551,7 @@ int ScreenCapturerWin::SecureDesktopCaptureLoop(bool normal_backend_suspended) {
       if (!post_secure_restart_pending && desktop_available &&
           !normal_backend_suspended) {
         UpdateNativeCursor(impl_.get());
+        MaybeApplyAdaptiveVirtualDisplayRebind(true);
         CheckDisplayPresence(now);
         MaybeAdoptVirtualDisplay();
         CheckCaptureProgress(now);

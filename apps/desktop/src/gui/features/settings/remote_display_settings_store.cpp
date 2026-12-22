@@ -38,7 +38,7 @@ bool RemoteDisplaySettingsStore::Load(const std::filesystem::path &path) {
               return v.is_number_integer() && v >= 0 && v <= kVideoFrameRates.back();
             })) continue;
         const VideoSettings settings{value[0].get<int>(), value[1].get<int>(),
-                                     value[2].get<int>()};
+                                     value[2].get<int>(), 0, false, false};
         if (ValidVideoSettings(settings)) video_.emplace(device, settings);
       }
     }
@@ -56,6 +56,14 @@ bool RemoteDisplaySettingsStore::Load(const std::filesystem::path &path) {
         read("microphone", saved.microphone);
         read("fullscreen", saved.fullscreen);
         read("lock_remote", saved.lock_remote);
+        if (const auto it = value.find("true_color_444");
+            it != value.end() && it->is_boolean()) {
+          saved.true_color_444 = it->get<bool>();
+        }
+        if (const auto it = value.find("auto_match_resolution");
+            it != value.end() && it->is_boolean()) {
+          saved.auto_match_resolution = it->get<bool>();
+        }
       }
     }
     return true;
@@ -112,7 +120,8 @@ bool RemoteDisplaySettingsStore::RememberVideoSettings(
       it->second.frame_rate == settings.frame_rate &&
       it->second.preference == settings.preference) return true;
   auto updated = video_;
-  updated[device] = {settings.quality, settings.frame_rate, settings.preference};
+  updated[device] = {settings.quality, settings.frame_rate, settings.preference,
+                     0, false, false};
   if (!Save(resolutions_, updated, toolbars_)) return false;
   video_ = std::move(updated);
   return true;
@@ -139,6 +148,47 @@ bool RemoteDisplaySettingsStore::RememberToolbarSetting(
   return true;
 }
 
+std::optional<bool> RemoteDisplaySettingsStore::GetTrueColor444(
+    const std::string &device) const {
+  std::lock_guard lock(mutex_);
+  const auto it = toolbars_.find(device);
+  return it == toolbars_.end() ? std::nullopt : it->second.true_color_444;
+}
+
+bool RemoteDisplaySettingsStore::RememberTrueColor444(
+    const std::string &device, bool enabled) {
+  if (device.empty()) return false;
+  std::lock_guard lock(mutex_);
+  const auto it = toolbars_.find(device);
+  if (it != toolbars_.end() && it->second.true_color_444 == enabled) return true;
+  auto updated = toolbars_;
+  updated[device].true_color_444 = enabled;
+  if (!Save(resolutions_, video_, updated)) return false;
+  toolbars_ = std::move(updated);
+  return true;
+}
+
+std::optional<bool> RemoteDisplaySettingsStore::GetAutoMatchResolution(
+    const std::string &device) const {
+  std::lock_guard lock(mutex_);
+  const auto it = toolbars_.find(device);
+  return it == toolbars_.end() ? std::nullopt : it->second.auto_match_resolution;
+}
+
+bool RemoteDisplaySettingsStore::RememberAutoMatchResolution(
+    const std::string &device, bool enabled) {
+  if (device.empty()) return false;
+  std::lock_guard lock(mutex_);
+  const auto it = toolbars_.find(device);
+  if (it != toolbars_.end() && it->second.auto_match_resolution == enabled)
+    return true;
+  auto updated = toolbars_;
+  updated[device].auto_match_resolution = enabled;
+  if (!Save(resolutions_, video_, updated)) return false;
+  toolbars_ = std::move(updated);
+  return true;
+}
+
 bool RemoteDisplaySettingsStore::Save(const Resolutions &resolutions,
                                       const VideoPreferences &video,
                                       const Toolbars &toolbars) const {
@@ -149,11 +199,20 @@ bool RemoteDisplaySettingsStore::Save(const Resolutions &resolutions,
       json["devices"][id] = DisplayResolutionPreferencesJson(saved);
     for (const auto &[id, settings] : video)
       json["video_settings"][id] = {settings.quality, settings.frame_rate, settings.preference};
-    for (const auto &[id, saved] : toolbars)
-      json["toolbar"][id] = {{"privacy_screen", saved.privacy_screen},
-                             {"audio", saved.audio}, {"microphone", saved.microphone},
-                             {"fullscreen", saved.fullscreen},
-                             {"lock_remote", saved.lock_remote}};
+    for (const auto &[id, saved] : toolbars) {
+      nlohmann::json entry{{"privacy_screen", saved.privacy_screen},
+                           {"audio", saved.audio},
+                           {"microphone", saved.microphone},
+                           {"fullscreen", saved.fullscreen},
+                           {"lock_remote", saved.lock_remote}};
+      if (saved.true_color_444.has_value()) {
+        entry["true_color_444"] = *saved.true_color_444;
+      }
+      if (saved.auto_match_resolution.has_value()) {
+        entry["auto_match_resolution"] = *saved.auto_match_resolution;
+      }
+      json["toolbar"][id] = std::move(entry);
+    }
     const auto text = json.dump(2);
     if (text.size() > kMaxStoreBytes) return false;
     private_file::EnsureDirectory(path_.parent_path());

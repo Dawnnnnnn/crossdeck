@@ -75,6 +75,7 @@ typedef struct {
   int relay_start_bitrate_bps;
   bool disable_receiver_padding_probing;
   MiniRtcDesktopEncodingMode desktop_encoding_mode;
+  MiniRtcVideoChromaFormat video_chroma_format = MiniRtcVideoChroma420;
 } PeerConnectionParams;
 
 class PeerConnection {
@@ -98,7 +99,8 @@ class PeerConnection {
   void ReportDirectError(MiniRtcDirectError error);
   int UpdateConnectionSettings(bool hardware_acceleration, MiniRtcVideoCodec codec,
                                MiniRtcTurnMode turn_mode,
-                               std::optional<bool> desktop_realtime_rate_control = std::nullopt);
+                               std::optional<bool> desktop_realtime_rate_control = std::nullopt,
+                               std::optional<MiniRtcVideoChromaFormat> video_chroma_format = std::nullopt);
   int SwitchNetworkRoute(MiniRtcRoutePreference preference);
   int RestartP2pPunch();
 
@@ -130,6 +132,8 @@ class PeerConnection {
   int UpdateVideoSettings(const std::string& remote_id, MiniRtcVideoQuality quality,
                           int frame_rate,
                           MiniRtcVideoDegradationPreference preference);
+  int UpdateVideoChromaFormat(const std::string& remote_id,
+                              MiniRtcVideoChromaFormat chroma_format);
   int SendAudioFrame(const MiniRtcAudioFrame* audio_frame, const char* stream_id);
   int SendDataFrame(const char* data, size_t size, const char* stream_id);
   int SendReliableDataFrame(const char* data, size_t size,
@@ -234,6 +238,7 @@ class PeerConnection {
   int video_frame_rate_ = 60;
   MiniRtcVideoDegradationPreference video_degradation_preference_ =
       MiniRtcVideoDegradationPreferenceMaintainResolution;
+  MiniRtcVideoChromaFormat video_chroma_format_ = MiniRtcVideoChroma420;
   bool trickle_ice_ = true;
   bool reliable_ice_ = false;
   bool try_rejoin_with_turn_ = false;

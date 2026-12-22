@@ -403,7 +403,8 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
   if (cpu_readback_monitors_.count(monitor_index) == 0 &&
       (rotation_ == DXGI_MODE_ROTATION_IDENTITY || rotation_ == DXGI_MODE_ROTATION_UNSPECIFIED)) {
     gpu_frames_ = DxgiNv12Frames::CreateForCapture(
-        d3d_device_.Get(), adapter_desc.VendorId, wmf_demand_);
+        d3d_device_.Get(), adapter_desc.VendorId, wmf_demand_, nullptr,
+        true_color_444_.load(std::memory_order_relaxed));
   }
   int refresh_hz = 0;
   if (has_output_desc) {
@@ -869,6 +870,20 @@ void ScreenCapturerDxgi::CaptureLoop() {
                           (cursor.draw && pointer_shape_changed);
       const bool refresh_pointer = refresh_pointer_.load(std::memory_order_relaxed) &&
           (pointer_shape_changed || CursorImageChanged(cached_cursor.info, cursor.info));
+      if (gpu_frames_) {
+        const bool want_444 = true_color_444_.load(std::memory_order_relaxed);
+        if (gpu_frames_->PreferAyuv444() != want_444) {
+          gpu_frames_->SetPreferAyuv444(want_444);
+          LOG_INFO("DXGI: true-color 4:4:4 capture {}",
+                   want_444 ? "requested" : "disabled");
+          if (ID3D11Texture2D* clean = gpu_frames_->CleanDesktop()) {
+            if (auto converted = gpu_frames_->Convert(clean)) {
+              cached_gpu = std::move(converted);
+              cached_cpu.reset();
+            }
+          }
+        }
+      }
       const bool need_cpu = cached_gpu && wmf_demand_ && wmf_demand_->PrefersCpu();
       // A throttled viewer may have missed the last present. Offer it once
       // after a 15 fps preview period, then use the idle cadence.
@@ -993,6 +1008,14 @@ void ScreenCapturerDxgi::CaptureLoop() {
       cached_gpu.Reset();
       clean_cpu_from_gpu = false;
       clean_argb_width_ = clean_argb_height_ = 0;
+      if (gpu_frames_) {
+        const bool want_444 = true_color_444_.load(std::memory_order_relaxed);
+        if (gpu_frames_->PreferAyuv444() != want_444) {
+          gpu_frames_->SetPreferAyuv444(want_444);
+          LOG_INFO("DXGI: true-color 4:4:4 capture {}",
+                   want_444 ? "requested" : "disabled");
+        }
+      }
       if (!cursor.draw && gpu_frames_ && (!wmf_demand_ || wmf_demand_->TryNative()))
         cached_gpu = gpu_frames_->Convert(texture);
       const bool submitted = cached_gpu || QueueReadback(texture, cursor.already_embedded);

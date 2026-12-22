@@ -143,6 +143,33 @@ void GuiRuntime::InitializeViewerPreferences(RemoteSession& session, std::string
   if (!session.wall_managed_ && !session.IsNoScreenOnly())
     session.audio_capture_button_pressed_ =
         remote_display_settings_.GetToolbarPreferences(session.device_preference_key_).audio;
+  {
+    MiniRtcVideoCapabilities caps{};
+    caps.struct_size = sizeof(caps);
+    const bool local_444_decode =
+        (MiniRtcQueryVideoCapabilities(&caps) == 0) && caps.hevc_444_hw_decode;
+    std::lock_guard lock(session.video_settings_mutex_);
+    session.local_hevc_444_decode_supported_ = local_444_decode;
+    session.true_color_444_requested_ =
+        remote_display_settings_.GetTrueColor444(session.device_preference_key_)
+            .value_or(config_center_->IsTrueColor444Enabled());
+    session.true_color_444_active_ = false;
+    session.true_color_444_fallback_ = false;
+    session.true_color_444_save_failed_ = false;
+  }
+  {
+    std::lock_guard lock(session.display_resolution_mutex_);
+    session.auto_match_resolution_enabled_ =
+        remote_display_settings_.GetAutoMatchResolution(session.device_preference_key_)
+            .value_or(config_center_->IsAutoMatchResolutionEnabled());
+    session.auto_match_resolution_initial_sent_ = false;
+    session.auto_match_resolution_pending_ = false;
+    session.auto_match_resolution_active_ = false;
+    session.auto_match_resolution_failed_ = false;
+    session.auto_match_resolution_save_failed_ = false;
+    session.auto_match_resolution_mode_ = AutoMatchResolutionMode::off;
+    session.auto_match_resolution_reason_.clear();
+  }
 }
 
 void GuiRuntime::SaveToolbarPreference(RemoteSession& session,
@@ -369,6 +396,13 @@ void GuiRuntime::HandleServerControllerDisconnected(
     std::lock_guard lock(display_resolution_commands_mutex_);
     initial_display_resolutions_.erase(remote_id);
   }
+  {
+    std::lock_guard lock(auto_match_commands_mutex_);
+    std::erase_if(auto_match_commands_, [&](const PendingAutoMatchResolution& item) {
+      return item.remote_id == remote_id;
+    });
+  }
+  SetControllerTrueColor444(remote_id, false);
 
   bool has_connected_controller = false;
   bool reset_host_audio = false;

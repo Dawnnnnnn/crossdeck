@@ -81,6 +81,13 @@ bool ChooseUsbmmiddDisplayMode(const std::wstring& device,
 // Applies a temporary mode to usbmmidd only while no physical screen is active.
 // Never persists the virtual resolution in Windows display configuration.
 bool ApplyUsbmmiddDisplayMode(VirtualDisplayMode requested, std::string* error);
+// Applies a temporary (non-persistent) mode to a specific attached usbmmidd
+// output even when physical monitors exist, after verifying it is not cloned
+// with any physical target.
+bool ApplyUsbmmiddDisplayModeOnDevice(const std::wstring& device_name,
+                                      VirtualDisplayMode requested,
+                                      VirtualDisplayMode* applied_mode_out,
+                                      std::string* error);
 
 // usbmmidd unplugs in reverse arrival order. Remember the other connectors
 // so recovery cannot unplug a display belonging to another application.
@@ -94,6 +101,15 @@ struct UsbmmiddPlug {
 bool ProvisionUsbmmiddDisplay(VirtualDisplayMode mode, int* plugged,
                               std::string* error, UsbmmiddPlug* owner = nullptr,
                               bool for_privacy = false);
+// Provisions a dedicated usbmmidd virtual display for adaptive resolution
+// matching alongside existing physical or headless displays. Ownership is
+// tracked strictly in |owner| so it never interferes with headless or privacy
+// plugs. Rolls back automatically on any partial failure after plugging.
+bool ProvisionAdaptiveUsbmmiddDisplay(VirtualDisplayMode mode, int* plugged,
+                                      std::wstring* device_name_out,
+                                      VirtualDisplayMode* applied_mode_out,
+                                      std::string* error, UsbmmiddPlug* owner,
+                                      bool allow_driver_install = false);
 // Unplugs up to |count| usbmmidd monitors, including connected inactive ones. A
 // monitor plugged by the user or another program is left alone.
 bool ReleaseUsbmmiddDisplays(int count, std::string* error, UsbmmiddPlug* owner = nullptr);
