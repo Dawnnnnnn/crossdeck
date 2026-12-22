@@ -99,6 +99,7 @@
 #include <CoreGraphics/CGEventSource.h>
 
 #include "platform/macos/runtime_daemon.h"
+#include "platform/macos/gui/runtime/raw_mouse_mac.h"
 #include "platform/macos/gui/tray/mac_tray.h"
 #include "platform/macos/gui/video_frame_scheduler.h"
 #include "platform/macos/gui/metal_video_renderer.h"
@@ -1637,7 +1638,9 @@ struct GuiApplication::StreamView {
   int titlebar_selection = -1;
   std::chrono::steady_clock::time_point game_mode_enabled_at{};
   std::chrono::steady_clock::time_point game_mouse_activated_at{};
+  std::chrono::steady_clock::time_point game_cursor_hidden_at{};
   std::chrono::steady_clock::time_point drop_error_until{};
+  MacRawMouseCapture raw_mouse;
 #endif
   std::future<std::shared_ptr<unlock::SavedPassword>> unlock_lookup;
   std::string lookup_nonce;
@@ -1889,6 +1892,7 @@ struct GuiApplication::StreamView {
     const auto now = std::chrono::steady_clock::now();
     constexpr auto kGameModeHintClearDelay = std::chrono::milliseconds(3600);
     constexpr auto kControlCollapseClearDelay = std::chrono::milliseconds(400);
+    constexpr auto kGameCursorHideDebounce = std::chrono::milliseconds(450);
     const bool game_mouse_active = window->get_game_mouse_active();
     const bool game_hint_cleared =
         game_mode_enabled_at != std::chrono::steady_clock::time_point{} &&
@@ -1903,6 +1907,15 @@ struct GuiApplication::StreamView {
         window->get_game_cursor_x() >= 0.0f ||
         window->get_remote_cursor_over_frame() ||
         window->get_sensitivity_capture_active();
+    if (!game_mouse_active || has_slint_cursor) {
+      game_cursor_hidden_at = {};
+    } else if (game_cursor_hidden_at == std::chrono::steady_clock::time_point{}) {
+      game_cursor_hidden_at = now;
+    }
+    const bool game_cursor_hidden_stable =
+        !has_slint_cursor &&
+        game_cursor_hidden_at != std::chrono::steady_clock::time_point{} &&
+        now - game_cursor_hidden_at >= kGameCursorHideDebounce;
     // On macOS, opening the stats overlay no longer blocks direct-to-display
     // scanout; a lightweight native NSPanel renders the stats card while the
     // full-screen Slint overlay layer stays hidden.
@@ -1943,6 +1956,7 @@ struct GuiApplication::StreamView {
         !game_exit_requested &&
         game_hint_cleared &&
         control_collapse_cleared &&
+        game_cursor_hidden_stable &&
         !has_slint_overlay;
 #endif
     presenter.SetDirectScanoutAllowed(main_direct_scanout);
@@ -1953,8 +1967,12 @@ struct GuiApplication::StreamView {
   }
 
   ~StreamView() {
+#if defined(__APPLE__)
+    raw_mouse.Stop();
+#endif
 #ifndef __OHOS__
-    if (sensitivity_capture == SensitivityCapture::Active)
+    if (sensitivity_capture == SensitivityCapture::Active ||
+        window->get_game_mouse_active())
       window->window().set_relative_mouse_capture(false);
 #endif
     ResetPresentationModes();
@@ -4285,6 +4303,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
 #if defined(__APPLE__)
     view.game_mode_enabled_at = std::chrono::steady_clock::now();
     view.game_mouse_activated_at = {};
+    view.game_cursor_hidden_at = {};
 #endif
     view.window->set_game_mode_enabled(true);
     view.SyncPresentationModes();
@@ -4305,6 +4324,8 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     view.next_game_mouse_send = {};
 #if defined(__APPLE__)
     view.game_mouse_activated_at = std::chrono::steady_clock::now();
+    view.game_cursor_hidden_at = {};
+    view.raw_mouse.Start();
 #endif
     view.window->set_game_mouse_active(true);
     view.SyncPresentationModes();
@@ -4346,16 +4367,20 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     }
   });
   stream->set_mouse_sensitivity_percent(config_center_->GetMouseSensitivityPercent());
+  stream->set_game_mouse_sensitivity_percent(
+      config_center_->GetGameMouseSensitivityPercent());
   stream->set_wheel_sensitivity_percent(
       config_center_->GetWheelSensitivityPercent(view.session->device_preference_key_));
-  stream->on_save_input_sensitivity([this, &view](int mouse, int wheel) {
+  stream->on_save_input_sensitivity([this, &view](int mouse, int wheel, int game_mouse) {
     auto& window = view.window;
     const int old_mouse = config_center_->GetMouseSensitivityPercent();
+    const int old_game_mouse = config_center_->GetGameMouseSensitivityPercent();
     const auto& device = view.session->device_preference_key_;
     const int old_wheel = config_center_->GetWheelSensitivityPercent(device);
-    if (mouse == old_mouse && wheel == old_wheel) return;
-    if (config_center_->SetInputSensitivity(device, mouse, wheel) != 0) {
+    if (mouse == old_mouse && wheel == old_wheel && game_mouse == old_game_mouse) return;
+    if (config_center_->SetInputSensitivity(device, mouse, wheel, game_mouse) != 0) {
       window->set_mouse_sensitivity_percent(old_mouse);
+      window->set_game_mouse_sensitivity_percent(old_game_mouse);
       window->set_wheel_sensitivity_percent(old_wheel);
       window->set_sensitivity_error(UiText(localization::Literal(
           "保存失败，请重试", localization_language_index_)));
@@ -4363,8 +4388,14 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     }
     for (auto& [_, other] : ui_->streams) {
       if (mouse != old_mouse) other.window->set_mouse_sensitivity_percent(mouse);
+      if (game_mouse != old_game_mouse) {
+        other.window->set_game_mouse_sensitivity_percent(game_mouse);
+      }
       if (other.session->device_preference_key_ == device) {
         other.window->set_wheel_sensitivity_percent(wheel);
+      }
+      if (other.session->device_preference_key_ == device ||
+          mouse != old_mouse || game_mouse != old_game_mouse) {
         other.window->set_sensitivity_error("");
       }
     }
@@ -11394,6 +11425,8 @@ void GuiApplication::EndGameMouse(StreamView& view) {
 #if defined(__APPLE__)
   view.game_mode_enabled_at = {};
   view.game_mouse_activated_at = {};
+  view.game_cursor_hidden_at = {};
+  view.raw_mouse.Stop();
 #endif
   view.window->set_game_mode_enabled(false);
   if (view.window->get_game_mouse_active()) {
@@ -11418,18 +11451,22 @@ void GuiApplication::EndGameMouse(StreamView& view) {
 #ifndef __OHOS__
 void GuiApplication::UpdateRelativeMouseTimer() {
   if (!ui_) return;
-  bool active = false;
+  bool game_active = false;
+  bool sensitivity_active = false;
   for (const auto& [_, view] : ui_->streams) {
-    if (view.window->get_game_mouse_active() ||
-        view.sensitivity_capture == StreamView::SensitivityCapture::Active) {
-      active = true;
-      break;
+    if (view.window->get_game_mouse_active()) {
+      game_active = true;
+    }
+    if (view.sensitivity_capture == StreamView::SensitivityCapture::Active) {
+      sensitivity_active = true;
     }
   }
-  if (active) {
-    if (!ui_->relative_mouse_timer.running()) {
+  if (game_active || sensitivity_active) {
+    const auto interval = game_active ? 2ms : 4ms;
+    if (!ui_->relative_mouse_timer.running() ||
+        ui_->relative_mouse_timer.interval() != interval) {
       ui_->relative_mouse_timer.start(
-          slint::TimerMode::Repeated, 4ms,
+          slint::TimerMode::Repeated, interval,
           [this] { PollRelativeMouseMotion(); });
     }
   } else if (ui_->relative_mouse_timer.running()) {
@@ -11477,7 +11514,7 @@ void GuiApplication::PollRelativeMouseMotion() {
 
 bool GuiApplication::FlushGameMouseMotion(StreamView& view, bool force) {
 #ifndef __OHOS__
-  double dx = 0, dy = 0;
+  double winit_dx = 0, winit_dy = 0;
   if (view.game_exit_requested) {
     EndGameMouse(view);
     return false;
@@ -11485,15 +11522,25 @@ bool GuiApplication::FlushGameMouseMotion(StreamView& view, bool force) {
   if (!view.window->get_game_mouse_active()) return true;
   const auto now = std::chrono::steady_clock::now();
   if (!force && now < view.next_game_mouse_send) return true;
-  if (view.window->window().take_relative_mouse_motion(dx, dy)) {
+  if (view.window->window().take_relative_mouse_motion(winit_dx, winit_dy)) {
+    double dx = winit_dx;
+    double dy = winit_dy;
+#if defined(__APPLE__)
+    double raw_dx = 0, raw_dy = 0;
+    if (view.raw_mouse.TakeDelta(raw_dx, raw_dy)) {
+      dx = raw_dx;
+      dy = raw_dy;
+    }
+#endif
     if (dx || dy) {
-      const float gain = config_center_->GetMouseSensitivityPercent() / 100.0f;
+      const float gain = config_center_->GetGameMouseSensitivityPercent() / 100.0f;
       RemoteAction action{};
       action.type = ControlType::mouse;
-      action.m = view.game_motion.Move(dx * gain, dy * gain);
+      action.m = view.game_motion.Move(static_cast<float>(dx * gain),
+                                       static_cast<float>(dy * gain));
       if (action.m.dx || action.m.dy) {
         SendRemoteInput(action);
-        view.next_game_mouse_send = now + 4ms;
+        view.next_game_mouse_send = now + 2ms;
       }
     }
     return true;
@@ -13726,6 +13773,9 @@ void GuiApplication::Cleanup() {
   ui_->video_timer.stop();
 #ifndef __OHOS__
   ui_->relative_mouse_timer.stop();
+#endif
+#if defined(__APPLE__)
+  for (auto& [_, view] : ui_->streams) view.raw_mouse.Stop();
 #endif
 #if _WIN32 && CROSSDESK_PORTABLE
   JoinPortableWindowsServiceInstallThread();

@@ -14,6 +14,7 @@ namespace detail {
 struct TranslationRow { const char* key; const char* text[13]; };
 inline constexpr TranslationRow kTranslationRows[] = {
   {"鼠标灵敏度", {"鼠标灵敏度", "Pointer sensitivity", "Чувствительность указателя", "滑鼠靈敏度", "ポインターの感度", "포인터 민감도", "Zeigerempfindlichkeit", "Sensibilité du pointeur", "Sensibilidad del puntero", "Sensibilidade do ponteiro", "İşaretçi hassasiyeti", "רגישות הסמן", "Độ nhạy con trỏ"}},
+  {"游戏鼠标灵敏度", {"游戏鼠标灵敏度", "Game mouse sensitivity", "Чувствительность мыши в игре", "遊戲滑鼠靈敏度", "ゲームマウス感度", "게임 마우스 민감도", "Spielmaus-Empfindlichkeit", "Sensibilité souris (jeu)", "Sensibilidad del ratón (juego)", "Sensibilidade do mouse (jogo)", "Oyun fare hassasiyeti", "רגישות עכבר במשחק", "Độ nhạy chuột chế độ game"}},
   {"滚轮灵敏度", {"滚轮灵敏度", "Scroll sensitivity", "Чувствительность прокрутки", "滾輪靈敏度", "スクロールの感度", "스크롤 민감도", "Scroll-Empfindlichkeit", "Sensibilité du défilement", "Sensibilidad de desplazamiento", "Sensibilidade da rolagem", "Kaydırma hassasiyeti", "רגישות הגלילה", "Độ nhạy con lăn chuột"}},
   {"翻转滚轮方向", {"翻转滚轮方向", "Reverse scroll direction", "Обратить прокрутку", "反轉滾輪方向", "スクロール方向を反転", "스크롤 방향 반전", "Scrollrichtung umkehren", "Inverser le défilement", "Invertir desplazamiento", "Inverter rolagem", "Kaydırma yönünü ters çevir", "היפוך כיוון הגלילה", "Đảo chiều cuộn"}},
   {"", {"", " ", " ", "", "", "", "", "", "", "", "", " ", " "}},
@@ -940,6 +941,7 @@ inline constexpr TranslationRow kTranslationRows[] = {
 struct NamedTranslation { const char* name; const char* literal; };
 inline constexpr NamedTranslation kNamedTranslations[] = {
   {"mouse_sensitivity", "鼠标灵敏度"},
+  {"game_mouse_sensitivity", "游戏鼠标灵敏度"},
   {"wheel_sensitivity", "滚轮灵敏度"},
   {"window_minimize", "最小化"},
   {"window_maximize", "最大化"},
@@ -1653,6 +1655,7 @@ inline constexpr const char* kSlintLiterals[] = {
 
 #define CROSSDESK_LOCALIZATION_ALL(X) \
   X(mouse_sensitivity) \
+  X(game_mouse_sensitivity) \
   X(wheel_sensitivity) \
   X(window_minimize) \
   X(window_maximize) \

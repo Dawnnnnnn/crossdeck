@@ -50,6 +50,7 @@ export global StreamStrings {
     in-out property <string> exit-game-mode: "Exit game mode";
     in-out property <string> game-mode-exit-hint: StreamStrings.exit-game-mode;
     in-out property <string> mouse-sensitivity: "Pointer sensitivity";
+    in-out property <string> game-mouse-sensitivity: "Game mouse sensitivity";
     in-out property <string> wheel-sensitivity: "Scroll sensitivity";
     in-out property <string> keyboard: "Keyboard";
     in-out property <string> invert-wheel: "Reverse scroll direction";
@@ -1527,16 +1528,17 @@ export component StreamWindow inherits Window {
     in-out property <int> adaptation-policy-index: 1;
     callback change-video-settings(int, int, int);
     in-out property <float> mouse-sensitivity-percent: 100;
+    in-out property <float> game-mouse-sensitivity-percent: 100;
     in-out property <float> wheel-sensitivity-percent: 100;
     in property <string> sensitivity-error;
     in-out property <bool> invert-wheel: false;
     callback save-invert-wheel(bool);
-    callback save-input-sensitivity(int, int);
+    callback save-input-sensitivity(int, int, int);
     in property <bool> global-keyboard-hook-visible: false;
     in-out property <bool> global-keyboard-hook: true;
     callback save-global-keyboard-hook(bool);
     function commit-input-sensitivity() {
-        root.save-input-sensitivity(round(root.mouse-sensitivity-percent), round(root.wheel-sensitivity-percent));
+        root.save-input-sensitivity(round(root.mouse-sensitivity-percent), round(root.wheel-sensitivity-percent), round(root.game-mouse-sensitivity-percent));
     }
     in property <[string]> remote-resolutions;
     in property <bool> remote-resolution-visible: false;
@@ -1762,7 +1764,7 @@ export component StreamWindow inherits Window {
     private property <length> video-menu-width: min(320px, video.width - 8px);
     private property <length> settings-content-height:
         2 * 10px + StreamSettingsStyle.labeled-row-height
-        + (root.remote-resolution-visible ? 7 : 6) * (StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing)
+        + (root.remote-resolution-visible ? 8 : 7) * (StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing)
         + (root.global-keyboard-hook-visible ? 2 : 1) * (28px + StreamSettingsStyle.row-spacing)
         + (root.video-settings-enabled && root.video-settings-feedback == "" ? 0px : 38px)
         + (root.sensitivity-error == "" ? 0px : 28px)
@@ -3646,6 +3648,11 @@ export component StreamWindow inherits Window {
                         SensitivityRow {
                             label: StreamStrings.mouse-sensitivity;
                             percent <=> root.mouse-sensitivity-percent;
+                            commit => { root.commit-input-sensitivity(); }
+                        }
+                        SensitivityRow {
+                            label: StreamStrings.game-mouse-sensitivity;
+                            percent <=> root.game-mouse-sensitivity-percent;
                             commit => { root.commit-input-sensitivity(); }
                         }
                         SensitivityRow {

@@ -176,7 +176,9 @@ class ConfigCenter {
   int SetGlobalKeyboardHook(bool enabled);
   bool IsGlobalKeyboardHookEnabled() const { return global_keyboard_hook_.load(); }
 #endif
-  int SetInputSensitivity(const std::string& device, int mouse_percent, int wheel_percent);
+  int SetInputSensitivity(const std::string& device, int mouse_percent,
+                          int wheel_percent,
+                          std::optional<int> game_mouse_percent = std::nullopt);
   int SetStreamWindowSize(const std::string& device, StreamWindowSize size);
   int SetPortableServicePromptSuppressed(bool suppressed);
   int SetLastPresentedRelease(const std::string& version);
@@ -252,6 +254,9 @@ class ConfigCenter {
   bool IsDeviceClipboardSyncEnabled(const std::string& device) const;
   bool IsSwapMacosCtrlCmd() const { return swap_macos_ctrl_cmd_.load(); }
   int GetMouseSensitivityPercent() const { return mouse_sensitivity_percent_.load(); }
+  int GetGameMouseSensitivityPercent() const {
+    return game_mouse_sensitivity_percent_.load();
+  }
   int GetWheelSensitivityPercent(const std::string& device) const;
   bool IsWheelInverted(const std::string& device) const;
   std::optional<StreamWindowSize> GetStreamWindowSize(const std::string& device) const;
@@ -340,6 +345,7 @@ class ConfigCenter {
   std::atomic<bool> global_keyboard_hook_{true};
 #endif
   std::atomic<int> mouse_sensitivity_percent_{100};
+  std::atomic<int> game_mouse_sensitivity_percent_{100};
   int legacy_wheel_sensitivity_percent_ = 100;
   std::map<std::string, int> device_wheel_sensitivity_;
   bool portable_service_prompt_suppressed_ = false;

@@ -439,6 +439,8 @@ int ConfigCenter::Load(LoadMode mode) {
     return IsValidInputSensitivity(percent) ? static_cast<int>(percent) : 100;
   };
   mouse_sensitivity_percent_ = read_sensitivity("mouse_sensitivity_percent");
+  game_mouse_sensitivity_percent_ =
+      read_sensitivity("game_mouse_sensitivity_percent");
   legacy_wheel_sensitivity_percent_ = read_sensitivity("wheel_sensitivity_percent");
   const auto devices = nlohmann::json::parse(
       ini_->GetValue(section_, "device_wheel_sensitivity", "{}"), nullptr, false);
@@ -670,6 +672,8 @@ int ConfigCenter::Save() {
   ini_->SetBoolValue(section_, "global_keyboard_hook", global_keyboard_hook_.load());
 #endif
   ini_->SetLongValue(section_, "mouse_sensitivity_percent", GetMouseSensitivityPercent());
+  ini_->SetLongValue(section_, "game_mouse_sensitivity_percent",
+                     GetGameMouseSensitivityPercent());
   ini_->SetBoolValue(section_, "portable_service_prompt_suppressed",
                     portable_service_prompt_suppressed_);
   ini_->SetValue(section_, "last_presented_release",
@@ -1483,21 +1487,38 @@ int ConfigCenter::GetWheelSensitivityPercent(const std::string& device) const {
 }
 
 int ConfigCenter::SetInputSensitivity(const std::string& device,
-                                     int mouse_percent, int wheel_percent) {
+                                     int mouse_percent, int wheel_percent,
+                                     std::optional<int> game_mouse_percent) {
+  const int resolved_game_mouse =
+      game_mouse_percent.value_or(GetGameMouseSensitivityPercent());
   if (device.empty() || !IsValidInputSensitivity(mouse_percent) ||
-      !IsValidInputSensitivity(wheel_percent)) return -1;
+      !IsValidInputSensitivity(wheel_percent) ||
+      !IsValidInputSensitivity(resolved_game_mouse)) {
+    return -1;
+  }
 
-  const auto mouse = std::make_pair("mouse_sensitivity_percent", std::to_string(mouse_percent));
-  if (wheel_percent != GetWheelSensitivityPercent(device)) {
+  const bool mouse_changed = mouse_percent != GetMouseSensitivityPercent();
+  const bool game_mouse_changed =
+      resolved_game_mouse != GetGameMouseSensitivityPercent();
+  const bool wheel_changed = wheel_percent != GetWheelSensitivityPercent(device);
+  if (!mouse_changed && !game_mouse_changed && !wheel_changed) return 0;
+
+  const auto mouse = std::make_pair("mouse_sensitivity_percent",
+                                    std::to_string(mouse_percent));
+  const auto game_mouse = std::make_pair("game_mouse_sensitivity_percent",
+                                         std::to_string(resolved_game_mouse));
+  if (wheel_changed) {
     auto devices = device_wheel_sensitivity_;
     devices[device] = wheel_percent;
-    if (StoreValues({mouse, {"device_wheel_sensitivity", nlohmann::json(devices).dump()}}) != 0)
+    if (StoreValues({mouse, game_mouse,
+                     {"device_wheel_sensitivity", nlohmann::json(devices).dump()}}) != 0)
       return -1;
     device_wheel_sensitivity_ = std::move(devices);
-  } else if (mouse_percent != GetMouseSensitivityPercent() && StoreValues({mouse}) != 0) {
+  } else if (StoreValues({mouse, game_mouse}) != 0) {
     return -1;
   }
   mouse_sensitivity_percent_.store(mouse_percent);
+  game_mouse_sensitivity_percent_.store(resolved_game_mouse);
   return 0;
 }
 

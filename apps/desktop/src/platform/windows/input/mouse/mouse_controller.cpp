@@ -13,6 +13,7 @@
 
 #include "absolute_mouse_coordinates.h"
 #include "rd_log.h"
+#include "relative_mouse_injection.h"
 #include "touch_mouse_promotion.h"
 #include "windows_input_injector.h"
 #include "windows_input_marker.h"
@@ -420,6 +421,7 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
           remote_action.m.dx, -kMaxRelativeMouseDelta, kMaxRelativeMouseDelta)));
       ip.mi.dy = static_cast<LONG>(std::lround(std::clamp(
           remote_action.m.dy, -kMaxRelativeMouseDelta, kMaxRelativeMouseDelta)));
+      if (ip.mi.dx == 0 && ip.mi.dy == 0) return 0;
       ip.mi.dwFlags = MOUSEEVENTF_MOVE;
     }
   } else {
@@ -445,8 +447,18 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
   }
 
   ScopedWindowsPhysicalCoordinates physical_coordinates;
-  if (!remote_action.m.relative &&
-      !SetAbsoluteMove(ip.mi, position, VirtualDesktopOrigin())) {
+  if (remote_action.m.relative) {
+    if (flag == MouseFlag::move) {
+      POINT linear_target{};
+      if (TryResolveLinearRelativeMouseTarget(ip.mi.dx, ip.mi.dy,
+                                              linear_target)) {
+        MOUSEINPUT abs_mi{};
+        if (SetAbsoluteMove(abs_mi, linear_target, VirtualDesktopOrigin())) {
+          ip.mi = abs_mi;
+        }
+      }
+    }
+  } else if (!SetAbsoluteMove(ip.mi, position, VirtualDesktopOrigin())) {
     LOG_WARN("Remote mouse skipped: invalid virtual desktop geometry");
     return -1;
   }

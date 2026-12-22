@@ -26,6 +26,7 @@
 #include "path_manager.h"
 #include "platform/path_backend.h"
 #include "rd_log.h"
+#include "relative_mouse_injection.h"
 #include "session_helper_shared.h"
 #include "session_ui_processes.h"
 #include "secure_text_input.h"
@@ -1237,6 +1238,7 @@ INPUT BuildAbsoluteMouseMoveInput(int x, int y) {
 }
 
 std::vector<INPUT> BuildMouseInputs(const SecureMouseRequest& request) {
+  crossdesk::ScopedWindowsPhysicalCoordinates physical_coordinates;
   std::vector<INPUT> inputs;
   if (!request.relative)
     inputs.push_back(BuildAbsoluteMouseMoveInput(request.x, request.y));
@@ -1247,9 +1249,20 @@ std::vector<INPUT> BuildMouseInputs(const SecureMouseRequest& request) {
   switch (request.flag) {
     case 0:
       if (request.relative) {
-        action_input.mi.dx = request.x;
-        action_input.mi.dy = request.y;
-        action_input.mi.dwFlags = MOUSEEVENTF_MOVE;
+        if (request.x == 0 && request.y == 0) {
+          break;
+        }
+        POINT linear_target{};
+        if (crossdesk::TryResolveLinearRelativeMouseTarget(
+                request.x, request.y, linear_target)) {
+          inputs.push_back(BuildAbsoluteMouseMoveInput(
+              static_cast<int>(linear_target.x),
+              static_cast<int>(linear_target.y)));
+        } else {
+          action_input.mi.dx = request.x;
+          action_input.mi.dy = request.y;
+          action_input.mi.dwFlags = MOUSEEVENTF_MOVE;
+        }
       }
       break;
     case 1:
@@ -1317,6 +1330,10 @@ InputInjectionResult InjectMouseInput(const SecureMouseRequest& request) {
     return BuildInputFailure("switch_interactive_desktop_failed",
                              error != ERROR_SUCCESS ? error : ERROR_GEN_FAILURE,
                              desktop_switch);
+  }
+  if (request.relative && request.flag == 0 && request.x == 0 &&
+      request.y == 0) {
+    return BuildInputSuccess(std::move(desktop_switch));
   }
   auto inputs = BuildMouseInputs(request);
   if (inputs.empty()) {
