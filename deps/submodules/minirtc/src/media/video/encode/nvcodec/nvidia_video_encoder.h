@@ -100,8 +100,7 @@ class NvidiaVideoEncoder : public MediaCodec {
  private:
   int EncodeHardware(const RawFrame& frame,
                      const std::function<int(const EncodedFrame&)>& callback);
-  int InitBackend(const MediaCodecConfig& config, bool use_directx,
-                  bool allow_single_pass_aq = true);
+  int InitBackend(const MediaCodecConfig& config, bool use_directx);
   int ReconfigureRate(uint32_t bitrate, uint32_t fps, uint32_t max_delta_qp);
   bool UsesDesktopFrameBudget() const;
   void UpdateDesktopDetail(const RawFrame& frame, bool key_frame);
@@ -147,7 +146,6 @@ class NvidiaVideoEncoder : public MediaCodec {
   static constexpr uint32_t kMotionDeltaQp = kDesktopMotionDeltaQp;
   uint32_t max_delta_qp_ = kMotionDeltaQp;
   NvidiaDesktopDetailState detail_state_;
-  bool single_pass_aq_supported_ = true;
   MediaCodecConfig initial_config_;
   NvEncoder* encoder_ = nullptr;
   std::shared_ptr<MediaCodec> fallback_;  // Published to the stats thread.

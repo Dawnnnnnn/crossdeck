@@ -31,9 +31,9 @@ NvencDesktopCodec ToDesktopCodec(VideoCodecType codec) {
 }
 
 void ConfigureDesktopBuffer(NV_ENC_RC_PARAMS& rc, uint32_t fps) {
-  // Size VBV to ~2 frame intervals (<= 33 ms at 60 fps) with a 40 KB floor so
-  // scrolling and detail updates keep crisp text without building queue bloat,
-  // still capped at the 1/6 s ceiling for low bitrates. NVENC uses bits.
+  // Tighten VBV to ~1.5 frame intervals with a 25 KB floor so interactive
+  // frames do not burst-spike the pacer queue, still capped at the 1/6 s
+  // ceiling for low bitrates. NVENC uses bits.
   rc.vbvBufferSize = ComputeDesktopVbvBits(rc.averageBitRate, fps);
   rc.vbvInitialDelay = rc.vbvBufferSize;
 }
@@ -123,8 +123,7 @@ bool NvidiaVideoEncoder::UsesDesktopFrameBudget() const {
 }
 
 int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
-                                    [[maybe_unused]] bool use_directx,
-                                    bool allow_single_pass_aq) {
+                                    [[maybe_unused]] bool use_directx) {
   frame_width_ = config.init_width;
   frame_height_ = config.init_height;
   key_frame_interval_ = config.key_frame_interval;
@@ -135,9 +134,9 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
   max_delta_qp_ = kMotionDeltaQp;
   detail_state_.Reset();
   const NvencDesktopCodec desktop_codec = ToDesktopCodec(codec_);
-  // P2 preserves sharper UI edges and scrolling text at desktop bitrates for
-  // both H.264 and H.265. Keep P1 for high refresh rates (> 60 fps), where
-  // even a small increase in encode time can cause capture drops.
+  // P2 preserves sharper scrolling text for desktop H.264 (<= 60 fps). Keep
+  // H.265, AV1, and high refresh rates (> 60 fps) on P1 for minimum encode
+  // latency and jitter.
   const bool use_p2 = ShouldUseDesktopP2Preset(
       desktop_codec, config.UseDesktopRealtimeRateControl(), max_fps_);
   preset_guid_ = use_p2 ? NV_ENC_PRESET_P2_GUID : NV_ENC_PRESET_P1_GUID;
@@ -232,9 +231,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     // encodeConfig.rcParams.constQP.qpIntra = 20;
     // encodeConfig.rcParams.constQP.qpInterP = 23;
     // encodeConfig.rcParams.constQP.qpInterB = 25;
-    const auto aq_config = ComputeNvencAqConfig(
-        desktop_codec, single_pass,
-        allow_single_pass_aq && single_pass_aq_supported_);
+    const auto aq_config = ComputeNvencAqConfig(desktop_codec, single_pass);
     if (desktop) {
       encodeConfig.rcParams.multiPass = single_pass ? NV_ENC_MULTI_PASS_DISABLED
                                                    : NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
@@ -265,7 +262,8 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     if (UsesDesktopFrameBudget()) {
       // At 4K the normal 35/37 caps force even CBR to spend hundreds of
       // milliseconds on a single refresh or scroll. Below 4K (e.g. 1080p/1440p),
-      // keep a tighter Intra QP ceiling so keyframes and scroll starts remain crisp.
+      // use a balanced Intra QP ceiling (42) to keep keyframes clear without
+      // network-stalling frame bursts.
       encodeConfig.rcParams.maxQP.qpIntra = ComputeDesktopMaxIntraQp(
           desktop_codec, frame_width_, frame_height_);
       encodeConfig.rcParams.maxQP.qpInterP = max_delta_qp_;
@@ -370,25 +368,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       }
     }
 
-    try {
-      encoder_->CreateEncoder(&init_params);
-    } catch (const NVENCException& aq_exception) {
-      if (aq_config.retry_without_aq_on_init_error) {
-        LOG_WARN(
-            "{} CreateEncoder with single-pass Spatial AQ failed, status=[{}]: {}; "
-            "retrying once with Spatial AQ disabled",
-            GetEncoderName(), static_cast<int>(aq_exception.getErrorCode()),
-            aq_exception.what());
-        ReleaseEncoderResources();
-        const int retry_status =
-            InitBackend(config, use_directx, /*allow_single_pass_aq=*/false);
-        if (retry_status == 0) {
-          single_pass_aq_supported_ = false;
-        }
-        return retry_status;
-      }
-      throw;
-    }
+    encoder_->CreateEncoder(&init_params);
   } catch (const NVENCException& exception) {
     LOG_ERROR("NVENC encoder init failed, status=[{}]: {}",
               static_cast<int>(exception.getErrorCode()), exception.what());
