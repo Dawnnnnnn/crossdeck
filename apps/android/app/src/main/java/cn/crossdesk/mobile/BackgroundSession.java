@@ -20,7 +20,7 @@ final class BackgroundSession implements NativeSession.Listener {
     RemoteVideoSettings videoSettings;
     RemoteDisplayResolutions displayResolutions=new RemoteDisplayResolutions();
     int signalState, selectedDisplay, width, height, activePortForwardCount;
-    boolean muted, remoteServiceAvailable, background, ended, tunnelOnly;
+    boolean muted, remoteServiceAvailable, background, ended, tunnelOnly, fileTransferOnly, hasActiveFileTransfers;
 
     BackgroundSession(Context context, NativeSession session, String host, int port, String remote) {
         this.context = context.getApplicationContext();
@@ -32,10 +32,12 @@ final class BackgroundSession implements NativeSession.Listener {
         if (background == value || ended) return;
         background = value;
         tunnelOnly = session.isTunnelOnly();
+        fileTransferOnly = session.isFileTransferOnly();
         activePortForwardCount = session.activePortForwardCount();
+        hasActiveFileTransfers = session.hasActiveFileTransfers();
         // With no visible window, release rendering buffers and stop remote
         // audio. The RTC/control connection, file transfers and tunnels remain alive.
-        if (!tunnelOnly) {
+        if (!tunnelOnly && !fileTransferOnly) {
             if (value) session.surface(null);
             session.control(2, value || muted ? 0 : 1);
         }
@@ -87,8 +89,16 @@ final class BackgroundSession implements NativeSession.Listener {
     }
     @Override public void clipboard(String text) { clipboard = text; if (view != null) view.clipboard(text); }
     @Override public void statistics(RemoteNetworkStatistics.Snapshot value) { if (view != null) view.statistics(value); }
-    @Override public void fileBrowserChanged(JSONObject event) { if (view != null) view.fileBrowserChanged(event); }
-    @Override public void filesChanged(String feedback) { if (view != null) view.filesChanged(feedback); }
+    @Override public void fileBrowserChanged(JSONObject event) {
+        hasActiveFileTransfers = session.hasActiveFileTransfers();
+        RemoteSessionService.refresh(this);
+        if (view != null) view.fileBrowserChanged(event);
+    }
+    @Override public void filesChanged(String feedback) {
+        hasActiveFileTransfers = session.hasActiveFileTransfers();
+        RemoteSessionService.refresh(this);
+        if (view != null) view.filesChanged(feedback);
+    }
     @Override public void controlFeedback(String text) { if (view != null) view.controlFeedback(text); }
     @Override public void displayResolutionFailed(long requestId) { if(view!=null)view.displayResolutionFailed(requestId);else displayResolutions.expire(requestId); }
     @Override public void microphoneChanged() { if (view != null) view.microphoneChanged(); }
@@ -96,6 +106,7 @@ final class BackgroundSession implements NativeSession.Listener {
     @Override public void privacyChanged() { if (view != null) view.privacyChanged(); }
     @Override public void portForwardChanged() {
         tunnelOnly = session.isTunnelOnly();
+        fileTransferOnly = session.isFileTransferOnly();
         activePortForwardCount = session.activePortForwardCount();
         RemoteSessionService.refresh(this);
         if (view != null) view.portForwardChanged();

@@ -80,12 +80,18 @@ public final class RemoteSessionService extends Service {
                 .setData(android.net.Uri.parse("crossdeck-session:" + owned.token)).putExtra("session", owned.token);
         PendingIntent stop = PendingIntent.getService(this, 1, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         int activeRules = owned.activePortForwardCount;
-        String title = owned.tunnelOnly ? L10n.tr("CrossDesk 端口转发") : L10n.tr("CrossDesk 远程连接");
+        String title = owned.tunnelOnly ? L10n.tr("CrossDesk 端口转发")
+                : owned.fileTransferOnly ? L10n.tr("CrossDesk 远程连接") + " · " + L10n.tr("文件传输")
+                : L10n.tr("CrossDesk 远程连接");
         String text;
         if (owned.tunnelOnly) {
             text = activeRules > 0
                     ? L10n.format("{0} 条转发规则运行中，切换应用保持连接", activeRules)
                     : L10n.tr("端口转发已连接，切至终端或浏览器保持运行");
+        } else if (owned.fileTransferOnly) {
+            text = owned.background
+                    ? L10n.tr("已启用后台保活，可从连接通知返回或断开")
+                    : L10n.tr("已启用后台保活，切换应用可继续保持连接");
         } else if (activeRules > 0) {
             text = owned.background
                     ? L10n.format("后台保持连接（{0} 条转发运行中），点按返回", activeRules)

@@ -1,5 +1,7 @@
 package cn.crossdesk.mobile;
 
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.text.TextUtils;
@@ -17,6 +19,9 @@ import org.json.JSONObject;
 
 /** A selection belongs to one remote directory. Transfers outlive this panel. */
 final class RemoteFileList extends BaseAdapter {
+    private static final String DIRECTORY_PREFERENCES = "remote-file-directories-v1";
+    private static final int MAX_REMEMBERED_PATH_LENGTH = 4096;
+
     private final MobileUi ui;
     private final NativeSession session;
     private final Runnable showTransfers;
@@ -28,6 +33,11 @@ final class RemoteFileList extends BaseAdapter {
     private final LinkedHashMap<String, Long> selected = new LinkedHashMap<>();
     private String parent = "@roots";
     private JSONObject lastRequest;
+    private boolean waitingHostInfo;
+    private boolean hasPendingOpen;
+    private String pendingPath = "";
+    private String pendingFolder;
+    private boolean fallbackToHomeOnError;
 
     RemoteFileList(MobileUi ui, LinearLayout menu, NativeSession session, Runnable showTransfers) {
         this.ui = ui;
@@ -83,7 +93,67 @@ final class RemoteFileList extends BaseAdapter {
         if (session.downloadPending) {
             message(L10n.tr("加载中…"), false);
             updateSelection();
-        } else open(session.remoteDirectory, null);
+        } else if (!session.hasHostInfo()) {
+            waitingHostInfo = true;
+            message(L10n.tr("加载中…"), false);
+            updateSelection();
+        } else {
+            openInitial();
+        }
+    }
+
+    private static String directoryKey(NativeSession session) {
+        String server = session.serverKey();
+        String device = session.remoteId();
+        if (server == null || server.isEmpty() || device == null || device.isEmpty()) return "";
+        return "dir:" + RecentConnections.storageKey(server, device);
+    }
+
+    private static String loadRememberedDirectory(Context context, NativeSession session) {
+        String key = directoryKey(session);
+        if (key.isEmpty()) return "";
+        String saved = context.getApplicationContext()
+                .getSharedPreferences(DIRECTORY_PREFERENCES, Context.MODE_PRIVATE)
+                .getString(key, "");
+        if (saved == null || saved.length() > MAX_REMEMBERED_PATH_LENGTH || saved.indexOf('\0') >= 0) return "";
+        return saved;
+    }
+
+    private static void saveRememberedDirectory(Context context, NativeSession session, String path) {
+        String key = directoryKey(session);
+        if (key.isEmpty() || path == null || path.length() > MAX_REMEMBERED_PATH_LENGTH || path.indexOf('\0') >= 0) {
+            return;
+        }
+        SharedPreferences.Editor editor = context.getApplicationContext()
+                .getSharedPreferences(DIRECTORY_PREFERENCES, Context.MODE_PRIVATE)
+                .edit();
+        if (path.isEmpty()) editor.remove(key);
+        else editor.putString(key, path);
+        editor.apply();
+    }
+
+    void onHostInfo() {
+        if (!waitingHostInfo || session.downloadPending || !session.hasHostInfo()) return;
+        waitingHostInfo = false;
+        if (hasPendingOpen) {
+            String path = pendingPath;
+            String folder = pendingFolder;
+            hasPendingOpen = false;
+            pendingPath = "";
+            pendingFolder = null;
+            open(path, folder);
+        } else {
+            openInitial();
+        }
+    }
+
+    private void openInitial() {
+        String initial = session.remoteDirectory;
+        if (initial == null || initial.isEmpty()) {
+            initial = loadRememberedDirectory(ui.context, session);
+        }
+        fallbackToHomeOnError = !initial.isEmpty();
+        requestDirectory(initial, null);
     }
 
     private void nav(String icon, String label, Runnable click) {
@@ -93,6 +163,19 @@ final class RemoteFileList extends BaseAdapter {
 
     private void open(String path, String folder) {
         if (session.downloadPending) return;
+        if (!session.hasHostInfo()) {
+            waitingHostInfo = true;
+            hasPendingOpen = true;
+            pendingPath = path == null ? "" : path;
+            pendingFolder = folder;
+            message(L10n.tr("加载中…"), false);
+            return;
+        }
+        fallbackToHomeOnError = false;
+        requestDirectory(path == null ? "" : path, folder);
+    }
+
+    private void requestDirectory(String path, String folder) {
         lastRequest = new JSONObject();
         try { lastRequest.put("path", path).put("folder", folder); }
         catch (org.json.JSONException impossible) { throw new IllegalArgumentException(impossible); }
@@ -104,6 +187,10 @@ final class RemoteFileList extends BaseAdapter {
     }
 
     private void reload() {
+        if (lastRequest == null) {
+            openInitial();
+            return;
+        }
         entries.clear();
         selected.clear();
         updateSelection();
@@ -122,9 +209,11 @@ final class RemoteFileList extends BaseAdapter {
         switch (event.optString("state")) {
             case "page" -> {
                 if (!event.optBoolean("append")) {
+                    fallbackToHomeOnError = false;
                     entries.clear();
                     selected.clear();
                     session.remoteDirectory = event.optString("path");
+                    saveRememberedDirectory(ui.context, session, session.remoteDirectory);
                     parent = event.optString("parent");
                     location.setText(session.remoteDirectory.equals("@roots") ? L10n.tr("磁盘") : session.remoteDirectory);
                     list.setSelection(0);
@@ -134,15 +223,29 @@ final class RemoteFileList extends BaseAdapter {
                 message(event.optBoolean("more") ? L10n.tr("加载中…") : entries.isEmpty() ? L10n.tr("空文件夹") : "", false);
                 updateSelection();
             }
-            case "error" -> message(L10n.tr("加载失败，点击重试"), true);
+            case "error" -> {
+                if (fallbackToHomeOnError) {
+                    fallbackToHomeOnError = false;
+                    session.remoteDirectory = "";
+                    saveRememberedDirectory(ui.context, session, "");
+                    requestDirectory("", null);
+                } else {
+                    message(L10n.tr("加载失败，点击重试"), true);
+                }
+            }
             case "unsupported" -> {
+                fallbackToHomeOnError = false;
                 locationBar.setVisibility(View.GONE);
                 navigation.setVisibility(View.GONE);
                 message(L10n.tr("远端不支持文件浏览，请从电脑发送文件。"), false);
             }
-            case "queued" -> showTransfers.run();
+            case "queued" -> {
+                selected.clear();
+                updateSelection();
+                showTransfers.run();
+            }
             case "failed" -> {
-                if (lastRequest == null) open(session.remoteDirectory, null);
+                if (lastRequest == null) openInitial();
                 updateSelection();
                 message(L10n.tr("下载失败，请重试"), false);
             }

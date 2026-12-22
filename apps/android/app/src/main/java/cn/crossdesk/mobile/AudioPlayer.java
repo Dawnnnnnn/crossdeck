@@ -12,8 +12,8 @@ import java.util.concurrent.TimeUnit;
 final class AudioPlayer implements AutoCloseable {
     private static final int SAMPLE_RATE = 48_000;
     private static final int BYTES_PER_FRAME = 2;
-    private static final int START_FRAMES = SAMPLE_RATE * 40 / 1000;
-    private static final int MAX_QUEUED_BYTES = SAMPLE_RATE * BYTES_PER_FRAME / 5;
+    private static final int START_FRAMES = SAMPLE_RATE * 12 / 1000;
+    private static final int MAX_QUEUED_BYTES = SAMPLE_RATE * BYTES_PER_FRAME * 80 / 1000;
     private final ArrayDeque<byte[]> queue = new ArrayDeque<>();
     private int queuedBytes;
     private boolean enabled = true;
@@ -48,16 +48,19 @@ final class AudioPlayer implements AutoCloseable {
         notifyAll();
     }
 
-    private static AudioTrack createTrack() {
+    private static AudioTrack createTrack(int performanceMode) {
         int minimum = AudioTrack.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO,
                 AudioFormat.ENCODING_PCM_16BIT);
+        int bufferBytes = Math.max(minimum, START_FRAMES * BYTES_PER_FRAME);
         return new AudioTrack.Builder()
                 .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
                 .setAudioFormat(new AudioFormat.Builder().setSampleRate(SAMPLE_RATE)
                         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                .setBufferSizeInBytes(Math.max(minimum, START_FRAMES * BYTES_PER_FRAME))
-                .setTransferMode(AudioTrack.MODE_STREAM).build();
+                .setBufferSizeInBytes(bufferBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(performanceMode)
+                .build();
     }
 
     private synchronized byte[] take(long current, boolean playing) throws InterruptedException {
@@ -82,9 +85,14 @@ final class AudioPlayer implements AutoCloseable {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
         AudioTrack track = null;
         try {
-            track = createTrack();
+            try {
+                track = createTrack(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
+            } catch (UnsupportedOperationException ignored) {
+                track = createTrack(AudioTrack.PERFORMANCE_MODE_NONE);
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                track.setStartThresholdInFrames(START_FRAMES);
+                int capacity = track.getBufferCapacityInFrames();
+                track.setStartThresholdInFrames(capacity > 0 ? Math.min(START_FRAMES, capacity) : START_FRAMES);
             }
             long current = 0;
             boolean playing = false;
@@ -113,7 +121,7 @@ final class AudioPlayer implements AutoCloseable {
                     if (written < 0) break;
                     if (written == 0) {
                         synchronized (this) {
-                            if (current == generation) wait(5);
+                            if (current == generation) wait(2);
                         }
                     }
                     offset += written;
@@ -121,7 +129,7 @@ final class AudioPlayer implements AutoCloseable {
             }
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
-        } catch (IllegalArgumentException | IllegalStateException ignored) {
+        } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException ignored) {
             // An unavailable output must not end the remote session.
         } finally {
             if (track != null) track.release();

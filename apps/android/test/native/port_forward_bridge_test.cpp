@@ -102,7 +102,8 @@ class LoopbackEchoServer {
 
 void TestHostInfoTunnelAndPromoteRoundTrip() {
   const std::string tunnel_msg =
-      BuildReadyHostInfoMessage("1.7.13", "", /*tunnel_only=*/true);
+      BuildReadyHostInfoMessage("1.7.13", "", /*tunnel_only=*/true,
+                                /*file_transfer_only=*/false);
   CHECK(!tunnel_msg.empty());
 
   RemoteAction parsed_tunnel{};
@@ -115,15 +116,37 @@ void TestHostInfoTunnelAndPromoteRoundTrip() {
   CHECK(parsed_tunnel.i.supports_cursor_image);
   FreeRemoteAction(parsed_tunnel);
 
-  const std::string desktop_msg =
-      BuildReadyHostInfoMessage("1.7.13", "", /*tunnel_only=*/false);
+  const std::string file_only_msg = BuildReadyHostInfoMessage(
+      "1.7.13",
+      R"([{"display_key":"main","width":1920,"height":1080}])",
+      /*tunnel_only=*/false, /*file_transfer_only=*/true);
+  CHECK(!file_only_msg.empty());
+  const auto file_only_json = json::parse(file_only_msg);
+  CHECK(file_only_json.contains("host_info"));
+  CHECK(file_only_json["host_info"].value("file_transfer_only", false) == true);
+  CHECK(file_only_json["host_info"].value("tunnel_only", false) == false);
+
+  RemoteAction parsed_file_only{};
+  CHECK(parsed_file_only.from_json(file_only_msg));
+  CHECK(parsed_file_only.type == ControlType::host_infomation);
+  CHECK(parsed_file_only.i.platform == HostPlatform::Android);
+  CHECK(parsed_file_only.i.file_transfer_only);
+  CHECK(!parsed_file_only.i.tunnel_only);
+  CHECK(parsed_file_only.preferred_display_resolutions.empty());
+  CHECK(parsed_file_only.i.supports_video_codec_status);
+  CHECK(parsed_file_only.i.supports_cursor_image);
+  FreeRemoteAction(parsed_file_only);
+
+  const std::string desktop_msg = BuildReadyHostInfoMessage(
+      "1.7.13", "", /*tunnel_only=*/false, /*file_transfer_only=*/false);
   RemoteAction parsed_desktop{};
   CHECK(parsed_desktop.from_json(desktop_msg));
   CHECK(!parsed_desktop.i.file_transfer_only);
   CHECK(!parsed_desktop.i.tunnel_only);
   FreeRemoteAction(parsed_desktop);
 
-  const std::string promote_msg = BuildPromoteToDesktopMessage("1.7.13", "");
+  const std::string promote_msg = BuildPromoteToDesktopMessage(
+      "1.7.13", R"([{"display_key":"main","width":1920,"height":1080}])");
   const auto promote_json = json::parse(promote_msg);
   CHECK(promote_json.contains("host_info"));
   CHECK(promote_json["host_info"].contains("file_transfer_only"));
@@ -136,6 +159,7 @@ void TestHostInfoTunnelAndPromoteRoundTrip() {
   CHECK(parsed_promote.type == ControlType::host_infomation);
   CHECK(!parsed_promote.i.file_transfer_only);
   CHECK(!parsed_promote.i.tunnel_only);
+  CHECK(parsed_promote.preferred_display_resolutions.size() == 1);
   FreeRemoteAction(parsed_promote);
 }
 

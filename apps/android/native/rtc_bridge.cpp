@@ -709,16 +709,19 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nWindowsUnlock)(
                                                           kControlStream) == 0;
 }
 extern "C" JNIEXPORT void JNICALL JNI_METHOD(nReady)(
-    JNIEnv* env, jclass, jlong handle, jstring version, jbyteArray preferences, jboolean tunnel_only) {
+    JNIEnv* env, jclass, jlong handle, jstring version, jbyteArray preferences,
+    jboolean tunnel_only, jboolean file_transfer_only) {
   auto* s = From(handle); if (!s || !s->controller) return;
+  const bool no_screen = tunnel_only != JNI_FALSE || file_transfer_only != JNI_FALSE;
   std::string pref_bytes;
-  if (!tunnel_only && preferences && env->GetArrayLength(preferences) <= 65536) {
+  if (!no_screen && preferences && env->GetArrayLength(preferences) <= 65536) {
     pref_bytes.resize(env->GetArrayLength(preferences));
     env->GetByteArrayRegion(preferences, 0, pref_bytes.size(), reinterpret_cast<jbyte*>(pref_bytes.data()));
     if (env->ExceptionCheck()) pref_bytes.clear();
   }
   const auto payload = android_controller::BuildReadyHostInfoMessage(
-      String(env, version), pref_bytes, tunnel_only != JNI_FALSE);
+      String(env, version), pref_bytes, tunnel_only != JNI_FALSE,
+      file_transfer_only != JNI_FALSE);
   s->Send(kControlStream, mobile_controller::DeviceTrustIdentity::Advertise(payload));
 }
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPromoteToDesktop)(

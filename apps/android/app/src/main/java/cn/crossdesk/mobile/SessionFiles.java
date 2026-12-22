@@ -178,6 +178,34 @@ final class SessionFiles {
 
     String receiveStatus() { return lastReceive == null ? "" : lastReceive.summary(); }
 
+    boolean hasActiveTransfers() {
+        if (active != null || !pending.isEmpty() || !incoming.isEmpty()) return true;
+        for (Transfer item : history) {
+            if (item.state == State.SAVING) return true;
+        }
+        return false;
+    }
+
+    int unsavedCount() {
+        int count = 0;
+        for (Transfer item : received.values()) {
+            if (item.canSave()) count++;
+        }
+        return count;
+    }
+
+    String activeSummary() {
+        if (active != null) return active.summary();
+        if (!incoming.isEmpty()) {
+            if (lastReceive != null && lastReceive.state == State.TRANSFERRING) return lastReceive.summary();
+            return incoming.values().iterator().next().summary();
+        }
+        for (Transfer item : history) {
+            if (item.state == State.SAVING) return item.summary();
+        }
+        return "";
+    }
+
     boolean canSave(File file) {
         Transfer item = received.get(file);
         return item != null && item.canSave();

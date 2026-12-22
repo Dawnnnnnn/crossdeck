@@ -3,6 +3,7 @@ package cn.crossdesk.mobile;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.drawable.RippleDrawable;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.LinearLayout;
@@ -56,20 +57,35 @@ final class FileUi {
 
     static View button(MobileUi ui, String icon, String label, int color, int fill, Runnable action) {
         boolean compact = fill == Color.TRANSPARENT;
-        int iconSize = compact ? 17 : 20;
-        LinearLayout button = ui.row();
+        int iconSize = compact ? 15 : 18;
+        int iconPx = ui.dp(iconSize);
+        int iconGapPx = ui.dp(compact ? 3 : 5);
+        TextView text = ui.text(label, compact ? 12 : 14, true);
+        text.setGravity(Gravity.CENTER);
+        text.setTextColor(color);
+        text.setSingleLine(true);
+        text.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout button = new LinearLayout(ui.context) {
+            @Override protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                int maxTextWidth = MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED
+                        ? Math.max(0, MeasureSpec.getSize(widthMeasureSpec)
+                                - getPaddingLeft() - getPaddingRight() - iconPx - iconGapPx)
+                        : Integer.MAX_VALUE;
+                if (text.getMaxWidth() != maxTextWidth) {
+                    text.setMaxWidth(maxTextWidth);
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+            }
+        };
+        button.setOrientation(LinearLayout.HORIZONTAL);
         button.setGravity(Gravity.CENTER);
-        int pad = ui.dp(compact ? 2 : 4);
+        int pad = ui.dp(compact ? 2 : 6);
         button.setPadding(pad, 0, pad, 0);
         button.setBackground(new RippleDrawable(ColorStateList.valueOf(tint(color)), ui.background(fill, 12), null));
         button.addView(ui.icon(icon, color), ui.size(iconSize, iconSize));
-        TextView text = ui.text(label, 14, true);
-        text.setPaddingRelative(ui.dp(compact ? 4 : 6), 0, 0, 0);
-        text.setGravity(Gravity.CENTER);
-        text.setTextColor(color);
-        text.setMaxLines(compact && label.length() <= 6 ? 1 : 2);
-        text.setAutoSizeTextTypeUniformWithConfiguration(10, compact ? 12 : 14, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
-        button.addView(text, ui.size(-2, -1));
+        LinearLayout.LayoutParams textParams = ui.size(-2, -2);
+        textParams.setMarginStart(iconGapPx);
+        button.addView(text, textParams);
         button.setFocusable(true);
         button.setContentDescription(label);
         button.setAccessibilityDelegate(new View.AccessibilityDelegate() {

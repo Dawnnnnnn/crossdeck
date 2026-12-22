@@ -131,18 +131,23 @@ inline nlohmann::json RuleStatusToJson(const port_forward::RuleStatus& status) {
 }
 
 // Builds the initial controller host_infomation payload sent from nReady.
-// When tunnel_only is true, both file_transfer_only and tunnel_only are set so
-// desktop hosts suspend capture/audio and skip privacy/disconnect-lock paths.
+// When tunnel_only or file_transfer_only is true, desktop hosts suspend
+// capture/audio and skip privacy/disconnect-lock paths. Setting tunnel_only
+// also advertises file_transfer_only=true for backwards compatibility with
+// hosts that only inspect file_transfer_only, while pure file_transfer_only
+// keeps tunnel_only=false.
 inline std::string BuildReadyHostInfoMessage(
     const std::string& app_version,
-    std::string_view preferred_display_resolutions_json, bool tunnel_only) {
+    std::string_view preferred_display_resolutions_json, bool tunnel_only,
+    bool file_transfer_only = false) {
   auto action = MakeHostInformation("CrossDesk Android", {}, true, app_version,
                                     HostPlatform::Android);
   action.i.supports_video_codec_status = true;
   action.i.supports_cursor_image = true;
-  if (tunnel_only) {
+  const bool no_screen_only = tunnel_only || file_transfer_only;
+  if (no_screen_only) {
     action.i.file_transfer_only = true;
-    action.i.tunnel_only = true;
+    action.i.tunnel_only = tunnel_only;
   } else if (!preferred_display_resolutions_json.empty()) {
     ParseDisplayResolutionPreferences(
         std::string(preferred_display_resolutions_json),

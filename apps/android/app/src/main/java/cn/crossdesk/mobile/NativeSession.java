@@ -99,15 +99,22 @@ final class NativeSession implements AutoCloseable {
     private boolean signalReady, joining, started;
     private volatile boolean connected, supportsTextInput, supportsRelativeMouse, supportsNativeTouch, supportsNativePen;
     private volatile boolean prefersImeKeys;
-    private volatile boolean tunnelOnly, hostInfoReceived;
+    private volatile boolean tunnelOnly, fileTransferOnly, hostInfoReceived;
     private volatile boolean supportsPortForward, portForwardAllowed, portForwardLanAllowed;
     private volatile int portForwardVersion;
     private volatile JSONObject portForwardSnapshot = new JSONObject();
     private boolean portForwardAutoStarted;
+    String serverKey() { return scope; }
+    String remoteId() { return remote; }
     boolean isTunnelOnly() { return tunnelOnly; }
     void setTunnelOnly(boolean value) { tunnelOnly = value; }
+    boolean isFileTransferOnly() { return fileTransferOnly; }
+    void setFileTransferOnly(boolean value) { fileTransferOnly = value; }
+    boolean isNoScreenOnly() { return tunnelOnly || fileTransferOnly; }
     boolean isConnected() { return connected; }
     boolean hasHostInfo() { return hostInfoReceived; }
+    boolean supportsFileBrowser() { return supportsFileBrowser; }
+    boolean hasActiveFileTransfers() { return downloadPending || files.hasActiveTransfers(); }
     boolean supportsPortForward() { return supportsPortForward; }
     boolean isPortForwardAllowed() { return portForwardAllowed; }
     boolean isPortForwardLanAllowed() { return portForwardLanAllowed; }
@@ -371,7 +378,7 @@ final class NativeSession implements AutoCloseable {
     }
     private volatile AudioPlayer audio;
     private final SessionDocuments documents;
-    private boolean supportsFileBrowser;
+    private volatile boolean supportsFileBrowser;
     String remoteDirectory = "";
     boolean downloadPending;
     void browseFiles(JSONObject command) {
@@ -512,7 +519,7 @@ final class NativeSession implements AutoCloseable {
         if (handle == 0 || joining) return;
         joining = true;
         if (!nConnect(handle, deviceId, remote, password, expectedKey, savedCredential, forceRelay,
-                windowsUnlockEnabled && !viewOnly && !tunnelOnly)) fail(L10n.tr("无法发起远程连接"));
+                windowsUnlockEnabled && !viewOnly && !isNoScreenOnly())) fail(L10n.tr("无法发起远程连接"));
         password = "";
     }
     // Called on arbitrary native callback threads; borrowed payloads were copied by JNI.
@@ -570,10 +577,12 @@ final class NativeSession implements AutoCloseable {
                         verifiedKey = detail;
                         connected = true; main.removeCallbacks(timeout);
                         boolean pureTunnel = tunnelOnly;
-                        byte[] prefs = pureTunnel ? null
+                        boolean pureFile = fileTransferOnly;
+                        boolean noScreen = pureTunnel || pureFile;
+                        byte[] prefs = noScreen ? null
                                 : resolutionStore.load(host, port, remote).toString().getBytes(StandardCharsets.UTF_8);
-                        nReady(handle, BuildConfig.VERSION_NAME, prefs, pureTunnel);
-                        if (!pureTunnel) {
+                        nReady(handle, BuildConfig.VERSION_NAME, prefs, pureTunnel, pureFile);
+                        if (!noScreen) {
                             scheduleFirstFrameRetry(1);
                             audio = new AudioPlayer();
                             nControl(handle, 2, 1);
@@ -655,7 +664,7 @@ final class NativeSession implements AutoCloseable {
                             windowsMicrophone = "windows".equals(info.optString("platform"));
                             if (!supportsMicrophone && microphonePending()) stopMicrophone();
                             listener.portForwardChanged();
-                            if (supportsPortForward && portForwardAllowed && !viewOnly && !portForwardAutoStarted) {
+                            if (supportsPortForward && portForwardAllowed && !viewOnly && !fileTransferOnly && !portForwardAutoStarted) {
                                 portForwardAutoStarted = true;
                                 autoStartSavedPortForwardRules();
                             }
@@ -932,11 +941,13 @@ final class NativeSession implements AutoCloseable {
         }
     }
     void promoteToDesktop(Runnable onCompleted) {
-        if (closed || !connected || !tunnelOnly) {
+        if (closed || !connected || !isNoScreenOnly()) {
             if (onCompleted != null) ui(onCompleted);
             return;
         }
+        boolean wasFileOnly = fileTransferOnly;
         tunnelOnly = false;
+        fileTransferOnly = false;
         execute(() -> {
             if (!connected || handle == 0) return;
             byte[] prefs = resolutionStore.load(host, port, remote).toString().getBytes(StandardCharsets.UTF_8);
@@ -944,7 +955,13 @@ final class NativeSession implements AutoCloseable {
             if (audio == null) audio = new AudioPlayer();
             nControl(handle, 2, audio.isEnabled() ? 1 : 0);
             scheduleFirstFrameRetry(1);
-            if (onCompleted != null) ui(onCompleted);
+            ui(() -> {
+                if (wasFileOnly && supportsPortForward && portForwardAllowed && !viewOnly && !portForwardAutoStarted) {
+                    portForwardAutoStarted = true;
+                    autoStartSavedPortForwardRules();
+                }
+                if (onCompleted != null) onCompleted.run();
+            });
         });
     }
     void addPortForwardRule(PortForwardRuleStore.Rule rule, java.util.function.Consumer<JSONObject> callback) {
@@ -1063,7 +1080,7 @@ final class NativeSession implements AutoCloseable {
     static native boolean isDomainEndpoint(String input);
     private static native boolean nConnect(long handle, String identity, String remote, String password, String expectedKey, boolean saved, boolean forceRelay, boolean windowsUnlock);
     private static native boolean nWindowsUnlock(long handle, String target, byte[] password, boolean blank);
-    private static native void nReady(long handle, String appVersion, byte[] displayResolutions, boolean tunnelOnly);
+    private static native void nReady(long handle, String appVersion, byte[] displayResolutions, boolean tunnelOnly, boolean fileTransferOnly);
     private static native boolean nPromoteToDesktop(long handle, String appVersion, byte[] displayResolutions);
     private static native String nPortForwardAddRule(long handle, String id, String label, int localPort, String remoteHost, int remotePort, boolean allowLan);
     private static native String nPortForwardStartRule(long handle, String ruleId, boolean allowLan);
