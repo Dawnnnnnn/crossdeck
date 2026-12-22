@@ -18,18 +18,16 @@ enum class NvencDesktopCodec : uint8_t {
 };
 
 inline constexpr uint64_t kDesktop4kPixelThreshold = 3840ull * 2160ull;
-inline constexpr uint64_t kMinDesktopVbvBits = 320'000u;
+inline constexpr uint64_t kMinDesktopVbvBits = 200'000u;
 inline constexpr uint32_t kDesktopMotionDeltaQp = 46u;
 inline constexpr uint32_t kDesktopLowFreqRecoverTriggerQp = 34u;
 inline constexpr uint32_t kDesktopLowFreqRecoverTargetQp = 36u;
 inline constexpr int64_t kDesktopLowFreqIntervalMs = 65;
 inline constexpr int64_t kDesktopLowFreqSlowIntervalMs = 100;
-inline constexpr int64_t kDesktopIdleRefineIntervalMs = 400;
-inline constexpr uint32_t kDesktopIdleFloorQpMaintainResolution = 24u;
-inline constexpr uint32_t kDesktopIdleFloorQpDefault = 28u;
-inline constexpr uint32_t kDesktopIdleFastStepThresholdQp = 32u;
-inline constexpr uint32_t kDesktopIdleFastStep = 4u;
-inline constexpr uint32_t kDesktopIdleFineStep = 2u;
+inline constexpr int64_t kDesktopIdleRefineIntervalMs = 600;
+inline constexpr uint32_t kDesktopIdleFloorQpMaintainResolution = 30u;
+inline constexpr uint32_t kDesktopIdleFloorQpDefault = 34u;
+inline constexpr uint32_t kDesktopIdleStep = 2u;
 inline constexpr uint32_t kDesktopRefineMinBitrateBps = 1'000'000u;
 
 struct NvencSpatialAqConfig {
@@ -80,18 +78,16 @@ inline constexpr bool IsDesktopFrameBudgetCodec(NvencDesktopCodec codec) {
 inline constexpr bool ShouldUseDesktopP2Preset(
     NvencDesktopCodec codec, bool desktop_realtime_rate_control,
     uint32_t max_fps) {
-  return IsDesktopFrameBudgetCodec(codec) && desktop_realtime_rate_control &&
+  return codec == NvencDesktopCodec::kH264 && desktop_realtime_rate_control &&
          max_fps <= 60u;
 }
 
 inline constexpr NvencSpatialAqConfig ComputeNvencAqConfig(
-    NvencDesktopCodec codec, bool desktop_realtime_rate_control,
-    bool allow_single_pass_aq = true) {
+    [[maybe_unused]] NvencDesktopCodec codec,
+    bool desktop_realtime_rate_control,
+    [[maybe_unused]] bool allow_single_pass_aq = true) {
   if (!desktop_realtime_rate_control) {
     return {1u, 8u, true, false};
-  }
-  if (allow_single_pass_aq && IsDesktopFrameBudgetCodec(codec)) {
-    return {1u, 5u, false, true};
   }
   return {0u, 0u, false, false};
 }
@@ -103,14 +99,14 @@ inline constexpr uint32_t ComputeDesktopMaxIntraQp(NvencDesktopCodec codec,
       static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
   const bool is_4k_or_above = pixels >= kDesktop4kPixelThreshold;
   if (codec == NvencDesktopCodec::kH264) {
-    return is_4k_or_above ? 44u : 38u;
+    return is_4k_or_above ? 44u : 42u;
   }
-  return is_4k_or_above ? 45u : 39u;
+  return is_4k_or_above ? 45u : 42u;
 }
 
 inline uint32_t ComputeDesktopVbvBits(uint64_t bitrate_bps, uint32_t fps) {
   const uint64_t safe_fps = std::clamp<uint64_t>(fps, 15u, 240u);
-  const uint64_t frame_budget_bits = (bitrate_bps * 2u) / safe_fps;
+  const uint64_t frame_budget_bits = (bitrate_bps * 3u) / (2u * safe_fps);
   const uint64_t max_vbv_bits = (std::max<uint64_t>)(1u, bitrate_bps / 6u);
   const uint64_t min_vbv_bits = (std::min)(kMinDesktopVbvBits, max_vbv_bits);
   const uint64_t clamped_bits =
@@ -147,11 +143,11 @@ inline NvidiaDesktopDetailDecision EvaluateDesktopDetail(
   uint32_t fps = input.admission_fps;
   uint32_t qp = kDesktopMotionDeltaQp;
 
-  if (can_refine && desktop_h26x && maintain_resolution &&
-      interval_ms >= kDesktopLowFreqIntervalMs) {
+  if (can_refine && input.codec == NvencDesktopCodec::kH264 &&
+      maintain_resolution && interval_ms >= kDesktopLowFreqIntervalMs) {
     // Low-frequency scrolling or terminal updates can run at 8-15 Hz without
-    // going idle. Budget up to 100 ms of media per update in two steps, and
-    // tighten QP when the previous frame was coarse and within budget.
+    // going idle. Keep this cadence-budgeting path H.264-only so H.265 never
+    // triggers frequent NVENC pipeline Reconfigure() flushes on sparse input.
     const uint32_t budget_fps =
         interval_ms >= kDesktopLowFreqSlowIntervalMs ? 10u : 15u;
     fps = (std::min)(fps, budget_fps);
@@ -168,7 +164,7 @@ inline NvidiaDesktopDetailDecision EvaluateDesktopDetail(
 
   if (can_refine && desktop_h26x &&
       interval_ms >= kDesktopIdleRefineIntervalMs) {
-    // Refine static desktop repeats rapidly to crisp text quality without GPU
+    // Refine truly static desktop repeats gently to crisp text without GPU
     // readback. CPU inputs require matching pixel hashes; D3D11 zero-copy
     // inputs also accept consecutive idle intervals with small delta packets so
     // DXGI texture pool rotation does not interrupt refinement.
@@ -190,10 +186,8 @@ inline NvidiaDesktopDetailDecision EvaluateDesktopDetail(
         const uint32_t floor_qp =
             maintain_resolution ? kDesktopIdleFloorQpMaintainResolution
                                 : kDesktopIdleFloorQpDefault;
-        const uint32_t step = qp > kDesktopIdleFastStepThresholdQp
-                                  ? kDesktopIdleFastStep
-                                  : kDesktopIdleFineStep;
-        qp = qp > floor_qp + step ? qp - step : floor_qp;
+        qp = qp > floor_qp + kDesktopIdleStep ? qp - kDesktopIdleStep
+                                              : floor_qp;
       }
     }
     state.idle_signature = input.frame_signature;
