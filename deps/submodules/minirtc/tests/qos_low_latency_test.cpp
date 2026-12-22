@@ -1,3 +1,4 @@
+#include "audio_jitter_buffer.h"
 #include "congestion_control.h"
 #include "nack_requester.h"
 #include "native_video_frame.h"
@@ -7,8 +8,10 @@
 // Standalone QoS gate links qos/ and common/ objects without rtp_packet/.
 #include "rtp_packet.cpp"
 #include "rtp_packet_to_send.cpp"
+#include "rtp_timestamp.h"
 #include "video_recovery_timing.h"
 
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -877,6 +880,323 @@ bool TestCudaColorMetadataContract() {
   return ok;
 }
 
+bool TestRtpSampleTimestampGeneratorSilenceReanchor() {
+  using namespace minirtc;
+  bool ok = true;
+
+  constexpr uint32_t kBase = 100'000u;
+  constexpr uint32_t kFrameSamples = 480u;
+  constexpr uint32_t kClockRate = 48'000u;
+  RtpSampleTimestampGenerator gen(kBase);
+
+  int64_t t = 10'000'000;
+  auto s0 = gen.NextTimestamp(kFrameSamples, t);
+  ok &= Expect(s0.rtp_timestamp == kBase && s0.media_time_us == t,
+               "first audio packet must start at base timestamp and capture time");
+
+  // 1. Continuous stream advances strictly by +480 ticks / +10 ms.
+  auto prev = s0;
+  for (int i = 1; i < 20; ++i) {
+    t += 10'000;
+    auto cur = gen.NextTimestamp(kFrameSamples, t);
+    ok &= Expect(cur.rtp_timestamp == prev.rtp_timestamp + kFrameSamples,
+                 "continuous audio RTP timestamp must advance by 480 ticks");
+    ok &= Expect(cur.media_time_us == prev.media_time_us + 10'000,
+                 "continuous audio media_time_us must advance by 10 ms");
+    prev = cur;
+  }
+
+  // 2. Tolerance bounds: +40 ms forward jitter and short batched burst (<= 120 ms)
+  //    stay strictly sample-continuous without re-anchoring.
+  const int64_t expected_next = prev.media_time_us + 10'000;
+  auto jitter_ok = gen.NextTimestamp(kFrameSamples, expected_next + 40'000);
+  ok &= Expect(jitter_ok.rtp_timestamp == prev.rtp_timestamp + kFrameSamples &&
+                   jitter_ok.media_time_us == expected_next,
+               "+40 ms capture jitter must stay strictly sample-continuous");
+  prev = jitter_ok;
+
+  const int64_t burst_capture = prev.media_time_us + 10'000;
+  for (int i = 0; i < 6; ++i) {
+    auto cur = gen.NextTimestamp(kFrameSamples, burst_capture);
+    ok &= Expect(cur.rtp_timestamp == prev.rtp_timestamp + kFrameSamples &&
+                     cur.media_time_us == prev.media_time_us + 10'000,
+                 "batched capture frames within 120 ms must stay sample-continuous");
+    prev = cur;
+  }
+  // Boundary: expected - capture == 120'000 us stays continuous.
+  const int64_t boundary_expected = prev.media_time_us + 10'000;
+  auto back_boundary =
+      gen.NextTimestamp(kFrameSamples, boundary_expected - 120'000);
+  ok &= Expect(back_boundary.rtp_timestamp == prev.rtp_timestamp + kFrameSamples &&
+                   back_boundary.media_time_us == boundary_expected,
+               "-120 ms boundary must stay strictly sample-continuous");
+  prev = back_boundary;
+
+  // 3. Silence gap (3.5 seconds): must advance RTP timestamp by elapsed 48 kHz
+  //    ticks and re-anchor media_time_us to capture_time_us so RTCP SR stays
+  //    aligned with wall clock.
+  const int64_t sr_before_time = prev.media_time_us + 5'000;
+  const uint32_t sr_before_rtp = ExtrapolateRtpTimestamp(
+      prev.rtp_timestamp, prev.media_time_us, sr_before_time, kClockRate);
+
+  const int64_t after_silence_t = prev.media_time_us + 3'510'000;
+  auto resumed = gen.NextTimestamp(kFrameSamples, after_silence_t);
+  const uint32_t expected_silence_ticks =
+      static_cast<uint32_t>(3'510'000LL * 48 / 1000);
+  ok &= Expect(resumed.media_time_us == after_silence_t,
+               "post-silence packet must re-anchor media_time_us to capture_time_us");
+  ok &= Expect(resumed.rtp_timestamp == prev.rtp_timestamp + expected_silence_ticks,
+               "post-silence RTP timestamp must advance by elapsed 48 kHz ticks");
+
+  const int64_t sr_after_time = after_silence_t + 5'000;
+  const uint32_t sr_after_rtp = ExtrapolateRtpTimestamp(
+      resumed.rtp_timestamp, resumed.media_time_us, sr_after_time, kClockRate);
+  const uint32_t expected_sr_delta =
+      static_cast<uint32_t>((sr_after_time - sr_before_time) * 48 / 1000);
+  ok &= Expect(sr_after_rtp - sr_before_rtp == expected_sr_delta,
+               "RTCP SR RTP timeline must remain drift-free across silence gap");
+
+  // Subsequent continuous packets advance cleanly from the new anchor.
+  auto post1 = gen.NextTimestamp(kFrameSamples, after_silence_t + 10'000);
+  ok &= Expect(post1.rtp_timestamp == resumed.rtp_timestamp + kFrameSamples &&
+                   post1.media_time_us == after_silence_t + 10'000,
+               "frames after silence re-anchor must resume +480 / +10 ms cadence");
+
+  // 4. Severe backward divergence (> 120 ms): must re-anchor media_time_us
+  //    without ever moving RTP timestamp backwards, advancing at least +480.
+  const int64_t backward_t = post1.media_time_us - 500'000;
+  auto back_resync = gen.NextTimestamp(kFrameSamples, backward_t);
+  ok &= Expect(back_resync.media_time_us == backward_t,
+               "large backward divergence must re-anchor media_time_us");
+  ok &= Expect(back_resync.rtp_timestamp == post1.rtp_timestamp + kFrameSamples,
+               "backward re-anchor must not regress RTP timestamp and must advance +samples");
+  auto back_next = gen.NextTimestamp(kFrameSamples, backward_t + 10'000);
+  ok &= Expect(back_next.rtp_timestamp == back_resync.rtp_timestamp + kFrameSamples &&
+                   back_next.media_time_us == backward_t + 10'000,
+               "frames after backward re-anchor must track new anchor cleanly");
+
+  // 5. uint32_t wraparound across silence re-anchor and jitter buffer interoperability.
+  RtpSampleTimestampGenerator wrap_gen(0xFFFFFC00u);
+  AudioJitterBuffer jb;
+  jb.SetLowLatencyMode(true);
+  const uint8_t payload[4] = {1, 2, 3, 4};
+  int64_t wt = 50'000'000;
+  auto w0 = wrap_gen.NextTimestamp(kFrameSamples, wt);
+  auto w1 = wrap_gen.NextTimestamp(kFrameSamples, wt + 10'000);
+  auto w2 = wrap_gen.NextTimestamp(kFrameSamples, wt + 20'000);
+  ok &= Expect(w2.rtp_timestamp == static_cast<uint32_t>(0xFFFFFC00u + 960u),
+               "32-bit wraparound must advance cleanly in uint32_t space");
+  // 500 ms silence gap (< 1.5 s idle reset): jitter buffer must pop immediately
+  // without treating the timestamp jump as packet loss / PLC.
+  auto w3 = wrap_gen.NextTimestamp(kFrameSamples, wt + 520'000);
+  ok &= Expect(w3.rtp_timestamp - w2.rtp_timestamp == 500u * 48u,
+               "wrapped silence jump must advance by exact 48 kHz ticks");
+  int64_t delay_us = 0;
+  jb.Insert(payload, sizeof(payload), 1, w0.rtp_timestamp, wt);
+  ok &= Expect(jb.Pop(wt, &delay_us).has_value(), "w0 pops");
+  jb.Insert(payload, sizeof(payload), 2, w1.rtp_timestamp, wt + 10'000);
+  ok &= Expect(jb.Pop(wt + 10'000, &delay_us).has_value(), "w1 pops");
+  jb.Insert(payload, sizeof(payload), 3, w2.rtp_timestamp, wt + 20'000);
+  ok &= Expect(jb.Pop(wt + 20'000, &delay_us).has_value(), "w2 pops");
+  jb.Insert(payload, sizeof(payload), 4, w3.rtp_timestamp, wt + 520'000);
+  auto post_silence_pop = jb.Pop(wt + 520'000, &delay_us);
+  ok &= Expect(post_silence_pop.has_value() && !post_silence_pop->recovery &&
+                   post_silence_pop->sequence == 4 && delay_us == 0,
+               "post-silence timestamp jump must pop immediately without PLC");
+  const auto jb_stats = jb.TakeStats();
+  ok &= Expect(jb_stats.plc_frames == 0 && jb_stats.popped == 4,
+               "silence gap must not inflate PLC count");
+
+  return ok;
+}
+
+bool TestAudioJitterBufferLowLatencyAndStats() {
+  using namespace minirtc;
+  bool ok = true;
+  const uint8_t payload[4] = {9, 8, 7, 6};
+
+  // 1. Default (WAN/relay) limits: max_packets = 10, max_age = 100 ms.
+  {
+    AudioJitterBuffer jb;
+    ok &= Expect(!jb.TakeStats().low_latency_mode,
+                 "AudioJitterBuffer must default to low_latency_mode=false");
+    int64_t now = 1'000'000;
+    for (uint16_t i = 0; i < 12; ++i) {
+      jb.Insert(payload, sizeof(payload), static_cast<uint16_t>(100 + i),
+                48000u + i * 480u, now + i * 1'000);
+    }
+    auto stats = jb.TakeStats();
+    ok &= Expect(stats.discarded == 2,
+                 "WAN mode max_packets=10 must discard 2 of 12 queued packets");
+
+    // Stale age test in WAN mode (100 ms limit): 105 ms packet discarded,
+    // 95 ms packet retained.
+    AudioJitterBuffer age_jb;
+    age_jb.Insert(payload, sizeof(payload), 1, 480, 2'000'000);
+    age_jb.Insert(payload, sizeof(payload), 2, 960, 2'010'000);
+    int64_t delay = 0;
+    auto popped = age_jb.Pop(2'105'000, &delay);
+    ok &= Expect(popped.has_value() && popped->sequence == 2 && popped->reset,
+                 "WAN mode max_age=100 ms must discard 105 ms packet and keep 95 ms packet");
+    auto age_stats = age_jb.TakeStats();
+    ok &= Expect(age_stats.discarded == 1 && age_stats.popped == 1,
+                 "WAN age discard stats must record discarded=1 popped=1");
+  }
+
+  // 2. Low-latency (LAN direct) limits: max_packets = 6, max_age = 60 ms,
+  //    dynamic trim on mode switch, max_hold = 35 ms.
+  {
+    AudioJitterBuffer jb;
+    int64_t now = 3'000'000;
+    for (uint16_t i = 0; i < 8; ++i) {
+      jb.Insert(payload, sizeof(payload), static_cast<uint16_t>(1 + i),
+                i * 480u, now + i * 1'000);
+    }
+    ok &= Expect(jb.TakeStats().discarded == 0,
+                 "8 packets must fit in WAN mode without discards");
+    jb.SetLowLatencyMode(true);
+    auto trimmed = jb.TakeStats();
+    ok &= Expect(trimmed.low_latency_mode && trimmed.discarded == 2,
+                 "switching to low-latency mode must immediately trim queue to max_packets=6");
+
+    // Age cap = 60 ms in low-latency mode: 65 ms discarded, 55 ms retained.
+    AudioJitterBuffer age_jb;
+    age_jb.SetLowLatencyMode(true);
+    age_jb.Insert(payload, sizeof(payload), 10, 4800, 4'000'000);
+    age_jb.Insert(payload, sizeof(payload), 11, 5280, 4'010'000);
+    int64_t delay = 0;
+    auto popped = age_jb.Pop(4'065'000, &delay);
+    ok &= Expect(popped.has_value() && popped->sequence == 11 && popped->reset,
+                 "low-latency max_age=60 ms must discard 65 ms packet and keep 55 ms packet");
+  }
+
+  // 3. Isolated single spike damping + max_retain_us (25 ms) cap + fast decay
+  //    (250 ms memory + 8% decay_step) + max_hold_us (35 ms) ceiling.
+  {
+    AudioJitterBuffer jb;
+    jb.SetLowLatencyMode(true);
+    int64_t now = 5'000'000;
+    uint16_t seq = 1;
+    uint32_t ts = 480;
+    int64_t delay = 0;
+
+    for (int i = 0; i < 10; ++i) {
+      jb.Insert(payload, sizeof(payload), seq++, ts, now);
+      ts += 480;
+      auto pkt = jb.Pop(now, &delay);
+      ok &= Expect(pkt.has_value() && delay == 0,
+                   "steady low-latency stream must pop with zero delay");
+      now += 10'000;
+    }
+    (void)jb.TakeStats();
+
+    // Inject ONE isolated 45 ms arrival gap (excess gap = 35 ms > 25 ms max_retain).
+    now += 35'000;  // total gap from last_arrival = 45 ms
+    jb.Insert(payload, sizeof(payload), seq++, ts, now);
+    ts += 480;
+    ok &= Expect(jb.Pop(now, &delay).has_value(),
+                 "packet after isolated spike pops immediately");
+
+    auto after_spike = jb.TakeStats();
+    ok &= Expect(after_spike.arrival_gap_max_ms >= 44.5 &&
+                     after_spike.arrival_gap_max_ms <= 45.5,
+                 "arrival_gap_max_ms must capture the 45 ms arrival gap");
+    ok &= Expect(after_spike.retained_gap_ms > 0.0 &&
+                     after_spike.retained_gap_ms <= 13.0,
+                 "isolated single spike must be damped below max_retain_us (<=13 ms)");
+
+    // Feed 6 compressed packets back-to-back to verify max_hold_us <= 35 ms.
+    for (int i = 0; i < 6; ++i) {
+      now += 1'000;
+      jb.Insert(payload, sizeof(payload), seq++, ts, now);
+      ts += 480;
+    }
+    // Drain every packet at its scheduled due time.
+    while (true) {
+      auto pkt = jb.Pop(now, &delay);
+      if (pkt) continue;
+      if (delay <= 0) break;
+      now += delay;
+    }
+    auto burst_stats = jb.TakeStats();
+    ok &= Expect(burst_stats.popped == 6 && burst_stats.hold_max_ms <= 35.1,
+                 "low-latency burst hold_max_ms must stay within 35 ms ceiling");
+    ok &= Expect(burst_stats.hold_avg_ms > 0.0 &&
+                     burst_stats.hold_avg_ms <= burst_stats.hold_max_ms,
+                 "hold_avg_ms must be positive and <= hold_max_ms");
+
+    // Resume steady 10 ms stream for 500 ms: retained_gap_ms must decay to 0.
+    for (int i = 0; i < 50; ++i) {
+      now += 10'000;
+      jb.Insert(payload, sizeof(payload), seq++, ts, now);
+      ts += 480;
+      while (true) {
+        auto pkt = jb.Pop(now, &delay);
+        if (!pkt) break;
+      }
+    }
+    auto settled = jb.TakeStats();
+    ok &= Expect(settled.retained_gap_ms == 0.0,
+                 "low-latency retained_gap_ms must decay back to 0 within 500 ms");
+
+    // Sustained 40 ms arrival gaps converge smoothly up to max_retain_us (25 ms)
+    // and never exceed it.
+    for (int i = 0; i < 6; ++i) {
+      now += 40'000;
+      jb.Insert(payload, sizeof(payload), seq++, ts, now);
+      ts += 480;
+      (void)jb.Pop(now, &delay);
+    }
+    auto sustained = jb.TakeStats();
+    ok &= Expect(sustained.retained_gap_ms >= 20.0 &&
+                     sustained.retained_gap_ms <= 25.0,
+                 "sustained gaps in low-latency mode must converge within [20, 25] ms");
+  }
+
+  // 4. TakeStats() window reset, PLC counting, and mode revert to WAN.
+  {
+    AudioJitterBuffer jb;
+    jb.SetLowLatencyMode(true);
+    int64_t now = 8'000'000;
+    int64_t delay = 0;
+    jb.Insert(payload, sizeof(payload), 1, 480, now);
+    ok &= Expect(jb.Pop(now, &delay).has_value(), "seq 1 pops");
+
+    // Drop seq 2; insert seq 3 and wait for PLC.
+    now += 10'000;
+    jb.Insert(payload, sizeof(payload), 3, 1440, now);
+    ok &= Expect(!jb.Pop(now, &delay).has_value() && delay > 0,
+                 "missing seq 2 waits before PLC");
+    now += delay;
+    auto plc = jb.Pop(now, &delay);
+    ok &= Expect(plc.has_value() && plc->recovery && plc->sequence == 2,
+                 "missing seq 2 produces PLC frame");
+    auto real = jb.Pop(now + 10'000, &delay);
+    ok &= Expect(real.has_value() && !real->recovery && real->sequence == 3,
+                 "seq 3 pops after PLC");
+
+    auto first = jb.TakeStats();
+    ok &= Expect(first.popped == 3 && first.plc_frames == 1 &&
+                     first.discarded == 0 && first.low_latency_mode,
+                 "TakeStats must report popped=3, plc_frames=1, low_latency_mode=true");
+
+    // Second TakeStats() immediately resets windowed counters.
+    auto second = jb.TakeStats();
+    ok &= Expect(second.popped == 0 && second.plc_frames == 0 &&
+                     second.discarded == 0 && second.hold_avg_ms == 0.0 &&
+                     second.hold_max_ms == 0.0 &&
+                     second.arrival_gap_max_ms == 0.0 &&
+                     second.low_latency_mode,
+                 "TakeStats must reset windowed counters while preserving mode gauge");
+
+    jb.SetLowLatencyMode(false);
+    ok &= Expect(!jb.TakeStats().low_latency_mode,
+                 "SetLowLatencyMode(false) must revert low_latency_mode gauge");
+  }
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -888,6 +1208,8 @@ int main() {
   ok &= TestPacingControllerAimdState();
   ok &= TestPacingControllerFrameMicroPacing();
   ok &= TestCudaColorMetadataContract();
+  ok &= TestRtpSampleTimestampGeneratorSilenceReanchor();
+  ok &= TestAudioJitterBufferLowLatencyAndStats();
   if (ok) {
     std::cout << "ALL qos_low_latency_test checks passed.\n";
   }

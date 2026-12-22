@@ -85,6 +85,7 @@ constexpr size_t kHighDetailKeyFrameMaxBytes = 512 * 1024;
 // half-second window at 60 fps, far longer than any healthy decode.
 constexpr int kInputsWithoutDecodedOutput = 30;
 constexpr int64_t kDecodeStallRequestIntervalMs = 1000;
+constexpr int64_t kAudioJitterStatsLogIntervalUs = 5'000'000;
 
 int StartupMediaBitrate(FecMode mode, int64_t transport_bps) {
   FecProtectionConfig initial;
@@ -725,6 +726,17 @@ bool IceTransportController::IsLowLatencyDirectPath() const {
   return relay_path_state_.load(std::memory_order_acquire) == 0 &&
          rtt_ms > 0 && rtt_ms <= kLowLatencyDirectMaxRttMs &&
          !is_congested_.load(std::memory_order_acquire);
+}
+
+void IceTransportController::SyncAudioJitterBufferMode() {
+  const bool low_latency = IsLowLatencyDirectPath();
+  std::shared_lock lock(stream_receivers_mutex_);
+  for (const auto& [_, context] : stream_receivers_) {
+    if (context && context->type == StreamType::kAudio &&
+        context->audio_jitter_buffer) {
+      context->audio_jitter_buffer->SetLowLatencyMode(low_latency);
+    }
+  }
 }
 
 int64_t IceTransportController::DesktopFrameAdmissionQueueMs() const {
@@ -3119,6 +3131,7 @@ void IceTransportController::SetRelayPath(bool relay_path, int64_t rtt_ms,
                                           size_t network_overhead_bytes) {
   startup_rtt_ms_.store(std::clamp<int64_t>(rtt_ms, 0, 2000));
   relay_path_state_.store(relay_path ? 1 : 0, std::memory_order_release);
+  SyncAudioJitterBufferMode();
 
   // Queue the reset while holding the adapter lock, before any packet on the
   // new route can enqueue its sent/feedback notification to congestion control.
@@ -3560,9 +3573,11 @@ void IceTransportController::OnReceiveCompleteAudio(
 
 void IceTransportController::DrainAudio(
     const std::shared_ptr<StreamContext>& context) {
+  if (!context || !context->audio_jitter_buffer) return;
   // Filling a pending hole can wake us before its timer. Invalidate that
   // timer on this same serial queue so it cannot start another drain chain.
   const auto generation = ++context->audio_drain_generation;
+  context->audio_jitter_buffer->SetLowLatencyMode(IsLowLatencyDirectPath());
   // Destroy stops and joins this queue before releasing codecs or callbacks.
   const auto decoder = std::static_pointer_cast<AudioDecoder>(context->codec);
   const auto audio_receiver =
@@ -3577,11 +3592,33 @@ void IceTransportController::DrainAudio(
                         context->name.data(), context->name.size(), user_data_);
     }
   };
+  const auto maybe_log_audio_jitter_stats = [&context](int64_t now_us) {
+    if (context->last_audio_jitter_log_us == 0) {
+      context->last_audio_jitter_log_us = now_us;
+      return;
+    }
+    if (now_us - context->last_audio_jitter_log_us <
+        kAudioJitterStatsLogIntervalUs) {
+      return;
+    }
+    context->last_audio_jitter_log_us = now_us;
+    const auto stats = context->audio_jitter_buffer->TakeStats();
+    if (stats.popped > 0) {
+      LOG_INFO(
+          "Audio jitter stats: channel={} low_latency={} popped={} "
+          "hold_avg_ms={:.1f} hold_max_ms={:.1f} arrival_gap_max_ms={:.1f} "
+          "retained_gap_ms={:.1f} plc={} discarded={}",
+          context->name, stats.low_latency_mode, stats.popped,
+          stats.hold_avg_ms, stats.hold_max_ms, stats.arrival_gap_max_ms,
+          stats.retained_gap_ms, stats.plc_frames, stats.discarded);
+    }
+  };
   while (is_running_.load()) {
     int64_t delay_us;
     const int64_t now_us = clock_->CurrentTimeUs();
     auto packet = context->audio_jitter_buffer->Pop(now_us, &delay_us);
     if (!packet) {
+      maybe_log_audio_jitter_stats(now_us);
       if (delay_us > 0)
         task_queue_audio_->PostDelayedHighPrecisionTask(
             [this, context, generation] {
@@ -3602,6 +3639,7 @@ void IceTransportController::DrainAudio(
       decoder->DecodePacket(packet->payload.data(), packet->payload.size(),
                             packet->sequence, packet->timestamp, deliver);
     }
+    maybe_log_audio_jitter_stats(now_us);
   }
 }
 
@@ -4210,6 +4248,8 @@ int IceTransportController::ConfigureStreamCodecs(
           task_queue_audio_ = std::make_unique<TaskQueue>(
               "audio playout", TaskQueue::Precision::kHigh, true);
         context->audio_jitter_buffer = std::make_unique<AudioJitterBuffer>();
+        context->audio_jitter_buffer->SetLowLatencyMode(
+            IsLowLatencyDirectPath());
       }
       if (audio_receiver_init_first_time) {
         LOG_INFO("Create audio decoder [{}] finish",
@@ -4285,10 +4325,16 @@ void IceTransportController::OnTransportRtt(double rtt_ms) {
   if (ice_io_statistics_) ice_io_statistics_->RecordRtt(rtt_ms);
   const int64_t receiver_rtt_ms = std::llround(rtt_ms);
   if (receiver_rtt_ms > 0) startup_rtt_ms_.store(receiver_rtt_ms);
+  const bool low_latency_audio = IsLowLatencyDirectPath();
   std::shared_lock lock(stream_receivers_mutex_);
   for (const auto& [_, context] : stream_receivers_) {
-    if (context && context->type == StreamType::kVideo && context->transceiver)
+    if (!context) continue;
+    if (context->type == StreamType::kVideo && context->transceiver) {
       context->transceiver->OnRttUpdate(receiver_rtt_ms);
+    } else if (context->type == StreamType::kAudio &&
+               context->audio_jitter_buffer) {
+      context->audio_jitter_buffer->SetLowLatencyMode(low_latency_audio);
+    }
   }
 }
 
@@ -5557,6 +5603,7 @@ void IceTransportController::UpdateControlState() {
 void IceTransportController::UpdateCongestedState() {
   if (auto update = GetCongestedStateUpdate()) {
     is_congested_ = update.value();
+    SyncAudioJitterBufferMode();
     if (task_queue_pacer_ && paced_sender_) {
       task_queue_pacer_->PostTask([this, update]() mutable {
         paced_sender_->SetCongested(update.value());

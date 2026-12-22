@@ -32,6 +32,58 @@ class AudioJitterBuffer {
     bool reset = false;
   };
 
+  struct Stats {
+    uint64_t popped = 0;
+    double hold_avg_ms = 0.0;
+    double hold_max_ms = 0.0;
+    double arrival_gap_max_ms = 0.0;
+    double retained_gap_ms = 0.0;
+    uint64_t plc_frames = 0;
+    uint64_t discarded = 0;
+    bool low_latency_mode = false;
+  };
+
+  void SetLowLatencyMode(bool enabled) {
+    std::lock_guard lock(mutex_);
+    if (low_latency_mode_ == enabled) return;
+    low_latency_mode_ = enabled;
+    const auto& params = CurrentParamsLocked();
+    if (retained_gap_us_ > params.max_retain_us) {
+      retained_gap_us_ = params.max_retain_us;
+    }
+    while (packets_.size() > params.max_packets) {
+      DiscardOldest();
+    }
+  }
+
+  Stats TakeStats() {
+    std::lock_guard lock(mutex_);
+    Stats stats;
+    stats.popped = window_popped_;
+    stats.hold_avg_ms =
+        window_hold_count_ > 0
+            ? (static_cast<double>(window_hold_sum_us_) /
+               static_cast<double>(window_hold_count_)) /
+                  1000.0
+            : 0.0;
+    stats.hold_max_ms = static_cast<double>(window_hold_max_us_) / 1000.0;
+    stats.arrival_gap_max_ms =
+        static_cast<double>(window_arrival_gap_max_us_) / 1000.0;
+    stats.retained_gap_ms = static_cast<double>(retained_gap_us_) / 1000.0;
+    stats.plc_frames = window_plc_frames_;
+    stats.discarded = window_discarded_;
+    stats.low_latency_mode = low_latency_mode_;
+
+    window_popped_ = 0;
+    window_hold_count_ = 0;
+    window_hold_sum_us_ = 0;
+    window_hold_max_us_ = 0;
+    window_arrival_gap_max_us_ = 0;
+    window_plc_frames_ = 0;
+    window_discarded_ = 0;
+    return stats;
+  }
+
   // True transfers responsibility for scheduling the next drain to the
   // caller. An original or a redundant copy (positive RED distance) can
   // preempt a pending loss timer, but never the media playout clock.
@@ -46,6 +98,7 @@ class AudioJitterBuffer {
       next_sequence_.reset();
       next_timestamp_.reset();
       last_hole_.reset();
+      last_arrival_us_.reset();
       reorder_history_ = {};
       retained_gap_us_ = 0;
       hold_until_us_ = 0;
@@ -78,11 +131,18 @@ class AudioJitterBuffer {
         timestamp == *next_timestamp_ + distance * kFrameTicks) {
       ObserveReorder(now_us, expected_arrival_us_ + distance * kFrameUs);
     }
-    if (last_arrival_us_)
-      RememberGap(now_us, now_us - *last_arrival_us_ - kFrameUs);
+    if (last_arrival_us_) {
+      const int64_t arrival_gap_us = now_us - *last_arrival_us_;
+      if (arrival_gap_us > 0) {
+        window_arrival_gap_max_us_ =
+            std::max(window_arrival_gap_max_us_, arrival_gap_us);
+      }
+      RememberGap(now_us, arrival_gap_us - kFrameUs, /*from_reorder=*/false);
+    }
     last_arrival_us_ = now_us;
     packets_.insert(pos, Packet{sequence, timestamp, now_us, {data, data + size}});
-    if (packets_.size() > kMaxPackets) DiscardOldest();
+    const auto& params = CurrentParamsLocked();
+    while (packets_.size() > params.max_packets) DiscardOldest();
     if (scheduled_ && !(waiting_for_hole_ && distance == 0)) return false;
     waiting_for_hole_ = false;
     scheduled_ = true;
@@ -95,7 +155,12 @@ class AudioJitterBuffer {
     std::lock_guard lock(mutex_);
     *delay_us = 0;
     waiting_for_hole_ = false;
-    while (!packets_.empty() && now_us - packets_.front().arrival_us > kMaxAgeUs)
+    const auto& params = CurrentParamsLocked();
+    if (hold_until_us_ > now_us + params.jitter_memory_us) {
+      hold_until_us_ = now_us + params.jitter_memory_us;
+    }
+    while (!packets_.empty() &&
+           now_us - packets_.front().arrival_us > params.max_age_us)
       DiscardOldest();
     if (packets_.empty()) {
       scheduled_ = false;
@@ -131,22 +196,24 @@ class AudioJitterBuffer {
       }
       // Retain the delay already incurred by a burst while jitter persists.
       // An on-time stream, including its first packet, needs no prebuffer.
-      due = std::max(due, std::min(next_due_us_, head.arrival_us + kMaxHoldUs));
+      due = std::max(due, std::min(next_due_us_, head.arrival_us + params.max_hold_us));
     }
     if (due > now_us) {
       waiting_for_hole_ = continuous && missing;
       *delay_us = due - now_us;
       return std::nullopt;
     }
-    // Recover excess delay at 4% once arrivals settle past the short hold
-    // window, and decay remembered burst depth so isolated spikes release fast.
+    // Recover excess delay once arrivals settle past the jitter memory window,
+    // and decay remembered burst depth so isolated spikes release quickly.
     if (now_us >= hold_until_us_ && retained_gap_us_ > 0) {
-      retained_gap_us_ = std::max<int64_t>(0, retained_gap_us_ - kDecayStepUs);
+      retained_gap_us_ =
+          std::max<int64_t>(0, retained_gap_us_ - params.decay_step_us);
     }
-    const bool retain = now_us < hold_until_us_ &&
-                        due - head.arrival_us <=
-                            std::min(retained_gap_us_ + kReorderWaitUs, kMaxRetainUs);
-    next_due_us_ = due + kFrameUs - (retain ? 0 : kDecayStepUs);
+    const bool retain =
+        now_us < hold_until_us_ &&
+        due - head.arrival_us <=
+            std::min(retained_gap_us_ + kReorderWaitUs, params.max_retain_us);
+    next_due_us_ = due + kFrameUs - (retain ? 0 : params.decay_step_us);
     // Follow clock skew or a change of path at up to 0.5% per slot.
     expected_arrival_us_ = expected_us + kFrameUs + kFrameUs / 200;
     if (continuous && missing) {
@@ -157,6 +224,8 @@ class AudioJitterBuffer {
       last_hole_ = Hole{*next_sequence_, *next_timestamp_, expected_us};
       ++*next_sequence_;
       *next_timestamp_ += kFrameTicks;
+      ++window_popped_;
+      ++window_plc_frames_;
       return packet;
     }
     next_sequence_ = uint16_t(head.sequence + 1);
@@ -164,23 +233,51 @@ class AudioJitterBuffer {
     Packet packet = std::move(packets_.front());
     packet.reset = std::exchange(reset_, false);
     packets_.pop_front();
+    const int64_t hold_us = std::max<int64_t>(0, now_us - packet.arrival_us);
+    ++window_popped_;
+    ++window_hold_count_;
+    window_hold_sum_us_ += hold_us;
+    window_hold_max_us_ = std::max(window_hold_max_us_, hold_us);
     return packet;
   }
 
  private:
+  struct ModeParams {
+    int64_t max_hold_us;
+    int64_t max_retain_us;
+    int64_t jitter_memory_us;
+    int64_t decay_step_us;
+    int64_t max_age_us;
+    size_t max_packets;
+  };
+
   static constexpr int64_t kFrameUs = 10000;
   static constexpr uint32_t kFrameTicks = 480;
   static constexpr int64_t kReorderWaitUs = 5000;
   static constexpr int64_t kIdleResetUs = 1500000;
-  // Hold jitter headroom briefly after a burst, then drain smoothly at 4% so
-  // isolated OS/WASAPI scheduling spikes do not pin playout delay for seconds.
-  static constexpr int64_t kJitterMemoryUs = 800000;
-  static constexpr int64_t kDecayStepUs = kFrameUs / 25;  // 4% (400 us/frame).
-  static constexpr int64_t kMaxRetainUs = 80000;
-  static constexpr int64_t kMaxHoldUs = 100000;
   static constexpr uint16_t kMaxMissing = 10;
-  static constexpr int64_t kMaxAgeUs = 120000;
-  static constexpr size_t kMaxPackets = kMaxAgeUs / kFrameUs;
+
+  // Tight bounds for low-RTT direct LAN paths vs conservative WAN/relay bounds.
+  static constexpr ModeParams kLowLatencyParams{
+      35'000,   // max_hold_us
+      25'000,   // max_retain_us
+      250'000,  // jitter_memory_us
+      800,      // decay_step_us (8%)
+      60'000,   // max_age_us
+      6,        // max_packets
+  };
+  static constexpr ModeParams kDefaultParams{
+      80'000,   // max_hold_us
+      60'000,   // max_retain_us
+      600'000,  // jitter_memory_us
+      500,      // decay_step_us (5%)
+      100'000,  // max_age_us
+      10,       // max_packets
+  };
+
+  const ModeParams& CurrentParamsLocked() const {
+    return low_latency_mode_ ? kLowLatencyParams : kDefaultParams;
+  }
 
   struct Hole {
     uint16_t sequence;
@@ -196,30 +293,52 @@ class AudioJitterBuffer {
   std::array<ReorderWindow, 10> reorder_history_{};
   std::optional<Hole> last_hole_;
 
-  void RememberGap(int64_t now_us, int64_t gap_us) {
-    if (gap_us > kReorderWaitUs && gap_us < kMaxAgeUs &&
-        (now_us >= hold_until_us_ || gap_us >= retained_gap_us_)) {
-      retained_gap_us_ = gap_us;
-      hold_until_us_ = now_us + kJitterMemoryUs;
+  void RememberGap(int64_t now_us, int64_t gap_us, bool from_reorder = false) {
+    const auto& params = CurrentParamsLocked();
+    if (gap_us <= kReorderWaitUs || gap_us >= params.max_age_us) return;
+    const int64_t capped_gap = std::min(gap_us, params.max_retain_us);
+    if (now_us >= hold_until_us_) {
+      if (from_reorder || capped_gap <= retained_gap_us_) {
+        retained_gap_us_ = capped_gap;
+      } else {
+        // Damp single non-reorder arrival bursts so an isolated scheduling
+        // spike cannot immediately pin the buffer at its maximum watermark.
+        retained_gap_us_ =
+            retained_gap_us_ + (capped_gap - retained_gap_us_ + 1) / 2;
+      }
+      hold_until_us_ = now_us + params.jitter_memory_us;
+      return;
+    }
+    if (capped_gap >= retained_gap_us_) {
+      retained_gap_us_ =
+          from_reorder
+              ? capped_gap
+              : retained_gap_us_ + (capped_gap - retained_gap_us_ + 1) / 2;
+      hold_until_us_ = now_us + params.jitter_memory_us;
     }
   }
 
   void ObserveReorder(int64_t now_us, int64_t expected_us) {
+    const auto& params = CurrentParamsLocked();
     const int64_t gap = now_us - expected_us;
-    if (gap <= kFrameUs + kReorderWaitUs || gap >= kMaxAgeUs) return;
+    if (gap <= kFrameUs + kReorderWaitUs || gap >= params.max_age_us) return;
     const int64_t bucket = now_us / kReorderWindowUs;
-    auto& window = reorder_history_[bucket % reorder_history_.size()];
+    auto& window = reorder_history_[static_cast<size_t>(bucket) %
+                                    reorder_history_.size()];
     const int64_t start = bucket * kReorderWindowUs;
     if (start != window.start_us) window = {start, 0, 0};
     window.peak_us = std::max(window.peak_us, gap);
     ++window.events;
     const int64_t target = ReorderTargetUs(now_us);
-    if (target > 0) RememberGap(now_us, target - kReorderWaitUs);
+    if (target > 0) {
+      RememberGap(now_us, target - kReorderWaitUs, /*from_reorder=*/true);
+    }
   }
 
   // Use the second largest recent peak. Isolated outliers cannot raise
   // the target, and only frequent reordering justifies a longer wait.
   int64_t ReorderTargetUs(int64_t now_us) const {
+    const auto& params = CurrentParamsLocked();
     int64_t peak = 0, second = 0;
     int events = 0;
     for (const auto& window : reorder_history_) {
@@ -231,7 +350,9 @@ class AudioJitterBuffer {
       peak = std::max(peak, window.peak_us);
     }
     if (!second) return 0;
-    const int64_t limit = events >= 16 ? kMaxRetainUs : 22500;
+    const int64_t limit =
+        events >= 16 ? params.max_retain_us
+                     : std::min<int64_t>(22500, params.max_retain_us);
     return std::min(second + 1000, limit);
   }
 
@@ -245,6 +366,7 @@ class AudioJitterBuffer {
     next_timestamp_.reset();
     packets_.pop_front();
     reset_ = true;
+    ++window_discarded_;
   }
 
   std::mutex mutex_;
@@ -257,10 +379,18 @@ class AudioJitterBuffer {
   int64_t next_due_us_ = 0;
   int64_t expected_arrival_us_ = 0;
   bool reset_ = false;
+  bool low_latency_mode_ = false;
   int64_t red_wait_us_ = 0;
   int64_t red_until_us_ = 0;
   bool waiting_for_hole_ = false;
   bool scheduled_ = false;
+  uint64_t window_popped_ = 0;
+  uint64_t window_hold_count_ = 0;
+  int64_t window_hold_sum_us_ = 0;
+  int64_t window_hold_max_us_ = 0;
+  int64_t window_arrival_gap_max_us_ = 0;
+  uint64_t window_plc_frames_ = 0;
+  uint64_t window_discarded_ = 0;
 };
 
 }  // namespace minirtc

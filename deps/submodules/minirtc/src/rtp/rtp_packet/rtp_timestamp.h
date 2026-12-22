@@ -24,6 +24,18 @@ inline int64_t RtpTicksToMicroseconds(int64_t ticks, uint32_t clock_rate) {
              clock_rate;
 }
 
+inline uint64_t MicrosecondsToRtpTicks(int64_t elapsed_us,
+                                       uint32_t clock_rate) {
+  if (elapsed_us <= 0 || clock_rate == 0) {
+    return 0;
+  }
+  const uint64_t us = static_cast<uint64_t>(elapsed_us);
+  return (us / kRtpTimestampMicrosecondsPerSecond) * clock_rate +
+         ((us % kRtpTimestampMicrosecondsPerSecond) * clock_rate +
+          kRtpTimestampMicrosecondsPerSecond / 2) /
+             kRtpTimestampMicrosecondsPerSecond;
+}
+
 inline uint32_t ExtrapolateRtpTimestamp(uint32_t anchor_rtp_timestamp,
                                         int64_t anchor_time_us,
                                         int64_t target_time_us,
@@ -95,6 +107,13 @@ class RtpTimestampGenerator {
 // Generates RTP timestamps for sample-clocked media such as Opus. One sample
 // per channel advances the 48 kHz Opus RTP clock by one tick. The counter is
 // owned by one SSRC and intentionally wraps in uint32_t space.
+//
+// During continuous audio streaming, timestamps advance strictly by
+// samples_per_channel so small capture jitter or batched callbacks never
+// introduce RTP discontinuities. When silence gaps or capture stalls cause
+// capture_time_us to diverge significantly from the anchored media timeline,
+// sample_count_ advances by elapsed wall-clock ticks and re-anchors to
+// capture_time_us so RTCP Sender Reports stay aligned with the capture clock.
 class RtpSampleTimestampGenerator {
  public:
   struct TimestampSample {
@@ -108,26 +127,59 @@ class RtpSampleTimestampGenerator {
   TimestampSample NextTimestamp(uint32_t samples_per_channel,
                                 int64_t capture_time_us) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!first_capture_time_us_) {
-      first_capture_time_us_ = capture_time_us;
+    if (!anchor_capture_time_us_ || !last_capture_time_us_) {
+      anchor_capture_time_us_ = capture_time_us;
+      anchor_sample_count_ = sample_count_;
+      last_capture_time_us_ = capture_time_us;
+      const uint32_t timestamp =
+          base_timestamp_ + static_cast<uint32_t>(sample_count_);
+      sample_count_ += samples_per_channel;
+      return {timestamp, capture_time_us};
     }
 
+    const uint64_t elapsed_samples = sample_count_ - anchor_sample_count_;
+    const int64_t expected_media_time_us =
+        *anchor_capture_time_us_ +
+        RtpTicksToMicroseconds(static_cast<int64_t>(elapsed_samples),
+                               kOpusRtpClockRate);
+    const int64_t drift_us = capture_time_us - expected_media_time_us;
+    const bool discontinuity =
+        drift_us > kMaxForwardDriftUs || drift_us < -kMaxBackwardDriftUs;
+
+    int64_t media_time_us = expected_media_time_us;
+    if (discontinuity) {
+      const int64_t elapsed_since_anchor_us =
+          capture_time_us - *anchor_capture_time_us_;
+      if (elapsed_since_anchor_us > 0) {
+        const uint64_t target_sample_count =
+            anchor_sample_count_ +
+            MicrosecondsToRtpTicks(elapsed_since_anchor_us, kOpusRtpClockRate);
+        if (target_sample_count > sample_count_) {
+          sample_count_ = target_sample_count;
+        }
+      }
+      anchor_capture_time_us_ = capture_time_us;
+      anchor_sample_count_ = sample_count_;
+      media_time_us = capture_time_us;
+    }
+
+    last_capture_time_us_ = capture_time_us;
     const uint32_t timestamp =
         base_timestamp_ + static_cast<uint32_t>(sample_count_);
-    const int64_t media_time_us =
-        *first_capture_time_us_ +
-        RtpTicksToMicroseconds(static_cast<int64_t>(sample_count_),
-                              kOpusRtpClockRate);
     sample_count_ += samples_per_channel;
     return {timestamp, media_time_us};
   }
 
  private:
   static constexpr uint32_t kOpusRtpClockRate = 48'000;
+  static constexpr int64_t kMaxForwardDriftUs = 40'000;
+  static constexpr int64_t kMaxBackwardDriftUs = 120'000;
 
   const uint32_t base_timestamp_;
   uint64_t sample_count_ = 0;
-  std::optional<int64_t> first_capture_time_us_;
+  std::optional<int64_t> anchor_capture_time_us_;
+  uint64_t anchor_sample_count_ = 0;
+  std::optional<int64_t> last_capture_time_us_;
   std::mutex mutex_;
 };
 

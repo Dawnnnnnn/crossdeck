@@ -202,6 +202,7 @@ class IceTransportController
   void UpdateTransportOverhead();
   void UpdateVideoMaxPayloadSize();
   bool IsLowLatencyDirectPath() const;
+  void SyncAudioJitterBufferMode();
   int64_t DesktopFrameAdmissionQueueMs() const;
   int64_t DesktopPacerQueueLimitMs() const;
   int EffectiveMaxQueuedDecodes() const;
@@ -283,6 +284,7 @@ class IceTransportController
     MiniRtcAudioContentType audio_content_type = MiniRtcAudioContentTypeSpeech;
     std::unique_ptr<AudioJitterBuffer> audio_jitter_buffer;
     uint64_t audio_drain_generation = 0;  // Audio queue only.
+    int64_t last_audio_jitter_log_us = 0;  // Audio queue only.
     std::atomic<int64_t> audio_red_until_ms{0};
     std::atomic<int> audio_red_distance{1};
 
