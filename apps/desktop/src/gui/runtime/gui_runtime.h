@@ -133,9 +133,22 @@ class GuiRuntime : protected gui_detail::GuiState {
   bool UpdateExtendedDisplayLayout(const std::string& remote_id,
                                    ExtendedDisplayPlacement placement,
                                    int width, int height, int refresh_rate,
-                                   bool allow_input, int dpi_percent = 0);
+                                   bool allow_input, int dpi_percent = 0,
+                                   bool has_custom_position = false,
+                                   int custom_left = 0, int custom_top = 0);
+  bool SetExtendedDisplayAllowInput(const std::string& remote_id,
+                                    bool allow_input);
+  bool SetExtendedDisplayPlacement(const std::string& remote_id,
+                                   ExtendedDisplayPlacement placement,
+                                   bool clear_custom_position = true);
+  bool SetExtendedDisplayDpiPercent(const std::string& remote_id,
+                                    int dpi_percent);
+  bool SetExtendedDisplayCustomPosition(const std::string& remote_id,
+                                        int custom_left, int custom_top);
   bool RequestExtendedDisplayDriverInstall(const std::string& remote_id);
   bool StopExtendedDisplay(const std::string& remote_id);
+  bool GetCurrentExtendedDisplayStatus(
+      const std::string& remote_id, ExtendedDisplayStatus* out_status) const;
   ExtendedDisplayClientSnapshot GetExtendedDisplaySnapshot(
       const std::string& remote_id) const;
   void SetExtendedDisplayStatusCallback(

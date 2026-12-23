@@ -44,8 +44,15 @@ float WindowScale(HWND window) {
   return std::max(1u, GetDpiForWindow(window)) / 96.0f;
 }
 
+bool PointerBelongsToWindow(HWND window, POINT point) {
+  if (!window) return false;
+  HWND hit = WindowFromPoint(point);
+  return hit != nullptr &&
+         (hit == window || GetAncestor(hit, GA_ROOT) == window);
+}
+
 bool IsUnderPointer(HWND window, POINT& point) {
-  return GetCursorPos(&point) && WindowFromPoint(point) == window &&
+  return GetCursorPos(&point) && PointerBelongsToWindow(window, point) &&
          ScreenToClient(window, &point);
 }
 
@@ -60,7 +67,7 @@ bool OwnsPointer(HWND window, const CursorState& state) {
 void RestorePointer(HWND window, HCURSOR previous) {
   if (!previous || GetCursor() != previous) return;
   POINT point;
-  if (!GetCursorPos(&point) || WindowFromPoint(point) != window) return;
+  if (!GetCursorPos(&point) || !PointerBelongsToWindow(window, point)) return;
   const auto hit = SendMessageW(window, WM_NCHITTEST, 0, MAKELPARAM(point.x, point.y));
   // Reuse Winit's selection in the client and Win32's resize cursors on the border.
   SendMessageW(window, WM_SETCURSOR, reinterpret_cast<WPARAM>(window),

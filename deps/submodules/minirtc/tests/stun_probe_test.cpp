@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "ice_agent.h"
 #include "stun_probe.h"
 
 namespace {
@@ -1893,6 +1894,164 @@ void TestProbeStunConcurrentMultiPortEcmpDiscovery() {
   std::cout << "[PASS] TestProbeStunConcurrentMultiPortEcmpDiscovery\n";
 }
 
+void TestCrossSocketGuardConeProtectionAndTransientUdpBlocked() {
+  // 1. Bug 2: ShouldPromoteCrossSocketLinear permits genuine linear symmetric
+  //    NATs (including single-STUN and 1 moderate background spike) while
+  //    blocking false promotion on multi-egress / irregular / random NATs.
+  {
+    CrossSocketStepResult linear_ok;
+    linear_ok.confirmed = true;
+    linear_ok.linear = true;
+    linear_ok.port_step = 2;
+    linear_ok.port_jitter = 0;
+    linear_ok.port_preserving = false;
+    linear_ok.samples = {{"203.0.113.20", 40000},
+                         {"203.0.113.20", 40002},
+                         {"203.0.113.20", 40004},
+                         {"203.0.113.20", 40006}};
+
+    ConcurrentStunProbeResult conc_single;
+    conc_single.udp_reachable = true;
+    conc_single.best_mapped = {"203.0.113.20", 39998};
+    StunServerObservation o1;
+    o1.mapped = {"203.0.113.20", 39998};
+    conc_single.observations.push_back(o1);
+
+    PunchMappingSnapshot single_snap;
+    single_snap.socket = 1;
+    single_snap.generation = 1;
+    single_snap.local_ip = "10.0.0.10";
+    single_snap.local_port = 51000;
+    single_snap.addr_family = 4;
+    single_snap.samples.push_back(
+        {1, 1, "192.0.2.1", "203.0.113.20", 3478, 39998, 1000, 1});
+
+    assert(IceAgent::ShouldPromoteCrossSocketLinear(
+        linear_ok, /*single_stun=*/true, &conc_single, single_snap));
+
+    // Genuine linear NAT with 1 moderate same-sign spike (+58) still passes.
+    CrossSocketStepResult linear_spike = linear_ok;
+    linear_spike.samples = {{"203.0.113.20", 40000},
+                            {"203.0.113.20", 40002},
+                            {"203.0.113.20", 40060},
+                            {"203.0.113.20", 40062}};
+    assert(IceAgent::ShouldPromoteCrossSocketLinear(
+        linear_spike, false, &conc_single, single_snap));
+
+    // Multi-egress live conc.extra_ips blocks false linear promotion.
+    ConcurrentStunProbeResult conc_ecmp = conc_single;
+    conc_ecmp.extra_ips.push_back("198.51.100.26");
+    assert(!IceAgent::ShouldPromoteCrossSocketLinear(
+        linear_ok, false, &conc_ecmp, single_snap));
+
+    // Cached multi-egress gateway blocks false promotion even when live probe
+    // had packet drops (conc.extra_ips empty).
+    NatGatewayProfile ecmp_profile;
+    ecmp_profile.preferred_local_ip = "10.0.0.10";
+    ecmp_profile.known_egress_ips = {"203.0.113.20", "198.51.100.26"};
+    assert(!IceAgent::ShouldPromoteCrossSocketLinear(
+        linear_ok, true, &conc_single, single_snap, ecmp_profile));
+
+    // Cached random-symmetric rejects noisy jitter > 0 fit.
+    NatGatewayProfile random_profile;
+    random_profile.preferred_local_ip = "10.0.0.10";
+    random_profile.nat_type = "random-symmetric";
+    CrossSocketStepResult noisy_step = linear_ok;
+    noisy_step.port_jitter = 1;
+    assert(!IceAgent::ShouldPromoteCrossSocketLinear(
+        noisy_step, false, &conc_single, single_snap, random_profile));
+
+    // Accidental 2-of-3 match with huge random outlier in step_res.samples.
+    CrossSocketStepResult accidental_2of3 = linear_ok;
+    accidental_2of3.port_jitter = 1;
+    accidental_2of3.samples = {{"203.0.113.20", 40000},
+                               {"203.0.113.20", 40002},
+                               {"203.0.113.20", 40003},
+                               {"203.0.113.20", 18421}};
+    assert(!IceAgent::ShouldPromoteCrossSocketLinear(
+        accidental_2of3, true, &conc_single, single_snap));
+
+    // Same-socket same-IP large port jump contradicts small linear step.
+    PunchMappingSnapshot irregular_snap = single_snap;
+    irregular_snap.samples.push_back(
+        {1, 1, "192.0.2.2", "203.0.113.20", 3478, 54123, 1100, 2});
+    assert(!IceAgent::ShouldPromoteCrossSocketLinear(
+        linear_ok, false, &conc_single, irregular_snap));
+  }
+
+  // 2. Bug 4: IsConfirmedStableConeSnapshot protects verified real libnice
+  //    Cone NAT snapshots from ephemeral probe port clobbering / linear
+  //    reclassification while still allowing refresh on actual WAN IP change.
+  {
+    PunchMappingSnapshot cone_snap;
+    cone_snap.socket = 7;
+    cone_snap.generation = 1;
+    cone_snap.local_ip = "192.168.0.104";
+    cone_snap.local_port = 64122;
+    cone_snap.addr_family = 4;
+    cone_snap.samples.push_back(
+        {7, 1, "192.0.2.1", "198.51.100.151", 3478, 24518, 1000, 1});
+    cone_snap.samples.push_back(
+        {7, 1, "192.0.2.2", "198.51.100.151", 3478, 24518, 1050, 2});
+
+    assert(IceAgent::IsConfirmedStableConeSnapshot(cone_snap, "198.51.100.151"));
+    // WAN IP changed (roam/rebind) -> returns false so snapshot refreshes.
+    assert(!IceAgent::IsConfirmedStableConeSnapshot(cone_snap, "198.51.100.200"));
+    // Cross-socket linear promotion MUST be rejected on confirmed Cone NAT.
+    CrossSocketStepResult cone_seq_step;
+    cone_seq_step.confirmed = true;
+    cone_seq_step.linear = true;
+    cone_seq_step.port_step = 1;
+    cone_seq_step.port_preserving = false;
+    cone_seq_step.samples = {{"198.51.100.151", 24542},
+                             {"198.51.100.151", 24543},
+                             {"198.51.100.151", 24544},
+                             {"198.51.100.151", 24545}};
+    assert(!IceAgent::ShouldPromoteCrossSocketLinear(
+        cone_seq_step, false, nullptr, cone_snap));
+
+    // Symmetric snapshot is not Cone.
+    PunchMappingSnapshot sym_snap = cone_snap;
+    sym_snap.samples[1].mapped_port = 48122;
+    assert(!IceAgent::IsConfirmedStableConeSnapshot(sym_snap, "198.51.100.151"));
+  }
+
+  // 3. Bug 5: Transient aux STUN timeout must NOT mark local_udp_blocked when
+  //    real libnice UDP STUN samples are already present, while true UDP block
+  //    (no live samples, only synthetic/expired or empty) still marks blocked.
+  {
+    const int64_t now_mono = 100000;
+    std::map<std::string, PunchMappingSnapshot> snaps;
+    assert(!IceAgent::HasFreshLibniceUdpStunSample(snaps, now_mono, 60000));
+    assert(IceAgent::ShouldMarkLocalUdpBlocked(false, false));
+
+    // Synthetic / portmap snapshots do not prove libnice UDP STUN works.
+    PunchMappingSnapshot synth;
+    synth.addr_family = 4;
+    synth.samples.push_back(
+        {1, 1, "192.0.2.1", "198.51.100.1", 3478, 50000, now_mono - 100, 1});
+    snaps["nic/192.168.0.104:64122"] = synth;
+    snaps["portmap/192.168.0.104:64122"] = synth;
+    assert(!IceAgent::HasFreshLibniceUdpStunSample(snaps, now_mono, 60000));
+
+    // Expired real snapshot (> 60s) does not count as fresh.
+    PunchMappingSnapshot expired_real = synth;
+    expired_real.samples[0].received_ms = now_mono - 70000;
+    snaps["1/1/192.168.0.104:64122"] = expired_real;
+    assert(!IceAgent::HasFreshLibniceUdpStunSample(snaps, now_mono, 60000));
+
+    // Fresh real libnice UDP STUN sample suppresses false local_udp_blocked.
+    snaps["1/1/192.168.0.104:64122"].samples[0].received_ms = now_mono - 500;
+    const bool has_fresh =
+        IceAgent::HasFreshLibniceUdpStunSample(snaps, now_mono, 60000);
+    assert(has_fresh);
+    assert(!IceAgent::ShouldMarkLocalUdpBlocked(false, has_fresh));
+    assert(!IceAgent::ShouldMarkLocalUdpBlocked(true, false));
+  }
+
+  std::cout << "[PASS] TestCrossSocketGuardConeProtectionAndTransientUdpBlocked\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1908,6 +2067,7 @@ int main() {
   TestComputeNatDepthFromHops();
   TestDnsPoisoningAndEcmp16Pool();
   TestProbeStunConcurrentMultiPortEcmpDiscovery();
+  TestCrossSocketGuardConeProtectionAndTransientUdpBlocked();
   std::cout << "ALL STUN PROBE TESTS PASSED!\n";
   return 0;
 }

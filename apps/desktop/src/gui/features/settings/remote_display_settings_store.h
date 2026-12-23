@@ -27,6 +27,34 @@ struct ToolbarPreferences {
   std::optional<bool> auto_match_resolution;
 };
 
+struct ExtendedDisplayPreferences {
+  bool has_saved = false;
+  ExtendedDisplayPlacement placement = ExtendedDisplayPlacement::right;
+  int width = 0;   // 0 means match local display
+  int height = 0;  // 0 means match local display
+  int refresh_rate = kDefaultExtendedDisplayRefreshRate;
+  int dpi_percent = 0;  // 0 means follow host system default
+  bool allow_input = true;
+  bool use_custom_resolution = false;
+  bool has_custom_position = false;
+  int custom_left = 0;
+  int custom_top = 0;
+
+  bool operator==(const ExtendedDisplayPreferences &other) const noexcept {
+    return has_saved == other.has_saved && placement == other.placement &&
+           width == other.width && height == other.height &&
+           refresh_rate == other.refresh_rate &&
+           dpi_percent == other.dpi_percent &&
+           allow_input == other.allow_input &&
+           use_custom_resolution == other.use_custom_resolution &&
+           has_custom_position == other.has_custom_position &&
+           custom_left == other.custom_left && custom_top == other.custom_top;
+  }
+  bool operator!=(const ExtendedDisplayPreferences &other) const noexcept {
+    return !(*this == other);
+  }
+};
+
 class RemoteDisplaySettingsStore {
 public:
   bool Load(const std::filesystem::path &path);
@@ -47,18 +75,27 @@ public:
   std::optional<bool> GetAutoMatchResolution(const std::string &device) const;
   bool RememberAutoMatchResolution(const std::string &device, bool enabled);
 
+  ExtendedDisplayPreferences GetExtendedDisplayPreferences(
+      const std::string &device) const;
+  bool SaveExtendedDisplayPreferences(
+      const std::string &device,
+      const ExtendedDisplayPreferences &preferences);
+
 private:
   using Resolutions = std::map<std::string, std::vector<DisplayResolutionPreference>>;
   using VideoPreferences = std::map<std::string, VideoSettings>;
   using Toolbars = std::map<std::string, ToolbarPreferences>;
+  using ExtendedDisplays = std::map<std::string, ExtendedDisplayPreferences>;
   bool Save(const Resolutions &resolutions, const VideoPreferences &video,
-            const Toolbars &toolbars) const;
+            const Toolbars &toolbars,
+            const ExtendedDisplays &extended_displays) const;
 
   mutable std::mutex mutex_;
   std::filesystem::path path_;
   Resolutions resolutions_;
   VideoPreferences video_;
   Toolbars toolbars_;
+  ExtendedDisplays extended_displays_;
 };
 
 } // namespace crossdesk

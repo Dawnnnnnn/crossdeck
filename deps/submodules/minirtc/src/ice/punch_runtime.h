@@ -131,6 +131,11 @@ class PunchRuntime {
   uint32_t probes_rx() const { return probes_rx_; }
   uint32_t promoted() const { return promoted_; }
   int64_t started_at_ms() const { return started_at_ms_; }
+  PunchStrategy strategy() const { return strategy_; }
+  bool in_linear_phase() const { return in_linear_phase_; }
+  int64_t epoch_started_ms() const { return epoch_started_ms_; }
+  uint32_t anchor_waves_completed() const { return anchor_waves_completed_; }
+  size_t v2_cursor() const { return v2_cursor_; }
   bool ObserveRemotePrflxIp(const std::string& ip);
 
   // Pure scheduling & guard helpers used by PunchRuntime and covered directly
@@ -162,6 +167,9 @@ class PunchRuntime {
                                              PunchStrategy strategy,
                                              uint32_t epochs_spent_on_pair,
                                              bool is_preferred_nic);
+  static bool IsSymmetricPreferredPair0(
+      const std::vector<RankedPunchPair>& ranked);
+  static PunchStrategy FallbackStrategyAfterLinear(PunchStrategy current);
 
  private:
   void InitNegotiation();

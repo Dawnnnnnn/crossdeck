@@ -10,7 +10,57 @@
 namespace crossdesk {
 namespace {
 constexpr std::uintmax_t kMaxStoreBytes = 8 * 1024 * 1024;
+
+bool ReadBoundedInt(const nlohmann::json &object, const char *key,
+                    int64_t min_val, int64_t max_val, int *out) {
+  if (out == nullptr) return false;
+  const auto it = object.find(key);
+  if (it == object.end() || !it->is_number_integer()) return false;
+  if (it->is_number_unsigned() &&
+      it->get<uint64_t>() > static_cast<uint64_t>(max_val)) {
+    return false;
+  }
+  const int64_t value = it->get<int64_t>();
+  if (value < min_val || value > max_val) return false;
+  *out = static_cast<int>(value);
+  return true;
 }
+
+ExtendedDisplayPreferences SanitizeExtendedDisplayPreferences(
+    const ExtendedDisplayPreferences &input) {
+  ExtendedDisplayPreferences out{};
+  out.has_saved = true;
+  out.placement = ValidExtendedDisplayPlacement(
+                      static_cast<int64_t>(input.placement))
+                      ? input.placement
+                      : ExtendedDisplayPlacement::right;
+  if (input.width > 0 && input.height > 0) {
+    NormalizeExtendedDisplayResolution(input.width, input.height, &out.width,
+                                       &out.height);
+    out.use_custom_resolution = input.use_custom_resolution;
+  } else {
+    out.width = 0;
+    out.height = 0;
+    out.use_custom_resolution = false;
+  }
+  out.refresh_rate = NormalizeExtendedDisplayRefreshRate(input.refresh_rate);
+  out.dpi_percent = NormalizeExtendedDisplayDpiPercent(input.dpi_percent);
+  out.allow_input = input.allow_input;
+  if (input.has_custom_position &&
+      ValidExtendedDisplayCustomCoord(input.custom_left) &&
+      ValidExtendedDisplayCustomCoord(input.custom_top)) {
+    out.has_custom_position = true;
+    out.custom_left = input.custom_left;
+    out.custom_top = input.custom_top;
+  } else {
+    out.has_custom_position = false;
+    out.custom_left = 0;
+    out.custom_top = 0;
+  }
+  return out;
+}
+
+}  // namespace
 
 bool RemoteDisplaySettingsStore::Load(const std::filesystem::path &path) {
   std::lock_guard lock(mutex_);
@@ -18,6 +68,7 @@ bool RemoteDisplaySettingsStore::Load(const std::filesystem::path &path) {
   resolutions_.clear();
   video_.clear();
   toolbars_.clear();
+  extended_displays_.clear();
   try {
     if (!std::filesystem::exists(path_)) return true;
     if (std::filesystem::file_size(path_) > kMaxStoreBytes) return false;
@@ -76,6 +127,78 @@ bool RemoteDisplaySettingsStore::Load(const std::filesystem::path &path) {
         }
       }
     }
+    const auto ext_displays = json.find("extended_display");
+    if (ext_displays != json.end() && ext_displays->is_object()) {
+      for (const auto &[device, value] : ext_displays->items()) {
+        if (device.empty() || !value.is_object()) continue;
+        ExtendedDisplayPreferences parsed{};
+        if (const auto it = value.find("placement"); it != value.end()) {
+          if (it->is_string()) {
+            ExtendedDisplayPlacement pl = ExtendedDisplayPlacement::right;
+            if (ParseExtendedDisplayPlacement(
+                    it->get_ref<const std::string &>(), &pl)) {
+              parsed.placement = pl;
+            }
+          } else {
+            int pl_num = 0;
+            if (ReadBoundedInt(
+                    value, "placement",
+                    static_cast<int64_t>(ExtendedDisplayPlacement::left),
+                    static_cast<int64_t>(ExtendedDisplayPlacement::bottom),
+                    &pl_num)) {
+              parsed.placement = static_cast<ExtendedDisplayPlacement>(pl_num);
+            }
+          }
+        }
+        int parsed_w = 0;
+        int parsed_h = 0;
+        if (ReadBoundedInt(value, "width", 0, kMaxExtendedDisplayWidth,
+                           &parsed_w) &&
+            ReadBoundedInt(value, "height", 0, kMaxExtendedDisplayHeight,
+                           &parsed_h) &&
+            parsed_w > 0 && parsed_h > 0) {
+          parsed.width = parsed_w;
+          parsed.height = parsed_h;
+        }
+        int parsed_hz = kDefaultExtendedDisplayRefreshRate;
+        if (ReadBoundedInt(value, "refresh_rate", 0, 240, &parsed_hz)) {
+          parsed.refresh_rate = parsed_hz;
+        }
+        int parsed_dpi = 0;
+        if (ReadBoundedInt(value, "dpi_percent", 0,
+                           kMaxExtendedDisplayDpiPercent, &parsed_dpi)) {
+          parsed.dpi_percent = parsed_dpi;
+        }
+        if (const auto it = value.find("allow_input");
+            it != value.end() && it->is_boolean()) {
+          parsed.allow_input = it->get<bool>();
+        }
+        if (const auto it = value.find("use_custom_resolution");
+            it != value.end() && it->is_boolean()) {
+          parsed.use_custom_resolution = it->get<bool>();
+        }
+        bool allow_custom_pos = true;
+        if (const auto it = value.find("has_custom_position");
+            it != value.end()) {
+          allow_custom_pos = it->is_boolean() && it->get<bool>();
+        }
+        int parsed_left = 0;
+        int parsed_top = 0;
+        if (allow_custom_pos &&
+            ReadBoundedInt(value, "custom_left",
+                           kMinExtendedDisplayCustomCoord,
+                           kMaxExtendedDisplayCustomCoord, &parsed_left) &&
+            ReadBoundedInt(value, "custom_top",
+                           kMinExtendedDisplayCustomCoord,
+                           kMaxExtendedDisplayCustomCoord, &parsed_top)) {
+          parsed.has_custom_position = true;
+          parsed.custom_left = parsed_left;
+          parsed.custom_top = parsed_top;
+        }
+        extended_displays_.emplace(device,
+                                   SanitizeExtendedDisplayPreferences(parsed));
+      }
+    }
     return true;
   } catch (const std::exception &) {
     return false;
@@ -108,7 +231,7 @@ bool RemoteDisplaySettingsStore::RememberResolution(
       preferences.erase(preferences.begin());
     preferences.push_back(preference);
   }
-  if (!Save(updated, video_, toolbars_)) return false;
+  if (!Save(updated, video_, toolbars_, extended_displays_)) return false;
   resolutions_ = std::move(updated);
   return true;
 }
@@ -135,7 +258,7 @@ bool RemoteDisplaySettingsStore::RememberVideoSettings(
   sanitized.frame_rate = settings.frame_rate;
   sanitized.preference = settings.preference;
   updated[device] = sanitized;
-  if (!Save(resolutions_, updated, toolbars_)) return false;
+  if (!Save(resolutions_, updated, toolbars_, extended_displays_)) return false;
   video_ = std::move(updated);
   return true;
 }
@@ -156,7 +279,7 @@ bool RemoteDisplaySettingsStore::RememberToolbarSetting(
   if (it != toolbars_.end() && it->second.*setting == enabled) return true;
   auto updated = toolbars_;
   updated[device].*setting = enabled;
-  if (!Save(resolutions_, video_, updated)) return false;
+  if (!Save(resolutions_, video_, updated, extended_displays_)) return false;
   toolbars_ = std::move(updated);
   return true;
 }
@@ -185,7 +308,7 @@ bool RemoteDisplaySettingsStore::RememberTrueColor444(
   if (enabled) {
     updated[device].hdr_10bit = false;
   }
-  if (!Save(resolutions_, video_, updated)) return false;
+  if (!Save(resolutions_, video_, updated, extended_displays_)) return false;
   toolbars_ = std::move(updated);
   return true;
 }
@@ -215,7 +338,7 @@ bool RemoteDisplaySettingsStore::RememberHdr10Bit(
   if (enabled) {
     updated[device].true_color_444 = false;
   }
-  if (!Save(resolutions_, video_, updated)) return false;
+  if (!Save(resolutions_, video_, updated, extended_displays_)) return false;
   toolbars_ = std::move(updated);
   return true;
 }
@@ -236,14 +359,39 @@ bool RemoteDisplaySettingsStore::RememberAutoMatchResolution(
     return true;
   auto updated = toolbars_;
   updated[device].auto_match_resolution = enabled;
-  if (!Save(resolutions_, video_, updated)) return false;
+  if (!Save(resolutions_, video_, updated, extended_displays_)) return false;
   toolbars_ = std::move(updated);
   return true;
 }
 
-bool RemoteDisplaySettingsStore::Save(const Resolutions &resolutions,
-                                      const VideoPreferences &video,
-                                      const Toolbars &toolbars) const {
+ExtendedDisplayPreferences
+RemoteDisplaySettingsStore::GetExtendedDisplayPreferences(
+    const std::string &device) const {
+  std::lock_guard lock(mutex_);
+  const auto it = extended_displays_.find(device);
+  return it == extended_displays_.end() ? ExtendedDisplayPreferences{}
+                                        : it->second;
+}
+
+bool RemoteDisplaySettingsStore::SaveExtendedDisplayPreferences(
+    const std::string &device, const ExtendedDisplayPreferences &preferences) {
+  if (device.empty()) return false;
+  const ExtendedDisplayPreferences sanitized =
+      SanitizeExtendedDisplayPreferences(preferences);
+  std::lock_guard lock(mutex_);
+  const auto it = extended_displays_.find(device);
+  if (it != extended_displays_.end() && it->second == sanitized) return true;
+  auto updated = extended_displays_;
+  updated[device] = sanitized;
+  if (!Save(resolutions_, video_, toolbars_, updated)) return false;
+  extended_displays_ = std::move(updated);
+  return true;
+}
+
+bool RemoteDisplaySettingsStore::Save(
+    const Resolutions &resolutions, const VideoPreferences &video,
+    const Toolbars &toolbars,
+    const ExtendedDisplays &extended_displays) const {
   if (path_.empty()) return false;
   try {
     nlohmann::json json{{"version", 1}, {"devices", nlohmann::json::object()}};
@@ -267,6 +415,22 @@ bool RemoteDisplaySettingsStore::Save(const Resolutions &resolutions,
         entry["auto_match_resolution"] = *saved.auto_match_resolution;
       }
       json["toolbar"][id] = std::move(entry);
+    }
+    for (const auto &[id, saved] : extended_displays) {
+      nlohmann::json entry{
+          {"placement", ExtendedDisplayPlacementName(saved.placement)},
+          {"width", saved.width},
+          {"height", saved.height},
+          {"refresh_rate", saved.refresh_rate},
+          {"dpi_percent", saved.dpi_percent},
+          {"allow_input", saved.allow_input},
+          {"use_custom_resolution", saved.use_custom_resolution}};
+      if (saved.has_custom_position) {
+        entry["has_custom_position"] = true;
+        entry["custom_left"] = saved.custom_left;
+        entry["custom_top"] = saved.custom_top;
+      }
+      json["extended_display"][id] = std::move(entry);
     }
     const auto text = json.dump(2);
     if (text.size() > kMaxStoreBytes) return false;

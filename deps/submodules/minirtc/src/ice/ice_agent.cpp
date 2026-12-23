@@ -1604,8 +1604,17 @@ void IceAgent::OnStunMappingStatic(NiceAgent*, NiceCandidate* sample,
         self->ipv6_stun_verified_.store(true, std::memory_order_release);
         SetSnapshotIpv6Verified(snapshot, true);
       } else if (snapshot.addr_family == 4) {
-        self->local_udp_blocked_.store(false, std::memory_order_release);
+        const bool was_blocked =
+            self->local_udp_blocked_.exchange(false, std::memory_order_acq_rel);
         self->aux_udp_stun_ok_.store(true, std::memory_order_release);
+        self->udp_stun_confirmed_.store(true, std::memory_order_release);
+        if (was_blocked) {
+          self->DispatchIceCallback([self] {
+            if (!self->destroyed_ && self->punch_runtime_) {
+              self->punch_runtime_->SetLocalUdpBlocked(false);
+            }
+          });
+        }
         const uint16_t mport = nice_address_get_port(&sample->addr);
         if (mapped[0] != '\0' && mport != 0) {
           self->last_known_ext_by_ip_[base] = {mapped, mport};
@@ -1637,7 +1646,8 @@ void IceAgent::OnStunMappingStatic(NiceAgent*, NiceCandidate* sample,
     // to prevent transient STUN hiccups from dropping valid public endpoints.
     const int64_t now_ms = g_get_monotonic_time() / 1000;
     const uint16_t mapped_port = nice_address_get_port(&sample->addr);
-    self->endpoint_tracker_.Update({{mapped, mapped_port, "stun"}}, now_ms);
+    self->endpoint_tracker_.Update(
+        {{mapped, mapped_port, std::string("stun:") + base}}, now_ms);
     // Static port-forward heuristic: when behind Hard NAT with an
     // explicitly pinned local UDP port, advertise STUN_IP:local_port as a
     // static port-forward candidate for immediate manual-forwarding hits.
@@ -3521,10 +3531,30 @@ void IceAgent::TriggerFreshStunAndRepunch(const std::string& reason,
                     reinterpret_cast<GDestroyNotify>(nice_candidate_free));
 
   auto udp_servers = udp_stun_endpoints_;
+  std::optional<NatGatewayProfile> cached_profile_copy;
   {
     std::lock_guard<std::mutex> lock(nat_profile_mutex_);
     if (cached_nat_profile_) {
+      cached_profile_copy = cached_nat_profile_;
       udp_servers = PrioritizeStunByProfile(udp_servers, cached_nat_profile_);
+    }
+  }
+
+  // Snapshot already-confirmed real libnice Cone NAT mapped IPs before running
+  // background probes so healthy Cone NICs skip redundant cross-socket probes.
+  std::map<std::string, std::string> pre_confirmed_cone_ip_by_local;
+  {
+    std::lock_guard<std::mutex> lock(nat_mutex_);
+    for (const auto& [k, snap] : punch_snapshots_) {
+      if (snap.addr_family != 4 || snap.samples.empty()) continue;
+      const bool is_synth = k.rfind("portmap/", 0) == 0 ||
+                            k.rfind("nic/", 0) == 0 ||
+                            k.rfind("fresh/", 0) == 0;
+      if (is_synth) continue;
+      const std::string& mapped_ip = snap.samples.back().mapped_ip;
+      if (IsConfirmedStableConeSnapshot(snap, mapped_ip)) {
+        pre_confirmed_cone_ip_by_local[snap.local_ip] = mapped_ip;
+      }
     }
   }
 
@@ -3537,7 +3567,10 @@ void IceAgent::TriggerFreshStunAndRepunch(const std::string& reason,
   rebind_probe_thread_ = std::thread(
       [this, reason, force_mbb_relay_bridge, triggered_at_ms,
        active_ips = std::move(active_ips), hosts = std::move(hosts),
-       udp_servers = std::move(udp_servers)]() {
+       udp_servers = std::move(udp_servers),
+       cached_profile_copy = std::move(cached_profile_copy),
+       pre_confirmed_cone_ip_by_local =
+           std::move(pre_confirmed_cone_ip_by_local)]() {
         struct InFlightGuard {
           std::atomic<bool>& flag;
           ~InFlightGuard() { flag.store(false, std::memory_order_release); }
@@ -3565,7 +3598,14 @@ void IceAgent::TriggerFreshStunAndRepunch(const std::string& reason,
             return;
           outcomes[idx].conc = ProbeStunConcurrent(
               udp_servers, outcomes[idx].ip, 800, 2, &aux_probe_cancelled_);
+          const auto cone_it =
+              pre_confirmed_cone_ip_by_local.find(outcomes[idx].ip);
+          const bool skip_cross_socket_for_cone =
+              cone_it != pre_confirmed_cone_ip_by_local.end() &&
+              outcomes[idx].conc.best_mapped.valid() &&
+              outcomes[idx].conc.best_mapped.ip == cone_it->second;
           if (outcomes[idx].conc.udp_reachable &&
+              !skip_cross_socket_for_cone &&
               (outcomes[idx].conc.mapping_varies_by_dest ||
                outcomes[idx].conc.observations.size() == 1 ||
                !outcomes[idx].conc.extra_ips.empty()) &&
@@ -3606,8 +3646,10 @@ void IceAgent::TriggerFreshStunAndRepunch(const std::string& reason,
           }
         }
 
+        std::map<std::string, uint16_t> preserved_cone_ports;
         if (any_udp_ok) {
           aux_udp_stun_ok_.store(true, std::memory_order_release);
+          udp_stun_confirmed_.store(true, std::memory_order_release);
           local_udp_blocked_.store(false, std::memory_order_release);
           const int64_t ts = g_get_monotonic_time() / 1000;
           std::lock_guard<std::mutex> lock(nat_mutex_);
@@ -3624,14 +3666,6 @@ void IceAgent::TriggerFreshStunAndRepunch(const std::string& reason,
           }
           for (const auto& o : outcomes) {
             if (!o.conc.udp_reachable || !o.conc.best_mapped.valid()) continue;
-            fresh_mapped_ports_by_ip_[o.ip] = o.conc.best_mapped.port;
-            fresh_mapped_port_.store(o.conc.best_mapped.port,
-                                     std::memory_order_release);
-            if (!o.step.samples.empty() && o.step.samples.back().valid()) {
-              fresh_mapped_ports_by_ip_[o.ip] = o.step.samples.back().port;
-              fresh_mapped_port_.store(o.step.samples.back().port,
-                                       std::memory_order_release);
-            }
 
             // Prefer an existing real libnice snapshot over any synthetic entry.
             PunchMappingSnapshot* target_snap = nullptr;
@@ -3672,11 +3706,38 @@ void IceAgent::TriggerFreshStunAndRepunch(const std::string& reason,
               target_snap = &snap;
               target_is_real_libnice = false;
             }
-            const bool is_cone = !o.conc.mapping_varies_by_dest;
+            const bool confirmed_real_cone =
+                target_snap && target_is_real_libnice &&
+                IsConfirmedStableConeSnapshot(*target_snap,
+                                              o.conc.best_mapped.ip);
+            const bool is_cone =
+                confirmed_real_cone || !o.conc.mapping_varies_by_dest;
+            const bool preserve_real_cone_port =
+                confirmed_real_cone ||
+                (is_cone && target_is_real_libnice && target_snap &&
+                 !target_snap->samples.empty() &&
+                 target_snap->samples.back().mapped_ip ==
+                     o.conc.best_mapped.ip);
+            if (!preserve_real_cone_port) {
+              fresh_mapped_ports_by_ip_[o.ip] = o.conc.best_mapped.port;
+              fresh_mapped_port_.store(o.conc.best_mapped.port,
+                                       std::memory_order_release);
+              if (!o.step.samples.empty() && o.step.samples.back().valid()) {
+                fresh_mapped_ports_by_ip_[o.ip] = o.step.samples.back().port;
+                fresh_mapped_port_.store(o.step.samples.back().port,
+                                         std::memory_order_release);
+              }
+            } else {
+              fresh_mapped_ports_by_ip_.erase(o.ip);
+            }
             uint16_t cone_live_port = 0;
             if (is_cone) {
-              if (matched_host && matched_host->srflx_port != 0 &&
-                  matched_host->srflx_ip == o.conc.best_mapped.ip) {
+              if (confirmed_real_cone && target_snap &&
+                  !target_snap->samples.empty() &&
+                  target_snap->samples.back().mapped_port != 0) {
+                cone_live_port = target_snap->samples.back().mapped_port;
+              } else if (matched_host && matched_host->srflx_port != 0 &&
+                         matched_host->srflx_ip == o.conc.best_mapped.ip) {
                 cone_live_port = matched_host->srflx_port;
               } else if (target_snap && target_snap->local_port != 0) {
                 cone_live_port = target_snap->local_port;
@@ -3697,16 +3758,20 @@ void IceAgent::TriggerFreshStunAndRepunch(const std::string& reason,
               if (any_phys_failed) {
                 target_snap->nic_cost = 0;
               }
-              const bool preserve_real_cone_port =
-                  is_cone && target_is_real_libnice &&
-                  !target_snap->samples.empty() &&
-                  target_snap->samples.back().mapped_ip ==
-                      o.conc.best_mapped.ip;
               if (preserve_real_cone_port) {
                 // Keep real libnice socket mapped_port intact; NEVER clobber a
-                // live Cone anchor socket with a closed ephemeral probe port!
+                // live Cone anchor socket with a closed ephemeral probe port
+                // or promote it to linear-symmetric!
                 for (auto& s : target_snap->samples) {
                   s.received_ms = ts;
+                }
+                target_snap->cross_socket_linear_confirmed = false;
+                target_snap->cross_socket_step = 0;
+                target_snap->cross_socket_jitter = 0;
+                if (!target_snap->samples.empty() &&
+                    target_snap->samples.back().mapped_port != 0) {
+                  preserved_cone_ports[o.ip] =
+                      target_snap->samples.back().mapped_port;
                 }
               } else {
                 target_snap->samples.clear();
@@ -3730,32 +3795,33 @@ void IceAgent::TriggerFreshStunAndRepunch(const std::string& reason,
               }
               const bool single_stun = (o.conc.observations.size() == 1u);
               const bool promote_linear =
-                  !preserve_real_cone_port && o.step.confirmed &&
-                  o.step.linear && o.step.port_step != 0 &&
-                  (!single_stun || !o.step.port_preserving);
+                  !preserve_real_cone_port &&
+                  ShouldPromoteCrossSocketLinear(o.step, single_stun, &o.conc,
+                                                 *target_snap,
+                                                 cached_profile_copy);
               if (promote_linear) {
                 target_snap->cross_socket_linear_confirmed = true;
                 target_snap->cross_socket_step = o.step.port_step;
                 target_snap->cross_socket_jitter = o.step.port_jitter;
               }
-              for (const auto& sample : o.step.samples) {
-                if (!sample.valid() || !IsPublicIpv4ForPrediction(sample.ip)) {
-                  continue;
+              auto add_target_extra = [&](const std::string& eip) {
+                if (!IsPublicIpv4ForPrediction(eip)) return;
+                if (!target_snap->samples.empty() &&
+                    target_snap->samples.front().mapped_ip == eip) {
+                  return;
                 }
-                if (std::find(target_snap->extra_ips.begin(),
-                              target_snap->extra_ips.end(),
-                              sample.ip) == target_snap->extra_ips.end() &&
-                    target_snap->extra_ips.size() < 15) {
-                  target_snap->extra_ips.push_back(sample.ip);
-                }
-              }
-              for (const auto& eip : o.conc.extra_ips) {
                 if (std::find(target_snap->extra_ips.begin(),
                               target_snap->extra_ips.end(),
                               eip) == target_snap->extra_ips.end() &&
                     target_snap->extra_ips.size() < 15) {
                   target_snap->extra_ips.push_back(eip);
                 }
+              };
+              for (const auto& sample : o.step.samples) {
+                if (sample.valid()) add_target_extra(sample.ip);
+              }
+              for (const auto& eip : o.conc.extra_ips) {
+                add_target_extra(eip);
               }
             }
           }
@@ -3776,11 +3842,17 @@ void IceAgent::TriggerFreshStunAndRepunch(const std::string& reason,
             if (!o.conc.udp_reachable || !o.conc.best_mapped.valid() ||
                 !IsPublicPortMappingIp(o.conc.best_mapped.ip))
               continue;
-            const bool is_cone = !o.conc.mapping_varies_by_dest;
+            const auto cone_port_it = preserved_cone_ports.find(o.ip);
+            const bool is_cone =
+                (cone_port_it != preserved_cone_ports.end()) ||
+                !o.conc.mapping_varies_by_dest;
             for (const auto& h : hosts) {
               if (h.ip == o.ip && h.port != 0) {
                 uint16_t pub_port = o.conc.best_mapped.port;
-                if (is_cone) {
+                if (cone_port_it != preserved_cone_ports.end() &&
+                    cone_port_it->second != 0) {
+                  pub_port = cone_port_it->second;
+                } else if (is_cone) {
                   pub_port = (h.srflx_port != 0 &&
                               h.srflx_ip == o.conc.best_mapped.ip)
                                  ? h.srflx_port
@@ -4028,7 +4100,9 @@ void IceAgent::InjectPortMappedEndpoint(const std::string& local_ip,
 
     const int64_t now_ms = g_get_monotonic_time() / 1000;
     endpoint_tracker_.Update(
-        {{lease.external_ip, lease.external_port, "portmap"}}, now_ms);
+        {{lease.external_ip, lease.external_port,
+          std::string("portmap:") + local_ip}},
+        now_ms);
     bool injected = false;
     if (nice_agent_punch_get_v2_abi() >= 4) {
       NiceAddress baddr{}, maddr{};
@@ -5157,20 +5231,56 @@ void IceAgent::StartAuxNatProbesMultiNic(
               cached_profile->detected_nat_hops >= 2) {
             double_nat_detected_.store(true, std::memory_order_release);
           }
+          const int64_t now_ms_unix = now_unix_ms();
           const int64_t age_ms =
-              std::max<int64_t>(0, now_unix_ms() - cached_profile->updated_at_ms);
-          if (probe_ips.size() <= 1 &&
+              std::max<int64_t>(0, now_ms_unix - cached_profile->updated_at_ms);
+          if (cached_profile->updated_at_ms > 0 &&
+              cached_profile->updated_at_ms <= now_ms_unix + 60000 &&
               age_ms <= NatProfileCache::kEgressPoolFreshMs &&
-              !cached_profile->known_egress_ips.empty()) {
+              (!cached_profile->known_egress_ips.empty() ||
+               !cached_profile->preferred_egress_ip.empty())) {
             std::lock_guard<std::mutex> lock(nat_mutex_);
-            for (auto& [_, snap] : punch_snapshots_) {
-              if (snap.addr_family != 4) continue;
+            for (auto& [k, snap] : punch_snapshots_) {
+              if (snap.addr_family != 4 || k.rfind("portmap/", 0) == 0)
+                continue;
+              ApplyCachedEgressPoolToSnapshot(snap, *cached_profile,
+                                              now_ms_unix, probe_ips.size());
+            }
+            const std::string target_nic_ip =
+                !cached_profile->preferred_local_ip.empty()
+                    ? cached_profile->preferred_local_ip
+                    : (probe_ips.size() == 1u ? probe_ips.front()
+                                              : std::string{});
+            if (!target_nic_ip.empty()) {
+              auto& cached_extras = aux_extra_ips_by_ip_[target_nic_ip];
+              size_t seeded = 0;
+              constexpr size_t kMaxCachedEgressSeed = 6u;
+              if (!cached_profile->preferred_egress_ip.empty() &&
+                  IsPublicIpv4ForPrediction(
+                      cached_profile->preferred_egress_ip)) {
+                auto it = std::find(cached_extras.begin(), cached_extras.end(),
+                                    cached_profile->preferred_egress_ip);
+                if (it != cached_extras.end()) {
+                  if (it != cached_extras.begin()) {
+                    std::rotate(cached_extras.begin(), it, it + 1);
+                  }
+                } else {
+                  if (cached_extras.size() >= 16u) cached_extras.pop_back();
+                  cached_extras.insert(cached_extras.begin(),
+                                       cached_profile->preferred_egress_ip);
+                }
+                ++seeded;
+              }
               for (const auto& eip : cached_profile->known_egress_ips) {
-                if (IsPublicIpv4ForPrediction(eip) &&
-                    std::find(snap.extra_ips.begin(), snap.extra_ips.end(),
-                              eip) == snap.extra_ips.end() &&
-                    snap.extra_ips.size() < 15) {
-                  snap.extra_ips.push_back(eip);
+                if (seeded >= kMaxCachedEgressSeed ||
+                    cached_extras.size() >= 16u) {
+                  break;
+                }
+                if (!IsPublicIpv4ForPrediction(eip)) continue;
+                if (std::find(cached_extras.begin(), cached_extras.end(),
+                              eip) == cached_extras.end()) {
+                  cached_extras.push_back(eip);
+                  ++seeded;
                 }
               }
             }
@@ -5205,6 +5315,7 @@ void IceAgent::StartAuxNatProbesMultiNic(
     // mapping independently.
     std::string local_ip = primary_ip;
     bool udp_ok = true;
+    bool mark_udp_blocked = false;
     size_t conc_responses = 0;
     uint16_t conc_ref_port = reference_port;
     const bool ipv6_only_host = probe_ips.empty();
@@ -5241,20 +5352,48 @@ void IceAgent::StartAuxNatProbesMultiNic(
             return;
           auto res = ProbeStunConcurrent(udp_servers, nic_results[idx].ip, 1500,
                                          3, &aux_probe_cancelled_);
-          // If ECMP multi-egress IPs are observed and >3 STUN servers are
-          // configured, perform one fast fan-out to discover up to 16 ECMP IPs.
-          if (res.udp_reachable && !res.extra_ips.empty() &&
-              udp_servers.size() > 3 &&
+          // If ECMP multi-egress IPs are observed live OR the gateway profile
+          // already knows this NIC sits behind a multi-egress NAT pool, run one
+          // fast wide fan-out to recover all active egress IPs (up to 16).
+          if (ShouldRunWideStunFanout(res, udp_servers.size(), cached_profile,
+                                      now_unix_ms(), nic_results[idx].ip,
+                                      n_nics) &&
               !aux_probe_cancelled_.load(std::memory_order_acquire) &&
               !destroyed_) {
             const auto wide = ProbeStunConcurrent(
                 udp_servers, nic_results[idx].ip, 900,
                 std::min<size_t>(udp_servers.size(), 16u),
                 &aux_probe_cancelled_);
-            if (wide.udp_reachable &&
-                (wide.observations.size() > res.observations.size() ||
-                 wide.extra_ips.size() > res.extra_ips.size())) {
-              res = wide;
+            if (wide.udp_reachable) {
+              auto merge_extra_ips = [](ConcurrentStunProbeResult& dst,
+                                        const ConcurrentStunProbeResult& src) {
+                auto add_ip = [&](const std::string& ip) {
+                  if (!IsPublicIpv4ForPrediction(ip)) return;
+                  if (dst.best_mapped.valid() && dst.best_mapped.ip == ip)
+                    return;
+                  if (std::find(dst.extra_ips.begin(), dst.extra_ips.end(),
+                                ip) == dst.extra_ips.end() &&
+                      dst.extra_ips.size() < 15u) {
+                    dst.extra_ips.push_back(ip);
+                  }
+                };
+                if (src.best_mapped.valid()) add_ip(src.best_mapped.ip);
+                for (const auto& obs : src.observations) {
+                  if (obs.mapped.valid()) add_ip(obs.mapped.ip);
+                }
+                for (const auto& eip : src.extra_ips) add_ip(eip);
+                if (src.mapping_varies_by_dest) {
+                  dst.mapping_varies_by_dest = true;
+                }
+              };
+              if (wide.observations.size() > res.observations.size() ||
+                  wide.extra_ips.size() > res.extra_ips.size()) {
+                auto prev = std::move(res);
+                res = wide;
+                merge_extra_ips(res, prev);
+              } else {
+                merge_extra_ips(res, wide);
+              }
             }
           }
           nic_results[idx].conc = std::move(res);
@@ -5303,11 +5442,27 @@ void IceAgent::StartAuxNatProbesMultiNic(
           }
 
           udp_ok = any_ok;
-          aux_udp_stun_ok_.store(udp_ok, std::memory_order_release);
-          if (!udp_ok) {
-            local_udp_blocked_.store(true, std::memory_order_release);
-          } else {
+          if (any_ok) {
+            udp_stun_confirmed_.store(true, std::memory_order_release);
+            aux_udp_stun_ok_.store(true, std::memory_order_release);
             local_udp_blocked_.store(false, std::memory_order_release);
+            mark_udp_blocked = false;
+          } else {
+            bool has_live_udp_stun =
+                udp_stun_confirmed_.load(std::memory_order_acquire);
+            if (!has_live_udp_stun) {
+              const int64_t now_mono = g_get_monotonic_time() / 1000;
+              std::lock_guard<std::mutex> lock(nat_mutex_);
+              has_live_udp_stun = HasFreshLibniceUdpStunSample(
+                  punch_snapshots_, now_mono,
+                  punch_config_.v2_mapping_sample_max_age_ms);
+            }
+            mark_udp_blocked =
+                ShouldMarkLocalUdpBlocked(any_ok, has_live_udp_stun);
+            aux_udp_stun_ok_.store(!mark_udp_blocked,
+                                   std::memory_order_release);
+            local_udp_blocked_.store(mark_udp_blocked,
+                                     std::memory_order_release);
           }
 
           if (best_idx >= 0) {
@@ -5359,7 +5514,10 @@ void IceAgent::StartAuxNatProbesMultiNic(
                 }
               }
               for (const auto& sm : nr.conc.stable_mapped) {
-                if (sm.valid()) observed.push_back({sm.ip, sm.port, "stun"});
+                if (sm.valid()) {
+                  observed.push_back(
+                      {sm.ip, sm.port, std::string("stun:") + nr.ip});
+                }
               }
             }
             for (const auto& ip : distinct_public_ips) {
@@ -5445,10 +5603,22 @@ void IceAgent::StartAuxNatProbesMultiNic(
                     for (const auto& eip : nr.conc.extra_ips) {
                       add_extra(eip);
                     }
-                    if (nic_results.size() <= 1) {
-                      for (const auto& te : retained) {
-                        if (!te.ip.empty()) add_extra(te.ip);
-                      }
+                    const std::string nic_stun_src =
+                        std::string("stun:") + nr.ip;
+                    const std::string nic_pm_src =
+                        std::string("portmap:") + nr.ip;
+                    const bool is_pref_nic =
+                        cached_profile &&
+                        !cached_profile->preferred_local_ip.empty() &&
+                        nr.ip == cached_profile->preferred_local_ip;
+                    for (const auto& te : retained) {
+                      if (te.ip.empty()) continue;
+                      const bool matches_nic =
+                          (nic_results.size() <= 1u) ||
+                          (te.source == nic_stun_src) ||
+                          (te.source == nic_pm_src) ||
+                          (te.source == "inband-echo" && is_pref_nic);
+                      if (matches_nic) add_extra(te.ip);
                     }
                   }
                 }
@@ -5598,8 +5768,8 @@ void IceAgent::StartAuxNatProbesMultiNic(
           } else {
             LOG_INFO(
                 "ICE multi-NIC concurrent STUN probe: nics={} reachable=false "
-                "(local_udp_blocked=true)",
-                nic_results.size());
+                "(local_udp_blocked={} transient_aux_timeout={})",
+                nic_results.size(), mark_udp_blocked, !mark_udp_blocked);
           }
         }
       }
@@ -5686,22 +5856,42 @@ void IceAgent::StartAuxNatProbesMultiNic(
             fresh_mapped_port_.store(fresh->port, std::memory_order_release);
           }
         }
-        const bool promote_linear =
-            step_res.linear && step_res.port_step != 0 &&
-            (!t.single_stun || !step_res.port_preserving);
+        const ConcurrentStunProbeResult* conc_ptr = nullptr;
+        for (const auto& nr : nic_results) {
+          if (nr.ip == t.ip) {
+            conc_ptr = &nr.conc;
+            break;
+          }
+        }
+        bool promoted_this_target = false;
+        bool matched_any_snapshot = false;
+        bool all_matched_cone = true;
         {
           std::lock_guard<std::mutex> lock(nat_mutex_);
-          for (auto& [_, snap] : punch_snapshots_) {
-            if (snap.addr_family != 4) continue;
+          for (auto& [k, snap] : punch_snapshots_) {
+            if (snap.addr_family != 4 || k.rfind("portmap/", 0) == 0) continue;
             if (!t.ip.empty() && snap.local_ip != t.ip) continue;
-            if (promote_linear) {
+            matched_any_snapshot = true;
+            const bool snap_is_cone =
+                !snap.samples.empty() &&
+                IsConfirmedStableConeSnapshot(snap,
+                                              snap.samples.back().mapped_ip);
+            if (!snap_is_cone) all_matched_cone = false;
+            if (ShouldPromoteCrossSocketLinear(step_res, t.single_stun,
+                                               conc_ptr, snap,
+                                               cached_profile)) {
               snap.cross_socket_linear_confirmed = true;
               snap.cross_socket_step = step_res.port_step;
               snap.cross_socket_jitter = step_res.port_jitter;
               any_promoted = true;
+              promoted_this_target = true;
             }
             for (const auto& sample : step_res.samples) {
-              if (!sample.valid()) continue;
+              if (!sample.valid() || !IsPublicIpv4ForPrediction(sample.ip))
+                continue;
+              if (!snap.samples.empty() &&
+                  snap.samples.front().mapped_ip == sample.ip)
+                continue;
               if (std::find(snap.extra_ips.begin(), snap.extra_ips.end(),
                             sample.ip) == snap.extra_ips.end() &&
                   snap.extra_ips.size() < 15) {
@@ -5709,12 +5899,21 @@ void IceAgent::StartAuxNatProbesMultiNic(
               }
             }
           }
-          if (!t.ip.empty() && !step_res.samples.empty() &&
+          if (!matched_any_snapshot) {
+            all_matched_cone = false;
+            PunchMappingSnapshot probe_snap;
+            probe_snap.local_ip = t.ip;
+            probe_snap.addr_family = 4;
+            promoted_this_target = ShouldPromoteCrossSocketLinear(
+                step_res, t.single_stun, conc_ptr, probe_snap, cached_profile);
+          }
+          if (!all_matched_cone && !t.ip.empty() && !step_res.samples.empty() &&
               step_res.samples.back().valid()) {
             fresh_mapped_ports_by_ip_[t.ip] = step_res.samples.back().port;
           }
         }
-        if (promote_linear && (t.ip == local_ip || live_profile.nat_type.empty())) {
+        if (promoted_this_target &&
+            (t.ip == local_ip || live_profile.nat_type.empty())) {
           live_profile.nat_type = "linear-symmetric";
           live_profile.port_step = step_res.port_step;
           live_profile.port_jitter = step_res.port_jitter;
@@ -5733,9 +5932,10 @@ void IceAgent::StartAuxNatProbesMultiNic(
         }
         LOG_INFO(
             "ICE cross-socket step probe: local_ip={} confirmed={} linear={} "
-            "port_preserving={} step={} jitter={} samples={}",
-            t.ip, step_res.confirmed, step_res.linear, step_res.port_preserving,
-            step_res.port_step, step_res.port_jitter, step_res.samples.size());
+            "promoted={} port_preserving={} step={} jitter={} samples={}",
+            t.ip, step_res.confirmed, step_res.linear, promoted_this_target,
+            step_res.port_preserving, step_res.port_step, step_res.port_jitter,
+            step_res.samples.size());
       }
       if (any_promoted) {
         DispatchIceCallback([this] {
@@ -6002,7 +6202,7 @@ void IceAgent::StartAuxNatProbesMultiNic(
     // 1b. When IPv4 UDP is completely unreachable, probe for Captive Portal
     // (hotel/airport WiFi) and check configured TCP STUN endpoints rather than
     // hardcoded external TCP:53 DNS targets (which falsely kill enterprise/v6).
-    if (!udp_ok && !ipv6_only_host) {
+    if (mark_udp_blocked && !ipv6_only_host) {
       const auto cp = ProbeCaptivePortal({}, 1500, &aux_probe_cancelled_);
       if (!aux_probe_cancelled_.load(std::memory_order_acquire) &&
           !destroyed_ && cp.state == CaptivePortalState::Detected) {
@@ -6134,7 +6334,7 @@ void IceAgent::StartAuxNatProbesMultiNic(
     // it eligible for conservative Punch v2 participation and wake MaybeStartPunch.
     if (!aux_probe_cancelled_.load(std::memory_order_acquire) && !destroyed_) {
       bool woke = false;
-      if (udp_ok) {
+      if (udp_ok || !mark_udp_blocked) {
         std::lock_guard<std::mutex> lock(nat_mutex_);
         for (auto& [_, snap] : punch_snapshots_) {
           if (snap.addr_family == 4 && snap.samples.size() == 1 &&
@@ -6720,29 +6920,40 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
       const uint16_t fallback_fresh_port =
           self->fresh_mapped_port_.load(std::memory_order_acquire);
       std::string preferred_local_ip;
-      std::string preferred_egress_ip;
       std::string cached_nat_type;
+      std::optional<NatGatewayProfile> cached_profile_copy;
       {
         std::lock_guard<std::mutex> lock(self->nat_profile_mutex_);
         if (self->cached_nat_profile_) {
+          cached_profile_copy = self->cached_nat_profile_;
           preferred_local_ip = self->cached_nat_profile_->preferred_local_ip;
-          preferred_egress_ip = self->cached_nat_profile_->preferred_egress_ip;
           cached_nat_type = self->cached_nat_profile_->nat_type;
         }
       }
+      const int64_t now_unix_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::system_clock::now().time_since_epoch())
+              .count();
       const bool cached_symmetric_nat =
           (cached_nat_type == "random-symmetric" ||
            cached_nat_type == "linear-symmetric");
       {
         std::lock_guard<std::mutex> lock(self->nat_mutex_);
         bool any_multi_sample_v4 = false;
+        std::set<std::string> distinct_v4_locals;
         for (const auto& entry : self->punch_snapshots_) {
-          if (entry.second.addr_family == 4 &&
-              entry.second.samples.size() >= 2) {
-            any_multi_sample_v4 = true;
-            break;
+          if (entry.second.addr_family == 4) {
+            if (entry.second.samples.size() >= 2) {
+              any_multi_sample_v4 = true;
+            }
+            if (entry.first.rfind("portmap/", 0) != 0 &&
+                !entry.second.local_ip.empty()) {
+              distinct_v4_locals.insert(entry.second.local_ip);
+            }
           }
         }
+        const size_t v4_nic_count =
+            std::max<size_t>(1u, distinct_v4_locals.size());
         for (const auto& entry : self->punch_snapshots_) {
           auto snap = entry.second;
           if (snap.addr_family == 4) {
@@ -6766,36 +6977,10 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
               snap.single_sample_fallback = true;
               cached_fast_start = true;
             }
-            if (!preferred_egress_ip.empty()) {
-              // Promote preferred_egress_ip to the front of extra_ips and give
-              // its samples the highest sequence when multiple egress IPs are
-              // observed so CollectPunchCandidateGroups advertises it as the
-              // primary mapped_ip (receiving 3:1 primary weight on the peer).
-              auto extra_it =
-                  std::find(snap.extra_ips.begin(), snap.extra_ips.end(),
-                            preferred_egress_ip);
-              if (extra_it != snap.extra_ips.end() &&
-                  extra_it != snap.extra_ips.begin()) {
-                std::rotate(snap.extra_ips.begin(), extra_it, extra_it + 1);
-              }
-              bool has_pref = false;
-              bool has_other = false;
-              uint32_t max_seq = 0;
-              for (const auto& s : snap.samples) {
-                if (s.sequence > max_seq) max_seq = s.sequence;
-                if (s.mapped_ip == preferred_egress_ip) {
-                  has_pref = true;
-                } else if (!s.mapped_ip.empty()) {
-                  has_other = true;
-                }
-              }
-              if (has_pref && has_other) {
-                for (auto& s : snap.samples) {
-                  if (s.mapped_ip == preferred_egress_ip) {
-                    s.sequence = ++max_seq;
-                  }
-                }
-              }
+            if (cached_profile_copy &&
+                entry.first.rfind("portmap/", 0) != 0) {
+              ApplyCachedEgressPoolToSnapshot(snap, *cached_profile_copy,
+                                              now_unix_ms, v4_nic_count);
             }
             if (!preferred_local_ip.empty() &&
                 snap.local_ip == preferred_local_ip && snap.nic_cost < 200u &&
@@ -7429,6 +7614,282 @@ bool IceAgent::ExportSrtpKeys(std::vector<uint8_t>& local_key,
   remote_salt.assign(remote_s, remote_s + salt_len);
 
   return true;
+}
+
+size_t IceAgent::ApplyCachedEgressPoolToSnapshot(
+    PunchMappingSnapshot& snap, const NatGatewayProfile& profile,
+    int64_t now_unix_ms, size_t v4_nic_count, size_t max_cached_inject) {
+  if (snap.addr_family != 4) return 0;
+  // Scope cached egress hints strictly to preferred_local_ip when recorded so
+  // multi-NIC hosts never contaminate a secondary adapter (even if the
+  // secondary adapter finishes STUN gathering first).
+  const bool nic_matches = !profile.preferred_local_ip.empty()
+                               ? (snap.local_ip == profile.preferred_local_ip)
+                               : (v4_nic_count <= 1u);
+  if (!nic_matches) return 0;
+
+  const bool has_valid_pref =
+      !profile.preferred_egress_ip.empty() &&
+      IsPublicIpv4ForPrediction(profile.preferred_egress_ip);
+  if (has_valid_pref) {
+    auto extra_it = std::find(snap.extra_ips.begin(), snap.extra_ips.end(),
+                              profile.preferred_egress_ip);
+    if (extra_it != snap.extra_ips.end() &&
+        extra_it != snap.extra_ips.begin()) {
+      std::rotate(snap.extra_ips.begin(), extra_it, extra_it + 1);
+    }
+    bool has_pref_sample = false;
+    bool has_other_sample = false;
+    uint32_t max_seq = 0;
+    for (const auto& s : snap.samples) {
+      if (s.sequence > max_seq) max_seq = s.sequence;
+      if (s.mapped_ip == profile.preferred_egress_ip) {
+        has_pref_sample = true;
+      } else if (!s.mapped_ip.empty()) {
+        has_other_sample = true;
+      }
+    }
+    if (has_pref_sample && has_other_sample) {
+      for (auto& s : snap.samples) {
+        if (s.mapped_ip == profile.preferred_egress_ip) {
+          s.sequence = ++max_seq;
+        }
+      }
+    }
+  }
+
+  if (profile.updated_at_ms <= 0 ||
+      profile.updated_at_ms > now_unix_ms + 60000 || max_cached_inject == 0) {
+    return 0;
+  }
+  const int64_t age_ms =
+      std::max<int64_t>(0, now_unix_ms - profile.updated_at_ms);
+  if (age_ms > NatProfileCache::kEgressPoolFreshMs) {
+    return 0;
+  }
+
+  auto in_samples = [&](const std::string& ip) {
+    for (const auto& s : snap.samples) {
+      if (s.mapped_ip == ip) return true;
+    }
+    return false;
+  };
+
+  size_t injected = 0;
+  if (has_valid_pref && !in_samples(profile.preferred_egress_ip) &&
+      std::find(snap.extra_ips.begin(), snap.extra_ips.end(),
+                profile.preferred_egress_ip) == snap.extra_ips.end()) {
+    if (snap.extra_ips.size() >= 15u) {
+      snap.extra_ips.pop_back();
+    }
+    snap.extra_ips.insert(snap.extra_ips.begin(), profile.preferred_egress_ip);
+    ++injected;
+  }
+
+  for (const auto& eip : profile.known_egress_ips) {
+    if (injected >= max_cached_inject || snap.extra_ips.size() >= 15u) break;
+    if (!IsPublicIpv4ForPrediction(eip)) continue;
+    if (in_samples(eip)) continue;
+    if (std::find(snap.extra_ips.begin(), snap.extra_ips.end(), eip) !=
+        snap.extra_ips.end()) {
+      continue;
+    }
+    snap.extra_ips.push_back(eip);
+    ++injected;
+  }
+  return injected;
+}
+
+bool IceAgent::ShouldRunWideStunFanout(
+    const ConcurrentStunProbeResult& initial_res, size_t udp_server_count,
+    const std::optional<NatGatewayProfile>& cached_profile,
+    int64_t now_unix_ms, const std::string& nic_local_ip, size_t nic_count) {
+  if (!initial_res.udp_reachable || udp_server_count <= 3u) return false;
+  if (!initial_res.extra_ips.empty()) return true;
+  if (initial_res.observations.empty() || !cached_profile) return false;
+  if (cached_profile->known_egress_ips.size() <= 1u) return false;
+  if (cached_profile->updated_at_ms <= 0 ||
+      cached_profile->updated_at_ms > now_unix_ms + 60000) {
+    return false;
+  }
+  const int64_t age_ms =
+      std::max<int64_t>(0, now_unix_ms - cached_profile->updated_at_ms);
+  if (age_ms > NatProfileCache::kEgressPoolFreshMs) return false;
+  if (!cached_profile->preferred_local_ip.empty()) {
+    return nic_local_ip == cached_profile->preferred_local_ip;
+  }
+  return nic_count <= 1u;
+}
+
+bool IceAgent::IsConfirmedStableConeSnapshot(
+    const PunchMappingSnapshot& snap, const std::string& probe_mapped_ip) {
+  if (snap.samples.size() < 2u || probe_mapped_ip.empty()) return false;
+  std::vector<NatMappingSample> raw;
+  raw.reserve(snap.samples.size());
+  for (const auto& s : snap.samples) {
+    if (s.mapped_port != 0 && !s.mapped_ip.empty() && !s.server_ip.empty() &&
+        s.server_port != 0) {
+      raw.push_back({s.server_ip, s.server_port, s.mapped_ip, s.mapped_port,
+                     s.sequence});
+    }
+  }
+  const auto analysis =
+      AnalyzeNatMappings(std::move(raw), snap.local_ip, snap.local_port);
+  if (analysis.nat_type != NatType::Cone &&
+      analysis.nat_type != NatType::None) {
+    return false;
+  }
+  const std::string& confirmed_ip = !analysis.dominant_mapped_ip.empty()
+                                        ? analysis.dominant_mapped_ip
+                                        : snap.samples.back().mapped_ip;
+  return !confirmed_ip.empty() && confirmed_ip == probe_mapped_ip;
+}
+
+bool IceAgent::ShouldPromoteCrossSocketLinear(
+    const CrossSocketStepResult& step_res, bool single_stun,
+    const ConcurrentStunProbeResult* conc, const PunchMappingSnapshot& snap,
+    const std::optional<NatGatewayProfile>& cached_profile) {
+  if (!step_res.confirmed || !step_res.linear || step_res.port_step == 0 ||
+      std::abs(step_res.port_step) > 1024) {
+    return false;
+  }
+  if (single_stun && step_res.port_preserving) {
+    return false;
+  }
+  // Never promote an already-confirmed stable Cone/None NAT to linear.
+  if (snap.samples.size() >= 2u &&
+      IsConfirmedStableConeSnapshot(snap, snap.samples.back().mapped_ip)) {
+    return false;
+  }
+  // Reject multi-egress NICs: a 4-socket probe to one STUN server cannot
+  // guarantee global linear port allocation across a multi-egress NAT pool.
+  std::set<std::string> observed_public_ips;
+  auto track_ip = [&](const std::string& ip) {
+    if (IsPublicIpv4ForPrediction(ip)) observed_public_ips.insert(ip);
+  };
+  if (conc) {
+    if (!conc->extra_ips.empty()) return false;
+    if (conc->best_mapped.valid()) track_ip(conc->best_mapped.ip);
+    for (const auto& obs : conc->observations) {
+      if (obs.mapped.valid()) track_ip(obs.mapped.ip);
+    }
+  }
+  for (const auto& s : snap.samples) {
+    track_ip(s.mapped_ip);
+  }
+  for (const auto& s : step_res.samples) {
+    if (s.valid()) track_ip(s.ip);
+  }
+  if (observed_public_ips.size() >= 2u) {
+    return false;
+  }
+  // Cached gateway history guard (scoped to this NIC): refuse false linear
+  // promotion when history already proved multi-egress, or proved random NAT
+  // while the new 4-socket fit is non-strict (jitter > 0).
+  if (cached_profile && (cached_profile->preferred_local_ip.empty() ||
+                         snap.local_ip == cached_profile->preferred_local_ip)) {
+    if (cached_profile->known_egress_ips.size() > 1u) {
+      return false;
+    }
+    if (cached_profile->nat_type == "random-symmetric" &&
+        step_res.port_jitter > 0) {
+      return false;
+    }
+  }
+  // Reject accidental 2-of-3 matches where another delta in step_res.samples
+  // contradicts the step with a massive jump or large opposite-sign leap.
+  const int max_consistent_delta =
+      std::max(32, std::abs(step_res.port_step) * 8);
+  const int max_step_outlier =
+      std::max(512, std::abs(step_res.port_step) * 16);
+  if (step_res.samples.size() >= 3u) {
+    for (size_t i = 1; i < step_res.samples.size(); ++i) {
+      if (!step_res.samples[i - 1].valid() || !step_res.samples[i].valid()) {
+        continue;
+      }
+      const int d = WrappedPortDelta(step_res.samples[i - 1].port,
+                                     step_res.samples[i].port);
+      const bool opposite_sign =
+          (d > 0 && step_res.port_step < 0) ||
+          (d < 0 && step_res.port_step > 0);
+      if ((opposite_sign && std::abs(d) > max_consistent_delta) ||
+          std::abs(d) > max_step_outlier) {
+        return false;
+      }
+    }
+  }
+  // Reject when same-socket same-IP observations already jumped wildly beyond
+  // max(32, |step| * 8), contradicting linear allocation.
+  if (snap.samples.size() >= 2u) {
+    auto ordered = snap.samples;
+    std::stable_sort(ordered.begin(), ordered.end(),
+                     [](const PunchMappingSample& a,
+                        const PunchMappingSample& b) {
+                       return a.sequence < b.sequence;
+                     });
+    std::map<std::string, uint16_t> last_port_by_ip;
+    for (const auto& s : ordered) {
+      if (s.mapped_ip.empty() || s.mapped_port == 0) continue;
+      const auto it = last_port_by_ip.find(s.mapped_ip);
+      if (it != last_port_by_ip.end()) {
+        const int delta = WrappedPortDelta(it->second, s.mapped_port);
+        if (std::abs(delta) > max_consistent_delta) {
+          return false;
+        }
+      }
+      last_port_by_ip[s.mapped_ip] = s.mapped_port;
+    }
+  }
+  if (conc && conc->observations.size() >= 2u) {
+    std::map<std::string, std::vector<uint16_t>> ports_by_ip;
+    for (const auto& obs : conc->observations) {
+      if (obs.mapped.valid()) {
+        ports_by_ip[obs.mapped.ip].push_back(obs.mapped.port);
+      }
+    }
+    for (const auto& [_, ports] : ports_by_ip) {
+      if (ports.size() < 2u) continue;
+      const int span_cap = std::max(
+          max_consistent_delta,
+          std::abs(step_res.port_step) * 8 *
+              static_cast<int>(ports.size() - 1u));
+      for (size_t i = 0; i < ports.size(); ++i) {
+        for (size_t j = i + 1; j < ports.size(); ++j) {
+          const int delta = WrappedPortDelta(ports[i], ports[j]);
+          if (std::abs(delta) > span_cap) {
+            return false;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool IceAgent::HasFreshLibniceUdpStunSample(
+    const std::map<std::string, PunchMappingSnapshot>& snapshots,
+    int64_t now_mono_ms, int64_t max_age_ms) {
+  const int64_t effective_max_age = std::max<int64_t>(1000, max_age_ms);
+  for (const auto& [k, snap] : snapshots) {
+    if (snap.addr_family != 4 || snap.samples.empty()) continue;
+    if (k.rfind("portmap/", 0) == 0 || k.rfind("nic/", 0) == 0 ||
+        k.rfind("fresh/", 0) == 0) {
+      continue;
+    }
+    for (const auto& s : snap.samples) {
+      if (s.mapped_port != 0 && !s.mapped_ip.empty() &&
+          s.received_ms <= now_mono_ms &&
+          (now_mono_ms - s.received_ms) <= effective_max_age) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool IceAgent::ShouldMarkLocalUdpBlocked(bool aux_any_udp_ok,
+                                         bool has_live_udp_stun_evidence) {
+  return !aux_any_udp_ok && !has_live_udp_stun_evidence;
 }
 
 }  // namespace minirtc

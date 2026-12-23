@@ -135,6 +135,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     private AlertDialog extendedDisplayConfigDialog, extendedDisplayAlertDialog;
     private HomeRemoteUpdateController homeRemoteUpdate;
     private RemoteExtendedDisplay.Config extendedDisplayConfig;
+    private String extendedDisplayConfigHostKey = "";
     private RemoteExtendedDisplay.Status extendedDisplayStatus;
     private ExtendedDisplayOverlayView extendedDisplayOverlay;
     private long extendedDisplayRequestSeq;
@@ -197,7 +198,8 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     }
 
     private boolean mappingEnabled() {
-        return !keyboardProfile.isEmpty() && controls != null && !controls.gameModeActive();
+        return !keyboardProfile.isEmpty()
+                && ((controls != null && !controls.gameModeActive()) || extendedDisplayOverlay != null);
     }
 
     private final RemotePhysicalKeyboard physicalKeyboard = new RemotePhysicalKeyboard((code, down) -> {
@@ -843,9 +845,11 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             extendedDisplayConfigDialog.dismiss();
             extendedDisplayConfigDialog = null;
         }
+        String hostKey = extendedDisplayHostKey(id);
         AlertDialog dialog = RemoteExtendedDisplay.showConfigDialog(
-                this, ui, preferences, RecentConnections.displayName(item), cfg -> {
+                this, ui, preferences, hostKey, RecentConnections.displayName(item), cfg -> {
                     extendedDisplayConfig = cfg;
+                    extendedDisplayConfigHostKey = hostKey;
                     promptConnection(id, false, false, false, false, true);
                 });
         extendedDisplayConfigDialog = dialog;
@@ -1100,8 +1104,10 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             }
         }
         if (extDisplay) {
-            if (extendedDisplayConfig == null) {
-                extendedDisplayConfig = RemoteExtendedDisplay.Config.load(preferences, this);
+            String extHostKey = extendedDisplayHostKey(id);
+            if (extendedDisplayConfig == null || !extHostKey.equals(extendedDisplayConfigHostKey)) {
+                extendedDisplayConfig = RemoteExtendedDisplay.Config.load(preferences, this, extHostKey);
+                extendedDisplayConfigHostKey = extHostKey;
             }
             extendedDisplayStatus = null;
             extendedDisplayStartSent = false;
@@ -1141,6 +1147,10 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         RemoteOrientation.apply(this, sessionDefaults, preferences, !isTablet() && !isInMultiWindowMode());
     }
 
+    private String extendedDisplayHostKey(String remoteId) {
+        return RemoteExtendedDisplay.hostStorageKey(serverKey(), remoteId);
+    }
+
     private String nextExtendedDisplayRequestId() {
         extendedDisplayRequestSeq++;
         return "and-" + extendedDisplayRequestSeq;
@@ -1161,6 +1171,14 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     }
 
     private void extendedDisplayScreen() {
+        String hostKey = extendedDisplayHostKey(connectedRemote);
+        if (extendedDisplayConfig == null || !hostKey.equals(extendedDisplayConfigHostKey)) {
+            extendedDisplayConfig = RemoteExtendedDisplay.Config.load(preferences, this, hostKey);
+            extendedDisplayConfigHostKey = hostKey;
+        }
+        if (session != null && extendedDisplayConfig != null) {
+            session.setViewOnly(!extendedDisplayConfig.allowInput);
+        }
         installRoot("session", true);
         applySessionOrientation();
         video = new RemoteVideoView(this, session);
@@ -1177,15 +1195,21 @@ public final class MainActivity extends Activity implements NativeSession.Listen
                     @Override public void onChangePlacement(int placement) {
                         if (extendedDisplayConfig == null) return;
                         extendedDisplayConfig.placement = placement;
-                        extendedDisplayConfig.save(preferences);
+                        extendedDisplayConfig.clearCustomPosition();
+                        extendedDisplayConfig.save(preferences, extendedDisplayHostKey(connectedRemote));
                         sendExtendedDisplayLayoutUpdate();
                     }
                     @Override public void onToggleAllowInput(boolean allowInput) {
                         if (extendedDisplayConfig == null) return;
                         extendedDisplayConfig.allowInput = allowInput;
-                        extendedDisplayConfig.save(preferences);
+                        extendedDisplayConfig.save(preferences, extendedDisplayHostKey(connectedRemote));
                         if (session != null) session.setViewOnly(!allowInput);
+                        if (!allowInput) {
+                            releaseKeys();
+                            if (video != null) video.releaseMouse();
+                        }
                         if (video != null) video.refreshCursorVisibility();
+                        syncKeyboardCapture();
                         sendExtendedDisplayLayoutUpdate();
                     }
                     @Override public void onDisconnect() {
@@ -1206,9 +1230,13 @@ public final class MainActivity extends Activity implements NativeSession.Listen
 
     private void sendExtendedDisplayStart() {
         if (session == null || session.isClosed() || !ready || !session.isExtendedDisplayOnly()) return;
-        RemoteExtendedDisplay.Config cfg = extendedDisplayConfig != null
-                ? extendedDisplayConfig : RemoteExtendedDisplay.Config.load(preferences, this);
+        String hostKey = extendedDisplayHostKey(connectedRemote);
+        RemoteExtendedDisplay.Config cfg = (extendedDisplayConfig != null && hostKey.equals(extendedDisplayConfigHostKey))
+                ? extendedDisplayConfig : RemoteExtendedDisplay.Config.load(preferences, this, hostKey);
         extendedDisplayConfig = cfg;
+        extendedDisplayConfigHostKey = hostKey;
+        session.setViewOnly(!cfg.allowInput);
+        syncKeyboardCapture();
         if (extendedDisplayOverlay != null) {
             extendedDisplayOverlay.setLoadingMessage(RemoteExtendedDisplay.bi(
                     "正在创建 Windows 虚拟拓展屏…", "Creating Windows virtual extended display…"));
@@ -1216,7 +1244,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         session.sendExtendedDisplayCommand(
                 RemoteExtendedDisplay.ACTION_START, nextExtendedDisplayRequestId(),
                 cfg.placement, cfg.width, cfg.height, cfg.refreshRate, cfg.dpiPercent,
-                cfg.allowInput, null);
+                cfg.allowInput, cfg.hasCustomPosition, cfg.customLeft, cfg.customTop, null);
     }
 
     private void sendExtendedDisplayLayoutUpdate() {
@@ -1226,13 +1254,14 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         session.sendExtendedDisplayCommand(
                 RemoteExtendedDisplay.ACTION_UPDATE_LAYOUT, nextExtendedDisplayRequestId(),
                 cfg.placement, cfg.width, cfg.height, cfg.refreshRate, cfg.dpiPercent,
-                cfg.allowInput, null);
+                cfg.allowInput, cfg.hasCustomPosition, cfg.customLeft, cfg.customTop, null);
     }
 
     private void sendExtendedDisplayInstallDriver() {
         if (session == null || session.isClosed() || !ready || !session.isExtendedDisplayOnly()) return;
+        String hostKey = extendedDisplayHostKey(connectedRemote);
         RemoteExtendedDisplay.Config cfg = extendedDisplayConfig != null
-                ? extendedDisplayConfig : RemoteExtendedDisplay.Config.load(preferences, this);
+                ? extendedDisplayConfig : RemoteExtendedDisplay.Config.load(preferences, this, hostKey);
         extendedDisplayInstallPending = true;
         if (extendedDisplayOverlay != null) {
             extendedDisplayOverlay.setLoadingMessage(RemoteExtendedDisplay.bi(
@@ -1351,11 +1380,19 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         }
         if (status.state == RemoteExtendedDisplay.State.ACTIVE) {
             dismissExtendedDisplayAlert();
-            if (extendedDisplayConfig != null) {
-                extendedDisplayConfig.placement = status.placement;
-                extendedDisplayConfig.allowInput = status.allowInput;
+            String hostKey = extendedDisplayHostKey(connectedRemote);
+            if (extendedDisplayConfig == null) {
+                extendedDisplayConfig = RemoteExtendedDisplay.Config.load(preferences, this, hostKey);
+                extendedDisplayConfigHostKey = hostKey;
             }
+            extendedDisplayConfig.applyActiveStatus(status, this);
+            extendedDisplayConfig.save(preferences, hostKey);
             session.setViewOnly(!status.allowInput);
+            if (!status.allowInput) {
+                releaseKeys();
+                if (video != null) video.releaseMouse();
+            }
+            syncKeyboardCapture();
             if (video != null) {
                 video.refreshCursorVisibility();
                 if (status.refreshRate > 0) video.setStreamFrameRate(status.refreshRate);
@@ -3230,8 +3267,10 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     private void syncKeyboardCapture() {
         if (Build.VERSION.SDK_INT < 36 || Build.VERSION.SDK_INT_FULL < Build.VERSION_CODES_FULL.BAKLAVA_1) return;
         View focus = getCurrentFocus();
+        boolean sessionUiActive = (controls != null && !controls.menuOpen())
+                || extendedDisplayOverlay != null;
         boolean capture = acceptsRemoteKeys() && "windows".equals(hostPlatform) &&
-                controls != null && !controls.menuOpen() &&
+                sessionUiActive &&
                 (!(focus instanceof EditText) || focus instanceof RemoteKeyboardInput);
         if (keyboardCaptureRequested == capture) return;
         keyboardCaptureRequested = capture;
@@ -3243,7 +3282,8 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     }
 
     private boolean useLayoutText() {
-        return session != null && session.supportsTextInput() && controls != null && !controls.gameModeActive();
+        return session != null && session.supportsTextInput()
+                && ((controls != null && !controls.gameModeActive()) || extendedDisplayOverlay != null);
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
@@ -3279,9 +3319,14 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         View focus = getCurrentFocus();
         boolean remoteEditor = focus instanceof RemoteKeyboardInput;
         if (keyCode == KeyEvent.KEYCODE_BACK) {
-            if (controls == null || controls.menuOpen() || (focus instanceof EditText && !remoteEditor))
+            boolean hasSessionUi = controls != null || extendedDisplayOverlay != null;
+            if (!hasSessionUi || (controls != null && controls.menuOpen())
+                    || (focus instanceof EditText && !remoteEditor))
                 return false;
-            if (video != null && controls.acceptsRemappedMouseButton() && RemoteMouseInput.isRightButtonBack(event)) {
+            boolean acceptsRemappedMouse = controls != null
+                    ? controls.acceptsRemappedMouseButton()
+                    : (extendedDisplayOverlay != null);
+            if (video != null && acceptsRemappedMouse && RemoteMouseInput.isRightButtonBack(event)) {
                 video.mouseInput.backButtonDown(deviceId, event.getRepeatCount());
                 return true;
             }
@@ -3494,11 +3539,23 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         }
         if (extendedDisplayOnly) {
             extendedDisplayStartSent = true;
+            String extHostKey = extendedDisplayHostKey(connectedRemote);
+            if (extendedDisplayConfig == null) {
+                extendedDisplayConfig = RemoteExtendedDisplay.Config.load(preferences, this, extHostKey);
+            }
+            extendedDisplayConfigHostKey = extHostKey;
             if (rebuild) extendedDisplayScreen();
             if (retained.width > 0 && retained.height > 0) videoSize(retained.width, retained.height);
             if (extendedDisplayOverlay != null && extendedDisplayStatus != null) {
                 extendedDisplayOverlay.applyStatus(extendedDisplayStatus);
             }
+            if (session != null) {
+                boolean allowInput = extendedDisplayStatus != null
+                        ? extendedDisplayStatus.allowInput
+                        : (extendedDisplayConfig == null || extendedDisplayConfig.allowInput);
+                session.setViewOnly(!allowInput);
+            }
+            syncKeyboardCapture();
             retained.setBackground(false);
             signaling(signalState, localIdentity);
             return true;

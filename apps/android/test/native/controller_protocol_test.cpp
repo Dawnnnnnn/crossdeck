@@ -551,7 +551,7 @@ int main() {
     assert(mobile_controller::ExtendedDisplayCommandMessage(1, "x", -1, 1920, 1080, 60, 0, true).empty());
     assert(mobile_controller::ExtendedDisplayCommandMessage(1, "x", 9, 1920, 1080, 60, 0, true).empty());
 
-    // ExtendedDisplayStatus round-trip (negative left coordinate for left-side display).
+    // ExtendedDisplayStatus round-trip (negative left coordinate + dpi_percent).
     RemoteAction status{};
     status.type = ControlType::extended_display_status;
     status.extended_display_st.state = ExtendedDisplayState::active;
@@ -560,17 +560,136 @@ int main() {
     status.extended_display_st.applied_width = 2560;
     status.extended_display_st.applied_height = 1600;
     status.extended_display_st.refresh_rate = 120;
+    status.extended_display_st.dpi_percent = 150;
     status.extended_display_st.left = -2560;
-    status.extended_display_st.top = 0;
+    status.extended_display_st.top = 180;
     status.extended_display_st.right = 0;
-    status.extended_display_st.bottom = 1600;
+    status.extended_display_st.bottom = 1780;
     status.extended_display_st.allow_input = true;
     status.extended_display_st.reason = "";
     const std::string status_json = status.to_json();
     assert(!status_json.empty());
+    const auto status_parsed_json = nlohmann::json::parse(status_json);
+    assert(status_parsed_json.at("extended_display_status").at("dpi_percent") == 150);
     RemoteAction decoded_status{};
     assert(decoded_status.from_json(status_json));
     assert(decoded_status.type == ControlType::extended_display_status);
     assert(decoded_status.extended_display_st == status.extended_display_st);
+    assert(decoded_status.extended_display_st.dpi_percent == 150);
+
+    // Legacy status without dpi_percent defaults cleanly to 0 and omits wire key.
+    status.extended_display_st.dpi_percent = 0;
+    const std::string legacy_status_json = status.to_json();
+    assert(!nlohmann::json::parse(legacy_status_json)
+                .at("extended_display_status")
+                .contains("dpi_percent"));
+    RemoteAction decoded_legacy_status{};
+    assert(decoded_legacy_status.from_json(legacy_status_json));
+    assert(decoded_legacy_status.extended_display_st.dpi_percent == 0);
+
+    // Out-of-range status dpi_percent rejected.
+    {
+      RemoteAction bad_dpi{};
+      assert(!bad_dpi.from_json(
+          R"({"type":36,"extended_display_status":{"state":"active","placement":"right","applied_width":1920,"applied_height":1080,"refresh_rate":60,"dpi_percent":99,"left":1920,"top":0,"right":3840,"bottom":1080,"allow_input":true}})"));
+      assert(!bad_dpi.from_json(
+          R"({"type":36,"extended_display_status":{"state":"active","placement":"right","applied_width":1920,"applied_height":1080,"refresh_rate":60,"dpi_percent":325,"left":1920,"top":0,"right":3840,"bottom":1080,"allow_input":true}})"));
+    }
+
+    // Issue #12 (v1.7.13-30): Custom position coordinates & DPI scales round-trip + clamping.
+    {
+      // Default 8-arg call omits custom_left/custom_top.
+      const auto no_pos_json = nlohmann::json::parse(start_msg);
+      assert(!no_pos_json.at("extended_display_command").contains("custom_left"));
+      assert(!no_pos_json.at("extended_display_command").contains("custom_top"));
+      assert(!parsed_start.extended_display_cmd.has_custom_position);
+      assert(parsed_start.extended_display_cmd.custom_left == 0);
+      assert(parsed_start.extended_display_cmd.custom_top == 0);
+
+      // Start with staggered custom position preserves exact (left, top).
+      const auto custom_start = mobile_controller::ExtendedDisplayCommandMessage(
+          static_cast<int>(ExtendedDisplayAction::start), "stagger-1",
+          static_cast<int>(ExtendedDisplayPlacement::right), 2048, 1280, 90, 175, true,
+          true, 2560, -240);
+      assert(!custom_start.empty());
+      const auto custom_start_json = nlohmann::json::parse(custom_start);
+      assert(custom_start_json.at("extended_display_command").at("custom_left") == 2560);
+      assert(custom_start_json.at("extended_display_command").at("custom_top") == -240);
+      assert(custom_start_json.at("extended_display_command").at("dpi_percent") == 175);
+      RemoteAction parsed_custom{};
+      assert(parsed_custom.from_json(custom_start));
+      assert(parsed_custom.extended_display_cmd.has_custom_position);
+      assert(parsed_custom.extended_display_cmd.custom_left == 2560);
+      assert(parsed_custom.extended_display_cmd.custom_top == -240);
+      assert(parsed_custom.extended_display_cmd.width == 2048);
+      assert(parsed_custom.extended_display_cmd.height == 1280);
+      assert(parsed_custom.extended_display_cmd.dpi_percent == 175);
+
+      // Update layout clamps extreme custom coords into [-32768, 32768].
+      const auto clamped_update = mobile_controller::ExtendedDisplayCommandMessage(
+          static_cast<int>(ExtendedDisplayAction::update_layout), "clamp-1",
+          static_cast<int>(ExtendedDisplayPlacement::left), 1920, 1080, 60, 225, false,
+          true, -99999, 88888);
+      assert(!clamped_update.empty());
+      RemoteAction parsed_clamped{};
+      assert(parsed_clamped.from_json(clamped_update));
+      assert(parsed_clamped.extended_display_cmd.has_custom_position);
+      assert(parsed_clamped.extended_display_cmd.custom_left == kMinExtendedDisplayCustomCoord);
+      assert(parsed_clamped.extended_display_cmd.custom_top == kMaxExtendedDisplayCustomCoord);
+      assert(parsed_clamped.extended_display_cmd.dpi_percent == 225);
+      assert(!parsed_clamped.extended_display_cmd.allow_input);
+
+      // has_custom_position=false discards non-zero custom coords on wire.
+      const auto ignored_coords = mobile_controller::ExtendedDisplayCommandMessage(
+          static_cast<int>(ExtendedDisplayAction::start), "no-custom",
+          static_cast<int>(ExtendedDisplayPlacement::top), 1920, 1080, 60, 0, true,
+          false, 1234, -567);
+      assert(!ignored_coords.empty());
+      const auto ignored_json = nlohmann::json::parse(ignored_coords);
+      assert(!ignored_json.at("extended_display_command").contains("custom_left"));
+      assert(!ignored_json.at("extended_display_command").contains("custom_top"));
+      RemoteAction parsed_ignored{};
+      assert(parsed_ignored.from_json(ignored_coords));
+      assert(!parsed_ignored.extended_display_cmd.has_custom_position);
+      assert(parsed_ignored.extended_display_cmd.custom_left == 0);
+      assert(parsed_ignored.extended_display_cmd.custom_top == 0);
+
+      // Non-geometry commands (stop/query/install_driver) clear custom position cleanly.
+      for (ExtendedDisplayAction act : {ExtendedDisplayAction::stop,
+                                        ExtendedDisplayAction::query,
+                                        ExtendedDisplayAction::install_driver}) {
+        const auto non_geom = mobile_controller::ExtendedDisplayCommandMessage(
+            static_cast<int>(act), "ng-1",
+            static_cast<int>(ExtendedDisplayPlacement::bottom), 1920, 1080, 60, 200, true,
+            true, 100, 200);
+        assert(!non_geom.empty());
+        const auto ng_json = nlohmann::json::parse(non_geom);
+        assert(!ng_json.at("extended_display_command").contains("custom_left"));
+        assert(!ng_json.at("extended_display_command").contains("custom_top"));
+        RemoteAction parsed_ng{};
+        assert(parsed_ng.from_json(non_geom));
+        assert(!parsed_ng.extended_display_cmd.has_custom_position);
+        assert(parsed_ng.extended_display_cmd.dpi_percent == 0);
+      }
+
+      // All supported DPI scales round-trip cleanly.
+      for (int scale : kExtendedDisplayDpiScales) {
+        const auto dpi_msg = mobile_controller::ExtendedDisplayCommandMessage(
+            static_cast<int>(ExtendedDisplayAction::start), "dpi-test",
+            static_cast<int>(ExtendedDisplayPlacement::right), 1920, 1080, 60, scale, true,
+            false, 0, 0);
+        assert(!dpi_msg.empty());
+        RemoteAction parsed_dpi{};
+        assert(parsed_dpi.from_json(dpi_msg));
+        assert(parsed_dpi.extended_display_cmd.dpi_percent == scale);
+      }
+
+      // Half-present custom position or out-of-range custom coords rejected by parser.
+      RemoteAction bad_cmd{};
+      assert(!bad_cmd.from_json(
+          R"({"type":35,"extended_display_command":{"action":"start","placement":"right","width":1920,"height":1080,"refresh_rate":60,"dpi_percent":100,"allow_input":true,"custom_left":1920}})"));
+      assert(!bad_cmd.from_json(
+          R"({"type":35,"extended_display_command":{"action":"start","placement":"right","width":1920,"height":1080,"refresh_rate":60,"dpi_percent":100,"allow_input":true,"custom_left":40000,"custom_top":0}})"));
+    }
   }
 }

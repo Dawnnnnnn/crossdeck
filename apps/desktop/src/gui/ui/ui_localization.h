@@ -208,6 +208,11 @@ inline int ApplyMainWindowStrings(
   strings.set_extended_display_host_screen(Text(localization::Literal("主屏", language)));
   strings.set_extended_display_secondary_screen(Text(localization::Literal("拓展屏", language)));
   strings.set_extended_display_resolution(Text(localization::resolution[language]));
+  strings.set_extended_display_custom_width(Text(localization::Literal("宽度", language)));
+  strings.set_extended_display_custom_height(Text(localization::Literal("高度", language)));
+  strings.set_extended_display_custom_resolution_hint(Text(localization::Literal("范围：320–3840 × 240–2160（偶数像素）", language)));
+  strings.set_extended_display_dpi(Text(localization::Literal("缩放比例 (DPI)", language)));
+  strings.set_extended_display_reset_position(Text(localization::Literal("重置为自动贴边", language)));
   strings.set_extended_display_refresh_rate(Text(localization::Literal("刷新率", language)));
   strings.set_extended_display_allow_input(Text(localization::Literal("允许本机键鼠反向操控拓展屏", language)));
   strings.set_extended_display_allow_input_hint(Text(localization::Literal("关闭后仅作为副屏显示（仍完整呈现宿主机鼠标指针）。", language)));

@@ -33,6 +33,7 @@
 #include <string>
 #include <vector>
 
+#include "../windows_thread_dpi.h"
 #include "usbmmidd_policy.h"
 
 namespace crossdesk {
@@ -54,6 +55,14 @@ struct ExtendedDisplayPlacementResult {
   int applied_width = 0;
   int applied_height = 0;
   int applied_refresh_rate = 0;
+  int applied_dpi_percent = 0;
+};
+
+// Optional DPI callbacks injected by callers (e.g. usbmmidd_virtual_display.cpp
+// via display_dpi_win.h) so this header remains free of circular includes.
+struct ExtendedDisplayDpiOps {
+  std::function<int(const std::wstring& device_name, int dpi_percent)> apply;
+  std::function<int(const std::wstring& device_name)> query;
 };
 
 // Optional I/O hooks for persisting extended_display_recovery.json. Callers
@@ -666,6 +675,7 @@ inline void RemoveExtendedDisplayRecoveryRecord(
 
 inline std::vector<DisplayRect> EnumerateExtendedDesktopDisplays(
     const std::wstring& exclude_device_name = {}) {
+  ScopedWindowsPhysicalCoordinates physical_coords;
   std::vector<DisplayRect> displays;
   for (DWORD index = 0; index < 256; ++index) {
     DISPLAY_DEVICEW adapter{};
@@ -701,6 +711,7 @@ inline std::vector<DisplayRect> EnumerateExtendedDesktopDisplays(
 inline bool QueryExtendedDisplayMonitorAndBounds(
     const std::wstring& device_name, HMONITOR* monitor_out, RECT* bounds_out,
     DEVMODEW* mode_out = nullptr) {
+  ScopedWindowsPhysicalCoordinates physical_coords;
   if (monitor_out != nullptr) *monitor_out = nullptr;
   if (bounds_out != nullptr) *bounds_out = RECT{0, 0, 0, 0};
   if (device_name.empty()) return false;
@@ -760,9 +771,12 @@ inline bool EnsureExtendedDisplayTopologyAndPlace(
     const ExtendedDisplayTargetInfo& target_info,
     ExtendedDisplayPlacement placement, int width, int height,
     int refresh_rate, ExtendedDisplayPlacementResult* out_result,
-    std::string* error = nullptr) {
+    std::string* error = nullptr, bool has_custom_position = false,
+    int custom_left = 0, int custom_top = 0, int dpi_percent = 0,
+    const ExtendedDisplayDpiOps& dpi_ops = {}) {
   using namespace extended_topology_detail;
 
+  ScopedWindowsPhysicalCoordinates physical_coords;
   if (out_result != nullptr) *out_result = {};
   if (device_name.empty() && !target_info.Valid()) {
     SetTopologyError(error, "extended_display_target_missing");
@@ -837,27 +851,31 @@ inline bool EnsureExtendedDisplayTopologyAndPlace(
   }
   const int chosen_w = static_cast<int>(chosen_mode.dmPelsWidth);
   const int chosen_h = static_cast<int>(chosen_mode.dmPelsHeight);
-  const DisplayRect desired =
-      ComputeExtendedDisplayPosition(existing, placement, chosen_w, chosen_h);
+  const DisplayRect desired = ResolveExtendedDisplayTargetPosition(
+      existing, placement, chosen_w, chosen_h, has_custom_position, custom_left,
+      custom_top);
 
   // Step 3: Apply non-persistent resolution, refresh rate and virtual desktop
   // position without altering physical displays or writing registry state.
-  DEVMODEW current{};
-  current.dmSize = sizeof(current);
-  const bool have_current = EnumDisplaySettingsExW(
-      resolved_device.c_str(), ENUM_CURRENT_SETTINGS, &current, 0) != FALSE;
-  const bool already_matches =
-      have_current && static_cast<int>(current.dmPelsWidth) == chosen_w &&
-      static_cast<int>(current.dmPelsHeight) == chosen_h &&
-      static_cast<int>(current.dmPosition.x) == desired.left &&
-      static_cast<int>(current.dmPosition.y) == desired.top &&
-      (chosen_mode.dmDisplayFrequency == 0 ||
-       current.dmDisplayFrequency == chosen_mode.dmDisplayFrequency);
+  auto apply_desired_rect = [&](const DisplayRect& target_rect,
+                                bool* topology_changed_out) -> bool {
+    if (topology_changed_out != nullptr) *topology_changed_out = false;
+    DEVMODEW current{};
+    current.dmSize = sizeof(current);
+    const bool have_current = EnumDisplaySettingsExW(
+        resolved_device.c_str(), ENUM_CURRENT_SETTINGS, &current, 0) != FALSE;
+    const bool already_matches =
+        have_current && static_cast<int>(current.dmPelsWidth) == chosen_w &&
+        static_cast<int>(current.dmPelsHeight) == chosen_h &&
+        static_cast<int>(current.dmPosition.x) == target_rect.left &&
+        static_cast<int>(current.dmPosition.y) == target_rect.top &&
+        (chosen_mode.dmDisplayFrequency == 0 ||
+         current.dmDisplayFrequency == chosen_mode.dmDisplayFrequency);
+    if (already_matches) return true;
 
-  if (!already_matches) {
-    bool applied = ApplyExtendedModeViaCcd(target_info, resolved_device, desired,
-                                           chosen_w, chosen_h,
-                                           chosen_mode.dmDisplayFrequency);
+    const bool applied = ApplyExtendedModeViaCcd(
+        target_info, resolved_device, target_rect, chosen_w, chosen_h,
+        chosen_mode.dmDisplayFrequency);
 
     DEVMODEW verify{};
     verify.dmSize = sizeof(verify);
@@ -867,31 +885,52 @@ inline bool EnsureExtendedDisplayTopologyAndPlace(
                                &verify, 0) != FALSE &&
         static_cast<int>(verify.dmPelsWidth) == chosen_w &&
         static_cast<int>(verify.dmPelsHeight) == chosen_h &&
-        static_cast<int>(verify.dmPosition.x) == desired.left &&
-        static_cast<int>(verify.dmPosition.y) == desired.top;
+        static_cast<int>(verify.dmPosition.x) == target_rect.left &&
+        static_cast<int>(verify.dmPosition.y) == target_rect.top;
+    if (verified_after_ccd) return true;
 
-    if (!verified_after_ccd) {
-      // Re-verify non-primary, uncloned usbmmidd identity before dynamic GDI.
-      bool still_active = false;
-      bool still_cloned = true;
-      std::wstring rechecked_dev;
-      if (!InspectActiveTargetState(target_info, resolved_device, &rechecked_dev,
-                                    &still_active, &still_cloned) ||
-          !still_active || still_cloned ||
-          (!IsAttachedUsbmmiddNonPrimaryDevice(resolved_device, &is_primary) &&
-           !(is_primary && existing.empty()))) {
-        SetTopologyError(error, "extended_display_topology_changed");
-        return false;
-      }
-      if (!ApplyExtendedModeViaGdiDynamic(resolved_device, desired,
-                                          chosen_mode)) {
-        SetTopologyError(error, "extended_display_mode_apply_failed");
-        return false;
-      }
+    // Re-verify non-primary, uncloned usbmmidd identity before dynamic GDI.
+    bool still_active = false;
+    bool still_cloned = true;
+    std::wstring rechecked_dev;
+    if (!InspectActiveTargetState(target_info, resolved_device, &rechecked_dev,
+                                  &still_active, &still_cloned) ||
+        !still_active || still_cloned ||
+        (!IsAttachedUsbmmiddNonPrimaryDevice(resolved_device, &is_primary) &&
+         !(is_primary && existing.empty()))) {
+      if (topology_changed_out != nullptr) *topology_changed_out = true;
+      return false;
+    }
+    return ApplyExtendedModeViaGdiDynamic(resolved_device, target_rect,
+                                          chosen_mode);
+  };
+
+  bool topology_changed = false;
+  bool mode_applied = apply_desired_rect(desired, &topology_changed);
+  if (!mode_applied && !topology_changed && has_custom_position) {
+    // If Windows rejected the historical custom coordinates, degrade cleanly to
+    // standard edge placement so provisioning never fails on stale coordinates.
+    const DisplayRect fallback_desired =
+        ComputeExtendedDisplayPosition(existing, placement, chosen_w, chosen_h);
+    if (fallback_desired != desired) {
+      mode_applied = apply_desired_rect(fallback_desired, &topology_changed);
     }
   }
+  if (!mode_applied) {
+    SetTopologyError(error, topology_changed
+                                ? "extended_display_topology_changed"
+                                : "extended_display_mode_apply_failed");
+    return false;
+  }
 
-  // Step 4: Read back live HMONITOR, RECT and applied DEVMODE.
+  // Step 3.5: Apply optional per-monitor DPI scaling for the virtual display.
+  const int norm_dpi = NormalizeExtendedDisplayDpiPercent(dpi_percent);
+  int applied_dpi = 0;
+  if (norm_dpi > 0 && dpi_ops.apply) {
+    applied_dpi = dpi_ops.apply(resolved_device, norm_dpi);
+  }
+
+  // Step 4: Read back live physical HMONITOR, RECT, DEVMODE, and DPI scale.
   HMONITOR monitor = nullptr;
   RECT bounds{0, 0, 0, 0};
   DEVMODEW applied_dm{};
@@ -909,6 +948,9 @@ inline bool EnsureExtendedDisplayTopologyAndPlace(
   if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) {
     SetTopologyError(error, "extended_display_bounds_unavailable");
     return false;
+  }
+  if (applied_dpi <= 0 && dpi_ops.query) {
+    applied_dpi = dpi_ops.query(resolved_device);
   }
 
   if (out_result != nullptr) {
@@ -928,6 +970,8 @@ inline bool EnsureExtendedDisplayTopologyAndPlace(
             ? NormalizeExtendedDisplayRefreshRate(
                   static_cast<int>(applied_dm.dmDisplayFrequency))
             : norm_hz;
+    out_result->applied_dpi_percent =
+        IsValidExtendedDisplayStatusDpiPercent(applied_dpi) ? applied_dpi : 0;
   }
   return true;
 }

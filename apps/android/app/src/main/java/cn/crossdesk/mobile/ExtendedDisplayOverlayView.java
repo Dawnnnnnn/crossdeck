@@ -48,6 +48,7 @@ final class ExtendedDisplayOverlayView extends FrameLayout {
     private int currentWidth;
     private int currentHeight;
     private int currentRefreshRate = 60;
+    private int currentDpiPercent;
     private boolean currentAllowInput = true;
     private boolean active;
     private boolean expanded = true;
@@ -68,6 +69,7 @@ final class ExtendedDisplayOverlayView extends FrameLayout {
             currentWidth = initial.width;
             currentHeight = initial.height;
             currentRefreshRate = initial.refreshRate;
+            currentDpiPercent = initial.dpiPercent;
             currentAllowInput = initial.allowInput;
         }
         setClipChildren(false);
@@ -245,6 +247,9 @@ final class ExtendedDisplayOverlayView extends FrameLayout {
         if (status.refreshRate > 0) {
             currentRefreshRate = status.refreshRate;
         }
+        if (status.dpiPercent > 0) {
+            currentDpiPercent = status.dpiPercent;
+        }
         if (status.state == RemoteExtendedDisplay.State.ACTIVE) {
             currentAllowInput = status.allowInput;
             active = true;
@@ -276,14 +281,15 @@ final class ExtendedDisplayOverlayView extends FrameLayout {
     private void refreshLabels() {
         String placement = RemoteExtendedDisplay.placementLabel(currentPlacement);
         String sizeText = (currentWidth > 0 && currentHeight > 0)
-                ? (currentWidth + "×" + currentHeight + " · " + currentRefreshRate + "Hz")
+                ? (currentWidth + "×" + currentHeight + " · " + currentRefreshRate + "Hz"
+                   + (currentDpiPercent > 0 ? " · " + currentDpiPercent + "%" : ""))
                 : RemoteExtendedDisplay.bi("拓展屏", "Extended Display");
         infoLabel.setText(sizeText);
         collapsedPill.setText(RemoteExtendedDisplay.bi("拓展屏", "Ext") + " · " + placement + " ▾");
         placementButton.setText(RemoteExtendedDisplay.bi("位置: ", "Pos: ") + placement);
         inputToggleButton.setText(currentAllowInput
-                ? RemoteExtendedDisplay.bi("触控: 开", "Input: On")
-                : RemoteExtendedDisplay.bi("触控: 关", "Input: Off"));
+                ? RemoteExtendedDisplay.bi("控制: 开", "Input: On")
+                : RemoteExtendedDisplay.bi("控制: 关", "Input: Off"));
         GradientDrawable toggleBg = new GradientDrawable();
         toggleBg.setColor(currentAllowInput ? 0xFF276FD0 : 0x26FFFFFF);
         toggleBg.setCornerRadius(ui.dp(14));

@@ -1263,6 +1263,7 @@ component ExtendedDisplayTopBar inherits Rectangle {
         trigger-touch.has-hover || bar-touch.has-hover
         || left-chip.has-hover || right-chip.has-hover || top-chip.has-hover || bottom-chip.has-hover
         || input-chip.has-hover || fs-chip.has-hover || disconnect-chip.has-hover;
+    out property <bool> hovered: root.any-hovered;
     out property <bool> expanded: root.active && (root.introductory || root.revealed);
 
     changed active => {
@@ -1871,7 +1872,11 @@ export component StreamWindow inherits Window {
         && window-pointer.mouse-x >= 0px && window-pointer.mouse-x < window-pointer.width
         && window-pointer.mouse-y >= 0px && window-pointer.mouse-y < window-pointer.height;
     callback keyboard-pointer-inside() -> bool;
-    keyboard-pointer-inside => { return root.pointer-in-window; }
+    keyboard-pointer-inside => {
+        return root.pointer-in-window
+            || (root.extended-display-mode && root.window-active
+                && root.mouse-control-enabled && !root.modal-visible && !root.control-menu-open);
+    }
     callback keyboard-pointer-changed;
     changed pointer-in-window => { root.keyboard-pointer-changed(); }
     in property <image> frame;
@@ -2052,10 +2057,51 @@ export component StreamWindow inherits Window {
     in property <bool> privacy-unsupported: false;
     // Privacy feedback stays on its toolbar button and hover tooltip.
     in property <string> privacy-status-text: "Privacy screen";
+    // Auto-hide local cursor after 2 seconds of inactivity in display-only
+    // extended display mode so the stationary pointer does not obstruct content.
+    private property <bool> local-cursor-idle-eligible:
+        root.extended-display-mode && root.extended-display-state == 2
+        && !root.mouse-control-enabled && !root.modal-visible && !root.control-menu-open
+        && pointer.has-hover && !ext-top-bar.expanded && !ext-top-bar.hovered
+        && !root.is-local-control-area(pointer.mouse-x, pointer.mouse-y);
+    private property <bool> local-cursor-idle-hidden: false;
+    changed local-cursor-idle-eligible => {
+        if !root.local-cursor-idle-eligible {
+            root.local-cursor-idle-hidden = false;
+            local-cursor-idle-timer.running = false;
+        } else {
+            root.local-cursor-idle-hidden = false;
+            local-cursor-idle-timer.running = true;
+            local-cursor-idle-timer.restart();
+        }
+    }
+    local-cursor-idle-timer := Timer {
+        interval: 2000ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if root.local-cursor-idle-eligible {
+                root.local-cursor-idle-hidden = true;
+            }
+        }
+    }
+    function notify-local-cursor-activity() {
+        if root.extended-display-mode && !root.mouse-control-enabled {
+            root.local-cursor-idle-hidden = false;
+            if root.local-cursor-idle-eligible {
+                local-cursor-idle-timer.running = true;
+                local-cursor-idle-timer.restart();
+            } else {
+                local-cursor-idle-timer.running = false;
+            }
+        }
+    }
     // Numeric values mirror crossdesk::RemoteCursorShape and Slint's MouseCursor.
     in property <bool> use-remote-cursor: true;
     private property <MouseCursor> video-mouse-cursor:
-        root.sensitivity-capture-active || !root.remote-cursor-over-frame
+        root.local-cursor-idle-hidden
+            ? (root.native-cursor-transparent ? MouseCursor.default : MouseCursor.none)
+        : root.sensitivity-capture-active || !root.remote-cursor-over-frame
             || root.native-cursor-active || root.native-cursor-transparent ? MouseCursor.default
         : cursor-bitmap.suppressed || cursor-bitmap.adjusted-pointer || cursor-bitmap.visible
             ? (root.native-cursor-supported ? MouseCursor.default : MouseCursor.none)
@@ -2078,7 +2124,7 @@ export component StreamWindow inherits Window {
     out property <bool> slint-software-cursor-visible:
         (root.game-mouse-active && root.game-cursor-x >= 0px && !root.modal-visible)
         || cursor-bitmap.visible
-        || (!root.mouse-control-enabled && root.host-cursor.valid
+        || ((!root.mouse-control-enabled || root.extended-display-mode) && root.host-cursor.valid
             && !cursor-bitmap.over-frame && !root.game-mouse-active
             && root.show-frame && !root.modal-visible)
         || (cursor-bitmap.adjusted-pointer
@@ -2096,14 +2142,16 @@ export component StreamWindow inherits Window {
     // With sensitivity adjustment the native cursor can be in a black bar
     // while the forwarded hotspot is still inside the frame.
     out property <NativeCursorFrame> remote-cursor-frame: {
-        x: cursor-bitmap.adjusted-pointer ? 0px : cursor-bitmap.frame-x,
-        y: root.video-area-top + (cursor-bitmap.adjusted-pointer ? 0px : cursor-bitmap.frame-y),
-        width: cursor-bitmap.adjusted-pointer ? video.width : cursor-bitmap.frame-width,
-        height: cursor-bitmap.adjusted-pointer ? video.height : cursor-bitmap.frame-height,
+        x: cursor-bitmap.adjusted-pointer || (root.local-cursor-idle-hidden && root.window-active) ? 0px : cursor-bitmap.frame-x,
+        y: root.video-area-top + (cursor-bitmap.adjusted-pointer || (root.local-cursor-idle-hidden && root.window-active) ? 0px : cursor-bitmap.frame-y),
+        width: cursor-bitmap.adjusted-pointer || (root.local-cursor-idle-hidden && root.window-active) ? video.width : cursor-bitmap.frame-width,
+        height: cursor-bitmap.adjusted-pointer || (root.local-cursor-idle-hidden && root.window-active) ? video.height : cursor-bitmap.frame-height,
     };
     out property <bool> native-cursor-wants-transparent: root.native-cursor-supported
-        && !root.sensitivity-capture-active && root.remote-cursor-over-frame
-        && (cursor-bitmap.suppressed || cursor-bitmap.adjusted-pointer);
+        && !root.sensitivity-capture-active
+        && ((root.local-cursor-idle-hidden && root.window-active)
+            || (root.remote-cursor-over-frame
+                && (cursor-bitmap.suppressed || cursor-bitmap.adjusted-pointer)));
     out property <bool> native-cursor-wants-bitmap: root.native-cursor-supported
         && !root.sensitivity-capture-active && root.remote-cursor-over-frame
         && root.use-remote-cursor && root.remote-cursor-use-bitmap
@@ -2480,7 +2528,7 @@ export component StreamWindow inherits Window {
         || root.control-dragging || root.control-drag-pending
         || logo-button.has-hover
         || root.hovered-control.text != ""
-        || (ext-top-bar.visible && ext-top-bar.expanded)
+        || (ext-top-bar.visible && (ext-top-bar.expanded || ext-top-bar.hovered))
         || ext-status-card.visible;
     out property <length> control-handle-x: control.x + logo-button.x;
     out property <length> control-handle-y: root.video-area-top + control.y + logo-button.y;
@@ -2767,7 +2815,8 @@ export component StreamWindow inherits Window {
                     root.hand-off-control-pointer(x, y, true);
                 }
             }
-        } else if root.window-active && root.mouse-control-enabled && !root.modal-visible {
+        } else if (root.window-active || kind == PointerEventKind.down)
+            && root.mouse-control-enabled && !root.modal-visible {
             // A captured drag can deliver positions outside the window. Keep
             // the button owner and the last remote point until its release.
             if !root.sensitivity-capture-active && !root.inside-video-surface(x, y) {
@@ -3083,9 +3132,11 @@ export component StreamWindow inherits Window {
                         }
                     }
                     pointer-event(event) => {
+                        root.notify-local-cursor-activity();
                         root.route-remote-pointer(event.button, event.kind, self.mouse-x, self.mouse-y, event.modifiers.shift);
                     }
                     scroll-event(event) => {
+                        root.notify-local-cursor-activity();
                         root.route-remote-scroll(event.delta-x, event.delta-y, self.mouse-x, self.mouse-y, event.modifiers.shift);
                         accept
                     }
@@ -3157,7 +3208,7 @@ export component StreamWindow inherits Window {
                 z: 16;
             }
 
-            if !root.mouse-control-enabled && root.host-cursor.valid
+            if (!root.mouse-control-enabled || root.extended-display-mode) && root.host-cursor.valid
                 && !cursor-bitmap.over-frame && !root.game-mouse-active
                 && root.show-frame && !root.modal-visible: StreamCursorSprite {
                 x: cursor-bitmap.frame-x; y: cursor-bitmap.frame-y;

@@ -1,4 +1,5 @@
 #include <cmath>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "cursor_presentation.h"
 #include "display_info.h"
 #include "features/input/pointer_motion.h"
+#include "features/settings/remote_display_settings_store.h"
 #include "runtime/extended_display_runtime.h"
 
 namespace {
@@ -645,6 +647,395 @@ int main() {
                  "reconnect at or after 10s deadline must fail");
     grace.Cancel();
     ok &= Expect(!grace.Active(), "Cancel must clear grace timer");
+
+    // 5. Live bounds refresh -> cursor & reverse pointer mapping after
+    // resolution change and staggered/negative drag.
+    {
+      // Simulate initial 1920x1080 on right [1920, 0, 3840, 1080], then user
+      // resizes to 2560x1440 and drags vertically to y=260 -> [1920, 260, 4480, 1700].
+      const crossdesk::DisplayRect stale_bounds{1920, 0, 3840, 1080, false};
+      const crossdesk::DisplayRect live_staggered{1920, 260, 4480, 1700, false};
+      ok &= Expect(
+          crossdesk::MapHostCursorToExtendedDisplay(
+              stale_bounds.left, stale_bounds.top, stale_bounds.right,
+              stale_bounds.bottom, 4000.0, 1400.0, &nx, &ny, &in_bounds) &&
+              !in_bounds,
+          "stale bounds would wrongly classify cursor on resized display as out of bounds");
+      ok &= Expect(
+          crossdesk::MapHostCursorToExtendedDisplay(
+              live_staggered.left, live_staggered.top, live_staggered.right,
+              live_staggered.bottom, 3200.0, 980.0, &nx, &ny, &in_bounds) &&
+              in_bounds && near(nx, 0.5) && near(ny, 0.5),
+          "refreshed staggered bounds must keep cursor visible at midpoint");
+      ok &= Expect(
+          crossdesk::MapExtendedDisplayPointerToVirtualDesktop(
+              live_staggered.left, live_staggered.top, live_staggered.right,
+              live_staggered.bottom, 0.5f, 0.5f, &px, &py) &&
+              px == 3200 && py == 980,
+          "reverse mouse midpoint must hit refreshed staggered coordinates");
+      ok &= Expect(
+          crossdesk::MapExtendedDisplayPointerToVirtualDesktop(
+              live_staggered.left, live_staggered.top, live_staggered.right,
+              live_staggered.bottom, 1.0f, 1.0f, &px, &py) &&
+              px == 4479 && py == 1699,
+          "reverse mouse upper edge must clamp inside refreshed staggered rect");
+
+      // Dragged to negative left with negative vertical stagger [-2560, -180, 0, 1260].
+      const crossdesk::DisplayRect live_neg_left{-2560, -180, 0, 1260, false};
+      ok &= Expect(
+          crossdesk::MapHostCursorToExtendedDisplay(
+              live_neg_left.left, live_neg_left.top, live_neg_left.right,
+              live_neg_left.bottom, -1280.0, 540.0, &nx, &ny, &in_bounds) &&
+              in_bounds && near(nx, 0.5) && near(ny, 0.5),
+          "negative staggered bounds cursor mapping failed");
+      ok &= Expect(
+          crossdesk::MapExtendedDisplayPointerToVirtualDesktop(
+              live_neg_left.left, live_neg_left.top, live_neg_left.right,
+              live_neg_left.bottom, 0.0f, 0.0f, &px, &py) &&
+              px == -2560 && py == -180,
+          "negative staggered bounds (0,0) reverse mapping failed");
+      ok &= Expect(
+          crossdesk::MapExtendedDisplayPointerToVirtualDesktop(
+              live_neg_left.left, live_neg_left.top, live_neg_left.right,
+              live_neg_left.bottom, 1.0f, 1.0f, &px, &py) &&
+              px == -1 && py == 1259,
+          "negative staggered bounds (1,1) must not bleed onto primary x=0");
+    }
+
+    // 6. ResolveExtendedDisplayTargetPosition & InferExtendedDisplayPlacement.
+    {
+      const std::vector<crossdesk::DisplayRect> primary_only = {
+          crossdesk::DisplayRect{0, 0, 1920, 1080, true}};
+
+      // Exact flush staggered custom position on right is preserved verbatim.
+      const auto exact_right = crossdesk::ResolveExtendedDisplayTargetPosition(
+          primary_only, crossdesk::ExtendedDisplayPlacement::right, 1920, 1080,
+          true, 1920, 240);
+      ok &= Expect(exact_right.left == 1920 && exact_right.top == 240 &&
+                       exact_right.right == 3840 && exact_right.bottom == 1320,
+                   "flush staggered right custom position must be preserved verbatim");
+
+      // Exact flush staggered negative left position is preserved verbatim.
+      const auto exact_left = crossdesk::ResolveExtendedDisplayTargetPosition(
+          primary_only, crossdesk::ExtendedDisplayPlacement::left, 1920, 1080,
+          true, -1920, -200);
+      ok &= Expect(exact_left.left == -1920 && exact_left.top == -200 &&
+                       exact_left.right == 0 && exact_left.bottom == 880,
+                   "flush staggered negative left custom position must be preserved");
+
+      // Detached custom position (primary shrank from 2560 -> 1920) snaps flush
+      // to x=1920 while preserving vertical stagger y=240.
+      const auto snapped_right = crossdesk::ResolveExtendedDisplayTargetPosition(
+          primary_only, crossdesk::ExtendedDisplayPlacement::right, 1920, 1080,
+          true, 2560, 240);
+      ok &= Expect(snapped_right.left == 1920 && snapped_right.top == 240 &&
+                       crossdesk::DisplayRectsTouchEdge(primary_only[0], snapped_right),
+                   "detached custom position must snap to nearest edge keeping stagger");
+
+      // Overlapping custom position falls back to ComputeExtendedDisplayPosition.
+      const auto fallback_overlap = crossdesk::ResolveExtendedDisplayTargetPosition(
+          primary_only, crossdesk::ExtendedDisplayPlacement::top, 1920, 1080,
+          true, 500, 200);
+      ok &= Expect(fallback_overlap.left == 0 && fallback_overlap.top == -1080 &&
+                       !crossdesk::DisplayRectsOverlap(primary_only[0], fallback_overlap),
+                   "overlapping custom position must fall back to placement default");
+
+      // Placement inference from arbitrary staggered positions.
+      ok &= Expect(
+          crossdesk::InferExtendedDisplayPlacement(
+              primary_only, crossdesk::DisplayRect{1920, 240, 3840, 1320, false}) ==
+              crossdesk::ExtendedDisplayPlacement::right,
+          "staggered right display must infer right placement");
+      ok &= Expect(
+          crossdesk::InferExtendedDisplayPlacement(
+              primary_only, crossdesk::DisplayRect{-1920, -200, 0, 880, false}) ==
+              crossdesk::ExtendedDisplayPlacement::left,
+          "staggered negative left display must infer left placement");
+      ok &= Expect(
+          crossdesk::InferExtendedDisplayPlacement(
+              primary_only, crossdesk::DisplayRect{300, -1080, 2220, 0, false}) ==
+              crossdesk::ExtendedDisplayPlacement::top,
+          "staggered top display must infer top placement");
+      ok &= Expect(
+          crossdesk::InferExtendedDisplayPlacement(
+              primary_only, crossdesk::DisplayRect{-200, 1080, 1720, 2160, false}) ==
+              crossdesk::ExtendedDisplayPlacement::bottom,
+          "staggered bottom display must infer bottom placement");
+    }
+
+    // 7. PlanExtendedDisplayLayoutUpdate & BuildExtendedDisplayUpdateLayoutCommand
+    // & ResolveClientExtendedDisplayMouseControl.
+    {
+      crossdesk::ExtendedDisplayLiveLayoutState live{};
+      live.placement = crossdesk::ExtendedDisplayPlacement::right;
+      live.width = 2560;
+      live.height = 1440;
+      live.refresh_rate = 60;
+      live.dpi_percent = 125;
+      live.bounds = crossdesk::DisplayRect{1920, 240, 4480, 1680, false};
+      live.allow_input = true;
+
+      // Pure allow_input toggle without custom position must NOT rebuild topology
+      // or reset staggered bounds.
+      crossdesk::ExtendedDisplayCommand toggle_cmd{};
+      toggle_cmd.action = crossdesk::ExtendedDisplayAction::update_layout;
+      toggle_cmd.placement = live.placement;
+      toggle_cmd.width = live.width;
+      toggle_cmd.height = live.height;
+      toggle_cmd.refresh_rate = live.refresh_rate;
+      toggle_cmd.dpi_percent = 0;
+      toggle_cmd.allow_input = false;
+      auto plan = crossdesk::PlanExtendedDisplayLayoutUpdate(live, toggle_cmd);
+      ok &= Expect(!plan.need_topology_update && !plan.need_dpi_only_update &&
+                       plan.allow_input_changed && plan.input_disabled,
+                   "pure allow_input toggle must skip topology and DPI changes");
+
+      // Pure allow_input toggle carrying exact current custom bounds also skips topology.
+      toggle_cmd.has_custom_position = true;
+      toggle_cmd.custom_left = 1920;
+      toggle_cmd.custom_top = 240;
+      toggle_cmd.dpi_percent = 125;
+      plan = crossdesk::PlanExtendedDisplayLayoutUpdate(live, toggle_cmd);
+      ok &= Expect(!plan.need_topology_update && !plan.need_dpi_only_update &&
+                       plan.allow_input_changed && plan.input_disabled,
+                   "allow_input toggle with matching custom bounds must skip topology");
+
+      // Pure DPI change skips topology rebuild and sets need_dpi_only_update.
+      crossdesk::ExtendedDisplayCommand dpi_cmd = toggle_cmd;
+      dpi_cmd.allow_input = true;
+      dpi_cmd.dpi_percent = 150;
+      plan = crossdesk::PlanExtendedDisplayLayoutUpdate(live, dpi_cmd);
+      ok &= Expect(!plan.need_topology_update && plan.need_dpi_only_update &&
+                       !plan.allow_input_changed,
+                   "pure DPI change must use DPI-only fast path without topology rebuild");
+
+      // Dragging custom position triggers topology update.
+      crossdesk::ExtendedDisplayCommand move_cmd = toggle_cmd;
+      move_cmd.allow_input = true;
+      move_cmd.custom_top = 360;
+      plan = crossdesk::PlanExtendedDisplayLayoutUpdate(live, move_cmd);
+      ok &= Expect(plan.need_topology_update && !plan.need_dpi_only_update,
+                   "custom position change must trigger topology update");
+
+      // Changing placement triggers topology update.
+      crossdesk::ExtendedDisplayCommand place_cmd = toggle_cmd;
+      place_cmd.allow_input = true;
+      place_cmd.placement = crossdesk::ExtendedDisplayPlacement::left;
+      place_cmd.has_custom_position = false;
+      plan = crossdesk::PlanExtendedDisplayLayoutUpdate(live, place_cmd);
+      ok &= Expect(plan.need_topology_update,
+                   "placement change must trigger topology update");
+
+      // BuildExtendedDisplayUpdateLayoutCommand preserves live status geometry,
+      // DPI, and staggered (left, top).
+      crossdesk::ExtendedDisplayStatus active_st{};
+      active_st.state = crossdesk::ExtendedDisplayState::active;
+      active_st.placement = crossdesk::ExtendedDisplayPlacement::left;
+      active_st.applied_width = 2560;
+      active_st.applied_height = 1440;
+      active_st.refresh_rate = 90;
+      active_st.dpi_percent = 150;
+      active_st.left = -2560;
+      active_st.top = -120;
+      active_st.right = 0;
+      active_st.bottom = 1320;
+      active_st.allow_input = true;
+
+      crossdesk::ExtendedDisplayCommand fallback_init{};
+      fallback_init.action = crossdesk::ExtendedDisplayAction::start;
+      fallback_init.placement = crossdesk::ExtendedDisplayPlacement::right;
+      fallback_init.width = 1920;
+      fallback_init.height = 1080;
+      fallback_init.refresh_rate = 60;
+      fallback_init.dpi_percent = 100;
+      fallback_init.allow_input = false;
+
+      const auto built_live = crossdesk::BuildExtendedDisplayUpdateLayoutCommand(
+          active_st, true, fallback_init);
+      ok &= Expect(
+          built_live.action == crossdesk::ExtendedDisplayAction::update_layout &&
+              built_live.placement == crossdesk::ExtendedDisplayPlacement::left &&
+              built_live.width == 2560 && built_live.height == 1440 &&
+              built_live.refresh_rate == 90 && built_live.dpi_percent == 150 &&
+              built_live.allow_input && built_live.has_custom_position &&
+              built_live.custom_left == -2560 && built_live.custom_top == -120,
+          "update_layout builder must preserve live staggered geometry and DPI");
+
+      const auto built_init = crossdesk::BuildExtendedDisplayUpdateLayoutCommand(
+          crossdesk::ExtendedDisplayStatus{}, false, fallback_init);
+      ok &= Expect(
+          built_init.action == crossdesk::ExtendedDisplayAction::update_layout &&
+              built_init.placement == crossdesk::ExtendedDisplayPlacement::right &&
+              built_init.width == 1920 && built_init.height == 1080 &&
+              built_init.refresh_rate == 60 && built_init.dpi_percent == 100 &&
+              !built_init.allow_input && !built_init.has_custom_position,
+          "update_layout builder must fall back to initial command before active");
+
+      // ResolveClientExtendedDisplayMouseControl: only active updates input,
+      // transient failed/provisioning states never lock out control_mouse_.
+      ok &= Expect(
+          crossdesk::ResolveClientExtendedDisplayMouseControl(active_st, false) ==
+                  std::optional<bool>(true) &&
+              crossdesk::ResolveClientExtendedDisplayMouseControl(active_st, true) ==
+                  std::optional<bool>(false),
+          "active status must reflect allow_input gated by view_only");
+      crossdesk::ExtendedDisplayStatus failed_st{};
+      failed_st.state = crossdesk::ExtendedDisplayState::failed;
+      failed_st.allow_input = false;
+      failed_st.reason = crossdesk::kExtendedDisplayReasonTopologyFailed;
+      crossdesk::ExtendedDisplayStatus prov_st{};
+      prov_st.state = crossdesk::ExtendedDisplayState::provisioning;
+      prov_st.allow_input = false;
+      ok &= Expect(
+          !crossdesk::ResolveClientExtendedDisplayMouseControl(failed_st, false)
+               .has_value() &&
+              !crossdesk::ResolveClientExtendedDisplayMouseControl(prov_st, false)
+                   .has_value(),
+          "failed/provisioning status must not overwrite controller control_mouse_");
+
+      // 7b. Windows device-name prefix stripping & candidate matching
+      // ("\\.\DISPLAY2" vs capturer label "DISPLAY2", including WGC/GDI virtual
+      // slots with handle == nullptr).
+      ok &= Expect(
+          crossdesk::StripExtendedDisplayDevicePrefix("\\\\.\\DISPLAY2") ==
+                  "DISPLAY2" &&
+              crossdesk::StripExtendedDisplayDevicePrefix("DISPLAY2") ==
+                  "DISPLAY2" &&
+              crossdesk::ExtendedDisplayDeviceNamesMatch("\\\\.\\DISPLAY2",
+                                                         "DISPLAY2") &&
+              crossdesk::ExtendedDisplayDeviceNamesMatch("display2",
+                                                         "\\\\.\\DISPLAY2") &&
+              !crossdesk::ExtendedDisplayDeviceNamesMatch("\\\\.\\", "") &&
+              !crossdesk::ExtendedDisplayDeviceNamesMatch("", ""),
+          "device name matching must strip optional \\\\.\\ prefix case-insensitively");
+
+      int fake_mon_1 = 1;
+      int fake_mon_2 = 2;
+      const std::vector<crossdesk::DisplayInfo> wgc_candidates = {
+          crossdesk::DisplayInfo(&fake_mon_1, "DISPLAY1", true, 0, 0, 1920, 1080),
+          crossdesk::DisplayInfo(nullptr, "DISPLAY2", false, 0, 0, 0, 0),
+          crossdesk::DisplayInfo(&fake_mon_2, "DISPLAY3", false, 1920, 240, 4480, 1680),
+      };
+      ok &= Expect(
+          crossdesk::FindExtendedDisplayCandidateIndex(
+              wgc_candidates, "\\\\.\\DISPLAY2", &fake_mon_2,
+              crossdesk::DisplayRect{1920, 240, 4480, 1680, false}) == 1,
+          "prefixed device name \\\\.\\DISPLAY2 must match stripped DISPLAY2 slot even when handle is null");
+      ok &= Expect(
+          crossdesk::FindExtendedDisplayCandidateIndex(
+              wgc_candidates, "\\\\.\\DISPLAY9", &fake_mon_2,
+              crossdesk::DisplayRect{0, 0, 0, 0, false}) == 2,
+          "candidate lookup must fall back to HMONITOR when device name differs");
+      ok &= Expect(
+          crossdesk::FindExtendedDisplayCandidateIndex(
+              wgc_candidates, "", nullptr,
+              crossdesk::DisplayRect{1920, 240, 4480, 1680, false}) == 2,
+          "candidate lookup must fall back to exact physical bounds");
+      ok &= Expect(
+          crossdesk::FindExtendedDisplayCandidateIndex(
+              wgc_candidates, "\\\\.\\", nullptr,
+              crossdesk::DisplayRect{0, 0, 0, 0, false}) == -1,
+          "prefix-only device name with degenerate bounds must not match");
+    }
+
+    // 8. ExtendedDisplayPreferences value semantics & wire roundtrip (plus full
+    // filesystem persistence roundtrip when RemoteDisplaySettingsStore is linked).
+    {
+      crossdesk::ExtendedDisplayPreferences prefs{};
+      prefs.has_saved = true;
+      prefs.placement = crossdesk::ExtendedDisplayPlacement::left;
+      prefs.width = 2560;
+      prefs.height = 1440;
+      prefs.refresh_rate = 90;
+      prefs.dpi_percent = 150;
+      prefs.allow_input = true;
+      prefs.use_custom_resolution = true;
+      prefs.has_custom_position = true;
+      prefs.custom_left = -2560;
+      prefs.custom_top = -180;
+
+      crossdesk::ExtendedDisplayPreferences same = prefs;
+      crossdesk::ExtendedDisplayPreferences diff = prefs;
+      diff.custom_top = -120;
+      ok &= Expect(prefs == same && prefs != diff,
+                   "ExtendedDisplayPreferences equality must compare all fields");
+
+      crossdesk::RemoteAction cmd_wire{};
+      cmd_wire.type = crossdesk::ControlType::extended_display_command;
+      cmd_wire.extended_display_cmd.action =
+          crossdesk::ExtendedDisplayAction::start;
+      cmd_wire.extended_display_cmd.request_id = "pref-rt-1";
+      cmd_wire.extended_display_cmd.placement = prefs.placement;
+      cmd_wire.extended_display_cmd.width = prefs.width;
+      cmd_wire.extended_display_cmd.height = prefs.height;
+      cmd_wire.extended_display_cmd.refresh_rate = prefs.refresh_rate;
+      cmd_wire.extended_display_cmd.dpi_percent = prefs.dpi_percent;
+      cmd_wire.extended_display_cmd.allow_input = prefs.allow_input;
+      cmd_wire.extended_display_cmd.has_custom_position =
+          prefs.has_custom_position;
+      cmd_wire.extended_display_cmd.custom_left = prefs.custom_left;
+      cmd_wire.extended_display_cmd.custom_top = prefs.custom_top;
+      const std::string cmd_json = cmd_wire.to_json();
+      crossdesk::RemoteAction decoded_cmd{};
+      ok &= Expect(
+          decoded_cmd.from_json(cmd_json) &&
+              decoded_cmd.type ==
+                  crossdesk::ControlType::extended_display_command &&
+              decoded_cmd.extended_display_cmd ==
+                  cmd_wire.extended_display_cmd,
+          "ExtendedDisplayPreferences command wire roundtrip failed");
+
+      crossdesk::RemoteAction st_wire{};
+      st_wire.type = crossdesk::ControlType::extended_display_status;
+      st_wire.extended_display_st.state = crossdesk::ExtendedDisplayState::active;
+      st_wire.extended_display_st.request_id = "pref-rt-1";
+      st_wire.extended_display_st.placement = prefs.placement;
+      st_wire.extended_display_st.applied_width = prefs.width;
+      st_wire.extended_display_st.applied_height = prefs.height;
+      st_wire.extended_display_st.refresh_rate = prefs.refresh_rate;
+      st_wire.extended_display_st.dpi_percent = prefs.dpi_percent;
+      st_wire.extended_display_st.left = prefs.custom_left;
+      st_wire.extended_display_st.top = prefs.custom_top;
+      st_wire.extended_display_st.right = prefs.custom_left + prefs.width;
+      st_wire.extended_display_st.bottom = prefs.custom_top + prefs.height;
+      st_wire.extended_display_st.allow_input = prefs.allow_input;
+      const std::string st_json = st_wire.to_json();
+      crossdesk::RemoteAction decoded_st{};
+      ok &= Expect(
+          decoded_st.from_json(st_json) &&
+              decoded_st.type ==
+                  crossdesk::ControlType::extended_display_status &&
+              decoded_st.extended_display_st == st_wire.extended_display_st,
+          "ExtendedDisplayStatus with dpi_percent and negative bounds roundtrip failed");
+
+#if defined(CROSSDESK_TEST_SETTINGS_STORE_LINKED)
+      const auto tmp_dir =
+          std::filesystem::temp_directory_path() /
+          "crossdesk_extdisp_prefs_roundtrip_dir";
+      const auto tmp_path = tmp_dir / "remote_display_settings.json";
+      std::error_code ec;
+      std::filesystem::remove_all(tmp_dir, ec);
+      {
+        crossdesk::RemoteDisplaySettingsStore writer;
+        ok &= Expect(writer.Load(tmp_path),
+                     "RemoteDisplaySettingsStore initial Load must succeed");
+        ok &= Expect(writer.SaveExtendedDisplayPreferences("host-key-1", prefs),
+                     "SaveExtendedDisplayPreferences must persist preferences");
+      }
+      {
+        crossdesk::RemoteDisplaySettingsStore reader;
+        ok &= Expect(reader.Load(tmp_path),
+                     "RemoteDisplaySettingsStore reload must succeed");
+        const auto loaded = reader.GetExtendedDisplayPreferences("host-key-1");
+        ok &= Expect(loaded == prefs,
+                     "Reloaded ExtendedDisplayPreferences must roundtrip exactly");
+        const auto missing = reader.GetExtendedDisplayPreferences("other-host");
+        ok &= Expect(!missing.has_saved,
+                     "Unknown device must report has_saved=false");
+      }
+      std::filesystem::remove_all(tmp_dir, ec);
+#endif
+    }
   }
   return ok ? 0 : 1;
 }

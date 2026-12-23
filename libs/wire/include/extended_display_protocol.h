@@ -36,6 +36,10 @@ inline constexpr std::size_t kMaxExtendedDisplayRequestIdBytes = 64;
 inline constexpr std::size_t kMaxExtendedDisplayReasonBytes = 128;
 inline constexpr int kMinExtendedDisplayCoord = -65536;
 inline constexpr int kMaxExtendedDisplayCoord = 65536;
+inline constexpr int kMinExtendedDisplayCustomCoord = -32768;
+inline constexpr int kMaxExtendedDisplayCustomCoord = 32768;
+inline constexpr int kMinExtendedDisplayDpiPercent = 100;
+inline constexpr int kMaxExtendedDisplayDpiPercent = 300;
 
 inline constexpr uint32_t kExtendedDisplayRecoveryVersion = 1;
 inline constexpr std::size_t kMaxExtendedDisplayRecoveryJsonBytes = 16 * 1024;
@@ -252,6 +256,9 @@ struct ExtendedDisplayCommand {
   int refresh_rate = 0;
   int dpi_percent = 0;
   bool allow_input = true;
+  bool has_custom_position = false;
+  int custom_left = 0;
+  int custom_top = 0;
 };
 
 inline bool operator==(const ExtendedDisplayCommand& a,
@@ -259,7 +266,9 @@ inline bool operator==(const ExtendedDisplayCommand& a,
   return a.action == b.action && a.request_id == b.request_id &&
          a.placement == b.placement && a.width == b.width &&
          a.height == b.height && a.refresh_rate == b.refresh_rate &&
-         a.dpi_percent == b.dpi_percent && a.allow_input == b.allow_input;
+         a.dpi_percent == b.dpi_percent && a.allow_input == b.allow_input &&
+         a.has_custom_position == b.has_custom_position &&
+         a.custom_left == b.custom_left && a.custom_top == b.custom_top;
 }
 
 inline bool operator!=(const ExtendedDisplayCommand& a,
@@ -274,6 +283,7 @@ struct ExtendedDisplayStatus {
   int applied_width = 0;
   int applied_height = 0;
   int refresh_rate = 0;
+  int dpi_percent = 0;
   int left = 0;
   int top = 0;
   int right = 0;
@@ -287,9 +297,10 @@ inline bool operator==(const ExtendedDisplayStatus& a,
   return a.state == b.state && a.request_id == b.request_id &&
          a.placement == b.placement && a.applied_width == b.applied_width &&
          a.applied_height == b.applied_height &&
-         a.refresh_rate == b.refresh_rate && a.left == b.left &&
-         a.top == b.top && a.right == b.right && a.bottom == b.bottom &&
-         a.allow_input == b.allow_input && a.reason == b.reason;
+         a.refresh_rate == b.refresh_rate && a.dpi_percent == b.dpi_percent &&
+         a.left == b.left && a.top == b.top && a.right == b.right &&
+         a.bottom == b.bottom && a.allow_input == b.allow_input &&
+         a.reason == b.reason;
 }
 
 inline bool operator!=(const ExtendedDisplayStatus& a,
@@ -356,6 +367,28 @@ inline constexpr bool IsValidExtendedDisplayDpiPercent(
   return false;
 }
 
+inline constexpr bool IsValidExtendedDisplayStatusDpiPercent(
+    int dpi_percent) noexcept {
+  return dpi_percent == 0 ||
+         (dpi_percent >= kMinExtendedDisplayDpiPercent &&
+          dpi_percent <= kMaxExtendedDisplayDpiPercent);
+}
+
+inline constexpr bool ValidExtendedDisplayCustomCoord(int coord) noexcept {
+  return coord >= kMinExtendedDisplayCustomCoord &&
+         coord <= kMaxExtendedDisplayCustomCoord;
+}
+
+inline constexpr int ClampExtendedDisplayCustomCoord(int coord) noexcept {
+  if (coord < kMinExtendedDisplayCustomCoord) {
+    return kMinExtendedDisplayCustomCoord;
+  }
+  if (coord > kMaxExtendedDisplayCustomCoord) {
+    return kMaxExtendedDisplayCustomCoord;
+  }
+  return coord;
+}
+
 inline constexpr int NormalizeExtendedDisplayDpiPercent(
     int dpi_percent) noexcept {
   if (dpi_percent <= 0) return 0;
@@ -418,11 +451,21 @@ inline ExtendedDisplayCommand NormalizeExtendedDisplayCommand(
                                        &out.height);
     out.refresh_rate = NormalizeExtendedDisplayRefreshRate(out.refresh_rate);
     out.dpi_percent = NormalizeExtendedDisplayDpiPercent(out.dpi_percent);
+    if (out.has_custom_position) {
+      out.custom_left = ClampExtendedDisplayCustomCoord(out.custom_left);
+      out.custom_top = ClampExtendedDisplayCustomCoord(out.custom_top);
+    } else {
+      out.custom_left = 0;
+      out.custom_top = 0;
+    }
   } else {
     out.width = 0;
     out.height = 0;
     out.refresh_rate = 0;
     out.dpi_percent = 0;
+    out.has_custom_position = false;
+    out.custom_left = 0;
+    out.custom_top = 0;
   }
   return out;
 }
@@ -433,6 +476,11 @@ inline bool ValidExtendedDisplayCommand(
       !ValidExtendedDisplayPlacement(static_cast<int64_t>(cmd.placement)) ||
       !ValidExtendedDisplayRequestId(cmd.request_id) ||
       !IsValidExtendedDisplayDpiPercent(cmd.dpi_percent)) {
+    return false;
+  }
+  if (cmd.has_custom_position &&
+      (!ValidExtendedDisplayCustomCoord(cmd.custom_left) ||
+       !ValidExtendedDisplayCustomCoord(cmd.custom_top))) {
     return false;
   }
   if (cmd.action == ExtendedDisplayAction::start ||
@@ -452,6 +500,7 @@ inline bool ValidExtendedDisplayStatus(
   if (!ValidExtendedDisplayState(static_cast<int64_t>(status.state)) ||
       !ValidExtendedDisplayPlacement(static_cast<int64_t>(status.placement)) ||
       !ValidExtendedDisplayRequestId(status.request_id) ||
+      !IsValidExtendedDisplayStatusDpiPercent(status.dpi_percent) ||
       status.reason.find('\0') != std::string::npos) {
     return false;
   }
@@ -662,6 +711,232 @@ inline DisplayRect ComputeExtendedDisplayPosition(
       return make_rect(center_x, max_bottom);
   }
   return make_rect(max_right, center_y);
+}
+
+// True when two non-overlapping rectangles share a positive-length horizontal
+// or vertical edge segment so the cursor can traverse between them.
+inline constexpr bool DisplayRectsTouchEdge(const DisplayRect& a,
+                                            const DisplayRect& b) noexcept {
+  if (DisplayRectsOverlap(a, b)) return false;
+  const bool vertical_touch =
+      (static_cast<int64_t>(a.right) == static_cast<int64_t>(b.left) ||
+       static_cast<int64_t>(a.left) == static_cast<int64_t>(b.right)) &&
+      ((std::min)(static_cast<int64_t>(a.bottom),
+                  static_cast<int64_t>(b.bottom)) >
+       (std::max)(static_cast<int64_t>(a.top), static_cast<int64_t>(b.top)));
+  const bool horizontal_touch =
+      (static_cast<int64_t>(a.bottom) == static_cast<int64_t>(b.top) ||
+       static_cast<int64_t>(a.top) == static_cast<int64_t>(b.bottom)) &&
+      ((std::min)(static_cast<int64_t>(a.right),
+                  static_cast<int64_t>(b.right)) >
+       (std::max)(static_cast<int64_t>(a.left), static_cast<int64_t>(b.left)));
+  return vertical_touch || horizontal_touch;
+}
+
+// Resolves the target virtual-desktop rectangle for an extended display.
+// When |has_custom_position| is true and the requested custom (left, top) does
+// not overlap any existing display:
+//  - If already flush against an existing display edge, preserves the exact
+//    staggered coordinates verbatim.
+//  - If detached (e.g. an existing physical monitor changed resolution), snaps
+//    to the nearest non-overlapping display edge while keeping the stagger
+//    offset along the perpendicular axis.
+// Falls back to ComputeExtendedDisplayPosition if custom coordinates are absent,
+// out of bounds, overlapping, or cannot snap without overlap.
+inline DisplayRect ResolveExtendedDisplayTargetPosition(
+    const std::vector<DisplayRect>& existing_displays,
+    ExtendedDisplayPlacement placement, int width, int height,
+    bool has_custom_position, int custom_left, int custom_top) {
+  int norm_w = width;
+  int norm_h = height;
+  if (norm_w <= 0 || norm_h <= 0) {
+    NormalizeExtendedDisplayResolution(width, height, &norm_w, &norm_h);
+  }
+
+  std::vector<DisplayRect> valid;
+  valid.reserve(existing_displays.size());
+  for (const auto& d : existing_displays) {
+    if (d.Valid()) valid.push_back(d);
+  }
+
+  if (!has_custom_position || valid.empty() ||
+      !ValidExtendedDisplayCustomCoord(custom_left) ||
+      !ValidExtendedDisplayCustomCoord(custom_top)) {
+    return ComputeExtendedDisplayPosition(valid, placement, norm_w, norm_h);
+  }
+
+  const int64_t w64 = static_cast<int64_t>(norm_w);
+  const int64_t h64 = static_cast<int64_t>(norm_h);
+  const int64_t min_coord = static_cast<int64_t>(kMinExtendedDisplayCoord);
+  const int64_t max_coord = static_cast<int64_t>(kMaxExtendedDisplayCoord);
+
+  auto make_valid_rect = [&](int64_t x, int64_t y, DisplayRect* out) -> bool {
+    if (x < min_coord || x + w64 > max_coord || y < min_coord ||
+        y + h64 > max_coord) {
+      return false;
+    }
+    *out = DisplayRect{static_cast<int>(x), static_cast<int>(y),
+                       static_cast<int>(x + w64), static_cast<int>(y + h64),
+                       false};
+    return true;
+  };
+
+  auto overlaps_any = [&](const DisplayRect& rect) -> bool {
+    for (const auto& d : valid) {
+      if (DisplayRectsOverlap(rect, d)) return true;
+    }
+    return false;
+  };
+
+  auto touches_any_edge = [&](const DisplayRect& rect) -> bool {
+    for (const auto& d : valid) {
+      if (DisplayRectsTouchEdge(rect, d)) return true;
+    }
+    return false;
+  };
+
+  DisplayRect candidate{};
+  if (!make_valid_rect(static_cast<int64_t>(custom_left),
+                       static_cast<int64_t>(custom_top), &candidate) ||
+      overlaps_any(candidate)) {
+    return ComputeExtendedDisplayPosition(valid, placement, norm_w, norm_h);
+  }
+
+  if (touches_any_edge(candidate)) {
+    return candidate;
+  }
+
+  // Detached custom coordinates: snap flush to the nearest display edge while
+  // preserving any stagger offset along the shared edge axis.
+  auto snap_axis = [](int64_t pos, int64_t size, int64_t d_start,
+                      int64_t d_end) -> int64_t {
+    if (pos < d_end && pos + size > d_start) {
+      return pos;
+    }
+    const int64_t d_size = d_end - d_start;
+    const int64_t min_edge = (std::min)(size, d_size);
+    const int64_t overlap = (std::min)(int64_t{64}, min_edge);
+    if (pos + size <= d_start) {
+      return d_start - size + overlap;
+    }
+    return d_end - overlap;
+  };
+
+  bool found_snap = false;
+  DisplayRect best_snap{};
+  int64_t best_dist_sq = (std::numeric_limits<int64_t>::max)();
+  const int64_t req_x = static_cast<int64_t>(custom_left);
+  const int64_t req_y = static_cast<int64_t>(custom_top);
+
+  auto try_candidate = [&](int64_t sx, int64_t sy) {
+    DisplayRect snapped{};
+    if (!make_valid_rect(sx, sy, &snapped)) return;
+    if (overlaps_any(snapped) || !touches_any_edge(snapped)) return;
+    const int64_t dx = sx - req_x;
+    const int64_t dy = sy - req_y;
+    const int64_t dist_sq = dx * dx + dy * dy;
+    if (!found_snap || dist_sq < best_dist_sq) {
+      found_snap = true;
+      best_snap = snapped;
+      best_dist_sq = dist_sq;
+    }
+  };
+
+  for (const auto& d : valid) {
+    const int64_t d_left = static_cast<int64_t>(d.left);
+    const int64_t d_top = static_cast<int64_t>(d.top);
+    const int64_t d_right = static_cast<int64_t>(d.right);
+    const int64_t d_bottom = static_cast<int64_t>(d.bottom);
+
+    const int64_t snapped_y = snap_axis(req_y, h64, d_top, d_bottom);
+    try_candidate(d_left - w64, snapped_y);
+    try_candidate(d_right, snapped_y);
+
+    const int64_t snapped_x = snap_axis(req_x, w64, d_left, d_right);
+    try_candidate(snapped_x, d_top - h64);
+    try_candidate(snapped_x, d_bottom);
+  }
+
+  if (found_snap) {
+    return best_snap;
+  }
+  return ComputeExtendedDisplayPosition(valid, placement, norm_w, norm_h);
+}
+
+// Infers the coarse side placement (left/right/top/bottom) of |virtual_rect|
+// relative to the primary display in |existing_displays|.
+inline ExtendedDisplayPlacement InferExtendedDisplayPlacement(
+    const std::vector<DisplayRect>& existing_displays,
+    const DisplayRect& virtual_rect,
+    ExtendedDisplayPlacement fallback = ExtendedDisplayPlacement::right) noexcept {
+  if (!virtual_rect.Valid()) return fallback;
+
+  const DisplayRect* primary = nullptr;
+  for (const auto& d : existing_displays) {
+    if (d.Valid() && d.is_primary) {
+      primary = &d;
+      break;
+    }
+  }
+  if (primary == nullptr) {
+    for (const auto& d : existing_displays) {
+      if (d.Valid() && d.left <= 0 && d.right > 0 && d.top <= 0 && d.bottom > 0) {
+        primary = &d;
+        break;
+      }
+    }
+  }
+  if (primary == nullptr) {
+    for (const auto& d : existing_displays) {
+      if (d.Valid()) {
+        primary = &d;
+        break;
+      }
+    }
+  }
+  if (primary == nullptr) return fallback;
+
+  const bool strictly_left = virtual_rect.right <= primary->left;
+  const bool strictly_right = virtual_rect.left >= primary->right;
+  const bool strictly_top = virtual_rect.bottom <= primary->top;
+  const bool strictly_bottom = virtual_rect.top >= primary->bottom;
+  const int separated_sides = (strictly_left ? 1 : 0) +
+                              (strictly_right ? 1 : 0) +
+                              (strictly_top ? 1 : 0) +
+                              (strictly_bottom ? 1 : 0);
+  if (separated_sides == 1) {
+    if (strictly_left) return ExtendedDisplayPlacement::left;
+    if (strictly_right) return ExtendedDisplayPlacement::right;
+    if (strictly_top) return ExtendedDisplayPlacement::top;
+    return ExtendedDisplayPlacement::bottom;
+  }
+
+  const int64_t dx2 = (static_cast<int64_t>(virtual_rect.left) +
+                       static_cast<int64_t>(virtual_rect.right)) -
+                      (static_cast<int64_t>(primary->left) +
+                       static_cast<int64_t>(primary->right));
+  const int64_t dy2 = (static_cast<int64_t>(virtual_rect.top) +
+                       static_cast<int64_t>(virtual_rect.bottom)) -
+                      (static_cast<int64_t>(primary->top) +
+                       static_cast<int64_t>(primary->bottom));
+  const int64_t span_x = (static_cast<int64_t>(primary->right) -
+                          static_cast<int64_t>(primary->left)) +
+                         (static_cast<int64_t>(virtual_rect.right) -
+                          static_cast<int64_t>(virtual_rect.left));
+  const int64_t span_y = (static_cast<int64_t>(primary->bottom) -
+                          static_cast<int64_t>(primary->top)) +
+                         (static_cast<int64_t>(virtual_rect.bottom) -
+                          static_cast<int64_t>(virtual_rect.top));
+  const int64_t abs_dx2 = dx2 >= 0 ? dx2 : -dx2;
+  const int64_t abs_dy2 = dy2 >= 0 ? dy2 : -dy2;
+
+  if (abs_dx2 == 0 && abs_dy2 == 0) return fallback;
+  if (abs_dx2 * span_y >= abs_dy2 * span_x) {
+    return dx2 < 0 ? ExtendedDisplayPlacement::left
+                   : ExtendedDisplayPlacement::right;
+  }
+  return dy2 < 0 ? ExtendedDisplayPlacement::top
+                 : ExtendedDisplayPlacement::bottom;
 }
 
 // Persistent crash-recovery record written before plugging an extended virtual

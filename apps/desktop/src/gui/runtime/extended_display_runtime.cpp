@@ -45,6 +45,9 @@ namespace {
 #if defined(_WIN32)
 constexpr const char* kExtendedDisplayStreamId = "Display1";
 constexpr auto kReadinessCacheTtl = std::chrono::seconds(15);
+constexpr auto kGeometryPollInterval = std::chrono::milliseconds(250);
+constexpr auto kGeometryHintMinInterval = std::chrono::milliseconds(50);
+constexpr auto kMouseInjectFailLogInterval = std::chrono::seconds(2);
 #endif
 constexpr auto kScreenLockPollInterval = std::chrono::milliseconds(250);
 constexpr auto kCapturerRebuildCooldown = std::chrono::seconds(2);
@@ -114,22 +117,14 @@ void SetWindowsButtonInput(MOUSEINPUT& input, MouseFlag flag) {
 }
 
 int FindVirtualDisplayCandidateIndex(const std::vector<DisplayInfo>& candidates,
+                                     const std::string& device_name,
                                      HMONITOR monitor, const RECT& bounds) {
-  if (monitor != nullptr) {
-    for (std::size_t i = 0; i < candidates.size(); ++i) {
-      if (candidates[i].handle == static_cast<void*>(monitor)) {
-        return static_cast<int>(i);
-      }
-    }
-  }
-  for (std::size_t i = 0; i < candidates.size(); ++i) {
-    const auto& d = candidates[i];
-    if (d.left == bounds.left && d.top == bounds.top &&
-        d.right == bounds.right && d.bottom == bounds.bottom) {
-      return static_cast<int>(i);
-    }
-  }
-  return -1;
+  const DisplayRect rect{static_cast<int>(bounds.left),
+                         static_cast<int>(bounds.top),
+                         static_cast<int>(bounds.right),
+                         static_cast<int>(bounds.bottom), false};
+  return FindExtendedDisplayCandidateIndex(
+      candidates, device_name, static_cast<const void*>(monitor), rect);
 }
 #endif
 
@@ -141,14 +136,40 @@ struct ExtendedDisplayRuntime::CaptureShared {
   std::atomic<bool> active{true};
   std::atomic<bool> keyframe_pending{true};
   std::atomic<bool> backend_reset{false};
+  std::atomic<bool> geometry_dirty{false};
   std::atomic<int> target_fps{kDefaultExtendedDisplayRefreshRate};
   std::atomic<int64_t> last_frame_ns{0};
+  std::atomic<int> last_frame_width{0};
+  std::atomic<int> last_frame_height{0};
   bool show_cursor = false;
   bool is_gdi = false;
 #if defined(_WIN32)
+  std::mutex cursor_state_mutex;
   void* cursor_monitor = nullptr;
   bool cursor_embedded = false;
+
+  void SetCursorMonitor(void* next_monitor) {
+    std::lock_guard lock(cursor_state_mutex);
+    if (cursor_monitor == next_monitor) return;
+    if (cursor_embedded && cursor_monitor != nullptr) {
+      SharedCapturedCursorState().UpdateIndependent(false, cursor_monitor);
+    }
+    cursor_monitor = next_monitor;
+    if (cursor_embedded && cursor_monitor != nullptr) {
+      SharedCapturedCursorState().UpdateIndependent(true, cursor_monitor);
+    }
+  }
+
+  void ObserveFrameCursorEmbedded(bool embedded) {
+    std::lock_guard lock(cursor_state_mutex);
+    if (cursor_monitor == nullptr || cursor_embedded == embedded) return;
+    cursor_embedded = embedded;
+    SharedCapturedCursorState().UpdateIndependent(cursor_embedded,
+                                                  cursor_monitor);
+  }
+
   ~CaptureShared() {
+    std::lock_guard lock(cursor_state_mutex);
     if (cursor_embedded && cursor_monitor != nullptr) {
       SharedCapturedCursorState().UpdateIndependent(false, cursor_monitor);
     }
@@ -283,10 +304,13 @@ void ExtendedDisplayRuntime::Shutdown() {
   }
 
 #if defined(_WIN32)
-  if (platform_ &&
-      (platform_->handle.active || platform_->handle.plugged_count > 0)) {
-    std::string release_err;
-    ReleaseExtendedUsbmmiddDisplay(&platform_->handle, &release_err);
+  {
+    std::lock_guard handle_lock(handle_op_mutex_);
+    if (platform_ &&
+        (platform_->handle.active || platform_->handle.plugged_count > 0)) {
+      std::string release_err;
+      ReleaseExtendedUsbmmiddDisplay(&platform_->handle, &release_err);
+    }
   }
 #endif
 
@@ -297,10 +321,15 @@ void ExtendedDisplayRuntime::Shutdown() {
     host_state_ = ExtendedDisplayState::idle;
     applied_width_ = 0;
     applied_height_ = 0;
+    applied_dpi_percent_ = 0;
     bounds_ = {};
     active_monitor_handle_ = nullptr;
     active_device_name_.clear();
     extended_only_controllers_.clear();
+  }
+  {
+    std::lock_guard lock(client_state_mutex_);
+    client_last_active_status_.clear();
   }
 
   if (first_shutdown && !prev_owner.empty()) {
@@ -604,6 +633,7 @@ void ExtendedDisplayRuntime::HandleControllerCommand(
     pending.state = ExtendedDisplayState::provisioning;
     pending.request_id = norm_cmd.request_id;
     pending.placement = norm_cmd.placement;
+    pending.dpi_percent = norm_cmd.dpi_percent;
     pending.allow_input = norm_cmd.allow_input;
     SendHostStatus(remote_id, pending);
 
@@ -658,11 +688,24 @@ void ExtendedDisplayRuntime::HandleHostStatus(
     props->extended_display_status_received_ = true;
     ++props->extended_display_status_revision_;
   }
-  if (props->extended_display_only_.load()) {
+  {
+    std::lock_guard lock(client_state_mutex_);
     if (status.state == ExtendedDisplayState::active) {
-      const bool allow = !props->view_only_.load() && status.allow_input;
-      props->control_mouse_ = allow;
-      props->enable_mouse_control_ = allow;
+      client_last_active_status_[remote_id] = status;
+    } else if (status.state == ExtendedDisplayState::idle ||
+               status.state == ExtendedDisplayState::driver_missing ||
+               status.state == ExtendedDisplayState::requires_elevation ||
+               (status.state == ExtendedDisplayState::failed &&
+                status.applied_width == 0 && status.applied_height == 0)) {
+      client_last_active_status_.erase(remote_id);
+    }
+  }
+  if (props->extended_display_only_.load()) {
+    if (const auto mouse_control = ResolveClientExtendedDisplayMouseControl(
+            status, props->view_only_.load());
+        mouse_control.has_value()) {
+      props->control_mouse_ = *mouse_control;
+      props->enable_mouse_control_ = *mouse_control;
     } else if (status.state == ExtendedDisplayState::idle &&
                status.reason.empty()) {
       props->host_extended_display_driver_ready_.store(
@@ -672,12 +715,13 @@ void ExtendedDisplayRuntime::HandleHostStatus(
           false, std::memory_order_relaxed);
     }
   }
-  LOG_INFO("Extended display status: remote={} state={} placement={} {}x{}@{} "
-           "bounds=[{},{},{},{}] allow_input={} reason={}",
+  LOG_INFO("Extended display status: remote={} state={} placement={} "
+           "{}x{}@{} dpi={}% bounds=[{},{},{},{}] allow_input={} reason={}",
            remote_id, ExtendedDisplayStateName(status.state),
            ExtendedDisplayPlacementName(status.placement), status.applied_width,
-           status.applied_height, status.refresh_rate, status.left, status.top,
-           status.right, status.bottom, status.allow_input, status.reason);
+           status.applied_height, status.refresh_rate, status.dpi_percent,
+           status.left, status.top, status.right, status.bottom,
+           status.allow_input, status.reason);
   NotifyClientStatus(remote_id, status);
 }
 
@@ -690,6 +734,9 @@ void ExtendedDisplayRuntime::TickHost() {
   bool grace_expired = false;
   bool need_capturer_rebuild = false;
   bool prefer_gdi_fallback = false;
+#if defined(_WIN32)
+  bool should_poll_geometry = false;
+#endif
   std::string active_owner;
   uint64_t active_epoch = 0;
   uint64_t active_gen = 0;
@@ -706,28 +753,25 @@ void ExtendedDisplayRuntime::TickHost() {
       host_state_ = ExtendedDisplayState::stopping;
       active_gen = ++generation_;
     } else if (host_state_ == ExtendedDisplayState::active &&
-               !grace_timer_.Active() && capture_shared_) {
-      const bool reset =
-          capture_shared_->backend_reset.exchange(false, std::memory_order_acq_rel);
-      const int64_t last_ns =
-          capture_shared_->last_frame_ns.load(std::memory_order_relaxed);
-      const bool stalled =
-          !capture_shared_->is_gdi && last_ns > 0 &&
-          (SteadyNowNs() - last_ns) >=
-              std::chrono::duration_cast<std::chrono::nanoseconds>(
-                  kCapturerStallThreshold)
-                  .count();
-      if ((reset || stalled) &&
-          (last_capturer_rebuild_at_ == std::chrono::steady_clock::time_point{} ||
-           now - last_capturer_rebuild_at_ >= kCapturerRebuildCooldown)) {
-        need_capturer_rebuild = true;
-        prefer_gdi_fallback = stalled;
-        last_capturer_rebuild_at_ = now;
-        active_owner = owner_remote_id_;
-        active_epoch = owner_epoch_;
-        active_gen = generation_;
-        active_fps = applied_refresh_rate_;
-      }
+               !grace_timer_.Active()) {
+#if defined(_WIN32)
+      const bool frame_dirty =
+          capture_shared_ &&
+          capture_shared_->geometry_dirty.exchange(false,
+                                                   std::memory_order_acq_rel);
+      const bool pending_reset =
+          capture_shared_ &&
+          capture_shared_->backend_reset.load(std::memory_order_acquire);
+      const bool global_geom_hint =
+          owner_.display_geometry_changed_.load(std::memory_order_relaxed) &&
+          (last_geometry_poll_at_ == std::chrono::steady_clock::time_point{} ||
+           now - last_geometry_poll_at_ >= kGeometryHintMinInterval);
+      const bool interval_due =
+          last_geometry_poll_at_ == std::chrono::steady_clock::time_point{} ||
+          now - last_geometry_poll_at_ >= kGeometryPollInterval;
+      should_poll_geometry =
+          frame_dirty || pending_reset || global_geom_hint || interval_due;
+#endif
     }
   }
 
@@ -759,6 +803,124 @@ void ExtendedDisplayRuntime::TickHost() {
     job.send_reply = false;
     EnqueueWorkerJob(std::move(job));
     return;
+  }
+
+#if defined(_WIN32)
+  if (should_poll_geometry) {
+    last_geometry_poll_at_ = now;
+    ExtendedDisplayStatus push_status{};
+    bool should_push_status = false;
+    std::string push_owner;
+    {
+      std::unique_lock handle_lock(handle_op_mutex_, std::try_to_lock);
+      if (handle_lock.owns_lock()) {
+        uint64_t polled_gen = 0;
+        bool can_poll = false;
+        {
+          std::lock_guard lock(mutex_);
+          can_poll = !shutting_down_.load() &&
+                     host_state_ == ExtendedDisplayState::active &&
+                     !grace_timer_.Active() && platform_ &&
+                     platform_->handle.active;
+          polled_gen = generation_;
+        }
+        if (can_poll) {
+          const auto refreshed = RefreshExtendedDisplayGeometry(
+              &platform_->handle, /*query_dpi=*/true);
+          if (refreshed.ok && refreshed.changed) {
+            std::shared_ptr<CaptureShared> shared_copy;
+            void* next_cursor_monitor = nullptr;
+            {
+              std::lock_guard lock(mutex_);
+              if (!shutting_down_.load() && generation_ == polled_gen &&
+                  host_state_ == ExtendedDisplayState::active &&
+                  !grace_timer_.Active()) {
+                placement_ = refreshed.placement;
+                applied_width_ = refreshed.applied_width;
+                applied_height_ = refreshed.applied_height;
+                applied_refresh_rate_ = refreshed.applied_refresh_rate;
+                applied_dpi_percent_ = refreshed.applied_dpi_percent;
+                bounds_ = DisplayRect{static_cast<int>(refreshed.bounds.left),
+                                      static_cast<int>(refreshed.bounds.top),
+                                      static_cast<int>(refreshed.bounds.right),
+                                      static_cast<int>(refreshed.bounds.bottom),
+                                      false};
+                active_monitor_handle_ = static_cast<void*>(refreshed.monitor);
+                active_device_name_ = NarrowDeviceName(refreshed.device_name);
+                push_owner = owner_remote_id_;
+                push_status = BuildCurrentHostStatusLocked("");
+                should_push_status = !push_owner.empty();
+                shared_copy = capture_shared_;
+                next_cursor_monitor =
+                    (shared_copy && !shared_copy->show_cursor)
+                        ? active_monitor_handle_
+                        : nullptr;
+                if (refreshed.monitor_or_mode_changed) {
+                  need_capturer_rebuild = true;
+                  prefer_gdi_fallback = false;
+                  last_capturer_rebuild_at_ = now;
+                  active_owner = owner_remote_id_;
+                  active_epoch = owner_epoch_;
+                  active_gen = generation_;
+                  active_fps = applied_refresh_rate_;
+                  if (shared_copy) {
+                    shared_copy->backend_reset.store(
+                        false, std::memory_order_release);
+                  }
+                }
+              }
+            }
+            if (shared_copy && refreshed.monitor_or_mode_changed) {
+              shared_copy->SetCursorMonitor(next_cursor_monitor);
+            }
+            LOG_INFO(
+                "Extended display geometry refreshed: mode_or_mon={} "
+                "bounds_chg={} dpi_chg={} place_chg={} {}x{}@{} dpi={}% "
+                "bounds=[{},{},{},{}] placement={}",
+                refreshed.monitor_or_mode_changed, refreshed.bounds_changed,
+                refreshed.dpi_changed, refreshed.placement_changed,
+                refreshed.applied_width, refreshed.applied_height,
+                refreshed.applied_refresh_rate, refreshed.applied_dpi_percent,
+                refreshed.bounds.left, refreshed.bounds.top,
+                refreshed.bounds.right, refreshed.bounds.bottom,
+                ExtendedDisplayPlacementName(refreshed.placement));
+          }
+        }
+      }
+    }
+    if (should_push_status) {
+      SendHostStatus(push_owner, push_status);
+    }
+  }
+#endif
+
+  if (!need_capturer_rebuild) {
+    std::lock_guard lock(mutex_);
+    if (host_state_ == ExtendedDisplayState::active && !grace_timer_.Active() &&
+        capture_shared_) {
+      const bool reset = capture_shared_->backend_reset.exchange(
+          false, std::memory_order_acq_rel);
+      const int64_t last_ns =
+          capture_shared_->last_frame_ns.load(std::memory_order_relaxed);
+      const bool stalled =
+          !capture_shared_->is_gdi && last_ns > 0 &&
+          (SteadyNowNs() - last_ns) >=
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  kCapturerStallThreshold)
+                  .count();
+      if ((reset || stalled) &&
+          (last_capturer_rebuild_at_ ==
+               std::chrono::steady_clock::time_point{} ||
+           now - last_capturer_rebuild_at_ >= kCapturerRebuildCooldown)) {
+        need_capturer_rebuild = true;
+        prefer_gdi_fallback = stalled && !reset;
+        last_capturer_rebuild_at_ = now;
+        active_owner = owner_remote_id_;
+        active_epoch = owner_epoch_;
+        active_gen = generation_;
+        active_fps = applied_refresh_rate_;
+      }
+    }
   }
 
   if (need_capturer_rebuild && !active_owner.empty()) {
@@ -1044,6 +1206,9 @@ InputOutcome ExtendedDisplayRuntime::InjectHostMouse(
       mouse.flag != MouseFlag::move &&
       (mouse.relative ? GetPhysicalCursorPos(&target) != FALSE : true);
 
+  bool attempted_user_input = false;
+  DWORD last_user_error = ERROR_SUCCESS;
+  std::string service_response;
   const bool delivered = DispatchDesktopInput(
       [&] {
         return ShouldTryUserDesktopInput(owner_.windows_consent_ui_.load(),
@@ -1052,12 +1217,17 @@ InputOutcome ExtendedDisplayRuntime::InjectHostMouse(
                                          has_target ? &target : nullptr);
       },
       [&] {
+        attempted_user_input = true;
         SetLastError(ERROR_SUCCESS);
         const bool sent = SendInputOnUserDesktop(ip) == 1;
         const DWORD error = GetLastError();
+        last_user_error = error;
+        const bool service_available = owner_.local_service_available_.load();
         const bool blocked =
-            error == ERROR_ACCESS_DENIED || error == ERROR_GEN_FAILURE ||
-            error == ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION;
+            !sent &&
+            (error == ERROR_ACCESS_DENIED || error == ERROR_GEN_FAILURE ||
+             error == ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION ||
+             (error == ERROR_SUCCESS && service_available));
         return DesktopInputResult{
             sent, IsDesktopTransitionInputError(error) || blocked, blocked};
       },
@@ -1066,14 +1236,45 @@ InputOutcome ExtendedDisplayRuntime::InjectHostMouse(
                                       : static_cast<int>(target.x);
         const int sy = mouse.relative ? static_cast<int>(ip.mi.dy)
                                       : static_cast<int>(target.y);
-        const std::string response =
+        service_response =
             owner_.devices_.SendServiceMouseCommand(sx, sy, mouse);
-        const auto json = nlohmann::json::parse(response, nullptr, false);
+        const auto json =
+            nlohmann::json::parse(service_response, nullptr, false);
         const bool sent = json.is_object() && json.value("ok", false);
         const std::string err =
             json.is_object() ? json.value("error", "") : "";
+        if (!attempted_user_input &&
+            ((mouse.relative && err == "unknown_command") ||
+             (IsSideButton(mouse.flag) && err == "invalid_mouse_flag")) &&
+            PreferUserDesktopInput(IsCurrentSessionUserDesktopActive(),
+                                   owner_.windows_consent_ui_.load())) {
+          return {SendInputOnUserDesktop(ip) == 1};
+        }
         return {sent, IsDesktopInputSetupPending(err)};
       });
+
+  if (!delivered) {
+    const auto now = std::chrono::steady_clock::now();
+    bool should_log = false;
+    {
+      std::lock_guard lock(mutex_);
+      if (last_mouse_inject_fail_log_at_ ==
+              std::chrono::steady_clock::time_point{} ||
+          now - last_mouse_inject_fail_log_at_ >= kMouseInjectFailLogInterval) {
+        last_mouse_inject_fail_log_at_ = now;
+        should_log = true;
+      }
+    }
+    if (should_log) {
+      LOG_WARN("Extended display mouse injection failed: flag={} rel={} "
+               "target=({},{}) bounds=[{},{},{},{}] user_err={} "
+               "service_avail={} service_resp={}",
+               static_cast<int>(mouse.flag), mouse.relative, target.x, target.y,
+               bounds.left, bounds.top, bounds.right, bounds.bottom,
+               last_user_error, owner_.local_service_available_.load(),
+               service_response);
+    }
+  }
 
   if (delivered && button >= 0) {
     const unsigned bit = 1u << static_cast<unsigned>(button);
@@ -1155,6 +1356,7 @@ ExtendedDisplayStatus ExtendedDisplayRuntime::BuildCurrentHostStatusLocked(
   status.applied_width = applied_width_;
   status.applied_height = applied_height_;
   status.refresh_rate = applied_refresh_rate_;
+  status.dpi_percent = applied_dpi_percent_;
   status.left = bounds_.left;
   status.top = bounds_.top;
   status.right = bounds_.right;
@@ -1194,17 +1396,66 @@ bool ExtendedDisplayRuntime::StartCapturerForCurrentHandle(
 #if defined(_WIN32)
   HMONITOR monitor = nullptr;
   RECT bounds{0, 0, 0, 0};
-  {
-    std::lock_guard lock(mutex_);
-    if (shutting_down_.load() || generation_ != expected_generation ||
-        !platform_ || !platform_->handle.active) {
-      return false;
-    }
-    monitor = platform_->handle.monitor;
-    bounds = platform_->handle.bounds;
-  }
+  std::string device_name;
+  int clamped_fps = NormalizeExtendedDisplayRefreshRate(target_fps);
 
-  const int clamped_fps = NormalizeExtendedDisplayRefreshRate(target_fps);
+  auto refresh_handle_for_capture = [&]() -> bool {
+    ExtendedDisplayStatus changed_status{};
+    bool push_changed_status = false;
+    {
+      std::lock_guard handle_lock(handle_op_mutex_);
+      {
+        std::lock_guard lock(mutex_);
+        if (shutting_down_.load() || generation_ != expected_generation ||
+            !platform_ || !platform_->handle.active) {
+          return false;
+        }
+      }
+      const auto refreshed = RefreshExtendedDisplayGeometry(
+          &platform_->handle, /*query_dpi=*/true);
+      {
+        std::lock_guard lock(mutex_);
+        if (shutting_down_.load() || generation_ != expected_generation ||
+            !platform_ || !platform_->handle.active) {
+          return false;
+        }
+        if (refreshed.ok && refreshed.changed) {
+          placement_ = refreshed.placement;
+          applied_width_ = refreshed.applied_width;
+          applied_height_ = refreshed.applied_height;
+          applied_refresh_rate_ = refreshed.applied_refresh_rate;
+          applied_dpi_percent_ = refreshed.applied_dpi_percent;
+          bounds_ = DisplayRect{static_cast<int>(refreshed.bounds.left),
+                                static_cast<int>(refreshed.bounds.top),
+                                static_cast<int>(refreshed.bounds.right),
+                                static_cast<int>(refreshed.bounds.bottom),
+                                false};
+          active_monitor_handle_ = static_cast<void*>(refreshed.monitor);
+          active_device_name_ = NarrowDeviceName(refreshed.device_name);
+          if (host_state_ == ExtendedDisplayState::active &&
+              owner_remote_id_ == remote_id) {
+            changed_status = BuildCurrentHostStatusLocked("");
+            push_changed_status = true;
+          }
+        }
+        monitor = platform_->handle.monitor;
+        bounds = platform_->handle.bounds;
+        device_name = NarrowDeviceName(platform_->handle.device_name);
+        if (platform_->handle.applied_refresh_rate > 0) {
+          clamped_fps = NormalizeExtendedDisplayRefreshRate(
+              platform_->handle.applied_refresh_rate);
+        }
+      }
+    }
+    if (push_changed_status) {
+      SendHostStatus(remote_id, changed_status);
+    }
+    return true;
+  };
+
+  if (!refresh_handle_for_capture()) {
+    return false;
+  }
 
   auto try_backend = [&](std::unique_ptr<ScreenCapturer> backend,
                          const char* method_name, bool is_gdi) -> bool {
@@ -1214,7 +1465,8 @@ bool ExtendedDisplayRuntime::StartCapturerForCurrentHandle(
     shared->target_fps.store(clamped_fps, std::memory_order_relaxed);
     shared->show_cursor = show_cursor;
     shared->is_gdi = is_gdi;
-    shared->cursor_monitor = show_cursor ? nullptr : static_cast<void*>(monitor);
+    shared->SetCursorMonitor(show_cursor ? nullptr
+                                         : static_cast<void*>(monitor));
 
     const auto on_frame = [this, shared](
                               unsigned char* data, int size, int width,
@@ -1237,13 +1489,15 @@ bool ExtendedDisplayRuntime::StartCapturerForCurrentHandle(
         return;
       }
       shared->last_frame_ns.store(SteadyNowNs(), std::memory_order_relaxed);
-
-      if (shared->cursor_monitor != nullptr &&
-          shared->cursor_embedded != current_capture_frame.cursor_embedded) {
-        shared->cursor_embedded = current_capture_frame.cursor_embedded;
-        SharedCapturedCursorState().UpdateIndependent(shared->cursor_embedded,
-                                                      shared->cursor_monitor);
+      const int prev_w =
+          shared->last_frame_width.exchange(width, std::memory_order_relaxed);
+      const int prev_h =
+          shared->last_frame_height.exchange(height, std::memory_order_relaxed);
+      if (prev_w > 0 && prev_h > 0 && (prev_w != width || prev_h != height)) {
+        shared->geometry_dirty.store(true, std::memory_order_release);
       }
+
+      shared->ObserveFrameCursorEmbedded(current_capture_frame.cursor_embedded);
 
       MiniRtcVideoFrame frame{};
       frame.data = reinterpret_cast<const char*>(data);
@@ -1273,7 +1527,8 @@ bool ExtendedDisplayRuntime::StartCapturerForCurrentHandle(
       return false;
     }
     const auto candidates = backend->GetDisplayInfoList();
-    const int idx = FindVirtualDisplayCandidateIndex(candidates, monitor, bounds);
+    const int idx = FindVirtualDisplayCandidateIndex(candidates, device_name,
+                                                     monitor, bounds);
     if (idx < 0) {
       backend->Destroy();
       return false;
@@ -1315,6 +1570,9 @@ bool ExtendedDisplayRuntime::StartCapturerForCurrentHandle(
   if (!skip_dxgi) {
     for (int attempt = 0; attempt < 3; ++attempt) {
       if (shutting_down_.load()) return false;
+      if (attempt > 0 && !refresh_handle_for_capture()) {
+        return false;
+      }
       if (try_backend(std::make_unique<ScreenCapturerDxgi>(nullptr), "DXGI",
                       false)) {
         return true;
@@ -1323,6 +1581,9 @@ bool ExtendedDisplayRuntime::StartCapturerForCurrentHandle(
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
       }
     }
+  }
+  if (!refresh_handle_for_capture()) {
+    return false;
   }
   if (try_backend(WgcPluginCapturer::Create(nullptr), "WGC", false)) {
     return true;
@@ -1369,44 +1630,80 @@ void ExtendedDisplayRuntime::RunStartJob(const WorkerJob& job) {
 #if defined(_WIN32)
   const auto now = std::chrono::steady_clock::now();
   bool reusing_mounted = false;
-  ExtendedDisplayPlacement current_placement = ExtendedDisplayPlacement::right;
-  int current_w = 0;
-  int current_h = 0;
-  int current_hz = kDefaultExtendedDisplayRefreshRate;
+  bool reuse_input_disabled = false;
+  bool reuse_failed = false;
+  std::string reuse_err;
   {
-    std::lock_guard lock(mutex_);
-    if (shutting_down_.load() || generation_ != job.generation) return;
-    if (platform_ && platform_->handle.active &&
-        (grace_timer_.TryClaimReconnect(job.remote_id, now) ||
-         owner_remote_id_ == job.remote_id)) {
-      reusing_mounted = true;
-      current_placement = placement_;
-      current_w = applied_width_;
-      current_h = applied_height_;
-      current_hz = applied_refresh_rate_;
+    std::lock_guard handle_lock(handle_op_mutex_);
+    bool prev_allow_input = false;
+    {
+      std::lock_guard lock(mutex_);
+      if (shutting_down_.load() || generation_ != job.generation) return;
+      if (platform_ && platform_->handle.active &&
+          (grace_timer_.TryClaimReconnect(job.remote_id, now) ||
+           owner_remote_id_ == job.remote_id)) {
+        reusing_mounted = true;
+        prev_allow_input = allow_input_;
+      }
+    }
+
+    if (reusing_mounted) {
+      RefreshExtendedDisplayGeometry(&platform_->handle, /*query_dpi=*/true);
+      ExtendedDisplayLiveLayoutState live{};
+      live.placement = platform_->handle.placement;
+      live.width = platform_->handle.applied_width;
+      live.height = platform_->handle.applied_height;
+      live.refresh_rate = platform_->handle.applied_refresh_rate;
+      live.dpi_percent = platform_->handle.applied_dpi_percent;
+      live.bounds = DisplayRect{static_cast<int>(platform_->handle.bounds.left),
+                                static_cast<int>(platform_->handle.bounds.top),
+                                static_cast<int>(platform_->handle.bounds.right),
+                                static_cast<int>(platform_->handle.bounds.bottom),
+                                false};
+      live.allow_input = prev_allow_input;
+      const auto plan = PlanExtendedDisplayLayoutUpdate(live, job.cmd);
+      reuse_input_disabled = plan.input_disabled;
+      if (plan.need_topology_update) {
+        if (!UpdateExtendedUsbmmiddLayout(
+                &platform_->handle, job.cmd.placement, job.cmd.width,
+                job.cmd.height, job.cmd.refresh_rate, &reuse_err,
+                job.cmd.dpi_percent, job.cmd.has_custom_position,
+                job.cmd.custom_left, job.cmd.custom_top)) {
+          reuse_failed = true;
+        }
+      } else if (plan.need_dpi_only_update) {
+        bool dpi_applied = false;
+        std::string dpi_err;
+        const int live_dpi = ApplyExtendedDisplayDpiPercent(
+            platform_->handle.device_name, job.cmd.dpi_percent, &dpi_applied,
+            &dpi_err);
+        if (live_dpi > 0) {
+          platform_->handle.applied_dpi_percent = live_dpi;
+        }
+        RefreshExtendedDisplayGeometry(&platform_->handle, /*query_dpi=*/false);
+      }
     }
   }
 
+  if (reuse_failed) {
+    ExtendedDisplayStatus fail{};
+    fail.state = ExtendedDisplayState::failed;
+    fail.request_id = job.cmd.request_id;
+    fail.reason =
+        reuse_err.empty() ? kExtendedDisplayReasonTopologyFailed : reuse_err;
+    SendHostStatus(job.remote_id, fail);
+    return;
+  }
+
   if (reusing_mounted) {
-    const bool layout_changed =
-        (job.cmd.placement != current_placement) ||
-        (job.cmd.width != current_w) || (job.cmd.height != current_h) ||
-        (job.cmd.refresh_rate != current_hz);
-    if (layout_changed) {
-      std::string err;
-      if (!UpdateExtendedUsbmmiddLayout(
-              &platform_->handle, job.cmd.placement, job.cmd.width,
-              job.cmd.height, job.cmd.refresh_rate, &err)) {
-        ExtendedDisplayStatus fail{};
-        fail.state = ExtendedDisplayState::failed;
-        fail.request_id = job.cmd.request_id;
-        fail.reason = err.empty() ? kExtendedDisplayReasonTopologyFailed : err;
-        SendHostStatus(job.remote_id, fail);
-        return;
-      }
+    if (reuse_input_disabled) {
+      ReleaseHostMouseButtons(job.remote_id);
+      owner_.keyboard_.ReleaseRemotePressedKeys(
+          job.remote_id, "extended_display_input_disabled");
     }
     ExtendedDisplayStatus ready{};
     {
+      std::lock_guard handle_lock(handle_op_mutex_);
       std::lock_guard lock(mutex_);
       if (shutting_down_.load() || generation_ != job.generation) return;
       owner_remote_id_ = job.remote_id;
@@ -1416,6 +1713,7 @@ void ExtendedDisplayRuntime::RunStartJob(const WorkerJob& job) {
       applied_width_ = platform_->handle.applied_width;
       applied_height_ = platform_->handle.applied_height;
       applied_refresh_rate_ = platform_->handle.applied_refresh_rate;
+      applied_dpi_percent_ = platform_->handle.applied_dpi_percent;
       bounds_ = DisplayRect{static_cast<int>(platform_->handle.bounds.left),
                             static_cast<int>(platform_->handle.bounds.top),
                             static_cast<int>(platform_->handle.bounds.right),
@@ -1446,24 +1744,46 @@ void ExtendedDisplayRuntime::RunStartJob(const WorkerJob& job) {
       SendHostStatus(job.remote_id, fail);
       return;
     }
+    {
+      std::lock_guard lock(mutex_);
+      if (shutting_down_.load() || generation_ != job.generation) return;
+      ready = BuildCurrentHostStatusLocked(job.cmd.request_id);
+    }
     SendHostStatus(job.remote_id, ready);
     return;
   }
 
   // If a previous owner's virtual display is still mounted (e.g. expired grace
   // window), cleanly tear it down before provisioning a fresh display.
-  if (platform_ &&
-      (platform_->handle.active || platform_->handle.plugged_count > 0)) {
+  {
     std::string prev_owner;
+    bool had_previous = false;
     {
-      std::lock_guard lock(mutex_);
-      prev_owner = grace_timer_.OwnerId();
-      grace_timer_.Cancel();
+      std::lock_guard handle_lock(handle_op_mutex_);
+      if (platform_ &&
+          (platform_->handle.active || platform_->handle.plugged_count > 0)) {
+        had_previous = true;
+      }
     }
-    StopAndDestroyCapturerOutsideLock();
-    std::string release_err;
-    ReleaseExtendedUsbmmiddDisplay(&platform_->handle, &release_err);
-    if (!prev_owner.empty()) SetPrivacyExtendedActive(prev_owner, false);
+    if (had_previous) {
+      {
+        std::lock_guard lock(mutex_);
+        prev_owner = grace_timer_.OwnerId();
+        grace_timer_.Cancel();
+      }
+      StopAndDestroyCapturerOutsideLock();
+      {
+        std::lock_guard handle_lock(handle_op_mutex_);
+        if (platform_ &&
+            (platform_->handle.active || platform_->handle.plugged_count > 0)) {
+          std::string release_err;
+          ReleaseExtendedUsbmmiddDisplay(&platform_->handle, &release_err);
+        }
+      }
+      if (!prev_owner.empty()) {
+        SetPrivacyExtendedActive(prev_owner, false);
+      }
+    }
   }
 
   // Re-check privacy & lock right before plugging virtual hardware.
@@ -1493,6 +1813,10 @@ void ExtendedDisplayRuntime::RunStartJob(const WorkerJob& job) {
   req.width = job.cmd.width;
   req.height = job.cmd.height;
   req.refresh_rate = job.cmd.refresh_rate;
+  req.dpi_percent = job.cmd.dpi_percent;
+  req.has_custom_position = job.cmd.has_custom_position;
+  req.custom_left = job.cmd.custom_left;
+  req.custom_top = job.cmd.custom_top;
   req.allow_driver_install = false;
   req.recovery_io = MakePrivateFileExtendedRecoveryIo();
   if (!owner_.cache_path_.empty()) {
@@ -1528,10 +1852,29 @@ void ExtendedDisplayRuntime::RunStartJob(const WorkerJob& job) {
                      !owner_.privacy_.Engaged() &&
                      !owner_.privacy_.Requested() &&
                      !owner_.PrivacyDisplaysOff() && !IsHostScreenLocked();
-  {
+  ExtendedDisplayStatus ready{};
+  if (still_valid) {
+    std::lock_guard handle_lock(handle_op_mutex_);
     std::lock_guard lock(mutex_);
     if (generation_ != job.generation || owner_remote_id_ != job.remote_id) {
       still_valid = false;
+    } else {
+      platform_->handle = std::move(outcome.handle);
+      host_state_ = ExtendedDisplayState::active;
+      placement_ = platform_->handle.placement;
+      applied_width_ = platform_->handle.applied_width;
+      applied_height_ = platform_->handle.applied_height;
+      applied_refresh_rate_ = platform_->handle.applied_refresh_rate;
+      applied_dpi_percent_ = platform_->handle.applied_dpi_percent;
+      bounds_ = DisplayRect{static_cast<int>(platform_->handle.bounds.left),
+                            static_cast<int>(platform_->handle.bounds.top),
+                            static_cast<int>(platform_->handle.bounds.right),
+                            static_cast<int>(platform_->handle.bounds.bottom),
+                            false};
+      active_monitor_handle_ = static_cast<void*>(platform_->handle.monitor);
+      active_device_name_ = NarrowDeviceName(platform_->handle.device_name);
+      allow_input_ = job.cmd.allow_input;
+      ready = BuildCurrentHostStatusLocked(job.cmd.request_id);
     }
   }
   if (!still_valid) {
@@ -1548,25 +1891,6 @@ void ExtendedDisplayRuntime::RunStartJob(const WorkerJob& job) {
     return;
   }
 
-  ExtendedDisplayStatus ready{};
-  {
-    std::lock_guard lock(mutex_);
-    platform_->handle = std::move(outcome.handle);
-    host_state_ = ExtendedDisplayState::active;
-    placement_ = platform_->handle.placement;
-    applied_width_ = platform_->handle.applied_width;
-    applied_height_ = platform_->handle.applied_height;
-    applied_refresh_rate_ = platform_->handle.applied_refresh_rate;
-    bounds_ = DisplayRect{static_cast<int>(platform_->handle.bounds.left),
-                          static_cast<int>(platform_->handle.bounds.top),
-                          static_cast<int>(platform_->handle.bounds.right),
-                          static_cast<int>(platform_->handle.bounds.bottom),
-                          false};
-    active_monitor_handle_ = static_cast<void*>(platform_->handle.monitor);
-    active_device_name_ = NarrowDeviceName(platform_->handle.device_name);
-    allow_input_ = job.cmd.allow_input;
-    ready = BuildCurrentHostStatusLocked(job.cmd.request_id);
-  }
   SetPrivacyExtendedActive(job.remote_id, true);
 
   const int live_fps =
@@ -1581,8 +1905,11 @@ void ExtendedDisplayRuntime::RunStartJob(const WorkerJob& job) {
   const bool show_cursor = PrivacySessionPolicy::IsWebController(job.remote_id);
   if (!StartCapturerForCurrentHandle(job.remote_id, ready.refresh_rate,
                                      show_cursor, job.generation)) {
-    std::string rollback_err;
-    ReleaseExtendedUsbmmiddDisplay(&platform_->handle, &rollback_err);
+    {
+      std::lock_guard handle_lock(handle_op_mutex_);
+      std::string rollback_err;
+      ReleaseExtendedUsbmmiddDisplay(&platform_->handle, &rollback_err);
+    }
     SetPrivacyExtendedActive(job.remote_id, false);
     {
       std::lock_guard lock(mutex_);
@@ -1592,6 +1919,7 @@ void ExtendedDisplayRuntime::RunStartJob(const WorkerJob& job) {
         owner_epoch_ = 0;
         applied_width_ = 0;
         applied_height_ = 0;
+        applied_dpi_percent_ = 0;
         bounds_ = {};
         active_monitor_handle_ = nullptr;
         active_device_name_.clear();
@@ -1605,6 +1933,11 @@ void ExtendedDisplayRuntime::RunStartJob(const WorkerJob& job) {
     return;
   }
 
+  {
+    std::lock_guard lock(mutex_);
+    if (shutting_down_.load() || generation_ != job.generation) return;
+    ready = BuildCurrentHostStatusLocked(job.cmd.request_id);
+  }
   SendHostStatus(job.remote_id, ready);
 #else
   ExtendedDisplayStatus fail{};
@@ -1617,80 +1950,171 @@ void ExtendedDisplayRuntime::RunStartJob(const WorkerJob& job) {
 
 void ExtendedDisplayRuntime::RunUpdateLayoutJob(const WorkerJob& job) {
 #if defined(_WIN32)
-  bool need_topology_update = false;
+  ExtendedDisplayStatus reply{};
+  bool need_restart_capturer = false;
   bool input_disabled = false;
-  HMONITOR old_monitor = nullptr;
-  int old_w = 0;
-  int old_h = 0;
-  int old_hz = kDefaultExtendedDisplayRefreshRate;
+  bool aborted = false;
+
   {
-    std::lock_guard lock(mutex_);
-    if (shutting_down_.load() || generation_ != job.generation ||
-        host_state_ != ExtendedDisplayState::active ||
-        owner_remote_id_ != job.remote_id || !platform_ ||
-        !platform_->handle.active) {
-      return;
+    std::lock_guard handle_lock(handle_op_mutex_);
+    {
+      std::lock_guard lock(mutex_);
+      if (shutting_down_.load() || generation_ != job.generation ||
+          host_state_ != ExtendedDisplayState::active ||
+          owner_remote_id_ != job.remote_id || !platform_ ||
+          !platform_->handle.active) {
+        return;
+      }
     }
-    input_disabled = allow_input_ && !job.cmd.allow_input;
-    allow_input_ = job.cmd.allow_input;
-    old_monitor = platform_->handle.monitor;
-    old_w = applied_width_;
-    old_h = applied_height_;
-    old_hz = applied_refresh_rate_;
-    need_topology_update = (job.cmd.placement != placement_) ||
-                           (job.cmd.width != applied_width_) ||
-                           (job.cmd.height != applied_height_) ||
-                           (job.cmd.refresh_rate != applied_refresh_rate_);
+
+    // Refresh OS geometry first so allow_input-only or DPI-only updates compare
+    // against any local Windows Display Settings changes and never overwrite
+    // the user's dragged position.
+    RefreshExtendedDisplayGeometry(&platform_->handle, /*query_dpi=*/true);
+
+    ExtendedDisplayLiveLayoutState current{};
+    HMONITOR old_monitor = nullptr;
+    int old_w = 0;
+    int old_h = 0;
+    int old_hz = kDefaultExtendedDisplayRefreshRate;
+    {
+      std::lock_guard lock(mutex_);
+      if (shutting_down_.load() || generation_ != job.generation ||
+          host_state_ != ExtendedDisplayState::active ||
+          owner_remote_id_ != job.remote_id || !platform_ ||
+          !platform_->handle.active) {
+        return;
+      }
+      placement_ = platform_->handle.placement;
+      applied_width_ = platform_->handle.applied_width;
+      applied_height_ = platform_->handle.applied_height;
+      applied_refresh_rate_ = platform_->handle.applied_refresh_rate;
+      applied_dpi_percent_ = platform_->handle.applied_dpi_percent;
+      bounds_ = DisplayRect{static_cast<int>(platform_->handle.bounds.left),
+                            static_cast<int>(platform_->handle.bounds.top),
+                            static_cast<int>(platform_->handle.bounds.right),
+                            static_cast<int>(platform_->handle.bounds.bottom),
+                            false};
+      active_monitor_handle_ = static_cast<void*>(platform_->handle.monitor);
+      active_device_name_ = NarrowDeviceName(platform_->handle.device_name);
+
+      current.placement = placement_;
+      current.width = applied_width_;
+      current.height = applied_height_;
+      current.refresh_rate = applied_refresh_rate_;
+      current.dpi_percent = applied_dpi_percent_;
+      current.bounds = bounds_;
+      current.allow_input = allow_input_;
+
+      old_monitor = platform_->handle.monitor;
+      old_w = applied_width_;
+      old_h = applied_height_;
+      old_hz = applied_refresh_rate_;
+
+      allow_input_ = job.cmd.allow_input;
+    }
+
+    const auto plan = PlanExtendedDisplayLayoutUpdate(current, job.cmd);
+    input_disabled = plan.input_disabled;
+
+    std::string topology_err;
+    bool topology_failed = false;
+    if (plan.need_topology_update) {
+      if (!UpdateExtendedUsbmmiddLayout(
+              &platform_->handle, job.cmd.placement, job.cmd.width,
+              job.cmd.height, job.cmd.refresh_rate, &topology_err,
+              job.cmd.dpi_percent, job.cmd.has_custom_position,
+              job.cmd.custom_left, job.cmd.custom_top)) {
+        topology_failed = true;
+      }
+    } else if (plan.need_dpi_only_update) {
+      bool dpi_applied = false;
+      std::string dpi_err;
+      const int live_dpi = ApplyExtendedDisplayDpiPercent(
+          platform_->handle.device_name, job.cmd.dpi_percent, &dpi_applied,
+          &dpi_err);
+      if (live_dpi > 0) {
+        platform_->handle.applied_dpi_percent = live_dpi;
+      }
+      RefreshExtendedDisplayGeometry(&platform_->handle, /*query_dpi=*/false);
+    }
+
+    if (topology_failed) {
+      const auto live_after_fail = RefreshExtendedDisplayGeometry(
+          &platform_->handle, /*query_dpi=*/true);
+      std::lock_guard lock(mutex_);
+      if (shutting_down_.load() || generation_ != job.generation ||
+          host_state_ != ExtendedDisplayState::active ||
+          owner_remote_id_ != job.remote_id) {
+        aborted = true;
+      } else if (live_after_fail.ok) {
+        // The virtual display is still active; report the real live geometry
+        // with the failure reason instead of tearing down or locking input.
+        placement_ = platform_->handle.placement;
+        applied_width_ = platform_->handle.applied_width;
+        applied_height_ = platform_->handle.applied_height;
+        applied_refresh_rate_ = platform_->handle.applied_refresh_rate;
+        applied_dpi_percent_ = platform_->handle.applied_dpi_percent;
+        bounds_ = DisplayRect{static_cast<int>(platform_->handle.bounds.left),
+                              static_cast<int>(platform_->handle.bounds.top),
+                              static_cast<int>(platform_->handle.bounds.right),
+                              static_cast<int>(platform_->handle.bounds.bottom),
+                              false};
+        active_monitor_handle_ = static_cast<void*>(platform_->handle.monitor);
+        active_device_name_ = NarrowDeviceName(platform_->handle.device_name);
+        need_restart_capturer = (platform_->handle.monitor != old_monitor) ||
+                                (applied_width_ != old_w) ||
+                                (applied_height_ != old_h) ||
+                                (applied_refresh_rate_ != old_hz) || !capturer_;
+        reply = BuildCurrentHostStatusLocked(job.cmd.request_id);
+        reply.reason = topology_err.empty()
+                           ? kExtendedDisplayReasonTopologyFailed
+                           : topology_err;
+      } else {
+        reply = BuildCurrentHostStatusLocked(job.cmd.request_id);
+        reply.state = ExtendedDisplayState::failed;
+        reply.reason = topology_err.empty()
+                           ? kExtendedDisplayReasonTopologyFailed
+                           : topology_err;
+      }
+    } else {
+      std::lock_guard lock(mutex_);
+      if (shutting_down_.load() || generation_ != job.generation ||
+          host_state_ != ExtendedDisplayState::active ||
+          owner_remote_id_ != job.remote_id) {
+        aborted = true;
+      } else {
+        placement_ = platform_->handle.placement;
+        applied_width_ = platform_->handle.applied_width;
+        applied_height_ = platform_->handle.applied_height;
+        applied_refresh_rate_ = platform_->handle.applied_refresh_rate;
+        applied_dpi_percent_ = platform_->handle.applied_dpi_percent;
+        bounds_ = DisplayRect{static_cast<int>(platform_->handle.bounds.left),
+                              static_cast<int>(platform_->handle.bounds.top),
+                              static_cast<int>(platform_->handle.bounds.right),
+                              static_cast<int>(platform_->handle.bounds.bottom),
+                              false};
+        active_monitor_handle_ = static_cast<void*>(platform_->handle.monitor);
+        active_device_name_ = NarrowDeviceName(platform_->handle.device_name);
+        need_restart_capturer = (platform_->handle.monitor != old_monitor) ||
+                                (applied_width_ != old_w) ||
+                                (applied_height_ != old_h) ||
+                                (applied_refresh_rate_ != old_hz) || !capturer_;
+        reply = BuildCurrentHostStatusLocked(job.cmd.request_id);
+      }
+    }
   }
 
   if (input_disabled) {
     ReleaseHostMouseButtons(job.remote_id);
+    owner_.keyboard_.ReleaseRemotePressedKeys(
+        job.remote_id, "extended_display_input_disabled");
   }
-
-  if (need_topology_update) {
-    std::string err;
-    if (!UpdateExtendedUsbmmiddLayout(
-            &platform_->handle, job.cmd.placement, job.cmd.width,
-            job.cmd.height, job.cmd.refresh_rate, &err)) {
-      ExtendedDisplayStatus fail{};
-      fail.state = ExtendedDisplayState::failed;
-      fail.request_id = job.cmd.request_id;
-      fail.reason = err.empty() ? kExtendedDisplayReasonTopologyFailed : err;
-      SendHostStatus(job.remote_id, fail);
-      return;
-    }
-  }
-
-  ExtendedDisplayStatus updated{};
-  bool need_restart_capturer = false;
-  {
-    std::lock_guard lock(mutex_);
-    if (shutting_down_.load() || generation_ != job.generation ||
-        host_state_ != ExtendedDisplayState::active ||
-        owner_remote_id_ != job.remote_id) {
-      return;
-    }
-    placement_ = platform_->handle.placement;
-    applied_width_ = platform_->handle.applied_width;
-    applied_height_ = platform_->handle.applied_height;
-    applied_refresh_rate_ = platform_->handle.applied_refresh_rate;
-    bounds_ = DisplayRect{static_cast<int>(platform_->handle.bounds.left),
-                          static_cast<int>(platform_->handle.bounds.top),
-                          static_cast<int>(platform_->handle.bounds.right),
-                          static_cast<int>(platform_->handle.bounds.bottom),
-                          false};
-    active_monitor_handle_ = static_cast<void*>(platform_->handle.monitor);
-    active_device_name_ = NarrowDeviceName(platform_->handle.device_name);
-    need_restart_capturer = (platform_->handle.monitor != old_monitor) ||
-                            (applied_width_ != old_w) ||
-                            (applied_height_ != old_h) ||
-                            (applied_refresh_rate_ != old_hz) || !capturer_;
-    updated = BuildCurrentHostStatusLocked(job.cmd.request_id);
-  }
+  if (aborted) return;
 
   if (need_restart_capturer) {
     const int live_fps =
-        MapExtendedDisplayRefreshToLiveVideoFps(updated.refresh_rate);
+        MapExtendedDisplayRefreshToLiveVideoFps(reply.refresh_rate);
     owner_.WithController(
         job.remote_id, [&](MiniRtcPeerPtr* peer, const std::string& wire) {
           return MiniRtcUpdateVideoSettings(
@@ -1699,11 +2123,21 @@ void ExtendedDisplayRuntime::RunUpdateLayoutJob(const WorkerJob& job) {
               MiniRtcVideoDegradationPreferenceMaintainResolution);
         });
     const bool show_cursor = PrivacySessionPolicy::IsWebController(job.remote_id);
-    StartCapturerForCurrentHandle(job.remote_id, updated.refresh_rate,
+    StartCapturerForCurrentHandle(job.remote_id, reply.refresh_rate,
                                   show_cursor, job.generation);
+    if (reply.state == ExtendedDisplayState::active) {
+      const std::string saved_reason = reply.reason;
+      std::lock_guard lock(mutex_);
+      if (!shutting_down_.load() && generation_ == job.generation &&
+          host_state_ == ExtendedDisplayState::active &&
+          owner_remote_id_ == job.remote_id) {
+        reply = BuildCurrentHostStatusLocked(job.cmd.request_id);
+        reply.reason = saved_reason;
+      }
+    }
   }
 
-  SendHostStatus(job.remote_id, updated);
+  SendHostStatus(job.remote_id, reply);
 #else
   ExtendedDisplayStatus fail{};
   fail.state = ExtendedDisplayState::failed;
@@ -1722,9 +2156,13 @@ void ExtendedDisplayRuntime::RunStopJob(const WorkerJob& job) {
   std::string release_err;
   bool released = true;
 #if defined(_WIN32)
-  if (platform_ &&
-      (platform_->handle.active || platform_->handle.plugged_count > 0)) {
-    released = ReleaseExtendedUsbmmiddDisplay(&platform_->handle, &release_err);
+  {
+    std::lock_guard handle_lock(handle_op_mutex_);
+    if (platform_ &&
+        (platform_->handle.active || platform_->handle.plugged_count > 0)) {
+      released =
+          ReleaseExtendedUsbmmiddDisplay(&platform_->handle, &release_err);
+    }
   }
 #endif
 
@@ -1738,6 +2176,7 @@ void ExtendedDisplayRuntime::RunStopJob(const WorkerJob& job) {
       host_state_ = ExtendedDisplayState::idle;
       applied_width_ = 0;
       applied_height_ = 0;
+      applied_dpi_percent_ = 0;
       bounds_ = {};
       active_monitor_handle_ = nullptr;
       active_device_name_.clear();
@@ -1809,6 +2248,7 @@ void ExtendedDisplayRuntime::RunInstallDriverJob(const WorkerJob& job) {
 
 void ExtendedDisplayRuntime::RunRebuildCapturerJob(const WorkerJob& job) {
 #if defined(_WIN32)
+  int live_hz = job.cmd.refresh_rate;
   {
     std::lock_guard lock(mutex_);
     if (shutting_down_.load() || generation_ != job.generation ||
@@ -1816,13 +2256,60 @@ void ExtendedDisplayRuntime::RunRebuildCapturerJob(const WorkerJob& job) {
         owner_remote_id_ != job.remote_id || grace_timer_.Active()) {
       return;
     }
+    if (applied_refresh_rate_ > 0) {
+      live_hz = applied_refresh_rate_;
+    }
   }
+  const int live_fps = MapExtendedDisplayRefreshToLiveVideoFps(live_hz);
+  owner_.WithController(
+      job.remote_id, [&](MiniRtcPeerPtr* peer, const std::string& wire) {
+        return MiniRtcUpdateVideoSettings(
+            peer, wire.data(), wire.size(), MiniRtcVideoQualityHigh, live_fps,
+            MiniRtcVideoDegradationPreferenceMaintainResolution);
+      });
   const bool show_cursor = PrivacySessionPolicy::IsWebController(job.remote_id);
-  StartCapturerForCurrentHandle(job.remote_id, job.cmd.refresh_rate, show_cursor,
+  StartCapturerForCurrentHandle(job.remote_id, live_hz, show_cursor,
                                 job.generation, job.prefer_gdi_fallback);
 #else
   (void)job;
 #endif
+}
+
+bool ExtendedDisplayRuntime::BuildClientBaseUpdateCommand(
+    const std::string& remote_id, ExtendedDisplayCommand* out_cmd) const {
+  if (out_cmd == nullptr) return false;
+  auto props = owner_.FindRemoteSession(remote_id);
+  if (!props || props->closing_.load()) return false;
+
+  ExtendedDisplayStatus live_status{};
+  bool has_live_status = false;
+  ExtendedDisplayCommand initial_cmd{};
+  {
+    std::lock_guard lock(props->extended_display_mutex_);
+    initial_cmd = props->extended_display_initial_cmd_;
+    if (props->extended_display_status_received_ &&
+        props->extended_display_status_.applied_width > 0 &&
+        props->extended_display_status_.applied_height > 0) {
+      live_status = props->extended_display_status_;
+      has_live_status = true;
+    }
+  }
+  if (!has_live_status) {
+    std::lock_guard lock(client_state_mutex_);
+    if (const auto it = client_last_active_status_.find(remote_id);
+        it != client_last_active_status_.end() &&
+        it->second.applied_width > 0 && it->second.applied_height > 0) {
+      live_status = it->second;
+      has_live_status = true;
+    }
+  }
+
+  *out_cmd = BuildExtendedDisplayUpdateLayoutCommand(
+      live_status, has_live_status, initial_cmd);
+  if (props->view_only_.load()) {
+    out_cmd->allow_input = false;
+  }
+  return true;
 }
 
 bool ExtendedDisplayRuntime::SendCommand(const std::string& remote_id,
@@ -1831,6 +2318,11 @@ bool ExtendedDisplayRuntime::SendCommand(const std::string& remote_id,
   if (!props || !props->peer_ || props->closing_.load() ||
       props->connection_status_.load() != MiniRtcConnectionConnected) {
     return false;
+  }
+  if ((cmd.action == ExtendedDisplayAction::start ||
+       cmd.action == ExtendedDisplayAction::update_layout) &&
+      props->view_only_.load()) {
+    cmd.allow_input = false;
   }
   if (cmd.request_id.empty()) {
     std::lock_guard lock(props->extended_display_mutex_);
@@ -1852,13 +2344,23 @@ bool ExtendedDisplayRuntime::SendCommand(const std::string& remote_id,
     return false;
   }
   if (cmd.action == ExtendedDisplayAction::start) {
-    std::lock_guard lock(props->extended_display_mutex_);
-    props->extended_display_status_.state = ExtendedDisplayState::provisioning;
-    props->extended_display_status_.request_id = cmd.request_id;
-    props->extended_display_status_.placement = cmd.placement;
-    props->extended_display_status_.allow_input = cmd.allow_input;
-    props->extended_display_status_.reason.clear();
-    ++props->extended_display_status_revision_;
+    {
+      std::lock_guard lock(props->extended_display_mutex_);
+      props->extended_display_initial_cmd_ = cmd;
+      props->extended_display_initial_cmd_.request_id.clear();
+      props->extended_display_status_.state = ExtendedDisplayState::provisioning;
+      props->extended_display_status_.request_id = cmd.request_id;
+      props->extended_display_status_.placement = cmd.placement;
+      props->extended_display_status_.dpi_percent = cmd.dpi_percent;
+      props->extended_display_status_.allow_input = cmd.allow_input;
+      props->extended_display_status_.reason.clear();
+      ++props->extended_display_status_revision_;
+    }
+    if (props->extended_display_only_.load()) {
+      const bool allow = !props->view_only_.load() && cmd.allow_input;
+      props->control_mouse_ = allow;
+      props->enable_mouse_control_ = allow;
+    }
   } else if (cmd.action == ExtendedDisplayAction::stop) {
     std::lock_guard lock(props->extended_display_mutex_);
     props->extended_display_status_.state = ExtendedDisplayState::stopping;
@@ -1868,11 +2370,10 @@ bool ExtendedDisplayRuntime::SendCommand(const std::string& remote_id,
   return true;
 }
 
-bool ExtendedDisplayRuntime::UpdateLayout(const std::string& remote_id,
-                                          ExtendedDisplayPlacement placement,
-                                          int width, int height,
-                                          int refresh_rate, bool allow_input,
-                                          int dpi_percent) {
+bool ExtendedDisplayRuntime::UpdateLayout(
+    const std::string& remote_id, ExtendedDisplayPlacement placement, int width,
+    int height, int refresh_rate, bool allow_input, int dpi_percent,
+    bool has_custom_position, int custom_left, int custom_top) {
   ExtendedDisplayCommand cmd{};
   cmd.action = ExtendedDisplayAction::update_layout;
   cmd.placement = placement;
@@ -1881,6 +2382,58 @@ bool ExtendedDisplayRuntime::UpdateLayout(const std::string& remote_id,
   cmd.refresh_rate = refresh_rate;
   cmd.dpi_percent = dpi_percent;
   cmd.allow_input = allow_input;
+  cmd.has_custom_position = has_custom_position;
+  cmd.custom_left = custom_left;
+  cmd.custom_top = custom_top;
+  return SendCommand(remote_id, std::move(cmd));
+}
+
+bool ExtendedDisplayRuntime::SetAllowInput(const std::string& remote_id,
+                                           bool allow_input) {
+  auto props = owner_.FindRemoteSession(remote_id);
+  if (!props || props->closing_.load()) return false;
+  ExtendedDisplayCommand cmd{};
+  if (!BuildClientBaseUpdateCommand(remote_id, &cmd)) return false;
+  const bool effective_allow = !props->view_only_.load() && allow_input;
+  cmd.allow_input = effective_allow;
+  if (!SendCommand(remote_id, std::move(cmd))) return false;
+  if (props->extended_display_only_.load()) {
+    props->control_mouse_ = effective_allow;
+    props->enable_mouse_control_ = effective_allow;
+  }
+  return true;
+}
+
+bool ExtendedDisplayRuntime::SetPlacement(const std::string& remote_id,
+                                          ExtendedDisplayPlacement placement,
+                                          bool clear_custom_position) {
+  ExtendedDisplayCommand cmd{};
+  if (!BuildClientBaseUpdateCommand(remote_id, &cmd)) return false;
+  cmd.placement = placement;
+  if (clear_custom_position) {
+    cmd.has_custom_position = false;
+    cmd.custom_left = 0;
+    cmd.custom_top = 0;
+  }
+  return SendCommand(remote_id, std::move(cmd));
+}
+
+bool ExtendedDisplayRuntime::SetDpiPercent(const std::string& remote_id,
+                                           int dpi_percent) {
+  ExtendedDisplayCommand cmd{};
+  if (!BuildClientBaseUpdateCommand(remote_id, &cmd)) return false;
+  cmd.dpi_percent = NormalizeExtendedDisplayDpiPercent(dpi_percent);
+  return SendCommand(remote_id, std::move(cmd));
+}
+
+bool ExtendedDisplayRuntime::SetCustomPosition(const std::string& remote_id,
+                                               int custom_left,
+                                               int custom_top) {
+  ExtendedDisplayCommand cmd{};
+  if (!BuildClientBaseUpdateCommand(remote_id, &cmd)) return false;
+  cmd.has_custom_position = true;
+  cmd.custom_left = ClampExtendedDisplayCustomCoord(custom_left);
+  cmd.custom_top = ClampExtendedDisplayCustomCoord(custom_top);
   return SendCommand(remote_id, std::move(cmd));
 }
 
@@ -1895,6 +2448,17 @@ bool ExtendedDisplayRuntime::Stop(const std::string& remote_id) {
   ExtendedDisplayCommand cmd{};
   cmd.action = ExtendedDisplayAction::stop;
   return SendCommand(remote_id, std::move(cmd));
+}
+
+bool ExtendedDisplayRuntime::GetCurrentStatus(
+    const std::string& remote_id, ExtendedDisplayStatus* out_status) const {
+  if (out_status == nullptr) return false;
+  auto props = owner_.FindRemoteSession(remote_id);
+  if (!props || props->closing_.load()) return false;
+  std::lock_guard lock(props->extended_display_mutex_);
+  if (!props->extended_display_status_received_) return false;
+  *out_status = props->extended_display_status_;
+  return true;
 }
 
 ExtendedDisplayClientSnapshot ExtendedDisplayRuntime::GetClientSnapshot(
@@ -1915,8 +2479,24 @@ ExtendedDisplayClientSnapshot ExtendedDisplayRuntime::GetClientSnapshot(
     snap.status_received = props->extended_display_status_received_;
     snap.revision = props->extended_display_status_revision_;
     snap.status = props->extended_display_status_;
+    snap.initial_cmd = props->extended_display_initial_cmd_;
+  }
+  {
+    std::lock_guard lock(client_state_mutex_);
+    if (const auto it = client_last_active_status_.find(remote_id);
+        it != client_last_active_status_.end()) {
+      snap.has_active_status = true;
+      snap.last_active_status = it->second;
+    }
   }
   return snap;
+}
+
+void ExtendedDisplayRuntime::ClearClientSessionState(
+    const std::string& remote_id) {
+  if (remote_id.empty()) return;
+  std::lock_guard lock(client_state_mutex_);
+  client_last_active_status_.erase(remote_id);
 }
 
 void ExtendedDisplayRuntime::SetStatusCallback(StatusCallback cb) {

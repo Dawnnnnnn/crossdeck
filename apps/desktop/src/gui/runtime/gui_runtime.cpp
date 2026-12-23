@@ -660,13 +660,37 @@ bool GuiRuntime::SendExtendedDisplayCommand(const std::string& remote_id,
   return extended_display_.SendCommand(remote_id, std::move(cmd));
 }
 
-bool GuiRuntime::UpdateExtendedDisplayLayout(const std::string& remote_id,
-                                             ExtendedDisplayPlacement placement,
-                                             int width, int height,
-                                             int refresh_rate, bool allow_input,
-                                             int dpi_percent) {
-  return extended_display_.UpdateLayout(remote_id, placement, width, height,
-                                        refresh_rate, allow_input, dpi_percent);
+bool GuiRuntime::UpdateExtendedDisplayLayout(
+    const std::string& remote_id, ExtendedDisplayPlacement placement, int width,
+    int height, int refresh_rate, bool allow_input, int dpi_percent,
+    bool has_custom_position, int custom_left, int custom_top) {
+  return extended_display_.UpdateLayout(
+      remote_id, placement, width, height, refresh_rate, allow_input,
+      dpi_percent, has_custom_position, custom_left, custom_top);
+}
+
+bool GuiRuntime::SetExtendedDisplayAllowInput(const std::string& remote_id,
+                                              bool allow_input) {
+  return extended_display_.SetAllowInput(remote_id, allow_input);
+}
+
+bool GuiRuntime::SetExtendedDisplayPlacement(
+    const std::string& remote_id, ExtendedDisplayPlacement placement,
+    bool clear_custom_position) {
+  return extended_display_.SetPlacement(remote_id, placement,
+                                        clear_custom_position);
+}
+
+bool GuiRuntime::SetExtendedDisplayDpiPercent(const std::string& remote_id,
+                                              int dpi_percent) {
+  return extended_display_.SetDpiPercent(remote_id, dpi_percent);
+}
+
+bool GuiRuntime::SetExtendedDisplayCustomPosition(const std::string& remote_id,
+                                                  int custom_left,
+                                                  int custom_top) {
+  return extended_display_.SetCustomPosition(remote_id, custom_left,
+                                             custom_top);
 }
 
 bool GuiRuntime::RequestExtendedDisplayDriverInstall(
@@ -676,6 +700,11 @@ bool GuiRuntime::RequestExtendedDisplayDriverInstall(
 
 bool GuiRuntime::StopExtendedDisplay(const std::string& remote_id) {
   return extended_display_.Stop(remote_id);
+}
+
+bool GuiRuntime::GetCurrentExtendedDisplayStatus(
+    const std::string& remote_id, ExtendedDisplayStatus* out_status) const {
+  return extended_display_.GetCurrentStatus(remote_id, out_status);
 }
 
 ExtendedDisplayClientSnapshot GuiRuntime::GetExtendedDisplaySnapshot(

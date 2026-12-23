@@ -211,7 +211,8 @@ inline std::string InteractivePreviewSubscriptionMessage(uint32_t request_id,
 }
 inline std::string ExtendedDisplayCommandMessage(
     int action_value, const std::string& request_id, int placement_value,
-    int width, int height, int refresh_rate, int dpi_percent, bool allow_input) {
+    int width, int height, int refresh_rate, int dpi_percent, bool allow_input,
+    bool has_custom_position = false, int custom_left = 0, int custom_top = 0) {
   if (!ValidExtendedDisplayAction(static_cast<int64_t>(action_value)) ||
       !ValidExtendedDisplayPlacement(static_cast<int64_t>(placement_value))) {
     return {};
@@ -225,6 +226,9 @@ inline std::string ExtendedDisplayCommandMessage(
   raw.refresh_rate = refresh_rate;
   raw.dpi_percent = dpi_percent;
   raw.allow_input = allow_input;
+  raw.has_custom_position = has_custom_position;
+  raw.custom_left = custom_left;
+  raw.custom_top = custom_top;
 
   RemoteAction action{};
   action.type = ControlType::extended_display_command;

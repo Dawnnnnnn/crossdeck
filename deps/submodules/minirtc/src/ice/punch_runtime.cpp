@@ -293,6 +293,24 @@ bool PunchRuntime::ShouldHoldPreferredPairOnEpoch(
          is_preferred_nic && epochs_spent_on_pair < 2u;
 }
 
+bool PunchRuntime::IsSymmetricPreferredPair0(
+    const std::vector<RankedPunchPair>& ranked) {
+  if (ranked.size() <= 1u) return false;
+  return ranked[0].offer.nic_cost <= 20u || ranked[0].answer.nic_cost <= 20u;
+}
+
+PunchStrategy PunchRuntime::FallbackStrategyAfterLinear(PunchStrategy current) {
+  switch (current) {
+    case PunchStrategy::ConeLinear:
+      return PunchStrategy::ConeRandom;
+    case PunchStrategy::LinearLinear:
+    case PunchStrategy::LinearRandom:
+      return PunchStrategy::RandomRandom;
+    default:
+      return current;
+  }
+}
+
 void PunchRuntime::InitNegotiation() {
   PunchNegotiation::Hooks hooks;
   hooks.send = [this](const Bytes& b) {
@@ -967,6 +985,7 @@ bool PunchRuntime::PrepareV2(const Json& p) {
                                             known_remote_ports_);
       if (ports_.empty()) {
         in_linear_phase_ = false;
+        strategy_ = FallbackStrategyAfterLinear(strategy_);
         ports_ = SampleV2AnchorPorts();
       }
     } else {
@@ -1031,6 +1050,7 @@ bool PunchRuntime::PrepareV2(const Json& p) {
     if (ports_.empty()) {
       in_linear_phase_ = false;
       local_role_ = "dual-random";
+      strategy_ = FallbackStrategyAfterLinear(strategy_);
       v2_desired_sockets_ = v2_target_port_count_;
       ports_ = SampleV2Ports(v2_target_port_count_);
     }
@@ -1361,13 +1381,25 @@ bool PunchRuntime::StartRetry(int64_t now) {
 
 void PunchRuntime::TriggerLinearFallback(int64_t now) {
   in_linear_phase_ = false;
+  strategy_ = FallbackStrategyAfterLinear(strategy_);
   prewarm_remaining_ = 0;
   phase_started_ms_ = now;
+  // Reset the epoch clock so random fallback gets a full epoch window instead
+  // of being cut short by the elapsed linear probe phase.
+  epoch_started_ms_ = now;
   v2_cursor_ = 0;
+  v2_linear_round_ = 0;
+  v2_linear_cross_wave_ = 0;
+  v2_dual_round_offset_ = 0;
   anchor_weighted_slot_ = 0;
   anchor_primary_port_cursor_ = 0;
   anchor_secondary_cursor_ = 0;
+  anchor_waves_completed_ = 0;
   anchor_wave_completed_at_ms_ = 0;
+  anchor_uniform_egress_logged_ = false;
+  if (budget_ && budget_->exhausted()) {
+    budget_->NextAttempt();
+  }
   // Remember that this (local_ip -> peer_ip) pair fell back from linear to
   // random so subsequent multi-NIC rotations never waste another 5s re-running
   // a false-linear probe window.
@@ -1375,9 +1407,15 @@ void PunchRuntime::TriggerLinearFallback(int64_t now) {
   if (!pair_key.empty()) {
     linear_fallback_pairs_.insert(pair_key);
   }
-  RefreshDiagnosticsStage("random-fallback");
-  LOG_INFO("ICE punch v2 session={:016x} event=linear-to-random-fallback role={}",
-           log_id_, local_role_);
+  {
+    std::lock_guard<std::mutex> lock(diag_mutex_);
+    diag_.strategy = PunchStrategyName(strategy_);
+    diag_.stage = "random-fallback";
+  }
+  LOG_INFO(
+      "ICE punch v2 session={:016x} event=linear-to-random-fallback "
+      "strategy={} role={}",
+      log_id_, PunchStrategyName(strategy_), local_role_);
   if (local_role_ == "anchor") {
     auto random_ports = SampleV2AnchorPorts();
     if (!random_ports.empty()) ports_ = std::move(random_ports);
@@ -1745,9 +1783,13 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
                                               known_remote_ports_);
         if (ports_.empty()) {
           in_linear_phase_ = false;
+          strategy_ = FallbackStrategyAfterLinear(strategy_);
           ports_ = SampleV2AnchorPorts();
         }
       } else {
+        if (strategy_ == PunchStrategy::ConeLinear) {
+          strategy_ = PunchStrategy::ConeRandom;
+        }
         ports_ = SampleV2AnchorPorts();
       }
     } else if (local_role_ == "pool") {
@@ -1756,37 +1798,46 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
         in_linear_phase_ = true;
         v2_pool_target_sockets_ = std::min<uint32_t>(30u, v2_pool_size_);
       } else {
+        if (strategy_ == PunchStrategy::ConeLinear) {
+          strategy_ = PunchStrategy::ConeRandom;
+        }
         v2_pool_target_sockets_ = v2_pool_size_;
       }
       v2_desired_sockets_ = v2_pool_target_sockets_;
     } else if (local_role_ == "dual-linear") {
-      in_linear_phase_ = true;
-      if (refresh_base_port_hook_) {
-        if (const auto fresh = refresh_base_port_hook_(); fresh && *fresh) {
-          peer_base_port = *fresh;
+      if (!skip_remembered_linear) {
+        in_linear_phase_ = true;
+        if (refresh_base_port_hook_) {
+          if (const auto fresh = refresh_base_port_hook_(); fresh && *fresh) {
+            peer_base_port = *fresh;
+          }
+        }
+        v2_desired_sockets_ = v2_pool_size_;
+        const size_t pred_cnt =
+            (strategy_ == PunchStrategy::LinearRandom)
+                ? std::max<size_t>(static_cast<size_t>(v2_linear_port_count_),
+                                   size_t{64})
+                : std::max<size_t>(
+                      static_cast<size_t>(v2_linear_port_count_),
+                      static_cast<size_t>(v2_desired_sockets_) + 16u);
+        ports_ = GenerateLinearPredictedPorts(peer_base_port, peer_port_step_,
+                                              peer_port_jitter_, pred_cnt,
+                                              known_remote_ports_);
+        if (strategy_ == PunchStrategy::LinearRandom &&
+            peer_base_port >= 1024 &&
+            std::find(ports_.begin(), ports_.end(), peer_base_port) ==
+                ports_.end()) {
+          ports_.insert(ports_.begin(), peer_base_port);
         }
       }
-      v2_desired_sockets_ = v2_pool_size_;
-      const size_t pred_cnt =
-          (strategy_ == PunchStrategy::LinearRandom)
-              ? std::max<size_t>(static_cast<size_t>(v2_linear_port_count_),
-                                 size_t{64})
-              : std::max<size_t>(
-                    static_cast<size_t>(v2_linear_port_count_),
-                    static_cast<size_t>(v2_desired_sockets_) + 16u);
-      ports_ = GenerateLinearPredictedPorts(peer_base_port, peer_port_step_,
-                                            peer_port_jitter_, pred_cnt,
-                                            known_remote_ports_);
-      if (strategy_ == PunchStrategy::LinearRandom && peer_base_port >= 1024 &&
-          std::find(ports_.begin(), ports_.end(), peer_base_port) ==
-              ports_.end()) {
-        ports_.insert(ports_.begin(), peer_base_port);
-      }
-      if (ports_.empty()) {
+      if (skip_remembered_linear || ports_.empty()) {
         in_linear_phase_ = false;
         local_role_ = "dual-random";
+        strategy_ = FallbackStrategyAfterLinear(strategy_);
         v2_desired_sockets_ = v2_target_port_count_;
         ports_ = SampleV2Ports(v2_target_port_count_);
+        v2_pool_rotate_ms_ = std::max<uint32_t>(v2_pool_rotate_ms_, 18000u);
+        v2_port_reroll_ms_ = std::max<uint32_t>(v2_port_reroll_ms_, 15000u);
       }
     } else {
       if (strategy_ == PunchStrategy::LinearRandom) {
@@ -1817,6 +1868,7 @@ bool PunchRuntime::RotateV2CandidatePair(int64_t now) {
     anchor_waves_completed_ = 0;
     anchor_wave_completed_at_ms_ = 0;
     anchor_uniform_egress_logged_ = false;
+    epoch_started_ms_ = now;
     phase_started_ms_ = now;
     last_pool_rotate_ms_ = now;
     last_port_reroll_ms_ = now;
@@ -1860,16 +1912,24 @@ void PunchRuntime::AdvanceV2Epoch(int64_t now, bool swap_cone_roles) {
   LOG_DEBUG("ICE punch v2 session={:016x} event=epoch-advance epoch={} role={}",
             log_id_, v2_epoch_index_ + 1, local_role_);
 
-  // Give the top-ranked preferred NIC 2 consecutive epochs of stickiness in
-  // ConeRandom before rotating to a secondary/VPN NIC so birthday probing is
-  // not prematurely interrupted by a dead or restricted secondary adapter.
-  const bool is_preferred_nic =
+  // Give the top-ranked preferred pair 2 consecutive epochs of stickiness in
+  // ConeRandom before rotating to a secondary/VPN NIC, evaluated symmetrically
+  // from the negotiated ranked plan so both peers hold and rotate in lockstep.
+  bool is_preferred_pair =
       (!preferred_local_ip_.empty() &&
        snapshot_.local_ip == preferred_local_ip_) ||
       snapshot_.nic_cost <= 20u;
+  if (v2_plan_ && IsV2Hello(local_hello_) && IsV2Hello(remote_hello_)) {
+    const Json& offer_h = offer_ ? local_hello_ : remote_hello_;
+    const Json& answer_h = offer_ ? remote_hello_ : local_hello_;
+    const auto ranked = RankPunchPairs(ParseHelloCandidateGroups(offer_h),
+                                       ParseHelloCandidateGroups(answer_h),
+                                       true);
+    is_preferred_pair = IsSymmetricPreferredPair0(ranked);
+  }
   if (!ShouldHoldPreferredPairOnEpoch(v2_pair_index_, strategy_,
                                       v2_pair_epochs_spent_,
-                                      is_preferred_nic) &&
+                                      is_preferred_pair) &&
       RotateV2CandidatePair(now)) {
     return;
   }
@@ -2183,6 +2243,11 @@ bool PunchRuntime::Tick(int64_t now) {
         prewarm_remaining_ = 0;
         v2_cursor_ = 0;
         v2_dual_round_offset_ = 0;
+      }
+      if (!lease_ || !lease_->id() || !budget_ || now >= deadlines_.probe ||
+          now >= deadlines_.finish || !budget_->CanSpend(now, false) ||
+          !PunchProcessBudget::Shared().CanSpend(lease_->id(), false, now)) {
+        break;
       }
       const bool in_prewarm =
           prewarm_remaining_ > 0 && now < prewarm_deadline_ms_;

@@ -956,6 +956,14 @@ final class NativeSession implements AutoCloseable {
     void sendExtendedDisplayCommand(int action, String requestId, int placement,
                                     int width, int height, int refreshRate, int dpiPercent,
                                     boolean allowInput, java.util.function.Consumer<Boolean> completion) {
+        sendExtendedDisplayCommand(action, requestId, placement, width, height, refreshRate,
+                dpiPercent, allowInput, false, 0, 0, completion);
+    }
+    void sendExtendedDisplayCommand(int action, String requestId, int placement,
+                                    int width, int height, int refreshRate, int dpiPercent,
+                                    boolean allowInput, boolean hasCustomPosition,
+                                    int customLeft, int customTop,
+                                    java.util.function.Consumer<Boolean> completion) {
         String reqId = requestId == null ? "" : requestId;
         if (closed || !connected) {
             if (completion != null) ui(() -> completion.accept(false));
@@ -964,7 +972,8 @@ final class NativeSession implements AutoCloseable {
         }
         execute(() -> {
             boolean ok = connected && handle != 0 && nSendExtendedDisplayCommand(
-                    handle, action, reqId, placement, width, height, refreshRate, dpiPercent, allowInput);
+                    handle, action, reqId, placement, width, height, refreshRate, dpiPercent,
+                    allowInput, hasCustomPosition, customLeft, customTop);
             if (completion != null) {
                 ui(() -> completion.accept(ok));
             } else if (!ok) {
@@ -1376,7 +1385,7 @@ final class NativeSession implements AutoCloseable {
     private static native boolean nWindowsUnlock(long handle, String target, byte[] password, boolean blank);
     private static native void nReady(long handle, String appVersion, byte[] displayResolutions, boolean tunnelOnly, boolean fileTransferOnly, boolean remoteUpdateOnly, boolean extendedDisplayOnly);
     private static native boolean nPromoteHeadlessForLegacyUpdate(long handle, String appVersion);
-    private static native boolean nSendExtendedDisplayCommand(long handle, int action, String requestId, int placement, int width, int height, int refreshRate, int dpiPercent, boolean allowInput);
+    private static native boolean nSendExtendedDisplayCommand(long handle, int action, String requestId, int placement, int width, int height, int refreshRate, int dpiPercent, boolean allowInput, boolean hasCustomPosition, int customLeft, int customTop);
     private static native boolean nPromoteToDesktop(long handle, String appVersion, byte[] displayResolutions);
     private static native String nPortForwardAddRule(long handle, String id, String label, int localPort, String remoteHost, int remotePort, boolean allowLan);
     private static native String nPortForwardStartRule(long handle, String ruleId, boolean allowLan);

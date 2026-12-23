@@ -23,6 +23,7 @@
 #include <unistd.h>
 #endif
 
+#include "ice_agent.h"
 #include "path_intelligence.h"
 #include "port_mapping.h"
 
@@ -682,6 +683,141 @@ void TestSleepWakeAndPortMappingSafetyAndD1() {
   std::cout << "[PASS] TestSleepWakeAndPortMappingSafetyAndD1\n";
 }
 
+void TestMultiNicCachedEgressPoolAndWideStunFanout() {
+  const int64_t now_unix_ms = 1700000100000LL;
+  NatGatewayProfile profile;
+  profile.fingerprint =
+      ComputeGatewayFingerprint("192.168.255.10", "192.168.255.1",
+                                {"192.168.255.10", "30.26.143.46"});
+  profile.nat_type = "random-symmetric";
+  profile.preferred_local_ip = "192.168.255.10";
+  profile.preferred_egress_ip = "198.51.100.26";
+  profile.known_egress_ips = {
+      "198.51.100.26", "198.51.100.213", "198.51.100.200", "198.51.100.189",
+      "203.0.113.68",  "203.0.113.52",   "203.0.113.142",  "192.168.1.99"};
+  profile.updated_at_ms = now_unix_ms - 60000;
+
+  // 1. Multi-NIC: preferred NIC gets preferred_egress_ip injected at index 0
+  //    plus recent cached public egress IPs (capped at 6, skipping live sample
+  //    IP and private IPs).
+  {
+    PunchMappingSnapshot primary_snap;
+    primary_snap.local_ip = "192.168.255.10";
+    primary_snap.addr_family = 4;
+    primary_snap.samples.push_back(
+        {1, 1, "192.0.2.1", "198.51.100.213", 3478, 41000, 1000, 1});
+
+    const size_t injected = IceAgent::ApplyCachedEgressPoolToSnapshot(
+        primary_snap, profile, now_unix_ms, /*v4_nic_count=*/2u);
+    assert(injected == 6u);
+    assert(primary_snap.extra_ips.size() == 6u);
+    assert(primary_snap.extra_ips[0] == "198.51.100.26");
+    assert(std::find(primary_snap.extra_ips.begin(),
+                     primary_snap.extra_ips.end(),
+                     "198.51.100.213") == primary_snap.extra_ips.end());
+    assert(std::find(primary_snap.extra_ips.begin(),
+                     primary_snap.extra_ips.end(),
+                     "192.168.1.99") == primary_snap.extra_ips.end());
+    // Idempotent on repeat application.
+    assert(IceAgent::ApplyCachedEgressPoolToSnapshot(
+               primary_snap, profile, now_unix_ms, 2u) == 0u);
+  }
+
+  // 2. Multi-NIC isolation: secondary NIC must NEVER absorb preferred NIC's
+  //    cached egress pool, even if secondary NIC gathered first (v4_nic_count=1).
+  {
+    PunchMappingSnapshot secondary_snap;
+    secondary_snap.local_ip = "30.26.143.46";
+    secondary_snap.addr_family = 4;
+    secondary_snap.samples.push_back(
+        {2, 1, "192.0.2.1", "203.0.113.9", 3478, 42000, 1000, 1});
+    assert(IceAgent::ApplyCachedEgressPoolToSnapshot(
+               secondary_snap, profile, now_unix_ms, /*v4_nic_count=*/2u) == 0u);
+    assert(secondary_snap.extra_ips.empty());
+    assert(IceAgent::ApplyCachedEgressPoolToSnapshot(
+               secondary_snap, profile, now_unix_ms, /*v4_nic_count=*/1u) == 0u);
+    assert(secondary_snap.extra_ips.empty());
+  }
+
+  // 3. Expired egress pool (> 24h) does NOT inject missing IPs, yet still
+  //    reorders an already-live preferred_egress_ip to index 0.
+  {
+    NatGatewayProfile stale = profile;
+    stale.updated_at_ms =
+        now_unix_ms - NatProfileCache::kEgressPoolFreshMs - 1000;
+    PunchMappingSnapshot snap_missing;
+    snap_missing.local_ip = "192.168.255.10";
+    snap_missing.addr_family = 4;
+    assert(IceAgent::ApplyCachedEgressPoolToSnapshot(
+               snap_missing, stale, now_unix_ms, 2u) == 0u);
+    assert(snap_missing.extra_ips.empty());
+
+    PunchMappingSnapshot snap_live;
+    snap_live.local_ip = "192.168.255.10";
+    snap_live.addr_family = 4;
+    snap_live.extra_ips = {"198.51.100.200", "198.51.100.26"};
+    assert(IceAgent::ApplyCachedEgressPoolToSnapshot(
+               snap_live, stale, now_unix_ms, 2u) == 0u);
+    assert(snap_live.extra_ips[0] == "198.51.100.26");
+  }
+
+  // 4. Wide STUN fan-out triggers on cached multi-egress preferred NIC even
+  //    when initial 3-STUN probe only saw 1 response and 0 extra_ips.
+  {
+    ConcurrentStunProbeResult one_resp;
+    one_resp.udp_reachable = true;
+    one_resp.best_mapped = {"198.51.100.213", 41000};
+    StunServerObservation obs;
+    obs.mapped = one_resp.best_mapped;
+    one_resp.observations.push_back(obs);
+
+    assert(IceAgent::ShouldRunWideStunFanout(
+        one_resp, /*udp_server_count=*/8u, profile, now_unix_ms,
+        "192.168.255.10", /*nic_count=*/2u));
+    // Secondary NIC does not run unnecessary wide fan-out without live extra_ips.
+    assert(!IceAgent::ShouldRunWideStunFanout(
+        one_resp, 8u, profile, now_unix_ms, "30.26.143.46", 2u));
+    // Too few STUN servers -> no fan-out.
+    assert(!IceAgent::ShouldRunWideStunFanout(
+        one_resp, 3u, profile, now_unix_ms, "192.168.255.10", 2u));
+    // Stale profile -> no cached-only fan-out.
+    NatGatewayProfile stale = profile;
+    stale.updated_at_ms =
+        now_unix_ms - NatProfileCache::kEgressPoolFreshMs - 1000;
+    assert(!IceAgent::ShouldRunWideStunFanout(
+        one_resp, 8u, stale, now_unix_ms, "192.168.255.10", 2u));
+    // Live extra_ips always triggers wide fan-out on any NIC.
+    ConcurrentStunProbeResult multi_live = one_resp;
+    multi_live.extra_ips.push_back("198.51.100.26");
+    assert(IceAgent::ShouldRunWideStunFanout(
+        multi_live, 8u, std::nullopt, now_unix_ms, "30.26.143.46", 2u));
+  }
+
+  // 5. EndpointStabilityTracker preserves per-NIC source tags for scoped
+  //    multi-NIC restoration without cross-NIC contamination.
+  {
+    EndpointStabilityTracker tracker(310000, 6);
+    tracker.Update({{"198.51.100.26", 41001, "stun:192.168.255.10"},
+                    {"203.0.113.9", 42001, "stun:30.26.143.46"}},
+                   1000);
+    const auto retained = tracker.Update(
+        {{"198.51.100.213", 41002, "stun:192.168.255.10"}}, 5000);
+    bool found_pref_retained = false;
+    bool found_sec_tag = false;
+    for (const auto& te : retained) {
+      if (te.ip == "198.51.100.26" && te.source == "stun:192.168.255.10") {
+        found_pref_retained = true;
+      }
+      if (te.ip == "203.0.113.9" && te.source == "stun:30.26.143.46") {
+        found_sec_tag = true;
+      }
+    }
+    assert(found_pref_retained && found_sec_tag);
+  }
+
+  std::cout << "[PASS] TestMultiNicCachedEgressPoolAndWideStunFanout\n";
+}
+
 }  // namespace
 
 int main() {
@@ -691,6 +827,7 @@ int main() {
   TestNatLifetimeProberAndStaticHint();
   TestNatProfileCachePersistenceAndStunPrioritization();
   TestSleepWakeAndPortMappingSafetyAndD1();
+  TestMultiNicCachedEgressPoolAndWideStunFanout();
   std::cout << "ALL PATH INTELLIGENCE TESTS PASSED!\n";
   return 0;
 }

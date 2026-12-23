@@ -196,6 +196,15 @@ class PunchTokenBucket {
  public:
   PunchTokenBucket(uint32_t rate, uint32_t burst, int64_t now_ms);
   bool Available(int64_t now_ms);
+  bool CanSpend(int64_t now_ms) const {
+    if (now_ms < last_) return false;
+    const auto elapsed =
+        std::min<int64_t>(now_ms - last_, 1000 * int64_t(burst_));
+    const int64_t projected = std::min<int64_t>(
+        int64_t(burst_) * 1000,
+        tokens_ + elapsed * static_cast<int64_t>(rate_));
+    return projected >= 1000;
+  }
   bool Take(int64_t now_ms);
   void SetRate(uint32_t rate) {
     if (rate > 0) rate_ = rate;
@@ -236,6 +245,10 @@ class PunchProbeBudget {
   bool Ready(int64_t now_ms, bool ack = false) {
     return attempts_ < limit_ && (ack || probes_ < probe_limit_) &&
            bucket_.Available(now_ms);
+  }
+  bool CanSpend(int64_t now_ms, bool ack = false) const {
+    return attempts_ < limit_ && (ack || probes_ < probe_limit_) &&
+           bucket_.CanSpend(now_ms);
   }
   bool exhausted() const {
     return attempts_ >= limit_ || probes_ >= probe_limit_;

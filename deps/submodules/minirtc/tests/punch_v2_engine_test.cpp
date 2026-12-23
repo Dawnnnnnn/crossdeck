@@ -1,11 +1,18 @@
+#include <glib.h>
+
 #include <cassert>
 #include <iostream>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
 
 #include "ice_utils.h"
 #include "nat_traversal.h"
+#include "nice/agent.h"
+#include "nice/interfaces.h"
+#include "nice/punch.h"
+#include "punch_budget.h"
 #include "punch_config.h"
 #include "punch_coordinator.h"
 #include "punch_protocol.h"
@@ -1819,6 +1826,429 @@ void TestConnectedTransientMultiNicPrflxAndUniformDecay() {
   }
 }
 
+void TestLinearFallbackStateResetSymmetricStickinessAndTokenBucketPrecheck() {
+  // 1. Bug 3 pure helpers: strategy downgrade & symmetric preferred pair0.
+  assert(PunchRuntime::FallbackStrategyAfterLinear(PunchStrategy::ConeLinear) ==
+         PunchStrategy::ConeRandom);
+  assert(
+      PunchRuntime::FallbackStrategyAfterLinear(PunchStrategy::LinearLinear) ==
+      PunchStrategy::RandomRandom);
+  assert(
+      PunchRuntime::FallbackStrategyAfterLinear(PunchStrategy::LinearRandom) ==
+      PunchStrategy::RandomRandom);
+  assert(PunchRuntime::FallbackStrategyAfterLinear(PunchStrategy::ConeRandom) ==
+         PunchStrategy::ConeRandom);
+
+  {
+    PunchCandidateGroup offer_vpn;
+    offer_vpn.local_ip = "192.168.255.10";
+    offer_vpn.mapped_ip = "198.51.100.26";
+    offer_vpn.mapped_port = 41000;
+    offer_vpn.nat_type = NatType::RandomSymmetric;
+    offer_vpn.nic_cost = 5u;  // cached preferred_local_ip promoted cost
+
+    PunchCandidateGroup offer_sec;
+    offer_sec.local_ip = "30.26.143.46";
+    offer_sec.mapped_ip = "203.0.113.9";
+    offer_sec.mapped_port = 42000;
+    offer_sec.nat_type = NatType::RandomSymmetric;
+    offer_sec.nic_cost = 20u;
+
+    PunchCandidateGroup ans_cell;
+    ans_cell.local_ip = "10.0.0.5";
+    ans_cell.mapped_ip = "198.51.100.151";
+    ans_cell.mapped_port = 24518;
+    ans_cell.nat_type = NatType::Cone;
+    ans_cell.nic_cost = 40u;
+
+    const auto ranked_offer =
+        RankPunchPairs({offer_vpn, offer_sec}, {ans_cell}, false);
+    const auto ranked_answer =
+        RankPunchPairs({offer_vpn, offer_sec}, {ans_cell}, false);
+    assert(ranked_offer.size() == 2u);
+    assert(PunchRuntime::IsSymmetricPreferredPair0(ranked_offer));
+    assert(PunchRuntime::IsSymmetricPreferredPair0(ranked_answer));
+
+    // Neither side has preferred/low-cost NIC on pair 0 -> both return false.
+    offer_vpn.nic_cost = 80u;
+    offer_sec.nic_cost = 80u;
+    const auto ranked_cold =
+        RankPunchPairs({offer_vpn, offer_sec}, {ans_cell}, false);
+    assert(!PunchRuntime::IsSymmetricPreferredPair0(ranked_cold));
+
+    // Single pair -> no rotation anyway, returns false.
+    const auto ranked_single = RankPunchPairs({offer_vpn}, {ans_cell}, false);
+    assert(!PunchRuntime::IsSymmetricPreferredPair0(ranked_single));
+  }
+
+  // 2. Bug 6: Read-only CanSpend on PunchTokenBucket, PunchProbeBudget, and
+  //    PunchProcessBudget matches Take without mutating state.
+  {
+    PunchTokenBucket bucket(100, 2, 1000);
+    assert(bucket.CanSpend(1000));
+    assert(bucket.CanSpend(1000));  // Non-mutating repeat check
+    assert(bucket.Take(1000));
+    assert(bucket.CanSpend(1000));
+    assert(bucket.Take(1000));
+    assert(!bucket.CanSpend(1000));
+    assert(!bucket.CanSpend(1005));  // 5ms * 100 = 500 < 1000
+    assert(bucket.CanSpend(1010));   // 10ms * 100 = 1000 >= 1000
+    // Still non-mutating: Take(1005) still fails because last_ was not moved!
+    assert(!bucket.Take(1005));
+    assert(bucket.Take(1010));
+
+    PunchProbeBudget pb(100, 2, 10, 1000, /*max_rounds=*/1, /*ack_reserve=*/1);
+    assert(pb.CanSpend(1000, false));
+    assert(pb.Take(1000, false));
+    assert(pb.Take(1000, false));
+    assert(!pb.CanSpend(1000, false));
+    assert(pb.CanSpend(1010, false));
+
+    PunchProcessBudget proc(1000);
+    const uint64_t r1 = proc.Acquire();
+    const uint64_t r2 = proc.Acquire();
+    assert(r1 != 0 && r2 != 0);
+    // Drain initial burst (16 tokens).
+    for (int i = 0; i < 16; ++i) {
+      assert(proc.CanSpend(r1, false, 1000));
+      assert(proc.Take(r1, false, 1000));
+    }
+    assert(!proc.CanSpend(r1, false, 1000));
+    // Queue r2 as waiting for a probe; at t=1002 (1 token refilled at 600pps):
+    assert(!proc.Take(r2, false, 1000));
+    assert(proc.CanSpend(r2, false, 1002));
+    assert(!proc.CanSpend(r1, false, 1002));  // r2 is ahead in probe queue
+    assert(proc.CanSpend(r1, true, 1002));    // ACK preempts non-ACK waiter
+    assert(proc.Take(r1, true, 1002));
+    proc.Release(r1);
+    proc.Release(r2);
+  }
+
+  // 3. Real loopback NiceAgent + PunchRuntime integration tests for Bug 3
+  //    (TriggerLinearFallback resets strategy_/epoch_started_ms_/waves AND
+  //    RotateV2CandidatePair honors linear_fallback_pairs_ for both ConeLinear
+  //    and LinearLinear) and Bug 6 (Tick never drops cursor slots when token
+  //    bucket is exhausted: v2_cursor() == probes_tx()).
+  {
+    GMainContext* ctx = g_main_context_new();
+    g_main_context_push_thread_default(ctx);
+
+    NiceAgent* agent = nice_agent_new_full(
+        ctx, NICE_COMPATIBILITY_RFC5245,
+        static_cast<NiceAgentOption>(NICE_AGENT_OPTION_REGULAR_NOMINATION));
+    assert(agent != nullptr);
+    g_object_set(agent, "controlling-mode", TRUE, "upnp", FALSE, "ice-tcp",
+                 FALSE, nullptr);
+    GList* local_ips_list = nice_interfaces_get_local_ips(FALSE);
+    std::string chosen_bind_ip;
+    for (GList* it = local_ips_list; it; it = it->next) {
+      const char* ip_str = static_cast<const char*>(it->data);
+      if (ip_str && DetectIpFamily(ip_str) == 4 &&
+          !IsDisallowedSpecialIp(ip_str)) {
+        chosen_bind_ip = ip_str;
+        break;
+      }
+    }
+    g_list_free_full(local_ips_list, g_free);
+    assert(!chosen_bind_ip.empty());
+    NiceAddress bind_addr{};
+    nice_address_init(&bind_addr);
+    assert(nice_address_set_from_string(&bind_addr, chosen_bind_ip.c_str()));
+    assert(nice_agent_add_local_address(agent, &bind_addr));
+    const guint stream_id = nice_agent_add_stream(agent, 1);
+    assert(stream_id != 0);
+    nice_agent_attach_recv(
+        agent, stream_id, 1, ctx,
+        +[](NiceAgent*, guint, guint, guint, gchar*, gpointer) {}, nullptr);
+    assert(nice_agent_set_remote_credentials(agent, stream_id, "remufrag",
+                                             "rempassword123456789012"));
+    bool gathered = false;
+    g_signal_connect(
+        agent, "candidate-gathering-done",
+        G_CALLBACK(+[](NiceAgent*, guint, gpointer user) {
+          *static_cast<bool*>(user) = true;
+        }),
+        &gathered);
+    assert(nice_agent_gather_candidates(agent, stream_id));
+    for (int i = 0; i < 200 && !gathered; ++i) {
+      g_main_context_iteration(ctx, FALSE);
+      g_usleep(2000);
+    }
+    assert(gathered);
+
+    std::string host_ip;
+    uint16_t host_port = 0;
+    std::string host_foundation;
+    GSList* locals = nice_agent_get_local_candidates(agent, stream_id, 1);
+    for (GSList* it = locals; it; it = it->next) {
+      const auto* c = static_cast<NiceCandidate*>(it->data);
+      if (c->type == NICE_CANDIDATE_TYPE_HOST &&
+          c->transport == NICE_CANDIDATE_TRANSPORT_UDP &&
+          nice_address_ip_version(&c->addr) == 4) {
+        char buf[NICE_ADDRESS_STRING_LEN] = {};
+        nice_address_to_string(&c->addr, buf);
+        host_ip = buf;
+        host_port = nice_address_get_port(&c->addr);
+        host_foundation = c->foundation;
+        break;
+      }
+    }
+    g_slist_free_full(locals,
+                      reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+    assert(!host_ip.empty() && host_port != 0);
+
+    // Register remote UDP candidates for both candidate pairs.
+    auto make_remote_cand = [&](const char* ip, uint16_t port,
+                                const char* found) {
+      NiceCandidate* rc =
+          nice_candidate_new(NICE_CANDIDATE_TYPE_SERVER_REFLEXIVE);
+      rc->component_id = 1;
+      rc->stream_id = stream_id;
+      rc->transport = NICE_CANDIDATE_TRANSPORT_UDP;
+      rc->priority = 100000;
+      g_strlcpy(rc->foundation, found, NICE_CANDIDATE_MAX_FOUNDATION);
+      nice_address_init(&rc->addr);
+      assert(nice_address_set_from_string(&rc->addr, ip));
+      nice_address_set_port(&rc->addr, port);
+      return rc;
+    };
+    GSList* remote_list = nullptr;
+    remote_list = g_slist_append(
+        remote_list, make_remote_cand("198.51.100.26", 41000, "r1"));
+    remote_list = g_slist_append(
+        remote_list, make_remote_cand("203.0.113.9", 42000, "r2"));
+    assert(nice_agent_set_remote_candidates(agent, stream_id, 1, remote_list) ==
+           2);
+    g_slist_free_full(remote_list,
+                      reinterpret_cast<GDestroyNotify>(nice_candidate_free));
+
+    auto run_scenario = [&](bool linear_linear_mode) {
+      const int64_t t0 = g_get_monotonic_time() / 1000;
+      Keys keys{};
+      for (size_t i = 0; i < 32; ++i) {
+        keys.offer_control[i] = static_cast<uint8_t>(0x10 + i);
+        keys.answer_control[i] = static_cast<uint8_t>(0x30 + i);
+        keys.offer_probe[i] = static_cast<uint8_t>(0x50 + i);
+        keys.answer_probe[i] = static_cast<uint8_t>(0x70 + i);
+      }
+      Id gen{};
+      gen[0] = linear_linear_mode ? 2 : 1;
+
+      PunchConfig cfg = MakeV2Config();
+      cfg.v2_probe_pps = 100;
+      cfg.burst_packets = 4;
+      cfg.v2_epoch_duration_ms = 8000;
+      cfg.v2_linear_fallback_ms = 5000;
+      cfg.v2_linear_port_count = 12;
+      cfg.v2_target_port_count = 64;
+      cfg.v2_pool_size = 16;
+      cfg.v2_sym_sym_ports = 20;
+      cfg.v2_linear_linear_sockets = 8;
+      cfg.low_ttl_prewarm_enabled = false;
+      cfg.firewall_probe_enabled = false;
+      assert(cfg.Validate());
+
+      PunchMappingSnapshot local_snap;
+      local_snap.socket = 1;
+      local_snap.generation = linear_linear_mode ? 2 : 1;
+      local_snap.local_ip = host_ip;
+      local_snap.local_port = host_port;
+      local_snap.foundation = host_foundation;
+      local_snap.component = 1;
+      local_snap.addr_family = 4;
+      local_snap.nic_kind = NicKind::Wired;
+      local_snap.nic_cost = 10;
+      if (linear_linear_mode) {
+        local_snap.samples = {
+            {1, local_snap.generation, "192.0.2.1", "198.51.100.151", 3478,
+             24518, t0 - 100, 1},
+            {1, local_snap.generation, "192.0.2.2", "198.51.100.151", 3478,
+             24520, t0 - 90, 2},
+            {1, local_snap.generation, "192.0.2.3", "198.51.100.151", 3478,
+             24522, t0 - 80, 3}};
+      } else {
+        local_snap.samples = {
+            {1, local_snap.generation, "192.0.2.1", "198.51.100.151", 3478,
+             24518, t0 - 100, 1},
+            {1, local_snap.generation, "192.0.2.2", "198.51.100.151", 3478,
+             24518, t0 - 90, 2}};
+      }
+
+      // Remote peer has 2 NICs: pair 0 is LinearSymmetric (with 2 egress IPs),
+      // pair 1 is RandomSymmetric.
+      PunchMappingSnapshot peer_nic0;
+      peer_nic0.socket = 11;
+      peer_nic0.generation = local_snap.generation;
+      peer_nic0.local_ip = "192.168.255.10";
+      peer_nic0.local_port = 51000;
+      peer_nic0.foundation = "f0";
+      peer_nic0.component = 1;
+      peer_nic0.addr_family = 4;
+      peer_nic0.nic_cost = 5;
+      peer_nic0.extra_ips = {"198.51.100.213"};
+      peer_nic0.samples = {
+          {11, peer_nic0.generation, "192.0.2.1", "198.51.100.26", 3478, 41000,
+           t0 - 100, 1},
+          {11, peer_nic0.generation, "192.0.2.2", "198.51.100.26", 3478, 41002,
+           t0 - 90, 2},
+          {11, peer_nic0.generation, "192.0.2.3", "198.51.100.26", 3478, 41004,
+           t0 - 80, 3}};
+
+      PunchMappingSnapshot peer_nic1;
+      peer_nic1.socket = 12;
+      peer_nic1.generation = local_snap.generation;
+      peer_nic1.local_ip = "30.26.143.46";
+      peer_nic1.local_port = 52000;
+      peer_nic1.foundation = "f1";
+      peer_nic1.component = 1;
+      peer_nic1.addr_family = 4;
+      peer_nic1.nic_cost = 20;
+      peer_nic1.samples = {
+          {12, peer_nic1.generation, "192.0.2.1", "203.0.113.9", 3478, 42000,
+           t0 - 100, 1},
+          {12, peer_nic1.generation, "192.0.2.2", "203.0.113.9", 3478, 53111,
+           t0 - 90, 2}};
+
+      const auto peer_hello = PunchHelloV2(
+          {peer_nic0, peer_nic1}, cfg, local_snap.generation, t0, 120000);
+      assert(peer_hello.has_value());
+
+      std::vector<Bytes> sent_controls;
+      PunchRuntimeOptions opts;
+      opts.offer = true;
+      opts.epoch = local_snap.generation;
+      opts.deadline_ms = t0 + 120000;
+      opts.log_id = linear_linear_mode ? 2 : 1;
+      opts.v2_enabled = true;
+      opts.standalone = true;
+      opts.selected_local_ip = host_ip;
+      opts.snapshots = {local_snap};
+      opts.control_sender = [&](const Bytes& b) {
+        sent_controls.push_back(b);
+        return true;
+      };
+
+      // Use a simulated answerer PunchNegotiation to complete Hello -> Prepare
+      // -> Ready -> Start cleanly.
+      PunchNegotiation::Hooks ans_hooks;
+      std::vector<Bytes> ans_controls;
+      ans_hooks.send = [&](const Bytes& b) { ans_controls.push_back(b); };
+      ans_hooks.plan = [&](const Json& local_h, const Json& remote_h) {
+        return MakePunchPlanV2(remote_h, local_h, 0, 0);
+      };
+      ans_hooks.prepare = [](const Json&) { return true; };
+      ans_hooks.poll_prepare = []() {
+        return PunchNegotiation::Preparation::Ready;
+      };
+      ans_hooks.start = [](const Id&, const Json&, int64_t) {};
+      ans_hooks.stop = [](const std::string&) {};
+      ans_hooks.random_round = [](Id& r) {
+        r.fill(0x42);
+        return true;
+      };
+      PunchNegotiation peer_neg(false, gen, keys, std::move(ans_hooks));
+
+      const uint64_t deadline_us = static_cast<uint64_t>(opts.deadline_ms) * 1000u;
+      nice_agent_punch_set_standalone(agent, stream_id, 1, TRUE, deadline_us);
+
+      PunchRuntime rt(agent, stream_id, cfg, keys, gen, std::move(opts));
+      assert(rt.Begin(t0));
+      assert(peer_neg.Begin(*peer_hello, t0, t0 + 120000));
+
+      int64_t now = t0;
+      auto pump = [&](int64_t ts) {
+        rt.Tick(ts);
+        peer_neg.Tick(ts);
+        for (int pass = 0; pass < 4; ++pass) {
+          auto to_peer = std::move(sent_controls);
+          sent_controls.clear();
+          for (const auto& m : to_peer) peer_neg.Receive(m.data(), m.size(), ts);
+          auto to_rt = std::move(ans_controls);
+          ans_controls.clear();
+          for (const auto& m : to_rt) rt.Control(m.data(), m.size(), ts);
+          rt.Tick(ts);
+          peer_neg.Tick(ts);
+        }
+      };
+      for (int step = 0; step < 8; ++step) {
+        now += 20;
+        pump(now);
+      }
+
+      const PunchStrategy expected_initial =
+          linear_linear_mode ? PunchStrategy::LinearLinear
+                             : PunchStrategy::ConeLinear;
+      const PunchStrategy expected_fallback =
+          linear_linear_mode ? PunchStrategy::RandomRandom
+                             : PunchStrategy::ConeRandom;
+      assert(rt.strategy() == expected_initial);
+      assert(rt.in_linear_phase());
+
+      if (!linear_linear_mode) {
+        // Tick 40 times at 10ms intervals (1 token/tick at 100 pps, burst=4).
+        // Bug 6 check: cursor MUST advance 1:1 with actual probes_tx (0 dropped
+        // slots!) and linear 12-port waves complete (>= 2 waves in ~320ms).
+        for (int tick = 0; tick < 40; ++tick) {
+          now += 10;
+          rt.Tick(now);
+        }
+        assert(rt.probes_tx() >= 30u);
+        assert(rt.v2_cursor() == rt.probes_tx());
+        assert(rt.anchor_waves_completed() >= 2u);
+      }
+
+      // Advance past 5000ms linear fallback threshold.
+      const int64_t fallback_ts = rt.epoch_started_ms() + 5050;
+      now = fallback_ts;
+      rt.Tick(now);
+
+      // Bug 3 check A: strategy_ downgraded, epoch_started_ms_ reset to now,
+      // anchor_waves_completed_ reset to 0, in_linear_phase_ == false.
+      assert(!rt.in_linear_phase());
+      assert(rt.strategy() == expected_fallback);
+      assert(rt.epoch_started_ms() == fallback_ts);
+      assert(rt.anchor_waves_completed() == 0u);
+      assert(rt.Diagnostics(now).strategy ==
+             PunchStrategyName(expected_fallback));
+
+      // Bug 3 check B: 3.5s later (past the original 8s mark, inside the fresh
+      // 8s epoch) it MUST still be on the same fallback epoch (not rotated!).
+      now = fallback_ts + 3500;
+      rt.Tick(now);
+      assert(rt.epoch_started_ms() == fallback_ts);
+      assert(rt.strategy() == expected_fallback);
+
+      // Bug 3 check C: advance through epochs so it rotates to pair 1 and back
+      // to pair 0; remembered linear_fallback_pairs_ MUST keep pair 0 out of
+      // linear phase and downgraded to expected_fallback!
+      for (int ep = 0; ep < 5; ++ep) {
+        now = rt.epoch_started_ms() + 8050;
+        rt.Tick(now);
+        assert(!rt.in_linear_phase());
+        if (!linear_linear_mode) {
+          assert(rt.strategy() == PunchStrategy::ConeRandom);
+        } else {
+          // Pair 0 (remembered LinearLinear fallback) -> RandomRandom;
+          // Pair 1 (local Linear vs peer NIC1 Random) -> LinearRandom.
+          const PunchStrategy expected_ep_strat =
+              (ep % 2 == 0) ? PunchStrategy::LinearRandom
+                            : PunchStrategy::RandomRandom;
+          assert(rt.strategy() == expected_ep_strat);
+        }
+      }
+
+      rt.Stop("test-done", false, true, false);
+    };
+
+    run_scenario(/*linear_linear_mode=*/false);
+    run_scenario(/*linear_linear_mode=*/true);
+
+    g_object_unref(agent);
+    g_main_context_pop_thread_default(ctx);
+    g_main_context_unref(ctx);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1842,6 +2272,7 @@ int main() {
   TestFastUpgradeSingleStunPenaltyPbaBlockAndLegacyCompat();
   TestHighDensityWeightedEgressWaveRerollAimdAndStickiness();
   TestConnectedTransientMultiNicPrflxAndUniformDecay();
+  TestLinearFallbackStateResetSymmetricStickinessAndTokenBucketPrecheck();
   std::cout << "punch_v2_engine_test: ALL PASSED\n";
   return 0;
 }

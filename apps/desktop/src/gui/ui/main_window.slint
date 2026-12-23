@@ -200,6 +200,11 @@ export global UiStrings {
     in-out property <string> extended-display-host-screen: "Host";
     in-out property <string> extended-display-secondary-screen: "Extended";
     in-out property <string> extended-display-resolution: "Resolution";
+    in-out property <string> extended-display-custom-width: "Width";
+    in-out property <string> extended-display-custom-height: "Height";
+    in-out property <string> extended-display-custom-resolution-hint: "Range: 320–3840 × 240–2160 (even pixels)";
+    in-out property <string> extended-display-dpi: "Scale (DPI)";
+    in-out property <string> extended-display-reset-position: "Reset to auto edge";
     in-out property <string> extended-display-refresh-rate: "Refresh rate";
     in-out property <string> extended-display-allow-input: "Allow local keyboard & mouse control";
     in-out property <string> extended-display-allow-input-hint: "When off, acts as display-only while still showing the host cursor.";
@@ -1340,12 +1345,18 @@ export component MainWindow inherits Window {
     in-out property <bool> extended-display-connect-open: false;
     in property <string> extended-display-connect-device-name: "";
     in property <[string]> extended-display-resolution-options;
+    in property <[string]> extended-display-dpi-options;
     in-out property <int> extended-display-connect-placement: 1;
     in-out property <int> extended-display-connect-resolution-index: 0;
+    in-out property <string> extended-display-connect-custom-width: "";
+    in-out property <string> extended-display-connect-custom-height: "";
+    in-out property <int> extended-display-connect-dpi-index: 0;
     in-out property <int> extended-display-connect-refresh-index: 0;
     in-out property <bool> extended-display-connect-allow-input: true;
-    in property <string> extended-display-connect-error: "";
-    callback confirm-extended-display-connect(int, int, int, bool);
+    in-out property <bool> extended-display-connect-has-custom-position: false;
+    in property <string> extended-display-connect-custom-position-text: "";
+    in-out property <string> extended-display-connect-error: "";
+    callback confirm-extended-display-connect(int, int, string, string, int, int, bool, bool);
     callback cancel-extended-display-connect();
     in-out property <bool> extended-display-share-open: false;
     in property <bool> extended-display-share-supported: false;
@@ -3856,17 +3867,30 @@ export component MainWindow inherits Window {
         extended-screen-label: UiStrings.extended-display-secondary-screen;
         resolution-label: UiStrings.extended-display-resolution;
         resolution-options: root.extended-display-resolution-options;
+        custom-width-label: UiStrings.extended-display-custom-width;
+        custom-height-label: UiStrings.extended-display-custom-height;
+        custom-resolution-hint: UiStrings.extended-display-custom-resolution-hint;
+        dpi-label: UiStrings.extended-display-dpi;
+        dpi-options: root.extended-display-dpi-options;
         refresh-rate-label: UiStrings.extended-display-refresh-rate;
         allow-input-label: UiStrings.extended-display-allow-input;
         allow-input-hint: UiStrings.extended-display-allow-input-hint;
+        custom-position-text: root.extended-display-connect-custom-position-text;
+        reset-position-label: UiStrings.extended-display-reset-position;
         cancel-label: UiStrings.cancel;
         connect-label: UiStrings.extended-display-start;
-        error-text: root.extended-display-connect-error;
+        error-text <=> root.extended-display-connect-error;
         placement <=> root.extended-display-connect-placement;
         resolution-index <=> root.extended-display-connect-resolution-index;
+        custom-width <=> root.extended-display-connect-custom-width;
+        custom-height <=> root.extended-display-connect-custom-height;
+        dpi-index <=> root.extended-display-connect-dpi-index;
         refresh-rate-index <=> root.extended-display-connect-refresh-index;
         allow-input <=> root.extended-display-connect-allow-input;
-        confirmed(p, res, hz, inp) => { root.confirm-extended-display-connect(p, res, hz, inp); }
+        has-custom-position <=> root.extended-display-connect-has-custom-position;
+        confirmed(p, res, cw, ch, hz, dpi, inp, keep-pos) => {
+            root.confirm-extended-display-connect(p, res, cw, ch, hz, dpi, inp, keep-pos);
+        }
         cancelled => { root.cancel-extended-display-connect(); }
     }
 

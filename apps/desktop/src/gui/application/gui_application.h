@@ -156,9 +156,23 @@ private:
   void PromoteHomeRemoteUpdateToDesktop();
   void DismissHomeRemoteUpdate(bool keep_session = false);
   void SyncHomeRemoteUpdateDialog();
+  std::string ExtendedDisplaySignalPreferenceKey(
+      const std::string& compact_id) const;
+  std::string ExtendedDisplayLanPreferenceKey(
+      const std::string& lan_record_id) const;
+  ExtendedDisplayPreferences LoadExtendedDisplayPreferencesForDialog(
+      bool is_lan, const std::string& target_id,
+      const std::string& lan_address, unsigned lan_port,
+      std::string* out_primary_key);
+  void SaveExtendedDisplayPreferencesForSession(
+      const RemoteSession& props, const ExtendedDisplayPreferences& prefs);
   void OpenExtendedDisplayConnectDialog(const std::string& remote_id);
   void ConfirmExtendedDisplayConnect(int placement, int resolution_index,
-                                     int refresh_index, bool allow_input);
+                                     const std::string& custom_width_text,
+                                     const std::string& custom_height_text,
+                                     int refresh_index, int dpi_index,
+                                     bool allow_input,
+                                     bool keep_custom_position);
   void CancelExtendedDisplayConnect();
   void OpenExtendedDisplayShareDialog();
   void RefreshExtendedDisplayShareStatus();
@@ -216,7 +230,8 @@ private:
   void SyncStreamWindows();
   void SyncStreamLiveness(StreamView& view);
   void InitializeStreamWindow(StreamView& view);
-  void SetStreamFullscreen(StreamView& view, bool fullscreen);
+  void SetStreamFullscreen(StreamView& view, bool fullscreen,
+                           bool activate_window = false);
   void SyncStreamWindow(StreamView& view);
   void SyncStreamDisplayTabs(StreamView& view, bool connected);
   void SyncStreamRemoteApp(StreamView& view, bool connected,

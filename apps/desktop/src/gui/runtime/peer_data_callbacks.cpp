@@ -1290,6 +1290,9 @@ void PeerEventHandler::OnReceiveDataBuffer(
             if (remote_action.i.supports_extended_display) {
               initial_cmd = props->extended_display_initial_cmd_;
               initial_cmd.action = ExtendedDisplayAction::start;
+              if (props->view_only_.load()) {
+                initial_cmd.allow_input = false;
+              }
               should_send_start = true;
             } else {
               props->extended_display_status_.state =

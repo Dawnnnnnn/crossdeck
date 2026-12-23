@@ -14,6 +14,7 @@
 // clang-format on
 
 #include <algorithm>
+#include <cstdlib>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <set>
@@ -24,6 +25,7 @@
 #include "named_pipe_deadline.h"
 #include "rd_log.h"
 #include "session_helper_shared.h"
+#include "../screen_capturer/display_dpi_win.h"
 #include "../screen_capturer/display_presence.h"
 
 namespace crossdesk {
@@ -1323,7 +1325,118 @@ ExtendedDisplayTargetInfo TargetInfoFromPlug(const UsbmmiddPlug& plug) {
   return info;
 }
 
+int SanitizeObservedDpiPercent(int raw_dpi) {
+  if (raw_dpi <= 0) return 0;
+  if (IsValidExtendedDisplayStatusDpiPercent(raw_dpi)) return raw_dpi;
+  return NormalizeExtendedDisplayDpiPercent(raw_dpi);
+}
+
+WindowsDpiApi MakeExtendedDisplayWindowsDpiApi() {
+  WindowsDpiApi api = MakeDefaultWindowsDpiApi();
+  auto default_key = api.query_device_key;
+  api.query_device_key = [default_key](const std::wstring& device_name,
+                                       std::string& key) -> bool {
+    if (default_key && default_key(device_name, key) && !key.empty()) {
+      return true;
+    }
+    if (!device_name.empty() && IsUsbmmiddDisplayDevice(device_name)) {
+      key = WideToUtf8(device_name) + "|usbmmidd";
+      return true;
+    }
+    return false;
+  };
+  return api;
+}
+
+ExtendedDisplayPlacement ResolveEffectivePlacement(
+    const std::wstring& device_name, const RECT& bounds,
+    ExtendedDisplayPlacement requested, bool has_custom_position) {
+  if (!has_custom_position) return requested;
+  const auto others = EnumerateExtendedDesktopDisplays(device_name);
+  const DisplayRect vrect{static_cast<int>(bounds.left),
+                          static_cast<int>(bounds.top),
+                          static_cast<int>(bounds.right),
+                          static_cast<int>(bounds.bottom), false};
+  return InferExtendedDisplayPlacement(others, vrect, requested);
+}
+
 }  // namespace
+
+int QueryExtendedDisplayDpiPercent(const std::wstring& device_name) {
+  if (device_name.empty()) return 0;
+  const WindowsDpiApi api = MakeExtendedDisplayWindowsDpiApi();
+  WindowsDpiScaleInfo info{};
+  QueryWindowsDpiForDevice(device_name, api, info);
+  if (info.current_percent > 0) {
+    return SanitizeObservedDpiPercent(info.current_percent);
+  }
+  if (api.query_effective_dpi) {
+    const int approx =
+        EffectiveDpiToApproximatePercent(api.query_effective_dpi(device_name));
+    return SanitizeObservedDpiPercent(approx);
+  }
+  return 0;
+}
+
+int ApplyExtendedDisplayDpiPercent(const std::wstring& device_name,
+                                   int dpi_percent, bool* applied_out,
+                                   std::string* reason) {
+  if (applied_out != nullptr) *applied_out = false;
+  if (reason != nullptr) reason->clear();
+  if (device_name.empty()) {
+    SetError(reason, "device_name_empty");
+    return 0;
+  }
+  const int target_dpi = NormalizeExtendedDisplayDpiPercent(dpi_percent);
+  if (target_dpi <= 0) {
+    const int live = QueryExtendedDisplayDpiPercent(device_name);
+    if (applied_out != nullptr) *applied_out = true;
+    return live;
+  }
+
+  const WindowsDpiApi api = MakeExtendedDisplayWindowsDpiApi();
+  WindowsDpiScaleInfo info{};
+  int effective_target = target_dpi;
+  if (QueryWindowsDpiForDevice(device_name, api, info) && info.supported &&
+      !info.supported_scales.empty()) {
+    int best = info.supported_scales.front();
+    int best_diff = std::abs(best - target_dpi);
+    for (int candidate : info.supported_scales) {
+      const int diff = std::abs(candidate - target_dpi);
+      if (diff < best_diff) {
+        best = candidate;
+        best_diff = diff;
+      }
+    }
+    effective_target = best;
+  }
+
+  const WindowsDpiApplyResult res =
+      ApplyWindowsDpiForDevice(device_name, "", effective_target, api);
+  if (res.accepted) {
+    if (applied_out != nullptr) *applied_out = true;
+    const int live = QueryExtendedDisplayDpiPercent(device_name);
+    return live > 0 ? live : SanitizeObservedDpiPercent(res.applied_percent);
+  }
+
+  SetError(reason, res.reason.empty() ? "dpi_apply_failed" : res.reason);
+  LOG_WARN("usbmmidd: failed to apply extended display DPI {}% (effective "
+           "{}%) on '{}': {} (err={})",
+           target_dpi, effective_target, Narrow(device_name), res.reason,
+           res.platform_error);
+  return QueryExtendedDisplayDpiPercent(device_name);
+}
+
+ExtendedDisplayDpiOps MakeDefaultExtendedDisplayDpiOps() {
+  ExtendedDisplayDpiOps ops;
+  ops.apply = [](const std::wstring& device_name, int dpi_percent) {
+    return ApplyExtendedDisplayDpiPercent(device_name, dpi_percent);
+  };
+  ops.query = [](const std::wstring& device_name) {
+    return QueryExtendedDisplayDpiPercent(device_name);
+  };
+  return ops;
+}
 
 bool ProvisionExtendedUsbmmiddMonitorRaw(
     VirtualDisplayMode mode, int* plugged, UsbmmiddPlug* owner,
@@ -1730,9 +1843,12 @@ ExtendedDisplayProvisionOutcome ProvisionExtendedUsbmmiddDisplay(
 
   ExtendedDisplayPlacementResult placed{};
   std::string topology_err;
+  const int norm_dpi = NormalizeExtendedDisplayDpiPercent(request.dpi_percent);
   if (!EnsureExtendedDisplayTopologyAndPlace(
           outcome.handle.device_name, outcome.handle.target, request.placement,
-          norm_w, norm_h, norm_hz, &placed, &topology_err)) {
+          norm_w, norm_h, norm_hz, &placed, &topology_err,
+          request.has_custom_position, request.custom_left, request.custom_top,
+          norm_dpi, MakeDefaultExtendedDisplayDpiOps())) {
     LOG_WARN("usbmmidd: extended display topology/placement failed ({}), "
              "rolling back",
              topology_err);
@@ -1750,26 +1866,32 @@ ExtendedDisplayProvisionOutcome ProvisionExtendedUsbmmiddDisplay(
   outcome.handle.device_name = std::move(placed.device_name);
   outcome.handle.monitor = placed.monitor;
   outcome.handle.bounds = placed.bounds;
-  outcome.handle.placement = request.placement;
+  outcome.handle.placement = ResolveEffectivePlacement(
+      outcome.handle.device_name, outcome.handle.bounds, request.placement,
+      request.has_custom_position);
   outcome.handle.applied_width = placed.applied_width;
   outcome.handle.applied_height = placed.applied_height;
   outcome.handle.applied_refresh_rate = placed.applied_refresh_rate;
+  outcome.handle.applied_dpi_percent = placed.applied_dpi_percent;
   outcome.ok = true;
   outcome.reason.clear();
-  LOG_INFO("usbmmidd: extended display ready via {} on '{}' ({}x{}@{} at "
-           "[{},{},{},{}])",
+  LOG_INFO("usbmmidd: extended display ready via {} on '{}' ({}x{}@{} dpi={}% "
+           "at [{},{},{},{}])",
            outcome.handle.via_helper ? "session helper" : "this process",
            Narrow(outcome.handle.device_name), outcome.handle.applied_width,
            outcome.handle.applied_height, outcome.handle.applied_refresh_rate,
-           outcome.handle.bounds.left, outcome.handle.bounds.top,
-           outcome.handle.bounds.right, outcome.handle.bounds.bottom);
+           outcome.handle.applied_dpi_percent, outcome.handle.bounds.left,
+           outcome.handle.bounds.top, outcome.handle.bounds.right,
+           outcome.handle.bounds.bottom);
   return outcome;
 }
 
 bool UpdateExtendedUsbmmiddLayout(ExtendedDisplayHandle* handle,
                                   ExtendedDisplayPlacement placement, int width,
                                   int height, int refresh_rate,
-                                  std::string* error) {
+                                  std::string* error, int dpi_percent,
+                                  bool has_custom_position, int custom_left,
+                                  int custom_top) {
   if (handle == nullptr || !handle->active) {
     SetError(error, "extended_display_not_active");
     return false;
@@ -1778,21 +1900,148 @@ bool UpdateExtendedUsbmmiddLayout(ExtendedDisplayHandle* handle,
   int norm_h = height;
   NormalizeExtendedDisplayResolution(width, height, &norm_w, &norm_h);
   const int norm_hz = NormalizeExtendedDisplayRefreshRate(refresh_rate);
+  const int norm_dpi = NormalizeExtendedDisplayDpiPercent(dpi_percent);
+
+  // Register a temporary mode entry when switching at runtime to a custom
+  // resolution not currently exposed by the usbmmidd mode table.
+  TemporaryMonitorMode custom_mode;
+  if (!handle->device_name.empty()) {
+    const auto supported_modes = EnumerateModes(handle->device_name);
+    const VirtualDisplayMode wanted{norm_w, norm_h};
+    if (std::find(supported_modes.begin(), supported_modes.end(), wanted) ==
+        supported_modes.end()) {
+      const LONG mode_reg = custom_mode.Prepare(wanted);
+      if (mode_reg != ERROR_SUCCESS) {
+        LOG_WARN("usbmmidd: extended layout custom mode {}x{} table "
+                 "registration returned error={}, continuing with driver table",
+                 norm_w, norm_h, mode_reg);
+      }
+    }
+  }
 
   ExtendedDisplayPlacementResult placed{};
   if (!EnsureExtendedDisplayTopologyAndPlace(
           handle->device_name, handle->target, placement, norm_w, norm_h,
-          norm_hz, &placed, error)) {
+          norm_hz, &placed, error, has_custom_position, custom_left, custom_top,
+          norm_dpi, MakeDefaultExtendedDisplayDpiOps())) {
     return false;
   }
   handle->device_name = std::move(placed.device_name);
   handle->monitor = placed.monitor;
   handle->bounds = placed.bounds;
-  handle->placement = placement;
+  handle->placement = ResolveEffectivePlacement(
+      handle->device_name, handle->bounds, placement, has_custom_position);
   handle->applied_width = placed.applied_width;
   handle->applied_height = placed.applied_height;
   handle->applied_refresh_rate = placed.applied_refresh_rate;
+  handle->applied_dpi_percent = placed.applied_dpi_percent;
   return true;
+}
+
+ExtendedDisplayGeometryRefreshResult RefreshExtendedDisplayGeometry(
+    ExtendedDisplayHandle* handle, bool query_dpi) {
+  ExtendedDisplayGeometryRefreshResult result{};
+  if (handle == nullptr || !handle->active) return result;
+
+  ScopedWindowsPhysicalCoordinates physical_coords;
+  std::wstring live_device = handle->device_name;
+  HMONITOR monitor = nullptr;
+  RECT bounds{0, 0, 0, 0};
+  DEVMODEW dm{};
+
+  bool queried = !live_device.empty() &&
+                 QueryExtendedDisplayMonitorAndBounds(live_device, &monitor,
+                                                      &bounds, &dm);
+  if ((!queried || monitor == nullptr) && handle->target.Valid()) {
+    std::wstring resolved_dev;
+    bool is_active = false;
+    bool is_cloned = false;
+    if (extended_topology_detail::InspectActiveTargetState(
+            handle->target, live_device, &resolved_dev, &is_active,
+            &is_cloned) &&
+        is_active && !is_cloned && !resolved_dev.empty()) {
+      live_device = std::move(resolved_dev);
+      queried = QueryExtendedDisplayMonitorAndBounds(live_device, &monitor,
+                                                     &bounds, &dm);
+    }
+  }
+  if (!queried || bounds.right <= bounds.left || bounds.bottom <= bounds.top) {
+    return result;
+  }
+
+  const int new_w = dm.dmPelsWidth > 0
+                        ? static_cast<int>(dm.dmPelsWidth)
+                        : static_cast<int>(bounds.right - bounds.left);
+  const int new_h = dm.dmPelsHeight > 0
+                        ? static_cast<int>(dm.dmPelsHeight)
+                        : static_cast<int>(bounds.bottom - bounds.top);
+  if (new_w <= 0 || new_h <= 0) return result;
+
+  const int new_hz =
+      dm.dmDisplayFrequency > 0
+          ? NormalizeExtendedDisplayRefreshRate(
+                static_cast<int>(dm.dmDisplayFrequency))
+          : (handle->applied_refresh_rate > 0
+                 ? handle->applied_refresh_rate
+                 : kDefaultExtendedDisplayRefreshRate);
+
+  int new_dpi = handle->applied_dpi_percent;
+  if (query_dpi) {
+    const int observed_dpi = QueryExtendedDisplayDpiPercent(live_device);
+    if (observed_dpi > 0) new_dpi = observed_dpi;
+  }
+
+  const bool device_changed =
+      _wcsicmp(live_device.c_str(), handle->device_name.c_str()) != 0;
+  const bool monitor_changed = (monitor != handle->monitor);
+  const bool mode_changed = (new_w != handle->applied_width) ||
+                            (new_h != handle->applied_height) ||
+                            (new_hz != handle->applied_refresh_rate);
+  const bool bounds_changed =
+      (bounds.left != handle->bounds.left) ||
+      (bounds.top != handle->bounds.top) ||
+      (bounds.right != handle->bounds.right) ||
+      (bounds.bottom != handle->bounds.bottom);
+  const bool dpi_changed = (new_dpi != handle->applied_dpi_percent);
+
+  ExtendedDisplayPlacement new_placement = handle->placement;
+  if (device_changed || monitor_changed || mode_changed || bounds_changed) {
+    const auto others = EnumerateExtendedDesktopDisplays(live_device);
+    const DisplayRect vrect{static_cast<int>(bounds.left),
+                            static_cast<int>(bounds.top),
+                            static_cast<int>(bounds.right),
+                            static_cast<int>(bounds.bottom), false};
+    new_placement =
+        InferExtendedDisplayPlacement(others, vrect, handle->placement);
+  }
+  const bool placement_changed = (new_placement != handle->placement);
+
+  handle->device_name = live_device;
+  handle->monitor = monitor;
+  handle->bounds = bounds;
+  handle->placement = new_placement;
+  handle->applied_width = new_w;
+  handle->applied_height = new_h;
+  handle->applied_refresh_rate = new_hz;
+  handle->applied_dpi_percent = new_dpi;
+
+  result.ok = true;
+  result.monitor_or_mode_changed =
+      device_changed || monitor_changed || mode_changed;
+  result.bounds_changed = bounds_changed;
+  result.dpi_changed = dpi_changed;
+  result.placement_changed = placement_changed;
+  result.changed = result.monitor_or_mode_changed || result.bounds_changed ||
+                   result.dpi_changed || result.placement_changed;
+  result.device_name = handle->device_name;
+  result.monitor = handle->monitor;
+  result.bounds = handle->bounds;
+  result.placement = handle->placement;
+  result.applied_width = handle->applied_width;
+  result.applied_height = handle->applied_height;
+  result.applied_refresh_rate = handle->applied_refresh_rate;
+  result.applied_dpi_percent = handle->applied_dpi_percent;
+  return result;
 }
 
 bool ReleaseExtendedUsbmmiddDisplay(ExtendedDisplayHandle* handle,
@@ -1837,6 +2086,7 @@ bool ReleaseExtendedUsbmmiddDisplay(ExtendedDisplayHandle* handle,
     handle->applied_width = 0;
     handle->applied_height = 0;
     handle->applied_refresh_rate = 0;
+    handle->applied_dpi_percent = 0;
     LOG_INFO("usbmmidd: extended virtual display released");
   } else {
     LOG_WARN("usbmmidd: extended virtual display release failed, error={}",

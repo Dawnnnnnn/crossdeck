@@ -877,7 +877,7 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           placement_name[0] == '\0') {
         return {};
       }
-      object["extended_display_command"] = {
+      json cmd_json = {
           {"action", action_name},
           {"request_id", cmd.request_id},
           {"placement", placement_name},
@@ -886,6 +886,11 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"refresh_rate", cmd.refresh_rate},
           {"dpi_percent", cmd.dpi_percent},
           {"allow_input", cmd.allow_input}};
+      if (cmd.has_custom_position) {
+        cmd_json["custom_left"] = cmd.custom_left;
+        cmd_json["custom_top"] = cmd.custom_top;
+      }
+      object["extended_display_command"] = std::move(cmd_json);
       break;
     }
     case ControlType::extended_display_status: {
@@ -897,7 +902,7 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           placement_name[0] == '\0') {
         return {};
       }
-      object["extended_display_status"] = {
+      json st_json = {
           {"state", state_name},
           {"request_id", st.request_id},
           {"placement", placement_name},
@@ -911,6 +916,10 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
           {"allow_input", st.allow_input},
           {"reason",
            BoundedUtf8String(st.reason, kMaxExtendedDisplayReasonBytes - 1)}};
+      if (st.dpi_percent > 0) {
+        st_json["dpi_percent"] = st.dpi_percent;
+      }
+      object["extended_display_status"] = std::move(st_json);
       break;
     }
     case ControlType::disconnect_lock_request:
@@ -1891,6 +1900,25 @@ bool RemoteAction::FromJson(const std::string& json_string,
           output.extended_display_cmd.allow_input =
               cmd.at("allow_input").get<bool>();
         }
+        const bool has_custom_left = cmd.contains("custom_left");
+        const bool has_custom_top = cmd.contains("custom_top");
+        if (has_custom_left != has_custom_top) {
+          return false;
+        }
+        if (has_custom_left) {
+          int64_t custom_left = 0;
+          int64_t custom_top = 0;
+          if (!ReadInteger(cmd, "custom_left", kMinExtendedDisplayCustomCoord,
+                           kMaxExtendedDisplayCustomCoord, custom_left) ||
+              !ReadInteger(cmd, "custom_top", kMinExtendedDisplayCustomCoord,
+                           kMaxExtendedDisplayCustomCoord, custom_top)) {
+            return false;
+          }
+          output.extended_display_cmd.has_custom_position = true;
+          output.extended_display_cmd.custom_left =
+              static_cast<int>(custom_left);
+          output.extended_display_cmd.custom_top = static_cast<int>(custom_top);
+        }
         if (!ValidExtendedDisplayCommand(output.extended_display_cmd)) {
           return false;
         }
@@ -1936,6 +1964,15 @@ bool RemoteAction::FromJson(const std::string& json_string,
           int64_t rate = 0;
           if (!ReadInteger(st, "refresh_rate", 0, 120, rate)) return false;
           output.extended_display_st.refresh_rate = static_cast<int>(rate);
+        }
+        if (st.contains("dpi_percent")) {
+          int64_t dpi = 0;
+          if (!ReadInteger(st, "dpi_percent", 0, kMaxExtendedDisplayDpiPercent,
+                           dpi) ||
+              !IsValidExtendedDisplayStatusDpiPercent(static_cast<int>(dpi))) {
+            return false;
+          }
+          output.extended_display_st.dpi_percent = static_cast<int>(dpi);
         }
         auto read_coord = [&](const char* key, int& dest) -> bool {
           if (!st.contains(key)) {

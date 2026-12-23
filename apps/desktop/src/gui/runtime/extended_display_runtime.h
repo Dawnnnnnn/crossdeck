@@ -20,7 +20,9 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -54,7 +56,175 @@ struct ExtendedDisplayClientSnapshot {
   bool status_received = false;
   uint64_t revision = 0;
   ExtendedDisplayStatus status{};
+  bool has_active_status = false;
+  ExtendedDisplayStatus last_active_status{};
+  ExtendedDisplayCommand initial_cmd{};
 };
+
+// Host-side live layout snapshot used to plan minimal runtime layout updates.
+struct ExtendedDisplayLiveLayoutState {
+  ExtendedDisplayPlacement placement = ExtendedDisplayPlacement::right;
+  int width = 0;
+  int height = 0;
+  int refresh_rate = kDefaultExtendedDisplayRefreshRate;
+  int dpi_percent = 0;
+  DisplayRect bounds{};
+  bool allow_input = true;
+};
+
+struct ExtendedDisplayLayoutUpdatePlan {
+  bool need_topology_update = false;
+  bool need_dpi_only_update = false;
+  bool allow_input_changed = false;
+  bool input_disabled = false;
+};
+
+// Pure decision helper for RunUpdateLayoutJob:
+// - Pure allow_input toggles skip both topology and DPI changes and preserve
+//   any custom staggered bounds.
+// - Pure dpi_percent changes skip topology rebuild and capturer restart.
+// - Mode, placement, or custom-position changes trigger a topology update.
+inline ExtendedDisplayLayoutUpdatePlan PlanExtendedDisplayLayoutUpdate(
+    const ExtendedDisplayLiveLayoutState& current,
+    const ExtendedDisplayCommand& cmd) noexcept {
+  ExtendedDisplayLayoutUpdatePlan plan{};
+  plan.allow_input_changed = (cmd.allow_input != current.allow_input);
+  plan.input_disabled = current.allow_input && !cmd.allow_input;
+
+  const bool mode_changed = (cmd.width != current.width) ||
+                            (cmd.height != current.height) ||
+                            (cmd.refresh_rate != current.refresh_rate);
+  const bool placement_changed = (cmd.placement != current.placement);
+  const bool custom_pos_changed =
+      cmd.has_custom_position &&
+      (!current.bounds.Valid() || cmd.custom_left != current.bounds.left ||
+       cmd.custom_top != current.bounds.top);
+
+  plan.need_topology_update =
+      mode_changed || placement_changed || custom_pos_changed;
+  plan.need_dpi_only_update =
+      !plan.need_topology_update &&
+      (cmd.dpi_percent > 0 && cmd.dpi_percent != current.dpi_percent);
+  return plan;
+}
+
+// Pure controller-side update_layout baseline builder that preserves the host's
+// latest live resolution, refresh rate, DPI, placement, allow_input, and
+// dragged custom (left, top) coordinates unless the caller overrides them.
+inline ExtendedDisplayCommand BuildExtendedDisplayUpdateLayoutCommand(
+    const ExtendedDisplayStatus& base_status, bool has_base_status,
+    const ExtendedDisplayCommand& initial_cmd) {
+  ExtendedDisplayCommand cmd{};
+  cmd.action = ExtendedDisplayAction::update_layout;
+  if (has_base_status && base_status.applied_width > 0 &&
+      base_status.applied_height > 0) {
+    cmd.placement = base_status.placement;
+    cmd.width = base_status.applied_width;
+    cmd.height = base_status.applied_height;
+    cmd.refresh_rate = base_status.refresh_rate > 0
+                           ? base_status.refresh_rate
+                           : (initial_cmd.refresh_rate > 0
+                                  ? initial_cmd.refresh_rate
+                                  : kDefaultExtendedDisplayRefreshRate);
+    cmd.dpi_percent =
+        base_status.dpi_percent > 0
+            ? NormalizeExtendedDisplayDpiPercent(base_status.dpi_percent)
+            : NormalizeExtendedDisplayDpiPercent(initial_cmd.dpi_percent);
+    cmd.allow_input = base_status.allow_input;
+    if (base_status.right > base_status.left &&
+        base_status.bottom > base_status.top &&
+        ValidExtendedDisplayCustomCoord(base_status.left) &&
+        ValidExtendedDisplayCustomCoord(base_status.top)) {
+      cmd.has_custom_position = true;
+      cmd.custom_left = base_status.left;
+      cmd.custom_top = base_status.top;
+    }
+  } else {
+    cmd.placement = initial_cmd.placement;
+    cmd.width = initial_cmd.width;
+    cmd.height = initial_cmd.height;
+    cmd.refresh_rate = initial_cmd.refresh_rate;
+    cmd.dpi_percent = initial_cmd.dpi_percent;
+    cmd.allow_input = initial_cmd.allow_input;
+    cmd.has_custom_position = initial_cmd.has_custom_position;
+    cmd.custom_left = initial_cmd.custom_left;
+    cmd.custom_top = initial_cmd.custom_top;
+  }
+  return NormalizeExtendedDisplayCommand(cmd);
+}
+
+// Strips the Windows GDI device namespace prefix ("\\.\") so raw device names
+// like "\\.\DISPLAY2" match capturer labels like "DISPLAY2".
+inline std::string_view StripExtendedDisplayDevicePrefix(
+    std::string_view name) noexcept {
+  constexpr std::string_view kWinDevicePrefix = "\\\\.\\";
+  if (name.size() >= kWinDevicePrefix.size() &&
+      name.substr(0, kWinDevicePrefix.size()) == kWinDevicePrefix) {
+    name.remove_prefix(kWinDevicePrefix.size());
+  }
+  return name;
+}
+
+inline bool ExtendedDisplayDeviceNamesMatch(std::string_view a,
+                                            std::string_view b) noexcept {
+  const std::string_view na = StripExtendedDisplayDevicePrefix(a);
+  const std::string_view nb = StripExtendedDisplayDevicePrefix(b);
+  if (na.empty() || na.size() != nb.size()) return false;
+  for (std::size_t i = 0; i < na.size(); ++i) {
+    const unsigned char ca = static_cast<unsigned char>(na[i]);
+    const unsigned char cb = static_cast<unsigned char>(nb[i]);
+    const unsigned char la =
+        (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + 32) : ca;
+    const unsigned char lb =
+        (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + 32) : cb;
+    if (la != lb) return false;
+  }
+  return true;
+}
+
+// Matches an active virtual display against capturer DisplayInfo candidates by:
+// 1. normalized device name (case-insensitive, ignoring optional "\\.\" prefix)
+// 2. OS monitor handle pointer
+// 3. exact physical desktop bounds
+inline int FindExtendedDisplayCandidateIndex(
+    const std::vector<DisplayInfo>& candidates, std::string_view device_name,
+    const void* monitor, const DisplayRect& bounds) noexcept {
+  if (!StripExtendedDisplayDevicePrefix(device_name).empty()) {
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+      if (ExtendedDisplayDeviceNamesMatch(candidates[i].name, device_name)) {
+        return static_cast<int>(i);
+      }
+    }
+  }
+  if (monitor != nullptr) {
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+      if (candidates[i].handle == monitor) {
+        return static_cast<int>(i);
+      }
+    }
+  }
+  if (bounds.Valid()) {
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+      const auto& d = candidates[i];
+      if (d.left == bounds.left && d.top == bounds.top &&
+          d.right == bounds.right && d.bottom == bounds.bottom) {
+        return static_cast<int>(i);
+      }
+    }
+  }
+  return -1;
+}
+
+// Computes whether a received ExtendedDisplayStatus should update controller
+// mouse/keyboard control flags. Only authoritative active statuses update
+// control_mouse_; transient provisioning/failed/driver states never lock input.
+inline std::optional<bool> ResolveClientExtendedDisplayMouseControl(
+    const ExtendedDisplayStatus& status, bool view_only) noexcept {
+  if (status.state != ExtendedDisplayState::active) {
+    return std::nullopt;
+  }
+  return !view_only && status.allow_input;
+}
 
 // Host-side access context evaluated for incoming extended_display_command.
 struct ExtendedDisplayAccessContext {
@@ -351,11 +521,23 @@ class ExtendedDisplayRuntime {
   bool SendCommand(const std::string& remote_id, ExtendedDisplayCommand cmd);
   bool UpdateLayout(const std::string& remote_id,
                     ExtendedDisplayPlacement placement, int width, int height,
-                    int refresh_rate, bool allow_input, int dpi_percent = 0);
+                    int refresh_rate, bool allow_input, int dpi_percent = 0,
+                    bool has_custom_position = false, int custom_left = 0,
+                    int custom_top = 0);
+  bool SetAllowInput(const std::string& remote_id, bool allow_input);
+  bool SetPlacement(const std::string& remote_id,
+                    ExtendedDisplayPlacement placement,
+                    bool clear_custom_position = true);
+  bool SetDpiPercent(const std::string& remote_id, int dpi_percent);
+  bool SetCustomPosition(const std::string& remote_id, int custom_left,
+                         int custom_top);
   bool RequestDriverInstall(const std::string& remote_id);
   bool Stop(const std::string& remote_id);
+  bool GetCurrentStatus(const std::string& remote_id,
+                        ExtendedDisplayStatus* out_status) const;
   ExtendedDisplayClientSnapshot GetClientSnapshot(
       const std::string& remote_id) const;
+  void ClearClientSessionState(const std::string& remote_id);
   void SetStatusCallback(StatusCallback cb);
   void NotifyClientStatus(const std::string& remote_id,
                           const ExtendedDisplayStatus& status);
@@ -404,9 +586,16 @@ class ExtendedDisplayRuntime {
                            std::shared_ptr<CaptureShared> shared);
   ExtendedDisplayStatus BuildCurrentHostStatusLocked(
       const std::string& request_id) const;
+  bool BuildClientBaseUpdateCommand(const std::string& remote_id,
+                                    ExtendedDisplayCommand* out_cmd) const;
 
   GuiRuntime& owner_;
   mutable std::mutex mutex_;
+#if defined(_WIN32)
+  // Serializes all platform_->handle mutations and OS geometry queries outside
+  // mutex_. Lock order: handle_op_mutex_ before mutex_.
+  std::mutex handle_op_mutex_;
+#endif
   std::unique_ptr<PlatformHandle> platform_;
   std::unordered_set<std::string> extended_only_controllers_;
   std::string owner_remote_id_;
@@ -417,6 +606,7 @@ class ExtendedDisplayRuntime {
   int applied_width_ = 0;
   int applied_height_ = 0;
   int applied_refresh_rate_ = kDefaultExtendedDisplayRefreshRate;
+  int applied_dpi_percent_ = 0;
   DisplayRect bounds_{};
   void* active_monitor_handle_ = nullptr;
   std::string active_device_name_;
@@ -428,6 +618,14 @@ class ExtendedDisplayRuntime {
   std::shared_ptr<CaptureShared> capture_shared_;
   std::chrono::steady_clock::time_point last_capturer_rebuild_at_{};
   std::chrono::steady_clock::time_point last_lock_poll_at_{};
+#if defined(_WIN32)
+  std::chrono::steady_clock::time_point last_geometry_poll_at_{};
+  std::chrono::steady_clock::time_point last_mouse_inject_fail_log_at_{};
+#endif
+
+  mutable std::mutex client_state_mutex_;
+  std::unordered_map<std::string, ExtendedDisplayStatus>
+      client_last_active_status_;
 
   mutable std::mutex readiness_mutex_;
   mutable ExtendedDisplayHostCapability cached_caps_{};

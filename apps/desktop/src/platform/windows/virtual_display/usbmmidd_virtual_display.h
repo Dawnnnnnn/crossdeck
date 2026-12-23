@@ -166,6 +166,7 @@ struct ExtendedDisplayHandle {
   int applied_width = 0;
   int applied_height = 0;
   int applied_refresh_rate = 0;
+  int applied_dpi_percent = 0;
   std::filesystem::path recovery_file_path;
   ExtendedDisplayRecoveryIo recovery_io;
 };
@@ -175,6 +176,10 @@ struct ExtendedDisplayProvisionRequest {
   int width = kDefaultExtendedDisplayWidth;
   int height = kDefaultExtendedDisplayHeight;
   int refresh_rate = kDefaultExtendedDisplayRefreshRate;
+  int dpi_percent = 0;
+  bool has_custom_position = false;
+  int custom_left = 0;
+  int custom_top = 0;
   bool allow_driver_install = false;
   std::filesystem::path recovery_file_path;
   ExtendedDisplayRecoveryIo recovery_io;
@@ -187,21 +192,59 @@ struct ExtendedDisplayProvisionOutcome {
   ExtendedDisplayHandle handle;
 };
 
+// Default DPI callbacks backed by display_dpi_win.h (MakeDefaultWindowsDpiApi /
+// QueryWindowsDpiForDevice / ApplyWindowsDpiForDevice).
+ExtendedDisplayDpiOps MakeDefaultExtendedDisplayDpiOps();
+int QueryExtendedDisplayDpiPercent(const std::wstring& device_name);
+int ApplyExtendedDisplayDpiPercent(const std::wstring& device_name,
+                                   int dpi_percent,
+                                   bool* applied_out = nullptr,
+                                   std::string* reason = nullptr);
+
 // Provisions an independent extended virtual display (auto-selecting direct
 // elevated/SYSTEM token or session_helper pipe), persists crash recovery state
 // before plugging, breaks Clone/Inactive topology without saving to the Windows
-// display database, places the display relative to existing monitors, and
-// rolls back automatically on any partial failure.
+// display database, places the display relative to existing monitors (honoring
+// optional custom staggered coordinates and DPI scale), and rolls back
+// automatically on any partial failure.
 ExtendedDisplayProvisionOutcome ProvisionExtendedUsbmmiddDisplay(
     const ExtendedDisplayProvisionRequest& request);
 
-// Updates placement, resolution and refresh rate of an active extended virtual
-// display without unplugging, without modifying physical primary displays, and
-// without persisting to registry/database.
+// Updates placement, resolution, refresh rate, optional DPI scale and optional
+// custom coordinates of an active extended virtual display without unplugging,
+// without modifying physical primary displays, and without persisting to
+// registry/database.
 bool UpdateExtendedUsbmmiddLayout(ExtendedDisplayHandle* handle,
                                   ExtendedDisplayPlacement placement, int width,
                                   int height, int refresh_rate,
-                                  std::string* error);
+                                  std::string* error, int dpi_percent = 0,
+                                  bool has_custom_position = false,
+                                  int custom_left = 0, int custom_top = 0);
+
+// Live geometry probe result for refreshing an active extended virtual display
+// after local Windows Display Settings changes (resolution, drag position, DPI).
+struct ExtendedDisplayGeometryRefreshResult {
+  bool ok = false;
+  bool changed = false;
+  bool monitor_or_mode_changed = false;
+  bool bounds_changed = false;
+  bool dpi_changed = false;
+  bool placement_changed = false;
+  std::wstring device_name;
+  HMONITOR monitor = nullptr;
+  RECT bounds{0, 0, 0, 0};
+  ExtendedDisplayPlacement placement = ExtendedDisplayPlacement::right;
+  int applied_width = 0;
+  int applied_height = 0;
+  int applied_refresh_rate = 0;
+  int applied_dpi_percent = 0;
+};
+
+// Low-overhead physical-coordinate refresh of HMONITOR, RECT bounds,
+// width/height/refresh_rate, inferred placement and optional DPI scale for an
+// active extended virtual display. Updates |handle| in place on success.
+ExtendedDisplayGeometryRefreshResult RefreshExtendedDisplayGeometry(
+    ExtendedDisplayHandle* handle, bool query_dpi = true);
 
 // Releases an owned extended virtual display (local or via session_helper) and
 // removes its crash recovery record.

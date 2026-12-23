@@ -917,14 +917,17 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nPromoteHeadlessForLegacyUpdate
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nSendExtendedDisplayCommand)(
     JNIEnv* env, jclass, jlong handle, jint action, jstring request_id,
     jint placement, jint width, jint height, jint refresh_rate,
-    jint dpi_percent, jboolean allow_input) {
+    jint dpi_percent, jboolean allow_input, jboolean has_custom_position,
+    jint custom_left, jint custom_top) {
   auto* s = From(handle);
   if (!s || !s->controller || s->stopping) return JNI_FALSE;
   const auto data = mobile_controller::ExtendedDisplayCommandMessage(
       static_cast<int>(action), String(env, request_id),
       static_cast<int>(placement), static_cast<int>(width),
       static_cast<int>(height), static_cast<int>(refresh_rate),
-      static_cast<int>(dpi_percent), allow_input != JNI_FALSE);
+      static_cast<int>(dpi_percent), allow_input != JNI_FALSE,
+      has_custom_position != JNI_FALSE, static_cast<int>(custom_left),
+      static_cast<int>(custom_top));
   if (data.empty()) return JNI_FALSE;
   const bool ok = MiniRtcSendReliableDataFrame(
                       s->controller, data.data(), data.size(), kControlStream) == 0;

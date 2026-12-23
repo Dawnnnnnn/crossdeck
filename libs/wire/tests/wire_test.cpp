@@ -2342,6 +2342,235 @@ int main() {
                  "empty display list should fall back to origin");
   }
 
+  // ExtendedDisplayCommand optional custom_left/custom_top, ExtendedDisplayStatus
+  // optional dpi_percent, backward-compatibility omission, paired/bounds checks,
+  // ResolveExtendedDisplayTargetPosition, and InferExtendedDisplayPlacement.
+  {
+    // Default command omits custom_left/custom_top; legacy JSON decodes false.
+    crossdesk::RemoteAction default_cmd{};
+    default_cmd.type = crossdesk::ControlType::extended_display_command;
+    default_cmd.extended_display_cmd.action =
+        crossdesk::ExtendedDisplayAction::start;
+    default_cmd.extended_display_cmd.request_id = "legacy-pos-0";
+    default_cmd.extended_display_cmd.placement =
+        crossdesk::ExtendedDisplayPlacement::right;
+    default_cmd.extended_display_cmd.width = 1920;
+    default_cmd.extended_display_cmd.height = 1080;
+    default_cmd.extended_display_cmd.refresh_rate = 60;
+    const std::string default_cmd_wire = default_cmd.to_json();
+    crossdesk::RemoteAction decoded_cmd{};
+    ok &= Expect(!default_cmd_wire.empty() &&
+                     default_cmd_wire.find("custom_left") == std::string::npos &&
+                     default_cmd_wire.find("custom_top") == std::string::npos &&
+                     decoded_cmd.from_json(default_cmd_wire) &&
+                     !decoded_cmd.extended_display_cmd.has_custom_position &&
+                     decoded_cmd.extended_display_cmd.custom_left == 0 &&
+                     decoded_cmd.extended_display_cmd.custom_top == 0,
+                 "default extended_display_command must omit custom coordinates");
+
+    // Custom staggered coordinates (including negative and boundary values) round trip.
+    for (const auto& coords : std::vector<std::pair<int, int>>{
+             {2560, 500}, {-1920, -240}, {0, -1080},
+             {crossdesk::kMinExtendedDisplayCustomCoord,
+              crossdesk::kMaxExtendedDisplayCustomCoord}}) {
+      crossdesk::RemoteAction custom_cmd = default_cmd;
+      custom_cmd.extended_display_cmd.has_custom_position = true;
+      custom_cmd.extended_display_cmd.custom_left = coords.first;
+      custom_cmd.extended_display_cmd.custom_top = coords.second;
+      const std::string wire = custom_cmd.to_json();
+      crossdesk::RemoteAction decoded{};
+      ok &= Expect(!wire.empty() &&
+                       wire.find("\"custom_left\":") != std::string::npos &&
+                       wire.find("\"custom_top\":") != std::string::npos &&
+                       decoded.from_json(wire) &&
+                       decoded.extended_display_cmd ==
+                           custom_cmd.extended_display_cmd,
+                   "extended_display_command custom coordinates round trip failed");
+    }
+
+    // Normalization clamps out-of-range custom coords and clears them on query/stop.
+    crossdesk::ExtendedDisplayCommand custom_norm{};
+    custom_norm.action = crossdesk::ExtendedDisplayAction::update_layout;
+    custom_norm.width = 1920;
+    custom_norm.height = 1080;
+    custom_norm.refresh_rate = 60;
+    custom_norm.has_custom_position = true;
+    custom_norm.custom_left = 50000;
+    custom_norm.custom_top = -50000;
+    const auto clamped_cmd =
+        crossdesk::NormalizeExtendedDisplayCommand(custom_norm);
+    ok &= Expect(clamped_cmd.has_custom_position &&
+                     clamped_cmd.custom_left ==
+                         crossdesk::kMaxExtendedDisplayCustomCoord &&
+                     clamped_cmd.custom_top ==
+                         crossdesk::kMinExtendedDisplayCustomCoord &&
+                     crossdesk::ValidExtendedDisplayCommand(clamped_cmd),
+                 "NormalizeExtendedDisplayCommand must clamp custom coordinates");
+    custom_norm.action = crossdesk::ExtendedDisplayAction::stop;
+    const auto cleared_cmd =
+        crossdesk::NormalizeExtendedDisplayCommand(custom_norm);
+    ok &= Expect(!cleared_cmd.has_custom_position &&
+                     cleared_cmd.custom_left == 0 &&
+                     cleared_cmd.custom_top == 0,
+                 "non-geometry command normalization must clear custom coordinates");
+
+    // Out-of-bounds custom coordinates rejected on encode.
+    crossdesk::RemoteAction oob_cmd = default_cmd;
+    oob_cmd.extended_display_cmd.has_custom_position = true;
+    oob_cmd.extended_display_cmd.custom_left =
+        crossdesk::kMaxExtendedDisplayCustomCoord + 1;
+    oob_cmd.extended_display_cmd.custom_top = 0;
+    ok &= Expect(oob_cmd.to_json().empty(),
+                 "out-of-range custom_left must not encode");
+    oob_cmd.extended_display_cmd.custom_left = 0;
+    oob_cmd.extended_display_cmd.custom_top =
+        crossdesk::kMinExtendedDisplayCustomCoord - 1;
+    ok &= Expect(oob_cmd.to_json().empty(),
+                 "out-of-range custom_top must not encode");
+
+    // Default status omits dpi_percent; positive valid dpi_percent round trips.
+    crossdesk::RemoteAction st_default{};
+    st_default.type = crossdesk::ControlType::extended_display_status;
+    st_default.extended_display_st.state = crossdesk::ExtendedDisplayState::active;
+    st_default.extended_display_st.applied_width = 1920;
+    st_default.extended_display_st.applied_height = 1080;
+    st_default.extended_display_st.refresh_rate = 60;
+    st_default.extended_display_st.left = 1920;
+    st_default.extended_display_st.top = 0;
+    st_default.extended_display_st.right = 3840;
+    st_default.extended_display_st.bottom = 1080;
+    const std::string st_default_wire = st_default.to_json();
+    crossdesk::RemoteAction st_decoded{};
+    ok &= Expect(!st_default_wire.empty() &&
+                     st_default_wire.find("dpi_percent") == std::string::npos &&
+                     st_decoded.from_json(st_default_wire) &&
+                     st_decoded.extended_display_st.dpi_percent == 0,
+                 "default extended_display_status must omit dpi_percent");
+
+    for (int dpi : {100, 125, 150, 175, 200, 225, 250, 300}) {
+      crossdesk::RemoteAction st_dpi = st_default;
+      st_dpi.extended_display_st.dpi_percent = dpi;
+      const std::string wire = st_dpi.to_json();
+      ok &= Expect(!wire.empty() &&
+                       wire.find("\"dpi_percent\":" + std::to_string(dpi)) !=
+                           std::string::npos &&
+                       st_decoded.from_json(wire) &&
+                       st_decoded.extended_display_st ==
+                           st_dpi.extended_display_st,
+                   "extended_display_status dpi_percent round trip failed");
+    }
+
+    // Legacy status JSON without dpi_percent resets stale dpi_percent to 0.
+    st_decoded.extended_display_st.dpi_percent = 175;
+    ok &= Expect(st_decoded.from_json(
+                     R"({"type":36,"extended_display_status":{"state":"active","placement":"right","applied_width":1920,"applied_height":1080,"refresh_rate":60,"left":1920,"top":0,"right":3840,"bottom":1080,"allow_input":true,"reason":""}})") &&
+                     st_decoded.extended_display_st.dpi_percent == 0,
+                 "legacy extended_display_status without dpi_percent must default to 0");
+
+    // Invalid status dpi_percent rejected on encode.
+    crossdesk::RemoteAction bad_st = st_default;
+    bad_st.extended_display_st.dpi_percent = 50;
+    ok &= Expect(bad_st.to_json().empty(),
+                 "status dpi_percent below 100 must not encode");
+    bad_st.extended_display_st.dpi_percent = 301;
+    ok &= Expect(bad_st.to_json().empty(),
+                 "status dpi_percent above 300 must not encode");
+
+    // Paired validation & bounds checks on decode.
+    crossdesk::RemoteAction bad_decoded{};
+    for (const auto& bad_json : std::vector<std::string>{
+             R"({"type":35,"extended_display_command":{"action":"start","width":1920,"height":1080,"refresh_rate":60,"custom_left":1920}})",
+             R"({"type":35,"extended_display_command":{"action":"start","width":1920,"height":1080,"refresh_rate":60,"custom_top":200}})",
+             R"({"type":35,"extended_display_command":{"action":"start","width":1920,"height":1080,"refresh_rate":60,"custom_left":"1920","custom_top":200}})",
+             R"({"type":35,"extended_display_command":{"action":"start","width":1920,"height":1080,"refresh_rate":60,"custom_left":1920,"custom_top":null}})",
+             R"({"type":35,"extended_display_command":{"action":"start","width":1920,"height":1080,"refresh_rate":60,"custom_left":32769,"custom_top":0}})",
+             R"({"type":35,"extended_display_command":{"action":"start","width":1920,"height":1080,"refresh_rate":60,"custom_left":0,"custom_top":-32769}})",
+             R"({"type":36,"extended_display_status":{"state":"active","applied_width":1920,"applied_height":1080,"refresh_rate":60,"dpi_percent":-1,"left":1920,"top":0,"right":3840,"bottom":1080}})",
+             R"({"type":36,"extended_display_status":{"state":"active","applied_width":1920,"applied_height":1080,"refresh_rate":60,"dpi_percent":99,"left":1920,"top":0,"right":3840,"bottom":1080}})",
+             R"({"type":36,"extended_display_status":{"state":"active","applied_width":1920,"applied_height":1080,"refresh_rate":60,"dpi_percent":301,"left":1920,"top":0,"right":3840,"bottom":1080}})",
+             R"({"type":36,"extended_display_status":{"state":"active","applied_width":1920,"applied_height":1080,"refresh_rate":60,"dpi_percent":"150","left":1920,"top":0,"right":3840,"bottom":1080}})"}) {
+      ok &= Expect(!bad_decoded.from_json(bad_json),
+                   "malformed custom coords or status dpi_percent must be rejected");
+    }
+
+    // ResolveExtendedDisplayTargetPosition: exact stagger preserved when flush,
+    // nearest-edge snap preserving stagger when detached, fallback when overlapping.
+    const std::vector<crossdesk::DisplayRect> single_2k = {
+        {0, 0, 2560, 1440, true}};
+    const auto exact_stagger = crossdesk::ResolveExtendedDisplayTargetPosition(
+        single_2k, crossdesk::ExtendedDisplayPlacement::right, 1920, 1080, true,
+        2560, 500);
+    ok &= Expect(exact_stagger.left == 2560 && exact_stagger.top == 500 &&
+                     exact_stagger.right == 4480 &&
+                     exact_stagger.bottom == 1580,
+                 "flush staggered custom coordinates must be preserved verbatim");
+
+    // Detached on the right (primary shrank from 2560 to 1920): snap X to 1920, keep Y=500.
+    const std::vector<crossdesk::DisplayRect> single_fhd = {
+        {0, 0, 1920, 1080, true}};
+    const auto snapped_right = crossdesk::ResolveExtendedDisplayTargetPosition(
+        single_fhd, crossdesk::ExtendedDisplayPlacement::right, 1920, 1080,
+        true, 2560, 500);
+    ok &= Expect(snapped_right.left == 1920 && snapped_right.top == 500 &&
+                     snapped_right.right == 3840 &&
+                     snapped_right.bottom == 1580 &&
+                     crossdesk::DisplayRectsTouchEdge(snapped_right,
+                                                      single_fhd[0]),
+                 "detached right custom position must snap to edge preserving vertical stagger");
+
+    // Detached on the left (virtual display shrank from 1920 to 1280): snap to -1280, keep Y=200.
+    const auto snapped_left = crossdesk::ResolveExtendedDisplayTargetPosition(
+        single_fhd, crossdesk::ExtendedDisplayPlacement::left, 1280, 720, true,
+        -1920, 200);
+    ok &= Expect(snapped_left.left == -1280 && snapped_left.top == 200 &&
+                     snapped_left.right == 0 && snapped_left.bottom == 920 &&
+                     crossdesk::DisplayRectsTouchEdge(snapped_left,
+                                                      single_fhd[0]),
+                 "detached left custom position must snap flush keeping vertical stagger");
+
+    // Overlapping primary must fall back to ComputeExtendedDisplayPosition.
+    const auto overlap_fallback =
+        crossdesk::ResolveExtendedDisplayTargetPosition(
+            single_fhd, crossdesk::ExtendedDisplayPlacement::left, 1280, 720,
+            true, 500, 100);
+    const auto expected_left = crossdesk::ComputeExtendedDisplayPosition(
+        single_fhd, crossdesk::ExtendedDisplayPlacement::left, 1280, 720);
+    ok &= Expect(overlap_fallback == expected_left,
+                 "overlapping custom position must fall back to ComputeExtendedDisplayPosition");
+
+    // Multi-monitor detached: snap past secondary without overlapping either screen.
+    const std::vector<crossdesk::DisplayRect> dual = {
+        {0, 0, 1920, 1080, true}, {1920, 0, 3840, 1080, false}};
+    const auto snapped_dual = crossdesk::ResolveExtendedDisplayTargetPosition(
+        dual, crossdesk::ExtendedDisplayPlacement::right, 1920, 1080, true,
+        4400, 240);
+    ok &= Expect(snapped_dual.left == 3840 && snapped_dual.top == 240 &&
+                     !crossdesk::DisplayRectsOverlap(snapped_dual, dual[0]) &&
+                     !crossdesk::DisplayRectsOverlap(snapped_dual, dual[1]),
+                 "detached multi-monitor custom position must snap to outer neighbor");
+
+    // InferExtendedDisplayPlacement: 4 sides + ultrawide top-right stagger.
+    ok &= Expect(crossdesk::InferExtendedDisplayPlacement(
+                     single_fhd, {-1920, 100, 0, 1180, false}) ==
+                     crossdesk::ExtendedDisplayPlacement::left &&
+                 crossdesk::InferExtendedDisplayPlacement(
+                     single_fhd, {1920, 400, 3840, 1480, false}) ==
+                     crossdesk::ExtendedDisplayPlacement::right &&
+                 crossdesk::InferExtendedDisplayPlacement(
+                     single_fhd, {200, -1080, 2120, 0, false}) ==
+                     crossdesk::ExtendedDisplayPlacement::top &&
+                 crossdesk::InferExtendedDisplayPlacement(
+                     single_fhd, {200, 1080, 2120, 2160, false}) ==
+                     crossdesk::ExtendedDisplayPlacement::bottom,
+                 "InferExtendedDisplayPlacement 4-side detection mismatch");
+    const std::vector<crossdesk::DisplayRect> ultrawide = {
+        {0, 0, 3840, 1080, true}};
+    ok &= Expect(crossdesk::InferExtendedDisplayPlacement(
+                     ultrawide, {2560, -1080, 4480, 0, false}) ==
+                     crossdesk::ExtendedDisplayPlacement::top,
+                 "ultrawide top-right staggered virtual display must infer top");
+  }
+
   // ExtendedDisplayRecoveryRecord JSON serialization, parsing, and rejection.
   {
     crossdesk::ExtendedDisplayRecoveryRecord rec{};

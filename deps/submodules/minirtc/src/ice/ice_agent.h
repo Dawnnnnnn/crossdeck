@@ -172,6 +172,26 @@ class IceAgent {
   bool HasTcpTlsRelayCandidate() const { return has_tcp_tls_relay_.load(); }
   IceP2pDiagnostics GetP2pDiagnostics() const;
 
+  // Pure policy helpers used by IceAgent and covered directly by unit tests.
+  static size_t ApplyCachedEgressPoolToSnapshot(
+      PunchMappingSnapshot& snap, const NatGatewayProfile& profile,
+      int64_t now_unix_ms, size_t v4_nic_count, size_t max_cached_inject = 6);
+  static bool ShouldRunWideStunFanout(
+      const ConcurrentStunProbeResult& initial_res, size_t udp_server_count,
+      const std::optional<NatGatewayProfile>& cached_profile,
+      int64_t now_unix_ms, const std::string& nic_local_ip, size_t nic_count);
+  static bool ShouldPromoteCrossSocketLinear(
+      const CrossSocketStepResult& step_res, bool single_stun,
+      const ConcurrentStunProbeResult* conc, const PunchMappingSnapshot& snap,
+      const std::optional<NatGatewayProfile>& cached_profile = std::nullopt);
+  static bool IsConfirmedStableConeSnapshot(
+      const PunchMappingSnapshot& snap, const std::string& probe_mapped_ip);
+  static bool HasFreshLibniceUdpStunSample(
+      const std::map<std::string, PunchMappingSnapshot>& snapshots,
+      int64_t now_mono_ms, int64_t max_age_ms = 60000);
+  static bool ShouldMarkLocalUdpBlocked(bool aux_any_udp_ok,
+                                        bool has_live_udp_stun_evidence);
+
  public:
   bool use_trickle_ice_ = true;
   bool use_reliable_ice_ = false;
@@ -351,6 +371,7 @@ class IceAgent {
   std::atomic<bool> double_nat_detected_{false};
   std::atomic<uint8_t> detected_nat_hops_{0};
   std::atomic<bool> aux_udp_stun_ok_{true};
+  std::atomic<bool> udp_stun_confirmed_{false};
   std::atomic<bool> local_udp_blocked_{false};
   std::atomic<bool> peer_udp_blocked_{false};
   std::atomic<bool> ipv6_stun_verified_{false};

@@ -22,6 +22,22 @@ class PunchProcessBudget {
   uint64_t Acquire();
   void Release(uint64_t round);
   bool Take(uint64_t round, bool ack, int64_t now_ms);
+  bool CanSpend(uint64_t round, bool ack, int64_t now_ms) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!active_.count(round)) return false;
+    if (!waiting_.empty()) {
+      const Waiter* next = nullptr;
+      for (const auto& w : waiting_) {
+        if (w.ack) {
+          next = &w;
+          break;
+        }
+      }
+      if (!next) next = &waiting_.front();
+      if (next->id != round && (next->ack || !ack)) return false;
+    }
+    return bucket_.CanSpend(now_ms);
+  }
   bool ReserveDirectCheck(uint64_t session, int64_t now_ms);
   static PunchProcessBudget& Shared();
 
@@ -30,7 +46,7 @@ class PunchProcessBudget {
     uint64_t id;
     bool ack;
   };
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
   uint64_t recheck_session_ = 0;
   int64_t recheck_until_ms_ = 0;
   uint64_t next_ = 0;

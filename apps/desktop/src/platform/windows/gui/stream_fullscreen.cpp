@@ -28,7 +28,8 @@ bool HasWindowRegion(HWND window) {
 }
 
 bool ApplyFullscreenClip(HWND window, const RECT& monitor_rect,
-                         const RECT& current, RECT* out_target) {
+                         const RECT& current, RECT* out_target,
+                         bool activate_window = false) {
   RECT target = monitor_rect;
   --target.top;
   if (out_target) *out_target = target;
@@ -40,20 +41,24 @@ bool ApplyFullscreenClip(HWND window, const RECT& monitor_rect,
   if (width <= 0 || height <= 1) return false;
   HRGN region = CreateRectRgn(0, 1, width, height);
   if (!region) return false;
-  constexpr UINT flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
+  const UINT flags =
+      SWP_NOZORDER | SWP_NOOWNERZORDER | (activate_window ? 0u : SWP_NOACTIVATE);
+  constexpr UINT rollback_flags =
+      SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
   if (SetWindowPos(window, nullptr, target.left, target.top, width, height, flags)) {
     if (SetWindowRgn(window, region, TRUE)) {
       return true;  // The window now owns the region.
     }
     SetWindowPos(window, nullptr, current.left, current.top,
-                 current.right - current.left, current.bottom - current.top, flags);
+                 current.right - current.left, current.bottom - current.top,
+                 rollback_flags);
   }
   DeleteObject(region);
   return false;
 }
 
 void SnapToExactMonitor(HWND window, const RECT& monitor_rect,
-                        const RECT& current) {
+                        const RECT& current, bool activate_window = false) {
   if (HasWindowRegion(window)) {
     SetWindowRgn(window, nullptr, TRUE);
   }
@@ -61,7 +66,8 @@ void SnapToExactMonitor(HWND window, const RECT& monitor_rect,
     const int width = monitor_rect.right - monitor_rect.left;
     const int height = monitor_rect.bottom - monitor_rect.top;
     if (width > 0 && height > 0) {
-      constexpr UINT flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
+      const UINT flags = SWP_NOZORDER | SWP_NOOWNERZORDER |
+                         (activate_window ? 0u : SWP_NOACTIVATE);
       SetWindowPos(window, nullptr, monitor_rect.left, monitor_rect.top,
                    width, height, flags);
     }
@@ -165,8 +171,25 @@ bool WindowsStreamFullscreen::SyncFullscreenRegionForDirectScanout(
   return ApplyFullscreenClip(window, monitor.rcMonitor, current, nullptr);
 }
 
+bool WindowsStreamFullscreen::ActivateWindow(HWND window) {
+  if (!window || !IsWindow(window)) return false;
+  if (IsIconic(window)) {
+    ShowWindow(window, SW_RESTORE);
+  }
+  BringWindowToTop(window);
+  const bool foreground = (SetForegroundWindow(window) != FALSE) ||
+                          (GetForegroundWindow() == window);
+  const DWORD target_tid = GetWindowThreadProcessId(window, nullptr);
+  if (target_tid == GetCurrentThreadId()) {
+    SetActiveWindow(window);
+    SetFocus(window);
+  }
+  return foreground || GetForegroundWindow() == window;
+}
+
 bool WindowsStreamFullscreen::Update(HWND window, bool fullscreen,
-                                     bool direct_scanout_active) {
+                                     bool direct_scanout_active,
+                                     bool activate_window) {
   if (window != clipped_window_) clipped_window_ = nullptr;
   if (!window) return false;
   if (!fullscreen) {
@@ -184,12 +207,16 @@ bool WindowsStreamFullscreen::Update(HWND window, bool fullscreen,
   monitor.cbSize = sizeof(monitor);
   RECT current{};
   if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor) ||
-      !GetWindowRect(window, &current)) return clipped_window_ != nullptr;
+      !GetWindowRect(window, &current)) {
+    if (activate_window) ActivateWindow(window);
+    return clipped_window_ != nullptr;
+  }
 
   if (direct_scanout_active || IsDirectScanoutBypassActive(window)) {
-    SnapToExactMonitor(window, monitor.rcMonitor, current);
+    SnapToExactMonitor(window, monitor.rcMonitor, current, activate_window);
     clipped_window_ = nullptr;
     clipped_bounds_ = {};
+    if (activate_window) ActivateWindow(window);
     return false;
   }
 
@@ -201,13 +228,17 @@ bool WindowsStreamFullscreen::Update(HWND window, bool fullscreen,
   --target.top;
   if (clipped_window_ && EqualRect(&current, &target) &&
       EqualRect(&clipped_bounds_, &target) && HasWindowRegion(window)) {
+    if (activate_window) ActivateWindow(window);
     return true;
   }
-  if (ApplyFullscreenClip(window, monitor.rcMonitor, current, &target)) {
+  if (ApplyFullscreenClip(window, monitor.rcMonitor, current, &target,
+                          activate_window)) {
     clipped_window_ = window;
     clipped_bounds_ = target;
+    if (activate_window) ActivateWindow(window);
     return true;
   }
+  if (activate_window) ActivateWindow(window);
   return clipped_window_ != nullptr;
 }
 

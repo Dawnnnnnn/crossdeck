@@ -745,6 +745,7 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
           props->extended_display_status_received_ = false;
           ++props->extended_display_status_revision_;
         }
+        runtime->extended_display_.ClearClientSessionState(remote_id);
         {
           std::lock_guard lock(props->remote_app_mutex_);
           props->remote_app_.Reset();

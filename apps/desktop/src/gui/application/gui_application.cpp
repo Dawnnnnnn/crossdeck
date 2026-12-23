@@ -1256,6 +1256,18 @@ auto StreamKeyboardTarget(const slint::Window& window) {
   return [view = window.appkit_view()] { return IsMacStreamKeyboardTarget(view); };
 #endif
 }
+
+auto StreamExtendedKeyboardTarget(const slint::Window& window) {
+#if defined(_WIN32)
+  return [hwnd = window.win32_hwnd()] {
+    return hwnd && GetForegroundWindow() == hwnd;
+  };
+#else
+  return [view = window.appkit_view()] {
+    return view && IsStreamWindowActive(view);
+  };
+#endif
+}
 #endif
 
 std::optional<VideoPoint> StreamPointerPosition(const slint::Window& window) {
@@ -1718,8 +1730,12 @@ struct GuiApplication::StreamView {
   int extended_display_applied_width = kDefaultExtendedDisplayWidth;
   int extended_display_applied_height = kDefaultExtendedDisplayHeight;
   int extended_display_applied_refresh_rate = kDefaultExtendedDisplayRefreshRate;
+  int extended_display_applied_dpi_percent = 0;
   ExtendedDisplayPlacement extended_display_applied_placement = ExtendedDisplayPlacement::right;
   bool extended_display_applied_allow_input = true;
+  bool extended_display_started_match_local = false;
+  int extended_display_initial_width = 0;
+  int extended_display_initial_height = 0;
   WindowDragState drag;
 #ifndef __OHOS__
   struct FileDrag {
@@ -2595,8 +2611,15 @@ struct GuiApplication::SlintUi {
     std::string lan_address;
     unsigned lan_port = 0;
     std::string lan_endpoint;
+    std::string preference_key;
     int local_match_width = kDefaultExtendedDisplayWidth;
     int local_match_height = kDefaultExtendedDisplayHeight;
+    ExtendedDisplayPlacement loaded_placement = ExtendedDisplayPlacement::right;
+    int loaded_effective_width = kDefaultExtendedDisplayWidth;
+    int loaded_effective_height = kDefaultExtendedDisplayHeight;
+    bool loaded_has_custom_position = false;
+    int loaded_custom_left = 0;
+    int loaded_custom_top = 0;
   } extended_display_connect;
   ExtendedDisplayCommand pending_lan_extended_display_cmd{};
 #if _WIN32
@@ -4355,10 +4378,14 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
     OpenExtendedDisplayConnectDialog(std::string(id));
   });
   main->on_confirm_extended_display_connect(
-      [this](int placement, int resolution_index, int refresh_index,
-             bool allow_input) {
-        ConfirmExtendedDisplayConnect(placement, resolution_index,
-                                      refresh_index, allow_input);
+      [this](int placement, int resolution_index,
+             slint::SharedString custom_width,
+             slint::SharedString custom_height, int refresh_index,
+             int dpi_index, bool allow_input, bool keep_custom_position) {
+        ConfirmExtendedDisplayConnect(
+            placement, resolution_index, std::string(custom_width),
+            std::string(custom_height), refresh_index, dpi_index, allow_input,
+            keep_custom_position);
       });
   main->on_cancel_extended_display_connect([this] {
     CancelExtendedDisplayConnect();
@@ -5308,29 +5335,22 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     const auto placement = static_cast<ExtendedDisplayPlacement>(placement_int);
     view.extended_display_applied_placement = placement;
     view.window->set_extended_display_placement(placement_int);
-    UpdateExtendedDisplayLayout(
-        view.session->remote_id_, placement,
-        view.extended_display_applied_width,
-        view.extended_display_applied_height,
-        view.extended_display_applied_refresh_rate,
-        view.extended_display_applied_allow_input);
+    SetExtendedDisplayPlacement(view.session->remote_id_, placement, true);
   });
   stream->on_extended_display_toggle_input([this, &view] {
     if (!view.session->extended_display_only_.load()) return;
     const bool next_allow = !view.extended_display_applied_allow_input;
-    view.extended_display_applied_allow_input = next_allow;
-    view.session->control_mouse_ = next_allow;
-    view.session->enable_mouse_control_ = next_allow;
-    view.window->set_extended_display_allow_input(next_allow);
-    view.window->set_mouse_control_enabled(next_allow);
-    if (!next_allow && controlled_remote_id_ == view.session->remote_id_) {
+    SetExtendedDisplayAllowInput(view.session->remote_id_, next_allow);
+    const bool effective_allow = next_allow && !view.session->view_only_.load();
+    view.extended_display_applied_allow_input = effective_allow;
+    view.window->set_extended_display_allow_input(effective_allow);
+    view.window->set_mouse_control_enabled(effective_allow);
+    if (!effective_allow && controlled_remote_id_ == view.session->remote_id_) {
       ReleaseControl(true);
+    } else if (effective_allow) {
+      SetStreamKeyboardFocus(view, true);
+      UpdateStreamKeyboardCapture(view);
     }
-    UpdateExtendedDisplayLayout(
-        view.session->remote_id_, view.extended_display_applied_placement,
-        view.extended_display_applied_width,
-        view.extended_display_applied_height,
-        view.extended_display_applied_refresh_rate, next_allow);
   });
   stream->on_extended_display_install_driver([this, &view] {
     if (!view.session->extended_display_only_.load() ||
@@ -6202,6 +6222,29 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       view.SyncPresentationModes();
     }
 #endif
+    if (view.session->extended_display_only_.load() &&
+        kind == slint::PointerEventKind::Down &&
+        view.session->control_mouse_ && !view.session->view_only_) {
+#if defined(_WIN32)
+      if (const HWND hwnd = view.window->window().win32_hwnd();
+          hwnd && GetForegroundWindow() != hwnd) {
+        WindowsStreamFullscreen::ActivateWindow(hwnd);
+      }
+#elif defined(__APPLE__)
+      if (void* appkit_view = view.window->window().appkit_view();
+          appkit_view && !IsStreamWindowActive(appkit_view)) {
+        MacActivateWindow(appkit_view);
+      }
+#elif defined(__linux__) && !defined(__OHOS__)
+      if (!view.window->get_window_active()) {
+        view.window->set_window_active(true);
+        if (auto* surface = view.window->window().wayland_surface()) {
+          platform::ActivateWaylandWindow(
+              view.window->window().wayland_display(), surface, {});
+        }
+      }
+#endif
+    }
     const bool accepted = AcceptStreamInput(view);
 #ifndef __OHOS__
     const auto drag_position = view.sensitivity_capture == StreamView::SensitivityCapture::Active
@@ -8402,7 +8445,10 @@ void GuiApplication::SetStreamKeyboardFocus(StreamView& view, bool focused,
   }
 #if defined(_WIN32) || defined(__APPLE__)
   // The hook may see the next shortcut before Slint dispatches a pointer leave.
-  const auto target = StreamKeyboardTarget(window);
+  const std::function<bool()> target =
+      (!display && props->extended_display_only_.load())
+          ? std::function<bool()>(StreamExtendedKeyboardTarget(window))
+          : std::function<bool()>(StreamKeyboardTarget(window));
   devices_.SetKeyboardCaptureFilter(target);
   if (display) display->on_keyboard_pointer_inside(target);
   else view.window->on_keyboard_pointer_inside(target);
@@ -8994,7 +9040,9 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
 #endif
 }
 
-void GuiApplication::SetStreamFullscreen(StreamView& view, bool fullscreen) {
+void GuiApplication::SetStreamFullscreen(StreamView& view, bool fullscreen,
+                                         bool activate_window) {
+  (void)activate_window;
   auto& stream = view.window;
 #if defined(__APPLE__)
   view.presenter.SetDirectScanoutAllowed(false);
@@ -9013,9 +9061,23 @@ void GuiApplication::SetStreamFullscreen(StreamView& view, bool fullscreen) {
   auto& window = stream->window();
   window.request_redraw();
 #if defined(_WIN32)
-  view.windows_fullscreen.Set(*stream, fullscreen);
+  view.windows_fullscreen.Set(*stream, fullscreen,
+                              /*direct_scanout_active=*/false, activate_window);
+  if (fullscreen && activate_window) {
+    WindowsStreamFullscreen::ActivateWindow(window.win32_hwnd());
+  }
 #else
   window.set_fullscreen(fullscreen);
+#if defined(__APPLE__)
+  if (fullscreen && activate_window) {
+    MacActivateWindow(window.appkit_view());
+  }
+#elif defined(__linux__) && !defined(__OHOS__)
+  if (fullscreen && activate_window && window.wayland_surface()) {
+    platform::ActivateWaylandWindow(window.wayland_display(),
+                                    window.wayland_surface(), {});
+  }
+#endif
 #endif
 #if defined(__APPLE__)
   NotifyVideoFrameReady(*view.session);
@@ -15392,6 +15454,138 @@ void GuiApplication::SyncHomeRemoteUpdateDialog() {
   ui_->main->set_home_remote_update_busy(busy);
 }
 
+namespace {
+
+constexpr int kExtendedDisplayCustomResolutionIndex = 5;
+
+int ExtendedDisplayPresetIndex(int width, int height) noexcept {
+  if (width == 1920 && height == 1080) return 1;
+  if (width == 2560 && height == 1440) return 2;
+  if (width == 2560 && height == 1600) return 3;
+  if (width == 3840 && height == 2160) return 4;
+  return -1;
+}
+
+int ExtendedDisplayRefreshIndex(int refresh_rate) noexcept {
+  const int normalized = NormalizeExtendedDisplayRefreshRate(refresh_rate);
+  if (normalized >= 120) return 2;
+  if (normalized >= 90) return 1;
+  return 0;
+}
+
+int ExtendedDisplayDpiIndex(int dpi_percent) noexcept {
+  const int normalized = NormalizeExtendedDisplayDpiPercent(dpi_percent);
+  for (std::size_t i = 0; i < kExtendedDisplayDpiScales.size(); ++i) {
+    if (kExtendedDisplayDpiScales[i] == normalized) {
+      return static_cast<int>(i);
+    }
+  }
+  return 0;
+}
+
+bool ParseExtendedDisplayDimension(std::string_view text, int min_v, int max_v,
+                                   int* out) noexcept {
+  if (out == nullptr) return false;
+  while (!text.empty() &&
+         (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' ||
+          text.front() == '\n')) {
+    text.remove_prefix(1);
+  }
+  while (!text.empty() &&
+         (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' ||
+          text.back() == '\n')) {
+    text.remove_suffix(1);
+  }
+  if (text.empty() || text.size() > 5) return false;
+  int value = 0;
+  for (char ch : text) {
+    if (ch < '0' || ch > '9') return false;
+    value = value * 10 + (ch - '0');
+  }
+  if (value < min_v || value > max_v || (value % 2) != 0) return false;
+  *out = value;
+  return true;
+}
+
+std::string FormatTwoPlaceholders(std::string text, const std::string& first,
+                                  const std::string& second) {
+  if (const auto pos0 = text.find("{0}"); pos0 != std::string::npos) {
+    text.replace(pos0, 3, first);
+  }
+  if (const auto pos1 = text.find("{1}"); pos1 != std::string::npos) {
+    text.replace(pos1, 3, second);
+  }
+  return text;
+}
+
+}  // namespace
+
+std::string GuiApplication::ExtendedDisplaySignalPreferenceKey(
+    const std::string& compact_id) const {
+  if (compact_id.empty()) return {};
+  return nlohmann::json::array({"signal",
+                                config_center_->GetSignalServerHost(),
+                                config_center_->GetSignalServerPort(),
+                                compact_id})
+      .dump();
+}
+
+std::string GuiApplication::ExtendedDisplayLanPreferenceKey(
+    const std::string& lan_record_id) const {
+  if (lan_record_id.empty()) return {};
+  return nlohmann::json::array({"lan", lan_record_id}).dump();
+}
+
+ExtendedDisplayPreferences GuiApplication::LoadExtendedDisplayPreferencesForDialog(
+    bool is_lan, const std::string& target_id, const std::string& lan_address,
+    unsigned lan_port, std::string* out_primary_key) {
+  if (!is_lan) {
+    const std::string compact = CompactPeerId(target_id);
+    const std::string key = ExtendedDisplaySignalPreferenceKey(compact);
+    if (out_primary_key) *out_primary_key = key;
+    return key.empty() ? ExtendedDisplayPreferences{}
+                       : remote_display_settings_.GetExtendedDisplayPreferences(key);
+  }
+
+  std::string lan_record_id;
+  if (Thumbnail::IsLanRecordId(target_id)) {
+    lan_record_id = target_id;
+  } else if (!lan_address.empty() && lan_port > 0) {
+    lan_record_id = Thumbnail::LanRecordId(lan_address, lan_port);
+  }
+  const std::string fallback_key = ExtendedDisplayLanPreferenceKey(lan_record_id);
+
+  if (auto existing = FindActiveSessionForDevice(target_id, lan_address, lan_port);
+      existing && !existing->closing_ && !existing->device_preference_key_.empty()) {
+    const auto active_prefs =
+        remote_display_settings_.GetExtendedDisplayPreferences(
+            existing->device_preference_key_);
+    if (active_prefs.has_saved) {
+      if (out_primary_key) *out_primary_key = existing->device_preference_key_;
+      return active_prefs;
+    }
+  }
+  if (out_primary_key) *out_primary_key = fallback_key;
+  return fallback_key.empty()
+             ? ExtendedDisplayPreferences{}
+             : remote_display_settings_.GetExtendedDisplayPreferences(fallback_key);
+}
+
+void GuiApplication::SaveExtendedDisplayPreferencesForSession(
+    const RemoteSession& props, const ExtendedDisplayPreferences& prefs) {
+  if (!props.device_preference_key_.empty()) {
+    remote_display_settings_.SaveExtendedDisplayPreferences(
+        props.device_preference_key_, prefs);
+  }
+  if (!props.lan_record_id_.empty()) {
+    const std::string lan_key =
+        ExtendedDisplayLanPreferenceKey(props.lan_record_id_);
+    if (!lan_key.empty() && lan_key != props.device_preference_key_) {
+      remote_display_settings_.SaveExtendedDisplayPreferences(lan_key, prefs);
+    }
+  }
+}
+
 void GuiApplication::OpenExtendedDisplayConnectDialog(
     const std::string& remote_id) {
   if (!ui_ || server_switching_ || remote_id.empty()) return;
@@ -15445,25 +15639,108 @@ void GuiApplication::OpenExtendedDisplayConnectDialog(
       UiText("2560 × 1440"),
       UiText("2560 × 1600"),
       UiText("3840 × 2160"),
+      UiText(localization::Literal("自定义", lang)),
   };
+
+  std::vector<slint::SharedString> dpi_options;
+  dpi_options.reserve(kExtendedDisplayDpiScales.size());
+  for (int scale : kExtendedDisplayDpiScales) {
+    if (scale == 0) {
+      dpi_options.push_back(UiText(localization::Literal("自动", lang)));
+    } else {
+      dpi_options.push_back(UiText(std::to_string(scale) + "%"));
+    }
+  }
+
+  const ExtendedDisplayPreferences saved =
+      LoadExtendedDisplayPreferencesForDialog(
+          dlg.is_lan, dlg.target_id, dlg.lan_address, dlg.lan_port,
+          &dlg.preference_key);
+
+  ExtendedDisplayPlacement initial_placement = ExtendedDisplayPlacement::right;
+  int initial_res_index = 0;
+  int initial_effective_w = dlg.local_match_width;
+  int initial_effective_h = dlg.local_match_height;
+  int initial_refresh_index = 0;
+  int initial_dpi_index = 0;
+  bool initial_allow_input = true;
+  bool initial_has_custom_pos = false;
+  int initial_custom_left = 0;
+  int initial_custom_top = 0;
+
+  if (saved.has_saved) {
+    initial_placement = saved.placement;
+    if (saved.width > 0 && saved.height > 0) {
+      initial_effective_w = saved.width;
+      initial_effective_h = saved.height;
+      if (saved.use_custom_resolution) {
+        initial_res_index = kExtendedDisplayCustomResolutionIndex;
+      } else if (const int preset =
+                     ExtendedDisplayPresetIndex(saved.width, saved.height);
+                 preset > 0) {
+        initial_res_index = preset;
+      } else if (saved.width == dlg.local_match_width &&
+                 saved.height == dlg.local_match_height) {
+        initial_res_index = 0;
+      } else {
+        initial_res_index = kExtendedDisplayCustomResolutionIndex;
+      }
+    }
+    initial_refresh_index = ExtendedDisplayRefreshIndex(saved.refresh_rate);
+    initial_dpi_index = ExtendedDisplayDpiIndex(saved.dpi_percent);
+    initial_allow_input = saved.allow_input;
+    if (saved.has_custom_position &&
+        ValidExtendedDisplayCustomCoord(saved.custom_left) &&
+        ValidExtendedDisplayCustomCoord(saved.custom_top)) {
+      initial_has_custom_pos = true;
+      initial_custom_left = saved.custom_left;
+      initial_custom_top = saved.custom_top;
+    }
+  }
+
+  dlg.loaded_placement = initial_placement;
+  dlg.loaded_effective_width = initial_effective_w;
+  dlg.loaded_effective_height = initial_effective_h;
+  dlg.loaded_has_custom_position = initial_has_custom_pos;
+  dlg.loaded_custom_left = initial_custom_left;
+  dlg.loaded_custom_top = initial_custom_top;
+
+  const std::string custom_pos_text = initial_has_custom_pos
+      ? FormatTwoPlaceholders(
+            localization::Literal("已记住上次自定义位置 ({0}, {1})", lang),
+            std::to_string(initial_custom_left),
+            std::to_string(initial_custom_top))
+      : std::string{};
 
   ui_->main->set_extended_display_connect_device_name(UiText(dlg.device_name));
   ui_->main->set_extended_display_resolution_options(
       std::make_shared<slint::VectorModel<slint::SharedString>>(
           std::move(res_options)));
+  ui_->main->set_extended_display_dpi_options(
+      std::make_shared<slint::VectorModel<slint::SharedString>>(
+          std::move(dpi_options)));
   ui_->main->set_extended_display_connect_placement(
-      static_cast<int>(ExtendedDisplayPlacement::right));
-  ui_->main->set_extended_display_connect_resolution_index(0);
-  ui_->main->set_extended_display_connect_refresh_index(0);
-  ui_->main->set_extended_display_connect_allow_input(true);
+      static_cast<int>(initial_placement));
+  ui_->main->set_extended_display_connect_resolution_index(initial_res_index);
+  ui_->main->set_extended_display_connect_custom_width(
+      UiText(std::to_string(initial_effective_w)));
+  ui_->main->set_extended_display_connect_custom_height(
+      UiText(std::to_string(initial_effective_h)));
+  ui_->main->set_extended_display_connect_dpi_index(initial_dpi_index);
+  ui_->main->set_extended_display_connect_refresh_index(initial_refresh_index);
+  ui_->main->set_extended_display_connect_allow_input(initial_allow_input);
+  ui_->main->set_extended_display_connect_has_custom_position(
+      initial_has_custom_pos);
+  ui_->main->set_extended_display_connect_custom_position_text(
+      UiText(custom_pos_text));
   ui_->main->set_extended_display_connect_error("");
   ui_->main->set_extended_display_connect_open(true);
 }
 
-void GuiApplication::ConfirmExtendedDisplayConnect(int placement,
-                                                   int resolution_index,
-                                                   int refresh_index,
-                                                   bool allow_input) {
+void GuiApplication::ConfirmExtendedDisplayConnect(
+    int placement, int resolution_index, const std::string& custom_width_text,
+    const std::string& custom_height_text, int refresh_index, int dpi_index,
+    bool allow_input, bool keep_custom_position) {
   if (!ui_ || !ui_->extended_display_connect.open) return;
   const int lang = localization_language_index_;
   const auto dlg = ui_->extended_display_connect;
@@ -15473,6 +15750,9 @@ void GuiApplication::ConfirmExtendedDisplayConnect(int placement,
   cmd.placement = ValidExtendedDisplayPlacement(placement)
       ? static_cast<ExtendedDisplayPlacement>(placement)
       : ExtendedDisplayPlacement::right;
+
+  bool use_custom_resolution = false;
+  bool match_local = false;
   switch (resolution_index) {
     case 1:
       cmd.width = 1920;
@@ -15490,10 +15770,31 @@ void GuiApplication::ConfirmExtendedDisplayConnect(int placement,
       cmd.width = 3840;
       cmd.height = 2160;
       break;
+    case kExtendedDisplayCustomResolutionIndex: {
+      int custom_w = 0;
+      int custom_h = 0;
+      if (!ParseExtendedDisplayDimension(custom_width_text,
+                                         kMinExtendedDisplayWidth,
+                                         kMaxExtendedDisplayWidth, &custom_w) ||
+          !ParseExtendedDisplayDimension(
+              custom_height_text, kMinExtendedDisplayHeight,
+              kMaxExtendedDisplayHeight, &custom_h)) {
+        ui_->main->set_extended_display_connect_error(UiText(
+            localization::Literal(
+                "请输入有效的自定义分辨率（宽 320–3840、高 240–2160，须为偶数）。",
+                lang)));
+        return;
+      }
+      cmd.width = custom_w;
+      cmd.height = custom_h;
+      use_custom_resolution = true;
+      break;
+    }
     case 0:
     default:
       cmd.width = dlg.local_match_width;
       cmd.height = dlg.local_match_height;
+      match_local = true;
       break;
   }
   switch (refresh_index) {
@@ -15508,8 +15809,55 @@ void GuiApplication::ConfirmExtendedDisplayConnect(int placement,
       cmd.refresh_rate = 60;
       break;
   }
+  if (dpi_index >= 0 &&
+      static_cast<std::size_t>(dpi_index) < kExtendedDisplayDpiScales.size()) {
+    cmd.dpi_percent = kExtendedDisplayDpiScales[static_cast<std::size_t>(dpi_index)];
+  } else {
+    cmd.dpi_percent = 0;
+  }
   cmd.allow_input = allow_input;
+
+  const bool preserve_custom_pos =
+      keep_custom_position && dlg.loaded_has_custom_position &&
+      cmd.placement == dlg.loaded_placement &&
+      cmd.width == dlg.loaded_effective_width &&
+      cmd.height == dlg.loaded_effective_height;
+  if (preserve_custom_pos) {
+    cmd.has_custom_position = true;
+    cmd.custom_left = dlg.loaded_custom_left;
+    cmd.custom_top = dlg.loaded_custom_top;
+  }
   cmd = NormalizeExtendedDisplayCommand(cmd);
+
+  ExtendedDisplayPreferences to_save{};
+  to_save.has_saved = true;
+  to_save.placement = cmd.placement;
+  if (match_local) {
+    to_save.width = 0;
+    to_save.height = 0;
+    to_save.use_custom_resolution = false;
+  } else {
+    to_save.width = cmd.width;
+    to_save.height = cmd.height;
+    to_save.use_custom_resolution = use_custom_resolution;
+  }
+  to_save.refresh_rate = cmd.refresh_rate;
+  to_save.dpi_percent = cmd.dpi_percent;
+  to_save.allow_input = cmd.allow_input;
+  to_save.has_custom_position = cmd.has_custom_position;
+  to_save.custom_left = cmd.custom_left;
+  to_save.custom_top = cmd.custom_top;
+
+  const auto persist_dialog_prefs =
+      [&](const std::shared_ptr<RemoteSession>& existing_session) {
+        if (!dlg.preference_key.empty()) {
+          remote_display_settings_.SaveExtendedDisplayPreferences(
+              dlg.preference_key, to_save);
+        }
+        if (existing_session) {
+          SaveExtendedDisplayPreferencesForSession(*existing_session, to_save);
+        }
+      };
 
   if (dlg.is_lan) {
     if (!LanAvailable() || dlg.lan_endpoint.empty()) {
@@ -15521,6 +15869,11 @@ void GuiApplication::ConfirmExtendedDisplayConnect(int placement,
             dlg.target_id, dlg.lan_address, dlg.lan_port);
         existing && !existing->closing_) {
       if (existing->extended_display_only_.load()) {
+        persist_dialog_prefs(existing);
+        {
+          std::lock_guard lock(existing->extended_display_mutex_);
+          existing->extended_display_initial_cmd_ = cmd;
+        }
         CancelExtendedDisplayConnect();
         if (existing->connection_established_) {
           SendExtendedDisplayCommand(existing->remote_id_, cmd);
@@ -15532,6 +15885,7 @@ void GuiApplication::ConfirmExtendedDisplayConnect(int placement,
           "当前已有活跃连接，请先断开后再连接拓展屏。", lang)));
       return;
     }
+    persist_dialog_prefs(nullptr);
     ui_->pending_lan_extended_display_cmd = cmd;
     CancelExtendedDisplayConnect();
     ui_->main->invoke_request_lan_extended_display(UiText(dlg.lan_endpoint), "",
@@ -15553,6 +15907,11 @@ void GuiApplication::ConfirmExtendedDisplayConnect(int placement,
   if (auto existing = FindActiveSessionForDevice(compact_id);
       existing && !existing->closing_) {
     if (existing->extended_display_only_.load()) {
+      persist_dialog_prefs(existing);
+      {
+        std::lock_guard lock(existing->extended_display_mutex_);
+        existing->extended_display_initial_cmd_ = cmd;
+      }
       CancelExtendedDisplayConnect();
       if (existing->connection_established_) {
         SendExtendedDisplayCommand(existing->remote_id_, cmd);
@@ -15565,6 +15924,7 @@ void GuiApplication::ConfirmExtendedDisplayConnect(int placement,
     return;
   }
 
+  persist_dialog_prefs(nullptr);
   CancelExtendedDisplayConnect();
   RemoteSession::StartMode mode{};
   mode.load_saved_password = true;
@@ -15576,6 +15936,8 @@ void GuiApplication::ConfirmExtendedDisplayConnect(int placement,
 void GuiApplication::CancelExtendedDisplayConnect() {
   if (!ui_) return;
   ui_->extended_display_connect = {};
+  ui_->main->set_extended_display_connect_has_custom_position(false);
+  ui_->main->set_extended_display_connect_custom_position_text("");
   ui_->main->set_extended_display_connect_error("");
   ui_->main->set_extended_display_connect_open(false);
 }
@@ -15647,6 +16009,24 @@ void GuiApplication::SyncStreamExtendedDisplay(StreamView& view) {
     std::lock_guard lock(props->extended_display_mutex_);
     initial_cmd = props->extended_display_initial_cmd_;
   }
+  if (view.extended_display_initial_width == 0 && initial_cmd.width > 0 &&
+      initial_cmd.height > 0) {
+    view.extended_display_initial_width = initial_cmd.width;
+    view.extended_display_initial_height = initial_cmd.height;
+    ExtendedDisplayPreferences saved_prefs{};
+    if (!props->device_preference_key_.empty()) {
+      saved_prefs = remote_display_settings_.GetExtendedDisplayPreferences(
+          props->device_preference_key_);
+    }
+    if (!saved_prefs.has_saved && !props->lan_record_id_.empty()) {
+      saved_prefs = remote_display_settings_.GetExtendedDisplayPreferences(
+          ExtendedDisplayLanPreferenceKey(props->lan_record_id_));
+    }
+    view.extended_display_started_match_local =
+        saved_prefs.has_saved && saved_prefs.width == 0 &&
+        saved_prefs.height == 0 && !saved_prefs.use_custom_resolution;
+  }
+
   const bool revision_changed =
       snap.revision != view.extended_display_last_revision;
   if (revision_changed) {
@@ -15660,7 +16040,7 @@ void GuiApplication::SyncStreamExtendedDisplay(StreamView& view) {
         snap.status.state == ExtendedDisplayState::idle &&
         snap.status.reason.empty();
     if (snap.status_received &&
-        snap.status.state != ExtendedDisplayState::idle) {
+        snap.status.state == ExtendedDisplayState::active) {
       view.extended_display_applied_placement = snap.status.placement;
       if (snap.status.applied_width > 0) {
         view.extended_display_applied_width = snap.status.applied_width;
@@ -15671,9 +16051,83 @@ void GuiApplication::SyncStreamExtendedDisplay(StreamView& view) {
       if (snap.status.refresh_rate > 0) {
         view.extended_display_applied_refresh_rate = snap.status.refresh_rate;
       }
+      view.extended_display_applied_dpi_percent = snap.status.dpi_percent;
       view.extended_display_applied_allow_input = snap.status.allow_input;
-      props->control_mouse_ = snap.status.allow_input;
-      props->enable_mouse_control_ = snap.status.allow_input;
+      if (const auto mouse_ctrl = ResolveClientExtendedDisplayMouseControl(
+              snap.status, props->view_only_.load())) {
+        props->control_mouse_ = *mouse_ctrl;
+        props->enable_mouse_control_ = *mouse_ctrl;
+        stream->set_mouse_control_enabled(*mouse_ctrl);
+      }
+
+      if (snap.status.applied_width > 0 && snap.status.applied_height > 0) {
+        ExtendedDisplayPreferences existing_prefs{};
+        if (!props->device_preference_key_.empty()) {
+          existing_prefs =
+              remote_display_settings_.GetExtendedDisplayPreferences(
+                  props->device_preference_key_);
+        }
+        if (!existing_prefs.has_saved && !props->lan_record_id_.empty()) {
+          existing_prefs =
+              remote_display_settings_.GetExtendedDisplayPreferences(
+                  ExtendedDisplayLanPreferenceKey(props->lan_record_id_));
+        }
+
+        ExtendedDisplayPreferences updated{};
+        updated.has_saved = true;
+        updated.placement = snap.status.placement;
+        if (view.extended_display_started_match_local &&
+            snap.status.applied_width == view.extended_display_initial_width &&
+            snap.status.applied_height == view.extended_display_initial_height) {
+          updated.width = 0;
+          updated.height = 0;
+          updated.use_custom_resolution = false;
+        } else {
+          view.extended_display_started_match_local = false;
+          updated.width = snap.status.applied_width;
+          updated.height = snap.status.applied_height;
+          const bool is_preset =
+              ExtendedDisplayPresetIndex(updated.width, updated.height) > 0;
+          updated.use_custom_resolution =
+              !is_preset ||
+              (existing_prefs.has_saved &&
+               existing_prefs.use_custom_resolution &&
+               existing_prefs.width == updated.width &&
+               existing_prefs.height == updated.height);
+        }
+        updated.refresh_rate = snap.status.refresh_rate > 0
+            ? snap.status.refresh_rate
+            : view.extended_display_applied_refresh_rate;
+        updated.dpi_percent = snap.status.dpi_percent > 0
+            ? NormalizeExtendedDisplayDpiPercent(snap.status.dpi_percent)
+            : existing_prefs.dpi_percent;
+        updated.allow_input = snap.status.allow_input;
+        const bool valid_bounds =
+            snap.status.right > snap.status.left &&
+            snap.status.bottom > snap.status.top &&
+            ValidExtendedDisplayCustomCoord(snap.status.left) &&
+            ValidExtendedDisplayCustomCoord(snap.status.top);
+        if (valid_bounds) {
+          updated.has_custom_position = true;
+          updated.custom_left = snap.status.left;
+          updated.custom_top = snap.status.top;
+        } else if (existing_prefs.has_saved &&
+                   existing_prefs.has_custom_position) {
+          updated.has_custom_position = true;
+          updated.custom_left = existing_prefs.custom_left;
+          updated.custom_top = existing_prefs.custom_top;
+        }
+        SaveExtendedDisplayPreferencesForSession(*props, updated);
+
+        ExtendedDisplayCommand synced_cmd =
+            BuildExtendedDisplayUpdateLayoutCommand(snap.status, true,
+                                                    initial_cmd);
+        synced_cmd.action = ExtendedDisplayAction::start;
+        {
+          std::lock_guard lock(props->extended_display_mutex_);
+          props->extended_display_initial_cmd_ = synced_cmd;
+        }
+      }
     } else if (!snap.status_received || auto_start_after_install) {
       view.extended_display_applied_placement = initial_cmd.placement;
       view.extended_display_applied_width =
@@ -15683,7 +16137,24 @@ void GuiApplication::SyncStreamExtendedDisplay(StreamView& view) {
       view.extended_display_applied_refresh_rate =
           initial_cmd.refresh_rate > 0 ? initial_cmd.refresh_rate
                                        : kDefaultExtendedDisplayRefreshRate;
+      view.extended_display_applied_dpi_percent = initial_cmd.dpi_percent;
       view.extended_display_applied_allow_input = initial_cmd.allow_input;
+    } else if (snap.has_active_status) {
+      view.extended_display_applied_placement = snap.last_active_status.placement;
+      if (snap.last_active_status.applied_width > 0) {
+        view.extended_display_applied_width = snap.last_active_status.applied_width;
+      }
+      if (snap.last_active_status.applied_height > 0) {
+        view.extended_display_applied_height = snap.last_active_status.applied_height;
+      }
+      if (snap.last_active_status.refresh_rate > 0) {
+        view.extended_display_applied_refresh_rate =
+            snap.last_active_status.refresh_rate;
+      }
+      view.extended_display_applied_dpi_percent =
+          snap.last_active_status.dpi_percent;
+      view.extended_display_applied_allow_input =
+          snap.last_active_status.allow_input;
     }
     if (auto_start_after_install) {
       ExtendedDisplayCommand start_cmd = initial_cmd;
@@ -15701,12 +16172,15 @@ void GuiApplication::SyncStreamExtendedDisplay(StreamView& view) {
   const int width = view.extended_display_applied_width;
   const int height = view.extended_display_applied_height;
   const int refresh_rate = view.extended_display_applied_refresh_rate;
+  const int dpi_percent = view.extended_display_applied_dpi_percent;
   const bool allow_input = view.extended_display_applied_allow_input;
   view.extended_display_last_state = state;
 
-  const std::string spec = std::to_string(width) + "×" +
-                           std::to_string(height) + " · " +
-                           std::to_string(refresh_rate) + " Hz";
+  std::string spec = std::to_string(width) + "×" + std::to_string(height) +
+                     " · " + std::to_string(refresh_rate) + " Hz";
+  if (dpi_percent > 0) {
+    spec += " · " + std::to_string(dpi_percent) + "%";
+  }
 
   std::string status_title;
   std::string status_message;
@@ -15719,7 +16193,21 @@ void GuiApplication::SyncStreamExtendedDisplay(StreamView& view) {
           !view.extended_display_auto_fullscreen_done) {
         view.extended_display_auto_fullscreen_done = true;
         if (!view.Fullscreen()) {
-          SetStreamFullscreen(view, true);
+          SetStreamFullscreen(view, true, /*activate_window=*/true);
+        } else {
+#if defined(_WIN32)
+          WindowsStreamFullscreen::ActivateWindow(stream->window().win32_hwnd());
+#elif defined(__APPLE__)
+          MacActivateWindow(stream->window().appkit_view());
+#elif defined(__linux__) && !defined(__OHOS__)
+          if (auto* surface = stream->window().wayland_surface()) {
+            platform::ActivateWaylandWindow(stream->window().wayland_display(),
+                                            surface, {});
+          }
+#endif
+        }
+        if (allow_input && !props->view_only_.load()) {
+          SetStreamKeyboardFocus(view, true);
         }
       }
       break;
