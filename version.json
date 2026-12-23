@@ -1,131 +1,131 @@
 {
   "downloads": {
     "android-arm64": {
-      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-android-arm64-v1.7.13-28-20261223.apk",
-      "filename": "crossdeck-android-arm64-v1.7.13-28-20261223.apk",
-      "version": "1.7.13-28-20261223",
+      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-android-arm64-v1.7.13-29-20261223.apk",
+      "filename": "crossdeck-android-arm64-v1.7.13-29-20261223.apk",
+      "version": "1.7.13-29-20261223",
       "releaseDate": "2026-12-23",
-      "size": 31854868,
-      "sha256": "096434e513c886e30e454d20b4e6771ea5c6a895b02612ba7d2aa58a2fe1d563"
+      "size": 31981844,
+      "sha256": "6fae52ff4a484cbf9edd23e11d39f791f1fe31cf677a578238931f08ba80f7bb"
     },
     "linux-amd64": {
-      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-linux-amd64-v1.7.13-28-20261223.deb",
-      "filename": "crossdeck-linux-amd64-v1.7.13-28-20261223.deb",
-      "version": "1.7.13-28-20261223",
+      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-linux-amd64-v1.7.13-29-20261223.deb",
+      "filename": "crossdeck-linux-amd64-v1.7.13-29-20261223.deb",
+      "version": "1.7.13-29-20261223",
       "releaseDate": "2026-12-23",
-      "size": 25813672,
-      "sha256": "3a164665c93166cf371a390181b700e74a3aa859ac1e1cbc0100fd698c633e5b",
+      "size": 26123044,
+      "sha256": "65f8cc0c405e1344624bac9d09389e7eef87d91d1b82a90f8f7f09715bf2a60c",
       "update": {
-        "payload": "{\"filename\":\"crossdeck-linux-amd64-v1.7.13-28-20261223.deb\",\"platform\":\"linux-amd64\",\"schema\":1,\"sha256\":\"3a164665c93166cf371a390181b700e74a3aa859ac1e1cbc0100fd698c633e5b\",\"size\":25813672,\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-linux-amd64-v1.7.13-28-20261223.deb\",\"version\":\"1.7.13-28-20261223\"}",
-        "signature": "ca6962b1b75c8faa676a3305bfe1d4fe5745be81f4a70d6ea6e54aee0295d4e5849a8d955d1608b49ef59b7666812b0477a533a3e85f90f8f0ca8b4cf25b3b07"
+        "payload": "{\"filename\":\"crossdeck-linux-amd64-v1.7.13-29-20261223.deb\",\"platform\":\"linux-amd64\",\"schema\":1,\"sha256\":\"65f8cc0c405e1344624bac9d09389e7eef87d91d1b82a90f8f7f09715bf2a60c\",\"size\":26123044,\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-linux-amd64-v1.7.13-29-20261223.deb\",\"version\":\"1.7.13-29-20261223\"}",
+        "signature": "cad88d14c91ad8cf2940d8be3d2b7f21a8d5d7ce0903e263229ba6695524fe87e3e0886137e9b619ed1572972563e866b7af1440ca3ef1f7ccd110cda3dc8d0d"
       }
     },
     "macos-arm64": {
-      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-macos-arm64-v1.7.13-28-20261223.pkg",
-      "filename": "crossdeck-macos-arm64-v1.7.13-28-20261223.pkg",
-      "version": "1.7.13-28-20261223",
+      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-macos-arm64-v1.7.13-29-20261223.pkg",
+      "filename": "crossdeck-macos-arm64-v1.7.13-29-20261223.pkg",
+      "version": "1.7.13-29-20261223",
       "releaseDate": "2026-12-23",
-      "size": 28533414,
-      "sha256": "7c384fe652fb84895aba2e2f1e7ab38a4baa07e9e69107e77ee121b441732dc9",
+      "size": 28938426,
+      "sha256": "5ab11aa13e993e5cf7571d8c861a0ebefe55fb6059a96c61b808bc9d5bada8e4",
       "update": {
-        "payload": "{\"filename\":\"crossdeck-macos-arm64-v1.7.13-28-20261223.pkg\",\"platform\":\"macos-arm64\",\"schema\":1,\"sha256\":\"7c384fe652fb84895aba2e2f1e7ab38a4baa07e9e69107e77ee121b441732dc9\",\"size\":28533414,\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-macos-arm64-v1.7.13-28-20261223.pkg\",\"version\":\"1.7.13-28-20261223\"}",
-        "signature": "e7b48a5b22a82c2983a07cbdb09c01ab87cce0766c8377cce34efaaf1ab90b6cc74d12af2fb4ae857e61f84516a0a190cb3c2fa22dc419bc4fce73be5bc2500b"
+        "payload": "{\"filename\":\"crossdeck-macos-arm64-v1.7.13-29-20261223.pkg\",\"platform\":\"macos-arm64\",\"schema\":1,\"sha256\":\"5ab11aa13e993e5cf7571d8c861a0ebefe55fb6059a96c61b808bc9d5bada8e4\",\"size\":28938426,\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-macos-arm64-v1.7.13-29-20261223.pkg\",\"version\":\"1.7.13-29-20261223\"}",
+        "signature": "8e3beaeb4dfa93c9efec5845668f53f69426d5c266236d8332f12172877c7403abe8bab5d67c687632920bf3a3b2bb4341d41ca72f495ef8a9bcd7ece7536501"
       }
     },
     "linux-amd64-virtual-desktop-xfce": {
-      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-virtual-desktop-xfce-linux-amd64-v1.7.13-28-20261223.deb",
-      "filename": "crossdeck-virtual-desktop-xfce-linux-amd64-v1.7.13-28-20261223.deb",
-      "version": "1.7.13-28-20261223",
+      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-virtual-desktop-xfce-linux-amd64-v1.7.13-29-20261223.deb",
+      "filename": "crossdeck-virtual-desktop-xfce-linux-amd64-v1.7.13-29-20261223.deb",
+      "version": "1.7.13-29-20261223",
       "releaseDate": "2026-12-23",
-      "size": 25813712,
-      "sha256": "c4094bb8b6d4a327b386ae4b39569b168eb847c04ef9e9b5d7e4404f668f3f9a",
+      "size": 26123088,
+      "sha256": "bc31f78cc9a84f31dbf4ec262f42e80b24c2fcbc8800c5383147f6eb8eb0dd4d",
       "update": {
-        "payload": "{\"filename\":\"crossdeck-virtual-desktop-xfce-linux-amd64-v1.7.13-28-20261223.deb\",\"platform\":\"linux-amd64-virtual-desktop-xfce\",\"schema\":1,\"sha256\":\"c4094bb8b6d4a327b386ae4b39569b168eb847c04ef9e9b5d7e4404f668f3f9a\",\"size\":25813712,\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-virtual-desktop-xfce-linux-amd64-v1.7.13-28-20261223.deb\",\"version\":\"1.7.13-28-20261223\"}",
-        "signature": "ea93c4cdf514a5477881ef2e02d1b48e40fc557695749cf229437d5dceea19c7118a175dc90afbe5470d6a40744ebbc551e62ba07e8cc538777c7cc8a99cc906"
+        "payload": "{\"filename\":\"crossdeck-virtual-desktop-xfce-linux-amd64-v1.7.13-29-20261223.deb\",\"platform\":\"linux-amd64-virtual-desktop-xfce\",\"schema\":1,\"sha256\":\"bc31f78cc9a84f31dbf4ec262f42e80b24c2fcbc8800c5383147f6eb8eb0dd4d\",\"size\":26123088,\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-virtual-desktop-xfce-linux-amd64-v1.7.13-29-20261223.deb\",\"version\":\"1.7.13-29-20261223\"}",
+        "signature": "ff363e99aa811f250797719e121b270aa5225e5934c2555a1a2fbb8f8093928e84b00116ea8dc8be0b3ac062d7be6ac9155154a8801ebca5a15e73649a6e0d06"
       }
     },
     "windows-x64-portable": {
-      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-win-x64-portable-v1.7.13-28-20261223.zip",
-      "filename": "crossdeck-win-x64-portable-v1.7.13-28-20261223.zip",
-      "version": "1.7.13-28-20261223",
+      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-win-x64-portable-v1.7.13-29-20261223.zip",
+      "filename": "crossdeck-win-x64-portable-v1.7.13-29-20261223.zip",
+      "version": "1.7.13-29-20261223",
       "releaseDate": "2026-12-23",
-      "size": 35379075,
-      "sha256": "94df1b90f9bdb19f2e39ab7d1f1901704e8f779f7a9a9b699b5d22345cbeb9c0"
+      "size": 35893507,
+      "sha256": "086043aa9922a78686ad310d8a82182828fcd7a9db8655c83b37f0a91fdcd22d"
     },
     "windows-x64": {
-      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-win-x64-v1.7.13-28-20261223.exe",
-      "filename": "crossdeck-win-x64-v1.7.13-28-20261223.exe",
-      "version": "1.7.13-28-20261223",
+      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-win-x64-v1.7.13-29-20261223.exe",
+      "filename": "crossdeck-win-x64-v1.7.13-29-20261223.exe",
+      "version": "1.7.13-29-20261223",
       "releaseDate": "2026-12-23",
-      "size": 25455224,
-      "sha256": "49d7012f9500f8779716b2925dcb90008058e7629ab4b1c979274dcb5cad4fe7",
+      "size": 25782621,
+      "sha256": "ad23f8351f1aa8c4c135c8d385ca86b84927ae1812172e7557d08ee81b0a0a03",
       "update": {
-        "payload": "{\"filename\":\"crossdeck-win-x64-v1.7.13-28-20261223.exe\",\"platform\":\"windows-x64\",\"schema\":1,\"sha256\":\"49d7012f9500f8779716b2925dcb90008058e7629ab4b1c979274dcb5cad4fe7\",\"size\":25455224,\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-win-x64-v1.7.13-28-20261223.exe\",\"version\":\"1.7.13-28-20261223\"}",
-        "signature": "0e4228429469e9ca23d4ee24527e3fdf4a6a47b033121e1565504946aed3f460e42338acda8fc1da85be474bb04781bc971b5cdac21d3447a43bc8e333242507"
+        "payload": "{\"filename\":\"crossdeck-win-x64-v1.7.13-29-20261223.exe\",\"platform\":\"windows-x64\",\"schema\":1,\"sha256\":\"ad23f8351f1aa8c4c135c8d385ca86b84927ae1812172e7557d08ee81b0a0a03\",\"size\":25782621,\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-win-x64-v1.7.13-29-20261223.exe\",\"version\":\"1.7.13-29-20261223\"}",
+        "signature": "213894e81afed1d660d925a8b714bbf24849cdbde0f241c1324fcdb0132f5c98e03896692d36efc492955e6604d501a226c21f8b02a5ac625ba674464fa4c709"
       }
     },
     "linux-arm64": {
-      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-linux-arm64-v1.7.13-28-20261223.deb",
-      "filename": "crossdeck-linux-arm64-v1.7.13-28-20261223.deb",
-      "version": "1.7.13-28-20261223",
+      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-linux-arm64-v1.7.13-29-20261223.deb",
+      "filename": "crossdeck-linux-arm64-v1.7.13-29-20261223.deb",
+      "version": "1.7.13-29-20261223",
       "releaseDate": "2026-12-23",
-      "size": 23426332,
-      "sha256": "430507a84ceaceb9e6b28cddb399fa3acd7c241e9304251f73c22ee6d83b0590",
+      "size": 23769952,
+      "sha256": "d5630eb046077cc0c27621cda6f76f357d12bb650f5ab317253fac1b29b447f2",
       "update": {
-        "payload": "{\"filename\":\"crossdeck-linux-arm64-v1.7.13-28-20261223.deb\",\"platform\":\"linux-arm64\",\"schema\":1,\"sha256\":\"430507a84ceaceb9e6b28cddb399fa3acd7c241e9304251f73c22ee6d83b0590\",\"size\":23426332,\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-linux-arm64-v1.7.13-28-20261223.deb\",\"version\":\"1.7.13-28-20261223\"}",
-        "signature": "80d26874c8313905ffdaa7990aa7111cdf029036770c1e387dd199dd16de8bebd959c48f50032fa9641aa66fe4fd5fd08784da72fbb893ca981704902898340e"
+        "payload": "{\"filename\":\"crossdeck-linux-arm64-v1.7.13-29-20261223.deb\",\"platform\":\"linux-arm64\",\"schema\":1,\"sha256\":\"d5630eb046077cc0c27621cda6f76f357d12bb650f5ab317253fac1b29b447f2\",\"size\":23769952,\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-linux-arm64-v1.7.13-29-20261223.deb\",\"version\":\"1.7.13-29-20261223\"}",
+        "signature": "7ee123538757ee703d405ef44a4d23956f003b4bb0fb53f5a2b2de2fad91ad59d7b540e956a1c2806f336910a1ab92e026cfdfa89d73c7a47230b3dfa44c6105"
       }
     },
     "macos-x64": {
-      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-macos-x64-v1.7.13-28-20261223.pkg",
-      "filename": "crossdeck-macos-x64-v1.7.13-28-20261223.pkg",
-      "version": "1.7.13-28-20261223",
+      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-macos-x64-v1.7.13-29-20261223.pkg",
+      "filename": "crossdeck-macos-x64-v1.7.13-29-20261223.pkg",
+      "version": "1.7.13-29-20261223",
       "releaseDate": "2026-12-23",
-      "size": 31624817,
-      "sha256": "5f057873b82731ee705157d20b1d973d5718c9cc9ab4638e7094aa32fae9510b",
+      "size": 32066066,
+      "sha256": "d670c8070c3092e50e84d29795c21811aa680f04899cbc19269171aa2c84c8e1",
       "update": {
-        "payload": "{\"filename\":\"crossdeck-macos-x64-v1.7.13-28-20261223.pkg\",\"platform\":\"macos-x64\",\"schema\":1,\"sha256\":\"5f057873b82731ee705157d20b1d973d5718c9cc9ab4638e7094aa32fae9510b\",\"size\":31624817,\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-macos-x64-v1.7.13-28-20261223.pkg\",\"version\":\"1.7.13-28-20261223\"}",
-        "signature": "4cb1550d62d1ba3f507294367016ba2548a47172a5f2c6db435c1c73a0e7796caab397b713009d88edde2fd5d251c619121da92d3a9a21d1968452ce59315e02"
+        "payload": "{\"filename\":\"crossdeck-macos-x64-v1.7.13-29-20261223.pkg\",\"platform\":\"macos-x64\",\"schema\":1,\"sha256\":\"d670c8070c3092e50e84d29795c21811aa680f04899cbc19269171aa2c84c8e1\",\"size\":32066066,\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-macos-x64-v1.7.13-29-20261223.pkg\",\"version\":\"1.7.13-29-20261223\"}",
+        "signature": "9ba13b0ab42233e1dfa65a57b68d767534a33e5f175a86ca084efe17c687320b32004e32f26b7d98c7aa8dd0528a18d1276f4d9f89e57ef6aa4e251f72d14c02"
       }
     },
     "linux-arm64-virtual-desktop-xfce": {
-      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-virtual-desktop-xfce-linux-arm64-v1.7.13-28-20261223.deb",
-      "filename": "crossdeck-virtual-desktop-xfce-linux-arm64-v1.7.13-28-20261223.deb",
-      "version": "1.7.13-28-20261223",
+      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-virtual-desktop-xfce-linux-arm64-v1.7.13-29-20261223.deb",
+      "filename": "crossdeck-virtual-desktop-xfce-linux-arm64-v1.7.13-29-20261223.deb",
+      "version": "1.7.13-29-20261223",
       "releaseDate": "2026-12-23",
-      "size": 23426376,
-      "sha256": "bd2993279753a88891a2376af20a92f950a3f3e38ded2c81166d1aede6cef462",
+      "size": 23769980,
+      "sha256": "6575ddc60f911a1d6920ad8407addccdddf0db411e2de726c487342df147ae75",
       "update": {
-        "payload": "{\"filename\":\"crossdeck-virtual-desktop-xfce-linux-arm64-v1.7.13-28-20261223.deb\",\"platform\":\"linux-arm64-virtual-desktop-xfce\",\"schema\":1,\"sha256\":\"bd2993279753a88891a2376af20a92f950a3f3e38ded2c81166d1aede6cef462\",\"size\":23426376,\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-virtual-desktop-xfce-linux-arm64-v1.7.13-28-20261223.deb\",\"version\":\"1.7.13-28-20261223\"}",
-        "signature": "68a4579f273b9507d3423de6179887fd66e98b52bfd4d49a9dbcb0f71044447a444622dc8b572d53ff2c9208cfd7d92e4cfa02b6649b5454ba6eb72fccc99404"
+        "payload": "{\"filename\":\"crossdeck-virtual-desktop-xfce-linux-arm64-v1.7.13-29-20261223.deb\",\"platform\":\"linux-arm64-virtual-desktop-xfce\",\"schema\":1,\"sha256\":\"6575ddc60f911a1d6920ad8407addccdddf0db411e2de726c487342df147ae75\",\"size\":23769980,\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-virtual-desktop-xfce-linux-arm64-v1.7.13-29-20261223.deb\",\"version\":\"1.7.13-29-20261223\"}",
+        "signature": "94f73fe4fba5f64b5e1199e7a92b167bd18bbedb07c89003696aba66521280ae1459954072866db530f26bc8d72830833b602d03d2c3ed050c300831d8658009"
       }
     },
     "windows-x86-portable": {
-      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-win-x86-portable-v1.7.13-28-20261223.zip",
-      "filename": "crossdeck-win-x86-portable-v1.7.13-28-20261223.zip",
-      "version": "1.7.13-28-20261223",
+      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-win-x86-portable-v1.7.13-29-20261223.zip",
+      "filename": "crossdeck-win-x86-portable-v1.7.13-29-20261223.zip",
+      "version": "1.7.13-29-20261223",
       "releaseDate": "2026-12-23",
-      "size": 29668642,
-      "sha256": "c252f7282fcf9dff17105d3d78f638b2d7cd13ad4779d8e61543dc26dba28d3d"
+      "size": 30091203,
+      "sha256": "3b86b026646da34c26f52c707315c61a1ab3bf48aadbe7e2f6631fd748c8a890"
     },
     "windows-x86": {
-      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-win-x86-v1.7.13-28-20261223.exe",
-      "filename": "crossdeck-win-x86-v1.7.13-28-20261223.exe",
-      "version": "1.7.13-28-20261223",
+      "url": "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-win-x86-v1.7.13-29-20261223.exe",
+      "filename": "crossdeck-win-x86-v1.7.13-29-20261223.exe",
+      "version": "1.7.13-29-20261223",
       "releaseDate": "2026-12-23",
-      "size": 22301036,
-      "sha256": "95bd8d8330b2312cfc0c4d86e2295df7aea69104ee344c4d6e2fd8f757dc9617",
+      "size": 22573777,
+      "sha256": "58241081c876c5fc69b423d2d4604586dacfcff089ea7d55034fba96f651b707",
       "update": {
-        "payload": "{\"filename\":\"crossdeck-win-x86-v1.7.13-28-20261223.exe\",\"platform\":\"windows-x86\",\"schema\":1,\"sha256\":\"95bd8d8330b2312cfc0c4d86e2295df7aea69104ee344c4d6e2fd8f757dc9617\",\"size\":22301036,\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-28-20261223/crossdeck-win-x86-v1.7.13-28-20261223.exe\",\"version\":\"1.7.13-28-20261223\"}",
-        "signature": "7969bf5e403b7e4f682255d6bd12c86120a800fcb0506da0d67fdfc88bf19cc63a8a963a0ad7b0422c42d6cae1429728ecbe5c32444408e820ab529ca062e10f"
+        "payload": "{\"filename\":\"crossdeck-win-x86-v1.7.13-29-20261223.exe\",\"platform\":\"windows-x86\",\"schema\":1,\"sha256\":\"58241081c876c5fc69b423d2d4604586dacfcff089ea7d55034fba96f651b707\",\"size\":22573777,\"url\":\"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-29-20261223/crossdeck-win-x86-v1.7.13-29-20261223.exe\",\"version\":\"1.7.13-29-20261223\"}",
+        "signature": "d94a36b24213cd492fd3db215b70fbb8112160bdd9526ef9f2ec8f13f2a1857efe01a3f46a4cd295ec0d2042ebd148bc1805b238bdbe11da078f441d96b6d801"
       }
     }
   },
-  "latest_version": "1.7.13-28-20261223",
-  "version": "1.7.13-28-20261223",
+  "latest_version": "1.7.13-29-20261223",
+  "version": "1.7.13-29-20261223",
   "releaseDate": "2026-12-23",
-  "patch": 28,
-  "releaseName": "CrossDeck v1.7.13-28-20261223",
-  "releaseNotes": "## 1.7.13-28 更新内容\n\n- HDR 10-bit 端到端画面直通：Windows 被控端在 HDR 显示器下支持 FP16 scRGB 到共享 P010 10-bit 的 GPU 零拷贝采集，以及 NVENC / AMF / WMF 10-bit（HEVC Main10 / AV1 10-bit + BT.2020 / ST.2084 PQ / HDR10 元数据）硬件编码；macOS Metal 支持 RGBA16Float 原生 EDR 直出，Windows D3D11 Flip Model 支持 R10G10B10A2 原生 HDR10 直出；SDR 屏幕、WGL 回落及软件回读自动执行 ITU-R BT.2390 PQ→sRGB 色调映射，色彩准确不发灰。\n- 与真彩 4:4:4 显式互斥协商与动态平滑降级：流窗口画质设置新增「HDR 10-bit」开关（默认关闭、按设备记忆）与 HDR10 状态徽标，双端自动与真彩 4:4:4 互斥切换，被控端切回 SDR 显示器时平滑回落至 8-bit SDR 不断连。\n\n## What’s New in 1.7.13-28\n\n- End-to-end HDR 10-bit video passthrough: Windows hosts on HDR displays now support zero-copy GPU capture from FP16 scRGB to shared P010 10-bit textures alongside NVENC, AMF, and WMF 10-bit hardware encoding (HEVC Main10 / AV1 10-bit with BT.2020, ST.2084 PQ, and HDR10 metadata); macOS Metal renders native RGBA16Float EDR output and Windows D3D11 Flip Model renders native R10G10B10A2 HDR10 output, while SDR displays, WGL fallback, and software readback automatically apply ITU-R BT.2390 PQ-to-sRGB tone mapping for accurate, non-washed-out colors.\n- Explicit mutual exclusion with True Color 4:4:4 and seamless dynamic fallback: added an \"HDR 10-bit\" toggle in the stream window quality settings (off by default, remembered per device) and an HDR10 status badge; both peers automatically negotiate mutual exclusion with True Color 4:4:4 and fall back smoothly to 8-bit SDR without disconnecting when the host switches back to an SDR display.\n\n\n## CrossDeck Artifacts (v1.7.13-28-20261223)\n\n- **Linux amd64**: Standard `crossdeck-linux-amd64-*.deb` and virtual-desktop Xfce `crossdeck-virtual-desktop-xfce-linux-amd64-*.deb`\n- **Linux arm64**: Standard `crossdeck-linux-arm64-*.deb` and virtual-desktop Xfce `crossdeck-virtual-desktop-xfce-linux-arm64-*.deb`\n- **Windows x64 (64-bit, recommended / 推荐 64 位)**: NSIS installer `crossdeck-win-x64-*.exe` and portable `crossdeck-win-x64-portable-*.zip`\n- **Windows x86 (32-bit legacy / 仅 32 位旧系统)**: NSIS installer `crossdeck-win-x86-*.exe` and portable `crossdeck-win-x86-portable-*.zip`\n- **macOS arm64**: Installer `crossdeck-macos-arm64-*.pkg`\n- **macOS x64**: Installer `crossdeck-macos-x64-*.pkg`\n- **Android arm64**: `crossdeck-android-arm64-*.apk` (API 26+, 16 KB aligned)\n- **Checksums**: `SHA256SUMS.txt`\n\nSource commit: [`fba0b58f`](https://github.com/Dawnnnnnn/crossdeck/tree/fba0b58fe30608ca27722214f6e8f317e0aaf9ba)\n",
-  "tagName": "v1.7.13-28-20261223"
+  "patch": 29,
+  "releaseName": "CrossDeck v1.7.13-29-20261223",
+  "releaseNotes": "## 1.7.13-29 更新内容\n\n- 虚拟拓展屏模式（Windows 宿主机 + 全端接入）：支持从首页设备卡片「⋯」菜单将本机桌面端或 Android 平板作为远端 Windows 的无线拓展副屏，提供左/右/上/下 4 方位贴边防重叠布局、分辨率与 60/90/120 Hz 刷新率匹配、可选反向键鼠/触控操控与极简沉浸式全屏悬停栏；同步提供 Windows 本机一键拓展屏分享指引与四重防鬼屏保护（非持久化拓扑、崩溃秒级回收、启动自检清理、隐私屏互斥）。\n- 首页三点菜单直接远程检查与触发升级（桌面端 + Android）：新增无画面直连预检与一键远程升级通道，无需打开远控视频窗口即可检查远端版本、触发静默或授权升级并后台无画面回连校验新版本，兼容旧版被控端并自动复用已有活跃会话。\n- AMD VCN 空闲 GPU 占用归零与低功耗优化：消除能力探测与首帧色彩协商期间的 0 帧 AMFComponent::Init() 重建风暴，补齐 AMF/DXGI/D3D11VA/WMF 析构 ClearState()+Flush()、双卡切屏闲置编码器 8 秒自动释放、TaskQueueLockFree::Stop() 残余帧引用排空及托盘隐藏主窗 100 ms 标量同步跳过，彻底消除断连偶发高 GPU 占用与托盘常驻 Video Codec 0 占用。\n\n## What’s New in 1.7.13-29\n\n- Virtual Extended Display mode (Windows host + cross-platform clients): turn your local desktop or Android tablet into a wireless extended display for a remote Windows PC directly from the home device card \"⋯\" menu, featuring 4-side edge-snapped non-overlapping placement (left/right/top/bottom), resolution and 60/90/120 Hz refresh-rate matching, optional reverse mouse/keyboard/touch input, and a minimal immersive fullscreen hover bar; includes a one-click Windows local extended-display sharing guide and 4-layer ghost-display protection (non-persistent topology, second-level crash reclamation, startup self-check cleanup, and privacy-screen mutual exclusion).\n- Direct remote update check & trigger from the home \"⋯\" menu (Desktop + Android): added a headless direct preflight and one-click remote upgrade path to check the host version, trigger silent or OS-authorized upgrades, and reconnect headlessly in the background to verify the updated version without opening a remote desktop stream; remains compatible with older hosts and automatically reuses existing active sessions.\n- Zero idle AMD VCN GPU usage & low-power optimizations: eliminated 0-frame AMFComponent::Init() rebuild storms during capability probing and first-frame color negotiation, added ClearState()+Flush() on AMF/DXGI/D3D11VA/WMF teardown, 8-second automatic release of idle encoders after dual-GPU display switches, residual frame-reference draining in TaskQueueLockFree::Stop(), and skipping 100 ms scalar sync while the main window is hidden in the tray—fully eliminating sporadic post-disconnect GPU spikes and lingering tray Video Codec 0 usage.\n\n\n## CrossDeck Artifacts (v1.7.13-29-20261223)\n\n- **Linux amd64**: Standard `crossdeck-linux-amd64-*.deb` and virtual-desktop Xfce `crossdeck-virtual-desktop-xfce-linux-amd64-*.deb`\n- **Linux arm64**: Standard `crossdeck-linux-arm64-*.deb` and virtual-desktop Xfce `crossdeck-virtual-desktop-xfce-linux-arm64-*.deb`\n- **Windows x64 (64-bit, recommended / 推荐 64 位)**: NSIS installer `crossdeck-win-x64-*.exe` and portable `crossdeck-win-x64-portable-*.zip`\n- **Windows x86 (32-bit legacy / 仅 32 位旧系统)**: NSIS installer `crossdeck-win-x86-*.exe` and portable `crossdeck-win-x86-portable-*.zip`\n- **macOS arm64**: Installer `crossdeck-macos-arm64-*.pkg`\n- **macOS x64**: Installer `crossdeck-macos-x64-*.pkg`\n- **Android arm64**: `crossdeck-android-arm64-*.apk` (API 26+, 16 KB aligned)\n- **Checksums**: `SHA256SUMS.txt`\n\nSource commit: [`91cd56e8`](https://github.com/Dawnnnnnn/crossdeck/tree/91cd56e8a8efb61be75d0aa87f26c80022ae7e93)\n",
+  "tagName": "v1.7.13-29-20261223"
 }
