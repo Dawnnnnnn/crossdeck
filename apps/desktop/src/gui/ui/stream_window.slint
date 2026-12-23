@@ -5596,7 +5596,7 @@ export component StreamWindow inherits Window {
                                 horizontal-alignment: center; vertical-alignment: center; overflow: elide;
                             }
                             pin-mode-touch := TouchArea {
-                                mouse-cursor: pointer;
+                                mouse-cursor: MouseCursor.pointer;
                                 clicked => {
                                     root.session-unlock-use-pin = true;
                                     unlock-form.blank-selected = false;
@@ -5625,7 +5625,7 @@ export component StreamWindow inherits Window {
                                 horizontal-alignment: center; vertical-alignment: center; overflow: elide;
                             }
                             pwd-mode-touch := TouchArea {
-                                mouse-cursor: pointer;
+                                mouse-cursor: MouseCursor.pointer;
                                 clicked => {
                                     root.session-unlock-use-pin = false;
                                     password.focus();

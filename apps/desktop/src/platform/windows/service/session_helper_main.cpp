@@ -1440,11 +1440,11 @@ UiaFocusVerdict TryVerifyLogonFocusViaDynamicUia(DWORD session_id,
   using CoUninitFn = void(WINAPI*)();
   using CoCreateFn =
       HRESULT(WINAPI*)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*);
-  auto* co_init =
+  const auto co_init =
       reinterpret_cast<CoInitExFn>(GetProcAddress(ole_mod, "CoInitializeEx"));
-  auto* co_uninit =
+  const auto co_uninit =
       reinterpret_cast<CoUninitFn>(GetProcAddress(ole_mod, "CoUninitialize"));
-  auto* co_create =
+  const auto co_create =
       reinterpret_cast<CoCreateFn>(GetProcAddress(ole_mod, "CoCreateInstance"));
   if (!co_init || !co_uninit || !co_create) {
     FreeLibrary(ole_mod);
