@@ -88,11 +88,17 @@ bool RemoteDisplaySettingsStore::Load(const std::filesystem::path &path) {
             !std::all_of(value.begin(), value.end(), [](const auto &v) {
               return v.is_number_integer() && v >= 0 && v <= kVideoFrameRates.back();
             })) continue;
+        // Accepts 5-tier quality presets (kMinVideoQuality..kMaxVideoQuality = 0..4)
+        // as well as legacy 0..2 entries; ValidVideoSettings enforces exact bounds.
         VideoSettings settings{};
         settings.quality = value[0].get<int>();
         settings.frame_rate = value[1].get<int>();
         settings.preference = value[2].get<int>();
-        if (ValidVideoSettings(settings)) video_.emplace(device, settings);
+        if (settings.quality >= kMinVideoQuality &&
+            settings.quality <= kMaxVideoQuality &&
+            ValidVideoSettings(settings)) {
+          video_.emplace(device, settings);
+        }
       }
     }
     const auto toolbars = json.find("toolbar");

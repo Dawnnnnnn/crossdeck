@@ -164,16 +164,18 @@ int ResolutionAdapter::GetMaxPixelsForQuality() const {
 }
 
 bool ResolutionAdapter::IsHighDetailBalancedHevc() const {
-  return hevc_ && video_quality_ == MiniRtcVideoQualityHigh &&
+  return hevc_ && video_quality_ >= MiniRtcVideoQualityHigh &&
          video_content_type_ == MiniRtcVideoContentTypeScreenContent &&
          video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced;
 }
 
 int ResolutionAdapter::MaxMediaBitrate(int width, int height) const {
   if (video_content_type_ != MiniRtcVideoContentTypeScreenContent)
-    return std::numeric_limits<int>::max();  // Camera uses its transport allocation.
+    return (std::numeric_limits<int>::max)();  // Camera uses its transport allocation.
   const int pixels = video_bitrate::EffectivePixels(video_quality_, width, height);
-  return video_bitrate::ScreenRates(pixels, video_frame_rate_).maximum_bps;
+  return (std::min)(
+      video_bitrate::ScreenRates(pixels, video_frame_rate_).maximum_bps,
+      video_bitrate::MaxBitrateBpsForVideoQuality(video_quality_));
 }
 
 int ResolutionAdapter::ScreenMotionBudget(double recommended_kbps_60, int pixels,
@@ -244,7 +246,9 @@ std::vector<ResolutionBitrateLimits> ResolutionAdapter::GetBitrateLimits(int fps
       maximum = static_cast<int>(required * kMaxRatio);
     } else {
       required = ScreenMotionBudget(tier.recommended_kbps_60, pixels, fps);
-      maximum = static_cast<int>(std::lround(tier.maximum_kbps_60 * scale));
+      maximum = (std::min)(
+          static_cast<int>(std::lround(tier.maximum_kbps_60 * scale)),
+          video_bitrate::MaxBitrateBpsForVideoQuality(video_quality_));
     }
     limits.emplace_back(tier.width, tier.height, static_cast<int>(required * kStartRatio),
                         required, maximum);

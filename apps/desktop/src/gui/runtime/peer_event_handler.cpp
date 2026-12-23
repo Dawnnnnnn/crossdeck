@@ -533,14 +533,8 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
   if (props) {
     runtime->is_client_mode_ = true;
     if (status != MiniRtcConnectionConnected) {
-      auto& state = props->unlock_;
-      std::lock_guard lock(state.mutex);
-      state.to_save.reset();
-      state.expected_nonce.clear();
-      state.offer = {};
-      state.saved.reset();
-      state.notice.clear();
-      state.step = unlock::Step::idle;
+      std::lock_guard lock(props->unlock_.mutex);
+      props->ResetUnlockStateLocked();
     }
     const auto previous_status = props->connection_status_.exchange(status);
     if (status != MiniRtcConnectionConnecting && status != MiniRtcConnectionGathering)
@@ -686,6 +680,7 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
           props->confirmed_frame_rate_ = {};
           props->applied_video_settings_.accepted = false;
           props->video_settings_supported_ = false;
+          props->host_supports_extended_video_quality_ = false;
           props->video_settings_pending_ = false;
           props->video_settings_failed_ = false;
           props->remote_hevc_444_encode_supported_ = false;
@@ -995,6 +990,7 @@ nlohmann::json GuiRuntime::BuildHostInformation(bool advertise_trust,
   action.display_resolutions = resolutions ? *resolutions : QueryHostDisplayResolutions();
   action.preferred_display_resolutions = preferences;
   action.i.supports_video_settings = true;
+  action.i.supports_extended_video_quality = true;
 #ifndef __OHOS__
   action.i.supports_microphone = UserSessionFeaturesAvailable();
 #endif

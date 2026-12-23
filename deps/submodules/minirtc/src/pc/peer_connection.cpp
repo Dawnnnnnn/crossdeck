@@ -211,6 +211,10 @@ int PeerConnection::Init(PeerConnectionParams params, std::function<int(const st
       video_quality_ = MiniRtcVideoQualityLow;
     } else if (cfg_video_quality_ == "medium") {
       video_quality_ = MiniRtcVideoQualityMedium;
+    } else if (cfg_video_quality_ == "ultra") {
+      video_quality_ = MiniRtcVideoQualityUltra;
+    } else if (cfg_video_quality_ == "original") {
+      video_quality_ = MiniRtcVideoQualityOriginal;
     } else {
       video_quality_ = MiniRtcVideoQualityHigh;
     }
@@ -234,7 +238,11 @@ int PeerConnection::Init(PeerConnectionParams params, std::function<int(const st
     }
     enable_srtp_ = params.enable_srtp;
     video_content_type_ = NormalizeVideoContentType(params.video_content_type);
-    video_quality_ = params.video_quality;
+    video_quality_ =
+        static_cast<unsigned>(params.video_quality) <=
+                static_cast<unsigned>(MiniRtcVideoQualityOriginal)
+            ? params.video_quality
+            : MiniRtcVideoQualityHigh;
     video_frame_rate_ = NormalizeVideoFrameRate(params.video_frame_rate);
     video_degradation_preference_ = NormalizeVideoDegradationPreference(
         params.video_degradation_preference);

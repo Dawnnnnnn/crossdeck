@@ -497,10 +497,30 @@ int ConfigCenter::Load(LoadMode mode) {
   }
   game_mouse_always_lock_.store(
       ini_->GetBoolValue(section_, "game_mouse_always_lock", false));
-  true_color_444_.store(
-      ini_->GetBoolValue(section_, "true_color_444", false));
+  const bool migrated_true_color_444_default = ini_->GetBoolValue(
+      section_, "true_color_444_default_v2_migrated", false);
+  if (!migrated_true_color_444_default) {
+    // Earlier builds persisted true_color_444 = false without exposing a global
+    // toggle. Upgrade existing profiles once to default-on 4:4:4 while keeping
+    // per-device overrides and HDR exclusions intact in remote_display_settings.
+    true_color_444_.store(true);
+    ini_->SetBoolValue(section_, "true_color_444", true);
+    ini_->SetBoolValue(section_, "true_color_444_default_v2_migrated", true);
+    persist_config_migration = true;
+  } else {
+    true_color_444_.store(
+        ini_->GetBoolValue(section_, "true_color_444", true));
+  }
   hdr_10bit_.store(
       ini_->GetBoolValue(section_, "hdr_10bit", false));
+  if (ini_->GetValue(section_, "local_ime_enabled", nullptr) != nullptr) {
+    local_ime_configured_.store(true);
+    local_ime_enabled_.store(
+        ini_->GetBoolValue(section_, "local_ime_enabled", false));
+  } else {
+    local_ime_configured_.store(false);
+    local_ime_enabled_.store(false);
+  }
   auto_match_resolution_.store(
       ini_->GetBoolValue(section_, "auto_match_resolution", false));
   allow_remote_update_.store(
@@ -700,7 +720,12 @@ int ConfigCenter::Save() {
   ini_->SetBoolValue(section_, "game_mouse_always_lock",
                      game_mouse_always_lock_.load());
   ini_->SetBoolValue(section_, "true_color_444", true_color_444_.load());
+  ini_->SetBoolValue(section_, "true_color_444_default_v2_migrated", true);
   ini_->SetBoolValue(section_, "hdr_10bit", hdr_10bit_.load());
+  if (local_ime_configured_.load()) {
+    ini_->SetBoolValue(section_, "local_ime_enabled",
+                       local_ime_enabled_.load());
+  }
   ini_->SetBoolValue(section_, "auto_match_resolution",
                      auto_match_resolution_.load());
   ini_->SetBoolValue(section_, "allow_remote_update",
@@ -1635,8 +1660,12 @@ int ConfigCenter::SetGameMouseAlwaysLock(bool enabled) {
 }
 
 int ConfigCenter::SetTrueColor444(bool enabled) {
-  if (true_color_444_.load() == enabled) return 0;
-  if (StoreValues({{"true_color_444", enabled ? "true" : "false"}}) != 0) {
+  if (true_color_444_.load() == enabled &&
+      ini_->GetBoolValue(section_, "true_color_444_default_v2_migrated", false)) {
+    return 0;
+  }
+  if (StoreValues({{"true_color_444", enabled ? "true" : "false"},
+                   {"true_color_444_default_v2_migrated", "true"}}) != 0) {
     return -1;
   }
   true_color_444_.store(enabled);
@@ -1649,6 +1678,18 @@ int ConfigCenter::SetHdr10Bit(bool enabled) {
     return -1;
   }
   hdr_10bit_.store(enabled);
+  return 0;
+}
+
+int ConfigCenter::SetLocalImeEnabled(bool enabled) {
+  if (local_ime_configured_.load() && local_ime_enabled_.load() == enabled) {
+    return 0;
+  }
+  if (StoreValues({{"local_ime_enabled", enabled ? "true" : "false"}}) != 0) {
+    return -1;
+  }
+  local_ime_enabled_.store(enabled);
+  local_ime_configured_.store(true);
   return 0;
 }
 

@@ -16,6 +16,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
 namespace crossdesk::unlock { struct HostExchange; }
@@ -105,6 +106,22 @@ struct HeadlessRemoteUpdateConnectResult {
   std::string error;
 };
 
+// Thread-safe snapshot of session lock-screen unlock capabilities and status.
+struct SessionUnlockSnapshot {
+  unlock::Step step = unlock::Step::idle;
+  bool is_windows = false;
+  bool is_linux = false;
+  bool is_macos = false;
+  bool allow_blank = false;
+  std::string default_mode = unlock::kPasswordMode;
+  bool password_supported = true;
+  bool pin_supported = false;
+  uint64_t cooldown_remaining_ms = 0;
+  std::string submitted_mode = unlock::kPasswordMode;
+  std::string result_reason;
+  std::string notice;
+};
+
 // Shared GUI runtime. It owns subsystem controllers and cross-cutting session
 // state, but no window lifecycle, UI view, or transport callback methods.
 class GuiRuntime : protected gui_detail::GuiState {
@@ -168,6 +185,12 @@ class GuiRuntime : protected gui_detail::GuiState {
                      bool exit_all = false);
   bool RestoreRemoteAppWindow(const std::string& remote_id,
                               uint64_t window_id = 0, int slot = 0);
+  bool MaximizeRemoteAppWindow(const std::string& remote_id,
+                               uint64_t window_id = 0, int slot = 0);
+  bool SendRemoteAppMaximizeWindow(const std::string& remote_id, int slot = 0);
+  bool SendRemoteAppRestoreWindow(const std::string& remote_id, int slot = 0);
+  void SetRemoteAppBeginLocalMoveCallback(
+      RemoteAppRuntime::BeginLocalMoveCallback cb);
   bool FocusRemoteAppWindow(const std::string& remote_id,
                             uint64_t window_id = 0, int slot = 0);
   bool CloseRemoteAppWindow(const std::string& remote_id,
@@ -178,6 +201,26 @@ class GuiRuntime : protected gui_detail::GuiState {
   RemoteAppSnapshot GetRemoteAppSnapshot(const std::string& remote_id) const;
   bool IsRemoteAppSupported(const std::string& remote_id) const;
   bool IsRemoteAppActive(const std::string& remote_id) const;
+
+  // Thread-safe controller helpers for extended 5-tier video quality, Windows
+  // Hello PIN dual-track unlock, and Local IME keyboard capture routing.
+  bool HostSupportsExtendedVideoQuality(const std::string& remote_id) const;
+  int ClampVideoQualityForSession(const std::string& remote_id,
+                                  int quality) const;
+  SessionUnlockSnapshot GetSessionUnlockSnapshot(
+      const std::string& remote_id) const;
+  bool SubmitWindowsUnlock(const std::string& remote_id,
+                           std::string_view secret, bool remember,
+                           bool blank = false,
+                           std::string_view mode = unlock::kPasswordMode);
+  bool SubmitWindowsUnlock(
+      const std::shared_ptr<gui_detail::RemoteSession>& session,
+      std::string_view secret, bool remember, bool blank = false,
+      std::string_view mode = unlock::kPasswordMode);
+  void SetLocalImeEnabled(bool enabled);
+  void SetLocalImeComposing(bool composing);
+  bool IsLocalImeEnabled() const;
+  bool IsLocalImeComposing() const;
 
   // Host-side cursor coordinate remapping for controllers in RemoteApp mode.
   // Returns true if |state| was remapped into the active window's normalized
@@ -532,7 +575,8 @@ class GuiRuntime : protected gui_detail::GuiState {
   std::mutex automation_mutex_;
   std::deque<std::function<void()>> automation_tasks_;
   bool automation_closing_ = false;
-  InputOutcome InjectRemoteMouse(const std::string& remote_id, RemoteAction action, int display);
+  InputOutcome InjectRemoteMouse(const std::string& remote_id, RemoteAction action, int display,
+                                 bool remote_app_mapped = false);
   std::string gallery_group_control_id_;
   uint64_t pointer_sequence_ = 0;  // UI thread, shared by group-control recipients.
 

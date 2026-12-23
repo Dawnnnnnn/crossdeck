@@ -26,6 +26,8 @@ class PlatformKeyboardCapturer final : public KeyboardCapturer {
   bool IsHookActive() const override;
   bool ShouldRetryHook() const override;
   void SetLayoutMode(KeyboardLayoutMode mode) override;
+  void SetLocalImeEnabled(bool enabled) override;
+  void SetLocalImeComposing(bool composing) override;
   void DrainPendingInput();
   void ObserveWindowKeyRelease(const MSG& message);
   bool SupportsTextInput() const override { return true; }

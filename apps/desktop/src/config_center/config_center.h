@@ -198,6 +198,7 @@ class ConfigCenter {
   int SetGameMouseAlwaysLock(bool enabled);
   int SetTrueColor444(bool enabled);
   int SetHdr10Bit(bool enabled);
+  int SetLocalImeEnabled(bool enabled);
   int SetAutoMatchResolution(bool enabled);
   int SetAllowRemoteUpdate(bool enabled);
   int SetGamepadPassthroughEnabled(bool enabled);
@@ -278,6 +279,8 @@ class ConfigCenter {
   }
   bool IsTrueColor444Enabled() const { return true_color_444_.load(); }
   bool IsHdr10BitEnabled() const { return hdr_10bit_.load(); }
+  bool IsLocalImeEnabled() const { return local_ime_enabled_.load(); }
+  bool HasLocalImePreference() const { return local_ime_configured_.load(); }
   bool IsAutoMatchResolutionEnabled() const {
     return auto_match_resolution_.load();
   }
@@ -380,8 +383,10 @@ class ConfigCenter {
   std::atomic<updater::UpdateMirror> update_mirror_{updater::UpdateMirror::Auto};
   std::atomic<int> game_mode_hud_style_{kDefaultGameModeHudStyle};
   std::atomic<bool> game_mouse_always_lock_{false};
-  std::atomic<bool> true_color_444_{false};
+  std::atomic<bool> true_color_444_{true};
   std::atomic<bool> hdr_10bit_{false};
+  std::atomic<bool> local_ime_enabled_{false};
+  std::atomic<bool> local_ime_configured_{false};
   std::atomic<bool> auto_match_resolution_{false};
   std::atomic<bool> allow_remote_update_{true};
   std::atomic<bool> gamepad_passthrough_enabled_{true};

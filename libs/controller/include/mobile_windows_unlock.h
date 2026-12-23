@@ -7,6 +7,7 @@
 #ifndef _MOBILE_WINDOWS_UNLOCK_H_
 #define _MOBILE_WINDOWS_UNLOCK_H_
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -25,6 +26,11 @@ class WindowsUnlock {
     std::string event, target;
     bool allow_blank = false;
     std::string platform;
+    std::string default_mode = "password";
+    bool password_supported = true;
+    bool pin_supported = false;
+    uint64_t cooldown_remaining_ms = 0;
+    std::string reason;
   };
   WindowsUnlock();
   ~WindowsUnlock();
@@ -33,7 +39,8 @@ class WindowsUnlock {
   Response Handle(std::string_view data, const DeviceTrustIdentity& trust,
                   const std::string& id, const std::string& name,
                   const DirectConnection& direct) noexcept;
-  std::string Submit(const std::string& target, std::string_view password, bool blank) noexcept;
+  std::string Submit(const std::string& target, std::string_view password, bool blank,
+                     std::string_view mode = {}) noexcept;
 
  private:
   struct Impl;

@@ -4,12 +4,19 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <imm.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <string>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "ui/ui_theme.h"
 
@@ -22,12 +29,415 @@
 #ifndef DWMWA_COLOR_DEFAULT
 #define DWMWA_COLOR_DEFAULT 0xFFFFFFFFu
 #endif
+#ifndef IACE_DEFAULT
+#define IACE_DEFAULT 0x0010u
+#endif
 
 namespace crossdesk {
 namespace {
 constexpr wchar_t kPersonalize[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 constexpr UINT_PTR kTitlebarSubclassId = 1;
+constexpr UINT_PTR kLocalImeSubclassId = 2;
+constexpr ULONGLONG kImeCharDedupeWindowMs = 200;
+
+struct SeamlessFloatingBallRect {
+  float left = 0.0f;
+  float top = 0.0f;
+  float right = 0.0f;
+  float bottom = 0.0f;
+  bool logical_coords = true;
+};
+
+struct SeamlessFloatingBallRegistry {
+  std::mutex mutex;
+  std::unordered_map<HWND, SeamlessFloatingBallRect> rects;
+};
+
+SeamlessFloatingBallRegistry& GetSeamlessFloatingBallRegistry() {
+  static SeamlessFloatingBallRegistry registry;
+  return registry;
+}
+
+void EraseSeamlessFloatingBallRect(HWND window) {
+  if (!window) return;
+  auto& registry = GetSeamlessFloatingBallRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  registry.rects.erase(window);
+}
+
+bool HitSeamlessFloatingBall(HWND window, POINT point, float scale) {
+  SeamlessFloatingBallRect rect{};
+  {
+    auto& registry = GetSeamlessFloatingBallRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const auto it = registry.rects.find(window);
+    if (it == registry.rects.end()) return false;
+    rect = it->second;
+  }
+  constexpr float kToleranceLogical = 4.0f;
+  const float mult = rect.logical_coords ? scale : 1.0f;
+  const int pad = static_cast<int>(std::ceil(kToleranceLogical * scale));
+  const int r_left = static_cast<int>(std::floor(rect.left * mult)) - pad;
+  const int r_top = static_cast<int>(std::floor(rect.top * mult)) - pad;
+  const int r_right = static_cast<int>(std::ceil(rect.right * mult)) + pad;
+  const int r_bottom = static_cast<int>(std::ceil(rect.bottom * mult)) + pad;
+  return point.x >= r_left && point.x < r_right &&
+         point.y >= r_top && point.y < r_bottom;
+}
+
+struct Imm32Api {
+  using ImmGetContextFn = HIMC(WINAPI*)(HWND);
+  using ImmReleaseContextFn = BOOL(WINAPI*)(HWND, HIMC);
+  using ImmGetCompositionStringWFn = LONG(WINAPI*)(HIMC, DWORD, LPVOID, DWORD);
+  using ImmSetCompositionWindowFn = BOOL(WINAPI*)(HIMC, LPCOMPOSITIONFORM);
+  using ImmSetCandidateWindowFn = BOOL(WINAPI*)(HIMC, LPCANDIDATEFORM);
+  using ImmNotifyIMEFn = BOOL(WINAPI*)(HIMC, DWORD, DWORD, DWORD);
+  using ImmAssociateContextExFn = BOOL(WINAPI*)(HWND, HIMC, DWORD);
+
+  HMODULE module = nullptr;
+  ImmGetContextFn get_context = nullptr;
+  ImmReleaseContextFn release_context = nullptr;
+  ImmGetCompositionStringWFn get_composition_string_w = nullptr;
+  ImmSetCompositionWindowFn set_composition_window = nullptr;
+  ImmSetCandidateWindowFn set_candidate_window = nullptr;
+  ImmNotifyIMEFn notify_ime = nullptr;
+  ImmAssociateContextExFn associate_context_ex = nullptr;
+
+  Imm32Api() {
+    module = GetModuleHandleW(L"imm32.dll");
+    if (!module) module = LoadLibraryW(L"imm32.dll");
+    if (!module) return;
+    get_context = reinterpret_cast<ImmGetContextFn>(
+        GetProcAddress(module, "ImmGetContext"));
+    release_context = reinterpret_cast<ImmReleaseContextFn>(
+        GetProcAddress(module, "ImmReleaseContext"));
+    get_composition_string_w = reinterpret_cast<ImmGetCompositionStringWFn>(
+        GetProcAddress(module, "ImmGetCompositionStringW"));
+    set_composition_window = reinterpret_cast<ImmSetCompositionWindowFn>(
+        GetProcAddress(module, "ImmSetCompositionWindow"));
+    set_candidate_window = reinterpret_cast<ImmSetCandidateWindowFn>(
+        GetProcAddress(module, "ImmSetCandidateWindow"));
+    notify_ime = reinterpret_cast<ImmNotifyIMEFn>(
+        GetProcAddress(module, "ImmNotifyIME"));
+    associate_context_ex = reinterpret_cast<ImmAssociateContextExFn>(
+        GetProcAddress(module, "ImmAssociateContextEx"));
+  }
+
+  bool ready() const {
+    return get_context != nullptr && release_context != nullptr &&
+           get_composition_string_w != nullptr;
+  }
+};
+
+const Imm32Api& GetImm32Api() {
+  static const Imm32Api api;
+  return api;
+}
+
+bool IsUtf16HighSurrogate(wchar_t ch) {
+  const uint16_t code = static_cast<uint16_t>(ch);
+  return code >= 0xD800u && code <= 0xDBFFu;
+}
+
+bool IsUtf16LowSurrogate(wchar_t ch) {
+  const uint16_t code = static_cast<uint16_t>(ch);
+  return code >= 0xDC00u && code <= 0xDFFFu;
+}
+
+std::string Utf16ToUtf8(const wchar_t* data, int count) {
+  if (!data || count <= 0) return {};
+  const int bytes = WideCharToMultiByte(
+      CP_UTF8, 0, data, count, nullptr, 0, nullptr, nullptr);
+  if (bytes <= 0) return {};
+  std::string out(static_cast<std::size_t>(bytes), '\0');
+  if (WideCharToMultiByte(CP_UTF8, 0, data, count, out.data(), bytes,
+                          nullptr, nullptr) <= 0) {
+    return {};
+  }
+  return out;
+}
+
+struct LocalImeState {
+  bool enabled = false;
+  bool composing = false;
+  bool has_anchor = false;
+  bool associated_default_context = false;
+  int anchor_x = 0;
+  int anchor_y = 0;
+  wchar_t pending_high_surrogate = 0;
+  ULONGLONG last_result_tick = 0;
+  std::deque<wchar_t> pending_result_utf16;
+  LocalImeTextCommitCallback text_commit_cb;
+  LocalImeComposingChangedCallback composing_changed_cb;
+};
+
+void EnsureLocalImeContextAssociated(HWND window, LocalImeState& state) {
+  const auto& api = GetImm32Api();
+  if (!api.ready()) return;
+  if (HIMC himc = api.get_context(window)) {
+    api.release_context(window, himc);
+    return;
+  }
+  if (api.associate_context_ex &&
+      api.associate_context_ex(window, nullptr, IACE_DEFAULT)) {
+    state.associated_default_context = true;
+  }
+}
+
+void ApplyLocalImeAnchorToHimc(HWND window, const LocalImeState& state,
+                               HIMC himc) {
+  if (!himc) return;
+  const auto& api = GetImm32Api();
+  if (!api.set_composition_window && !api.set_candidate_window) return;
+  RECT client{};
+  if (!GetClientRect(window, &client)) return;
+  const int client_w = (std::max)(1, static_cast<int>(client.right - client.left));
+  const int client_h = (std::max)(1, static_cast<int>(client.bottom - client.top));
+  const int base_x = state.has_anchor ? state.anchor_x : client_w / 2;
+  const int base_y = state.has_anchor ? state.anchor_y : client_h / 2;
+  const UINT dpi = GetDpiForWindow(window);
+  const int y_offset =
+      dpi > 0 ? static_cast<int>(std::lround(18.0 * static_cast<double>(dpi) / 96.0))
+              : 18;
+  const int margin_x = (std::min)(16, client_w / 4);
+  const int margin_y = (std::min)(16, client_h / 4);
+  const int max_x = (std::max)(margin_x, client_w - margin_x - 1);
+  const int max_y = (std::max)(margin_y, client_h - margin_y - 1);
+  const int clamped_x = (std::clamp)(base_x, margin_x, max_x);
+  const int clamped_y = (std::clamp)(base_y + y_offset, margin_y, max_y);
+
+  if (api.set_composition_window) {
+    COMPOSITIONFORM comp{};
+    comp.dwStyle = CFS_POINT;
+    comp.ptCurrentPos.x = clamped_x;
+    comp.ptCurrentPos.y = clamped_y;
+    api.set_composition_window(himc, &comp);
+  }
+  if (api.set_candidate_window) {
+    CANDIDATEFORM cand{};
+    cand.dwIndex = 0;
+    cand.dwStyle = CFS_CANDIDATEPOS;
+    cand.ptCurrentPos.x = clamped_x;
+    cand.ptCurrentPos.y = clamped_y;
+    api.set_candidate_window(himc, &cand);
+  }
+}
+
+void ApplyLocalImeAnchor(HWND window, const LocalImeState& state) {
+  const auto& api = GetImm32Api();
+  if (!api.ready()) return;
+  HIMC himc = api.get_context(window);
+  if (!himc) return;
+  ApplyLocalImeAnchorToHimc(window, state, himc);
+  api.release_context(window, himc);
+}
+
+bool ConsumeDuplicateImeUtf16(LocalImeState& state, wchar_t ch) {
+  if (state.pending_result_utf16.empty()) return false;
+  if (GetTickCount64() - state.last_result_tick > kImeCharDedupeWindowMs) {
+    state.pending_result_utf16.clear();
+    return false;
+  }
+  if (state.pending_result_utf16.front() == ch) {
+    state.pending_result_utf16.pop_front();
+    return true;
+  }
+  state.pending_result_utf16.clear();
+  return false;
+}
+
+void NotifyLocalImeComposing(LocalImeState& state, bool composing) {
+  if (state.composing == composing) return;
+  state.composing = composing;
+  auto cb = state.composing_changed_cb;
+  if (cb) cb(composing);
+}
+
+void CommitLocalImeUtf16Char(LocalImeState& state, wchar_t ch) {
+  if (IsUtf16HighSurrogate(ch)) {
+    state.pending_high_surrogate = ch;
+    return;
+  }
+  std::string utf8;
+  if (IsUtf16LowSurrogate(ch)) {
+    if (state.pending_high_surrogate == 0) return;
+    const wchar_t pair[2] = {state.pending_high_surrogate, ch};
+    state.pending_high_surrogate = 0;
+    utf8 = Utf16ToUtf8(pair, 2);
+  } else {
+    state.pending_high_surrogate = 0;
+    utf8 = Utf16ToUtf8(&ch, 1);
+  }
+  if (utf8.empty()) return;
+  auto cb = state.text_commit_cb;
+  if (cb) cb(utf8);
+}
+
+void CancelLocalImeState(HWND window, LocalImeState& state) {
+  const auto& api = GetImm32Api();
+  if (api.ready() && api.notify_ime) {
+    if (HIMC himc = api.get_context(window)) {
+      api.notify_ime(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+      api.release_context(window, himc);
+    }
+  }
+  state.pending_high_surrogate = 0;
+  state.pending_result_utf16.clear();
+  NotifyLocalImeComposing(state, false);
+}
+
+LRESULT CALLBACK LocalImeSubclassProc(HWND window, UINT message, WPARAM wparam,
+                                      LPARAM lparam, UINT_PTR id,
+                                      DWORD_PTR data) {
+  auto* state = reinterpret_cast<LocalImeState*>(data);
+  if (message == WM_NCDESTROY) {
+    EraseSeamlessFloatingBallRect(window);
+    RemoveWindowSubclass(window, LocalImeSubclassProc, id);
+    delete state;
+    return DefSubclassProc(window, message, wparam, lparam);
+  }
+  if (!state) return DefSubclassProc(window, message, wparam, lparam);
+
+  if (message == WM_LBUTTONDOWN) {
+    state->anchor_x = GET_X_LPARAM(lparam);
+    state->anchor_y = GET_Y_LPARAM(lparam);
+    state->has_anchor = true;
+    return DefSubclassProc(window, message, wparam, lparam);
+  }
+
+  if (message == WM_KILLFOCUS) {
+    CancelLocalImeState(window, *state);
+    return DefSubclassProc(window, message, wparam, lparam);
+  }
+
+  if (!state->enabled) {
+    return DefSubclassProc(window, message, wparam, lparam);
+  }
+
+  switch (message) {
+    case WM_SETFOCUS:
+      EnsureLocalImeContextAssociated(window, *state);
+      return DefSubclassProc(window, message, wparam, lparam);
+
+    case WM_IME_SETCONTEXT:
+      EnsureLocalImeContextAssociated(window, *state);
+      return DefWindowProcW(window, message, wparam, lparam);
+
+    case WM_IME_STARTCOMPOSITION: {
+      state->pending_high_surrogate = 0;
+      NotifyLocalImeComposing(*state, true);
+      DWORD_PTR current = 0;
+      if (GetWindowSubclass(window, LocalImeSubclassProc, id, &current) &&
+          current == data) {
+        ApplyLocalImeAnchor(window, *state);
+      }
+      return DefWindowProcW(window, message, wparam, lparam);
+    }
+
+    case WM_IME_NOTIFY:
+      if (wparam == IMN_OPENCANDIDATE || wparam == IMN_CHANGECANDIDATE) {
+        ApplyLocalImeAnchor(window, *state);
+      }
+      return DefWindowProcW(window, message, wparam, lparam);
+
+    case WM_IME_COMPOSITION: {
+      const auto& api = GetImm32Api();
+      LPARAM remaining = lparam;
+      if (api.ready()) {
+        if (HIMC himc = api.get_context(window)) {
+          ApplyLocalImeAnchorToHimc(window, *state, himc);
+          if ((lparam & GCS_RESULTSTR) != 0) {
+            const LONG bytes = api.get_composition_string_w(
+                himc, GCS_RESULTSTR, nullptr, 0);
+            if (bytes > 0 && bytes <= 65536) {
+              const std::size_t wchar_count =
+                  static_cast<std::size_t>(bytes) / sizeof(wchar_t);
+              std::vector<wchar_t> buffer(wchar_count, L'\0');
+              const LONG copied = api.get_composition_string_w(
+                  himc, GCS_RESULTSTR, buffer.data(),
+                  static_cast<DWORD>(wchar_count * sizeof(wchar_t)));
+              if (copied > 0) {
+                std::size_t actual = (std::min)(
+                    wchar_count,
+                    static_cast<std::size_t>(copied) / sizeof(wchar_t));
+                while (actual > 0 && buffer[actual - 1] == L'\0') --actual;
+                if (actual > 0) {
+                  state->pending_high_surrogate = 0;
+                  state->pending_result_utf16.clear();
+                  for (std::size_t i = 0; i < actual; ++i) {
+                    state->pending_result_utf16.push_back(buffer[i]);
+                  }
+                  state->last_result_tick = GetTickCount64();
+                  const std::string utf8 =
+                      Utf16ToUtf8(buffer.data(), static_cast<int>(actual));
+                  api.release_context(window, himc);
+                  himc = nullptr;
+                  if (!utf8.empty()) {
+                    auto cb = state->text_commit_cb;
+                    if (cb) cb(utf8);
+                  }
+                }
+              }
+            }
+            remaining = static_cast<LPARAM>(
+                static_cast<uintptr_t>(remaining) &
+                ~static_cast<uintptr_t>(GCS_RESULTSTR));
+          }
+          if (himc) api.release_context(window, himc);
+        }
+      }
+      if (remaining == 0) return 0;
+      return DefWindowProcW(window, message, wparam, remaining);
+    }
+
+    case WM_IME_ENDCOMPOSITION:
+      state->pending_high_surrogate = 0;
+      NotifyLocalImeComposing(*state, false);
+      return DefWindowProcW(window, message, wparam, lparam);
+
+    case WM_IME_CHAR: {
+      if (wparam < 0x20 || wparam == 0x7F) return 0;
+      const wchar_t ch = static_cast<wchar_t>(wparam & 0xFFFFu);
+      if (ConsumeDuplicateImeUtf16(*state, ch)) return 0;
+      CommitLocalImeUtf16Char(*state, ch);
+      return 0;
+    }
+
+    case WM_CHAR: {
+      if (wparam < 0x20 || wparam == 0x7F) {
+        state->pending_high_surrogate = 0;
+        return DefSubclassProc(window, message, wparam, lparam);
+      }
+      const wchar_t ch = static_cast<wchar_t>(wparam & 0xFFFFu);
+      if (ConsumeDuplicateImeUtf16(*state, ch)) return 0;
+      CommitLocalImeUtf16Char(*state, ch);
+      return 0;
+    }
+
+    default:
+      break;
+  }
+
+  return DefSubclassProc(window, message, wparam, lparam);
+}
+
+LocalImeState* EnsureLocalImeSubclass(HWND window) {
+  if (!window || !IsWindow(window)) return nullptr;
+  DWORD_PTR data = 0;
+  if (GetWindowSubclass(window, LocalImeSubclassProc, kLocalImeSubclassId, &data) &&
+      data != 0) {
+    return reinterpret_cast<LocalImeState*>(data);
+  }
+  auto state = std::make_unique<LocalImeState>();
+  auto* raw = state.get();
+  if (!SetWindowSubclass(window, LocalImeSubclassProc, kLocalImeSubclassId,
+                         reinterpret_cast<DWORD_PTR>(raw))) {
+    return nullptr;
+  }
+  state.release();
+  return raw;
+}
 
 std::optional<DWORD> ReadSetting(const wchar_t* key, const wchar_t* name) {
   DWORD value = 0;
@@ -204,10 +614,15 @@ LRESULT HitTest(HWND window, const auto& stream, const auto& bar, LPARAM lparam)
   const float scale = (std::max)(stream.window().scale_factor(), 1.0f);
   if (bar.seamless) {
     if (!IsZoomed(window)) {
+      if (HitSeamlessFloatingBall(window, point, scale)) {
+        return HTCLIENT;
+      }
       const int border = (std::max)(6, static_cast<int>(std::lround(6.0f * scale)));
+      const int top_border =
+          (std::clamp)(static_cast<int>(std::lround(4.0f * scale)), 4, 6);
       const bool left = point.x < border;
       const bool right = point.x >= client.right - border;
-      const bool top = point.y < border;
+      const bool top = point.y < top_border;
       const bool bottom = point.y >= client.bottom - border;
       if (top && left) return HTTOPLEFT;
       if (top && right) return HTTOPRIGHT;
@@ -240,6 +655,7 @@ LRESULT CALLBACK TitlebarProc(HWND window, UINT message, WPARAM wparam, LPARAM l
                              UINT_PTR id, DWORD_PTR data) {
   auto* bar = reinterpret_cast<Titlebar<Window>*>(data);
   if (message == WM_NCDESTROY) {
+    EraseSeamlessFloatingBallRect(window);
     RemoveWindowSubclass(window, TitlebarProc<Window>, id);
     delete bar;
     return DefSubclassProc(window, message, wparam, lparam);
@@ -470,5 +886,92 @@ bool SetWindowsStreamSeamless(const slint::ComponentHandle<Window>& stream,
 }
 template bool SetWindowsStreamSeamless(const slint::ComponentHandle<ui::StreamWindow>&, bool);
 template bool SetWindowsStreamSeamless(const slint::ComponentHandle<ui::DisplayWindow>&, bool);
+
+void SetSeamlessFloatingBallRect(HWND window, float left, float top,
+                                 float right, float bottom,
+                                 bool logical_coords) {
+  if (!window) return;
+  if (!std::isfinite(left) || !std::isfinite(top) ||
+      !std::isfinite(right) || !std::isfinite(bottom) ||
+      right <= left || bottom <= top) {
+    EraseSeamlessFloatingBallRect(window);
+    return;
+  }
+  auto& registry = GetSeamlessFloatingBallRegistry();
+  std::lock_guard<std::mutex> lock(registry.mutex);
+  registry.rects[window] =
+      SeamlessFloatingBallRect{left, top, right, bottom, logical_coords};
+}
+
+void ClearSeamlessFloatingBallRect(HWND window) {
+  EraseSeamlessFloatingBallRect(window);
+}
+
+template <typename Window>
+void SetSeamlessFloatingBallRect(const slint::ComponentHandle<Window>& stream,
+                                 float left, float top,
+                                 float right, float bottom,
+                                 bool logical_coords) {
+  SetSeamlessFloatingBallRect(stream->window().win32_hwnd(), left, top, right,
+                              bottom, logical_coords);
+}
+template void SetSeamlessFloatingBallRect(const slint::ComponentHandle<ui::StreamWindow>&, float, float, float, float, bool);
+template void SetSeamlessFloatingBallRect(const slint::ComponentHandle<ui::DisplayWindow>&, float, float, float, float, bool);
+
+void SetLocalImeConfig(HWND window, bool enabled,
+                       LocalImeTextCommitCallback text_commit_cb,
+                       LocalImeComposingChangedCallback composing_changed_cb) {
+  if (!window || !IsWindow(window)) return;
+  DWORD_PTR data = 0;
+  const bool installed =
+      GetWindowSubclass(window, LocalImeSubclassProc, kLocalImeSubclassId, &data) &&
+      data != 0;
+  if (!enabled && !installed) return;
+  auto* state = installed ? reinterpret_cast<LocalImeState*>(data)
+                          : EnsureLocalImeSubclass(window);
+  if (!state) return;
+
+  if (!enabled) {
+    CancelLocalImeState(window, *state);
+    state->enabled = false;
+    state->text_commit_cb = std::move(text_commit_cb);
+    state->composing_changed_cb = std::move(composing_changed_cb);
+    if (state->associated_default_context) {
+      const auto& api = GetImm32Api();
+      if (api.associate_context_ex) {
+        api.associate_context_ex(window, nullptr, 0);
+      }
+      state->associated_default_context = false;
+    }
+    return;
+  }
+
+  state->text_commit_cb = std::move(text_commit_cb);
+  state->composing_changed_cb = std::move(composing_changed_cb);
+  state->enabled = true;
+  EnsureLocalImeContextAssociated(window, *state);
+}
+
+void SetLocalImeAnchorPoint(HWND window, int x, int y) {
+  auto* state = EnsureLocalImeSubclass(window);
+  if (!state) return;
+  state->anchor_x = x;
+  state->anchor_y = y;
+  state->has_anchor = true;
+  if (state->enabled && state->composing) {
+    ApplyLocalImeAnchor(window, *state);
+  }
+}
+
+void CancelLocalImeComposition(HWND window) {
+  if (!window) return;
+  DWORD_PTR data = 0;
+  if (!GetWindowSubclass(window, LocalImeSubclassProc, kLocalImeSubclassId, &data) ||
+      data == 0) {
+    return;
+  }
+  auto* state = reinterpret_cast<LocalImeState*>(data);
+  CancelLocalImeState(window, *state);
+}
 
 }  // namespace crossdesk

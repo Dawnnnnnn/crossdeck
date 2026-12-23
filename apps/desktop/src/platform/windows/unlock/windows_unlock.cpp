@@ -7,12 +7,90 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <vector>
+
+#include "../service/named_pipe_deadline.h"
 
 namespace crossdesk::windows_unlock {
 namespace {
 constexpr wchar_t kMapping[] = L"Local\\CrossDeck.Unlock.Handoff.v2";
+constexpr wchar_t kServicePipeName[] = L"\\\\.\\pipe\\CrossDeckService";
+constexpr char kServiceUnlockProviderInfoCmd[] = "unlock-provider-info";
+constexpr char kServicePinUnlockCmdPrefix[] = "pin-unlock:";
+constexpr char kServicePinUnlockStatusCmdPrefix[] = "pin-unlock-status:";
+constexpr DWORD kServiceProviderProbeTimeoutMs = 250;
+constexpr DWORD kServicePinStartTimeoutMs = 1500;
+constexpr DWORD kServicePinStatusTimeoutMs = 1000;
+constexpr ULONGLONG kPinWorkerPollBudgetMs = 12000;
+constexpr ULONGLONG kPinRequestLifetimeMs = 15000;
+
+struct ScopedZeroString {
+  std::string value;
+  void Zero() {
+    if (!value.empty()) {
+      SecureZeroMemory(value.data(), value.size());
+      value.clear();
+    }
+  }
+  ~ScopedZeroString() { Zero(); }
+};
+
+std::string WideToUtf8Local(const std::wstring& wide) {
+  if (wide.empty()) return {};
+  const int needed = WideCharToMultiByte(CP_UTF8, 0, wide.data(),
+                                         static_cast<int>(wide.size()), nullptr,
+                                         0, nullptr, nullptr);
+  if (needed <= 0) return {};
+  std::string result(static_cast<size_t>(needed), '\0');
+  if (WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                          result.data(), needed, nullptr, nullptr) != needed) {
+    return {};
+  }
+  return result;
+}
+
+std::string ReadLastLoggedOnProviderFromRegistry() {
+  HKEY key = nullptr;
+  constexpr wchar_t kLogonUiKey[] =
+      L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\LogonUI";
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kLogonUiKey, 0,
+                    KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) {
+    return {};
+  }
+  wchar_t buffer[128]{};
+  DWORD type = 0;
+  DWORD bytes = sizeof(buffer) - sizeof(wchar_t);
+  const LONG rc = RegQueryValueExW(key, L"LastLoggedOnProvider", nullptr, &type,
+                                   reinterpret_cast<LPBYTE>(buffer), &bytes);
+  RegCloseKey(key);
+  if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) ||
+      bytes < sizeof(wchar_t)) {
+    return {};
+  }
+  std::wstring wide(buffer);
+  return WideToUtf8Local(wide);
+}
+
+bool QueryServicePipe(const std::string& command, DWORD timeout_ms,
+                      std::string* response_out, std::string* error_out) {
+  std::vector<uint8_t> bytes;
+  std::string err;
+  DWORD code = ERROR_SUCCESS;
+  if (!crossdesk::QueryNamedPipeWithDeadline(kServicePipeName, command,
+                                             timeout_ms, &bytes, &err, &code)) {
+    if (error_out) *error_out = err;
+    return false;
+  }
+  if (response_out) {
+    response_out->assign(reinterpret_cast<const char*>(bytes.data()),
+                         bytes.size());
+  }
+  return true;
+}
 
 enum Phase : LONG { preparing, ready, consumed, rejected, completed, cancelled };
 struct Grant {
@@ -144,10 +222,81 @@ bool ProviderInstalled() {
   return true;
 }
 
+bool StandardPasswordProviderAvailable() {
+  const std::wstring path =
+      std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\") +
+      kWindowsPasswordProviderClsidW;
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0,
+                    KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) {
+    return false;
+  }
+  DWORD disabled = 0;
+  DWORD type = 0;
+  DWORD bytes = sizeof(disabled);
+  const LONG rc = RegQueryValueExW(key, L"Disabled", nullptr, &type,
+                                   reinterpret_cast<LPBYTE>(&disabled), &bytes);
+  RegCloseKey(key);
+  return !(rc == ERROR_SUCCESS && type == REG_DWORD && disabled != 0);
+}
+
+UnlockProviderInfo QueryUnlockProviderInfo(bool probe_service) {
+  UnlockProviderInfo info;
+  info.last_logged_on_provider = ReadLastLoggedOnProviderFromRegistry();
+  info.standard_password_provider_available =
+      StandardPasswordProviderAvailable();
+  info.custom_credential_provider_installed = ProviderInstalled();
+
+  if (probe_service) {
+    std::string reply;
+    if (QueryServicePipe(kServiceUnlockProviderInfoCmd,
+                         kServiceProviderProbeTimeoutMs, &reply, nullptr) &&
+        detail::ExtractFlatJsonBool(reply, "ok", false)) {
+      info.pin_unlock_supported =
+          detail::ExtractFlatJsonBool(reply, "pin_unlock_supported", false);
+      info.cooldown_remaining_ms =
+          detail::ExtractFlatJsonUint64(reply, "cooldown_remaining_ms", 0);
+      if (info.last_logged_on_provider.empty()) {
+        info.last_logged_on_provider =
+            detail::ExtractFlatJsonString(reply, "last_logged_on_provider");
+      }
+    }
+  }
+
+  const UnlockMode detected =
+      DefaultUnlockModeForProviderClsid(info.last_logged_on_provider);
+  info.default_mode = ResolveEffectiveDefaultUnlockMode(
+      detected, info.PasswordUnlockAvailable(), info.pin_unlock_supported);
+  return info;
+}
+
+struct PinRequestState {
+  std::atomic<Outcome> outcome{Outcome::pending};
+  std::atomic<bool> cancelled{false};
+  std::mutex mutex;
+  std::string reason;
+  uint64_t cooldown_remaining_ms = 0;
+
+  void Complete(Outcome result, std::string why = {},
+                uint64_t cooldown_ms = 0) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      reason = std::move(why);
+      cooldown_remaining_ms = cooldown_ms;
+    }
+    outcome.store(result, std::memory_order_release);
+  }
+};
+
 struct HostRequest {
+  UnlockMode mode = UnlockMode::password;
   Mapping mapping;
   ULONGLONG issued = 0;
+  std::shared_ptr<PinRequestState> pin_state;
   ~HostRequest() {
+    if (pin_state) {
+      pin_state->cancelled.store(true, std::memory_order_release);
+    }
     if (auto* grant = mapping.grant) {
       InterlockedExchange(&grant->phase, cancelled);
       SecureZeroMemory(grant->encrypted, sizeof(grant->encrypted));
@@ -207,24 +356,189 @@ RequestInfo Identify(Mapping& mapping) {
 }  // namespace
 
 LockedConsole CurrentLock() {
-  ConsoleUser user;
-  if (!user || !ConsoleLocked() || !ProviderInstalled()) return {};
-  const DWORD session = WTSGetActiveConsoleSessionId();
-  return {AccountSid(), LogonProcess(session), LocalAccount(session)};
+  std::wstring sid;
+  DWORD pid = 0;
+  bool local_account = false;
+  {
+    ConsoleUser user;
+    if (!user || !ConsoleLocked()) return {};
+    const DWORD session = WTSGetActiveConsoleSessionId();
+    sid = AccountSid();
+    pid = LogonProcess(session);
+    local_account = LocalAccount(session);
+  }
+  if (sid.empty() || !pid) return {};
+
+  // Query service outside ConsoleUser impersonation so pipe client identity
+  // reflects this host process's real SYSTEM / elevated token.
+  const UnlockProviderInfo provider =
+      QueryUnlockProviderInfo(/*probe_service=*/true);
+  const bool password_supported = provider.PasswordUnlockAvailable();
+  const bool pin_supported = provider.pin_unlock_supported;
+  if (!password_supported && !pin_supported) return {};
+
+  LockedConsole console;
+  console.sid = std::move(sid);
+  console.pid = pid;
+  console.local_account = local_account;
+  console.default_mode = provider.default_mode;
+  console.password_supported = password_supported;
+  console.pin_supported = pin_supported;
+  return console;
 }
 
 std::shared_ptr<HostRequest> Request(const LockedConsole& expected, const std::string& nonce,
                                      std::string_view utf8_password, bool blank) {
+  return Request(expected, nonce, utf8_password, blank, UnlockMode::password);
+}
+
+std::shared_ptr<HostRequest> Request(const LockedConsole& expected, const std::string& nonce,
+                                     std::string_view utf8_secret, bool blank, UnlockMode mode) {
+  if (mode == UnlockMode::pin) {
+    if (!ValidKey(nonce) || !expected.pid || blank ||
+        !IsValidPinInput(utf8_secret)) {
+      return {};
+    }
+    {
+      ConsoleUser user;
+      if (!user || !ConsoleLocked() || AccountSid() != expected.sid ||
+          LogonProcess(WTSGetActiveConsoleSessionId()) != expected.pid) {
+        return {};
+      }
+    }
+
+    auto request = std::make_shared<HostRequest>();
+    request->mode = UnlockMode::pin;
+    request->issued = GetTickCount64();
+    request->pin_state = std::make_shared<PinRequestState>();
+
+    auto pin_copy = std::make_shared<ScopedZeroString>();
+    pin_copy->value.assign(utf8_secret.data(), utf8_secret.size());
+    const DWORD expected_pid = expected.pid;
+    auto state = request->pin_state;
+
+    std::thread([state, pin_copy, expected_pid]() {
+      ScopedZeroString command;
+      command.value.reserve(64 + pin_copy->value.size() * 2);
+      command.value = kServicePinUnlockCmdPrefix;
+      command.value += "{\"pin\":";
+      detail::AppendJsonEscapedString(command.value, pin_copy->value);
+      command.value += ",\"expected_logon_pid\":";
+      command.value += std::to_string(expected_pid);
+      command.value += "}";
+      pin_copy->Zero();
+
+      std::string start_reply;
+      std::string pipe_error;
+      const bool sent = QueryServicePipe(command.value, kServicePinStartTimeoutMs,
+                                         &start_reply, &pipe_error);
+      command.Zero();
+
+      if (!sent) {
+        state->Complete(Outcome::expired,
+                        pipe_error.empty() ? "service_pipe_failed" : pipe_error);
+        return;
+      }
+
+      const std::string start_status =
+          detail::ExtractFlatJsonString(start_reply, "status");
+      const std::string start_error =
+          detail::ExtractFlatJsonString(start_reply, "error");
+      const std::string start_reason =
+          detail::ExtractFlatJsonString(start_reply, "reason");
+      const uint64_t cooldown_ms =
+          detail::ExtractFlatJsonUint64(start_reply, "cooldown_remaining_ms", 0);
+      const uint64_t job_id =
+          detail::ExtractFlatJsonUint64(start_reply, "job_id", 0);
+      const std::string effective_reason =
+          !start_reason.empty() ? start_reason : start_error;
+
+      if (start_status == "accepted") {
+        state->Complete(Outcome::accepted, effective_reason, 0);
+        return;
+      }
+      if (start_status == "rejected") {
+        state->Complete(Outcome::rejected, effective_reason, cooldown_ms);
+        return;
+      }
+      if (start_status != "pending" || job_id == 0) {
+        state->Complete(Outcome::expired,
+                        effective_reason.empty() ? "pin_unlock_unavailable"
+                                                 : effective_reason,
+                        cooldown_ms);
+        return;
+      }
+
+      const std::string status_cmd =
+          std::string(kServicePinUnlockStatusCmdPrefix) + std::to_string(job_id);
+      const ULONGLONG deadline = GetTickCount64() + kPinWorkerPollBudgetMs;
+      while (!state->cancelled.load(std::memory_order_acquire) &&
+             GetTickCount64() < deadline) {
+        for (int step = 0; step < 3; ++step) {
+          if (state->cancelled.load(std::memory_order_acquire) ||
+              GetTickCount64() >= deadline) {
+            break;
+          }
+          Sleep(50);
+        }
+        if (state->cancelled.load(std::memory_order_acquire)) return;
+
+        std::string poll_reply;
+        if (!QueryServicePipe(status_cmd, kServicePinStatusTimeoutMs,
+                              &poll_reply, nullptr)) {
+          continue;
+        }
+        const std::string status =
+            detail::ExtractFlatJsonString(poll_reply, "status");
+        const std::string reason =
+            detail::ExtractFlatJsonString(poll_reply, "reason");
+        const std::string error =
+            detail::ExtractFlatJsonString(poll_reply, "error");
+        const uint64_t poll_cooldown = detail::ExtractFlatJsonUint64(
+            poll_reply, "cooldown_remaining_ms", 0);
+        const std::string detail_reason = !reason.empty() ? reason : error;
+
+        if (status == "pending") continue;
+        if (status == "accepted") {
+          state->Complete(Outcome::accepted, detail_reason, 0);
+          return;
+        }
+        if (status == "rejected") {
+          state->Complete(Outcome::rejected,
+                          detail_reason.empty() ? "pin_rejected" : detail_reason,
+                          poll_cooldown);
+          return;
+        }
+        state->Complete(Outcome::expired,
+                        detail_reason.empty() ? "pin_unlock_aborted"
+                                              : detail_reason,
+                        poll_cooldown);
+        return;
+      }
+
+      if (!state->cancelled.load(std::memory_order_acquire)) {
+        if (!ConsoleLocked()) {
+          state->Complete(Outcome::accepted, "", 0);
+        } else {
+          state->Complete(Outcome::expired, "pin_unlock_timeout", 0);
+        }
+      }
+    }).detach();
+
+    return request;
+  }
+
   ConsoleUser user;
   if (!user || !ValidKey(nonce) || !expected.pid || !ConsoleLocked() ||
+      !ProviderInstalled() ||
       AccountSid() != expected.sid || LogonProcess(WTSGetActiveConsoleSessionId()) != expected.pid ||
       (blank && (!expected.local_account || !LocalAccount(WTSGetActiveConsoleSessionId()))) ||
-      blank != utf8_password.empty() || utf8_password.size() > 1024 ||
-      utf8_password.find('\0') != std::string_view::npos) return {};
+      blank != utf8_secret.empty() || utf8_secret.size() > 1024 ||
+      utf8_secret.find('\0') != std::string_view::npos) return {};
   PasswordBuffer password;
   // An explicit blank is one encrypted UTF-16 NUL. A missing grant still has size zero.
-  const int length = blank ? 1 : MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8_password.data(),
-      static_cast<int>(utf8_password.size()), password.text.data(), CREDUI_MAX_PASSWORD_LENGTH);
+  const int length = blank ? 1 : MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8_secret.data(),
+      static_cast<int>(utf8_secret.size()), password.text.data(), CREDUI_MAX_PASSWORD_LENGTH);
   if (!length) return {};
   const DWORD bytes = length * sizeof(wchar_t);
   BYTE encrypted[sizeof(Grant::encrypted)]{};
@@ -234,6 +548,7 @@ std::shared_ptr<HostRequest> Request(const LockedConsole& expected, const std::s
     return {};
   }
   auto request = std::make_shared<HostRequest>();
+  request->mode = UnlockMode::password;
   auto& mapping = request->mapping;
   const auto& sid = expected.sid;
   const auto sddl = L"O:" + sid + L"D:P(A;;GA;;;SY)(A;;GA;;;" + sid + L")";
@@ -264,13 +579,33 @@ std::shared_ptr<HostRequest> Request(const LockedConsole& expected, const std::s
   return request;
 }
 
-Outcome Poll(const std::shared_ptr<HostRequest>& request) {
+PollResult PollDetailed(const std::shared_ptr<HostRequest>& request) {
+  if (!request) return {Outcome::expired, "invalid_request", 0};
+  if (request->mode == UnlockMode::pin) {
+    if (!request->pin_state) return {Outcome::expired, "invalid_pin_state", 0};
+    const Outcome current =
+        request->pin_state->outcome.load(std::memory_order_acquire);
+    if (current == Outcome::pending &&
+        GetTickCount64() - request->issued >= kPinRequestLifetimeMs) {
+      return {Outcome::expired, "pin_unlock_timeout", 0};
+    }
+    std::lock_guard<std::mutex> lock(request->pin_state->mutex);
+    return {current, request->pin_state->reason,
+            request->pin_state->cooldown_remaining_ms};
+  }
+  if (!request->mapping.grant) return {Outcome::expired, "invalid_grant", 0};
   const LONG phase = InterlockedCompareExchange(&request->mapping.grant->phase, preparing, preparing);
-  if (phase == completed) return Outcome::accepted;
-  if (phase == rejected) return Outcome::rejected;
+  if (phase == completed) return {Outcome::accepted, "", 0};
+  if (phase == rejected) return {Outcome::rejected, "password_rejected", 0};
   if (phase == cancelled || GetTickCount64() - request->issued >=
-      (phase == consumed ? 30000 : kRequestLifetimeMs)) return Outcome::expired;
-  return Outcome::pending;
+      (phase == consumed ? 30000 : kRequestLifetimeMs)) {
+    return {Outcome::expired, "password_expired", 0};
+  }
+  return {Outcome::pending, "", 0};
+}
+
+Outcome Poll(const std::shared_ptr<HostRequest>& request) {
+  return PollDetailed(request).outcome;
 }
 
 RequestInfo PendingRequest() {

@@ -6,6 +6,7 @@
 #include <winrt/Windows.Graphics.Capture.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <exception>
 #include <iostream>
 #include <optional>
@@ -537,6 +538,14 @@ int ScreenCapturerWgc::SetTargetWindowOnWorker(HWND hwnd) {
 bool ScreenCapturerWgc::GetWindowState(
     CrossDeskWgcWindowState* out_state) const {
   if (!out_state) return false;
+  const uint32_t caller_size = out_state->struct_size;
+  constexpr uint32_t kMinBaseSize = static_cast<uint32_t>(
+      offsetof(CrossDeskWgcWindowState, active) +
+      sizeof(CrossDeskWgcWindowState::active));
+  constexpr uint32_t kMinMaximizedSize = static_cast<uint32_t>(
+      offsetof(CrossDeskWgcWindowState, maximized) + sizeof(bool));
+  if (caller_size != 0 && caller_size < kMinBaseSize) return false;
+
   HWND hwnd = nullptr;
   CrossDeskWgcWindowState snapshot{};
   {
@@ -550,6 +559,7 @@ bool ScreenCapturerWgc::GetWindowState(
   const bool closed =
       window_closed_.load(std::memory_order_acquire) || !alive;
   const bool iconic = !closed && (IsIconic(hwnd) != FALSE);
+  const bool maximized = !closed && !iconic && (IsZoomed(hwnd) != FALSE);
   const bool active = !closed && !iconic && (GetForegroundWindow() == hwnd);
 
   if (!closed && !iconic) {
@@ -566,12 +576,28 @@ bool ScreenCapturerWgc::GetWindowState(
       snapshot.raw_height = raw.height;
     }
   }
-  snapshot.struct_size = static_cast<uint32_t>(sizeof(snapshot));
-  snapshot.hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
-  snapshot.closed = closed;
-  snapshot.minimized = iconic;
-  snapshot.active = active;
-  *out_state = snapshot;
+  const bool write_maximized = caller_size >= kMinMaximizedSize;
+  out_state->struct_size =
+      write_maximized
+          ? static_cast<uint32_t>(sizeof(CrossDeskWgcWindowState))
+          : (caller_size != 0 ? caller_size : kMinBaseSize);
+  out_state->hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
+  out_state->left = snapshot.left;
+  out_state->top = snapshot.top;
+  out_state->width = snapshot.width;
+  out_state->height = snapshot.height;
+  out_state->raw_left = snapshot.raw_left;
+  out_state->raw_top = snapshot.raw_top;
+  out_state->raw_width = snapshot.raw_width;
+  out_state->raw_height = snapshot.raw_height;
+  out_state->frame_width = snapshot.frame_width;
+  out_state->frame_height = snapshot.frame_height;
+  out_state->closed = closed;
+  out_state->minimized = iconic;
+  out_state->active = active;
+  if (write_maximized) {
+    out_state->maximized = maximized;
+  }
   return true;
 }
 
@@ -592,6 +618,7 @@ void ScreenCapturerWgc::RefreshWindowState(bool force_bounds_query,
   const bool closed =
       window_closed_.load(std::memory_order_acquire) || !alive;
   const bool iconic = !closed && (IsIconic(hwnd) != FALSE);
+  const bool maximized = !closed && !iconic && (IsZoomed(hwnd) != FALSE);
   const bool active = !closed && !iconic && (GetForegroundWindow() == hwnd);
 
   RemoteAppRect ext{};
@@ -607,6 +634,7 @@ void ScreenCapturerWgc::RefreshWindowState(bool force_bounds_query,
     window_state_.closed = closed;
     window_state_.minimized = iconic;
     window_state_.active = active;
+    window_state_.maximized = maximized;
     if (have_bounds) {
       window_state_.left = ext.left;
       window_state_.top = ext.top;
@@ -1313,6 +1341,7 @@ void ScreenCapturerWgc::OnWindowClosed(int id) {
     window_state_.closed = true;
     window_state_.minimized = false;
     window_state_.active = false;
+    window_state_.maximized = false;
   }
   FrameAvailable();
   if (first_close && on_data_) {

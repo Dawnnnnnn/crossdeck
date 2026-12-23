@@ -337,6 +337,10 @@ void SessionDeviceManager::Initialize() {
       static_cast<KeyboardCapturer *>(device_controller_factory_->Create(
           DeviceControllerFactory::Device::Keyboard));
   if (keyboard_capturer_) {
+    keyboard_capturer_->SetLocalImeEnabled(
+        local_ime_enabled_.load(std::memory_order_relaxed));
+    keyboard_capturer_->SetLocalImeComposing(
+        local_ime_composing_.load(std::memory_order_relaxed));
     keyboard_capturer_->SetTextCallback([this](std::string text) {
       if (captured_keyboard_inputs_.PushText(std::move(text)) && keyboard_wakeup_)
         keyboard_wakeup_();
@@ -972,6 +976,10 @@ int SessionDeviceManager::StartKeyboardCapturer() {
     return 0;
   }
 
+  keyboard_capturer_->SetLocalImeEnabled(
+      local_ime_enabled_.load(std::memory_order_relaxed));
+  keyboard_capturer_->SetLocalImeComposing(
+      local_ime_composing_.load(std::memory_order_relaxed));
   keyboard_capturer_->SetLocalFullscreenCallback([](void* context) {
     static_cast<SessionDeviceManager*>(context)->RequestFullscreenToggle();
   });
@@ -1012,7 +1020,11 @@ int SessionDeviceManager::StopKeyboardCapturer() {
   owner_.keyboard_.SetMacRelayTarget({});
   DrainCapturedKeyboardInput();
 #endif
-  if (keyboard_capturer_) keyboard_capturer_->Unhook();
+  local_ime_composing_.store(false, std::memory_order_relaxed);
+  if (keyboard_capturer_) {
+    keyboard_capturer_->SetLocalImeComposing(false);
+    keyboard_capturer_->Unhook();
+  }
   // A shortcut queued by the previous window must not toggle its successor.
   fullscreen_toggles_.store(0);
   captured_keyboard_inputs_.Clear();
@@ -1719,6 +1731,25 @@ void SessionDeviceManager::DrainCapturedKeyboardInput() {
 
 bool SessionDeviceManager::SupportsTextInput() const {
   return keyboard_capturer_ && keyboard_capturer_->SupportsTextInput();
+}
+
+void SessionDeviceManager::SetLocalImeEnabled(bool enabled) {
+  local_ime_enabled_.store(enabled, std::memory_order_relaxed);
+  if (!enabled) {
+    local_ime_composing_.store(false, std::memory_order_relaxed);
+  }
+  if (keyboard_capturer_) {
+    keyboard_capturer_->SetLocalImeEnabled(enabled);
+  }
+}
+
+void SessionDeviceManager::SetLocalImeComposing(bool composing) {
+  const bool effective =
+      composing && local_ime_enabled_.load(std::memory_order_relaxed);
+  local_ime_composing_.store(effective, std::memory_order_relaxed);
+  if (keyboard_capturer_) {
+    keyboard_capturer_->SetLocalImeComposing(effective);
+  }
 }
 
 bool SessionDeviceManager::SendTextCommand(const std::string& text,

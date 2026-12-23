@@ -51,6 +51,7 @@ struct X11WindowState {
   bool closed = false;
   bool minimized = false;
   bool active = false;
+  bool maximized = false;
 };
 
 class ScreenCapturerX11 : public ScreenCapturer {
@@ -92,6 +93,7 @@ class ScreenCapturerX11 : public ScreenCapturer {
                               RemoteAppWindowInfo* out_info);
   static bool ActivateWindow(uint64_t window_id);
   static bool RestoreWindow(uint64_t window_id);
+  static bool MaximizeWindow(uint64_t window_id);
   static bool CloseWindow(uint64_t window_id);
 
  private:

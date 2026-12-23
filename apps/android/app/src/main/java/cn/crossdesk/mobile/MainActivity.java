@@ -864,14 +864,38 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         fields.addView(text(RecentConnections.displayName(item) + " · " + id, 13, false));
         ui.gap(fields, 12);
         String itemPlatform = item.optString("platform");
+        boolean allowPinMode = lock && (itemPlatform.isEmpty() || "unknown".equals(itemPlatform)
+                || "windows".equals(itemPlatform));
+        final String[] selectedMode = {RecentConnections.UNLOCK_MODE_PASSWORD};
         String lockHint = "macos".equals(itemPlatform) ? L10n.tr("macOS 账号密码")
                 : "linux".equals(itemPlatform) ? L10n.tr("Linux 账号密码")
                 : L10n.tr("Windows 账号密码");
         EditText password = field(lock ? lockHint : L10n.tr("访问密码"),
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         password.setSaveEnabled(false);
-        fields.addView(password, ui.size(-1, 48));
         CheckBox blank = blankAccountOption(password);
+        if (allowPinMode) {
+            String[] modeLabels = {
+                    "Windows Hello PIN",
+                    L10n.tr("Windows 账号密码")
+            };
+            SegmentedControl modePicker = segments(modeLabels, 1, true, index -> {
+                boolean pinSelected = index == 0;
+                selectedMode[0] = pinSelected
+                        ? RecentConnections.UNLOCK_MODE_PIN
+                        : RecentConnections.UNLOCK_MODE_PASSWORD;
+                password.setHint(pinSelected ? "Windows Hello PIN" : L10n.tr("Windows 账号密码"));
+                if (pinSelected) {
+                    blank.setChecked(false);
+                    blank.setVisibility(View.GONE);
+                } else {
+                    blank.setVisibility("windows".equals(itemPlatform) ? View.VISIBLE : View.GONE);
+                }
+            });
+            fields.addView(modePicker);
+            ui.gap(fields, 10);
+        }
+        fields.addView(password, ui.size(-1, 48));
         if (lock && "windows".equals(itemPlatform)) fields.addView(blank);
         ui.gap(fields, 8);
         String hint = lock ? (item.optBoolean("remember") ? L10n.tr("保存在本机，供解锁此设备上的账号时使用。")
@@ -890,7 +914,9 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         dialog.show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
             if (!server.equals(serverKey())) { dialog.dismiss(); return; }
-            String error = history.editPassword(server, id, lock, password.getText().toString(), blank.isChecked());
+            boolean isPinMode = allowPinMode && RecentConnections.UNLOCK_MODE_PIN.equals(selectedMode[0]);
+            String error = history.editPassword(server, id, lock, password.getText().toString(),
+                    !isPinMode && blank.isChecked(), selectedMode[0]);
             if (!error.isEmpty()) { toast(error); return; }
             dialog.dismiss();
             renderRecentConnections();
@@ -1898,16 +1924,53 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         picture.addView(segments(RemoteVideoSettings.preferences(),preference,true,index->defaults.edit().putInt("videoPreference",index).apply()));
         ui.gap(picture, 12);
         picture.addView(text(L10n.tr("画面质量"), 14, false));
+        ui.gap(picture, 6);
         RemoteVideoSettings videoDefaults = loadVideoDefaults(defaults);
-        String[] qualities = {L10n.tr("低"), L10n.tr("中"), L10n.tr("高")};
-        int recommended = videoDefaults.recommendedQuality;
-        qualities[recommended] = L10n.format("{0}（推荐）", qualities[recommended]);
-        SegmentedControl qualityPicker = segments(qualities, videoDefaults.selection.quality, true,
-                index -> defaults.edit().putInt(RemoteVideoSettings.DEFAULT_QUALITY, index).apply());
-        TextView recommendedChoice = (TextView) qualityPicker.getChildAt(recommended);
-        recommendedChoice.setSingleLine(false);
-        recommendedChoice.setMaxLines(2);
-        picture.addView(qualityPicker);
+        String[] qualities = RemoteVideoSettings.qualityLabels();
+        final int[] selectedQuality = {videoDefaults.selection.quality};
+        TextView[] qualityPills = new TextView[qualities.length];
+        Runnable refreshQualityPills = () -> {
+            for (int i = 0; i < qualityPills.length; i++) {
+                boolean isSelected = i == selectedQuality[0];
+                qualityPills[i].setSelected(isSelected);
+                qualityPills[i].setBackground(ui.background(
+                        isSelected ? ui.primaryFill : (ui.dark ? ui.control : 0xFFF0F0F2), 10));
+                qualityPills[i].setTextColor(isSelected ? Color.WHITE : ui.ink);
+            }
+        };
+        LinearLayout qualityRow1 = row();
+        LinearLayout qualityRow2 = row();
+        for (int i = 0; i < qualities.length; i++) {
+            final int tier = i;
+            TextView pill = ui.action(qualities[i], ui.ink, () -> {
+                selectedQuality[0] = tier;
+                defaults.edit().putInt(RemoteVideoSettings.DEFAULT_QUALITY, tier).apply();
+                refreshQualityPills.run();
+            });
+            pill.setTextSize(13);
+            pill.setSingleLine();
+            pill.setAutoSizeTextTypeUniformWithConfiguration(10, 13, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+            pill.setMinHeight(dp(36));
+            pill.setPadding(dp(8), 0, dp(8), 0);
+            pill.setContentDescription(L10n.tr("画面质量") + "，" + qualities[i]);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(36), 1);
+            if (i < 3) {
+                if (i > 0) lp.leftMargin = dp(6);
+                qualityRow1.addView(pill, lp);
+            } else {
+                if (i > 3) lp.leftMargin = dp(6);
+                qualityRow2.addView(pill, lp);
+            }
+            qualityPills[i] = pill;
+        }
+        refreshQualityPills.run();
+        picture.addView(qualityRow1);
+        ui.gap(picture, 6);
+        picture.addView(qualityRow2);
+        ui.gap(picture, 6);
+        TextView qualityHint = text(RemoteVideoSettings.settingsQualityHint(), 12, false);
+        qualityHint.setTextColor(ui.secondary);
+        picture.addView(qualityHint);
         ui.gap(picture, 12);
         picture.addView(text(L10n.tr("画面采集帧率"), 14, false));
         List<Integer> rates = Arrays.asList(30, 60, 120, 144);
@@ -2908,8 +2971,12 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     }
     private void updateVideoSettings(RemoteVideoSettings.Values value, int saveFields){
         if(!ready||session==null||!hasNetworkConsent())return;
+        boolean legacyNegotiated = videoSettings.isLegacyQualityHost()
+                && value.quality > RemoteVideoSettings.LEGACY_MAX_QUALITY;
         long request=videoSettings.begin(value, saveFields);if(request<0)return;
-        cancelVideoSettingsTimeout();if(controls!=null)controls.videoSettings(videoSettings);session.videoSettings(value,request);
+        if (legacyNegotiated) toast(RemoteVideoSettings.legacyQualityNegotiatedToast());
+        cancelVideoSettingsTimeout();if(controls!=null)controls.videoSettings(videoSettings);
+        session.videoSettings(videoSettings.lastRequested,request);
         videoSettingsTimeout=()->{videoSettings.expire(request);if(controls!=null)controls.videoSettings(videoSettings);};mainHandler.postDelayed(videoSettingsTimeout,5000);
     }
     @Override public void cursorChanged(int shape, RemoteCursorBitmap bitmap, boolean positionUpdate) {
@@ -2983,7 +3050,11 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             syncKeyboardCapture();
             if(video!=null)video.refreshCursorVisibility();
             if(controls!=null)controls.refreshTouchCapability();
-            boolean wasSupported=videoSettings.supported;videoSettings.setSupported(info.optBoolean("supports_video_settings", false), info.optBoolean("supports_high_frame_rate", false));
+            boolean wasSupported=videoSettings.supported;
+            videoSettings.setSupported(
+                    info.optBoolean("supports_video_settings", false),
+                    info.optBoolean("supports_high_frame_rate", false),
+                    info.optBoolean("supports_extended_video_quality", false));
             if(!videoSettings.supported)cancelVideoSettingsTimeout();
             if(controls!=null)controls.videoSettings(videoSettings);
             if (session.isRemoteUpdateOnly()) {
@@ -3067,44 +3138,152 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         boolean isMac = "macos".equals(unlockPlatform);
         boolean isLinux = "linux".equals(unlockPlatform);
         boolean isWindows = !isMac && !isLinux;
+        boolean pinSupported = isWindows && current.unlockPinSupported();
+        boolean passwordSupported = !isWindows || current.unlockPasswordSupported();
+        String initialMode;
+        if (isWindows && current.hasPinUnlockDraft() && pinSupported) {
+            initialMode = RecentConnections.UNLOCK_MODE_PIN;
+        } else if (current.hasUnlockDraft()) {
+            initialMode = RecentConnections.UNLOCK_MODE_PASSWORD;
+        } else if (isWindows && RecentConnections.UNLOCK_MODE_PIN.equals(current.unlockDefaultMode()) && pinSupported) {
+            initialMode = RecentConnections.UNLOCK_MODE_PIN;
+        } else {
+            initialMode = RecentConnections.UNLOCK_MODE_PASSWORD;
+        }
+        final String[] selectedMode = {initialMode};
+        final SegmentedControl[] modePickerRef = {null};
         String passwordHint = isMac ? L10n.tr("macOS 账号密码")
                 : isLinux ? L10n.tr("Linux 账号密码")
-                : L10n.tr("Windows 账号密码");
+                : (RecentConnections.UNLOCK_MODE_PIN.equals(initialMode)
+                        ? "Windows Hello PIN"
+                        : L10n.tr("Windows 账号密码"));
         String dialogTitle = isMac ? L10n.tr("远端 macOS 已锁屏")
                 : isLinux ? L10n.tr("远端 Linux 已锁屏")
                 : L10n.tr("远端 Windows 已锁屏");
         String draftPrompt = isMac ? L10n.tr("确认使用已填写的密码解锁此 macOS 账号")
                 : isLinux ? L10n.tr("确认使用已填写的密码解锁此 Linux 账号")
-                : L10n.tr("确认使用已填写的密码解锁此 Windows 账号");
+                : (current.hasPinUnlockDraft()
+                        ? RemoteExtendedDisplay.bi("确认使用已填写的 Windows Hello PIN 解锁此账号",
+                                "Confirm unlocking this Windows account with the saved PIN")
+                        : L10n.tr("确认使用已填写的密码解锁此 Windows 账号"));
         LinearLayout content = column();
         content.setPadding(dp(24), dp(12), dp(24), dp(4));
         EditText password = field(passwordHint,
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         password.setSaveEnabled(false);
         password.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-        content.addView(password, ui.size(-1, 48));
         CheckBox blank = blankAccountOption(password);
-        if (isWindows && current.unlockAllowsBlank) content.addView(blank);
-        blank.setChecked(isWindows && current.hasBlankUnlockDraft());
+        TextView modeNotice = text("", 12, false);
+        modeNotice.setPadding(0, dp(6), 0, dp(4));
+        modeNotice.setVisibility(View.GONE);
         CheckBox useDraft = new CheckBox(this);
-        if (current.hasUnlockDraft() && !current.hasBlankUnlockDraft()) {
+        boolean hasTextDraft = current.hasUnlockDraft() && !current.hasBlankUnlockDraft();
+        Runnable updateUnlockModeUi = () -> {
+            boolean pinMode = isWindows && RecentConnections.UNLOCK_MODE_PIN.equals(selectedMode[0]);
+            boolean draftActive = hasTextDraft && useDraft.isChecked();
+            long remainingCooldownMs = isWindows ? current.unlockCooldownRemainingMs() : 0L;
+            password.setHint(isMac ? L10n.tr("macOS 账号密码")
+                    : isLinux ? L10n.tr("Linux 账号密码")
+                    : (pinMode ? "Windows Hello PIN" : L10n.tr("Windows 账号密码")));
+            password.setVisibility(draftActive ? View.GONE : View.VISIBLE);
+            if (isWindows && current.unlockAllowsBlank && !pinMode && !draftActive) {
+                blank.setVisibility(View.VISIBLE);
+            } else {
+                if (pinMode || draftActive) blank.setChecked(false);
+                blank.setVisibility(View.GONE);
+            }
+            if (!isWindows) {
+                modeNotice.setVisibility(View.GONE);
+                return;
+            }
+            String notice = "";
+            int color = ui.secondary;
+            if (pinMode && !pinSupported) {
+                notice = RemoteExtendedDisplay.bi(
+                        "当前宿主机版本或服务不支持远程输入 Windows Hello PIN，请改用账号密码或在远端界面手动解锁。",
+                        "This host does not support remote Windows Hello PIN unlock. Use account password or unlock directly on the remote screen.");
+                color = ui.warning;
+            } else if (pinMode && remainingCooldownMs > 0L) {
+                int seconds = NativeSession.cooldownSeconds(remainingCooldownMs);
+                notice = RemoteExtendedDisplay.biFormat(
+                        "PIN 验证冷却中，请 {0} 秒后重试，或切换为 Windows 账号密码解锁。",
+                        "PIN verification is in cooldown. Retry in {0}s, or switch to Windows account password.",
+                        seconds);
+                color = ui.warning;
+            } else if (!pinMode && !passwordSupported && pinSupported) {
+                notice = RemoteExtendedDisplay.bi(
+                        "检测到远端默认使用 Windows Hello PIN（账号密码可能不可用），建议切换为 PIN 模式。",
+                        "Remote host defaults to Windows Hello PIN (password unlock may be unavailable). Switching to PIN mode is recommended.");
+            } else if (!pinMode && !pinSupported) {
+                notice = RemoteExtendedDisplay.bi(
+                        "当前宿主机仅支持账号密码自动解锁；如需使用 PIN，请升级宿主机或在远端界面手动输入。",
+                        "This host supports password auto-unlock only. Upgrade the host for PIN unlock or enter PIN on the remote screen.");
+            } else if (pinMode) {
+                notice = RemoteExtendedDisplay.bi(
+                        "通过加密通道输入 Windows Hello PIN，失败时自动触发冷却保护防止锁号。",
+                        "Submits Windows Hello PIN over an encrypted channel with cooldown protection against lockout.");
+            }
+            modeNotice.setText(notice);
+            modeNotice.setTextColor(color);
+            modeNotice.setVisibility(notice.isEmpty() ? View.GONE : View.VISIBLE);
+        };
+        if (isWindows) {
+            String[] modeLabels = {
+                    "Windows Hello PIN",
+                    L10n.tr("Windows 账号密码")
+            };
+            SegmentedControl modePicker = segments(modeLabels,
+                    RecentConnections.UNLOCK_MODE_PIN.equals(initialMode) ? 0 : 1,
+                    true, index -> {
+                        selectedMode[0] = index == 0
+                                ? RecentConnections.UNLOCK_MODE_PIN
+                                : RecentConnections.UNLOCK_MODE_PASSWORD;
+                        if (hasTextDraft && useDraft.isChecked()
+                                && !selectedMode[0].equals(current.unlockDraftMode())) {
+                            useDraft.setChecked(false);
+                        }
+                        updateUnlockModeUi.run();
+                    });
+            modePickerRef[0] = modePicker;
+            content.addView(modePicker);
+            ui.gap(content, 10);
+        }
+        if (hasTextDraft) {
             useDraft.setText(draftPrompt);
             useDraft.setOnCheckedChangeListener((button, checked) -> {
-                if (checked) { blank.setChecked(false); password.setText(""); }
-                password.setVisibility(checked ? View.GONE : View.VISIBLE);
-                blank.setVisibility(checked ? View.GONE : View.VISIBLE);
+                if (checked) {
+                    blank.setChecked(false);
+                    password.setText("");
+                    if (isWindows) {
+                        selectedMode[0] = current.unlockDraftMode();
+                        if (modePickerRef[0] != null) {
+                            modePickerRef[0].setSelection(
+                                    RecentConnections.UNLOCK_MODE_PIN.equals(selectedMode[0]) ? 0 : 1);
+                        }
+                    }
+                }
+                updateUnlockModeUi.run();
             });
             useDraft.setChecked(true);
-            content.addView(useDraft, 0);
+            content.addView(useDraft);
+            ui.gap(content, 4);
         }
+        content.addView(password, ui.size(-1, 48));
+        if (isWindows && current.unlockAllowsBlank) content.addView(blank);
+        blank.setChecked(isWindows && current.hasBlankUnlockDraft());
+        content.addView(modeNotice);
         CheckBox remember = new CheckBox(this);
         remember.setText(L10n.tr("下次直接登录"));
         remember.setChecked(current.hasUnlockDraft());
         content.addView(remember);
         content.addView(text(L10n.tr("保存在本机，供解锁此设备上的账号时使用。"), 12, false));
         if (isWindows) {
-            content.addView(ui.action(L10n.tr("在 Windows 登录界面使用 PIN"), ui.blue, this::dismissWindowsUnlock));
+            String manualAction = pinSupported
+                    ? RemoteExtendedDisplay.bi("关闭并在远端登录界面手动解锁", "Dismiss and unlock on remote screen")
+                    : L10n.tr("在 Windows 登录界面使用 PIN");
+            content.addView(ui.action(manualAction, ui.blue, this::dismissWindowsUnlock));
         }
+        updateUnlockModeUi.run();
         ScrollView scroll = new ScrollView(this);
         scroll.addView(content);
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle(dialogTitle)
@@ -3121,9 +3300,27 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         if (dialog.getWindow() != null) dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         dialog.show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(button -> {
+            boolean pinMode = isWindows && RecentConnections.UNLOCK_MODE_PIN.equals(selectedMode[0]);
+            if (pinMode && !pinSupported) {
+                toast(RemoteExtendedDisplay.bi(
+                        "当前宿主机不支持远程输入 Windows Hello PIN，请改用账号密码。",
+                        "This host does not support remote Windows Hello PIN unlock. Please use account password."));
+                return;
+            }
+            long remainingCooldownMs = isWindows ? current.unlockCooldownRemainingMs() : 0L;
+            if (pinMode && remainingCooldownMs > 0L) {
+                int seconds = NativeSession.cooldownSeconds(remainingCooldownMs);
+                toast(RemoteExtendedDisplay.biFormat(
+                        "PIN 验证冷却中，请 {0} 秒后重试。",
+                        "PIN verification is in cooldown. Retry in {0}s.",
+                        seconds));
+                updateUnlockModeUi.run();
+                return;
+            }
             if (current == session && current.confirmWindowsUnlock(password.getText().toString(),
-                    isWindows && blank.isChecked(), remember.isChecked(), useDraft.isChecked())) dialog.dismiss();
-            else toast(RecentConnections.unlockSubmitError(unlockPlatform));
+                    isWindows && !pinMode && blank.isChecked(), remember.isChecked(),
+                    useDraft.isChecked(), selectedMode[0])) dialog.dismiss();
+            else toast(RecentConnections.unlockSubmitError(unlockPlatform, selectedMode[0]));
         });
     }
 

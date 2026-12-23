@@ -20,6 +20,7 @@
 
 #include "privacy_uiaccess_launcher.h"
 #include "unattended_policy.h"
+#include "../unlock/windows_unlock.h"
 
 namespace crossdesk {
 
@@ -100,6 +101,11 @@ class CrossDeskServiceHost {
                                           bool relative);
   std::string SendSecureDesktopTextInput(DWORD client_session_id,
                                          const std::string& text);
+  std::string HandleUnlockProviderInfo(DWORD client_session_id);
+  std::string HandlePinUnlockStart(const std::string& payload,
+                                   DWORD client_session_id);
+  std::string HandlePinUnlockStatus(const std::string& job_id_str);
+  void StopPinUnlockWorker();
   void ReapServiceUpdateProcessLocked();
   std::string HandleTriggerOfficialUpdate(const std::string& mirror_arg,
                                           DWORD client_session_id,
@@ -213,6 +219,14 @@ class CrossDeskServiceHost {
   ULONGLONG service_update_last_trigger_tick_ = 0;
   std::wstring service_update_job_dir_;
 
+  std::mutex pin_unlock_mutex_;
+  std::thread pin_unlock_worker_;
+  windows_unlock::PinUnlockFailureBackoff pin_unlock_backoff_;
+  uint64_t pin_unlock_job_id_ = 0;
+  bool pin_unlock_busy_ = false;
+  std::string pin_unlock_status_;
+  std::string pin_unlock_reason_;
+
   static CrossDeskServiceHost* instance_;
 };
 
@@ -255,6 +269,7 @@ std::string SendCrossDeskSecureDesktopMouseInput(int x, int y, int wheel,
                                                  DWORD timeout_ms = 1000);
 std::string SendCrossDeskSecureDesktopTextInput(const std::string& text,
                                                 DWORD timeout_ms = 1000);
+std::string QueryCrossDeskUnlockProviderInfo(DWORD timeout_ms = 500);
 
 }  // namespace crossdesk
 

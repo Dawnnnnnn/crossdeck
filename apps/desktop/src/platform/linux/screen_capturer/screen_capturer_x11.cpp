@@ -36,6 +36,8 @@ struct X11EwmhAtoms {
   Atom net_wm_pid = None;
   Atom net_wm_state = None;
   Atom net_wm_state_hidden = None;
+  Atom net_wm_state_maximized_horz = None;
+  Atom net_wm_state_maximized_vert = None;
   Atom net_wm_state_above = None;
   Atom net_wm_state_skip_taskbar = None;
   Atom net_wm_window_type = None;
@@ -61,6 +63,10 @@ struct X11EwmhAtoms {
     net_wm_pid = XInternAtom(dpy, "_NET_WM_PID", False);
     net_wm_state = XInternAtom(dpy, "_NET_WM_STATE", False);
     net_wm_state_hidden = XInternAtom(dpy, "_NET_WM_STATE_HIDDEN", False);
+    net_wm_state_maximized_horz =
+        XInternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_HORZ", False);
+    net_wm_state_maximized_vert =
+        XInternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_VERT", False);
     net_wm_state_above = XInternAtom(dpy, "_NET_WM_STATE_ABOVE", False);
     net_wm_state_skip_taskbar =
         XInternAtom(dpy, "_NET_WM_STATE_SKIP_TASKBAR", False);
@@ -146,6 +152,12 @@ std::vector<Atom> ReadAtomListProperty(Display* dpy, Window win, Atom prop) {
 bool HasAtom(const std::vector<Atom>& atoms, Atom target) {
   return target != None &&
          std::find(atoms.begin(), atoms.end(), target) != atoms.end();
+}
+
+bool IsX11WindowMaximized(const std::vector<Atom>& states,
+                          const X11EwmhAtoms& atoms) {
+  return HasAtom(states, atoms.net_wm_state_maximized_horz) &&
+         HasAtom(states, atoms.net_wm_state_maximized_vert);
 }
 
 std::vector<Window> ReadWindowListProperty(Display* dpy, Window win,
@@ -347,6 +359,7 @@ bool QueryX11WindowEntry(Display* dpy, Window root, Window win,
   const auto states = ReadAtomListProperty(dpy, win, atoms.net_wm_state);
   const bool hidden = HasAtom(states, atoms.net_wm_state_hidden) ||
                       attr.map_state != IsViewable;
+  const bool maximized = !hidden && IsX11WindowMaximized(states, atoms);
   const bool topmost = HasAtom(states, atoms.net_wm_state_above);
 
   int left = rx;
@@ -382,6 +395,7 @@ bool QueryX11WindowEntry(Display* dpy, Window root, Window win,
   info.minimized = hidden;
   info.active = (!hidden && active_win != None && win == active_win);
   info.topmost = topmost;
+  info.maximized = maximized;
   if (!ValidateRemoteAppWindowInfo(info)) return false;
   *out_info = std::move(info);
   return true;
@@ -707,7 +721,50 @@ bool ScreenCapturerX11::ActivateWindow(uint64_t window_id) {
 }
 
 bool ScreenCapturerX11::RestoreWindow(uint64_t window_id) {
+  if (window_id == 0) return false;
+  ScopedX11Display conn;
+  if (!conn.display) return false;
+
+  const X11EwmhAtoms atoms(conn.display);
+  const Window target = static_cast<Window>(window_id);
+  ScopedX11ErrorTrap trap(conn.display);
+  if (atoms.net_wm_state != None &&
+      (atoms.net_wm_state_maximized_horz != None ||
+       atoms.net_wm_state_maximized_vert != None)) {
+    SendRootClientMessage(
+        conn.display, conn.root, target, atoms.net_wm_state, 0,
+        static_cast<long>(atoms.net_wm_state_maximized_horz),
+        static_cast<long>(atoms.net_wm_state_maximized_vert), 2, 0);
+    XFlush(conn.display);
+  }
+  (void)trap.SyncAndGetError();
   return ActivateWindow(window_id);
+}
+
+bool ScreenCapturerX11::MaximizeWindow(uint64_t window_id) {
+  if (window_id == 0) return false;
+  ScopedX11Display conn;
+  if (!conn.display) return false;
+
+  const X11EwmhAtoms atoms(conn.display);
+  if (atoms.net_wm_state == None ||
+      atoms.net_wm_state_maximized_horz == None ||
+      atoms.net_wm_state_maximized_vert == None) {
+    return false;
+  }
+  const Window target = static_cast<Window>(window_id);
+  ScopedX11ErrorTrap trap(conn.display);
+  if (atoms.net_wm_state_hidden != None) {
+    SendRootClientMessage(conn.display, conn.root, target, atoms.net_wm_state,
+                          0, static_cast<long>(atoms.net_wm_state_hidden), 0, 2,
+                          0);
+  }
+  const bool sent = SendRootClientMessage(
+      conn.display, conn.root, target, atoms.net_wm_state, 1,
+      static_cast<long>(atoms.net_wm_state_maximized_horz),
+      static_cast<long>(atoms.net_wm_state_maximized_vert), 2, 0);
+  XFlush(conn.display);
+  return sent && trap.SyncAndGetError() == 0;
 }
 
 bool ScreenCapturerX11::CloseWindow(uint64_t window_id) {
@@ -757,6 +814,7 @@ bool ScreenCapturerX11::UpdateTargetWindowRect(uint64_t target_id) {
         window_state_.closed = true;
         window_state_.minimized = false;
         window_state_.active = false;
+        window_state_.maximized = false;
         window_state_.frame_width = 0;
         window_state_.frame_height = 0;
         if (!window_closed_notified_) {
@@ -776,13 +834,17 @@ bool ScreenCapturerX11::UpdateTargetWindowRect(uint64_t target_id) {
   }
   const X11EwmhAtoms& atoms = *ewmh_atoms_;
   bool hidden = (win_attr.map_state != IsViewable);
+  bool maximized = false;
   if (!hidden) {
     ScopedX11ErrorTrap trap(display_);
     const auto states =
         ReadAtomListProperty(display_, target_win, atoms.net_wm_state);
-    if (trap.SyncAndGetError() == 0 &&
-        HasAtom(states, atoms.net_wm_state_hidden)) {
-      hidden = true;
+    if (trap.SyncAndGetError() == 0) {
+      if (HasAtom(states, atoms.net_wm_state_hidden)) {
+        hidden = true;
+      } else {
+        maximized = IsX11WindowMaximized(states, atoms);
+      }
     }
   }
 
@@ -819,6 +881,7 @@ bool ScreenCapturerX11::UpdateTargetWindowRect(uint64_t target_id) {
       window_state_.closed = false;
       window_state_.minimized = true;
       window_state_.active = false;
+      window_state_.maximized = false;
       window_state_.frame_width = 0;
       window_state_.frame_height = 0;
       if (refresh_meta) {
@@ -845,6 +908,7 @@ bool ScreenCapturerX11::UpdateTargetWindowRect(uint64_t target_id) {
       window_state_.window_id = target_id;
       window_state_.closed = false;
       window_state_.minimized = false;
+      window_state_.maximized = maximized;
       window_state_.left = ClampX11Coord(cl);
       window_state_.top = ClampX11Coord(ct);
       window_state_.width = ClampX11Dimension(vis_w);

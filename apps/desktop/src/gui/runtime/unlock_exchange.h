@@ -12,6 +12,7 @@
 #include <openssl/evp.h>
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -27,8 +28,15 @@ using Clock = std::chrono::steady_clock;
 struct Offer {
   std::string nonce, host_key, recipient, account;
   bool allow_blank = false;
+  // Optional Windows Hello PIN dual-track capabilities advertised by the host.
+  // Defaults preserve full backward compatibility with legacy hosts.
+  std::string default_mode = kPasswordMode;
+  bool password_supported = true;
+  bool pin_supported = false;
+  uint64_t cooldown_remaining_ms = 0;
   bool IsLinux() const { return account.compare(0, 6, "linux:") == 0; }
   bool IsMacos() const { return account.compare(0, 6, "macos:") == 0; }
+  bool IsWindows() const { return !IsLinux() && !IsMacos(); }
   bool ValidAccount() const;
   std::string Receipt(const std::string& outcome) const;
   const char* MessageType() const {
@@ -53,9 +61,13 @@ struct Viewer {
   std::string expected_nonce, route, target;
   std::shared_ptr<Password> to_save;
   bool submitted_blank = false;
+  std::string submitted_mode = kPasswordMode;
   std::shared_ptr<SavedPassword> saved;
   Clock::time_point deadline{};
   std::string notice;
+  std::string result_reason;
+  uint64_t cooldown_remaining_ms = 0;
+  Clock::time_point cooldown_received_at{};
 };
 }  // namespace crossdesk::unlock
 

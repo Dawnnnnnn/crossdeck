@@ -1,4 +1,7 @@
 #include <Windows.h>
+#include <TlHelp32.h>
+#include <objbase.h>
+#include <UIAutomation.h>
 #include <WtsApi32.h>
 #include <libyuv.h>
 #include <sddl.h>
@@ -15,6 +18,7 @@
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -46,6 +50,7 @@
 #include "cursor_draw.h"
 #include "windows_keyboard_input.h"
 #include "windows_text_input.h"
+#include "../unlock/windows_unlock.h"
 #include "../windows_thread_dpi.h"
 #include "../privacy/privacy_uiaccess_overlay.h"
 
@@ -1287,6 +1292,480 @@ InputInjectionResult InjectTextInput(
   return BuildInputSuccess(std::move(desktop_switch));
 }
 
+struct ScopedZeroPinString {
+  std::string value;
+  void Zero() {
+    if (!value.empty()) {
+      SecureZeroMemory(value.data(), value.size());
+      value.clear();
+    }
+  }
+  ~ScopedZeroPinString() { Zero(); }
+};
+
+struct ScopedZeroPinWString {
+  std::wstring value;
+  void Zero() {
+    if (!value.empty()) {
+      SecureZeroMemory(value.data(), value.size() * sizeof(wchar_t));
+      value.clear();
+    }
+  }
+  ~ScopedZeroPinWString() { Zero(); }
+};
+
+template <typename T>
+struct ScopedComPtr {
+  T* ptr = nullptr;
+  ~ScopedComPtr() {
+    if (ptr != nullptr) ptr->Release();
+  }
+  ScopedComPtr() = default;
+  ScopedComPtr(const ScopedComPtr&) = delete;
+  ScopedComPtr& operator=(const ScopedComPtr&) = delete;
+};
+
+DWORD FindLogonUiPidInSession(DWORD session_id) {
+  if (session_id == 0xFFFFFFFF) return 0;
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) return 0;
+
+  PROCESSENTRY32W entry{};
+  entry.dwSize = sizeof(entry);
+  DWORD found_pid = 0;
+  for (BOOL more = Process32FirstW(snapshot, &entry); more;
+       more = Process32NextW(snapshot, &entry)) {
+    if (_wcsicmp(entry.szExeFile, L"LogonUI.exe") != 0) continue;
+    DWORD pid_session = 0xFFFFFFFF;
+    if (ProcessIdToSessionId(entry.th32ProcessID, &pid_session) &&
+        pid_session == session_id) {
+      found_pid = entry.th32ProcessID;
+      break;
+    }
+  }
+  CloseHandle(snapshot);
+  return found_pid;
+}
+
+bool IsPidLogonUiInSession(DWORD pid, DWORD session_id,
+                           DWORD expected_logon_pid) {
+  if (pid == 0 || session_id == 0xFFFFFFFF) return false;
+  if (expected_logon_pid != 0 && pid != expected_logon_pid) return false;
+  DWORD pid_session = 0xFFFFFFFF;
+  if (!ProcessIdToSessionId(pid, &pid_session) || pid_session != session_id) {
+    return false;
+  }
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (process == nullptr) return false;
+  std::wstring path(32768, L'\0');
+  DWORD size = static_cast<DWORD>(path.size());
+  const BOOL queried =
+      QueryFullProcessImageNameW(process, 0, path.data(), &size);
+  CloseHandle(process);
+  if (!queried || size == 0) return false;
+  path.resize(size);
+  const std::wstring filename = std::filesystem::path(path).filename().wstring();
+  return _wcsicmp(filename.c_str(), L"LogonUI.exe") == 0;
+}
+
+bool SendVkTap(WORD vk) {
+  INPUT inputs[2]{};
+  inputs[0].type = INPUT_KEYBOARD;
+  inputs[0].ki.wVk = vk;
+  inputs[0].ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+  inputs[0].ki.dwExtraInfo =
+      static_cast<ULONG_PTR>(crossdesk::kInjectedKeyboardInputMarker);
+  inputs[1] = inputs[0];
+  inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+  return SendInput(2, inputs, sizeof(INPUT)) == 2;
+}
+
+bool SendCtrlA() {
+  INPUT inputs[4]{};
+  inputs[0].type = INPUT_KEYBOARD;
+  inputs[0].ki.wVk = VK_CONTROL;
+  inputs[0].ki.wScan =
+      static_cast<WORD>(MapVirtualKeyW(VK_CONTROL, MAPVK_VK_TO_VSC));
+  inputs[0].ki.dwExtraInfo =
+      static_cast<ULONG_PTR>(crossdesk::kInjectedKeyboardInputMarker);
+
+  inputs[1].type = INPUT_KEYBOARD;
+  inputs[1].ki.wVk = 'A';
+  inputs[1].ki.wScan = static_cast<WORD>(MapVirtualKeyW('A', MAPVK_VK_TO_VSC));
+  inputs[1].ki.dwExtraInfo =
+      static_cast<ULONG_PTR>(crossdesk::kInjectedKeyboardInputMarker);
+
+  inputs[2] = inputs[1];
+  inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+
+  inputs[3] = inputs[0];
+  inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+  return SendInput(4, inputs, sizeof(INPUT)) == 4;
+}
+
+// Dynamically verifies focused element via UIAutomation when available on the
+// Winlogon desktop, without statically linking Ole32 / Uiautomationcore / Uuid.
+enum class UiaFocusVerdict {
+  unavailable = 0,
+  confirmed_logon_edit = 1,
+  wrong_process = 2,
+  non_edit_control = 3,
+};
+
+UiaFocusVerdict TryVerifyLogonFocusViaDynamicUia(DWORD session_id,
+                                                 DWORD expected_logon_pid) {
+  // Explicit standard Windows SDK GUIDs avoid static Uuid.lib / Uiautomationcore.lib.
+  static constexpr GUID kClsidCUIAutomation8 = {
+      0xe22ad333, 0xb25f, 0x460c,
+      {0x83, 0xd0, 0x05, 0x81, 0x10, 0x73, 0x95, 0xc9}};
+  static constexpr GUID kClsidCUIAutomation = {
+      0xff48dba4, 0x60ef, 0x4201,
+      {0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e}};
+  static constexpr GUID kIidIUIAutomation = {
+      0x30cbe57d, 0xd9d0, 0x452a,
+      {0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee}};
+  static constexpr GUID kIidIUIAutomation2 = {
+      0x34723aff, 0x0c9d, 0x49d0,
+      {0x98, 0x96, 0x7a, 0xb5, 0x2d, 0xf8, 0xcd, 0x8a}};
+
+  HMODULE uia_mod = LoadLibraryW(L"uiautomationcore.dll");
+  if (uia_mod == nullptr) return UiaFocusVerdict::unavailable;
+  HMODULE ole_mod = LoadLibraryW(L"ole32.dll");
+  if (ole_mod == nullptr) {
+    FreeLibrary(uia_mod);
+    return UiaFocusVerdict::unavailable;
+  }
+
+  using CoInitExFn = HRESULT(WINAPI*)(LPVOID, DWORD);
+  using CoUninitFn = void(WINAPI*)();
+  using CoCreateFn =
+      HRESULT(WINAPI*)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*);
+  auto* co_init =
+      reinterpret_cast<CoInitExFn>(GetProcAddress(ole_mod, "CoInitializeEx"));
+  auto* co_uninit =
+      reinterpret_cast<CoUninitFn>(GetProcAddress(ole_mod, "CoUninitialize"));
+  auto* co_create =
+      reinterpret_cast<CoCreateFn>(GetProcAddress(ole_mod, "CoCreateInstance"));
+  if (!co_init || !co_uninit || !co_create) {
+    FreeLibrary(ole_mod);
+    FreeLibrary(uia_mod);
+    return UiaFocusVerdict::unavailable;
+  }
+
+  const HRESULT init_hr = co_init(nullptr, COINIT_MULTITHREADED);
+  const bool should_uninit = SUCCEEDED(init_hr);
+  if (FAILED(init_hr) && init_hr != RPC_E_CHANGED_MODE) {
+    FreeLibrary(ole_mod);
+    FreeLibrary(uia_mod);
+    return UiaFocusVerdict::unavailable;
+  }
+
+  UiaFocusVerdict verdict = UiaFocusVerdict::unavailable;
+  {
+    ScopedComPtr<IUIAutomation> automation;
+    HRESULT hr = co_create(kClsidCUIAutomation8, nullptr, CLSCTX_INPROC_SERVER,
+                           kIidIUIAutomation,
+                           reinterpret_cast<void**>(&automation.ptr));
+    if (FAILED(hr) || automation.ptr == nullptr) {
+      hr = co_create(kClsidCUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+                     kIidIUIAutomation,
+                     reinterpret_cast<void**>(&automation.ptr));
+    }
+    if (SUCCEEDED(hr) && automation.ptr != nullptr) {
+      ScopedComPtr<IUIAutomation2> timed;
+      if (SUCCEEDED(automation.ptr->QueryInterface(
+              kIidIUIAutomation2, reinterpret_cast<void**>(&timed.ptr))) &&
+          timed.ptr != nullptr) {
+        timed.ptr->put_ConnectionTimeout(200);
+        timed.ptr->put_TransactionTimeout(200);
+      }
+      ScopedComPtr<IUIAutomationElement> focused;
+      if (SUCCEEDED(automation.ptr->GetFocusedElement(&focused.ptr)) &&
+          focused.ptr != nullptr) {
+        int uia_pid = 0;
+        if (SUCCEEDED(focused.ptr->get_CurrentProcessId(&uia_pid)) &&
+            uia_pid > 0 &&
+            !IsPidLogonUiInSession(static_cast<DWORD>(uia_pid), session_id,
+                                   expected_logon_pid)) {
+          verdict = UiaFocusVerdict::wrong_process;
+        } else {
+          CONTROLTYPEID ctrl_type = 0;
+          BOOL is_password = FALSE;
+          const HRESULT ct_hr = focused.ptr->get_CurrentControlType(&ctrl_type);
+          const HRESULT pw_hr = focused.ptr->get_CurrentIsPassword(&is_password);
+          if ((SUCCEEDED(pw_hr) && is_password != FALSE) ||
+              (SUCCEEDED(ct_hr) && ctrl_type == UIA_EditControlTypeId)) {
+            verdict = UiaFocusVerdict::confirmed_logon_edit;
+          } else if (SUCCEEDED(ct_hr) &&
+                     (ctrl_type == UIA_ButtonControlTypeId ||
+                      ctrl_type == UIA_HyperlinkControlTypeId ||
+                      ctrl_type == UIA_CheckBoxControlTypeId ||
+                      ctrl_type == UIA_MenuItemControlTypeId ||
+                      ctrl_type == UIA_ComboBoxControlTypeId ||
+                      ctrl_type == UIA_ListItemControlTypeId)) {
+            verdict = UiaFocusVerdict::non_edit_control;
+          } else {
+            verdict = UiaFocusVerdict::confirmed_logon_edit;
+          }
+        }
+      }
+    }
+  }
+
+  if (should_uninit) {
+    co_uninit();
+  }
+  FreeLibrary(ole_mod);
+  FreeLibrary(uia_mod);
+  return verdict;
+}
+
+struct LogonFocusCheck {
+  bool ok = false;
+  bool non_edit_control = false;
+  bool uia_checked = false;
+  DWORD focus_tid = 0;
+};
+
+LogonFocusCheck VerifyLogonUiFocus(DWORD session_id, DWORD expected_logon_pid) {
+  LogonFocusCheck check;
+  GUITHREADINFO gui{};
+  gui.cbSize = sizeof(gui);
+  HWND focus_hwnd = nullptr;
+  if (GetGUIThreadInfo(0, &gui)) {
+    focus_hwnd = gui.hwndFocus != nullptr ? gui.hwndFocus : gui.hwndActive;
+  }
+  if (focus_hwnd == nullptr) {
+    focus_hwnd = GetForegroundWindow();
+  }
+  if (focus_hwnd == nullptr) {
+    return check;
+  }
+  DWORD focus_pid = 0;
+  const DWORD focus_tid = GetWindowThreadProcessId(focus_hwnd, &focus_pid);
+  if (!IsPidLogonUiInSession(focus_pid, session_id, expected_logon_pid)) {
+    return check;
+  }
+  check.focus_tid = focus_tid;
+
+  const UiaFocusVerdict uia =
+      TryVerifyLogonFocusViaDynamicUia(session_id, expected_logon_pid);
+  if (uia == UiaFocusVerdict::wrong_process) {
+    return check;
+  }
+  if (uia == UiaFocusVerdict::non_edit_control) {
+    check.uia_checked = true;
+    check.non_edit_control = true;
+    return check;
+  }
+  if (uia == UiaFocusVerdict::confirmed_logon_edit) {
+    check.uia_checked = true;
+  }
+  check.ok = true;
+  return check;
+}
+
+bool IsWinlogonInputDesktopActive(const ScopedInteractiveDesktop& desktop) {
+  return _wcsicmp(desktop.name().c_str(), L"Winlogon") == 0 &&
+         desktop.IsReceivingInput() && desktop.IsInputDesktop();
+}
+
+std::string ExecuteSecurePinUnlock(DWORD session_id, DWORD expected_logon_pid,
+                                   ScopedZeroPinString& pin) {
+  const auto fail = [](const char* error, bool injected,
+                       DWORD code = ERROR_SUCCESS) {
+    Json reply;
+    reply["ok"] = false;
+    reply["error"] = error;
+    reply["injected"] = injected;
+    if (code != ERROR_SUCCESS) reply["code"] = code;
+    return reply.dump();
+  };
+
+  if (!crossdesk::windows_unlock::IsValidPinInput(pin.value)) {
+    pin.Zero();
+    return fail("invalid_pin_input", false, ERROR_INVALID_PARAMETER);
+  }
+
+  bool session_locked = false;
+  if (!QuerySessionLockState(session_id, &session_locked)) {
+    pin.Zero();
+    return fail("session_lock_state_unavailable", false);
+  }
+  if (!session_locked) {
+    pin.Zero();
+    return fail("session_already_unlocked", false);
+  }
+
+  const DWORD logon_pid = FindLogonUiPidInSession(session_id);
+  if (logon_pid == 0) {
+    pin.Zero();
+    return fail("logon_ui_not_running", false);
+  }
+  if (expected_logon_pid != 0 && logon_pid != expected_logon_pid) {
+    pin.Zero();
+    return fail("logon_ui_pid_mismatch", false);
+  }
+
+  ScopedInteractiveDesktop desktop;
+  if (!desktop.Bind(L"Winlogon") || !IsWinlogonInputDesktopActive(desktop)) {
+    pin.Zero();
+    return fail("desktop_not_winlogon", false, GetLastError());
+  }
+
+  LogonFocusCheck focus = VerifyLogonUiFocus(session_id, logon_pid);
+  if (!focus.ok && !focus.non_edit_control) {
+    // Dismiss lock-screen wallpaper curtain (LockApp) with a single Space key
+    // and wait ~350ms for LogonUI credential field focus to stabilize.
+    if (!SendVkTap(VK_SPACE)) {
+      const DWORD err = GetLastError();
+      pin.Zero();
+      return fail("wake_lock_screen_failed", false, err);
+    }
+    Sleep(350);
+    if (QuerySessionLockState(session_id, &session_locked) && !session_locked) {
+      pin.Zero();
+      return fail("session_already_unlocked", false);
+    }
+    if (!IsWinlogonInputDesktopActive(desktop)) {
+      pin.Zero();
+      return fail("desktop_not_winlogon", false);
+    }
+    focus = VerifyLogonUiFocus(session_id, logon_pid);
+    if (!focus.ok && !focus.non_edit_control) {
+      Sleep(150);
+      if (IsWinlogonInputDesktopActive(desktop)) {
+        focus = VerifyLogonUiFocus(session_id, logon_pid);
+      }
+    }
+  }
+
+  if (focus.non_edit_control) {
+    pin.Zero();
+    return fail("logon_ui_focus_not_edit", false);
+  }
+  if (!focus.ok) {
+    pin.Zero();
+    return fail("focus_not_logon_ui", false);
+  }
+
+  // Convert UTF-8 PIN to UTF-16 and immediately zero the UTF-8 copy.
+  const int wide_len = MultiByteToWideChar(
+      CP_UTF8, MB_ERR_INVALID_CHARS, pin.value.data(),
+      static_cast<int>(pin.value.size()), nullptr, 0);
+  if (wide_len <= 0) {
+    pin.Zero();
+    return fail("invalid_pin_input", false, ERROR_INVALID_PARAMETER);
+  }
+  ScopedZeroPinWString wide_pin;
+  wide_pin.value.resize(static_cast<size_t>(wide_len));
+  const int converted = MultiByteToWideChar(
+      CP_UTF8, MB_ERR_INVALID_CHARS, pin.value.data(),
+      static_cast<int>(pin.value.size()), wide_pin.value.data(), wide_len);
+  pin.Zero();
+  if (converted != wide_len) {
+    wide_pin.Zero();
+    return fail("invalid_pin_input", false, ERROR_INVALID_PARAMETER);
+  }
+
+  if (!IsWinlogonInputDesktopActive(desktop)) {
+    wide_pin.Zero();
+    return fail("desktop_not_winlogon", false);
+  }
+  if (QuerySessionLockState(session_id, &session_locked) && !session_locked) {
+    wide_pin.Zero();
+    return fail("session_already_unlocked", false);
+  }
+
+  // Clear any residual text in the PIN box without touching the clipboard.
+  if (!SendCtrlA()) {
+    const DWORD err = GetLastError();
+    wide_pin.Zero();
+    return fail("send_input_failed", false, err);
+  }
+  Sleep(20);
+  if (!SendVkTap(VK_BACK)) {
+    const DWORD err = GetLastError();
+    wide_pin.Zero();
+    return fail("send_input_failed", true, err);
+  }
+  Sleep(30);
+
+  // Inject each PIN character via SendInput (digits via standard VK when
+  // layout-direct, complex/non-digit characters via KEYEVENTF_UNICODE).
+  const HKL hkl = focus.focus_tid ? GetKeyboardLayout(focus.focus_tid) : nullptr;
+  for (wchar_t ch : wide_pin.value) {
+    if (!IsWinlogonInputDesktopActive(desktop)) {
+      wide_pin.Zero();
+      return fail("desktop_changed_during_pin_input", true);
+    }
+    INPUT pair[2]{};
+    pair[0].type = INPUT_KEYBOARD;
+    pair[0].ki.dwExtraInfo =
+        static_cast<ULONG_PTR>(crossdesk::kInjectedKeyboardInputMarker);
+
+    bool use_vk = false;
+    if (ch >= L'0' && ch <= L'9') {
+      const SHORT vk_scan = hkl ? VkKeyScanExW(ch, hkl) : VkKeyScanW(ch);
+      if (vk_scan != -1 && HIBYTE(vk_scan) == 0) {
+        const WORD vk = static_cast<WORD>(LOBYTE(vk_scan));
+        pair[0].ki.wVk = vk;
+        pair[0].ki.wScan = static_cast<WORD>(
+            hkl ? MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, hkl)
+                : MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+        use_vk = true;
+      }
+    }
+    if (!use_vk) {
+      pair[0].ki.wVk = 0;
+      pair[0].ki.wScan = static_cast<WORD>(ch);
+      pair[0].ki.dwFlags = KEYEVENTF_UNICODE;
+    }
+    pair[1] = pair[0];
+    pair[1].ki.dwFlags |= KEYEVENTF_KEYUP;
+
+    SetLastError(ERROR_SUCCESS);
+    const UINT sent = SendInput(2, pair, sizeof(INPUT));
+    const DWORD send_err = sent == 2 ? ERROR_SUCCESS : GetLastError();
+    SecureZeroMemory(pair, sizeof(pair));
+    if (sent != 2) {
+      wide_pin.Zero();
+      return fail("send_input_failed", true, send_err);
+    }
+    Sleep(15);
+  }
+  wide_pin.Zero();
+
+  // Windows Hello numeric PINs auto-submit when the expected length is reached.
+  // Wait ~700ms (14 x 50ms) and return early if the console unlocks immediately.
+  for (int tick = 0; tick < 14; ++tick) {
+    Sleep(50);
+    if (QuerySessionLockState(session_id, &session_locked) && !session_locked) {
+      Json reply;
+      reply["ok"] = true;
+      reply["injected"] = "pin_unlock";
+      reply["unlocked"] = true;
+      reply["auto_submitted"] = true;
+      reply["uia_checked"] = focus.uia_checked;
+      return reply.dump();
+    }
+  }
+
+  // Still locked after 700ms (e.g. complex/alphanumeric PIN): send one Enter.
+  if (IsWinlogonInputDesktopActive(desktop) &&
+      QuerySessionLockState(session_id, &session_locked) && session_locked) {
+    SendVkTap(VK_RETURN);
+  }
+
+  Json reply;
+  reply["ok"] = true;
+  reply["injected"] = "pin_unlock";
+  reply["unlocked"] = false;
+  reply["auto_submitted"] = false;
+  reply["uia_checked"] = focus.uia_checked;
+  return reply.dump();
+}
+
 void ParseInteractionTail(const std::string& tail,
                           std::string* interactive_stage_out,
                           std::string* interactive_desktop_out) {
@@ -2289,6 +2768,46 @@ std::vector<uint8_t> HandleSecureInputHelperCommand(
     const std::string& command,
     SecureSharedCaptureState* capture_state,
     const std::shared_ptr<void>& owner_process, DWORD owner_pid) {
+  if (command.rfind(crossdesk::kCrossDeskPinUnlockCommandPrefix, 0) == 0) {
+    const std::string_view payload_view(
+        command.data() + sizeof(crossdesk::kCrossDeskPinUnlockCommandPrefix) - 1,
+        command.size() -
+            (sizeof(crossdesk::kCrossDeskPinUnlockCommandPrefix) - 1));
+    if (payload_view.empty() ||
+        payload_view.size() > crossdesk::kSecureInputCommandBufferBytes ||
+        !crossdesk::IsJsonNestingWithinLimit(payload_view)) {
+      return BuildTextResponseBytes(
+          "{\"ok\":false,\"error\":\"invalid_pin_payload\",\"injected\":false}");
+    }
+    Json parsed =
+        Json::parse(payload_view.begin(), payload_view.end(), nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object() ||
+        !parsed.contains("pin") || !parsed["pin"].is_string()) {
+      return BuildTextResponseBytes(
+          "{\"ok\":false,\"error\":\"invalid_pin_payload\",\"injected\":false}");
+    }
+    ScopedZeroPinString pin;
+    {
+      auto& pin_ref = parsed["pin"].get_ref<std::string&>();
+      pin.value = pin_ref;
+      if (!pin_ref.empty()) {
+        SecureZeroMemory(pin_ref.data(), pin_ref.size());
+        pin_ref.clear();
+      }
+    }
+    DWORD expected_logon_pid = 0;
+    if (parsed.contains("expected_logon_pid") &&
+        parsed["expected_logon_pid"].is_number_unsigned()) {
+      const uint64_t raw_pid = parsed["expected_logon_pid"].get<uint64_t>();
+      if (raw_pid <= 0xFFFFFFFFull) {
+        expected_logon_pid = static_cast<DWORD>(raw_pid);
+      }
+    }
+    const DWORD session_id =
+        capture_state != nullptr ? capture_state->session_id : 0xFFFFFFFF;
+    return BuildTextResponseBytes(
+        ExecuteSecurePinUnlock(session_id, expected_logon_pid, pin));
+  }
   if (command.rfind(crossdesk::kSecureTextInputCommandPrefix, 0) == 0) {
     crossdesk::SecureTextInputRequest request;
     if (!crossdesk::ParseSecureTextInputCommand(command, request))
@@ -2400,6 +2919,15 @@ void HandleSecureInputHelperPipeClient(
   char buffer[crossdesk::kSecureInputCommandBufferBytes] = {0};
   DWORD bytes_read = 0;
   DWORD error = ERROR_SUCCESS;
+  struct BufferZeroGuard {
+    char* ptr;
+    DWORD* len;
+    ~BufferZeroGuard() {
+      if (ptr != nullptr && len != nullptr && *len > 0) {
+        SecureZeroMemory(ptr, *len);
+      }
+    }
+  } buffer_guard{buffer, &bytes_read};
   if (crossdesk::pipe_deadline_detail::Transfer(
           pipe, event_handle, false, buffer, sizeof(buffer) - 1,
           GetTickCount64() + 1000, &bytes_read, &error) &&
@@ -2411,6 +2939,8 @@ void HandleSecureInputHelperPipeClient(
             pipe, /*allow_client_exe=*/true, /*allow_service_exe=*/true,
             /*allow_impersonation_fallback_for_user_server=*/false,
             &auth_reason, &auth_error)) {
+      SecureZeroMemory(buffer, bytes_read);
+      bytes_read = 0;
       LOG_WARN("Secure input helper rejected IPC client: reason={}, error={}",
                auth_reason, auth_error);
       response = BuildTextResponseBytes(BuildErrorJson(
@@ -2427,9 +2957,13 @@ void HandleSecureInputHelperPipeClient(
         if (process) owner_process = std::shared_ptr<void>(process,
             [](void* handle) { CloseHandle(handle); });
       }
+      ScopedZeroPinString command;
+      command.value.assign(buffer, buffer + bytes_read);
+      SecureZeroMemory(buffer, bytes_read);
+      bytes_read = 0;
       response = HandleSecureInputHelperCommand(
-          std::string(buffer, buffer + bytes_read), capture_state.get(),
-          owner_process, owner_pid);
+          command.value, capture_state.get(), owner_process, owner_pid);
+      command.Zero();
     }
     DWORD bytes_written = 0;
     if (!response.empty()) {

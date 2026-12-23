@@ -38,6 +38,7 @@ struct MacRemoteAppWindowState {
   bool closed = false;
   bool minimized = false;
   bool active = false;
+  bool maximized = false;
 };
 
 class ScreenCapturerSckBackend : public ScreenCapturer {
@@ -55,6 +56,7 @@ bool QueryMacRemoteAppWindowInfo(uint64_t window_id,
                                  RemoteAppWindowInfo* out_info);
 bool ActivateMacRemoteAppWindow(uint64_t window_id, uint32_t pid_hint = 0);
 bool RestoreMacRemoteAppWindow(uint64_t window_id, uint32_t pid_hint = 0);
+bool MaximizeMacRemoteAppWindow(uint64_t window_id, uint32_t pid_hint = 0);
 bool CloseMacRemoteAppWindow(uint64_t window_id, uint32_t pid_hint = 0);
 
 class ScreenCapturerSck : public ScreenCapturer {

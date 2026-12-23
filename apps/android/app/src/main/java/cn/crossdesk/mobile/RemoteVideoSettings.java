@@ -8,9 +8,58 @@ import org.json.JSONObject;
 /** Per-session requests and acknowledgements for the remote video settings. */
 final class RemoteVideoSettings {
     private static final int UNSET_QUALITY = -1;
+    static final int MIN_QUALITY = 0;
+    static final int LEGACY_MAX_QUALITY = 2;
+    static final int MAX_QUALITY = 4;
+    static final int DEFAULT_FALLBACK_QUALITY = 2;
     static final String DEFAULT_QUALITY = "defaultVideoQuality";
     static final String DEFAULT_FRAME_RATE = "defaultVideoFrameRate";
     static final int SAVE_QUALITY = 1, SAVE_FRAME_RATE = 2, SAVE_PREFERENCE = 4;
+
+    private static String bi(String zh, String en) {
+        return L10n.isChinese() ? zh : en;
+    }
+
+    static String qualityLabel(int quality) {
+        return switch (quality) {
+            case 0 -> L10n.tr("低") + " (4M)";
+            case 1 -> L10n.tr("中") + " (10M)";
+            case 2 -> L10n.tr("高") + " (20M)";
+            case 3 -> bi("超清 (35M)", "Ultra (35M)");
+            case 4 -> bi("原画 (50M)", "Original (50M)");
+            default -> L10n.tr("高") + " (20M)";
+        };
+    }
+
+    static String[] qualityLabels() {
+        return new String[]{
+                qualityLabel(0),
+                qualityLabel(1),
+                qualityLabel(2),
+                qualityLabel(3),
+                qualityLabel(4)
+        };
+    }
+
+    static int clampQualityForHost(int quality, boolean hostSupportsExtendedQuality) {
+        int max = hostSupportsExtendedQuality ? MAX_QUALITY : LEGACY_MAX_QUALITY;
+        return Math.max(MIN_QUALITY, Math.min(max, quality));
+    }
+
+    static String legacyQualityNotice() {
+        return bi("当前被控端不支持超清/原画，选择更高档位将自动按 高 (20M) 协商。",
+                "Current host does not support Ultra/Original; higher tiers automatically negotiate as High (20M).");
+    }
+
+    static String legacyQualityNegotiatedToast() {
+        return bi("当前被控端不支持超清/原画，已自动按 高 (20M) 协商。",
+                "Current host does not support Ultra/Original; negotiated as High (20M).");
+    }
+
+    static String settingsQualityHint() {
+        return bi("默认选择高 (20M)。连接旧版被控端时，超清/原画将自动按 高 (20M) 协商。",
+                "Defaults to High (20M). On legacy hosts, Ultra/Original automatically negotiate as High (20M).");
+    }
 
     static String[] preferences(){return new String[]{L10n.tr("帧率优先"),L10n.tr("画质优先"),L10n.tr("平衡")};}
     static String[] details(){return new String[]{
@@ -23,13 +72,13 @@ final class RemoteVideoSettings {
     static final class Values {
         final int quality,frameRate,preference;
         Values(int quality,int frameRate,int preference){this.quality=quality;this.frameRate=frameRate;this.preference=preference;}
-        boolean valid(){return quality>=0&&quality<=2&&validFrameRate(frameRate)&&preference>=0&&preference<=2;}
+        boolean valid(){return quality>=MIN_QUALITY&&quality<=MAX_QUALITY&&validFrameRate(frameRate)&&preference>=0&&preference<=2;}
         JSONObject status(long requestId,boolean accepted){
             try{return new JSONObject().put("type",12).put("video_settings",new JSONObject().put("quality",quality).put("frame_rate",frameRate).put("preference",preference).put("request_id",requestId).put("accepted",accepted));}
             catch(org.json.JSONException impossible){throw new IllegalStateException(impossible);}
         }
     }
-    boolean supported,highFrameRate,pending,failed;
+    boolean supported,highFrameRate,extendedQuality,pending,failed;
     Values selection,applied;
     // Until the first acknowledgement, applied holds only the mobile fallback.
     long requestId, appliedRequestId = -1;
@@ -42,7 +91,8 @@ final class RemoteVideoSettings {
 
     RemoteVideoSettings(SharedPreferences defaults, int displayLongEdge) {
         this(defaults.getInt("videoPreference", 1), displayLongEdge,
-                defaults.getInt(DEFAULT_QUALITY, UNSET_QUALITY), defaults.getInt(DEFAULT_FRAME_RATE, 30));
+                defaults.getInt(DEFAULT_QUALITY, DEFAULT_FALLBACK_QUALITY),
+                defaults.getInt(DEFAULT_FRAME_RATE, 30));
         this.defaults = defaults;
     }
     RemoteVideoSettings(int preference){this(preference,1920);}
@@ -56,40 +106,53 @@ final class RemoteVideoSettings {
         recommendedQuality = displayLongEdge > 0 && displayLongEdge <= 1280 ? 0 : 1;
         int policy = preference >= 0 && preference <= 2 ? preference : 1;
         applied = new Values(recommendedQuality, 30, policy);
-        initial = new Values(quality >= 0 && quality <= 2 ? quality : recommendedQuality,
+        initial = new Values(quality >= MIN_QUALITY && quality <= MAX_QUALITY ? quality : recommendedQuality,
                 validFrameRate(frameRate) ? frameRate : 30, policy);
         selection = initial;
     }
-    void setSupported(boolean value){setSupported(value,false);}
-    void setSupported(boolean value, boolean high) {
+    boolean isLegacyQualityHost() { return supported && !extendedQuality; }
+    void setSupported(boolean value){setSupported(value,false,false);}
+    void setSupported(boolean value, boolean high) { setSupported(value, high, false); }
+    void setSupported(boolean value, boolean high, boolean extended) {
         boolean lostHighRate = highFrameRate && !high;
+        boolean lostExtendedQuality = extendedQuality && !extended;
         supported = value;
         highFrameRate = value && high;
-        if (!value || lostHighRate) {
+        extendedQuality = value && extended;
+        if (!value || lostHighRate || lostExtendedQuality) {
             outstanding.clear();
             pending = failed = false;
         }
         if (!pending) selection = confirmedOrDefault();
     }
+    Values normalizeForHost(Values value) {
+        if (value == null) return null;
+        int quality = supported ? clampQualityForHost(value.quality, extendedQuality) : value.quality;
+        int rate = supported && !highFrameRate && value.frameRate > 60 ? 60 : value.frameRate;
+        return quality != value.quality || rate != value.frameRate
+                ? new Values(quality, rate, value.preference) : value;
+    }
     private Values confirmedOrDefault() {
         Values value = appliedRequestId < 0 ? initial : applied;
-        return supported && !highFrameRate && value.frameRate > 60
-                ? new Values(value.quality, 60, value.preference) : value;
+        return normalizeForHost(value);
     }
     long begin(Values value) { return begin(value, 0); }
     long begin(Values value, int saveFields) {
-        if (!supported || !value.valid() || (!highFrameRate && value.frameRate > 60)) return -1;
+        if (!supported || value == null || !value.valid() || (!highFrameRate && value.frameRate > 60)) return -1;
+        Values effective = normalizeForHost(value);
+        int effectiveSave = effective.quality != value.quality ? (saveFields & ~SAVE_QUALITY) : saveFields;
         // Every request sends the whole selection, including edits still awaiting a reply.
-        lastSaveFields = (pending ? lastSaveFields : 0) | saveFields;
+        lastSaveFields = (pending ? lastSaveFields : 0) | effectiveSave;
         requestId = (requestId + 1) & 0xffffffffL;
         outstanding.put(requestId, lastSaveFields);
-        lastRequested = selection = value;
+        lastRequested = selection = effective;
         pending = true;
         failed = false;
         return requestId;
     }
     void receive(Values value, long responseId, boolean accepted) {
-        if (!supported || !value.valid() || (!highFrameRate && value.frameRate > 60)) return;
+        if (!supported || value == null || !value.valid() || (!highFrameRate && value.frameRate > 60)
+                || (!extendedQuality && value.quality > LEGACY_MAX_QUALITY)) return;
         Integer saveFields = outstanding.remove(responseId);
         if (saveFields == null) return;
         if (accepted) {
@@ -119,7 +182,7 @@ final class RemoteVideoSettings {
                 Object value=settings.get(key);if(!(value instanceof Integer)&&!(value instanceof Long))return;
             }
             long quality=settings.getLong("quality"),rate=settings.getLong("frame_rate"),preference=settings.getLong("preference");
-            if(quality<0||quality>2||!validFrameRate(rate)||preference<0||preference>2)return;
+            if(quality<MIN_QUALITY||quality>MAX_QUALITY||!validFrameRate(rate)||preference<0||preference>2)return;
             Object accepted=settings.opt("accepted");if(accepted!=null&&!(accepted instanceof Boolean))return;
             receive(new Values((int)quality,(int)rate,(int)preference),settings.getLong("request_id"),Boolean.TRUE.equals(accepted));
         }catch(org.json.JSONException ignored){ }

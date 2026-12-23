@@ -290,6 +290,34 @@ int main() {
     ok &= Expect(!anchor.IsAnchored() && anchor.PressedButtonsMask() == 0u,
                  "Reset must clear drag anchor state");
 
+    // 6b. Drag extrapolation outside [0, 1] window bounds clamped to virtual desktop.
+    {
+      const crossdesk::RemoteAppRect virtual_desktop{-1920, 0, 3840, 1080};
+      crossdesk::RemoteAppFrameGeometry drag_geom{};
+      drag_geom.window_bounds = {100, 100, 800, 600};
+      drag_geom.encoded_width = 800;
+      drag_geom.encoded_height = 600;
+      crossdesk::RemoteAppDragAnchor ext_anchor;
+      ok &= Expect(ext_anchor.OnButtonDown(1u, 0.5f, 0.05f, drag_geom, &mapped,
+                                           true, &virtual_desktop) &&
+                       near(mapped.x, 500.0) && near(mapped.y, 130.0),
+                   "extrapolated drag anchor latch failed");
+      // Move far beyond right edge of original window (nx = 1.5 -> x = 1300).
+      ok &= Expect(ext_anchor.OnMove(1.5f, -0.25f, drag_geom, &mapped, true,
+                                     &virtual_desktop) &&
+                       near(mapped.x, 1300.0) && near(mapped.y, 0.0),
+                   "extrapolated drag must travel beyond [0,1] window bounds and clamp to virtual desktop");
+      // Move far left onto negative secondary monitor (nx = -1.0 -> x = -700).
+      ok &= Expect(ext_anchor.OnMove(-1.0f, 0.5f, drag_geom, &mapped, true,
+                                     &virtual_desktop) &&
+                       near(mapped.x, -700.0) && near(mapped.y, 400.0),
+                   "extrapolated drag must support negative multi-monitor coordinates");
+      ok &= Expect(ext_anchor.OnButtonUp(1u, -1.0f, 0.5f, drag_geom, &mapped,
+                                         true, &virtual_desktop) &&
+                       !ext_anchor.IsAnchored(),
+                   "extrapolated drag release failed");
+    }
+
     // 7. Inverse cursor mapping & inside/outside detection.
     crossdesk::RemoteAppCursorMapping cur{};
     ok &= Expect(crossdesk::MapScreenCursorToWindow(507.0, 400.0, dwm_geom,
@@ -1021,6 +1049,29 @@ int main() {
                      "RemoteDisplaySettingsStore initial Load must succeed");
         ok &= Expect(writer.SaveExtendedDisplayPreferences("host-key-1", prefs),
                      "SaveExtendedDisplayPreferences must persist preferences");
+        for (int q = crossdesk::kMinVideoQuality;
+             q <= crossdesk::kMaxVideoQuality; ++q) {
+          crossdesk::VideoSettings vs{};
+          vs.quality = q;
+          vs.frame_rate = 60;
+          vs.preference = 1;
+          ok &= Expect(
+              writer.RememberVideoSettings("quality-dev-" + std::to_string(q), vs),
+              "RememberVideoSettings must accept all 5 quality tiers 0..4");
+        }
+        crossdesk::VideoSettings invalid_low{};
+        invalid_low.quality = crossdesk::kMinVideoQuality - 1;
+        invalid_low.frame_rate = 60;
+        invalid_low.preference = 1;
+        crossdesk::VideoSettings invalid_high{};
+        invalid_high.quality = crossdesk::kMaxVideoQuality + 1;
+        invalid_high.frame_rate = 60;
+        invalid_high.preference = 1;
+        ok &= Expect(!writer.RememberVideoSettings("quality-bad-low", invalid_low) &&
+                         !writer.RememberVideoSettings("quality-bad-high", invalid_high),
+                     "RememberVideoSettings must reject out-of-range video quality");
+        ok &= Expect(writer.RememberTrueColor444("host-key-1", false),
+                     "RememberTrueColor444 explicit false override must persist");
       }
       {
         crossdesk::RemoteDisplaySettingsStore reader;
@@ -1032,6 +1083,20 @@ int main() {
         const auto missing = reader.GetExtendedDisplayPreferences("other-host");
         ok &= Expect(!missing.has_saved,
                      "Unknown device must report has_saved=false");
+        for (int q = crossdesk::kMinVideoQuality;
+             q <= crossdesk::kMaxVideoQuality; ++q) {
+          const auto vs =
+              reader.GetVideoSettings("quality-dev-" + std::to_string(q));
+          ok &= Expect(vs.has_value() && vs->quality == q && vs->frame_rate == 60,
+                       "Reloaded 5-tier video quality must roundtrip 0..4");
+        }
+        ok &= Expect(!reader.GetVideoSettings("other-host").has_value(),
+                     "Unset device video settings must return nullopt (runtime defaults to High=2)");
+        const auto explicit_444 = reader.GetTrueColor444("host-key-1");
+        ok &= Expect(explicit_444.has_value() && !*explicit_444,
+                     "Explicit 4:4:4 preference false must override global default");
+        ok &= Expect(!reader.GetTrueColor444("other-host").has_value(),
+                     "Unset device 4:4:4 preference must return nullopt to inherit ConfigCenter default");
       }
       std::filesystem::remove_all(tmp_dir, ec);
 #endif

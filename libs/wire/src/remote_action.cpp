@@ -185,6 +185,7 @@ void ResetHostInfo(HostInfo& info) {
   info.extended_display_driver_ready = false;
   info.extended_display_max_count = 0;
   info.extended_display_only = false;
+  info.supports_extended_video_quality = false;
 }
 
 void CopyBoundedUtf8(char* dst, std::size_t capacity, const std::string& src) {
@@ -1107,6 +1108,8 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
             action.i.extended_display_max_count;
       if (action.i.extended_display_only)
         object["host_info"]["extended_display_only"] = true;
+      if (action.i.supports_extended_video_quality)
+        object["host_info"]["supports_extended_video_quality"] = true;
       if (!action.display_resolutions.empty())
         object["host_info"]["display_resolutions"] =
             DisplayResolutionsJson(action.display_resolutions);
@@ -1363,8 +1366,14 @@ bool RemoteAction::FromJson(const std::string& json_string,
       case ControlType::video_settings_status: {
         const auto& settings = object.at("video_settings");
         for (const auto* field : {"quality", "frame_rate", "preference"}) {
-          if (!settings.at(field).is_number_integer()) return false;
-          const auto value = settings.at(field).get<int64_t>();
+          const auto& item = settings.at(field);
+          if (!item.is_number_integer() ||
+              (item.is_number_unsigned() &&
+               item.get<uint64_t>() >
+                   static_cast<uint64_t>(kVideoFrameRates.back()))) {
+            return false;
+          }
+          const auto value = item.get<int64_t>();
           if (value < 0 || value > kVideoFrameRates.back()) return false;
         }
         output.vs = {};
@@ -2313,6 +2322,9 @@ bool RemoteAction::FromJson(const std::string& json_string,
         }
         output.i.extended_display_only =
             host_info_object.value("extended_display_only", json{}) == true;
+        output.i.supports_extended_video_quality =
+            host_info_object.value("supports_extended_video_quality",
+                                   json{}) == true;
         const std::string host_name =
             host_info_object.at("host_name").get<std::string>();
         CopyHostName(output.i, host_name);

@@ -17,15 +17,21 @@ constexpr float kRealtimeCoeff = 10.025f;
 const std::array<Tier, 8> kTiers = {{
     {320, 180, 350, 500},        {480, 270, 800, 1125},
     {640, 360, 1600, 2000},      {960, 540, 3600, 5000},
-    {1280, 720, 8000, 10000},    {1920, 1080, 24000, 30000},
-    {2560, 1440, 42000, 50000},  {3840, 2160, 50000, 64000},
+    {1280, 720, 8000, 10000},    {1920, 1080, 24000, 50000},
+    {2560, 1440, 42000, 60000},  {3840, 2160, 50000, 80000},
 }};
 
 int MaxPixels(MiniRtcVideoQuality quality) {
   switch (quality) {
-    case MiniRtcVideoQualityHigh: return kMaxVideoPixels;
-    case MiniRtcVideoQualityMedium: return 1920 * 1080;
-    default: return 1280 * 720;
+    case MiniRtcVideoQualityHigh:
+    case MiniRtcVideoQualityUltra:
+    case MiniRtcVideoQualityOriginal:
+      return kMaxVideoPixels;
+    case MiniRtcVideoQualityMedium:
+      return 1920 * 1080;
+    case MiniRtcVideoQualityLow:
+    default:
+      return 1280 * 720;
   }
 }
 

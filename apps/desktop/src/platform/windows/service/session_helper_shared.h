@@ -40,6 +40,11 @@ inline constexpr char kCrossDeskSecureInputCaptureStartCommandPrefix[] =
     "capture-start:";
 inline constexpr char kCrossDeskSecureInputCaptureStopCommand[] =
     "capture-stop";
+inline constexpr char kCrossDeskUnlockProviderInfoCommand[] =
+    "unlock-provider-info";
+inline constexpr char kCrossDeskPinUnlockCommandPrefix[] = "pin-unlock:";
+inline constexpr char kCrossDeskPinUnlockStatusCommandPrefix[] =
+    "pin-unlock-status:";
 inline constexpr DWORD kCrossDeskSecureInputPipeBufferBytes = 16 * 1024 * 1024;
 inline constexpr wchar_t kCrossDeskSecureDesktopFrameMappingPrefix[] =
     L"Global\\CrossDeckSecureDesktopFrame-";

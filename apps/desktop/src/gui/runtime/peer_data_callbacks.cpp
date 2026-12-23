@@ -431,7 +431,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
       props->auto_match_resolution_active_ = status.active;
       props->auto_match_resolution_mode_ = status.mode;
       props->auto_match_resolution_failed_ = status.failed;
-      props->auto_match_resolution_reason_ = status.reason;
+      props->auto_match_resolution_reason_.assign(
+          status.reason, strnlen(status.reason, sizeof(status.reason)));
       LOG_INFO("Auto-match resolution status: request={} supported={} active={} mode={} applied={}x{} failed={} reason={}",
                status.request_id, status.supported, status.active,
                static_cast<int>(status.mode), status.applied_width,
@@ -619,7 +620,11 @@ void PeerEventHandler::OnReceiveDataBuffer(
       if (source_id != props->control_data_label_) return;
       std::lock_guard lock(props->video_settings_mutex_);
       if (!props->video_settings_supported_ ||
-          (remote_action.vs.frame_rate > 60 && !props->high_frame_rate_supported_)) return;
+          (remote_action.vs.frame_rate > 60 && !props->high_frame_rate_supported_) ||
+          (remote_action.vs.quality > kLegacyMaxVideoQuality &&
+           !props->host_supports_extended_video_quality_)) {
+        return;
+      }
       const auto id = remote_action.vs.request_id;
       if (static_cast<int32_t>(id - props->initial_video_settings_request_) < 0 ||
           static_cast<int32_t>(id - props->video_settings_.request_id) > 0) return;
@@ -688,6 +693,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
     const auto preview = runtime->preview_subscriptions_.Get(remote_id);
     remote_action.vs.hdr_reason[0] = '\0';
     remote_action.vs.accepted =
+        ValidVideoSettings(settings) &&
         (settings.frame_rate <= 60 || ScreenCapturer::kSupportsHighFrameRate) &&
         MiniRtcUpdateVideoSettings(
             bound_peer, wire_id.data(), wire_id.size(),
@@ -1167,6 +1173,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
         props->preview_resolution_supported_ =
             remote_action.i.supports_deskhub_resolution;
         props->high_frame_rate_supported_ = remote_action.i.supports_high_frame_rate;
+        props->host_supports_extended_video_quality_ =
+            remote_action.i.supports_extended_video_quality;
         const bool can_request_hdr10 =
             props->hdr_10bit_requested_ &&
             !props->true_color_444_requested_ &&
@@ -1234,6 +1242,10 @@ void PeerEventHandler::OnReceiveDataBuffer(
           props->video_settings_.frame_rate = (std::min)(60, props->video_settings_.frame_rate);
           props->applied_video_settings_.frame_rate = (std::min)(60, props->applied_video_settings_.frame_rate);
         }
+        props->video_settings_.quality =
+            props->ClampVideoQualityLocked(props->video_settings_.quality);
+        props->applied_video_settings_.quality =
+            props->ClampVideoQualityLocked(props->applied_video_settings_.quality);
         props->preview_fps15_supported_ = remote_action.i.supports_deskhub_fps15;
         props->preview_bandwidth_supported_ = remote_action.i.supports_deskhub_bandwidth;
         props->video_settings_supported_ =
@@ -1244,6 +1256,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
           props->video_settings_pending_ = true;
           props->video_settings_request_tick_ = SDL_GetTicks();
           settings.vs = props->video_settings_;
+          settings.vs.quality = props->ClampVideoQualityLocked(settings.vs.quality);
           const auto message = settings.to_json();
           MiniRtcSendReliableDataFrame(
               handler->BoundPeer(props->peer_),
@@ -1595,9 +1608,49 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
   }
 
   if (remote_action.type == ControlType::mouse) {
-    return devices_.ApplyRemoteMouse(remote_id, remote_action.m.flag,
-        [this, &remote_id, &remote_action, display] {
-          return InjectRemoteMouse(remote_id, remote_action, display);
+    RemoteAction effective_action = remote_action;
+    int effective_display = display;
+    bool remote_app_mapped = false;
+    if (!extended_display_.HasActiveHostSession(remote_id) &&
+        remote_app_.HasActiveHostSession(remote_id) && !effective_action.m.relative) {
+      if (privacy_.Snapshot().remote_paused) {
+        return InputOutcome::ignored;
+      }
+      int mapped_display = effective_display;
+      float mapped_x = effective_action.m.x;
+      float mapped_y = effective_action.m.y;
+      bool should_activate = false;
+      bool intercepted_local_move = false;
+      bool release_host_left_button = false;
+      if (!remote_app_.MapHostPointerEvent(
+              remote_id, effective_action.m, devices_.display_info_list(),
+              &mapped_display, &mapped_x, &mapped_y, &should_activate,
+              effective_action.remote_app_slot, &intercepted_local_move,
+              &release_host_left_button)) {
+        if (release_host_left_button) {
+          const int left_idx = MouseButtonIndex(MouseFlag::left_down);
+          if (left_idx >= 0) {
+            devices_.ReleaseRemoteMouseButtons(
+                remote_id, 1u << static_cast<unsigned>(left_idx));
+          }
+        }
+        (void)intercepted_local_move;
+        return InputOutcome::ignored;
+      }
+      if (should_activate) {
+        remote_app_.ActivateHostTargetWindow(remote_id,
+                                             effective_action.remote_app_slot);
+      }
+      effective_action.m.x = mapped_x;
+      effective_action.m.y = mapped_y;
+      effective_action.mouse_display = mapped_display;
+      effective_display = mapped_display;
+      remote_app_mapped = true;
+    }
+    return devices_.ApplyRemoteMouse(remote_id, effective_action.m.flag,
+        [this, &remote_id, &effective_action, effective_display, remote_app_mapped] {
+          return InjectRemoteMouse(remote_id, effective_action,
+                                   effective_display, remote_app_mapped);
         });
   } else if (remote_action.type == ControlType::keyboard) {
     return keyboard_.ApplyRemoteEvent(remote_id, remote_action);
@@ -1616,7 +1669,8 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
 }
 
 InputOutcome GuiRuntime::InjectRemoteMouse(const std::string& remote_id,
-                                          RemoteAction remote_action, int display) {
+                                          RemoteAction remote_action, int display,
+                                          bool remote_app_mapped) {
   if (extended_display_.HasActiveHostSession(remote_id)) {
     if (!extended_display_.HostSessionAllowsInput(remote_id) ||
         privacy_.Snapshot().remote_paused) {
@@ -1624,7 +1678,8 @@ InputOutcome GuiRuntime::InjectRemoteMouse(const std::string& remote_id,
     }
     return extended_display_.InjectHostMouse(remote_id, remote_action);
   }
-  if (remote_app_.HasActiveHostSession(remote_id) && !remote_action.m.relative) {
+  if (!remote_app_mapped && remote_app_.HasActiveHostSession(remote_id) &&
+      !remote_action.m.relative) {
     if (privacy_.Snapshot().remote_paused) {
       return InputOutcome::ignored;
     }

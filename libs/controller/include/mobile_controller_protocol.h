@@ -64,6 +64,14 @@ inline std::string VideoSettingsMessage(int quality, int frame_rate, int prefere
   action.vs.request_id = request_id;
   return action.to_json();
 }
+inline std::string VideoSettingsMessage(int quality, int frame_rate, int preference,
+                                        uint32_t request_id,
+                                        bool host_supports_extended_video_quality) {
+  if (quality < kMinVideoQuality || quality > kMaxVideoQuality) return {};
+  const int clamped_quality = static_cast<int>(ClampVideoQualityForHost(
+      static_cast<uint8_t>(quality), host_supports_extended_video_quality));
+  return VideoSettingsMessage(clamped_quality, frame_rate, preference, request_id);
+}
 
 inline std::string DisconnectLockMessage(uint32_t request_id) {
   if (!request_id) return {};

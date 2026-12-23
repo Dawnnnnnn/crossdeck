@@ -94,7 +94,8 @@ void DataChannelTransport::SetVideoConfig(
 int DataChannelTransport::UpdateVideoSettings(
     MiniRtcVideoQuality quality, int frame_rate,
     MiniRtcVideoDegradationPreference preference) {
-  if (quality < MiniRtcVideoQualityLow || quality > MiniRtcVideoQualityHigh ||
+  if (static_cast<unsigned>(quality) >
+          static_cast<unsigned>(MiniRtcVideoQualityOriginal) ||
       !minirtc::IsLiveVideoFrameRate(frame_rate) ||
       preference > MiniRtcVideoDegradationPreferenceBalanced)
     return -1;

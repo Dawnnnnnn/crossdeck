@@ -91,7 +91,7 @@ void Forward(int key, bool down, uint32_t scan, bool extended, void*) {
 }
 
 void Event(int key, bool down, HWND window, bool should_swallow,
-           bool generic_modifier = false) {
+           bool generic_modifier = false, DWORD time = 0) {
   foreground = window;
   const UINT scan = MapVirtualKeyW(key, MAPVK_VK_TO_VSC_EX);
   DWORD vk = key;
@@ -101,7 +101,7 @@ void Event(int key, bool down, HWND window, bool should_swallow,
     if (key == VK_LMENU || key == VK_RMENU) vk = VK_MENU;
   }
   const KBDLLHOOKSTRUCT event{vk, scan & 0xFF,
-                            (scan & 0xFF00) ? LLKHF_EXTENDED : 0u, 0, 0};
+                            (scan & 0xFF00) ? LLKHF_EXTENDED : 0u, time, 0};
   const bool swallowed = callback(HC_ACTION, down ? WM_KEYDOWN : WM_KEYUP,
                                   reinterpret_cast<LPARAM>(&event)) != 0;
   // The hook decides whether Windows receives this edge.
@@ -165,6 +165,232 @@ void Run(int key) {
   mock::Expect(!mock::windows_down[key], "Windows modifier must be released");
   mock::Expect(!mock::forwarded.empty() && !mock::forwarded.back().is_down,
                "remote modifier must be released");
+}
+
+int TestLocalImePredicate() {
+  using crossdesk::ShouldPassKeyToLocalIme;
+  mock::scenario = "local_ime_predicate";
+
+  // 1. Disabled: always false regardless of key or composing state.
+  for (bool composing : {false, true}) {
+    for (uint32_t vk : {uint32_t{'A'}, uint32_t{'5'}, uint32_t{VK_OEM_1},
+                        uint32_t{VK_SPACE}, uint32_t{VK_RETURN},
+                        uint32_t{VK_KANJI}, uint32_t{VK_PROCESSKEY}}) {
+      mock::Expect(!ShouldPassKeyToLocalIme(false, composing, vk, false, false,
+                                            false, false),
+                   "disabled local IME must never pass keys locally");
+    }
+  }
+
+  // 2. Shortcuts (Ctrl, Win, pure Alt) always route to remote even while composing.
+  for (bool composing : {false, true}) {
+    for (uint32_t vk : {uint32_t{'C'}, uint32_t{'V'}, uint32_t{'A'},
+                        uint32_t{'Z'}, uint32_t{VK_SPACE}, uint32_t{VK_TAB},
+                        uint32_t{VK_F4}, uint32_t{'R'}}) {
+      mock::Expect(!ShouldPassKeyToLocalIme(true, composing, vk, true, false,
+                                            false, false),
+                   "Ctrl shortcuts must stay on remote");
+      mock::Expect(!ShouldPassKeyToLocalIme(true, composing, vk, false, true,
+                                            false, false),
+                   "pure Alt shortcuts must stay on remote");
+      mock::Expect(!ShouldPassKeyToLocalIme(true, composing, vk, false, false,
+                                            true, false),
+                   "Win shortcuts must stay on remote");
+      mock::Expect(!ShouldPassKeyToLocalIme(true, composing, vk, true, true,
+                                            false, false),
+                   "Ctrl+Alt shortcuts must stay on remote");
+      mock::Expect(!ShouldPassKeyToLocalIme(true, composing, vk, true, true,
+                                            true, true),
+                   "Win+AltGr must stay on remote");
+    }
+  }
+
+  // 3. AltGr allows character keys locally (both alt-only and Windows LCtrl+RAlt forms).
+  for (bool ctrl_flag : {false, true}) {
+    mock::Expect(ShouldPassKeyToLocalIme(true, false, 'E', ctrl_flag, true,
+                                         false, true),
+                 "AltGr+E must pass locally");
+    mock::Expect(ShouldPassKeyToLocalIme(true, false, '2', ctrl_flag, true,
+                                         false, true),
+                 "AltGr+2 must pass locally");
+    mock::Expect(ShouldPassKeyToLocalIme(true, false, VK_OEM_1, ctrl_flag, true,
+                                         false, true),
+                 "AltGr+OEM must pass locally");
+    mock::Expect(!ShouldPassKeyToLocalIme(true, false, VK_F4, ctrl_flag, true,
+                                          false, true),
+                 "AltGr+F4 must stay on remote");
+    mock::Expect(!ShouldPassKeyToLocalIme(true, false, VK_LEFT, ctrl_flag, true,
+                                          false, true),
+                 "AltGr+Left non-composing must stay on remote");
+  }
+
+  // 4. Non-composing: characters & IME toggles pass locally; navigation/control stay remote.
+  for (uint32_t vk : {uint32_t{'A'}, uint32_t{'Z'}, uint32_t{'0'}, uint32_t{'9'},
+                      uint32_t{VK_NUMPAD0}, uint32_t{VK_NUMPAD9},
+                      uint32_t{VK_OEM_1}, uint32_t{VK_OEM_COMMA},
+                      uint32_t{VK_OEM_PERIOD}, uint32_t{VK_OEM_2},
+                      uint32_t{VK_OEM_4}, uint32_t{VK_OEM_7},
+                      uint32_t{VK_OEM_102}, uint32_t{VK_KANA},
+                      uint32_t{VK_KANJI}, uint32_t{VK_CONVERT},
+                      uint32_t{VK_NONCONVERT}, uint32_t{VK_PROCESSKEY},
+                      uint32_t{0x16u}, uint32_t{0x1Au}}) {
+    mock::Expect(ShouldPassKeyToLocalIme(true, false, vk, false, false, false,
+                                         false),
+                 "character/IME key must pass locally when non-composing");
+  }
+  for (uint32_t vk : {uint32_t{VK_F1}, uint32_t{VK_F5}, uint32_t{VK_F12},
+                      uint32_t{VK_RETURN}, uint32_t{VK_BACK}, uint32_t{VK_TAB},
+                      uint32_t{VK_ESCAPE}, uint32_t{VK_SPACE},
+                      uint32_t{VK_DELETE}, uint32_t{VK_INSERT},
+                      uint32_t{VK_HOME}, uint32_t{VK_END}, uint32_t{VK_PRIOR},
+                      uint32_t{VK_NEXT}, uint32_t{VK_LEFT}, uint32_t{VK_UP},
+                      uint32_t{VK_RIGHT}, uint32_t{VK_DOWN},
+                      uint32_t{VK_LSHIFT}, uint32_t{VK_RSHIFT}}) {
+    mock::Expect(!ShouldPassKeyToLocalIme(true, false, vk, false, false, false,
+                                          false),
+                 "navigation/control key must route to remote when non-composing");
+  }
+
+  // 5. Composing: candidate selection & editing keys pass locally; F-keys/Insert stay remote.
+  for (uint32_t vk : {uint32_t{'A'}, uint32_t{'1'}, uint32_t{VK_OEM_MINUS},
+                      uint32_t{VK_OEM_PLUS}, uint32_t{VK_SPACE},
+                      uint32_t{VK_RETURN}, uint32_t{VK_BACK},
+                      uint32_t{VK_ESCAPE}, uint32_t{VK_LEFT}, uint32_t{VK_UP},
+                      uint32_t{VK_RIGHT}, uint32_t{VK_DOWN}, uint32_t{VK_PRIOR},
+                      uint32_t{VK_NEXT}, uint32_t{VK_HOME}, uint32_t{VK_END},
+                      uint32_t{VK_SHIFT}, uint32_t{VK_LSHIFT},
+                      uint32_t{VK_RSHIFT}, uint32_t{VK_TAB},
+                      uint32_t{VK_DELETE}, uint32_t{VK_CONVERT},
+                      uint32_t{VK_PROCESSKEY}}) {
+    mock::Expect(ShouldPassKeyToLocalIme(true, true, vk, false, false, false,
+                                         false),
+                 "composing candidate/edit key must pass locally");
+  }
+  for (uint32_t vk : {uint32_t{VK_F1}, uint32_t{VK_F12}, uint32_t{VK_INSERT}}) {
+    mock::Expect(!ShouldPassKeyToLocalIme(true, true, vk, false, false, false,
+                                          false),
+                 "non-IME function/insert key must stay on remote while composing");
+  }
+  return 1;
+}
+
+int TestLocalImeHookRouting() {
+  int scenarios = 0;
+
+  // Scenario A: Non-composing local IME passes character/IME keys locally,
+  // forwards navigation/shortcuts to remote, mirrors Shift for uppercase/EN-CN.
+  {
+    mock::Reset('A', "local_ime_non_composing");
+    crossdesk::PlatformKeyboardCapturer capturer;
+    capturer.SetLocalImeEnabled(true);
+    capturer.SetLocalImeComposing(false);
+    mock::steps.push_back([](MSG&) {
+      // Plain character -> local only.
+      mock::Event('A', true, mock::stream, false);
+      mock::Event('A', false, mock::stream, false);
+      // Navigation/control keys -> swallowed & forwarded to remote.
+      mock::Event(VK_RETURN, true, mock::stream, true);
+      mock::Event(VK_RETURN, false, mock::stream, true);
+      mock::Event(VK_LEFT, true, mock::stream, true);
+      mock::Event(VK_LEFT, false, mock::stream, true);
+      mock::Event(VK_F5, true, mock::stream, true);
+      mock::Event(VK_F5, false, mock::stream, true);
+      // Ctrl+C shortcut -> forwarded to remote.
+      mock::Event(VK_LCONTROL, true, mock::stream, false, false, 10);
+      mock::Event('C', true, mock::stream, true, false, 15);
+      mock::Event('C', false, mock::stream, true, false, 20);
+      mock::Event(VK_LCONTROL, false, mock::stream, false, false, 25);
+      // Shift+A -> Shift mirrored to Windows & remote; 'A' passes locally.
+      mock::Event(VK_LSHIFT, true, mock::stream, false, false, 30);
+      mock::Event('A', true, mock::stream, false, false, 35);
+      mock::Event('A', false, mock::stream, false, false, 40);
+      mock::Event(VK_LSHIFT, false, mock::stream, false, false, 45);
+      // AltGr+E -> LCtrl+RAlt same timestamp; 'E' passes locally.
+      mock::Event(VK_LCONTROL, true, mock::stream, false, false, 50);
+      mock::Event(VK_RMENU, true, mock::stream, false, false, 50);
+      mock::Event('E', true, mock::stream, false, false, 55);
+      mock::Event('E', false, mock::stream, false, false, 60);
+      mock::Event(VK_RMENU, false, mock::stream, false, false, 65);
+      mock::Event(VK_LCONTROL, false, mock::stream, false, false, 65);
+    });
+    auto finished = mock::finished.get_future();
+    const int result = capturer.Hook(&mock::Forward, nullptr);
+    mock::Expect(result == 0, "capture must start");
+    if (result == 0) {
+      finished.wait();
+      capturer.Unhook();
+      auto count_forwarded = [](int vk) {
+        int count = 0;
+        for (const auto& ev : mock::forwarded) {
+          if (ev.key_code == vk) ++count;
+        }
+        return count;
+      };
+      mock::Expect(count_forwarded('A') == 0, "'A' must not forward to remote");
+      mock::Expect(count_forwarded('E') == 0, "AltGr 'E' must not forward to remote");
+      mock::Expect(count_forwarded('C') == 2, "Ctrl+C must forward down+up to remote");
+      mock::Expect(count_forwarded(VK_RETURN) == 2, "Enter must forward when non-composing");
+      mock::Expect(count_forwarded(VK_LEFT) == 2, "Left arrow must forward when non-composing");
+      mock::Expect(count_forwarded(VK_F5) == 2, "F5 must forward when non-composing");
+      mock::Expect(!mock::windows_down[VK_LSHIFT] &&
+                       !mock::windows_down[VK_LCONTROL] &&
+                       !mock::windows_down[VK_RMENU],
+                   "all local modifiers must be released");
+    }
+    ++scenarios;
+  }
+
+  // Scenario B: Composing local IME passes candidate keys locally and keeps
+  // key-up ownership local even when composing ends before key-up.
+  {
+    mock::Reset(VK_SPACE, "local_ime_composing_and_transition");
+    crossdesk::PlatformKeyboardCapturer capturer;
+    capturer.SetLocalImeEnabled(true);
+    capturer.SetLocalImeComposing(true);
+    mock::steps.push_back([&capturer](MSG&) {
+      mock::Event(VK_DOWN, true, mock::stream, false);
+      mock::Event(VK_DOWN, false, mock::stream, false);
+      mock::Event(VK_PRIOR, true, mock::stream, false);
+      mock::Event(VK_PRIOR, false, mock::stream, false);
+      // Shift pressed while composing, released after composing ends -> stays local.
+      mock::Event(VK_LSHIFT, true, mock::stream, false);
+      // Enter commits candidate and clears composing before key-up.
+      mock::Event(VK_RETURN, true, mock::stream, false);
+      capturer.SetLocalImeComposing(false);
+      mock::Event(VK_RETURN, false, mock::stream, false);
+      mock::Event(VK_LSHIFT, false, mock::stream, false);
+      // Ctrl+V while composing still reaches remote.
+      capturer.SetLocalImeComposing(true);
+      mock::Event(VK_LCONTROL, true, mock::stream, false, false, 100);
+      mock::Event('V', true, mock::stream, true, false, 105);
+      mock::Event('V', false, mock::stream, true, false, 110);
+      mock::Event(VK_LCONTROL, false, mock::stream, false, false, 115);
+    });
+    auto finished = mock::finished.get_future();
+    const int result = capturer.Hook(&mock::Forward, nullptr);
+    mock::Expect(result == 0, "capture must start");
+    if (result == 0) {
+      finished.wait();
+      capturer.Unhook();
+      auto count_forwarded = [](int vk) {
+        int count = 0;
+        for (const auto& ev : mock::forwarded) {
+          if (ev.key_code == vk) ++count;
+        }
+        return count;
+      };
+      mock::Expect(count_forwarded(VK_DOWN) == 0, "Down while composing must stay local");
+      mock::Expect(count_forwarded(VK_PRIOR) == 0, "PageUp while composing must stay local");
+      mock::Expect(count_forwarded(VK_RETURN) == 0,
+                   "Enter commit and its post-composition release must stay local");
+      mock::Expect(count_forwarded(VK_LSHIFT) == 0,
+                   "Shift during composition and its post-composition release must stay local");
+      mock::Expect(count_forwarded('V') == 2, "Ctrl+V while composing must forward to remote");
+    }
+    ++scenarios;
+  }
+
+  return scenarios;
 }
 
 }  // namespace
@@ -234,6 +460,8 @@ int main() {
     Run(key);
     ++scenarios;
   }
+  scenarios += TestLocalImePredicate();
+  scenarios += TestLocalImeHookRouting();
   std::cout << scenarios << " keyboard capture scenarios: "
             << (mock::ok ? "PASS" : "FAIL") << '\n';
   return mock::ok ? 0 : 1;

@@ -104,6 +104,11 @@ struct AdaptivePhysicalTarget {
   std::vector<std::pair<int, int>> supported_modes;
   // Captures the original mode credentials and restores dynamically on call.
   std::function<bool()> capture_restore_fn;
+  // True when the resolved display is the active privacy-isolated virtual
+  // monitor (e.g. usbmmidd DISPLAY25 owned by privacy_display_off) so Step 1
+  // can dynamically switch supported modes while RestoreLocked() stays safe
+  // after privacy ends and the isolated monitor is unplugged.
+  bool is_privacy_isolated = false;
 };
 
 struct AdaptiveVirtualDriverStatus {
@@ -231,16 +236,15 @@ class AdaptiveDisplayMatcher {
       return result;
     }
 
-    if (backend_.is_privacy_display_active &&
-        backend_.is_privacy_display_active()) {
-      result.status = AdaptiveMatchStatus::kBlockedByPrivacy;
-      result.reason = "privacy_display_active";
-      return result;
-    }
+    const bool privacy_active =
+        backend_.is_privacy_display_active &&
+        backend_.is_privacy_display_active();
 
     // Drain any deferred release from an earlier privacy overlap before making
-    // new topology changes.
-    if (pending_virtual_release_) {
+    // new topology changes when privacy is no longer active. While privacy is
+    // active we still allow Step 1 dynamic mode matching on the isolated
+    // display without touching the usbmmidd plug/unplug stack.
+    if (pending_virtual_release_ && !privacy_active) {
       auto drained = DrainPendingVirtualReleaseLocked();
       if (!drained.restored) {
         result.status = drained.deferred
@@ -253,7 +257,7 @@ class AdaptiveDisplayMatcher {
     }
 
     // Fast path: active virtual display already satisfies this request.
-    if (mode_ == AdaptiveMatchMode::kVirtualDisplay &&
+    if (!privacy_active && mode_ == AdaptiveMatchMode::kVirtualDisplay &&
         virtual_display_slot_ == request.display_slot &&
         virtual_applied_width_ == request.target_width &&
         virtual_applied_height_ == request.target_height) {
@@ -265,9 +269,11 @@ class AdaptiveDisplayMatcher {
       return result;
     }
 
-    // If we previously switched a physical display and the controller now
-    // requests its original native resolution, restore cleanly to inactive.
+    // If we previously switched a display and the controller now requests its
+    // original native resolution, restore cleanly to inactive. Avoid trying to
+    // restore a physical monitor that is hidden while privacy isolation is on.
     if (mode_ == AdaptiveMatchMode::kPhysicalSwitched &&
+        (!privacy_active || saved_physical_was_privacy_isolated_) &&
         saved_original_width_ == request.target_width &&
         saved_original_height_ == request.target_height &&
         (request.target_display_key.empty() ||
@@ -383,6 +389,8 @@ class AdaptiveDisplayMatcher {
             saved_physical_key_ = physical.display_key;
             saved_original_width_ = physical.current_width;
             saved_original_height_ = physical.current_height;
+            saved_physical_was_privacy_isolated_ =
+                privacy_active || physical.is_privacy_isolated;
             saved_physical_restore_ = std::move(captured_restore);
           }
           mode_ = AdaptiveMatchMode::kPhysicalSwitched;
@@ -411,6 +419,12 @@ class AdaptiveDisplayMatcher {
         return result;
       }
     } else if (!request.allow_virtual_display) {
+      if (privacy_active) {
+        result.status = AdaptiveMatchStatus::kBlockedByPrivacy;
+        result.active_mode = mode_;
+        result.reason = "privacy_display_active";
+        return result;
+      }
       result.status = AdaptiveMatchStatus::kInvalidRequest;
       result.active_mode = mode_;
       result.reason = "target_display_unavailable";
@@ -418,6 +432,14 @@ class AdaptiveDisplayMatcher {
     }
 
     // Step 2: On-demand usbmmidd virtual display with independent ownership.
+    // Never plug or unplug another usbmmidd monitor while privacy isolation
+    // owns the single isolated display and LIFO driver stack.
+    if (privacy_active) {
+      result.status = AdaptiveMatchStatus::kBlockedByPrivacy;
+      result.active_mode = mode_;
+      result.reason = "privacy_display_active";
+      return result;
+    }
     const int virtual_w = request.target_width & ~1;
     const int virtual_h = request.target_height & ~1;
     if (virtual_w < kMinDimension || virtual_h < kMinDimension) {
@@ -587,8 +609,14 @@ class AdaptiveDisplayMatcher {
           !backend_.is_user_desktop_active()) {
         return {false, true, "user_desktop_inactive"};
       }
-      const bool ok =
-          !saved_physical_restore_ || saved_physical_restore_();
+      bool ok = !saved_physical_restore_ || saved_physical_restore_();
+      if (!ok && saved_physical_was_privacy_isolated_ &&
+          backend_.is_privacy_display_active &&
+          !backend_.is_privacy_display_active()) {
+        // Privacy mode has already ended and unplugged the isolated virtual
+        // display while restoring the physical topology.
+        ok = true;
+      }
       if (!ok) {
         return {false, false, "physical_restore_failed"};
       }
@@ -596,6 +624,7 @@ class AdaptiveDisplayMatcher {
       saved_physical_key_.clear();
       saved_original_width_ = 0;
       saved_original_height_ = 0;
+      saved_physical_was_privacy_isolated_ = false;
       mode_ = AdaptiveMatchMode::kInactive;
       return {true, false, ""};
     }
@@ -655,6 +684,7 @@ class AdaptiveDisplayMatcher {
   std::string saved_physical_key_;
   int saved_original_width_ = 0;
   int saved_original_height_ = 0;
+  bool saved_physical_was_privacy_isolated_ = false;
   std::function<bool()> saved_physical_restore_;
 
   // Virtual display ownership state (strictly isolated from headless/privacy).

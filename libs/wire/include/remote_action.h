@@ -330,6 +330,9 @@ struct HostInfo {
   bool extended_display_driver_ready;
   uint8_t extended_display_max_count;
   bool extended_display_only;
+  // Optional capability indicating the host accepts extended 5-tier video
+  // quality presets (0..4). Absent on legacy hosts that only accept 0..2.
+  bool supports_extended_video_quality;
 };
 
 struct ServiceStatus {
@@ -369,7 +372,7 @@ inline constexpr const char* kHdrReasonEncoderInitFailed = "encoder_init_failed"
 inline constexpr const char* kHdrReasonHardwareAccelOff = "hardware_accel_off";
 
 struct VideoSettings {
-  int quality;     // 0: low, 1: medium, 2: high
+  int quality;     // 0: low (4M), 1: medium (10M), 2: high (20M), 3: ultra (35M), 4: original (50M)
   int frame_rate;  // One of kVideoFrameRates.
   int preference;  // 0: frame rate, 1: quality, 2: balanced
   uint32_t request_id;
@@ -497,8 +500,23 @@ struct RemoteUpdateStatus {
   std::string reason;
 };
 
+inline constexpr int kMinVideoQuality = 0;
+inline constexpr int kLegacyMaxVideoQuality = 2;
+inline constexpr int kMaxVideoQuality = 4;
+
+// Clamps a controller-selected video quality preset to the range accepted by
+// the connected host so legacy hosts (0..2 only) never reject 3/4 packets.
+inline constexpr uint8_t ClampVideoQualityForHost(
+    uint8_t quality, bool host_supports_extended_quality) noexcept {
+  const uint8_t max_quality = static_cast<uint8_t>(
+      host_supports_extended_quality ? kMaxVideoQuality
+                                     : kLegacyMaxVideoQuality);
+  return quality > max_quality ? max_quality : quality;
+}
+
 inline bool ValidVideoSettings(const VideoSettings& settings) {
-  return settings.quality >= 0 && settings.quality <= 2 &&
+  return settings.quality >= kMinVideoQuality &&
+         settings.quality <= kMaxVideoQuality &&
          IsVideoFrameRate(settings.frame_rate) &&
          settings.preference >= 0 && settings.preference <= 2;
 }

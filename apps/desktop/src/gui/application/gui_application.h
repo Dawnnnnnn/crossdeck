@@ -240,7 +240,8 @@ private:
   void SyncStreamExtendedDisplay(StreamView& view);
   void ApplyRemoteAppSeamlessMode(StreamView& view, bool enabled);
   void AdaptStreamWindowForRemoteApp(StreamView& view, int target_width,
-                                     int target_height);
+                                     int target_height,
+                                     bool force_after_restore = false);
   void SyncRemoteAppSubWindows(StreamView& view, const RemoteAppSnapshot& ra,
                                bool connected);
   bool OpenRemoteAppSubWindow(StreamView& view, int slot,
@@ -249,8 +250,14 @@ private:
                                bool notify_host = true);
   void BindRemoteAppSubWindowInput(StreamView& view, int slot);
   void AdaptRemoteAppSubWindowSize(StreamView& view, int slot, int target_width,
-                                   int target_height);
+                                   int target_height,
+                                   bool force_after_restore = false);
   void HandleRemoteAppLocalResize(StreamView& view, const RemoteAppSnapshot& ra);
+  void HandleRemoteAppBeginLocalMove(const std::string& remote_id, int slot,
+                                     uint64_t window_id);
+  void SyncLocalImeState();
+  void SyncStreamLocalImeUi(StreamView& view, bool connected,
+                            bool remote_app_active);
   void SyncDisplayWindows(StreamView& view);
   void BindDisplayWindowInput(StreamView& view, int slot);
   bool SwitchStreamDisplay(StreamView& view, int slot);
@@ -368,7 +375,8 @@ private:
   void EndSensitivityCapture(StreamView& view, std::optional<VideoPoint> handoff = {},
                              std::optional<VideoEdge> edge = {}, bool keep_drag = false);
   std::optional<VideoPoint> MapRemotePointer(RemoteSession& session, float x, float y,
-                                             bool apply_sensitivity = true);
+                                             bool apply_sensitivity = true,
+                                             bool allow_extrapolation = false);
   void SyncPointerShift(bool shift);
   void FlushPointerMove();
   void SendPointerInput(int button, int kind, float x, float y, bool shift,
@@ -433,6 +441,11 @@ private:
   std::string last_focused_remote_app_peer_;
   int last_focused_remote_app_slot_ = -1;
   uint64_t last_focused_remote_app_window_id_ = 0;
+#ifdef _WIN32
+  void* local_ime_hwnd_ = nullptr;
+  bool local_ime_hwnd_enabled_ = false;
+  std::string local_ime_remote_id_;
+#endif
 #if (defined(__linux__) && !defined(__OHOS__)) && !defined(__APPLE__)
   bool use_xwayland_gui_ = false;
   bool use_x11_custom_titlebar_ = false;

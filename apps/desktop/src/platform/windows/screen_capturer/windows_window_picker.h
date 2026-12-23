@@ -250,6 +250,7 @@ inline bool QueryWindowsWindowInfo(HWND hwnd, RemoteAppWindowInfo* out_info) {
   DWORD pid = 0;
   GetWindowThreadProcessId(hwnd, &pid);
   const bool iconic = IsIconic(hwnd) != FALSE;
+  const bool maximized = !iconic && (IsZoomed(hwnd) != FALSE);
 
   RemoteAppRect bounds{};
   if (iconic) {
@@ -285,6 +286,7 @@ inline bool QueryWindowsWindowInfo(HWND hwnd, RemoteAppWindowInfo* out_info) {
   info.active = (GetForegroundWindow() == hwnd);
   info.topmost = (ex_style & WS_EX_TOPMOST) != 0;
   info.elevated = elevated;
+  info.maximized = maximized;
 
   *out_info = std::move(info);
   return true;
@@ -377,8 +379,16 @@ inline std::vector<RemoteAppWindowInfo> EnumerateWindowsRemoteAppWindows(
 
 inline bool RestoreWindowsWindowSafe(HWND hwnd) {
   if (IsCurrentProcessLocalSystem() || !hwnd || !IsWindow(hwnd)) return false;
-  if (IsIconic(hwnd) != FALSE) {
+  if (IsIconic(hwnd) != FALSE || IsZoomed(hwnd) != FALSE) {
     return ShowWindowAsync(hwnd, SW_RESTORE) != FALSE;
+  }
+  return true;
+}
+
+inline bool MaximizeWindowsWindowSafe(HWND hwnd) {
+  if (IsCurrentProcessLocalSystem() || !hwnd || !IsWindow(hwnd)) return false;
+  if (IsZoomed(hwnd) == FALSE) {
+    return ShowWindowAsync(hwnd, SW_MAXIMIZE) != FALSE;
   }
   return true;
 }

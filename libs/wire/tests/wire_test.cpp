@@ -8,6 +8,7 @@
 #include <display_stream_id.h>
 #include <file_transfer_format.h>
 #include <port_forward_protocol.h>
+#include <preview_subscription.h>
 #include <remote_action.h>
 #include <remote_app_protocol.h>
 #include <stream_names.h>
@@ -2640,6 +2641,347 @@ int main() {
                                                                   &parsed_rec),
                    "malformed ExtendedDisplayRecoveryRecord must be rejected");
     }
+  }
+
+  // 5-tier video quality (0..4), HostInfo::supports_extended_video_quality,
+  // and ClampVideoQualityForHost backward compatibility.
+  {
+    ok &= Expect(crossdesk::ClampVideoQualityForHost(0, false) == 0 &&
+                     crossdesk::ClampVideoQualityForHost(1, false) == 1 &&
+                     crossdesk::ClampVideoQualityForHost(2, false) == 2 &&
+                     crossdesk::ClampVideoQualityForHost(3, false) == 2 &&
+                     crossdesk::ClampVideoQualityForHost(4, false) == 2 &&
+                     crossdesk::ClampVideoQualityForHost(255, false) == 2 &&
+                     crossdesk::ClampVideoQualityForHost(0, true) == 0 &&
+                     crossdesk::ClampVideoQualityForHost(2, true) == 2 &&
+                     crossdesk::ClampVideoQualityForHost(3, true) == 3 &&
+                     crossdesk::ClampVideoQualityForHost(4, true) == 4 &&
+                     crossdesk::ClampVideoQualityForHost(5, true) == 4 &&
+                     crossdesk::ClampVideoQualityForHost(255, true) == 4,
+                 "ClampVideoQualityForHost must clamp legacy hosts to <=2 and extended hosts to <=4");
+
+    // HostInfo::supports_extended_video_quality default omission, round trip, and malformed fallback.
+    auto vq_host = crossdesk::MakeHostInformation("QualityHost", {}, false);
+    const auto vq_default_json = vq_host.to_json();
+    ok &= Expect(!vq_host.i.supports_extended_video_quality &&
+                     vq_default_json.find("supports_extended_video_quality") ==
+                         std::string::npos,
+                 "default HostInfo must omit supports_extended_video_quality");
+
+    vq_host.i.supports_extended_video_quality = true;
+    const auto vq_full_json = vq_host.to_json();
+    crossdesk::RemoteAction vq_decoded{};
+    ok &= Expect(vq_full_json.find("\"supports_extended_video_quality\":true") !=
+                         std::string::npos &&
+                     vq_decoded.from_json(vq_full_json) &&
+                     vq_decoded.i.supports_extended_video_quality,
+                 "HostInfo::supports_extended_video_quality must round trip");
+    crossdesk::FreeRemoteAction(vq_decoded);
+    crossdesk::FreeRemoteAction(vq_host);
+
+    for (const auto& bad : std::vector<std::string>{
+             "",
+             R"(,"supports_extended_video_quality":false)",
+             R"(,"supports_extended_video_quality":null)",
+             R"(,"supports_extended_video_quality":"true")",
+             R"(,"supports_extended_video_quality":1)",
+             R"(,"supports_extended_video_quality":[])"}) {
+      const auto msg =
+          R"({"type":3,"host_info":{"host_name":"Legacy","display_num":0,"displays":[])" +
+          bad + "}}";
+      crossdesk::RemoteAction legacy{};
+      legacy.i.supports_extended_video_quality = true;
+      ok &= Expect(legacy.from_json(msg) &&
+                       !legacy.i.supports_extended_video_quality,
+                   "missing or malformed supports_extended_video_quality must default to false");
+      crossdesk::FreeRemoteAction(legacy);
+    }
+
+    // VideoSettings and video_settings_status accept quality 0..4 and reject <0 / >4.
+    for (int q = 0; q <= 4; ++q) {
+      crossdesk::RemoteAction req{};
+      req.type = crossdesk::ControlType::video_settings;
+      req.vs = {};
+      req.vs.quality = q;
+      req.vs.frame_rate = 60;
+      req.vs.preference = 1;
+      req.vs.request_id = static_cast<uint32_t>(100 + q);
+      const auto wire = req.to_json();
+      crossdesk::RemoteAction decoded{};
+      ok &= Expect(crossdesk::ValidVideoSettings(req.vs) &&
+                       !wire.empty() && decoded.from_json(wire) &&
+                       decoded.type == crossdesk::ControlType::video_settings &&
+                       decoded.vs.quality == q &&
+                       decoded.vs.frame_rate == 60 &&
+                       decoded.vs.preference == 1,
+                   "5-tier video_settings round trip failed");
+
+      req.type = crossdesk::ControlType::video_settings_status;
+      req.vs.accepted = true;
+      const auto st_wire = req.to_json();
+      ok &= Expect(!st_wire.empty() && decoded.from_json(st_wire) &&
+                       decoded.type == crossdesk::ControlType::video_settings_status &&
+                       decoded.vs.quality == q && decoded.vs.accepted,
+                   "5-tier video_settings_status round trip failed");
+    }
+
+    for (int bad_q : {-1, 5, 99}) {
+      crossdesk::RemoteAction bad_req{};
+      bad_req.type = crossdesk::ControlType::video_settings;
+      bad_req.vs = {};
+      bad_req.vs.quality = bad_q;
+      bad_req.vs.frame_rate = 60;
+      bad_req.vs.preference = 1;
+      bad_req.vs.request_id = 200;
+      ok &= Expect(!crossdesk::ValidVideoSettings(bad_req.vs) &&
+                       bad_req.to_json().empty(),
+                   "out-of-range video quality must not encode");
+    }
+    crossdesk::RemoteAction bad_vs_decoded{};
+    for (const auto& bad_json : std::vector<std::string>{
+             R"({"type":11,"video_settings":{"quality":-1,"frame_rate":60,"preference":1,"request_id":1}})",
+             R"({"type":11,"video_settings":{"quality":5,"frame_rate":60,"preference":1,"request_id":2}})",
+             R"({"type":12,"video_settings":{"quality":5,"frame_rate":60,"preference":1,"request_id":3,"accepted":true}})",
+             R"({"type":11,"video_settings":{"quality":18446744073709551615,"frame_rate":60,"preference":1,"request_id":4}})"}) {
+      ok &= Expect(!bad_vs_decoded.from_json(bad_json),
+                   "out-of-range video_settings quality must be rejected on decode");
+    }
+
+    // PreviewSubscription accepts 5-tier quality 0..4 and rejects <0 / >4.
+    for (int q = crossdesk::kMinVideoQuality; q <= crossdesk::kMaxVideoQuality; ++q) {
+      auto sub = crossdesk::PreviewSubscription::Interactive(q, 60, 1, true);
+      sub.request_id = static_cast<uint32_t>(300 + q);
+      sub.version = 2;
+      sub.width = 1920;
+      sub.height = 1080;
+      const auto parsed = crossdesk::PreviewSubscription::Parse(sub.ToJson());
+      ok &= Expect(parsed.has_value() && parsed->quality == q &&
+                       parsed->SameSettings(sub),
+                   "PreviewSubscription must accept 5-tier video quality 0..4");
+    }
+    for (const auto& bad_sub_json : std::vector<std::string>{
+             R"({"type":"deskhub_preview","version":1,"request_id":1,"fps":60,"quality":-1,"frame_rate":60,"preference":1})",
+             R"({"type":"deskhub_preview","version":1,"request_id":2,"fps":60,"quality":5,"frame_rate":60,"preference":1})",
+             R"({"type":"deskhub_preview","version":1,"request_id":3,"fps":60,"quality":18446744073709551615,"frame_rate":60,"preference":1})"}) {
+      const auto parsed = crossdesk::PreviewSubscription::Parse(
+          nlohmann::json::parse(bad_sub_json));
+      ok &= Expect(!parsed.has_value(),
+                   "PreviewSubscription must reject out-of-range quality");
+    }
+  }
+
+  // RemoteApp maximized sync, MaximizeWindow, BeginLocalMove, and drag extrapolation.
+  {
+    // Optional maximized field on RemoteAppWindowInfo & RemoteAppState: omitted when false.
+    crossdesk::RemoteAppWindowInfo win_normal{};
+    win_normal.window_id = 0x1111;
+    win_normal.title = "Normal";
+    win_normal.app_name = "notepad.exe";
+    win_normal.width = 800;
+    win_normal.height = 600;
+    const auto normal_list_wire = crossdesk::EncodeRemoteAppMessage(
+        crossdesk::MakeWindowListResponse({win_normal}, 1, 0));
+    crossdesk::RemoteAppMessage ra_decoded{};
+    ok &= Expect(!normal_list_wire.empty() &&
+                     normal_list_wire.find("\"maximized\"") == std::string::npos &&
+                     crossdesk::DecodeRemoteAppMessage(normal_list_wire, &ra_decoded) &&
+                     ra_decoded.windows.size() == 1 &&
+                     !ra_decoded.windows[0].maximized,
+                 "default RemoteAppWindowInfo must omit maximized and decode false");
+
+    crossdesk::RemoteAppWindowInfo win_max = win_normal;
+    win_max.window_id = 0x2222;
+    win_max.maximized = true;
+    const auto max_list_msg =
+        crossdesk::MakeWindowListResponse({win_normal, win_max}, 2, 0);
+    const auto max_list_wire = crossdesk::EncodeRemoteAppMessage(max_list_msg);
+    ok &= Expect(!max_list_wire.empty() &&
+                     max_list_wire.find("\"maximized\":true") != std::string::npos &&
+                     crossdesk::DecodeRemoteAppMessage(max_list_wire, &ra_decoded) &&
+                     ra_decoded == max_list_msg &&
+                     !ra_decoded.windows[0].maximized &&
+                     ra_decoded.windows[1].maximized,
+                 "RemoteAppWindowInfo maximized=true must round trip");
+
+    crossdesk::RemoteAppState st{};
+    st.active = true;
+    st.slot = 1;
+    st.window_id = 0x3333;
+    st.title = "Edge";
+    st.app_name = "msedge.exe";
+    st.width = 1920;
+    st.height = 1040;
+    const auto st_default_wire =
+        crossdesk::EncodeRemoteAppMessage(crossdesk::MakeWindowStateEvent(st, 3));
+    ok &= Expect(!st_default_wire.empty() &&
+                     st_default_wire.find("\"maximized\"") == std::string::npos &&
+                     crossdesk::DecodeRemoteAppMessage(st_default_wire, &ra_decoded) &&
+                     !ra_decoded.state.maximized,
+                 "default RemoteAppState must omit maximized and decode false");
+
+    st.maximized = true;
+    const auto st_max_evt = crossdesk::MakeWindowStateEvent(st, 4);
+    const auto st_max_wire = crossdesk::EncodeRemoteAppMessage(st_max_evt);
+    ok &= Expect(!st_max_wire.empty() &&
+                     st_max_wire.find("\"maximized\":true") != std::string::npos &&
+                     crossdesk::DecodeRemoteAppMessage(st_max_wire, &ra_decoded) &&
+                     ra_decoded == st_max_evt &&
+                     ra_decoded.state.maximized,
+                 "RemoteAppState maximized=true must round trip");
+
+    // Legacy JSON without maximized resets stale maximized=true back to false.
+    const std::string legacy_state_json =
+        R"({"type":"remote_app","version":1,"action":"window_state","slot":0,"state":{"active":true,"slot":0,"window_id":10,"width":800,"height":600}})";
+    ok &= Expect(crossdesk::DecodeRemoteAppMessage(legacy_state_json, &ra_decoded) &&
+                     !ra_decoded.state.maximized,
+                 "legacy window_state JSON without maximized must default to false");
+
+    // X11 window can report both minimized and maximized simultaneously, while closed+maximized is invalid.
+    crossdesk::RemoteAppState x11_min_max = st;
+    x11_min_max.minimized = true;
+    x11_min_max.maximized = true;
+    ok &= Expect(crossdesk::ValidateRemoteAppState(x11_min_max),
+                 "minimized+maximized state must remain valid for X11");
+    crossdesk::RemoteAppState closed_max = st;
+    closed_max.closed = true;
+    closed_max.maximized = true;
+    ok &= Expect(!crossdesk::ValidateRemoteAppState(closed_max) &&
+                     crossdesk::EncodeRemoteAppMessage(
+                         crossdesk::MakeWindowStateEvent(closed_max, 5))
+                         .empty(),
+                 "closed+maximized state must be rejected");
+
+    // MaximizeWindow and BeginLocalMove wire round-trips and validation.
+    const auto max_req =
+        crossdesk::MakeMaximizeWindowRequest(0x00007FF0AABBCCDDULL, 91, 2);
+    const auto max_wire = crossdesk::EncodeRemoteAppMessage(max_req);
+    ok &= Expect(!max_wire.empty() &&
+                     max_wire.find("\"action\":\"maximize_window\"") !=
+                         std::string::npos &&
+                     crossdesk::DecodeRemoteAppMessage(max_wire, &ra_decoded) &&
+                     ra_decoded == max_req &&
+                     ra_decoded.action == crossdesk::RemoteAppAction::MaximizeWindow &&
+                     ra_decoded.slot == 2 &&
+                     ra_decoded.window_id == 0x00007FF0AABBCCDDULL,
+                 "maximize_window round trip failed");
+
+    const auto move_evt =
+        crossdesk::MakeBeginLocalMoveEvent(0x00007FF011223344ULL, 92, 1);
+    const auto move_wire = crossdesk::EncodeRemoteAppMessage(move_evt);
+    ok &= Expect(!move_wire.empty() &&
+                     move_wire.find("\"action\":\"begin_local_move\"") !=
+                         std::string::npos &&
+                     crossdesk::DecodeRemoteAppMessage(move_wire, &ra_decoded) &&
+                     ra_decoded == move_evt &&
+                     ra_decoded.action == crossdesk::RemoteAppAction::BeginLocalMove &&
+                     ra_decoded.slot == 1 &&
+                     ra_decoded.window_id == 0x00007FF011223344ULL,
+                 "begin_local_move round trip failed");
+
+    // String-encoded window_id on begin_local_move & maximize_window.
+    ok &= Expect(crossdesk::DecodeRemoteAppMessage(
+                     R"({"type":"remote_app","version":1,"action":"begin_local_move","slot":0,"window_id":"42"})",
+                     &ra_decoded) &&
+                     ra_decoded.action == crossdesk::RemoteAppAction::BeginLocalMove &&
+                     ra_decoded.window_id == 42 &&
+                     crossdesk::DecodeRemoteAppMessage(
+                         R"({"type":"remote_app","version":1,"action":"maximize_window","slot":3,"window_id":"99"})",
+                         &ra_decoded) &&
+                     ra_decoded.action == crossdesk::RemoteAppAction::MaximizeWindow &&
+                     ra_decoded.slot == 3 && ra_decoded.window_id == 99,
+                 "string window_id must decode for maximize_window and begin_local_move");
+
+    // Malformed maximized / maximize_window / begin_local_move must be rejected.
+    for (const auto& bad_ra : std::vector<std::string>{
+             R"({"type":"remote_app","version":1,"action":"maximize_window"})",
+             R"({"type":"remote_app","version":1,"action":"maximize_window","window_id":0})",
+             R"({"type":"remote_app","version":1,"action":"begin_local_move"})",
+             R"({"type":"remote_app","version":1,"action":"begin_local_move","window_id":0})",
+             R"({"type":"remote_app","version":1,"action":"window_list","windows":[{"window_id":1,"left":0,"top":0,"width":100,"height":100,"maximized":"true"}]})",
+             R"({"type":"remote_app","version":1,"action":"window_state","slot":0,"state":{"active":true,"slot":0,"window_id":5,"maximized":1}})",
+             R"({"type":"remote_app","version":1,"action":"window_state","slot":0,"state":{"active":true,"slot":0,"window_id":5,"closed":true,"maximized":true}})"}) {
+      ok &= Expect(!crossdesk::DecodeRemoteAppMessage(bad_ra, &ra_decoded),
+                   "malformed maximized / maximize_window / begin_local_move must be rejected");
+    }
+
+    // MapWindowNormalizedToScreen & RemoteAppDragAnchor extrapolation + virtual desktop clamp.
+    crossdesk::RemoteAppFrameGeometry geom{};
+    geom.window_bounds = {100, 100, 800, 600};
+    geom.encoded_width = 800;
+    geom.encoded_height = 600;
+    const crossdesk::RemoteAppRect desktop_single{0, 0, 1920, 1080};
+    const crossdesk::RemoteAppRect desktop_multi{-1920, 0, 3840, 1080};
+    crossdesk::RemoteAppScreenPoint pt{};
+
+    // Default call (allow_extrapolation=false) still strictly clamps to [0, 1].
+    ok &= Expect(crossdesk::MapWindowNormalizedToScreen(-0.5f, 1.5f, geom, &pt) &&
+                     pt.pixel_x == 100 && pt.pixel_y == 699,
+                 "default MapWindowNormalizedToScreen must preserve [0, 1] clamping");
+
+    // Extrapolation enabled within virtual desktop bounds (using exact binary fractions).
+    ok &= Expect(crossdesk::MapWindowNormalizedToScreen(
+                     -0.125f, -0.125f, geom, &pt, true, &desktop_single) &&
+                     pt.pixel_x == 0 && pt.pixel_y == 25,
+                 "extrapolated coordinates inside virtual desktop must map outside window rect");
+    // Extrapolation beyond desktop bounds clamps cleanly to [left, right-1] x [top, bottom-1].
+    ok &= Expect(crossdesk::MapWindowNormalizedToScreen(
+                     -0.5f, -0.5f, geom, &pt, true, &desktop_single) &&
+                     pt.pixel_x == 0 && pt.pixel_y == 0 &&
+                     crossdesk::MapWindowNormalizedToScreen(
+                         2.5f, 2.0f, geom, &pt, true, &desktop_single) &&
+                     pt.pixel_x == 1919 && pt.pixel_y == 1079,
+                 "extrapolated coordinates must clamp to virtual desktop bounds");
+
+    // Multi-monitor negative left coordinates and [-2.0, 3.0] normalized ceiling.
+    ok &= Expect(crossdesk::MapWindowNormalizedToScreen(
+                     -1.0f, 0.5f, geom, &pt, true, &desktop_multi) &&
+                     pt.pixel_x == -700 && pt.pixel_y == 400 &&
+                     crossdesk::MapWindowNormalizedToScreen(
+                         -5.0f, 5.0f, geom, &pt, true, &desktop_multi) &&
+                     pt.pixel_x == -1500 && pt.pixel_y == 1079,
+                 "extrapolation must honor [-2.0, 3.0] norm bounds and negative-origin multi-monitor desktop");
+
+    // Extrapolation without virtual_desktop_bounds still enforces [-2.0, 3.0] & protocol coord bounds.
+    ok &= Expect(crossdesk::MapWindowNormalizedToScreen(-5.0f, 5.0f, geom, &pt, true) &&
+                     pt.pixel_x == -1500 && pt.pixel_y == 1900,
+                 "extrapolation without virtual desktop rect must still bound norm to [-2.0, 3.0]");
+
+    // RemoteAppDragAnchor extrapolates ONLY while anchored (button held) and clamps after release.
+    crossdesk::RemoteAppDragAnchor anchor{};
+    crossdesk::RemoteAppFrameGeometry live = geom;
+    // Before button-down (hover), even with allow_extrapolation=true, stay inside window [0, 1].
+    ok &= Expect(anchor.OnMove(-0.25f, -0.25f, live, &pt, true, &desktop_single) &&
+                     pt.pixel_x == 100 && pt.pixel_y == 100,
+                 "unanchored hover must remain clamped inside window bounds");
+    // Button-down latches anchor geometry; subsequent drag moves extrapolate past top/left edge
+    // and ignore live window origin jitter.
+    ok &= Expect(anchor.OnButtonDown(1u, 0.5f, 0.0625f, live, &pt, true, &desktop_single) &&
+                     anchor.IsAnchored() && pt.pixel_x == 500 && pt.pixel_y == 137,
+                 "drag anchor button-down must latch origin");
+    live.window_bounds.left = 20;
+    live.window_bounds.top = 20;
+    ok &= Expect(anchor.OnMove(-0.125f, -0.125f, live, &pt, true, &desktop_single) &&
+                     pt.pixel_x == 0 && pt.pixel_y == 25,
+                 "anchored drag move must extrapolate against anchor geometry");
+    ok &= Expect(anchor.OnButtonUp(1u, 1.5f, 1.5f, live, &pt, true, &desktop_single) &&
+                     !anchor.IsAnchored() && pt.pixel_x == 1300 && pt.pixel_y == 1000,
+                 "anchored drag release must extrapolate against anchor geometry and unanchor");
+    // After release, subsequent moves return to clamping against live window geometry.
+    ok &= Expect(anchor.OnMove(-0.5f, -0.5f, live, &pt, true, &desktop_single) &&
+                     pt.pixel_x == 20 && pt.pixel_y == 20,
+                 "post-release moves must revert to live window clamping");
+
+    // Extrapolated RemoteApp mouse wire packet survives JSON round-trip intact.
+    crossdesk::RemoteAction ext_mouse{};
+    ext_mouse.type = crossdesk::ControlType::mouse;
+    ext_mouse.m = {-0.5f, 1.75f, 0, crossdesk::MouseFlag::move, false, 0.0f, 0.0f, 0};
+    ext_mouse.remote_app_slot = 0;
+    crossdesk::RemoteAction ext_mouse_decoded{};
+    ok &= Expect(ext_mouse_decoded.from_json(ext_mouse.to_json()) &&
+                     ext_mouse_decoded.m.x == -0.5f &&
+                     ext_mouse_decoded.m.y == 1.75f &&
+                     ext_mouse_decoded.remote_app_slot == 0,
+                 "extrapolated RemoteApp mouse coordinates must round trip through wire JSON");
   }
   return ok ? 0 : 1;
 }

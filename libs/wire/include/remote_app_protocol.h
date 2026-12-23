@@ -29,6 +29,8 @@ inline constexpr int kMaxRemoteAppSlot = 15;
 inline constexpr int kDefaultRemoteAppMaxSlots = 4;
 inline constexpr int kMinRemoteAppResizeWidth = 120;
 inline constexpr int kMinRemoteAppResizeHeight = 80;
+inline constexpr double kMinRemoteAppExtrapolatedNorm = -2.0;
+inline constexpr double kMaxRemoteAppExtrapolatedNorm = 3.0;
 
 struct RemoteAppRect {
   int left = 0;
@@ -62,6 +64,7 @@ struct RemoteAppWindowInfo {
   bool active = false;
   bool topmost = false;
   bool elevated = false;
+  bool maximized = false;
 
   bool operator==(const RemoteAppWindowInfo& other) const {
     return window_id == other.window_id && title == other.title &&
@@ -69,7 +72,7 @@ struct RemoteAppWindowInfo {
            left == other.left && top == other.top && width == other.width &&
            height == other.height && minimized == other.minimized &&
            active == other.active && topmost == other.topmost &&
-           elevated == other.elevated;
+           elevated == other.elevated && maximized == other.maximized;
   }
   bool operator!=(const RemoteAppWindowInfo& other) const {
     return !(*this == other);
@@ -90,6 +93,7 @@ struct RemoteAppState {
   bool closed = false;
   bool minimized = false;
   std::string reason;
+  bool maximized = false;
 
   bool operator==(const RemoteAppState& other) const {
     return active == other.active && slot == other.slot &&
@@ -97,7 +101,7 @@ struct RemoteAppState {
            app_name == other.app_name && left == other.left &&
            top == other.top && width == other.width && height == other.height &&
            closed == other.closed && minimized == other.minimized &&
-           reason == other.reason;
+           reason == other.reason && maximized == other.maximized;
   }
   bool operator!=(const RemoteAppState& other) const {
     return !(*this == other);
@@ -115,6 +119,8 @@ enum class RemoteAppAction {
   WindowList,
   WindowState,
   ResizeWindow,
+  MaximizeWindow,
+  BeginLocalMove,
 };
 
 struct RemoteAppMessage {
@@ -177,6 +183,12 @@ RemoteAppMessage MakeExitRemoteAppRequest(uint32_t request_id = 0,
 RemoteAppMessage MakeRestoreWindowRequest(uint64_t window_id,
                                           uint32_t request_id = 0,
                                           int slot = 0);
+RemoteAppMessage MakeMaximizeWindowRequest(uint64_t window_id,
+                                           uint32_t request_id = 0,
+                                           int slot = 0);
+RemoteAppMessage MakeBeginLocalMoveEvent(uint64_t window_id,
+                                         uint32_t request_id = 0,
+                                         int slot = 0);
 RemoteAppMessage MakeFocusWindowRequest(uint64_t window_id,
                                         uint32_t request_id = 0, int slot = 0);
 RemoteAppMessage MakeCloseWindowRequest(uint64_t window_id,
@@ -249,11 +261,16 @@ bool ResolveRemoteAppEffectiveRect(const RemoteAppFrameGeometry& geometry,
                                    double* out_mapped_width,
                                    double* out_mapped_height);
 
-// Maps normalized [0, 1] window-frame coordinates to host virtual-desktop
-// coordinates.
-bool MapWindowNormalizedToScreen(float norm_x, float norm_y,
-                                 const RemoteAppFrameGeometry& geometry,
-                                 RemoteAppScreenPoint* out_screen);
+// Maps normalized window-frame coordinates to host virtual-desktop
+// coordinates. By default (allow_extrapolation == false), coordinates are
+// clamped to [0, 1] inside the effective window rect. When
+// allow_extrapolation == true, coordinates are bounded to
+// [kMinRemoteAppExtrapolatedNorm, kMaxRemoteAppExtrapolatedNorm] and clamped to
+// virtual_desktop_bounds when valid (or [kMinRemoteAppCoord, kMaxRemoteAppCoord]).
+bool MapWindowNormalizedToScreen(
+    float norm_x, float norm_y, const RemoteAppFrameGeometry& geometry,
+    RemoteAppScreenPoint* out_screen, bool allow_extrapolation = false,
+    const RemoteAppRect* virtual_desktop_bounds = nullptr);
 
 // Inverse-maps a host screen cursor coordinate into normalized [0, 1] window
 // coordinates and reports whether the cursor is inside the encoded window area.
@@ -269,15 +286,21 @@ class RemoteAppDragAnchor {
  public:
   bool OnButtonDown(uint32_t button_bit, float norm_x, float norm_y,
                     const RemoteAppFrameGeometry& current_geometry,
-                    RemoteAppScreenPoint* out_screen);
+                    RemoteAppScreenPoint* out_screen,
+                    bool allow_extrapolation = false,
+                    const RemoteAppRect* virtual_desktop_bounds = nullptr);
 
   bool OnMove(float norm_x, float norm_y,
               const RemoteAppFrameGeometry& current_geometry,
-              RemoteAppScreenPoint* out_screen) const;
+              RemoteAppScreenPoint* out_screen,
+              bool allow_extrapolation = false,
+              const RemoteAppRect* virtual_desktop_bounds = nullptr) const;
 
   bool OnButtonUp(uint32_t button_bit, float norm_x, float norm_y,
                   const RemoteAppFrameGeometry& current_geometry,
-                  RemoteAppScreenPoint* out_screen);
+                  RemoteAppScreenPoint* out_screen,
+                  bool allow_extrapolation = false,
+                  const RemoteAppRect* virtual_desktop_bounds = nullptr);
 
   void Reset();
 

@@ -115,6 +115,7 @@ struct Session {
   std::atomic<bool> surface_ready{false};
   std::atomic<uint64_t> video_generation{0};
   std::atomic<bool> remote_supports_chunked_clipboard{false};
+  std::atomic<bool> host_supports_extended_video_quality{false};
   std::atomic<uint32_t> preview_subscription_seq{0};
   std::atomic<bool> headless_preview_paused{false};
   std::atomic<bool> extended_display_active{false};
@@ -479,15 +480,38 @@ void Data(const char* data, size_t size, const char* sender, size_t sender_size,
     const auto response = s->windows_unlock.Handle(std::string_view(data, size), *s->trust,
         s->controller_login.substr(2), "CrossDesk Android", s->direct);
     if (!response.reply.empty()) s->Send(kControlStream, response.reply);
-    if (!response.event.empty())
-      s->Event(13, {{"state", response.event}, {"target", response.target},
-                    {"blank", response.allow_blank}, {"platform", response.platform}});
+    if (!response.event.empty()) {
+      json payload = {
+          {"state", response.event},
+          {"target", response.target},
+          {"blank", response.allow_blank},
+          {"platform", response.platform},
+      };
+      if (response.event == "offer") {
+        payload["default_mode"] = response.default_mode;
+        payload["password_supported"] = response.password_supported;
+        payload["pin_supported"] = response.pin_supported;
+        if (response.cooldown_remaining_ms > 0) {
+          payload["cooldown_remaining_ms"] = response.cooldown_remaining_ms;
+        }
+      } else {
+        if (!response.reason.empty()) {
+          payload["reason"] = response.reason;
+        }
+        if (response.cooldown_remaining_ms > 0) {
+          payload["cooldown_remaining_ms"] = response.cooldown_remaining_ms;
+        }
+      }
+      s->Event(13, payload);
+    }
     if (response.consumed) return;
     RemoteAction action{};
     if (action.from_json(std::string(data, size))) {
       if (action.type == ControlType::host_infomation) {
         ctx->owner->remote_supports_chunked_clipboard.store(
             action.i.supports_chunked_clipboard_text, std::memory_order_release);
+        ctx->owner->host_supports_extended_video_quality.store(
+            action.i.supports_extended_video_quality, std::memory_order_release);
         if (auto pf = ctx->owner->PortForward()) {
           pf->SetRemotePolicy(action.i.supports_port_forward,
                               action.i.port_forward_allowed,
@@ -826,6 +850,7 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
   if (!s || s->controller) return false;
   s->controller_login = "C-" + String(env, identity);
   s->remote = String(env, remote);
+  s->host_supports_extended_video_quality.store(false, std::memory_order_release);
   s->windows_unlock.Start(unlock, s->host, s->port, s->remote);
   auto params = Parameters(s, true);
   const auto codec = s->preferred_video_codec.load(std::memory_order_acquire);
@@ -853,15 +878,20 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(
   return MiniRtcJoinConnection(s->controller, join.c_str()) == 0;
 }
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nWindowsUnlock)(
-    JNIEnv* env, jclass, jlong handle, jstring target, jbyteArray password, jboolean blank) {
+    JNIEnv* env, jclass, jlong handle, jstring target, jbyteArray password, jboolean blank,
+    jstring mode) {
   auto* s = From(handle);
   if (!s || !s->controller || s->stopping || !password) return false;
   const auto size = env->GetArrayLength(password);
-  if (size > 1024) return false;
-  std::string bytes(size, '\0');
-  if (size) env->GetByteArrayRegion(password, 0, size, reinterpret_cast<jbyte*>(bytes.data()));
+  if (size < 0 || size > 1024) return false;
+  std::string bytes(static_cast<size_t>(size), '\0');
+  if (size > 0) {
+    env->GetByteArrayRegion(password, 0, size, reinterpret_cast<jbyte*>(bytes.data()));
+  }
+  const std::string target_str = String(env, target);
+  const std::string mode_str = String(env, mode);
   const auto packet = env->ExceptionCheck() ? std::string{} :
-      s->windows_unlock.Submit(String(env, target), bytes, blank);
+      s->windows_unlock.Submit(target_str, bytes, blank != JNI_FALSE, mode_str);
   mobile_controller::DeviceTrustIdentity::ClearSecret(bytes);
   return !packet.empty() && MiniRtcSendReliableDataFrame(s->controller, packet.data(), packet.size(),
                                                           kControlStream) == 0;
@@ -1181,7 +1211,10 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nVideoSettings)(
     JNIEnv*, jclass, jlong handle, jint quality, jint rate, jint preference, jlong request_id) {
   auto* s = From(handle);
   if (!s || !s->controller || s->stopping || request_id < 0 || request_id > UINT32_MAX) return false;
-  const auto data = android_controller::VideoSettingsMessage(quality, rate, preference, static_cast<uint32_t>(request_id));
+  const bool host_extended_quality =
+      s->host_supports_extended_video_quality.load(std::memory_order_acquire);
+  const auto data = android_controller::VideoSettingsMessage(
+      quality, rate, preference, static_cast<uint32_t>(request_id), host_extended_quality);
   if (data.empty()) return false;
   return MiniRtcSendReliableDataFrame(s->controller, data.data(), data.size(), kControlStream) == 0;
 }

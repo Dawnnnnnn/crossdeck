@@ -469,8 +469,28 @@ int PlatformMouseController::SendMouseCommand(RemoteAction remote_action,
       (pressed_buttons_.load() & 1u)) {
     std::this_thread::sleep_until(left_down_time_ + std::chrono::milliseconds(32));
   }
-  const UINT sent = SendInputOnUserDesktop(ip);
-  if (sent != 1) {
+  const bool split_left_down =
+      !remote_action.m.relative && flag == MouseFlag::left_down &&
+      (ip.mi.dwFlags & MOUSEEVENTF_MOVE) != 0 &&
+      (ip.mi.dwFlags & MOUSEEVENTF_LEFTDOWN) != 0;
+  UINT expected_sent = 1;
+  UINT sent = 0;
+  if (split_left_down) {
+    // Split absolute cursor move and left-button press into two distinct INPUT
+    // records so WinUI 3 / XAML Islands non-client pointer sources process
+    // WM_NCHITTEST at the destination before handling button-down.
+    INPUT batch[2]{};
+    batch[0] = ip;
+    batch[0].mi.dwFlags &= ~DWORD{MOUSEEVENTF_LEFTDOWN};
+    batch[1].type = INPUT_MOUSE;
+    batch[1].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    batch[1].mi.dwExtraInfo = kInjectedMouseInputMarker;
+    expected_sent = 2;
+    sent = SendInputOnUserDesktop(batch, 2);
+  } else {
+    sent = SendInputOnUserDesktop(ip);
+  }
+  if (sent != expected_sent) {
     const DWORD error = GetLastError();
     LOG_WARN("SendInput failed for mouse x={}, y={}, wheel={}, flag={}, err={}",
              ip.mi.dx, ip.mi.dy, remote_action.m.s,

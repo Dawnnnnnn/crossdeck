@@ -541,6 +541,7 @@ inline int ApplyStreamWindowStrings(
   mapping.set_notice(Text(localization::Literal("部分快捷键可能只在本机生效，远端不会响应。", language)));
   strings.set_invert_wheel(Text(localization::invert_wheel[language]));
   strings.set_global_keyboard_hook(Text(localization::Literal("转发系统快捷键（全局键盘钩子）", language)));
+  strings.set_local_ime(Text(localization::Literal("本机输入法", language)));
   strings.set_video_settings_unavailable(
       Text(localization::video_settings_unavailable[language]));
   strings.set_video_quality(Text(localization::video_quality[language]));
@@ -548,10 +549,11 @@ inline int ApplyStreamWindowStrings(
   strings.set_remote_resolution(Text(localization::resolution[language]));
   strings.set_adaptation_policy(
       Text(localization::video_adaptation_policy[language]));
-  strings.set_quality_low(Text(localization::video_quality_low[language]));
-  strings.set_quality_medium(
-      Text(localization::video_quality_medium[language]));
-  strings.set_quality_high(Text(localization::video_quality_high[language]));
+  strings.set_quality_low(Text(localization::Literal("低 (4M)", language)));
+  strings.set_quality_medium(Text(localization::Literal("中 (10M)", language)));
+  strings.set_quality_high(Text(localization::Literal("高 (20M)", language)));
+  strings.set_quality_ultra(Text(localization::Literal("超清 (35M)", language)));
+  strings.set_quality_original(Text(localization::Literal("原画 (50M)", language)));
   strings.set_priority_frame_rate(
       Text(localization::video_priority_frame_rate[language]));
   strings.set_priority_quality(

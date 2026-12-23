@@ -116,6 +116,78 @@ class KeyboardMappingSnapshot {
   std::shared_ptr<const MappedTypingKeys> keys_ = std::make_shared<const MappedTypingKeys>();
 };
 
+// Cross-platform routing predicate for deciding whether a Windows virtual-key
+// event should be passed through to the local OS IME / WM_CHAR pipeline instead
+// of being swallowed and forwarded as a physical key to the remote host.
+inline bool IsLocalImeToggleOrControlKey(uint32_t vk) {
+  switch (vk) {
+    case 0x15u:  // VK_KANA / VK_HANGEUL / VK_HANGUL
+    case 0x16u:  // VK_IME_ON
+    case 0x17u:  // VK_JUNJA
+    case 0x18u:  // VK_FINAL
+    case 0x19u:  // VK_HANJA / VK_KANJI
+    case 0x1Au:  // VK_IME_OFF
+    case 0x1Cu:  // VK_CONVERT
+    case 0x1Du:  // VK_NONCONVERT
+    case 0x1Eu:  // VK_ACCEPT
+    case 0x1Fu:  // VK_MODECHANGE
+    case 0xE5u:  // VK_PROCESSKEY
+      return true;
+    default:
+      return vk >= 0xF0u && vk <= 0xF5u;
+  }
+}
+
+inline bool IsLocalImeCharacterKey(uint32_t vk) {
+  return (vk >= static_cast<uint32_t>('0') && vk <= static_cast<uint32_t>('9')) ||
+         (vk >= static_cast<uint32_t>('A') && vk <= static_cast<uint32_t>('Z')) ||
+         (vk >= 0x60u && vk <= 0x6Bu) ||  // VK_NUMPAD0..9, MULTIPLY, ADD
+         (vk >= 0x6Du && vk <= 0x6Fu) ||  // SUBTRACT, DECIMAL, DIVIDE
+         (vk >= 0xBAu && vk <= 0xC0u) ||  // VK_OEM_1..VK_OEM_3
+         (vk >= 0xDBu && vk <= 0xDFu) ||  // VK_OEM_4..VK_OEM_8
+         vk == 0xE2u;                     // VK_OEM_102
+}
+
+inline bool IsLocalImeComposingEditKey(uint32_t vk) {
+  switch (vk) {
+    case 0x08u:  // VK_BACK
+    case 0x09u:  // VK_TAB
+    case 0x0Du:  // VK_RETURN
+    case 0x10u:  // VK_SHIFT
+    case 0x1Bu:  // VK_ESCAPE
+    case 0x20u:  // VK_SPACE
+    case 0x21u:  // VK_PRIOR (PageUp)
+    case 0x22u:  // VK_NEXT (PageDown)
+    case 0x23u:  // VK_END
+    case 0x24u:  // VK_HOME
+    case 0x25u:  // VK_LEFT
+    case 0x26u:  // VK_UP
+    case 0x27u:  // VK_RIGHT
+    case 0x28u:  // VK_DOWN
+    case 0x2Eu:  // VK_DELETE
+    case 0xA0u:  // VK_LSHIFT
+    case 0xA1u:  // VK_RSHIFT
+      return true;
+    default:
+      return false;
+  }
+}
+
+inline bool ShouldPassKeyToLocalIme(bool local_ime_enabled, bool composing,
+                                    uint32_t vk, bool ctrl, bool alt, bool win,
+                                    bool alt_gr) {
+  if (!local_ime_enabled) return false;
+  if (win) return false;
+  if (!alt_gr && (ctrl || alt)) return false;
+  if (IsLocalImeToggleOrControlKey(vk) || IsLocalImeCharacterKey(vk)) {
+    return true;
+  }
+  if (composing && IsLocalImeComposingEditKey(vk)) {
+    return true;
+  }
+  return false;
+}
+
 class KeyboardCapturer : public DeviceController {
  public:
   ~KeyboardCapturer() override = default;
@@ -128,6 +200,21 @@ class KeyboardCapturer : public DeviceController {
   }
   void SetMappedKeys(const MappedTypingKeys& keys) { mapped_keys_->Publish(keys); }
   virtual void SetLayoutMode(KeyboardLayoutMode mode) { layout_mode_ = mode; }
+  virtual void SetLocalImeEnabled(bool enabled) {
+    local_ime_enabled_.store(enabled, std::memory_order_relaxed);
+    if (!enabled) {
+      local_ime_composing_.store(false, std::memory_order_relaxed);
+    }
+  }
+  virtual void SetLocalImeComposing(bool composing) {
+    local_ime_composing_.store(composing, std::memory_order_relaxed);
+  }
+  bool IsLocalImeEnabled() const {
+    return local_ime_enabled_.load(std::memory_order_relaxed);
+  }
+  bool IsLocalImeComposing() const {
+    return local_ime_composing_.load(std::memory_order_relaxed);
+  }
   void SetCaptureFilter(std::function<bool()> filter) {
     capture_filter_ = std::move(filter);
   }
@@ -160,6 +247,8 @@ class KeyboardCapturer : public DeviceController {
   std::function<void(std::string)> on_text_;
   std::shared_ptr<KeyboardMappingSnapshot> mapped_keys_ = std::make_shared<KeyboardMappingSnapshot>();
   std::atomic<KeyboardLayoutMode> layout_mode_{KeyboardLayoutMode::Physical};
+  std::atomic<bool> local_ime_enabled_{false};
+  std::atomic<bool> local_ime_composing_{false};
 
   std::function<bool()> capture_filter_;
   OnLocalFullscreen on_local_fullscreen_ = nullptr;

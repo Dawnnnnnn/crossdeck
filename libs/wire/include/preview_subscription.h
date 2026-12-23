@@ -8,6 +8,7 @@
 #define _PREVIEW_SUBSCRIPTION_H_
 
 #include <cstdint>
+#include <remote_action.h>
 #include <video_frame_rates.h>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -37,7 +38,13 @@ struct PreviewSubscription {
 
   static PreviewSubscription Interactive(int quality, int frame_rate,
                                          int preference, bool audio = false) {
-    return {0, 60, quality, frame_rate, preference, audio};
+    PreviewSubscription result{};
+    result.fps = 60;
+    result.quality = quality;
+    result.frame_rate = frame_rate;
+    result.preference = preference;
+    result.audio = audio;
+    return result;
   }
 
   bool IsNewerThan(const PreviewSubscription &other) const {
@@ -85,16 +92,25 @@ struct PreviewSubscription {
       if (id <= 0 || id > UINT32_MAX)
         return {};
       for (const char *key : {"fps", "quality", "frame_rate", "preference"}) {
-        const auto value = json.at(key).get<int64_t>();
+        const auto &item = json.at(key);
+        if (item.is_number_unsigned() &&
+            item.get<uint64_t>() >
+                static_cast<uint64_t>(kVideoFrameRates.back()))
+          return {};
+        const auto value = item.get<int64_t>();
         if (value < 0 || value > kVideoFrameRates.back())
           return {};
       }
-      PreviewSubscription result{static_cast<uint32_t>(id), json.at("fps"),
-                                 json.at("quality"), json.at("frame_rate"),
-                                 json.at("preference")};
+      PreviewSubscription result{};
+      result.request_id = static_cast<uint32_t>(id);
+      result.fps = json.at("fps").get<int>();
+      result.quality = json.at("quality").get<int>();
+      result.frame_rate = json.at("frame_rate").get<int>();
+      result.preference = json.at("preference").get<int>();
       if ((result.fps != 0 && result.fps != 1 && result.fps != 8 &&
            result.fps != 15 && result.fps != 60) ||
-          result.quality < 0 || result.quality > 2 ||
+          result.quality < kMinVideoQuality ||
+          result.quality > kMaxVideoQuality ||
           !IsVideoFrameRate(result.frame_rate) ||
           result.preference < 0 || result.preference > 2)
         return {};

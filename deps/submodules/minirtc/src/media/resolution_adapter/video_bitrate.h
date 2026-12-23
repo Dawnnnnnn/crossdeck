@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdint>
 
+#include "bitrate_limits.h"
 #include "minirtc_types.h"
 
 namespace minirtc::video_bitrate {
@@ -23,6 +24,17 @@ struct Tier {
 
 extern const std::array<Tier, 8> kTiers;
 
+inline constexpr int MaxBitrateBpsForVideoQuality(MiniRtcVideoQuality quality) {
+  switch (quality) {
+    case MiniRtcVideoQualityLow: return kVideoQualityLowMaxBitrateBps;
+    case MiniRtcVideoQualityMedium: return kVideoQualityMediumMaxBitrateBps;
+    case MiniRtcVideoQualityHigh: return kVideoQualityHighMaxBitrateBps;
+    case MiniRtcVideoQualityUltra: return kVideoQualityUltraMaxBitrateBps;
+    case MiniRtcVideoQualityOriginal: return kVideoQualityOriginalMaxBitrateBps;
+    default: return kVideoQualityHighMaxBitrateBps;
+  }
+}
+
 int MaxPixels(MiniRtcVideoQuality quality);
 int EffectivePixels(MiniRtcVideoQuality quality, int width, int height);
 
@@ -33,5 +45,9 @@ int RealtimeRate(int pixels);
 int64_t RealtimePixels(int bitrate_bps);
 
 }  // namespace minirtc::video_bitrate
+
+namespace minirtc {
+using video_bitrate::MaxBitrateBpsForVideoQuality;
+}  // namespace minirtc
 
 #endif

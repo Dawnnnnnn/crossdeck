@@ -123,6 +123,8 @@ final class SessionControls extends FrameLayout {
     private RemoteNetworkStatistics.Snapshot network=new RemoteNetworkStatistics().snapshot(0);
     private RemoteVideoSettings settings=new RemoteVideoSettings(1);
     private final java.util.List<SettingRow> settingRows=new java.util.ArrayList<>();
+    private TextView[] qualityButtons;
+    private TextView qualityHostNotice;
     private TextView[][] trafficCells;
     private LinearLayout[] trafficRows;
     private static final int TARGET_FPS = 1, CONNECTION_MODE = 5, LOCAL_ENDPOINT = 6, REMOTE_ENDPOINT = 7, ENCRYPTION = 8;
@@ -673,6 +675,8 @@ final class SessionControls extends FrameLayout {
         routeButtons = null;
         encryptionLock = encryptionOpen = null;
         settingRows.clear();
+        qualityButtons = null;
+        qualityHostNotice = null;
         orb.setContentDescription(L10n.tr("展开远程控制菜单"));
         if (restoreMouse) positionMouse();
         updateOrbIdleTimer();
@@ -921,7 +925,8 @@ final class SessionControls extends FrameLayout {
             body.addView(dpiSection);
             renderDpi();
 
-            settingRows.add(new SettingRow(body,0,L10n.tr("画面质量"),new String[]{L10n.tr("低"),L10n.tr("中"),L10n.tr("高")},new int[]{0,1,2}));ui.gap(body,12);
+            buildQualityPicker(body);
+            ui.gap(body, 12);
             settingRows.add(new SettingRow(body,1,L10n.tr("画面采集帧率"),new String[]{"30 fps","60 fps","120 fps","144 fps"},new int[]{30,60,120,144}));ui.gap(body,12);
             settingRows.add(new SettingRow(body,2,L10n.tr("画面偏好"),RemoteVideoSettings.preferences(),new int[]{0,1,2}));renderVideoSettings();
 
@@ -1102,6 +1107,65 @@ final class SessionControls extends FrameLayout {
         remoteUpdateStatus.setTextColor(hostUpdater.stage() == RemoteHostUpdater.Stage.FAILED ? ui.red
                 : hostUpdater.stage() == RemoteHostUpdater.Stage.UP_TO_DATE ? ui.green : ui.secondary);
     }
+    private void buildQualityPicker(LinearLayout body) {
+        String title = L10n.tr("画面质量");
+        TextView label = ui.text(title, 12, false);
+        label.setTextColor(ui.secondary);
+        body.addView(label);
+        ui.gap(body, 5);
+        String[] labels = RemoteVideoSettings.qualityLabels();
+        qualityButtons = new TextView[labels.length];
+        LinearLayout row1 = ui.row();
+        LinearLayout row2 = ui.row();
+        for (int i = 0; i < labels.length; i++) {
+            final int tier = i;
+            TextView pill = ui.action(labels[i], ui.ink, () -> actions.videoSettings(0, tier));
+            pill.setTextSize(12);
+            pill.setSingleLine();
+            pill.setAutoSizeTextTypeUniformWithConfiguration(9, 12, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+            pill.setMinHeight(ui.dp(30));
+            pill.setPadding(ui.dp(6), 0, ui.dp(6), 0);
+            pill.setContentDescription(title + "，" + labels[i]);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ui.dp(30), 1);
+            if (i < 3) {
+                if (i > 0) lp.leftMargin = ui.dp(6);
+                row1.addView(pill, lp);
+            } else {
+                if (i > 3) lp.leftMargin = ui.dp(6);
+                row2.addView(pill, lp);
+            }
+            qualityButtons[i] = pill;
+        }
+        body.addView(row1);
+        ui.gap(body, 6);
+        body.addView(row2);
+        qualityHostNotice = ui.text(RemoteVideoSettings.legacyQualityNotice(), 11, false);
+        qualityHostNotice.setTextColor(ui.secondary);
+        qualityHostNotice.setPadding(0, ui.dp(5), 0, 0);
+        qualityHostNotice.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+        qualityHostNotice.setVisibility(GONE);
+        body.addView(qualityHostNotice);
+    }
+    private void renderQualityPicker() {
+        if (qualityButtons == null) return;
+        int selected = (!settings.pending && settings.appliedRequestId < 0) ? -1 : settings.selection.quality;
+        boolean enabled = settings.supported;
+        boolean legacy = settings.isLegacyQualityHost();
+        for (int i = 0; i < qualityButtons.length; i++) {
+            TextView pill = qualityButtons[i];
+            boolean isSelected = i == selected;
+            boolean extendedTier = i > RemoteVideoSettings.LEGACY_MAX_QUALITY;
+            pill.setSelected(isSelected);
+            pill.setEnabled(enabled);
+            pill.setAlpha(!enabled ? 0.45f : (legacy && extendedTier ? 0.65f : 1f));
+            pill.setBackground(ui.background(
+                    isSelected ? ui.primaryFill : (ui.dark ? ui.control : 0xFFF0F0F2), 8));
+            pill.setTextColor(isSelected ? Color.WHITE : ui.ink);
+        }
+        if (qualityHostNotice != null) {
+            qualityHostNotice.setVisibility(legacy ? VISIBLE : GONE);
+        }
+    }
     private void renderVideoSettings(){
         if (videoFeedback != null) {
             String feedback = settings.feedback();
@@ -1110,6 +1174,7 @@ final class SessionControls extends FrameLayout {
             videoFeedback.setTextColor(settings.failed ? ui.blue : ui.secondary);
             videoFeedback.setVisibility(feedback.isEmpty() ? GONE : VISIBLE);
         }
+        renderQualityPicker();
         for(SettingRow row:settingRows)row.render();
     }
     private void networkPage(LinearLayout body){

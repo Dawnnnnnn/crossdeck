@@ -314,6 +314,65 @@ ServiceInstallResult GrantCrossDeskServiceStartAccessToAuthenticatedUsers(SC_HAN
   return {};
 }
 
+struct ScopedZeroString {
+  std::string value;
+  void Zero() {
+    if (!value.empty()) {
+      SecureZeroMemory(value.data(), value.size());
+      value.clear();
+    }
+  }
+  ~ScopedZeroString() { Zero(); }
+};
+
+std::string ReadLastLoggedOnProviderForService() {
+  HKEY key = nullptr;
+  constexpr wchar_t kLogonUiKey[] =
+      L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\LogonUI";
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kLogonUiKey, 0,
+                    KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) {
+    return {};
+  }
+  wchar_t buffer[128]{};
+  DWORD type = 0;
+  DWORD bytes = sizeof(buffer) - sizeof(wchar_t);
+  const LONG rc = RegQueryValueExW(key, L"LastLoggedOnProvider", nullptr, &type,
+                                   reinterpret_cast<LPBYTE>(buffer), &bytes);
+  RegCloseKey(key);
+  if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) ||
+      bytes < sizeof(wchar_t)) {
+    return {};
+  }
+  return WideToUtf8(std::wstring(buffer));
+}
+
+bool QueryRegistryCredentialProviderEnabled(const wchar_t* clsid,
+                                            bool check_disabled_value) {
+  const std::wstring path =
+      std::wstring(
+          L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\Credential Providers\\") +
+      clsid;
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0,
+                    KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) {
+    return false;
+  }
+  bool enabled = true;
+  if (check_disabled_value) {
+    DWORD disabled = 0;
+    DWORD type = 0;
+    DWORD bytes = sizeof(disabled);
+    const LONG rc = RegQueryValueExW(key, L"Disabled", nullptr, &type,
+                                     reinterpret_cast<LPBYTE>(&disabled),
+                                     &bytes);
+    if (rc == ERROR_SUCCESS && type == REG_DWORD && disabled != 0) {
+      enabled = false;
+    }
+  }
+  RegCloseKey(key);
+  return enabled;
+}
+
 std::string QueryNamedPipeMessage(const std::wstring& pipe_name,
                                   const std::string& command,
                                   DWORD timeout_ms) {
@@ -1139,6 +1198,7 @@ void CrossDeskServiceHost::ShutdownRuntime() {
   if (ipc_thread_.joinable()) {
     ipc_thread_.join();
   }
+  StopPinUnlockWorker();
   privacy_uiaccess_launcher_.Shutdown();
   {
     std::lock_guard<std::mutex> lock(service_update_mutex_);
@@ -1515,18 +1575,31 @@ void CrossDeskServiceHost::IpcServerLoop() {
     char buffer[kSecureInputCommandBufferBytes] = {0};
     DWORD bytes_read = 0;
     DWORD transfer_error = ERROR_SUCCESS;
+    struct BufferZeroGuard {
+      char* ptr;
+      DWORD* len;
+      ~BufferZeroGuard() {
+        if (ptr != nullptr && len != nullptr && *len > 0) {
+          SecureZeroMemory(ptr, *len);
+        }
+      }
+    } buffer_guard{buffer, &bytes_read};
     if (pipe_deadline_detail::Transfer(
             pipe, overlapped.hEvent, false, buffer, sizeof(buffer) - 1,
             GetTickCount64() + 1000, &bytes_read, &transfer_error) &&
         bytes_read > 0) {
+      ScopedZeroString command;
+      command.value.assign(buffer, buffer + bytes_read);
+      SecureZeroMemory(buffer, bytes_read);
+      bytes_read = 0;
       ULONG client_session_id = 0xFFFFFFFF;
       // Obtain identity from Windows, never from caller-supplied JSON. A GUI
       // left in an RDP session must not control a different console session.
       const std::string response =
           GetNamedPipeClientSessionId(pipe, &client_session_id)
-              ? HandleIpcCommand(std::string(buffer, buffer + bytes_read),
-                                  client_session_id, pipe)
+              ? HandleIpcCommand(command.value, client_session_id, pipe)
               : BuildErrorJson("client_session_query_failed", GetLastError());
+      command.Zero();
       DWORD bytes_written = 0;
       if (pipe_deadline_detail::Transfer(
               pipe, overlapped.hEvent, true, const_cast<char*>(response.data()),
@@ -2312,6 +2385,7 @@ void CrossDeskServiceHost::RecordSessionEvent(DWORD event_type,
         session_lock_state_known_ = true;
         sas_secure_desktop_until_tick_ = 0;
         sas_secure_desktop_seen_ = false;
+        pin_unlock_backoff_.RecordSuccess();
       }
     }
   }
@@ -2351,6 +2425,20 @@ std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
         console_mode_);
   }
 
+  // Windows Hello PIN payloads are case/character sensitive and secret. Parse
+  // before normalizing legacy verbs, strictly enforce privileged pipe ACL, and
+  // zero all copies immediately after dispatch.
+  if (command.rfind(kCrossDeskPinUnlockCommandPrefix, 0) == 0) {
+    if (auto denied = authorize_privileged("pin-unlock"); !denied.empty()) {
+      return denied;
+    }
+    constexpr size_t kPrefixLen = sizeof(kCrossDeskPinUnlockCommandPrefix) - 1;
+    ScopedZeroString payload;
+    payload.value.assign(command.data() + kPrefixLen,
+                         command.size() - kPrefixLen);
+    return HandlePinUnlockStart(payload.value, client_session_id);
+  }
+
   // Password text is case/whitespace sensitive. Parse before normalizing the
   // legacy command verbs, and never accept the caller's desktop selection.
   if (command.rfind(kSecureTextInputCommandPrefix, 0) == 0) {
@@ -2383,6 +2471,10 @@ std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
   if (auto denied = authorize_privileged(
           normalized == kRdpHandoffCommand ? "rdp-handoff"
           : normalized == "sas"            ? "sas"
+          : normalized == kCrossDeskUnlockProviderInfoCommand
+                                           ? "unlock-provider-info"
+          : normalized.rfind(kCrossDeskPinUnlockStatusCommandPrefix, 0) == 0
+                                           ? "pin-unlock-status"
           : (normalized == kTriggerOfficialUpdateCommand ||
              normalized.rfind(kTriggerOfficialUpdateCommandPrefix, 0) == 0)
                                            ? "trigger-official-update"
@@ -2395,6 +2487,13 @@ std::string CrossDeskServiceHost::HandleIpcCommand(const std::string& command,
                                            : "privileged-ipc");
       !denied.empty()) {
     return denied;
+  }
+  if (normalized == kCrossDeskUnlockProviderInfoCommand) {
+    return HandleUnlockProviderInfo(client_session_id);
+  }
+  if (normalized.rfind(kCrossDeskPinUnlockStatusCommandPrefix, 0) == 0) {
+    return HandlePinUnlockStatus(
+        normalized.substr(sizeof(kCrossDeskPinUnlockStatusCommandPrefix) - 1));
   }
   if (normalized == kTriggerOfficialUpdateCommand) {
     return HandleTriggerOfficialUpdate("", client_session_id, client_pipe);
@@ -2869,6 +2968,351 @@ std::string CrossDeskServiceHost::SendSecureDesktopTextInput(
   return QueryNamedPipeMessage(
       GetCrossDeskSecureInputHelperPipeName(target.session_id),
       BuildSecureTextInputCommand(text, target.stage, target.desktop), 1000);
+}
+
+void CrossDeskServiceHost::StopPinUnlockWorker() {
+  std::thread worker;
+  {
+    std::lock_guard<std::mutex> lock(pin_unlock_mutex_);
+    if (pin_unlock_worker_.joinable() &&
+        pin_unlock_worker_.get_id() != std::this_thread::get_id()) {
+      worker = std::move(pin_unlock_worker_);
+    }
+  }
+  if (worker.joinable()) {
+    worker.join();
+  }
+}
+
+std::string CrossDeskServiceHost::HandleUnlockProviderInfo(
+    DWORD client_session_id) {
+  if (client_session_id == 0xFFFFFFFF ||
+      client_session_id != WTSGetActiveConsoleSessionId()) {
+    return BuildErrorJson("service_session_mismatch");
+  }
+  const std::string last_provider = ReadLastLoggedOnProviderForService();
+  const bool standard_pw = QueryRegistryCredentialProviderEnabled(
+      windows_unlock::kWindowsPasswordProviderClsidW,
+      /*check_disabled_value=*/true);
+  const bool custom_cp = QueryRegistryCredentialProviderEnabled(
+      windows_unlock::kProviderId, /*check_disabled_value=*/false);
+  const std::wstring helper_path = GetSecureInputHelperPath();
+  std::error_code ec;
+  const bool pin_supported =
+      !helper_path.empty() && std::filesystem::is_regular_file(helper_path, ec);
+  const windows_unlock::UnlockMode detected =
+      windows_unlock::DefaultUnlockModeForProviderClsid(last_provider);
+  const windows_unlock::UnlockMode effective =
+      windows_unlock::ResolveEffectiveDefaultUnlockMode(
+          detected, standard_pw && custom_cp, pin_supported);
+
+  Json reply;
+  reply["ok"] = true;
+  reply["default_mode"] = windows_unlock::UnlockModeToString(effective);
+  reply["last_logged_on_provider"] = last_provider;
+  reply["standard_password_provider_available"] = standard_pw;
+  reply["custom_credential_provider_installed"] = custom_cp;
+  reply["pin_unlock_supported"] = pin_supported;
+  reply["cooldown_remaining_ms"] = pin_unlock_backoff_.RemainingCooldownMs();
+  return reply.dump();
+}
+
+std::string CrossDeskServiceHost::HandlePinUnlockStart(
+    const std::string& payload, DWORD client_session_id) {
+  if (client_session_id == 0xFFFFFFFF ||
+      client_session_id != WTSGetActiveConsoleSessionId()) {
+    return Json{{"ok", false},
+                {"status", "expired"},
+                {"error", "service_session_mismatch"}}
+        .dump();
+  }
+  if (payload.empty() || payload.size() > kSecureInputCommandBufferBytes ||
+      !IsJsonNestingWithinLimit(payload)) {
+    return Json{{"ok", false},
+                {"status", "expired"},
+                {"error", "invalid_pin_payload"}}
+        .dump();
+  }
+
+  Json parsed = Json::parse(payload, nullptr, false);
+  if (parsed.is_discarded() || !parsed.is_object() || !parsed.contains("pin") ||
+      !parsed["pin"].is_string()) {
+    return Json{{"ok", false},
+                {"status", "expired"},
+                {"error", "invalid_pin_payload"}}
+        .dump();
+  }
+
+  auto pin_box = std::make_shared<ScopedZeroString>();
+  {
+    auto& pin_ref = parsed["pin"].get_ref<std::string&>();
+    pin_box->value = pin_ref;
+    if (!pin_ref.empty()) {
+      SecureZeroMemory(pin_ref.data(), pin_ref.size());
+      pin_ref.clear();
+    }
+  }
+  DWORD expected_logon_pid = 0;
+  if (parsed.contains("expected_logon_pid") &&
+      parsed["expected_logon_pid"].is_number_unsigned()) {
+    const uint64_t raw_pid = parsed["expected_logon_pid"].get<uint64_t>();
+    if (raw_pid <= 0xFFFFFFFFull) {
+      expected_logon_pid = static_cast<DWORD>(raw_pid);
+    }
+  }
+
+  if (!windows_unlock::IsValidPinInput(pin_box->value)) {
+    pin_box->Zero();
+    return Json{{"ok", false},
+                {"status", "expired"},
+                {"error", "invalid_pin_input"}}
+        .dump();
+  }
+
+  bool session_locked = false;
+  if (!QuerySessionLockState(client_session_id, &session_locked)) {
+    pin_box->Zero();
+    return Json{{"ok", false},
+                {"status", "expired"},
+                {"error", "session_lock_state_unavailable"}}
+        .dump();
+  }
+  if (!session_locked) {
+    pin_box->Zero();
+    pin_unlock_backoff_.RecordSuccess();
+    return Json{{"ok", true},
+                {"status", "accepted"},
+                {"job_id", 0},
+                {"reason", "already_unlocked"}}
+        .dump();
+  }
+
+  const auto processes = QuerySessionUiProcesses(client_session_id);
+  if (!processes.logon) {
+    pin_box->Zero();
+    return Json{{"ok", false},
+                {"status", "expired"},
+                {"error", "logon_ui_not_running"}}
+        .dump();
+  }
+
+  uint64_t job_id = 0;
+  std::thread finished_worker;
+  {
+    std::lock_guard<std::mutex> lock(pin_unlock_mutex_);
+    if (pin_unlock_busy_) {
+      pin_box->Zero();
+      return Json{{"ok", false},
+                  {"status", "expired"},
+                  {"error", "pin_unlock_busy"}}
+          .dump();
+    }
+    if (pin_unlock_backoff_.IsCoolingDown()) {
+      pin_box->Zero();
+      return Json{{"ok", false},
+                  {"status", "expired"},
+                  {"error", "pin_unlock_cooldown"},
+                  {"cooldown_remaining_ms",
+                   pin_unlock_backoff_.RemainingCooldownMs()}}
+          .dump();
+    }
+    if (pin_unlock_worker_.joinable()) {
+      finished_worker = std::move(pin_unlock_worker_);
+    }
+    job_id = ++pin_unlock_job_id_;
+    pin_unlock_busy_ = true;
+    pin_unlock_status_ = "pending";
+    pin_unlock_reason_.clear();
+  }
+  if (finished_worker.joinable()) {
+    finished_worker.join();
+  }
+
+  auto finish_job = [this, job_id](const std::string& status,
+                                   const std::string& reason) {
+    std::lock_guard<std::mutex> lock(pin_unlock_mutex_);
+    if (pin_unlock_job_id_ == job_id) {
+      pin_unlock_status_ = status;
+      pin_unlock_reason_ = reason;
+      pin_unlock_busy_ = false;
+    }
+  };
+
+  std::thread worker([this, client_session_id, expected_logon_pid, pin_box,
+                      finish_job]() {
+    // Ensure the SYSTEM Winlogon secure input helper is up for this session.
+    const ULONGLONG helper_deadline = GetTickCount64() + 2000;
+    bool helper_ready = false;
+    while (stop_event_ == nullptr ||
+           WaitForSingleObject(stop_event_, 0) != WAIT_OBJECT_0) {
+      {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        helper_ready = secure_input_helper_running_ &&
+                       secure_input_helper_session_id_ == client_session_id;
+      }
+      if (helper_ready) break;
+      WakeSessionState();
+      if (GetTickCount64() >= helper_deadline) break;
+      if (stop_event_ != nullptr) {
+        if (WaitForSingleObject(stop_event_, 50) == WAIT_OBJECT_0) break;
+      } else {
+        Sleep(50);
+      }
+    }
+
+    if (!helper_ready) {
+      pin_box->Zero();
+      LOG_WARN("PIN unlock aborted: secure input helper not ready, session={}",
+               client_session_id);
+      finish_job("expired", "secure_input_helper_not_ready");
+      return;
+    }
+
+    ScopedZeroString helper_cmd;
+    helper_cmd.value.reserve(64 + pin_box->value.size() * 2);
+    helper_cmd.value = kCrossDeskPinUnlockCommandPrefix;
+    helper_cmd.value += "{\"pin\":";
+    windows_unlock::detail::AppendJsonEscapedString(helper_cmd.value,
+                                                    pin_box->value);
+    helper_cmd.value += ",\"expected_logon_pid\":";
+    helper_cmd.value += std::to_string(expected_logon_pid);
+    helper_cmd.value += "}";
+    pin_box->Zero();
+
+    const std::string helper_response = QueryNamedPipeMessage(
+        GetCrossDeskSecureInputHelperPipeName(client_session_id),
+        helper_cmd.value, 5000);
+    helper_cmd.Zero();
+
+    const Json reply = Json::parse(helper_response, nullptr, false);
+    if (reply.is_discarded() || !reply.is_object()) {
+      LOG_WARN("PIN unlock aborted: invalid helper response, session={}",
+               client_session_id);
+      finish_job("expired", "invalid_helper_response");
+      return;
+    }
+
+    if (!reply.value("ok", false)) {
+      const std::string err =
+          reply.value("error", std::string("pin_injection_failed"));
+      const bool injected = reply.value("injected", false);
+      if (err == "session_already_unlocked") {
+        pin_unlock_backoff_.RecordSuccess();
+        finish_job("accepted", "already_unlocked");
+        return;
+      }
+      if (injected) {
+        const auto cooldown = pin_unlock_backoff_.RecordFailure();
+        LOG_WARN("PIN unlock failed mid-injection (error={}); cooldown={}s",
+                 err,
+                 std::chrono::duration_cast<std::chrono::seconds>(cooldown)
+                     .count());
+      } else {
+        LOG_WARN("PIN unlock aborted before injection: reason={}, session={}",
+                 err, client_session_id);
+      }
+      finish_job("expired", err);
+      return;
+    }
+
+    if (reply.value("unlocked", false)) {
+      pin_unlock_backoff_.RecordSuccess();
+      LOG_INFO("PIN unlock succeeded via auto-submit, session={}",
+               client_session_id);
+      finish_job("accepted", "");
+      return;
+    }
+
+    // Poll ConsoleLocked (WTS session lock state) every 100ms up to 4000ms.
+    constexpr ULONGLONG kUnlockVerifyTimeoutMs = 4000;
+    const ULONGLONG poll_deadline = GetTickCount64() + kUnlockVerifyTimeoutMs;
+    while (GetTickCount64() < poll_deadline) {
+      bool locked = true;
+      if (QuerySessionLockState(client_session_id, &locked) && !locked) {
+        pin_unlock_backoff_.RecordSuccess();
+        LOG_INFO("PIN unlock verified accepted, session={}", client_session_id);
+        finish_job("accepted", "");
+        return;
+      }
+      if (stop_event_ != nullptr) {
+        if (WaitForSingleObject(stop_event_, 100) == WAIT_OBJECT_0) {
+          finish_job("expired", "service_stopping");
+          return;
+        }
+      } else {
+        Sleep(100);
+      }
+    }
+
+    bool final_locked = true;
+    if (QuerySessionLockState(client_session_id, &final_locked) &&
+        !final_locked) {
+      pin_unlock_backoff_.RecordSuccess();
+      LOG_INFO("PIN unlock verified accepted at deadline, session={}",
+               client_session_id);
+      finish_job("accepted", "");
+      return;
+    }
+
+    const auto cooldown = pin_unlock_backoff_.RecordFailure();
+    LOG_WARN("PIN unlock rejected (session remained locked after 4s); "
+             "session={}, failures={}, cooldown={}s",
+             client_session_id, pin_unlock_backoff_.ConsecutiveFailures(),
+             std::chrono::duration_cast<std::chrono::seconds>(cooldown)
+                 .count());
+    finish_job("rejected", "pin_rejected");
+  });
+
+  {
+    std::lock_guard<std::mutex> lock(pin_unlock_mutex_);
+    pin_unlock_worker_ = std::move(worker);
+  }
+
+  return Json{{"ok", true}, {"status", "pending"}, {"job_id", job_id}}.dump();
+}
+
+std::string CrossDeskServiceHost::HandlePinUnlockStatus(
+    const std::string& job_id_str) {
+  if (job_id_str.empty() ||
+      !std::all_of(job_id_str.begin(), job_id_str.end(), [](unsigned char ch) {
+        return std::isdigit(ch) != 0;
+      })) {
+    return Json{{"ok", false},
+                {"status", "expired"},
+                {"error", "invalid_pin_job_id"}}
+        .dump();
+  }
+  uint64_t requested_id = 0;
+  try {
+    size_t consumed = 0;
+    requested_id = std::stoull(job_id_str, &consumed);
+    if (consumed == 0 || consumed != job_id_str.size()) {
+      return Json{{"ok", false},
+                  {"status", "expired"},
+                  {"error", "invalid_pin_job_id"}}
+          .dump();
+    }
+  } catch (...) {
+    return Json{{"ok", false},
+                {"status", "expired"},
+                {"error", "invalid_pin_job_id"}}
+        .dump();
+  }
+
+  std::lock_guard<std::mutex> lock(pin_unlock_mutex_);
+  if (requested_id == 0 || requested_id != pin_unlock_job_id_) {
+    return Json{{"ok", false},
+                {"status", "expired"},
+                {"error", "pin_unlock_job_not_found"}}
+        .dump();
+  }
+  return Json{{"ok", true},
+              {"job_id", pin_unlock_job_id_},
+              {"status", pin_unlock_status_},
+              {"reason", pin_unlock_reason_},
+              {"cooldown_remaining_ms",
+               pin_unlock_backoff_.RemainingCooldownMs()}}
+      .dump();
 }
 
 namespace {
@@ -3697,6 +4141,10 @@ std::string SendCrossDeskSecureDesktopMouseInput(int x, int y, int wheel,
 std::string SendCrossDeskSecureDesktopTextInput(const std::string& text,
                                                 DWORD timeout_ms) {
   return QueryDesktopInput(BuildSecureTextInputCommand(text), timeout_ms);
+}
+
+std::string QueryCrossDeskUnlockProviderInfo(DWORD timeout_ms) {
+  return QueryCrossDeskService(kCrossDeskUnlockProviderInfoCommand, timeout_ms);
 }
 
 }  // namespace crossdesk

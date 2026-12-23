@@ -188,6 +188,7 @@ json WindowInfoToJson(const RemoteAppWindowInfo& info) {
   };
   if (info.topmost) item["topmost"] = true;
   if (info.elevated) item["elevated"] = true;
+  if (info.maximized) item["maximized"] = true;
   return item;
 }
 
@@ -211,7 +212,8 @@ bool ParseWindowInfo(const json& item, RemoteAppWindowInfo* out) {
       !ReadBool(item, "minimized", false, false, &parsed.minimized) ||
       !ReadBool(item, "active", false, false, &parsed.active) ||
       !ReadBool(item, "topmost", false, false, &parsed.topmost) ||
-      !ReadBool(item, "elevated", false, false, &parsed.elevated)) {
+      !ReadBool(item, "elevated", false, false, &parsed.elevated) ||
+      !ReadBool(item, "maximized", false, false, &parsed.maximized)) {
     return false;
   }
   if (!ValidateRemoteAppWindowInfo(parsed)) return false;
@@ -233,6 +235,7 @@ json StateToJson(const RemoteAppState& state) {
       {"closed", state.closed},
       {"minimized", state.minimized},
   };
+  if (state.maximized) obj["maximized"] = true;
   if (!state.reason.empty()) obj["reason"] = state.reason;
   return obj;
 }
@@ -258,6 +261,7 @@ bool ParseState(const json& obj, int fallback_slot, RemoteAppState* out) {
                        &parsed.height) ||
       !ReadBool(obj, "closed", false, false, &parsed.closed) ||
       !ReadBool(obj, "minimized", false, false, &parsed.minimized) ||
+      !ReadBool(obj, "maximized", false, false, &parsed.maximized) ||
       !ReadString(obj, "reason", false, kMaxRemoteAppErrorBytes,
                   &parsed.reason)) {
     return false;
@@ -274,6 +278,8 @@ bool ActionRequiresWindowId(RemoteAppAction action) {
     case RemoteAppAction::FocusWindow:
     case RemoteAppAction::CloseWindow:
     case RemoteAppAction::ResizeWindow:
+    case RemoteAppAction::MaximizeWindow:
+    case RemoteAppAction::BeginLocalMove:
       return true;
     default:
       return false;
@@ -318,6 +324,10 @@ const char* RemoteAppActionName(RemoteAppAction action) {
       return "window_state";
     case RemoteAppAction::ResizeWindow:
       return "resize_window";
+    case RemoteAppAction::MaximizeWindow:
+      return "maximize_window";
+    case RemoteAppAction::BeginLocalMove:
+      return "begin_local_move";
     case RemoteAppAction::Invalid:
     default:
       return "";
@@ -334,6 +344,8 @@ RemoteAppAction ParseRemoteAppAction(std::string_view name) {
   if (name == "window_list") return RemoteAppAction::WindowList;
   if (name == "window_state") return RemoteAppAction::WindowState;
   if (name == "resize_window") return RemoteAppAction::ResizeWindow;
+  if (name == "maximize_window") return RemoteAppAction::MaximizeWindow;
+  if (name == "begin_local_move") return RemoteAppAction::BeginLocalMove;
   return RemoteAppAction::Invalid;
 }
 
@@ -405,7 +417,7 @@ bool ValidateRemoteAppWindowInfo(const RemoteAppWindowInfo& info) {
 bool ValidateRemoteAppState(const RemoteAppState& state) {
   if (!ValidSlot(state.slot)) return false;
   if (state.active && !state.closed && state.window_id == 0) return false;
-  if (state.closed && state.minimized) return false;
+  if (state.closed && (state.minimized || state.maximized)) return false;
   return IsValidUtf8AndBounded(state.title, kMaxRemoteAppTitleBytes) &&
          IsValidUtf8AndBounded(state.app_name, kMaxRemoteAppNameBytes) &&
          IsValidUtf8AndBounded(state.reason, kMaxRemoteAppErrorBytes) &&
@@ -466,6 +478,8 @@ std::string EncodeRemoteAppMessage(const RemoteAppMessage& message) {
         break;
       case RemoteAppAction::SelectWindow:
       case RemoteAppAction::RestoreWindow:
+      case RemoteAppAction::MaximizeWindow:
+      case RemoteAppAction::BeginLocalMove:
       case RemoteAppAction::FocusWindow:
       case RemoteAppAction::CloseWindow:
         envelope["window_id"] = message.window_id;
@@ -548,6 +562,8 @@ bool DecodeRemoteAppMessage(std::string_view json_text,
       break;
     case RemoteAppAction::SelectWindow:
     case RemoteAppAction::RestoreWindow:
+    case RemoteAppAction::MaximizeWindow:
+    case RemoteAppAction::BeginLocalMove:
     case RemoteAppAction::FocusWindow:
     case RemoteAppAction::CloseWindow:
       if (!ReadWindowId(envelope, "window_id", true, &parsed.window_id) ||
@@ -630,6 +646,26 @@ RemoteAppMessage MakeRestoreWindowRequest(uint64_t window_id,
                                           uint32_t request_id, int slot) {
   RemoteAppMessage msg{};
   msg.action = RemoteAppAction::RestoreWindow;
+  msg.request_id = request_id;
+  msg.slot = slot;
+  msg.window_id = window_id;
+  return msg;
+}
+
+RemoteAppMessage MakeMaximizeWindowRequest(uint64_t window_id,
+                                           uint32_t request_id, int slot) {
+  RemoteAppMessage msg{};
+  msg.action = RemoteAppAction::MaximizeWindow;
+  msg.request_id = request_id;
+  msg.slot = slot;
+  msg.window_id = window_id;
+  return msg;
+}
+
+RemoteAppMessage MakeBeginLocalMoveEvent(uint64_t window_id,
+                                         uint32_t request_id, int slot) {
+  RemoteAppMessage msg{};
+  msg.action = RemoteAppAction::BeginLocalMove;
   msg.request_id = request_id;
   msg.slot = slot;
   msg.window_id = window_id;
@@ -784,9 +820,10 @@ bool ResolveRemoteAppEffectiveRect(const RemoteAppFrameGeometry& geometry,
   return true;
 }
 
-bool MapWindowNormalizedToScreen(float norm_x, float norm_y,
-                                 const RemoteAppFrameGeometry& geometry,
-                                 RemoteAppScreenPoint* out_screen) {
+bool MapWindowNormalizedToScreen(
+    float norm_x, float norm_y, const RemoteAppFrameGeometry& geometry,
+    RemoteAppScreenPoint* out_screen, bool allow_extrapolation,
+    const RemoteAppRect* virtual_desktop_bounds) {
   if (!out_screen || !std::isfinite(norm_x) || !std::isfinite(norm_y)) {
     return false;
   }
@@ -794,22 +831,75 @@ bool MapWindowNormalizedToScreen(float norm_x, float norm_y,
   if (!ResolveRemoteAppEffectiveRect(geometry, &left, &top, &width, &height)) {
     return false;
   }
-  const double cx = std::clamp(static_cast<double>(norm_x), 0.0, 1.0);
-  const double cy = std::clamp(static_cast<double>(norm_y), 0.0, 1.0);
-  const double sx = left + cx * width;
-  const double sy = top + cy * height;
+  if (!allow_extrapolation) {
+    const double cx = std::clamp(static_cast<double>(norm_x), 0.0, 1.0);
+    const double cy = std::clamp(static_cast<double>(norm_y), 0.0, 1.0);
+    const double sx = left + cx * width;
+    const double sy = top + cy * height;
 
-  const int max_dx = (std::max)(0, static_cast<int>(std::ceil(width)) - 1);
-  const int max_dy = (std::max)(0, static_cast<int>(std::ceil(height)) - 1);
-  const int dx =
-      (std::min)(static_cast<int>(std::floor(cx * width)), max_dx);
-  const int dy =
-      (std::min)(static_cast<int>(std::floor(cy * height)), max_dy);
+    const int max_dx = (std::max)(0, static_cast<int>(std::ceil(width)) - 1);
+    const int max_dy = (std::max)(0, static_cast<int>(std::ceil(height)) - 1);
+    const int dx =
+        (std::min)(static_cast<int>(std::floor(cx * width)), max_dx);
+    const int dy =
+        (std::min)(static_cast<int>(std::floor(cy * height)), max_dy);
 
+    out_screen->x = sx;
+    out_screen->y = sy;
+    out_screen->pixel_x = static_cast<int>(std::llround(left)) + dx;
+    out_screen->pixel_y = static_cast<int>(std::llround(top)) + dy;
+    return true;
+  }
+
+  const double cx = std::clamp(static_cast<double>(norm_x),
+                               kMinRemoteAppExtrapolatedNorm,
+                               kMaxRemoteAppExtrapolatedNorm);
+  const double cy = std::clamp(static_cast<double>(norm_y),
+                               kMinRemoteAppExtrapolatedNorm,
+                               kMaxRemoteAppExtrapolatedNorm);
+  double sx = left + cx * width;
+  double sy = top + cy * height;
+
+  const int64_t int_min =
+      static_cast<int64_t>((std::numeric_limits<int>::min)());
+  const int64_t int_max =
+      static_cast<int64_t>((std::numeric_limits<int>::max)());
+  int64_t min_px = kMinRemoteAppCoord;
+  int64_t max_px = kMaxRemoteAppCoord;
+  int64_t min_py = kMinRemoteAppCoord;
+  int64_t max_py = kMaxRemoteAppCoord;
+  if (virtual_desktop_bounds && virtual_desktop_bounds->valid()) {
+    min_px = std::clamp<int64_t>(
+        static_cast<int64_t>(virtual_desktop_bounds->left), int_min, int_max);
+    max_px = std::clamp<int64_t>(
+        static_cast<int64_t>(virtual_desktop_bounds->left) +
+            static_cast<int64_t>(virtual_desktop_bounds->width) - 1,
+        min_px, int_max);
+    min_py = std::clamp<int64_t>(
+        static_cast<int64_t>(virtual_desktop_bounds->top), int_min, int_max);
+    max_py = std::clamp<int64_t>(
+        static_cast<int64_t>(virtual_desktop_bounds->top) +
+            static_cast<int64_t>(virtual_desktop_bounds->height) - 1,
+        min_py, int_max);
+    sx = std::clamp(sx, static_cast<double>(min_px),
+                    static_cast<double>(max_px) + 1.0);
+    sy = std::clamp(sy, static_cast<double>(min_py),
+                    static_cast<double>(max_py) + 1.0);
+  } else {
+    sx = std::clamp(sx, static_cast<double>(min_px),
+                    static_cast<double>(max_px));
+    sy = std::clamp(sy, static_cast<double>(min_py),
+                    static_cast<double>(max_py));
+  }
+
+  const int64_t raw_px = static_cast<int64_t>(std::floor(sx));
+  const int64_t raw_py = static_cast<int64_t>(std::floor(sy));
   out_screen->x = sx;
   out_screen->y = sy;
-  out_screen->pixel_x = static_cast<int>(std::llround(left)) + dx;
-  out_screen->pixel_y = static_cast<int>(std::llround(top)) + dy;
+  out_screen->pixel_x =
+      static_cast<int>(std::clamp<int64_t>(raw_px, min_px, max_px));
+  out_screen->pixel_y =
+      static_cast<int>(std::clamp<int64_t>(raw_py, min_py, max_py));
   return true;
 }
 
@@ -838,12 +928,13 @@ bool MapScreenCursorToWindow(double screen_x, double screen_y,
 bool RemoteAppDragAnchor::OnButtonDown(
     uint32_t button_bit, float norm_x, float norm_y,
     const RemoteAppFrameGeometry& current_geometry,
-    RemoteAppScreenPoint* out_screen) {
+    RemoteAppScreenPoint* out_screen, bool allow_extrapolation,
+    const RemoteAppRect* virtual_desktop_bounds) {
   if (button_bit == 0) return false;
   if (!anchored_) {
     RemoteAppScreenPoint mapped{};
-    if (!MapWindowNormalizedToScreen(norm_x, norm_y, current_geometry,
-                                     &mapped)) {
+    if (!MapWindowNormalizedToScreen(norm_x, norm_y, current_geometry, &mapped,
+                                     false, virtual_desktop_bounds)) {
       return false;
     }
     anchor_geometry_ = current_geometry;
@@ -854,7 +945,9 @@ bool RemoteAppDragAnchor::OnButtonDown(
   }
 
   RemoteAppScreenPoint mapped{};
-  if (!MapWindowNormalizedToScreen(norm_x, norm_y, anchor_geometry_, &mapped)) {
+  if (!MapWindowNormalizedToScreen(norm_x, norm_y, anchor_geometry_, &mapped,
+                                   allow_extrapolation,
+                                   virtual_desktop_bounds)) {
     return false;
   }
   pressed_buttons_ |= button_bit;
@@ -864,20 +957,26 @@ bool RemoteAppDragAnchor::OnButtonDown(
 
 bool RemoteAppDragAnchor::OnMove(
     float norm_x, float norm_y, const RemoteAppFrameGeometry& current_geometry,
-    RemoteAppScreenPoint* out_screen) const {
+    RemoteAppScreenPoint* out_screen, bool allow_extrapolation,
+    const RemoteAppRect* virtual_desktop_bounds) const {
   const auto& active_geometry = anchored_ ? anchor_geometry_ : current_geometry;
+  const bool extrapolate = allow_extrapolation && anchored_;
   return MapWindowNormalizedToScreen(norm_x, norm_y, active_geometry,
-                                     out_screen);
+                                     out_screen, extrapolate,
+                                     virtual_desktop_bounds);
 }
 
 bool RemoteAppDragAnchor::OnButtonUp(
     uint32_t button_bit, float norm_x, float norm_y,
     const RemoteAppFrameGeometry& current_geometry,
-    RemoteAppScreenPoint* out_screen) {
+    RemoteAppScreenPoint* out_screen, bool allow_extrapolation,
+    const RemoteAppRect* virtual_desktop_bounds) {
   const auto& active_geometry = anchored_ ? anchor_geometry_ : current_geometry;
+  const bool extrapolate = allow_extrapolation && anchored_;
   RemoteAppScreenPoint mapped{};
-  const bool ok =
-      MapWindowNormalizedToScreen(norm_x, norm_y, active_geometry, &mapped);
+  const bool ok = MapWindowNormalizedToScreen(norm_x, norm_y, active_geometry,
+                                              &mapped, extrapolate,
+                                              virtual_desktop_bounds);
   if (ok && out_screen) *out_screen = mapped;
   if (button_bit != 0) {
     pressed_buttons_ &= ~button_bit;

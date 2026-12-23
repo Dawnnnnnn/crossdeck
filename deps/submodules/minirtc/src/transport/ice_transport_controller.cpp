@@ -1584,7 +1584,7 @@ bool IceTransportController::PrepareStartupKeyframe(
       // first capture precedes encoder creation, so use the negotiated AVC
       // hardware preference and its normal resolution and IDR budgets.
       const bool high_detail_avc = video_codec_type_ == VideoCodecType::H264 &&
-          video_codec_hardware_ && video_quality_ == MiniRtcVideoQualityHigh;
+          video_codec_hardware_ && video_quality_ >= MiniRtcVideoQualityHigh;
       const bool lan_direct = IsLanDirectPath();
       if ((lan_direct || high_detail || high_detail_avc) &&
           !is_congested_.load() && cwnd_reduce_ratio_ <= 0.01) {
@@ -2501,7 +2501,7 @@ void IceTransportController::MaybeDegradeResolutionOnEncodeTime(
     // bandwidth fluctuation. Keep native and previously delivered sizes
     // eligible even when the last step is small.
     if ((resolution_adapter_->IsHighDetailBalancedHevc() ||
-         (balanced && h264_screen && video_quality_ == MiniRtcVideoQualityHigh)) &&
+         (balanced && h264_screen && video_quality_ >= MiniRtcVideoQualityHigh)) &&
         !keyframe_recovery &&
         (nw != context->source_width || nh != context->source_height) &&
         !VideoAdaptationPolicy::IsMeaningfulBandwidthDownscale(

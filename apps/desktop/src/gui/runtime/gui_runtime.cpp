@@ -194,6 +194,62 @@ bool GuiRuntime::RestoreRemoteAppWindow(const std::string& remote_id,
   return remote_app_.RestoreWindow(remote_id, window_id, slot);
 }
 
+bool GuiRuntime::MaximizeRemoteAppWindow(const std::string& remote_id,
+                                         uint64_t window_id, int slot) {
+  return remote_app_.MaximizeWindow(remote_id, window_id, slot);
+}
+
+bool GuiRuntime::SendRemoteAppMaximizeWindow(const std::string& remote_id,
+                                             int slot) {
+  return remote_app_.MaximizeWindow(remote_id, 0, slot);
+}
+
+bool GuiRuntime::SendRemoteAppRestoreWindow(const std::string& remote_id,
+                                            int slot) {
+  return remote_app_.RestoreWindow(remote_id, 0, slot);
+}
+
+void GuiRuntime::SetRemoteAppBeginLocalMoveCallback(
+    RemoteAppRuntime::BeginLocalMoveCallback cb) {
+  remote_app_.SetBeginLocalMoveCallback(std::move(cb));
+}
+
+bool GuiRuntime::HostSupportsExtendedVideoQuality(
+    const std::string& remote_id) const {
+  auto props = FindRemoteSession(remote_id);
+  if (!props) return false;
+  std::lock_guard lock(props->video_settings_mutex_);
+  return props->host_supports_extended_video_quality_;
+}
+
+int GuiRuntime::ClampVideoQualityForSession(const std::string& remote_id,
+                                            int quality) const {
+  auto props = FindRemoteSession(remote_id);
+  if (!props) {
+    const int bounded = (std::clamp)(quality, kMinVideoQuality, kMaxVideoQuality);
+    return static_cast<int>(
+        ClampVideoQualityForHost(static_cast<uint8_t>(bounded), false));
+  }
+  std::lock_guard lock(props->video_settings_mutex_);
+  return props->ClampVideoQualityLocked(quality);
+}
+
+void GuiRuntime::SetLocalImeEnabled(bool enabled) {
+  devices_.SetLocalImeEnabled(enabled);
+}
+
+void GuiRuntime::SetLocalImeComposing(bool composing) {
+  devices_.SetLocalImeComposing(composing);
+}
+
+bool GuiRuntime::IsLocalImeEnabled() const {
+  return devices_.IsLocalImeEnabled();
+}
+
+bool GuiRuntime::IsLocalImeComposing() const {
+  return devices_.IsLocalImeComposing();
+}
+
 bool GuiRuntime::FocusRemoteAppWindow(const std::string& remote_id,
                                       uint64_t window_id, int slot) {
   return remote_app_.FocusWindow(remote_id, window_id, slot);

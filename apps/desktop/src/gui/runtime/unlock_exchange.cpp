@@ -105,11 +105,17 @@ Recipient Generate() {
 }
 nlohmann::json Seal(const Offer& offer, const std::string& route, const Password& value) {
   Require(offer.ValidAccount());
-  Require(value.Valid() &&
-          (!value.blank || (offer.allow_blank && !offer.IsLinux() && !offer.IsMacos())));
+  Require(value.Valid());
+  const bool is_pin = value.IsPin();
+  Require(!is_pin || (offer.IsWindows() && !value.blank));
+  Require(is_pin || !value.blank || (offer.allow_blank && offer.IsWindows()));
   // A single encrypted NUL cannot collide with a valid password. Keep rejecting
   // zero-length plaintext, including on peers without the signed capability.
   const auto password = value.blank ? std::string_view("\0", 1) : std::string_view(value.text);
+  constexpr std::string_view kPinAad = "mode=pin";
+  const unsigned char* aad =
+      is_pin ? reinterpret_cast<const unsigned char*>(kPinAad.data()) : nullptr;
+  const size_t aad_len = is_pin ? kPinAad.size() : 0;
   auto pub = Decode(offer.recipient, 32, 32);
   auto info = offer.Transcript(route);
   Context ctx(
@@ -121,10 +127,14 @@ nlohmann::json Seal(const Offer& offer, const std::string& route, const Password
   Require(ctx &&
           OSSL_HPKE_encap(ctx.get(), enc.data(), &n, pub.data(), pub.size(),
                           reinterpret_cast<const unsigned char*>(info.data()), info.size()) == 1 &&
-          OSSL_HPKE_seal(ctx.get(), ciphertext.data(), &size, nullptr, 0,
+          OSSL_HPKE_seal(ctx.get(), ciphertext.data(), &size, aad, aad_len,
                          reinterpret_cast<const unsigned char*>(password.data()),
                          password.size()) == 1);
-  return {{"enc", Hex(enc.data(), n)}, {"ciphertext", Hex(ciphertext.data(), size)}};
+  nlohmann::json packet{{"enc", Hex(enc.data(), n)}, {"ciphertext", Hex(ciphertext.data(), size)}};
+  if (is_pin) {
+    packet["mode"] = kPinMode;
+  }
+  return packet;
 }
 bool Open(const Recipient& recipient, const Offer& offer, const std::string& route,
           const nlohmann::json& payload, Password& result) {
@@ -134,11 +144,34 @@ bool Open(const Recipient& recipient, const Offer& offer, const std::string& rou
       result.text.clear();
     }
     result.blank = false;
+    result.mode = kPasswordMode;
   };
   if (!offer.ValidAccount()) {
     clear_result();
     return false;
   }
+  std::string mode = kPasswordMode;
+  if (const auto it = payload.find("mode"); it != payload.end()) {
+    if (!it->is_string()) {
+      clear_result();
+      return false;
+    }
+    const auto& raw_mode = it->get_ref<const std::string&>();
+    if (raw_mode != kPasswordMode && raw_mode != kPinMode) {
+      clear_result();
+      return false;
+    }
+    mode = raw_mode;
+  }
+  const bool is_pin = (mode == kPinMode);
+  if (is_pin && !offer.IsWindows()) {
+    clear_result();
+    return false;
+  }
+  constexpr std::string_view kPinAad = "mode=pin";
+  const unsigned char* aad =
+      is_pin ? reinterpret_cast<const unsigned char*>(kPinAad.data()) : nullptr;
+  const size_t aad_len = is_pin ? kPinAad.size() : 0;
   auto enc = Decode(payload.at("enc"), 32, 32);
   auto ct = Decode(payload.at("ciphertext"), 17, 1040);
   auto info = offer.Transcript(route);
@@ -150,13 +183,14 @@ bool Open(const Recipient& recipient, const Offer& offer, const std::string& rou
   if (!ctx ||
       OSSL_HPKE_decap(ctx.get(), enc.data(), enc.size(), recipient.key.get(),
                       reinterpret_cast<const unsigned char*>(info.data()), info.size()) != 1 ||
-      OSSL_HPKE_open(ctx.get(), reinterpret_cast<unsigned char*>(result.text.data()), &n, nullptr,
-                     0, ct.data(), ct.size()) != 1) {
+      OSSL_HPKE_open(ctx.get(), reinterpret_cast<unsigned char*>(result.text.data()), &n, aad,
+                     aad_len, ct.data(), ct.size()) != 1) {
     clear_result();
     return false;
   }
   result.text.resize(n);
-  result.blank = offer.allow_blank && !offer.IsLinux() && !offer.IsMacos() && n == 1 &&
+  result.mode = mode;
+  result.blank = !is_pin && offer.allow_blank && offer.IsWindows() && n == 1 &&
                  result.text[0] == '\0';
   if (result.blank) {
     OPENSSL_cleanse(result.text.data(), result.text.size());

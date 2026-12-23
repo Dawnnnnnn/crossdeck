@@ -206,9 +206,11 @@ typedef struct {
 
 /// Video quality preset used by adaptation/bitrate policy, not a fixed bitrate.
 typedef enum MiniRtcVideoQuality {
-  MiniRtcVideoQualityLow = 0,
-  MiniRtcVideoQualityMedium,
-  MiniRtcVideoQualityHigh
+  MiniRtcVideoQualityLow = 0,       ///< 4 Mbps ceiling, up to 720p
+  MiniRtcVideoQualityMedium = 1,    ///< 10 Mbps ceiling, up to 1080p
+  MiniRtcVideoQualityHigh = 2,      ///< 20 Mbps ceiling, up to 4K (default)
+  MiniRtcVideoQualityUltra = 3,     ///< 35 Mbps ceiling, up to 4K
+  MiniRtcVideoQualityOriginal = 4   ///< 50 Mbps ceiling, up to 4K
 } MiniRtcVideoQuality;
 
 /// Preferred native video codec. H.265 requires hardware HEVC Main encoding to send and decoding to receive.

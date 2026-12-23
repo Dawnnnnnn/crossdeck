@@ -89,21 +89,47 @@ final class RecentConnections {
         return target.startsWith("CrossDesk/") ? "CrossDeck/" + target.substring("CrossDesk/".length()) : target;
     }
 
+    static final String UNLOCK_MODE_PASSWORD = "password";
+    static final String UNLOCK_MODE_PIN = "pin";
+
+    static String normalizeUnlockMode(String mode) {
+        return UNLOCK_MODE_PIN.equals(mode) ? UNLOCK_MODE_PIN : UNLOCK_MODE_PASSWORD;
+    }
+
     static String unlockSubmitError(String platform) {
+        return unlockSubmitError(platform, UNLOCK_MODE_PASSWORD);
+    }
+
+    static String unlockSubmitError(String platform, String mode) {
         if ("macos".equals(platform)) return L10n.tr("无法提交 macOS 密码。");
         if ("linux".equals(platform)) return L10n.tr("无法提交 Linux 密码。");
+        if (UNLOCK_MODE_PIN.equals(mode)) {
+            return L10n.isChinese()
+                    ? "无法提交 Windows Hello PIN，请检查输入格式。"
+                    : "Unable to submit Windows Hello PIN. Check your input.";
+        }
         return L10n.tr("无法提交 Windows 密码。");
     }
 
     String editPassword(String server, String id, boolean lock, String password, boolean blank) {
+        return editPassword(server, id, lock, password, blank, UNLOCK_MODE_PASSWORD);
+    }
+
+    String editPassword(String server, String id, boolean lock, String password, boolean blank, String mode) {
         JSONArray records = list(server);
         JSONObject item = find(records, id);
         if (item == null) return L10n.tr("保存失败，请重试");
         try {
             if (lock) {
                 String platform = item.optString("platform");
-                if (!supportsWindowsUnlock(item) || (blank && !"windows".equals(platform)) ||
-                        !validUnlockPassword(password, blank)) return unlockSubmitError(platform);
+                boolean allowPin = platform.isEmpty() || "unknown".equals(platform) || "windows".equals(platform);
+                String normalizedMode = allowPin ? normalizeUnlockMode(mode) : UNLOCK_MODE_PASSWORD;
+                boolean isPin = UNLOCK_MODE_PIN.equals(normalizedMode);
+                if (!supportsWindowsUnlock(item)
+                        || (blank && (isPin || !"windows".equals(platform)))
+                        || !validUnlockSecret(password, blank, normalizedMode)) {
+                    return unlockSubmitError(platform, normalizedMode);
+                }
                 String key = unlockKey(server, id);
                 String previous = secrets.get(key);
                 int separator = previous.indexOf(':');
@@ -112,7 +138,8 @@ final class RecentConnections {
                 // Only reuse an existing account binding. A blank choice always needs confirmation.
                 String prefix = !blank && !normalizedTarget.isEmpty()
                         ? normalizedTarget + ":" : PENDING_UNLOCK;
-                secrets.put(key, prefix + (blank ? "B" : "P" + password));
+                String encoded = isPin ? ("N" + password) : (blank ? "B" : "P" + password);
+                secrets.put(key, prefix + encoded);
             } else {
                 boolean direct = id.contains(":");
                 if (direct && !password.matches("[A-Za-z0-9]{6}"))
@@ -139,8 +166,26 @@ final class RecentConnections {
         }
     }
 
+    static boolean validUnlockPin(String pin) {
+        if (pin == null || pin.isEmpty()) return false;
+        for (int i = 0; i < pin.length(); i++) {
+            char c = pin.charAt(i);
+            if (c < 0x20 || c == 0x7f) return false;
+        }
+        byte[] bytes = pin.getBytes(StandardCharsets.UTF_8);
+        java.util.Arrays.fill(bytes, (byte) 0);
+        return bytes.length > 0 && bytes.length <= 512;
+    }
+
+    static boolean validUnlockSecret(String secret, boolean blank, String mode) {
+        if (UNLOCK_MODE_PIN.equals(mode)) {
+            return !blank && validUnlockPin(secret);
+        }
+        return validUnlockPassword(secret, blank);
+    }
+
     static boolean validUnlockPassword(String password, boolean blank) {
-        if (blank != password.isEmpty() || password.indexOf('\0') >= 0) return false;
+        if (password == null || blank != password.isEmpty() || password.indexOf('\0') >= 0) return false;
         byte[] bytes = password.getBytes(StandardCharsets.UTF_8);
         java.util.Arrays.fill(bytes, (byte) 0);
         return bytes.length <= 1024;

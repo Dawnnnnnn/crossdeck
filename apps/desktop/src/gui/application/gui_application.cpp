@@ -1646,6 +1646,10 @@ struct GuiApplication::StreamView {
     std::chrono::steady_clock::time_point suppress_remote_adapt_until{};
     int pending_resize_w = 0;
     int pending_resize_h = 0;
+    std::optional<bool> last_remote_maximized;
+    std::optional<bool> last_local_maximized;
+    std::chrono::steady_clock::time_point suppress_local_maximize_sync_until{};
+    std::chrono::steady_clock::time_point suppress_remote_maximize_sync_until{};
 #if defined(__APPLE__)
     bool titlebar_ready = false;
 #elif defined(__linux__) && !defined(__OHOS__)
@@ -1668,6 +1672,11 @@ struct GuiApplication::StreamView {
       presenter.SetDirectScanoutAllowed(false);
 #if defined(_WIN32)
       presenter.SetWindowedControlHandle({});
+      if (HWND hwnd = window->window().win32_hwnd()) {
+        ClearSeamlessFloatingBallRect(hwnd);
+        CancelLocalImeComposition(hwnd);
+        SetLocalImeConfig(hwnd, false, {}, {});
+      }
 #endif
       presenter.SetWindowedD3D11Allowed(false);
       presenter.SetLowLatencyMode(false);
@@ -1722,6 +1731,12 @@ struct GuiApplication::StreamView {
   std::chrono::steady_clock::time_point remote_app_suppress_remote_adapt_until{};
   int remote_app_pending_resize_w = 0;
   int remote_app_pending_resize_h = 0;
+  std::optional<bool> last_remote_app_maximized;
+  std::optional<bool> last_local_app_maximized;
+  std::chrono::steady_clock::time_point suppress_local_maximize_sync_until{};
+  std::chrono::steady_clock::time_point suppress_remote_maximize_sync_until{};
+  bool video_quality_legacy_clamped = false;
+  std::string last_unlock_prompt_nonce;
   std::optional<ConfigCenter::StreamWindowSize> pre_remote_app_size;
   bool extended_display_auto_fullscreen_done = false;
   bool extended_display_driver_installing = false;
@@ -2180,6 +2195,22 @@ struct GuiApplication::StreamView {
     }
     sub.presenter.SetWindowedControlHandle(handle);
     sub.presenter.SetWindowedD3D11Allowed(sub_windowed_d3d11);
+    if (hwnd) {
+      if (sub.window->get_remote_app_mode() &&
+          sub.window->get_remote_app_seamless() && !native_fullscreen) {
+        const float bx = sub.window->get_floating_ball_x();
+        const float by = sub.window->get_floating_ball_y();
+        const float bw = sub.window->get_floating_ball_w();
+        const float bh = sub.window->get_floating_ball_h();
+        if (bw > 0.0f && bh > 0.0f) {
+          SetSeamlessFloatingBallRect(hwnd, bx, by, bx + bw, by + bh, true);
+        } else {
+          ClearSeamlessFloatingBallRect(hwnd);
+        }
+      } else {
+        ClearSeamlessFloatingBallRect(hwnd);
+      }
+    }
 #endif
 #endif
     sub.presenter.SetDirectScanoutAllowed(direct_scanout);
@@ -2341,6 +2372,22 @@ struct GuiApplication::StreamView {
     }
     presenter.SetWindowedControlHandle(control_handle);
     presenter.SetWindowedD3D11Allowed(windowed_d3d11);
+    if (hwnd) {
+      if (window->get_remote_app_active() &&
+          window->get_remote_app_seamless() && !platform_fullscreen) {
+        const float bx = window->get_floating_ball_x();
+        const float by = window->get_floating_ball_y();
+        const float bw = window->get_floating_ball_w();
+        const float bh = window->get_floating_ball_h();
+        if (bw > 0.0f && bh > 0.0f) {
+          SetSeamlessFloatingBallRect(hwnd, bx, by, bx + bw, by + bh, true);
+        } else {
+          ClearSeamlessFloatingBallRect(hwnd);
+        }
+      } else {
+        ClearSeamlessFloatingBallRect(hwnd);
+      }
+    }
 #endif
 #endif
     presenter.SetDirectScanoutAllowed(main_direct_scanout);
@@ -2354,6 +2401,13 @@ struct GuiApplication::StreamView {
   }
 
   ~StreamView() {
+#if defined(_WIN32)
+    if (HWND hwnd = window->window().win32_hwnd()) {
+      ClearSeamlessFloatingBallRect(hwnd);
+      CancelLocalImeComposition(hwnd);
+      SetLocalImeConfig(hwnd, false, {}, {});
+    }
+#endif
 #if defined(__APPLE__)
     raw_mouse.Stop();
 #endif
@@ -3133,6 +3187,12 @@ void GuiApplication::InitializeUi() {
   // The DeskHub gallery window is created lazily on first open to save idle RAM.
   ui_->main->set_scale_supported(main_error != slint::SetRenderingNotifierError::Unsupported);
   ApplyWindowThemes();
+  SetRemoteAppBeginLocalMoveCallback(
+      [this](const std::string& remote_id, int slot, uint64_t window_id) {
+        slint::invoke_from_event_loop([this, remote_id, slot, window_id] {
+          HandleRemoteAppBeginLocalMove(remote_id, slot, window_id);
+        });
+      });
   keyboard_.SetGameModeExitHandler([this] {
     if (!focus_on_stream_window_ || ui_->input_display >= 0 ||
         ui_->input_remote_app_slot >= 1 || !ui_->gallery_control_id.empty())
@@ -4994,20 +5054,24 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
   BindKeyboardMapping(view);
   auto& stream = view.window;
   stream->set_session_unlock_can_save(unlock::VaultAvailable());
-  stream->on_submit_session_unlock([this, &view](slint::SharedString text, bool remember, bool blank) {
+  stream->on_submit_session_unlock([this, &view](slint::SharedString text, bool remember,
+                                                 bool blank, slint::SharedString mode) {
     if (text.size() > 1024) return;
-    auto password = std::make_shared<unlock::Password>();
-    password->blank = blank;
-    password->text.assign(text.data(), text.size());
-    SubmitSessionUnlock(view.session, std::move(password), remember);
+    const std::string_view mode_sv(mode.data(), mode.size());
+    if (!unlock::IsValidMode(mode_sv)) return;
+    SubmitWindowsUnlock(view.session, std::string_view(text.data(), text.size()),
+                        remember, blank, mode_sv);
   });
   stream->on_cancel_session_unlock([&view] {
+    view.last_unlock_prompt_nonce.clear();
     auto& state = view.session->unlock_;
     std::lock_guard lock(state.mutex);
     state.to_save.reset();
     state.saved.reset();
     state.step = unlock::Step::done;
     state.notice.clear();
+    state.result_reason.clear();
+    view.session->unlock_result_reason_.clear();
   });
 #if defined(__APPLE__)
   stream->on_fullscreen_video_inset([&view](float width, float height) {
@@ -5052,6 +5116,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
 #endif
 #endif
     view.window->set_game_mode_enabled(true);
+    SyncLocalImeState();
     SyncSmartGameMouse(view);
     view.SyncPresentationModes();
   });
@@ -5080,8 +5145,9 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     view.SyncNativeCursor();
     view.SyncPresentationModes();
   });
-  stream->on_presentation_overlay_changed([&view] {
+  stream->on_presentation_overlay_changed([this, &view] {
     view.SyncPresentationModes();
+    SyncLocalImeState();
   });
   stream->on_place_control_pointer([&view](float x, float y) {
     return PlaceStreamControlPointer(view.window->window(), x, y);
@@ -5207,6 +5273,21 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       other.window->set_global_keyboard_hook(enabled);
       other.window->set_sensitivity_error("");
     }
+  });
+  stream->set_local_ime_visible(true);
+  stream->set_local_ime_enabled(config_center_->IsLocalImeEnabled());
+  stream->on_save_local_ime([this, &view](bool enabled) {
+    if (config_center_->SetLocalImeEnabled(enabled) != 0) {
+      view.window->set_local_ime_enabled(config_center_->IsLocalImeEnabled());
+      view.window->set_sensitivity_error(UiText(localization::Literal(
+          "保存失败，请重试", localization_language_index_)));
+      return;
+    }
+    for (auto& [_, other] : ui_->streams) {
+      other.window->set_local_ime_enabled(enabled);
+      other.window->set_sensitivity_error("");
+    }
+    SyncLocalImeState();
   });
 #endif
   stream->on_dismiss_remote_update([&view] {
@@ -5493,24 +5574,30 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     SetSessionViewOnly(props, props->control_mouse_);
     SetStreamKeyboardFocus(view, true);
   });
-  stream->on_change_video_settings([&view](int quality, int frame_rate_index, int preference) {
+  stream->on_change_video_settings([this, &view](int quality, int frame_rate_index, int preference) {
     const auto& props = view.session;
     if (!props->peer_ ||
         props->connection_status_.load() != MiniRtcConnectionConnected)
       return;
+    if (quality < kMinVideoQuality || quality > kMaxVideoQuality) return;
+    if (frame_rate_index < 0 || frame_rate_index >= int(kVideoFrameRates.size())) return;
     RemoteAction action{};
     action.type = ControlType::video_settings;
-    if (frame_rate_index < 0 || frame_rate_index >= int(kVideoFrameRates.size())) return;
     action.vs = VideoSettings{};
-    action.vs.quality = quality;
     action.vs.frame_rate = kVideoFrameRates[frame_rate_index];
     action.vs.preference = preference;
-    if (!ValidVideoSettings(action.vs) ||
-        (action.vs.frame_rate > 60 && !props->high_frame_rate_supported_))
-      return;
+    bool legacy_clamped = false;
+    int effective_quality = quality;
     {
       std::lock_guard lock(props->video_settings_mutex_);
       if (!props->video_settings_supported_) return;
+      effective_quality = props->ClampVideoQualityLocked(quality);
+      legacy_clamped = !props->host_supports_extended_video_quality_ &&
+                       quality > kLegacyMaxVideoQuality;
+      action.vs.quality = effective_quality;
+      if (!ValidVideoSettings(action.vs) ||
+          (action.vs.frame_rate > 60 && !props->high_frame_rate_supported_))
+        return;
       action.vs.request_id = props->video_settings_.request_id + 1;
       const bool want_hdr10 =
           props->hdr_10bit_requested_ &&
@@ -5533,6 +5620,15 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       props->video_settings_pending_ = true;
       props->video_settings_failed_ = false;
       props->video_settings_request_tick_ = SDL_GetTicks();
+    }
+    view.video_quality_legacy_clamped = legacy_clamped;
+    if (legacy_clamped) {
+      view.window->set_video_quality_index(effective_quality);
+      view.window->set_video_quality_feedback(UiText(localization::Literal(
+          "当前被控端版本不支持超清/原画，已自动按高 (20M) 发送。",
+          localization_language_index_)));
+    } else {
+      view.window->set_video_quality_feedback("");
     }
   });
   stream->on_toggle_true_color_444([this, &view](bool enabled) {
@@ -6246,10 +6342,24 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
 #endif
     }
     const bool accepted = AcceptStreamInput(view);
+#if defined(_WIN32)
+    if (accepted && !relative && kind == slint::PointerEventKind::Down &&
+        button == slint::PointerEventButton::Left) {
+      if (HWND hwnd = view.window->window().win32_hwnd()) {
+        const float scale = (std::max)(1.0f, view.window->window().scale_factor());
+        const int px = static_cast<int>(std::lround(x * scale));
+        const int py = static_cast<int>(
+            std::lround((view.window->get_video_area_top() + y) * scale));
+        SetLocalImeAnchorPoint(hwnd, px, py);
+      }
+    }
+#endif
+    const bool remote_app_active = view.window->get_remote_app_active();
 #ifndef __OHOS__
     const auto drag_position = view.sensitivity_capture == StreamView::SensitivityCapture::Active
         ? view.sensitivity_motion.Position() : VideoPoint{x, y};
-    if (accepted && HandleFileDrag(view, mouse_button, static_cast<int>(kind), drag_position)) return;
+    if (accepted && !remote_app_active &&
+        HandleFileDrag(view, mouse_button, static_cast<int>(kind), drag_position)) return;
 #endif
     bool send = false;
     if (accepted && relative) {
@@ -6272,7 +6382,8 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       SendPointerInput(mouse_button, static_cast<int>(kind), x, y,
                        view.window->get_pointer_shift(), relative);
 #ifndef __OHOS__
-      if (kind == slint::PointerEventKind::Down && button == slint::PointerEventButton::Left &&
+      if (!remote_app_active && kind == slint::PointerEventKind::Down &&
+          button == slint::PointerEventButton::Left &&
           !relative && !view.window->get_game_mode_enabled() && ui_->pressed_mouse_buttons.size() == 1 &&
           ui_->pressed_mouse_buttons.count(mouse_button) && transfers_.SupportsDragSources(view.session->remote_id_) &&
           SupportsFolderHitTesting() && CanUseGlobalPointerPosition()) {
@@ -8409,10 +8520,12 @@ void GuiApplication::SetStreamKeyboardFocus(StreamView& view, bool focused,
       UpdateStreamKeyboardFocus(false, local_ui, focus_on_stream_window_,
           [this](bool preserve_local_ui) { ReleaseControl(preserve_local_ui); });
     }
+    SyncLocalImeState();
     view.SyncPresentationModes();
     return;
   }
   if (focus_on_stream_window_ && owns_input) {
+    SyncLocalImeState();
     RestoreClipboardFocus(*props);
     return;
   }
@@ -8475,6 +8588,7 @@ void GuiApplication::SetStreamKeyboardFocus(StreamView& view, bool focused,
   }
 #endif
   UpdateStreamKeyboardCapture(view);
+  SyncLocalImeState();
   CaptureClipboard(props, RemoteSession::ClipboardTarget::Stream);
 }
 
@@ -9089,7 +9203,8 @@ void GuiApplication::SyncSessionUnlock(StreamView& view) {
   auto& state = view.session->unlock_;
   std::shared_ptr<unlock::Password> automatic;
   bool prompt = false, linux_host = false, macos_host = false, allow_blank = false, confirm_blank = false;
-  std::string confirm_account, notice;
+  bool confirm_is_pin = false;
+  std::string confirm_account, notice, prompt_nonce, result_reason;
   {
     std::lock_guard lock(state.mutex);
     linux_host = state.offer.IsLinux();
@@ -9105,9 +9220,38 @@ void GuiApplication::SyncSessionUnlock(StreamView& view) {
       state.step = Step::loading;
       view.lookup_nonce = state.offer.nonce;
       const auto history = view.session->history_store_->UnlockHistoryKey(view.session->DeviceRecordId());
-      std::packaged_task<std::shared_ptr<unlock::SavedPassword>()> task([history, target = state.target, allow_blank] {
-        return unlock::LookupPassword(history, target, allow_blank);
-      });
+      const bool allow_pin = state.offer.IsWindows() && state.offer.pin_supported;
+      const bool allow_password = !state.offer.IsWindows() || state.offer.password_supported;
+      const std::string preferred_mode =
+          (allow_pin && state.offer.default_mode == unlock::kPinMode)
+              ? std::string(unlock::kPinMode)
+              : std::string(unlock::kPasswordMode);
+      std::packaged_task<std::shared_ptr<unlock::SavedPassword>()> task(
+          [history, target = state.target, allow_blank, allow_pin, allow_password, preferred_mode] {
+            if (preferred_mode == unlock::kPinMode && allow_pin) {
+              auto pin_saved = unlock::LookupPasswordForMode(
+                  history, target, /*allow_blank=*/false, unlock::kPinMode);
+              if (pin_saved && pin_saved->password.HasValue()) return pin_saved;
+              if (allow_password) {
+                auto pwd_saved = unlock::LookupPasswordForMode(
+                    history, target, allow_blank, unlock::kPasswordMode);
+                if (pwd_saved && pwd_saved->password.HasValue()) return pwd_saved;
+              }
+              return pin_saved;
+            }
+            if (allow_password) {
+              auto pwd_saved = unlock::LookupPasswordForMode(
+                  history, target, allow_blank, unlock::kPasswordMode);
+              if (pwd_saved && pwd_saved->password.HasValue()) return pwd_saved;
+              if (allow_pin) {
+                auto pin_saved = unlock::LookupPasswordForMode(
+                    history, target, /*allow_blank=*/false, unlock::kPinMode);
+                if (pin_saved && pin_saved->password.HasValue()) return pin_saved;
+              }
+              return pwd_saved;
+            }
+            return unlock::LookupPassword(history, target, allow_blank, allow_pin);
+          });
       view.unlock_lookup = task.get_future();
       std::thread(std::move(task)).detach();
     }
@@ -9116,17 +9260,43 @@ void GuiApplication::SyncSessionUnlock(StreamView& view) {
       if (state.step == Step::loading && state.offer.nonce == view.lookup_nonce) {
         state.step = Step::prompt;
         state.saved = std::move(value);
-        if (!state.saved->confirm && state.saved->password.HasValue() &&
+        if (state.saved && !state.saved->confirm && state.saved->password.HasValue() &&
             (!macos_host || !state.saved->password.blank)) {
-          automatic = std::make_shared<unlock::Password>();
-          automatic->text = state.saved->password.text;
-          automatic->blank = state.saved->password.blank;
+          const std::string saved_mode = unlock::NormalizeMode(state.saved->password.mode);
+          const bool mode_supported =
+              saved_mode == unlock::kPinMode
+                  ? (state.offer.IsWindows() && state.offer.pin_supported)
+                  : (!state.offer.IsWindows() || state.offer.password_supported);
+          const bool pin_in_cooldown =
+              saved_mode == unlock::kPinMode && state.offer.cooldown_remaining_ms > 0;
+          if (mode_supported && !pin_in_cooldown) {
+            automatic = std::make_shared<unlock::Password>();
+            automatic->text = state.saved->password.text;
+            automatic->blank = state.saved->password.blank;
+            automatic->mode = saved_mode;
+          }
         }
       }
     }
     if (state.step == Step::accepted || state.step == Step::rejected) {
       const bool accepted = state.step == Step::accepted;
-      if (state.saved && (state.to_save || state.saved->password.HasValue())) {
+      const bool is_cooldown = !accepted && state.result_reason == "pin_unlock_cooldown";
+      const bool mode_matches_saved =
+          state.saved &&
+          unlock::NormalizeMode(state.submitted_mode) ==
+              unlock::NormalizeMode(state.saved->password.mode);
+      const bool non_cred_rejection =
+          is_cooldown ||
+          state.result_reason == "pin_unlock_unsupported" ||
+          state.result_reason == "pin_unlock_unavailable" ||
+          state.result_reason == "password_unlock_unsupported" ||
+          state.result_reason == "password_unlock_unavailable";
+      const bool should_finish_saved =
+          state.saved &&
+          (accepted ? (state.to_save || (state.saved->confirm && mode_matches_saved))
+                    : (!non_cred_rejection && state.saved->password.HasValue() &&
+                       mode_matches_saved));
+      if (should_finish_saved) {
         std::packaged_task<bool()> task([saved = state.saved, value = std::move(state.to_save), accepted] {
           return unlock::FinishPassword(*saved, accepted, value.get());
         });
@@ -9135,57 +9305,163 @@ void GuiApplication::SyncSessionUnlock(StreamView& view) {
       }
       state.to_save.reset();
       if (!accepted) {
-        state.notice = macos_host
-            ? "macOS 拒绝了密码，请在远端登录界面重试。"
-            : linux_host
-                ? "Linux 拒绝了密码，请在远端登录界面重试。"
-                : "Windows 拒绝了账号密码。请关闭此提示，在远端登录界面重试或选择 PIN。";
+        if (is_cooldown) {
+          state.notice = "PIN 验证冷却中，请稍后再试。";
+        } else if (macos_host) {
+          state.notice = "macOS 拒绝了密码，请在远端登录界面重试。";
+        } else if (linux_host) {
+          state.notice = "Linux 拒绝了密码，请在远端登录界面重试。";
+        } else if (state.result_reason == "pin_unlock_unsupported" ||
+                   state.result_reason == "pin_unlock_unavailable") {
+          state.notice =
+              "当前被控端不支持远程输入 Windows Hello PIN，请改用账号密码或在远端登录界面解锁。";
+        } else if (state.result_reason == "password_unlock_unsupported" ||
+                   state.result_reason == "password_unlock_unavailable") {
+          state.notice = "请在远端登录界面完成解锁。";
+        } else if (state.result_reason == "pin_rejected" ||
+                   state.submitted_mode == unlock::kPinMode) {
+          state.notice =
+              "Windows 拒绝了 Windows Hello PIN。请重试、切换账号密码或在远端登录界面输入。";
+        } else if (state.result_reason == "password_rejected" ||
+                   state.offer.pin_supported) {
+          state.notice =
+              "Windows 拒绝了账号密码。请重试、切换 Windows Hello PIN 或在远端登录界面解锁。";
+        } else {
+          state.notice =
+              "Windows 拒绝了账号密码。请关闭此提示，在远端登录界面重试或选择 PIN。";
+        }
       }
       state.step = Step::done;
     }
     if (view.unlock_saved.valid() && view.unlock_saved.wait_for(0ms) == std::future_status::ready &&
         !view.unlock_saved.get()) state.notice = "无法保存密码，请检查系统凭据库后重试。";
     prompt = state.step == Step::prompt && !automatic;
+    prompt_nonce = state.offer.nonce;
+    result_reason = state.result_reason;
     if (prompt && state.saved && state.saved->confirm) {
-      confirm_blank = allow_blank && state.saved->password.blank;
-      const auto& account = state.offer.account;
-      if (linux_host || macos_host) {
-        const auto sep = account.find(':', 6);
-        confirm_account = sep != std::string::npos ? account.substr(sep + 1) : account;
-      } else {
-        confirm_account = account;
+      const bool saved_mode_supported =
+          state.saved->password.IsPin()
+              ? (state.offer.IsWindows() && state.offer.pin_supported)
+              : (!state.offer.IsWindows() || state.offer.password_supported);
+      if (saved_mode_supported) {
+        confirm_is_pin = state.offer.IsWindows() && state.offer.pin_supported &&
+                         state.saved->password.IsPin();
+        confirm_blank = !confirm_is_pin && allow_blank && state.saved->password.blank;
+        const auto& account = state.offer.account;
+        if (linux_host || macos_host) {
+          const auto sep = account.find(':', 6);
+          confirm_account = sep != std::string::npos ? account.substr(sep + 1) : account;
+        } else {
+          confirm_account = account;
+        }
       }
     }
     if (state.step == Step::done) state.saved.reset();
     notice = state.notice;
   }
   if (automatic) SubmitSessionUnlock(view.session, std::move(automatic), false);
+
+  const SessionUnlockSnapshot snap = GetSessionUnlockSnapshot(view.session->remote_id_);
+  const int lang = localization_language_index_;
+  const bool windows_host = snap.is_windows && !linux_host && !macos_host;
+  const bool pin_supported = windows_host && snap.pin_supported;
+  const bool password_supported = !windows_host || snap.password_supported;
+  const uint64_t cooldown_secs_u64 =
+      snap.cooldown_remaining_ms > 0 ? (snap.cooldown_remaining_ms + 999) / 1000 : 0;
+  const int cooldown_seconds = static_cast<int>(
+      (std::min)(cooldown_secs_u64, static_cast<uint64_t>(86400)));
+  const bool default_pin =
+      pin_supported &&
+      (!password_supported || confirm_is_pin ||
+       (confirm_account.empty() && snap.default_mode == unlock::kPinMode));
+
+  auto format_cooldown = [&](int seconds) -> std::string {
+    if (seconds > 0) {
+      std::string text = localization::Literal("PIN 验证冷却中，请 {0} 秒后重试。", lang);
+      if (const auto pos = text.find("{0}"); pos != std::string::npos) {
+        text.replace(pos, 3, std::to_string(seconds));
+      }
+      return text;
+    }
+    return localization::Literal("PIN 验证冷却中，请稍后再试。", lang);
+  };
+
   auto window = view.window;
-  if (prompt || !notice.empty()) {
+  if (prompt) {
+    if (view.last_unlock_prompt_nonce != prompt_nonce) {
+      view.last_unlock_prompt_nonce = prompt_nonce;
+      window->set_session_unlock_use_pin(default_pin);
+    } else if (!pin_supported && window->get_session_unlock_use_pin()) {
+      window->set_session_unlock_use_pin(false);
+    } else if (pin_supported && !password_supported &&
+               !window->get_session_unlock_use_pin()) {
+      window->set_session_unlock_use_pin(true);
+    }
+  } else {
+    view.last_unlock_prompt_nonce.clear();
+  }
+
+  std::string rendered_notice;
+  if (result_reason == "pin_unlock_cooldown" ||
+      notice == "PIN 验证冷却中，请稍后再试。") {
+    if (!notice.empty() || cooldown_seconds > 0) {
+      rendered_notice = format_cooldown(cooldown_seconds);
+    }
+  } else if (!notice.empty()) {
+    rendered_notice = localization::Literal(notice.c_str(), lang);
+  }
+
+  std::string mode_hint;
+  if (prompt && windows_host) {
+    if (!pin_supported && !password_supported) {
+      mode_hint = localization::Literal("请在远端登录界面完成解锁。", lang);
+    } else if (!pin_supported) {
+      mode_hint = localization::Literal(
+          "当前被控端不支持远程输入 Windows Hello PIN，请改用账号密码或在远端登录界面解锁。",
+          lang);
+    } else if (cooldown_seconds > 0 &&
+               (window->get_session_unlock_use_pin() || !password_supported)) {
+      mode_hint = format_cooldown(cooldown_seconds);
+    }
+  }
+
+  if (prompt || !rendered_notice.empty()) {
     window->set_session_unlock_confirm_label(UiText(localization::Literal(
         macos_host ? "确认使用已填写的密码解锁此 macOS 账号"
         : linux_host ? "确认使用已填写的密码解锁此 Linux 账号"
-                     : "确认使用已填写的密码解锁此 Windows 账号",
-        localization_language_index_)));
+        : confirm_is_pin ? "确认使用已填写的 Windows Hello PIN 解锁此 Windows 账号"
+                         : "确认使用已填写的密码解锁此 Windows 账号",
+        lang)));
     window->set_session_unlock_password_label(UiText(localization::Literal(
         macos_host ? "macOS 账号密码"
         : linux_host ? "Linux 账号密码"
                      : "Windows 账号密码",
-        localization_language_index_)));
+        lang)));
     window->set_session_unlock_blank_label(allow_blank ?
-        UiText(localization::Literal("此账号未设置密码", localization_language_index_)) : slint::SharedString{});
+        UiText(localization::Literal("此账号未设置密码", lang)) : slint::SharedString{});
     window->set_session_unlock_pin_label((linux_host || macos_host) ? slint::SharedString{} :
-        UiText(localization::Literal("在 Windows 登录界面使用 PIN", localization_language_index_)));
+        UiText(localization::Literal("在 Windows 登录界面使用 PIN", lang)));
     window->set_session_unlock_title(UiText(localization::Literal(
         macos_host ? "远端 macOS 已锁屏"
         : linux_host ? "远端 Linux 已锁屏"
                      : "远端 Windows 已锁屏",
-        localization_language_index_)));
-    window->set_session_unlock_remember_label(UiText(localization::Literal("下次直接登录", localization_language_index_)));
-    window->set_session_unlock_submit_label(UiText(localization::Literal("解锁", localization_language_index_)));
+        lang)));
+    window->set_session_unlock_remember_label(UiText(localization::Literal("下次直接登录", lang)));
+    window->set_session_unlock_submit_label(UiText(localization::Literal("解锁", lang)));
+    window->set_session_unlock_mode_pin_label(
+        UiText(localization::Literal("Windows Hello PIN", lang)));
+    window->set_session_unlock_mode_password_label(
+        UiText(localization::Literal("Windows 账号密码", lang)));
+    window->set_session_unlock_pin_placeholder(
+        UiText(localization::Literal("Windows Hello PIN", lang)));
   }
-  window->set_session_unlock_notice(notice.empty() ? slint::SharedString{} :
-      UiText(localization::Literal(notice.c_str(), localization_language_index_)));
+  window->set_session_unlock_is_windows(windows_host);
+  window->set_session_unlock_pin_supported(pin_supported);
+  window->set_session_unlock_password_supported(password_supported);
+  window->set_session_unlock_default_pin(default_pin);
+  window->set_session_unlock_cooldown_seconds(cooldown_seconds);
+  window->set_session_unlock_mode_hint(UiText(mode_hint));
+  window->set_session_unlock_notice(UiText(rendered_notice));
   window->set_session_unlock_confirm_account(UiText(confirm_account));
   window->set_session_unlock_confirm_blank(confirm_blank);
   window->set_session_unlock_prompt(prompt);
@@ -9267,6 +9543,21 @@ void GuiApplication::BindDisplayWindowInput(StreamView& view, int slot) {
       if (controlled_remote_id_ == view.session->remote_id_ && ui_->input_display == slot)
         ReleasePressedMouseButtons();
     } else if (AcceptStreamInput(view, slot)) {
+#if defined(_WIN32)
+      if (kind == slint::PointerEventKind::Down &&
+          button == slint::PointerEventButton::Left) {
+        if (auto it = view.display_windows.find(slot);
+            it != view.display_windows.end()) {
+          if (HWND hwnd = it->second.window->window().win32_hwnd()) {
+            const float scale = (std::max)(1.0f, it->second.window->window().scale_factor());
+            const int px = static_cast<int>(std::lround(x * scale));
+            const int py = static_cast<int>(
+                std::lround((it->second.window->get_video_area_top() + y) * scale));
+            SetLocalImeAnchorPoint(hwnd, px, py);
+          }
+        }
+      }
+#endif
       SendPointerInput(static_cast<int>(button), static_cast<int>(kind), x, y, shift);
     }
   });
@@ -9588,8 +9879,11 @@ void GuiApplication::ApplyRemoteAppSeamlessMode(StreamView& view, bool enabled) 
   stream->set_remote_app_seamless(enabled);
   view.remote_app_seamless_applied = enabled;
 #if defined(_WIN32)
-  if (stream->window().win32_hwnd()) {
+  if (HWND hwnd = stream->window().win32_hwnd()) {
     SetWindowsStreamSeamless(stream, enabled);
+    if (!enabled) {
+      ClearSeamlessFloatingBallRect(hwnd);
+    }
   }
 #elif defined(__APPLE__)
   if (void* appkit_view = stream->window().appkit_view()) {
@@ -9604,11 +9898,13 @@ void GuiApplication::ApplyRemoteAppSeamlessMode(StreamView& view, bool enabled) 
 
 void GuiApplication::AdaptStreamWindowForRemoteApp(StreamView& view,
                                                    int target_width,
-                                                   int target_height) {
+                                                   int target_height,
+                                                   bool force_after_restore) {
   auto& stream = view.window;
   auto& native = stream->window();
   if (view.position_attempts > 0 || !view.Visible() || view.Fullscreen() ||
-      native.is_maximized() || target_width <= 0 || target_height <= 0) {
+      (!force_after_restore && native.is_maximized()) || target_width <= 0 ||
+      target_height <= 0) {
     return;
   }
   const auto now = std::chrono::steady_clock::now();
@@ -9740,6 +10036,19 @@ void GuiApplication::CloseRemoteAppSubWindow(StreamView& view, int slot,
   if (controlled_remote_id_ == id && ui_->input_remote_app_slot == slot) {
     ReleaseControl();
   }
+#if defined(_WIN32)
+  if (HWND hwnd = it->second.window->window().win32_hwnd()) {
+    if (local_ime_hwnd_ == static_cast<void*>(hwnd)) {
+      CancelLocalImeComposition(hwnd);
+      SetLocalImeConfig(hwnd, false, {}, {});
+      local_ime_hwnd_ = nullptr;
+      local_ime_hwnd_enabled_ = false;
+      local_ime_remote_id_.clear();
+      SetLocalImeEnabled(false);
+      SetLocalImeComposing(false);
+    }
+  }
+#endif
   if (last_focused_remote_app_peer_ == id &&
       last_focused_remote_app_slot_ == slot) {
     last_focused_remote_app_peer_.clear();
@@ -9844,8 +10153,11 @@ void GuiApplication::BindRemoteAppSubWindowInput(StreamView& view, int slot) {
     sub.window->set_remote_app_seamless(sub.seamless_pref);
     sub.seamless_applied = sub.seamless_pref;
 #if defined(_WIN32)
-    if (sub.window->window().win32_hwnd()) {
+    if (HWND hwnd = sub.window->window().win32_hwnd()) {
       SetWindowsStreamSeamless(sub.window, sub.seamless_pref);
+      if (!sub.seamless_pref) {
+        ClearSeamlessFloatingBallRect(hwnd);
+      }
     }
 #elif defined(__APPLE__)
     if (void* appkit_view = sub.window->window().appkit_view()) {
@@ -9917,6 +10229,21 @@ void GuiApplication::BindRemoteAppSubWindowInput(StreamView& view, int slot) {
         ReleasePressedMouseButtons();
       }
     } else if (AcceptStreamInput(view, -1, slot)) {
+#if defined(_WIN32)
+      if (kind == slint::PointerEventKind::Down &&
+          button == slint::PointerEventButton::Left) {
+        if (auto it = view.remote_app_windows.find(slot);
+            it != view.remote_app_windows.end()) {
+          if (HWND hwnd = it->second.window->window().win32_hwnd()) {
+            const float scale = (std::max)(1.0f, it->second.window->window().scale_factor());
+            const int px = static_cast<int>(std::lround(x * scale));
+            const int py = static_cast<int>(
+                std::lround((it->second.window->get_video_area_top() + y) * scale));
+            SetLocalImeAnchorPoint(hwnd, px, py);
+          }
+        }
+      }
+#endif
       SendPointerInput(static_cast<int>(button), static_cast<int>(kind), x, y,
                        shift);
     }
@@ -9942,7 +10269,8 @@ void GuiApplication::BindRemoteAppSubWindowInput(StreamView& view, int slot) {
 
 void GuiApplication::AdaptRemoteAppSubWindowSize(StreamView& view, int slot,
                                                  int target_width,
-                                                 int target_height) {
+                                                 int target_height,
+                                                 bool force_after_restore) {
   auto it = view.remote_app_windows.find(slot);
   if (it == view.remote_app_windows.end() || target_width <= 0 ||
       target_height <= 0) {
@@ -9951,7 +10279,8 @@ void GuiApplication::AdaptRemoteAppSubWindowSize(StreamView& view, int slot,
   auto& sub = it->second;
   auto& native = sub.window->window();
   if (!native.is_visible() || native.is_minimized() ||
-      sub.window->get_fullscreen_enabled() || native.is_maximized()) {
+      sub.window->get_fullscreen_enabled() ||
+      (!force_after_restore && native.is_maximized())) {
     return;
   }
   const auto now = std::chrono::steady_clock::now();
@@ -10140,6 +10469,10 @@ void GuiApplication::SyncRemoteAppSubWindows(StreamView& view,
       continue;
     }
     if (st.active && st.window_id != 0) {
+      if (sub.window_id != st.window_id) {
+        sub.last_remote_maximized.reset();
+        sub.suppress_remote_maximize_sync_until = {};
+      }
       sub.window_id = st.window_id;
     }
     auto& native = sub.window->window();
@@ -10232,13 +10565,67 @@ void GuiApplication::SyncRemoteAppSubWindows(StreamView& view,
       continue;
     }
     if (st.active && !st.minimized && !st.closed) {
+      constexpr auto kMaximizeSyncSuppress = std::chrono::milliseconds(700);
+      bool restored_from_remote = false;
+      if (!sub.window->get_fullscreen_enabled()) {
+        const bool remote_max = st.maximized;
+        if ((!sub.last_remote_maximized.has_value() ||
+             *sub.last_remote_maximized != remote_max) &&
+            now >= sub.suppress_remote_maximize_sync_until) {
+          sub.last_remote_maximized = remote_max;
+          const bool local_max = native.is_maximized();
+          if (remote_max && !local_max) {
+            sub.suppress_local_maximize_sync_until = now + kMaximizeSyncSuppress;
+            sub.last_local_maximized = true;
+            native.set_maximized(true);
+#if defined(_WIN32)
+            if (HWND hwnd = native.win32_hwnd()) {
+              ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+#endif
+            sub.window->set_window_maximized(true);
+          } else if (!remote_max && local_max) {
+            sub.suppress_local_maximize_sync_until = now + kMaximizeSyncSuppress;
+            sub.last_local_maximized = false;
+            native.set_maximized(false);
+#if defined(_WIN32)
+            if (HWND hwnd = native.win32_hwnd()) {
+              ShowWindow(hwnd, SW_RESTORE);
+            }
+#endif
+            sub.window->set_window_maximized(false);
+            sub.adapted_width = 0;
+            sub.adapted_height = 0;
+            sub.suppress_remote_adapt_until = {};
+            restored_from_remote = true;
+          }
+        }
+        const bool current_local_max = native.is_maximized();
+        if (!sub.last_local_maximized.has_value()) {
+          sub.last_local_maximized = current_local_max;
+        } else if (*sub.last_local_maximized != current_local_max) {
+          sub.last_local_maximized = current_local_max;
+          if (now >= sub.suppress_local_maximize_sync_until &&
+              !session.view_only_.load()) {
+            sub.suppress_remote_maximize_sync_until = now + kMaximizeSyncSuppress;
+            sub.last_remote_maximized = current_local_max;
+            if (current_local_max) {
+              SendRemoteAppMaximizeWindow(session.remote_id_, slot);
+            } else {
+              SendRemoteAppRestoreWindow(session.remote_id_, slot);
+              sub.suppress_remote_adapt_until = now + 400ms;
+            }
+          }
+        }
+      }
       int target_w = sub.window->get_source_width();
       int target_h = sub.window->get_source_height();
       if (target_w <= 0 || target_h <= 0) {
         target_w = st.width;
         target_h = st.height;
       }
-      AdaptRemoteAppSubWindowSize(view, slot, target_w, target_h);
+      AdaptRemoteAppSubWindowSize(view, slot, target_w, target_h,
+                                  restored_from_remote);
     }
   }
   for (int slot : slots_to_close_notify) {
@@ -10288,6 +10675,10 @@ void GuiApplication::SyncStreamRemoteApp(StreamView& view, bool connected,
     view.remote_app_last_observed_size = slint::PhysicalSize({0u, 0u});
     view.remote_app_pending_resize_w = 0;
     view.remote_app_pending_resize_h = 0;
+    view.last_remote_app_maximized.reset();
+    view.last_local_app_maximized.reset();
+    view.suppress_local_maximize_sync_until = {};
+    view.suppress_remote_maximize_sync_until = {};
     view.pre_remote_app_size.reset();
     return;
   }
@@ -10396,10 +10787,17 @@ void GuiApplication::SyncStreamRemoteApp(StreamView& view, bool connected,
       if (!view.pre_remote_app_size) {
         view.pre_remote_app_size = view.normal_size;
       }
+#ifndef __OHOS__
+      view.file_drag.reset();
+#endif
       view.remote_app_was_active = true;
       view.remote_app_adapted_width = 0;
       view.remote_app_adapted_height = 0;
       view.remote_app_last_observed_size = stream->window().size();
+      view.last_remote_app_maximized.reset();
+      view.last_local_app_maximized = stream->window().is_maximized();
+      view.suppress_local_maximize_sync_until = {};
+      view.suppress_remote_maximize_sync_until = {};
       ApplyRemoteAppSeamlessMode(view, view.remote_app_seamless_pref);
     } else if (view.remote_app_seamless_applied != view.remote_app_seamless_pref) {
       ApplyRemoteAppSeamlessMode(view, view.remote_app_seamless_pref);
@@ -10410,8 +10808,65 @@ void GuiApplication::SyncStreamRemoteApp(StreamView& view, bool connected,
       view.remote_app_adapted_height = 0;
       view.remote_app_pending_resize_w = 0;
       view.remote_app_pending_resize_h = 0;
+      view.last_remote_app_maximized.reset();
+      view.suppress_remote_maximize_sync_until = {};
     }
     if (!ra.state.minimized && !ra.state.closed) {
+      constexpr auto kMaximizeSyncSuppress = std::chrono::milliseconds(700);
+      const auto now = std::chrono::steady_clock::now();
+      bool restored_from_remote = false;
+      auto& native = stream->window();
+      if (view.position_attempts == 0 && view.Visible() && !view.Fullscreen()) {
+        const bool remote_max = ra.state.maximized;
+        if ((!view.last_remote_app_maximized.has_value() ||
+             *view.last_remote_app_maximized != remote_max) &&
+            now >= view.suppress_remote_maximize_sync_until) {
+          view.last_remote_app_maximized = remote_max;
+          const bool local_max = native.is_maximized();
+          if (remote_max && !local_max) {
+            view.suppress_local_maximize_sync_until = now + kMaximizeSyncSuppress;
+            view.last_local_app_maximized = true;
+            native.set_maximized(true);
+#if defined(_WIN32)
+            if (HWND hwnd = native.win32_hwnd()) {
+              ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+#endif
+            stream->set_window_maximized(true);
+          } else if (!remote_max && local_max) {
+            view.suppress_local_maximize_sync_until = now + kMaximizeSyncSuppress;
+            view.last_local_app_maximized = false;
+            native.set_maximized(false);
+#if defined(_WIN32)
+            if (HWND hwnd = native.win32_hwnd()) {
+              ShowWindow(hwnd, SW_RESTORE);
+            }
+#endif
+            stream->set_window_maximized(false);
+            view.remote_app_adapted_width = 0;
+            view.remote_app_adapted_height = 0;
+            view.remote_app_suppress_remote_adapt_until = {};
+            restored_from_remote = true;
+          }
+        }
+        const bool current_local_max = native.is_maximized();
+        if (!view.last_local_app_maximized.has_value()) {
+          view.last_local_app_maximized = current_local_max;
+        } else if (*view.last_local_app_maximized != current_local_max) {
+          view.last_local_app_maximized = current_local_max;
+          if (now >= view.suppress_local_maximize_sync_until &&
+              !props->view_only_.load()) {
+            view.suppress_remote_maximize_sync_until = now + kMaximizeSyncSuppress;
+            view.last_remote_app_maximized = current_local_max;
+            if (current_local_max) {
+              SendRemoteAppMaximizeWindow(props->remote_id_, 0);
+            } else {
+              SendRemoteAppRestoreWindow(props->remote_id_, 0);
+              view.remote_app_suppress_remote_adapt_until = now + 400ms;
+            }
+          }
+        }
+      }
       // Prefer the actual decoded frame dimensions so ImageFit::contain fills
       // the window 1:1 with zero letterbox bars; fall back to reported bounds
       // only before the first frame arrives.
@@ -10428,7 +10883,8 @@ void GuiApplication::SyncStreamRemoteApp(StreamView& view, bool connected,
         target_w = ra.state.width;
         target_h = ra.state.height;
       }
-      AdaptStreamWindowForRemoteApp(view, target_w, target_h);
+      AdaptStreamWindowForRemoteApp(view, target_w, target_h,
+                                    restored_from_remote);
     }
   } else if (view.remote_app_was_active && !ra.state.closed) {
     view.remote_app_was_active = false;
@@ -10437,6 +10893,10 @@ void GuiApplication::SyncStreamRemoteApp(StreamView& view, bool connected,
     view.remote_app_adapted_height = 0;
     view.remote_app_pending_resize_w = 0;
     view.remote_app_pending_resize_h = 0;
+    view.last_remote_app_maximized.reset();
+    view.last_local_app_maximized.reset();
+    view.suppress_local_maximize_sync_until = {};
+    view.suppress_remote_maximize_sync_until = {};
     if (view.remote_app_seamless_applied) {
       ApplyRemoteAppSeamlessMode(view, false);
     }
@@ -10455,6 +10915,209 @@ void GuiApplication::SyncStreamRemoteApp(StreamView& view, bool connected,
 
   SyncRemoteAppSubWindows(view, ra, connected);
   HandleRemoteAppLocalResize(view, ra);
+}
+
+void GuiApplication::HandleRemoteAppBeginLocalMove(
+    const std::string& remote_id, int slot, uint64_t window_id) {
+  if (exit_ || !ui_) return;
+  auto* view = FindStreamView(remote_id);
+  if (!view || !view->session || view->session->closing_) return;
+  const int left_btn = static_cast<int>(slint::PointerEventButton::Left);
+  if (controlled_remote_id_ != remote_id || !ui_->gallery_control_id.empty() ||
+      ui_->pressed_mouse_buttons.count(left_btn) == 0) {
+    return;
+  }
+  if (slot == 0) {
+    if (ui_->input_display >= 0 || ui_->input_remote_app_slot >= 1) return;
+    if (!view->window->get_remote_app_active() ||
+        !view->window->get_remote_app_seamless() || view->Fullscreen()) {
+      return;
+    }
+    if (window_id != 0 && view->remote_app_window_id != 0 &&
+        view->remote_app_window_id != window_id) {
+      return;
+    }
+    ui_->pressed_mouse_buttons.erase(left_btn);
+    view->window->invoke_set_remote_button(slint::PointerEventButton::Left, false);
+#ifndef __OHOS__
+    view->file_drag.reset();
+#endif
+#if defined(_WIN32)
+    if (HWND hwnd = view->window->window().win32_hwnd()) {
+      if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+        ReleaseCapture();
+        SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+      }
+    }
+#elif defined(__APPLE__)
+    StartNativeWindowDrag();
+#endif
+    return;
+  }
+  if (slot >= 1 && ui_->input_remote_app_slot == slot) {
+    auto it = view->remote_app_windows.find(slot);
+    if (it == view->remote_app_windows.end()) return;
+    auto& sub = it->second;
+    if (!sub.window->get_remote_app_seamless() ||
+        sub.window->get_fullscreen_enabled()) {
+      return;
+    }
+    if (window_id != 0 && sub.window_id != 0 && sub.window_id != window_id) {
+      return;
+    }
+    ui_->pressed_mouse_buttons.erase(left_btn);
+#if defined(_WIN32)
+    if (HWND hwnd = sub.window->window().win32_hwnd()) {
+      if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) {
+        ReleaseCapture();
+        SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+      }
+    }
+#elif defined(__APPLE__)
+    StartNativeWindowDrag();
+#endif
+  }
+}
+
+void GuiApplication::SyncStreamLocalImeUi(StreamView& view, bool connected,
+                                          bool remote_app_active) {
+#if defined(_WIN32)
+  const auto& props = view.session;
+  bool supports_text_input = false;
+  {
+    std::lock_guard lock(props->remote_version_mutex_);
+    supports_text_input = props->supports_text_input_;
+  }
+  const int lang = localization_language_index_;
+  const bool view_only = props->view_only_.load() || !props->control_mouse_;
+  const bool game_blocked = view.window->get_game_mode_enabled() ||
+                            view.window->get_game_mouse_active();
+  const bool desired = config_center_->HasLocalImePreference()
+                           ? config_center_->IsLocalImeEnabled()
+                           : (remote_app_active && supports_text_input);
+  const bool available = connected && supports_text_input && !view_only && !game_blocked;
+  std::string feedback;
+  if (connected && !view_only) {
+    if (game_blocked) {
+      feedback = localization::Literal("游戏模式下自动暂停本机输入法。", lang);
+    } else if (!supports_text_input) {
+      feedback = localization::Literal("当前被控端不支持文本输入通道。", lang);
+    }
+  }
+  view.window->set_local_ime_visible(true);
+  view.window->set_local_ime_available(available);
+  view.window->set_local_ime_enabled(available ? desired : false);
+  view.window->set_local_ime_feedback(UiText(feedback));
+#else
+  (void)view;
+  (void)connected;
+  (void)remote_app_active;
+#endif
+}
+
+void GuiApplication::SyncLocalImeState() {
+#if defined(_WIN32)
+  HWND target_hwnd = nullptr;
+  bool effective = false;
+  std::string target_remote_id;
+
+  if (!exit_ && ui_ && focus_on_stream_window_ && ui_->gallery_control_id.empty() &&
+      !controlled_remote_id_.empty()) {
+    if (auto* view = FindStreamView(controlled_remote_id_)) {
+      const auto& props = view->session;
+      const bool connected =
+          props && !props->closing_ &&
+          props->connection_status_.load() == MiniRtcConnectionConnected;
+      bool supports_text_input = false;
+      if (connected) {
+        std::lock_guard lock(props->remote_version_mutex_);
+        supports_text_input = props->supports_text_input_;
+      }
+      const bool view_only = !props || props->view_only_.load() || !props->control_mouse_;
+      const bool game_blocked = view->window->get_game_mode_enabled() ||
+                                view->window->get_game_mouse_active();
+      bool is_remote_app = false;
+      if (ui_->input_remote_app_slot >= 1) {
+        if (auto it = view->remote_app_windows.find(ui_->input_remote_app_slot);
+            it != view->remote_app_windows.end()) {
+          target_hwnd = it->second.window->window().win32_hwnd();
+          is_remote_app = true;
+        }
+      } else if (ui_->input_display >= 0) {
+        if (auto it = view->display_windows.find(ui_->input_display);
+            it != view->display_windows.end()) {
+          target_hwnd = it->second.window->window().win32_hwnd();
+        }
+      } else if (!view->window->get_local_input_active()) {
+        target_hwnd = view->window->window().win32_hwnd();
+        is_remote_app = view->window->get_remote_app_active();
+      }
+      const bool desired = config_center_->HasLocalImePreference()
+                               ? config_center_->IsLocalImeEnabled()
+                               : (is_remote_app && supports_text_input);
+      if (target_hwnd != nullptr && connected && supports_text_input &&
+          !view_only && !game_blocked && desired) {
+        effective = true;
+        target_remote_id = controlled_remote_id_;
+      }
+    }
+  }
+
+  HWND current_hwnd = static_cast<HWND>(local_ime_hwnd_);
+  if (current_hwnd != nullptr && (current_hwnd != target_hwnd || !effective)) {
+    if (IsWindow(current_hwnd)) {
+      CancelLocalImeComposition(current_hwnd);
+      SetLocalImeConfig(current_hwnd, false, {}, {});
+    }
+    local_ime_hwnd_ = nullptr;
+    local_ime_hwnd_enabled_ = false;
+    local_ime_remote_id_.clear();
+  }
+
+  if (effective && target_hwnd != nullptr) {
+    if (local_ime_hwnd_ != static_cast<void*>(target_hwnd) ||
+        !local_ime_hwnd_enabled_ || local_ime_remote_id_ != target_remote_id) {
+      auto text_cb = [this, remote_id = target_remote_id](const std::string& utf8) {
+        if (exit_ || !ui_ || utf8.empty()) return;
+        if (!focus_on_stream_window_ || !ui_->gallery_control_id.empty() ||
+            controlled_remote_id_ != remote_id) {
+          return;
+        }
+        auto props = FindRemoteSession(remote_id);
+        if (!props || props->closing_ || props->view_only_.load() ||
+            !props->control_mouse_ ||
+            props->connection_status_.load() != MiniRtcConnectionConnected) {
+          return;
+        }
+        if (auto* v = FindStreamView(remote_id)) {
+          if (v->window->get_game_mode_enabled() ||
+              v->window->get_game_mouse_active() ||
+              (ui_->input_display < 0 && ui_->input_remote_app_slot < 1 &&
+               v->window->get_local_input_active())) {
+            return;
+          }
+        }
+        keyboard_.SendText(utf8);
+      };
+      auto composing_cb = [this](bool composing) {
+        if (exit_) return;
+        SetLocalImeComposing(composing);
+      };
+      SetLocalImeConfig(target_hwnd, true, std::move(text_cb),
+                        std::move(composing_cb));
+      local_ime_hwnd_ = static_cast<void*>(target_hwnd);
+      local_ime_hwnd_enabled_ = true;
+      local_ime_remote_id_ = target_remote_id;
+    }
+  }
+
+  if (IsLocalImeEnabled() != effective) {
+    SetLocalImeEnabled(effective);
+  }
+  if (!effective && IsLocalImeComposing()) {
+    SetLocalImeComposing(false);
+  }
+#endif
 }
 
 void GuiApplication::SyncStreamWindow(StreamView& view) {
@@ -11017,7 +11680,19 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
             : props->video_settings_save_failed_
                 ? localization::Literal("保存失败，请重试", localization_language_index_) : ""));
     view.confirmed_frame_rate = props->confirmed_frame_rate_.Get();
-    stream->set_video_quality_index(props->video_settings_.quality);
+    const int clamped_quality =
+        props->ClampVideoQualityLocked(props->video_settings_.quality);
+    stream->set_video_quality_index(clamped_quality);
+    if (!connected || !props->video_settings_supported_ ||
+        props->host_supports_extended_video_quality_) {
+      view.video_quality_legacy_clamped = false;
+    }
+    stream->set_video_quality_feedback(UiText(
+        view.video_quality_legacy_clamped
+            ? localization::Literal(
+                  "当前被控端版本不支持超清/原画，已自动按高 (20M) 发送。",
+                  localization_language_index_)
+            : std::string{}));
     stream->set_high_frame_rate_supported(props->high_frame_rate_supported_);
     stream->set_frame_rate_index(int(std::find(kVideoFrameRates.begin(), kVideoFrameRates.end(),
         props->video_settings_.frame_rate) - kVideoFrameRates.begin()));
@@ -11179,8 +11854,33 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
       amr_feedback = localization::Literal(
           "当前被控端版本不支持自动匹配分辨率。", lang);
     } else if (props->auto_match_resolution_failed_) {
-      amr_feedback = localization::Literal(
-          "未能切换到本机分辨率，已保留当前分辨率。", lang);
+      const std::string& reason = props->auto_match_resolution_reason_;
+      if (reason == "privacy_display_active") {
+        amr_feedback = localization::Literal(
+            "隐私屏已开启，暂无法切换自动匹配分辨率，关闭隐私屏后可重试。", lang);
+      } else if (reason == "elevation_required") {
+        amr_feedback = localization::Literal(
+            "被控端缺少管理员权限或未运行系统服务，无法按需启用虚拟屏。", lang);
+      } else if (reason == "usbmmidd_driver_not_installed") {
+        amr_feedback = localization::Literal(
+            "被控端未安装虚拟屏驱动，物理屏不支持该分辨率时无法自动切换。", lang);
+      } else if (reason == "usbmmidd_package_missing") {
+        amr_feedback = localization::Literal(
+            "被控端缺少虚拟屏驱动组件，请重新安装最新版被控端。", lang);
+      } else if (reason == "physical_unsupported" ||
+                 reason == "physical_mode_unsupported") {
+        amr_feedback = localization::Literal(
+            "被控端物理显示器不支持本机分辨率，且当前无法启用虚拟屏。", lang);
+      } else if (reason == "user_desktop_inactive") {
+        amr_feedback = localization::Literal(
+            "远端处于锁屏或非活动桌面，暂无法自动匹配分辨率。", lang);
+      } else if (reason == "local_display_unavailable") {
+        amr_feedback = localization::Literal(
+            "未能获取本机显示器分辨率，暂无法自动匹配。", lang);
+      } else {
+        amr_feedback = localization::Literal(
+            "未能切换到本机分辨率，已保留当前分辨率。", lang);
+      }
     } else if (props->auto_match_resolution_active_ &&
                props->auto_match_resolution_mode_ ==
                    AutoMatchResolutionMode::virtual_display) {
@@ -11278,6 +11978,10 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   }
   if (trigger_initial_auto_match) {
     SendAutoMatchResolution(view, true);
+  }
+  SyncStreamLocalImeUi(view, connected, ra_snap.active);
+  if (controlled_remote_id_ == props->remote_id_) {
+    SyncLocalImeState();
   }
 
   {
@@ -13799,6 +14503,7 @@ void GuiApplication::SetSessionViewOnly(const std::shared_ptr<RemoteSession>& se
   if (view_only) clipboard_.RevokeSessionFileOffers(session->remote_id_);
   session->control_mouse_ = !view_only;
   session->enable_mouse_control_ = !view_only;
+  SyncLocalImeState();
 }
 
 void GuiApplication::ShowStreamWindow(const std::shared_ptr<RemoteSession>& session) {
@@ -13946,6 +14651,19 @@ void GuiApplication::DisconnectSession(const std::string& id,
     ReleaseControl();
   else if (!gallery_group_control_id_.empty())
     ReleasePressedInput();
+#if defined(_WIN32)
+  if (local_ime_remote_id_ == remote_id) {
+    if (HWND hwnd = static_cast<HWND>(local_ime_hwnd_); hwnd && IsWindow(hwnd)) {
+      CancelLocalImeComposition(hwnd);
+      SetLocalImeConfig(hwnd, false, {}, {});
+    }
+    local_ime_hwnd_ = nullptr;
+    local_ime_hwnd_enabled_ = false;
+    local_ime_remote_id_.clear();
+    SetLocalImeEnabled(false);
+    SetLocalImeComposing(false);
+  }
+#endif
   keyboard_.ReleaseRemotePressedKeys(remote_id, "stream_window_closed");
   CloseRemoteSession(props);
   ResetRemoteSessionResources(props);
@@ -13996,6 +14714,10 @@ bool GuiApplication::HandleFileDrag(StreamView& view, int button, int kind, Vide
   const auto event = static_cast<Kind>(kind);
   auto drag = view.file_drag;
   if (!drag) return false;
+  if (view.window->get_remote_app_active()) {
+    view.file_drag.reset();
+    return false;
+  }
   if (event == Kind::Down || view.window->get_modal_visible() || view.session->view_only_ ||
       ui_->input_display >= 0 || !ui_->gallery_control_id.empty()) {
     CancelFileDrag(view);
@@ -14239,7 +14961,20 @@ bool GuiApplication::FlushSensitivityCapture(StreamView& view) {
 }
 
 std::optional<VideoPoint> GuiApplication::MapRemotePointer(
-    RemoteSession& session, float x, float y, bool apply_sensitivity) {
+    RemoteSession& session, float x, float y, bool apply_sensitivity,
+    bool allow_extrapolation) {
+  const auto extrapolate = [](const VideoBounds& bounds,
+                              VideoPoint point) -> std::optional<VideoPoint> {
+    const float w = bounds.right - bounds.left;
+    const float h = bounds.bottom - bounds.top;
+    if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
+        !std::isfinite(w) || !std::isfinite(h) || w <= 0.0f || h <= 0.0f) {
+      return std::nullopt;
+    }
+    return VideoPoint{
+        std::clamp((point.x - bounds.left) / w, -2.0f, 3.0f),
+        std::clamp((point.y - bounds.top) / h, -2.0f, 3.0f)};
+  };
   const bool gallery = !ui_->gallery_control_id.empty();
   auto* view = FindStreamView(session.remote_id_);
   if (!gallery && !view) return std::nullopt;
@@ -14248,9 +14983,13 @@ std::optional<VideoPoint> GuiApplication::MapRemotePointer(
     const auto it = view->remote_app_windows.find(ui_->input_remote_app_slot);
     if (it == view->remote_app_windows.end()) return std::nullopt;
     const auto& window = it->second.window;
-    return MapVideoPoint(x, y, window->get_video_area_width(), window->get_video_area_height(),
-                         window->get_source_width(), window->get_source_height(),
-                         window->window().scale_factor());
+    const auto bounds = ContainedVideoBounds(
+        window->get_video_area_width(), window->get_video_area_height(),
+        window->get_source_width(), window->get_source_height());
+    if (!bounds) return std::nullopt;
+    const auto normalized = bounds->Normalize({x, y}, window->window().scale_factor());
+    if (normalized || !allow_extrapolation) return normalized;
+    return extrapolate(*bounds, {x, y});
   }
   if (ui_->input_display >= 0) {
     const auto it = view->display_windows.find(ui_->input_display);
@@ -14274,7 +15013,11 @@ std::optional<VideoPoint> GuiApplication::MapRemotePointer(
   if (!bounds) return std::nullopt;
   const float scale = gallery ? (*ui_->wall)->window().scale_factor()
                               : view->window->window().scale_factor();
-  if (!apply_sensitivity) return bounds->Normalize({x, y}, scale);
+  if (!apply_sensitivity) {
+    const auto normalized = bounds->Normalize({x, y}, scale);
+    if (normalized || !allow_extrapolation) return normalized;
+    return extrapolate(*bounds, {x, y});
+  }
   if (!gallery && view->sensitivity_capture == StreamView::SensitivityCapture::Active)
     return bounds->Normalize(view->sensitivity_motion.Position(), scale);
 
@@ -14284,13 +15027,19 @@ std::optional<VideoPoint> GuiApplication::MapRemotePointer(
       !(width > 0 && height > 0 && x >= 0 && x < width && y >= 0 && y < height)) {
     cursor.set_adjusted_x(-1);
     cursor.set_outside_video(true);
+    if (allow_extrapolation && !gallery) {
+      return extrapolate(*bounds, {x, y});
+    }
     return std::nullopt;
   }
   const int percent = config_center_->GetMouseSensitivityPercent();
   if (percent != 100) {
     auto& motion = gallery ? ui_->pointer_motion : view->sensitivity_motion;
     if (!cursor.get_adjusted()) {
-      if (!bounds->Contains({x, y})) return std::nullopt;
+      if (!bounds->Contains({x, y})) {
+        return allow_extrapolation && !gallery ? extrapolate(*bounds, {x, y})
+                                               : std::nullopt;
+      }
       motion.Start({x, y}, *bounds);
     }
     const auto adjusted = motion.Update({x, y}, *bounds, percent);
@@ -14301,6 +15050,9 @@ std::optional<VideoPoint> GuiApplication::MapRemotePointer(
   }
   const auto point = bounds->Normalize({x, y}, scale);
   cursor.set_outside_video(!point);
+  if (!point && allow_extrapolation && !gallery) {
+    return extrapolate(*bounds, {x, y});
+  }
   // The stream takes over local hover after this callback. Do not send the
   // covered move, press or scroll to the peer.
   if (percent != 100 && !gallery && ui_->pressed_mouse_buttons.empty() &&
@@ -16297,6 +17049,7 @@ bool GuiApplication::EnterGameMouseLock(StreamView& view) {
   view.raw_mouse.Start();
 #endif
   view.window->set_game_mouse_active(true);
+  SyncLocalImeState();
   SyncGameCursorPosition(view);
   view.SyncPresentationModes();
   UpdateRelativeMouseTimer();
@@ -16366,6 +17119,7 @@ void GuiApplication::ReleaseGameMouseLock(StreamView& view, bool align_pointer) 
   }
   view.SyncNativeCursor();
   view.SyncPresentationModes();
+  SyncLocalImeState();
 #ifndef __OHOS__
   UpdateRelativeMouseTimer();
 #endif
@@ -16471,6 +17225,7 @@ void GuiApplication::EndGameMouse(StreamView& view) {
     view.window->window().set_relative_mouse_capture(false);
 #endif
   }
+  SyncLocalImeState();
   view.window->invoke_reset_pressed_input();
   view.SyncNativeCursor();
   view.SyncPresentationModes();
@@ -16847,7 +17602,17 @@ void GuiApplication::SendPointerInput(int button, int kind, float x, float y,
     return;
   }
   if (kind == 2 && !ui_->pressed_mouse_buttons.count(button)) return;
-  auto point = relative ? VideoPoint{} : MapRemotePointer(*props, x, y);
+  const int left_btn = static_cast<int>(slint::PointerEventButton::Left);
+  const bool remote_app_target =
+      !relative && ui_->gallery_control_id.empty() &&
+      (ui_->input_remote_app_slot >= 1 ||
+       (ui_->input_display < 0 && IsRemoteAppActive(props->remote_id_)));
+  const bool allow_extrapolation =
+      remote_app_target && (kind == 3 || kind == 2) &&
+      ui_->pressed_mouse_buttons.count(left_btn) != 0;
+  auto point = relative
+      ? VideoPoint{}
+      : MapRemotePointer(*props, x, y, true, allow_extrapolation);
   if (!point) {
     if (kind != 2) return;
     point = VideoPoint{ui_->pointer_x, ui_->pointer_y};
@@ -17375,6 +18140,19 @@ void GuiApplication::ReleasePressedMouseButtons(bool relative, int only_button) 
 void GuiApplication::ReleaseInput(bool preserve_local_ui) {
   if (ui_->releasing_input) return;
   ui_->releasing_input = true;
+#if defined(_WIN32)
+  if (HWND hwnd = static_cast<HWND>(local_ime_hwnd_)) {
+    if (IsWindow(hwnd)) {
+      CancelLocalImeComposition(hwnd);
+      SetLocalImeConfig(hwnd, false, {}, {});
+    }
+    local_ime_hwnd_ = nullptr;
+    local_ime_hwnd_enabled_ = false;
+    local_ime_remote_id_.clear();
+  }
+  SetLocalImeEnabled(false);
+  SetLocalImeComposing(false);
+#endif
 #ifdef __APPLE__
   SetMacMouseCoalescingDisabled(false);
 #endif
@@ -19120,6 +19898,20 @@ void GuiApplication::SyncGallery() {
 
 void GuiApplication::Cleanup() {
   SetExtendedDisplayStatusCallback({});
+  SetRemoteAppBeginLocalMoveCallback({});
+#if defined(_WIN32)
+  if (HWND hwnd = static_cast<HWND>(local_ime_hwnd_)) {
+    if (IsWindow(hwnd)) {
+      CancelLocalImeComposition(hwnd);
+      SetLocalImeConfig(hwnd, false, {}, {});
+    }
+    local_ime_hwnd_ = nullptr;
+    local_ime_hwnd_enabled_ = false;
+    local_ime_remote_id_.clear();
+  }
+  SetLocalImeEnabled(false);
+  SetLocalImeComposing(false);
+#endif
   drain_keyboard_.reset();
   // Deactivate queued presentation work before sessions/renderers are released.
   // This covers every platform: the wakeup may be invoked from a decoder thread

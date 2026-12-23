@@ -11,6 +11,8 @@
 #include "rtp_packet.cpp"
 #include "rtp_packet_to_send.cpp"
 #include "rtp_timestamp.h"
+#include "video_api.cpp"
+#include "video_bitrate.cpp"
 #include "video_recovery_timing.h"
 
 #include <cmath>
@@ -1938,6 +1940,89 @@ bool TestLanFiveMbpsStartupAndDeferredPromotion() {
   return ok;
 }
 
+bool TestFiveTierVideoQualityBitratePolicy() {
+  using namespace minirtc;
+  using namespace minirtc::video_bitrate;
+  bool ok = true;
+
+  // Enum values must remain backward compatible (0/1/2) and append Ultra/Original.
+  ok &= Expect(MiniRtcVideoQualityLow == 0 &&
+                   MiniRtcVideoQualityMedium == 1 &&
+                   MiniRtcVideoQualityHigh == 2 &&
+                   MiniRtcVideoQualityUltra == 3 &&
+                   MiniRtcVideoQualityOriginal == 4,
+               "MiniRtcVideoQuality enum values must be 0..4");
+
+  // Exact bitrate ceilings per quality preset.
+  ok &= Expect(MaxBitrateBpsForVideoQuality(MiniRtcVideoQualityLow) == 4'000'000 &&
+                   MaxBitrateBpsForVideoQuality(MiniRtcVideoQualityMedium) == 10'000'000 &&
+                   MaxBitrateBpsForVideoQuality(MiniRtcVideoQualityHigh) == 20'000'000 &&
+                   MaxBitrateBpsForVideoQuality(MiniRtcVideoQualityUltra) == 35'000'000 &&
+                   MaxBitrateBpsForVideoQuality(MiniRtcVideoQualityOriginal) == 50'000'000,
+               "MaxBitrateBpsForVideoQuality must return 4M/10M/20M/35M/50M");
+
+  // Out-of-range enum value falls back safely to High (20M).
+  ok &= Expect(MaxBitrateBpsForVideoQuality(static_cast<MiniRtcVideoQuality>(99)) ==
+                   kVideoQualityHighMaxBitrateBps,
+               "out-of-range quality must fall back to High bitrate ceiling");
+
+  // Pixel caps: Low=720p, Medium=1080p, High/Ultra/Original=4K (unlocked).
+  ok &= Expect(MaxPixels(MiniRtcVideoQualityLow) == 1280 * 720 &&
+                   MaxPixels(MiniRtcVideoQualityMedium) == 1920 * 1080 &&
+                   MaxPixels(MiniRtcVideoQualityHigh) == kMaxVideoPixels &&
+                   MaxPixels(MiniRtcVideoQualityUltra) == kMaxVideoPixels &&
+                   MaxPixels(MiniRtcVideoQualityOriginal) == kMaxVideoPixels,
+               "High/Ultra/Original must unlock 4K pixel budget");
+
+  // ScreenRates combined with quality ceiling across 1080p60/1440p60/4K60.
+  auto capped_max = [](MiniRtcVideoQuality q, int w, int h, int fps) {
+    const int px = EffectivePixels(q, w, h);
+    return (std::min)(ScreenRates(px, fps).maximum_bps,
+                      MaxBitrateBpsForVideoQuality(q));
+  };
+  for (const auto& res : std::vector<std::pair<int, int>>{
+           {1920, 1080}, {2560, 1440}, {3840, 2160}}) {
+    ok &= Expect(capped_max(MiniRtcVideoQualityLow, res.first, res.second, 60) == 4'000'000 &&
+                     capped_max(MiniRtcVideoQualityMedium, res.first, res.second, 60) == 10'000'000 &&
+                     capped_max(MiniRtcVideoQualityHigh, res.first, res.second, 60) == 20'000'000 &&
+                     capped_max(MiniRtcVideoQualityUltra, res.first, res.second, 60) == 35'000'000 &&
+                     capped_max(MiniRtcVideoQualityOriginal, res.first, res.second, 60) == 50'000'000,
+                 "1080p60/1440p60/4K60 must hit exact 4M/10M/20M/35M/50M ceilings");
+  }
+
+  // Small viewport (360p60) stays naturally bounded by ScreenRates (2M), not inflated.
+  ok &= Expect(capped_max(MiniRtcVideoQualityOriginal, 640, 360, 60) == 2'000'000 &&
+                   capped_max(MiniRtcVideoQualityOriginal, 1280, 720, 60) == 10'000'000,
+               "small viewports must remain bounded by physical ScreenRates ceiling");
+
+  // 4K 144fps ScreenRates ceiling stays within kMaxScreenNetworkBitrateBps (125M).
+  ok &= Expect(ScreenRates(3840 * 2160, 144).maximum_bps <= kMaxScreenNetworkBitrateBps,
+               "4K 144fps ScreenRates ceiling must stay within kMaxScreenNetworkBitrateBps");
+
+  // MiniRtcEstimateVideoBitrate accepts Ultra/Original, rejects > Original, and applies cap.
+  const auto est_ultra = MiniRtcEstimateVideoBitrate(
+      MiniRtcVideoContentTypeScreenContent, MiniRtcVideoQualityUltra, 3840, 2160, 60);
+  const auto est_orig = MiniRtcEstimateVideoBitrate(
+      MiniRtcVideoContentTypeScreenContent, MiniRtcVideoQualityOriginal, 3840, 2160, 60);
+  const auto est_low = MiniRtcEstimateVideoBitrate(
+      MiniRtcVideoContentTypeScreenContent, MiniRtcVideoQualityLow, 1920, 1080, 60);
+  const auto est_invalid = MiniRtcEstimateVideoBitrate(
+      MiniRtcVideoContentTypeScreenContent, static_cast<MiniRtcVideoQuality>(5), 1920, 1080, 60);
+  ok &= Expect(est_ultra.maximum_bps == 35'000'000 &&
+                   est_ultra.recommended_bps > 0 &&
+                   est_ultra.recommended_bps <= est_ultra.maximum_bps &&
+                   est_orig.maximum_bps == 50'000'000 &&
+                   est_orig.recommended_bps > 0 &&
+                   est_orig.recommended_bps <= est_orig.maximum_bps &&
+                   est_low.maximum_bps == 4'000'000 &&
+                   est_low.recommended_bps == 4'000'000 &&
+                   est_invalid.recommended_bps == 0 &&
+                   est_invalid.maximum_bps == 0,
+               "MiniRtcEstimateVideoBitrate must enforce 5-tier caps and reject quality > 4");
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1956,6 +2041,7 @@ int main() {
   ok &= TestNativeVideoFrameColorAndAyuv444Contract();
   ok &= TestHevc444SpsDetection();
   ok &= TestLanFiveMbpsStartupAndDeferredPromotion();
+  ok &= TestFiveTierVideoQualityBitratePolicy();
   if (ok) {
     std::cout << "ALL qos_low_latency_test checks passed.\n";
   }

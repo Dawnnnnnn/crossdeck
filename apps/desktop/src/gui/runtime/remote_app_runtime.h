@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -145,6 +146,7 @@ inline RemoteAppPolicyDecision EvaluateRemoteAppPolicy(
       return {true, false, {}};
     case RemoteAppAction::SelectWindow:
     case RemoteAppAction::RestoreWindow:
+    case RemoteAppAction::MaximizeWindow:
     case RemoteAppAction::FocusWindow:
     case RemoteAppAction::CloseWindow:
       if (message.window_id == 0) {
@@ -164,6 +166,7 @@ inline RemoteAppPolicyDecision EvaluateRemoteAppPolicy(
       return {true, false, {}};
     case RemoteAppAction::WindowList:
     case RemoteAppAction::WindowState:
+    case RemoteAppAction::BeginLocalMove:
     case RemoteAppAction::Invalid:
     default:
       return {false, false, "invalid_action"};
@@ -277,6 +280,9 @@ bool MapHostCursorStateToRemoteApp(
     const RemoteAppFrameGeometry& geometry, CursorState* state,
     std::optional<std::pair<double, double>> explicit_screen_point =
         std::nullopt);
+
+// Per-slot RemoteApp state exposed to GUI consumers (includes |maximized|).
+using RemoteAppSlotState = RemoteAppState;
 
 // Thread-safe controller-side snapshot exposed to the GUI layer.
 struct RemoteAppSnapshot {
@@ -411,7 +417,9 @@ class RemoteAppRuntime {
                            const std::vector<DisplayInfo>& displays,
                            int* out_display, float* out_norm_x,
                            float* out_norm_y, bool* out_should_activate,
-                           int remote_app_slot = -1);
+                           int remote_app_slot = -1,
+                           bool* out_intercepted_local_move = nullptr,
+                           bool* out_release_host_left_button = nullptr);
   void ActivateHostTargetWindow(const std::string& remote_id, int slot = -1);
   void ResetDragAnchor(const std::string& remote_id, int slot = -1);
   bool RemapCursorStateForController(const std::string& remote_id,
@@ -420,6 +428,9 @@ class RemoteAppRuntime {
                                      int* out_remote_app_slot = nullptr) const;
 
   // Controller-side capability & request APIs (thread-safe).
+  using BeginLocalMoveCallback = std::function<void(
+      const std::string& remote_id, int slot, uint64_t window_id)>;
+  void SetBeginLocalMoveCallback(BeginLocalMoveCallback callback);
   void NoteHostCapabilities(const std::string& remote_id,
                             bool multi_app_supported, int max_slots,
                             bool resize_supported);
@@ -430,6 +441,8 @@ class RemoteAppRuntime {
                      bool exit_all = false);
   bool RestoreWindow(const std::string& remote_id, uint64_t window_id = 0,
                      int slot = 0);
+  bool MaximizeWindow(const std::string& remote_id, uint64_t window_id = 0,
+                      int slot = 0);
   bool FocusWindow(const std::string& remote_id, uint64_t window_id = 0,
                    int slot = 0);
   bool CloseWindow(const std::string& remote_id, uint64_t window_id = 0,
@@ -491,6 +504,8 @@ class RemoteAppRuntime {
   std::unordered_map<std::string, std::shared_ptr<HostSession>> host_sessions_;
   std::vector<std::shared_ptr<HostSession>> retired_sessions_;
   std::deque<PendingCommand> pending_commands_;
+  mutable std::mutex begin_local_move_mutex_;
+  BeginLocalMoveCallback begin_local_move_callback_;
   std::atomic<bool> shutting_down_{false};
 };
 

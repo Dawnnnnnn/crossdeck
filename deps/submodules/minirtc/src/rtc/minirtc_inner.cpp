@@ -457,8 +457,9 @@ int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char* remote_id,
                                MiniRtcVideoQuality quality, int frame_rate,
                                MiniRtcVideoDegradationPreference preference) {
   if (!peer_ptr || !peer_ptr->peer_connection || !remote_id ||
-      !remote_id_size || quality < MiniRtcVideoQualityLow ||
-      quality > MiniRtcVideoQualityHigh ||
+      !remote_id_size ||
+      static_cast<unsigned>(quality) >
+          static_cast<unsigned>(MiniRtcVideoQualityOriginal) ||
       !minirtc::IsLiveVideoFrameRate(frame_rate) ||
       preference > MiniRtcVideoDegradationPreferenceBalanced)
     return -1;

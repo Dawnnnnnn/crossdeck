@@ -128,6 +128,8 @@ struct PlatformKeyboardCapturer::Capture {
   std::function<bool()> filter_;
   std::shared_ptr<KeyboardMappingSnapshot> mapped_keys_;
   std::atomic<KeyboardLayoutMode> layout_mode_{KeyboardLayoutMode::Physical};
+  std::atomic<bool> local_ime_enabled_{false};
+  std::atomic<bool> local_ime_composing_{false};
   bool text_enabled_ = false;
   bool fullscreen_enabled_ = false;
   HWND capture_window_ = nullptr;
@@ -142,6 +144,7 @@ struct PlatformKeyboardCapturer::Capture {
   std::atomic<HHOOK> retired_hook_{nullptr};
   std::array<bool, 256> local_keys_down_{};
   std::array<CapturedKeyPress<DWORD>, 256> captured_keys_{};
+  std::bitset<256> local_ime_keys_;
   std::bitset<256> text_keys_;
   UnicodeKeyPacket packet_;
   HKL dead_key_layout_ = nullptr;
@@ -162,6 +165,23 @@ PlatformKeyboardCapturer::~PlatformKeyboardCapturer() {
 void PlatformKeyboardCapturer::SetLayoutMode(KeyboardLayoutMode mode) {
   KeyboardCapturer::SetLayoutMode(mode);
   if (capture_) capture_->layout_mode_ = mode;
+}
+
+void PlatformKeyboardCapturer::SetLocalImeEnabled(bool enabled) {
+  KeyboardCapturer::SetLocalImeEnabled(enabled);
+  if (capture_) {
+    capture_->local_ime_enabled_.store(enabled, std::memory_order_relaxed);
+    if (!enabled) {
+      capture_->local_ime_composing_.store(false, std::memory_order_relaxed);
+    }
+  }
+}
+
+void PlatformKeyboardCapturer::SetLocalImeComposing(bool composing) {
+  KeyboardCapturer::SetLocalImeComposing(composing);
+  if (capture_) {
+    capture_->local_ime_composing_.store(composing, std::memory_order_relaxed);
+  }
 }
 
 bool PlatformKeyboardCapturer::ShouldRetryHook() const {
@@ -189,6 +209,12 @@ int PlatformKeyboardCapturer::Hook(OnKeyAction on_key_action, void* user_ptr) {
   capture->filter_ = capture_filter_;  // Windows filter captures only the HWND.
   capture->mapped_keys_ = mapped_keys_;
   capture->layout_mode_ = layout_mode_.load();
+  capture->local_ime_enabled_.store(
+      local_ime_enabled_.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
+  capture->local_ime_composing_.store(
+      local_ime_composing_.load(std::memory_order_relaxed),
+      std::memory_order_relaxed);
   capture->text_enabled_ = !!on_text_;
   capture->fullscreen_enabled_ = !!on_local_fullscreen_;
   auto started = capture->started_.get_future();
@@ -275,6 +301,7 @@ void PlatformKeyboardCapturer::Capture::SnapshotLocalKeys() {
   // or recovery. Focus may return before the UI stops capture; forgetting a
   // held local modifier here would swallow its release and leave Windows stuck.
   local_keys_down_.fill(false);
+  local_ime_keys_.reset();
   fullscreen_press_ = {};
   for (int code = VK_BACK; code < 0xFF; ++code)
     local_keys_down_[code] = (GetAsyncKeyState(code) & 0x8000) != 0;
@@ -395,11 +422,12 @@ void PlatformKeyboardCapturer::Capture::ForwardLocalModifiers() {
     const auto captured = captured_keys_[code].key;
     if ((GetAsyncKeyState(code) & 0x8000) == 0) {
       local_keys_down_[code] = false;
+      local_ime_keys_.reset(code);
       if (captured.key_code)
         ForwardKey(code, false, captured.scan_code, captured.extended);
       continue;
     }
-    if (captured.key_code) continue;
+    if (captured.key_code || local_ime_keys_.test(code)) continue;
     if (code == VK_LWIN || code == VK_RWIN) MaskLocalWinPress();
     const UINT scan = MapVirtualKeyW(code, MAPVK_VK_TO_VSC_EX);
     captured_keys_[code].last_down = GetTickCount();
@@ -660,6 +688,7 @@ bool PlatformKeyboardCapturer::Capture::HandleKeyboardInput(
   if (foreground_window != capture_window_ || !CaptureAllowed()) {
     // Focus or the pointer can leave before the UI thread stops the hook.
     local_keys_down_[slot] = is_down;
+    if (!is_down) local_ime_keys_.reset(slot);
     if (is_down && key_code == 'F' && fullscreen_shortcut_.InProgress())
       fullscreen_press_.last_down = keyboard.time;
     if (!fullscreen_shortcut_.InProgress() || (key_code == 'F' && !is_down))
@@ -691,8 +720,38 @@ bool PlatformKeyboardCapturer::Capture::HandleKeyboardInput(
   // Inherited modifiers are shared so shortcuts and drags can cross windows.
   if (!modifier && !captured && (repeat || !is_down)) {
     local_keys_down_[slot] = is_down;
+    if (!is_down) local_ime_keys_.reset(slot);
     return false;
   }
+
+  const bool local_ime_enabled =
+      local_ime_enabled_.load(std::memory_order_relaxed);
+  const bool local_ime_composing =
+      local_ime_enabled &&
+      local_ime_composing_.load(std::memory_order_relaxed);
+  const bool altgr = fullscreen_shortcut_.AltGrHeld() &&
+                     (key_code == VK_RMENU ? is_down : held(VK_RMENU)) &&
+                     !held(VK_RCONTROL) && !held(VK_LMENU);
+  if (local_ime_keys_.test(slot) && !captured) {
+    if (!is_down) {
+      local_keys_down_[slot] = false;
+      local_ime_keys_.reset(slot);
+    }
+    return false;
+  }
+  if (local_ime_enabled && is_down && !captured) {
+    const bool ctrl_held = held(VK_LCONTROL) || held(VK_RCONTROL);
+    const bool alt_held = held(VK_LMENU) || held(VK_RMENU);
+    const bool win_held = held(VK_LWIN) || held(VK_RWIN);
+    if (ShouldPassKeyToLocalIme(local_ime_enabled, local_ime_composing,
+                                static_cast<uint32_t>(key_code),
+                                ctrl_held, alt_held, win_held, altgr)) {
+      local_keys_down_[slot] = true;
+      local_ime_keys_.set(slot);
+      return false;
+    }
+  }
+
   if (is_down) captured_keys_[slot].last_down = keyboard.time;
   // Let Windows track Ctrl on both edges, including repeats after a missed
   // first press. Its state can then repair a missed key-up without cancelling
@@ -702,8 +761,13 @@ bool PlatformKeyboardCapturer::Capture::HandleKeyboardInput(
   const bool release_local = !is_down &&
       (local_keys_down_[slot] || !captured ||
        (key_code != VK_RETURN && GetAsyncKeyState(key_code) < 0));
+  const bool local_ime_mirror_modifier =
+      local_ime_enabled &&
+      (key_code == VK_LSHIFT || key_code == VK_RSHIFT ||
+       (altgr && key_code == VK_RMENU));
   const bool pass_to_windows =
-      key_code == VK_LCONTROL || key_code == VK_RCONTROL || release_local;
+      key_code == VK_LCONTROL || key_code == VK_RCONTROL ||
+      local_ime_mirror_modifier || release_local;
   if (pass_to_windows) local_keys_down_[slot] = is_down;
   ForwardKey(key_code, is_down, keyboard.scanCode, extended);
   return !pass_to_windows;

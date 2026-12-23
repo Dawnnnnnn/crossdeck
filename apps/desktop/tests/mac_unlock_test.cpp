@@ -399,6 +399,234 @@ bool TestMacUnlockCredentialVaultCrud() {
   return ok;
 }
 
+bool TestWindowsHelloPinExchangeAndVaultCrud() {
+  using namespace crossdesk::unlock;
+  bool ok = true;
+
+  // 1. Password::Valid() & mode normalization for PIN vs Password.
+  {
+    ok &= Expect(IsValidMode(kPasswordMode) && IsValidMode(kPinMode) &&
+                     IsValidMode("") && !IsValidMode("biometric"),
+                 "IsValidMode must accept password, pin, and legacy empty mode only");
+    ok &= Expect(NormalizeMode("pin") == kPinMode &&
+                     NormalizeMode("password") == kPasswordMode &&
+                     NormalizeMode("") == kPasswordMode &&
+                     NormalizeMode("unknown") == kPasswordMode,
+                 "NormalizeMode must default unknown/empty to password");
+
+    Password valid_pin;
+    valid_pin.mode = kPinMode;
+    valid_pin.text = "123456";
+    ok &= Expect(valid_pin.IsPin() && valid_pin.Valid(), "6-digit PIN must be valid");
+
+    Password alpha_pin;
+    alpha_pin.mode = kPinMode;
+    alpha_pin.text = "Pin@2026!";
+    ok &= Expect(alpha_pin.Valid(), "alphanumeric PIN must be valid");
+
+    Password blank_pin;
+    blank_pin.mode = kPinMode;
+    blank_pin.blank = true;
+    ok &= Expect(!blank_pin.Valid(), "blank PIN must be rejected");
+
+    Password empty_pin;
+    empty_pin.mode = kPinMode;
+    ok &= Expect(!empty_pin.Valid(), "empty PIN must be rejected");
+
+    Password overlong_pin;
+    overlong_pin.mode = kPinMode;
+    overlong_pin.text.assign(513, '9');
+    ok &= Expect(!overlong_pin.Valid(), "PIN longer than 512 bytes must be rejected");
+
+    Password ctrl_pin;
+    ctrl_pin.mode = kPinMode;
+    ctrl_pin.text = "1234\n56";
+    ok &= Expect(!ctrl_pin.Valid(), "PIN with control character must be rejected");
+  }
+
+  // 2. HPKE Seal / Open PIN mode round-trip & AAD tamper detection.
+  {
+    const auto recipient = Generate();
+    const std::string route = R"(["signal",false,"api.crossdesk.cn",9099,"987654321"])";
+    Offer win_offer;
+    win_offer.nonce = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    win_offer.host_key = "win-host-key-1";
+    win_offer.recipient = recipient.encoded;
+    win_offer.account = "S-1-5-21-1000-2000-3000-1001";
+    win_offer.allow_blank = false;
+    win_offer.default_mode = kPinMode;
+    win_offer.password_supported = true;
+    win_offer.pin_supported = true;
+    win_offer.cooldown_remaining_ms = 0;
+    ok &= Expect(win_offer.IsWindows() && !win_offer.IsMacos() && !win_offer.IsLinux(),
+                 "Windows offer detection");
+
+    // Password mode emits legacy wire JSON without "mode" key.
+    Password pw;
+    pw.text = "WinPass!123";
+    const auto pw_packet = Seal(win_offer, route, pw);
+    ok &= Expect(!pw_packet.contains("mode"),
+                 "legacy password Seal must omit mode field for backward compatibility");
+    Password opened_pw;
+    ok &= Expect(Open(recipient, win_offer, route, pw_packet, opened_pw) &&
+                     opened_pw.mode == kPasswordMode && !opened_pw.blank &&
+                     opened_pw.text == pw.text,
+                 "password Seal/Open round-trip must default mode to password");
+
+    // Tampering password packet to claim mode=pin must fail AAD check.
+    auto pw_claimed_pin = pw_packet;
+    pw_claimed_pin["mode"] = kPinMode;
+    Password tampered_out;
+    tampered_out.text = "stale";
+    ok &= Expect(!Open(recipient, win_offer, route, pw_claimed_pin, tampered_out) &&
+                     tampered_out.text.empty() && tampered_out.mode == kPasswordMode,
+                 "upgrading password ciphertext to mode=pin must fail HPKE AAD");
+
+    // PIN mode emits "mode": "pin" and binds AAD "mode=pin".
+    Password pin;
+    pin.mode = kPinMode;
+    pin.text = "246810";
+    const auto pin_packet = Seal(win_offer, route, pin);
+    ok &= Expect(pin_packet.contains("mode") && pin_packet["mode"] == kPinMode,
+                 "PIN Seal must emit mode=pin");
+    Password opened_pin;
+    ok &= Expect(Open(recipient, win_offer, route, pin_packet, opened_pin) &&
+                     opened_pin.IsPin() && !opened_pin.blank &&
+                     opened_pin.text == "246810",
+                 "PIN Seal/Open round-trip must preserve mode and text");
+
+    // Stripping or downgrading "mode" on a PIN packet must fail AAD check.
+    auto pin_stripped = pin_packet;
+    pin_stripped.erase("mode");
+    tampered_out.text = "stale";
+    ok &= Expect(!Open(recipient, win_offer, route, pin_stripped, tampered_out) &&
+                     tampered_out.text.empty(),
+                 "stripping mode from PIN ciphertext must fail HPKE AAD");
+
+    auto pin_downgraded = pin_packet;
+    pin_downgraded["mode"] = kPasswordMode;
+    ok &= Expect(!Open(recipient, win_offer, route, pin_downgraded, tampered_out) &&
+                     tampered_out.text.empty(),
+                 "downgrading PIN ciphertext to mode=password must fail HPKE AAD");
+
+    auto pin_bad_mode = pin_packet;
+    pin_bad_mode["mode"] = "smartcard";
+    ok &= Expect(!Open(recipient, win_offer, route, pin_bad_mode, tampered_out),
+                 "invalid mode field must be rejected");
+    pin_bad_mode["mode"] = "";
+    ok &= Expect(!Open(recipient, win_offer, route, pin_bad_mode, tampered_out),
+                 "explicit empty mode field on wire must be rejected");
+
+    // Non-Windows offers must reject PIN mode in both Seal and Open.
+    Offer mac_offer = win_offer;
+    mac_offer.account = "macos:501:alice";
+    bool threw_mac_pin = false;
+    try {
+      (void)Seal(mac_offer, route, pin);
+    } catch (const std::exception&) {
+      threw_mac_pin = true;
+    }
+    ok &= Expect(threw_mac_pin, "Seal must reject PIN mode for macOS offers");
+    ok &= Expect(!Open(recipient, mac_offer, route, pin_packet, tampered_out),
+                 "Open must reject PIN mode for macOS offers");
+  }
+
+  // 3. Dual-track (password + PIN) credential vault CRUD.
+  {
+    crossdesk::credential_store::g_mock_vault.clear();
+    crossdesk::credential_store::g_mock_available = true;
+
+    const std::string history = "CrossDeck/WindowsUnlock/history/win-pin-device";
+    Offer win_offer;
+    win_offer.nonce = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    win_offer.host_key = "win-pin-host-key";
+    win_offer.recipient = std::string(64, 'f');
+    win_offer.account = "S-1-5-21-10-20-30-1001";
+    win_offer.allow_blank = false;
+    win_offer.default_mode = kPinMode;
+    win_offer.password_supported = true;
+    win_offer.pin_supported = true;
+    const std::string target = VaultTarget(win_offer, "win-pin-device");
+    const std::string pin_target = target + ":pin";
+
+    // Offline PIN draft requires confirmation and is skipped when allow_pin=false.
+    Password pin_draft;
+    pin_draft.mode = kPinMode;
+    pin_draft.text = "135790";
+    ok &= Expect(EditPassword(history, pin_draft), "offline PIN EditPassword should succeed");
+
+    auto skipped = LookupPassword(history, target, false, /*allow_pin=*/false);
+    ok &= Expect(skipped && !skipped->password.HasValue() && !skipped->confirm,
+                 "LookupPassword(allow_pin=false) must skip offline PIN draft");
+
+    auto pending_pin = LookupPassword(history, target, false, /*allow_pin=*/true);
+    ok &= Expect(pending_pin && pending_pin->confirm && pending_pin->password.IsPin() &&
+                     pending_pin->password.text == "135790",
+                 "LookupPassword(allow_pin=true) must return offline PIN draft with confirm=true");
+
+    // Accepting and remembering persists PIN under <target>:pin and links history.
+    ok &= Expect(FinishPassword(*pending_pin, true, &pin_draft),
+                 "FinishPassword must persist accepted PIN");
+    ok &= Expect(crossdesk::credential_store::g_mock_vault.count(pin_target) == 1 &&
+                     crossdesk::credential_store::g_mock_vault[pin_target] == "135790",
+                 "PIN secret must be stored under isolated <target>:pin key");
+
+    // Also save a Windows password for the same device without clobbering PIN.
+    Password pw_secret;
+    pw_secret.mode = kPasswordMode;
+    pw_secret.text = "StrongWinPass#9";
+    auto pw_lookup = LookupPasswordForMode(history, target, false, kPasswordMode);
+    ok &= Expect(pw_lookup && !pw_lookup->password.HasValue(),
+                 "password slot should initially be empty when only PIN was saved");
+    ok &= Expect(FinishPassword(*pw_lookup, true, &pw_secret),
+                 "FinishPassword must save password alongside existing PIN");
+    ok &= Expect(crossdesk::credential_store::g_mock_vault[target] == "StrongWinPass#9" &&
+                     crossdesk::credential_store::g_mock_vault[pin_target] == "135790",
+                 "password and PIN slots must coexist independently");
+
+    // Mode-specific lookups load the right secret without confirmation.
+    auto loaded_pw = LookupPasswordForMode(history, target, false, kPasswordMode);
+    auto loaded_pin = LookupPasswordForMode(history, target, false, kPinMode);
+    ok &= Expect(loaded_pw && !loaded_pw->confirm && loaded_pw->Mode() == kPasswordMode &&
+                     loaded_pw->password.text == "StrongWinPass#9",
+                 "LookupPasswordForMode(password) must return remembered password");
+    ok &= Expect(loaded_pin && !loaded_pin->confirm && loaded_pin->Mode() == kPinMode &&
+                     loaded_pin->password.text == "135790",
+                 "LookupPasswordForMode(pin) must return remembered PIN");
+    ok &= Expect(IsCurrent(*loaded_pw) && IsCurrent(*loaded_pin),
+                 "both remembered password and PIN must report IsCurrent=true");
+
+    // Rejecting PIN clears ONLY <target>:pin and preserves saved password.
+    ok &= Expect(FinishPassword(*loaded_pin, false, nullptr),
+                 "rejected PIN FinishPassword should succeed");
+    ok &= Expect(crossdesk::credential_store::g_mock_vault.count(pin_target) == 0 &&
+                     crossdesk::credential_store::g_mock_vault[target] == "StrongWinPass#9",
+                 "rejected PIN must delete only <target>:pin and keep saved password intact");
+
+    // Re-save PIN, then test ForgetPassword(history, kPinMode) and ForgetPassword(history).
+    auto pin_slot = LookupPasswordForMode(history, target, false, kPinMode);
+    ok &= Expect(pin_slot && FinishPassword(*pin_slot, true, &pin_draft),
+                 "re-saving PIN before ForgetPassword must succeed");
+    ok &= Expect(ForgetPassword(history, kPinMode),
+                 "ForgetPassword(history, pin) should succeed");
+    ok &= Expect(crossdesk::credential_store::g_mock_vault.count(pin_target) == 0 &&
+                     crossdesk::credential_store::g_mock_vault.count(target) == 1,
+                 "ForgetPassword(history, pin) must remove only PIN");
+
+    // Re-save PIN and verify full ForgetPassword(history) removes both password and PIN.
+    pin_slot = LookupPasswordForMode(history, target, false, kPinMode);
+    ok &= Expect(pin_slot && FinishPassword(*pin_slot, true, &pin_draft),
+                 "re-saving PIN before full ForgetPassword must succeed");
+    ok &= Expect(ForgetPassword(history), "full ForgetPassword(history) should succeed");
+    ok &= Expect(crossdesk::credential_store::g_mock_vault.count(target) == 0 &&
+                     crossdesk::credential_store::g_mock_vault.count(pin_target) == 0 &&
+                     crossdesk::credential_store::g_mock_vault.count(history) == 0,
+                 "full ForgetPassword must erase password, PIN, and history link");
+  }
+
+  return ok;
+}
+
 bool TestMacUnlockHelpersAndBackoffStateMachine() {
   using namespace crossdesk::macos_unlock;
   using namespace std::chrono_literals;
@@ -484,6 +712,7 @@ int main() {
   ok &= TestMacosOfferValidationAndDomains();
   ok &= TestMacosHpkeExchangeAndBlankRejection();
   ok &= TestMacUnlockCredentialVaultCrud();
+  ok &= TestWindowsHelloPinExchangeAndVaultCrud();
   ok &= TestMacUnlockHelpersAndBackoffStateMachine();
   if (ok) {
     std::cout << "PASS: macOS unlock protocol, credential vault, and backoff tests\n";

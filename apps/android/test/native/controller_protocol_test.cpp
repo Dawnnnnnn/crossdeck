@@ -19,11 +19,13 @@
 
 int main() {
   using namespace crossdesk;
-  for (int quality = -1; quality <= 3; ++quality)
-    for (int rate : {0, 24, 30, 60, 120})
+  for (int quality = -1; quality <= 5; ++quality)
+    for (int rate : {0, 24, 30, 60, 120, 144})
       for (int preference = -1; preference <= 3; ++preference) {
         const auto message = android_controller::VideoSettingsMessage(quality, rate, preference, UINT32_MAX);
-        const bool valid = quality >= 0 && quality <= 2 && (rate == 30 || rate == 60 || rate == 120) && preference >= 0 && preference <= 2;
+        const bool valid = quality >= kMinVideoQuality && quality <= kMaxVideoQuality &&
+                           (rate == 30 || rate == 60 || rate == 120 || rate == 144) &&
+                           preference >= 0 && preference <= 2;
         assert(message.empty() != valid);
         if (!valid) continue;
         // Decode the actual Android outgoing message with the desktop's wire parser.
@@ -35,6 +37,55 @@ int main() {
         RemoteAction reply{}; assert(reply.from_json(desktop.to_json()));
         assert(reply.type == video_settings_status && reply.vs.accepted && reply.vs.request_id == UINT32_MAX);
       }
+
+  // 5-tier video quality legacy-host clamping & HostInfo capability negotiation.
+  {
+    for (int quality = -1; quality <= 5; ++quality) {
+      const bool in_range = quality >= kMinVideoQuality && quality <= kMaxVideoQuality;
+      const auto legacy_msg =
+          android_controller::VideoSettingsMessage(quality, 60, 1, 101u, false);
+      const auto extended_msg =
+          android_controller::VideoSettingsMessage(quality, 60, 1, 102u, true);
+      assert(legacy_msg.empty() != in_range);
+      assert(extended_msg.empty() != in_range);
+      if (!in_range) continue;
+
+      RemoteAction legacy_decoded{};
+      assert(legacy_decoded.from_json(legacy_msg) && legacy_decoded.type == video_settings);
+      assert(legacy_decoded.vs.quality ==
+             (quality > kLegacyMaxVideoQuality ? kLegacyMaxVideoQuality : quality));
+      assert(legacy_decoded.vs.request_id == 101u);
+
+      RemoteAction extended_decoded{};
+      assert(extended_decoded.from_json(extended_msg) && extended_decoded.type == video_settings);
+      assert(extended_decoded.vs.quality == quality);
+      assert(extended_decoded.vs.request_id == 102u);
+    }
+
+    RemoteAction modern_host =
+        MakeHostInformation("Modern-PC", {}, true, "1.7.13-31", HostPlatform::Windows);
+    modern_host.i.supports_video_settings = true;
+    modern_host.i.supports_extended_video_quality = true;
+    const std::string modern_host_json = modern_host.to_json();
+    FreeRemoteAction(modern_host);
+    assert(nlohmann::json::parse(modern_host_json)
+               .at("host_info")
+               .at("supports_extended_video_quality") == true);
+    RemoteAction parsed_modern_host{};
+    assert(parsed_modern_host.from_json(modern_host_json));
+    assert(parsed_modern_host.type == ControlType::host_infomation);
+    assert(parsed_modern_host.i.supports_extended_video_quality);
+    FreeRemoteAction(parsed_modern_host);
+
+    const std::string legacy_host_json =
+        R"({"type":3,"host_info":{"host_name":"Legacy-PC","platform":"windows","supports_video_settings":true,"display_num":0,"displays":[]}})";
+    RemoteAction parsed_legacy_host{};
+    assert(parsed_legacy_host.from_json(legacy_host_json));
+    assert(parsed_legacy_host.type == ControlType::host_infomation);
+    assert(parsed_legacy_host.i.supports_video_settings);
+    assert(!parsed_legacy_host.i.supports_extended_video_quality);
+    FreeRemoteAction(parsed_legacy_host);
+  }
   MiniRtcNetTrafficStats stats{};
   stats.video_inbound_stats.bitrate = 8'000'000; stats.video_inbound_stats.loss_rate = .02f;
   stats.audio_inbound_stats.bitrate = 64'000; stats.audio_outbound_stats.bitrate = 128'000;

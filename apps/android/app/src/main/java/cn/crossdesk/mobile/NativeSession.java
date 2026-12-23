@@ -93,15 +93,40 @@ final class NativeSession implements AutoCloseable {
     boolean savedCredential, windowsUnlockEnabled;
     private volatile String unlockTarget = "";
     private volatile String unlockPlatform = "windows";
+    private volatile String unlockDefaultMode = RecentConnections.UNLOCK_MODE_PASSWORD;
+    private volatile boolean unlockPasswordSupported = true;
+    private volatile boolean unlockPinSupported;
+    private volatile long unlockCooldownUntilElapsedMs;
     private String unlockToSave = "";
     private String unlockDraft = "";
+    private String unlockSubmittedMode = RecentConnections.UNLOCK_MODE_PASSWORD;
     boolean hasUnlockDraft() { return !unlockDraft.isEmpty(); }
     boolean hasBlankUnlockDraft() { return unlockDraft.equals("B"); }
+    boolean hasPinUnlockDraft() { return unlockDraft.startsWith("N") && unlockDraft.length() >= 2; }
+    String unlockDraftMode() {
+        return hasPinUnlockDraft() ? RecentConnections.UNLOCK_MODE_PIN : RecentConnections.UNLOCK_MODE_PASSWORD;
+    }
     String unlockPlatform() { return unlockPlatform; }
+    String unlockDefaultMode() { return unlockDefaultMode; }
+    boolean unlockPasswordSupported() { return unlockPasswordSupported; }
+    boolean unlockPinSupported() { return unlockPinSupported; }
+    long unlockCooldownRemainingMs() {
+        long until = unlockCooldownUntilElapsedMs;
+        if (until <= 0L) return 0L;
+        return Math.max(0L, until - android.os.SystemClock.elapsedRealtime());
+    }
+    static int cooldownSeconds(long cooldownMs) {
+        if (cooldownMs <= 0L) return 1;
+        long sec = (cooldownMs + 999L) / 1000L;
+        return sec > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) sec;
+    }
+    private static String bi(String zh, String en) {
+        return L10n.isChinese() ? zh : en;
+    }
     boolean isDirectSession() { return direct; }
     private boolean unlockSubmitted, unlockFromStore;
     boolean unlockAllowsBlank;
-    private final Runnable unlockTimeout = () -> finishWindowsUnlock("expired");
+    private final Runnable unlockTimeout = () -> finishWindowsUnlock("expired", "", 0L);
     private volatile boolean unlockForeground;
     private volatile String interactiveStage = "";
     private volatile boolean supportsChunkedClipboardText;
@@ -129,6 +154,7 @@ final class NativeSession implements AutoCloseable {
     private volatile boolean tunnelOnly, fileTransferOnly, remoteUpdateOnly, extendedDisplayOnly, hostInfoReceived;
     private volatile boolean supportsHeadlessRemoteUpdate, supportsExtendedDisplay, extendedDisplayDriverReady;
     private volatile int extendedDisplayMaxCount;
+    private volatile boolean supportsExtendedVideoQuality;
     private volatile boolean supportsPortForward, portForwardAllowed, portForwardLanAllowed;
     private volatile int portForwardVersion;
     private volatile JSONObject portForwardSnapshot = new JSONObject();
@@ -165,6 +191,7 @@ final class NativeSession implements AutoCloseable {
     boolean supportsExtendedDisplay() { return supportsExtendedDisplay; }
     boolean isExtendedDisplayDriverReady() { return extendedDisplayDriverReady; }
     int extendedDisplayMaxCount() { return extendedDisplayMaxCount; }
+    boolean supportsExtendedVideoQuality() { return supportsExtendedVideoQuality; }
     boolean isConnected() { return connected; }
     boolean hasHostInfo() { return hostInfoReceived; }
     boolean supportsFileBrowser() { return supportsFileBrowser; }
@@ -214,14 +241,31 @@ final class NativeSession implements AutoCloseable {
         String target = event.optString("target"), state = event.optString("state");
         if (target.isEmpty()) return;
         if (!"offer".equals(state)) {
-            if (target.equals(unlockTarget)) finishWindowsUnlock(state);
+            if (target.equals(unlockTarget)) {
+                String reason = event.optString("reason", "");
+                long cooldownMs = Math.max(0L, event.optLong("cooldown_remaining_ms", 0L));
+                finishWindowsUnlock(state, reason, cooldownMs);
+            }
             return;
         }
         if (!windowsUnlockEnabled || viewOnly || !unlockForeground) return;
         String platform = event.optString("platform", "");
         unlockPlatform = "macos".equals(platform) || "linux".equals(platform) ? platform : "windows";
+        boolean isWindows = "windows".equals(unlockPlatform);
         unlockTarget = target;
-        unlockAllowsBlank = event.optBoolean("blank") && "windows".equals(unlockPlatform);
+        unlockAllowsBlank = event.optBoolean("blank") && isWindows;
+        unlockPasswordSupported = !isWindows || event.optBoolean("password_supported", true);
+        unlockPinSupported = isWindows && event.optBoolean("pin_supported", false);
+        String rawDefault = isWindows
+                ? event.optString("default_mode", RecentConnections.UNLOCK_MODE_PASSWORD)
+                : RecentConnections.UNLOCK_MODE_PASSWORD;
+        unlockDefaultMode = ((RecentConnections.UNLOCK_MODE_PIN.equals(rawDefault) && unlockPinSupported)
+                || (!unlockPasswordSupported && unlockPinSupported))
+                ? RecentConnections.UNLOCK_MODE_PIN
+                : RecentConnections.UNLOCK_MODE_PASSWORD;
+        long cooldownMs = isWindows ? Math.max(0L, event.optLong("cooldown_remaining_ms", 0L)) : 0L;
+        unlockCooldownUntilElapsedMs = cooldownMs > 0L
+                ? android.os.SystemClock.elapsedRealtime() + cooldownMs : 0L;
         main.postDelayed(unlockTimeout, 120000);
         listener.windowsUnlockChanged();
     }
@@ -241,9 +285,30 @@ final class NativeSession implements AutoCloseable {
             }
             String value = saved.substring(prefix.length());
             boolean blank = value.equals("B") && unlockAllowsBlank;
-            if (!blank && (!value.startsWith("P") || value.length() < 2)) return false;
-            if (pending) { unlockDraft = value; return false; }
-            unlockFromStore = submitWindowsUnlock(blank ? "" : value.substring(1), blank, false);
+            boolean isPin = value.startsWith("N") && value.length() >= 2 && "windows".equals(unlockPlatform);
+            boolean isPassword = value.startsWith("P") && value.length() >= 2;
+            if (!blank && !isPin && !isPassword) return false;
+            if (pending) {
+                if (isPin && !unlockPinSupported) return false;
+                unlockDraft = value;
+                return false;
+            }
+            if (isPin) {
+                if (!unlockPinSupported) return false;
+                long remainingCooldownMs = unlockCooldownRemainingMs();
+                if (remainingCooldownMs > 0L) {
+                    int seconds = cooldownSeconds(remainingCooldownMs);
+                    listener.controlFeedback(bi(
+                            "PIN 验证冷却中，请 " + seconds + " 秒后重试（已保留保存的 PIN）。",
+                            "PIN verification is in cooldown. Retry in " + seconds + "s (saved PIN kept)."));
+                    return false;
+                }
+                unlockFromStore = submitWindowsUnlock(
+                        value.substring(1), false, false, RecentConnections.UNLOCK_MODE_PIN);
+                return unlockFromStore;
+            }
+            unlockFromStore = submitWindowsUnlock(
+                    blank ? "" : value.substring(1), blank, false, RecentConnections.UNLOCK_MODE_PASSWORD);
             return unlockFromStore;
         } catch (Exception error) {
             listener.controlFeedback(L10n.tr("已保存密码无法读取，请重新输入"));
@@ -251,38 +316,73 @@ final class NativeSession implements AutoCloseable {
         }
     }
     boolean confirmWindowsUnlock(String password, boolean blank, boolean remember, boolean useDraft) {
+        return confirmWindowsUnlock(password, blank, remember, useDraft, RecentConnections.UNLOCK_MODE_PASSWORD);
+    }
+    boolean confirmWindowsUnlock(String password, boolean blank, boolean remember, boolean useDraft, String mode) {
+        String effectiveMode = "windows".equals(unlockPlatform)
+                ? RecentConnections.normalizeUnlockMode(mode)
+                : RecentConnections.UNLOCK_MODE_PASSWORD;
         if (useDraft) {
-            if (!unlockDraft.startsWith("P")) return false;
-            password = unlockDraft.substring(1);
+            if (unlockDraft.startsWith("N") && unlockDraft.length() >= 2) {
+                effectiveMode = RecentConnections.UNLOCK_MODE_PIN;
+                password = unlockDraft.substring(1);
+                blank = false;
+            } else if (unlockDraft.startsWith("P") && unlockDraft.length() >= 2) {
+                effectiveMode = RecentConnections.UNLOCK_MODE_PASSWORD;
+                password = unlockDraft.substring(1);
+                blank = false;
+            } else {
+                return false;
+            }
         }
-        if (!submitWindowsUnlock(password, blank, remember)) return false;
+        if (RecentConnections.UNLOCK_MODE_PIN.equals(effectiveMode)) {
+            blank = false;
+        }
+        if (!submitWindowsUnlock(password, blank, remember, effectiveMode)) return false;
         unlockFromStore = useDraft || (blank && hasBlankUnlockDraft());
         return true;
     }
-    private boolean submitWindowsUnlock(String password, boolean blank, boolean remember) {
-        if (!hasWindowsUnlockOffer() || closed || !connected || viewOnly || !unlockForeground ||
-            blank != password.isEmpty() || (blank && !unlockAllowsBlank) || password.indexOf('\0') >= 0) return false;
+    private boolean submitWindowsUnlock(String password, boolean blank, boolean remember, String mode) {
+        String effectiveMode = "windows".equals(unlockPlatform)
+                ? RecentConnections.normalizeUnlockMode(mode)
+                : RecentConnections.UNLOCK_MODE_PASSWORD;
+        boolean isPin = RecentConnections.UNLOCK_MODE_PIN.equals(effectiveMode);
+        if (!hasWindowsUnlockOffer() || closed || !connected || viewOnly || !unlockForeground) return false;
+        if (isPin) {
+            if (!unlockPinSupported || blank || !RecentConnections.validUnlockPin(password)) return false;
+        } else {
+            if (password == null || blank != password.isEmpty() || (blank && !unlockAllowsBlank)
+                    || password.indexOf('\0') >= 0) return false;
+        }
         byte[] bytes = password.getBytes(StandardCharsets.UTF_8);
-        if (bytes.length > 1024) {
+        int maxBytes = isPin ? 512 : 1024;
+        if (bytes.length > maxBytes) {
             java.util.Arrays.fill(bytes, (byte) 0);
             return false;
         }
         String target = unlockTarget;
         unlockSubmitted = true;
-        if (remember) unlockToSave = target + ":" + (blank ? "B" : "P" + password);
+        unlockSubmittedMode = effectiveMode;
+        if (remember) {
+            String encoded = isPin ? ("N" + password) : (blank ? "B" : "P" + password);
+            unlockToSave = target + ":" + encoded;
+        }
         main.removeCallbacks(unlockTimeout);
         main.postDelayed(unlockTimeout, 35000);
         RTC.execute(() -> {
             try {
                 if (closed || !connected || viewOnly || !unlockForeground || !target.equals(unlockTarget) ||
-                        !nWindowsUnlock(handle, target, bytes, blank))
-                    ui(() -> { if (target.equals(unlockTarget)) finishWindowsUnlock("failed"); });
+                        !nWindowsUnlock(handle, target, bytes, blank, effectiveMode))
+                    ui(() -> { if (target.equals(unlockTarget)) finishWindowsUnlock("failed", "", 0L); });
             } finally { java.util.Arrays.fill(bytes, (byte) 0); }
         });
         return true;
     }
-    private void finishWindowsUnlock(String state) {
+    private void finishWindowsUnlock(String state, String reason, long cooldownMs) {
         String platform = unlockPlatform;
+        String submittedMode = unlockSubmittedMode;
+        boolean isPinAttempt = "windows".equals(platform)
+                && RecentConnections.UNLOCK_MODE_PIN.equals(submittedMode);
         if (unlockSubmitted) {
             if ("accepted".equals(state) && !unlockToSave.isEmpty() && !viewOnly && unlockForeground) {
                 try { secrets.put(unlockKey(), unlockToSave); }
@@ -295,15 +395,51 @@ final class NativeSession implements AutoCloseable {
                 secrets.remove(unlockKey());
             } else if ("rejected".equals(state)) {
                 if (unlockFromStore) secrets.remove(unlockKey());
-                listener.controlFeedback(L10n.tr("macos".equals(platform)
-                        ? "macOS 拒绝了密码，请在远端登录界面重试。"
-                        : "linux".equals(platform)
-                        ? "Linux 拒绝了密码，请在远端登录界面重试。"
-                        : "Windows 拒绝了账号密码。请关闭此提示，在远端登录界面重试或选择 PIN。"));
+                if ("macos".equals(platform)) {
+                    listener.controlFeedback(L10n.tr("macOS 拒绝了密码，请在远端登录界面重试。"));
+                } else if ("linux".equals(platform)) {
+                    listener.controlFeedback(L10n.tr("Linux 拒绝了密码，请在远端登录界面重试。"));
+                } else if (isPinAttempt || "pin_rejected".equals(reason)) {
+                    if (cooldownMs > 0L) {
+                        int seconds = cooldownSeconds(cooldownMs);
+                        listener.controlFeedback(bi(
+                                "Windows Hello PIN 错误。为防锁号已进入冷却，请 " + seconds + " 秒后重试，或切换为账号密码。",
+                                "Incorrect Windows Hello PIN. Cooldown active (" + seconds + "s) to prevent lockout, or switch to account password."));
+                    } else {
+                        listener.controlFeedback(bi(
+                                "Windows Hello PIN 错误。请核对 PIN 后重试，或切换为 Windows 账号密码。",
+                                "Incorrect Windows Hello PIN. Check your PIN and retry, or switch to Windows account password."));
+                    }
+                } else if (unlockPinSupported) {
+                    listener.controlFeedback(bi(
+                            "Windows 账号密码错误。请核对密码后重试，或切换为 Windows Hello PIN。",
+                            "Incorrect Windows account password. Check your password and retry, or switch to Windows Hello PIN."));
+                } else {
+                    listener.controlFeedback(L10n.tr(
+                            "Windows 拒绝了账号密码。请关闭此提示，在远端登录界面重试或选择 PIN。"));
+                }
             } else if ("failed".equals(state)) {
-                listener.controlFeedback(RecentConnections.unlockSubmitError(platform));
+                listener.controlFeedback(RecentConnections.unlockSubmitError(platform, submittedMode));
             } else if ("expired".equals(state)) {
-                listener.controlFeedback(L10n.tr("请在远端登录界面完成解锁。"));
+                if ("pin_unlock_cooldown".equals(reason)) {
+                    int seconds = cooldownSeconds(cooldownMs);
+                    listener.controlFeedback(bi(
+                            "PIN 验证冷却中，请 " + seconds + " 秒后重试（已保留保存的 PIN）。",
+                            "PIN verification is in cooldown. Retry in " + seconds + "s (saved PIN kept)."));
+                } else if (isPinAttempt && ("focus_not_logon_ui".equals(reason)
+                        || "logon_ui_focus_not_edit".equals(reason)
+                        || "desktop_not_winlogon".equals(reason)
+                        || "logon_ui_not_running".equals(reason))) {
+                    listener.controlFeedback(bi(
+                            "远端锁屏当前未聚焦在 PIN 输入框，请点亮锁屏界面后重试（已保留保存的 PIN）。",
+                            "Remote lock screen is not focused on the PIN input. Wake the lock screen and retry (saved PIN kept)."));
+                } else if (isPinAttempt && "pin_unlock_timeout".equals(reason)) {
+                    listener.controlFeedback(bi(
+                            "PIN 自动解锁超时，请在远端登录界面确认或重试（已保留保存的 PIN）。",
+                            "PIN unlock timed out. Confirm on the remote lock screen or retry (saved PIN kept)."));
+                } else {
+                    listener.controlFeedback(L10n.tr("请在远端登录界面完成解锁。"));
+                }
             }
         }
         cancelWindowsUnlock();
@@ -313,6 +449,11 @@ final class NativeSession implements AutoCloseable {
         main.removeCallbacks(unlockTimeout);
         unlockTarget = unlockToSave = unlockDraft = "";
         unlockPlatform = "windows";
+        unlockDefaultMode = RecentConnections.UNLOCK_MODE_PASSWORD;
+        unlockSubmittedMode = RecentConnections.UNLOCK_MODE_PASSWORD;
+        unlockPasswordSupported = true;
+        unlockPinSupported = false;
+        unlockCooldownUntilElapsedMs = 0L;
         unlockSubmitted = unlockFromStore = false;
     }
 
@@ -765,6 +906,7 @@ final class NativeSession implements AutoCloseable {
                         supportsExtendedDisplay = info.optBoolean("supports_extended_display", false);
                         extendedDisplayDriverReady = info.optBoolean("extended_display_driver_ready", false);
                         extendedDisplayMaxCount = Math.max(0, Math.min(4, info.optInt("extended_display_max_count", 0)));
+                        supportsExtendedVideoQuality = info.optBoolean("supports_extended_video_quality", false);
                         if ("linux".equals(platform)) {
                             // Linux hosts predating the backend hint use the X11 wheel convention here.
                             wheelBackend = info.optBoolean("uses_wayland_pointer")
@@ -1382,7 +1524,7 @@ final class NativeSession implements AutoCloseable {
     static native String directEndpoint(String input);
     static native boolean isDomainEndpoint(String input);
     private static native boolean nConnect(long handle, String identity, String remote, String password, String expectedKey, boolean saved, boolean forceRelay, boolean windowsUnlock);
-    private static native boolean nWindowsUnlock(long handle, String target, byte[] password, boolean blank);
+    private static native boolean nWindowsUnlock(long handle, String target, byte[] password, boolean blank, String mode);
     private static native void nReady(long handle, String appVersion, byte[] displayResolutions, boolean tunnelOnly, boolean fileTransferOnly, boolean remoteUpdateOnly, boolean extendedDisplayOnly);
     private static native boolean nPromoteHeadlessForLegacyUpdate(long handle, String appVersion);
     private static native boolean nSendExtendedDisplayCommand(long handle, int action, String requestId, int placement, int width, int height, int refreshRate, int dpiPercent, boolean allowInput, boolean hasCustomPosition, int customLeft, int customTop);

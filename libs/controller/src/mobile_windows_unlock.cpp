@@ -28,6 +28,39 @@ bool ContainsUnlockHint(std::string_view data) {
          data.find("macos_unlock_probe") != data.npos ||
          data.find("linux_unlock_probe") != data.npos;
 }
+
+bool IsValidSubmitMode(std::string_view mode) {
+  return mode.empty() || mode == "password" || mode == "pin";
+}
+
+bool IsValidPinText(std::string_view text) {
+  if (text.empty() || text.size() > 512) return false;
+  for (unsigned char c : text) {
+    if (c < 0x20 || c == 0x7f) return false;
+  }
+  return true;
+}
+
+bool ParseOptionalBool(const json& obj, const char* key, bool fallback) {
+  const auto it = obj.find(key);
+  return (it != obj.end() && it->is_boolean()) ? it->get<bool>() : fallback;
+}
+
+uint64_t ParseOptionalUint64(const json& obj, const char* key, uint64_t fallback = 0) {
+  const auto it = obj.find(key);
+  if (it == obj.end() || !it->is_number_integer()) return fallback;
+  if (it->is_number_unsigned()) return it->get<uint64_t>();
+  const auto value = it->get<int64_t>();
+  return value >= 0 ? static_cast<uint64_t>(value) : fallback;
+}
+
+std::string ParseOptionalString(const json& obj, const char* key, size_t max_len = 128) {
+  const auto it = obj.find(key);
+  if (it == obj.end() || !it->is_string()) return {};
+  const auto& value = it->get_ref<const std::string&>();
+  if (value.size() > max_len || value.find('\0') != std::string::npos) return {};
+  return value;
+}
 }  // namespace
 
 struct WindowsUnlock::Impl {
@@ -122,7 +155,11 @@ WindowsUnlock::Response WindowsUnlock::Handle(std::string_view data, const Devic
     if (s.nonce.empty() || message.at("nonce") != s.nonce) return out;
     const auto& signature = message.at("signature").get_ref<const std::string&>();
     if (message.at("op") == "offer" && s.step == Step::idle) {
-      unlock::Offer offer{s.nonce, message.at("host"), message.at("recipient"), message.at("account")};
+      unlock::Offer offer;
+      offer.nonce = s.nonce;
+      offer.host_key = message.at("host").get<std::string>();
+      offer.recipient = message.at("recipient").get<std::string>();
+      offer.account = message.at("account").get<std::string>();
       offer.allow_blank = message.value("blank_password", json{}) == true;
       if (msg_type != offer.MessageType() || !offer.ValidAccount() || offer.recipient.size() != 64 ||
           offer.recipient.find_first_not_of("0123456789abcdef") != std::string::npos) return out;
@@ -133,6 +170,22 @@ WindowsUnlock::Response WindowsUnlock::Handle(std::string_view data, const Devic
       }
       if (!DeviceTrustIdentity::VerifySignature(offer.host_key, offer.Transcript(s.route), signature))
         return out;
+      const bool is_windows = !offer.IsMacos() && !offer.IsLinux();
+      if (is_windows) {
+        const std::string raw_default = ParseOptionalString(message, "default_mode", 32);
+        offer.password_supported = ParseOptionalBool(message, "password_supported", true);
+        offer.pin_supported = ParseOptionalBool(message, "pin_supported", false);
+        offer.cooldown_remaining_ms = ParseOptionalUint64(message, "cooldown_remaining_ms", 0);
+        offer.default_mode = ((raw_default == "pin" && offer.pin_supported) ||
+                              (!offer.password_supported && offer.pin_supported))
+                                 ? "pin"
+                                 : "password";
+      } else {
+        offer.default_mode = "password";
+        offer.password_supported = true;
+        offer.pin_supported = false;
+        offer.cooldown_remaining_ms = 0;
+      }
       s.target = unlock::VaultTarget(offer, s.device);
       s.offer = std::move(offer);
       s.deadline = Clock::now() + std::chrono::minutes(2);
@@ -140,6 +193,10 @@ WindowsUnlock::Response WindowsUnlock::Handle(std::string_view data, const Devic
       out.event = "offer";
       out.allow_blank = s.offer.allow_blank;
       out.platform = OfferPlatform(s.offer);
+      out.default_mode = s.offer.default_mode;
+      out.password_supported = s.offer.password_supported;
+      out.pin_supported = s.offer.pin_supported;
+      out.cooldown_remaining_ms = s.offer.cooldown_remaining_ms;
     } else if (message.at("op") == "result" && (s.step == Step::prompt || s.step == Step::submitted)) {
       if (msg_type != s.offer.MessageType()) return out;
       const auto& status = message.at("status").get_ref<const std::string&>();
@@ -147,9 +204,14 @@ WindowsUnlock::Response WindowsUnlock::Handle(std::string_view data, const Devic
           (status != "accepted" && status != "rejected"))) return out;
       if (!DeviceTrustIdentity::VerifySignature(s.offer.host_key, s.offer.Receipt(status), signature))
         return out;
+      const bool timed_out = Clock::now() >= s.deadline;
       s.step = Step::done;
-      out.event = Clock::now() < s.deadline ? status : "expired";
+      out.event = timed_out ? "expired" : status;
       out.platform = OfferPlatform(s.offer);
+      if (!timed_out || status == "expired") {
+        out.reason = ParseOptionalString(message, "reason", 128);
+        out.cooldown_remaining_ms = ParseOptionalUint64(message, "cooldown_remaining_ms", 0);
+      }
     }
     out.target = s.target;
   } catch (const std::exception&) { /* Ignore malformed or obsolete control messages. */ }
@@ -157,16 +219,23 @@ WindowsUnlock::Response WindowsUnlock::Handle(std::string_view data, const Devic
 }
 
 std::string WindowsUnlock::Submit(const std::string& target, std::string_view password,
-                                  bool blank) noexcept {
+                                  bool blank, std::string_view mode) noexcept {
   try {
     auto& s = *impl_;
     std::lock_guard lock(s.mutex);
-    if (s.step != Step::prompt || s.target != target || Clock::now() >= s.deadline ||
-        password.size() > 1024 ||
-        (blank && (!s.offer.allow_blank || s.offer.IsMacos() || s.offer.IsLinux()))) return {};
+    if (!IsValidSubmitMode(mode)) return {};
+    const bool is_pin = (mode == "pin");
+    const bool is_windows = !s.offer.IsMacos() && !s.offer.IsLinux();
+    if (s.step != Step::prompt || s.target != target || Clock::now() >= s.deadline) return {};
+    if (is_pin) {
+      if (!is_windows || !s.offer.pin_supported || blank || !IsValidPinText(password)) return {};
+    } else {
+      if (password.size() > 1024 || (blank && (!s.offer.allow_blank || !is_windows))) return {};
+    }
     unlock::Password value;
     value.text.assign(password);
     value.blank = blank;
+    value.mode = is_pin ? "pin" : "password";
     auto packet = unlock::Seal(s.offer, s.route, value);
     packet.update(json{{"type", s.offer.MessageType()}, {"op", "submit"}, {"nonce", s.nonce}});
     s.step = Step::submitted;

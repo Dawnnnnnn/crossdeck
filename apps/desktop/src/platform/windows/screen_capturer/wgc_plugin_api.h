@@ -7,6 +7,7 @@
 #ifndef _WGC_PLUGIN_API_H_
 #define _WGC_PLUGIN_API_H_
 
+#include <cstddef>
 #include <cstdint>
 
 #include "screen_capturer.h"
@@ -45,6 +46,7 @@ struct CrossDeskWgcWindowState {
   bool closed;
   bool minimized;
   bool active;
+  bool maximized;
 };
 
 CROSSDESK_WGC_PLUGIN_API crossdesk::ScreenCapturer*
@@ -72,5 +74,13 @@ CROSSDESK_WGC_PLUGIN_API void CrossDeskSetWgcPointerRefresh(
 CROSSDESK_WGC_PLUGIN_API void CrossDeskSetWgcNativeOutput(
     crossdesk::ScreenCapturer* capturer, bool enabled);
 }
+
+namespace crossdesk {
+inline bool CrossDeskWgcWindowStateHasMaximized(
+    const CrossDeskWgcWindowState& state) {
+  return state.struct_size >=
+         offsetof(CrossDeskWgcWindowState, maximized) + sizeof(bool);
+}
+}  // namespace crossdesk
 
 #endif

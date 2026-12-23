@@ -95,6 +95,14 @@ public:
     if (keyboard_capturer_) keyboard_capturer_->SetMappedKeys(keys);
     if (keyboard_capturer_) keyboard_capturer_->SetLayoutMode(mode);
   }
+  void SetLocalImeEnabled(bool enabled);
+  void SetLocalImeComposing(bool composing);
+  bool IsLocalImeEnabled() const {
+    return local_ime_enabled_.load(std::memory_order_relaxed);
+  }
+  bool IsLocalImeComposing() const {
+    return local_ime_composing_.load(std::memory_order_relaxed);
+  }
 #ifdef _WIN32
   // Windows cancels power requests on user-initiated sleep. Reacquire them
   // from current settings and controllers at the next UpdateInteractions.
@@ -287,6 +295,8 @@ private:
   std::chrono::steady_clock::time_point next_touch_probe_{};
   NativeTouchSession touch_;
   KeyboardCapturer *keyboard_capturer_ = nullptr;
+  std::atomic<bool> local_ime_enabled_{false};
+  std::atomic<bool> local_ime_composing_{false};
   // Guards display_info_list_ (UI thread writes, transport threads read).
   mutable std::mutex display_info_mutex_;
   std::vector<DisplayInfo> display_info_list_;

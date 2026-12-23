@@ -339,6 +339,15 @@ bool ResolveAdaptivePhysicalTarget(
   if (!out) return false;
   *out = {};
 
+  const PrivacyOutputState privacy_state = GetWindowsPrivacyOutputState();
+  if (privacy_state == PrivacyOutputState::transitioning) {
+    // Avoid racing display mode changes while privacy isolation is plugging or
+    // restoring display topology.
+    return false;
+  }
+  const bool allow_privacy_usbmmidd =
+      (privacy_state == PrivacyOutputState::isolated);
+
   std::wstring device;
   std::string key;
 
@@ -354,7 +363,8 @@ bool ResolveAdaptivePhysicalTarget(
           if (ResolveWindowsResolutionDisplay(display, candidate_device,
                                               candidate_key) &&
               candidate_key == requested_key &&
-              !IsUsbmmiddDisplayDevice(candidate_device)) {
+              (allow_privacy_usbmmidd ||
+               !IsUsbmmiddDisplayDevice(candidate_device))) {
             device = std::move(candidate_device);
             key = std::move(candidate_key);
             break;
@@ -366,7 +376,8 @@ bool ResolveAdaptivePhysicalTarget(
         std::string candidate_key;
         if (ResolveWindowsResolutionDisplay(displays[display_slot],
                                             candidate_device, candidate_key) &&
-            !IsUsbmmiddDisplayDevice(candidate_device)) {
+            (allow_privacy_usbmmidd ||
+             !IsUsbmmiddDisplayDevice(candidate_device))) {
           device = std::move(candidate_device);
           key = std::move(candidate_key);
         }
@@ -374,7 +385,8 @@ bool ResolveAdaptivePhysicalTarget(
     }
   }
 
-  // Fall back to direct Win32 enumeration of attached physical displays.
+  // Fall back to direct Win32 enumeration of attached displays (including the
+  // active isolated usbmmidd display when privacy mode is isolated).
   if (device.empty()) {
     std::wstring fallback_device;
     std::string fallback_key;
@@ -385,7 +397,8 @@ bool ResolveAdaptivePhysicalTarget(
       if (!(adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) ||
           (adapter.StateFlags &
            (DISPLAY_DEVICE_MIRRORING_DRIVER | DISPLAY_DEVICE_REMOTE)) ||
-          IsUsbmmiddAdapter(adapter.DeviceString, adapter.DeviceID)) {
+          (!allow_privacy_usbmmidd &&
+           IsUsbmmiddAdapter(adapter.DeviceString, adapter.DeviceID))) {
         continue;
       }
       std::wstring candidate_device = adapter.DeviceName;
@@ -424,18 +437,28 @@ bool ResolveAdaptivePhysicalTarget(
   out->display_key = key;
   out->current_width = static_cast<int>(current.dmPelsWidth);
   out->current_height = static_cast<int>(current.dmPelsHeight);
+  out->is_privacy_isolated =
+      allow_privacy_usbmmidd && IsUsbmmiddDisplayDevice(device);
   for (const auto& mode : WindowsResolutionModes(device.c_str(), current)) {
     out->supported_modes.emplace_back(static_cast<int>(mode.dmPelsWidth),
                                       static_cast<int>(mode.dmPelsHeight));
   }
-  out->capture_restore_fn = [device, key, original = current]() -> bool {
+  const bool was_privacy_isolated = out->is_privacy_isolated;
+  out->capture_restore_fn = [device, key, original = current,
+                             was_privacy_isolated]() -> bool {
     std::string current_key;
-    if (!WindowsResolutionDeviceKey(device, current_key) || current_key != key)
-      return false;
+    if (!WindowsResolutionDeviceKey(device, current_key) || current_key != key) {
+      // Once privacy isolation ends, privacy_display_off unplugs its usbmmidd
+      // display and restores the original physical topology.
+      return was_privacy_isolated &&
+             GetWindowsPrivacyOutputState() == PrivacyOutputState::inactive;
+    }
     DEVMODEW live{};
     live.dmSize = sizeof(live);
-    if (!EnumDisplaySettingsW(device.c_str(), ENUM_CURRENT_SETTINGS, &live))
-      return false;
+    if (!EnumDisplaySettingsW(device.c_str(), ENUM_CURRENT_SETTINGS, &live)) {
+      return was_privacy_isolated &&
+             GetWindowsPrivacyOutputState() == PrivacyOutputState::inactive;
+    }
     if (SameWindowsResolutionMode(live, original)) return true;
     return RestoreWindowsResolutionMode(device.c_str(), original, {});
   };

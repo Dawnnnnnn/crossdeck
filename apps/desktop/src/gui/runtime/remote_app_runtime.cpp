@@ -39,6 +39,120 @@ namespace {
 
 constexpr auto kHostStatePollInterval = std::chrono::milliseconds(150);
 constexpr auto kClickActivateMinInterval = std::chrono::milliseconds(150);
+#if defined(_WIN32)
+constexpr auto kMoveFallbackProbeInterval = std::chrono::milliseconds(30);
+#endif
+
+bool ComputeVirtualDesktopBounds(const std::vector<DisplayInfo>& displays,
+                                 RemoteAppRect* out_bounds) {
+  if (!out_bounds || displays.empty()) return false;
+  int min_left = (std::numeric_limits<int>::max)();
+  int min_top = (std::numeric_limits<int>::max)();
+  int max_right = (std::numeric_limits<int>::min)();
+  int max_bottom = (std::numeric_limits<int>::min)();
+  bool any = false;
+  for (const auto& d : displays) {
+    if (d.width <= 0 || d.height <= 0) continue;
+    min_left = (std::min)(min_left, d.left);
+    min_top = (std::min)(min_top, d.top);
+    max_right = (std::max)(max_right, d.right);
+    max_bottom = (std::max)(max_bottom, d.bottom);
+    any = true;
+  }
+  if (!any || max_right <= min_left || max_bottom <= min_top) return false;
+  out_bounds->left = min_left;
+  out_bounds->top = min_top;
+  out_bounds->width = max_right - min_left;
+  out_bounds->height = max_bottom - min_top;
+  return out_bounds->valid();
+}
+
+#if defined(_WIN32)
+enum class WindowsHitTestKind {
+  Other = 0,
+  Caption,
+  Client,
+  ResizeBorder,
+};
+
+bool IsWindowsResizeHitCode(DWORD_PTR hit) {
+  return hit >= HTLEFT && hit <= HTBOTTOMRIGHT;
+}
+
+WindowsHitTestKind ProbeWindowsPointerHitTest(HWND hwnd, int screen_x,
+                                              int screen_y) {
+  if (IsCurrentProcessLocalSystem() || !hwnd || !IsWindow(hwnd) ||
+      IsIconic(hwnd) != FALSE) {
+    return WindowsHitTestKind::Other;
+  }
+  ScopedWindowsPhysicalCoordinates physical_coords;
+  const LPARAM lparam = MAKELPARAM(
+      static_cast<short>((std::clamp)(screen_x, -32768, 32767)),
+      static_cast<short>((std::clamp)(screen_y, -32768, 32767)));
+  DWORD_PTR hit = HTNOWHERE;
+  const bool top_ok =
+      SendMessageTimeoutW(hwnd, WM_NCHITTEST, 0, lparam, SMTO_ABORTIFHUNG, 30,
+                          &hit) != 0;
+  if (top_ok) {
+    if (hit == HTCAPTION) return WindowsHitTestKind::Caption;
+    if (IsWindowsResizeHitCode(hit)) return WindowsHitTestKind::ResizeBorder;
+    if (hit != HTCLIENT && hit != HTTRANSPARENT && hit != HTNOWHERE) {
+      return WindowsHitTestKind::Other;
+    }
+  }
+
+  POINT client_pt{screen_x, screen_y};
+  if (ScreenToClient(hwnd, &client_pt) != FALSE) {
+    HWND child = ChildWindowFromPointEx(
+        hwnd, client_pt,
+        CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT);
+    if (child && child != hwnd && IsWindow(child)) {
+      DWORD_PTR child_hit = HTNOWHERE;
+      if (SendMessageTimeoutW(child, WM_NCHITTEST, 0, lparam, SMTO_ABORTIFHUNG,
+                              30, &child_hit) != 0) {
+        if (child_hit == HTCAPTION) return WindowsHitTestKind::Caption;
+        if (IsWindowsResizeHitCode(child_hit)) {
+          return WindowsHitTestKind::ResizeBorder;
+        }
+      }
+    }
+  }
+  return (top_ok && hit == HTCLIENT) ? WindowsHitTestKind::Client
+                                     : WindowsHitTestKind::Other;
+}
+
+bool DetectWindowsWindowMoveStarted(HWND hwnd,
+                                    const RemoteAppRect& origin_bounds) {
+  if (IsCurrentProcessLocalSystem() || !hwnd || !IsWindow(hwnd) ||
+      IsIconic(hwnd) != FALSE || IsZoomed(hwnd) != FALSE) {
+    return false;
+  }
+  ScopedWindowsPhysicalCoordinates physical_coords;
+  RemoteAppRect current_ext{};
+  if (QueryWindowsWindowBounds(hwnd, &current_ext) && current_ext.valid() &&
+      origin_bounds.valid()) {
+    // Size changes indicate border/corner resizing, not window translation.
+    if (current_ext.width != origin_bounds.width ||
+        current_ext.height != origin_bounds.height) {
+      return false;
+    }
+    if (current_ext.left != origin_bounds.left ||
+        current_ext.top != origin_bounds.top) {
+      return true;
+    }
+  }
+  const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
+  if (tid != 0) {
+    GUITHREADINFO gti{};
+    gti.cbSize = sizeof(gti);
+    if (GetGUIThreadInfo(tid, &gti) != FALSE &&
+        (gti.flags & GUI_INMOVESIZE) != 0 && gti.hwndMoveSize == hwnd) {
+      return true;
+    }
+  }
+  return false;
+}
+#endif
 
 bool IsHostLocalSystem() {
 #if defined(_WIN32)
@@ -94,8 +208,13 @@ bool ActivatePlatformWindow(uint64_t window_id, uint32_t pid_hint) {
   if (window_id == 0) return false;
 #if defined(_WIN32)
   (void)pid_hint;
-  return BringWindowToForegroundSafe(
-      reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id)));
+  const HWND hwnd =
+      reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id));
+  if (!hwnd || !IsWindow(hwnd)) return false;
+  if (GetForegroundWindow() == hwnd && IsIconic(hwnd) == FALSE) {
+    return true;
+  }
+  return BringWindowToForegroundSafe(hwnd);
 #elif defined(__APPLE__)
   return ActivateMacRemoteAppWindow(window_id, pid_hint);
 #elif defined(__linux__) && !defined(__OHOS__)
@@ -121,6 +240,25 @@ bool RestorePlatformWindow(uint64_t window_id, uint32_t pid_hint) {
   (void)pid_hint;
   if (IsWaylandSession()) return false;
   return ScreenCapturerX11::RestoreWindow(window_id);
+#else
+  (void)window_id;
+  (void)pid_hint;
+  return false;
+#endif
+}
+
+bool MaximizePlatformWindow(uint64_t window_id, uint32_t pid_hint) {
+  if (window_id == 0) return false;
+#if defined(_WIN32)
+  (void)pid_hint;
+  return MaximizeWindowsWindowSafe(
+      reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id)));
+#elif defined(__APPLE__)
+  return MaximizeMacRemoteAppWindow(window_id, pid_hint);
+#elif defined(__linux__) && !defined(__OHOS__)
+  (void)pid_hint;
+  if (IsWaylandSession()) return false;
+  return ScreenCapturerX11::MaximizeWindow(window_id);
 #else
   (void)window_id;
   (void)pid_hint;
@@ -480,6 +618,7 @@ struct PolledWindowSnapshot {
   bool valid = false;
   bool closed = false;
   bool minimized = false;
+  bool maximized = false;
   bool active = false;
   uint32_t pid = 0;
   std::string title;
@@ -508,6 +647,9 @@ PolledWindowSnapshot PollCapturerWindowState(
       out.valid = true;
       out.closed = st.closed;
       out.minimized = st.minimized;
+      if (CrossDeskWgcWindowStateHasMaximized(st)) {
+        out.maximized = st.maximized;
+      }
       out.active = st.active;
       const int fw =
           st.frame_width > 0 ? st.frame_width : latest_frame_width;
@@ -530,7 +672,10 @@ PolledWindowSnapshot PollCapturerWindowState(
     out.pid = info.pid;
     if (!info.title.empty()) out.title = info.title;
     if (!info.app_name.empty()) out.app_name = info.app_name;
-    if (!out.closed) out.minimized = info.minimized;
+    if (!out.closed) {
+      out.minimized = info.minimized;
+      out.maximized = info.maximized;
+    }
     if (!have_geometry && !out.closed && !out.minimized && info.width > 0 &&
         info.height > 0) {
       out.bounds = {info.left, info.top, info.width, info.height};
@@ -542,6 +687,7 @@ PolledWindowSnapshot PollCapturerWindowState(
   } else {
     out.valid = true;
     out.closed = true;
+    out.maximized = false;
   }
 #elif defined(__APPLE__)
   if (auto* sck = dynamic_cast<ScreenCapturerSck*>(capturer)) {
@@ -550,6 +696,7 @@ PolledWindowSnapshot PollCapturerWindowState(
       out.valid = true;
       out.closed = st.closed;
       out.minimized = st.minimized;
+      out.maximized = st.maximized;
       out.active = st.active;
       out.pid = st.pid;
       if (!st.title.empty()) out.title = st.title;
@@ -575,6 +722,7 @@ PolledWindowSnapshot PollCapturerWindowState(
       out.valid = true;
       out.pid = info.pid;
       out.minimized = info.minimized;
+      out.maximized = info.maximized;
       out.active = info.active;
       if (!info.title.empty()) out.title = info.title;
       if (!info.app_name.empty()) out.app_name = info.app_name;
@@ -589,6 +737,7 @@ PolledWindowSnapshot PollCapturerWindowState(
     } else if (!out.valid) {
       out.valid = true;
       out.closed = true;
+      out.maximized = false;
     }
   }
 #elif defined(__linux__) && !defined(__OHOS__)
@@ -598,6 +747,7 @@ PolledWindowSnapshot PollCapturerWindowState(
       out.valid = true;
       out.closed = st.closed;
       out.minimized = st.minimized;
+      out.maximized = st.maximized;
       out.active = st.active;
       out.pid = st.pid;
       if (!st.title.empty()) out.title = st.title;
@@ -622,6 +772,7 @@ PolledWindowSnapshot PollCapturerWindowState(
       out.valid = true;
       out.pid = info.pid;
       out.minimized = info.minimized;
+      out.maximized = info.maximized;
       out.active = info.active;
       if (!info.title.empty()) out.title = info.title;
       if (!info.app_name.empty()) out.app_name = info.app_name;
@@ -636,6 +787,7 @@ PolledWindowSnapshot PollCapturerWindowState(
     } else if (!out.valid) {
       out.valid = true;
       out.closed = true;
+      out.maximized = false;
     }
   }
 #else
@@ -673,11 +825,24 @@ struct RemoteAppRuntime::SlotSession {
   uint32_t target_pid = 0;
   RemoteAppState last_state{};
   RemoteAppDragAnchor drag_anchor{};
+  bool local_move_intercepted = false;
+  bool left_drag_probe_active = false;
+  bool local_move_fallback_sent = false;
+  RemoteAppRect left_drag_origin_bounds{};
+  std::chrono::steady_clock::time_point last_move_probe{};
   std::shared_ptr<CaptureShared> shared;
   std::unique_ptr<ScreenCapturer> capturer;
   std::chrono::steady_clock::time_point last_poll{};
   std::chrono::steady_clock::time_point last_activate{};
   std::chrono::steady_clock::time_point last_remote_resize{};
+
+  void ResetMoveProbeState() {
+    local_move_intercepted = false;
+    left_drag_probe_active = false;
+    local_move_fallback_sent = false;
+    left_drag_origin_bounds = {};
+    last_move_probe = {};
+  }
 
   void ClearState(int slot_index) {
     active = false;
@@ -688,6 +853,7 @@ struct RemoteAppRuntime::SlotSession {
     last_state = {};
     last_state.slot = slot_index;
     drag_anchor.Reset();
+    ResetMoveProbeState();
     last_poll = {};
     last_activate = {};
     last_remote_resize = {};
@@ -1379,6 +1545,7 @@ void RemoteAppRuntime::ExecuteSelectWindow(const std::string& remote_id,
   active_state.width = target_info.width;
   active_state.height = target_info.height;
   active_state.minimized = false;
+  active_state.maximized = target_info.maximized;
   active_state.closed = false;
 
   std::shared_ptr<HostSession> session_ref;
@@ -1571,6 +1738,10 @@ void RemoteAppRuntime::ExecuteWindowControl(const std::string& remote_id,
     ok = RestorePlatformWindow(request.window_id, pid_hint);
     if (ok) ActivatePlatformWindow(request.window_id, pid_hint);
     error_code = "restore_failed";
+  } else if (request.action == RemoteAppAction::MaximizeWindow) {
+    ok = MaximizePlatformWindow(request.window_id, pid_hint);
+    if (ok) ActivatePlatformWindow(request.window_id, pid_hint);
+    error_code = "maximize_failed";
   } else if (request.action == RemoteAppAction::FocusWindow) {
     ok = ActivatePlatformWindow(request.window_id, pid_hint);
     error_code = "focus_failed";
@@ -1582,6 +1753,7 @@ void RemoteAppRuntime::ExecuteWindowControl(const std::string& remote_id,
   if (ok && session_ref && IsValidRemoteAppSlot(resolved_slot) &&
       request.window_id == active_window_id &&
       (request.action == RemoteAppAction::RestoreWindow ||
+       request.action == RemoteAppAction::MaximizeWindow ||
        request.action == RemoteAppAction::FocusWindow)) {
     {
       std::lock_guard lock(mutex_);
@@ -1591,7 +1763,16 @@ void RemoteAppRuntime::ExecuteWindowControl(const std::string& remote_id,
           session_ref->focused_slot = resolved_slot;
           if (request.action == RemoteAppAction::RestoreWindow) {
             s.last_state.minimized = false;
+            s.last_state.maximized = false;
+            s.last_poll = {};
             current_state.minimized = false;
+            current_state.maximized = false;
+          } else if (request.action == RemoteAppAction::MaximizeWindow) {
+            s.last_state.minimized = false;
+            s.last_state.maximized = true;
+            s.last_poll = {};
+            current_state.minimized = false;
+            current_state.maximized = true;
           }
           if (s.shared) {
             s.shared->keyframe_pending.store(true, std::memory_order_release);
@@ -1766,6 +1947,7 @@ void RemoteAppRuntime::ExecuteHostCommand(const PendingCommand& command) {
       ExecuteExitRemoteApp(command.remote_id, command.message);
       break;
     case RemoteAppAction::RestoreWindow:
+    case RemoteAppAction::MaximizeWindow:
     case RemoteAppAction::FocusWindow:
     case RemoteAppAction::CloseWindow:
       ExecuteWindowControl(command.remote_id, command.message);
@@ -2060,6 +2242,7 @@ void RemoteAppRuntime::TickHost() {
         end_state.app_name = std::move(ended_app);
         end_state.closed = is_window_closed;
         end_state.minimized = false;
+        end_state.maximized = false;
         end_state.reason = reason_code;
         SendHostReply(id, MakeWindowStateEvent(end_state, /*request_id=*/0,
                                                accepted_event, error_code));
@@ -2221,6 +2404,7 @@ void RemoteAppRuntime::TickHost() {
         next_state.height = polled.bounds.height;
       }
       next_state.minimized = polled.minimized;
+      next_state.maximized = polled.maximized;
       next_state.closed = false;
       next_state.reason.clear();
 
@@ -2278,13 +2462,184 @@ bool RemoteAppRuntime::MapHostPointerEvent(
     const std::string& remote_id, const Mouse& mouse,
     const std::vector<DisplayInfo>& displays, int* out_display,
     float* out_norm_x, float* out_norm_y, bool* out_should_activate,
-    int remote_app_slot) {
+    int remote_app_slot, bool* out_intercepted_local_move,
+    bool* out_release_host_left_button) {
+  if (out_intercepted_local_move) *out_intercepted_local_move = false;
+  if (out_release_host_left_button) *out_release_host_left_button = false;
   if (!out_display || !out_norm_x || !out_norm_y || !out_should_activate) {
     return false;
   }
   *out_should_activate = false;
   if (mouse.relative) return false;
   if (remote_app_slot >= kMaxRemoteAppSlots) return false;
+
+  RemoteAppRect virtual_desktop_bounds{};
+  const bool has_virtual_bounds =
+      ComputeVirtualDesktopBounds(displays, &virtual_desktop_bounds);
+  const RemoteAppRect* vbounds_ptr =
+      has_virtual_bounds ? &virtual_desktop_bounds : nullptr;
+
+#if defined(_WIN32)
+  const int left_idx = MouseButtonIndex(MouseFlag::left_down);
+  const uint32_t left_bit =
+      left_idx >= 0 ? (1u << static_cast<unsigned>(left_idx)) : 0u;
+
+  // On Windows, probe WM_NCHITTEST before injecting left_down so dragging the
+  // target app's caption bar seamlessly initiates a local window move instead
+  // of starting an invisible host-side modal move loop.
+  if (mouse.flag == MouseFlag::left_down) {
+    int probe_slot = -1;
+    uint64_t probe_window_id = 0;
+    RemoteAppFrameGeometry probe_geometry{};
+    {
+      std::lock_guard lock(mutex_);
+      const auto it = host_sessions_.find(remote_id);
+      if (it == host_sessions_.end() || !it->second || it->second->retired) {
+        return false;
+      }
+      auto& session = *it->second;
+      int resolved = remote_app_slot;
+      if (resolved < 0) {
+        resolved =
+            (IsValidRemoteAppSlot(session.focused_slot) &&
+             session.slots_[static_cast<std::size_t>(session.focused_slot)].active)
+                ? session.focused_slot
+                : session.FirstActiveSlot();
+      }
+      if (!IsValidRemoteAppSlot(resolved)) return false;
+      auto& slot = session.slots_[static_cast<std::size_t>(resolved)];
+      if (!slot.active || slot.last_state.minimized || slot.last_state.closed ||
+          !slot.shared) {
+        return false;
+      }
+      probe_slot = resolved;
+      probe_window_id = slot.target_window_id;
+      {
+        std::lock_guard geom_lock(slot.shared->geom_mutex);
+        probe_geometry = slot.shared->geometry;
+      }
+    }
+
+    WindowsHitTestKind hit_kind = WindowsHitTestKind::Other;
+    RemoteAppScreenPoint probe_pt{};
+    if (probe_window_id != 0 &&
+        MapWindowNormalizedToScreen(mouse.x, mouse.y, probe_geometry, &probe_pt,
+                                    false)) {
+      const HWND hwnd =
+          reinterpret_cast<HWND>(static_cast<uintptr_t>(probe_window_id));
+      hit_kind =
+          ProbeWindowsPointerHitTest(hwnd, probe_pt.pixel_x, probe_pt.pixel_y);
+    }
+
+    if (hit_kind == WindowsHitTestKind::Caption) {
+      {
+        std::lock_guard lock(mutex_);
+        if (const auto it = host_sessions_.find(remote_id);
+            it != host_sessions_.end() && it->second && !it->second->retired &&
+            IsValidRemoteAppSlot(probe_slot)) {
+          auto& slot =
+              it->second->slots_[static_cast<std::size_t>(probe_slot)];
+          if (slot.active && slot.target_window_id == probe_window_id) {
+            it->second->focused_slot = probe_slot;
+            slot.drag_anchor.Reset();
+            slot.ResetMoveProbeState();
+            slot.local_move_intercepted = true;
+          }
+        }
+      }
+      SendHostReply(remote_id,
+                    MakeBeginLocalMoveEvent(probe_window_id, 0, probe_slot));
+      if (out_intercepted_local_move) *out_intercepted_local_move = true;
+      return false;
+    }
+
+    // Arm the fallback move-loop detector only when left_down landed in client
+    // area (custom titlebars); never arm on explicit resize borders or caption
+    // buttons.
+    {
+      std::lock_guard lock(mutex_);
+      if (const auto it = host_sessions_.find(remote_id);
+          it != host_sessions_.end() && it->second && !it->second->retired &&
+          IsValidRemoteAppSlot(probe_slot)) {
+        auto& slot = it->second->slots_[static_cast<std::size_t>(probe_slot)];
+        if (slot.active && slot.target_window_id == probe_window_id) {
+          slot.ResetMoveProbeState();
+          if (hit_kind == WindowsHitTestKind::Client &&
+              probe_geometry.window_bounds.valid()) {
+            slot.left_drag_probe_active = true;
+            slot.left_drag_origin_bounds = probe_geometry.window_bounds;
+          }
+        }
+      }
+    }
+  } else if (mouse.flag == MouseFlag::move) {
+    // Fallback: if a custom titlebar entered a Win32 move loop or translated
+    // the window origin without changing dimensions during a left-button drag,
+    // cancel the remote modal move and hand off to local window move.
+    int probe_slot = -1;
+    uint64_t probe_window_id = 0;
+    RemoteAppRect origin_bounds{};
+    bool should_probe_fallback = false;
+    const auto now = std::chrono::steady_clock::now();
+    {
+      std::lock_guard lock(mutex_);
+      const auto it = host_sessions_.find(remote_id);
+      if (it != host_sessions_.end() && it->second && !it->second->retired) {
+        auto& session = *it->second;
+        int resolved = remote_app_slot;
+        if (resolved < 0) {
+          resolved =
+              (IsValidRemoteAppSlot(session.focused_slot) &&
+               session.slots_[static_cast<std::size_t>(session.focused_slot)]
+                   .active)
+                  ? session.focused_slot
+                  : session.FirstActiveSlot();
+        }
+        if (IsValidRemoteAppSlot(resolved)) {
+          auto& slot = session.slots_[static_cast<std::size_t>(resolved)];
+          if (slot.active && slot.left_drag_probe_active &&
+              !slot.local_move_fallback_sent &&
+              (slot.drag_anchor.PressedButtonsMask() & left_bit) != 0 &&
+              (slot.last_move_probe == std::chrono::steady_clock::time_point{} ||
+               now - slot.last_move_probe >= kMoveFallbackProbeInterval)) {
+            slot.last_move_probe = now;
+            probe_slot = resolved;
+            probe_window_id = slot.target_window_id;
+            origin_bounds = slot.left_drag_origin_bounds;
+            should_probe_fallback = (probe_window_id != 0);
+          }
+        }
+      }
+    }
+    if (should_probe_fallback) {
+      const HWND hwnd =
+          reinterpret_cast<HWND>(static_cast<uintptr_t>(probe_window_id));
+      if (DetectWindowsWindowMoveStarted(hwnd, origin_bounds)) {
+        PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
+        {
+          std::lock_guard lock(mutex_);
+          if (const auto it = host_sessions_.find(remote_id);
+              it != host_sessions_.end() && it->second && !it->second->retired &&
+              IsValidRemoteAppSlot(probe_slot)) {
+            auto& slot =
+                it->second->slots_[static_cast<std::size_t>(probe_slot)];
+            if (slot.active && slot.target_window_id == probe_window_id) {
+              slot.drag_anchor.Reset();
+              slot.ResetMoveProbeState();
+              slot.local_move_intercepted = true;
+              slot.local_move_fallback_sent = true;
+            }
+          }
+        }
+        SendHostReply(remote_id,
+                      MakeBeginLocalMoveEvent(probe_window_id, 0, probe_slot));
+        if (out_intercepted_local_move) *out_intercepted_local_move = true;
+        if (out_release_host_left_button) *out_release_host_left_button = true;
+        return false;
+      }
+    }
+  }
+#endif
 
   RemoteAppFrameGeometry current_geometry{};
   RemoteAppScreenPoint screen_pt{};
@@ -2312,6 +2667,18 @@ bool RemoteAppRuntime::MapHostPointerEvent(
         !slot.shared) {
       return false;
     }
+    if (slot.local_move_intercepted) {
+      if (mouse.flag == MouseFlag::left_up) {
+        slot.ResetMoveProbeState();
+        if (out_intercepted_local_move) *out_intercepted_local_move = true;
+        return false;
+      }
+      if (mouse.flag == MouseFlag::move) {
+        if (out_intercepted_local_move) *out_intercepted_local_move = true;
+        return false;
+      }
+      slot.ResetMoveProbeState();
+    }
     {
       std::lock_guard geom_lock(slot.shared->geom_mutex);
       current_geometry = slot.shared->geometry;
@@ -2321,7 +2688,8 @@ bool RemoteAppRuntime::MapHostPointerEvent(
         btn_idx >= 0 ? (1u << static_cast<unsigned>(btn_idx)) : 0u;
     if (btn_bit != 0 && !IsMouseButtonUp(mouse.flag)) {
       mapped = slot.drag_anchor.OnButtonDown(
-          btn_bit, mouse.x, mouse.y, current_geometry, &screen_pt);
+          btn_bit, mouse.x, mouse.y, current_geometry, &screen_pt,
+          /*allow_extrapolation=*/true, vbounds_ptr);
       const auto now = std::chrono::steady_clock::now();
       const bool slot_switched = (session.focused_slot != resolved_slot);
       if (mapped && (slot_switched ||
@@ -2331,11 +2699,16 @@ bool RemoteAppRuntime::MapHostPointerEvent(
         *out_should_activate = true;
       }
     } else if (btn_bit != 0 && IsMouseButtonUp(mouse.flag)) {
-      mapped = slot.drag_anchor.OnButtonUp(btn_bit, mouse.x, mouse.y,
-                                           current_geometry, &screen_pt);
+      if (mouse.flag == MouseFlag::left_up) {
+        slot.ResetMoveProbeState();
+      }
+      mapped = slot.drag_anchor.OnButtonUp(
+          btn_bit, mouse.x, mouse.y, current_geometry, &screen_pt,
+          /*allow_extrapolation=*/true, vbounds_ptr);
     } else {
-      mapped = slot.drag_anchor.OnMove(mouse.x, mouse.y, current_geometry,
-                                       &screen_pt);
+      mapped = slot.drag_anchor.OnMove(
+          mouse.x, mouse.y, current_geometry, &screen_pt,
+          /*allow_extrapolation=*/true, vbounds_ptr);
     }
   }
   if (!mapped) return false;
@@ -2391,9 +2764,12 @@ void RemoteAppRuntime::ResetDragAnchor(const std::string& remote_id, int slot) {
     if (slot < 0) {
       for (auto& s : it->second->slots_) {
         s.drag_anchor.Reset();
+        s.ResetMoveProbeState();
       }
     } else if (IsValidRemoteAppSlot(slot)) {
-      it->second->slots_[static_cast<std::size_t>(slot)].drag_anchor.Reset();
+      auto& s = it->second->slots_[static_cast<std::size_t>(slot)];
+      s.drag_anchor.Reset();
+      s.ResetMoveProbeState();
     }
   }
 }
@@ -2479,6 +2855,12 @@ bool RemoteAppRuntime::RemapCursorStateForController(
   return false;
 }
 
+void RemoteAppRuntime::SetBeginLocalMoveCallback(
+    BeginLocalMoveCallback callback) {
+  std::lock_guard lock(begin_local_move_mutex_);
+  begin_local_move_callback_ = std::move(callback);
+}
+
 void RemoteAppRuntime::NoteHostCapabilities(const std::string& remote_id,
                                             bool multi_app_supported,
                                             int max_slots,
@@ -2512,6 +2894,19 @@ void RemoteAppRuntime::HandleHostMessage(const std::string& remote_id,
 
   auto props = owner_.FindRemoteSession(remote_id);
   if (!props || props->closing_.load()) return;
+
+  if (msg.action == RemoteAppAction::BeginLocalMove) {
+    if (!IsValidRemoteAppSlot(msg.slot) || msg.window_id == 0) return;
+    BeginLocalMoveCallback callback;
+    {
+      std::lock_guard cb_lock(begin_local_move_mutex_);
+      callback = begin_local_move_callback_;
+    }
+    if (callback) {
+      callback(remote_id, msg.slot, msg.window_id);
+    }
+    return;
+  }
 
   std::lock_guard lock(props->remote_app_mutex_);
   auto& state = props->remote_app_;
@@ -2615,7 +3010,8 @@ bool RemoteAppRuntime::SendClientRequest(const std::string& remote_id,
 
   const bool track_loading =
       message.action != RemoteAppAction::ResizeWindow &&
-      message.action != RemoteAppAction::FocusWindow;
+      message.action != RemoteAppAction::FocusWindow &&
+      message.action != RemoteAppAction::MaximizeWindow;
   {
     std::lock_guard lock(props->remote_app_mutex_);
     auto& state = props->remote_app_;
@@ -2664,6 +3060,20 @@ bool RemoteAppRuntime::RestoreWindow(const std::string& remote_id,
   if (window_id == 0) return false;
   return SendClientRequest(remote_id,
                            MakeRestoreWindowRequest(window_id, 0, slot),
+                           /*is_list_request=*/false);
+}
+
+bool RemoteAppRuntime::MaximizeWindow(const std::string& remote_id,
+                                      uint64_t window_id, int slot) {
+  if (!IsValidRemoteAppSlot(slot)) return false;
+  if (window_id == 0) {
+    window_id = GetSnapshot(remote_id)
+                    .slots[static_cast<std::size_t>(slot)]
+                    .window_id;
+  }
+  if (window_id == 0) return false;
+  return SendClientRequest(remote_id,
+                           MakeMaximizeWindowRequest(window_id, 0, slot),
                            /*is_list_request=*/false);
 }
 
@@ -2749,6 +3159,10 @@ RemoteAppSnapshot RemoteAppRuntime::GetSnapshot(
 
 void RemoteAppRuntime::Shutdown() {
   shutting_down_.store(true, std::memory_order_release);
+  {
+    std::lock_guard cb_lock(begin_local_move_mutex_);
+    begin_local_move_callback_ = {};
+  }
   std::vector<
       std::pair<std::unique_ptr<ScreenCapturer>, std::shared_ptr<CaptureShared>>>
       to_destroy;

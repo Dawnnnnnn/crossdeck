@@ -152,6 +152,7 @@ void GuiRuntime::InitializeViewerPreferences(RemoteSession& session, std::string
     const bool local_hdr10_decode =
         caps_ok && (caps.hevc_10bit_hw_decode || caps.av1_10bit_hw_decode);
     std::lock_guard lock(session.video_settings_mutex_);
+    session.host_supports_extended_video_quality_ = false;
     session.local_hevc_444_decode_supported_ = local_444_decode;
     session.local_hdr10_decode_supported_ = local_hdr10_decode;
     session.true_color_444_requested_ =
@@ -173,6 +174,10 @@ void GuiRuntime::InitializeViewerPreferences(RemoteSession& session, std::string
     session.hdr_10bit_switched_from_444_ = false;
     session.hdr_10bit_reason_.clear();
     session.receiving_hdr_10bit_frame_.store(false, std::memory_order_relaxed);
+  }
+  {
+    std::lock_guard lock(session.unlock_.mutex);
+    session.ResetUnlockStateLocked();
   }
   {
     std::lock_guard lock(session.display_resolution_mutex_);

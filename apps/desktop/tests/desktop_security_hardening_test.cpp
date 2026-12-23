@@ -816,14 +816,35 @@ bool TestRemoteAppRuntimeSecurityPolicy() {
   const auto list_req = MakeListWindowsRequest(1, 0);
   const auto select_req = MakeSelectWindowRequest(101, 2, 0);
   const auto close_req = MakeCloseWindowRequest(101, 3, 0);
+  const auto maximize_req = MakeMaximizeWindowRequest(101, 10, 0);
+  const auto restore_req = MakeRestoreWindowRequest(101, 11, 0);
+  const auto local_move_event = MakeBeginLocalMoveEvent(101, 12, 0);
   const auto exit_req = MakeExitRemoteAppRequest(4, 0);
 
   // 1. Authorized interactive user-session controller is allowed.
   ok &= Expect(EvaluateRemoteAppPolicy(base, list_req).allowed &&
                    EvaluateRemoteAppPolicy(base, select_req).allowed &&
                    EvaluateRemoteAppPolicy(base, close_req).allowed &&
+                   EvaluateRemoteAppPolicy(base, maximize_req).allowed &&
+                   EvaluateRemoteAppPolicy(base, restore_req).allowed &&
                    EvaluateRemoteAppPolicy(base, exit_req).allowed,
                "authorized interactive controller must be allowed RemoteApp actions");
+
+  // 1b. Host-only BeginLocalMove event must be rejected if received from a controller,
+  // and MaximizeWindow requires a non-zero window_id and active unlocked session.
+  {
+    const auto d_move = EvaluateRemoteAppPolicy(base, local_move_event);
+    ok &= Expect(!d_move.allowed && d_move.reason == "invalid_action",
+                 "controller-originated BeginLocalMove must be rejected");
+    auto zero_max = MakeMaximizeWindowRequest(0, 13, 0);
+    const auto d_zero = EvaluateRemoteAppPolicy(base, zero_max);
+    ok &= Expect(!d_zero.allowed && d_zero.reason == "invalid_window_id",
+                 "MaximizeWindow with window_id == 0 must be rejected");
+    auto locked = base;
+    locked.screen_locked = true;
+    ok &= Expect(!EvaluateRemoteAppPolicy(locked, maximize_req).allowed,
+                 "screen lock must deny MaximizeWindow");
+  }
 
   // 2. Unauthorized controller is rejected silently (no error oracle).
   {
@@ -916,9 +937,11 @@ bool TestRemoteAppRuntimeSecurityPolicy() {
     ok &= Expect(!d.allowed && d.reason == "invalid_window_id",
                  "window_id == 0 must be rejected for select_window");
 
-    auto bad_slot = MakeSelectWindowRequest(101, 6, 1);
-    ok &= Expect(!EvaluateRemoteAppPolicy(base, bad_slot).allowed,
-                 "non-zero Phase 1 slot must be rejected");
+    auto bad_slot = MakeSelectWindowRequest(101, 6, kMaxRemoteAppSlots);
+    auto neg_slot = MakeSelectWindowRequest(101, 7, -1);
+    ok &= Expect(!EvaluateRemoteAppPolicy(base, bad_slot).allowed &&
+                     !EvaluateRemoteAppPolicy(base, neg_slot).allowed,
+                 "out-of-range RemoteApp slot must be rejected");
 
     auto bad_ver = select_req;
     bad_ver.version = 99;

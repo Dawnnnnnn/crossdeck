@@ -306,6 +306,32 @@ struct RemoteSession {
   bool p2p_mode_ = true;
   std::atomic<bool> remember_password_{false};
   unlock::Viewer unlock_;
+  // Guarded by unlock_.mutex; mirrored from host offer/result for UI consumers.
+  std::string unlock_default_mode_ = unlock::kPasswordMode;
+  bool unlock_password_supported_ = true;
+  bool unlock_pin_supported_ = false;
+  uint64_t unlock_cooldown_remaining_ms_ = 0;
+  std::string unlock_result_reason_;
+  std::string unlock_submitted_mode_ = unlock::kPasswordMode;
+  void ResetUnlockStateLocked() {
+    unlock_.to_save.reset();
+    unlock_.expected_nonce.clear();
+    unlock_.offer = {};
+    unlock_.saved.reset();
+    unlock_.notice.clear();
+    unlock_.result_reason.clear();
+    unlock_.submitted_blank = false;
+    unlock_.submitted_mode = unlock::kPasswordMode;
+    unlock_.cooldown_remaining_ms = 0;
+    unlock_.cooldown_received_at = {};
+    unlock_.step = unlock::Step::idle;
+    unlock_default_mode_ = unlock::kPasswordMode;
+    unlock_password_supported_ = true;
+    unlock_pin_supported_ = false;
+    unlock_cooldown_remaining_ms_ = 0;
+    unlock_result_reason_.clear();
+    unlock_submitted_mode_ = unlock::kPasswordMode;
+  }
   bool CanPromptForSessionUnlock() const {
     return remember_password_ && stream_window_open_ && !view_only_ && !wall_managed_ && !closing_;
   }
@@ -407,6 +433,7 @@ struct RemoteSession {
   // come from the user's video settings menu.
   uint32_t initial_video_settings_request_ = 0;
   bool video_settings_supported_ = false;
+  bool host_supports_extended_video_quality_ = false;
   VideoSettings applied_video_settings_ = kDefaultVideoSettings;
   bool video_settings_pending_ = false;
   bool video_settings_failed_ = false;
@@ -414,11 +441,20 @@ struct RemoteSession {
   uint64_t video_settings_request_tick_ = 0;
   bool remote_hevc_444_encode_supported_ = false;
   bool local_hevc_444_decode_supported_ = false;
-  bool true_color_444_requested_ = false;
+  bool true_color_444_requested_ = true;
   bool true_color_444_active_ = false;
   bool true_color_444_fallback_ = false;
   bool true_color_444_save_failed_ = false;
   bool true_color_444_switched_from_hdr_ = false;
+  // Caller holds video_settings_mutex_.
+  int ClampVideoQualityLocked(int quality) const {
+    const int bounded =
+        quality < kMinVideoQuality
+            ? kMinVideoQuality
+            : (quality > kMaxVideoQuality ? kMaxVideoQuality : quality);
+    return static_cast<int>(ClampVideoQualityForHost(
+        static_cast<uint8_t>(bounded), host_supports_extended_video_quality_));
+  }
   bool remote_hdr10_encode_supported_ = false;
   bool local_hdr10_decode_supported_ = false;
   bool remote_host_display_hdr_active_ = false;
