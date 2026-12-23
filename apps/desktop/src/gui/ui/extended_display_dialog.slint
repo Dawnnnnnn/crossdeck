@@ -138,6 +138,11 @@ export component ExtendedDisplayConnectDialog inherits Rectangle {
             // Reserve a fixed horizontal scrollbar gutter derived strictly from popup.width
             // so body.width never depends on vertical scrollbar visibility (avoiding binding cycles).
             private property <length> fixed-body-width: max(0px, self.width - 48px);
+            // Derive the 3:2 resolution / DPI column widths strictly from fixed-body-width
+            // so DisplayRuleSelect (which inherits GroupFilter's fixed width) fills each
+            // column without specifying both width and min-width or forming a layout cycle.
+            private property <length> res-col-width: max(0px, (self.fixed-body-width - 10px) * 3 / 5);
+            private property <length> dpi-col-width: max(0px, self.fixed-body-width - 10px - self.res-col-width);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             width: min(parent.width - 32px, 476px);
@@ -350,17 +355,18 @@ export component ExtendedDisplayConnectDialog inherits Rectangle {
                             HorizontalLayout {
                                 spacing: 10px;
                                 VerticalLayout {
-                                    horizontal-stretch: 3;
+                                    width: popup.res-col-width;
                                     spacing: 5px;
                                     Text {
+                                        min-width: 0px;
                                         text: root.resolution-label;
                                         font-size: 12px;
                                         font-weight: 600;
                                         color: WorkbenchStyle.text;
+                                        overflow: elide;
                                     }
                                     DisplayRuleSelect {
-                                        min-width: 0px;
-                                        width: parent.width;
+                                        width: popup.res-col-width;
                                         popup-min-width: 196px;
                                         model: root.resolution-options;
                                         auto-select: false;
@@ -376,17 +382,18 @@ export component ExtendedDisplayConnectDialog inherits Rectangle {
                                     }
                                 }
                                 VerticalLayout {
-                                    horizontal-stretch: 2;
+                                    width: popup.dpi-col-width;
                                     spacing: 5px;
                                     Text {
+                                        min-width: 0px;
                                         text: root.dpi-label;
                                         font-size: 12px;
                                         font-weight: 600;
                                         color: WorkbenchStyle.text;
+                                        overflow: elide;
                                     }
                                     DisplayRuleSelect {
-                                        min-width: 0px;
-                                        width: parent.width;
+                                        width: popup.dpi-col-width;
                                         popup-min-width: 120px;
                                         model: root.dpi-options;
                                         current-index <=> root.dpi-index;
