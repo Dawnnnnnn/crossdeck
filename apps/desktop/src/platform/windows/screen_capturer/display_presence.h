@@ -7,10 +7,15 @@
 #ifndef CROSSDESK_DISPLAY_PRESENCE_H_
 #define CROSSDESK_DISPLAY_PRESENCE_H_
 
+// clang-format off
 #include <Windows.h>
+#include <SetupAPI.h>
+// clang-format on
 
 #include <algorithm>
 #include <cstddef>
+#include <cwchar>
+#include <string>
 #include <vector>
 
 #include "../virtual_display/usbmmidd_policy.h"
@@ -118,6 +123,57 @@ inline bool HasDisplayTargetIdentity(
           !ContainsCaseInsensitive(target.monitorDevicePath, L"Default_Monitor"));
 }
 
+inline bool IsCrossDeckVdaAdapterInterface(const wchar_t* adapter_device_path) {
+  if (adapter_device_path == nullptr || adapter_device_path[0] == L'\0') {
+    return false;
+  }
+  const std::wstring path(adapter_device_path);
+  if (IsCrossDeckVdaAdapterDevicePath(path)) return true;
+
+  // Root-enumerated devices created via DICD_GENERATE_ID have an interface path
+  // like "\\?\ROOT#DISPLAY#0001#{...}". Resolve SPDRP_HARDWAREID via SetupAPI
+  // so CrossDeckVda ("Root\CrossDeck\VDA") is identified reliably.
+  HDEVINFO set = SetupDiCreateDeviceInfoList(nullptr, nullptr);
+  if (set == INVALID_HANDLE_VALUE) return false;
+  SP_DEVICE_INTERFACE_DATA iface{};
+  iface.cbSize = sizeof(iface);
+  SP_DEVINFO_DATA device{};
+  device.cbSize = sizeof(device);
+  std::vector<std::wstring> hardware_ids;
+  if (SetupDiOpenDeviceInterfaceW(set, adapter_device_path, 0, &iface)) {
+    DWORD needed = 0;
+    SetupDiGetDeviceInterfaceDetailW(set, &iface, nullptr, 0, &needed, nullptr);
+    if (needed >= sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) {
+      std::vector<BYTE> buffer(needed, 0);
+      SP_DEVICE_INTERFACE_DETAIL_DATA_W* detail =
+          reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(buffer.data());
+      detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+      if (SetupDiGetDeviceInterfaceDetailW(set, &iface, detail, needed, nullptr,
+                                           &device)) {
+        DWORD hwid_bytes = 0;
+        SetupDiGetDeviceRegistryPropertyW(set, &device, SPDRP_HARDWAREID,
+                                          nullptr, nullptr, 0, &hwid_bytes);
+        if (hwid_bytes >= sizeof(wchar_t)) {
+          std::vector<wchar_t> hwid_buf(hwid_bytes / sizeof(wchar_t) + 2u,
+                                        L'\0');
+          if (SetupDiGetDeviceRegistryPropertyW(
+                  set, &device, SPDRP_HARDWAREID, nullptr,
+                  reinterpret_cast<BYTE*>(hwid_buf.data()),
+                  static_cast<DWORD>(hwid_buf.size() * sizeof(wchar_t)),
+                  nullptr)) {
+            for (const wchar_t* id = hwid_buf.data(); *id != L'\0';
+                 id += std::wcslen(id) + 1u) {
+              hardware_ids.emplace_back(id);
+            }
+          }
+        }
+      }
+    }
+  }
+  SetupDiDestroyDeviceInfoList(set);
+  return IsCrossDeckVdaTargetByPathOrHardwareIds(path, hardware_ids);
+}
+
 inline DisplayPresenceProbe ProbeDisplayPresence() {
   DisplayPresenceProbe probe;
   // The buffer size can change between the two calls during a topology
@@ -156,7 +212,7 @@ inline DisplayPresenceProbe ProbeDisplayPresence() {
         adapter_name.header.size = sizeof(adapter_name);
         adapter_name.header.adapterId = info.adapterId;
         if (DisplayConfigGetDeviceInfo(&adapter_name.header) == ERROR_SUCCESS &&
-            IsCrossDeckVdaAdapterDevicePath(adapter_name.adapterDevicePath)) {
+            IsCrossDeckVdaAdapterInterface(adapter_name.adapterDevicePath)) {
           is_vda_target = true;
           ++probe.embedded_or_virtual_targets;
         }

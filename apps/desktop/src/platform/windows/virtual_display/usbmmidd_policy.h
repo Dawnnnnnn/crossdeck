@@ -105,6 +105,34 @@ inline bool IsCrossDeckVdaAdapterDevicePath(const std::wstring& adapter_path) {
          ContainsCaseInsensitive(adapter_path, kCrossDeckVdaPolicyHardwareId);
 }
 
+inline bool EqualsCaseInsensitive(const std::wstring& a,
+                                  const std::wstring& b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (std::towlower(a[i]) != std::towlower(b[i])) return false;
+  }
+  return true;
+}
+
+inline bool MatchesCrossDeckVdaHardwareIds(
+    const std::vector<std::wstring>& hardware_ids) {
+  const std::wstring expected(kCrossDeckVdaPolicyHardwareId);
+  for (const auto& id : hardware_ids) {
+    if (EqualsCaseInsensitive(id, expected)) return true;
+  }
+  return false;
+}
+
+// DICD_GENERATE_ID assigns root-enumerated display adapters an instance path
+// like "\\?\ROOT#DISPLAY#0001#{...}" that does NOT contain "ROOT#CROSSDECK#VDA".
+// Always combine fast path matching with SetupAPI SPDRP_HARDWAREID verification.
+inline bool IsCrossDeckVdaTargetByPathOrHardwareIds(
+    const std::wstring& adapter_path,
+    const std::vector<std::wstring>& hardware_ids) {
+  return IsCrossDeckVdaAdapterDevicePath(adapter_path) ||
+         MatchesCrossDeckVdaHardwareIds(hardware_ids);
+}
+
 inline bool IsCrossDeckVdaAdapter(const std::wstring& device_string,
                                   const std::wstring& device_id) {
   return ContainsCaseInsensitive(device_string,

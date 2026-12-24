@@ -196,6 +196,28 @@ bool TestPredicateIsolation() {
   ok &= Expect(IsManagedVirtualDisplayAdapter(vda_desc, vda_id),
                "IsManagedVirtualDisplayAdapter must match CrossDeckVda");
 
+  // Real Windows DICD_GENERATE_ID root-enumerated display path uses
+  // "\\?\ROOT#DISPLAY#0001#{...}" (without ROOT#CROSSDECK#VDA in the path);
+  // SPDRP_HARDWAREID resolution MUST still identify CrossDeckVda cleanly and
+  // reject usbmmidd / physical GPUs sharing the same path pattern.
+  const std::wstring root_display_path =
+      L"\\\\?\\ROOT#DISPLAY#0001#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+  ok &= Expect(!IsCrossDeckVdaAdapterDevicePath(root_display_path),
+               "DICD_GENERATE_ID ROOT#DISPLAY path alone must not match path token");
+  ok &= Expect(IsCrossDeckVdaTargetByPathOrHardwareIds(
+                   root_display_path, {L"Root\\CrossDeck\\VDA"}),
+               "ROOT#DISPLAY path with SPDRP_HARDWAREID Root\\CrossDeck\\VDA "
+               "must identify CrossDeckVda");
+  ok &= Expect(IsCrossDeckVdaTargetByPathOrHardwareIds(
+                   root_display_path, {L"root\\crossdeck\\vda"}),
+               "SPDRP_HARDWAREID matching must be case-insensitive");
+  ok &= Expect(!IsCrossDeckVdaTargetByPathOrHardwareIds(
+                   root_display_path, {L"usbmmidd"}),
+               "ROOT#DISPLAY path with usbmmidd hardware ID must NOT match VDA");
+  ok &= Expect(!IsCrossDeckVdaTargetByPathOrHardwareIds(
+                   root_display_path, {L"PCI\\VEN_10DE&DEV_2684"}),
+               "physical GPU hardware ID must NOT match CrossDeckVda");
+
   // Amyuni usbmmidd MUST match IsUsbmmiddAdapter &
   // IsManagedVirtualDisplayAdapter, and MUST NEVER match IsCrossDeckVdaAdapter.
   const std::wstring usb_desc = L"USB Mobile Monitor Virtual Display";
@@ -532,6 +554,33 @@ bool TestSourceContracts() {
                "pkg.ps1 must verify x64 PE machine header on CrossDeckVda.dll");
   ok &= Expect(pkg_src.find("Get-AuthenticodeSignature") != std::string::npos,
                "pkg.ps1 must validate Authenticode signature on CrossDeckVda");
+
+  // 7. Verify display_presence.h resolves SPDRP_HARDWAREID via SetupAPI (never
+  // relying on adapterDevicePath string alone) and privacy_ddcci_win.h filters
+  // both virtual drivers via IsManagedVirtualDisplay*.
+  const std::string presence_src = ReadText(
+      root /
+      "apps/desktop/src/platform/windows/screen_capturer/display_presence.h");
+  ok &= Expect(presence_src.find("SetupDiOpenDeviceInterfaceW") !=
+                       std::string::npos &&
+                   presence_src.find("SPDRP_HARDWAREID") != std::string::npos &&
+                   presence_src.find("IsCrossDeckVdaTargetByPathOrHardwareIds") !=
+                       std::string::npos,
+               "display_presence.h must verify SPDRP_HARDWAREID via SetupAPI "
+               "for ROOT#DISPLAY#000X paths");
+
+  const std::string ddcci_src = ReadText(
+      root / "apps/desktop/src/platform/windows/privacy/privacy_ddcci_win.h");
+  ok &= Expect(ddcci_src.find("IsManagedVirtualDisplayTarget") !=
+                       std::string::npos &&
+                   ddcci_src.find("IsManagedVirtualDisplayDevice") !=
+                       std::string::npos,
+               "privacy_ddcci_win.h must use IsManagedVirtualDisplay*");
+  ok &= Expect(ddcci_src.find("IsUsbmmiddDisplayTarget") ==
+                       std::string::npos &&
+                   ddcci_src.find("IsUsbmmiddDisplayDevice") ==
+                       std::string::npos,
+               "privacy_ddcci_win.h must not leave usbmmidd-only virtual filters");
 
   return ok;
 }

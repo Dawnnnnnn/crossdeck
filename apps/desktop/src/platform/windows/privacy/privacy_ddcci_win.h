@@ -359,9 +359,10 @@ inline bool QueryActiveDisplayTopology(std::vector<DeviceTopologyInfo>& out) {
 
     const std::wstring gdi_name(source_name.viewGdiDeviceName);
     const uint32_t tech = static_cast<uint32_t>(path.targetInfo.outputTechnology);
-    const bool is_virtual_target = IsUsbmmiddDisplayTarget(path.targetInfo) ||
-                                   IsUsbmmiddDisplayDevice(gdi_name) ||
-                                   IsVirtualDisplayOutputTechnology(tech);
+    const bool is_virtual_target =
+        IsManagedVirtualDisplayTarget(path.targetInfo) ||
+        IsManagedVirtualDisplayDevice(gdi_name) ||
+        IsVirtualDisplayOutputTechnology(tech);
     const bool is_embedded = IsEmbeddedDisplayOutputTechnology(tech);
 
     auto found = std::find_if(out.begin(), out.end(),
@@ -437,7 +438,7 @@ inline bool PowerOnAllActiveExternalMonitors() {
   bool any_attempted = false;
   bool all_ok = true;
   for (const auto& mon : monitors) {
-    if (IsUsbmmiddDisplayDevice(mon.device_name)) continue;
+    if (IsManagedVirtualDisplayDevice(mon.device_name)) continue;
     if (have_topology) {
       const auto it = std::find_if(topology.begin(), topology.end(),
                                    [&](const DeviceTopologyInfo& entry) {
@@ -569,7 +570,7 @@ class WindowsDdcDisplayOff {
       DdcMonitorCandidate candidate;
       candidate.device_name = WideToUtf8Compact(mon.device_name.c_str());
 
-      if (IsUsbmmiddDisplayDevice(mon.device_name)) {
+      if (IsManagedVirtualDisplayDevice(mon.device_name)) {
         candidate.is_virtual = true;
         candidates.push_back(std::move(candidate));
         continue;
