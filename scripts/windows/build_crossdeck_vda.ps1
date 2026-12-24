@@ -487,8 +487,8 @@ try {
 
   # Stamp INF
   Copy-Item -LiteralPath (Join-Path $driverSrcDir "CrossDeckVda.inf") -Destination $infPath -Force
-  Write-Host "Stamping CrossDeckVda.inf (-a amd64 -k 2.25 -v $driverVersion -d $driverDateUtc)..."
-  & $stampinf -f $infPath -a amd64 -k 2.25 -v $driverVersion -d $driverDateUtc
+  Write-Host "Stamping CrossDeckVda.inf (-a amd64 -u 2.25.0 -v $driverVersion -d $driverDateUtc)..."
+  & $stampinf -f $infPath -a amd64 -u 2.25.0 -v $driverVersion -d $driverDateUtc
   if ($LASTEXITCODE -ne 0) {
     throw "stampinf.exe failed (exit code $LASTEXITCODE)"
   }
