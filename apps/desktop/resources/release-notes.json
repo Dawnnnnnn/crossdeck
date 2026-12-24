@@ -1,6 +1,10 @@
 {
   "zh-CN": [
-    "1.7.13-35 更新内容",
+    "1.7.13-36 更新内容",
+    "重构 Windows 隐私屏并彻底根治「关闭显示器模式」30 FPS 死锁：外接支持 DDC/CI 的物理显示器优先采用零拓扑硬件真熄屏（原生 60/120/144+ Hz、DXGI GPU 零拷贝、4:4:4 与 HDR 全保留，多屏零错乱且断电零变砖）；彻底移除高危进程注入遮罩并取消持久化改写显示配置库；同步修复固定相位帧率节拍（消除 2–4ms 抖动导致的 60→30fps 锯齿）、WGC 零二次拷贝与 3 槽帧池、BT.709 满色阶 CPU 转换与帧率准入 30fps 悬崖。",
+    "重构 macOS 隐私屏并彻底修复关闭隐私屏后帧率暴跌至 0–1 FPS 的问题：默认升级为零拓扑硬件熄屏（内置屏硬件背光归零 + 外接屏硬件 LUT Gamma 归零 + 防窥遮罩 + 崩溃守护进程自动恢复），原生 60/120fps 零中断；同步修复 ScreenCaptureKit 跨显示器复用旧流停帧、健康检查失明、缓冲池饥饿、恢复唤醒与跨模块互斥。",
+    "全面修复 macOS Retina 全屏远控 Windows 1080p 画面模糊并新增锐化与缩放模式设置：Metal 渲染全程保持 2× 物理像素单次缩放（杜绝非直出时被系统双线性硬拉），升级为完整 9-tap Catmull-Rom、UV 色度高阶上采样及修复白/黑底归零的有界桌面文字锐化；优化画质优先模式 NVENC 桌面码控（下调运动 QP 并在 1 秒内无损收敛静止文字）与 VideoToolbox AV1/H.264 色彩；远程菜单新增实时生效的「缩放锐化（标准 / 文字增强 / 关闭）」与「画面缩放（自适应 / 整数倍 / 原始 1:1）」。",
+    "1.7.13-35 历史更新",
     "根治 Windows NVIDIA 隐私屏 2K 场景下帧率锁死 30 FPS 及高带宽自我限帧问题：新增安全 WGC-WARP 60fps 隐私屏采集路径，消除采集不支持 4:4:4 时的伪 4:4:4 膨胀并支持动态色度自洽；移除 GDI 兜底冗余全帧拷贝，同时解耦 QoS 帧率预算与用户画质码率上限并解除无条件 30fps delta_fps 封顶。",
     "虚拟拓展屏新增枚举本机支持的全部显示分辨率（支持 macOS / Windows / Linux，含 MBP 3456×2234 / 2056×1328 等）：协议与驱动上限扩展至 4096×4096（兼容旧版被控端自动等比收口），为高分屏提供原生点对点分辨率与智能 DPI 缩放联动以消除缩放模糊，并修复 Windows 虚拟屏热切非标分辨率的重插刷新保护。",
     "1.7.13-34 历史更新",
@@ -134,7 +138,11 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-35",
+    "What’s New in 1.7.13-36",
+    "Rebuilt Windows Privacy Screen and eliminated the 30 FPS lock in Display-Off mode: external DDC/CI-capable monitors now prefer zero-topology hardware power-off (preserving native 60/120/144+ Hz, DXGI GPU zero-copy, 4:4:4, HDR, and multi-monitor layouts without bricking on crashes); removed process-injection overlay paths and persistent CCD database writes; fixed anchored frame pacing to stop 60→30fps sawtooth drops, added zero-copy WGC pooling with 3-buffer queues, BT.709 Full Range CPU conversion, and removed the 30fps admission cliff.",
+    "Rebuilt macOS Privacy Screen and fixed the 0–1 FPS collapse after disabling privacy mode: default Display-Off now uses zero-topology hardware blackout (native backlight zeroing + hardware LUT Gamma blackout + excluded privacy overlay + crash-safe guard process) keeping native 60/120fps uninterrupted; fixed ScreenCaptureKit cross-display stream reuse stalls, blind health checks, IOSurface pool starvation, wake recovery, and cross-module mutexes.",
+    "Fixed blurry 1080p Windows streaming on macOS Retina fullscreen and added sharpening & scaling controls: Metal now renders at full 2× physical pixels even outside DirectScanout (eliminating WindowServer bilinear stretching), upgraded to full 9-tap Catmull-Rom, high-order UV chroma upsampling, and bounded desktop text sharpening that works on pure white/black backgrounds; tuned MaintainResolution NVENC motion QP and sub-1s lossless static text convergence plus VideoToolbox AV1/H.264 colorimetry; added live \"Scaling Sharpness (Standard / Text Enhance / Off)\" and \"Display Scaling (Fit / Integer / Original 1:1)\" controls.",
+    "Earlier in 1.7.13-35",
     "Resolved 30 FPS lock on Windows NVIDIA privacy display at 2K and high-bandwidth self-throttling: added a safe WGC-WARP 60fps privacy-display capture path, eliminated pseudo-4:4:4 bloat when capture does not support 4:4:4 with dynamic chroma resynchronization, removed redundant full-frame copies in GDI fallback, decoupled QoS frame-rate budgeting from the user quality bitrate cap, and removed the unconditional 30fps delta_fps ceiling.",
     "Virtual Extended Display now enumerates all display resolutions supported by the local screen (macOS / Windows / Linux, including MBP 3456×2234 and 2056×1328): raised protocol and driver limits to 4096×4096 (with automatic aspect-preserving clamping for older hosts), paired native 1:1 pixel resolution with smart DPI scaling on HiDPI screens to eliminate blurry scaling, and fixed Windows virtual display replug protection when hot-switching non-standard resolutions.",
     "Earlier in 1.7.13-34",
@@ -268,7 +276,11 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-35 更新內容",
+    "1.7.13-36 更新內容",
+    "重構 Windows 隱私屏並根治「關閉顯示器模式」30 FPS 鎖幀：支援 DDC/CI 的外接顯示器優先採用零拓撲硬體真熄屏（完整保留原生高刷、DXGI GPU 零拷貝、4:4:4 與 HDR，多螢幕零錯亂且斷電零變磚）；徹底移除高風險程序注入遮罩並停止持久化改寫顯示資料庫；同步修復固定相位節拍鋸齒丟幀、WGC 零二次拷貝、BT.709 轉換與 30fps 准入懸崖。",
+    "重構 macOS 隱私屏並徹底修復關閉隱私屏後幀率驟降至 0–1 FPS：預設升級為零拓撲硬體熄屏（內建螢幕背光歸零 + 外接螢幕硬體 LUT 歸零 + 防窺遮罩 + 崩潰自動恢復守護），原生 60/120fps 零中斷；同步修復 ScreenCaptureKit 跨螢幕復用舊串流停幀、健康檢查失效與緩衝池飢餓。",
+    "徹底修復 macOS Retina 全螢幕遠控 Windows 1080p 畫面模糊並新增銳化與縮放模式：Metal 全程保持 2× 實體像素單次縮放，升級 9-tap Catmull-Rom、UV 色度高階上採樣與白/黑底有效之有界文字銳化；最佳化畫質優先桌面碼控（1 秒內靜止文字收斂）與 VideoToolbox 色彩；遠端選單新增即時切換的縮放銳化與畫面縮放模式。",
+    "1.7.13-35 歷史更新",
     "根治 Windows NVIDIA 隱私螢幕 2K 場景下幀率鎖死 30 FPS 及高頻寬自我限幀問題：新增安全 WGC-WARP 60fps 隱私螢幕擷取路徑，消除擷取不支援 4:4:4 時的偽 4:4:4 膨脹並支援動態色度自洽；移除 GDI 備援冗餘全幀拷貝，同時解耦 QoS 幀率預算與使用者畫質位元率上限並解除無條件 30fps delta_fps 封頂。",
     "虛擬延伸螢幕新增列舉本機支援的全部顯示解析度（支援 macOS / Windows / Linux，含 MBP 3456×2234 / 2056×1328 等）：協定與驅動上限擴展至 4096×4096（相容舊版被控端自動等比收口），為高分屏提供原生點對點解析度與智慧 DPI 縮放聯動以消除縮放模糊，並修復 Windows 虛擬螢幕熱切非標解析度的重插重新整理保護。",
     "1.7.13-34 歷史更新",
@@ -402,7 +414,11 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-35",
+    "Что нового в версии 1.7.13-36",
+    "Переработан экран приватности Windows и устранена блокировка 30 FPS в режиме отключения дисплея: внешние мониторы с DDC/CI теперь используют аппаратное отключение питания без смены топологии (сохраняя 60/120/144+ Гц, DXGI GPU zero-copy, 4:4:4 и HDR); удалена инъекция процессов и запись в постоянную базу дисплеев; исправлен пилообразный сброс 60→30 FPS, двойное копирование WGC, цветопередача BT.709 и порог 30 FPS.",
+    "Переработан экран приватности macOS и исправлено падение FPS до 0–1 после выключения: по умолчанию применяется аппаратное затемнение без смены топологии (подсветка + аппаратная LUT-гамма + защитная маска + сторожевой процесс восстановления); исправлено зависание ScreenCaptureKit при смене дисплея, слепая проверка здоровья и нехватка буферов.",
+    "Устранена размытость Windows 1080p на полноэкранном macOS Retina и добавлены настройки резкости и масштаба: Metal всегда рендерит в 2× физических пикселях с 9-tap Catmull-Rom, качественным апскейлом UV и ограниченной резкостью текста на белом/чёрном фоне; улучшен контроль QP в NVENC и цветопередача VideoToolbox; добавлены режимы резкости и масштабирования (Вписать / Целочисленный / 1:1).",
+    "Ранее в 1.7.13-35",
     "Устранена блокировка на 30 FPS в 2K с экраном приватности NVIDIA на Windows и самоограничение частоты кадров при высокой пропускной способности: добавлен безопасный путь захвата WGC-WARP 60fps для экрана приватности, устранено раздувание псевдо-4:4:4 при отсутствии поддержки 4:4:4 в захвате с динамической синхронизацией цветности, убрано избыточное полнокадровое копирование в резервном GDI, а бюджет FPS QoS отвязан от пользовательского лимита битрейта со снятием безусловного потолка 30fps для delta_fps.",
     "Виртуальный расширенный дисплей теперь перечисляет все поддерживаемые локальным экраном разрешения (macOS / Windows / Linux, включая MBP 3456×2234 и 2056×1328): лимит протокола и драйвера увеличен до 4096×4096 (с автоматическим пропорциональным ограничением для старых хостов), для HiDPI-экранов добавлена связка нативного разрешения 1:1 и умного масштабирования DPI для устранения размытия, а также исправлена защита переподключения виртуального дисплея Windows при горячем переключении нестандартных разрешений.",
     "Ранее в 1.7.13-34",
@@ -536,6 +552,10 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-36 の更新内容",
+    "Windows プライバシー画面を刷新し「ディスプレイ消灯モード」の 30 FPS 固定を根本解決：DDC/CI 対応モニターはトポロジ変更なしのハードウェア電源オフを優先（60/120/144+Hz・DXGI ゼロコピー・4:4:4・HDR を維持）；プロセス注入や永続ディスプレイ DB 書き換えを廃止し、フレーム間隔ジッターによる 30fps 落ち・WGC 二重コピー・BT.709 変換と 30fps 制限崖を修正しました。",
+    "macOS プライバシー画面を刷新し解除後に 0〜1 FPS へ急落する問題を修正：デフォルトでトポロジ非変更のハードウェア消灯（バックライト 0＋ハードウェア LUT ガンマ 0＋保護オーバーレイ＋クラッシュ自動復旧）を採用し 60/120fps を維持；ScreenCaptureKit の異ディスプレイ再利用停止・ヘルスチェック不感・バッファ枯渇を修正しました。",
+    "macOS Retina フルスクリーンでの Windows 1080p ぼやけを解消し鮮鋭化・スケーリング設定を追加：Metal で常に 2× 物理ピクセルの 9-tap Catmull-Rom＋高次 UV 補間＋白黒背景でも効く文字シャープ化を実行；画質優先 NVENC 制御（1 秒以内の静止文字収束）と VideoToolbox 色空間を改善し、鮮鋭化とスケールモード（フィット／整数倍／1:1）をメニューに追加しました。",
     "1.7.13-35 の更新内容",
     "Windows NVIDIA プライバシー画面の 2K 環境で 30 FPS に固定される問題および高帯域時の自己フレームレート制限を根本修正しました。安全な WGC-WARP 60fps プライバシー画面キャプチャ経路を追加し、キャプチャ側が 4:4:4 非対応時の疑似 4:4:4 肥大化を解消して動的クロマ再同期に対応しました。あわせて GDI フォールバック時の冗長な全フレームコピーを排除し、QoS のフレームレート予算と画質ビットレート上限を分離して無条件の 30fps delta_fps 上限を解除しました。",
     "仮想拡張ディスプレイでローカル画面がサポートする全解像度の列挙に対応しました（macOS / Windows / Linux 対応、MBP の 3456×2234 / 2056×1328 等を含む）。プロトコルおよびドライバーの上限を 4096×4096 に拡張し（旧版ホスト接続時は自動で縦横比を維持して収束）、高解像度画面向けにネイティブ 1:1 解像度とスマート DPI スケーリング連携を提供してぼやけを解消するとともに、Windows 仮想ディスプレイで非標準解像度をホット切替する際の再接続保護を修正しました。",
@@ -670,7 +690,11 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-35 업데이트 내용",
+    "1.7.13-36 업데이트 내용",
+    "Windows 프라이버시 화면을 재설계하고 '모니터 끄기 모드'의 30 FPS 고정을 근본 해결했습니다: DDC/CI 지원 모니터는 토폴로지 변경 없는 하드웨어 전원 차단을 우선 적용(60/120/144+Hz, DXGI 제로카피, 4:4:4, HDR 유지)하며 프로세스 주입 및 영구 디스플레이 DB 쓰기를 제거하고 30fps 톱니 드롭·WGC 중복 복사·BT.709 변환 및 30fps 절벽을 수정했습니다.",
+    "macOS 프라이버시 화면을 재설계하고 해제 후 0–1 FPS로 급락하는 버그를 해결했습니다: 기본값을 무토폴로지 하드웨어 소등(백라이트 0 + 하드웨어 LUT 감마 0 + 보호 오버레이 + 크래시 자동 복구)으로 전환하고, ScreenCaptureKit 디스플레이 전환 재사용 멈춤·헬스체크 누락·버퍼 고갈을 수정했습니다.",
+    "macOS Retina 전체 화면에서 Windows 1080p 흐림 문제를 해결하고 선명도/배율 옵션을 추가했습니다: Metal이 항상 2× 물리 픽셀에서 9-tap Catmull-Rom, 고차 UV 업샘플링, 흰색/검은색 배경에서도 동작하는 텍스트 샤프닝을 수행하며, NVENC 화질 우선 QP·1초 내 정지 텍스트 수렴 및 VideoToolbox 색공간을 개선하고 실시간 선명도 및 스케일링(맞춤/정수배/1:1) 옵션을 추가했습니다.",
+    "1.7.13-35 이전 업데이트",
     "Windows NVIDIA 프라이버시 화면 2K 환경에서 30 FPS로 고정되는 문제와 고대역폭 환경의 자체 프레임 제한 문제를 근본적으로 해결했습니다. 안전한 WGC-WARP 60fps 프라이버시 화면 캡처 경로를 추가하고, 캡처가 4:4:4를 지원하지 않을 때 발생하는 의사 4:4:4 팽창을 제거하며 동적 크로마 재동기화를 지원합니다. 또한 GDI 폴백의 중복 전체 프레임 복사를 제거하고 QoS 프레임률 예산을 사용자 화질 비트레이트 상한과 분리하여 무조건적인 30fps delta_fps 상한을 해제했습니다.",
     "가상 확장 디스플레이에서 로컬 화면이 지원하는 모든 해상도 목록을 열거할 수 있습니다(macOS / Windows / Linux 지원, MBP 3456×2234 / 2056×1328 등 포함). 프로토콜 및 드라이버 상한을 4096×4096으로 확장하고(구버전 호스트 연결 시 자동으로 비율을 유지해 축소), 고해상도 화면에 네이티브 1:1 해상도와 스마트 DPI 배율 연동을 제공해 스케일링 흐림을 없앴으며, Windows 가상 디스플레이에서 비표준 해상도 핫스위칭 시 재연결 갱신 보호를 수정했습니다.",
     "1.7.13-34 이전 업데이트",
@@ -804,7 +828,11 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-35",
+    "Neuerungen in 1.7.13-36",
+    "Windows-Datenschutzbildschirm neu aufgebaut und die 30-FPS-Sperre im Modus „Display ausschalten“ behoben: DDC/CI-fähige Monitore nutzen nun primär eine Hardware-Abschaltung ohne Topologieänderung (60/120/144+ Hz, DXGI-Zero-Copy, 4:4:4 und HDR bleiben erhalten); Prozessinjektion und persistente CCD-Schreibvorgänge entfernt sowie Frame-Pacing-Sägezahn, WGC-Doppelkopien, BT.709-Konvertierung und 30-FPS-Klippe behoben.",
+    "macOS-Datenschutzbildschirm neu aufgebaut und den FPS-Einbruch auf 0–1 FPS nach dem Deaktivieren behoben: Standardmäßig wird nun eine Hardware-Abdunklung ohne Topologieänderung (Backlight 0 + Hardware-LUT-Gamma + Overlay + Absturz-Wiederherstellung) genutzt; ScreenCaptureKit-Stream-Neuerstellung, Health-Check und Puffer-Engpässe behoben.",
+    "Unschärfe bei Windows 1080p im macOS-Retina-Vollbild behoben und Schärfe-/Skalierungsoptionen ergänzt: Metal rendert stets in 2× physischen Pixeln mit 9-Tap-Catmull-Rom, hochwertigem UV-Upsampling und begrenzter Textschärfung auf weißem/schwarzem Hintergrund; NVENC-QP-Steuerung (<1 s Konvergenz) und VideoToolbox-Farbraum verbessert sowie Live-Optionen für Schärfe und Skalierung (Einpassen / Ganzzahlig / 1:1) hinzugefügt.",
+    "Früher in 1.7.13-35",
     "30-FPS-Sperre auf Windows-NVIDIA-Sichtschutzbildschirmen bei 2K sowie Selbst-Drosselung der Bildrate bei hoher Bandbreite grundlegend behoben: sicherer WGC-WARP-60fps-Erfassungspfad für den Sichtschutz ergänzt, Pseudo-4:4:4-Aufblähung bei fehlender 4:4:4-Erfassungsunterstützung mit dynamischer Chroma-Neusynchronisierung beseitigt, redundante Vollbildkopien im GDI-Fallback entfernt sowie QoS-FPS-Budget vom Benutzer-Bitratenlimit entkoppelt und die unbedingte 30fps-delta_fps-Obergrenze aufgehoben.",
     "Der virtuelle erweiterte Bildschirm listet nun alle vom lokalen Display unterstützten Auflösungen auf (macOS / Windows / Linux, einschließlich MBP 3456×2234 und 2056×1328): Protokoll- und Treiberlimit auf 4096×4096 erweitert (mit automatischer proportionaler Begrenzung für ältere Hosts), native 1:1-Pixelauflösung mit intelligenter DPI-Skalierung für HiDPI-Bildschirme gegen Skalierungsunschärfe gekoppelt und Neuverbindungs-Schutz beim Hot-Switching nicht standardmäßiger Auflösungen unter Windows behoben.",
     "Früher in 1.7.13-34",
@@ -938,7 +966,11 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.7.13-35",
+    "Nouveautés de la 1.7.13-36",
+    "Refonte de l'écran de confidentialité Windows et suppression du blocage à 30 FPS en mode extinction d'écran : les moniteurs compatibles DDC/CI utilisent désormais une coupure matérielle sans changement de topologie (60/120/144+ Hz, zéro-copie DXGI, 4:4:4 et HDR préservés) ; suppression de l'injection de processus et de l'écriture CCD persistante ; correction du rythme d'images 60→30 FPS, des doubles copies WGC, de la conversion BT.709 et du seuil 30 FPS.",
+    "Refonte de l'écran de confidentialité macOS et correction de la chute à 0–1 FPS après désactivation : extinction matérielle sans changement de topologie par défaut (rétroéclairage à 0 + gamma LUT matériel + voile exclu + restauration après plantage) ; correction de la réutilisation de flux ScreenCaptureKit inter-écrans, du contrôle de santé et de la famine de tampons.",
+    "Correction du flou Windows 1080p en plein écran macOS Retina et ajout d'options de netteté et mise à l'échelle : Metal rend toujours en pixels physiques 2× avec Catmull-Rom 9-tap, suréchantillonnage UV avancé et accentuation de texte bornée efficace sur fond blanc/noir ; amélioration du contrôle QP NVENC (convergence <1 s) et de la colorimétrie VideoToolbox ; ajout des réglages en direct de netteté et d'échelle (Ajuster / Entier / 1:1).",
+    "Précédemment dans 1.7.13-35",
     "Résolution du blocage à 30 FPS en 2K sur l’écran de confidentialité NVIDIA sous Windows et de l’auto-limitation d’images à haut débit : ajout d’un chemin de capture WGC-WARP 60fps sécurisé pour l’écran de confidentialité, suppression du gonflement pseudo-4:4:4 lorsque la capture ne prend pas en charge le 4:4:4 avec resynchronisation dynamique de la chroma, élimination des copies pleines redondantes du repli GDI, découplage du budget FPS QoS du plafond de débit qualité utilisateur et levée du plafond inconditionnel de 30fps sur delta_fps.",
     "L’écran étendu virtuel énumère désormais toutes les résolutions prises en charge par l’écran local (macOS / Windows / Linux, dont MBP 3456×2234 et 2056×1328) : limite du protocole et du pilote portée à 4096×4096 (avec ajustement proportionnel automatique pour les hôtes plus anciens), couplage de la résolution native 1:1 avec une mise à l’échelle DPI intelligente sur les écrans HiDPI pour éliminer le flou, et correction de la protection de reconnexion lors du changement à chaud de résolutions non standard sous Windows.",
     "Précédemment dans 1.7.13-34",
@@ -1072,7 +1104,11 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-35",
+    "Novedades de la versión 1.7.13-36",
+    "Rediseño de la pantalla de privacidad en Windows y solución definitiva al bloqueo en 30 FPS en modo apagar monitor: los monitores externos con DDC/CI ahora usan apagado físico sin cambios de topología (manteniendo 60/120/144+ Hz, DXGI zero-copy, 4:4:4 y HDR); se eliminó la inyección de procesos y la escritura persistente CCD, corrigiendo los saltos 60→30 FPS, copias dobles WGC, conversión BT.709 y caída a 30 FPS.",
+    "Rediseño de la pantalla de privacidad en macOS y solución a la caída a 0–1 FPS al desactivarla: ahora usa apagado por hardware sin cambios de topología por defecto (retroiluminación a 0 + LUT Gamma a 0 + capa excluida + guardián ante fallos); se corrigieron bloqueos de ScreenCaptureKit al cambiar de pantalla, comprobaciones ciegas y falta de búferes.",
+    "Solución a la borrosidad de Windows 1080p en pantalla completa macOS Retina y nuevos controles de nitidez y escala: Metal renderiza siempre a 2× píxeles físicos con Catmull-Rom de 9 puntos, sobremuestreo UV avanzado y nitidez de texto acotada en fondos blancos/negros; mejora de QP en NVENC (convergencia <1 s) y colorimetría VideoToolbox; nuevos ajustes en vivo de nitidez y escalado (Ajustar / Entero / 1:1).",
+    "Anteriormente en 1.7.13-35",
     "Se solucionó el bloqueo a 30 FPS en 2K con pantalla de privacidad NVIDIA en Windows y la autolimitación de fotogramas con alto ancho de banda: se añadió una ruta segura de captura WGC-WARP a 60fps para pantalla de privacidad, se eliminó la sobrecarga pseudo-4:4:4 cuando la captura no admite 4:4:4 con resincronización dinámica de croma, se suprimieron copias redundantes de fotograma completo en el respaldo GDI, se desacopló el presupuesto de FPS de QoS del límite de tasa de bits de calidad del usuario y se eliminó el techo incondicional de 30fps en delta_fps.",
     "La pantalla extendida virtual ahora enumera todas las resoluciones compatibles con la pantalla local (macOS / Windows / Linux, incluidas MBP 3456×2234 y 2056×1328): el límite del protocolo y del controlador se amplió a 4096×4096 (con ajuste proporcional automático para hosts antiguos), se emparejó la resolución nativa 1:1 con escalado DPI inteligente en pantallas HiDPI para eliminar el desenfoque y se corrigió la protección de reconexión al cambiar en caliente resoluciones no estándar en Windows.",
     "Anteriormente en 1.7.13-34",
@@ -1206,7 +1242,11 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-35",
+    "Novidades da versão 1.7.13-36",
+    "Tela de privacidade do Windows reformulada e trava de 30 FPS no modo desligar monitor eliminada: monitores com DDC/CI agora usam desligamento físico sem alterar a topologia (preservando 60/120/144+ Hz, DXGI zero-copy, 4:4:4 e HDR); removida injeção de processos e escrita persistente no banco CCD, além de corrigir quedas 60→30 FPS, cópias duplas no WGC, conversão BT.709 e queda abrupta de 30 FPS.",
+    "Tela de privacidade do macOS reformulada e queda para 0–1 FPS após desativar corrigida: o padrão agora usa apagamento por hardware sem mudança de topologia (luz de fundo zerada + LUT Gamma zerado + sobreposição excluída + guarda de recuperação); corrigidas travas do ScreenCaptureKit ao trocar de monitor, falhas no monitoramento e escassez de buffers.",
+    "Desfoque de Windows 1080p em tela cheia no macOS Retina resolvido com novos controles de nitidez e escala: o Metal renderiza sempre em 2× pixels físicos com Catmull-Rom 9-tap, upsampling UV avançado e nitidez de texto limitada em fundos brancos/pretos; controle de QP NVENC otimizado (<1 s) e colorimetria VideoToolbox corrigida; adicionadas opções em tempo real de nitidez e escala (Ajustar / Inteiro / 1:1).",
+    "Anteriormente na versão 1.7.13-35",
     "Resolvido o travamento em 30 FPS em 2K na tela de privacidade NVIDIA no Windows e a autolimitação de quadros em alta largura de banda: adicionado um caminho seguro de captura WGC-WARP a 60fps para tela de privacidade, eliminada a inflação pseudo-4:4:4 quando a captura não suporta 4:4:4 com ressincronização dinâmica de croma, removidas cópias redundantes de quadro inteiro no fallback GDI, desacoplado o orçamento de FPS do QoS do limite de taxa de bits de qualidade do usuário e removido o teto incondicional de 30fps em delta_fps.",
     "A tela estendida virtual agora lista todas as resoluções suportadas pelo monitor local (macOS / Windows / Linux, incluindo MBP 3456×2234 e 2056×1328): limite do protocolo e do driver ampliado para 4096×4096 (com ajuste proporcional automático para hosts mais antigos), resolução nativa 1:1 combinada com escala DPI inteligente em telas HiDPI para eliminar borrões de escala e correção da proteção de reconexão ao alternar a quente resoluções não padrão no Windows.",
     "Anteriormente na versão 1.7.13-34",
@@ -1340,7 +1380,11 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-35 sürümündeki yenilikler",
+    "1.7.13-36 sürümündeki yenilikler",
+    "Windows Gizlilik Ekranı yeniden tasarlandı ve Ekranı Kapat modundaki 30 FPS kilidi kökten çözüldü: DDC/CI destekli monitörler artık topoloji değiştirmeden donanım güç kapatmasını önceliklendiriyor (60/120/144+ Hz, DXGI sıfır kopya, 4:4:4 ve HDR korunur); işlem enjeksiyonu ve kalıcı CCD kaydı kaldırıldı; 60→30 FPS ritim düşüşü, WGC çift kopya, BT.709 dönüşümü ve 30 FPS eşiği düzeltildi.",
+    "macOS Gizlilik Ekranı yeniden tasarlandı ve kapattıktan sonra 0–1 FPS düşüşü giderildi: varsayılan olarak topoloji değiştirmeyen donanım karartma (arka ışık 0 + donanım LUT Gamma 0 + gizlilik katmanı + çökme kurtarma) kullanılır; ScreenCaptureKit ekran değişimi donması, sağlık denetimi körlüğü ve tampon yetersizliği düzeltildi.",
+    "macOS Retina tam ekranda Windows 1080p bulanıklığı giderildi ve keskinleştirme/ölçekleme ayarları eklendi: Metal her zaman 2× fiziksel pikselde 9-tap Catmull-Rom, yüksek kaliteli UV yükseltme ve beyaz/siyah arka planlarda çalışan sınırlı metin keskinleştirme uygular; NVENC QP kontrolü (<1 sn netleşme) ve VideoToolbox renk doğruluğu iyileştirildi; canlı keskinleştirme ve ölçekleme (Sığdır / Tam Sayı / 1:1) seçenekleri eklendi.",
+    "1.7.13-35 önceki değişiklikler",
     "Windows NVIDIA gizlilik ekranında 2K çözünürlükte 30 FPS kilidi ve yüksek bant genişliğinde kendi kendini kare hızı kısıtlama sorunu kökten çözüldü: güvenli WGC-WARP 60fps gizlilik ekranı yakalama yolu eklendi, yakalama 4:4:4 desteklemediğinde oluşan sahte 4:4:4 şişmesi dinamik kroma yeniden senkronizasyonuyla ortadan kaldırıldı, GDI yedek yolundaki gereksiz tam kare kopyaları kaldırıldı, QoS kare hızı bütçesi kullanıcı kalite bit hızı üst sınırından ayrıldı ve koşulsuz 30fps delta_fps tavanı kaldırıldı.",
     "Sanal Genişletilmiş Ekran artık yerel ekranın desteklediği tüm çözünürlükleri listeliyor (macOS / Windows / Linux, MBP 3456×2234 ve 2056×1328 dâhil): protokol ve sürücü sınırı 4096×4096’ya çıkarıldı (eski ana bilgisayarlar için otomatik oran korumalı sınırlama ile), ölçekleme bulanıklığını gidermek için HiDPI ekranlarda doğal 1:1 piksel çözünürlüğü akıllı DPI ölçeklendirmesiyle eşleştirildi ve Windows sanal ekranında standart dışı çözünürlüklere anlık geçişte yeniden bağlama yenileme koruması düzeltildi.",
     "1.7.13-34 önceki değişiklikler",
@@ -1474,7 +1518,11 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-35",
+    "מה חדש בגרסה 1.7.13-36",
+    "מסך הפרטיות ב-Windows נבנה מחדש ונפתרה נעילת 30 FPS במצב כיבוי מסך: צגים התומכים ב-DDC/CI משתמשים כעת בכיבוי חומרתי ללא שינוי טופולוגיה (שמירה על 60/120/144+ Hz, DXGI zero-copy, 4:4:4 ו-HDR); הוסרו הזרקת תהליכים וכתיבה קבועה ל-CCD, ותוקנו נפילות 60→30 FPS, העתקות כפולות ב-WGC, המרת BT.709 ומדרגת 30 FPS.",
+    "מסך הפרטיות ב-macOS נבנה מחדש ותוקנה צניחה ל-0–1 FPS לאחר הכיבוי: ברירת המחדל עברה להחשכת חומרה ללא שינוי טופולוגיה (איפוס תאורה אחורית + איפוס LUT Gamma + שכבת מיסוך + מנגנון שחזור אוטומטי); תוקנו קיפאון ScreenCaptureKit בהחלפת מסך, בדיקת תקינות עיוורת ומחסור בחוצצים.",
+    "טשטוש Windows 1080p במסך מלא ב-macOS Retina נפתר ונוספו בקרות חדות וקנה מידה: Metal מרנדר תמיד ב-2× פיקסלים פיזיים עם 9-tap Catmull-Rom, העלאת דגימת UV איכותית וחידוד טקסט מוגבל הפועל גם על רקע לבן/שחור; שופרו בקרת QP ב-NVENC (<1 שניה) וצבעוניות VideoToolbox; נוספו הגדרות חיות לחדות ולקנה מידה (התאמה / כפולה שלמה / 1:1).",
+    "קודם בגרסה 1.7.13-35",
     "נפתרה נעילת 30 FPS ב-2K במסך פרטיות של NVIDIA ב-Windows וכן הגבלת קצב הפריימים העצמית ברוחב פס גבוה: נוסף נתיב לכידה בטוח WGC-WARP 60fps למסך פרטיות, בוטלה התנפחות פסאודו-4:4:4 כאשר הלכידה אינה תומכת ב-4:4:4 עם סנכרון כרומה דינמי, הוסרו העתקות פריים מלא מיותרות בגיבוי GDI, תקציב ה-FPS של QoS הופרד ממגבלת קצב הסיביות של איכות המשתמש והוסרה תקרת ה-30fps הבלתי מותנית של delta_fps.",
     "מסך מורחב וירטואלי מציג כעת את כל הרזולוציות הנתמכות במסך המקומי (macOS / Windows / Linux, כולל MBP 3456×2234 ו-2056×1328): מגבלת הפרוטוקול והדרייבר הורחבה ל-4096×4096 (עם התאמה יחסית אוטומטית למארחים ישנים), במסכי HiDPI שולבה רזולוציה מקורית 1:1 עם התאמת DPI חכמה לביטול טשטוש קנה מידה, ותוקנה הגנת חיבור מחדש בעת מעבר חם לרזולוציות לא תקניות במסך וירטואלי ב-Windows.",
     "קודם בגרסה 1.7.13-34",
@@ -1608,7 +1656,11 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-35",
+    "Có gì mới trong phiên bản 1.7.13-36",
+    "Thiết kế lại Màn hình riêng tư Windows và khắc phục triệt để lỗi khóa 30 FPS ở chế độ Tắt màn hình: màn hình ngoài hỗ trợ DDC/CI ưu tiên tắt nguồn phần cứng không đổi cấu trúc hiển thị (giữ nguyên 60/120/144+ Hz, DXGI zero-copy, 4:4:4 và HDR); gỡ bỏ tiêm tiến trình và ghi cố định CSDL hiển thị; sửa lỗi rớt nhịp 60→30 FPS, sao chép kép WGC, chuyển đổi BT.709 và ngưỡng rơi 30 FPS.",
+    "Thiết kế lại Màn hình riêng tư macOS và khắc phục lỗi tụt còn 0–1 FPS sau khi tắt: mặc định chuyển sang tắt màn hình phần cứng không đổi cấu trúc (tắt đèn nền + đưa LUT Gamma về 0 + lớp phủ bảo vệ + tiến trình tự phục hồi khi sập); sửa lỗi treo ScreenCaptureKit khi chuyển màn hình, kiểm tra trạng thái bỏ sót và cạn bộ đệm.",
+    "Khắc phục lỗi mờ hình Windows 1080p toàn màn hình trên macOS Retina và thêm tùy chọn làm nét/tỷ lệ: Metal luôn kết xuất đủ 2× điểm ảnh vật lý với Catmull-Rom 9 điểm, nâng mẫu sắc độ UV chất lượng cao và làm nét chữ có giới hạn hoạt động trên nền trắng/đen; tối ưu QP NVENC (hội tụ văn bản <1 giây) và màu VideoToolbox; thêm tùy chọn trực tiếp cho Độ nét và Tỷ lệ hiển thị (Vừa khít / Số nguyên / 1:1).",
+    "Trước đó trong bản 1.7.13-35",
     "Khắc phục triệt để lỗi khóa 30 FPS ở độ phân giải 2K trên màn hình riêng tư NVIDIA trên Windows và lỗi tự giới hạn khung hình ở băng thông cao: bổ sung đường dẫn ghi hình WGC-WARP 60fps an toàn cho màn hình riêng tư, loại bỏ phình giả 4:4:4 khi bộ ghi hình không hỗ trợ 4:4:4 kèm đồng bộ sắc độ động, bỏ thao tác sao chép toàn khung dư thừa ở nhánh dự phòng GDI, tách ngân sách khung hình QoS khỏi giới hạn bitrate chất lượng người dùng và gỡ trần 30fps vô điều kiện của delta_fps.",
     "Màn hình mở rộng ảo nay liệt kê toàn bộ độ phân giải mà màn hình cục bộ hỗ trợ (macOS / Windows / Linux, bao gồm MBP 3456×2234 và 2056×1328): nâng giới hạn giao thức và trình điều khiển lên 4096×4096 (tự động thu gọn giữ nguyên tỷ lệ khi kết nối máy chủ cũ), kết hợp độ phân giải gốc 1:1 với tỷ lệ DPI thông minh trên màn hình HiDPI để xóa mờ khi phóng đại, đồng thời sửa lỗi bảo vệ cắm lại khi chuyển nóng độ phân giải phi tiêu chuẩn trên màn hình ảo Windows.",
     "Trước đó trong bản 1.7.13-34",
