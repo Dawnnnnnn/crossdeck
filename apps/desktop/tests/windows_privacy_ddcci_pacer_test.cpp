@@ -12,6 +12,7 @@
 #include <vector>
 
 #define CROSSDESK_SESSION_DEVICE_PACER_ONLY 1
+#define CROSSDESK_PRIVACY_DDCCI_POLICY_ONLY 1
 #include "features/devices/session_device_manager.h"
 #include "platform/windows/privacy/privacy_ddcci_win.h"
 #include "platform/windows/privacy/privacy_uiaccess_policy.h"
@@ -533,8 +534,13 @@ bool TestWindowsPrivacyAndCaptureContracts() {
                    ddcci_h.find("DestroyPhysicalMonitors") != std::string::npos &&
                    ddcci_h.find("GetVCPFeatureAndVCPFeatureReply") !=
                        std::string::npos &&
-                   ddcci_h.find("SetVCPFeature") != std::string::npos,
-               "privacy_ddcci_win.h must resolve all 5 dxva2 DDC/CI APIs");
+                   ddcci_h.find("SetVCPFeature") != std::string::npos &&
+                   ddcci_h.find("inline void DiscardDdcLog(const Args&...)") !=
+                       std::string::npos &&
+                   ddcci_h.find("SetEvent(hw_state_event_);") !=
+                       std::string::npos,
+               "privacy_ddcci_win.h must resolve all 5 dxva2 DDC/CI APIs, use "
+               "variadic template DiscardDdcLog, and explicitly SetEvent on hw_state_event_");
 
   // 2. Zero RuntimeBroker copy / QueueUserAPC / process injection anywhere.
   for (const auto& [name, src] :

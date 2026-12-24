@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(CROSSDESK_PRIVACY_DDCCI_POLICY_ONLY)
 #include <Windows.h>
 
 #include <cwchar>
@@ -28,7 +28,7 @@
 #include "rd_log.h"
 #endif
 #endif
-#endif  // _WIN32
+#endif  // _WIN32 && !CROSSDESK_PRIVACY_DDCCI_POLICY_ONLY
 
 namespace crossdesk {
 
@@ -213,7 +213,7 @@ class DdcPowerStateMachine {
   std::vector<DdcPoweredOffMonitor<HandleT>> powered_off_;
 };
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(CROSSDESK_PRIVACY_DDCCI_POLICY_ONLY)
 
 namespace privacy_ddcci_detail {
 
@@ -222,7 +222,8 @@ namespace privacy_ddcci_detail {
 #define CROSSDECK_DDCCI_WARN(...) LOG_WARN(__VA_ARGS__)
 #define CROSSDECK_DDCCI_ERR(...) LOG_ERROR(__VA_ARGS__)
 #else
-inline void DiscardDdcLog(...) {}
+template <typename... Args>
+inline void DiscardDdcLog(const Args&...) {}
 #define CROSSDECK_DDCCI_INFO(...) \
   ::crossdesk::privacy_ddcci_detail::DiscardDdcLog(__VA_ARGS__)
 #define CROSSDECK_DDCCI_WARN(...) \
@@ -681,6 +682,11 @@ class WindowsDdcDisplayOff {
 
     hw_state_event_ =
         CreateEventW(nullptr, TRUE, TRUE, kPrivacyHardwareDisplayOffEvent);
+    if (hw_state_event_ != nullptr) {
+      // Explicitly signal in case an existing event handle was still open in
+      // another thread during a rapid off->on toggle (ERROR_ALREADY_EXISTS).
+      SetEvent(hw_state_event_);
+    }
     StartRecoveryWatchdog();
 
     active_ = true;
@@ -838,7 +844,7 @@ class WindowsDdcDisplayOff {
   bool active_ = false;
 };
 
-#endif  // _WIN32
+#endif  // _WIN32 && !CROSSDESK_PRIVACY_DDCCI_POLICY_ONLY
 
 }  // namespace crossdesk
 
