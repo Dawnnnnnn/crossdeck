@@ -1,6 +1,9 @@
 {
   "zh-CN": [
-    "1.7.13-33 更新内容",
+    "1.7.13-34 更新内容",
+    "修复开启「自动适配本机分辨率」在锁屏 / PIN 解锁与隐私屏切换窗口期间偶发不生效的问题：被控端新增事件驱动挂起与自动重执行机制，遇安全桌面未激活、隐私屏过渡态或瞬态不可用时自动保留当前会话请求，并在解锁或隐私屏就绪后立即切换至目标分辨率并同步刷新画面几何与关键帧。",
+    "同步修复隐私屏隔离屏在断连锁屏时的残留切换状态与旧记住分辨率覆写冲突，并加固主控端容错保护：开启自动适配时不再下发旧记住分辨率且被控端自动清理残留初始任务；主控端新增待处理超时保护防止开关卡死，并支持在远端状态变化或退出隐私屏时自动有限次补发请求。",
+    "1.7.13-33 历史更新",
     "修复 Windows Hello PIN 已解锁成功却仍误报「请在远端登录界面完成解锁。」的问题：通过系统服务在途保活辅助进程、管道客户端优雅排空、解锁轮询提速及服务端/客户端双端解锁态复核，消除锁屏退出瞬间的竞态误报。",
     "普通全屏模式同步开放右上角透明竖向延迟统计 HUD：非游戏全屏下也可实时查看延迟、帧率与路由统计，完整保留全屏透明控制球、半透明/全透明/关闭三档模式及 Ctrl+Alt+H（macOS 为 Control+Option+H）快捷键，拓展屏与弹窗场景自动隐藏，设置文案同步更新为「全屏状态浮窗」。",
     "修复 Windows 远程静默升级阻塞并停留在旧版的问题：新增安装期独立关机信号唤醒锁屏/后台自启实例，在 15 秒优雅等待后仅对同安装路径残留进程精准清理并按需恢复界面；新增持久化更新日志 service/crossdesk-updater.log（纳入诊断包导出）与服务启动自动记录上次升级结果，同时修复主控端重连卡死在 attempt=1 及版本号未变误报升级成功的问题。",
@@ -128,7 +131,10 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-33",
+    "What’s New in 1.7.13-34",
+    "Fixed an issue where \"Auto-match local resolution\" occasionally failed to take effect during lock-screen, PIN unlock, or privacy-screen transitions: the host now queues active session requests via an event-driven pending retry mechanism whenever the user desktop is inactive, privacy screen is transitioning, or display switching is transiently unavailable, then immediately applies the target resolution and refreshes display geometry and keyframes once ready.",
+    "Fixed lingering privacy-screen display-switch state across disconnect-lock transitions, eliminated conflicts with previously remembered resolutions, and hardened controller resilience: enabling auto-match no longer dispatches or applies stale remembered resolutions, while the controller now adds a pending timeout guard to prevent stuck toggles and automatically performs bounded retries when remote state changes or privacy screen exits.",
+    "Earlier in 1.7.13-33",
     "Fixed a false \"Please unlock at the remote sign-in screen.\" error after Windows Hello PIN unlock had already succeeded: added in-flight helper keep-alive in the Windows service, graceful pipe-client draining, faster unlock polling, and dual-side unlock state verification across service and client to eliminate lock-screen exit race conditions.",
     "Enabled the top-right transparent vertical latency and stats HUD in normal fullscreen mode: view live latency, FPS, and route stats outside Game Mode while keeping the fullscreen transparent control ball, Semi-transparent / Transparent / Off modes, and the Ctrl+Alt+H (Control+Option+H on macOS) shortcut; automatically hides on extended displays and modal dialogs, with the setting renamed to \"Fullscreen HUD overlay\".",
     "Fixed Windows remote silent upgrades stalling on the previous version: added a dedicated installer shutdown signal to wake lock-screen or background auto-start instances, precise cleanup limited to lingering processes under the same install path after a 15-second graceful wait, and on-demand UI relaunch; added persistent updater logs at service/crossdesk-updater.log (included in diagnostic exports) with service-startup outcome logging, and fixed controller reconnect stalling at attempt=1 or falsely reporting success when the version did not change.",
@@ -256,7 +262,10 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-33 更新內容",
+    "1.7.13-34 更新內容",
+    "修復開啟「自動適配本機解析度」在鎖定畫面 / PIN 解鎖與隱私螢幕切換視窗期間偶發不生效的問題：被控端新增事件驅動掛起與自動重執行機制，遇安全桌面未啟用、隱私螢幕過渡態或瞬態不可用時自動保留目前工作階段請求，並在解鎖或隱私螢幕就緒後立即切換至目標解析度並同步重新整理畫面幾何與關鍵影格。",
+    "同步修復隱私螢幕隔離屏在斷線鎖定時的殘留切換狀態與舊記住解析度覆寫衝突，並加固主控端容錯保護：開啟自動適配時不再下發舊記住解析度且被控端自動清理殘留初始任務；主控端新增待處理逾時保護防止開關卡死，並支援在遠端狀態變化或退出隱私螢幕時自動有限次補發請求。",
+    "1.7.13-33 歷史更新",
     "修復 Windows Hello PIN 已成功解鎖卻仍誤報「請在遠端登入介面完成解鎖。」的問題：透過系統服務在途保活輔助進程、管道用戶端優雅排空、加快解鎖輪詢及服務端／用戶端雙端解鎖狀態複核，消除鎖屏退出瞬間的競態誤報。",
     "普通全螢幕模式同步開放右上角透明直向延遲統計 HUD：非遊戲全螢幕下亦可即時檢視延遲、幀率與路由統計，完整保留全螢幕透明控制球、半透明／全透明／關閉三檔模式及 Ctrl+Alt+H（macOS 為 Control+Option+H）快速鍵，延伸螢幕與彈窗情境自動隱藏，設定文案同步更新為「全螢幕狀態浮窗」。",
     "修復 Windows 遠端靜默升級阻塞並停留在舊版的問題：新增安裝期獨立關機訊號以喚醒鎖屏／背景自啟實例，於 15 秒優雅等待後僅針對同安裝路徑殘留進程精準清理並按需恢復介面；新增持久化更新日誌 service/crossdesk-updater.log（納入診斷包匯出）與服務啟動自動記錄上次升級結果，同時修復主控端重連卡在 attempt=1 及版本號未變卻誤報升級成功的問題。",
@@ -384,7 +393,10 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-33",
+    "Что нового в версии 1.7.13-34",
+    "Исправлена проблема, из-за которой функция «Автоподбор локального разрешения» иногда не срабатывала во время блокировки экрана, разблокировки по PIN-коду или переключения экрана конфиденциальности: на стороне хоста добавлен событийный механизм отложенного повторного применения, который сохраняет запрос активной сессии при неактивном рабочем столе или переходном состоянии и сразу применяет целевое разрешение с обновлением геометрии и ключевого кадра после готовности.",
+    "Исправлено сохранение устаревшего состояния переключения дисплея при блокировке после отключения в режиме экрана конфиденциальности и устранены конфликты перезаписи ранее запомненным разрешением: при включённом автоподборе старое запомненное разрешение больше не отправляется и не применяется, а на стороне клиента добавлен таймаут ожидания для защиты от зависания переключателя и ограниченный автоповтор при смене состояния хоста или отключении экрана конфиденциальности.",
+    "Ранее в 1.7.13-33",
     "Исправлено ложное сообщение об ошибке разблокировки после успешного входа по Windows Hello PIN: добавлены удержание вспомогательного процесса на время операции в службе Windows, корректное освобождение клиентского канала, ускоренный опрос состояния разблокировки и двусторонняя проверка статуса между службой и клиентом.",
     "В обычном полноэкранном режиме открыт прозрачный вертикальный HUD статистики задержки в правом верхнем углу: отображает задержку, частоту кадров и маршрут вне игрового режима с сохранением прозрачной плавающей кнопки, режимов Полупрозрачный / Прозрачный / Выкл. и сочетания Ctrl+Alt+H (Control+Option+H на macOS); автоматически скрывается на расширенных дисплеях и в диалоговых окнах, а настройка переименована в «Полноэкранный HUD».",
     "Исправлено зависание удалённого тихого обновления Windows на прежней версии: добавлен выделенный сигнал завершения для пробуждения экземпляров на экране блокировки или в фоне, точечная очистка оставшихся процессов только в том же каталоге установки после 15-секундного корректного ожидания и восстановление интерфейса по требованию; добавлен постоянный журнал service/crossdesk-updater.log (включён в экспорт диагностики) с записью результата при запуске службы, а также исправлены зависание переподключения на attempt=1 и ложный успех при неизменившейся версии.",
@@ -512,6 +524,9 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-34 の更新内容",
+    "ロック画面や PIN ロック解除、プライバシー画面の切り替え中に「ローカル解像度に自動調整」がまれに反映されない不具合を修正しました。ホスト側にイベント駆動の保留・自動再実行機構を追加し、デスクトップ非アクティブや移行中の一時的な未準備状態でもセッションの要求を保持し、準備完了直後に目標解像度へ切り替えてジオメトリとキーフレームを同期更新します。",
+    "プライバシー画面の切断ロック時に残留する切り替え状態と、以前に記憶された解像度による上書き競合を修正し、コントローラー側の耐障害性を強化しました。自動調整が有効な場合は旧記憶解像度の送信・適用を抑止し、コントローラー側に保留タイムアウト保護（トグル固着防止）およびリモート状態変化・プライバシー画面解除時の有限回自動再送を追加しました。",
     "1.7.13-33 の更新内容",
     "Windows Hello PIN のロック解除が成功しているにもかかわらず未解除エラーが誤表示される問題を修正：Windows サービスでの処理中ヘルパー維持、パイプクライアントの安全なドレイン、ロック解除ポーリングの高速化、サービス／クライアント双方での解除状態再確認を追加し、ロック画面終了時の競合誤報を解消しました。",
     "通常フルスクリーンでも右上の透明な縦型遅延統計 HUD を利用可能にしました：ゲームモード以外の全画面でも遅延・フレームレート・経路統計をリアルタイム表示でき、全画面の透明コントロールボール、半透明／全透明／オフの 3 段階表示、Ctrl+Alt+H（macOS は Control+Option+H）ショートカットを維持。拡張ディスプレイやダイアログ表示時は自動で非表示となり、設定表記も「全画面 HUD 表示」に統一しました。",
@@ -640,7 +655,10 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-33 업데이트 내용",
+    "1.7.13-34 업데이트 내용",
+    "잠금 화면, PIN 잠금 해제 및 프라이버시 화면 전환 시 「로컬 해상도 자동 맞춤」이 간헐적으로 적용되지 않던 문제를 수정했습니다. 호스트에 이벤트 기반 보류 및 자동 재실행 메커니즘을 추가하여 사용자 데스크톱 비활성화나 전환 과도 상태에서도 현재 세션 요청을 유지하고, 준비가 완료되는 즉시 목표 해상도로 전환하며 화면 지오메트리와 키프레임을 갱신합니다.",
+    "프라이버시 화면 연결 해제 잠금 시 남던 전환 잔류 상태와 이전 기억 해상도 덮어쓰기 충돌을 수정하고 컨트롤러 내결함성을 강화했습니다. 자동 맞춤이 켜져 있으면 이전 기억 해상도를 전송·적용하지 않으며, 컨트롤러에 대기 타임아웃 보호를 추가해 토글 멈춤을 방지하고 원격 상태 변화나 프라이버시 화면 종료 시 제한된 횟수로 자동 재전송합니다.",
+    "1.7.13-33 이전 업데이트",
     "Windows Hello PIN 잠금 해제가 성공했는데도 원격 로그인 화면에서 잠금을 해제하라는 오류가 잘못 표시되던 문제를 수정했습니다. Windows 서비스의 진행 중 헬퍼 유지, 파이프 클라이언트 정상 배출, 잠금 해제 폴링 가속, 서비스/클라이언트 양측 잠금 해제 상태 재검증을 추가해 잠금 화면 종료 시점의 경합 오탐을 해소했습니다.",
     "일반 전체 화면 모드에서도 우측 상단 투명 세로형 지연 통계 HUD를 지원합니다. 게임 모드가 아닌 전체 화면에서도 지연 시간, FPS, 라우팅 통계를 실시간으로 확인할 수 있으며 투명 플로팅 컨트롤 볼, 반투명/완전 투명/꺼짐 3단계 모드와 Ctrl+Alt+H(macOS는 Control+Option+H) 단축키를 그대로 유지합니다. 확장 디스플레이 및 팝업에서는 자동으로 숨겨지며 설정 문구도 「전체 화면 상태 HUD」로 통일했습니다.",
     "Windows 원격 무인 업그레이드가 멈추고 이전 버전에 머물던 문제를 수정했습니다. 잠금 화면 및 백그라운드 자동 시작 인스턴스를 깨우는 전용 종료 신호를 추가하고 15초 정상 대기 후 동일 설치 경로의 잔여 프로세스만 정확히 정리한 뒤 필요 시 UI를 복구합니다. 영구 업데이트 로그 service/crossdesk-updater.log(진단 내보내기 포함)와 서비스 시작 시 직전 결과 기록을 추가했으며, 제어 측 재연결이 attempt=1에서 멈추거나 버전이 그대로인데 성공으로 오인하던 문제도 수정했습니다.",
@@ -768,7 +786,10 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-33",
+    "Neuerungen in 1.7.13-34",
+    "Ein Problem wurde behoben, bei dem „Lokale Auflösung automatisch anpassen“ während Sperrbildschirm-, PIN-Entsperr- oder Sichtschutz-Übergängen gelegentlich nicht griff: Der Host nutzt nun eine ereignisgesteuerte Warteschlange mit automatischer erneuter Ausführung, die aktive Sitzungsanfragen bei inaktivem Desktop oder Übergangszuständen beibehält und die Zielauflösung samt Geometrie- und Keyframe-Aktualisierung sofort nach Bereitschaft anwendet.",
+    "Verbliebene Umschaltzustände des Sichtschutz-Displays nach Trennen/Sperren sowie Überschreibungskonflikte durch zuvor gespeicherte Auflösungen wurden behoben und die Fehlertoleranz des Controllers verbessert: Bei aktiver automatischer Anpassung werden keine alten gespeicherten Auflösungen mehr gesendet oder angewendet; zudem schützt ein Pending-Timeout vor hängenbleibenden Schaltern und ermöglicht begrenzte automatische Wiederholungen bei Statusänderungen oder dem Beenden des Sichtschutzes.",
+    "Früher in 1.7.13-33",
     "Falsche Fehlermeldung nach bereits erfolgreicher Windows-Hello-PIN-Entsperrung behoben: Der Windows-Dienst hält den Hilfsprozess während laufender Entsperrungen aktiv, Pipe-Clients werden sauber entleert, die Entsperrungsabfrage wurde beschleunigt und Dienst sowie Client prüfen den entsperrten Zustand beidseitig nach.",
     "Transparentes vertikales Latenz- und Statistik-HUD oben rechts jetzt auch im normalen Vollbildmodus verfügbar: Zeigt Latenz, FPS und Verbindungsroute außerhalb des Spielmodus an, behält den transparenten Vollbild-Steuerungsball, die Modi Halbtransparent / Transparent / Aus sowie Ctrl+Alt+H (macOS: Control+Option+H) bei, blendet sich auf erweiterten Bildschirmen und bei Dialogen automatisch aus und heißt in den Einstellungen nun „Vollbild-HUD-Overlay“.",
     "Blockierte stille Windows-Remote-Upgrades auf der Vorversion behoben: Ein dediziertes Installations-Beendigungssignal weckt Instanzen im Sperrbildschirm oder Hintergrund-Autostart, nach 15 Sekunden sauberer Wartezeit werden gezielt nur verbleibende Prozesse im selben Installationspfad bereinigt und die Oberfläche bei Bedarf neu gestartet; zudem werden persistente Logs unter service/crossdesk-updater.log (im Diagnosepaket enthalten) samt Ergebnisprotokoll beim Dienststart geschrieben sowie hängende Wiederverbindungen bei attempt=1 und falsche Erfolgsmeldungen bei unveränderter Version behoben.",
@@ -896,7 +917,10 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.7.13-33",
+    "Nouveautés de la 1.7.13-34",
+    "Correction d’un problème où « Adapter automatiquement à la résolution locale » ne s’appliquait parfois pas lors de l’écran de verrouillage, du déverrouillage par code PIN ou des transitions de l’écran de confidentialité : l’hôte dispose désormais d’une mise en attente pilotée par événements avec réexécution automatique qui conserve la requête de la session active lorsque le bureau est inactif ou en transition, puis applique immédiatement la résolution cible avec actualisation de la géométrie et des images clés dès que le système est prêt.",
+    "Correction de l’état résiduel de basculement d’affichage lors du verrouillage à la déconnexion sous écran de confidentialité, suppression des conflits d’écrasement par une ancienne résolution mémorisée et renforcement de la résilience côté contrôleur : lorsque l’adaptation automatique est activée, les anciennes résolutions mémorisées ne sont plus envoyées ni appliquées, et le contrôleur ajoute un délai d’expiration pour éviter le blocage du bouton ainsi que des renvois automatiques bornés lors des changements d’état distants ou de la désactivation de l’écran de confidentialité.",
+    "Précédemment dans 1.7.13-33",
     "Correction d’une fausse erreur indiquant de déverrouiller l’écran distant alors que le déverrouillage par code PIN Windows Hello avait déjà réussi : maintien en vie de l’assistant pendant l’opération côté service Windows, vidage propre du canal client, sondage accéléré et double vérification de l’état déverrouillé entre le service et le client.",
     "Activation du HUD vertical transparent de latence et de statistiques en haut à droite en mode plein écran normal : consultez la latence, les FPS et le routage hors mode Jeu tout en conservant la bulle de contrôle transparente, les modes Semi-transparent / Transparent / Désactivé et le raccourci Ctrl+Alt+H (Control+Option+H sur macOS) ; masquage automatique sur les écrans étendus et les fenêtres modales, avec l’option renommée en « HUD plein écran ».",
     "Correction du blocage des mises à jour silencieuses à distance sur Windows restant sur l’ancienne version : ajout d’un signal d’arrêt dédié réveillant les instances en écran verrouillé ou démarrées en arrière-plan, nettoyage ciblé après 15 secondes d’attente uniquement pour les processus résiduels du même répertoire d’installation et relance de l’interface si nécessaire ; ajout du journal persistant service/crossdesk-updater.log (inclus dans l’export de diagnostic) avec enregistrement du résultat au démarrage du service, et correction de la reconnexion bloquée à attempt=1 ainsi que des faux succès lorsque la version n’a pas changé.",
@@ -1024,7 +1048,10 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-33",
+    "Novedades de la versión 1.7.13-34",
+    "Se corrigió un problema por el cual «Ajustar automáticamente a la resolución local» a veces no surtía efecto durante el bloqueo de pantalla, el desbloqueo con PIN o las transiciones de la pantalla de privacidad: el equipo remoto incorpora ahora una cola pendiente controlada por eventos con reejecución automática que conserva la solicitud de la sesión activa cuando el escritorio está inactivo o en transición y aplica la resolución objetivo con actualización de geometría y fotograma clave en cuanto está listo.",
+    "Se corrigió el estado residual de cambio de pantalla al bloquear tras desconectar con la pantalla de privacidad, se eliminaron los conflictos de sobrescritura con resoluciones recordadas anteriores y se reforzó la tolerancia a fallos del controlador: al activar el ajuste automático ya no se envían ni aplican resoluciones recordadas antiguas, y el controlador añade un tiempo límite de espera para evitar que el interruptor se quede bloqueado junto con reenvíos automáticos acotados ante cambios de estado remoto o al desactivar la pantalla de privacidad.",
+    "Anteriormente en 1.7.13-33",
     "Se corrigió el falso aviso de error tras haberse completado correctamente el desbloqueo mediante PIN de Windows Hello: el servicio de Windows mantiene activo el proceso auxiliar durante la operación, drena correctamente el canal del cliente, acelera el sondeo de desbloqueo y verifica el estado en ambos extremos (servicio y cliente).",
     "Se habilitó el HUD vertical transparente de latencia y estadísticas en la esquina superior derecha para el modo de pantalla completa normal: muestra latencia, FPS y ruta en tiempo real fuera del modo Juego, manteniendo el botón flotante transparente, los modos Semitransparente / Transparente / Desactivado y el atajo Ctrl+Alt+H (Control+Option+H en macOS); se oculta automáticamente en pantallas extendidas y cuadros de diálogo, y la opción pasa a llamarse «HUD en pantalla completa».",
     "Se corrigió el bloqueo de las actualizaciones silenciosas remotas en Windows que dejaban el equipo en la versión anterior: se añadió una señal de cierre dedicada para despertar instancias en pantalla de bloqueo o inicio automático en segundo plano, limpieza precisa tras 15 segundos de espera únicamente de procesos residuales en la misma ruta de instalación y reapertura de la interfaz bajo demanda; se incorporó el registro persistente service/crossdesk-updater.log (incluido en el paquete de diagnóstico) con registro del resultado al iniciar el servicio, además de corregir la reconexión atascada en attempt=1 y el falso éxito cuando la versión no cambiaba.",
@@ -1152,7 +1179,10 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-33",
+    "Novidades da versão 1.7.13-34",
+    "Corrigido um problema em que «Ajustar automaticamente à resolução local» ocasionalmente não tinha efeito durante a tela de bloqueio, desbloqueio por PIN ou transições da tela de privacidade: o host agora usa uma fila pendente orientada a eventos com reexecução automática que preserva a solicitação da sessão ativa quando a área de trabalho está inativa ou em transição e aplica imediatamente a resolução alvo com atualização de geometria e quadro-chave assim que fica pronto.",
+    "Corrigido o estado residual de troca de tela ao bloquear na desconexão com a tela de privacidade, eliminados conflitos de sobrescrita por resoluções memorizadas antigas e reforçada a resiliência do controlador: com o ajuste automático ativado, resoluções memorizadas antigas não são mais enviadas nem aplicadas, e o controlador agora conta com tempo limite de pendência para evitar travamento da opção e reenvios automáticos limitados diante de mudanças de estado remoto ou saída da tela de privacidade.",
+    "Anteriormente na versão 1.7.13-33",
     "Corrigido o falso erro após o desbloqueio por PIN do Windows Hello já ter sido concluído com sucesso: o serviço do Windows agora mantém o processo auxiliar ativo durante a operação, drena o pipe do cliente de forma graciosa, acelera a verificação de desbloqueio e confirma o estado desbloqueado tanto no serviço quanto no cliente.",
     "Liberado o HUD vertical transparente de latência e estatísticas no canto superior direito também no modo tela cheia normal: acompanhe latência, FPS e rota em tempo real fora do modo Jogo mantendo o botão flutuante transparente, os modos Semitransparente / Transparente / Desativado e o atalho Ctrl+Alt+H (Control+Option+H no macOS); oculta-se automaticamente em telas estendidas e janelas modais, com a configuração renomeada para «HUD em tela cheia».",
     "Corrigida a falha em atualizações remotas silenciosas no Windows que travavam na versão antiga: adicionado sinal dedicado de encerramento para despertar instâncias em tela de bloqueio ou inicialização em segundo plano, limpeza precisa após 15 segundos de espera apenas de processos residuais no mesmo caminho de instalação e reabertura da interface sob demanda; adicionados logs persistentes em service/crossdesk-updater.log (incluídos na exportação de diagnóstico) com registro do resultado na inicialização do serviço, além da correção do travamento de reconexão em attempt=1 e do falso sucesso quando a versão não mudava.",
@@ -1280,7 +1310,10 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-33 sürümündeki yenilikler",
+    "1.7.13-34 sürümündeki yenilikler",
+    "Kilit ekranı, PIN ile kilit açma veya gizlilik ekranı geçişleri sırasında «Yerel çözünürlüğe otomatik uyarla» özelliğinin zaman zaman devreye girmemesi sorunu giderildi: Ana bilgisayara olay tabanlı bekletme ve otomatik yeniden yürütme mekanizması eklendi; masaüstü etkin değilken veya geçici geçiş durumundayken etkin oturum isteği korunur ve hazır olunur olunmaz hedef çözünürlük uygulanarak geometri ve anahtar kare yenilenir.",
+    "Gizlilik ekranında bağlantı kesilip kilitlenirken kalan eski ekran geçiş durumu ile önceden hatırlanan çözünürlüklerin üzerine yazma çakışması düzeltildi ve denetleyici dayanıklılığı artırıldı: Otomatik uyarlama açıkken eski hatırlanan çözünürlükler artık gönderilmez ve uygulanmaz; denetleyici tarafına anahtarın takılı kalmasını önleyen bekleme zaman aşımı koruması ile uzak durum değişikliğinde veya gizlilik ekranı kapandığında sınırlı otomatik yeniden gönderim eklendi.",
+    "1.7.13-33 önceki değişiklikler",
     "Windows Hello PIN kilidi başarıyla açıldığı hâlde hatalı kilit uyarısı verilmesi düzeltildi: Windows hizmetinde işlem sırasında yardımcı süreç canlı tutma, boru istemcisinin düzgün boşaltılması, daha hızlı kilit açma yoklaması ve hizmet ile istemci tarafında çift yönlü doğrulama eklendi.",
     "Sağ üstteki şeffaf dikey gecikme ve istatistik HUD katmanı normal tam ekran modunda da etkinleştirildi: Oyun modu dışında da anlık gecikme, FPS ve rota verilerini gösterirken şeffaf yüzen kontrol topunu, Yarı şeffaf / Şeffaf / Kapalı modlarını ve Ctrl+Alt+H (macOS’ta Control+Option+H) kısayolunu korur; genişletilmiş ekranlarda ve iletişim kutularında otomatik gizlenir, ayar adı «Tam ekran HUD katmanı» olarak güncellendi.",
     "Windows uzaktan sessiz yükseltmelerin takılıp eski sürümde kalması giderildi: kilit ekranındaki veya arka planda otomatik başlayan örnekleri uyandıran ayrı bir kapatma sinyali, 15 saniyelik düzgün beklemenin ardından yalnızca aynı kurulum yolundaki kalan süreçlerin hassas temizliği ve gerektiğinde arayüzün yeniden başlatılması eklendi; tanı paketine dâhil edilen kalıcı service/crossdesk-updater.log günlüğü ile hizmet başlangıcında sonuç kaydı getirildi, ayrıca attempt=1 aşamasında takılan yeniden bağlanma ve sürüm değişmeden hatalı başarı bildirimi düzeltildi.",
@@ -1408,7 +1441,10 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-33",
+    "מה חדש בגרסה 1.7.13-34",
+    "תוקנה בעיה שבה «התאמה אוטומטית לרזולוציה המקומית» לא הופעלה לעיתים במהלך מסך נעילה, שחרור באמצעות PIN או מעברי מסך פרטיות: למחשב הנשלט נוסף מנגנון השהיה וביצוע חוזר אוטומטי מבוסס-אירועים השומר את בקשת ההפעלה הפעילה כאשר שולחן העבודה אינו פעיל או במצב מעבר, ומחיל מיידית את רזולוציית היעד עם רענון גאומטריה ומסגרת מפתח ברגע שהמערכת מוכנה.",
+    "תוקן מצב החלפת תצוגה שיורי בעת נעילה בניתוק במסך פרטיות, בוטלו התנגשויות דריסה מצד רזולוציות זכורות ישנות וחוזקה העמידות בצד השולט: כאשר התאמה אוטומטית פעילה לא נשלחות או מוחלות עוד רזולוציות זכורות ישנות, ובצד השולט נוספו הגנת פסק-זמן למניעת היתקעות המתג ושליחה חוזרת מוגבלת אוטומטית בעת שינוי מצב מרוחק או כיבוי מסך הפרטיות.",
+    "קודם בגרסה 1.7.13-33",
     "תוקנה שגיאת שווא שדרשה פתיחת נעילה במסך הכניסה המרוחק אף שפתיחת Windows Hello PIN כבר הצליחה: נוספו שמירת תהליך העזר פעיל בשירות Windows בזמן הפעולה, ניקוז תקין של ערוץ הלקוח, בדיקת מצב נעילה מהירה יותר ואימות דו-צדדי בשירות ובלקוח.",
     "שכבת ה-HUD האנכית השקופה לסטטיסטיקת השהיה בפינה הימנית העליונה נפתחה גם למצב מסך מלא רגיל: מאפשרת צפייה בזמן אמת בהשהיה, בקצב הפריימים ובניתוב מחוץ למצב משחק תוך שמירה על כפתור השליטה הצף השקוף, שלושת המצבים (שקוף למחצה / שקוף / כבוי) וקיצור Ctrl+Alt+H (ב-macOS:‏ Control+Option+H); מוסתרת אוטומטית במסך מורחב ובחלונות דו-שיח, ושם ההגדרה עודכן ל-«שכבת HUD במסך מלא».",
     "תוקנה תקיעה של שדרוג שקט מרחוק ב-Windows שנותר בגרסה הישנה: נוסף אות כיבוי ייעודי להעיר מופעים במסך נעילה או בהפעלה אוטומטית ברקע, ניקוי ממוקד לאחר המתנה מסודרת של 15 שניות רק לתהליכים שנותרו באותו נתיב התקנה והפעלה מחדש של הממשק לפי צורך; נוסף יומן קבוע ב-service/crossdesk-updater.log (כלול בייצוא האבחון) עם תיעוד תוצאת השדרוג בהפעלת השירות, ותוקנו היתקעות התחברות מחדש ב-attempt=1 ודיווח הצלחה שגוי כשהגרסה לא השתנתה.",
@@ -1536,7 +1572,10 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-33",
+    "Có gì mới trong phiên bản 1.7.13-34",
+    "Khắc phục sự cố «Tự động khớp độ phân giải cục bộ» thỉnh thoảng không có hiệu lực trong giai đoạn màn hình khóa, mở khóa bằng mã PIN hoặc chuyển đổi màn hình riêng tư: phía máy được điều khiển bổ sung cơ chế tạm giữ và tự động thực thi lại theo sự kiện, lưu giữ yêu cầu của phiên hiện tại khi màn hình người dùng chưa sẵn sàng hoặc đang chuyển trạng thái rồi lập tức chuyển sang độ phân giải mục tiêu và làm mới hình học cùng khung hình chính ngay khi sẵn sàng.",
+    "Khắc phục trạng thái chuyển màn hình còn sót lại khi khóa màn hình lúc ngắt kết nối ở chế độ màn hình riêng tư, loại bỏ xung đột ghi đè từ độ phân giải đã ghi nhớ cũ và tăng cường khả năng chống lỗi phía máy điều khiển: khi bật tự động khớp sẽ không còn gửi hoặc áp dụng độ phân giải ghi nhớ cũ, đồng thời phía điều khiển bổ sung bảo vệ hết thời gian chờ để tránh kẹt nút bật/tắt và tự động gửi lại có giới hạn khi trạng thái máy từ xa thay đổi hoặc tắt màn hình riêng tư.",
+    "Trước đó trong bản 1.7.13-33",
     "Khắc phục lỗi báo sai yêu cầu mở khóa ở màn hình đăng nhập từ xa dù mở khóa bằng Windows Hello PIN đã thành công: bổ sung cơ chế giữ tiến trình hỗ trợ trong dịch vụ Windows khi thao tác đang diễn ra, xả gọn kết nối ống dẫn, tăng tốc kiểm tra trạng thái mở khóa và xác minh hai chiều giữa dịch vụ và máy khách.",
     "Mở tính năng HUD thống kê độ trễ dạng dọc trong suốt ở góc trên bên phải cho chế độ toàn màn hình thường: xem trực tiếp độ trễ, FPS và tuyến kết nối ngoài chế độ Game trong khi vẫn giữ nút điều khiển nổi trong suốt, 3 chế độ Bán trong suốt / Trong suốt / Tắt và phím tắt Ctrl+Alt+H (Control+Option+H trên macOS); tự động ẩn trên màn hình mở rộng và hộp thoại, đồng thời cập nhật tên tùy chọn thành «HUD toàn màn hình».",
     "Khắc phục sự cố nâng cấp im lặng từ xa trên Windows bị kẹt ở phiên bản cũ: bổ sung tín hiệu tắt riêng trong quá trình cài đặt để đánh thức tiến trình ở màn hình khóa hoặc tự khởi chạy nền, dọn dẹp chính xác chỉ các tiến trình tồn dư cùng đường dẫn cài đặt sau 15 giây chờ tắt an toàn và mở lại giao diện khi cần; bổ sung nhật ký bền vững service/crossdesk-updater.log (kèm trong gói xuất chẩn đoán) cùng ghi nhận kết quả khi dịch vụ khởi động, đồng thời sửa lỗi kết nối lại bị kẹt ở attempt=1 và báo thành công sai khi phiên bản không thay đổi.",
