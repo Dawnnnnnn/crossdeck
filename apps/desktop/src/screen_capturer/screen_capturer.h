@@ -99,6 +99,10 @@ class ScreenCapturer {
     (void)out_metadata;
     return false;
   }
+  // Query whether the currently active capture backend can deliver genuine
+  // 4:4:4 frames (e.g. Windows DXGI GPU AYUV) without upsampling 4:2:0.
+  // Appended at the end to preserve existing WGC plugin vtable slots.
+  virtual bool SupportsTrueColor444Capture() const { return false; }
 };
 }  // namespace crossdesk
 #endif

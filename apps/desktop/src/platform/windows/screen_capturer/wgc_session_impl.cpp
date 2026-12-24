@@ -131,6 +131,15 @@ void WgcSessionImpl::SetNativeOutput(bool enabled) {
   }
 }
 
+void WgcSessionImpl::SetSoftwareDevice(bool enabled) {
+  std::lock_guard locker(lock_);
+  software_device_ = enabled;
+  if (enabled) {
+    cached_gpu_frame_.Reset();
+    gpu_frames_.reset();
+  }
+}
+
 int WgcSessionImpl::Start(bool show_cursor) {
   std::lock_guard locker(lock_);
 
@@ -216,35 +225,46 @@ auto WgcSessionImpl::CreateD3D11Device() {
     return result;
   };
 
-  const HMONITOR monitor =
-      target_.is_window
-          ? MonitorFromWindow(target_.hwnd, MONITOR_DEFAULTTONEAREST)
-          : target_.hmonitor;
-  ComPtr<IDXGIAdapter1> monitor_adapter = FindHardwareAdapterForMonitor(monitor);
   constexpr UINT kVideoFlags =
       D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
   constexpr UINT kBasicFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
 
-  if (monitor_adapter) {
-    hr = try_create(monitor_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, kVideoFlags);
-    if (FAILED(hr)) {
-      hr = try_create(monitor_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN,
-                      kBasicFlags);
-    }
-    if (SUCCEEDED(hr)) is_hardware_device_ = true;
-  }
-
-  if (FAILED(hr)) {
-    hr = try_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, kVideoFlags);
-    if (FAILED(hr)) {
-      hr = try_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, kBasicFlags);
-    }
-    if (SUCCEEDED(hr)) is_hardware_device_ = true;
-  }
-
-  if (FAILED(hr)) {
+  if (software_device_) {
+    // Forced software WARP device (e.g. NVIDIA isolated privacy display):
+    // never enumerate or open any hardware adapter or create shared GPU
+    // surfaces/keyed mutexes.
     hr = try_create(nullptr, D3D_DRIVER_TYPE_WARP, kBasicFlags);
     is_hardware_device_ = false;
+  } else {
+    const HMONITOR monitor =
+        target_.is_window
+            ? MonitorFromWindow(target_.hwnd, MONITOR_DEFAULTTONEAREST)
+            : target_.hmonitor;
+    ComPtr<IDXGIAdapter1> monitor_adapter =
+        FindHardwareAdapterForMonitor(monitor);
+
+    if (monitor_adapter) {
+      hr = try_create(monitor_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN,
+                      kVideoFlags);
+      if (FAILED(hr)) {
+        hr = try_create(monitor_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN,
+                        kBasicFlags);
+      }
+      if (SUCCEEDED(hr)) is_hardware_device_ = true;
+    }
+
+    if (FAILED(hr)) {
+      hr = try_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, kVideoFlags);
+      if (FAILED(hr)) {
+        hr = try_create(nullptr, D3D_DRIVER_TYPE_HARDWARE, kBasicFlags);
+      }
+      if (SUCCEEDED(hr)) is_hardware_device_ = true;
+    }
+
+    if (FAILED(hr)) {
+      hr = try_create(nullptr, D3D_DRIVER_TYPE_WARP, kBasicFlags);
+      is_hardware_device_ = false;
+    }
   }
 
   winrt::check_hresult(hr);
@@ -257,13 +277,16 @@ auto WgcSessionImpl::CreateD3D11Device() {
   if (SUCCEEDED(dxgi_device->GetAdapter(&actual_adapter)) &&
       SUCCEEDED(actual_adapter->GetDesc(&actual_desc))) {
     d3d11_vendor_id_ = actual_desc.VendorId;
-    if (actual_desc.VendorId == 0x1414u && actual_desc.DeviceId == 0x008Cu) {
-      // Microsoft Basic Render Driver (WARP).
+    if (software_device_ ||
+        (actual_desc.VendorId == 0x1414u && actual_desc.DeviceId == 0x008Cu)) {
+      // Microsoft Basic Render Driver (WARP) or forced software device.
       is_hardware_device_ = false;
     }
-    LOG_INFO("WGC: session {} D3D11 device ready on '{}' (vendor=0x{:04X}, hw={})",
+    LOG_INFO("WGC: session {} D3D11 device ready on '{}' (vendor=0x{:04X}, hw={}, warp_forced={})",
              id_, WideToUtf8(actual_desc.Description), d3d11_vendor_id_,
-             is_hardware_device_);
+             is_hardware_device_, software_device_);
+  } else if (software_device_) {
+    is_hardware_device_ = false;
   }
 
   d3d11_device_ = std::move(d3d_device);
@@ -438,8 +461,8 @@ int WgcSessionImpl::StartCaptureLocked(bool show_cursor) {
         id_, capture_session_.IsCursorCaptureEnabled(), target_.is_window,
         capture_frame_size_.Width, capture_frame_size_.Height,
         GetCurrentThreadId());
-    if (native_output_enabled_ && is_hardware_device_ && !gpu_frames_ &&
-        d3d11_device_) {
+    if (native_output_enabled_ && !software_device_ && is_hardware_device_ &&
+        !gpu_frames_ && d3d11_device_) {
       gpu_frames_ = WgcNv12Frames::CreateForCapture(
           d3d11_device_.Get(), d3d11_vendor_id_, wmf_demand_);
       if (gpu_frames_) {
@@ -701,7 +724,7 @@ bool WgcSessionImpl::ReadFrameLocked(
   // Release the cached GPU slot before converting so all 3 shared NV12 slots
   // remain available for the asynchronous hardware encoder.
   cached_gpu_frame_.Reset();
-  if (native_output_enabled_ && gpu_frames_ &&
+  if (native_output_enabled_ && !software_device_ && gpu_frames_ &&
       (!wmf_demand_ || wmf_demand_->TryNative())) {
     cached_gpu_frame_ = gpu_frames_->Convert(sdr_texture);
     if (cached_gpu_frame_) {

@@ -316,6 +316,7 @@ class IceTransportController
     int applied_input_frame_rate = 0;
     FecAdaptationController fec_controller;
     FecProtectionConfig fec_protection;
+    int64_t network_media_bitrate_bps = 0;
     int64_t fec_last_active_ms = -1;
     DesktopStartup startup;
     size_t regular_keyframe_size_budget_bytes = 0;

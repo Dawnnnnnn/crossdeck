@@ -62,6 +62,10 @@ class ScreenCapturerDxgi : public ScreenCapturer {
 
   bool RequestedCursorFallback() const { return cursor_fallback_.load(); }
 
+  bool RequestedWgcSoftwareDevice() const {
+    return wgc_software_device_fallback_.load(std::memory_order_acquire);
+  }
+
   // Rebuild the selected output on the capture thread, never on the caller.
   void RequestTopologyRefresh() { topology_refresh_requested_.store(true); }
 
@@ -76,11 +80,19 @@ class ScreenCapturerDxgi : public ScreenCapturer {
     return monitor_index_.load(std::memory_order_relaxed);
   }
   bool SetTrueColor444Enabled(bool enabled) override {
+    if (enabled && !SupportsTrueColor444Capture()) {
+      true_color_444_.store(false, std::memory_order_relaxed);
+      return false;
+    }
     true_color_444_.store(enabled, std::memory_order_relaxed);
     return true;
   }
   bool IsTrueColor444Enabled() const override {
-    return true_color_444_.load(std::memory_order_relaxed);
+    return true_color_444_.load(std::memory_order_relaxed) &&
+           SupportsTrueColor444Capture();
+  }
+  bool SupportsTrueColor444Capture() const override {
+    return gpu_444_available_.load(std::memory_order_acquire);
   }
   bool SetHdrPassthroughEnabled(bool enabled) override {
     hdr_passthrough_.store(enabled, std::memory_order_release);
@@ -140,6 +152,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   std::atomic<bool> current_display_hdr_{false};
   std::atomic<bool> hdr_passthrough_{false};
   std::atomic<bool> cursor_fallback_{false};
+  std::atomic<bool> wgc_software_device_fallback_{false};
   std::atomic<ScreenCaptureMethod> requested_fallback_{ScreenCaptureMethod::Auto};
   Microsoft::WRL::ComPtr<WmfCaptureDemand> wmf_demand_;
   DXGI_MODE_ROTATION rotation_ = DXGI_MODE_ROTATION_IDENTITY;
@@ -155,6 +168,7 @@ class ScreenCapturerDxgi : public ScreenCapturer {
   std::atomic<bool> show_cursor_{true};
   std::atomic<bool> refresh_pointer_{false};
   std::atomic<bool> true_color_444_{false};
+  std::atomic<bool> gpu_444_available_{true};
   std::thread thread_;
   int fps_ = 60;
   const std::atomic<int>* const live_frame_rate_;

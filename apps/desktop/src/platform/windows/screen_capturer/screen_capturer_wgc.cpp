@@ -688,8 +688,41 @@ void ScreenCapturerWgc::SetNativeOutput(bool enabled) {
 }
 
 void ScreenCapturerWgc::SetNativeOutputOnWorker(bool enabled) {
+  const bool effective =
+      enabled && !software_device_enabled_.load(std::memory_order_acquire);
   for (auto& session : sessions_) {
-    if (session.session_) session.session_->SetNativeOutput(enabled);
+    if (session.session_) session.session_->SetNativeOutput(effective);
+  }
+}
+
+void ScreenCapturerWgc::SetSoftwareDevice(bool enabled) {
+  const bool previous =
+      software_device_enabled_.exchange(enabled, std::memory_order_acq_rel);
+  if (previous == enabled && !inited_.load(std::memory_order_acquire)) {
+    return;
+  }
+  const bool changed = previous != enabled;
+  RunOnMta([this, enabled, changed]() {
+    SetSoftwareDeviceOnWorker(enabled, changed);
+  });
+}
+
+void ScreenCapturerWgc::SetSoftwareDeviceOnWorker(bool enabled, bool changed) {
+  const bool was_inited = inited_.load(std::memory_order_acquire);
+  const bool was_running = running_.load(std::memory_order_acquire);
+  const bool show_cursor = last_show_cursor_;
+  const bool effective_native =
+      !enabled && native_output_enabled_.load(std::memory_order_relaxed);
+  for (auto& session : sessions_) {
+    if (session.session_) {
+      session.session_->SetSoftwareDevice(enabled);
+      session.session_->SetNativeOutput(effective_native);
+    }
+  }
+  if (changed && was_inited && !sessions_.empty()) {
+    if (RebuildSessionsOnWorker(monitor_index_) == 0 && was_running) {
+      StartOnWorker(show_cursor);
+    }
   }
 }
 
@@ -787,7 +820,11 @@ int ScreenCapturerWgc::RebuildSessionsOnWorker(int preferred_monitor_index) {
     sessions_.push_back(
         {std::make_unique<WgcSessionImpl>(0, frame_event_), false, false, false});
     sessions_.back().session_->RegisterObserver(this);
+    const bool use_software_device =
+        software_device_enabled_.load(std::memory_order_acquire);
+    sessions_.back().session_->SetSoftwareDevice(use_software_device);
     sessions_.back().session_->SetNativeOutput(
+        !use_software_device &&
         native_output_enabled_.load(std::memory_order_relaxed));
     const int error = sessions_.back().session_->Initialize(target_hwnd_);
     if (error != 0) {
@@ -837,7 +874,11 @@ int ScreenCapturerWgc::RebuildSessionsOnWorker(int preferred_monitor_index) {
     sessions_.push_back(
         {std::make_unique<WgcSessionImpl>(i, frame_event_), false, false, false});
     sessions_.back().session_->RegisterObserver(this);
+    const bool use_software_device =
+        software_device_enabled_.load(std::memory_order_acquire);
+    sessions_.back().session_->SetSoftwareDevice(use_software_device);
     sessions_.back().session_->SetNativeOutput(
+        !use_software_device &&
         native_output_enabled_.load(std::memory_order_relaxed));
     error = sessions_.back().session_->Initialize((HMONITOR)display.handle);
     if (error != 0) {

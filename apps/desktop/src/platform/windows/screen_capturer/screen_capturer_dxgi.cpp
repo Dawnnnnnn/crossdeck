@@ -268,6 +268,7 @@ int ScreenCapturerDxgi::Stop() {
   ReleaseDuplication();
   UpdatePublishedHdrState({});
   ReleaseCaptureD3DDevice(d3d_device_, d3d_context_);
+  gpu_444_available_.store(true, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lock(switch_mutex_);
     outputs_.clear();
@@ -467,11 +468,15 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
   software_cursor_output_ =
       has_output_desc && IsUsbmmiddDisplayDevice(output_desc.DeviceName);
   // NVIDIA can fault in a D3D11 fence wait after the first successful
-  // duplication of the isolated IDD. Select GDI before creating that device.
+  // duplication of the isolated IDD (#1105). Never create an NVIDIA hardware
+  // D3D11 device on the isolated privacy output; request WGC-WARP (software
+  // D3D11 device, no shared textures) with automatic fallback to GDI.
   if (software_cursor_output_ && adapter_desc.VendorId == 0x10de &&
       GetWindowsPrivacyOutputState() == PrivacyOutputState::isolated) {
-    LOG_INFO("DXGI: requesting GDI for the NVIDIA privacy display");
-    requested_fallback_ = ScreenCaptureMethod::Gdi;
+    LOG_INFO("DXGI: requesting WGC-WARP for the NVIDIA privacy display");
+    gpu_444_available_.store(false, std::memory_order_release);
+    wgc_software_device_fallback_.store(true, std::memory_order_release);
+    requested_fallback_ = ScreenCaptureMethod::Wgc;
     return false;
   }
 
@@ -492,6 +497,7 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
   if (FAILED(hr)) {
     LOG_ERROR("DXGI: create D3D device for output adapter {} failed, hr={}",
               monitor_index, (int)hr);
+    gpu_444_available_.store(false, std::memory_order_release);
     return false;
   }
   ReleaseCaptureD3DDevice(d3d_device_, d3d_context_);
@@ -512,6 +518,7 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
                                duplication_.GetAddressOf());
   if (FAILED(hr)) {
     LOG_ERROR("DXGI: DuplicateOutput failed, hr=0x{:08X}", static_cast<uint32_t>(hr));
+    gpu_444_available_.store(false, std::memory_order_release);
     if (hdr_white_scale_ > 0) {
       requested_fallback_ = ScreenCaptureMethod::Wgc;
     } else if (hr == DXGI_ERROR_UNSUPPORTED &&
@@ -531,6 +538,7 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
         d3d_device_.Get(), adapter_desc.VendorId, wmf_demand_, nullptr,
         true_color_444_.load(std::memory_order_relaxed));
   }
+  gpu_444_available_.store(gpu_frames_ != nullptr, std::memory_order_release);
   if (hdr_white_scale_ > 0) {
     const bool passthrough_ready =
         hdr_passthrough_.load(std::memory_order_acquire) &&
@@ -574,6 +582,7 @@ void ScreenCapturerDxgi::ReleaseDuplication() {
   display_refresh_hz_.store(0, std::memory_order_relaxed);
   requested_fallback_ = ScreenCaptureMethod::Auto;
   cursor_fallback_ = false;
+  wgc_software_device_fallback_.store(false, std::memory_order_release);
   wmf_demand_.Reset();
   readback_ = {};
   read_slot_ = pending_readbacks_ = 0;
@@ -1054,6 +1063,10 @@ void ScreenCapturerDxgi::CaptureLoop() {
                    want_444 ? "requested" : "disabled");
           if (ID3D11Texture2D* clean = gpu_frames_->CleanDesktop()) {
             if (auto converted = gpu_frames_->Convert(clean)) {
+              if (want_444 && converted->Descriptor()->type !=
+                                  MiniRtcNativeVideoFrameD3D11Ayuv444) {
+                gpu_444_available_.store(false, std::memory_order_release);
+              }
               cached_gpu = std::move(converted);
               cached_cpu.reset();
             }
@@ -1193,8 +1206,8 @@ void ScreenCapturerDxgi::CaptureLoop() {
       cached_gpu.Reset();
       clean_cpu_from_gpu = false;
       clean_argb_width_ = clean_argb_height_ = 0;
+      const bool want_444 = true_color_444_.load(std::memory_order_relaxed);
       if (gpu_frames_) {
-        const bool want_444 = true_color_444_.load(std::memory_order_relaxed);
         if (gpu_frames_->PreferAyuv444() != want_444) {
           gpu_frames_->SetPreferAyuv444(want_444);
           LOG_INFO("DXGI: true-color 4:4:4 capture {}",
@@ -1203,6 +1216,16 @@ void ScreenCapturerDxgi::CaptureLoop() {
       }
       if (!cursor.draw && gpu_frames_ && (!wmf_demand_ || wmf_demand_->TryNative()))
         cached_gpu = gpu_frames_->Convert(texture);
+      if (want_444) {
+        if (!gpu_frames_ ||
+            (cached_gpu && cached_gpu->Descriptor()->type !=
+                               MiniRtcNativeVideoFrameD3D11Ayuv444)) {
+          gpu_444_available_.store(false, std::memory_order_release);
+        } else if (cached_gpu && cached_gpu->Descriptor()->type ==
+                                     MiniRtcNativeVideoFrameD3D11Ayuv444) {
+          gpu_444_available_.store(true, std::memory_order_release);
+        }
+      }
       const bool submitted = cached_gpu || QueueReadback(texture, cursor.already_embedded);
       acquired_tex.Reset();
       desktop_resource.Reset();

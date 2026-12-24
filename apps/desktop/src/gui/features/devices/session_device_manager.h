@@ -194,6 +194,11 @@ public:
   void SetDesiredTrueColor444(bool enabled) {
     desired_true_color_444_.store(enabled, std::memory_order_relaxed);
   }
+  // Thread-safe atomic read of the last observed capture 4:4:4 capability.
+  bool SupportsTrueColor444Capture() const;
+  // Device/UI thread only: queries the live capturer and refreshes the atomic
+  // cache returned by SupportsTrueColor444Capture().
+  bool RefreshTrueColor444CaptureSupport();
   bool IsTrueColor444CaptureActive() const;
 
   // Snapshot of the capture displays. The UI thread refreshes the list every
@@ -321,7 +326,9 @@ private:
   std::mutex capture_delivery_mutex_;
   std::atomic<bool> capture_restart_pending_{true};
   std::atomic<bool> desired_true_color_444_{false};
+  std::atomic<bool> capture_444_supported_{false};
   bool last_synced_true_color_444_ = false;
+  bool last_observed_capture_444_supported_ = false;
   bool last_frame_from_secure_desktop_ = false;
   std::atomic<int> capture_frame_rate_{60};
   std::chrono::steady_clock::time_point next_frame_deadline_{};

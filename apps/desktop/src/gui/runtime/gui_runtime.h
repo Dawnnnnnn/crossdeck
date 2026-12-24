@@ -527,7 +527,10 @@ class GuiRuntime : protected gui_detail::GuiState {
                                 const RemoteUpdateCommand& command);
   void SendRemoteUpdateStatus(const std::string& remote_id,
                               const RemoteUpdateStatus& status);
-  void SetControllerTrueColor444(const std::string& id, bool enabled);
+  void SetControllerTrueColor444(const std::string& id, bool enabled,
+                                 bool requested = false);
+  void MarkHostTrueColor444StateDirty();
+  void TickHostTrueColor444State();
   bool SetControllerHdr10Bit(const std::string& id, bool enabled);
   void RememberHostControllerVideoSettings(const std::string& id,
                                            const VideoSettings& settings);
@@ -806,8 +809,11 @@ class GuiRuntime : protected gui_detail::GuiState {
 #endif
   std::mutex true_color_444_controllers_mutex_;
   std::set<std::string> true_color_444_controllers_;
+  std::set<std::string> true_color_444_requested_controllers_;
   std::set<std::string> hdr_10bit_controllers_;
   std::map<std::string, VideoSettings> host_controller_video_settings_;
+  std::atomic<bool> host_true_color_444_state_dirty_{true};
+  std::chrono::steady_clock::time_point last_host_444_poll_{};
   std::atomic<bool> desired_hdr_passthrough_{false};
   std::atomic<bool> last_synced_hdr_passthrough_{false};
   mutable std::atomic<bool> host_display_hdr_active_cached_{false};

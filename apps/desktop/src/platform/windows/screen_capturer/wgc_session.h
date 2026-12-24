@@ -39,6 +39,7 @@ class WgcSession {
 
   virtual void RegisterObserver(wgc_session_observer* observer) = 0;
   virtual void SetNativeOutput(bool enabled) = 0;
+  virtual void SetSoftwareDevice(bool enabled) { (void)enabled; }
 
   virtual int Start(bool show_cursor) = 0;
   virtual int Stop() = 0;

@@ -1,5 +1,6 @@
 #include "audio_jitter_buffer.h"
 #include "congestion_control.h"
+#include "encoder_bitrate_adjuster.h"
 #include "h26x_bitstream.h"
 #include "nack_requester.h"
 #include "native_video_frame.h"
@@ -7,7 +8,11 @@
 #include "pacing_controller.h"
 #include "pacing_policy.h"
 
-// Standalone QoS gate links qos/ and common/ objects without rtp_packet/.
+// Standalone QoS gate links qos/ and common/ objects without rtp_packet/ or libyuv.
+#define MINIRTC_RESOLUTION_ADAPTER_NO_LIBYUV
+#include "resolution_adapter.cpp"
+#undef MINIRTC_RESOLUTION_ADAPTER_NO_LIBYUV
+#include "nv_encoder_d3d11.cpp"
 #include "rtp_packet.cpp"
 #include "rtp_packet_to_send.cpp"
 #include "rtp_timestamp.h"
@@ -17,8 +22,10 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <memory>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -2023,6 +2030,364 @@ bool TestFiveTierVideoQualityBitratePolicy() {
   return ok;
 }
 
+bool TestFrameRateForBudgetQualityDecouplingAndCongestion() {
+  using namespace minirtc;
+  bool ok = true;
+
+  const MiniRtcVideoQuality qualities[] = {
+      MiniRtcVideoQualityLow,
+      MiniRtcVideoQualityMedium,
+      MiniRtcVideoQualityHigh,
+      MiniRtcVideoQualityUltra,
+      MiniRtcVideoQualityOriginal,
+  };
+  const std::pair<int, int> resolutions[] = {
+      {1280, 720},
+      {1920, 1080},
+      {2560, 1440},
+      {3840, 2160},
+  };
+  const int target_fps_list[] = {60, 120, 144};
+  const MiniRtcVideoDegradationPreference preferences[] = {
+      MiniRtcVideoDegradationPreferenceMaintainResolution,
+      MiniRtcVideoDegradationPreferenceBalanced,
+  };
+
+  // 1. Full 5-tier quality x 4 resolutions x 3 frame rates matrix:
+  //    reaching the quality bitrate ceiling OR having abundant network budget
+  //    (e.g. 100 Mbps LAN/P2P) must always admit full configured frame rate,
+  //    and minor 5% jitter below the ceiling must hold full frame rate.
+  for (MiniRtcVideoQuality quality : qualities) {
+    for (const auto& [width, height] : resolutions) {
+      for (int target_fps : target_fps_list) {
+        for (MiniRtcVideoDegradationPreference pref : preferences) {
+          for (bool hevc : {false, true}) {
+            ResolutionAdapter adapter(quality, target_fps,
+                                      MiniRtcVideoContentTypeScreenContent,
+                                      pref, hevc);
+            const int ceiling = adapter.MaxMediaBitrate(width, height);
+            ok &= Expect(ceiling > 0,
+                         "MaxMediaBitrate must be positive for screen content");
+            ok &= Expect(adapter.FrameRateForBudget(ceiling, width, height, 0) ==
+                             target_fps,
+                         "FrameRateForBudget at quality ceiling must return full target fps");
+            ok &= Expect(adapter.FrameRateForBudget(100'000'000, width, height, 0) ==
+                             target_fps,
+                         "FrameRateForBudget with abundant 100 Mbps network budget must return full target fps");
+            const int near_ceiling =
+                static_cast<int>(static_cast<int64_t>(ceiling) * 95 / 100);
+            ok &= Expect(adapter.FrameRateForBudget(near_ceiling, width, height,
+                                                    target_fps) == target_fps,
+                         "FrameRateForBudget must hold full fps under 5% near-ceiling jitter");
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Real network congestion must still degrade frame rate smoothly under
+  //    MaintainResolution (240 kbps / 1.5 Mbps / 3 Mbps / 8 Mbps).
+  {
+    // Exact video_toolbox_admission_rate_test contract: 3456x2160@30fps at 240 kbps -> 5 fps.
+    ResolutionAdapter vt_adapter(
+        MiniRtcVideoQualityHigh, 30, MiniRtcVideoContentTypeScreenContent,
+        MiniRtcVideoDegradationPreferenceMaintainResolution, true);
+    ok &= Expect(vt_adapter.FrameRateForBudget(240'000, 3456, 2160, 30) == 5,
+                 "3456x2160@30fps at 240 kbps must degrade to 5 fps");
+
+    // 4K@60fps High (20M ceiling) under progressive congestion.
+    ResolutionAdapter uhd60(
+        MiniRtcVideoQualityHigh, 60, MiniRtcVideoContentTypeScreenContent,
+        MiniRtcVideoDegradationPreferenceMaintainResolution, true);
+    ok &= Expect(uhd60.FrameRateForBudget(240'000, 3840, 2160, 60) == 5,
+                 "4K@60fps High at 240 kbps must degrade to 5 fps");
+    ok &= Expect(uhd60.FrameRateForBudget(1'500'000, 3840, 2160, 60) == 5,
+                 "4K@60fps High at 1.5 Mbps must degrade to 5 fps");
+    ok &= Expect(uhd60.FrameRateForBudget(3'000'000, 3840, 2160, 60) == 5,
+                 "4K@60fps High at 3 Mbps must degrade to 5 fps");
+    const int uhd_8m = uhd60.FrameRateForBudget(8'000'000, 3840, 2160, 60);
+    ok &= Expect(uhd_8m == 15,
+                 "4K@60fps High at 8 Mbps must degrade smoothly to 15 fps");
+    const int uhd_15m = uhd60.FrameRateForBudget(15'000'000, 3840, 2160, 0);
+    ok &= Expect(uhd_15m == 30,
+                 "4K@60fps High at 15 Mbps (below 20M ceiling) must step to 30 fps");
+
+    // 1440p@120fps High (20M ceiling) under progressive congestion.
+    ResolutionAdapter qhd120(
+        MiniRtcVideoQualityHigh, 120, MiniRtcVideoContentTypeScreenContent,
+        MiniRtcVideoDegradationPreferenceMaintainResolution, true);
+    const int qhd_240k = qhd120.FrameRateForBudget(240'000, 2560, 1440, 120);
+    const int qhd_1_5m = qhd120.FrameRateForBudget(1'500'000, 2560, 1440, 120);
+    const int qhd_3m = qhd120.FrameRateForBudget(3'000'000, 2560, 1440, 120);
+    const int qhd_8m = qhd120.FrameRateForBudget(8'000'000, 2560, 1440, 120);
+    const int qhd_20m = qhd120.FrameRateForBudget(20'000'000, 2560, 1440, 120);
+    ok &= Expect(qhd_240k == 5 && qhd_1_5m == 5 && qhd_3m == 5 &&
+                     qhd_8m == 20 && qhd_20m == 120,
+                 "1440p@120fps High must degrade at 240k/1.5M/3M/8M and hit 120 fps at 20M");
+
+    // 1080p@60fps Medium (10M ceiling) under congestion.
+    ResolutionAdapter fhd60(
+        MiniRtcVideoQualityMedium, 60, MiniRtcVideoContentTypeScreenContent,
+        MiniRtcVideoDegradationPreferenceMaintainResolution, false);
+    ok &= Expect(fhd60.FrameRateForBudget(240'000, 1920, 1080, 60) == 5 &&
+                     fhd60.FrameRateForBudget(1'500'000, 1920, 1080, 60) == 5 &&
+                     fhd60.FrameRateForBudget(3'000'000, 1920, 1080, 60) == 12 &&
+                     fhd60.FrameRateForBudget(8'000'000, 1920, 1080, 0) == 30 &&
+                     fhd60.FrameRateForBudget(10'000'000, 1920, 1080, 0) == 60,
+                 "1080p@60fps Medium must degrade on real congestion and unlock 60 fps at 10M");
+
+    // 720p@60fps Low (4M ceiling) under congestion.
+    ResolutionAdapter hd60(
+        MiniRtcVideoQualityLow, 60, MiniRtcVideoContentTypeScreenContent,
+        MiniRtcVideoDegradationPreferenceMaintainResolution, false);
+    ok &= Expect(hd60.FrameRateForBudget(240'000, 1280, 720, 60) == 5 &&
+                     hd60.FrameRateForBudget(1'500'000, 1280, 720, 60) == 20 &&
+                     hd60.FrameRateForBudget(3'000'000, 1280, 720, 0) == 30 &&
+                     hd60.FrameRateForBudget(4'000'000, 1280, 720, 0) == 60,
+                 "720p@60fps Low must degrade at 240k/1.5M/3M and unlock 60 fps at 4M");
+  }
+
+  // 3. Delta-frame boost above 30 fps requires >= 2/3 motion budget; congested
+  //    high-res links stay <= 30 fps while fast links with tiny deltas unlock > 60 fps.
+  {
+    ResolutionAdapter qhd_ultra_120(
+        MiniRtcVideoQualityUltra, 120, MiniRtcVideoContentTypeScreenContent,
+        MiniRtcVideoDegradationPreferenceMaintainResolution, true);
+    const int motion_only =
+        qhd_ultra_120.FrameRateForBudget(25'000'000, 2560, 1440, 0, 0);
+    const int delta_boosted =
+        qhd_ultra_120.FrameRateForBudget(25'000'000, 2560, 1440, 0, 120);
+    ok &= Expect(motion_only < 120 && delta_boosted == 120,
+                 "fast link with >=2/3 motion budget and high delta_fps must unlock 120 fps");
+
+    ResolutionAdapter uhd_high_120(
+        MiniRtcVideoQualityHigh, 120, MiniRtcVideoContentTypeScreenContent,
+        MiniRtcVideoDegradationPreferenceMaintainResolution, true);
+    const int congested_delta =
+        uhd_high_120.FrameRateForBudget(8'000'000, 3840, 2160, 0, 120);
+    ok &= Expect(congested_delta <= 30,
+                 "congested 4K link at 8 Mbps must stay <= 30 fps even with high delta_fps");
+  }
+
+  return ok;
+}
+
+bool TestDeltaFrameRateForBudgetHighAndLowBudget() {
+  using namespace minirtc;
+  bool ok = true;
+
+  // 1. High budget with short sample (count = 4 < 5): must reach configured
+  //    fps ceiling (120 fps) instead of being hard-capped at 30 fps.
+  {
+    EncoderBitrateAdjuster adjuster;
+    adjuster.SetTargetRate(15'000'000, 120, 1000);
+    for (int i = 0; i < 4; ++i) {
+      adjuster.OnEncodedFrame(10'000, false, 1000 + i * 16);
+    }
+    const int fps = adjuster.DeltaFrameRateForBudget(1060, 15'000'000);
+    ok &= Expect(fps == 120,
+                 "high-budget short-sample DeltaFrameRateForBudget must reach 120 fps without 30 fps cap");
+  }
+
+  // 2. High budget when latest delta is the peak sample (peak-guard branch):
+  //    must still reach configured 60 fps when even peak frames fit easily.
+  {
+    EncoderBitrateAdjuster adjuster;
+    adjuster.SetTargetRate(10'000'000, 60, 2000);
+    for (int i = 0; i < 5; ++i) {
+      adjuster.OnEncodedFrame(6'000, false, 2000 + i * 16);
+    }
+    adjuster.OnEncodedFrame(12'000, false, 2080);  // latest == largest
+    const int fps = adjuster.DeltaFrameRateForBudget(2096, 10'000'000);
+    ok &= Expect(fps == 60,
+                 "high-budget peak-guard DeltaFrameRateForBudget must reach 60 fps without 30 fps cap");
+  }
+
+  // 3. High budget at 144 fps with steady scrolling deltas reaches 144 fps.
+  {
+    EncoderBitrateAdjuster adjuster;
+    adjuster.SetTargetRate(20'000'000, 144, 3000);
+    for (int i = 0; i < 12; ++i) {
+      adjuster.OnEncodedFrame(8'000, false, 3000 + i * 7);
+    }
+    const int fps = adjuster.DeltaFrameRateForBudget(3090, 20'000'000);
+    ok &= Expect(fps == 144,
+                 "high-budget 144 fps adjuster must reach 144 fps");
+  }
+
+  // 4. Low budget naturally falls back to <= 30 fps.
+  {
+    EncoderBitrateAdjuster adjuster;
+    adjuster.SetTargetRate(1'500'000, 120, 4000);
+    for (int i = 0; i < 4; ++i) {
+      adjuster.OnEncodedFrame(10'000, false, 4000 + i * 33);
+    }
+    const int fps_1_5m = adjuster.DeltaFrameRateForBudget(4120, 1'500'000);
+    const int fps_1_2m = adjuster.DeltaFrameRateForBudget(4120, 1'200'000);
+    ok &= Expect(fps_1_5m == 15 && fps_1_2m == 12,
+                 "low-budget DeltaFrameRateForBudget must fall back naturally to 15/12 fps (<=30)");
+  }
+
+  // 5. Low budget with an earlier peak uses conservative + 2x average growth
+  //    and still stays <= 30 fps.
+  {
+    EncoderBitrateAdjuster adjuster;
+    adjuster.SetTargetRate(2'000'000, 60, 5000);
+    adjuster.OnEncodedFrame(25'000, false, 5000);  // older peak
+    for (int i = 1; i <= 8; ++i) {
+      adjuster.OnEncodedFrame(6'000, false, 5000 + i * 33);
+    }
+    const int fps = adjuster.DeltaFrameRateForBudget(5300, 2'000'000);
+    ok &= Expect(fps == 18 && fps <= 30,
+                 "2 Mbps link with older peak must stay conservatively at 18 fps (<=30)");
+  }
+
+  // 6. Configured 30 fps ceiling and invalid/stale/rate-dropped guards remain intact.
+  {
+    EncoderBitrateAdjuster adjuster;
+    adjuster.SetTargetRate(20'000'000, 30, 6000);
+    for (int i = 0; i < 5; ++i) {
+      adjuster.OnEncodedFrame(4'000, false, 6000 + i * 33);
+    }
+    ok &= Expect(adjuster.DeltaFrameRateForBudget(6150, 20'000'000) == 30,
+                 "configured 30 fps ceiling must not be exceeded");
+    ok &= Expect(adjuster.DeltaFrameRateForBudget(6150, 0) == 0,
+                 "zero media budget must return 0");
+    ok &= Expect(adjuster.DeltaFrameRateForBudget(6700, 20'000'000) == 0,
+                 "stale sample (>500 ms) must return 0");
+    adjuster.OnFrameOpportunity(6150, false);
+    adjuster.OnFrameOpportunity(6166, true);
+    ok &= Expect(adjuster.DeltaFrameRateForBudget(6200, 20'000'000) == 0,
+                 "recent rate drop (<1000 ms) must suppress delta boost");
+  }
+
+  return ok;
+}
+
+bool TestConvertNv12ToAyuvByteEquivalence() {
+  using namespace minirtc;
+  bool ok = true;
+
+  auto reference_convert = [](const uint8_t* nv12, uint32_t width,
+                              uint32_t height) {
+    std::vector<uint8_t> out;
+    if (!nv12 || width == 0u || height == 0u) return out;
+    out.resize(static_cast<size_t>(width) * height * 4u);
+    const uint8_t* y_plane = nv12;
+    const uint8_t* uv_plane = nv12 + static_cast<size_t>(width) * height;
+    const uint32_t width_even = width & ~1u;
+    for (uint32_t row = 0u; row < height; ++row) {
+      const uint8_t* y_row = y_plane + static_cast<size_t>(row) * width;
+      const uint8_t* uv_row =
+          uv_plane + static_cast<size_t>(row >> 1u) * width;
+      uint8_t* dst = out.data() + static_cast<size_t>(row) * width * 4u;
+      for (uint32_t col = 0u; col < width; ++col) {
+        const uint32_t uv_col = col & ~1u;
+        uint8_t u = 0x80u;
+        uint8_t v = 0x80u;
+        if (uv_col + 1u < width) {
+          u = uv_row[uv_col];
+          v = uv_row[uv_col + 1u];
+        } else if (width_even >= 2u) {
+          u = uv_row[width_even - 2u];
+          v = uv_row[width_even - 1u];
+        }
+        dst[0] = v;
+        dst[1] = u;
+        dst[2] = y_row[col];
+        dst[3] = 0xFFu;
+        dst += 4;
+      }
+    }
+    return out;
+  };
+
+  // 1. Empty / null inputs clear destination safely.
+  {
+    std::vector<uint8_t> out = {1, 2, 3, 4};
+    ConvertNv12ToAyuv(nullptr, 4, 4, out);
+    ok &= Expect(out.empty(), "null input must clear output");
+    const uint8_t dummy = 0;
+    out = {1, 2, 3, 4};
+    ConvertNv12ToAyuv(&dummy, 0, 4, out);
+    ok &= Expect(out.empty(), "zero width must clear output");
+    out = {1, 2, 3, 4};
+    ConvertNv12ToAyuv(&dummy, 4, 0, out);
+    ok &= Expect(out.empty(), "zero height must clear output");
+  }
+
+  // 2. Exact hand-verified 4x4 layout check (little-endian 0xAAYYUUVV -> V, U, Y, 0xFF).
+  {
+    std::vector<uint8_t> nv12(4u * 4u + 4u * 2u, 0u);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+      nv12[i] = static_cast<uint8_t>(16u + i * 10u);
+    }
+    // UV row 0 (shared by Y rows 0 and 1): pair0=(U=0x11,V=0x22), pair1=(U=0x33,V=0x44)
+    nv12[16] = 0x11u;
+    nv12[17] = 0x22u;
+    nv12[18] = 0x33u;
+    nv12[19] = 0x44u;
+    // UV row 1 (shared by Y rows 2 and 3): pair0=(U=0x55,V=0x66), pair1=(U=0x77,V=0x88)
+    nv12[20] = 0x55u;
+    nv12[21] = 0x66u;
+    nv12[22] = 0x77u;
+    nv12[23] = 0x88u;
+
+    std::vector<uint8_t> actual;
+    ConvertNv12ToAyuv(nv12.data(), 4u, 4u, actual);
+    ok &= Expect(actual.size() == 64u, "4x4 AYUV output must be 64 bytes");
+    // Pixel (0,0): Y=16, U=0x11, V=0x22 -> bytes [0x22, 0x11, 16, 0xFF]
+    // Pixel (0,1): Y=26, U=0x11, V=0x22 -> bytes [0x22, 0x11, 26, 0xFF]
+    // Pixel (1,2): Y=76, U=0x33, V=0x44 -> bytes [0x44, 0x33, 76, 0xFF]
+    // Pixel (3,3): Y=166, U=0x77, V=0x88 -> bytes [0x88, 0x77, 166, 0xFF]
+    ok &= Expect(actual[0] == 0x22u && actual[1] == 0x11u &&
+                     actual[2] == 16u && actual[3] == 0xFFu &&
+                     actual[4] == 0x22u && actual[5] == 0x11u &&
+                     actual[6] == 26u && actual[7] == 0xFFu &&
+                     actual[(1u * 4u + 2u) * 4u + 0u] == 0x44u &&
+                     actual[(1u * 4u + 2u) * 4u + 1u] == 0x33u &&
+                     actual[(1u * 4u + 2u) * 4u + 2u] == 76u &&
+                     actual[(1u * 4u + 2u) * 4u + 3u] == 0xFFu &&
+                     actual[(3u * 4u + 3u) * 4u + 0u] == 0x88u &&
+                     actual[(3u * 4u + 3u) * 4u + 1u] == 0x77u &&
+                     actual[(3u * 4u + 3u) * 4u + 2u] == 166u &&
+                     actual[(3u * 4u + 3u) * 4u + 3u] == 0xFFu,
+                 "4x4 ConvertNv12ToAyuv must match exact V,U,Y,0xFF byte order and UV sharing");
+  }
+
+  // 3. Exhaustive byte-for-byte equivalence across even, non-4-multiple,
+  //    odd-width, odd-height, degenerate 1x1, and 1080p frames (ASan-checked).
+  const std::pair<uint32_t, uint32_t> dims[] = {
+      {1u, 1u},
+      {1u, 3u},
+      {2u, 2u},
+      {3u, 2u},
+      {3u, 3u},
+      {4u, 4u},
+      {5u, 4u},
+      {5u, 3u},
+      {6u, 4u},
+      {6u, 3u},
+      {17u, 13u},
+      {1920u, 1080u},
+  };
+  std::vector<uint8_t> actual;
+  for (const auto& [w, h] : dims) {
+    const size_t y_bytes = static_cast<size_t>(w) * h;
+    const size_t uv_bytes = static_cast<size_t>(w) * ((h + 1u) / 2u);
+    std::vector<uint8_t> nv12(y_bytes + uv_bytes);
+    for (size_t i = 0; i < nv12.size(); ++i) {
+      nv12[i] = static_cast<uint8_t>((i * 73u + 29u) & 0xFFu);
+    }
+    ConvertNv12ToAyuv(nv12.data(), w, h, actual);
+    const auto expected = reference_convert(nv12.data(), w, h);
+    ok &= Expect(actual == expected,
+                 "ConvertNv12ToAyuv output must be byte-for-byte identical to reference across all dimensions");
+  }
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -2042,6 +2407,9 @@ int main() {
   ok &= TestHevc444SpsDetection();
   ok &= TestLanFiveMbpsStartupAndDeferredPromotion();
   ok &= TestFiveTierVideoQualityBitratePolicy();
+  ok &= TestFrameRateForBudgetQualityDecouplingAndCongestion();
+  ok &= TestDeltaFrameRateForBudgetHighAndLowBudget();
+  ok &= TestConvertNv12ToAyuvByteEquivalence();
   if (ok) {
     std::cout << "ALL qos_low_latency_test checks passed.\n";
   }

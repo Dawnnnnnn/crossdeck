@@ -73,6 +73,8 @@ CROSSDESK_WGC_PLUGIN_API void CrossDeskSetWgcPointerRefresh(
     crossdesk::ScreenCapturer* capturer, bool enabled);
 CROSSDESK_WGC_PLUGIN_API void CrossDeskSetWgcNativeOutput(
     crossdesk::ScreenCapturer* capturer, bool enabled);
+CROSSDESK_WGC_PLUGIN_API void CrossDeskSetWgcSoftwareDevice(
+    crossdesk::ScreenCapturer* capturer, bool enabled);
 }
 
 namespace crossdesk {

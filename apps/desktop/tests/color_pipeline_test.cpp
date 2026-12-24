@@ -501,6 +501,174 @@ bool TestSourceContracts() {
                        std::string::npos,
                "nvidia_video_encoder.cpp must dynamically tag BT.2020 PQ / BT.709 Full / BT.601 Studio VUI across H.264/H.265/AV1");
 
+  // 5. True-color 4:4:4 capture-capability gating & dynamic resync contracts.
+  const std::string capturer_h =
+      ReadFile(root / "apps/desktop/src/screen_capturer/screen_capturer.h");
+  const std::string dxgi_h = ReadFile(
+      root / "apps/desktop/src/platform/windows/screen_capturer/screen_capturer_dxgi.h");
+  const std::string wgc_plugin_h = ReadFile(
+      root / "apps/desktop/src/platform/windows/screen_capturer/wgc_plugin_capturer.h");
+  const std::string win_cap_cpp = ReadFile(
+      root / "apps/desktop/src/platform/windows/screen_capturer/screen_capturer_win.cpp");
+  const std::string device_mgr_cpp = ReadFile(
+      root / "apps/desktop/src/gui/features/devices/session_device_manager.cpp");
+  const std::string peer_cb_cpp = ReadFile(
+      root / "apps/desktop/src/gui/runtime/peer_data_callbacks.cpp");
+  const std::string gui_runtime_cpp = ReadFile(
+      root / "apps/desktop/src/gui/runtime/gui_runtime.cpp");
+
+  const auto hdr_meta_pos = capturer_h.find("GetCurrentDisplayHdrMetadata");
+  const auto tc444_cap_pos =
+      capturer_h.find("virtual bool SupportsTrueColor444Capture() const { return false; }");
+  ok &= Expect(hdr_meta_pos != std::string::npos &&
+                   tc444_cap_pos != std::string::npos &&
+                   tc444_cap_pos > hdr_meta_pos,
+               "ScreenCapturer::SupportsTrueColor444Capture() must be appended after GetCurrentDisplayHdrMetadata to preserve WGC plugin vtable");
+
+  ok &= Expect(dxgi_h.find("bool SupportsTrueColor444Capture() const override") !=
+                   std::string::npos &&
+                   dxgi_h.find("gpu_444_available_") != std::string::npos,
+               "ScreenCapturerDxgi must report 4:4:4 capture capability from gpu_444_available_");
+  ok &= Expect(wgc_plugin_h.find("bool SupportsTrueColor444Capture() const override { return false; }") !=
+                   std::string::npos,
+               "WgcPluginCapturer must return false for SupportsTrueColor444Capture without cross-DLL vtable call");
+  ok &= Expect(win_cap_cpp.find("bool ScreenCapturerWin::SupportsTrueColor444Capture() const") !=
+                   std::string::npos &&
+                   win_cap_cpp.find("impl_->SupportsTrueColor444Capture()") !=
+                       std::string::npos,
+               "ScreenCapturerWin must delegate SupportsTrueColor444Capture to active impl_");
+  ok &= Expect(device_mgr_cpp.find("bool SessionDeviceManager::SupportsTrueColor444Capture() const") !=
+                   std::string::npos &&
+                   device_mgr_cpp.find("bool SessionDeviceManager::RefreshTrueColor444CaptureSupport()") !=
+                       std::string::npos &&
+                   device_mgr_cpp.find("capture_444_supported_.load(std::memory_order_acquire)") !=
+                       std::string::npos &&
+                   device_mgr_cpp.find("owner_.MarkHostTrueColor444StateDirty();") !=
+                       std::string::npos &&
+                   device_mgr_cpp.find("owner_.TickHostTrueColor444State();") !=
+                       std::string::npos,
+               "SessionDeviceManager must expose lock-free SupportsTrueColor444Capture, UI-thread RefreshTrueColor444CaptureSupport, and trigger 4:4:4 resync");
+  ok &= Expect(peer_cb_cpp.find("runtime->devices_.SupportsTrueColor444Capture()") !=
+                   std::string::npos &&
+                   peer_cb_cpp.find("const bool want_444 = encoder_444_eligible && capture_444_supported;") !=
+                       std::string::npos,
+               "peer_data_callbacks.cpp must require both encoder and capture 4:4:4 support before enabling MiniRtcVideoChroma444");
+  ok &= Expect(gui_runtime_cpp.find("void GuiRuntime::TickHostTrueColor444State()") !=
+                   std::string::npos &&
+                   gui_runtime_cpp.find("devices_.RefreshTrueColor444CaptureSupport()") !=
+                       std::string::npos &&
+                   gui_runtime_cpp.find("Host 4:4:4 capture unavailable; downgraded controller={} to 4:2:0") !=
+                       std::string::npos &&
+                   gui_runtime_cpp.find("Host 4:4:4 capture restored; re-enabled 4:4:4 for controller={}") !=
+                       std::string::npos &&
+                   gui_runtime_cpp.find("MiniRtcVideoChroma420") != std::string::npos &&
+                   gui_runtime_cpp.find("MiniRtcVideoChroma444") != std::string::npos,
+               "GuiRuntime::TickHostTrueColor444State must refresh capability on UI thread and dynamically downgrade/restore 4:4:4 on backend transitions");
+
+  return ok;
+}
+
+bool TestTrueColor444CaptureGatingStateMachine() {
+  bool ok = true;
+
+  struct Host444State {
+    bool encoder_444_hw = true;
+    bool capture_444_supported = true;
+    bool codec_accepts_444 = true;
+    bool hdr_active = false;
+    bool requested = false;
+    bool active = false;
+    int encoder_chroma = 420;
+    int status_pushes = 0;
+    int upgrade_attempts = 0;
+
+    bool HandleVideoSettings(bool client_chroma_444, bool client_hdr_10bit) {
+      if (client_hdr_10bit && !client_chroma_444) {
+        hdr_active = true;
+        requested = false;
+        active = false;
+        encoder_chroma = 420;
+        return false;
+      }
+      hdr_active = false;
+      const bool eligible = client_chroma_444 && encoder_444_hw;
+      const bool want = eligible && capture_444_supported;
+      if (want) {
+        ++upgrade_attempts;
+        active = codec_accepts_444;
+        encoder_chroma = active ? 444 : 420;
+      } else {
+        active = false;
+        encoder_chroma = 420;
+      }
+      requested = active || (eligible && !capture_444_supported);
+      return active;
+    }
+
+    void Tick() {
+      if (!capture_444_supported) {
+        if (active) {
+          active = false;
+          encoder_chroma = 420;
+          ++status_pushes;
+        }
+        return;
+      }
+      if (hdr_active || !requested || active || !encoder_444_hw) return;
+      ++upgrade_attempts;
+      if (codec_accepts_444) {
+        active = true;
+        encoder_chroma = 444;
+        ++status_pushes;
+      } else {
+        requested = false;
+      }
+    }
+  };
+
+  // 1. GDI / WGC-WARP (capture_444_supported=false) refuses pseudo-4:4:4.
+  Host444State s;
+  s.capture_444_supported = false;
+  ok &= Expect(!s.HandleVideoSettings(/*client_chroma_444=*/true, false) &&
+                   s.encoder_chroma == 420 && s.requested && !s.active,
+               "GDI/WGC-WARP must reject pseudo-4:4:4 while retaining 4:4:4 intent");
+
+  // 2. Exiting privacy restores DXGI (capture_444_supported=true) -> auto-enables true 4:4:4.
+  s.capture_444_supported = true;
+  s.Tick();
+  ok &= Expect(s.active && s.encoder_chroma == 444 && s.status_pushes == 1,
+               "Restoring DXGI must automatically re-enable true 4:4:4 and push status");
+
+  // 3. Entering privacy (DXGI -> WGC-WARP/GDI) -> auto-downgrades to 4:2:0 and pushes status.
+  s.capture_444_supported = false;
+  s.Tick();
+  ok &= Expect(!s.active && s.encoder_chroma == 420 && s.requested &&
+                   s.status_pushes == 2,
+               "Falling back to WGC-WARP/GDI must downgrade encoder to 4:2:0 and push status");
+
+  // 4. Manual 4:4:4 disable must not auto-restore when DXGI returns.
+  ok &= Expect(!s.HandleVideoSettings(false, false) && !s.requested && !s.active,
+               "Explicit 4:4:4 off must clear retained intent");
+  s.capture_444_supported = true;
+  s.Tick();
+  ok &= Expect(!s.active && s.encoder_chroma == 420 && s.status_pushes == 2,
+               "Explicitly disabled 4:4:4 must remain off after DXGI returns");
+
+  // 5. Non-HEVC peer (codec_accepts_444=false) must not spin-retry on ticks.
+  Host444State av1_peer;
+  av1_peer.capture_444_supported = false;
+  av1_peer.codec_accepts_444 = false;
+  av1_peer.HandleVideoSettings(true, false);
+  av1_peer.capture_444_supported = true;
+  av1_peer.Tick();
+  const int attempts_after_first = av1_peer.upgrade_attempts;
+  av1_peer.Tick();
+  av1_peer.Tick();
+  ok &= Expect(!av1_peer.active && av1_peer.encoder_chroma == 420 &&
+                   attempts_after_first == 1 &&
+                   av1_peer.upgrade_attempts == 1,
+               "Codec 4:4:4 rejection must not spin-retry across subsequent ticks");
+
   return ok;
 }
 
@@ -513,6 +681,7 @@ int main() {
   ok &= TestClearTypeSubpixel2x2AveragingVsPointSample();
   ok &= TestSdrColorNormalizationConsistency();
   ok &= TestSourceContracts();
+  ok &= TestTrueColor444CaptureGatingStateMachine();
   if (ok) {
     std::cout << "PASS: color pipeline verification tests\n";
   }

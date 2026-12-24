@@ -172,17 +172,20 @@ class EncoderBitrateAdjuster {
       ++count;
     }
     if (count < 3 || !largest) return 0;
-    const int conservative = static_cast<int>(available_bytes / largest);
+    const int ceiling = std::max(1, configured_fps_);
+    const int conservative = static_cast<int>(
+        std::min<size_t>(available_bytes / largest, static_cast<size_t>(ceiling)));
     // A codec may refresh a region once per second. Projecting that peak
     // onto every delta strands a mostly static screen at the minimum fps.
     // Keep the peak guard for a new spike, a short sample or a full budget.
     if (count < 5 || deltas >= available_bytes ||
         samples_.back().bytes == largest)
-      return std::min(conservative, 30);
+      return conservative;
     const size_t cost = std::max((deltas + count - 1) / count, (recent + 2) / 3);
+    const int average_estimate = static_cast<int>(
+        std::min<size_t>(available_bytes / cost, static_cast<size_t>(ceiling)));
     // Grow at most 2x the observed count on the strength of an average.
-    return std::max(std::min(conservative, 30),
-                    std::min(2 * count, static_cast<int>(available_bytes / cost)));
+    return std::max(conservative, std::min(2 * count, average_estimate));
   }
   size_t MaxFrameBytes(int64_t now_ms,
                       std::optional<bool> keyframe = std::nullopt) const {

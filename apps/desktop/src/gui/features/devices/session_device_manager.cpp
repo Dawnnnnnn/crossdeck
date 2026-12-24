@@ -432,6 +432,7 @@ int SessionDeviceManager::InitializeScreenCapturer() {
                        const MiniRtcNativeVideoFrame *native_frame) {
         if (size == ScreenCapturer::kBackendReset) {
           capture_restart_pending_ = true;
+          owner_.MarkHostTrueColor444StateDirty();
           return;
         }
         // Normal and secure desktop callbacks can overlap during handoff.
@@ -557,13 +558,19 @@ int SessionDeviceManager::InitializeScreenCapturer() {
 
   if (init_ret == 0) {
     LOG_INFO("Init screen capturer success");
+    const bool capture_444 = screen_capturer_->SupportsTrueColor444Capture();
+    capture_444_supported_.store(capture_444, std::memory_order_release);
+    last_observed_capture_444_supported_ = capture_444;
     last_synced_true_color_444_ = false;
-    if (desired_true_color_444_.load(std::memory_order_relaxed)) {
-      last_synced_true_color_444_ = true;
-      if (!screen_capturer_->SetTrueColor444Enabled(true)) {
+    if (desired_true_color_444_.load(std::memory_order_relaxed) &&
+        capture_444) {
+      if (screen_capturer_->SetTrueColor444Enabled(true)) {
+        last_synced_true_color_444_ = true;
+      } else {
         LOG_WARN("Screen capturer does not support 4:4:4 capture; keeping 4:2:0");
       }
     }
+    owner_.MarkHostTrueColor444StateDirty();
     auto latest_display_info = screen_capturer_->GetDisplayInfoList();
     registered_display_stream_count_ = latest_display_info.size();
     if (!latest_display_info.empty()) {
@@ -576,6 +583,9 @@ int SessionDeviceManager::InitializeScreenCapturer() {
   screen_capturer_->Destroy();
   delete screen_capturer_;
   screen_capturer_ = nullptr;
+  capture_444_supported_.store(false, std::memory_order_release);
+  last_observed_capture_444_supported_ = false;
+  last_synced_true_color_444_ = false;
 #ifdef __APPLE__
   headless_display_.Release();
 #endif
@@ -617,6 +627,11 @@ int SessionDeviceManager::StartScreenCapturer() {
   const int ret = screen_capturer_->Start(show_cursor);
   if (ret != 0) {
     LOG_ERROR("Start screen capturer failed: {}", ret);
+  } else {
+    const bool capture_444 = screen_capturer_->SupportsTrueColor444Capture();
+    capture_444_supported_.store(capture_444, std::memory_order_release);
+    last_observed_capture_444_supported_ = capture_444;
+    owner_.MarkHostTrueColor444StateDirty();
   }
   return ret;
 }
@@ -1464,18 +1479,30 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
       linux_capture && linux_capture->UsesWaylandPortal());
 #endif
   if (screen_capturer_) {
+    const bool capture_444_supported =
+        screen_capturer_->SupportsTrueColor444Capture();
+    capture_444_supported_.store(capture_444_supported,
+                                 std::memory_order_release);
     const bool want_444 =
-        desired_true_color_444_.load(std::memory_order_relaxed);
+        desired_true_color_444_.load(std::memory_order_relaxed) &&
+        capture_444_supported;
     if (want_444 != last_synced_true_color_444_) {
-      last_synced_true_color_444_ = want_444;
       const bool ok = screen_capturer_->SetTrueColor444Enabled(want_444);
       if (want_444 && !ok) {
+        last_synced_true_color_444_ = false;
+        capture_444_supported_.store(false, std::memory_order_release);
+        owner_.MarkHostTrueColor444StateDirty();
         LOG_WARN("Screen capturer does not support 4:4:4 capture; keeping 4:2:0");
       } else {
+        last_synced_true_color_444_ = want_444;
         LOG_INFO("Screen capturer 4:4:4 capture {}",
                  want_444 ? "enabled" : "disabled");
         RequestDesktopKeyframe();
       }
+    }
+    if (capture_444_supported != last_observed_capture_444_supported_) {
+      last_observed_capture_444_supported_ = capture_444_supported;
+      owner_.MarkHostTrueColor444StateDirty();
     }
   }
   if (screen_capturer_ && capture_needed) {
@@ -1502,6 +1529,7 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
   capture_method_.store(
       owner_.screen_capturer_is_started_ && !capture_stop_pending_ && screen_capturer_
           ? screen_capturer_->CaptureMethod() : "");
+  owner_.TickHostTrueColor444State();
 
 #if defined(__linux__) && !defined(__OHOS__)
   if (share_was_ended != WaylandShareEnded()) {
@@ -1925,8 +1953,22 @@ std::vector<HostDisplay> SessionDeviceManager::host_display_list() const {
   return displays;
 }
 
+bool SessionDeviceManager::SupportsTrueColor444Capture() const {
+  return !owner_.stopping_ &&
+         capture_444_supported_.load(std::memory_order_acquire);
+}
+
+bool SessionDeviceManager::RefreshTrueColor444CaptureSupport() {
+  const bool supported =
+      !owner_.stopping_ && screen_capturer_ != nullptr &&
+      screen_capturer_->SupportsTrueColor444Capture();
+  capture_444_supported_.store(supported, std::memory_order_release);
+  return supported;
+}
+
 bool SessionDeviceManager::IsTrueColor444CaptureActive() const {
-  return screen_capturer_ != nullptr &&
+  return !owner_.stopping_ && screen_capturer_ != nullptr &&
+         screen_capturer_->SupportsTrueColor444Capture() &&
          screen_capturer_->IsTrueColor444Enabled();
 }
 
@@ -1958,6 +2000,8 @@ void SessionDeviceManager::DestroyDevices() {
     delete screen_capturer_;
     screen_capturer_ = nullptr;
   }
+  capture_444_supported_.store(false, std::memory_order_release);
+  last_observed_capture_444_supported_ = false;
   last_synced_true_color_444_ = false;
 #ifdef __APPLE__
   headless_display_.Release();

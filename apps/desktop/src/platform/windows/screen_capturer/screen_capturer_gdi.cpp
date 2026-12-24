@@ -4,9 +4,14 @@
 #include <dxgi1_2.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstring>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <display_stream_id.h>
@@ -122,6 +127,172 @@ class GdiGpuSurface {
   ComPtr<WmfCaptureDemand> demand_;
   std::unique_ptr<DxgiNv12Frames> frames_;
 };
+
+// Reusable ref-counted CPU NV12 frame slots for GDI fallback. Writing
+// libyuv::ARGBToNV12 directly into a pooled MiniRtcNativeVideoFrameCpuNv12
+// avoids an extra full-frame 5.5MB memcpy inside ScreenCapturerWin.
+class GdiCpuNv12Frame;
+
+class GdiCpuNv12Pool final
+    : public std::enable_shared_from_this<GdiCpuNv12Pool> {
+ public:
+  static std::shared_ptr<GdiCpuNv12Pool> Create(size_t max_cached_buffers = 4) {
+    return std::shared_ptr<GdiCpuNv12Pool>(
+        new GdiCpuNv12Pool(max_cached_buffers));
+  }
+
+  GdiCpuNv12Frame* Acquire(uint32_t width, uint32_t height);
+
+  void Clear() {
+    std::vector<std::vector<uint8_t>> discarded;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      discarded.swap(free_buffers_);
+    }
+  }
+
+ private:
+  explicit GdiCpuNv12Pool(size_t max_cached_buffers)
+      : max_cached_buffers_(max_cached_buffers) {}
+
+  void Recycle(std::vector<uint8_t> storage) {
+    if (max_cached_buffers_ == 0 || storage.empty()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (free_buffers_.size() < max_cached_buffers_) {
+      free_buffers_.push_back(std::move(storage));
+      return;
+    }
+    auto smallest = std::min_element(
+        free_buffers_.begin(), free_buffers_.end(),
+        [](const auto& lhs, const auto& rhs) {
+          return lhs.capacity() < rhs.capacity();
+        });
+    if (smallest != free_buffers_.end() &&
+        smallest->capacity() < storage.capacity()) {
+      *smallest = std::move(storage);
+    }
+  }
+
+  friend class GdiCpuNv12Frame;
+
+  const size_t max_cached_buffers_;
+  std::mutex mutex_;
+  std::vector<std::vector<uint8_t>> free_buffers_;
+};
+
+class GdiCpuNv12Frame final {
+ public:
+  uint8_t* YPlane() { return storage_.data(); }
+  uint8_t* UvPlane() {
+    return storage_.data() + static_cast<size_t>(width_) * height_;
+  }
+  const MiniRtcNativeVideoFrame* Descriptor() const { return &descriptor_; }
+  size_t Size() const { return storage_.size(); }
+
+  void AddRef() { references_.fetch_add(1, std::memory_order_relaxed); }
+  void Release() {
+    if (references_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      delete this;
+    }
+  }
+
+ private:
+  friend class GdiCpuNv12Pool;
+
+  GdiCpuNv12Frame(std::shared_ptr<GdiCpuNv12Pool> pool,
+                  std::vector<uint8_t> storage, uint32_t width,
+                  uint32_t height)
+      : pool_(std::move(pool)),
+        storage_(std::move(storage)),
+        width_(width),
+        height_(height) {
+    descriptor_.struct_size = static_cast<uint32_t>(sizeof(descriptor_));
+    descriptor_.type = MiniRtcNativeVideoFrameCpuNv12;
+    descriptor_.width = width_;
+    descriptor_.height = height_;
+    descriptor_.payload.cpu_nv12 = {
+        storage_.data(),
+        storage_.data() + static_cast<size_t>(width_) * height_, width_,
+        width_};
+    descriptor_.owner = this;
+    descriptor_.retain = &RetainOwner;
+    descriptor_.release = &ReleaseOwner;
+    descriptor_.copy_to_nv12 = &CopyToNv12;
+  }
+
+  ~GdiCpuNv12Frame() {
+    if (pool_) {
+      pool_->Recycle(std::move(storage_));
+    }
+  }
+
+  static void RetainOwner(void* owner) {
+    static_cast<GdiCpuNv12Frame*>(owner)->AddRef();
+  }
+  static void ReleaseOwner(void* owner) {
+    static_cast<GdiCpuNv12Frame*>(owner)->Release();
+  }
+  static int CopyToNv12(void* owner, uint8_t* destination,
+                        size_t destination_size) {
+    auto* frame = static_cast<GdiCpuNv12Frame*>(owner);
+    if (!frame || !destination || destination_size < frame->Size()) {
+      return -1;
+    }
+    std::memcpy(destination, frame->storage_.data(), frame->Size());
+    return 0;
+  }
+
+  std::atomic<uint32_t> references_{1};
+  std::shared_ptr<GdiCpuNv12Pool> pool_;
+  std::vector<uint8_t> storage_;
+  uint32_t width_ = 0;
+  uint32_t height_ = 0;
+  MiniRtcNativeVideoFrame descriptor_{};
+};
+
+GdiCpuNv12Frame* GdiCpuNv12Pool::Acquire(uint32_t width, uint32_t height) {
+  if (width == 0 || height == 0 || ((width | height) & 1U) != 0 ||
+      static_cast<size_t>(width) >
+          (std::numeric_limits<size_t>::max)() / height) {
+    return nullptr;
+  }
+  const size_t pixels = static_cast<size_t>(width) * height;
+  if (pixels > (std::numeric_limits<size_t>::max)() / 3U * 2U) {
+    return nullptr;
+  }
+  const size_t required_size = pixels * 3U / 2U;
+
+  std::vector<uint8_t> storage;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto best = free_buffers_.end();
+    for (auto it = free_buffers_.begin(); it != free_buffers_.end(); ++it) {
+      if (it->capacity() < required_size) continue;
+      if (best == free_buffers_.end() || it->capacity() < best->capacity()) {
+        best = it;
+      }
+    }
+    if (best == free_buffers_.end() && !free_buffers_.empty()) {
+      best = std::max_element(
+          free_buffers_.begin(), free_buffers_.end(),
+          [](const auto& lhs, const auto& rhs) {
+            return lhs.capacity() < rhs.capacity();
+          });
+    }
+    if (best != free_buffers_.end()) {
+      storage = std::move(*best);
+      free_buffers_.erase(best);
+    }
+  }
+
+  try {
+    storage.resize(required_size);
+    return new GdiCpuNv12Frame(shared_from_this(), std::move(storage), width,
+                               height);
+  } catch (...) {
+    return nullptr;
+  }
+}
 }  // namespace
 
 ScreenCapturerGdi::ScreenCapturerGdi(const std::atomic<int>* live_frame_rate)
@@ -267,6 +438,10 @@ void ScreenCapturerGdi::CaptureLoop() {
   auto displays = GetDisplayInfoList();
   CaptureDib surface;
   std::unique_ptr<GdiGpuSurface> gpu;
+  auto cpu_pool = GdiCpuNv12Pool::Create();
+  const auto release_cpu = [](GdiCpuNv12Frame* frame) {
+    if (frame) frame->Release();
+  };
   int gpu_monitor = -1;
   HDC screen_dc = nullptr;
   bool dc_error_logged = false;
@@ -340,6 +515,8 @@ void ScreenCapturerGdi::CaptureLoop() {
       native = gpu->Capture(screen_dc, di, width, height, show_cursor,
                             cursor_embedded);
     const int nv12_size = width * height * 3 / 2;
+    std::unique_ptr<GdiCpuNv12Frame, decltype(release_cpu)> cpu_frame(
+        nullptr, release_cpu);
     if (!native) {
       if (!surface.EnsureSize(width, height, screen_dc)) {
         LOG_WARN("GDI: frame buffer allocation failed ({}x{}), error={}", width,
@@ -357,23 +534,40 @@ void ScreenCapturerGdi::CaptureLoop() {
         screen_dc = nullptr;
         continue;
       }
-      if (!nv12_frame_ || nv12_width_ != width || nv12_height_ != height) {
-        delete[] nv12_frame_;
-        nv12_frame_ = new unsigned char[nv12_size];
-        nv12_width_ = width;
-        nv12_height_ = height;
+      cpu_frame.reset(cpu_pool->Acquire(static_cast<uint32_t>(width),
+                                        static_cast<uint32_t>(height)));
+      if (cpu_frame) {
+        if (libyuv::ARGBToNV12(surface.bits(), width * 4, cpu_frame->YPlane(),
+                               width, cpu_frame->UvPlane(), width, width,
+                               height) != 0) {
+          continue;
+        }
+      } else {
+        if (!nv12_frame_ || nv12_width_ != width || nv12_height_ != height) {
+          delete[] nv12_frame_;
+          nv12_frame_ = new unsigned char[nv12_size];
+          nv12_width_ = width;
+          nv12_height_ = height;
+        }
+        if (libyuv::ARGBToNV12(surface.bits(), width * 4, nv12_frame_, width,
+                               nv12_frame_ + width * height, width, width,
+                               height) != 0) {
+          continue;
+        }
       }
-      libyuv::ARGBToNV12(surface.bits(), width * 4, nv12_frame_, width,
-                         nv12_frame_ + width * height, width, width, height);
     }
     capture_error_logged = false;
     if (callback_) {
       CapturedFrameScope frame_scope({cursor_embedded, false, "GDI"});
       const std::string stream_id = MakeDisplayStreamId(idx);
-      callback_(native ? nullptr : nv12_frame_, nv12_size, width, height,
-                stream_id.c_str(), native ? native->Descriptor() : nullptr);
+      const MiniRtcNativeVideoFrame* out_native =
+          native ? native->Descriptor()
+                 : (cpu_frame ? cpu_frame->Descriptor() : nullptr);
+      callback_(out_native ? nullptr : nv12_frame_, nv12_size, width, height,
+                stream_id.c_str(), out_native);
     }
   }
+  cpu_pool->Clear();
   if (screen_dc) ReleaseDC(nullptr, screen_dc);
 }
 

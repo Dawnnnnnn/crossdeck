@@ -1,3 +1,4 @@
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -275,10 +276,61 @@ bool TestWindowsCaptureContracts() {
                        "CrossDeskSetWgcNativeOutput");
   ok &= ExpectContains("wgc_plugin_capturer.h", wgc_plugin_capturer,
                        "CrossDeskSetWgcNativeOutput");
+  ok &= ExpectContains("wgc_plugin_api.h", wgc_plugin_api,
+                       "CrossDeskSetWgcSoftwareDevice");
+  ok &= ExpectContains("wgc_plugin_entry.cpp", wgc_plugin_entry,
+                       "CrossDeskSetWgcSoftwareDevice");
+  ok &= ExpectContains("wgc_plugin_capturer.h", wgc_plugin_capturer,
+                       "CrossDeskSetWgcSoftwareDevice");
+  ok &= ExpectContains("wgc_plugin_capturer.h", wgc_plugin_capturer,
+                       "using SetSoftwareDeviceFn = decltype(&CrossDeskSetWgcSoftwareDevice);");
   ok &= ExpectContains("secure_desktop_wgc_capture.h", secure_wgc,
                        "wgc->SetNativeOutput(false)");
   ok &= ExpectContains("secure_desktop_wgc_capture.h", secure_wgc,
                        "native->copy_to_nv12");
+
+  // NVIDIA privacy display WGC-WARP path (#1105 zero HW D3D11 / shared mutex invariant).
+  ok &= ExpectContains("wgc_session_impl.cpp", wgc_session,
+                       "if (software_device_) {");
+  ok &= ExpectContains("wgc_session_impl.cpp", wgc_session,
+                       "hr = try_create(nullptr, D3D_DRIVER_TYPE_WARP, kBasicFlags);");
+  ok &= ExpectContains("wgc_session_impl.cpp", wgc_session,
+                       "if (native_output_enabled_ && !software_device_ && is_hardware_device_ &&");
+  ok &= ExpectContains("wgc_session_impl.cpp", wgc_session,
+                       "if (native_output_enabled_ && !software_device_ && gpu_frames_ &&");
+  ok &= ExpectContains("screen_capturer_wgc.cpp", wgc_capturer_cpp,
+                       "sessions_.back().session_->SetSoftwareDevice(use_software_device);");
+  ok &= ExpectContains("screen_capturer_dxgi.cpp", dxgi_cpp,
+                       "wgc_software_device_fallback_.store(true, std::memory_order_release);");
+  ok &= ExpectContains("screen_capturer_dxgi.cpp", dxgi_cpp,
+                       "DXGI: requesting WGC-WARP for the NVIDIA privacy display");
+  ok &= ExpectContains("screen_capturer_win.cpp", win_cpp,
+                       "if (!wgc->SetSoftwareDevice(true))");
+  ok &= ExpectContains("screen_capturer_win.cpp", win_cpp,
+                       "wgc->SetNativeOutput(false);");
+  ok &= ExpectContains("screen_capturer_win.cpp", win_cpp,
+                       "wgc->SetSoftwareDevice(false);");
+  ok &= ExpectContains("screen_capturer_win.cpp", win_cpp,
+                       "wgc_software_device_requested_ = false;");
+
+  // Verify WARP path in CreateD3D11Device runs BEFORE any hardware adapter lookup.
+  const auto warp_branch_pos = wgc_session.find("if (software_device_) {");
+  const auto hw_adapter_pos =
+      wgc_session.find("FindHardwareAdapterForMonitor(monitor)", warp_branch_pos);
+  ok &= Expect(warp_branch_pos != std::string::npos &&
+                   hw_adapter_pos != std::string::npos &&
+                   warp_branch_pos < hw_adapter_pos,
+               "WgcSessionImpl::CreateD3D11Device must select WARP before opening any hardware adapter");
+
+  // Verify GDI fallback writes directly into pooled MiniRtcNativeVideoFrameCpuNv12
+  // frames instead of relying on an extra full-frame CopyFrom copy.
+  ok &= ExpectContains("screen_capturer_gdi.cpp", gdi_cpp, "class GdiCpuNv12Pool");
+  ok &= ExpectContains("screen_capturer_gdi.cpp", gdi_cpp,
+                       "MiniRtcNativeVideoFrameCpuNv12");
+  ok &= ExpectContains("screen_capturer_gdi.cpp", gdi_cpp,
+                       "cpu_frame->YPlane()");
+  ok &= ExpectContains("screen_capturer_gdi.cpp", gdi_cpp,
+                       "cpu_pool->Clear();");
 
   // WGC GPU zero-copy & HDR tonemap preservation.
   ok &= ExpectContains("wgc_session_impl.cpp", wgc_session,
@@ -339,11 +391,176 @@ bool TestWindowsCaptureContracts() {
   return ok;
 }
 
+bool TestNvidiaPrivacyWgcWarpPolicy() {
+  bool ok = true;
+
+  enum class Method { Auto, Dxgi, Wgc, Gdi };
+  struct SelectionResult {
+    Method active = Method::Auto;
+    bool wgc_software_device = false;
+    bool wgc_native_output = false;
+    bool opened_nvidia_hw_d3d11 = false;
+    bool created_shared_keyed_mutex = false;
+  };
+
+  struct Simulator {
+    std::array<Method, 3> order = {Method::Dxgi, Method::Wgc, Method::Gdi};
+    bool wgc_software_requested = false;
+
+    void ApplyDxgiFallback(Method fallback, bool wgc_software) {
+      wgc_software_requested = (fallback == Method::Wgc && wgc_software);
+      if (fallback == Method::Gdi && order.front() == Method::Dxgi) {
+        order = {Method::Dxgi, Method::Gdi, Method::Wgc};
+      }
+    }
+
+    SelectionResult StartPreferred(bool nvidia_privacy_isolated,
+                                   bool dxgi_hw_succeeds,
+                                   bool dxgi_hybrid_unsupported,
+                                   bool wgc_plugin_present,
+                                   bool wgc_exports_software_device,
+                                   bool wgc_start_succeeds,
+                                   Method after = Method::Auto) {
+      SelectionResult res{};
+      bool include = (after == Method::Auto);
+      if (include) {
+        order = {Method::Dxgi, Method::Wgc, Method::Gdi};
+        wgc_software_requested = false;
+      }
+      for (const Method m : order) {
+        if (!include) {
+          include = (m == after);
+          continue;
+        }
+        if (m == Method::Dxgi) {
+          if (nvidia_privacy_isolated) {
+            // #1105 invariant: reject before opening NVIDIA HW D3D11.
+            ApplyDxgiFallback(Method::Wgc, true);
+            continue;
+          }
+          if (dxgi_hybrid_unsupported) {
+            ApplyDxgiFallback(Method::Gdi, false);
+            continue;
+          }
+          if (dxgi_hw_succeeds) {
+            res.active = Method::Dxgi;
+            res.opened_nvidia_hw_d3d11 = true;
+            res.created_shared_keyed_mutex = true;
+            return res;
+          }
+          continue;
+        }
+        if (m == Method::Wgc) {
+          if (!wgc_plugin_present) continue;
+          if (wgc_software_requested) {
+            if (!wgc_exports_software_device) {
+              // Older plugin lacking WARP export must fall back to GDI.
+              continue;
+            }
+            if (!wgc_start_succeeds) continue;
+            res.active = Method::Wgc;
+            res.wgc_software_device = true;
+            res.wgc_native_output = false;
+            res.opened_nvidia_hw_d3d11 = false;
+            res.created_shared_keyed_mutex = false;
+            return res;
+          }
+          if (!wgc_start_succeeds) continue;
+          res.active = Method::Wgc;
+          res.wgc_software_device = false;
+          res.wgc_native_output = true;
+          res.opened_nvidia_hw_d3d11 = true;
+          res.created_shared_keyed_mutex = true;
+          return res;
+        }
+        if (m == Method::Gdi) {
+          res.active = Method::Gdi;
+          res.opened_nvidia_hw_d3d11 = false;
+          res.created_shared_keyed_mutex = false;
+          return res;
+        }
+      }
+      return res;
+    }
+  };
+
+  Simulator sim;
+
+  // 1. NVIDIA privacy isolated + current WGC plugin -> WGC-WARP (zero HW D3D11/mutex).
+  const auto privacy_warp = sim.StartPreferred(
+      /*nvidia_privacy_isolated=*/true, /*dxgi_hw_succeeds=*/false,
+      /*dxgi_hybrid_unsupported=*/false, /*wgc_plugin_present=*/true,
+      /*wgc_exports_software_device=*/true, /*wgc_start_succeeds=*/true);
+  ok &= Expect(privacy_warp.active == Method::Wgc &&
+                   privacy_warp.wgc_software_device &&
+                   !privacy_warp.wgc_native_output &&
+                   !privacy_warp.opened_nvidia_hw_d3d11 &&
+                   !privacy_warp.created_shared_keyed_mutex,
+               "NVIDIA privacy isolated must select WGC-WARP with zero HW D3D11/shared mutex");
+
+  // 2. Runtime stall on WGC-WARP advances cleanly to GDI.
+  const auto privacy_stall_gdi = sim.StartPreferred(
+      /*nvidia_privacy_isolated=*/true, /*dxgi_hw_succeeds=*/false,
+      /*dxgi_hybrid_unsupported=*/false, /*wgc_plugin_present=*/true,
+      /*wgc_exports_software_device=*/true, /*wgc_start_succeeds=*/false,
+      /*after=*/Method::Wgc);
+  ok &= Expect(privacy_stall_gdi.active == Method::Gdi &&
+                   !privacy_stall_gdi.opened_nvidia_hw_d3d11,
+               "WGC-WARP runtime stall must degrade automatically to GDI");
+
+  // 3. Old WGC plugin without CrossDeskSetWgcSoftwareDevice -> must never run HW WGC; falls back to GDI.
+  const auto privacy_old_plugin = sim.StartPreferred(
+      /*nvidia_privacy_isolated=*/true, /*dxgi_hw_succeeds=*/false,
+      /*dxgi_hybrid_unsupported=*/false, /*wgc_plugin_present=*/true,
+      /*wgc_exports_software_device=*/false, /*wgc_start_succeeds=*/true);
+  ok &= Expect(privacy_old_plugin.active == Method::Gdi &&
+                   !privacy_old_plugin.opened_nvidia_hw_d3d11 &&
+                   !privacy_old_plugin.created_shared_keyed_mutex,
+               "Legacy WGC plugin lacking WARP export must degrade to GDI on NVIDIA privacy display");
+
+  // 4. Missing WGC plugin or failed WGC start -> degrades to GDI.
+  const auto privacy_no_plugin = sim.StartPreferred(
+      /*nvidia_privacy_isolated=*/true, /*dxgi_hw_succeeds=*/false,
+      /*dxgi_hybrid_unsupported=*/false, /*wgc_plugin_present=*/false,
+      /*wgc_exports_software_device=*/false, /*wgc_start_succeeds=*/false);
+  ok &= Expect(privacy_no_plugin.active == Method::Gdi,
+               "Missing WGC plugin on NVIDIA privacy display must fall back to GDI");
+
+  // 5. Leaving privacy screen resets software_device=false and restores hardware WGC zero-copy when DXGI unavailable.
+  const auto normal_wgc_hw = sim.StartPreferred(
+      /*nvidia_privacy_isolated=*/false, /*dxgi_hw_succeeds=*/false,
+      /*dxgi_hybrid_unsupported=*/false, /*wgc_plugin_present=*/true,
+      /*wgc_exports_software_device=*/true, /*wgc_start_succeeds=*/true);
+  ok &= Expect(normal_wgc_hw.active == Method::Wgc &&
+                   !normal_wgc_hw.wgc_software_device &&
+                   normal_wgc_hw.wgc_native_output,
+               "Leaving privacy screen must restore hardware WGC D3D11 zero-copy");
+
+  // 6. Leaving privacy screen restores DXGI on normal physical display.
+  const auto normal_dxgi = sim.StartPreferred(
+      /*nvidia_privacy_isolated=*/false, /*dxgi_hw_succeeds=*/true,
+      /*dxgi_hybrid_unsupported=*/false, /*wgc_plugin_present=*/true,
+      /*wgc_exports_software_device=*/true, /*wgc_start_succeeds=*/true);
+  ok &= Expect(normal_dxgi.active == Method::Dxgi,
+               "Leaving privacy screen must restore DXGI on physical display");
+
+  // 7. Hybrid Intel/NVIDIA DXGI_ERROR_UNSUPPORTED preserves GDI-before-WGC policy.
+  const auto hybrid_gdi = sim.StartPreferred(
+      /*nvidia_privacy_isolated=*/false, /*dxgi_hw_succeeds=*/false,
+      /*dxgi_hybrid_unsupported=*/true, /*wgc_plugin_present=*/true,
+      /*wgc_exports_software_device=*/true, /*wgc_start_succeeds=*/true);
+  ok &= Expect(hybrid_gdi.active == Method::Gdi,
+               "Hybrid Intel/NVIDIA unsupported SDR output must still prefer GDI before WGC");
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
   bool ok = true;
   ok &= TestDxgiSchedule();
+  ok &= TestNvidiaPrivacyWgcWarpPolicy();
   ok &= TestWindowsCaptureContracts();
   if (!ok) return 1;
   std::cout << "Windows capture latency and WGC zero-copy contract tests passed\n";

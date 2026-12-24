@@ -1,3 +1,58 @@
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace minirtc {
+
+// Expand packed 8-bit NV12 into DXGI_FORMAT_AYUV / NV_ENC_BUFFER_FORMAT_AYUV
+// (little-endian word 0xAAYYUUVV -> byte order V, U, Y, A).
+// Pair horizontally adjacent luma samples per shared UV chroma sample and write
+// 32-bit words via memcpy to halve UV loads and allow auto-vectorization.
+void ConvertNv12ToAyuv(const uint8_t* nv12, uint32_t width, uint32_t height,
+                       std::vector<uint8_t>& out) {
+  if (!nv12 || width == 0u || height == 0u) {
+    out.clear();
+    return;
+  }
+  const size_t stride = static_cast<size_t>(width);
+  out.resize(stride * static_cast<size_t>(height) * 4u);
+  const uint8_t* y_plane = nv12;
+  const uint8_t* uv_plane = nv12 + stride * static_cast<size_t>(height);
+  const uint32_t width_even = width & ~1u;
+  for (uint32_t row = 0u; row < height; ++row) {
+    const uint8_t* y_row = y_plane + static_cast<size_t>(row) * stride;
+    const uint8_t* uv_row =
+        uv_plane + static_cast<size_t>(row >> 1u) * stride;
+    uint8_t* dst = out.data() + static_cast<size_t>(row) * stride * 4u;
+    for (uint32_t col = 0u; col < width_even; col += 2u) {
+      const uint32_t u = uv_row[col];
+      const uint32_t v = uv_row[col + 1u];
+      const uint32_t uv_alpha = 0xFF000000u | (u << 8u) | v;
+      const uint32_t pair[2] = {
+          uv_alpha | (static_cast<uint32_t>(y_row[col]) << 16u),
+          uv_alpha | (static_cast<uint32_t>(y_row[col + 1u]) << 16u),
+      };
+      std::memcpy(dst, pair, sizeof(pair));
+      dst += 8;
+    }
+    if (width_even < width) {
+      const uint32_t u = width_even >= 2u
+                             ? static_cast<uint32_t>(uv_row[width_even - 2u])
+                             : 0x80u;
+      const uint32_t v = width_even >= 2u
+                             ? static_cast<uint32_t>(uv_row[width_even - 1u])
+                             : 0x80u;
+      const uint32_t pixel =
+          0xFF000000u | (static_cast<uint32_t>(y_row[width_even]) << 16u) |
+          (u << 8u) | v;
+      std::memcpy(dst, &pixel, sizeof(pixel));
+    }
+  }
+}
+
+}  // namespace minirtc
+
 #ifdef _WIN32
 #include "nv_encoder_d3d11.h"
 
@@ -9,28 +64,6 @@ namespace minirtc {
 using Microsoft::WRL::ComPtr;
 
 namespace {
-
-// Expand packed 8-bit NV12 into DXGI_FORMAT_AYUV / NV_ENC_BUFFER_FORMAT_AYUV
-// (little-endian word 0xAAYYUUVV -> byte order V, U, Y, A).
-void ConvertNv12ToAyuv(const uint8_t* nv12, uint32_t width, uint32_t height,
-                       std::vector<uint8_t>& out) {
-  out.resize(static_cast<size_t>(width) * height * 4u);
-  const uint8_t* y_plane = nv12;
-  const uint8_t* uv_plane = nv12 + static_cast<size_t>(width) * height;
-  for (uint32_t row = 0; row < height; ++row) {
-    const uint8_t* y_row = y_plane + static_cast<size_t>(row) * width;
-    const uint8_t* uv_row = uv_plane + static_cast<size_t>(row >> 1u) * width;
-    uint8_t* dst = out.data() + static_cast<size_t>(row) * width * 4u;
-    for (uint32_t col = 0; col < width; ++col) {
-      const uint32_t uv_col = col & ~1u;
-      dst[0] = uv_row[uv_col + 1u];  // V (Cr)
-      dst[1] = uv_row[uv_col];       // U (Cb)
-      dst[2] = y_row[col];           // Y (Luma)
-      dst[3] = 0xFFu;                // A
-      dst += 4;
-    }
-  }
-}
 
 // Promote packed 8-bit NV12 into MSB-aligned 10-bit P010 (16-bit per sample).
 void ConvertNv12ToP010(const uint8_t* nv12, uint32_t width, uint32_t height,

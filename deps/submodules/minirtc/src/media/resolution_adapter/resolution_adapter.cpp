@@ -8,9 +8,11 @@
 #include <numeric>
 #include <tuple>
 
+#ifndef MINIRTC_RESOLUTION_ADAPTER_NO_LIBYUV
 #include "libyuv.h"
-#include "log.h"
 #include "nv12_scaler.h"
+#endif
+#include "log.h"
 #include "video_resolution_limit.h"
 #include "video_adaptation_policy.h"
 
@@ -29,11 +31,13 @@ constexpr float kDownscaleStep = 0.88f;
 // jumping across multiple spatial steps at once.
 constexpr float kUpscaleStep = 1.0f / kDownscaleStep;
 
+#ifndef MINIRTC_RESOLUTION_ADAPTER_NO_LIBYUV
 libyuv::FilterMode ScaleFilterForContent(MiniRtcVideoContentType content_type) {
   return content_type == MiniRtcVideoContentTypeScreenContent
              ? libyuv::kFilterBox
              : libyuv::kFilterLinear;
 }
+#endif
 
 int64_t ClampI64(int64_t value, int64_t min_v, int64_t max_v) {
   if (value < min_v) {
@@ -199,6 +203,10 @@ int ResolutionAdapter::FrameRateForBudget(int media_bps, int width, int height,
       width <= 0 || height <= 0) {
     return video_frame_rate_;
   }
+  const int quality_ceiling_bps = MaxMediaBitrate(width, height);
+  if (quality_ceiling_bps > 0 && media_bps >= quality_ceiling_bps) {
+    return video_frame_rate_;
+  }
   const int pixels = video_bitrate::EffectivePixels(video_quality_, width, height);
   const double recommended_kbps =
       video_bitrate::ScreenRates(pixels, 60).recommended_bps / 1000.0;
@@ -207,15 +215,21 @@ int ResolutionAdapter::FrameRateForBudget(int media_bps, int width, int height,
       video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced
           ? VideoAdaptationPolicy::kBalancedFrameRate : 5);
   // Small desktop changes can sustain up to 30 fps at low rates. Allow
-  // another step on faster links only with most of the motion budget in
+  // higher steps on faster links only with most of the motion budget in
   // hand, so a scroll can fall back without a large burst.
-  const int delta_fps = std::min(affordable_delta_fps, 60);
+  const int delta_fps = std::min(affordable_delta_fps, video_frame_rate_);
   int accepted = floor;
   for (int rung : {5, 8, 10, 12, 15, 20, 24, 30, 45, 60, 75, 90, 120, 144}) {
     const int fps = std::min(rung, video_frame_rate_);
     if (fps > floor) {
       // Require the full budget to move up. Allow 10% jitter before moving down.
-      const double threshold = fraction * ScreenMotionBudget(recommended_kbps, pixels, fps);
+      const double raw_threshold =
+          fraction * ScreenMotionBudget(recommended_kbps, pixels, fps);
+      const double threshold =
+          quality_ceiling_bps > 0
+              ? (std::min)(raw_threshold,
+                           static_cast<double>(quality_ceiling_bps))
+              : raw_threshold;
       const double required = threshold * (fps <= previous_fps ? 0.9 : 1.0);
       if (media_bps < required &&
           (fps > delta_fps || (fps > VideoAdaptationPolicy::kBalancedFrameRate &&
@@ -350,6 +364,7 @@ int ResolutionAdapter::GetResolution(int target_bitrate, int current_width,
   return 0;
 }
 
+#ifndef MINIRTC_RESOLUTION_ADAPTER_NO_LIBYUV
 int ResolutionAdapter::ResolutionDowngrade(const MiniRtcVideoFrame* video_frame,
                                            int target_width, int target_height,
                                            MiniRtcVideoFrame* scaled_frame) {
@@ -419,6 +434,7 @@ int ResolutionAdapter::ResolutionDowngrade(const RawFrame& video_frame,
 
   return 0;
 }
+#endif
 
 std::pair<int, int> ResolutionAdapter::GetNextLowerResolution(int current_w,
                                                               int current_h,

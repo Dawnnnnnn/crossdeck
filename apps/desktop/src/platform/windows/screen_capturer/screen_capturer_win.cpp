@@ -84,7 +84,9 @@ ScreenCaptureMethod CaptureBackendMethod(const ScreenCapturer* capturer) {
 
 const char* CaptureBackendName(const ScreenCapturer* capturer) {
   if (dynamic_cast<const ScreenCapturerDxgi*>(capturer)) return "DXGI";
-  if (dynamic_cast<const WgcPluginCapturer*>(capturer)) return "WGC";
+  if (const auto* wgc = dynamic_cast<const WgcPluginCapturer*>(capturer)) {
+    return wgc->IsSoftwareDevice() ? "WGC (WARP)" : "WGC";
+  }
   if (dynamic_cast<const ScreenCapturerGdi*>(capturer)) return "GDI";
   return "unavailable";
 }
@@ -559,12 +561,25 @@ void ScreenCapturerWin::SetCaptureFrameRate(int fps) {
 bool ScreenCapturerWin::SetTrueColor444Enabled(bool enabled) {
   true_color_444_.store(enabled, std::memory_order_relaxed);
   std::lock_guard<std::mutex> lock(impl_mutex_);
-  if (!impl_) return true;
+  if (!impl_) return !enabled;
   return impl_->SetTrueColor444Enabled(enabled);
 }
 
 bool ScreenCapturerWin::IsTrueColor444Enabled() const {
-  return true_color_444_.load(std::memory_order_relaxed);
+  if (!true_color_444_.load(std::memory_order_relaxed)) return false;
+  if (secure_desktop_capture_active_.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(impl_mutex_);
+  return impl_ ? impl_->IsTrueColor444Enabled() : false;
+}
+
+bool ScreenCapturerWin::SupportsTrueColor444Capture() const {
+  if (secure_desktop_capture_active_.load(std::memory_order_relaxed)) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(impl_mutex_);
+  return impl_ ? impl_->SupportsTrueColor444Capture() : false;
 }
 
 bool ScreenCapturerWin::SetHdrPassthroughEnabled(bool enabled) {
@@ -1146,7 +1161,10 @@ void ScreenCapturerWin::RestoreMonitor(int monitor_index) {
   if (monitor_index >= 0) SwitchTo(monitor_index);
 }
 
-void ScreenCapturerWin::ApplyDxgiFallback(ScreenCaptureMethod method) {
+void ScreenCapturerWin::ApplyDxgiFallback(ScreenCaptureMethod method,
+                                          bool wgc_software_device) {
+  wgc_software_device_requested_ =
+      method == ScreenCaptureMethod::Wgc && wgc_software_device;
   if (method != ScreenCaptureMethod::Gdi ||
       backend_order_.front() != ScreenCaptureMethod::Dxgi) return;
   // WGC also uses the process-selected GPU. Keep it available if GDI fails.
@@ -1166,6 +1184,23 @@ bool ScreenCapturerWin::PrepareBackend(std::unique_ptr<ScreenCapturer> candidate
       wgc && start_capture && web_cursor_frames_ && !wgc->SetPointerRefresh(false)) {
     LOG_INFO("Windows capturer: skipping WGC plugin without separate pointer refresh");
     return false;
+  }
+  if (auto* wgc = dynamic_cast<WgcPluginCapturer*>(candidate.get())) {
+    if (wgc_software_device_requested_) {
+      if (!wgc->SetSoftwareDevice(true)) {
+        LOG_WARN("Windows capturer: WGC plugin does not support WARP software "
+                 "device for NVIDIA privacy display; falling back to GDI");
+        candidate->Destroy();
+        return false;
+      }
+      wgc->SetNativeOutput(false);
+      LOG_INFO("Windows capturer: configured WGC-WARP software device "
+               "(native_output=false) for NVIDIA privacy display");
+    } else {
+      // Explicitly restore hardware D3D11 zero-copy when not in NVIDIA
+      // privacy isolation (no-op on older plugins without this export).
+      wgc->SetSoftwareDevice(false);
+    }
   }
   const char* name = CaptureBackendName(candidate.get());
   const bool show_cursor = show_cursor_.load(std::memory_order_relaxed);
@@ -1231,7 +1266,8 @@ bool ScreenCapturerWin::PrepareBackend(std::unique_ptr<ScreenCapturer> candidate
   if (ret != 0) {
     if (auto* dxgi = dynamic_cast<ScreenCapturerDxgi*>(candidate.get());
         dxgi && dxgi->RequestedFallback() != ScreenCaptureMethod::Auto) {
-      ApplyDxgiFallback(dxgi->RequestedFallback());
+      ApplyDxgiFallback(dxgi->RequestedFallback(),
+                        dxgi->RequestedWgcSoftwareDevice());
     } else {
       LOG_WARN("Windows capturer: {} initialization/start failed (ret={})", name,
                ret);
@@ -1283,6 +1319,7 @@ bool ScreenCapturerWin::StartPreferredBackend(int monitor_index, ScreenCaptureMe
   if (include) {
     backend_order_ = WindowsCaptureBackendOrder(prefer_closed_panel_gdi_ &&
                                                 !virtual_display_.active());
+    wgc_software_device_requested_ = false;
   }
   for (const auto method : backend_order_) {
     if (!include) {
@@ -2126,7 +2163,7 @@ void ScreenCapturerWin::CheckCaptureProgress(ULONGLONG now) {
       std::lock_guard lock(impl_mutex_);
       if (fallback_requested && dxgi->RequestedFallback() != fallback) return;
       cursor_fallback = fallback == ScreenCaptureMethod::Wgc && dxgi->RequestedCursorFallback();
-      ApplyDxgiFallback(fallback);
+      ApplyDxgiFallback(fallback, dxgi ? dxgi->RequestedWgcSoftwareDevice() : false);
       monitor = monitor_index_.load(std::memory_order_relaxed);
     }
     LOG_WARN("Windows capturer: advancing from {} to the next capture backend "

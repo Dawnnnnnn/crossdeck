@@ -5622,6 +5622,7 @@ void IceTransportController::UpdateFecProtection() {
       if (feedback != fec_feedback_snapshots_.end())
         network.feedback = feedback->second;
       FecProtectionConfig config;
+      int64_t network_media_bps = 0;
       const bool active = IsStreamActive(*c, now_ms);
       if (active) {
         c->fec_last_active_ms = now_ms;
@@ -5646,6 +5647,7 @@ void IceTransportController::UpdateFecProtection() {
         config = AllocateFecBudget(config, share,
                                    network.feedback.payload_fraction,
                                    protection_fraction);
+        network_media_bps = config.media_bitrate_bps;
         config.media_bitrate_bps = std::min<int64_t>(config.media_bitrate_bps,
             resolution_adapter_->MaxMediaBitrate(c->source_width, c->source_height));
         // After a severe rate cut the old refresh and its first delta may
@@ -5717,6 +5719,7 @@ void IceTransportController::UpdateFecProtection() {
       }
       config.version = version;
       c->fec_protection = config;
+      c->network_media_bitrate_bps = network_media_bps;
       if (log && active) {
         const auto auxiliary = fec_feedback_snapshots_.find(rtx);
         const int64_t sent_repairs =
@@ -5945,6 +5948,13 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
       }
 
       const int media_bps = static_cast<int>(context->fec_protection.media_bitrate_bps);
+      const int64_t uncapped_network_media_bps =
+          context->network_media_bitrate_bps > 0
+              ? context->network_media_bitrate_bps
+              : context->fec_protection.media_bitrate_bps;
+      const int network_media_bps = static_cast<int>(std::min<int64_t>(
+          uncapped_network_media_bps,
+          static_cast<int64_t>((std::numeric_limits<int>::max)())));
       int delta_fps = 0;
       if (media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent &&
           media_config_.video_degradation_preference ==
@@ -5978,7 +5988,7 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
         }
       }
       context->admission_frame_rate = resolution_adapter_->FrameRateForBudget(
-          media_bps, context->source_width, context->source_height,
+          network_media_bps, context->source_width, context->source_height,
           context->admission_frame_rate.value_or(0), delta_fps);
       // Fixed-resolution streams keep their normal target throughout startup.
       // Use the actual temporary size for rate updates as well as codec init.

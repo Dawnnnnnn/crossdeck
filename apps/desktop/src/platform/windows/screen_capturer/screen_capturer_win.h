@@ -58,6 +58,7 @@ class ScreenCapturerWin : public ScreenCapturer {
   const char* CaptureMethod() const override { return delivered_method_.load(); }
   bool SetTrueColor444Enabled(bool enabled) override;
   bool IsTrueColor444Enabled() const override;
+  bool SupportsTrueColor444Capture() const override;
   bool SetHdrPassthroughEnabled(bool enabled) override;
   bool IsHdrPassthroughEnabled() const override;
   bool IsCurrentDisplayHdr() const override;
@@ -150,6 +151,7 @@ class ScreenCapturerWin : public ScreenCapturer {
   DisplayReturnRecovery display_return_recovery_;
   // Recovery resumes after the active backend in the order used to start it.
   std::array<ScreenCaptureMethod, 3> backend_order_ = WindowsCaptureBackendOrder();
+  bool wgc_software_device_requested_ = false;
   std::atomic<bool> paused_{false};
   std::atomic<bool> show_cursor_{true};
   bool applied_show_cursor_ = true;
@@ -221,7 +223,8 @@ class ScreenCapturerWin : public ScreenCapturer {
   void BuildCanonicalFromImpl(std::vector<DisplayInfo> displays);
   void RebuildAliasesFromImpl(bool preserve_backend_slots = false);
   void RestoreMonitor(int monitor_index);
-  void ApplyDxgiFallback(ScreenCaptureMethod method);
+  void ApplyDxgiFallback(ScreenCaptureMethod method,
+                         bool wgc_software_device = false);
   bool PrepareBackend(std::unique_ptr<ScreenCapturer> candidate,
                       int monitor_index, bool start_capture);
   bool StartPreferredBackend(int monitor_index,

@@ -56,6 +56,7 @@ class WgcSessionImpl : public WgcSession {
 
   void RegisterObserver(wgc_session_observer* observer) override;
   void SetNativeOutput(bool enabled) override;
+  void SetSoftwareDevice(bool enabled) override;
 
   int Start(bool show_cursor) override;
   int Stop() override;
@@ -99,6 +100,7 @@ class WgcSessionImpl : public WgcSession {
   bool restart_on_sample_ = false;
   bool last_show_cursor_ = false;
   bool native_output_enabled_ = true;
+  bool software_device_ = false;
   bool is_hardware_device_ = false;
   UINT d3d11_vendor_id_ = 0;
   bool frame_failure_reported_ = false;

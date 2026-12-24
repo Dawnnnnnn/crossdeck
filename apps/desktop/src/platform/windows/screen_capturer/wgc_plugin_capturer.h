@@ -25,6 +25,7 @@ class WgcPluginCapturer final : public ScreenCapturer {
   using CreateWindowFn = decltype(&CrossDeskCreateWgcWindowCapturer);
   using SetTargetWindowFn = decltype(&CrossDeskSetWgcTargetWindow);
   using GetWindowStateFn = decltype(&CrossDeskGetWgcWindowState);
+  using SetSoftwareDeviceFn = decltype(&CrossDeskSetWgcSoftwareDevice);
 
   // Creates a WGC capturer bound to a single application window (RemoteApp mode).
   // Returns nullptr if the loaded wgc_plugin.dll does not export window capture.
@@ -129,7 +130,11 @@ class WgcPluginCapturer final : public ScreenCapturer {
       }
       // The plugin has its own globals. Bridge only this callback's metadata
       // into the executable before the wrapper accepts/publishes the frame.
-      CapturedFrameScope frame_scope({embedded, frame_repeat_fn_ && frame_repeat_fn_(), "WGC"});
+      const char* method =
+          software_device_.load(std::memory_order_relaxed) ? "WGC (WARP)"
+                                                           : "WGC";
+      CapturedFrameScope frame_scope(
+          {embedded, frame_repeat_fn_ && frame_repeat_fn_(), method});
       cb(data, size, width, height, stream_id, native_frame);
     });
   }
@@ -151,6 +156,17 @@ class WgcPluginCapturer final : public ScreenCapturer {
     native_output_fn_(impl_, enabled);
     return true;
   }
+  bool SupportsSoftwareDevice() const { return software_device_fn_ != nullptr; }
+  bool IsSoftwareDevice() const {
+    return software_device_.load(std::memory_order_relaxed);
+  }
+  bool SetSoftwareDevice(bool enabled) {
+    if (!software_device_fn_) return false;
+    software_device_fn_(impl_, enabled);
+    software_device_.store(enabled, std::memory_order_relaxed);
+    return true;
+  }
+  bool SupportsTrueColor444Capture() const override { return false; }
   bool SupportsWindowCapture() const {
     return set_target_window_fn_ != nullptr && get_window_state_fn_ != nullptr;
   }
@@ -204,6 +220,8 @@ class WgcPluginCapturer final : public ScreenCapturer {
         GetProcAddress(module, "CrossDeskSetWgcPointerRefresh"));
     native_output_fn_ = reinterpret_cast<decltype(native_output_fn_)>(
         GetProcAddress(module, "CrossDeskSetWgcNativeOutput"));
+    software_device_fn_ = reinterpret_cast<SetSoftwareDeviceFn>(
+        GetProcAddress(module, "CrossDeskSetWgcSoftwareDevice"));
     set_target_window_fn_ = reinterpret_cast<SetTargetWindowFn>(
         GetProcAddress(module, "CrossDeskSetWgcTargetWindow"));
     get_window_state_fn_ = reinterpret_cast<GetWindowStateFn>(
@@ -218,6 +236,8 @@ class WgcPluginCapturer final : public ScreenCapturer {
   DestroyFn destroy_fn_;
   decltype(&CrossDeskSetWgcPointerRefresh) pointer_refresh_fn_ = nullptr;
   decltype(&CrossDeskSetWgcNativeOutput) native_output_fn_ = nullptr;
+  SetSoftwareDeviceFn software_device_fn_ = nullptr;
+  std::atomic<bool> software_device_{false};
   decltype(&CrossDeskWgcFrameIsRepeat) frame_repeat_fn_ = nullptr;
   SetTargetWindowFn set_target_window_fn_ = nullptr;
   GetWindowStateFn get_window_state_fn_ = nullptr;

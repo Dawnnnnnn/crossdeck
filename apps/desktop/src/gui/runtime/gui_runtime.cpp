@@ -930,16 +930,24 @@ void GuiRuntime::BroadcastGamepadHostStatus(const GamepadHostStatus& status) {
   }
 }
 
-void GuiRuntime::SetControllerTrueColor444(const std::string& id, bool enabled) {
+void GuiRuntime::SetControllerTrueColor444(const std::string& id, bool enabled,
+                                           bool requested) {
   bool any_444 = false;
   bool any_hdr = false;
   {
     std::lock_guard lock(true_color_444_controllers_mutex_);
     if (enabled) {
       true_color_444_controllers_.insert(id);
+      true_color_444_requested_controllers_.insert(id);
       hdr_10bit_controllers_.erase(id);
     } else {
       true_color_444_controllers_.erase(id);
+      if (requested) {
+        true_color_444_requested_controllers_.insert(id);
+        hdr_10bit_controllers_.erase(id);
+      } else {
+        true_color_444_requested_controllers_.erase(id);
+      }
     }
     any_444 = !true_color_444_controllers_.empty();
     any_hdr = !hdr_10bit_controllers_.empty();
@@ -956,6 +964,198 @@ void GuiRuntime::SetControllerTrueColor444(const std::string& id, bool enabled) 
   }
 }
 
+void GuiRuntime::MarkHostTrueColor444StateDirty() {
+  host_true_color_444_state_dirty_.store(true, std::memory_order_release);
+}
+
+void GuiRuntime::TickHostTrueColor444State() {
+  if (stopping_) return;
+  const auto now = std::chrono::steady_clock::now();
+  const bool dirty = host_true_color_444_state_dirty_.exchange(
+      false, std::memory_order_acq_rel);
+  if (!dirty &&
+      last_host_444_poll_ != std::chrono::steady_clock::time_point{} &&
+      now - last_host_444_poll_ < std::chrono::milliseconds(250)) {
+    return;
+  }
+  last_host_444_poll_ = now;
+
+  const auto controllers = ConnectedControllers();
+  if (controllers.empty()) {
+    bool had_444 = false;
+    {
+      std::lock_guard lock(true_color_444_controllers_mutex_);
+      had_444 = !true_color_444_controllers_.empty() ||
+                !true_color_444_requested_controllers_.empty();
+      true_color_444_controllers_.clear();
+      true_color_444_requested_controllers_.clear();
+    }
+    if (had_444) {
+      devices_.SetDesiredTrueColor444(false);
+    }
+    return;
+  }
+
+  const bool capture_444_supported =
+      devices_.RefreshTrueColor444CaptureSupport();
+
+  if (!capture_444_supported) {
+    std::vector<std::pair<std::string, VideoSettings>> downgrade_targets;
+    {
+      std::lock_guard lock(true_color_444_controllers_mutex_);
+      for (const auto& id : true_color_444_controllers_) {
+        VideoSettings vs = RemoteSession::kDefaultVideoSettings;
+        if (const auto it = host_controller_video_settings_.find(id);
+            it != host_controller_video_settings_.end()) {
+          vs = it->second;
+        }
+        vs.accepted = true;
+        vs.chroma_444 = false;
+        host_controller_video_settings_[id] = vs;
+        downgrade_targets.emplace_back(id, vs);
+      }
+      true_color_444_controllers_.clear();
+    }
+    devices_.SetDesiredTrueColor444(false);
+    if (downgrade_targets.empty()) {
+      return;
+    }
+    if (auto* capturer = devices_.screen_capturer()) {
+      capturer->SetTrueColor444Enabled(false);
+    }
+    for (const auto& [id, vs] : downgrade_targets) {
+      WithController(
+          id, [](MiniRtcPeerPtr* bound_peer, const std::string& wire_id) {
+            return MiniRtcUpdateVideoChromaFormat(
+                bound_peer, wire_id.data(), wire_id.size(),
+                MiniRtcVideoChroma420);
+          });
+      RemoteAction status{};
+      status.type = ControlType::video_settings_status;
+      status.vs = vs;
+      const auto message = status.to_json();
+      if (!message.empty()) {
+        SendControllerData(id, message.data(), message.size(),
+                           control_data_label_.c_str());
+      }
+      LOG_INFO(
+          "Host 4:4:4 capture unavailable; downgraded controller={} to 4:2:0",
+          id);
+    }
+    MiniRtcPeerPtr* peer = nullptr;
+    {
+      std::shared_lock lock(remote_sessions_mutex_);
+      peer = peer_;
+    }
+    if (peer) {
+      MiniRtcUpdateVideoChromaFormat(peer, nullptr, 0, MiniRtcVideoChroma420);
+    }
+    return;
+  }
+
+  std::set<std::string> connected_set(controllers.begin(), controllers.end());
+  std::vector<std::pair<std::string, VideoSettings>> upgrade_targets;
+  {
+    std::lock_guard lock(true_color_444_controllers_mutex_);
+    if (!hdr_10bit_controllers_.empty() ||
+        true_color_444_requested_controllers_.empty()) {
+      return;
+    }
+    for (const auto& id : true_color_444_requested_controllers_) {
+      if (connected_set.count(id) == 0 ||
+          true_color_444_controllers_.count(id) != 0 ||
+          hdr_10bit_controllers_.count(id) != 0) {
+        continue;
+      }
+      VideoSettings vs = RemoteSession::kDefaultVideoSettings;
+      if (const auto it = host_controller_video_settings_.find(id);
+          it != host_controller_video_settings_.end()) {
+        vs = it->second;
+      }
+      vs.accepted = true;
+      vs.chroma_444 = true;
+      vs.hdr_10bit = false;
+      upgrade_targets.emplace_back(id, vs);
+    }
+  }
+  if (upgrade_targets.empty()) return;
+
+  MiniRtcVideoCapabilities caps{};
+  caps.struct_size = sizeof(caps);
+  const bool caps_ok = (MiniRtcQueryVideoCapabilities(&caps) == 0);
+  if (!caps_ok || !caps.hevc_444_hw_encode ||
+      !params_.hardware_acceleration) {
+    return;
+  }
+  auto* capturer = devices_.screen_capturer();
+  if (!capturer || !capturer->SupportsTrueColor444Capture() ||
+      !capturer->SetTrueColor444Enabled(true)) {
+    return;
+  }
+  devices_.SetDesiredTrueColor444(true);
+
+  bool any_upgraded = false;
+  for (auto& [id, vs] : upgrade_targets) {
+    if (UsesHostMirror(id) || !IsAuthorizedController(id)) continue;
+    const int ret = WithController(
+        id, [](MiniRtcPeerPtr* bound_peer, const std::string& wire_id) {
+          return MiniRtcUpdateVideoChromaFormat(
+              bound_peer, wire_id.data(), wire_id.size(),
+              MiniRtcVideoChroma444);
+        });
+    if (ret == 0) {
+      bool commit = false;
+      {
+        std::lock_guard lock(true_color_444_controllers_mutex_);
+        if (true_color_444_requested_controllers_.count(id) != 0 &&
+            hdr_10bit_controllers_.empty()) {
+          true_color_444_controllers_.insert(id);
+          host_controller_video_settings_[id] = vs;
+          commit = true;
+        }
+      }
+      if (commit) {
+        any_upgraded = true;
+        RemoteAction status{};
+        status.type = ControlType::video_settings_status;
+        status.vs = vs;
+        const auto message = status.to_json();
+        if (!message.empty()) {
+          SendControllerData(id, message.data(), message.size(),
+                             control_data_label_.c_str());
+        }
+        LOG_INFO(
+            "Host 4:4:4 capture restored; re-enabled 4:4:4 for controller={}",
+            id);
+      } else {
+        WithController(
+            id, [](MiniRtcPeerPtr* bound_peer, const std::string& wire_id) {
+              return MiniRtcUpdateVideoChromaFormat(
+                  bound_peer, wire_id.data(), wire_id.size(),
+                  MiniRtcVideoChroma420);
+            });
+      }
+    } else {
+      std::lock_guard lock(true_color_444_controllers_mutex_);
+      true_color_444_requested_controllers_.erase(id);
+    }
+  }
+
+  bool any_active_444 = false;
+  bool any_hdr = false;
+  {
+    std::lock_guard lock(true_color_444_controllers_mutex_);
+    any_active_444 = !true_color_444_controllers_.empty();
+    any_hdr = !hdr_10bit_controllers_.empty();
+  }
+  devices_.SetDesiredTrueColor444(any_active_444 && !any_hdr);
+  if (!any_active_444 || any_hdr) {
+    capturer->SetTrueColor444Enabled(false);
+  } else if (any_upgraded) {
+    devices_.RequestDesktopKeyframe();
+  }
+}
+
 bool GuiRuntime::SetControllerHdr10Bit(const std::string& id, bool enabled) {
   bool had_hdr = false;
   bool any_hdr = false;
@@ -966,6 +1166,7 @@ bool GuiRuntime::SetControllerHdr10Bit(const std::string& id, bool enabled) {
     if (enabled) {
       hdr_10bit_controllers_.insert(id);
       true_color_444_controllers_.erase(id);
+      true_color_444_requested_controllers_.erase(id);
     } else {
       hdr_10bit_controllers_.erase(id);
     }
@@ -1019,6 +1220,8 @@ void GuiRuntime::RememberHostControllerVideoSettings(
 
 void GuiRuntime::ForgetHostControllerVideoSettings(const std::string& id) {
   std::lock_guard lock(true_color_444_controllers_mutex_);
+  true_color_444_controllers_.erase(id);
+  true_color_444_requested_controllers_.erase(id);
   host_controller_video_settings_.erase(id);
 }
 
@@ -1039,9 +1242,12 @@ void GuiRuntime::MarkHostHdrStateDirty() {
 void GuiRuntime::ResetHostHdr10Bit() {
   {
     std::lock_guard lock(true_color_444_controllers_mutex_);
+    true_color_444_controllers_.clear();
+    true_color_444_requested_controllers_.clear();
     hdr_10bit_controllers_.clear();
     host_controller_video_settings_.clear();
   }
+  devices_.SetDesiredTrueColor444(false);
   desired_hdr_passthrough_.store(false, std::memory_order_relaxed);
   last_synced_hdr_passthrough_.store(false, std::memory_order_relaxed);
   if (auto* capturer = devices_.screen_capturer()) {
@@ -1122,6 +1328,7 @@ void GuiRuntime::DowngradeHostHdrControllers(const char* reason) {
 
 void GuiRuntime::TickHostHdrState() {
   if (stopping_) return;
+  TickHostTrueColor444State();
   const auto now = std::chrono::steady_clock::now();
   const bool dirty = host_hdr_state_dirty_.exchange(false, std::memory_order_relaxed);
   const bool want_hdr = desired_hdr_passthrough_.load(std::memory_order_relaxed);

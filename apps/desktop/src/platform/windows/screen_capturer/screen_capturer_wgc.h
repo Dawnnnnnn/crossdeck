@@ -40,6 +40,7 @@ class ScreenCapturerWgc : public ScreenCapturer,
     if (refresh_pointer_.exchange(enabled) != enabled) FrameAvailable();
   }
   void SetNativeOutput(bool enabled);
+  void SetSoftwareDevice(bool enabled);
 
   int Pause(int monitor_index) override;
   int Resume(int monitor_index) override;
@@ -90,6 +91,7 @@ class ScreenCapturerWgc : public ScreenCapturer,
   int SetCursorCaptureOnWorker(bool enabled);
   int SetTargetWindowOnWorker(HWND hwnd);
   void SetNativeOutputOnWorker(bool enabled);
+  void SetSoftwareDeviceOnWorker(bool enabled, bool changed);
   int PauseOnWorker(int monitor_index);
   int ResumeOnWorker(int monitor_index);
   int SwitchToOnWorker(int monitor_index);
@@ -127,6 +129,7 @@ class ScreenCapturerWgc : public ScreenCapturer,
   std::atomic_bool running_{false};
   std::atomic_bool refresh_pointer_{false};
   std::atomic_bool native_output_enabled_{true};
+  std::atomic_bool software_device_enabled_{false};
   std::atomic_bool inited_{false};
 
   // Persistent MTA worker owning all WinRT/WGC creation, sampling, and teardown

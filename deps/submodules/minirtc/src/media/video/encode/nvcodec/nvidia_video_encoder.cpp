@@ -1121,12 +1121,15 @@ int NvidiaVideoEncoder::SetInputFrameRate(int fps) {
 int NvidiaVideoEncoder::DesktopDeltaFrameRate(int media_bps) const {
   // The transport checks screen content and path health before calling.
   // Read only immutable codec state and the published fallback here.
-  if (std::atomic_load(&fallback_)) return 0;
-  // Reserve more bits for scrolling text in AVC. At 30 updates/s the
-  // nominal delta budgets are 1.8 Mbps for AVC and 1.2 Mbps for HEVC/AV1.
-  if (codec_ == VideoCodecType::H264) return std::min(30, media_bps / 60000);
+  if (media_bps <= 0 || std::atomic_load(&fallback_)) return 0;
+  const int max_fps =
+      initial_config_.max_frame_rate > 0 ? initial_config_.max_frame_rate : 60;
+  // Reserve more bits for scrolling text in AVC. Nominal delta budgets are
+  // 60 kbps/frame for AVC and 40 kbps/frame for HEVC/AV1, falling back to
+  // <= 30 fps naturally when the available media budget is low.
+  if (codec_ == VideoCodecType::H264) return std::min(max_fps, media_bps / 60000);
   if (codec_ == VideoCodecType::H265 || codec_ == VideoCodecType::AV1)
-    return std::min(30, media_bps / 40000);
+    return std::min(max_fps, media_bps / 40000);
   return 0;
 }
 

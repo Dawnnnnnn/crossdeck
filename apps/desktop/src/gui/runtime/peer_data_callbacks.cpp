@@ -733,6 +733,8 @@ void PeerEventHandler::OnReceiveDataBuffer(
 
       bool active_444 = false;
       bool active_hdr10 = false;
+      bool apply_444_state = false;
+      bool retain_444_request = false;
       const char* hdr_reason = nullptr;
 
       // Double-enforced mutual exclusion on host: HDR 10-bit and 4:4:4 cannot
@@ -771,9 +773,12 @@ void PeerEventHandler::OnReceiveDataBuffer(
         MiniRtcUpdateVideoHdrModeForPeer(
             bound_peer, wire_id.data(), wire_id.size(), false);
         runtime->SetControllerHdr10Bit(remote_id, false);
-        const bool want_444 =
+        const bool encoder_444_eligible =
             settings.chroma_444 && caps_ok && caps.hevc_444_hw_encode &&
             runtime->params_.hardware_acceleration && !mirror;
+        const bool capture_444_supported =
+            runtime->devices_.SupportsTrueColor444Capture();
+        const bool want_444 = encoder_444_eligible && capture_444_supported;
         if (want_444) {
           active_444 = MiniRtcUpdateVideoChromaFormat(
                            bound_peer, wire_id.data(), wire_id.size(),
@@ -781,8 +786,16 @@ void PeerEventHandler::OnReceiveDataBuffer(
         } else {
           MiniRtcUpdateVideoChromaFormat(
               bound_peer, wire_id.data(), wire_id.size(), MiniRtcVideoChroma420);
+          if (encoder_444_eligible && !capture_444_supported) {
+            LOG_INFO(
+                "Video settings: capture backend does not support 4:4:4; "
+                "keeping 4:2:0 for controller={}",
+                remote_id);
+          }
         }
-        runtime->SetControllerTrueColor444(remote_id, active_444);
+        retain_444_request =
+            active_444 || (encoder_444_eligible && !capture_444_supported);
+        apply_444_state = true;
       }
 
       remote_action.vs.chroma_444 = active_444;
@@ -795,6 +808,10 @@ void PeerEventHandler::OnReceiveDataBuffer(
         remote_action.vs.hdr_reason[len] = '\0';
       }
       runtime->RememberHostControllerVideoSettings(remote_id, remote_action.vs);
+      if (apply_444_state) {
+        runtime->SetControllerTrueColor444(remote_id, active_444,
+                                           retain_444_request);
+      }
     } else {
       remote_action.vs.chroma_444 = false;
       remote_action.vs.hdr_10bit = false;
@@ -1681,6 +1698,7 @@ InputOutcome GuiRuntime::ApplyRemoteInput(const std::string& remote_id,
     const int ret = devices_.SwitchDisplay(remote_id, remote_action.d);
     if (ret == 0) {
       MarkHostHdrStateDirty();
+      MarkHostTrueColor444StateDirty();
       return InputOutcome::applied;
     }
     LOG_WARN("Display switch failed, display_id={}", remote_action.d);
