@@ -558,8 +558,9 @@ void LoadSettings() {
                                reinterpret_cast<LPBYTE>(&dwordValue), &bufferSize);
     if (lResult == ERROR_SUCCESS && valueType == REG_DWORD &&
         bufferSize == sizeof(DWORD)) {
-      g_maxVirtualMonitorCount =
-          std::clamp(dwordValue, 1u, static_cast<DWORD>(kMaxAllowedVirtualMonitors));
+      g_maxVirtualMonitorCount = std::clamp(
+          dwordValue, static_cast<DWORD>(1),
+          static_cast<DWORD>(kMaxAllowedVirtualMonitors));
     }
 
     bufferSize = sizeof(DWORD);
