@@ -319,6 +319,120 @@ jobs:
           path: linux-artifacts/
           if-no-files-found: error
 
+  build-windows-vda:
+    name: Build Windows VDA Driver (x64)
+    needs:
+      - prepare-version
+      - pre-prune-caches
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      VERSION_NUM: ${{ needs.prepare-version.outputs.version }}
+      WDK_PACKAGE_VERSION: "10.0.26100.6584"
+    steps:
+      - name: Exclude build paths from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            $exclusions = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP) | Where-Object { $_ }
+            Add-MpPreference -ExclusionPath $exclusions -ErrorAction SilentlyContinue
+            Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+          } catch {
+            Write-Host "Windows Defender exclusion note (non-fatal): $_"
+          }
+
+      - name: Checkout VDA driver sources and build script
+        uses: actions/checkout@v5
+        with:
+          sparse-checkout: |
+            drivers/crossdeck_vda
+            scripts/windows
+
+      - name: Restore signed CrossDeckVda driver cache
+        if: inputs.warmup_cache_only != true
+        id: vda-artifact-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: build\crossdeck_vda
+          key: win-x64-crossdeck-vda-v1-${{ hashFiles('drivers/crossdeck_vda/**', 'scripts/windows/build_crossdeck_vda.ps1') }}
+
+      - name: Restore WDK/SDK NuGet cache
+        if: inputs.warmup_cache_only == true || steps.vda-artifact-cache.outputs.cache-hit != 'true'
+        id: wdk-nuget-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: build\wdk-nuget
+          key: win-x64-wdk-nuget-${{ env.WDK_PACKAGE_VERSION }}
+
+      - name: Warm up WDK/SDK NuGet packages (warmup-only)
+        if: inputs.warmup_cache_only == true && steps.wdk-nuget-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path build\wdk-nuget | Out-Null
+          foreach ($pkgId in @("Microsoft.Windows.WDK.x64", "Microsoft.Windows.SDK.CPP", "Microsoft.Windows.SDK.CPP.x64")) {
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              & nuget install $pkgId -Version $env:WDK_PACKAGE_VERSION -OutputDirectory build\wdk-nuget -NonInteractive -DirectDownload
+              if ($LASTEXITCODE -eq 0) { break }
+              if ($attempt -eq 3) { exit $LASTEXITCODE }
+              Start-Sleep -Seconds 5
+            }
+          }
+
+      - name: Build, dual-sign and verify CrossDeckVda (x64)
+        if: inputs.warmup_cache_only != true && steps.vda-artifact-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          WINDOWS_VDA_CERT_PFX_BASE64: ${{ secrets.WINDOWS_VDA_CERT_PFX_BASE64 }}
+          WINDOWS_VDA_CERT_PASSWORD: ${{ secrets.WINDOWS_VDA_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          & ./scripts/windows/build_crossdeck_vda.ps1 `
+            -Version $env:VERSION_NUM `
+            -OutputDir build\crossdeck_vda `
+            -WdkNugetDir build\wdk-nuget `
+            -WdkPackageVersion $env:WDK_PACKAGE_VERSION
+
+      - name: Verify cached CrossDeckVda bundle integrity
+        if: inputs.warmup_cache_only != true && steps.vda-artifact-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $expectedThumbprint = "06FAD5BE53F60335BD89396275110B73E7A782F2"
+          foreach ($file in @("CrossDeckVda.dll", "CrossDeckVda.inf", "CrossDeckVda.cat", "CrossDeckVda.cer")) {
+            $path = Join-Path "build\crossdeck_vda" $file
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -le 0) {
+              throw "Cached CrossDeckVda bundle missing or empty file: $path"
+            }
+          }
+          $actualSha1 = (Get-FileHash -LiteralPath "build\crossdeck_vda\CrossDeckVda.cer" -Algorithm SHA1).Hash.ToUpperInvariant()
+          if ($actualSha1 -ne $expectedThumbprint) {
+            throw "Cached CrossDeckVda.cer SHA-1 mismatch: expected $expectedThumbprint, got $actualSha1"
+          }
+          Write-Host "Verified cached CrossDeckVda bundle (SHA-1=$actualSha1)."
+
+      - name: Save WDK/SDK NuGet cache
+        if: success() && (inputs.warmup_cache_only == true || steps.vda-artifact-cache.outputs.cache-hit != 'true') && steps.wdk-nuget-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: build\wdk-nuget
+          key: ${{ steps.wdk-nuget-cache.outputs.cache-primary-key }}
+
+      - name: Save signed CrossDeckVda driver cache
+        if: success() && inputs.warmup_cache_only != true && steps.vda-artifact-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: build\crossdeck_vda
+          key: ${{ steps.vda-artifact-cache.outputs.cache-primary-key }}
+
+      - name: Upload CrossDeckVda x64 artifact
+        if: inputs.warmup_cache_only != true
+        uses: actions/upload-artifact@v6
+        with:
+          name: crossdeck-vda-x64
+          path: build/crossdeck_vda/
+          if-no-files-found: error
+
   build-windows:
     name: Build Windows (${{ matrix.arch }})
     needs:
@@ -565,6 +679,50 @@ jobs:
             D:\xmake_global\.xmake\repositories
           key: ${{ steps.xmake-pkg-cache.outputs.cache-primary-key }}
 
+      - name: Wait for Windows VDA driver job (x64)
+        if: matrix.arch == 'x64' && inputs.warmup_cache_only != true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $targetJobName = "Build Windows VDA Driver (x64)"
+          $deadline = (Get-Date).AddMinutes(20)
+          while ((Get-Date) -lt $deadline) {
+            $jobsJson = & gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?filter=latest&per_page=100"
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "Transient gh api error querying jobs; retrying in 5s..."
+              Start-Sleep -Seconds 5
+              continue
+            }
+            $jobs = ($jobsJson | ConvertFrom-Json).jobs
+            $vdaJob = $jobs | Where-Object { $_.name -eq $targetJobName } | Select-Object -First 1
+            if (-not $vdaJob) {
+              Write-Host "Waiting for job '$targetJobName' to appear..."
+              Start-Sleep -Seconds 5
+              continue
+            }
+            if ($vdaJob.status -eq "completed") {
+              if ($vdaJob.conclusion -eq "success") {
+                Write-Host "Job '$targetJobName' completed successfully (id=$($vdaJob.id))."
+                exit 0
+              }
+              throw "Upstream job '$targetJobName' ended with conclusion '$($vdaJob.conclusion)' (url=$($vdaJob.html_url))."
+            }
+            Write-Host "Waiting for '$targetJobName' (status=$($vdaJob.status))..."
+            Start-Sleep -Seconds 5
+          }
+          throw "Timed out after 20 minutes waiting for '$targetJobName'."
+
+      - name: Download Windows VDA driver (x64)
+        if: matrix.arch == 'x64' && inputs.warmup_cache_only != true
+        uses: actions/download-artifact@v8
+        with:
+          name: crossdeck-vda-x64
+          path: build/crossdeck_vda
+          run-id: ${{ github.run_id }}
+          github-token: ${{ github.token }}
+
       - name: Build and package Windows ${{ matrix.arch }} installer and portable ZIP
         shell: pwsh
         run: |
@@ -573,7 +731,15 @@ jobs:
           xmake b -vy -j4 crossdesk
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ("${{ inputs.warmup_cache_only }}" -ne "true") {
-            ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch $env:WINDOWS_ARCH
+            $pkgArgs = @("-Version", $env:VERSION_NUM, "-Arch", $env:WINDOWS_ARCH)
+            if ($env:WINDOWS_ARCH -eq "x64") {
+              $vdaDir = Join-Path $env:GITHUB_WORKSPACE "build\crossdeck_vda"
+              if (-not (Test-Path -LiteralPath (Join-Path $vdaDir "CrossDeckVda.dll") -PathType Leaf)) {
+                throw "Missing downloaded CrossDeckVda driver in $vdaDir"
+              }
+              $pkgArgs += @("-VdaDir", $vdaDir)
+            }
+            & ./apps/desktop/scripts/windows/pkg.ps1 @pkgArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
             Write-Host "Building CrossDeck Windows $env:WINDOWS_ARCH portable ZIP ($env:VERSION_NUM)..."
@@ -595,7 +761,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             xmake b -vy -j4 crossdesk
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            ./apps/desktop/scripts/windows/pkg.ps1 -Version $env:VERSION_NUM -Arch $env:WINDOWS_ARCH -Portable
+            & ./apps/desktop/scripts/windows/pkg.ps1 @pkgArgs -Portable
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
@@ -1136,6 +1302,7 @@ jobs:
       - p2p-unit-tests
       - prepare-version
       - build-linux
+      - build-windows-vda
       - build-windows
       - build-macos
       - build-android-arm64
@@ -1313,6 +1480,7 @@ jobs:
     needs:
       - p2p-unit-tests
       - build-linux
+      - build-windows-vda
       - build-windows
       - build-macos
       - build-android-arm64

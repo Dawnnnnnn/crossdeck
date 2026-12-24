@@ -1,0 +1,76 @@
+;
+; CrossDeckVda.inf
+; CrossDeck Virtual Display Adapter (UMDF 2.25 / IddCx 1.10)
+;
+
+[Version]
+PnpLockdown=1
+Signature="$Windows NT$"
+ClassGUID = {4D36E968-E325-11CE-BFC1-08002BE10318}
+Class = Display
+ClassVer = 2.0
+Provider=%ManufacturerName%
+CatalogFile=CrossDeckVda.cat
+DriverVer= ; Set by stampinf during build
+
+[Manufacturer]
+%ManufacturerName%=Standard,NT$ARCH$
+
+[Standard.NT$ARCH$]
+%DeviceName%=CrossDeckVda_Install, Root\CrossDeck\VDA
+
+[SourceDisksFiles]
+CrossDeckVda.dll=1
+
+[SourceDisksNames]
+1 = %DiskName%
+
+; =================== UMDF Device ==================================
+
+[CrossDeckVda_Install.NT]
+CopyFiles=UMDriverCopy
+
+[CrossDeckVda_Install.NT.hw]
+AddReg = CrossDeckVda_HardwareDeviceSettings
+
+[CrossDeckVda_HardwareDeviceSettings]
+HKR,, "UpperFilters", %REG_MULTI_SZ%, "IndirectKmd"
+HKR, "WUDF", "DeviceGroupId", %REG_SZ%, "CrossDeckVdaGroup"
+HKR,, "Security",, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+
+[CrossDeckVda_Install.NT.Services]
+AddService=WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+
+[CrossDeckVda_Install.NT.Wdf]
+UmdfService=CrossDeckVda,CrossDeckVda_Install
+UmdfServiceOrder=CrossDeckVda
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+
+[CrossDeckVda_Install]
+UmdfLibraryVersion=$UMDFVERSION$
+ServiceBinary=%12%\UMDF\CrossDeckVda.dll
+UmdfExtensions = IddCx0102
+
+[WUDFRD_ServiceInstall]
+DisplayName = %WudfRdDisplayName%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %12%\WUDFRd.sys
+
+[DestinationDirs]
+UMDriverCopy=12,UMDF ; copy to drivers\umdf
+
+[UMDriverCopy]
+CrossDeckVda.dll
+
+; =================== Strings ==================================
+
+[Strings]
+ManufacturerName="CrossDeck"
+DiskName = "CrossDeck Virtual Display Installation Disk"
+DeviceName="CrossDeck Virtual Display Adapter"
+WudfRdDisplayName="Windows Driver Foundation - User-mode Driver Framework Reflector"
+
+REG_MULTI_SZ  = 0x00010000
+REG_SZ        = 0x00000000

@@ -1,0 +1,42 @@
+#include <winver.h>
+
+#ifndef CROSSDECK_VDA_VERSION_STRING
+#define CROSSDECK_VDA_VERSION_STRING "1.0.0.0"
+#endif
+
+#ifndef CROSSDECK_VDA_VERSION_NUMERIC
+#define CROSSDECK_VDA_VERSION_NUMERIC 1,0,0,0
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION CROSSDECK_VDA_VERSION_NUMERIC
+ PRODUCTVERSION CROSSDECK_VDA_VERSION_NUMERIC
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+#ifdef _DEBUG
+ FILEFLAGS VS_FF_DEBUG
+#else
+ FILEFLAGS 0x0L
+#endif
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_DRV
+ FILESUBTYPE VFT2_DRV_DISPLAY
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "CrossDeck\0"
+            VALUE "FileDescription", "CrossDeck Virtual Display Adapter Driver\0"
+            VALUE "FileVersion", CROSSDECK_VDA_VERSION_STRING "\0"
+            VALUE "InternalName", "CrossDeckVda.dll\0"
+            VALUE "LegalCopyright", "Copyright (C) CrossDeck contributors\0"
+            VALUE "OriginalFilename", "CrossDeckVda.dll\0"
+            VALUE "ProductName", "CrossDeck Virtual Display Adapter\0"
+            VALUE "ProductVersion", CROSSDECK_VDA_VERSION_STRING "\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
