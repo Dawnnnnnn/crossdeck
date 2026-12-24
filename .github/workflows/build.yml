@@ -731,15 +731,18 @@ jobs:
           xmake b -vy -j4 crossdesk
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ("${{ inputs.warmup_cache_only }}" -ne "true") {
-            $pkgArgs = @("-Version", $env:VERSION_NUM, "-Arch", $env:WINDOWS_ARCH)
+            $pkgParams = @{
+              Version = $env:VERSION_NUM
+              Arch = $env:WINDOWS_ARCH
+            }
             if ($env:WINDOWS_ARCH -eq "x64") {
               $vdaDir = Join-Path $env:GITHUB_WORKSPACE "build\crossdeck_vda"
               if (-not (Test-Path -LiteralPath (Join-Path $vdaDir "CrossDeckVda.dll") -PathType Leaf)) {
                 throw "Missing downloaded CrossDeckVda driver in $vdaDir"
               }
-              $pkgArgs += @("-VdaDir", $vdaDir)
+              $pkgParams["VdaDir"] = $vdaDir
             }
-            & ./apps/desktop/scripts/windows/pkg.ps1 @pkgArgs
+            & ./apps/desktop/scripts/windows/pkg.ps1 @pkgParams
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
             Write-Host "Building CrossDeck Windows $env:WINDOWS_ARCH portable ZIP ($env:VERSION_NUM)..."
@@ -761,7 +764,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             xmake b -vy -j4 crossdesk
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & ./apps/desktop/scripts/windows/pkg.ps1 @pkgArgs -Portable
+            & ./apps/desktop/scripts/windows/pkg.ps1 @pkgParams -Portable
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
