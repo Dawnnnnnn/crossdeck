@@ -710,6 +710,12 @@ void DirectScanoutStateMachine::SetWindowedControlHandleReady(
   ReconcileWarmupState();
 }
 
+void DirectScanoutStateMachine::SetControlHandleAvailable(
+    bool available) noexcept {
+  // Overlay availability never gates or resets fullscreen DirectScanout warmup.
+  control_handle_available_ = available;
+}
+
 void DirectScanoutStateMachine::SetWindowMovingOrResizing(bool moving) noexcept {
   window_moving_or_resizing_ = moving;
   ReconcileWarmupState();
@@ -835,6 +841,16 @@ bool DirectScanoutStateMachine::IsWindowedFlipActive() const noexcept {
 bool DirectScanoutStateMachine::ShouldShowWindowedControlHandle() const noexcept {
   return IsWindowedFlipActive() && windowed_handle_required_ &&
          windowed_handle_ready_;
+}
+
+bool DirectScanoutStateMachine::ShouldShowControlHandle() const noexcept {
+  if (IsWindowedFlipActive()) {
+    return windowed_handle_required_ && windowed_handle_ready_;
+  }
+  if (IsFullscreenDirectScanoutActive()) {
+    return host_foreground_ && control_handle_available_;
+  }
+  return false;
 }
 
 bool DirectScanoutStateMachine::ShouldShowStatsOverlay() const noexcept {
@@ -3797,6 +3813,7 @@ struct D3D11FlipVideoRenderer::Impl {
       state_machine.SetWindowedAllowed(false);
       state_machine.SetWindowedRectValid(false);
       state_machine.SetWindowedControlHandleReady(true);
+      state_machine.SetControlHandleAvailable(false);
       state_machine.SetWindowMovingOrResizing(false);
       state_machine.SetVisible(false);
       state_machine.SetHostForeground(false);
@@ -3929,12 +3946,13 @@ struct D3D11FlipVideoRenderer::Impl {
 
     const bool needs_handle_overlay =
         handle_required_copy && !probe_decision.host_transparent_composition_ready;
+    const bool handle_available_now =
+        !handle_failed_copy && has_valid_size && handle_state_copy.IsValid() &&
+        d3d11_flip::ComputeControlHandleOverlayRect(
+            0, 0, desired_rect, handle_state_copy)
+            .IsValid();
     const bool handle_placement_ok =
-        !needs_handle_overlay ||
-        (!handle_failed_copy && has_valid_size && handle_state_copy.IsValid() &&
-         d3d11_flip::ComputeControlHandleOverlayRect(
-             0, 0, desired_rect, handle_state_copy)
-             .IsValid());
+        !needs_handle_overlay || handle_available_now;
 
     enum class UiAction {
       None,
@@ -3976,6 +3994,7 @@ struct D3D11FlipVideoRenderer::Impl {
       state_machine.SetWindowMovingOrResizing(moving_now);
       state_machine.SetWindowedRectValid(!fs_allowed_copy && has_valid_size);
       state_machine.SetWindowedControlHandleReady(handle_placement_ok);
+      state_machine.SetControlHandleAvailable(handle_available_now);
       state_machine.SetVisible(hwnd_visible && has_valid_size);
       state_machine.SetHostForeground(foreground);
 
@@ -4054,8 +4073,8 @@ struct D3D11FlipVideoRenderer::Impl {
       return true;
     }
 
+    WindowedSurfaceRect effective_overlay_rect = desired_rect;
     if (action == UiAction::RevealFullscreen && child_copy && IsWindow(child_copy)) {
-      control_handle_window.Hide();
       dcomp_surface.Hide();
       // Remove 1px SetWindowRgn and snap parent to exact monitor bounds BEFORE
       // showing the child HWND so DWM promotes straight to Hardware Independent Flip.
@@ -4069,12 +4088,19 @@ struct D3D11FlipVideoRenderer::Impl {
             (std::max)(1, static_cast<int>(client.bottom - client.top));
         SetWindowPos(child_copy, HWND_TOP, 0, 0, cw, ch,
                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        const WindowedSurfaceRect actual_rect{0, 0, cw, ch, 0};
+        effective_overlay_rect = actual_rect;
         std::lock_guard lock(mutex);
         fullscreen_bypass_active = true;
         child_visible = true;
         dcomp_visible = false;
         visible_mode = PresentationMode::FullscreenDirectScanout;
-        const WindowedSurfaceRect actual_rect{0, 0, cw, ch, 0};
+        const bool handle_ok_actual =
+            !control_handle_create_failed && handle_state_copy.IsValid() &&
+            d3d11_flip::ComputeControlHandleOverlayRect(
+                0, 0, actual_rect, handle_state_copy)
+                .IsValid();
+        state_machine.SetControlHandleAvailable(handle_ok_actual);
         if (target_rect != actual_rect) {
           target_rect = actual_rect;
           cached_redraw_requested = true;
@@ -4084,7 +4110,7 @@ struct D3D11FlipVideoRenderer::Impl {
         notify_cb = dirty_callback;
       }
       LOG_INFO("Windows D3D11 Flip Model DirectScanout activated ({}x{})",
-               desired_rect.width, desired_rect.height);
+               effective_overlay_rect.width, effective_overlay_rect.height);
     } else if (action == UiAction::RepositionFullscreen && child_copy &&
                IsWindow(child_copy)) {
       SetWindowPos(child_copy, HWND_TOP, 0, 0, desired_rect.width,
@@ -4220,34 +4246,48 @@ struct D3D11FlipVideoRenderer::Impl {
 
     bool stats_visible_now = false;
     bool show_handle_now = false;
+    bool is_windowed_active_now = false;
     {
       std::lock_guard lock(mutex);
+      const bool fs_active_now =
+          fullscreen_active_atomic.load(std::memory_order_acquire);
+      is_windowed_active_now =
+          windowed_active_atomic.load(std::memory_order_acquire);
       stats_visible_now =
-          fullscreen_active_atomic.load(std::memory_order_acquire) &&
-          state_machine.ShouldShowStatsOverlay();
+          fs_active_now && state_machine.ShouldShowStatsOverlay();
       show_handle_now =
-          windowed_active_atomic.load(std::memory_order_acquire) &&
-          needs_handle_overlay &&
-          state_machine.ShouldShowWindowedControlHandle();
+          (fs_active_now || (is_windowed_active_now && needs_handle_overlay)) &&
+          state_machine.ShouldShowControlHandle();
       show_stats = stats_visible_now;
     }
     stats_window.Sync(host_copy, show_stats, overlay_copy);
-    if (!control_handle_window.Sync(host_copy, show_handle_now, desired_rect,
+    if (!control_handle_window.Sync(host_copy, show_handle_now,
+                                    effective_overlay_rect,
                                     handle_state_copy)) {
-      LOG_WARN(
-          "Windows windowed control handle overlay update failed; falling back "
-          "to WGL");
-      std::function<void()> fail_cb;
-      {
-        std::lock_guard lock(mutex);
-        control_handle_create_failed = true;
-        state_machine.SetWindowedControlHandleReady(false);
-        UpdateAtomicsLocked();
-        fail_cb = dirty_callback;
+      if (is_windowed_active_now) {
+        LOG_WARN(
+            "Windows windowed control handle overlay update failed; falling back "
+            "to WGL");
+        std::function<void()> fail_cb;
+        {
+          std::lock_guard lock(mutex);
+          control_handle_create_failed = true;
+          state_machine.SetWindowedControlHandleReady(false);
+          state_machine.SetControlHandleAvailable(false);
+          UpdateAtomicsLocked();
+          fail_cb = dirty_callback;
+        }
+        HideActiveSurfaceAndRestoreFullscreenOnUiThread();
+        if (fail_cb) NotifyUi(fail_cb);
+        return true;
       }
-      HideActiveSurfaceAndRestoreFullscreenOnUiThread();
-      if (fail_cb) NotifyUi(fail_cb);
-      return true;
+      LOG_WARN(
+          "Windows fullscreen control handle overlay update failed; keeping "
+          "DirectScanout active");
+      std::lock_guard lock(mutex);
+      control_handle_create_failed = true;
+      state_machine.SetControlHandleAvailable(false);
+      UpdateAtomicsLocked();
     }
 
     if (need_wake) {
@@ -6109,10 +6149,20 @@ void D3D11FlipVideoRenderer::SetWindowedControlHandle(
   HWND host_copy = nullptr;
   WindowedSurfaceRect rect_copy{};
   bool sync_handle_now = false;
+  bool show_handle_now = false;
+  bool is_windowed_now = false;
   std::function<void()> notify_cb;
   {
     std::lock_guard lock(impl_->mutex);
     impl_->control_handle_state = handle;
+    const bool rect_valid = impl_->target_rect.IsValid();
+    const bool available =
+        !impl_->control_handle_create_failed && handle.IsValid() &&
+        (!rect_valid ||
+         d3d11_flip::ComputeControlHandleOverlayRect(
+             0, 0, impl_->target_rect, handle)
+             .IsValid());
+    impl_->state_machine.SetControlHandleAvailable(available);
     if (impl_->state_machine.IsWindowedControlHandleRequired() &&
         !impl_->host_transparent_dcomp_ready) {
       const bool ready = !impl_->control_handle_create_failed && handle.IsValid();
@@ -6125,27 +6175,43 @@ void D3D11FlipVideoRenderer::SetWindowedControlHandle(
     }
     host_copy = impl_->host_hwnd;
     rect_copy = impl_->target_rect;
-    sync_handle_now =
-        !need_hide && !impl_->host_transparent_dcomp_ready &&
-        impl_->windowed_active_atomic.load(std::memory_order_acquire) &&
-        impl_->state_machine.ShouldShowWindowedControlHandle();
+    const bool fs_active =
+        impl_->fullscreen_active_atomic.load(std::memory_order_acquire);
+    const bool win_active =
+        impl_->windowed_active_atomic.load(std::memory_order_acquire);
+    is_windowed_now = win_active;
+    if (!need_hide &&
+        (fs_active || (win_active && !impl_->host_transparent_dcomp_ready))) {
+      sync_handle_now = true;
+      show_handle_now =
+          rect_valid && impl_->state_machine.ShouldShowControlHandle();
+    }
     impl_->UpdateAtomicsLocked();
   }
   if (need_hide) {
     impl_->HideActiveSurfaceAndRestoreFullscreenOnUiThread();
     if (notify_cb) impl_->NotifyUi(notify_cb);
   } else if (sync_handle_now && host_copy) {
-    if (!impl_->control_handle_window.Sync(host_copy, true, rect_copy, handle)) {
-      std::function<void()> fail_cb;
-      {
+    if (!impl_->control_handle_window.Sync(host_copy, show_handle_now,
+                                           rect_copy, handle)) {
+      if (is_windowed_now) {
+        std::function<void()> fail_cb;
+        {
+          std::lock_guard lock(impl_->mutex);
+          impl_->control_handle_create_failed = true;
+          impl_->state_machine.SetWindowedControlHandleReady(false);
+          impl_->state_machine.SetControlHandleAvailable(false);
+          impl_->UpdateAtomicsLocked();
+          fail_cb = impl_->dirty_callback;
+        }
+        impl_->HideActiveSurfaceAndRestoreFullscreenOnUiThread();
+        if (fail_cb) impl_->NotifyUi(fail_cb);
+      } else {
         std::lock_guard lock(impl_->mutex);
         impl_->control_handle_create_failed = true;
-        impl_->state_machine.SetWindowedControlHandleReady(false);
+        impl_->state_machine.SetControlHandleAvailable(false);
         impl_->UpdateAtomicsLocked();
-        fail_cb = impl_->dirty_callback;
       }
-      impl_->HideActiveSurfaceAndRestoreFullscreenOnUiThread();
-      if (fail_cb) impl_->NotifyUi(fail_cb);
     }
   }
 }

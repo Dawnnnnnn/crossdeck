@@ -1,3 +1,227 @@
+#include <cstdint>
+#include <string_view>
+
+namespace crossdesk::pin_unlock_policy {
+
+inline constexpr uint64_t kLockCurtainWakeBudgetMs = 3200;
+inline constexpr uint64_t kLockCurtainPollStepMs = 100;
+inline constexpr uint64_t kLockCurtainSecondWakeMs = 900;
+inline constexpr uint64_t kLockCurtainSecondWakeEscapeDelayMs = 80;
+inline constexpr uint64_t kLockCurtainThirdWakeClickMs = 1600;
+inline constexpr uint64_t kUiaSetFocusSettleMs = 100;
+inline constexpr uint64_t kUiaSetFocusRetryCooldownMs = 300;
+inline constexpr int kUiaMaxSetFocusAttempts = 4;
+
+// Coordinated timeout budgets across helper -> service -> windows_unlock.
+inline constexpr uint64_t kServiceHelperPinPipeTimeoutMs = 9000;
+inline constexpr uint64_t kServiceUnlockVerifyTimeoutMs = 4000;
+inline constexpr uint64_t kUnlockWorkerPollBudgetMs = 17000;
+inline constexpr uint64_t kUnlockRequestLifetimeMs = 20000;
+
+enum class LockDesktopKind {
+  other = 0,
+  default_desktop = 1,
+  winlogon_desktop = 2,
+};
+
+enum class FocusCheckState {
+  none = 0,
+  confirmed_logon_edit = 1,
+  non_edit_clickable = 2,
+  non_edit_container = 3,
+  wrong_process = 4,
+};
+
+struct SafeClickPoint {
+  int x = 0;
+  int y = 0;
+};
+
+struct UiaCandidateMetrics {
+  bool pid_matches = false;
+  bool is_edit = false;
+  bool is_password = false;
+  bool is_enabled = false;
+  bool is_offscreen = false;
+  bool is_keyboard_focusable = false;
+};
+
+struct WakeLoopState {
+  bool primary_space_sent = false;
+  bool second_escape_space_sent = false;
+  bool third_top_click_sent = false;
+  bool winlogon_space_sent = false;
+  int uia_focus_attempts = 0;
+  uint64_t last_uia_focus_attempt_ms = 0;
+  bool has_attempted_uia_focus = false;
+};
+
+struct WakeObservation {
+  uint64_t elapsed_ms = 0;
+  bool session_locked = true;
+  bool logon_ui_matches = true;
+  LockDesktopKind desktop = LockDesktopKind::other;
+  FocusCheckState focus = FocusCheckState::none;
+};
+
+enum class WakeAction {
+  ready_to_inject = 0,
+  abort_already_unlocked = 1,
+  abort_logon_ui_lost = 2,
+  abort_timeout_desktop_not_winlogon = 3,
+  abort_timeout_focus_not_edit = 4,
+  abort_timeout_focus_not_logon_ui = 5,
+  send_space_on_default = 6,
+  send_escape_then_space_on_default = 7,
+  click_safe_top_center_on_default = 8,
+  attempt_uia_focus_on_winlogon = 9,
+  send_space_on_winlogon_curtain = 10,
+  wait_poll_step = 11,
+};
+
+struct PinFailurePolicyDecision {
+  bool record_backoff_failure = false;
+  bool clear_backoff_on_success = false;
+  const char* job_status = "expired";
+};
+
+inline bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    unsigned char ca = static_cast<unsigned char>(a[i]);
+    unsigned char cb = static_cast<unsigned char>(b[i]);
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+inline LockDesktopKind ClassifyLockDesktop(bool bound_and_active,
+                                           std::string_view desktop_name) {
+  if (!bound_and_active) return LockDesktopKind::other;
+  if (EqualsIgnoreCaseAscii(desktop_name, "Winlogon")) {
+    return LockDesktopKind::winlogon_desktop;
+  }
+  if (EqualsIgnoreCaseAscii(desktop_name, "Default")) {
+    return LockDesktopKind::default_desktop;
+  }
+  return LockDesktopKind::other;
+}
+
+// Targets the upper-center blank region of the primary display (w/2, h*0.12),
+// staying clear of bottom/corner Spotlight links and bottom-right power icons.
+inline SafeClickPoint ComputeSafeLockCurtainClickPoint(int primary_width,
+                                                       int primary_height) {
+  if (primary_width <= 0 || primary_height <= 0) {
+    return {0, 0};
+  }
+  int x = primary_width / 2;
+  int y = static_cast<int>((static_cast<int64_t>(primary_height) * 12) / 100);
+  if (x >= primary_width) x = primary_width - 1;
+  if (x < 0) x = 0;
+  if (y >= primary_height) y = primary_height - 1;
+  if (y < 0) y = 0;
+  return {x, y};
+}
+
+// Scores candidate LogonUI controls for active UIA SetFocus().
+// Returns 0 for ineligible controls; higher positive scores indicate better
+// PIN/password edit candidates (prioritizing IsPassword + Edit + focusable).
+inline int ScorePinEditCandidate(const UiaCandidateMetrics& candidate) {
+  if (!candidate.pid_matches || !candidate.is_enabled ||
+      candidate.is_offscreen) {
+    return 0;
+  }
+  if (!candidate.is_edit && !candidate.is_password) {
+    return 0;
+  }
+  int score = 1;
+  if (candidate.is_edit) score += 1;
+  if (candidate.is_password) score += 4;
+  if (candidate.is_keyboard_focusable) score += 2;
+  return score;
+}
+
+inline WakeAction DecideNextWakeStep(const WakeObservation& obs,
+                                     const WakeLoopState& state) {
+  if (!obs.session_locked) {
+    return WakeAction::abort_already_unlocked;
+  }
+  if (!obs.logon_ui_matches) {
+    return WakeAction::abort_logon_ui_lost;
+  }
+  if (obs.desktop == LockDesktopKind::winlogon_desktop &&
+      obs.focus == FocusCheckState::confirmed_logon_edit) {
+    return WakeAction::ready_to_inject;
+  }
+  if (obs.elapsed_ms >= kLockCurtainWakeBudgetMs) {
+    if (obs.desktop != LockDesktopKind::winlogon_desktop) {
+      return WakeAction::abort_timeout_desktop_not_winlogon;
+    }
+    if (obs.focus == FocusCheckState::non_edit_clickable ||
+        obs.focus == FocusCheckState::non_edit_container) {
+      return WakeAction::abort_timeout_focus_not_edit;
+    }
+    return WakeAction::abort_timeout_focus_not_logon_ui;
+  }
+
+  if (obs.desktop == LockDesktopKind::default_desktop) {
+    if (!state.primary_space_sent) {
+      return WakeAction::send_space_on_default;
+    }
+    if (!state.second_escape_space_sent &&
+        obs.elapsed_ms >= kLockCurtainSecondWakeMs) {
+      return WakeAction::send_escape_then_space_on_default;
+    }
+    if (!state.third_top_click_sent &&
+        obs.elapsed_ms >= kLockCurtainThirdWakeClickMs) {
+      return WakeAction::click_safe_top_center_on_default;
+    }
+    return WakeAction::wait_poll_step;
+  }
+
+  if (obs.desktop == LockDesktopKind::winlogon_desktop) {
+    const bool uia_cooldown_elapsed =
+        !state.has_attempted_uia_focus ||
+        obs.elapsed_ms >=
+            state.last_uia_focus_attempt_ms + kUiaSetFocusRetryCooldownMs;
+    if (state.uia_focus_attempts < kUiaMaxSetFocusAttempts &&
+        uia_cooldown_elapsed) {
+      return WakeAction::attempt_uia_focus_on_winlogon;
+    }
+    // On builds where a curtain lives on Winlogon itself (and no wake key was
+    // sent on Default), send at most one Space only if focus is NOT on a
+    // clickable control (Button/Hyperlink/ListItem) or another process.
+    if (!state.primary_space_sent && !state.winlogon_space_sent &&
+        state.has_attempted_uia_focus &&
+        obs.focus != FocusCheckState::non_edit_clickable &&
+        obs.focus != FocusCheckState::wrong_process) {
+      return WakeAction::send_space_on_winlogon_curtain;
+    }
+    return WakeAction::wait_poll_step;
+  }
+
+  return WakeAction::wait_poll_step;
+}
+
+// Pre-injection failures (injected == false) must NEVER trigger anti-lockout
+// backoff or cause clients to discard a saved PIN.
+inline PinFailurePolicyDecision DecideHelperErrorPolicy(std::string_view error,
+                                                        bool injected) {
+  if (error == "session_already_unlocked") {
+    return {false, true, "accepted"};
+  }
+  if (injected) {
+    return {true, false, "expired"};
+  }
+  return {false, false, "expired"};
+}
+
+}  // namespace crossdesk::pin_unlock_policy
+
+#if !defined(CROSSDESK_PIN_UNLOCK_POLICY_ONLY)
+
 #include <Windows.h>
 #include <TlHelp32.h>
 #include <objbase.h>
@@ -16,6 +240,7 @@
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -1317,12 +1542,21 @@ struct ScopedZeroPinWString {
 template <typename T>
 struct ScopedComPtr {
   T* ptr = nullptr;
-  ~ScopedComPtr() {
-    if (ptr != nullptr) ptr->Release();
-  }
+  ~ScopedComPtr() { Reset(); }
   ScopedComPtr() = default;
   ScopedComPtr(const ScopedComPtr&) = delete;
   ScopedComPtr& operator=(const ScopedComPtr&) = delete;
+  void Reset(T* next = nullptr) {
+    if (ptr != nullptr) {
+      ptr->Release();
+    }
+    ptr = next;
+  }
+  T* Detach() {
+    T* out = ptr;
+    ptr = nullptr;
+    return out;
+  }
 };
 
 DWORD FindLogonUiPidInSession(DWORD session_id) {
@@ -1403,17 +1637,53 @@ bool SendCtrlA() {
   return SendInput(4, inputs, sizeof(INPUT)) == 4;
 }
 
-// Dynamically verifies focused element via UIAutomation when available on the
-// Winlogon desktop, without statically linking Ole32 / Uiautomationcore / Uuid.
-enum class UiaFocusVerdict {
-  unavailable = 0,
-  confirmed_logon_edit = 1,
-  wrong_process = 2,
-  non_edit_control = 3,
-};
+INPUT BuildAbsoluteMouseMoveInput(int x, int y);
 
-UiaFocusVerdict TryVerifyLogonFocusViaDynamicUia(DWORD session_id,
-                                                 DWORD expected_logon_pid) {
+bool SendSafeLockCurtainTopCenterClick() {
+  crossdesk::ScopedWindowsPhysicalCoordinates physical_coordinates;
+  const int primary_width = GetSystemMetrics(SM_CXSCREEN);
+  const int primary_height = GetSystemMetrics(SM_CYSCREEN);
+  if (primary_width <= 0 || primary_height <= 0) {
+    return false;
+  }
+  const auto target =
+      crossdesk::pin_unlock_policy::ComputeSafeLockCurtainClickPoint(
+          primary_width, primary_height);
+  INPUT down_inputs[2]{};
+  down_inputs[0] = BuildAbsoluteMouseMoveInput(target.x, target.y);
+  down_inputs[1].type = INPUT_MOUSE;
+  down_inputs[1].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+  down_inputs[1].mi.dwExtraInfo = crossdesk::kInjectedMouseInputMarker;
+  if (SendInput(2, down_inputs, sizeof(INPUT)) != 2) {
+    return false;
+  }
+  Sleep(20);
+  INPUT up_input{};
+  up_input.type = INPUT_MOUSE;
+  up_input.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+  up_input.mi.dwExtraInfo = crossdesk::kInjectedMouseInputMarker;
+  return SendInput(1, &up_input, sizeof(INPUT)) == 1;
+}
+
+// POD VARIANT builders avoid VariantInit/VariantClear and keep zero static
+// OleAut32.lib link dependency in crossdeck_session_helper.
+VARIANT MakeUiaInt32Variant(LONG value) {
+  VARIANT v{};
+  v.vt = VT_I4;
+  v.lVal = value;
+  return v;
+}
+
+VARIANT MakeUiaBoolVariant(bool value) {
+  VARIANT v{};
+  v.vt = VT_BOOL;
+  v.boolVal = value ? VARIANT_TRUE : VARIANT_FALSE;
+  return v;
+}
+
+// Dynamically loads UIAutomation + OLE32 without statically linking
+// Uiautomationcore.lib, Ole32.lib, OleAut32.lib, or Uuid.lib.
+struct DynamicUiaSession {
   // Explicit standard Windows SDK GUIDs avoid static Uuid.lib / Uiautomationcore.lib.
   static constexpr GUID kClsidCUIAutomation8 = {
       0xe22ad333, 0xb25f, 0x460c,
@@ -1428,41 +1698,46 @@ UiaFocusVerdict TryVerifyLogonFocusViaDynamicUia(DWORD session_id,
       0x34723aff, 0x0c9d, 0x49d0,
       {0x98, 0x96, 0x7a, 0xb5, 0x2d, 0xf8, 0xcd, 0x8a}};
 
-  HMODULE uia_mod = LoadLibraryW(L"uiautomationcore.dll");
-  if (uia_mod == nullptr) return UiaFocusVerdict::unavailable;
-  HMODULE ole_mod = LoadLibraryW(L"ole32.dll");
-  if (ole_mod == nullptr) {
-    FreeLibrary(uia_mod);
-    return UiaFocusVerdict::unavailable;
-  }
-
   using CoInitExFn = HRESULT(WINAPI*)(LPVOID, DWORD);
   using CoUninitFn = void(WINAPI*)();
   using CoCreateFn =
       HRESULT(WINAPI*)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*);
-  const auto co_init =
-      reinterpret_cast<CoInitExFn>(GetProcAddress(ole_mod, "CoInitializeEx"));
-  const auto co_uninit =
-      reinterpret_cast<CoUninitFn>(GetProcAddress(ole_mod, "CoUninitialize"));
-  const auto co_create =
-      reinterpret_cast<CoCreateFn>(GetProcAddress(ole_mod, "CoCreateInstance"));
-  if (!co_init || !co_uninit || !co_create) {
-    FreeLibrary(ole_mod);
-    FreeLibrary(uia_mod);
-    return UiaFocusVerdict::unavailable;
+
+  HMODULE uia_mod = nullptr;
+  HMODULE ole_mod = nullptr;
+  CoUninitFn co_uninit = nullptr;
+  bool should_uninit = false;
+  ScopedComPtr<IUIAutomation> automation;
+
+  ~DynamicUiaSession() {
+    // Release COM interfaces before CoUninitialize and FreeLibrary.
+    automation.Reset();
+    if (should_uninit && co_uninit != nullptr) {
+      co_uninit();
+    }
+    if (ole_mod != nullptr) FreeLibrary(ole_mod);
+    if (uia_mod != nullptr) FreeLibrary(uia_mod);
   }
 
-  const HRESULT init_hr = co_init(nullptr, COINIT_MULTITHREADED);
-  const bool should_uninit = SUCCEEDED(init_hr);
-  if (FAILED(init_hr) && init_hr != RPC_E_CHANGED_MODE) {
-    FreeLibrary(ole_mod);
-    FreeLibrary(uia_mod);
-    return UiaFocusVerdict::unavailable;
-  }
+  bool Initialize(DWORD connection_timeout_ms = 300,
+                  DWORD transaction_timeout_ms = 350) {
+    uia_mod = LoadLibraryW(L"uiautomationcore.dll");
+    if (uia_mod == nullptr) return false;
+    ole_mod = LoadLibraryW(L"ole32.dll");
+    if (ole_mod == nullptr) return false;
 
-  UiaFocusVerdict verdict = UiaFocusVerdict::unavailable;
-  {
-    ScopedComPtr<IUIAutomation> automation;
+    const auto co_init =
+        reinterpret_cast<CoInitExFn>(GetProcAddress(ole_mod, "CoInitializeEx"));
+    co_uninit = reinterpret_cast<CoUninitFn>(
+        GetProcAddress(ole_mod, "CoUninitialize"));
+    const auto co_create = reinterpret_cast<CoCreateFn>(
+        GetProcAddress(ole_mod, "CoCreateInstance"));
+    if (!co_init || !co_uninit || !co_create) return false;
+
+    const HRESULT init_hr = co_init(nullptr, COINIT_MULTITHREADED);
+    should_uninit = SUCCEEDED(init_hr);
+    if (FAILED(init_hr) && init_hr != RPC_E_CHANGED_MODE) return false;
+
     HRESULT hr = co_create(kClsidCUIAutomation8, nullptr, CLSCTX_INPROC_SERVER,
                            kIidIUIAutomation,
                            reinterpret_cast<void**>(&automation.ptr));
@@ -1471,53 +1746,244 @@ UiaFocusVerdict TryVerifyLogonFocusViaDynamicUia(DWORD session_id,
                      kIidIUIAutomation,
                      reinterpret_cast<void**>(&automation.ptr));
     }
-    if (SUCCEEDED(hr) && automation.ptr != nullptr) {
-      ScopedComPtr<IUIAutomation2> timed;
-      if (SUCCEEDED(automation.ptr->QueryInterface(
-              kIidIUIAutomation2, reinterpret_cast<void**>(&timed.ptr))) &&
-          timed.ptr != nullptr) {
-        timed.ptr->put_ConnectionTimeout(200);
-        timed.ptr->put_TransactionTimeout(200);
+    if (FAILED(hr) || automation.ptr == nullptr) return false;
+
+    ScopedComPtr<IUIAutomation2> timed;
+    if (SUCCEEDED(automation.ptr->QueryInterface(
+            kIidIUIAutomation2, reinterpret_cast<void**>(&timed.ptr))) &&
+        timed.ptr != nullptr) {
+      timed.ptr->put_ConnectionTimeout(connection_timeout_ms);
+      timed.ptr->put_TransactionTimeout(transaction_timeout_ms);
+    }
+    return true;
+  }
+};
+
+enum class UiaFocusVerdict {
+  unavailable = 0,
+  no_focused_element = 1,
+  confirmed_logon_edit = 2,
+  wrong_process = 3,
+  non_edit_clickable = 4,
+  non_edit_container = 5,
+};
+
+bool IsClickableNonEditControlType(CONTROLTYPEID ctrl_type) {
+  return ctrl_type == UIA_ButtonControlTypeId ||
+         ctrl_type == UIA_HyperlinkControlTypeId ||
+         ctrl_type == UIA_CheckBoxControlTypeId ||
+         ctrl_type == UIA_MenuItemControlTypeId ||
+         ctrl_type == UIA_ComboBoxControlTypeId ||
+         ctrl_type == UIA_ListItemControlTypeId ||
+         ctrl_type == UIA_TabItemControlTypeId ||
+         ctrl_type == UIA_SplitButtonControlTypeId;
+}
+
+UiaFocusVerdict TryVerifyLogonFocusViaDynamicUia(DWORD session_id,
+                                                 DWORD expected_logon_pid) {
+  DynamicUiaSession uia;
+  if (!uia.Initialize()) return UiaFocusVerdict::unavailable;
+
+  ScopedComPtr<IUIAutomationElement> focused;
+  if (FAILED(uia.automation.ptr->GetFocusedElement(&focused.ptr)) ||
+      focused.ptr == nullptr) {
+    return UiaFocusVerdict::no_focused_element;
+  }
+
+  int uia_pid = 0;
+  if (FAILED(focused.ptr->get_CurrentProcessId(&uia_pid)) || uia_pid <= 0 ||
+      !IsPidLogonUiInSession(static_cast<DWORD>(uia_pid), session_id,
+                             expected_logon_pid)) {
+    return UiaFocusVerdict::wrong_process;
+  }
+
+  BOOL is_enabled = TRUE;
+  const HRESULT en_hr = focused.ptr->get_CurrentIsEnabled(&is_enabled);
+  if (SUCCEEDED(en_hr) && is_enabled == FALSE) {
+    return UiaFocusVerdict::non_edit_container;
+  }
+  BOOL is_offscreen = FALSE;
+  const HRESULT off_hr = focused.ptr->get_CurrentIsOffscreen(&is_offscreen);
+  if (SUCCEEDED(off_hr) && is_offscreen != FALSE) {
+    return UiaFocusVerdict::non_edit_container;
+  }
+
+  CONTROLTYPEID ctrl_type = 0;
+  BOOL is_password = FALSE;
+  const HRESULT ct_hr = focused.ptr->get_CurrentControlType(&ctrl_type);
+  const HRESULT pw_hr = focused.ptr->get_CurrentIsPassword(&is_password);
+  if ((SUCCEEDED(pw_hr) && is_password != FALSE) ||
+      (SUCCEEDED(ct_hr) && ctrl_type == UIA_EditControlTypeId)) {
+    return UiaFocusVerdict::confirmed_logon_edit;
+  }
+  if (SUCCEEDED(ct_hr) && IsClickableNonEditControlType(ctrl_type)) {
+    return UiaFocusVerdict::non_edit_clickable;
+  }
+  if (SUCCEEDED(ct_hr) || SUCCEEDED(pw_hr)) {
+    return UiaFocusVerdict::non_edit_container;
+  }
+  return UiaFocusVerdict::unavailable;
+}
+
+// Traverses LogonUI top-level windows matching expected_logon_pid via dynamic
+// UIA, picks the highest-scoring visible enabled password/PIN Edit control,
+// and calls SetFocus() on it.
+bool TryFocusLogonPinEditViaDynamicUia(DWORD session_id,
+                                       DWORD expected_logon_pid) {
+  if (expected_logon_pid == 0 || expected_logon_pid > 0x7FFFFFFFu) {
+    return false;
+  }
+  DynamicUiaSession uia;
+  if (!uia.Initialize()) return false;
+
+  ScopedComPtr<IUIAutomationElement> root;
+  if (FAILED(uia.automation.ptr->GetRootElement(&root.ptr)) ||
+      root.ptr == nullptr) {
+    return false;
+  }
+
+  ScopedComPtr<IUIAutomationCondition> pid_cond;
+  if (FAILED(uia.automation.ptr->CreatePropertyCondition(
+          UIA_ProcessIdPropertyId,
+          MakeUiaInt32Variant(static_cast<LONG>(expected_logon_pid)),
+          &pid_cond.ptr)) ||
+      pid_cond.ptr == nullptr) {
+    return false;
+  }
+
+  ScopedComPtr<IUIAutomationCondition> edit_cond;
+  ScopedComPtr<IUIAutomationCondition> pw_cond;
+  ScopedComPtr<IUIAutomationCondition> target_cond;
+  const bool has_edit_cond =
+      SUCCEEDED(uia.automation.ptr->CreatePropertyCondition(
+          UIA_ControlTypePropertyId,
+          MakeUiaInt32Variant(static_cast<LONG>(UIA_EditControlTypeId)),
+          &edit_cond.ptr)) &&
+      edit_cond.ptr != nullptr;
+  const bool has_pw_cond =
+      SUCCEEDED(uia.automation.ptr->CreatePropertyCondition(
+          UIA_IsPasswordPropertyId, MakeUiaBoolVariant(true), &pw_cond.ptr)) &&
+      pw_cond.ptr != nullptr;
+  if (has_edit_cond && has_pw_cond) {
+    if (FAILED(uia.automation.ptr->CreateOrCondition(
+            edit_cond.ptr, pw_cond.ptr, &target_cond.ptr)) ||
+        target_cond.ptr == nullptr) {
+      target_cond.Reset(edit_cond.Detach());
+    }
+  } else if (has_pw_cond) {
+    target_cond.Reset(pw_cond.Detach());
+  } else if (has_edit_cond) {
+    target_cond.Reset(edit_cond.Detach());
+  } else {
+    return false;
+  }
+
+  ScopedComPtr<IUIAutomationElement> best_candidate;
+  int best_score = 0;
+
+  auto evaluate_elements = [&](IUIAutomationElementArray* elements) {
+    if (elements == nullptr) return;
+    int count = 0;
+    if (FAILED(elements->get_Length(&count)) || count <= 0) return;
+    constexpr int kMaxInspectElements = 64;
+    const int limit = count < kMaxInspectElements ? count : kMaxInspectElements;
+    for (int i = 0; i < limit; ++i) {
+      ScopedComPtr<IUIAutomationElement> elem;
+      if (FAILED(elements->GetElement(i, &elem.ptr)) || elem.ptr == nullptr) {
+        continue;
       }
-      ScopedComPtr<IUIAutomationElement> focused;
-      if (SUCCEEDED(automation.ptr->GetFocusedElement(&focused.ptr)) &&
-          focused.ptr != nullptr) {
-        int uia_pid = 0;
-        if (SUCCEEDED(focused.ptr->get_CurrentProcessId(&uia_pid)) &&
-            uia_pid > 0 &&
-            !IsPidLogonUiInSession(static_cast<DWORD>(uia_pid), session_id,
+      int elem_pid = 0;
+      if (FAILED(elem.ptr->get_CurrentProcessId(&elem_pid)) || elem_pid <= 0) {
+        continue;
+      }
+      crossdesk::pin_unlock_policy::UiaCandidateMetrics metrics;
+      metrics.pid_matches = IsPidLogonUiInSession(
+          static_cast<DWORD>(elem_pid), session_id, expected_logon_pid);
+      if (!metrics.pid_matches) continue;
+
+      CONTROLTYPEID ctrl_type = 0;
+      BOOL is_password = FALSE;
+      BOOL is_enabled = FALSE;
+      BOOL is_offscreen = FALSE;
+      BOOL is_focusable = FALSE;
+      if (SUCCEEDED(elem.ptr->get_CurrentControlType(&ctrl_type))) {
+        metrics.is_edit = (ctrl_type == UIA_EditControlTypeId);
+      }
+      if (SUCCEEDED(elem.ptr->get_CurrentIsPassword(&is_password))) {
+        metrics.is_password = (is_password != FALSE);
+      }
+      if (SUCCEEDED(elem.ptr->get_CurrentIsEnabled(&is_enabled))) {
+        metrics.is_enabled = (is_enabled != FALSE);
+      }
+      if (SUCCEEDED(elem.ptr->get_CurrentIsOffscreen(&is_offscreen))) {
+        metrics.is_offscreen = (is_offscreen != FALSE);
+      }
+      if (SUCCEEDED(elem.ptr->get_CurrentIsKeyboardFocusable(&is_focusable))) {
+        metrics.is_keyboard_focusable = (is_focusable != FALSE);
+      }
+
+      const int score =
+          crossdesk::pin_unlock_policy::ScorePinEditCandidate(metrics);
+      if (score > best_score) {
+        best_score = score;
+        best_candidate.Reset(elem.Detach());
+      }
+    }
+  };
+
+  // Prefer scoping search to LogonUI's top-level windows to avoid walking
+  // unrelated processes on the desktop.
+  bool scanned_top_level = false;
+  ScopedComPtr<IUIAutomationElementArray> top_windows;
+  if (SUCCEEDED(root.ptr->FindAll(TreeScope_Children, pid_cond.ptr,
+                                  &top_windows.ptr)) &&
+      top_windows.ptr != nullptr) {
+    int win_count = 0;
+    if (SUCCEEDED(top_windows.ptr->get_Length(&win_count)) && win_count > 0) {
+      scanned_top_level = true;
+      constexpr int kMaxTopWindows = 16;
+      const int win_limit =
+          win_count < kMaxTopWindows ? win_count : kMaxTopWindows;
+      for (int w = 0; w < win_limit; ++w) {
+        ScopedComPtr<IUIAutomationElement> win;
+        if (FAILED(top_windows.ptr->GetElement(w, &win.ptr)) ||
+            win.ptr == nullptr) {
+          continue;
+        }
+        int win_pid = 0;
+        if (FAILED(win.ptr->get_CurrentProcessId(&win_pid)) || win_pid <= 0 ||
+            !IsPidLogonUiInSession(static_cast<DWORD>(win_pid), session_id,
                                    expected_logon_pid)) {
-          verdict = UiaFocusVerdict::wrong_process;
-        } else {
-          CONTROLTYPEID ctrl_type = 0;
-          BOOL is_password = FALSE;
-          const HRESULT ct_hr = focused.ptr->get_CurrentControlType(&ctrl_type);
-          const HRESULT pw_hr = focused.ptr->get_CurrentIsPassword(&is_password);
-          if ((SUCCEEDED(pw_hr) && is_password != FALSE) ||
-              (SUCCEEDED(ct_hr) && ctrl_type == UIA_EditControlTypeId)) {
-            verdict = UiaFocusVerdict::confirmed_logon_edit;
-          } else if (SUCCEEDED(ct_hr) &&
-                     (ctrl_type == UIA_ButtonControlTypeId ||
-                      ctrl_type == UIA_HyperlinkControlTypeId ||
-                      ctrl_type == UIA_CheckBoxControlTypeId ||
-                      ctrl_type == UIA_MenuItemControlTypeId ||
-                      ctrl_type == UIA_ComboBoxControlTypeId ||
-                      ctrl_type == UIA_ListItemControlTypeId)) {
-            verdict = UiaFocusVerdict::non_edit_control;
-          } else {
-            verdict = UiaFocusVerdict::confirmed_logon_edit;
-          }
+          continue;
+        }
+        ScopedComPtr<IUIAutomationElementArray> candidates;
+        if (SUCCEEDED(win.ptr->FindAll(TreeScope_Descendants, target_cond.ptr,
+                                       &candidates.ptr)) &&
+            candidates.ptr != nullptr) {
+          evaluate_elements(candidates.ptr);
         }
       }
     }
   }
 
-  if (should_uninit) {
-    co_uninit();
+  if (!scanned_top_level && best_candidate.ptr == nullptr) {
+    ScopedComPtr<IUIAutomationCondition> combined_cond;
+    if (SUCCEEDED(uia.automation.ptr->CreateAndCondition(
+            pid_cond.ptr, target_cond.ptr, &combined_cond.ptr)) &&
+        combined_cond.ptr != nullptr) {
+      ScopedComPtr<IUIAutomationElementArray> candidates;
+      if (SUCCEEDED(root.ptr->FindAll(TreeScope_Descendants, combined_cond.ptr,
+                                      &candidates.ptr)) &&
+          candidates.ptr != nullptr) {
+        evaluate_elements(candidates.ptr);
+      }
+    }
   }
-  FreeLibrary(ole_mod);
-  FreeLibrary(uia_mod);
-  return verdict;
+
+  if (best_candidate.ptr == nullptr) {
+    return false;
+  }
+  return SUCCEEDED(best_candidate.ptr->SetFocus());
 }
 
 struct LogonFocusCheck {
@@ -1525,9 +1991,12 @@ struct LogonFocusCheck {
   bool non_edit_control = false;
   bool uia_checked = false;
   DWORD focus_tid = 0;
+  crossdesk::pin_unlock_policy::FocusCheckState state =
+      crossdesk::pin_unlock_policy::FocusCheckState::none;
 };
 
 LogonFocusCheck VerifyLogonUiFocus(DWORD session_id, DWORD expected_logon_pid) {
+  using crossdesk::pin_unlock_policy::FocusCheckState;
   LogonFocusCheck check;
   GUITHREADINFO gui{};
   gui.cbSize = sizeof(gui);
@@ -1544,24 +2013,42 @@ LogonFocusCheck VerifyLogonUiFocus(DWORD session_id, DWORD expected_logon_pid) {
   DWORD focus_pid = 0;
   const DWORD focus_tid = GetWindowThreadProcessId(focus_hwnd, &focus_pid);
   if (!IsPidLogonUiInSession(focus_pid, session_id, expected_logon_pid)) {
+    check.state = FocusCheckState::wrong_process;
     return check;
   }
   check.focus_tid = focus_tid;
 
   const UiaFocusVerdict uia =
       TryVerifyLogonFocusViaDynamicUia(session_id, expected_logon_pid);
-  if (uia == UiaFocusVerdict::wrong_process) {
-    return check;
+  switch (uia) {
+    case UiaFocusVerdict::confirmed_logon_edit:
+      check.uia_checked = true;
+      check.ok = true;
+      check.state = FocusCheckState::confirmed_logon_edit;
+      break;
+    case UiaFocusVerdict::non_edit_clickable:
+      check.uia_checked = true;
+      check.non_edit_control = true;
+      check.state = FocusCheckState::non_edit_clickable;
+      break;
+    case UiaFocusVerdict::non_edit_container:
+      check.uia_checked = true;
+      check.non_edit_control = true;
+      check.state = FocusCheckState::non_edit_container;
+      break;
+    case UiaFocusVerdict::wrong_process:
+      check.uia_checked = true;
+      check.state = FocusCheckState::wrong_process;
+      break;
+    case UiaFocusVerdict::no_focused_element:
+      check.uia_checked = true;
+      check.state = FocusCheckState::none;
+      break;
+    case UiaFocusVerdict::unavailable:
+      check.uia_checked = false;
+      check.state = FocusCheckState::none;
+      break;
   }
-  if (uia == UiaFocusVerdict::non_edit_control) {
-    check.uia_checked = true;
-    check.non_edit_control = true;
-    return check;
-  }
-  if (uia == UiaFocusVerdict::confirmed_logon_edit) {
-    check.uia_checked = true;
-  }
-  check.ok = true;
   return check;
 }
 
@@ -1570,8 +2057,30 @@ bool IsWinlogonInputDesktopActive(const ScopedInteractiveDesktop& desktop) {
          desktop.IsReceivingInput() && desktop.IsInputDesktop();
 }
 
+crossdesk::pin_unlock_policy::LockDesktopKind ClassifyBoundDesktop(
+    const std::optional<ScopedInteractiveDesktop>& desktop) {
+  if (!desktop.has_value()) {
+    return crossdesk::pin_unlock_policy::LockDesktopKind::other;
+  }
+  const bool active = desktop->IsReceivingInput() && desktop->IsInputDesktop();
+  return crossdesk::pin_unlock_policy::ClassifyLockDesktop(
+      active, WideToUtf8(desktop->name()));
+}
+
+bool RebindCurrentInputDesktop(
+    std::optional<ScopedInteractiveDesktop>& desktop) {
+  desktop.reset();
+  desktop.emplace();
+  if (!desktop->Bind(L"Winlogon")) {
+    desktop.reset();
+    return false;
+  }
+  return true;
+}
+
 std::string ExecuteSecurePinUnlock(DWORD session_id, DWORD expected_logon_pid,
                                    ScopedZeroPinString& pin) {
+  using namespace crossdesk::pin_unlock_policy;
   const auto fail = [](const char* error, bool injected,
                        DWORD code = ERROR_SUCCESS) {
     Json reply;
@@ -1607,46 +2116,191 @@ std::string ExecuteSecurePinUnlock(DWORD session_id, DWORD expected_logon_pid,
     return fail("logon_ui_pid_mismatch", false);
   }
 
-  ScopedInteractiveDesktop desktop;
-  if (!desktop.Bind(L"Winlogon") || !IsWinlogonInputDesktopActive(desktop)) {
-    pin.Zero();
-    return fail("desktop_not_winlogon", false, GetLastError());
-  }
+  std::optional<ScopedInteractiveDesktop> desktop;
+  WakeLoopState wake_state;
+  LogonFocusCheck focus;
+  const ULONGLONG wake_started_tick = GetTickCount64();
 
-  LogonFocusCheck focus = VerifyLogonUiFocus(session_id, logon_pid);
-  if (!focus.ok && !focus.non_edit_control) {
-    // Dismiss lock-screen wallpaper curtain (LockApp) with a single Space key
-    // and wait ~350ms for LogonUI credential field focus to stabilize.
-    if (!SendVkTap(VK_SPACE)) {
-      const DWORD err = GetLastError();
-      pin.Zero();
-      return fail("wake_lock_screen_failed", false, err);
-    }
-    Sleep(350);
-    if (QuerySessionLockState(session_id, &session_locked) && !session_locked) {
+  for (;;) {
+    bool queried_locked = true;
+    const bool lock_state_known =
+        QuerySessionLockState(session_id, &queried_locked);
+    const bool currently_locked = lock_state_known ? queried_locked : true;
+    if (lock_state_known && !currently_locked) {
       pin.Zero();
       return fail("session_already_unlocked", false);
     }
-    if (!IsWinlogonInputDesktopActive(desktop)) {
+
+    const DWORD current_logon_pid = FindLogonUiPidInSession(session_id);
+    const bool logon_matches =
+        current_logon_pid != 0 &&
+        (expected_logon_pid == 0 || current_logon_pid == expected_logon_pid) &&
+        current_logon_pid == logon_pid;
+    if (!logon_matches) {
+      pin.Zero();
+      return fail(current_logon_pid == 0 ? "logon_ui_not_running"
+                                         : "logon_ui_pid_mismatch",
+                  false);
+    }
+
+    // Rebind whenever not already attached to the active Winlogon desktop so a
+    // Default -> Winlogon transition is observed via fresh OpenInputDesktop().
+    if (!desktop.has_value() || !IsWinlogonInputDesktopActive(*desktop)) {
+      RebindCurrentInputDesktop(desktop);
+    }
+
+    const LockDesktopKind desktop_kind = ClassifyBoundDesktop(desktop);
+    if (desktop_kind == LockDesktopKind::winlogon_desktop) {
+      focus = VerifyLogonUiFocus(session_id, logon_pid);
+    } else {
+      focus = {};
+    }
+
+    const ULONGLONG now_tick = GetTickCount64();
+    const uint64_t elapsed_ms =
+        now_tick >= wake_started_tick ? (now_tick - wake_started_tick) : 0;
+
+    WakeObservation obs;
+    obs.elapsed_ms = elapsed_ms;
+    obs.session_locked = currently_locked;
+    obs.logon_ui_matches = logon_matches;
+    obs.desktop = desktop_kind;
+    obs.focus = focus.state;
+
+    const WakeAction action = DecideNextWakeStep(obs, wake_state);
+    if (action == WakeAction::ready_to_inject) {
+      if (elapsed_ms > 0 || wake_state.primary_space_sent ||
+          wake_state.uia_focus_attempts > 0) {
+        LOG_INFO(
+            "PIN unlock focus confirmed on Winlogon: elapsed_ms={}, "
+            "space_wake={}, escape_wake={}, click_wake={}, uia_attempts={}",
+            elapsed_ms, wake_state.primary_space_sent,
+            wake_state.second_escape_space_sent,
+            wake_state.third_top_click_sent, wake_state.uia_focus_attempts);
+      }
+      break;
+    }
+    if (action == WakeAction::abort_already_unlocked) {
+      pin.Zero();
+      return fail("session_already_unlocked", false);
+    }
+    if (action == WakeAction::abort_logon_ui_lost) {
+      pin.Zero();
+      return fail("logon_ui_pid_mismatch", false);
+    }
+    if (action == WakeAction::abort_timeout_desktop_not_winlogon) {
+      LOG_WARN(
+          "PIN unlock aborted before injection: desktop_not_winlogon after "
+          "{}ms (desktop='{}', space_wake={}, escape_wake={}, click_wake={})",
+          elapsed_ms,
+          desktop.has_value() ? WideToUtf8(desktop->name()) : std::string(),
+          wake_state.primary_space_sent, wake_state.second_escape_space_sent,
+          wake_state.third_top_click_sent);
       pin.Zero();
       return fail("desktop_not_winlogon", false);
     }
-    focus = VerifyLogonUiFocus(session_id, logon_pid);
-    if (!focus.ok && !focus.non_edit_control) {
-      Sleep(150);
-      if (IsWinlogonInputDesktopActive(desktop)) {
-        focus = VerifyLogonUiFocus(session_id, logon_pid);
-      }
+    if (action == WakeAction::abort_timeout_focus_not_edit) {
+      LOG_WARN(
+          "PIN unlock aborted before injection: logon_ui_focus_not_edit after "
+          "{}ms (uia_attempts={})",
+          elapsed_ms, wake_state.uia_focus_attempts);
+      pin.Zero();
+      return fail("logon_ui_focus_not_edit", false);
     }
+    if (action == WakeAction::abort_timeout_focus_not_logon_ui) {
+      LOG_WARN(
+          "PIN unlock aborted before injection: focus_not_logon_ui after "
+          "{}ms (uia_attempts={})",
+          elapsed_ms, wake_state.uia_focus_attempts);
+      pin.Zero();
+      return fail("focus_not_logon_ui", false);
+    }
+
+    if (action == WakeAction::send_space_on_default) {
+      wake_state.primary_space_sent = true;
+      LOG_INFO("PIN unlock waking lock curtain on Default via VK_SPACE");
+      if (!SendVkTap(VK_SPACE)) {
+        LOG_WARN("PIN unlock primary VK_SPACE wake failed, error={}",
+                 GetLastError());
+      }
+      Sleep(static_cast<DWORD>(kLockCurtainPollStepMs));
+      continue;
+    }
+
+    if (action == WakeAction::send_escape_then_space_on_default) {
+      wake_state.second_escape_space_sent = true;
+      LOG_INFO(
+          "PIN unlock secondary lock curtain wake on Default via "
+          "VK_ESCAPE + VK_SPACE (elapsed_ms={})",
+          elapsed_ms);
+      SendVkTap(VK_ESCAPE);
+      Sleep(static_cast<DWORD>(kLockCurtainSecondWakeEscapeDelayMs));
+      bool post_esc_locked = true;
+      if (QuerySessionLockState(session_id, &post_esc_locked) &&
+          !post_esc_locked) {
+        pin.Zero();
+        return fail("session_already_unlocked", false);
+      }
+      if (ClassifyBoundDesktop(desktop) == LockDesktopKind::default_desktop) {
+        SendVkTap(VK_SPACE);
+      }
+      Sleep(static_cast<DWORD>(kLockCurtainPollStepMs));
+      continue;
+    }
+
+    if (action == WakeAction::click_safe_top_center_on_default) {
+      wake_state.third_top_click_sent = true;
+      LOG_INFO(
+          "PIN unlock fallback lock curtain wake on Default via safe "
+          "top-center click (elapsed_ms={})",
+          elapsed_ms);
+      if (!SendSafeLockCurtainTopCenterClick()) {
+        LOG_WARN("PIN unlock safe top-center click failed, error={}",
+                 GetLastError());
+      }
+      Sleep(static_cast<DWORD>(kLockCurtainPollStepMs));
+      continue;
+    }
+
+    if (action == WakeAction::attempt_uia_focus_on_winlogon) {
+      wake_state.has_attempted_uia_focus = true;
+      ++wake_state.uia_focus_attempts;
+      wake_state.last_uia_focus_attempt_ms = elapsed_ms;
+      const bool focused_edit =
+          TryFocusLogonPinEditViaDynamicUia(session_id, logon_pid);
+      LOG_INFO(
+          "PIN unlock dynamic UIA SetFocus attempt #{} on Winlogon: "
+          "targeted={} (elapsed_ms={})",
+          wake_state.uia_focus_attempts, focused_edit, elapsed_ms);
+      Sleep(static_cast<DWORD>(focused_edit ? kUiaSetFocusSettleMs
+                                            : kLockCurtainPollStepMs));
+      continue;
+    }
+
+    if (action == WakeAction::send_space_on_winlogon_curtain) {
+      wake_state.winlogon_space_sent = true;
+      LOG_INFO(
+          "PIN unlock waking Winlogon curtain via VK_SPACE (elapsed_ms={})",
+          elapsed_ms);
+      SendVkTap(VK_SPACE);
+      Sleep(static_cast<DWORD>(kLockCurtainPollStepMs));
+      continue;
+    }
+
+    Sleep(static_cast<DWORD>(kLockCurtainPollStepMs));
   }
 
-  if (focus.non_edit_control) {
+  // Final strict safety gate before converting/typing the PIN: must still be
+  // on active Winlogon desktop with confirmed LogonUI edit focus.
+  if (!desktop.has_value() || !IsWinlogonInputDesktopActive(*desktop)) {
     pin.Zero();
-    return fail("logon_ui_focus_not_edit", false);
+    return fail("desktop_not_winlogon", false);
   }
-  if (!focus.ok) {
+  if (!focus.ok || focus.state != FocusCheckState::confirmed_logon_edit) {
     pin.Zero();
-    return fail("focus_not_logon_ui", false);
+    return fail(focus.non_edit_control ? "logon_ui_focus_not_edit"
+                                       : "focus_not_logon_ui",
+                false);
   }
 
   // Convert UTF-8 PIN to UTF-16 and immediately zero the UTF-8 copy.
@@ -1668,7 +2322,7 @@ std::string ExecuteSecurePinUnlock(DWORD session_id, DWORD expected_logon_pid,
     return fail("invalid_pin_input", false, ERROR_INVALID_PARAMETER);
   }
 
-  if (!IsWinlogonInputDesktopActive(desktop)) {
+  if (!desktop.has_value() || !IsWinlogonInputDesktopActive(*desktop)) {
     wide_pin.Zero();
     return fail("desktop_not_winlogon", false);
   }
@@ -1695,7 +2349,7 @@ std::string ExecuteSecurePinUnlock(DWORD session_id, DWORD expected_logon_pid,
   // layout-direct, complex/non-digit characters via KEYEVENTF_UNICODE).
   const HKL hkl = focus.focus_tid ? GetKeyboardLayout(focus.focus_tid) : nullptr;
   for (wchar_t ch : wide_pin.value) {
-    if (!IsWinlogonInputDesktopActive(desktop)) {
+    if (!IsWinlogonInputDesktopActive(*desktop)) {
       wide_pin.Zero();
       return fail("desktop_changed_during_pin_input", true);
     }
@@ -1752,7 +2406,7 @@ std::string ExecuteSecurePinUnlock(DWORD session_id, DWORD expected_logon_pid,
   }
 
   // Still locked after 700ms (e.g. complex/alphanumeric PIN): send one Enter.
-  if (IsWinlogonInputDesktopActive(desktop) &&
+  if (IsWinlogonInputDesktopActive(*desktop) &&
       QuerySessionLockState(session_id, &session_locked) && session_locked) {
     SendVkTap(VK_RETURN);
   }
@@ -3280,3 +3934,5 @@ int main(int argc, char* argv[]) {
   LOG_INFO("Session helper exiting: session_id={}", current_session_id);
   return 0;
 }
+
+#endif  // !defined(CROSSDESK_PIN_UNLOCK_POLICY_ONLY)

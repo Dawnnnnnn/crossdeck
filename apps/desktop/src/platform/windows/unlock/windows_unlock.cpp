@@ -25,8 +25,8 @@ constexpr char kServicePinUnlockStatusCmdPrefix[] = "pin-unlock-status:";
 constexpr DWORD kServiceProviderProbeTimeoutMs = 250;
 constexpr DWORD kServicePinStartTimeoutMs = 1500;
 constexpr DWORD kServicePinStatusTimeoutMs = 1000;
-constexpr ULONGLONG kPinWorkerPollBudgetMs = 12000;
-constexpr ULONGLONG kPinRequestLifetimeMs = 15000;
+constexpr ULONGLONG kPinWorkerPollBudgetMs = 17000;
+constexpr ULONGLONG kPinRequestLifetimeMs = 20000;
 
 struct ScopedZeroString {
   std::string value;

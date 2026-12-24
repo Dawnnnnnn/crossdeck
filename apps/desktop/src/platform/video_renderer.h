@@ -149,6 +149,36 @@ public:
     }
   };
 
+  // Collapsed floating control handle mirror rendered above DirectScanout /
+  // Flip surfaces so the toolbar button remains visible while passing 100% of
+  // hover/click input through to Slint. Coordinates and diameter are in
+  // host-window client physical pixels (Slint logical coordinates * scale).
+  struct ControlHandleOverlay {
+    bool visible = false;
+    int x = 0;
+    int y = 0;
+    int size = 0;
+    bool docked_left = true;
+    bool idle = false;
+    float opacity = 1.0f;
+    // Backing scale factor used to derive x/y/size from Slint logical points.
+    // When <= 0, backends that work in points (macOS) query backingScaleFactor.
+    float scale_factor = 0.0f;
+
+    bool IsValid() const noexcept { return visible && size >= 8; }
+
+    bool operator==(const ControlHandleOverlay& other) const noexcept {
+      return visible == other.visible && x == other.x && y == other.y &&
+             size == other.size && docked_left == other.docked_left &&
+             idle == other.idle && opacity == other.opacity &&
+             scale_factor == other.scale_factor;
+    }
+
+    bool operator!=(const ControlHandleOverlay& other) const noexcept {
+      return !(*this == other);
+    }
+  };
+
   virtual ~VideoRenderer() = default;
 
   virtual bool IsReady() const = 0;
@@ -172,6 +202,7 @@ public:
   virtual bool IsDirectScanoutActive() const { return false; }
   virtual void UpdateDirectScanoutStatsOverlay(
       const DirectScanoutStatsOverlay& /*overlay*/) {}
+  virtual void SetControlHandleOverlay(const ControlHandleOverlay& /*overlay*/) {}
 
   // True when the local display currently hosting this renderer supports
   // native HDR output (macOS EDR headroom > 1.0 or Windows HDR10 display).

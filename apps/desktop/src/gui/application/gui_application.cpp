@@ -1602,6 +1602,7 @@ struct GuiApplication::StreamView {
     }
     void Hide() {
       frame->visible = false;
+      presenter.SetControlHandleOverlay({});
       presenter.SetDirectScanoutAllowed(false);
       presenter.SetWindowedD3D11Allowed(false);
       presenter.SetLowLatencyMode(false);
@@ -1669,9 +1670,9 @@ struct GuiApplication::StreamView {
     }
     void Hide() {
       frame->visible = false;
+      presenter.SetControlHandleOverlay({});
       presenter.SetDirectScanoutAllowed(false);
 #if defined(_WIN32)
-      presenter.SetWindowedControlHandle({});
       if (HWND hwnd = window->window().win32_hwnd()) {
         ClearSeamlessFloatingBallRect(hwnd);
         CancelLocalImeComposition(hwnd);
@@ -1959,10 +1960,10 @@ struct GuiApplication::StreamView {
 #if defined(__APPLE__) || defined(_WIN32)
     drop_error_until =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(5500);
+    presenter.SetControlHandleOverlay({});
     presenter.SetDirectScanoutAllowed(false);
 #endif
 #if defined(_WIN32)
-    presenter.SetWindowedControlHandle({});
     presenter.SetWindowedD3D11Allowed(false);
 #endif
     window->invoke_show_drop_error(message);
@@ -1975,8 +1976,8 @@ struct GuiApplication::StreamView {
 #if defined(_WIN32)
     windowed_d3d11_policy.Reset();
 #endif
+    presenter.SetControlHandleOverlay({});
     presenter.SetDirectScanoutAllowed(false);
-    presenter.SetWindowedControlHandle({});
     presenter.SetWindowedD3D11Allowed(false);
     presenter.UpdateDirectScanoutStatsOverlay({});
     presenter.SetLowLatencyMode(false);
@@ -1986,8 +1987,8 @@ struct GuiApplication::StreamView {
 #endif
 #if defined(_WIN32)
       display.windowed_d3d11_policy.Reset();
-      display.presenter.SetWindowedControlHandle({});
 #endif
+      display.presenter.SetControlHandleOverlay({});
       display.presenter.SetDirectScanoutAllowed(false);
       display.presenter.SetWindowedD3D11Allowed(false);
       display.presenter.UpdateDirectScanoutStatsOverlay({});
@@ -1999,14 +2000,36 @@ struct GuiApplication::StreamView {
 #endif
 #if defined(_WIN32)
       sub.windowed_d3d11_policy.Reset();
-      sub.presenter.SetWindowedControlHandle({});
 #endif
+      sub.presenter.SetControlHandleOverlay({});
       sub.presenter.SetDirectScanoutAllowed(false);
       sub.presenter.SetWindowedD3D11Allowed(false);
       sub.presenter.UpdateDirectScanoutStatsOverlay({});
       sub.presenter.SetLowLatencyMode(false);
     }
   }
+
+#if defined(__APPLE__) || defined(_WIN32)
+  template <typename Window>
+  static VideoRenderer::ControlHandleOverlay BuildControlHandleOverlay(
+      const Window& target_window) {
+    VideoRenderer::ControlHandleOverlay handle{};
+    const float scale = (std::max)(1.0f, target_window.window().scale_factor());
+    handle.visible = true;
+    handle.x = static_cast<int>(
+        std::lround(target_window.get_control_handle_x() * scale));
+    handle.y = static_cast<int>(
+        std::lround(target_window.get_control_handle_y() * scale));
+    handle.size = static_cast<int>(
+        std::lround(target_window.get_control_handle_size() * scale));
+    handle.docked_left = target_window.get_control_handle_docked_left();
+    handle.idle = target_window.get_control_handle_idle();
+    handle.opacity =
+        std::clamp(target_window.get_control_handle_opacity(), 0.0f, 1.0f);
+    handle.scale_factor = scale;
+    return handle;
+  }
+#endif
 
   void SyncDisplayPresentationModes(DisplayWindow& display, bool connected,
                                     bool game_mode_enabled) {
@@ -2057,8 +2080,10 @@ struct GuiApplication::StreamView {
          !display.window->get_native_cursor_active()) ||
         (!display.window->get_control_enabled() &&
          display.window->get_host_cursor().valid);
+    const bool control_overlay_active =
+        display.window->get_control_overlay_active();
     DisplayDirectScanoutInput display_in{};
-    display_in.display_ready = display_ready;
+    display_in.display_ready = display_ready && !control_overlay_active;
     display_in.native_video_enabled = display.window->get_native_video_enabled();
     display_in.fullscreen_enabled = display.window->get_fullscreen_enabled();
     display_in.native_fullscreen = native_fullscreen;
@@ -2068,6 +2093,7 @@ struct GuiApplication::StreamView {
     display_in.has_slint_cursor = slint_cursor_visible;
     display_in.pointer_in_top_wake_zone = pointer_in_top_wake_zone;
     direct_scanout = display.direct_scanout_policy.Evaluate(display_in, now);
+    bool display_windowed_d3d11 = false;
 #if defined(_WIN32)
     bool pointer_in_titlebar_zone = false;
     if (!native_fullscreen && display.window->get_video_area_top() > 0.5f) {
@@ -2081,15 +2107,23 @@ struct GuiApplication::StreamView {
         PollWindowsStreamMove(display.window, /*consume_finished=*/false) ==
         WindowsStreamMove::Active;
     DisplayWindowedD3D11Input win_in{};
-    win_in.display_ready = display_ready;
+    win_in.display_ready = display_ready && !control_overlay_active;
     win_in.native_video_enabled = display.window->get_native_video_enabled();
     win_in.fullscreen_enabled = display.window->get_fullscreen_enabled();
     win_in.native_fullscreen = native_fullscreen;
     win_in.has_slint_cursor = slint_cursor_visible;
     win_in.pointer_in_titlebar_zone = pointer_in_titlebar_zone;
     win_in.moving_or_resizing = moving_or_resizing;
-    const bool display_windowed_d3d11 =
+    display_windowed_d3d11 =
         display.windowed_d3d11_policy.Evaluate(win_in, now);
+#endif
+    VideoRenderer::ControlHandleOverlay handle{};
+    if ((display_windowed_d3d11 || direct_scanout) &&
+        display.window->get_control_handle_visible()) {
+      handle = BuildControlHandleOverlay(*display.window);
+    }
+    display.presenter.SetControlHandleOverlay(handle);
+#if defined(_WIN32)
     display.presenter.SetWindowedD3D11Allowed(display_windowed_d3d11);
 #endif
 #endif
@@ -2157,6 +2191,7 @@ struct GuiApplication::StreamView {
     sub_in.has_slint_cursor = slint_cursor_visible;
     sub_in.pointer_in_top_wake_zone = pointer_in_top_wake_zone;
     direct_scanout = sub.direct_scanout_policy.Evaluate(sub_in, now);
+    bool sub_windowed_d3d11 = false;
 #if defined(_WIN32)
     bool pointer_in_titlebar_zone = false;
     if (!native_fullscreen && sub.window->get_video_area_top() > 0.5f) {
@@ -2177,23 +2212,15 @@ struct GuiApplication::StreamView {
     win_in.has_slint_cursor = slint_cursor_visible;
     win_in.pointer_in_titlebar_zone = pointer_in_titlebar_zone;
     win_in.moving_or_resizing = moving_or_resizing;
-    const bool sub_windowed_d3d11 =
-        sub.windowed_d3d11_policy.Evaluate(win_in, now);
-    gui_detail::DisplayWindowFrame::Presenter::WindowedControlHandle handle{};
-    if (sub_windowed_d3d11 && sub.window->get_control_handle_visible()) {
-      const float scale = (std::max)(1.0f, native.scale_factor());
-      handle.visible = true;
-      handle.x =
-          static_cast<int>(std::lround(sub.window->get_control_handle_x() * scale));
-      handle.y =
-          static_cast<int>(std::lround(sub.window->get_control_handle_y() * scale));
-      handle.size = static_cast<int>(
-          std::lround(sub.window->get_control_handle_size() * scale));
-      handle.docked_left = sub.window->get_control_handle_docked_left();
-      handle.idle = sub.window->get_control_handle_idle();
-      handle.opacity = sub.window->get_control_handle_opacity();
+    sub_windowed_d3d11 = sub.windowed_d3d11_policy.Evaluate(win_in, now);
+#endif
+    VideoRenderer::ControlHandleOverlay handle{};
+    if ((sub_windowed_d3d11 || direct_scanout) &&
+        sub.window->get_control_handle_visible()) {
+      handle = BuildControlHandleOverlay(*sub.window);
     }
-    sub.presenter.SetWindowedControlHandle(handle);
+    sub.presenter.SetControlHandleOverlay(handle);
+#if defined(_WIN32)
     sub.presenter.SetWindowedD3D11Allowed(sub_windowed_d3d11);
     if (hwnd) {
       if (sub.window->get_remote_app_mode() &&
@@ -2323,6 +2350,7 @@ struct GuiApplication::StreamView {
     scanout_in.has_slint_cursor = has_slint_cursor;
     scanout_in.pointer_in_top_wake_zone = pointer_in_top_wake_zone;
     main_direct_scanout = direct_scanout_policy.Evaluate(scanout_in, now);
+    bool windowed_d3d11 = false;
 #if defined(_WIN32)
     bool pointer_in_titlebar_zone = false;
     if (!platform_fullscreen && !game_mouse_active &&
@@ -2354,23 +2382,16 @@ struct GuiApplication::StreamView {
     win_in.has_slint_cursor = has_slint_cursor;
     win_in.pointer_in_titlebar_zone = pointer_in_titlebar_zone;
     win_in.moving_or_resizing = moving_or_resizing;
-    const bool windowed_d3d11 = windowed_d3d11_policy.Evaluate(win_in, now);
-    SlintVideoPresenter<>::WindowedControlHandle control_handle{};
-    if (windowed_d3d11 && window->get_control_handle_visible() &&
+    windowed_d3d11 = windowed_d3d11_policy.Evaluate(win_in, now);
+#endif
+    VideoRenderer::ControlHandleOverlay control_handle{};
+    if ((windowed_d3d11 || main_direct_scanout) &&
+        window->get_control_handle_visible() &&
         !window->get_fullscreen_transitioning()) {
-      const float scale = (std::max)(1.0f, window->window().scale_factor());
-      control_handle.visible = true;
-      control_handle.x =
-          static_cast<int>(std::lround(window->get_control_handle_x() * scale));
-      control_handle.y =
-          static_cast<int>(std::lround(window->get_control_handle_y() * scale));
-      control_handle.size = static_cast<int>(
-          std::lround(window->get_control_handle_size() * scale));
-      control_handle.docked_left = window->get_control_handle_docked_left();
-      control_handle.idle = window->get_control_handle_idle();
-      control_handle.opacity = window->get_control_handle_opacity();
+      control_handle = BuildControlHandleOverlay(*window);
     }
-    presenter.SetWindowedControlHandle(control_handle);
+    presenter.SetControlHandleOverlay(control_handle);
+#if defined(_WIN32)
     presenter.SetWindowedD3D11Allowed(windowed_d3d11);
     if (hwnd) {
       if (window->get_remote_app_active() &&
@@ -3202,9 +3223,9 @@ void GuiApplication::InitializeUi() {
     // SyncPointerShift can drain the keyboard in the middle of a button
     // press. Finish that input before releasing the captured mouse.
     view->game_exit_requested = true;
+    view->presenter.SetControlHandleOverlay({});
     view->presenter.SetDirectScanoutAllowed(false);
 #if defined(_WIN32)
-    view->presenter.SetWindowedControlHandle({});
     view->presenter.SetWindowedD3D11Allowed(false);
 #endif
     return true;
@@ -9159,11 +9180,12 @@ void GuiApplication::SetStreamFullscreen(StreamView& view, bool fullscreen,
   (void)activate_window;
   auto& stream = view.window;
 #if defined(__APPLE__)
+  view.presenter.SetControlHandleOverlay({});
   view.presenter.SetDirectScanoutAllowed(false);
 #else
 #if defined(_WIN32)
+  view.presenter.SetControlHandleOverlay({});
   view.presenter.SetDirectScanoutAllowed(false);
-  view.presenter.SetWindowedControlHandle({});
   view.presenter.SetWindowedD3D11Allowed(false);
 #endif
   stream->set_fullscreen_enabled(fullscreen);
@@ -9477,10 +9499,12 @@ void GuiApplication::BindDisplayWindowInput(StreamView& view, int slot) {
   window->on_toggle_fullscreen([&display] {
     auto& native = display.window->window();
 #if defined(__APPLE__)
+    display.presenter.SetControlHandleOverlay({});
     display.presenter.SetDirectScanoutAllowed(false);
     ToggleMacDisplayWindowFullscreen(native.appkit_view());
 #else
 #if defined(_WIN32)
+    display.presenter.SetControlHandleOverlay({});
     display.presenter.SetDirectScanoutAllowed(false);
     display.presenter.SetWindowedD3D11Allowed(false);
 #endif
@@ -9505,11 +9529,15 @@ void GuiApplication::BindDisplayWindowInput(StreamView& view, int slot) {
   window->on_close_stream_window([&display] { display.Hide(); });
 #endif
   window->window().on_close_requested([&display] {
+    display.presenter.SetControlHandleOverlay({});
     display.presenter.SetDirectScanoutAllowed(false);
     display.presenter.SetWindowedD3D11Allowed(false);
     display.presenter.SetLowLatencyMode(false);
     display.DetachCursor();
     return slint::CloseRequestResponse::HideWindow;
+  });
+  window->on_presentation_overlay_changed([&view] {
+    view.SyncPresentationModes();
   });
   window->on_native_cursor_changed([&view, &display] {
     SyncWindowCursor(display.window, display.native_cursor_window,
@@ -9527,6 +9555,7 @@ void GuiApplication::BindDisplayWindowInput(StreamView& view, int slot) {
         y <= DisplayDirectScanoutPolicy::kTopWakeGuardPoints) {
       it->second.direct_scanout_policy.TriggerTopWake(
           std::chrono::steady_clock::now());
+      it->second.presenter.SetControlHandleOverlay({});
       it->second.presenter.SetDirectScanoutAllowed(false);
     }
 #endif
@@ -9536,6 +9565,7 @@ void GuiApplication::BindDisplayWindowInput(StreamView& view, int slot) {
         !it->second.window->get_fullscreen_enabled() &&
         it->second.window->get_video_area_top() > 0.5f &&
         y <= DisplayWindowedD3D11Policy::kTitlebarHoverMarginPoints) {
+      it->second.presenter.SetControlHandleOverlay({});
       it->second.presenter.SetWindowedD3D11Allowed(false);
     }
 #endif
@@ -9716,6 +9746,7 @@ void GuiApplication::SyncDisplayWindows(StreamView& view) {
       display.window->set_native_cursor_transparent(false);
     }
     if (!visible) {
+      display.presenter.SetControlHandleOverlay({});
       display.presenter.SetDirectScanoutAllowed(false);
       display.presenter.SetWindowedD3D11Allowed(false);
       display.presenter.SetLowLatencyMode(false);
@@ -10076,12 +10107,13 @@ void GuiApplication::BindRemoteAppSubWindowInput(StreamView& view, int slot) {
   window->on_toggle_fullscreen([&sub] {
     auto& native = sub.window->window();
 #if defined(__APPLE__)
+    sub.presenter.SetControlHandleOverlay({});
     sub.presenter.SetDirectScanoutAllowed(false);
     ToggleMacDisplayWindowFullscreen(native.appkit_view());
 #else
 #if defined(_WIN32)
+    sub.presenter.SetControlHandleOverlay({});
     sub.presenter.SetDirectScanoutAllowed(false);
-    sub.presenter.SetWindowedControlHandle({});
     sub.presenter.SetWindowedD3D11Allowed(false);
 #endif
     native.set_fullscreen(!native.is_fullscreen());
@@ -10183,10 +10215,8 @@ void GuiApplication::BindRemoteAppSubWindowInput(StreamView& view, int slot) {
   window->on_close_stream_window([&sub] { sub.Hide(); });
   window->window().on_close_requested([&sub] {
     sub.frame->visible = false;
+    sub.presenter.SetControlHandleOverlay({});
     sub.presenter.SetDirectScanoutAllowed(false);
-#if defined(_WIN32)
-    sub.presenter.SetWindowedControlHandle({});
-#endif
     sub.presenter.SetWindowedD3D11Allowed(false);
     sub.presenter.SetLowLatencyMode(false);
     sub.DetachCursor();
@@ -10211,6 +10241,7 @@ void GuiApplication::BindRemoteAppSubWindowInput(StreamView& view, int slot) {
         y <= DisplayDirectScanoutPolicy::kTopWakeGuardPoints) {
       it->second.direct_scanout_policy.TriggerTopWake(
           std::chrono::steady_clock::now());
+      it->second.presenter.SetControlHandleOverlay({});
       it->second.presenter.SetDirectScanoutAllowed(false);
     }
 #endif
@@ -10220,6 +10251,7 @@ void GuiApplication::BindRemoteAppSubWindowInput(StreamView& view, int slot) {
         !it->second.window->get_fullscreen_enabled() &&
         it->second.window->get_video_area_top() > 0.5f &&
         y <= DisplayWindowedD3D11Policy::kTitlebarHoverMarginPoints) {
+      it->second.presenter.SetControlHandleOverlay({});
       it->second.presenter.SetWindowedD3D11Allowed(false);
     }
 #endif
@@ -10556,10 +10588,8 @@ void GuiApplication::SyncRemoteAppSubWindows(StreamView& view,
       sub.window->set_native_cursor_transparent(false);
     }
     if (!visible) {
+      sub.presenter.SetControlHandleOverlay({});
       sub.presenter.SetDirectScanoutAllowed(false);
-#if defined(_WIN32)
-      sub.presenter.SetWindowedControlHandle({});
-#endif
       sub.presenter.SetWindowedD3D11Allowed(false);
       sub.presenter.SetLowLatencyMode(false);
       continue;
@@ -11158,8 +11188,10 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
                   if (!exit_) {
                     if (auto props = session.lock()) {
                       if (auto* stream_view = FindStreamView(props->remote_id_);
-                          stream_view && &*stream_view->window == &**handle)
+                          stream_view && &*stream_view->window == &**handle) {
+                        stream_view->presenter.SetControlHandleOverlay({});
                         stream_view->presenter.SetDirectScanoutAllowed(false);
+                      }
                     }
                   }
                 } else {

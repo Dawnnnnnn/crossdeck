@@ -3179,9 +3179,12 @@ std::string CrossDeskServiceHost::HandlePinUnlockStart(
     helper_cmd.value += "}";
     pin_box->Zero();
 
+    // Allow enough pipe budget for lock-screen curtain wake + Winlogon focus
+    // acquisition (~3.2s) + PIN typing + auto-submit wait (~0.7s).
+    constexpr DWORD kPinUnlockHelperPipeTimeoutMs = 9000;
     const std::string helper_response = QueryNamedPipeMessage(
         GetCrossDeskSecureInputHelperPipeName(client_session_id),
-        helper_cmd.value, 5000);
+        helper_cmd.value, kPinUnlockHelperPipeTimeoutMs);
     helper_cmd.Zero();
 
     const Json reply = Json::parse(helper_response, nullptr, false);
@@ -3192,10 +3195,16 @@ std::string CrossDeskServiceHost::HandlePinUnlockStart(
       return;
     }
 
-    if (!reply.value("ok", false)) {
+    const bool reply_ok = reply.contains("ok") && reply["ok"].is_boolean() &&
+                          reply["ok"].get<bool>();
+    if (!reply_ok) {
       const std::string err =
-          reply.value("error", std::string("pin_injection_failed"));
-      const bool injected = reply.value("injected", false);
+          (reply.contains("error") && reply["error"].is_string())
+              ? reply["error"].get<std::string>()
+              : std::string("pin_injection_failed");
+      const bool injected = reply.contains("injected") &&
+                            reply["injected"].is_boolean() &&
+                            reply["injected"].get<bool>();
       if (err == "session_already_unlocked") {
         pin_unlock_backoff_.RecordSuccess();
         finish_job("accepted", "already_unlocked");
@@ -3215,7 +3224,10 @@ std::string CrossDeskServiceHost::HandlePinUnlockStart(
       return;
     }
 
-    if (reply.value("unlocked", false)) {
+    const bool reply_unlocked = reply.contains("unlocked") &&
+                                reply["unlocked"].is_boolean() &&
+                                reply["unlocked"].get<bool>();
+    if (reply_unlocked) {
       pin_unlock_backoff_.RecordSuccess();
       LOG_INFO("PIN unlock succeeded via auto-submit, session={}",
                client_session_id);

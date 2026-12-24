@@ -1617,6 +1617,14 @@ export component DisplayWindow inherits Window {
         running: root.micro-can-idle && !root.micro-idle;
         triggered => { root.micro-idle = true; }
     }
+    micro-idle-sync-timer := Timer {
+        interval: 180ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.presentation-overlay-changed();
+        }
+    }
     private property <length> micro-edge-offset: root.micro-idle ? root.micro-size * 0.28 : 0px;
     animate micro-edge-offset { duration: 160ms; easing: ease-out; }
     function arm-micro-drag(x: length, y: length) {
@@ -1662,7 +1670,7 @@ export component DisplayWindow inherits Window {
             }
         }
     }
-    out property <bool> control-overlay-active: root.remote-app-mode && !root.fullscreen-enabled
+    out property <bool> control-overlay-active: root.remote-app-mode
         && (root.micro-expanded || root.micro-dragging || root.micro-drag-pending
             || micro-logo.has-hover || micro-edge-wake.has-hover);
     out property <length> control-handle-x: micro-control.x + micro-logo.x;
@@ -1671,7 +1679,7 @@ export component DisplayWindow inherits Window {
     out property <bool> control-handle-docked-left: root.micro-docked-left;
     out property <bool> control-handle-idle: root.micro-idle;
     out property <float> control-handle-opacity: micro-control.opacity;
-    out property <bool> control-handle-visible: root.remote-app-mode && !root.fullscreen-enabled && !root.micro-expanded;
+    out property <bool> control-handle-visible: micro-control.visible && !root.micro-expanded;
     out property <length> floating-ball-x: micro-control.visible ? max(0px, micro-control.x) : 0px;
     out property <length> floating-ball-y: micro-control.visible ? (root.video-area-top + micro-control.y) : 0px;
     out property <length> floating-ball-w: micro-control.visible
@@ -1680,10 +1688,16 @@ export component DisplayWindow inherits Window {
     out property <length> floating-ball-h: micro-control.visible ? micro-control.height : 0px;
     callback presentation-overlay-changed();
     changed control-overlay-active => { root.presentation-overlay-changed(); }
-    changed micro-idle => { root.presentation-overlay-changed(); }
+    changed micro-idle => {
+        micro-idle-sync-timer.running = true;
+        micro-idle-sync-timer.restart();
+        root.presentation-overlay-changed();
+    }
     changed micro-expanded => { root.presentation-overlay-changed(); }
+    changed control-handle-visible => { root.presentation-overlay-changed(); }
     changed micro-docked-left => { root.presentation-overlay-changed(); }
     changed micro-pos-y => { root.presentation-overlay-changed(); }
+    changed fullscreen-enabled => { root.presentation-overlay-changed(); }
     changed seamless-active => {
         root.seamless-alt-dragging = false;
         root.presentation-overlay-changed();
@@ -1877,7 +1891,7 @@ export component DisplayWindow inherits Window {
             }
             // Lightweight corner micro-control capsule for secondary RemoteApp windows.
             micro-control := Rectangle {
-                visible: root.remote-app-mode && !root.fullscreen-enabled;
+                visible: root.remote-app-mode;
                 x: root.micro-dragging ? root.micro-drag-x
                     : root.micro-docked-left ? -root.micro-edge-offset
                     : parent.width - self.width + root.micro-edge-offset;
@@ -1940,13 +1954,19 @@ export component DisplayWindow inherits Window {
                     x: root.micro-buttons-x + 32px + (root.seamless-active ? 32px : 0px);
                     y: (parent.height - self.height) / 2;
                     width: 30px; height: 30px;
-                    icon: root.remote-app-seamless ? FontAwesomeIcons.bars : FontAwesomeIcons.expand;
+                    icon: root.fullscreen-enabled ? FontAwesomeIcons.compress
+                        : root.remote-app-seamless ? FontAwesomeIcons.bars : FontAwesomeIcons.expand;
                     icon-size: 13px;
-                    selected: root.remote-app-seamless;
-                    tooltip: root.remote-app-seamless ? StreamStrings.remote-app-show-titlebar : StreamStrings.remote-app-enter-seamless;
+                    selected: !root.fullscreen-enabled && root.remote-app-seamless;
+                    tooltip: root.fullscreen-enabled ? StreamStrings.exit-fullscreen
+                        : root.remote-app-seamless ? StreamStrings.remote-app-show-titlebar : StreamStrings.remote-app-enter-seamless;
                     clicked => {
                         root.micro-expanded = false;
-                        root.toggle-remote-app-seamless();
+                        if root.fullscreen-enabled {
+                            root.toggle-fullscreen();
+                        } else {
+                            root.toggle-remote-app-seamless();
+                        }
                     }
                 }
                 if root.micro-expanded: ControlBarButton {
@@ -2433,7 +2453,10 @@ export component StreamWindow inherits Window {
     in property <bool> immersive-fullscreen: false;
     in property <string> fullscreen-shortcut-label;
     in-out property <bool> fullscreen-transitioning: false;
-    changed fullscreen-transitioning => { if self.fullscreen-transitioning { root.close-control-menus(); } }
+    changed fullscreen-transitioning => {
+        if self.fullscreen-transitioning { root.close-control-menus(); }
+        root.presentation-overlay-changed();
+    }
     pure callback fullscreen-video-inset(length, length) -> length;
     // Release the controls if a Space transition ends without a completion event.
     Timer {
@@ -2550,6 +2573,14 @@ export component StreamWindow inherits Window {
         interval: 3s;
         running: root.control-can-idle && !root.control-idle;
         triggered => { root.control-idle = true; }
+    }
+    control-idle-sync-timer := Timer {
+        interval: 180ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.presentation-overlay-changed();
+        }
     }
     private property <length> control-edge-offset: root.control-idle ? root.control-toolbar-height * 0.28 : 0px;
     animate control-edge-offset { duration: 160ms; easing: ease-out; }
@@ -2705,9 +2736,18 @@ export component StreamWindow inherits Window {
     callback presentation-overlay-changed();
     changed control-overlay-active => { root.presentation-overlay-changed(); }
     changed local-input-active => { root.presentation-overlay-changed(); }
-    changed control-idle => { root.presentation-overlay-changed(); }
+    changed control-idle => {
+        control-idle-sync-timer.running = true;
+        control-idle-sync-timer.restart();
+        root.presentation-overlay-changed();
+    }
+    changed control-handle-visible => { root.presentation-overlay-changed(); }
     changed control-docked-left => { root.presentation-overlay-changed(); }
     changed control-pos-y => { root.presentation-overlay-changed(); }
+    changed immersive-control-pos-y => { root.presentation-overlay-changed(); }
+    changed fullscreen-enabled => { root.presentation-overlay-changed(); }
+    changed immersive-fullscreen => { root.presentation-overlay-changed(); }
+    changed extended-display-mode => { root.presentation-overlay-changed(); }
     changed seamless-active => {
         root.seamless-alt-dragging = false;
         root.presentation-overlay-changed();

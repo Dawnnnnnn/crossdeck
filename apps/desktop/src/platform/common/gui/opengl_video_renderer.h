@@ -66,6 +66,7 @@ public:
   void ClearForExternalVideoUnderlay(int target_width, int target_height,
                                      int top_inset_pixels = 0);
 #endif
+  void SetControlHandleOverlay(const ControlHandleOverlay &overlay) override;
   void SetLowLatencyMode(bool enabled) override;
   bool IsLocalDisplayHdrCapable() const override;
   bool IsHdrOutputActive() const override;

@@ -373,6 +373,7 @@ class DirectScanoutStateMachine {
   void SetWindowedRectValid(bool valid) noexcept;
   void SetWindowedControlHandleRequired(bool required) noexcept;
   void SetWindowedControlHandleReady(bool ready) noexcept;
+  void SetControlHandleAvailable(bool available) noexcept;
   void SetWindowMovingOrResizing(bool moving) noexcept;
   void SetWindowedBackend(WindowedSurfaceBackend backend) noexcept;
   void SetStatsOverlayState(bool visible, bool has_content) noexcept;
@@ -410,6 +411,9 @@ class DirectScanoutStateMachine {
   bool IsWindowedControlHandleReady() const noexcept {
     return windowed_handle_ready_;
   }
+  bool IsControlHandleAvailable() const noexcept {
+    return control_handle_available_;
+  }
   bool IsWindowMovingOrResizing() const noexcept {
     return window_moving_or_resizing_;
   }
@@ -430,6 +434,7 @@ class DirectScanoutStateMachine {
   bool IsFullscreenDirectScanoutActive() const noexcept;
   bool IsWindowedFlipActive() const noexcept;
   bool ShouldShowWindowedControlHandle() const noexcept;
+  bool ShouldShowControlHandle() const noexcept;
   bool ShouldShowStatsOverlay() const noexcept;
 
  private:
@@ -445,6 +450,7 @@ class DirectScanoutStateMachine {
   bool windowed_rect_valid_ = false;
   bool windowed_handle_required_ = false;
   bool windowed_handle_ready_ = true;
+  bool control_handle_available_ = false;
   bool window_moving_or_resizing_ = false;
   bool dcomp_failed_ = false;
   WindowedSurfaceBackend windowed_backend_ =

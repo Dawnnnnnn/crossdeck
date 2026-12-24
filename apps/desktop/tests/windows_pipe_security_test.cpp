@@ -11,6 +11,10 @@
 #include "platform/windows/unlock/windows_unlock.h"
 #include "platform/windows/virtual_display/adaptive_display_matcher.h"
 
+#define CROSSDESK_PIN_UNLOCK_POLICY_ONLY
+#include "platform/windows/service/session_helper_main.cpp"
+#undef CROSSDESK_PIN_UNLOCK_POLICY_ONLY
+
 namespace {
 
 std::filesystem::path FindRepoRoot() {
@@ -494,6 +498,266 @@ bool TestWindowsPinUnlockPolicyAndBackoff() {
   return ok;
 }
 
+bool TestPinLockCurtainWakeAndUiaFocusPolicy() {
+  using namespace crossdesk::pin_unlock_policy;
+  bool ok = true;
+
+  // 1. Desktop classification (case-insensitive, requires active input desktop).
+  ok &= ExpectTrue("ClassifyLockDesktop identifies active Default and Winlogon",
+                   ClassifyLockDesktop(true, "Default") ==
+                           LockDesktopKind::default_desktop &&
+                       ClassifyLockDesktop(true, "default") ==
+                           LockDesktopKind::default_desktop &&
+                       ClassifyLockDesktop(true, "Winlogon") ==
+                           LockDesktopKind::winlogon_desktop &&
+                       ClassifyLockDesktop(true, "WINLOGON") ==
+                           LockDesktopKind::winlogon_desktop &&
+                       ClassifyLockDesktop(true, "Screen-saver") ==
+                           LockDesktopKind::other &&
+                       ClassifyLockDesktop(false, "Winlogon") ==
+                           LockDesktopKind::other &&
+                       ClassifyLockDesktop(false, "Default") ==
+                           LockDesktopKind::other);
+
+  // 2. Safe top-center lock curtain click point stays in upper-center blank area.
+  {
+    const auto p1080 = ComputeSafeLockCurtainClickPoint(1920, 1080);
+    ok &= ExpectTrue("1080p safe curtain click is top-center (960, 129)",
+                     p1080.x == 960 && p1080.y == 129);
+    const auto p4k = ComputeSafeLockCurtainClickPoint(3840, 2160);
+    ok &= ExpectTrue("4K safe curtain click is top-center (1920, 259)",
+                     p4k.x == 1920 && p4k.y == 259);
+    const auto p_invalid = ComputeSafeLockCurtainClickPoint(0, 1080);
+    ok &= ExpectTrue("invalid display size returns (0, 0)",
+                     p_invalid.x == 0 && p_invalid.y == 0);
+  }
+
+  // 3. UIA candidate scoring prioritizes visible, enabled, focusable IsPassword Edit.
+  {
+    UiaCandidateMetrics ideal{true, true, true, true, false, true};
+    UiaCandidateMetrics password_unfocusable{true, true, true, true, false, false};
+    UiaCandidateMetrics plain_edit_focusable{true, true, false, true, false, true};
+    UiaCandidateMetrics offscreen_pw{true, true, true, true, true, true};
+    UiaCandidateMetrics disabled_pw{true, true, true, false, false, true};
+    UiaCandidateMetrics wrong_pid{false, true, true, true, false, true};
+    UiaCandidateMetrics button{true, false, false, true, false, true};
+
+    ok &= ExpectTrue(
+        "UIA scoring ranks password+edit+focusable highest and rejects ineligible",
+        ScorePinEditCandidate(ideal) >
+                ScorePinEditCandidate(password_unfocusable) &&
+            ScorePinEditCandidate(password_unfocusable) >
+                ScorePinEditCandidate(plain_edit_focusable) &&
+            ScorePinEditCandidate(plain_edit_focusable) > 0 &&
+            ScorePinEditCandidate(offscreen_pw) == 0 &&
+            ScorePinEditCandidate(disabled_pw) == 0 &&
+            ScorePinEditCandidate(wrong_pid) == 0 &&
+            ScorePinEditCandidate(button) == 0);
+  }
+
+  // 4. Fast path: already on Winlogon with confirmed PIN Edit -> zero-delay inject.
+  {
+    WakeLoopState state;
+    WakeObservation obs{0, true, true, LockDesktopKind::winlogon_desktop,
+                        FocusCheckState::confirmed_logon_edit};
+    ok &= ExpectTrue("already focused Winlogon PIN edit proceeds immediately",
+                     DecideNextWakeStep(obs, state) ==
+                         WakeAction::ready_to_inject);
+  }
+
+  // 5. LockApp initial curtain on Default -> primary VK_SPACE -> switches to Winlogon.
+  {
+    WakeLoopState state;
+    WakeObservation obs{0, true, true, LockDesktopKind::default_desktop,
+                        FocusCheckState::none};
+    ok &= ExpectTrue("t=0ms on Default triggers primary VK_SPACE wake",
+                     DecideNextWakeStep(obs, state) ==
+                         WakeAction::send_space_on_default);
+    state.primary_space_sent = true;
+
+    obs.elapsed_ms = 300;
+    ok &= ExpectTrue("t=300ms on Default waits without spamming keys",
+                     DecideNextWakeStep(obs, state) ==
+                         WakeAction::wait_poll_step);
+
+    // Transient mid-transition desktop (other) waits without injecting anything.
+    obs.elapsed_ms = 400;
+    obs.desktop = LockDesktopKind::other;
+    ok &= ExpectTrue("transient desktop switch waits safely",
+                     DecideNextWakeStep(obs, state) ==
+                         WakeAction::wait_poll_step);
+
+    // Switches to Winlogon with focus still on Hyperlink -> active UIA SetFocus.
+    obs.elapsed_ms = 500;
+    obs.desktop = LockDesktopKind::winlogon_desktop;
+    obs.focus = FocusCheckState::non_edit_clickable;
+    ok &= ExpectTrue("Winlogon with Hyperlink focus invokes UIA SetFocus",
+                     DecideNextWakeStep(obs, state) ==
+                         WakeAction::attempt_uia_focus_on_winlogon);
+    state.has_attempted_uia_focus = true;
+    state.uia_focus_attempts = 1;
+    state.last_uia_focus_attempt_ms = 500;
+
+    // After 100ms settle, focus is now confirmed_logon_edit -> inject!
+    obs.elapsed_ms = 600;
+    obs.focus = FocusCheckState::confirmed_logon_edit;
+    ok &= ExpectTrue("confirmed focus after UIA SetFocus proceeds to inject",
+                     DecideNextWakeStep(obs, state) ==
+                         WakeAction::ready_to_inject);
+  }
+
+  // 6. Spotlight eats VK_SPACE on Default -> t=900ms ESC+SPACE -> t=1600ms top click.
+  {
+    WakeLoopState state;
+    state.primary_space_sent = true;
+
+    WakeObservation obs{800, true, true, LockDesktopKind::default_desktop,
+                        FocusCheckState::none};
+    ok &= ExpectTrue("t=800ms on Default still waits before secondary wake",
+                     DecideNextWakeStep(obs, state) ==
+                         WakeAction::wait_poll_step);
+
+    obs.elapsed_ms = kLockCurtainSecondWakeMs;
+    ok &= ExpectTrue("t=900ms on Default triggers VK_ESCAPE + VK_SPACE wake",
+                     DecideNextWakeStep(obs, state) ==
+                         WakeAction::send_escape_then_space_on_default);
+    state.second_escape_space_sent = true;
+
+    obs.elapsed_ms = 1200;
+    ok &= ExpectTrue("t=1200ms on Default waits before fallback top click",
+                     DecideNextWakeStep(obs, state) ==
+                         WakeAction::wait_poll_step);
+
+    obs.elapsed_ms = kLockCurtainThirdWakeClickMs;
+    ok &= ExpectTrue("t=1600ms on Default triggers safe top-center click",
+                     DecideNextWakeStep(obs, state) ==
+                         WakeAction::click_safe_top_center_on_default);
+    state.third_top_click_sent = true;
+
+    obs.elapsed_ms = 2500;
+    ok &= ExpectTrue("after all 3 wakes on Default, waits until budget",
+                     DecideNextWakeStep(obs, state) ==
+                         WakeAction::wait_poll_step);
+
+    obs.elapsed_ms = kLockCurtainWakeBudgetMs;
+    ok &= ExpectTrue("budget exhausted on Default aborts with desktop_not_winlogon",
+                     DecideNextWakeStep(obs, state) ==
+                         WakeAction::abort_timeout_desktop_not_winlogon);
+  }
+
+  // 7. Winlogon clickable non-edit (e.g. Sign-in options / Fingerprint): never
+  //    sends VK_SPACE, bounds UIA retries with cooldown, aborts safely pre-inject.
+  {
+    WakeLoopState state;
+    WakeObservation obs{0, true, true, LockDesktopKind::winlogon_desktop,
+                        FocusCheckState::non_edit_clickable};
+    for (int attempt = 1; attempt <= kUiaMaxSetFocusAttempts; ++attempt) {
+      ok &= ExpectTrue("Winlogon non-edit triggers UIA focus attempt",
+                       DecideNextWakeStep(obs, state) ==
+                           WakeAction::attempt_uia_focus_on_winlogon);
+      state.has_attempted_uia_focus = true;
+      state.uia_focus_attempts = attempt;
+      state.last_uia_focus_attempt_ms = obs.elapsed_ms;
+
+      // Immediately after attempt, cooldown enforces waiting (never VK_SPACE).
+      obs.elapsed_ms += kLockCurtainPollStepMs;
+      ok &= ExpectTrue("cooldown after UIA attempt waits and never taps Space on clickable",
+                       DecideNextWakeStep(obs, state) ==
+                           WakeAction::wait_poll_step);
+      obs.elapsed_ms =
+          state.last_uia_focus_attempt_ms + kUiaSetFocusRetryCooldownMs;
+    }
+
+    // After max attempts exhausted, continues polling without blind injection.
+    ok &= ExpectTrue("after max UIA attempts, polls safely until timeout",
+                     DecideNextWakeStep(obs, state) ==
+                         WakeAction::wait_poll_step);
+
+    obs.elapsed_ms = kLockCurtainWakeBudgetMs;
+    ok &= ExpectTrue("Winlogon non-edit timeout aborts with focus_not_edit",
+                     DecideNextWakeStep(obs, state) ==
+                         WakeAction::abort_timeout_focus_not_edit);
+  }
+
+  // 8. Winlogon-hosted container curtain (no prior Default wake): tries UIA
+  //    first, then sends at most one VK_SPACE, never spams Space.
+  {
+    WakeLoopState state;
+    WakeObservation obs{0, true, true, LockDesktopKind::winlogon_desktop,
+                        FocusCheckState::non_edit_container};
+    ok &= ExpectTrue("Winlogon container first attempts UIA focus",
+                     DecideNextWakeStep(obs, state) ==
+                         WakeAction::attempt_uia_focus_on_winlogon);
+    state.has_attempted_uia_focus = true;
+    state.uia_focus_attempts = 1;
+    state.last_uia_focus_attempt_ms = 0;
+
+    obs.elapsed_ms = 100;
+    ok &= ExpectTrue("Winlogon container allows single Space wake when no Default wake occurred",
+                     DecideNextWakeStep(obs, state) ==
+                         WakeAction::send_space_on_winlogon_curtain);
+    state.winlogon_space_sent = true;
+
+    obs.elapsed_ms = 200;
+    ok &= ExpectTrue("Winlogon container never sends a second Space",
+                     DecideNextWakeStep(obs, state) ==
+                         WakeAction::wait_poll_step);
+  }
+
+  // 9. Immediate aborts on unlock or LogonUI loss (even at budget boundary).
+  {
+    WakeLoopState state;
+    WakeObservation unlocked_obs{kLockCurtainWakeBudgetMs, false, false,
+                                 LockDesktopKind::default_desktop,
+                                 FocusCheckState::none};
+    ok &= ExpectTrue("already-unlocked session aborts immediately with unlocked",
+                     DecideNextWakeStep(unlocked_obs, state) ==
+                         WakeAction::abort_already_unlocked);
+
+    WakeObservation lost_logon_obs{200, true, false,
+                                   LockDesktopKind::winlogon_desktop,
+                                   FocusCheckState::confirmed_logon_edit};
+    ok &= ExpectTrue("LogonUI PID mismatch/exit aborts immediately",
+                     DecideNextWakeStep(lost_logon_obs, state) ==
+                         WakeAction::abort_logon_ui_lost);
+  }
+
+  // 10. Pre-injection failure policy never triggers backoff; mid-injection does.
+  {
+    const auto pre_inject =
+        DecideHelperErrorPolicy("desktop_not_winlogon", false);
+    const auto pre_focus =
+        DecideHelperErrorPolicy("logon_ui_focus_not_edit", false);
+    const auto already_unlocked =
+        DecideHelperErrorPolicy("session_already_unlocked", false);
+    const auto mid_inject =
+        DecideHelperErrorPolicy("desktop_changed_during_pin_input", true);
+
+    ok &= ExpectTrue(
+        "pre-injection failures never record backoff; mid-injection does",
+        !pre_inject.record_backoff_failure &&
+            !pre_inject.clear_backoff_on_success &&
+            std::string_view(pre_inject.job_status) == "expired" &&
+            !pre_focus.record_backoff_failure &&
+            !already_unlocked.record_backoff_failure &&
+            already_unlocked.clear_backoff_on_success &&
+            std::string_view(already_unlocked.job_status) == "accepted" &&
+            mid_inject.record_backoff_failure &&
+            std::string_view(mid_inject.job_status) == "expired");
+  }
+
+  // 11. Timeout hierarchy prevents premature pipe/worker expiration during wake.
+  ok &= ExpectTrue(
+      "timeout budgets accommodate 3.2s wake + typing + 0.7s auto-submit + 4s verify",
+      kServiceHelperPinPipeTimeoutMs >= 8500 &&
+          kServiceHelperPinPipeTimeoutMs > kLockCurtainWakeBudgetMs + 2000 &&
+          kUnlockWorkerPollBudgetMs >
+              kServiceHelperPinPipeTimeoutMs + kServiceUnlockVerifyTimeoutMs &&
+          kUnlockRequestLifetimeMs > kUnlockWorkerPollBudgetMs);
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -672,6 +936,10 @@ int main() {
   ok &= ExpectContains("session_helper_main.cpp", session_helper,
                        "VerifyLogonUiFocus");
   ok &= ExpectContains("session_helper_main.cpp", session_helper,
+                       "TryFocusLogonPinEditViaDynamicUia");
+  ok &= ExpectContains("session_helper_main.cpp", session_helper,
+                       "SendSafeLockCurtainTopCenterClick");
+  ok &= ExpectContains("session_helper_main.cpp", session_helper,
                        "IsWinlogonInputDesktopActive");
   ok &= ExpectContains("session_helper_main.cpp", session_helper,
                        "LoadLibraryW(L\"uiautomationcore.dll\")");
@@ -683,18 +951,34 @@ int main() {
                           "OpenClipboard");
   ok &= ExpectNotContains("session_helper_main.cpp", session_helper,
                           "SetClipboardData");
+  // Keep zero static OleAut32.lib link dependency and MSVC x86 WINAPI safety.
+  ok &= ExpectNotContains("session_helper_main.cpp", session_helper,
+                          "VariantInit(");
+  ok &= ExpectNotContains("session_helper_main.cpp", session_helper,
+                          "VariantClear(");
+  ok &= ExpectNotContains("session_helper_main.cpp", session_helper,
+                          "SysFreeString(");
+  ok &= ExpectNotContains("session_helper_main.cpp", session_helper,
+                          "auto* co_");
+  ok &= ExpectContains("service_host.cpp", service_host,
+                       "kPinUnlockHelperPipeTimeoutMs = 9000");
   ok &= ExpectContains("windows_unlock.cpp", windows_unlock_cpp,
                        "LastLoggedOnProvider");
   ok &= ExpectContains("windows_unlock.cpp", windows_unlock_cpp,
                        "SecureZeroMemory");
+  ok &= ExpectContains("windows_unlock.cpp", windows_unlock_cpp,
+                       "kPinWorkerPollBudgetMs = 17000");
+  ok &= ExpectContains("windows_unlock.cpp", windows_unlock_cpp,
+                       "kPinRequestLifetimeMs = 20000");
   ok &= ExpectContains("virtual_display_provisioner.cpp", provisioner_cpp,
                        "PrivacyOutputState::isolated");
   ok &= ExpectContains("virtual_display_provisioner.cpp", provisioner_cpp,
                        "is_privacy_isolated");
 
-  // 6. AdaptiveDisplayMatcher privacy display & PIN backoff/CLSID unit tests.
+  // 6. AdaptiveDisplayMatcher privacy display & PIN backoff/CLSID/curtain tests.
   ok &= TestAdaptiveDisplayMatcherPrivacyMode();
   ok &= TestWindowsPinUnlockPolicyAndBackoff();
+  ok &= TestPinLockCurtainWakeAndUiaFocusPolicy();
 
   if (ok) {
     std::cout << "Windows named pipe, adaptive privacy display, and PIN unlock checks passed\n";

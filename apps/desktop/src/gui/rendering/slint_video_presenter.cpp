@@ -81,6 +81,7 @@ struct SlintVideoPresenter<Window>::Impl : std::enable_shared_from_this<Impl> {
   uint64_t seeded_frame_sequence = 0;
   std::vector<uint8_t> scaled_video_frame;
   std::vector<uint8_t> scaled_video_frame_scratch;
+  VideoRenderer::ControlHandleOverlay control_handle_overlay{};
 
 #if defined(__APPLE__)
   int attachment_attempts = 0;
@@ -109,7 +110,6 @@ struct SlintVideoPresenter<Window>::Impl : std::enable_shared_from_this<Impl> {
   bool d3d11_was_active = false;
   bool d3d11_windowed_allowed = false;
   WindowedVideoRect d3d11_windowed_rect_override{};
-  WindowedControlHandle d3d11_control_handle{};
 
   bool EnsureWindowsDirectScanoutAttached() {
     if (!stream || d3d11_attached) return false;
@@ -120,11 +120,7 @@ struct SlintVideoPresenter<Window>::Impl : std::enable_shared_from_this<Impl> {
     d3d11_attached = true;
     opengl_renderer->SetWindowedControlHandleRequired(
         kRequiresWindowedControlHandle);
-    opengl_renderer->SetWindowedControlHandle(
-        d3d11_control_handle.visible, d3d11_control_handle.x,
-        d3d11_control_handle.y, d3d11_control_handle.size,
-        d3d11_control_handle.docked_left, d3d11_control_handle.idle,
-        d3d11_control_handle.opacity);
+    opengl_renderer->SetControlHandleOverlay(control_handle_overlay);
     return opengl_renderer->AttachDirectScanoutHost(hwnd, dirty_callback);
   }
 
@@ -169,11 +165,7 @@ struct SlintVideoPresenter<Window>::Impl : std::enable_shared_from_this<Impl> {
     if (!opengl_renderer) return;
     opengl_renderer->SetWindowedControlHandleRequired(
         kRequiresWindowedControlHandle);
-    opengl_renderer->SetWindowedControlHandle(
-        d3d11_control_handle.visible, d3d11_control_handle.x,
-        d3d11_control_handle.y, d3d11_control_handle.size,
-        d3d11_control_handle.docked_left, d3d11_control_handle.idle,
-        d3d11_control_handle.opacity);
+    opengl_renderer->SetControlHandleOverlay(control_handle_overlay);
     int vx = 0;
     int vy = 0;
     int vw = 0;
@@ -654,27 +646,35 @@ void SlintVideoPresenter<Window>::SetWindowedD3D11Allowed(
 }
 
 template <typename Window>
-void SlintVideoPresenter<Window>::SetWindowedControlHandle(
-    [[maybe_unused]] const WindowedControlHandle& handle) {
-#if defined(_WIN32)
+void SlintVideoPresenter<Window>::SetControlHandleOverlay(
+    const VideoRenderer::ControlHandleOverlay& handle) {
   if (!impl_ || !impl_->renderer) return;
-  if (impl_->d3d11_control_handle == handle) return;
-  impl_->d3d11_control_handle = handle;
+  VideoRenderer::ControlHandleOverlay normalized = handle;
+  if (normalized.visible && normalized.scale_factor <= 0.0f && impl_->stream) {
+    normalized.scale_factor =
+        (std::max)(1.0f, (*impl_->stream)->window().scale_factor());
+  }
+  if (impl_->control_handle_overlay == normalized) return;
+  impl_->control_handle_overlay = normalized;
+#if defined(_WIN32)
   auto* opengl_renderer =
       dynamic_cast<OpenGlVideoRenderer*>(impl_->renderer.get());
-  if (!opengl_renderer) return;
+  if (!opengl_renderer) {
+    impl_->renderer->SetControlHandleOverlay(normalized);
+    return;
+  }
   const bool was_active =
       impl_->d3d11_was_active || opengl_renderer->IsD3D11PresentationActive();
-  if (!handle.visible && Impl::kRequiresWindowedControlHandle && was_active) {
+  const bool was_windowed = opengl_renderer->IsWindowedD3D11Active();
+  if (!normalized.IsValid() && Impl::kRequiresWindowedControlHandle &&
+      was_windowed) {
     std::lock_guard lock(impl_->gl_mutex);
     impl_->gl_requested_sequence = 0;
     impl_->gl_redraw_pending = true;
   }
   opengl_renderer->SetWindowedControlHandleRequired(
       Impl::kRequiresWindowedControlHandle);
-  opengl_renderer->SetWindowedControlHandle(
-      handle.visible, handle.x, handle.y, handle.size, handle.docked_left,
-      handle.idle, handle.opacity);
+  opengl_renderer->SetControlHandleOverlay(normalized);
   if (impl_->stream) {
     const bool visible = (*impl_->stream)->window().is_visible() &&
                          !(*impl_->stream)->window().is_minimized();
@@ -691,7 +691,23 @@ void SlintVideoPresenter<Window>::SetWindowedControlHandle(
     (*impl_->stream)->window().request_redraw_now();
     impl_->MarkDirty();
   }
+#else
+  impl_->renderer->SetControlHandleOverlay(normalized);
 #endif
+}
+
+template <typename Window>
+void SlintVideoPresenter<Window>::SetWindowedControlHandle(
+    const WindowedControlHandle& handle) {
+  VideoRenderer::ControlHandleOverlay overlay{};
+  overlay.visible = handle.visible;
+  overlay.x = handle.x;
+  overlay.y = handle.y;
+  overlay.size = handle.size;
+  overlay.docked_left = handle.docked_left;
+  overlay.idle = handle.idle;
+  overlay.opacity = handle.opacity;
+  SetControlHandleOverlay(overlay);
 }
 
 template <typename Window>
@@ -992,6 +1008,8 @@ typename SlintVideoPresenter<Window>::PresentResult SlintVideoPresenter<Window>:
 
 template <typename Window>
 void SlintVideoPresenter<Window>::Detach() {
+  impl_->control_handle_overlay = {};
+  impl_->renderer->SetControlHandleOverlay({});
   impl_->renderer->SetSelectedStream({});
 #if defined(__APPLE__)
   if (auto* metal_renderer =
@@ -1009,7 +1027,6 @@ void SlintVideoPresenter<Window>::Detach() {
   impl_->d3d11_was_active = false;
   impl_->d3d11_windowed_allowed = false;
   impl_->d3d11_windowed_rect_override = {};
-  impl_->d3d11_control_handle = {};
 #endif
   impl_->stream = nullptr;
   impl_->dirty_callback = {};

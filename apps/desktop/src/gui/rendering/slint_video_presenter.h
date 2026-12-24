@@ -117,6 +117,11 @@ public:
   // Allows or disallows Windows windowed D3D11 Flip Model presentation inside
   // the unoccluded video area. Safe no-op on non-Windows platforms.
   void SetWindowedD3D11Allowed(bool allowed, WindowedVideoRect video_rect = {});
+  // Mirrors the collapsed floating control handle above active DirectScanout
+  // (Windows & macOS) or Windows windowed Flip surfaces.
+  void SetControlHandleOverlay(
+      const VideoRenderer::ControlHandleOverlay& handle);
+  // Backward-compatible wrapper forwarding to SetControlHandleOverlay().
   void SetWindowedControlHandle(const WindowedControlHandle& handle);
   bool IsWindowedD3D11Active() const;
   void UpdateDirectScanoutStatsOverlay(

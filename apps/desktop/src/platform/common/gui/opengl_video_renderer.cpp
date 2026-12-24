@@ -2166,9 +2166,12 @@ void OpenGlVideoRenderer::SetWindowedControlHandle(bool visible, int x, int y,
   const bool was_active =
       impl_->d3d11_synced_active ||
       impl_->d3d11_flip->IsD3D11PresentationActive();
+  const bool was_windowed = impl_->d3d11_flip->IsWindowedFlipActive();
+  const bool was_fullscreen = impl_->d3d11_flip->IsDirectScanoutActive();
   if (!handle.IsValid() && impl_->d3d11_control_handle_required &&
-      (was_active ||
-       impl_->d3d11_stored_unrendered_frame.load(std::memory_order_acquire))) {
+      (was_windowed ||
+       (!was_fullscreen &&
+        impl_->d3d11_stored_unrendered_frame.load(std::memory_order_acquire)))) {
     impl_->PromoteLatestSlotForGlRedraw();
   }
   impl_->d3d11_flip->SetWindowedControlHandle(handle);
@@ -2345,6 +2348,16 @@ void OpenGlVideoRenderer::ClearForExternalVideoUnderlay(int target_width,
   RestoreCapability(GL_SCISSOR_TEST, scissor_enabled);
 }
 #endif
+
+void OpenGlVideoRenderer::SetControlHandleOverlay(
+    const ControlHandleOverlay &overlay) {
+#if defined(_WIN32)
+  SetWindowedControlHandle(overlay.visible, overlay.x, overlay.y, overlay.size,
+                           overlay.docked_left, overlay.idle, overlay.opacity);
+#else
+  (void)overlay;
+#endif
+}
 
 void OpenGlVideoRenderer::SetLowLatencyMode(bool enabled) {
   // Applied on the GL thread in Setup/SetWindowMoving/RenderLatest/Teardown

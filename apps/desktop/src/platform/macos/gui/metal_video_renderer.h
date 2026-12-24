@@ -46,6 +46,7 @@ class MacMetalVideoRenderer final : public VideoRenderer {
   bool IsDirectScanoutActive() const override;
   void UpdateDirectScanoutStatsOverlay(
       const DirectScanoutStatsOverlay& overlay) override;
+  void SetControlHandleOverlay(const ControlHandleOverlay& overlay) override;
   bool IsLocalDisplayHdrCapable() const override;
   bool IsHdrOutputActive() const override;
   bool IsReceivingHdrContent() const override;
