@@ -523,6 +523,22 @@ inline int ApplyStreamWindowStrings(
       Text(localization::Literal("真彩模式 (4:4:4)", language)));
   strings.set_hdr_10bit(
       Text(localization::Literal("HDR 10-bit", language)));
+  strings.set_render_sharpness(
+      Text(localization::Literal("画面锐化", language)));
+  strings.set_sharpness_off(
+      Text(localization::Literal("关", language)));
+  strings.set_sharpness_standard(
+      Text(localization::Literal("标准", language)));
+  strings.set_sharpness_text_enhance(
+      Text(localization::Literal("文字增强", language)));
+  strings.set_render_scale_mode(
+      Text(localization::Literal("显示缩放", language)));
+  strings.set_scale_mode_fit(
+      Text(localization::Literal("铺满", language)));
+  strings.set_scale_mode_integer(
+      Text(localization::Literal("整数倍", language)));
+  strings.set_scale_mode_original(
+      Text(localization::Literal("1:1 原始", language)));
   strings.set_auto_match_resolution(
       Text(localization::Literal("自动匹配本机分辨率", language)));
   strings.set_keyboard(Text(localization::Literal("键盘", language)));

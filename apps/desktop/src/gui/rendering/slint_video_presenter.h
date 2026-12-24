@@ -112,6 +112,8 @@ public:
   bool NeedsRedraw() const;
   void OnVisibilityChanged(bool visible);
   void SetLowLatencyMode(bool enabled);
+  void SetRenderSharpnessMode(RenderSharpnessMode mode);
+  void SetRenderScaleMode(RenderScaleMode mode);
   void SetDirectScanoutAllowed(bool allowed);
   bool IsDirectScanoutActive() const;
   // Allows or disallows Windows windowed D3D11 Flip Model presentation inside

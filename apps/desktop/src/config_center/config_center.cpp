@@ -121,6 +121,27 @@ std::optional<int> ParseGameModeHudStyle(const char* value) {
   return parsed;
 }
 
+std::optional<int> ParseBoundedIntOption(const char* value, int min_value,
+                                         int max_value) {
+  if (!value) return std::nullopt;
+  std::string_view sv(value);
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+    sv.remove_suffix(1);
+  }
+  if (sv.empty()) return std::nullopt;
+  int parsed = 0;
+  const auto [ptr, ec] =
+      std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+  if (ec != std::errc{} || ptr != sv.data() + sv.size()) return std::nullopt;
+  if (parsed < min_value || parsed > max_value) {
+    return std::nullopt;
+  }
+  return parsed;
+}
+
 int ReadStartingBitrate(const CSimpleIniA& ini, const char* section,
                         const char* key, int fallback,
                         std::vector<ConfigCenter::StartingBitrateCorrection>* invalid = nullptr) {
@@ -495,6 +516,42 @@ int ConfigCenter::Load(LoadMode mode) {
   } else {
     game_mode_hud_style_.store(kDefaultGameModeHudStyle);
   }
+  const char* raw_sharpness_mode =
+      ini_->GetValue(section_, "render_sharpness_mode", nullptr);
+  if (raw_sharpness_mode != nullptr) {
+    const auto parsed_sharpness = ParseBoundedIntOption(
+        raw_sharpness_mode, kRenderSharpnessModeOff,
+        kRenderSharpnessModeTextEnhance);
+    const int resolved_sharpness =
+        parsed_sharpness.value_or(kDefaultRenderSharpnessMode);
+    render_sharpness_mode_.store(resolved_sharpness);
+    if (!parsed_sharpness) {
+      LOG_WARN("Invalid render_sharpness_mode configuration, falling back to standard (1)");
+    }
+    if (std::to_string(resolved_sharpness) != raw_sharpness_mode) {
+      ini_->SetLongValue(section_, "render_sharpness_mode", resolved_sharpness);
+      persist_config_migration = true;
+    }
+  } else {
+    render_sharpness_mode_.store(kDefaultRenderSharpnessMode);
+  }
+  const char* raw_scale_mode =
+      ini_->GetValue(section_, "render_scale_mode", nullptr);
+  if (raw_scale_mode != nullptr) {
+    const auto parsed_scale = ParseBoundedIntOption(
+        raw_scale_mode, kRenderScaleModeFit, kRenderScaleModeOriginal);
+    const int resolved_scale = parsed_scale.value_or(kDefaultRenderScaleMode);
+    render_scale_mode_.store(resolved_scale);
+    if (!parsed_scale) {
+      LOG_WARN("Invalid render_scale_mode configuration, falling back to fit (0)");
+    }
+    if (std::to_string(resolved_scale) != raw_scale_mode) {
+      ini_->SetLongValue(section_, "render_scale_mode", resolved_scale);
+      persist_config_migration = true;
+    }
+  } else {
+    render_scale_mode_.store(kDefaultRenderScaleMode);
+  }
   game_mouse_always_lock_.store(
       ini_->GetBoolValue(section_, "game_mouse_always_lock", false));
   const bool migrated_true_color_444_default = ini_->GetBoolValue(
@@ -717,6 +774,8 @@ int ConfigCenter::Save() {
   const std::string update_mirror_key(updater::UpdateMirrorToKey(GetUpdateMirror()));
   ini_->SetValue(section_, "update_mirror", update_mirror_key.c_str());
   ini_->SetLongValue(section_, "game_mode_hud_style", GetGameModeHudStyle());
+  ini_->SetLongValue(section_, "render_sharpness_mode", GetRenderSharpnessMode());
+  ini_->SetLongValue(section_, "render_scale_mode", GetRenderScaleMode());
   ini_->SetBoolValue(section_, "game_mouse_always_lock",
                      game_mouse_always_lock_.load());
   ini_->SetBoolValue(section_, "true_color_444", true_color_444_.load());
@@ -1648,6 +1707,34 @@ int ConfigCenter::SetGameModeHudStyle(int style) {
 
 int ConfigCenter::GetGameModeHudStyle() const {
   return NormalizeGameModeHudStyle(game_mode_hud_style_.load());
+}
+
+int ConfigCenter::SetRenderSharpnessMode(int mode) {
+  const int normalized = NormalizeRenderSharpnessMode(mode);
+  if (normalized == GetRenderSharpnessMode()) return 0;
+  if (StoreValues({{"render_sharpness_mode", std::to_string(normalized)}}) != 0) {
+    return -1;
+  }
+  render_sharpness_mode_.store(normalized);
+  return 0;
+}
+
+int ConfigCenter::GetRenderSharpnessMode() const {
+  return NormalizeRenderSharpnessMode(render_sharpness_mode_.load());
+}
+
+int ConfigCenter::SetRenderScaleMode(int mode) {
+  const int normalized = NormalizeRenderScaleMode(mode);
+  if (normalized == GetRenderScaleMode()) return 0;
+  if (StoreValues({{"render_scale_mode", std::to_string(normalized)}}) != 0) {
+    return -1;
+  }
+  render_scale_mode_.store(normalized);
+  return 0;
+}
+
+int ConfigCenter::GetRenderScaleMode() const {
+  return NormalizeRenderScaleMode(render_scale_mode_.load());
 }
 
 int ConfigCenter::SetGameMouseAlwaysLock(bool enabled) {

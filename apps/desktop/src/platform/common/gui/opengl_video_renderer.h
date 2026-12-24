@@ -68,6 +68,8 @@ public:
 #endif
   void SetControlHandleOverlay(const ControlHandleOverlay &overlay) override;
   void SetLowLatencyMode(bool enabled) override;
+  void SetRenderSharpnessMode(RenderSharpnessMode mode) override;
+  void SetRenderScaleMode(RenderScaleMode mode) override;
   bool IsLocalDisplayHdrCapable() const override;
   bool IsHdrOutputActive() const override;
   bool IsReceivingHdrContent() const override;

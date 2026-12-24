@@ -73,6 +73,14 @@ export global StreamStrings {
     in-out property <string> auto-match-resolution: "Auto-match local resolution";
     in-out property <string> true-color-444: "True color (4:4:4)";
     in-out property <string> hdr-10bit: "HDR 10-bit";
+    in-out property <string> render-sharpness: "Display sharpening";
+    in-out property <string> sharpness-off: "Off";
+    in-out property <string> sharpness-standard: "Standard";
+    in-out property <string> sharpness-text-enhance: "Text enhance";
+    in-out property <string> render-scale-mode: "Display scaling";
+    in-out property <string> scale-mode-fit: "Fit";
+    in-out property <string> scale-mode-integer: "Integer";
+    in-out property <string> scale-mode-original: "1:1";
     in-out property <string> video-settings-unavailable: "The remote device does not support live video settings";
     in-out property <string> video-quality: "Video quality";
     in-out property <string> frame-rate: "Capture frame rate";
@@ -1721,12 +1729,40 @@ export component DisplayWindow inherits Window {
     in property <float> remote-cursor-bitmap-scale: 1;
     in property <bool> native-cursor-active;
     in property <bool> native-cursor-transparent;
-    private property <length> frame-scale: min(video.width / max(1, root.source-width),
+    in property <int> render-scale-mode: 0;
+    in property <float> display-scale-factor: 1;
+    private property <float> safe-dpi: max(1.0, root.display-scale-factor);
+    private property <float> phys-area-w: max(1.0, round((video.width / 1px) * root.safe-dpi) * 1.0);
+    private property <float> phys-area-h: max(1.0, round((video.height / 1px) * root.safe-dpi) * 1.0);
+    private property <float> effective-src-w: max(1, root.source-width) * 1.0;
+    private property <float> effective-src-h: max(1, root.source-height) * 1.0;
+    private property <bool> can-fit-unscaled: root.phys-area-w >= root.effective-src-w
+        && root.phys-area-h >= root.effective-src-h;
+    private property <float> int-factor: max(1.0, floor(min(
+        root.phys-area-w / root.effective-src-w,
+        root.phys-area-h / root.effective-src-h)) * 1.0);
+    private property <length> fit-frame-scale: min(video.width / max(1, root.source-width),
         video.height / max(1, root.source-height));
-    private property <length> frame-width: min(video.width, root.source-width * root.frame-scale);
-    private property <length> frame-height: min(video.height, root.source-height * root.frame-scale);
-    private property <length> frame-left: (video.width - root.frame-width) / 2;
-    private property <length> frame-top: (video.height - root.frame-height) / 2;
+    private property <length> fit-frame-width: min(video.width, root.source-width * root.fit-frame-scale);
+    private property <length> fit-frame-height: min(video.height, root.source-height * root.fit-frame-scale);
+    private property <float> scaled-phys-w:
+        root.render-scale-mode == 2 && root.can-fit-unscaled ? root.effective-src-w
+        : root.render-scale-mode == 1 && root.can-fit-unscaled ? min(root.phys-area-w, root.effective-src-w * root.int-factor)
+        : 0.0;
+    private property <float> scaled-phys-h:
+        root.render-scale-mode == 2 && root.can-fit-unscaled ? root.effective-src-h
+        : root.render-scale-mode == 1 && root.can-fit-unscaled ? min(root.phys-area-h, root.effective-src-h * root.int-factor)
+        : 0.0;
+    private property <length> frame-width: root.scaled-phys-w > 0.0
+        ? (root.scaled-phys-w / root.safe-dpi) * 1px : root.fit-frame-width;
+    private property <length> frame-height: root.scaled-phys-h > 0.0
+        ? (root.scaled-phys-h / root.safe-dpi) * 1px : root.fit-frame-height;
+    private property <length> frame-left: root.scaled-phys-w > 0.0
+        ? ((floor((root.phys-area-w - root.scaled-phys-w) * 0.5) * 1.0) / root.safe-dpi) * 1px
+        : (video.width - root.frame-width) / 2;
+    private property <length> frame-top: root.scaled-phys-h > 0.0
+        ? ((floor((root.phys-area-h - root.scaled-phys-h) * 0.5) * 1.0) / root.safe-dpi) * 1px
+        : (video.height - root.frame-height) / 2;
     private property <bool> local-pointer: root.owns-pointer && root.control-enabled
         && root.display-status == "" && pointer.has-hover
         && pointer.mouse-x >= root.frame-left && pointer.mouse-x < root.frame-left + root.frame-width
@@ -1799,8 +1835,12 @@ export component DisplayWindow inherits Window {
             width: parent.width; height: parent.height - self.y;
             background: root.native-video-enabled && root.display-status == "" ? transparent : black;
             if root.display-status == "" && !root.native-video-enabled: Image {
-                width: parent.width; height: parent.height;
-                source: root.frame; image-fit: contain;
+                x: root.render-scale-mode == 0 ? 0px : root.frame-left;
+                y: root.render-scale-mode == 0 ? 0px : root.frame-top;
+                width: root.render-scale-mode == 0 ? parent.width : root.frame-width;
+                height: root.render-scale-mode == 0 ? parent.height : root.frame-height;
+                source: root.frame;
+                image-fit: root.render-scale-mode == 0 ? ImageFit.contain : ImageFit.fill;
             }
             if root.display-status == "" && ((root.native-cursor-wants-bitmap && !root.native-cursor-active)
                 || (!root.control-enabled && root.host-cursor.valid)): StreamCursorSprite {
@@ -2391,6 +2431,11 @@ export component StreamWindow inherits Window {
     in-out property <int> frame-rate-index: 1;
     in-out property <int> adaptation-policy-index: 1;
     callback change-video-settings(int, int, int);
+    in-out property <int> render-sharpness-mode: 1;
+    in-out property <int> render-scale-mode: 0;
+    in property <float> display-scale-factor: 1;
+    callback change-render-sharpness-mode(int);
+    callback change-render-scale-mode(int);
     in-out property <float> mouse-sensitivity-percent: 100;
     in-out property <float> game-mouse-sensitivity-percent: 100;
     in-out property <float> wheel-sensitivity-percent: 100;
@@ -2667,7 +2712,7 @@ export component StreamWindow inherits Window {
     private property <length> video-menu-width: min(320px, video.width - 8px);
     private property <length> settings-content-height:
         2 * 10px + StreamSettingsStyle.labeled-row-height
-        + (root.remote-resolution-visible ? 8 : 7) * (StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing)
+        + (root.remote-resolution-visible ? 10 : 9) * (StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing)
         + (root.remote-dpi-visible ? StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing : 0px)
         + (root.remote-dpi-visible && root.remote-dpi-feedback != "" ? 32px + StreamSettingsStyle.row-spacing : 0px)
         + (root.remote-update-action-visible ? StreamSettingsStyle.labeled-row-height + StreamSettingsStyle.row-spacing : 0px)
@@ -3286,12 +3331,21 @@ export component StreamWindow inherits Window {
             background: root.native-video-enabled && root.status-text == "" ? transparent : black;
             clip: true;
 
-            frame-image := Image {
+            frame-stage := Rectangle {
+                x: 0px;
                 y: root.fullscreen-transitioning ? root.fullscreen-video-inset(root.width, root.height) : 0px;
                 width: parent.width;
                 height: parent.height - self.y;
+                background: transparent;
+            }
+
+            frame-image := Image {
+                x: root.render-scale-mode == 0 ? frame-stage.x : cursor-bitmap.frame-x;
+                y: root.render-scale-mode == 0 ? frame-stage.y : cursor-bitmap.frame-y;
+                width: root.render-scale-mode == 0 ? frame-stage.width : cursor-bitmap.frame-width;
+                height: root.render-scale-mode == 0 ? frame-stage.height : cursor-bitmap.frame-height;
                 source: root.frame;
-                image-fit: contain;
+                image-fit: root.render-scale-mode == 0 ? ImageFit.contain : ImageFit.fill;
                 visible: root.show-frame && !root.native-video-enabled;
             }
 
@@ -3419,16 +3473,46 @@ export component StreamWindow inherits Window {
                 visible: true; shape: root.remote-cursor-shape;
             }
             cursor-bitmap := Image {
-                // Use the same contained frame as the video. The local input
-                // position (or sensitivity-adjusted position) is the hotspot.
-                private property <float> frame-scale: min(frame-image.width / 1px / max(1, root.remote-cursor-frame-width),
-                    frame-image.height / 1px / max(1, root.remote-cursor-frame-height));
-                out property <length> frame-width: min(frame-image.width,
-                    root.remote-cursor-frame-width * self.frame-scale * 1px);
-                out property <length> frame-height: min(frame-image.height,
-                    root.remote-cursor-frame-height * self.frame-scale * 1px);
-                out property <length> frame-x: frame-image.x + (frame-image.width - self.frame-width) / 2;
-                out property <length> frame-y: frame-image.y + (frame-image.height - self.frame-height) / 2;
+                // Use the exact same displayed frame as the video (Fit / Integer / Original).
+                // The local input position (or sensitivity-adjusted position) is the hotspot.
+                private property <float> safe-dpi: max(1.0, root.display-scale-factor);
+                private property <float> phys-area-w: max(1.0, round((frame-stage.width / 1px) * self.safe-dpi) * 1.0);
+                private property <float> phys-area-h: max(1.0, round((frame-stage.height / 1px) * self.safe-dpi) * 1.0);
+                private property <int> effective-src-w-int: root.remote-cursor-frame-width > 0
+                    ? root.remote-cursor-frame-width : max(1, root.frame.width);
+                private property <int> effective-src-h-int: root.remote-cursor-frame-height > 0
+                    ? root.remote-cursor-frame-height : max(1, root.frame.height);
+                private property <float> effective-src-w: self.effective-src-w-int * 1.0;
+                private property <float> effective-src-h: self.effective-src-h-int * 1.0;
+                private property <bool> can-fit-unscaled: self.phys-area-w >= self.effective-src-w
+                    && self.phys-area-h >= self.effective-src-h;
+                private property <float> int-factor: max(1.0, floor(min(
+                    self.phys-area-w / self.effective-src-w,
+                    self.phys-area-h / self.effective-src-h)) * 1.0);
+                private property <float> fit-scale: min(frame-stage.width / 1px / self.effective-src-w,
+                    frame-stage.height / 1px / self.effective-src-h);
+                private property <length> fit-width: min(frame-stage.width,
+                    self.effective-src-w * self.fit-scale * 1px);
+                private property <length> fit-height: min(frame-stage.height,
+                    self.effective-src-h * self.fit-scale * 1px);
+                private property <float> scaled-phys-w:
+                    root.render-scale-mode == 2 && self.can-fit-unscaled ? self.effective-src-w
+                    : root.render-scale-mode == 1 && self.can-fit-unscaled ? min(self.phys-area-w, self.effective-src-w * self.int-factor)
+                    : 0.0;
+                private property <float> scaled-phys-h:
+                    root.render-scale-mode == 2 && self.can-fit-unscaled ? self.effective-src-h
+                    : root.render-scale-mode == 1 && self.can-fit-unscaled ? min(self.phys-area-h, self.effective-src-h * self.int-factor)
+                    : 0.0;
+                out property <length> frame-width: self.scaled-phys-w > 0.0
+                    ? (self.scaled-phys-w / self.safe-dpi) * 1px : self.fit-width;
+                out property <length> frame-height: self.scaled-phys-h > 0.0
+                    ? (self.scaled-phys-h / self.safe-dpi) * 1px : self.fit-height;
+                out property <length> frame-x: frame-stage.x + (self.scaled-phys-w > 0.0
+                    ? ((floor((self.phys-area-w - self.scaled-phys-w) * 0.5) * 1.0) / self.safe-dpi) * 1px
+                    : (frame-stage.width - self.frame-width) / 2);
+                out property <length> frame-y: frame-stage.y + (self.scaled-phys-h > 0.0
+                    ? ((floor((self.phys-area-h - self.scaled-phys-h) * 0.5) * 1.0) / self.safe-dpi) * 1px
+                    : (frame-stage.height - self.frame-height) / 2);
                 private property <length> local-x: root.remote-pointer-active ? root.remote-drag-x : pointer.mouse-x;
                 private property <length> local-y: root.remote-pointer-active ? root.remote-drag-y : pointer.mouse-y;
                 private property <length> cursor-x: RemoteCursor.adjusted ? RemoteCursor.adjusted-x : self.local-x;
@@ -4842,6 +4926,26 @@ export component StreamWindow inherits Window {
                         if !root.video-settings-enabled || root.video-settings-feedback != "": Text {
                             text: root.video-settings-enabled ? root.video-settings-feedback : StreamStrings.video-settings-unavailable; wrap: word-wrap;
                             color: UiTheme.disabled-text; font-size: 11px;
+                        }
+                        VideoSettingRow {
+                            label: StreamStrings.render-sharpness;
+                            options: [StreamStrings.sharpness-off, StreamStrings.sharpness-standard, StreamStrings.sharpness-text-enhance];
+                            selected: root.render-sharpness-mode;
+                            enabled: true;
+                            choose(index) => {
+                                root.render-sharpness-mode = index;
+                                root.change-render-sharpness-mode(index);
+                            }
+                        }
+                        VideoSettingRow {
+                            label: StreamStrings.render-scale-mode;
+                            options: [StreamStrings.scale-mode-fit, StreamStrings.scale-mode-integer, StreamStrings.scale-mode-original];
+                            selected: root.render-scale-mode;
+                            enabled: true;
+                            choose(index) => {
+                                root.render-scale-mode = index;
+                                root.change-render-scale-mode(index);
+                            }
                         }
                         StreamSettingRow {
                             label: StreamStrings.keyboard;

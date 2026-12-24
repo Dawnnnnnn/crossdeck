@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "minirtc.h"
+#include "rendering/video_geometry.h"
 #include "rendering/video_latency.h"
 
 namespace crossdesk {
@@ -194,6 +195,12 @@ public:
   // Enables or disables low-latency presentation mode (e.g. disabling VSync
   // swap wait on Windows OpenGL during game/low-latency sessions).
   virtual void SetLowLatencyMode(bool /*enabled*/) {}
+
+  // Configures fractional-upscale text sharpening (Off / Standard / TextEnhance).
+  virtual void SetRenderSharpnessMode(RenderSharpnessMode /*mode*/) {}
+
+  // Configures display viewport scaling mode (Fit / Integer / Original).
+  virtual void SetRenderScaleMode(RenderScaleMode /*mode*/) {}
 
   // Allows or disallows direct-to-display scanout bypass when fullscreen with
   // no active UI overlays (e.g. macOS Metal direct scanout or Windows D3D11

@@ -658,6 +658,9 @@ struct OpenGlVideoRenderer::Impl {
       std::make_shared<SharedFrameState>();
   std::atomic<bool> ready{false};
   std::atomic<bool> low_latency_mode{false};
+  std::atomic<int> render_sharpness_mode{
+      static_cast<int>(RenderSharpnessMode::Standard)};
+  std::atomic<int> render_scale_mode{static_cast<int>(RenderScaleMode::Fit)};
   GLuint program = 0;
   GLuint vertex_buffer = 0;
   GLuint vertex_array = 0;
@@ -2225,6 +2228,10 @@ bool OpenGlVideoRenderer::AttachDirectScanoutHost(
   }
   impl_->d3d11_flip->SetLowLatencyMode(
       impl_->low_latency_mode.load(std::memory_order_acquire));
+  impl_->d3d11_flip->SetRenderSharpnessMode(NormalizeRenderSharpnessMode(
+      impl_->render_sharpness_mode.load(std::memory_order_acquire)));
+  impl_->d3d11_flip->SetRenderScaleMode(NormalizeRenderScaleMode(
+      impl_->render_scale_mode.load(std::memory_order_acquire)));
   return attached_now;
 }
 
@@ -2366,6 +2373,26 @@ void OpenGlVideoRenderer::SetLowLatencyMode(bool enabled) {
 #if defined(_WIN32)
   if (impl_->d3d11_flip) {
     impl_->d3d11_flip->SetLowLatencyMode(enabled);
+  }
+#endif
+}
+
+void OpenGlVideoRenderer::SetRenderSharpnessMode(RenderSharpnessMode mode) {
+  impl_->render_sharpness_mode.store(static_cast<int>(mode),
+                                     std::memory_order_release);
+#if defined(_WIN32)
+  if (impl_->d3d11_flip) {
+    impl_->d3d11_flip->SetRenderSharpnessMode(mode);
+  }
+#endif
+}
+
+void OpenGlVideoRenderer::SetRenderScaleMode(RenderScaleMode mode) {
+  impl_->render_scale_mode.store(static_cast<int>(mode),
+                                 std::memory_order_release);
+#if defined(_WIN32)
+  if (impl_->d3d11_flip) {
+    impl_->d3d11_flip->SetRenderScaleMode(mode);
   }
 #endif
 }
@@ -3210,28 +3237,29 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       upload_succeeded && current_texture &&
       impl_->texture_width > 0 && impl_->texture_height > 0 &&
       content_height > 0;
+  const RenderScaleMode scale_mode = NormalizeRenderScaleMode(
+      impl_->render_scale_mode.load(std::memory_order_acquire));
+  const RenderSharpnessMode sharpness_mode = NormalizeRenderSharpnessMode(
+      impl_->render_sharpness_mode.load(std::memory_order_acquire));
   int video_x = 0;
   int video_y = content_y;
   int video_width = target_width;
   int video_height = content_height;
+  bool viewport_point_sample = false;
   if (has_video) {
     impl_->receiving_hdr_atomic.store(impl_->uploaded_source_is_hdr,
                                       std::memory_order_release);
     source_width = impl_->texture_width;
     source_height = impl_->texture_height;
     sequence = impl_->uploaded_sequence;
-    const double source_aspect =
-        static_cast<double>(source_width) / source_height;
-    const double target_aspect =
-        static_cast<double>(target_width) / content_height;
-    if (source_aspect > target_aspect) {
-      video_height =
-          (std::max)(1, static_cast<int>(target_width / source_aspect + 0.5));
-      video_y = content_y + (content_height - video_height) / 2;
-    } else {
-      video_width =
-          (std::max)(1, static_cast<int>(content_height * source_aspect + 0.5));
-      video_x = (target_width - video_width) / 2;
+    const PhysicalVideoViewport vp = ComputePhysicalVideoViewport(
+        source_width, source_height, target_width, content_height, scale_mode);
+    if (vp.width > 0 && vp.height > 0) {
+      video_x = vp.x;
+      video_y = content_y + vp.y;
+      video_width = vp.width;
+      video_height = vp.height;
+      viewport_point_sample = vp.point_sample;
     }
   } else if (!current_texture) {
     impl_->receiving_hdr_atomic.store(false, std::memory_order_release);
@@ -3290,13 +3318,17 @@ OpenGlVideoRenderer::RenderLatest(std::string_view remote_id,
       impl_->ScaleVideo(displayed_y_texture, displayed_uv_texture, source_width,
                         source_height, video_width, video_height);
   float upscale_sharpness = 0.0f;
-  if (has_video && !downscaled &&
+  if (has_video && !downscaled && !viewport_point_sample &&
+      sharpness_mode != RenderSharpnessMode::Off &&
       (video_width > source_width || video_height > source_height)) {
     const float enlargement = (std::min)(
         static_cast<float>(video_width) / static_cast<float>(source_width),
         static_cast<float>(video_height) / static_cast<float>(source_height));
     if (enlargement > 1.001f) {
-      upscale_sharpness = std::clamp((enlargement - 1.0f) * 4.0f, 0.0f, 1.0f);
+      const float blend = std::clamp((enlargement - 1.0f) * 4.0f, 0.0f, 1.0f);
+      upscale_sharpness = (sharpness_mode == RenderSharpnessMode::TextEnhance)
+                              ? (blend * 1.4f)
+                              : blend;
     }
   }
   const bool upscaled = upscale_sharpness > 0.0f;

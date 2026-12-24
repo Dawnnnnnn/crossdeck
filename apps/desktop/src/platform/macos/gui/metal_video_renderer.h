@@ -44,6 +44,8 @@ class MacMetalVideoRenderer final : public VideoRenderer {
   // scanout when fullscreen with no active Slint overlay. Defaults to false.
   void SetDirectScanoutAllowed(bool allowed) override;
   bool IsDirectScanoutActive() const override;
+  void SetRenderSharpnessMode(RenderSharpnessMode mode) override;
+  void SetRenderScaleMode(RenderScaleMode mode) override;
   void UpdateDirectScanoutStatsOverlay(
       const DirectScanoutStatsOverlay& overlay) override;
   void SetControlHandleOverlay(const ControlHandleOverlay& overlay) override;

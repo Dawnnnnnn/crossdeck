@@ -245,10 +245,10 @@ struct StatsCardRect {
 
 bool IsWindows10FlipBuild(uint32_t major, uint32_t minor, uint32_t build);
 
-PresentationGeometry ComputePresentationGeometry(int source_width,
-                                                 int source_height,
-                                                 int target_width,
-                                                 int target_height);
+PresentationGeometry ComputePresentationGeometry(
+    int source_width, int source_height, int target_width, int target_height,
+    RenderScaleMode scale_mode = RenderScaleMode::Fit,
+    RenderSharpnessMode sharpness_mode = RenderSharpnessMode::Standard);
 
 UvCropRect ComputeUvCropRect(uint32_t texture_width, uint32_t texture_height,
                              uint32_t crop_x, uint32_t crop_y,
@@ -502,6 +502,8 @@ class D3D11FlipVideoRenderer {
   void DiscardStream(std::string_view remote_id);
 
   void SetLowLatencyMode(bool enabled);
+  void SetRenderSharpnessMode(RenderSharpnessMode mode);
+  void SetRenderScaleMode(RenderScaleMode mode);
   void SetDirectScanoutAllowed(bool allowed);
   void SetWindowedFlipAllowed(
       bool allowed, const d3d11_flip::WindowedSurfaceRect& video_rect = {});

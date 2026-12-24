@@ -40,8 +40,8 @@ struct MainDirectScanoutInput {
 class MainDirectScanoutPolicy {
  public:
   using Clock = std::chrono::steady_clock;
-  static constexpr float kTopWakeGuardPoints = 48.0f;
-  static constexpr auto kFullscreenIntroDelay = std::chrono::milliseconds(1500);
+  static constexpr float kTopWakeGuardPoints = 10.0f;
+  static constexpr auto kFullscreenIntroDelay = std::chrono::milliseconds(300);
   static constexpr auto kTopWakeReleaseDelay = std::chrono::milliseconds(500);
   static constexpr auto kControlCollapseClearDelay = std::chrono::milliseconds(200);
   static constexpr auto kGameModeHintClearDelay = std::chrono::milliseconds(3600);

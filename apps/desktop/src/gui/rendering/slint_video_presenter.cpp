@@ -101,6 +101,8 @@ struct SlintVideoPresenter<Window>::Impl : std::enable_shared_from_this<Impl> {
   uint64_t gl_requested_sequence = 0;
   bool gl_redraw_pending = false;
   bool gl_low_latency_mode = false;
+  RenderSharpnessMode gl_sharpness_mode = RenderSharpnessMode::Standard;
+  RenderScaleMode gl_scale_mode = RenderScaleMode::Fit;
   uint64_t gl_last_counted_sequence = 0;
   int gl_presented_since_sync = 0;
 #if defined(_WIN32)
@@ -541,6 +543,51 @@ void SlintVideoPresenter<Window>::SetLowLatencyMode(bool enabled) {
     std::lock_guard lock(impl_->gl_mutex);
     if (impl_->gl_low_latency_mode != enabled) {
       impl_->gl_low_latency_mode = enabled;
+      auto* opengl_renderer =
+          dynamic_cast<OpenGlVideoRenderer*>(impl_->renderer.get());
+      if (opengl_renderer && opengl_renderer->IsReady()) {
+        impl_->gl_redraw_pending = true;
+        schedule_redraw = true;
+      }
+    }
+  }
+  if (schedule_redraw) impl_->MarkDirty();
+#endif
+}
+
+template <typename Window>
+void SlintVideoPresenter<Window>::SetRenderSharpnessMode(
+    RenderSharpnessMode mode) {
+  if (!impl_ || !impl_->renderer) return;
+  impl_->renderer->SetRenderSharpnessMode(mode);
+#if !defined(__APPLE__) && !defined(__OHOS__)
+  bool schedule_redraw = false;
+  {
+    std::lock_guard lock(impl_->gl_mutex);
+    if (impl_->gl_sharpness_mode != mode) {
+      impl_->gl_sharpness_mode = mode;
+      auto* opengl_renderer =
+          dynamic_cast<OpenGlVideoRenderer*>(impl_->renderer.get());
+      if (opengl_renderer && opengl_renderer->IsReady()) {
+        impl_->gl_redraw_pending = true;
+        schedule_redraw = true;
+      }
+    }
+  }
+  if (schedule_redraw) impl_->MarkDirty();
+#endif
+}
+
+template <typename Window>
+void SlintVideoPresenter<Window>::SetRenderScaleMode(RenderScaleMode mode) {
+  if (!impl_ || !impl_->renderer) return;
+  impl_->renderer->SetRenderScaleMode(mode);
+#if !defined(__APPLE__) && !defined(__OHOS__)
+  bool schedule_redraw = false;
+  {
+    std::lock_guard lock(impl_->gl_mutex);
+    if (impl_->gl_scale_mode != mode) {
+      impl_->gl_scale_mode = mode;
       auto* opengl_renderer =
           dynamic_cast<OpenGlVideoRenderer*>(impl_->renderer.get());
       if (opengl_renderer && opengl_renderer->IsReady()) {

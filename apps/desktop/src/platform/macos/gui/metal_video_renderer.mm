@@ -23,6 +23,7 @@
 
 #include "platform/window_drag.h"
 #include "rd_log.h"
+#include "rendering/video_geometry.h"
 
 // Input belongs to the Slint surface and the native window frame.
 @interface CrossDeskDecorationView : NSView
@@ -831,7 +832,7 @@ CrossDeskControlHandlePlacement ComputeMacControlHandlePlacement(
     self.layer.masksToBounds = YES;
     _surface = [CAMetalLayer layer];
     _surface.backgroundColor = NSColor.blackColor.CGColor;
-    _surface.contentsGravity = kCAGravityResizeAspect;
+    _surface.contentsGravity = kCAGravityResize;
     // Desktop capture pixels are in sRGB primaries. Tagging CAMetalLayer
     // explicitly lets macOS map sRGB accurately on Display P3 panels
     // (including Direct-to-Display scanout) instead of oversaturating.
@@ -1741,6 +1742,8 @@ struct SharedFrameState {
   double raster_height = 0.0;
   bool surface_visible = false;
   bool direct_scanout_active = false;
+  RenderSharpnessMode sharpness_mode = RenderSharpnessMode::Standard;
+  RenderScaleMode scale_mode = RenderScaleMode::Fit;
   bool local_display_hdr_capable = false;
   float local_display_edr_headroom = 1.0f;
   bool layer_edr_active = false;
@@ -1931,6 +1934,8 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
   double raster_height = 0.0;
   bool visible_at_submit = false;
   bool direct_scanout = false;
+  RenderSharpnessMode sharpness_mode = RenderSharpnessMode::Standard;
+  RenderScaleMode scale_mode = RenderScaleMode::Fit;
   bool display_hdr_capable = false;
   float edr_headroom = 1.0f;
   bool preview_is_hdr = false;
@@ -1963,6 +1968,8 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     raster_height = frames->raster_height;
     visible_at_submit = frames->surface_visible;
     direct_scanout = frames->direct_scanout_active;
+    sharpness_mode = frames->sharpness_mode;
+    scale_mode = frames->scale_mode;
     display_hdr_capable = frames->local_display_hdr_capable;
     edr_headroom = frames->local_display_edr_headroom;
     layer = frames->metal_layer;
@@ -2033,48 +2040,24 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     }
   }
 
-  // In direct-scanout mode, align drawableSize 1:1 to physical display pixels
-  // so WindowServer can bypass composition and scan out CAMetalLayer directly.
-  // Otherwise keep the drawable bounded by source dimensions so WindowServer
-  // composition finishes cleanly within a single VSync interval while our
-  // lightweight source-resolution CAS pass preserves text contrast.
-  if (direct_scanout) {
-    const CGSize size = CGSizeMake(
-        std::max<CGFloat>(1.0, std::round(raster_width)),
-        std::max<CGFloat>(1.0, std::round(raster_height)));
-    if (!CGSizeEqualToSize(layer.drawableSize, size)) {
-      [CATransaction begin];
-      [CATransaction setDisableActions:YES];
-      layer.drawableSize = size;
-      [CATransaction commit];
-    }
-  } else if (source_width > 0 && source_height > 0) {
-    const CGFloat scale = std::min<CGFloat>(
-        {1.0, raster_width / source_width, raster_height / source_height});
-    const CGSize size = CGSizeMake(
-        std::max<CGFloat>(1.0, std::round(source_width * scale)),
-        std::max<CGFloat>(1.0, std::round(source_height * scale)));
-    if (!CGSizeEqualToSize(layer.drawableSize, size)) {
-      [CATransaction begin];
-      [CATransaction setDisableActions:YES];
-      layer.drawableSize = size;
-      [CATransaction commit];
-    }
-  } else {
-    const CGSize current = layer.drawableSize;
-    if (current.width < 1.0 || current.height < 1.0) {
-      const CGSize fallback = CGSizeMake(
-          std::max<CGFloat>(1.0, std::round(raster_width)),
-          std::max<CGFloat>(1.0, std::round(raster_height)));
-      [CATransaction begin];
-      [CATransaction setDisableActions:YES];
-      layer.drawableSize = fallback;
-      [CATransaction commit];
-    }
+  // Always size CAMetalLayer to exact physical display pixels (raster_width x
+  // raster_height) regardless of direct_scanout state, paired with
+  // kCAGravityResize and an exact Metal MTLViewport. This guarantees that
+  // WindowServer never bilinear-stretches a source-sized drawable (e.g. 1080p
+  // onto a Retina panel) when windowed, hovering UI controls, or exiting
+  // DirectScanout, while preserving 1:1 physical alignment for DirectScanout
+  // and Integer / Original scaling modes.
+  const CGSize physical_drawable_size = CGSizeMake(
+      std::max<CGFloat>(1.0, std::round(raster_width)),
+      std::max<CGFloat>(1.0, std::round(raster_height)));
+  if (!CGSizeEqualToSize(layer.drawableSize, physical_drawable_size)) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.drawableSize = physical_drawable_size;
+    [CATransaction commit];
   }
 
-  NSString* desired_gravity =
-      direct_scanout ? kCAGravityResize : kCAGravityResizeAspect;
+  NSString* desired_gravity = kCAGravityResize;
   const bool needs_gravity_transition =
       ![layer.contentsGravity isEqualToString:desired_gravity];
   struct ScopedTransactionPresent {
@@ -2129,7 +2112,9 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     if (frames->selected_stream != remote_id ||
         frames->content_generation != content_generation ||
         frames->geometry_generation != geometry_generation ||
-        frames->direct_scanout_active != direct_scanout) {
+        frames->direct_scanout_active != direct_scanout ||
+        frames->sharpness_mode != sharpness_mode ||
+        frames->scale_mode != scale_mode) {
       frames->native_surface_needs_redraw->store(true, std::memory_order_release);
       frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
       retry_epoch = frames->TryScheduleLocked(true);
@@ -2254,24 +2239,26 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     return;
   }
 
-  MTLViewport direct_viewport{};
-  bool use_direct_viewport = false;
+  MTLViewport metal_viewport{};
+  bool use_metal_viewport = false;
   bool full_drawable_opaque_cover = true;
-  if (direct_scanout) {
-    const double drawable_w = static_cast<double>(drawable.texture.width);
-    const double drawable_h = static_cast<double>(drawable.texture.height);
-    if (drawable_w >= 1.0 && drawable_h >= 1.0 &&
-        source_width > 0 && source_height > 0) {
-      const double scale = std::min(drawable_w / source_width,
-                                    drawable_h / source_height);
-      const double vp_w = std::clamp(std::round(source_width * scale), 1.0, drawable_w);
-      const double vp_h = std::clamp(std::round(source_height * scale), 1.0, drawable_h);
-      const double vp_x = std::floor((drawable_w - vp_w) * 0.5);
-      const double vp_y = std::floor((drawable_h - vp_h) * 0.5);
-      direct_viewport = {vp_x, vp_y, vp_w, vp_h, 0.0, 1.0};
-      use_direct_viewport = true;
-      full_drawable_opaque_cover =
-          vp_x <= 0.0 && vp_y <= 0.0 && vp_w >= drawable_w && vp_h >= drawable_h;
+  PhysicalVideoViewport physical_vp{};
+  const int drawable_w = static_cast<int>(drawable.texture.width);
+  const int drawable_h = static_cast<int>(drawable.texture.height);
+  if (drawable_w >= 1 && drawable_h >= 1 &&
+      source_width > 0 && source_height > 0) {
+    physical_vp = ComputePhysicalVideoViewport(
+        source_width, source_height, drawable_w, drawable_h, scale_mode);
+    if (physical_vp.width > 0 && physical_vp.height > 0) {
+      metal_viewport = {
+          static_cast<double>(physical_vp.x),
+          static_cast<double>(physical_vp.y),
+          static_cast<double>(physical_vp.width),
+          static_cast<double>(physical_vp.height),
+          0.0,
+          1.0};
+      use_metal_viewport = true;
+      full_drawable_opaque_cover = physical_vp.full_cover;
     }
   }
 
@@ -2303,43 +2290,29 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     return;
   }
 
-  if (use_direct_viewport) {
-    [encoder setViewport:direct_viewport];
+  if (use_metal_viewport) {
+    [encoder setViewport:metal_viewport];
   }
 
-  // Leave native-size and reduced video unchanged. Use bit-exact nearest
-  // sampling when 1:1 or integer-multiple pixel-aligned (Direct-to-Display
-  // physical pixels, or 1:1 compositor drawable) for crisp text and lower
-  // texture-unit cost. Fade the fractional upscale filter in over the first
-  // 25% of enlargement to avoid a jump on window resize.
-  const double src_w = std::max<double>(1.0, static_cast<double>(y_texture.width));
-  const double src_h = std::max<double>(1.0, static_cast<double>(y_texture.height));
-  const double target_video_w = use_direct_viewport
-      ? direct_viewport.width
-      : raster_width;
-  const double target_video_h = use_direct_viewport
-      ? direct_viewport.height
-      : raster_height;
-  const double enlargement = std::min(target_video_w / src_w,
-                                      target_video_h / src_h);
-  const double int_scale = std::round(enlargement);
-  const bool exact_integer_direct =
-      use_direct_viewport && int_scale >= 1.0 &&
-      std::abs(target_video_w - int_scale * src_w) < 0.5 &&
-      std::abs(target_video_h - int_scale * src_h) < 0.5;
-  const bool exact_1to1_compositor =
-      !use_direct_viewport &&
-      enlargement <= 1.001 &&
-      std::abs(static_cast<double>(drawable.texture.width) - src_w) < 0.5 &&
-      std::abs(static_cast<double>(drawable.texture.height) - src_h) < 0.5;
-  if (exact_integer_direct || exact_1to1_compositor) {
+  // Use bit-exact nearest sampling for 1:1 / exact integer multiples (or
+  // Integer / Original modes when the source fits unscaled). For fractional
+  // enlargement, run the full 9-tap Catmull-Rom upscaler (for both luma/RGB
+  // and chroma) followed by bounded desktop text sharpening controlled by
+  // sharpness_mode.
+  const double enlargement = use_metal_viewport
+      ? physical_vp.enlargement
+      : std::min(raster_width / std::max<double>(1.0, static_cast<double>(y_texture.width)),
+                 raster_height / std::max<double>(1.0, static_cast<double>(y_texture.height)));
+  if (use_metal_viewport && physical_vp.point_sample) {
     color.detail = 0.0f;
-    color.upscale_mode = 0u;
+    // upscale_mode == 1u with point_sample == 1u keeps bit-exact nearest luma
+    // while still applying 9-tap Catmull-Rom to subsampled 4:2:0 chroma when
+    // integer-magnified (e.g. 2x 1080p 4:2:0 on 4K/5K).
+    color.upscale_mode = (enlargement > 1.001) ? 1u : 0u;
     color.point_sample = 1u;
   } else if (enlargement > 1.001) {
-    color.detail =
-        static_cast<float>(std::clamp((enlargement - 1.0) * 4.0, 0.0, 1.0));
-    color.upscale_mode = use_direct_viewport ? 2u : 1u;
+    color.detail = ComputeSharpnessStrength(sharpness_mode, enlargement);
+    color.upscale_mode = 2u;
     color.point_sample = 0u;
   } else {
     color.detail = 0.0f;
@@ -2706,6 +2679,80 @@ static inline float3 map_linear2020_nits_bt2390(float3 rgb_nits, float src_peak,
   return min(rgb_nits * scale, float3(dst_peak));
 }
 
+// Full 9-tap bilinear-optimized Catmull-Rom Bicubic sampler covering all 16
+// texels of the 4x4 support (including all 4 diagonal corner terms). Works
+// uniformly for luma, full-res 4:4:4 chroma, subsampled 4:2:0 chroma, and BGRA.
+static inline float4 sample_catmull_rom_9tap(
+    texture2d<float, access::sample> tex, sampler s, float2 uv) {
+  float2 tex_size = max(float2(float(tex.get_width()),
+                               float(tex.get_height())),
+                        float2(1.0));
+  float2 inv_tex_size = float2(1.0) / tex_size;
+  float2 sample_pos = uv * tex_size;
+  float2 p1 = floor(sample_pos - 0.5);
+  float2 f = (sample_pos - 0.5) - p1;
+  float2 f2 = f * f;
+
+  float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  float2 w1 = 1.0 + f2 * (-2.5 + 1.5 * f);
+  float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  float2 w3 = f2 * (-0.5 + 0.5 * f);
+
+  float2 w12 = w1 + w2;
+  float2 offset12 = w2 / max(w12, float2(1e-6));
+
+  float2 min_tc = inv_tex_size * 0.5;
+  float2 max_tc = float2(1.0) - min_tc;
+  float2 tc0 = clamp((p1 - 0.5) * inv_tex_size, min_tc, max_tc);
+  float2 tc12 = clamp((p1 + 0.5 + offset12) * inv_tex_size, min_tc, max_tc);
+  float2 tc3 = clamp((p1 + 2.5) * inv_tex_size, min_tc, max_tc);
+
+  float4 row0 = tex.sample(s, float2(tc0.x,  tc0.y))  * w0.x
+              + tex.sample(s, float2(tc12.x, tc0.y))  * w12.x
+              + tex.sample(s, float2(tc3.x,  tc0.y))  * w3.x;
+  float4 row1 = tex.sample(s, float2(tc0.x,  tc12.y)) * w0.x
+              + tex.sample(s, float2(tc12.x, tc12.y)) * w12.x
+              + tex.sample(s, float2(tc3.x,  tc12.y)) * w3.x;
+  float4 row2 = tex.sample(s, float2(tc0.x,  tc3.y))  * w0.x
+              + tex.sample(s, float2(tc12.x, tc3.y))  * w12.x
+              + tex.sample(s, float2(tc3.x,  tc3.y))  * w3.x;
+  return row0 * w0.y + row1 * w12.y + row2 * w3.y;
+}
+
+// Desktop text-friendly bounded sharpening using an independent 1-texel
+// 8-neighborhood plus the nearest source texel. Unlike classic CAS
+// min(min_luma, 1 - max_luma), this stays fully active on #FFFFFF white and
+// #000000 black desktop backgrounds while bounding overshoot to <= 0.025 so
+// 1px strokes sharpen crisply with zero dark/light ringing halos.
+static inline float desktop_bounded_sharpen(
+    float y_base, float y_nearest,
+    float y_n, float y_s, float y_w, float y_e,
+    float y_nw, float y_ne, float y_sw, float y_se,
+    float strength) {
+  if (strength <= 0.0) {
+    return y_base;
+  }
+  float min_cross = min(y_base, min(min(y_n, y_s), min(y_w, y_e)));
+  float max_cross = max(y_base, max(max(y_n, y_s), max(y_w, y_e)));
+  float min_diag = min(min(y_nw, y_ne), min(y_sw, y_se));
+  float max_diag = max(max(y_nw, y_ne), max(y_sw, y_se));
+  float min_n = min(min(min_cross, min_diag), y_nearest);
+  float max_n = max(max(max_cross, max_diag), y_nearest);
+
+  float contrast = max_n - min_n;
+  float edge_gate = smoothstep(0.02, 0.14, contrast);
+
+  float ring_avg = (2.0 * (y_n + y_s + y_w + y_e) +
+                    (y_nw + y_ne + y_sw + y_se)) * (1.0 / 12.0);
+  float hp = y_base - ring_avg;
+
+  float candidate = y_base + hp * (strength * edge_gate);
+  float max_overshoot = min(0.025, 0.025 * contrast * clamp(strength, 0.0, 1.0));
+  float lo = max(0.0, min_n - max_overshoot);
+  float hi = min(1.0, max_n + max_overshoot);
+  return clamp(candidate, lo, hi);
+}
+
 fragment half4 nv12_fragment(
     RasterData in [[stage_in]],
     texture2d<float, access::sample> y_texture [[texture(0)]],
@@ -2721,78 +2768,24 @@ fragment half4 nv12_fragment(
   // pixel_mode == 1u: zero-copy BGRA/RGB texture (hardware swizzled to RGB).
   if (color.pixel_mode == 1u) {
     float3 rgb;
-    if (color.upscale_mode == 2u && color.detail > 0.0) {
-      float2 tex_size = float2(float(y_texture.get_width()),
-                               float(y_texture.get_height()));
-      float2 inv_tex_size = float2(1.0) / max(tex_size, float2(1.0));
-      float2 sample_pos = in.texcoord * tex_size;
-      float2 p1 = floor(sample_pos - 0.5);
-      float2 f = (sample_pos - 0.5) - p1;
-      float2 f2 = f * f;
-
-      float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-      float2 w1 = 1.0 + f2 * (-2.5 + 1.5 * f);
-      float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-      float2 w3 = f2 * (-0.5 + 0.5 * f);
-
-      float2 w12 = w1 + w2;
-      float2 offset12 = w2 / w12;
-
-      float2 min_tc = inv_tex_size * 0.5;
-      float2 max_tc = float2(1.0) - min_tc;
-      float2 tc0 = clamp((p1 - 0.5) * inv_tex_size, min_tc, max_tc);
-      float2 tc12 = clamp((p1 + 0.5 + offset12) * inv_tex_size, min_tc, max_tc);
-      float2 tc3 = clamp((p1 + 2.5) * inv_tex_size, min_tc, max_tc);
-
-      float wt = w12.x * w0.y;
-      float wl = w0.x * w12.y;
-      float wc = w12.x * w12.y;
-      float wr = w3.x * w12.y;
-      float wb = w12.x * w3.y;
-
-      float3 rgb_t = y_texture.sample(video_sampler, float2(tc12.x, tc0.y)).rgb;
-      float3 rgb_l = y_texture.sample(video_sampler, float2(tc0.x, tc12.y)).rgb;
-      float3 rgb_c = y_texture.sample(video_sampler, float2(tc12.x, tc12.y)).rgb;
-      float3 rgb_r = y_texture.sample(video_sampler, float2(tc3.x, tc12.y)).rgb;
-      float3 rgb_b = y_texture.sample(video_sampler, float2(tc12.x, tc3.y)).rgb;
-
-      rgb = saturate((rgb_t * wt + rgb_l * wl + rgb_c * wc + rgb_r * wr + rgb_b * wb) /
-                     (wt + wl + wc + wr + wb));
-
-      const float3 luma_w = float3(0.2126, 0.7152, 0.0722);
-      float lc = dot(rgb, luma_w);
-      float lt = dot(rgb_t, luma_w);
-      float ll = dot(rgb_l, luma_w);
-      float lr = dot(rgb_r, luma_w);
-      float lb = dot(rgb_b, luma_w);
-      float min_luma = min(lc, min(min(lt, lb), min(ll, lr)));
-      float max_luma = max(lc, max(max(lt, lb), max(ll, lr)));
-      float amp = sqrt(clamp(
-          min(min_luma, 1.0 - max_luma) / max(max_luma, 0.0001), 0.0, 1.0));
-      float weight = amp * (-0.14 * color.detail);
-      float sharp_luma =
-          saturate((lc + weight * (lt + lb + ll + lr)) / (1.0 + 4.0 * weight));
-      rgb = saturate(rgb + float3(sharp_luma - lc));
-    } else if (color.upscale_mode == 1u && color.detail > 0.0) {
-      float3 rgb_c = y_texture.sample(video_sampler, in.texcoord).rgb;
-      float3 rgb_n = y_texture.sample(video_sampler, in.texcoord, int2( 0, -1)).rgb;
-      float3 rgb_s = y_texture.sample(video_sampler, in.texcoord, int2( 0,  1)).rgb;
-      float3 rgb_w = y_texture.sample(video_sampler, in.texcoord, int2(-1,  0)).rgb;
-      float3 rgb_e = y_texture.sample(video_sampler, in.texcoord, int2( 1,  0)).rgb;
-      const float3 luma_w = float3(0.2126, 0.7152, 0.0722);
-      float lc = dot(rgb_c, luma_w);
-      float ln = dot(rgb_n, luma_w);
-      float ls = dot(rgb_s, luma_w);
-      float lw = dot(rgb_w, luma_w);
-      float le = dot(rgb_e, luma_w);
-      float min_luma = min(lc, min(min(ln, ls), min(lw, le)));
-      float max_luma = max(lc, max(max(ln, ls), max(lw, le)));
-      float amp = sqrt(clamp(
-          min(min_luma, 1.0 - max_luma) / max(max_luma, 0.0001), 0.0, 1.0));
-      float weight = amp * (-0.16 * color.detail);
-      float sharp_luma =
-          saturate((lc + weight * (ln + ls + lw + le)) / (1.0 + 4.0 * weight));
-      rgb = saturate(rgb_c + float3(sharp_luma - lc));
+    if (color.upscale_mode == 2u) {
+      rgb = saturate(sample_catmull_rom_9tap(y_texture, video_sampler, in.texcoord).rgb);
+      if (color.detail > 0.0) {
+        const float3 luma_w = float3(0.2126, 0.7152, 0.0722);
+        float lc = dot(rgb, luma_w);
+        float l_near = dot(y_texture.sample(point_sampler, in.texcoord).rgb, luma_w);
+        float ln = dot(y_texture.sample(video_sampler, in.texcoord, int2( 0, -1)).rgb, luma_w);
+        float ls = dot(y_texture.sample(video_sampler, in.texcoord, int2( 0,  1)).rgb, luma_w);
+        float lw = dot(y_texture.sample(video_sampler, in.texcoord, int2(-1,  0)).rgb, luma_w);
+        float le = dot(y_texture.sample(video_sampler, in.texcoord, int2( 1,  0)).rgb, luma_w);
+        float lnw = dot(y_texture.sample(video_sampler, in.texcoord, int2(-1, -1)).rgb, luma_w);
+        float lne = dot(y_texture.sample(video_sampler, in.texcoord, int2( 1, -1)).rgb, luma_w);
+        float lsw = dot(y_texture.sample(video_sampler, in.texcoord, int2(-1,  1)).rgb, luma_w);
+        float lse = dot(y_texture.sample(video_sampler, in.texcoord, int2( 1,  1)).rgb, luma_w);
+        float sharp_luma = desktop_bounded_sharpen(
+            lc, l_near, ln, ls, lw, le, lnw, lne, lsw, lse, color.detail);
+        rgb = saturate(rgb + float3(sharp_luma - lc));
+      }
     } else {
       rgb = color.point_sample
           ? y_texture.sample(point_sampler, in.texcoord).rgb
@@ -2806,80 +2799,47 @@ fragment half4 nv12_fragment(
 
   // pixel_mode == 0u: bi-planar YCbCr (4:2:0 NV12/P010 or full-res 4:4:4 NV24).
   float y;
-  // Mode 2 (Direct-to-Display physical-pixel enlargement): 5-tap Catmull-Rom
-  // Bicubic luma reusing the 4 cardinal samples for CAS (6 fetches total with UV).
-  // Mode 1 (compositor source-size enlargement): lightweight 5-tap source-res
-  // CAS pre-sharpen (6 fetches total with UV). Mode 0: untouched single fetch
-  // (point_sampler when 1:1 or integer-multiple aligned, linear otherwise).
-  if (color.upscale_mode == 2u && color.detail > 0.0) {
-    float2 tex_size = float2(float(y_texture.get_width()),
-                             float(y_texture.get_height()));
-    float2 inv_tex_size = float2(1.0) / max(tex_size, float2(1.0));
-    float2 sample_pos = in.texcoord * tex_size;
-    float2 p1 = floor(sample_pos - 0.5);
-    float2 f = (sample_pos - 0.5) - p1;
-    float2 f2 = f * f;
-
-    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-    float2 w1 = 1.0 + f2 * (-2.5 + 1.5 * f);
-    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-    float2 w3 = f2 * (-0.5 + 0.5 * f);
-
-    float2 w12 = w1 + w2;
-    float2 offset12 = w2 / w12;
-
-    float2 min_tc = inv_tex_size * 0.5;
-    float2 max_tc = float2(1.0) - min_tc;
-    float2 tc0 = clamp((p1 - 0.5) * inv_tex_size, min_tc, max_tc);
-    float2 tc12 = clamp((p1 + 0.5 + offset12) * inv_tex_size, min_tc, max_tc);
-    float2 tc3 = clamp((p1 + 2.5) * inv_tex_size, min_tc, max_tc);
-
-    float wt = w12.x * w0.y;
-    float wl = w0.x * w12.y;
-    float wc = w12.x * w12.y;
-    float wr = w3.x * w12.y;
-    float wb = w12.x * w3.y;
-
-    float y_t = y_texture.sample(video_sampler, float2(tc12.x, tc0.y)).r;
-    float y_l = y_texture.sample(video_sampler, float2(tc0.x, tc12.y)).r;
-    float y_c = y_texture.sample(video_sampler, float2(tc12.x, tc12.y)).r;
-    float y_r = y_texture.sample(video_sampler, float2(tc3.x, tc12.y)).r;
-    float y_b = y_texture.sample(video_sampler, float2(tc12.x, tc3.y)).r;
-
-    float bicubic_y = y_t * wt + y_l * wl + y_c * wc + y_r * wr + y_b * wb;
-    y = saturate(bicubic_y / (wt + wl + wc + wr + wb));
-
-    float min_luma = min(y, min(min(y_t, y_b), min(y_l, y_r)));
-    float max_luma = max(y, max(max(y_t, y_b), max(y_l, y_r)));
-    float amp = sqrt(clamp(
-        min(min_luma, 1.0 - max_luma) / max(max_luma, 0.0001), 0.0, 1.0));
-    float weight = amp * (-0.14 * color.detail);
-    y = saturate((y + weight * (y_t + y_b + y_l + y_r)) / (1.0 + 4.0 * weight));
-  } else if (color.upscale_mode == 1u && color.detail > 0.0) {
-    y = y_texture.sample(video_sampler, in.texcoord).r;
-    float y_n = y_texture.sample(video_sampler, in.texcoord, int2( 0, -1)).r;
-    float y_s = y_texture.sample(video_sampler, in.texcoord, int2( 0,  1)).r;
-    float y_w = y_texture.sample(video_sampler, in.texcoord, int2(-1,  0)).r;
-    float y_e = y_texture.sample(video_sampler, in.texcoord, int2( 1,  0)).r;
-    float min_luma = min(y, min(min(y_n, y_s), min(y_w, y_e)));
-    float max_luma = max(y, max(max(y_n, y_s), max(y_w, y_e)));
-    float amp = sqrt(clamp(
-        min(min_luma, 1.0 - max_luma) / max(max_luma, 0.0001), 0.0, 1.0));
-    float weight = amp * (-0.16 * color.detail);
-    y = saturate((y + weight * (y_n + y_s + y_w + y_e)) / (1.0 + 4.0 * weight));
+  // Mode 2 (fractional physical-pixel enlargement): full 9-tap Catmull-Rom
+  // Bicubic luma followed by independent 1-texel 8-neighbor bounded desktop
+  // text sharpening when color.detail > 0. Mode 0/1: untouched single fetch
+  // (point_sampler when 1:1 or exact integer multiple, linear otherwise).
+  if (color.upscale_mode == 2u) {
+    y = saturate(sample_catmull_rom_9tap(y_texture, video_sampler, in.texcoord).r);
+    if (color.detail > 0.0) {
+      float y_near = y_texture.sample(point_sampler, in.texcoord).r;
+      float y_n = y_texture.sample(video_sampler, in.texcoord, int2( 0, -1)).r;
+      float y_s = y_texture.sample(video_sampler, in.texcoord, int2( 0,  1)).r;
+      float y_w = y_texture.sample(video_sampler, in.texcoord, int2(-1,  0)).r;
+      float y_e = y_texture.sample(video_sampler, in.texcoord, int2( 1,  0)).r;
+      float y_nw = y_texture.sample(video_sampler, in.texcoord, int2(-1, -1)).r;
+      float y_ne = y_texture.sample(video_sampler, in.texcoord, int2( 1, -1)).r;
+      float y_sw = y_texture.sample(video_sampler, in.texcoord, int2(-1,  1)).r;
+      float y_se = y_texture.sample(video_sampler, in.texcoord, int2( 1,  1)).r;
+      y = desktop_bounded_sharpen(
+          y, y_near, y_n, y_s, y_w, y_e, y_nw, y_ne, y_sw, y_se, color.detail);
+    }
   } else {
     y = color.point_sample
         ? y_texture.sample(point_sampler, in.texcoord).r
         : y_texture.sample(video_sampler, in.texcoord).r;
   }
-  // Use nearest chroma only when chroma is full-resolution 4:4:4; keep smooth
-  // linear interpolation for subsampled 4:2:0 chroma planes.
+  // Chroma sampling: use bit-exact nearest for 1:1 / integer full-res 4:4:4;
+  // use full 9-tap Catmull-Rom for fractional enlargement (both 4:4:4 and
+  // 4:2:0, using uv_texture's actual dimensions) as well as integer-magnified
+  // 4:2:0 chroma so ClearType subpixel text edges stay crisp without color blur.
   const bool full_res_uv =
       uv_texture.get_width() == y_texture.get_width() &&
       uv_texture.get_height() == y_texture.get_height();
-  float2 uv_raw = (color.point_sample && full_res_uv)
-                      ? uv_texture.sample(point_sampler, in.texcoord).rg
-                      : uv_texture.sample(video_sampler, in.texcoord).rg;
+  float2 uv_raw;
+  if (color.point_sample != 0u && full_res_uv) {
+    uv_raw = uv_texture.sample(point_sampler, in.texcoord).rg;
+  } else if (color.upscale_mode == 2u ||
+             (color.upscale_mode == 1u && !full_res_uv)) {
+    uv_raw = saturate(
+        sample_catmull_rom_9tap(uv_texture, video_sampler, in.texcoord).rg);
+  } else {
+    uv_raw = uv_texture.sample(video_sampler, in.texcoord).rg;
+  }
   float2 uv;
   if (color.is_10bit != 0u) {
     // 10-bit MSB-aligned P010 / 'x420' / 'xf20' sampled via R16Unorm/RG16Unorm:
@@ -4329,6 +4289,44 @@ void MacMetalVideoRenderer::SetDirectScanoutAllowed(bool allowed) {
 bool MacMetalVideoRenderer::IsDirectScanoutActive() const {
   return impl_ &&
          impl_->direct_scanout_active_atomic.load(std::memory_order_acquire);
+}
+
+void MacMetalVideoRenderer::SetRenderSharpnessMode(RenderSharpnessMode mode) {
+  if (!impl_ || !impl_->frames) return;
+  uint64_t dispatch_epoch = 0;
+  std::function<void()> notify;
+  {
+    std::lock_guard lock(impl_->frames->mutex);
+    if (impl_->frames->sharpness_mode == mode) return;
+    impl_->frames->sharpness_mode = mode;
+    ++impl_->frames->geometry_generation;
+    impl_->frames->allow_cached_redraw = true;
+    impl_->frames->native_surface_needs_redraw->store(
+        true, std::memory_order_release);
+    dispatch_epoch = impl_->frames->TryScheduleLocked(true);
+    notify = impl_->frames->notify_ui;
+  }
+  DispatchRender(impl_->frames, dispatch_epoch);
+  if (notify) notify();
+}
+
+void MacMetalVideoRenderer::SetRenderScaleMode(RenderScaleMode mode) {
+  if (!impl_ || !impl_->frames) return;
+  uint64_t dispatch_epoch = 0;
+  std::function<void()> notify;
+  {
+    std::lock_guard lock(impl_->frames->mutex);
+    if (impl_->frames->scale_mode == mode) return;
+    impl_->frames->scale_mode = mode;
+    ++impl_->frames->geometry_generation;
+    impl_->frames->allow_cached_redraw = true;
+    impl_->frames->native_surface_needs_redraw->store(
+        true, std::memory_order_release);
+    dispatch_epoch = impl_->frames->TryScheduleLocked(true);
+    notify = impl_->frames->notify_ui;
+  }
+  DispatchRender(impl_->frames, dispatch_epoch);
+  if (notify) notify();
 }
 
 bool MacMetalVideoRenderer::IsLocalDisplayHdrCapable() const {

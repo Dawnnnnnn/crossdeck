@@ -15,54 +15,40 @@ bool IsWindows10FlipBuild(uint32_t major, uint32_t /*minor*/, uint32_t build) {
   return major > 10u || (major == 10u && build >= 14393u);
 }
 
-PresentationGeometry ComputePresentationGeometry(int source_width,
-                                                 int source_height,
-                                                 int target_width,
-                                                 int target_height) {
+PresentationGeometry ComputePresentationGeometry(
+    int source_width, int source_height, int target_width, int target_height,
+    RenderScaleMode scale_mode, RenderSharpnessMode sharpness_mode) {
   PresentationGeometry out{};
-  if (source_width <= 0 || source_height <= 0 ||
-      target_width <= 0 || target_height <= 0) {
+  const PhysicalVideoViewport vp = ComputePhysicalVideoViewport(
+      source_width, source_height, target_width, target_height, scale_mode);
+  if (vp.width <= 0 || vp.height <= 0) {
     return out;
   }
 
-  const double src_w = static_cast<double>(source_width);
-  const double src_h = static_cast<double>(source_height);
-  const double dst_w = static_cast<double>(target_width);
-  const double dst_h = static_cast<double>(target_height);
+  out.viewport_x = vp.x;
+  out.viewport_y = vp.y;
+  out.viewport_width = vp.width;
+  out.viewport_height = vp.height;
+  out.full_cover = vp.full_cover;
 
-  const double scale = (std::min)(dst_w / src_w, dst_h / src_h);
-  const int vp_w = std::clamp(
-      static_cast<int>(std::lround(src_w * scale)), 1, target_width);
-  const int vp_h = std::clamp(
-      static_cast<int>(std::lround(src_h * scale)), 1, target_height);
-  const int vp_x = (target_width - vp_w) / 2;
-  const int vp_y = (target_height - vp_h) / 2;
-
-  out.viewport_x = vp_x;
-  out.viewport_y = vp_y;
-  out.viewport_width = vp_w;
-  out.viewport_height = vp_h;
-  out.full_cover = (vp_x <= 0 && vp_y <= 0 &&
-                    vp_w >= target_width && vp_h >= target_height);
-
-  const double enlargement = (std::min)(
-      static_cast<double>(vp_w) / src_w,
-      static_cast<double>(vp_h) / src_h);
-  const double int_scale = std::round(enlargement);
-  const bool exact_integer =
-      int_scale >= 1.0 &&
-      std::abs(static_cast<double>(vp_w) - int_scale * src_w) < 0.5 &&
-      std::abs(static_cast<double>(vp_h) - int_scale * src_h) < 0.5;
-
-  if (exact_integer) {
+  if (vp.point_sample) {
     out.filter_mode = FilterMode::PointNearest;
     out.upscale_sharpness = 0.0f;
-  } else if (enlargement > 1.001) {
-    out.filter_mode = FilterMode::CatmullRomCas;
-    out.upscale_sharpness =
-        static_cast<float>(std::clamp((enlargement - 1.0) * 4.0, 0.0, 1.0));
-  } else if ((source_width > vp_w || source_height > vp_h) &&
-             (std::max)(vp_w, vp_h) > 64) {
+  } else if (vp.enlargement > 1.001) {
+    const float blend =
+        static_cast<float>(std::clamp((vp.enlargement - 1.0) * 4.0, 0.0, 1.0));
+    if (sharpness_mode == RenderSharpnessMode::Off) {
+      out.filter_mode = FilterMode::Linear;
+      out.upscale_sharpness = 0.0f;
+    } else {
+      out.filter_mode = FilterMode::CatmullRomCas;
+      out.upscale_sharpness =
+          (sharpness_mode == RenderSharpnessMode::TextEnhance)
+              ? (blend * 1.4f)
+              : blend;
+    }
+  } else if ((source_width > vp.width || source_height > vp.height) &&
+             (std::max)(vp.width, vp.height) > 64) {
     out.filter_mode = FilterMode::Lanczos2Downscale;
     out.upscale_sharpness = 0.0f;
   } else {
@@ -3527,6 +3513,8 @@ struct D3D11FlipVideoRenderer::Impl {
   bool stop_requested = false;
   bool release_resources_requested = false;
   bool low_latency_mode = false;
+  RenderSharpnessMode render_sharpness_mode = RenderSharpnessMode::Standard;
+  RenderScaleMode render_scale_mode = RenderScaleMode::Fit;
   WindowedSurfaceRect requested_windowed_rect{};
   WindowedSurfaceRect target_rect{};
   WindowedControlHandleState control_handle_state{};
@@ -5069,6 +5057,8 @@ struct D3D11FlipVideoRenderer::Impl {
                                        WindowedSurfaceBackend backend,
                                        HWND host, HWND child, int dst_w,
                                        int dst_h, bool low_latency,
+                                       RenderScaleMode scale_mode,
+                                       RenderSharpnessMode sharpness_mode,
                                        bool surface_is_visible,
                                        double waitable_wait_ms) {
     const bool use_composition =
@@ -5569,7 +5559,7 @@ struct D3D11FlipVideoRenderer::Impl {
     const bool high_precision_scale = (cb_is_10bit != 0u || cb_color_transfer != 0u);
 
     const PresentationGeometry geom = d3d11_flip::ComputePresentationGeometry(
-        frame.width, frame.height, dst_w, dst_h);
+        frame.width, frame.height, dst_w, dst_h, scale_mode, sharpness_mode);
     const UvCropRect crop = d3d11_flip::ComputeUvCropRect(
         tex_w, tex_h, crop_x, crop_y, static_cast<uint32_t>(frame.width),
         static_cast<uint32_t>(frame.height));
@@ -5917,6 +5907,8 @@ struct D3D11FlipVideoRenderer::Impl {
       int dst_w = 0;
       int dst_h = 0;
       bool low_latency = false;
+      RenderScaleMode scale_mode = RenderScaleMode::Fit;
+      RenderSharpnessMode sharpness_mode = RenderSharpnessMode::Standard;
       bool visible_now = false;
       {
         std::lock_guard lock(mutex);
@@ -5940,6 +5932,8 @@ struct D3D11FlipVideoRenderer::Impl {
         dst_w = target_rect.width;
         dst_h = target_rect.height;
         low_latency = low_latency_mode;
+        scale_mode = render_scale_mode;
+        sharpness_mode = render_sharpness_mode;
         visible_now = (visible_mode == mode) &&
                       (use_composition ? dcomp_visible : child_visible);
 
@@ -5957,8 +5951,8 @@ struct D3D11FlipVideoRenderer::Impl {
 
       if (work_frame.valid) {
         RenderSingleFrameOnRenderThread(work_frame, mode, backend, host, child,
-                                        dst_w, dst_h, low_latency, visible_now,
-                                        wait_ms);
+                                        dst_w, dst_h, low_latency, scale_mode,
+                                        sharpness_mode, visible_now, wait_ms);
       }
     }
   }
@@ -6039,6 +6033,34 @@ void D3D11FlipVideoRenderer::DiscardStream(std::string_view remote_id) {
 void D3D11FlipVideoRenderer::SetLowLatencyMode(bool enabled) {
   std::lock_guard lock(impl_->mutex);
   impl_->low_latency_mode = enabled;
+}
+
+void D3D11FlipVideoRenderer::SetRenderSharpnessMode(RenderSharpnessMode mode) {
+  bool wake = false;
+  {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->render_sharpness_mode == mode) return;
+    impl_->render_sharpness_mode = mode;
+    if (impl_->latest_frame.valid) {
+      impl_->cached_redraw_requested = true;
+      wake = true;
+    }
+  }
+  if (wake) impl_->WakeRenderThread();
+}
+
+void D3D11FlipVideoRenderer::SetRenderScaleMode(RenderScaleMode mode) {
+  bool wake = false;
+  {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->render_scale_mode == mode) return;
+    impl_->render_scale_mode = mode;
+    if (impl_->latest_frame.valid) {
+      impl_->cached_redraw_requested = true;
+      wake = true;
+    }
+  }
+  if (wake) impl_->WakeRenderThread();
 }
 
 void D3D11FlipVideoRenderer::SetDirectScanoutAllowed(bool allowed) {

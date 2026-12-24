@@ -195,6 +195,28 @@ class ConfigCenter {
                : kDefaultGameModeHudStyle;
   }
   int SetGameModeHudStyle(int style);
+  static constexpr int kRenderSharpnessModeOff = 0;
+  static constexpr int kRenderSharpnessModeStandard = 1;
+  static constexpr int kRenderSharpnessModeTextEnhance = 2;
+  static constexpr int kDefaultRenderSharpnessMode = kRenderSharpnessModeStandard;
+  static constexpr int NormalizeRenderSharpnessMode(int mode) noexcept {
+    return (mode >= kRenderSharpnessModeOff &&
+            mode <= kRenderSharpnessModeTextEnhance)
+               ? mode
+               : kDefaultRenderSharpnessMode;
+  }
+  int SetRenderSharpnessMode(int mode);
+  static constexpr int kRenderScaleModeFit = 0;
+  static constexpr int kRenderScaleModeInteger = 1;
+  static constexpr int kRenderScaleModeOriginal = 2;
+  static constexpr int kDefaultRenderScaleMode = kRenderScaleModeFit;
+  static constexpr int NormalizeRenderScaleMode(int mode) noexcept {
+    return (mode >= kRenderScaleModeFit &&
+            mode <= kRenderScaleModeOriginal)
+               ? mode
+               : kDefaultRenderScaleMode;
+  }
+  int SetRenderScaleMode(int mode);
   int SetGameMouseAlwaysLock(bool enabled);
   int SetTrueColor444(bool enabled);
   int SetHdr10Bit(bool enabled);
@@ -274,6 +296,8 @@ class ConfigCenter {
   bool AutoInstallUpdates() const { return auto_install_updates_; }
   updater::UpdateMirror GetUpdateMirror() const;
   int GetGameModeHudStyle() const;
+  int GetRenderSharpnessMode() const;
+  int GetRenderScaleMode() const;
   bool IsGameMouseAlwaysLockEnabled() const {
     return game_mouse_always_lock_.load();
   }
@@ -382,6 +406,8 @@ class ConfigCenter {
   bool auto_install_updates_ = false;
   std::atomic<updater::UpdateMirror> update_mirror_{updater::UpdateMirror::Auto};
   std::atomic<int> game_mode_hud_style_{kDefaultGameModeHudStyle};
+  std::atomic<int> render_sharpness_mode_{kDefaultRenderSharpnessMode};
+  std::atomic<int> render_scale_mode_{kDefaultRenderScaleMode};
   std::atomic<bool> game_mouse_always_lock_{false};
   std::atomic<bool> true_color_444_{true};
   std::atomic<bool> hdr_10bit_{false};

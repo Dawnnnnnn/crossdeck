@@ -1956,6 +1956,10 @@ struct GuiApplication::StreamView {
 
   std::optional<VideoBounds> VideoFrame() const {
     if (!window->get_has_frame()) return std::nullopt;
+    const float scale = (std::max)(1.0f, window->window().scale_factor());
+    if (window->get_display_scale_factor() != scale) {
+      window->set_display_scale_factor(scale);
+    }
     const auto frame = window->get_video_frame();
     if (!(frame.width > 0 && frame.height > 0)) return std::nullopt;
     return VideoBounds{frame.x, frame.y, frame.x + frame.width, frame.y + frame.height};
@@ -6003,7 +6007,8 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
           std::lock_guard lock(session->video_frame_mutex_);
           point = MapVideoPoint(local->x, y, stream->get_video_area_width(),
               stream->get_video_area_height(), session->video_width_, session->video_height_,
-              stream->window().scale_factor());
+              stream->window().scale_factor(),
+              NormalizeRenderScaleMode(config_center_->GetRenderScaleMode()));
         }
         if (!point) return;
         const auto message = UiText(localization::Literal(
@@ -6092,6 +6097,45 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       if (normalized == ConfigCenter::kGameModeHudStyleOff &&
           !other.session->net_traffic_stats_button_pressed_) {
         other.presenter.UpdateDirectScanoutStatsOverlay({});
+      }
+    }
+  });
+  stream->on_change_render_sharpness_mode([this](int mode) {
+    const int normalized = ConfigCenter::NormalizeRenderSharpnessMode(mode);
+    if (config_center_->SetRenderSharpnessMode(normalized) != 0) {
+      LOG_WARN("Could not save render sharpness mode");
+    }
+    const RenderSharpnessMode sharpness =
+        NormalizeRenderSharpnessMode(normalized);
+    for (auto& [_, other] : ui_->streams) {
+      other.window->set_render_sharpness_mode(normalized);
+      other.presenter.SetRenderSharpnessMode(sharpness);
+      for (auto& [__, display] : other.display_windows) {
+        display.presenter.SetRenderSharpnessMode(sharpness);
+      }
+      for (auto& [__, sub] : other.remote_app_windows) {
+        sub.presenter.SetRenderSharpnessMode(sharpness);
+      }
+    }
+  });
+  stream->on_change_render_scale_mode([this](int mode) {
+    const int normalized = ConfigCenter::NormalizeRenderScaleMode(mode);
+    if (config_center_->SetRenderScaleMode(normalized) != 0) {
+      LOG_WARN("Could not save render scale mode");
+    }
+    const RenderScaleMode scale_mode = NormalizeRenderScaleMode(normalized);
+    for (auto& [_, other] : ui_->streams) {
+      const float scale_factor =
+          (std::max)(1.0f, other.window->window().scale_factor());
+      other.window->set_display_scale_factor(scale_factor);
+      other.window->set_render_scale_mode(normalized);
+      other.presenter.SetRenderScaleMode(scale_mode);
+      for (auto& [__, display] : other.display_windows) {
+        const float display_scale =
+            (std::max)(1.0f, display.window->window().scale_factor());
+        display.window->set_display_scale_factor(display_scale);
+        display.window->set_render_scale_mode(normalized);
+        display.presenter.SetRenderScaleMode(scale_mode);
       }
     }
   });
@@ -9241,6 +9285,16 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
   stream->set_stats_rows(view.stats_model);
   stream->set_remote_app_windows(view.remote_app_model);
   stream->set_game_hud_style(config_center_->GetGameModeHudStyle());
+  const int initial_sharpness = config_center_->GetRenderSharpnessMode();
+  const int initial_scale_mode = config_center_->GetRenderScaleMode();
+  stream->set_render_sharpness_mode(initial_sharpness);
+  stream->set_render_scale_mode(initial_scale_mode);
+  stream->set_display_scale_factor(
+      (std::max)(1.0f, stream->window().scale_factor()));
+  view.presenter.SetRenderSharpnessMode(
+      NormalizeRenderSharpnessMode(initial_sharpness));
+  view.presenter.SetRenderScaleMode(
+      NormalizeRenderScaleMode(initial_scale_mode));
   stream->set_native_cursor_supported(kHasNativeStreamCursor);
   BindStreamCallbacks(view);
   {
@@ -9603,6 +9657,15 @@ void GuiApplication::BindDisplayWindowInput(StreamView& view, int slot) {
   ui_theme::Apply(window, config_center_->GetThemePreference());
   RegisterFontAwesome(window->window());
   window->set_show_display_tab(true);
+  const int initial_sharpness = config_center_->GetRenderSharpnessMode();
+  const int initial_scale_mode = config_center_->GetRenderScaleMode();
+  window->set_render_scale_mode(initial_scale_mode);
+  window->set_display_scale_factor(
+      (std::max)(1.0f, window->window().scale_factor()));
+  display.presenter.SetRenderSharpnessMode(
+      NormalizeRenderSharpnessMode(initial_sharpness));
+  display.presenter.SetRenderScaleMode(
+      NormalizeRenderScaleMode(initial_scale_mode));
   ui_localization::ApplyStreamWindowStrings(window, localization_language_index_);
   window->on_toggle_fullscreen([&display] {
     auto& native = display.window->window();
@@ -10211,6 +10274,12 @@ void GuiApplication::BindRemoteAppSubWindowInput(StreamView& view, int slot) {
   auto& window = sub.window;
   ui_theme::Apply(window, config_center_->GetThemePreference());
   RegisterFontAwesome(window->window());
+  window->set_render_scale_mode(ConfigCenter::kRenderScaleModeFit);
+  window->set_display_scale_factor(
+      (std::max)(1.0f, window->window().scale_factor()));
+  sub.presenter.SetRenderSharpnessMode(
+      NormalizeRenderSharpnessMode(config_center_->GetRenderSharpnessMode()));
+  sub.presenter.SetRenderScaleMode(RenderScaleMode::Fit);
   ui_localization::ApplyStreamWindowStrings(window, localization_language_index_);
   window->on_toggle_fullscreen([&sub] {
     auto& native = sub.window->window();
@@ -12534,7 +12603,18 @@ void GuiApplication::SyncStreamVideoFrame(
   }
 
   const auto result = view.presenter.Present(frame);
+  const float scale_factor =
+      (std::max)(1.0f, view.window->window().scale_factor());
+  if (view.window->get_display_scale_factor() != scale_factor) {
+    view.window->set_display_scale_factor(scale_factor);
+  }
   if (result.width > 0 && result.height > 0) {
+    if (view.window->get_remote_cursor_frame_width() != result.width) {
+      view.window->set_remote_cursor_frame_width(result.width);
+    }
+    if (view.window->get_remote_cursor_frame_height() != result.height) {
+      view.window->set_remote_cursor_frame_height(result.height);
+    }
     view.window
         ->set_stats_resolution(UiText(FormatResolution(result.width, result.height)));
   }
@@ -12554,6 +12634,11 @@ void GuiApplication::PresentPendingVideoFrame(std::optional<double> timer_latene
         latest = frame.latest;
       }
       const auto result = display.presenter.Present(latest);
+      const float display_scale =
+          (std::max)(1.0f, display.window->window().scale_factor());
+      if (display.window->get_display_scale_factor() != display_scale) {
+        display.window->set_display_scale_factor(display_scale);
+      }
       if (result.width > 0 && result.height > 0) {
         display.window->set_source_width(result.width);
         display.window->set_source_height(result.height);
@@ -15188,9 +15273,14 @@ std::optional<VideoPoint> GuiApplication::MapRemotePointer(
     const auto it = view->display_windows.find(ui_->input_display);
     if (it == view->display_windows.end()) return std::nullopt;
     const auto& window = it->second.window;
+    const float display_scale = (std::max)(1.0f, window->window().scale_factor());
+    if (window->get_display_scale_factor() != display_scale) {
+      window->set_display_scale_factor(display_scale);
+    }
     return MapVideoPoint(x, y, window->get_video_area_width(), window->get_video_area_height(),
                          window->get_source_width(), window->get_source_height(),
-                         window->window().scale_factor());
+                         display_scale,
+                         NormalizeRenderScaleMode(config_center_->GetRenderScaleMode()));
   }
   const auto width = gallery ? (*ui_->wall)->get_gallery_video_width()
                              : view->window->get_video_area_width();
