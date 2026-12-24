@@ -149,6 +149,38 @@ bool BuildAspectResolution(int src_w, int src_h, int64_t target_area,
   *out_h = unit_h * chosen_k;
   return (*out_w > 0 && *out_h > 0);
 }
+// Calibrate the 60 fps frame-rate admission reference for 1080p/1440p desktop
+// streams so inflated video_bitrate.cpp reference targets (24M/42M) never trap
+// well-provisioned 10-20+ Mbps P2P/LAN links at 30 fps, while keeping sub-720p
+// and 4K congestion curves intact.
+double AdmissionReferenceKbps60(int pixels, double recommended_kbps) {
+  constexpr int kHdPixels = 1280 * 720;
+  constexpr int kFhdPixels = 1920 * 1080;
+  constexpr int kQhdPixels = 2560 * 1440;
+  constexpr int kUhdPixels = 3840 * 2160;
+  constexpr double kHdRefKbps = 8000.0;
+  constexpr double kFhdRefKbps = 16500.0;
+  constexpr double kQhdRefKbps = 25000.0;
+  constexpr double kUhdRefKbps = 50000.0;
+  if (pixels <= kHdPixels || pixels >= kUhdPixels) {
+    return recommended_kbps;
+  }
+  double calibrated = recommended_kbps;
+  if (pixels <= kFhdPixels) {
+    const double weight = static_cast<double>(pixels - kHdPixels) /
+                          static_cast<double>(kFhdPixels - kHdPixels);
+    calibrated = kHdRefKbps + weight * (kFhdRefKbps - kHdRefKbps);
+  } else if (pixels <= kQhdPixels) {
+    const double weight = static_cast<double>(pixels - kFhdPixels) /
+                          static_cast<double>(kQhdPixels - kFhdPixels);
+    calibrated = kFhdRefKbps + weight * (kQhdRefKbps - kFhdRefKbps);
+  } else {
+    const double weight = static_cast<double>(pixels - kQhdPixels) /
+                          static_cast<double>(kUhdPixels - kQhdPixels);
+    calibrated = kQhdRefKbps + weight * (kUhdRefKbps - kQhdRefKbps);
+  }
+  return (std::min)(recommended_kbps, calibrated);
+}
 }  // namespace
 
 ResolutionAdapter::ResolutionAdapter(MiniRtcVideoQuality video_quality,
@@ -208,15 +240,16 @@ int ResolutionAdapter::FrameRateForBudget(int media_bps, int width, int height,
     return video_frame_rate_;
   }
   const int pixels = video_bitrate::EffectivePixels(video_quality_, width, height);
-  const double recommended_kbps =
-      video_bitrate::ScreenRates(pixels, 60).recommended_bps / 1000.0;
+  const double recommended_kbps = AdmissionReferenceKbps60(
+      pixels, video_bitrate::ScreenRates(pixels, 60).recommended_bps / 1000.0);
   const double fraction = IsHighDetailBalancedHevc() ? 1.0 : kStartRatio;
   const int floor = std::min(video_frame_rate_,
       video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced
           ? VideoAdaptationPolicy::kBalancedFrameRate : 5);
   // Small desktop changes can sustain up to 30 fps at low rates. Allow
-  // higher steps on faster links only with most of the motion budget in
-  // hand, so a scroll can fall back without a large burst.
+  // higher steps on healthy links whenever at least half of the calibrated
+  // motion budget is available, avoiding a 30 fps cliff after transient IDR
+  // bursts while still throttling truly congested/relay links smoothly.
   const int delta_fps = std::min(affordable_delta_fps, video_frame_rate_);
   int accepted = floor;
   for (int rung : {5, 8, 10, 12, 15, 20, 24, 30, 45, 60, 75, 90, 120, 144}) {
@@ -231,9 +264,11 @@ int ResolutionAdapter::FrameRateForBudget(int media_bps, int width, int height,
                            static_cast<double>(quality_ceiling_bps))
               : raw_threshold;
       const double required = threshold * (fps <= previous_fps ? 0.9 : 1.0);
+      const double delta_boost_floor = threshold * 0.5;
       if (media_bps < required &&
-          (fps > delta_fps || (fps > VideoAdaptationPolicy::kBalancedFrameRate &&
-                               media_bps < required * 2 / 3)))
+          (fps > delta_fps ||
+           (fps > VideoAdaptationPolicy::kBalancedFrameRate &&
+            media_bps < delta_boost_floor)))
         break;
       accepted = fps;
     }

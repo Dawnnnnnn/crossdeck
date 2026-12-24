@@ -22,26 +22,28 @@ struct AmfScreenRateControl {
   bool enforce_hrd = false;
 };
 
-// Keep interactive desktop bursts bounded to ~1.5 frame periods (at least
-// 200 kb so low-bitrate keyframes remain viable without starving deltas).
+// Keep interactive desktop bursts bounded to ~2 frame periods (at least
+// 200 kb so low-bitrate keyframes remain viable without starving deltas, while
+// giving 1080p/2K text scrolls enough headroom to stay sharp without adding
+// frame buffering latency).
 inline int64_t ComputeAmfScreenVbvBits(int target_bitrate_bps, int frame_rate) {
   if (target_bitrate_bps <= 0) return 200'000;
   const int clamped_fps = std::clamp(frame_rate, 15, 240);
   return std::max<int64_t>(
-      200'000, (static_cast<int64_t>(target_bitrate_bps) * 3) /
-                   (2 * clamped_fps));
+      200'000, (static_cast<int64_t>(target_bitrate_bps) * 2) / clamped_fps);
 }
 
-// Bound single Access Unit peaks to ~2 frame periods (with a 400 kb floor so
-// keyframes at modest bitrates retain legible text, and a 2 Mb hard ceiling so
-// high-motion P-frames do not blast multi-hundred-KB spikes into the pacer).
+// Bound single Access Unit peaks to ~3 frame periods (with a 500 kb floor so
+// keyframes and window transitions retain sharp 1080p text, and a 2.5 Mb hard
+// ceiling so high-motion P-frames do not blast multi-hundred-KB spikes into
+// the pacer).
 inline int64_t ComputeAmfScreenMaxAuBits(int target_bitrate_bps,
                                          int frame_rate) {
-  if (target_bitrate_bps <= 0) return 400'000;
+  if (target_bitrate_bps <= 0) return 500'000;
   const int clamped_fps = std::clamp(frame_rate, 15, 240);
-  const int64_t two_frames_bits =
-      (static_cast<int64_t>(target_bitrate_bps) * 2) / clamped_fps;
-  return std::clamp<int64_t>(two_frames_bits, 400'000, 2'000'000);
+  const int64_t three_frames_bits =
+      (static_cast<int64_t>(target_bitrate_bps) * 3) / clamped_fps;
+  return std::clamp<int64_t>(three_frames_bits, 500'000, 2'500'000);
 }
 
 // Computes the per-frame CTB (64x64 for HEVC) or MB (16x16 for H.264) count

@@ -208,6 +208,28 @@ bool IsFormatFullRange(CMVideoFormatDescriptionRef desc) {
   return value == kCFBooleanTrue;
 }
 
+MiniRtcColorMatrix ResolveFormatColorMatrix(CMVideoFormatDescriptionRef desc) {
+  if (!desc) return static_cast<MiniRtcColorMatrix>(MiniRtcColorMatrixBt601);
+  CFPropertyListRef matrix = CMFormatDescriptionGetExtension(
+      desc, kCMFormatDescriptionExtension_YCbCrMatrix);
+  if (matrix) {
+    if (CFEqual(matrix, CFSTR("ITU_R_2020"))) {
+      return static_cast<MiniRtcColorMatrix>(MiniRtcColorMatrixBt2020);
+    }
+    if (CFEqual(matrix, kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2)) {
+      return static_cast<MiniRtcColorMatrix>(MiniRtcColorMatrixBt709);
+    }
+    if (CFEqual(matrix, kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4)) {
+      return static_cast<MiniRtcColorMatrix>(MiniRtcColorMatrixBt601);
+    }
+  }
+  const CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(desc);
+  if (dims.width >= 1280 || dims.height >= 720) {
+    return static_cast<MiniRtcColorMatrix>(MiniRtcColorMatrixBt709);
+  }
+  return static_cast<MiniRtcColorMatrix>(MiniRtcColorMatrixBt601);
+}
+
 OSStatus TryCreateDecompressionSession(CMVideoFormatDescriptionRef format_desc,
                                        OSType pixel_format,
                                        [[maybe_unused]] bool require_hardware,
@@ -826,22 +848,28 @@ bool VideoToolboxDecoder::Impl::UpdateH26xFormat(const PictureParameterSets& set
       (parsed_hevc_sps && sps_info.video_signal_type_present)
           ? sps_info.video_full_range_flag
           : IsFormatFullRange(candidate);
-  const VideoColorInfo next_color =
-      parsed_hevc_sps
-          ? VideoColorInfo::FromH273(
-                next_full_range,
-                sps_info.colour_description_present ? sps_info.colour_primaries : 2u,
-                sps_info.colour_description_present ? sps_info.transfer_characteristics : 2u,
-                sps_info.colour_description_present ? sps_info.matrix_coeffs : 2u,
-                next_is_10bit)
-          : VideoColorInfo{
-                static_cast<MiniRtcColorMatrix>(MiniRtcColorMatrixBt601),
-                static_cast<MiniRtcColorRange>(next_full_range
-                                                   ? MiniRtcColorRangeFull
-                                                   : MiniRtcColorRangeLimited),
-                static_cast<MiniRtcColorTransfer>(MiniRtcColorTransferSdr),
-                static_cast<MiniRtcVideoBitDepth>(MiniRtcVideoBitDepth8),
-                {0, 0, 0, 0, false}};
+  VideoColorInfo next_color{};
+  if (parsed_hevc_sps) {
+    next_color = VideoColorInfo::FromH273(
+        next_full_range,
+        sps_info.colour_description_present ? sps_info.colour_primaries : 2u,
+        sps_info.colour_description_present ? sps_info.transfer_characteristics : 2u,
+        sps_info.colour_description_present ? sps_info.matrix_coeffs : 2u,
+        next_is_10bit);
+    if ((!sps_info.colour_description_present || sps_info.matrix_coeffs == 2u) &&
+        !next_color.IsBt2020()) {
+      next_color.matrix = ResolveFormatColorMatrix(candidate);
+    }
+  } else {
+    next_color = VideoColorInfo{
+        ResolveFormatColorMatrix(candidate),
+        static_cast<MiniRtcColorRange>(next_full_range
+                                           ? MiniRtcColorRangeFull
+                                           : MiniRtcColorRangeLimited),
+        static_cast<MiniRtcColorTransfer>(MiniRtcColorTransferSdr),
+        static_cast<MiniRtcVideoBitDepth>(MiniRtcVideoBitDepth8),
+        {0, 0, 0, 0, false}};
+  }
   const bool format_mode_changed =
       next_is_444 != stream_is_444_.load(std::memory_order_relaxed) ||
       next_is_10bit != stream_is_10bit_.load(std::memory_order_relaxed) ||
@@ -910,7 +938,7 @@ bool VideoToolboxDecoder::Impl::CreateSession() {
           kCVPixelFormatType_32BGRA,
       };
     }
-  } else if (!av1_ && stream_full_range_) {
+  } else if (stream_full_range_) {
     candidate_formats = {
         kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
         kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,

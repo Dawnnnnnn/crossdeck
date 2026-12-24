@@ -23,8 +23,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
+#include <sstream>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -1274,32 +1278,97 @@ bool TestNvencDesktopSharpnessAndRatePolicy() {
                  "non-single-pass H.264 must preserve AQ strength=8 and temporal AQ");
   }
 
-  // 3. Resolution-tiered maxQP.qpIntra: < 4K uses balanced 42/42 caps;
-  //    4K and above retain 44/45 burst protection.
+  // 3. Resolution-tiered & preference-aware maxQP.qpIntra and motion delta QP:
+  //    Balanced / MaintainFrameRate keep 42/42 (< 4K) and motion QP 46;
+  //    MaintainResolution tightens to qpIntra=33 and motion QP=35 at healthy
+  //    bitrates (>= 4 Mbps) for crisp 1080p/2K text, while smoothly relaxing
+  //    back to 42/46 at low bitrates (<= 1.5 Mbps) and preserving 44/45 at 4K+.
   ok &= Expect(ComputeDesktopMaxIntraQp(NvencDesktopCodec::kH264, 1920, 1080) == 42u &&
                    ComputeDesktopMaxIntraQp(NvencDesktopCodec::kH265, 1920, 1080) == 42u,
-               "1080p desktop must use 42/42 maxQP.qpIntra");
+               "default/Balanced 1080p desktop must use 42/42 maxQP.qpIntra");
   ok &= Expect(ComputeDesktopMaxIntraQp(NvencDesktopCodec::kH264, 2560, 1440) == 42u &&
                    ComputeDesktopMaxIntraQp(NvencDesktopCodec::kH265, 2560, 1440) == 42u,
-               "1440p desktop must use 42/42 maxQP.qpIntra");
+               "default/Balanced 1440p desktop must use 42/42 maxQP.qpIntra");
   ok &= Expect(ComputeDesktopMaxIntraQp(NvencDesktopCodec::kH264, 3440, 1440) == 42u &&
                    ComputeDesktopMaxIntraQp(NvencDesktopCodec::kH265, 3440, 1440) == 42u,
-               "ultrawide 1440p (< 4K pixels) must use 42/42 maxQP.qpIntra");
-  ok &= Expect(ComputeDesktopMaxIntraQp(NvencDesktopCodec::kH264, 3840, 2160) == 44u &&
-                   ComputeDesktopMaxIntraQp(NvencDesktopCodec::kH265, 3840, 2160) == 45u,
-               "4K desktop must retain 44/45 maxQP.qpIntra");
+               "default/Balanced ultrawide 1440p (< 4K pixels) must use 42/42 maxQP.qpIntra");
+  ok &= Expect(
+      ComputeDesktopMaxIntraQp(
+          NvencDesktopCodec::kH264, 1920, 1080,
+          MiniRtcVideoDegradationPreferenceMaintainResolution, 10'000'000u) == 33u &&
+          ComputeDesktopMaxIntraQp(
+              NvencDesktopCodec::kH265, 1920, 1080,
+              MiniRtcVideoDegradationPreferenceMaintainResolution, 4'000'000u) == 33u &&
+          ComputeDesktopMaxIntraQp(
+              NvencDesktopCodec::kH265, 2560, 1440,
+              MiniRtcVideoDegradationPreferenceMaintainResolution, 20'000'000u) == 33u,
+      "MaintainResolution < 4K at >= 4 Mbps must tighten maxQP.qpIntra to 33");
+  {
+    const uint32_t intra_1_5m = ComputeDesktopMaxIntraQp(
+        NvencDesktopCodec::kH265, 1920, 1080,
+        MiniRtcVideoDegradationPreferenceMaintainResolution, 1'500'000u);
+    const uint32_t intra_2_5m = ComputeDesktopMaxIntraQp(
+        NvencDesktopCodec::kH265, 1920, 1080,
+        MiniRtcVideoDegradationPreferenceMaintainResolution, 2'500'000u);
+    const uint32_t intra_3m = ComputeDesktopMaxIntraQp(
+        NvencDesktopCodec::kH265, 1920, 1080,
+        MiniRtcVideoDegradationPreferenceMaintainResolution, 3'000'000u);
+    ok &= Expect(intra_1_5m == 42u && intra_2_5m > 33u && intra_2_5m < 42u &&
+                     intra_3m > 33u && intra_3m < intra_2_5m,
+                 "MaintainResolution maxQP.qpIntra must smoothly relax between 4 Mbps and 1.5 Mbps");
+  }
+  ok &= Expect(ComputeDesktopMaxIntraQp(
+                   NvencDesktopCodec::kH264, 3840, 2160,
+                   MiniRtcVideoDegradationPreferenceMaintainResolution, 20'000'000u) == 44u &&
+                   ComputeDesktopMaxIntraQp(
+                       NvencDesktopCodec::kH265, 3840, 2160,
+                       MiniRtcVideoDegradationPreferenceMaintainResolution, 20'000'000u) == 45u,
+               "4K desktop must retain 44/45 maxQP.qpIntra burst protection");
   ok &= Expect(ComputeDesktopMaxIntraQp(NvencDesktopCodec::kH264, 2160, 3840) == 44u &&
                    ComputeDesktopMaxIntraQp(NvencDesktopCodec::kH265, 5120, 2880) == 45u,
                "portrait 4K and 5K desktop must retain 44/45 maxQP.qpIntra");
 
-  // 4. Desktop VBV curve boundaries: tight 1.5-frame budget, 200 kb (25 KB)
-  //    floor, bitrate/6 ceiling.
-  ok &= Expect(ComputeDesktopVbvBits(500'000u, 60u) == 500'000u / 6u,
+  {
+    const uint32_t motion_20m = ComputeDesktopMotionDeltaQp(
+        MiniRtcVideoDegradationPreferenceMaintainResolution, 20'000'000u);
+    const uint32_t motion_4m = ComputeDesktopMotionDeltaQp(
+        MiniRtcVideoDegradationPreferenceMaintainResolution, 4'000'000u);
+    const uint32_t motion_3m = ComputeDesktopMotionDeltaQp(
+        MiniRtcVideoDegradationPreferenceMaintainResolution, 3'000'000u);
+    const uint32_t motion_2_5m = ComputeDesktopMotionDeltaQp(
+        MiniRtcVideoDegradationPreferenceMaintainResolution, 2'500'000u);
+    const uint32_t motion_1_5m = ComputeDesktopMotionDeltaQp(
+        MiniRtcVideoDegradationPreferenceMaintainResolution, 1'500'000u);
+    const uint32_t motion_balanced = ComputeDesktopMotionDeltaQp(
+        MiniRtcVideoDegradationPreferenceBalanced, 20'000'000u);
+    ok &= Expect(motion_20m == 35u && motion_4m == 35u &&
+                     motion_3m > 35u && motion_3m < motion_2_5m &&
+                     motion_2_5m < 46u && motion_1_5m == 46u &&
+                     motion_balanced == 46u,
+                 "MaintainResolution motion delta QP must tighten to 35 at >= 4 Mbps and smoothly relax to 46 at <= 1.5 Mbps");
+  }
+
+  // 4. Desktop VBV curve boundaries: 1.5-frame default budget vs 2.5-frame
+  //    MaintainResolution budget, 200 kb (25 KB) floor, bitrate/6 ceiling.
+  ok &= Expect(ComputeDesktopVbvBits(500'000u, 60u) == 500'000u / 6u &&
+                   ComputeDesktopVbvBits(
+                       500'000u, 60u,
+                       MiniRtcVideoDegradationPreferenceMaintainResolution) ==
+                       500'000u / 6u,
                "500 kbps @ 60 fps VBV must cap at bitrate / 6");
-  ok &= Expect(ComputeDesktopVbvBits(2'500'000u, 60u) == 200'000u,
+  ok &= Expect(ComputeDesktopVbvBits(2'500'000u, 60u) == 200'000u &&
+                   ComputeDesktopVbvBits(
+                       2'500'000u, 60u,
+                       MiniRtcVideoDegradationPreferenceMaintainResolution) ==
+                       200'000u,
                "2.5 Mbps @ 60 fps VBV must use 200 kb (25 KB) floor");
   ok &= Expect(ComputeDesktopVbvBits(20'000'000u, 60u) == 500'000u,
-               "20 Mbps @ 60 fps VBV must allocate 1.5-frame budget (500,000 bits)");
+               "20 Mbps @ 60 fps Balanced VBV must allocate 1.5-frame budget (500,000 bits)");
+  ok &= Expect(ComputeDesktopVbvBits(
+                   20'000'000u, 60u,
+                   MiniRtcVideoDegradationPreferenceMaintainResolution) ==
+                   833'333u,
+               "20 Mbps @ 60 fps MaintainResolution VBV must allocate 2.5-frame budget (833,333 bits)");
   ok &= Expect(ComputeDesktopVbvBits(20'000'000u, 10u) ==
                    ComputeDesktopVbvBits(20'000'000u, 15u),
                "low fps VBV must clamp fps floor at 15");
@@ -1309,39 +1378,42 @@ bool TestNvencDesktopSharpnessAndRatePolicy() {
   ok &= Expect(ComputeDesktopVbvBits(0u, 60u) == 1u,
                "zero bitrate VBV must safely clamp to 1 bit");
 
-  // 5. H.265 sparse interaction (65-599 ms): must NEVER reduce target_fps or
-  //    tighten QP (avoids frequent NVENC Reconfigure flushes and burst spikes).
+  // 5. H.265 sparse interaction (65-199 ms): must NEVER reduce target_fps or
+  //    tighten QP below motion_qp (avoids frequent NVENC Reconfigure flushes).
   {
     NvidiaDesktopDetailState state;
     NvidiaDesktopDetailInput input;
     input.codec = NvencDesktopCodec::kH265;
     input.degradation_preference =
         MiniRtcVideoDegradationPreferenceMaintainResolution;
-    input.average_bitrate_bps = 2'500'000u;
+    input.average_bitrate_bps = 10'000'000u;
     input.admission_fps = 60u;
-    input.current_max_delta_qp = kDesktopMotionDeltaQp;
+    const uint32_t expected_motion_qp = ComputeDesktopMotionDeltaQp(
+        input.degradation_preference, input.average_bitrate_bps);
+    input.current_max_delta_qp = expected_motion_qp;
     input.has_last_packet = true;
     input.last_packet_bytes = 8'000u;
-    input.last_packet_qp = 40u;
+    input.last_packet_qp = 34u;
 
     int64_t now_ms = 1000;
     input.now_ms = now_ms;
     auto init_dec = EvaluateDesktopDetail(input, state);
     ok &= Expect(init_dec.target_fps == 60u &&
-                     init_dec.max_delta_qp == kDesktopMotionDeltaQp,
-                 "H.265 first frame must keep admission fps and motion delta QP");
+                     init_dec.max_delta_qp == expected_motion_qp &&
+                     expected_motion_qp == 35u,
+                 "H.265 first frame in MaintainResolution >= 4 Mbps must keep 60 fps and motion QP 35");
 
-    const int64_t sparse_intervals_ms[] = {65, 100, 180, 400, 599};
+    const int64_t sparse_intervals_ms[] = {65, 100, 150, 199};
     for (int64_t dt_ms : sparse_intervals_ms) {
       now_ms += dt_ms;
       input.now_ms = now_ms;
       ok &= Expect(!ShouldSampleDesktopIdleSignature(
                        state, now_ms, false, input.average_bitrate_bps, true),
-                   "H.265 interval < 600 ms must not sample idle signature");
+                   "H.265 interval < 200 ms must not sample idle signature");
       auto dec = EvaluateDesktopDetail(input, state);
       ok &= Expect(dec.target_fps == 60u &&
-                       dec.max_delta_qp == kDesktopMotionDeltaQp,
-                   "H.265 65-599 ms sparse interaction must never reconfigure fps or QP");
+                       dec.max_delta_qp == expected_motion_qp,
+                   "H.265 65-199 ms sparse interaction must never reconfigure fps or QP");
     }
   }
 
@@ -1354,7 +1426,9 @@ bool TestNvencDesktopSharpnessAndRatePolicy() {
         MiniRtcVideoDegradationPreferenceMaintainResolution;
     input.average_bitrate_bps = 2'500'000u;
     input.admission_fps = 60u;
-    input.current_max_delta_qp = kDesktopMotionDeltaQp;
+    const uint32_t motion_qp_2_5m = ComputeDesktopMotionDeltaQp(
+        input.degradation_preference, input.average_bitrate_bps);
+    input.current_max_delta_qp = motion_qp_2_5m;
     input.has_last_packet = true;
     input.last_packet_bytes = 12'000u;
     input.last_packet_qp = 34u;
@@ -1363,13 +1437,13 @@ bool TestNvencDesktopSharpnessAndRatePolicy() {
     input.now_ms = 1000;
     auto init_dec = EvaluateDesktopDetail(input, state);
     ok &= Expect(init_dec.target_fps == 60u &&
-                     init_dec.max_delta_qp == kDesktopMotionDeltaQp,
-                 "H.264 first frame must keep admission fps and motion delta QP");
+                     init_dec.max_delta_qp == motion_qp_2_5m,
+                 "H.264 first frame must keep admission fps and bitrate-adapted motion delta QP");
 
     // 64 ms interval stays in normal motion budget.
     input.now_ms = 1064;
     auto d64 = EvaluateDesktopDetail(input, state);
-    ok &= Expect(d64.target_fps == 60u && d64.max_delta_qp == kDesktopMotionDeltaQp,
+    ok &= Expect(d64.target_fps == 60u && d64.max_delta_qp == motion_qp_2_5m,
                  "H.264 64 ms interval must stay at motion fps and QP");
 
     // 65 ms interval with QP >= 34 and bytes <= bitrate / (8 * 15) tightens to 15 fps, QP 36.
@@ -1394,29 +1468,40 @@ bool TestNvencDesktopSharpnessAndRatePolicy() {
     input.last_packet_qp = 33u;
     auto d_sharp = EvaluateDesktopDetail(input, state);
     ok &= Expect(d_sharp.target_fps == 10u &&
-                     d_sharp.max_delta_qp == kDesktopMotionDeltaQp,
+                     d_sharp.max_delta_qp == motion_qp_2_5m,
                  "H.264 low-freq scroll with QP < 34 must release QP cap");
 
-    // Exceeding single-frame budget also leaves QP uncapped.
+    // Exceeding single-frame budget also leaves QP at motion_qp.
     input.now_ms = 1429;  // +100 ms
     input.last_packet_bytes = 35'000u;  // > 31,250
     input.last_packet_qp = 42u;
     auto d_over = EvaluateDesktopDetail(input, state);
     ok &= Expect(d_over.target_fps == 10u &&
-                     d_over.max_delta_qp == kDesktopMotionDeltaQp,
+                     d_over.max_delta_qp == motion_qp_2_5m,
                  "H.264 low-freq scroll exceeding frame budget must not tighten QP");
+
+    // At 10 Mbps (motion QP already 35 < 36), low-freq scroll must not relax QP to 36.
+    input.average_bitrate_bps = 10'000'000u;
+    input.now_ms = 1529;  // +100 ms
+    input.last_packet_bytes = 10'000u;
+    input.last_packet_qp = 35u;
+    auto d_high = EvaluateDesktopDetail(input, state);
+    ok &= Expect(d_high.target_fps == 10u && d_high.max_delta_qp == 35u,
+                 "H.264 low-freq scroll at >= 4 Mbps must stay at sharp QP 35");
   }
 
-  // 7. Static screen refinement at >= 600 ms: H.265 keeps admission fps and
-  //    gently converges 46 -> 44 -> ... -> 30 in fixed -2 steps on D3D11 even
-  //    while DXGI texture pool slots rotate, and reverts immediately on motion.
+  // 7. Fast static screen refinement at >= 200 ms: H.265 keeps admission fps
+  //    and converges 35 -> 31 -> 27 -> 23 -> 19 (<= 1s) -> 18 in -4 steps on
+  //    D3D11 even while DXGI texture pool slots rotate, and reverts immediately
+  //    on motion so 1.5s idle-resume protection is never impaired.
   {
     NvidiaDesktopDetailState state;
-    uint32_t current_qp = kDesktopMotionDeltaQp;
+    uint32_t current_qp = kDesktopMotionDeltaQpMaintainResolution;
     int64_t now_ms = 10'000;
 
     auto step_d3d11 = [&](int64_t dt_ms, uint64_t owner_slot, size_t prev_bytes,
                           std::optional<uint32_t> prev_qp,
+                          uint32_t bitrate_bps = 10'000'000u,
                           bool key_frame = false) {
       now_ms += dt_ms;
       NvidiaDesktopDetailInput in;
@@ -1425,7 +1510,7 @@ bool TestNvencDesktopSharpnessAndRatePolicy() {
           MiniRtcVideoDegradationPreferenceMaintainResolution;
       in.now_ms = now_ms;
       in.key_frame = key_frame;
-      in.average_bitrate_bps = 2'500'000u;
+      in.average_bitrate_bps = bitrate_bps;
       in.admission_fps = 60u;
       in.current_max_delta_qp = current_qp;
       in.has_last_packet = true;
@@ -1442,49 +1527,58 @@ bool TestNvencDesktopSharpnessAndRatePolicy() {
       return dec;
     };
 
-    // Motion frames at 60 fps and 599 ms pause do not enter static refinement.
-    ok &= Expect(step_d3d11(0, 0x1001, 20'000, 32).max_delta_qp == 46u,
-                 "initial D3D11 frame must stay at kMotionDeltaQp");
-    ok &= Expect(step_d3d11(16, 0x1002, 20'000, 32).max_delta_qp == 46u,
-                 "60 fps motion frame must stay at kMotionDeltaQp");
-    auto pause_599 = step_d3d11(599, 0x1003, 8'000, 40);
-    ok &= Expect(pause_599.target_fps == 60u && pause_599.max_delta_qp == 46u,
-                 "599 ms pause must not arm idle refinement or drop fps");
+    // Motion frames at 60 fps and 199 ms pause do not enter static refinement.
+    ok &= Expect(step_d3d11(0, 0x1001, 20'000, 32).max_delta_qp == 35u,
+                 "initial D3D11 MaintainResolution frame at 10M must stay at QP 35");
+    ok &= Expect(step_d3d11(16, 0x1002, 20'000, 32).max_delta_qp == 35u,
+                 "60 fps motion frame must stay at QP 35");
+    auto pause_199 = step_d3d11(199, 0x1003, 8'000, 34);
+    ok &= Expect(pause_199.target_fps == 60u && pause_199.max_delta_qp == 35u,
+                 "199 ms pause must not arm idle refinement or drop fps");
 
-    // First >= 600 ms idle frame arms idle tracking while keeping fps=60, QP=46.
-    auto first_idle = step_d3d11(600, 0x1003, 10'000, 38);
-    ok &= Expect(first_idle.target_fps == 60u && first_idle.max_delta_qp == 46u,
-                 "first 600 ms idle frame arms refinement while keeping H.265 at 60 fps and QP 46");
+    // First >= 200 ms idle frame arms idle tracking while keeping fps=60, QP=35.
+    const int64_t static_start_ms = now_ms;
+    auto first_idle = step_d3d11(200, 0x1003, 10'000, 34);
+    ok &= Expect(first_idle.target_fps == 60u && first_idle.max_delta_qp == 35u,
+                 "first 200 ms idle frame arms refinement while keeping H.265 at 60 fps and QP 35");
 
-    // Consecutive >= 600 ms idle frames with rotating DXGI slots (0x1001..0x1003)
-    // and small packets (<= 2.5M / 160 = 15,625 B) gently converge 46 -> 26 in -2 steps.
-    const uint32_t expected_qps[] = {44u, 42u, 40u, 38u, 36u, 34u,
-                                     32u, 30u, 28u, 26u, 26u};
+    // Consecutive >= 200 ms idle frames with rotating DXGI slots (0x1001..0x1003)
+    // rapidly converge 35 -> 31 -> 27 -> 23 -> 19 (at +1000ms) -> 18 -> 18.
+    const uint32_t expected_qps[] = {31u, 27u, 23u, 19u, 18u, 18u};
     for (size_t i = 0; i < sizeof(expected_qps) / sizeof(expected_qps[0]); ++i) {
       const uint64_t rotating_slot = 0x1001u + (i % 3u);
-      auto dec = step_d3d11(600, rotating_slot, 8'000u, current_qp);
+      auto dec = step_d3d11(200, rotating_slot, 8'000u, current_qp);
       ok &= Expect(dec.target_fps == 60u && dec.max_delta_qp == expected_qps[i],
-                   "H.265 D3D11 rotating slots at 600 ms must gently refine QP 46 -> 26 without lowering fps");
+                   "H.265 D3D11 rotating slots at 200 ms must rapidly refine QP 35 -> 18 in -4 steps");
+      if (i == 3) {
+        ok &= Expect(now_ms - static_start_ms <= 1000 && dec.max_delta_qp <= 19u,
+                     "1080p static text must converge to near-lossless (<= QP 19) within 1 second");
+      }
     }
 
-    // Resume motion (< 600 ms): immediately resets back to 60 fps and kMotionDeltaQp (46).
-    auto resume_motion = step_d3d11(16, 0x1002, 4'000u, 26u);
+    // Resume motion (< 200 ms): immediately resets back to 60 fps and motion QP (35).
+    auto resume_motion = step_d3d11(16, 0x1002, 4'000u, 18u);
     ok &= Expect(resume_motion.target_fps == 60u &&
-                     resume_motion.max_delta_qp == kDesktopMotionDeltaQp,
-                 "resuming 60 fps motion must immediately revert to kMotionDeltaQp (46)");
+                     resume_motion.max_delta_qp ==
+                         kDesktopMotionDeltaQpMaintainResolution,
+                 "resuming 60 fps motion must immediately revert to MaintainResolution motion QP (35)");
 
     // D3D11 large packet (> bitrate / (8 * 20)) with rotating slot must NOT enter static refinement.
-    auto idle_arm = step_d3d11(650, 0x2001, 10'000u, 38u);
-    ok &= Expect(idle_arm.target_fps == 60u && idle_arm.max_delta_qp == 46u,
-                 "re-arm idle state at 650 ms");
-    auto scene_change = step_d3d11(650, 0x2002, 18'000u, 38u);  // > 15,625 B
-    ok &= Expect(scene_change.target_fps == 60u && scene_change.max_delta_qp == 46u,
+    auto idle_arm = step_d3d11(220, 0x2001, 10'000u, 34u, 2'500'000u);
+    const uint32_t motion_qp_2_5m = ComputeDesktopMotionDeltaQp(
+        MiniRtcVideoDegradationPreferenceMaintainResolution, 2'500'000u);
+    ok &= Expect(idle_arm.target_fps == 60u &&
+                     idle_arm.max_delta_qp == motion_qp_2_5m,
+                 "re-arm idle state at 220 ms");
+    auto scene_change = step_d3d11(220, 0x2002, 18'000u, 38u, 2'500'000u);  // > 15,625 B
+    ok &= Expect(scene_change.target_fps == 60u &&
+                     scene_change.max_delta_qp == motion_qp_2_5m,
                  "D3D11 rotating slot with large packet must veto static refinement");
   }
 
   // 8. Non-MaintainResolution static refinement floors at 34, CPU frames
   //    strictly enforce hash verification, oversized packets hold QP, and
-  //    H.264 static refinement also converges to 30 in MaintainResolution.
+  //    H.264 static refinement converges to 18 in MaintainResolution.
   {
     NvidiaDesktopDetailState state;
     uint32_t current_qp = kDesktopMotionDeltaQp;
@@ -1492,13 +1586,14 @@ bool TestNvencDesktopSharpnessAndRatePolicy() {
 
     auto step_cpu = [&](NvencDesktopCodec codec, int64_t dt_ms,
                         uint64_t cpu_hash, size_t prev_bytes,
-                        MiniRtcVideoDegradationPreference pref) {
+                        MiniRtcVideoDegradationPreference pref,
+                        uint32_t bitrate_bps = 2'500'000u) {
       now_ms += dt_ms;
       NvidiaDesktopDetailInput in;
       in.codec = codec;
       in.degradation_preference = pref;
       in.now_ms = now_ms;
-      in.average_bitrate_bps = 2'500'000u;
+      in.average_bitrate_bps = bitrate_bps;
       in.admission_fps = 60u;
       in.current_max_delta_qp = current_qp;
       in.has_last_packet = true;
@@ -1513,47 +1608,48 @@ bool TestNvencDesktopSharpnessAndRatePolicy() {
 
     step_cpu(NvencDesktopCodec::kH265, 0, 0xAAAA, 10'000u,
              MiniRtcVideoDegradationPreferenceBalanced);
-    step_cpu(NvencDesktopCodec::kH265, 650, 0xAAAA, 5'000u,
+    step_cpu(NvencDesktopCodec::kH265, 220, 0xAAAA, 5'000u,
              MiniRtcVideoDegradationPreferenceBalanced);
-    // Changing CPU hash vetoes static refinement even with tiny packet and >= 600 ms gap.
-    auto vetoed = step_cpu(NvencDesktopCodec::kH265, 650, 0xBBBB, 2'000u,
+    // Changing CPU hash vetoes static refinement even with tiny packet and >= 200 ms gap.
+    auto vetoed = step_cpu(NvencDesktopCodec::kH265, 220, 0xBBBB, 2'000u,
                            MiniRtcVideoDegradationPreferenceBalanced);
     ok &= Expect(vetoed.target_fps == 60u &&
                      vetoed.max_delta_qp == kDesktopMotionDeltaQp,
                  "CPU frame hash change must veto static refinement");
 
-    // Matching CPU hash in Balanced mode converges 46 -> 44 -> 42 -> 40 -> 38 -> 36 -> 34 -> 34.
-    const uint32_t balanced_qps[] = {44u, 42u, 40u, 38u, 36u, 34u, 34u};
+    // Matching CPU hash in Balanced mode converges 46 -> 42 -> 38 -> 34 -> 34.
+    const uint32_t balanced_qps[] = {42u, 38u, 34u, 34u};
     for (uint32_t expected : balanced_qps) {
-      auto dec = step_cpu(NvencDesktopCodec::kH265, 650, 0xBBBB, 5'000u,
+      auto dec = step_cpu(NvencDesktopCodec::kH265, 220, 0xBBBB, 5'000u,
                           MiniRtcVideoDegradationPreferenceBalanced);
       ok &= Expect(dec.target_fps == 60u && dec.max_delta_qp == expected,
-                   "Balanced mode static refinement must gently converge to floor QP 34");
+                   "Balanced mode static refinement must converge to floor QP 34 in -4 steps");
     }
 
     // Packet larger than bitrate / (8 * 15) holds current QP without stepping down.
     current_qp = 38u;
-    auto hold = step_cpu(NvencDesktopCodec::kH265, 650, 0xBBBB, 22'000u,
+    auto hold = step_cpu(NvencDesktopCodec::kH265, 220, 0xBBBB, 22'000u,
                          MiniRtcVideoDegradationPreferenceBalanced);
     ok &= Expect(hold.max_delta_qp == 38u,
                  "oversized refinement packet must hold current QP without stepping down");
 
-    // H.264 static refinement in MaintainResolution also converges to QP 26.
+    // H.264 static refinement in MaintainResolution at 10 Mbps converges 35 -> 18.
     state.Reset();
-    current_qp = kDesktopMotionDeltaQp;
+    current_qp = kDesktopMotionDeltaQpMaintainResolution;
     step_cpu(NvencDesktopCodec::kH264, 0, 0xCCCC, 8'000u,
-             MiniRtcVideoDegradationPreferenceMaintainResolution);
-    auto h264_arm = step_cpu(NvencDesktopCodec::kH264, 650, 0xCCCC, 8'000u,
-                             MiniRtcVideoDegradationPreferenceMaintainResolution);
-    ok &= Expect(h264_arm.target_fps == 10u && h264_arm.max_delta_qp == 46u,
-                 "H.264 first 650 ms static frame arms idle refinement at 10 fps");
-    const uint32_t h264_qps[] = {44u, 42u, 40u, 38u, 36u, 34u,
-                                 32u, 30u, 28u, 26u, 26u};
+             MiniRtcVideoDegradationPreferenceMaintainResolution, 10'000'000u);
+    auto h264_arm = step_cpu(
+        NvencDesktopCodec::kH264, 220, 0xCCCC, 8'000u,
+        MiniRtcVideoDegradationPreferenceMaintainResolution, 10'000'000u);
+    ok &= Expect(h264_arm.target_fps == 10u && h264_arm.max_delta_qp == 35u,
+                 "H.264 first 220 ms static frame arms idle refinement at 10 fps and QP 35");
+    const uint32_t h264_qps[] = {31u, 27u, 23u, 19u, 18u, 18u};
     for (uint32_t expected : h264_qps) {
-      auto dec = step_cpu(NvencDesktopCodec::kH264, 650, 0xCCCC, 8'000u,
-                          MiniRtcVideoDegradationPreferenceMaintainResolution);
+      auto dec = step_cpu(
+          NvencDesktopCodec::kH264, 220, 0xCCCC, 8'000u,
+          MiniRtcVideoDegradationPreferenceMaintainResolution, 10'000'000u);
       ok &= Expect(dec.target_fps == 10u && dec.max_delta_qp == expected,
-                   "H.264 static refinement in MaintainResolution must gently converge to QP 26");
+                   "H.264 static refinement in MaintainResolution must rapidly converge to QP 18");
     }
   }
 
@@ -2121,20 +2217,20 @@ bool TestFrameRateForBudgetQualityDecouplingAndCongestion() {
     const int qhd_3m = qhd120.FrameRateForBudget(3'000'000, 2560, 1440, 120);
     const int qhd_8m = qhd120.FrameRateForBudget(8'000'000, 2560, 1440, 120);
     const int qhd_20m = qhd120.FrameRateForBudget(20'000'000, 2560, 1440, 120);
-    ok &= Expect(qhd_240k == 5 && qhd_1_5m == 5 && qhd_3m == 5 &&
-                     qhd_8m == 20 && qhd_20m == 120,
-                 "1440p@120fps High must degrade at 240k/1.5M/3M/8M and hit 120 fps at 20M");
+    ok &= Expect(qhd_240k == 5 && qhd_1_5m == 5 && qhd_3m == 12 &&
+                     qhd_8m == 30 && qhd_20m == 120,
+                 "1440p@120fps High must degrade smoothly on congestion and hit 120 fps at 20M");
 
     // 1080p@60fps Medium (10M ceiling) under congestion.
     ResolutionAdapter fhd60(
         MiniRtcVideoQualityMedium, 60, MiniRtcVideoContentTypeScreenContent,
         MiniRtcVideoDegradationPreferenceMaintainResolution, false);
     ok &= Expect(fhd60.FrameRateForBudget(240'000, 1920, 1080, 60) == 5 &&
-                     fhd60.FrameRateForBudget(1'500'000, 1920, 1080, 60) == 5 &&
-                     fhd60.FrameRateForBudget(3'000'000, 1920, 1080, 60) == 12 &&
-                     fhd60.FrameRateForBudget(8'000'000, 1920, 1080, 0) == 30 &&
+                     fhd60.FrameRateForBudget(1'500'000, 1920, 1080, 60) == 10 &&
+                     fhd60.FrameRateForBudget(3'000'000, 1920, 1080, 60) == 20 &&
+                     fhd60.FrameRateForBudget(8'000'000, 1920, 1080, 0) == 45 &&
                      fhd60.FrameRateForBudget(10'000'000, 1920, 1080, 0) == 60,
-                 "1080p@60fps Medium must degrade on real congestion and unlock 60 fps at 10M");
+                 "1080p@60fps Medium must degrade smoothly on low bitrate and unlock 60 fps at 10M");
 
     // 720p@60fps Low (4M ceiling) under congestion.
     ResolutionAdapter hd60(
@@ -2147,18 +2243,46 @@ bool TestFrameRateForBudgetQualityDecouplingAndCongestion() {
                  "720p@60fps Low must degrade at 240k/1.5M/3M and unlock 60 fps at 4M");
   }
 
-  // 3. Delta-frame boost above 30 fps requires >= 2/3 motion budget; congested
-  //    high-res links stay <= 30 fps while fast links with tiny deltas unlock > 60 fps.
+  // 3. No 30 fps hard cliff / recovery deadlock on 1080p/2K P2P/LAN links
+  //    (10-20+ Mbps across High/Ultra/Original), while truly weak links
+  //    (< 3-4 Mbps) still cap <= 30 fps even with delta boost.
+  {
+    for (MiniRtcVideoQuality quality :
+         {MiniRtcVideoQualityHigh, MiniRtcVideoQualityUltra,
+          MiniRtcVideoQualityOriginal}) {
+      ResolutionAdapter fhd60(
+          quality, 60, MiniRtcVideoContentTypeScreenContent,
+          MiniRtcVideoDegradationPreferenceMaintainResolution, true);
+      ok &= Expect(fhd60.FrameRateForBudget(10'000'000, 1920, 1080, 30, 0) == 60 &&
+                       fhd60.FrameRateForBudget(12'000'000, 1920, 1080, 30, 0) == 60 &&
+                       fhd60.FrameRateForBudget(6'000'000, 1920, 1080, 30, 60) == 60 &&
+                       fhd60.FrameRateForBudget(3'000'000, 1920, 1080, 60, 60) <= 30,
+                   "1080p@60fps High/Ultra/Original must unlock/recover 60 fps at 10+ Mbps (and 6M with delta) without 30 fps cliff, while <=3M stays <=30 fps");
+
+      ResolutionAdapter qhd60(
+          quality, 60, MiniRtcVideoContentTypeScreenContent,
+          MiniRtcVideoDegradationPreferenceMaintainResolution, true);
+      ok &= Expect(qhd60.FrameRateForBudget(15'000'000, 2560, 1440, 30, 0) == 60 &&
+                       qhd60.FrameRateForBudget(18'000'000, 2560, 1440, 30, 0) == 60 &&
+                       qhd60.FrameRateForBudget(10'000'000, 2560, 1440, 30, 60) == 60 &&
+                       qhd60.FrameRateForBudget(12'000'000, 2560, 1440, 30, 60) == 60 &&
+                       qhd60.FrameRateForBudget(4'000'000, 2560, 1440, 60, 60) <= 30,
+                   "2K@60fps High/Ultra/Original must unlock/recover 60 fps at 15+ Mbps (and 10-12M with delta) without 30 fps cliff, while <=4M stays <=30 fps");
+    }
+  }
+
+  // 4. Delta-frame boost above 30 fps requires >= 50% calibrated motion budget;
+  //    congested 4K links stay <= 30 fps while healthy links unlock 120 fps.
   {
     ResolutionAdapter qhd_ultra_120(
         MiniRtcVideoQualityUltra, 120, MiniRtcVideoContentTypeScreenContent,
         MiniRtcVideoDegradationPreferenceMaintainResolution, true);
     const int motion_only =
-        qhd_ultra_120.FrameRateForBudget(25'000'000, 2560, 1440, 0, 0);
+        qhd_ultra_120.FrameRateForBudget(18'000'000, 2560, 1440, 0, 0);
     const int delta_boosted =
-        qhd_ultra_120.FrameRateForBudget(25'000'000, 2560, 1440, 0, 120);
+        qhd_ultra_120.FrameRateForBudget(18'000'000, 2560, 1440, 0, 120);
     ok &= Expect(motion_only < 120 && delta_boosted == 120,
-                 "fast link with >=2/3 motion budget and high delta_fps must unlock 120 fps");
+                 "fast link with >=50% motion budget and high delta_fps must unlock 120 fps");
 
     ResolutionAdapter uhd_high_120(
         MiniRtcVideoQualityHigh, 120, MiniRtcVideoContentTypeScreenContent,
@@ -2388,6 +2512,126 @@ bool TestConvertNv12ToAyuvByteEquivalence() {
   return ok;
 }
 
+bool TestNvencColorimetryStabilityAndVideoToolboxContracts() {
+  using namespace minirtc;
+  bool ok = true;
+
+  const VideoColorInfo bt709_full{
+      static_cast<MiniRtcColorMatrix>(MiniRtcColorMatrixBt709),
+      static_cast<MiniRtcColorRange>(MiniRtcColorRangeFull),
+      static_cast<MiniRtcColorTransfer>(MiniRtcColorTransferSdr),
+      static_cast<MiniRtcVideoBitDepth>(MiniRtcVideoBitDepth8),
+      {0, 0, 0, 0, false}};
+  const VideoColorInfo bt709_limited{
+      static_cast<MiniRtcColorMatrix>(MiniRtcColorMatrixBt709),
+      static_cast<MiniRtcColorRange>(MiniRtcColorRangeLimited),
+      static_cast<MiniRtcColorTransfer>(MiniRtcColorTransferSdr),
+      static_cast<MiniRtcVideoBitDepth>(MiniRtcVideoBitDepth8),
+      {0, 0, 0, 0, false}};
+  const VideoColorInfo bt601_limited{};
+
+  // 1. Untagged privacy-screen fallback CpuNv12 (zero-initialized color fields)
+  //    or raw CPU frame (nullptr) must preserve active BT.709 / Full Range
+  //    signaling instead of forcing an NVENC rebuild + IDR storm.
+  MiniRtcNativeVideoFrame untagged_cpu{};
+  untagged_cpu.struct_size = static_cast<uint32_t>(sizeof(untagged_cpu));
+  untagged_cpu.type = MiniRtcNativeVideoFrameCpuNv12;
+  ok &= Expect(!HasExplicitNativeColorMetadata(&untagged_cpu) &&
+                   !HasExplicitNativeColorMetadata(nullptr),
+               "zero-initialized CpuNv12 and nullptr must be recognized as untagged");
+  ok &= Expect(
+      ResolveNvencInputColorimetry(&untagged_cpu, bt709_full, false)
+              .SameSignaling(bt709_full) &&
+          ResolveNvencInputColorimetry(nullptr, bt709_full, false)
+              .SameSignaling(bt709_full) &&
+          ResolveNvencInputColorimetry(&untagged_cpu, bt709_limited, false)
+              .SameSignaling(bt709_limited),
+      "untagged CpuNv12 fallback must preserve active BT.709 / Full Range signaling");
+
+  // 2. Initial BT.601 Limited state stays BT.601 Limited on untagged CpuNv12.
+  ok &= Expect(ResolveNvencInputColorimetry(&untagged_cpu, bt601_limited, false)
+                   .SameSignaling(bt601_limited),
+               "untagged CpuNv12 must remain BT.601 Limited when stream starts untagged");
+
+  // 3. Explicitly tagged CpuNv12 or D3D11Nv12 declaring BT.601 Limited (or a
+  //    different SDR matrix/range) must still be honored cleanly.
+  MiniRtcNativeVideoFrame explicit_bt601_cpu{};
+  explicit_bt601_cpu.struct_size =
+      static_cast<uint32_t>(sizeof(explicit_bt601_cpu));
+  explicit_bt601_cpu.type = MiniRtcNativeVideoFrameCpuNv12;
+  MiniRtcNativeVideoFrameSetColorSpace(&explicit_bt601_cpu,
+                                       bt601_limited.ToAbi());
+  ok &= Expect(HasExplicitNativeColorMetadata(&explicit_bt601_cpu) &&
+                   ResolveNvencInputColorimetry(&explicit_bt601_cpu, bt709_full,
+                                                false)
+                       .SameSignaling(bt601_limited),
+               "explicitly tagged BT.601 Limited CpuNv12 must update signaling");
+
+  MiniRtcNativeVideoFrame explicit_d3d_bt601{};
+  explicit_d3d_bt601.struct_size =
+      static_cast<uint32_t>(sizeof(explicit_d3d_bt601));
+  explicit_d3d_bt601.type = MiniRtcNativeVideoFrameD3D11Nv12;
+  explicit_d3d_bt601.bit_depth = MiniRtcVideoBitDepth8;
+  ok &= Expect(ResolveNvencInputColorimetry(&explicit_d3d_bt601, bt709_full,
+                                            false)
+                   .SameSignaling(bt601_limited),
+               "explicit D3D11Nv12 BT.601 frame must update signaling");
+
+  // 4. HDR10 mode keeps BT.2020 + PQ across transient untagged CPU fallbacks.
+  const VideoColorInfo hdr10 = VideoColorInfo::Hdr10Default(false);
+  ok &= Expect(ResolveNvencInputColorimetry(&untagged_cpu, hdr10, true)
+                   .SameSignaling(hdr10),
+               "HDR10 active session must keep BT.2020 PQ across untagged CpuNv12 fallback");
+
+  // 5. Source contracts for NVENC zero-B-frame/zero-lookahead/colorimetry and
+  //    VideoToolbox AV1 8-bit full-range + HD H.264 default BT.709 fixes.
+  auto read_text = [](const std::filesystem::path& path) -> std::string {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.good()) return {};
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+  };
+  const auto minirtc_root =
+      std::filesystem::path(__FILE__).parent_path().parent_path();
+
+  const std::string nvenc_src = read_text(
+      minirtc_root /
+      "src/media/video/encode/nvcodec/nvidia_video_encoder.cpp");
+  ok &= Expect(!nvenc_src.empty() &&
+                   nvenc_src.find("encodeConfig.frameIntervalP = 1;") !=
+                       std::string::npos &&
+                   nvenc_src.find("encodeConfig.rcParams.enableLookahead = 0;") !=
+                       std::string::npos &&
+                   nvenc_src.find("encodeConfig.rcParams.lookaheadDepth = 0;") !=
+                       std::string::npos &&
+                   nvenc_src.find("ResolveNvencInputColorimetry(") !=
+                       std::string::npos &&
+                   nvenc_src.find("ComputeDesktopMotionDeltaQp(") !=
+                       std::string::npos,
+               "nvidia_video_encoder.cpp must keep zero B-frames / zero lookahead and use ResolveNvencInputColorimetry & ComputeDesktopMotionDeltaQp");
+
+  const std::string vt_src = read_text(
+      minirtc_root /
+      "src/media/video/decode/video_toolbox/video_toolbox_decoder.mm");
+  ok &= Expect(!vt_src.empty() &&
+                   vt_src.find("!av1_ && stream_full_range_") ==
+                       std::string::npos &&
+                   vt_src.find("else if (stream_full_range_)") !=
+                       std::string::npos &&
+                   vt_src.find("kCVPixelFormatType_420YpCbCr8BiPlanarFullRange") !=
+                       std::string::npos &&
+                   vt_src.find("ResolveFormatColorMatrix(") !=
+                       std::string::npos &&
+                   vt_src.find("kCMFormatDescriptionExtension_YCbCrMatrix") !=
+                       std::string::npos &&
+                   vt_src.find("dims.width >= 1280 || dims.height >= 720") !=
+                       std::string::npos,
+               "video_toolbox_decoder.mm must enable 420f for 8-bit full-range AV1 and default HD H.264 without VUI matrix to BT.709");
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -2410,6 +2654,7 @@ int main() {
   ok &= TestFrameRateForBudgetQualityDecouplingAndCongestion();
   ok &= TestDeltaFrameRateForBudgetHighAndLowBudget();
   ok &= TestConvertNv12ToAyuvByteEquivalence();
+  ok &= TestNvencColorimetryStabilityAndVideoToolboxContracts();
   if (ok) {
     std::cout << "ALL qos_low_latency_test checks passed.\n";
   }

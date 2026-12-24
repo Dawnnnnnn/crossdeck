@@ -36,11 +36,12 @@ void TestAmfScreenVbvAndRateControl() {
   assert(ComputeAmfScreenVbvBits(1'000'000, 60) == 200'000);
   assert(ComputeAmfScreenVbvBits(0, 60) == 200'000);
 
-  // Mid/high bitrates follow tightened ~1.5-frame VBV budget.
-  assert(ComputeAmfScreenVbvBits(10'000'000, 60) == 250'000);
-  assert(ComputeAmfScreenVbvBits(20'000'000, 60) == 500'000);
-  assert(ComputeAmfScreenVbvBits(30'000'000, 60) == 750'000);
-  assert(ComputeAmfScreenVbvBits(30'000'000, 30) == 1'500'000);
+  // Mid/high bitrates follow ~2-frame VBV budget for crisp 1080p/2K text
+  // without adding frame buffering latency.
+  assert(ComputeAmfScreenVbvBits(10'000'000, 60) == 333'333);
+  assert(ComputeAmfScreenVbvBits(20'000'000, 60) == 666'666);
+  assert(ComputeAmfScreenVbvBits(30'000'000, 60) == 1'000'000);
+  assert(ComputeAmfScreenVbvBits(30'000'000, 30) == 2'000'000);
 
   // FPS clamping protects against invalid or extreme rates.
   assert(ComputeAmfScreenVbvBits(12'000'000, 1) ==
@@ -48,12 +49,14 @@ void TestAmfScreenVbvAndRateControl() {
   assert(ComputeAmfScreenVbvBits(12'000'000, 480) ==
          ComputeAmfScreenVbvBits(12'000'000, 240));
 
-  // Single-frame MaxAUSize ceiling bounds spikes while keeping keyframes viable.
-  assert(ComputeAmfScreenMaxAuBits(0, 60) == 400'000);
-  assert(ComputeAmfScreenMaxAuBits(6'000'000, 60) == 400'000);
-  assert(ComputeAmfScreenMaxAuBits(20'000'000, 60) == 666'666);
-  assert(ComputeAmfScreenMaxAuBits(20'000'000, 120) == 400'000);
-  assert(ComputeAmfScreenMaxAuBits(100'000'000, 60) == 2'000'000);
+  // Single-frame MaxAUSize ceiling (~3 frames, 500 kb..2.5 Mb) bounds spikes
+  // while keeping 1080p keyframes and window opens legible.
+  assert(ComputeAmfScreenMaxAuBits(0, 60) == 500'000);
+  assert(ComputeAmfScreenMaxAuBits(6'000'000, 60) == 500'000);
+  assert(ComputeAmfScreenMaxAuBits(10'000'000, 60) == 500'000);
+  assert(ComputeAmfScreenMaxAuBits(20'000'000, 60) == 1'000'000);
+  assert(ComputeAmfScreenMaxAuBits(20'000'000, 120) == 500'000);
+  assert(ComputeAmfScreenMaxAuBits(100'000'000, 60) == 2'500'000);
 
   // Periodic Intra Refresh unit counts for HEVC (64x64 CTB) & H.264 (16x16 MB).
   assert(ComputeAmfIntraRefreshUnitsPerSlot(1920, 1080, 64) == 5);
@@ -62,13 +65,13 @@ void TestAmfScreenVbvAndRateControl() {
   assert(ComputeAmfIntraRefreshUnitsPerSlot(0, 1080, 64) == 0);
   assert(ComputeAmfIntraRefreshUnitsPerSlot(1920, 1080, 0) == 0);
 
-  // Screen content enables HRD + tight VBV + MaxAUSize and keeps peak >= target <= max.
+  // Screen content enables HRD + bounded VBV + MaxAUSize and keeps peak >= target <= max.
   const auto screen_rc = ComputeAmfScreenRateControl(
       12'000'000, kDefaultMaxEncoderBitrateBps, 60, true);
   assert(screen_rc.target_bitrate_bps == 12'000'000);
   assert(screen_rc.peak_bitrate_bps == 18'000'000);
-  assert(screen_rc.vbv_buffer_bits == 300'000);
-  assert(screen_rc.max_au_size_bits == 400'000);
+  assert(screen_rc.vbv_buffer_bits == 400'000);
+  assert(screen_rc.max_au_size_bits == 600'000);
   assert(screen_rc.enforce_hrd);
 
   // Target above max_bitrate clamps both target and peak cleanly.

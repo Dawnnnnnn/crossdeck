@@ -74,11 +74,12 @@ const char* TransferLabel(MiniRtcColorTransfer transfer) {
   return "SDR";
 }
 
-void ConfigureDesktopBuffer(NV_ENC_RC_PARAMS& rc, uint32_t fps) {
-  // Tighten VBV to ~1.5 frame intervals with a 25 KB floor so interactive
-  // frames do not burst-spike the pacer queue, still capped at the 1/6 s
-  // ceiling for low bitrates. NVENC uses bits.
-  rc.vbvBufferSize = ComputeDesktopVbvBits(rc.averageBitRate, fps);
+void ConfigureDesktopBuffer(NV_ENC_RC_PARAMS& rc, uint32_t fps,
+                            MiniRtcVideoDegradationPreference preference) {
+  // Keep VBV tight (1.5 frames default, 2.5 frames in MaintainResolution) with
+  // a 25 KB floor and 1/6 s ceiling so interactive text stays crisp during
+  // scrolls/window opens without bursting the pacer. NVENC uses bits.
+  rc.vbvBufferSize = ComputeDesktopVbvBits(rc.averageBitRate, fps, preference);
   rc.vbvInitialDelay = rc.vbvBufferSize;
 }
 
@@ -182,7 +183,8 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
   average_bitrate_ = ClampEncoderTargetBitrate(
       config.average_bitrate, static_cast<int>(max_bitrate_));
   admission_fps_ = max_fps_ = config.max_frame_rate;
-  max_delta_qp_ = kMotionDeltaQp;
+  max_delta_qp_ = ComputeDesktopMotionDeltaQp(
+      config.video_degradation_preference, average_bitrate_);
   detail_state_.Reset();
   active_chroma_444_.store(false, std::memory_order_release);
   active_hdr_10bit_.store(false, std::memory_order_release);
@@ -433,12 +435,14 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     if (UsesDesktopFrameBudget()) {
       // At 4K the normal 35/37 caps force even CBR to spend hundreds of
       // milliseconds on a single refresh or scroll. Below 4K (e.g. 1080p/1440p),
-      // use a balanced Intra QP ceiling (42) to keep keyframes clear without
-      // network-stalling frame bursts.
+      // MaintainResolution tightens Intra/Inter maxQP at healthy bitrates for
+      // crisp text while smoothly relaxing back at low bitrates to avoid stalls.
       encodeConfig.rcParams.maxQP.qpIntra = ComputeDesktopMaxIntraQp(
-          desktop_codec, frame_width_, frame_height_);
+          desktop_codec, frame_width_, frame_height_,
+          initial_config_.video_degradation_preference, average_bitrate_);
       encodeConfig.rcParams.maxQP.qpInterP = max_delta_qp_;
-      ConfigureDesktopBuffer(encodeConfig.rcParams, max_fps_);
+      ConfigureDesktopBuffer(encodeConfig.rcParams, max_fps_,
+                             initial_config_.video_degradation_preference);
     }
     encodeConfig.rcParams.enableLookahead = 0;
     encodeConfig.rcParams.lookaheadDepth = 0;
@@ -494,7 +498,8 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       av1.numTileRows = frame_height_ >= 720 ? 2 : 1;
       encodeConfig.rcParams.enableMinQP = encodeConfig.rcParams.enableMaxQP = 0;
       if (desktop) {
-        ConfigureDesktopBuffer(encodeConfig.rcParams, max_fps_);
+        ConfigureDesktopBuffer(encodeConfig.rcParams, max_fps_,
+                               initial_config_.video_degradation_preference);
       }
       av1_sequence_ = {};
     } else if (codec_ == VideoCodecType::H265) {
@@ -647,10 +652,19 @@ int NvidiaVideoEncoder::Encode(
   // replacements are published to the statistics reader.
   if (const auto* native = raw_frame.NativeFrame();
       native && !SupportsNativeFrameInput(native->type)) {
-    RawFrame cpu(*native);
-    cpu.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
-    if (!cpu.MaterializeNativeFrame()) return -1;
-    return Encode(cpu, std::move(on_encoded_image));
+    const bool directx_accepts_cpu_nv12 =
+#ifdef _WIN32
+        encoder_ != nullptr && directx_ != nullptr &&
+        native->type == MiniRtcNativeVideoFrameCpuNv12;
+#else
+        false;
+#endif
+    if (!directx_accepts_cpu_nv12) {
+      RawFrame cpu(*native);
+      cpu.SetCapturedTimestamp(raw_frame.CapturedTimestamp());
+      if (!cpu.MaterializeNativeFrame()) return -1;
+      return Encode(cpu, std::move(on_encoded_image));
+    }
   }
   if (encoder_) {
 #ifdef _WIN32
@@ -731,16 +745,8 @@ int NvidiaVideoEncoder::EncodeHardware(
 
   const bool hdr10_active = active_hdr_10bit_.load(std::memory_order_acquire);
   VideoColorInfo frame_color = GetNativeVideoFrameVideoColor(raw_frame.NativeFrame());
-  if (hdr10_active) {
-    if (!frame_color.IsHdr()) {
-      // Keep BT.2020 + PQ VUI stable across transient CPU fallback frames.
-      frame_color = active_color_.IsHdr()
-                        ? active_color_
-                        : VideoColorInfo::Hdr10Default(false);
-    } else {
-      frame_color.bit_depth = MiniRtcVideoBitDepth10;
-    }
-  }
+  frame_color = ResolveNvencInputColorimetry(
+      raw_frame.NativeFrame(), frame_color, active_color_, hdr10_active);
   if (!frame_color.SameSignaling(active_color_)) {
     if (UpdateColorimetry(frame_color) != 0) return -1;
   } else if (frame_color.hdr_metadata.valid) {
@@ -948,7 +954,18 @@ int NvidiaVideoEncoder::SetTargetBitrate(int bitrate) {
   if (static_cast<uint32_t>(target_bitrate) == average_bitrate_) {
     return 0;
   }
-  return ReconfigureRate(target_bitrate, max_fps_, max_delta_qp_);
+  uint32_t next_max_delta_qp = max_delta_qp_;
+  if (UsesDesktopFrameBudget()) {
+    const uint32_t prev_motion_qp = ComputeDesktopMotionDeltaQp(
+        initial_config_.video_degradation_preference, average_bitrate_);
+    const uint32_t next_motion_qp = ComputeDesktopMotionDeltaQp(
+        initial_config_.video_degradation_preference,
+        static_cast<uint32_t>(target_bitrate));
+    if (max_delta_qp_ >= prev_motion_qp || max_delta_qp_ > next_motion_qp) {
+      next_max_delta_qp = next_motion_qp;
+    }
+  }
+  return ReconfigureRate(target_bitrate, max_fps_, next_max_delta_qp);
 }
 
 void NvidiaVideoEncoder::UpdateDesktopDetail(const RawFrame& frame, bool key_frame) {
@@ -1060,12 +1077,17 @@ int NvidiaVideoEncoder::ReconfigureRate(uint32_t bitrate, uint32_t fps,
   encode_config.rcParams.averageBitRate = bitrate;
   encode_config.rcParams.maxBitRate = bitrate;
   if (UsesDesktopFrameBudget()) {
+    encode_config.rcParams.maxQP.qpIntra = ComputeDesktopMaxIntraQp(
+        ToDesktopCodec(codec_), frame_width_, frame_height_,
+        initial_config_.video_degradation_preference, bitrate);
     encode_config.rcParams.maxQP.qpInterP = max_delta_qp;
-    ConfigureDesktopBuffer(encode_config.rcParams, fps);
+    ConfigureDesktopBuffer(encode_config.rcParams, fps,
+                           initial_config_.video_degradation_preference);
   } else if (codec_ == VideoCodecType::AV1 &&
              initial_config_.video_content_type ==
                  MiniRtcVideoContentTypeScreenContent) {
-    ConfigureDesktopBuffer(encode_config.rcParams, fps);
+    ConfigureDesktopBuffer(encode_config.rcParams, fps,
+                           initial_config_.video_degradation_preference);
   }
   reconfig_params.reInitEncodeParams = init_params;
   reconfig_params.forceIDR = 0;
@@ -1198,8 +1220,9 @@ int NvidiaVideoEncoder::ResetEncodeResolution(unsigned int width,
   encoder_->GetInitializeParams(&init_params);
 
   if (UsesDesktopFrameBudget()) {
-    encode_config.rcParams.maxQP.qpIntra =
-        ComputeDesktopMaxIntraQp(ToDesktopCodec(codec_), width, height);
+    encode_config.rcParams.maxQP.qpIntra = ComputeDesktopMaxIntraQp(
+        ToDesktopCodec(codec_), width, height,
+        initial_config_.video_degradation_preference, average_bitrate_);
   }
   reconfig_params.reInitEncodeParams = init_params;
   reconfig_params.reInitEncodeParams.encodeWidth = width;

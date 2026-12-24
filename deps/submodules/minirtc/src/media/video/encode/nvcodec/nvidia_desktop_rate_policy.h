@@ -8,6 +8,7 @@
 #include <optional>
 
 #include "minirtc_types.h"
+#include "../../../../shared/sdr_color.h"
 
 namespace minirtc {
 
@@ -20,14 +21,18 @@ enum class NvencDesktopCodec : uint8_t {
 inline constexpr uint64_t kDesktop4kPixelThreshold = 3840ull * 2160ull;
 inline constexpr uint64_t kMinDesktopVbvBits = 200'000u;
 inline constexpr uint32_t kDesktopMotionDeltaQp = 46u;
+inline constexpr uint32_t kDesktopMotionDeltaQpMaintainResolution = 35u;
+inline constexpr uint32_t kDesktopMaxIntraQpMaintainResolution = 33u;
+inline constexpr uint32_t kDesktopSharpBitrateFloorBps = 1'500'000u;
+inline constexpr uint32_t kDesktopSharpBitrateFullBps = 4'000'000u;
 inline constexpr uint32_t kDesktopLowFreqRecoverTriggerQp = 34u;
 inline constexpr uint32_t kDesktopLowFreqRecoverTargetQp = 36u;
 inline constexpr int64_t kDesktopLowFreqIntervalMs = 65;
 inline constexpr int64_t kDesktopLowFreqSlowIntervalMs = 100;
-inline constexpr int64_t kDesktopIdleRefineIntervalMs = 600;
-inline constexpr uint32_t kDesktopIdleFloorQpMaintainResolution = 26u;
+inline constexpr int64_t kDesktopIdleRefineIntervalMs = 200;
+inline constexpr uint32_t kDesktopIdleFloorQpMaintainResolution = 18u;
 inline constexpr uint32_t kDesktopIdleFloorQpDefault = 34u;
-inline constexpr uint32_t kDesktopIdleStep = 2u;
+inline constexpr uint32_t kDesktopIdleStep = 4u;
 inline constexpr uint32_t kDesktopRefineMinBitrateBps = 1'000'000u;
 
 struct NvencMinQpConfig {
@@ -117,16 +122,51 @@ inline constexpr NvencSpatialAqConfig ComputeNvencAqConfig(
   return {0u, 0u, false, false};
 }
 
-inline constexpr uint32_t ComputeDesktopMaxIntraQp(NvencDesktopCodec codec,
-                                                   uint32_t width,
-                                                   uint32_t height) {
+inline constexpr uint32_t InterpolateDesktopQp(uint32_t sharp_qp,
+                                               uint32_t relaxed_qp,
+                                               uint32_t bitrate_bps) {
+  if (bitrate_bps >= kDesktopSharpBitrateFullBps || sharp_qp >= relaxed_qp) {
+    return sharp_qp;
+  }
+  if (bitrate_bps <= kDesktopSharpBitrateFloorBps) {
+    return relaxed_qp;
+  }
+  const uint64_t span_bps =
+      kDesktopSharpBitrateFullBps - kDesktopSharpBitrateFloorBps;
+  const uint64_t deficit_bps = kDesktopSharpBitrateFullBps - bitrate_bps;
+  const uint64_t qp_span = relaxed_qp - sharp_qp;
+  return sharp_qp +
+         static_cast<uint32_t>((deficit_bps * qp_span + span_bps / 2u) /
+                               span_bps);
+}
+
+inline constexpr uint32_t ComputeDesktopMotionDeltaQp(
+    MiniRtcVideoDegradationPreference preference,
+    uint32_t bitrate_bps = kDesktopSharpBitrateFullBps) {
+  if (preference != MiniRtcVideoDegradationPreferenceMaintainResolution) {
+    return kDesktopMotionDeltaQp;
+  }
+  return InterpolateDesktopQp(kDesktopMotionDeltaQpMaintainResolution,
+                              kDesktopMotionDeltaQp, bitrate_bps);
+}
+
+inline constexpr uint32_t ComputeDesktopMaxIntraQp(
+    NvencDesktopCodec codec, uint32_t width, uint32_t height,
+    MiniRtcVideoDegradationPreference preference =
+        MiniRtcVideoDegradationPreferenceBalanced,
+    uint32_t bitrate_bps = kDesktopSharpBitrateFullBps) {
   const uint64_t pixels =
       static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
   const bool is_4k_or_above = pixels >= kDesktop4kPixelThreshold;
-  if (codec == NvencDesktopCodec::kH264) {
-    return is_4k_or_above ? 44u : 42u;
+  if (is_4k_or_above) {
+    return codec == NvencDesktopCodec::kH264 ? 44u : 45u;
   }
-  return is_4k_or_above ? 45u : 42u;
+  constexpr uint32_t kDefaultSub4kIntraQp = 42u;
+  if (preference == MiniRtcVideoDegradationPreferenceMaintainResolution) {
+    return InterpolateDesktopQp(kDesktopMaxIntraQpMaintainResolution,
+                                kDefaultSub4kIntraQp, bitrate_bps);
+  }
+  return kDefaultSub4kIntraQp;
 }
 
 inline constexpr NvencMinQpConfig ComputeDesktopMinQp(
@@ -196,9 +236,74 @@ inline constexpr NvencHevcChromaDecision ResolveNvencHevcChromaMode(
   return {false, want_444, 1u};
 }
 
-inline uint32_t ComputeDesktopVbvBits(uint64_t bitrate_bps, uint32_t fps) {
+inline bool HasExplicitNativeColorMetadata(
+    const MiniRtcNativeVideoFrame* frame) {
+  if (!frame) return false;
+  const size_t sdr_end =
+      offsetof(MiniRtcNativeVideoFrame, color_range) +
+      sizeof(frame->color_range);
+  if (frame->struct_size < sdr_end) return false;
+  if (frame->color_matrix != MiniRtcColorMatrixBt601 ||
+      frame->color_range != MiniRtcColorRangeLimited) {
+    return true;
+  }
+  const size_t hdr_end =
+      offsetof(MiniRtcNativeVideoFrame, hdr_metadata) +
+      sizeof(frame->hdr_metadata);
+  if (frame->struct_size >= hdr_end &&
+      (frame->color_transfer != MiniRtcColorTransferSdr ||
+       frame->bit_depth != 0 || frame->hdr_metadata.valid)) {
+    return true;
+  }
+  return false;
+}
+
+inline VideoColorInfo ResolveNvencInputColorimetry(
+    const MiniRtcNativeVideoFrame* native_frame,
+    const VideoColorInfo& frame_color, const VideoColorInfo& active_color,
+    bool hdr10_active) {
+  if (hdr10_active) {
+    if (!frame_color.IsHdr()) {
+      // Keep BT.2020 + PQ VUI stable across transient CPU fallback frames.
+      return active_color.IsHdr() ? active_color
+                                  : VideoColorInfo::Hdr10Default(false);
+    }
+    VideoColorInfo resolved = frame_color;
+    resolved.bit_depth = MiniRtcVideoBitDepth10;
+    return resolved;
+  }
+  // When a privacy-screen or capture fallback delivers an untagged CpuNv12
+  // frame (or raw CPU buffer) after an upstream BT.709 / full-range SDR stream
+  // is already active, keep the active SDR signaling to prevent destructive
+  // NVENC session rebuild storms and IDR spikes.
+  const bool is_untagged_cpu_fallback =
+      (!native_frame || native_frame->type == MiniRtcNativeVideoFrameCpuNv12) &&
+      !HasExplicitNativeColorMetadata(native_frame);
+  if (is_untagged_cpu_fallback && !active_color.IsHdr() &&
+      (active_color.IsBt709() || active_color.IsFullRange())) {
+    return active_color;
+  }
+  return frame_color;
+}
+
+inline VideoColorInfo ResolveNvencInputColorimetry(
+    const MiniRtcNativeVideoFrame* native_frame,
+    const VideoColorInfo& active_color, bool hdr10_active) {
+  return ResolveNvencInputColorimetry(
+      native_frame, VideoColorInfo::FromNativeFrame(native_frame),
+      active_color, hdr10_active);
+}
+
+inline uint32_t ComputeDesktopVbvBits(
+    uint64_t bitrate_bps, uint32_t fps,
+    MiniRtcVideoDegradationPreference preference =
+        MiniRtcVideoDegradationPreferenceBalanced) {
   const uint64_t safe_fps = std::clamp<uint64_t>(fps, 15u, 240u);
-  const uint64_t frame_budget_bits = (bitrate_bps * 3u) / (2u * safe_fps);
+  const uint64_t frame_numerator =
+      preference == MiniRtcVideoDegradationPreferenceMaintainResolution ? 5u
+                                                                        : 3u;
+  const uint64_t frame_budget_bits =
+      (bitrate_bps * frame_numerator) / (2u * safe_fps);
   const uint64_t max_vbv_bits = (std::max<uint64_t>)(1u, bitrate_bps / 6u);
   const uint64_t min_vbv_bits = (std::min)(kMinDesktopVbvBits, max_vbv_bits);
   const uint64_t clamped_bits =
@@ -232,8 +337,10 @@ inline NvidiaDesktopDetailDecision EvaluateDesktopDetail(
       input.degradation_preference ==
       MiniRtcVideoDegradationPreferenceMaintainResolution;
 
+  const uint32_t motion_qp = ComputeDesktopMotionDeltaQp(
+      input.degradation_preference, input.average_bitrate_bps);
   uint32_t fps = input.admission_fps;
-  uint32_t qp = kDesktopMotionDeltaQp;
+  uint32_t qp = motion_qp;
 
   if (can_refine && input.codec == NvencDesktopCodec::kH264 &&
       maintain_resolution && interval_ms >= kDesktopLowFreqIntervalMs) {
@@ -250,13 +357,13 @@ inline NvidiaDesktopDetailDecision EvaluateDesktopDetail(
         *input.last_packet_qp >= kDesktopLowFreqRecoverTriggerQp &&
         static_cast<uint64_t>(input.last_packet_bytes) <=
             single_frame_budget_bytes) {
-      qp = kDesktopLowFreqRecoverTargetQp;
+      qp = (std::min)(qp, kDesktopLowFreqRecoverTargetQp);
     }
   }
 
   if (can_refine && desktop_h26x &&
       interval_ms >= kDesktopIdleRefineIntervalMs) {
-    // Refine truly static desktop repeats gently to crisp text without GPU
+    // Refine truly static desktop repeats quickly to crisp text without GPU
     // readback. CPU inputs require matching pixel hashes; D3D11 zero-copy
     // inputs also accept consecutive idle intervals with small delta packets so
     // DXGI texture pool rotation does not interrupt refinement.
@@ -271,7 +378,7 @@ inline NvidiaDesktopDetailDecision EvaluateDesktopDetail(
         static_cast<uint64_t>(input.last_packet_bytes) <=
             static_probe_budget_bytes;
     if (signature_matched || consecutive_static_interval) {
-      qp = input.current_max_delta_qp;
+      qp = (std::min)(input.current_max_delta_qp, motion_qp);
       const uint64_t step_budget_bytes =
           static_cast<uint64_t>(input.average_bitrate_bps) / (8ull * 15ull);
       if (static_cast<uint64_t>(input.last_packet_bytes) <= step_budget_bytes) {
