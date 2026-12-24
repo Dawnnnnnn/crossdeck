@@ -1,6 +1,10 @@
 {
   "zh-CN": [
-    "1.7.13-32 更新内容",
+    "1.7.13-33 更新内容",
+    "修复 Windows Hello PIN 已解锁成功却仍误报「请在远端登录界面完成解锁。」的问题：通过系统服务在途保活辅助进程、管道客户端优雅排空、解锁轮询提速及服务端/客户端双端解锁态复核，消除锁屏退出瞬间的竞态误报。",
+    "普通全屏模式同步开放右上角透明竖向延迟统计 HUD：非游戏全屏下也可实时查看延迟、帧率与路由统计，完整保留全屏透明控制球、半透明/全透明/关闭三档模式及 Ctrl+Alt+H（macOS 为 Control+Option+H）快捷键，拓展屏与弹窗场景自动隐藏，设置文案同步更新为「全屏状态浮窗」。",
+    "修复 Windows 远程静默升级阻塞并停留在旧版的问题：新增安装期独立关机信号唤醒锁屏/后台自启实例，在 15 秒优雅等待后仅对同安装路径残留进程精准清理并按需恢复界面；新增持久化更新日志 service/crossdesk-updater.log（纳入诊断包导出）与服务启动自动记录上次升级结果，同时修复主控端重连卡死在 attempt=1 及版本号未变误报升级成功的问题。",
+    "1.7.13-32 历史更新",
     "修复 Windows 锁屏初始壁纸页无法自动 PIN 解锁的问题：解除锁屏幕布位于 Default 输入桌面时的提前退出，新增三阶段受控唤醒（VK_SPACE / VK_ESCAPE + 顶部安全空白区轻点，绝不盲发回车）与 Default → Winlogon 桌面切换轮询，并经动态 UIA 自动定位聚焦 PIN 输入框后再注入，确保无需提前手动点进登录框即可直接自动完成 PIN 解锁，同时保持防锁号退避与注入前不误删已存凭据。",
     "全屏模式全面支持显示透明悬浮控制球（HUB）：跨平台统一控制球透明穿透层接口，在 Windows 全屏 DirectScanout 与 macOS 全屏 Metal DirectScanout 模式下持续呈现低开销半透明缩边悬浮球（悬停/点击 100% 穿透并瞬间退出直扫展开完整工具栏，零双重重影、零额外渲染延迟），并同步放开单控应用（RemoteApp）副窗全屏悬浮球。",
     "1.7.13-31 历史更新",
@@ -124,7 +128,11 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-32",
+    "What’s New in 1.7.13-33",
+    "Fixed a false \"Please unlock at the remote sign-in screen.\" error after Windows Hello PIN unlock had already succeeded: added in-flight helper keep-alive in the Windows service, graceful pipe-client draining, faster unlock polling, and dual-side unlock state verification across service and client to eliminate lock-screen exit race conditions.",
+    "Enabled the top-right transparent vertical latency and stats HUD in normal fullscreen mode: view live latency, FPS, and route stats outside Game Mode while keeping the fullscreen transparent control ball, Semi-transparent / Transparent / Off modes, and the Ctrl+Alt+H (Control+Option+H on macOS) shortcut; automatically hides on extended displays and modal dialogs, with the setting renamed to \"Fullscreen HUD overlay\".",
+    "Fixed Windows remote silent upgrades stalling on the previous version: added a dedicated installer shutdown signal to wake lock-screen or background auto-start instances, precise cleanup limited to lingering processes under the same install path after a 15-second graceful wait, and on-demand UI relaunch; added persistent updater logs at service/crossdesk-updater.log (included in diagnostic exports) with service-startup outcome logging, and fixed controller reconnect stalling at attempt=1 or falsely reporting success when the version did not change.",
+    "Earlier in 1.7.13-32",
     "Fixed automatic Windows Hello PIN unlock failing on the initial lock-screen wallpaper curtain: removed premature exit when the lock curtain resides on the Default input desktop, added 3-stage controlled wake-up (VK_SPACE / VK_ESCAPE plus a safe top blank-area tap, never blindly sending Enter) with Default → Winlogon desktop transition polling, and automatically locates and focuses the PIN input field via dynamic UIA before injection—completing automatic PIN unlock without needing to manually dismiss the lock curtain first, while preserving anti-lockout backoff and protecting stored credentials before injection.",
     "Full support for the transparent floating control ball (HUB) in fullscreen mode: unified the cross-platform transparent pass-through overlay interface so both Windows fullscreen DirectScanout and macOS fullscreen Metal DirectScanout continuously display a low-overhead semi-transparent edge-docked floating ball (100% hover/click pass-through with instant direct-scanout exit to expand the full toolbar, zero double ghosting, and zero extra rendering latency), and enabled the fullscreen floating ball for RemoteApp secondary windows as well.",
     "Earlier in 1.7.13-31",
@@ -248,7 +256,11 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-32 更新內容",
+    "1.7.13-33 更新內容",
+    "修復 Windows Hello PIN 已成功解鎖卻仍誤報「請在遠端登入介面完成解鎖。」的問題：透過系統服務在途保活輔助進程、管道用戶端優雅排空、加快解鎖輪詢及服務端／用戶端雙端解鎖狀態複核，消除鎖屏退出瞬間的競態誤報。",
+    "普通全螢幕模式同步開放右上角透明直向延遲統計 HUD：非遊戲全螢幕下亦可即時檢視延遲、幀率與路由統計，完整保留全螢幕透明控制球、半透明／全透明／關閉三檔模式及 Ctrl+Alt+H（macOS 為 Control+Option+H）快速鍵，延伸螢幕與彈窗情境自動隱藏，設定文案同步更新為「全螢幕狀態浮窗」。",
+    "修復 Windows 遠端靜默升級阻塞並停留在舊版的問題：新增安裝期獨立關機訊號以喚醒鎖屏／背景自啟實例，於 15 秒優雅等待後僅針對同安裝路徑殘留進程精準清理並按需恢復介面；新增持久化更新日誌 service/crossdesk-updater.log（納入診斷包匯出）與服務啟動自動記錄上次升級結果，同時修復主控端重連卡在 attempt=1 及版本號未變卻誤報升級成功的問題。",
+    "1.7.13-32 歷史更新",
     "修復 Windows 鎖定畫面初始桌布頁無法自動 PIN 解鎖的問題：解除鎖定畫面布幕位於 Default 輸入桌面時的提前退出，新增三階段受控喚醒（VK_SPACE / VK_ESCAPE 加上頂部安全空白區輕點，絕不盲發 Enter）與 Default → Winlogon 桌面切換輪詢，並透過動態 UIA 自動定位聚焦 PIN 輸入框後再注入，確保無需提前手動點進登入框即可直接自動完成 PIN 解鎖，同時維持防鎖帳退避並於注入前不誤刪已存認證。",
     "全螢幕模式全面支援顯示透明懸浮控制球（HUB）：跨平台統一控制球透明穿透層介面，在 Windows 全螢幕 DirectScanout 與 macOS 全螢幕 Metal DirectScanout 模式下持續呈現低開銷半透明縮邊懸浮球（懸停／點擊 100% 穿透並瞬間退出直掃展開完整工具列，零雙重重影、零額外算繪延遲），並同步放開單控應用程式（RemoteApp）副視窗全螢幕懸浮球。",
     "1.7.13-31 歷史更新",
@@ -372,7 +384,11 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-32",
+    "Что нового в версии 1.7.13-33",
+    "Исправлено ложное сообщение об ошибке разблокировки после успешного входа по Windows Hello PIN: добавлены удержание вспомогательного процесса на время операции в службе Windows, корректное освобождение клиентского канала, ускоренный опрос состояния разблокировки и двусторонняя проверка статуса между службой и клиентом.",
+    "В обычном полноэкранном режиме открыт прозрачный вертикальный HUD статистики задержки в правом верхнем углу: отображает задержку, частоту кадров и маршрут вне игрового режима с сохранением прозрачной плавающей кнопки, режимов Полупрозрачный / Прозрачный / Выкл. и сочетания Ctrl+Alt+H (Control+Option+H на macOS); автоматически скрывается на расширенных дисплеях и в диалоговых окнах, а настройка переименована в «Полноэкранный HUD».",
+    "Исправлено зависание удалённого тихого обновления Windows на прежней версии: добавлен выделенный сигнал завершения для пробуждения экземпляров на экране блокировки или в фоне, точечная очистка оставшихся процессов только в том же каталоге установки после 15-секундного корректного ожидания и восстановление интерфейса по требованию; добавлен постоянный журнал service/crossdesk-updater.log (включён в экспорт диагностики) с записью результата при запуске службы, а также исправлены зависание переподключения на attempt=1 и ложный успех при неизменившейся версии.",
+    "Ранее в 1.7.13-32",
     "Исправлена ошибка автоматической разблокировки по PIN-коду на начальном экране с обоями блокировки Windows: убран преждевременный выход, когда заставка блокировки находится на рабочем столе Default, добавлено трёхэтапное контролируемое пробуждение (VK_SPACE / VK_ESCAPE и касание безопасной пустой области вверху без слепой отправки Enter) с опросом перехода Default → Winlogon, а также автоматический поиск и фокусировка поля PIN через динамический UIA перед вводом — автоматическая разблокировка по PIN теперь срабатывает без ручного перехода к полю входа, с сохранением задержки против блокировки учётной записи и защиты сохранённых учётных данных до ввода.",
     "Полная поддержка прозрачного плавающего шара управления (HUB) в полноэкранном режиме: унифицирован кроссплатформенный интерфейс прозрачного сквозного слоя, благодаря чему в режимах полноэкранного Windows DirectScanout и macOS Metal DirectScanout постоянно отображается легковесный полупрозрачный прижатый к краю плавающий шар (100% сквозное прохождение наведения и кликов с мгновенным выходом из прямого вывода и раскрытием полной панели инструментов, без двоения и дополнительной задержки рендеринга); также включён полноэкранный плавающий шар для дополнительных окон RemoteApp.",
     "Ранее в 1.7.13-31",
@@ -496,6 +512,10 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-33 の更新内容",
+    "Windows Hello PIN のロック解除が成功しているにもかかわらず未解除エラーが誤表示される問題を修正：Windows サービスでの処理中ヘルパー維持、パイプクライアントの安全なドレイン、ロック解除ポーリングの高速化、サービス／クライアント双方での解除状態再確認を追加し、ロック画面終了時の競合誤報を解消しました。",
+    "通常フルスクリーンでも右上の透明な縦型遅延統計 HUD を利用可能にしました：ゲームモード以外の全画面でも遅延・フレームレート・経路統計をリアルタイム表示でき、全画面の透明コントロールボール、半透明／全透明／オフの 3 段階表示、Ctrl+Alt+H（macOS は Control+Option+H）ショートカットを維持。拡張ディスプレイやダイアログ表示時は自動で非表示となり、設定表記も「全画面 HUD 表示」に統一しました。",
+    "Windows のリモートサイレント更新が途中で止まり旧版のまま残る問題を修正：ロック画面やバックグラウンド自動起動インスタンスを起こす専用の終了シグナルを追加し、15 秒の正常終了待機後に同一インストール経路の残留プロセスのみを正確に整理して必要に応じて UI を復元します。さらに永続ログ service/crossdesk-updater.log（診断パッケージに含む）とサービス起動時の前回結果記録を追加し、制御側の再接続が attempt=1 で止まる問題やバージョン未変化時の誤成功表示も修正しました。",
     "1.7.13-32 の更新内容",
     "Windows ロック画面の初期壁紙カーテン上で自動 PIN 解除が失敗する不具合を修正：ロックカーテンが Default 入力デスクトップ上にある際の早期終了を解除し、3 段階の制御ウェイクアップ（VK_SPACE / VK_ESCAPE と上部安全余白のタップ、Enter の盲目送信なし）および Default → Winlogon デスクトップ切り替えポーリングを追加しました。さらに動的 UIA で PIN 入力欄を自動検出・フォーカスしてから入力することで、手動でログイン画面を開かなくてもそのまま自動 PIN 解除を完了でき、アカウントロック防止のバックオフと入力前の保存済み資格情報保護も維持します。",
     "フルスクリーンモードでの透明フローティング制御ボール（HUB）表示に全面対応：クロスプラットフォームで制御ボールの透明パススルーレイヤーインターフェースを統一し、Windows フルスクリーン DirectScanout および macOS フルスクリーン Metal DirectScanout モードでも低負荷の半透明エッジ収納フローティングボールを常時表示（ホバー／クリックを 100% 透過し、即座にダイレクトスキャンアウトを抜けてフルツールバーを展開、二重残像ゼロ・追加描画遅延ゼロ）。あわせて RemoteApp サブウィンドウのフルスクリーン時フローティングボールも解放しました。",
@@ -620,7 +640,11 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-32 업데이트 내용",
+    "1.7.13-33 업데이트 내용",
+    "Windows Hello PIN 잠금 해제가 성공했는데도 원격 로그인 화면에서 잠금을 해제하라는 오류가 잘못 표시되던 문제를 수정했습니다. Windows 서비스의 진행 중 헬퍼 유지, 파이프 클라이언트 정상 배출, 잠금 해제 폴링 가속, 서비스/클라이언트 양측 잠금 해제 상태 재검증을 추가해 잠금 화면 종료 시점의 경합 오탐을 해소했습니다.",
+    "일반 전체 화면 모드에서도 우측 상단 투명 세로형 지연 통계 HUD를 지원합니다. 게임 모드가 아닌 전체 화면에서도 지연 시간, FPS, 라우팅 통계를 실시간으로 확인할 수 있으며 투명 플로팅 컨트롤 볼, 반투명/완전 투명/꺼짐 3단계 모드와 Ctrl+Alt+H(macOS는 Control+Option+H) 단축키를 그대로 유지합니다. 확장 디스플레이 및 팝업에서는 자동으로 숨겨지며 설정 문구도 「전체 화면 상태 HUD」로 통일했습니다.",
+    "Windows 원격 무인 업그레이드가 멈추고 이전 버전에 머물던 문제를 수정했습니다. 잠금 화면 및 백그라운드 자동 시작 인스턴스를 깨우는 전용 종료 신호를 추가하고 15초 정상 대기 후 동일 설치 경로의 잔여 프로세스만 정확히 정리한 뒤 필요 시 UI를 복구합니다. 영구 업데이트 로그 service/crossdesk-updater.log(진단 내보내기 포함)와 서비스 시작 시 직전 결과 기록을 추가했으며, 제어 측 재연결이 attempt=1에서 멈추거나 버전이 그대로인데 성공으로 오인하던 문제도 수정했습니다.",
+    "1.7.13-32 이전 업데이트",
     "Windows 잠금 화면 초기 배경화면 커튼에서 자동 PIN 해제가 실패하던 문제 수정: 잠금 커튼이 Default 입력 데스크톱에 있을 때 조기 종료되던 동작을 해제하고, 3단계 제어 깨우기(VK_SPACE / VK_ESCAPE 및 상단 안전 빈 영역 탭, 무작정 Enter 전송 금지)와 Default → Winlogon 데스크톱 전환 폴링을 추가했습니다. 또한 동적 UIA로 PIN 입력란을 자동 탐색·포커스한 뒤 입력하도록 개선해 로그인 화면을 미리 클릭하지 않아도 바로 자동 PIN 해제를 완료하며, 계정 잠금 방지 백오프와 입력 전 저장된 자격 증명 오삭제 방지를 그대로 유지합니다.",
     "전체 화면 모드에서 투명 플로팅 제어 볼(HUB) 표시 전면 지원: 크로스 플랫폼 투명 패스스루 오버레이 인터페이스를 통합하여 Windows 전체 화면 DirectScanout과 macOS 전체 화면 Metal DirectScanout 모드에서도 저부하 반투명 가장자리 도킹 플로팅 볼을 지속적으로 표시합니다(호버/클릭 100% 통과 및 즉시 직출력 해제 후 전체 도구 모음 확장, 이중 잔상 제로, 추가 렌더링 지연 제로). 단일 앱 원격 제어(RemoteApp) 보조 창의 전체 화면 플로팅 볼도 함께 활성화했습니다.",
     "1.7.13-31 이전 업데이트",
@@ -744,7 +768,11 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-32",
+    "Neuerungen in 1.7.13-33",
+    "Falsche Fehlermeldung nach bereits erfolgreicher Windows-Hello-PIN-Entsperrung behoben: Der Windows-Dienst hält den Hilfsprozess während laufender Entsperrungen aktiv, Pipe-Clients werden sauber entleert, die Entsperrungsabfrage wurde beschleunigt und Dienst sowie Client prüfen den entsperrten Zustand beidseitig nach.",
+    "Transparentes vertikales Latenz- und Statistik-HUD oben rechts jetzt auch im normalen Vollbildmodus verfügbar: Zeigt Latenz, FPS und Verbindungsroute außerhalb des Spielmodus an, behält den transparenten Vollbild-Steuerungsball, die Modi Halbtransparent / Transparent / Aus sowie Ctrl+Alt+H (macOS: Control+Option+H) bei, blendet sich auf erweiterten Bildschirmen und bei Dialogen automatisch aus und heißt in den Einstellungen nun „Vollbild-HUD-Overlay“.",
+    "Blockierte stille Windows-Remote-Upgrades auf der Vorversion behoben: Ein dediziertes Installations-Beendigungssignal weckt Instanzen im Sperrbildschirm oder Hintergrund-Autostart, nach 15 Sekunden sauberer Wartezeit werden gezielt nur verbleibende Prozesse im selben Installationspfad bereinigt und die Oberfläche bei Bedarf neu gestartet; zudem werden persistente Logs unter service/crossdesk-updater.log (im Diagnosepaket enthalten) samt Ergebnisprotokoll beim Dienststart geschrieben sowie hängende Wiederverbindungen bei attempt=1 und falsche Erfolgsmeldungen bei unveränderter Version behoben.",
+    "Früher in 1.7.13-32",
     "Automatische Windows-Hello-PIN-Entsperrung auf dem anfänglichen Sperrbildschirm-Hintergrund behoben: Der vorzeitige Abbruch bei einem Sperrbildschirm-Vorhang auf dem Default-Eingabedesktop wurde entfernt und durch ein dreistufiges kontrolliertes Aufwecken (VK_SPACE / VK_ESCAPE sowie sicheres Antippen im oberen freien Bereich, niemals blindes Senden von Enter) samt Polling des Wechsels Default → Winlogon ergänzt. Anschließend lokalisiert und fokussiert dynamisches UIA das PIN-Eingabefeld vor der Eingabe automatisch, sodass die PIN-Entsperrung ohne vorheriges manuelles Öffnen der Anmeldemaske gelingt — unter Beibehaltung der Kontosperrungs-Abkühlzeit und des Schutzes gespeicherter Zugangsdaten vor der Eingabe.",
     "Transparente schwebende Steuerkugel (HUB) nun vollständig im Vollbildmodus unterstützt: Die plattformübergreifende Schnittstelle für transparente Durchlass-Overlays wurde vereinheitlicht, sodass sowohl im Windows-Vollbild-DirectScanout als auch im macOS-Vollbild-Metal-DirectScanout dauerhaft eine ressourcenschonende, halbtransparente, am Rand angedockte Steuerkugel angezeigt wird (100 % Hover-/Klick-Durchlass mit sofortigem Verlassen von DirectScanout zum Aufklappen der vollständigen Symbolleiste, ohne Doppelbilder oder zusätzliche Rendering-Latenz); zudem wurde die Vollbild-Steuerkugel für RemoteApp-Nebenfenster freigeschaltet.",
     "Früher in 1.7.13-31",
@@ -868,7 +896,11 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.7.13-32",
+    "Nouveautés de la 1.7.13-33",
+    "Correction d’une fausse erreur indiquant de déverrouiller l’écran distant alors que le déverrouillage par code PIN Windows Hello avait déjà réussi : maintien en vie de l’assistant pendant l’opération côté service Windows, vidage propre du canal client, sondage accéléré et double vérification de l’état déverrouillé entre le service et le client.",
+    "Activation du HUD vertical transparent de latence et de statistiques en haut à droite en mode plein écran normal : consultez la latence, les FPS et le routage hors mode Jeu tout en conservant la bulle de contrôle transparente, les modes Semi-transparent / Transparent / Désactivé et le raccourci Ctrl+Alt+H (Control+Option+H sur macOS) ; masquage automatique sur les écrans étendus et les fenêtres modales, avec l’option renommée en « HUD plein écran ».",
+    "Correction du blocage des mises à jour silencieuses à distance sur Windows restant sur l’ancienne version : ajout d’un signal d’arrêt dédié réveillant les instances en écran verrouillé ou démarrées en arrière-plan, nettoyage ciblé après 15 secondes d’attente uniquement pour les processus résiduels du même répertoire d’installation et relance de l’interface si nécessaire ; ajout du journal persistant service/crossdesk-updater.log (inclus dans l’export de diagnostic) avec enregistrement du résultat au démarrage du service, et correction de la reconnexion bloquée à attempt=1 ainsi que des faux succès lorsque la version n’a pas changé.",
+    "Précédemment dans 1.7.13-32",
     "Correction de l’échec du déverrouillage automatique par code PIN depuis l’écran de verrouillage initial (fond d’écran) sous Windows : suppression de la sortie prématurée lorsque le rideau de verrouillage se trouve sur le bureau d’entrée Default, ajout d’un réveil contrôlé en trois étapes (VK_SPACE / VK_ESCAPE et appui sur une zone libre sécurisée en haut, sans jamais envoyer Entrée à l’aveugle) avec suivi de la transition Default → Winlogon, puis localisation et mise au point automatiques du champ PIN via UIA dynamique avant l’injection — le déverrouillage automatique par PIN s’effectue désormais sans devoir ouvrir manuellement l’écran de connexion, tout en préservant la temporisation anti-blocage de compte et la protection des identifiants enregistrés avant l’injection.",
     "Prise en charge complète de la bulle de contrôle flottante transparente (HUB) en mode plein écran : unification multiplateforme de l’interface de surcouche transparente à passage direct afin que Windows DirectScanout et macOS Metal DirectScanout affichent en continu une bulle flottante semi-transparente à faible coût repliée sur le bord (survol et clic transmis à 100 % avec sortie instantanée du scanout direct pour déployer la barre complète, zéro image fantôme et zéro latence de rendu supplémentaire), avec activation simultanée sur les fenêtres secondaires RemoteApp en plein écran.",
     "Précédemment dans 1.7.13-31",
@@ -992,7 +1024,11 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-32",
+    "Novedades de la versión 1.7.13-33",
+    "Se corrigió el falso aviso de error tras haberse completado correctamente el desbloqueo mediante PIN de Windows Hello: el servicio de Windows mantiene activo el proceso auxiliar durante la operación, drena correctamente el canal del cliente, acelera el sondeo de desbloqueo y verifica el estado en ambos extremos (servicio y cliente).",
+    "Se habilitó el HUD vertical transparente de latencia y estadísticas en la esquina superior derecha para el modo de pantalla completa normal: muestra latencia, FPS y ruta en tiempo real fuera del modo Juego, manteniendo el botón flotante transparente, los modos Semitransparente / Transparente / Desactivado y el atajo Ctrl+Alt+H (Control+Option+H en macOS); se oculta automáticamente en pantallas extendidas y cuadros de diálogo, y la opción pasa a llamarse «HUD en pantalla completa».",
+    "Se corrigió el bloqueo de las actualizaciones silenciosas remotas en Windows que dejaban el equipo en la versión anterior: se añadió una señal de cierre dedicada para despertar instancias en pantalla de bloqueo o inicio automático en segundo plano, limpieza precisa tras 15 segundos de espera únicamente de procesos residuales en la misma ruta de instalación y reapertura de la interfaz bajo demanda; se incorporó el registro persistente service/crossdesk-updater.log (incluido en el paquete de diagnóstico) con registro del resultado al iniciar el servicio, además de corregir la reconexión atascada en attempt=1 y el falso éxito cuando la versión no cambiaba.",
+    "Anteriormente en 1.7.13-32",
     "Se corrigió el fallo del desbloqueo automático con PIN desde la cortina inicial de fondo de la pantalla de bloqueo de Windows: se eliminó la salida prematura cuando la cortina de bloqueo está en el escritorio de entrada Default, se añadió un despertar controlado en tres fases (VK_SPACE / VK_ESCAPE más un toque seguro en la zona libre superior, sin enviar Intro a ciegas) con sondeo de transición Default → Winlogon, y se localiza y enfoca automáticamente el campo PIN mediante UIA dinámico antes de inyectar — logrando el desbloqueo automático con PIN sin tener que abrir manualmente el cuadro de inicio de sesión, manteniendo la espera antibloqueo de cuenta y la protección de credenciales guardadas antes de la inyección.",
     "Compatibilidad total con la esfera de control flotante transparente (HUB) en pantalla completa: se unificó la interfaz multiplataforma de capa transparente de paso directo para que tanto DirectScanout de Windows como Metal DirectScanout de macOS muestren de forma continua una esfera flotante semitransparente de bajo consumo acoplada al borde (paso del 100 % al pasar el cursor o hacer clic, con salida instantánea del escaneo directo para desplegar la barra completa, sin doble imagen ni latencia adicional de renderizado), habilitando además la esfera flotante en pantalla completa para ventanas secundarias de RemoteApp.",
     "Anteriormente en 1.7.13-31",
@@ -1116,7 +1152,11 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-32",
+    "Novidades da versão 1.7.13-33",
+    "Corrigido o falso erro após o desbloqueio por PIN do Windows Hello já ter sido concluído com sucesso: o serviço do Windows agora mantém o processo auxiliar ativo durante a operação, drena o pipe do cliente de forma graciosa, acelera a verificação de desbloqueio e confirma o estado desbloqueado tanto no serviço quanto no cliente.",
+    "Liberado o HUD vertical transparente de latência e estatísticas no canto superior direito também no modo tela cheia normal: acompanhe latência, FPS e rota em tempo real fora do modo Jogo mantendo o botão flutuante transparente, os modos Semitransparente / Transparente / Desativado e o atalho Ctrl+Alt+H (Control+Option+H no macOS); oculta-se automaticamente em telas estendidas e janelas modais, com a configuração renomeada para «HUD em tela cheia».",
+    "Corrigida a falha em atualizações remotas silenciosas no Windows que travavam na versão antiga: adicionado sinal dedicado de encerramento para despertar instâncias em tela de bloqueio ou inicialização em segundo plano, limpeza precisa após 15 segundos de espera apenas de processos residuais no mesmo caminho de instalação e reabertura da interface sob demanda; adicionados logs persistentes em service/crossdesk-updater.log (incluídos na exportação de diagnóstico) com registro do resultado na inicialização do serviço, além da correção do travamento de reconexão em attempt=1 e do falso sucesso quando a versão não mudava.",
+    "Anteriormente na versão 1.7.13-32",
     "Corrigida a falha no desbloqueio automático por PIN na cortina inicial de papel de parede da tela de bloqueio do Windows: removida a saída prematura quando a cortina de bloqueio está na área de trabalho de entrada Default, adicionado despertar controlado em três estágios (VK_SPACE / VK_ESCAPE mais toque seguro na área superior vazia, nunca enviando Enter às cegas) com monitoramento da transição Default → Winlogon, e localização e foco automáticos do campo de PIN via UIA dinâmico antes da injeção — permitindo concluir o desbloqueio automático por PIN sem precisar dispensar manualmente a tela de bloqueio, mantendo o recuo antibloqueio e a proteção de credenciais salvas antes da injeção.",
     "Suporte completo à esfera de controle flutuante transparente (HUB) em tela cheia: unificada a interface multiplataforma da camada transparente de passagem direta para que tanto o DirectScanout em tela cheia no Windows quanto o Metal DirectScanout em tela cheia no macOS exibam continuamente uma esfera flutuante semitransparente de baixo custo recolhida na borda (100% de passagem de hover/clique com saída instantânea do scanout direto para expandir a barra completa, zero imagem fantasma dupla e zero latência extra de renderização), liberando também a esfera flutuante em tela cheia nas janelas secundárias do RemoteApp.",
     "Anteriormente na versão 1.7.13-31",
@@ -1240,7 +1280,11 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-32 sürümündeki yenilikler",
+    "1.7.13-33 sürümündeki yenilikler",
+    "Windows Hello PIN kilidi başarıyla açıldığı hâlde hatalı kilit uyarısı verilmesi düzeltildi: Windows hizmetinde işlem sırasında yardımcı süreç canlı tutma, boru istemcisinin düzgün boşaltılması, daha hızlı kilit açma yoklaması ve hizmet ile istemci tarafında çift yönlü doğrulama eklendi.",
+    "Sağ üstteki şeffaf dikey gecikme ve istatistik HUD katmanı normal tam ekran modunda da etkinleştirildi: Oyun modu dışında da anlık gecikme, FPS ve rota verilerini gösterirken şeffaf yüzen kontrol topunu, Yarı şeffaf / Şeffaf / Kapalı modlarını ve Ctrl+Alt+H (macOS’ta Control+Option+H) kısayolunu korur; genişletilmiş ekranlarda ve iletişim kutularında otomatik gizlenir, ayar adı «Tam ekran HUD katmanı» olarak güncellendi.",
+    "Windows uzaktan sessiz yükseltmelerin takılıp eski sürümde kalması giderildi: kilit ekranındaki veya arka planda otomatik başlayan örnekleri uyandıran ayrı bir kapatma sinyali, 15 saniyelik düzgün beklemenin ardından yalnızca aynı kurulum yolundaki kalan süreçlerin hassas temizliği ve gerektiğinde arayüzün yeniden başlatılması eklendi; tanı paketine dâhil edilen kalıcı service/crossdesk-updater.log günlüğü ile hizmet başlangıcında sonuç kaydı getirildi, ayrıca attempt=1 aşamasında takılan yeniden bağlanma ve sürüm değişmeden hatalı başarı bildirimi düzeltildi.",
+    "1.7.13-32 önceki değişiklikler",
     "Windows kilit ekranının başlangıç duvar kâğıdı perdesinde otomatik PIN ile kilit açma sorunu giderildi: kilit perdesi Default giriş masaüstündeyken erken çıkış kaldırıldı; üç aşamalı kontrollü uyandırma (VK_SPACE / VK_ESCAPE ve üstteki güvenli boş alana dokunma, asla körlemesine Enter göndermeden) ile Default → Winlogon masaüstü geçiş takibi eklendi ve giriş yapmadan önce dinamik UIA üzerinden PIN alanını otomatik bulup odaklama sağlandı. Böylece oturum açma kutusuna önceden elle tıklamaya gerek kalmadan otomatik PIN kilidi açma doğrudan tamamlanırken, hesap kilitlenmesine karşı bekleme süresi ve enjeksiyon öncesi kayıtlı kimlik bilgisi koruması da korunur.",
     "Tam ekran modunda şeffaf yüzen kontrol topu (HUB) tam desteği: platformlar arası şeffaf geçiş katmanı arayüzü birleştirilerek hem Windows tam ekran DirectScanout hem de macOS tam ekran Metal DirectScanout modlarında kenara yaslı, düşük maliyetli yarı şeffaf yüzen kontrol topunun kesintisiz gösterilmesi sağlandı (üzerine gelme/tıklama %100 geçirgen olup tam araç çubuğunu açmak için doğrudan taramadan anında çıkar; çift hayalet görüntü ve ek işleme gecikmesi sıfırdır); ayrıca RemoteApp ikincil pencereleri için tam ekran yüzen top da etkinleştirildi.",
     "1.7.13-31 önceki değişiklikler",
@@ -1364,7 +1408,11 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-32",
+    "מה חדש בגרסה 1.7.13-33",
+    "תוקנה שגיאת שווא שדרשה פתיחת נעילה במסך הכניסה המרוחק אף שפתיחת Windows Hello PIN כבר הצליחה: נוספו שמירת תהליך העזר פעיל בשירות Windows בזמן הפעולה, ניקוז תקין של ערוץ הלקוח, בדיקת מצב נעילה מהירה יותר ואימות דו-צדדי בשירות ובלקוח.",
+    "שכבת ה-HUD האנכית השקופה לסטטיסטיקת השהיה בפינה הימנית העליונה נפתחה גם למצב מסך מלא רגיל: מאפשרת צפייה בזמן אמת בהשהיה, בקצב הפריימים ובניתוב מחוץ למצב משחק תוך שמירה על כפתור השליטה הצף השקוף, שלושת המצבים (שקוף למחצה / שקוף / כבוי) וקיצור Ctrl+Alt+H (ב-macOS:‏ Control+Option+H); מוסתרת אוטומטית במסך מורחב ובחלונות דו-שיח, ושם ההגדרה עודכן ל-«שכבת HUD במסך מלא».",
+    "תוקנה תקיעה של שדרוג שקט מרחוק ב-Windows שנותר בגרסה הישנה: נוסף אות כיבוי ייעודי להעיר מופעים במסך נעילה או בהפעלה אוטומטית ברקע, ניקוי ממוקד לאחר המתנה מסודרת של 15 שניות רק לתהליכים שנותרו באותו נתיב התקנה והפעלה מחדש של הממשק לפי צורך; נוסף יומן קבוע ב-service/crossdesk-updater.log (כלול בייצוא האבחון) עם תיעוד תוצאת השדרוג בהפעלת השירות, ותוקנו היתקעות התחברות מחדש ב-attempt=1 ודיווח הצלחה שגוי כשהגרסה לא השתנתה.",
+    "קודם בגרסה 1.7.13-32",
     "תוקן כשל בפתיחה אוטומטית עם PIN במסך הנעילה הראשוני (מסך הטפט) של Windows: הוסרה היציאה המוקדמת כאשר וילון הנעילה נמצא בשולחן העבודה הקלטי Default, נוספה התעוררות מבוקרת בת שלושה שלבים (VK_SPACE / VK_ESCAPE ונגיעה באזור ריק בטוח בחלק העליון, ללא שליחת Enter עיוורת) עם בדיקת מעבר שולחן עבודה Default → Winlogon, וכן איתור ומיקוד אוטומטי של שדה ה-PIN באמצעות UIA דינמי לפני ההזרקה — כך שפתיחת ה-PIN האוטומטית מתבצעת ישירות בלי צורך ללחוץ ידנית למסך ההתחברות, תוך שמירה על השהיית הגנה מפני נעילת חשבון והגנה על אישורים שמורים לפני ההזרקה.",
     "תמיכה מלאה בהצגת כדור הבקרה הצף השקוף (HUB) במצב מסך מלא: אוחד ממשק שכבת המעבר השקופה בין פלטפורמות כך שגם ב-Windows DirectScanout במסך מלא וגם ב-macOS Metal DirectScanout במסך מלא מוצג ברציפות כדור צף חצי-שקוף וחסכוני צמוד לקצה (מעבר מלא של 100% לריחוף ולחיצה עם יציאה מיידית מסריקה ישירה לפתיחת סרגל הכלים המלא, ללא כפילות צלליות וללא תוספת השהיית רינדור), ובנוסף נפתח כדור הבקרה הצף במסך מלא גם לחלונות משניים של RemoteApp.",
     "קודם בגרסה 1.7.13-31",
@@ -1488,7 +1536,11 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-32",
+    "Có gì mới trong phiên bản 1.7.13-33",
+    "Khắc phục lỗi báo sai yêu cầu mở khóa ở màn hình đăng nhập từ xa dù mở khóa bằng Windows Hello PIN đã thành công: bổ sung cơ chế giữ tiến trình hỗ trợ trong dịch vụ Windows khi thao tác đang diễn ra, xả gọn kết nối ống dẫn, tăng tốc kiểm tra trạng thái mở khóa và xác minh hai chiều giữa dịch vụ và máy khách.",
+    "Mở tính năng HUD thống kê độ trễ dạng dọc trong suốt ở góc trên bên phải cho chế độ toàn màn hình thường: xem trực tiếp độ trễ, FPS và tuyến kết nối ngoài chế độ Game trong khi vẫn giữ nút điều khiển nổi trong suốt, 3 chế độ Bán trong suốt / Trong suốt / Tắt và phím tắt Ctrl+Alt+H (Control+Option+H trên macOS); tự động ẩn trên màn hình mở rộng và hộp thoại, đồng thời cập nhật tên tùy chọn thành «HUD toàn màn hình».",
+    "Khắc phục sự cố nâng cấp im lặng từ xa trên Windows bị kẹt ở phiên bản cũ: bổ sung tín hiệu tắt riêng trong quá trình cài đặt để đánh thức tiến trình ở màn hình khóa hoặc tự khởi chạy nền, dọn dẹp chính xác chỉ các tiến trình tồn dư cùng đường dẫn cài đặt sau 15 giây chờ tắt an toàn và mở lại giao diện khi cần; bổ sung nhật ký bền vững service/crossdesk-updater.log (kèm trong gói xuất chẩn đoán) cùng ghi nhận kết quả khi dịch vụ khởi động, đồng thời sửa lỗi kết nối lại bị kẹt ở attempt=1 và báo thành công sai khi phiên bản không thay đổi.",
+    "Trước đó trong bản 1.7.13-32",
     "Sửa lỗi không thể tự động mở khóa bằng PIN trên màn hình hình nền khóa ban đầu của Windows: loại bỏ việc thoát sớm khi màn che khóa đang ở màn hình nhập Default, bổ sung đánh thức có kiểm soát 3 giai đoạn (VK_SPACE / VK_ESCAPE kèm chạm vào vùng trống an toàn phía trên, tuyệt đối không gửi Enter mù quáng) cùng vòng lặp kiểm tra chuyển đổi màn hình Default → Winlogon, rồi tự động tìm và lấy tiêu điểm ô nhập PIN qua UIA động trước khi nhập — giúp tự động mở khóa PIN trực tiếp mà không cần nhấp thủ công vào khung đăng nhập trước, đồng thời vẫn duy trì cơ chế chờ chống khóa tài khoản và không xóa nhầm thông tin đăng nhập đã lưu trước khi nhập.",
     "Hỗ trợ toàn diện hiển thị nút cầu điều khiển nổi trong suốt (HUB) ở chế độ toàn màn hình: thống nhất giao diện lớp phủ xuyên suốt trong suốt đa nền tảng để cả Windows DirectScanout toàn màn hình và macOS Metal DirectScanout toàn màn hình luôn hiển thị nút cầu nổi bán trong suốt gọn cạnh với chi phí thấp (di chuột/nhấp xuyên suốt 100%, thoát quét trực tiếp tức thì để mở thanh công cụ đầy đủ, không bóng mờ kép, không tăng độ trễ kết xuất), đồng thời mở khóa nút cầu nổi toàn màn hình cho các cửa sổ phụ của ứng dụng điều khiển đơn lẻ (RemoteApp).",
     "Trước đó trong bản 1.7.13-31",
