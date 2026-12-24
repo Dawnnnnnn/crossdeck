@@ -2057,7 +2057,11 @@ int main() {
     crossdesk::NormalizeExtendedDisplayResolution(100, 100, &nw, &nh);
     ok &= Expect(nw == 320 && nh == 240, "below-min resolution should clamp to 320x240");
     crossdesk::NormalizeExtendedDisplayResolution(5120, 2880, &nw, &nh);
-    ok &= Expect(nw == 3840 && nh == 2160, "above-max resolution should clamp to 3840x2160");
+    ok &= Expect(nw == 4096 && nh == 2880, "above-max width should clamp to 4096x2880");
+    crossdesk::NormalizeExtendedDisplayResolution(5120, 5120, &nw, &nh);
+    ok &= Expect(nw == 4096 && nh == 4096, "above-max resolution should clamp to 4096x4096");
+    crossdesk::NormalizeExtendedDisplayResolution(2056, 1329, &nw, &nh);
+    ok &= Expect(nw == 2056 && nh == 1328, "odd Retina scaled height should align down to 2056x1328");
     crossdesk::NormalizeExtendedDisplayResolution(1921, 1081, &nw, &nh);
     ok &= Expect(nw == 1920 && nh == 1080, "odd resolution should align down to even");
     crossdesk::NormalizeExtendedDisplayResolution(321, 241, &nw, &nh);
@@ -2225,7 +2229,8 @@ int main() {
              R"({"type":35,"extended_display_command":{"action":5}})",
              R"({"type":35,"extended_display_command":{"action":"start"}})",
              R"({"type":35,"extended_display_command":{"action":"start","width":318,"height":240,"refresh_rate":60}})",
-             R"({"type":35,"extended_display_command":{"action":"start","width":3842,"height":2160,"refresh_rate":60}})",
+             R"({"type":35,"extended_display_command":{"action":"start","width":4098,"height":2160,"refresh_rate":60}})",
+             R"({"type":35,"extended_display_command":{"action":"start","width":1920,"height":4098,"refresh_rate":60}})",
              R"({"type":35,"extended_display_command":{"action":"start","width":1921,"height":1080,"refresh_rate":60}})",
              R"({"type":35,"extended_display_command":{"action":"start","width":1920,"height":1080,"refresh_rate":75}})",
              R"({"type":35,"extended_display_command":{"action":"start","width":1920,"height":1080,"refresh_rate":60,"dpi_percent":115}})",
@@ -2245,6 +2250,102 @@ int main() {
                  std::string(4097, 'x') + R"("}})"}) {
       ok &= Expect(!parsed_ext.from_json(bad_json),
                    "malformed or out-of-bounds extended display wire message must be rejected");
+    }
+
+    // High-resolution / Retina / portrait 4K / 4096x4096 command & status round trips.
+    for (const auto& dim : std::vector<std::pair<int, int>>{
+             {3456, 2234}, {3024, 1964}, {3840, 2400}, {2160, 3840}, {4096, 4096}}) {
+      ok &= Expect(crossdesk::ValidExtendedDisplayResolution(dim.first, dim.second),
+                   "high-res extended display dimension must validate");
+      crossdesk::RemoteAction hi_cmd{};
+      hi_cmd.type = crossdesk::ControlType::extended_display_command;
+      hi_cmd.extended_display_cmd.action = crossdesk::ExtendedDisplayAction::start;
+      hi_cmd.extended_display_cmd.request_id = "hires-1";
+      hi_cmd.extended_display_cmd.placement =
+          crossdesk::ExtendedDisplayPlacement::right;
+      hi_cmd.extended_display_cmd.width = dim.first;
+      hi_cmd.extended_display_cmd.height = dim.second;
+      hi_cmd.extended_display_cmd.refresh_rate = 60;
+      hi_cmd.extended_display_cmd.dpi_percent = 200;
+      const std::string cmd_wire = hi_cmd.to_json();
+      crossdesk::RemoteAction cmd_dec{};
+      ok &= Expect(!cmd_wire.empty() && cmd_dec.from_json(cmd_wire) &&
+                       cmd_dec.extended_display_cmd == hi_cmd.extended_display_cmd,
+                   "high-res extended_display_command round trip failed");
+
+      crossdesk::RemoteAction hi_st{};
+      hi_st.type = crossdesk::ControlType::extended_display_status;
+      hi_st.extended_display_st.state = crossdesk::ExtendedDisplayState::active;
+      hi_st.extended_display_st.request_id = "hires-1";
+      hi_st.extended_display_st.placement =
+          crossdesk::ExtendedDisplayPlacement::right;
+      hi_st.extended_display_st.applied_width = dim.first;
+      hi_st.extended_display_st.applied_height = dim.second;
+      hi_st.extended_display_st.refresh_rate = 60;
+      hi_st.extended_display_st.dpi_percent = 200;
+      hi_st.extended_display_st.left = 1920;
+      hi_st.extended_display_st.top = 0;
+      hi_st.extended_display_st.right = 1920 + dim.first;
+      hi_st.extended_display_st.bottom = dim.second;
+      hi_st.extended_display_st.allow_input = true;
+      const std::string st_wire = hi_st.to_json();
+      crossdesk::RemoteAction st_dec{};
+      ok &= Expect(!st_wire.empty() && st_dec.from_json(st_wire) &&
+                       st_dec.extended_display_st == hi_st.extended_display_st,
+                   "high-res extended_display_status round trip failed");
+    }
+
+    // Legacy host (< 1.7.13-35) version boundary and proportional even clamping.
+    for (const auto& legacy_ver : std::vector<std::string>{
+             "1.7.13-34", "v1.7.13-34", "1.7.13-34-20261224", "1.7.13",
+             "1.7.13-20261224", "1.7.12-99", "1.6.99-1", "0.9.5"}) {
+      ok &= Expect(crossdesk::IsLegacyExtendedDisplayResolutionHostVersion(legacy_ver),
+                   "versions strictly older than 1.7.13-35 must be classified as legacy");
+    }
+    for (const auto& modern_or_unknown : std::vector<std::string>{
+             "1.7.13-35", "v1.7.13-35", "1.7.13-35-20261224", "1.7.13-36",
+             "1.7.14", "1.7.14-0", "1.8.0", "2.0.0", "", "dev", "unknown", "1"}) {
+      ok &= Expect(!crossdesk::IsLegacyExtendedDisplayResolutionHostVersion(modern_or_unknown),
+                   "versions >= 1.7.13-35 or empty/unparseable must not be downgraded");
+    }
+
+    {
+      int cw = 0;
+      int ch = 0;
+      const bool clamped_mbp = crossdesk::ClampExtendedDisplayResolutionForLegacyHost(
+          3456, 2234, &cw, &ch);
+      const double orig_aspect = 3456.0 / 2234.0;
+      const double clamped_aspect = static_cast<double>(cw) / static_cast<double>(ch);
+      ok &= Expect(clamped_mbp && cw <= 3840 && ch == 2160 && (cw % 2) == 0 &&
+                       (ch % 2) == 0 && cw == 3342 &&
+                       (orig_aspect - clamped_aspect) > -0.005 &&
+                       (orig_aspect - clamped_aspect) < 0.005,
+                   "3456x2234 legacy clamp must preserve aspect ratio and even pixels <= 3840x2160");
+
+      ok &= Expect(crossdesk::ClampExtendedDisplayResolutionForLegacyHost(
+                       3840, 2400, &cw, &ch) &&
+                       cw == 3456 && ch == 2160,
+                   "3840x2400 legacy clamp should scale to 3456x2160");
+      ok &= Expect(crossdesk::ClampExtendedDisplayResolutionForLegacyHost(
+                       2160, 3840, &cw, &ch) &&
+                       cw == 1214 && ch == 2160 && (cw % 2) == 0,
+                   "portrait 2160x3840 legacy clamp should scale to 1214x2160");
+      ok &= Expect(crossdesk::ClampExtendedDisplayResolutionForLegacyHost(
+                       4096, 4096, &cw, &ch) &&
+                       cw == 2160 && ch == 2160,
+                   "4096x4096 legacy clamp should scale to 2160x2160");
+      ok &= Expect(crossdesk::ClampExtendedDisplayResolutionForLegacyHost(
+                       4096, 2160, &cw, &ch) &&
+                       cw == 3840 && ch == 2024,
+                   "4096x2160 legacy clamp should scale to 3840x2024");
+      ok &= Expect(!crossdesk::ClampExtendedDisplayResolutionForLegacyHost(
+                       3840, 2160, &cw, &ch) &&
+                       cw == 3840 && ch == 2160,
+                   "3840x2160 must not be modified by legacy clamp");
+      ok &= Expect(!crossdesk::ClampExtendedDisplayResolutionForLegacyHost(
+                       3024, 1964, &cw, &ch) &&
+                       cw == 3024 && ch == 1964,
+                   "3024x1964 already fits legacy ceiling and must stay unchanged");
     }
   }
 

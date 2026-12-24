@@ -202,7 +202,8 @@ export global UiStrings {
     in-out property <string> extended-display-resolution: "Resolution";
     in-out property <string> extended-display-custom-width: "Width";
     in-out property <string> extended-display-custom-height: "Height";
-    in-out property <string> extended-display-custom-resolution-hint: "Range: 320–3840 × 240–2160 (even pixels)";
+    in-out property <string> extended-display-custom-resolution-hint: "Range: 320–4096 × 240–4096 (even pixels)";
+    in-out property <string> extended-display-hidpi-hint: "For HiDPI displays, choose the native resolution and adjust scale (e.g. 150%–200%) for crisp text and comfortable workspace.";
     in-out property <string> extended-display-dpi: "Scale (DPI)";
     in-out property <string> extended-display-reset-position: "Reset to auto edge";
     in-out property <string> extended-display-refresh-rate: "Refresh rate";
@@ -1345,6 +1346,8 @@ export component MainWindow inherits Window {
     in-out property <bool> extended-display-connect-open: false;
     in property <string> extended-display-connect-device-name: "";
     in property <[string]> extended-display-resolution-options;
+    in property <int> extended-display-connect-custom-resolution-index: 5;
+    in property <bool> extended-display-connect-show-hidpi-hint: false;
     in property <[string]> extended-display-dpi-options;
     in-out property <int> extended-display-connect-placement: 1;
     in-out property <int> extended-display-connect-resolution-index: 0;
@@ -1356,6 +1359,8 @@ export component MainWindow inherits Window {
     in-out property <bool> extended-display-connect-has-custom-position: false;
     in property <string> extended-display-connect-custom-position-text: "";
     in-out property <string> extended-display-connect-error: "";
+    callback extended-display-connect-resolution-changed(int);
+    callback extended-display-connect-dpi-changed(int);
     callback confirm-extended-display-connect(int, int, string, string, int, int, bool, bool);
     callback cancel-extended-display-connect();
     in-out property <bool> extended-display-share-open: false;
@@ -3867,9 +3872,11 @@ export component MainWindow inherits Window {
         extended-screen-label: UiStrings.extended-display-secondary-screen;
         resolution-label: UiStrings.extended-display-resolution;
         resolution-options: root.extended-display-resolution-options;
+        custom-resolution-index: root.extended-display-connect-custom-resolution-index;
         custom-width-label: UiStrings.extended-display-custom-width;
         custom-height-label: UiStrings.extended-display-custom-height;
         custom-resolution-hint: UiStrings.extended-display-custom-resolution-hint;
+        hidpi-hint: root.extended-display-connect-show-hidpi-hint ? UiStrings.extended-display-hidpi-hint : "";
         dpi-label: UiStrings.extended-display-dpi;
         dpi-options: root.extended-display-dpi-options;
         refresh-rate-label: UiStrings.extended-display-refresh-rate;
@@ -3888,6 +3895,12 @@ export component MainWindow inherits Window {
         refresh-rate-index <=> root.extended-display-connect-refresh-index;
         allow-input <=> root.extended-display-connect-allow-input;
         has-custom-position <=> root.extended-display-connect-has-custom-position;
+        resolution-changed(idx) => {
+            root.extended-display-connect-resolution-changed(idx);
+        }
+        dpi-changed(idx) => {
+            root.extended-display-connect-dpi-changed(idx);
+        }
         confirmed(p, res, cw, ch, hz, dpi, inp, keep-pos) => {
             root.confirm-extended-display-connect(p, res, cw, ch, hz, dpi, inp, keep-pos);
         }

@@ -49,9 +49,9 @@ final class RemoteExtendedDisplay {
     static final int PLACEMENT_BOTTOM = 3;
 
     static final int MIN_WIDTH = 320;
-    static final int MAX_WIDTH = 3840;
+    static final int MAX_WIDTH = 4096;
     static final int MIN_HEIGHT = 240;
-    static final int MAX_HEIGHT = 2160;
+    static final int MAX_HEIGHT = 4096;
     static final int DEFAULT_WIDTH = 1920;
     static final int DEFAULT_HEIGHT = 1080;
 
@@ -714,9 +714,9 @@ final class RemoteExtendedDisplay {
 
         LinearLayout customResRow = ui.row();
         EditText widthInput = createDimensionInput(
-                activity, ui, bi("宽 320-3840", "W 320-3840"), draft.width);
+                activity, ui, bi("宽 320-4096", "W 320-4096"), draft.width);
         EditText heightInput = createDimensionInput(
-                activity, ui, bi("高 240-2160", "H 240-2160"), draft.height);
+                activity, ui, bi("高 240-4096", "H 240-4096"), draft.height);
         TextView timesLabel = ui.text(" × ", 15, true);
         timesLabel.setTextColor(ui.secondary);
         timesLabel.setPadding(ui.dp(6), 0, ui.dp(6), 0);
@@ -736,15 +736,15 @@ final class RemoteExtendedDisplay {
                 if (parsed == null) {
                     resDetail.setTextColor(ui.red);
                     resDetail.setText(bi(
-                            "请输入合法分辨率：宽 320–3840，高 240–2160（奇数自动对齐偶数）。",
-                            "Enter valid resolution: width 320–3840, height 240–2160 (odd rounds down to even)."));
+                            "请输入合法分辨率：宽 320–4096，高 240–4096（奇数自动对齐偶数）。",
+                            "Enter valid resolution: width 320–4096, height 240–4096 (odd rounds down to even)."));
                 } else {
                     resDetail.setTextColor(ui.secondary);
                     draft.width = parsed[0];
                     draft.height = parsed[1];
                     resDetail.setText(biFormat(
-                            "将应用：{0} × {1}（范围 320–3840 × 240–2160）",
-                            "Will apply: {0} × {1} (range 320–3840 × 240–2160)",
+                            "将应用：{0} × {1}（范围 320–4096 × 240–4096）",
+                            "Will apply: {0} × {1} (range 320–4096 × 240–4096)",
                             parsed[0], parsed[1]));
                 }
             } else {
@@ -923,8 +923,8 @@ final class RemoteExtendedDisplay {
                     if (parsed == null) {
                         resDetail.setTextColor(ui.red);
                         resDetail.setText(bi(
-                                "请输入合法分辨率：宽 320–3840，高 240–2160（奇数自动对齐偶数）。",
-                                "Enter valid resolution: width 320–3840, height 240–2160 (odd rounds down to even)."));
+                                "请输入合法分辨率：宽 320–4096，高 240–4096（奇数自动对齐偶数）。",
+                                "Enter valid resolution: width 320–4096, height 240–4096 (odd rounds down to even)."));
                         return;
                     }
                     draft.width = parsed[0];

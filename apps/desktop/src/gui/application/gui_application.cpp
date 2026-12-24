@@ -149,6 +149,8 @@
 #include "window_geometry.h"
 #include "window_presentation.h"
 #include "window_work_area.h"
+#define CROSSDESK_LOCAL_DISPLAY_MODES_PLATFORM 1
+#include "application/local_display_modes.h"
 
 namespace crossdesk {
 namespace {
@@ -2705,6 +2707,10 @@ struct GuiApplication::SlintUi {
     std::string preference_key;
     int local_match_width = kDefaultExtendedDisplayWidth;
     int local_match_height = kDefaultExtendedDisplayHeight;
+    int custom_resolution_index = 0;
+    bool is_hidpi_display = false;
+    bool user_touched_dpi = false;
+    std::vector<ExtendedDisplayResolutionOption> resolution_options;
     ExtendedDisplayPlacement loaded_placement = ExtendedDisplayPlacement::right;
     int loaded_effective_width = kDefaultExtendedDisplayWidth;
     int loaded_effective_height = kDefaultExtendedDisplayHeight;
@@ -4506,6 +4512,31 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
       });
   main->on_cancel_extended_display_connect([this] {
     CancelExtendedDisplayConnect();
+  });
+  main->on_extended_display_connect_resolution_changed([this](int index) {
+    if (!ui_ || !ui_->extended_display_connect.open) return;
+    auto& dlg = ui_->extended_display_connect;
+    if (index < 0 ||
+        static_cast<std::size_t>(index) >= dlg.resolution_options.size()) {
+      return;
+    }
+    const auto& opt = dlg.resolution_options[static_cast<std::size_t>(index)];
+    if (opt.kind != ExtendedDisplayResolutionOption::Kind::Custom &&
+        opt.width > 0 && opt.height > 0) {
+      ui_->main->set_extended_display_connect_custom_width(
+          UiText(std::to_string(opt.width)));
+      ui_->main->set_extended_display_connect_custom_height(
+          UiText(std::to_string(opt.height)));
+    }
+    if (!dlg.user_touched_dpi &&
+        opt.kind != ExtendedDisplayResolutionOption::Kind::Custom) {
+      ui_->main->set_extended_display_connect_dpi_index(
+          ExtendedDisplayDpiScaleIndex(opt.suggested_dpi_percent));
+    }
+  });
+  main->on_extended_display_connect_dpi_changed([this](int) {
+    if (!ui_ || !ui_->extended_display_connect.open) return;
+    ui_->extended_display_connect.user_touched_dpi = true;
   });
   main->on_open_extended_display_share([this] {
     OpenExtendedDisplayShareDialog();
@@ -16409,16 +16440,6 @@ void GuiApplication::SyncHomeRemoteUpdateDialog() {
 
 namespace {
 
-constexpr int kExtendedDisplayCustomResolutionIndex = 5;
-
-int ExtendedDisplayPresetIndex(int width, int height) noexcept {
-  if (width == 1920 && height == 1080) return 1;
-  if (width == 2560 && height == 1440) return 2;
-  if (width == 2560 && height == 1600) return 3;
-  if (width == 3840 && height == 2160) return 4;
-  return -1;
-}
-
 int ExtendedDisplayRefreshIndex(int refresh_rate) noexcept {
   const int normalized = NormalizeExtendedDisplayRefreshRate(refresh_rate);
   if (normalized >= 120) return 2;
@@ -16427,13 +16448,7 @@ int ExtendedDisplayRefreshIndex(int refresh_rate) noexcept {
 }
 
 int ExtendedDisplayDpiIndex(int dpi_percent) noexcept {
-  const int normalized = NormalizeExtendedDisplayDpiPercent(dpi_percent);
-  for (std::size_t i = 0; i < kExtendedDisplayDpiScales.size(); ++i) {
-    if (kExtendedDisplayDpiScales[i] == normalized) {
-      return static_cast<int>(i);
-    }
-  }
-  return 0;
+  return ExtendedDisplayDpiScaleIndex(dpi_percent);
 }
 
 bool ParseExtendedDisplayDimension(std::string_view text, int min_v, int max_v,
@@ -16567,33 +16582,58 @@ void GuiApplication::OpenExtendedDisplayConnectDialog(
         : FormatPeerId(remote_id.c_str());
   }
 
-  DisplayResolution matched{kDefaultExtendedDisplayWidth,
-                            kDefaultExtendedDisplayHeight};
   const SDL_DisplayID display =
       window_work_area::DisplayOf(ui_->main->window());
-  if (const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(display)) {
-    const auto candidate =
-        ComputeLocalMatchResolution(mode->w, mode->h, mode->pixel_density);
-    if (ValidDisplayResolution(candidate)) {
-      matched = candidate;
+  const LocalDisplayModeInventory inventory =
+      QueryLocalDisplayModeInventory(ui_->main->window(), display);
+  dlg.resolution_options = BuildExtendedDisplayResolutionOptions(inventory);
+  dlg.custom_resolution_index =
+      static_cast<int>(dlg.resolution_options.size()) - 1;
+  dlg.is_hidpi_display =
+      inventory.is_hidpi ||
+      (!dlg.resolution_options.empty() &&
+       dlg.resolution_options.front().is_native_hidpi);
+  if (!dlg.resolution_options.empty()) {
+    dlg.local_match_width = dlg.resolution_options.front().width;
+    dlg.local_match_height = dlg.resolution_options.front().height;
+  } else {
+    dlg.local_match_width = kDefaultExtendedDisplayWidth;
+    dlg.local_match_height = kDefaultExtendedDisplayHeight;
+  }
+
+  std::vector<slint::SharedString> res_options;
+  res_options.reserve(dlg.resolution_options.size());
+  const std::string match_local_prefix = localization::Literal("匹配本机", lang);
+  const std::string native_tag = localization::Literal("原生", lang);
+  const std::string supported_tag = localization::Literal("本机支持", lang);
+  const std::string custom_label = localization::Literal("自定义", lang);
+  for (const auto& opt : dlg.resolution_options) {
+    switch (opt.kind) {
+      case ExtendedDisplayResolutionOption::Kind::MatchLocalNative: {
+        std::string label = match_local_prefix + " (" +
+                            std::to_string(opt.width) + "×" +
+                            std::to_string(opt.height);
+        if (opt.is_native_hidpi) {
+          label += " · " + native_tag;
+        }
+        label += ")";
+        res_options.push_back(UiText(label));
+        break;
+      }
+      case ExtendedDisplayResolutionOption::Kind::LocalSupported:
+        res_options.push_back(UiText(std::to_string(opt.width) + " × " +
+                                     std::to_string(opt.height) + " (" +
+                                     supported_tag + ")"));
+        break;
+      case ExtendedDisplayResolutionOption::Kind::CommonPreset:
+        res_options.push_back(UiText(std::to_string(opt.width) + " × " +
+                                     std::to_string(opt.height)));
+        break;
+      case ExtendedDisplayResolutionOption::Kind::Custom:
+        res_options.push_back(UiText(custom_label));
+        break;
     }
   }
-  NormalizeExtendedDisplayResolution(matched.width, matched.height,
-                                     &dlg.local_match_width,
-                                     &dlg.local_match_height);
-
-  const std::string auto_label =
-      localization::Literal("匹配本机", lang) + " (" +
-      std::to_string(dlg.local_match_width) + "×" +
-      std::to_string(dlg.local_match_height) + ")";
-  std::vector<slint::SharedString> res_options{
-      UiText(auto_label),
-      UiText("1920 × 1080"),
-      UiText("2560 × 1440"),
-      UiText("2560 × 1600"),
-      UiText("3840 × 2160"),
-      UiText(localization::Literal("自定义", lang)),
-  };
 
   std::vector<slint::SharedString> dpi_options;
   dpi_options.reserve(kExtendedDisplayDpiScales.size());
@@ -16610,16 +16650,21 @@ void GuiApplication::OpenExtendedDisplayConnectDialog(
           dlg.is_lan, dlg.target_id, dlg.lan_address, dlg.lan_port,
           &dlg.preference_key);
 
+  const int default_match_dpi =
+      !dlg.resolution_options.empty()
+          ? dlg.resolution_options.front().suggested_dpi_percent
+          : 0;
   ExtendedDisplayPlacement initial_placement = ExtendedDisplayPlacement::right;
   int initial_res_index = 0;
   int initial_effective_w = dlg.local_match_width;
   int initial_effective_h = dlg.local_match_height;
   int initial_refresh_index = 0;
-  int initial_dpi_index = 0;
+  int initial_dpi_index = ExtendedDisplayDpiIndex(default_match_dpi);
   bool initial_allow_input = true;
   bool initial_has_custom_pos = false;
   int initial_custom_left = 0;
   int initial_custom_top = 0;
+  dlg.user_touched_dpi = false;
 
   if (saved.has_saved) {
     initial_placement = saved.placement;
@@ -16627,20 +16672,40 @@ void GuiApplication::OpenExtendedDisplayConnectDialog(
       initial_effective_w = saved.width;
       initial_effective_h = saved.height;
       if (saved.use_custom_resolution) {
-        initial_res_index = kExtendedDisplayCustomResolutionIndex;
-      } else if (const int preset =
-                     ExtendedDisplayPresetIndex(saved.width, saved.height);
-                 preset > 0) {
-        initial_res_index = preset;
-      } else if (saved.width == dlg.local_match_width &&
-                 saved.height == dlg.local_match_height) {
-        initial_res_index = 0;
+        initial_res_index = dlg.custom_resolution_index;
+      } else if (const int matched_idx =
+                     FindExtendedDisplayResolutionOptionIndex(
+                         dlg.resolution_options, saved.width, saved.height);
+                 matched_idx >= 0) {
+        initial_res_index = matched_idx;
       } else {
-        initial_res_index = kExtendedDisplayCustomResolutionIndex;
+        initial_res_index = dlg.custom_resolution_index;
       }
     }
     initial_refresh_index = ExtendedDisplayRefreshIndex(saved.refresh_rate);
-    initial_dpi_index = ExtendedDisplayDpiIndex(saved.dpi_percent);
+    const int loaded_opt_suggested_dpi =
+        (initial_res_index >= 0 &&
+         static_cast<std::size_t>(initial_res_index) <
+             dlg.resolution_options.size())
+            ? dlg.resolution_options[static_cast<std::size_t>(initial_res_index)]
+                  .suggested_dpi_percent
+            : 0;
+    if (saved.dpi_percent > 0) {
+      initial_dpi_index = ExtendedDisplayDpiIndex(saved.dpi_percent);
+      dlg.user_touched_dpi =
+          (NormalizeExtendedDisplayDpiPercent(saved.dpi_percent) !=
+           loaded_opt_suggested_dpi);
+    } else if (initial_res_index == 0 && !dlg.resolution_options.empty() &&
+               dlg.resolution_options.front().is_native_hidpi &&
+               default_match_dpi > 0) {
+      // Existing Auto preference upgrading onto a HiDPI native match adopts the
+      // sharp native DPI recommendation instead of tiny 100% UI.
+      initial_dpi_index = ExtendedDisplayDpiIndex(default_match_dpi);
+      dlg.user_touched_dpi = false;
+    } else {
+      initial_dpi_index = 0;
+      dlg.user_touched_dpi = false;
+    }
     initial_allow_input = saved.allow_input;
     if (saved.has_custom_position &&
         ValidExtendedDisplayCustomCoord(saved.custom_left) &&
@@ -16669,6 +16734,9 @@ void GuiApplication::OpenExtendedDisplayConnectDialog(
   ui_->main->set_extended_display_resolution_options(
       std::make_shared<slint::VectorModel<slint::SharedString>>(
           std::move(res_options)));
+  ui_->main->set_extended_display_connect_custom_resolution_index(
+      dlg.custom_resolution_index);
+  ui_->main->set_extended_display_connect_show_hidpi_hint(dlg.is_hidpi_display);
   ui_->main->set_extended_display_dpi_options(
       std::make_shared<slint::VectorModel<slint::SharedString>>(
           std::move(dpi_options)));
@@ -16706,49 +16774,35 @@ void GuiApplication::ConfirmExtendedDisplayConnect(
 
   bool use_custom_resolution = false;
   bool match_local = false;
-  switch (resolution_index) {
-    case 1:
-      cmd.width = 1920;
-      cmd.height = 1080;
-      break;
-    case 2:
-      cmd.width = 2560;
-      cmd.height = 1440;
-      break;
-    case 3:
-      cmd.width = 2560;
-      cmd.height = 1600;
-      break;
-    case 4:
-      cmd.width = 3840;
-      cmd.height = 2160;
-      break;
-    case kExtendedDisplayCustomResolutionIndex: {
-      int custom_w = 0;
-      int custom_h = 0;
-      if (!ParseExtendedDisplayDimension(custom_width_text,
-                                         kMinExtendedDisplayWidth,
-                                         kMaxExtendedDisplayWidth, &custom_w) ||
-          !ParseExtendedDisplayDimension(
-              custom_height_text, kMinExtendedDisplayHeight,
-              kMaxExtendedDisplayHeight, &custom_h)) {
-        ui_->main->set_extended_display_connect_error(UiText(
-            localization::Literal(
-                "请输入有效的自定义分辨率（宽 320–3840、高 240–2160，须为偶数）。",
-                lang)));
-        return;
-      }
-      cmd.width = custom_w;
-      cmd.height = custom_h;
-      use_custom_resolution = true;
-      break;
+  if (resolution_index == dlg.custom_resolution_index) {
+    int custom_w = 0;
+    int custom_h = 0;
+    if (!ParseExtendedDisplayDimension(custom_width_text,
+                                       kMinExtendedDisplayWidth,
+                                       kMaxExtendedDisplayWidth, &custom_w) ||
+        !ParseExtendedDisplayDimension(
+            custom_height_text, kMinExtendedDisplayHeight,
+            kMaxExtendedDisplayHeight, &custom_h)) {
+      ui_->main->set_extended_display_connect_error(UiText(
+          localization::Literal(
+              "请输入有效的自定义分辨率（宽 320–4096、高 240–4096，须为偶数）。",
+              lang)));
+      return;
     }
-    case 0:
-    default:
-      cmd.width = dlg.local_match_width;
-      cmd.height = dlg.local_match_height;
-      match_local = true;
-      break;
+    cmd.width = custom_w;
+    cmd.height = custom_h;
+    use_custom_resolution = true;
+  } else if (resolution_index > 0 &&
+             static_cast<std::size_t>(resolution_index) <
+                 dlg.resolution_options.size()) {
+    const auto& opt =
+        dlg.resolution_options[static_cast<std::size_t>(resolution_index)];
+    cmd.width = opt.width;
+    cmd.height = opt.height;
+  } else {
+    cmd.width = dlg.local_match_width;
+    cmd.height = dlg.local_match_height;
+    match_local = true;
   }
   switch (refresh_index) {
     case 1:
@@ -16889,6 +16943,7 @@ void GuiApplication::ConfirmExtendedDisplayConnect(
 void GuiApplication::CancelExtendedDisplayConnect() {
   if (!ui_) return;
   ui_->extended_display_connect = {};
+  ui_->main->set_extended_display_connect_show_hidpi_hint(false);
   ui_->main->set_extended_display_connect_has_custom_position(false);
   ui_->main->set_extended_display_connect_custom_position_text("");
   ui_->main->set_extended_display_connect_error("");

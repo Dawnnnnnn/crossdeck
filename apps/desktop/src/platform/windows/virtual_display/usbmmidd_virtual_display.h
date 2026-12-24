@@ -79,6 +79,10 @@ bool UnplugUsbmmiddMonitor(const UsbmmiddPackage& package, DWORD timeout_ms,
                            std::string* error);
 bool ChooseUsbmmiddDisplayMode(const std::wstring& device,
                               VirtualDisplayMode requested, VirtualDisplayMode* chosen);
+// Returns true when |device_name| currently exposes an exact (width x height)
+// 32-bpp mode in its active usbmmidd driver mode table.
+bool UsbmmiddDeviceSupportsMode(const std::wstring& device_name, int width,
+                                int height);
 // Applies a temporary mode to usbmmidd only while no physical screen is active.
 // Never persists the virtual resolution in Windows display configuration.
 bool ApplyUsbmmiddDisplayMode(VirtualDisplayMode requested, std::string* error);

@@ -19,6 +19,10 @@ bool ConfigureOpaqueWindowChrome(void* slint_view);
 // Centers the complete AppKit window frame in its screen's usable area.
 // Returns false until its native window and screen are ready.
 bool CenterNativeWindowOnScreen(void* slint_view);
+// Resolves the CGDirectDisplayID and backingScaleFactor for the screen holding
+// |slint_view| (AppKit NSView*), falling back to the main screen/display.
+std::uint32_t MacDisplayIdForWindow(void* slint_view,
+                                    float* backing_scale_out = nullptr);
 
 // Configures the connection or DeskHub window with a native titlebar.
 // Both the connection window and DeskHub are resizable. |slint_view| is its

@@ -7,6 +7,8 @@
 #include <remote_action.h>
 #include <remote_app_protocol.h>
 
+#include "application/local_display_modes.h"
+#include "application/local_resolution_match.h"
 #include "application/remote_update_reconnect.h"
 #include "captured_cursor_image.h"
 #include "cursor_image.h"
@@ -1157,6 +1159,237 @@ int main() {
       }
       std::filesystem::remove_all(tmp_dir, ec);
 #endif
+    }
+
+    // 9. ComputeLocalMatchResolution pixel-budget check &
+    // BuildExtendedDisplayResolutionOptions across macOS/Windows/Linux/fallback.
+    {
+      // MBP 16" (7.72M <= 8.29M) and MBP 14" (5.94M <= 8.29M) hit 1:1 native;
+      // 5K (14.7M > 8.29M) and 16:10 4K (9.21M > 8.29M) fall back to 2x logical.
+      const auto mbp16 = crossdesk::ComputeLocalMatchResolution(1728, 1117, 2.0f);
+      const auto mbp14 = crossdesk::ComputeLocalMatchResolution(1512, 982, 2.0f);
+      const auto mba15 = crossdesk::ComputeLocalMatchResolution(1440, 932, 2.0f);
+      const auto uhd4k = crossdesk::ComputeLocalMatchResolution(1920, 1080, 2.0f);
+      const auto imac5k = crossdesk::ComputeLocalMatchResolution(2560, 1440, 2.0f);
+      const auto uhd1610 = crossdesk::ComputeLocalMatchResolution(1920, 1200, 2.0f);
+      const auto fhd1x = crossdesk::ComputeLocalMatchResolution(1920, 1080, 1.0f);
+      ok &= Expect(mbp16.width == 3456 && mbp16.height == 2234 &&
+                       mbp14.width == 3024 && mbp14.height == 1964 &&
+                       mba15.width == 2880 && mba15.height == 1864 &&
+                       uhd4k.width == 3840 && uhd4k.height == 2160 &&
+                       imac5k.width == 2560 && imac5k.height == 1440 &&
+                       uhd1610.width == 1920 && uhd1610.height == 1200 &&
+                       fhd1x.width == 1920 && fhd1x.height == 1080,
+                   "ComputeLocalMatchResolution pixel-budget matching mismatch");
+
+      using Kind = crossdesk::ExtendedDisplayResolutionOption::Kind;
+
+      // Fixture A: macOS MBP 16" default mode (native 3456x2234, logical 1728x1117).
+      {
+        crossdesk::LocalDisplayModeInventory inv{};
+        inv.native_physical_width = 3456;
+        inv.native_physical_height = 2234;
+        inv.current_logical_width = 1728;
+        inv.current_logical_height = 1117;
+        inv.display_scale = 2.0f;
+        inv.is_hidpi = true;
+        inv.supported_modes = {
+            {3456, 2234, true, false, 0},
+            {2056, 1329, false, false, 0},
+            {1728, 1117, false, true, 0},
+            {1728, 1117, false, true, 0},  // duplicate
+            {1496, 967, false, false, 0},
+            {1312, 848, false, false, 0},
+            {1168, 755, false, false, 0},
+        };
+        const auto opts = crossdesk::BuildExtendedDisplayResolutionOptions(inv);
+        ok &= Expect(opts.size() == 11 &&
+                         opts[0].kind == Kind::MatchLocalNative &&
+                         opts[0].width == 3456 && opts[0].height == 2234 &&
+                         opts[0].is_native_hidpi &&
+                         opts[0].suggested_dpi_percent == 200,
+                     "MBP 16 default index 0 must be 3456x2234 native with 200% DPI");
+        ok &= Expect(opts[1].kind == Kind::LocalSupported &&
+                         opts[1].width == 2056 && opts[1].height == 1328 &&
+                         opts[1].suggested_dpi_percent == 100 &&
+                         opts[2].kind == Kind::LocalSupported &&
+                         opts[2].width == 1728 && opts[2].height == 1116 &&
+                         opts[2].is_current_logical &&
+                         opts[2].suggested_dpi_percent == 100 &&
+                         opts[3].kind == Kind::LocalSupported &&
+                         opts[3].width == 1496 && opts[3].height == 966 &&
+                         opts[3].suggested_dpi_percent == 100 &&
+                         opts[4].width == 1312 && opts[4].height == 848 &&
+                         opts[5].width == 1168 && opts[5].height == 754,
+                     "MBP 16 local modes must be even-aligned, deduplicated, area-descending, and 100% DPI");
+        ok &= Expect(opts.back().kind == Kind::Custom &&
+                         crossdesk::FindExtendedDisplayResolutionOptionIndex(
+                             opts, 2056, 1328) == 1 &&
+                         crossdesk::FindExtendedDisplayResolutionOptionIndex(
+                             opts, 3456, 2234) == 0 &&
+                         crossdesk::FindExtendedDisplayResolutionOptionIndex(
+                             opts, 1600, 900) == -1,
+                     "MBP 16 custom item and option lookup mismatch");
+      }
+
+      // Fixture B: macOS MBP 16" "More Space" (logical 2056x1329, 2x offscreen 4112x2658).
+      {
+        crossdesk::LocalDisplayModeInventory inv{};
+        inv.native_physical_width = 3456;
+        inv.native_physical_height = 2234;
+        inv.current_logical_width = 2056;
+        inv.current_logical_height = 1329;
+        inv.display_scale = 2.0f;
+        inv.is_hidpi = true;
+        inv.supported_modes = {
+            {4112, 2658, false, false, 0},  // oversampled buffer must be excluded
+            {2056, 1329, false, true, 0},
+            {1728, 1117, false, false, 0},
+            {1496, 967, false, false, 0},
+        };
+        const auto opts = crossdesk::BuildExtendedDisplayResolutionOptions(inv);
+        ok &= Expect(!opts.empty() && opts[0].kind == Kind::MatchLocalNative &&
+                         opts[0].width == 3456 && opts[0].height == 2234 &&
+                         opts[0].is_native_hidpi &&
+                         opts[0].suggested_dpi_percent == 175 &&
+                         opts[1].width == 2056 && opts[1].height == 1328 &&
+                         opts[1].is_current_logical &&
+                         opts[1].suggested_dpi_percent == 100 &&
+                         crossdesk::FindExtendedDisplayResolutionOptionIndex(
+                             opts, 4112, 2658) == -1,
+                     "MBP 16 More Space must anchor to native 3456x2234 @ 175% DPI and ignore 4112x2658");
+      }
+
+      // Fixture C: Windows 4K @ 150% DPI.
+      {
+        crossdesk::LocalDisplayModeInventory inv{};
+        inv.native_physical_width = 3840;
+        inv.native_physical_height = 2160;
+        inv.current_logical_width = 2560;
+        inv.current_logical_height = 1440;
+        inv.display_scale = 1.5f;
+        inv.is_hidpi = true;
+        inv.supported_modes = {
+            {3840, 2160, true, false, 0},
+            {2560, 1440, false, false, 0},
+            {1920, 1080, false, false, 0},
+        };
+        const auto opts = crossdesk::BuildExtendedDisplayResolutionOptions(inv);
+        ok &= Expect(opts.size() == 5 &&
+                         opts[0].width == 3840 && opts[0].height == 2160 &&
+                         opts[0].is_native_hidpi &&
+                         opts[0].suggested_dpi_percent == 150 &&
+                         opts[1].kind == Kind::LocalSupported &&
+                         opts[1].width == 2560 && opts[1].height == 1440 &&
+                         opts[1].suggested_dpi_percent == 100 &&
+                         opts[2].kind == Kind::LocalSupported &&
+                         opts[2].width == 1920 && opts[2].height == 1080 &&
+                         opts[3].kind == Kind::CommonPreset &&
+                         opts[3].width == 2560 && opts[3].height == 1600 &&
+                         opts[4].kind == Kind::Custom,
+                     "Windows 4K 150% options and deduplication mismatch");
+      }
+
+      // Fixture D: Windows 1080p @ 100% (non-HiDPI).
+      {
+        crossdesk::LocalDisplayModeInventory inv{};
+        inv.native_physical_width = 1920;
+        inv.native_physical_height = 1080;
+        inv.current_logical_width = 1920;
+        inv.current_logical_height = 1080;
+        inv.display_scale = 1.0f;
+        inv.is_hidpi = false;
+        inv.supported_modes = {
+            {1920, 1080, true, true, 0},
+            {1600, 900, false, false, 0},
+            {1280, 720, false, false, 0},
+        };
+        const auto opts = crossdesk::BuildExtendedDisplayResolutionOptions(inv);
+        ok &= Expect(opts[0].width == 1920 && opts[0].height == 1080 &&
+                         !opts[0].is_native_hidpi &&
+                         opts[0].suggested_dpi_percent == 0 &&
+                         opts[1].kind == Kind::LocalSupported &&
+                         opts[1].width == 1600 && opts[1].height == 900 &&
+                         opts[1].suggested_dpi_percent == 0 &&
+                         opts[2].kind == Kind::LocalSupported &&
+                         opts[2].width == 1280 && opts[2].height == 720 &&
+                         opts.back().kind == Kind::Custom,
+                     "Windows 1080p 100% options mismatch");
+      }
+
+      // Fixture E: 5K display falls back safely to 2x logical 2560x1440.
+      {
+        crossdesk::LocalDisplayModeInventory inv{};
+        inv.native_physical_width = 5120;
+        inv.native_physical_height = 2880;
+        inv.current_logical_width = 2560;
+        inv.current_logical_height = 1440;
+        inv.display_scale = 2.0f;
+        inv.is_hidpi = true;
+        inv.supported_modes = {
+            {5120, 2880, true, false, 0},
+            {2560, 1440, false, true, 0},
+            {1920, 1080, false, false, 0},
+        };
+        const auto opts = crossdesk::BuildExtendedDisplayResolutionOptions(inv);
+        ok &= Expect(opts[0].width == 2560 && opts[0].height == 1440 &&
+                         !opts[0].is_native_hidpi &&
+                         opts[0].suggested_dpi_percent == 0 &&
+                         crossdesk::FindExtendedDisplayResolutionOptionIndex(
+                             opts, 5120, 2880) == -1,
+                     "5K display must safely fall back to 2560x1440 without exposing 5120x2880");
+      }
+
+      // Fixture F: Linux Wayland HiDPI multi-mode.
+      {
+        crossdesk::LocalDisplayModeInventory inv{};
+        inv.native_physical_width = 2560;
+        inv.native_physical_height = 1600;
+        inv.current_logical_width = 1280;
+        inv.current_logical_height = 800;
+        inv.display_scale = 2.0f;
+        inv.is_hidpi = true;
+        inv.supported_modes = {
+            {2560, 1600, true, false, 0},
+            {1920, 1200, false, false, 0},
+            {1280, 800, false, true, 0},
+        };
+        const auto opts = crossdesk::BuildExtendedDisplayResolutionOptions(inv);
+        ok &= Expect(opts[0].width == 2560 && opts[0].height == 1600 &&
+                         opts[0].is_native_hidpi &&
+                         opts[0].suggested_dpi_percent == 200 &&
+                         opts[1].width == 1920 && opts[1].height == 1200 &&
+                         opts[1].suggested_dpi_percent == 100 &&
+                         opts[2].width == 1280 && opts[2].height == 800 &&
+                         opts[2].suggested_dpi_percent == 100,
+                     "Linux Wayland HiDPI multi-mode options mismatch");
+      }
+
+      // Fixture G: Empty / failed enumeration degrades gracefully to 1920x1080.
+      {
+        crossdesk::LocalDisplayModeInventory empty_inv{};
+        const auto opts =
+            crossdesk::BuildExtendedDisplayResolutionOptions(empty_inv);
+        ok &= Expect(opts.size() == 5 &&
+                         opts[0].kind == Kind::MatchLocalNative &&
+                         opts[0].width == 1920 && opts[0].height == 1080 &&
+                         !opts[0].is_native_hidpi &&
+                         opts[0].suggested_dpi_percent == 0 &&
+                         opts[1].width == 3840 && opts[1].height == 2160 &&
+                         opts[2].width == 2560 && opts[2].height == 1600 &&
+                         opts[3].width == 2560 && opts[3].height == 1440 &&
+                         opts[4].kind == Kind::Custom,
+                     "empty display inventory must fall back cleanly to 1920x1080 + presets + Custom");
+      }
+
+      // DPI scale index lookup helper.
+      ok &= Expect(crossdesk::ExtendedDisplayDpiScaleIndex(0) == 0 &&
+                       crossdesk::ExtendedDisplayDpiScaleIndex(100) == 1 &&
+                       crossdesk::ExtendedDisplayDpiScaleIndex(150) == 3 &&
+                       crossdesk::ExtendedDisplayDpiScaleIndex(175) == 4 &&
+                       crossdesk::ExtendedDisplayDpiScaleIndex(200) == 5 &&
+                       crossdesk::ExtendedDisplayDpiScaleIndex(300) == 8,
+                   "ExtendedDisplayDpiScaleIndex mapping mismatch");
     }
   }
   return ok ? 0 : 1;

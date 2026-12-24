@@ -210,7 +210,8 @@ inline int ApplyMainWindowStrings(
   strings.set_extended_display_resolution(Text(localization::resolution[language]));
   strings.set_extended_display_custom_width(Text(localization::Literal("宽度", language)));
   strings.set_extended_display_custom_height(Text(localization::Literal("高度", language)));
-  strings.set_extended_display_custom_resolution_hint(Text(localization::Literal("范围：320–3840 × 240–2160（偶数像素）", language)));
+  strings.set_extended_display_custom_resolution_hint(Text(localization::Literal("范围：320–4096 × 240–4096（偶数像素）", language)));
+  strings.set_extended_display_hidpi_hint(Text(localization::Literal("高分屏推荐选用本机原生分辨率并调整缩放比例（如 150%–200%），兼顾锐利清晰与更大视野。", language)));
   strings.set_extended_display_dpi(Text(localization::Literal("缩放比例 (DPI)", language)));
   strings.set_extended_display_reset_position(Text(localization::Literal("重置为自动贴边", language)));
   strings.set_extended_display_refresh_rate(Text(localization::Literal("刷新率", language)));

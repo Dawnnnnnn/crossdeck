@@ -1630,6 +1630,7 @@ void ExtendedDisplayRuntime::RunStartJob(const WorkerJob& job) {
 #if defined(_WIN32)
   const auto now = std::chrono::steady_clock::now();
   bool reusing_mounted = false;
+  bool need_reprovision = false;
   bool reuse_input_disabled = false;
   bool reuse_failed = false;
   std::string reuse_err;
@@ -1663,7 +1664,20 @@ void ExtendedDisplayRuntime::RunStartJob(const WorkerJob& job) {
       live.allow_input = prev_allow_input;
       const auto plan = PlanExtendedDisplayLayoutUpdate(live, job.cmd);
       reuse_input_disabled = plan.input_disabled;
-      if (plan.need_topology_update) {
+      if (plan.need_topology_update &&
+          (job.cmd.width != live.width || job.cmd.height != live.height) &&
+          !UsbmmiddDeviceSupportsMode(platform_->handle.device_name,
+                                      job.cmd.width, job.cmd.height)) {
+        // usbmmidd reads custom registry modes only on monitor plug arrival;
+        // tear down and freshly provision so non-standard target resolutions
+        // (e.g. 3456x2234 or 2056x1328) are registered into the driver table.
+        LOG_INFO("Extended display target mode {}x{} not in mounted usbmmidd "
+                 "mode table (current {}x{}); reprovisioning virtual display",
+                 job.cmd.width, job.cmd.height, live.width, live.height);
+        reusing_mounted = false;
+        need_reprovision = true;
+        reuse_input_disabled = prev_allow_input;
+      } else if (plan.need_topology_update) {
         if (!UpdateExtendedUsbmmiddLayout(
                 &platform_->handle, job.cmd.placement, job.cmd.width,
                 job.cmd.height, job.cmd.refresh_rate, &reuse_err,
@@ -1683,6 +1697,23 @@ void ExtendedDisplayRuntime::RunStartJob(const WorkerJob& job) {
         RefreshExtendedDisplayGeometry(&platform_->handle, /*query_dpi=*/false);
       }
     }
+  }
+
+  if (need_reprovision) {
+    if (reuse_input_disabled) {
+      ReleaseHostMouseButtons(job.remote_id);
+      owner_.keyboard_.ReleaseRemotePressedKeys(
+          job.remote_id, "extended_display_reprovision");
+    }
+    std::lock_guard lock(mutex_);
+    if (shutting_down_.load() || generation_ != job.generation) return;
+    host_state_ = ExtendedDisplayState::provisioning;
+    applied_width_ = 0;
+    applied_height_ = 0;
+    applied_dpi_percent_ = 0;
+    bounds_ = {};
+    active_monitor_handle_ = nullptr;
+    active_device_name_.clear();
   }
 
   if (reuse_failed) {
@@ -1769,6 +1800,9 @@ void ExtendedDisplayRuntime::RunStartJob(const WorkerJob& job) {
       {
         std::lock_guard lock(mutex_);
         prev_owner = grace_timer_.OwnerId();
+        if (prev_owner.empty() && need_reprovision) {
+          prev_owner = job.remote_id;
+        }
         grace_timer_.Cancel();
       }
       StopAndDestroyCapturerOutsideLock();
@@ -1777,7 +1811,12 @@ void ExtendedDisplayRuntime::RunStartJob(const WorkerJob& job) {
         if (platform_ &&
             (platform_->handle.active || platform_->handle.plugged_count > 0)) {
           std::string release_err;
-          ReleaseExtendedUsbmmiddDisplay(&platform_->handle, &release_err);
+          if (!ReleaseExtendedUsbmmiddDisplay(&platform_->handle,
+                                              &release_err)) {
+            LOG_WARN("Extended display previous mount release failed before "
+                     "fresh provision: {}",
+                     release_err);
+          }
         }
       }
       if (!prev_owner.empty()) {
@@ -2330,6 +2369,26 @@ bool ExtendedDisplayRuntime::SendCommand(const std::string& remote_id,
     cmd.request_id = "ext-" + std::to_string(seq);
   }
   cmd = NormalizeExtendedDisplayCommand(cmd);
+  if (cmd.action == ExtendedDisplayAction::start ||
+      cmd.action == ExtendedDisplayAction::update_layout) {
+    std::string host_version;
+    {
+      std::lock_guard lock(props->remote_update_mutex_);
+      host_version = props->remote_update_current_version_;
+    }
+    if (IsLegacyExtendedDisplayResolutionHostVersion(host_version)) {
+      int clamped_w = cmd.width;
+      int clamped_h = cmd.height;
+      if (ClampExtendedDisplayResolutionForLegacyHost(
+              cmd.width, cmd.height, &clamped_w, &clamped_h)) {
+        LOG_INFO("Extended display host version '{}' < 1.7.13-35; clamping "
+                 "requested {}x{} to legacy host ceiling {}x{}",
+                 host_version, cmd.width, cmd.height, clamped_w, clamped_h);
+        cmd.width = clamped_w;
+        cmd.height = clamped_h;
+      }
+    }
+  }
   RemoteAction action{};
   action.type = ControlType::extended_display_command;
   action.extended_display_cmd = cmd;

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -20,9 +21,11 @@ inline constexpr uint8_t kMaxExtendedDisplayCount = 4;
 inline constexpr uint8_t kDefaultHostExtendedDisplayMaxCount = 1;
 
 inline constexpr int kMinExtendedDisplayWidth = 320;
-inline constexpr int kMaxExtendedDisplayWidth = 3840;
+inline constexpr int kMaxExtendedDisplayWidth = 4096;
 inline constexpr int kMinExtendedDisplayHeight = 240;
-inline constexpr int kMaxExtendedDisplayHeight = 2160;
+inline constexpr int kMaxExtendedDisplayHeight = 4096;
+inline constexpr int kLegacyMaxExtendedDisplayWidth = 3840;
+inline constexpr int kLegacyMaxExtendedDisplayHeight = 2160;
 inline constexpr int kDefaultExtendedDisplayWidth = 1920;
 inline constexpr int kDefaultExtendedDisplayHeight = 1080;
 inline constexpr int kDefaultExtendedDisplayRefreshRate = 60;
@@ -342,6 +345,161 @@ inline void NormalizeExtendedDisplayResolution(int width, int height,
         height, kMinExtendedDisplayHeight, kMaxExtendedDisplayHeight,
         kDefaultExtendedDisplayHeight);
   }
+}
+
+namespace extended_display_version_detail {
+
+inline bool IsAsciiDigit(char ch) noexcept { return ch >= '0' && ch <= '9'; }
+
+inline bool IsAsciiAlphaNum(char ch) noexcept {
+  return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') ||
+         (ch >= 'A' && ch <= 'Z');
+}
+
+inline bool IsCompactDateToken(const char* data, std::size_t len) noexcept {
+  if (len != 8) return false;
+  for (std::size_t i = 0; i < 8; ++i) {
+    if (!IsAsciiDigit(data[i])) return false;
+  }
+  int year = 0;
+  int month = 0;
+  int day = 0;
+  const auto r1 = std::from_chars(data, data + 4, year);
+  const auto r2 = std::from_chars(data + 4, data + 6, month);
+  const auto r3 = std::from_chars(data + 6, data + 8, day);
+  return r1.ec == std::errc{} && r2.ec == std::errc{} && r3.ec == std::errc{} &&
+         year >= 2000 && year <= 2099 && month >= 1 && month <= 12 &&
+         day >= 1 && day <= 31;
+}
+
+}  // namespace extended_display_version_detail
+
+// Returns true ONLY when |host_version| parses into a valid release version
+// strictly older than 1.7.13-35 (whose wire parser caps extended displays at
+// 3840x2160). Empty or unparseable version strings return false.
+inline bool IsLegacyExtendedDisplayResolutionHostVersion(
+    const std::string& host_version) noexcept {
+  const char* data = host_version.data();
+  const std::size_t size = host_version.size();
+  std::size_t pos = 0;
+  while (pos < size && (data[pos] == ' ' || data[pos] == '\t')) ++pos;
+  if (pos < size && (data[pos] == 'v' || data[pos] == 'V')) ++pos;
+  if (pos >= size || !extended_display_version_detail::IsAsciiDigit(data[pos])) {
+    return false;
+  }
+
+  std::array<int, 4> parts = {0, 0, 0, 0};
+  std::size_t part_count = 0;
+  while (pos < size) {
+    if (part_count >= parts.size()) return false;
+    const std::size_t seg_start = pos;
+    while (pos < size &&
+           extended_display_version_detail::IsAsciiDigit(data[pos])) {
+      ++pos;
+    }
+    if (pos == seg_start) return false;
+    int value = 0;
+    const auto res = std::from_chars(data + seg_start, data + pos, value);
+    if (res.ec != std::errc{} || res.ptr != data + pos || value < 0) {
+      return false;
+    }
+    parts[part_count++] = value;
+    if (pos < size && data[pos] == '.') {
+      ++pos;
+      if (pos >= size ||
+          !extended_display_version_detail::IsAsciiDigit(data[pos])) {
+        return false;
+      }
+      continue;
+    }
+    break;
+  }
+  if (part_count < 2) return false;
+
+  int inline_patch = 0;
+  bool has_patch = false;
+  while (pos < size) {
+    while (pos < size &&
+           !extended_display_version_detail::IsAsciiAlphaNum(data[pos])) {
+      ++pos;
+    }
+    const std::size_t tok_start = pos;
+    while (pos < size &&
+           extended_display_version_detail::IsAsciiAlphaNum(data[pos])) {
+      ++pos;
+    }
+    const std::size_t tok_len = pos - tok_start;
+    if (tok_len == 0) continue;
+    if (extended_display_version_detail::IsCompactDateToken(data + tok_start,
+                                                            tok_len)) {
+      continue;
+    }
+    if (!has_patch && tok_len <= 4) {
+      bool all_digits = true;
+      for (std::size_t i = 0; i < tok_len; ++i) {
+        if (!extended_display_version_detail::IsAsciiDigit(
+                data[tok_start + i])) {
+          all_digits = false;
+          break;
+        }
+      }
+      if (all_digits) {
+        int parsed_patch = 0;
+        const auto res = std::from_chars(
+            data + tok_start, data + tok_start + tok_len, parsed_patch);
+        if (res.ec == std::errc{} && res.ptr == data + tok_start + tok_len &&
+            parsed_patch >= 0) {
+          inline_patch = parsed_patch;
+          has_patch = true;
+        }
+      }
+    }
+  }
+
+  constexpr int kMinMajor = 1;
+  constexpr int kMinMinor = 7;
+  constexpr int kMinMicro = 13;
+  constexpr int kMinPatch = 35;
+
+  if (parts[0] != kMinMajor) return parts[0] < kMinMajor;
+  if (parts[1] != kMinMinor) return parts[1] < kMinMinor;
+  if (parts[2] != kMinMicro) return parts[2] < kMinMicro;
+  return inline_patch < kMinPatch;
+}
+
+// Proportionally scales an extended-display resolution into the legacy host
+// ceiling (3840x2160) with even-pixel alignment while preserving aspect ratio.
+// Returns true when clamping actually modified the normalized dimensions.
+inline bool ClampExtendedDisplayResolutionForLegacyHost(
+    int width, int height, int* out_width, int* out_height) noexcept {
+  int norm_w = 0;
+  int norm_h = 0;
+  NormalizeExtendedDisplayResolution(width, height, &norm_w, &norm_h);
+  if (norm_w <= kLegacyMaxExtendedDisplayWidth &&
+      norm_h <= kLegacyMaxExtendedDisplayHeight) {
+    if (out_width != nullptr) *out_width = norm_w;
+    if (out_height != nullptr) *out_height = norm_h;
+    return false;
+  }
+
+  const double scale_w = static_cast<double>(kLegacyMaxExtendedDisplayWidth) /
+                         static_cast<double>(norm_w);
+  const double scale_h = static_cast<double>(kLegacyMaxExtendedDisplayHeight) /
+                         static_cast<double>(norm_h);
+  const double scale = scale_w < scale_h ? scale_w : scale_h;
+  const int scaled_w =
+      static_cast<int>(std::lround(static_cast<double>(norm_w) * scale));
+  const int scaled_h =
+      static_cast<int>(std::lround(static_cast<double>(norm_h) * scale));
+  const int clamped_w = NormalizeExtendedDisplayDimension(
+      scaled_w, kMinExtendedDisplayWidth, kLegacyMaxExtendedDisplayWidth,
+      kDefaultExtendedDisplayWidth);
+  const int clamped_h = NormalizeExtendedDisplayDimension(
+      scaled_h, kMinExtendedDisplayHeight, kLegacyMaxExtendedDisplayHeight,
+      kDefaultExtendedDisplayHeight);
+  if (out_width != nullptr) *out_width = clamped_w;
+  if (out_height != nullptr) *out_height = clamped_h;
+  return clamped_w != norm_w || clamped_h != norm_h;
 }
 
 inline constexpr bool IsValidExtendedDisplayRefreshRate(

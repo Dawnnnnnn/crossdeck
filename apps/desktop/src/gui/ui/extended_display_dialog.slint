@@ -77,6 +77,7 @@ export component ExtendedDisplayConnectDialog inherits Rectangle {
     in property <string> custom-width-label;
     in property <string> custom-height-label;
     in property <string> custom-resolution-hint;
+    in property <string> hidpi-hint: "";
     in property <string> dpi-label;
     in property <[string]> dpi-options;
     in property <string> refresh-rate-label;
@@ -98,6 +99,8 @@ export component ExtendedDisplayConnectDialog inherits Rectangle {
     in-out property <int> refresh-rate-index: 0;
     in-out property <bool> allow-input: true;
     in-out property <bool> has-custom-position: false;
+    callback resolution-changed(int);
+    callback dpi-changed(int);
     callback confirmed(int, int, string, string, int, int, bool, bool);
     callback cancelled();
 
@@ -367,7 +370,7 @@ export component ExtendedDisplayConnectDialog inherits Rectangle {
                                     }
                                     DisplayRuleSelect {
                                         width: popup.res-col-width;
-                                        popup-min-width: 196px;
+                                        popup-min-width: 248px;
                                         model: root.resolution-options;
                                         auto-select: false;
                                         current-index: root.resolution-index;
@@ -377,6 +380,7 @@ export component ExtendedDisplayConnectDialog inherits Rectangle {
                                                 root.resolution-index = choice;
                                                 root.has-custom-position = false;
                                                 root.error-text = "";
+                                                root.resolution-changed(choice);
                                             }
                                         }
                                     }
@@ -398,6 +402,9 @@ export component ExtendedDisplayConnectDialog inherits Rectangle {
                                         model: root.dpi-options;
                                         current-index <=> root.dpi-index;
                                         accessible-label: root.dpi-label;
+                                        selected(choice) => {
+                                            root.dpi-changed(choice);
+                                        }
                                     }
                                 }
                             }
@@ -463,6 +470,12 @@ export component ExtendedDisplayConnectDialog inherits Rectangle {
                                     color: WorkbenchStyle.muted-text;
                                     wrap: word-wrap;
                                 }
+                            }
+                            if root.hidpi-hint != "": Text {
+                                text: root.hidpi-hint;
+                                font-size: 11px;
+                                color: WorkbenchStyle.muted-text;
+                                wrap: word-wrap;
                             }
                         }
 

@@ -645,6 +645,40 @@ bool CenterNativeWindowOnScreen(void *opaque_slint_view) {
   }
 }
 
+std::uint32_t MacDisplayIdForWindow(void *opaque_slint_view,
+                                    float *backing_scale_out) {
+  @autoreleasepool {
+    NSScreen *screen = nil;
+    if (opaque_slint_view != nullptr) {
+      NSView *slint_view = (__bridge NSView *)opaque_slint_view;
+      screen = slint_view.window.screen;
+    }
+    if (screen == nil) {
+      screen = NSScreen.mainScreen;
+    }
+    if (screen == nil && NSScreen.screens.count > 0) {
+      screen = NSScreen.screens.firstObject;
+    }
+    if (backing_scale_out != nullptr) {
+      *backing_scale_out =
+          (screen != nil && screen.backingScaleFactor > 0.0)
+              ? static_cast<float>(screen.backingScaleFactor)
+              : 1.0f;
+    }
+    if (screen != nil) {
+      id screen_num = screen.deviceDescription[@"NSScreenNumber"];
+      if ([screen_num isKindOfClass:[NSNumber class]]) {
+        const CGDirectDisplayID display_id = static_cast<CGDirectDisplayID>(
+            [(NSNumber *)screen_num unsignedIntValue]);
+        if (display_id != 0) {
+          return static_cast<std::uint32_t>(display_id);
+        }
+      }
+    }
+    return static_cast<std::uint32_t>(CGMainDisplayID());
+  }
+}
+
 void SetMacApplicationTheme(ThemePreference preference) {
   NSAppearance *appearance = nil;  // Inherit system changes by default.
   if (preference == ThemePreference::light)

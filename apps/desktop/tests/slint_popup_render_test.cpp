@@ -415,6 +415,116 @@ bool VerifyServerPanel(RenderTestPlatform& platform) {
   return Check(picked == 1 && screen.extent.height == normal_height + 58,
                "Controlled-side file progress must resize the panel immediately");
 }
+
+bool VerifyExtendedDisplayConnectDialog(RenderTestPlatform& platform) {
+  auto main = CreateMainWindow();
+  auto& screen = *platform.adapter;
+  const float width = main->get_minimum_window_width();
+  const float height = main->get_minimum_window_height();
+  main->window().set_size(slint::LogicalSize({width, height}));
+  main->show();
+  screen.Settle();
+
+  const int card_x = std::max(0, int(width / 2) - 180);
+  const int card_y = std::max(0, int(height / 2) - 160);
+  const int card_w = std::min(360, int(width) - card_x);
+  const int card_h = std::min(320, int(height) - card_y);
+  const auto closed_pixels = screen.Region(card_x, card_y, card_w, card_h);
+
+  // Build 12 dynamic resolution options with Custom at index 11.
+  std::vector<slint::SharedString> res_options{
+      "Match local screen (3456×2234 · Native)",
+      "2056 × 1328 (Supported)",
+      "1728 × 1116 (Supported)",
+      "1496 × 966 (Supported)",
+      "1312 × 848 (Supported)",
+      "1168 × 754 (Supported)",
+      "1024 × 662 (Supported)",
+      "3840 × 2160",
+      "2560 × 1600",
+      "2560 × 1440",
+      "1920 × 1080",
+      "Custom",
+  };
+  std::vector<slint::SharedString> dpi_options{
+      "Auto", "100%", "125%", "150%", "175%", "200%", "225%", "250%", "300%"};
+
+  int confirmed_res = -1;
+  int confirmed_dpi = -1;
+  std::string confirmed_cw;
+  std::string confirmed_ch;
+  int cancelled_count = 0;
+
+  main->on_confirm_extended_display_connect(
+      [&](int, int res_idx, slint::SharedString cw, slint::SharedString ch,
+          int, int dpi_idx, bool, bool) {
+        confirmed_res = res_idx;
+        confirmed_dpi = dpi_idx;
+        confirmed_cw = std::string(cw);
+        confirmed_ch = std::string(ch);
+      });
+  main->on_cancel_extended_display_connect([&] {
+    ++cancelled_count;
+    main->set_extended_display_connect_open(false);
+  });
+  main->on_extended_display_connect_resolution_changed([&](int) {});
+  main->on_extended_display_connect_dpi_changed([&](int) {});
+
+  main->set_extended_display_connect_device_name("Windows Host");
+  main->set_extended_display_resolution_options(
+      std::make_shared<slint::VectorModel<slint::SharedString>>(res_options));
+  main->set_extended_display_connect_custom_resolution_index(11);
+  main->set_extended_display_connect_show_hidpi_hint(true);
+  main->set_extended_display_dpi_options(
+      std::make_shared<slint::VectorModel<slint::SharedString>>(dpi_options));
+  main->set_extended_display_connect_placement(1);
+  main->set_extended_display_connect_resolution_index(0);
+  main->set_extended_display_connect_dpi_index(5);
+  main->set_extended_display_connect_custom_width("3456");
+  main->set_extended_display_connect_custom_height("2234");
+  main->set_extended_display_connect_open(true);
+  screen.Settle();
+
+  const auto native_pixels = screen.Region(card_x, card_y, card_w, card_h);
+  if (!Check(native_pixels != closed_pixels,
+             "Extended display dialog must render with 12 dynamic resolution options")) {
+    return false;
+  }
+
+  // Selecting dynamic custom-resolution-index (11) reveals custom W/H inputs.
+  main->set_extended_display_connect_resolution_index(11);
+  screen.Settle();
+  const auto custom_pixels = screen.Region(card_x, card_y, card_w, card_h);
+  if (!Check(custom_pixels != native_pixels,
+             "Selecting dynamic custom-resolution-index=11 must reveal custom resolution inputs")) {
+    return false;
+  }
+
+  // Scroll inside the dialog body and confirm via Enter key.
+  main->window().dispatch_pointer_scroll_event(
+      slint::LogicalPosition({width / 2, height / 2}), 0, -120);
+  screen.Settle();
+  screen.Key(slint::platform::key_codes::Return);
+  if (!Check(confirmed_res == 11 && confirmed_dpi == 5 &&
+                 confirmed_cw == "3456" && confirmed_ch == "2234",
+             "Extended display dialog confirm must preserve dynamic custom index and 3456x2234 @ 200% DPI")) {
+    return false;
+  }
+
+  // Toggling back from custom index hides custom inputs cleanly.
+  main->set_extended_display_connect_resolution_index(1);
+  screen.Settle();
+  if (!Check(screen.Region(card_x, card_y, card_w, card_h) != custom_pixels,
+             "Switching off dynamic custom-resolution-index must collapse custom inputs")) {
+    return false;
+  }
+
+  // Escape dismisses the dialog cleanly.
+  screen.Key(slint::platform::key_codes::Escape);
+  return Check(cancelled_count == 1 && !main->get_extended_display_connect_open() &&
+                   screen.Region(card_x, card_y, card_w, card_h) == closed_pixels,
+               "Escape must dismiss the extended display dialog cleanly");
+}
 }  // namespace
 
 int main() {
@@ -427,5 +537,6 @@ int main() {
   if (!VerifyServerPanel(*backend)) return 4;
   if (!VerifyAutostartSettings(*backend)) return 5;
   if (!VerifyUpdateRecovery(*backend)) return 6;
+  if (!VerifyExtendedDisplayConnectDialog(*backend)) return 7;
   std::cout << "Slint popup rendering and local input passed.\n";
 }

@@ -824,6 +824,14 @@ bool ChooseUsbmmiddDisplayMode(const std::wstring& device,
   return ChooseVirtualDisplayMode(EnumerateModes(device), requested, chosen);
 }
 
+bool UsbmmiddDeviceSupportsMode(const std::wstring& device_name, int width,
+                                int height) {
+  if (device_name.empty() || width <= 0 || height <= 0) return false;
+  const auto modes = EnumerateModes(device_name);
+  const VirtualDisplayMode wanted{width, height};
+  return std::find(modes.begin(), modes.end(), wanted) != modes.end();
+}
+
 bool ApplyUsbmmiddDisplayMode(VirtualDisplayMode requested,
                               std::string* error) {
   std::wstring device;
