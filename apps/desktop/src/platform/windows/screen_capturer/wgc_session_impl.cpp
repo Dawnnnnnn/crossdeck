@@ -413,7 +413,7 @@ int WgcSessionImpl::StartCaptureLocked(bool show_cursor) {
       capture_framepool_ =
           winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::
               CreateFreeThreaded(d3d11_direct_device_, CapturePixelFormat(),
-                                 2, current_size);
+                                 3, current_size);
       if (hdr_white_scale_ > 0)
         LOG_INFO("WGC: HDR session {}, SDR white={:.1f} nits", id_,
                  hdr_white_scale_ * 80.0f);
@@ -457,10 +457,10 @@ int WgcSessionImpl::StartCaptureLocked(bool show_cursor) {
     capture_session_.IsCursorCaptureEnabled(show_cursor);
     LOG_INFO(
         "WGC: session {} cursor capture enabled={} (window={}, size={}x{}, "
-        "thread={})",
+        "refresh_hz={}, warp_forced={}, pool_buffers=3, thread={})",
         id_, capture_session_.IsCursorCaptureEnabled(), target_.is_window,
         capture_frame_size_.Width, capture_frame_size_.Height,
-        GetCurrentThreadId());
+        display_refresh_hz_, software_device_, GetCurrentThreadId());
     if (native_output_enabled_ && !software_device_ && is_hardware_device_ &&
         !gpu_frames_ && d3d11_device_) {
       gpu_frames_ = WgcNv12Frames::CreateForCapture(
@@ -616,6 +616,9 @@ WgcSession::SampleResult WgcSessionImpl::Sample(
         const HRESULT hr = session->put_MinUpdateInterval({interval_100ns});
         if (FAILED(hr))
           LOG_DEBUG("WGC: native frame interval unavailable, hr={}", static_cast<int>(hr));
+        else
+          LOG_INFO("WGC: session {} cadence target_fps={}, display_refresh_hz={}, min_update_interval_100ns={}",
+                   id_, clamped_fps, display_refresh_hz_, interval_100ns);
       }
 #endif
     }
@@ -673,7 +676,12 @@ bool WgcSessionImpl::ReadFrameLocked(
     const float white_scale = ReadHdrWhiteScale(target_.hmonitor);
     hdr_changed = (hdr_white_scale_ > 0) != (white_scale > 0);
     hdr_white_scale_ = white_scale;
+    const int previous_refresh_hz = display_refresh_hz_;
     display_refresh_hz_ = QueryDisplayRefreshHz();
+    if (display_refresh_hz_ != previous_refresh_hz) {
+      LOG_INFO("WGC: session {} display refresh_hz changed: {} -> {}", id_,
+               previous_refresh_hz, display_refresh_hz_);
+    }
   }
   if (hdr_changed || frame_size.Width != capture_frame_size_.Width ||
       frame_size.Height != capture_frame_size_.Height) {
@@ -683,9 +691,13 @@ bool WgcSessionImpl::ReadFrameLocked(
     cached_gpu_frame_.Reset();
     if (hdr_changed) hdr_tone_mapper_.reset();
     capture_framepool_.Recreate(d3d11_direct_device_, CapturePixelFormat(),
-                                2, frame_size);
+                                3, frame_size);
     capture_frame_size_ = frame_size;
+    const int previous_refresh_hz = display_refresh_hz_;
     display_refresh_hz_ = QueryDisplayRefreshHz();
+    LOG_INFO("WGC: session {} recreated frame pool ({}x{}, refresh_hz={} -> {}, pool_buffers=3)",
+             id_, frame_size.Width, frame_size.Height, previous_refresh_hz,
+             display_refresh_hz_);
     return false;
   }
 

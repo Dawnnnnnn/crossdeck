@@ -7,12 +7,15 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <utility>
 
 #include <display_stream_id.h>
+#include "bgra_to_nv12_bt709.h"
 #include "capture_frame_pacer.h"
 #include "capture_timing_guard.h"
 #include "cursor_draw.h"
@@ -127,12 +130,195 @@ class InterruptibleFramePacer {
 };
 }  // namespace
 
+// Reusable ref-counted CPU NV12 frame pool for WGC software/WARP readback.
+// Writes BT.709 Full Range NV12 directly into pooled MiniRtcNativeVideoFrameCpuNv12
+// slots to eliminate the extra full-frame memcpy in ScreenCapturerWin and keep
+// colorimetry aligned with DXGI GPU zero-copy.
+class WgcCpuNv12Pool final
+    : public std::enable_shared_from_this<WgcCpuNv12Pool> {
+ public:
+  static std::shared_ptr<WgcCpuNv12Pool> Create(size_t max_cached_buffers = 4) {
+    // Pin wgc_plugin.dll so asynchronously retained descriptors can safely call
+    // ReleaseOwner even if ScreenCapturerWgc is torn down during a switch.
+    static const bool pinned = [] {
+      HMODULE self = nullptr;
+      return GetModuleHandleExW(
+                 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                     GET_MODULE_HANDLE_EX_FLAG_PIN,
+                 reinterpret_cast<LPCWSTR>(&WgcCpuNv12Pool::Create), &self) !=
+             FALSE;
+    }();
+    (void)pinned;
+    return std::shared_ptr<WgcCpuNv12Pool>(
+        new WgcCpuNv12Pool(max_cached_buffers));
+  }
+
+  WgcCpuNv12Frame* Acquire(uint32_t width, uint32_t height);
+
+  void Clear() {
+    std::vector<std::vector<uint8_t>> discarded;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      discarded.swap(free_buffers_);
+    }
+  }
+
+ private:
+  explicit WgcCpuNv12Pool(size_t max_cached_buffers)
+      : max_cached_buffers_(max_cached_buffers) {}
+
+  void Recycle(std::vector<uint8_t> storage) {
+    if (max_cached_buffers_ == 0 || storage.empty()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (free_buffers_.size() < max_cached_buffers_) {
+      free_buffers_.push_back(std::move(storage));
+      return;
+    }
+    auto smallest = std::min_element(
+        free_buffers_.begin(), free_buffers_.end(),
+        [](const auto& lhs, const auto& rhs) {
+          return lhs.capacity() < rhs.capacity();
+        });
+    if (smallest != free_buffers_.end() &&
+        smallest->capacity() < storage.capacity()) {
+      *smallest = std::move(storage);
+    }
+  }
+
+  friend class WgcCpuNv12Frame;
+
+  const size_t max_cached_buffers_;
+  std::mutex mutex_;
+  std::vector<std::vector<uint8_t>> free_buffers_;
+};
+
+class WgcCpuNv12Frame final {
+ public:
+  uint8_t* YPlane() { return storage_.data(); }
+  uint8_t* UvPlane() {
+    return storage_.data() + static_cast<size_t>(width_) * height_;
+  }
+  const MiniRtcNativeVideoFrame* Descriptor() const { return &descriptor_; }
+  size_t Size() const { return storage_.size(); }
+  uint32_t Width() const { return width_; }
+  uint32_t Height() const { return height_; }
+
+  void AddRef() { references_.fetch_add(1, std::memory_order_relaxed); }
+  void Release() {
+    if (references_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      delete this;
+    }
+  }
+
+ private:
+  friend class WgcCpuNv12Pool;
+
+  WgcCpuNv12Frame(std::shared_ptr<WgcCpuNv12Pool> pool,
+                  std::vector<uint8_t> storage, uint32_t width,
+                  uint32_t height)
+      : pool_(std::move(pool)),
+        storage_(std::move(storage)),
+        width_(width),
+        height_(height) {
+    descriptor_.struct_size = static_cast<uint32_t>(sizeof(descriptor_));
+    descriptor_.type = MiniRtcNativeVideoFrameCpuNv12;
+    descriptor_.width = width_;
+    descriptor_.height = height_;
+    descriptor_.payload.cpu_nv12 = {
+        storage_.data(),
+        storage_.data() + static_cast<size_t>(width_) * height_, width_,
+        width_};
+    descriptor_.owner = this;
+    descriptor_.retain = &RetainOwner;
+    descriptor_.release = &ReleaseOwner;
+    descriptor_.copy_to_nv12 = &CopyToNv12;
+    descriptor_.color_matrix = MiniRtcColorMatrixBt709;
+    descriptor_.color_range = MiniRtcColorRangeFull;
+    descriptor_.color_transfer = MiniRtcColorTransferSdr;
+    descriptor_.bit_depth = MiniRtcVideoBitDepth8;
+  }
+
+  ~WgcCpuNv12Frame() {
+    if (pool_) {
+      pool_->Recycle(std::move(storage_));
+    }
+  }
+
+  static void RetainOwner(void* owner) {
+    static_cast<WgcCpuNv12Frame*>(owner)->AddRef();
+  }
+  static void ReleaseOwner(void* owner) {
+    static_cast<WgcCpuNv12Frame*>(owner)->Release();
+  }
+  static int CopyToNv12(void* owner, uint8_t* destination,
+                        size_t destination_size) {
+    auto* frame = static_cast<WgcCpuNv12Frame*>(owner);
+    if (!frame || !destination || destination_size < frame->Size()) {
+      return -1;
+    }
+    std::memcpy(destination, frame->storage_.data(), frame->Size());
+    return 0;
+  }
+
+  std::atomic<uint32_t> references_{1};
+  std::shared_ptr<WgcCpuNv12Pool> pool_;
+  std::vector<uint8_t> storage_;
+  uint32_t width_ = 0;
+  uint32_t height_ = 0;
+  MiniRtcNativeVideoFrame descriptor_{};
+};
+
+WgcCpuNv12Frame* WgcCpuNv12Pool::Acquire(uint32_t width, uint32_t height) {
+  if (width == 0 || height == 0 || ((width | height) & 1U) != 0 ||
+      static_cast<size_t>(width) >
+          (std::numeric_limits<size_t>::max)() / height) {
+    return nullptr;
+  }
+  const size_t pixels = static_cast<size_t>(width) * height;
+  if (pixels > (std::numeric_limits<size_t>::max)() / 3U * 2U) {
+    return nullptr;
+  }
+  const size_t required_size = pixels * 3U / 2U;
+
+  std::vector<uint8_t> storage;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto best = free_buffers_.end();
+    for (auto it = free_buffers_.begin(); it != free_buffers_.end(); ++it) {
+      if (it->capacity() < required_size) continue;
+      if (best == free_buffers_.end() || it->capacity() < best->capacity()) {
+        best = it;
+      }
+    }
+    if (best == free_buffers_.end() && !free_buffers_.empty()) {
+      best = std::max_element(
+          free_buffers_.begin(), free_buffers_.end(),
+          [](const auto& lhs, const auto& rhs) {
+            return lhs.capacity() < rhs.capacity();
+          });
+    }
+    if (best != free_buffers_.end()) {
+      storage = std::move(*best);
+      free_buffers_.erase(best);
+    }
+  }
+
+  try {
+    storage.resize(required_size);
+    return new WgcCpuNv12Frame(shared_from_this(), std::move(storage), width,
+                               height);
+  } catch (...) {
+    return nullptr;
+  }
+}
+
 ScreenCapturerWgc::ScreenCapturerWgc(CrossDeskWgcReadFrameRate read_rate,
                                      const void* context, HWND target_hwnd)
     : window_mode_(target_hwnd != nullptr),
       target_hwnd_(target_hwnd),
       read_rate_(read_rate),
-      rate_context_(context) {
+      rate_context_(context),
+      cpu_nv12_pool_(WgcCpuNv12Pool::Create()) {
   window_state_.struct_size = static_cast<uint32_t>(sizeof(window_state_));
   if (target_hwnd_) {
     window_state_.hwnd =
@@ -729,6 +915,12 @@ void ScreenCapturerWgc::SetSoftwareDeviceOnWorker(bool enabled, bool changed) {
 ScreenCapturerWgc::~ScreenCapturerWgc() {
   StopMtaWorker();
 
+  if (cached_cpu_frame_) {
+    cached_cpu_frame_->Release();
+    cached_cpu_frame_ = nullptr;
+  }
+  if (cpu_nv12_pool_) cpu_nv12_pool_->Clear();
+
   if (nv12_frame_) {
     delete[] nv12_frame_;
     nv12_frame_ = nullptr;
@@ -1156,6 +1348,10 @@ int ScreenCapturerWgc::StopOnWorker() {
     std::lock_guard<std::mutex> lock(frame_mutex_);
     cached_monitor_ = -1;
     cached_frame_is_native_ = false;
+    if (cached_cpu_frame_) {
+      cached_cpu_frame_->Release();
+      cached_cpu_frame_ = nullptr;
+    }
     if (nv12_frame_) {
       delete[] nv12_frame_;
       nv12_frame_ = nullptr;
@@ -1254,6 +1450,10 @@ void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
   std::lock_guard<std::mutex> lock(frame_mutex_);
   cached_monitor_ = -1;
   cached_frame_is_native_ = false;
+  if (cached_cpu_frame_) {
+    cached_cpu_frame_->Release();
+    cached_cpu_frame_ = nullptr;
+  }
 
   if (on_data_) {
     if (id < 0 || id >= static_cast<int>(sessions_.size())) {
@@ -1325,6 +1525,32 @@ void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
     }
     const int nv12_size = even_width * even_height * 3 / 2;
     const size_t required_bytes = static_cast<size_t>(nv12_size);
+    nv12_width_ = even_width;
+    nv12_height_ = even_height;
+
+    WgcCpuNv12Frame* cpu_frame =
+        cpu_nv12_pool_
+            ? cpu_nv12_pool_->Acquire(static_cast<uint32_t>(even_width),
+                                      static_cast<uint32_t>(even_height))
+            : nullptr;
+    if (cpu_frame) {
+      if (ConvertBgraToNv12Bt709Full(
+              frame.data, static_cast<int>(frame.row_pitch),
+              cpu_frame->YPlane(), even_width, cpu_frame->UvPlane(), even_width,
+              even_width, even_height) != 0) {
+        cpu_frame->Release();
+        return;
+      }
+      const std::string stream_id = MakeDisplayStreamId(id);
+      cached_monitor_ = id;
+      cached_cursor_embedded_ = frame.cursor_captured;
+      cached_frame_is_native_ = false;
+      cached_cpu_frame_ = cpu_frame;
+      CapturedFrameScope frame_scope({frame.cursor_captured});
+      on_data_(nullptr, nv12_size, even_width, even_height, stream_id.c_str(),
+               cpu_frame->Descriptor());
+      return;
+    }
 
     if (!nv12_frame_ || nv12_buffer_size_ < required_bytes) {
       auto* buffer = new unsigned char[required_bytes];
@@ -1332,8 +1558,6 @@ void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
       nv12_frame_ = buffer;
       nv12_buffer_size_ = required_bytes;
     }
-    nv12_width_ = even_width;
-    nv12_height_ = even_height;
 
     if (libyuv::ARGBToNV12(frame.data, static_cast<int>(frame.row_pitch),
                            nv12_frame_, even_width,
@@ -1363,6 +1587,14 @@ void ScreenCapturerWgc::RepeatFrame(
     CapturedFrameScope frame_scope({cached_cursor_embedded_, true});
     on_data_(nullptr, nv12_width_ * nv12_height_ * 3 / 2, nv12_width_,
              nv12_height_, stream_id.c_str(), native_frame);
+    return;
+  }
+  if (!cached_frame_is_native_ && cached_cpu_frame_ &&
+      static_cast<int>(cached_cpu_frame_->Width()) == nv12_width_ &&
+      static_cast<int>(cached_cpu_frame_->Height()) == nv12_height_) {
+    CapturedFrameScope frame_scope({cached_cursor_embedded_, true});
+    on_data_(nullptr, nv12_width_ * nv12_height_ * 3 / 2, nv12_width_,
+             nv12_height_, stream_id.c_str(), cached_cpu_frame_->Descriptor());
     return;
   }
   if (!cached_frame_is_native_ && nv12_frame_ && nv12_width_ > 0 &&
@@ -1406,8 +1638,16 @@ void ScreenCapturerWgc::CleanUp() {
 void ScreenCapturerWgc::CleanUpOnWorker() {
   StopOnWorker();
   sessions_.clear();
-  cached_monitor_ = -1;
-  cached_frame_is_native_ = false;
+  {
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    cached_monitor_ = -1;
+    cached_frame_is_native_ = false;
+    if (cached_cpu_frame_) {
+      cached_cpu_frame_->Release();
+      cached_cpu_frame_ = nullptr;
+    }
+  }
+  if (cpu_nv12_pool_) cpu_nv12_pool_->Clear();
   {
     std::lock_guard lock(displays_mutex_);
     display_info_list_.clear();

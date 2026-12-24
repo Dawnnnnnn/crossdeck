@@ -24,15 +24,15 @@ inline constexpr uint32_t kPrivacyBandAboveLockUx = 18;   // ZBID_ABOVELOCK_UX
 enum class PrivacyOverlayTier : uint32_t {
   none = 0,
   uiaccess_zbid2 = 1,
-  band18_fallback = 2,
+  local_topmost = 2,
 };
 
 inline const char* PrivacyOverlayTierName(PrivacyOverlayTier tier) {
   switch (tier) {
     case PrivacyOverlayTier::uiaccess_zbid2:
       return "uiaccess_zbid2";
-    case PrivacyOverlayTier::band18_fallback:
-      return "band18_fallback";
+    case PrivacyOverlayTier::local_topmost:
+      return "local_topmost";
     case PrivacyOverlayTier::none:
     default:
       return "none";
@@ -43,8 +43,8 @@ inline uint32_t ExpectedWindowBandForTier(PrivacyOverlayTier tier) {
   switch (tier) {
     case PrivacyOverlayTier::uiaccess_zbid2:
       return kPrivacyBandUiAccess;
-    case PrivacyOverlayTier::band18_fallback:
-      return kPrivacyBandAboveLockUx;
+    case PrivacyOverlayTier::local_topmost:
+      return kPrivacyBandDesktop;
     case PrivacyOverlayTier::none:
     default:
       return 0;
@@ -54,8 +54,8 @@ inline uint32_t ExpectedWindowBandForTier(PrivacyOverlayTier tier) {
 struct PrivacyTierCapabilities {
   bool uiaccess_available = false;
   std::string uiaccess_reason;
-  bool band18_available = false;
-  std::string band18_reason;
+  bool local_topmost_available = false;
+  std::string local_topmost_reason;
 };
 
 struct PrivacyTierSelection {
@@ -64,9 +64,10 @@ struct PrivacyTierSelection {
   std::string reason;
 };
 
-// Software overlay priority:
-//   1. Service-launched TokenUIAccess=1 overlay (ZBID_UIACCESS=2, injection-free)
-//   2. Portable / no-service fallback to existing ZBID_ABOVELOCK_UX(18) guard
+// Software overlay priority (strictly injection-free):
+//   1. Service-launched TokenUIAccess=1 overlay (ZBID_UIACCESS=2)
+//   2. Clean in-process topmost WDA_EXCLUDEFROMCAPTURE overlay (portable /
+//      no-service fallback; never copies or injects external processes)
 // Never reports supported when both tiers are unavailable.
 inline PrivacyTierSelection SelectPrivacyOverlayTier(
     const PrivacyTierCapabilities& caps) {
@@ -74,16 +75,16 @@ inline PrivacyTierSelection SelectPrivacyOverlayTier(
     return {PrivacyOverlayTier::uiaccess_zbid2, true,
             "UIAccess privacy screen available (ZBID_UIACCESS)"};
   }
-  if (caps.band18_available) {
-    return {PrivacyOverlayTier::band18_fallback, true,
-            "High-band privacy screen available (fallback)"};
+  if (caps.local_topmost_available) {
+    return {PrivacyOverlayTier::local_topmost, true,
+            "Local topmost privacy screen available (injection-free fallback)"};
   }
   std::string combined = "Privacy overlay unavailable";
   if (!caps.uiaccess_reason.empty()) {
     combined += " (UIAccess: " + caps.uiaccess_reason + ")";
   }
-  if (!caps.band18_reason.empty()) {
-    combined += " (fallback: " + caps.band18_reason + ")";
+  if (!caps.local_topmost_reason.empty()) {
+    combined += " (local fallback: " + caps.local_topmost_reason + ")";
   }
   combined += "; install CrossDeck Service or use display-off privacy mode";
   return {PrivacyOverlayTier::none, false, combined};
@@ -97,26 +98,27 @@ struct PrivacyTierActivationOutcome {
   std::string final_error;
 };
 
-template <typename TryUiAccessFn, typename TryBand18Fn>
+template <typename TryUiAccessFn, typename TryLocalTopmostFn>
 inline PrivacyTierActivationOutcome ActivatePrivacyOverlayWithFallback(
-    TryUiAccessFn&& try_uiaccess, TryBand18Fn&& try_band18) {
+    TryUiAccessFn&& try_uiaccess, TryLocalTopmostFn&& try_local_topmost) {
   PrivacyTierActivationOutcome outcome;
   if (try_uiaccess(outcome.uiaccess_error)) {
     outcome.active_tier = PrivacyOverlayTier::uiaccess_zbid2;
     return outcome;
   }
-  std::string band_error;
-  if (try_band18(band_error)) {
-    outcome.active_tier = PrivacyOverlayTier::band18_fallback;
+  std::string fallback_error;
+  if (try_local_topmost(fallback_error)) {
+    outcome.active_tier = PrivacyOverlayTier::local_topmost;
     outcome.fell_back = true;
     return outcome;
   }
   outcome.active_tier = PrivacyOverlayTier::none;
-  if (!outcome.uiaccess_error.empty() && !band_error.empty()) {
+  if (!outcome.uiaccess_error.empty() && !fallback_error.empty()) {
     outcome.final_error = "UIAccess overlay failed (" + outcome.uiaccess_error +
-                          "); high-band fallback failed (" + band_error + ")";
-  } else if (!band_error.empty()) {
-    outcome.final_error = band_error;
+                          "); local topmost fallback failed (" +
+                          fallback_error + ")";
+  } else if (!fallback_error.empty()) {
+    outcome.final_error = fallback_error;
   } else if (!outcome.uiaccess_error.empty()) {
     outcome.final_error = outcome.uiaccess_error;
   } else {

@@ -925,8 +925,17 @@ int ScreenCapturerWin::Init(const int fps, cb_desktop_data cb) {
         }
       }
     }
-    if (fresh_frame && privacy_ && privacy_virtual_capture_.load() &&
-        !mapped_stream_id.empty()) privacy_->NoteDisplayOffFrame();
+    if (privacy_ && !mapped_stream_id.empty()) {
+      if (fresh_frame && privacy_virtual_capture_.load()) {
+        privacy_->NoteDisplayOffFrame();
+      } else if (valid_frame &&
+                 (privacy_hw_display_off_.load(std::memory_order_relaxed) ||
+                  (privacy_->PreparingDisplayOff() &&
+                   IsWindowsPrivacyHardwareDisplayOffActive()))) {
+        privacy_hw_display_off_.store(true, std::memory_order_relaxed);
+        privacy_->NoteDisplayOffFrame();
+      }
+    }
     if (privacy_ && privacy_->Engaged() && !IsWindowsPrivacyDesktopAvailable())
       privacy_->SuspendForDesktop();
     if (mapped_stream_id.empty()) {
@@ -1404,6 +1413,8 @@ int ScreenCapturerWin::Start(bool show_cursor) {
   // slots before even the lock-screen GDI enumeration rebuilds the aliases.
   const auto output = GetWindowsPrivacyOutputState();
   last_privacy_output_ = output;
+  privacy_hw_display_off_.store(IsWindowsPrivacyHardwareDisplayOffActive(),
+                                std::memory_order_relaxed);
   const bool display_ready = output != PrivacyOutputState::isolated ||
                              BindIsolatedDisplay(requested_monitor);
   // Startup and recovery both stop trying backends when the session ends.
@@ -1490,6 +1501,7 @@ int ScreenCapturerWin::FinishStop() {
   web_cursor_nv12_.shrink_to_fit();
   web_cursor_patch_.Reset();
   privacy_virtual_capture_.store(false);
+  privacy_hw_display_off_.store(false, std::memory_order_relaxed);
   if (pre_privacy_monitor_ >= 0) RestorePrivacyStreamMapping();
   ReleaseNativeCursor();
   SharedCapturedCursorState().Reset();
@@ -1915,6 +1927,8 @@ void ScreenCapturerWin::CheckDisplayPresence(ULONGLONG now) {
        !display_probe_requested_.load(std::memory_order_relaxed)))) return;
   last_display_probe_tick_ = now;
   last_privacy_output_ = isolation;
+  privacy_hw_display_off_.store(IsWindowsPrivacyHardwareDisplayOffActive(),
+                                std::memory_order_relaxed);
   const bool topology_changed =
       display_probe_requested_.exchange(false, std::memory_order_relaxed);
   const bool desktop_available = IsCurrentSessionUserDesktopActive();

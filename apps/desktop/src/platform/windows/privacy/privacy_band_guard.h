@@ -9,7 +9,6 @@
 
 #include <Windows.h>
 
-#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -19,32 +18,44 @@ namespace crossdesk {
 
 struct PrivacyScreenText;
 
-// Lifecycle and snapshots are owned by the privacy control thread. The broker
-// owns all high-band HWND operations. This class never injects an existing
-// process and never terminates a process found by name or PID.
+// Injection-free local topmost privacy cover fallback used when the
+// service-launched TokenUIAccess=1 overlay is unavailable (e.g. portable runs
+// without CrossDeckService). Creates WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
+// WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT windows with
+// WDA_EXCLUDEFROMCAPTURE directly in-process on the privacy message thread.
+// Never copies, spawns, or injects any external system process.
 class PrivacyBandGuard {
  public:
+  PrivacyBandGuard() = default;
+  PrivacyBandGuard(const PrivacyBandGuard&) = delete;
+  PrivacyBandGuard& operator=(const PrivacyBandGuard&) = delete;
   ~PrivacyBandGuard();
+
   static bool Available(std::string& error);
   bool Start(const PrivacyScreenText& text, std::string& error);
   void UpdateCoverStyle(const PrivacyScreenText& text);
   bool Stop(std::string& error);
   bool Healthy(std::string& error);
   bool Windows(std::vector<PrivacyBandWindow>& windows, std::string& error);
-  bool stopped() const { return !process_; }
-  DWORD process_id() const { return process_ ? GetProcessId(process_) : 0; }
+  bool stopped() const { return !active_ && windows_.empty(); }
+  DWORD process_id() const { return active_ ? GetCurrentProcessId() : 0; }
 
  private:
-  HANDLE process_ = nullptr;
-  HANDLE job_ = nullptr;
-  HANDLE stop_ = nullptr;
-  HANDLE ready_ = nullptr;
-  HANDLE mapping_ = nullptr;
-  HANDLE image_lock_ = nullptr;
-  HANDLE dll_lock_ = nullptr;
-  PrivacyBandShared* shared_ = nullptr;
-  std::filesystem::path broker_path_;
-  std::filesystem::path broker_directory_;
+  bool Reconcile(std::string& error);
+  HWND CreateCoverWindow(const RECT& rect, std::string& error);
+  void DestroyAllWindows();
+  static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wp,
+                                     LPARAM lp);
+
+  bool active_ = false;
+  bool paint_failed_ = false;
+  std::string paint_error_;
+  ATOM class_atom_ = 0;
+  HINSTANCE instance_ = nullptr;
+  PrivacyCoverStyle cover_style_ = PrivacyCoverStyle::unlock_hint;
+  std::wstring unlock_hint_;
+  std::wstring locked_hint_;
+  std::vector<PrivacyBandWindow> windows_;
 };
 
 }  // namespace crossdesk

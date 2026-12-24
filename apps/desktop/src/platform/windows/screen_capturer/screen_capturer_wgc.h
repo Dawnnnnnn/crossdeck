@@ -19,6 +19,9 @@
 
 namespace crossdesk {
 
+class WgcCpuNv12Frame;
+class WgcCpuNv12Pool;
+
 class ScreenCapturerWgc : public ScreenCapturer,
                           public WgcSession::wgc_session_observer {
  public:
@@ -164,6 +167,9 @@ class ScreenCapturerWgc : public ScreenCapturer,
   size_t nv12_buffer_size_ = 0;
   int nv12_width_ = 0;
   int nv12_height_ = 0;
+
+  std::shared_ptr<WgcCpuNv12Pool> cpu_nv12_pool_;
+  WgcCpuNv12Frame* cached_cpu_frame_ = nullptr;
 
   std::mutex frame_mutex_;
 };

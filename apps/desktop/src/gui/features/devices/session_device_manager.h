@@ -7,8 +7,49 @@
 #ifndef _SESSION_DEVICE_MANAGER_H_
 #define _SESSION_DEVICE_MANAGER_H_
 
-#include <atomic>
 #include <chrono>
+
+namespace crossdesk {
+
+// Fixed-phase anchored cadence gate for captured desktop frames.
+// Allows a bounded jitter tolerance of min(interval / 4, 4ms) around the
+// anchored deadline and advances by exact +interval while frames arrive inside
+// [deadline - tolerance, deadline + interval). Only re-anchors to
+// now + interval after a full-interval stall (now >= deadline + interval),
+// preventing 2~4ms processing jitter from locking 60Hz capture into a 30.0fps
+// send-one-drop-one sawtooth.
+inline bool AdvanceCapturedFrameDeadline(
+    std::chrono::steady_clock::time_point& next_frame_deadline,
+    std::chrono::steady_clock::time_point now, int fps) {
+  const int safe_fps = fps > 0 ? fps : 1;
+  const auto interval =
+      std::chrono::nanoseconds(std::chrono::seconds(1)) / safe_fps;
+  constexpr auto kMaxFrameDeadlineTolerance = std::chrono::milliseconds(4);
+  const auto quarter_interval = interval / 4;
+  const auto tolerance = quarter_interval < kMaxFrameDeadlineTolerance
+                             ? quarter_interval
+                             : kMaxFrameDeadlineTolerance;
+  if (next_frame_deadline == std::chrono::steady_clock::time_point{}) {
+    next_frame_deadline = now + interval;
+    return true;
+  }
+  if (now + tolerance < next_frame_deadline) {
+    return false;
+  }
+  const auto next_deadline = next_frame_deadline + interval;
+  if (now < next_deadline) {
+    next_frame_deadline = next_deadline;
+  } else {
+    next_frame_deadline = now + interval;
+  }
+  return true;
+}
+
+}  // namespace crossdesk
+
+#ifndef CROSSDESK_SESSION_DEVICE_PACER_ONLY
+
+#include <atomic>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -347,5 +388,7 @@ private:
 };
 
 } // namespace crossdesk
+
+#endif  // CROSSDESK_SESSION_DEVICE_PACER_ONLY
 
 #endif

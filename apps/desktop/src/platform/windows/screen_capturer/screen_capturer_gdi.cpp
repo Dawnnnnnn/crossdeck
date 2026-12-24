@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <display_stream_id.h>
+#include "bgra_to_nv12_bt709.h"
 #include "capture_frame_pacer.h"
 #include "capture_timing_guard.h"
 #include "capture_dib.h"
@@ -218,6 +219,10 @@ class GdiCpuNv12Frame final {
     descriptor_.retain = &RetainOwner;
     descriptor_.release = &ReleaseOwner;
     descriptor_.copy_to_nv12 = &CopyToNv12;
+    descriptor_.color_matrix = MiniRtcColorMatrixBt709;
+    descriptor_.color_range = MiniRtcColorRangeFull;
+    descriptor_.color_transfer = MiniRtcColorTransferSdr;
+    descriptor_.bit_depth = MiniRtcVideoBitDepth8;
   }
 
   ~GdiCpuNv12Frame() {
@@ -537,9 +542,10 @@ void ScreenCapturerGdi::CaptureLoop() {
       cpu_frame.reset(cpu_pool->Acquire(static_cast<uint32_t>(width),
                                         static_cast<uint32_t>(height)));
       if (cpu_frame) {
-        if (libyuv::ARGBToNV12(surface.bits(), width * 4, cpu_frame->YPlane(),
-                               width, cpu_frame->UvPlane(), width, width,
-                               height) != 0) {
+        if (ConvertBgraToNv12Bt709Full(surface.bits(), width * 4,
+                                       cpu_frame->YPlane(), width,
+                                       cpu_frame->UvPlane(), width, width,
+                                       height) != 0) {
           continue;
         }
       } else {

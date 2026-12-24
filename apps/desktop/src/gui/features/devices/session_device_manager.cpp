@@ -66,7 +66,6 @@ int ServiceMouseFlag(MouseFlag flag) {
 }
 #endif
 
-constexpr auto kFrameDeadlineTolerance = std::chrono::milliseconds(1);
 #if defined(_WIN32) || defined(__OHOS__) || defined(__APPLE__)
 constexpr auto kKeyboardCaptureRetryDelay = std::chrono::seconds(1);
 #endif
@@ -249,19 +248,7 @@ void SessionDeviceManager::SetNativeCursorPolicy(bool default_enabled, bool curr
 
 bool SessionDeviceManager::ShouldSendCapturedFrame(
     std::chrono::steady_clock::time_point now, int fps) {
-  const auto interval =
-      std::chrono::nanoseconds(std::chrono::seconds(1)) / (fps > 0 ? fps : 1);
-  if (next_frame_deadline_ == std::chrono::steady_clock::time_point{}) {
-    next_frame_deadline_ = now;
-  }
-  if (now + kFrameDeadlineTolerance < next_frame_deadline_) {
-    return false;
-  }
-  next_frame_deadline_ += interval;
-  if (next_frame_deadline_ <= now) {
-    next_frame_deadline_ = now + interval;
-  }
-  return true;
+  return AdvanceCapturedFrameDeadline(next_frame_deadline_, now, fps);
 }
 
 void SessionDeviceManager::ResetCaptureMetrics() {
@@ -1404,7 +1391,8 @@ void SessionDeviceManager::UpdateInteractions(bool window_shortcut_in_progress,
   // Keep the system awake, but only wake the virtual output once the guard
   // has isolated it. A failed or declined activation ends the wait as well.
   defer_display = capture_needed && owner_.WaitingForPrivacyDisplay() &&
-                  GetWindowsPrivacyOutputState() != PrivacyOutputState::isolated;
+                  GetWindowsPrivacyOutputState() != PrivacyOutputState::isolated &&
+                  !IsWindowsPrivacyHardwareDisplayOffActive();
 #endif
   bool viewer_active = false;
   {

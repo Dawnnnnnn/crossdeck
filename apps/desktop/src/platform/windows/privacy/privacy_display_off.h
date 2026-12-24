@@ -30,6 +30,7 @@ class WindowsPrivacyDisplayOff {
 
 enum class PrivacyOutputState { inactive, transitioning, isolated };
 PrivacyOutputState GetWindowsPrivacyOutputState();
+bool IsWindowsPrivacyHardwareDisplayOffActive();
 
 // Delay restoration until the last reference releases the guard or it times out.
 std::shared_ptr<void> HoldWindowsPrivacyDisplayRestore();

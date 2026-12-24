@@ -17,6 +17,7 @@
 #include "../virtual_display/virtual_display_provisioner.h"
 #include "../windows_thread_dpi.h"
 #include "privacy_cursor_process.h"
+#include "privacy_ddcci_win.h"
 #include "rd_log.h"
 
 namespace crossdesk {
@@ -169,55 +170,143 @@ bool IsolateAtExactMode(const Layout& layout, const DISPLAYCONFIG_PATH_TARGET_IN
   return false;
 }
 
-// DXGI restores the database layout on leaving exclusive fullscreen, even
-// at the same resolution. This entry belongs to the monitors connected
-// *after* plugging the IDD and can differ from the user's live desktop.
+// Query the highest active physical display refresh rate before isolation so
+// we can verify the isolated virtual output meets the expected cadence.
+DWORD QueryActivePhysicalRefreshHz(const Layout& layout) {
+  DWORD max_hz = 0;
+  for (const auto& path : layout.paths) {
+    if (!(path.flags & DISPLAYCONFIG_PATH_ACTIVE) ||
+        !path.targetInfo.targetAvailable ||
+        IsUsbmmiddDisplayTarget(path.targetInfo)) {
+      continue;
+    }
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME name{};
+    name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(name),
+                   path.sourceInfo.adapterId, path.sourceInfo.id};
+    if (DisplayConfigGetDeviceInfo(&name.header) == ERROR_SUCCESS &&
+        !IsUsbmmiddDisplayDevice(name.viewGdiDeviceName)) {
+      DEVMODEW dm{};
+      dm.dmSize = sizeof(dm);
+      if (EnumDisplaySettingsW(name.viewGdiDeviceName, ENUM_CURRENT_SETTINGS,
+                               &dm) &&
+          dm.dmDisplayFrequency > 1) {
+        max_hz = (std::max)(max_hz, dm.dmDisplayFrequency);
+        continue;
+      }
+    }
+    if (const auto* target_mode = layout.TargetMode(path)) {
+      const auto& vsync = target_mode->targetMode.targetVideoSignalInfo.vSyncFreq;
+      if (vsync.Denominator > 0 && vsync.Numerator > 0) {
+        const DWORD hz = static_cast<DWORD>(
+            (static_cast<uint64_t>(vsync.Numerator) + vsync.Denominator / 2u) /
+            vsync.Denominator);
+        if (hz > 1) max_hz = (std::max)(max_hz, hz);
+      }
+    }
+  }
+  return max_hz;
+}
+
+DWORD QueryIsolatedDisplayRefreshHz(const Layout& active,
+                                    const DISPLAYCONFIG_PATH_INFO& path,
+                                    std::wstring* gdi_name_out) {
+  if (gdi_name_out) gdi_name_out->clear();
+  DISPLAYCONFIG_SOURCE_DEVICE_NAME name{};
+  name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(name),
+                 path.sourceInfo.adapterId, path.sourceInfo.id};
+  if (DisplayConfigGetDeviceInfo(&name.header) == ERROR_SUCCESS &&
+      name.viewGdiDeviceName[0] != L'\0') {
+    if (gdi_name_out) *gdi_name_out = name.viewGdiDeviceName;
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsW(name.viewGdiDeviceName, ENUM_CURRENT_SETTINGS,
+                             &dm) &&
+        dm.dmDisplayFrequency > 1) {
+      return dm.dmDisplayFrequency;
+    }
+  }
+  if (const auto* target_mode = active.TargetMode(path)) {
+    const auto& vsync = target_mode->targetMode.targetVideoSignalInfo.vSyncFreq;
+    if (vsync.Denominator > 0 && vsync.Numerator > 0) {
+      const DWORD hz = static_cast<DWORD>(
+          (static_cast<uint64_t>(vsync.Numerator) + vsync.Denominator / 2u) /
+          vsync.Denominator);
+      if (hz > 1) return hz;
+    }
+  }
+  return 0;
+}
+
+// Runtime-only refresh-rate upgrade (never uses CDS_UPDATEREGISTRY) if Windows
+// picked a sub-60Hz DTD (e.g. 48Hz/30Hz) on the isolated virtual output.
+void EnsureMinimumIsolatedRefreshHz(const std::wstring& gdi_name,
+                                    VirtualDisplayMode expected,
+                                    DWORD target_min_hz, DWORD& actual_hz) {
+  if (gdi_name.empty() || target_min_hz == 0 ||
+      (actual_hz >= target_min_hz)) {
+    return;
+  }
+  DEVMODEW best{};
+  bool found = false;
+  DEVMODEW candidate{};
+  candidate.dmSize = sizeof(candidate);
+  for (DWORD idx = 0; EnumDisplaySettingsW(gdi_name.c_str(), idx, &candidate);
+       ++idx) {
+    if (candidate.dmBitsPerPel != 32 ||
+        candidate.dmPelsWidth != static_cast<DWORD>(expected.width) ||
+        candidate.dmPelsHeight != static_cast<DWORD>(expected.height) ||
+        candidate.dmDisplayFrequency < target_min_hz) {
+      continue;
+    }
+    if (!found || candidate.dmDisplayFrequency > best.dmDisplayFrequency) {
+      best = candidate;
+      found = true;
+    }
+  }
+  if (!found) return;
+  best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL |
+                  DM_DISPLAYFREQUENCY;
+  const LONG changed = ChangeDisplaySettingsExW(gdi_name.c_str(), &best,
+                                                nullptr, CDS_RESET, nullptr);
+  if (changed == DISP_CHANGE_SUCCESSFUL) {
+    DEVMODEW verify{};
+    verify.dmSize = sizeof(verify);
+    if (EnumDisplaySettingsW(gdi_name.c_str(), ENUM_CURRENT_SETTINGS,
+                             &verify) &&
+        verify.dmDisplayFrequency > 1) {
+      actual_hz = verify.dmDisplayFrequency;
+    } else {
+      actual_hz = best.dmDisplayFrequency;
+    }
+    LOG_INFO(
+        "Privacy display: upgraded isolated virtual output refresh to {}Hz "
+        "(target_min_hz={})",
+        actual_hz, target_min_hz);
+  } else {
+    LOG_WARN(
+        "Privacy display: failed to upgrade isolated virtual output to {}Hz "
+        "(DISP_CHANGE={})",
+        best.dmDisplayFrequency, changed);
+  }
+}
+
+// Runtime-only display isolation guard. Never writes SDC_SAVE_TO_DATABASE so a
+// crash, BSOD, or power loss cannot corrupt Windows' persistent CCD database
+// and brick the host's physical monitors.
 struct FullscreenLayout {
-  Layout previous;
-  DISPLAYCONFIG_PATH_TARGET_INFO target{};
-
-  bool Isolate(Layout& active) {
-    target = active.paths.front().targetInfo;
-    Layout database;
-    if (!database.Read(QDC_DATABASE_CURRENT)) return false;
-    if (database.Isolated(target)) return true;
-
-    // Never overwrite a layout we cannot reapply to these connectors.
-    LONG result = database.Set(SDC_VALIDATE);
-    if (result != ERROR_SUCCESS) {
-      LOG_ERROR("Privacy display: cannot validate saved layout, error={}", result);
-      return false;
-    }
-    result = active.Set(SDC_APPLY | SDC_SAVE_TO_DATABASE);
-    if (result != ERROR_SUCCESS) {
-      LOG_ERROR("Privacy display: cannot save isolated layout, error={}", result);
-      return false;
-    }
-    previous = std::move(database);
-    Layout saved, actual;
-    return saved.Read(QDC_DATABASE_CURRENT) && saved.Isolated(target) &&
-           actual.Read() && active.Matches(actual);
+  bool VerifyRuntimeOnly(const Layout& active,
+                         const DISPLAYCONFIG_PATH_TARGET_INFO& target) const {
+    Layout actual;
+    return actual.Read() && actual.Isolated(target) && active.Matches(actual);
   }
 
-  void Restore() {
-    if (previous.paths.empty()) return;
-    Layout current;
-    for (int attempt = 0; attempt < 10; ++attempt) {
-      if (attempt) Sleep(100);
-      if (!current.Read(QDC_DATABASE_CURRENT)) continue;
-      if (previous.Matches(current)) return;
-      // A hotplug or an explicit settings change can select a different
-      // database entry. Only undo our own single-output override.
-      if (!current.Isolated(target)) break;
-      if (previous.Set(SDC_APPLY | SDC_SAVE_TO_DATABASE) == ERROR_SUCCESS &&
-          current.Read(QDC_DATABASE_CURRENT) && previous.Matches(current)) return;
-    }
-    LOG_WARN("Privacy display: could not verify restoration of the saved display layout");
-  }
+  void Restore() {}
 };
 
-DWORD HoldIsolatedDisplay(const DISPLAYCONFIG_PATH_TARGET_INFO& target, VirtualDisplayMode expected,
-                          HANDLE (&watched)[2], HANDLE state, HANDLE ready, FullscreenLayout& fullscreen) {
+DWORD HoldIsolatedDisplay(const DISPLAYCONFIG_PATH_TARGET_INFO& target,
+                          VirtualDisplayMode expected, DWORD physical_hz,
+                          HANDLE (&watched)[2], HANDLE state, HANDLE ready,
+                          FullscreenLayout& fullscreen) {
   Layout active;
   if (!active.Read() || !active.Isolated(target)) return ERROR_INVALID_STATE;
   const auto* applied = active.SourceMode(active.paths.front());
@@ -228,12 +317,33 @@ DWORD HoldIsolatedDisplay(const DISPLAYCONFIG_PATH_TARGET_INFO& target, VirtualD
     return ERROR_BAD_CONFIGURATION;
   }
 
+  const DWORD target_min_hz =
+      (physical_hz > 1 && physical_hz < 60) ? physical_hz : 60u;
+  std::wstring gdi_name;
+  DWORD actual_hz =
+      QueryIsolatedDisplayRefreshHz(active, active.paths.front(), &gdi_name);
+  if (actual_hz > 0 && actual_hz < target_min_hz) {
+    EnsureMinimumIsolatedRefreshHz(gdi_name, expected, target_min_hz,
+                                   actual_hz);
+    if (!active.Read() || !active.Isolated(target)) return ERROR_INVALID_STATE;
+  }
+
   if (WaitForMultipleObjects(2, watched, FALSE, 0) != WAIT_TIMEOUT) return ERROR_CANCELLED;
-  if (!fullscreen.Isolate(active)) {
-    LOG_ERROR("Privacy display: could not isolate the fullscreen restore layout");
+  if (!fullscreen.VerifyRuntimeOnly(active, target)) {
+    LOG_ERROR("Privacy display: could not verify runtime isolated layout");
     return ERROR_INVALID_STATE;
   }
-  LOG_INFO("Privacy display: isolated target {} at {}x{}", target.id, expected.width, expected.height);
+  LOG_INFO(
+      "Privacy display: isolated target {} at {}x{} @ {}Hz "
+      "(target_min_hz={}, physical_hz={}, persistent_db_untouched=true)",
+      target.id, expected.width, expected.height, actual_hz, target_min_hz,
+      physical_hz);
+  if (actual_hz > 0 && actual_hz < target_min_hz) {
+    LOG_WARN(
+        "Privacy display: isolated output effective dmDisplayFrequency={}Hz is "
+        "below target_min_hz={}Hz",
+        actual_hz, target_min_hz);
+  }
   if (!SetEvent(state) || !SetEvent(ready)) return GetLastError();
   while (WaitForMultipleObjects(2, watched, FALSE, 100) == WAIT_TIMEOUT) {
     if (!active.Read() || !active.Isolated(target)) return ERROR_INVALID_STATE;
@@ -321,6 +431,7 @@ DWORD IsolateDisplay(HANDLE (&watched)[2], HANDLE state, HANDLE ready,
                      VirtualDisplayProvisioner& display, bool& layout_changed, FullscreenLayout& fullscreen) {
   Layout active;
   if (!active.Read(QDC_ALL_PATHS)) return ERROR_BAD_CONFIGURATION;
+  const DWORD physical_hz = QueryActivePhysicalRefreshHz(active);
   const auto* target = active.UsbmmiddPath();  // CCD lists active paths first.
   // Snapshot the physical desktop before a plug or isolation can change it.
   auto requested = QueryAttachedPhysicalDisplayMode();
@@ -331,7 +442,8 @@ DWORD IsolateDisplay(HANDLE (&watched)[2], HANDLE state, HANDLE ready,
     if (!IsolateAtExactMode(active, target->targetInfo, requested, watched))
       return ERROR_BAD_CONFIGURATION;
     layout_changed = true;
-    return HoldIsolatedDisplay(target->targetInfo, requested, watched, state, ready, fullscreen);
+    return HoldIsolatedDisplay(target->targetInfo, requested, physical_hz,
+                               watched, state, ready, fullscreen);
   };
   if (target && have_physical) {
     const DWORD result = isolate_exact();
@@ -433,8 +545,10 @@ DWORD IsolateDisplay(HANDLE (&watched)[2], HANDLE state, HANDLE ready,
   if (ApplySinglePath(selected, &mode, SDC_ALLOW_CHANGES) != ERROR_SUCCESS)
     return ERROR_BAD_CONFIGURATION;
   layout_changed = true;
-  return HoldIsolatedDisplay(selected.targetInfo,
-      {static_cast<int>(source.width), static_cast<int>(source.height)}, watched, state, ready, fullscreen);
+  return HoldIsolatedDisplay(
+      selected.targetInfo,
+      {static_cast<int>(source.width), static_cast<int>(source.height)},
+      physical_hz, watched, state, ready, fullscreen);
 }
 }  // namespace
 
@@ -443,6 +557,13 @@ PrivacyOutputState GetWindowsPrivacyOutputState() {
   if (!state.value) return PrivacyOutputState::inactive;
   return WaitForSingleObject(state.value, 0) == WAIT_OBJECT_0
       ? PrivacyOutputState::isolated : PrivacyOutputState::transitioning;
+}
+
+bool IsWindowsPrivacyHardwareDisplayOffActive() {
+  Handle state{OpenEventW(SYNCHRONIZE, FALSE,
+                          privacy_ddcci_detail::kPrivacyHardwareDisplayOffEvent)};
+  return state.value != nullptr &&
+         WaitForSingleObject(state.value, 0) == WAIT_OBJECT_0;
 }
 
 std::shared_ptr<void> HoldWindowsPrivacyDisplayRestore() {
@@ -465,6 +586,10 @@ bool RenewWindowsPrivacyDisplayRestoreHold() {
 }
 
 int RunWindowsPrivacyDisplayGuard(int argc, char** argv) {
+  if (argc == 5 && std::strcmp(argv[2], "--ddcci-watchdog") == 0) {
+    return RunWindowsDdcRecoveryWatchdog(ParseHandle(argv[3]),
+                                         ParseHandle(argv[4]));
+  }
   if (argc != 6) return ERROR_INVALID_PARAMETER;
   HANDLE watched[] = {ParseHandle(argv[2]), ParseHandle(argv[3])};
   HANDLE ready = ParseHandle(argv[4]);
@@ -507,25 +632,39 @@ int RunWindowsPrivacyDisplayGuard(int argc, char** argv) {
     if (wait == WAIT_TIMEOUT)
       LOG_WARN("Privacy display: restore hold timed out; restoring outputs");
   }
-  // Restore the database after any lock hold, while the IDD is still connected.
-  fullscreen.Restore();
   // Release an owned IDD while the driver can still enumerate it as attached.
   // Its removal may change the default monitor. Reapply the saved topology last.
+  // Because isolation never touched SDC_SAVE_TO_DATABASE, Windows' own saved
+  // topology remains intact as a guaranteed fallback even across hotplugs.
+  fullscreen.Restore();
   display.Release();
   bool restored = original.Apply();
-  for (int attempt = 0; !restored && attempt < 10; ++attempt) {
+  for (int attempt = 0; !restored && attempt < 15; ++attempt) {
     Sleep(100);
     restored = original.Apply();
   }
-  while (!restored) {
-    // A removed connector can invalidate the snapshot. The display database
-    // selects Windows' saved topology for the devices currently attached.
-    if (SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_USE_DATABASE_CURRENT)
-        == ERROR_SUCCESS) {
-      LOG_WARN("Privacy display: could not verify original layout, applied Windows saved topology");
+  for (int fallback_attempt = 0; !restored && fallback_attempt < 10;
+       ++fallback_attempt) {
+    if (SetDisplayConfig(0, nullptr, 0, nullptr,
+                         SDC_APPLY | SDC_USE_DATABASE_CURRENT) ==
+        ERROR_SUCCESS) {
+      LOG_WARN(
+          "Privacy display: could not verify original layout, applied untouched "
+          "Windows saved topology");
       break;
     }
-    Sleep(1000);
+    if (fallback_attempt >= 3 &&
+        (SetDisplayConfig(0, nullptr, 0, nullptr,
+                          SDC_APPLY | SDC_TOPOLOGY_EXTEND) == ERROR_SUCCESS ||
+         SetDisplayConfig(0, nullptr, 0, nullptr,
+                          SDC_APPLY | SDC_TOPOLOGY_INTERNAL) ==
+             ERROR_SUCCESS)) {
+      LOG_WARN(
+          "Privacy display: applied runtime extend/internal topology fallback "
+          "to recover physical outputs");
+      break;
+    }
+    Sleep(300);
     restored = original.Apply();
   }
   if (restored) {

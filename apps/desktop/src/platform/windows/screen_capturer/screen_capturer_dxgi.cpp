@@ -523,8 +523,17 @@ bool ScreenCapturerDxgi::CreateDuplicationForMonitor(int monitor_index) {
       requested_fallback_ = ScreenCaptureMethod::Wgc;
     } else if (hr == DXGI_ERROR_UNSUPPORTED &&
                HasIntelAndNvidiaAdapters(output_adapter.Get())) {
-      LOG_WARN("DXGI: unsupported SDR output on Intel/NVIDIA system; requesting GDI capture");
-      requested_fallback_ = ScreenCaptureMethod::Gdi;
+      if (software_cursor_output_ &&
+          GetWindowsPrivacyOutputState() == PrivacyOutputState::isolated) {
+        LOG_WARN(
+            "DXGI: unsupported isolated virtual output on Intel/NVIDIA system; "
+            "requesting WGC-WARP capture before GDI");
+        wgc_software_device_fallback_.store(true, std::memory_order_release);
+        requested_fallback_ = ScreenCaptureMethod::Wgc;
+      } else {
+        LOG_WARN("DXGI: unsupported SDR output on Intel/NVIDIA system; requesting GDI capture");
+        requested_fallback_ = ScreenCaptureMethod::Gdi;
+      }
     }
     return false;
   }
