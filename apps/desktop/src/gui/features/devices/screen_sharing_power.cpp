@@ -454,6 +454,36 @@ void ScreenSharingPower::Reset() {
   impl_->next_source_check = {};
 }
 
+void ScreenSharingPower::DeclareDisplayWakeActivity(const char* reason) {
+#ifdef __APPLE__
+  IOPMAssertionID assertion = kIOPMNullAssertionID;
+  CFStringRef cf_reason = nullptr;
+  if (reason && reason[0] != '\0') {
+    cf_reason = CFStringCreateWithCString(kCFAllocatorDefault, reason,
+                                          kCFStringEncodingUTF8);
+  }
+  const IOReturn kr = IOPMAssertionDeclareUserActivity(
+      cf_reason ? cf_reason : CFSTR("CrossDeck display wake activity"),
+      kIOPMUserActiveLocal, &assertion);
+  if (cf_reason) CFRelease(cf_reason);
+  if (kr != kIOReturnSuccess) {
+    LOG_WARN("Cannot declare macOS display wake activity: {}", kr);
+  } else if (assertion != kIOPMNullAssertionID) {
+    IOPMAssertionRelease(assertion);
+  }
+#elif defined(_WIN32)
+  (void)reason;
+  if (!SetThreadExecutionState(ES_DISPLAY_REQUIRED)) {
+    LOG_WARN("Cannot declare Windows display wake activity");
+  }
+#elif defined(__linux__) && !defined(__OHOS__)
+  (void)reason;
+  if (!IsWaylandSession()) WakeX11Display();
+#else
+  (void)reason;
+#endif
+}
+
 void ScreenSharingPower::Update(bool sharing, KeepAwakeMode mode,
                                 bool defer_display, bool latency_critical) {
 #ifdef __APPLE__

@@ -25,6 +25,7 @@ struct MacPrivacyOutput {
 class MacPrivacyDisplayOff {
  public:
   ~MacPrivacyDisplayOff();
+  static bool Supported();
   bool Start(std::string& error);
   bool PollStart();
   bool Healthy() const;
@@ -45,6 +46,7 @@ class MacPrivacyDisplayOff {
   std::vector<MacPrivacyOutput> previous_displays_;
 };
 
+bool IsMacVirtualDisplayOffSupported();
 int RunMacPrivacyDisplayGuard();
 
 }  // namespace crossdesk

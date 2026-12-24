@@ -21,6 +21,8 @@
 #include "platform/windows/gui/application/device_registration.h"
 #include "platform/windows/privacy/privacy_display_off.h"
 #include "platform/windows/service/interactive_desktop.h"
+#elif defined(__APPLE__)
+#include "platform/macos/privacy/privacy_capture_state.h"
 #endif
 
 namespace crossdesk {
@@ -510,6 +512,12 @@ void GuiRuntime::HandleServerControllerDisconnected(
     // lock may already have acquired the hold before requesting the lock.
     if (displays_off && !privacy_restore_hold_)
       privacy_restore_hold_ = HoldWindowsPrivacyDisplayRestore();
+#elif defined(__APPLE__)
+    // Hold macOS brightness/gamma/cover teardown briefly until LockScreen()
+    // engages so disconnecting with lock-on-disconnect never flashes the desktop.
+    if (displays_off) {
+      HoldMacPrivacyDisplayRestore(std::chrono::milliseconds(4000));
+    }
 #endif
     disconnect_lock_.Disconnected(remote_id, lock_on_disconnect, displays_off);
     remote_input_.Disconnect(remote_id);
@@ -618,6 +626,11 @@ bool GuiRuntime::PrivacyDisplaysOff() const {
   return privacy_.Snapshot().physical_displays_off ||
          (privacy_.PreparingDisplayOff() &&
           GetWindowsPrivacyOutputState() == PrivacyOutputState::isolated);
+#elif defined(__APPLE__)
+  const auto status = privacy_.Snapshot();
+  return ComputeMacPrivacyDisplaysOff(
+      status.physical_displays_off, status.overlay_active, privacy_.Engaged(),
+      privacy_.PreparingDisplayOff(), GetMacPrivacyOutputState());
 #else
   return false;
 #endif
@@ -648,8 +661,17 @@ void GuiRuntime::HandleScreenLock() {
 #ifdef _WIN32
         if (displays_off && !privacy_restore_hold_)
           privacy_restore_hold_ = HoldWindowsPrivacyDisplayRestore();
+#elif defined(__APPLE__)
+        if (displays_off) {
+          HoldMacPrivacyDisplayRestore(std::chrono::milliseconds(4000));
+        }
 #endif
         accepted = already_locked || LockScreen();
+#ifdef __APPLE__
+        if (!accepted && displays_off) {
+          ReleaseMacPrivacyDisplayRestoreHold();
+        }
+#endif
       }
       if (accepted && displays_off) disconnect_lock_.ScheduleDisplaySleep();
       lock.unlock();
@@ -696,6 +718,20 @@ void GuiRuntime::HandleScreenLock() {
       }
     }
   }
+#elif defined(__APPLE__)
+  if (stopping_ || HasOtherLockControllers()) {
+    disconnect_lock_.CancelDisplaySleep();
+    ReleaseMacPrivacyDisplayRestoreHold();
+  }
+  if (disconnect_lock_.ShouldCheckDisplaySleep()) {
+    lock.unlock();
+    const bool locked = QueryScreenLock() == ScreenLockState::locked;
+    lock.lock();
+    if (stopping_ || HasOtherLockControllers() || locked) {
+      ReleaseMacPrivacyDisplayRestoreHold();
+      disconnect_lock_.CancelDisplaySleep();
+    }
+  }
 #endif
   const auto automatic = disconnect_lock_.TakeRequest(
       config_center_->IsLockOnDisconnect() && !HasOtherLockControllers());
@@ -703,6 +739,11 @@ void GuiRuntime::HandleScreenLock() {
   if (automatic != DisconnectLockPolicy::Request::lock_and_sleep_displays &&
       !disconnect_lock_.DisplaySleepPending())
     privacy_restore_hold_.reset();
+#elif defined(__APPLE__)
+  if (automatic != DisconnectLockPolicy::Request::lock_and_sleep_displays &&
+      !disconnect_lock_.DisplaySleepPending()) {
+    ReleaseMacPrivacyDisplayRestoreHold();
+  }
 #endif
   if (automatic == DisconnectLockPolicy::Request::none) return;
   // Release connection_status_mutex_ before restoring display modes and virtual
@@ -716,6 +757,10 @@ void GuiRuntime::HandleScreenLock() {
       !config_center_->IsLockOnDisconnect()) {
 #ifdef _WIN32
     if (!disconnect_lock_.DisplaySleepPending()) privacy_restore_hold_.reset();
+#elif defined(__APPLE__)
+    if (!disconnect_lock_.DisplaySleepPending()) {
+      ReleaseMacPrivacyDisplayRestoreHold();
+    }
 #endif
     return;
   }
@@ -725,6 +770,10 @@ void GuiRuntime::HandleScreenLock() {
     LOG_INFO("Requested screen lock after last controller disconnected");
     if (automatic == DisconnectLockPolicy::Request::lock_and_sleep_displays)
       disconnect_lock_.ScheduleDisplaySleep();
+  } else {
+#ifdef __APPLE__
+    ReleaseMacPrivacyDisplayRestoreHold();
+#endif
   }
 #endif
 }

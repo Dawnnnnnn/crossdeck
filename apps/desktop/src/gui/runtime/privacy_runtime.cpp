@@ -12,6 +12,9 @@
 #include "rd_log.h"
 #include "localization.h"
 #include "runtime/gui_runtime.h"
+#ifdef __APPLE__
+#include "platform/macos/privacy/privacy_capture_state.h"
+#endif
 
 namespace crossdesk {
 
@@ -51,6 +54,11 @@ void GuiRuntime::SetControllerPrivacySupport(const std::string& remote_id,
 }
 
 void GuiRuntime::ApplyPrivacyAdmission(bool automatic_enable) {
+#ifdef __APPLE__
+  if (privacy_sessions_.CanEnable()) {
+    ReleaseMacPrivacyDisplayRestoreHold();
+  }
+#endif
   if (!privacy_sessions_.CanEnable()) {
     privacy_.Disable();
   } else if (automatic_enable) {

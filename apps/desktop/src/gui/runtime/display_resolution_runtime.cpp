@@ -17,6 +17,7 @@
 #include "platform/windows/privacy/privacy_display_off.h"
 #include "platform/windows/screen_capturer/display_resolution_win.h"
 #elif defined(__APPLE__)
+#include "platform/macos/privacy/privacy_capture_state.h"
 #include "platform/macos/screen_capturer/display_resolution_mac.h"
 #elif defined(__linux__) && !defined(__OHOS__)
 #include "platform/linux/screen_capturer/display_resolution_linux.h"
@@ -715,6 +716,19 @@ void GuiRuntime::HandleAutoMatchResolutionChanges() {
     env.privacy_active = (privacy_state != PrivacyOutputState::inactive);
     env.privacy_transitioning =
         (privacy_state == PrivacyOutputState::transitioning);
+#elif defined(__APPLE__)
+    const auto privacy_status = privacy_.Snapshot();
+    const bool state_transitioning =
+        privacy_status.state == PrivacyState::starting ||
+        privacy_status.state == PrivacyState::stopping;
+    const auto mac_privacy = ComputeMacAutoMatchPrivacyEnv(
+        state_transitioning, privacy_status.overlay_active,
+        privacy_status.physical_displays_off, privacy_.Engaged(),
+        privacy_.PreparingDisplayOff(), GetMacPrivacyOutputState());
+    env.user_desktop_active = true;
+    env.defer_display_publication = false;
+    env.privacy_active = mac_privacy.privacy_active;
+    env.privacy_transitioning = mac_privacy.privacy_transitioning;
 #else
     env.user_desktop_active = true;
     env.defer_display_publication = false;
@@ -944,6 +958,25 @@ void GuiRuntime::HandleAutoMatchResolutionChanges() {
 
     defer_or_finalize(reason, AdaptiveMatchStatusName(result.status));
 #else
+#ifdef __APPLE__
+    const AutoMatchHostEnvironment env = probe_host_env();
+    if (env.defer_display_publication || env.privacy_transitioning) {
+      status.active = false;
+      status.mode = AutoMatchResolutionMode::off;
+      status.failed = true;
+      copy_reason(status.reason, "privacy_display_transitioning");
+      defer_or_finalize("privacy_display_transitioning", "blocked_by_privacy");
+      return;
+    }
+    if (GetMacPrivacyOutputState() == MacPrivacyOutputState::isolated) {
+      status.active = false;
+      status.mode = AutoMatchResolutionMode::off;
+      status.failed = true;
+      copy_reason(status.reason, "privacy_display_active");
+      defer_or_finalize("privacy_display_active", "blocked_by_privacy");
+      return;
+    }
+#endif
     const DisplayResolution target{command.target_width, command.target_height};
     const int slot = selected_display_.load();
     const auto available = QueryHostDisplayResolutions();
@@ -1179,6 +1212,19 @@ void GuiRuntime::HandleDisplayResolutionChanges() {
   // Startup preferences must finish so capture can start. Queue live mode
   // changes and withhold geometry polls until the isolated frame is confirmed.
   if (DeferDisplayPublication()) return;
+#elif defined(__APPLE__)
+  // Avoid racing display mode changes or geometry polls while macOS privacy
+  // screen is starting or stopping.
+  const auto mac_privacy_status = privacy_.Snapshot();
+  if (ComputeMacAutoMatchPrivacyEnv(
+          mac_privacy_status.state == PrivacyState::starting ||
+              mac_privacy_status.state == PrivacyState::stopping,
+          mac_privacy_status.overlay_active,
+          mac_privacy_status.physical_displays_off, privacy_.Engaged(),
+          privacy_.PreparingDisplayOff(), GetMacPrivacyOutputState())
+          .privacy_transitioning) {
+    return;
+  }
 #endif
   // Keep requests ordered while the Windows driver settles. Never sleep on
   // the application thread or repeat a successful ChangeDisplaySettingsExW.
@@ -1271,6 +1317,17 @@ void GuiRuntime::HandleDisplayResolutionChanges() {
     return;
 #ifdef _WIN32
   if (DeferDisplayPublication()) return;
+#elif defined(__APPLE__)
+  const auto mac_poll_privacy = privacy_.Snapshot();
+  if (ComputeMacAutoMatchPrivacyEnv(
+          mac_poll_privacy.state == PrivacyState::starting ||
+              mac_poll_privacy.state == PrivacyState::stopping,
+          mac_poll_privacy.overlay_active,
+          mac_poll_privacy.physical_displays_off, privacy_.Engaged(),
+          privacy_.PreparingDisplayOff(), GetMacPrivacyOutputState())
+          .privacy_transitioning) {
+    return;
+  }
 #endif
   // Polling and host information must not sample different modes during a
   // topology transition. Reuse the verified reply when one was just sent.

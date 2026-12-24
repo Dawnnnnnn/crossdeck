@@ -38,6 +38,8 @@ struct MacPrivacyCursor::Impl {
   NSTimer* __strong timer = nil;
   CrossDeskPrivacyCursorPanel* __strong panel = nil;
   NSImageView* __strong view = nil;
+  NSRect last_frame = NSZeroRect;
+  NSImage* __strong last_image = nil;
 
   void UpdateImage() {
 #pragma clang diagnostic push
@@ -48,9 +50,19 @@ struct MacPrivacyCursor::Impl {
     if (!image || image.size.width <= 0 || image.size.height <= 0) return;
     const NSPoint point = NSEvent.mouseLocation;
     const NSSize size = image.size;
-    [panel setFrame:NSMakeRect(point.x - cursor.hotSpot.x,
-        point.y - size.height + cursor.hotSpot.y, size.width, size.height) display:NO];
-    view.image = image;
+    const NSRect next_frame = NSMakeRect(
+        point.x - cursor.hotSpot.x, point.y - size.height + cursor.hotSpot.y,
+        size.width, size.height);
+    const bool same_image = (last_image == image);
+    if (same_image && NSEqualRects(last_frame, next_frame)) return;
+    if (!NSEqualRects(last_frame, next_frame)) {
+      [panel setFrame:next_frame display:NO];
+      last_frame = next_frame;
+    }
+    if (!same_image) {
+      view.image = image;
+      last_image = image;
+    }
     [panel displayIfNeeded];
   }
 
@@ -155,6 +167,8 @@ void MacPrivacyCursor::Restore() {
   [impl_->panel close];
   impl_->panel = nil;
   impl_->view = nil;
+  impl_->last_frame = NSZeroRect;
+  impl_->last_image = nil;
   impl_->ReleaseHide();
   hidden_by_privacy = false;
   if (impl_->background_changed) {

@@ -29,6 +29,7 @@ class ScreenSharingPower {
 
   void Update(bool sharing, KeepAwakeMode mode, bool defer_display = false,
               bool latency_critical = false);
+  void DeclareDisplayWakeActivity(const char* reason = nullptr);
   void Reset();
 
  private:

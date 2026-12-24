@@ -11,6 +11,8 @@
 #include <optional>
 #include <vector>
 
+#include "privacy_state_policy.h"
+
 namespace crossdesk {
 struct MacPrivacyCaptureState {
   uint64_t revision = 0;
@@ -19,8 +21,13 @@ struct MacPrivacyCaptureState {
   std::vector<uint32_t> excluded_windows;
   uint32_t cursor_window = 0;
   uint32_t display_off_target = 0;
+  bool hardware_display_off = false;
 };
 MacPrivacyCaptureState GetMacPrivacyCaptureState();
+MacPrivacyOutputState GetMacPrivacyOutputState();
+void HoldMacPrivacyDisplayRestore(
+    std::chrono::milliseconds ttl = std::chrono::milliseconds(4000));
+void ReleaseMacPrivacyDisplayRestoreHold();
 void RetryMacPrivacyCoverDiscovery(uint64_t revision, const std::vector<uint32_t>& missing);
 std::optional<uint64_t> MacDisplayWindowCaptureRevision(bool privacy_engaged);
 void InvalidateMacPrivacyCaptureFilter();

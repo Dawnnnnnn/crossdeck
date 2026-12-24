@@ -26,11 +26,13 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include "display_info.h"
 #include <display_stream_id.h>
 #include "rd_log.h"
+#include "sck_capture_policy.h"
 #include "sdr_color.h"
 #include "video_resolution_limit.h"
 #include "privacy_controller.h"
@@ -42,9 +44,8 @@ using namespace crossdesk;
 class ScreenCapturerSckImpl;
 
 static const int kFullDesktopScreenId = -1;
-static constexpr auto kCaptureStartTimeout = std::chrono::seconds(5);
 
-enum class CaptureInterruption { failure, display_loss, user_stop };
+enum class CaptureInterruption { failure, display_loss, user_stop, stream_stall };
 
 static CaptureInterruption ClassifyCaptureError(NSError* error) {
   if ([error.domain isEqualToString:SCStreamErrorDomain]) {
@@ -134,6 +135,74 @@ static int CopyCapturedPixelBufferToNv12(void *owner, uint8_t *destination,
   return result;
 }
 
+// Copies a ScreenCaptureKit CVPixelBuffer into an app-owned IOSurface-backed
+// CVPixelBuffer so idle keepalive snapshots never pin SCK's internal pool.
+static id CreateIndependentPixelBufferCopy(CVPixelBufferRef source) {
+  if (!source || !CVPixelBufferIsPlanar(source) ||
+      CVPixelBufferGetPlaneCount(source) < 2) {
+    return nil;
+  }
+  const size_t width = CVPixelBufferGetWidth(source);
+  const size_t height = CVPixelBufferGetHeight(source);
+  const OSType pixel_format = CVPixelBufferGetPixelFormatType(source);
+  if (width == 0 || height == 0 || (width & 1U) != 0 || (height & 1U) != 0 ||
+      (pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+       pixel_format != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)) {
+    return nil;
+  }
+  NSDictionary* attrs = @{
+    (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey : @{},
+  };
+  CVPixelBufferRef copy = nullptr;
+  if (CVPixelBufferCreate(kCFAllocatorDefault, width, height, pixel_format,
+                          (__bridge CFDictionaryRef)attrs, &copy) !=
+          kCVReturnSuccess ||
+      !copy) {
+    return nil;
+  }
+  if (CVPixelBufferLockBaseAddress(source, kCVPixelBufferLock_ReadOnly) !=
+      kCVReturnSuccess) {
+    CVPixelBufferRelease(copy);
+    return nil;
+  }
+  if (CVPixelBufferLockBaseAddress(copy, 0) != kCVReturnSuccess) {
+    CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferRelease(copy);
+    return nil;
+  }
+  bool copied_ok = true;
+  const size_t plane_count = std::min<size_t>(
+      2, std::min(CVPixelBufferGetPlaneCount(source),
+                  CVPixelBufferGetPlaneCount(copy)));
+  for (size_t plane = 0; plane < plane_count; ++plane) {
+    const auto* src_base = static_cast<const uint8_t*>(
+        CVPixelBufferGetBaseAddressOfPlane(source, plane));
+    auto* dst_base = static_cast<uint8_t*>(
+        CVPixelBufferGetBaseAddressOfPlane(copy, plane));
+    const size_t src_bpr = CVPixelBufferGetBytesPerRowOfPlane(source, plane);
+    const size_t dst_bpr = CVPixelBufferGetBytesPerRowOfPlane(copy, plane);
+    const size_t rows = std::min(CVPixelBufferGetHeightOfPlane(source, plane),
+                                 CVPixelBufferGetHeightOfPlane(copy, plane));
+    const size_t row_bytes = std::min(width, std::min(src_bpr, dst_bpr));
+    if (!src_base || !dst_base || row_bytes == 0 || rows == 0) {
+      copied_ok = false;
+      break;
+    }
+    for (size_t row = 0; row < rows; ++row) {
+      std::memcpy(dst_base + row * dst_bpr, src_base + row * src_bpr,
+                  row_bytes);
+    }
+  }
+  CVPixelBufferUnlockBaseAddress(copy, 0);
+  CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
+  if (!copied_ok) {
+    CVPixelBufferRelease(copy);
+    return nil;
+  }
+  CVBufferPropagateAttachments(source, copy);
+  return CFBridgingRelease(copy);
+}
+
 // The ScreenCaptureKit API was available in macOS 12.3, but full-screen capture
 // was reported to be broken before macOS 13 - see http://crbug.com/40234870.
 // `SCContentFilter.contentRect`, `SCContentFilter.pointPixelScale`, and
@@ -156,8 +225,10 @@ static int CopyCapturedPixelBufferToNv12(void *owner, uint8_t *destination,
 - (void)scheduleDeferredFlush:(uint64_t)generation
                       delayNs:(int64_t)delay_ns
                       onQueue:(dispatch_queue_t)queue;
+- (void)scheduleIdlePromote:(uint64_t)generation delayNs:(int64_t)delay_ns;
 - (void)configurationFinished:(SCStream*)stream generation:(uint64_t)generation
                      revision:(uint64_t)revision complete:(BOOL)complete
+           requiresFreshFrame:(BOOL)requires_fresh_frame
                 configuration:(SCStreamConfiguration*)configuration error:(NSError*)error;
 @end
 
@@ -219,11 +290,20 @@ class ScreenCapturerSckImpl : public ScreenCapturerSckBackend {
   using Clock = std::chrono::steady_clock;
   Clock::time_point capture_attempt_started_{};
   Clock::time_point configuration_started_{};
+  Clock::time_point last_reconfigure_time_{};
+  Clock::time_point last_real_frame_time_{};
   Clock::time_point suspended_since_{};
   Clock::time_point next_recovery_{};
   Clock::time_point refresh_displays_after_{};
-  // ARC holds one SCK surface for late viewers and receiver recovery.
+  Clock::time_point privacy_exit_grace_until_{};
+  // Independent app-owned CVPixelBuffer snapshot used for idle keepalives
+  // (never permanently retains a buffer from SCK's internal IOSurface pool).
   id __strong idle_image_ = nil;
+  // Transient reference to the latest SCK buffer during active motion; moved
+  // into an independent copy and released once frames pause for 120ms.
+  id __strong pending_idle_source_ = nil;
+  uint64_t idle_generation_ = 0;
+  bool idle_promote_scheduled_ = false;
   Clock::time_point last_delivery_{};
   bool software_pacing_ = false;
   double pacing_tokens_ = 1.0;
@@ -233,6 +313,15 @@ class ScreenCapturerSckImpl : public ScreenCapturerSckBackend {
   uint64_t scheduled_flush_generation_ = 0;
   dispatch_queue_t sample_queue_ = nil;
   void SetCaptureDisplays(const std::vector<CGDirectDisplayID>& display_ids);
+  void ClearIdleBuffersLocked() {
+    idle_image_ = nil;
+    pending_idle_source_ = nil;
+    ++idle_generation_;
+    deferred_image_ = nil;
+    ++deferred_generation_;
+    pacing_tokens_ = 1.0;
+    pacing_last_update_ = {};
+  }
   bool invalid_stream_id_logged_ = false;
   bool native_output_logged_ = false;
   // Only the primary capturer owns privacy transitions. Independent streams
@@ -242,6 +331,8 @@ class ScreenCapturerSckImpl : public ScreenCapturerSckBackend {
   bool configuration_in_flight_ = false;
   bool reconfigure_pending_ = false;
   SCStreamConfiguration* __strong applied_configuration_ = nil;
+  CGDirectDisplayID applied_display_id_ = kCGNullDirectDisplay;
+  uint64_t applied_target_window_id_ = 0;
   uint64_t applied_filter_revision_ = 0;
 
  public:
@@ -250,20 +341,18 @@ class ScreenCapturerSckImpl : public ScreenCapturerSckBackend {
   void OnShareableContentCreated(SCShareableContent *content, uint64_t generation,
                                 uint64_t revision, NSError* error);
   void ConfigurationFinished(SCStream* source, uint64_t generation, uint64_t revision,
-                             bool complete, SCStreamConfiguration* configuration,
-                             NSError* error);
+                             bool complete, bool requires_fresh_frame,
+                             SCStreamConfiguration* configuration, NSError* error);
   void RetryPrivacyFilter();
+  void OnPrivacyCoversChanged();
+  void PromoteIdleSnapshot(uint64_t generation);
   bool CheckCaptureHealth(uint64_t session);
   void CaptureConfigurationChanged() { StartOrReconfigureCapturer(); }
   void ScreenParametersChanged(CGDirectDisplayID retired) {
     {
       std::lock_guard lock(lock_);
       refresh_displays_after_ = Clock::now() + std::chrono::seconds(2);
-      idle_image_ = nil;
-      deferred_image_ = nil;
-      ++deferred_generation_;
-      pacing_tokens_ = 1.0;
-      pacing_last_update_ = {};
+      ClearIdleBuffersLocked();
       // Drop the retired input target even if SCK is stopped or still
       // enumerating. Keep the negotiated slots until the idle refresh.
       if (retired && CGDisplayIsOnline(retired) != 1) {
@@ -324,6 +413,87 @@ static std::string NSStringToUtf8(NSString *value) {
   if (!value || value.length == 0) return "";
   const char *utf8 = value.UTF8String;
   return utf8 ? utf8 : "";
+}
+
+struct MacCachedScreenMetadata {
+  double max_fps = 0.0;
+  double backing_scale = 0.0;
+  std::string localized_name;
+  CGRect visible_frame_quartz = CGRectZero;
+  bool has_visible_frame = false;
+};
+
+static std::mutex g_screen_metadata_mutex;
+static std::unordered_map<CGDirectDisplayID, MacCachedScreenMetadata> g_screen_metadata;
+static bool g_screen_metadata_populated = false;
+
+static void RefreshMacScreenMetadataCacheNow() {
+  if (![NSThread isMainThread]) return;
+  const CGRect main_bounds = CGDisplayBounds(CGMainDisplayID());
+  const double primary_height = main_bounds.size.height;
+  std::unordered_map<CGDirectDisplayID, MacCachedScreenMetadata> fresh;
+  @autoreleasepool {
+    for (NSScreen *screen in NSScreen.screens) {
+      NSNumber *screen_number = screen.deviceDescription[@"NSScreenNumber"];
+      if (!screen_number) continue;
+      const CGDirectDisplayID id = screen_number.unsignedIntValue;
+      MacCachedScreenMetadata entry{};
+      if (@available(macOS 12.0, *)) {
+        const NSInteger max_fps = screen.maximumFramesPerSecond;
+        if (max_fps > 1) entry.max_fps = static_cast<double>(max_fps);
+      }
+      if (screen.backingScaleFactor > 0.0) {
+        entry.backing_scale = static_cast<double>(screen.backingScaleFactor);
+      }
+      if (@available(macOS 10.15, *)) {
+        entry.localized_name = NSStringToUtf8(screen.localizedName);
+      }
+      const NSRect vf = screen.visibleFrame;
+      if (vf.size.width >= 2.0 && vf.size.height >= 2.0) {
+        entry.visible_frame_quartz = CGRectMake(
+            vf.origin.x,
+            primary_height - (vf.origin.y + vf.size.height),
+            vf.size.width, vf.size.height);
+        entry.has_visible_frame = true;
+      }
+      fresh[id] = std::move(entry);
+    }
+  }
+  std::lock_guard<std::mutex> lock(g_screen_metadata_mutex);
+  g_screen_metadata = std::move(fresh);
+  g_screen_metadata_populated = true;
+}
+
+static void RequestMacScreenMetadataCacheRefresh() {
+  if ([NSThread isMainThread]) {
+    RefreshMacScreenMetadataCacheNow();
+  } else {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      RefreshMacScreenMetadataCacheNow();
+    });
+  }
+}
+
+static bool LookupCachedMacScreenMetadata(CGDirectDisplayID display_id,
+                                          MacCachedScreenMetadata *out) {
+  if ([NSThread isMainThread]) {
+    RefreshMacScreenMetadataCacheNow();
+  }
+  bool found = false;
+  bool populated = false;
+  {
+    std::lock_guard<std::mutex> lock(g_screen_metadata_mutex);
+    populated = g_screen_metadata_populated;
+    const auto it = g_screen_metadata.find(display_id);
+    if (it != g_screen_metadata.end()) {
+      if (out) *out = it->second;
+      found = true;
+    }
+  }
+  if ((!found || !populated) && ![NSThread isMainThread]) {
+    RequestMacScreenMetadataCacheRefresh();
+  }
+  return found;
 }
 
 static double GetDisplayRefreshRate(CGDirectDisplayID display_id,
@@ -393,16 +563,10 @@ static double GetMacBackingScaleForDisplay(CGDirectDisplayID display_id,
     }
   }
   if (!(scale >= 1.0 && std::isfinite(scale))) {
-    @autoreleasepool {
-      for (NSScreen *screen in NSScreen.screens) {
-        NSNumber *screen_number = screen.deviceDescription[@"NSScreenNumber"];
-        if (screen_number && screen_number.unsignedIntValue == display_id) {
-          if (screen.backingScaleFactor > 0.0) {
-            scale = static_cast<double>(screen.backingScaleFactor);
-          }
-          break;
-        }
-      }
+    MacCachedScreenMetadata meta{};
+    if (LookupCachedMacScreenMetadata(display_id, &meta) &&
+        meta.backing_scale > 0.0) {
+      scale = meta.backing_scale;
     }
   }
   if (!(scale > 0.0 && std::isfinite(scale))) scale = 1.0;
@@ -627,22 +791,11 @@ static bool IsMacWindowMinimized(pid_t pid, const std::string& title,
 static bool GetMacDisplayVisibleFrameQuartz(CGDirectDisplayID display_id,
                                             CGRect* out_visible) {
   if (!out_visible || display_id == kCGNullDirectDisplay) return false;
-  const CGRect main_bounds = CGDisplayBounds(CGMainDisplayID());
-  const double primary_height = main_bounds.size.height;
-  @autoreleasepool {
-    for (NSScreen *screen in NSScreen.screens) {
-      NSNumber *screen_number = screen.deviceDescription[@"NSScreenNumber"];
-      if (screen_number && screen_number.unsignedIntValue == display_id) {
-        const NSRect vf = screen.visibleFrame;
-        if (vf.size.width < 2.0 || vf.size.height < 2.0) return false;
-        *out_visible = CGRectMake(
-            vf.origin.x,
-            primary_height - (vf.origin.y + vf.size.height),
-            vf.size.width,
-            vf.size.height);
-        return true;
-      }
-    }
+  MacCachedScreenMetadata meta{};
+  if (LookupCachedMacScreenMetadata(display_id, &meta) &&
+      meta.has_visible_frame) {
+    *out_visible = meta.visible_frame_quartz;
+    return true;
   }
   return false;
 }
@@ -670,30 +823,18 @@ static bool IsMacWindowMaximized(const CGRect& frame, bool minimized) {
 static double GetDisplayRefreshRate(CGDirectDisplayID display_id, CGDisplayModeRef mode) {
   const double mode_hz = mode ? CGDisplayModeGetRefreshRate(mode) : 0.0;
   if (mode_hz > 1.0) return mode_hz;
-  if (@available(macOS 12.0, *)) {
-    @autoreleasepool {
-      for (NSScreen *screen in NSScreen.screens) {
-        NSNumber *screen_number = screen.deviceDescription[@"NSScreenNumber"];
-        if (screen_number && screen_number.unsignedIntValue == display_id) {
-          const NSInteger max_fps = screen.maximumFramesPerSecond;
-          if (max_fps > 1) return static_cast<double>(max_fps);
-        }
-      }
-    }
+  MacCachedScreenMetadata meta{};
+  if (LookupCachedMacScreenMetadata(display_id, &meta) && meta.max_fps > 1.0) {
+    return meta.max_fps;
   }
   return 60.0;
 }
 
 static std::string GetAppKitDisplayName(CGDirectDisplayID display_id) {
-  if (@available(macOS 10.15, *)) {
-    @autoreleasepool {
-      for (NSScreen *screen in NSScreen.screens) {
-        NSNumber *screen_number = screen.deviceDescription[@"NSScreenNumber"];
-        if (screen_number && screen_number.unsignedIntValue == display_id) {
-          return NSStringToUtf8(screen.localizedName);
-        }
-      }
-    }
+  MacCachedScreenMetadata meta{};
+  if (LookupCachedMacScreenMetadata(display_id, &meta) &&
+      !meta.localized_name.empty()) {
+    return meta.localized_name;
   }
   return "";
 }
@@ -795,6 +936,7 @@ int ScreenCapturerSckImpl::Init(const int fps, cb_desktop_data cb) {
   _on_data = cb;
   fps_ = fps > 0 ? fps : 60;
   native_output_logged_ = false;
+  RequestMacScreenMetadataCacheRefresh();
 
   if (@available(macOS 10.15, *)) {
     bool has_permission = CGPreflightScreenCaptureAccess();
@@ -930,7 +1072,14 @@ int ScreenCapturerSckImpl::Start(bool show_cursor) {
     stream_running_ = received_frame_ = recovery_pending_ = false;
     recovery_attempt_ = 0;
     suspended_since_ = {};
-    capture_attempt_started_ = Clock::now();
+    const auto now = Clock::now();
+    capture_attempt_started_ = now;
+    last_reconfigure_time_ = now;
+    last_real_frame_time_ = {};
+    privacy_exit_grace_until_ = {};
+    applied_display_id_ = kCGNullDirectDisplay;
+    applied_target_window_id_ = 0;
+    ClearIdleBuffersLocked();
     session = ++capture_session_;
     helper = helper_;
     invalid_stream_id_logged_ = false;
@@ -953,11 +1102,8 @@ int ScreenCapturerSckImpl::SwitchTo(int monitor_index) {
       return -1;
     }
     if (current_monitor_index_ != monitor_index || current_display_ != display_it->second) {
-      idle_image_ = nil;
-      deferred_image_ = nil;
-      ++deferred_generation_;
-      pacing_tokens_ = 1.0;
-      pacing_last_update_ = {};
+      ClearIdleBuffersLocked();
+      capture_attempt_started_ = Clock::now();
     }
     current_monitor_index_ = monitor_index;
     current_display_ = display_it->second;
@@ -987,11 +1133,7 @@ int ScreenCapturerSckImpl::ResetToInitialMonitor() {
       return 0;
     }
     current_monitor_index_ = target;
-    idle_image_ = nil;
-    deferred_image_ = nil;
-    ++deferred_generation_;
-    pacing_tokens_ = 1.0;
-    pacing_last_update_ = {};
+    ClearIdleBuffersLocked();
     current_display_ = target_display;
     current_stream_id_ = MakeDisplayStreamId(target);
     should_reconfigure = capture_requested_ && stream_ != nil;
@@ -1019,14 +1161,12 @@ int ScreenCapturerSckImpl::SetTargetWindow(uint64_t window_id) {
     window_state_ = {};
     window_state_.window_id = window_id;
     last_window_bounds_poll_ = {};
-    idle_image_ = nil;
-    deferred_image_ = nil;
-    ++deferred_generation_;
-    pacing_tokens_ = 1.0;
-    pacing_last_update_ = {};
+    ClearIdleBuffersLocked();
     recovery_pending_ = false;
     recovery_attempt_ = 0;
     suspended_since_ = {};
+    last_real_frame_time_ = {};
+    last_reconfigure_time_ = Clock::now();
     if (window_id != 0) {
       current_stream_id_ = MakeDisplayStreamId(0);
     } else if (current_monitor_index_ >= 0 &&
@@ -1109,11 +1249,13 @@ void ScreenCapturerSckImpl::HandleWindowClosedLocked(
   stream_ = nil;
   sample_queue_ = nil;
   stream_running_ = received_frame_ = recovery_pending_ = false;
-  idle_image_ = nil;
-  deferred_image_ = nil;
-  ++deferred_generation_;
+  ClearIdleBuffersLocked();
   configuration_in_flight_ = reconfigure_pending_ = false;
   applied_configuration_ = nil;
+  applied_display_id_ = kCGNullDirectDisplay;
+  applied_target_window_id_ = 0;
+  last_real_frame_time_ = {};
+  last_reconfigure_time_ = {};
   suspended_since_ = {};
   ++configuration_generation_;
   ++capture_session_;
@@ -1151,18 +1293,19 @@ int ScreenCapturerSckImpl::Stop() {
   capture_requested_ = false;
   awaiting_recovery_filter_ = false;
   stream_running_ = received_frame_ = recovery_pending_ = false;
-  idle_image_ = nil;
-  deferred_image_ = nil;
-  ++deferred_generation_;
+  ClearIdleBuffersLocked();
   software_pacing_ = false;
-  pacing_tokens_ = 1.0;
-  pacing_last_update_ = {};
   sample_queue_ = nil;
   recovery_attempt_ = 0;
   suspended_since_ = {};
+  last_real_frame_time_ = {};
+  last_reconfigure_time_ = {};
+  privacy_exit_grace_until_ = {};
   ++capture_session_;
   configuration_in_flight_ = reconfigure_pending_ = false;
   applied_configuration_ = nil;
+  applied_display_id_ = kCGNullDirectDisplay;
+  applied_target_window_id_ = 0;
   ++configuration_generation_;
   if (stream_) {
     LOG_INFO("Stopping stream");
@@ -1275,7 +1418,7 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
     config.colorSpaceName = kCGColorSpaceSRGB;
     config.showsCursor = window_show_cursor;
-    config.queueDepth = 2;
+    config.queueDepth = kSckStreamQueueDepth;
     config.width = width;
     config.height = height;
     const bool needs_scale =
@@ -1349,17 +1492,49 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     window_state_.active = is_active;
     window_state_.maximized = IsMacWindowMaximized(window_frame, minimized);
 
+    const bool rebuild_window_stream = ShouldRebuildSckStream(
+        stream_ != nil, static_cast<uint32_t>(applied_display_id_), 0,
+        applied_target_window_id_, target_window_id);
+    if (rebuild_window_stream && stream_) {
+      SCStream* old_stream = stream_;
+      stream_ = nil;
+      sample_queue_ = nil;
+      applied_configuration_ = nil;
+      applied_display_id_ = kCGNullDirectDisplay;
+      applied_target_window_id_ = 0;
+      stream_running_ = false;
+      received_frame_ = false;
+      const auto now = Clock::now();
+      capture_attempt_started_ = now;
+      last_real_frame_time_ = {};
+      last_reconfigure_time_ = now;
+      suspended_since_ = {};
+      ClearIdleBuffersLocked();
+      lock.unlock();
+      [old_stream stopCaptureWithCompletionHandler:nil];
+      lock.lock();
+      if (!capture_requested_ || generation != configuration_generation_) {
+        return;
+      }
+      if (target_window_id_ != target_window_id) {
+        configuration_in_flight_ = false;
+        reconfigure_pending_ = false;
+        lock.unlock();
+        StartOrReconfigureCapturer();
+        return;
+      }
+    }
+
     if (stream_) {
       SckHelper* helper = helper_;
       SCStream* source = stream_;
       auto finished = ^(NSError* err) {
         [helper configurationFinished:source generation:generation
                              revision:revision complete:YES
+                   requiresFreshFrame:YES
                         configuration:config error:err];
       };
-      idle_image_ = nil;
-      deferred_image_ = nil;
-      ++deferred_generation_;
+      ClearIdleBuffersLocked();
       [source updateConfiguration:config completionHandler:^(NSError* err) {
         if (err) finished(err);
         else [source updateContentFilter:filter completionHandler:finished];
@@ -1368,6 +1543,13 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
       stream_ = [[SCStream alloc] initWithFilter:filter
                                    configuration:config
                                         delegate:helper_];
+      applied_display_id_ = kCGNullDirectDisplay;
+      applied_target_window_id_ = target_window_id;
+      received_frame_ = false;
+      last_real_frame_time_ = {};
+      const auto now = Clock::now();
+      capture_attempt_started_ = now;
+      last_reconfigure_time_ = now;
       NSError* add_err = nil;
       dispatch_queue_attr_t queue_attr =
           dispatch_queue_attr_make_with_autorelease_frequency(
@@ -1391,6 +1573,7 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
       auto handler = ^(NSError* err) {
         [helper configurationFinished:source generation:generation
                              revision:revision complete:YES
+                   requiresFreshFrame:YES
                         configuration:config error:err];
       };
       [stream_ startCaptureWithCompletionHandler:handler];
@@ -1427,8 +1610,12 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     }
 
     const auto privacy_display = GetMacPrivacyCaptureState().display_off_target;
-    if (capturing_privacy_display_ && !privacy_display)
+    if (capturing_privacy_display_ && !privacy_display) {
       current_display_ = display_id_map_[logical_index];
+      if (privacy_exit_grace_until_ == Clock::time_point{}) {
+        privacy_exit_grace_until_ = Clock::now() + kSckPrivacyExitWakeGrace;
+      }
+    }
     capturing_privacy_display_ = privacy_display != 0;
     const bool current_online = is_online(current_display_);
     const CGDirectDisplayID mirror_source = current_online
@@ -1453,7 +1640,9 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
       ++slot;
     }
     if (privacy_ && !privacy_display && !captured_display && mirror_source == kCGNullDirectDisplay) {
-      const bool waking_panel = current_online && CGDisplayIsBuiltin(current_display_) == 1;
+      const bool waking_panel = ShouldWaitForWakingDisplay(
+          current_online, CGDisplayIsBuiltin(current_display_) == 1,
+          Clock::now(), privacy_exit_grace_until_);
       if (!waking_panel) captured_display = fallback;
     }
 
@@ -1476,6 +1665,9 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
       }
 
       current_monitor_index_ = logical_index;
+      if (!privacy_display) {
+        privacy_exit_grace_until_ = {};
+      }
       // Only a permanent replacement changes the target used by SwitchTo
       // and ResetToInitialMonitor. Mirrors and privacy screens are temporary.
       if (new_display != mirror_source) {
@@ -1507,7 +1699,7 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
       }
 
       if (old_display != new_display) {
-        idle_image_ = nil;
+        ClearIdleBuffersLocked();
         LOG_INFO("macOS display mapping refreshed: slot={}, old_id={}, "
                  "new_id={}, stream='{}'",
                  logical_index, old_display, new_display, stable_stream_id);
@@ -1587,7 +1779,7 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
   config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
   config.colorSpaceName = kCGColorSpaceSRGB;
   config.showsCursor = show_cursor;
-  config.queueDepth = 2;
+  config.queueDepth = kSckStreamQueueDepth;
   // Replaces SCContentFilter.contentRect / pointPixelScale (macOS 14+):
   // CGDisplayBounds is the full-display logical size in points, and the ratio
   // between the mode's pixel width and point width is the backing scale.
@@ -1662,13 +1854,38 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
              width, height, physical_width, physical_height);
   }
 
+  const bool rebuild_stream = ShouldRebuildSckStream(
+      stream_ != nil, static_cast<uint32_t>(applied_display_id_),
+      static_cast<uint32_t>(display_id), applied_target_window_id_, 0);
+  if (rebuild_stream && stream_) {
+    SCStream* old_stream = stream_;
+    const CGDirectDisplayID old_display_id = applied_display_id_;
+    stream_ = nil;
+    sample_queue_ = nil;
+    applied_configuration_ = nil;
+    applied_display_id_ = kCGNullDirectDisplay;
+    applied_target_window_id_ = 0;
+    stream_running_ = false;
+    received_frame_ = false;
+    const auto now = Clock::now();
+    capture_attempt_started_ = now;
+    last_real_frame_time_ = {};
+    last_reconfigure_time_ = now;
+    suspended_since_ = {};
+    ClearIdleBuffersLocked();
+    LOG_INFO("Rebuilding ScreenCaptureKit SCStream for display switch: old_display={}, new_display={}",
+             old_display_id, display_id);
+    lock.unlock();
+    [old_stream stopCaptureWithCompletionHandler:nil];
+    lock.lock();
+    if (!capture_requested_ || generation != configuration_generation_) {
+      return;
+    }
+  }
+
   if (stream_) {
     SckHelper* helper = helper_;
     SCStream* source = stream_;
-    auto finished = ^(NSError* error) {
-      [helper configurationFinished:source generation:generation revision:revision
-                            complete:privacy_filter_complete configuration:config error:error];
-    };
     // Apply configuration before its filter and acknowledge the final update.
     // Privacy-only toggles do not need a configuration change.
     const bool same_image_config = applied_configuration_ &&
@@ -1678,11 +1895,17 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
         applied_configuration_.pixelFormat == config.pixelFormat &&
         applied_configuration_.scalesToFit == config.scalesToFit &&
         applied_configuration_.queueDepth == config.queueDepth;
-    if (!same_image_config || applied_filter_revision_ != revision) {
-      idle_image_ = nil;
-      deferred_image_ = nil;
-      ++deferred_generation_;
+    const bool requires_fresh_frame =
+        !same_image_config || applied_filter_revision_ != revision;
+    if (requires_fresh_frame) {
+      ClearIdleBuffersLocked();
     }
+    auto finished = ^(NSError* error) {
+      [helper configurationFinished:source generation:generation revision:revision
+                            complete:privacy_filter_complete
+                  requiresFreshFrame:(requires_fresh_frame ? YES : NO)
+                       configuration:config error:error];
+    };
     const bool same_config = same_image_config &&
         CMTimeCompare(applied_configuration_.minimumFrameInterval, config.minimumFrameInterval) == 0;
     if (same_config) {
@@ -1695,6 +1918,13 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     }
   } else {
     stream_ = [[SCStream alloc] initWithFilter:filter configuration:config delegate:helper_];
+    applied_display_id_ = display_id;
+    applied_target_window_id_ = 0;
+    received_frame_ = false;
+    last_real_frame_time_ = {};
+    const auto now = Clock::now();
+    capture_attempt_started_ = now;
+    last_reconfigure_time_ = now;
 
     NSError *add_stream_output_error = nil;
     dispatch_queue_attr_t queue_attr =
@@ -1719,7 +1949,9 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     SCStream* source = stream_;
     auto handler = ^(NSError *error) {
       [helper configurationFinished:source generation:generation revision:revision
-                            complete:privacy_filter_complete configuration:config error:error];
+                            complete:privacy_filter_complete
+                  requiresFreshFrame:YES
+                       configuration:config error:error];
     };
 
     [stream_ startCaptureWithCompletionHandler:handler];
@@ -1738,8 +1970,113 @@ void ScreenCapturerSckImpl::RetryPrivacyFilter() {
                  dispatch_get_main_queue(), ^{ [helper privacyCoversChanged:nil]; });
 }
 
+void ScreenCapturerSckImpl::OnPrivacyCoversChanged() {
+  SCStream* retiring_stream = nil;
+  bool should_reconfigure = false;
+  {
+    std::lock_guard lock(lock_);
+    const auto state = GetMacPrivacyCaptureState();
+    const bool has_covers_or_cursor =
+        !state.excluded_windows.empty() || state.cursor_window != 0;
+    const bool stream_is_privacy_virtual =
+        stream_ != nil && applied_display_id_ != kCGNullDirectDisplay &&
+        MacHeadlessDisplay::IsPrivacyDisplay(applied_display_id_);
+    const auto effect = EvaluatePrivacyCoversChanged(
+        capture_requested_, recovery_pending_, awaiting_recovery_filter_,
+        capturing_privacy_display_, has_covers_or_cursor,
+        state.display_off_target, stream_is_privacy_virtual);
+    if (!capture_requested_) return;
+
+    const auto now = Clock::now();
+    if (effect.interrupt_recovery_backoff) {
+      recovery_pending_ = false;
+      recovery_attempt_ = 0;
+      next_recovery_ = {};
+      capture_attempt_started_ = now;
+      last_reconfigure_time_ = now;
+    }
+    if (effect.clear_awaiting_recovery_filter) {
+      awaiting_recovery_filter_ = false;
+    }
+    if (effect.enter_privacy_exit_grace) {
+      privacy_exit_grace_until_ = now + kSckPrivacyExitWakeGrace;
+    }
+    if (effect.stop_retiring_virtual_stream && stream_) {
+      retiring_stream = stream_;
+      stream_ = nil;
+      sample_queue_ = nil;
+      applied_configuration_ = nil;
+      applied_display_id_ = kCGNullDirectDisplay;
+      applied_target_window_id_ = 0;
+      stream_running_ = false;
+      received_frame_ = false;
+      last_real_frame_time_ = {};
+      last_reconfigure_time_ = now;
+      capture_attempt_started_ = now;
+      suspended_since_ = {};
+      ClearIdleBuffersLocked();
+      ++configuration_generation_;
+      configuration_in_flight_ = false;
+      reconfigure_pending_ = false;
+    }
+    should_reconfigure = capture_requested_;
+  }
+  if (retiring_stream) {
+    LOG_INFO("Stopping retiring macOS privacy virtual display SCStream");
+    [retiring_stream stopCaptureWithCompletionHandler:nil];
+  }
+  if (should_reconfigure) {
+    StartOrReconfigureCapturer();
+  }
+}
+
+void ScreenCapturerSckImpl::PromoteIdleSnapshot(uint64_t generation) {
+  (void)generation;
+  __attribute__((objc_precise_lifetime)) id source = nil;
+  uint64_t snapshot_gen = 0;
+  bool reschedule = false;
+  SckHelper* helper = nil;
+  {
+    std::lock_guard lock(lock_);
+    idle_promote_scheduled_ = false;
+    if (!capture_requested_ || !stream_ || !pending_idle_source_) return;
+    const auto now = Clock::now();
+    // Skip CPU copy while real frames are actively flowing at 60/120fps.
+    if (last_real_frame_time_ != Clock::time_point{} &&
+        now - last_real_frame_time_ < std::chrono::milliseconds(100)) {
+      idle_promote_scheduled_ = true;
+      reschedule = true;
+      snapshot_gen = idle_generation_;
+      helper = helper_;
+    } else {
+      source = pending_idle_source_;
+      pending_idle_source_ = nil;  // Immediately release SCK IOSurface slot.
+      snapshot_gen = idle_generation_;
+    }
+  }
+  if (reschedule) {
+    if (helper) {
+      const int64_t delay_ns =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              kSckIdlePromoteDelay)
+              .count();
+      [helper scheduleIdlePromote:snapshot_gen delayNs:delay_ns];
+    }
+    return;
+  }
+  if (!source) return;
+  id copied = CreateIndependentPixelBufferCopy((__bridge CVPixelBufferRef)source);
+  source = nil;
+  if (!copied) return;
+  std::lock_guard lock(lock_);
+  if (capture_requested_ && stream_ && idle_generation_ == snapshot_gen) {
+    idle_image_ = copied;
+  }
+}
+
 void ScreenCapturerSckImpl::ConfigurationFinished(SCStream* source, uint64_t generation,
                                                   uint64_t revision, bool complete,
+                                                  bool requires_fresh_frame,
                                                   SCStreamConfiguration* configuration,
                                                   NSError* error) {
   bool refresh = false;
@@ -1755,6 +2092,9 @@ void ScreenCapturerSckImpl::ConfigurationFinished(SCStream* source, uint64_t gen
       stream_running_ = true;
       applied_configuration_ = configuration;
       applied_filter_revision_ = revision;
+      if (requires_fresh_frame) {
+        last_reconfigure_time_ = Clock::now();
+      }
       if (privacy_) privacy_->CaptureChanged(true);
       if (complete && !refresh) {
         if (!privacy_ || AcknowledgeMacPrivacyCapture(revision))
@@ -1764,9 +2104,7 @@ void ScreenCapturerSckImpl::ConfigurationFinished(SCStream* source, uint64_t gen
       }
       refresh = refresh || !complete;
       if (refresh) {
-        idle_image_ = nil;
-        deferred_image_ = nil;
-        ++deferred_generation_;
+        ClearIdleBuffersLocked();
       }
     }
     LOG_INFO("macOS privacy filter completed: generation={}, revision={}, complete={}, refresh={}, error={}",
@@ -1795,23 +2133,26 @@ void ScreenCapturerSckImpl::RecoverCapture(uint64_t generation,
     stream_ = nil;
     sample_queue_ = nil;
     stream_running_ = received_frame_ = false;
-    idle_image_ = nil;
-    deferred_image_ = nil;
-    ++deferred_generation_;
+    ClearIdleBuffersLocked();
     software_pacing_ = false;
-    pacing_tokens_ = 1.0;
-    pacing_last_update_ = {};
     configuration_in_flight_ = reconfigure_pending_ = false;
     applied_configuration_ = nil;
+    applied_display_id_ = kCGNullDirectDisplay;
+    applied_target_window_id_ = 0;
+    last_real_frame_time_ = {};
+    last_reconfigure_time_ = {};
     suspended_since_ = {};
     ++configuration_generation_; // Revoke pending completions and frames.
     recovery_pending_ = cause != CaptureInterruption::user_stop;
     if (recovery_pending_) {
-      const auto delay = std::chrono::seconds(
-          std::min(1u << std::min(recovery_attempt_, 3u), 5u));
+      const auto delay =
+          (cause == CaptureInterruption::stream_stall && recovery_attempt_ == 0)
+              ? std::chrono::milliseconds(250)
+              : std::chrono::milliseconds(
+                    1000u * std::min(1u << std::min(recovery_attempt_, 3u), 5u));
       recovery_attempt_ = std::min(recovery_attempt_ + 1, 4u);
       next_recovery_ = Clock::now() + delay;
-      LOG_WARN("ScreenCaptureKit recovery: {}; retry in {} s", reason, delay.count());
+      LOG_WARN("ScreenCaptureKit recovery: {}; retry in {} ms", reason, delay.count());
     } else {
       capture_requested_ = false;
       ++capture_session_;
@@ -1824,7 +2165,10 @@ void ScreenCapturerSckImpl::RecoverCapture(uint64_t generation,
           (CGDisplayIsOnline(current_display_) != 1 ||
            CGRectIsEmpty(CGDisplayBounds(current_display_))) &&
           CGPreflightScreenCaptureAccess();
-      if (privacy_->Engaged() && (cause == CaptureInterruption::display_loss || lost_target)) {
+      const bool keep_privacy_covers =
+          cause == CaptureInterruption::display_loss || lost_target ||
+          (cause == CaptureInterruption::stream_stall && recovery_attempt_ <= 2);
+      if (privacy_->Engaged() && keep_privacy_covers) {
         // SCK destroyed the filtered stream. Keep the local covers and require
         // the replacement stream to acknowledge its own complete filter.
         if (!awaiting_recovery_filter_) {
@@ -1938,45 +2282,98 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
 
   bool retry = false;
   const char* failure = nullptr;
+  CaptureInterruption failure_cause = CaptureInterruption::failure;
   __attribute__((objc_precise_lifetime)) id image = nil;
+  __attribute__((objc_precise_lifetime)) id unpromoted_source = nil;
+  uint64_t unpromoted_gen = 0;
   cb_desktop_data callback;
   std::string stream_id;
+  bool note_hw_display_off_frame = false;
   {
     std::lock_guard lock(lock_);
     if (!capture_requested_ || session != capture_session_) return false;
     generation = configuration_generation_;
     const auto now = Clock::now();
+    const auto privacy_state = GetMacPrivacyCaptureState();
     const bool window_minimized =
         target_window_id_ != 0 && window_state_.minimized;
-    if (recovery_pending_) {
-      if (now >= next_recovery_) {
+
+    SckCaptureHealthInput health_in{};
+    health_in.recovery_pending = recovery_pending_;
+    health_in.configuration_in_flight = configuration_in_flight_;
+    health_in.stream_running = stream_running_;
+    health_in.received_real_frame = received_frame_;
+    health_in.awaiting_recovery_filter = awaiting_recovery_filter_;
+    health_in.window_minimized = window_minimized;
+    health_in.has_idle_image = (idle_image_ != nil || pending_idle_source_ != nil);
+    health_in.filter_revision_matches =
+        (target_window_id_ != 0 ||
+         applied_filter_revision_ == privacy_state.revision);
+    health_in.now = now;
+    health_in.next_recovery = next_recovery_;
+    health_in.configuration_started = configuration_started_;
+    health_in.capture_attempt_started = capture_attempt_started_;
+    health_in.last_reconfigure_time = last_reconfigure_time_;
+    health_in.last_real_frame_time = last_real_frame_time_;
+    health_in.last_delivery = last_delivery_;
+    health_in.suspended_since = suspended_since_;
+
+    switch (EvaluateSckCaptureHealth(health_in)) {
+      case SckCaptureHealthAction::kRetryRecovery:
         recovery_pending_ = false;
         capture_attempt_started_ = now;
+        last_reconfigure_time_ = now;
         retry = true;
-      }
-    } else if (configuration_in_flight_ &&
-               now - configuration_started_ >= kCaptureStartTimeout) {
-      failure = "ScreenCaptureKit configuration timed out";
-    } else if (!window_minimized && (!stream_running_ || !received_frame_) &&
-               now - capture_attempt_started_ >= kCaptureStartTimeout) {
-      failure = "ScreenCaptureKit did not deliver its first frame";
-    } else if (!window_minimized && suspended_since_ != Clock::time_point{} &&
-               now - suspended_since_ >= kCaptureStartTimeout) {
-      failure = "ScreenCaptureKit frame updates remained suspended";
-    } else if (stream_running_ && !configuration_in_flight_ && !awaiting_recovery_filter_ &&
-               !window_minimized &&
-               idle_image_ && now - last_delivery_ >= kIdleRefreshInterval &&
-               (target_window_id_ != 0 ||
-                applied_filter_revision_ == GetMacPrivacyCaptureState().revision)) {
-      image = idle_image_;
-      callback = _on_data;
-      stream_id = current_stream_id_;
-      last_delivery_ = now;
+        break;
+      case SckCaptureHealthAction::kRecoverConfigTimeout:
+        failure = "ScreenCaptureKit configuration timed out";
+        failure_cause = CaptureInterruption::stream_stall;
+        break;
+      case SckCaptureHealthAction::kRecoverNoRealFrame:
+        failure = "ScreenCaptureKit did not deliver a real frame within timeout";
+        failure_cause = CaptureInterruption::stream_stall;
+        break;
+      case SckCaptureHealthAction::kRecoverSuspended:
+        failure = "ScreenCaptureKit frame updates remained suspended";
+        failure_cause = CaptureInterruption::stream_stall;
+        break;
+      case SckCaptureHealthAction::kDeliverIdleImage:
+        if (idle_image_) {
+          image = idle_image_;
+        } else if (pending_idle_source_) {
+          unpromoted_source = pending_idle_source_;
+          pending_idle_source_ = nil;
+          unpromoted_gen = idle_generation_;
+        }
+        callback = _on_data;
+        stream_id = current_stream_id_;
+        // Synthetic keepalive updates last_delivery_ ONLY (never last_real_frame_time_).
+        last_delivery_ = now;
+        note_hw_display_off_frame =
+            privacy_ != nullptr && privacy_state.hardware_display_off &&
+            applied_filter_revision_ == privacy_state.revision;
+        break;
+      case SckCaptureHealthAction::kNone:
+        break;
     }
   }
-  if (failure) RecoverCapture(generation, failure);
+  if (unpromoted_source) {
+    image = CreateIndependentPixelBufferCopy(
+        (__bridge CVPixelBufferRef)unpromoted_source);
+    unpromoted_source = nil;
+    if (image) {
+      std::lock_guard lock(lock_);
+      if (capture_requested_ && stream_ && idle_generation_ == unpromoted_gen) {
+        idle_image_ = image;
+      }
+    }
+  }
+  if (failure) RecoverCapture(generation, failure, failure_cause);
   if (retry) StartOrReconfigureCapturer();
-  if (image) DeliverPixelBuffer(callback, stream_id, (__bridge CVPixelBufferRef)image);
+  if (image) {
+    if (note_hw_display_off_frame && privacy_) privacy_->NoteDisplayOffFrame();
+    DeliverPixelBuffer(callback, stream_id, (__bridge CVPixelBufferRef)image);
+  }
   return true;
 }
 
@@ -2018,11 +2415,7 @@ void ScreenCapturerSckImpl::CaptureSuspended(SCStream* source) {
     if (capture_requested_ && source == stream_) {
       window_id = target_window_id_;
       if (suspended_since_ == Clock::time_point{}) {
-        idle_image_ = nil;
-        deferred_image_ = nil;
-        ++deferred_generation_;
-        pacing_tokens_ = 1.0;
-        pacing_last_update_ = {};
+        ClearIdleBuffersLocked();
         suspended_since_ = Clock::now();
       }
     }
@@ -2084,6 +2477,9 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
   uint64_t flush_generation = 0;
   dispatch_queue_t flush_queue = nil;
   SckHelper* flush_helper = nil;
+  bool schedule_idle_promote = false;
+  uint64_t idle_promote_gen = 0;
+  SckHelper* idle_promote_helper = nil;
   uint64_t poll_window_id = 0;
   {
     std::lock_guard<std::mutex> lock(lock_);
@@ -2116,21 +2512,41 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
       return;
     }
     invalid_stream_id_logged_ = false;
+    const auto now = Clock::now();
     restarted = !received_frame_ || suspended_since_ != Clock::time_point{};
     received_frame_ = true;
-    if (capturing_privacy_display_ && privacy_) {
+    last_real_frame_time_ = now;
+    if (privacy_) {
       const auto state = GetMacPrivacyCaptureState();
-      if (state.display_off_target == current_display_ && current_display_ &&
-          applied_filter_revision_ == state.revision) privacy_->NoteDisplayOffFrame();
+      const bool virtual_display_off_ready =
+          capturing_privacy_display_ &&
+          state.display_off_target == current_display_ && current_display_ &&
+          applied_filter_revision_ == state.revision;
+      const bool hardware_display_off_ready =
+          state.hardware_display_off &&
+          applied_filter_revision_ == state.revision;
+      if (virtual_display_off_ready || hardware_display_off_ready) {
+        privacy_->NoteDisplayOffFrame();
+      }
     }
     suspended_since_ = {};
     recovery_attempt_ = 0;
     callback = _on_data;
-    // Keep the latest image through a rate-only update. After a display or
-    // filter change, start caching again once SCK acknowledges the update.
-    if (!configuration_in_flight_ || !applied_configuration_ || idle_image_)
-      idle_image_ = (__bridge id)pixelBuffer;
-    const auto now = Clock::now();
+    // Keep only a short-lived transient reference during active motion and
+    // promote it to an independent copy once frames pause so SCK's IOSurface
+    // pool is never pinned during idle.
+    if (!configuration_in_flight_ || !applied_configuration_ ||
+        pending_idle_source_ || idle_image_) {
+      pending_idle_source_ = (__bridge id)pixelBuffer;
+      idle_image_ = nil;
+      ++idle_generation_;
+      if (!idle_promote_scheduled_ && helper_) {
+        idle_promote_scheduled_ = true;
+        schedule_idle_promote = true;
+        idle_promote_gen = idle_generation_;
+        idle_promote_helper = helper_;
+      }
+    }
     if (software_pacing_ && fps_ > 0) {
       constexpr double kPhaseTolerance = 0.15;
       constexpr double kMaxTokens = 1.99;
@@ -2194,6 +2610,13 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
         if (!cg.title.empty()) window_state_.title = cg.title;
       }
     }
+  }
+  if (schedule_idle_promote && idle_promote_helper) {
+    const int64_t delay_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            kSckIdlePromoteDelay)
+            .count();
+    [idle_promote_helper scheduleIdlePromote:idle_promote_gen delayNs:delay_ns];
   }
   if (!deliver_now) {
     if (flush_helper && flush_queue && defer_delay_ns > 0) {
@@ -2302,13 +2725,15 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
         name:NSApplicationDidChangeScreenParametersNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screenParametersChanged:)
         name:@"CrossDeskHeadlessDisplayLost" object:nil];
+    RequestMacScreenMetadataCacheRefresh();
   }
   return self;
 }
 
 - (void)privacyCoversChanged:(NSNotification*)notification {
+  RefreshMacScreenMetadataCacheNow();
   std::lock_guard<std::mutex> lock(_capturer_lock);
-  if (_capturer) _capturer->CaptureConfigurationChanged();
+  if (_capturer) _capturer->OnPrivacyCoversChanged();
 }
 - (void)scheduleDeferredFlush:(uint64_t)generation
                       delayNs:(int64_t)delay_ns
@@ -2316,6 +2741,12 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_ns), queue, ^{
     std::lock_guard<std::mutex> lock(self->_capturer_lock);
     if (self->_capturer) self->_capturer->FlushDeferredFrame(generation);
+  });
+}
+- (void)scheduleIdlePromote:(uint64_t)generation delayNs:(int64_t)delay_ns {
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay_ns), _completion_queue, ^{
+    std::lock_guard<std::mutex> lock(self->_capturer_lock);
+    if (self->_capturer) self->_capturer->PromoteIdleSnapshot(generation);
   });
 }
 - (void)scheduleHealthCheck:(uint64_t)session {
@@ -2329,6 +2760,9 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
   });
 }
 - (void)screenParametersChanged:(NSNotification*)notification {
+  // Capture fresh AppKit NSScreen metadata on the main thread before hopping
+  // to _completion_queue so background threads never touch NSScreen.screens.
+  RefreshMacScreenMetadataCacheNow();
   // Defer until the mode switch has completed, then fetch fresh SCDisplay
   // geometry and update the stream's pixel dimensions and input bounds.
   const CGDirectDisplayID retired = [notification.userInfo[@"retiredDisplayID"] unsignedIntValue];
@@ -2339,6 +2773,7 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
 }
 - (void)configurationFinished:(SCStream*)stream generation:(uint64_t)generation
                      revision:(uint64_t)revision complete:(BOOL)complete
+           requiresFreshFrame:(BOOL)requires_fresh_frame
                 configuration:(SCStreamConfiguration*)configuration error:(NSError*)error {
   // SCK may call a completion inline (notably updateContentFilter when nothing
   // changed). The caller can still hold both _capturer_lock and the capturer's
@@ -2348,8 +2783,8 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
   dispatch_async(_completion_queue, ^{
     std::lock_guard<std::mutex> lock(self->_capturer_lock);
     if (self->_capturer)
-      self->_capturer->ConfigurationFinished(stream, generation, revision, complete,
-                                             configuration, error);
+      self->_capturer->ConfigurationFinished(stream, generation, revision, complete != NO,
+                                             requires_fresh_frame != NO, configuration, error);
   });
 }
 - (void)onShareableContentCreated:(SCShareableContent *)content generation:(uint64_t)generation
