@@ -388,6 +388,27 @@ inline bool IsAttachedUsbmmiddNonPrimaryDevice(const std::wstring& device_name,
   return false;
 }
 
+inline bool IsAttachedManagedVirtualNonPrimaryDevice(
+    const std::wstring& device_name, bool* is_primary_out = nullptr) {
+  if (is_primary_out != nullptr) *is_primary_out = false;
+  if (device_name.empty()) return false;
+  for (DWORD index = 0; index < 256; ++index) {
+    DISPLAY_DEVICEW adapter{};
+    adapter.cb = sizeof(adapter);
+    if (!EnumDisplayDevicesW(nullptr, index, &adapter, 0)) break;
+    if (_wcsicmp(adapter.DeviceName, device_name.c_str()) != 0) continue;
+    const bool attached =
+        (adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
+    const bool primary =
+        (adapter.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
+    if (is_primary_out != nullptr) *is_primary_out = primary;
+    return attached && !primary &&
+           IsManagedVirtualDisplayAdapter(adapter.DeviceString,
+                                          adapter.DeviceID);
+  }
+  return false;
+}
+
 inline bool InspectActiveTargetState(
     const ExtendedDisplayTargetInfo& target_info,
     const std::wstring& hint_device_name, std::wstring* resolved_device_out,
@@ -833,7 +854,7 @@ inline bool EnsureExtendedDisplayTopologyAndPlace(
       EnumerateExtendedDesktopDisplays(resolved_device);
 
   bool is_primary = false;
-  if (!IsAttachedUsbmmiddNonPrimaryDevice(resolved_device, &is_primary)) {
+  if (!IsAttachedManagedVirtualNonPrimaryDevice(resolved_device, &is_primary)) {
     if (!(is_primary && existing.empty())) {
       SetTopologyError(error, is_primary ? "extended_display_is_primary"
                                          : "extended_display_not_usbmmidd");
@@ -889,14 +910,15 @@ inline bool EnsureExtendedDisplayTopologyAndPlace(
         static_cast<int>(verify.dmPosition.y) == target_rect.top;
     if (verified_after_ccd) return true;
 
-    // Re-verify non-primary, uncloned usbmmidd identity before dynamic GDI.
+    // Re-verify non-primary, uncloned managed virtual identity before dynamic GDI.
     bool still_active = false;
     bool still_cloned = true;
     std::wstring rechecked_dev;
     if (!InspectActiveTargetState(target_info, resolved_device, &rechecked_dev,
                                   &still_active, &still_cloned) ||
         !still_active || still_cloned ||
-        (!IsAttachedUsbmmiddNonPrimaryDevice(resolved_device, &is_primary) &&
+        (!IsAttachedManagedVirtualNonPrimaryDevice(resolved_device,
+                                                   &is_primary) &&
          !(is_primary && existing.empty()))) {
       if (topology_changed_out != nullptr) *topology_changed_out = true;
       return false;

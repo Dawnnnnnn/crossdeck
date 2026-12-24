@@ -791,7 +791,7 @@ inline WindowsDpiApi MakeDefaultWindowsDpiApi() {
   api.is_custom_dpi_override_active = &detail::IsWindowsLegacyCustomDpiActive;
   api.query_effective_dpi = &detail::QueryWindowsMonitorEffectiveDpi;
   api.is_virtual_display = [](const std::wstring& device_name) {
-    return IsUsbmmiddDisplayDevice(device_name);
+    return IsManagedVirtualDisplayDevice(device_name);
   };
   api.sleep_ms = [](int ms) {
     if (ms > 0) ::Sleep(static_cast<DWORD>(ms));

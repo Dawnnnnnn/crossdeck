@@ -988,12 +988,40 @@ void ArmExtendedOwnerWatchdog(VirtualDisplayJobState* job, HANDLE caller_handle,
 
 std::string BuildVirtualDisplayStatusResponse(VirtualDisplayJobState* job) {
   const crossdesk::UsbmmiddStatus status = crossdesk::QueryUsbmmiddStatus();
+  const bool vda_eligible =
+      !crossdesk::IsCrossDeckVdaPolicyBlocked() &&
+      crossdesk::vda::IsCurrentSystemEligibleForCrossDeckVda();
+  const bool vda_package_available =
+      vda_eligible && crossdesk::vda::LocateCrossDeckVdaPackage().Available();
+  const bool vda_interface_ready =
+      vda_eligible && crossdesk::vda::ProbeCrossDeckVdaInterface();
+  const bool vda_driver_installed =
+      vda_interface_ready ||
+      (vda_eligible && crossdesk::vda::IsCrossDeckVdaDriverInstalled());
+
+  crossdesk::VirtualDisplayBackendSelectionInput sel{};
+#if defined(_WIN64)
+  sel.is_64bit_build = true;
+#endif
+  sel.is_os_eligible_for_vda = vda_eligible;
+  sel.vda_interface_ready = vda_interface_ready;
+  sel.vda_package_available = vda_package_available;
+  sel.vda_blocked_by_policy = crossdesk::IsCrossDeckVdaPolicyBlocked();
+  sel.usbmmidd_package_available = status.package_available;
+  sel.usbmmidd_driver_installed = status.driver_installed;
+  const auto active_backend = crossdesk::SelectVirtualDisplayBackend(sel);
+
   Json json;
   json["ok"] = true;
-  json["package_available"] = status.package_available;
+  json["backend"] = crossdesk::VirtualDisplayBackendName(active_backend);
+  json["vda_package_available"] = vda_package_available;
+  json["vda_driver_installed"] = vda_driver_installed;
+  json["vda_interface_ready"] = vda_interface_ready;
+  json["package_available"] =
+      vda_interface_ready || vda_package_available || status.package_available;
   json["package_directory"] = status.package_directory;
-  json["driver_installed"] = status.driver_installed;
-  json["plugged_monitors"] = status.plugged_monitors;
+  json["driver_installed"] = vda_driver_installed || status.driver_installed;
+  json["plugged_monitors"] = crossdesk::CountManagedVirtualMonitors();
   std::lock_guard<std::mutex> lock(job->mutex);
   json["busy"] = job->busy;
   json["last_action"] = job->last_action;
@@ -1100,14 +1128,16 @@ std::string HandleVirtualDisplayCommand(const std::string& command,
     return StartVirtualDisplayJob(
         job, "install-driver", VirtualDisplaySlot::driver_install,
         [](std::string* error) {
-          const crossdesk::UsbmmiddPackage package =
-              crossdesk::LocateUsbmmiddPackage();
-          if (!package.Available()) {
-            if (error) *error = "usbmmidd_package_missing";
-            return false;
+          crossdesk::VirtualDisplayBackendKind installed_kind =
+              crossdesk::VirtualDisplayBackendKind::kNone;
+          const DWORD rc = crossdesk::InstallPreferredVirtualDisplayDriver(
+              error, &installed_kind);
+          if (rc == ERROR_SUCCESS) {
+            LOG_INFO("Session helper installed virtual display driver ({})",
+                     crossdesk::VirtualDisplayBackendName(installed_kind));
+            return true;
           }
-          const DWORD rc = crossdesk::InstallUsbmmiddDriver(package, error);
-          return rc == ERROR_SUCCESS;
+          return false;
         });
   }
   if (extended_unplug) {

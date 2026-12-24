@@ -28,22 +28,27 @@ class VirtualDisplayProvisioner {
   VirtualDisplayProvisioner& operator=(const VirtualDisplayProvisioner&) =
       delete;
 
-  bool Acquire(VirtualDisplayMode mode, std::string* error, bool for_privacy = false);
+  bool Acquire(VirtualDisplayMode mode, std::string* error,
+               bool for_privacy = false, int refresh_hz = 60);
   // Owner calls this before launching an Acquire worker. Clearing cancellation
   // inside the worker would lose a Stop() racing with thread startup.
   void PrepareAcquire() { cancel_.store(false, std::memory_order_relaxed); }
   void Release();
   bool active() const { return active_.load(std::memory_order_relaxed); }
+  VirtualDisplayBackendKind active_backend() const { return active_backend_; }
   // True when Release() has something to undo. Read on the owner's thread
   // after the provisioning worker has been joined.
   bool NeedsRelease() const {
-    return active() || pending_helper_release_ || plugged_locally_ > 0;
+    return active() || pending_helper_release_ || plugged_locally_ > 0 ||
+           (vda_lease_ && vda_lease_->Active());
   }
   // Makes a blocking Acquire() return early with "cancelled" at its next poll
   // (helper install/plug can take up to two minutes).
   void RequestCancel() { cancel_.store(true, std::memory_order_relaxed); }
 
  private:
+  bool AcquireViaCrossDeckVda(VirtualDisplayMode mode, int refresh_hz,
+                              std::string* error, bool for_privacy);
   // |helper_reachable| tells the caller whether a local fallback makes sense.
   bool AcquireViaHelper(VirtualDisplayMode mode, std::string* error,
                         bool* helper_reachable, bool for_privacy);
@@ -54,6 +59,8 @@ class VirtualDisplayProvisioner {
   // RequestCancel() are used from other threads.
   std::atomic<bool> active_{false};
   std::atomic<bool> cancel_{false};
+  VirtualDisplayBackendKind active_backend_ = VirtualDisplayBackendKind::kNone;
+  std::shared_ptr<vda::CrossDeckVdaMonitorLease> vda_lease_;
   bool via_helper_ = false;
   bool privacy_helper_ = false;
   // A cancelled helper plug still completes in the helper; Release() undoes it.

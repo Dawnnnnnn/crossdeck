@@ -77,12 +77,45 @@ inline bool ContainsCaseInsensitive(const std::wstring& haystack,
 }
 
 // EnumDisplayDevices reports the adapter description plus a PnP id such as
-// "PCI\VEN_..." or "ROOT\DISPLAY\0000". The IDD adapter carries the hardware
-// id in its device id; the description is a second signal for older packages.
+// "PCI\VEN_..." or "ROOT\DISPLAY\0000".
+//
+// CRITICAL PREDICATE ISOLATION:
+// - IsUsbmmiddAdapter MUST ONLY match Amyuni usbmmidd (software cursor / NVIDIA
+//   WGC-WARP workaround in screen_capturer_dxgi.cpp:468-481).
+// - IsCrossDeckVdaAdapter MUST ONLY match CrossDeckVda (native DXGI DDA GPU
+//   zero-copy + hardware cursor + 4:4:4 + HDR10).
+// - IsManagedVirtualDisplayAdapter matches either CrossDeck-managed virtual
+//   display driver for topology, privacy, DPI, and headless management.
 inline bool IsUsbmmiddAdapter(const std::wstring& device_string,
                               const std::wstring& device_id) {
   return ContainsCaseInsensitive(device_id, kUsbmmiddHardwareId) ||
          ContainsCaseInsensitive(device_string, kUsbmmiddAdapterDescription);
+}
+
+inline constexpr wchar_t kCrossDeckVdaPolicyHardwareId[] =
+    L"Root\\CrossDeck\\VDA";
+inline constexpr wchar_t kCrossDeckVdaPolicyHardwareIdPathToken[] =
+    L"ROOT#CROSSDECK#VDA";
+inline constexpr wchar_t kCrossDeckVdaPolicyAdapterDescription[] =
+    L"CrossDeck Virtual Display Adapter";
+
+inline bool IsCrossDeckVdaAdapterDevicePath(const std::wstring& adapter_path) {
+  return ContainsCaseInsensitive(adapter_path,
+                                 kCrossDeckVdaPolicyHardwareIdPathToken) ||
+         ContainsCaseInsensitive(adapter_path, kCrossDeckVdaPolicyHardwareId);
+}
+
+inline bool IsCrossDeckVdaAdapter(const std::wstring& device_string,
+                                  const std::wstring& device_id) {
+  return ContainsCaseInsensitive(device_string,
+                                 kCrossDeckVdaPolicyAdapterDescription) ||
+         IsCrossDeckVdaAdapterDevicePath(device_id);
+}
+
+inline bool IsManagedVirtualDisplayAdapter(const std::wstring& device_string,
+                                           const std::wstring& device_id) {
+  return IsCrossDeckVdaAdapter(device_string, device_id) ||
+         IsUsbmmiddAdapter(device_string, device_id);
 }
 
 // Exact match first; otherwise the largest mode that fits inside the request,

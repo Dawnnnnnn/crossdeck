@@ -473,15 +473,54 @@ int main(int argc, char* argv[]) {
   }
   // Installer maintenance must not start the GUI or the process supervisor.
   if (argc == 2 && (std::strcmp(argv[1], "--install-display-driver") == 0 ||
+                    std::strcmp(argv[1], "--install-vda-driver") == 0 ||
+                    std::strcmp(argv[1], "--uninstall-vda-driver") == 0 ||
                     std::strcmp(argv[1], "--install-audio-driver") == 0)) {
     if (!crossdesk::IsAdministratorProcess()) return ERROR_ELEVATION_REQUIRED;
     crossdesk::PathManager paths("CrossDeck");
     crossdesk::InitLogger(paths.GetLogPath(), "crossdesk-driver-setup");
-    if (std::strcmp(argv[1], "--install-audio-driver") == 0)
+    if (std::strcmp(argv[1], "--install-audio-driver") == 0) {
       return static_cast<int>(crossdesk::InstallVbCableDriver());
+    }
+    if (std::strcmp(argv[1], "--install-vda-driver") == 0) {
+      const auto res = crossdesk::vda::InstallCrossDeckVdaDriver(
+          crossdesk::vda::LocateCrossDeckVdaPackage());
+      if (!res.error.empty()) {
+        crossdesk::get_logger()->warn("CrossDeckVda setup: {}", res.error);
+      }
+      if (res.status == crossdesk::vda::CrossDeckVdaInstallStatus::kSuccess) {
+        return ERROR_SUCCESS;
+      }
+      if (res.status ==
+          crossdesk::vda::CrossDeckVdaInstallStatus::kRebootRequired) {
+        return ERROR_SUCCESS_REBOOT_REQUIRED;
+      }
+      return res.win32_error != 0u ? static_cast<int>(res.win32_error)
+                                   : ERROR_INSTALL_FAILURE;
+    }
+    if (std::strcmp(argv[1], "--uninstall-vda-driver") == 0) {
+      const auto res = crossdesk::vda::UninstallCrossDeckVdaDriver();
+      if (!res.error.empty()) {
+        crossdesk::get_logger()->warn("CrossDeckVda uninstall: {}", res.error);
+      }
+      if (res.reboot_required) return ERROR_SUCCESS_REBOOT_REQUIRED;
+      return res.ok ? ERROR_SUCCESS
+                    : (res.win32_error != 0u ? static_cast<int>(res.win32_error)
+                                             : ERROR_INSTALL_FAILURE);
+    }
     std::string error;
-    const auto result = crossdesk::InstallUsbmmiddDriver(crossdesk::LocateUsbmmiddPackage(), &error);
-    if (!error.empty()) crossdesk::get_logger()->warn("Virtual display driver setup: {}", error);
+    crossdesk::VirtualDisplayBackendKind installed_kind =
+        crossdesk::VirtualDisplayBackendKind::kNone;
+    const auto result =
+        crossdesk::InstallPreferredVirtualDisplayDriver(&error, &installed_kind);
+    if (!error.empty()) {
+      crossdesk::get_logger()->warn("Virtual display driver setup ({}): {}",
+                                    crossdesk::VirtualDisplayBackendName(installed_kind),
+                                    error);
+    } else {
+      crossdesk::get_logger()->info("Virtual display driver ready ({})",
+                                    crossdesk::VirtualDisplayBackendName(installed_kind));
+    }
     return static_cast<int>(result);
   }
   if (argc == 2 && (std::strcmp(argv[1], "--autostart-migrate") == 0 ||

@@ -4,7 +4,8 @@ param(
   [ValidateSet("x64", "x86")]
   [string]$Arch = "x64",
   [switch]$Portable,
-  [string]$BuildRoot = (Join-Path $PSScriptRoot "..\..\..\..\build")
+  [string]$BuildRoot = (Join-Path $PSScriptRoot "..\..\..\..\build"),
+  [string]$VdaDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -99,11 +100,88 @@ foreach ($file in "deviceinstaller.exe", "deviceinstaller64.exe", "Win32\usbmmId
   }
 }
 
+$vdaStagedDir = $null
+if ($Arch -eq "x64") {
+  $vdaSourceDir = $null
+  if (![string]::IsNullOrWhiteSpace($VdaDir)) {
+    if (!(Test-Path -LiteralPath $VdaDir -PathType Container)) {
+      throw "Specified CrossDeckVda directory not found: $VdaDir"
+    }
+    $vdaSourceDir = (Resolve-Path -LiteralPath $VdaDir).Path
+  } else {
+    foreach ($candidate in @(
+        (Join-Path $releaseDir "crossdeck_vda"),
+        (Join-Path $PSScriptRoot "..\..\resources\windows\crossdeck_vda"))) {
+      if (Test-Path -LiteralPath $candidate -PathType Container) {
+        $vdaSourceDir = (Resolve-Path -LiteralPath $candidate).Path
+        break
+      }
+    }
+  }
+
+  if ($null -ne $vdaSourceDir) {
+    $expectedVdaThumbprint = "06FAD5BE53F60335BD89396275110B73E7A782F2"
+    $vdaFiles = @("CrossDeckVda.dll", "CrossDeckVda.inf", "CrossDeckVda.cat", "CrossDeckVda.cer")
+    foreach ($file in $vdaFiles) {
+      $fullPath = Join-Path $vdaSourceDir $file
+      if (!(Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+        throw "Missing CrossDeckVda driver file: $fullPath"
+      }
+    }
+
+    $vdaDllPath = Join-Path $vdaSourceDir "CrossDeckVda.dll"
+    $vdaReader = [System.IO.BinaryReader]::new([System.IO.File]::OpenRead($vdaDllPath))
+    try {
+      $vdaReader.BaseStream.Position = 0x3c
+      $vdaReader.BaseStream.Position = $vdaReader.ReadInt32()
+      if ($vdaReader.ReadUInt32() -ne 0x4550 -or $vdaReader.ReadUInt16() -ne 0x8664) {
+        throw "Expected a Windows x64 CrossDeckVda binary: $vdaDllPath"
+      }
+    } finally {
+      $vdaReader.Dispose()
+    }
+
+    $vdaCerPath = Join-Path $vdaSourceDir "CrossDeckVda.cer"
+    $vdaCert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($vdaCerPath)
+    try {
+      if ($vdaCert.Thumbprint -ine $expectedVdaThumbprint) {
+        throw "CrossDeckVda.cer SHA-1 thumbprint mismatch: got $($vdaCert.Thumbprint), expected $expectedVdaThumbprint"
+      }
+    } finally {
+      $vdaCert.Dispose()
+    }
+
+    foreach ($signedName in @("CrossDeckVda.dll", "CrossDeckVda.cat")) {
+      $signedPath = Join-Path $vdaSourceDir $signedName
+      $sig = Get-AuthenticodeSignature -LiteralPath $signedPath
+      if ($null -eq $sig -or $null -eq $sig.SignerCertificate -or
+          $sig.Status -eq "NotSigned" -or $sig.Status -eq "HashMismatch") {
+        throw "Invalid Authenticode signature on ${signedPath}: status=$($sig.Status)"
+      }
+      if ($sig.SignerCertificate.Thumbprint -ine $expectedVdaThumbprint) {
+        throw "Unexpected signer thumbprint on ${signedPath}: got $($sig.SignerCertificate.Thumbprint), expected $expectedVdaThumbprint"
+      }
+    }
+
+    $vdaStageDir = Join-Path $releaseDir "crossdeck_vda"
+    if ($vdaSourceDir.TrimEnd('\') -ine $vdaStageDir.TrimEnd('\')) {
+      New-Item -ItemType Directory -Path $vdaStageDir -Force | Out-Null
+      foreach ($file in $vdaFiles) {
+        Copy-Item -LiteralPath (Join-Path $vdaSourceDir $file) -Destination (Join-Path $vdaStageDir $file) -Force
+      }
+    }
+    $vdaStagedDir = $vdaStageDir
+  }
+}
+
 $vbCable = Join-Path $releaseDir "VBCABLE_Driver_Pack46.zip"
 if (!(Test-Path -LiteralPath $vbCable -PathType Leaf)) { throw "Missing VB-CABLE driver package: $vbCable" }
 
 if ($Portable) {
   $payload += $driverDir
+  if ($null -ne $vdaStagedDir) {
+    $payload += $vdaStagedDir
+  }
   $payload += $vbCable
   $archive = Join-Path $scriptDir "crossdeck-win-$Arch-portable-$normalizedVersion.zip"
   $temporary = Join-Path $scriptDir ("portable-" + [guid]::NewGuid() + ".zip")
@@ -133,9 +211,19 @@ try {
   $messages = [System.IO.File]::ReadAllText((Join-Path $scriptDir "repair_languages.cmd.in"))
   $script = $template.Replace('@REPAIR_MESSAGES@', $messages).Replace('@PACKAGE_BUILD_ID@', $serviceBuild) -replace '\r?\n', "`r`n"
   [System.IO.File]::WriteAllText($repairScript, $script, [System.Text.UTF8Encoding]::new($false))
-  & makensis "/DVERSION=$normalizedVersion" "/DVERSION_NUMERIC=$windowsVersion" `
-    "/DSERVICE_BUILD_ID=$serviceBuild" "/DREPAIR_SCRIPT=$repairScript" `
-    "/DTARGET_ARCH=$Arch" "/DAPP_BUILD_DIR=$releaseDir" "nsis_script.nsi"
+  $nsisArgs = @(
+    "/DVERSION=$normalizedVersion",
+    "/DVERSION_NUMERIC=$windowsVersion",
+    "/DSERVICE_BUILD_ID=$serviceBuild",
+    "/DREPAIR_SCRIPT=$repairScript",
+    "/DTARGET_ARCH=$Arch",
+    "/DAPP_BUILD_DIR=$releaseDir"
+  )
+  if ($null -ne $vdaStagedDir) {
+    $nsisArgs += "/DHAS_CROSSDECK_VDA=1"
+  }
+  $nsisArgs += "nsis_script.nsi"
+  & makensis @nsisArgs
   if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
   }

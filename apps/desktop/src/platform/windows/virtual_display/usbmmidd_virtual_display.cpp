@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <iterator>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <set>
@@ -78,6 +79,29 @@ std::vector<UsbmmiddAdapter> EnumerateUsbmmiddAdapters() {
         (device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
     adapters.push_back(std::move(adapter));
   }
+  return adapters;
+}
+
+std::vector<UsbmmiddAdapter> EnumerateCrossDeckVdaAdapters() {
+  std::vector<UsbmmiddAdapter> adapters;
+  for (DWORD index = 0;; ++index) {
+    DISPLAY_DEVICEW device{sizeof(device)};
+    if (!EnumDisplayDevicesW(nullptr, index, &device, 0)) break;
+    if (!IsCrossDeckVdaAdapter(device.DeviceString, device.DeviceID)) continue;
+    UsbmmiddAdapter adapter;
+    adapter.device_name = device.DeviceName;
+    adapter.attached_to_desktop =
+        (device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
+    adapters.push_back(std::move(adapter));
+  }
+  return adapters;
+}
+
+std::vector<UsbmmiddAdapter> EnumerateManagedVirtualAdapters() {
+  auto adapters = EnumerateCrossDeckVdaAdapters();
+  auto legacy = EnumerateUsbmmiddAdapters();
+  adapters.insert(adapters.end(), std::make_move_iterator(legacy.begin()),
+                  std::make_move_iterator(legacy.end()));
   return adapters;
 }
 
@@ -188,6 +212,25 @@ bool DeviceHasUsbmmiddHardwareId(HDEVINFO device_info,
   return false;
 }
 
+bool DeviceHasCrossDeckVdaHardwareIdLocal(HDEVINFO device_info,
+                                          SP_DEVINFO_DATA* device_data) {
+  DWORD required = 0;
+  SetupDiGetDeviceRegistryPropertyW(device_info, device_data, SPDRP_HARDWAREID,
+                                    nullptr, nullptr, 0, &required);
+  if (required == 0) return false;
+  std::vector<wchar_t> buffer(required / sizeof(wchar_t) + 2, L'\0');
+  if (!SetupDiGetDeviceRegistryPropertyW(
+          device_info, device_data, SPDRP_HARDWAREID, nullptr,
+          reinterpret_cast<BYTE*>(buffer.data()),
+          static_cast<DWORD>(buffer.size() * sizeof(wchar_t)), nullptr)) {
+    return false;
+  }
+  for (const wchar_t* id = buffer.data(); *id != L'\0'; id += wcslen(id) + 1) {
+    if (_wcsicmp(id, vda::kCrossDeckVdaHardwareId) == 0) return true;
+  }
+  return false;
+}
+
 std::vector<VirtualDisplayMode> EnumerateModes(const std::wstring& device) {
   std::vector<VirtualDisplayMode> modes;
   for (DWORD index = 0;; ++index) {
@@ -278,7 +321,8 @@ std::vector<PhysicalDisplayTarget> ActivePhysicalDisplays(bool* queried) {
       if (!(path.flags & DISPLAYCONFIG_PATH_ACTIVE) ||
           !path.targetInfo.targetAvailable ||
           path.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED ||
-          path.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL)
+          path.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL ||
+          IsManagedVirtualDisplayTarget(path.targetInfo))
         continue;
       DISPLAYCONFIG_TARGET_DEVICE_NAME target{};
       target.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof(target),
@@ -319,7 +363,7 @@ VirtualDisplayMode QueryAttachedPhysicalDisplayMode(std::wstring* device_name) {
       if (!(adapter.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) ||
           (adapter.StateFlags & (DISPLAY_DEVICE_MIRRORING_DRIVER |
                                  DISPLAY_DEVICE_REMOTE)) ||
-          IsUsbmmiddAdapter(adapter.DeviceString, adapter.DeviceID)) continue;
+          IsManagedVirtualDisplayAdapter(adapter.DeviceString, adapter.DeviceID)) continue;
       // A converter can retain an active EnumDisplayDevices monitor after its
       // real target disappears. Require the corresponding available CCD path
       // when CCD is accessible; an IDD path must not validate a phantom GPU.
@@ -354,7 +398,7 @@ VirtualDisplayMode QueryAttachedPhysicalDisplayMode(std::wstring* device_name) {
 }
 
 bool RestoreAttachedPhysicalDisplayModes(std::string* error) {
-  if (GetSystemMetrics(SM_REMOTESESSION) || CountUsbmmiddMonitors() != 0) {
+  if (GetSystemMetrics(SM_REMOTESESSION) || CountManagedVirtualMonitors() != 0) {
     SetError(error, "physical_display_topology_not_ready");
     return false;
   }
@@ -408,7 +452,7 @@ bool RestoreAttachedPhysicalDisplayModes(std::string* error) {
                 target.target.adapterId.LowPart == display.target.adapterId.LowPart &&
                 target.target.adapterId.HighPart == display.target.adapterId.HighPart;
           });
-      if (!same_target || CountUsbmmiddMonitors() != 0) {
+      if (!same_target || CountManagedVirtualMonitors() != 0) {
         SetError(error, "physical_display_changed_during_restore");
         restored = false;
         continue;
@@ -445,7 +489,7 @@ VirtualDisplayMode ResolveVirtualDisplayMode(bool remember_attached) {
   }
   // A reattached physical screen may temporarily clone the fallback monitor.
   // Do not let that temporary desktop mode replace the original observation.
-  const auto attached = remember_attached && CountUsbmmiddMonitors() == 0
+  const auto attached = remember_attached && CountManagedVirtualMonitors() == 0
                             ? QueryAttachedPhysicalDisplayMode()
                             : VirtualDisplayMode{};
   if (ValidDisplayMode(attached)) {
@@ -559,6 +603,190 @@ bool IsUsbmmiddDisplayTarget(const DISPLAYCONFIG_PATH_TARGET_INFO& target) {
   }
   SetupDiDestroyDeviceInfoList(set);
   return found;
+}
+
+int CountCrossDeckVdaMonitors() {
+  int count = 0;
+  for (const auto& adapter : EnumerateCrossDeckVdaAdapters()) {
+    if (adapter.attached_to_desktop) ++count;
+  }
+  return count;
+}
+
+std::wstring FindCrossDeckVdaDisplayDeviceName() {
+  for (const auto& adapter : EnumerateCrossDeckVdaAdapters()) {
+    if (adapter.attached_to_desktop) return adapter.device_name;
+  }
+  return {};
+}
+
+bool IsCrossDeckVdaDisplayDevice(const std::wstring& device_name) {
+  for (const auto& adapter : EnumerateCrossDeckVdaAdapters()) {
+    if (adapter.attached_to_desktop &&
+        _wcsicmp(adapter.device_name.c_str(), device_name.c_str()) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsCrossDeckVdaDisplayTarget(const DISPLAYCONFIG_PATH_TARGET_INFO& target) {
+  DISPLAYCONFIG_ADAPTER_NAME adapter{};
+  adapter.header = {DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, sizeof(adapter),
+                    target.adapterId, 0};
+  if (DisplayConfigGetDeviceInfo(&adapter.header) != ERROR_SUCCESS) {
+    return false;
+  }
+  if (IsCrossDeckVdaAdapterDevicePath(adapter.adapterDevicePath)) {
+    return true;
+  }
+  HDEVINFO set = SetupDiCreateDeviceInfoList(nullptr, nullptr);
+  if (set == INVALID_HANDLE_VALUE) return false;
+  SP_DEVICE_INTERFACE_DATA iface{sizeof(iface)};
+  SP_DEVINFO_DATA device{sizeof(device)};
+  bool found = false;
+  if (SetupDiOpenDeviceInterfaceW(set, adapter.adapterDevicePath, 0, &iface)) {
+    DWORD needed = 0;
+    SetupDiGetDeviceInterfaceDetailW(set, &iface, nullptr, 0, &needed, nullptr);
+    std::vector<BYTE> buffer(needed);
+    if (needed >= sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) {
+      auto detail =
+          reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(buffer.data());
+      detail->cbSize = sizeof(*detail);
+      found = SetupDiGetDeviceInterfaceDetailW(set, &iface, detail, needed,
+                                               nullptr, &device) &&
+              DeviceHasCrossDeckVdaHardwareIdLocal(set, &device);
+    }
+  }
+  SetupDiDestroyDeviceInfoList(set);
+  return found;
+}
+
+bool FindCrossDeckVdaDeviceNameForTarget(const LUID& adapter_luid,
+                                         UINT32 target_id,
+                                         std::wstring* device_out,
+                                         bool* cloned_out) {
+  if (device_out != nullptr) device_out->clear();
+  if (cloned_out != nullptr) *cloned_out = false;
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+  if (!ReadWindowsDisplayConfig(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE,
+                                paths, modes)) {
+    return false;
+  }
+  for (const auto& path : paths) {
+    if (!(path.flags & DISPLAYCONFIG_PATH_ACTIVE) ||
+        !path.targetInfo.targetAvailable) {
+      continue;
+    }
+    if (path.targetInfo.adapterId.HighPart != adapter_luid.HighPart ||
+        path.targetInfo.adapterId.LowPart != adapter_luid.LowPart ||
+        path.targetInfo.id != target_id) {
+      continue;
+    }
+    const auto shared_count = std::count_if(
+        paths.begin(), paths.end(), [&](const DISPLAYCONFIG_PATH_INFO& other) {
+          return (other.flags & DISPLAYCONFIG_PATH_ACTIVE) &&
+                 other.sourceInfo.id == path.sourceInfo.id &&
+                 other.sourceInfo.adapterId.LowPart ==
+                     path.sourceInfo.adapterId.LowPart &&
+                 other.sourceInfo.adapterId.HighPart ==
+                     path.sourceInfo.adapterId.HighPart;
+        });
+    if (shared_count > 1) {
+      if (cloned_out != nullptr) *cloned_out = true;
+      return false;
+    }
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+    source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(source),
+                     path.sourceInfo.adapterId, path.sourceInfo.id};
+    if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) {
+      return false;
+    }
+    const std::wstring gdi_name = source.viewGdiDeviceName;
+    if (gdi_name.empty() || !IsCrossDeckVdaDisplayDevice(gdi_name)) {
+      return false;
+    }
+    if (device_out != nullptr) *device_out = gdi_name;
+    return true;
+  }
+  return false;
+}
+
+int CountManagedVirtualMonitors() {
+  return CountCrossDeckVdaMonitors() + CountUsbmmiddMonitors();
+}
+
+std::wstring FindManagedVirtualDisplayDeviceName() {
+  std::wstring vda_dev = FindCrossDeckVdaDisplayDeviceName();
+  if (!vda_dev.empty()) return vda_dev;
+  return FindUsbmmiddDisplayDeviceName();
+}
+
+bool IsManagedVirtualDisplayDevice(const std::wstring& device_name) {
+  return IsCrossDeckVdaDisplayDevice(device_name) ||
+         IsUsbmmiddDisplayDevice(device_name);
+}
+
+bool IsManagedVirtualDisplayTarget(
+    const DISPLAYCONFIG_PATH_TARGET_INFO& target) {
+  return IsCrossDeckVdaDisplayTarget(target) || IsUsbmmiddDisplayTarget(target);
+}
+
+DWORD InstallPreferredVirtualDisplayDriver(
+    std::string* error, VirtualDisplayBackendKind* installed_kind_out) {
+  if (installed_kind_out != nullptr) {
+    *installed_kind_out = VirtualDisplayBackendKind::kNone;
+  }
+  if (!IsCrossDeckVdaPolicyBlocked() &&
+      vda::IsCurrentSystemEligibleForCrossDeckVda()) {
+    const vda::CrossDeckVdaPackage vda_pkg = vda::LocateCrossDeckVdaPackage();
+    if (vda_pkg.Available()) {
+      const vda::CrossDeckVdaInstallResult vda_res =
+          vda::InstallCrossDeckVdaDriver(vda_pkg);
+      if (vda_res.status == vda::CrossDeckVdaInstallStatus::kSuccess) {
+        ClearCrossDeckVdaPolicyBlocked();
+        if (installed_kind_out != nullptr) {
+          *installed_kind_out = VirtualDisplayBackendKind::kCrossDeckVda;
+        }
+        return ERROR_SUCCESS;
+      }
+      if (vda_res.status == vda::CrossDeckVdaInstallStatus::kRebootRequired) {
+        if (installed_kind_out != nullptr) {
+          *installed_kind_out = VirtualDisplayBackendKind::kCrossDeckVda;
+        }
+        SetError(error, vda_res.error.empty() ? "vda_driver_restart_required"
+                                              : vda_res.error);
+        return ERROR_SUCCESS_REBOOT_REQUIRED;
+      }
+      if (vda_res.status == vda::CrossDeckVdaInstallStatus::kCertTampered) {
+        SetError(error, vda_res.error.empty() ? "vda_cert_thumbprint_mismatch"
+                                              : vda_res.error);
+        return ERROR_INVALID_DATA;
+      }
+      if (vda_res.status ==
+          vda::CrossDeckVdaInstallStatus::kElevationRequired) {
+        SetError(error, "vda_elevation_required");
+        return ERROR_ELEVATION_REQUIRED;
+      }
+      if (vda_res.status == vda::CrossDeckVdaInstallStatus::kBlockedByPolicy) {
+        MarkCrossDeckVdaPolicyBlocked();
+      }
+      LOG_WARN("CrossDeckVda: install returned '{}' (status={}); falling back "
+               "to usbmmidd_v2",
+               vda_res.error, static_cast<int>(vda_res.status));
+    } else {
+      LOG_INFO("CrossDeckVda: package not bundled; falling back to usbmmidd_v2");
+    }
+  }
+
+  const UsbmmiddPackage usb_pkg = LocateUsbmmiddPackage();
+  const DWORD usb_rc = InstallUsbmmiddDriver(usb_pkg, error);
+  if ((usb_rc == ERROR_SUCCESS || usb_rc == ERROR_SUCCESS_REBOOT_REQUIRED) &&
+      installed_kind_out != nullptr) {
+    *installed_kind_out = VirtualDisplayBackendKind::kUsbmmidd;
+  }
+  return usb_rc;
 }
 
 bool IsUsbmmiddDriverInstalled() {
@@ -741,7 +969,7 @@ bool FindUnclonedUsbmmiddDeviceForTarget(const UsbmmiddPlug::Target& target,
   return false;
 }
 
-bool IsUsbmmiddDeviceClonedWithPhysical(const std::wstring& device_name) {
+bool IsManagedVirtualDeviceClonedWithPhysical(const std::wstring& device_name) {
   std::vector<DISPLAYCONFIG_PATH_INFO> paths;
   std::vector<DISPLAYCONFIG_MODE_INFO> modes;
   if (!ReadWindowsDisplayConfig(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE,
@@ -760,7 +988,7 @@ bool IsUsbmmiddDeviceClonedWithPhysical(const std::wstring& device_name) {
     if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) continue;
     if (_wcsicmp(source.viewGdiDeviceName, device_name.c_str()) != 0) continue;
     matched = true;
-    if (!IsUsbmmiddDisplayTarget(path.targetInfo)) return true;
+    if (!IsManagedVirtualDisplayTarget(path.targetInfo)) return true;
   }
   return !matched;
 }
@@ -824,6 +1052,12 @@ bool ChooseUsbmmiddDisplayMode(const std::wstring& device,
   return ChooseVirtualDisplayMode(EnumerateModes(device), requested, chosen);
 }
 
+bool ChooseManagedVirtualDisplayMode(const std::wstring& device,
+                                     VirtualDisplayMode requested,
+                                     VirtualDisplayMode* chosen) {
+  return ChooseVirtualDisplayMode(EnumerateModes(device), requested, chosen);
+}
+
 bool UsbmmiddDeviceSupportsMode(const std::wstring& device_name, int width,
                                 int height) {
   if (device_name.empty() || width <= 0 || height <= 0) return false;
@@ -832,17 +1066,17 @@ bool UsbmmiddDeviceSupportsMode(const std::wstring& device_name, int width,
   return std::find(modes.begin(), modes.end(), wanted) != modes.end();
 }
 
-bool ApplyUsbmmiddDisplayMode(VirtualDisplayMode requested,
-                              std::string* error) {
+bool ApplyManagedVirtualDisplayMode(VirtualDisplayMode requested,
+                                    std::string* error) {
   std::wstring device;
-  for (const auto& adapter : EnumerateUsbmmiddAdapters()) {
+  for (const auto& adapter : EnumerateManagedVirtualAdapters()) {
     if (adapter.attached_to_desktop) {
       device = adapter.device_name;
       break;
     }
   }
   if (device.empty()) {
-    SetError(error, "usbmmidd_monitor_not_attached");
+    SetError(error, "virtual_monitor_not_attached");
     return false;
   }
   // Recheck immediately before changing a mode: a physical monitor can return
@@ -853,8 +1087,8 @@ bool ApplyUsbmmiddDisplayMode(VirtualDisplayMode requested,
     return false;
   }
   VirtualDisplayMode chosen;
-  if (!ChooseUsbmmiddDisplayMode(device, requested, &chosen)) {
-    SetError(error, "usbmmidd_no_display_modes");
+  if (!ChooseManagedVirtualDisplayMode(device, requested, &chosen)) {
+    SetError(error, "virtual_display_no_modes");
     return false;
   }
   DEVMODEW current{};
@@ -874,30 +1108,34 @@ bool ApplyUsbmmiddDisplayMode(VirtualDisplayMode requested,
   const LONG result = ChangeDisplaySettingsExW(device.c_str(), &mode, nullptr,
                                                0, nullptr);
   if (result != DISP_CHANGE_SUCCESSFUL) {
-    SetError(error, "usbmmidd_mode_change_failed:" + std::to_string(result));
+    SetError(error, "virtual_display_mode_change_failed:" + std::to_string(result));
     return false;
   }
-  LOG_INFO("usbmmidd: display '{}' set to {}x{} (requested {}x{})",
+  LOG_INFO("virtual display: '{}' set to {}x{} (requested {}x{})",
            Narrow(device), chosen.width, chosen.height, requested.width,
            requested.height);
   return true;
 }
 
-bool ApplyUsbmmiddDisplayModeOnDevice(const std::wstring& device_name,
-                                      VirtualDisplayMode requested,
-                                      VirtualDisplayMode* applied_mode_out,
-                                      std::string* error) {
+bool ApplyUsbmmiddDisplayMode(VirtualDisplayMode requested,
+                              std::string* error) {
+  return ApplyManagedVirtualDisplayMode(requested, error);
+}
+
+bool ApplyManagedVirtualDisplayModeOnDevice(
+    const std::wstring& device_name, VirtualDisplayMode requested,
+    VirtualDisplayMode* applied_mode_out, std::string* error) {
   if (applied_mode_out) *applied_mode_out = {};
-  if (device_name.empty() || !IsUsbmmiddDisplayDevice(device_name)) {
+  if (device_name.empty() || !IsManagedVirtualDisplayDevice(device_name)) {
     SetError(error, "usbmmidd_monitor_not_attached");
     return false;
   }
-  if (IsUsbmmiddDeviceClonedWithPhysical(device_name)) {
+  if (IsManagedVirtualDeviceClonedWithPhysical(device_name)) {
     SetError(error, "usbmmidd_target_cloned");
     return false;
   }
   VirtualDisplayMode chosen;
-  if (!ChooseUsbmmiddDisplayMode(device_name, requested, &chosen)) {
+  if (!ChooseManagedVirtualDisplayMode(device_name, requested, &chosen)) {
     SetError(error, "usbmmidd_no_display_modes");
     return false;
   }
@@ -948,10 +1186,18 @@ bool ApplyUsbmmiddDisplayModeOnDevice(const std::wstring& device_name,
     return false;
   }
   if (applied_mode_out) *applied_mode_out = chosen;
-  LOG_INFO("usbmmidd: adaptive display '{}' set to {}x{} (requested {}x{})",
+  LOG_INFO("virtual display: adaptive '{}' set to {}x{} (requested {}x{})",
            Narrow(device_name), chosen.width, chosen.height, requested.width,
            requested.height);
   return true;
+}
+
+bool ApplyUsbmmiddDisplayModeOnDevice(const std::wstring& device_name,
+                                      VirtualDisplayMode requested,
+                                      VirtualDisplayMode* applied_mode_out,
+                                      std::string* error) {
+  return ApplyManagedVirtualDisplayModeOnDevice(device_name, requested,
+                                                applied_mode_out, error);
 }
 
 bool ProvisionUsbmmiddDisplay(VirtualDisplayMode mode, int* plugged,
@@ -1347,8 +1593,10 @@ WindowsDpiApi MakeExtendedDisplayWindowsDpiApi() {
     if (default_key && default_key(device_name, key) && !key.empty()) {
       return true;
     }
-    if (!device_name.empty() && IsUsbmmiddDisplayDevice(device_name)) {
-      key = WideToUtf8(device_name) + "|usbmmidd";
+    if (!device_name.empty() && IsManagedVirtualDisplayDevice(device_name)) {
+      key = WideToUtf8(device_name) +
+            (IsCrossDeckVdaDisplayDevice(device_name) ? "|crossdeck_vda"
+                                                      : "|usbmmidd");
       return true;
     }
     return false;
@@ -1536,10 +1784,17 @@ ExtendedDisplayHostReadiness QueryExtendedDisplayHostReadiness() {
   readiness.max_extended_displays = kDefaultHostExtendedDisplayMaxCount;
   readiness.has_local_privileges = HasLocalProvisioningPrivileges();
 
+  const bool vda_eligible =
+      !IsCrossDeckVdaPolicyBlocked() &&
+      vda::IsCurrentSystemEligibleForCrossDeckVda();
+  const bool vda_package =
+      vda_eligible && vda::LocateCrossDeckVdaPackage().Available();
+  const bool vda_ready = vda_eligible && vda::ProbeCrossDeckVdaInterface();
+
   const UsbmmiddStatus local = QueryUsbmmiddStatus();
-  readiness.package_available = local.package_available;
-  readiness.driver_installed = local.driver_installed;
-  readiness.active_usbmmidd_monitors = local.plugged_monitors;
+  readiness.package_available = vda_ready || vda_package || local.package_available;
+  readiness.driver_installed = vda_ready || local.driver_installed;
+  readiness.active_usbmmidd_monitors = CountManagedVirtualMonitors();
 
   if (!readiness.has_local_privileges) {
     const std::wstring pipe = CurrentSessionHelperPipeName();
@@ -1559,27 +1814,38 @@ ExtendedDisplayHostReadiness QueryExtendedDisplayHostReadiness() {
       readiness.has_local_privileges || readiness.helper_available;
   readiness.can_install_driver =
       readiness.package_available && has_privilege_path;
-  readiness.can_provision_now = readiness.package_available &&
-                                readiness.driver_installed &&
-                                has_privilege_path;
+  // CrossDeckVda device ACL grants GRGW to Interactive Users (IU), so once
+  // installed and healthy, non-elevated CrossDeck.exe can provision directly!
+  readiness.can_provision_now =
+      vda_ready || (readiness.package_available && readiness.driver_installed &&
+                    has_privilege_path);
   return readiness;
 }
 
 ExtendedDisplayDriverInstallResult EnsureUsbmmiddDriverInstalled() {
   ExtendedDisplayDriverInstallResult result;
-  if (IsUsbmmiddDriverInstalled()) {
+  if (IsCrossDeckVdaReadyForUse()) {
     result.ok = true;
     return result;
   }
+  const bool vda_pkg_avail =
+      !IsCrossDeckVdaPolicyBlocked() &&
+      vda::IsCurrentSystemEligibleForCrossDeckVda() &&
+      vda::LocateCrossDeckVdaPackage().Available();
   const UsbmmiddPackage package = LocateUsbmmiddPackage();
-  if (!package.Available()) {
+  if (!vda_pkg_avail && IsUsbmmiddDriverInstalled()) {
+    result.ok = true;
+    return result;
+  }
+  if (!vda_pkg_avail && !package.Available()) {
     result.package_missing = true;
     result.error = "usbmmidd_package_missing";
     return result;
   }
   if (HasLocalProvisioningPrivileges()) {
     std::string err;
-    const DWORD rc = InstallUsbmmiddDriver(package, &err);
+    VirtualDisplayBackendKind installed_kind = VirtualDisplayBackendKind::kNone;
+    const DWORD rc = InstallPreferredVirtualDisplayDriver(&err, &installed_kind);
     if (rc == ERROR_SUCCESS) {
       result.ok = true;
       return result;
@@ -1589,7 +1855,7 @@ ExtendedDisplayDriverInstallResult EnsureUsbmmiddDriverInstalled() {
       result.error = kExtendedDisplayReasonRebootRequired;
       return result;
     }
-    result.error = err.empty() ? "usbmmidd_driver_install_failed" : err;
+    result.error = err.empty() ? "virtual_display_driver_install_failed" : err;
     return result;
   }
 
@@ -1605,7 +1871,7 @@ ExtendedDisplayDriverInstallResult EnsureUsbmmiddDriverInstalled() {
     result.error = kExtendedDisplayReasonRequiresElevation;
     return result;
   }
-  if (status.driver_installed) {
+  if (status.driver_installed && (!vda_pkg_avail || IsCrossDeckVdaReadyForUse())) {
     result.ok = true;
     result.via_helper = true;
     return result;
@@ -1633,7 +1899,8 @@ ExtendedDisplayDriverInstallResult EnsureUsbmmiddDriverInstalled() {
   result.via_helper = true;
   std::string job_err;
   if (!WaitForExtendedHelperJob(pipe, 120000, &status, &job_err)) {
-    if (job_err == "usbmmidd_driver_restart_required") {
+    if (job_err == "usbmmidd_driver_restart_required" ||
+        job_err == "vda_driver_restart_required") {
       result.reboot_required = true;
       result.error = kExtendedDisplayReasonRebootRequired;
     } else {
@@ -1661,6 +1928,112 @@ ExtendedDisplayProvisionOutcome ProvisionExtendedUsbmmiddDisplay(
   outcome.handle.recovery_file_path = recovery_path;
   outcome.handle.recovery_io = request.recovery_io;
 
+  auto finalize_extended_placement = [&]() -> bool {
+    ExtendedDisplayPlacementResult placed{};
+    std::string topology_err;
+    const int norm_dpi = NormalizeExtendedDisplayDpiPercent(request.dpi_percent);
+    if (!EnsureExtendedDisplayTopologyAndPlace(
+            outcome.handle.device_name, outcome.handle.target, request.placement,
+            norm_w, norm_h, norm_hz, &placed, &topology_err,
+            request.has_custom_position, request.custom_left, request.custom_top,
+            norm_dpi, MakeDefaultExtendedDisplayDpiOps())) {
+      LOG_WARN("virtual display: extended topology/placement failed ({}), "
+               "rolling back",
+               topology_err);
+      outcome.handle.active = true;
+      std::string rollback_err;
+      ReleaseExtendedUsbmmiddDisplay(&outcome.handle, &rollback_err);
+      outcome.failure_state = ExtendedDisplayState::failed;
+      outcome.reason = topology_err.empty()
+                           ? kExtendedDisplayReasonTopologyFailed
+                           : topology_err;
+      return false;
+    }
+    outcome.handle.active = true;
+    outcome.handle.device_name = std::move(placed.device_name);
+    outcome.handle.monitor = placed.monitor;
+    outcome.handle.bounds = placed.bounds;
+    outcome.handle.placement = ResolveEffectivePlacement(
+        outcome.handle.device_name, outcome.handle.bounds, request.placement,
+        request.has_custom_position);
+    outcome.handle.applied_width = placed.applied_width;
+    outcome.handle.applied_height = placed.applied_height;
+    outcome.handle.applied_refresh_rate = placed.applied_refresh_rate;
+    outcome.handle.applied_dpi_percent = placed.applied_dpi_percent;
+    outcome.ok = true;
+    outcome.reason.clear();
+    LOG_INFO("virtual display ({}): extended display ready on '{}' "
+             "({}x{}@{} dpi={}% at [{},{},{},{}])",
+             VirtualDisplayBackendName(outcome.handle.backend_kind),
+             Narrow(outcome.handle.device_name), outcome.handle.applied_width,
+             outcome.handle.applied_height, outcome.handle.applied_refresh_rate,
+             outcome.handle.applied_dpi_percent, outcome.handle.bounds.left,
+             outcome.handle.bounds.top, outcome.handle.bounds.right,
+             outcome.handle.bounds.bottom);
+    return true;
+  };
+
+  // Preferred path on x64 Win10 1903+: direct CrossDeckVda IOCTL (works from
+  // non-elevated CrossDeck.exe, arbitrary WxH@Hz, zero LIFO races, instant
+  // EvtFileClose cleanup on process crash).
+  if (!IsCrossDeckVdaPolicyBlocked() &&
+      vda::IsCurrentSystemEligibleForCrossDeckVda()) {
+    bool vda_ready = vda::ProbeCrossDeckVdaInterface();
+    if (!vda_ready && request.allow_driver_install &&
+        vda::LocateCrossDeckVdaPackage().Available()) {
+      const auto install_res = EnsureUsbmmiddDriverInstalled();
+      if (install_res.reboot_required) {
+        outcome.failure_state = ExtendedDisplayState::failed;
+        outcome.reason = kExtendedDisplayReasonRebootRequired;
+        return outcome;
+      }
+      vda_ready = vda::ProbeCrossDeckVdaInterface();
+    }
+    if (vda_ready) {
+      auto lease = std::make_shared<vda::CrossDeckVdaMonitorLease>();
+      std::string vda_err;
+      if (lease->Acquire(vda::VdaMonitorRole::kExtended, norm_w, norm_h, norm_hz,
+                         &vda_err)) {
+        const LUID luid = lease->AdapterLuid();
+        const uint32_t target_id = lease->TargetId();
+        outcome.handle.backend_kind = VirtualDisplayBackendKind::kCrossDeckVda;
+        outcome.handle.vda_lease = std::move(lease);
+        outcome.handle.via_helper = false;
+        outcome.handle.plugged_count = 1;
+        outcome.handle.target.adapter_luid_high = luid.HighPart;
+        outcome.handle.target.adapter_luid_low = luid.LowPart;
+        outcome.handle.target.target_id = target_id;
+
+        // Wait briefly for Windows CCD to publish the newly arrived target.
+        WaitUntil(3500, [&] {
+          std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+          std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+          if (!ReadWindowsDisplayConfig(QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE,
+                                        paths, modes)) {
+            return false;
+          }
+          for (const auto& path : paths) {
+            if (path.targetInfo.targetAvailable &&
+                path.targetInfo.adapterId.HighPart == luid.HighPart &&
+                path.targetInfo.adapterId.LowPart == luid.LowPart &&
+                path.targetInfo.id == target_id) {
+              return true;
+            }
+          }
+          return false;
+        });
+
+        finalize_extended_placement();
+        return outcome;
+      }
+      LOG_WARN("CrossDeckVda: extended display IOCTL acquire failed ({}); "
+               "attempting usbmmidd_v2 fallback",
+               vda_err);
+    }
+  }
+
+  // Fallback path: Amyuni usbmmidd_v2 (x86, Win10 < 1903, package missing, or
+  // blocked by enterprise WDAC / code-signing policy).
   const UsbmmiddPackage package = LocateUsbmmiddPackage();
   if (!package.Available()) {
     outcome.failure_state = ExtendedDisplayState::driver_missing;
@@ -1696,6 +2069,8 @@ ExtendedDisplayProvisionOutcome ProvisionExtendedUsbmmiddDisplay(
       RemoveExtendedDisplayRecoveryRecord(recovery_path, request.recovery_io);
     }
   };
+
+  outcome.handle.backend_kind = VirtualDisplayBackendKind::kUsbmmidd;
 
   if (has_local_priv) {
     if (!driver_ready) {
@@ -1849,48 +2224,7 @@ ExtendedDisplayProvisionOutcome ProvisionExtendedUsbmmiddDisplay(
     write_recovery();
   }
 
-  ExtendedDisplayPlacementResult placed{};
-  std::string topology_err;
-  const int norm_dpi = NormalizeExtendedDisplayDpiPercent(request.dpi_percent);
-  if (!EnsureExtendedDisplayTopologyAndPlace(
-          outcome.handle.device_name, outcome.handle.target, request.placement,
-          norm_w, norm_h, norm_hz, &placed, &topology_err,
-          request.has_custom_position, request.custom_left, request.custom_top,
-          norm_dpi, MakeDefaultExtendedDisplayDpiOps())) {
-    LOG_WARN("usbmmidd: extended display topology/placement failed ({}), "
-             "rolling back",
-             topology_err);
-    outcome.handle.active = true;
-    std::string rollback_err;
-    ReleaseExtendedUsbmmiddDisplay(&outcome.handle, &rollback_err);
-    outcome.failure_state = ExtendedDisplayState::failed;
-    outcome.reason = topology_err.empty()
-                         ? kExtendedDisplayReasonTopologyFailed
-                         : topology_err;
-    return outcome;
-  }
-
-  outcome.handle.active = true;
-  outcome.handle.device_name = std::move(placed.device_name);
-  outcome.handle.monitor = placed.monitor;
-  outcome.handle.bounds = placed.bounds;
-  outcome.handle.placement = ResolveEffectivePlacement(
-      outcome.handle.device_name, outcome.handle.bounds, request.placement,
-      request.has_custom_position);
-  outcome.handle.applied_width = placed.applied_width;
-  outcome.handle.applied_height = placed.applied_height;
-  outcome.handle.applied_refresh_rate = placed.applied_refresh_rate;
-  outcome.handle.applied_dpi_percent = placed.applied_dpi_percent;
-  outcome.ok = true;
-  outcome.reason.clear();
-  LOG_INFO("usbmmidd: extended display ready via {} on '{}' ({}x{}@{} dpi={}% "
-           "at [{},{},{},{}])",
-           outcome.handle.via_helper ? "session helper" : "this process",
-           Narrow(outcome.handle.device_name), outcome.handle.applied_width,
-           outcome.handle.applied_height, outcome.handle.applied_refresh_rate,
-           outcome.handle.applied_dpi_percent, outcome.handle.bounds.left,
-           outcome.handle.bounds.top, outcome.handle.bounds.right,
-           outcome.handle.bounds.bottom);
+  finalize_extended_placement();
   return outcome;
 }
 
@@ -1910,19 +2244,66 @@ bool UpdateExtendedUsbmmiddLayout(ExtendedDisplayHandle* handle,
   const int norm_hz = NormalizeExtendedDisplayRefreshRate(refresh_rate);
   const int norm_dpi = NormalizeExtendedDisplayDpiPercent(dpi_percent);
 
-  // Register a temporary mode entry when switching at runtime to a custom
-  // resolution not currently exposed by the usbmmidd mode table.
-  TemporaryMonitorMode custom_mode;
-  if (!handle->device_name.empty()) {
-    const auto supported_modes = EnumerateModes(handle->device_name);
-    const VirtualDisplayMode wanted{norm_w, norm_h};
-    if (std::find(supported_modes.begin(), supported_modes.end(), wanted) ==
-        supported_modes.end()) {
-      const LONG mode_reg = custom_mode.Prepare(wanted);
-      if (mode_reg != ERROR_SUCCESS) {
-        LOG_WARN("usbmmidd: extended layout custom mode {}x{} table "
-                 "registration returned error={}, continuing with driver table",
-                 norm_w, norm_h, mode_reg);
+  const bool is_vda =
+      handle->backend_kind == VirtualDisplayBackendKind::kCrossDeckVda &&
+      handle->vda_lease != nullptr && handle->vda_lease->Active();
+
+  if (is_vda) {
+    // Hot-switch in place without replug whenever the driver mode table already
+    // exposes the requested size (all standard + initial preferred modes at
+    // 60/120/144/240Hz). Only recreate the monitor lease when switching to a
+    // brand-new custom resolution absent from the active EDID mode list.
+    const bool already_supported =
+        !handle->device_name.empty() &&
+        UsbmmiddDeviceSupportsMode(handle->device_name, norm_w, norm_h);
+    if (!already_supported) {
+      std::string vda_err;
+      if (handle->vda_lease->Acquire(vda::VdaMonitorRole::kExtended, norm_w,
+                                     norm_h, norm_hz, &vda_err)) {
+        const LUID luid = handle->vda_lease->AdapterLuid();
+        const uint32_t target_id = handle->vda_lease->TargetId();
+        handle->target.adapter_luid_high = luid.HighPart;
+        handle->target.adapter_luid_low = luid.LowPart;
+        handle->target.target_id = target_id;
+        handle->device_name.clear();
+        WaitUntil(3000, [&] {
+          std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+          std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+          if (!ReadWindowsDisplayConfig(QDC_ALL_PATHS | QDC_VIRTUAL_MODE_AWARE,
+                                        paths, modes)) {
+            return false;
+          }
+          for (const auto& path : paths) {
+            if (path.targetInfo.targetAvailable &&
+                path.targetInfo.adapterId.HighPart == luid.HighPart &&
+                path.targetInfo.adapterId.LowPart == luid.LowPart &&
+                path.targetInfo.id == target_id) {
+              return true;
+            }
+          }
+          return false;
+        });
+      } else {
+        LOG_WARN("CrossDeckVda: custom mode lease refresh failed ({}), "
+                 "continuing with current mode table",
+                 vda_err);
+      }
+    }
+  } else {
+    // Register a temporary mode entry when switching at runtime to a custom
+    // resolution not currently exposed by the usbmmidd mode table.
+    TemporaryMonitorMode custom_mode;
+    if (!handle->device_name.empty()) {
+      const auto supported_modes = EnumerateModes(handle->device_name);
+      const VirtualDisplayMode wanted{norm_w, norm_h};
+      if (std::find(supported_modes.begin(), supported_modes.end(), wanted) ==
+          supported_modes.end()) {
+        const LONG mode_reg = custom_mode.Prepare(wanted);
+        if (mode_reg != ERROR_SUCCESS) {
+          LOG_WARN("usbmmidd: extended layout custom mode {}x{} table "
+                   "registration returned error={}, continuing with driver table",
+                   norm_w, norm_h, mode_reg);
+        }
       }
     }
   }
@@ -2055,7 +2436,8 @@ ExtendedDisplayGeometryRefreshResult RefreshExtendedDisplayGeometry(
 bool ReleaseExtendedUsbmmiddDisplay(ExtendedDisplayHandle* handle,
                                     std::string* error) {
   if (handle == nullptr) return true;
-  if (!handle->active && handle->plugged_count <= 0) {
+  if (!handle->active && handle->plugged_count <= 0 &&
+      handle->vda_lease == nullptr) {
     if (!handle->recovery_file_path.empty()) {
       RemoveExtendedDisplayRecoveryRecord(handle->recovery_file_path,
                                           handle->recovery_io);
@@ -2064,7 +2446,11 @@ bool ReleaseExtendedUsbmmiddDisplay(ExtendedDisplayHandle* handle,
   }
 
   bool ok = false;
-  if (handle->via_helper) {
+  if (handle->vda_lease != nullptr) {
+    handle->vda_lease->Release();
+    handle->vda_lease.reset();
+    ok = true;
+  } else if (handle->via_helper) {
     const std::wstring pipe = CurrentSessionHelperPipeName();
     nlohmann::json reply;
     DWORD code = ERROR_SUCCESS;
@@ -2084,8 +2470,10 @@ bool ReleaseExtendedUsbmmiddDisplay(ExtendedDisplayHandle* handle,
       RemoveExtendedDisplayRecoveryRecord(handle->recovery_file_path,
                                           handle->recovery_io);
     }
+    const auto released_backend = handle->backend_kind;
     handle->active = false;
     handle->via_helper = false;
+    handle->backend_kind = VirtualDisplayBackendKind::kNone;
     handle->plugged_count = 0;
     handle->target = {};
     handle->device_name.clear();
@@ -2095,9 +2483,11 @@ bool ReleaseExtendedUsbmmiddDisplay(ExtendedDisplayHandle* handle,
     handle->applied_height = 0;
     handle->applied_refresh_rate = 0;
     handle->applied_dpi_percent = 0;
-    LOG_INFO("usbmmidd: extended virtual display released");
+    LOG_INFO("virtual display ({}): extended virtual display released",
+             VirtualDisplayBackendName(released_backend));
   } else {
-    LOG_WARN("usbmmidd: extended virtual display release failed, error={}",
+    LOG_WARN("virtual display: extended virtual display release failed, "
+             "error={}",
              error ? *error : std::string("unknown"));
   }
   return ok;

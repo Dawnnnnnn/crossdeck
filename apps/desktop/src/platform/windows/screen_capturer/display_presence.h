@@ -144,8 +144,23 @@ inline DisplayPresenceProbe ProbeDisplayPresence() {
       if (!info.targetAvailable) continue;
       ++probe.available_targets;
       if (IsInternalPanelTarget(info.outputTechnology)) ++probe.internal_panel_targets;
-      if (IsEmbeddedOrVirtualTarget(info.outputTechnology))
+      bool is_vda_target = false;
+      if (IsEmbeddedOrVirtualTarget(info.outputTechnology)) {
         ++probe.embedded_or_virtual_targets;
+      } else {
+        // CrossDeckVda reports HDMI outputTechnology for Win11 HDR10 support.
+        // Classify it as a virtual target so capture_stalled never mistakes an
+        // active CrossDeckVda desktop for a headless phantom monitor.
+        DISPLAYCONFIG_ADAPTER_NAME adapter_name{};
+        adapter_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
+        adapter_name.header.size = sizeof(adapter_name);
+        adapter_name.header.adapterId = info.adapterId;
+        if (DisplayConfigGetDeviceInfo(&adapter_name.header) == ERROR_SUCCESS &&
+            IsCrossDeckVdaAdapterDevicePath(adapter_name.adapterDevicePath)) {
+          is_vda_target = true;
+          ++probe.embedded_or_virtual_targets;
+        }
+      }
       DISPLAYCONFIG_TARGET_DEVICE_NAME target{};
       target.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
       target.header.size = sizeof(target);
@@ -156,7 +171,7 @@ inline DisplayPresenceProbe ProbeDisplayPresence() {
       } else {
         if (target.flags.edidIdsValid) ++probe.edid_targets;
         if (target.monitorDevicePath[0] != L'\0') ++probe.monitor_path_targets;
-        if (HasDisplayTargetIdentity(target)) {
+        if (is_vda_target || HasDisplayTargetIdentity(target)) {
           ++probe.identified_targets;
         } else {
           ++probe.unidentified_targets;

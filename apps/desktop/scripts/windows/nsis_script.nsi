@@ -208,6 +208,11 @@ installApp:
     File "${APP_BUILD_DIR}\crossdeck_privacy_window.dll"
     File /x crossdeck_unlock.dll /x crossdeck_privacy_window.dll /x slint_cpp.dll "${APP_BUILD_DIR}\*.dll"
     File /r "${APP_BUILD_DIR}\usbmmidd_v2"
+    !if "${TARGET_ARCH}" == "x64"
+        !if /FileExists "${APP_BUILD_DIR}\crossdeck_vda\CrossDeckVda.dll"
+            File /r "${APP_BUILD_DIR}\crossdeck_vda"
+        !endif
+    !endif
     File "${APP_BUILD_DIR}\VBCABLE_Driver_Pack46.zip"
     ClearErrors
     WriteUninstaller "$PLUGINSDIR\payload\uninstall.exe"
@@ -388,6 +393,12 @@ uninstallApp:
             Quit
         ${EndIf}
     ${EndIf}
+    !if "${TARGET_ARCH}" == "x64"
+        ${If} ${FileExists} "$INSTDIR\CrossDeck.exe"
+            nsExec::ExecToLog '"$INSTDIR\CrossDeck.exe" --uninstall-vda-driver'
+            Pop $0
+        ${EndIf}
+    !endif
     Call un.RemoveUsbmmiddDriver
 
     ; Delete main executable and uninstaller
@@ -516,7 +527,7 @@ FunctionEnd
 
 Function PrepareBundledDrivers
     StrCpy $DriverSetupResult 0
-    !insertmacro PrepareDriver "Amyuni usbmmidd" "--install-display-driver"
+    !insertmacro PrepareDriver "CrossDeck Virtual Display" "--install-display-driver"
     !insertmacro PrepareDriver "VB-CABLE" "--install-audio-driver"
 FunctionEnd
 

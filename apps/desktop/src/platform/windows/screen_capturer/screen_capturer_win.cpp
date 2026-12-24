@@ -91,6 +91,9 @@ const char* CaptureBackendName(const ScreenCapturer* capturer) {
   return "unavailable";
 }
 
+// Strictly matches Amyuni usbmmidd outputs ONLY (software cursor requiring
+// Magnification cursor exclusion in UpdateNativeCursor). CrossDeckVda supports
+// hardware cursor separation natively and MUST NOT match this predicate.
 bool CapturesUsbmmiddOutput(ScreenCapturer* capturer) {
   if (!capturer) return false;
   const auto displays = capturer->GetDisplayInfoList();
@@ -101,6 +104,19 @@ bool CapturesUsbmmiddOutput(ScreenCapturer* capturer) {
   return displays[selected].handle &&
          GetMonitorInfoW(static_cast<HMONITOR>(displays[selected].handle), &info) &&
          IsUsbmmiddDisplayDevice(info.szDevice);
+}
+
+// Matches any CrossDeck-managed virtual display (CrossDeckVda or usbmmidd).
+bool CapturesManagedVirtualOutput(ScreenCapturer* capturer) {
+  if (!capturer) return false;
+  const auto displays = capturer->GetDisplayInfoList();
+  const int selected = capturer->GetCurrentMonitorIndex();
+  if (selected < 0 || selected >= static_cast<int>(displays.size())) return false;
+  MONITORINFOEXW info{};
+  info.cbSize = sizeof(info);
+  return displays[selected].handle &&
+         GetMonitorInfoW(static_cast<HMONITOR>(displays[selected].handle), &info) &&
+         IsManagedVirtualDisplayDevice(info.szDevice);
 }
 
 bool ConfigureBackendCursor(ScreenCapturer* capturer, bool requested, bool web_frames) {
@@ -131,7 +147,7 @@ bool ForceHeadlessEnabled() {
 }
 
 bool ForcedHeadlessForTesting() {
-  return ForceHeadlessEnabled() && CountUsbmmiddMonitors() == 0;
+  return ForceHeadlessEnabled() && CountManagedVirtualMonitors() == 0;
 }
 
 // Windows sends the current lid position on registration, including when the
@@ -195,7 +211,7 @@ bool PhysicalMonitorAvailableWhileIdle() {
                    target.adapterId, target.id};
     if (DisplayConfigGetDeviceInfo(&name.header) == ERROR_SUCCESS &&
         name.flags.edidIdsValid && name.monitorDevicePath[0] &&
-        !IsUsbmmiddDisplayTarget(target)) return true;
+        !IsManagedVirtualDisplayTarget(target)) return true;
   }
   return false;
 }
@@ -540,7 +556,7 @@ bool ScreenCapturerWin::PrepareUnattendedDisplay() {
     LOG_WARN("Cannot prepare unattended capture display: {}", error);
     return false;
   }
-  const auto name = GetDisplayLabel(FindUsbmmiddDisplayDeviceName());
+  const auto name = GetDisplayLabel(FindManagedVirtualDisplayDeviceName());
   std::lock_guard lock(alias_mutex_);
   replacement_display_name_ = name;
   replacement_display_slot_ = name.empty() ? -1 : 0;
@@ -1313,7 +1329,7 @@ bool ScreenCapturerWin::PrepareBackend(std::unique_ptr<ScreenCapturer> candidate
   if (start_capture) {
     privacy_virtual_capture_.store(!required_display.empty() &&
         GetWindowsPrivacyOutputState() == PrivacyOutputState::isolated &&
-        CapturesUsbmmiddOutput(impl_.get()));
+        CapturesManagedVirtualOutput(impl_.get()));
   }
   committed->store(true, std::memory_order_release);
   if (start_capture) LOG_INFO("Windows capturer: started {}", name);
@@ -1550,10 +1566,10 @@ void ScreenCapturerWin::MaybeAdoptVirtualDisplay() {
   if (last_virtual_adoption_tick_ != 0 &&
       now - last_virtual_adoption_tick_ < 3000) return;
   last_virtual_adoption_tick_ = now;
-  const auto virtual_name = GetDisplayLabel(FindUsbmmiddDisplayDeviceName());
+  const auto virtual_name = GetDisplayLabel(FindManagedVirtualDisplayDeviceName());
   if (virtual_name.empty()) return;
   const int current_monitor = monitor_index_.load(std::memory_order_relaxed);
-  LOG_INFO("Windows capturer: adopting usbmmidd display '{}' in stream slot {}",
+  LOG_INFO("Windows capturer: adopting virtual display '{}' in stream slot {}",
            virtual_name, current_monitor);
   if (privacy_) privacy_->CaptureDisplayLost();
   // Drain callbacks while impl_ still names their backend. A topology callback
@@ -1697,7 +1713,7 @@ bool ScreenCapturerWin::RefreshIdleDisplays(const std::function<bool(size_t)>& a
   auto displays = desktop->GetDisplayInfoList();
   if (virtual_display_.active()) {
     if (!unattended_host_) return false;  // Stop() is releasing the temporary output.
-    const auto name = GetDisplayLabel(FindUsbmmiddDisplayDeviceName());
+    const auto name = GetDisplayLabel(FindManagedVirtualDisplayDeviceName());
     if (name.empty()) return false;
     // While headless the unattended host exposes one virtual capture slot.
     displays.erase(std::remove_if(displays.begin(), displays.end(), [&](const auto& display) {
@@ -1889,7 +1905,7 @@ void ScreenCapturerWin::SavePrivacyStreamMappingLocked() {
 }
 
 bool ScreenCapturerWin::BindIsolatedDisplay(int monitor_index) {
-  auto name = GetDisplayLabel(FindUsbmmiddDisplayDeviceName());
+  auto name = GetDisplayLabel(FindManagedVirtualDisplayDeviceName());
   if (name.empty()) return false;
   std::lock_guard lock(alias_mutex_);
   SavePrivacyStreamMappingLocked();
@@ -1945,8 +1961,8 @@ void ScreenCapturerWin::CheckDisplayPresence(ULONGLONG now) {
     display_return_recovery_.Reset();
     prefer_closed_panel_gdi_ = false;
     const auto name = isolation == PrivacyOutputState::isolated
-        ? GetDisplayLabel(FindUsbmmiddDisplayDeviceName()) : std::string{};
-    const bool capturing_target = !name.empty() && CapturesUsbmmiddOutput(impl_.get());
+        ? GetDisplayLabel(FindManagedVirtualDisplayDeviceName()) : std::string{};
+    const bool capturing_target = !name.empty() && CapturesManagedVirtualOutput(impl_.get());
     std::lock_guard lock(alias_mutex_);
     SavePrivacyStreamMappingLocked();
     privacy_virtual_capture_.store(capturing_target && replacement_display_name_ == name);
@@ -2033,7 +2049,7 @@ void ScreenCapturerWin::CheckDisplayPresence(ULONGLONG now) {
   }
   bool target_ready = false;
   if (owns_display) {
-    const auto current = GetDisplayLabel(FindUsbmmiddDisplayDeviceName());
+    const auto current = GetDisplayLabel(FindManagedVirtualDisplayDeviceName());
     std::lock_guard lock(alias_mutex_);
     target_ready = !current.empty() && current == replacement_display_name_;
   }
@@ -2794,7 +2810,7 @@ int ScreenCapturerWin::SecureDesktopCaptureLoop(bool normal_backend_suspended) {
       frame_schedule.Reset(now);
       isolated_mode = {};
       if (isolated) {
-        const auto device = FindUsbmmiddDisplayDeviceName();
+        const auto device = FindManagedVirtualDisplayDeviceName();
         DEVMODEW mode{};
         mode.dmSize = sizeof(mode);
         if (!device.empty() && EnumDisplaySettingsW(device.c_str(), ENUM_CURRENT_SETTINGS, &mode))

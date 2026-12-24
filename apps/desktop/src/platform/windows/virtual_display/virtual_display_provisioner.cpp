@@ -149,6 +149,81 @@ bool WaitForDisplayPresence(DWORD timeout_ms,
 
 }  // namespace
 
+bool VirtualDisplayProvisioner::AcquireViaCrossDeckVda(
+    VirtualDisplayMode mode, int refresh_hz, std::string* error,
+    bool for_privacy) {
+  if (IsCrossDeckVdaPolicyBlocked() ||
+      !vda::IsCurrentSystemEligibleForCrossDeckVda()) {
+    return false;
+  }
+
+  bool interface_ready = vda::ProbeCrossDeckVdaInterface();
+  if (!interface_ready && !Cancelled()) {
+    const auto pkg = vda::LocateCrossDeckVdaPackage();
+    if (pkg.Available()) {
+      if (HasProvisioningPrivileges()) {
+        const auto install_res = vda::InstallCrossDeckVdaDriver(pkg);
+        if (install_res.status ==
+            vda::CrossDeckVdaInstallStatus::kBlockedByPolicy) {
+          MarkCrossDeckVdaPolicyBlocked();
+        }
+        if (install_res.status == vda::CrossDeckVdaInstallStatus::kSuccess) {
+          interface_ready = vda::ProbeCrossDeckVdaInterface();
+        } else if (!install_res.error.empty()) {
+          *error = install_res.error;
+        }
+      } else {
+        // Non-elevated process: ask session helper to install driver once, then
+        // open the CrossDeckVda IOCTL handle directly in this process.
+        const std::wstring pipe = OwnSessionHelperPipeName();
+        if (!pipe.empty()) {
+          HelperVirtualDisplayStatus status = QueryHelperStatus(pipe);
+          const auto cancelled = [this] { return Cancelled(); };
+          if (status.ok && status.busy) {
+            std::string busy_err;
+            WaitForHelperJob(pipe, kUnplugTimeoutMs, cancelled, &status,
+                             &busy_err);
+          }
+          if (status.ok && !status.busy && !Cancelled()) {
+            Json json;
+            std::string cmd_err;
+            if (QueryHelper(pipe, kCrossDeskVirtualDisplayInstallDriverCommand,
+                            kHelperCommandTimeoutMs, &json, &cmd_err)) {
+              std::string job_err;
+              WaitForHelperJob(pipe, kInstallAndPlugTimeoutMs, cancelled,
+                               &status, &job_err);
+              interface_ready = vda::ProbeCrossDeckVdaInterface();
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (!interface_ready || Cancelled()) {
+    if (Cancelled()) *error = "cancelled";
+    return false;
+  }
+
+  if (vda_lease_ != nullptr) {
+    vda_lease_->Release();
+    vda_lease_.reset();
+  }
+  auto lease = std::make_shared<vda::CrossDeckVdaMonitorLease>();
+  const vda::VdaMonitorRole role = for_privacy ? vda::VdaMonitorRole::kPrivacy
+                                               : vda::VdaMonitorRole::kHeadless;
+  std::string vda_err;
+  if (!lease->Acquire(role, mode.width, mode.height, refresh_hz, &vda_err)) {
+    *error = vda_err;
+    return false;
+  }
+  vda_lease_ = std::move(lease);
+  active_backend_ = VirtualDisplayBackendKind::kCrossDeckVda;
+  via_helper_ = false;
+  privacy_helper_ = false;
+  return true;
+}
+
 bool VirtualDisplayProvisioner::AcquireViaHelper(VirtualDisplayMode mode,
                                                  std::string* error,
                                                  bool* helper_reachable, bool for_privacy) {
@@ -220,7 +295,8 @@ bool VirtualDisplayProvisioner::AcquireLocally(VirtualDisplayMode mode,
 }
 
 bool VirtualDisplayProvisioner::Acquire(VirtualDisplayMode mode,
-                                        std::string* error, bool for_privacy) {
+                                        std::string* error, bool for_privacy,
+                                        int refresh_hz) {
   std::string local_error;
   if (error == nullptr) error = &local_error;
   if (Cancelled()) {
@@ -228,14 +304,59 @@ bool VirtualDisplayProvisioner::Acquire(VirtualDisplayMode mode,
     return false;
   }
   if (active_.load(std::memory_order_relaxed)) {
-    if (CountUsbmmiddMonitors() > 0) return ApplyUsbmmiddDisplayMode(mode, error);
+    if (active_backend_ == VirtualDisplayBackendKind::kCrossDeckVda &&
+        vda_lease_ && vda_lease_->Active() && CountCrossDeckVdaMonitors() > 0) {
+      return ApplyManagedVirtualDisplayMode(mode, error);
+    }
+    if (active_backend_ != VirtualDisplayBackendKind::kCrossDeckVda &&
+        CountUsbmmiddMonitors() > 0) {
+      return ApplyUsbmmiddDisplayMode(mode, error);
+    }
     // Windows can remove a boot-time target while restoring display topology.
     LOG_WARN("Virtual display target disappeared; recreating it");
     active_.store(false, std::memory_order_relaxed);
+    if (vda_lease_ != nullptr) {
+      vda_lease_->Release();
+      vda_lease_.reset();
+    }
+    active_backend_ = VirtualDisplayBackendKind::kNone;
     via_helper_ = pending_helper_release_ = false;
   }
-  bool helper_reachable = false;
+
   const ULONGLONG started = GetTickCount64();
+  std::string vda_error;
+  if (AcquireViaCrossDeckVda(mode, refresh_hz, &vda_error, for_privacy)) {
+    if (!for_privacy) {
+      if (!WaitForDisplayPresence(kPresenceSettleTimeoutMs,
+                                  [this] { return Cancelled(); })) {
+        LOG_WARN("Virtual display (CrossDeckVda): monitor attached but no "
+                 "display target became available within {} ms",
+                 kPresenceSettleTimeoutMs);
+      }
+      std::string mode_error;
+      if (!ApplyManagedVirtualDisplayMode(mode, &mode_error)) {
+        LOG_WARN("Virtual display (CrossDeckVda): keeping driver mode, "
+                 "error={}",
+                 mode_error);
+      }
+    }
+    active_.store(true, std::memory_order_relaxed);
+    LOG_INFO("Virtual display: CrossDeckVda monitor ready via IOCTL in {} ms "
+             "(requested {}x{}@{}Hz)",
+             GetTickCount64() - started, mode.width, mode.height, refresh_hz);
+    return true;
+  }
+  if (Cancelled()) {
+    *error = "cancelled";
+    return false;
+  }
+  if (!vda_error.empty()) {
+    LOG_INFO("Virtual display: CrossDeckVda unavailable ({}); falling back to "
+             "usbmmidd_v2",
+             vda_error);
+  }
+
+  bool helper_reachable = false;
   bool ok = false;
   if (HasProvisioningPrivileges()) {
     // A user-token helper cannot inspect/authorize a SYSTEM caller. SYSTEM
@@ -264,6 +385,7 @@ bool VirtualDisplayProvisioner::Acquire(VirtualDisplayMode mode,
              "available within {} ms",
              kPresenceSettleTimeoutMs);
   }
+  active_backend_ = VirtualDisplayBackendKind::kUsbmmidd;
   active_.store(true, std::memory_order_relaxed);
   LOG_INFO("Virtual display: usbmmidd monitor ready via {} in {} ms "
            "(requested {}x{})",
@@ -274,6 +396,13 @@ bool VirtualDisplayProvisioner::Acquire(VirtualDisplayMode mode,
 
 void VirtualDisplayProvisioner::Release() {
   const bool was_active = active_.exchange(false, std::memory_order_relaxed);
+  if (vda_lease_ != nullptr) {
+    vda_lease_->Release();
+    vda_lease_.reset();
+    active_backend_ = VirtualDisplayBackendKind::kNone;
+    LOG_INFO("Virtual display: CrossDeckVda monitor released");
+    return;
+  }
   // via_helper_ is only set by a completed helper plug; a cancelled one is
   // tracked by pending_helper_release_ instead.
   const bool release_helper =
@@ -306,6 +435,7 @@ void VirtualDisplayProvisioner::Release() {
     if (ok) plugged_locally_ = 0;
   }
   if (ok) {
+    active_backend_ = VirtualDisplayBackendKind::kNone;
     LOG_INFO("Virtual display: usbmmidd monitor released");
   } else {
     LOG_WARN("Virtual display: release failed, error={}", error);
@@ -328,6 +458,7 @@ std::wstring Utf8ToWideLocal(const std::string& utf8) {
 }
 
 struct AdaptiveVirtualOwnership {
+  std::shared_ptr<vda::CrossDeckVdaMonitorLease> vda_lease;
   UsbmmiddPlug plug;
   int plugged = 0;
 };
@@ -364,7 +495,7 @@ bool ResolveAdaptivePhysicalTarget(
                                               candidate_key) &&
               candidate_key == requested_key &&
               (allow_privacy_usbmmidd ||
-               !IsUsbmmiddDisplayDevice(candidate_device))) {
+               !IsManagedVirtualDisplayDevice(candidate_device))) {
             device = std::move(candidate_device);
             key = std::move(candidate_key);
             break;
@@ -377,7 +508,7 @@ bool ResolveAdaptivePhysicalTarget(
         if (ResolveWindowsResolutionDisplay(displays[display_slot],
                                             candidate_device, candidate_key) &&
             (allow_privacy_usbmmidd ||
-             !IsUsbmmiddDisplayDevice(candidate_device))) {
+             !IsManagedVirtualDisplayDevice(candidate_device))) {
           device = std::move(candidate_device);
           key = std::move(candidate_key);
         }
@@ -398,7 +529,8 @@ bool ResolveAdaptivePhysicalTarget(
           (adapter.StateFlags &
            (DISPLAY_DEVICE_MIRRORING_DRIVER | DISPLAY_DEVICE_REMOTE)) ||
           (!allow_privacy_usbmmidd &&
-           IsUsbmmiddAdapter(adapter.DeviceString, adapter.DeviceID))) {
+           IsManagedVirtualDisplayAdapter(adapter.DeviceString,
+                                          adapter.DeviceID))) {
         continue;
       }
       std::wstring candidate_device = adapter.DeviceName;
@@ -438,7 +570,7 @@ bool ResolveAdaptivePhysicalTarget(
   out->current_width = static_cast<int>(current.dmPelsWidth);
   out->current_height = static_cast<int>(current.dmPelsHeight);
   out->is_privacy_isolated =
-      allow_privacy_usbmmidd && IsUsbmmiddDisplayDevice(device);
+      allow_privacy_usbmmidd && IsManagedVirtualDisplayDevice(device);
   for (const auto& mode : WindowsResolutionModes(device.c_str(), current)) {
     out->supported_modes.emplace_back(static_cast<int>(mode.dmPelsWidth),
                                       static_cast<int>(mode.dmPelsHeight));
@@ -518,11 +650,15 @@ AdaptiveDisplayBackend MakeWindowsAdaptiveDisplayBackend(
 
   backend.query_virtual_driver_status = []() {
     AdaptiveVirtualDriverStatus status;
-    status.has_admin_privileges = HasProvisioningPrivileges();
+    const bool vda_ready = IsCrossDeckVdaReadyForUse();
+    const bool vda_pkg = !IsCrossDeckVdaPolicyBlocked() &&
+                         vda::IsCurrentSystemEligibleForCrossDeckVda() &&
+                         vda::LocateCrossDeckVdaPackage().Available();
     const UsbmmiddStatus driver = QueryUsbmmiddStatus();
-    status.package_available = driver.package_available;
-    status.driver_installed = driver.driver_installed;
-    status.plugged_monitors = driver.plugged_monitors;
+    status.has_admin_privileges = vda_ready || HasProvisioningPrivileges();
+    status.package_available = vda_ready || vda_pkg || driver.package_available;
+    status.driver_installed = vda_ready || driver.driver_installed;
+    status.plugged_monitors = CountManagedVirtualMonitors();
     return status;
   };
 
@@ -532,6 +668,90 @@ AdaptiveDisplayBackend MakeWindowsAdaptiveDisplayBackend(
     if (!out) return false;
     *out = {};
     auto ownership = std::make_shared<AdaptiveVirtualOwnership>();
+
+    // Prefer CrossDeckVda IOCTL on x64 Win10 1903+ (exact arbitrary resolution,
+    // hardware DXGI DDA zero-copy, instant EvtFileClose cleanup, non-elevated).
+    if (!IsCrossDeckVdaPolicyBlocked() &&
+        vda::IsCurrentSystemEligibleForCrossDeckVda()) {
+      bool vda_ready = vda::ProbeCrossDeckVdaInterface();
+      if (!vda_ready && allow_driver_install &&
+          vda::LocateCrossDeckVdaPackage().Available() &&
+          HasProvisioningPrivileges()) {
+        const auto install_res =
+            vda::InstallCrossDeckVdaDriver(vda::LocateCrossDeckVdaPackage());
+        if (install_res.status ==
+            vda::CrossDeckVdaInstallStatus::kBlockedByPolicy) {
+          MarkCrossDeckVdaPolicyBlocked();
+        }
+        if (install_res.status == vda::CrossDeckVdaInstallStatus::kSuccess) {
+          vda_ready = vda::ProbeCrossDeckVdaInterface();
+        }
+      }
+      if (vda_ready) {
+        auto lease = std::make_shared<vda::CrossDeckVdaMonitorLease>();
+        std::string vda_err;
+        if (lease->Acquire(vda::VdaMonitorRole::kAdaptive, width, height, 60,
+                           &vda_err)) {
+          const LUID luid = lease->AdapterLuid();
+          const UINT32 target_id = lease->TargetId();
+          std::wstring vda_device;
+          bool cloned = false;
+          const ULONGLONG settle_deadline = GetTickCount64() + 3500u;
+          bool extend_attempted = false;
+          while (true) {
+            if (FindCrossDeckVdaDeviceNameForTarget(luid, target_id,
+                                                    &vda_device, &cloned)) {
+              break;
+            }
+            if (!extend_attempted &&
+                (cloned || GetTickCount64() + 2500u >= settle_deadline)) {
+              extend_attempted = true;
+              SetDisplayConfig(
+                  0, nullptr, 0, nullptr,
+                  SDC_APPLY | SDC_TOPOLOGY_EXTEND | SDC_ALLOW_CHANGES);
+            }
+            if (GetTickCount64() >= settle_deadline) break;
+            Sleep(100u);
+          }
+          if (!vda_device.empty()) {
+            VirtualDisplayMode applied{};
+            std::string mode_err;
+            if (ApplyManagedVirtualDisplayModeOnDevice(
+                    vda_device, {width, height}, &applied, &mode_err)) {
+              ownership->vda_lease = std::move(lease);
+              ownership->plugged = 1;
+              out->device_name = WideToUtf8(vda_device);
+              out->display_label = GetDisplayLabel(vda_device);
+              out->applied_width = applied.width;
+              out->applied_height = applied.height;
+              out->ownership_token = std::move(ownership);
+              if (!out->display_label.empty()) return true;
+              ownership =
+                  std::static_pointer_cast<AdaptiveVirtualOwnership>(
+                      out->ownership_token);
+            } else {
+              LOG_WARN("CrossDeckVda: adaptive mode apply failed ({}), "
+                       "releasing lease",
+                       mode_err);
+            }
+          }
+          if (ownership && ownership->vda_lease) {
+            ownership->vda_lease->Release();
+            ownership->vda_lease.reset();
+            ownership->plugged = 0;
+          } else if (lease) {
+            lease->Release();
+          }
+        } else {
+          LOG_WARN("CrossDeckVda: adaptive IOCTL acquire failed ({}); "
+                   "falling back to usbmmidd_v2",
+                   vda_err);
+        }
+      }
+    }
+
+    *out = {};
+    ownership = std::make_shared<AdaptiveVirtualOwnership>();
     std::wstring device_name;
     VirtualDisplayMode applied{};
     if (!ProvisionAdaptiveUsbmmiddDisplay({width, height}, &ownership->plugged,
@@ -557,8 +777,8 @@ AdaptiveDisplayBackend MakeWindowsAdaptiveDisplayBackend(
       return false;
     }
     VirtualDisplayMode applied{};
-    if (!ApplyUsbmmiddDisplayModeOnDevice(device, {width, height}, &applied,
-                                          error)) {
+    if (!ApplyManagedVirtualDisplayModeOnDevice(device, {width, height},
+                                                &applied, error)) {
       return false;
     }
     if (applied_width) *applied_width = applied.width;
@@ -571,7 +791,9 @@ AdaptiveDisplayBackend MakeWindowsAdaptiveDisplayBackend(
          std::string* error) -> bool {
     if (deferred) *deferred = false;
     auto ownership = std::static_pointer_cast<AdaptiveVirtualOwnership>(token);
-    if (!ownership || ownership->plugged <= 0) return true;
+    if (!ownership || (ownership->plugged <= 0 && !ownership->vda_lease)) {
+      return true;
+    }
     const PrivacyOutputState privacy_state = GetWindowsPrivacyOutputState();
     if (privacy_state != PrivacyOutputState::inactive) {
       if (deferred) *deferred = true;
@@ -581,6 +803,12 @@ AdaptiveDisplayBackend MakeWindowsAdaptiveDisplayBackend(
                      : "privacy_display_active";
       }
       return false;
+    }
+    if (ownership->vda_lease != nullptr) {
+      ownership->vda_lease->Release();
+      ownership->vda_lease.reset();
+      ownership->plugged = 0;
+      return true;
     }
     std::string release_err;
     if (ReleaseUsbmmiddDisplays(ownership->plugged, &release_err,

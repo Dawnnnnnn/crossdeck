@@ -78,11 +78,21 @@ struct Layout {
     return paths.size() == 1 && ConnectedPathTo(target);
   }
 
-  const DISPLAYCONFIG_PATH_INFO* UsbmmiddPath(const Layout* previous = nullptr) const {
-    const auto it = std::find_if(paths.begin(), paths.end(), [&](const auto& path) {
-      return path.targetInfo.targetAvailable && (!previous || !previous->ConnectedPathTo(path.targetInfo)) &&
-             IsUsbmmiddDisplayTarget(path.targetInfo);
-    });
+  const DISPLAYCONFIG_PATH_INFO* ManagedVirtualPath(
+      const Layout* previous = nullptr) const {
+    const auto vda_it =
+        std::find_if(paths.begin(), paths.end(), [&](const auto& path) {
+          return path.targetInfo.targetAvailable &&
+                 (!previous || !previous->ConnectedPathTo(path.targetInfo)) &&
+                 IsCrossDeckVdaDisplayTarget(path.targetInfo);
+        });
+    if (vda_it != paths.end()) return &*vda_it;
+    const auto it =
+        std::find_if(paths.begin(), paths.end(), [&](const auto& path) {
+          return path.targetInfo.targetAvailable &&
+                 (!previous || !previous->ConnectedPathTo(path.targetInfo)) &&
+                 IsManagedVirtualDisplayTarget(path.targetInfo);
+        });
     return it == paths.end() ? nullptr : &*it;
   }
 
@@ -177,14 +187,14 @@ DWORD QueryActivePhysicalRefreshHz(const Layout& layout) {
   for (const auto& path : layout.paths) {
     if (!(path.flags & DISPLAYCONFIG_PATH_ACTIVE) ||
         !path.targetInfo.targetAvailable ||
-        IsUsbmmiddDisplayTarget(path.targetInfo)) {
+        IsManagedVirtualDisplayTarget(path.targetInfo)) {
       continue;
     }
     DISPLAYCONFIG_SOURCE_DEVICE_NAME name{};
     name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof(name),
                    path.sourceInfo.adapterId, path.sourceInfo.id};
     if (DisplayConfigGetDeviceInfo(&name.header) == ERROR_SUCCESS &&
-        !IsUsbmmiddDisplayDevice(name.viewGdiDeviceName)) {
+        !IsManagedVirtualDisplayDevice(name.viewGdiDeviceName)) {
       DEVMODEW dm{};
       dm.dmSize = sizeof(dm);
       if (EnumDisplaySettingsW(name.viewGdiDeviceName, ENUM_CURRENT_SETTINGS,
@@ -432,7 +442,7 @@ DWORD IsolateDisplay(HANDLE (&watched)[2], HANDLE state, HANDLE ready,
   Layout active;
   if (!active.Read(QDC_ALL_PATHS)) return ERROR_BAD_CONFIGURATION;
   const DWORD physical_hz = QueryActivePhysicalRefreshHz(active);
-  const auto* target = active.UsbmmiddPath();  // CCD lists active paths first.
+  const auto* target = active.ManagedVirtualPath();  // CCD lists active paths first.
   // Snapshot the physical desktop before a plug or isolation can change it.
   auto requested = QueryAttachedPhysicalDisplayMode();
   const bool have_physical = requested.width > 0;
@@ -462,7 +472,12 @@ DWORD IsolateDisplay(HANDLE (&watched)[2], HANDLE state, HANDLE ready,
       if (WaitForMultipleObjects(3, handles, FALSE, INFINITE) != WAIT_OBJECT_0)
         display.RequestCancel();
     });
-    const bool acquired = display.Acquire(requested, &error, /*for_privacy=*/true);
+    const int requested_hz =
+        (physical_hz >= 24u && physical_hz <= 240u)
+            ? static_cast<int>(physical_hz)
+            : 60;
+    const bool acquired =
+        display.Acquire(requested, &error, /*for_privacy=*/true, requested_hz);
     SetEvent(finished.value);
     cancellation.join();
     if (!acquired && !borrowed) {
@@ -475,7 +490,7 @@ DWORD IsolateDisplay(HANDLE (&watched)[2], HANDLE state, HANDLE ready,
     target = nullptr;
     do {
       if (active.Read(QDC_ALL_PATHS)) {
-        if (acquired) target = active.UsbmmiddPath(&before);
+        if (acquired) target = active.ManagedVirtualPath(&before);
         if (!target && borrowed) target = active.ConnectedPathTo(borrowed->targetInfo);
       }
       if (target) break;
@@ -527,7 +542,8 @@ DWORD IsolateDisplay(HANDLE (&watched)[2], HANDLE state, HANDLE ready,
                    selected.sourceInfo.adapterId, selected.sourceInfo.id};
     VirtualDisplayMode chosen{};
     if (DisplayConfigGetDeviceInfo(&name.header) == ERROR_SUCCESS &&
-        ChooseUsbmmiddDisplayMode(name.viewGdiDeviceName, requested, &chosen)) {
+        ChooseManagedVirtualDisplayMode(name.viewGdiDeviceName, requested,
+                                        &chosen)) {
       if (chosen != requested)
         LOG_WARN("Privacy display: requested {}x{}, using supported {}x{}",
                  requested.width, requested.height, chosen.width, chosen.height);

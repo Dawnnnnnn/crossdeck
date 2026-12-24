@@ -10,14 +10,17 @@
 #include <Windows.h>
 
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
 #include <tuple>
 #include <vector>
 
+#include "crossdeck_vda_client.h"
 #include "extended_display_topology_win.h"
 #include "usbmmidd_policy.h"
+#include "virtual_display_backend.h"
 
 namespace crossdesk {
 
@@ -60,16 +63,42 @@ bool RestoreAttachedPhysicalDisplayModes(std::string* error = nullptr);
 bool ReadWindowsDisplayConfig(UINT32 flags, std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
                               std::vector<DISPLAYCONFIG_MODE_INFO>& modes);
 
-// GDI adapters attached to the desktop.
+// GDI adapters attached to the desktop (usbmmidd ONLY).
 int CountUsbmmiddMonitors();
 // Includes plugged targets which Windows has left off the desktop, or -1 on error.
 int CountConnectedUsbmmiddTargets();
 // GDI device name of an attached usbmmidd output, or empty while settling.
 std::wstring FindUsbmmiddDisplayDeviceName();
+// Strictly matches Amyuni usbmmidd ONLY (used by screen_capturer_dxgi.cpp to
+// isolate software-cursor / NVIDIA #1105 workaround without affecting
+// CrossDeckVda hardware zero-copy capture).
 bool IsUsbmmiddDisplayDevice(const std::wstring& device_name);
 bool IsUsbmmiddDisplayTarget(const DISPLAYCONFIG_PATH_TARGET_INFO& target);
 // Root-enumerated device node present, plugged or not.
 bool IsUsbmmiddDriverInstalled();
+
+// Strictly matches CrossDeckVda ONLY.
+int CountCrossDeckVdaMonitors();
+std::wstring FindCrossDeckVdaDisplayDeviceName();
+bool IsCrossDeckVdaDisplayDevice(const std::wstring& device_name);
+bool IsCrossDeckVdaDisplayTarget(const DISPLAYCONFIG_PATH_TARGET_INFO& target);
+bool FindCrossDeckVdaDeviceNameForTarget(const LUID& adapter_luid,
+                                         UINT32 target_id,
+                                         std::wstring* device_out,
+                                         bool* cloned_out = nullptr);
+
+// Managed virtual display predicates (CrossDeckVda || usbmmidd) for topology,
+// headless, privacy, adaptive, and DPI management.
+int CountManagedVirtualMonitors();
+std::wstring FindManagedVirtualDisplayDeviceName();
+bool IsManagedVirtualDisplayDevice(const std::wstring& device_name);
+bool IsManagedVirtualDisplayTarget(const DISPLAYCONFIG_PATH_TARGET_INFO& target);
+
+// Unified driver installation entry point: on x64 Win10 1903+, prefers
+// CrossDeckVda and seamlessly falls back to usbmmidd_v2 if missing or blocked
+// by WDAC / signing policy. On x86, installs usbmmidd_v2 directly.
+DWORD InstallPreferredVirtualDisplayDriver(
+    std::string* error, VirtualDisplayBackendKind* installed_kind_out = nullptr);
 
 // Each step is idempotent so a retry after a partial failure converges.
 DWORD InstallUsbmmiddDriver(const UsbmmiddPackage& package, std::string* error);
@@ -79,20 +108,28 @@ bool UnplugUsbmmiddMonitor(const UsbmmiddPackage& package, DWORD timeout_ms,
                            std::string* error);
 bool ChooseUsbmmiddDisplayMode(const std::wstring& device,
                               VirtualDisplayMode requested, VirtualDisplayMode* chosen);
+bool ChooseManagedVirtualDisplayMode(const std::wstring& device,
+                                     VirtualDisplayMode requested,
+                                     VirtualDisplayMode* chosen);
 // Returns true when |device_name| currently exposes an exact (width x height)
-// 32-bpp mode in its active usbmmidd driver mode table.
+// 32-bpp mode in its active virtual display driver mode table.
 bool UsbmmiddDeviceSupportsMode(const std::wstring& device_name, int width,
                                 int height);
-// Applies a temporary mode to usbmmidd only while no physical screen is active.
-// Never persists the virtual resolution in Windows display configuration.
+// Applies a temporary mode to the managed virtual display only while no
+// physical screen is active. Never persists the virtual resolution.
 bool ApplyUsbmmiddDisplayMode(VirtualDisplayMode requested, std::string* error);
-// Applies a temporary (non-persistent) mode to a specific attached usbmmidd
-// output even when physical monitors exist, after verifying it is not cloned
-// with any physical target.
+bool ApplyManagedVirtualDisplayMode(VirtualDisplayMode requested,
+                                    std::string* error);
+// Applies a temporary (non-persistent) mode to a specific attached managed
+// virtual output even when physical monitors exist, after verifying it is not
+// cloned with any physical target.
 bool ApplyUsbmmiddDisplayModeOnDevice(const std::wstring& device_name,
                                       VirtualDisplayMode requested,
                                       VirtualDisplayMode* applied_mode_out,
                                       std::string* error);
+bool ApplyManagedVirtualDisplayModeOnDevice(
+    const std::wstring& device_name, VirtualDisplayMode requested,
+    VirtualDisplayMode* applied_mode_out, std::string* error);
 
 // usbmmidd unplugs in reverse arrival order. Remember the other connectors
 // so recovery cannot unplug a display belonging to another application.
@@ -160,6 +197,8 @@ ExtendedDisplayDriverInstallResult EnsureUsbmmiddDriverInstalled();
 struct ExtendedDisplayHandle {
   bool active = false;
   bool via_helper = false;
+  VirtualDisplayBackendKind backend_kind = VirtualDisplayBackendKind::kNone;
+  std::shared_ptr<vda::CrossDeckVdaMonitorLease> vda_lease;
   int plugged_count = 0;
   UsbmmiddPlug local_plug;
   ExtendedDisplayTargetInfo target;
