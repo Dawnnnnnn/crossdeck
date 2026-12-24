@@ -1,6 +1,9 @@
 {
   "zh-CN": [
-    "1.7.13-36 更新内容",
+    "1.7.13-37 更新内容",
+    "全新自研 Windows x64 现代虚拟显示驱动 CrossDeckVda（IddCx 1.10）：全面替代旧版虚拟显示驱动，覆盖隐私屏非 DDC/CI 回退（如笔记本内屏与无头主机）、虚拟拓展屏、动态自适应分辨率与无头首屏全部 4 大场景；支持任意动态分辨率、60/120/144/240 Hz 高刷新率与 Windows 11 10-bit HDR10，显式绑定渲染 GPU 全面恢复 NVIDIA/AMD/Intel 原生 DXGI GPU 零拷贝、硬件光标与真彩 4:4:4，彻底告别 60Hz 上限与跨卡性能折损。",
+    "驱动级防鬼屏防变砖与免测试模式自动部署：采用原生 IOCTL 按独立 GUID 毫秒级精准插拔虚拟屏（彻底消除后进先出拔出竞态与分辨率槽位限制），内置句柄关闭 0ms 瞬时回收与 8 秒心跳看门狗双保险，宿主异常崩溃或断电自动卸载虚拟屏恢复物理显示；内置 20 年固定代码签名证书与纯原生 Win32 静默安装/卸载引擎（校验固定 SHA-1 指纹防篡改，无需开启 Windows 测试模式，卸载自动清理驱动与证书），32 位 x86 及受限企业策略环境自动无缝回退旧驱动保底。",
+    "1.7.13-36 历史更新",
     "重构 Windows 隐私屏并彻底根治「关闭显示器模式」30 FPS 死锁：外接支持 DDC/CI 的物理显示器优先采用零拓扑硬件真熄屏（原生 60/120/144+ Hz、DXGI GPU 零拷贝、4:4:4 与 HDR 全保留，多屏零错乱且断电零变砖）；彻底移除高危进程注入遮罩并取消持久化改写显示配置库；同步修复固定相位帧率节拍（消除 2–4ms 抖动导致的 60→30fps 锯齿）、WGC 零二次拷贝与 3 槽帧池、BT.709 满色阶 CPU 转换与帧率准入 30fps 悬崖。",
     "重构 macOS 隐私屏并彻底修复关闭隐私屏后帧率暴跌至 0–1 FPS 的问题：默认升级为零拓扑硬件熄屏（内置屏硬件背光归零 + 外接屏硬件 LUT Gamma 归零 + 防窥遮罩 + 崩溃守护进程自动恢复），原生 60/120fps 零中断；同步修复 ScreenCaptureKit 跨显示器复用旧流停帧、健康检查失明、缓冲池饥饿、恢复唤醒与跨模块互斥。",
     "全面修复 macOS Retina 全屏远控 Windows 1080p 画面模糊并新增锐化与缩放模式设置：Metal 渲染全程保持 2× 物理像素单次缩放（杜绝非直出时被系统双线性硬拉），升级为完整 9-tap Catmull-Rom、UV 色度高阶上采样及修复白/黑底归零的有界桌面文字锐化；优化画质优先模式 NVENC 桌面码控（下调运动 QP 并在 1 秒内无损收敛静止文字）与 VideoToolbox AV1/H.264 色彩；远程菜单新增实时生效的「缩放锐化（标准 / 文字增强 / 关闭）」与「画面缩放（自适应 / 整数倍 / 原始 1:1）」。",
@@ -138,7 +141,10 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-36",
+    "What’s New in 1.7.13-37",
+    "New native Windows x64 modern virtual display driver CrossDeckVda (IddCx 1.10): replaces the legacy virtual display driver across all four workflows—non-DDC/CI privacy fallback (laptop internal panels & headless hosts), Virtual Extended Display, Auto-match Resolution, and Headless primary display—unlocking arbitrary dynamic resolutions, 60/120/144/240 Hz high refresh rates, Windows 11 10-bit HDR10, and explicit GPU adapter binding to restore native DXGI GPU zero-copy, hardware cursor, and True Color 4:4:4 on NVIDIA, AMD, and Intel GPUs.",
+    "Driver-level anti-brick safety & test-mode-free setup: native per-GUID IOCTL hot-plug removes LIFO unplug races and slot limits, paired with instant 0ms handle-close teardown plus an 8-second watchdog to automatically detach virtual monitors and restore physical displays on crashes; ships with a pinned 20-year code-signing certificate and native Win32 silent install/uninstall (with SHA-1 pinning and clean cert removal, no Windows Test Mode required), with seamless fallback to the legacy driver on 32-bit x86 or locked-down enterprise policies.",
+    "Earlier in 1.7.13-36",
     "Rebuilt Windows Privacy Screen and eliminated the 30 FPS lock in Display-Off mode: external DDC/CI-capable monitors now prefer zero-topology hardware power-off (preserving native 60/120/144+ Hz, DXGI GPU zero-copy, 4:4:4, HDR, and multi-monitor layouts without bricking on crashes); removed process-injection overlay paths and persistent CCD database writes; fixed anchored frame pacing to stop 60→30fps sawtooth drops, added zero-copy WGC pooling with 3-buffer queues, BT.709 Full Range CPU conversion, and removed the 30fps admission cliff.",
     "Rebuilt macOS Privacy Screen and fixed the 0–1 FPS collapse after disabling privacy mode: default Display-Off now uses zero-topology hardware blackout (native backlight zeroing + hardware LUT Gamma blackout + excluded privacy overlay + crash-safe guard process) keeping native 60/120fps uninterrupted; fixed ScreenCaptureKit cross-display stream reuse stalls, blind health checks, IOSurface pool starvation, wake recovery, and cross-module mutexes.",
     "Fixed blurry 1080p Windows streaming on macOS Retina fullscreen and added sharpening & scaling controls: Metal now renders at full 2× physical pixels even outside DirectScanout (eliminating WindowServer bilinear stretching), upgraded to full 9-tap Catmull-Rom, high-order UV chroma upsampling, and bounded desktop text sharpening that works on pure white/black backgrounds; tuned MaintainResolution NVENC motion QP and sub-1s lossless static text convergence plus VideoToolbox AV1/H.264 colorimetry; added live \"Scaling Sharpness (Standard / Text Enhance / Off)\" and \"Display Scaling (Fit / Integer / Original 1:1)\" controls.",
@@ -276,7 +282,10 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-36 更新內容",
+    "1.7.13-37 更新內容",
+    "全新自研 Windows x64 現代虛擬顯示驅動 CrossDeckVda（IddCx 1.10）：全面取代舊版虛擬顯示驅動，涵蓋隱私屏非 DDC/CI 回退、虛擬拓展屏、動態自適應解析度與無頭首屏；支援任意動態解析度、60/120/144/240 Hz 高更新率與 Windows 11 10-bit HDR10，顯式綁定渲染 GPU 恢復 NVIDIA/AMD/Intel 原生 DXGI GPU 零拷貝、硬體游標與真彩 4:4:4。",
+    "驅動級防鬼屏防變磚與免測試模式自動部署：原生 IOCTL 按獨立 GUID 精準插拔並內建控制碼關閉 0ms 瞬時回收與 8 秒看門狗雙保險；搭配 20 年固定簽章憑證與純原生 Win32 靜默安裝/卸載（固定 SHA-1 指紋防竄改，無需開啟測試模式），32 位元 x86 與受限企業原則環境自動無縫回退舊驅動。",
+    "1.7.13-36 歷史更新",
     "重構 Windows 隱私屏並根治「關閉顯示器模式」30 FPS 鎖幀：支援 DDC/CI 的外接顯示器優先採用零拓撲硬體真熄屏（完整保留原生高刷、DXGI GPU 零拷貝、4:4:4 與 HDR，多螢幕零錯亂且斷電零變磚）；徹底移除高風險程序注入遮罩並停止持久化改寫顯示資料庫；同步修復固定相位節拍鋸齒丟幀、WGC 零二次拷貝、BT.709 轉換與 30fps 准入懸崖。",
     "重構 macOS 隱私屏並徹底修復關閉隱私屏後幀率驟降至 0–1 FPS：預設升級為零拓撲硬體熄屏（內建螢幕背光歸零 + 外接螢幕硬體 LUT 歸零 + 防窺遮罩 + 崩潰自動恢復守護），原生 60/120fps 零中斷；同步修復 ScreenCaptureKit 跨螢幕復用舊串流停幀、健康檢查失效與緩衝池飢餓。",
     "徹底修復 macOS Retina 全螢幕遠控 Windows 1080p 畫面模糊並新增銳化與縮放模式：Metal 全程保持 2× 實體像素單次縮放，升級 9-tap Catmull-Rom、UV 色度高階上採樣與白/黑底有效之有界文字銳化；最佳化畫質優先桌面碼控（1 秒內靜止文字收斂）與 VideoToolbox 色彩；遠端選單新增即時切換的縮放銳化與畫面縮放模式。",
@@ -414,7 +423,10 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-36",
+    "Что нового в версии 1.7.13-37",
+    "Новый современный виртуальный видеодрайвер CrossDeckVda (IddCx 1.10) для Windows x64: заменяет устаревший драйвер во всех сценариях (экран приватности без DDC/CI, виртуальный расширенный экран, автоподбор разрешения и безголовые хосты), обеспечивая произвольные разрешения, 60/120/144/240 Гц, 10-bit HDR10 в Windows 11 и привязку GPU для нативного DXGI zero-copy, аппаратного курсора и 4:4:4 на NVIDIA/AMD/Intel.",
+    "Надёжная защита от зависания и установка без тестового режима: управление по IOCTL с уникальным GUID, мгновенное удаление при закрытии дескриптора + сторожевой таймер 8 с, встроенный 20-летний сертификат с проверкой SHA-1 и чистым удалением; на x86 и при строгих политиках выполняется автоматический откат на прежний драйвер.",
+    "Ранее в 1.7.13-36",
     "Переработан экран приватности Windows и устранена блокировка 30 FPS в режиме отключения дисплея: внешние мониторы с DDC/CI теперь используют аппаратное отключение питания без смены топологии (сохраняя 60/120/144+ Гц, DXGI GPU zero-copy, 4:4:4 и HDR); удалена инъекция процессов и запись в постоянную базу дисплеев; исправлен пилообразный сброс 60→30 FPS, двойное копирование WGC, цветопередача BT.709 и порог 30 FPS.",
     "Переработан экран приватности macOS и исправлено падение FPS до 0–1 после выключения: по умолчанию применяется аппаратное затемнение без смены топологии (подсветка + аппаратная LUT-гамма + защитная маска + сторожевой процесс восстановления); исправлено зависание ScreenCaptureKit при смене дисплея, слепая проверка здоровья и нехватка буферов.",
     "Устранена размытость Windows 1080p на полноэкранном macOS Retina и добавлены настройки резкости и масштаба: Metal всегда рендерит в 2× физических пикселях с 9-tap Catmull-Rom, качественным апскейлом UV и ограниченной резкостью текста на белом/чёрном фоне; улучшен контроль QP в NVENC и цветопередача VideoToolbox; добавлены режимы резкости и масштабирования (Вписать / Целочисленный / 1:1).",
@@ -552,6 +564,9 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-37 の更新内容",
+    "新しい Windows x64 向け仮想ディスプレイドライバ CrossDeckVda（IddCx 1.10）を導入：プライバシー画面フォールバック・仮想拡張ディスプレイ・解像度自動追従・ヘッドレス起動の全 4 シナリオで旧ドライバを置換。任意解像度、60/120/144/240Hz、Windows 11 10-bit HDR10 に対応し、描画 GPU 固定により NVIDIA/AMD/Intel すべてでネイティブ DXGI GPU ゼロコピー・ハードウェアカーソル・4:4:4 を実現しました。",
+    "ドライバレベルの復旧保護とテストモード不要の自動導入：GUID 単位の IOCTL 着脱に加えハンドル解放時 0ms 即時解除＋8 秒ウォッチドッグを搭載。20 年固定署名証明書とネイティブ Win32 サイレント導入／削除（SHA-1 固定検証、テストモード不要）を実装し、x86 や制限環境では自動で旧ドライバへフォールバックします。",
     "1.7.13-36 の更新内容",
     "Windows プライバシー画面を刷新し「ディスプレイ消灯モード」の 30 FPS 固定を根本解決：DDC/CI 対応モニターはトポロジ変更なしのハードウェア電源オフを優先（60/120/144+Hz・DXGI ゼロコピー・4:4:4・HDR を維持）；プロセス注入や永続ディスプレイ DB 書き換えを廃止し、フレーム間隔ジッターによる 30fps 落ち・WGC 二重コピー・BT.709 変換と 30fps 制限崖を修正しました。",
     "macOS プライバシー画面を刷新し解除後に 0〜1 FPS へ急落する問題を修正：デフォルトでトポロジ非変更のハードウェア消灯（バックライト 0＋ハードウェア LUT ガンマ 0＋保護オーバーレイ＋クラッシュ自動復旧）を採用し 60/120fps を維持；ScreenCaptureKit の異ディスプレイ再利用停止・ヘルスチェック不感・バッファ枯渇を修正しました。",
@@ -690,7 +705,10 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-36 업데이트 내용",
+    "1.7.13-37 업데이트 내용",
+    "새로운 Windows x64 최신 가상 디스플레이 드라이버 CrossDeckVda(IddCx 1.10) 도입: 비-DDC/CI 프라이버시 폴백, 가상 확장 화면, 자동 해상도 맞춤, 헤드리스 호스트 전 영역에서 구형 드라이버를 대체하며 임의 해상도, 60/120/144/240Hz, Windows 11 10-bit HDR10 및 GPU 바인딩 기반 네이티브 DXGI GPU 제로카피·하드웨어 커서·4:4:4를 지원합니다.",
+    "드라이버 수준 복구 보호 및 테스트 모드 없는 자동 설치: GUID별 IOCTL 제어, 핸들 종료 시 0ms 즉시 해제 + 8초 워치독 이중 보호, 20년 고정 서명 인증서와 네이티브 Win32 자동 설치/제거(SHA-1 고정 검증, 테스트 모드 불필요)를 제공하며 x86 및 제한 환경에서는 기존 드라이버로 자동 폴백합니다.",
+    "1.7.13-36 이전 업데이트",
     "Windows 프라이버시 화면을 재설계하고 '모니터 끄기 모드'의 30 FPS 고정을 근본 해결했습니다: DDC/CI 지원 모니터는 토폴로지 변경 없는 하드웨어 전원 차단을 우선 적용(60/120/144+Hz, DXGI 제로카피, 4:4:4, HDR 유지)하며 프로세스 주입 및 영구 디스플레이 DB 쓰기를 제거하고 30fps 톱니 드롭·WGC 중복 복사·BT.709 변환 및 30fps 절벽을 수정했습니다.",
     "macOS 프라이버시 화면을 재설계하고 해제 후 0–1 FPS로 급락하는 버그를 해결했습니다: 기본값을 무토폴로지 하드웨어 소등(백라이트 0 + 하드웨어 LUT 감마 0 + 보호 오버레이 + 크래시 자동 복구)으로 전환하고, ScreenCaptureKit 디스플레이 전환 재사용 멈춤·헬스체크 누락·버퍼 고갈을 수정했습니다.",
     "macOS Retina 전체 화면에서 Windows 1080p 흐림 문제를 해결하고 선명도/배율 옵션을 추가했습니다: Metal이 항상 2× 물리 픽셀에서 9-tap Catmull-Rom, 고차 UV 업샘플링, 흰색/검은색 배경에서도 동작하는 텍스트 샤프닝을 수행하며, NVENC 화질 우선 QP·1초 내 정지 텍스트 수렴 및 VideoToolbox 색공간을 개선하고 실시간 선명도 및 스케일링(맞춤/정수배/1:1) 옵션을 추가했습니다.",
@@ -828,7 +846,10 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-36",
+    "Neuerungen in 1.7.13-37",
+    "Neuer moderner Windows-x64-Virtual-Display-Treiber CrossDeckVda (IddCx 1.10): ersetzt den alten Treiber in allen vier Szenarien (Datenschutz-Fallback, virtuelles erweitertes Display, automatische Auflösung, Headless-Host) mit beliebigen Auflösungen, 60/120/144/240 Hz, Windows-11-10-Bit-HDR10 sowie GPU-Bindung für natives DXGI-GPU-Zero-Copy, Hardware-Cursor und 4:4:4 auf NVIDIA/AMD/Intel.",
+    "Treiberseitiger Absturzschutz und Einrichtung ohne Testmodus: GUID-basierte IOCTL-Steuerung, sofortiges Entfernen bei Handle-Schließung plus 8-s-Watchdog, 20-Jahres-Signaturzertifikat mit SHA-1-Pinning und sauberer Win32-Installation/Deinstallation sowie automatischem Fallback auf x86 oder restriktiven Richtlinien.",
+    "Früher in 1.7.13-36",
     "Windows-Datenschutzbildschirm neu aufgebaut und die 30-FPS-Sperre im Modus „Display ausschalten“ behoben: DDC/CI-fähige Monitore nutzen nun primär eine Hardware-Abschaltung ohne Topologieänderung (60/120/144+ Hz, DXGI-Zero-Copy, 4:4:4 und HDR bleiben erhalten); Prozessinjektion und persistente CCD-Schreibvorgänge entfernt sowie Frame-Pacing-Sägezahn, WGC-Doppelkopien, BT.709-Konvertierung und 30-FPS-Klippe behoben.",
     "macOS-Datenschutzbildschirm neu aufgebaut und den FPS-Einbruch auf 0–1 FPS nach dem Deaktivieren behoben: Standardmäßig wird nun eine Hardware-Abdunklung ohne Topologieänderung (Backlight 0 + Hardware-LUT-Gamma + Overlay + Absturz-Wiederherstellung) genutzt; ScreenCaptureKit-Stream-Neuerstellung, Health-Check und Puffer-Engpässe behoben.",
     "Unschärfe bei Windows 1080p im macOS-Retina-Vollbild behoben und Schärfe-/Skalierungsoptionen ergänzt: Metal rendert stets in 2× physischen Pixeln mit 9-Tap-Catmull-Rom, hochwertigem UV-Upsampling und begrenzter Textschärfung auf weißem/schwarzem Hintergrund; NVENC-QP-Steuerung (<1 s Konvergenz) und VideoToolbox-Farbraum verbessert sowie Live-Optionen für Schärfe und Skalierung (Einpassen / Ganzzahlig / 1:1) hinzugefügt.",
@@ -966,7 +987,10 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.7.13-36",
+    "Nouveautés de la 1.7.13-37",
+    "Nouveau pilote d'affichage virtuel moderne CrossDeckVda (IddCx 1.10) pour Windows x64 : remplace l'ancien pilote dans tous les scénarios (repli confidentialité sans DDC/CI, écran étendu virtuel, adaptation de résolution et hôtes sans écran) avec résolutions dynamiques, 60/120/144/240 Hz, HDR10 10 bits sous Windows 11 et liaison GPU pour restaurer DXGI zéro-copie, curseur matériel et 4:4:4 sur NVIDIA/AMD/Intel.",
+    "Protection matérielle contre les écrans fantômes et déploiement sans mode test : contrôle IOCTL par GUID, détachement instantané à la fermeture du handle + chien de garde 8 s, certificat fixe 20 ans vérifié par SHA-1 avec installation/désinstallation Win32 native et repli automatique sur x86 ou politiques strictes.",
+    "Précédemment dans 1.7.13-36",
     "Refonte de l'écran de confidentialité Windows et suppression du blocage à 30 FPS en mode extinction d'écran : les moniteurs compatibles DDC/CI utilisent désormais une coupure matérielle sans changement de topologie (60/120/144+ Hz, zéro-copie DXGI, 4:4:4 et HDR préservés) ; suppression de l'injection de processus et de l'écriture CCD persistante ; correction du rythme d'images 60→30 FPS, des doubles copies WGC, de la conversion BT.709 et du seuil 30 FPS.",
     "Refonte de l'écran de confidentialité macOS et correction de la chute à 0–1 FPS après désactivation : extinction matérielle sans changement de topologie par défaut (rétroéclairage à 0 + gamma LUT matériel + voile exclu + restauration après plantage) ; correction de la réutilisation de flux ScreenCaptureKit inter-écrans, du contrôle de santé et de la famine de tampons.",
     "Correction du flou Windows 1080p en plein écran macOS Retina et ajout d'options de netteté et mise à l'échelle : Metal rend toujours en pixels physiques 2× avec Catmull-Rom 9-tap, suréchantillonnage UV avancé et accentuation de texte bornée efficace sur fond blanc/noir ; amélioration du contrôle QP NVENC (convergence <1 s) et de la colorimétrie VideoToolbox ; ajout des réglages en direct de netteté et d'échelle (Ajuster / Entier / 1:1).",
@@ -1104,7 +1128,10 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-36",
+    "Novedades de la versión 1.7.13-37",
+    "Nuevo controlador moderno de pantalla virtual CrossDeckVda (IddCx 1.10) para Windows x64: reemplaza al controlador anterior en los cuatro escenarios (respaldo de privacidad sin DDC/CI, pantalla extendida virtual, resolución automática y equipos sin monitor), ofreciendo resoluciones dinámicas, 60/120/144/240 Hz, HDR10 de 10 bits en Windows 11 y enlace de GPU para DXGI zero-copy nativo, cursor por hardware y 4:4:4 en NVIDIA/AMD/Intel.",
+    "Protección contra bloqueos e instalación sin modo de prueba: IOCTL por GUID, desconexión instantánea al cerrar el controlador + watchdog de 8 s, certificado fijo de 20 años con verificación SHA-1 e instalación/desinstalación Win32 nativa, con respaldo automático en x86 o políticas restrictivas.",
+    "Anteriormente en 1.7.13-36",
     "Rediseño de la pantalla de privacidad en Windows y solución definitiva al bloqueo en 30 FPS en modo apagar monitor: los monitores externos con DDC/CI ahora usan apagado físico sin cambios de topología (manteniendo 60/120/144+ Hz, DXGI zero-copy, 4:4:4 y HDR); se eliminó la inyección de procesos y la escritura persistente CCD, corrigiendo los saltos 60→30 FPS, copias dobles WGC, conversión BT.709 y caída a 30 FPS.",
     "Rediseño de la pantalla de privacidad en macOS y solución a la caída a 0–1 FPS al desactivarla: ahora usa apagado por hardware sin cambios de topología por defecto (retroiluminación a 0 + LUT Gamma a 0 + capa excluida + guardián ante fallos); se corrigieron bloqueos de ScreenCaptureKit al cambiar de pantalla, comprobaciones ciegas y falta de búferes.",
     "Solución a la borrosidad de Windows 1080p en pantalla completa macOS Retina y nuevos controles de nitidez y escala: Metal renderiza siempre a 2× píxeles físicos con Catmull-Rom de 9 puntos, sobremuestreo UV avanzado y nitidez de texto acotada en fondos blancos/negros; mejora de QP en NVENC (convergencia <1 s) y colorimetría VideoToolbox; nuevos ajustes en vivo de nitidez y escalado (Ajustar / Entero / 1:1).",
@@ -1242,7 +1269,10 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-36",
+    "Novidades da versão 1.7.13-37",
+    "Novo driver moderno de monitor virtual CrossDeckVda (IddCx 1.10) para Windows x64: substitui o driver legado nos quatro cenários (fallback de privacidade sem DDC/CI, tela estendida virtual, resolução automática e hosts sem monitor), liberando resoluções dinâmicas, 60/120/144/240 Hz, HDR10 10-bit no Windows 11 e vínculo à GPU para DXGI GPU zero-copy nativo, cursor por hardware e 4:4:4 em NVIDIA/AMD/Intel.",
+    "Proteção em nível de driver e instalação sem Modo de Teste: controle IOCTL por GUID, remoção instantânea ao fechar o handle + watchdog de 8 s, certificado fixo de 20 anos com verificação SHA-1 e instalação/remoção Win32 nativa, com fallback transparente para x86 ou políticas restritas.",
+    "Anteriormente na versão 1.7.13-36",
     "Tela de privacidade do Windows reformulada e trava de 30 FPS no modo desligar monitor eliminada: monitores com DDC/CI agora usam desligamento físico sem alterar a topologia (preservando 60/120/144+ Hz, DXGI zero-copy, 4:4:4 e HDR); removida injeção de processos e escrita persistente no banco CCD, além de corrigir quedas 60→30 FPS, cópias duplas no WGC, conversão BT.709 e queda abrupta de 30 FPS.",
     "Tela de privacidade do macOS reformulada e queda para 0–1 FPS após desativar corrigida: o padrão agora usa apagamento por hardware sem mudança de topologia (luz de fundo zerada + LUT Gamma zerado + sobreposição excluída + guarda de recuperação); corrigidas travas do ScreenCaptureKit ao trocar de monitor, falhas no monitoramento e escassez de buffers.",
     "Desfoque de Windows 1080p em tela cheia no macOS Retina resolvido com novos controles de nitidez e escala: o Metal renderiza sempre em 2× pixels físicos com Catmull-Rom 9-tap, upsampling UV avançado e nitidez de texto limitada em fundos brancos/pretos; controle de QP NVENC otimizado (<1 s) e colorimetria VideoToolbox corrigida; adicionadas opções em tempo real de nitidez e escala (Ajustar / Inteiro / 1:1).",
@@ -1380,7 +1410,10 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-36 sürümündeki yenilikler",
+    "1.7.13-37 sürümündeki yenilikler",
+    "Yeni Windows x64 modern sanal ekran sürücüsü CrossDeckVda (IddCx 1.10): DDC/CI olmayan gizlilik ekranı, sanal genişletilmiş ekran, otomatik çözünürlük ve ekransız ana bilgisayar dahil tüm senaryolarda eski sürücünün yerini alır; esnek çözünürlük, 60/120/144/240 Hz, Windows 11 10-bit HDR10 ve GPU bağlamasıyla NVIDIA/AMD/Intel üzerinde doğal DXGI sıfır kopya, donanım imleci ve 4:4:4 sağlar.",
+    "Sürücü düzeyinde koruma ve Test Modu gerektirmeyen kurulum: GUID tabanlı IOCTL denetimi, tutamaç kapanışında anında kaldırma + 8 sn watchdog, SHA-1 doğrulamalı 20 yıllık sabit sertifika ve yerel Win32 sessiz kurulum/kaldırma; x86 veya kısıtlı ortamlarda eski sürücüye sorunsuz geri döner.",
+    "1.7.13-36 önceki değişiklikler",
     "Windows Gizlilik Ekranı yeniden tasarlandı ve Ekranı Kapat modundaki 30 FPS kilidi kökten çözüldü: DDC/CI destekli monitörler artık topoloji değiştirmeden donanım güç kapatmasını önceliklendiriyor (60/120/144+ Hz, DXGI sıfır kopya, 4:4:4 ve HDR korunur); işlem enjeksiyonu ve kalıcı CCD kaydı kaldırıldı; 60→30 FPS ritim düşüşü, WGC çift kopya, BT.709 dönüşümü ve 30 FPS eşiği düzeltildi.",
     "macOS Gizlilik Ekranı yeniden tasarlandı ve kapattıktan sonra 0–1 FPS düşüşü giderildi: varsayılan olarak topoloji değiştirmeyen donanım karartma (arka ışık 0 + donanım LUT Gamma 0 + gizlilik katmanı + çökme kurtarma) kullanılır; ScreenCaptureKit ekran değişimi donması, sağlık denetimi körlüğü ve tampon yetersizliği düzeltildi.",
     "macOS Retina tam ekranda Windows 1080p bulanıklığı giderildi ve keskinleştirme/ölçekleme ayarları eklendi: Metal her zaman 2× fiziksel pikselde 9-tap Catmull-Rom, yüksek kaliteli UV yükseltme ve beyaz/siyah arka planlarda çalışan sınırlı metin keskinleştirme uygular; NVENC QP kontrolü (<1 sn netleşme) ve VideoToolbox renk doğruluğu iyileştirildi; canlı keskinleştirme ve ölçekleme (Sığdır / Tam Sayı / 1:1) seçenekleri eklendi.",
@@ -1518,7 +1551,10 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-36",
+    "מה חדש בגרסה 1.7.13-37",
+    "מנהל תצוגה וירטואלית מודרני חדש CrossDeckVda (IddCx 1.10) ל-Windows x64: מחליף את המנהל הישן בכל ארבעת המצבים (גיבוי פרטיות ללא DDC/CI, צג מורחב וירטואלי, התאמת רזולוציה ושרת ללא מסך), עם רזולוציות חופשיות, 60/120/144/240 Hz, תמיכת HDR10 10-bit ב-Windows 11 ושיוך GPU להחזרת DXGI zero-copy, סמן חומרה ו-4:4:4.",
+    "הגנה ברמת מנהל ההתקן והתקנה ללא מצב בדיקה: שליטת IOCTL לפי GUID, ניתוק מיידי בסגירת מזהה + מנגנון השגחה של 8 שניות, אישור חתימה קבוע ל-20 שנה עם אימות SHA-1 והתקנה/הסרה שקטה מובנית ב-Win32, עם חזרה אוטומטית ב-x86 או במדיניות מחמירה.",
+    "קודם בגרסה 1.7.13-36",
     "מסך הפרטיות ב-Windows נבנה מחדש ונפתרה נעילת 30 FPS במצב כיבוי מסך: צגים התומכים ב-DDC/CI משתמשים כעת בכיבוי חומרתי ללא שינוי טופולוגיה (שמירה על 60/120/144+ Hz, DXGI zero-copy, 4:4:4 ו-HDR); הוסרו הזרקת תהליכים וכתיבה קבועה ל-CCD, ותוקנו נפילות 60→30 FPS, העתקות כפולות ב-WGC, המרת BT.709 ומדרגת 30 FPS.",
     "מסך הפרטיות ב-macOS נבנה מחדש ותוקנה צניחה ל-0–1 FPS לאחר הכיבוי: ברירת המחדל עברה להחשכת חומרה ללא שינוי טופולוגיה (איפוס תאורה אחורית + איפוס LUT Gamma + שכבת מיסוך + מנגנון שחזור אוטומטי); תוקנו קיפאון ScreenCaptureKit בהחלפת מסך, בדיקת תקינות עיוורת ומחסור בחוצצים.",
     "טשטוש Windows 1080p במסך מלא ב-macOS Retina נפתר ונוספו בקרות חדות וקנה מידה: Metal מרנדר תמיד ב-2× פיקסלים פיזיים עם 9-tap Catmull-Rom, העלאת דגימת UV איכותית וחידוד טקסט מוגבל הפועל גם על רקע לבן/שחור; שופרו בקרת QP ב-NVENC (<1 שניה) וצבעוניות VideoToolbox; נוספו הגדרות חיות לחדות ולקנה מידה (התאמה / כפולה שלמה / 1:1).",
@@ -1656,7 +1692,10 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-36",
+    "Có gì mới trong phiên bản 1.7.13-37",
+    "Trình điều khiển màn hình ảo hiện đại mới CrossDeckVda (IddCx 1.10) cho Windows x64: thay thế hoàn toàn trình điều khiển cũ ở cả 4 chế độ (dự phòng màn hình riêng tư không DDC/CI, màn hình mở rộng ảo, tự khớp độ phân giải và máy không màn hình), hỗ trợ độ phân giải tùy ý, 60/120/144/240 Hz, HDR10 10-bit trên Windows 11 và gắn GPU để khôi phục DXGI GPU zero-copy, con trỏ phần cứng và 4:4:4 trên NVIDIA/AMD/Intel.",
+    "Bảo vệ chống treo màn hình ở tầng driver và cài đặt không cần Test Mode: điều khiển IOCTL theo GUID riêng, tự gỡ tức thì 0ms khi đóng handle + watchdog 8 giây, chứng chỉ ký số cố định 20 năm xác thực SHA-1 cùng bộ cài/gỡ Win32 gốc tự động dọn sạch, và tự dự phòng về trình điều khiển cũ trên x86 hoặc chính sách doanh nghiệp hạn chế.",
+    "Trước đó trong bản 1.7.13-36",
     "Thiết kế lại Màn hình riêng tư Windows và khắc phục triệt để lỗi khóa 30 FPS ở chế độ Tắt màn hình: màn hình ngoài hỗ trợ DDC/CI ưu tiên tắt nguồn phần cứng không đổi cấu trúc hiển thị (giữ nguyên 60/120/144+ Hz, DXGI zero-copy, 4:4:4 và HDR); gỡ bỏ tiêm tiến trình và ghi cố định CSDL hiển thị; sửa lỗi rớt nhịp 60→30 FPS, sao chép kép WGC, chuyển đổi BT.709 và ngưỡng rơi 30 FPS.",
     "Thiết kế lại Màn hình riêng tư macOS và khắc phục lỗi tụt còn 0–1 FPS sau khi tắt: mặc định chuyển sang tắt màn hình phần cứng không đổi cấu trúc (tắt đèn nền + đưa LUT Gamma về 0 + lớp phủ bảo vệ + tiến trình tự phục hồi khi sập); sửa lỗi treo ScreenCaptureKit khi chuyển màn hình, kiểm tra trạng thái bỏ sót và cạn bộ đệm.",
     "Khắc phục lỗi mờ hình Windows 1080p toàn màn hình trên macOS Retina và thêm tùy chọn làm nét/tỷ lệ: Metal luôn kết xuất đủ 2× điểm ảnh vật lý với Catmull-Rom 9 điểm, nâng mẫu sắc độ UV chất lượng cao và làm nét chữ có giới hạn hoạt động trên nền trắng/đen; tối ưu QP NVENC (hội tụ văn bản <1 giây) và màu VideoToolbox; thêm tùy chọn trực tiếp cho Độ nét và Tỷ lệ hiển thị (Vừa khít / Số nguyên / 1:1).",
