@@ -340,7 +340,8 @@ IDDCX_MONITOR_MODE2 CreateIddCxMonitorMode2(
   IDDCX_MONITOR_MODE2 mode = {};
   mode.Size = sizeof(mode);
   mode.Origin = origin;
-  mode.BitsPerComponent.Rgb = g_sdrBits | g_hdrBits;
+  mode.BitsPerComponent.Rgb = static_cast<IDDCX_BITS_PER_COMPONENT>(
+      static_cast<UINT>(g_sdrBits) | static_cast<UINT>(g_hdrBits));
   FillSignalInfo(mode.MonitorVideoSignalInfo, width, height, vsync, true);
   return mode;
 }
@@ -356,7 +357,8 @@ IDDCX_TARGET_MODE CreateIddCxTargetMode(DWORD width, DWORD height, DWORD vsync) 
 IDDCX_TARGET_MODE2 CreateIddCxTargetMode2(DWORD width, DWORD height, DWORD vsync) {
   IDDCX_TARGET_MODE2 mode = {};
   mode.Size = sizeof(mode);
-  mode.BitsPerComponent.Rgb = g_sdrBits | g_hdrBits;
+  mode.BitsPerComponent.Rgb = static_cast<IDDCX_BITS_PER_COMPONENT>(
+      static_cast<UINT>(g_sdrBits) | static_cast<UINT>(g_hdrBits));
   FillSignalInfo(mode.TargetVideoSignalInfo.targetVideoSignalInfo, width, height,
                  vsync, false);
   return mode;
@@ -748,11 +750,13 @@ void SwapChainProcessor::RunCore() {
       IDARG_IN_RELEASEANDACQUIREBUFFER2 bufferInArgs = {};
       bufferInArgs.Size = sizeof(bufferInArgs);
       IDARG_OUT_RELEASEANDACQUIREBUFFER2 buffer = {};
+      buffer.MetaData.Size = sizeof(buffer.MetaData);
       hr = IddCxSwapChainReleaseAndAcquireBuffer2(m_hSwapChain, &bufferInArgs,
                                                   &buffer);
       pSurface = buffer.MetaData.pSurface;
     } else {
       IDARG_OUT_RELEASEANDACQUIREBUFFER buffer = {};
+      buffer.MetaData.Size = sizeof(buffer.MetaData);
       hr = IddCxSwapChainReleaseAndAcquireBuffer(m_hSwapChain, &buffer);
       pSurface = buffer.MetaData.pSurface;
     }
@@ -1104,7 +1108,7 @@ void IndirectDeviceContext::CreateTestMonitor() {
 }  // namespace CrossDeckVda
 
 extern "C" BOOL WINAPI DllMain(_In_ HINSTANCE hInstance,
-                               _In_ UINT dwReason,
+                               _In_ DWORD dwReason,
                                _In_opt_ LPVOID lpReserved) {
   UNREFERENCED_PARAMETER(hInstance);
   UNREFERENCED_PARAMETER(dwReason);
@@ -1193,6 +1197,9 @@ NTSTATUS CrossDeckVdaDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT pDeviceInit) {
   WDF_FILEOBJECT_CONFIG fileConfig;
   WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, WDF_NO_EVENT_CALLBACK,
                              CrossDeckVdaFileClose, WDF_NO_EVENT_CALLBACK);
+  fileConfig.FileObjectClass = static_cast<WDF_FILEOBJECT_CLASS>(
+      static_cast<ULONG>(WdfFileObjectWdfCannotUseFsContexts) |
+      static_cast<ULONG>(WdfFileObjectCanBeOptional));
   WdfDeviceInitSetFileObjectConfig(pDeviceInit, &fileConfig,
                                    WDF_NO_OBJECT_ATTRIBUTES);
 
@@ -1482,7 +1489,6 @@ NTSTATUS CrossDeckVdaMonitorAssignSwapChain(IDDCX_MONITOR MonitorObject,
                                             const IDARG_IN_SETSWAPCHAIN* pInArgs) {
   auto* pWrapper = WdfObjectGet_IndirectMonitorContextWrapper(MonitorObject);
   if (pWrapper == nullptr || pWrapper->pContext == nullptr) {
-    WdfObjectDelete(pInArgs->hSwapChain);
     return STATUS_INVALID_DEVICE_STATE;
   }
 
@@ -1539,8 +1545,9 @@ NTSTATUS CrossDeckVdaAdapterQueryTargetInfo(
   UNREFERENCED_PARAMETER(AdapterObject);
   UNREFERENCED_PARAMETER(pInArgs);
 
-  pOutArgs->TargetCaps =
-      IDDCX_TARGET_CAPS_HIGH_COLOR_SPACE | IDDCX_TARGET_CAPS_WIDE_COLOR_SPACE;
+  pOutArgs->TargetCaps = static_cast<IDDCX_TARGET_CAPS>(
+      static_cast<UINT>(IDDCX_TARGET_CAPS_HIGH_COLOR_SPACE) |
+      static_cast<UINT>(IDDCX_TARGET_CAPS_WIDE_COLOR_SPACE));
   pOutArgs->DitheringSupport.Rgb = CrossDeckVda::g_hdrBits;
   return STATUS_SUCCESS;
 }

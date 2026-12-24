@@ -441,6 +441,8 @@ try {
     "WdfDriverStubUm.lib",
     "iddcxstub.lib",
     "OneCoreUAP.lib",
+    "dxgi.lib",
+    "d3d11.lib",
     "avrt.lib",
     "ntdll.lib"
   )
@@ -603,14 +605,14 @@ try {
   foreach ($name in $expectedFiles) {
     $full = Join-Path $stageDir $name
     if (-not (Test-Path -LiteralPath $full -PathType Leaf) -or (Get-Item -LiteralPath $full).Length -le 0) {
-      throw "Missing or empty deliverable in $stageDir: $name"
+      throw "Missing or empty deliverable in ${stageDir}: $name"
     }
   }
   if ($actualFiles.Count -ne $expectedFiles.Count) {
-    throw "Unexpected extra files in $stageDir: $($actualFiles -join ', ')"
+    throw "Unexpected extra files in ${stageDir}: $($actualFiles -join ', ')"
   }
 
-  Write-Host "CrossDeckVda x64 bundle ready at $stageDir:"
+  Write-Host "CrossDeckVda x64 bundle ready at ${stageDir}:"
   foreach ($name in $expectedFiles) {
     $full = Join-Path $stageDir $name
     $item = Get-Item -LiteralPath $full
