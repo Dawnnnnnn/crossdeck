@@ -1,6 +1,9 @@
 {
   "zh-CN": [
-    "1.7.13-34 更新内容",
+    "1.7.13-35 更新内容",
+    "根治 Windows NVIDIA 隐私屏 2K 场景下帧率锁死 30 FPS 及高带宽自我限帧问题：新增安全 WGC-WARP 60fps 隐私屏采集路径，消除采集不支持 4:4:4 时的伪 4:4:4 膨胀并支持动态色度自洽；移除 GDI 兜底冗余全帧拷贝，同时解耦 QoS 帧率预算与用户画质码率上限并解除无条件 30fps delta_fps 封顶。",
+    "虚拟拓展屏新增枚举本机支持的全部显示分辨率（支持 macOS / Windows / Linux，含 MBP 3456×2234 / 2056×1328 等）：协议与驱动上限扩展至 4096×4096（兼容旧版被控端自动等比收口），为高分屏提供原生点对点分辨率与智能 DPI 缩放联动以消除缩放模糊，并修复 Windows 虚拟屏热切非标分辨率的重插刷新保护。",
+    "1.7.13-34 历史更新",
     "修复开启「自动适配本机分辨率」在锁屏 / PIN 解锁与隐私屏切换窗口期间偶发不生效的问题：被控端新增事件驱动挂起与自动重执行机制，遇安全桌面未激活、隐私屏过渡态或瞬态不可用时自动保留当前会话请求，并在解锁或隐私屏就绪后立即切换至目标分辨率并同步刷新画面几何与关键帧。",
     "同步修复隐私屏隔离屏在断连锁屏时的残留切换状态与旧记住分辨率覆写冲突，并加固主控端容错保护：开启自动适配时不再下发旧记住分辨率且被控端自动清理残留初始任务；主控端新增待处理超时保护防止开关卡死，并支持在远端状态变化或退出隐私屏时自动有限次补发请求。",
     "1.7.13-33 历史更新",
@@ -131,7 +134,10 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-34",
+    "What’s New in 1.7.13-35",
+    "Resolved 30 FPS lock on Windows NVIDIA privacy display at 2K and high-bandwidth self-throttling: added a safe WGC-WARP 60fps privacy-display capture path, eliminated pseudo-4:4:4 bloat when capture does not support 4:4:4 with dynamic chroma resynchronization, removed redundant full-frame copies in GDI fallback, decoupled QoS frame-rate budgeting from the user quality bitrate cap, and removed the unconditional 30fps delta_fps ceiling.",
+    "Virtual Extended Display now enumerates all display resolutions supported by the local screen (macOS / Windows / Linux, including MBP 3456×2234 and 2056×1328): raised protocol and driver limits to 4096×4096 (with automatic aspect-preserving clamping for older hosts), paired native 1:1 pixel resolution with smart DPI scaling on HiDPI screens to eliminate blurry scaling, and fixed Windows virtual display replug protection when hot-switching non-standard resolutions.",
+    "Earlier in 1.7.13-34",
     "Fixed an issue where \"Auto-match local resolution\" occasionally failed to take effect during lock-screen, PIN unlock, or privacy-screen transitions: the host now queues active session requests via an event-driven pending retry mechanism whenever the user desktop is inactive, privacy screen is transitioning, or display switching is transiently unavailable, then immediately applies the target resolution and refreshes display geometry and keyframes once ready.",
     "Fixed lingering privacy-screen display-switch state across disconnect-lock transitions, eliminated conflicts with previously remembered resolutions, and hardened controller resilience: enabling auto-match no longer dispatches or applies stale remembered resolutions, while the controller now adds a pending timeout guard to prevent stuck toggles and automatically performs bounded retries when remote state changes or privacy screen exits.",
     "Earlier in 1.7.13-33",
@@ -262,7 +268,10 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-34 更新內容",
+    "1.7.13-35 更新內容",
+    "根治 Windows NVIDIA 隱私螢幕 2K 場景下幀率鎖死 30 FPS 及高頻寬自我限幀問題：新增安全 WGC-WARP 60fps 隱私螢幕擷取路徑，消除擷取不支援 4:4:4 時的偽 4:4:4 膨脹並支援動態色度自洽；移除 GDI 備援冗餘全幀拷貝，同時解耦 QoS 幀率預算與使用者畫質位元率上限並解除無條件 30fps delta_fps 封頂。",
+    "虛擬延伸螢幕新增列舉本機支援的全部顯示解析度（支援 macOS / Windows / Linux，含 MBP 3456×2234 / 2056×1328 等）：協定與驅動上限擴展至 4096×4096（相容舊版被控端自動等比收口），為高分屏提供原生點對點解析度與智慧 DPI 縮放聯動以消除縮放模糊，並修復 Windows 虛擬螢幕熱切非標解析度的重插重新整理保護。",
+    "1.7.13-34 歷史更新",
     "修復開啟「自動適配本機解析度」在鎖定畫面 / PIN 解鎖與隱私螢幕切換視窗期間偶發不生效的問題：被控端新增事件驅動掛起與自動重執行機制，遇安全桌面未啟用、隱私螢幕過渡態或瞬態不可用時自動保留目前工作階段請求，並在解鎖或隱私螢幕就緒後立即切換至目標解析度並同步重新整理畫面幾何與關鍵影格。",
     "同步修復隱私螢幕隔離屏在斷線鎖定時的殘留切換狀態與舊記住解析度覆寫衝突，並加固主控端容錯保護：開啟自動適配時不再下發舊記住解析度且被控端自動清理殘留初始任務；主控端新增待處理逾時保護防止開關卡死，並支援在遠端狀態變化或退出隱私螢幕時自動有限次補發請求。",
     "1.7.13-33 歷史更新",
@@ -393,7 +402,10 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-34",
+    "Что нового в версии 1.7.13-35",
+    "Устранена блокировка на 30 FPS в 2K с экраном приватности NVIDIA на Windows и самоограничение частоты кадров при высокой пропускной способности: добавлен безопасный путь захвата WGC-WARP 60fps для экрана приватности, устранено раздувание псевдо-4:4:4 при отсутствии поддержки 4:4:4 в захвате с динамической синхронизацией цветности, убрано избыточное полнокадровое копирование в резервном GDI, а бюджет FPS QoS отвязан от пользовательского лимита битрейта со снятием безусловного потолка 30fps для delta_fps.",
+    "Виртуальный расширенный дисплей теперь перечисляет все поддерживаемые локальным экраном разрешения (macOS / Windows / Linux, включая MBP 3456×2234 и 2056×1328): лимит протокола и драйвера увеличен до 4096×4096 (с автоматическим пропорциональным ограничением для старых хостов), для HiDPI-экранов добавлена связка нативного разрешения 1:1 и умного масштабирования DPI для устранения размытия, а также исправлена защита переподключения виртуального дисплея Windows при горячем переключении нестандартных разрешений.",
+    "Ранее в 1.7.13-34",
     "Исправлена проблема, из-за которой функция «Автоподбор локального разрешения» иногда не срабатывала во время блокировки экрана, разблокировки по PIN-коду или переключения экрана конфиденциальности: на стороне хоста добавлен событийный механизм отложенного повторного применения, который сохраняет запрос активной сессии при неактивном рабочем столе или переходном состоянии и сразу применяет целевое разрешение с обновлением геометрии и ключевого кадра после готовности.",
     "Исправлено сохранение устаревшего состояния переключения дисплея при блокировке после отключения в режиме экрана конфиденциальности и устранены конфликты перезаписи ранее запомненным разрешением: при включённом автоподборе старое запомненное разрешение больше не отправляется и не применяется, а на стороне клиента добавлен таймаут ожидания для защиты от зависания переключателя и ограниченный автоповтор при смене состояния хоста или отключении экрана конфиденциальности.",
     "Ранее в 1.7.13-33",
@@ -524,6 +536,9 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-35 の更新内容",
+    "Windows NVIDIA プライバシー画面の 2K 環境で 30 FPS に固定される問題および高帯域時の自己フレームレート制限を根本修正しました。安全な WGC-WARP 60fps プライバシー画面キャプチャ経路を追加し、キャプチャ側が 4:4:4 非対応時の疑似 4:4:4 肥大化を解消して動的クロマ再同期に対応しました。あわせて GDI フォールバック時の冗長な全フレームコピーを排除し、QoS のフレームレート予算と画質ビットレート上限を分離して無条件の 30fps delta_fps 上限を解除しました。",
+    "仮想拡張ディスプレイでローカル画面がサポートする全解像度の列挙に対応しました（macOS / Windows / Linux 対応、MBP の 3456×2234 / 2056×1328 等を含む）。プロトコルおよびドライバーの上限を 4096×4096 に拡張し（旧版ホスト接続時は自動で縦横比を維持して収束）、高解像度画面向けにネイティブ 1:1 解像度とスマート DPI スケーリング連携を提供してぼやけを解消するとともに、Windows 仮想ディスプレイで非標準解像度をホット切替する際の再接続保護を修正しました。",
     "1.7.13-34 の更新内容",
     "ロック画面や PIN ロック解除、プライバシー画面の切り替え中に「ローカル解像度に自動調整」がまれに反映されない不具合を修正しました。ホスト側にイベント駆動の保留・自動再実行機構を追加し、デスクトップ非アクティブや移行中の一時的な未準備状態でもセッションの要求を保持し、準備完了直後に目標解像度へ切り替えてジオメトリとキーフレームを同期更新します。",
     "プライバシー画面の切断ロック時に残留する切り替え状態と、以前に記憶された解像度による上書き競合を修正し、コントローラー側の耐障害性を強化しました。自動調整が有効な場合は旧記憶解像度の送信・適用を抑止し、コントローラー側に保留タイムアウト保護（トグル固着防止）およびリモート状態変化・プライバシー画面解除時の有限回自動再送を追加しました。",
@@ -655,7 +670,10 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-34 업데이트 내용",
+    "1.7.13-35 업데이트 내용",
+    "Windows NVIDIA 프라이버시 화면 2K 환경에서 30 FPS로 고정되는 문제와 고대역폭 환경의 자체 프레임 제한 문제를 근본적으로 해결했습니다. 안전한 WGC-WARP 60fps 프라이버시 화면 캡처 경로를 추가하고, 캡처가 4:4:4를 지원하지 않을 때 발생하는 의사 4:4:4 팽창을 제거하며 동적 크로마 재동기화를 지원합니다. 또한 GDI 폴백의 중복 전체 프레임 복사를 제거하고 QoS 프레임률 예산을 사용자 화질 비트레이트 상한과 분리하여 무조건적인 30fps delta_fps 상한을 해제했습니다.",
+    "가상 확장 디스플레이에서 로컬 화면이 지원하는 모든 해상도 목록을 열거할 수 있습니다(macOS / Windows / Linux 지원, MBP 3456×2234 / 2056×1328 등 포함). 프로토콜 및 드라이버 상한을 4096×4096으로 확장하고(구버전 호스트 연결 시 자동으로 비율을 유지해 축소), 고해상도 화면에 네이티브 1:1 해상도와 스마트 DPI 배율 연동을 제공해 스케일링 흐림을 없앴으며, Windows 가상 디스플레이에서 비표준 해상도 핫스위칭 시 재연결 갱신 보호를 수정했습니다.",
+    "1.7.13-34 이전 업데이트",
     "잠금 화면, PIN 잠금 해제 및 프라이버시 화면 전환 시 「로컬 해상도 자동 맞춤」이 간헐적으로 적용되지 않던 문제를 수정했습니다. 호스트에 이벤트 기반 보류 및 자동 재실행 메커니즘을 추가하여 사용자 데스크톱 비활성화나 전환 과도 상태에서도 현재 세션 요청을 유지하고, 준비가 완료되는 즉시 목표 해상도로 전환하며 화면 지오메트리와 키프레임을 갱신합니다.",
     "프라이버시 화면 연결 해제 잠금 시 남던 전환 잔류 상태와 이전 기억 해상도 덮어쓰기 충돌을 수정하고 컨트롤러 내결함성을 강화했습니다. 자동 맞춤이 켜져 있으면 이전 기억 해상도를 전송·적용하지 않으며, 컨트롤러에 대기 타임아웃 보호를 추가해 토글 멈춤을 방지하고 원격 상태 변화나 프라이버시 화면 종료 시 제한된 횟수로 자동 재전송합니다.",
     "1.7.13-33 이전 업데이트",
@@ -786,7 +804,10 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-34",
+    "Neuerungen in 1.7.13-35",
+    "30-FPS-Sperre auf Windows-NVIDIA-Sichtschutzbildschirmen bei 2K sowie Selbst-Drosselung der Bildrate bei hoher Bandbreite grundlegend behoben: sicherer WGC-WARP-60fps-Erfassungspfad für den Sichtschutz ergänzt, Pseudo-4:4:4-Aufblähung bei fehlender 4:4:4-Erfassungsunterstützung mit dynamischer Chroma-Neusynchronisierung beseitigt, redundante Vollbildkopien im GDI-Fallback entfernt sowie QoS-FPS-Budget vom Benutzer-Bitratenlimit entkoppelt und die unbedingte 30fps-delta_fps-Obergrenze aufgehoben.",
+    "Der virtuelle erweiterte Bildschirm listet nun alle vom lokalen Display unterstützten Auflösungen auf (macOS / Windows / Linux, einschließlich MBP 3456×2234 und 2056×1328): Protokoll- und Treiberlimit auf 4096×4096 erweitert (mit automatischer proportionaler Begrenzung für ältere Hosts), native 1:1-Pixelauflösung mit intelligenter DPI-Skalierung für HiDPI-Bildschirme gegen Skalierungsunschärfe gekoppelt und Neuverbindungs-Schutz beim Hot-Switching nicht standardmäßiger Auflösungen unter Windows behoben.",
+    "Früher in 1.7.13-34",
     "Ein Problem wurde behoben, bei dem „Lokale Auflösung automatisch anpassen“ während Sperrbildschirm-, PIN-Entsperr- oder Sichtschutz-Übergängen gelegentlich nicht griff: Der Host nutzt nun eine ereignisgesteuerte Warteschlange mit automatischer erneuter Ausführung, die aktive Sitzungsanfragen bei inaktivem Desktop oder Übergangszuständen beibehält und die Zielauflösung samt Geometrie- und Keyframe-Aktualisierung sofort nach Bereitschaft anwendet.",
     "Verbliebene Umschaltzustände des Sichtschutz-Displays nach Trennen/Sperren sowie Überschreibungskonflikte durch zuvor gespeicherte Auflösungen wurden behoben und die Fehlertoleranz des Controllers verbessert: Bei aktiver automatischer Anpassung werden keine alten gespeicherten Auflösungen mehr gesendet oder angewendet; zudem schützt ein Pending-Timeout vor hängenbleibenden Schaltern und ermöglicht begrenzte automatische Wiederholungen bei Statusänderungen oder dem Beenden des Sichtschutzes.",
     "Früher in 1.7.13-33",
@@ -917,7 +938,10 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.7.13-34",
+    "Nouveautés de la 1.7.13-35",
+    "Résolution du blocage à 30 FPS en 2K sur l’écran de confidentialité NVIDIA sous Windows et de l’auto-limitation d’images à haut débit : ajout d’un chemin de capture WGC-WARP 60fps sécurisé pour l’écran de confidentialité, suppression du gonflement pseudo-4:4:4 lorsque la capture ne prend pas en charge le 4:4:4 avec resynchronisation dynamique de la chroma, élimination des copies pleines redondantes du repli GDI, découplage du budget FPS QoS du plafond de débit qualité utilisateur et levée du plafond inconditionnel de 30fps sur delta_fps.",
+    "L’écran étendu virtuel énumère désormais toutes les résolutions prises en charge par l’écran local (macOS / Windows / Linux, dont MBP 3456×2234 et 2056×1328) : limite du protocole et du pilote portée à 4096×4096 (avec ajustement proportionnel automatique pour les hôtes plus anciens), couplage de la résolution native 1:1 avec une mise à l’échelle DPI intelligente sur les écrans HiDPI pour éliminer le flou, et correction de la protection de reconnexion lors du changement à chaud de résolutions non standard sous Windows.",
+    "Précédemment dans 1.7.13-34",
     "Correction d’un problème où « Adapter automatiquement à la résolution locale » ne s’appliquait parfois pas lors de l’écran de verrouillage, du déverrouillage par code PIN ou des transitions de l’écran de confidentialité : l’hôte dispose désormais d’une mise en attente pilotée par événements avec réexécution automatique qui conserve la requête de la session active lorsque le bureau est inactif ou en transition, puis applique immédiatement la résolution cible avec actualisation de la géométrie et des images clés dès que le système est prêt.",
     "Correction de l’état résiduel de basculement d’affichage lors du verrouillage à la déconnexion sous écran de confidentialité, suppression des conflits d’écrasement par une ancienne résolution mémorisée et renforcement de la résilience côté contrôleur : lorsque l’adaptation automatique est activée, les anciennes résolutions mémorisées ne sont plus envoyées ni appliquées, et le contrôleur ajoute un délai d’expiration pour éviter le blocage du bouton ainsi que des renvois automatiques bornés lors des changements d’état distants ou de la désactivation de l’écran de confidentialité.",
     "Précédemment dans 1.7.13-33",
@@ -1048,7 +1072,10 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-34",
+    "Novedades de la versión 1.7.13-35",
+    "Se solucionó el bloqueo a 30 FPS en 2K con pantalla de privacidad NVIDIA en Windows y la autolimitación de fotogramas con alto ancho de banda: se añadió una ruta segura de captura WGC-WARP a 60fps para pantalla de privacidad, se eliminó la sobrecarga pseudo-4:4:4 cuando la captura no admite 4:4:4 con resincronización dinámica de croma, se suprimieron copias redundantes de fotograma completo en el respaldo GDI, se desacopló el presupuesto de FPS de QoS del límite de tasa de bits de calidad del usuario y se eliminó el techo incondicional de 30fps en delta_fps.",
+    "La pantalla extendida virtual ahora enumera todas las resoluciones compatibles con la pantalla local (macOS / Windows / Linux, incluidas MBP 3456×2234 y 2056×1328): el límite del protocolo y del controlador se amplió a 4096×4096 (con ajuste proporcional automático para hosts antiguos), se emparejó la resolución nativa 1:1 con escalado DPI inteligente en pantallas HiDPI para eliminar el desenfoque y se corrigió la protección de reconexión al cambiar en caliente resoluciones no estándar en Windows.",
+    "Anteriormente en 1.7.13-34",
     "Se corrigió un problema por el cual «Ajustar automáticamente a la resolución local» a veces no surtía efecto durante el bloqueo de pantalla, el desbloqueo con PIN o las transiciones de la pantalla de privacidad: el equipo remoto incorpora ahora una cola pendiente controlada por eventos con reejecución automática que conserva la solicitud de la sesión activa cuando el escritorio está inactivo o en transición y aplica la resolución objetivo con actualización de geometría y fotograma clave en cuanto está listo.",
     "Se corrigió el estado residual de cambio de pantalla al bloquear tras desconectar con la pantalla de privacidad, se eliminaron los conflictos de sobrescritura con resoluciones recordadas anteriores y se reforzó la tolerancia a fallos del controlador: al activar el ajuste automático ya no se envían ni aplican resoluciones recordadas antiguas, y el controlador añade un tiempo límite de espera para evitar que el interruptor se quede bloqueado junto con reenvíos automáticos acotados ante cambios de estado remoto o al desactivar la pantalla de privacidad.",
     "Anteriormente en 1.7.13-33",
@@ -1179,7 +1206,10 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-34",
+    "Novidades da versão 1.7.13-35",
+    "Resolvido o travamento em 30 FPS em 2K na tela de privacidade NVIDIA no Windows e a autolimitação de quadros em alta largura de banda: adicionado um caminho seguro de captura WGC-WARP a 60fps para tela de privacidade, eliminada a inflação pseudo-4:4:4 quando a captura não suporta 4:4:4 com ressincronização dinâmica de croma, removidas cópias redundantes de quadro inteiro no fallback GDI, desacoplado o orçamento de FPS do QoS do limite de taxa de bits de qualidade do usuário e removido o teto incondicional de 30fps em delta_fps.",
+    "A tela estendida virtual agora lista todas as resoluções suportadas pelo monitor local (macOS / Windows / Linux, incluindo MBP 3456×2234 e 2056×1328): limite do protocolo e do driver ampliado para 4096×4096 (com ajuste proporcional automático para hosts mais antigos), resolução nativa 1:1 combinada com escala DPI inteligente em telas HiDPI para eliminar borrões de escala e correção da proteção de reconexão ao alternar a quente resoluções não padrão no Windows.",
+    "Anteriormente na versão 1.7.13-34",
     "Corrigido um problema em que «Ajustar automaticamente à resolução local» ocasionalmente não tinha efeito durante a tela de bloqueio, desbloqueio por PIN ou transições da tela de privacidade: o host agora usa uma fila pendente orientada a eventos com reexecução automática que preserva a solicitação da sessão ativa quando a área de trabalho está inativa ou em transição e aplica imediatamente a resolução alvo com atualização de geometria e quadro-chave assim que fica pronto.",
     "Corrigido o estado residual de troca de tela ao bloquear na desconexão com a tela de privacidade, eliminados conflitos de sobrescrita por resoluções memorizadas antigas e reforçada a resiliência do controlador: com o ajuste automático ativado, resoluções memorizadas antigas não são mais enviadas nem aplicadas, e o controlador agora conta com tempo limite de pendência para evitar travamento da opção e reenvios automáticos limitados diante de mudanças de estado remoto ou saída da tela de privacidade.",
     "Anteriormente na versão 1.7.13-33",
@@ -1310,7 +1340,10 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-34 sürümündeki yenilikler",
+    "1.7.13-35 sürümündeki yenilikler",
+    "Windows NVIDIA gizlilik ekranında 2K çözünürlükte 30 FPS kilidi ve yüksek bant genişliğinde kendi kendini kare hızı kısıtlama sorunu kökten çözüldü: güvenli WGC-WARP 60fps gizlilik ekranı yakalama yolu eklendi, yakalama 4:4:4 desteklemediğinde oluşan sahte 4:4:4 şişmesi dinamik kroma yeniden senkronizasyonuyla ortadan kaldırıldı, GDI yedek yolundaki gereksiz tam kare kopyaları kaldırıldı, QoS kare hızı bütçesi kullanıcı kalite bit hızı üst sınırından ayrıldı ve koşulsuz 30fps delta_fps tavanı kaldırıldı.",
+    "Sanal Genişletilmiş Ekran artık yerel ekranın desteklediği tüm çözünürlükleri listeliyor (macOS / Windows / Linux, MBP 3456×2234 ve 2056×1328 dâhil): protokol ve sürücü sınırı 4096×4096’ya çıkarıldı (eski ana bilgisayarlar için otomatik oran korumalı sınırlama ile), ölçekleme bulanıklığını gidermek için HiDPI ekranlarda doğal 1:1 piksel çözünürlüğü akıllı DPI ölçeklendirmesiyle eşleştirildi ve Windows sanal ekranında standart dışı çözünürlüklere anlık geçişte yeniden bağlama yenileme koruması düzeltildi.",
+    "1.7.13-34 önceki değişiklikler",
     "Kilit ekranı, PIN ile kilit açma veya gizlilik ekranı geçişleri sırasında «Yerel çözünürlüğe otomatik uyarla» özelliğinin zaman zaman devreye girmemesi sorunu giderildi: Ana bilgisayara olay tabanlı bekletme ve otomatik yeniden yürütme mekanizması eklendi; masaüstü etkin değilken veya geçici geçiş durumundayken etkin oturum isteği korunur ve hazır olunur olunmaz hedef çözünürlük uygulanarak geometri ve anahtar kare yenilenir.",
     "Gizlilik ekranında bağlantı kesilip kilitlenirken kalan eski ekran geçiş durumu ile önceden hatırlanan çözünürlüklerin üzerine yazma çakışması düzeltildi ve denetleyici dayanıklılığı artırıldı: Otomatik uyarlama açıkken eski hatırlanan çözünürlükler artık gönderilmez ve uygulanmaz; denetleyici tarafına anahtarın takılı kalmasını önleyen bekleme zaman aşımı koruması ile uzak durum değişikliğinde veya gizlilik ekranı kapandığında sınırlı otomatik yeniden gönderim eklendi.",
     "1.7.13-33 önceki değişiklikler",
@@ -1441,7 +1474,10 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-34",
+    "מה חדש בגרסה 1.7.13-35",
+    "נפתרה נעילת 30 FPS ב-2K במסך פרטיות של NVIDIA ב-Windows וכן הגבלת קצב הפריימים העצמית ברוחב פס גבוה: נוסף נתיב לכידה בטוח WGC-WARP 60fps למסך פרטיות, בוטלה התנפחות פסאודו-4:4:4 כאשר הלכידה אינה תומכת ב-4:4:4 עם סנכרון כרומה דינמי, הוסרו העתקות פריים מלא מיותרות בגיבוי GDI, תקציב ה-FPS של QoS הופרד ממגבלת קצב הסיביות של איכות המשתמש והוסרה תקרת ה-30fps הבלתי מותנית של delta_fps.",
+    "מסך מורחב וירטואלי מציג כעת את כל הרזולוציות הנתמכות במסך המקומי (macOS / Windows / Linux, כולל MBP 3456×2234 ו-2056×1328): מגבלת הפרוטוקול והדרייבר הורחבה ל-4096×4096 (עם התאמה יחסית אוטומטית למארחים ישנים), במסכי HiDPI שולבה רזולוציה מקורית 1:1 עם התאמת DPI חכמה לביטול טשטוש קנה מידה, ותוקנה הגנת חיבור מחדש בעת מעבר חם לרזולוציות לא תקניות במסך וירטואלי ב-Windows.",
+    "קודם בגרסה 1.7.13-34",
     "תוקנה בעיה שבה «התאמה אוטומטית לרזולוציה המקומית» לא הופעלה לעיתים במהלך מסך נעילה, שחרור באמצעות PIN או מעברי מסך פרטיות: למחשב הנשלט נוסף מנגנון השהיה וביצוע חוזר אוטומטי מבוסס-אירועים השומר את בקשת ההפעלה הפעילה כאשר שולחן העבודה אינו פעיל או במצב מעבר, ומחיל מיידית את רזולוציית היעד עם רענון גאומטריה ומסגרת מפתח ברגע שהמערכת מוכנה.",
     "תוקן מצב החלפת תצוגה שיורי בעת נעילה בניתוק במסך פרטיות, בוטלו התנגשויות דריסה מצד רזולוציות זכורות ישנות וחוזקה העמידות בצד השולט: כאשר התאמה אוטומטית פעילה לא נשלחות או מוחלות עוד רזולוציות זכורות ישנות, ובצד השולט נוספו הגנת פסק-זמן למניעת היתקעות המתג ושליחה חוזרת מוגבלת אוטומטית בעת שינוי מצב מרוחק או כיבוי מסך הפרטיות.",
     "קודם בגרסה 1.7.13-33",
@@ -1572,7 +1608,10 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-34",
+    "Có gì mới trong phiên bản 1.7.13-35",
+    "Khắc phục triệt để lỗi khóa 30 FPS ở độ phân giải 2K trên màn hình riêng tư NVIDIA trên Windows và lỗi tự giới hạn khung hình ở băng thông cao: bổ sung đường dẫn ghi hình WGC-WARP 60fps an toàn cho màn hình riêng tư, loại bỏ phình giả 4:4:4 khi bộ ghi hình không hỗ trợ 4:4:4 kèm đồng bộ sắc độ động, bỏ thao tác sao chép toàn khung dư thừa ở nhánh dự phòng GDI, tách ngân sách khung hình QoS khỏi giới hạn bitrate chất lượng người dùng và gỡ trần 30fps vô điều kiện của delta_fps.",
+    "Màn hình mở rộng ảo nay liệt kê toàn bộ độ phân giải mà màn hình cục bộ hỗ trợ (macOS / Windows / Linux, bao gồm MBP 3456×2234 và 2056×1328): nâng giới hạn giao thức và trình điều khiển lên 4096×4096 (tự động thu gọn giữ nguyên tỷ lệ khi kết nối máy chủ cũ), kết hợp độ phân giải gốc 1:1 với tỷ lệ DPI thông minh trên màn hình HiDPI để xóa mờ khi phóng đại, đồng thời sửa lỗi bảo vệ cắm lại khi chuyển nóng độ phân giải phi tiêu chuẩn trên màn hình ảo Windows.",
+    "Trước đó trong bản 1.7.13-34",
     "Khắc phục sự cố «Tự động khớp độ phân giải cục bộ» thỉnh thoảng không có hiệu lực trong giai đoạn màn hình khóa, mở khóa bằng mã PIN hoặc chuyển đổi màn hình riêng tư: phía máy được điều khiển bổ sung cơ chế tạm giữ và tự động thực thi lại theo sự kiện, lưu giữ yêu cầu của phiên hiện tại khi màn hình người dùng chưa sẵn sàng hoặc đang chuyển trạng thái rồi lập tức chuyển sang độ phân giải mục tiêu và làm mới hình học cùng khung hình chính ngay khi sẵn sàng.",
     "Khắc phục trạng thái chuyển màn hình còn sót lại khi khóa màn hình lúc ngắt kết nối ở chế độ màn hình riêng tư, loại bỏ xung đột ghi đè từ độ phân giải đã ghi nhớ cũ và tăng cường khả năng chống lỗi phía máy điều khiển: khi bật tự động khớp sẽ không còn gửi hoặc áp dụng độ phân giải ghi nhớ cũ, đồng thời phía điều khiển bổ sung bảo vệ hết thời gian chờ để tránh kẹt nút bật/tắt và tự động gửi lại có giới hạn khi trạng thái máy từ xa thay đổi hoặc tắt màn hình riêng tư.",
     "Trước đó trong bản 1.7.13-33",
