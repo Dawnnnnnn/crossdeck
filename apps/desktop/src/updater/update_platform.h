@@ -70,6 +70,116 @@ inline bool HasLinuxGraphicalPolkitEnvironment(
   return false;
 }
 
+namespace detail {
+
+inline void AppendZeroPadded(std::string& out, int value, int width) {
+  int clamped = value < 0 ? 0 : value;
+  int divisor = 1;
+  for (int i = 1; i < width; ++i) divisor *= 10;
+  const int max_value = divisor * 10 - 1;
+  if (clamped > max_value) clamped = max_value;
+  for (int i = 0; i < width; ++i) {
+    const int digit = (clamped / divisor) % 10;
+    out.push_back(static_cast<char>('0' + digit));
+    divisor /= 10;
+  }
+}
+
+inline void AppendSanitizedSingleLine(std::string& out, std::string_view text) {
+  for (char c : text) {
+    if (c == '\r' || c == '\n' || c == '\0') {
+      out.push_back(' ');
+    } else {
+      out.push_back(c);
+    }
+  }
+}
+
+}  // namespace detail
+
+inline bool ShouldRelaunchInteractiveGuiAfterServiceUpdate(
+    bool restart_mode_interactive,
+    bool had_unlocked_interactive_gui_before_stop,
+    bool console_session_locked_now) noexcept {
+  if (console_session_locked_now) return false;
+  return restart_mode_interactive || had_unlocked_interactive_gui_before_stop;
+}
+
+inline bool MatchesNormalizedWindowsExecutablePath(
+    std::wstring_view candidate_normalized,
+    std::wstring_view expected_normalized,
+    std::uint32_t candidate_pid,
+    std::uint32_t self_pid) noexcept {
+  if (candidate_pid == 0 || candidate_pid == self_pid) return false;
+  if (expected_normalized.empty()) return false;
+  return candidate_normalized == expected_normalized;
+}
+
+inline std::string FormatUtcLogTimestamp(int year, int month, int day, int hour,
+                                         int minute, int second,
+                                         int millisecond) {
+  std::string out;
+  out.reserve(25);
+  out.push_back('[');
+  detail::AppendZeroPadded(out, year, 4);
+  out.push_back('-');
+  detail::AppendZeroPadded(out, month, 2);
+  out.push_back('-');
+  detail::AppendZeroPadded(out, day, 2);
+  out.push_back(' ');
+  detail::AppendZeroPadded(out, hour, 2);
+  out.push_back(':');
+  detail::AppendZeroPadded(out, minute, 2);
+  out.push_back(':');
+  detail::AppendZeroPadded(out, second, 2);
+  out.push_back('.');
+  detail::AppendZeroPadded(out, millisecond, 3);
+  out.push_back(']');
+  return out;
+}
+
+inline std::string FormatUtcIso8601Timestamp(int year, int month, int day,
+                                             int hour, int minute, int second,
+                                             int millisecond) {
+  std::string out;
+  out.reserve(24);
+  detail::AppendZeroPadded(out, year, 4);
+  out.push_back('-');
+  detail::AppendZeroPadded(out, month, 2);
+  out.push_back('-');
+  detail::AppendZeroPadded(out, day, 2);
+  out.push_back('T');
+  detail::AppendZeroPadded(out, hour, 2);
+  out.push_back(':');
+  detail::AppendZeroPadded(out, minute, 2);
+  out.push_back(':');
+  detail::AppendZeroPadded(out, second, 2);
+  out.push_back('.');
+  detail::AppendZeroPadded(out, millisecond, 3);
+  out.push_back('Z');
+  return out;
+}
+
+inline std::string FormatUpdaterUtcLogLine(int year, int month, int day,
+                                           int hour, int minute, int second,
+                                           int millisecond, std::uint32_t pid,
+                                           std::string_view level,
+                                           std::string_view stage,
+                                           std::string_view message) {
+  std::string line = FormatUtcLogTimestamp(year, month, day, hour, minute,
+                                           second, millisecond);
+  line += " [";
+  detail::AppendSanitizedSingleLine(line, level);
+  line += "] [pid=";
+  line += std::to_string(pid);
+  line += "] [stage=";
+  detail::AppendSanitizedSingleLine(line, stage);
+  line += "] ";
+  detail::AppendSanitizedSingleLine(line, message);
+  line.push_back('\n');
+  return line;
+}
+
 #ifdef _WIN32
 struct ServiceUpdateIpcStatus {
   bool ok = false;
@@ -91,6 +201,34 @@ bool CancelWindowsServiceUpdate();
 bool AcknowledgeWindowsServiceRestart();
 bool LaunchApplicationInConsoleSession(const fs::path& application,
                                        std::uint32_t preferred_session_id);
+bool HasUnlockedInteractiveApplication(const fs::path& application,
+                                       std::uint32_t* console_session_id = nullptr);
+bool IsTargetInteractiveSessionLocked(std::uint32_t preferred_session_id,
+                                      std::uint32_t* resolved_session_id = nullptr);
+
+void InitializeServiceUpdateLog();
+void LogServiceUpdateEvent(std::string_view level, std::string_view stage,
+                           std::string_view message) noexcept;
+bool WriteLastServiceUpdateResult(const std::string& target_version,
+                                  const std::string& stage,
+                                  const std::string& error,
+                                  int exit_code) noexcept;
+
+class UpdateShutdownSignal {
+ public:
+  explicit UpdateShutdownSignal(const fs::path& application);
+  ~UpdateShutdownSignal();
+  UpdateShutdownSignal(const UpdateShutdownSignal&) = delete;
+  UpdateShutdownSignal& operator=(const UpdateShutdownSignal&) = delete;
+  bool active() const noexcept { return handle_ != -1; }
+
+ private:
+  std::intptr_t handle_ = -1;
+};
+
+bool IsUpdateShutdownSignaled(const fs::path& application) noexcept;
+
+void WaitForApplicationExit(const fs::path& application, bool force_after_grace);
 
 class FileInstallFailure : public std::runtime_error {
  public:
@@ -112,6 +250,8 @@ class ServiceUpgradeIncomplete : public std::runtime_error {
       "the administrator prompt to repair and verify the service:\n" +
       PathUtf8(application.parent_path() / "Repair-CrossDeck-Service.cmd")) {}
 };
+#else
+inline bool IsUpdateShutdownSignaled(const fs::path&) noexcept { return false; }
 #endif
 fs::path ExecutablePath();
 fs::path HelperPath(const fs::path& application);

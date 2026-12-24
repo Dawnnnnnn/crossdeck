@@ -15,6 +15,10 @@
 
 #include "../service/named_pipe_deadline.h"
 
+#define CROSSDESK_PIN_UNLOCK_POLICY_ONLY
+#include "../service/session_helper_main.cpp"
+#undef CROSSDESK_PIN_UNLOCK_POLICY_ONLY
+
 namespace crossdesk::windows_unlock {
 namespace {
 constexpr wchar_t kMapping[] = L"Local\\CrossDeck.Unlock.Handoff.v2";
@@ -462,6 +466,11 @@ std::shared_ptr<HostRequest> Request(const LockedConsole& expected, const std::s
         return;
       }
       if (start_status != "pending" || job_id == 0) {
+        if (crossdesk::pin_unlock_policy::ShouldPromoteClientExpiredToAccepted(
+                start_status, effective_reason, cooldown_ms, ConsoleLocked())) {
+          state->Complete(Outcome::accepted, "", 0);
+          return;
+        }
         state->Complete(Outcome::expired,
                         effective_reason.empty() ? "pin_unlock_unavailable"
                                                  : effective_reason,
@@ -507,6 +516,11 @@ std::shared_ptr<HostRequest> Request(const LockedConsole& expected, const std::s
           state->Complete(Outcome::rejected,
                           detail_reason.empty() ? "pin_rejected" : detail_reason,
                           poll_cooldown);
+          return;
+        }
+        if (crossdesk::pin_unlock_policy::ShouldPromoteClientExpiredToAccepted(
+                status, detail_reason, poll_cooldown, ConsoleLocked())) {
+          state->Complete(Outcome::accepted, "", 0);
           return;
         }
         state->Complete(Outcome::expired,

@@ -637,7 +637,7 @@ inline int ApplyStreamWindowStrings(
   constexpr auto hud_shortcut = "Ctrl+Alt+H";
 #endif
   strings.set_game_hud_label(
-      Text(localization::Literal("游戏状态浮窗", language) + " (" + hud_shortcut + ")"));
+      Text(localization::Literal("全屏状态浮窗", language) + " (" + hud_shortcut + ")"));
   strings.set_game_hud_off(Text(localization::Literal("关", language)));
   strings.set_game_hud_translucent(Text(localization::Literal("半透明", language)));
   strings.set_game_hud_transparent(Text(localization::Literal("全透明", language)));

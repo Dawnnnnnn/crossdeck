@@ -364,25 +364,61 @@ void WriteServiceUpdateStatus(const fs::path& job,
 }
 
 int ServiceUpdate(const ServiceUpdateOptions& options) {
+  if (IsPrivileged()) {
+    InitializeServiceUpdateLog();
+  }
+  const std::string current_version = CurrentUpdateVersion();
+  LogServiceUpdateEvent(
+      "INFO", "start",
+      "ServiceUpdate invoked: current_version=" + current_version +
+          ", mirror=" + std::string(UpdateMirrorToKey(options.mirror)) +
+          ", restart_mode=" +
+          (options.restart_interactive ? "interactive" : "service") +
+          ", restart_session=" + std::to_string(options.restart_session_id) +
+          ", application=" + PathUtf8(options.application));
+
   if (!IsPrivileged() || !OwnedJobDirectory(options.job) ||
       !SupportedInstallation(options.application)) {
+    LogServiceUpdateEvent(
+        "ERROR", "start",
+        "ServiceUpdate rejected invalid privileges, job directory, or installation");
+    if (IsPrivileged()) {
+      WriteLastServiceUpdateResult(
+          "", "start",
+          "Invalid privileges, job directory, or installation", 2);
+    }
     return 2;
   }
 
-  const std::string current_version = CurrentUpdateVersion();
   std::string target_version;
+  std::string active_stage = "start";
   int result = 1;
   bool service_stopped = false;
   bool restore_services = false;
+  bool result_persisted = false;
   fs::path staged_package;
   fs::path partial_package;
 
+  auto persist_final_result = [&](const std::string& stage,
+                                  const std::string& err, int code) {
+    if (result_persisted) return;
+    result_persisted = true;
+    LogServiceUpdateEvent(
+        code == 0 ? "INFO" : "ERROR", stage,
+        "ServiceUpdate final result: exit_code=" + std::to_string(code) +
+            ", target_version=" + target_version +
+            (err.empty() ? std::string() : ", error=" + err));
+    WriteLastServiceUpdateResult(target_version, stage, err, code);
+  };
+
   try {
     auto pinned = PinHelper(ExecutablePath());
+    active_stage = "lock";
     std::unique_ptr<MaintenanceLock> maintenance;
     try {
       maintenance = std::make_unique<MaintenanceLock>(options.application);
     } catch (const std::exception& lock_error) {
+      LogServiceUpdateEvent("WARN", "lock", lock_error.what());
       WriteServiceUpdateStatus(options.job, "failed", 0, current_version, "", 0,
                                "already_running", lock_error.what());
       return 1;
@@ -390,15 +426,23 @@ int ServiceUpdate(const ServiceUpdateOptions& options) {
 
     const std::string platform = PlatformKey(options.application);
     if (platform.empty() || platform.find("portable") != std::string::npos) {
+      const std::string err = "Unsupported Windows platform key";
       WriteServiceUpdateStatus(options.job, "failed", 0, current_version, "", 0,
-                               "unsupported_platform", "Unsupported Windows platform key");
+                               "unsupported_platform", err);
+      persist_final_result("checking", err, 1);
       return 1;
     }
 
+    active_stage = "checking";
+    LogServiceUpdateEvent("INFO", "checking",
+                          "Checking official signed manifest for platform=" +
+                              platform);
     WriteServiceUpdateStatus(options.job, "checking", 0, current_version, "", 0);
     if (fs::exists(options.job / "cancel")) {
+      const std::string err = "Update cancelled before manifest check";
       WriteServiceUpdateStatus(options.job, "failed", 0, current_version, "", 0,
-                               "cancelled", "Update cancelled before manifest check");
+                               "cancelled", err);
+      persist_final_result("cancelled", err, 1);
       return 1;
     }
 
@@ -438,25 +482,33 @@ int ServiceUpdate(const ServiceUpdateOptions& options) {
     const auto checked = FetchOfficialSignedUpdate(
         platform, current_version, {}, options.mirror, std::nullopt, &cancel_flag);
     if (cancel_flag.load()) {
+      const std::string err = "Update cancelled";
       WriteServiceUpdateStatus(options.job, "failed", 0, current_version, "", 0,
-                               "cancelled", "Update cancelled");
+                               "cancelled", err);
+      persist_final_result("cancelled", err, 1);
       return 1;
     }
     if (checked.status == OfficialManifestCheck::Status::UpToDate) {
+      target_version = checked.latest_version;
       WriteServiceUpdateStatus(options.job, "up_to_date", 100, current_version,
                                checked.latest_version, 0);
       WriteText(options.job / "result.json",
                 nlohmann::json{{"success", true}, {"up_to_date", true},
                                {"version", checked.latest_version}}
                     .dump(2));
+      persist_final_result("up_to_date", "", 0);
       return 0;
     }
     if (checked.status != OfficialManifestCheck::Status::UpdateAvailable ||
         !checked.artifact.has_value()) {
-      WriteServiceUpdateStatus(
-          options.job, "failed", 0, current_version, "", 0,
-          checked.error_code.empty() ? "manifest_check_failed" : checked.error_code,
-          checked.error_message);
+      const std::string err_code =
+          checked.error_code.empty() ? "manifest_check_failed"
+                                     : checked.error_code;
+      const std::string err_msg =
+          checked.error_message.empty() ? err_code : checked.error_message;
+      WriteServiceUpdateStatus(options.job, "failed", 0, current_version, "", 0,
+                               err_code, err_msg);
+      persist_final_result("checking", err_msg, 1);
       return 1;
     }
 
@@ -465,6 +517,11 @@ int ServiceUpdate(const ServiceUpdateOptions& options) {
     staged_package = options.job / artifact.filename;
     partial_package = options.job / (artifact.filename + ".partial");
 
+    active_stage = "downloading";
+    LogServiceUpdateEvent("INFO", "downloading",
+                          "Downloading package: target_version=" +
+                              target_version + ", filename=" +
+                              artifact.filename);
     WriteServiceUpdateStatus(options.job, "downloading", 0, current_version, target_version, 0);
     publish_download.store(true);
     DownloadPackage(artifact, partial_package, download_progress, cancel_flag, {},
@@ -472,13 +529,18 @@ int ServiceUpdate(const ServiceUpdateOptions& options) {
     publish_download.store(false);
 
     if (cancel_flag.load()) {
+      const std::string err = "Update cancelled";
       WriteServiceUpdateStatus(options.job, "failed", 0, current_version, target_version, 0,
-                               "cancelled", "Update cancelled");
+                               "cancelled", err);
       std::error_code ignored;
       fs::remove(partial_package, ignored);
+      persist_final_result("cancelled", err, 1);
       return 1;
     }
 
+    active_stage = "verifying";
+    LogServiceUpdateEvent("INFO", "verifying",
+                          "Verifying downloaded package SHA-256");
     WriteServiceUpdateStatus(options.job, "verifying", 100, current_version, target_version, 0);
     VerifyPackage(partial_package, artifact);
     if (!MoveFileExW(partial_package.c_str(), staged_package.c_str(),
@@ -488,10 +550,12 @@ int ServiceUpdate(const ServiceUpdateOptions& options) {
     VerifyPackage(staged_package, artifact);
 
     if (cancel_flag.load() || fs::exists(options.job / "cancel")) {
+      const std::string err = "Update cancelled before install";
       WriteServiceUpdateStatus(options.job, "failed", 0, current_version, target_version, 0,
-                               "cancelled", "Update cancelled before install");
+                               "cancelled", err);
       std::error_code ignored;
       fs::remove(staged_package, ignored);
+      persist_final_result("cancelled", err, 1);
       return 1;
     }
 
@@ -499,16 +563,39 @@ int ServiceUpdate(const ServiceUpdateOptions& options) {
     watcher_stop.store(true);
     if (watcher.joinable()) watcher.join();
 
+    // Probe interactive GUI presence on the active unlocked console BEFORE
+    // publishing `restarting` or signaling shutdown, so we know whether to
+    // restore the user's GUI window after installation completes.
+    std::uint32_t detected_console_session = 0xFFFFFFFFu;
+    const bool had_unlocked_gui = HasUnlockedInteractiveApplication(
+        options.application, &detected_console_session);
+    const std::uint32_t relaunch_session_id =
+        (options.restart_session_id != 0 &&
+         options.restart_session_id != 0xFFFFFFFFu)
+            ? options.restart_session_id
+            : detected_console_session;
+    LogServiceUpdateEvent(
+        "INFO", "restarting",
+        "Pre-shutdown interactive GUI probe: restart_mode_interactive=" +
+            std::string(options.restart_interactive ? "true" : "false") +
+            ", had_unlocked_gui=" + (had_unlocked_gui ? "true" : "false") +
+            ", detected_console_session=" +
+            std::to_string(detected_console_session) +
+            ", relaunch_session_id=" + std::to_string(relaunch_session_id));
+
     // Notify host so it can flush `restarting` to remote controllers before exit.
+    active_stage = "restarting";
     WriteServiceUpdateStatus(options.job, "restarting", 100, current_version,
                              target_version, 30);
     const auto grace_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3500);
     while (std::chrono::steady_clock::now() < grace_deadline) {
       if (fs::exists(options.job / "cancel")) {
+        const std::string err = "Update cancelled before restart";
         WriteServiceUpdateStatus(options.job, "failed", 0, current_version, target_version, 0,
-                                 "cancelled", "Update cancelled before restart");
+                                 "cancelled", err);
         std::error_code ignored;
         fs::remove(staged_package, ignored);
+        persist_final_result("cancelled", err, 1);
         return 1;
       }
       if (fs::exists(options.job / "restart-acked")) break;
@@ -519,7 +606,9 @@ int ServiceUpdate(const ServiceUpdateOptions& options) {
                              target_version, 30);
     service_stopped = true;
     restore_services = true;
-    WaitForApplicationExit(options.application);
+    active_stage = "wait_for_exit";
+    WaitForApplicationExit(options.application, /*force_after_grace=*/true);
+    active_stage = "install_package";
     InstallPackage(staged_package, options.application);
 
     std::error_code ignored;
@@ -527,10 +616,36 @@ int ServiceUpdate(const ServiceUpdateOptions& options) {
     staged_package.clear();
     maintenance.reset();
 
+    active_stage = "completed";
+    result = 0;
+    // Persist the structured result BEFORE starting CrossDeckService so the
+    // service observes it cleanly on startup without racing.
+    persist_final_result("completed", "", 0);
+
     RestoreServices();
     restore_services = false;
-    if (options.restart_interactive) {
-      LaunchApplicationInConsoleSession(options.application, options.restart_session_id);
+
+    std::uint32_t current_session = 0xFFFFFFFFu;
+    const bool locked_now = IsTargetInteractiveSessionLocked(
+        relaunch_session_id, &current_session);
+    if (ShouldRelaunchInteractiveGuiAfterServiceUpdate(
+            options.restart_interactive, had_unlocked_gui, locked_now)) {
+      const bool launched = LaunchApplicationInConsoleSession(
+          options.application, relaunch_session_id);
+      LogServiceUpdateEvent(
+          launched ? "INFO" : "WARN", "relaunch",
+          "Post-install interactive GUI launch: launched=" +
+              std::string(launched ? "true" : "false") +
+              ", target_session=" + std::to_string(current_session) +
+              ", preferred_session=" + std::to_string(relaunch_session_id));
+    } else {
+      LogServiceUpdateEvent(
+          "INFO", "relaunch",
+          "Skipped post-install interactive GUI launch: restart_interactive=" +
+              std::string(options.restart_interactive ? "true" : "false") +
+              ", had_unlocked_gui=" + (had_unlocked_gui ? "true" : "false") +
+              ", locked_now=" + (locked_now ? "true" : "false") +
+              ", session=" + std::to_string(current_session));
     }
 
     WriteServiceUpdateStatus(options.job, "idle", 100, target_version, target_version, 0);
@@ -538,7 +653,6 @@ int ServiceUpdate(const ServiceUpdateOptions& options) {
       WriteText(options.job / "result.json",
                 nlohmann::json{{"success", true}, {"target_version", target_version}}.dump(2));
     } catch (const std::exception&) {}
-    result = 0;
   } catch (const FileInstallFailure& error) {
     std::cerr << error.what() << '\n';
     result = error.exit_code;
@@ -547,12 +661,14 @@ int ServiceUpdate(const ServiceUpdateOptions& options) {
                              result == FileInstallFailure::restore_failed ? "restore_failed"
                                                                           : "install_failed",
                              error.what());
+    persist_final_result(active_stage, error.what(), result);
   } catch (const ServiceUpgradeIncomplete& error) {
     std::cerr << error.what() << '\n';
     result = ServiceUpgradeIncomplete::exit_code;
     restore_services = service_stopped;
     WriteServiceUpdateStatus(options.job, "failed", 0, current_version, target_version, 0,
                              "service_upgrade_incomplete", error.what());
+    persist_final_result(active_stage, error.what(), result);
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     restore_services = service_stopped;
@@ -563,6 +679,7 @@ int ServiceUpdate(const ServiceUpdateOptions& options) {
                                                         : "service_update_failed";
     WriteServiceUpdateStatus(options.job, "failed", 0, current_version, target_version, 0,
                              code, msg);
+    persist_final_result(active_stage, msg, result);
   }
 
   std::error_code ignored;

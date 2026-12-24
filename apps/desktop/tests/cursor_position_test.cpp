@@ -425,6 +425,63 @@ int main() {
     ok &= Expect(!tracker.Active() && snap.phase == Phase::Idle &&
                      !snap.remote_update_only,
                  "Cancel must reset tracker state");
+
+    // Interactive desktop session: repeated host-offline join failures
+    // (closing_=true && join_error_!=nullptr -> OnDisconnected + cleanup)
+    // must advance through progressive backoff attempts 1..6 instead of
+    // stalling at attempt 1, and unchanged version must report VersionUnchanged.
+    Tracker::Target interactive{};
+    interactive.remote_id = "peer-desktop";
+    interactive.password = "desktop-secret";
+    interactive.remember_password = true;
+    interactive.remote_update_only = false;
+    interactive.previous_version = "1.7.13-31";
+    interactive.expected_version = "1.7.13-32";
+    interactive.estimated_restart_seconds = 30;
+
+    auto now = t0;
+    tracker.Begin(interactive, now);
+    now += std::chrono::seconds(1);
+    tracker.OnDisconnected(now);  // Original session closes for host restart.
+    // Initial disconnect delay = clamp(30/5, 4, 8) = 6s.
+    ok &= Expect(!tracker.PollShouldAttempt(now + std::chrono::seconds(5)),
+                 "desktop reconnect must wait for initial disconnect delay");
+    now += std::chrono::seconds(6);
+    ok &= Expect(tracker.PollShouldAttempt(now) &&
+                     tracker.GetSnapshot(now).attempts == 1 &&
+                     tracker.GetSnapshot(now).attempt_in_flight,
+                 "desktop reconnect must start attempt 1 after initial delay");
+
+    const std::array<int, 5> expected_backoffs = {5, 6, 8, 10, 12};
+    for (std::size_t i = 0; i < expected_backoffs.size(); ++i) {
+      // Simulate PollIdJoin result=5 (device offline) -> OnDisconnected + DisconnectSession.
+      now += std::chrono::seconds(1);
+      tracker.OnDisconnected(now);
+      const auto after_fail = tracker.GetSnapshot(now);
+      ok &= Expect(tracker.Active() && !after_fail.attempt_in_flight &&
+                       after_fail.phase == Phase::Reconnecting &&
+                       after_fail.attempts == static_cast<int>(i + 1),
+                   "offline join failure must clear in-flight flag and stay active");
+      ok &= Expect(!tracker.PollShouldAttempt(
+                       now + std::chrono::seconds(expected_backoffs[i] - 1)),
+                   "backoff must not fire early after offline join failure");
+      now += std::chrono::seconds(expected_backoffs[i]);
+      ok &= Expect(tracker.PollShouldAttempt(now) &&
+                       tracker.GetSnapshot(now).attempts ==
+                           static_cast<int>(i + 2) &&
+                       tracker.GetSnapshot(now).attempt_in_flight,
+                   "desktop reconnect must advance to the next backoff attempt");
+    }
+    ok &= Expect(tracker.OnReconnectedWithVersion("1.7.13-31") ==
+                     Phase::VersionUnchanged &&
+                     !tracker.Active(),
+                 "reconnecting to an unchanged host version must report VersionUnchanged");
+    tracker.Begin(interactive, t0);
+    tracker.OnDisconnected(t0 + std::chrono::seconds(1));
+    ok &= Expect(tracker.PollShouldAttempt(t0 + std::chrono::seconds(7)) &&
+                     tracker.OnReconnectedWithVersion("1.7.13-32") ==
+                         Phase::Succeeded,
+                 "reconnecting to the upgraded host version must report Succeeded");
   }
 
   // ExtendedDisplayRuntime pure policy, cursor remapping, reverse input

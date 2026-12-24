@@ -199,7 +199,8 @@ struct LogCollection {
   void AddComponents(const fs::path& root, const std::string& prefix, size_t limit) {
     for (const auto stem : {"crossdesk-wgc", "crossdesk-display-guard",
              "crossdesk-autostart-cli", "crossdesk-service-cli",
-             "service/crossdesk", "session_helper/crossdesk"}) {
+             "crossdesk-updater", "service/crossdesk",
+             "service/crossdesk-updater", "session_helper/crossdesk"}) {
       AddFamily(root, stem, prefix, limit);
     }
   }

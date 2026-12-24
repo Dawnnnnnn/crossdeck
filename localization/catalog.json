@@ -21525,20 +21525,20 @@
       "he": "ממסר (עמית)",
       "vi": "Chuyển tiếp (đối tác)"
     },
-    "游戏状态浮窗": {
-      "zh-Hans": "游戏状态浮窗",
-      "en": "Game HUD overlay",
-      "ru": "Игровой HUD",
-      "zh-Hant": "遊戲狀態浮窗",
-      "ja": "ゲーム HUD 表示",
-      "ko": "게임 상태 HUD",
-      "de": "Spiel-HUD-Overlay",
-      "fr": "HUD de jeu",
-      "es": "HUD de juego",
-      "pt-BR": "HUD de jogo",
-      "tr": "Oyun HUD katmanı",
-      "he": "שכבת HUD למשחק",
-      "vi": "HUD trạng thái game"
+    "全屏状态浮窗": {
+      "zh-Hans": "全屏状态浮窗",
+      "en": "Fullscreen HUD overlay",
+      "ru": "Полноэкранный HUD",
+      "zh-Hant": "全螢幕狀態浮窗",
+      "ja": "全画面 HUD 表示",
+      "ko": "전체 화면 상태 HUD",
+      "de": "Vollbild-HUD-Overlay",
+      "fr": "HUD plein écran",
+      "es": "HUD en pantalla completa",
+      "pt-BR": "HUD em tela cheia",
+      "tr": "Tam ekran HUD katmanı",
+      "he": "שכבת HUD במסך מלא",
+      "vi": "HUD toàn màn hình"
     },
     "关": {
       "zh-Hans": "关",
@@ -27277,7 +27277,7 @@
       "TCP 中继",
       "TLS 中继",
       "中继 (对端)",
-      "游戏状态浮窗",
+      "全屏状态浮窗",
       "关",
       "半透明",
       "全透明",

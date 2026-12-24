@@ -11,18 +11,40 @@
 #include <sddl.h>
 #include <aclapi.h>
 #include <tlhelp32.h>
+#include <wtsapi32.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cwctype>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 namespace crossdesk::updater {
 namespace {
 bool service_was_running = false;
+constexpr std::uint64_t kMaxUpdaterLogBytes = 2ULL * 1024 * 1024;
+std::mutex g_updater_log_mutex;
+bool g_updater_log_enabled = false;
+fs::path g_updater_log_path;
 
 std::wstring Wide(const std::string& text) { return fs::u8path(text).wstring(); }
+
+std::string WideToUtf8(std::wstring_view text) {
+  if (text.empty()) return {};
+  const int needed = WideCharToMultiByte(
+      CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0,
+      nullptr, nullptr);
+  if (needed <= 0) return {};
+  std::string out(static_cast<std::size_t>(needed), '\0');
+  const int written = WideCharToMultiByte(
+      CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(),
+      needed, nullptr, nullptr);
+  if (written <= 0) return {};
+  out.resize(static_cast<std::size_t>(written));
+  return out;
+}
 
 std::wstring Quote(const std::wstring& value) {
   std::wstring result = L"\"";
@@ -47,13 +69,330 @@ std::wstring Arguments(const std::vector<std::string>& args) {
 }
 
 std::wstring Normalized(const fs::path& path) {
-  auto value = fs::weakly_canonical(path).wstring();
+  std::error_code ec;
+  const fs::path canonical = fs::weakly_canonical(path, ec);
+  auto value = (ec ? path.lexically_normal() : canonical).wstring();
   std::transform(value.begin(), value.end(), value.begin(), towlower);
   return value;
 }
 
 std::wstring LockName(const fs::path& app) {
   return L"Global\\CrossDeckUpdate-" + Wide(Sha256(fs::path(Normalized(app)).u8string()));
+}
+
+std::wstring ShutdownEventName(const fs::path& app) {
+  return L"Global\\CrossDeckUpdateShutdown-" +
+         Wide(Sha256(fs::path(Normalized(app)).u8string()));
+}
+
+fs::path GetKnownFolderPath(REFKNOWNFOLDERID id) {
+  PWSTR base = nullptr;
+  if (FAILED(SHGetKnownFolderPath(id, 0, nullptr, &base)) || !base) return {};
+  fs::path result(base);
+  CoTaskMemFree(base);
+  return result;
+}
+
+bool HasReparsePoint(const fs::path& path) {
+  const DWORD attrs = GetFileAttributesW(path.c_str());
+  return attrs != INVALID_FILE_ATTRIBUTES &&
+         (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+bool IsSafeExistingDirectory(const fs::path& path) {
+  const DWORD attrs = GetFileAttributesW(path.c_str());
+  return attrs != INVALID_FILE_ATTRIBUTES &&
+         (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+         (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+}
+
+bool EnsureDirectoryChainNoReparse(const fs::path& base,
+                                   const std::vector<const wchar_t*>& segments) {
+  if (base.empty() || !IsSafeExistingDirectory(base)) return false;
+  fs::path current = base;
+  for (const wchar_t* segment : segments) {
+    current /= segment;
+    const DWORD attrs = GetFileAttributesW(current.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+      if (!CreateDirectoryW(current.c_str(), nullptr) &&
+          GetLastError() != ERROR_ALREADY_EXISTS) {
+        return false;
+      }
+      if (!IsSafeExistingDirectory(current)) return false;
+    } else if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+               (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fs::path EnsureProtectedProgramDataRoot() {
+  const fs::path program_data = GetKnownFolderPath(FOLDERID_ProgramData);
+  if (program_data.empty() || !IsSafeExistingDirectory(program_data)) return {};
+  const fs::path target_dir = program_data / L"CrossDeck";
+  const DWORD attrs = GetFileAttributesW(target_dir.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    constexpr wchar_t kProtectedDirSddl[] =
+        L"O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            kProtectedDirSddl, SDDL_REVISION_1, &descriptor, nullptr)) {
+      return {};
+    }
+    SECURITY_ATTRIBUTES sa{sizeof(sa), descriptor, FALSE};
+    const BOOL created = CreateDirectoryW(target_dir.c_str(), &sa);
+    const DWORD err = created ? ERROR_SUCCESS : GetLastError();
+    LocalFree(descriptor);
+    if (!created && err != ERROR_ALREADY_EXISTS) return {};
+  }
+  if (!IsSafeExistingDirectory(target_dir) || !OwnedJobDirectory(target_dir)) {
+    return {};
+  }
+  return target_dir;
+}
+
+bool ProbeWritableRegularLogFile(const fs::path& path) {
+  if (path.empty() || HasReparsePoint(path)) return false;
+  HANDLE handle = CreateFileW(
+      path.c_str(), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return false;
+  BY_HANDLE_FILE_INFORMATION info{};
+  const bool safe =
+      GetFileInformationByHandle(handle, &info) != FALSE &&
+      (info.dwFileAttributes &
+       (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0;
+  CloseHandle(handle);
+  return safe;
+}
+
+fs::path ResolveUpdaterLogPathLocked() {
+  // Primary: same log directory as service/crossdesk.log under PathManager
+  // (FOLDERID_LocalAppData / CrossDeck / logs / service), which is collected
+  // automatically by diagnostic_export.cpp via host_components.
+  const fs::path local_app_data = GetKnownFolderPath(FOLDERID_LocalAppData);
+  if (!local_app_data.empty() &&
+      EnsureDirectoryChainNoReparse(local_app_data,
+                                    {L"CrossDeck", L"logs", L"service"})) {
+    const fs::path primary =
+        local_app_data / L"CrossDeck" / L"logs" / L"service" /
+        L"crossdesk-updater.log";
+    if (ProbeWritableRegularLogFile(primary)) return primary;
+  }
+
+  // Fallback: ProgramData\CrossDeck\logs\service\crossdesk-updater.log
+  const fs::path program_data_root = EnsureProtectedProgramDataRoot();
+  if (!program_data_root.empty() &&
+      EnsureDirectoryChainNoReparse(program_data_root, {L"logs", L"service"})) {
+    const fs::path fallback =
+        program_data_root / L"logs" / L"service" / L"crossdesk-updater.log";
+    if (ProbeWritableRegularLogFile(fallback)) return fallback;
+  }
+  return {};
+}
+
+void RotateUpdaterLogFiles(const fs::path& log_path) {
+  const fs::path dir = log_path.parent_path();
+  const fs::path oldest = dir / L"crossdesk-updater.3.log";
+  if (!HasReparsePoint(oldest)) {
+    DeleteFileW(oldest.c_str());
+  }
+  for (int index = 2; index >= 1; --index) {
+    const fs::path src =
+        dir / (L"crossdesk-updater." + std::to_wstring(index) + L".log");
+    const fs::path dst =
+        dir / (L"crossdesk-updater." + std::to_wstring(index + 1) + L".log");
+    const DWORD src_attrs = GetFileAttributesW(src.c_str());
+    if (src_attrs != INVALID_FILE_ATTRIBUTES &&
+        (src_attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0 &&
+        !HasReparsePoint(dst)) {
+      MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+  }
+  const fs::path first_rotated = dir / L"crossdesk-updater.1.log";
+  if (!HasReparsePoint(log_path) && !HasReparsePoint(first_rotated)) {
+    MoveFileExW(log_path.c_str(), first_rotated.c_str(),
+                MOVEFILE_REPLACE_EXISTING);
+  }
+}
+
+bool AppendUpdaterLogLineToFile(const fs::path& path, const std::string& line) {
+  if (path.empty() || HasReparsePoint(path)) return false;
+  auto open_safe = [&](HANDLE* out_handle) -> bool {
+    *out_handle = CreateFileW(
+        path.c_str(), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (*out_handle == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(*out_handle, &info) ||
+        (info.dwFileAttributes &
+         (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+      CloseHandle(*out_handle);
+      *out_handle = INVALID_HANDLE_VALUE;
+      return false;
+    }
+    return true;
+  };
+
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  if (!open_safe(&handle)) return false;
+  LARGE_INTEGER file_size{};
+  if (GetFileSizeEx(handle, &file_size) &&
+      file_size.QuadPart >= static_cast<LONGLONG>(kMaxUpdaterLogBytes)) {
+    CloseHandle(handle);
+    handle = INVALID_HANDLE_VALUE;
+    RotateUpdaterLogFiles(path);
+    if (!open_safe(&handle)) return false;
+  }
+
+  bool ok = true;
+  std::size_t offset = 0;
+  while (offset < line.size()) {
+    const std::size_t remaining = line.size() - offset;
+    const DWORD chunk =
+        remaining > 65536u ? 65536u : static_cast<DWORD>(remaining);
+    DWORD written = 0;
+    if (!WriteFile(handle, line.data() + offset, chunk, &written, nullptr) ||
+        written == 0) {
+      ok = false;
+      break;
+    }
+    offset += written;
+  }
+  CloseHandle(handle);
+  return ok;
+}
+
+bool QuerySessionLockStateDynamic(DWORD session_id, bool* locked_out) {
+  if (!locked_out || session_id == 0xFFFFFFFF || session_id == 0) return false;
+  *locked_out = false;
+
+  HMODULE wts_mod = LoadLibraryExW(L"wtsapi32.dll", nullptr,
+                                   LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!wts_mod) return false;
+
+  using WtsQuerySessionInfoFn =
+      BOOL(WINAPI*)(HANDLE, DWORD, WTS_INFO_CLASS, LPWSTR*, DWORD*);
+  using WtsFreeMemoryFn = VOID(WINAPI*)(PVOID);
+
+  const WtsQuerySessionInfoFn query_info =
+      reinterpret_cast<WtsQuerySessionInfoFn>(
+          GetProcAddress(wts_mod, "WTSQuerySessionInformationW"));
+  const WtsFreeMemoryFn free_mem = reinterpret_cast<WtsFreeMemoryFn>(
+      GetProcAddress(wts_mod, "WTSFreeMemory"));
+
+  bool success = false;
+  if (query_info && free_mem) {
+    PWTSINFOEXW session_info = nullptr;
+    DWORD bytes = 0;
+    if (query_info(WTS_CURRENT_SERVER_HANDLE, session_id, WTSSessionInfoEx,
+                   reinterpret_cast<LPWSTR*>(&session_info), &bytes) &&
+        session_info) {
+      if (bytes >= sizeof(WTSINFOEXW) && session_info->Level == 1) {
+        const LONG flags = session_info->Data.WTSInfoExLevel1.SessionFlags;
+        if (flags == WTS_SESSIONSTATE_LOCK) {
+          *locked_out = true;
+          success = true;
+        } else if (flags == WTS_SESSIONSTATE_UNLOCK) {
+          *locked_out = false;
+          success = true;
+        }
+      }
+      free_mem(session_info);
+    }
+  }
+  FreeLibrary(wts_mod);
+  return success;
+}
+
+bool IsProcessRunningAsLocalSystem(HANDLE process) {
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(process, TOKEN_QUERY, &token) || !token) return false;
+  DWORD bytes = 0;
+  GetTokenInformation(token, TokenUser, nullptr, 0, &bytes);
+  bool is_system = false;
+  if (bytes > 0) {
+    std::vector<unsigned char> buffer(bytes);
+    if (GetTokenInformation(token, TokenUser, buffer.data(), bytes, &bytes)) {
+      const auto* user = reinterpret_cast<const TOKEN_USER*>(buffer.data());
+      if (user && user->User.Sid) {
+        is_system = IsWellKnownSid(user->User.Sid, WinLocalSystemSid) != FALSE;
+      }
+    }
+  }
+  CloseHandle(token);
+  return is_system;
+}
+
+struct MatchedProcessInfo {
+  DWORD pid = 0;
+  std::wstring normalized_path;
+};
+
+struct UnverifiableProcessInfo {
+  DWORD pid = 0;
+  DWORD win32_error = 0;
+};
+
+struct ProcessScanResult {
+  std::vector<MatchedProcessInfo> exact_matches;
+  std::vector<UnverifiableProcessInfo> unverifiable;
+};
+
+ProcessScanResult ScanMatchingApplicationProcesses(const fs::path& application,
+                                                   const std::wstring& expected) {
+  ProcessScanResult result;
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) {
+    throw std::runtime_error("Cannot enumerate application processes");
+  }
+  const DWORD self_pid = GetCurrentProcessId();
+  const std::wstring app_filename = application.filename().wstring();
+  std::vector<wchar_t> image(32768);
+  PROCESSENTRY32W entry{sizeof(entry)};
+  if (Process32FirstW(snapshot, &entry)) {
+    do {
+      if (entry.th32ProcessID == 0 || entry.th32ProcessID == self_pid) continue;
+      if (_wcsicmp(entry.szExeFile, app_filename.c_str()) != 0) continue;
+
+      HANDLE process = OpenProcess(
+          PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE,
+          entry.th32ProcessID);
+      if (!process) {
+        const DWORD open_err = GetLastError();
+        // Toolhelp can retain a zero-thread entry or a PID that already exited.
+        if (open_err != ERROR_INVALID_PARAMETER && entry.cntThreads != 0) {
+          result.unverifiable.push_back({entry.th32ProcessID, open_err});
+        }
+        continue;
+      }
+
+      if (WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
+        DWORD size = static_cast<DWORD>(image.size());
+        if (!QueryFullProcessImageNameW(process, 0, image.data(), &size)) {
+          const DWORD query_err = GetLastError();
+          if (WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
+            result.unverifiable.push_back({entry.th32ProcessID, query_err});
+          }
+        } else {
+          const std::wstring candidate =
+              Normalized(fs::path(std::wstring(image.data(), size)));
+          if (MatchesNormalizedWindowsExecutablePath(
+                  candidate, expected,
+                  static_cast<std::uint32_t>(entry.th32ProcessID),
+                  static_cast<std::uint32_t>(self_pid))) {
+            result.exact_matches.push_back({entry.th32ProcessID, candidate});
+          }
+        }
+      }
+      CloseHandle(process);
+    } while (Process32NextW(snapshot, &entry));
+  }
+  CloseHandle(snapshot);
+  return result;
 }
 
 void StopService() {
@@ -227,54 +566,555 @@ int RunElevated(const fs::path& executable, const fs::path& job) {
   return Run(executable, {"--install", job.u8string()}, true);
 }
 
-void WaitForApplicationExit(const fs::path& application) {
-  StopService();
-  const auto expected = Normalized(application);
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
-  do {
-    bool running = false;
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) throw std::runtime_error("Cannot enumerate application processes");
-    PROCESSENTRY32W entry{sizeof(entry)};
-    if (Process32FirstW(snapshot, &entry)) do {
-      if (_wcsicmp(entry.szExeFile, application.filename().c_str()) != 0) continue;
-      HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
-                                   FALSE, entry.th32ProcessID);
-      if (!process) {
-        // Toolhelp can retain a zero-thread entry after the process exits.
-        if (entry.cntThreads != 0) running = true;
+void InitializeServiceUpdateLog() {
+  std::lock_guard<std::mutex> lock(g_updater_log_mutex);
+  g_updater_log_enabled = true;
+  if (g_updater_log_path.empty()) {
+    g_updater_log_path = ResolveUpdaterLogPathLocked();
+  }
+}
+
+void LogServiceUpdateEvent(std::string_view level, std::string_view stage,
+                           std::string_view message) noexcept {
+  try {
+    std::lock_guard<std::mutex> lock(g_updater_log_mutex);
+    if (!g_updater_log_enabled) return;
+    if (g_updater_log_path.empty()) {
+      g_updater_log_path = ResolveUpdaterLogPathLocked();
+    }
+    if (g_updater_log_path.empty()) return;
+
+    SYSTEMTIME st{};
+    GetSystemTime(&st);
+    const std::string line = FormatUpdaterUtcLogLine(
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+        st.wMilliseconds, static_cast<std::uint32_t>(GetCurrentProcessId()),
+        level, stage, message);
+    if (!AppendUpdaterLogLineToFile(g_updater_log_path, line)) {
+      const fs::path retry_path = ResolveUpdaterLogPathLocked();
+      if (!retry_path.empty() && retry_path != g_updater_log_path &&
+          AppendUpdaterLogLineToFile(retry_path, line)) {
+        g_updater_log_path = retry_path;
+      }
+    }
+  } catch (...) {}
+}
+
+bool WriteLastServiceUpdateResult(const std::string& target_version,
+                                  const std::string& stage,
+                                  const std::string& error,
+                                  int exit_code) noexcept {
+  try {
+    const fs::path target_dir = EnsureProtectedProgramDataRoot();
+    if (target_dir.empty()) {
+      LogServiceUpdateEvent(
+          "WARN", "result-write",
+          "Refused to write last_service_update_result.json: ProgramData\\CrossDeck unavailable or unsafe");
+      return false;
+    }
+
+    const fs::path final_path = target_dir / L"last_service_update_result.json";
+    const fs::path temp_path =
+        target_dir / (L"last_service_update_result.json.tmp." +
+                      std::to_wstring(GetCurrentProcessId()));
+    if (HasReparsePoint(final_path) || HasReparsePoint(temp_path)) {
+      LogServiceUpdateEvent(
+          "WARN", "result-write",
+          "Refused to write last_service_update_result.json: reparse point detected");
+      return false;
+    }
+
+    PSECURITY_DESCRIPTOR file_sd = nullptr;
+    constexpr wchar_t kProtectedFileSddl[] =
+        L"O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            kProtectedFileSddl, SDDL_REVISION_1, &file_sd, nullptr)) {
+      LogServiceUpdateEvent(
+          "WARN", "result-write",
+          "Cannot build file security descriptor, win32_error=" +
+              std::to_string(GetLastError()));
+      return false;
+    }
+    SECURITY_ATTRIBUTES file_sa{sizeof(file_sa), file_sd, FALSE};
+
+    SYSTEMTIME st{};
+    GetSystemTime(&st);
+    const std::string timestamp_utc = FormatUtcIso8601Timestamp(
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+        st.wMilliseconds);
+    const nlohmann::json payload = {
+        {"timestamp_utc", timestamp_utc},
+        {"target_version", target_version},
+        {"stage", stage},
+        {"error", error},
+        {"exit_code", exit_code},
+    };
+    const std::string serialized = payload.dump(2) + "\n";
+
+    HANDLE handle = CreateFileW(
+        temp_path.c_str(), GENERIC_WRITE, 0, &file_sa, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    const DWORD create_err =
+        handle == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    LocalFree(file_sd);
+    if (handle == INVALID_HANDLE_VALUE) {
+      LogServiceUpdateEvent(
+          "WARN", "result-write",
+          "CreateFileW failed for temp result file, win32_error=" +
+              std::to_string(create_err));
+      return false;
+    }
+
+    BY_HANDLE_FILE_INFORMATION file_info{};
+    if (!GetFileInformationByHandle(handle, &file_info) ||
+        (file_info.dwFileAttributes &
+         (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+      CloseHandle(handle);
+      DeleteFileW(temp_path.c_str());
+      LogServiceUpdateEvent("WARN", "result-write",
+                            "Temp result file failed post-open reparse check");
+      return false;
+    }
+
+    bool write_ok = true;
+    std::size_t written_total = 0;
+    while (written_total < serialized.size()) {
+      const std::size_t remaining = serialized.size() - written_total;
+      const DWORD chunk =
+          remaining > 65536u ? 65536u : static_cast<DWORD>(remaining);
+      DWORD written = 0;
+      if (!WriteFile(handle, serialized.data() + written_total, chunk, &written,
+                     nullptr) ||
+          written == 0) {
+        write_ok = false;
+        break;
+      }
+      written_total += written;
+    }
+    if (write_ok) {
+      FlushFileBuffers(handle);
+    }
+    CloseHandle(handle);
+    if (!write_ok) {
+      DeleteFileW(temp_path.c_str());
+      LogServiceUpdateEvent("WARN", "result-write",
+                            "WriteFile failed for temp result file");
+      return false;
+    }
+
+    const DWORD final_attrs = GetFileAttributesW(final_path.c_str());
+    if (final_attrs != INVALID_FILE_ATTRIBUTES &&
+        ((final_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+         (final_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
+      DeleteFileW(temp_path.c_str());
+      LogServiceUpdateEvent(
+          "WARN", "result-write",
+          "Refused to replace unsafe target last_service_update_result.json");
+      return false;
+    }
+
+    if (!MoveFileExW(temp_path.c_str(), final_path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      const DWORD move_err = GetLastError();
+      DeleteFileW(temp_path.c_str());
+      LogServiceUpdateEvent(
+          "WARN", "result-write",
+          "MoveFileExW failed for last_service_update_result.json, win32_error=" +
+              std::to_string(move_err));
+      return false;
+    }
+
+    LogServiceUpdateEvent(
+        "INFO", "result-write",
+        "Persisted last_service_update_result.json (stage=" + stage +
+            ", target_version=" + target_version +
+            ", exit_code=" + std::to_string(exit_code) + ")");
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+UpdateShutdownSignal::UpdateShutdownSignal(const fs::path& application) {
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  // SYSTEM and Builtin Administrators get full control (GA); Authenticated
+  // Users get SYNCHRONIZE (0x00100000) ONLY so non-privileged GUI processes can
+  // wait/poll the signal but can never SetEvent/ResetEvent to trigger cross-session DoS.
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100000;;;AU)", SDDL_REVISION_1,
+          &descriptor, nullptr)) {
+    LogServiceUpdateEvent(
+        "WARN", "signal-shutdown",
+        "Failed to build UpdateShutdownSignal SDDL, win32_error=" +
+            std::to_string(GetLastError()));
+    return;
+  }
+  SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
+  const std::wstring name = ShutdownEventName(application);
+  HANDLE event = CreateEventW(&attributes, TRUE, TRUE, name.c_str());
+  const DWORD err = event ? ERROR_SUCCESS : GetLastError();
+  LocalFree(descriptor);
+  if (!event) {
+    LogServiceUpdateEvent(
+        "WARN", "signal-shutdown",
+        "CreateEventW failed for UpdateShutdownSignal, win32_error=" +
+            std::to_string(err));
+    return;
+  }
+  SetEvent(event);
+  handle_ = reinterpret_cast<std::intptr_t>(event);
+}
+
+UpdateShutdownSignal::~UpdateShutdownSignal() {
+  if (handle_ != -1) {
+    HANDLE event = reinterpret_cast<HANDLE>(handle_);
+    ResetEvent(event);
+    CloseHandle(event);
+    handle_ = -1;
+  }
+}
+
+bool IsUpdateShutdownSignaled(const fs::path& application) noexcept {
+  if (application.empty()) return false;
+  try {
+    const std::wstring name = ShutdownEventName(application);
+    HANDLE event = OpenEventW(SYNCHRONIZE, FALSE, name.c_str());
+    if (!event) return false;
+    const bool signaled = WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
+    CloseHandle(event);
+    return signaled;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool HasUnlockedInteractiveApplication(const fs::path& application,
+                                       std::uint32_t* console_session_id) {
+  const DWORD active_session = WTSGetActiveConsoleSessionId();
+  if (console_session_id) {
+    *console_session_id = static_cast<std::uint32_t>(active_session);
+  }
+  if (active_session == 0xFFFFFFFF || active_session == 0) return false;
+
+  bool locked = true;
+  if (!QuerySessionLockStateDynamic(active_session, &locked) || locked) {
+    return false;
+  }
+
+  const std::wstring expected = Normalized(application);
+  const std::wstring app_filename = application.filename().wstring();
+  const DWORD self_pid = GetCurrentProcessId();
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) return false;
+
+  bool found = false;
+  std::vector<wchar_t> image(32768);
+  PROCESSENTRY32W entry{sizeof(entry)};
+  if (Process32FirstW(snapshot, &entry)) {
+    do {
+      if (entry.th32ProcessID == 0 || entry.th32ProcessID == self_pid) continue;
+      if (_wcsicmp(entry.szExeFile, app_filename.c_str()) != 0) continue;
+
+      DWORD proc_session = 0xFFFFFFFF;
+      if (!ProcessIdToSessionId(entry.th32ProcessID, &proc_session) ||
+          proc_session != active_session) {
         continue;
       }
+
+      HANDLE process = OpenProcess(
+          PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE,
+          entry.th32ProcessID);
+      if (!process) continue;
+
       if (WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
-        wchar_t image[32768];
-        DWORD size = 32768;
-        if (!QueryFullProcessImageNameW(process, 0, image, &size) ||
-            Normalized(fs::path(std::wstring(image, size))) == expected) running = true;
+        DWORD size = static_cast<DWORD>(image.size());
+        if (QueryFullProcessImageNameW(process, 0, image.data(), &size)) {
+          const std::wstring candidate =
+              Normalized(fs::path(std::wstring(image.data(), size)));
+          if (MatchesNormalizedWindowsExecutablePath(
+                  candidate, expected,
+                  static_cast<std::uint32_t>(entry.th32ProcessID),
+                  static_cast<std::uint32_t>(self_pid)) &&
+              !IsProcessRunningAsLocalSystem(process)) {
+            found = true;
+          }
+        }
       }
       CloseHandle(process);
+      if (found) break;
     } while (Process32NextW(snapshot, &entry));
-    CloseHandle(snapshot);
-    if (!running) return;
+  }
+  CloseHandle(snapshot);
+  return found;
+}
+
+bool IsTargetInteractiveSessionLocked(std::uint32_t preferred_session_id,
+                                      std::uint32_t* resolved_session_id) {
+  DWORD target_session = WTSGetActiveConsoleSessionId();
+  if (target_session == 0xFFFFFFFF || target_session == 0) {
+    if (preferred_session_id != 0 && preferred_session_id != 0xFFFFFFFFu) {
+      target_session = static_cast<DWORD>(preferred_session_id);
+    } else {
+      if (resolved_session_id) *resolved_session_id = 0xFFFFFFFFu;
+      return true;
+    }
+  }
+  if (resolved_session_id) {
+    *resolved_session_id = static_cast<std::uint32_t>(target_session);
+  }
+  bool locked = false;
+  if (!QuerySessionLockStateDynamic(target_session, &locked)) {
+    return false;
+  }
+  return locked;
+}
+
+void WaitForApplicationExit(const fs::path& application,
+                            bool force_after_grace) {
+  LogServiceUpdateEvent("INFO", "stop-service", "Stopping CrossDeckService");
+  StopService();
+  LogServiceUpdateEvent("INFO", "stop-service",
+                        service_was_running
+                            ? "CrossDeckService stopped (was_running=true)"
+                            : "CrossDeckService stopped (was_running=false)");
+
+  UpdateShutdownSignal shutdown_signal(application);
+  LogServiceUpdateEvent(
+      shutdown_signal.active() ? "INFO" : "WARN", "signal-shutdown",
+      shutdown_signal.active()
+          ? "Signaled install-phase shutdown event"
+          : "Install-phase shutdown event could not be created");
+
+  const std::wstring expected = Normalized(application);
+  const auto grace_duration =
+      force_after_grace ? std::chrono::seconds(15) : std::chrono::seconds(45);
+  LogServiceUpdateEvent(
+      "INFO", "graceful-wait",
+      "Waiting for application exit: grace_seconds=" +
+          std::to_string(grace_duration.count()) +
+          ", force_after_grace=" + (force_after_grace ? "true" : "false") +
+          ", expected=" + WideToUtf8(expected));
+
+  const auto grace_deadline = std::chrono::steady_clock::now() + grace_duration;
+  ProcessScanResult scan;
+  do {
+    scan = ScanMatchingApplicationProcesses(application, expected);
+    if (scan.exact_matches.empty() && scan.unverifiable.empty()) {
+      LogServiceUpdateEvent("INFO", "graceful-wait",
+                            "All matching CrossDeck processes exited gracefully");
+      return;
+    }
+    if (std::chrono::steady_clock::now() >= grace_deadline) break;
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-  } while (std::chrono::steady_clock::now() < deadline);
-  throw std::runtime_error("CrossDeck is still running in this or another session");
+  } while (true);
+
+  if (!force_after_grace) {
+    LogServiceUpdateEvent(
+        "ERROR", "graceful-wait",
+        "Graceful wait timed out: exact_matches=" +
+            std::to_string(scan.exact_matches.size()) +
+            ", unverifiable=" + std::to_string(scan.unverifiable.size()));
+    throw std::runtime_error(
+        "CrossDeck is still running in this or another session");
+  }
+
+  // Service-update fallback: after 15s grace, force-terminate ONLY processes
+  // whose normalized full image path strictly matches `expected`, re-verified
+  // after opening PROCESS_TERMINATE (never by process name alone).
+  if (!scan.exact_matches.empty()) {
+    struct ScopedProcessHandle {
+      DWORD pid = 0;
+      std::wstring path;
+      HANDLE handle = nullptr;
+      ScopedProcessHandle(DWORD p, std::wstring img, HANDLE h)
+          : pid(p), path(std::move(img)), handle(h) {}
+      ~ScopedProcessHandle() {
+        if (handle) CloseHandle(handle);
+      }
+      ScopedProcessHandle(const ScopedProcessHandle&) = delete;
+      ScopedProcessHandle& operator=(const ScopedProcessHandle&) = delete;
+      ScopedProcessHandle(ScopedProcessHandle&& other) noexcept
+          : pid(other.pid), path(std::move(other.path)), handle(other.handle) {
+        other.handle = nullptr;
+      }
+      ScopedProcessHandle& operator=(ScopedProcessHandle&& other) noexcept {
+        if (this != &other) {
+          if (handle) CloseHandle(handle);
+          pid = other.pid;
+          path = std::move(other.path);
+          handle = other.handle;
+          other.handle = nullptr;
+        }
+        return *this;
+      }
+    };
+
+    std::vector<ScopedProcessHandle> terminating;
+    std::vector<wchar_t> verify_image(32768);
+    const DWORD self_pid = GetCurrentProcessId();
+    for (const auto& match : scan.exact_matches) {
+      if (match.pid == 0 || match.pid == self_pid) continue;
+      HANDLE process = OpenProcess(
+          PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+          FALSE, match.pid);
+      if (!process) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_INVALID_PARAMETER) {
+          LogServiceUpdateEvent("INFO", "force-terminate",
+                                "Process exited before terminate: pid=" +
+                                    std::to_string(match.pid));
+          continue;
+        }
+        LogServiceUpdateEvent(
+            "ERROR", "force-terminate",
+            "OpenProcess(PROCESS_TERMINATE) failed: pid=" +
+                std::to_string(match.pid) +
+                ", path=" + WideToUtf8(match.normalized_path) +
+                ", win32_error=" + std::to_string(err));
+        continue;
+      }
+      if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+        CloseHandle(process);
+        continue;
+      }
+      DWORD size = static_cast<DWORD>(verify_image.size());
+      if (!QueryFullProcessImageNameW(process, 0, verify_image.data(), &size)) {
+        const DWORD query_err = GetLastError();
+        LogServiceUpdateEvent(
+            "WARN", "force-terminate",
+            "Skipping terminate because image re-verification failed: pid=" +
+                std::to_string(match.pid) +
+                ", win32_error=" + std::to_string(query_err));
+        CloseHandle(process);
+        continue;
+      }
+      const std::wstring verified_path =
+          Normalized(fs::path(std::wstring(verify_image.data(), size)));
+      if (!MatchesNormalizedWindowsExecutablePath(
+              verified_path, expected, static_cast<std::uint32_t>(match.pid),
+              static_cast<std::uint32_t>(self_pid))) {
+        LogServiceUpdateEvent(
+            "WARN", "force-terminate",
+            "Skipping terminate due to normalized path mismatch: pid=" +
+                std::to_string(match.pid) +
+                ", verified_path=" + WideToUtf8(verified_path));
+        CloseHandle(process);
+        continue;
+      }
+      LogServiceUpdateEvent(
+          "WARN", "force-terminate",
+          "Terminating lingering CrossDeck process: pid=" +
+              std::to_string(match.pid) +
+              ", path=" + WideToUtf8(verified_path));
+      if (!TerminateProcess(process, 1)) {
+        const DWORD term_err = GetLastError();
+        if (WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
+          LogServiceUpdateEvent(
+              "ERROR", "force-terminate",
+              "TerminateProcess failed: pid=" + std::to_string(match.pid) +
+                  ", path=" + WideToUtf8(verified_path) +
+                  ", win32_error=" + std::to_string(term_err));
+          CloseHandle(process);
+          continue;
+        }
+      }
+      terminating.emplace_back(match.pid, verified_path, process);
+    }
+
+    const auto wait_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (const auto& item : terminating) {
+      const auto now = std::chrono::steady_clock::now();
+      DWORD remaining_ms = 0;
+      if (now < wait_deadline) {
+        const auto diff =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                wait_deadline - now)
+                .count();
+        remaining_ms = diff > 0 ? static_cast<DWORD>(diff) : 0;
+      }
+      const DWORD wait_rc = WaitForSingleObject(item.handle, remaining_ms);
+      if (wait_rc == WAIT_OBJECT_0) {
+        LogServiceUpdateEvent("INFO", "force-terminate",
+                              "Terminated process handle signaled: pid=" +
+                                  std::to_string(item.pid));
+      } else {
+        LogServiceUpdateEvent(
+            "ERROR", "force-terminate",
+            "Timed out waiting for terminated process: pid=" +
+                std::to_string(item.pid) + ", path=" + WideToUtf8(item.path) +
+                ", wait_result=" + std::to_string(wait_rc));
+      }
+    }
+  }
+
+  // Re-confirm zero lingering processes from the same installation path before
+  // starting NSIS, allowing a short kernel handle-teardown window.
+  const auto verify_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  ProcessScanResult remaining;
+  do {
+    remaining = ScanMatchingApplicationProcesses(application, expected);
+    if (remaining.exact_matches.empty() && remaining.unverifiable.empty()) {
+      LogServiceUpdateEvent(
+          "INFO", "force-terminate",
+          "Confirmed zero remaining matching CrossDeck processes");
+      return;
+    }
+    if (std::chrono::steady_clock::now() >= verify_deadline) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  } while (true);
+
+  std::string detail;
+  for (const auto& m : remaining.exact_matches) {
+    if (!detail.empty()) detail += "; ";
+    detail += "pid=" + std::to_string(m.pid) +
+              " path=" + WideToUtf8(m.normalized_path);
+  }
+  for (const auto& u : remaining.unverifiable) {
+    if (!detail.empty()) detail += "; ";
+    detail += "unverifiable_pid=" + std::to_string(u.pid) +
+              " win32_error=" + std::to_string(u.win32_error);
+  }
+  LogServiceUpdateEvent("ERROR", "force-terminate",
+                        "Unable to clear lingering processes: " + detail);
+  throw std::runtime_error(
+      "CrossDeck is still running after force-terminate (" + detail + ")");
+}
+
+void WaitForApplicationExit(const fs::path& application) {
+  WaitForApplicationExit(application, false);
 }
 
 void InstallPackage(const fs::path& package, const fs::path& application) {
   // NSIS requires /D to be the final argument, without quotes around its value.
   std::wstring command = Quote(package.wstring()) + L" /S /CROSSDECK_UPDATE /D=" +
                          application.parent_path().wstring();
+  LogServiceUpdateEvent(
+      "INFO", "install-package",
+      "Launching NSIS installer: package=" +
+          WideToUtf8(package.filename().wstring()) +
+          ", target_dir=" + WideToUtf8(application.parent_path().wstring()));
   STARTUPINFOW startup{sizeof(startup)};
   PROCESS_INFORMATION process{};
   const auto cwd = package.parent_path();
   if (!CreateProcessW(package.c_str(), command.data(), nullptr, nullptr, FALSE,
-      CREATE_NO_WINDOW, nullptr, cwd.c_str(), &startup, &process))
+      CREATE_NO_WINDOW, nullptr, cwd.c_str(), &startup, &process)) {
+    const DWORD err = GetLastError();
+    LogServiceUpdateEvent(
+        "ERROR", "install-package",
+        "CreateProcessW failed for NSIS installer, win32_error=" +
+            std::to_string(err));
     throw std::runtime_error("Cannot start CrossDeck installer");
+  }
   WaitForSingleObject(process.hProcess, INFINITE);
   DWORD code = 1;
   GetExitCodeProcess(process.hProcess, &code);
   CloseHandle(process.hThread);
   CloseHandle(process.hProcess);
+  LogServiceUpdateEvent(
+      code == 0 ? "INFO" : "ERROR", "install-package",
+      "NSIS installer completed: exit_code=" + std::to_string(code));
   if (code == FileInstallFailure::install_failed || code == FileInstallFailure::restore_failed)
     throw FileInstallFailure(static_cast<int>(code));
   if (code == ServiceUpgradeIncomplete::exit_code) throw ServiceUpgradeIncomplete(application);
@@ -282,11 +1122,42 @@ void InstallPackage(const fs::path& package, const fs::path& application) {
 }
 
 void RestoreServices() {
-  if (!service_was_running) return;
+  if (!service_was_running) {
+    LogServiceUpdateEvent(
+        "INFO", "restore-services",
+        "Skipping service start (CrossDeckService was not running before update)");
+    return;
+  }
   SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-  if (!manager) return;
+  if (!manager) {
+    LogServiceUpdateEvent(
+        "WARN", "restore-services",
+        "OpenSCManagerW failed, win32_error=" + std::to_string(GetLastError()));
+    return;
+  }
   SC_HANDLE service = OpenServiceW(manager, L"CrossDeckService", SERVICE_START);
-  if (service) { StartServiceW(service, 0, nullptr); CloseServiceHandle(service); }
+  if (service) {
+    if (StartServiceW(service, 0, nullptr)) {
+      LogServiceUpdateEvent("INFO", "restore-services",
+                            "Started CrossDeckService");
+    } else {
+      const DWORD err = GetLastError();
+      if (err == ERROR_SERVICE_ALREADY_RUNNING) {
+        LogServiceUpdateEvent("INFO", "restore-services",
+                              "CrossDeckService is already running");
+      } else {
+        LogServiceUpdateEvent(
+            "WARN", "restore-services",
+            "StartServiceW failed, win32_error=" + std::to_string(err));
+      }
+    }
+    CloseServiceHandle(service);
+  } else {
+    LogServiceUpdateEvent(
+        "WARN", "restore-services",
+        "OpenServiceW(CrossDeckService) failed, win32_error=" +
+            std::to_string(GetLastError()));
+  }
   CloseServiceHandle(manager);
 }
 
@@ -593,12 +1464,30 @@ bool LaunchApplicationInConsoleSession(const fs::path& application,
           CloseHandle(process.hThread);
           CloseHandle(process.hProcess);
           launched = true;
+        } else {
+          LogServiceUpdateEvent(
+              "WARN", "relaunch",
+              "CreateProcessAsUserW failed: session=" +
+                  std::to_string(target_session) +
+                  ", win32_error=" + std::to_string(GetLastError()));
         }
         if (env && destroy_env_block) destroy_env_block(env);
         CloseHandle(primary_token);
+      } else {
+        LogServiceUpdateEvent(
+            "WARN", "relaunch",
+            "DuplicateTokenEx failed: session=" +
+                std::to_string(target_session) +
+                ", win32_error=" + std::to_string(GetLastError()));
       }
       if (linked.LinkedToken) CloseHandle(linked.LinkedToken);
       CloseHandle(user_token);
+    } else {
+      LogServiceUpdateEvent(
+          "WARN", "relaunch",
+          "WTSQueryUserToken failed: session=" +
+              std::to_string(target_session) +
+              ", win32_error=" + std::to_string(GetLastError()));
     }
   }
 

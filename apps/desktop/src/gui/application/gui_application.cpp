@@ -144,6 +144,7 @@
 #include "updater/update_mirror.h"
 #if CROSSDESK_HAS_UPDATER
 #include "updater/update_controller.h"
+#include "updater/update_platform.h"
 #endif
 #include "window_geometry.h"
 #include "window_presentation.h"
@@ -153,6 +154,21 @@ namespace crossdesk {
 namespace {
 
 using namespace std::chrono_literals;
+
+#if CROSSDESK_HAS_UPDATER
+bool CheckUpdateShutdownSignaled() noexcept {
+  static const std::filesystem::path executable_path =
+      []() noexcept -> std::filesystem::path {
+    try {
+      return updater::ExecutablePath();
+    } catch (...) {
+      return {};
+    }
+  }();
+  if (executable_path.empty()) return false;
+  return updater::IsUpdateShutdownSignaled(executable_path);
+}
+#endif
 
 std::optional<MouseFlag> PointerButtonFlag(int button, bool down) {
   using Button = slint::PointerEventButton;
@@ -2852,9 +2868,25 @@ int GuiApplication::Run(bool login_launch) {
     if (IsUnattendedEnabled() && !IsCurrentSessionUserDesktopActive()) {
       LOG_INFO("Waiting for the unlocked user desktop before attaching GUI features");
       do {
+#if CROSSDESK_HAS_UPDATER
+        if (CheckUpdateShutdownSignaled()) {
+          LOG_INFO(
+              "Update shutdown signal detected while waiting for unlocked "
+              "desktop; exiting GUI for update installation");
+          return 0;
+        }
+#endif
         Sleep(250);
       } while (IsUnattendedEnabled() && !IsCurrentSessionUserDesktopActive());
     }
+#if CROSSDESK_HAS_UPDATER
+    if (CheckUpdateShutdownSignaled()) {
+      LOG_INFO(
+          "Update shutdown signal detected before attaching GUI identity; "
+          "exiting GUI for update installation");
+      return 0;
+    }
+#endif
     std::string identity_error;
     if (!AttachExistingGuiIdentity(!login_launch, identity_error)) {
       // Startup has already retried transient I/O. A new process would reset
@@ -3236,8 +3268,8 @@ void GuiApplication::InitializeUi() {
       return false;
     }
     auto* view = FindStreamView(controlled_remote_id_);
-    if (!view || !view->window->get_game_mode_enabled() ||
-        !view->window->get_fullscreen_enabled()) {
+    if (!view || !view->window->get_fullscreen_enabled() ||
+        view->window->get_extended_display_mode()) {
       return false;
     }
     const int current = ConfigCenter::NormalizeGameModeHudStyle(
@@ -3253,6 +3285,10 @@ void GuiApplication::InitializeUi() {
     }
     for (auto& [_, other] : ui_->streams) {
       other.window->set_game_hud_style(next);
+      if (next == ConfigCenter::kGameModeHudStyleOff &&
+          !other.session->net_traffic_stats_button_pressed_) {
+        other.presenter.UpdateDirectScanoutStatsOverlay({});
+      }
     }
     return true;
   });
@@ -6005,7 +6041,7 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
         !view.session->net_traffic_stats_button_pressed_;
     const bool keep_game_hud =
         view.window->get_fullscreen_enabled() &&
-        view.window->get_game_mode_enabled() &&
+        !view.window->get_extended_display_mode() &&
         ConfigCenter::NormalizeGameModeHudStyle(view.window->get_game_hud_style()) !=
             ConfigCenter::kGameModeHudStyleOff;
     if (!view.session->net_traffic_stats_button_pressed_ && !keep_game_hud) {
@@ -6991,6 +7027,22 @@ void GuiApplication::PollUpdateCheck() {
   HandleHostRemoteUpdateCommands();
   const bool checked = update_checker_->Poll();
 #if CROSSDESK_HAS_UPDATER
+  if (!exit_ && !IsPortableBuild()) {
+    static std::chrono::steady_clock::time_point last_shutdown_signal_check{};
+    const auto now = std::chrono::steady_clock::now();
+    if (last_shutdown_signal_check == std::chrono::steady_clock::time_point{} ||
+        now - last_shutdown_signal_check >= 250ms) {
+      last_shutdown_signal_check = now;
+      if (CheckUpdateShutdownSignaled()) {
+        LOG_INFO(
+            "Update shutdown signal detected in main loop; exiting GUI "
+            "gracefully for update installation");
+        exit_ = true;
+        BeginShutdown();
+        return;
+      }
+    }
+  }
   if (updater_) {
     // The event loop is running and initialization has completed.
     static bool startup_confirmed = false;
@@ -8205,16 +8257,31 @@ void GuiApplication::SyncConnectionDialog() {
   const auto cleanup_error = reconnect_errors_.find(id);
   const char* error = cleanup_error != reconnect_errors_.end() ? cleanup_error->second.message
                                                               : props ? props->join_error_ : nullptr;
+  const auto status = props ? props->connection_status_.load() : MiniRtcConnectionClosed;
+  const auto auth = props ? props->connection_auth_.Get() : ConnectionAuthState::Snapshot{};
   const bool file_browser_dialog =
       props && !props->closing_ &&
       (props->file_browser_auto_open_ || props->file_browser_unsupported_prompt_);
   const bool port_forward_dialog =
       props && !props->closing_ &&
       (props->port_forward_auto_open_ || props->port_forward_unsupported_prompt_);
-  if (!show_connection_status_window_ || (!props && !waiting_cleanup && !error) ||
-      (props && props->connection_status_ == MiniRtcConnectionConnected &&
+  const bool remote_update_reconnecting =
+      !id.empty() && remote_update_reconnect_.Active() &&
+      remote_update_reconnect_.Matches(id);
+  const bool password_prompt_active =
+      !waiting_cleanup && !error && !file_browser_dialog &&
+      !port_forward_dialog &&
+      (auth.password_required ||
+       (auth.validating && props &&
+        (props->rejoin_ || status == MiniRtcConnectionIncorrectPassword)));
+  const bool suppress_for_remote_update =
+      remote_update_reconnecting && !file_browser_dialog &&
+      !port_forward_dialog && !password_prompt_active;
+  if (!show_connection_status_window_ || suppress_for_remote_update ||
+      (!props && !waiting_cleanup && !error) ||
+      (props && status == MiniRtcConnectionConnected &&
        !file_browser_dialog && !port_forward_dialog)) {
-    if (props && props->connection_status_ == MiniRtcConnectionConnected) ui_->gallery_auth_id.clear();
+    if (props && status == MiniRtcConnectionConnected) ui_->gallery_auth_id.clear();
     show_connection_status_window_ = false;
     ui_->ForEachMainWindow([](auto& window) {
       window->set_connection_pending(false);
@@ -8242,8 +8309,6 @@ void GuiApplication::SyncConnectionDialog() {
     (*other)->set_connection_primary_action_label("");
     (*other)->set_connection_secondary_action_label("");
   }
-  const auto status = props ? props->connection_status_.load() : MiniRtcConnectionClosed;
-  const auto auth = props ? props->connection_auth_.Get() : ConnectionAuthState::Snapshot{};
   const bool file_browser_waiting =
       props && status == MiniRtcConnectionConnected && props->file_browser_auto_open_;
   const bool file_browser_unsupported =
@@ -8255,7 +8320,7 @@ void GuiApplication::SyncConnectionDialog() {
   const bool password_required = !waiting_cleanup && !error && !file_browser_waiting &&
       !file_browser_unsupported && !port_forward_waiting && !port_forward_unsupported &&
       (auth.password_required ||
-      (auth.validating && (props->rejoin_ || status == MiniRtcConnectionIncorrectPassword)));
+      (auth.validating && props && (props->rejoin_ || status == MiniRtcConnectionIncorrectPassword)));
   const bool pending = waiting_cleanup || file_browser_waiting || port_forward_waiting ||
       (!error && !password_required && !file_browser_unsupported && !port_forward_unsupported &&
        (status == MiniRtcConnectionConnecting || status == MiniRtcConnectionGathering));
@@ -12207,7 +12272,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
       ConfigCenter::NormalizeGameModeHudStyle(stream->get_game_hud_style());
   const bool game_hud_enabled =
       connected && stream->get_fullscreen_enabled() &&
-      stream->get_game_mode_enabled() &&
+      !extended_display_only &&
       game_hud_style != ConfigCenter::kGameModeHudStyleOff &&
       !stream->get_fullscreen_transitioning();
   const bool show_stats_panel =
@@ -12245,10 +12310,14 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
       latency ? FormatVideoLatencyText(*latency, false) : "—";
   const std::string hud_bitrate_loss = FormatGameHudBitrateLoss(net);
   if (game_hud_enabled) {
-    stream->set_game_hud_mode_text(
-        UiText(mode_kind == gui_detail::ConnectionModeKind::Unknown
-                   ? std::string{}
-                   : connection_mode_text));
+    const auto& hud_strings = stream->global<ui::StreamStrings>();
+    const std::string hud_mode_text =
+        mode_kind == gui_detail::ConnectionModeKind::Unknown
+            ? (stream->get_game_mode_enabled()
+                   ? std::string(hud_strings.get_game_mode())
+                   : std::string(hud_strings.get_fullscreen()))
+            : connection_mode_text;
+    stream->set_game_hud_mode_text(UiText(hud_mode_text));
     stream->set_game_hud_mode_tone(static_cast<int>(hud_mode_tone));
     stream->set_game_hud_video_latency(UiText(hud_video_text));
     stream->set_game_hud_net_rtt(UiText(connection_latency));
@@ -12292,7 +12361,9 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
             : VideoRenderer::DirectScanoutStatsOverlay::Style::Translucent;
     overlay.header_text =
         mode_kind == gui_detail::ConnectionModeKind::Unknown
-            ? std::string(strings.get_game_mode())
+            ? (stream->get_game_mode_enabled()
+                   ? std::string(strings.get_game_mode())
+                   : std::string(strings.get_fullscreen()))
             : connection_mode_text;
     overlay.header_tone = hud_mode_tone;
     overlay.header_badge =
@@ -15473,7 +15544,7 @@ void GuiApplication::TickRemoteUpdateReconnect() {
               "{0}", current_ver);
         } else {
           remote_update_completed_succeeded_ = false;
-          remote_update_completed_failed_ = false;
+          remote_update_completed_failed_ = true;
           remote_update_completed_message_ = !current_ver.empty()
               ? replace_placeholder(
                     localization::Literal(
@@ -15508,10 +15579,17 @@ void GuiApplication::TickRemoteUpdateReconnect() {
     } else if (props->closing_ || props->join_error_ != nullptr ||
                status == MiniRtcConnectionDisconnected ||
                status == MiniRtcConnectionFailed ||
-               status == MiniRtcConnectionClosed) {
+               status == MiniRtcConnectionClosed ||
+               status == MiniRtcConnectionNoSuchTransmissionId ||
+               status == MiniRtcConnectionRemoteUnavailable ||
+               status == MiniRtcConnectionProxyRelayUnavailable) {
+      const std::string failed_id = props->remote_id_;
       remote_update_reconnect_.OnDisconnected(now);
-      if (!props->closing_) {
-        DisconnectSession(props->remote_id_, /*preserve_remote_update_reconnect=*/true);
+      DisconnectSession(failed_id,
+                        /*preserve_remote_update_reconnect=*/true);
+      if (connection_dialog_target_.empty() ||
+          connection_dialog_target_ == failed_id) {
+        show_connection_status_window_ = false;
       }
     }
   } else {
@@ -15542,6 +15620,15 @@ void GuiApplication::TickRemoteUpdateReconnect() {
         ConnectTo(target.remote_id, target.password.c_str(),
                   target.remember_password, /*bypass_presence_check=*/true,
                   mode);
+        if (connection_dialog_target_ == target.remote_id) {
+          const auto new_props = FindRemoteSession(target.remote_id);
+          const bool password_required =
+              new_props &&
+              new_props->connection_auth_.Get().password_required;
+          if (!password_required) {
+            show_connection_status_window_ = false;
+          }
+        }
       }
     }
   }
@@ -17261,10 +17348,15 @@ void GuiApplication::EndGameMouse(StreamView& view) {
   view.window->invoke_reset_pressed_input();
   view.SyncNativeCursor();
   view.SyncPresentationModes();
-  if (!view.session->net_traffic_stats_button_pressed_) {
+  const bool keep_fullscreen_hud =
+      view.window->get_fullscreen_enabled() &&
+      !view.window->get_extended_display_mode() &&
+      ConfigCenter::NormalizeGameModeHudStyle(view.window->get_game_hud_style()) !=
+          ConfigCenter::kGameModeHudStyleOff;
+  if (!view.session->net_traffic_stats_button_pressed_ && !keep_fullscreen_hud) {
     view.presenter.UpdateDirectScanoutStatsOverlay({});
-    view.window->set_direct_scanout_active(false);
   }
+  view.window->set_direct_scanout_active(view.presenter.IsDirectScanoutActive());
 #ifndef __OHOS__
   UpdateRelativeMouseTimer();
 #endif

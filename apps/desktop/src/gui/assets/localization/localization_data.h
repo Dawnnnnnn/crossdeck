@@ -910,7 +910,7 @@ inline constexpr TranslationRow kTranslationRows[] = {
   {"TCP 中继", {"TCP 中继", "TCP Relay", "Реле TCP", "TCP 中繼", "TCP リレー", "TCP 릴레이", "TCP-Relais", "Relais TCP", "Relé TCP", "Relé TCP", "TCP Aktarıcı", "ממסר TCP", "Chuyển tiếp TCP"}},
   {"TLS 中继", {"TLS 中继", "TLS Relay", "Реле TLS", "TLS 中繼", "TLS リレー", "TLS 릴레이", "TLS-Relais", "Relais TLS", "Relé TLS", "Relé TLS", "TLS Aktarıcı", "ממסר TLS", "Chuyển tiếp TLS"}},
   {"中继 (对端)", {"中继 (对端)", "Relay (Peer)", "Реле (пир)", "中繼 (對端)", "リレー (相手)", "릴레이 (상대)", "Relais (Peer)", "Relais (pair)", "Relé (par)", "Relé (par)", "Aktarıcı (uç)", "ממסר (עמית)", "Chuyển tiếp (đối tác)"}},
-  {"游戏状态浮窗", {"游戏状态浮窗", "Game HUD overlay", "Игровой HUD", "遊戲狀態浮窗", "ゲーム HUD 表示", "게임 상태 HUD", "Spiel-HUD-Overlay", "HUD de jeu", "HUD de juego", "HUD de jogo", "Oyun HUD katmanı", "שכבת HUD למשחק", "HUD trạng thái game"}},
+  {"全屏状态浮窗", {"全屏状态浮窗", "Fullscreen HUD overlay", "Полноэкранный HUD", "全螢幕狀態浮窗", "全画面 HUD 表示", "전체 화면 상태 HUD", "Vollbild-HUD-Overlay", "HUD plein écran", "HUD en pantalla completa", "HUD em tela cheia", "Tam ekran HUD katmanı", "שכבת HUD במסך מלא", "HUD toàn màn hình"}},
   {"关", {"关", "Off", "Выкл", "關", "オフ", "끄기", "Aus", "Désactivé", "Desactivado", "Desligado", "Kapalı", "כבוי", "Tắt"}},
   {"半透明", {"半透明", "Translucent", "Полупрозр.", "半透明", "半透明", "반투명", "Durchscheinend", "Translucide", "Translúcido", "Translúcido", "Yarı saydam", "שקוף למחצה", "Bán trong suốt"}},
   {"全透明", {"全透明", "Transparent", "Прозрачный", "全透明", "透明", "투명", "Transparent", "Transparent", "Transparente", "Transparente", "Saydam", "שקוף", "Trong suốt"}},

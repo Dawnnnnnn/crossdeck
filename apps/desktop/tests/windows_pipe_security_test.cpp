@@ -753,7 +753,144 @@ bool TestPinLockCurtainWakeAndUiaFocusPolicy() {
           kServiceHelperPinPipeTimeoutMs > kLockCurtainWakeBudgetMs + 2000 &&
           kUnlockWorkerPollBudgetMs >
               kServiceHelperPinPipeTimeoutMs + kServiceUnlockVerifyTimeoutMs &&
-          kUnlockRequestLifetimeMs > kUnlockWorkerPollBudgetMs);
+          kUnlockRequestLifetimeMs > kUnlockWorkerPollBudgetMs &&
+          kPinAutoSubmitPollStepMs == 20 &&
+          kPinAutoSubmitPollTicks * kPinAutoSubmitPollStepMs == 700 &&
+          kServicePipeErrorRecheckBudgetMs == 500 &&
+          kServicePipeErrorRecheckStepMs == 25 &&
+          kPipeClientDrainTimeoutMs == 3000 &&
+          kMaxServiceUpdateResultBytes == 65536);
+
+  // 12. Post-pipe-error unlock recheck policy (service & client defense-in-depth).
+  {
+    // pipe_read_failed + unlocked -> accepted (backoff cleared, never penalized).
+    const auto pipe_read_unlocked =
+        DecideHelperErrorPolicyWithUnlockRecheck("pipe_read_failed", false, true);
+    ok &= ExpectTrue(
+        "pipe_read_failed + unlocked promotes to accepted",
+        CanRecheckSessionUnlockAfterError("pipe_read_failed") &&
+            std::string_view(pipe_read_unlocked.job_status) == "accepted" &&
+            pipe_read_unlocked.clear_backoff_on_success &&
+            !pipe_read_unlocked.record_backoff_failure);
+
+    // Other pipe/response faults + unlocked -> accepted.
+    const auto pipe_open_unlocked =
+        DecideHelperErrorPolicyWithUnlockRecheck("pipe_open_failed", false, true);
+    const auto invalid_resp_unlocked =
+        DecideHelperErrorPolicyWithUnlockRecheck("invalid_helper_response",
+                                                 false, true);
+    const auto mid_inject_desktop_unlocked =
+        DecideHelperErrorPolicyWithUnlockRecheck(
+            "desktop_changed_during_pin_input", true, true);
+    ok &= ExpectTrue(
+        "pipe_open_failed, invalid_helper_response, and mid-inject desktop change "
+        "+ unlocked promote to accepted",
+        CanRecheckSessionUnlockAfterError("pipe_open_failed") &&
+            CanRecheckSessionUnlockAfterError("invalid_helper_response") &&
+            std::string_view(pipe_open_unlocked.job_status) == "accepted" &&
+            pipe_open_unlocked.clear_backoff_on_success &&
+            std::string_view(invalid_resp_unlocked.job_status) == "accepted" &&
+            invalid_resp_unlocked.clear_backoff_on_success &&
+            std::string_view(mid_inject_desktop_unlocked.job_status) ==
+                "accepted" &&
+            mid_inject_desktop_unlocked.clear_backoff_on_success &&
+            !mid_inject_desktop_unlocked.record_backoff_failure);
+
+    // pipe_read_failed + still locked -> remains expired (preserves backoff policy).
+    const auto pipe_read_locked =
+        DecideHelperErrorPolicyWithUnlockRecheck("pipe_read_failed", false, false);
+    const auto pipe_read_locked_injected =
+        DecideHelperErrorPolicyWithUnlockRecheck("pipe_read_failed", true, false);
+    ok &= ExpectTrue(
+        "pipe_read_failed + locked remains expired",
+        std::string_view(pipe_read_locked.job_status) == "expired" &&
+            !pipe_read_locked.clear_backoff_on_success &&
+            !pipe_read_locked.record_backoff_failure &&
+            std::string_view(pipe_read_locked_injected.job_status) ==
+                "expired" &&
+            !pipe_read_locked_injected.clear_backoff_on_success &&
+            pipe_read_locked_injected.record_backoff_failure);
+
+    // pin_rejected / rejected + unlocked -> NEVER exempted; stays rejected.
+    const auto pin_rejected_unlocked =
+        DecideHelperErrorPolicyWithUnlockRecheck("pin_rejected", false, true);
+    const auto rejected_unlocked =
+        DecideHelperErrorPolicyWithUnlockRecheck("REJECTED", true, true);
+    const auto pw_rejected_unlocked =
+        DecideHelperErrorPolicyWithUnlockRecheck("password_rejected", false, true);
+    ok &= ExpectTrue(
+        "pin_rejected/rejected + unlocked is never exempted",
+        !CanRecheckSessionUnlockAfterError("pin_rejected") &&
+            !CanRecheckSessionUnlockAfterError("rejected") &&
+            !CanRecheckSessionUnlockAfterError("PIN_REJECTED") &&
+            std::string_view(pin_rejected_unlocked.job_status) == "rejected" &&
+            pin_rejected_unlocked.record_backoff_failure &&
+            !pin_rejected_unlocked.clear_backoff_on_success &&
+            std::string_view(rejected_unlocked.job_status) == "rejected" &&
+            rejected_unlocked.record_backoff_failure &&
+            !rejected_unlocked.clear_backoff_on_success &&
+            std::string_view(pw_rejected_unlocked.job_status) == "rejected" &&
+            pw_rejected_unlocked.record_backoff_failure);
+
+    // cooldown / pin_unlock_cooldown + unlocked -> NEVER exempted; stays cooldown.
+    const auto cooldown_unlocked =
+        DecideHelperErrorPolicyWithUnlockRecheck("cooldown", false, true);
+    const auto pin_cooldown_unlocked =
+        DecideHelperErrorPolicyWithUnlockRecheck("pin_unlock_cooldown", false,
+                                                 true);
+    ok &= ExpectTrue(
+        "cooldown/pin_unlock_cooldown + unlocked stays expired without clearing backoff",
+        !CanRecheckSessionUnlockAfterError("cooldown") &&
+            !CanRecheckSessionUnlockAfterError("pin_unlock_cooldown") &&
+            std::string_view(cooldown_unlocked.job_status) == "expired" &&
+            !cooldown_unlocked.clear_backoff_on_success &&
+            !cooldown_unlocked.record_backoff_failure &&
+            std::string_view(pin_cooldown_unlocked.job_status) == "expired" &&
+            !pin_cooldown_unlocked.clear_backoff_on_success &&
+            !pin_cooldown_unlocked.record_backoff_failure);
+
+    // Client-side windows_unlock.cpp defense-in-depth recheck.
+    ok &= ExpectTrue(
+        "client expired + non-rejection + unlocked promotes to accepted",
+        ShouldPromoteClientExpiredToAccepted("expired", "pipe_read_failed", 0,
+                                             false) &&
+            ShouldPromoteClientExpiredToAccepted("expired",
+                                                 "invalid_helper_response", 0,
+                                                 false) &&
+            ShouldPromoteClientExpiredToAccepted("expired", "", 0, false));
+    ok &= ExpectTrue(
+        "client expired + locked remains expired",
+        !ShouldPromoteClientExpiredToAccepted("expired", "pipe_read_failed", 0,
+                                              true));
+    ok &= ExpectTrue(
+        "client never exempts rejected or cooldown statuses",
+        !ShouldPromoteClientExpiredToAccepted("rejected", "pin_rejected", 0,
+                                              false) &&
+            !ShouldPromoteClientExpiredToAccepted("expired", "pin_rejected", 0,
+                                                  false) &&
+            !ShouldPromoteClientExpiredToAccepted("expired", "rejected", 0,
+                                                  false) &&
+            !ShouldPromoteClientExpiredToAccepted("expired", "cooldown", 0,
+                                                  false) &&
+            !ShouldPromoteClientExpiredToAccepted(
+                "expired", "pin_unlock_cooldown", 0, false) &&
+            !ShouldPromoteClientExpiredToAccepted("expired", "pipe_read_failed",
+                                                  15000, false));
+  }
+
+  // 13. Startup last_service_update_result.json severity classification.
+  {
+    ok &= ExpectTrue(
+        "successful service update result is not classified as failure",
+        !IsLastServiceUpdateResultFailure("completed", "", 0) &&
+            !IsLastServiceUpdateResultFailure("succeeded", "", 0));
+    ok &= ExpectTrue(
+        "non-zero exit_code, non-empty error, or failure stage marks failure",
+        IsLastServiceUpdateResultFailure("completed", "", 1) &&
+            IsLastServiceUpdateResultFailure("install", "wait_timeout", 0) &&
+            IsLastServiceUpdateResultFailure("install_failed", "", 0) &&
+            IsLastServiceUpdateResultFailure("error", "", 0));
+  }
 
   return ok;
 }
@@ -960,8 +1097,38 @@ int main() {
                           "SysFreeString(");
   ok &= ExpectNotContains("session_helper_main.cpp", session_helper,
                           "auto* co_");
+  const std::string service_host_h = ReadFile(
+      repo_root / "apps/desktop/src/platform/windows/service/service_host.h");
+  ok &= ExpectContains("service_host.h", service_host_h,
+                       "pin_unlock_helper_in_use_");
+  ok &= ExpectContains("service_host.cpp", service_host,
+                       "pin_unlock_helper_in_use_");
+  ok &= ExpectContains("service_host.cpp", service_host,
+                       "CanRecheckSessionUnlockAfterError");
+  ok &= ExpectContains("service_host.cpp", service_host,
+                       "DecideHelperErrorPolicyWithUnlockRecheck");
+  ok &= ExpectContains("service_host.cpp", service_host,
+                       "LogAndConsumeLastServiceUpdateResult");
+  ok &= ExpectContains("service_host.cpp", service_host,
+                       "last_service_update_result.json");
+  ok &= ExpectContains("service_host.cpp", service_host,
+                       "FILE_ATTRIBUTE_REPARSE_POINT");
+  ok &= ExpectContains("service_host.cpp", service_host,
+                       "FILE_FLAG_OPEN_REPARSE_POINT");
+  ok &= ExpectContains("service_host.cpp", service_host,
+                       "DeleteFileW");
   ok &= ExpectContains("service_host.cpp", service_host,
                        "kPinUnlockHelperPipeTimeoutMs = 9000");
+  ok &= ExpectContains("session_helper_main.cpp", session_helper,
+                       "ActivePipeClientTracker");
+  ok &= ExpectContains("session_helper_main.cpp", session_helper,
+                       "WaitForDrain");
+  ok &= ExpectContains("session_helper_main.cpp", session_helper,
+                       "kPinAutoSubmitPollTicks");
+  ok &= ExpectContains("session_helper_main.cpp", session_helper,
+                       "kPinAutoSubmitPollStepMs");
+  ok &= ExpectContains("windows_unlock.cpp", windows_unlock_cpp,
+                       "ShouldPromoteClientExpiredToAccepted");
   ok &= ExpectContains("windows_unlock.cpp", windows_unlock_cpp,
                        "LastLoggedOnProvider");
   ok &= ExpectContains("windows_unlock.cpp", windows_unlock_cpp,

@@ -2,6 +2,7 @@
 #include "linux_update_download.h"
 #include "updater/update_core.h"
 #include "updater/update_mirror.h"
+#include "updater/update_platform.h"
 
 #include <nlohmann/json.hpp>
 #include <openssl/evp.h>
@@ -523,6 +524,87 @@ bool TestUpdateMirrorCore() {
   return ok;
 }
 
+bool TestServiceUpdateHelpers() {
+  using crossdesk::updater::FormatUpdaterUtcLogLine;
+  using crossdesk::updater::FormatUtcIso8601Timestamp;
+  using crossdesk::updater::FormatUtcLogTimestamp;
+  using crossdesk::updater::IsUpdateShutdownSignaled;
+  using crossdesk::updater::MatchesNormalizedWindowsExecutablePath;
+  using crossdesk::updater::ShouldRelaunchInteractiveGuiAfterServiceUpdate;
+
+  bool ok = true;
+
+  // Non-existent path must never report shutdown signaled and must never create an event.
+  ok &= ExpectEqual("IsUpdateShutdownSignaled returns false for non-existent path",
+                    IsUpdateShutdownSignaled(std::filesystem::path("crossdeck-nonexistent-app")),
+                    false);
+  ok &= ExpectEqual("IsUpdateShutdownSignaled returns false for empty path",
+                    IsUpdateShutdownSignaled(std::filesystem::path{}), false);
+
+  // Exact normalized Windows executable path matching (skipping self PID and portable copies).
+  ok &= ExpectEqual("MatchesNormalizedWindowsExecutablePath accepts exact match with different PID",
+                    MatchesNormalizedWindowsExecutablePath(
+                        L"d:\\crossdeck\\crossdeck.exe",
+                        L"d:\\crossdeck\\crossdeck.exe", 4242u, 1000u),
+                    true);
+  ok &= ExpectEqual("MatchesNormalizedWindowsExecutablePath skips self PID",
+                    MatchesNormalizedWindowsExecutablePath(
+                        L"d:\\crossdeck\\crossdeck.exe",
+                        L"d:\\crossdeck\\crossdeck.exe", 1000u, 1000u),
+                    false);
+  ok &= ExpectEqual("MatchesNormalizedWindowsExecutablePath skips zero PID",
+                    MatchesNormalizedWindowsExecutablePath(
+                        L"d:\\crossdeck\\crossdeck.exe",
+                        L"d:\\crossdeck\\crossdeck.exe", 0u, 1000u),
+                    false);
+  ok &= ExpectEqual("MatchesNormalizedWindowsExecutablePath rejects portable copy in other directory",
+                    MatchesNormalizedWindowsExecutablePath(
+                        L"c:\\portable\\crossdeck\\crossdeck.exe",
+                        L"d:\\crossdeck\\crossdeck.exe", 4242u, 1000u),
+                    false);
+  ok &= ExpectEqual("MatchesNormalizedWindowsExecutablePath rejects empty expected path",
+                    MatchesNormalizedWindowsExecutablePath(L"", L"", 4242u, 1000u),
+                    false);
+
+  // Post-install interactive GUI relaunch policy truth table.
+  ok &= ExpectEqual("Locked session never relaunches GUI even if interactive mode requested",
+                    ShouldRelaunchInteractiveGuiAfterServiceUpdate(true, true, true),
+                    false);
+  ok &= ExpectEqual("Locked session never relaunches GUI in service mode",
+                    ShouldRelaunchInteractiveGuiAfterServiceUpdate(false, false, true),
+                    false);
+  ok &= ExpectEqual("Unlocked session without prior GUI and service mode does not relaunch",
+                    ShouldRelaunchInteractiveGuiAfterServiceUpdate(false, false, false),
+                    false);
+  ok &= ExpectEqual("Unlocked session with prior unlocked GUI relaunches in service mode",
+                    ShouldRelaunchInteractiveGuiAfterServiceUpdate(false, true, false),
+                    true);
+  ok &= ExpectEqual("Unlocked session with explicit interactive restart mode relaunches",
+                    ShouldRelaunchInteractiveGuiAfterServiceUpdate(true, false, false),
+                    true);
+
+  // UTC timestamp & single-line updater log formatting compatible with diagnostic_export.cpp.
+  const std::string log_ts = FormatUtcLogTimestamp(2026, 12, 24, 5, 9, 8, 7);
+  ok &= ExpectEqual("FormatUtcLogTimestamp matches diagnostic_export bracket layout",
+                    log_ts == "[2026-12-24 05:09:08.007]" && log_ts.size() == 25 &&
+                        log_ts[0] == '[' && log_ts[5] == '-' && log_ts[11] == ' ' &&
+                        log_ts[24] == ']',
+                    true);
+  const std::string iso_ts = FormatUtcIso8601Timestamp(2026, 12, 24, 5, 9, 8, 7);
+  ok &= ExpectEqual("FormatUtcIso8601Timestamp formats strict UTC ISO-8601",
+                    iso_ts == "2026-12-24T05:09:08.007Z", true);
+  const std::string log_line = FormatUpdaterUtcLogLine(
+      2026, 12, 24, 5, 9, 8, 7, 18836u, "ERROR", "force-\nterminate",
+      "line1\r\nline2");
+  ok &= ExpectEqual(
+      "FormatUpdaterUtcLogLine sanitizes newlines and keeps single trailing LF",
+      log_line ==
+          "[2026-12-24 05:09:08.007] [ERROR] [pid=18836] [stage=force- terminate] line1  line2\n",
+      true);
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -818,6 +900,7 @@ int main() {
   }
 
   ok &= TestUpdateMirrorCore();
+  ok &= TestServiceUpdateHelpers();
 
   return ok ? 0 : 1;
 }

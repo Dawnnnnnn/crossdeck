@@ -221,6 +221,7 @@ class CrossDeskServiceHost {
 
   std::mutex pin_unlock_mutex_;
   std::thread pin_unlock_worker_;
+  std::atomic<int> pin_unlock_helper_in_use_{0};
   windows_unlock::PinUnlockFailureBackoff pin_unlock_backoff_;
   uint64_t pin_unlock_job_id_ = 0;
   bool pin_unlock_busy_ = false;

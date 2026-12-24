@@ -21,6 +21,7 @@
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 
@@ -40,6 +41,10 @@
 #include "unattended_config.h"
 #include "shared_identity.h"
 #include "rdp_session_handoff.h"
+
+#define CROSSDESK_PIN_UNLOCK_POLICY_ONLY
+#include "session_helper_main.cpp"
+#undef CROSSDESK_PIN_UNLOCK_POLICY_ONLY
 
 namespace crossdesk {
 
@@ -130,6 +135,24 @@ std::wstring QuoteWindowsArgument(const std::wstring& value) {
   return escaped;
 }
 
+template <typename WakeFn>
+struct ScopedAtomicCounterGuard {
+  std::atomic<int>* counter;
+  WakeFn wake;
+
+  ScopedAtomicCounterGuard(std::atomic<int>& target, WakeFn on_zero)
+      : counter(&target), wake(std::move(on_zero)) {
+    counter->fetch_add(1, std::memory_order_acq_rel);
+  }
+  ScopedAtomicCounterGuard(const ScopedAtomicCounterGuard&) = delete;
+  ScopedAtomicCounterGuard& operator=(const ScopedAtomicCounterGuard&) = delete;
+  ~ScopedAtomicCounterGuard() {
+    if (counter->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      wake();
+    }
+  }
+};
+
 void InitializeServiceLogger() {
   static std::once_flag once_flag;
   std::call_once(once_flag, []() {
@@ -141,6 +164,167 @@ void InitializeServiceLogger() {
     }
     InitLogger("logs/service");
   });
+}
+
+void LogAndConsumeLastServiceUpdateResult() {
+  PWSTR program_data = nullptr;
+  if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr,
+                                  &program_data)) ||
+      program_data == nullptr) {
+    return;
+  }
+  const std::filesystem::path crossdeck_dir =
+      std::filesystem::path(program_data) / L"CrossDeck";
+  CoTaskMemFree(program_data);
+
+  const DWORD dir_attrs = GetFileAttributesW(crossdeck_dir.c_str());
+  if (dir_attrs == INVALID_FILE_ATTRIBUTES) {
+    return;
+  }
+  if ((dir_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+      (dir_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    LOG_WARN(
+        "Skipped last_service_update_result.json: unsafe ProgramData\\CrossDeck "
+        "directory attributes=0x{:x}",
+        dir_attrs);
+    return;
+  }
+
+  const std::filesystem::path result_path =
+      crossdeck_dir / L"last_service_update_result.json";
+  const DWORD file_attrs = GetFileAttributesW(result_path.c_str());
+  if (file_attrs == INVALID_FILE_ATTRIBUTES) {
+    return;
+  }
+  if ((file_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+      (file_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    LOG_WARN(
+        "Rejected last_service_update_result.json: reparse point or directory "
+        "(attrs=0x{:x})",
+        file_attrs);
+    return;
+  }
+
+  HANDLE file = CreateFileW(
+      result_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+      nullptr, OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    const DWORD open_err = GetLastError();
+    if (open_err != ERROR_FILE_NOT_FOUND && open_err != ERROR_PATH_NOT_FOUND) {
+      LOG_WARN("Failed to open last_service_update_result.json, error={}",
+               open_err);
+    }
+    return;
+  }
+
+  BY_HANDLE_FILE_INFORMATION file_info{};
+  if (!GetFileInformationByHandle(file, &file_info) ||
+      (file_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+      (file_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    CloseHandle(file);
+    LOG_WARN("Rejected last_service_update_result.json after open: unsafe file "
+             "attributes");
+    return;
+  }
+
+  constexpr size_t kMaxBytes = pin_unlock_policy::kMaxServiceUpdateResultBytes;
+  LARGE_INTEGER file_size{};
+  if (!GetFileSizeEx(file, &file_size) || file_size.QuadPart < 0 ||
+      static_cast<uint64_t>(file_size.QuadPart) > kMaxBytes) {
+    CloseHandle(file);
+    LOG_WARN("Ignored oversized or unreadable last_service_update_result.json "
+             "(size={})",
+             file_size.QuadPart);
+    if (!DeleteFileW(result_path.c_str())) {
+      const DWORD del_err = GetLastError();
+      if (del_err != ERROR_FILE_NOT_FOUND) {
+        LOG_WARN("Failed to delete oversized last_service_update_result.json, "
+                 "error={}",
+                 del_err);
+      }
+    }
+    return;
+  }
+
+  std::string raw;
+  raw.reserve(static_cast<size_t>(file_size.QuadPart));
+  char chunk[4096];
+  bool read_ok = true;
+  bool oversized = false;
+  while (true) {
+    DWORD bytes_read = 0;
+    if (!ReadFile(file, chunk, static_cast<DWORD>(sizeof(chunk)), &bytes_read,
+                  nullptr)) {
+      read_ok = false;
+      break;
+    }
+    if (bytes_read == 0) {
+      break;
+    }
+    if (raw.size() + static_cast<size_t>(bytes_read) > kMaxBytes) {
+      oversized = true;
+      break;
+    }
+    raw.append(chunk, static_cast<size_t>(bytes_read));
+  }
+  CloseHandle(file);
+
+  if (!read_ok || oversized || raw.empty() || !IsJsonNestingWithinLimit(raw)) {
+    LOG_WARN("Invalid last_service_update_result.json (read_ok={}, "
+             "oversized={}, bytes={})",
+             read_ok, oversized, raw.size());
+  } else {
+    const Json parsed = Json::parse(raw, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object()) {
+      LOG_WARN("Malformed JSON in last_service_update_result.json (bytes={})",
+               raw.size());
+    } else {
+      const auto extract_string = [&parsed](const char* key) -> std::string {
+        const auto it = parsed.find(key);
+        if (it != parsed.end() && it->is_string()) {
+          return it->get<std::string>();
+        }
+        return {};
+      };
+      const std::string timestamp_utc = extract_string("timestamp_utc");
+      const std::string target_version = extract_string("target_version");
+      const std::string stage = extract_string("stage");
+      const std::string error = extract_string("error");
+      int64_t exit_code = 0;
+      if (const auto it = parsed.find("exit_code"); it != parsed.end()) {
+        if (it->is_number_integer()) {
+          exit_code = it->get<int64_t>();
+        } else if (it->is_number_unsigned()) {
+          const uint64_t raw_code = it->get<uint64_t>();
+          exit_code = raw_code <= static_cast<uint64_t>(INT64_MAX)
+                          ? static_cast<int64_t>(raw_code)
+                          : INT64_MAX;
+        }
+      }
+
+      if (pin_unlock_policy::IsLastServiceUpdateResultFailure(stage, error,
+                                                              exit_code)) {
+        LOG_ERROR(
+            "Last service update result: timestamp_utc={}, target_version={}, "
+            "stage={}, error={}, exit_code={}",
+            timestamp_utc, target_version, stage, error, exit_code);
+      } else {
+        LOG_INFO(
+            "Last service update result: timestamp_utc={}, target_version={}, "
+            "stage={}, error={}, exit_code={}",
+            timestamp_utc, target_version, stage, error, exit_code);
+      }
+    }
+  }
+
+  if (!DeleteFileW(result_path.c_str())) {
+    const DWORD del_err = GetLastError();
+    if (del_err != ERROR_FILE_NOT_FOUND) {
+      LOG_WARN("Failed to delete last_service_update_result.json, error={}",
+               del_err);
+    }
+  }
 }
 
 std::string EscapeJsonString(const std::string& value) {
@@ -1053,6 +1237,7 @@ int CrossDeskServiceHost::RunInConsole() {
 }
 
 int CrossDeskServiceHost::InitializeRuntime() {
+  LogAndConsumeLastServiceUpdateResult();
   if (IsUnattendedEnabled()) {
     std::string directory_diagnostic;
     bool directory_repaired = false;
@@ -1755,7 +1940,8 @@ bool CrossDeskServiceHost::ShouldKeepSecureInputHelperLocked(
     return false;
   }
 
-  return HasSecureInputUiLocked() || GetEffectiveSessionLockedLocked() ||
+  return pin_unlock_helper_in_use_.load(std::memory_order_acquire) > 0 ||
+         HasSecureInputUiLocked() || GetEffectiveSessionLockedLocked() ||
          GetTickCount64() < user_desktop_input_until_tick_;
 }
 
@@ -3140,58 +3326,111 @@ std::string CrossDeskServiceHost::HandlePinUnlockStart(
 
   std::thread worker([this, client_session_id, expected_logon_pid, pin_box,
                       finish_job]() {
-    // Ensure the SYSTEM Winlogon secure input helper is up for this session.
-    const ULONGLONG helper_deadline = GetTickCount64() + 2000;
-    bool helper_ready = false;
-    while (stop_event_ == nullptr ||
-           WaitForSingleObject(stop_event_, 0) != WAIT_OBJECT_0) {
-      {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        helper_ready = secure_input_helper_running_ &&
-                       secure_input_helper_session_id_ == client_session_id;
-      }
-      if (helper_ready) break;
-      WakeSessionState();
-      if (GetTickCount64() >= helper_deadline) break;
-      if (stop_event_ != nullptr) {
-        if (WaitForSingleObject(stop_event_, 50) == WAIT_OBJECT_0) break;
-      } else {
-        Sleep(50);
-      }
-    }
+    std::string helper_response;
+    {
+      ScopedAtomicCounterGuard helper_use_guard(
+          pin_unlock_helper_in_use_, [this]() { WakeSessionState(); });
 
-    if (!helper_ready) {
+      // Ensure the SYSTEM Winlogon secure input helper is up for this session.
+      const ULONGLONG helper_deadline = GetTickCount64() + 2000;
+      bool helper_ready = false;
+      while (stop_event_ == nullptr ||
+             WaitForSingleObject(stop_event_, 0) != WAIT_OBJECT_0) {
+        {
+          std::lock_guard<std::mutex> lock(state_mutex_);
+          helper_ready = secure_input_helper_running_ &&
+                         secure_input_helper_session_id_ == client_session_id;
+        }
+        if (helper_ready) break;
+        WakeSessionState();
+        if (GetTickCount64() >= helper_deadline) break;
+        if (stop_event_ != nullptr) {
+          if (WaitForSingleObject(stop_event_, 50) == WAIT_OBJECT_0) break;
+        } else {
+          Sleep(50);
+        }
+      }
+
+      if (!helper_ready) {
+        pin_box->Zero();
+        LOG_WARN("PIN unlock aborted: secure input helper not ready, session={}",
+                 client_session_id);
+        finish_job("expired", "secure_input_helper_not_ready");
+        return;
+      }
+
+      ScopedZeroString helper_cmd;
+      helper_cmd.value.reserve(64 + pin_box->value.size() * 2);
+      helper_cmd.value = kCrossDeskPinUnlockCommandPrefix;
+      helper_cmd.value += "{\"pin\":";
+      windows_unlock::detail::AppendJsonEscapedString(helper_cmd.value,
+                                                      pin_box->value);
+      helper_cmd.value += ",\"expected_logon_pid\":";
+      helper_cmd.value += std::to_string(expected_logon_pid);
+      helper_cmd.value += "}";
       pin_box->Zero();
-      LOG_WARN("PIN unlock aborted: secure input helper not ready, session={}",
-               client_session_id);
-      finish_job("expired", "secure_input_helper_not_ready");
-      return;
+
+      // Allow enough pipe budget for lock-screen curtain wake + Winlogon focus
+      // acquisition (~3.2s) + PIN typing + auto-submit wait (~0.7s).
+      constexpr DWORD kPinUnlockHelperPipeTimeoutMs = 9000;
+      static_assert(kPinUnlockHelperPipeTimeoutMs ==
+                    pin_unlock_policy::kServiceHelperPinPipeTimeoutMs);
+      helper_response = QueryNamedPipeMessage(
+          GetCrossDeskSecureInputHelperPipeName(client_session_id),
+          helper_cmd.value, kPinUnlockHelperPipeTimeoutMs);
+      helper_cmd.Zero();
     }
 
-    ScopedZeroString helper_cmd;
-    helper_cmd.value.reserve(64 + pin_box->value.size() * 2);
-    helper_cmd.value = kCrossDeskPinUnlockCommandPrefix;
-    helper_cmd.value += "{\"pin\":";
-    windows_unlock::detail::AppendJsonEscapedString(helper_cmd.value,
-                                                    pin_box->value);
-    helper_cmd.value += ",\"expected_logon_pid\":";
-    helper_cmd.value += std::to_string(expected_logon_pid);
-    helper_cmd.value += "}";
-    pin_box->Zero();
-
-    // Allow enough pipe budget for lock-screen curtain wake + Winlogon focus
-    // acquisition (~3.2s) + PIN typing + auto-submit wait (~0.7s).
-    constexpr DWORD kPinUnlockHelperPipeTimeoutMs = 9000;
-    const std::string helper_response = QueryNamedPipeMessage(
-        GetCrossDeskSecureInputHelperPipeName(client_session_id),
-        helper_cmd.value, kPinUnlockHelperPipeTimeoutMs);
-    helper_cmd.Zero();
+    auto recheck_session_unlocked = [this, client_session_id]() -> bool {
+      bool locked = true;
+      if (QuerySessionLockState(client_session_id, &locked) && !locked) {
+        return true;
+      }
+      const ULONGLONG recheck_deadline =
+          GetTickCount64() +
+          pin_unlock_policy::kServicePipeErrorRecheckBudgetMs;
+      while (GetTickCount64() < recheck_deadline) {
+        if (stop_event_ != nullptr) {
+          if (WaitForSingleObject(
+                  stop_event_,
+                  static_cast<DWORD>(
+                      pin_unlock_policy::kServicePipeErrorRecheckStepMs)) ==
+              WAIT_OBJECT_0) {
+            return false;
+          }
+        } else {
+          Sleep(static_cast<DWORD>(
+              pin_unlock_policy::kServicePipeErrorRecheckStepMs));
+        }
+        locked = true;
+        if (QuerySessionLockState(client_session_id, &locked) && !locked) {
+          return true;
+        }
+      }
+      return false;
+    };
 
     const Json reply = Json::parse(helper_response, nullptr, false);
     if (reply.is_discarded() || !reply.is_object()) {
+      const std::string err = "invalid_helper_response";
+      const bool unlocked =
+          pin_unlock_policy::CanRecheckSessionUnlockAfterError(err) &&
+          recheck_session_unlocked();
+      const auto decision =
+          pin_unlock_policy::DecideHelperErrorPolicyWithUnlockRecheck(
+              err, false, unlocked);
+      if (decision.clear_backoff_on_success &&
+          std::string_view(decision.job_status) == "accepted") {
+        pin_unlock_backoff_.RecordSuccess();
+        LOG_INFO("PIN unlock verified accepted after invalid helper response, "
+                 "session={}",
+                 client_session_id);
+        finish_job("accepted", "");
+        return;
+      }
       LOG_WARN("PIN unlock aborted: invalid helper response, session={}",
                client_session_id);
-      finish_job("expired", "invalid_helper_response");
+      finish_job(decision.job_status, err);
       return;
     }
 
@@ -3210,17 +3449,34 @@ std::string CrossDeskServiceHost::HandlePinUnlockStart(
         finish_job("accepted", "already_unlocked");
         return;
       }
-      if (injected) {
+      const bool unlocked =
+          pin_unlock_policy::CanRecheckSessionUnlockAfterError(err) &&
+          recheck_session_unlocked();
+      const auto decision =
+          pin_unlock_policy::DecideHelperErrorPolicyWithUnlockRecheck(
+              err, injected, unlocked);
+      if (decision.clear_backoff_on_success &&
+          std::string_view(decision.job_status) == "accepted") {
+        pin_unlock_backoff_.RecordSuccess();
+        LOG_INFO("PIN unlock verified accepted after helper/pipe error "
+                 "(error={}, injected={}), session={}",
+                 err, injected, client_session_id);
+        finish_job("accepted", "");
+        return;
+      }
+      if (decision.record_backoff_failure) {
         const auto cooldown = pin_unlock_backoff_.RecordFailure();
-        LOG_WARN("PIN unlock failed mid-injection (error={}); cooldown={}s",
-                 err,
+        LOG_WARN("PIN unlock failed (error={}, injected={}); status={}, "
+                 "cooldown={}s, session={}",
+                 err, injected, decision.job_status,
                  std::chrono::duration_cast<std::chrono::seconds>(cooldown)
-                     .count());
+                     .count(),
+                 client_session_id);
       } else {
         LOG_WARN("PIN unlock aborted before injection: reason={}, session={}",
                  err, client_session_id);
       }
-      finish_job("expired", err);
+      finish_job(decision.job_status, err);
       return;
     }
 

@@ -1,3 +1,7 @@
+#ifndef CROSSDESK_PIN_UNLOCK_POLICY_GUARD_
+#define CROSSDESK_PIN_UNLOCK_POLICY_GUARD_
+
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -11,6 +15,20 @@ inline constexpr uint64_t kLockCurtainThirdWakeClickMs = 1600;
 inline constexpr uint64_t kUiaSetFocusSettleMs = 100;
 inline constexpr uint64_t kUiaSetFocusRetryCooldownMs = 300;
 inline constexpr int kUiaMaxSetFocusAttempts = 4;
+
+// Tightened auto-submit unlock polling in ExecuteSecurePinUnlock (35 x 20ms = 700ms).
+inline constexpr int kPinAutoSubmitPollTicks = 35;
+inline constexpr uint64_t kPinAutoSubmitPollStepMs = 20;
+
+// Post-pipe-error WTS lock-state recheck window in CrossDeskServiceHost.
+inline constexpr uint64_t kServicePipeErrorRecheckBudgetMs = 500;
+inline constexpr uint64_t kServicePipeErrorRecheckStepMs = 25;
+
+// Graceful drain bound for in-flight secure-input pipe workers on helper stop.
+inline constexpr uint64_t kPipeClientDrainTimeoutMs = 3000;
+
+// Maximum allowed size for ProgramData\CrossDeck\last_service_update_result.json.
+inline constexpr size_t kMaxServiceUpdateResultBytes = 64 * 1024;
 
 // Coordinated timeout budgets across helper -> service -> windows_unlock.
 inline constexpr uint64_t kServiceHelperPinPipeTimeoutMs = 9000;
@@ -95,6 +113,37 @@ inline bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) {
     if (ca != cb) return false;
   }
   return true;
+}
+
+inline bool ContainsIgnoreCaseAscii(std::string_view haystack,
+                                    std::string_view needle) {
+  if (needle.empty()) return true;
+  if (needle.size() > haystack.size()) return false;
+  for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+    if (EqualsIgnoreCaseAscii(haystack.substr(i, needle.size()), needle)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+inline bool IsCredentialRejectionError(std::string_view error) {
+  return EqualsIgnoreCaseAscii(error, "pin_rejected") ||
+         EqualsIgnoreCaseAscii(error, "rejected") ||
+         EqualsIgnoreCaseAscii(error, "password_rejected") ||
+         ContainsIgnoreCaseAscii(error, "rejected");
+}
+
+inline bool IsCooldownError(std::string_view error) {
+  return EqualsIgnoreCaseAscii(error, "cooldown") ||
+         EqualsIgnoreCaseAscii(error, "pin_unlock_cooldown") ||
+         ContainsIgnoreCaseAscii(error, "cooldown");
+}
+
+// Explicit credential rejections and anti-lockout cooldowns must NEVER be
+// exempted by a session lock-state recheck.
+inline bool CanRecheckSessionUnlockAfterError(std::string_view error) {
+  return !IsCredentialRejectionError(error) && !IsCooldownError(error);
 }
 
 inline LockDesktopKind ClassifyLockDesktop(bool bound_and_active,
@@ -206,10 +255,17 @@ inline WakeAction DecideNextWakeStep(const WakeObservation& obs,
 }
 
 // Pre-injection failures (injected == false) must NEVER trigger anti-lockout
-// backoff or cause clients to discard a saved PIN.
-inline PinFailurePolicyDecision DecideHelperErrorPolicy(std::string_view error,
-                                                        bool injected) {
-  if (error == "session_already_unlocked") {
+// backoff or cause clients to discard a saved PIN. Non-rejection pipe/helper
+// errors may be resolved as accepted when WTS confirms the session unlocked.
+inline PinFailurePolicyDecision DecideHelperErrorPolicyWithUnlockRecheck(
+    std::string_view error, bool injected, bool session_verified_unlocked) {
+  if (IsCredentialRejectionError(error)) {
+    return {true, false, "rejected"};
+  }
+  if (IsCooldownError(error)) {
+    return {false, false, "expired"};
+  }
+  if (error == "session_already_unlocked" || session_verified_unlocked) {
     return {false, true, "accepted"};
   }
   if (injected) {
@@ -218,7 +274,45 @@ inline PinFailurePolicyDecision DecideHelperErrorPolicy(std::string_view error,
   return {false, false, "expired"};
 }
 
+inline PinFailurePolicyDecision DecideHelperErrorPolicy(std::string_view error,
+                                                        bool injected) {
+  return DecideHelperErrorPolicyWithUnlockRecheck(error, injected, false);
+}
+
+inline bool CanRecheckClientExpiredStatus(std::string_view status,
+                                          std::string_view reason,
+                                          uint64_t cooldown_remaining_ms) {
+  if (status != "expired") {
+    return false;
+  }
+  if (cooldown_remaining_ms > 0) {
+    return false;
+  }
+  if (IsCredentialRejectionError(reason) || IsCooldownError(reason)) {
+    return false;
+  }
+  return true;
+}
+
+inline bool ShouldPromoteClientExpiredToAccepted(std::string_view status,
+                                                 std::string_view reason,
+                                                 uint64_t cooldown_remaining_ms,
+                                                 bool console_locked) {
+  return CanRecheckClientExpiredStatus(status, reason, cooldown_remaining_ms) &&
+         !console_locked;
+}
+
+inline bool IsLastServiceUpdateResultFailure(std::string_view stage,
+                                             std::string_view error,
+                                             int64_t exit_code) {
+  return !error.empty() || exit_code != 0 ||
+         ContainsIgnoreCaseAscii(stage, "fail") ||
+         ContainsIgnoreCaseAscii(stage, "error");
+}
+
 }  // namespace crossdesk::pin_unlock_policy
+
+#endif  // CROSSDESK_PIN_UNLOCK_POLICY_GUARD_
 
 #if !defined(CROSSDESK_PIN_UNLOCK_POLICY_ONLY)
 
@@ -233,6 +327,7 @@ inline PinFailurePolicyDecision DecideHelperErrorPolicy(std::string_view error,
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -2391,9 +2486,9 @@ std::string ExecuteSecurePinUnlock(DWORD session_id, DWORD expected_logon_pid,
   wide_pin.Zero();
 
   // Windows Hello numeric PINs auto-submit when the expected length is reached.
-  // Wait ~700ms (14 x 50ms) and return early if the console unlocks immediately.
-  for (int tick = 0; tick < 14; ++tick) {
-    Sleep(50);
+  // Wait ~700ms (35 x 20ms) and return early as soon as the console unlocks.
+  for (int tick = 0; tick < kPinAutoSubmitPollTicks; ++tick) {
+    Sleep(static_cast<DWORD>(kPinAutoSubmitPollStepMs));
     if (QuerySessionLockState(session_id, &session_locked) && !session_locked) {
       Json reply;
       reply["ok"] = true;
@@ -3567,9 +3662,46 @@ std::vector<uint8_t> HandleSecureInputHelperCommand(
   return BuildTextResponseBytes(BuildErrorJson("unknown_command"));
 }
 
+struct ActivePipeClientTracker {
+  std::mutex mutex;
+  std::condition_variable cv;
+  size_t active_clients = 0;
+
+  void Enter() {
+    std::lock_guard<std::mutex> lock(mutex);
+    ++active_clients;
+  }
+
+  void Leave() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (active_clients > 0) {
+        --active_clients;
+      }
+    }
+    cv.notify_all();
+  }
+
+  bool WaitForDrain(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex);
+    return cv.wait_for(lock, timeout,
+                       [this]() { return active_clients == 0; });
+  }
+};
+
 void HandleSecureInputHelperPipeClient(
     HANDLE pipe, HANDLE event_handle,
-    std::shared_ptr<SecureSharedCaptureState> capture_state) {
+    std::shared_ptr<SecureSharedCaptureState> capture_state,
+    std::shared_ptr<ActivePipeClientTracker> client_tracker) {
+  struct ScopedPipeClientLeave {
+    std::shared_ptr<ActivePipeClientTracker> tracker;
+    ~ScopedPipeClientLeave() {
+      if (tracker) {
+        tracker->Leave();
+      }
+    }
+  } client_leave_guard{std::move(client_tracker)};
+
   char buffer[crossdesk::kSecureInputCommandBufferBytes] = {0};
   DWORD bytes_read = 0;
   DWORD error = ERROR_SUCCESS;
@@ -3640,6 +3772,7 @@ void HandleSecureInputHelperPipeClient(
 void SecureInputHelperIpcServerLoop(HANDLE stop_event, DWORD session_id) {
   auto capture_state = std::make_shared<SecureSharedCaptureState>();
   capture_state->session_id = session_id;
+  auto client_tracker = std::make_shared<ActivePipeClientTracker>();
 
   IpcSecurityAttributes security_attributes;
   if (!security_attributes.Initialize(crossdesk::kCrossDeskPrivilegedPipeSddl)) {
@@ -3712,9 +3845,33 @@ void SecureInputHelperIpcServerLoop(HANDLE stop_event, DWORD session_id) {
       }
     }
 
-    std::thread(HandleSecureInputHelperPipeClient, pipe, overlapped.hEvent,
-                capture_state)
-        .detach();
+    client_tracker->Enter();
+    try {
+      std::thread(HandleSecureInputHelperPipeClient, pipe, overlapped.hEvent,
+                  capture_state, client_tracker)
+          .detach();
+    } catch (const std::exception& ex) {
+      client_tracker->Leave();
+      LOG_ERROR("Failed to spawn secure input pipe client thread: {}",
+                ex.what());
+      DisconnectNamedPipe(pipe);
+      CloseHandle(overlapped.hEvent);
+      CloseHandle(pipe);
+    } catch (...) {
+      client_tracker->Leave();
+      LOG_ERROR("Failed to spawn secure input pipe client thread");
+      DisconnectNamedPipe(pipe);
+      CloseHandle(overlapped.hEvent);
+      CloseHandle(pipe);
+    }
+  }
+
+  const auto drain_timeout = std::chrono::milliseconds(
+      crossdesk::pin_unlock_policy::kPipeClientDrainTimeoutMs);
+  if (!client_tracker->WaitForDrain(drain_timeout)) {
+    LOG_WARN("Secure input helper timed out waiting for active pipe clients "
+             "to drain (timeout_ms={})",
+             drain_timeout.count());
   }
 
   capture_state->lifecycle.Shutdown();

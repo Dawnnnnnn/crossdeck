@@ -92,6 +92,134 @@ bool VerifyWindowsCaption(TestPlatform& backend) {
   stream->hide();
   return hidden;
 }
+
+bool VerifyFullscreenHud(TestPlatform& backend) {
+  auto stream = crossdesk::ui::StreamWindow::create();
+  auto& window = stream->window();
+  window.dispatch_resize_event(slint::LogicalSize({1280, 720}));
+  stream->show();
+  stream->set_has_frame(true);
+  stream->set_game_hud_style(1);
+  stream->set_game_hud_mode_text("P2P");
+  stream->set_game_hud_mode_tone(1);
+  stream->set_game_hud_video_latency("8 ms");
+  stream->set_game_hud_net_rtt("4 ms");
+  stream->set_game_hud_fps("60");
+  stream->set_game_hud_bitrate_loss("12.0 Mbps");
+
+  const auto render = [&] {
+    slint::platform::update_timers_and_animations();
+    backend.adapter->Render();
+  };
+  const auto hud_region_painted = [&] {
+    const int top = int(stream->get_video_area_top());
+    const auto& pixels = backend.adapter->pixels;
+    for (int y = top + 16; y < top + 120; ++y) {
+      for (int x = 1024; x < 1264; ++x) {
+        const auto p = pixels[y * 1280 + x];
+        if (p.r > 0 || p.g > 0 || p.b > 0) return true;
+      }
+    }
+    return false;
+  };
+  const auto hud_status_dot_painted = [&] {
+    const int top = int(stream->get_video_area_top());
+    const auto& pixels = backend.adapter->pixels;
+    for (int y = top + 16; y < top + 60; ++y) {
+      for (int x = 1024; x < 1264; ++x) {
+        const auto p = pixels[y * 1280 + x];
+        if (p.g >= 150 && int(p.g) > int(p.r) + 60) return true;
+      }
+    }
+    return false;
+  };
+
+  // Windowed mode must not render the fullscreen HUD.
+  stream->set_fullscreen_enabled(false);
+  stream->set_game_mode_enabled(false);
+  stream->set_extended_display_mode(false);
+  render();
+  if (hud_region_painted()) {
+    std::cerr << "Fullscreen HUD must not render in windowed mode\n";
+    stream->hide();
+    return false;
+  }
+
+  // Normal fullscreen (game-mode-enabled = false) must render the HUD while
+  // preserving the fullscreen control handle and 100% click-through.
+  stream->set_fullscreen_enabled(true);
+  render();
+  if (!hud_region_painted() || !hud_status_dot_painted()) {
+    std::cerr << "Normal fullscreen must render the top-right translucent HUD\n";
+    stream->hide();
+    return false;
+  }
+  if (!stream->get_control_handle_visible()) {
+    std::cerr << "Normal fullscreen must keep the floating control handle visible\n";
+    stream->hide();
+    return false;
+  }
+  if (stream->invoke_is_local_control_area(1200, 50)) {
+    std::cerr << "Fullscreen HUD must remain 100% click-through\n";
+    stream->hide();
+    return false;
+  }
+
+  // Transparent HUD style (2) must also render in normal fullscreen.
+  stream->set_game_hud_style(2);
+  render();
+  if (!hud_status_dot_painted()) {
+    std::cerr << "Normal fullscreen must render the transparent HUD style\n";
+    stream->hide();
+    return false;
+  }
+
+  // Extended display mode must suppress the fullscreen HUD.
+  stream->set_game_hud_style(1);
+  stream->set_extended_display_mode(true);
+  stream->set_extended_display_state(2);
+  render();
+  if (hud_region_painted()) {
+    std::cerr << "Extended display mode must not render the fullscreen HUD\n";
+    stream->hide();
+    return false;
+  }
+
+  // Leaving extended display restores the HUD; modal-visible, direct-scanout,
+  // and style=0 must each hide it cleanly.
+  stream->set_extended_display_mode(false);
+  render();
+  if (!hud_status_dot_painted()) {
+    std::cerr << "Leaving extended display must restore the fullscreen HUD\n";
+    stream->hide();
+    return false;
+  }
+  stream->set_remote_update_visible(true);
+  render();
+  if (hud_status_dot_painted()) {
+    std::cerr << "Modal dialogs must suppress the fullscreen HUD\n";
+    stream->hide();
+    return false;
+  }
+  stream->set_remote_update_visible(false);
+  stream->set_direct_scanout_active(true);
+  render();
+  if (hud_region_painted()) {
+    std::cerr << "DirectScanout active must suppress the Slint fullscreen HUD\n";
+    stream->hide();
+    return false;
+  }
+  stream->set_direct_scanout_active(false);
+  stream->set_game_hud_style(0);
+  render();
+  if (hud_region_painted()) {
+    std::cerr << "HUD style Off (0) must hide the fullscreen HUD\n";
+    stream->hide();
+    return false;
+  }
+  stream->hide();
+  return true;
+}
 }  // namespace
 
 int main() {
@@ -100,6 +228,10 @@ int main() {
   slint::platform::set_platform(std::move(platform));
   if (!VerifyWindowsCaption(*backend)) {
     std::cerr << "Windows caption buttons and video must follow the current caption height\n";
+    return 1;
+  }
+  if (!VerifyFullscreenHud(*backend)) {
+    std::cerr << "Fullscreen HUD visibility rules failed\n";
     return 1;
   }
   auto stream = crossdesk::ui::StreamWindow::create();
