@@ -489,6 +489,9 @@ struct RemoteSession {
   AutoMatchResolutionMode auto_match_resolution_mode_ =
       AutoMatchResolutionMode::off;
   uint32_t auto_match_resolution_request_id_ = 0;
+  uint64_t auto_match_resolution_request_tick_ = 0;
+  uint64_t auto_match_resolution_host_info_gen_ = 0;
+  AutoMatchClientRetryState auto_match_resolution_retry_;
   std::string auto_match_resolution_reason_;
   struct RemoteDisplayDpiView {
     int display_id = -1;

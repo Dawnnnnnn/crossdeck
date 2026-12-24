@@ -498,11 +498,21 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
       runtime->BeginDisplayResolutionStartup(remote_id, handler);
     } else {
       runtime->ForgetControllerTrust(remote_id, handler);
-      std::lock_guard lock(runtime->display_resolution_commands_mutex_);
-      std::erase_if(runtime->display_resolution_commands_, [&](const auto& request) {
-        return request.remote_id == remote_id;
-      });
-      runtime->initial_display_resolutions_.erase(remote_id);
+      {
+        std::lock_guard lock(runtime->display_resolution_commands_mutex_);
+        std::erase_if(runtime->display_resolution_commands_, [&](const auto& request) {
+          return request.remote_id == remote_id;
+        });
+        runtime->initial_display_resolutions_.erase(remote_id);
+      }
+      {
+        std::lock_guard lock(runtime->auto_match_commands_mutex_);
+        std::erase_if(runtime->auto_match_commands_, [&](const auto& item) {
+          return item.remote_id == remote_id;
+        });
+        runtime->deferred_auto_match_.Cancel(remote_id);
+        runtime->deferred_auto_match_sources_.erase(remote_id);
+      }
     }
 #ifdef _WIN32
     if (runtime->unattended_host_) {
@@ -568,9 +578,15 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
         const bool extended_display_only = props->extended_display_only_.load();
         const bool no_screen_only =
             file_only || tunnel_only || remote_update_only;
+        bool auto_match_enabled = false;
+        {
+          std::lock_guard lock(props->display_resolution_mutex_);
+          auto_match_enabled = props->auto_match_resolution_enabled_;
+        }
         auto info = runtime->BuildHostInformation(
             true,
-            (no_screen_only || remote_app_only || extended_display_only)
+            (no_screen_only || remote_app_only || extended_display_only ||
+             auto_match_enabled)
                 ? std::vector<DisplayResolutionPreference>{}
                 : runtime->remote_display_settings_.GetResolutions(
                       props->device_preference_key_));
@@ -704,6 +720,9 @@ void PeerEventHandler::ProcessConnectionStatus(MiniRtcConnectionStatus status,
           props->auto_match_resolution_failed_ = false;
           props->auto_match_resolution_initial_sent_ = false;
           props->auto_match_resolution_mode_ = AutoMatchResolutionMode::off;
+          props->auto_match_resolution_request_tick_ = 0;
+          props->auto_match_resolution_host_info_gen_ = 0;
+          props->auto_match_resolution_retry_.Reset();
           props->auto_match_resolution_reason_.clear();
           props->remote_dpi_supported_ = false;
           props->remote_dpi_by_display_.clear();

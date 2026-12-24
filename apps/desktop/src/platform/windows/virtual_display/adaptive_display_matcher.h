@@ -129,6 +129,10 @@ struct AdaptiveVirtualProvisionOutput {
 struct AdaptiveDisplayBackend {
   std::function<bool()> is_user_desktop_active;
   std::function<bool()> is_privacy_display_active;
+  // Optional: distinguishes privacy output transitioning (plugging/restoring)
+  // from steady-state isolated mode so callers can defer and re-run as soon as
+  // isolation settles.
+  std::function<bool()> is_privacy_display_transitioning;
   std::function<bool(int display_slot, const std::string& display_key,
                      AdaptivePhysicalTarget* out)>
       resolve_physical_target;
@@ -233,6 +237,16 @@ class AdaptiveDisplayMatcher {
         !backend_.is_user_desktop_active()) {
       result.status = AdaptiveMatchStatus::kDesktopUnavailable;
       result.reason = "user_desktop_inactive";
+      return result;
+    }
+
+    const bool privacy_transitioning =
+        backend_.is_privacy_display_transitioning &&
+        backend_.is_privacy_display_transitioning();
+    if (privacy_transitioning) {
+      result.status = AdaptiveMatchStatus::kBlockedByPrivacy;
+      result.active_mode = mode_;
+      result.reason = "privacy_display_transitioning";
       return result;
     }
 
@@ -580,6 +594,10 @@ class AdaptiveDisplayMatcher {
  private:
   AdaptiveRestoreResult DrainPendingVirtualReleaseLocked() {
     if (!pending_virtual_release_) return {true, false, ""};
+    if (backend_.is_privacy_display_transitioning &&
+        backend_.is_privacy_display_transitioning()) {
+      return {false, true, "privacy_display_transitioning"};
+    }
     if (backend_.is_privacy_display_active &&
         backend_.is_privacy_display_active()) {
       return {false, true, "privacy_display_active"};
@@ -605,6 +623,27 @@ class AdaptiveDisplayMatcher {
     }
 
     if (mode_ == AdaptiveMatchMode::kPhysicalSwitched) {
+      if (saved_physical_was_privacy_isolated_ &&
+          backend_.is_privacy_display_active &&
+          !backend_.is_privacy_display_active()) {
+        // Privacy isolation has already ended and unplugged the isolated
+        // virtual display while restoring physical topology. No user desktop
+        // Win32 call is needed, so clear stale state even while locked.
+        saved_physical_restore_ = nullptr;
+        saved_physical_key_.clear();
+        saved_original_width_ = 0;
+        saved_original_height_ = 0;
+        saved_physical_was_privacy_isolated_ = false;
+        mode_ = AdaptiveMatchMode::kInactive;
+        return DrainPendingVirtualReleaseLocked();
+      }
+      if (saved_physical_was_privacy_isolated_ &&
+          backend_.is_privacy_display_transitioning &&
+          backend_.is_privacy_display_transitioning()) {
+        // Privacy isolation is currently tearing down or switching display
+        // topology; defer instead of racing display mode calls with unplug.
+        return {false, true, "privacy_display_transitioning"};
+      }
       if (backend_.is_user_desktop_active &&
           !backend_.is_user_desktop_active()) {
         return {false, true, "user_desktop_inactive"};
@@ -613,8 +652,7 @@ class AdaptiveDisplayMatcher {
       if (!ok && saved_physical_was_privacy_isolated_ &&
           backend_.is_privacy_display_active &&
           !backend_.is_privacy_display_active()) {
-        // Privacy mode has already ended and unplugged the isolated virtual
-        // display while restoring the physical topology.
+        // Privacy mode ended concurrently with the restore attempt.
         ok = true;
       }
       if (!ok) {
@@ -626,10 +664,14 @@ class AdaptiveDisplayMatcher {
       saved_original_height_ = 0;
       saved_physical_was_privacy_isolated_ = false;
       mode_ = AdaptiveMatchMode::kInactive;
-      return {true, false, ""};
+      return DrainPendingVirtualReleaseLocked();
     }
 
     // mode_ == AdaptiveMatchMode::kVirtualDisplay
+    if (backend_.is_privacy_display_transitioning &&
+        backend_.is_privacy_display_transitioning()) {
+      return {false, true, "privacy_display_transitioning"};
+    }
     if (backend_.is_privacy_display_active &&
         backend_.is_privacy_display_active()) {
       return {false, true, "privacy_display_active"};

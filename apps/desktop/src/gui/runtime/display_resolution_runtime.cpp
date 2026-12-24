@@ -14,6 +14,7 @@
 
 #ifdef _WIN32
 #include "interactive_desktop.h"
+#include "platform/windows/privacy/privacy_display_off.h"
 #include "platform/windows/screen_capturer/display_resolution_win.h"
 #elif defined(__APPLE__)
 #include "platform/macos/screen_capturer/display_resolution_mac.h"
@@ -69,6 +70,7 @@ void GuiRuntime::QueueDisplayResolutionChange(
   if (events.get() != source || !IsAuthorizedController(id))
     return;
   if (extended_display_.SuppressesDesktopVideo(id)) return;
+  ClearDeferredAutoMatch(id);
   std::lock_guard lock(display_resolution_commands_mutex_);
   if (display_resolution_commands_.size() >= kMaxDisplayResolutionCommands) {
     LOG_WARN("Display resolution: request={} slot={} queue full", change.request_id, change.display_id);
@@ -86,11 +88,20 @@ void GuiRuntime::QueueAutoMatchResolutionCommand(
       UsesHostMirror(id))
     return;
   if (extended_display_.SuppressesDesktopVideo(id)) return;
-  std::lock_guard lock(auto_match_commands_mutex_);
-  if (auto_match_commands_.size() >= kMaxDisplayResolutionCommands) {
-    auto_match_commands_.pop_front();
+  {
+    std::lock_guard lock(auto_match_commands_mutex_);
+    if (auto_match_commands_.size() >= kMaxDisplayResolutionCommands) {
+      auto_match_commands_.pop_front();
+    }
+    auto_match_commands_.push_back({id, events, command, epoch});
   }
-  auto_match_commands_.push_back({id, events, command, epoch});
+  if (command.enabled) {
+    std::lock_guard lock(display_resolution_commands_mutex_);
+    if (auto found = initial_display_resolutions_.find(id);
+        found != initial_display_resolutions_.end()) {
+      found->second.state.preferences.clear();
+    }
+  }
 }
 
 void GuiRuntime::QueueDisplayDpiCommand(const std::string &id,
@@ -534,6 +545,144 @@ bool GuiRuntime::VerifyWindowsDisplayResolution(PendingDisplayResolution &comman
 }
 #endif
 
+void GuiRuntime::ClearDeferredAutoMatch(const std::string &remote_id) {
+  std::lock_guard lock(auto_match_commands_mutex_);
+  deferred_auto_match_.Cancel(remote_id);
+  deferred_auto_match_sources_.erase(remote_id);
+}
+
+void GuiRuntime::ClearInitialDisplayResolutionsForAutoMatch(
+    const std::string &extra_remote_id) {
+  const auto current_epoch = display_resolution_epoch_.load();
+  std::set<std::string> targets;
+  if (!extra_remote_id.empty()) {
+    targets.insert(extra_remote_id);
+  }
+  if (!auto_match_owner_remote_id_.empty() &&
+      auto_match_owner_epoch_ == current_epoch) {
+    const auto owner_source = auto_match_owner_source_.lock();
+    if (owner_source && owner_source->IsActive() &&
+        owner_source == ControllerEvents(auto_match_owner_remote_id_) &&
+        IsAuthorizedController(auto_match_owner_remote_id_)) {
+      targets.insert(auto_match_owner_remote_id_);
+    }
+  }
+  std::vector<std::pair<std::string, std::weak_ptr<PeerEventHandler>>>
+      candidates;
+  {
+    std::lock_guard lock(auto_match_commands_mutex_);
+    for (const auto &item : auto_match_commands_) {
+      if (item.command.enabled && item.epoch == current_epoch) {
+        candidates.emplace_back(item.remote_id, item.source);
+      }
+    }
+    for (const auto &entry : deferred_auto_match_.Entries()) {
+      if (entry.second.epoch != current_epoch) continue;
+      const auto src_it = deferred_auto_match_sources_.find(entry.first);
+      if (src_it == deferred_auto_match_sources_.end()) continue;
+      candidates.emplace_back(entry.first, src_it->second);
+    }
+  }
+  for (const auto &[remote_id, weak_source] : candidates) {
+    const auto src = weak_source.lock();
+    if (src && src->IsActive() && src == ControllerEvents(remote_id) &&
+        IsAuthorizedController(remote_id)) {
+      targets.insert(remote_id);
+    }
+  }
+  if (targets.empty()) return;
+  std::lock_guard lock(display_resolution_commands_mutex_);
+  for (const auto &remote_id : targets) {
+    if (auto found = initial_display_resolutions_.find(remote_id);
+        found != initial_display_resolutions_.end()) {
+      found->second.state.preferences.clear();
+    }
+  }
+}
+
+void GuiRuntime::ForceRestoreAutoMatchDisplay() {
+#ifdef _WIN32
+  if (!adaptive_display_matcher_ ||
+      !adaptive_display_matcher_->HasPendingRestore()) {
+    return;
+  }
+  AdaptiveRestoreResult restored;
+  {
+    std::lock_guard lock(native_display_resolution_mutex);
+    restored = adaptive_display_matcher_->Restore();
+  }
+  if (restored.restored) {
+    LOG_INFO("Auto-match resolution: restored host display before lock/disconnect");
+    auto_match_owner_remote_id_.clear();
+    auto_match_owner_epoch_ = 0;
+    auto_match_owner_source_.reset();
+    next_display_resolution_poll_ = 0;
+  }
+#endif
+}
+
+void GuiRuntime::RestoreAutoMatchOwnerIfDisconnected() {
+  // Restore automatically when the owning controller disconnects, when its
+  // session epoch/source no longer matches (e.g. rapid reconnect by the same
+  // controller ID), or when no interactive controllers remain.
+  const auto controllers = ConnectedControllers();
+  const auto current_epoch = display_resolution_epoch_.load();
+  bool owner_still_connected = false;
+  if (!auto_match_owner_remote_id_.empty()) {
+    const auto owner_source = auto_match_owner_source_.lock();
+    owner_still_connected =
+        !stopping_ &&
+        auto_match_owner_epoch_ == current_epoch &&
+        owner_source && owner_source->IsActive() &&
+        owner_source == ControllerEvents(auto_match_owner_remote_id_) &&
+        IsAuthorizedController(auto_match_owner_remote_id_) &&
+        std::find(controllers.begin(), controllers.end(),
+                  auto_match_owner_remote_id_) != controllers.end();
+  }
+  bool has_interactive = false;
+  {
+    std::shared_lock lock(connection_status_mutex_);
+    has_interactive = privacy_sessions_.HasInteractiveControllers();
+  }
+#ifdef _WIN32
+  if (adaptive_display_matcher_ &&
+      adaptive_display_matcher_->HasPendingRestore() &&
+      (!owner_still_connected || !has_interactive)) {
+    AdaptiveRestoreResult restored;
+    {
+      std::lock_guard lock(native_display_resolution_mutex);
+      restored = adaptive_display_matcher_->Restore();
+    }
+    if (restored.restored) {
+      LOG_INFO("Auto-match resolution: restored host display after controller disconnect");
+      auto_match_owner_remote_id_.clear();
+      auto_match_owner_epoch_ = 0;
+      auto_match_owner_source_.reset();
+      next_display_resolution_poll_ = 0;
+      ScheduleDisplayDpiAnnounce("");
+      devices_.RequestDesktopKeyframe();
+    } else if (!restored.deferred) {
+      LOG_WARN("Auto-match resolution: restore failed: {}", restored.reason);
+    }
+  } else if (!auto_match_owner_remote_id_.empty() &&
+             (!owner_still_connected || !has_interactive) &&
+             (!adaptive_display_matcher_ ||
+              !adaptive_display_matcher_->HasPendingRestore())) {
+    auto_match_owner_remote_id_.clear();
+    auto_match_owner_epoch_ = 0;
+    auto_match_owner_source_.reset();
+  }
+#else
+  if (!auto_match_owner_remote_id_.empty() &&
+      (!owner_still_connected || !has_interactive)) {
+    auto_match_owner_remote_id_.clear();
+    auto_match_owner_epoch_ = 0;
+    auto_match_owner_source_.reset();
+    RestoreHostDisplayResolutions(!has_interactive);
+  }
+#endif
+}
+
 void GuiRuntime::HandleAutoMatchResolutionChanges() {
   const auto send_status = [&](const std::string &remote_id,
                                const AutoMatchResolutionStatus &status) {
@@ -557,71 +706,162 @@ void GuiRuntime::HandleAutoMatchResolutionChanges() {
     std::memcpy(dst, src.data(), n);
     dst[n] = '\0';
   };
-
-  // Restore automatically when the owning controller disconnects or no
-  // interactive controllers remain (and retry any deferred restore once
-  // privacy display isolation finishes).
-  const auto controllers = ConnectedControllers();
-  bool owner_still_connected = false;
-  if (!auto_match_owner_remote_id_.empty()) {
-    owner_still_connected =
-        std::find(controllers.begin(), controllers.end(),
-                  auto_match_owner_remote_id_) != controllers.end();
-  }
-  bool has_interactive = false;
-  {
-    std::shared_lock lock(connection_status_mutex_);
-    has_interactive = privacy_sessions_.HasInteractiveControllers();
-  }
+  const auto probe_host_env = [&]() -> AutoMatchHostEnvironment {
+    AutoMatchHostEnvironment env{};
 #ifdef _WIN32
-  if (adaptive_display_matcher_ &&
-      adaptive_display_matcher_->HasPendingRestore() &&
-      (!owner_still_connected || !has_interactive)) {
-    std::lock_guard lock(native_display_resolution_mutex);
-    const auto restored = adaptive_display_matcher_->Restore();
-    if (restored.restored) {
-      LOG_INFO("Auto-match resolution: restored host display after controller disconnect");
-      auto_match_owner_remote_id_.clear();
-      next_display_resolution_poll_ = 0;
-      devices_.RequestDesktopKeyframe();
-    } else if (!restored.deferred) {
-      LOG_WARN("Auto-match resolution: restore failed: {}", restored.reason);
-    }
-  }
+    env.user_desktop_active = IsCurrentSessionUserDesktopActive();
+    env.defer_display_publication = DeferDisplayPublication();
+    const auto privacy_state = GetWindowsPrivacyOutputState();
+    env.privacy_active = (privacy_state != PrivacyOutputState::inactive);
+    env.privacy_transitioning =
+        (privacy_state == PrivacyOutputState::transitioning);
 #else
-  if (!auto_match_owner_remote_id_.empty() &&
-      (!owner_still_connected || !has_interactive)) {
-    auto_match_owner_remote_id_.clear();
-    RestoreHostDisplayResolutions(!has_interactive);
-  }
+    env.user_desktop_active = true;
+    env.defer_display_publication = false;
+    env.privacy_active = false;
+    env.privacy_transitioning = false;
 #endif
-
-  for (size_t budget = kMaxDisplayResolutionCommands; budget > 0; --budget) {
-    PendingAutoMatchResolution item;
-    {
-      std::lock_guard lock(auto_match_commands_mutex_);
-      if (auto_match_commands_.empty()) break;
-      item = std::move(auto_match_commands_.front());
-      auto_match_commands_.pop_front();
+    return env;
+  };
+  const auto prune_deferred_epoch = [&](uint64_t current_epoch) {
+    std::lock_guard lock(auto_match_commands_mutex_);
+    deferred_auto_match_.PruneEpoch(current_epoch);
+    for (auto it = deferred_auto_match_sources_.begin();
+         it != deferred_auto_match_sources_.end();) {
+      if (!deferred_auto_match_.HasPending(it->first)) {
+        it = deferred_auto_match_sources_.erase(it);
+      } else {
+        ++it;
+      }
     }
-    const auto source = item.source.lock();
-    const bool active =
-        !stopping_ && item.epoch == display_resolution_epoch_.load() &&
-        source && source->IsActive() &&
-        source == ControllerEvents(item.remote_id) &&
-        IsAuthorizedController(item.remote_id);
-    if (!active) continue;
+  };
 
+  const auto execute_auto_match = [&](const std::string &remote_id,
+                                      const std::shared_ptr<PeerEventHandler> &source,
+                                      uint64_t epoch,
+                                      const AutoMatchResolutionCommand &command,
+                                      bool is_deferred_retry,
+                                      const DeferredAutoMatchEntry *prior_deferred) {
     AutoMatchResolutionStatus status{};
     status.supported = !unattended_host_ && UserSessionFeaturesAvailable();
-    status.request_id = item.command.request_id;
+    status.request_id = command.request_id;
 
     if (!status.supported) {
+      ClearDeferredAutoMatch(remote_id);
       status.failed = true;
       copy_reason(status.reason, "unsupported");
-      send_status(item.remote_id, status);
-      continue;
+      send_status(remote_id, status);
+      return;
     }
+
+    const uint64_t now = SDL_GetTicks();
+    const std::string previous_reason =
+        prior_deferred ? prior_deferred->last_reason : std::string{};
+
+    if (!command.enabled) {
+      ClearDeferredAutoMatch(remote_id);
+#ifdef _WIN32
+      if (!adaptive_display_matcher_) {
+        adaptive_display_matcher_ = std::make_unique<AdaptiveDisplayMatcher>(
+            MakeWindowsAdaptiveDisplayBackend([this]() -> ScreenCapturer * {
+              return devices_.screen_capturer();
+            }));
+      }
+      AdaptiveRestoreResult restored;
+      {
+        std::lock_guard lock(native_display_resolution_mutex);
+        restored = adaptive_display_matcher_->Restore();
+      }
+      if (auto_match_owner_remote_id_ == remote_id) {
+        auto_match_owner_remote_id_.clear();
+        auto_match_owner_epoch_ = 0;
+        auto_match_owner_source_.reset();
+      }
+      status.active = false;
+      status.mode = AutoMatchResolutionMode::off;
+      status.failed = !restored.restored && !restored.deferred;
+      copy_reason(status.reason, restored.reason);
+      LOG_INFO("Auto-match resolution: disable request={} restored={} deferred={} reason={}",
+               command.request_id, restored.restored, restored.deferred,
+               restored.reason);
+      if (restored.restored) {
+        next_display_resolution_poll_ = 0;
+        ScheduleDisplayDpiAnnounce("");
+        devices_.RequestDesktopKeyframe();
+      }
+#else
+      if (auto_match_owner_remote_id_ == remote_id) {
+        auto_match_owner_remote_id_.clear();
+        auto_match_owner_epoch_ = 0;
+        auto_match_owner_source_.reset();
+        RestoreHostDisplayResolutions(true);
+        next_display_resolution_poll_ = 0;
+        ScheduleDisplayDpiAnnounce("");
+        devices_.RequestDesktopKeyframe();
+      }
+      status.active = false;
+      status.mode = AutoMatchResolutionMode::off;
+      status.failed = false;
+#endif
+      send_status(remote_id, status);
+      return;
+    }
+
+    // Any enabled auto-match command overrides remembered startup modes and
+    // supersedes an earlier deferred entry for this controller.
+    ClearInitialDisplayResolutionsForAutoMatch(remote_id);
+    if (!is_deferred_retry) {
+      ClearDeferredAutoMatch(remote_id);
+    }
+
+    const auto defer_or_finalize = [&](const std::string &reason,
+                                       const char *status_name) {
+      const bool still_active =
+          !stopping_ && epoch == display_resolution_epoch_.load() &&
+          source && source->IsActive() &&
+          source == ControllerEvents(remote_id) &&
+          IsAuthorizedController(remote_id) &&
+          !UsesHostMirror(remote_id) &&
+          !extended_display_.SuppressesDesktopVideo(remote_id);
+      if (!still_active) {
+        ClearDeferredAutoMatch(remote_id);
+        return;
+      }
+      DeferredAutoMatchEntry entry =
+          prior_deferred ? *prior_deferred : DeferredAutoMatchEntry{};
+      entry.remote_id = remote_id;
+      entry.epoch = epoch;
+      entry.request_id = command.request_id;
+      entry.target_width = command.target_width;
+      entry.target_height = command.target_height;
+      entry.allow_virtual_display = command.allow_virtual_display;
+      bool deferred = false;
+      {
+        std::lock_guard lock(auto_match_commands_mutex_);
+        if (stopping_ || epoch != display_resolution_epoch_.load() ||
+            !source->IsActive()) {
+          deferred_auto_match_.Cancel(remote_id);
+          deferred_auto_match_sources_.erase(remote_id);
+          return;
+        }
+        deferred = deferred_auto_match_.Defer(std::move(entry), reason, now);
+        if (deferred) {
+          deferred_auto_match_sources_[remote_id] = source;
+        } else {
+          deferred_auto_match_sources_.erase(remote_id);
+        }
+      }
+      const bool should_report =
+          !is_deferred_retry || !deferred || reason != previous_reason;
+      if (should_report) {
+        LOG_INFO("Auto-match resolution: request={} target={}x{} status={} mode={} applied={}x{} reason={} deferred={} retry={}",
+                 command.request_id, command.target_width, command.target_height,
+                 status_name, static_cast<int>(status.mode),
+                 status.applied_width, status.applied_height, reason,
+                 deferred, is_deferred_retry);
+        send_status(remote_id, status);
+      }
+    };
 
 #ifdef _WIN32
     if (!adaptive_display_matcher_) {
@@ -630,36 +870,30 @@ void GuiRuntime::HandleAutoMatchResolutionChanges() {
             return devices_.screen_capturer();
           }));
     }
-    if (!item.command.enabled) {
-      AdaptiveRestoreResult restored;
-      {
-        std::lock_guard lock(native_display_resolution_mutex);
-        restored = adaptive_display_matcher_->Restore();
-      }
-      if (auto_match_owner_remote_id_ == item.remote_id) {
-        auto_match_owner_remote_id_.clear();
-      }
+
+    const AutoMatchHostEnvironment env = probe_host_env();
+    if (!env.user_desktop_active) {
       status.active = false;
       status.mode = AutoMatchResolutionMode::off;
-      status.failed = !restored.restored && !restored.deferred;
-      copy_reason(status.reason, restored.reason);
-      LOG_INFO("Auto-match resolution: disable request={} restored={} deferred={} reason={}",
-               item.command.request_id, restored.restored, restored.deferred,
-               restored.reason);
-      if (restored.restored) {
-        next_display_resolution_poll_ = 0;
-        ScheduleDisplayDpiAnnounce("");
-        devices_.RequestDesktopKeyframe();
-      }
-      send_status(item.remote_id, status);
-      continue;
+      status.failed = true;
+      copy_reason(status.reason, "user_desktop_inactive");
+      defer_or_finalize("user_desktop_inactive", "desktop_unavailable");
+      return;
+    }
+    if (env.defer_display_publication || env.privacy_transitioning) {
+      status.active = false;
+      status.mode = AutoMatchResolutionMode::off;
+      status.failed = true;
+      copy_reason(status.reason, "privacy_display_transitioning");
+      defer_or_finalize("privacy_display_transitioning", "blocked_by_privacy");
+      return;
     }
 
     AdaptiveMatchRequest request{};
-    request.target_width = item.command.target_width;
-    request.target_height = item.command.target_height;
+    request.target_width = command.target_width;
+    request.target_height = command.target_height;
     request.display_slot = selected_display_.load();
-    request.allow_virtual_display = item.command.allow_virtual_display;
+    request.allow_virtual_display = command.allow_virtual_display;
     request.allow_driver_install = false;
     AdaptiveMatchResult result;
     {
@@ -681,36 +915,36 @@ void GuiRuntime::HandleAutoMatchResolutionChanges() {
     status.applied_width = result.applied_width;
     status.applied_height = result.applied_height;
     status.failed = !result.Succeeded();
-    copy_reason(status.reason,
-                result.reason.empty() ? AdaptiveMatchStatusName(result.status)
-                                      : result.reason);
-    if (result.Succeeded() &&
-        result.active_mode != AdaptiveMatchMode::kInactive) {
-      auto_match_owner_remote_id_ = item.remote_id;
-      next_display_resolution_poll_ = 0;
-      ScheduleDisplayDpiAnnounce("");
-      devices_.RequestDesktopKeyframe();
-    }
-    LOG_INFO("Auto-match resolution: request={} target={}x{} status={} mode={} applied={}x{} reason={}",
-             item.command.request_id, request.target_width, request.target_height,
-             AdaptiveMatchStatusName(result.status), static_cast<int>(status.mode),
-             status.applied_width, status.applied_height, status.reason);
-    send_status(item.remote_id, status);
-#else
-    if (!item.command.enabled) {
-      if (auto_match_owner_remote_id_ == item.remote_id) {
-        auto_match_owner_remote_id_.clear();
-        RestoreHostDisplayResolutions(true);
-        next_display_resolution_poll_ = 0;
+    const std::string reason =
+        result.reason.empty() ? AdaptiveMatchStatusName(result.status)
+                              : result.reason;
+    copy_reason(status.reason, reason);
+
+    if (result.Succeeded()) {
+      ClearDeferredAutoMatch(remote_id);
+      if (result.active_mode != AdaptiveMatchMode::kInactive) {
+        auto_match_owner_remote_id_ = remote_id;
+        auto_match_owner_epoch_ = epoch;
+        auto_match_owner_source_ = source;
       }
-      status.active = false;
-      status.mode = AutoMatchResolutionMode::off;
-      status.failed = false;
-      send_status(item.remote_id, status);
-      continue;
+      if (result.active_mode != AdaptiveMatchMode::kInactive ||
+          is_deferred_retry) {
+        next_display_resolution_poll_ = 0;
+        ScheduleDisplayDpiAnnounce("");
+        devices_.RequestDesktopKeyframe();
+      }
+      LOG_INFO("Auto-match resolution: request={} target={}x{} status={} mode={} applied={}x{} reason={} retry={}",
+               command.request_id, request.target_width, request.target_height,
+               AdaptiveMatchStatusName(result.status),
+               static_cast<int>(status.mode), status.applied_width,
+               status.applied_height, status.reason, is_deferred_retry);
+      send_status(remote_id, status);
+      return;
     }
-    const DisplayResolution target{item.command.target_width,
-                                   item.command.target_height};
+
+    defer_or_finalize(reason, AdaptiveMatchStatusName(result.status));
+#else
+    const DisplayResolution target{command.target_width, command.target_height};
     const int slot = selected_display_.load();
     const auto available = QueryHostDisplayResolutions();
     const auto display = std::find_if(available.begin(), available.end(),
@@ -720,42 +954,138 @@ void GuiRuntime::HandleAutoMatchResolutionChanges() {
     if (display == available.end()) {
       status.failed = true;
       copy_reason(status.reason, "display_unavailable");
-    } else if (display->current == target) {
+      defer_or_finalize("display_unavailable", "display_unavailable");
+      return;
+    }
+    if (display->current == target) {
+      ClearDeferredAutoMatch(remote_id);
       status.active = true;
       status.mode = AutoMatchResolutionMode::unchanged;
       status.applied_width = target.width;
       status.applied_height = target.height;
-    } else if (std::find(display->modes.begin(), display->modes.end(), target) !=
-               display->modes.end()) {
+      if (is_deferred_retry) {
+        next_display_resolution_poll_ = 0;
+        ScheduleDisplayDpiAnnounce("");
+        devices_.RequestDesktopKeyframe();
+      }
+      send_status(remote_id, status);
+      return;
+    }
+    if (std::find(display->modes.begin(), display->modes.end(), target) !=
+        display->modes.end()) {
       const DisplayResolutionChange change{display->display_id,
                                            display->display_key, target,
-                                           item.command.request_id, false};
+                                           command.request_id, false};
       if (ApplyHostDisplayResolution(change)) {
-        auto_match_owner_remote_id_ = item.remote_id;
+        ClearDeferredAutoMatch(remote_id);
+        auto_match_owner_remote_id_ = remote_id;
+        auto_match_owner_epoch_ = epoch;
+        auto_match_owner_source_ = source;
         status.active = true;
         status.mode = AutoMatchResolutionMode::physical;
         status.applied_width = target.width;
         status.applied_height = target.height;
         next_display_resolution_poll_ = 0;
+        ScheduleDisplayDpiAnnounce("");
         devices_.RequestDesktopKeyframe();
-      } else {
-        status.failed = true;
-        copy_reason(status.reason, "physical_switch_failed");
+        send_status(remote_id, status);
+        return;
       }
-    } else {
+      ClearDeferredAutoMatch(remote_id);
       status.failed = true;
-      copy_reason(status.reason, "physical_unsupported");
+      copy_reason(status.reason, "physical_switch_failed");
+      send_status(remote_id, status);
+      return;
     }
-    send_status(item.remote_id, status);
+    ClearDeferredAutoMatch(remote_id);
+    status.failed = true;
+    copy_reason(status.reason, "physical_unsupported");
+    send_status(remote_id, status);
 #endif
+  };
+
+  // Process newly queued commands first so disable / newer enabled commands
+  // cancel or replace any pending deferred item before it wakes.
+  for (size_t budget = kMaxDisplayResolutionCommands; budget > 0; --budget) {
+    PendingAutoMatchResolution item;
+    {
+      std::lock_guard lock(auto_match_commands_mutex_);
+      if (auto_match_commands_.empty()) break;
+      item = std::move(auto_match_commands_.front());
+      auto_match_commands_.pop_front();
+    }
+    const auto source = item.source.lock();
+    const bool active =
+        !stopping_ && item.epoch == display_resolution_epoch_.load() &&
+        source && source->IsActive() &&
+        source == ControllerEvents(item.remote_id) &&
+        IsAuthorizedController(item.remote_id);
+    if (!active) continue;
+    execute_auto_match(item.remote_id, source, item.epoch, item.command,
+                       /*is_deferred_retry=*/false, nullptr);
+  }
+
+  // Wake any deferred items whose blocking condition has cleared on this tick.
+  const auto current_epoch = display_resolution_epoch_.load();
+  prune_deferred_epoch(current_epoch);
+  bool has_deferred = false;
+  {
+    std::lock_guard lock(auto_match_commands_mutex_);
+    has_deferred = !deferred_auto_match_.Empty();
+  }
+  if (!has_deferred || stopping_) return;
+
+  const AutoMatchHostEnvironment env = probe_host_env();
+  const uint64_t now = SDL_GetTicks();
+  std::vector<std::pair<DeferredAutoMatchEntry, std::weak_ptr<PeerEventHandler>>>
+      ready_items;
+  {
+    std::lock_guard lock(auto_match_commands_mutex_);
+    auto ready = deferred_auto_match_.TakeAllReady(current_epoch, env, now);
+    for (auto &entry : ready) {
+      std::weak_ptr<PeerEventHandler> src;
+      if (auto it = deferred_auto_match_sources_.find(entry.remote_id);
+          it != deferred_auto_match_sources_.end()) {
+        src = std::move(it->second);
+        deferred_auto_match_sources_.erase(it);
+      }
+      ready_items.emplace_back(std::move(entry), std::move(src));
+    }
+    // Clean up sources for any expired backoff entries pruned by TakeAllReady.
+    for (auto it = deferred_auto_match_sources_.begin();
+         it != deferred_auto_match_sources_.end();) {
+      if (!deferred_auto_match_.HasPending(it->first)) {
+        it = deferred_auto_match_sources_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  for (const auto &[entry, weak_source] : ready_items) {
+    const auto source = weak_source.lock();
+    const bool active =
+        !stopping_ && entry.epoch == display_resolution_epoch_.load() &&
+        source && source->IsActive() &&
+        source == ControllerEvents(entry.remote_id) &&
+        IsAuthorizedController(entry.remote_id) &&
+        !UsesHostMirror(entry.remote_id) &&
+        !extended_display_.SuppressesDesktopVideo(entry.remote_id);
+    if (!active) continue;
+    AutoMatchResolutionCommand cmd{};
+    cmd.enabled = true;
+    cmd.target_width = entry.target_width;
+    cmd.target_height = entry.target_height;
+    cmd.allow_virtual_display = entry.allow_virtual_display;
+    cmd.request_id = entry.request_id;
+    execute_auto_match(entry.remote_id, source, entry.epoch, cmd,
+                       /*is_deferred_retry=*/true, &entry);
   }
 }
 
 void GuiRuntime::HandleDisplayResolutionChanges() {
-  HandleAutoMatchResolutionChanges();
-  HandleDisplayDpiChanges();
-  // Recover before a fast reconnect can establish a new baseline. The
-  // unattended host uses its own cache and may start on the lock screen.
+  // 1. Recover previous-session baselines before applying any new session's
+  //    preferences or auto-match requests.
   bool startup_recovery = false;
 #if defined(_WIN32) || (defined(__linux__) && !defined(__OHOS__))
   if (!display_resolution_restoration_.Initialized() && !cache_path_.empty()) {
@@ -769,6 +1099,13 @@ void GuiRuntime::HandleDisplayResolutionChanges() {
   }
 #endif
   RestoreHostDisplayResolutions(startup_recovery);
+  RestoreAutoMatchOwnerIfDisconnected();
+
+  // 2. Any queued, deferred, or active auto-match(enabled=true) supersedes
+  //    remembered startup modes for that controller.
+  ClearInitialDisplayResolutionsForAutoMatch();
+
+  // 3. Apply remembered startup display resolutions for remaining controllers.
   std::vector<std::pair<std::string, InitialDisplayResolutions>> initial;
   const auto startup_tick = SDL_GetTicks();
   {
@@ -834,6 +1171,10 @@ void GuiRuntime::HandleDisplayResolutionChanges() {
     if (applied && active())
       AnnounceHostCapabilities(id);
   }
+  // 4. Execute queued and newly-ready deferred auto-match resolution requests,
+  //    then handle DPI updates (including announcements triggered by auto-match).
+  HandleAutoMatchResolutionChanges();
+  HandleDisplayDpiChanges();
 #ifdef _WIN32
   // Startup preferences must finish so capture can start. Queue live mode
   // changes and withhold geometry polls until the isolated frame is confirmed.
@@ -875,7 +1216,8 @@ void GuiRuntime::HandleDisplayResolutionChanges() {
       change.accepted = ApplyHostDisplayResolution(change);
 #endif
       if (change.accepted) {
-        // An explicit change wins over a remembered mode still waiting to be applied.
+        // An explicit change wins over a remembered mode or deferred auto-match.
+        ClearDeferredAutoMatch(command.remote_id);
         std::lock_guard lock(display_resolution_commands_mutex_);
         for (auto &[_, startup] : initial_display_resolutions_) {
           std::erase_if(startup.state.preferences, [&](const auto &preference) {

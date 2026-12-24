@@ -479,6 +479,10 @@ AdaptiveDisplayBackend MakeWindowsAdaptiveDisplayBackend(
     return GetWindowsPrivacyOutputState() != PrivacyOutputState::inactive;
   };
 
+  backend.is_privacy_display_transitioning = []() {
+    return GetWindowsPrivacyOutputState() == PrivacyOutputState::transitioning;
+  };
+
   backend.resolve_physical_target =
       [capturer_provider](int display_slot, const std::string& display_key,
                           AdaptivePhysicalTarget* out) {
@@ -568,9 +572,14 @@ AdaptiveDisplayBackend MakeWindowsAdaptiveDisplayBackend(
     if (deferred) *deferred = false;
     auto ownership = std::static_pointer_cast<AdaptiveVirtualOwnership>(token);
     if (!ownership || ownership->plugged <= 0) return true;
-    if (GetWindowsPrivacyOutputState() != PrivacyOutputState::inactive) {
+    const PrivacyOutputState privacy_state = GetWindowsPrivacyOutputState();
+    if (privacy_state != PrivacyOutputState::inactive) {
       if (deferred) *deferred = true;
-      if (error) *error = "privacy_display_active";
+      if (error) {
+        *error = (privacy_state == PrivacyOutputState::transitioning)
+                     ? "privacy_display_transitioning"
+                     : "privacy_display_active";
+      }
       return false;
     }
     std::string release_err;

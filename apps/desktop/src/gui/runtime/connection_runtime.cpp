@@ -190,6 +190,9 @@ void GuiRuntime::InitializeViewerPreferences(RemoteSession& session, std::string
     session.auto_match_resolution_failed_ = false;
     session.auto_match_resolution_save_failed_ = false;
     session.auto_match_resolution_mode_ = AutoMatchResolutionMode::off;
+    session.auto_match_resolution_request_tick_ = 0;
+    session.auto_match_resolution_host_info_gen_ = 0;
+    session.auto_match_resolution_retry_.Reset();
     session.auto_match_resolution_reason_.clear();
     session.remote_dpi_supported_ = false;
     session.remote_dpi_by_display_.clear();
@@ -463,6 +466,8 @@ void GuiRuntime::HandleServerControllerDisconnected(
     std::erase_if(auto_match_commands_, [&](const PendingAutoMatchResolution& item) {
       return item.remote_id == remote_id;
     });
+    deferred_auto_match_.Cancel(remote_id);
+    deferred_auto_match_sources_.erase(remote_id);
   }
   {
     std::lock_guard lock(display_dpi_commands_mutex_);
@@ -700,9 +705,20 @@ void GuiRuntime::HandleScreenLock() {
     privacy_restore_hold_.reset();
 #endif
   if (automatic == DisconnectLockPolicy::Request::none) return;
-  // Restore while the interactive desktop is still available. This forced
-  // path does not reacquire connection_status_mutex_.
+  // Release connection_status_mutex_ before restoring display modes and virtual
+  // displays so capture teardown (ClearAdaptiveVirtualDisplay -> Stop()) cannot
+  // deadlock with capture callbacks reading connection_status_mutex_.
+  lock.unlock();
   RestoreHostDisplayResolutions(true);
+  ForceRestoreAutoMatchDisplay();
+  lock.lock();
+  if (stopping_ || !connection_status_.empty() || HasOtherLockControllers() ||
+      !config_center_->IsLockOnDisconnect()) {
+#ifdef _WIN32
+    if (!disconnect_lock_.DisplaySleepPending()) privacy_restore_hold_.reset();
+#endif
+    return;
+  }
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   if (LockScreen() || (automatic == DisconnectLockPolicy::Request::lock_and_sleep_displays &&
                        QueryScreenLock() == ScreenLockState::locked)) {

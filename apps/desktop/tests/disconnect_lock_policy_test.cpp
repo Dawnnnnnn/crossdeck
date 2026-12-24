@@ -4,6 +4,10 @@
 #include "runtime/disconnect_lock_policy.h"
 #include "runtime/privacy_session_policy.h"
 
+#define CROSSDESK_AUTO_MATCH_POLICY_ONLY
+#include "runtime/display_resolution_state.h"
+#undef CROSSDESK_AUTO_MATCH_POLICY_ONLY
+
 int main() {
   using namespace std::chrono_literals;
   using Policy = crossdesk::DisconnectLockPolicy;
@@ -343,6 +347,287 @@ int main() {
            "tearing down extended display must restore privacy eligibility");
     privacy.Disconnected("desk");
     expect(!privacy.CanEnable(), "no controllers left");
+  }
+
+  // Host-side deferred auto-match resolution state machine.
+  {
+    using crossdesk::AutoMatchDeferredState;
+    using crossdesk::AutoMatchHostEnvironment;
+    using crossdesk::AutoMatchWaitCondition;
+    using crossdesk::DeferredAutoMatchEntry;
+
+    auto make_entry = [](const std::string& id, uint64_t epoch, uint32_t req_id,
+                         int w = 2560, int h = 1440) {
+      DeferredAutoMatchEntry e{};
+      e.remote_id = id;
+      e.epoch = epoch;
+      e.request_id = req_id;
+      e.target_width = w;
+      e.target_height = h;
+      e.allow_virtual_display = true;
+      return e;
+    };
+
+    // (1) Lock-screen defer -> ready immediately after 28ms unlock AND after 30s unlock.
+    {
+      AutoMatchDeferredState deferred;
+      expect(deferred.Defer(make_entry("ctrl-1", 1, 1), "user_desktop_inactive", 1000),
+             "user_desktop_inactive must defer");
+      AutoMatchHostEnvironment locked{};
+      locked.user_desktop_active = false;
+      expect(deferred.TakeAllReady(1, locked, 1020).empty(),
+             "must stay deferred while locked");
+      AutoMatchHostEnvironment unlocked{};
+      unlocked.user_desktop_active = true;
+      auto ready = deferred.TakeAllReady(1, unlocked, 1028);
+      expect(ready.size() == 1 && ready[0].remote_id == "ctrl-1" &&
+                 ready[0].request_id == 1,
+             "must wake immediately 28ms later upon unlock");
+      expect(deferred.Empty(), "taken entry must be removed from deferred map");
+
+      // Long lock screen (30s) must NOT expire a desktop-active wait.
+      expect(deferred.Defer(make_entry("ctrl-1", 1, 2), "user_desktop_inactive", 5000),
+             "re-defer on lock screen");
+      expect(deferred.TakeAllReady(1, locked, 34999).empty(),
+             "still locked at 30s");
+      ready = deferred.TakeAllReady(1, unlocked, 35000);
+      expect(ready.size() == 1 && ready[0].request_id == 2,
+             "must still wake immediately after 30s unlock");
+    }
+
+    // (2) Privacy transitioning / DeferDisplayPublication -> wakes immediately on isolated.
+    {
+      AutoMatchDeferredState deferred;
+      expect(deferred.Defer(make_entry("ctrl-1", 2, 1),
+                            "privacy_display_transitioning", 2000),
+             "privacy_display_transitioning must defer");
+      AutoMatchHostEnvironment transitioning{};
+      transitioning.user_desktop_active = true;
+      transitioning.privacy_active = true;
+      transitioning.privacy_transitioning = true;
+      expect(deferred.TakeAllReady(2, transitioning, 2050).empty(),
+             "must wait while privacy is transitioning");
+
+      AutoMatchHostEnvironment pub_deferred{};
+      pub_deferred.user_desktop_active = true;
+      pub_deferred.defer_display_publication = true;
+      pub_deferred.privacy_active = true;
+      pub_deferred.privacy_transitioning = false;
+      expect(deferred.TakeAllReady(2, pub_deferred, 2100).empty(),
+             "must wait while display publication is deferred");
+
+      AutoMatchHostEnvironment isolated{};
+      isolated.user_desktop_active = true;
+      isolated.defer_display_publication = false;
+      isolated.privacy_active = true;
+      isolated.privacy_transitioning = false;
+      auto ready = deferred.TakeAllReady(2, isolated, 2120);
+      expect(ready.size() == 1 && ready[0].request_id == 1,
+             "must wake immediately for Step 1 once privacy enters isolated");
+    }
+
+    // (3) Step 2 blocked by steady-state privacy -> zero retries while privacy on -> wakes when off.
+    {
+      AutoMatchDeferredState deferred;
+      expect(deferred.Defer(make_entry("ctrl-1", 3, 1, 1728, 1117),
+                            "privacy_display_active", 3000),
+             "Step 2 privacy_display_active must defer");
+      AutoMatchHostEnvironment isolated{};
+      isolated.user_desktop_active = true;
+      isolated.privacy_active = true;
+      isolated.privacy_transitioning = false;
+      expect(deferred.TakeAllReady(3, isolated, 3500).empty(),
+             "must not retry while privacy stays active");
+      expect(deferred.TakeAllReady(3, isolated, 60000).empty(),
+             "must stay quiet without expiring while privacy stays active");
+
+      AutoMatchHostEnvironment privacy_off{};
+      privacy_off.user_desktop_active = true;
+      privacy_off.privacy_active = false;
+      privacy_off.privacy_transitioning = false;
+      auto ready = deferred.TakeAllReady(3, privacy_off, 60500);
+      expect(ready.size() == 1 && ready[0].target_width == 1728 &&
+                 ready[0].target_height == 1117,
+             "must wake immediately for Step 2 once privacy turns off");
+    }
+
+    // (3b) Short backoff (target_display_unavailable / display_unavailable): 250ms cadence, 10s bound.
+    {
+      AutoMatchDeferredState deferred;
+      AutoMatchHostEnvironment env{};
+      auto entry = make_entry("ctrl-1", 4, 1);
+      expect(deferred.Defer(entry, "target_display_unavailable", 1000),
+             "transient enumeration failure enters short backoff");
+      expect(deferred.TakeAllReady(4, env, 1249).empty(),
+             "must throttle within 250ms backoff interval");
+      auto ready = deferred.TakeAllReady(4, env, 1250);
+      expect(ready.size() == 1, "must wake at 250ms backoff tick");
+      // Continuing to fail preserves original 10s deadline and stops at 11000ms.
+      expect(deferred.Defer(ready[0], "target_display_unavailable", 1250),
+             "still within 10s backoff window");
+      ready = deferred.TakeAllReady(4, env, 11000);
+      expect(ready.size() == 1, "final attempt allowed at deadline");
+      expect(!deferred.Defer(ready[0], "target_display_unavailable", 11000),
+             "must terminate short backoff once 10s deadline is reached");
+      expect(deferred.Empty(), "expired backoff must leave no deferred entry");
+    }
+
+    // (4) Cancel on disable / manual change / disconnect / new command override / epoch isolation.
+    {
+      AutoMatchDeferredState deferred;
+      expect(!deferred.Defer(make_entry("ctrl-1", 5, 1), "elevation_required", 100),
+             "non-recoverable reason must not defer");
+      expect(!deferred.Defer(make_entry("ctrl-1", 5, 1), "physical_mode_unsupported", 100),
+             "physical_mode_unsupported must not defer");
+
+      expect(deferred.Defer(make_entry("ctrl-1", 5, 1, 1920, 1080),
+                            "user_desktop_inactive", 100),
+             "initial defer");
+      expect(deferred.Defer(make_entry("ctrl-1", 5, 2, 2560, 1440),
+                            "user_desktop_inactive", 200),
+             "newer enabled command supersedes previous deferred entry");
+      expect(deferred.Size() == 1 && deferred.Peek("ctrl-1")->request_id == 2 &&
+                 deferred.Peek("ctrl-1")->target_width == 2560,
+             "per-controller map must retain only latest request");
+
+      // Cancel (disable, manual QueueDisplayResolutionChange, or disconnect).
+      deferred.Cancel("ctrl-1");
+      expect(!deferred.HasPending("ctrl-1") && deferred.Empty(),
+             "Cancel must immediately remove deferred entry");
+
+      // Epoch isolation discards stale session entries.
+      expect(deferred.Defer(make_entry("ctrl-1", 5, 3), "user_desktop_inactive", 300),
+             "defer under epoch 5");
+      AutoMatchHostEnvironment unlocked{};
+      expect(deferred.TakeAllReady(6, unlocked, 400).empty(),
+             "epoch increment must prune stale deferred entry instead of firing");
+      expect(deferred.Empty(), "pruned entry must be removed");
+    }
+  }
+
+  // (5) Controller-side 10s pending timeout & bounded event/backoff retry policy.
+  {
+    using crossdesk::AutoMatchClientRetryState;
+    using crossdesk::IsRecoverableAutoMatchReason;
+
+    expect(IsRecoverableAutoMatchReason("user_desktop_inactive") &&
+               IsRecoverableAutoMatchReason("privacy_display_active") &&
+               IsRecoverableAutoMatchReason("privacy_display_transitioning") &&
+               IsRecoverableAutoMatchReason("target_display_unavailable") &&
+               IsRecoverableAutoMatchReason("display_unavailable") &&
+               IsRecoverableAutoMatchReason("local_display_unavailable") &&
+               IsRecoverableAutoMatchReason("send_failed") &&
+               IsRecoverableAutoMatchReason("timeout"),
+           "transient reasons must be classified as recoverable");
+    expect(!IsRecoverableAutoMatchReason("elevation_required") &&
+               !IsRecoverableAutoMatchReason("usbmmidd_driver_not_installed") &&
+               !IsRecoverableAutoMatchReason("physical_mode_unsupported") &&
+               !IsRecoverableAutoMatchReason("unsupported"),
+           "permanent failures must not be retried");
+
+    // 10s pending timeout unblocks button and transitions to recoverable timeout.
+    {
+      AutoMatchClientRetryState retry;
+      bool pending = true;
+      bool failed = false;
+      std::string reason;
+      expect(!retry.CheckPendingTimeout(pending, failed, reason, 1000, 1, false, 10999),
+             "must not time out before 10s");
+      expect(pending && !failed, "still pending at 9999ms");
+      expect(retry.CheckPendingTimeout(pending, failed, reason, 1000, 1, false, 11000),
+             "must time out at 10000ms");
+      expect(!pending && failed && reason == "timeout",
+             "timeout must clear pending and set reason=timeout");
+    }
+
+    // host_info_gen driven retries: no storm, cooldown respected, capped at kMaxAutoRetries.
+    {
+      AutoMatchClientRetryState retry;
+      retry.OnFailure("user_desktop_inactive", /*gen=*/1, false, /*now=*/1000);
+      expect(!retry.ShouldRetry(false, false, true, "user_desktop_inactive", 1,
+                                false, true, 1200),
+             "unchanged host_info_gen must not trigger retry");
+      expect(retry.ShouldRetry(false, false, true, "user_desktop_inactive", 2,
+                               false, true, 1200),
+             "first host_info_gen change must trigger immediately");
+      // Burst host_info updates inside 1s cooldown must be throttled.
+      retry.OnFailure("user_desktop_inactive", 2, false, 1300);
+      expect(!retry.ShouldRetry(false, false, true, "user_desktop_inactive", 3,
+                                false, true, 1800),
+             "cooldown must suppress rapid burst retries");
+      expect(retry.ShouldRetry(false, false, true, "user_desktop_inactive", 3,
+                               false, true, 2200),
+             "retry allowed once cooldown elapses");
+
+      // Exhaust up to kMaxAutoRetries, then stop completely.
+      uint64_t now = 2200;
+      uint64_t gen = 3;
+      while (retry.retry_count < AutoMatchClientRetryState::kMaxAutoRetries) {
+        retry.OnFailure("user_desktop_inactive", gen, false, now + 50);
+        now += 1500;
+        ++gen;
+        expect(retry.ShouldRetry(false, false, true, "user_desktop_inactive", gen,
+                                 false, true, now),
+               "retry allowed below max cap");
+      }
+      retry.OnFailure("user_desktop_inactive", gen, false, now + 50);
+      expect(!retry.ShouldRetry(false, false, true, "user_desktop_inactive", gen + 1,
+                                false, true, now + 5000),
+             "retries must stop at kMaxAutoRetries to prevent storms");
+    }
+
+    // Proactive active=true from newer host skips all retries (zero redundancy).
+    {
+      AutoMatchClientRetryState retry;
+      retry.OnFailure("user_desktop_inactive", 1, false, 1000);
+      retry.OnSucceeded();
+      expect(!retry.ShouldRetry(false, true, false, "", 2, false, true, 2000),
+             "active=true must skip retry even when host_info_gen advances");
+    }
+
+    // Privacy-blocked failure stays quiet while privacy is active, retries once closed.
+    {
+      AutoMatchClientRetryState retry;
+      retry.OnFailure("privacy_display_active", 1, /*privacy_known_active=*/true, 1000);
+      expect(!retry.ShouldRetry(false, false, true, "privacy_display_active", 2,
+                                /*privacy_known_active=*/true,
+                                /*privacy_known_off=*/false, 3000),
+             "must not storm-retry Step 2 on host_info while privacy stays active");
+      expect(retry.ShouldRetry(false, false, true, "privacy_display_active", 2,
+                               /*privacy_known_active=*/false,
+                               /*privacy_known_off=*/true, 3100),
+             "must retry immediately when privacy turns off");
+    }
+
+    // Local display unavailable / send_failed backoff is bounded by kMaxLocalRetries.
+    {
+      AutoMatchClientRetryState retry;
+      uint64_t now = 1000;
+      retry.OnFailure("local_display_unavailable", 1, false, now);
+      expect(!retry.ShouldRetry(false, false, true, "local_display_unavailable", 1,
+                                false, true, now + 999),
+             "must respect initial 1s backoff");
+      uint32_t fired = 0;
+      for (int step = 0; step < 20; ++step) {
+        now += 10000;
+        if (retry.ShouldRetry(false, false, true, "local_display_unavailable", 1,
+                              false, true, now)) {
+          ++fired;
+          retry.OnFailure("local_display_unavailable", 1, false, now);
+        }
+      }
+      expect(fired == AutoMatchClientRetryState::kMaxLocalRetries,
+             "local_display_unavailable retries must stop at kMaxLocalRetries");
+    }
+
+    // Permanent error never retries even when host_info_gen advances.
+    {
+      AutoMatchClientRetryState retry;
+      retry.OnFailure("elevation_required", 1, false, 1000);
+      expect(!retry.ShouldRetry(false, false, true, "elevation_required", 2,
+                                false, true, 5000),
+             "permanent failure must never auto-retry");
+    }
   }
 
   std::cout << "Disconnect lock and privacy policy checks passed\n";

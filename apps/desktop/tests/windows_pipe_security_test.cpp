@@ -347,6 +347,203 @@ bool TestAdaptiveDisplayMatcherPrivacyMode() {
                          r2.applied_width == 3840 && r2.applied_height == 2160);
   }
 
+  // Scenario 4: Privacy DISPLAY25 switched to 2560x1440 -> transitioning defers
+  // cleanly without racing unplug -> privacy ends (even while locked) ->
+  // Restore() clears immediately without leaking zombie mode=1.
+  {
+    bool user_desktop_active = true;
+    bool privacy_active = true;
+    bool privacy_transitioning = false;
+    int live_w = 1920;
+    int live_h = 1080;
+    int restore_calls = 0;
+
+    AdaptiveDisplayBackend backend;
+    backend.is_user_desktop_active = [&] { return user_desktop_active; };
+    backend.is_privacy_display_active = [&] { return privacy_active; };
+    backend.is_privacy_display_transitioning = [&] {
+      return privacy_transitioning;
+    };
+    backend.resolve_physical_target = [&](int, const std::string&,
+                                          AdaptivePhysicalTarget* out) {
+      out->device_name = "\\\\.\\DISPLAY25";
+      out->display_key = "\\\\.\\DISPLAY25|USBMMIDD_PRIVACY";
+      out->current_width = live_w;
+      out->current_height = live_h;
+      out->supported_modes = {{1920, 1080}, {2560, 1440}};
+      out->is_privacy_isolated = true;
+      out->capture_restore_fn = [&]() {
+        ++restore_calls;
+        return false;
+      };
+      return true;
+    };
+    backend.apply_physical_mode = [&](const std::string&, const std::string&,
+                                      int w, int h, std::string*) {
+      live_w = w;
+      live_h = h;
+      return true;
+    };
+
+    AdaptiveDisplayMatcher matcher(backend);
+    AdaptiveMatchRequest req{};
+    req.target_width = 2560;
+    req.target_height = 1440;
+    auto res = matcher.Match(req);
+    ok &= ExpectTrue("scenario 4: privacy DISPLAY25 switched to 2560x1440",
+                     res.status == AdaptiveMatchStatus::kMatchedPhysical &&
+                         matcher.Mode() == AdaptiveMatchMode::kPhysicalSwitched);
+
+    // Privacy begins tearing down (transitioning) while desktop is still active:
+    // must defer instead of racing capture_restore_fn against unplug.
+    privacy_transitioning = true;
+    auto during_transition = matcher.Restore();
+    ok &= ExpectTrue("scenario 4: Restore() during privacy transitioning defers cleanly",
+                     !during_transition.restored && during_transition.deferred &&
+                         during_transition.reason == "privacy_display_transitioning" &&
+                         matcher.Mode() == AdaptiveMatchMode::kPhysicalSwitched &&
+                         matcher.HasPendingRestore() && restore_calls == 0);
+
+    // Controller disconnects, host locks screen, privacy finishes tearing down & unplugs DISPLAY25.
+    user_desktop_active = false;
+    privacy_transitioning = false;
+    privacy_active = false;
+    auto restored = matcher.Restore();
+    ok &= ExpectTrue("scenario 4: Restore() on lock screen after privacy end clears zombie mode=1",
+                     restored.restored && !restored.deferred &&
+                         restored.reason.empty() &&
+                         matcher.Mode() == AdaptiveMatchMode::kInactive &&
+                         !matcher.HasPendingRestore() && restore_calls == 0);
+  }
+
+  // Scenario 5: Privacy transitioning reports precise transient reason
+  // ("privacy_display_transitioning") and succeeds once settled into isolated.
+  {
+    bool privacy_active = true;
+    bool privacy_transitioning = true;
+    int live_w = 1920;
+    int live_h = 1080;
+
+    AdaptiveDisplayBackend backend;
+    backend.is_user_desktop_active = [] { return true; };
+    backend.is_privacy_display_active = [&] { return privacy_active; };
+    backend.is_privacy_display_transitioning = [&] {
+      return privacy_transitioning;
+    };
+    backend.resolve_physical_target = [&](int, const std::string&,
+                                          AdaptivePhysicalTarget* out) {
+      if (privacy_transitioning) return false;
+      out->device_name = "\\\\.\\DISPLAY25";
+      out->display_key = "\\\\.\\DISPLAY25|USBMMIDD_PRIVACY";
+      out->current_width = live_w;
+      out->current_height = live_h;
+      out->supported_modes = {{1920, 1080}, {2560, 1440}};
+      out->is_privacy_isolated = true;
+      out->capture_restore_fn = [&]() {
+        live_w = 1920;
+        live_h = 1080;
+        return true;
+      };
+      return true;
+    };
+    backend.apply_physical_mode = [&](const std::string&, const std::string&,
+                                      int w, int h, std::string*) {
+      live_w = w;
+      live_h = h;
+      return true;
+    };
+
+    AdaptiveDisplayMatcher matcher(backend);
+    AdaptiveMatchRequest req{};
+    req.target_width = 2560;
+    req.target_height = 1440;
+    req.allow_virtual_display = true;
+    auto res = matcher.Match(req);
+    ok &= ExpectTrue("scenario 5: transitioning reports privacy_display_transitioning",
+                     res.status == AdaptiveMatchStatus::kBlockedByPrivacy &&
+                         res.reason == "privacy_display_transitioning");
+
+    req.allow_virtual_display = false;
+    res = matcher.Match(req);
+    ok &= ExpectTrue("scenario 5: transitioning without virtual fallback still reports privacy_display_transitioning",
+                     res.status == AdaptiveMatchStatus::kBlockedByPrivacy &&
+                         res.reason == "privacy_display_transitioning");
+
+    // Privacy settles into isolated -> Step 1 switches immediately.
+    privacy_transitioning = false;
+    req.allow_virtual_display = true;
+    res = matcher.Match(req);
+    ok &= ExpectTrue("scenario 5: settled isolated privacy succeeds Step 1 immediately",
+                     res.status == AdaptiveMatchStatus::kMatchedPhysical &&
+                         res.applied_width == 2560 &&
+                         res.applied_height == 1440 && live_w == 2560 &&
+                         live_h == 1440);
+  }
+
+  // Scenario 6: Regular physical display mode switch -> lock screen defers
+  // Restore() -> unlock restores original resolution cleanly.
+  {
+    bool user_desktop_active = true;
+    int live_w = 1920;
+    int live_h = 1080;
+    int restore_calls = 0;
+
+    AdaptiveDisplayBackend backend;
+    backend.is_user_desktop_active = [&] { return user_desktop_active; };
+    backend.is_privacy_display_active = [] { return false; };
+    backend.is_privacy_display_transitioning = [] { return false; };
+    backend.resolve_physical_target = [&](int, const std::string&,
+                                          AdaptivePhysicalTarget* out) {
+      out->device_name = "\\\\.\\DISPLAY1";
+      out->display_key = "\\\\.\\DISPLAY1|PHYSICAL";
+      out->current_width = live_w;
+      out->current_height = live_h;
+      out->supported_modes = {{1920, 1080}, {2560, 1440}};
+      out->is_privacy_isolated = false;
+      const int orig_w = live_w;
+      const int orig_h = live_h;
+      out->capture_restore_fn = [&, orig_w, orig_h]() {
+        ++restore_calls;
+        live_w = orig_w;
+        live_h = orig_h;
+        return true;
+      };
+      return true;
+    };
+    backend.apply_physical_mode = [&](const std::string&, const std::string&,
+                                      int w, int h, std::string*) {
+      live_w = w;
+      live_h = h;
+      return true;
+    };
+
+    AdaptiveDisplayMatcher matcher(backend);
+    AdaptiveMatchRequest req{};
+    req.target_width = 2560;
+    req.target_height = 1440;
+    auto res = matcher.Match(req);
+    ok &= ExpectTrue("scenario 6: regular physical display switched to 2560x1440",
+                     res.status == AdaptiveMatchStatus::kMatchedPhysical &&
+                         matcher.Mode() == AdaptiveMatchMode::kPhysicalSwitched);
+
+    user_desktop_active = false;
+    auto deferred = matcher.Restore();
+    ok &= ExpectTrue("scenario 6: regular physical display defers Restore() while locked",
+                     !deferred.restored && deferred.deferred &&
+                         deferred.reason == "user_desktop_inactive" &&
+                         matcher.Mode() == AdaptiveMatchMode::kPhysicalSwitched &&
+                         matcher.HasPendingRestore() && restore_calls == 0);
+
+    user_desktop_active = true;
+    auto restored = matcher.Restore();
+    ok &= ExpectTrue("scenario 6: unlock completes regular physical Restore()",
+                     restored.restored && !restored.deferred &&
+                         live_w == 1920 && live_h == 1080 &&
+                         restore_calls == 1 &&
+                         matcher.Mode() == AdaptiveMatchMode::kInactive &&
+                         !matcher.HasPendingRestore());
+  }
+
   return ok;
 }
 

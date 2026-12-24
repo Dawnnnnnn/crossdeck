@@ -5820,11 +5820,14 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
       props->auto_match_resolution_enabled_ = enabled;
       props->auto_match_resolution_initial_sent_ = true;
       props->auto_match_resolution_failed_ = false;
+      props->auto_match_resolution_request_tick_ = 0;
+      props->auto_match_resolution_retry_.Reset();
       props->auto_match_resolution_reason_.clear();
       should_send =
           props->connection_status_.load() == MiniRtcConnectionConnected &&
           props->auto_match_resolution_supported_;
       if (!enabled && !should_send) {
+        props->auto_match_resolution_pending_ = false;
         props->auto_match_resolution_active_ = false;
         props->auto_match_resolution_mode_ = AutoMatchResolutionMode::off;
       }
@@ -6266,8 +6269,17 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
     if (IsRemoteAppSupported(props->remote_id_)) {
       ExitRemoteApp(props->remote_id_, 0, /*exit_all=*/true);
     } else if (was_remote_app_only && props->peer_) {
+      bool auto_match_enabled = false;
+      {
+        std::lock_guard lock(props->display_resolution_mutex_);
+        auto_match_enabled = props->auto_match_resolution_enabled_;
+      }
       auto info = BuildHostInformation(
-          true, remote_display_settings_.GetResolutions(props->device_preference_key_));
+          true,
+          auto_match_enabled
+              ? std::vector<DisplayResolutionPreference>{}
+              : remote_display_settings_.GetResolutions(
+                    props->device_preference_key_));
       info["host_info"]["remote_app_only"] = false;
       const auto msg = info.dump();
       if (MiniRtcSendReliableDataFrame(props->peer_, msg.data(), msg.size(),
@@ -11676,6 +11688,8 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   if (visible || status != MiniRtcConnectionConnected)
     stream->set_session_connected(status == MiniRtcConnectionConnected);
   bool restore_privacy = false;
+  bool auto_match_privacy_active = false;
+  bool auto_match_privacy_off = false;
   {
     std::lock_guard lock(props->privacy_status_mutex_);
     const auto& status = props->privacy_status_;
@@ -11684,6 +11698,16 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     const auto controls = GetPrivacyControlState(
         status, props->privacy_status_received_, command.pending,
         now - props->privacy_status_tick_, now - command.tick);
+    if (props->privacy_status_received_) {
+      const auto st = status.state;
+      auto_match_privacy_active =
+          status.physical_displays_off || st == PrivacyState::on ||
+          st == PrivacyState::starting || st == PrivacyState::stopping;
+      auto_match_privacy_off =
+          !status.physical_displays_off &&
+          (st == PrivacyState::off || st == PrivacyState::unsupported ||
+           st == PrivacyState::failed);
+    }
     const bool connected =
         props->connection_status_.load() == MiniRtcConnectionConnected;
     // The host needs an active capture before it can accept an enable command.
@@ -11935,6 +11959,20 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
     stream->set_remote_resolution_feedback(UiText(
         state.failed ? localization::video_settings_failed[localization_language_index_] : ""));
 
+    const uint64_t amr_now = SDL_GetTicks();
+    if (props->auto_match_resolution_retry_.CheckPendingTimeout(
+            props->auto_match_resolution_pending_,
+            props->auto_match_resolution_failed_,
+            props->auto_match_resolution_reason_,
+            props->auto_match_resolution_request_tick_,
+            props->auto_match_resolution_host_info_gen_,
+            auto_match_privacy_active, amr_now)) {
+      props->auto_match_resolution_request_tick_ = 0;
+      LOG_WARN("Auto-match resolution: request={} timed out after {} ms",
+               props->auto_match_resolution_request_id_,
+               AutoMatchClientRetryState::kPendingTimeoutMs);
+    }
+
     const bool auto_match_available =
         connected && !props->view_only_.load() &&
         props->auto_match_resolution_supported_ &&
@@ -11952,7 +11990,9 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
           "当前被控端版本不支持自动匹配分辨率。", lang);
     } else if (props->auto_match_resolution_failed_) {
       const std::string& reason = props->auto_match_resolution_reason_;
-      if (reason == "privacy_display_active") {
+      if (reason == "privacy_display_active" ||
+          reason == "privacy_display_transitioning" ||
+          reason == "display_publication_deferred") {
         amr_feedback = localization::Literal(
             "隐私屏已开启，暂无法切换自动匹配分辨率，关闭隐私屏后可重试。", lang);
       } else if (reason == "elevation_required") {
@@ -11993,10 +12033,20 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
         !props->remote_app_only_.load() &&
         props->auto_match_resolution_supported_ &&
         props->auto_match_resolution_enabled_ &&
-        !props->auto_match_resolution_initial_sent_ &&
         view.position_attempts == 0) {
-      props->auto_match_resolution_initial_sent_ = true;
-      trigger_initial_auto_match = true;
+      if (!props->auto_match_resolution_initial_sent_) {
+        props->auto_match_resolution_initial_sent_ = true;
+        trigger_initial_auto_match = true;
+      } else if (props->auto_match_resolution_retry_.ShouldRetry(
+                     props->auto_match_resolution_pending_,
+                     props->auto_match_resolution_active_,
+                     props->auto_match_resolution_failed_,
+                     props->auto_match_resolution_reason_,
+                     props->auto_match_resolution_host_info_gen_,
+                     auto_match_privacy_active, auto_match_privacy_off,
+                     amr_now)) {
+        trigger_initial_auto_match = true;
+      }
     }
 
     // Remote display DPI scaling options for the selected display.
@@ -13261,8 +13311,17 @@ void GuiApplication::PromoteSessionToDesktop(const std::shared_ptr<RemoteSession
     session->received_display_ = -1;
     ui_->gallery_synced = {};
     if (session->peer_ && session->connection_established_) {
+      bool auto_match_enabled = false;
+      {
+        std::lock_guard lock(session->display_resolution_mutex_);
+        auto_match_enabled = session->auto_match_resolution_enabled_;
+      }
       auto info = BuildHostInformation(
-          true, remote_display_settings_.GetResolutions(session->device_preference_key_));
+          true,
+          auto_match_enabled
+              ? std::vector<DisplayResolutionPreference>{}
+              : remote_display_settings_.GetResolutions(
+                    session->device_preference_key_));
       info["host_info"]["file_transfer_only"] = false;
       info["host_info"]["tunnel_only"] = false;
       info["host_info"]["remote_update_only"] = false;
@@ -15191,8 +15250,13 @@ void GuiApplication::SendAutoMatchResolution(StreamView& view, bool enabled) {
     }
     if (!ValidDisplayResolution(target)) {
       std::lock_guard lock(props->display_resolution_mutex_);
+      props->auto_match_resolution_pending_ = false;
+      props->auto_match_resolution_request_tick_ = 0;
       props->auto_match_resolution_failed_ = true;
       props->auto_match_resolution_reason_ = "local_display_unavailable";
+      props->auto_match_resolution_retry_.OnFailure(
+          props->auto_match_resolution_reason_,
+          props->auto_match_resolution_host_info_gen_, false, SDL_GetTicks());
       return;
     }
   }
@@ -15211,11 +15275,24 @@ void GuiApplication::SendAutoMatchResolution(StreamView& view, bool enabled) {
     }
     action.amr.request_id = props->auto_match_resolution_request_id_;
     props->auto_match_resolution_pending_ = true;
+    props->auto_match_resolution_request_tick_ = SDL_GetTicks();
     props->auto_match_resolution_failed_ = false;
     props->auto_match_resolution_reason_.clear();
   }
   const auto message = action.to_json();
-  if (message.empty()) return;
+  if (message.empty()) {
+    std::lock_guard lock(props->display_resolution_mutex_);
+    if (props->auto_match_resolution_request_id_ == action.amr.request_id) {
+      props->auto_match_resolution_pending_ = false;
+      props->auto_match_resolution_request_tick_ = 0;
+      props->auto_match_resolution_failed_ = true;
+      props->auto_match_resolution_reason_ = "send_failed";
+      props->auto_match_resolution_retry_.OnFailure(
+          props->auto_match_resolution_reason_,
+          props->auto_match_resolution_host_info_gen_, false, SDL_GetTicks());
+    }
+    return;
+  }
   const int ret = MiniRtcSendReliableDataFrame(
       props->peer_, message.data(), message.size(),
       props->control_data_label_.c_str());
@@ -15224,7 +15301,12 @@ void GuiApplication::SendAutoMatchResolution(StreamView& view, bool enabled) {
     std::lock_guard lock(props->display_resolution_mutex_);
     if (props->auto_match_resolution_request_id_ == action.amr.request_id) {
       props->auto_match_resolution_pending_ = false;
+      props->auto_match_resolution_request_tick_ = 0;
       props->auto_match_resolution_failed_ = true;
+      props->auto_match_resolution_reason_ = "send_failed";
+      props->auto_match_resolution_retry_.OnFailure(
+          props->auto_match_resolution_reason_,
+          props->auto_match_resolution_host_info_gen_, false, SDL_GetTicks());
     }
   }
 }

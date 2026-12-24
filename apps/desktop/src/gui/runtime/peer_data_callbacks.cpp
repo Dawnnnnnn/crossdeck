@@ -420,6 +420,17 @@ void PeerEventHandler::OnReceiveDataBuffer(
     if (auto props = runtime->FindRemoteSession(remote_id);
         props && source_id == props->control_data_label_ && !props->closing_ &&
         props->connection_status_ == MiniRtcConnectionConnected) {
+      bool privacy_known_active = false;
+      {
+        std::lock_guard privacy_lock(props->privacy_status_mutex_);
+        if (props->privacy_status_received_) {
+          const auto st = props->privacy_status_.state;
+          privacy_known_active =
+              props->privacy_status_.physical_displays_off ||
+              st == PrivacyState::on || st == PrivacyState::starting ||
+              st == PrivacyState::stopping;
+        }
+      }
       std::lock_guard lock(props->display_resolution_mutex_);
       const auto& status = remote_action.amrs;
       if (status.request_id != 0 &&
@@ -428,11 +439,20 @@ void PeerEventHandler::OnReceiveDataBuffer(
         return;
       }
       props->auto_match_resolution_pending_ = false;
+      props->auto_match_resolution_request_tick_ = 0;
       props->auto_match_resolution_active_ = status.active;
       props->auto_match_resolution_mode_ = status.mode;
       props->auto_match_resolution_failed_ = status.failed;
       props->auto_match_resolution_reason_.assign(
           status.reason, strnlen(status.reason, sizeof(status.reason)));
+      if (status.active && !status.failed) {
+        props->auto_match_resolution_retry_.OnSucceeded();
+      } else if (status.failed) {
+        props->auto_match_resolution_retry_.OnFailure(
+            props->auto_match_resolution_reason_,
+            props->auto_match_resolution_host_info_gen_,
+            privacy_known_active, SDL_GetTicks());
+      }
       LOG_INFO("Auto-match resolution status: request={} supported={} active={} mode={} applied={}x{} failed={} reason={}",
                status.request_id, status.supported, status.active,
                static_cast<int>(status.mode), status.applied_width,
@@ -1012,6 +1032,7 @@ void PeerEventHandler::OnReceiveDataBuffer(
         std::lock_guard lock(props->display_resolution_mutex_);
         props->auto_match_resolution_supported_ =
             remote_action.i.supports_auto_match_resolution;
+        ++props->auto_match_resolution_host_info_gen_;
         props->remote_dpi_supported_ = remote_action.i.supports_remote_dpi;
         auto& state = props->display_resolution_;
         if (const auto confirmed = state.UpdateDisplays(std::move(remote_action.display_resolutions))) {

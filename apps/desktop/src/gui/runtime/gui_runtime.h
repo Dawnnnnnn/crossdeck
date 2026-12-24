@@ -539,6 +539,11 @@ class GuiRuntime : protected gui_detail::GuiState {
   void DowngradeHostHdrControllers(const char* reason);
   void HandleDisplayResolutionChanges();
   void HandleAutoMatchResolutionChanges();
+  void RestoreAutoMatchOwnerIfDisconnected();
+  void ForceRestoreAutoMatchDisplay();
+  void ClearInitialDisplayResolutionsForAutoMatch(
+      const std::string& extra_remote_id = {});
+  void ClearDeferredAutoMatch(const std::string& remote_id);
   void RestoreHostDisplayResolutions(bool force = false);
   bool ApplyHostDisplayResolution(const DisplayResolutionChange& change,
                                   std::optional<DisplayResolution> pixel_size = std::nullopt,
@@ -770,7 +775,12 @@ class GuiRuntime : protected gui_detail::GuiState {
   };
   std::mutex auto_match_commands_mutex_;
   std::deque<PendingAutoMatchResolution> auto_match_commands_;
+  AutoMatchDeferredState deferred_auto_match_;
+  std::map<std::string, std::weak_ptr<PeerEventHandler>>
+      deferred_auto_match_sources_;
   std::string auto_match_owner_remote_id_;
+  uint64_t auto_match_owner_epoch_ = 0;
+  std::weak_ptr<PeerEventHandler> auto_match_owner_source_;
   struct PendingDisplayDpiCommand {
     std::string remote_id;
     std::weak_ptr<PeerEventHandler> source;
