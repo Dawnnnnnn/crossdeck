@@ -17094,14 +17094,25 @@ void GuiApplication::SyncStreamExtendedDisplay(StreamView& view) {
           view.extended_display_started_match_local = false;
           updated.width = snap.status.applied_width;
           updated.height = snap.status.applied_height;
-          const bool is_preset =
-              ExtendedDisplayPresetIndex(updated.width, updated.height) > 0;
-          updated.use_custom_resolution =
-              !is_preset ||
-              (existing_prefs.has_saved &&
-               existing_prefs.use_custom_resolution &&
-               existing_prefs.width == updated.width &&
-               existing_prefs.height == updated.height);
+          if (existing_prefs.has_saved &&
+              existing_prefs.width == updated.width &&
+              existing_prefs.height == updated.height) {
+            updated.use_custom_resolution =
+                existing_prefs.use_custom_resolution;
+          } else {
+            const auto& ref_window = stream->window();
+            const SDL_DisplayID display =
+                window_work_area::DisplayOf(ref_window);
+            const auto resolution_options =
+                BuildExtendedDisplayResolutionOptions(
+                    QueryLocalDisplayModeInventory(ref_window, display));
+            updated.use_custom_resolution =
+                ResolveAppliedExtendedDisplayUseCustomResolution(
+                    resolution_options, updated.width, updated.height,
+                    existing_prefs.has_saved,
+                    existing_prefs.use_custom_resolution,
+                    existing_prefs.width, existing_prefs.height);
+          }
         }
         updated.refresh_rate = snap.status.refresh_rate > 0
             ? snap.status.refresh_rate

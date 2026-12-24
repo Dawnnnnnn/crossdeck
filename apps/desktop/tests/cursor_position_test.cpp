@@ -1230,6 +1230,30 @@ int main() {
                          crossdesk::FindExtendedDisplayResolutionOptionIndex(
                              opts, 1600, 900) == -1,
                      "MBP 16 custom item and option lookup mismatch");
+
+        // ResolveAppliedExtendedDisplayUseCustomResolution semantics:
+        // - Selected local mode (2056x1328) stays non-custom on active sync.
+        // - Explicitly entered Custom (2560x1440 / 2056x1328) stays custom.
+        // - Host-side switch to local native, local supported, or common preset
+        //   clears custom; switch to unlisted mode sets custom.
+        ok &= Expect(
+            !crossdesk::ResolveAppliedExtendedDisplayUseCustomResolution(
+                opts, 2056, 1328, true, false, 2056, 1328) &&
+                crossdesk::ResolveAppliedExtendedDisplayUseCustomResolution(
+                    opts, 2056, 1328, true, true, 2056, 1328) &&
+                crossdesk::ResolveAppliedExtendedDisplayUseCustomResolution(
+                    opts, 2560, 1440, true, true, 2560, 1440) &&
+                !crossdesk::ResolveAppliedExtendedDisplayUseCustomResolution(
+                    opts, 1728, 1116, true, true, 1600, 900) &&
+                !crossdesk::ResolveAppliedExtendedDisplayUseCustomResolution(
+                    opts, 3456, 2234, true, false, 1920, 1080) &&
+                !crossdesk::ResolveAppliedExtendedDisplayUseCustomResolution(
+                    opts, 2560, 1440, false, false, 0, 0) &&
+                crossdesk::ResolveAppliedExtendedDisplayUseCustomResolution(
+                    opts, 1600, 900, true, false, 2056, 1328) &&
+                crossdesk::ResolveAppliedExtendedDisplayUseCustomResolution(
+                    opts, 1600, 900, false, false, 0, 0),
+            "ResolveAppliedExtendedDisplayUseCustomResolution semantics mismatch");
       }
 
       // Fixture B: macOS MBP 16" "More Space" (logical 2056x1329, 2x offscreen 4112x2658).

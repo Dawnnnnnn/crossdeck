@@ -361,6 +361,27 @@ inline int FindExtendedDisplayResolutionOptionIndex(
   return -1;
 }
 
+// Determines whether an active host-applied resolution (applied_width x
+// applied_height) should be persisted with use_custom_resolution=true.
+// - When the applied resolution matches the previously saved explicit
+//   resolution, preserves the user's prior choice (so a selected local mode
+//   stays in the dropdown and an explicitly entered custom resolution stays
+//   in Custom even if it matches a dropdown entry).
+// - Otherwise, marks custom only when (applied_width, applied_height) is not
+//   present among |options| (local native/supported modes + common presets).
+inline bool ResolveAppliedExtendedDisplayUseCustomResolution(
+    const std::vector<ExtendedDisplayResolutionOption>& options,
+    int applied_width, int applied_height, bool has_saved_prefs,
+    bool saved_use_custom_resolution, int saved_width,
+    int saved_height) noexcept {
+  if (has_saved_prefs && saved_width == applied_width &&
+      saved_height == applied_height) {
+    return saved_use_custom_resolution;
+  }
+  return FindExtendedDisplayResolutionOptionIndex(options, applied_width,
+                                                  applied_height) < 0;
+}
+
 #if defined(CROSSDESK_LOCAL_DISPLAY_MODES_PLATFORM)
 
 inline void PopulateInventoryFromSdlFallback(SDL_DisplayID display,
