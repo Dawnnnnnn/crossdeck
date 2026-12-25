@@ -19,6 +19,7 @@ class HdrToneMapper;
 class WgcCaptureDemand;
 class WgcNv12Frame;
 class WgcNv12Frames;
+class WgcWindowCompositor;
 
 class WgcSessionImpl : public WgcSession {
   struct __declspec(uuid("A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1"))
@@ -80,6 +81,14 @@ class WgcSessionImpl : public WgcSession {
   void RecoverClosedItemLocked();
   void HandleWindowClosedLocked();
   bool ReadFrameLocked(const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame);
+  bool ConsumeMainFrameForCompositeLocked(
+      const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame);
+  bool DeliverSdrTextureLocked(
+      ID3D11Texture2D* sdr_texture, bool has_frame_bounds, int32_t frame_left,
+      int32_t frame_top, int32_t frame_bounds_width,
+      int32_t frame_bounds_height, bool has_popup,
+      const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame*
+          close_after_copy);
 
   int InitializeLocked();
   void ReportFrameFailure(HRESULT error);
@@ -112,6 +121,7 @@ class WgcSessionImpl : public WgcSession {
   std::chrono::steady_clock::time_point next_hdr_check_{};
   float hdr_white_scale_ = 0;
   std::unique_ptr<HdrToneMapper> hdr_tone_mapper_;
+  std::unique_ptr<WgcWindowCompositor> window_compositor_;
   Microsoft::WRL::ComPtr<ID3D11Device> d3d11_device_;
   Microsoft::WRL::ComPtr<WgcCaptureDemand> wmf_demand_;
   std::unique_ptr<WgcNv12Frames> gpu_frames_;

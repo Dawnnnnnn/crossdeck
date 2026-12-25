@@ -22,6 +22,31 @@ namespace crossdesk {
 class WgcCpuNv12Frame;
 class WgcCpuNv12Pool;
 
+struct WgcFrameBoundsMetadata {
+  bool valid = false;
+  int32_t left = 0;
+  int32_t top = 0;
+  int32_t width = 0;
+  int32_t height = 0;
+  bool has_popup = false;
+};
+
+inline thread_local WgcFrameBoundsMetadata current_wgc_frame_bounds{};
+
+class ScopedWgcFrameBounds {
+ public:
+  explicit ScopedWgcFrameBounds(WgcFrameBoundsMetadata bounds)
+      : previous_(current_wgc_frame_bounds) {
+    current_wgc_frame_bounds = bounds;
+  }
+  ~ScopedWgcFrameBounds() { current_wgc_frame_bounds = previous_; }
+  ScopedWgcFrameBounds(const ScopedWgcFrameBounds&) = delete;
+  ScopedWgcFrameBounds& operator=(const ScopedWgcFrameBounds&) = delete;
+
+ private:
+  WgcFrameBoundsMetadata previous_;
+};
+
 class ScreenCapturerWgc : public ScreenCapturer,
                           public WgcSession::wgc_session_observer {
  public:
@@ -104,8 +129,9 @@ class ScreenCapturerWgc : public ScreenCapturer,
   int StartSessionsOnWorker(bool show_cursor);
 
   void RefreshDisplayBounds(bool resized);
-  void RefreshWindowState(bool force_bounds_query, int frame_width = -1,
-                          int frame_height = -1);
+  void RefreshWindowState(
+      bool force_bounds_query, int frame_width = -1, int frame_height = -1,
+      const WgcFrameBoundsMetadata* frame_bounds = nullptr);
   std::chrono::steady_clock::time_point next_display_check_{};
   std::mutex displays_mutex_;
   std::vector<DisplayInfo> display_info_list_;
@@ -159,6 +185,7 @@ class ScreenCapturerWgc : public ScreenCapturer,
   int cached_monitor_ = -1;
   bool cached_cursor_embedded_ = false;
   bool cached_frame_is_native_ = false;
+  WgcFrameBoundsMetadata cached_frame_bounds_{};
 
   cb_desktop_data on_data_ = nullptr;
 

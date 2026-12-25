@@ -4,6 +4,7 @@
 #include <Windows.h>
 
 #include <chrono>
+#include <cstdint>
 
 #include "minirtc.h"
 
@@ -19,6 +20,13 @@ class WgcSession {
     const unsigned char* data = nullptr;
     bool cursor_captured = false;
     const MiniRtcNativeVideoFrame* native_frame = nullptr;
+    // Frame-bound physical virtual-desktop bounds (RemoteApp window mode).
+    bool has_frame_bounds = false;
+    int32_t frame_left = 0;
+    int32_t frame_top = 0;
+    int32_t frame_bounds_width = 0;
+    int32_t frame_bounds_height = 0;
+    bool has_popup = false;
   };
 
   class wgc_session_observer {
@@ -48,6 +56,7 @@ class WgcSession {
   virtual int Resume() = 0;
   struct SampleResult {
     std::chrono::steady_clock::time_point next_repeat{};
+    std::chrono::steady_clock::time_point next_poll{};
     bool delivered_frame = false;
     bool delivered_cursor_frame = false;
     int display_refresh_hz = 0;

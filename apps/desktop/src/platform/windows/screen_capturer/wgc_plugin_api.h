@@ -47,6 +47,11 @@ struct CrossDeskWgcWindowState {
   bool minimized;
   bool active;
   bool maximized;
+  int32_t frame_left;
+  int32_t frame_top;
+  int32_t frame_bounds_width;
+  int32_t frame_bounds_height;
+  bool has_popup;
 };
 
 CROSSDESK_WGC_PLUGIN_API crossdesk::ScreenCapturer*
@@ -69,6 +74,9 @@ CROSSDESK_WGC_PLUGIN_API int CrossDeskSetWgcCursorCapture(
     crossdesk::ScreenCapturer* capturer, bool enabled);
 CROSSDESK_WGC_PLUGIN_API bool CrossDeskWgcFrameCapturesCursor();
 CROSSDESK_WGC_PLUGIN_API bool CrossDeskWgcFrameIsRepeat();
+CROSSDESK_WGC_PLUGIN_API bool CrossDeskWgcFrameBounds(
+    int32_t* left, int32_t* top, int32_t* width, int32_t* height,
+    bool* has_popup);
 CROSSDESK_WGC_PLUGIN_API void CrossDeskSetWgcPointerRefresh(
     crossdesk::ScreenCapturer* capturer, bool enabled);
 CROSSDESK_WGC_PLUGIN_API void CrossDeskSetWgcNativeOutput(
@@ -82,6 +90,11 @@ inline bool CrossDeskWgcWindowStateHasMaximized(
     const CrossDeskWgcWindowState& state) {
   return state.struct_size >=
          offsetof(CrossDeskWgcWindowState, maximized) + sizeof(bool);
+}
+inline bool CrossDeskWgcWindowStateHasFrameBounds(
+    const CrossDeskWgcWindowState& state) {
+  return state.struct_size >=
+         offsetof(CrossDeskWgcWindowState, has_popup) + sizeof(bool);
 }
 }  // namespace crossdesk
 

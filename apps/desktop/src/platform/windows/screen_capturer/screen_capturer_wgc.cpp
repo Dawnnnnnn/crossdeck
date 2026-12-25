@@ -26,6 +26,7 @@
 #include "display_label.h"
 #include "libyuv.h"
 #include "rd_log.h"
+#include "wgc_window_family.h"
 #include "windows_window_picker.h"
 
 namespace crossdesk {
@@ -511,6 +512,7 @@ void ScreenCapturerWgc::WorkerThreadMain() {
   std::optional<TimerPeriodGuard> timer_period;
   std::optional<ScopedThreadPriority> thread_priority;
   std::chrono::steady_clock::time_point next_repeat{};
+  std::chrono::steady_clock::time_point next_poll{};
   CURSORINFO previous{sizeof(CURSORINFO)};
   bool was_sampling = false;
 
@@ -519,6 +521,7 @@ void ScreenCapturerWgc::WorkerThreadMain() {
       was_sampling = false;
       pacer.Reset();
       next_repeat = {};
+      next_poll = {};
       previous = {sizeof(CURSORINFO)};
       thread_priority.reset();
       timer_period.reset();
@@ -544,6 +547,7 @@ void ScreenCapturerWgc::WorkerThreadMain() {
       sampling_reset_requested_ = false;
       pacer.Reset();
       next_repeat = {};
+      next_poll = {};
       previous = {sizeof(CURSORINFO)};
       if (!was_sampling) {
         timer_period.emplace();
@@ -561,7 +565,13 @@ void ScreenCapturerWgc::WorkerThreadMain() {
 
     if (!refresh_pointer_.load(std::memory_order_relaxed)) {
       HANDLE wait_handles[2] = {command_event_, frame_event_->get()};
-      if (next_repeat == std::chrono::steady_clock::time_point{}) {
+      std::chrono::steady_clock::time_point earliest_wake = next_repeat;
+      if (next_poll != std::chrono::steady_clock::time_point{} &&
+          (earliest_wake == std::chrono::steady_clock::time_point{} ||
+           next_poll < earliest_wake)) {
+        earliest_wake = next_poll;
+      }
+      if (earliest_wake == std::chrono::steady_clock::time_point{}) {
         const DWORD wait_ret = WaitForMultipleObjects(
             2, wait_handles, FALSE,
             window_mode_ ? max_idle_wait_ms : INFINITE);
@@ -570,8 +580,8 @@ void ScreenCapturerWgc::WorkerThreadMain() {
         }
       } else {
         const auto now = std::chrono::steady_clock::now();
-        if (now < next_repeat) {
-          const auto remaining = next_repeat - now;
+        if (now < earliest_wake) {
+          const auto remaining = earliest_wake - now;
           const auto wait_ms = static_cast<DWORD>(
               std::chrono::duration_cast<std::chrono::milliseconds>(
                   remaining + std::chrono::microseconds(999))
@@ -609,6 +619,7 @@ void ScreenCapturerWgc::WorkerThreadMain() {
       previous = {sizeof(CURSORINFO)};
     }
     next_repeat = {};
+    next_poll = {};
     bool delivered_frame = false;
     bool delivered_cursor_frame = false;
     int active_refresh_hz = 0;
@@ -619,6 +630,11 @@ void ScreenCapturerWgc::WorkerThreadMain() {
           (next_repeat == std::chrono::steady_clock::time_point{} ||
            sample.next_repeat < next_repeat)) {
         next_repeat = sample.next_repeat;
+      }
+      if (sample.next_poll != std::chrono::steady_clock::time_point{} &&
+          (next_poll == std::chrono::steady_clock::time_point{} ||
+           sample.next_poll < next_poll)) {
+        next_poll = sample.next_poll;
       }
       if (sample.delivered_frame) {
         delivered_frame = true;
@@ -730,6 +746,8 @@ bool ScreenCapturerWgc::GetWindowState(
       sizeof(CrossDeskWgcWindowState::active));
   constexpr uint32_t kMinMaximizedSize = static_cast<uint32_t>(
       offsetof(CrossDeskWgcWindowState, maximized) + sizeof(bool));
+  constexpr uint32_t kMinFrameBoundsSize = static_cast<uint32_t>(
+      offsetof(CrossDeskWgcWindowState, has_popup) + sizeof(bool));
   if (caller_size != 0 && caller_size < kMinBaseSize) return false;
 
   HWND hwnd = nullptr;
@@ -746,7 +764,12 @@ bool ScreenCapturerWgc::GetWindowState(
       window_closed_.load(std::memory_order_acquire) || !alive;
   const bool iconic = !closed && (IsIconic(hwnd) != FALSE);
   const bool maximized = !closed && !iconic && (IsZoomed(hwnd) != FALSE);
-  const bool active = !closed && !iconic && (GetForegroundWindow() == hwnd);
+  const HWND fg = GetForegroundWindow();
+  const bool active =
+      !closed && !iconic &&
+      (fg == hwnd ||
+       (snapshot.has_popup && fg != nullptr &&
+        IsWindowInOwnerChainWin32(fg, hwnd)));
 
   if (!closed && !iconic) {
     RemoteAppRect ext{};
@@ -763,10 +786,14 @@ bool ScreenCapturerWgc::GetWindowState(
     }
   }
   const bool write_maximized = caller_size >= kMinMaximizedSize;
-  out_state->struct_size =
-      write_maximized
-          ? static_cast<uint32_t>(sizeof(CrossDeskWgcWindowState))
-          : (caller_size != 0 ? caller_size : kMinBaseSize);
+  const bool write_frame_bounds = caller_size >= kMinFrameBoundsSize;
+  if (write_frame_bounds) {
+    out_state->struct_size = static_cast<uint32_t>(sizeof(CrossDeskWgcWindowState));
+  } else if (write_maximized) {
+    out_state->struct_size = kMinMaximizedSize;
+  } else {
+    out_state->struct_size = caller_size != 0 ? caller_size : kMinBaseSize;
+  }
   out_state->hwnd = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
   out_state->left = snapshot.left;
   out_state->top = snapshot.top;
@@ -784,15 +811,40 @@ bool ScreenCapturerWgc::GetWindowState(
   if (write_maximized) {
     out_state->maximized = maximized;
   }
+  if (write_frame_bounds) {
+    if (!closed && !iconic && snapshot.has_popup &&
+        snapshot.frame_bounds_width > 0 && snapshot.frame_bounds_height > 0) {
+      out_state->frame_left = snapshot.frame_left;
+      out_state->frame_top = snapshot.frame_top;
+      out_state->frame_bounds_width = snapshot.frame_bounds_width;
+      out_state->frame_bounds_height = snapshot.frame_bounds_height;
+      out_state->has_popup = true;
+    } else if (!closed && !iconic && snapshot.width > 0 &&
+               snapshot.height > 0) {
+      out_state->frame_left = snapshot.left;
+      out_state->frame_top = snapshot.top;
+      out_state->frame_bounds_width = snapshot.width;
+      out_state->frame_bounds_height = snapshot.height;
+      out_state->has_popup = false;
+    } else {
+      out_state->frame_left = 0;
+      out_state->frame_top = 0;
+      out_state->frame_bounds_width = 0;
+      out_state->frame_bounds_height = 0;
+      out_state->has_popup = false;
+    }
+  }
   return true;
 }
 
-void ScreenCapturerWgc::RefreshWindowState(bool force_bounds_query,
-                                           int frame_width, int frame_height) {
+void ScreenCapturerWgc::RefreshWindowState(
+    bool force_bounds_query, int frame_width, int frame_height,
+    const WgcFrameBoundsMetadata* frame_bounds) {
   if (!window_mode_ || !target_hwnd_) return;
   const auto now = std::chrono::steady_clock::now();
-  if (!force_bounds_query && frame_width < 0 && frame_height < 0 &&
-      now < next_display_check_) {
+  const bool has_frame_update =
+      frame_width >= 0 || frame_height >= 0 || frame_bounds != nullptr;
+  if (!force_bounds_query && !has_frame_update && now < next_display_check_) {
     return;
   }
   if (force_bounds_query || now >= next_display_check_) {
@@ -805,7 +857,12 @@ void ScreenCapturerWgc::RefreshWindowState(bool force_bounds_query,
       window_closed_.load(std::memory_order_acquire) || !alive;
   const bool iconic = !closed && (IsIconic(hwnd) != FALSE);
   const bool maximized = !closed && !iconic && (IsZoomed(hwnd) != FALSE);
-  const bool active = !closed && !iconic && (GetForegroundWindow() == hwnd);
+  const HWND fg = GetForegroundWindow();
+  const bool active =
+      !closed && !iconic &&
+      (fg == hwnd ||
+       (frame_bounds != nullptr && frame_bounds->has_popup && fg != nullptr &&
+        IsWindowInOwnerChainWin32(fg, hwnd)));
 
   RemoteAppRect ext{};
   RemoteAppRect raw{};
@@ -833,6 +890,25 @@ void ScreenCapturerWgc::RefreshWindowState(bool force_bounds_query,
     }
     if (frame_width >= 0) window_state_.frame_width = frame_width;
     if (frame_height >= 0) window_state_.frame_height = frame_height;
+    if (closed || iconic) {
+      window_state_.frame_left = 0;
+      window_state_.frame_top = 0;
+      window_state_.frame_bounds_width = 0;
+      window_state_.frame_bounds_height = 0;
+      window_state_.has_popup = false;
+    } else if (frame_bounds != nullptr && frame_bounds->valid &&
+               frame_bounds->width > 0 && frame_bounds->height > 0) {
+      window_state_.frame_left = frame_bounds->left;
+      window_state_.frame_top = frame_bounds->top;
+      window_state_.frame_bounds_width = frame_bounds->width;
+      window_state_.frame_bounds_height = frame_bounds->height;
+      window_state_.has_popup = frame_bounds->has_popup;
+    } else if (!window_state_.has_popup && have_bounds) {
+      window_state_.frame_left = ext.left;
+      window_state_.frame_top = ext.top;
+      window_state_.frame_bounds_width = ext.width;
+      window_state_.frame_bounds_height = ext.height;
+    }
   }
 
   if (have_bounds) {
@@ -1281,6 +1357,7 @@ int ScreenCapturerWgc::PauseOnWorker(int monitor_index) {
       if (cached_monitor_ == monitor_index) {
         cached_monitor_ = -1;
         cached_frame_is_native_ = false;
+        cached_frame_bounds_ = {};
       }
     }
     LOG_INFO("Pausing session {}", monitor_index);
@@ -1335,6 +1412,7 @@ int ScreenCapturerWgc::StopOnWorker() {
     std::lock_guard<std::mutex> lock(frame_mutex_);
     cached_monitor_ = -1;
     cached_frame_is_native_ = false;
+    cached_frame_bounds_ = {};
   }
 
   for (auto& session : sessions_) {
@@ -1348,6 +1426,7 @@ int ScreenCapturerWgc::StopOnWorker() {
     std::lock_guard<std::mutex> lock(frame_mutex_);
     cached_monitor_ = -1;
     cached_frame_is_native_ = false;
+    cached_frame_bounds_ = {};
     if (cached_cpu_frame_) {
       cached_cpu_frame_->Release();
       cached_cpu_frame_ = nullptr;
@@ -1461,6 +1540,31 @@ void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
       return;
     }
 
+    const auto build_frame_bounds = [&]() -> WgcFrameBoundsMetadata {
+      WgcFrameBoundsMetadata bounds{};
+      if (!window_mode_) return bounds;
+      if (frame.has_frame_bounds && frame.frame_bounds_width > 0 &&
+          frame.frame_bounds_height > 0) {
+        bounds.valid = true;
+        bounds.left = frame.frame_left;
+        bounds.top = frame.frame_top;
+        bounds.width = frame.frame_bounds_width;
+        bounds.height = frame.frame_bounds_height;
+        bounds.has_popup = frame.has_popup;
+        return bounds;
+      }
+      std::lock_guard<std::mutex> state_lock(window_state_mutex_);
+      if (window_state_.width > 0 && window_state_.height > 0) {
+        bounds.valid = true;
+        bounds.left = window_state_.left;
+        bounds.top = window_state_.top;
+        bounds.width = window_state_.width;
+        bounds.height = window_state_.height;
+        bounds.has_popup = false;
+      }
+      return bounds;
+    };
+
     if (frame.native_frame) {
       const auto* native = frame.native_frame;
       if (native->width == 0 || native->height == 0 ||
@@ -1474,8 +1578,11 @@ void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
       const int even_height = static_cast<int>(native->height);
       const bool resized =
           nv12_width_ != even_width || nv12_height_ != even_height;
+      WgcFrameBoundsMetadata frame_bounds = build_frame_bounds();
       if (window_mode_) {
-        RefreshWindowState(resized, even_width, even_height);
+        RefreshWindowState(resized, even_width, even_height,
+                           frame_bounds.valid ? &frame_bounds : nullptr);
+        if (!frame_bounds.valid) frame_bounds = build_frame_bounds();
       } else {
         RefreshDisplayBounds(resized);
       }
@@ -1486,7 +1593,9 @@ void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
       cached_monitor_ = id;
       cached_cursor_embedded_ = frame.cursor_captured;
       cached_frame_is_native_ = true;
+      cached_frame_bounds_ = frame_bounds;
       CapturedFrameScope frame_scope({frame.cursor_captured});
+      ScopedWgcFrameBounds bounds_scope(frame_bounds);
       on_data_(nullptr, nv12_size, even_width, even_height, stream_id.c_str(),
                native);
       return;
@@ -1518,8 +1627,11 @@ void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
     }
 
     const bool resized = nv12_width_ != even_width || nv12_height_ != even_height;
+    WgcFrameBoundsMetadata frame_bounds = build_frame_bounds();
     if (window_mode_) {
-      RefreshWindowState(resized, even_width, even_height);
+      RefreshWindowState(resized, even_width, even_height,
+                         frame_bounds.valid ? &frame_bounds : nullptr);
+      if (!frame_bounds.valid) frame_bounds = build_frame_bounds();
     } else {
       RefreshDisplayBounds(resized);
     }
@@ -1546,7 +1658,9 @@ void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
       cached_cursor_embedded_ = frame.cursor_captured;
       cached_frame_is_native_ = false;
       cached_cpu_frame_ = cpu_frame;
+      cached_frame_bounds_ = frame_bounds;
       CapturedFrameScope frame_scope({frame.cursor_captured});
+      ScopedWgcFrameBounds bounds_scope(frame_bounds);
       on_data_(nullptr, nv12_size, even_width, even_height, stream_id.c_str(),
                cpu_frame->Descriptor());
       return;
@@ -1568,7 +1682,9 @@ void ScreenCapturerWgc::OnFrame(const WgcSession::wgc_session_frame& frame,
     cached_monitor_ = id;
     cached_cursor_embedded_ = frame.cursor_captured;
     cached_frame_is_native_ = false;
+    cached_frame_bounds_ = frame_bounds;
     CapturedFrameScope frame_scope({frame.cursor_captured});
+    ScopedWgcFrameBounds bounds_scope(frame_bounds);
     on_data_(nv12_frame_, nv12_size, even_width, even_height,
              stream_id.c_str(), nullptr);
   }
@@ -1585,6 +1701,7 @@ void ScreenCapturerWgc::RepeatFrame(
       static_cast<int>(native_frame->width) == nv12_width_ &&
       static_cast<int>(native_frame->height) == nv12_height_) {
     CapturedFrameScope frame_scope({cached_cursor_embedded_, true});
+    ScopedWgcFrameBounds bounds_scope(cached_frame_bounds_);
     on_data_(nullptr, nv12_width_ * nv12_height_ * 3 / 2, nv12_width_,
              nv12_height_, stream_id.c_str(), native_frame);
     return;
@@ -1593,6 +1710,7 @@ void ScreenCapturerWgc::RepeatFrame(
       static_cast<int>(cached_cpu_frame_->Width()) == nv12_width_ &&
       static_cast<int>(cached_cpu_frame_->Height()) == nv12_height_) {
     CapturedFrameScope frame_scope({cached_cursor_embedded_, true});
+    ScopedWgcFrameBounds bounds_scope(cached_frame_bounds_);
     on_data_(nullptr, nv12_width_ * nv12_height_ * 3 / 2, nv12_width_,
              nv12_height_, stream_id.c_str(), cached_cpu_frame_->Descriptor());
     return;
@@ -1600,6 +1718,7 @@ void ScreenCapturerWgc::RepeatFrame(
   if (!cached_frame_is_native_ && nv12_frame_ && nv12_width_ > 0 &&
       nv12_height_ > 0) {
     CapturedFrameScope frame_scope({cached_cursor_embedded_, true});
+    ScopedWgcFrameBounds bounds_scope(cached_frame_bounds_);
     on_data_(nv12_frame_, nv12_width_ * nv12_height_ * 3 / 2, nv12_width_,
              nv12_height_, stream_id.c_str(), nullptr);
   }
@@ -1615,6 +1734,15 @@ void ScreenCapturerWgc::OnWindowClosed(int id) {
     window_state_.minimized = false;
     window_state_.active = false;
     window_state_.maximized = false;
+    window_state_.frame_left = 0;
+    window_state_.frame_top = 0;
+    window_state_.frame_bounds_width = 0;
+    window_state_.frame_bounds_height = 0;
+    window_state_.has_popup = false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    cached_frame_bounds_ = {};
   }
   FrameAvailable();
   if (first_close && on_data_) {
@@ -1642,6 +1770,7 @@ void ScreenCapturerWgc::CleanUpOnWorker() {
     std::lock_guard<std::mutex> lock(frame_mutex_);
     cached_monitor_ = -1;
     cached_frame_is_native_ = false;
+    cached_frame_bounds_ = {};
     if (cached_cpu_frame_) {
       cached_cpu_frame_->Release();
       cached_cpu_frame_ = nullptr;

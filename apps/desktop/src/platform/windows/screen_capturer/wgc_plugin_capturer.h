@@ -22,6 +22,7 @@ class WgcPluginCapturer final : public ScreenCapturer {
   using DestroyFn = void (*)(ScreenCapturer*);
   using SetCursorFn = decltype(&CrossDeskSetWgcCursorCapture);
   using FrameCursorFn = decltype(&CrossDeskWgcFrameCapturesCursor);
+  using FrameBoundsFn = decltype(&CrossDeskWgcFrameBounds);
   using CreateWindowFn = decltype(&CrossDeskCreateWgcWindowCapturer);
   using SetTargetWindowFn = decltype(&CrossDeskSetWgcTargetWindow);
   using GetWindowStateFn = decltype(&CrossDeskGetWgcWindowState);
@@ -179,6 +180,12 @@ class WgcPluginCapturer final : public ScreenCapturer {
     if (!get_window_state_fn_ || !out_state) return false;
     return get_window_state_fn_(impl_, out_state);
   }
+  bool GetCurrentFrameBounds(int32_t* left, int32_t* top,
+                             int32_t* width, int32_t* height,
+                             bool* has_popup) const {
+    if (!frame_bounds_fn_) return false;
+    return frame_bounds_fn_(left, top, width, height, has_popup);
+  }
   int SetCursorCapture(bool enabled) {
     if (set_cursor_fn_) return set_cursor_fn_(impl_, enabled);
     // Older plugins only apply the cursor setting at startup.
@@ -226,6 +233,8 @@ class WgcPluginCapturer final : public ScreenCapturer {
         GetProcAddress(module, "CrossDeskSetWgcTargetWindow"));
     get_window_state_fn_ = reinterpret_cast<GetWindowStateFn>(
         GetProcAddress(module, "CrossDeskGetWgcWindowState"));
+    frame_bounds_fn_ = reinterpret_cast<FrameBoundsFn>(
+        GetProcAddress(module, "CrossDeskWgcFrameBounds"));
     // Use the legacy restart path unless both parts of the extension exist.
     if (!frame_cursor_fn_) set_cursor_fn_ = nullptr;
   }
@@ -243,6 +252,7 @@ class WgcPluginCapturer final : public ScreenCapturer {
   GetWindowStateFn get_window_state_fn_ = nullptr;
   SetCursorFn set_cursor_fn_ = nullptr;
   FrameCursorFn frame_cursor_fn_ = nullptr;
+  FrameBoundsFn frame_bounds_fn_ = nullptr;
   std::atomic<bool> legacy_capture_cursor_{false};
   // WGC starts on slot zero. Track successful switches here so a topology
   // refresh can preserve the selection even with older plugin vtables.

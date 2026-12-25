@@ -84,4 +84,19 @@ bool CrossDeskWgcFrameIsRepeat() {
 bool CrossDeskWgcFrameCapturesCursor() {
   return crossdesk::current_capture_frame.cursor_embedded;
 }
+
+bool CrossDeskWgcFrameBounds(int32_t* left, int32_t* top, int32_t* width,
+                             int32_t* height, bool* has_popup) {
+  const auto& bounds = crossdesk::current_wgc_frame_bounds;
+  if (!bounds.valid || bounds.width <= 0 || bounds.height <= 0) {
+    if (has_popup) *has_popup = false;
+    return false;
+  }
+  if (left) *left = bounds.left;
+  if (top) *top = bounds.top;
+  if (width) *width = bounds.width;
+  if (height) *height = bounds.height;
+  if (has_popup) *has_popup = bounds.has_popup;
+  return true;
+}
 }

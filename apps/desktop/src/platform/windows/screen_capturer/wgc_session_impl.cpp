@@ -16,6 +16,7 @@
 #include "rd_log.h"
 #include "screen_capturer.h"
 #include "wgc_nv12_frames.h"
+#include "wgc_window_compositor.h"
 
 namespace crossdesk {
 
@@ -166,6 +167,7 @@ int WgcSessionImpl::Pause() {
   is_paused_ = true;
   restart_on_sample_ = false;
   if (mailbox_) mailbox_->Pause();
+  if (window_compositor_) window_compositor_->ResetAll();
   cached_gpu_frame_.Reset();
   repeat_after_ = {};
 
@@ -355,6 +357,13 @@ bool WgcSessionImpl::ComputeCursorCaptured() const {
         !GetWindowRect(target_.hwnd, &bounds)) {
       return false;
     }
+    if (window_compositor_ && window_compositor_->IsActive() &&
+        window_compositor_->IsPointInVisiblePopup(cursor.ptScreenPos)) {
+      // Associated popups disable WGC cursor capture (to avoid duplicate
+      // cursors) and PrintWindow excludes the pointer, so report unembedded
+      // while hovering a popup to keep the cursor visible on the controller.
+      return false;
+    }
     return PtInRect(&bounds, cursor.ptScreenPos) != FALSE;
   }
   return MonitorFromPoint(cursor.ptScreenPos, MONITOR_DEFAULTTONULL) ==
@@ -470,6 +479,12 @@ int WgcSessionImpl::StartCaptureLocked(bool show_cursor) {
                  id_, d3d11_vendor_id_);
       }
     }
+    if (target_.is_window && !window_compositor_ && d3d11_device_ &&
+        d3d11_direct_device_) {
+      window_compositor_ = std::make_unique<WgcWindowCompositor>(
+          target_.hwnd, d3d11_device_.Get(), d3d11_direct_device_,
+          frame_event_);
+    }
     capture_session_.StartCapture();
     is_running_ = true;
     return 0;
@@ -553,6 +568,7 @@ void WgcSessionImpl::StopLocked() {
   cached_gpu_frame_.Reset();
   gpu_frames_.reset();
   hdr_tone_mapper_.reset();
+  window_compositor_.reset();
 }
 
 WgcSession::SampleResult WgcSessionImpl::Sample(
@@ -626,12 +642,13 @@ WgcSession::SampleResult WgcSessionImpl::Sample(
     if (target_.is_window && target_.hwnd && IsIconic(target_.hwnd)) {
       // A minimized window stops producing frames; hold the session quietly
       // without repeating stale pixels or failing capture until restored.
+      if (window_compositor_ && window_compositor_->IsActive()) {
+        window_compositor_->ResetAll();
+      }
       return result;
     }
-    if (!frame) {
-      // Slower viewers can skip the last update from a shared 60 FPS stream,
-      // and static desktops still need periodic 1s idle refreshes so FIR /
-      // keyframe requests can recover after packet loss.
+
+    const auto dispatch_idle_repeat = [&]() {
       const auto now = std::chrono::steady_clock::now();
       const auto* cached_native =
           cached_gpu_frame_ ? cached_gpu_frame_->Descriptor() : nullptr;
@@ -646,6 +663,69 @@ WgcSession::SampleResult WgcSessionImpl::Sample(
         repeat_after_ = now + ScreenCapturer::kIdleRefreshInterval;
         if (observer_) observer_->RepeatFrame(id_, cached_native);
       }
+    };
+
+    if (target_.is_window && window_compositor_ && d3d11_device_context_) {
+      const auto poll_now = std::chrono::steady_clock::now();
+      const auto poll = window_compositor_->Poll(
+          d3d11_device_context_.get(), poll_now, pointer_changed,
+          frame != nullptr);
+      result.next_poll = poll.next_poll;
+
+      if (poll.active) {
+        bool main_updated = false;
+        if (frame) {
+          main_updated = ConsumeMainFrameForCompositeLocked(frame);
+        }
+        if (!window_compositor_->HasMainSnapshot()) {
+          if (window_compositor_->WarmupMainSnapshotWithPrintWindow(
+                  d3d11_device_context_.get())) {
+            main_updated = true;
+          }
+        }
+        if (window_compositor_->HasMainSnapshot() &&
+            (main_updated || poll.dirty)) {
+          ID3D11Texture2D* composite_tex = nullptr;
+          WgcPixelRect canvas_rect{};
+          if (window_compositor_->Composite(d3d11_device_context_.get(),
+                                            &composite_tex, &canvas_rect)) {
+            result.delivered_frame = DeliverSdrTextureLocked(
+                composite_tex, true, canvas_rect.left, canvas_rect.top,
+                canvas_rect.width, canvas_rect.height, true, nullptr);
+            result.display_refresh_hz = display_refresh_hz_;
+          }
+        } else {
+          dispatch_idle_repeat();
+        }
+        result.next_repeat = repeat_after_;
+        return result;
+      }
+
+      if (poll.transitioned_to_idle) {
+        if (frame) {
+          window_compositor_->ResetMainSnapshot();
+          result.delivered_frame = ReadFrameLocked(frame);
+          result.display_refresh_hz = display_refresh_hz_;
+        } else {
+          if (window_compositor_->HasMainSnapshot()) {
+            const WgcPixelRect& ext = poll.main_ext;
+            result.delivered_frame = DeliverSdrTextureLocked(
+                window_compositor_->MainSnapshotTexture(), ext.valid(),
+                ext.left, ext.top, ext.width, ext.height, false, nullptr);
+            result.display_refresh_hz = display_refresh_hz_;
+          }
+          window_compositor_->ResetMainSnapshot();
+        }
+        result.next_repeat = repeat_after_;
+        return result;
+      }
+    }
+
+    if (!frame) {
+      // Slower viewers can skip the last update from a shared 60 FPS stream,
+      // and static desktops still need periodic 1s idle refreshes so FIR /
+      // keyframe requests can recover after packet loss.
+      dispatch_idle_repeat();
     } else {
       // Keep repeat_after_ intact if ReadFrameLocked returns early without
       // delivering a frame (e.g. pool recreate on resize or HDR toggle).
@@ -726,9 +806,91 @@ bool WgcSessionImpl::ReadFrameLocked(
     return false;
   }
 
+  bool has_frame_bounds = false;
+  int32_t frame_left = 0;
+  int32_t frame_top = 0;
+  int32_t frame_bounds_width = 0;
+  int32_t frame_bounds_height = 0;
+  if (target_.is_window) {
+    WgcPixelRect ext{};
+    if (!QueryWgcWindowRectsWin32(target_.hwnd, &ext) && window_compositor_ &&
+        window_compositor_->LastMainExt().valid()) {
+      ext = window_compositor_->LastMainExt();
+    }
+    if (ext.valid()) {
+      has_frame_bounds = true;
+      frame_left = ext.left;
+      frame_top = ext.top;
+      frame_bounds_width = ext.width;
+      frame_bounds_height = ext.height;
+    }
+  }
+  return DeliverSdrTextureLocked(sdr_texture, has_frame_bounds, frame_left,
+                                 frame_top, frame_bounds_width,
+                                 frame_bounds_height, false, &frame);
+}
+
+bool WgcSessionImpl::ConsumeMainFrameForCompositeLocked(
+    const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame) {
+  const auto frame_size = frame.ContentSize();
+  if (frame_size.Width < 2 || frame_size.Height < 2) {
+    frame.Close();
+    return false;
+  }
+  if (frame_size.Width != capture_frame_size_.Width ||
+      frame_size.Height != capture_frame_size_.Height) {
+    frame.Close();
+    d3d11_texture_mapped_ = nullptr;
+    cached_gpu_frame_.Reset();
+    capture_framepool_.Recreate(d3d11_direct_device_, CapturePixelFormat(), 3,
+                                frame_size);
+    capture_frame_size_ = frame_size;
+    display_refresh_hz_ = QueryDisplayRefreshHz();
+    return false;
+  }
+
+  auto frame_captured =
+      GetDXGIInterfaceFromObject<ID3D11Texture2D>(frame.Surface());
+  D3D11_TEXTURE2D_DESC desc{};
+  frame_captured->GetDesc(&desc);
+  if (desc.Width != static_cast<UINT>(frame_size.Width) ||
+      desc.Height != static_cast<UINT>(frame_size.Height) ||
+      desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+    frame.Close();
+    return false;
+  }
+
+  const bool copied =
+      window_compositor_ && d3d11_device_context_ &&
+      window_compositor_->UpdateMainSnapshot(d3d11_device_context_.get(),
+                                             frame_captured.get());
+  // Immediately release the main FramePool slot so 3-buffer delivery never
+  // stalls while associated popups are composited.
+  frame.Close();
+  return copied;
+}
+
+bool WgcSessionImpl::DeliverSdrTextureLocked(
+    ID3D11Texture2D* sdr_texture, bool has_frame_bounds, int32_t frame_left,
+    int32_t frame_top, int32_t frame_bounds_width,
+    int32_t frame_bounds_height, bool has_popup,
+    const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame*
+        close_after_copy) {
+  if (!sdr_texture) {
+    if (close_after_copy) close_after_copy->Close();
+    return false;
+  }
+  D3D11_TEXTURE2D_DESC sdr_desc{};
+  sdr_texture->GetDesc(&sdr_desc);
+  if (sdr_desc.Width < 2u || sdr_desc.Height < 2u) {
+    if (close_after_copy) close_after_copy->Close();
+    return false;
+  }
+
   if (gpu_frames_ && gpu_frames_->HasPersistentReadbackFailure()) {
-    LOG_WARN("WGC: session {} disabling GPU NV12 after persistent readback failures",
-             id_);
+    LOG_WARN(
+        "WGC: session {} disabling GPU NV12 after persistent readback failures",
+        id_);
     cached_gpu_frame_.Reset();
     gpu_frames_.reset();
   }
@@ -740,13 +902,23 @@ bool WgcSessionImpl::ReadFrameLocked(
       (!wmf_demand_ || wmf_demand_->TryNative())) {
     cached_gpu_frame_ = gpu_frames_->Convert(sdr_texture);
     if (cached_gpu_frame_) {
-      frame.Close();
+      if (close_after_copy) close_after_copy->Close();
       if (observer_) {
         const auto* native = cached_gpu_frame_->Descriptor();
-        observer_->OnFrame(
-            wgc_session_frame{native->width, native->height, 0, nullptr,
-                              ComputeCursorCaptured(), native},
-            id_);
+        wgc_session_frame out{};
+        out.width = native->width;
+        out.height = native->height;
+        out.row_pitch = 0;
+        out.data = nullptr;
+        out.cursor_captured = ComputeCursorCaptured();
+        out.native_frame = native;
+        out.has_frame_bounds = has_frame_bounds;
+        out.frame_left = frame_left;
+        out.frame_top = frame_top;
+        out.frame_bounds_width = frame_bounds_width;
+        out.frame_bounds_height = frame_bounds_height;
+        out.has_popup = has_popup;
+        observer_->OnFrame(out, id_);
         frame_failure_reported_ = false;
         repeat_after_ = std::chrono::steady_clock::now() +
                         ScreenCapturer::kFinalFrameRefreshDelay;
@@ -756,16 +928,26 @@ bool WgcSessionImpl::ReadFrameLocked(
     }
   }
 
+  if (d3d11_texture_mapped_) {
+    D3D11_TEXTURE2D_DESC mapped_desc{};
+    d3d11_texture_mapped_->GetDesc(&mapped_desc);
+    if (mapped_desc.Width != sdr_desc.Width ||
+        mapped_desc.Height != sdr_desc.Height ||
+        mapped_desc.Format != sdr_desc.Format) {
+      d3d11_texture_mapped_ = nullptr;
+    }
+  }
   if (!d3d11_texture_mapped_) {
     HRESULT tex_hr = CreateMappedTexture(sdr_texture);
     if (FAILED(tex_hr)) {
+      if (close_after_copy) close_after_copy->Close();
       ReportFrameFailure(tex_hr);
       return false;
     }
   }
 
   d3d11_device_context_->CopyResource(d3d11_texture_mapped_.get(), sdr_texture);
-  frame.Close();
+  if (close_after_copy) close_after_copy->Close();
 
   D3D11_MAPPED_SUBRESOURCE map_result{};
   HRESULT hr = d3d11_device_context_->Map(d3d11_texture_mapped_.get(), 0,
@@ -783,15 +965,23 @@ bool WgcSessionImpl::ReadFrameLocked(
       ~UnmapOnExit() { context->Unmap(texture, 0); }
     } unmap{d3d11_device_context_.get(), d3d11_texture_mapped_.get()};
     if (map_result.pData && observer_) {
-      observer_->OnFrame(
-          wgc_session_frame{static_cast<unsigned int>(frame_size.Width),
-                            static_cast<unsigned int>(frame_size.Height),
-                            map_result.RowPitch,
-                            static_cast<const unsigned char*>(map_result.pData),
-                            ComputeCursorCaptured(), nullptr},
-          id_);
+      wgc_session_frame out{};
+      out.width = static_cast<unsigned int>(sdr_desc.Width);
+      out.height = static_cast<unsigned int>(sdr_desc.Height);
+      out.row_pitch = map_result.RowPitch;
+      out.data = static_cast<const unsigned char*>(map_result.pData);
+      out.cursor_captured = ComputeCursorCaptured();
+      out.native_frame = nullptr;
+      out.has_frame_bounds = has_frame_bounds;
+      out.frame_left = frame_left;
+      out.frame_top = frame_top;
+      out.frame_bounds_width = frame_bounds_width;
+      out.frame_bounds_height = frame_bounds_height;
+      out.has_popup = has_popup;
+      observer_->OnFrame(out, id_);
       frame_failure_reported_ = false;
-      repeat_after_ = std::chrono::steady_clock::now() + ScreenCapturer::kFinalFrameRefreshDelay;
+      repeat_after_ = std::chrono::steady_clock::now() +
+                      ScreenCapturer::kFinalFrameRefreshDelay;
       delivered = true;
     }
   }
