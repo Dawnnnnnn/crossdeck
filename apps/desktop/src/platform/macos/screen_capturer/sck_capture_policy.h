@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <vector>
 
 namespace crossdesk {
 
@@ -25,20 +26,90 @@ inline constexpr auto kSckIdlePromoteDelay = std::chrono::milliseconds(120);
 inline constexpr auto kSckPrivacyExitWakeGrace = std::chrono::seconds(3);
 
 // Never reuse an existing SCStream across different displays (including
-// virtual <-> physical privacy transitions) or display <-> window switches.
-// macOS SCStream updateContentFilter: across SCDisplay boundaries can succeed
-// with nil error while permanently stalling frame delivery at 0~1fps.
+// virtual <-> physical privacy transitions), display <-> window switches,
+// or RemoteApp single-window (`desktopIndependentWindow`) <-> popup-family
+// (`display + includingWindows`) transitions.
+// macOS SCStream updateContentFilter: across SCDisplay or filter-type
+// boundaries can succeed with nil error while permanently stalling frame
+// delivery at 0~1fps.
+inline bool ShouldRebuildSckStream(bool has_stream,
+                                   uint32_t applied_display_id,
+                                   uint32_t target_display_id,
+                                   uint64_t applied_window_id,
+                                   uint64_t target_window_id,
+                                   bool applied_popup_filter_active,
+                                   bool target_popup_filter_active) {
+  if (!has_stream) return true;
+  if (applied_popup_filter_active != target_popup_filter_active) {
+    return true;
+  }
+  if (target_window_id != 0) {
+    if (applied_window_id != target_window_id) return true;
+    if (target_popup_filter_active) {
+      return applied_display_id == 0 || target_display_id == 0 ||
+             applied_display_id != target_display_id;
+    }
+    return applied_display_id != 0;
+  }
+  return applied_window_id != 0 || applied_display_id == 0 ||
+         applied_display_id != target_display_id;
+}
+
 inline bool ShouldRebuildSckStream(bool has_stream,
                                    uint32_t applied_display_id,
                                    uint32_t target_display_id,
                                    uint64_t applied_window_id,
                                    uint64_t target_window_id) {
-  if (!has_stream) return true;
-  if (target_window_id != 0) {
-    return applied_display_id != 0 || applied_window_id != target_window_id;
+  return ShouldRebuildSckStream(has_stream, applied_display_id,
+                                target_display_id, applied_window_id,
+                                target_window_id, false, false);
+}
+
+enum class SckPopupFilterTransition : uint8_t {
+  kNoChange = 0,
+  kUpdateInPlace = 1,
+  kRebuildStream = 2,
+};
+
+struct SckAppliedPopupSignature {
+  bool applied_popup_filter_active = false;
+  uint32_t applied_display_id = 0;
+  uint64_t applied_window_id = 0;
+  std::vector<uint64_t> applied_popup_window_ids;
+  int source_left = 0;
+  int source_top = 0;
+  int source_width = 0;
+  int source_height = 0;
+  int pixel_width = 0;
+  int pixel_height = 0;
+};
+
+// Evaluates whether a RemoteApp SCStream filter/configuration transition can
+// be skipped, applied in-place on the same SCDisplay, or requires tearing down
+// and rebuilding SCStream.
+inline SckPopupFilterTransition EvaluateSckPopupFilterTransition(
+    bool has_stream, const SckAppliedPopupSignature& applied,
+    const SckAppliedPopupSignature& desired) {
+  if (ShouldRebuildSckStream(has_stream, applied.applied_display_id,
+                             desired.applied_display_id,
+                             applied.applied_window_id,
+                             desired.applied_window_id,
+                             applied.applied_popup_filter_active,
+                             desired.applied_popup_filter_active)) {
+    return SckPopupFilterTransition::kRebuildStream;
   }
-  return applied_window_id != 0 || applied_display_id == 0 ||
-         applied_display_id != target_display_id;
+  const bool same_ids =
+      applied.applied_popup_window_ids == desired.applied_popup_window_ids;
+  const bool same_rect = applied.source_left == desired.source_left &&
+                         applied.source_top == desired.source_top &&
+                         applied.source_width == desired.source_width &&
+                         applied.source_height == desired.source_height;
+  const bool same_pixels = applied.pixel_width == desired.pixel_width &&
+                           applied.pixel_height == desired.pixel_height;
+  if (same_ids && same_rect && same_pixels) {
+    return SckPopupFilterTransition::kNoChange;
+  }
+  return SckPopupFilterTransition::kUpdateInPlace;
 }
 
 enum class SckCaptureHealthAction : uint8_t {

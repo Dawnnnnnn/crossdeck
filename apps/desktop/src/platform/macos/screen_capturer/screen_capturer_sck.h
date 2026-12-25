@@ -39,6 +39,11 @@ struct MacRemoteAppWindowState {
   bool minimized = false;
   bool active = false;
   bool maximized = false;
+  int frame_left = 0;
+  int frame_top = 0;
+  int frame_bounds_width = 0;
+  int frame_bounds_height = 0;
+  bool has_popup = false;
 };
 
 class ScreenCapturerSckBackend : public ScreenCapturer {
@@ -58,6 +63,8 @@ bool ActivateMacRemoteAppWindow(uint64_t window_id, uint32_t pid_hint = 0);
 bool RestoreMacRemoteAppWindow(uint64_t window_id, uint32_t pid_hint = 0);
 bool MaximizeMacRemoteAppWindow(uint64_t window_id, uint32_t pid_hint = 0);
 bool CloseMacRemoteAppWindow(uint64_t window_id, uint32_t pid_hint = 0);
+bool GetCurrentMacRemoteAppFrameBounds(int* left, int* top, int* width,
+                                       int* height, bool* has_popup);
 
 class ScreenCapturerSck : public ScreenCapturer {
  public:

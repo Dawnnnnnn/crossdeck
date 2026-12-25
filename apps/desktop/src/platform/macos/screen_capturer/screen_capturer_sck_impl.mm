@@ -33,6 +33,7 @@
 #include <display_stream_id.h>
 #include "rd_log.h"
 #include "sck_capture_policy.h"
+#include "sck_remote_app_popup_policy.h"
 #include "sdr_color.h"
 #include "video_resolution_limit.h"
 #include "privacy_controller.h"
@@ -44,6 +45,35 @@ using namespace crossdesk;
 class ScreenCapturerSckImpl;
 
 static const int kFullDesktopScreenId = -1;
+
+struct MacRemoteAppFrameBounds {
+  bool valid = false;
+  int left = 0;
+  int top = 0;
+  int width = 0;
+  int height = 0;
+  bool has_popup = false;
+};
+
+static thread_local MacRemoteAppFrameBounds
+    g_current_mac_remote_app_frame_bounds{};
+
+class ScopedMacRemoteAppFrameBounds {
+ public:
+  explicit ScopedMacRemoteAppFrameBounds(const MacRemoteAppFrameBounds& bounds)
+      : previous_(g_current_mac_remote_app_frame_bounds) {
+    g_current_mac_remote_app_frame_bounds = bounds;
+  }
+  ~ScopedMacRemoteAppFrameBounds() {
+    g_current_mac_remote_app_frame_bounds = previous_;
+  }
+  ScopedMacRemoteAppFrameBounds(const ScopedMacRemoteAppFrameBounds&) = delete;
+  ScopedMacRemoteAppFrameBounds& operator=(
+      const ScopedMacRemoteAppFrameBounds&) = delete;
+
+ private:
+  MacRemoteAppFrameBounds previous_;
+};
 
 enum class CaptureInterruption { failure, display_loss, user_stop, stream_stall };
 
@@ -222,6 +252,7 @@ static id CreateIndependentPixelBufferCopy(CVPixelBufferRef source) {
 - (void)releaseCapturer;
 - (void)privacyCoversChanged:(NSNotification*)notification;
 - (void)scheduleHealthCheck:(uint64_t)session;
+- (void)schedulePopupMonitor:(uint64_t)session;
 - (void)scheduleDeferredFlush:(uint64_t)generation
                       delayNs:(int64_t)delay_ns
                       onQueue:(dispatch_queue_t)queue;
@@ -316,11 +347,22 @@ class ScreenCapturerSckImpl : public ScreenCapturerSckBackend {
   void ClearIdleBuffersLocked() {
     idle_image_ = nil;
     pending_idle_source_ = nil;
+    pending_idle_frame_bounds_ = {};
+    idle_frame_bounds_ = {};
     ++idle_generation_;
     deferred_image_ = nil;
+    deferred_frame_bounds_ = {};
     ++deferred_generation_;
     pacing_tokens_ = 1.0;
     pacing_last_update_ = {};
+  }
+  void ResetAppliedPopupStateLocked() {
+    applied_popup_signature_ = {};
+    pending_popup_signature_ = {};
+    pending_popup_signature_valid_ = false;
+    applied_frame_bounds_ = {};
+    pending_frame_bounds_ = {};
+    pending_frame_bounds_valid_ = false;
   }
   bool invalid_stream_id_logged_ = false;
   bool native_output_logged_ = false;
@@ -347,6 +389,7 @@ class ScreenCapturerSckImpl : public ScreenCapturerSckBackend {
   void OnPrivacyCoversChanged();
   void PromoteIdleSnapshot(uint64_t generation);
   bool CheckCaptureHealth(uint64_t session);
+  bool PollRemoteAppPopups(uint64_t session);
   void CaptureConfigurationChanged() { StartOrReconfigureCapturer(); }
   void ScreenParametersChanged(CGDirectDisplayID retired) {
     {
@@ -404,6 +447,17 @@ class ScreenCapturerSckImpl : public ScreenCapturerSckBackend {
   uint64_t target_window_id_ = 0;
   MacRemoteAppWindowState window_state_{};
   Clock::time_point last_window_bounds_poll_{};
+  MacRemoteAppPopupTracker popup_tracker_{};
+  SckAppliedPopupSignature applied_popup_signature_{};
+  SckAppliedPopupSignature pending_popup_signature_{};
+  bool pending_popup_signature_valid_ = false;
+  MacRemoteAppFrameBounds applied_frame_bounds_{};
+  MacRemoteAppFrameBounds pending_frame_bounds_{};
+  bool pending_frame_bounds_valid_ = false;
+  MacRemoteAppFrameBounds pending_idle_frame_bounds_{};
+  MacRemoteAppFrameBounds idle_frame_bounds_{};
+  MacRemoteAppFrameBounds deferred_frame_bounds_{};
+  std::unordered_map<uint32_t, std::string> pid_bundle_cache_;
 
   void HandleWindowClosedLocked(SCStream *__strong& stream_to_stop,
                                 cb_desktop_data& callback_to_notify);
@@ -769,6 +823,375 @@ static MacCgWindowSnapshot QueryMacCgWindowSnapshot(uint64_t window_id) {
   return snap;
 }
 
+struct MacAxAppPopupProbe {
+  bool has_active_panel_or_sheet = false;
+  bool in_menu_tracking = false;
+  std::vector<CGRect> modal_or_panel_frames;
+};
+
+static MacAxAppPopupProbe ProbeMacAxAppPopupState(pid_t pid,
+                                                  bool collect_window_frames) {
+  MacAxAppPopupProbe probe{};
+  if (pid <= 0 || !AXIsProcessTrusted()) return probe;
+  ScopedCFRef app(AXUIElementCreateApplication(pid));
+  if (!app) return probe;
+  auto ax_app = static_cast<AXUIElementRef>(app.ref);
+  AXUIElementSetMessagingTimeout(ax_app, 0.05f);
+
+  CFTypeRef focused_elem_raw = nullptr;
+  if (AXUIElementCopyAttributeValue(ax_app, kAXFocusedUIElementAttribute,
+                                    &focused_elem_raw) == kAXErrorSuccess &&
+      focused_elem_raw) {
+    ScopedCFRef owned_elem(focused_elem_raw);
+    if (CFGetTypeID(focused_elem_raw) == AXUIElementGetTypeID()) {
+      auto elem = static_cast<AXUIElementRef>(focused_elem_raw);
+      const std::string role = CopyAxStringAttr(elem, kAXRoleAttribute);
+      if (IsMacMenuTrackingAxRole(role)) {
+        probe.in_menu_tracking = true;
+      }
+      if (IsMacPopupAxRoleOrSubrole(role, "")) {
+        probe.has_active_panel_or_sheet = true;
+      }
+    }
+  }
+
+  CFTypeRef focused_win_raw = nullptr;
+  if (AXUIElementCopyAttributeValue(ax_app, kAXFocusedWindowAttribute,
+                                    &focused_win_raw) == kAXErrorSuccess &&
+      focused_win_raw) {
+    ScopedCFRef owned_win(focused_win_raw);
+    if (CFGetTypeID(focused_win_raw) == AXUIElementGetTypeID()) {
+      auto win = static_cast<AXUIElementRef>(focused_win_raw);
+      const std::string role = CopyAxStringAttr(win, kAXRoleAttribute);
+      const std::string subrole = CopyAxStringAttr(win, kAXSubroleAttribute);
+      bool is_modal = false;
+      CopyAxBoolAttr(win, CFSTR("AXModal"), &is_modal);
+      if (is_modal || IsMacPopupAxRoleOrSubrole(role, subrole)) {
+        probe.has_active_panel_or_sheet = true;
+        if (collect_window_frames) {
+          CGRect frame = CGRectZero;
+          if (CopyAxWindowFrame(win, &frame)) {
+            probe.modal_or_panel_frames.push_back(frame);
+          }
+        }
+      }
+    }
+  }
+
+  if (collect_window_frames || !probe.has_active_panel_or_sheet) {
+    CFTypeRef windows_raw = nullptr;
+    if (AXUIElementCopyAttributeValue(ax_app, kAXWindowsAttribute,
+                                      &windows_raw) == kAXErrorSuccess &&
+        windows_raw) {
+      ScopedCFRef owned_windows(windows_raw);
+      if (CFGetTypeID(windows_raw) == CFArrayGetTypeID()) {
+        auto windows = static_cast<CFArrayRef>(windows_raw);
+        const CFIndex count = std::min<CFIndex>(CFArrayGetCount(windows), 32);
+        for (CFIndex i = 0; i < count; ++i) {
+          auto win = static_cast<AXUIElementRef>(
+              CFArrayGetValueAtIndex(windows, i));
+          if (!win || CFGetTypeID(win) != AXUIElementGetTypeID()) continue;
+          const std::string role = CopyAxStringAttr(win, kAXRoleAttribute);
+          const std::string subrole =
+              CopyAxStringAttr(win, kAXSubroleAttribute);
+          bool is_modal = false;
+          CopyAxBoolAttr(win, CFSTR("AXModal"), &is_modal);
+          if (is_modal || IsMacPopupAxRoleOrSubrole(role, subrole)) {
+            probe.has_active_panel_or_sheet = true;
+            if (collect_window_frames) {
+              CGRect frame = CGRectZero;
+              if (CopyAxWindowFrame(win, &frame)) {
+                probe.modal_or_panel_frames.push_back(frame);
+              }
+            }
+          }
+          CFTypeRef sheets_raw = nullptr;
+          if (AXUIElementCopyAttributeValue(win, CFSTR("AXSheets"),
+                                            &sheets_raw) == kAXErrorSuccess &&
+              sheets_raw) {
+            ScopedCFRef owned_sheets(sheets_raw);
+            if (CFGetTypeID(sheets_raw) == CFArrayGetTypeID()) {
+              auto sheets = static_cast<CFArrayRef>(sheets_raw);
+              const CFIndex sheet_count =
+                  std::min<CFIndex>(CFArrayGetCount(sheets), 8);
+              if (sheet_count > 0) {
+                probe.has_active_panel_or_sheet = true;
+                if (collect_window_frames) {
+                  for (CFIndex s = 0; s < sheet_count; ++s) {
+                    auto sheet = static_cast<AXUIElementRef>(
+                        CFArrayGetValueAtIndex(sheets, s));
+                    if (!sheet || CFGetTypeID(sheet) != AXUIElementGetTypeID()) {
+                      continue;
+                    }
+                    CGRect sheet_frame = CGRectZero;
+                    if (CopyAxWindowFrame(sheet, &sheet_frame)) {
+                      probe.modal_or_panel_frames.push_back(sheet_frame);
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return probe;
+}
+
+static bool MatchesAnyAxFrame(const CGRect& rect,
+                              const std::vector<CGRect>& ax_frames) {
+  for (const CGRect& f : ax_frames) {
+    const double delta = std::abs(rect.origin.x - f.origin.x) +
+                         std::abs(rect.origin.y - f.origin.y) +
+                         std::abs(rect.size.width - f.size.width) +
+                         std::abs(rect.size.height - f.size.height);
+    if (delta <= 16.0) return true;
+  }
+  return false;
+}
+
+static std::unordered_map<uint64_t, double> QueryMacOnScreenWindowAlphaMap() {
+  std::unordered_map<uint64_t, double> alpha_map;
+  @autoreleasepool {
+    NSArray* list = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID));
+    for (id raw_entry in list) {
+      if (![raw_entry isKindOfClass:[NSDictionary class]]) continue;
+      NSDictionary* entry = (NSDictionary*)raw_entry;
+      NSNumber* win_num = entry[(__bridge NSString*)kCGWindowNumber];
+      if (!win_num) continue;
+      const uint64_t win_id = static_cast<uint64_t>(win_num.unsignedIntValue);
+      if (win_id == 0) continue;
+      NSNumber* alpha_num = entry[(__bridge NSString*)kCGWindowAlpha];
+      alpha_map[win_id] = alpha_num ? alpha_num.doubleValue : 1.0;
+    }
+  }
+  return alpha_map;
+}
+
+static std::string ResolvePidBundleId(
+    uint32_t pid, std::unordered_map<uint32_t, std::string>* cache) {
+  if (pid == 0) return {};
+  if (cache) {
+    const auto it = cache->find(pid);
+    if (it != cache->end()) return it->second;
+  }
+  std::string bundle_id;
+  @autoreleasepool {
+    NSRunningApplication* app = [NSRunningApplication
+        runningApplicationWithProcessIdentifier:static_cast<pid_t>(pid)];
+    if (app && app.bundleIdentifier) {
+      bundle_id = NSStringToUtf8(app.bundleIdentifier);
+    }
+  }
+  if (cache) {
+    if (cache->size() >= 256) cache->clear();
+    (*cache)[pid] = bundle_id;
+  }
+  return bundle_id;
+}
+
+static bool QueryCgRemoteAppPopupEval(
+    uint64_t target_window_id, uint32_t pid_hint,
+    std::unordered_map<uint32_t, std::string>* bundle_cache,
+    bool probe_ax_always, MacPointRect* out_target_rect,
+    MacPointRect* out_display_rect, CGDirectDisplayID* out_display_id,
+    MacRemoteAppPopupEvalResult* out_eval, bool* out_target_frontmost,
+    bool* out_in_menu_tracking, bool* out_ax_has_panel) {
+  if (out_eval) *out_eval = {};
+  if (out_target_frontmost) *out_target_frontmost = false;
+  if (out_in_menu_tracking) *out_in_menu_tracking = false;
+  if (out_ax_has_panel) *out_ax_has_panel = false;
+
+  @autoreleasepool {
+    NSArray* list = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID));
+    const auto excluded_ids = CollectMacPrivacyExcludedWindowIds();
+    const pid_t front_pid_raw =
+        NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    const uint32_t front_pid =
+        front_pid_raw > 0 ? static_cast<uint32_t>(front_pid_raw) : 0;
+
+    uint32_t target_pid = pid_hint;
+    CGRect target_bounds = CGRectZero;
+    bool found_target_bounds = false;
+    for (id raw_entry in list) {
+      if (![raw_entry isKindOfClass:[NSDictionary class]]) continue;
+      NSDictionary* entry = (NSDictionary*)raw_entry;
+      NSNumber* win_num = entry[(__bridge NSString*)kCGWindowNumber];
+      if (!win_num ||
+          static_cast<uint64_t>(win_num.unsignedIntValue) != target_window_id) {
+        continue;
+      }
+      NSNumber* pid_num = entry[(__bridge NSString*)kCGWindowOwnerPID];
+      if (pid_num && pid_num.intValue > 0) {
+        target_pid = static_cast<uint32_t>(pid_num.intValue);
+      }
+      NSDictionary* bounds_dict = entry[(__bridge NSString*)kCGWindowBounds];
+      if (bounds_dict &&
+          CGRectMakeWithDictionaryRepresentation(
+              (__bridge CFDictionaryRef)bounds_dict, &target_bounds) &&
+          target_bounds.size.width >= 2.0 && target_bounds.size.height >= 2.0) {
+        found_target_bounds = true;
+      }
+      break;
+    }
+
+    if (!found_target_bounds && target_window_id != 0) {
+      const auto snap = QueryMacCgWindowSnapshot(target_window_id);
+      if (snap.exists) {
+        if (snap.pid != 0) target_pid = snap.pid;
+        if (snap.bounds.size.width >= 2.0 && snap.bounds.size.height >= 2.0) {
+          target_bounds = snap.bounds;
+          found_target_bounds = true;
+        }
+      }
+    }
+    if (target_pid == 0) return false;
+
+    const bool target_frontmost = (front_pid != 0 && front_pid == target_pid);
+    if (out_target_frontmost) *out_target_frontmost = target_frontmost;
+
+    const CGDirectDisplayID display_id =
+        found_target_bounds ? FindMacDisplayForRect(target_bounds)
+                            : CGMainDisplayID();
+    const CGRect display_bounds = CGDisplayBounds(display_id);
+    const MacPointRect target_rect =
+        found_target_bounds
+            ? MacPointRect{target_bounds.origin.x, target_bounds.origin.y,
+                           target_bounds.size.width, target_bounds.size.height}
+            : MacPointRect{};
+    const MacPointRect display_rect{display_bounds.origin.x,
+                                    display_bounds.origin.y,
+                                    display_bounds.size.width,
+                                    display_bounds.size.height};
+    if (out_target_rect) *out_target_rect = target_rect;
+    if (out_display_rect) *out_display_rect = display_rect;
+    if (out_display_id) *out_display_id = display_id;
+
+    MacRemoteAppPopupEvalInput eval_input{};
+    eval_input.target_window_id = target_window_id;
+    eval_input.target_pid = target_pid;
+    eval_input.target_frame = target_rect;
+    eval_input.display_frame = display_rect;
+    eval_input.target_app_is_frontmost = target_frontmost;
+    eval_input.frontmost_pid = front_pid;
+
+    std::unordered_map<uint32_t, std::string> temp_bundle_cache;
+    auto* effective_bundle_cache =
+        bundle_cache ? bundle_cache : &temp_bundle_cache;
+
+    bool has_titled_same_pid_layer0 = false;
+    bool has_xpc_panel_candidate = false;
+    for (id raw_entry in list) {
+      if (![raw_entry isKindOfClass:[NSDictionary class]]) continue;
+      NSDictionary* entry = (NSDictionary*)raw_entry;
+      NSNumber* win_num = entry[(__bridge NSString*)kCGWindowNumber];
+      const uint32_t win_id = win_num ? win_num.unsignedIntValue : 0;
+      if (win_id == 0 || static_cast<uint64_t>(win_id) == target_window_id) {
+        continue;
+      }
+      NSNumber* pid_num = entry[(__bridge NSString*)kCGWindowOwnerPID];
+      const uint32_t pid =
+          (pid_num && pid_num.intValue > 0)
+              ? static_cast<uint32_t>(pid_num.intValue)
+              : 0;
+      if (pid == 0) continue;
+
+      NSNumber* layer_num = entry[(__bridge NSString*)kCGWindowLayer];
+      const int layer = layer_num ? layer_num.intValue : 0;
+      if (layer < kMacWindowLayerNormal || layer >= kMacWindowLayerScreenSaver) {
+        continue;
+      }
+
+      NSString* owner_ns = entry[(__bridge NSString*)kCGWindowOwnerName];
+      const std::string owner_name = NSStringToUtf8(owner_ns);
+      std::string bundle_id;
+      if (pid != target_pid) {
+        if (!IsMacOpenAndSavePanelService("", owner_name)) {
+          bundle_id = ResolvePidBundleId(pid, effective_bundle_cache);
+          if (!IsMacOpenAndSavePanelService(bundle_id, owner_name)) {
+            continue;
+          }
+        } else {
+          bundle_id = ResolvePidBundleId(pid, effective_bundle_cache);
+        }
+        has_xpc_panel_candidate = true;
+      } else {
+        bundle_id = ResolvePidBundleId(pid, effective_bundle_cache);
+      }
+
+      NSDictionary* bounds_dict = entry[(__bridge NSString*)kCGWindowBounds];
+      CGRect bounds = CGRectZero;
+      if (!bounds_dict ||
+          !CGRectMakeWithDictionaryRepresentation(
+              (__bridge CFDictionaryRef)bounds_dict, &bounds)) {
+        continue;
+      }
+      NSNumber* onscreen_num = entry[(__bridge NSString*)kCGWindowIsOnscreen];
+      const bool on_screen = onscreen_num ? onscreen_num.boolValue : true;
+      NSNumber* alpha_num = entry[(__bridge NSString*)kCGWindowAlpha];
+      const double alpha = alpha_num ? alpha_num.doubleValue : 1.0;
+      NSString* title_ns = entry[(__bridge NSString*)kCGWindowName];
+      const std::string title = NSStringToUtf8(title_ns);
+
+      if (pid == target_pid && layer == kMacWindowLayerNormal && !title.empty()) {
+        has_titled_same_pid_layer0 = true;
+      }
+
+      MacSckWindowCandidate cand{};
+      cand.window_id = static_cast<uint64_t>(win_id);
+      cand.pid = pid;
+      cand.window_layer = layer;
+      cand.on_screen = on_screen;
+      cand.alpha = alpha;
+      cand.frame = {bounds.origin.x, bounds.origin.y, bounds.size.width,
+                    bounds.size.height};
+      cand.title = title;
+      cand.bundle_id = bundle_id;
+      cand.app_name = owner_name;
+      cand.is_privacy_excluded = (excluded_ids.count(win_id) != 0);
+      cand.is_system_overlay =
+          IsExcludedMacOverlayBundleOrApp(bundle_id, owner_name);
+      eval_input.candidates.push_back(std::move(cand));
+    }
+
+    if (probe_ax_always || has_titled_same_pid_layer0 ||
+        (has_xpc_panel_candidate && !target_frontmost)) {
+      const auto ax_probe = ProbeMacAxAppPopupState(
+          static_cast<pid_t>(target_pid), has_titled_same_pid_layer0);
+      eval_input.target_has_active_panel_hint =
+          ax_probe.has_active_panel_or_sheet;
+      if (out_in_menu_tracking) {
+        *out_in_menu_tracking = ax_probe.in_menu_tracking;
+      }
+      if (out_ax_has_panel) {
+        *out_ax_has_panel = ax_probe.has_active_panel_or_sheet;
+      }
+      if (!ax_probe.modal_or_panel_frames.empty()) {
+        for (auto& cand : eval_input.candidates) {
+          if (cand.pid != target_pid || cand.window_layer != kMacWindowLayerNormal) {
+            continue;
+          }
+          const CGRect r = CGRectMake(cand.frame.left, cand.frame.top,
+                                      cand.frame.width, cand.frame.height);
+          if (MatchesAnyAxFrame(r, ax_probe.modal_or_panel_frames)) {
+            cand.is_modal_or_panel_hint = true;
+          }
+        }
+      }
+    }
+
+    if (out_eval) {
+      *out_eval = EvaluateMacRemoteAppPopups(eval_input);
+    }
+    return found_target_bounds || target_window_id == 0;
+  }
+}
+
 static bool IsMacWindowMinimized(pid_t pid, const std::string& title,
                                  const CGRect& frame, bool on_screen) {
   if (on_screen) return false;
@@ -1060,6 +1483,7 @@ bool ScreenCapturerSckImpl::RefreshIdleDisplays(const std::function<bool(size_t)
 int ScreenCapturerSckImpl::Start(bool show_cursor) {
   SckHelper* helper;
   uint64_t session;
+  bool schedule_popup_monitor = false;
   {
     std::lock_guard<std::mutex> lock(lock_);
     if (display_info_list_.empty() || !helper_) {
@@ -1079,13 +1503,17 @@ int ScreenCapturerSckImpl::Start(bool show_cursor) {
     privacy_exit_grace_until_ = {};
     applied_display_id_ = kCGNullDirectDisplay;
     applied_target_window_id_ = 0;
+    ResetAppliedPopupStateLocked();
+    popup_tracker_.Reset();
     ClearIdleBuffersLocked();
     session = ++capture_session_;
     helper = helper_;
+    schedule_popup_monitor = (target_window_id_ != 0);
     invalid_stream_id_logged_ = false;
     native_output_logged_ = false;
   }
   [helper scheduleHealthCheck:session];
+  if (schedule_popup_monitor) [helper schedulePopupMonitor:session];
   StartOrReconfigureCapturer();
   return 0;
 }
@@ -1161,6 +1589,8 @@ int ScreenCapturerSckImpl::SetTargetWindow(uint64_t window_id) {
     window_state_ = {};
     window_state_.window_id = window_id;
     last_window_bounds_poll_ = {};
+    popup_tracker_.Reset();
+    pid_bundle_cache_.clear();
     ClearIdleBuffersLocked();
     recovery_pending_ = false;
     recovery_attempt_ = 0;
@@ -1182,7 +1612,10 @@ int ScreenCapturerSckImpl::SetTargetWindow(uint64_t window_id) {
     }
   }
   if (should_reconfigure) {
-    if (helper) [helper scheduleHealthCheck:session];
+    if (helper) {
+      [helper scheduleHealthCheck:session];
+      if (window_id != 0) [helper schedulePopupMonitor:session];
+    }
     StartOrReconfigureCapturer();
   }
   return 0;
@@ -1198,11 +1631,13 @@ bool ScreenCapturerSckImpl::GetWindowState(
   if (!out_state) return false;
   uint64_t target_id = 0;
   MacRemoteAppWindowState snapshot{};
+  MacRemoteAppFrameBounds frame_bounds{};
   {
     std::lock_guard<std::mutex> lock(lock_);
     if (target_window_id_ == 0) return false;
     target_id = target_window_id_;
     snapshot = window_state_;
+    frame_bounds = applied_frame_bounds_;
   }
   const auto cg = QueryMacCgWindowSnapshot(target_id);
   if (!cg.exists) {
@@ -1210,6 +1645,11 @@ bool ScreenCapturerSckImpl::GetWindowState(
     snapshot.minimized = false;
     snapshot.active = false;
     snapshot.maximized = false;
+    snapshot.frame_left = 0;
+    snapshot.frame_top = 0;
+    snapshot.frame_bounds_width = 0;
+    snapshot.frame_bounds_height = 0;
+    snapshot.has_popup = false;
   } else {
     snapshot.closed = false;
     snapshot.pid = cg.pid;
@@ -1232,6 +1672,20 @@ bool ScreenCapturerSckImpl::GetWindowState(
       snapshot.active = !snapshot.minimized && cg.on_screen &&
                         static_cast<pid_t>(cg.pid) == front_pid;
     }
+    if (!snapshot.minimized && frame_bounds.valid && frame_bounds.has_popup &&
+        frame_bounds.width > 0 && frame_bounds.height > 0) {
+      snapshot.frame_left = frame_bounds.left;
+      snapshot.frame_top = frame_bounds.top;
+      snapshot.frame_bounds_width = frame_bounds.width;
+      snapshot.frame_bounds_height = frame_bounds.height;
+      snapshot.has_popup = true;
+    } else {
+      snapshot.frame_left = snapshot.left;
+      snapshot.frame_top = snapshot.top;
+      snapshot.frame_bounds_width = snapshot.width;
+      snapshot.frame_bounds_height = snapshot.height;
+      snapshot.has_popup = false;
+    }
   }
   snapshot.window_id = target_id;
   *out_state = std::move(snapshot);
@@ -1245,6 +1699,11 @@ void ScreenCapturerSckImpl::HandleWindowClosedLocked(
   window_state_.minimized = false;
   window_state_.active = false;
   window_state_.maximized = false;
+  window_state_.frame_left = 0;
+  window_state_.frame_top = 0;
+  window_state_.frame_bounds_width = 0;
+  window_state_.frame_bounds_height = 0;
+  window_state_.has_popup = false;
   stream_to_stop = stream_;
   stream_ = nil;
   sample_queue_ = nil;
@@ -1254,6 +1713,9 @@ void ScreenCapturerSckImpl::HandleWindowClosedLocked(
   applied_configuration_ = nil;
   applied_display_id_ = kCGNullDirectDisplay;
   applied_target_window_id_ = 0;
+  ResetAppliedPopupStateLocked();
+  popup_tracker_.Reset();
+  pid_bundle_cache_.clear();
   last_real_frame_time_ = {};
   last_reconfigure_time_ = {};
   suspended_since_ = {};
@@ -1306,6 +1768,9 @@ int ScreenCapturerSckImpl::Stop() {
   applied_configuration_ = nil;
   applied_display_id_ = kCGNullDirectDisplay;
   applied_target_window_id_ = 0;
+  ResetAppliedPopupStateLocked();
+  popup_tracker_.Reset();
+  pid_bundle_cache_.clear();
   ++configuration_generation_;
   if (stream_) {
     LOG_INFO("Stopping stream");
@@ -1380,53 +1845,24 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     const CGDirectDisplayID display_id = FindMacDisplayForRect(window_frame);
     double display_hz = 60.0;
     const double scale = GetMacBackingScaleForDisplay(display_id, &display_hz);
-    const double physical_width = window_frame.size.width * scale;
-    const double physical_height = window_frame.size.height * scale;
-    const int floored_width =
-        static_cast<int>(std::floor(physical_width)) & ~1;
-    const int floored_height =
-        static_cast<int>(std::floor(physical_height)) & ~1;
-    if (floored_width < 2 || floored_height < 2 ||
-        floored_width > kMaxRemoteAppDimension ||
-        floored_height > kMaxRemoteAppDimension) {
+    const double single_physical_width = window_frame.size.width * scale;
+    const double single_physical_height = window_frame.size.height * scale;
+    const int single_floored_width =
+        static_cast<int>(std::floor(single_physical_width)) & ~1;
+    const int single_floored_height =
+        static_cast<int>(std::floor(single_physical_height)) & ~1;
+    if (single_floored_width < 2 || single_floored_height < 2 ||
+        single_floored_width > kMaxRemoteAppDimension ||
+        single_floored_height > kMaxRemoteAppDimension) {
       std::lock_guard<std::mutex> lock(lock_);
       if (capture_requested_ && generation == configuration_generation_ &&
           target_window_id_ == target_window_id) {
         window_state_.minimized = true;
         window_state_.maximized = false;
+        window_state_.has_popup = false;
+        popup_tracker_.Reset();
       }
       return;
-    }
-
-    SCContentFilter* filter =
-        [[SCContentFilter alloc] initWithDesktopIndependentWindow:target_window];
-    if (!filter) {
-      RecoverCapture(generation,
-                     "Failed to create desktop-independent SCContentFilter");
-      return;
-    }
-
-    SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
-    if (!config) {
-      RecoverCapture(generation, "Failed to create SCStreamConfiguration");
-      return;
-    }
-
-    const auto [width, height] =
-        minirtc::FitVideoResolution(floored_width, floored_height, 0, 0);
-    config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-    config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
-    config.colorSpaceName = kCGColorSpaceSRGB;
-    config.showsCursor = window_show_cursor;
-    config.queueDepth = kSckStreamQueueDepth;
-    config.width = width;
-    config.height = height;
-    const bool needs_scale =
-        width != static_cast<int>(std::lround(physical_width)) ||
-        height != static_cast<int>(std::lround(physical_height));
-    config.scalesToFit = needs_scale ? YES : NO;
-    if (@available(macOS 14.0, *)) {
-      config.captureResolution = SCCaptureResolutionAutomatic;
     }
 
     const uint32_t owner_pid =
@@ -1443,13 +1879,269 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     const bool on_screen = target_window.isOnScreen ? true : false;
     const bool minimized = IsMacWindowMinimized(
         static_cast<pid_t>(owner_pid), title, window_frame, on_screen);
+    uint32_t front_pid = 0;
     bool is_active = false;
     @autoreleasepool {
-      const pid_t front_pid =
+      const pid_t front_pid_raw =
           NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
-      is_active = !minimized && on_screen &&
-                  static_cast<pid_t>(owner_pid) == front_pid;
+      front_pid = front_pid_raw > 0 ? static_cast<uint32_t>(front_pid_raw) : 0;
+      is_active = !minimized && on_screen && owner_pid != 0 &&
+                  owner_pid == front_pid;
     }
+
+    SCDisplay* target_display = nil;
+    for (SCDisplay* display in content.displays) {
+      if (display.displayID == display_id) {
+        target_display = display;
+        break;
+      }
+    }
+    const CGRect display_bounds =
+        target_display ? target_display.frame : CGDisplayBounds(display_id);
+    const MacPointRect target_pt_rect{window_frame.origin.x,
+                                      window_frame.origin.y,
+                                      window_frame.size.width,
+                                      window_frame.size.height};
+    const MacPointRect display_pt_rect{display_bounds.origin.x,
+                                       display_bounds.origin.y,
+                                       display_bounds.size.width,
+                                       display_bounds.size.height};
+
+    MacRemoteAppPopupEvalResult popup_eval{};
+    if (!minimized && target_display && owner_pid != 0 &&
+        display_pt_rect.valid()) {
+      const auto excluded_ids = CollectMacPrivacyExcludedWindowIds();
+      const auto cg_alpha_map = QueryMacOnScreenWindowAlphaMap();
+
+      MacRemoteAppPopupEvalInput eval_input{};
+      eval_input.target_window_id = target_window_id;
+      eval_input.target_pid = owner_pid;
+      eval_input.target_frame = target_pt_rect;
+      eval_input.display_frame = display_pt_rect;
+      eval_input.target_app_is_frontmost =
+          (front_pid != 0 && front_pid == owner_pid);
+      eval_input.frontmost_pid = front_pid;
+
+      bool has_titled_same_pid_layer0 = false;
+      bool has_xpc_panel_candidate = false;
+      for (SCWindow* w in content.windows) {
+        const uint64_t wid = static_cast<uint64_t>(w.windowID);
+        if (wid == 0 || wid == target_window_id) continue;
+        SCRunningApplication* w_app = w.owningApplication;
+        const uint32_t w_pid =
+            (w_app && w_app.processID > 0)
+                ? static_cast<uint32_t>(w_app.processID)
+                : 0;
+        if (w_pid == 0) continue;
+        const int w_layer = static_cast<int>(w.windowLayer);
+        if (w_layer < kMacWindowLayerNormal ||
+            w_layer >= kMacWindowLayerScreenSaver) {
+          continue;
+        }
+        const std::string w_bundle =
+            w_app ? NSStringToUtf8(w_app.bundleIdentifier) : std::string{};
+        const std::string w_app_name =
+            w_app ? NSStringToUtf8(w_app.applicationName) : std::string{};
+        if (w_pid != owner_pid) {
+          if (!IsMacOpenAndSavePanelService(w_bundle, w_app_name)) continue;
+          has_xpc_panel_candidate = true;
+        }
+        const CGRect wf = w.frame;
+        const std::string w_title = NSStringToUtf8(w.title);
+        if (w_pid == owner_pid && w_layer == kMacWindowLayerNormal &&
+            !w_title.empty()) {
+          has_titled_same_pid_layer0 = true;
+        }
+        double alpha = w.isOnScreen ? 1.0 : 0.0;
+        const auto alpha_it = cg_alpha_map.find(wid);
+        if (alpha_it != cg_alpha_map.end()) {
+          alpha = alpha_it->second;
+        }
+
+        MacSckWindowCandidate cand{};
+        cand.window_id = wid;
+        cand.pid = w_pid;
+        cand.window_layer = w_layer;
+        cand.on_screen = w.isOnScreen ? true : false;
+        cand.alpha = alpha;
+        cand.frame = {wf.origin.x, wf.origin.y, wf.size.width, wf.size.height};
+        cand.title = w_title;
+        cand.bundle_id = w_bundle;
+        cand.app_name = w_app_name;
+        cand.is_privacy_excluded =
+            (excluded_ids.count(static_cast<uint32_t>(wid)) != 0);
+        cand.is_system_overlay =
+            w_app ? IsExcludedMacOverlayApp(w_app.bundleIdentifier,
+                                            w_app.applicationName)
+                  : false;
+        eval_input.candidates.push_back(std::move(cand));
+      }
+
+      if (has_titled_same_pid_layer0 ||
+          (has_xpc_panel_candidate && !eval_input.target_app_is_frontmost)) {
+        const auto ax_probe = ProbeMacAxAppPopupState(
+            static_cast<pid_t>(owner_pid), has_titled_same_pid_layer0);
+        eval_input.target_has_active_panel_hint =
+            ax_probe.has_active_panel_or_sheet;
+        if (!ax_probe.modal_or_panel_frames.empty()) {
+          for (auto& cand : eval_input.candidates) {
+            if (cand.pid != owner_pid ||
+                cand.window_layer != kMacWindowLayerNormal) {
+              continue;
+            }
+            const CGRect r = CGRectMake(cand.frame.left, cand.frame.top,
+                                        cand.frame.width, cand.frame.height);
+            if (MatchesAnyAxFrame(r, ax_probe.modal_or_panel_frames)) {
+              cand.is_modal_or_panel_hint = true;
+            }
+          }
+        }
+      }
+      popup_eval = EvaluateMacRemoteAppPopups(eval_input);
+    }
+
+    MacRemoteAppPopupDecision popup_decision{};
+    {
+      std::lock_guard<std::mutex> lock(lock_);
+      if (!capture_requested_ || generation != configuration_generation_ ||
+          target_window_id_ != target_window_id) {
+        return;
+      }
+      if (minimized) {
+        popup_tracker_.Reset();
+      } else {
+        popup_decision = popup_tracker_.Update(
+            Clock::now(), target_pt_rect, display_pt_rect, popup_eval.popups);
+      }
+    }
+
+    bool use_popup_filter = !minimized && target_display != nil &&
+                            popup_decision.popup_active &&
+                            popup_decision.frame_bounds.valid();
+    MacPointRect popup_source_rect{};
+    int width = 0;
+    int height = 0;
+    double physical_width = single_physical_width;
+    double physical_height = single_physical_height;
+    if (use_popup_filter) {
+      popup_source_rect =
+          ComputeSckSourceRect(popup_decision.frame_bounds, display_pt_rect);
+      const auto popup_px = ComputeMacPopupCapturePixelSize(
+          popup_source_rect.width, popup_source_rect.height, scale,
+          kMacRemoteAppMaxCaptureDimension, minirtc::kMaxVideoPixels);
+      if (popup_source_rect.valid() && popup_px.first >= 2 &&
+          popup_px.second >= 2) {
+        width = popup_px.first;
+        height = popup_px.second;
+        physical_width = popup_source_rect.width * scale;
+        physical_height = popup_source_rect.height * scale;
+      } else {
+        use_popup_filter = false;
+      }
+    }
+
+    SCContentFilter* filter = nil;
+    std::vector<uint64_t> included_popup_ids;
+    if (use_popup_filter) {
+      NSMutableArray<SCWindow*>* family_windows = [NSMutableArray array];
+      [family_windows addObject:target_window];
+      for (SCWindow* w in content.windows) {
+        const uint64_t wid = static_cast<uint64_t>(w.windowID);
+        if (wid == target_window_id) continue;
+        if (std::binary_search(popup_decision.popup_window_ids.begin(),
+                               popup_decision.popup_window_ids.end(), wid)) {
+          if (std::find(included_popup_ids.begin(), included_popup_ids.end(),
+                        wid) == included_popup_ids.end()) {
+            [family_windows addObject:w];
+            included_popup_ids.push_back(wid);
+          }
+        }
+      }
+      std::sort(included_popup_ids.begin(), included_popup_ids.end());
+      filter = [[SCContentFilter alloc] initWithDisplay:target_display
+                                       includingWindows:family_windows];
+      if (!filter) {
+        RecoverCapture(generation,
+                       "Failed to create popup-family SCContentFilter");
+        return;
+      }
+    } else {
+      const auto [fit_w, fit_h] = minirtc::FitVideoResolution(
+          single_floored_width, single_floored_height, 0, 0);
+      width = fit_w;
+      height = fit_h;
+      physical_width = single_physical_width;
+      physical_height = single_physical_height;
+      filter =
+          [[SCContentFilter alloc] initWithDesktopIndependentWindow:target_window];
+      if (!filter) {
+        RecoverCapture(generation,
+                       "Failed to create desktop-independent SCContentFilter");
+        return;
+      }
+    }
+
+    SCStreamConfiguration* config = [[SCStreamConfiguration alloc] init];
+    if (!config) {
+      RecoverCapture(generation, "Failed to create SCStreamConfiguration");
+      return;
+    }
+
+    config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    config.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_601_4;
+    config.colorSpaceName = kCGColorSpaceSRGB;
+    config.showsCursor = window_show_cursor;
+    config.queueDepth = kSckStreamQueueDepth;
+    config.width = width;
+    config.height = height;
+    const bool needs_scale =
+        width != static_cast<int>(std::lround(physical_width)) ||
+        height != static_cast<int>(std::lround(physical_height));
+    config.scalesToFit = needs_scale ? YES : NO;
+    if (use_popup_filter) {
+      config.sourceRect =
+          CGRectMake(popup_source_rect.left, popup_source_rect.top,
+                     popup_source_rect.width, popup_source_rect.height);
+      CGColorRef bg_color = CGColorCreateSRGB(0.12, 0.12, 0.12, 1.0);
+      if (bg_color) {
+        config.backgroundColor = bg_color;
+        CGColorRelease(bg_color);
+      }
+    }
+    if (@available(macOS 14.0, *)) {
+      config.captureResolution = SCCaptureResolutionAutomatic;
+    }
+
+    const int main_left = ClampMacCoord(window_frame.origin.x);
+    const int main_top = ClampMacCoord(window_frame.origin.y);
+    const int main_width = ClampMacDimension(window_frame.size.width);
+    const int main_height = ClampMacDimension(window_frame.size.height);
+
+    SckAppliedPopupSignature desired_signature{};
+    desired_signature.applied_popup_filter_active = use_popup_filter;
+    desired_signature.applied_display_id =
+        use_popup_filter ? static_cast<uint32_t>(display_id) : 0;
+    desired_signature.applied_window_id = target_window_id;
+    desired_signature.applied_popup_window_ids = included_popup_ids;
+    desired_signature.source_left =
+        use_popup_filter ? popup_decision.frame_bounds.left : main_left;
+    desired_signature.source_top =
+        use_popup_filter ? popup_decision.frame_bounds.top : main_top;
+    desired_signature.source_width =
+        use_popup_filter ? popup_decision.frame_bounds.width : main_width;
+    desired_signature.source_height =
+        use_popup_filter ? popup_decision.frame_bounds.height : main_height;
+    desired_signature.pixel_width = width;
+    desired_signature.pixel_height = height;
+
+    MacRemoteAppFrameBounds desired_frame_bounds{};
+    desired_frame_bounds.valid =
+        desired_signature.source_width > 0 && desired_signature.source_height > 0;
+    desired_frame_bounds.left = desired_signature.source_left;
+    desired_frame_bounds.top = desired_signature.source_top;
+    desired_frame_bounds.width = desired_signature.source_width;
+    desired_frame_bounds.height = desired_signature.source_height;
+    desired_frame_bounds.has_popup = use_popup_filter;
 
     std::unique_lock<std::mutex> lock(lock_);
     if (!capture_requested_ || generation != configuration_generation_ ||
@@ -1466,6 +2158,7 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     if (software_pacing_ != enable_pacing) {
       software_pacing_ = enable_pacing;
       deferred_image_ = nil;
+      deferred_frame_bounds_ = {};
       ++deferred_generation_;
       pacing_tokens_ = 1.0;
       pacing_last_update_ = {};
@@ -1474,16 +2167,15 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
       reconfigure_pending_ = true;
       return;
     }
-    configuration_in_flight_ = true;
     current_stream_id_ = MakeDisplayStreamId(0);
     window_state_.window_id = target_window_id;
     window_state_.pid = owner_pid;
     window_state_.title = title;
     window_state_.app_name = app_name;
-    window_state_.left = ClampMacCoord(window_frame.origin.x);
-    window_state_.top = ClampMacCoord(window_frame.origin.y);
-    window_state_.width = ClampMacDimension(window_frame.size.width);
-    window_state_.height = ClampMacDimension(window_frame.size.height);
+    window_state_.left = main_left;
+    window_state_.top = main_top;
+    window_state_.width = main_width;
+    window_state_.height = main_height;
     window_state_.frame_width = width;
     window_state_.frame_height = height;
     window_state_.scale_factor = scale;
@@ -1492,16 +2184,46 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     window_state_.active = is_active;
     window_state_.maximized = IsMacWindowMaximized(window_frame, minimized);
 
-    const bool rebuild_window_stream = ShouldRebuildSckStream(
-        stream_ != nil, static_cast<uint32_t>(applied_display_id_), 0,
-        applied_target_window_id_, target_window_id);
+    const SckPopupFilterTransition transition =
+        EvaluateSckPopupFilterTransition(stream_ != nil,
+                                         applied_popup_signature_,
+                                         desired_signature);
+    const bool same_cursor_and_fps =
+        applied_configuration_ &&
+        applied_configuration_.showsCursor == config.showsCursor &&
+        CMTimeCompare(applied_configuration_.minimumFrameInterval,
+                      config.minimumFrameInterval) == 0;
+    if (transition == SckPopupFilterTransition::kNoChange && stream_running_ &&
+        same_cursor_and_fps) {
+      if (!applied_frame_bounds_.has_popup) {
+        applied_frame_bounds_ = desired_frame_bounds;
+      }
+      window_state_.frame_left = applied_frame_bounds_.left;
+      window_state_.frame_top = applied_frame_bounds_.top;
+      window_state_.frame_bounds_width = applied_frame_bounds_.width;
+      window_state_.frame_bounds_height = applied_frame_bounds_.height;
+      window_state_.has_popup = applied_frame_bounds_.has_popup;
+      const bool retry_reconfigure = reconfigure_pending_;
+      reconfigure_pending_ = false;
+      lock.unlock();
+      if (retry_reconfigure) StartOrReconfigureCapturer();
+      return;
+    }
+
+    configuration_in_flight_ = true;
+    const bool rebuild_window_stream =
+        (transition == SckPopupFilterTransition::kRebuildStream);
     if (rebuild_window_stream && stream_) {
+      const bool old_popup_active =
+          applied_popup_signature_.applied_popup_filter_active;
+      const CGDirectDisplayID old_display_id = applied_display_id_;
       SCStream* old_stream = stream_;
       stream_ = nil;
       sample_queue_ = nil;
       applied_configuration_ = nil;
       applied_display_id_ = kCGNullDirectDisplay;
       applied_target_window_id_ = 0;
+      ResetAppliedPopupStateLocked();
       stream_running_ = false;
       received_frame_ = false;
       const auto now = Clock::now();
@@ -1510,6 +2232,12 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
       last_reconfigure_time_ = now;
       suspended_since_ = {};
       ClearIdleBuffersLocked();
+      LOG_INFO("Rebuilding ScreenCaptureKit RemoteApp SCStream: window={}, "
+               "popup_mode={}->{}, display={}->{}, popups={}",
+               target_window_id, old_popup_active, use_popup_filter,
+               old_display_id,
+               use_popup_filter ? display_id : kCGNullDirectDisplay,
+               included_popup_ids.size());
       lock.unlock();
       [old_stream stopCaptureWithCompletionHandler:nil];
       lock.lock();
@@ -1528,6 +2256,22 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     if (stream_) {
       SckHelper* helper = helper_;
       SCStream* source = stream_;
+      pending_popup_signature_ = desired_signature;
+      pending_popup_signature_valid_ = true;
+      pending_frame_bounds_ = desired_frame_bounds;
+      pending_frame_bounds_valid_ = true;
+      const bool same_config =
+          applied_configuration_ &&
+          applied_configuration_.width == config.width &&
+          applied_configuration_.height == config.height &&
+          applied_configuration_.showsCursor == config.showsCursor &&
+          applied_configuration_.pixelFormat == config.pixelFormat &&
+          applied_configuration_.scalesToFit == config.scalesToFit &&
+          applied_configuration_.queueDepth == config.queueDepth &&
+          CGRectEqualToRect(applied_configuration_.sourceRect,
+                            config.sourceRect) &&
+          CMTimeCompare(applied_configuration_.minimumFrameInterval,
+                        config.minimumFrameInterval) == 0;
       auto finished = ^(NSError* err) {
         [helper configurationFinished:source generation:generation
                              revision:revision complete:YES
@@ -1535,16 +2279,31 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
                         configuration:config error:err];
       };
       ClearIdleBuffersLocked();
-      [source updateConfiguration:config completionHandler:^(NSError* err) {
-        if (err) finished(err);
-        else [source updateContentFilter:filter completionHandler:finished];
-      }];
+      if (same_config) {
+        [source updateContentFilter:filter completionHandler:finished];
+      } else {
+        [source updateConfiguration:config completionHandler:^(NSError* err) {
+          if (err) finished(err);
+          else [source updateContentFilter:filter completionHandler:finished];
+        }];
+      }
     } else {
       stream_ = [[SCStream alloc] initWithFilter:filter
                                    configuration:config
                                         delegate:helper_];
-      applied_display_id_ = kCGNullDirectDisplay;
+      applied_display_id_ = use_popup_filter ? display_id : kCGNullDirectDisplay;
       applied_target_window_id_ = target_window_id;
+      applied_popup_signature_ = desired_signature;
+      pending_popup_signature_ = desired_signature;
+      pending_popup_signature_valid_ = true;
+      applied_frame_bounds_ = desired_frame_bounds;
+      pending_frame_bounds_ = desired_frame_bounds;
+      pending_frame_bounds_valid_ = true;
+      window_state_.frame_left = desired_frame_bounds.left;
+      window_state_.frame_top = desired_frame_bounds.top;
+      window_state_.frame_bounds_width = desired_frame_bounds.width;
+      window_state_.frame_bounds_height = desired_frame_bounds.height;
+      window_state_.has_popup = desired_frame_bounds.has_popup;
       received_frame_ = false;
       last_real_frame_time_ = {};
       const auto now = Clock::now();
@@ -1856,7 +2615,8 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
 
   const bool rebuild_stream = ShouldRebuildSckStream(
       stream_ != nil, static_cast<uint32_t>(applied_display_id_),
-      static_cast<uint32_t>(display_id), applied_target_window_id_, 0);
+      static_cast<uint32_t>(display_id), applied_target_window_id_, 0,
+      applied_popup_signature_.applied_popup_filter_active, false);
   if (rebuild_stream && stream_) {
     SCStream* old_stream = stream_;
     const CGDirectDisplayID old_display_id = applied_display_id_;
@@ -1865,6 +2625,7 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     applied_configuration_ = nil;
     applied_display_id_ = kCGNullDirectDisplay;
     applied_target_window_id_ = 0;
+    ResetAppliedPopupStateLocked();
     stream_running_ = false;
     received_frame_ = false;
     const auto now = Clock::now();
@@ -1920,6 +2681,7 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
     stream_ = [[SCStream alloc] initWithFilter:filter configuration:config delegate:helper_];
     applied_display_id_ = display_id;
     applied_target_window_id_ = 0;
+    ResetAppliedPopupStateLocked();
     received_frame_ = false;
     last_real_frame_time_ = {};
     const auto now = Clock::now();
@@ -2008,6 +2770,7 @@ void ScreenCapturerSckImpl::OnPrivacyCoversChanged() {
       applied_configuration_ = nil;
       applied_display_id_ = kCGNullDirectDisplay;
       applied_target_window_id_ = 0;
+      ResetAppliedPopupStateLocked();
       stream_running_ = false;
       received_frame_ = false;
       last_real_frame_time_ = {};
@@ -2033,6 +2796,7 @@ void ScreenCapturerSckImpl::OnPrivacyCoversChanged() {
 void ScreenCapturerSckImpl::PromoteIdleSnapshot(uint64_t generation) {
   (void)generation;
   __attribute__((objc_precise_lifetime)) id source = nil;
+  MacRemoteAppFrameBounds source_bounds{};
   uint64_t snapshot_gen = 0;
   bool reschedule = false;
   SckHelper* helper = nil;
@@ -2050,7 +2814,9 @@ void ScreenCapturerSckImpl::PromoteIdleSnapshot(uint64_t generation) {
       helper = helper_;
     } else {
       source = pending_idle_source_;
+      source_bounds = pending_idle_frame_bounds_;
       pending_idle_source_ = nil;  // Immediately release SCK IOSurface slot.
+      pending_idle_frame_bounds_ = {};
       snapshot_gen = idle_generation_;
     }
   }
@@ -2071,6 +2837,7 @@ void ScreenCapturerSckImpl::PromoteIdleSnapshot(uint64_t generation) {
   std::lock_guard lock(lock_);
   if (capture_requested_ && stream_ && idle_generation_ == snapshot_gen) {
     idle_image_ = copied;
+    idle_frame_bounds_ = source_bounds;
   }
 }
 
@@ -2080,11 +2847,13 @@ void ScreenCapturerSckImpl::ConfigurationFinished(SCStream* source, uint64_t gen
                                                   SCStreamConfiguration* configuration,
                                                   NSError* error) {
   bool refresh = false;
+  bool is_window_capture = false;
   {
     std::lock_guard lock(lock_);
     if (!capture_requested_ || source != stream_ ||
         generation != configuration_generation_) return;
     configuration_in_flight_ = false;
+    is_window_capture = (target_window_id_ != 0);
     const auto current = GetMacPrivacyCaptureState();
     refresh = reconfigure_pending_ || current.revision != revision;
     reconfigure_pending_ = false;
@@ -2092,6 +2861,21 @@ void ScreenCapturerSckImpl::ConfigurationFinished(SCStream* source, uint64_t gen
       stream_running_ = true;
       applied_configuration_ = configuration;
       applied_filter_revision_ = revision;
+      if (pending_popup_signature_valid_) {
+        applied_popup_signature_ = pending_popup_signature_;
+        pending_popup_signature_valid_ = false;
+      }
+      if (pending_frame_bounds_valid_) {
+        applied_frame_bounds_ = pending_frame_bounds_;
+        pending_frame_bounds_valid_ = false;
+        if (target_window_id_ != 0 && applied_frame_bounds_.valid) {
+          window_state_.frame_left = applied_frame_bounds_.left;
+          window_state_.frame_top = applied_frame_bounds_.top;
+          window_state_.frame_bounds_width = applied_frame_bounds_.width;
+          window_state_.frame_bounds_height = applied_frame_bounds_.height;
+          window_state_.has_popup = applied_frame_bounds_.has_popup;
+        }
+      }
       if (requires_fresh_frame) {
         last_reconfigure_time_ = Clock::now();
       }
@@ -2106,6 +2890,9 @@ void ScreenCapturerSckImpl::ConfigurationFinished(SCStream* source, uint64_t gen
       if (refresh) {
         ClearIdleBuffersLocked();
       }
+    } else {
+      pending_popup_signature_valid_ = false;
+      pending_frame_bounds_valid_ = false;
     }
     LOG_INFO("macOS privacy filter completed: generation={}, revision={}, complete={}, refresh={}, error={}",
              generation, revision, complete, refresh, NSErrorToString(error));
@@ -2115,7 +2902,13 @@ void ScreenCapturerSckImpl::ConfigurationFinished(SCStream* source, uint64_t gen
                                   NSErrorToString(error), ClassifyCaptureError(error));
     return;
   }
-  if (refresh) RetryPrivacyFilter();
+  if (refresh) {
+    if (is_window_capture) {
+      StartOrReconfigureCapturer();
+    } else {
+      RetryPrivacyFilter();
+    }
+  }
 }
 
 void ScreenCapturerSckImpl::RecoverCapture(uint64_t generation,
@@ -2139,6 +2932,8 @@ void ScreenCapturerSckImpl::RecoverCapture(uint64_t generation,
     applied_configuration_ = nil;
     applied_display_id_ = kCGNullDirectDisplay;
     applied_target_window_id_ = 0;
+    ResetAppliedPopupStateLocked();
+    popup_tracker_.Reset();
     last_real_frame_time_ = {};
     last_reconfigure_time_ = {};
     suspended_since_ = {};
@@ -2185,8 +2980,10 @@ void ScreenCapturerSckImpl::RecoverCapture(uint64_t generation,
   [old_stream stopCaptureWithCompletionHandler:nil];
 }
 
-static void DeliverPixelBuffer(const ScreenCapturer::cb_desktop_data& callback,
-                               const std::string& stream_id, CVPixelBufferRef image) {
+static void DeliverPixelBuffer(
+    const ScreenCapturer::cb_desktop_data& callback,
+    const std::string& stream_id, CVPixelBufferRef image,
+    const MacRemoteAppFrameBounds* remote_app_bounds = nullptr) {
   MiniRtcNativeVideoFrame frame{};
   frame.struct_size = sizeof(frame);
   frame.type = MiniRtcNativeVideoFrameCVPixelBuffer;
@@ -2198,7 +2995,103 @@ static void DeliverPixelBuffer(const ScreenCapturer::cb_desktop_data& callback,
   frame.release = &ReleaseCapturedPixelBuffer;
   frame.copy_to_nv12 = &CopyCapturedPixelBufferToNv12;
   const size_t size = static_cast<size_t>(frame.width) * frame.height * 3U / 2U;
-  callback(nullptr, static_cast<int>(size), frame.width, frame.height, stream_id.c_str(), &frame);
+  const MacRemoteAppFrameBounds scoped_bounds =
+      remote_app_bounds ? *remote_app_bounds : MacRemoteAppFrameBounds{};
+  ScopedMacRemoteAppFrameBounds scope(scoped_bounds);
+  callback(nullptr, static_cast<int>(size), frame.width, frame.height,
+           stream_id.c_str(), &frame);
+}
+
+bool ScreenCapturerSckImpl::PollRemoteAppPopups(uint64_t session) {
+  uint64_t target_id = 0;
+  uint32_t pid_hint = 0;
+  std::unordered_map<uint32_t, std::string> local_bundle_cache;
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    if (!capture_requested_ || session != capture_session_ ||
+        target_window_id_ == 0 || window_state_.closed) {
+      return false;
+    }
+    if (window_state_.minimized || recovery_pending_ ||
+        configuration_in_flight_) {
+      return true;
+    }
+    target_id = target_window_id_;
+    pid_hint = window_state_.pid;
+    local_bundle_cache.swap(pid_bundle_cache_);
+  }
+
+  MacPointRect target_rect{};
+  MacPointRect display_rect{};
+  CGDirectDisplayID display_id = kCGNullDirectDisplay;
+  MacRemoteAppPopupEvalResult eval_result{};
+  const bool queried = QueryCgRemoteAppPopupEval(
+      target_id, pid_hint, &local_bundle_cache, /*probe_ax_always=*/false,
+      &target_rect, &display_rect, &display_id, &eval_result, nullptr, nullptr,
+      nullptr);
+  const double scale =
+      display_id != kCGNullDirectDisplay
+          ? GetMacBackingScaleForDisplay(display_id)
+          : 1.0;
+
+  bool needs_reconfigure = false;
+  {
+    std::lock_guard<std::mutex> lock(lock_);
+    if (!capture_requested_ || session != capture_session_ ||
+        target_window_id_ != target_id || window_state_.closed) {
+      return false;
+    }
+    pid_bundle_cache_.swap(local_bundle_cache);
+    if (window_state_.minimized || recovery_pending_ ||
+        configuration_in_flight_) {
+      return true;
+    }
+
+    if (!queried && !popup_tracker_.IsPopupActive()) {
+      return true;
+    }
+    const auto decision = popup_tracker_.Update(
+        Clock::now(), target_rect, display_rect,
+        queried ? eval_result.popups : std::vector<MacSckWindowCandidate>{});
+
+    if (decision.in_exit_cooldown) {
+      return true;
+    }
+
+    const SckAppliedPopupSignature& current_applied = applied_popup_signature_;
+    if (decision.popup_active != current_applied.applied_popup_filter_active) {
+      needs_reconfigure = true;
+    } else if (decision.popup_active && decision.frame_bounds.valid() &&
+               display_id != kCGNullDirectDisplay) {
+      const auto source_rect =
+          ComputeSckSourceRect(decision.frame_bounds, display_rect);
+      const auto popup_px = ComputeMacPopupCapturePixelSize(
+          source_rect.width, source_rect.height, scale,
+          kMacRemoteAppMaxCaptureDimension, minirtc::kMaxVideoPixels);
+      if (source_rect.valid() && popup_px.first >= 2 && popup_px.second >= 2) {
+        SckAppliedPopupSignature desired_sig{};
+        desired_sig.applied_popup_filter_active = true;
+        desired_sig.applied_display_id = static_cast<uint32_t>(display_id);
+        desired_sig.applied_window_id = target_id;
+        desired_sig.applied_popup_window_ids = decision.popup_window_ids;
+        desired_sig.source_left = decision.frame_bounds.left;
+        desired_sig.source_top = decision.frame_bounds.top;
+        desired_sig.source_width = decision.frame_bounds.width;
+        desired_sig.source_height = decision.frame_bounds.height;
+        desired_sig.pixel_width = popup_px.first;
+        desired_sig.pixel_height = popup_px.second;
+        if (EvaluateSckPopupFilterTransition(stream_ != nil, current_applied,
+                                             desired_sig) !=
+            SckPopupFilterTransition::kNoChange) {
+          needs_reconfigure = true;
+        }
+      }
+    }
+  }
+  if (needs_reconfigure) {
+    StartOrReconfigureCapturer();
+  }
+  return true;
 }
 
 bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
@@ -2207,11 +3100,13 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
   int applied_w = 0;
   int applied_h = 0;
   bool window_already_closed = false;
+  bool applied_popup_active = false;
   {
     std::lock_guard lock(lock_);
     if (!capture_requested_ || session != capture_session_) return false;
     window_id = target_window_id_;
     window_already_closed = window_state_.closed;
+    applied_popup_active = applied_popup_signature_.applied_popup_filter_active;
     if (applied_configuration_) {
       applied_w = static_cast<int>(applied_configuration_.width);
       applied_h = static_cast<int>(applied_configuration_.height);
@@ -2250,7 +3145,7 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
           static_cast<int>(std::floor(cg.bounds.size.width * scale)) & ~1;
       const int floored_h =
           static_cast<int>(std::floor(cg.bounds.size.height * scale)) & ~1;
-      if (floored_w >= 2 && floored_h >= 2) {
+      if (!applied_popup_active && floored_w >= 2 && floored_h >= 2) {
         const auto [fit_w, fit_h] =
             minirtc::FitVideoResolution(floored_w, floored_h, 0, 0);
         if (applied_w > 0 && applied_h > 0 &&
@@ -2268,12 +3163,21 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
         window_state_.minimized = false;
         window_state_.maximized = IsMacWindowMaximized(cg.bounds, false);
         if (!cg.title.empty()) window_state_.title = cg.title;
+        if (!applied_frame_bounds_.has_popup) {
+          window_state_.frame_left = window_state_.left;
+          window_state_.frame_top = window_state_.top;
+          window_state_.frame_bounds_width = window_state_.width;
+          window_state_.frame_bounds_height = window_state_.height;
+          window_state_.has_popup = false;
+        }
       }
     } else if (minimized) {
       std::lock_guard lock(lock_);
       if (target_window_id_ == window_id) {
         window_state_.minimized = true;
         window_state_.maximized = false;
+        window_state_.has_popup = false;
+        popup_tracker_.Reset();
         suspended_since_ = {};
       }
     }
@@ -2285,6 +3189,7 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
   CaptureInterruption failure_cause = CaptureInterruption::failure;
   __attribute__((objc_precise_lifetime)) id image = nil;
   __attribute__((objc_precise_lifetime)) id unpromoted_source = nil;
+  MacRemoteAppFrameBounds idle_bounds{};
   uint64_t unpromoted_gen = 0;
   cb_desktop_data callback;
   std::string stream_id;
@@ -2340,9 +3245,12 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
       case SckCaptureHealthAction::kDeliverIdleImage:
         if (idle_image_) {
           image = idle_image_;
+          idle_bounds = idle_frame_bounds_;
         } else if (pending_idle_source_) {
           unpromoted_source = pending_idle_source_;
+          idle_bounds = pending_idle_frame_bounds_;
           pending_idle_source_ = nil;
+          pending_idle_frame_bounds_ = {};
           unpromoted_gen = idle_generation_;
         }
         callback = _on_data;
@@ -2365,6 +3273,7 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
       std::lock_guard lock(lock_);
       if (capture_requested_ && stream_ && idle_generation_ == unpromoted_gen) {
         idle_image_ = image;
+        idle_frame_bounds_ = idle_bounds;
       }
     }
   }
@@ -2372,7 +3281,8 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
   if (retry) StartOrReconfigureCapturer();
   if (image) {
     if (note_hw_display_off_frame && privacy_) privacy_->NoteDisplayOffFrame();
-    DeliverPixelBuffer(callback, stream_id, (__bridge CVPixelBufferRef)image);
+    DeliverPixelBuffer(callback, stream_id, (__bridge CVPixelBufferRef)image,
+                       &idle_bounds);
   }
   return true;
 }
@@ -2481,6 +3391,7 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
   uint64_t idle_promote_gen = 0;
   SckHelper* idle_promote_helper = nil;
   uint64_t poll_window_id = 0;
+  MacRemoteAppFrameBounds frame_bounds{};
   {
     std::lock_guard<std::mutex> lock(lock_);
     if (!_on_data || !capture_requested_ || source != stream_ || awaiting_recovery_filter_) {
@@ -2491,6 +3402,31 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
       window_state_.frame_width = static_cast<int>(width);
       window_state_.frame_height = static_cast<int>(height);
       window_state_.minimized = false;
+      if (pending_frame_bounds_valid_ && pending_popup_signature_valid_ &&
+          static_cast<int>(width) == pending_popup_signature_.pixel_width &&
+          static_cast<int>(height) == pending_popup_signature_.pixel_height &&
+          (static_cast<int>(width) != applied_popup_signature_.pixel_width ||
+           static_cast<int>(height) != applied_popup_signature_.pixel_height)) {
+        applied_frame_bounds_ = pending_frame_bounds_;
+      }
+      if (applied_frame_bounds_.valid && applied_frame_bounds_.has_popup) {
+        frame_bounds = applied_frame_bounds_;
+      } else {
+        frame_bounds.valid =
+            window_state_.width > 0 && window_state_.height > 0;
+        frame_bounds.left = window_state_.left;
+        frame_bounds.top = window_state_.top;
+        frame_bounds.width = window_state_.width;
+        frame_bounds.height = window_state_.height;
+        frame_bounds.has_popup = false;
+      }
+      if (frame_bounds.valid) {
+        window_state_.frame_left = frame_bounds.left;
+        window_state_.frame_top = frame_bounds.top;
+        window_state_.frame_bounds_width = frame_bounds.width;
+        window_state_.frame_bounds_height = frame_bounds.height;
+        window_state_.has_popup = frame_bounds.has_popup;
+      }
       const auto now_poll = Clock::now();
       if (last_window_bounds_poll_ == Clock::time_point{} ||
           now_poll - last_window_bounds_poll_ >= std::chrono::milliseconds(100)) {
@@ -2538,7 +3474,9 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
     if (!configuration_in_flight_ || !applied_configuration_ ||
         pending_idle_source_ || idle_image_) {
       pending_idle_source_ = (__bridge id)pixelBuffer;
+      pending_idle_frame_bounds_ = frame_bounds;
       idle_image_ = nil;
+      idle_frame_bounds_ = {};
       ++idle_generation_;
       if (!idle_promote_scheduled_ && helper_) {
         idle_promote_scheduled_ = true;
@@ -2566,10 +3504,12 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
       if (restarted || pacing_tokens_ >= 1.0 - kPhaseTolerance) {
         pacing_tokens_ -= 1.0;
         deferred_image_ = nil;
+        deferred_frame_bounds_ = {};
         ++deferred_generation_;
       } else {
         deliver_now = false;
         deferred_image_ = (__bridge id)pixelBuffer;
+        deferred_frame_bounds_ = frame_bounds;
         if (scheduled_flush_generation_ != deferred_generation_ &&
             sample_queue_ && helper_) {
           scheduled_flush_generation_ = deferred_generation_;
@@ -2600,14 +3540,37 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
         cg.bounds.size.height >= 2.0) {
       const CGDirectDisplayID display_id = FindMacDisplayForRect(cg.bounds);
       const double scale = GetMacBackingScaleForDisplay(display_id);
+      const int fresh_left = ClampMacCoord(cg.bounds.origin.x);
+      const int fresh_top = ClampMacCoord(cg.bounds.origin.y);
+      const int fresh_width = ClampMacDimension(cg.bounds.size.width);
+      const int fresh_height = ClampMacDimension(cg.bounds.size.height);
       std::lock_guard<std::mutex> lock(lock_);
       if (target_window_id_ == poll_window_id) {
-        window_state_.left = ClampMacCoord(cg.bounds.origin.x);
-        window_state_.top = ClampMacCoord(cg.bounds.origin.y);
-        window_state_.width = ClampMacDimension(cg.bounds.size.width);
-        window_state_.height = ClampMacDimension(cg.bounds.size.height);
+        window_state_.left = fresh_left;
+        window_state_.top = fresh_top;
+        window_state_.width = fresh_width;
+        window_state_.height = fresh_height;
         window_state_.scale_factor = scale;
         if (!cg.title.empty()) window_state_.title = cg.title;
+        if (!frame_bounds.has_popup && !applied_frame_bounds_.has_popup) {
+          frame_bounds.valid = fresh_width > 0 && fresh_height > 0;
+          frame_bounds.left = fresh_left;
+          frame_bounds.top = fresh_top;
+          frame_bounds.width = fresh_width;
+          frame_bounds.height = fresh_height;
+          frame_bounds.has_popup = false;
+          window_state_.frame_left = fresh_left;
+          window_state_.frame_top = fresh_top;
+          window_state_.frame_bounds_width = fresh_width;
+          window_state_.frame_bounds_height = fresh_height;
+          window_state_.has_popup = false;
+          if (!deliver_now) {
+            deferred_frame_bounds_ = frame_bounds;
+          }
+          if (pending_idle_source_) {
+            pending_idle_frame_bounds_ = frame_bounds;
+          }
+        }
       }
     }
   }
@@ -2627,11 +3590,12 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
     return;
   }
   if (restarted) callback(nullptr, kBackendReset, 0, 0, "", nullptr);
-  DeliverPixelBuffer(callback, stream_id, pixelBuffer);
+  DeliverPixelBuffer(callback, stream_id, pixelBuffer, &frame_bounds);
 }
 
 void ScreenCapturerSckImpl::FlushDeferredFrame(uint64_t generation) {
   __attribute__((objc_precise_lifetime)) id image = nil;
+  MacRemoteAppFrameBounds frame_bounds{};
   cb_desktop_data callback;
   std::string stream_id;
   {
@@ -2647,7 +3611,9 @@ void ScreenCapturerSckImpl::FlushDeferredFrame(uint64_t generation) {
                                              current_monitor_index_);
     if (stream_id.empty()) return;
     image = deferred_image_;
+    frame_bounds = deferred_frame_bounds_;
     deferred_image_ = nil;
+    deferred_frame_bounds_ = {};
     ++deferred_generation_;
     callback = _on_data;
     const auto now = Clock::now();
@@ -2665,7 +3631,8 @@ void ScreenCapturerSckImpl::FlushDeferredFrame(uint64_t generation) {
     last_delivery_ = now;
   }
   if (image) {
-    DeliverPixelBuffer(callback, stream_id, (__bridge CVPixelBufferRef)image);
+    DeliverPixelBuffer(callback, stream_id, (__bridge CVPixelBufferRef)image,
+                       &frame_bounds);
   }
 }
 
@@ -2757,6 +3724,14 @@ void ScreenCapturerSckImpl::StartOrReconfigureCapturer() {
     std::lock_guard<std::mutex> lock(self->_capturer_lock);
     if (self->_capturer && self->_capturer->CheckCaptureHealth(session))
       [self scheduleHealthCheck:session];
+  });
+}
+- (void)schedulePopupMonitor:(uint64_t)session {
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC),
+                 _completion_queue, ^{
+    std::lock_guard<std::mutex> lock(self->_capturer_lock);
+    if (self->_capturer && self->_capturer->PollRemoteAppPopups(session))
+      [self schedulePopupMonitor:session];
   });
 }
 - (void)screenParametersChanged:(NSNotification*)notification {
@@ -3055,10 +4030,37 @@ bool ActivateMacRemoteAppWindow(uint64_t window_id, uint32_t pid_hint) {
                                  : static_cast<pid_t>(pid_hint);
     if (pid <= 0) return false;
 
+    const bool window_minimized =
+        cg.exists &&
+        IsMacWindowMinimized(pid, cg.title, cg.bounds, cg.on_screen);
+    bool target_frontmost = false;
+    bool in_menu_tracking = false;
+    bool ax_has_panel = false;
+    MacRemoteAppPopupEvalResult popup_eval{};
+    QueryCgRemoteAppPopupEval(
+        window_id, static_cast<uint32_t>(pid), nullptr,
+        /*probe_ax_always=*/true, nullptr, nullptr, nullptr, &popup_eval,
+        &target_frontmost, &in_menu_tracking, &ax_has_panel);
+
+    MacActivatePolicyInput policy_in{};
+    policy_in.target_app_is_frontmost = target_frontmost;
+    policy_in.has_associated_popup =
+        !popup_eval.popups.empty() || ax_has_panel;
+    policy_in.in_menu_tracking = in_menu_tracking;
+    policy_in.target_window_minimized = window_minimized;
+    const auto decision = EvaluateMacActivateWindowPolicy(policy_in);
+
+    // When the target app is already frontmost and has an active menu, Sheet,
+    // Popover, Alert, or XPC Open/Save panel, never issue kAXRaiseAction on
+    // the main window (which would dismiss the menu or cover the panel).
+    if (!decision.call_activate_app && !decision.perform_ax_raise) {
+      return true;
+    }
+
     NSRunningApplication* app =
         [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
     bool activated = false;
-    if (app) {
+    if (app && decision.call_activate_app) {
       if (@available(macOS 14.0, *)) {
         activated = [app activateWithOptions:0] ? true : false;
       } else {
@@ -3083,15 +4085,30 @@ bool ActivateMacRemoteAppWindow(uint64_t window_id, uint32_t pid_hint) {
           AXUIElementSetAttributeValue(ax_win, kAXMinimizedAttribute,
                                        kCFBooleanFalse);
         }
-        AXUIElementSetAttributeValue(ax_win, kAXMainAttribute, kCFBooleanTrue);
-        if (AXUIElementPerformAction(ax_win, kAXRaiseAction) ==
-            kAXErrorSuccess) {
-          activated = true;
+        if (decision.perform_ax_raise) {
+          AXUIElementSetAttributeValue(ax_win, kAXMainAttribute,
+                                       kCFBooleanTrue);
+          if (AXUIElementPerformAction(ax_win, kAXRaiseAction) ==
+              kAXErrorSuccess) {
+            activated = true;
+          }
         }
       }
     }
     return activated;
   }
+}
+
+bool GetCurrentMacRemoteAppFrameBounds(int* left, int* top, int* width,
+                                       int* height, bool* has_popup) {
+  const auto& b = g_current_mac_remote_app_frame_bounds;
+  if (!b.valid || b.width <= 0 || b.height <= 0) return false;
+  if (left) *left = b.left;
+  if (top) *top = b.top;
+  if (width) *width = b.width;
+  if (height) *height = b.height;
+  if (has_popup) *has_popup = b.has_popup;
+  return true;
 }
 
 bool RestoreMacRemoteAppWindow(uint64_t window_id, uint32_t pid_hint) {
