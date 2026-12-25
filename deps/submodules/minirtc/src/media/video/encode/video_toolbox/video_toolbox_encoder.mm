@@ -923,6 +923,7 @@ bool VideoToolboxEncoder::Impl::TryScaleNativeFrame(RawFrame& frame, uint32_t wi
     CVPixelBufferRelease(dest);
     return false;
   }
+  CVBufferPropagateAttachments(source, dest);
   RawFrame scaled(DescribePixelBuffer(dest));
   CVPixelBufferRelease(dest);
   if (!scaled.NativeFrame()) return false;
@@ -962,6 +963,17 @@ static CVPixelBufferRef CreateNV12PixelBufferFromData(const char* data, size_t w
   }
 
   CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
+  // Untagged CPU NV12 frames follow the API's BT.601 limited-range contract.
+  // Tag attachments explicitly so >=720p streams are not misinterpreted as BT.709.
+  CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey,
+                        kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+                        kCVAttachmentMode_ShouldPropagate);
+  CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey,
+                        kCVImageBufferColorPrimaries_ITU_R_709_2,
+                        kCVAttachmentMode_ShouldPropagate);
+  CVBufferSetAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey,
+                        kCVImageBufferTransferFunction_ITU_R_709_2,
+                        kCVAttachmentMode_ShouldPropagate);
   return pixelBuffer;
 }
 

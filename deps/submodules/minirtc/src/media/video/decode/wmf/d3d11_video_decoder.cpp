@@ -26,6 +26,10 @@ namespace minirtc {
 namespace {
 using wmf::ComPtr;
 
+// DXVA / D3D11VA HEVC Range Extensions Main 4:4:4 8-bit VLD profile GUID.
+static constexpr GUID kD3D11DecoderProfileHevcVldMain444 = {
+    0x4008018f, 0xf537, 0x4b36, {0x98, 0xcf, 0x61, 0xaf, 0x8a, 0x2c, 0x1a, 0x33}};
+
 HRESULT CreateVideoDevice(const GUID& profile, DXGI_FORMAT output_format,
                           ComPtr<ID3D11Device>& device,
                           ComPtr<ID3D11DeviceContext>& context) {
@@ -56,6 +60,12 @@ HRESULT CreateVideoDevice(const GUID& profile, DXGI_FORMAT output_format,
     if (output_format == DXGI_FORMAT_P010) {
       UINT format_support = 0;
       if (FAILED(candidate->CheckFormatSupport(DXGI_FORMAT_P010, &format_support)) ||
+          (format_support & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) == 0) {
+        continue;
+      }
+    } else if (output_format == DXGI_FORMAT_AYUV) {
+      UINT format_support = 0;
+      if (FAILED(candidate->CheckFormatSupport(DXGI_FORMAT_AYUV, &format_support)) ||
           (format_support & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) == 0) {
         continue;
       }
@@ -118,6 +128,19 @@ HRESULT ReadNv12(ID3D11Texture2D* texture, UINT subresource, UINT x, UINT y,
   if (FAILED(hr)) return hr;
   const size_t pitch = mapped.RowPitch;
   const auto* source = static_cast<const uint8_t*>(mapped.pData);
+  if (desc.Format == DXGI_FORMAT_AYUV) {
+    if (pitch < (static_cast<size_t>(x) + width) * 4u) {
+      context->Unmap(staging.Get(), 0);
+      return MF_E_BUFFERTOOSMALL;
+    }
+    const auto* ayuv_src = source + static_cast<size_t>(y) * pitch +
+                           static_cast<size_t>(x) * 4u;
+    const bool ok = ConvertAyuvToSdrBt601Nv12(
+        ayuv_src, pitch, static_cast<int>(width), static_cast<int>(height),
+        color, destination);
+    context->Unmap(staging.Get(), 0);
+    return ok ? S_OK : E_FAIL;
+  }
   if (desc.Format == DXGI_FORMAT_P010) {
     if (pitch < (static_cast<size_t>(x) + width) * 2u) {
       context->Unmap(staging.Get(), 0);
@@ -163,39 +186,82 @@ class DecodedTexture {
     D3D11_TEXTURE2D_DESC desc{}, previous{};
     source->GetDesc(&desc);
     const bool is_p010 = (desc.Format == DXGI_FORMAT_P010);
+    const bool is_ayuv = (desc.Format == DXGI_FORMAT_AYUV);
+    const UINT target_width = is_ayuv ? width : desc.Width;
+    const UINT target_height = is_ayuv ? height : desc.Height;
     if (texture_) texture_->GetDesc(&previous);
-    if (!texture_ || previous.Width != desc.Width ||
-        previous.Height != desc.Height || previous.Format != desc.Format) {
+    if (!texture_ || previous.Width != target_width ||
+        previous.Height != target_height || previous.Format != desc.Format) {
       texture_.Reset();
+      keyed_mutex_.Reset();
+      shared_handle_ = nullptr;
+      desc.Width = target_width;
+      desc.Height = target_height;
       desc.MipLevels = desc.ArraySize = 1;
       desc.Usage = D3D11_USAGE_DEFAULT;
       UINT bind_flags = 0;
       UINT format_support = 0;
       const HRESULT support_hr =
-          is_p010 ? device->CheckFormatSupport(DXGI_FORMAT_P010, &format_support)
-                  : device->CheckFormatSupport(DXGI_FORMAT_NV12, &format_support);
+          is_ayuv
+              ? device->CheckFormatSupport(DXGI_FORMAT_AYUV, &format_support)
+              : (is_p010
+                     ? device->CheckFormatSupport(DXGI_FORMAT_P010,
+                                                  &format_support)
+                     : device->CheckFormatSupport(DXGI_FORMAT_NV12,
+                                                  &format_support));
       if (SUCCEEDED(support_hr) &&
           (format_support & D3D11_FORMAT_SUPPORT_SHADER_SAMPLE) != 0) {
         bind_flags = D3D11_BIND_SHADER_RESOURCE;
       }
-      // P010 zero-copy rendering strictly requires D3D11_BIND_SHADER_RESOURCE.
-      if (is_p010 && bind_flags == 0) return {};
+      // P010 and AYUV zero-copy rendering require D3D11_BIND_SHADER_RESOURCE.
+      if ((is_p010 || is_ayuv) && bind_flags == 0) return {};
       desc.BindFlags = bind_flags;
-      desc.CPUAccessFlags = desc.MiscFlags = 0;
+      desc.CPUAccessFlags = 0;
+      desc.MiscFlags = is_ayuv ? D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX : 0;
       if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture_))) {
-        if (is_p010 || bind_flags == 0) return {};
-        desc.BindFlags = 0;
-        if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture_)))
+        if (is_ayuv) {
+          desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+          if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture_))) {
+            return {};
+          }
+        } else {
+          if (is_p010 || bind_flags == 0) return {};
+          desc.BindFlags = 0;
+          if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture_)))
+            return {};
+        }
+      }
+      if (is_ayuv) {
+        ComPtr<IDXGIResource> dxgi;
+        if (FAILED(texture_.As(&dxgi)) ||
+            FAILED(dxgi->GetSharedHandle(&shared_handle_)) || !shared_handle_) {
+          texture_.Reset();
           return {};
+        }
+        texture_.As(&keyed_mutex_);
       }
     }
-    context->CopySubresourceRegion(texture_.Get(), 0, 0, 0, 0, source,
-                                   subresource, nullptr);
+    if (is_ayuv) {
+      bool locked = true;
+      if (keyed_mutex_) locked = (keyed_mutex_->AcquireSync(0, 100) == S_OK);
+      if (!locked) return {};
+      const D3D11_BOX box{x, y, 0, x + width, y + height, 1};
+      context->CopySubresourceRegion(texture_.Get(), 0, 0, 0, 0, source,
+                                     subresource, &box);
+      context->Flush();
+      if (keyed_mutex_) keyed_mutex_->ReleaseSync(0);
+    } else {
+      context->CopySubresourceRegion(texture_.Get(), 0, 0, 0, 0, source,
+                                     subresource, nullptr);
+    }
     MiniRtcNativeVideoFrame frame{};
     frame.struct_size = sizeof(frame);
     frame.width = width_ = width;
     frame.height = height_ = height;
-    if (is_p010) {
+    if (is_ayuv) {
+      frame.type = MiniRtcNativeVideoFrameD3D11Ayuv444;
+      frame.payload.d3d11_ayuv444 = {texture_.Get(), shared_handle_, nullptr};
+    } else if (is_p010) {
       frame.type = MiniRtcNativeVideoFrameD3D11DecodedP010;
       frame.payload.d3d11_decoded_p010 = {
           texture_.Get(), x, y, color.IsFullRange() ? 1u : 0u,
@@ -211,8 +277,8 @@ class DecodedTexture {
         is_p010 ? static_cast<MiniRtcVideoBitDepth>(MiniRtcVideoBitDepth10)
                 : static_cast<MiniRtcVideoBitDepth>(MiniRtcVideoBitDepth8);
     MiniRtcNativeVideoFrameSetColorSpace(&frame, resolved_color.ToAbi());
-    x_ = x;
-    y_ = y;
+    x_ = is_ayuv ? 0 : x;
+    y_ = is_ayuv ? 0 : y;
     color_ = resolved_color;
     frame.owner = this;
     frame.retain = [](void* p) { static_cast<DecodedTexture*>(p)->AddRef(); };
@@ -221,11 +287,16 @@ class DecodedTexture {
       auto& self = *static_cast<DecodedTexture*>(p);
       if (!dst || size < size_t(self.width_) * self.height_ * 3 / 2) return -1;
       std::lock_guard lock(self.readback_mutex_);
-      return SUCCEEDED(ReadNv12(self.texture_.Get(), 0, self.x_, self.y_,
-                                self.width_, self.height_, self.color_,
-                                self.staging_, dst))
-                 ? 0
-                 : -1;
+      bool locked = false;
+      if (self.keyed_mutex_) {
+        if (self.keyed_mutex_->AcquireSync(0, 100) != S_OK) return -1;
+        locked = true;
+      }
+      const HRESULT hr = ReadNv12(self.texture_.Get(), 0, self.x_, self.y_,
+                                  self.width_, self.height_, self.color_,
+                                  self.staging_, dst);
+      if (locked) self.keyed_mutex_->ReleaseSync(0);
+      return SUCCEEDED(hr) ? 0 : -1;
     };
     return NativeVideoFrameRef(&frame);
   }
@@ -233,6 +304,8 @@ class DecodedTexture {
  private:
   std::atomic<ULONG> refs_{1};
   ComPtr<ID3D11Texture2D> texture_, staging_;
+  ComPtr<IDXGIKeyedMutex> keyed_mutex_;
+  HANDLE shared_handle_ = nullptr;
   std::mutex readback_mutex_;
   UINT x_ = 0, y_ = 0, width_ = 0, height_ = 0;
   VideoColorInfo color_{};
@@ -300,12 +373,15 @@ class D3D11VideoDecoder::Impl {
         hr = MFGetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, &width_, &height_);
         if (FAILED(hr)) return hr;
         const bool is_p010 = (desired_subtype == MFVideoFormat_P010);
+        const bool is_ayuv = (desired_subtype == MFVideoFormat_AYUV);
         output_is_p010_ = is_p010;
+        output_is_ayuv_ = is_ayuv;
         coded_width_ = width_;
         coded_height_ = height_;
         stride_ = MFGetAttributeUINT32(
             type.Get(), MF_MT_DEFAULT_STRIDE,
-            is_p010 ? (coded_width_ * 2u) : coded_width_);
+            is_ayuv ? (coded_width_ * 4u)
+                    : (is_p010 ? (coded_width_ * 2u) : coded_width_));
 
         VideoColorInfo parsed{};
         parsed.bit_depth =
@@ -392,6 +468,12 @@ class D3D11VideoDecoder::Impl {
       }
     };
 
+    if (stream_is_444_ && !stream_is_10bit_) {
+      HRESULT hr = try_subtype(MFVideoFormat_AYUV);
+      if (SUCCEEDED(hr)) return hr;
+      if (probing_444_) return hr;
+      return try_subtype(MFVideoFormat_NV12);
+    }
     if (stream_is_10bit_) {
       HRESULT hr = try_subtype(MFVideoFormat_P010);
       if (SUCCEEDED(hr)) return hr;
@@ -411,15 +493,20 @@ class D3D11VideoDecoder::Impl {
     const bool use_10bit =
         stream_is_10bit_ &&
         (codec_ == VideoCodecType::H265 || codec_ == VideoCodecType::AV1);
+    const bool use_444 =
+        !use_10bit && stream_is_444_ && codec_ == VideoCodecType::H265;
     const DXGI_FORMAT desired_dxgi =
-        use_10bit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+        use_444 ? DXGI_FORMAT_AYUV
+                : (use_10bit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12);
     if (mode != Mode::SoftwareHevc) {
       const GUID& profile =
           codec_ == VideoCodecType::AV1
               ? D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0
               : (codec_ == VideoCodecType::H265
-                     ? (use_10bit ? D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10
-                                  : D3D11_DECODER_PROFILE_HEVC_VLD_MAIN)
+                     ? (use_444 ? kD3D11DecoderProfileHevcVldMain444
+                                : (use_10bit
+                                       ? D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10
+                                       : D3D11_DECODER_PROFILE_HEVC_VLD_MAIN))
                      : D3D11_DECODER_PROFILE_H264_VLD_NOFGT);
       hr = CreateVideoDevice(profile, desired_dxgi, device_, context_);
       if (FAILED(hr)) return hr;
@@ -439,13 +526,15 @@ class D3D11VideoDecoder::Impl {
     // Activate the registered decoder (including Store-packaged codecs).
     MFT_REGISTER_TYPE_INFO input{MFMediaType_Video, wmf::VideoSubtype(codec_)};
     MFT_REGISTER_TYPE_INFO output{
-        MFMediaType_Video, use_10bit ? MFVideoFormat_P010 : MFVideoFormat_NV12};
+        MFMediaType_Video,
+        use_444 ? MFVideoFormat_AYUV
+                : (use_10bit ? MFVideoFormat_P010 : MFVideoFormat_NV12)};
     IMFActivate** activations = nullptr;
     UINT32 count = 0;
     hr = MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
                    MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, &input,
                    &output, &activations, &count);
-    if ((FAILED(hr) || count == 0) && use_10bit) {
+    if ((FAILED(hr) || count == 0) && (use_10bit || use_444)) {
       if (activations) {
         for (UINT32 i = 0; i < count; ++i) activations[i]->Release();
         CoTaskMemFree(activations);
@@ -453,7 +542,7 @@ class D3D11VideoDecoder::Impl {
         count = 0;
       }
       // Some Store HEVC/AV1 decoder MFTs only list NV12 in registry metadata
-      // while exposing P010 dynamically via GetOutputAvailableType.
+      // while exposing P010/AYUV dynamically via GetOutputAvailableType.
       hr = MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,
                      MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, &input,
                      nullptr, &activations, &count);
@@ -516,13 +605,16 @@ class D3D11VideoDecoder::Impl {
                    wmf::VideoSubtype(codec_));
     if (codec_ != VideoCodecType::H264) {
       const bool use_10bit = stream_is_10bit_;
+      const bool use_444 =
+          !use_10bit && stream_is_444_ && codec_ == VideoCodecType::H265;
       input->SetUINT32(
           MF_MT_MPEG2_PROFILE,
           codec_ == VideoCodecType::AV1
               ? (use_10bit ? UINT32(2)  // eAVEncAV1VProfile_Main_420_10
                            : UINT32(eAVEncAV1VProfile_Main_420_8))
-              : (use_10bit ? UINT32(eAVEncH265VProfile_Main_420_10)
-                           : UINT32(eAVEncH265VProfile_Main_420_8)));
+              : (use_444 ? UINT32(6)    // eAVEncH265VProfile_Main_444_8
+                         : (use_10bit ? UINT32(eAVEncH265VProfile_Main_420_10)
+                                      : UINT32(eAVEncH265VProfile_Main_420_8))));
       const bool av1 = codec_ == VideoCodecType::AV1;
       hr = MFSetAttributeSize(input.Get(), MF_MT_FRAME_SIZE,
                               av1 ? av1_sequence_.width : MINIRTC_INIT_WIDTH,
@@ -574,6 +666,29 @@ class D3D11VideoDecoder::Impl {
     if (FAILED(hr)) return hr;
     auto* destination = AllocateCpuFrame(output, size);
     if (!destination) return E_OUTOFMEMORY;
+
+    if (output_is_ayuv_) {
+      BYTE* pixels = nullptr;
+      DWORD length = 0;
+      hr = buffer->Lock(&pixels, nullptr, &length);
+      if (FAILED(hr)) return hr;
+      const size_t pitch =
+          stride_ >= coded_width_ * 4u ? stride_ : coded_width_ * 4u;
+      const uint64_t last_row = static_cast<uint64_t>(crop_y_ + height_ - 1);
+      if (!pixels ||
+          last_row * pitch + static_cast<uint64_t>(crop_x_ + width_) * 4u >
+              length) {
+        buffer->Unlock();
+        return MF_E_BUFFERTOOSMALL;
+      }
+      const auto* ayuv_src = pixels + static_cast<size_t>(crop_y_) * pitch +
+                             static_cast<size_t>(crop_x_) * 4u;
+      const bool ok = ConvertAyuvToSdrBt601Nv12(
+          ayuv_src, pitch, static_cast<int>(width_), static_cast<int>(height_),
+          color_, destination);
+      buffer->Unlock();
+      return ok ? S_OK : E_FAIL;
+    }
 
     if (output_is_p010_) {
       BYTE* pixels = nullptr;
@@ -650,7 +765,8 @@ class D3D11VideoDecoder::Impl {
     D3D11_TEXTURE2D_DESC desc{};
     texture->GetDesc(&desc);
     const DXGI_FORMAT expected_format =
-        output_is_p010_ ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+        output_is_ayuv_ ? DXGI_FORMAT_AYUV
+                        : (output_is_p010_ ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12);
     if (desc.Format != expected_format || width_ > desc.Width ||
         height_ > desc.Height || crop_x_ > desc.Width - width_ ||
         crop_y_ > desc.Height - height_)
@@ -786,16 +902,20 @@ class D3D11VideoDecoder::Impl {
     }
     if (sps_found) {
       const bool next_10bit = sps_info.Is10Bit();
+      const bool next_444 = (sps_info.chroma_format_idc == 3u) && !next_10bit;
       stream_color_ = VideoColorInfo::FromH273(
           sps_info.video_signal_type_present && sps_info.video_full_range_flag,
           sps_info.colour_description_present ? sps_info.colour_primaries : 2u,
           sps_info.colour_description_present ? sps_info.transfer_characteristics : 2u,
           sps_info.colour_description_present ? sps_info.matrix_coeffs : 2u,
           next_10bit);
-      if (next_10bit != stream_is_10bit_) {
-        LOG_INFO("D3D11VA HEVC stream bit-depth transition: {}-bit -> {}-bit",
-                 stream_is_10bit_ ? 10 : 8, next_10bit ? 10 : 8);
+      if (next_10bit != stream_is_10bit_ || next_444 != stream_is_444_) {
+        LOG_INFO(
+            "D3D11VA HEVC stream format transition: {}-bit/{} -> {}-bit/{}",
+            stream_is_10bit_ ? 10 : 8, stream_is_444_ ? "4:4:4" : "4:2:0",
+            next_10bit ? 10 : 8, next_444 ? "4:4:4" : "4:2:0");
         stream_is_10bit_ = next_10bit;
+        stream_is_444_ = next_444;
         Reset();
         hevc_mode_ = Mode::Hardware;
         hevc_needs_key_ = true;
@@ -861,6 +981,9 @@ class D3D11VideoDecoder::Impl {
   bool stream_is_10bit_ = false;
   bool output_is_p010_ = false;
   bool probing_10bit_ = false;
+  bool stream_is_444_ = false;
+  bool output_is_ayuv_ = false;
+  bool probing_444_ = false;
   VideoColorInfo stream_color_{};
   VideoColorInfo color_{};
   UINT width_ = 0, height_ = 0, crop_x_ = 0, crop_y_ = 0;
@@ -902,6 +1025,44 @@ bool D3D11VideoDecoder::Is10BitSupported(VideoCodecType codec) {
   });
 }
 
+bool D3D11VideoDecoder::IsHevc444Supported() {
+  Impl probe(std::make_shared<SystemClock>(), false, VideoCodecType::H265);
+  return probe.worker_.Call([&] {
+    probe.stream_is_444_ = true;
+    probe.probing_444_ = true;
+    const HRESULT hr = probe.Initialize(Impl::Mode::Probe);
+    bool ok = SUCCEEDED(hr) && probe.output_is_ayuv_ && probe.device_ != nullptr;
+    if (ok) {
+      D3D11_TEXTURE2D_DESC td{};
+      td.Width = 64;
+      td.Height = 64;
+      td.MipLevels = 1;
+      td.ArraySize = 1;
+      td.Format = DXGI_FORMAT_AYUV;
+      td.SampleDesc.Count = 1;
+      td.Usage = D3D11_USAGE_DEFAULT;
+      td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+      ComPtr<ID3D11Texture2D> test_tex;
+      if (FAILED(probe.device_->CreateTexture2D(&td, nullptr, &test_tex))) {
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+        if (FAILED(probe.device_->CreateTexture2D(&td, nullptr, &test_tex))) {
+          ok = false;
+        }
+      }
+      if (ok) {
+        ComPtr<IDXGIResource> dxgi;
+        HANDLE handle = nullptr;
+        ok = SUCCEEDED(test_tex.As(&dxgi)) &&
+             SUCCEEDED(dxgi->GetSharedHandle(&handle)) && handle != nullptr;
+      }
+    }
+    probe.Reset();
+    LOG_INFO("D3D11VA HEVC 4:4:4 AYUV capability probe: supported={}", ok);
+    return ok;
+  });
+}
+
 int D3D11VideoDecoder::Init() {
   return impl_->worker_.Call([&] {
     impl_->fallback_.reset();
@@ -910,6 +1071,9 @@ int D3D11VideoDecoder::Init() {
     impl_->stream_is_10bit_ = false;
     impl_->output_is_p010_ = false;
     impl_->probing_10bit_ = false;
+    impl_->stream_is_444_ = false;
+    impl_->output_is_ayuv_ = false;
+    impl_->probing_444_ = false;
     impl_->stream_color_ = {};
     impl_->color_ = {};
     impl_->hevc_mode_ = Impl::Mode::Hardware;
@@ -994,6 +1158,7 @@ std::string D3D11VideoDecoder::GetDecoderName() const {
   return impl_->worker_.Call([&]() -> std::string {
     if (impl_->fallback_) return impl_->fallback_->GetDecoderName();
     if (impl_->hevc_mode_ == Impl::Mode::SoftwareHevc) {
+      if (impl_->output_is_ayuv_) return "Media Foundation (H.265 4:4:4, SW)";
       return impl_->output_is_p010_ ? "Media Foundation (H.265 10-bit, SW)"
                                     : "Media Foundation (H.265, SW)";
     }
@@ -1001,6 +1166,7 @@ std::string D3D11VideoDecoder::GetDecoderName() const {
       return impl_->output_is_p010_ ? "D3D11VA (AV1 10-bit)" : "D3D11VA (AV1)";
     }
     if (impl_->codec_ == VideoCodecType::H265) {
+      if (impl_->output_is_ayuv_) return "D3D11VA (H.265 4:4:4)";
       return impl_->output_is_p010_ ? "D3D11VA (H.265 10-bit)" : "D3D11VA (H.265)";
     }
     return "D3D11VA (H.264)";

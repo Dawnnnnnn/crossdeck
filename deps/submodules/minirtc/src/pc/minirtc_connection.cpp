@@ -240,9 +240,7 @@ int MiniRtcConnection::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
     return -1;
   }
 
-  transport->SendAudioFrame(audio_frame, stream_id ? stream_id : "");
-
-  return 0;
+  return transport->SendAudioFrame(audio_frame, stream_id ? stream_id : "");
 }
 
 int MiniRtcConnection::SendDataFrame(const char* data, size_t size,

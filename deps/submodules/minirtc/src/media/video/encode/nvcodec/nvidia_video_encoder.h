@@ -131,7 +131,8 @@ class NvidiaVideoEncoder : public MediaCodec {
   int EncodeHardware(const RawFrame& frame,
                      const std::function<int(const EncodedFrame&)>& callback);
   int InitBackend(const MediaCodecConfig& config, bool use_directx,
-                  bool allow_444 = true, bool allow_10bit = true);
+                  bool allow_444 = true, bool allow_10bit = true,
+                  bool allow_aq = true);
   int UpdateColorimetry(const VideoColorInfo& color);
   int ReconfigureRate(uint32_t bitrate, uint32_t fps, uint32_t max_delta_qp);
   bool UsesDesktopFrameBudget() const;

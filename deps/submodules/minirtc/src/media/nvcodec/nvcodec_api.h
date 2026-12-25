@@ -83,6 +83,11 @@ extern TcuMemcpy2DUnaligned cuMemcpy2DUnaligned_ld;
 #if defined(_WIN32)
 typedef CUresult(CUDAAPI *TcuGraphicsGLRegisterBuffer)(
     CUgraphicsResource* resource, unsigned int buffer, unsigned int flags);
+typedef CUresult(CUDAAPI *TcuGraphicsD3D11RegisterResource)(
+    CUgraphicsResource* resource, void* d3d11_resource, unsigned int flags);
+typedef CUresult(CUDAAPI *TcuGraphicsSubResourceGetMappedArray)(
+    CUarray* array, CUgraphicsResource resource, unsigned int array_index,
+    unsigned int mip_level);
 typedef CUresult(CUDAAPI *TcuGraphicsUnregisterResource)(
     CUgraphicsResource resource);
 typedef CUresult(CUDAAPI *TcuGraphicsMapResources)(
@@ -93,6 +98,9 @@ typedef CUresult(CUDAAPI *TcuGraphicsResourceGetMappedPointer)(
     CUdeviceptr* device_pointer, size_t* size, CUgraphicsResource resource);
 
 extern TcuGraphicsGLRegisterBuffer cuGraphicsGLRegisterBuffer_ld;
+extern TcuGraphicsD3D11RegisterResource cuGraphicsD3D11RegisterResource_ld;
+extern TcuGraphicsSubResourceGetMappedArray
+    cuGraphicsSubResourceGetMappedArray_ld;
 extern TcuGraphicsUnregisterResource cuGraphicsUnregisterResource_ld;
 extern TcuGraphicsMapResources cuGraphicsMapResources_ld;
 extern TcuGraphicsUnmapResources cuGraphicsUnmapResources_ld;
@@ -100,6 +108,7 @@ extern TcuGraphicsResourceGetMappedPointer
     cuGraphicsResourceGetMappedPointer_ld;
 
 int LoadCudaGraphicsInterop();
+int LoadCudaD3D11Interop();
 #endif
 
 // nvcuvid.dll

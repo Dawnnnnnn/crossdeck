@@ -26,6 +26,10 @@ class Socks5Handshake : public std::enable_shared_from_this<Socks5Handshake> {
       : socket_(socket), proxy_(std::move(proxy)), host_(std::move(host)),
         port_(port), done_(std::move(done)) {}
   void Start() {
+    if (!proxy_) return Fail("proxy", 0);
+    if (proxy_->username.size() > 255 || proxy_->password.size() > 255) {
+      return Fail("credentials", 0);
+    }
     const uint8_t method = proxy_->username.empty() ? 0 : 2;
     Send({5, 1, method}, &Socks5Handshake::ReadMethod);
   }
@@ -47,9 +51,13 @@ class Socks5Handshake : public std::enable_shared_from_this<Socks5Handshake> {
   }
   void ReadMethod() { Read(2, &Socks5Handshake::Method); }
   void Method() {
+    if (!proxy_) return Fail("proxy", 0);
     if (in_[0] != 5 || in_[1] != (proxy_->username.empty() ? 0 : 2))
       return Fail("method", in_[1]);
     if (in_[1] == 0) return Connect();
+    if (proxy_->username.size() > 255 || proxy_->password.size() > 255) {
+      return Fail("credentials", 0);
+    }
     std::vector<uint8_t> auth{1, static_cast<uint8_t>(proxy_->username.size())};
     auth.insert(auth.end(), proxy_->username.begin(), proxy_->username.end());
     auth.push_back(static_cast<uint8_t>(proxy_->password.size()));

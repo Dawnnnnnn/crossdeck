@@ -128,6 +128,9 @@ struct SentPacket {
   int64_t sequence_number;
   // Tracked data in flight when the packet was sent, excluding unacked data.
   DataSize data_in_flight = DataSize::Zero();
+  // True when prior in-flight accounting was cleared by ExpireInFlight() due to
+  // missing feedback rather than drained by real acknowledgments.
+  bool prior_in_flight_expired = false;
 };
 
 struct ReceivedPacket {

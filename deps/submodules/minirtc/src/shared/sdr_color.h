@@ -242,6 +242,64 @@ inline void Bt2020ToBt709Linear(float r2020, float g2020, float b2020,
   *b709 = -0.0181508f * r2020 - 0.1005789f * g2020 + 1.1187297f * b2020;
 }
 
+// ITU-R BT.709 linear RGB -> BT.2020 linear RGB gamut matrix.
+inline void Bt709ToBt2020Linear(float r709, float g709, float b709,
+                                float* r2020, float* g2020, float* b2020) {
+  *r2020 = std::max(0.0f, 0.6274040f * r709 + 0.3292820f * g709 + 0.0433136f * b709);
+  *g2020 = std::max(0.0f, 0.0690970f * r709 + 0.9195400f * g709 + 0.0113612f * b709);
+  *b2020 = std::max(0.0f, 0.0163916f * r709 + 0.0880132f * g709 + 0.8955950f * b709);
+}
+
+inline const std::array<float, 256>& SrgbEotfLut8Bit() {
+  static const std::array<float, 256> lut = []() {
+    std::array<float, 256> table{};
+    for (size_t i = 0; i < table.size(); ++i) {
+      const float x = static_cast<float>(i) / 255.0f;
+      table[i] = (x <= 0.04045f) ? (x / 12.92f)
+                                 : std::pow((x + 0.055f) / 1.055f, 2.4f);
+    }
+    return table;
+  }();
+  return lut;
+}
+
+inline float FastSrgbToLinear(float srgb) {
+  const auto& lut = SrgbEotfLut8Bit();
+  const float scaled = std::clamp(srgb, 0.0f, 1.0f) * 255.0f;
+  const size_t idx = static_cast<size_t>(scaled);
+  if (idx >= 255u) return lut[255u];
+  const float frac = scaled - static_cast<float>(idx);
+  return lut[idx] + (lut[idx + 1u] - lut[idx]) * frac;
+}
+
+inline const std::array<float, 4096>& PqOetfSdrRangeLut() {
+  // Maps normalized BT.2020 linear [0, 1] at 203-nit SDR reference white to ST.2084 PQ [0, 1].
+  static const std::array<float, 4096> lut = []() {
+    std::array<float, 4096> table{};
+    for (size_t i = 0; i < table.size(); ++i) {
+      const float nits =
+          (static_cast<float>(i) / 4095.0f) * kSdrReferenceWhiteNits;
+      table[i] = PqSt2084OetfFromNits(nits);
+    }
+    return table;
+  }();
+  return lut;
+}
+
+inline float FastSdrLinearToPq203Nits(float linear_2020) {
+  const auto& lut = PqOetfSdrRangeLut();
+  const float scaled = std::clamp(linear_2020, 0.0f, 1.0f) * 4095.0f;
+  const size_t idx = static_cast<size_t>(scaled);
+  if (idx >= 4095u) return lut[4095u];
+  const float frac = scaled - static_cast<float>(idx);
+  return lut[idx] + (lut[idx + 1u] - lut[idx]) * frac;
+}
+
+inline uint16_t PackP010Sample10Bit(float code_10bit, float lo, float hi) {
+  const uint32_t v = static_cast<uint32_t>(std::clamp(code_10bit, lo, hi) + 0.5f);
+  return static_cast<uint16_t>((v > 1023u ? 1023u : v) << 6);
+}
+
 // Standard sRGB OETF: linear [0, 1] -> display-referred [0, 1].
 inline float LinearToSrgbOetf(float linear) {
   const float x = std::clamp(linear, 0.0f, 1.0f);
@@ -581,6 +639,279 @@ inline bool ConvertI420_10BitToSdrBt601Nv12(const uint16_t* y_plane,
       out_uv[col + 1] = hdr_math::ClampLimitedC(128.0f + 224.0f * cr_out);
     }
   }
+  return true;
+}
+
+// Reset an HDR/10-bit VideoColorInfo back to 8-bit SDR when 10-bit hardware
+// encoding falls back to 8-bit NV12 so BT.2020 + PQ metadata is never leaked
+// into an 8-bit SDR encoder session.
+inline void ResetHdrColorToSdr(VideoColorInfo& color) {
+  if (color.IsHdr() || color.IsBt2020() || color.Is10Bit()) {
+    color.matrix = color.IsBt2020()
+                       ? static_cast<MiniRtcColorMatrix>(MiniRtcColorMatrixBt601)
+                       : color.matrix;
+    color.transfer = static_cast<MiniRtcColorTransfer>(MiniRtcColorTransferSdr);
+    color.bit_depth = static_cast<MiniRtcVideoBitDepth>(MiniRtcVideoBitDepth8);
+    color.hdr_metadata = {0, 0, 0, 0, false};
+  }
+}
+
+// Convert an 8-bit SDR NV12 frame (BT.601/BT.709, Limited/Full) into an
+// MSB-aligned 10-bit P010 frame mapped to ITU-R BT.2020 + SMPTE ST 2084 PQ
+// at ITU-R BT.2408 203-nit SDR reference white. Prevents extreme overexposure
+// and color shifts when an active HDR10 encoder receives transient 8-bit SDR
+// fallback frames (CPU cursor composition, WGC fallback, privacy screen, etc.).
+inline bool ConvertSdrNv12ToHdr10P010(const uint8_t* y_plane,
+                                      size_t y_stride_bytes,
+                                      const uint8_t* uv_plane,
+                                      size_t uv_stride_bytes, int width,
+                                      int height, const SdrColor& src_sdr,
+                                      bool dst_full_range, uint16_t* dst_y,
+                                      size_t dst_y_stride_bytes,
+                                      uint16_t* dst_uv,
+                                      size_t dst_uv_stride_bytes) {
+  if (!y_plane || !uv_plane || !dst_y || !dst_uv || width <= 0 || height <= 0 ||
+      ((width | height) & 1) ||
+      y_stride_bytes < static_cast<size_t>(width) ||
+      uv_stride_bytes < static_cast<size_t>(width) ||
+      dst_y_stride_bytes < static_cast<size_t>(width) * 2u ||
+      dst_uv_stride_bytes < static_cast<size_t>(width) * 2u) {
+    return false;
+  }
+
+  const float src_y_off = src_sdr.full_range ? 0.0f : 16.0f;
+  const float src_y_inv = src_sdr.full_range ? (1.0f / 255.0f) : (1.0f / 219.0f);
+  const float src_c_inv = src_sdr.full_range ? (1.0f / 255.0f) : (1.0f / 224.0f);
+
+  const float dst_y_off = dst_full_range ? 0.0f : 64.0f;
+  const float dst_y_scale = dst_full_range ? 1023.0f : 876.0f;
+  const float dst_y_lo = dst_full_range ? 0.0f : 64.0f;
+  const float dst_y_hi = dst_full_range ? 1023.0f : 940.0f;
+  const float dst_c_scale = dst_full_range ? 1023.0f : 896.0f;
+  const float dst_c_lo = dst_full_range ? 0.0f : 64.0f;
+  const float dst_c_hi = dst_full_range ? 1023.0f : 960.0f;
+
+  auto* dst_y_bytes = reinterpret_cast<uint8_t*>(dst_y);
+  auto* dst_uv_bytes = reinterpret_cast<uint8_t*>(dst_uv);
+
+  for (int row = 0; row < height; row += 2) {
+    const uint8_t* y_row0 = y_plane + static_cast<size_t>(row) * y_stride_bytes;
+    const uint8_t* y_row1 =
+        y_plane + static_cast<size_t>(row + 1) * y_stride_bytes;
+    const uint8_t* uv_row =
+        uv_plane + static_cast<size_t>(row / 2) * uv_stride_bytes;
+    auto* out_y0 = reinterpret_cast<uint16_t*>(
+        dst_y_bytes + static_cast<size_t>(row) * dst_y_stride_bytes);
+    auto* out_y1 = reinterpret_cast<uint16_t*>(
+        dst_y_bytes + static_cast<size_t>(row + 1) * dst_y_stride_bytes);
+    auto* out_uv = reinterpret_cast<uint16_t*>(
+        dst_uv_bytes + static_cast<size_t>(row / 2) * dst_uv_stride_bytes);
+
+    for (int col = 0; col < width; col += 2) {
+      const float cb = (static_cast<float>(uv_row[col]) - 128.0f) * src_c_inv;
+      const float cr =
+          (static_cast<float>(uv_row[col + 1]) - 128.0f) * src_c_inv;
+      const float r_c = src_sdr.bt709 ? (1.5748f * cr) : (1.402f * cr);
+      const float g_c = src_sdr.bt709
+                            ? (-0.1873243f * cb - 0.4681243f * cr)
+                            : (-0.3441363f * cb - 0.7141363f * cr);
+      const float b_c = src_sdr.bt709 ? (1.8556f * cb) : (1.772f * cb);
+
+      const uint8_t ys[4] = {y_row0[col], y_row0[col + 1], y_row1[col],
+                             y_row1[col + 1]};
+      uint16_t* out_ys[4] = {&out_y0[col], &out_y0[col + 1], &out_y1[col],
+                             &out_y1[col + 1]};
+
+      float pq_r_sum = 0.0f;
+      float pq_g_sum = 0.0f;
+      float pq_b_sum = 0.0f;
+      for (int k = 0; k < 4; ++k) {
+        const float y_norm =
+            (static_cast<float>(ys[k]) - src_y_off) * src_y_inv;
+        const float r_lin = hdr_math::FastSrgbToLinear(y_norm + r_c);
+        const float g_lin = hdr_math::FastSrgbToLinear(y_norm + g_c);
+        const float b_lin = hdr_math::FastSrgbToLinear(y_norm + b_c);
+        float r2020 = 0.0f, g2020 = 0.0f, b2020 = 0.0f;
+        hdr_math::Bt709ToBt2020Linear(r_lin, g_lin, b_lin, &r2020, &g2020,
+                                      &b2020);
+        const float pq_r = hdr_math::FastSdrLinearToPq203Nits(r2020);
+        const float pq_g = hdr_math::FastSdrLinearToPq203Nits(g2020);
+        const float pq_b = hdr_math::FastSdrLinearToPq203Nits(b2020);
+        pq_r_sum += pq_r;
+        pq_g_sum += pq_g;
+        pq_b_sum += pq_b;
+        // BT.2020 NCL luma: Y' = 0.2627*R' + 0.6780*G' + 0.0593*B'
+        const float y2020 = 0.2627f * pq_r + 0.6780f * pq_g + 0.0593f * pq_b;
+        *out_ys[k] = hdr_math::PackP010Sample10Bit(
+            dst_y_off + dst_y_scale * y2020, dst_y_lo, dst_y_hi);
+      }
+
+      const float pq_r_avg = pq_r_sum * 0.25f;
+      const float pq_g_avg = pq_g_sum * 0.25f;
+      const float pq_b_avg = pq_b_sum * 0.25f;
+      const float y2020_avg =
+          0.2627f * pq_r_avg + 0.6780f * pq_g_avg + 0.0593f * pq_b_avg;
+      // BT.2020 NCL chroma: Cb = (B'-Y')/1.8814, Cr = (R'-Y')/1.4746
+      const float cb2020 = (pq_b_avg - y2020_avg) / 1.8814f;
+      const float cr2020 = (pq_r_avg - y2020_avg) / 1.4746f;
+      out_uv[col] = hdr_math::PackP010Sample10Bit(512.0f + dst_c_scale * cb2020,
+                                                  dst_c_lo, dst_c_hi);
+      out_uv[col + 1] = hdr_math::PackP010Sample10Bit(
+          512.0f + dst_c_scale * cr2020, dst_c_lo, dst_c_hi);
+    }
+  }
+  return true;
+}
+
+// Pack 8-bit 3-planar YUV 4:4:4 into DXGI_FORMAT_AYUV (little-endian word
+// 0xAAYYUUVV -> byte order V, U, Y, 255).
+inline bool PackPlanarYuv444ToAyuv(const uint8_t* y_plane, size_t y_stride,
+                                   const uint8_t* u_plane, size_t u_stride,
+                                   const uint8_t* v_plane, size_t v_stride,
+                                   uint32_t width, uint32_t height,
+                                   uint8_t* dst_ayuv, size_t dst_stride) {
+  if (!y_plane || !u_plane || !v_plane || !dst_ayuv || width == 0u ||
+      height == 0u || y_stride < width || u_stride < width ||
+      v_stride < width || dst_stride < static_cast<size_t>(width) * 4u) {
+    return false;
+  }
+  for (uint32_t row = 0u; row < height; ++row) {
+    const uint8_t* yr = y_plane + static_cast<size_t>(row) * y_stride;
+    const uint8_t* ur = u_plane + static_cast<size_t>(row) * u_stride;
+    const uint8_t* vr = v_plane + static_cast<size_t>(row) * v_stride;
+    uint8_t* dst = dst_ayuv + static_cast<size_t>(row) * dst_stride;
+    for (uint32_t col = 0u; col < width; ++col) {
+      dst[col * 4u + 0u] = vr[col];
+      dst[col * 4u + 1u] = ur[col];
+      dst[col * 4u + 2u] = yr[col];
+      dst[col * 4u + 3u] = 0xFFu;
+    }
+  }
+  return true;
+}
+
+// Pack MSB-aligned 16-bit 3-planar YUV 4:4:4 (e.g. NVDEC YUV444_16Bit) into
+// 8-bit DXGI_FORMAT_AYUV (byte order V, U, Y, 255).
+inline bool PackPlanarYuv444_16ToAyuv(const uint16_t* y_plane,
+                                      size_t y_stride_bytes,
+                                      const uint16_t* u_plane,
+                                      size_t u_stride_bytes,
+                                      const uint16_t* v_plane,
+                                      size_t v_stride_bytes, uint32_t width,
+                                      uint32_t height, uint8_t* dst_ayuv,
+                                      size_t dst_stride) {
+  if (!y_plane || !u_plane || !v_plane || !dst_ayuv || width == 0u ||
+      height == 0u || y_stride_bytes < static_cast<size_t>(width) * 2u ||
+      u_stride_bytes < static_cast<size_t>(width) * 2u ||
+      v_stride_bytes < static_cast<size_t>(width) * 2u ||
+      dst_stride < static_cast<size_t>(width) * 4u) {
+    return false;
+  }
+  const auto* yb = reinterpret_cast<const uint8_t*>(y_plane);
+  const auto* ub = reinterpret_cast<const uint8_t*>(u_plane);
+  const auto* vb = reinterpret_cast<const uint8_t*>(v_plane);
+  for (uint32_t row = 0u; row < height; ++row) {
+    const auto* yr = reinterpret_cast<const uint16_t*>(
+        yb + static_cast<size_t>(row) * y_stride_bytes);
+    const auto* ur = reinterpret_cast<const uint16_t*>(
+        ub + static_cast<size_t>(row) * u_stride_bytes);
+    const auto* vr = reinterpret_cast<const uint16_t*>(
+        vb + static_cast<size_t>(row) * v_stride_bytes);
+    uint8_t* dst = dst_ayuv + static_cast<size_t>(row) * dst_stride;
+    for (uint32_t col = 0u; col < width; ++col) {
+      dst[col * 4u + 0u] = static_cast<uint8_t>(vr[col] >> 8);
+      dst[col * 4u + 1u] = static_cast<uint8_t>(ur[col] >> 8);
+      dst[col * 4u + 2u] = static_cast<uint8_t>(yr[col] >> 8);
+      dst[col * 4u + 3u] = 0xFFu;
+    }
+  }
+  return true;
+}
+
+// Downsample 8-bit 3-planar YUV 4:4:4 to standard BT.601 limited-range NV12.
+inline bool ConvertPlanarYuv444ToSdrBt601Nv12(
+    const uint8_t* y_plane, size_t y_stride, const uint8_t* u_plane,
+    size_t u_stride, const uint8_t* v_plane, size_t v_stride, int width,
+    int height, const VideoColorInfo& color, uint8_t* dst_nv12) {
+  if (!y_plane || !u_plane || !v_plane || !dst_nv12 || width <= 0 ||
+      height <= 0 || ((width | height) & 1) ||
+      y_stride < static_cast<size_t>(width) ||
+      u_stride < static_cast<size_t>(width) ||
+      v_stride < static_cast<size_t>(width)) {
+    return false;
+  }
+  uint8_t* dst_y = dst_nv12;
+  uint8_t* dst_uv =
+      dst_nv12 + static_cast<size_t>(width) * static_cast<size_t>(height);
+  for (int row = 0; row < height; ++row) {
+    const uint8_t* yr = y_plane + static_cast<size_t>(row) * y_stride;
+    uint8_t* out_y = dst_y + static_cast<size_t>(row) * static_cast<size_t>(width);
+    std::copy_n(yr, width, out_y);
+  }
+  for (int row = 0; row < height; row += 2) {
+    const uint8_t* u0 = u_plane + static_cast<size_t>(row) * u_stride;
+    const uint8_t* u1 = u_plane + static_cast<size_t>(row + 1) * u_stride;
+    const uint8_t* v0 = v_plane + static_cast<size_t>(row) * v_stride;
+    const uint8_t* v1 = v_plane + static_cast<size_t>(row + 1) * v_stride;
+    uint8_t* out_uv =
+        dst_uv + static_cast<size_t>(row / 2) * static_cast<size_t>(width);
+    for (int col = 0; col < width; col += 2) {
+      const uint32_t u_avg = (uint32_t(u0[col]) + uint32_t(u0[col + 1]) +
+                              uint32_t(u1[col]) + uint32_t(u1[col + 1]) + 2u) >>
+                             2;
+      const uint32_t v_avg = (uint32_t(v0[col]) + uint32_t(v0[col + 1]) +
+                              uint32_t(v1[col]) + uint32_t(v1[col + 1]) + 2u) >>
+                             2;
+      out_uv[col] = static_cast<uint8_t>(u_avg);
+      out_uv[col + 1] = static_cast<uint8_t>(v_avg);
+    }
+  }
+  color.ToSdrColor().Normalize(dst_nv12, width, height);
+  return true;
+}
+
+// Downsample packed DXGI_FORMAT_AYUV (byte order V, U, Y, A) to standard
+// BT.601 limited-range NV12 for CPU/OpenGL fallback paths.
+inline bool ConvertAyuvToSdrBt601Nv12(const uint8_t* ayuv,
+                                      size_t ayuv_stride_bytes, int width,
+                                      int height, const VideoColorInfo& color,
+                                      uint8_t* dst_nv12) {
+  if (!ayuv || !dst_nv12 || width <= 0 || height <= 0 ||
+      ((width | height) & 1) ||
+      ayuv_stride_bytes < static_cast<size_t>(width) * 4u) {
+    return false;
+  }
+  uint8_t* dst_y = dst_nv12;
+  uint8_t* dst_uv =
+      dst_nv12 + static_cast<size_t>(width) * static_cast<size_t>(height);
+  for (int row = 0; row < height; row += 2) {
+    const uint8_t* r0 = ayuv + static_cast<size_t>(row) * ayuv_stride_bytes;
+    const uint8_t* r1 = ayuv + static_cast<size_t>(row + 1) * ayuv_stride_bytes;
+    uint8_t* y0 = dst_y + static_cast<size_t>(row) * static_cast<size_t>(width);
+    uint8_t* y1 =
+        dst_y + static_cast<size_t>(row + 1) * static_cast<size_t>(width);
+    uint8_t* uv =
+        dst_uv + static_cast<size_t>(row / 2) * static_cast<size_t>(width);
+    for (int col = 0; col < width; col += 2) {
+      const size_t o0 = static_cast<size_t>(col) * 4u;
+      const size_t o1 = static_cast<size_t>(col + 1) * 4u;
+      y0[col] = r0[o0 + 2u];
+      y0[col + 1] = r0[o1 + 2u];
+      y1[col] = r1[o0 + 2u];
+      y1[col + 1] = r1[o1 + 2u];
+      const uint32_t u_avg = (uint32_t(r0[o0 + 1u]) + uint32_t(r0[o1 + 1u]) +
+                              uint32_t(r1[o0 + 1u]) + uint32_t(r1[o1 + 1u]) +
+                              2u) >>
+                             2;
+      const uint32_t v_avg = (uint32_t(r0[o0 + 0u]) + uint32_t(r0[o1 + 0u]) +
+                              uint32_t(r1[o0 + 0u]) + uint32_t(r1[o1 + 0u]) +
+                              2u) >>
+                             2;
+      uv[col] = static_cast<uint8_t>(u_avg);
+      uv[col + 1] = static_cast<uint8_t>(v_avg);
+    }
+  }
+  color.ToSdrColor().Normalize(dst_nv12, width, height);
   return true;
 }
 

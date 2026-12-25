@@ -2344,6 +2344,25 @@ int IceAgent::StartDtls(bool is_client) {
     return -1;
   }
 
+  if (SSL_CTX_set_min_proto_version(ssl_ctx_, DTLS1_2_VERSION) != 1) {
+    LOG_ERROR("SSL_CTX_set_min_proto_version(DTLS1_2_VERSION) failed");
+    FailDtlsHandshake();
+    return -1;
+  }
+
+  static constexpr char kDtlsCipherList[] =
+      "ECDHE-ECDSA-AES128-GCM-SHA256:"
+      "ECDHE-RSA-AES128-GCM-SHA256:"
+      "ECDHE-ECDSA-AES256-GCM-SHA384:"
+      "ECDHE-RSA-AES256-GCM-SHA384:"
+      "ECDHE-ECDSA-CHACHA20-POLY1305:"
+      "ECDHE-RSA-CHACHA20-POLY1305";
+  if (SSL_CTX_set_cipher_list(ssl_ctx_, kDtlsCipherList) != 1) {
+    LOG_ERROR("SSL_CTX_set_cipher_list failed");
+    FailDtlsHandshake();
+    return -1;
+  }
+
   if (enable_srtp_ &&
       SSL_CTX_set_tlsext_use_srtp(ssl_ctx_,
                                 "SRTP_AEAD_AES_128_GCM") != 0) {
@@ -2373,7 +2392,8 @@ int IceAgent::StartDtls(bool is_client) {
     return -1;
   }
 
-  SSL_CTX_set_verify(ssl_ctx_, SSL_VERIFY_PEER, nullptr);
+  SSL_CTX_set_verify(
+      ssl_ctx_, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
   SSL_CTX_set_cert_verify_callback(ssl_ctx_, DtlsVerifyCallback, this);
 
   ssl_ = SSL_new(ssl_ctx_);
@@ -7776,7 +7796,7 @@ bool IceAgent::ExportSrtpKeys(std::vector<uint8_t>& local_key,
   }
 
   const SRTP_PROTECTION_PROFILE* prof = SSL_get_selected_srtp_profile(ssl_);
-  if (!prof) {
+  if (!prof || !prof->name) {
     LOG_ERROR("No SRTP profile selected");
     return false;
   }
@@ -7785,18 +7805,29 @@ bool IceAgent::ExportSrtpKeys(std::vector<uint8_t>& local_key,
   if (std::strcmp(prof->name, "SRTP_AEAD_AES_128_GCM") == 0) {
     key_len = 16;
     salt_len = 12;  // AEAD GCM
+  } else if (std::strcmp(prof->name, "SRTP_AEAD_AES_256_GCM") == 0) {
+    key_len = 32;
+    salt_len = 12;  // AEAD GCM 256
   } else if (std::strcmp(prof->name, "SRTP_AES128_CM_SHA1_80") == 0 ||
              std::strcmp(prof->name, "SRTP_AES128_CM_SHA1_32") == 0) {
     key_len = 16;
     salt_len = 14;  // CTR + HMAC
   } else {
-    key_len = 16;
-    salt_len = 14;
+    LOG_ERROR("Unsupported SRTP protection profile: {}", prof->name);
+    return false;
   }
 
   const size_t total = 2 * (key_len + salt_len);
 
   std::vector<uint8_t> material(total);
+  struct ScopedKeyCleanse {
+    std::vector<uint8_t>& buf;
+    ~ScopedKeyCleanse() {
+      if (!buf.empty()) {
+        OPENSSL_cleanse(buf.data(), buf.size());
+      }
+    }
+  } cleanse_guard{material};
   static const char kLabel[] = "EXTRACTOR-dtls_srtp";
   if (SSL_export_keying_material(ssl_, material.data(), total, kLabel,
                                  sizeof(kLabel) - 1, nullptr, 0, 0) != 1) {

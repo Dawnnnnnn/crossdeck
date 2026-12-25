@@ -40,6 +40,9 @@ TcuMemcpy2DUnaligned cuMemcpy2DUnaligned_ld = NULL;
 
 #ifdef _WIN32
 TcuGraphicsGLRegisterBuffer cuGraphicsGLRegisterBuffer_ld = NULL;
+TcuGraphicsD3D11RegisterResource cuGraphicsD3D11RegisterResource_ld = NULL;
+TcuGraphicsSubResourceGetMappedArray cuGraphicsSubResourceGetMappedArray_ld =
+    NULL;
 TcuGraphicsUnregisterResource cuGraphicsUnregisterResource_ld = NULL;
 TcuGraphicsMapResources cuGraphicsMapResources_ld = NULL;
 TcuGraphicsUnmapResources cuGraphicsUnmapResources_ld = NULL;
@@ -125,6 +128,8 @@ static void ResetCudaFunctions() {
 
 #ifdef _WIN32
   cuGraphicsGLRegisterBuffer_ld = NULL;
+  cuGraphicsD3D11RegisterResource_ld = NULL;
+  cuGraphicsSubResourceGetMappedArray_ld = NULL;
   cuGraphicsUnregisterResource_ld = NULL;
   cuGraphicsMapResources_ld = NULL;
   cuGraphicsUnmapResources_ld = NULL;
@@ -342,6 +347,46 @@ int LoadCudaGraphicsInterop() {
   }
 
   LOG_INFO("Load CUDA/OpenGL interop API success");
+  return 0;
+}
+
+int LoadCudaD3D11Interop() {
+  if (LoadCudaDriver() != 0) {
+    return -1;
+  }
+
+  std::lock_guard<std::mutex> lock(nvcodec_dll_mutex);
+  if (cuGraphicsD3D11RegisterResource_ld &&
+      cuGraphicsSubResourceGetMappedArray_ld &&
+      cuGraphicsUnregisterResource_ld && cuGraphicsMapResources_ld &&
+      cuGraphicsUnmapResources_ld) {
+    return 0;
+  }
+
+  if (LoadFunctionHelper(
+          nvcuda_dll,
+          reinterpret_cast<void**>(&cuGraphicsD3D11RegisterResource_ld),
+          "cuGraphicsD3D11RegisterResource") != 0 ||
+      LoadFunctionHelper(
+          nvcuda_dll,
+          reinterpret_cast<void**>(&cuGraphicsSubResourceGetMappedArray_ld),
+          "cuGraphicsSubResourceGetMappedArray") != 0 ||
+      LoadFunctionHelper(
+          nvcuda_dll,
+          reinterpret_cast<void**>(&cuGraphicsUnregisterResource_ld),
+          "cuGraphicsUnregisterResource") != 0 ||
+      LoadFunctionHelper(
+          nvcuda_dll, reinterpret_cast<void**>(&cuGraphicsMapResources_ld),
+          "cuGraphicsMapResources") != 0 ||
+      LoadFunctionHelper(
+          nvcuda_dll, reinterpret_cast<void**>(&cuGraphicsUnmapResources_ld),
+          "cuGraphicsUnmapResources") != 0) {
+    cuGraphicsD3D11RegisterResource_ld = NULL;
+    cuGraphicsSubResourceGetMappedArray_ld = NULL;
+    return -1;
+  }
+
+  LOG_INFO("Load CUDA/D3D11 interop API success");
   return 0;
 }
 #endif

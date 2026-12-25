@@ -175,7 +175,8 @@ bool NvidiaVideoEncoder::UsesDesktopFrameBudget() const {
 
 int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
                                     [[maybe_unused]] bool use_directx,
-                                    bool allow_444, bool allow_10bit) {
+                                    bool allow_444, bool allow_10bit,
+                                    bool allow_aq) {
   frame_width_ = config.init_width;
   frame_height_ = config.init_height;
   key_frame_interval_ = config.key_frame_interval;
@@ -198,6 +199,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       (codec_ == VideoCodecType::H265 || codec_ == VideoCodecType::AV1);
   if (want_hdr_10bit && !attempt_10bit) {
     hdr_10bit_disabled_ = true;
+    ResetHdrColorToSdr(active_color_);
     LOG_WARN("NVENC HDR 10-bit requested for unsupported codec {}; falling back to 8-bit SDR",
              GetEncoderName());
   }
@@ -240,17 +242,18 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
       if (!directx_) {
         if (attempt_10bit) {
           hdr_10bit_disabled_ = true;
+          ResetHdrColorToSdr(active_color_);
           LOG_WARN(
               "NVENC D3D11 P010 10-bit session open failed; falling back to "
               "8-bit NV12");
-          return InitBackend(config, use_directx, allow_444, false);
+          return InitBackend(config, use_directx, allow_444, false, allow_aq);
         }
         if (attempt_444) {
           chroma_444_disabled_ = true;
           LOG_WARN(
               "NVENC D3D11 AYUV 4:4:4 session open failed; falling back to "
               "4:2:0 NV12");
-          return InitBackend(config, use_directx, false, allow_10bit);
+          return InitBackend(config, use_directx, false, allow_10bit, allow_aq);
         }
         return -1;
       }
@@ -265,12 +268,13 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
             desktop_codec, true, hw_10bit, hw_p010);
         if (!bit_decision.use_10bit) {
           hdr_10bit_disabled_ = true;
+          ResetHdrColorToSdr(active_color_);
           LOG_WARN(
               "NVENC GPU lacks {} 10-bit support (cap={}, p010={}); falling "
               "back to 8-bit NV12",
               VideoCodecMime(codec_), hw_10bit, hw_p010);
           ReleaseEncoderResources();
-          return InitBackend(config, use_directx, allow_444, false);
+          return InitBackend(config, use_directx, allow_444, false, allow_aq);
         }
         active_hdr_10bit_.store(true, std::memory_order_release);
         buffer_format_ = NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
@@ -293,7 +297,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
               "falling back to 4:2:0 NV12",
               hw_yuv444, hw_ayuv);
           ReleaseEncoderResources();
-          return InitBackend(config, use_directx, false, allow_10bit);
+          return InitBackend(config, use_directx, false, allow_10bit, allow_aq);
         }
         active_chroma_444_.store(true, std::memory_order_release);
         buffer_format_ = NV_ENC_BUFFER_FORMAT_AYUV;
@@ -331,8 +335,9 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
             desktop_codec, true, hw_10bit, hw_p010);
         if (!bit_decision.use_10bit) {
           hdr_10bit_disabled_ = true;
+          ResetHdrColorToSdr(active_color_);
           ReleaseEncoderResources();
-          return InitBackend(config, use_directx, allow_444, false);
+          return InitBackend(config, use_directx, allow_444, false, allow_aq);
         }
         active_hdr_10bit_.store(true, std::memory_order_release);
         buffer_format_ = NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
@@ -402,7 +407,8 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     // encodeConfig.rcParams.constQP.qpIntra = 20;
     // encodeConfig.rcParams.constQP.qpInterP = 23;
     // encodeConfig.rcParams.constQP.qpInterB = 25;
-    const auto aq_config = ComputeNvencAqConfig(desktop_codec, single_pass);
+    const auto aq_config =
+        ComputeNvencAqConfig(desktop_codec, single_pass, allow_aq);
     if (desktop) {
       encodeConfig.rcParams.multiPass = single_pass ? NV_ENC_MULTI_PASS_DISABLED
                                                    : NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
@@ -559,14 +565,25 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
   } catch (const NVENCException& exception) {
     const bool was_10bit = active_hdr_10bit_.load(std::memory_order_acquire);
     const bool was_444 = active_chroma_444_.load(std::memory_order_acquire);
+    const auto aq_cfg = ComputeNvencAqConfig(
+        desktop_codec, initial_config_.UseDesktopRealtimeRateControl(),
+        allow_aq);
     ReleaseEncoderResources();
+    if (aq_cfg.retry_without_aq_on_init_error && allow_aq) {
+      LOG_WARN(
+          "NVENC init with Spatial AQ failed (status={}: {}); retrying without "
+          "Spatial AQ",
+          static_cast<int>(exception.getErrorCode()), exception.what());
+      return InitBackend(config, use_directx, allow_444, allow_10bit, false);
+    }
     if (was_10bit) {
       hdr_10bit_disabled_ = true;
+      ResetHdrColorToSdr(active_color_);
       LOG_WARN(
           "NVENC 10-bit HDR initialization failed (status={}: {}); falling "
           "back to 8-bit NV12",
           static_cast<int>(exception.getErrorCode()), exception.what());
-      return InitBackend(config, use_directx, allow_444, false);
+      return InitBackend(config, use_directx, allow_444, false, allow_aq);
     }
     if (was_444) {
       chroma_444_disabled_ = true;
@@ -574,7 +591,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
           "NVENC HEVC 4:4:4 initialization failed (status={}: {}); falling "
           "back to 4:2:0 NV12",
           static_cast<int>(exception.getErrorCode()), exception.what());
-      return InitBackend(config, use_directx, false, allow_10bit);
+      return InitBackend(config, use_directx, false, allow_10bit, allow_aq);
     }
     LOG_ERROR("NVENC encoder init failed, status=[{}]: {}",
               static_cast<int>(exception.getErrorCode()), exception.what());
@@ -585,11 +602,12 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     ReleaseEncoderResources();
     if (was_10bit) {
       hdr_10bit_disabled_ = true;
+      ResetHdrColorToSdr(active_color_);
       LOG_WARN(
           "NVENC 10-bit HDR initialization failed ({}); falling back to 8-bit "
           "NV12",
           exception.what());
-      return InitBackend(config, use_directx, allow_444, false);
+      return InitBackend(config, use_directx, allow_444, false, allow_aq);
     }
     if (was_444) {
       chroma_444_disabled_ = true;
@@ -597,7 +615,7 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
           "NVENC HEVC 4:4:4 initialization failed ({}); falling back to 4:2:0 "
           "NV12",
           exception.what());
-      return InitBackend(config, use_directx, false, allow_10bit);
+      return InitBackend(config, use_directx, false, allow_10bit, allow_aq);
     }
     LOG_ERROR("NVENC encoder init failed: {}", exception.what());
     return -1;
@@ -607,17 +625,18 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
     ReleaseEncoderResources();
     if (was_10bit) {
       hdr_10bit_disabled_ = true;
+      ResetHdrColorToSdr(active_color_);
       LOG_WARN(
           "NVENC 10-bit HDR initialization failed with an unknown exception; "
           "falling back to 8-bit NV12");
-      return InitBackend(config, use_directx, allow_444, false);
+      return InitBackend(config, use_directx, allow_444, false, allow_aq);
     }
     if (was_444) {
       chroma_444_disabled_ = true;
       LOG_WARN(
           "NVENC HEVC 4:4:4 initialization failed with an unknown exception; "
           "falling back to 4:2:0 NV12");
-      return InitBackend(config, use_directx, false, allow_10bit);
+      return InitBackend(config, use_directx, false, allow_10bit, allow_aq);
     }
     LOG_ERROR("NVENC encoder init failed with an unknown exception");
     return -1;
@@ -775,7 +794,7 @@ int NvidiaVideoEncoder::EncodeHardware(
 #ifdef _WIN32
   if (directx_) {
     // An unreadable capture surface is a dropped input, not a failed encoder.
-    if (!directx_->Prepare(raw_frame)) return -1;
+    if (!directx_->Prepare(raw_frame, active_color_.IsFullRange())) return -1;
   } else
 #endif
   {
@@ -783,10 +802,11 @@ int NvidiaVideoEncoder::EncodeHardware(
     if (hdr10_active) {
       const uint32_t w = static_cast<uint32_t>(encoder_->GetEncodeWidth());
       const uint32_t h = static_cast<uint32_t>(encoder_->GetEncodeHeight());
-      const size_t sample_count = static_cast<size_t>(w) * h * 3u / 2u;
+      const size_t y_samples = static_cast<size_t>(w) * h;
+      const size_t sample_count = y_samples * 3u / 2u;
       p010_upload_scratch_.resize(sample_count);
       const uint8_t* src_y = raw_frame.Buffer();
-      const uint8_t* src_uv = src_y ? (src_y + static_cast<size_t>(w) * h) : nullptr;
+      const uint8_t* src_uv = src_y ? (src_y + y_samples) : nullptr;
       uint32_t y_stride = w;
       uint32_t uv_stride = w;
       if (native_frame && native_frame->type == MiniRtcNativeVideoFrameCpuNv12) {
@@ -796,20 +816,14 @@ int NvidiaVideoEncoder::EncodeHardware(
         uv_stride = native_frame->payload.cpu_nv12.uv_stride;
       }
       if (!src_y || !src_uv) return -1;
-      for (uint32_t r = 0; r < h; ++r) {
-        const uint8_t* row = src_y + static_cast<size_t>(r) * y_stride;
-        uint16_t* dst = p010_upload_scratch_.data() + static_cast<size_t>(r) * w;
-        for (uint32_t c = 0; c < w; ++c) {
-          dst[c] = static_cast<uint16_t>(static_cast<uint16_t>(row[c]) << 8);
-        }
-      }
-      uint16_t* uv_dst_base = p010_upload_scratch_.data() + static_cast<size_t>(w) * h;
-      for (uint32_t r = 0; r < h / 2u; ++r) {
-        const uint8_t* row = src_uv + static_cast<size_t>(r) * uv_stride;
-        uint16_t* dst = uv_dst_base + static_cast<size_t>(r) * w;
-        for (uint32_t c = 0; c < w; ++c) {
-          dst[c] = static_cast<uint16_t>(static_cast<uint16_t>(row[c]) << 8);
-        }
+      const SdrColor src_sdr = GetNativeVideoFrameColor(native_frame);
+      if (!ConvertSdrNv12ToHdr10P010(
+              src_y, y_stride, src_uv, uv_stride, static_cast<int>(w),
+              static_cast<int>(h), src_sdr, active_color_.IsFullRange(),
+              p010_upload_scratch_.data(), static_cast<size_t>(w) * 2u,
+              p010_upload_scratch_.data() + y_samples,
+              static_cast<size_t>(w) * 2u)) {
+        return -1;
       }
       NvEncoderCuda::CopyToDeviceFrame(
           cuda_context_, p010_upload_scratch_.data(), w * 2u,
@@ -1187,9 +1201,25 @@ int NvidiaVideoEncoder::ResetEncodeResolution(unsigned int width,
 
   if (codec_ == VideoCodecType::AV1) {
     auto config = CurrentConfig(width, height);
+#ifdef _WIN32
+    const bool prefer_directx = directx_ != nullptr;
+#endif
     ReleaseEncoderResources();
-    if (Init(config) != 0)
-      NVENC_THROW_ERROR("Could not restart AV1 encoder after resize", NV_ENC_ERR_ENCODER_NOT_INITIALIZED);
+    // Preserve active_color_ and capability disable flags across AV1 resizes
+    // so the first post-resize frame does not trigger an immediate rebuild or
+    // re-probe unsupported 10-bit modes.
+    int init_ret = -1;
+#ifdef _WIN32
+    if (prefer_directx) {
+      init_ret = InitBackend(config, true);
+    }
+#endif
+    if (init_ret != 0) {
+      init_ret = InitBackend(config, false);
+    }
+    if (init_ret != 0)
+      NVENC_THROW_ERROR("Could not restart AV1 encoder after resize",
+                        NV_ENC_ERR_ENCODER_NOT_INITIALIZED);
     seq_ = 0;
     next_frame_is_key_ = true;
     return 0;

@@ -207,7 +207,13 @@ void WebMediaHandler::ObserveSenderReport(const ::rtc::message_ptr& message) {
   auto stream = streams_.find(Read32(p + 4));
   if (stream == streams_.end() || stopped_) return;
   auto& reports = stream->second.sender_reports;
-  if (reports.size() >= 16) reports.clear();
+  while (reports.size() >= 16) {
+    auto oldest = std::min_element(
+        reports.begin(), reports.end(),
+        [](const auto& a, const auto& b) { return a.second < b.second; });
+    if (oldest == reports.end()) break;
+    reports.erase(oldest);
+  }
   reports[Read32(p + 10)] = NowMs();
 }
 
@@ -358,16 +364,33 @@ void WebMediaHandler::outgoing(::rtc::message_vector& messages,
   const int deadline_ms = keyframe ? 2000 : frame_deadline_ms_;
   bool accept = it != streams_.end() && bytes > 0 &&
                 (!it->second.waiting_for_keyframe || keyframe);
+  size_t effective_queued_bytes = queued_bytes_;
+  if (accept && keyframe) {
+    // An admitted keyframe immediately discards queued older packets of the
+    // same stream; deduct those bytes from the admission budget so stale delta
+    // backlog cannot block keyframe recovery.
+    size_t ssrc_queued_bytes = 0;
+    for (const auto& packet : packets_) {
+      if (packet.ssrc == ssrc) {
+        ssrc_queued_bytes += packet.message->size() + kPacketOverhead;
+      }
+    }
+    effective_queued_bytes = queued_bytes_ >= ssrc_queued_bytes
+                                 ? (queued_bytes_ - ssrc_queued_bytes)
+                                 : 0;
+  }
   if (accept &&
-      (bytes + queued_bytes_ > kMaxQueuedBytes ||
-       (bytes + queued_bytes_) * 8000 / std::max(1, budget_.network_bps) >
+      (bytes + effective_queued_bytes > kMaxQueuedBytes ||
+       (bytes + effective_queued_bytes) * 8000 /
+               std::max(1, budget_.network_bps) >
            deadline_ms)) {
     if (it->second.last_recovery_ms < 0 ||
         now - it->second.last_recovery_ms >= 1000)
       LOG_DEBUG("Web frame exceeds pacer budget: ssrc={} keyframe={} "
-                "bytes={} queued={} network={} deadline_ms={}",
-                ssrc, keyframe, bytes, queued_bytes_, budget_.network_bps,
-                deadline_ms);
+                "bytes={} queued={} effective_queued={} network={} "
+                "deadline_ms={}",
+                ssrc, keyframe, bytes, queued_bytes_, effective_queued_bytes,
+                budget_.network_bps, deadline_ms);
     RecoverLocked(ssrc, now, true, keyframe);
     accept = false;
   }
@@ -388,7 +411,8 @@ void WebMediaHandler::outgoing(::rtc::message_vector& messages,
     }
     if (accept && (*msg)->size() >= 12) {
       queued_bytes_ += (*msg)->size() + kPacketOverhead;
-      packets_.push_back({*msg, send, ssrc, now, now + deadline_ms});
+      packets_.push_back(
+          {*msg, send, ssrc, now, now + deadline_ms, false, keyframe});
     }
     msg = messages.erase(msg);
   }
@@ -568,7 +592,8 @@ void WebMediaHandler::Run() {
           queued_bytes_ -= packets_.front().message->size() + kPacketOverhead;
           packets_.pop_front();
         } else {
-          RecoverLocked(packets_.front().ssrc, now, true);
+          RecoverLocked(packets_.front().ssrc, now, true,
+                        packets_.front().keyframe);
         }
         continue;
       }

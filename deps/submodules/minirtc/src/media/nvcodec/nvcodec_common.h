@@ -57,6 +57,7 @@ cudaVideoCodec CudaDecoderCodec(VideoCodecType codec);
 
 bool CheckIsCudaDecodeSupported(cudaVideoCodec codec = cudaVideoCodec_H264);
 bool CheckIsCuda10BitDecodeSupported(cudaVideoCodec codec);
+bool CheckIsCudaHevc444DecodeSupported();
 
 }  // namespace minirtc
 #endif

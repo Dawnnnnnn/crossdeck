@@ -442,7 +442,11 @@ void SendSideBandwidthEstimation::OnSentPacket(const SentPacket& sent_packet) {
   // idle desktop time must not look like a feedback blackout after resuming.
   // The adapter includes this packet in data_in_flight. Zero means unknown for
   // callers without in-flight accounting, not proof that the path has drained.
+  // Only reset the feedback blackout timer when the prior flight drained via
+  // real acknowledgments, never when ExpireInFlight() force-cleared unacked
+  // bytes during a feedback blackout.
   const bool previous_flight_empty =
+      !sent_packet.prior_in_flight_expired &&
       sent_packet.size > DataSize::Zero() &&
       sent_packet.data_in_flight > DataSize::Zero() &&
       sent_packet.data_in_flight <= sent_packet.size;

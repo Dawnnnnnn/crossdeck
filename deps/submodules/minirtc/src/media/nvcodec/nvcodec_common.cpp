@@ -1,6 +1,10 @@
 #include "nvcodec_common.h"
 
 #ifdef _WIN32
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+
 #include "nv_encoder_d3d11.h"
 #endif
 
@@ -406,6 +410,111 @@ bool CheckIsCuda10BitDecodeSupported(cudaVideoCodec codec) {
                   destroy_result == CUDA_SUCCESS;
   LOG_INFO("NVDEC {} 10-bit P010 capability probe: supported={}",
            codec == cudaVideoCodec_AV1 ? "AV1" : "HEVC",
+           cached_result.value());
+  return cached_result.value();
+}
+
+#ifdef _WIN32
+static bool ProbeNvidiaD3D11AyuvTextureSupport() {
+  using Microsoft::WRL::ComPtr;
+  ComPtr<IDXGIFactory1> factory;
+  if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+  ComPtr<IDXGIAdapter1> adapter;
+  for (UINT i = 0;
+       factory->EnumAdapters1(i, adapter.ReleaseAndGetAddressOf()) == S_OK;
+       ++i) {
+    DXGI_ADAPTER_DESC1 desc{};
+    if (FAILED(adapter->GetDesc1(&desc)) || desc.VendorId != 0x10de ||
+        (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+      continue;
+    }
+    ComPtr<ID3D11Device> device;
+    if (FAILED(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN,
+                                 nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                 nullptr, 0, D3D11_SDK_VERSION, &device,
+                                 nullptr, nullptr))) {
+      continue;
+    }
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = 64;
+    td.Height = 64;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_AYUV;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+    ComPtr<ID3D11Texture2D> tex;
+    if (FAILED(device->CreateTexture2D(&td, nullptr, &tex))) {
+      td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+      if (FAILED(device->CreateTexture2D(&td, nullptr, &tex))) {
+        continue;
+      }
+    }
+    ComPtr<IDXGIResource> dxgi;
+    HANDLE handle = nullptr;
+    if (SUCCEEDED(tex.As(&dxgi)) && SUCCEEDED(dxgi->GetSharedHandle(&handle)) &&
+        handle != nullptr) {
+      return true;
+    }
+  }
+  return false;
+}
+#endif
+
+bool CheckIsCudaHevc444DecodeSupported() {
+  static std::optional<bool> cached_result;
+  static std::mutex mtx_decoder_444;
+
+  std::lock_guard<std::mutex> lock(mtx_decoder_444);
+  if (cached_result.has_value()) {
+    return cached_result.value();
+  }
+
+  if (LoadNvDecodeApi() != 0 || !CudaInitializer::Init()) {
+    cached_result = false;
+    return false;
+  }
+
+  int deviceCount = 0;
+  if (cuDeviceGetCount_ld(&deviceCount) != CUDA_SUCCESS || deviceCount == 0) {
+    cached_result = false;
+    return false;
+  }
+
+  CUdevice cuDevice;
+  if (cuDeviceGet_ld(&cuDevice, 0) != CUDA_SUCCESS) {
+    cached_result = false;
+    return false;
+  }
+
+  CUcontext context = nullptr;
+  if (cuCtxCreate_ld(&context, 0, cuDevice) != CUDA_SUCCESS) {
+    cached_result = false;
+    return false;
+  }
+
+  CUVIDDECODECAPS caps{};
+  caps.eCodecType = cudaVideoCodec_HEVC;
+  caps.eChromaFormat = cudaVideoChromaFormat_444;
+  caps.nBitDepthMinus8 = 0;
+  const CUresult capability_result = cuvidGetDecoderCaps_ld(&caps);
+  CUcontext popped = nullptr;
+  const CUresult pop_result = cuCtxPopCurrent_ld(&popped);
+  const CUresult destroy_result = cuCtxDestroy_ld(context);
+  const bool supports_yuv444 =
+      (caps.nOutputFormatMask & (1U << cudaVideoSurfaceFormat_YUV444)) != 0;
+  bool supported = capability_result == CUDA_SUCCESS && caps.bIsSupported &&
+                   supports_yuv444 && pop_result == CUDA_SUCCESS &&
+                   destroy_result == CUDA_SUCCESS;
+#ifdef _WIN32
+  if (supported) {
+    supported = ProbeNvidiaD3D11AyuvTextureSupport();
+  }
+#endif
+  cached_result = supported;
+  LOG_INFO("NVDEC HEVC 4:4:4 YUV444 capability probe: supported={}",
            cached_result.value());
   return cached_result.value();
 }

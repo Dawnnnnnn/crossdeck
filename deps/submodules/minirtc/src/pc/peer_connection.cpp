@@ -885,13 +885,18 @@ int PeerConnection::RestartP2pPunch() {
 int PeerConnection::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
                                    const char* stream_id) {
   std::shared_lock lock(peer_connection_map_mutex_);
+  if (peer_connection_map_.empty()) return -1;
+  int result = 0;
+  bool sent_any = false;
   for (auto& peer_connection : peer_connection_map_) {
     if (peer_connection.second) {
-      peer_connection.second->SendAudioFrame(audio_frame, stream_id);
+      const int sent =
+          peer_connection.second->SendAudioFrame(audio_frame, stream_id);
+      sent_any = true;
+      if (!result && sent != 0) result = sent;
     }
   }
-
-  return 0;
+  return sent_any ? result : -1;
 }
 
 int PeerConnection::SendDataFrame(const char* data, size_t size,
@@ -947,15 +952,12 @@ int PeerConnection::SendAudioFrameToPeer(const MiniRtcAudioFrame* audio_frame,
   auto it = peer_connection_map_.find(
       std::string(remote_peer_id, remote_peer_id_size));
   if (it != peer_connection_map_.end() && it->second) {
-    const int result = it->second->SendAudioFrame(audio_frame, stream_id);
-    if (external_signal_ready_) return result;
+    return it->second->SendAudioFrame(audio_frame, stream_id);
   } else {
     lock.unlock();
     WarnMissingPeer(next_missing_audio_warning_, "SendAudioFrame");
     return -1;
   }
-
-  return 0;
 }
 
 int PeerConnection::SendDataFrameToPeer(const char* data, size_t size,

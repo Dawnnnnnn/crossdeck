@@ -24,6 +24,7 @@
 #include "minirtc_types.h"
 #include "rtc/rtc.hpp"
 #include "rtc/websocket.hpp"
+#include "rtp_timestamp.h"
 #include "task_queue.h"
 #include "task_queue_lock_free.h"
 #include "video_decoder_factory.h"
@@ -53,7 +54,7 @@ class Stream {
   VideoFrameCadence video_frame_cadence_;
   int network_frame_rate_ = 0;  // Encode queue, before decoder pressure.
   std::atomic<int> adapted_frame_rate_{60};
-  uint64_t audio_sample_count_ = 0;
+  RtpSampleTimestampGenerator audio_timestamp_generator_{0};
   uint32_t ssrc_ = 0;
   uint32_t rtx_ssrc_ = 0;
   // Accessed only on this connection's encode queue.

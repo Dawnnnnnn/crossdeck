@@ -21,6 +21,12 @@ namespace android {
 // using codecs; the VM must outlive them. This is not an installed SDK API or an
 // exported symbol. A missing VM leaves the software backends available.
 __attribute__((visibility("hidden"))) void SetJavaVm(JavaVM* vm);
+// Optional active display ANativeWindow hint so newly configured hardware
+// decoders can bind directly without a placeholder SurfaceTexture switch.
+__attribute__((visibility("hidden"))) void SetPreferredOutputWindow(
+    ANativeWindow* window);
+__attribute__((visibility("hidden"))) ANativeWindow*
+AcquirePreferredOutputWindow();
 }  // namespace android
 
 struct AndroidCodecInfo {

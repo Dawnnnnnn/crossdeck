@@ -16,6 +16,7 @@
 #include <cmath>
 #include <iostream>
 
+#include "log.h"
 #include "nvcuvid.h"
 
 #define START_TIMER auto start = std::chrono::high_resolution_clock::now();
@@ -249,8 +250,10 @@ int NvDecoder::HandleVideoSequence(CUVIDEOFORMAT *pVideoFormat) {
   }
 
   if (m_hDecoder) {
-    const bool isH264OrHevc = pVideoFormat->codec == cudaVideoCodec_H264 ||
-                              pVideoFormat->codec == cudaVideoCodec_HEVC;
+    const bool needsRecreateOnSizeExceed =
+        pVideoFormat->codec == cudaVideoCodec_H264 ||
+        pVideoFormat->codec == cudaVideoCodec_HEVC ||
+        pVideoFormat->codec == cudaVideoCodec_AV1;
     const bool formatChanged =
         pVideoFormat->bit_depth_luma_minus8 !=
             m_videoFormat.bit_depth_luma_minus8 ||
@@ -258,8 +261,9 @@ int NvDecoder::HandleVideoSequence(CUVIDEOFORMAT *pVideoFormat) {
             m_videoFormat.bit_depth_chroma_minus8 ||
         pVideoFormat->chroma_format != m_videoFormat.chroma_format;
     if (!formatChanged &&
-        (!isH264OrHevc || (pVideoFormat->coded_width <= m_nMaxWidth &&
-                           pVideoFormat->coded_height <= m_nMaxHeight)))
+        (!needsRecreateOnSizeExceed ||
+         (pVideoFormat->coded_width <= m_nMaxWidth &&
+          pVideoFormat->coded_height <= m_nMaxHeight)))
       return ReconfigureDecoder(pVideoFormat);
 
     // The sequence fits this GPU but changed bit-depth/chroma or exceeded the
@@ -286,7 +290,7 @@ int NvDecoder::HandleVideoSequence(CUVIDEOFORMAT *pVideoFormat) {
 
   // Set the output surface format same as chroma format
   if (m_eChromaFormat == cudaVideoChromaFormat_420 ||
-      cudaVideoChromaFormat_Monochrome)
+      m_eChromaFormat == cudaVideoChromaFormat_Monochrome)
     m_eOutputFormat = pVideoFormat->bit_depth_luma_minus8
                           ? cudaVideoSurfaceFormat_P016
                           : cudaVideoSurfaceFormat_NV12;
@@ -857,9 +861,26 @@ void NvDecoder::UnlockFrame(uint8_t **pFrame) {
   if (generation == m_frameGeneration.end() ||
       generation->second != m_currentFrameGeneration) {
     if (m_bUseDeviceFrame) {
-      CUDA_DRVAPI_CALL(cuCtxPushCurrent_ld(m_cuContext));
-      CUDA_DRVAPI_CALL(cuMemFree_ld(reinterpret_cast<CUdeviceptr>(*pFrame)));
-      CUDA_DRVAPI_CALL(cuCtxPopCurrent_ld(NULL));
+      // UnlockFrame is called from noexcept destructors; never throw on GPU
+      // TDR/reset and always pair cuCtxPushCurrent with cuCtxPopCurrent.
+      const CUresult push_result = cuCtxPushCurrent_ld(m_cuContext);
+      if (push_result == CUDA_SUCCESS) {
+        const CUresult free_result =
+            cuMemFree_ld(reinterpret_cast<CUdeviceptr>(*pFrame));
+        if (free_result != CUDA_SUCCESS) {
+          LOG_WARN("NvDecoder::UnlockFrame cuMemFree failed: {}",
+                   static_cast<int>(free_result));
+        }
+        CUcontext popped = nullptr;
+        const CUresult pop_result = cuCtxPopCurrent_ld(&popped);
+        if (pop_result != CUDA_SUCCESS) {
+          LOG_WARN("NvDecoder::UnlockFrame cuCtxPopCurrent failed: {}",
+                   static_cast<int>(pop_result));
+        }
+      } else {
+        LOG_WARN("NvDecoder::UnlockFrame cuCtxPushCurrent failed: {}",
+                 static_cast<int>(push_result));
+      }
     } else {
       delete[] *pFrame;
     }

@@ -27,7 +27,7 @@ class NvEncoderD3D11 final : public NvEncoder {
       NV_ENC_BUFFER_FORMAT format = NV_ENC_BUFFER_FORMAT_NV12);
   // Close the NVENC session while its D3D11 device is still alive.
   ~NvEncoderD3D11() override { DestroyEncoder(); }
-  bool Prepare(const RawFrame& frame);
+  bool Prepare(const RawFrame& frame, bool hdr_full_range = false);
   void Finish();
   bool Fits(uint32_t width, uint32_t height) const {
     return width <= GetMaxEncodeWidth() && height <= GetMaxEncodeHeight();
@@ -46,7 +46,7 @@ class NvEncoderD3D11 final : public NvEncoder {
   };
   void Clear(Input& input);
   Input* OpenShared(const MiniRtcNativeVideoFrame& frame);
-  bool Upload(const RawFrame& frame);
+  bool Upload(const RawFrame& frame, bool hdr_full_range);
   Microsoft::WRL::ComPtr<ID3D11Device> device_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
   Microsoft::WRL::ComPtr<IDXGIKeyedMutex> acquired_;

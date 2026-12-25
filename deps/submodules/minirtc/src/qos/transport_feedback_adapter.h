@@ -147,6 +147,7 @@ class TransportFeedbackAdapter {
     int64_t sequence;
   };
   std::deque<OutstandingSend> outstanding_sends_;
+  bool expired_since_last_ack_ = false;
   InFlightBytesTracker in_flight_;
   rtc::NetworkRoute network_route_;
   uint64_t route_id_ = 0;

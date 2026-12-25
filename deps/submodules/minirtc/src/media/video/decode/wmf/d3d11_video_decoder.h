@@ -19,6 +19,7 @@ class D3D11VideoDecoder final : public MediaCodec {
   ~D3D11VideoDecoder() override;
   static bool IsSupported(VideoCodecType codec);
   static bool Is10BitSupported(VideoCodecType codec);
+  static bool IsHevc444Supported();
   int Init() override;
   int Decode(std::unique_ptr<ReceivedFrame> frame,
              std::function<void(const DecodedFrame*)> callback) override;

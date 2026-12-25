@@ -888,6 +888,8 @@ void WsClient::PingLoop(websocketpp::connection_hdl hdl, asio::ip::tcp::endpoint
 }
 
 namespace {
+int FailClosedOpenSslVerifyCallback(int, X509_STORE_CTX*) { return 0; }
+
 bool CheckCertificateTime(X509_STORE_CTX* store, MiniRtcVerificationClock clock) {
   VerificationTime time;
   X509* cert = X509_STORE_CTX_get_current_cert(store);
@@ -907,6 +909,22 @@ bool CheckCertificateTime(X509_STORE_CTX* store, MiniRtcVerificationClock clock)
 ssl_context_ptr WsClient::OnTlsInit(websocketpp::connection_hdl) {
   namespace asio = websocketpp::lib::asio;
   auto ctx = std::make_shared<asio::ssl::context>(asio::ssl::context::sslv23);
+  auto enforce_fail_closed = [&ctx]() {
+    if (!ctx) return;
+    try {
+      ctx->set_verify_mode(asio::ssl::verify_peer |
+                           asio::ssl::verify_fail_if_no_peer_cert);
+      ctx->set_verify_callback(
+          [](bool, asio::ssl::verify_context&) { return false; });
+    } catch (...) {
+      // Fallback to raw OpenSSL API if Asio wrapper throws.
+    }
+    if (SSL_CTX* native = ctx->native_handle()) {
+      SSL_CTX_set_verify(native,
+                         SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+                         &FailClosedOpenSslVerifyCallback);
+    }
+  };
   try {
     ctx->set_options(
         asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
@@ -941,8 +959,12 @@ ssl_context_ptr WsClient::OnTlsInit(websocketpp::connection_hdl) {
           }
           return false;
         });
-  } catch (std::exception& e) {
-    LOG_ERROR("TLS init error: {}", e.what());
+  } catch (const std::exception& e) {
+    LOG_ERROR("TLS init error (fail-closed): {}", e.what());
+    enforce_fail_closed();
+  } catch (...) {
+    LOG_ERROR("TLS init unknown error (fail-closed)");
+    enforce_fail_closed();
   }
   return ctx;
 }

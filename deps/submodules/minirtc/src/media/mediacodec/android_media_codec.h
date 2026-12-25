@@ -7,6 +7,8 @@
 #ifndef _ANDROID_MEDIA_CODEC_H_
 #define _ANDROID_MEDIA_CODEC_H_
 
+#include <android/native_window.h>
+
 #include <condition_variable>
 
 #include "h264_bitstream_parser.h"
@@ -31,8 +33,10 @@ class AndroidMediaCodec final {
   };
 
   AndroidMediaCodec(std::shared_ptr<SystemClock> clock, VideoCodecType type,
-                    Mode mode, bool native_output = false);
+                    Mode mode, bool native_output = false,
+                    ANativeWindow* output_window = nullptr);
   ~AndroidMediaCodec();
+  void SetOutputWindow(ANativeWindow* output_window);
   int InitEncoder(const MediaCodecConfig& config);
   int InitDecoder();
   Result Encode(const RawFrame& frame,
@@ -51,6 +55,8 @@ class AndroidMediaCodec final {
   bool Configure(int width, int height);
   bool ConfigureCandidate(const AndroidCodecInfo& info, int width, int height,
                           bool request_cbr, bool surface_output);
+  ANativeWindow* AcquireBoundOutputWindowLocked() const;
+  void RememberOutputWindow(ANativeWindow* window);
   void DrainLoop();
   void StopCodec();
   std::shared_ptr<SystemClock> clock_;
@@ -63,11 +69,14 @@ class AndroidMediaCodec final {
   bool stopping_ = false;
   std::thread drain_thread_;
   std::shared_ptr<AndroidCodecState> state_;
+  mutable std::mutex output_window_mutex_;
+  ANativeWindow* preferred_output_window_ = nullptr;
   H264BitstreamParser parser_;
   H265DecoderConfig hevc_config_;
   int width_ = 0, height_ = 0;
   int64_t next_pts_ = 0;
   uint64_t input_sequence_ = 0;
+  uint64_t async_event_sequence_ = 0;
 };
 }  // namespace minirtc
 

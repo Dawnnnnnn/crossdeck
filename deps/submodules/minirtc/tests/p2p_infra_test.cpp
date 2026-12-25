@@ -17,9 +17,12 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -37,6 +40,7 @@
 #include "json_guard.h"
 #include "port_mapping.h"
 #include "punch_firewall.h"
+#include "socks5_handshake.h"
 #include "stun_fallback.h"
 #include "web_input_router.h"
 #include "ws_tls_verify.h"
@@ -2636,6 +2640,282 @@ void TestSecurityHardeningSuite() {
   std::cout << "[PASS] TestSecurityHardeningSuite\n";
 }
 
+void TestWave2DtlsAndSocks5SecurityHardening() {
+  // 1. SEC-P2-01: Verify DTLS 1.2 minimum version rejects DTLS 1.0 downgrade,
+  //    SSL_VERIFY_FAIL_IF_NO_PEER_CERT rejects unauthenticated peers, and valid
+  //    DTLS 1.2 + SRTP_AEAD_AES_128_GCM peers succeed with matching key export.
+  auto make_self_signed = []() -> std::pair<EVP_PKEY*, X509*> {
+    EVP_PKEY_CTX* kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr);
+    assert(kctx != nullptr);
+    assert(EVP_PKEY_keygen_init(kctx) == 1);
+    assert(EVP_PKEY_CTX_set_ec_paramgen_curve_nid(kctx, NID_X9_62_prime256v1) == 1);
+    EVP_PKEY* pkey = nullptr;
+    assert(EVP_PKEY_keygen(kctx, &pkey) == 1 && pkey != nullptr);
+    EVP_PKEY_CTX_free(kctx);
+
+    X509* cert = X509_new();
+    assert(cert != nullptr);
+    X509_set_version(cert, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
+    X509_gmtime_adj(X509_get_notBefore(cert), -60);
+    X509_gmtime_adj(X509_get_notAfter(cert), 3600);
+    X509_set_pubkey(cert, pkey);
+    X509_NAME* name = X509_get_subject_name(cert);
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                               reinterpret_cast<const unsigned char*>("minirtc-test"),
+                               -1, -1, 0);
+    X509_set_issuer_name(cert, name);
+    assert(X509_sign(cert, pkey, EVP_sha256()) > 0);
+    return {pkey, cert};
+  };
+
+  struct MemDgramQueue {
+    std::vector<std::vector<uint8_t>> rx;
+    MemDgramQueue* peer = nullptr;
+  };
+  static BIO_METHOD* dgram_method = []() {
+    BIO_METHOD* m = BIO_meth_new(BIO_TYPE_DGRAM, "mem_dgram_test");
+    BIO_meth_set_write(m, [](BIO* b, const char* data, int len) -> int {
+      auto* q = static_cast<MemDgramQueue*>(BIO_get_data(b));
+      if (!q || !q->peer || !data || len <= 0) return -1;
+      q->peer->rx.emplace_back(
+          reinterpret_cast<const uint8_t*>(data),
+          reinterpret_cast<const uint8_t*>(data) + len);
+      return len;
+    });
+    BIO_meth_set_read(m, [](BIO* b, char* out, int outl) -> int {
+      auto* q = static_cast<MemDgramQueue*>(BIO_get_data(b));
+      BIO_clear_retry_flags(b);
+      if (!q || q->rx.empty()) {
+        BIO_set_retry_read(b);
+        return -1;
+      }
+      auto pkt = std::move(q->rx.front());
+      q->rx.erase(q->rx.begin());
+      const int n = std::min<int>(outl, static_cast<int>(pkt.size()));
+      std::memcpy(out, pkt.data(), static_cast<size_t>(n));
+      return n;
+    });
+    BIO_meth_set_ctrl(m, [](BIO*, int cmd, long, void*) -> long {
+      switch (cmd) {
+        case BIO_CTRL_FLUSH:
+        case BIO_CTRL_DGRAM_SET_CONNECTED:
+        case BIO_CTRL_DGRAM_SET_MTU:
+          return 1;
+        case BIO_CTRL_DGRAM_QUERY_MTU:
+        case BIO_CTRL_DGRAM_GET_MTU:
+          return 1200;
+        default:
+          return 0;
+      }
+    });
+    BIO_meth_set_create(m, [](BIO* b) -> int {
+      BIO_set_init(b, 1);
+      return 1;
+    });
+    return m;
+  }();
+
+  auto pump_dtls = [](SSL* cli, SSL* srv) -> bool {
+    for (int step = 0; step < 64; ++step) {
+      if (SSL_is_init_finished(cli) && SSL_is_init_finished(srv)) return true;
+      int rc = SSL_is_init_finished(cli) ? 1 : SSL_do_handshake(cli);
+      if (rc <= 0) {
+        int err = SSL_get_error(cli, rc);
+        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) return false;
+      }
+      int rs = SSL_is_init_finished(srv) ? 1 : SSL_do_handshake(srv);
+      if (rs <= 0) {
+        int err = SSL_get_error(srv, rs);
+        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) return false;
+      }
+    }
+    return SSL_is_init_finished(cli) && SSL_is_init_finished(srv);
+  };
+
+  auto [srv_key, srv_cert] = make_self_signed();
+  auto [cli_key, cli_cert] = make_self_signed();
+
+  static constexpr char kDtlsCipherList[] =
+      "ECDHE-ECDSA-AES128-GCM-SHA256:"
+      "ECDHE-RSA-AES128-GCM-SHA256:"
+      "ECDHE-ECDSA-AES256-GCM-SHA384:"
+      "ECDHE-RSA-AES256-GCM-SHA384:"
+      "ECDHE-ECDSA-CHACHA20-POLY1305:"
+      "ECDHE-RSA-CHACHA20-POLY1305";
+
+  auto make_hardened_ctx = [&](EVP_PKEY* key, X509* cert, bool attach_cert) {
+    SSL_CTX* ctx = SSL_CTX_new(DTLS_method());
+    assert(ctx != nullptr);
+    assert(SSL_CTX_set_min_proto_version(ctx, DTLS1_2_VERSION) == 1);
+    assert(SSL_CTX_set_cipher_list(ctx, kDtlsCipherList) == 1);
+    assert(SSL_CTX_set_tlsext_use_srtp(ctx, "SRTP_AEAD_AES_128_GCM") == 0);
+    if (attach_cert) {
+      assert(SSL_CTX_use_certificate(ctx, cert) == 1);
+      assert(SSL_CTX_use_PrivateKey(ctx, key) == 1);
+    }
+    SSL_CTX_set_verify(
+        ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+    SSL_CTX_set_cert_verify_callback(
+        ctx, [](X509_STORE_CTX*, void*) { return 1; }, nullptr);
+    return ctx;
+  };
+
+  auto make_ssl = [](SSL_CTX* ctx, MemDgramQueue* q, bool is_client) {
+    SSL* ssl = SSL_new(ctx);
+    assert(ssl != nullptr);
+    BIO* bio = BIO_new(dgram_method);
+    assert(bio != nullptr);
+    BIO_set_data(bio, q);
+    SSL_set_bio(ssl, bio, bio);
+    SSL_set_mtu(ssl, 1200);
+    if (is_client)
+      SSL_set_connect_state(ssl);
+    else
+      SSL_set_accept_state(ssl);
+    return ssl;
+  };
+
+  // 1a. DTLS 1.0 client downgrade must be rejected by DTLS 1.2 server.
+  {
+    MemDgramQueue q_cli, q_srv;
+    q_cli.peer = &q_srv;
+    q_srv.peer = &q_cli;
+    SSL_CTX* srv_ctx = make_hardened_ctx(srv_key, srv_cert, true);
+    SSL_CTX* cli_ctx = SSL_CTX_new(DTLS_method());
+    assert(cli_ctx != nullptr);
+    assert(SSL_CTX_set_min_proto_version(cli_ctx, DTLS1_VERSION) == 1);
+    assert(SSL_CTX_set_max_proto_version(cli_ctx, DTLS1_VERSION) == 1);
+    assert(SSL_CTX_use_certificate(cli_ctx, cli_cert) == 1);
+    assert(SSL_CTX_use_PrivateKey(cli_ctx, cli_key) == 1);
+    SSL* srv = make_ssl(srv_ctx, &q_srv, false);
+    SSL* cli = make_ssl(cli_ctx, &q_cli, true);
+    assert(!pump_dtls(cli, srv));
+    SSL_free(cli);
+    SSL_free(srv);
+    SSL_CTX_free(cli_ctx);
+    SSL_CTX_free(srv_ctx);
+  }
+
+  // 1b. Client without certificate must fail due to SSL_VERIFY_FAIL_IF_NO_PEER_CERT.
+  {
+    MemDgramQueue q_cli, q_srv;
+    q_cli.peer = &q_srv;
+    q_srv.peer = &q_cli;
+    SSL_CTX* srv_ctx = make_hardened_ctx(srv_key, srv_cert, true);
+    SSL_CTX* cli_ctx = make_hardened_ctx(cli_key, cli_cert, false);
+    SSL* srv = make_ssl(srv_ctx, &q_srv, false);
+    SSL* cli = make_ssl(cli_ctx, &q_cli, true);
+    assert(!pump_dtls(cli, srv));
+    SSL_free(cli);
+    SSL_free(srv);
+    SSL_CTX_free(cli_ctx);
+    SSL_CTX_free(srv_ctx);
+  }
+
+  // 1c. Authenticated DTLS 1.2 peer with AEAD cipher & SRTP_AEAD_AES_128_GCM succeeds.
+  {
+    MemDgramQueue q_cli, q_srv;
+    q_cli.peer = &q_srv;
+    q_srv.peer = &q_cli;
+    SSL_CTX* srv_ctx = make_hardened_ctx(srv_key, srv_cert, true);
+    SSL_CTX* cli_ctx = make_hardened_ctx(cli_key, cli_cert, true);
+    SSL* srv = make_ssl(srv_ctx, &q_srv, false);
+    SSL* cli = make_ssl(cli_ctx, &q_cli, true);
+    assert(pump_dtls(cli, srv));
+    assert(SSL_version(srv) == DTLS1_2_VERSION);
+    assert(SSL_version(cli) == DTLS1_2_VERSION);
+    const SRTP_PROTECTION_PROFILE* prof = SSL_get_selected_srtp_profile(srv);
+    assert(prof && prof->name &&
+           std::strcmp(prof->name, "SRTP_AEAD_AES_128_GCM") == 0);
+    std::array<uint8_t, 56> mat_srv{}, mat_cli{};
+    static constexpr char kLabel[] = "EXTRACTOR-dtls_srtp";
+    assert(SSL_export_keying_material(srv, mat_srv.data(), mat_srv.size(),
+                                      kLabel, sizeof(kLabel) - 1, nullptr, 0,
+                                      0) == 1);
+    assert(SSL_export_keying_material(cli, mat_cli.data(), mat_cli.size(),
+                                      kLabel, sizeof(kLabel) - 1, nullptr, 0,
+                                      0) == 1);
+    assert(mat_srv == mat_cli);
+    OPENSSL_cleanse(mat_srv.data(), mat_srv.size());
+    OPENSSL_cleanse(mat_cli.data(), mat_cli.size());
+    SSL_free(cli);
+    SSL_free(srv);
+    SSL_CTX_free(cli_ctx);
+    SSL_CTX_free(srv_ctx);
+  }
+
+  X509_free(cli_cert);
+  EVP_PKEY_free(cli_key);
+  X509_free(srv_cert);
+  EVP_PKEY_free(srv_key);
+
+  // 2. SEC-P3-01: Socks5Handshake rejects username or password > 255 bytes
+  //    (and null proxy) before sending any truncated RFC 1929 auth packet.
+  {
+    asio::io_context ioc;
+    asio::ip::tcp::socket sock(ioc);
+
+    auto test_reject = [&](NetworkProxyPtr proxy) {
+      bool called = false;
+      std::error_code got_ec;
+      int got_code = 0;
+      auto hs = std::make_shared<Socks5Handshake>(
+          sock, std::move(proxy), "example.com", 443,
+          [&](std::error_code ec, int code) {
+            called = true;
+            got_ec = ec;
+            got_code = code;
+          });
+      hs->Start();
+      assert(called);
+      assert(got_ec == std::make_error_code(std::errc::protocol_error));
+      assert(got_code == -1000);
+    };
+
+    test_reject(nullptr);
+
+    auto long_user = std::make_shared<NetworkProxy>();
+    long_user->username.assign(256, 'u');
+    long_user->password = "ok";
+    test_reject(long_user);
+
+    auto long_pass = std::make_shared<NetworkProxy>();
+    long_pass->username = "ok";
+    long_pass->password.assign(256, 'p');
+    test_reject(long_pass);
+  }
+
+  // 3. SEC-P2-01 & SEC-P2-02 source contracts.
+  auto read_text = [](const std::filesystem::path& path) -> std::string {
+    std::ifstream in(path, std::ios::binary);
+    assert(in.good());
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+  };
+  const auto root = std::filesystem::path(__FILE__).parent_path().parent_path();
+
+  const std::string ice_src = read_text(root / "src/ice/ice_agent.cpp");
+  assert(ice_src.find("SSL_CTX_set_min_proto_version(ssl_ctx_, DTLS1_2_VERSION)") !=
+         std::string::npos);
+  assert(ice_src.find("SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT") !=
+         std::string::npos);
+  assert(ice_src.find("Unsupported SRTP protection profile") != std::string::npos);
+  assert(ice_src.find("ScopedKeyCleanse") != std::string::npos);
+
+  const std::string ws_src = read_text(root / "src/ws/ws_client.cpp");
+  assert(ws_src.find("FailClosedOpenSslVerifyCallback") != std::string::npos);
+  assert(ws_src.find("enforce_fail_closed();") != std::string::npos);
+
+  const std::string ws_tls_src = read_text(root / "src/ws/ws_client_tls.cpp");
+  assert(ws_tls_src.find("kSecPolicyAppleSSL") != std::string::npos);
+  assert(ws_tls_src.find("kSecTrustSettingsResultDeny") != std::string::npos);
+  assert(ws_tls_src.find("IsMacCertificateDeniedForSsl") != std::string::npos);
+
+  std::cout << "[PASS] TestWave2DtlsAndSocks5SecurityHardening\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2656,6 +2936,7 @@ int main() {
   TestPortMappingNoteNetworkDown();
   TestUpnpSsdpSpoofAndSsrfRejection();
   TestSecurityHardeningSuite();
+  TestWave2DtlsAndSocks5SecurityHardening();
   std::cout << "ALL P2P INFRA TESTS PASSED!\n";
   return 0;
 }

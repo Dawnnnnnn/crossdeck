@@ -58,6 +58,7 @@ void ConvertNv12ToAyuv(const uint8_t* nv12, uint32_t width, uint32_t height,
 
 #include <dxgi1_2.h>
 
+#include "../../shared/sdr_color.h"
 #include "log.h"
 
 namespace minirtc {
@@ -65,15 +66,19 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
-// Promote packed 8-bit NV12 into MSB-aligned 10-bit P010 (16-bit per sample).
-void ConvertNv12ToP010(const uint8_t* nv12, uint32_t width, uint32_t height,
-                       std::vector<uint16_t>& out) {
-  const size_t sample_count =
-      static_cast<size_t>(width) * static_cast<size_t>(height) * 3u / 2u;
+// Convert 8-bit SDR NV12 into 10-bit MSB-aligned P010 mapped to BT.2020 + PQ
+// ST.2084 at 203-nit SDR reference white (never raw << 8 promotion).
+bool ConvertSdrNv12ToP010Hdr(const uint8_t* nv12, uint32_t width,
+                             uint32_t height, const SdrColor& src_sdr,
+                             bool dst_full_range, std::vector<uint16_t>& out) {
+  const size_t y_samples = static_cast<size_t>(width) * static_cast<size_t>(height);
+  const size_t sample_count = y_samples * 3u / 2u;
   out.resize(sample_count);
-  for (size_t i = 0; i < sample_count; ++i) {
-    out[i] = static_cast<uint16_t>(static_cast<uint16_t>(nv12[i]) << 8);
-  }
+  return ConvertSdrNv12ToHdr10P010(
+      nv12, width, nv12 + y_samples, width, static_cast<int>(width),
+      static_cast<int>(height), src_sdr, dst_full_range, out.data(),
+      static_cast<size_t>(width) * 2u, out.data() + y_samples,
+      static_cast<size_t>(width) * 2u);
 }
 
 MiniRtcNativeVideoFrameType ExpectedFrameType(NV_ENC_BUFFER_FORMAT format) {
@@ -206,7 +211,7 @@ NvEncoderD3D11::Input* NvEncoderD3D11::OpenShared(
   return &input;
 }
 
-bool NvEncoderD3D11::Prepare(const RawFrame& frame) {
+bool NvEncoderD3D11::Prepare(const RawFrame& frame, bool hdr_full_range) {
   const NV_ENC_BUFFER_FORMAT fmt = GetPixelFormat();
   const MiniRtcNativeVideoFrameType expected_type = ExpectedFrameType(fmt);
   const auto* native = frame.NativeFrame();
@@ -234,10 +239,10 @@ bool NvEncoderD3D11::Prepare(const RawFrame& frame) {
              FormatLabel(fmt), frame.Width(), frame.Height());
     shared_logged_ = false;
   }
-  return Upload(frame);
+  return Upload(frame, hdr_full_range);
 }
 
-bool NvEncoderD3D11::Upload(const RawFrame& frame) {
+bool NvEncoderD3D11::Upload(const RawFrame& frame, bool hdr_full_range) {
   const auto w = frame.Width(), h = frame.Height();
   const NV_ENC_BUFFER_FORMAT fmt = GetPixelFormat();
   const DXGI_FORMAT expected_dxgi = ExpectedDxgiFormat(fmt);
@@ -278,7 +283,15 @@ bool NvEncoderD3D11::Upload(const RawFrame& frame) {
     context_->UpdateSubresource(upload_.texture.Get(), 0, nullptr,
                                 ayuv_scratch_.data(), w * 4u, 0);
   } else if (fmt == NV_ENC_BUFFER_FORMAT_YUV420_10BIT) {
-    ConvertNv12ToP010(pixels, w, h, p010_scratch_);
+    // Native copy_to_nv12 normalizes to BT.601 limited; direct CpuNv12 carries
+    // its own SDR metadata.
+    const bool used_copy_to_nv12 = (pixels == scratch_.data());
+    const SdrColor src_sdr =
+        used_copy_to_nv12 ? SdrColor{} : GetNativeVideoFrameColor(native);
+    if (!ConvertSdrNv12ToP010Hdr(pixels, w, h, src_sdr, hdr_full_range,
+                                 p010_scratch_)) {
+      return false;
+    }
     context_->UpdateSubresource(upload_.texture.Get(), 0, nullptr,
                                 p010_scratch_.data(), w * 2u, 0);
   } else {

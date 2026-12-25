@@ -271,19 +271,54 @@ int AddMacCertificateToOpenSslStore(X509_STORE* store, SecCertificateRef cert) {
   return imported_count;
 }
 
-bool MacTrustSettingsAllowRoot(SecCertificateRef cert,
-                               SecTrustSettingsDomain domain) {
+enum class MacSslTrustDecision {
+  kUnspecified,
+  kTrustRoot,
+  kDeny,
+};
+
+bool MacTrustSettingAppliesToSsl(CFDictionaryRef setting_dict) {
+  if (!setting_dict) return false;
+  // Do not promote hostname-scoped trust entries into global OpenSSL roots.
+  if (CFDictionaryGetValue(setting_dict, kSecTrustSettingsPolicyString) !=
+      nullptr) {
+    return false;
+  }
+  CFTypeRef policy_value =
+      CFDictionaryGetValue(setting_dict, kSecTrustSettingsPolicy);
+  if (!policy_value) {
+    // Absence of kSecTrustSettingsPolicy means the setting applies to all policies.
+    return true;
+  }
+  if (CFGetTypeID(policy_value) != SecPolicyGetTypeID()) {
+    return false;
+  }
+  auto policy = reinterpret_cast<SecPolicyRef>(const_cast<void*>(policy_value));
+  CFDictionaryRef props = SecPolicyCopyProperties(policy);
+  if (!props) {
+    return false;
+  }
+  CFTypeRef oid = CFDictionaryGetValue(props, kSecPolicyOid);
+  const bool is_ssl = oid != nullptr && CFEqual(oid, kSecPolicyAppleSSL);
+  CFRelease(props);
+  return is_ssl;
+}
+
+MacSslTrustDecision EvaluateMacTrustSettingsForSsl(
+    SecCertificateRef cert, SecTrustSettingsDomain domain) {
   CFArrayRef trust_settings = nullptr;
   OSStatus status =
       SecTrustSettingsCopyTrustSettings(cert, domain, &trust_settings);
   if (status != errSecSuccess || trust_settings == nullptr) {
-    return false;
+    return MacSslTrustDecision::kUnspecified;
   }
 
-  bool allow_root = false;
+  MacSslTrustDecision decision = MacSslTrustDecision::kUnspecified;
   CFIndex settings_count = CFArrayGetCount(trust_settings);
   if (settings_count == 0) {
-    allow_root = true;
+    // Per Apple Security documentation, an empty trust settings array means
+    // "always trust this certificate for all purposes".
+    decision = MacSslTrustDecision::kTrustRoot;
   }
 
   for (CFIndex i = 0; i < settings_count; ++i) {
@@ -294,6 +329,10 @@ bool MacTrustSettingsAllowRoot(SecCertificateRef cert,
 
     auto setting_dict =
         reinterpret_cast<CFDictionaryRef>(const_cast<void*>(setting));
+    if (!MacTrustSettingAppliesToSsl(setting_dict)) {
+      continue;
+    }
+
     SecTrustSettingsResult result = kSecTrustSettingsResultTrustRoot;
     CFTypeRef result_value =
         CFDictionaryGetValue(setting_dict, kSecTrustSettingsResult);
@@ -311,30 +350,42 @@ bool MacTrustSettingsAllowRoot(SecCertificateRef cert,
       result = static_cast<SecTrustSettingsResult>(raw_result);
     }
 
+    if (result == kSecTrustSettingsResultDeny) {
+      decision = MacSslTrustDecision::kDeny;
+      break;
+    }
     if (result == kSecTrustSettingsResultTrustRoot ||
         result == kSecTrustSettingsResultTrustAsRoot) {
-      allow_root = true;
-      break;
+      decision = MacSslTrustDecision::kTrustRoot;
     }
   }
 
   CFRelease(trust_settings);
-  return allow_root;
+  return decision;
 }
 
-int LoadMacCertificatesFromArray(X509_STORE* store, CFArrayRef certs) {
-  if (!store || !certs) {
-    return 0;
+bool IsMacCertificateDeniedForSsl(SecCertificateRef cert,
+                                  bool check_admin_domain) {
+  if (EvaluateMacTrustSettingsForSsl(cert, kSecTrustSettingsDomainUser) ==
+      MacSslTrustDecision::kDeny) {
+    return true;
   }
+  if (check_admin_domain &&
+      EvaluateMacTrustSettingsForSsl(cert, kSecTrustSettingsDomainAdmin) ==
+          MacSslTrustDecision::kDeny) {
+    return true;
+  }
+  return false;
+}
 
-  int imported_count = 0;
-  CFIndex cert_count = CFArrayGetCount(certs);
-  for (CFIndex i = 0; i < cert_count; ++i) {
-    auto cert = reinterpret_cast<SecCertificateRef>(
-        const_cast<void*>(CFArrayGetValueAtIndex(certs, i)));
-    imported_count += AddMacCertificateToOpenSslStore(store, cert);
+bool MacTrustSettingsAllowRoot(SecCertificateRef cert,
+                               SecTrustSettingsDomain domain) {
+  if (domain == kSecTrustSettingsDomainAdmin &&
+      IsMacCertificateDeniedForSsl(cert, /*check_admin_domain=*/false)) {
+    return false;
   }
-  return imported_count;
+  return EvaluateMacTrustSettingsForSsl(cert, domain) ==
+         MacSslTrustDecision::kTrustRoot;
 }
 
 int LoadMacAnchorCertificates(X509_STORE* store) {
@@ -346,7 +397,16 @@ int LoadMacAnchorCertificates(X509_STORE* store) {
     return 0;
   }
 
-  int imported_count = LoadMacCertificatesFromArray(store, certs);
+  int imported_count = 0;
+  CFIndex cert_count = CFArrayGetCount(certs);
+  for (CFIndex i = 0; i < cert_count; ++i) {
+    auto cert = reinterpret_cast<SecCertificateRef>(
+        const_cast<void*>(CFArrayGetValueAtIndex(certs, i)));
+    if (IsMacCertificateDeniedForSsl(cert, /*check_admin_domain=*/true)) {
+      continue;
+    }
+    imported_count += AddMacCertificateToOpenSslStore(store, cert);
+  }
   CFRelease(certs);
 
   LOG_DEBUG("Loaded {} anchor certificates from macOS default anchors",

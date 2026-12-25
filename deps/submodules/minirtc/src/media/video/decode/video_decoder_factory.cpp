@@ -263,6 +263,16 @@ bool VideoDecoderFactory::CheckIsHardwareAccelerationSupported(
 bool VideoDecoderFactory::CheckIsHevc444HardwareDecodeSupported() {
 #if defined(__APPLE__) && TARGET_OS_OSX && !TARGET_OS_SIMULATOR
   return VideoToolboxDecoder::IsHardwareHevc444DecodeSupported();
+#elif defined(_WIN32) || defined(_WIN64)
+  static const bool supported = []() -> bool {
+#if MINIRTC_HAS_CUDA_DECODER
+    if (CheckIsCudaDecodeSupported(cudaVideoCodec_HEVC)) {
+      return CheckIsCudaHevc444DecodeSupported();
+    }
+#endif
+    return D3D11VideoDecoder::IsHevc444Supported();
+  }();
+  return supported;
 #else
   return false;
 #endif

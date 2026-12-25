@@ -6,9 +6,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <mutex>
+
+#include "android_low_latency_policy.h"
 
 namespace {
 std::atomic<JavaVM*> java_vm{nullptr};
+std::mutex preferred_window_mutex;
+ANativeWindow* preferred_output_window = nullptr;
 struct Env {
   JavaVM* vm = java_vm.load();
   JNIEnv* e = nullptr;
@@ -55,6 +60,20 @@ bool SoftwareName(std::string name) {
 
 namespace minirtc {
 void android::SetJavaVm(JavaVM* vm) { java_vm.store(vm); }
+
+void android::SetPreferredOutputWindow(ANativeWindow* window) {
+  std::lock_guard<std::mutex> lock(preferred_window_mutex);
+  if (preferred_output_window == window) return;
+  if (window) ANativeWindow_acquire(window);
+  if (preferred_output_window) ANativeWindow_release(preferred_output_window);
+  preferred_output_window = window;
+}
+
+ANativeWindow* android::AcquirePreferredOutputWindow() {
+  std::lock_guard<std::mutex> lock(preferred_window_mutex);
+  if (preferred_output_window) ANativeWindow_acquire(preferred_output_window);
+  return preferred_output_window;
+}
 
 std::vector<AndroidCodecInfo> FindAndroidCodecs(VideoCodecType type,
                                                 bool encoder, int width,
@@ -232,6 +251,16 @@ std::vector<AndroidCodecInfo> FindAndroidCodecs(VideoCodecType type,
     }();
     if (e->ExceptionCheck()) e->ExceptionClear();
     e->PopLocalFrame(nullptr);
+  }
+  if (!encoder && result.size() > 1) {
+    std::stable_sort(
+        result.begin(), result.end(),
+        [](const AndroidCodecInfo& a, const AndroidCodecInfo& b) {
+          return ComputeAndroidDecoderPriorityScore(
+                     a.name, a.low_latency, a.supports_10bit, false) >
+                 ComputeAndroidDecoderPriorityScore(
+                     b.name, b.low_latency, b.supports_10bit, false);
+        });
   }
   return result;
 }

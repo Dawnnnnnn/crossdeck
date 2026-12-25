@@ -119,6 +119,7 @@ class RtpSampleTimestampGenerator {
   struct TimestampSample {
     uint32_t rtp_timestamp;
     int64_t media_time_us;
+    uint64_t sample_count = 0;
   };
 
   explicit RtpSampleTimestampGenerator(uint32_t base_timestamp)
@@ -131,10 +132,11 @@ class RtpSampleTimestampGenerator {
       anchor_capture_time_us_ = capture_time_us;
       anchor_sample_count_ = sample_count_;
       last_capture_time_us_ = capture_time_us;
+      const uint64_t current_sample = sample_count_;
       const uint32_t timestamp =
-          base_timestamp_ + static_cast<uint32_t>(sample_count_);
+          base_timestamp_ + static_cast<uint32_t>(current_sample);
       sample_count_ += samples_per_channel;
-      return {timestamp, capture_time_us};
+      return {timestamp, capture_time_us, current_sample};
     }
 
     const uint64_t elapsed_samples = sample_count_ - anchor_sample_count_;
@@ -164,10 +166,11 @@ class RtpSampleTimestampGenerator {
     }
 
     last_capture_time_us_ = capture_time_us;
+    const uint64_t current_sample = sample_count_;
     const uint32_t timestamp =
-        base_timestamp_ + static_cast<uint32_t>(sample_count_);
+        base_timestamp_ + static_cast<uint32_t>(current_sample);
     sample_count_ += samples_per_channel;
-    return {timestamp, media_time_us};
+    return {timestamp, media_time_us, current_sample};
   }
 
  private:

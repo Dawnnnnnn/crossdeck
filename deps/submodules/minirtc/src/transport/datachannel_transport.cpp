@@ -561,19 +561,25 @@ int DataChannelTransport::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
     return -1;
   }
 
+  const int64_t capture_time_us =
+      audio_frame->captured_timestamp > 0
+          ? static_cast<int64_t>(audio_frame->captured_timestamp)
+          : (clock_ ? clock_->CurrentTimeUs() : 0);
+
   const int ret = codec->Encode(
       reinterpret_cast<const uint8_t*>(audio_frame->data), audio_frame->size,
-      [track, stream, stream_id, media = media_handler_](
+      [track, stream, stream_id, capture_time_us, media = media_handler_](
           char* encoded_audio_buffer, size_t encoded_size,
           uint32_t samples_per_channel) -> int {
         if (!track->isOpen()) {
           return -1;
         }
 
+        const auto ts_sample = stream->audio_timestamp_generator_.NextTimestamp(
+            samples_per_channel, capture_time_us);
         const double timestamp_seconds =
-            static_cast<double>(stream->audio_sample_count_) /
+            static_cast<double>(ts_sample.sample_count) /
             ::rtc::OpusRtpPacketizer::DefaultClockRate;
-        stream->audio_sample_count_ += samples_per_channel;
         // Preserve the media clock when stale audio cannot fit the link.
         if (!media->AdmitAudio(encoded_size)) return 0;
         try {

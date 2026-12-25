@@ -113,13 +113,22 @@ inline constexpr bool ShouldUseDesktopP2Preset(
 }
 
 inline constexpr NvencSpatialAqConfig ComputeNvencAqConfig(
-    [[maybe_unused]] NvencDesktopCodec codec,
+    NvencDesktopCodec codec,
     bool desktop_realtime_rate_control,
-    [[maybe_unused]] bool allow_single_pass_aq = true) {
+    bool allow_single_pass_aq = true) {
   if (!desktop_realtime_rate_control) {
     return {1u, 8u, true, false};
   }
-  return {0u, 0u, false, false};
+  if (!allow_single_pass_aq) {
+    return {0u, 0u, false, false};
+  }
+  // Spatial AQ operates strictly within the current frame (0 lookahead,
+  // 0 B-frames) and improves text/UI contrast and dark-region fidelity on
+  // discrete GPUs. Keep Temporal AQ off to preserve zero-lookahead latency,
+  // use moderate strength (5 for H.264/HEVC, 4 for AV1) to bound frame-size
+  // variance, and fall back gracefully if a driver rejects single-pass AQ.
+  const uint32_t strength = (codec == NvencDesktopCodec::kAv1) ? 4u : 5u;
+  return {1u, strength, false, true};
 }
 
 inline constexpr uint32_t InterpolateDesktopQp(uint32_t sharp_qp,

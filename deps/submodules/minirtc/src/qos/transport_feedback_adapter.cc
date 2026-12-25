@@ -201,6 +201,7 @@ std::optional<SentPacket> TransportFeedbackAdapter::ProcessSentPacket(
           outstanding_sends_.push_back({send_time, unwrapped_seq_num});
         }
         it->second.sent.data_in_flight = GetOutstandingData();
+        it->second.sent.prior_in_flight_expired = expired_since_last_ack_;
         return it->second.sent;
       }
     }
@@ -307,6 +308,9 @@ TransportFeedbackAdapter::ProcessCongestionControlFeedback(
               return lhs.sent_packet.sequence_number <
                      rhs.sent_packet.sequence_number;
             });
+  if (!packet_result_vector.empty()) {
+    expired_since_last_ack_ = false;
+  }
   return ToTransportFeedback(std::move(packet_result_vector),
                              feedback_receive_time,
                              has_received_packet && supports_ecn);
@@ -336,6 +340,7 @@ uint64_t TransportFeedbackAdapter::SetNetworkRoute(
   fec_feedback_.Reset();
   in_flight_ = InFlightBytesTracker();
   outstanding_sends_.clear();
+  expired_since_last_ack_ = false;
   pending_untracked_size_ = DataSize::Zero();
   return route_id_;
 }
@@ -360,6 +365,7 @@ void TransportFeedbackAdapter::ExpireInFlight(Timestamp now, TimeDelta rtt) {
     if (it != history_.end() && it->second.in_flight) {
       if (now - oldest.sent_at < timeout) break;
       ReleaseInFlight(it->second);
+      expired_since_last_ack_ = true;
     }
     outstanding_sends_.pop_front();
   }

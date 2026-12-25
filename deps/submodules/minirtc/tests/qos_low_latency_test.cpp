@@ -1,3 +1,4 @@
+#include "android_low_latency_policy.h"
 #include "audio_jitter_buffer.h"
 #include "congestion_control.h"
 #include "encoder_bitrate_adjuster.h"
@@ -9,6 +10,7 @@
 #include "pacing_controller.h"
 #include "pacing_policy.h"
 #include "probe_controller.h"
+#include "send_side_bandwidth_estimation.h"
 
 // Standalone QoS gate links qos/ and common/ objects without rtp_packet/ or libyuv.
 #define MINIRTC_RESOLUTION_ADAPTER_NO_LIBYUV
@@ -1241,27 +1243,34 @@ bool TestNvencDesktopSharpnessAndRatePolicy() {
   ok &= Expect(!ShouldUseDesktopP2Preset(NvencDesktopCodec::kH265, false, 60),
                "non-realtime H.265 must stay on preset P1");
 
-  // 2. Spatial AQ policy: desktop single-pass disables Spatial AQ across all
-  //    codecs to avoid pre-analysis latency and frame-size spikes; non-realtime
-  //    two-pass retains strength=8 and temporal AQ.
+  // 2. Spatial AQ policy: desktop single-pass enables moderate intra-frame
+  //    Spatial AQ (0 lookahead, 0 B-frames, Temporal AQ off) with automatic
+  //    driver-rejection retry fallback; non-realtime two-pass retains
+  //    strength=8 and temporal AQ.
   {
     const auto h265_aq = ComputeNvencAqConfig(NvencDesktopCodec::kH265, true, true);
-    ok &= Expect(h265_aq.enable_aq == 0u && h265_aq.aq_strength == 0u &&
+    ok &= Expect(h265_aq.enable_aq == 1u && h265_aq.aq_strength == 5u &&
                      !h265_aq.allow_temporal_aq &&
-                     !h265_aq.retry_without_aq_on_init_error,
-                 "single-pass desktop H.265 must disable Spatial AQ");
+                     h265_aq.retry_without_aq_on_init_error,
+                 "single-pass desktop H.265 must enable moderate Spatial AQ without Temporal AQ");
 
     const auto h264_aq = ComputeNvencAqConfig(NvencDesktopCodec::kH264, true, true);
-    ok &= Expect(h264_aq.enable_aq == 0u && h264_aq.aq_strength == 0u &&
+    ok &= Expect(h264_aq.enable_aq == 1u && h264_aq.aq_strength == 5u &&
                      !h264_aq.allow_temporal_aq &&
-                     !h264_aq.retry_without_aq_on_init_error,
-                 "single-pass desktop H.264 must disable Spatial AQ");
+                     h264_aq.retry_without_aq_on_init_error,
+                 "single-pass desktop H.264 must enable moderate Spatial AQ without Temporal AQ");
 
     const auto av1_aq = ComputeNvencAqConfig(NvencDesktopCodec::kAv1, true, true);
-    ok &= Expect(av1_aq.enable_aq == 0u && av1_aq.aq_strength == 0u &&
+    ok &= Expect(av1_aq.enable_aq == 1u && av1_aq.aq_strength == 4u &&
                      !av1_aq.allow_temporal_aq &&
-                     !av1_aq.retry_without_aq_on_init_error,
-                 "single-pass desktop AV1 must disable Spatial AQ");
+                     av1_aq.retry_without_aq_on_init_error,
+                 "single-pass desktop AV1 must enable conservative Spatial AQ with retry fallback");
+
+    const auto fallback_aq = ComputeNvencAqConfig(NvencDesktopCodec::kH265, true, false);
+    ok &= Expect(fallback_aq.enable_aq == 0u && fallback_aq.aq_strength == 0u &&
+                     !fallback_aq.allow_temporal_aq &&
+                     !fallback_aq.retry_without_aq_on_init_error,
+                 "single-pass AQ retry fallback must disable Spatial AQ cleanly");
 
     const auto two_pass_h265_aq =
         ComputeNvencAqConfig(NvencDesktopCodec::kH265, false, true);
@@ -2860,6 +2869,386 @@ bool TestMed05Hevc10BitSpsAndCoreContracts() {
   return ok;
 }
 
+bool TestWave2Hevc444HdrAndroidAndMedFixes() {
+  using namespace minirtc;
+  bool ok = true;
+
+  // 1. Planar YUV 4:4:4 -> DXGI_FORMAT_AYUV (byte order V, U, Y, 255) packing
+  //    and AYUV / Planar 4:4:4 -> BT.601 limited NV12 fallback round-trip.
+  {
+    constexpr uint32_t w = 4, h = 4;
+    std::vector<uint8_t> y_plane(w * h), u_plane(w * h), v_plane(w * h);
+    for (uint32_t i = 0; i < w * h; ++i) {
+      y_plane[i] = static_cast<uint8_t>(20 + i * 10);
+      u_plane[i] = static_cast<uint8_t>(100 + (i % 4) * 8);
+      v_plane[i] = static_cast<uint8_t>(140 + (i / 4) * 8);
+    }
+    std::vector<uint8_t> ayuv(w * h * 4);
+    ok &= Expect(PackPlanarYuv444ToAyuv(y_plane.data(), w, u_plane.data(), w,
+                                        v_plane.data(), w, w, h, ayuv.data(),
+                                        w * 4),
+                 "PackPlanarYuv444ToAyuv must succeed on valid 4x4 planes");
+    for (uint32_t i = 0; i < w * h; ++i) {
+      ok &= Expect(ayuv[i * 4 + 0] == v_plane[i] &&
+                       ayuv[i * 4 + 1] == u_plane[i] &&
+                       ayuv[i * 4 + 2] == y_plane[i] &&
+                       ayuv[i * 4 + 3] == 0xFFu,
+                   "AYUV byte order must be V, U, Y, 255");
+    }
+
+    // 16-bit MSB-aligned YUV444_16 -> 8-bit AYUV.
+    std::vector<uint16_t> y16(w * h), u16(w * h), v16(w * h);
+    for (uint32_t i = 0; i < w * h; ++i) {
+      y16[i] = static_cast<uint16_t>(y_plane[i]) << 8;
+      u16[i] = static_cast<uint16_t>(u_plane[i]) << 8;
+      v16[i] = static_cast<uint16_t>(v_plane[i]) << 8;
+    }
+    std::vector<uint8_t> ayuv16(w * h * 4);
+    ok &= Expect(PackPlanarYuv444_16ToAyuv(y16.data(), w * 2, u16.data(), w * 2,
+                                           v16.data(), w * 2, w, h,
+                                           ayuv16.data(), w * 4) &&
+                     ayuv16 == ayuv,
+                 "PackPlanarYuv444_16ToAyuv must match 8-bit MSB packing");
+
+    // AYUV -> NV12 and Planar 4:4:4 -> NV12 must match identically.
+    VideoColorInfo bt601_lim{};
+    std::vector<uint8_t> nv12_from_ayuv(w * h * 3 / 2);
+    std::vector<uint8_t> nv12_from_planar(w * h * 3 / 2);
+    ok &= Expect(ConvertAyuvToSdrBt601Nv12(ayuv.data(), w * 4, w, h, bt601_lim,
+                                           nv12_from_ayuv.data()) &&
+                     ConvertPlanarYuv444ToSdrBt601Nv12(
+                         y_plane.data(), w, u_plane.data(), w, v_plane.data(), w,
+                         w, h, bt601_lim, nv12_from_planar.data()) &&
+                     nv12_from_ayuv == nv12_from_planar,
+                 "AYUV and planar 4:4:4 NV12 fallbacks must agree byte-for-byte");
+  }
+
+  // 2. MED-08: SDR 8-bit NV12 -> HDR10 203-nit PQ P010 mapping must never do
+  //    naive << 8 promotion (which maps SDR white to ~10,000 nits overexposure).
+  {
+    constexpr int w = 4, h = 4;
+    std::vector<uint8_t> white_nv12(w * h * 3 / 2);
+    std::fill_n(white_nv12.data(), w * h, static_cast<uint8_t>(235));
+    std::fill_n(white_nv12.data() + w * h, w * h / 2, static_cast<uint8_t>(128));
+    std::vector<uint16_t> p010(w * h * 3 / 2);
+    ok &= Expect(ConvertSdrNv12ToHdr10P010(
+                     white_nv12.data(), w, white_nv12.data() + w * h, w, w, h,
+                     SdrColor{false, false}, false, p010.data(), w * 2,
+                     p010.data() + w * h, w * 2),
+                 "MED-08: ConvertSdrNv12ToHdr10P010 must succeed on SDR white");
+    const uint16_t y10_white = static_cast<uint16_t>(p010[0] >> 6);
+    const uint16_t u10_white = static_cast<uint16_t>(p010[w * h] >> 6);
+    const uint16_t v10_white = static_cast<uint16_t>(p010[w * h + 1] >> 6);
+    // 203 nits PQ OETF is ~0.5807 -> limited 10-bit Y = 64 + 876*0.5807 ~= 573.
+    // Naive << 8 would yield 235*4 = 940 (~10,000 nits whiteout!).
+    ok &= Expect(y10_white >= 560u && y10_white <= 590u &&
+                     u10_white >= 510u && u10_white <= 514u &&
+                     v10_white >= 510u && v10_white <= 514u,
+                 "MED-08: SDR white must map to ~203 nits PQ (10-bit Y ~573, not 940)");
+
+    // Verify decoded PQ luminance of mapped SDR white is ~203 nits (BT.2408).
+    const float y_norm = (static_cast<float>(y10_white) - 64.0f) / 876.0f;
+    const float white_nits = hdr_math::PqSt2084EotfNits(y_norm);
+    ok &= Expect(white_nits >= 195.0f && white_nits <= 212.0f,
+                 "MED-08: SDR white must decode via PQ EOTF to ~203 nits");
+
+    // Round-trip back through ConvertP010ToSdrBt601Nv12 with 1000-nit and
+    // 250-nit mastering peaks must remain neutral white without clipping/cast.
+    std::vector<uint8_t> roundtrip_nv12(w * h * 3 / 2);
+    const VideoColorInfo hdr10 = VideoColorInfo::Hdr10Default(false);
+    ok &= Expect(ConvertP010ToSdrBt601Nv12(
+                     p010.data(), w * 2, p010.data() + w * h, w * 2, w, h, hdr10,
+                     roundtrip_nv12.data()),
+                 "MED-08: P010 HDR10 -> SDR NV12 round-trip must succeed");
+    ok &= Expect(roundtrip_nv12[0] >= 195u && roundtrip_nv12[0] <= 235u &&
+                     roundtrip_nv12[w * h] >= 126u &&
+                     roundtrip_nv12[w * h] <= 130u &&
+                     roundtrip_nv12[w * h + 1] >= 126u &&
+                     roundtrip_nv12[w * h + 1] <= 130u,
+                 "MED-08: 203-nit PQ white must BT.2390 tone-map cleanly without chroma cast");
+    VideoColorInfo hdr10_low_peak = hdr10;
+    hdr10_low_peak.hdr_metadata = {250, 203, 250, 50, true};
+    ok &= Expect(ConvertP010ToSdrBt601Nv12(
+                     p010.data(), w * 2, p010.data() + w * h, w * 2, w, h,
+                     hdr10_low_peak, roundtrip_nv12.data()),
+                 "MED-08: P010 250-nit round-trip must succeed");
+    ok &= Expect(roundtrip_nv12[0] >= 225u && roundtrip_nv12[0] <= 235u &&
+                     roundtrip_nv12[w * h] >= 126u &&
+                     roundtrip_nv12[w * h] <= 130u,
+                 "MED-08: 203-nit PQ white with 250-nit peak must stay near SDR white");
+
+    // SDR black (Y=16, UV=128) must map to PQ 0 nits (limited 10-bit Y=64).
+    std::vector<uint8_t> black_nv12(w * h * 3 / 2);
+    std::fill_n(black_nv12.data(), w * h, static_cast<uint8_t>(16));
+    std::fill_n(black_nv12.data() + w * h, w * h / 2, static_cast<uint8_t>(128));
+    ok &= Expect(ConvertSdrNv12ToHdr10P010(
+                     black_nv12.data(), w, black_nv12.data() + w * h, w, w, h,
+                     SdrColor{false, false}, false, p010.data(), w * 2,
+                     p010.data() + w * h, w * 2),
+                 "MED-08: SDR black conversion must succeed");
+    ok &= Expect((p010[0] >> 6) == 64u,
+                 "MED-08: SDR black must map to 0-nit limited 10-bit Y=64");
+  }
+
+  // 3. MED-09: ResetHdrColorToSdr resets BT.2020/PQ/10-bit metadata on fallback.
+  {
+    VideoColorInfo c = VideoColorInfo::Hdr10Default(false);
+    ResetHdrColorToSdr(c);
+    ok &= Expect(!c.IsHdr() && !c.Is10Bit() && !c.IsBt2020() &&
+                     c.matrix == MiniRtcColorMatrixBt601 &&
+                     c.transfer == MiniRtcColorTransferSdr &&
+                     !c.hdr_metadata.valid,
+                 "MED-09: ResetHdrColorToSdr must clear BT.2020, PQ, 10-bit, and HDR metadata");
+
+    VideoColorInfo sdr709{};
+    sdr709.matrix = MiniRtcColorMatrixBt709;
+    sdr709.range = MiniRtcColorRangeFull;
+    ResetHdrColorToSdr(sdr709);
+    ok &= Expect(sdr709.matrix == MiniRtcColorMatrixBt709 &&
+                     sdr709.range == MiniRtcColorRangeFull && !sdr709.IsHdr(),
+                 "MED-09: ResetHdrColorToSdr must preserve existing 8-bit SDR colorimetry");
+  }
+
+  // 4. Android MediaCodec vendor low-latency waterfall & Exynos C2 ranking.
+  {
+    const auto qti_tiers =
+        BuildAndroidDecoderLowLatencyWaterfall("c2.qti.hevc.decoder", true);
+    ok &= Expect(qti_tiers.size() >= 4 &&
+                     qti_tiers[0].enable_standard_low_latency &&
+                     qti_tiers[0].operating_rate == kAndroidHighOperatingRate &&
+                     qti_tiers[0].vendor_keys.size() == 2 &&
+                     std::string(qti_tiers[0].vendor_keys[0].key) ==
+                         "vendor.qti-ext-dec-low-latency.enable" &&
+                     qti_tiers[0].vendor_keys[0].value == 1 &&
+                     std::string(qti_tiers[0].vendor_keys[1].key) ==
+                         "vendor.qti-ext-dec-picture-order.enable" &&
+                     qti_tiers[0].vendor_keys[1].value == 1 &&
+                     qti_tiers[1].operating_rate ==
+                         kAndroidFallbackOperatingRate &&
+                     qti_tiers[2].vendor_keys.empty() &&
+                     qti_tiers[3].operating_rate == 0,
+                 "Android Qualcomm waterfall must include QTI low-latency + picture-order keys and 32767->120->omit fallback");
+
+    const auto mtk_tiers =
+        BuildAndroidDecoderLowLatencyWaterfall("c2.mtk.hevc.decoder", false);
+    ok &= Expect(!mtk_tiers.empty() && !mtk_tiers[0].enable_standard_low_latency &&
+                     mtk_tiers[0].operating_rate == kAndroidHighOperatingRate &&
+                     mtk_tiers[0].vendor_keys.size() == 1 &&
+                     std::string(mtk_tiers[0].vendor_keys[0].key) ==
+                         "vdec-lowlatency" &&
+                     mtk_tiers[0].vendor_keys[0].value == 1,
+                 "Android MediaTek waterfall must emit vdec-lowlatency=1");
+
+    const int exynos_c2_score = ComputeAndroidDecoderPriorityScore(
+        "c2.exynos.hevc.decoder", false, false, false);
+    const int exynos_omx_score = ComputeAndroidDecoderPriorityScore(
+        "OMX.Exynos.hevc.dec", false, false, false);
+    ok &= Expect(exynos_c2_score > exynos_omx_score,
+                 "Android Exynos C2 decoder must rank above legacy OMX Exynos");
+
+    const int tenbit_score = ComputeAndroidDecoderPriorityScore(
+        "c2.qti.hevc.decoder", false, true, true);
+    const int eightbit_ll_score = ComputeAndroidDecoderPriorityScore(
+        "c2.qti.hevc.decoder.lowlatency", true, false, true);
+    ok &= Expect(tenbit_score > eightbit_ll_score,
+                 "10-bit HEVC streams must still prioritize 10-bit capable decoders");
+  }
+
+  // 5. MED-20: Force-expired in-flight bytes must NOT reset RttBasedBackoff;
+  //    genuine ACK-drained flights still reset idle backoff normally.
+  {
+    using namespace minirtc::webrtc;
+    SendSideBandwidthEstimation bwe;
+    bwe.SetMinMaxBitrate(DataRate::KilobitsPerSec(300),
+                         DataRate::KilobitsPerSec(20000));
+    bwe.SetSendBitrate(DataRate::KilobitsPerSec(10000), Timestamp::Millis(1000));
+    bwe.UpdatePropagationRtt(Timestamp::Millis(1000), TimeDelta::Millis(10));
+
+    // Simulate sparse 1fps traffic during feedback blackout where ExpireInFlight
+    // cleared prior unacked bytes (prior_in_flight_expired = true).
+    for (int i = 1; i <= 4; ++i) {
+      SentPacket pkt{};
+      pkt.send_time = Timestamp::Millis(1000 + i * 1000);
+      pkt.size = DataSize::Bytes(1200);
+      pkt.data_in_flight = DataSize::Bytes(1200);
+      pkt.prior_in_flight_expired = true;
+      bwe.OnSentPacket(pkt);
+      bwe.UpdateEstimate(pkt.send_time);
+    }
+    ok &= Expect(bwe.target_rate() < DataRate::KilobitsPerSec(10000),
+                 "MED-20: ExpireInFlight-cleared sparse sends must trigger RttBasedBackoff");
+
+    // Contrast: genuine ACK-drained sparse sends (prior_in_flight_expired=false)
+    // must NOT trigger false RttBasedBackoff on an idle desktop.
+    SendSideBandwidthEstimation healthy_bwe;
+    healthy_bwe.SetMinMaxBitrate(DataRate::KilobitsPerSec(300),
+                                 DataRate::KilobitsPerSec(20000));
+    healthy_bwe.SetSendBitrate(DataRate::KilobitsPerSec(10000),
+                               Timestamp::Millis(1000));
+    healthy_bwe.UpdatePropagationRtt(Timestamp::Millis(1000),
+                                     TimeDelta::Millis(10));
+    for (int i = 1; i <= 4; ++i) {
+      SentPacket pkt{};
+      pkt.send_time = Timestamp::Millis(1000 + i * 1000);
+      pkt.size = DataSize::Bytes(1200);
+      pkt.data_in_flight = DataSize::Bytes(1200);
+      pkt.prior_in_flight_expired = false;
+      healthy_bwe.OnSentPacket(pkt);
+      healthy_bwe.UpdateEstimate(pkt.send_time);
+    }
+    ok &= Expect(healthy_bwe.target_rate() == DataRate::KilobitsPerSec(10000),
+                 "MED-20: genuine ACK-drained sparse sends must not false-trigger RttBasedBackoff");
+  }
+
+  // 6. MED-22: RtpSampleTimestampGenerator exposes monotonic 64-bit sample_count
+  //    that advances across silence gaps without 32-bit wraparound.
+  {
+    RtpSampleTimestampGenerator gen(0);
+    const auto s0 = gen.NextTimestamp(480, 1'000'000);
+    const auto s1 = gen.NextTimestamp(480, 1'010'000);
+    const auto s2 = gen.NextTimestamp(480, 1'510'000);  // 500 ms silence gap
+    ok &= Expect(s0.sample_count == 0 && s1.sample_count == 480 &&
+                     s2.sample_count >= 24'000 &&
+                     s2.rtp_timestamp == static_cast<uint32_t>(s2.sample_count),
+                 "MED-22: RtpSampleTimestampGenerator must advance sample_count across silence gaps");
+  }
+
+  // 7. Source contracts for Win<->Win HEVC 4:4:4, H.264 High/CABAC, Android
+  //    direct-Surface/async, and MED-06/07/08/09/10/13/18/19/20/22/23.
+  auto read_text = [](const std::filesystem::path& path) -> std::string {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.good()) return {};
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+  };
+  const auto root = std::filesystem::path(__FILE__).parent_path().parent_path();
+
+  const std::string dec_factory =
+      read_text(root / "src/media/video/decode/video_decoder_factory.cpp");
+  ok &= Expect(
+      dec_factory.find("CheckIsCudaHevc444DecodeSupported()") !=
+              std::string::npos &&
+          dec_factory.find("D3D11VideoDecoder::IsHevc444Supported()") !=
+              std::string::npos,
+      "video_decoder_factory.cpp must probe Windows NVDEC and D3D11VA HEVC 4:4:4");
+
+  const std::string d3d11_dec =
+      read_text(root / "src/media/video/decode/wmf/d3d11_video_decoder.cpp");
+  ok &= Expect(
+      d3d11_dec.find("MiniRtcNativeVideoFrameD3D11Ayuv444") !=
+              std::string::npos &&
+          d3d11_dec.find("MFVideoFormat_AYUV") != std::string::npos &&
+          d3d11_dec.find("chroma_format_idc == 3u") != std::string::npos,
+      "d3d11_video_decoder.cpp must support HEVC 4:4:4 AYUV zero-copy decode");
+
+  const std::string nv_dec =
+      read_text(root / "src/media/video/decode/nvcodec/nvidia_video_decoder.cpp");
+  ok &= Expect(
+      nv_dec.find("cudaVideoSurfaceFormat_YUV444") != std::string::npos &&
+          nv_dec.find("MiniRtcNativeVideoFrameD3D11Ayuv444") !=
+              std::string::npos,
+      "nvidia_video_decoder.cpp must support NVDEC YUV444 -> D3D11 AYUV444");
+
+  const std::string nv_dec_core =
+      read_text(root / "src/media/nvcodec/NvDecoder.cpp");
+  const auto unlock_pos = nv_dec_core.find("void NvDecoder::UnlockFrame(");
+  ok &= Expect(
+      unlock_pos != std::string::npos &&
+          nv_dec_core.find("CUDA_DRVAPI_CALL", unlock_pos) ==
+              std::string::npos &&
+          nv_dec_core.find("cuCtxPopCurrent_ld", unlock_pos) !=
+              std::string::npos &&
+          nv_dec_core.find("pVideoFormat->codec == cudaVideoCodec_AV1") !=
+              std::string::npos,
+      "MED-07 & MED-10: NvDecoder::UnlockFrame must be non-throwing and HandleVideoSequence must include AV1");
+
+  const std::string amf_enc =
+      read_text(root / "src/media/video/encode/amf/amf_video_encoder.cpp");
+  ok &= Expect(
+      amf_enc.find("AMF_VIDEO_ENCODER_PROFILE_HIGH") != std::string::npos &&
+          amf_enc.find("AMF_VIDEO_ENCODER_CABAC_ENABLE") != std::string::npos &&
+          amf_enc.find("AMF_VIDEO_ENCODER_B_PIC_PATTERN, amf_int64(0)") !=
+              std::string::npos &&
+          amf_enc.find("ConvertSdrNv12ToHdr10P010(") != std::string::npos &&
+          amf_enc.find("ResetHdrColorToSdr(") != std::string::npos,
+      "AMF encoder must enable H.264 High+CABAC with 0 B-frames and fix MED-08/MED-09");
+
+  const std::string wmf_enc =
+      read_text(root / "src/media/video/encode/wmf/wmf_video_encoder.cpp");
+  const auto wmf_hdr_pos =
+      wmf_enc.find("bool WmfVideoEncoder::IsVideoHdr10Active() const");
+  const auto wmf_hdr_end = wmf_enc.find("}", wmf_hdr_pos);
+  ok &= Expect(
+      wmf_hdr_pos != std::string::npos && wmf_hdr_end != std::string::npos &&
+          wmf_enc.substr(wmf_hdr_pos, wmf_hdr_end - wmf_hdr_pos)
+                  .find("fallback_") == std::string::npos &&
+          wmf_enc.find("eAVEncH264VProfile_High") != std::string::npos &&
+          wmf_enc.find("CODECAPI_AVEncH264CABACEnable") != std::string::npos &&
+          wmf_enc.find("ConvertSdrNv12ToHdr10P010(") != std::string::npos &&
+          wmf_enc.find("ResetHdrColorToSdr(") != std::string::npos,
+      "WMF encoder must fix MED-06/MED-08/MED-09 and enable H.264 High+CABAC");
+
+  const std::string nv_enc =
+      read_text(root / "src/media/video/encode/nvcodec/nvidia_video_encoder.cpp");
+  const auto av1_resize_pos =
+      nv_enc.find("int NvidiaVideoEncoder::ResetEncodeResolution(");
+  ok &= Expect(
+      av1_resize_pos != std::string::npos &&
+          nv_enc.find("Init(config)", av1_resize_pos) == std::string::npos &&
+          nv_enc.find("ConvertSdrNv12ToHdr10P010(") != std::string::npos &&
+          nv_enc.find("ResetHdrColorToSdr(") != std::string::npos,
+      "NVENC encoder must fix MED-08/MED-09/MED-19");
+
+  const std::string vt_enc = read_text(
+      root / "src/media/video/encode/video_toolbox/video_toolbox_encoder.mm");
+  ok &= Expect(
+      vt_enc.find("CVBufferPropagateAttachments(source, dest)") !=
+              std::string::npos &&
+          vt_enc.find("kCVImageBufferYCbCrMatrix_ITU_R_601_4") !=
+              std::string::npos,
+      "MED-18: VideoToolboxEncoder must propagate attachments and tag CPU NV12 BT.601");
+
+  const std::string web_handler =
+      read_text(root / "src/qos/web/web_media_handler.cpp");
+  ok &= Expect(
+      web_handler.find("effective_queued_bytes") != std::string::npos &&
+          web_handler.find("packets_.front().keyframe") != std::string::npos &&
+          web_handler.find("reports.clear()") == std::string::npos,
+      "MED-13: WebMediaHandler must deduct same-SSRC backlog, pass packet.keyframe, and evict oldest SR");
+
+  const std::string dc_transport =
+      read_text(root / "src/transport/datachannel_transport.cpp");
+  ok &= Expect(
+      dc_transport.find("audio_timestamp_generator_.NextTimestamp") !=
+          std::string::npos,
+      "MED-22: DataChannelTransport::SendAudioFrame must use RtpSampleTimestampGenerator");
+
+  const std::string minirtc_conn =
+      read_text(root / "src/pc/minirtc_connection.cpp");
+  const std::string peer_conn =
+      read_text(root / "src/pc/peer_connection.cpp");
+  ok &= Expect(
+      minirtc_conn.find("return transport->SendAudioFrame(") !=
+              std::string::npos &&
+          peer_conn.find("return it->second->SendAudioFrame(") !=
+              std::string::npos,
+      "MED-23: MiniRtcConnection and PeerConnection must propagate SendAudioFrame errors");
+
+  const std::string android_mc =
+      read_text(root / "src/media/mediacodec/android_media_codec.cpp");
+  ok &= Expect(
+      android_mc.find("AMediaCodec_setAsyncNotifyCallback") !=
+              std::string::npos &&
+          android_mc.find("BuildAndroidDecoderLowLatencyWaterfall(") !=
+              std::string::npos &&
+          android_mc.find("AcquireBoundOutputWindowLocked()") !=
+              std::string::npos,
+      "AndroidMediaCodec must use vendor waterfall, direct Surface bind, and async notify callback");
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -2885,6 +3274,7 @@ int main() {
   ok &= TestNvencColorimetryStabilityAndVideoToolboxContracts();
   ok &= TestMed01PacingZeroRateGuardAndMed12ProbeAbortRecovery();
   ok &= TestMed05Hevc10BitSpsAndCoreContracts();
+  ok &= TestWave2Hevc444HdrAndroidAndMedFixes();
   if (ok) {
     std::cout << "ALL qos_low_latency_test checks passed.\n";
   }

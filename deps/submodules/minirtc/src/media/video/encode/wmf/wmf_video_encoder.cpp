@@ -207,6 +207,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     buffer_initialization_write_attempted_ = false;
     buffer_control_requested_ = false;
     force_idr_ = true;
+    hw_hdr_10bit_ = false;
+    SyncPublishedHdr10State();
     sample_clock_.Reset();
   }
 
@@ -229,6 +231,12 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     }
   }
 
+  void SyncPublishedHdr10State() {
+    const bool active =
+        fallback_ ? fallback_->IsVideoHdr10Active() : hw_hdr_10bit_;
+    active_hdr_10bit_.store(active, std::memory_order_release);
+  }
+
   bool UsingCpuAmf() const { return cpu_amf_limits_.load().max_width > 0; }
 
   bool TryCpuAmf(int width, int height) {
@@ -238,6 +246,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       config_.init_height = height;
       fallback_ = CreateAmfVideoEncoder(clock_, codec_, nullptr, config_);
       if (fallback_) {
+        hw_hdr_10bit_ = false;
+        SyncPublishedHdr10State();
         UpdateAdmissionRatePreference();
         fallback_->SetInputFrameRate(input_frame_rate_);
         const auto caps = fallback_->GetEncoderResolutionLimits();
@@ -254,6 +264,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
   bool StartSoftwareFallback(int width, int height) {
     cpu_amf_limits_.store({0, 0});
     fallback_.reset();
+    hw_hdr_10bit_ = false;
+    SyncPublishedHdr10State();
     UpdateAdmissionRatePreference();
     config_.init_width = width;
     config_.init_height = height;
@@ -267,6 +279,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     if (codec_ == VideoCodecType::H264) software->SetTargetFrameRate(input_frame_rate_);
     using_svt_ = codec_ == VideoCodecType::AV1;
     fallback_ = std::move(software);
+    SyncPublishedHdr10State();
     UpdateAdmissionRatePreference();
     LOG_INFO("Using {} for CPU input", fallback_->GetEncoderName());
     // Keep the new backend if this frame needs scaling. The next frame will
@@ -543,6 +556,12 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     low_latency.boolVal = VARIANT_TRUE;
     api_->SetValue(&CODECAPI_AVLowLatencyMode, &low_latency);
     SetUint(api_.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+    if (codec_ == VideoCodecType::H264) {
+      VARIANT cabac{};
+      cabac.vt = VT_BOOL;
+      cabac.boolVal = VARIANT_TRUE;
+      api_->SetValue(&CODECAPI_AVEncH264CABACEnable, &cabac);
+    }
     SetUint(api_.Get(), CODECAPI_AVEncMPVGOPSize, config_.key_frame_interval);
     ULONG quality_vs_speed = 0;
     if (applied_tuning && quick_sync_desktop_) {
@@ -591,8 +610,9 @@ class WmfVideoEncoder::Impl : public WmfTransform {
                     wmf::VideoSubtype(codec_));
     output->SetUINT32(MF_MT_AVG_BITRATE, config_.init_bitrate);
     output->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    // AVC Baseline also forbids B pictures if the driver ignores the
-    // B-picture property. HEVC Main10 / AV1 Main 10-bit are used when HDR10 is active.
+    // Prefer H.264 High/Main Profile + CABAC with 0 B-frames for 10-15% better
+    // compression efficiency while keeping zero-reorder low latency.
+    // HEVC Main10 / AV1 Main 10-bit are used when HDR10 is active.
     const bool use_10bit =
         config_.video_hdr_10bit && !hdr_10bit_disabled_ &&
         (codec_ == VideoCodecType::H265 || codec_ == VideoCodecType::AV1);
@@ -606,7 +626,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
             : (codec_ == VideoCodecType::H265
                    ? (use_10bit ? UINT32(eAVEncH265VProfile_Main_420_10)
                                 : UINT32(eAVEncH265VProfile_Main_420_8))
-                   : UINT32(eAVEncH264VProfile_Base));
+                   : UINT32(eAVEncH264VProfile_High));
     output->SetUINT32(MF_MT_MPEG2_PROFILE, profile);
     if (codec_ == VideoCodecType::AV1 && config_.av1_level.number)
       output->SetUINT32(MF_MT_MPEG2_LEVEL, config_.av1_level.Index());
@@ -660,17 +680,38 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       type->DeleteItem(MF_MT_VIDEO_PRIMARIES);
       type->DeleteItem(MF_MT_TRANSFER_FUNCTION);
     };
-    set_active_color(output.Get());
-    hr = encoder_->SetOutputType(output_id_, output.Get(), 0);
-    if (FAILED(hr)) {
-      clear_primaries_and_transfer(output.Get());
-      hr = encoder_->SetOutputType(output_id_, output.Get(), 0);
-    }
-    if (FAILED(hr)) {
-      clear_all_color(output.Get());
-      hr = encoder_->SetOutputType(output_id_, output.Get(), 0);
+    const auto try_set_output_type = [&]() -> HRESULT {
+      set_active_color(output.Get());
+      HRESULT set_hr = encoder_->SetOutputType(output_id_, output.Get(), 0);
+      if (FAILED(set_hr)) {
+        clear_primaries_and_transfer(output.Get());
+        set_hr = encoder_->SetOutputType(output_id_, output.Get(), 0);
+      }
+      if (FAILED(set_hr)) {
+        clear_all_color(output.Get());
+        set_hr = encoder_->SetOutputType(output_id_, output.Get(), 0);
+      }
+      return set_hr;
+    };
+    hr = try_set_output_type();
+    if (FAILED(hr) && codec_ == VideoCodecType::H264) {
+      output->SetUINT32(MF_MT_MPEG2_PROFILE, UINT32(eAVEncH264VProfile_Main));
+      hr = try_set_output_type();
+      if (FAILED(hr)) {
+        output->SetUINT32(MF_MT_MPEG2_PROFILE, UINT32(eAVEncH264VProfile_Base));
+        hr = try_set_output_type();
+      }
     }
     if (FAILED(hr)) return hr;
+    // Re-assert zero B-frames after output type negotiation so High/Main
+    // drivers never enable B-picture reordering.
+    SetUint(api_.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+    if (codec_ == VideoCodecType::H264) {
+      VARIANT cabac{};
+      cabac.vt = VT_BOOL;
+      cabac.boolVal = VARIANT_TRUE;
+      api_->SetValue(&CODECAPI_AVEncH264CABACEnable, &cabac);
+    }
     hr = MFCreateMediaType(&input);
     if (FAILED(hr)) return hr;
     output->CopyAllItems(input.Get());
@@ -692,7 +733,8 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       hr = encoder_->SetInputType(input_id_, input.Get(), 0);
     }
     if (FAILED(hr)) return hr;
-    active_hdr_10bit_.store(use_10bit, std::memory_order_release);
+    hw_hdr_10bit_ = use_10bit;
+    SyncPublishedHdr10State();
     // Capability probes only verify MFT activation and media-type negotiation;
     // never start streaming so hardware drivers (e.g. AMD VCN) do not keep an
     // active codec context alive when zero frames are submitted.
@@ -905,7 +947,9 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       }
       if (probe_only) return MF_E_TOPO_CODEC_NOT_FOUND;
       hdr_10bit_disabled_ = true;
-      active_hdr_10bit_.store(false, std::memory_order_release);
+      hw_hdr_10bit_ = false;
+      ResetHdrColorToSdr(active_color_);
+      SyncPublishedHdr10State();
       LOG_WARN("WMF {} has no P010 10-bit hardware MFT; falling back to 8-bit NV12",
                CodecName());
       hr = EnumerateEncoders(codec_, &activations, &count,
@@ -934,7 +978,9 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     }
     if (try_p010 && !probe_only) {
       hdr_10bit_disabled_ = true;
-      active_hdr_10bit_.store(false, std::memory_order_release);
+      hw_hdr_10bit_ = false;
+      ResetHdrColorToSdr(active_color_);
+      SyncPublishedHdr10State();
       LOG_WARN("WMF {} P010 10-bit MFT rejected configuration; falling back to 8-bit NV12",
                CodecName());
       return Initialize(false);
@@ -1181,11 +1227,19 @@ class WmfVideoEncoder::Impl : public WmfTransform {
       if (FAILED(hr)) return hr;
     } else {
       if (is_p010) {
-        const size_t samples = static_cast<size_t>(raw.Width()) * raw.Height() * 3u / 2u;
+        const size_t y_samples = static_cast<size_t>(raw.Width()) * raw.Height();
+        const size_t samples = y_samples * 3u / 2u;
         p010_scratch_.resize(samples);
         const uint8_t* src = raw.Buffer();
-        for (size_t i = 0; i < samples; ++i) {
-          p010_scratch_[i] = static_cast<uint16_t>(static_cast<uint16_t>(src[i]) << 8);
+        const SdrColor src_sdr = GetNativeVideoFrameColor(raw.NativeFrame());
+        if (!ConvertSdrNv12ToHdr10P010(
+                src, raw.Width(), src + y_samples, raw.Width(),
+                static_cast<int>(raw.Width()), static_cast<int>(raw.Height()),
+                src_sdr, active_color_.IsFullRange(), p010_scratch_.data(),
+                static_cast<size_t>(raw.Width()) * 2u,
+                p010_scratch_.data() + y_samples,
+                static_cast<size_t>(raw.Width()) * 2u)) {
+          return E_FAIL;
         }
         if (target_desc.Width != raw.Width() || target_desc.Height != raw.Height()) {
           return wmf::CreateSample(reinterpret_cast<const uint8_t*>(p010_scratch_.data()),
@@ -1682,15 +1736,24 @@ class WmfVideoEncoder::Impl : public WmfTransform {
     HRESULT hr = S_OK;
     if (capture_device_) {
       hr = CreateSurfaceSample(raw, timing.time_100ns, timing.duration_100ns, input);
-    } else if (active_hdr_10bit_.load(std::memory_order_acquire)) {
+    } else if (hw_hdr_10bit_) {
+      const size_t y_samples = static_cast<size_t>(raw.Width()) * raw.Height();
       p010_scratch_.resize(input_size);
       const uint8_t* src = raw.Buffer();
-      for (size_t i = 0; i < input_size; ++i) {
-        p010_scratch_[i] = static_cast<uint16_t>(static_cast<uint16_t>(src[i]) << 8);
+      const SdrColor src_sdr = GetNativeVideoFrameColor(raw.NativeFrame());
+      if (!ConvertSdrNv12ToHdr10P010(
+              src, raw.Width(), src + y_samples, raw.Width(),
+              static_cast<int>(raw.Width()), static_cast<int>(raw.Height()),
+              src_sdr, active_color_.IsFullRange(), p010_scratch_.data(),
+              static_cast<size_t>(raw.Width()) * 2u,
+              p010_scratch_.data() + y_samples,
+              static_cast<size_t>(raw.Width()) * 2u)) {
+        hr = E_FAIL;
+      } else {
+        hr = wmf::CreateSample(reinterpret_cast<const uint8_t*>(p010_scratch_.data()),
+                               input_size * 2u, timing.time_100ns, timing.duration_100ns,
+                               input);
       }
-      hr = wmf::CreateSample(reinterpret_cast<const uint8_t*>(p010_scratch_.data()),
-                             input_size * 2u, timing.time_100ns, timing.duration_100ns,
-                             input);
     } else {
       hr = wmf::CreateSample(raw.Buffer(), input_size, timing.time_100ns,
                              timing.duration_100ns, input);
@@ -1884,6 +1947,7 @@ class WmfVideoEncoder::Impl : public WmfTransform {
   int opening_bitrate_ = 0;
   bool force_idr_ = true, reconfigure_ = false;
   VideoColorInfo active_color_{};
+  bool hw_hdr_10bit_ = false;
   std::atomic<bool> active_hdr_10bit_{false};
   bool hdr_10bit_disabled_ = false;
   std::vector<uint16_t> p010_scratch_;
@@ -1914,7 +1978,6 @@ bool WmfVideoEncoder::SupportsNativeFrameInput(MiniRtcNativeVideoFrameType type)
 }
 
 bool WmfVideoEncoder::IsVideoHdr10Active() const {
-  if (impl_->fallback_) return impl_->fallback_->IsVideoHdr10Active();
   return impl_->active_hdr_10bit_.load(std::memory_order_acquire);
 }
 
@@ -1967,7 +2030,8 @@ bool WmfVideoEncoder::ProbeSupport(bool hdr_10bit) {
     impl_->UpdateAdmissionRatePreference();
     impl_->initialized_ = false;
     impl_->active_color_ = {};
-    impl_->active_hdr_10bit_.store(false, std::memory_order_release);
+    impl_->hw_hdr_10bit_ = false;
+    impl_->SyncPublishedHdr10State();
     impl_->hdr_10bit_disabled_ = false;
     impl_->failed_amd_pairs_.clear();
     impl_->use_driver_buffer_ = false;
@@ -2008,7 +2072,8 @@ int WmfVideoEncoder::Init(const MediaCodecConfig& config, bool allow_cpu_amf) {
     impl_->UpdateAdmissionRatePreference();
     impl_->initialized_ = false;
     impl_->active_color_ = {};
-    impl_->active_hdr_10bit_.store(false, std::memory_order_release);
+    impl_->hw_hdr_10bit_ = false;
+    impl_->SyncPublishedHdr10State();
     impl_->hdr_10bit_disabled_ = false;
     impl_->failed_amd_pairs_.clear();
     impl_->use_driver_buffer_ = false;
@@ -2112,11 +2177,14 @@ int WmfVideoEncoder::Encode(const RawFrame& raw,
       return 0;
     };
     const int result = impl_->fallback_->Encode(raw, collect);
+    impl_->SyncPublishedHdr10State();
     if (result == 0 || !impl_->UsingCpuAmf()) return result;
     LOG_WARN("AMD AMF encoding failed; retrying the current frame with software {}", impl_->CodecName());
     frames.clear();
     if (!impl_->StartSoftwareFallback(raw.Width(), raw.Height())) return -1;
-    return impl_->fallback_->Encode(raw, collect);
+    const int sw_result = impl_->fallback_->Encode(raw, collect);
+    impl_->SyncPublishedHdr10State();
+    return sw_result;
   });
   for (const auto& frame : frames)
     if (callback) callback(frame);

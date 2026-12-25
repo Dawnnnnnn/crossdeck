@@ -109,7 +109,7 @@ const AmfCodec& CodecProperties(VideoCodecType codec) {
       AMF_VIDEO_ENCODER_FRAMERATE,
       AMF_VIDEO_ENCODER_FRAMESIZE, AMF_VIDEO_ENCODER_INPUT_COLOR_PROFILE,
       AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE,
-      AMF_VIDEO_ENCODER_IDR_PERIOD, AMF_VIDEO_ENCODER_PROFILE, AMF_VIDEO_ENCODER_PROFILE_CONSTRAINED_BASELINE,
+      AMF_VIDEO_ENCODER_IDR_PERIOD, AMF_VIDEO_ENCODER_PROFILE, AMF_VIDEO_ENCODER_PROFILE_HIGH,
       AMF_VIDEO_ENCODER_FORCE_PICTURE_TYPE, AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR,
       AMF_VIDEO_ENCODER_INSERT_SPS, AMF_VIDEO_ENCODER_QUERY_TIMEOUT,
       AMF_VIDEO_ENCODER_FILLER_DATA_ENABLE};
@@ -149,14 +149,18 @@ const AmfCodec& CodecProperties(VideoCodecType codec) {
   return codec == VideoCodecType::H265 ? hevc : avc;
 }
 
-// RFC 6184, Table 5. Constrained Baseline has three equivalent SPS encodings.
-bool IsConstrainedBaselineSps(const uint8_t* nalu, size_t size) {
+// Accept standard H.264 profiles (Baseline, Constrained Baseline, Main, High,
+// Extended) emitted by AMF when CABAC/High or Main/Baseline fallback is active.
+bool IsSupportedAvcSpsProfile(const uint8_t* nalu, size_t size) {
   if (size < 4) return false;  // NAL header, profile_idc, constraint flags, level_idc.
   switch (nalu[1]) {
-    case 0x42: return (nalu[2] & 0x4f) == 0x40;
-    case 0x4d: return (nalu[2] & 0x8f) == 0x80;
-    case 0x58: return (nalu[2] & 0xcf) == 0xc0;
-    default: return false;
+    case 0x42:  // Baseline / Constrained Baseline
+    case 0x4d:  // Main
+    case 0x58:  // Extended
+    case 0x64:  // High
+      return true;
+    default:
+      return false;
   }
 }
 
@@ -776,7 +780,15 @@ class AmfVideoEncoder final : public MediaCodec {
         (use_10bit && codec_ == VideoCodecType::H265)
             ? amf_int64(AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10)
             : properties_.profile_value;
-    if (!SetProperty(component, properties_.profile, selected_profile) ||
+    bool profile_set = SetProperty(component, properties_.profile, selected_profile);
+    if (!profile_set && codec_ == VideoCodecType::H264) {
+      profile_set =
+          SetProperty(component, properties_.profile,
+                      amf_int64(AMF_VIDEO_ENCODER_PROFILE_MAIN)) ||
+          SetProperty(component, properties_.profile,
+                      amf_int64(AMF_VIDEO_ENCODER_PROFILE_CONSTRAINED_BASELINE));
+    }
+    if (!profile_set ||
         !SetProperty(component, properties_.rate_control, properties_.cbr) ||
         !SetProperty(component, properties_.bitrate, amf_int64(bitrate)) ||
         !SetProperty(component, properties_.frame_rate, AMFConstructRate(fps, 1)) ||
@@ -910,9 +922,16 @@ class AmfVideoEncoder final : public MediaCodec {
           AMF_VIDEO_ENCODER_AV1_OUTPUT_TRANSFER_CHARACTERISTIC, amf_transfer);
 #endif
     }
-    if (codec_ == VideoCodecType::H264 &&
-        !SetProperty(component, AMF_VIDEO_ENCODER_B_PIC_PATTERN, amf_int64(0)))
-      return false;
+    if (codec_ == VideoCodecType::H264) {
+      if (!SetProperty(component, AMF_VIDEO_ENCODER_B_PIC_PATTERN, amf_int64(0)))
+        return false;
+#ifdef AMF_VIDEO_ENCODER_CABAC_ENABLE
+      // Enable CABAC entropy coding for High/Main profile (~10-15% bitrate
+      // efficiency gain) while keeping zero B-frames and low-latency zero-reorder.
+      component->SetProperty(AMF_VIDEO_ENCODER_CABAC_ENABLE,
+                             amf_int64(AMF_VIDEO_ENCODER_CABAC));
+#endif
+    }
     if (codec_ == VideoCodecType::AV1) {
       // The default requires 64x16 alignment, which excludes 1920x1080.
       if (!SetProperty(component, AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE,
@@ -1094,6 +1113,7 @@ class AmfVideoEncoder final : public MediaCodec {
     if (config_.video_hdr_10bit && !hdr_10bit_disabled_) {
       hdr_10bit_disabled_ = true;
       active_hdr_10bit_.store(false, std::memory_order_release);
+      ResetHdrColorToSdr(active_color_);
       LOG_WARN("{} 10-bit HDR P010 init failed; falling back to 8-bit NV12",
                properties_.name);
       if (native_frame &&
@@ -1308,19 +1328,16 @@ class AmfVideoEncoder final : public MediaCodec {
 
     const auto* source_uv = pixels + static_cast<size_t>(width) * height;
     if (is_p010) {
-      for (int row = 0; row < height; ++row) {
-        const uint8_t* src_row = pixels + static_cast<size_t>(row) * width;
-        auto* dst_row = reinterpret_cast<uint16_t*>(y_pixels + static_cast<size_t>(row) * y->GetHPitch());
-        for (int col = 0; col < width; ++col) {
-          dst_row[col] = static_cast<uint16_t>(static_cast<uint16_t>(src_row[col]) << 8);
-        }
-      }
-      for (int row = 0; row < height / 2; ++row) {
-        const uint8_t* src_row = source_uv + static_cast<size_t>(row) * width;
-        auto* dst_row = reinterpret_cast<uint16_t*>(uv_pixels + static_cast<size_t>(row) * uv->GetHPitch());
-        for (int col = 0; col < width; ++col) {
-          dst_row[col] = static_cast<uint16_t>(static_cast<uint16_t>(src_row[col]) << 8);
-        }
+      const SdrColor src_sdr = GetNativeVideoFrameColor(raw.NativeFrame());
+      if (!ConvertSdrNv12ToHdr10P010(
+              pixels, static_cast<size_t>(width), source_uv,
+              static_cast<size_t>(width), width, height, src_sdr,
+              active_color_.IsFullRange(),
+              reinterpret_cast<uint16_t*>(y_pixels),
+              static_cast<size_t>(y->GetHPitch()),
+              reinterpret_cast<uint16_t*>(uv_pixels),
+              static_cast<size_t>(uv->GetHPitch()))) {
+        return false;
       }
       return surface->Convert(amf::AMF_MEMORY_DX11) == AMF_OK &&
              SUCCEEDED(device_->GetDeviceRemovedReason());
@@ -1351,7 +1368,8 @@ class AmfVideoEncoder final : public MediaCodec {
     const auto nalus = wmf::AnnexBNalus(bytes, size, hevc);
     bool sps = false, pps = false, vps = !hevc, picture = false;
     for (const auto& nalu : nalus) {
-      if (!hevc && nalu.type == 7 && !IsConstrainedBaselineSps(bytes + nalu.offset, nalu.size))
+      if (!hevc && nalu.type == 7 &&
+          !IsSupportedAvcSpsProfile(bytes + nalu.offset, nalu.size))
         return false;
       key |= nalu.IsKeySlice(hevc);
       picture |= hevc ? nalu.type <= 31 : (nalu.type == 1 || nalu.type == 5);

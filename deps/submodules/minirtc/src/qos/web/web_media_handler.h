@@ -79,6 +79,7 @@ class WebMediaHandler final : public ::rtc::MediaHandler {
     int64_t enqueued_ms;
     int64_t deadline_ms;
     bool repair = false;
+    bool keyframe = false;
   };
   struct CachedPacket {
     Packet packet;
