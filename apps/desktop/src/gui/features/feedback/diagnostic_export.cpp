@@ -998,6 +998,12 @@ bool IsPathUserTerminator(unsigned char ch) noexcept {
          ch == '}' || ch == '>' || ch == ':';
 }
 
+bool IsWindowsPathUserTerminator(unsigned char ch) noexcept {
+  return ch < 0x20 || ch == 0x7f || ch == '/' || ch == '\\' || ch == '"' ||
+         ch == '\'' || ch == ',' || ch == ';' || ch == ')' || ch == ']' ||
+         ch == '}' || ch == '>' || ch == ':';
+}
+
 bool IsPublicWindowsProfileName(std::string_view name) noexcept {
   return EqualsIgnoreCase(name, "Public") ||
          EqualsIgnoreCase(name, "Default") ||
@@ -1016,6 +1022,7 @@ bool TryRedactHomePathAt(std::string_view input, size_t pos, std::string& out,
   };
 
   size_t prefix_len = 0;
+  bool is_windows_path = false;
   // POSIX: /home/<user> or /Users/<user>
   if (input[pos] == '/' && prev_boundary_ok(pos)) {
     if (pos + 6 < input.size() &&
@@ -1042,24 +1049,363 @@ bool TryRedactHomePathAt(std::string_view input, size_t pos, std::string& out,
           ++p;
           if (sep2 == '\\' && p < input.size() && input[p] == '\\') ++p;
           prefix_len = p - pos;
+          is_windows_path = true;
         }
       }
     }
   }
 
   if (prefix_len == 0) return false;
-  size_t user_end = pos + prefix_len;
-  while (user_end < input.size() &&
-         !IsPathUserTerminator(static_cast<unsigned char>(input[user_end]))) {
-    ++user_end;
+  const size_t user_start = pos + prefix_len;
+  size_t user_end = user_start;
+  if (is_windows_path) {
+    // Allow spaces inside Windows profile folder names until a path separator
+    // ('\' or '/') or hard delimiter is encountered.
+    constexpr size_t kMaxWinProfileLen = 128;
+    while (user_end < input.size() && user_end - user_start < kMaxWinProfileLen &&
+           !IsWindowsPathUserTerminator(static_cast<unsigned char>(input[user_end]))) {
+      ++user_end;
+    }
+    while (user_end > user_start && input[user_end - 1] == ' ') --user_end;
+  } else {
+    while (user_end < input.size() &&
+           !IsPathUserTerminator(static_cast<unsigned char>(input[user_end]))) {
+      ++user_end;
+    }
   }
   const std::string_view username =
-      input.substr(pos + prefix_len, user_end - (pos + prefix_len));
+      input.substr(user_start, user_end - user_start);
   if (username.empty() || IsPublicWindowsProfileName(username)) return false;
 
   out.append(input.substr(pos, prefix_len));
   out.append("<user>");
   consumed = user_end - pos;
+  return true;
+}
+
+bool IsSensitiveKeyName(std::string_view key) noexcept {
+  if (key.empty() || key.size() > 48) return false;
+  static constexpr std::string_view kExactKeys[] = {
+      "password", "passwd", "pwd", "pin", "token", "secret", "bearer",
+      "authorization", "turn_password", "passphrase", "api_key", "apikey",
+      "credential", "credentials"};
+  for (const auto k : kExactKeys) {
+    if (EqualsIgnoreCase(key, k)) return true;
+  }
+  static constexpr std::string_view kSuffixes[] = {
+      "_password", "-password", "_passwd", "-passwd", "_pwd", "-pwd",
+      "_pin", "-pin", "_token", "-token", "_secret", "-secret",
+      "_passphrase", "-passphrase", "_api_key", "-api-key"};
+  for (const auto suffix : kSuffixes) {
+    if (key.size() > suffix.size() &&
+        EqualsIgnoreCase(key.substr(key.size() - suffix.size()), suffix)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsBooleanMetaKeyPrefix(std::string_view key) noexcept {
+  static constexpr std::string_view kPrefixes[] = {
+      "has_", "is_", "use_", "enable_", "allow_", "require_", "need_",
+      "has-", "is-", "use-", "enable-", "allow-", "require-", "need-"};
+  for (const auto p : kPrefixes) {
+    if (key.size() > p.size() && EqualsIgnoreCase(key.substr(0, p.size()), p)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsIdentityKeyName(std::string_view key) noexcept {
+  static constexpr std::string_view kIdKeys[] = {
+      "user_id", "remote_id", "peer_id", "device_id", "client_id"};
+  for (const auto k : kIdKeys) {
+    if (EqualsIgnoreCase(key, k)) return true;
+  }
+  return false;
+}
+
+bool IsUnquotedSecretTerminator(unsigned char ch) noexcept {
+  return ch <= 0x20 || ch == 0x7f || ch == '"' || ch == '\'' || ch == ',' ||
+         ch == ';' || ch == '&' || ch == ')' || ch == ']' || ch == '}' ||
+         ch == '>';
+}
+
+bool IsProxyUserChar(unsigned char ch) noexcept {
+  return IsAsciiAlnum(ch) || ch == '.' || ch == '_' || ch == '-' || ch == '%';
+}
+
+bool IsUrlAuthorityEnd(unsigned char ch) noexcept {
+  return ch <= 0x20 || ch == 0x7f || ch == '/' || ch == '?' || ch == '#' ||
+         ch == '"' || ch == '\'' || ch == ',' || ch == ';' || ch == ')' ||
+         ch == ']' || ch == '}' || ch == '>';
+}
+
+bool LooksLikeHostStart(std::string_view input, size_t host_pos,
+                        bool from_url_scheme) noexcept {
+  if (host_pos >= input.size()) return false;
+  if (input[host_pos] == '[') return true;
+  size_t p = host_pos;
+  bool has_dot = false;
+  while (p < input.size() && p - host_pos < 253) {
+    const unsigned char ch = static_cast<unsigned char>(input[p]);
+    if (IsAsciiAlnum(ch) || ch == '-') {
+      ++p;
+    } else if (ch == '.') {
+      has_dot = true;
+      ++p;
+    } else {
+      break;
+    }
+  }
+  const size_t host_len = p - host_pos;
+  if (host_len == 0) return false;
+  if (from_url_scheme) return true;
+  const std::string_view host = input.substr(host_pos, host_len);
+  const bool has_port = p + 1 < input.size() && input[p] == ':' &&
+                        IsAsciiDigit(static_cast<unsigned char>(input[p + 1]));
+  return has_dot || has_port || EqualsIgnoreCase(host, "localhost");
+}
+
+bool TryRedactUserPassAtHostAt(std::string_view input, size_t pos,
+                               std::string& out, size_t& consumed) {
+  const bool from_url_scheme =
+      pos >= 3 && input.substr(pos - 3, 3) == "://";
+  if (!from_url_scheme && pos > 0) {
+    const unsigned char prev = static_cast<unsigned char>(input[pos - 1]);
+    if (IsAsciiAlnum(prev) || prev == ':' || prev == '@' || prev == '_' ||
+        prev == '.' || prev == '-') {
+      return false;
+    }
+  }
+  if (!IsProxyUserChar(static_cast<unsigned char>(input[pos]))) return false;
+  size_t p = pos;
+  while (p < input.size() && p - pos < 64 &&
+         IsProxyUserChar(static_cast<unsigned char>(input[p]))) {
+    ++p;
+  }
+  if (p == pos || p >= input.size() || input[p] != ':') return false;
+  const size_t pass_start = p + 1;
+  size_t scan = pass_start;
+  size_t last_at = std::string_view::npos;
+  while (scan < input.size() && scan - pass_start < 160 &&
+         !IsUrlAuthorityEnd(static_cast<unsigned char>(input[scan]))) {
+    if (input[scan] == '@') {
+      last_at = scan;
+      if (!from_url_scheme) break;
+    }
+    ++scan;
+  }
+  if (last_at == std::string_view::npos || last_at == pass_start) return false;
+  const std::string_view pass = input.substr(pass_start, last_at - pass_start);
+  if (pass == "<redacted>") return false;
+  if (!LooksLikeHostStart(input, last_at + 1, from_url_scheme)) return false;
+
+  out.append("<redacted>:<redacted>@");
+  consumed = (last_at + 1) - pos;
+  return true;
+}
+
+bool TryRedactCredentialKvAt(std::string_view input, size_t pos,
+                             std::string& out, size_t& consumed) {
+  const unsigned char first = static_cast<unsigned char>(input[pos]);
+  if (!IsAsciiAlpha(first)) return false;
+  if (pos > 0) {
+    const unsigned char prev = static_cast<unsigned char>(input[pos - 1]);
+    if (IsAsciiAlnum(prev) || prev == '_') return false;
+    // Allow "--password=..." while refusing mid-token matches like "my-token".
+    if (prev == '-' && pos >= 2 &&
+        IsAsciiAlnum(static_cast<unsigned char>(input[pos - 2]))) {
+      return false;
+    }
+  }
+
+  size_t key_end = pos;
+  while (key_end < input.size() && key_end - pos < 48) {
+    const unsigned char ch = static_cast<unsigned char>(input[key_end]);
+    if (IsAsciiAlnum(ch) || ch == '_' || ch == '-') ++key_end;
+    else break;
+  }
+  const std::string_view key = input.substr(pos, key_end - pos);
+
+  // Standalone "Bearer <token>" (e.g. HTTP headers or SDK logs).
+  if (EqualsIgnoreCase(key, "bearer")) {
+    size_t p = key_end;
+    if (p < input.size() && (input[p] == ' ' || input[p] == '\t')) {
+      while (p < input.size() && (input[p] == ' ' || input[p] == '\t')) ++p;
+      const size_t val_start = p;
+      while (p < input.size() &&
+             !IsUnquotedSecretTerminator(static_cast<unsigned char>(input[p]))) {
+        ++p;
+      }
+      const std::string_view tok = input.substr(val_start, p - val_start);
+      if (!tok.empty() && !tok.starts_with("<redacted")) {
+        out.append(input.substr(pos, val_start - pos));
+        out.append("<redacted>");
+        consumed = p - pos;
+        return true;
+      }
+    }
+  }
+
+  const bool is_sensitive = IsSensitiveKeyName(key);
+  const bool is_identity = !is_sensitive && IsIdentityKeyName(key);
+  if (!is_sensitive && !is_identity) return false;
+
+  size_t p = key_end;
+  // Optional closing quote around JSON / escaped-JSON key name.
+  if (p + 1 < input.size() && input[p] == '\\' && input[p + 1] == '"') {
+    p += 2;
+  } else if (p < input.size() && (input[p] == '"' || input[p] == '\'')) {
+    ++p;
+  }
+  while (p < input.size() && (input[p] == ' ' || input[p] == '\t')) ++p;
+  if (p >= input.size() || (input[p] != '=' && input[p] != ':')) return false;
+  ++p;
+  while (p < input.size() && (input[p] == ' ' || input[p] == '\t')) ++p;
+  if (p >= input.size()) return false;
+
+  // Handle quoted / JSON-escaped-quoted / unquoted values.
+  bool escaped_quote = false;
+  char quote_char = '\0';
+  size_t val_start = p;
+  size_t val_end = p;
+  size_t after_val = p;
+
+  if (p + 1 < input.size() && input[p] == '\\' && input[p + 1] == '"') {
+    escaped_quote = true;
+    val_start = p + 2;
+    size_t scan = val_start;
+    while (scan < input.size()) {
+      if (scan + 1 < input.size() && input[scan] == '\\' &&
+          input[scan + 1] == '"') {
+        break;
+      }
+      if (input[scan] == '\r' || input[scan] == '\n') return false;
+      ++scan;
+    }
+    if (scan + 1 >= input.size()) return false;
+    val_end = scan;
+    after_val = scan + 2;
+  } else if (input[p] == '"' || input[p] == '\'') {
+    quote_char = input[p];
+    val_start = p + 1;
+    size_t scan = val_start;
+    while (scan < input.size() && input[scan] != quote_char) {
+      if (input[scan] == '\\' && scan + 1 < input.size()) {
+        scan += 2;
+        continue;
+      }
+      if (input[scan] == '\r' || input[scan] == '\n') return false;
+      ++scan;
+    }
+    if (scan >= input.size()) return false;
+    val_end = scan;
+    after_val = scan + 1;
+  } else {
+    // Special case: Authorization: Bearer/Basic/Digest/Token <credential>
+    if (EqualsIgnoreCase(key, "authorization")) {
+      static constexpr std::string_view kSchemes[] = {
+          "Bearer ", "Basic ", "Digest ", "Token "};
+      for (const auto scheme : kSchemes) {
+        if (p + scheme.size() < input.size() &&
+            EqualsIgnoreCase(input.substr(p, scheme.size()), scheme)) {
+          size_t tok_start = p + scheme.size();
+          while (tok_start < input.size() &&
+                 (input[tok_start] == ' ' || input[tok_start] == '\t')) {
+            ++tok_start;
+          }
+          size_t tok_end = tok_start;
+          while (tok_end < input.size() &&
+                 !IsUnquotedSecretTerminator(
+                     static_cast<unsigned char>(input[tok_end]))) {
+            ++tok_end;
+          }
+          if (tok_end > tok_start) {
+            out.append(input.substr(pos, tok_start - pos));
+            out.append("<redacted>");
+            consumed = tok_end - pos;
+            return true;
+          }
+        }
+      }
+    }
+    val_start = p;
+    size_t scan = p;
+    while (scan < input.size() &&
+           !IsUnquotedSecretTerminator(static_cast<unsigned char>(input[scan]))) {
+      ++scan;
+    }
+    val_end = scan;
+    after_val = scan;
+  }
+
+  const std::string_view val = input.substr(val_start, val_end - val_start);
+  if (val.empty() || val.starts_with("<redacted")) return false;
+
+  if (is_identity) {
+    const size_t at = val.find('@');
+    if (at == std::string_view::npos || at == 0 || at + 1 >= val.size()) {
+      return false;
+    }
+    if (val.substr(at + 1).starts_with("<redacted")) return false;
+    out.append(input.substr(pos, val_start - pos));
+    out.append(val.substr(0, at + 1));
+    out.append("<redacted>");
+    if (escaped_quote) out.append("\\\"");
+    else if (quote_char != '\0') out.push_back(quote_char);
+    consumed = after_val - pos;
+    return true;
+  }
+
+  if (IsBooleanMetaKeyPrefix(key) &&
+      (EqualsIgnoreCase(val, "true") || EqualsIgnoreCase(val, "false") ||
+       EqualsIgnoreCase(val, "null") || val == "0" || val == "1")) {
+    return false;
+  }
+
+  out.append(input.substr(pos, val_start - pos));
+  out.append("<redacted>");
+  if (escaped_quote) out.append("\\\"");
+  else if (quote_char != '\0') out.push_back(quote_char);
+  consumed = after_val - pos;
+  return true;
+}
+
+bool TryRedactIdPasswordAt(std::string_view input, size_t pos, std::string& out,
+                           size_t& consumed) {
+  if (!IsAsciiDigit(static_cast<unsigned char>(input[pos]))) return false;
+  if (pos > 0) {
+    const unsigned char prev = static_cast<unsigned char>(input[pos - 1]);
+    if (IsAsciiAlnum(prev) || prev == '_' || prev == '-' || prev == '.' ||
+        prev == '@' || prev == ':') {
+      return false;
+    }
+  }
+  size_t p = pos;
+  while (p < input.size() && p - pos < 24 &&
+         IsAsciiDigit(static_cast<unsigned char>(input[p]))) {
+    ++p;
+  }
+  const size_t id_len = p - pos;
+  if (id_len < 6 || id_len > 20 || p >= input.size() || input[p] != '@') {
+    return false;
+  }
+  const size_t pass_start = p + 1;
+  size_t pass_end = pass_start;
+  while (pass_end < input.size() && pass_end - pass_start < 128 &&
+         !IsUnquotedSecretTerminator(static_cast<unsigned char>(input[pass_end])) &&
+         input[pass_end] != '/' && input[pass_end] != '\\') {
+    ++pass_end;
+  }
+  if (pass_end == pass_start) return false;
+  const std::string_view pass = input.substr(pass_start, pass_end - pass_start);
+  if (pass.starts_with("<redacted")) return false;
+
+  out.append(input.substr(pos, id_len + 1));
+  out.append("<redacted>");
+  consumed = pass_end - pos;
   return true;
 }
 
@@ -1210,7 +1556,10 @@ std::string RedactDiagnosticLog(std::string_view input) {
   while (i < input.size()) {
     size_t consumed = 0;
     if (TryRedactHomePathAt(input, i, out, consumed) ||
+        TryRedactUserPassAtHostAt(input, i, out, consumed) ||
+        TryRedactCredentialKvAt(input, i, out, consumed) ||
         TryRedactEmailAt(input, i, out, consumed) ||
+        TryRedactIdPasswordAt(input, i, out, consumed) ||
         TryRedactPublicIpv6At(input, i, out, consumed) ||
         TryRedactPublicIpv4At(input, i, out, consumed)) {
       i += consumed;
@@ -1289,7 +1638,9 @@ void CollectCrashDumps(const DiagnosticLogDirectories& dirs,
       if (ec || fsize == 0) continue;
       const bool is_dmp = base_name.size() > 4 &&
                           base_name.compare(base_name.size() - 4, 4, ".dmp") == 0;
-      const size_t limit = std::min({static_cast<size_t>(fsize), kMaxDumpFileBytes, crash_budget});
+      const uintmax_t max_allowed =
+          static_cast<uintmax_t>((std::min)(kMaxDumpFileBytes, crash_budget));
+      const size_t limit = static_cast<size_t>((std::min<uintmax_t>)(fsize, max_allowed));
       std::string data;
       if (is_dmp) {
         std::ifstream input(dump_path, std::ios::binary);
@@ -1349,9 +1700,10 @@ ExportResult ExportDiagnostics(const DiagnosticLogDirectories& directories,
       "\nProcess bits: " + std::to_string(sizeof(void*) * 8) +
       "\nExported UTC: " + TimeText(now, "%Y-%m-%d %H:%M:%S", true) +
       "\n" + logs.coverage +
-      "Included log contents are redacted by default (public IPv4/IPv6 addresses, email addresses, and home directory usernames).\n"
+      "Included text log contents are redacted by default (public IPv4/IPv6 addresses, email addresses, home directory usernames, and common credentials/tokens).\n"
+      "Warning: Attached binary crash dump (.dmp) files contain raw process memory summaries and are NOT PII-redacted; review or remove them before sharing.\n"
       "Configuration files and screen previews are not included.\n"
-      "Review the logs before sharing. GitHub issue attachments are public.\n";
+      "Review all included files before sharing. GitHub issue attachments are public.\n";
   entries.insert(entries.begin(), {"environment.txt", std::move(info)});
   try {
     private_file::Write(destination, Zip(entries));

@@ -27,6 +27,8 @@ enum class LinuxPrivacyCommand : uint8_t {
   reset_linear_gamma,
   prefer_overlay,
   prefer_display_off,
+  query_overlay,
+  query_display_off,
 };
 
 struct LinuxPrivacyReply {

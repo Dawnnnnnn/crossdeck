@@ -128,10 +128,7 @@ FecSymbols RtpFecSender::AddPacket(const uint8_t* p, size_t size,
     pending_.clear();
   }
   last_packet_ms_ = now_ms;
-  const double max_credit =
-      std::max(4800.0, static_cast<double>(kFecMaxRepairs) *
-                           static_cast<double>(kFecMaxWirePacket + 64));
-  credit_bytes_ = std::min(credit_bytes_ + size * config_.source_ratio, max_credit);
+  credit_bytes_ = std::min(credit_bytes_ + size * config_.source_ratio, 4800.0);
   if (!pending_.empty()) {
     const auto& last = pending_.back();
     if (Read32(last.data() + 8) != Read32(p + 8) ||

@@ -64,8 +64,8 @@ FecDecoder::Result FecDecoder::AddSymbol(size_t id, const uint8_t* data,
     if (s.repairs == 0) {
       s.complete = (s.received == s.k);
     } else {
-      s.complete =
-          rs_simd::Decode(s.k, s.repairs, s.size, s.seen, &s.symbols);
+      s.complete = rs_simd::Decode(s.k, s.repairs, s.size, s.seen, &s.symbols,
+                                   rs_simd::MatrixType::kOpenFecVandermonde);
       if (!s.complete) {
         s.failed = true;
         return Result::kError;

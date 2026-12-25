@@ -10,8 +10,9 @@
 #include "fec_encoder.h"
 
 namespace minirtc {
-// Bounded fast path alias backed by the lock-free SIMD GF(2^8) Cauchy RS
-// engine. Supports up to k <= 128, r <= 64 with zero global locking.
+// Bounded fast path alias backed by the lock-free SIMD GF(2^8) RS engine using
+// the OpenFEC-compatible systematic Vandermonde matrix (100% byte-identical to
+// v1.7.14 rs-v1). Supports up to k <= 128, r <= 64 with zero global locking.
 constexpr size_t kRsSmallMaxSources = 128;
 constexpr size_t kRsSmallMaxRepairs = 64;
 bool SupportsSmallRs(size_t k, size_t r);

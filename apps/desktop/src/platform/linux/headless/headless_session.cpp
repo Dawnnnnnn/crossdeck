@@ -354,17 +354,10 @@ void ConfigureHeadlessWaylandHardware(
   if (!probe.gpu_render_node.empty()) {
     setenv("CROSSDESK_DRM_RENDER_NODE", probe.gpu_render_node.c_str(), 1);
   }
-#if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
-  setenv("CROSSDESK_SCREEN_BACKEND", "wayland", 1);
-#elif defined(CROSSDESK_HAS_DRM) && CROSSDESK_HAS_DRM
-  if (!probe.vkms_card_path.empty()) {
-    setenv("CROSSDESK_SCREEN_BACKEND", "drm", 1);
-  } else {
-    unsetenv("CROSSDESK_SCREEN_BACKEND");
-  }
-#else
+  // Leave CROSSDESK_SCREEN_BACKEND unset so ScreenCapturerLinux keeps its
+  // automatic Wayland -> DRM -> X11 fallback chain instead of locking capture
+  // to a no-fallback backend.
   unsetenv("CROSSDESK_SCREEN_BACKEND");
-#endif
   setenv("CROSSDESK_HEADLESS_ACTIVE", "1", 1);
   setenv("CROSSDESK_HEADLESS_BACKEND_ACTIVE", "wayland-vkms", 1);
 }
@@ -706,6 +699,11 @@ bool TryRunHeadlessWaylandVkms(const Options& options,
       break;
     }
     std::this_thread::sleep_for(50ms);
+  }
+  if (stop_signal) {
+    server.Stop();
+    if (exit_code_out) *exit_code_out = 128 + stop_signal;
+    return true;
   }
   if (!ready) {
     Diagnostic(spdlog::level::warn)

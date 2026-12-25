@@ -346,7 +346,8 @@ bool TryApplyDeltaPatch(const Artifact& artifact, const fs::path& base_package,
     return false;
   };
   if (!artifact.delta) return fail("no signed delta metadata");
-  if (base_package.empty() || !fs::exists(base_package)) {
+  std::error_code exists_ec;
+  if (base_package.empty() || !fs::exists(base_package, exists_ec) || exists_ec) {
     return fail("local base package unavailable");
   }
   delta::DeltaSpec spec;
@@ -394,16 +395,19 @@ bool ResolvePackageWithDeltaFallback(
         patch_artifact.sha256 = artifact.delta->patch_sha256;
         patch_artifact.size = artifact.delta->patch_size;
 
-        const fs::path patch_path = destination.string() + ".cddelta.partial";
+        fs::path delta_partial;
         auto cleanup_patch = [&]() {
+          if (delta_partial.empty()) return;
           std::error_code rm_ec;
-          fs::remove(patch_path, rm_ec);
+          fs::remove(delta_partial, rm_ec);
         };
         try {
-          downloader(patch_artifact, patch_path);
-          VerifyPackage(patch_path, patch_artifact);
+          delta_partial = destination;
+          delta_partial += ".cddelta.partial";
+          downloader(patch_artifact, delta_partial);
+          VerifyPackage(delta_partial, patch_artifact);
           std::string delta_err;
-          if (TryApplyDeltaPatch(artifact, base_package, patch_path, destination, &delta_err)) {
+          if (TryApplyDeltaPatch(artifact, base_package, delta_partial, destination, &delta_err)) {
             cleanup_patch();
             if (fallback_reason) fallback_reason->clear();
             return true;

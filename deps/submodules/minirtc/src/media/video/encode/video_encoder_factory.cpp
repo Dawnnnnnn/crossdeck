@@ -5,6 +5,10 @@
 #include <array>
 #include <mutex>
 #endif
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
+#include <cstdlib>
+#include <cstring>
+#endif
 
 #include "avt/svt_av1_encoder.h"
 #if !defined(MINIRTC_IOS)
@@ -45,6 +49,13 @@
 
 namespace minirtc {
 
+#if MINIRTC_HAS_VAAPI_ENCODER
+static bool IsVaapiOptInEnabled() {
+  const char* env = std::getenv("MINIRTC_ENABLE_VAAPI");
+  return env != nullptr && std::strcmp(env, "1") == 0;
+}
+#endif
+
 VideoEncoderFactory::VideoEncoderFactory() {}
 
 VideoEncoderFactory::~VideoEncoderFactory() {}
@@ -81,7 +92,7 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateVideoEncoder(
       return std::make_unique<NvidiaVideoEncoder>(clock, codec_type);
 #endif
 #if MINIRTC_HAS_VAAPI_ENCODER
-    if (VaapiVideoEncoder::IsSupported(codec_type))
+    if (IsVaapiOptInEnabled() && VaapiVideoEncoder::IsSupported(codec_type))
       return std::make_unique<VaapiVideoEncoder>(clock, codec_type);
 #endif
 #if defined(_WIN32) || defined(_WIN64)
@@ -133,7 +144,8 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateVideoEncoder(
       return std::make_unique<NvidiaVideoEncoder>(clock);
     }
 #endif
-    if (VaapiVideoEncoder::IsSupported(VideoCodecType::H264)) {
+    if (IsVaapiOptInEnabled() &&
+        VaapiVideoEncoder::IsSupported(VideoCodecType::H264)) {
       return std::make_unique<VaapiVideoEncoder>(clock, VideoCodecType::H264);
     }
   }
@@ -179,7 +191,8 @@ std::unique_ptr<MediaCodec> VideoEncoderFactory::CreateInitializedVideoEncoder(
         }
       }
 #endif
-      if (VaapiVideoEncoder::IsSupported(codec_type, config.video_hdr_10bit)) {
+      if (IsVaapiOptInEnabled() &&
+          VaapiVideoEncoder::IsSupported(codec_type, config.video_hdr_10bit)) {
         if (auto encoder = TryInitEncoder(
                 std::make_unique<VaapiVideoEncoder>(clock, codec_type),
                 config)) {
@@ -307,7 +320,8 @@ bool VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
     if (CheckIsCudaEncodeSupported(codec_type)) return true;
 #endif
 #if MINIRTC_HAS_VAAPI_ENCODER
-    if (VaapiVideoEncoder::IsSupported(codec_type)) return true;
+    if (IsVaapiOptInEnabled() && VaapiVideoEncoder::IsSupported(codec_type))
+      return true;
 #endif
 #if defined(__APPLE__) && TARGET_OS_OSX
     return codec_type == VideoCodecType::H265 && VideoToolboxEncoder::IsHardwareHevcSupported();
@@ -329,7 +343,8 @@ bool VideoEncoderFactory::CheckIsHardwareAccelerationSupported(
 #if MINIRTC_HAS_CUDA_ENCODER
   if (CheckIsCudaEncodeSupported()) return true;
 #endif
-  return VaapiVideoEncoder::IsSupported(VideoCodecType::H264);
+  return IsVaapiOptInEnabled() &&
+         VaapiVideoEncoder::IsSupported(VideoCodecType::H264);
 #elif defined(__linux__) && (defined(__x86_64__) || defined(__amd64__)) && \
     USE_CUDA
   return CheckIsCudaEncodeSupported();
@@ -373,7 +388,8 @@ static bool Probe10BitHardwareEncode(VideoCodecType codec_type) {
 #if MINIRTC_HAS_CUDA_ENCODER
   if (CheckIsCuda10BitEncodeSupported(codec_type)) return true;
 #endif
-  return VaapiVideoEncoder::IsSupported(codec_type, true);
+  return IsVaapiOptInEnabled() &&
+         VaapiVideoEncoder::IsSupported(codec_type, true);
 #elif MINIRTC_HAS_CUDA_ENCODER
   return CheckIsCuda10BitEncodeSupported(codec_type);
 #else

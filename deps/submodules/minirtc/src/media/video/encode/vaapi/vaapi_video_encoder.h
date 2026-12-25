@@ -422,8 +422,7 @@ class VaapiVideoEncoder : public MediaCodec {
     if (packed_headers_caps_ != 0) {
       const uint32_t wanted =
           packed_headers_caps_ &
-          (VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE |
-           VA_ENC_PACKED_HEADER_SLICE);
+          (VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE);
       if (wanted != 0) {
         cfg_attribs.push_back({VAConfigAttribEncPackedHeaders, wanted});
       }
@@ -965,7 +964,8 @@ class VaapiVideoEncoder : public MediaCodec {
     last_ref_poc_ = poc_;
     has_ref_surface_ = true;
     frame_num_ = static_cast<uint16_t>((frame_num_ + 1u) & 0xFFu);
-    poc_ = (poc_ + 2) & 0xFF;
+    const int32_t poc_step = (codec_type_ == VideoCodecType::H265) ? 1 : 2;
+    poc_ = (poc_ + poc_step) & 0xFF;
     ++frame_index_;
 
     if (on_encoded_image && !encoded_scratch_.empty()) {

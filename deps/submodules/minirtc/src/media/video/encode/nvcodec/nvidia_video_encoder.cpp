@@ -475,7 +475,9 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
         allow_ltr &&
         (codec_ == VideoCodecType::H264 || codec_ == VideoCodecType::H265) &&
         encoder_->GetCapabilityValue(
-            codec_guid_, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) != 0;
+            codec_guid_, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) != 0 &&
+        encoder_->GetCapabilityValue(
+            codec_guid_, NV_ENC_CAPS_NUM_MAX_LTR_FRAMES) >= 2;
     const bool enable_qp_delta_map = allow_qp_map;
     if (enable_qp_delta_map) {
       encodeConfig.rcParams.qpMapMode = NV_ENC_QP_MAP_DELTA;
@@ -609,14 +611,6 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
         desktop_codec, initial_config_.UseDesktopRealtimeRateControl(),
         allow_aq);
     ReleaseEncoderResources();
-    if (allow_ltr &&
-        (codec_ == VideoCodecType::H264 || codec_ == VideoCodecType::H265)) {
-      LOG_WARN(
-          "NVENC init with LTR/RPI failed (status={}: {}); retrying without LTR",
-          static_cast<int>(exception.getErrorCode()), exception.what());
-      return InitBackend(config, use_directx, allow_444, allow_10bit, allow_aq,
-                         false, allow_qp_map);
-    }
     if (allow_qp_map) {
       LOG_WARN(
           "NVENC init with qpDeltaMap failed (status={}: {}); retrying without "
@@ -624,6 +618,14 @@ int NvidiaVideoEncoder::InitBackend(const MediaCodecConfig& config,
           static_cast<int>(exception.getErrorCode()), exception.what());
       return InitBackend(config, use_directx, allow_444, allow_10bit, allow_aq,
                          allow_ltr, false);
+    }
+    if (allow_ltr &&
+        (codec_ == VideoCodecType::H264 || codec_ == VideoCodecType::H265)) {
+      LOG_WARN(
+          "NVENC init with LTR/RPI failed (status={}: {}); retrying without LTR",
+          static_cast<int>(exception.getErrorCode()), exception.what());
+      return InitBackend(config, use_directx, allow_444, allow_10bit, allow_aq,
+                         false, allow_qp_map);
     }
     if (aq_cfg.retry_without_aq_on_init_error && allow_aq) {
       LOG_WARN(

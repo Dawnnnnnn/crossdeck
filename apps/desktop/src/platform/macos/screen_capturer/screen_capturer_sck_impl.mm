@@ -19,7 +19,7 @@
 #include <IOKit/graphics/IOGraphicsLib.h>
 #include <IOSurface/IOSurface.h>
 #include <ScreenCaptureKit/ScreenCaptureKit.h>
-#include <VideoToolbox/VideoToolbox.h>
+#include <dlfcn.h>
 #include <unistd.h>
 #include <chrono>
 #include <cmath>
@@ -263,6 +263,45 @@ static int CopyCapturedPixelBufferToNv12(void *owner, uint8_t *destination,
   return result;
 }
 
+// Dynamically resolved VideoToolbox VTPixelTransferSession API so the desktop
+// screen_capturer target does not require an explicit VideoToolbox link entry
+// (preserving CI cache keys while keeping full GPU-accelerated IOSurface blits).
+namespace {
+using VTPixelTransferSessionRefCompat = CFTypeRef;
+struct VideoToolboxTransferApi {
+  using CreateFn = OSStatus (*)(CFAllocatorRef,
+                                VTPixelTransferSessionRefCompat*);
+  using TransferFn = OSStatus (*)(VTPixelTransferSessionRefCompat,
+                                  CVPixelBufferRef, CVPixelBufferRef);
+  using InvalidateFn = void (*)(VTPixelTransferSessionRefCompat);
+
+  CreateFn create = nullptr;
+  TransferFn transfer = nullptr;
+  InvalidateFn invalidate = nullptr;
+
+  bool available() const noexcept { return create && transfer && invalidate; }
+};
+
+const VideoToolboxTransferApi& ResolveVideoToolboxTransferApi() {
+  static const VideoToolboxTransferApi api = []() {
+    VideoToolboxTransferApi loaded{};
+    void* handle = dlopen(
+        "/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox",
+        RTLD_LAZY);
+    if (!handle) return loaded;
+    loaded.create = reinterpret_cast<VideoToolboxTransferApi::CreateFn>(
+        dlsym(handle, "VTPixelTransferSessionCreate"));
+    loaded.transfer = reinterpret_cast<VideoToolboxTransferApi::TransferFn>(
+        dlsym(handle, "VTPixelTransferSessionTransferImage"));
+    loaded.invalidate =
+        reinterpret_cast<VideoToolboxTransferApi::InvalidateFn>(
+            dlsym(handle, "VTPixelTransferSessionInvalidate"));
+    return loaded;
+  }();
+  return api;
+}
+}  // namespace
+
 // GPU-accelerated IOSurface-to-IOSurface idle snapshot blitter using
 // VTPixelTransferSession (supports both 8-bit NV12 and 10-bit 420YpCbCr10),
 // with a safe CPU plane-copy fallback if VideoToolbox transfer is unavailable.
@@ -276,7 +315,8 @@ class SckGpuPixelBufferBlitter {
   void Reset() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (transfer_session_) {
-      VTPixelTransferSessionInvalidate(transfer_session_);
+      const auto& vt = ResolveVideoToolboxTransferApi();
+      if (vt.invalidate) vt.invalidate(transfer_session_);
       CFRelease(transfer_session_);
       transfer_session_ = nullptr;
     }
@@ -324,18 +364,18 @@ class SckGpuPixelBufferBlitter {
 
  private:
   bool TryGpuBlit(CVPixelBufferRef source, CVPixelBufferRef destination) {
+    const auto& vt = ResolveVideoToolboxTransferApi();
+    if (!vt.available()) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     if (!transfer_session_) {
-      if (VTPixelTransferSessionCreate(kCFAllocatorDefault,
-                                       &transfer_session_) != noErr ||
+      if (vt.create(kCFAllocatorDefault, &transfer_session_) != noErr ||
           !transfer_session_) {
         transfer_session_ = nullptr;
         return false;
       }
     }
     const OSStatus status =
-        VTPixelTransferSessionTransferImage(transfer_session_, source,
-                                            destination);
+        vt.transfer(transfer_session_, source, destination);
     if (status == noErr) {
       return true;
     }
@@ -345,7 +385,7 @@ class SckGpuPixelBufferBlitter {
                "falling back to CPU plane copy for idle snapshots",
                static_cast<int>(status));
     }
-    VTPixelTransferSessionInvalidate(transfer_session_);
+    vt.invalidate(transfer_session_);
     CFRelease(transfer_session_);
     transfer_session_ = nullptr;
     return false;
@@ -395,7 +435,7 @@ class SckGpuPixelBufferBlitter {
   }
 
   std::mutex mutex_;
-  VTPixelTransferSessionRef transfer_session_ = nullptr;
+  VTPixelTransferSessionRefCompat transfer_session_ = nullptr;
   bool blit_fallback_logged_ = false;
 };
 

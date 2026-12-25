@@ -21370,8 +21370,14 @@ void GuiApplication::ApplyMiniWindowPlatformState(StreamView& view) {
     if (Display* dpy = ui_->x11_focus_display) {
       ::Window target_win = ActiveX11StreamWindow(dpy, native);
       if (!target_win) {
+        ::Window focused = 0;
         int revert = 0;
-        XGetInputFocus(dpy, &target_win, &revert);
+        XGetInputFocus(dpy, &focused, &revert);
+        if (focused && focused != PointerRoot &&
+            X11GetWindowProcessId(dpy, focused) ==
+                static_cast<unsigned long>(getpid())) {
+          target_win = focused;
+        }
       }
       if (target_win && target_win != PointerRoot) {
         const Atom wm_state = XInternAtom(dpy, "_NET_WM_STATE", False);

@@ -637,8 +637,8 @@ class AmfVideoEncoder final : public MediaCodec {
     }
     const bool key_requested = requested_idr || ltr_plan.force_idr;
     if (key_requested && !RequestKeyFrame(surface)) return FailEncoder("keyframe request failed");
-    if (!key_requested && ltr_enabled_.load(std::memory_order_acquire)) {
-      ApplyLtrProperties(surface.GetPtr(), ltr_plan);
+    if (ltr_enabled_.load(std::memory_order_acquire)) {
+      ApplyLtrProperties(surface.GetPtr(), ltr_plan, key_requested);
     }
     if (!key_requested && !pending_dirty_rects_.empty()) {
       ApplyDirtyRectRoi(surface.GetPtr(), width, height);
@@ -1447,12 +1447,13 @@ class AmfVideoEncoder final : public MediaCodec {
            (codec_ != VideoCodecType::H264 || surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_PPS, true) == AMF_OK);
   }
 
-  void ApplyLtrProperties(amf::AMFSurface* surface,
-                          const LtrFramePlan& plan) const {
+  void ApplyLtrProperties(amf::AMFSurface* surface, const LtrFramePlan& plan,
+                          bool key_requested) const {
     if (!surface) return;
+    (void)key_requested;
     if (codec_ == VideoCodecType::H264) {
 #ifdef AMF_VIDEO_ENCODER_FORCE_LTR_REFERENCE_BITFIELD
-      if (plan.use_ltr_recovery) {
+      if (!key_requested && plan.use_ltr_recovery) {
         surface->SetProperty(AMF_VIDEO_ENCODER_FORCE_LTR_REFERENCE_BITFIELD,
                              amf_int64(1LL << plan.ltr_use_slot));
       }
@@ -1465,7 +1466,7 @@ class AmfVideoEncoder final : public MediaCodec {
 #endif
     } else if (codec_ == VideoCodecType::H265) {
 #ifdef AMF_VIDEO_ENCODER_HEVC_FORCE_LTR_REFERENCE_BITFIELD
-      if (plan.use_ltr_recovery) {
+      if (!key_requested && plan.use_ltr_recovery) {
         surface->SetProperty(
             AMF_VIDEO_ENCODER_HEVC_FORCE_LTR_REFERENCE_BITFIELD,
             amf_int64(1LL << plan.ltr_use_slot));

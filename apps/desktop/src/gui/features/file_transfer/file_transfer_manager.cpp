@@ -204,18 +204,147 @@ bool FileTransferManager::ReserveFile(const std::string& remote, uint32_t id,
     if (props) RevokeControllerReceive(remote, id);
     return false;
   }
+  {
+    std::lock_guard lock(reserved_dirs_mutex_);
+    if (reserved_directories_.size() < 8192) {
+      reserved_directories_[{remote, id}] = directory;
+    }
+  }
   return true;
+}
+
+std::filesystem::path FileTransferManager::LookupReservedDirectory(
+    const std::string& remote, uint32_t file_id) {
+  if (remote.empty() || !file_id) return {};
+  std::lock_guard lock(reserved_dirs_mutex_);
+  const auto it = reserved_directories_.find({remote, file_id});
+  return it != reserved_directories_.end() ? it->second : std::filesystem::path{};
+}
+
+void FileTransferManager::ClearReservedDirectory(const std::string& remote,
+                                                 uint32_t file_id) {
+  if (remote.empty() || !file_id) return;
+  std::lock_guard lock(reserved_dirs_mutex_);
+  reserved_directories_.erase({remote, file_id});
+}
+
+void FileTransferManager::ClearReservedDirectories(const std::string& remote) {
+  std::lock_guard lock(reserved_dirs_mutex_);
+  if (remote.empty()) {
+    reserved_directories_.clear();
+  } else {
+    std::erase_if(reserved_directories_,
+                  [&](const auto& entry) { return entry.first.first == remote; });
+  }
+}
+
+FileTransferManager::ResumeProbeResult FileTransferManager::QueryResumeCheckpoint(
+    const std::string& remote, PeerEventHandler* handler, uint32_t file_id,
+    const std::string& file_name, uint64_t file_size) {
+  if (stopping_ || remote.empty() || !handler || !file_id || file_name.empty() ||
+      file_size <= kFileChunkSize || !BrowserConnected(remote)) {
+    return {};
+  }
+  const std::string query_id =
+      "rq-" + std::to_string(next_resume_query_id_.fetch_add(1, std::memory_order_relaxed));
+  auto pending = std::make_shared<PendingResumeQuery>();
+  pending->remote = remote;
+  pending->handler = handler;
+  {
+    std::lock_guard lock(resume_queries_mutex_);
+    if (stopping_ || pending_resume_queries_.size() >= 1024) return {};
+    pending_resume_queries_.emplace(query_id, pending);
+  }
+  const bool sent = SendBrowser(
+      remote,
+      {{"type", "file_browser"},
+       {"version", 1},
+       {"op", "resume_query"},
+       {"id", query_id},
+       {"file_id", file_id},
+       {"file_name", file_name},
+       {"total_size", file_size}},
+      handler);
+  if (!sent) {
+    std::lock_guard lock(resume_queries_mutex_);
+    pending_resume_queries_.erase(query_id);
+    return {};
+  }
+  ResumeProbeResult result;
+  {
+    std::unique_lock lk(pending->mutex);
+    pending->cv.wait_for(lk, std::chrono::milliseconds(250), [&] {
+      return stopping_.load() || pending->done;
+    });
+    if (pending->done) result = pending->result;
+  }
+  {
+    std::lock_guard lock(resume_queries_mutex_);
+    pending_resume_queries_.erase(query_id);
+  }
+  return result;
+}
+
+void FileTransferManager::CompleteResumeQuery(const std::string& query_id,
+                                              const std::string& remote,
+                                              PeerEventHandler* handler,
+                                              uint64_t resume_offset,
+                                              std::string tail_sha256) {
+  std::shared_ptr<PendingResumeQuery> pending;
+  {
+    std::lock_guard lock(resume_queries_mutex_);
+    const auto it = pending_resume_queries_.find(query_id);
+    if (it == pending_resume_queries_.end()) return;
+    if (it->second->remote != remote || it->second->handler != handler) return;
+    pending = it->second;
+  }
+  {
+    std::lock_guard lk(pending->mutex);
+    if (!pending->done) {
+      pending->result.resume_offset = resume_offset;
+      pending->result.tail_sha256 = std::move(tail_sha256);
+      pending->done = true;
+    }
+  }
+  pending->cv.notify_one();
+}
+
+void FileTransferManager::CancelPendingResumeQueries(PeerEventHandler* handler,
+                                                     const std::string& remote) {
+  std::vector<std::shared_ptr<PendingResumeQuery>> cancelled;
+  {
+    std::lock_guard lock(resume_queries_mutex_);
+    for (auto it = pending_resume_queries_.begin(); it != pending_resume_queries_.end();) {
+      const bool match_handler = !handler || it->second->handler == handler;
+      const bool match_remote = remote.empty() || it->second->remote == remote;
+      if (match_handler && match_remote) {
+        cancelled.push_back(it->second);
+        it = pending_resume_queries_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (const auto& q : cancelled) {
+    {
+      std::lock_guard lk(q->mutex);
+      q->done = true;
+    }
+    q->cv.notify_one();
+  }
 }
 
 void FileTransferManager::Shutdown() {
   browser_.Stop();
   ClearControllerReceives();
+  ClearReservedDirectories();
   std::vector<std::future<void>> workers;
   {
     std::lock_guard lock(workers_mutex_);
     stopping_ = true;
     workers.swap(workers_);
   }
+  CancelPendingResumeQueries();
   {
     std::lock_guard lock(incoming_mutex_);
     incoming_.clear();
@@ -282,12 +411,12 @@ bool FileTransferManager::ProcessSelectedFile(const std::string& path,
     info.status = FileTransferState::FileTransferStatus::Queued;
     state.file_transfer_list_.push_back(std::move(info));
   }
-  state.file_transfer_window_visible_ = true;
   {
     std::lock_guard lock(state.file_queue_mutex_);
     state.file_send_queue_.push({file_path, file_label, props ? props->remote_id_ : remote_id, id,
                                 requested_by_peer ? transfer_id : std::string{}});
   }
+  state.file_transfer_window_visible_ = true;
   ProcessQueue(props);
   return true;
 }
@@ -324,30 +453,47 @@ bool FileTransferManager::ResolveFileConflict(const std::string& remote,
     file_transfer::SetDefaultConflictPolicy(choice);
   }
   std::optional<CompletedConflictRecord> completed;
+  std::optional<ActiveConflictRecord> active;
+  std::string matched_remote = remote;
+  uint32_t matched_wire_id = wire_file_id;
   bool found = false;
   {
     std::lock_guard lock(conflict_mutex_);
     for (auto it = pending_conflicts_.begin(); it != pending_conflicts_.end(); ++it) {
       if ((remote.empty() || it->remote_id == remote) &&
           (wire_file_id == 0 || it->wire_file_id == wire_file_id)) {
-        wire_file_id = it->wire_file_id;
+        matched_remote = it->remote_id;
+        matched_wire_id = it->wire_file_id;
         pending_conflicts_.erase(it);
         found = true;
         break;
       }
     }
-    if (const auto done_it = completed_conflicts_.find(wire_file_id);
-        done_it != completed_conflicts_.end()) {
-      completed = done_it->second;
-      completed_conflicts_.erase(done_it);
+    if (!matched_remote.empty() && matched_wire_id != 0) {
+      const ConflictKey key{matched_remote, matched_wire_id};
+      if (const auto done_it = completed_conflicts_.find(key);
+          done_it != completed_conflicts_.end()) {
+        completed = done_it->second;
+        completed_conflicts_.erase(done_it);
+      }
+      if (const auto act_it = active_conflict_existing_.find(key);
+          act_it != active_conflict_existing_.end()) {
+        active = act_it->second;
+        active_conflict_existing_.erase(act_it);
+      }
     }
   }
-  if (!found && !completed) return false;
+  if (!found && !completed && !active) return false;
 
   if (!completed) {
-    // Still transferring: override policy for Publish().
-    file_transfer::SetFileConflictPolicyOverride(wire_file_id, choice);
-    return true;
+    // Still transferring: override policy scoped to this receiver session.
+    if (active && active->session_id != 0) {
+      file_transfer::SetFileConflictPolicyOverride(
+          file_transfer::SessionConflictScope(active->session_id),
+          matched_wire_id, choice);
+      return true;
+    }
+    return found;
   }
 
   // Already published with KeepBoth before the user clicked: apply post-hoc safely.
@@ -401,6 +547,7 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
       }
       ++active_count;
       state.file_sending_ = true;
+      state.file_transfer_window_visible_ = true;
       to_launch.push_back(std::move(file));
     }
     if (active_count == 0) {
@@ -449,6 +596,17 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
           }
         }
         const auto name = file.file_path.filename().u8string();
+        const std::string name_utf8(name.begin(), name.end());
+        ResumeProbeResult resume_probe;
+        if (props && !cancelled && !stopping_ && peer && events && events->IsActive() &&
+            !props->closing_ && !file.remote_id.empty()) {
+          std::error_code sz_ec;
+          const uint64_t disk_size = std::filesystem::file_size(file.file_path, sz_ec);
+          if (!sz_ec && disk_size > kFileChunkSize) {
+            resume_probe = QueryResumeCheckpoint(
+                file.remote_id, events.get(), id, name_utf8, disk_size);
+          }
+        }
         bool started = false;
         {
           std::lock_guard lock(sessions_mutex_);
@@ -457,8 +615,10 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
               (closed->second.count("") || closed->second.count(file.remote_id));
           if (!cancelled && !stopping_ && peer && events && events->IsActive() && !disconnected &&
               (!props || !props->closing_) && !file.remote_id.empty()) {
-            started = session->Start(file.file_path, std::string(name.begin(), name.end()),
-                                     file_transfer::Session::Clock::now(), id);
+            started = session->Start(file.file_path, name_utf8,
+                                     file_transfer::Session::Clock::now(), id,
+                                     resume_probe.resume_offset,
+                                     resume_probe.tail_sha256);
             if (started) senders_.emplace(id, Sender{session, events, file.remote_id});
           }
         }
@@ -537,9 +697,9 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
                 {"status", cancelled || progress.status == file_transfer::Status::Cancelled ? "cancelled" : "failed"}}, events.get());
           }
         }
-        size_t remaining_active = 0;
         {
           std::lock_guard workers_lock(workers_mutex_);
+          size_t remaining_active = 0;
           if (const auto it = active_sends_by_state_.find(&state);
               it != active_sends_by_state_.end()) {
             if (it->second > 1) {
@@ -549,15 +709,22 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
               remaining_active = 0;
             }
           }
-          state.file_sending_ = (remaining_active > 0);
-        }
-        if (remaining_active == 0) {
-          if (progress.status != file_transfer::Status::Completed) {
-            state.file_transfer_window_visible_ = false;
-            state.file_sent_bytes_ = 0; state.file_total_bytes_ = 0;
-            state.file_send_rate_bps_ = 0; state.current_file_id_ = 0;
-          } else {
-            state.file_transfer_window_visible_ = true;
+          bool queue_empty = true;
+          {
+            std::lock_guard queue_lock(state.file_queue_mutex_);
+            queue_empty = state.file_send_queue_.empty();
+          }
+          state.file_sending_ = (remaining_active > 0 || !queue_empty);
+          if (remaining_active == 0 && queue_empty) {
+            if (progress.status != file_transfer::Status::Completed) {
+              state.file_transfer_window_visible_ = false;
+              state.file_sent_bytes_ = 0;
+              state.file_total_bytes_ = 0;
+              state.file_send_rate_bps_ = 0;
+              state.current_file_id_ = 0;
+            } else {
+              state.file_transfer_window_visible_ = true;
+            }
           }
         }
         // Advance the queue so newly freed concurrency slots are immediately filled.
@@ -584,9 +751,9 @@ void FileTransferManager::UpdateProgress(FileTransferState& state,
     last_bytes = progress.acknowledged;
     last_update = now;
   }
-  uint64_t agg_sent = 0, agg_total = 0;
-  uint64_t agg_rate = 0;
   {
+    uint64_t agg_sent = 0, agg_total = 0;
+    uint64_t agg_rate = 0;
     std::lock_guard lock(state.file_transfer_list_mutex_);
     for (auto& info : state.file_transfer_list_) {
       if (info.file_id == progress.id) {
@@ -600,11 +767,11 @@ void FileTransferManager::UpdateProgress(FileTransferState& state,
         agg_rate += info.rate_bps;
       }
     }
+    state.file_sent_bytes_ = agg_sent;
+    state.file_total_bytes_ = agg_total;
+    state.file_send_rate_bps_ = static_cast<uint32_t>(
+        (std::min<uint64_t>)(agg_rate, (std::numeric_limits<uint32_t>::max)()));
   }
-  state.file_sent_bytes_ = agg_sent;
-  state.file_total_bytes_ = agg_total;
-  state.file_send_rate_bps_ = static_cast<uint32_t>(
-      (std::min<uint64_t>)(agg_rate, (std::numeric_limits<uint32_t>::max)()));
 }
 
 bool FileTransferManager::CancelSend(uint32_t file_id) {
@@ -690,20 +857,75 @@ void FileTransferManager::UpdateReceiveProgress(
       break;
     case file_transfer::ReceiveStatus::Cancelled: info.status = Status::Cancelled; break;
   }
+  const ConflictKey conflict_key{remote_id, progress.id};
+  if (progress.conflict_detected &&
+      file_transfer::GetDefaultConflictPolicy() == file_transfer::ConflictPolicy::KeepBoth &&
+      !progress.conflict_existing_path.empty()) {
+    const auto target_dir = PathFromUtf8(progress.target_directory);
+    const auto existing_path = PathFromUtf8(progress.conflict_existing_path);
+    std::lock_guard conflict_lock(conflict_mutex_);
+    if (progress.status == file_transfer::ReceiveStatus::Receiving) {
+      const bool already_queued = std::any_of(
+          pending_conflicts_.begin(), pending_conflicts_.end(),
+          [&](const PendingConflict& item) {
+            return item.remote_id == remote_id && item.wire_file_id == progress.id;
+          });
+      if (!already_queued && pending_conflicts_.size() < 32) {
+        pending_conflicts_.push_back(
+            {remote_id, progress.id, progress.name, target_dir, existing_path});
+      }
+      active_conflict_existing_[conflict_key] = {existing_path, progress.session_id};
+    } else if (progress.status == file_transfer::ReceiveStatus::Completed &&
+               !progress.skipped && !progress.final_path.empty()) {
+      const auto published_path = PathFromUtf8(progress.final_path);
+      if (published_path != existing_path) {
+        const bool already_queued = std::any_of(
+            pending_conflicts_.begin(), pending_conflicts_.end(),
+            [&](const PendingConflict& item) {
+              return item.remote_id == remote_id && item.wire_file_id == progress.id;
+            });
+        if (!already_queued && pending_conflicts_.size() < 32) {
+          pending_conflicts_.push_back(
+              {remote_id, progress.id, progress.name, target_dir, existing_path});
+        }
+        if (completed_conflicts_.size() >= 64) {
+          completed_conflicts_.erase(completed_conflicts_.begin());
+        }
+        completed_conflicts_[conflict_key] = {published_path, existing_path};
+      }
+    }
+  }
   if (info.status != Status::Receiving) {
     info.rate_bps = 0;
     receive_rate_samples_.erase(info.file_id);
     notifications.erase(found);
     RevokeControllerReceive(remote_id, progress.id);
+    ClearReservedDirectory(remote_id, progress.id);
     std::lock_guard conflict_lock(conflict_mutex_);
-    if (const auto active_it = active_conflict_existing_.find(progress.id);
-        active_it != active_conflict_existing_.end()) {
-      if (progress.status == file_transfer::ReceiveStatus::Completed &&
-          !progress.final_path.empty() && !progress.skipped) {
-        if (completed_conflicts_.size() >= 64) completed_conflicts_.erase(completed_conflicts_.begin());
-        completed_conflicts_[progress.id] = {PathFromUtf8(progress.final_path), active_it->second};
+    if (progress.status == file_transfer::ReceiveStatus::Completed) {
+      if (const auto active_it = active_conflict_existing_.find(conflict_key);
+          active_it != active_conflict_existing_.end()) {
+        const auto published_path =
+            progress.final_path.empty() ? std::filesystem::path{} : PathFromUtf8(progress.final_path);
+        if (!progress.skipped && !published_path.empty() &&
+            published_path != active_it->second.existing_path) {
+          if (completed_conflicts_.size() >= 64) {
+            completed_conflicts_.erase(completed_conflicts_.begin());
+          }
+          completed_conflicts_[conflict_key] = {published_path, active_it->second.existing_path};
+        } else {
+          std::erase_if(pending_conflicts_, [&](const PendingConflict& item) {
+            return item.remote_id == remote_id && item.wire_file_id == progress.id;
+          });
+        }
+        active_conflict_existing_.erase(active_it);
       }
-      active_conflict_existing_.erase(active_it);
+    } else {
+      std::erase_if(pending_conflicts_, [&](const PendingConflict& item) {
+        return item.remote_id == remote_id && item.wire_file_id == progress.id;
+      });
+      active_conflict_existing_.erase(conflict_key);
+      completed_conflicts_.erase(conflict_key);
     }
   }
 }
@@ -783,22 +1005,6 @@ void FileTransferManager::Receive(const char* data, size_t size,
   std::shared_ptr<PeerEventHandler> events;
   auto receiver = ReceiverFor(handler, remote, &directory, &events, chunk.header.file_id);
   if (!receiver || !events) return;
-  // Detect same-name file conflict on initial chunk (non-blocking; KeepBoth stays default).
-  if ((chunk.header.flags & 1u) && !chunk.file_name.empty() && !directory.empty() &&
-      file_transfer::Session::IsSafeName(chunk.file_name)) {
-    const auto target_path = directory / PathFromUtf8(chunk.file_name);
-    std::error_code ec;
-    if (std::filesystem::exists(target_path, ec) && !ec &&
-        !file_transfer::Session::FindResumeCheckpoint(directory, chunk.file_name,
-                                                      chunk.header.total_size)) {
-      std::lock_guard conflict_lock(conflict_mutex_);
-      if (pending_conflicts_.size() < 32) {
-        pending_conflicts_.push_back({remote, chunk.header.file_id, chunk.file_name,
-                                      directory, target_path});
-        active_conflict_existing_[chunk.header.file_id] = target_path;
-      }
-    }
-  }
   {
     std::lock_guard lock(incoming_mutex_);
     if (stopping_) return;
@@ -882,7 +1088,13 @@ void FileTransferManager::Cancel(PeerEventHandler* handler, const std::string& r
     }
     if (it->second.empty()) receivers_.erase(it);
   }
-  if (!remote.empty()) ClearControllerReceives(remote);
+  CancelPendingResumeQueries(handler, remote);
+  if (!remote.empty()) {
+    ClearControllerReceives(remote);
+    ClearReservedDirectories(remote);
+  } else {
+    ClearReservedDirectories();
+  }
   {
     std::lock_guard conflict_lock(conflict_mutex_);
     if (remote.empty()) {
@@ -892,6 +1104,10 @@ void FileTransferManager::Cancel(PeerEventHandler* handler, const std::string& r
     } else {
       std::erase_if(pending_conflicts_,
                     [&](const PendingConflict& item) { return item.remote_id == remote; });
+      std::erase_if(active_conflict_existing_,
+                    [&](const auto& entry) { return entry.first.first == remote; });
+      std::erase_if(completed_conflicts_,
+                    [&](const auto& entry) { return entry.first.first == remote; });
     }
   }
   wake_.notify_all();
@@ -943,6 +1159,7 @@ void FileTransferManager::DisconnectBrowser(const std::string& remote) {
   browser_opened_.erase(remote);
   browser_capabilities_.erase(remote);
   ClearControllerReceives(remote);
+  ClearReservedDirectories(remote);
   std::lock_guard lock(received_state_.file_transfer_list_mutex_);
   for (auto& [_, task] : batches_) {
     if (task.remote_id != remote) continue;
@@ -1297,10 +1514,12 @@ bool FileTransferManager::HandleBrowser(const char* data, size_t size,
   // Strict role and direction isolation: a controlled host may NEVER browse,
   // read, or initiate arbitrary writes against a controller session, even when
   // the controller has opened the file manager window. Controller sessions only
-  // accept replies, grant-authorized download prepares/notices, and file_result.
+  // accept replies, grant-authorized download prepares/notices, file_result,
+  // and resume_reply corresponding to our own outbound resume_query.
   const auto op = message.value("op", FileBrowser::Json{});
   const bool controller_session = static_cast<bool>(props);
-  if (controller_session && op != "reply" && op != "prepare" && op != "notice" && op != "file_result") {
+  if (controller_session && op != "reply" && op != "prepare" && op != "notice" &&
+      op != "file_result" && op != "resume_reply") {
     if (message.contains("id")) SendBrowser(remote,
         {{"op", "reply"}, {"id", message["id"]}, {"type", "file_browser"},
          {"version", 1}, {"ok", false},
@@ -1314,18 +1533,40 @@ bool FileTransferManager::HandleBrowser(const char* data, size_t size,
     const std::string q_name = message.value("file_name", std::string{});
     const uint64_t q_size = message.contains("total_size") && message["total_size"].is_number_unsigned()
         ? message["total_size"].get<uint64_t>() : 0;
-    std::filesystem::path target_dir;
-    if (auto receiver = ReceiverFor(handler, remote, &target_dir, nullptr, 0, true)) {
-      if (const auto cp = file_transfer::Session::FindResumeCheckpoint(target_dir, q_name, q_size)) {
-        SendBrowser(remote, {{"type", "file_browser"}, {"version", 1}, {"op", "resume_reply"},
-            {"id", message["id"]}, {"ok", true}, {"resume_offset", cp->written_bytes},
-            {"tail_sha256", cp->tail_sha256}}, handler);
-        return true;
+    const uint32_t q_file_id = message.contains("file_id") && message["file_id"].is_number_unsigned() &&
+        message["file_id"].get<uint64_t>() <= UINT32_MAX
+        ? message["file_id"].get<uint32_t>() : 0;
+    if (!q_name.empty() && file_transfer::Session::IsSafeName(q_name) &&
+        q_size > 0 && q_size <= file_transfer::kMaxReceiveFileSize) {
+      std::filesystem::path target_dir = LookupReservedDirectory(remote, q_file_id);
+      if (target_dir.empty()) {
+        ReceiverFor(handler, remote, &target_dir, nullptr, 0, true);
+      }
+      if (!target_dir.empty()) {
+        if (const auto cp = file_transfer::Session::FindResumeCheckpoint(target_dir, q_name, q_size)) {
+          SendBrowser(remote, {{"type", "file_browser"}, {"version", 1}, {"op", "resume_reply"},
+              {"id", message["id"]}, {"ok", true}, {"resume_offset", cp->written_bytes},
+              {"tail_sha256", cp->tail_sha256}}, handler);
+          return true;
+        }
       }
     }
     SendBrowser(remote, {{"type", "file_browser"}, {"version", 1}, {"op", "resume_reply"},
         {"id", message["id"]}, {"ok", true}, {"resume_offset", 0}}, handler);
   } else if (op == "resume_reply") {
+    if (message.contains("id") && message["id"].is_string()) {
+      const std::string qid = message["id"].get<std::string>();
+      const bool ok = message.value("ok", false);
+      const uint64_t offset = ok && message.contains("resume_offset") &&
+          message["resume_offset"].is_number_unsigned()
+          ? message["resume_offset"].get<uint64_t>() : 0;
+      const std::string tail = ok ? message.value("tail_sha256", std::string{}) : std::string{};
+      CompleteResumeQuery(qid, remote, handler, offset, tail);
+    }
+    return true;
+  } else if (op == "reply" && message.contains("id") && message["id"].is_string() &&
+             message["id"].get_ref<const std::string&>().starts_with("rq-")) {
+    CompleteResumeQuery(message["id"].get<std::string>(), remote, handler, 0, {});
     return true;
   } else browser_.Handle(remote, std::move(message), sender, controller_session);
   return true;

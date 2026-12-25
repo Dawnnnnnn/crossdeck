@@ -753,15 +753,21 @@ bool ScreenCapturerWayland::SetupPipeWireStream(bool relaxed_connect,
                                    : linux_dmabuf::kDrmFormatModInvalid;
       self->dmabuf_active_logged_ = false;
 
-      bool allow_dmabuf = !self->dmabuf_fallback_to_shm_;
-      if (self->negotiated_has_modifier_ &&
-          !linux_dmabuf::IsLinearDmaBufModifier(self->negotiated_modifier_)) {
-        LOG_WARN(
-            "PipeWire negotiated non-linear modifier 0x{:x}; forcing "
-            "MemFd/MemPtr fallback to prevent garbled frames",
-            self->negotiated_modifier_);
-        allow_dmabuf = false;
-        self->dmabuf_fallback_to_shm_ = true;
+      bool allow_dmabuf =
+          !self->dmabuf_fallback_to_shm_ && self->negotiated_has_modifier_ &&
+          linux_dmabuf::IsLinearDmaBufModifier(self->negotiated_modifier_);
+      if (!allow_dmabuf && !self->dmabuf_fallback_to_shm_) {
+        if (self->negotiated_has_modifier_) {
+          LOG_WARN(
+              "PipeWire negotiated non-linear modifier 0x{:x}; forcing "
+              "MemFd/MemPtr fallback to prevent garbled frames",
+              self->negotiated_modifier_);
+          self->dmabuf_fallback_to_shm_ = true;
+        } else {
+          LOG_INFO(
+              "PipeWire format negotiated without explicit linear modifier; "
+              "disabling DMA-BUF and using MemFd/MemPtr");
+        }
       }
 
       self->UpdatePipeWireBufferParams(allow_dmabuf);
@@ -938,7 +944,8 @@ void ScreenCapturerWayland::UpdatePipeWireBufferParams(bool allow_dmabuf) {
           SPA_POD_CHOICE_RANGE_Int(min_size, min_size, INT32_MAX),
           CROSSDESK_SPA_PARAM_BUFFERS_STRIDE,
           SPA_POD_CHOICE_RANGE_Int(frame_stride_, frame_stride_, INT32_MAX),
-          CROSSDESK_SPA_PARAM_BUFFERS_DATA_TYPE, SPA_POD_Int(data_types)));
+          CROSSDESK_SPA_PARAM_BUFFERS_DATA_TYPE,
+          SPA_POD_CHOICE_FLAGS_Int(data_types)));
 
   params[param_count++] =
       reinterpret_cast<const spa_pod*>(spa_pod_builder_add_object(
@@ -1219,14 +1226,16 @@ void ScreenCapturerWayland::DeliverPendingFrame() {
     return;
   }
 
-  if (is_dmabuf && negotiated_has_modifier_ &&
-      !linux_dmabuf::IsLinearDmaBufModifier(negotiated_modifier_)) {
+  if (is_dmabuf &&
+      (!negotiated_has_modifier_ ||
+       !linux_dmabuf::IsLinearDmaBufModifier(negotiated_modifier_))) {
     if (!dmabuf_fallback_to_shm_) {
       dmabuf_fallback_to_shm_ = true;
       LOG_WARN(
-          "Dropping non-linear PipeWire DMA-BUF (modifier=0x{:x}); requesting "
+          "Dropping PipeWire DMA-BUF without explicit linear modifier "
+          "(modifier_present={}, modifier=0x{:x}); requesting "
           "MemFd/MemPtr fallback",
-          negotiated_modifier_);
+          negotiated_has_modifier_, negotiated_modifier_);
       UpdatePipeWireBufferParams(false);
     }
     requeue();

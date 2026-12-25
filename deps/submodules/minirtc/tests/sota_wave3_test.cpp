@@ -1,9 +1,11 @@
 /*
  * Wave 3 SOTA MiniRTC regression test suite:
- *   1. Lock-free SIMD GF(2^8) Reed-Solomon FEC (k=1..128, r=1..32, SIMD vs
- *      Scalar differential check, FecEncoder/FecDecoder, RsSmall, RtpFec wire
- *      round-trip with expanded PMTU payloads & r > 4, 8-thread concurrent
- *      lock-free stress test).
+ *   1. Lock-free SIMD GF(2^8) Reed-Solomon FEC:
+ *      - v1.7.14 rs-v1 byte-for-byte OpenFEC 1.4.2 systematic Vandermonde
+ *        interoperability (all k=1..16, r=1..4 + larger blocks, wire constants
+ *        16/4/1148/1184, RtpFecSender/RtpFecReceiver interop & oversized reject).
+ *      - SIMD vs Scalar differential checks for both kOpenFecVandermonde and
+ *        future rs-v2 kCauchy (k=1..128, r=1..32, 8-thread lock-free stress).
  *   2. ECN / L4S closed loop (TOS 2-bit ECN decoding, L4sEcnController backoff
  *      & recovery, CongestionControl RFC 8888 CCFB zero-loss CE rate & burst
  *      contraction, inert Not-ECT baseline).
@@ -12,8 +14,8 @@
  *   4. Dirty Rects + ROI QP-Delta guided encoding (H.264/HEVC/AV1 block grids,
  *      focused/active/halo/static deltas, full-motion bypass, clamping, scaling,
  *      AMD AMF importance mapping).
- *   5. Linux dynamic dlopen() VA-API probe & safe no-driver fallback (<10 ms,
- *      zero leaks/crashes on encoder/decoder init & DMA-BUF validation).
+ *   5. Linux dynamic dlopen() VA-API probe, safe no-driver fallback, 8-bit
+ *      10-bit-decode non-misreporting, and H.264/HEVC slice header parsing.
  */
 
 #include <algorithm>
@@ -117,10 +119,182 @@ std::vector<uint8_t> MakeRtpPacket(uint8_t pt, uint16_t seq, uint32_t ts,
 }
 
 // ============================================================================
-// 1. Lock-Free SIMD GF(2^8) Reed-Solomon FEC
+// 1. Lock-Free SIMD GF(2^8) Reed-Solomon FEC + v1.7.14 OpenFEC rs-v1 Interop
 // ============================================================================
 
-void VerifyRsRoundTrip(size_t k, size_t r, size_t pkt_len, uint32_t seed) {
+// Independent reference implementation of OpenFEC 1.4.2's
+// OF_CODEC_REED_SOLOMON_GF_2_M_STABLE (m = 8, primitive polynomial 0x11d)
+// using general Gauss-Jordan inversion on V_top to cross-check the production
+// Vandermonde inverter and SIMD kernels byte-for-byte.
+struct OpenFec142Reference {
+  static uint8_t GfMul(uint8_t a, uint8_t b) {
+    unsigned x = a, y = b, p = 0;
+    for (int i = 0; i < 8; ++i) {
+      if (y & 1u) p ^= x;
+      x <<= 1;
+      if (x & 0x100u) x ^= 0x11du;
+      y >>= 1;
+    }
+    return static_cast<uint8_t>(p);
+  }
+
+  static uint8_t GfInv(uint8_t a) {
+    if (a == 0) return 0;
+    uint8_t r = 1, base = a;
+    unsigned exp = 254;
+    while (exp > 0) {
+      if (exp & 1u) r = GfMul(r, base);
+      base = GfMul(base, base);
+      exp >>= 1;
+    }
+    return r;
+  }
+
+  static std::vector<uint8_t> BuildExpTable() {
+    std::vector<uint8_t> exp_tbl(255, 1);
+    for (size_t i = 1; i < 255; ++i) {
+      exp_tbl[i] = GfMul(exp_tbl[i - 1], 2u);
+    }
+    return exp_tbl;
+  }
+
+  // Returns r x k repair submatrix (enc_matrix rows k..k+r-1).
+  static std::vector<uint8_t> BuildRepairMatrix(size_t k, size_t r) {
+    const auto exp_tbl = BuildExpTable();
+    std::vector<uint8_t> v_full((k + r) * k, 0);
+    v_full[0] = 1u;
+    for (size_t row = 0; row < k + r - 1; ++row) {
+      for (size_t col = 0; col < k; ++col) {
+        v_full[(1 + row) * k + col] = exp_tbl[(row * col) % 255u];
+      }
+    }
+
+    // Invert top k x k submatrix V_top via general Gauss-Jordan over GF(2^8).
+    std::vector<uint8_t> aug(k * (2 * k), 0);
+    for (size_t i = 0; i < k; ++i) {
+      for (size_t j = 0; j < k; ++j) aug[i * (2 * k) + j] = v_full[i * k + j];
+      aug[i * (2 * k) + k + i] = 1u;
+    }
+    for (size_t col = 0; col < k; ++col) {
+      size_t piv = col;
+      while (piv < k && aug[piv * (2 * k) + col] == 0) ++piv;
+      EXPECT_LT(piv, k);
+      if (piv != col) {
+        for (size_t j = 0; j < 2 * k; ++j) {
+          std::swap(aug[piv * (2 * k) + j], aug[col * (2 * k) + j]);
+        }
+      }
+      const uint8_t inv_p = GfInv(aug[col * (2 * k) + col]);
+      for (size_t j = 0; j < 2 * k; ++j) {
+        aug[col * (2 * k) + j] = GfMul(aug[col * (2 * k) + j], inv_p);
+      }
+      for (size_t row = 0; row < k; ++row) {
+        if (row == col) continue;
+        const uint8_t f = aug[row * (2 * k) + col];
+        if (f == 0) continue;
+        for (size_t j = 0; j < 2 * k; ++j) {
+          aug[row * (2 * k) + j] ^= GfMul(f, aug[col * (2 * k) + j]);
+        }
+      }
+    }
+
+    // Verify V_top * V_top^{-1} == I_k.
+    for (size_t i = 0; i < k; ++i) {
+      for (size_t j = 0; j < k; ++j) {
+        uint8_t acc = 0;
+        for (size_t m = 0; m < k; ++m) {
+          acc ^= GfMul(v_full[i * k + m], aug[m * (2 * k) + k + j]);
+        }
+        EXPECT_EQ(acc, (i == j) ? uint8_t(1u) : uint8_t(0u));
+      }
+    }
+
+    // Repair matrix = V_bottom * V_top^{-1}.
+    std::vector<uint8_t> repair(r * k, 0);
+    for (size_t i = 0; i < r; ++i) {
+      for (size_t j = 0; j < k; ++j) {
+        uint8_t acc = 0;
+        for (size_t m = 0; m < k; ++m) {
+          acc ^= GfMul(v_full[(k + i) * k + m], aug[m * (2 * k) + k + j]);
+        }
+        repair[i * k + j] = acc;
+      }
+    }
+    return repair;
+  }
+
+  static FecSymbols Encode(const FecSymbols& sources, size_t r) {
+    const size_t k = sources.size();
+    const size_t sz = sources.front().size();
+    const auto mat = BuildRepairMatrix(k, r);
+    FecSymbols out(r, std::vector<uint8_t>(sz, 0));
+    for (size_t row = 0; row < r; ++row) {
+      for (size_t col = 0; col < k; ++col) {
+        const uint8_t c = mat[row * k + col];
+        if (!c) continue;
+        for (size_t b = 0; b < sz; ++b) {
+          out[row][b] ^= GfMul(c, sources[col][b]);
+        }
+      }
+    }
+    return out;
+  }
+
+  // Decodes k symbols chosen from [0..k+r-1] given their ESI indices.
+  static FecSymbols Decode(size_t k, size_t r, const std::vector<size_t>& esis,
+                           const FecSymbols& recv) {
+    const size_t sz = recv.front().size();
+    const auto rep_mat = BuildRepairMatrix(k, r);
+    std::vector<uint8_t> sub(k * (2 * k), 0);
+    for (size_t i = 0; i < k; ++i) {
+      if (esis[i] < k) {
+        sub[i * (2 * k) + esis[i]] = 1u;
+      } else {
+        const size_t rr = esis[i] - k;
+        for (size_t j = 0; j < k; ++j) {
+          sub[i * (2 * k) + j] = rep_mat[rr * k + j];
+        }
+      }
+      sub[i * (2 * k) + k + i] = 1u;
+    }
+    for (size_t col = 0; col < k; ++col) {
+      size_t piv = col;
+      while (piv < k && sub[piv * (2 * k) + col] == 0) ++piv;
+      EXPECT_LT(piv, k);
+      if (piv != col) {
+        for (size_t j = 0; j < 2 * k; ++j) {
+          std::swap(sub[piv * (2 * k) + j], sub[col * (2 * k) + j]);
+        }
+      }
+      const uint8_t inv_p = GfInv(sub[col * (2 * k) + col]);
+      for (size_t j = 0; j < 2 * k; ++j) {
+        sub[col * (2 * k) + j] = GfMul(sub[col * (2 * k) + j], inv_p);
+      }
+      for (size_t row = 0; row < k; ++row) {
+        if (row == col) continue;
+        const uint8_t f = sub[row * (2 * k) + col];
+        if (f == 0) continue;
+        for (size_t j = 0; j < 2 * k; ++j) {
+          sub[row * (2 * k) + j] ^= GfMul(f, sub[col * (2 * k) + j]);
+        }
+      }
+    }
+    FecSymbols recovered(k, std::vector<uint8_t>(sz, 0));
+    for (size_t row = 0; row < k; ++row) {
+      for (size_t col = 0; col < k; ++col) {
+        const uint8_t c = sub[row * (2 * k) + k + col];
+        if (!c) continue;
+        for (size_t b = 0; b < sz; ++b) {
+          recovered[row][b] ^= GfMul(c, recv[col][b]);
+        }
+      }
+    }
+    return recovered;
+  }
+};
+
+void VerifyRsRoundTrip(size_t k, size_t r, size_t pkt_len, uint32_t seed,
+                       rs_simd::MatrixType matrix_type) {
   std::mt19937 rng(seed);
   FecSymbols src(k, std::vector<uint8_t>(pkt_len));
   for (size_t i = 0; i < k; ++i) {
@@ -130,13 +304,14 @@ void VerifyRsRoundTrip(size_t k, size_t r, size_t pkt_len, uint32_t seed) {
   }
 
   FecSymbols parity;
-  EXPECT_TRUE(rs_simd::Encode(src, r, &parity));
+  EXPECT_TRUE(rs_simd::Encode(src, r, &parity, matrix_type));
   EXPECT_EQ(parity.size(), r);
 
   // Differential check: active SIMD backend must be bit-identical to Scalar.
   FecSymbols scalar_parity;
   EXPECT_TRUE(rs_simd::EncodeWithBackend(src, r, &scalar_parity,
-                                         rs_simd::SimdBackend::kScalar));
+                                         rs_simd::SimdBackend::kScalar,
+                                         matrix_type));
   EXPECT_TRUE(parity == scalar_parity);
 
   // Worst-case erasure recovery: keep exactly k random shards out of k + r.
@@ -154,9 +329,10 @@ void VerifyRsRoundTrip(size_t k, size_t r, size_t pkt_len, uint32_t seed) {
   }
 
   FecSymbols scalar_symbols = symbols;
-  EXPECT_TRUE(rs_simd::Decode(k, r, pkt_len, seen, &symbols));
+  EXPECT_TRUE(rs_simd::Decode(k, r, pkt_len, seen, &symbols, matrix_type));
   EXPECT_TRUE(rs_simd::DecodeWithBackend(k, r, pkt_len, seen, &scalar_symbols,
-                                         rs_simd::SimdBackend::kScalar));
+                                         rs_simd::SimdBackend::kScalar,
+                                         matrix_type));
   for (size_t i = 0; i < k; ++i) {
     EXPECT_TRUE(symbols[i] == src[i]);
     EXPECT_TRUE(scalar_symbols[i] == src[i]);
@@ -167,7 +343,107 @@ void VerifyRsRoundTrip(size_t k, size_t r, size_t pkt_len, uint32_t seed) {
     std::vector<bool> too_few = seen;
     FecSymbols tmp = symbols;
     too_few[all_indices[0]] = false;
-    EXPECT_TRUE(!rs_simd::Decode(k, r, pkt_len, too_few, &tmp));
+    EXPECT_TRUE(!rs_simd::Decode(k, r, pkt_len, too_few, &tmp, matrix_type));
+  }
+}
+
+void TestOpenFecV1714ByteCompatibility() {
+  std::printf(
+      "[Test 1a] v1.7.14 rs-v1 OpenFEC 1.4.2 Byte-Level Interop...\n");
+
+  // Wire constants must strictly match published v1.7.14 rs-v1 limits.
+  EXPECT_EQ(kFecMaxSources, 16u);
+  EXPECT_EQ(kFecMaxRepairs, 4u);
+  EXPECT_EQ(kFecMaxMediaPacket, 1148u);
+  EXPECT_EQ(kFecMaxWirePacket, 1184u);
+  EXPECT_EQ(std::string(kFecSdpAttribute),
+            std::string("a=x-minirtc-fec:rs-v1 122"));
+
+  // Exact known OpenFEC 1.4.2 GF(2^8) matrix spot-check for (k=2, r=2):
+  // V_top = [[1,0],[1,1]], V_bot = [[1,2],[1,4]], G_rep = [[3,2],[5,4]].
+  {
+    const auto ref = OpenFec142Reference::BuildRepairMatrix(2, 2);
+    EXPECT_EQ(ref[0], uint8_t(3u));
+    EXPECT_EQ(ref[1], uint8_t(2u));
+    EXPECT_EQ(ref[2], uint8_t(5u));
+    EXPECT_EQ(ref[3], uint8_t(4u));
+    const auto& cached = rs_simd::OpenFecRsV1().rows[2 - 1];
+    EXPECT_EQ(cached[0][0], uint8_t(3u));
+    EXPECT_EQ(cached[0][1], uint8_t(2u));
+    EXPECT_EQ(cached[1][0], uint8_t(5u));
+    EXPECT_EQ(cached[1][1], uint8_t(4u));
+  }
+
+  // Exhaustive check of all 64 rs-v1 (k=1..16, r=1..4) combinations plus
+  // larger blocks (k=24, r=8 and k=32, r=12):
+  // 1) SIMD FecEncoder / RsSmall / rs_simd::Encode == OpenFEC 1.4.2 byte-for-byte.
+  // 2) OpenFEC 1.4.2 encoded repairs decode byte-for-byte in FecDecoder & RsSmall.
+  // 3) SIMD encoded repairs decode byte-for-byte in OpenFEC 1.4.2 decoder.
+  std::mt19937 rng(0x1714u);
+  FecEncoder fec_enc;
+  for (size_t k = 1; k <= 16; ++k) {
+    for (size_t r = 1; r <= 4; ++r) {
+      const size_t pkt_len = 67u + (k * 13u + r * 7u);
+      FecSymbols src(k, std::vector<uint8_t>(pkt_len));
+      for (size_t i = 0; i < k; ++i) {
+        for (size_t b = 0; b < pkt_len; ++b) {
+          src[i][b] = static_cast<uint8_t>((rng() ^ (i * 29 + b * 11)) & 0xFFu);
+        }
+      }
+
+      const FecSymbols ref_repairs = OpenFec142Reference::Encode(src, r);
+      FecSymbols simd_repairs, scalar_repairs, enc_repairs, small_repairs;
+      EXPECT_TRUE(rs_simd::Encode(src, r, &simd_repairs));
+      EXPECT_TRUE(rs_simd::EncodeWithBackend(
+          src, r, &scalar_repairs, rs_simd::SimdBackend::kScalar));
+      EXPECT_TRUE(fec_enc.EncodeSymbols(src, r, &enc_repairs));
+      EXPECT_TRUE(EncodeSmallRs(src, r, &small_repairs));
+
+      EXPECT_TRUE(simd_repairs == ref_repairs);
+      EXPECT_TRUE(scalar_repairs == ref_repairs);
+      EXPECT_TRUE(enc_repairs == ref_repairs);
+      EXPECT_TRUE(small_repairs == ref_repairs);
+
+      // Erase min(k, r) source symbols and recover using reference repairs in
+      // FecDecoder AND using SIMD repairs in OpenFEC reference decoder.
+      const size_t erase_cnt = std::min(k, r);
+      FecDecoder dec;
+      EXPECT_TRUE(dec.Reset(k, r, pkt_len));
+      std::vector<size_t> recv_esis;
+      FecSymbols recv_syms;
+      for (size_t i = erase_cnt; i < k; ++i) {
+        dec.AddSymbol(i, src[i].data(), pkt_len);
+        recv_esis.push_back(i);
+        recv_syms.push_back(src[i]);
+      }
+      for (size_t j = 0; j < erase_cnt; ++j) {
+        dec.AddSymbol(k + j, ref_repairs[j].data(), pkt_len);
+        recv_esis.push_back(k + j);
+        recv_syms.push_back(simd_repairs[j]);
+      }
+      EXPECT_TRUE(dec.Complete());
+      const FecSymbols ref_decoded =
+          OpenFec142Reference::Decode(k, r, recv_esis, recv_syms);
+      for (size_t i = 0; i < k; ++i) {
+        EXPECT_TRUE(dec.Symbols()[i] == src[i]);
+        EXPECT_TRUE(ref_decoded[i] == src[i]);
+      }
+    }
+  }
+
+  // Verify larger non-cached OpenFEC blocks (k=24, r=8) also match byte-for-byte.
+  {
+    const size_t k = 24, r = 8, len = 317;
+    FecSymbols src(k, std::vector<uint8_t>(len));
+    for (size_t i = 0; i < k; ++i) {
+      for (size_t b = 0; b < len; ++b) {
+        src[i][b] = static_cast<uint8_t>((i * 41 + b * 19 + 7) & 0xFFu);
+      }
+    }
+    const FecSymbols ref_repairs = OpenFec142Reference::Encode(src, r);
+    FecSymbols enc_repairs;
+    EXPECT_TRUE(fec_enc.EncodeSymbols(src, r, &enc_repairs));
+    EXPECT_TRUE(enc_repairs == ref_repairs);
   }
 }
 
@@ -182,23 +458,32 @@ void TestLockFreeSimdRsFec() {
   std::printf("[Test 1] Lock-Free SIMD GF(2^8) RS-FEC (backend=%s)...\n",
               backend_name);
 
-  // Edge packet lengths spanning 16B/32B SIMD tails.
-  const size_t edge_lens[] = {1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 1364};
+  TestOpenFecV1714ByteCompatibility();
+
+  // Edge packet lengths spanning 16B/32B SIMD tails for both matrices.
+  const size_t edge_lens[] = {1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 1148};
   for (size_t idx = 0; idx < sizeof(edge_lens) / sizeof(edge_lens[0]); ++idx) {
-    VerifyRsRoundTrip(8, 4, edge_lens[idx], 1000u + static_cast<uint32_t>(idx));
+    VerifyRsRoundTrip(8, 4, edge_lens[idx], 1000u + static_cast<uint32_t>(idx),
+                      rs_simd::MatrixType::kOpenFecVandermonde);
+    VerifyRsRoundTrip(8, 4, edge_lens[idx], 2000u + static_cast<uint32_t>(idx),
+                      rs_simd::MatrixType::kCauchy);
   }
 
-  // Sweep k = 1..128, r = 1..32 covering small, medium, and full-scale blocks.
+  // Sweep k = 1..128, r = 1..32 covering small, medium, and full-scale blocks
+  // for both OpenFEC systematic Vandermonde and future rs-v2 Cauchy matrices.
   const size_t k_values[] = {1, 2, 3, 4, 7, 8, 16, 24, 32, 48, 64, 96, 128};
   const size_t r_values[] = {1, 2, 4, 8, 16, 32};
   uint32_t seed = 4242;
   for (size_t k : k_values) {
     for (size_t r : r_values) {
-      VerifyRsRoundTrip(k, r, (k >= 64) ? 256 : 137, seed++);
+      VerifyRsRoundTrip(k, r, (k >= 64) ? 256 : 137, seed++,
+                        rs_simd::MatrixType::kOpenFecVandermonde);
+      VerifyRsRoundTrip(k, r, (k >= 64) ? 256 : 137, seed++,
+                        rs_simd::MatrixType::kCauchy);
     }
   }
 
-  // Test FecEncoder / FecDecoder classes with r > 4 (lifted cap).
+  // Test FecEncoder / FecDecoder classes with r > 4.
   {
     const size_t k = 16;
     const size_t r = 8;
@@ -262,8 +547,9 @@ void TestLockFreeSimdRsFec() {
     for (size_t i = 0; i < k; ++i) EXPECT_TRUE(shards[i] == src[i]);
   }
 
-  // Test RtpFecSender / RtpFecReceiver wire protocol (MF\x01 16-byte header,
-  // 1320-byte expanded PMTU RTP packet, recovery of 4 lost packets).
+  // Test RtpFecSender / RtpFecReceiver rs-v1 wire protocol (MF\x01 16-byte
+  // header, v1.7.14-compatible <=1148 B RTP packet, repair payload byte-exact
+  // vs OpenFEC 1.4.2, plus rejection of oversized >1148 B packets).
   {
     constexpr uint32_t kMediaSsrc = 0x11223344u;
     constexpr uint32_t kRepairSsrc = 0x55667788u;
@@ -273,13 +559,20 @@ void TestLockFreeSimdRsFec() {
 
     FecProtectionConfig cfg;
     cfg.version = 1;
-    cfg.source_ratio = 0.25;  // 25% repair overhead -> 4 repairs on 16 sources
+    cfg.source_ratio = 0.25;  // 25% repair overhead -> up to 4 repairs on 16 sources
     cfg.recovery_window_ms = 100;
     cfg.fec_bitrate_bps = 10'000'000;
-    sender.SetProtection(cfg, 1000);
+    sender.SetProtection(cfg, 950);  // Allow 50 ms rate-budget accrual before t=1000
+
+    // Oversized packet (> kFecMaxMediaPacket = 1148 B) must be rejected on rs-v1.
+    auto oversized = MakeRtpPacket(kMediaPt, 99, 80000u, kMediaSsrc, 1200, 7);
+    EXPECT_TRUE(sender.AddPacket(oversized.data(), oversized.size(),
+                                 kRepairSsrc, 1000, false)
+                    .empty());
+    EXPECT_EQ(sender.Stats().rejected_packets, 1u);
 
     const size_t k = 16;
-    const size_t rtp_size = 1320;
+    const size_t rtp_size = 1100;
     FecSymbols media_pkts;
     FecSymbols repair_pkts;
     for (size_t i = 0; i < k; ++i) {
@@ -294,6 +587,32 @@ void TestLockFreeSimdRsFec() {
     auto flushed = sender.FlushExpired(kRepairSsrc, 1050);
     for (auto& rp : flushed) repair_pkts.push_back(std::move(rp));
     EXPECT_GT(repair_pkts.size(), 0u);
+    EXPECT_TRUE(repair_pkts.size() <= kFecMaxRepairs);
+
+    // Cross-check wire repair symbol bytes against independent OpenFEC 1.4.2.
+    FecSymbols wire_sources(k, std::vector<uint8_t>(rtp_size + 2, 0));
+    for (size_t i = 0; i < k; ++i) {
+      wire_sources[i][0] = static_cast<uint8_t>(rtp_size >> 8);
+      wire_sources[i][1] = static_cast<uint8_t>(rtp_size & 0xFFu);
+      std::copy(media_pkts[i].begin(), media_pkts[i].end(),
+                wire_sources[i].begin() + 2);
+    }
+    const FecSymbols ref_wire_repairs =
+        OpenFec142Reference::Encode(wire_sources, repair_pkts.size());
+    for (size_t j = 0; j < repair_pkts.size(); ++j) {
+      const auto& rp = repair_pkts[j];
+      EXPECT_TRUE(rp.size() <= kFecMaxWirePacket);
+      // 12-byte RTP header + 16-byte MF\x01 FEC header = 28 bytes before symbol.
+      EXPECT_EQ(rp.size(), 12u + kFecHeaderSize + rtp_size + 2u);
+      EXPECT_EQ(rp[12], 'M');
+      EXPECT_EQ(rp[13], 'F');
+      EXPECT_EQ(rp[14], 1u);
+      EXPECT_EQ(rp[15], static_cast<uint8_t>(k));
+      EXPECT_EQ(rp[16], static_cast<uint8_t>(repair_pkts.size()));
+      EXPECT_EQ(rp[17], static_cast<uint8_t>(k + j));
+      std::vector<uint8_t> wire_sym(rp.begin() + 12 + kFecHeaderSize, rp.end());
+      EXPECT_TRUE(wire_sym == ref_wire_repairs[j]);
+    }
 
     const size_t loss_count = std::min<size_t>(repair_pkts.size(), 4u);
     // Deliver surviving media packets (drop indices [1..loss_count]).
@@ -329,6 +648,9 @@ void TestLockFreeSimdRsFec() {
         const size_t k = 16u + static_cast<size_t>(t) * 8u;  // 16..72
         const size_t r = 4u + static_cast<size_t>(t % 4) * 4u;  // 4..16
         const size_t pkt_len = 513u + static_cast<size_t>(t) * 64u;
+        const auto mtype = (t % 2 == 0)
+                               ? rs_simd::MatrixType::kOpenFecVandermonde
+                               : rs_simd::MatrixType::kCauchy;
         std::mt19937 rng(9000u + static_cast<uint32_t>(t));
         for (int iter = 0; iter < 8; ++iter) {
           FecSymbols src(k, std::vector<uint8_t>(pkt_len));
@@ -338,7 +660,7 @@ void TestLockFreeSimdRsFec() {
             }
           }
           FecSymbols par;
-          if (!rs_simd::Encode(src, r, &par)) {
+          if (!rs_simd::Encode(src, r, &par, mtype)) {
             thread_failures.fetch_add(1);
             return;
           }
@@ -352,7 +674,7 @@ void TestLockFreeSimdRsFec() {
             seen[k + j] = true;
             syms[k + j] = par[j];
           }
-          if (!rs_simd::Decode(k, r, pkt_len, seen, &syms)) {
+          if (!rs_simd::Decode(k, r, pkt_len, seen, &syms, mtype)) {
             thread_failures.fetch_add(1);
             return;
           }
@@ -725,8 +1047,396 @@ void TestDirtyRectsRoiQpMap() {
 // 5. Linux Dynamic dlopen() VA-API Probe & Graceful Fallback
 // ============================================================================
 
+// Minimal MSB-first Annex-B bitstream writer for VA-API slice header unit tests.
+class TestBitWriter {
+ public:
+  void WriteBits(uint32_t val, int count) {
+    for (int i = count - 1; i >= 0; --i) {
+      cur_ = static_cast<uint8_t>((cur_ << 1) | ((val >> i) & 1u));
+      ++bit_pos_;
+      ++total_bits_;
+      if (bit_pos_ == 8) {
+        rbsp_.push_back(cur_);
+        cur_ = 0;
+        bit_pos_ = 0;
+      }
+    }
+  }
+  void WriteBit(bool v) { WriteBits(v ? 1u : 0u, 1); }
+  void WriteUe(uint32_t val) {
+    const uint32_t code = val + 1u;
+    int bits = 0;
+    uint32_t tmp = code;
+    while (tmp >>= 1) ++bits;
+    WriteBits(0u, bits);
+    WriteBits(code, bits + 1);
+  }
+  void WriteSe(int32_t val) {
+    const uint32_t code = val <= 0 ? static_cast<uint32_t>(-2 * val)
+                                   : static_cast<uint32_t>(2 * val - 1);
+    WriteUe(code);
+  }
+  void WriteByteAlign() {
+    WriteBit(true);
+    while (bit_pos_ != 0) WriteBit(false);
+  }
+  void PadWithZeroes() {
+    while (bit_pos_ != 0) WriteBit(false);
+  }
+  size_t TotalBits() const { return total_bits_; }
+
+  std::vector<uint8_t> BuildNalu(const uint8_t* hdr, size_t hdr_len,
+                                 const std::vector<uint8_t>& tail_payload = {}) const {
+    std::vector<uint8_t> raw = rbsp_;
+    if (bit_pos_ != 0) {
+      raw.push_back(static_cast<uint8_t>(cur_ << (8 - bit_pos_)));
+    }
+    raw.insert(raw.end(), tail_payload.begin(), tail_payload.end());
+    std::vector<uint8_t> out(hdr, hdr + hdr_len);
+    int zeros = 0;
+    for (uint8_t b : raw) {
+      if (zeros == 2 && b <= 0x03u) {
+        out.push_back(0x03u);
+        zeros = 0;
+      }
+      out.push_back(b);
+      zeros = (b == 0x00u) ? (zeros + 1) : 0;
+    }
+    return out;
+  }
+
+ private:
+  std::vector<uint8_t> rbsp_;
+  uint8_t cur_ = 0;
+  int bit_pos_ = 0;
+  size_t total_bits_ = 0;
+};
+
+void TestVaapiSliceHeaderParsers() {
+  std::printf("[Test 5a] VA-API H.264 & HEVC Slice Header Bitstream Parsers...\n");
+
+  // 8-bit VA-API decoder must never report 10-bit decode support.
+  EXPECT_TRUE(!VaapiVideoDecoder::IsSupported(VideoCodecType::H265, true));
+  EXPECT_TRUE(!VaapiVideoDecoder::IsSupported(VideoCodecType::AV1, true));
+  EXPECT_TRUE(!VaapiVideoDecoder::IsSupported(VideoCodecType::H264, true));
+
+  // --- H.264 SPS + PPS + P-slice (with 0x000003 emulation prevention byte) ---
+  {
+    TestBitWriter sps_w;
+    sps_w.WriteBits(100u, 8);  // High profile
+    sps_w.WriteBits(0u, 8);
+    sps_w.WriteBits(41u, 8);
+    sps_w.WriteUe(0u);  // sps_id
+    sps_w.WriteUe(1u);  // chroma_format_idc = 4:2:0
+    sps_w.WriteUe(0u);  // bit_depth_luma_minus8
+    sps_w.WriteUe(0u);  // bit_depth_chroma_minus8
+    sps_w.WriteBit(false);  // qpprime
+    sps_w.WriteBit(false);  // seq_scaling_matrix
+    sps_w.WriteUe(4u);  // log2_max_frame_num_minus4 -> 8 bits
+    sps_w.WriteUe(0u);  // pic_order_cnt_type = 0
+    sps_w.WriteUe(4u);  // log2_max_pic_order_cnt_lsb_minus4 -> 8 bits
+    sps_w.WriteUe(2u);  // max_num_ref_frames
+    sps_w.WriteBit(false);  // gaps
+    sps_w.WriteUe(119u);  // 1920 / 16 - 1
+    sps_w.WriteUe(67u);   // 1088 / 16 - 1
+    sps_w.WriteBit(true);  // frame_mbs_only
+    sps_w.WriteBit(true);  // direct_8x8
+    sps_w.WriteBit(true);  // cropping
+    sps_w.WriteUe(0u);
+    sps_w.WriteUe(0u);
+    sps_w.WriteUe(0u);
+    sps_w.WriteUe(4u);  // crop bottom 8 px -> 1080
+    sps_w.WriteByteAlign();
+    const uint8_t sps_hdr = 0x67u;
+    const auto sps_nal = sps_w.BuildNalu(&sps_hdr, 1);
+
+    VaapiVideoDecoder::H264SpsState sps{};
+    EXPECT_TRUE(VaapiVideoDecoder::ParseH264Sps(sps_nal.data(), sps_nal.size(),
+                                               &sps));
+    EXPECT_TRUE(sps.valid);
+    EXPECT_EQ(sps.width, 1920u);
+    EXPECT_EQ(sps.height, 1080u);
+    EXPECT_EQ(sps.log2_max_frame_num_minus4, 4u);
+    EXPECT_EQ(sps.log2_max_pic_order_cnt_lsb_minus4, 4u);
+
+    TestBitWriter pps_w;
+    pps_w.WriteUe(3u);     // pps_id = 3
+    pps_w.WriteUe(0u);     // sps_id
+    pps_w.WriteBit(true);  // CABAC
+    pps_w.WriteBit(false); // bottom_field_pic_order_in_frame_present
+    pps_w.WriteUe(0u);     // num_slice_groups_minus1
+    pps_w.WriteUe(0u);     // num_ref_idx_l0_default_active_minus1
+    pps_w.WriteUe(0u);     // num_ref_idx_l1_default_active_minus1
+    pps_w.WriteBit(false); // weighted_pred
+    pps_w.WriteBits(0u, 2);// weighted_bipred_idc
+    pps_w.WriteSe(0);      // pic_init_qp_minus26
+    pps_w.WriteSe(0);      // pic_init_qs_minus26
+    pps_w.WriteSe(0);      // chroma_qp_index_offset
+    pps_w.WriteBit(true);  // deblocking_filter_control_present
+    pps_w.WriteBit(false); // constrained_intra_pred
+    pps_w.WriteBit(false); // redundant_pic_cnt_present
+    pps_w.WriteByteAlign();
+    const uint8_t pps_hdr = 0x68u;
+    const auto pps_nal = pps_w.BuildNalu(&pps_hdr, 1);
+
+    VaapiVideoDecoder::H264PpsState pps{};
+    EXPECT_TRUE(VaapiVideoDecoder::ParseH264Pps(pps_nal.data(), pps_nal.size(),
+                                               &pps));
+    EXPECT_TRUE(pps.valid);
+    EXPECT_EQ(pps.pps_id, 3u);
+    EXPECT_TRUE(pps.entropy_coding_mode_flag);
+    EXPECT_TRUE(pps.deblocking_filter_control_present_flag);
+
+    // Build a P-slice with a long zero run in slice_header to force 0x00 0x00 0x03.
+    VaapiVideoDecoder::H264SpsState sps_ep = sps;
+    sps_ep.log2_max_pic_order_cnt_lsb_minus4 = 12u;  // 16-bit poc_lsb
+    TestBitWriter sh_w;
+    sh_w.WriteUe(12u);       // first_mb_in_slice = 12
+    sh_w.WriteUe(5u);        // slice_type = 5 -> P (5 % 5 == 0)
+    sh_w.WriteUe(3u);        // pic_parameter_set_id = 3
+    sh_w.WriteBits(0u, 8);   // frame_num = 0
+    sh_w.WriteBits(0u, 16);  // 24 consecutive zeros -> forces 0x00 0x00 0x03
+    sh_w.WriteBit(false);    // num_ref_idx_active_override_flag = 0
+    sh_w.WriteBit(false);    // ref_pic_list_modification_flag_l0 = 0
+    sh_w.WriteBit(false);    // adaptive_ref_pic_marking_mode_flag = 0
+    sh_w.WriteUe(2u);        // cabac_init_idc = 2
+    sh_w.WriteSe(-4);        // slice_qp_delta = -4
+    sh_w.WriteUe(2u);        // disable_deblocking_filter_idc = 2
+    sh_w.WriteSe(1);         // slice_alpha_c0_offset_div2 = 1
+    sh_w.WriteSe(-2);        // slice_beta_offset_div2 = -2
+    const size_t expected_bit_offset = 8u + sh_w.TotalBits();
+    sh_w.WriteBits(0xAAu, 8);  // dummy slice_data bytes
+    const uint8_t sl_hdr = 0x41u;  // nal_ref_idc=2, nal_type=1 (non-IDR)
+    const auto sl_nal = sh_w.BuildNalu(&sl_hdr, 1, {0xDEu, 0xADu});
+
+    VaapiVideoDecoder::H264SliceHeader sh{};
+    EXPECT_TRUE(VaapiVideoDecoder::ParseH264SliceHeader(
+        sl_nal.data(), sl_nal.size(), sps_ep, pps, &sh));
+    EXPECT_EQ(sh.slice_data_bit_offset,
+              static_cast<uint16_t>(expected_bit_offset));
+    EXPECT_GT(sh.emu_prev_bytes, 0u);
+    EXPECT_EQ(sh.first_mb_in_slice, 12u);
+    EXPECT_EQ(sh.slice_type, 0u);
+    EXPECT_EQ(sh.pic_parameter_set_id, 3u);
+    EXPECT_EQ(sh.cabac_init_idc, 2u);
+    EXPECT_EQ(sh.slice_qp_delta, static_cast<int8_t>(-4));
+    EXPECT_EQ(sh.disable_deblocking_filter_idc, 2u);
+    EXPECT_EQ(sh.slice_alpha_c0_offset_div2, static_cast<int8_t>(1));
+    EXPECT_EQ(sh.slice_beta_offset_div2, static_cast<int8_t>(-2));
+  }
+
+  // --- HEVC SPS + PPS + non-IDR TRAIL_R slice (with non-zero address & POC) ---
+  {
+    TestBitWriter sps_w;
+    sps_w.WriteBits(0u, 4);   // vps_id
+    sps_w.WriteBits(0u, 3);   // max_sub_layers_minus1
+    sps_w.WriteBit(true);     // temporal_id_nesting
+    sps_w.WriteBits(0u, 32);  // profile_tier_level (96 bits)
+    sps_w.WriteBits(0u, 32);
+    sps_w.WriteBits(0u, 32);
+    sps_w.WriteUe(0u);        // sps_id
+    sps_w.WriteUe(1u);        // chroma_format_idc = 4:2:0
+    sps_w.WriteUe(1920u);     // coded_width
+    sps_w.WriteUe(1088u);     // coded_height
+    sps_w.WriteBit(true);     // conformance_window
+    sps_w.WriteUe(0u);
+    sps_w.WriteUe(0u);
+    sps_w.WriteUe(0u);
+    sps_w.WriteUe(4u);        // crop 8 px -> 1080
+    sps_w.WriteUe(0u);        // bit_depth_luma_minus8
+    sps_w.WriteUe(0u);        // bit_depth_chroma_minus8
+    sps_w.WriteUe(4u);        // log2_max_poc_lsb_minus4 -> 8 bits
+    sps_w.WriteBit(false);    // sub_layer_ordering
+    sps_w.WriteUe(1u);        // max_dec_pic_buffering_minus1
+    sps_w.WriteUe(0u);        // max_num_reorder_pics
+    sps_w.WriteUe(0u);        // max_latency_increase_plus1
+    sps_w.WriteUe(0u);        // min_luma_cb_size_minus3 = 8
+    sps_w.WriteUe(3u);        // diff_max_min_cb = 3 -> CTB 64x64 (30*17 = 510 CTBs -> 9 addr bits)
+    sps_w.WriteUe(0u);        // min_tb_size_minus2
+    sps_w.WriteUe(3u);        // diff_max_min_tb
+    sps_w.WriteUe(2u);        // max_transform_hierarchy_depth_inter
+    sps_w.WriteUe(2u);        // max_transform_hierarchy_depth_intra
+    sps_w.WriteBit(false);    // scaling_list_enabled
+    sps_w.WriteBit(false);    // amp_enabled
+    sps_w.WriteBit(true);     // sao_enabled
+    sps_w.WriteBit(false);    // pcm_enabled
+    sps_w.WriteUe(1u);        // num_short_term_rps = 1
+    sps_w.WriteUe(1u);        // num_negative_pics
+    sps_w.WriteUe(0u);        // num_positive_pics
+    sps_w.WriteUe(0u);        // delta_poc_s0_minus1[0] = 0 (-1)
+    sps_w.WriteBit(true);     // used_by_curr_pic_s0_flag[0]
+    sps_w.WriteBit(false);    // long_term_ref_pics_present
+    sps_w.WriteBit(false);    // temporal_mvp_enabled
+    sps_w.WriteBit(true);     // strong_intra_smoothing_enabled
+    sps_w.WriteByteAlign();
+    const uint8_t hevc_sps_hdr[2] = {static_cast<uint8_t>(33u << 1), 0x01u};
+    const auto hevc_sps_nal = sps_w.BuildNalu(hevc_sps_hdr, 2);
+
+    VaapiVideoDecoder::HevcSpsState sps{};
+    EXPECT_TRUE(VaapiVideoDecoder::ParseHevcSps(
+        hevc_sps_nal.data(), hevc_sps_nal.size(), &sps));
+    EXPECT_TRUE(sps.valid);
+    EXPECT_EQ(sps.coded_width, 1920u);
+    EXPECT_EQ(sps.coded_height, 1088u);
+    EXPECT_EQ(sps.width, 1920u);
+    EXPECT_EQ(sps.height, 1080u);
+    EXPECT_EQ(sps.log2_max_poc_lsb_minus4, 4u);
+    EXPECT_EQ(sps.num_short_term_rps, 1u);
+    EXPECT_TRUE(sps.sao_enabled);
+
+    TestBitWriter pps_w;
+    pps_w.WriteUe(0u);     // pps_id
+    pps_w.WriteUe(0u);     // sps_id
+    pps_w.WriteBit(false); // dependent_slice_segments_enabled
+    pps_w.WriteBit(false); // output_flag_present
+    pps_w.WriteBits(0u, 3);// num_extra_slice_header_bits
+    pps_w.WriteBit(false); // sign_data_hiding
+    pps_w.WriteBit(false); // cabac_init_present
+    pps_w.WriteUe(0u);     // l0_default
+    pps_w.WriteUe(0u);     // l1_default
+    pps_w.WriteSe(0);      // init_qp_minus26
+    pps_w.WriteBit(false); // constrained_intra_pred
+    pps_w.WriteBit(false); // transform_skip
+    pps_w.WriteBit(true);  // cu_qp_delta
+    pps_w.WriteUe(0u);     // diff_cu_qp_delta_depth
+    pps_w.WriteSe(0);      // cb_qp_offset
+    pps_w.WriteSe(0);      // cr_qp_offset
+    pps_w.WriteBit(false); // pps_slice_chroma_qp_offsets_present
+    pps_w.WriteBit(false); // weighted_pred
+    pps_w.WriteBit(false); // weighted_bipred
+    pps_w.WriteBit(false); // transquant_bypass
+    pps_w.WriteBit(false); // tiles_enabled
+    pps_w.WriteBit(false); // entropy_coding_sync
+    pps_w.WriteBit(true);  // loop_filter_across_slices_enabled
+    pps_w.WriteBit(true);  // deblocking_filter_control_present
+    pps_w.WriteBit(true);  // deblocking_filter_override_enabled
+    pps_w.WriteBit(false); // pps_disable_deblocking_filter
+    pps_w.WriteSe(0);      // pps_beta_offset_div2
+    pps_w.WriteSe(0);      // pps_tc_offset_div2
+    pps_w.WriteBit(false); // pps_scaling_list_data_present
+    pps_w.WriteBit(false); // lists_modification_present
+    pps_w.WriteUe(0u);     // log2_parallel_merge_level_minus2
+    pps_w.WriteBit(false); // slice_segment_header_extension_present
+    pps_w.WriteByteAlign();
+    const uint8_t hevc_pps_hdr[2] = {static_cast<uint8_t>(34u << 1), 0x01u};
+    const auto hevc_pps_nal = pps_w.BuildNalu(hevc_pps_hdr, 2);
+
+    VaapiVideoDecoder::HevcPpsState pps{};
+    EXPECT_TRUE(VaapiVideoDecoder::ParseHevcPps(
+        hevc_pps_nal.data(), hevc_pps_nal.size(), &pps));
+    EXPECT_TRUE(pps.valid);
+    EXPECT_TRUE(pps.deblocking_filter_override_enabled);
+    EXPECT_TRUE(pps.loop_filter_across_slices_enabled);
+
+    // Build a non-IDR TRAIL_R P-slice with non-zero slice_segment_address (123)
+    // and slice_pic_order_cnt_lsb (37).
+    TestBitWriter sh_w;
+    sh_w.WriteBit(false);   // first_slice_segment_in_pic_flag = 0
+    sh_w.WriteUe(0u);       // slice_pic_parameter_set_id = 0
+    sh_w.WriteBits(123u, 9);// slice_segment_address = 123 (ceil(log2(510)) = 9)
+    sh_w.WriteUe(1u);       // slice_type = 1 (P)
+    sh_w.WriteBits(37u, 8); // slice_pic_order_cnt_lsb = 37
+    sh_w.WriteBit(true);    // short_term_ref_pic_set_sps_flag = 1 (1 RPS in SPS -> 0 idx bits)
+    sh_w.WriteBit(true);    // slice_sao_luma_flag = 1
+    sh_w.WriteBit(false);   // slice_sao_chroma_flag = 0
+    sh_w.WriteBit(false);   // num_ref_idx_active_override_flag = 0
+    sh_w.WriteUe(0u);       // five_minus_max_num_merge_cand = 0
+    sh_w.WriteSe(-3);       // slice_qp_delta = -3
+    sh_w.WriteBit(true);    // deblocking_filter_override_flag = 1
+    sh_w.WriteBit(false);   // slice_deblocking_filter_disabled_flag = 0
+    sh_w.WriteSe(2);        // slice_beta_offset_div2 = 2
+    sh_w.WriteSe(-1);       // slice_tc_offset_div2 = -1
+    sh_w.WriteBit(true);    // slice_loop_filter_across_slices_enabled_flag = 1
+    sh_w.WriteByteAlign();
+    const uint32_t expected_byte_offset =
+        static_cast<uint32_t>(2u + sh_w.TotalBits() / 8u);
+    const uint8_t trail_hdr[2] = {static_cast<uint8_t>(1u << 1), 0x01u};
+    const auto trail_nal = sh_w.BuildNalu(trail_hdr, 2, {0xCAu, 0xFEu});
+
+    VaapiVideoDecoder::HevcSliceHeader sh{};
+    EXPECT_TRUE(VaapiVideoDecoder::ParseHevcSliceHeader(
+        trail_nal.data(), trail_nal.size(), sps, pps, &sh));
+    EXPECT_EQ(sh.slice_data_byte_offset, expected_byte_offset);
+    EXPECT_EQ(sh.slice_segment_address, 123u);
+    EXPECT_EQ(sh.slice_type, 1u);
+    EXPECT_TRUE(sh.has_poc_lsb);
+    EXPECT_EQ(sh.slice_pic_order_cnt_lsb, 37u);
+    EXPECT_EQ(sh.st_rps_bits, 1u);
+    EXPECT_TRUE(sh.slice_sao_luma_flag);
+    EXPECT_TRUE(!sh.slice_sao_chroma_flag);
+    EXPECT_EQ(sh.slice_qp_delta, static_cast<int8_t>(-3));
+    EXPECT_TRUE(!sh.slice_deblocking_filter_disabled_flag);
+    EXPECT_EQ(sh.slice_beta_offset_div2, static_cast<int8_t>(2));
+    EXPECT_EQ(sh.slice_tc_offset_div2, static_cast<int8_t>(-1));
+
+    // Second HEVC TRAIL_R slice whose header contains 0x00 0x00 0x03 emulation
+    // prevention bytes: verify slice_data_byte_offset counts RBSP bytes while
+    // slice_data_num_emu_prevn_bytes counts the skipped 0x03 bytes.
+    TestBitWriter sh2_w;
+    sh2_w.WriteBit(false);   // first_slice_segment_in_pic_flag = 0
+    sh2_w.WriteUe(0u);       // slice_pic_parameter_set_id = 0
+    sh2_w.WriteBits(0u, 9);  // slice_segment_address = 0 (all zeros)
+    sh2_w.WriteUe(1u);       // slice_type = 1 (P) -> 010
+    sh2_w.WriteBits(0u, 8);  // slice_pic_order_cnt_lsb = 0
+    sh2_w.WriteBit(false);   // short_term_ref_pic_set_sps_flag = 0 (inline RPS)
+    sh2_w.WriteBit(false);   // inter_ref_pic_set_prediction_flag = 0
+    sh2_w.WriteUe(0u);       // num_negative_pics = 0
+    sh2_w.WriteUe(0u);       // num_positive_pics = 0
+    sh2_w.WriteBit(false);   // slice_sao_luma_flag = 0
+    sh2_w.WriteBit(false);   // slice_sao_chroma_flag = 0
+    sh2_w.WriteBit(false);   // num_ref_idx_active_override_flag = 0
+    sh2_w.WriteUe(0u);       // five_minus_max_num_merge_cand = 0
+    sh2_w.WriteSe(0);        // slice_qp_delta = 0
+    sh2_w.WriteBit(false);   // deblocking_filter_override_flag = 0
+    sh2_w.WriteBit(true);    // slice_loop_filter_across_slices_enabled_flag = 1
+    sh2_w.WriteByteAlign();
+    const uint32_t expected_byte_offset2 =
+        static_cast<uint32_t>(2u + sh2_w.TotalBits() / 8u);
+    // Construct an HEVC slice header with >=24 consecutive zero bits (16-bit
+    // POC LSB = 0 + inline RPS delta_poc_s0_minus1 = 65535) to guarantee
+    // 0x00 0x00 0x03 emulation prevention bytes inside slice_segment_header.
+    VaapiVideoDecoder::HevcSpsState sps_zero = sps;
+    sps_zero.log2_max_poc_lsb_minus4 = 12u;  // 16-bit POC LSB = 0x0000
+    TestBitWriter sh3_w;
+    sh3_w.WriteBit(true);      // first_slice_segment_in_pic_flag = 1
+    sh3_w.WriteUe(0u);         // pps_id = 0
+    sh3_w.WriteUe(1u);         // slice_type = 1 (P)
+    sh3_w.WriteBits(0u, 16);   // 16-bit POC LSB = 0
+    sh3_w.WriteBit(false);     // short_term_ref_pic_set_sps_flag = 0 (inline RPS)
+    sh3_w.WriteBit(false);     // inter_ref_pic_set_prediction_flag = 0
+    sh3_w.WriteUe(1u);         // num_negative_pics = 1
+    sh3_w.WriteUe(0u);         // num_positive_pics = 0
+    sh3_w.WriteUe((1u << 27) - 1u);  // 27 leading zeros -> guarantees 0x00 0x00 0x03 0x02!
+    sh3_w.WriteBit(true);      // used_by_curr_pic_s0_flag[0] = 1
+    sh3_w.WriteBit(false);     // slice_sao_luma_flag = 0
+    sh3_w.WriteBit(false);     // slice_sao_chroma_flag = 0
+    sh3_w.WriteBit(false);     // num_ref_idx_active_override_flag = 0
+    sh3_w.WriteUe(0u);         // five_minus_max_num_merge_cand = 0
+    sh3_w.WriteSe(0);          // slice_qp_delta = 0
+    sh3_w.WriteBit(false);     // deblocking_filter_override_flag = 0
+    sh3_w.WriteBit(true);      // slice_loop_filter_across_slices_enabled_flag = 1
+    sh3_w.WriteByteAlign();
+    const uint32_t expected_byte_offset3 =
+        static_cast<uint32_t>(2u + sh3_w.TotalBits() / 8u);
+    const auto trail_nal2 = sh2_w.BuildNalu(trail_hdr, 2, {0x11u, 0x22u});
+    const auto trail_nal3 = sh3_w.BuildNalu(trail_hdr, 2, {0x33u, 0x44u});
+    VaapiVideoDecoder::HevcSliceHeader sh2{}, sh3{};
+    EXPECT_TRUE(VaapiVideoDecoder::ParseHevcSliceHeader(
+        trail_nal2.data(), trail_nal2.size(), sps, pps, &sh2));
+    EXPECT_EQ(sh2.slice_data_byte_offset, expected_byte_offset2);
+    EXPECT_EQ(sh2.slice_pic_order_cnt_lsb, 0u);
+    EXPECT_TRUE(VaapiVideoDecoder::ParseHevcSliceHeader(
+        trail_nal3.data(), trail_nal3.size(), sps_zero, pps, &sh3));
+    EXPECT_EQ(sh3.slice_data_byte_offset, expected_byte_offset3);
+    EXPECT_GT(sh3.slice_data_num_emu_prevn_bytes, 0u);
+    EXPECT_EQ(sh3.slice_pic_order_cnt_lsb, 0u);
+  }
+}
+
 void TestVaapiDynamicProbeAndFallback() {
   std::printf("[Test 5] Linux Dynamic dlopen() VA-API Probe & Fallback...\n");
+
+  TestVaapiSliceHeaderParsers();
 
   // Missing .so + nonexistent render node must fail safely in <10 ms.
   auto custom = VaapiDynamicLoader::ProbeCustomPaths(

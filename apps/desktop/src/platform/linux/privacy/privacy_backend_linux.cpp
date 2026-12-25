@@ -108,15 +108,18 @@ class LinuxPrivacyBackend final : public PrivacyBackend {
     if (wake_ < 0)
       return {false, false, "Cannot create Linux privacy wake event"};
     if (!StartGuard()) return {false, false, failure_};
+    // Drain any queued replies before issuing a mode-switched query so an
+    // older reply cannot prematurely satisfy the new query.
+    ReadReplies();
+    if (socket_ < 0) return {false, false, failure_};
     if (prefer_display_off_ != display_off) {
       discovered_ = false;
     }
     prefer_display_off_ = display_off;
-    if (!Send(display_off ? LinuxPrivacyCommand::prefer_display_off
-                          : LinuxPrivacyCommand::prefer_overlay)) {
+    if (!Send(display_off ? LinuxPrivacyCommand::query_display_off
+                          : LinuxPrivacyCommand::query_overlay)) {
       return {false, false, failure_};
     }
-    if (!Send(LinuxPrivacyCommand::query)) return {false, false, failure_};
     // The first query also serves automatic privacy on the first connection.
     // Bound process startup so an unavailable helper cannot stall the GUI.
     ReadReplies();

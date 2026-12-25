@@ -7,6 +7,7 @@
 #ifndef _CLIPBOARD_TEXT_CHANNELS_H_
 #define _CLIPBOARD_TEXT_CHANNELS_H_
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -61,7 +62,8 @@ class ClipboardTextChannels {
                                            std::string_view plain) {
     if (html.empty() || html.size() > kMaxHtmlBytes ||
         plain.size() > kMaxTextBytes ||
-        html.size() + plain.size() + kRichHtmlHeaderBytes > kMaxHtmlBytes) {
+        html.size() > kMaxHtmlBytes - kRichHtmlHeaderBytes ||
+        plain.size() > kMaxHtmlBytes - kRichHtmlHeaderBytes - html.size()) {
       return {};
     }
     if (!web_clipboard::ValidText(html, kMaxHtmlBytes)) return {};
@@ -80,9 +82,8 @@ class ClipboardTextChannels {
     if (std::memcmp(data.data(), kRichHtmlMagic, 4) != 0) return false;
     const uint32_t html_len = web_clipboard::Read32(data.data() + 4);
     const uint32_t plain_len = web_clipboard::Read32(data.data() + 8);
-    if (html_len == 0 ||
-        static_cast<size_t>(html_len) + static_cast<size_t>(plain_len) !=
-            data.size() - kRichHtmlHeaderBytes) {
+    const size_t body = data.size() - kRichHtmlHeaderBytes;
+    if (html_len == 0 || html_len > body || plain_len != body - html_len) {
       return false;
     }
     const std::string_view html = data.substr(kRichHtmlHeaderBytes, html_len);
@@ -128,31 +129,68 @@ class ClipboardTextChannels {
   }
 
   static std::string ExtractHtmlFromWindowsCfHtml(std::string_view cf_html) {
+    if (cf_html.empty()) return {};
+    constexpr size_t kHeaderScanLimit = 1024;
+    const std::string_view header_view =
+        cf_html.substr(0, (std::min)(cf_html.size(), kHeaderScanLimit));
+    auto find_header_key = [&](std::string_view key) -> size_t {
+      size_t from = 0;
+      while (from < header_view.size()) {
+        const size_t pos = header_view.find(key, from);
+        if (pos == std::string_view::npos) return std::string_view::npos;
+        if (pos == 0 || header_view[pos - 1] == '\n' || header_view[pos - 1] == '\r') {
+          return pos;
+        }
+        from = pos + 1;
+      }
+      return std::string_view::npos;
+    };
+    const bool has_cf_header =
+        find_header_key("StartFragment:") != std::string_view::npos ||
+        find_header_key("StartHTML:") != std::string_view::npos;
     auto parse_offset = [&](std::string_view key, size_t& val) -> bool {
-      const size_t pos = cf_html.find(key);
+      const size_t pos = find_header_key(key);
       if (pos == std::string_view::npos) return false;
       size_t p = pos + key.size();
       while (p < cf_html.size() && (cf_html[p] == ' ' || cf_html[p] == '\t')) ++p;
       if (p >= cf_html.size() || cf_html[p] < '0' || cf_html[p] > '9') return false;
+      const size_t max_val = cf_html.size();
       size_t parsed = 0;
       while (p < cf_html.size() && cf_html[p] >= '0' && cf_html[p] <= '9') {
-        parsed = parsed * 10u + static_cast<size_t>(cf_html[p++] - '0');
+        const size_t digit = static_cast<size_t>(cf_html[p++] - '0');
+        if (digit > max_val || parsed > (max_val - digit) / 10u) return false;
+        parsed = parsed * 10u + digit;
+      }
+      if (p < cf_html.size() && cf_html[p] != '\r' && cf_html[p] != '\n' &&
+          cf_html[p] != ' ' && cf_html[p] != '\t') {
+        return false;
       }
       val = parsed;
       return true;
     };
+    auto extract_validated = [&](size_t start, size_t end) -> std::string {
+      if (start >= end || end > cf_html.size()) return {};
+      const size_t len = end - start;
+      if (len > kMaxHtmlBytes) return {};
+      const std::string_view slice = cf_html.substr(start, len);
+      if (!web_clipboard::ValidText(slice, kMaxHtmlBytes)) return {};
+      return std::string(slice);
+    };
     size_t start_frag = 0, end_frag = 0;
     if (parse_offset("StartFragment:", start_frag) &&
-        parse_offset("EndFragment:", end_frag) &&
-        start_frag < end_frag && end_frag <= cf_html.size()) {
-      return std::string(cf_html.substr(start_frag, end_frag - start_frag));
+        parse_offset("EndFragment:", end_frag)) {
+      if (auto extracted = extract_validated(start_frag, end_frag); !extracted.empty()) {
+        return extracted;
+      }
     }
     size_t start_html = 0, end_html = 0;
     if (parse_offset("StartHTML:", start_html) &&
-        parse_offset("EndHTML:", end_html) &&
-        start_html < end_html && end_html <= cf_html.size()) {
-      return std::string(cf_html.substr(start_html, end_html - start_html));
+        parse_offset("EndHTML:", end_html)) {
+      if (auto extracted = extract_validated(start_html, end_html); !extracted.empty()) {
+        return extracted;
+      }
     }
+    if (has_cf_header) return {};
     // Raw HTML fragment without CF_HTML headers.
     if (web_clipboard::ValidText(cf_html, kMaxHtmlBytes)) {
       return std::string(cf_html);

@@ -366,6 +366,7 @@ void WgcSessionImpl::FrameMailbox::Pause() {
   winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame discarded{nullptr};
   std::lock_guard lock(mutex);
   paused = true;
+  superseded_frame = false;
   std::swap(frame, discarded);
 }
 
@@ -657,6 +658,7 @@ int WgcSessionImpl::StartCaptureLocked(bool show_cursor) {
                 std::lock_guard lock(box->mutex);
                 if (box->paused) return;
                 wake = !box->frame;
+                if (box->frame) box->superseded_frame = true;
                 std::swap(box->frame, frame);
               }
               if (wake) SetEvent(event->get());
@@ -827,11 +829,13 @@ WgcSession::SampleResult WgcSessionImpl::Sample(
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame frame{nullptr};
     HRESULT error;
     bool closed;
+    bool superseded_frame = false;
     {
       std::lock_guard lock(mailbox_->mutex);
       std::swap(mailbox_->frame, frame);
       error = std::exchange(mailbox_->error, S_OK);
       closed = mailbox_->closed;
+      superseded_frame = std::exchange(mailbox_->superseded_frame, false);
     }
     if (closed) {
       frame = nullptr;
@@ -942,7 +946,7 @@ WgcSession::SampleResult WgcSessionImpl::Sample(
       if (poll.transitioned_to_idle) {
         if (frame) {
           window_compositor_->ResetMainSnapshot();
-          result.delivered_frame = ReadFrameLocked(frame);
+          result.delivered_frame = ReadFrameLocked(frame, superseded_frame);
           result.display_refresh_hz = display_refresh_hz_;
         } else {
           if (window_compositor_->HasMainSnapshot()) {
@@ -967,7 +971,7 @@ WgcSession::SampleResult WgcSessionImpl::Sample(
     } else {
       // Keep repeat_after_ intact if ReadFrameLocked returns early without
       // delivering a frame (e.g. pool recreate on resize or HDR toggle).
-      result.delivered_frame = ReadFrameLocked(frame);
+      result.delivered_frame = ReadFrameLocked(frame, superseded_frame);
       result.display_refresh_hz = display_refresh_hz_;
     }
   } catch (const winrt::hresult_error& error) {
@@ -980,7 +984,8 @@ WgcSession::SampleResult WgcSessionImpl::Sample(
 }
 
 bool WgcSessionImpl::ReadFrameLocked(
-    const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame) {
+    const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame,
+    bool superseded_frame) {
   const auto frame_size = frame.ContentSize();
   if (frame_size.Width < 2 || frame_size.Height < 2) {
     frame.Close();
@@ -1027,17 +1032,26 @@ bool WgcSessionImpl::ReadFrameLocked(
   }
 
   std::vector<CaptureDirtyRect> dirty_rects;
-  bool empty_dirty_frame = false;
-  const bool got_dirty_regions = ExtractFrameDirtyRectsLocked(
-      frame, frame_size.Width, frame_size.Height, dirty_rects,
-      &empty_dirty_frame);
-  if (got_dirty_regions && empty_dirty_frame && has_delivered_initial_frame_) {
-    // Win11 24H2 DirtyRegionMode::ReportOnly reported zero dirty regions on an
-    // unchanged desktop: skip redundant GPU shader conversion and readback.
-    frame.Close();
-    return false;
+  if (!superseded_frame) {
+    bool empty_dirty_frame = false;
+    const bool got_dirty_regions = ExtractFrameDirtyRectsLocked(
+        frame, frame_size.Width, frame_size.Height, dirty_rects,
+        &empty_dirty_frame);
+    if (got_dirty_regions && empty_dirty_frame &&
+        has_delivered_initial_frame_) {
+      // Win11 24H2 DirtyRegionMode::ReportOnly reported zero dirty regions on an
+      // unchanged desktop: skip redundant GPU shader conversion and readback.
+      frame.Close();
+      return false;
+    }
+    if (!got_dirty_regions) {
+      dirty_rects.clear();
+    }
   }
-  if (!got_dirty_regions || dirty_rects.empty()) {
+  if (dirty_rects.empty()) {
+    // Either dirty metadata was unavailable or an earlier frame in FrameMailbox
+    // was superseded before consumption: fall back to full-frame dirty region
+    // so no dropped-frame update is skipped or degraded as static background.
     dirty_rects.push_back(
         {0, 0, frame_size.Width & ~1, frame_size.Height & ~1});
   }

@@ -5,10 +5,12 @@
 #include <map>
 
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
+#include <X11/XKBlib.h>
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
 
 #include <dbus/dbus.h>
+#include <linux/input-event-codes.h>
 #endif
 
 #include "linux_evdev_keycode.h"
@@ -46,6 +48,112 @@ int NormalizeFallbackKeysym(int keysym) {
     return keysym - XK_A + XK_a;
   }
   return keysym;
+}
+
+bool ResolveStandardKeysymToEvdev(int keysym, int* evdev_out,
+                                  bool* needs_shift_out) {
+  if (!evdev_out || !needs_shift_out) return false;
+  auto set = [&](int code, bool shift) {
+    *evdev_out = code;
+    *needs_shift_out = shift;
+    return true;
+  };
+  switch (keysym) {
+    case XK_Return:
+    case XK_KP_Enter:
+      return set(KEY_ENTER, false);
+    case XK_Tab:
+      return set(KEY_TAB, false);
+    case XK_BackSpace:
+      return set(KEY_BACKSPACE, false);
+    case XK_Escape:
+      return set(KEY_ESC, false);
+    case XK_space:
+      return set(KEY_SPACE, false);
+    case XK_minus:
+      return set(KEY_MINUS, false);
+    case XK_underscore:
+      return set(KEY_MINUS, true);
+    case XK_equal:
+      return set(KEY_EQUAL, false);
+    case XK_plus:
+      return set(KEY_EQUAL, true);
+    case XK_bracketleft:
+      return set(KEY_LEFTBRACE, false);
+    case XK_braceleft:
+      return set(KEY_LEFTBRACE, true);
+    case XK_bracketright:
+      return set(KEY_RIGHTBRACE, false);
+    case XK_braceright:
+      return set(KEY_RIGHTBRACE, true);
+    case XK_backslash:
+      return set(KEY_BACKSLASH, false);
+    case XK_bar:
+      return set(KEY_BACKSLASH, true);
+    case XK_semicolon:
+      return set(KEY_SEMICOLON, false);
+    case XK_colon:
+      return set(KEY_SEMICOLON, true);
+    case XK_apostrophe:
+      return set(KEY_APOSTROPHE, false);
+    case XK_quotedbl:
+      return set(KEY_APOSTROPHE, true);
+    case XK_grave:
+      return set(KEY_GRAVE, false);
+    case XK_asciitilde:
+      return set(KEY_GRAVE, true);
+    case XK_comma:
+      return set(KEY_COMMA, false);
+    case XK_less:
+      return set(KEY_COMMA, true);
+    case XK_period:
+      return set(KEY_DOT, false);
+    case XK_greater:
+      return set(KEY_DOT, true);
+    case XK_slash:
+      return set(KEY_SLASH, false);
+    case XK_question:
+      return set(KEY_SLASH, true);
+    case XK_exclam:
+      return set(KEY_1, true);
+    case XK_at:
+      return set(KEY_2, true);
+    case XK_numbersign:
+      return set(KEY_3, true);
+    case XK_dollar:
+      return set(KEY_4, true);
+    case XK_percent:
+      return set(KEY_5, true);
+    case XK_asciicircum:
+      return set(KEY_6, true);
+    case XK_ampersand:
+      return set(KEY_7, true);
+    case XK_asterisk:
+      return set(KEY_8, true);
+    case XK_parenleft:
+      return set(KEY_9, true);
+    case XK_parenright:
+      return set(KEY_0, true);
+    default:
+      break;
+  }
+  if (keysym >= XK_0 && keysym <= XK_9) {
+    static constexpr int kDigitEvdev[10] = {
+        KEY_0, KEY_1, KEY_2, KEY_3, KEY_4,
+        KEY_5, KEY_6, KEY_7, KEY_8, KEY_9};
+    return set(kDigitEvdev[keysym - XK_0], false);
+  }
+  static constexpr int kLetterEvdev[26] = {
+      KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I,
+      KEY_J, KEY_K, KEY_L, KEY_M, KEY_N, KEY_O, KEY_P, KEY_Q, KEY_R,
+      KEY_S, KEY_T, KEY_U, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z};
+  if (keysym >= XK_a && keysym <= XK_z) {
+    return set(kLetterEvdev[keysym - XK_a], false);
+  }
+  if (keysym >= XK_A && keysym <= XK_Z) {
+    return set(kLetterEvdev[keysym - XK_A], true);
+  }
+  return false;
 }
 
 std::string MakeToken(const char* prefix) {
@@ -419,197 +527,218 @@ bool PlatformKeyboardCapturer::InitWaylandPortal() {
     return true;
   }
 
-  DBusError error;
-  dbus_error_init(&error);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const bool allow_eis = (attempt == 0);
+    DBusError error;
+    dbus_error_init(&error);
 
-  dbus_connection_ = dbus_bus_get_private(DBUS_BUS_SESSION, &error);
-  if (!dbus_connection_) {
-    wayland_portal_unavailable_ = dbus_error_has_name(&error, DBUS_ERROR_NO_SERVER) ||
-                                  dbus_error_has_name(&error, DBUS_ERROR_FILE_NOT_FOUND) ||
-                                  dbus_error_has_name(&error, DBUS_ERROR_NOT_SUPPORTED);
-    LogDbusError("dbus_bus_get_private", &error);
-    dbus_error_free(&error);
-    return false;
-  }
-  dbus_connection_set_exit_on_disconnect(dbus_connection_, FALSE);
+    dbus_connection_ = dbus_bus_get_private(DBUS_BUS_SESSION, &error);
+    if (!dbus_connection_) {
+      wayland_portal_unavailable_ =
+          dbus_error_has_name(&error, DBUS_ERROR_NO_SERVER) ||
+          dbus_error_has_name(&error, DBUS_ERROR_FILE_NOT_FOUND) ||
+          dbus_error_has_name(&error, DBUS_ERROR_NOT_SUPPORTED);
+      LogDbusError("dbus_bus_get_private", &error);
+      dbus_error_free(&error);
+      return false;
+    }
+    dbus_connection_set_exit_on_disconnect(dbus_connection_, FALSE);
 
-  const std::string session_handle_token =
-      MakeToken("crossdeck_keyboard_session");
-  std::string request_path;
-  const bool create_ok = SendPortalRequestAndHandleResponse(
-      dbus_connection_, kPortalRemoteDesktopInterface, "CreateSession",
-      "CreateSession",
-      [&](DBusMessage* message) {
-        DBusMessageIter iter;
-        DBusMessageIter options;
-        dbus_message_iter_init_append(message, &iter);
-        dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
-                                         &options);
-        AppendDictEntryString(&options, "session_handle_token",
-                              session_handle_token);
-        AppendDictEntryString(&options, "handle_token",
-                              MakeToken("crossdeck_keyboard_req"));
-        dbus_message_iter_close_container(&iter, &options);
-        return true;
-      },
-      stopping_, kPortalSetupReplyTimeoutMs,
-      [&](uint32_t response_code, DBusMessageIter* results) {
-        if (response_code != 0) {
-          LOG_ERROR("RemoteDesktop.CreateSession denied, response={}",
-                    response_code);
-          return false;
-        }
+    const std::string session_handle_token =
+        MakeToken("crossdeck_keyboard_session");
+    std::string request_path;
+    const bool create_ok = SendPortalRequestAndHandleResponse(
+        dbus_connection_, kPortalRemoteDesktopInterface, "CreateSession",
+        "CreateSession",
+        [&](DBusMessage* message) {
+          DBusMessageIter iter;
+          DBusMessageIter options;
+          dbus_message_iter_init_append(message, &iter);
+          dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
+                                           &options);
+          AppendDictEntryString(&options, "session_handle_token",
+                                session_handle_token);
+          AppendDictEntryString(&options, "handle_token",
+                                MakeToken("crossdeck_keyboard_req"));
+          dbus_message_iter_close_container(&iter, &options);
+          return true;
+        },
+        stopping_, kPortalSetupReplyTimeoutMs,
+        [&](uint32_t response_code, DBusMessageIter* results) {
+          if (response_code != 0) {
+            LOG_ERROR("RemoteDesktop.CreateSession denied, response={}",
+                      response_code);
+            return false;
+          }
 
-        DBusMessageIter dict;
-        dbus_message_iter_recurse(results, &dict);
-        while (dbus_message_iter_get_arg_type(&dict) != DBUS_TYPE_INVALID) {
-          if (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
-            DBusMessageIter entry;
-            dbus_message_iter_recurse(&dict, &entry);
+          DBusMessageIter dict;
+          dbus_message_iter_recurse(results, &dict);
+          while (dbus_message_iter_get_arg_type(&dict) != DBUS_TYPE_INVALID) {
+            if (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
+              DBusMessageIter entry;
+              dbus_message_iter_recurse(&dict, &entry);
 
-            const char* key = nullptr;
-            dbus_message_iter_get_basic(&entry, &key);
-            if (key && dbus_message_iter_next(&entry) &&
-                dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT &&
-                strcmp(key, "session_handle") == 0) {
-              DBusMessageIter variant;
-              std::string parsed_handle;
-              dbus_message_iter_recurse(&entry, &variant);
-              if (ReadPathLikeVariant(&variant, &parsed_handle) &&
-                  !parsed_handle.empty()) {
-                wayland_session_handle_ = parsed_handle;
-                break;
+              const char* key = nullptr;
+              dbus_message_iter_get_basic(&entry, &key);
+              if (key && dbus_message_iter_next(&entry) &&
+                  dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT &&
+                  strcmp(key, "session_handle") == 0) {
+                DBusMessageIter variant;
+                std::string parsed_handle;
+                dbus_message_iter_recurse(&entry, &variant);
+                if (ReadPathLikeVariant(&variant, &parsed_handle) &&
+                    !parsed_handle.empty()) {
+                  wayland_session_handle_ = parsed_handle;
+                  break;
+                }
               }
             }
+            dbus_message_iter_next(&dict);
           }
-          dbus_message_iter_next(&dict);
-        }
-        return true;
-      },
-      &request_path, &wayland_portal_unavailable_);
+          return true;
+        },
+        &request_path, &wayland_portal_unavailable_);
 
-  if (!create_ok) {
-    CleanupWaylandPortal();
-    return false;
-  }
+    if (!create_ok) {
+      CleanupWaylandPortal();
+      return false;
+    }
 
-  if (wayland_session_handle_.empty()) {
-    wayland_session_handle_ =
-        BuildSessionHandleFromRequestPath(request_path, session_handle_token);
-  }
+    if (wayland_session_handle_.empty()) {
+      wayland_session_handle_ =
+          BuildSessionHandleFromRequestPath(request_path, session_handle_token);
+    }
 
-  if (wayland_session_handle_.empty()) {
-    LOG_ERROR("RemoteDesktop.CreateSession did not return session handle");
-    CleanupWaylandPortal();
-    return false;
-  }
+    if (wayland_session_handle_.empty()) {
+      LOG_ERROR("RemoteDesktop.CreateSession did not return session handle");
+      CleanupWaylandPortal();
+      return false;
+    }
 
-  const char* session_handle = wayland_session_handle_.c_str();
-  const bool select_ok = SendPortalRequestAndHandleResponse(
-      dbus_connection_, kPortalRemoteDesktopInterface, "SelectDevices",
-      "SelectDevices",
-      [&](DBusMessage* message) {
-        DBusMessageIter iter;
-        DBusMessageIter options;
-        dbus_message_iter_init_append(message, &iter);
-        dbus_message_iter_append_basic(&iter, DBUS_TYPE_OBJECT_PATH,
-                                       &session_handle);
-        dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
-                                         &options);
-        AppendDictEntryUint32(&options, "types", kRemoteDesktopDeviceKeyboard);
-        AppendDictEntryString(&options, "handle_token",
-                              MakeToken("crossdeck_keyboard_req"));
-        dbus_message_iter_close_container(&iter, &options);
-        return true;
-      },
-      stopping_, kPortalSetupReplyTimeoutMs,
-      [](uint32_t response_code, DBusMessageIter*) {
-        if (response_code != 0) {
-          LOG_ERROR("RemoteDesktop.SelectDevices denied, response={}",
-                    response_code);
-          return false;
-        }
-        return true;
-      });
+    const char* session_handle = wayland_session_handle_.c_str();
+    const bool select_ok = SendPortalRequestAndHandleResponse(
+        dbus_connection_, kPortalRemoteDesktopInterface, "SelectDevices",
+        "SelectDevices",
+        [&](DBusMessage* message) {
+          DBusMessageIter iter;
+          DBusMessageIter options;
+          dbus_message_iter_init_append(message, &iter);
+          dbus_message_iter_append_basic(&iter, DBUS_TYPE_OBJECT_PATH,
+                                         &session_handle);
+          dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
+                                           &options);
+          AppendDictEntryUint32(&options, "types",
+                                kRemoteDesktopDeviceKeyboard);
+          AppendDictEntryString(&options, "handle_token",
+                                MakeToken("crossdeck_keyboard_req"));
+          dbus_message_iter_close_container(&iter, &options);
+          return true;
+        },
+        stopping_, kPortalSetupReplyTimeoutMs,
+        [](uint32_t response_code, DBusMessageIter*) {
+          if (response_code != 0) {
+            LOG_ERROR("RemoteDesktop.SelectDevices denied, response={}",
+                      response_code);
+            return false;
+          }
+          return true;
+        });
 
-  if (!select_ok) {
-    CleanupWaylandPortal();
-    return false;
-  }
+    if (!select_ok) {
+      CleanupWaylandPortal();
+      return false;
+    }
 
-  const char* parent_window = "";
-  bool keyboard_granted = false;
-  const bool start_ok = SendPortalRequestAndHandleResponse(
-      dbus_connection_, kPortalRemoteDesktopInterface, "Start", "Start",
-      [&](DBusMessage* message) {
-        DBusMessageIter iter;
-        DBusMessageIter options;
-        dbus_message_iter_init_append(message, &iter);
-        dbus_message_iter_append_basic(&iter, DBUS_TYPE_OBJECT_PATH,
-                                       &session_handle);
-        dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING, &parent_window);
-        dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
-                                         &options);
-        AppendDictEntryString(&options, "handle_token",
-                              MakeToken("crossdeck_keyboard_req"));
-        dbus_message_iter_close_container(&iter, &options);
-        return true;
-      },
-      stopping_, kPortalStartPromptTimeoutMs,
-      [&](uint32_t response_code, DBusMessageIter* results) {
-        if (response_code != 0) {
-          LOG_ERROR("RemoteDesktop.Start denied, response={}", response_code);
-          return false;
-        }
+    const char* parent_window = "";
+    bool keyboard_granted = false;
+    const bool start_ok = SendPortalRequestAndHandleResponse(
+        dbus_connection_, kPortalRemoteDesktopInterface, "Start", "Start",
+        [&](DBusMessage* message) {
+          DBusMessageIter iter;
+          DBusMessageIter options;
+          dbus_message_iter_init_append(message, &iter);
+          dbus_message_iter_append_basic(&iter, DBUS_TYPE_OBJECT_PATH,
+                                         &session_handle);
+          dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING,
+                                         &parent_window);
+          dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
+                                           &options);
+          AppendDictEntryString(&options, "handle_token",
+                                MakeToken("crossdeck_keyboard_req"));
+          dbus_message_iter_close_container(&iter, &options);
+          return true;
+        },
+        stopping_, kPortalStartPromptTimeoutMs,
+        [&](uint32_t response_code, DBusMessageIter* results) {
+          if (response_code != 0) {
+            LOG_ERROR("RemoteDesktop.Start denied, response={}", response_code);
+            return false;
+          }
 
-        uint32_t granted_devices = 0;
-        DBusMessageIter dict;
-        dbus_message_iter_recurse(results, &dict);
-        while (dbus_message_iter_get_arg_type(&dict) != DBUS_TYPE_INVALID) {
-          if (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
-            DBusMessageIter entry;
-            dbus_message_iter_recurse(&dict, &entry);
+          uint32_t granted_devices = 0;
+          DBusMessageIter dict;
+          dbus_message_iter_recurse(results, &dict);
+          while (dbus_message_iter_get_arg_type(&dict) != DBUS_TYPE_INVALID) {
+            if (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
+              DBusMessageIter entry;
+              dbus_message_iter_recurse(&dict, &entry);
 
-            const char* key = nullptr;
-            dbus_message_iter_get_basic(&entry, &key);
-            if (key && dbus_message_iter_next(&entry) &&
-                dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT) {
-              DBusMessageIter variant;
-              dbus_message_iter_recurse(&entry, &variant);
-              if (strcmp(key, "devices") == 0) {
-                ReadUint32Like(&variant, &granted_devices);
+              const char* key = nullptr;
+              dbus_message_iter_get_basic(&entry, &key);
+              if (key && dbus_message_iter_next(&entry) &&
+                  dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT) {
+                DBusMessageIter variant;
+                dbus_message_iter_recurse(&entry, &variant);
+                if (strcmp(key, "devices") == 0) {
+                  ReadUint32Like(&variant, &granted_devices);
+                }
               }
             }
+            dbus_message_iter_next(&dict);
           }
-          dbus_message_iter_next(&dict);
-        }
 
-        keyboard_granted =
-            (granted_devices & kRemoteDesktopDeviceKeyboard) != 0;
-        if (!keyboard_granted) {
-          LOG_ERROR(
-              "RemoteDesktop.Start granted devices mask={}, keyboard not allowed",
-              granted_devices);
-          return false;
-        }
-        return true;
-      });
+          keyboard_granted =
+              (granted_devices & kRemoteDesktopDeviceKeyboard) != 0;
+          if (!keyboard_granted) {
+            LOG_ERROR(
+                "RemoteDesktop.Start granted devices mask={}, keyboard not "
+                "allowed",
+                granted_devices);
+            return false;
+          }
+          return true;
+        });
 
-  if (!start_ok) {
-    CleanupWaylandPortal();
-    return false;
+    if (!start_ok) {
+      CleanupWaylandPortal();
+      return false;
+    }
+
+    if (!keyboard_granted) {
+      LOG_ERROR("RemoteDesktop session started without keyboard permission");
+      CleanupWaylandPortal();
+      return false;
+    }
+
+    if (allow_eis) {
+      WaylandEiConnectStatus ei_status = WaylandEiConnectStatus::kNotAttempted;
+      wayland_ei_client_ = TryCreateWaylandEiClientForPortalSession(
+          dbus_connection_, wayland_session_handle_, kEiCapKeyboard,
+          &ei_status);
+      if (ei_status == WaylandEiConnectStatus::kHandshakeFailed) {
+        LOG_WARN(
+            "Standalone Wayland keyboard EIS handshake failed after "
+            "ConnectToEIS; closing EIS-tainted session and recreating a pure "
+            "D-Bus session");
+        CleanupWaylandPortal();
+        continue;
+      }
+    }
+
+    return true;
   }
 
-  if (!keyboard_granted) {
-    LOG_ERROR("RemoteDesktop session started without keyboard permission");
-    CleanupWaylandPortal();
-    return false;
-  }
-
-  wayland_ei_client_ = TryCreateWaylandEiClientForPortalSession(
-      dbus_connection_, wayland_session_handle_, kEiCapKeyboard);
-
-  return true;
+  return false;
 #else
   return false;
 #endif
@@ -657,9 +786,17 @@ int PlatformKeyboardCapturer::SendWaylandKeyboardCommand(int key_code, bool is_d
 
   const int evdev_keycode =
       ResolveLinuxEvdevKeycodeFromWindowsKey(key_code, scan_code, extended);
-  if (evdev_keycode >= 0 &&
-      NotifyWaylandKeyboardKeycode(evdev_keycode, key_state)) {
-    return 0;
+  if (evdev_keycode >= 0) {
+    if (NotifyWaylandKeyboardKeycode(evdev_keycode, key_state)) {
+      return 0;
+    }
+    if (wayland_ei_client_) {
+      LOG_ERROR(
+          "Failed to send Wayland EIS keyboard keycode event, vk_code={}, "
+          "evdev_keycode={}, is_down={}",
+          key_code, evdev_keycode, is_down);
+      return -3;
+    }
   }
 
   const auto key_it = vkCodeToX11KeySym.find(key_code);
@@ -709,6 +846,62 @@ int PlatformKeyboardCapturer::SendWaylandKeyboardCommand(int key_code, bool is_d
 
 bool PlatformKeyboardCapturer::NotifyWaylandKeyboardKeysym(int keysym, uint32_t state) {
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
+  if (wayland_ei_client_) {
+    // Portal spec disables D-Bus NotifyKeyboardKeysym after ConnectToEIS.
+    // Translate to a legal evdev keycode (+ Shift when required) for EIS,
+    // and never blindly issue a disabled D-Bus call.
+    int evdev_keycode = -1;
+    bool needs_shift = false;
+    if (display_) {
+      std::lock_guard<std::mutex> lock(x11_injection_mutex_);
+      const KeyCode x11_keycode =
+          XKeysymToKeycode(display_, static_cast<KeySym>(keysym));
+      if (x11_keycode > 8) {
+        const KeySym level0 = XkbKeycodeToKeysym(display_, x11_keycode, 0, 0);
+        const KeySym level1 = XkbKeycodeToKeysym(display_, x11_keycode, 0, 1);
+        if (level0 == static_cast<KeySym>(keysym)) {
+          evdev_keycode = static_cast<int>(x11_keycode) - 8;
+          needs_shift = false;
+        } else if (level1 == static_cast<KeySym>(keysym)) {
+          evdev_keycode = static_cast<int>(x11_keycode) - 8;
+          needs_shift = true;
+        }
+      }
+    }
+    if (evdev_keycode < 0) {
+      ResolveStandardKeysymToEvdev(keysym, &evdev_keycode, &needs_shift);
+    }
+    if (evdev_keycode < 0) {
+      static std::atomic<bool> logged_eis_keysym_unsupported{false};
+      if (!logged_eis_keysym_unsupported.exchange(true,
+                                                  std::memory_order_relaxed)) {
+        LOG_WARN(
+            "Wayland EIS does not support raw keysym 0x{:x} and D-Bus "
+            "NotifyKeyboardKeysym is disabled after ConnectToEIS; skipping",
+            static_cast<uint32_t>(keysym));
+      }
+      return false;
+    }
+
+    const bool is_press = (state == kKeyboardPressed);
+    if (needs_shift && is_press) {
+      if (!wayland_ei_client_->SendKeyboardKey(KEY_LEFTSHIFT, true)) {
+        return false;
+      }
+      if (!wayland_ei_client_->SendKeyboardKey(
+              static_cast<uint32_t>(evdev_keycode), true)) {
+        (void)wayland_ei_client_->SendKeyboardKey(KEY_LEFTSHIFT, false);
+        return false;
+      }
+      return true;
+    }
+    const bool ok = wayland_ei_client_->SendKeyboardKey(
+        static_cast<uint32_t>(evdev_keycode), is_press);
+    if (needs_shift && !is_press) {
+      (void)wayland_ei_client_->SendKeyboardKey(KEY_LEFTSHIFT, false);
+    }
+    return ok;
+  }
   return SendWaylandPortalVoidCall(
       "NotifyKeyboardKeysym", [&](DBusMessageIter* iter) {
         const char* session_handle = wayland_session_handle_.c_str();
@@ -730,10 +923,10 @@ bool PlatformKeyboardCapturer::NotifyWaylandKeyboardKeysym(int keysym, uint32_t 
 bool PlatformKeyboardCapturer::NotifyWaylandKeyboardKeycode(int keycode,
                                                     uint32_t state) {
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
-  if (keycode >= 0 && wayland_ei_client_ &&
-      wayland_ei_client_->SendKeyboardKey(static_cast<uint32_t>(keycode),
-                                          state == kKeyboardPressed)) {
-    return true;
+  if (wayland_ei_client_) {
+    return keycode >= 0 &&
+           wayland_ei_client_->SendKeyboardKey(static_cast<uint32_t>(keycode),
+                                               state == kKeyboardPressed);
   }
   return SendWaylandPortalVoidCall(
       "NotifyKeyboardKeycode", [&](DBusMessageIter* iter) {

@@ -515,249 +515,267 @@ bool PlatformMouseController::InitWaylandPortal() {
     return false;
   }
 
-  dbus_connection_ = dbus_bus_get_private(DBUS_BUS_SESSION, &error);
-  if (!dbus_connection_) {
-    LogDbusError("dbus_bus_get_private", &error);
-    dbus_error_free(&error);
-    return false;
-  }
-  dbus_connection_set_exit_on_disconnect(dbus_connection_, FALSE);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const bool allow_eis = (attempt == 0);
+    dbus_connection_ = dbus_bus_get_private(DBUS_BUS_SESSION, &error);
+    if (!dbus_connection_) {
+      LogDbusError("dbus_bus_get_private", &error);
+      dbus_error_free(&error);
+      return false;
+    }
+    dbus_connection_set_exit_on_disconnect(dbus_connection_, FALSE);
 
-  const std::string session_handle_token = MakeToken("crossdeck_mouse_session");
-  std::string request_path;
-  const bool create_ok = SendPortalRequestAndHandleResponse(
-      dbus_connection_, kPortalRemoteDesktopInterface, "CreateSession",
-      "CreateSession",
-      [&](DBusMessage* message) {
-        DBusMessageIter iter;
-        DBusMessageIter options;
-        dbus_message_iter_init_append(message, &iter);
-        dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
-                                         &options);
-        AppendDictEntryString(&options, "session_handle_token",
-                              session_handle_token);
-        AppendDictEntryString(&options, "handle_token",
-                              MakeToken("crossdeck_mouse_req"));
-        dbus_message_iter_close_container(&iter, &options);
-        return true;
-      },
-      [&](uint32_t response_code, DBusMessageIter* results) {
-        if (response_code != 0) {
-          LOG_ERROR("RemoteDesktop.CreateSession denied, response={}",
-                    response_code);
-          return false;
-        }
+    const std::string session_handle_token =
+        MakeToken("crossdeck_mouse_session");
+    std::string request_path;
+    const bool create_ok = SendPortalRequestAndHandleResponse(
+        dbus_connection_, kPortalRemoteDesktopInterface, "CreateSession",
+        "CreateSession",
+        [&](DBusMessage* message) {
+          DBusMessageIter iter;
+          DBusMessageIter options;
+          dbus_message_iter_init_append(message, &iter);
+          dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
+                                           &options);
+          AppendDictEntryString(&options, "session_handle_token",
+                                session_handle_token);
+          AppendDictEntryString(&options, "handle_token",
+                                MakeToken("crossdeck_mouse_req"));
+          dbus_message_iter_close_container(&iter, &options);
+          return true;
+        },
+        [&](uint32_t response_code, DBusMessageIter* results) {
+          if (response_code != 0) {
+            LOG_ERROR("RemoteDesktop.CreateSession denied, response={}",
+                      response_code);
+            return false;
+          }
 
-        DBusMessageIter dict;
-        dbus_message_iter_recurse(results, &dict);
-        while (dbus_message_iter_get_arg_type(&dict) != DBUS_TYPE_INVALID) {
-          if (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
-            DBusMessageIter entry;
-            dbus_message_iter_recurse(&dict, &entry);
+          DBusMessageIter dict;
+          dbus_message_iter_recurse(results, &dict);
+          while (dbus_message_iter_get_arg_type(&dict) != DBUS_TYPE_INVALID) {
+            if (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
+              DBusMessageIter entry;
+              dbus_message_iter_recurse(&dict, &entry);
 
-            const char* key = nullptr;
-            dbus_message_iter_get_basic(&entry, &key);
-            if (key && dbus_message_iter_next(&entry) &&
-                dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT &&
-                strcmp(key, "session_handle") == 0) {
-              DBusMessageIter variant;
-              std::string parsed_handle;
-              dbus_message_iter_recurse(&entry, &variant);
-              if (ReadPathLikeVariant(&variant, &parsed_handle) &&
-                  !parsed_handle.empty()) {
-                wayland_session_handle_ = parsed_handle;
-                break;
+              const char* key = nullptr;
+              dbus_message_iter_get_basic(&entry, &key);
+              if (key && dbus_message_iter_next(&entry) &&
+                  dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT &&
+                  strcmp(key, "session_handle") == 0) {
+                DBusMessageIter variant;
+                std::string parsed_handle;
+                dbus_message_iter_recurse(&entry, &variant);
+                if (ReadPathLikeVariant(&variant, &parsed_handle) &&
+                    !parsed_handle.empty()) {
+                  wayland_session_handle_ = parsed_handle;
+                  break;
+                }
               }
             }
+            dbus_message_iter_next(&dict);
           }
-          dbus_message_iter_next(&dict);
-        }
-        return true;
-      },
-      &request_path);
+          return true;
+        },
+        &request_path);
 
-  if (!create_ok) {
-    CleanupWaylandPortal();
-    return false;
-  }
+    if (!create_ok) {
+      CleanupWaylandPortal();
+      return false;
+    }
 
-  if (wayland_session_handle_.empty()) {
-    wayland_session_handle_ =
-        BuildSessionHandleFromRequestPath(request_path, session_handle_token);
-  }
+    if (wayland_session_handle_.empty()) {
+      wayland_session_handle_ =
+          BuildSessionHandleFromRequestPath(request_path, session_handle_token);
+    }
 
-  if (wayland_session_handle_.empty()) {
-    LOG_ERROR("RemoteDesktop.CreateSession did not return session handle");
-    CleanupWaylandPortal();
-    return false;
-  }
+    if (wayland_session_handle_.empty()) {
+      LOG_ERROR("RemoteDesktop.CreateSession did not return session handle");
+      CleanupWaylandPortal();
+      return false;
+    }
 
-  const char* session_handle = wayland_session_handle_.c_str();
-  const bool select_ok = SendPortalRequestAndHandleResponse(
-      dbus_connection_, kPortalRemoteDesktopInterface, "SelectDevices",
-      "SelectDevices",
-      [&](DBusMessage* message) {
-        DBusMessageIter iter;
-        DBusMessageIter options;
-        dbus_message_iter_init_append(message, &iter);
-        dbus_message_iter_append_basic(&iter, DBUS_TYPE_OBJECT_PATH,
-                                       &session_handle);
-        dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
-                                         &options);
-        AppendDictEntryUint32(&options, "types", kRemoteDesktopDevicePointer);
-        AppendDictEntryString(&options, "handle_token",
-                              MakeToken("crossdeck_mouse_req"));
-        dbus_message_iter_close_container(&iter, &options);
-        return true;
-      },
-      [](uint32_t response_code, DBusMessageIter*) {
-        if (response_code != 0) {
-          LOG_ERROR("RemoteDesktop.SelectDevices denied, response={}",
-                    response_code);
-          return false;
-        }
-        return true;
-      });
+    const char* session_handle = wayland_session_handle_.c_str();
+    const bool select_ok = SendPortalRequestAndHandleResponse(
+        dbus_connection_, kPortalRemoteDesktopInterface, "SelectDevices",
+        "SelectDevices",
+        [&](DBusMessage* message) {
+          DBusMessageIter iter;
+          DBusMessageIter options;
+          dbus_message_iter_init_append(message, &iter);
+          dbus_message_iter_append_basic(&iter, DBUS_TYPE_OBJECT_PATH,
+                                         &session_handle);
+          dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
+                                           &options);
+          AppendDictEntryUint32(&options, "types", kRemoteDesktopDevicePointer);
+          AppendDictEntryString(&options, "handle_token",
+                                MakeToken("crossdeck_mouse_req"));
+          dbus_message_iter_close_container(&iter, &options);
+          return true;
+        },
+        [](uint32_t response_code, DBusMessageIter*) {
+          if (response_code != 0) {
+            LOG_ERROR("RemoteDesktop.SelectDevices denied, response={}",
+                      response_code);
+            return false;
+          }
+          return true;
+        });
 
-  if (!select_ok) {
-    CleanupWaylandPortal();
-    return false;
-  }
+    if (!select_ok) {
+      CleanupWaylandPortal();
+      return false;
+    }
 
-  const bool select_sources_ok = SendPortalRequestAndHandleResponse(
-      dbus_connection_, kPortalScreenCastInterface, "SelectSources",
-      "SelectSources",
-      [&](DBusMessage* message) {
-        DBusMessageIter iter;
-        DBusMessageIter options;
-        dbus_message_iter_init_append(message, &iter);
-        dbus_message_iter_append_basic(&iter, DBUS_TYPE_OBJECT_PATH,
-                                       &session_handle);
-        dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
-                                         &options);
-        AppendDictEntryUint32(&options, "types", kScreenCastSourceMonitor);
-        AppendDictEntryBool(&options, "multiple", false);
-        AppendDictEntryString(&options, "handle_token",
-                              MakeToken("crossdeck_mouse_req"));
-        dbus_message_iter_close_container(&iter, &options);
-        return true;
-      },
-      [](uint32_t response_code, DBusMessageIter*) {
-        if (response_code != 0) {
-          LOG_ERROR("ScreenCast.SelectSources denied, response={}",
-                    response_code);
-          return false;
-        }
-        return true;
-      });
+    const bool select_sources_ok = SendPortalRequestAndHandleResponse(
+        dbus_connection_, kPortalScreenCastInterface, "SelectSources",
+        "SelectSources",
+        [&](DBusMessage* message) {
+          DBusMessageIter iter;
+          DBusMessageIter options;
+          dbus_message_iter_init_append(message, &iter);
+          dbus_message_iter_append_basic(&iter, DBUS_TYPE_OBJECT_PATH,
+                                         &session_handle);
+          dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
+                                           &options);
+          AppendDictEntryUint32(&options, "types", kScreenCastSourceMonitor);
+          AppendDictEntryBool(&options, "multiple", false);
+          AppendDictEntryString(&options, "handle_token",
+                                MakeToken("crossdeck_mouse_req"));
+          dbus_message_iter_close_container(&iter, &options);
+          return true;
+        },
+        [](uint32_t response_code, DBusMessageIter*) {
+          if (response_code != 0) {
+            LOG_ERROR("ScreenCast.SelectSources denied, response={}",
+                      response_code);
+            return false;
+          }
+          return true;
+        });
 
-  if (!select_sources_ok) {
-    CleanupWaylandPortal();
-    return false;
-  }
+    if (!select_sources_ok) {
+      CleanupWaylandPortal();
+      return false;
+    }
 
-  const char* parent_window = "";
-  bool pointer_granted = false;
-  const bool start_ok = SendPortalRequestAndHandleResponse(
-      dbus_connection_, kPortalRemoteDesktopInterface, "Start", "Start",
-      [&](DBusMessage* message) {
-        DBusMessageIter iter;
-        DBusMessageIter options;
-        dbus_message_iter_init_append(message, &iter);
-        dbus_message_iter_append_basic(&iter, DBUS_TYPE_OBJECT_PATH,
-                                       &session_handle);
-        dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING, &parent_window);
-        dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
-                                         &options);
-        AppendDictEntryString(&options, "handle_token",
-                              MakeToken("crossdeck_mouse_req"));
-        dbus_message_iter_close_container(&iter, &options);
-        return true;
-      },
-      [&](uint32_t response_code, DBusMessageIter* results) {
-        if (response_code != 0) {
-          LOG_ERROR("RemoteDesktop.Start denied, response={}", response_code);
-          return false;
-        }
+    const char* parent_window = "";
+    bool pointer_granted = false;
+    const bool start_ok = SendPortalRequestAndHandleResponse(
+        dbus_connection_, kPortalRemoteDesktopInterface, "Start", "Start",
+        [&](DBusMessage* message) {
+          DBusMessageIter iter;
+          DBusMessageIter options;
+          dbus_message_iter_init_append(message, &iter);
+          dbus_message_iter_append_basic(&iter, DBUS_TYPE_OBJECT_PATH,
+                                         &session_handle);
+          dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING,
+                                         &parent_window);
+          dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
+                                           &options);
+          AppendDictEntryString(&options, "handle_token",
+                                MakeToken("crossdeck_mouse_req"));
+          dbus_message_iter_close_container(&iter, &options);
+          return true;
+        },
+        [&](uint32_t response_code, DBusMessageIter* results) {
+          if (response_code != 0) {
+            LOG_ERROR("RemoteDesktop.Start denied, response={}", response_code);
+            return false;
+          }
 
-        uint32_t granted_devices = 0;
-        WaylandPortalStream stream;
-        DBusMessageIter dict;
-        dbus_message_iter_recurse(results, &dict);
-        while (dbus_message_iter_get_arg_type(&dict) != DBUS_TYPE_INVALID) {
-          if (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
-            DBusMessageIter entry;
-            dbus_message_iter_recurse(&dict, &entry);
+          uint32_t granted_devices = 0;
+          WaylandPortalStream stream;
+          DBusMessageIter dict;
+          dbus_message_iter_recurse(results, &dict);
+          while (dbus_message_iter_get_arg_type(&dict) != DBUS_TYPE_INVALID) {
+            if (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
+              DBusMessageIter entry;
+              dbus_message_iter_recurse(&dict, &entry);
 
-            const char* key = nullptr;
-            dbus_message_iter_get_basic(&entry, &key);
-            if (key && dbus_message_iter_next(&entry) &&
-                dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT) {
-              DBusMessageIter variant;
-              dbus_message_iter_recurse(&entry, &variant);
-              if (strcmp(key, "devices") == 0) {
-                ReadUint32Like(&variant, &granted_devices);
-              } else if (strcmp(key, "streams") == 0) {
-                stream = ReadWaylandPortalStream(
-                    dbus_connection_, wayland_session_handle_, &variant);
+              const char* key = nullptr;
+              dbus_message_iter_get_basic(&entry, &key);
+              if (key && dbus_message_iter_next(&entry) &&
+                  dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT) {
+                DBusMessageIter variant;
+                dbus_message_iter_recurse(&entry, &variant);
+                if (strcmp(key, "devices") == 0) {
+                  ReadUint32Like(&variant, &granted_devices);
+                } else if (strcmp(key, "streams") == 0) {
+                  stream = ReadWaylandPortalStream(
+                      dbus_connection_, wayland_session_handle_, &variant);
+                }
               }
             }
+            dbus_message_iter_next(&dict);
           }
-          dbus_message_iter_next(&dict);
-        }
 
-        pointer_granted = (granted_devices & kRemoteDesktopDevicePointer) != 0;
-        if (!pointer_granted) {
-          LOG_ERROR(
-              "RemoteDesktop.Start granted devices mask={}, pointer not "
-              "allowed",
-              granted_devices);
-          return false;
-        }
-        if (stream.id == 0) {
-          LOG_ERROR(
-              "RemoteDesktop.Start did not return a screencast stream id");
-          return false;
-        }
-        wayland_absolute_stream_id_ = stream.id;
-        wayland_portal_space_width_ = stream.width;
-        wayland_portal_space_height_ = stream.height;
-        wayland_absolute_scale_ = stream.absolute_scale;
-        wayland_mapping_id_ = stream.mapping_id;
-        wayland_absolute_disabled_logged_ = false;
-        LOG_INFO("Wayland mouse absolute stream id={}, portal_space={}x{}",
-                 wayland_absolute_stream_id_, wayland_portal_space_width_,
-                 wayland_portal_space_height_);
-        return true;
-      });
+          pointer_granted = (granted_devices & kRemoteDesktopDevicePointer) != 0;
+          if (!pointer_granted) {
+            LOG_ERROR(
+                "RemoteDesktop.Start granted devices mask={}, pointer not "
+                "allowed",
+                granted_devices);
+            return false;
+          }
+          if (stream.id == 0) {
+            LOG_ERROR(
+                "RemoteDesktop.Start did not return a screencast stream id");
+            return false;
+          }
+          wayland_absolute_stream_id_ = stream.id;
+          wayland_portal_space_width_ = stream.width;
+          wayland_portal_space_height_ = stream.height;
+          wayland_absolute_scale_ = stream.absolute_scale;
+          wayland_mapping_id_ = stream.mapping_id;
+          wayland_absolute_disabled_logged_ = false;
+          LOG_INFO("Wayland mouse absolute stream id={}, portal_space={}x{}",
+                   wayland_absolute_stream_id_, wayland_portal_space_width_,
+                   wayland_portal_space_height_);
+          return true;
+        });
 
-  if (!start_ok) {
-    CleanupWaylandPortal();
-    return false;
+    if (!start_ok) {
+      CleanupWaylandPortal();
+      return false;
+    }
+
+    if (!pointer_granted) {
+      LOG_ERROR("RemoteDesktop session started without pointer permission");
+      CleanupWaylandPortal();
+      return false;
+    }
+    if (wayland_absolute_stream_id_ == 0) {
+      LOG_ERROR("Wayland absolute stream id is missing after Start");
+      CleanupWaylandPortal();
+      return false;
+    }
+
+    if (allow_eis) {
+      WaylandEiConnectStatus ei_status = WaylandEiConnectStatus::kNotAttempted;
+      wayland_ei_client_ = TryCreateWaylandEiClientForPortalSession(
+          dbus_connection_, wayland_session_handle_,
+          kEiCapPointer | kEiCapPointerAbsolute | kEiCapButton | kEiCapScroll,
+          &ei_status);
+      if (ei_status == WaylandEiConnectStatus::kHandshakeFailed) {
+        LOG_WARN(
+            "Standalone Wayland mouse EIS handshake failed after ConnectToEIS; "
+            "closing EIS-tainted session and recreating a pure D-Bus session");
+        CleanupWaylandPortal();
+        continue;
+      }
+    }
+
+    last_display_index_ = -1;
+    logged_wayland_display_info_ = false;
+    last_logged_wayland_stream_ = 0;
+    last_logged_wayland_width_ = 0;
+    last_logged_wayland_height_ = 0;
+    wayland_absolute_disabled_logged_ = false;
+    return true;
   }
 
-  if (!pointer_granted) {
-    LOG_ERROR("RemoteDesktop session started without pointer permission");
-    CleanupWaylandPortal();
-    return false;
-  }
-  if (wayland_absolute_stream_id_ == 0) {
-    LOG_ERROR("Wayland absolute stream id is missing after Start");
-    CleanupWaylandPortal();
-    return false;
-  }
-
-  wayland_ei_client_ = TryCreateWaylandEiClientForPortalSession(
-      dbus_connection_, wayland_session_handle_,
-      kEiCapPointer | kEiCapPointerAbsolute | kEiCapButton | kEiCapScroll);
-
-  last_display_index_ = -1;
-  logged_wayland_display_info_ = false;
-  last_logged_wayland_stream_ = 0;
-  last_logged_wayland_width_ = 0;
-  last_logged_wayland_height_ = 0;
-  wayland_absolute_disabled_logged_ = false;
-  return true;
+  return false;
 #else
   return false;
 #endif
@@ -865,11 +883,25 @@ int PlatformMouseController::SendWaylandMouseCommand(const Mouse& mouse, int dis
       const bool moved = dx != 0.0 || dy != 0.0;
       if (known && !moved && !require_absolute) return 0;
 
-      // Prefer low-latency libei EIS direct injection over per-packet D-Bus
-      // RPC when the compositor supports ConnectToEIS.
-      if (wayland_ei_client_ &&
-          wayland_ei_client_->SendPointerMotionAbsolute(
-              mouse.x, mouse.y, wayland_mapping_id_, width, height)) {
+      // Once ConnectToEIS has switched the portal session to EIS mode, D-Bus
+      // Notify* calls are permanently disabled on that session; never fall
+      // through to D-Bus when wayland_ei_client_ is active.
+      if (wayland_ei_client_) {
+        bool sent = wayland_ei_client_->SendPointerMotionAbsolute(
+            mouse.x, mouse.y, wayland_mapping_id_, width, height);
+        if (!sent && !require_absolute && known && moved) {
+          sent = wayland_ei_client_->SendPointerMotion(dx, dy);
+        }
+        if (!sent) {
+          last_display_index_ = -1;
+          if (!wayland_absolute_disabled_logged_) {
+            wayland_absolute_disabled_logged_ = true;
+            LOG_ERROR(
+                "Wayland EIS pointer positioning failed (D-Bus Notify* is "
+                "disabled after ConnectToEIS)");
+          }
+          return -3;
+        }
         last_display_index_ = display_index;
         last_wayland_x_ = x;
         last_wayland_y_ = y;
@@ -950,8 +982,8 @@ int PlatformMouseController::SendWaylandMouseCommand(const Mouse& mouse, int dis
 
 bool PlatformMouseController::NotifyWaylandPointerMotion(double dx, double dy) {
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
-  if (wayland_ei_client_ && wayland_ei_client_->SendPointerMotion(dx, dy)) {
-    return true;
+  if (wayland_ei_client_) {
+    return wayland_ei_client_->SendPointerMotion(dx, dy);
   }
   return SendWaylandPortalVoidCall(
       "NotifyPointerMotion", [&](DBusMessageIter* iter) {
@@ -976,9 +1008,44 @@ bool PlatformMouseController::InjectWaylandTouch(const std::vector<TouchContact>
       reinterpret_cast<uintptr_t>(display.handle) != wayland_absolute_stream_id_) return false;
   const int width = wayland_portal_space_width_ > 0 ? wayland_portal_space_width_ : display.width;
   const int height = wayland_portal_space_height_ > 0 ? wayland_portal_space_height_ : display.height;
+  if (wayland_ei_client_) {
+    if (!wayland_ei_client_->HasTouch()) {
+      return false;
+    }
+    for (const auto& p : frame) {
+      if (p.phase == TouchPhase::stationary) continue;
+      const uint32_t slot = p.id;
+      const bool has_slot_bit = slot < 32u;
+      const uint32_t bit = has_slot_bit ? (1u << slot) : 0u;
+      if (p.phase == TouchPhase::down) {
+        if (!wayland_ei_client_->SendTouchDown(
+                slot, p.x, p.y, wayland_mapping_id_, width, height)) {
+          return false;
+        }
+        if (has_slot_bit) touch_slots_ |= bit;
+      } else if (p.phase == TouchPhase::move) {
+        if (has_slot_bit && !(touch_slots_ & bit)) continue;
+        if (!wayland_ei_client_->SendTouchMotion(
+                slot, p.x, p.y, wayland_mapping_id_, width, height)) {
+          return false;
+        }
+      } else if (p.phase == TouchPhase::up) {
+        if (has_slot_bit && !(touch_slots_ & bit)) continue;
+        if (!wayland_ei_client_->SendTouchUp(slot)) return false;
+        if (has_slot_bit) touch_slots_ &= ~bit;
+      } else if (p.phase == TouchPhase::cancel) {
+        if (has_slot_bit && !(touch_slots_ & bit)) continue;
+        if (!wayland_ei_client_->SendTouchCancel(slot)) return false;
+        if (has_slot_bit) touch_slots_ &= ~bit;
+      }
+    }
+    return true;
+  }
   for (const auto& p : frame) {
     if (p.phase == TouchPhase::stationary) continue;
-    const uint32_t slot = p.id, bit = 1u << slot;
+    const uint32_t slot = p.id;
+    if (slot >= 32u) continue;
+    const uint32_t bit = 1u << slot;
     const bool ending = p.phase == TouchPhase::up || p.phase == TouchPhase::cancel;
     if (p.phase != TouchPhase::down && !(touch_slots_ & bit)) continue;
     const char* method = ending ? "NotifyTouchUp" :
@@ -1030,10 +1097,10 @@ bool PlatformMouseController::NotifyWaylandPointerMotionAbsolute(uint32_t stream
 
 bool PlatformMouseController::NotifyWaylandPointerButton(int button, uint32_t state) {
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
-  if (button >= 0 && wayland_ei_client_ &&
-      wayland_ei_client_->SendPointerButton(static_cast<uint32_t>(button),
-                                            state == kPointerPressed)) {
-    return true;
+  if (wayland_ei_client_) {
+    return button >= 0 &&
+           wayland_ei_client_->SendPointerButton(
+               static_cast<uint32_t>(button), state == kPointerPressed);
   }
   return SendWaylandPortalVoidCall(
       "NotifyPointerButton", [&](DBusMessageIter* iter) {
@@ -1059,9 +1126,7 @@ bool PlatformMouseController::NotifyWaylandPointerAxisDiscrete(uint32_t axis,
   if (wayland_ei_client_) {
     const int32_t x_steps = axis == kPointerAxisHorizontal ? steps : 0;
     const int32_t y_steps = axis == kPointerAxisVertical ? steps : 0;
-    if (wayland_ei_client_->SendPointerScrollDiscrete(x_steps, y_steps)) {
-      return true;
-    }
+    return wayland_ei_client_->SendPointerScrollDiscrete(x_steps, y_steps);
   }
   return SendWaylandPortalVoidCall(
       "NotifyPointerAxisDiscrete", [&](DBusMessageIter* iter) {

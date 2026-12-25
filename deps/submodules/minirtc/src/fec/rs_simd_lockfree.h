@@ -1,12 +1,14 @@
 /*
- * Lock-free SIMD GF(2^8) Cauchy Reed-Solomon FEC engine.
+ * Lock-free SIMD GF(2^8) Reed-Solomon FEC engine.
  *
  * Pure C++17, zero mutexes, zero global mutable state, zero external library
  * dependencies. Uses primitive polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x11d)
- * and a row-0-normalized Cauchy generator matrix so:
- *  - Every square submatrix is guaranteed invertible (MDS) for any k+r <= 255
- *    (primary target: k <= 128, r <= 64).
- *  - Row 0 is all ones (pure XOR fast path for single-parity blocks).
+ * and supports two MDS generator matrices:
+ *  - kOpenFecVandermonde (default): exact byte-for-byte compatible systematic
+ *    Vandermonde matrix matching OpenFEC 1.4.2 GF(2^8) (v1.7.14 rs-v1 wire
+ *    protocol), with a precomputed lock-free cache for k <= 16, r <= 4.
+ *  - kCauchy: row-0-normalized Cauchy matrix reserved for future negotiated
+ *    rs-v2 profiles.
  *  - x86/x86_64 dispatches at runtime via CPUID to AVX2 (32B/iter pshufb) or
  *    SSSE3 (16B/iter pshufb) without requiring global -mavx2/-mssse3 flags.
  *  - ARM64 uses NEON vqtbl1q_u8 (32B unrolled / 16B vectors).
@@ -50,6 +52,13 @@ namespace rs_simd {
 constexpr size_t kMaxFastSources = 128;
 constexpr size_t kMaxFastRepairs = 64;
 constexpr size_t kMaxFieldSymbols = 255;
+constexpr size_t kRsV1MaxSources = 16;
+constexpr size_t kRsV1MaxRepairs = 4;
+
+enum class MatrixType : uint8_t {
+  kOpenFecVandermonde = 0,
+  kCauchy = 1,
+};
 
 enum class SimdBackend : uint8_t {
   kScalar = 0,
@@ -61,10 +70,20 @@ enum class SimdBackend : uint8_t {
 struct alignas(32) Gf256Tables {
   std::array<std::array<uint8_t, 256>, 256> mul{};
   std::array<uint8_t, 256> inv{};
+  std::array<uint8_t, 256> exp{};
   alignas(32) std::array<std::array<uint8_t, 16>, 256> low{};
   alignas(32) std::array<std::array<uint8_t, 16>, 256> high{};
 
   Gf256Tables() {
+    uint8_t e = 1u;
+    for (unsigned i = 0; i < 255; ++i) {
+      exp[i] = e;
+      unsigned next = static_cast<unsigned>(e) << 1;
+      if (next & 0x100u) next ^= 0x11du;
+      e = static_cast<uint8_t>(next);
+    }
+    exp[255] = exp[0];
+
     for (unsigned a = 0; a < 256; ++a) {
       for (unsigned b = 0; b < 256; ++b) {
         unsigned x = a;
@@ -89,6 +108,104 @@ struct alignas(32) Gf256Tables {
 
 inline const Gf256Tables& Gf() {
   static const Gf256Tables tables;
+  return tables;
+}
+
+// Computes the exact r x k systematic Vandermonde repair submatrix produced by
+// OpenFEC 1.4.2 OF_CODEC_REED_SOLOMON_GF_2_M_STABLE (m = 8, poly 0x11d).
+inline bool BuildOpenFecRepairMatrix(size_t k, size_t r, uint8_t* out_rows,
+                                     const Gf256Tables& gf) {
+  if (!out_rows || k == 0 || r == 0 || k > kMaxFieldSymbols ||
+      r > kMaxFieldSymbols - k) {
+    return false;
+  }
+  if (k == 1) {
+    for (size_t row = 0; row < r; ++row) out_rows[row] = 1u;
+    return true;
+  }
+
+  // Evaluation points p[0..k-1] of the top k x k Vandermonde block:
+  // row 0 = [1, 0, ..., 0] (p[0] = 0);
+  // row i (1 <= i < k) = [exp(0), exp(i-1), exp(2*(i-1)), ...] (p[i] = exp[i-1]).
+  std::array<uint8_t, kMaxFieldSymbols> p{};
+  std::array<uint8_t, kMaxFieldSymbols> c{};
+  std::array<uint8_t, kMaxFieldSymbols> b{};
+  p[0] = 0u;
+  for (size_t i = 1; i < k; ++i) {
+    p[i] = gf.exp[i - 1];
+  }
+
+  c[k - 1] = p[0];
+  for (size_t i = 1; i < k; ++i) {
+    const uint8_t p_i = p[i];
+    for (size_t j = k - i; j < k - 1; ++j) {
+      c[j] ^= gf.mul[p_i][c[j + 1]];
+    }
+    c[k - 1] ^= p_i;
+  }
+
+  constexpr size_t kStackMaxK = 32;
+  std::array<uint8_t, kStackMaxK * kStackMaxK> stack_vinv{};
+  std::vector<uint8_t> heap_vinv;
+  uint8_t* v_inv = stack_vinv.data();
+  if (k > kStackMaxK) {
+    heap_vinv.assign(k * k, 0u);
+    v_inv = heap_vinv.data();
+  }
+
+  for (size_t row = 0; row < k; ++row) {
+    const uint8_t xx = p[row];
+    uint8_t t = 1u;
+    b[k - 1] = 1u;
+    for (size_t i = k - 1; i-- > 0;) {
+      b[i] = c[i + 1] ^ gf.mul[xx][b[i + 1]];
+      t = gf.mul[xx][t] ^ b[i];
+    }
+    const uint8_t inv_t = gf.inv[t];
+    for (size_t col = 0; col < k; ++col) {
+      v_inv[col * k + row] = gf.mul[inv_t][b[col]];
+    }
+  }
+
+  std::array<uint8_t, kMaxFieldSymbols> v_bot{};
+  for (size_t row = 0; row < r; ++row) {
+    const size_t v_row = k - 1 + row;
+    for (size_t m = 0; m < k; ++m) {
+      v_bot[m] = gf.exp[(v_row * m) % 255u];
+    }
+    uint8_t* dst = out_rows + row * k;
+    for (size_t col = 0; col < k; ++col) {
+      uint8_t acc = 0u;
+      for (size_t m = 0; m < k; ++m) {
+        acc ^= gf.mul[v_bot[m]][v_inv[m * k + col]];
+      }
+      dst[col] = acc;
+    }
+  }
+  return true;
+}
+
+struct OpenFecRsV1Tables {
+  std::array<std::array<std::array<uint8_t, kRsV1MaxSources>, kRsV1MaxRepairs>,
+             kRsV1MaxSources>
+      rows{};
+
+  OpenFecRsV1Tables() {
+    const auto& gf = Gf();
+    std::array<uint8_t, kRsV1MaxRepairs * kRsV1MaxSources> buf{};
+    for (size_t k = 1; k <= kRsV1MaxSources; ++k) {
+      BuildOpenFecRepairMatrix(k, kRsV1MaxRepairs, buf.data(), gf);
+      for (size_t row = 0; row < kRsV1MaxRepairs; ++row) {
+        for (size_t col = 0; col < k; ++col) {
+          rows[k - 1][row][col] = buf[row * k + col];
+        }
+      }
+    }
+  }
+};
+
+inline const OpenFecRsV1Tables& OpenFecRsV1() {
+  static const OpenFecRsV1Tables tables;
   return tables;
 }
 
@@ -476,10 +593,10 @@ inline bool SupportsLockFreeRs(size_t k, size_t r) {
   return k > 0 && k <= kMaxFieldSymbols && r <= kMaxFieldSymbols - k;
 }
 
-inline bool EncodeWithBackend(const std::vector<std::vector<uint8_t>>& sources,
-                              size_t repair_count,
-                              std::vector<std::vector<uint8_t>>* repairs,
-                              SimdBackend backend) {
+inline bool EncodeWithBackend(
+    const std::vector<std::vector<uint8_t>>& sources, size_t repair_count,
+    std::vector<std::vector<uint8_t>>* repairs, SimdBackend backend,
+    MatrixType matrix_type = MatrixType::kOpenFecVandermonde) {
   if (!repairs || repairs == &sources) return false;
   const size_t k = sources.size();
   if (!SupportsLockFreeRs(k, repair_count)) {
@@ -503,18 +620,49 @@ inline bool EncodeWithBackend(const std::vector<std::vector<uint8_t>>& sources,
   }
 
   const auto& gf = Gf();
+  const bool use_openfec = (matrix_type == MatrixType::kOpenFecVandermonde);
+  const bool use_rsv1_cache =
+      use_openfec && k <= kRsV1MaxSources && repair_count <= kRsV1MaxRepairs;
+  std::array<uint8_t, 2048> stack_openfec{};
+  std::vector<uint8_t> heap_openfec;
+  const uint8_t* openfec_mat = nullptr;
+  if (use_openfec && !use_rsv1_cache) {
+    uint8_t* dst_mat = stack_openfec.data();
+    if (repair_count * k > stack_openfec.size()) {
+      heap_openfec.assign(repair_count * k, 0u);
+      dst_mat = heap_openfec.data();
+    }
+    if (!BuildOpenFecRepairMatrix(k, repair_count, dst_mat, gf)) {
+      repairs->clear();
+      return false;
+    }
+    openfec_mat = dst_mat;
+  }
+
+  auto coeff_at = [&](size_t row, size_t col) -> uint8_t {
+    if (!use_openfec) return CauchyCoeff(k, row, col, gf);
+    if (use_rsv1_cache) return OpenFecRsV1().rows[k - 1][row][col];
+    return openfec_mat[row * k + col];
+  };
+
   repairs->resize(repair_count);
   for (size_t row = 0; row < repair_count; ++row) {
     auto& out = (*repairs)[row];
     out.resize(size);
-    std::memcpy(out.data(), sources[0].data(), size);
-    const uint8_t c0 = CauchyCoeff(k, row, 0, gf);
-    if (c0 != 1u) {
-      Scale(out.data(), size, c0, backend);
+    const uint8_t c0 = coeff_at(row, 0);
+    if (c0 == 0u) {
+      std::memset(out.data(), 0, size);
+    } else {
+      std::memcpy(out.data(), sources[0].data(), size);
+      if (c0 != 1u) {
+        Scale(out.data(), size, c0, backend);
+      }
     }
     for (size_t col = 1; col < k; ++col) {
-      const uint8_t c = CauchyCoeff(k, row, col, gf);
-      MulAdd(out.data(), sources[col].data(), size, c, backend);
+      const uint8_t c = coeff_at(row, col);
+      if (c != 0u) {
+        MulAdd(out.data(), sources[col].data(), size, c, backend);
+      }
     }
   }
   return true;
@@ -522,14 +670,16 @@ inline bool EncodeWithBackend(const std::vector<std::vector<uint8_t>>& sources,
 
 inline bool Encode(const std::vector<std::vector<uint8_t>>& sources,
                    size_t repair_count,
-                   std::vector<std::vector<uint8_t>>* repairs) {
-  return EncodeWithBackend(sources, repair_count, repairs, ActiveSimdBackend());
+                   std::vector<std::vector<uint8_t>>* repairs,
+                   MatrixType matrix_type = MatrixType::kOpenFecVandermonde) {
+  return EncodeWithBackend(sources, repair_count, repairs, ActiveSimdBackend(),
+                           matrix_type);
 }
 
-inline bool DecodeWithBackend(size_t k, size_t r, size_t size,
-                              const std::vector<bool>& seen,
-                              std::vector<std::vector<uint8_t>>* symbols,
-                              SimdBackend backend) {
+inline bool DecodeWithBackend(
+    size_t k, size_t r, size_t size, const std::vector<bool>& seen,
+    std::vector<std::vector<uint8_t>>* symbols, SimdBackend backend,
+    MatrixType matrix_type = MatrixType::kOpenFecVandermonde) {
   if (!symbols || !SupportsLockFreeRs(k, r) || size == 0 ||
       seen.size() < k + r || symbols->size() < k + r) {
     return false;
@@ -561,6 +711,29 @@ inline bool DecodeWithBackend(size_t k, size_t r, size_t size,
   }
 
   const auto& gf = Gf();
+  const bool use_openfec = (matrix_type == MatrixType::kOpenFecVandermonde);
+  const bool use_rsv1_cache =
+      use_openfec && k <= kRsV1MaxSources && r <= kRsV1MaxRepairs;
+  std::array<uint8_t, 2048> stack_openfec{};
+  std::vector<uint8_t> heap_openfec;
+  const uint8_t* openfec_mat = nullptr;
+  if (use_openfec && !use_rsv1_cache) {
+    uint8_t* dst_mat = stack_openfec.data();
+    if (r * k > stack_openfec.size()) {
+      heap_openfec.assign(r * k, 0u);
+      dst_mat = heap_openfec.data();
+    }
+    if (!BuildOpenFecRepairMatrix(k, r, dst_mat, gf)) {
+      return false;
+    }
+    openfec_mat = dst_mat;
+  }
+
+  auto coeff_at = [&](size_t row, size_t col) -> uint8_t {
+    if (!use_openfec) return CauchyCoeff(k, row, col, gf);
+    if (use_rsv1_cache) return OpenFecRsV1().rows[k - 1][row][col];
+    return openfec_mat[row * k + col];
+  };
 
   // Build m x m reduced system A * X_missing = B, where
   // B[row] = repair[repair_ids[row]] ^ sum_{col in seen_sources} G[row][col] * src[col].
@@ -579,17 +752,19 @@ inline bool DecodeWithBackend(size_t k, size_t r, size_t size,
     std::memcpy(rhs.data(), (*symbols)[k + repair_row].data(), size);
     for (size_t col = 0; col < k; ++col) {
       if (!seen[col]) continue;
-      const uint8_t c = CauchyCoeff(k, repair_row, col, gf);
-      MulAdd(rhs.data(), (*symbols)[col].data(), size, c, backend);
+      const uint8_t c = coeff_at(repair_row, col);
+      if (c != 0u) {
+        MulAdd(rhs.data(), (*symbols)[col].data(), size, c, backend);
+      }
     }
     uint8_t* a_row = matrix + row * m;
     for (size_t col = 0; col < m; ++col) {
-      a_row[col] = CauchyCoeff(k, repair_row, missing[col], gf);
+      a_row[col] = coeff_at(repair_row, missing[col]);
     }
   }
 
-  // Gauss-Jordan elimination over GF(2^8). Because G is a Cauchy matrix, every
-  // m x m submatrix is non-singular so a non-zero pivot always exists.
+  // Gauss-Jordan elimination over GF(2^8). Both OpenFEC systematic Vandermonde
+  // and Cauchy generator matrices are MDS, so every m x m submatrix is invertible.
   for (size_t col = 0; col < m; ++col) {
     size_t pivot = col;
     while (pivot < m && matrix[pivot * m + col] == 0) ++pivot;
@@ -630,8 +805,10 @@ inline bool DecodeWithBackend(size_t k, size_t r, size_t size,
 
 inline bool Decode(size_t k, size_t r, size_t size,
                    const std::vector<bool>& seen,
-                   std::vector<std::vector<uint8_t>>* symbols) {
-  return DecodeWithBackend(k, r, size, seen, symbols, ActiveSimdBackend());
+                   std::vector<std::vector<uint8_t>>* symbols,
+                   MatrixType matrix_type = MatrixType::kOpenFecVandermonde) {
+  return DecodeWithBackend(k, r, size, seen, symbols, ActiveSimdBackend(),
+                           matrix_type);
 }
 
 }  // namespace rs_simd

@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -24,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -292,12 +294,64 @@ inline std::mutex& FileConflictPolicyMutex() noexcept {
   return mutex;
 }
 
-inline std::map<uint32_t, ConflictPolicy>& FileConflictPolicyMap() noexcept {
-  static std::map<uint32_t, ConflictPolicy> overrides;
+inline std::map<std::pair<std::string, uint32_t>, ConflictPolicy>&
+FileConflictPolicyMap() noexcept {
+  static std::map<std::pair<std::string, uint32_t>, ConflictPolicy> overrides;
   return overrides;
 }
 
+inline bool IsNotFound(const std::filesystem::path& p) noexcept {
+  std::error_code ec;
+  const auto st = std::filesystem::symlink_status(p, ec);
+  return st.type() == std::filesystem::file_type::not_found;
+}
+
+inline bool IsSafeExistingDir(const std::filesystem::path& dir) noexcept {
+  std::error_code ec;
+  const auto st = std::filesystem::symlink_status(dir, ec);
+  if (ec) return false;
+  return !std::filesystem::is_symlink(st) && std::filesystem::is_directory(st);
+}
+
+inline bool IsSafeRegularFile(const std::filesystem::path& p) noexcept {
+  std::error_code ec;
+  const auto st = std::filesystem::symlink_status(p, ec);
+  if (ec) return false;
+  return !std::filesystem::is_symlink(st) && std::filesystem::is_regular_file(st);
+}
+
+inline bool IsNotSymlinkIfPresent(const std::filesystem::path& p) noexcept {
+  std::error_code ec;
+  const auto st = std::filesystem::symlink_status(p, ec);
+  if (st.type() == std::filesystem::file_type::not_found) return true;
+  if (ec) return false;
+  return !std::filesystem::is_symlink(st);
+}
+
+inline std::string RandomHexSuffix(const void* salt_ptr) {
+  static std::atomic<uint64_t> counter{1};
+  uint64_t r1 = 0, r2 = 0;
+  try {
+    std::random_device rd;
+    r1 = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    r2 = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+  } catch (...) {
+  }
+  const uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
+  const uint64_t ts = static_cast<uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  const uint64_t addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(salt_ptr));
+  uint64_t buf[5] = {r1, r2, seq, ts, addr};
+  Sha256 hasher;
+  hasher.Update(buf, sizeof(buf));
+  return hasher.FinalHex().substr(0, 16);
+}
+
 }  // namespace detail
+
+inline std::string SessionConflictScope(uint64_t session_id) {
+  return "session:" + std::to_string(session_id);
+}
 
 inline void SetDefaultConflictPolicy(ConflictPolicy policy) noexcept {
   detail::DefaultConflictPolicyAtomic().store(static_cast<int>(policy),
@@ -311,29 +365,43 @@ inline ConflictPolicy GetDefaultConflictPolicy() noexcept {
   return ConflictPolicy::KeepBoth;
 }
 
-inline void SetFileConflictPolicyOverride(uint32_t file_id, ConflictPolicy policy) {
-  if (!file_id) return;
+inline void SetFileConflictPolicyOverride(const std::string& scope,
+                                          uint32_t file_id,
+                                          ConflictPolicy policy) {
+  if (scope.empty() || !file_id) return;
   std::lock_guard<std::mutex> lock(detail::FileConflictPolicyMutex());
   auto& map = detail::FileConflictPolicyMap();
   if (map.size() >= 4096) map.erase(map.begin());
-  map[file_id] = policy;
+  map[{scope, file_id}] = policy;
 }
 
-inline std::optional<ConflictPolicy> TakeFileConflictPolicyOverride(uint32_t file_id) {
-  if (!file_id) return std::nullopt;
+inline std::optional<ConflictPolicy> TakeFileConflictPolicyOverride(
+    const std::string& scope, uint32_t file_id) {
+  if (scope.empty() || !file_id) return std::nullopt;
   std::lock_guard<std::mutex> lock(detail::FileConflictPolicyMutex());
   auto& map = detail::FileConflictPolicyMap();
-  const auto it = map.find(file_id);
+  const auto it = map.find({scope, file_id});
   if (it == map.end()) return std::nullopt;
   const auto policy = it->second;
   map.erase(it);
   return policy;
 }
 
-inline void ClearFileConflictPolicyOverride(uint32_t file_id) {
-  if (!file_id) return;
+inline void ClearFileConflictPolicyOverride(const std::string& scope,
+                                            uint32_t file_id) {
+  if (scope.empty() || !file_id) return;
   std::lock_guard<std::mutex> lock(detail::FileConflictPolicyMutex());
-  detail::FileConflictPolicyMap().erase(file_id);
+  detail::FileConflictPolicyMap().erase({scope, file_id});
+}
+
+inline void ClearScopeConflictPolicyOverrides(const std::string& scope) {
+  if (scope.empty()) return;
+  std::lock_guard<std::mutex> lock(detail::FileConflictPolicyMutex());
+  auto& map = detail::FileConflictPolicyMap();
+  for (auto it = map.begin(); it != map.end();) {
+    if (it->first.first == scope) it = map.erase(it);
+    else ++it;
+  }
 }
 
 // UI, RTC peers and platform permissions stay in the adapters. Only mobile
@@ -374,6 +442,10 @@ struct ReceiveState {
   bool skipped = false;
   bool resumed = false;
   std::string final_path = {};
+  uint64_t session_id = 0;
+  bool conflict_detected = false;
+  std::string target_directory = {};
+  std::string conflict_existing_path = {};
 };
 
 class Session {
@@ -405,7 +477,25 @@ class Session {
                              !std::is_convertible_v<Callback, Progress>, int> = 0>
   Session(Send send, Callback progress, Options options = {})
       : send_(std::move(send)), progress_(std::move(progress)), options_(options) {}
-  ~Session() { Clear(); }
+  ~Session() {
+    std::string scope;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      scope = ConflictScopeLocked();
+      Clear();
+    }
+    ClearScopeConflictPolicyOverrides(scope);
+  }
+
+  uint64_t SessionId() const noexcept { return session_id_; }
+  void SetConflictScope(std::string scope) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    conflict_scope_ = std::move(scope);
+  }
+  std::string ConflictScope() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return ConflictScopeLocked();
+  }
 
   static bool IsSafeName(const std::string& name) { return SafeName(name) == name; }
   static bool IsDosDeviceName(const std::string& name) {
@@ -501,20 +591,23 @@ class Session {
     if (directory.empty() || total_size == 0) return std::nullopt;
     const std::string safe_name = SafeName(name);
     const auto resume_dir = directory / kResumeDirName;
+    if (!detail::IsSafeExistingDir(resume_dir)) return std::nullopt;
     const auto stem = detail::CheckpointStem(safe_name, total_size);
     const auto meta_path = resume_dir / (stem + ".resume.json");
     const auto partial_path = resume_dir / (stem + ".partial");
-    std::error_code ec;
-    const auto meta_st = std::filesystem::symlink_status(meta_path, ec);
-    const auto partial_st = std::filesystem::symlink_status(partial_path, ec);
-    if (ec || !std::filesystem::is_regular_file(meta_st) ||
-        !std::filesystem::is_regular_file(partial_st)) {
+    if (!detail::IsSafeRegularFile(meta_path) ||
+        !detail::IsSafeRegularFile(partial_path)) {
       return std::nullopt;
     }
     auto purge = [&]() -> std::optional<ResumeCheckpoint> {
+      if (!detail::IsSafeExistingDir(resume_dir)) return std::nullopt;
       std::error_code rm_ec;
-      std::filesystem::remove(meta_path, rm_ec);
-      std::filesystem::remove(partial_path, rm_ec);
+      if (detail::IsSafeRegularFile(meta_path)) {
+        std::filesystem::remove(meta_path, rm_ec);
+      }
+      if (detail::IsSafeRegularFile(partial_path)) {
+        std::filesystem::remove(partial_path, rm_ec);
+      }
       return std::nullopt;
     };
     std::ifstream in(meta_path, std::ios::binary);
@@ -541,9 +634,11 @@ class Session {
         (now_utc > cp.mtime && now_utc - cp.mtime > kResumeCheckpointTtlSeconds)) {
       return purge();
     }
+    std::error_code ec;
     const auto disk_size = std::filesystem::file_size(partial_path, ec);
     if (ec || disk_size != cp.written_bytes) return purge();
-    if (detail::ComputeTailSha256(partial_path, cp.written_bytes) != cp.tail_sha256) {
+    if (!detail::IsSafeRegularFile(partial_path) ||
+        detail::ComputeTailSha256(partial_path, cp.written_bytes) != cp.tail_sha256) {
       return purge();
     }
     cp.partial_path = partial_path;
@@ -555,11 +650,14 @@ class Session {
                                      uint64_t total_size) {
     if (directory.empty() || name.empty() || total_size == 0) return;
     const auto resume_dir = directory / kResumeDirName;
+    if (!detail::IsSafeExistingDir(resume_dir)) return;
     const auto stem = detail::CheckpointStem(SafeName(name), total_size);
+    const auto meta_path = resume_dir / (stem + ".resume.json");
+    const auto partial_path = resume_dir / (stem + ".partial");
     std::error_code ec;
-    std::filesystem::remove(resume_dir / (stem + ".resume.json"), ec);
-    std::filesystem::remove(resume_dir / (stem + ".partial"), ec);
-    if (std::filesystem::exists(resume_dir, ec) && std::filesystem::is_empty(resume_dir, ec)) {
+    if (detail::IsSafeRegularFile(meta_path)) std::filesystem::remove(meta_path, ec);
+    if (detail::IsSafeRegularFile(partial_path)) std::filesystem::remove(partial_path, ec);
+    if (detail::IsSafeExistingDir(resume_dir) && std::filesystem::is_empty(resume_dir, ec) && !ec) {
       std::filesystem::remove(resume_dir, ec);
     }
   }
@@ -578,16 +676,16 @@ class Session {
     if (!file.input) return false;
     file.id = id ? id : NextFileId();
     file.name = name; file.path = path; file.total = size; file.updated = now;
-    if (negotiated_resume_offset > 0 && negotiated_resume_offset < size) {
-      const bool hash_ok = expected_tail_sha256.empty() ||
-          detail::ComputeTailSha256(path, negotiated_resume_offset) == expected_tail_sha256;
-      if (hash_ok) {
-        file.negotiated_resume_offset = negotiated_resume_offset;
-        file.expected_tail_sha256 = expected_tail_sha256;
-      }
+    if (negotiated_resume_offset > 0 && negotiated_resume_offset < size &&
+        expected_tail_sha256.size() == 64 &&
+        detail::ComputeTailSha256(path, negotiated_resume_offset) == expected_tail_sha256) {
+      file.negotiated_resume_offset = negotiated_resume_offset;
+      file.expected_tail_sha256 = expected_tail_sha256;
+      file.tail_sha256_verified = true;
     }
     if (options_.large_window) {
-      file.window = (options_.enable_resume && size > 2 * kFileChunkSize)
+      file.window = (options_.enable_resume && file.tail_sha256_verified &&
+                     file.negotiated_resume_offset > 0 && size > 2 * kFileChunkSize)
                         ? kFileChunkSize
                         : 4 * kFileChunkSize;
     }
@@ -663,11 +761,15 @@ class Session {
     auto& file = *outgoing_;
     if (ack.total_size != file.total) return;
     if (ack.flags == kFileResumeAck) {
-      if (ack.acked_offset > file.acked && ack.acked_offset < file.total) {
-        // If sender pre-negotiated an offset, ensure receiver matches or is bounded.
-        if (file.negotiated_resume_offset && ack.acked_offset > file.negotiated_resume_offset) {
-          return;
-        }
+      // Only skip ahead when tail_sha256 at this exact resume offset was verified
+      // beforehand (e.g. via resume_query/resume_reply). Otherwise ignore the
+      // in-band hint and retransmit from offset 0 so in-place edits past the
+      // first 64 KiB can never silently corrupt the destination file.
+      if (file.tail_sha256_verified &&
+          file.negotiated_resume_offset > 0 &&
+          ack.acked_offset == file.negotiated_resume_offset &&
+          ack.acked_offset > file.acked &&
+          ack.acked_offset < file.total) {
         file.input.clear();
         file.input.seekg(static_cast<std::streamoff>(ack.acked_offset), std::ios::beg);
         if (file.input) {
@@ -789,8 +891,11 @@ class Session {
       if (pending != destinations_.end()) {
         if (!pending->second.transfer.empty())
           Notify(id, pending->second.name, -1, false, "");
-        if (it == incoming_.end() && receive_progress_)
-          receive_progress_({id, {}, total, 0, ReceiveStatus::Cancelled});
+        if (it == incoming_.end() && receive_progress_) {
+          ReceiveState st{id, {}, total, 0, ReceiveStatus::Cancelled};
+          st.session_id = session_id_;
+          receive_progress_(st);
+        }
         destinations_.erase(pending);
       }
       if (it != incoming_.end()) {
@@ -800,7 +905,7 @@ class Session {
         Remove(it->second);
         incoming_.erase(it);
       }
-      ClearFileConflictPolicyOverride(id);
+      ClearFileConflictPolicyOverride(ConflictScopeLocked(), id);
       ack = FileTransferAck{kFileAckMagic, id, 0, total, 2};
     }
     if (ack) SendAck(*ack, now + timeout_);
@@ -808,21 +913,34 @@ class Session {
   // A cancelled connection cannot be restarted by a late data callback.
   // Unexpected disconnects preserve verified checkpoints for incomplete receives.
   void Cancel() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    closed_ = true;
-    if (outgoing_) {
-      state_.failure = "disconnected";
-      FinishSend(false);
+    std::string scope;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      closed_ = true;
+      scope = ConflictScopeLocked();
+      if (outgoing_) {
+        state_.failure = "disconnected";
+        FinishSend(false);
+      }
+      for (auto& [id, file] : incoming_) {
+        NotifyReceive(id, file, ReceiveStatus::Failed, "disconnected");
+        if (!SaveCheckpointLocked(file)) Remove(file);
+      }
+      incoming_.clear();
+      Clear();
     }
-    for (auto& [id, file] : incoming_) {
-      NotifyReceive(id, file, ReceiveStatus::Failed, "disconnected");
-      if (!SaveCheckpointLocked(file)) Remove(file);
-    }
-    incoming_.clear();
-    Clear();
+    ClearScopeConflictPolicyOverrides(scope);
   }
 
  private:
+  static uint64_t NextSessionId() noexcept {
+    static std::atomic<uint64_t> next{1};
+    uint64_t id = next.fetch_add(1, std::memory_order_relaxed);
+    return id ? id : next.fetch_add(1, std::memory_order_relaxed);
+  }
+  std::string ConflictScopeLocked() const {
+    return conflict_scope_.empty() ? SessionConflictScope(session_id_) : conflict_scope_;
+  }
   struct Outgoing {
     uint32_t id = 0;
     std::string name;
@@ -832,6 +950,7 @@ class Session {
     uint64_t total = 0, sent = 0, acked = 0;
     uint64_t negotiated_resume_offset = 0;
     std::string expected_tail_sha256;
+    bool tail_sha256_verified = false;
     std::chrono::milliseconds horizon{100};
     uint64_t window = kLegacyWindow, max_window = kLegacyWindow;
     bool last = false;
@@ -866,6 +985,7 @@ class Session {
   struct Incoming {
     std::string name, expected_name, transfer;
     std::filesystem::path path, partial, folder, directory;
+    std::filesystem::path conflict_existing_path;
     // The stream may retain this storage until it closes, including after a move.
     std::unique_ptr<char[]> buffer;
     std::ofstream output;
@@ -874,19 +994,38 @@ class Session {
     uint64_t resumed_candidate = 0;
     bool first = false, last = false;
     bool resumed = false, skipped = false;
+    bool conflict_detected = false;
+    bool conflict_reported = false;
     std::map<uint64_t, uint64_t> ranges;
     int percent = -1;
     Clock::time_point updated;
   };
-  void NotifyReceive(uint32_t id, const Incoming& file, ReceiveStatus status, const char* failure = "") {
+  void NotifyReceive(uint32_t id, Incoming& file, ReceiveStatus status, const char* failure = "") {
     if (receive_progress_) {
-      std::string final_path;
+      ReceiveState st;
+      st.id = id;
+      st.name = file.name;
+      st.total = file.total;
+      st.received = file.received;
+      st.status = status;
+      st.failure = failure;
+      st.skipped = file.skipped;
+      st.resumed = file.resumed;
+      st.session_id = session_id_;
       if (status == ReceiveStatus::Completed && !file.path.empty()) {
         const auto path_u8 = file.path.u8string();
-        final_path.assign(path_u8.begin(), path_u8.end());
+        st.final_path.assign(path_u8.begin(), path_u8.end());
       }
-      receive_progress_({id, file.name, file.total, file.received, status, failure,
-                         file.skipped, file.resumed, std::move(final_path)});
+      if (file.conflict_detected && !file.conflict_reported &&
+          (status == ReceiveStatus::Receiving || status == ReceiveStatus::Completed)) {
+        st.conflict_detected = true;
+        const auto dir_u8 = file.directory.u8string();
+        st.target_directory.assign(dir_u8.begin(), dir_u8.end());
+        const auto exist_u8 = file.conflict_existing_path.u8string();
+        st.conflict_existing_path.assign(exist_u8.begin(), exist_u8.end());
+        file.conflict_reported = true;
+      }
+      receive_progress_(st);
     }
   }
   bool SaveCheckpointLocked(Incoming& file) {
@@ -900,27 +1039,50 @@ class Session {
       file.output.close();
     }
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(file.partial, ec) || ec) return false;
+    if (!detail::IsSafeRegularFile(file.partial)) return false;
     std::filesystem::resize_file(file.partial, file.received, ec);
     if (ec) return false;
     const std::string tail_hash = detail::ComputeTailSha256(file.partial, file.received);
     if (tail_hash.size() != 64) return false;
 
     const auto resume_dir = file.directory / kResumeDirName;
-    std::filesystem::create_directories(resume_dir, ec);
-    if (ec) return false;
+    if (detail::IsNotFound(resume_dir)) {
+      std::filesystem::create_directory(resume_dir, ec);
+      if (ec) return false;
+    }
+    if (!detail::IsSafeExistingDir(resume_dir)) return false;
 
     const std::string stem = detail::CheckpointStem(file.name, file.total);
     const auto cp_partial = resume_dir / (stem + ".partial");
     const auto cp_meta = resume_dir / (stem + ".resume.json");
-    const auto cp_meta_tmp = resume_dir / (stem + ".resume.json.tmp");
+    if (!detail::IsNotSymlinkIfPresent(cp_partial) ||
+        !detail::IsNotSymlinkIfPresent(cp_meta)) {
+      return false;
+    }
+    if (!detail::IsNotFound(cp_partial) && !detail::IsSafeRegularFile(cp_partial)) {
+      return false;
+    }
+    if (!detail::IsNotFound(cp_meta) && !detail::IsSafeRegularFile(cp_meta)) {
+      return false;
+    }
 
-    std::filesystem::remove(cp_partial, ec);
-    ec.clear();
+    const auto cp_meta_tmp =
+        resume_dir / (stem + ".resume." + detail::RandomHexSuffix(this) + ".tmp");
+    if (!detail::IsNotFound(cp_meta_tmp)) return false;
+
+    if (detail::IsSafeRegularFile(cp_partial)) {
+      std::filesystem::remove(cp_partial, ec);
+      ec.clear();
+    }
+    if (!detail::IsSafeExistingDir(resume_dir) ||
+        !detail::IsNotSymlinkIfPresent(cp_partial)) {
+      return false;
+    }
     std::filesystem::rename(file.partial, cp_partial, ec);
     if (ec) {
       // Cross-device rename fallback: copy then delete staging partial.
       ec.clear();
+      if (!detail::IsNotSymlinkIfPresent(cp_partial)) return false;
       std::filesystem::copy_file(file.partial, cp_partial,
                                  std::filesystem::copy_options::overwrite_existing, ec);
       if (ec) return false;
@@ -934,16 +1096,35 @@ class Session {
         ",\"written_bytes\":" + std::to_string(file.received) +
         ",\"tail_sha256\":\"" + tail_hash +
         "\",\"mtime\":" + std::to_string(now_utc) + "}\n";
-    {
-      std::ofstream out(cp_meta_tmp, std::ios::binary | std::ios::trunc);
-      if (!out) return false;
-      out.write(meta.data(), static_cast<std::streamsize>(meta.size()));
-      out.flush();
-      out.close();
-      if (!out) return false;
+    if (!detail::IsSafeExistingDir(resume_dir) || !detail::IsNotFound(cp_meta_tmp)) {
+      return false;
     }
-    std::filesystem::remove(cp_meta, ec);
-    ec.clear();
+    {
+#if defined(_WIN32)
+      std::FILE* out = _wfopen(cp_meta_tmp.c_str(), L"wbx");
+#else
+      std::FILE* out = std::fopen(cp_meta_tmp.c_str(), "wbx");
+#endif
+      if (!out) return false;
+      const bool write_ok =
+          std::fwrite(meta.data(), 1, meta.size(), out) == meta.size() &&
+          std::fflush(out) == 0;
+      const bool close_ok = std::fclose(out) == 0;
+      if (!write_ok || !close_ok) {
+        std::filesystem::remove(cp_meta_tmp, ec);
+        return false;
+      }
+    }
+    if (!detail::IsSafeExistingDir(resume_dir) ||
+        !detail::IsNotSymlinkIfPresent(cp_meta) ||
+        !detail::IsSafeRegularFile(cp_meta_tmp)) {
+      std::filesystem::remove(cp_meta_tmp, ec);
+      return false;
+    }
+    if (detail::IsSafeRegularFile(cp_meta)) {
+      std::filesystem::remove(cp_meta, ec);
+      ec.clear();
+    }
     std::filesystem::rename(cp_meta_tmp, cp_meta, ec);
     if (ec) {
       std::filesystem::remove(cp_meta_tmp, ec);
@@ -954,6 +1135,7 @@ class Session {
     return true;
   }
   static void PruneCheckpointsLocked(const std::filesystem::path& resume_dir) {
+    if (!detail::IsSafeExistingDir(resume_dir)) return;
     std::error_code ec;
     struct Item {
       std::filesystem::path meta;
@@ -963,11 +1145,16 @@ class Session {
     std::vector<Item> items;
     for (const auto& entry : std::filesystem::directory_iterator(resume_dir, ec)) {
       if (ec) break;
+      std::error_code item_ec;
+      const auto st = entry.symlink_status(item_ec);
+      if (item_ec || std::filesystem::is_symlink(st) ||
+          !std::filesystem::is_regular_file(st)) {
+        continue;
+      }
       const auto u8name = entry.path().filename().u8string();
       const std::string name(u8name.begin(), u8name.end());
       if (name.size() <= 12 || name.compare(name.size() - 12, 12, ".resume.json") != 0) continue;
       const std::string stem = name.substr(0, name.size() - 12);
-      std::error_code item_ec;
       items.push_back({entry.path(), resume_dir / (stem + ".partial"),
                        std::filesystem::last_write_time(entry.path(), item_ec)});
     }
@@ -976,8 +1163,8 @@ class Session {
       return a.mtime > b.mtime;
     });
     for (size_t i = kMaxResumeCheckpointsPerDir; i < items.size(); ++i) {
-      std::filesystem::remove(items[i].meta, ec);
-      std::filesystem::remove(items[i].partial, ec);
+      if (detail::IsSafeRegularFile(items[i].meta)) std::filesystem::remove(items[i].meta, ec);
+      if (detail::IsSafeRegularFile(items[i].partial)) std::filesystem::remove(items[i].partial, ec);
     }
   }
   static bool PrefixMatchesFile(const std::filesystem::path& path, const char* payload,
@@ -1003,8 +1190,11 @@ class Session {
       const auto pending = destinations_.find(h.file_id);
       if (pending != destinations_.end()) {
         if (!pending->second.transfer.empty()) Notify(h.file_id, pending->second.name, -1, false, "");
-        if (it == incoming_.end() && receive_progress_)
-          receive_progress_({h.file_id, {}, h.total_size, 0, ReceiveStatus::Cancelled});
+        if (it == incoming_.end() && receive_progress_) {
+          ReceiveState st{h.file_id, {}, h.total_size, 0, ReceiveStatus::Cancelled};
+          st.session_id = session_id_;
+          receive_progress_(st);
+        }
         destinations_.erase(pending);
       }
       if (it != incoming_.end()) {
@@ -1014,7 +1204,7 @@ class Session {
         Remove(it->second);
         incoming_.erase(it);
       }
-      ClearFileConflictPolicyOverride(h.file_id);
+      ClearFileConflictPolicyOverride(ConflictScopeLocked(), h.file_id);
       return ack;
     }
     // KCP receive callbacks can be reordered. Do not recreate a cancelled
@@ -1023,14 +1213,17 @@ class Session {
       return {kFileAckMagic, h.file_id, 0, h.total_size, 2};
     auto reject = [&](const char* failure = "invalid_chunk", uint32_t flags = 2) {
       destinations_.erase(h.file_id);
-      ClearFileConflictPolicyOverride(h.file_id);
+      ClearFileConflictPolicyOverride(ConflictScopeLocked(), h.file_id);
       if (it != incoming_.end()) {
         NotifyReceive(h.file_id, it->second, ReceiveStatus::Failed, failure);
         Notify(it->first, it->second.name, -1, false, ""); Remove(it->second); incoming_.erase(it);
       } else {
-        if (receive_progress_)
-          receive_progress_({h.file_id, SafeName(chunk.file_name), h.total_size,
-                             0, ReceiveStatus::Failed, failure});
+        if (receive_progress_) {
+          ReceiveState st{h.file_id, SafeName(chunk.file_name), h.total_size,
+                          0, ReceiveStatus::Failed, failure};
+          st.session_id = session_id_;
+          receive_progress_(st);
+        }
         Notify(h.file_id, SafeName(chunk.file_name), -1, false, "");
       }
       return FileTransferAck{kFileAckMagic, h.file_id, h.offset, h.total_size, flags};
@@ -1096,17 +1289,25 @@ class Session {
         file.buffer = std::make_unique<char[]>(kWriteBuffer);
         file.output.rdbuf()->pubsetbuf(file.buffer.get(), kWriteBuffer);
       }
-      if (checkpoint) {
+      if (checkpoint &&
+          detail::IsSafeExistingDir(file.directory / kResumeDirName) &&
+          detail::IsSafeRegularFile(checkpoint->partial_path) &&
+          detail::IsSafeRegularFile(checkpoint->meta_path)) {
         std::filesystem::rename(checkpoint->partial_path, file.partial, ec);
         if (ec) {
           ec.clear();
           std::filesystem::copy_file(checkpoint->partial_path, file.partial,
                                      std::filesystem::copy_options::overwrite_existing, ec);
-          std::filesystem::remove(checkpoint->partial_path, ec);
+          if (!ec && detail::IsSafeRegularFile(checkpoint->partial_path)) {
+            std::filesystem::remove(checkpoint->partial_path, ec);
+          }
         }
-        std::filesystem::remove(checkpoint->meta_path, ec);
+        if (detail::IsSafeRegularFile(checkpoint->meta_path)) {
+          std::filesystem::remove(checkpoint->meta_path, ec);
+        }
         const auto resume_dir = file.directory / kResumeDirName;
-        if (std::filesystem::exists(resume_dir, ec) && std::filesystem::is_empty(resume_dir, ec)) {
+        if (detail::IsSafeExistingDir(resume_dir) &&
+            std::filesystem::is_empty(resume_dir, ec) && !ec) {
           std::filesystem::remove(resume_dir, ec);
         }
         file.output.open(file.partial, std::ios::binary | std::ios::in | std::ios::out);
@@ -1125,23 +1326,35 @@ class Session {
     }
     auto& file = it->second;
     if (h.total_size != file.total || (first && file.first)) return reject();
-    if (!first && file.resumed_candidate > 0 && h.offset >= file.resumed_candidate) {
-      // Sender honored kFileResumeAck (even if earlier pipelined chunks arrived first):
-      // promote verified prefix [0, resumed_candidate). Only mark resumed=true if
-      // bytes were actually skipped rather than re-sent sequentially by a legacy sender.
-      const uint64_t current_contiguous =
-          !file.ranges.empty() && file.ranges.begin()->first == 0 ? file.ranges.begin()->second : 0;
-      if (current_contiguous < file.resumed_candidate) {
-        PromoteResumedPrefix(file, file.resumed_candidate);
-        file.resumed = true;
+    if (!first && file.resumed_candidate > 0) {
+      if (h.offset < file.resumed_candidate) {
+        // Sender chose full retransmission (e.g. unverified or mismatched tail_sha256).
+        // Abandon the resume candidate so out-of-order chunks never promote stale data.
+        file.resumed_candidate = 0;
+      } else if (h.offset == file.resumed_candidate) {
+        const uint64_t current_contiguous =
+            !file.ranges.empty() && file.ranges.begin()->first == 0 ? file.ranges.begin()->second : 0;
+        if (current_contiguous < file.resumed_candidate) {
+          PromoteResumedPrefix(file, file.resumed_candidate);
+          file.resumed = true;
+        }
+        file.resumed_candidate = 0;
       }
-      file.resumed_candidate = 0;
     }
     if (!AddRange(file, h.offset, h.offset + chunk.payload_size)) return reject();
     if (first) {
       if (!file.expected_name.empty() && file.expected_name != chunk.file_name) return reject();
       file.first = true; file.name = SafeName(chunk.file_name);
       file.path = file.folder / NamePath(file.name);
+      if (!options_.receive_subdirectory && !file.name.empty() && !file.directory.empty() &&
+          file.resumed_candidate == 0 && !file.resumed) {
+        const auto candidate_existing = file.directory / NamePath(file.name);
+        std::error_code exist_ec;
+        if (std::filesystem::exists(candidate_existing, exist_ec) && !exist_ec) {
+          file.conflict_detected = true;
+          file.conflict_existing_path = candidate_existing;
+        }
+      }
       if (file.resumed_candidate > 0 && resume_offer_out) {
         *resume_offer_out = file.resumed_candidate;
       }
@@ -1182,7 +1395,9 @@ class Session {
   }
   ConflictPolicy ResolveConflictPolicyLocked(uint32_t file_id, const std::string& name,
                                              const std::filesystem::path& existing_path) {
-    if (const auto per_file = TakeFileConflictPolicyOverride(file_id)) return *per_file;
+    if (const auto per_file = TakeFileConflictPolicyOverride(ConflictScopeLocked(), file_id)) {
+      return *per_file;
+    }
     if (conflict_resolver_) return conflict_resolver_(file_id, name, existing_path);
     if (options_.conflict_policy) return *options_.conflict_policy;
     return GetDefaultConflictPolicy();
@@ -1197,8 +1412,8 @@ class Session {
     }
     // Cross-volume fallback: stage into a sibling temp file, then replace.
     const auto sibling_tmp = target.parent_path() /
-        (".crossdesk-overwrite-" + std::to_string(
-            Clock::now().time_since_epoch().count()) + ".tmp");
+        (".crossdesk-overwrite-" + detail::RandomHexSuffix(&target) + ".tmp");
+    if (!detail::IsNotFound(sibling_tmp)) return false;
     std::filesystem::copy_file(source, sibling_tmp,
                                std::filesystem::copy_options::overwrite_existing, ec);
     if (ec) { std::filesystem::remove(sibling_tmp, ec); return false; }
@@ -1212,8 +1427,8 @@ class Session {
     // Cross-device fallback: copy to sibling temp then atomic rename.
     ec.clear();
     const auto sibling_tmp = target.parent_path() /
-        (".crossdesk-overwrite-" + std::to_string(
-            Clock::now().time_since_epoch().count()) + ".tmp");
+        (".crossdesk-overwrite-" + detail::RandomHexSuffix(&target) + ".tmp");
+    if (!detail::IsNotFound(sibling_tmp)) return false;
     std::filesystem::copy_file(source, sibling_tmp,
                                std::filesystem::copy_options::overwrite_existing, ec);
     if (ec) { std::filesystem::remove(sibling_tmp, ec); return false; }
@@ -1224,8 +1439,9 @@ class Session {
   }
   bool Publish(uint32_t file_id, Incoming& file) {
     std::error_code ec;
+    const std::string scope = ConflictScopeLocked();
     if (options_.receive_subdirectory) {
-      ClearFileConflictPolicyOverride(file_id);
+      ClearFileConflictPolicyOverride(scope, file_id);
       std::filesystem::rename(file.partial, file.path, ec);
       return !ec;
     }
@@ -1234,7 +1450,7 @@ class Session {
     const bool target_exists = std::filesystem::exists(target, ec) && !ec;
     const ConflictPolicy policy = target_exists
         ? ResolveConflictPolicyLocked(file_id, file.name, target)
-        : (ClearFileConflictPolicyOverride(file_id), ConflictPolicy::KeepBoth);
+        : (ClearFileConflictPolicyOverride(scope, file_id), ConflictPolicy::KeepBoth);
 
     if (target_exists && policy == ConflictPolicy::Skip) {
       file.path = target;
@@ -1473,6 +1689,8 @@ class Session {
   std::map<uint32_t, Reservation> destinations_;
   std::map<uint32_t, PendingAck> pending_acks_;
   std::map<uint32_t, Clock::time_point> cancelled_incoming_;
+  const uint64_t session_id_ = NextSessionId();
+  std::string conflict_scope_;
   DiskSpaceProvider disk_space_provider_;
   ConflictResolver conflict_resolver_;
 };

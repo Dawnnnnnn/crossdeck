@@ -78,22 +78,11 @@ void VideoChannelSend::SetMaxPayloadSize(uint32_t max_payload_size) {
 
 uint32_t VideoChannelSend::EffectiveMaxPayloadSize() const {
   constexpr uint32_t kFecSafePayloadLimit = 1100;
-  constexpr uint32_t kFecExpandedPayloadLimit = 1320;
-  constexpr uint32_t kFecWireOverhead = 18;  // 16 B MF header + 2 B length prefix
   const uint32_t desired =
       desired_max_payload_size_.load(std::memory_order_acquire);
   if (fec_enabled_ && rtx_pt_ != rtp::UNDEFINED &&
       fec_active_.load(std::memory_order_acquire)) {
-    // Preserve conservative <=1100 B when PMTU is still at 1200 B baseline
-    // (desired <= 1128 B); once DPLPMTUD confirms a larger path MTU, allow
-    // larger FEC-protected payloads up to kFecExpandedPayloadLimit (1320 B)
-    // while reserving the 18 B MF\x01 FEC framing envelope.
-    if (desired <= 1128u) {
-      return std::min<uint32_t>(desired, kFecSafePayloadLimit);
-    }
-    const uint32_t fec_adjusted =
-        desired > kFecWireOverhead ? (desired - kFecWireOverhead) : 900u;
-    return std::clamp<uint32_t>(fec_adjusted, 900u, kFecExpandedPayloadLimit);
+    return std::min<uint32_t>(desired, kFecSafePayloadLimit);
   }
   return std::clamp<uint32_t>(desired, 900u,
                               RtpPacketizer::kMaxDynamicPayloadSize);

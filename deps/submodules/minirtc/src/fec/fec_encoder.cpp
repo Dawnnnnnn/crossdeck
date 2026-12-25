@@ -35,8 +35,11 @@ bool FecEncoder::EncodeSymbols(const FecSymbols& sources, size_t repair_count,
     repairs->clear();
     return true;
   }
-  // Lock-free SIMD GF(2^8) Cauchy RS encoder (AVX2/SSSE3/NEON/Scalar).
-  if (!rs_simd::Encode(sources, repair_count, repairs)) return invalid();
+  // Lock-free SIMD GF(2^8) RS encoder with OpenFEC-compatible systematic
+  // Vandermonde matrix (byte-identical to v1.7.14 rs-v1 across AVX2/SSSE3/NEON/Scalar).
+  if (!rs_simd::Encode(sources, repair_count, repairs,
+                       rs_simd::MatrixType::kOpenFecVandermonde))
+    return invalid();
   return true;
 }
 

@@ -567,7 +567,8 @@ inline DeltaResult ApplyDeltaPatch(const fs::path& base_path,
   }
 
   // 4. Stream-apply COPY/INSERT instructions to temporary file while hashing output.
-  const fs::path temp_path = output_path.string() + ".delta.tmp";
+  fs::path temp_path = output_path;
+  temp_path += ".delta.tmp";
   auto cleanup_temp = [&]() {
     std::error_code ec;
     fs::remove(temp_path, ec);
@@ -742,6 +743,9 @@ inline DeltaResult ApplyDeltaPatch(const fs::path& base_path,
       return res;
     }
   }
+
+  base_in.close();
+  patch_in.close();
 
   std::error_code rename_ec;
   fs::rename(temp_path, output_path, rename_ec);

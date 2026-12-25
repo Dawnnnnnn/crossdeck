@@ -1069,12 +1069,21 @@ class DrmDpmsController {
 
   bool CanControl() {
     if (!Load()) return false;
-    return !ProbeConnectors().empty();
+    const auto now = Clock::now();
+    if (probe_cached_ &&
+        now - last_probe_at_ < std::chrono::seconds(30)) {
+      return cached_can_control_;
+    }
+    cached_can_control_ = !ProbeConnectors().empty();
+    last_probe_at_ = now;
+    probe_cached_ = true;
+    return cached_can_control_;
   }
 
   bool SetAllOff() {
     if (!Load()) return false;
     RestoreAll();
+    probe_cached_ = false;
     const auto targets = ProbeConnectors();
     if (targets.empty()) return false;
     bool any_off = false;
@@ -1108,6 +1117,7 @@ class DrmDpmsController {
 
   void ResetAllOn() {
     if (!Load()) return;
+    probe_cached_ = false;
     for (const auto& target : ProbeConnectors()) {
       const int fd = open(target.card_path.c_str(), O_RDWR | O_CLOEXEC);
       if (fd < 0) continue;
@@ -1196,21 +1206,47 @@ class DrmDpmsController {
       library_ = nullptr;
       return false;
     }
+    // Optional lightweight connector query (avoids kernel DDC/EDID re-probe)
+    // and DRM Master permission checks (present in libdrm >= 2.4.50 / 2.4.98).
+    sym(get_connector_current_, "drmModeGetConnectorCurrent");
+    sym(is_master_, "drmIsMaster");
+    sym(auth_magic_, "drmAuthMagic");
     available_ = true;
     return true;
+  }
+
+  bool HasDrmMasterAccess(int fd) const {
+    if (fd < 0) return false;
+    if (is_master_) {
+      return is_master_(fd) != 0;
+    }
+    if (auth_magic_) {
+      const int rc = auth_magic_(fd, 0u);
+      return rc == 0 || rc == -EINVAL;
+    }
+    return false;
   }
 
   std::vector<SavedConnector> ProbeConnectors() {
     std::vector<SavedConnector> result;
     if (!available_) return result;
+    auto get_conn =
+        get_connector_current_ ? get_connector_current_ : get_connector_;
     for (int i = 0; i < 16; ++i) {
       const std::string card_path = "/dev/dri/card" + std::to_string(i);
       const int fd = open(card_path.c_str(), O_RDWR | O_CLOEXEC);
       if (fd < 0) continue;
+      // Setting DPMS requires DRM Master; skip cards owned by another
+      // compositor so unprivileged processes never false-positive and hit
+      // EACCES during SetAllOff().
+      if (!HasDrmMasterAccess(fd)) {
+        close(fd);
+        continue;
+      }
       DrmModeResLite* res = get_resources_(fd);
       if (res) {
         for (int c = 0; c < res->count_connectors; ++c) {
-          DrmModeConnectorLite* conn = get_connector_(fd, res->connectors[c]);
+          DrmModeConnectorLite* conn = get_conn(fd, res->connectors[c]);
           if (!conn) continue;
           if (conn->connection == static_cast<int>(kDrmModeConnected)) {
             for (int p = 0; p < conn->count_props; ++p) {
@@ -1237,13 +1273,19 @@ class DrmDpmsController {
 
   void* library_ = nullptr;
   bool available_ = false;
+  bool probe_cached_ = false;
+  bool cached_can_control_ = false;
+  Clock::time_point last_probe_at_{};
   DrmModeResLite* (*get_resources_)(int) = nullptr;
   void (*free_resources_)(DrmModeResLite*) = nullptr;
   DrmModeConnectorLite* (*get_connector_)(int, uint32_t) = nullptr;
+  DrmModeConnectorLite* (*get_connector_current_)(int, uint32_t) = nullptr;
   void (*free_connector_)(DrmModeConnectorLite*) = nullptr;
   DrmModePropertyLite* (*get_property_)(int, uint32_t) = nullptr;
   void (*free_property_)(DrmModePropertyLite*) = nullptr;
   int (*set_prop_)(int, uint32_t, uint32_t, uint64_t) = nullptr;
+  int (*is_master_)(int) = nullptr;
+  int (*auth_magic_)(int, uint32_t) = nullptr;
   std::vector<SavedConnector> saved_;
 };
 
@@ -1267,7 +1309,19 @@ class WaylandPrivacy {
     const bool has_overlay =
         wayland_ready && compositor_ != nullptr && shm_ != nullptr &&
         (has_layer_shell || has_xdg);
-    const bool has_dpms = dpms_.CanControl();
+
+    if (prefer_display_off_) {
+      if (dpms_.CanControl()) {
+        reply_.supported = true;
+        reply_.input_supported = false;
+        SetText(reply_.capability_reason,
+                "DRM DPMS display-off privacy available");
+        return;
+      }
+      SetText(reply_.capability_reason,
+              "DRM DPMS display-off privacy requires DRM master access");
+      return;
+    }
 
     if (has_overlay && has_layer_shell) {
       reply_.supported = true;
@@ -1285,7 +1339,7 @@ class WaylandPrivacy {
               "recovery: Ctrl+Alt+Shift+F12");
       return;
     }
-    if (has_dpms) {
+    if (dpms_.CanControl()) {
       reply_.supported = true;
       reply_.input_supported = false;
       SetText(reply_.capability_reason,
@@ -1393,7 +1447,24 @@ class WaylandPrivacy {
       } else {
         wl_.display_cancel_read(display_);
       }
-      wl_.display_dispatch_pending(display_);
+      if (wl_.display_dispatch_pending(display_) < 0) {
+        if (reply_.active) {
+          Fail("Wayland display disconnected during privacy protection");
+        } else {
+          DisconnectDisplay();
+        }
+        return;
+      }
+    }
+    // Flush queued replies (xdg_wm_base.pong, ack_configure, deferred surface
+    // commits) promptly so compositors never flag the cover unresponsive.
+    if (wl_.display_flush(display_) < 0 && errno != EAGAIN) {
+      if (reply_.active) {
+        Fail("Wayland display flush failed during privacy protection");
+      } else {
+        DisconnectDisplay();
+      }
+      return;
     }
     if (wl_.display_get_error(display_) != 0) {
       if (reply_.active) {
@@ -1772,17 +1843,65 @@ class WaylandPrivacy {
       DestroyCoverSurfaces();
       return false;
     }
-    bool any_configured = false;
-    for (auto& cover : covers_) {
-      if (cover->configured) {
-        any_configured = true;
+
+    auto all_configured = [&]() {
+      return !covers_.empty() &&
+             std::all_of(covers_.begin(), covers_.end(),
+                         [](const std::unique_ptr<CoverSurface>& c) {
+                           return c && c->configured;
+                         });
+    };
+
+    // Wait briefly for initial configure events; never commit a buffer before
+    // configure/ack_configure (fatal xdg_surface / wlr_layer_surface protocol
+    // violation). Any surface still awaiting configure will commit when its
+    // configure event arrives during Poll().
+    const int fd = wl_.display_get_fd(display_);
+    const auto deadline = Clock::now() + std::chrono::milliseconds(200);
+    while (!all_configured() && wl_.display_get_error(display_) == 0) {
+      while (wl_.display_prepare_read(display_) != 0) {
+        if (wl_.display_dispatch_pending(display_) < 0) {
+          DestroyCoverSurfaces();
+          return false;
+        }
+        if (all_configured()) break;
+      }
+      if (all_configured()) break;
+      if (wl_.display_flush(display_) < 0 && errno != EAGAIN) {
+        wl_.display_cancel_read(display_);
+        DestroyCoverSurfaces();
+        return false;
+      }
+      const auto remaining_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              deadline - Clock::now())
+              .count();
+      if (remaining_ms <= 0 || fd < 0) {
+        wl_.display_cancel_read(display_);
+        break;
+      }
+      pollfd pfd{fd, POLLIN, 0};
+      const int pr = poll(&pfd, 1, static_cast<int>(remaining_ms));
+      if (pr > 0 && (pfd.revents & POLLIN)) {
+        if (wl_.display_read_events(display_) < 0 ||
+            wl_.display_dispatch_pending(display_) < 0) {
+          DestroyCoverSurfaces();
+          return false;
+        }
       } else {
-        CommitCoverBuffer(*cover);
+        wl_.display_cancel_read(display_);
+        if (pr == 0 || (pr < 0 && errno != EINTR) ||
+            (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))) {
+          break;
+        }
       }
     }
-    wl_.display_flush(display_);
-    return !covers_.empty() &&
-           (any_configured || wl_.display_get_error(display_) == 0);
+
+    if (wl_.display_flush(display_) < 0 && errno != EAGAIN) {
+      DestroyCoverSurfaces();
+      return false;
+    }
+    return !covers_.empty() && wl_.display_get_error(display_) == 0;
   }
 
   void DestroyCoverSurfaces() {
@@ -1888,15 +2007,33 @@ int RunPrivacyGuardLoop(int socket, PrivacyEngine& privacy) {
       switch (command) {
         case LinuxPrivacyCommand::query:
           if (!privacy.Reply().active) privacy.Query();
+          dirty = true;
+          break;
+        case LinuxPrivacyCommand::query_overlay:
+          if constexpr (std::is_same_v<PrivacyEngine, WaylandPrivacy>) {
+            privacy.SetPreferDisplayOff(false);
+          }
+          if (!privacy.Reply().active) privacy.Query();
+          dirty = true;
+          break;
+        case LinuxPrivacyCommand::query_display_off:
+          if constexpr (std::is_same_v<PrivacyEngine, WaylandPrivacy>) {
+            privacy.SetPreferDisplayOff(true);
+          }
+          if (!privacy.Reply().active) privacy.Query();
+          dirty = true;
           break;
         case LinuxPrivacyCommand::enable:
           privacy.Enable(false);
+          dirty = true;
           break;
         case LinuxPrivacyCommand::enable_blocking:
           privacy.Enable(true);
+          dirty = true;
           break;
         case LinuxPrivacyCommand::recover:
           privacy.Recover();
+          dirty = true;
           break;
         case LinuxPrivacyCommand::allow_local_unlock:
           privacy.SetLocalUnlockAllowed(true);
@@ -1915,15 +2052,16 @@ int RunPrivacyGuardLoop(int socket, PrivacyEngine& privacy) {
           }
           break;
         case LinuxPrivacyCommand::heartbeat:
+          dirty = true;
           break;
         case LinuxPrivacyCommand::reset_linear_gamma:
           privacy.ResetLinearGamma();
+          dirty = true;
           break;
         default:
           connected = false;
           break;
       }
-      dirty = true;
     }
     if (!connected || stopping) break;
     const auto before = privacy.Reply();

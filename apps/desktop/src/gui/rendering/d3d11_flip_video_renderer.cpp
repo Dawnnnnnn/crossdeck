@@ -908,6 +908,7 @@ using d3d11_flip::DirectScanoutStateMachine;
 using d3d11_flip::FilterMode;
 using d3d11_flip::HdrSwapChainStateMachine;
 using d3d11_flip::InputPixelFormat;
+using d3d11_flip::MpoOverlayDiagnostics;
 using d3d11_flip::PresentationGeometry;
 using d3d11_flip::PresentationMode;
 using d3d11_flip::StatsCardMetrics;
@@ -6453,7 +6454,7 @@ bool D3D11FlipVideoRenderer::IsReceivingHdrContent() const {
   return impl_->receiving_hdr_atomic.load(std::memory_order_acquire);
 }
 
-MpoOverlayDiagnostics D3D11FlipVideoRenderer::QueryMpoDiagnostics() const {
+d3d11_flip::MpoOverlayDiagnostics D3D11FlipVideoRenderer::QueryMpoDiagnostics() const {
   std::lock_guard lock(impl_->mutex);
   return impl_->mpo_diagnostics;
 }

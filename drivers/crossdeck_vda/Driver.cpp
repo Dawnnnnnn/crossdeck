@@ -1783,7 +1783,9 @@ NTSTATUS CrossDeckVdaAdapterCommitModes(IDDCX_ADAPTER AdapterObject,
         continue;
       }
       CrossDeckVda::CommittedMonitorMode committed{};
-      committed.Active = (path.Flags & IDDCX_PATH_FLAGS_ACTIVE) != 0u;
+      committed.Active =
+          (static_cast<UINT>(path.Flags) &
+           static_cast<UINT>(IDDCX_PATH_FLAGS_ACTIVE)) != 0u;
       committed.Width = path.TargetVideoSignalInfo.activeSize.cx;
       committed.Height = path.TargetVideoSignalInfo.activeSize.cy;
       committed.VSyncNumerator = path.TargetVideoSignalInfo.vSyncFreq.Numerator;
@@ -1811,7 +1813,9 @@ NTSTATUS CrossDeckVdaAdapterCommitModes2(IDDCX_ADAPTER AdapterObject,
         continue;
       }
       CrossDeckVda::CommittedMonitorMode committed{};
-      committed.Active = (path.Flags & IDDCX_PATH_FLAGS_ACTIVE) != 0u;
+      committed.Active =
+          (static_cast<UINT>(path.Flags) &
+           static_cast<UINT>(IDDCX_PATH_FLAGS_ACTIVE)) != 0u;
       committed.Width = path.TargetVideoSignalInfo.activeSize.cx;
       committed.Height = path.TargetVideoSignalInfo.activeSize.cy;
       committed.VSyncNumerator = path.TargetVideoSignalInfo.vSyncFreq.Numerator;

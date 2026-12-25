@@ -37,6 +37,13 @@ struct SharedWaylandPortalSessionInfo {
   std::shared_ptr<WaylandEiClient> ei_client;
 };
 
+enum class WaylandEiConnectStatus {
+  kNotAttempted,
+  kPortalUnsupported,
+  kConnected,
+  kHandshakeFailed,
+};
+
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
 WaylandPortalStream ReadWaylandPortalStream(DBusConnection* connection,
                                             const std::string& session,
@@ -49,12 +56,22 @@ class WaylandPortalClosedWatch {
   bool Poll(int timeout_ms = 0);
 
  private:
+  void Detach();
+  void Attach(const std::string& session);
+  friend void RebindWaylandPortalClosedWatch(DBusConnection* connection,
+                                             const std::string& old_session,
+                                             const std::string& new_session);
+
   DBusConnection* connection_;
   std::string match_rule_;
   std::string session_;
   std::atomic<bool> closed_{false};
   struct Filter;
 };
+
+void RebindWaylandPortalClosedWatch(DBusConnection* connection,
+                                    const std::string& old_session,
+                                    const std::string& new_session);
 #endif
 
 std::optional<uint32_t> AvailableWaylandDeviceTypes(DBusConnection* connection);
@@ -64,7 +81,8 @@ int ConnectWaylandPortalToEIS(DBusConnection* connection,
                               const std::string& session_handle);
 std::shared_ptr<WaylandEiClient> TryCreateWaylandEiClientForPortalSession(
     DBusConnection* connection, const std::string& session_handle,
-    uint32_t requested_caps);
+    uint32_t requested_caps,
+    WaylandEiConnectStatus* status_out = nullptr);
 bool PublishSharedWaylandPortalSession(
     const SharedWaylandPortalSessionInfo& info);
 bool AcquireSharedWaylandPortalSession(bool require_pointer,
@@ -78,6 +96,9 @@ bool ReleaseSharedWaylandPortalSession(const std::string& session_handle,
                                        bool retire,
                                        DBusConnection** connection_out,
                                        std::string* session_handle_out);
+void CloseWaylandPortalSessionOnly(DBusConnection* connection,
+                                   const std::string& session_handle,
+                                   const char* close_action);
 void CloseWaylandPortalSessionAndConnection(DBusConnection* connection,
                                             const std::string& session_handle,
                                             const char* close_action);

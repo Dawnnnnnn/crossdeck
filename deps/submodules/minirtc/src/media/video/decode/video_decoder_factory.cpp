@@ -6,6 +6,10 @@
 #include <array>
 #include <mutex>
 #endif
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__)
+#include <cstdlib>
+#include <cstring>
+#endif
 
 #include "dav1d/dav1d_av1_decoder.h"
 #if defined(_WIN32) || defined(_WIN64)
@@ -50,6 +54,13 @@
 #endif
 
 namespace minirtc {
+
+#if MINIRTC_HAS_VAAPI_DECODER
+static bool IsVaapiOptInEnabled() {
+  const char* env = std::getenv("MINIRTC_ENABLE_VAAPI");
+  return env != nullptr && std::strcmp(env, "1") == 0;
+}
+#endif
 
 VideoDecoderFactory::VideoDecoderFactory() {}
 
@@ -96,7 +107,7 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateVideoDecoder(
                                                   codec_type);
 #endif
 #if MINIRTC_HAS_VAAPI_DECODER
-    if (VaapiVideoDecoder::IsSupported(codec_type))
+    if (IsVaapiOptInEnabled() && VaapiVideoDecoder::IsSupported(codec_type))
       return std::make_unique<VaapiVideoDecoder>(clock, native_video_output,
                                                  codec_type);
 #endif
@@ -155,7 +166,8 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateVideoDecoder(
       return std::make_unique<NvidiaVideoDecoder>(clock, native_video_output);
     }
 #endif
-    if (VaapiVideoDecoder::IsSupported(VideoCodecType::H264)) {
+    if (IsVaapiOptInEnabled() &&
+        VaapiVideoDecoder::IsSupported(VideoCodecType::H264)) {
       return std::make_unique<VaapiVideoDecoder>(clock, native_video_output,
                                                  VideoCodecType::H264);
     }
@@ -205,7 +217,7 @@ std::unique_ptr<MediaCodec> VideoDecoderFactory::CreateInitializedVideoDecoder(
         }
       }
 #endif
-      if (VaapiVideoDecoder::IsSupported(codec_type)) {
+      if (IsVaapiOptInEnabled() && VaapiVideoDecoder::IsSupported(codec_type)) {
         if (auto decoder = TryInitDecoder(std::make_unique<VaapiVideoDecoder>(
                 clock, native_video_output, codec_type))) {
           return decoder;
@@ -269,7 +281,8 @@ bool VideoDecoderFactory::CheckIsHardwareAccelerationSupported(
     if (CheckIsCudaDecodeSupported(CudaDecoderCodec(codec_type))) return true;
 #endif
 #if MINIRTC_HAS_VAAPI_DECODER
-    if (VaapiVideoDecoder::IsSupported(codec_type)) return true;
+    if (IsVaapiOptInEnabled() && VaapiVideoDecoder::IsSupported(codec_type))
+      return true;
 #endif
 #if defined(__APPLE__) && (TARGET_OS_OSX || TARGET_OS_IOS)
     if (codec_type == VideoCodecType::AV1) {
@@ -305,7 +318,8 @@ bool VideoDecoderFactory::CheckIsHardwareAccelerationSupported(
 #if MINIRTC_HAS_CUDA_DECODER
   if (CheckIsCudaDecodeSupported()) return true;
 #endif
-  return VaapiVideoDecoder::IsSupported(VideoCodecType::H264);
+  return IsVaapiOptInEnabled() &&
+         VaapiVideoDecoder::IsSupported(VideoCodecType::H264);
 #elif MINIRTC_HAS_CUDA_DECODER
   return CheckIsCudaDecodeSupported();
 #else
@@ -354,7 +368,10 @@ static bool Probe10BitHardwareDecode(VideoCodecType codec_type) {
     return true;
   }
 #endif
-  return VaapiVideoDecoder::IsSupported(codec_type, true);
+  // VaapiVideoDecoder currently uses an 8-bit VA_RT_FORMAT_YUV420 / NV12
+  // surface pipeline; never advertise 10-bit VA-API decode until P010 surfaces
+  // and 10-bit output download are implemented.
+  return false;
 #elif MINIRTC_HAS_CUDA_DECODER
   return CheckIsCuda10BitDecodeSupported(CudaDecoderCodec(codec_type));
 #elif defined(__ANDROID__)

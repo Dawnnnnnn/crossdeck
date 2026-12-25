@@ -650,116 +650,153 @@ bool ScreenCapturerWayland::StartPortalSession() {
     return false;
   }
 
-  const char* session_handle = session_handle_.c_str();
-  const char* parent_window = "";
-  pointer_granted_ = false;
-  touch_granted_ = false;
-  keyboard_granted_ = false;
-  WaylandPortalStream portal_stream;
-  const bool ok = SendPortalRequestAndHandleResponse(
-      dbus_connection_, kPortalRemoteDesktopInterface, "Start", "Start",
-      [&](DBusMessage* message) {
-        DBusMessageIter iter;
-        DBusMessageIter options;
-        dbus_message_iter_init_append(message, &iter);
-        dbus_message_iter_append_basic(&iter, DBUS_TYPE_OBJECT_PATH,
-                                       &session_handle);
-        dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING, &parent_window);
-        dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
-                                         &options);
-        AppendDictEntryString(&options, "handle_token",
-                              MakeToken("crossdeck_req"));
-        dbus_message_iter_close_container(&iter, &options);
-        return true;
-      },
-      running_,
-      [&](uint32_t response_code, DBusMessageIter* results) {
-        if (response_code != 0) {
-          LOG_ERROR("Start was denied or malformed, response={}",
-                    response_code);
-          return false;
-        }
-
-        uint32_t granted_devices = 0;
-        DBusMessageIter dict;
-        dbus_message_iter_recurse(results, &dict);
-        while (dbus_message_iter_get_arg_type(&dict) != DBUS_TYPE_INVALID) {
-          if (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
-            DBusMessageIter entry;
-            dbus_message_iter_recurse(&dict, &entry);
-
-            const char* key = nullptr;
-            dbus_message_iter_get_basic(&entry, &key);
-            if (key && dbus_message_iter_next(&entry) &&
-                dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT) {
-              DBusMessageIter variant;
-              dbus_message_iter_recurse(&entry, &variant);
-              if (strcmp(key, "devices") == 0) {
-                int granted_devices_int = 0;
-                if (ReadIntLike(&variant, &granted_devices_int) &&
-                    granted_devices_int >= 0) {
-                  granted_devices = static_cast<uint32_t>(granted_devices_int);
-                }
-              } else if (strcmp(key, "streams") == 0) {
-                portal_stream = ReadWaylandPortalStream(
-                    dbus_connection_, session_handle_, &variant);
-                pipewire_node_id_ = portal_stream.id;
-                logical_width_ = portal_stream.width;
-                logical_height_ = portal_stream.height;
-                UpdateDisplayGeometry(logical_width_, logical_height_);
-              }
-            }
+  bool allow_eis = true;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const char* session_handle = session_handle_.c_str();
+    const char* parent_window = "";
+    pointer_granted_ = false;
+    touch_granted_ = false;
+    keyboard_granted_ = false;
+    WaylandPortalStream portal_stream;
+    const bool ok = SendPortalRequestAndHandleResponse(
+        dbus_connection_, kPortalRemoteDesktopInterface, "Start", "Start",
+        [&](DBusMessage* message) {
+          DBusMessageIter iter;
+          DBusMessageIter options;
+          dbus_message_iter_init_append(message, &iter);
+          dbus_message_iter_append_basic(&iter, DBUS_TYPE_OBJECT_PATH,
+                                         &session_handle);
+          dbus_message_iter_append_basic(&iter, DBUS_TYPE_STRING,
+                                         &parent_window);
+          dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
+                                           &options);
+          AppendDictEntryString(&options, "handle_token",
+                                MakeToken("crossdeck_req"));
+          dbus_message_iter_close_container(&iter, &options);
+          return true;
+        },
+        running_,
+        [&](uint32_t response_code, DBusMessageIter* results) {
+          if (response_code != 0) {
+            LOG_ERROR("Start was denied or malformed, response={}",
+                      response_code);
+            return false;
           }
 
-          dbus_message_iter_next(&dict);
+          uint32_t granted_devices = 0;
+          DBusMessageIter dict;
+          dbus_message_iter_recurse(results, &dict);
+          while (dbus_message_iter_get_arg_type(&dict) != DBUS_TYPE_INVALID) {
+            if (dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY) {
+              DBusMessageIter entry;
+              dbus_message_iter_recurse(&dict, &entry);
+
+              const char* key = nullptr;
+              dbus_message_iter_get_basic(&entry, &key);
+              if (key && dbus_message_iter_next(&entry) &&
+                  dbus_message_iter_get_arg_type(&entry) == DBUS_TYPE_VARIANT) {
+                DBusMessageIter variant;
+                dbus_message_iter_recurse(&entry, &variant);
+                if (strcmp(key, "devices") == 0) {
+                  int granted_devices_int = 0;
+                  if (ReadIntLike(&variant, &granted_devices_int) &&
+                      granted_devices_int >= 0) {
+                    granted_devices =
+                        static_cast<uint32_t>(granted_devices_int);
+                  }
+                } else if (strcmp(key, "streams") == 0) {
+                  portal_stream = ReadWaylandPortalStream(
+                      dbus_connection_, session_handle_, &variant);
+                  pipewire_node_id_ = portal_stream.id;
+                  logical_width_ = portal_stream.width;
+                  logical_height_ = portal_stream.height;
+                  UpdateDisplayGeometry(logical_width_, logical_height_);
+                }
+              }
+            }
+
+            dbus_message_iter_next(&dict);
+          }
+          touch_granted_ = (granted_devices & 4u) != 0;
+          pointer_granted_ =
+              (granted_devices & kRemoteDesktopDevicePointer) != 0;
+          keyboard_granted_ =
+              (granted_devices & kRemoteDesktopDeviceKeyboard) != 0;
+          return true;
+        });
+    if (!ok) {
+      return false;
+    }
+
+    if (pipewire_node_id_ == 0) {
+      LOG_ERROR("Start response did not include a PipeWire node id");
+      return false;
+    }
+    if (!pointer_granted_) {
+      LOG_ERROR("Start response did not grant pointer control");
+      return false;
+    }
+
+    std::shared_ptr<WaylandEiClient> ei_client;
+    if (allow_eis) {
+      uint32_t ei_caps = 0u;
+      if (pointer_granted_) {
+        ei_caps |= kEiCapPointer | kEiCapPointerAbsolute | kEiCapButton |
+                   kEiCapScroll;
+      }
+      if (keyboard_granted_) {
+        ei_caps |= kEiCapKeyboard;
+      }
+      if (touch_granted_) {
+        ei_caps |= kEiCapTouch;
+      }
+      WaylandEiConnectStatus ei_status = WaylandEiConnectStatus::kNotAttempted;
+      ei_client = TryCreateWaylandEiClientForPortalSession(
+          dbus_connection_, session_handle_, ei_caps, &ei_status);
+      if (ei_status == WaylandEiConnectStatus::kHandshakeFailed) {
+        LOG_WARN(
+            "Wayland RemoteDesktop EIS handshake failed after ConnectToEIS; "
+            "closing EIS-tainted session {} and recreating a pure D-Bus "
+            "session",
+            session_handle_);
+        const std::string tainted_session = session_handle_;
+        RebindWaylandPortalClosedWatch(dbus_connection_, tainted_session, "");
+        CloseWaylandPortalSessionOnly(dbus_connection_, tainted_session,
+                                      "Session.Close (EIS fallback)");
+        session_handle_.clear();
+        pipewire_node_id_ = 0;
+        pointer_granted_ = false;
+        touch_granted_ = false;
+        keyboard_granted_ = false;
+        if (!running_.load() || !CreatePortalSession()) {
+          return false;
         }
-        touch_granted_ = (granted_devices & 4u) != 0;
-        pointer_granted_ = (granted_devices & kRemoteDesktopDevicePointer) != 0;
-        keyboard_granted_ =
-            (granted_devices & kRemoteDesktopDeviceKeyboard) != 0;
-        return true;
-      });
-  if (!ok) {
-    return false;
+        RebindWaylandPortalClosedWatch(dbus_connection_, "", session_handle_);
+        if (!SelectPortalDevices() || !SelectPortalSource()) {
+          return false;
+        }
+        allow_eis = false;
+        continue;
+      }
+    }
+
+    shared_session_registered_ =
+        PublishSharedWaylandPortalSession(SharedWaylandPortalSessionInfo{
+            dbus_connection_, session_handle_, portal_stream, pointer_granted_,
+            touch_granted_, keyboard_granted_, std::move(ei_client)});
+    if (!shared_session_registered_) {
+      LOG_WARN("Failed to publish shared Wayland portal session");
+    }
+
+    LOG_INFO(
+        "Wayland screencast ready, node_id={}, portal space={}x{}, absolute "
+        "scale={}",
+        pipewire_node_id_, logical_width_, logical_height_,
+        portal_stream.absolute_scale);
+    return true;
   }
 
-  if (pipewire_node_id_ == 0) {
-    LOG_ERROR("Start response did not include a PipeWire node id");
-    return false;
-  }
-  if (!pointer_granted_) {
-    LOG_ERROR("Start response did not grant pointer control");
-    return false;
-  }
-
-  uint32_t ei_caps = 0u;
-  if (pointer_granted_) {
-    ei_caps |= kEiCapPointer | kEiCapPointerAbsolute | kEiCapButton |
-               kEiCapScroll;
-  }
-  if (keyboard_granted_) {
-    ei_caps |= kEiCapKeyboard;
-  }
-  if (touch_granted_) {
-    ei_caps |= kEiCapTouch;
-  }
-  auto ei_client = TryCreateWaylandEiClientForPortalSession(
-      dbus_connection_, session_handle_, ei_caps);
-
-  shared_session_registered_ =
-      PublishSharedWaylandPortalSession(SharedWaylandPortalSessionInfo{
-          dbus_connection_, session_handle_, portal_stream, pointer_granted_,
-          touch_granted_, keyboard_granted_, std::move(ei_client)});
-  if (!shared_session_registered_) {
-    LOG_WARN("Failed to publish shared Wayland portal session");
-  }
-
-  LOG_INFO(
-      "Wayland screencast ready, node_id={}, portal space={}x{}, absolute "
-      "scale={}",
-      pipewire_node_id_, logical_width_, logical_height_,
-      portal_stream.absolute_scale);
-  return true;
+  return false;
 }
 
 bool ScreenCapturerWayland::OpenPipeWireRemote() {

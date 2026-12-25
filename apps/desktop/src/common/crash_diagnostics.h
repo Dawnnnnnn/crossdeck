@@ -33,6 +33,7 @@
 #define CROSSDESK_HAS_DBGHELP_HEADER 0
 #endif
 #elif defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
+#include <cerrno>
 #include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
@@ -168,7 +169,7 @@ struct RuntimeState {
   static constexpr int kSignals[5] = {SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL};
   struct sigaction previous_actions[5]{};
   bool previous_valid[5]{};
-  unsigned char alt_stack_mem[64 * 1024]{};
+  alignas(16) unsigned char alt_stack_mem[64 * 1024]{};
   bool alt_stack_installed = false;
 #endif
 };
@@ -418,7 +419,11 @@ inline void WriteAllFd(int fd, const char* data, size_t len) noexcept {
   size_t offset = 0;
   while (offset < len) {
     const ssize_t n = ::write(fd, data + offset, len - offset);
-    if (n <= 0) break;
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (n == 0) break;
     offset += static_cast<size_t>(n);
   }
 }
@@ -641,6 +646,12 @@ inline bool Install(const std::filesystem::path& dump_dir,
   return true;
 #elif defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   if (!st.installed.exchange(true, std::memory_order_acq_rel)) {
+#if CROSSDESK_HAS_EXECINFO
+    // Warm up libgcc_s / unwind tables outside signal context so a later
+    // ::backtrace() inside PosixCrashSignalHandler never invokes dlopen/malloc.
+    void* warmup_frames[1]{};
+    (void)::backtrace(warmup_frames, 1);
+#endif
     stack_t ss{};
     ss.ss_sp = st.alt_stack_mem;
     ss.ss_size = sizeof(st.alt_stack_mem);

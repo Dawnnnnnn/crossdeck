@@ -128,10 +128,38 @@ void ExtractDxgiFrameDirtyRects(IDXGIOutputDuplication* duplication,
       static_cast<int32_t>((swap_axes ? surface_width : surface_height) & ~1u);
   if (out_w <= 0 || out_h <= 0) return;
 
-  if (duplication && total_metadata_bytes >= sizeof(RECT)) {
+  if (duplication && total_metadata_bytes > 0) {
     if (scratch_buffer.size() < total_metadata_bytes) {
       scratch_buffer.resize(total_metadata_bytes);
     }
+    std::vector<CaptureDirtyRect> raw;
+    const int32_t src_w = static_cast<int32_t>(surface_width);
+    const int32_t src_h = static_cast<int32_t>(surface_height);
+
+    // Include moved regions (window drag / scroll DestinationRect) so moved
+    // content is treated as active rather than static background by ROI QP.
+    UINT move_bytes = 0;
+    const HRESULT move_hr = duplication->GetFrameMoveRects(
+        static_cast<UINT>(scratch_buffer.size()),
+        reinterpret_cast<DXGI_OUTDUPL_MOVE_RECT*>(scratch_buffer.data()),
+        &move_bytes);
+    if (SUCCEEDED(move_hr) && move_bytes >= sizeof(DXGI_OUTDUPL_MOVE_RECT)) {
+      const size_t move_count = move_bytes / sizeof(DXGI_OUTDUPL_MOVE_RECT);
+      const auto* moves = reinterpret_cast<const DXGI_OUTDUPL_MOVE_RECT*>(
+          scratch_buffer.data());
+      raw.reserve(move_count);
+      for (size_t i = 0; i < move_count; ++i) {
+        CaptureDirtyRect r{static_cast<int32_t>(moves[i].DestinationRect.left),
+                           static_cast<int32_t>(moves[i].DestinationRect.top),
+                           static_cast<int32_t>(moves[i].DestinationRect.right),
+                           static_cast<int32_t>(moves[i].DestinationRect.bottom)};
+        if (rotation_deg != 0) {
+          r = RotateDirtyRect(r, src_w, src_h, rotation_deg);
+        }
+        if (!r.empty()) raw.push_back(r);
+      }
+    }
+
     UINT dirty_bytes = 0;
     const HRESULT hr = duplication->GetFrameDirtyRects(
         static_cast<UINT>(scratch_buffer.size()),
@@ -139,10 +167,7 @@ void ExtractDxgiFrameDirtyRects(IDXGIOutputDuplication* duplication,
     if (SUCCEEDED(hr) && dirty_bytes >= sizeof(RECT)) {
       const size_t rect_count = dirty_bytes / sizeof(RECT);
       const auto* rects = reinterpret_cast<const RECT*>(scratch_buffer.data());
-      std::vector<CaptureDirtyRect> raw;
-      raw.reserve(rect_count);
-      const int32_t src_w = static_cast<int32_t>(surface_width);
-      const int32_t src_h = static_cast<int32_t>(surface_height);
+      raw.reserve(raw.size() + rect_count);
       for (size_t i = 0; i < rect_count; ++i) {
         CaptureDirtyRect r{static_cast<int32_t>(rects[i].left),
                            static_cast<int32_t>(rects[i].top),
@@ -153,6 +178,8 @@ void ExtractDxgiFrameDirtyRects(IDXGIOutputDuplication* duplication,
         }
         if (!r.empty()) raw.push_back(r);
       }
+    }
+    if (!raw.empty()) {
       NormalizeAndMergeDirtyRects(raw, out_w, out_h, out_rects);
     }
   }

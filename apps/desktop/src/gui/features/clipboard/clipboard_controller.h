@@ -113,11 +113,24 @@ private:
   void ApplyRemoteCopyNotices();
   void ProtectUnsentText(const std::string& remote);
   void ResetLocalSamples(bool enabled);
+  void ClearLastTextCache(bool shrink = false);
   void RecordLocalText(std::string text, uint64_t sequence, std::string html = {});
   bool TryQueueRemoteText(uint64_t generation, LocalVersion local, std::string text,
                           const std::string& remote_id, std::function<void(bool)> complete,
                           std::function<bool()> allowed, std::string html = {});
   static std::optional<std::string> ReadLocalHtml();
+#ifdef _WIN32
+  Clipboard::TextWriteResult TrySetLocalRichTextWithoutSync(
+      const std::string& html, const std::string& plain,
+      std::optional<uint64_t> expected_change, uint64_t* written_sequence = nullptr);
+#else
+  struct RichOffer {
+    std::string html;
+    std::string plain;
+    bool sdl_attached = false;
+  };
+  void ClearRichOffer();
+#endif
   bool SetLocalRichTextWithoutSync(std::string html, std::string plain);
   bool QueueRead(uint64_t generation, std::function<void(std::optional<std::string>)> complete);
   bool WebSessionActive(const std::string& remote_id,
@@ -175,6 +188,9 @@ private:
   std::string last_text_;
   std::string last_html_;
   uint64_t last_html_digest_ = 0;
+#ifndef _WIN32
+  std::unique_ptr<RichOffer> active_rich_offer_;
+#endif
   size_t oversized_text_bytes_ = 0;
   std::optional<uint64_t> failed_text_revision_;  // Allow a fresh copy of the same text to retry.
   // UI thread. A reconnect may replace the session for the same device.

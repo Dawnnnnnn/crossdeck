@@ -2173,16 +2173,22 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
   const CGSize physical_drawable_size = CGSizeMake(
       std::max<CGFloat>(1.0, std::round(raster_width)),
       std::max<CGFloat>(1.0, std::round(raster_height)));
-  if (!CGSizeEqualToSize(layer.drawableSize, physical_drawable_size)) {
+  const bool size_changed =
+      !CGSizeEqualToSize(layer.drawableSize, physical_drawable_size);
+  if (size_changed) {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     layer.drawableSize = physical_drawable_size;
     [CATransaction commit];
     if (provided_drawable != nil) {
+      std::lock_guard lock(frames->mutex);
+      frames->allow_cached_redraw = true;
       frames->native_surface_needs_redraw->store(true,
                                                  std::memory_order_release);
     }
   }
+  const bool provided_drawable_stale =
+      (provided_drawable != nil) && (needs_edr_transition || size_changed);
 
   NSString* desired_gravity = kCAGravityResize;
   const bool needs_gravity_transition =
@@ -2276,14 +2282,16 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
           timing = slot.timing;
           color = slot.color;
           frames->pipeline_state = SharedFrameState::PipelineState::kInFlight;
-          frames->allow_cached_redraw = false;
-          frames->native_surface_needs_redraw->store(false, std::memory_order_release);
+          frames->allow_cached_redraw = provided_drawable_stale;
+          frames->native_surface_needs_redraw->store(
+              provided_drawable_stale, std::memory_order_release);
         }
       } else if (redraw_cached_frame) {
         frames->pipeline_state = SharedFrameState::PipelineState::kInFlight;
-        frames->allow_cached_redraw = false;
+        frames->allow_cached_redraw = provided_drawable_stale;
         frames->native_surface_needs_redraw->store(
-            matching_frame_in_flight, std::memory_order_release);
+            matching_frame_in_flight || provided_drawable_stale,
+            std::memory_order_release);
       } else {
         frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
         should_abort = true;
@@ -2479,6 +2487,8 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
     // Frame SDR/HDR polarity raced with drawable acquisition; current frame
     // still renders with accurate transfer/tone-map, and we schedule an
     // immediate follow-up pass to flip CAMetalLayer pixelFormat cleanly.
+    std::lock_guard lock(frames->mutex);
+    frames->allow_cached_redraw = true;
     frames->native_surface_needs_redraw->store(true, std::memory_order_release);
   }
   [encoder setRenderPipelineState:active_pipeline];

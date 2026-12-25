@@ -1,11 +1,13 @@
 #include "wayland_portal_shared.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
 #include <dbus/dbus.h>
@@ -213,10 +215,23 @@ WaylandPortalStream ReadWaylandPortalStream(DBusConnection* connection,
   return result;
 }
 
+#if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
+std::mutex& ClosedWatchMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+std::vector<WaylandPortalClosedWatch*>& ActiveClosedWatches() {
+  static std::vector<WaylandPortalClosedWatch*> watches;
+  return watches;
+}
+#endif
+
 struct WaylandPortalClosedWatch::Filter {
   static DBusHandlerResult OnSignal(DBusConnection*, DBusMessage* message, void* data) {
     auto& watch = *static_cast<WaylandPortalClosedWatch*>(data);
-    if (dbus_message_is_signal(message, kPortalSessionInterface, "Closed") &&
+    if (!watch.session_.empty() &&
+        dbus_message_is_signal(message, kPortalSessionInterface, "Closed") &&
         dbus_message_has_path(message, watch.session_.c_str())) {
       watch.closed_ = true;
       return DBUS_HANDLER_RESULT_HANDLED;
@@ -225,11 +240,21 @@ struct WaylandPortalClosedWatch::Filter {
   }
 };
 
-WaylandPortalClosedWatch::WaylandPortalClosedWatch(DBusConnection* connection,
-                                                   const std::string& session)
-    : connection_(connection), session_(session) {
+void WaylandPortalClosedWatch::Detach() {
+  if (!match_rule_.empty() && connection_) {
+    dbus_connection_remove_filter(connection_, Filter::OnSignal, this);
+    dbus_bus_remove_match(connection_, match_rule_.c_str(), nullptr);
+    match_rule_.clear();
+  }
+}
+
+void WaylandPortalClosedWatch::Attach(const std::string& session) {
+  Detach();
+  session_ = session;
+  closed_.store(false);
+  if (!connection_ || session_.empty()) return;
   const auto rule = "type='signal',sender='org.freedesktop.portal.Desktop',"
-                    "interface='org.freedesktop.portal.Session',member='Closed',path='" + session + "'";
+                    "interface='org.freedesktop.portal.Session',member='Closed',path='" + session_ + "'";
   DBusError error = DBUS_ERROR_INIT;
   dbus_bus_add_match(connection_, rule.c_str(), &error);
   if (dbus_error_is_set(&error)) {
@@ -244,10 +269,41 @@ WaylandPortalClosedWatch::WaylandPortalClosedWatch(DBusConnection* connection,
   }
 }
 
+WaylandPortalClosedWatch::WaylandPortalClosedWatch(DBusConnection* connection,
+                                                   const std::string& session)
+    : connection_(connection) {
+  Attach(session);
+  std::lock_guard<std::mutex> lock(ClosedWatchMutex());
+  ActiveClosedWatches().push_back(this);
+}
+
 WaylandPortalClosedWatch::~WaylandPortalClosedWatch() {
-  if (match_rule_.empty()) return;
-  dbus_connection_remove_filter(connection_, Filter::OnSignal, this);
-  dbus_bus_remove_match(connection_, match_rule_.c_str(), nullptr);
+  {
+    std::lock_guard<std::mutex> lock(ClosedWatchMutex());
+    auto& watches = ActiveClosedWatches();
+    watches.erase(std::remove(watches.begin(), watches.end(), this),
+                  watches.end());
+  }
+  Detach();
+}
+
+void RebindWaylandPortalClosedWatch(DBusConnection* connection,
+                                    const std::string& old_session,
+                                    const std::string& new_session) {
+  if (!connection) return;
+  std::vector<WaylandPortalClosedWatch*> matching;
+  {
+    std::lock_guard<std::mutex> lock(ClosedWatchMutex());
+    for (WaylandPortalClosedWatch* watch : ActiveClosedWatches()) {
+      if (watch && watch->connection_ == connection &&
+          watch->session_ == old_session) {
+        matching.push_back(watch);
+      }
+    }
+  }
+  for (WaylandPortalClosedWatch* watch : matching) {
+    watch->Attach(new_session);
+  }
 }
 
 bool WaylandPortalClosedWatch::Poll(int timeout_ms) {
@@ -361,28 +417,39 @@ int ConnectWaylandPortalToEIS(DBusConnection* connection,
 
 std::shared_ptr<WaylandEiClient> TryCreateWaylandEiClientForPortalSession(
     DBusConnection* connection, const std::string& session_handle,
-    uint32_t requested_caps) {
+    uint32_t requested_caps, WaylandEiConnectStatus* status_out) {
+  auto set_status = [status_out](WaylandEiConnectStatus status) {
+    if (status_out) *status_out = status;
+  };
   if (!connection || session_handle.empty() || requested_caps == 0u) {
+    set_status(WaylandEiConnectStatus::kNotAttempted);
     return nullptr;
   }
   // Never call ConnectToEIS unless libei.so.1 is actually available; calling
   // ConnectToEIS switches the portal session out of legacy D-Bus RPC mode.
   if (!WaylandEiClient::IsRuntimeAvailable()) {
+    set_status(WaylandEiConnectStatus::kNotAttempted);
     return nullptr;
   }
 
   const int eis_fd = ConnectWaylandPortalToEIS(connection, session_handle);
   if (eis_fd < 0) {
+    set_status(WaylandEiConnectStatus::kPortalUnsupported);
     return nullptr;
   }
 
   auto client = std::make_shared<WaylandEiClient>();
   if (!client->ConnectFd(eis_fd, requested_caps)) {
-    LOG_WARN("libei EIS handshake failed; falling back to D-Bus portal input");
+    LOG_WARN(
+        "libei EIS handshake failed after RemoteDesktop.ConnectToEIS; "
+        "portal session can no longer use D-Bus Notify* and must be recreated "
+        "without EIS");
+    set_status(WaylandEiConnectStatus::kHandshakeFailed);
     return nullptr;
   }
 
   LOG_INFO("Wayland RemoteDesktop input connected via libei (EIS)");
+  set_status(WaylandEiConnectStatus::kConnected);
   return client;
 }
 
@@ -549,6 +616,42 @@ bool ReleaseSharedWaylandPortalSession(const std::string& session_handle,
   return true;
 }
 
+void CloseWaylandPortalSessionOnly(DBusConnection* connection,
+                                   const std::string& session_handle,
+                                   const char* close_action) {
+#if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
+  if (!connection || session_handle.empty()) {
+    return;
+  }
+
+  WaylandPortalClosedWatch closed(connection, session_handle);
+  DBusMessage* message = dbus_message_new_method_call(
+      kPortalBusName, session_handle.c_str(), kPortalSessionInterface, "Close");
+  if (message) {
+    DBusError error;
+    dbus_error_init(&error);
+    DBusMessage* reply = dbus_connection_send_with_reply_and_block(
+        connection, message, 1000, &error);
+    if (!reply && dbus_error_is_set(&error)) {
+      LogCloseDbusError(close_action, &error);
+      dbus_error_free(&error);
+    }
+    if (reply) {
+      dbus_message_unref(reply);
+    }
+    dbus_message_unref(message);
+  }
+
+  if (!closed.Poll(kPortalCloseWaitMs))
+    LOG_WARN("Timed out waiting for portal session to close: {}",
+             session_handle);
+#else
+  (void)connection;
+  (void)session_handle;
+  (void)close_action;
+#endif
+}
+
 void CloseWaylandPortalSessionAndConnection(DBusConnection* connection,
                                             const std::string& session_handle,
                                             const char* close_action) {
@@ -557,29 +660,7 @@ void CloseWaylandPortalSessionAndConnection(DBusConnection* connection,
     return;
   }
 
-  if (!session_handle.empty()) {
-    WaylandPortalClosedWatch closed(connection, session_handle);
-    DBusMessage* message = dbus_message_new_method_call(
-        kPortalBusName, session_handle.c_str(), kPortalSessionInterface,
-        "Close");
-    if (message) {
-      DBusError error;
-      dbus_error_init(&error);
-      DBusMessage* reply = dbus_connection_send_with_reply_and_block(
-          connection, message, 1000, &error);
-      if (!reply && dbus_error_is_set(&error)) {
-        LogCloseDbusError(close_action, &error);
-        dbus_error_free(&error);
-      }
-      if (reply) {
-        dbus_message_unref(reply);
-      }
-      dbus_message_unref(message);
-    }
-
-    if (!closed.Poll(kPortalCloseWaitMs))
-      LOG_WARN("Timed out waiting for portal session to close: {}", session_handle);
-  }
+  CloseWaylandPortalSessionOnly(connection, session_handle, close_action);
 
   dbus_connection_close(connection);
   dbus_connection_unref(connection);

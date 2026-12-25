@@ -2810,22 +2810,33 @@ int IceTransportController::OnVideoEncoded(
         encoded_frame.CapturedTimestamp(),
         encoded_ms > 0 && encoded_ms <= now_ms ? encoded_ms : now_ms, keyframe,
         encoded_frame.Size());
-    const int result = context->transceiver->SendVideo(encoded_frame, rtp_timestamp);
+    uint32_t local_rtp_timestamp = 0;
+    uint32_t* ts_out = rtp_timestamp ? rtp_timestamp : &local_rtp_timestamp;
+    int result = -1;
+    if (encoded_frame.EncoderFrameId() > 0) {
+      // Hold ltr_track_mutex across SendVideo and record registration so the
+      // asynchronous pacer thread's OnSentPacket cannot miss this frame even
+      // when ordinary delta frames only hold shared_lock on stream_senders_mutex_.
+      std::lock_guard<std::mutex> ltr_lock(context->ltr_track_mutex);
+      result = context->transceiver->SendVideo(encoded_frame, ts_out);
+      if (result >= 0) {
+        StreamContext::SentFrameLtrRecord rec;
+        rec.encoder_frame_id = encoded_frame.EncoderFrameId();
+        rec.rtp_timestamp = *ts_out;
+        context->sent_frames_ltr.push_back(rec);
+        while (context->sent_frames_ltr.size() > 64) {
+          context->sent_frames_ltr.pop_front();
+        }
+      }
+    } else {
+      result = context->transceiver->SendVideo(encoded_frame, ts_out);
+    }
     if (result < 0) {
       context->video_send_diagnostics.OnPacketDiscarded(encoded_frame.CapturedTimestamp());
       LOG_WARN("Video enqueue failed: channel={} ssrc={} capture_us={} bytes={}",
                channel_name, context->ssrc.value_or(0), encoded_frame.CapturedTimestamp(),
                encoded_frame.Size());
       FullIntraRequest(channel_name);
-    } else if (encoded_frame.EncoderFrameId() > 0 && rtp_timestamp) {
-      std::lock_guard<std::mutex> ltr_lock(context->ltr_track_mutex);
-      StreamContext::SentFrameLtrRecord rec;
-      rec.encoder_frame_id = encoded_frame.EncoderFrameId();
-      rec.rtp_timestamp = *rtp_timestamp;
-      context->sent_frames_ltr.push_back(rec);
-      while (context->sent_frames_ltr.size() > 64) {
-        context->sent_frames_ltr.pop_front();
-      }
     }
     return result;
   };

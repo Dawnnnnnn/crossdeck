@@ -2,6 +2,7 @@
 #define _CROSSDESK_WAYLAND_EI_CLIENT_H_
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
 
@@ -16,6 +17,7 @@
 #include <limits>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace crossdesk {
@@ -27,6 +29,7 @@ struct ei_seat;
 struct ei_device;
 struct ei_event;
 struct ei_region;
+struct ei_touch;
 
 enum EiDeviceCapability : uint32_t {
   kEiCapPointer = 1u << 0,
@@ -93,6 +96,14 @@ struct LibEiApi {
                                  double y) = nullptr;
   void (*ei_device_keyboard_key)(ei_device* device, uint32_t keycode,
                                  bool is_press) = nullptr;
+
+  // Optional touch symbols (libei >= 1.0; ei_touch_cancel >= 1.1).
+  ei_touch* (*ei_device_touch_new)(ei_device* device) = nullptr;
+  void (*ei_touch_down)(ei_touch* touch, double x, double y) = nullptr;
+  void (*ei_touch_motion)(ei_touch* touch, double x, double y) = nullptr;
+  void (*ei_touch_up)(ei_touch* touch) = nullptr;
+  void (*ei_touch_cancel)(ei_touch* touch) = nullptr;
+  ei_touch* (*ei_touch_unref)(ei_touch* touch) = nullptr;
 
   // Optional region accessors (present in libei >= 1.0 / mapping_id >= 1.1).
   uint32_t (*ei_region_get_x)(ei_region* region) = nullptr;
@@ -220,6 +231,13 @@ inline bool LoadLibEiLibrary(const char* const* library_names,
                   "ei_device_get_region");
   LoadLibEiSymbol(api->library, &api->ei_device_scroll_delta,
                   "ei_device_scroll_delta");
+  LoadLibEiSymbol(api->library, &api->ei_device_touch_new,
+                  "ei_device_touch_new");
+  LoadLibEiSymbol(api->library, &api->ei_touch_down, "ei_touch_down");
+  LoadLibEiSymbol(api->library, &api->ei_touch_motion, "ei_touch_motion");
+  LoadLibEiSymbol(api->library, &api->ei_touch_up, "ei_touch_up");
+  LoadLibEiSymbol(api->library, &api->ei_touch_cancel, "ei_touch_cancel");
+  LoadLibEiSymbol(api->library, &api->ei_touch_unref, "ei_touch_unref");
   LoadLibEiSymbol(api->library, &api->ei_region_get_x, "ei_region_get_x");
   LoadLibEiSymbol(api->library, &api->ei_region_get_y, "ei_region_get_y");
   LoadLibEiSymbol(api->library, &api->ei_region_get_width,
@@ -297,10 +315,25 @@ class WaylandEiClient {
       api_->ei_configure_name(ctx_, "CrossDeck");
     }
 
-    // Per libei.h, ei_setup_backend_fd takes ownership of `eis_fd` and closes
-    // it on teardown (ei_unref).
+    // Ensure the EIS socket never blocks inside ei_setup_backend_fd or
+    // ei_dispatch and cannot leak across exec().
+    const int fd_flags = fcntl(eis_fd, F_GETFD);
+    if (fd_flags >= 0) {
+      (void)fcntl(eis_fd, F_SETFD, fd_flags | FD_CLOEXEC);
+    }
+    const int fl_flags = fcntl(eis_fd, F_GETFL);
+    if (fl_flags >= 0) {
+      (void)fcntl(eis_fd, F_SETFL, fl_flags | O_NONBLOCK);
+    }
+
     if (api_->ei_setup_backend_fd(ctx_, eis_fd) < 0) {
+      // Only close eis_fd explicitly if libei did not attach it to ctx_;
+      // otherwise ei_unref() inside DisconnectLocked() owns closing it.
+      const int owned_fd = api_->ei_get_fd ? api_->ei_get_fd(ctx_) : -1;
       DisconnectLocked();
+      if (fd_flags >= 0 && owned_fd != eis_fd) {
+        close(eis_fd);
+      }
       return false;
     }
 
@@ -397,6 +430,12 @@ class WaylandEiClient {
     return FindDeviceLocked(kEiCapKeyboard) != nullptr;
   }
 
+  bool HasTouch() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    PumpLocked();
+    return HasTouchApiLocked() && FindDeviceLocked(kEiCapTouch) != nullptr;
+  }
+
   bool SendPointerMotion(double dx, double dy) {
     if (!std::isfinite(dx) || !std::isfinite(dy)) return false;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -467,6 +506,87 @@ class WaylandEiClient {
     return true;
   }
 
+  bool SendTouchDown(uint32_t contact_id, double norm_x, double norm_y,
+                     const std::string& mapping_id, int fallback_width,
+                     int fallback_height) {
+    if (!std::isfinite(norm_x) || !std::isfinite(norm_y)) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!PumpLocked() || !HasTouchApiLocked()) return false;
+    DeviceEntry* entry = FindDeviceLocked(kEiCapTouch);
+    if (!entry) return false;
+
+    WaylandEiRegion region;
+    if (!ResolveTargetRegionLocked(*entry, mapping_id, fallback_width,
+                                   fallback_height, &region)) {
+      return false;
+    }
+    double abs_x = 0.0;
+    double abs_y = 0.0;
+    if (!MapNormalizedToEiRegion(norm_x, norm_y, region, &abs_x, &abs_y)) {
+      return false;
+    }
+
+    auto existing = active_touches_.find(contact_id);
+    if (existing != active_touches_.end()) {
+      EndTouchEntryLocked(existing, /*cancel=*/true);
+    }
+
+    ei_touch* touch = api_->ei_device_touch_new(entry->device);
+    if (!touch) return false;
+    api_->ei_touch_down(touch, abs_x, abs_y);
+    api_->ei_device_frame(entry->device, TimestampUsLocked());
+    active_touches_[contact_id] = ActiveTouch{entry->device, touch};
+    return true;
+  }
+
+  bool SendTouchMotion(uint32_t contact_id, double norm_x, double norm_y,
+                       const std::string& mapping_id, int fallback_width,
+                       int fallback_height) {
+    if (!std::isfinite(norm_x) || !std::isfinite(norm_y)) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!PumpLocked() || !HasTouchApiLocked()) return false;
+    auto it = active_touches_.find(contact_id);
+    if (it == active_touches_.end() || !it->second.touch) return false;
+
+    DeviceEntry* entry = FindDeviceEntryLocked(it->second.device);
+    if (!entry || !entry->resumed || !entry->emulating) {
+      api_->ei_touch_unref(it->second.touch);
+      active_touches_.erase(it);
+      return false;
+    }
+
+    WaylandEiRegion region;
+    if (!ResolveTargetRegionLocked(*entry, mapping_id, fallback_width,
+                                   fallback_height, &region)) {
+      return false;
+    }
+    double abs_x = 0.0;
+    double abs_y = 0.0;
+    if (!MapNormalizedToEiRegion(norm_x, norm_y, region, &abs_x, &abs_y)) {
+      return false;
+    }
+
+    api_->ei_touch_motion(it->second.touch, abs_x, abs_y);
+    api_->ei_device_frame(entry->device, TimestampUsLocked());
+    return true;
+  }
+
+  bool SendTouchUp(uint32_t contact_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!PumpLocked() || !HasTouchApiLocked()) return false;
+    auto it = active_touches_.find(contact_id);
+    if (it == active_touches_.end()) return false;
+    return EndTouchEntryLocked(it, /*cancel=*/false);
+  }
+
+  bool SendTouchCancel(uint32_t contact_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!PumpLocked() || !HasTouchApiLocked()) return false;
+    auto it = active_touches_.find(contact_id);
+    if (it == active_touches_.end()) return false;
+    return EndTouchEntryLocked(it, /*cancel=*/true);
+  }
+
  private:
   struct DeviceEntry {
     ei_device* device = nullptr;
@@ -475,6 +595,78 @@ class WaylandEiClient {
     bool emulating = false;
     std::vector<WaylandEiRegion> regions;
   };
+
+  struct ActiveTouch {
+    ei_device* device = nullptr;
+    ei_touch* touch = nullptr;
+  };
+
+  bool HasTouchApiLocked() const {
+    return api_ && api_->ei_device_touch_new && api_->ei_touch_down &&
+           api_->ei_touch_motion && api_->ei_touch_up && api_->ei_touch_unref;
+  }
+
+  DeviceEntry* FindDeviceEntryLocked(ei_device* dev) {
+    if (!dev) return nullptr;
+    for (auto& entry : devices_) {
+      if (entry.device == dev) return &entry;
+    }
+    return nullptr;
+  }
+
+  bool EndTouchEntryLocked(
+      std::unordered_map<uint32_t, ActiveTouch>::iterator it, bool cancel) {
+    ei_device* dev = it->second.device;
+    ei_touch* touch = it->second.touch;
+    active_touches_.erase(it);
+    if (!touch || !api_) return false;
+    DeviceEntry* entry = FindDeviceEntryLocked(dev);
+    const bool can_emit =
+        !disconnected_ && entry && entry->resumed && entry->emulating;
+    if (can_emit) {
+      if (cancel && api_->ei_touch_cancel) {
+        api_->ei_touch_cancel(touch);
+      } else if (api_->ei_touch_up) {
+        api_->ei_touch_up(touch);
+      }
+      api_->ei_device_frame(dev, TimestampUsLocked());
+    }
+    if (api_->ei_touch_unref) {
+      api_->ei_touch_unref(touch);
+    }
+    return can_emit;
+  }
+
+  void ReleaseDeviceTouchesLocked(ei_device* dev, bool emit_cancel) {
+    if (!api_) {
+      active_touches_.clear();
+      return;
+    }
+    bool framed = false;
+    for (auto it = active_touches_.begin(); it != active_touches_.end();) {
+      if (dev && it->second.device != dev) {
+        ++it;
+        continue;
+      }
+      if (it->second.touch) {
+        if (emit_cancel && !disconnected_) {
+          if (api_->ei_touch_cancel) {
+            api_->ei_touch_cancel(it->second.touch);
+          } else if (api_->ei_touch_up) {
+            api_->ei_touch_up(it->second.touch);
+          }
+          framed = true;
+        }
+        if (api_->ei_touch_unref) {
+          api_->ei_touch_unref(it->second.touch);
+        }
+      }
+      it = active_touches_.erase(it);
+    }
+    if (framed && dev && !disconnected_ && api_->ei_device_frame) {
+      api_->ei_device_frame(dev, TimestampUsLocked());
+    }
+  }
 
   uint64_t TimestampUsLocked() const {
     if (api_ && ctx_ && api_->ei_now) {
@@ -509,12 +701,50 @@ class WaylandEiClient {
         kEiCapPointer, kEiCapPointerAbsolute, kEiCapKeyboard,
         kEiCapTouch,   kEiCapScroll,          kEiCapButton,
     };
+    uint32_t to_bind[6]{};
+    size_t count = 0;
     for (uint32_t cap : kAllCaps) {
       if ((requested_caps_ & cap) != 0u &&
           api_->ei_seat_has_capability(seat, cap)) {
-        // Variadic sentinel must be a pointer-sized null.
-        api_->ei_seat_bind_capabilities(seat, cap, static_cast<void*>(nullptr));
+        to_bind[count++] = cap;
       }
+    }
+    // Bind all requested capabilities in a single call; repeated calls risk
+    // overwriting previously bound capabilities or churning virtual devices.
+    switch (count) {
+      case 0:
+        break;
+      case 1:
+        api_->ei_seat_bind_capabilities(seat, to_bind[0],
+                                        static_cast<void*>(nullptr));
+        break;
+      case 2:
+        api_->ei_seat_bind_capabilities(seat, to_bind[0], to_bind[1],
+                                        static_cast<void*>(nullptr));
+        break;
+      case 3:
+        api_->ei_seat_bind_capabilities(seat, to_bind[0], to_bind[1],
+                                        to_bind[2],
+                                        static_cast<void*>(nullptr));
+        break;
+      case 4:
+        api_->ei_seat_bind_capabilities(seat, to_bind[0], to_bind[1],
+                                        to_bind[2], to_bind[3],
+                                        static_cast<void*>(nullptr));
+        break;
+      case 5:
+        api_->ei_seat_bind_capabilities(seat, to_bind[0], to_bind[1],
+                                        to_bind[2], to_bind[3], to_bind[4],
+                                        static_cast<void*>(nullptr));
+        break;
+      case 6:
+        api_->ei_seat_bind_capabilities(seat, to_bind[0], to_bind[1],
+                                        to_bind[2], to_bind[3], to_bind[4],
+                                        to_bind[5],
+                                        static_cast<void*>(nullptr));
+        break;
+      default:
+        break;
     }
   }
 
@@ -601,6 +831,7 @@ class WaylandEiClient {
           ei_device* dev = api_->ei_event_get_device(ev);
           for (auto it = devices_.begin(); it != devices_.end(); ++it) {
             if (it->device == dev) {
+              ReleaseDeviceTouchesLocked(it->device, /*emit_cancel=*/false);
               if (it->emulating) {
                 api_->ei_device_stop_emulating(it->device);
               }
@@ -615,6 +846,7 @@ class WaylandEiClient {
           ei_device* dev = api_->ei_event_get_device(ev);
           for (auto& entry : devices_) {
             if (entry.device == dev) {
+              ReleaseDeviceTouchesLocked(entry.device, entry.emulating);
               if (entry.emulating) {
                 api_->ei_device_stop_emulating(entry.device);
                 entry.emulating = false;
@@ -722,15 +954,21 @@ class WaylandEiClient {
   }
 
   void ClearDevicesAndSeatsLocked() {
-    if (!api_) return;
+    if (!api_) {
+      active_touches_.clear();
+      return;
+    }
     for (auto& entry : devices_) {
       if (entry.device) {
+        ReleaseDeviceTouchesLocked(entry.device,
+                                   entry.emulating && !disconnected_);
         if (entry.emulating && !disconnected_) {
           api_->ei_device_stop_emulating(entry.device);
         }
         api_->ei_device_unref(entry.device);
       }
     }
+    ReleaseDeviceTouchesLocked(nullptr, /*emit_cancel=*/false);
     devices_.clear();
     for (ei_seat* seat : seats_) {
       if (seat) {
@@ -761,6 +999,7 @@ class WaylandEiClient {
   bool disconnected_ = false;
   std::vector<ei_seat*> seats_;
   std::vector<DeviceEntry> devices_;
+  std::unordered_map<uint32_t, ActiveTouch> active_touches_;
 };
 
 }  // namespace crossdesk

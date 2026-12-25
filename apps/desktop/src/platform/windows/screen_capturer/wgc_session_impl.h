@@ -89,7 +89,9 @@ class WgcSessionImpl : public WgcSession {
   winrt::Windows::Graphics::DirectX::DirectXPixelFormat CapturePixelFormat() const;
   void RecoverClosedItemLocked();
   void HandleWindowClosedLocked();
-  bool ReadFrameLocked(const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame);
+  bool ReadFrameLocked(
+      const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame,
+      bool superseded_frame = false);
   bool ConsumeMainFrameForCompositeLocked(
       const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame);
   void UpdatePublishedHdrState(const HdrOutputInfo& info);
@@ -168,6 +170,7 @@ class WgcSessionImpl : public WgcSession {
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame frame{nullptr};
     HRESULT error = S_OK;
     bool closed = false;
+    bool superseded_frame = false;
     bool paused = false;
   };
   std::shared_ptr<FrameMailbox> mailbox_;

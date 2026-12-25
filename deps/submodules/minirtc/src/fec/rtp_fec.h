@@ -18,11 +18,11 @@ namespace minirtc {
 // Private minirtc RS wire format; not RFC 5109 ULPFEC or RFC 8627 FlexFEC.
 // Only enabled after both endpoints negotiate rs-v1 and an RTX SSRC.
 constexpr uint8_t kRsFecPayloadType = 122;
-constexpr size_t kFecMaxMediaPacket = 1364;
-constexpr size_t kFecMaxWirePacket = 1420;  // Fits confirmed 1472 B PMTU (+16 B SRTP)
+constexpr size_t kFecMaxMediaPacket = 1148;
+constexpr size_t kFecMaxWirePacket = 1184;  // +16-byte SRTP tag <=1200
 constexpr int64_t kFecWindowMs = 150;
-constexpr size_t kFecMaxSources = 64;
-constexpr size_t kFecMaxRepairs = 16;
+constexpr size_t kFecMaxSources = 16;
+constexpr size_t kFecMaxRepairs = 4;
 constexpr size_t kFecHeaderSize = 16;
 constexpr char kFecSdpAttribute[] = "a=x-minirtc-fec:rs-v1 122";
 

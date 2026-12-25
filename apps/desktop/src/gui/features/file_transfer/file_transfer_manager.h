@@ -178,14 +178,53 @@ class FileTransferManager {
   std::mutex save_path_cache_mutex_;
   SavePathValidationCache save_path_cache_;
 
+  using ConflictKey = std::pair<std::string, uint32_t>;
+  struct ActiveConflictRecord {
+    std::filesystem::path existing_path;
+    uint64_t session_id = 0;
+  };
   struct CompletedConflictRecord {
     std::filesystem::path published_path;
     std::filesystem::path existing_path;
   };
   std::mutex conflict_mutex_;
   std::deque<PendingConflict> pending_conflicts_;
-  std::unordered_map<uint32_t, std::filesystem::path> active_conflict_existing_;
-  std::unordered_map<uint32_t, CompletedConflictRecord> completed_conflicts_;
+  std::map<ConflictKey, ActiveConflictRecord> active_conflict_existing_;
+  std::map<ConflictKey, CompletedConflictRecord> completed_conflicts_;
+
+  struct ResumeProbeResult {
+    uint64_t resume_offset = 0;
+    std::string tail_sha256;
+  };
+  struct PendingResumeQuery {
+    std::string remote;
+    PeerEventHandler* handler = nullptr;
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    ResumeProbeResult result;
+  };
+  ResumeProbeResult QueryResumeCheckpoint(const std::string& remote,
+                                          PeerEventHandler* handler,
+                                          uint32_t file_id,
+                                          const std::string& file_name,
+                                          uint64_t file_size);
+  void CompleteResumeQuery(const std::string& query_id,
+                           const std::string& remote,
+                           PeerEventHandler* handler,
+                           uint64_t resume_offset,
+                           std::string tail_sha256);
+  void CancelPendingResumeQueries(PeerEventHandler* handler = nullptr,
+                                  const std::string& remote = {});
+  std::filesystem::path LookupReservedDirectory(const std::string& remote,
+                                                uint32_t file_id);
+  void ClearReservedDirectory(const std::string& remote, uint32_t file_id);
+  void ClearReservedDirectories(const std::string& remote = {});
+  std::mutex reserved_dirs_mutex_;
+  std::map<ConflictKey, std::filesystem::path> reserved_directories_;
+  std::mutex resume_queries_mutex_;
+  std::atomic<uint64_t> next_resume_query_id_{1};
+  std::unordered_map<std::string, std::shared_ptr<PendingResumeQuery>> pending_resume_queries_;
 
   struct IncomingChunk {
     std::shared_ptr<FileReceiver> receiver;

@@ -163,11 +163,11 @@ inline bool ShouldPreferVkmsWaylandHeadless(
     const VkmsProbeResult& probe, const HeadlessWaylandCompositor& compositor,
     const std::string& requested_session,
     const char* backend_override = std::getenv("CROSSDESK_HEADLESS_BACKEND")) {
-  if (backend_override && backend_override[0] != '\0') {
-    if (std::strcmp(backend_override, "xvfb") == 0 ||
-        std::strcmp(backend_override, "x11") == 0) {
-      return false;
-    }
+  // Default to the proven Xvfb path; isolated headless Wayland compositors
+  // require explicit operator opt-in (CROSSDESK_HEADLESS_BACKEND=wayland-vkms).
+  if (!backend_override ||
+      std::strcmp(backend_override, "wayland-vkms") != 0) {
+    return false;
   }
   // X11 desktop session wrappers (e.g. startxfce4) require an X server with
   // full X11 session ownership; preserve Xvfb compatibility for them.
