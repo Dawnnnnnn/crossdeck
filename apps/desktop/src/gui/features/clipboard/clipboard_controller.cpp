@@ -3,9 +3,17 @@
 #include <SDL3/SDL_clipboard.h>
 #include <SDL3/SDL_error.h>
 #include <SDL3/SDL_events.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <algorithm>
+#include <cstring>
 #include <shared_mutex>
+#include <string_view>
 #include <tuple>
 #include <utility>
 
@@ -119,6 +127,9 @@ void ClipboardController::ResetLocalSamples(bool enabled) {
   next_poll_ = {};
   last_text_.clear();
   last_text_.shrink_to_fit();
+  last_html_.clear();
+  last_html_.shrink_to_fit();
+  last_html_digest_ = 0;
   pending_text_devices_.clear();
   last_files_.clear();
   last_files_.shrink_to_fit();
@@ -388,6 +399,14 @@ int ClipboardController::SendToController(const std::string& remote_id,
       return owner_.SendControllerData(remote_id, packet.data(), packet.size(),
                                        owner_.clipboard_label_.c_str());
     });
+    if (result == SendResult::Sent && !last_html_.empty() && events &&
+        events->ClipboardText().SupportsHtml(remote_id)) {
+      events->ClipboardText().SendHtml(remote_id, last_html_, text,
+          [&](std::string_view packet) {
+            return owner_.SendControllerData(remote_id, packet.data(), packet.size(),
+                                             owner_.clipboard_label_.c_str()) == 0;
+          });
+    }
     return result == SendResult::Sent ? 0 : -1;
   }
   if (text.size() > web_clipboard::kMaxTextBytes) {
@@ -482,10 +501,16 @@ void ClipboardController::ReceiveNativeText(const char* data, size_t size, const
   }
   const auto input = viewer ? viewer->input_generation_.load() : 0;
   const bool continuation = size >= web_clipboard::kHeaderBytes &&
-      web_clipboard::Read32(data) == web_clipboard::kText && web_clipboard::Read32(data + 12);
+      (web_clipboard::Read32(data) == web_clipboard::kText ||
+       web_clipboard::Read32(data) == ClipboardTextChannels::kHtml) &&
+      web_clipboard::Read32(data + 12);
   auto value = source.ClipboardText().Receive(remote, {data, size}, generation, input,
                                              continuation ? LocalVersion{} : CurrentLocalVersion());
-  if (value.text.empty()) return;
+  if (value.text.empty() && value.html.empty()) return;
+  if (value.is_html && value.rich_digest != 0 &&
+      source.ClipboardText().MatchesAppliedHtmlDigest(remote, value.rich_digest)) {
+    return;
+  }
   if (value.superseded) {
     if (!viewer && !value.connection.expired()) reply(value.request, false);
     return;
@@ -499,16 +524,24 @@ void ClipboardController::ReceiveNativeText(const char* data, size_t size, const
     complete = [reply, id = value.request, connection = value.connection](bool applied) {
       if (!connection.expired()) reply(id, applied);
     };
+  } else if (value.is_html && value.rich_digest != 0) {
+    complete = [remote, handler = &source, digest = value.rich_digest,
+                connection = value.connection](bool applied) {
+      if (applied && !connection.expired()) {
+        handler->ClipboardText().RecordAppliedHtmlDigest(remote, digest);
+      }
+    };
   }
   if (!TryQueueRemoteText(generation, value.local, std::move(value.text), viewer ? remote : std::string{},
-                          complete, std::move(allowed)) && complete) complete(false);
+                          complete, std::move(allowed), std::move(value.html)) && complete) complete(false);
 }
 
 bool ClipboardController::TryQueueRemoteText(uint64_t generation, LocalVersion local, std::string text,
                                              const std::string& remote_id,
                                              std::function<void(bool)> complete,
-                                             std::function<bool()> allowed) {
-  if (!generation || !events_enabled_.load() || (text.empty() && !complete)) return false;
+                                             std::function<bool()> allowed,
+                                             std::string html) {
+  if (!generation || !events_enabled_.load() || (text.empty() && html.empty() && !complete)) return false;
   const auto session =
       remote_id.empty() ? nullptr : owner_.FindRemoteSession(remote_id);
   const auto input_generation = session ? session->input_generation_.load() : 0;
@@ -520,11 +553,25 @@ bool ClipboardController::TryQueueRemoteText(uint64_t generation, LocalVersion l
                                 input_generation != session->input_generation_.load()))) {
       return false;
     }
+    // If a plain-text write for the exact same payload is still queued,
+    // upgrade it in-place with the rich HTML companion without rejecting its ACK.
+    if (pending_write_ && !html.empty() && pending_write_->html.empty() &&
+        pending_write_->remote_id == remote_id && pending_write_->text == text) {
+      pending_write_->html = std::move(html);
+      if (complete) {
+        auto prev = std::move(pending_write_->complete);
+        pending_write_->complete = [prev = std::move(prev), next = std::move(complete)](bool ok) {
+          if (prev) prev(ok);
+          next(ok);
+        };
+      }
+      return true;
+    }
     // Only the newest clipboard value matters. Replacing it also bounds the
     // amount of memory a busy or malicious peer can queue.
     if (pending_write_) superseded = std::move(pending_write_->complete);
-    pending_write_ = PendingWrite{local, std::move(text), remote_id, session, input_generation,
-                                  std::move(complete), std::move(allowed)};
+    pending_write_ = PendingWrite{local, std::move(text), std::move(html), remote_id, session,
+                                  input_generation, std::move(complete), std::move(allowed)};
   }
   if (superseded) superseded(false);
 
@@ -594,9 +641,26 @@ void ClipboardController::ApplyPendingWrite() {
   }
   // The UI may have observed a copy after receipt even if the platform's
   // sequence was already advanced, or no native sequence is available.
+  const uint64_t current_rev = clipboard_revision_.load();
+  const bool html_upgrades_just_applied_plain =
+      !write->html.empty() && last_html_.empty() && write->text == last_text_ &&
+      write->local.revision + 1 == current_rev;
   if ((write->allowed && !write->allowed()) ||
-      write->local.revision != clipboard_revision_.load()) {
+      (write->local.revision != current_rev && !html_upgrades_just_applied_plain)) {
     if (write->complete) write->complete(false);
+    return;
+  }
+
+  if (!write->html.empty()) {
+    const uint64_t digest = ClipboardTextChannels::RichContentDigest(write->html, write->text);
+    const bool loop_echo = digest == last_html_digest_ && write->html == last_html_ &&
+                           write->text == last_text_;
+    const bool change_ok = html_upgrades_just_applied_plain ||
+                           write->local.change == LocalChangeCount();
+    const bool written = !loop_echo && change_ok &&
+                         SetLocalRichTextWithoutSync(std::move(write->html), std::move(write->text));
+    if (written && source) pending_text_devices_ = TextViewerDevices(source->device_preference_key_);
+    if (write->complete) write->complete(written || loop_echo);
     return;
   }
 
@@ -653,13 +717,136 @@ bool ClipboardController::SetLocalTextWithoutSync(std::string text) {
   return true;
 }
 
-void ClipboardController::RecordLocalText(std::string text, uint64_t sequence) {
+std::optional<std::string> ClipboardController::ReadLocalHtml() {
+#ifdef _WIN32
+  static const UINT cf_html = RegisterClipboardFormatW(L"HTML Format");
+  if (!cf_html || !IsClipboardFormatAvailable(cf_html)) return std::nullopt;
+  if (!OpenClipboard(nullptr)) return std::nullopt;
+  std::optional<std::string> result;
+  if (HANDLE handle = GetClipboardData(cf_html)) {
+    const SIZE_T bytes = GlobalSize(handle);
+    if (const auto* raw = static_cast<const char*>(GlobalLock(handle))) {
+      size_t len = 0;
+      while (len < bytes && raw[len] != '\0') ++len;
+      std::string extracted = ClipboardTextChannels::ExtractHtmlFromWindowsCfHtml(
+          std::string_view(raw, len));
+      if (!extracted.empty() && extracted.size() <= ClipboardTextChannels::kMaxHtmlBytes) {
+        result = std::move(extracted);
+      }
+      GlobalUnlock(handle);
+    }
+  }
+  CloseClipboard();
+  return result;
+#else
+  if (!SDL_HasClipboardData("text/html")) return std::nullopt;
+  size_t size = 0;
+  std::unique_ptr<void, decltype(&SDL_free)> data(
+      SDL_GetClipboardData("text/html", &size), SDL_free);
+  if (!data || size == 0 || size > ClipboardTextChannels::kMaxHtmlBytes) return std::nullopt;
+  // Strip optional trailing NUL byte emitted by some toolkits.
+  const auto* chars = static_cast<const char*>(data.get());
+  while (size > 0 && chars[size - 1] == '\0') --size;
+  std::string html(chars, size);
+  if (!web_clipboard::ValidText(html, ClipboardTextChannels::kMaxHtmlBytes)) return std::nullopt;
+  return html;
+#endif
+}
+
+bool ClipboardController::SetLocalRichTextWithoutSync(std::string html, std::string plain) {
+  if (html.empty()) return SetLocalTextWithoutSync(std::move(plain));
+  ClearFileOffer();
+  uint64_t sequence = 0;
+#ifdef _WIN32
+  static const UINT cf_html = RegisterClipboardFormatW(L"HTML Format");
+  const std::string cf_payload = ClipboardTextChannels::BuildWindowsCfHtml(html);
+  if (!cf_html || cf_payload.empty()) {
+    return SetLocalTextWithoutSync(std::move(plain));
+  }
+  if (!OpenClipboard(nullptr)) return false;
+  bool ok = EmptyClipboard() != FALSE;
+  if (ok) {
+    HGLOBAL h_html = GlobalAlloc(GMEM_MOVEABLE, cf_payload.size() + 1);
+    if (h_html) {
+      if (void* dst = GlobalLock(h_html)) {
+        std::memcpy(dst, cf_payload.data(), cf_payload.size() + 1);
+        GlobalUnlock(h_html);
+        if (!SetClipboardData(cf_html, h_html)) {
+          GlobalFree(h_html);
+          ok = false;
+        }
+      } else {
+        GlobalFree(h_html);
+        ok = false;
+      }
+    } else {
+      ok = false;
+    }
+  }
+  if (ok && !plain.empty()) {
+    const int wide_len = MultiByteToWideChar(
+        CP_UTF8, 0, plain.data(), static_cast<int>(plain.size()), nullptr, 0);
+    if (wide_len > 0) {
+      HGLOBAL h_text = GlobalAlloc(GMEM_MOVEABLE, (static_cast<size_t>(wide_len) + 1) * sizeof(wchar_t));
+      if (h_text) {
+        if (auto* dst = static_cast<wchar_t*>(GlobalLock(h_text))) {
+          MultiByteToWideChar(CP_UTF8, 0, plain.data(), static_cast<int>(plain.size()), dst, wide_len);
+          dst[wide_len] = L'\0';
+          GlobalUnlock(h_text);
+          if (!SetClipboardData(CF_UNICODETEXT, h_text)) GlobalFree(h_text);
+        } else {
+          GlobalFree(h_text);
+        }
+      }
+    }
+  }
+  CloseClipboard();
+  if (!ok) return false;
+  sequence = Clipboard::ChangeCount();
+#else
+  struct RichOffer {
+    std::string html;
+    std::string plain;
+  };
+  // Keep ownership stable across SDL clipboard callbacks (see linux/clipboard.cpp).
+  static std::unique_ptr<RichOffer> active_rich_offer;
+  auto offer = std::make_unique<RichOffer>(RichOffer{html, plain});
+  const char* mime_types[] = {"text/html", "text/plain;charset=utf-8", "text/plain"};
+  const size_t mime_count = plain.empty() ? 1 : 3;
+  const bool ok = SDL_SetClipboardData(
+      [](void* user, const char* mime, size_t* size) -> const void* {
+        if (!user || !mime || !size) return nullptr;
+        auto* payload = static_cast<RichOffer*>(user);
+        const auto& val = std::string_view(mime) == "text/html" ? payload->html : payload->plain;
+        *size = val.size();
+        return val.data();
+      },
+      nullptr, offer.get(), mime_types, mime_count);
+  if (!ok) {
+    SDL_ClearClipboardData();
+    return SetLocalTextWithoutSync(std::move(plain));
+  }
+  active_rich_offer = std::move(offer);
+#if defined(__linux__) && !defined(__OHOS__)
+  if (!sdl_clipboard_changes_.load()) SDL_PumpEvents();
+#endif
+  sequence = LocalChangeCount();
+#endif
+  RecordLocalText(std::move(plain), sequence, std::move(html));
+  return true;
+}
+
+void ClipboardController::RecordLocalText(std::string text, uint64_t sequence,
+                                          std::string html) {
   // Suppress our write before SDL delivers its update. A later OS sequence
   // with the same bytes is a new copy.
   sampled_change_ = sequence;
   paused_text_ = {};
   excluded_text_changes_.clear();
   last_text_ = std::move(text);
+  last_html_ = std::move(html);
+  last_html_digest_ = last_html_.empty()
+      ? 0 : ClipboardTextChannels::RichContentDigest(last_html_, last_text_);
   ++clipboard_revision_;
   last_files_.clear(); last_image_ = {}; local_files_ = false;
   deferred_file_session_.reset();
@@ -909,9 +1096,16 @@ void ClipboardController::HandleLocalUpdate(LocalUpdate update) {
     return;
   }
   oversized_text_bytes_ = 0;
+  std::string local_html;
+  if (auto sampled_html = ReadLocalHtml()) {
+    local_html = std::move(*sampled_html);
+  }
+  const uint64_t html_digest = local_html.empty()
+      ? 0 : ClipboardTextChannels::RichContentDigest(local_html, text);
+  const bool html_changed = local_html != last_html_ || html_digest != last_html_digest_;
   const bool repeated_copy = !baseline && new_copy &&
       (change || failed_text_revision_ == clipboard_revision_.load());
-  if (text == last_text_ && !repeated_copy && !copied_while_paused) {
+  if (text == last_text_ && !html_changed && !repeated_copy && !copied_while_paused) {
     SendPendingViewerText();
     return;
   }
@@ -919,6 +1113,8 @@ void ClipboardController::HandleLocalUpdate(LocalUpdate update) {
   // Record the value before sending. Duplicate SDL notifications and a
   // remote write of the same value must not create a clipboard feedback loop.
   last_text_.assign(text);
+  last_html_ = std::move(local_html);
+  last_html_digest_ = html_digest;
   pending_text_devices_.clear();
   if (baseline && !copied_while_paused) return;
   ++clipboard_revision_;
@@ -1015,6 +1211,14 @@ ClipboardController::SendResult ClipboardController::SendToViewer(
         return MiniRtcSendReliableDataFrame(viewer.peer_, packet.data(), packet.size(),
                                             viewer.clipboard_label_.c_str());
       }, receipt ? receipt->id : 0);
+  if (result == SendResult::Sent && !last_html_.empty() &&
+      events->ClipboardText().SupportsHtml(viewer.remote_id_)) {
+    events->ClipboardText().SendHtml(viewer.remote_id_, last_html_, text,
+        [&](std::string_view packet) {
+          return MiniRtcSendReliableDataFrame(viewer.peer_, packet.data(), packet.size(),
+                                              viewer.clipboard_label_.c_str()) == 0;
+        });
+  }
   if (result != SendResult::Sent && receipt)
     receipt->state = ClipboardTextChannels::WriteState::Rejected;
   return result;

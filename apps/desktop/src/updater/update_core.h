@@ -29,7 +29,19 @@ inline constexpr char kReleasesPageUrl[] =
     "https://github.com/Dawnnnnnn/crossdeck/releases";
 
 std::string ExpectedDownloadUrl(const std::string& version, const std::string& filename);
+std::string ExpectedDeltaFilename(const std::string& platform,
+                                  const std::string& from_version,
+                                  const std::string& to_version);
 bool IsAllowedDownloadUrl(std::string_view url);
+
+struct DeltaArtifact {
+  std::string from_version;
+  std::string filename;
+  std::string url;
+  std::string base_sha256;
+  std::string patch_sha256;
+  std::uint64_t patch_size = 0;
+};
 
 struct Artifact {
   std::string platform;
@@ -38,6 +50,7 @@ struct Artifact {
   std::string url;
   std::string sha256;
   std::uint64_t size = 0;
+  std::optional<DeltaArtifact> delta;
 };
 
 // Only temporary transfer failures may restart a background download.
@@ -72,6 +85,30 @@ void DownloadPackage(const Artifact& artifact, const fs::path& destination,
                      const HttpProxyRoute& proxy = {},
                      UpdateMirror mirror = UpdateMirror::Auto,
                      std::optional<UpdateMirror> preferred_mirror = std::nullopt);
+// Applies a signed delta patch to base_package and verifies target SHA-256.
+// Returns true on verified reconstruction; returns false without throwing so
+// callers can fall back seamlessly to a full-package download.
+bool TryApplyDeltaPatch(const Artifact& artifact, const fs::path& base_package,
+                        const fs::path& patch_file, const fs::path& destination,
+                        std::string* failure_reason = nullptr);
+// Injectable delta-first package resolver: prefers signed delta when available
+// and valid for base_package; falls back transparently to full package download
+// on any mismatch, corruption, or verification failure. Returns true if delta
+// succeeded, false if full fallback was used.
+bool ResolvePackageWithDeltaFallback(
+    const Artifact& artifact, const fs::path& base_package,
+    const fs::path& destination,
+    const std::function<void(const Artifact&, const fs::path&)>& downloader,
+    std::string* fallback_reason = nullptr);
+// Production convenience wrapper around ResolvePackageWithDeltaFallback using
+// DownloadPackage.
+bool DownloadPackageWithDeltaFallback(
+    const Artifact& artifact, const fs::path& base_package,
+    const fs::path& destination, std::atomic<int>& progress,
+    const std::atomic<bool>& cancel, const HttpProxyRoute& proxy = {},
+    UpdateMirror mirror = UpdateMirror::Auto,
+    std::optional<UpdateMirror> preferred_mirror = std::nullopt,
+    std::string* fallback_reason = nullptr);
 std::string ReadText(const fs::path& file, std::size_t maximum = 65536);
 void WriteText(const fs::path& file, const std::string& text);
 fs::path PrivateDirectory();

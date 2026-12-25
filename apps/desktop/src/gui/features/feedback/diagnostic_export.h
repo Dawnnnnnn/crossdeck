@@ -27,6 +27,8 @@ struct DiagnosticLogDirectories {
   std::filesystem::path host_components;
   std::filesystem::path user_profile;
   bool using_last_host_directories = false;
+  // Optional override for native crash dump directory; defaults to application/crashes.
+  std::filesystem::path crashes;
 };
 
 ExportResult ExportDiagnostics(const DiagnosticLogDirectories& directories,

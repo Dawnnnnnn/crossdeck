@@ -1,4 +1,5 @@
 #include "updater/update_core.h"
+#include "updater/update_delta.h"
 
 #include <app_version.h>
 #include <bounded_json.h>
@@ -69,6 +70,25 @@ std::string PublicKey() { return CROSSDESK_UPDATE_PUBLIC_KEY; }
 std::string BuildVersion() { return CROSSDESK_VERSION; }
 std::string PathUtf8(const fs::path& path) { return path.u8string(); }
 
+std::string ExpectedDeltaFilename(const std::string& platform,
+                                  const std::string& from_version,
+                                  const std::string& to_version) {
+  auto valid_ver = [](const std::string& v) {
+    return !v.empty() && v.find_first_not_of("0123456789.-") == std::string::npos;
+  };
+  if (!valid_ver(from_version) || !valid_ver(to_version)) {
+    throw std::runtime_error("Invalid delta filename version");
+  }
+  if (platform == "windows-x64" || platform == "windows-x86" ||
+      platform == "macos-x64" || platform == "macos-arm64" ||
+      platform == "linux-amd64" || platform == "linux-arm64" ||
+      platform == "linux-amd64-virtual-desktop-xfce" ||
+      platform == "linux-arm64-virtual-desktop-xfce") {
+    return "crossdeck-" + platform + "-v" + from_version + "-to-v" + to_version + ".cddelta";
+  }
+  throw std::runtime_error("Unsupported delta update platform");
+}
+
 std::string ExpectedDownloadUrl(const std::string& version, const std::string& filename) {
   if (version.empty() || version.find_first_not_of("0123456789.-") != std::string::npos ||
       filename.empty() || filename.find('/') != std::string::npos ||
@@ -114,6 +134,57 @@ Artifact VerifyEnvelope(const std::string& envelope, const std::string& public_k
       artifact.url != ExpectedDownloadUrl(artifact.version, artifact.filename))
     throw std::runtime_error("Invalid update package metadata");
   Unhex(artifact.sha256, 32);
+
+  // Parse optional signed delta metadata (backward-compatible: missing or
+  // non-matching delta metadata is safely ignored so full download still works).
+  auto try_parse_delta = [&](const nlohmann::json& entry) -> std::optional<DeltaArtifact> {
+    if (!entry.is_object()) return std::nullopt;
+    try {
+      std::string from_ver = entry.at("from_version").get<std::string>();
+      if (!from_ver.empty() && (from_ver.front() == 'v' || from_ver.front() == 'V')) {
+        from_ver.erase(0, 1);
+      }
+      std::string cur_ver = current_version;
+      if (!cur_ver.empty() && (cur_ver.front() == 'v' || cur_ver.front() == 'V')) {
+        cur_ver.erase(0, 1);
+      }
+      if (!IsValidAppVersion(from_ver) || from_ver != cur_ver) return std::nullopt;
+      if (!entry.at("size").is_number_unsigned()) return std::nullopt;
+      DeltaArtifact delta;
+      delta.from_version = from_ver;
+      delta.filename = entry.at("filename").get<std::string>();
+      delta.url = entry.at("url").get<std::string>();
+      delta.base_sha256 = entry.at("base_sha256").get<std::string>();
+      delta.patch_sha256 = entry.at("patch_sha256").get<std::string>();
+      delta.patch_size = entry.at("size").get<std::uint64_t>();
+      if (delta.patch_size == 0 || delta.patch_size > kMaxPackageSize ||
+          delta.patch_size >= artifact.size) {
+        return std::nullopt;
+      }
+      if (delta.filename != ExpectedDeltaFilename(platform, from_ver, artifact.version) ||
+          delta.url != ExpectedDownloadUrl(artifact.version, delta.filename)) {
+        return std::nullopt;
+      }
+      Unhex(delta.base_sha256, 32);
+      Unhex(delta.patch_sha256, 32);
+      return delta;
+    } catch (const std::exception&) {
+      return std::nullopt;
+    }
+  };
+  if (auto delta_it = value.find("delta"); delta_it != value.end() && delta_it->is_object()) {
+    artifact.delta = try_parse_delta(*delta_it);
+  }
+  if (!artifact.delta) {
+    if (auto deltas_it = value.find("deltas"); deltas_it != value.end() && deltas_it->is_array()) {
+      for (const auto& entry : *deltas_it) {
+        if (auto parsed = try_parse_delta(entry)) {
+          artifact.delta = std::move(parsed);
+          break;
+        }
+      }
+    }
+  }
   return artifact;
 }
 
@@ -265,6 +336,111 @@ void CopyPackage(const fs::path& source, const fs::path& destination, const Arti
   if (!input.eof() || !output || copied != artifact.size)
     throw std::runtime_error("Installation package is incomplete");
   VerifyPackage(destination, artifact);
+}
+
+bool TryApplyDeltaPatch(const Artifact& artifact, const fs::path& base_package,
+                        const fs::path& patch_file, const fs::path& destination,
+                        std::string* failure_reason) {
+  auto fail = [&](std::string msg) {
+    if (failure_reason) *failure_reason = std::move(msg);
+    return false;
+  };
+  if (!artifact.delta) return fail("no signed delta metadata");
+  if (base_package.empty() || !fs::exists(base_package)) {
+    return fail("local base package unavailable");
+  }
+  delta::DeltaSpec spec;
+  spec.base_sha256 = artifact.delta->base_sha256;
+  spec.patch_sha256 = artifact.delta->patch_sha256;
+  spec.target_sha256 = artifact.sha256;
+  spec.patch_size = artifact.delta->patch_size;
+  spec.target_size = artifact.size;
+
+  const auto apply_res = delta::ApplyDeltaPatch(base_package, patch_file, destination, spec);
+  if (!apply_res.ok) {
+    return fail(apply_res.message.empty() ? "delta patch apply failed" : apply_res.message);
+  }
+  try {
+    VerifyPackage(destination, artifact);
+  } catch (const std::exception& e) {
+    std::error_code rm_ec;
+    fs::remove(destination, rm_ec);
+    return fail(e.what());
+  }
+  if (failure_reason) failure_reason->clear();
+  return true;
+}
+
+bool ResolvePackageWithDeltaFallback(
+    const Artifact& artifact, const fs::path& base_package,
+    const fs::path& destination,
+    const std::function<void(const Artifact&, const fs::path&)>& downloader,
+    std::string* fallback_reason) {
+  if (!downloader) throw std::runtime_error("Package downloader is unavailable");
+
+  if (artifact.delta && !base_package.empty()) {
+    std::error_code ec;
+    if (fs::is_regular_file(base_package, ec) && !ec) {
+      // Pre-check base SHA-256 before downloading delta patch so a mismatched
+      // base falls back directly to full package download without wasted I/O.
+      std::string local_base_sha;
+      if (delta::Sha256FileHex(base_package, local_base_sha) &&
+          local_base_sha == artifact.delta->base_sha256) {
+        Artifact patch_artifact{};
+        patch_artifact.platform = artifact.platform;
+        patch_artifact.version = artifact.version;
+        patch_artifact.filename = artifact.delta->filename;
+        patch_artifact.url = artifact.delta->url;
+        patch_artifact.sha256 = artifact.delta->patch_sha256;
+        patch_artifact.size = artifact.delta->patch_size;
+
+        const fs::path patch_path = destination.string() + ".cddelta.partial";
+        auto cleanup_patch = [&]() {
+          std::error_code rm_ec;
+          fs::remove(patch_path, rm_ec);
+        };
+        try {
+          downloader(patch_artifact, patch_path);
+          VerifyPackage(patch_path, patch_artifact);
+          std::string delta_err;
+          if (TryApplyDeltaPatch(artifact, base_package, patch_path, destination, &delta_err)) {
+            cleanup_patch();
+            if (fallback_reason) fallback_reason->clear();
+            return true;
+          }
+          if (fallback_reason) *fallback_reason = "delta_apply_failed: " + delta_err;
+        } catch (const std::exception& e) {
+          if (fallback_reason) *fallback_reason = std::string("delta_download_failed: ") + e.what();
+        }
+        cleanup_patch();
+      } else if (fallback_reason) {
+        *fallback_reason = "base_sha256_mismatch";
+      }
+    } else if (fallback_reason) {
+      *fallback_reason = "base_package_missing";
+    }
+  } else if (fallback_reason) {
+    *fallback_reason = artifact.delta ? "base_package_empty" : "delta_unavailable";
+  }
+
+  // Seamless full-package fallback with strict verification.
+  downloader(artifact, destination);
+  VerifyPackage(destination, artifact);
+  return false;
+}
+
+bool DownloadPackageWithDeltaFallback(
+    const Artifact& artifact, const fs::path& base_package,
+    const fs::path& destination, std::atomic<int>& progress,
+    const std::atomic<bool>& cancel, const HttpProxyRoute& proxy,
+    UpdateMirror mirror, std::optional<UpdateMirror> preferred_mirror,
+    std::string* fallback_reason) {
+  return ResolvePackageWithDeltaFallback(
+      artifact, base_package, destination,
+      [&](const Artifact& target, const fs::path& out) {
+        DownloadPackage(target, out, progress, cancel, proxy, mirror, preferred_mirror);
+      },
+      fallback_reason);
 }
 
 std::string ReadText(const fs::path& file, std::size_t maximum) {

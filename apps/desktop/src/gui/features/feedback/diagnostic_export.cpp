@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/crash_diagnostics.h"
 #include "common/private_file.h"
 #include "build_identity.h"
 
@@ -42,6 +43,8 @@ std::string TimeText(std::time_t value, const char* format, bool utc = false) {
 struct Entry {
   std::string name, text;
   uint32_t crc = 0, offset = 0;
+  uint32_t compressed_size = 0;
+  uint16_t method = 0;
 };
 
 void Put(std::string& out, uint32_t value, int bytes) {
@@ -63,30 +66,557 @@ uint32_t Crc32(std::string_view text) {
   return crc ^ 0xffffffffu;
 }
 
-// A bounded, stored ZIP needs neither ZIP64 nor an external archiver. Fixed
-// ASCII entry names prevent exported paths from disclosing local directories.
-std::string Zip(std::vector<Entry>& entries) {
+// Zero-dependency RFC 1951 raw DEFLATE encoder (LZ77 32 KiB sliding window +
+// lazy hash-chain matching + Dynamic Huffman BTYPE=10 blocks with Fixed
+// Huffman fallback for tiny blocks). Compresses 24 MiB diagnostic text logs
+// down to ~2-3 MiB without linking zlib.
+class DeflateBitWriter {
+ public:
+  explicit DeflateBitWriter(std::string& out) : out_(out) {}
+
+  void WriteLsb(uint32_t bits, int count) {
+    acc_ |= (static_cast<uint64_t>(bits) << bit_count_);
+    bit_count_ += count;
+    while (bit_count_ >= 8) {
+      out_.push_back(static_cast<char>(acc_ & 0xffu));
+      acc_ >>= 8;
+      bit_count_ -= 8;
+    }
+  }
+
+  void WriteMsb(uint32_t bits, int count) {
+    uint32_t rev = 0;
+    for (int i = 0; i < count; ++i) {
+      rev = (rev << 1) | ((bits >> i) & 1u);
+    }
+    WriteLsb(rev, count);
+  }
+
+  void Flush() {
+    if (bit_count_ > 0) {
+      out_.push_back(static_cast<char>(acc_ & 0xffu));
+      acc_ = 0;
+      bit_count_ = 0;
+    }
+  }
+
+ private:
+  std::string& out_;
+  uint64_t acc_ = 0;
+  int bit_count_ = 0;
+};
+
+constexpr uint16_t kDeflateLenBase[29] = {
+    3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23,  27,
+    31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+constexpr uint8_t kDeflateLenExtra[29] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
+    2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+
+constexpr uint16_t kDeflateDistBase[30] = {
+    1,    2,    3,    4,    5,    7,    9,    13,    17,    25,
+    33,   49,   65,   97,   129,  193,  257,  385,   513,   769,
+    1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+constexpr uint8_t kDeflateDistExtra[30] = {
+    0, 0, 0, 0, 1, 1, 2, 2,  3,  3,  4,  4,  5,  5,  6,
+    6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+
+uint32_t LengthCodeIndex(uint32_t length) noexcept {
+  if (length == 258) return 28;
+  uint32_t code = 0;
+  while (code + 1 < 28 && length >= kDeflateLenBase[code + 1]) ++code;
+  return code;
+}
+
+uint32_t DistanceCodeIndex(uint32_t dist) noexcept {
+  uint32_t code = 0;
+  while (code + 1 < 30 && dist >= kDeflateDistBase[code + 1]) ++code;
+  return code;
+}
+
+uint16_t ReverseBits(uint16_t code, uint8_t len) noexcept {
+  uint16_t rev = 0;
+  for (uint8_t i = 0; i < len; ++i) {
+    rev = static_cast<uint16_t>((rev << 1) | ((code >> i) & 1u));
+  }
+  return rev;
+}
+
+struct CanonicalHuffman {
+  std::vector<uint8_t> lens;
+  std::vector<uint16_t> rev_codes;
+};
+
+// Builds a Kraft-complete length-limited canonical Huffman code (every active
+// symbol gets 1 <= len <= max_bits, and sum 2^(max_bits - len) == 2^max_bits).
+CanonicalHuffman BuildCanonicalHuffman(const uint32_t* freqs, size_t num_syms,
+                                       int max_bits) {
+  CanonicalHuffman out;
+  out.lens.assign(num_syms, 0);
+  out.rev_codes.assign(num_syms, 0);
+
+  std::vector<size_t> active;
+  active.reserve(num_syms);
+  for (size_t i = 0; i < num_syms; ++i) {
+    if (freqs[i] > 0) active.push_back(i);
+  }
+
+  // Ensure at least two active symbols so the resulting binary tree is always
+  // strictly Kraft-complete across every RFC 1951 decoder implementation.
+  if (active.empty()) {
+    out.lens[0] = 1;
+    if (num_syms > 1) out.lens[1] = 1;
+  } else if (active.size() == 1) {
+    const size_t only = active[0];
+    out.lens[only] = 1;
+    out.lens[only == 0 ? 1 : 0] = 1;
+  } else {
+    struct Node {
+      uint64_t freq = 0;
+      int left = -1;
+      int right = -1;
+      int sym = -1;
+    };
+    std::vector<Node> nodes;
+    nodes.reserve(active.size() * 2);
+    auto cmp = [&](int a, int b) {
+      if (nodes[a].freq != nodes[b].freq) return nodes[a].freq > nodes[b].freq;
+      return a > b;
+    };
+    std::vector<int> heap;
+    heap.reserve(active.size());
+    for (size_t sym : active) {
+      const int idx = static_cast<int>(nodes.size());
+      nodes.push_back(Node{freqs[sym], -1, -1, static_cast<int>(sym)});
+      heap.push_back(idx);
+    }
+    std::make_heap(heap.begin(), heap.end(), cmp);
+    while (heap.size() > 1) {
+      std::pop_heap(heap.begin(), heap.end(), cmp);
+      const int a = heap.back();
+      heap.pop_back();
+      std::pop_heap(heap.begin(), heap.end(), cmp);
+      const int b = heap.back();
+      heap.pop_back();
+      const int parent = static_cast<int>(nodes.size());
+      nodes.push_back(Node{nodes[a].freq + nodes[b].freq, a, b, -1});
+      heap.push_back(parent);
+      std::push_heap(heap.begin(), heap.end(), cmp);
+    }
+
+    // Iterative DFS to compute initial unconstrained tree depths.
+    std::vector<std::pair<int, int>> stack;
+    stack.emplace_back(heap.front(), 0);
+    int observed_max = 0;
+    while (!stack.empty()) {
+      const auto [idx, depth] = stack.back();
+      stack.pop_back();
+      const Node& node = nodes[idx];
+      if (node.sym >= 0) {
+        const int clamped = std::max(1, depth);
+        out.lens[static_cast<size_t>(node.sym)] =
+            static_cast<uint8_t>(std::min(clamped, max_bits));
+        observed_max = std::max(observed_max, clamped);
+      } else {
+        stack.emplace_back(node.left, depth + 1);
+        stack.emplace_back(node.right, depth + 1);
+      }
+    }
+
+    // Rebalance Kraft weight whenever any leaf exceeded max_bits.
+    if (observed_max > max_bits) {
+      const uint64_t target = uint64_t(1) << max_bits;
+      uint64_t kraft = 0;
+      for (size_t sym : active) {
+        kraft += uint64_t(1) << (max_bits - out.lens[sym]);
+      }
+
+      // Phase 1: push longest symbols < max_bits deeper (lowest frequency first)
+      // until Kraft weight no longer overflows.
+      while (kraft > target) {
+        size_t best = active.size();
+        for (size_t idx = 0; idx < active.size(); ++idx) {
+          const size_t sym = active[idx];
+          if (out.lens[sym] >= max_bits) continue;
+          if (best == active.size() ||
+              out.lens[sym] > out.lens[active[best]] ||
+              (out.lens[sym] == out.lens[active[best]] &&
+               freqs[sym] < freqs[active[best]])) {
+            best = idx;
+          }
+        }
+        const size_t sym = active[best];
+        const uint64_t old_w = uint64_t(1) << (max_bits - out.lens[sym]);
+        out.lens[sym] = static_cast<uint8_t>(out.lens[sym] + 1);
+        kraft -= (old_w >> 1);
+      }
+
+      // Phase 2: shorten highest-frequency symbols that fit the remaining
+      // Kraft slack until exact equality (guaranteed to terminate at 0).
+      while (kraft < target) {
+        const uint64_t deficit = target - kraft;
+        size_t best = active.size();
+        for (size_t idx = 0; idx < active.size(); ++idx) {
+          const size_t sym = active[idx];
+          if (out.lens[sym] <= 1) continue;
+          const uint64_t inc = uint64_t(1) << (max_bits - out.lens[sym]);
+          if (inc > deficit) continue;
+          if (best == active.size() ||
+              out.lens[sym] < out.lens[active[best]] ||
+              (out.lens[sym] == out.lens[active[best]] &&
+               freqs[sym] > freqs[active[best]])) {
+            best = idx;
+          }
+        }
+        const size_t sym = active[best];
+        kraft += uint64_t(1) << (max_bits - out.lens[sym]);
+        out.lens[sym] = static_cast<uint8_t>(out.lens[sym] - 1);
+      }
+    }
+  }
+
+  std::vector<uint32_t> bl_count(static_cast<size_t>(max_bits) + 1, 0);
+  for (uint8_t len : out.lens) {
+    if (len > 0) ++bl_count[len];
+  }
+  std::vector<uint32_t> next_code(static_cast<size_t>(max_bits) + 1, 0);
+  uint32_t code = 0;
+  for (int bits = 1; bits <= max_bits; ++bits) {
+    code = (code + bl_count[static_cast<size_t>(bits - 1)]) << 1;
+    next_code[static_cast<size_t>(bits)] = code;
+  }
+  for (size_t sym = 0; sym < num_syms; ++sym) {
+    const uint8_t len = out.lens[sym];
+    if (len > 0) {
+      out.rev_codes[sym] =
+          ReverseBits(static_cast<uint16_t>(next_code[len]++), len);
+    }
+  }
+  return out;
+}
+
+void EmitFixedLitLen(DeflateBitWriter& bw, uint32_t sym) {
+  if (sym <= 143) {
+    bw.WriteMsb(48u + sym, 8);
+  } else if (sym <= 255) {
+    bw.WriteMsb(400u + (sym - 144u), 9);
+  } else if (sym <= 279) {
+    bw.WriteMsb(sym - 256u, 7);
+  } else {
+    bw.WriteMsb(192u + (sym - 280u), 8);
+  }
+}
+
+struct DeflateToken {
+  // dist == 0 => literal byte in lit_or_len; dist > 0 => match (len, dist).
+  uint16_t lit_or_len = 0;
+  uint16_t dist = 0;
+};
+
+void EmitDeflateBlock(DeflateBitWriter& bw,
+                      const std::vector<DeflateToken>& tokens, bool is_final) {
+  if (tokens.size() < 128) {
+    // Fixed Huffman block (BTYPE=01) avoids dynamic header overhead for tiny
+    // blocks.
+    bw.WriteLsb((is_final ? 1u : 0u) | (1u << 1), 3);
+    for (const auto& tok : tokens) {
+      if (tok.dist == 0) {
+        EmitFixedLitLen(bw, tok.lit_or_len);
+      } else {
+        const uint32_t lcode = LengthCodeIndex(tok.lit_or_len);
+        EmitFixedLitLen(bw, 257u + lcode);
+        if (kDeflateLenExtra[lcode] > 0) {
+          bw.WriteLsb(tok.lit_or_len - kDeflateLenBase[lcode],
+                      kDeflateLenExtra[lcode]);
+        }
+        const uint32_t dcode = DistanceCodeIndex(tok.dist);
+        bw.WriteMsb(dcode, 5);
+        if (kDeflateDistExtra[dcode] > 0) {
+          bw.WriteLsb(tok.dist - kDeflateDistBase[dcode],
+                      kDeflateDistExtra[dcode]);
+        }
+      }
+    }
+    EmitFixedLitLen(bw, 256);
+    return;
+  }
+
+  uint32_t lit_freqs[286] = {};
+  uint32_t dist_freqs[30] = {};
+  lit_freqs[256] = 1;  // End-of-block symbol.
+  for (const auto& tok : tokens) {
+    if (tok.dist == 0) {
+      ++lit_freqs[tok.lit_or_len];
+    } else {
+      ++lit_freqs[257u + LengthCodeIndex(tok.lit_or_len)];
+      ++dist_freqs[DistanceCodeIndex(tok.dist)];
+    }
+  }
+
+  const CanonicalHuffman lit_tree = BuildCanonicalHuffman(lit_freqs, 286, 15);
+  const CanonicalHuffman dist_tree = BuildCanonicalHuffman(dist_freqs, 30, 15);
+
+  size_t hlit = 286;
+  while (hlit > 257 && lit_tree.lens[hlit - 1] == 0) --hlit;
+  size_t hdist = 30;
+  while (hdist > 1 && dist_tree.lens[hdist - 1] == 0) --hdist;
+
+  // Concatenate literal/length and distance code lengths and RLE-encode them
+  // using RFC 1951 code-length symbols 0..18.
+  std::vector<uint8_t> combined;
+  combined.reserve(hlit + hdist);
+  combined.insert(combined.end(), lit_tree.lens.begin(),
+                  lit_tree.lens.begin() + static_cast<ptrdiff_t>(hlit));
+  combined.insert(combined.end(), dist_tree.lens.begin(),
+                  dist_tree.lens.begin() + static_cast<ptrdiff_t>(hdist));
+
+  struct RleItem {
+    uint8_t sym = 0;
+    uint8_t extra_bits = 0;
+    uint8_t extra_val = 0;
+  };
+  std::vector<RleItem> rle;
+  rle.reserve(combined.size());
+  uint32_t cl_freqs[19] = {};
+
+  for (size_t i = 0; i < combined.size();) {
+    const uint8_t val = combined[i];
+    size_t run = 1;
+    while (i + run < combined.size() && combined[i + run] == val) ++run;
+    if (val == 0) {
+      size_t rem = run;
+      while (rem >= 11) {
+        const size_t chunk = std::min<size_t>(rem, 138);
+        rle.push_back(RleItem{18, 7, static_cast<uint8_t>(chunk - 11)});
+        ++cl_freqs[18];
+        rem -= chunk;
+      }
+      if (rem >= 3) {
+        rle.push_back(RleItem{17, 3, static_cast<uint8_t>(rem - 3)});
+        ++cl_freqs[17];
+        rem = 0;
+      }
+      while (rem-- > 0) {
+        rle.push_back(RleItem{0, 0, 0});
+        ++cl_freqs[0];
+      }
+    } else {
+      rle.push_back(RleItem{val, 0, 0});
+      ++cl_freqs[val];
+      size_t rem = run - 1;
+      while (rem >= 3) {
+        const size_t chunk = std::min<size_t>(rem, 6);
+        rle.push_back(RleItem{16, 2, static_cast<uint8_t>(chunk - 3)});
+        ++cl_freqs[16];
+        rem -= chunk;
+      }
+      while (rem-- > 0) {
+        rle.push_back(RleItem{val, 0, 0});
+        ++cl_freqs[val];
+      }
+    }
+    i += run;
+  }
+
+  const CanonicalHuffman cl_tree = BuildCanonicalHuffman(cl_freqs, 19, 7);
+  static constexpr uint8_t kClOrder[19] = {
+      16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+  size_t hclen = 19;
+  while (hclen > 4 && cl_tree.lens[kClOrder[hclen - 1]] == 0) --hclen;
+
+  // Dynamic Huffman header (BTYPE=10).
+  bw.WriteLsb((is_final ? 1u : 0u) | (2u << 1), 3);
+  bw.WriteLsb(static_cast<uint32_t>(hlit - 257), 5);
+  bw.WriteLsb(static_cast<uint32_t>(hdist - 1), 5);
+  bw.WriteLsb(static_cast<uint32_t>(hclen - 4), 4);
+  for (size_t i = 0; i < hclen; ++i) {
+    bw.WriteLsb(cl_tree.lens[kClOrder[i]], 3);
+  }
+  for (const auto& item : rle) {
+    bw.WriteLsb(cl_tree.rev_codes[item.sym], cl_tree.lens[item.sym]);
+    if (item.extra_bits > 0) {
+      bw.WriteLsb(item.extra_val, item.extra_bits);
+    }
+  }
+
+  // Emit encoded LZ77 tokens + end-of-block marker.
+  for (const auto& tok : tokens) {
+    if (tok.dist == 0) {
+      bw.WriteLsb(lit_tree.rev_codes[tok.lit_or_len],
+                  lit_tree.lens[tok.lit_or_len]);
+    } else {
+      const uint32_t lcode = LengthCodeIndex(tok.lit_or_len);
+      const uint32_t lsym = 257u + lcode;
+      bw.WriteLsb(lit_tree.rev_codes[lsym], lit_tree.lens[lsym]);
+      if (kDeflateLenExtra[lcode] > 0) {
+        bw.WriteLsb(tok.lit_or_len - kDeflateLenBase[lcode],
+                    kDeflateLenExtra[lcode]);
+      }
+      const uint32_t dcode = DistanceCodeIndex(tok.dist);
+      bw.WriteLsb(dist_tree.rev_codes[dcode], dist_tree.lens[dcode]);
+      if (kDeflateDistExtra[dcode] > 0) {
+        bw.WriteLsb(tok.dist - kDeflateDistBase[dcode],
+                    kDeflateDistExtra[dcode]);
+      }
+    }
+  }
+  bw.WriteLsb(lit_tree.rev_codes[256], lit_tree.lens[256]);
+}
+
+std::string DeflateRaw(std::string_view input) {
   std::string out;
+  out.reserve(input.size() / 6 + 64);
+  DeflateBitWriter bw(out);
+
+  const size_t n = input.size();
+  if (n == 0) {
+    EmitDeflateBlock(bw, {}, true);
+    bw.Flush();
+    return out;
+  }
+
+  const auto* data = reinterpret_cast<const uint8_t*>(input.data());
+  constexpr size_t kWindowSize = 32768;
+  constexpr size_t kWindowMask = kWindowSize - 1;
+  constexpr size_t kHashBits = 15;
+  constexpr size_t kHashSize = 1u << kHashBits;
+  constexpr size_t kHashMask = kHashSize - 1;
+  constexpr int kMaxChain = 64;
+  constexpr size_t kMinMatch = 3;
+  constexpr size_t kMaxMatch = 258;
+  constexpr size_t kBlockTokens = 32768;
+  constexpr int32_t kNil = -1;
+
+  std::vector<int32_t> head(kHashSize, kNil);
+  std::vector<int32_t> prev(kWindowSize, kNil);
+  std::vector<DeflateToken> block;
+  block.reserve(kBlockTokens + 2);
+
+  auto hash3 = [&](size_t pos) noexcept -> size_t {
+    const uint32_t v = (uint32_t(data[pos]) << 16) |
+                       (uint32_t(data[pos + 1]) << 8) |
+                       uint32_t(data[pos + 2]);
+    return ((v * 2654435761u) >> (32 - kHashBits)) & kHashMask;
+  };
+
+  auto insert_hash = [&](size_t pos) noexcept {
+    if (pos + 2 >= n) return;
+    const size_t h = hash3(pos);
+    prev[pos & kWindowMask] = head[h];
+    head[h] = static_cast<int32_t>(pos);
+  };
+
+  auto find_match = [&](size_t pos, size_t& best_dist) noexcept -> size_t {
+    if (pos + kMinMatch > n) return 0;
+    const size_t h = hash3(pos);
+    int32_t cur = head[h];
+    const size_t max_len = std::min<size_t>(kMaxMatch, n - pos);
+    size_t best_len = 0;
+    best_dist = 0;
+    int steps = 0;
+    while (cur != kNil && steps++ < kMaxChain) {
+      const size_t cand = static_cast<size_t>(cur);
+      if (pos <= cand || pos - cand > kWindowSize) break;
+      if (data[cand + best_len] == data[pos + best_len] &&
+          data[cand] == data[pos] && data[cand + 1] == data[pos + 1] &&
+          data[cand + 2] == data[pos + 2]) {
+        size_t len = 3;
+        while (len < max_len && data[cand + len] == data[pos + len]) ++len;
+        if (len > best_len) {
+          best_len = len;
+          best_dist = pos - cand;
+          if (best_len >= max_len) break;
+        }
+      }
+      cur = prev[cand & kWindowMask];
+    }
+    return best_len >= kMinMatch ? best_len : 0;
+  };
+
+  size_t pos = 0;
+  while (pos < n) {
+    size_t best_dist = 0;
+    size_t best_len = find_match(pos, best_dist);
+    if (best_len >= kMinMatch) {
+      insert_hash(pos);
+      if (best_len < 128 && pos + 1 + kMinMatch <= n) {
+        size_t next_dist = 0;
+        const size_t next_len = find_match(pos + 1, next_dist);
+        if (next_len > best_len + 1) {
+          block.push_back(DeflateToken{data[pos], 0});
+          ++pos;
+          best_len = next_len;
+          best_dist = next_dist;
+          insert_hash(pos);
+        }
+      }
+      block.push_back(DeflateToken{static_cast<uint16_t>(best_len),
+                                   static_cast<uint16_t>(best_dist)});
+      const size_t end = pos + best_len;
+      for (size_t i = pos + 1; i < end; ++i) insert_hash(i);
+      pos = end;
+    } else {
+      insert_hash(pos);
+      block.push_back(DeflateToken{data[pos], 0});
+      ++pos;
+    }
+
+    if (block.size() >= kBlockTokens && pos < n) {
+      EmitDeflateBlock(bw, block, false);
+      block.clear();
+    }
+  }
+
+  EmitDeflateBlock(bw, block, true);
+  bw.Flush();
+  return out;
+}
+
+// A bounded, compressed (DEFLATE Method 8 with automatic STORED fallback) ZIP
+// needs neither ZIP64 nor an external archiver. Fixed ASCII entry names
+// prevent exported paths from disclosing local directories.
+std::string Zip(std::vector<Entry>& entries) {
+  std::vector<std::string> payloads(entries.size());
   size_t size_hint = 22;  // End record, plus the local and central file headers.
-  for (const auto& entry : entries)
-    size_hint += 30 + 46 + 2 * entry.name.size() + entry.text.size();
-  out.reserve(size_hint);
-  for (auto& entry : entries) {
-    entry.offset = static_cast<uint32_t>(out.size());
+  for (size_t i = 0; i < entries.size(); ++i) {
+    auto& entry = entries[i];
     entry.crc = Crc32(entry.text);
+    if (entry.text.size() >= 64) {
+      std::string deflated = DeflateRaw(entry.text);
+      if (deflated.size() < entry.text.size()) {
+        entry.method = 8;  // DEFLATE
+        entry.compressed_size = static_cast<uint32_t>(deflated.size());
+        payloads[i] = std::move(deflated);
+      } else {
+        entry.method = 0;  // STORED
+        entry.compressed_size = static_cast<uint32_t>(entry.text.size());
+      }
+    } else {
+      entry.method = 0;
+      entry.compressed_size = static_cast<uint32_t>(entry.text.size());
+    }
+    size_hint += 30 + 46 + 2 * entry.name.size() + entry.compressed_size;
+  }
+
+  std::string out;
+  out.reserve(size_hint);
+  for (size_t i = 0; i < entries.size(); ++i) {
+    auto& entry = entries[i];
+    const std::string& body = entry.method == 8 ? payloads[i] : entry.text;
+    entry.offset = static_cast<uint32_t>(out.size());
     Put(out, 0x04034b50, 4);
     Put(out, 20, 2);
     Put(out, 0, 2);
-    Put(out, 0, 2);
+    Put(out, entry.method, 2);
     Put(out, 0, 2);
     Put(out, 33, 2);
     Put(out, entry.crc, 4);
-    Put(out, entry.text.size(), 4);
-    Put(out, entry.text.size(), 4);
-    Put(out, entry.name.size(), 2);
+    Put(out, entry.compressed_size, 4);
+    Put(out, static_cast<uint32_t>(entry.text.size()), 4);
+    Put(out, static_cast<uint32_t>(entry.name.size()), 2);
     Put(out, 0, 2);
     out += entry.name;
-    out += entry.text;
+    out += body;
   }
   const auto start = out.size();
   for (const auto& entry : entries) {
@@ -94,13 +624,13 @@ std::string Zip(std::vector<Entry>& entries) {
     Put(out, 20, 2);
     Put(out, 20, 2);
     Put(out, 0, 2);
-    Put(out, 0, 2);
+    Put(out, entry.method, 2);
     Put(out, 0, 2);
     Put(out, 33, 2);
     Put(out, entry.crc, 4);
-    Put(out, entry.text.size(), 4);
-    Put(out, entry.text.size(), 4);
-    Put(out, entry.name.size(), 2);
+    Put(out, entry.compressed_size, 4);
+    Put(out, static_cast<uint32_t>(entry.text.size()), 4);
+    Put(out, static_cast<uint32_t>(entry.name.size()), 2);
     Put(out, 0, 2);
     Put(out, 0, 2);
     Put(out, 0, 2);
@@ -113,10 +643,10 @@ std::string Zip(std::vector<Entry>& entries) {
   Put(out, 0x06054b50, 4);
   Put(out, 0, 2);
   Put(out, 0, 2);
-  Put(out, entries.size(), 2);
-  Put(out, entries.size(), 2);
-  Put(out, size, 4);
-  Put(out, start, 4);
+  Put(out, static_cast<uint32_t>(entries.size()), 2);
+  Put(out, static_cast<uint32_t>(entries.size()), 2);
+  Put(out, static_cast<uint32_t>(size), 4);
+  Put(out, static_cast<uint32_t>(start), 4);
   Put(out, 0, 2);
   return out;
 }
@@ -718,6 +1248,76 @@ void CollectLogs(LogCollection& logs, std::vector<Entry>& entries) {
     }
   }
 }
+
+void CollectCrashDumps(const DiagnosticLogDirectories& dirs,
+                       LogCollection& logs, std::vector<Entry>& entries) {
+  constexpr size_t kMaxDumpFileBytes = 4 * kMiB;
+  constexpr size_t kMaxTotalCrashBytes = 12 * kMiB;
+  size_t crash_budget = kMaxTotalCrashBytes;
+  std::vector<std::pair<fs::path, std::string>> roots;
+  auto add_root = [&](const fs::path& dir, const std::string& prefix) {
+    if (dir.empty()) return;
+    for (const auto& [existing, _] : roots) {
+      if (SameDirectory(existing, dir)) return;
+    }
+    roots.emplace_back(dir, prefix);
+  };
+  if (!dirs.crashes.empty()) add_root(dirs.crashes, "crashes/");
+  if (!dirs.application.empty()) {
+    add_root(crash_diagnostics::CrashDirectoryForLogs(dirs.application), "crashes/");
+    add_root(dirs.application, "crashes/");
+  }
+  if (dirs.host && !dirs.host->empty()) {
+    add_root(crash_diagnostics::CrashDirectoryForLogs(*dirs.host), "host/crashes/");
+    add_root(*dirs.host, "host/crashes/");
+  }
+
+  std::vector<std::string> seen_names;
+  for (const auto& [root, prefix] : roots) {
+    const auto dumps = crash_diagnostics::FindRecentCrashDumps(
+        root, crash_diagnostics::kDefaultMaxRetainedDumps);
+    for (const auto& dump_path : dumps) {
+      if (crash_budget == 0) return;
+      const auto u8name = dump_path.filename().u8string();
+      const std::string base_name(u8name.begin(), u8name.end());
+      const std::string entry_name = prefix + base_name;
+      if (std::find(seen_names.begin(), seen_names.end(), entry_name) != seen_names.end()) {
+        continue;
+      }
+      std::error_code ec;
+      const auto fsize = fs::file_size(dump_path, ec);
+      if (ec || fsize == 0) continue;
+      const bool is_dmp = base_name.size() > 4 &&
+                          base_name.compare(base_name.size() - 4, 4, ".dmp") == 0;
+      const size_t limit = std::min({static_cast<size_t>(fsize), kMaxDumpFileBytes, crash_budget});
+      std::string data;
+      if (is_dmp) {
+        std::ifstream input(dump_path, std::ios::binary);
+        if (!input) {
+          logs.ReadFailure(entry_name);
+          continue;
+        }
+        data.resize(limit);
+        if (!input.read(data.data(), static_cast<std::streamsize>(limit))) {
+          logs.ReadFailure(entry_name);
+          continue;
+        }
+        logs.coverage += entry_name + ": binary minidump (" + std::to_string(data.size()) + " bytes)\n";
+      } else {
+        bool tail = false;
+        if (!ReadTail(dump_path, limit, data, tail) || data.empty()) {
+          logs.ReadFailure(entry_name);
+          continue;
+        }
+        data = RedactDiagnosticLog(data);
+        logs.coverage += entry_name + (tail ? " (tail): crash log\n" : ": crash log\n");
+      }
+      crash_budget -= std::min(crash_budget, data.size());
+      seen_names.push_back(entry_name);
+      entries.push_back({entry_name, std::move(data)});
+    }
+  }
+}
 }  // namespace
 
 std::string DiagnosticFileName() {
@@ -733,6 +1333,7 @@ ExportResult ExportDiagnostics(const DiagnosticLogDirectories& directories,
   try {
     logs = FindLogs(directories);
     CollectLogs(logs, entries);
+    CollectCrashDumps(directories, logs, entries);
   } catch (...) {
     return {ExportError::read_failed};
   }

@@ -150,6 +150,7 @@
 #include "updater/update_platform.h"
 #endif
 #include "window_geometry.h"
+#include "common/crash_diagnostics.h"
 #include "window_presentation.h"
 #include "window_work_area.h"
 #define CROSSDESK_LOCAL_DISPLAY_MODES_PLATFORM 1
@@ -1596,6 +1597,13 @@ struct GuiApplication::StreamView {
       std::make_shared<slint::VectorModel<slint::SharedString>>();
   std::shared_ptr<slint::VectorModel<slint::SharedString>> display_tab_model =
       std::make_shared<slint::VectorModel<slint::SharedString>>();
+  std::shared_ptr<slint::VectorModel<slint::SharedString>> active_session_ids_model =
+      std::make_shared<slint::VectorModel<slint::SharedString>>();
+  std::shared_ptr<slint::VectorModel<slint::SharedString>> active_session_labels_model =
+      std::make_shared<slint::VectorModel<slint::SharedString>>();
+  bool mini_window_active = false;
+  int mini_window_opacity = kMiniWindowMaxOpacityPercent;
+  std::optional<ConfigCenter::StreamWindowSize> pre_mini_window_size;
   std::shared_ptr<slint::VectorModel<slint::SharedString>> resolution_model =
       std::make_shared<slint::VectorModel<slint::SharedString>>();
   DisplayResolutionInfo resolution_choices;
@@ -1937,7 +1945,8 @@ struct GuiApplication::StreamView {
 #endif
 #if defined(_WIN32)
     const bool seamless_active =
-        window->get_remote_app_active() && window->get_remote_app_seamless();
+        (window->get_remote_app_active() && window->get_remote_app_seamless()) ||
+        window->get_mini_window_active();
     if (seamless_active) {
       if (native.win32_hwnd()) SetWindowsStreamSeamless(window, true);
     } else {
@@ -1953,7 +1962,7 @@ struct GuiApplication::StreamView {
     window->set_fullscreen_enabled(fullscreen);
     window->set_window_maximized(maximized);
 #endif
-    if (position_attempts > 0 || !Visible() || fullscreen || maximized) return;
+    if (position_attempts > 0 || !Visible() || fullscreen || maximized || mini_window_active) return;
     const window_work_area::Size preferred{float(normal_size.width), float(normal_size.height)};
     if (!UpdateStreamWindowFit(window, fit, preferred)) return;
     if (fit.preferred.KeepPreferred(window_work_area::CurrentSize(native))) return;
@@ -2884,6 +2893,9 @@ int GuiApplication::Run(bool login_launch) {
   exec_log_path_ = path_manager_->GetLogPath();
   dll_log_path_ = PathToUtf8(exec_log_path_);
   InitializeLogger();
+  crash_diagnostics::Install(
+      crash_diagnostics::CrashDirectoryForLogs(exec_log_path_),
+      CROSSDESK_VERSION, crash_diagnostics::kDefaultMaxRetainedDumps);
 #ifdef _WIN32
   RecoverVbCablePlaybackDefaults();
   session_microphone_defaults_.Recover();
@@ -6823,8 +6835,23 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
 #ifndef __OHOS__
     if (pressed && text == slint::platform::key_codes::Escape) CancelFileDrag(view, true);
 #endif
+    if (pressed && !shift && ((control && alt && !meta) || (meta && alt && !control)) &&
+        (text == "o" || text == "O")) {
+      ToggleMiniWindow(view);
+      return;
+    }
     if (!AcceptStreamInput(view) || !UpdateStreamKeyboardCapture(view)) return;
     SendKeyInput(std::string(text), pressed, control, alt, shift, meta);
+  });
+  stream->on_toggle_mini_window([this, &view] { ToggleMiniWindow(view); });
+  stream->on_change_mini_window_opacity([this, &view](int opacity_percent) {
+    SetMiniWindowOpacity(view, opacity_percent);
+  });
+  stream->on_switch_active_session([this](slint::SharedString remote_id) {
+    FocusStreamSession(std::string(remote_id));
+  });
+  stream->on_resolve_file_conflict([this, &view](int file_id, int choice) {
+    ResolveStreamFileConflict(view, static_cast<uint32_t>(file_id), choice);
   });
   stream->on_keyboard_focus_changed([this, &view](bool focused) {
     SetStreamKeyboardFocus(view, focused);
@@ -8211,6 +8238,7 @@ void GuiApplication::UpdateLocalization() {
   }
   for (auto& [_, view] : ui_->streams) {
     ui_localization::ApplyStreamWindowStrings(view.window, language);
+    ApplyStreamExtraStrings(view.window, language);
     for (auto& [slot, display] : view.display_windows) {
       ui_localization::ApplyStreamWindowStrings(display.window, language);
 #if defined(__APPLE__)
@@ -9529,6 +9557,7 @@ void GuiApplication::SyncStreamWindows() {
     else SyncStreamLiveness(view);
     if (!session->closing_) SyncStreamWindow(view);
   }
+  SyncActiveSessionPills();
 #ifndef __OHOS__
   UpdateRelativeMouseTimer();
 #endif
@@ -9626,8 +9655,16 @@ void GuiApplication::InitializeStreamWindow(StreamView& view) {
   stream->set_control_hand_cursor_supported(SupportsControlHandCursor(ui_->main->window()));
   RegisterFontAwesome(stream->window());
   ui_localization::ApplyStreamWindowStrings(stream, localization_language_index_);
+  ApplyStreamExtraStrings(stream, localization_language_index_);
+#if defined(__APPLE__)
+  stream->set_mini_window_shortcut_label("Control+Option+O");
+#else
+  stream->set_mini_window_shortcut_label("Ctrl+Alt+O");
+#endif
   stream->set_display_full_names(view.display_model);
   stream->set_displays(view.display_tab_model);
+  stream->set_active_session_ids(view.active_session_ids_model);
+  stream->set_active_session_labels(view.active_session_labels_model);
   stream->set_remote_resolutions(view.resolution_model);
   stream->set_remote_dpi_options(view.dpi_model);
   stream->set_stats_rows(view.stats_model);
@@ -10463,6 +10500,7 @@ void GuiApplication::AdaptStreamWindowForRemoteApp(StreamView& view,
   auto& stream = view.window;
   auto& native = stream->window();
   if (view.position_attempts > 0 || !view.Visible() || view.Fullscreen() ||
+      view.mini_window_active ||
       (!force_after_restore && native.is_maximized()) || target_width <= 0 ||
       target_height <= 0) {
     return;
@@ -11990,6 +12028,7 @@ void GuiApplication::SyncStreamWindow(StreamView& view) {
   }
   SyncStreamRemoteApp(view, connected, remote_platform, host_info_received);
   SyncStreamExtendedDisplay(view);
+  SyncStreamFileConflict(view);
   stream->set_automatic_disconnect_lock(!extended_display_only && lock_policy == true);
   stream->set_manual_disconnect_lock(!extended_display_only && lock_policy == false && !props->view_only_);
   stream->set_other_controllers_connected(other_controllers);
@@ -19017,6 +19056,7 @@ void GuiApplication::SaveDiagnosticLogs(std::string path) {
     feedback::DiagnosticLogDirectories directories{};
     directories.application = exec_log_path_;
     directories.transport = PathFromUtf8(dll_log_path_);
+    directories.crashes = crash_diagnostics::CrashDirectoryForLogs(exec_log_path_);
 #ifdef _WIN32
     if (managed_host_frontend_) {
       directories.host = PathFromUtf8(local_host_status_.diagnostic_log_directory);
@@ -21289,11 +21329,226 @@ bool GuiApplication::HandleFunctionShortcutAction(const std::string& action_id,
 #endif
     return true;
   }
+  if (action_id == "toggle_mini_window") {
+    ToggleMiniWindow(*view);
+    return true;
+  }
   if (action_id == "disconnect_session") {
     view->window->invoke_open_disconnect_menu();
     return true;
   }
   return false;
+}
+
+void GuiApplication::ApplyStreamExtraStrings(
+    const slint::ComponentHandle<ui::StreamWindow>& stream, int language) {
+  stream->set_text_mini_window(
+      UiText(localization::Literal("悬浮小窗模式", language)));
+  stream->set_text_exit_mini_window(
+      UiText(localization::Literal("还原主窗口", language)));
+  stream->set_text_mini_window_opacity(
+      UiText(localization::Literal("不透明度", language)));
+  stream->set_text_switch_session(
+      UiText(localization::Literal("切换会话", language)));
+  stream->set_text_conflict_title(
+      UiText(localization::Literal("目标位置已存在同名文件", language)));
+  stream->set_text_conflict_keep_both(
+      UiText(localization::Literal("保留两者", language)));
+  stream->set_text_conflict_overwrite(
+      UiText(localization::Literal("覆盖", language)));
+  stream->set_text_conflict_skip(
+      UiText(localization::Literal("跳过", language)));
+}
+
+void GuiApplication::ApplyMiniWindowPlatformState(StreamView& view) {
+  auto& native = view.window->window();
+  const int opacity_pct = ClampMiniWindowOpacityPercent(view.mini_window_opacity);
+  ApplyMiniWindowNativeState(native, view.mini_window_active, opacity_pct);
+#if (defined(__linux__) && !defined(__OHOS__)) && !defined(__APPLE__)
+  if (ui_) {
+    if (!ui_->x11_focus_display) ui_->x11_focus_display = XOpenDisplay(nullptr);
+    if (Display* dpy = ui_->x11_focus_display) {
+      ::Window target_win = ActiveX11StreamWindow(dpy, native);
+      if (!target_win) {
+        int revert = 0;
+        XGetInputFocus(dpy, &target_win, &revert);
+      }
+      if (target_win && target_win != PointerRoot) {
+        const Atom wm_state = XInternAtom(dpy, "_NET_WM_STATE", False);
+        const Atom wm_above = XInternAtom(dpy, "_NET_WM_STATE_ABOVE", False);
+        if (wm_state && wm_above) {
+          XEvent ev{};
+          ev.xclient.type = ClientMessage;
+          ev.xclient.window = target_win;
+          ev.xclient.message_type = wm_state;
+          ev.xclient.format = 32;
+          ev.xclient.data.l[0] = view.mini_window_active ? 1 : 0;  // _NET_WM_STATE_ADD / REMOVE
+          ev.xclient.data.l[1] = static_cast<long>(wm_above);
+          ev.xclient.data.l[2] = 0;
+          ev.xclient.data.l[3] = 1;
+          XSendEvent(dpy, DefaultRootWindow(dpy), False,
+                     SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+        }
+        const Atom opacity_atom = XInternAtom(dpy, "_NET_WM_WINDOW_OPACITY", False);
+        if (opacity_atom) {
+          const float frac = view.mini_window_active
+              ? MiniWindowOpacityFraction(opacity_pct) : 1.0f;
+          const unsigned long card = static_cast<unsigned long>(
+              std::clamp<double>(frac * 4294967295.0, 0.0, 4294967295.0));
+          XChangeProperty(dpy, target_win, opacity_atom, XA_CARDINAL, 32,
+                          PropModeReplace, reinterpret_cast<const unsigned char*>(&card), 1);
+        }
+        XFlush(dpy);
+      }
+    }
+  }
+#endif
+}
+
+void GuiApplication::ToggleMiniWindow(StreamView& view) {
+  auto& stream = view.window;
+  auto& native = stream->window();
+  const bool next_active = !view.mini_window_active;
+  if (next_active && view.Fullscreen()) {
+    SetStreamFullscreen(view, false);
+  }
+  if (next_active && native.is_maximized()) {
+    native.set_maximized(false);
+  }
+  view.mini_window_active = next_active;
+  stream->set_mini_window_active(next_active);
+
+  if (next_active) {
+    const float scale = (std::max)(1.0f, native.scale_factor());
+    const auto cur = native.size();
+    view.pre_mini_window_size = ConfigCenter::StreamWindowSize{
+        static_cast<int>(std::lround(cur.width / scale)),
+        static_cast<int>(std::lround(cur.height / scale))};
+    const auto display = window_work_area::DisplayOf(native);
+    const auto area = window_work_area::Query(display, scale);
+    const auto limit = area ? area->ClientLimit({}) : window_work_area::Size{1280.0f, 720.0f};
+    const float work_w = limit.width;
+    const float work_h = limit.height;
+    const float aspect = (view.session && view.session->video_width_ > 0 &&
+                          view.session->video_height_ > 0)
+                             ? static_cast<float>(view.session->video_width_) /
+                                   static_cast<float>(view.session->video_height_)
+                             : (16.0f / 9.0f);
+    const auto mini_size = ComputeMiniWindowLogicalSize(work_w, work_h, aspect);
+#if defined(_WIN32)
+    if (native.win32_hwnd()) SetWindowsStreamSeamless(stream, true);
+#elif defined(__APPLE__)
+    if (void* appkit_view = native.appkit_view()) {
+      SetMacStreamWindowSeamless(appkit_view, true);
+    }
+#endif
+    native.set_size(mini_size);
+    ApplyMiniWindowPlatformState(view);
+    ShowStreamActionToast(
+        view, localization::Literal("已进入悬浮小窗模式", localization_language_index_));
+  } else {
+    ApplyMiniWindowPlatformState(view);
+    const bool keep_seamless =
+        stream->get_remote_app_active() && stream->get_remote_app_seamless();
+#if defined(_WIN32)
+    if (native.win32_hwnd() && !keep_seamless) {
+      SetWindowsStreamSeamless(stream, false);
+    }
+#elif defined(__APPLE__)
+    if (void* appkit_view = native.appkit_view(); appkit_view && !keep_seamless) {
+      SetMacStreamWindowSeamless(appkit_view, false);
+    }
+#endif
+    const auto restore = view.pre_mini_window_size.value_or(view.normal_size);
+    view.pre_mini_window_size.reset();
+    native.set_size(slint::LogicalSize({
+        static_cast<float>((std::max)(restore.width, 640)),
+        static_cast<float>((std::max)(restore.height, 360))}));
+    ShowStreamActionToast(
+        view, localization::Literal("已还原主窗口", localization_language_index_));
+  }
+  view.SyncPresentationModes();
+}
+
+void GuiApplication::SetMiniWindowOpacity(StreamView& view, int opacity_percent) {
+  const int clamped = ClampMiniWindowOpacityPercent(opacity_percent);
+  view.mini_window_opacity = clamped;
+  view.window->set_mini_window_opacity(clamped);
+  if (view.mini_window_active) {
+    ApplyMiniWindowPlatformState(view);
+  }
+}
+
+void GuiApplication::SyncActiveSessionPills() {
+  if (!ui_ || ui_->streams.empty()) return;
+  std::vector<slint::SharedString> ids;
+  std::vector<slint::SharedString> labels;
+  ids.reserve(ui_->streams.size());
+  labels.reserve(ui_->streams.size());
+  for (const auto& [id, view] : ui_->streams) {
+    ids.push_back(UiText(id));
+    const auto name = SessionDisplayName(id);
+    std::string label = name.empty() ? view.endpoint : name;
+    if (view.endpoint_window_number > 1) {
+      label += " #" + std::to_string(view.endpoint_window_number);
+    }
+    labels.push_back(UiText(label));
+  }
+  int idx = 0;
+  for (auto& [_, view] : ui_->streams) {
+    ui::UpdateModelRows(*view.active_session_ids_model, ids);
+    ui::UpdateModelRows(*view.active_session_labels_model, labels);
+    view.window->set_active_session_current(idx);
+    ++idx;
+  }
+}
+
+void GuiApplication::FocusStreamSession(const std::string& remote_id) {
+  auto* view = FindStreamView(remote_id);
+  if (!view) return;
+  view->window->show();
+  view->window->window().set_minimized(false);
+#if defined(__APPLE__)
+  MacActivateWindow(view->window->window().appkit_view());
+#elif defined(_WIN32)
+  if (HWND hwnd = view->window->window().win32_hwnd()) {
+    SetForegroundWindow(hwnd);
+  }
+#endif
+}
+
+void GuiApplication::SyncStreamFileConflict(StreamView& view) {
+  if (!view.session) return;
+  const auto conflict = transfers_.NextPendingConflict(view.session->remote_id_);
+  if (conflict) {
+    view.window->set_file_conflict_visible(true);
+    view.window->set_file_conflict_id(static_cast<int>(conflict->wire_file_id));
+    view.window->set_file_conflict_name(UiText(conflict->file_name));
+  } else if (view.window->get_file_conflict_visible()) {
+    view.window->set_file_conflict_visible(false);
+    view.window->set_file_conflict_id(0);
+    view.window->set_file_conflict_name("");
+  }
+}
+
+void GuiApplication::ResolveStreamFileConflict(StreamView& view,
+                                               uint32_t wire_file_id,
+                                               int choice) {
+  if (!view.session) return;
+  file_transfer::ConflictPolicy policy = file_transfer::ConflictPolicy::KeepBoth;
+  const char* toast_key = "已保留两个文件";
+  if (choice == 1) {
+    policy = file_transfer::ConflictPolicy::Overwrite;
+    toast_key = "已覆盖同名文件";
+  } else if (choice == 2) {
+    policy = file_transfer::ConflictPolicy::Skip;
+    toast_key = "已跳过同名文件";
+  }
+  transfers_.ResolveFileConflict(view.session->remote_id_, wire_file_id, policy,
+                                 /*remember_as_default=*/false);
+  SyncStreamFileConflict(view);
+  ShowStreamActionToast(
+      view, localization::Literal(toast_key, localization_language_index_));
 }
 
 bool GuiApplication::SaveGallerySettingsFromUi(bool gallery_window) {

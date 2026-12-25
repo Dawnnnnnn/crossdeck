@@ -319,6 +319,15 @@ private:
                                    bool show_toast = true);
   void RefreshStreamQualityPresetUi(StreamView& view);
   void ShowStreamActionToast(StreamView& view, const std::string& text);
+  void ApplyStreamExtraStrings(const slint::ComponentHandle<ui::StreamWindow>& stream,
+                               int language);
+  void ToggleMiniWindow(StreamView& view);
+  void SetMiniWindowOpacity(StreamView& view, int opacity_percent);
+  void ApplyMiniWindowPlatformState(StreamView& view);
+  void SyncActiveSessionPills();
+  void FocusStreamSession(const std::string& remote_id);
+  void SyncStreamFileConflict(StreamView& view);
+  void ResolveStreamFileConflict(StreamView& view, uint32_t wire_file_id, int choice);
   void StartInSessionReconnect(StreamView& view, bool immediate = false);
   void TickInSessionReconnect(StreamView& view);
   void SyncStutterAttribution(StreamView& view, std::optional<double> rtt_ms,

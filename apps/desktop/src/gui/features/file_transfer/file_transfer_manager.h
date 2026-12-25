@@ -5,9 +5,11 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -65,6 +67,21 @@ class FileTransferManager {
                    int x, int y, FileBrowser::DropError error);
   std::vector<FileTransferState::FileTransferInfo> TransferTasks(const std::string& remote = {});
   void CancelBrowserTransfer(const std::string& remote, uint32_t file_id);
+  static constexpr size_t kMaxConcurrentSendsPerSession = 3;
+  struct PendingConflict {
+    std::string remote_id;
+    uint32_t wire_file_id = 0;
+    std::string file_name;
+    std::filesystem::path target_directory;
+    std::filesystem::path existing_path;
+  };
+  void SetConflictPolicy(file_transfer::ConflictPolicy policy);
+  file_transfer::ConflictPolicy GetConflictPolicy() const;
+  std::optional<PendingConflict> NextPendingConflict(const std::string& remote = {});
+  bool ResolveFileConflict(const std::string& remote, uint32_t wire_file_id,
+                           file_transfer::ConflictPolicy choice,
+                           bool remember_as_default = false);
+  size_t ActiveSendCount(const std::shared_ptr<RemoteSession>& props);
   std::string ResolveInitialLocalDirectory(const std::string& remote);
   std::string ResolveInitialRemoteDirectory(const std::string& remote);
   void RememberBrowserDirectory(const std::string& remote, bool is_remote, const std::string& path);
@@ -107,7 +124,10 @@ class FileTransferManager {
                         const std::string& label, PeerEventHandler* expected = nullptr);
   void UpdateProgress(FileTransferState& state,
                       const file_transfer::SendState& progress,
-                      std::chrono::steady_clock::time_point now);
+                      std::chrono::steady_clock::time_point now,
+                      uint64_t& last_bytes,
+                      std::chrono::steady_clock::time_point& last_update,
+                      uint32_t& last_rate_bps);
   void UpdateReceiveProgress(const file_transfer::ReceiveState& progress,
                              std::unordered_map<uint32_t, size_t>& notifications,
                              const std::string& remote_id);
@@ -118,6 +138,9 @@ class FileTransferManager {
   std::mutex workers_mutex_, sessions_mutex_, wake_mutex_;
   std::condition_variable wake_;
   std::vector<std::future<void>> workers_;
+  // Guarded by workers_mutex_. Allows up to kMaxConcurrentSendsPerSession concurrent
+  // streams per FileTransferState instead of a single serial slot.
+  std::unordered_map<const FileTransferState*, size_t> active_sends_by_state_;
   std::atomic<bool> stopping_{false};
   std::unordered_map<uint32_t, Sender> senders_;
   std::unordered_map<PeerEventHandler*, std::unordered_map<std::string, Receiver>> receivers_;
@@ -154,6 +177,15 @@ class FileTransferManager {
   };
   std::mutex save_path_cache_mutex_;
   SavePathValidationCache save_path_cache_;
+
+  struct CompletedConflictRecord {
+    std::filesystem::path published_path;
+    std::filesystem::path existing_path;
+  };
+  std::mutex conflict_mutex_;
+  std::deque<PendingConflict> pending_conflicts_;
+  std::unordered_map<uint32_t, std::filesystem::path> active_conflict_existing_;
+  std::unordered_map<uint32_t, CompletedConflictRecord> completed_conflicts_;
 
   struct IncomingChunk {
     std::shared_ptr<FileReceiver> receiver;
