@@ -94,6 +94,9 @@ struct RemoteAppState {
   bool minimized = false;
   std::string reason;
   bool maximized = false;
+  bool has_popup = false;
+  int frame_offset_x = 0;
+  int frame_offset_y = 0;
 
   bool operator==(const RemoteAppState& other) const {
     return active == other.active && slot == other.slot &&
@@ -101,7 +104,10 @@ struct RemoteAppState {
            app_name == other.app_name && left == other.left &&
            top == other.top && width == other.width && height == other.height &&
            closed == other.closed && minimized == other.minimized &&
-           reason == other.reason && maximized == other.maximized;
+           reason == other.reason && maximized == other.maximized &&
+           has_popup == other.has_popup &&
+           frame_offset_x == other.frame_offset_x &&
+           frame_offset_y == other.frame_offset_y;
   }
   bool operator!=(const RemoteAppState& other) const {
     return !(*this == other);
@@ -315,6 +321,40 @@ class RemoteAppDragAnchor {
   uint32_t pressed_buttons_ = 0;
   RemoteAppFrameGeometry anchor_geometry_{};
 };
+
+inline constexpr int64_t kRemoteAppPopupResizeCooldownMs = 500;
+
+// Returns true when controller-side local window resize feedback (ResizeWindow)
+// must be suppressed because a remote popup/menu/dialog is open or exited
+// within the post-popup cooldown window.
+inline constexpr bool ShouldSuppressRemoteAppLocalResize(
+    bool has_popup, bool has_popup_exit_time, int64_t ms_since_popup_exit,
+    int64_t cooldown_ms = kRemoteAppPopupResizeCooldownMs) {
+  if (has_popup) return true;
+  if (has_popup_exit_time && ms_since_popup_exit < cooldown_ms) return true;
+  return false;
+}
+
+struct RemoteAppAnchoredPositionResult {
+  int pos_x = 0;
+  int pos_y = 0;
+  int applied_delta_x = 0;
+  int applied_delta_y = 0;
+  int next_anchor_shift_x = 0;
+  int next_anchor_shift_y = 0;
+};
+
+// Computes the updated controller window top-left position (in desktop units)
+// when RemoteApp frame_offset_x/y changes, reverse-translating by
+// (-delta_offset / effective_scale) * desktop_scale and clamping within
+// |work_area| so the remote main window stays anchored in place while popups
+// expand left/up and collapse back symmetrically.
+RemoteAppAnchoredPositionResult ComputeRemoteAppAnchoredPosition(
+    double current_pos_x, double current_pos_y, int prev_offset_x,
+    int prev_offset_y, int next_offset_x, int next_offset_y,
+    int prev_anchor_shift_x, int prev_anchor_shift_y, double effective_scale,
+    double desktop_scale, const RemoteAppRect& work_area,
+    double outer_width_desktop, double outer_height_desktop);
 
 }  // namespace crossdesk
 

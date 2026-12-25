@@ -158,6 +158,26 @@ bool ReadBool(const json& obj, const char* key, bool required,
   return true;
 }
 
+bool ReadTolerantOptionalBool(const json& obj, const char* key,
+                              bool default_value) {
+  const auto it = obj.find(key);
+  if (it == obj.end() || !it->is_boolean()) return default_value;
+  return it->get<bool>();
+}
+
+int ReadSanitizedOptionalOffset(const json& obj, const char* key) {
+  const auto it = obj.find(key);
+  if (it == obj.end() || !it->is_number_integer()) return 0;
+  if (it->is_number_unsigned()) {
+    const uint64_t value = it->get<uint64_t>();
+    const uint64_t clamped =
+        (std::min)(value, static_cast<uint64_t>(kMaxRemoteAppDimension));
+    return static_cast<int>(clamped);
+  }
+  const int64_t value = it->get<int64_t>();
+  return static_cast<int>(std::clamp<int64_t>(value, 0, kMaxRemoteAppDimension));
+}
+
 bool ReadString(const json& obj, const char* key, bool required,
                 std::size_t max_bytes, std::string* out) {
   const auto it = obj.find(key);
@@ -237,6 +257,11 @@ json StateToJson(const RemoteAppState& state) {
   };
   if (state.maximized) obj["maximized"] = true;
   if (!state.reason.empty()) obj["reason"] = state.reason;
+  if (!state.closed) {
+    if (state.has_popup) obj["has_popup"] = true;
+    if (state.frame_offset_x > 0) obj["frame_offset_x"] = state.frame_offset_x;
+    if (state.frame_offset_y > 0) obj["frame_offset_y"] = state.frame_offset_y;
+  }
   return obj;
 }
 
@@ -265,6 +290,14 @@ bool ParseState(const json& obj, int fallback_slot, RemoteAppState* out) {
       !ReadString(obj, "reason", false, kMaxRemoteAppErrorBytes,
                   &parsed.reason)) {
     return false;
+  }
+  parsed.has_popup = ReadTolerantOptionalBool(obj, "has_popup", false);
+  parsed.frame_offset_x = ReadSanitizedOptionalOffset(obj, "frame_offset_x");
+  parsed.frame_offset_y = ReadSanitizedOptionalOffset(obj, "frame_offset_y");
+  if (parsed.closed) {
+    parsed.has_popup = false;
+    parsed.frame_offset_x = 0;
+    parsed.frame_offset_y = 0;
   }
   if (!ValidateRemoteAppState(parsed)) return false;
   *out = std::move(parsed);
@@ -422,7 +455,9 @@ bool ValidateRemoteAppState(const RemoteAppState& state) {
          IsValidUtf8AndBounded(state.app_name, kMaxRemoteAppNameBytes) &&
          IsValidUtf8AndBounded(state.reason, kMaxRemoteAppErrorBytes) &&
          ValidCoord(state.left) && ValidCoord(state.top) &&
-         ValidDimension(state.width) && ValidDimension(state.height);
+         ValidDimension(state.width) && ValidDimension(state.height) &&
+         ValidDimension(state.frame_offset_x) &&
+         ValidDimension(state.frame_offset_y);
 }
 
 bool ValidateRemoteAppMessage(const RemoteAppMessage& message) {
@@ -992,6 +1027,74 @@ void RemoteAppDragAnchor::Reset() {
   anchored_ = false;
   pressed_buttons_ = 0;
   anchor_geometry_ = {};
+}
+
+RemoteAppAnchoredPositionResult ComputeRemoteAppAnchoredPosition(
+    double current_pos_x, double current_pos_y, int prev_offset_x,
+    int prev_offset_y, int next_offset_x, int next_offset_y,
+    int prev_anchor_shift_x, int prev_anchor_shift_y, double effective_scale,
+    double desktop_scale, const RemoteAppRect& work_area,
+    double outer_width_desktop, double outer_height_desktop) {
+  const double safe_pos_x = std::isfinite(current_pos_x) ? current_pos_x : 0.0;
+  const double safe_pos_y = std::isfinite(current_pos_y) ? current_pos_y : 0.0;
+  const double safe_eff_scale =
+      (std::isfinite(effective_scale) && effective_scale > 0.0)
+          ? effective_scale
+          : 1.0;
+  const double safe_desk_scale =
+      (std::isfinite(desktop_scale) && desktop_scale > 0.0) ? desktop_scale
+                                                            : 1.0;
+  const int safe_prev_ox = (std::max)(0, prev_offset_x);
+  const int safe_prev_oy = (std::max)(0, prev_offset_y);
+  const int safe_next_ox = (std::max)(0, next_offset_x);
+  const int safe_next_oy = (std::max)(0, next_offset_y);
+  const double safe_outer_w =
+      (std::isfinite(outer_width_desktop) && outer_width_desktop > 0.0)
+          ? outer_width_desktop
+          : 0.0;
+  const double safe_outer_h =
+      (std::isfinite(outer_height_desktop) && outer_height_desktop > 0.0)
+          ? outer_height_desktop
+          : 0.0;
+
+  const double desired_dx =
+      (safe_next_ox == 0 && safe_prev_ox > 0)
+          ? -static_cast<double>(prev_anchor_shift_x)
+          : -(static_cast<double>(safe_next_ox - safe_prev_ox) /
+              safe_eff_scale) *
+                safe_desk_scale;
+  const double desired_dy =
+      (safe_next_oy == 0 && safe_prev_oy > 0)
+          ? -static_cast<double>(prev_anchor_shift_y)
+          : -(static_cast<double>(safe_next_oy - safe_prev_oy) /
+              safe_eff_scale) *
+                safe_desk_scale;
+
+  double target_x = safe_pos_x + desired_dx;
+  double target_y = safe_pos_y + desired_dy;
+  if (work_area.valid()) {
+    const double min_x = static_cast<double>(work_area.left);
+    const double min_y = static_cast<double>(work_area.top);
+    const double spare_w =
+        (std::max)(0.0, static_cast<double>(work_area.width) - safe_outer_w);
+    const double spare_h =
+        (std::max)(0.0, static_cast<double>(work_area.height) - safe_outer_h);
+    target_x = std::clamp(target_x, min_x, min_x + spare_w);
+    target_y = std::clamp(target_y, min_y, min_y + spare_h);
+  }
+
+  const int cur_x = static_cast<int>(std::llround(safe_pos_x));
+  const int cur_y = static_cast<int>(std::llround(safe_pos_y));
+  RemoteAppAnchoredPositionResult result{};
+  result.pos_x = static_cast<int>(std::llround(target_x));
+  result.pos_y = static_cast<int>(std::llround(target_y));
+  result.applied_delta_x = result.pos_x - cur_x;
+  result.applied_delta_y = result.pos_y - cur_y;
+  result.next_anchor_shift_x =
+      (safe_next_ox == 0) ? 0 : (prev_anchor_shift_x + result.applied_delta_x);
+  result.next_anchor_shift_y =
+      (safe_next_oy == 0) ? 0 : (prev_anchor_shift_y + result.applied_delta_y);
+  return result;
 }
 
 }  // namespace crossdesk

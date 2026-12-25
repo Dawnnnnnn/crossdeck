@@ -1665,6 +1665,14 @@ struct GuiApplication::StreamView {
     std::chrono::steady_clock::time_point suppress_remote_adapt_until{};
     int pending_resize_w = 0;
     int pending_resize_h = 0;
+    bool remote_app_has_popup = false;
+    std::chrono::steady_clock::time_point remote_app_popup_exited_at{};
+    int remote_app_frame_offset_x = 0;
+    int remote_app_frame_offset_y = 0;
+    int remote_app_applied_offset_x = 0;
+    int remote_app_applied_offset_y = 0;
+    int remote_app_anchor_shift_x = 0;
+    int remote_app_anchor_shift_y = 0;
     std::optional<bool> last_remote_maximized;
     std::optional<bool> last_local_maximized;
     std::chrono::steady_clock::time_point suppress_local_maximize_sync_until{};
@@ -1750,6 +1758,14 @@ struct GuiApplication::StreamView {
   std::chrono::steady_clock::time_point remote_app_suppress_remote_adapt_until{};
   int remote_app_pending_resize_w = 0;
   int remote_app_pending_resize_h = 0;
+  bool remote_app_has_popup = false;
+  std::chrono::steady_clock::time_point remote_app_popup_exited_at{};
+  int remote_app_frame_offset_x = 0;
+  int remote_app_frame_offset_y = 0;
+  int remote_app_applied_offset_x = 0;
+  int remote_app_applied_offset_y = 0;
+  int remote_app_anchor_shift_x = 0;
+  int remote_app_anchor_shift_y = 0;
   std::optional<bool> last_remote_app_maximized;
   std::optional<bool> last_local_app_maximized;
   std::chrono::steady_clock::time_point suppress_local_maximize_sync_until{};
@@ -10113,7 +10129,11 @@ void GuiApplication::AdaptStreamWindowForRemoteApp(StreamView& view,
   if (now < view.remote_app_suppress_remote_adapt_until) {
     return;
   }
-  if (view.remote_app_adapted_width > 0 && view.remote_app_adapted_height > 0 &&
+  const bool offset_changed =
+      (view.remote_app_frame_offset_x != view.remote_app_applied_offset_x) ||
+      (view.remote_app_frame_offset_y != view.remote_app_applied_offset_y);
+  if (!offset_changed && view.remote_app_adapted_width > 0 &&
+      view.remote_app_adapted_height > 0 &&
       std::abs(target_width - view.remote_app_adapted_width) <= 2 &&
       std::abs(target_height - view.remote_app_adapted_height) <= 2) {
     return;
@@ -10137,10 +10157,14 @@ void GuiApplication::AdaptStreamWindowForRemoteApp(StreamView& view,
   // Remote capture dimensions are physical pixels; convert to local logical units.
   float w = float(target_width) / scale;
   float h = float(target_height) / scale;
+  float effective_scale = scale;
   if (w > max_w || h > max_video_h) {
     const float shrink = (std::min)(max_w / w, max_video_h / h);
     w *= shrink;
     h *= shrink;
+    if (shrink > 1e-4f) {
+      effective_scale = scale / shrink;
+    }
   }
   if (w < min_w) {
     const float grow = min_w / w;
@@ -10156,14 +10180,53 @@ void GuiApplication::AdaptStreamWindowForRemoteApp(StreamView& view,
   h = std::clamp(std::round(h), min_h, max_video_h);
   const float total_h = h + titlebar_h;
   const auto current = window_work_area::CurrentSize(native);
-  if (std::abs(current.width - w) > 1.5f ||
-      std::abs(current.height - total_h) > 1.5f) {
+  const auto raw_pos = native.position();
+  const bool size_changed = std::abs(current.width - w) > 1.5f ||
+                            std::abs(current.height - total_h) > 1.5f;
+  if (size_changed) {
     view.fit.preferred.NoteHostResize(current, {w, total_h});
     native.set_size(slint::LogicalSize(slint::Size<float>{w, total_h}));
     view.remote_app_last_programmatic_resize = now;
     view.remote_app_last_observed_size = slint::PhysicalSize({
         static_cast<uint32_t>((std::max)(1L, std::lround(w * scale))),
         static_cast<uint32_t>((std::max)(1L, std::lround(total_h * scale)))});
+  }
+  if (offset_changed) {
+    if (window_work_area::CanPosition(native)) {
+#if defined(__APPLE__)
+      const double pos_scale = static_cast<double>(scale);
+      const double desktop_scale =
+          area ? static_cast<double>(area->scale) : 1.0;
+#else
+      const double pos_scale = 1.0;
+      const double desktop_scale =
+          area ? static_cast<double>(area->scale) : static_cast<double>(scale);
+#endif
+      const double cur_x = static_cast<double>(raw_pos.x) / pos_scale;
+      const double cur_y = static_cast<double>(raw_pos.y) / pos_scale;
+      const RemoteAppRect work_bounds =
+          area ? RemoteAppRect{area->bounds.x, area->bounds.y,
+                               area->bounds.width, area->bounds.height}
+               : RemoteAppRect{};
+      const double outer_w_desktop =
+          static_cast<double>(w + frame.width) * desktop_scale;
+      const double outer_h_desktop =
+          static_cast<double>(total_h + frame.height) * desktop_scale;
+      const auto anchored = ComputeRemoteAppAnchoredPosition(
+          cur_x, cur_y, view.remote_app_applied_offset_x,
+          view.remote_app_applied_offset_y, view.remote_app_frame_offset_x,
+          view.remote_app_frame_offset_y, view.remote_app_anchor_shift_x,
+          view.remote_app_anchor_shift_y, static_cast<double>(effective_scale),
+          desktop_scale, work_bounds, outer_w_desktop, outer_h_desktop);
+      window_work_area::SetPosition(
+          native, window_work_area::PhysicalPosition{anchored.pos_x,
+                                                     anchored.pos_y});
+      view.remote_app_anchor_shift_x = anchored.next_anchor_shift_x;
+      view.remote_app_anchor_shift_y = anchored.next_anchor_shift_y;
+    }
+    view.remote_app_applied_offset_x = view.remote_app_frame_offset_x;
+    view.remote_app_applied_offset_y = view.remote_app_frame_offset_y;
+    view.remote_app_last_programmatic_resize = now;
   }
   view.remote_app_adapted_width = target_width;
   view.remote_app_adapted_height = target_height;
@@ -10494,7 +10557,10 @@ void GuiApplication::AdaptRemoteAppSubWindowSize(StreamView& view, int slot,
   }
   const auto now = std::chrono::steady_clock::now();
   if (now < sub.suppress_remote_adapt_until) return;
-  if (sub.adapted_width > 0 && sub.adapted_height > 0 &&
+  const bool offset_changed =
+      (sub.remote_app_frame_offset_x != sub.remote_app_applied_offset_x) ||
+      (sub.remote_app_frame_offset_y != sub.remote_app_applied_offset_y);
+  if (!offset_changed && sub.adapted_width > 0 && sub.adapted_height > 0 &&
       std::abs(target_width - sub.adapted_width) <= 2 &&
       std::abs(target_height - sub.adapted_height) <= 2) {
     return;
@@ -10516,10 +10582,14 @@ void GuiApplication::AdaptRemoteAppSubWindowSize(StreamView& view, int slot,
   const float max_video_h = (std::max)(min_h, limit.height * 0.94f - titlebar_h);
   float w = float(target_width) / scale;
   float h = float(target_height) / scale;
+  float effective_scale = scale;
   if (w > max_w || h > max_video_h) {
     const float shrink = (std::min)(max_w / w, max_video_h / h);
     w *= shrink;
     h *= shrink;
+    if (shrink > 1e-4f) {
+      effective_scale = scale / shrink;
+    }
   }
   if (w < min_w) {
     const float grow = min_w / w;
@@ -10535,14 +10605,53 @@ void GuiApplication::AdaptRemoteAppSubWindowSize(StreamView& view, int slot,
   h = std::clamp(std::round(h), min_h, max_video_h);
   const float total_h = h + titlebar_h;
   const auto current = window_work_area::CurrentSize(native);
-  if (std::abs(current.width - w) > 1.5f ||
-      std::abs(current.height - total_h) > 1.5f) {
+  const auto raw_pos = native.position();
+  const bool size_changed = std::abs(current.width - w) > 1.5f ||
+                            std::abs(current.height - total_h) > 1.5f;
+  if (size_changed) {
     sub.fit.preferred.NoteHostResize(current, {w, total_h});
     native.set_size(slint::LogicalSize(slint::Size<float>{w, total_h}));
     sub.last_programmatic_resize = now;
     sub.last_observed_size = slint::PhysicalSize({
         static_cast<uint32_t>((std::max)(1L, std::lround(w * scale))),
         static_cast<uint32_t>((std::max)(1L, std::lround(total_h * scale)))});
+  }
+  if (offset_changed) {
+    if (window_work_area::CanPosition(native)) {
+#if defined(__APPLE__)
+      const double pos_scale = static_cast<double>(scale);
+      const double desktop_scale =
+          area ? static_cast<double>(area->scale) : 1.0;
+#else
+      const double pos_scale = 1.0;
+      const double desktop_scale =
+          area ? static_cast<double>(area->scale) : static_cast<double>(scale);
+#endif
+      const double cur_x = static_cast<double>(raw_pos.x) / pos_scale;
+      const double cur_y = static_cast<double>(raw_pos.y) / pos_scale;
+      const RemoteAppRect work_bounds =
+          area ? RemoteAppRect{area->bounds.x, area->bounds.y,
+                               area->bounds.width, area->bounds.height}
+               : RemoteAppRect{};
+      const double outer_w_desktop =
+          static_cast<double>(w + frame.width) * desktop_scale;
+      const double outer_h_desktop =
+          static_cast<double>(total_h + frame.height) * desktop_scale;
+      const auto anchored = ComputeRemoteAppAnchoredPosition(
+          cur_x, cur_y, sub.remote_app_applied_offset_x,
+          sub.remote_app_applied_offset_y, sub.remote_app_frame_offset_x,
+          sub.remote_app_frame_offset_y, sub.remote_app_anchor_shift_x,
+          sub.remote_app_anchor_shift_y, static_cast<double>(effective_scale),
+          desktop_scale, work_bounds, outer_w_desktop, outer_h_desktop);
+      window_work_area::SetPosition(
+          native, window_work_area::PhysicalPosition{anchored.pos_x,
+                                                     anchored.pos_y});
+      sub.remote_app_anchor_shift_x = anchored.next_anchor_shift_x;
+      sub.remote_app_anchor_shift_y = anchored.next_anchor_shift_y;
+    }
+    sub.remote_app_applied_offset_x = sub.remote_app_frame_offset_x;
+    sub.remote_app_applied_offset_y = sub.remote_app_frame_offset_y;
+    sub.last_programmatic_resize = now;
   }
   sub.adapted_width = target_width;
   sub.adapted_height = target_height;
@@ -10560,6 +10669,8 @@ void GuiApplication::HandleRemoteAppLocalResize(StreamView& view,
   const auto process_window = [&](auto& window_handle, int slot,
                                   uint64_t window_id, bool active,
                                   bool minimized, bool fullscreen,
+                                  bool has_popup,
+                                  std::chrono::steady_clock::time_point popup_exited_at,
                                   slint::PhysicalSize& last_observed,
                                   std::chrono::steady_clock::time_point& last_prog,
                                   std::chrono::steady_clock::time_point& last_sent,
@@ -10578,6 +10689,23 @@ void GuiApplication::HandleRemoteAppLocalResize(StreamView& view,
     }
     const auto sz = native.size();
     if (sz.width == 0 || sz.height == 0) return;
+    const bool has_popup_exit =
+        (popup_exited_at != std::chrono::steady_clock::time_point{});
+    const int64_t ms_since_popup_exit =
+        has_popup_exit
+            ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                  now - popup_exited_at)
+                  .count()
+            : 0;
+    // Never reflect temporary composite popup/dialog canvas dimensions back to
+    // the remote host as a permanent main-window ResizeWindow request.
+    if (ShouldSuppressRemoteAppLocalResize(has_popup, has_popup_exit,
+                                           ms_since_popup_exit)) {
+      last_observed = sz;
+      pending_w = 0;
+      pending_h = 0;
+      return;
+    }
     if (last_observed.width == 0 || last_observed.height == 0) {
       last_observed = sz;
       return;
@@ -10619,6 +10747,8 @@ void GuiApplication::HandleRemoteAppLocalResize(StreamView& view,
   if (ra.active && view.position_attempts == 0) {
     process_window(view.window, 0, ra.state.window_id, ra.active,
                    ra.state.minimized, view.Fullscreen(),
+                   view.remote_app_has_popup || ra.state.has_popup,
+                   view.remote_app_popup_exited_at,
                    view.remote_app_last_observed_size,
                    view.remote_app_last_programmatic_resize,
                    view.remote_app_last_local_resize_sent,
@@ -10631,6 +10761,8 @@ void GuiApplication::HandleRemoteAppLocalResize(StreamView& view,
     const auto& st = ra.slots[static_cast<size_t>(slot)];
     process_window(sub.window, slot, st.window_id, st.active && !st.closed,
                    st.minimized, sub.window->get_fullscreen_enabled(),
+                   sub.remote_app_has_popup || st.has_popup,
+                   sub.remote_app_popup_exited_at,
                    sub.last_observed_size, sub.last_programmatic_resize,
                    sub.last_local_resize_sent, sub.suppress_remote_adapt_until,
                    sub.pending_resize_w, sub.pending_resize_h);
@@ -10681,6 +10813,14 @@ void GuiApplication::SyncRemoteAppSubWindows(StreamView& view,
       if (sub.window_id != st.window_id) {
         sub.last_remote_maximized.reset();
         sub.suppress_remote_maximize_sync_until = {};
+        sub.remote_app_has_popup = false;
+        sub.remote_app_popup_exited_at = {};
+        sub.remote_app_frame_offset_x = 0;
+        sub.remote_app_frame_offset_y = 0;
+        sub.remote_app_applied_offset_x = 0;
+        sub.remote_app_applied_offset_y = 0;
+        sub.remote_app_anchor_shift_x = 0;
+        sub.remote_app_anchor_shift_y = 0;
       }
       sub.window_id = st.window_id;
     }
@@ -10825,6 +10965,16 @@ void GuiApplication::SyncRemoteAppSubWindows(StreamView& view,
           }
         }
       }
+      const bool prev_sub_popup = sub.remote_app_has_popup;
+      sub.remote_app_has_popup = st.has_popup;
+      if (prev_sub_popup && !sub.remote_app_has_popup) {
+        sub.remote_app_popup_exited_at = now;
+      }
+      if (prev_sub_popup != sub.remote_app_has_popup) {
+        sub.suppress_remote_adapt_until = {};
+      }
+      sub.remote_app_frame_offset_x = (std::max)(0, st.frame_offset_x);
+      sub.remote_app_frame_offset_y = (std::max)(0, st.frame_offset_y);
       int target_w = sub.window->get_source_width();
       int target_h = sub.window->get_source_height();
       if (target_w <= 0 || target_h <= 0) {
@@ -10882,6 +11032,14 @@ void GuiApplication::SyncStreamRemoteApp(StreamView& view, bool connected,
     view.remote_app_last_observed_size = slint::PhysicalSize({0u, 0u});
     view.remote_app_pending_resize_w = 0;
     view.remote_app_pending_resize_h = 0;
+    view.remote_app_has_popup = false;
+    view.remote_app_popup_exited_at = {};
+    view.remote_app_frame_offset_x = 0;
+    view.remote_app_frame_offset_y = 0;
+    view.remote_app_applied_offset_x = 0;
+    view.remote_app_applied_offset_y = 0;
+    view.remote_app_anchor_shift_x = 0;
+    view.remote_app_anchor_shift_y = 0;
     view.last_remote_app_maximized.reset();
     view.last_local_app_maximized.reset();
     view.suppress_local_maximize_sync_until = {};
@@ -11000,6 +11158,14 @@ void GuiApplication::SyncStreamRemoteApp(StreamView& view, bool connected,
       view.remote_app_was_active = true;
       view.remote_app_adapted_width = 0;
       view.remote_app_adapted_height = 0;
+      view.remote_app_has_popup = false;
+      view.remote_app_popup_exited_at = {};
+      view.remote_app_frame_offset_x = 0;
+      view.remote_app_frame_offset_y = 0;
+      view.remote_app_applied_offset_x = 0;
+      view.remote_app_applied_offset_y = 0;
+      view.remote_app_anchor_shift_x = 0;
+      view.remote_app_anchor_shift_y = 0;
       view.remote_app_last_observed_size = stream->window().size();
       view.last_remote_app_maximized.reset();
       view.last_local_app_maximized = stream->window().is_maximized();
@@ -11015,6 +11181,14 @@ void GuiApplication::SyncStreamRemoteApp(StreamView& view, bool connected,
       view.remote_app_adapted_height = 0;
       view.remote_app_pending_resize_w = 0;
       view.remote_app_pending_resize_h = 0;
+      view.remote_app_has_popup = false;
+      view.remote_app_popup_exited_at = {};
+      view.remote_app_frame_offset_x = 0;
+      view.remote_app_frame_offset_y = 0;
+      view.remote_app_applied_offset_x = 0;
+      view.remote_app_applied_offset_y = 0;
+      view.remote_app_anchor_shift_x = 0;
+      view.remote_app_anchor_shift_y = 0;
       view.last_remote_app_maximized.reset();
       view.suppress_remote_maximize_sync_until = {};
     }
@@ -11074,6 +11248,16 @@ void GuiApplication::SyncStreamRemoteApp(StreamView& view, bool connected,
           }
         }
       }
+      const bool prev_popup = view.remote_app_has_popup;
+      view.remote_app_has_popup = ra.state.has_popup;
+      if (prev_popup && !view.remote_app_has_popup) {
+        view.remote_app_popup_exited_at = now;
+      }
+      if (prev_popup != view.remote_app_has_popup) {
+        view.remote_app_suppress_remote_adapt_until = {};
+      }
+      view.remote_app_frame_offset_x = (std::max)(0, ra.state.frame_offset_x);
+      view.remote_app_frame_offset_y = (std::max)(0, ra.state.frame_offset_y);
       // Prefer the actual decoded frame dimensions so ImageFit::contain fills
       // the window 1:1 with zero letterbox bars; fall back to reported bounds
       // only before the first frame arrives.
@@ -11100,6 +11284,14 @@ void GuiApplication::SyncStreamRemoteApp(StreamView& view, bool connected,
     view.remote_app_adapted_height = 0;
     view.remote_app_pending_resize_w = 0;
     view.remote_app_pending_resize_h = 0;
+    view.remote_app_has_popup = false;
+    view.remote_app_popup_exited_at = {};
+    view.remote_app_frame_offset_x = 0;
+    view.remote_app_frame_offset_y = 0;
+    view.remote_app_applied_offset_x = 0;
+    view.remote_app_applied_offset_y = 0;
+    view.remote_app_anchor_shift_x = 0;
+    view.remote_app_anchor_shift_y = 0;
     view.last_remote_app_maximized.reset();
     view.last_local_app_maximized.reset();
     view.suppress_local_maximize_sync_until = {};

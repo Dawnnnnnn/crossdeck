@@ -12,6 +12,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <shared_mutex>
 #include <utility>
@@ -23,8 +24,10 @@
 #include "screen_capturer.h"
 
 #if defined(_WIN32)
+#include "platform/windows/privacy/privacy_display_off.h"
 #include "platform/windows/screen_capturer/wgc_plugin_capturer.h"
 #include "platform/windows/screen_capturer/windows_window_picker.h"
+#include "platform/windows/virtual_display/usbmmidd_virtual_display.h"
 #elif defined(__APPLE__)
 #include <ApplicationServices/ApplicationServices.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -152,6 +155,48 @@ bool DetectWindowsWindowMoveStarted(HWND hwnd,
   }
   return false;
 }
+
+bool HasNvidiaDisplayAdapter() {
+  DISPLAY_DEVICEW dd{};
+  dd.cb = sizeof(dd);
+  constexpr std::size_t kDevIdCap = sizeof(dd.DeviceID) / sizeof(dd.DeviceID[0]);
+  for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0) != FALSE; ++i) {
+    for (std::size_t idx = 0; idx + 8 <= kDevIdCap && dd.DeviceID[idx] != L'\0';
+         ++idx) {
+      const wchar_t* p = dd.DeviceID + idx;
+      if ((p[0] == L'V' || p[0] == L'v') && (p[1] == L'E' || p[1] == L'e') &&
+          (p[2] == L'N' || p[2] == L'n') && p[3] == L'_' && p[4] == L'1' &&
+          p[5] == L'0' && (p[6] == L'D' || p[6] == L'd') &&
+          (p[7] == L'E' || p[7] == L'e')) {
+        return true;
+      }
+    }
+    dd = {};
+    dd.cb = sizeof(dd);
+  }
+  return false;
+}
+
+// Mirrors ScreenCapturerDxgi's NVIDIA + usbmmidd isolated privacy display
+// workaround so RemoteApp WGC window capture uses WARP only in that fallback
+// state and preserves hardware zero-copy on CrossDeckVda and physical displays.
+bool ShouldUseSoftwareDeviceForRemoteAppWindow(
+    HWND hwnd, const char* desktop_capture_method) {
+  if (desktop_capture_method &&
+      std::strstr(desktop_capture_method, "WARP") != nullptr) {
+    return true;
+  }
+  if (GetWindowsPrivacyOutputState() != PrivacyOutputState::isolated) {
+    return false;
+  }
+  if (!hwnd || !IsWindow(hwnd)) return false;
+  HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+  if (!monitor) return false;
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  if (GetMonitorInfoW(monitor, &mi) == FALSE) return false;
+  return IsUsbmmiddDisplayDevice(mi.szDevice) && HasNvidiaDisplayAdapter();
+}
 #endif
 
 bool IsHostLocalSystem() {
@@ -211,8 +256,12 @@ bool ActivatePlatformWindow(uint64_t window_id, uint32_t pid_hint) {
   const HWND hwnd =
       reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id));
   if (!hwnd || !IsWindow(hwnd)) return false;
-  if (GetForegroundWindow() == hwnd && IsIconic(hwnd) == FALSE) {
-    return true;
+  if (IsIconic(hwnd) == FALSE) {
+    const HWND fg = GetForegroundWindow();
+    if ((fg && IsWindowsTargetWindowFamilyMember(fg, hwnd)) ||
+        IsWindowsTargetWindowInMenuMode(hwnd)) {
+      return true;
+    }
   }
   return BringWindowToForegroundSafe(hwnd);
 #elif defined(__APPLE__)
@@ -620,11 +669,16 @@ struct PolledWindowSnapshot {
   bool minimized = false;
   bool maximized = false;
   bool active = false;
+  bool has_popup = false;
+  int frame_offset_x = 0;
+  int frame_offset_y = 0;
   uint32_t pid = 0;
   std::string title;
   std::string app_name;
   RemoteAppFrameGeometry geometry{};
   RemoteAppRect bounds{};
+  RemoteAppRect main_bounds{};
+  RemoteAppRect main_raw_bounds{};
 };
 
 PolledWindowSnapshot PollCapturerWindowState(
@@ -659,9 +713,32 @@ PolledWindowSnapshot PollCapturerWindowState(
       RemoteAppRect raw{st.raw_left, st.raw_top, st.raw_width, st.raw_height};
       if (ext.valid()) {
         out.bounds = ext;
-        out.geometry =
-            MakeRemoteAppFrameGeometryWithDwm(raw.valid() ? raw : ext, ext, fw,
-                                              fh, 1.0);
+        out.main_bounds = ext;
+        out.main_raw_bounds = raw.valid() ? raw : ext;
+      }
+      if (CrossDeskWgcWindowStateHasFrameBounds(st) && st.has_popup &&
+          st.frame_bounds_width > 0 && st.frame_bounds_height > 0) {
+        out.has_popup = true;
+        RemoteAppFrameGeometry popup_geom{};
+        popup_geom.window_bounds = {st.frame_left, st.frame_top,
+                                    st.frame_bounds_width,
+                                    st.frame_bounds_height};
+        popup_geom.encoded_width = fw;
+        popup_geom.encoded_height = fh;
+        popup_geom.scale_factor = 1.0;
+        out.geometry = popup_geom;
+        if (ext.valid()) {
+          out.frame_offset_x = static_cast<int>(std::clamp<int64_t>(
+              static_cast<int64_t>(ext.left) - st.frame_left, 0,
+              kMaxRemoteAppDimension));
+          out.frame_offset_y = static_cast<int>(std::clamp<int64_t>(
+              static_cast<int64_t>(ext.top) - st.frame_top, 0,
+              kMaxRemoteAppDimension));
+        }
+        have_geometry = true;
+      } else if (ext.valid()) {
+        out.geometry = MakeRemoteAppFrameGeometryWithDwm(
+            raw.valid() ? raw : ext, ext, fw, fh, 1.0);
         have_geometry = true;
       }
     }
@@ -679,7 +756,9 @@ PolledWindowSnapshot PollCapturerWindowState(
     if (!have_geometry && !out.closed && !out.minimized && info.width > 0 &&
         info.height > 0) {
       out.bounds = {info.left, info.top, info.width, info.height};
+      out.main_bounds = out.bounds;
       out.geometry = BuildInitialGeometry(info);
+      out.main_raw_bounds = out.geometry.window_bounds;
       out.geometry.encoded_width = latest_frame_width;
       out.geometry.encoded_height = latest_frame_height;
       have_geometry = true;
@@ -688,6 +767,9 @@ PolledWindowSnapshot PollCapturerWindowState(
     out.valid = true;
     out.closed = true;
     out.maximized = false;
+    out.has_popup = false;
+    out.frame_offset_x = 0;
+    out.frame_offset_y = 0;
   }
 #elif defined(__APPLE__)
   if (auto* sck = dynamic_cast<ScreenCapturerSck*>(capturer)) {
@@ -705,13 +787,40 @@ PolledWindowSnapshot PollCapturerWindowState(
           st.frame_width > 0 ? st.frame_width : latest_frame_width;
       const int fh =
           st.frame_height > 0 ? st.frame_height : latest_frame_height;
+      const double scale =
+          (std::isfinite(st.scale_factor) && st.scale_factor > 0.0)
+              ? st.scale_factor
+              : 1.0;
       if (st.width > 0 && st.height > 0) {
         out.bounds = {st.left, st.top, st.width, st.height};
+        out.main_bounds = out.bounds;
+        out.main_raw_bounds = out.bounds;
+      }
+      if (st.has_popup && st.frame_bounds_width > 0 &&
+          st.frame_bounds_height > 0) {
+        out.has_popup = true;
+        out.geometry.window_bounds = {st.frame_left, st.frame_top,
+                                      st.frame_bounds_width,
+                                      st.frame_bounds_height};
+        out.geometry.encoded_width = fw;
+        out.geometry.encoded_height = fh;
+        out.geometry.scale_factor = scale;
+        if (st.width > 0 && st.height > 0) {
+          const int64_t ox = static_cast<int64_t>(std::llround(
+              static_cast<double>(st.left - st.frame_left) * scale));
+          const int64_t oy = static_cast<int64_t>(std::llround(
+              static_cast<double>(st.top - st.frame_top) * scale));
+          out.frame_offset_x = static_cast<int>(
+              std::clamp<int64_t>(ox, 0, kMaxRemoteAppDimension));
+          out.frame_offset_y = static_cast<int>(
+              std::clamp<int64_t>(oy, 0, kMaxRemoteAppDimension));
+        }
+        have_geometry = true;
+      } else if (st.width > 0 && st.height > 0) {
         out.geometry.window_bounds = out.bounds;
         out.geometry.encoded_width = fw;
         out.geometry.encoded_height = fh;
-        out.geometry.scale_factor =
-            st.scale_factor > 0.0 ? st.scale_factor : 1.0;
+        out.geometry.scale_factor = scale;
         have_geometry = true;
       }
     }
@@ -728,6 +837,8 @@ PolledWindowSnapshot PollCapturerWindowState(
       if (!info.app_name.empty()) out.app_name = info.app_name;
       if (info.width > 0 && info.height > 0) {
         out.bounds = {info.left, info.top, info.width, info.height};
+        out.main_bounds = out.bounds;
+        out.main_raw_bounds = out.bounds;
         out.geometry.window_bounds = out.bounds;
         out.geometry.encoded_width = latest_frame_width;
         out.geometry.encoded_height = latest_frame_height;
@@ -738,6 +849,9 @@ PolledWindowSnapshot PollCapturerWindowState(
       out.valid = true;
       out.closed = true;
       out.maximized = false;
+      out.has_popup = false;
+      out.frame_offset_x = 0;
+      out.frame_offset_y = 0;
     }
   }
 #elif defined(__linux__) && !defined(__OHOS__)
@@ -810,11 +924,22 @@ struct RemoteAppRuntime::CaptureShared {
   std::atomic<bool> keyframe_pending{true};
   std::atomic<bool> backend_reset{false};
   std::atomic<bool> frame_delivered{false};
+  std::atomic<bool> has_popup{false};
+  std::atomic<bool> has_frame_bounds_reported{false};
+  std::atomic<bool> popup_state_dirty{false};
   std::atomic<int> target_fps{60};
   std::atomic<int> frame_width{0};
   std::atomic<int> frame_height{0};
+  std::atomic<int> frame_offset_x{0};
+  std::atomic<int> frame_offset_y{0};
+#if defined(_WIN32)
+  std::atomic<const WgcPluginCapturer*> wgc_capturer{nullptr};
+#endif
   mutable std::mutex geom_mutex;
   RemoteAppFrameGeometry geometry{};
+  RemoteAppRect main_window_bounds{};
+  RemoteAppRect main_window_raw_bounds{};
+  double scale_factor = 1.0;
 };
 
 struct RemoteAppRuntime::SlotSession {
@@ -1169,6 +1294,11 @@ void RemoteAppRuntime::DestroyCapturerOutsideLock(
   if (capturer) {
     capturer->Stop();
     capturer->Destroy();
+#if defined(_WIN32)
+    if (shared) {
+      shared->wgc_capturer.store(nullptr, std::memory_order_release);
+    }
+#endif
     // Explicitly destroy the capturer while |shared| (and its target_fps
     // atomic) is guaranteed to remain alive.
     capturer.reset();
@@ -1194,6 +1324,28 @@ bool RemoteAppRuntime::StartWindowCapturer(
   {
     std::lock_guard geom_lock(shared->geom_mutex);
     shared->geometry = initial_geometry;
+    shared->scale_factor =
+        (std::isfinite(initial_geometry.scale_factor) &&
+         initial_geometry.scale_factor > 0.0)
+            ? initial_geometry.scale_factor
+            : 1.0;
+    shared->main_window_raw_bounds = initial_geometry.window_bounds;
+    if (initial_geometry.window_bounds.valid()) {
+      const int ext_w = initial_geometry.window_bounds.width -
+                        initial_geometry.border_left -
+                        initial_geometry.border_right;
+      const int ext_h = initial_geometry.window_bounds.height -
+                        initial_geometry.border_top -
+                        initial_geometry.border_bottom;
+      if (ext_w > 0 && ext_h > 0) {
+        shared->main_window_bounds = {
+            initial_geometry.window_bounds.left + initial_geometry.border_left,
+            initial_geometry.window_bounds.top + initial_geometry.border_top,
+            ext_w, ext_h};
+      } else {
+        shared->main_window_bounds = initial_geometry.window_bounds;
+      }
+    }
   }
 
   auto frame_cb = [this, remote_id, slot, window_id, wire_stream, shared](
@@ -1225,10 +1377,257 @@ bool RemoteAppRuntime::StartWindowCapturer(
     shared->frame_delivered.store(true, std::memory_order_release);
     shared->frame_width.store(width, std::memory_order_relaxed);
     shared->frame_height.store(height, std::memory_order_relaxed);
+
+    bool popup_changed = false;
+    bool next_has_popup = false;
+    int next_offset_x = 0;
+    int next_offset_y = 0;
+#if defined(_WIN32)
+    {
+      int32_t fl = 0;
+      int32_t ft = 0;
+      int32_t fw_bounds = 0;
+      int32_t fh_bounds = 0;
+      bool frame_has_popup = false;
+      bool got_frame_bounds = false;
+      if (const auto* wgc_ptr =
+              shared->wgc_capturer.load(std::memory_order_acquire)) {
+        got_frame_bounds = wgc_ptr->GetCurrentFrameBounds(
+            &fl, &ft, &fw_bounds, &fh_bounds, &frame_has_popup);
+      }
+      if (got_frame_bounds) {
+        shared->has_frame_bounds_reported.store(true, std::memory_order_release);
+        const bool prev_popup =
+            shared->has_popup.load(std::memory_order_acquire);
+        RemoteAppRect refreshed_ext{};
+        RemoteAppRect refreshed_raw{};
+        bool have_refreshed = false;
+        if (frame_has_popup && fw_bounds > 0 && fh_bounds > 0) {
+          RemoteAppRect cached_main{};
+          {
+            std::lock_guard geom_lock(shared->geom_mutex);
+            cached_main = shared->main_window_bounds;
+          }
+          if (!cached_main.valid() || !prev_popup || cached_main.left < fl ||
+              cached_main.top < ft) {
+            const HWND main_hwnd =
+                reinterpret_cast<HWND>(static_cast<uintptr_t>(window_id));
+            have_refreshed = QueryWindowsWindowBounds(main_hwnd, &refreshed_ext,
+                                                      &refreshed_raw);
+          }
+        }
+        {
+          std::lock_guard geom_lock(shared->geom_mutex);
+          if (have_refreshed && refreshed_ext.valid()) {
+            shared->main_window_bounds = refreshed_ext;
+            shared->main_window_raw_bounds =
+                refreshed_raw.valid() ? refreshed_raw : refreshed_ext;
+          }
+          if (frame_has_popup && fw_bounds > 0 && fh_bounds > 0) {
+            RemoteAppFrameGeometry popup_geom{};
+            popup_geom.window_bounds = {fl, ft, fw_bounds, fh_bounds};
+            popup_geom.encoded_width = width;
+            popup_geom.encoded_height = height;
+            popup_geom.scale_factor = 1.0;
+            shared->geometry = popup_geom;
+            next_has_popup = true;
+            if (shared->main_window_bounds.valid()) {
+              next_offset_x = static_cast<int>(std::clamp<int64_t>(
+                  static_cast<int64_t>(shared->main_window_bounds.left) - fl, 0,
+                  kMaxRemoteAppDimension));
+              next_offset_y = static_cast<int>(std::clamp<int64_t>(
+                  static_cast<int64_t>(shared->main_window_bounds.top) - ft, 0,
+                  kMaxRemoteAppDimension));
+            }
+          } else {
+            next_has_popup = false;
+            next_offset_x = 0;
+            next_offset_y = 0;
+            if (fw_bounds > 0 && fh_bounds > 0) {
+              const RemoteAppRect ext{fl, ft, fw_bounds, fh_bounds};
+              RemoteAppRect raw = ext;
+              if (shared->main_window_raw_bounds.valid() &&
+                  std::abs(shared->main_window_raw_bounds.left - ext.left) <=
+                      32 &&
+                  std::abs(shared->main_window_raw_bounds.top - ext.top) <=
+                      32 &&
+                  std::abs(shared->main_window_raw_bounds.width - ext.width) <=
+                      64 &&
+                  std::abs(shared->main_window_raw_bounds.height -
+                           ext.height) <= 64) {
+                raw = shared->main_window_raw_bounds;
+              }
+              shared->main_window_bounds = ext;
+              shared->geometry =
+                  MakeRemoteAppFrameGeometryWithDwm(raw, ext, width, height, 1.0);
+            } else if (shared->main_window_bounds.valid()) {
+              const RemoteAppRect raw = shared->main_window_raw_bounds.valid()
+                                            ? shared->main_window_raw_bounds
+                                            : shared->main_window_bounds;
+              shared->geometry = MakeRemoteAppFrameGeometryWithDwm(
+                  raw, shared->main_window_bounds, width, height, 1.0);
+            } else {
+              shared->geometry.encoded_width = width;
+              shared->geometry.encoded_height = height;
+            }
+          }
+        }
+        const bool old_popup =
+            shared->has_popup.exchange(next_has_popup, std::memory_order_acq_rel);
+        const int old_ox = shared->frame_offset_x.exchange(
+            next_offset_x, std::memory_order_acq_rel);
+        const int old_oy = shared->frame_offset_y.exchange(
+            next_offset_y, std::memory_order_acq_rel);
+        popup_changed = (old_popup != next_has_popup || old_ox != next_offset_x ||
+                         old_oy != next_offset_y);
+      } else {
+        std::lock_guard geom_lock(shared->geom_mutex);
+        shared->geometry.encoded_width = width;
+        shared->geometry.encoded_height = height;
+      }
+    }
+#elif defined(__APPLE__)
+    {
+      int fl = 0;
+      int ft = 0;
+      int fw_bounds = 0;
+      int fh_bounds = 0;
+      bool frame_has_popup = false;
+      const bool got_frame_bounds = GetCurrentMacRemoteAppFrameBounds(
+          &fl, &ft, &fw_bounds, &fh_bounds, &frame_has_popup);
+      if (got_frame_bounds) {
+        shared->has_frame_bounds_reported.store(true, std::memory_order_release);
+        const bool prev_popup =
+            shared->has_popup.load(std::memory_order_acquire);
+        RemoteAppWindowInfo refreshed_info{};
+        bool have_refreshed = false;
+        if (frame_has_popup && fw_bounds > 0 && fh_bounds > 0) {
+          RemoteAppRect cached_main{};
+          {
+            std::lock_guard geom_lock(shared->geom_mutex);
+            cached_main = shared->main_window_bounds;
+          }
+          if (!cached_main.valid() || !prev_popup || cached_main.left < fl ||
+              cached_main.top < ft) {
+            have_refreshed =
+                QueryMacRemoteAppWindowInfo(window_id, &refreshed_info);
+          }
+        }
+        {
+          std::lock_guard geom_lock(shared->geom_mutex);
+          if (have_refreshed && refreshed_info.width > 0 &&
+              refreshed_info.height > 0) {
+            shared->main_window_bounds = {refreshed_info.left,
+                                          refreshed_info.top,
+                                          refreshed_info.width,
+                                          refreshed_info.height};
+            shared->main_window_raw_bounds = shared->main_window_bounds;
+          }
+          double scale =
+              (std::isfinite(shared->scale_factor) && shared->scale_factor > 0.0)
+                  ? shared->scale_factor
+                  : 1.0;
+          if (scale <= 1.01 && fw_bounds > 0) {
+            const double ratio =
+                static_cast<double>(width) / static_cast<double>(fw_bounds);
+            if (ratio > 1.25 && ratio <= 4.0) {
+              scale = std::round(ratio * 2.0) / 2.0;
+            }
+          }
+          if (frame_has_popup && fw_bounds > 0 && fh_bounds > 0) {
+            RemoteAppFrameGeometry popup_geom{};
+            popup_geom.window_bounds = {fl, ft, fw_bounds, fh_bounds};
+            popup_geom.encoded_width = width;
+            popup_geom.encoded_height = height;
+            popup_geom.scale_factor = scale;
+            shared->geometry = popup_geom;
+            next_has_popup = true;
+            if (shared->main_window_bounds.valid()) {
+              const int64_t ox = static_cast<int64_t>(std::llround(
+                  static_cast<double>(shared->main_window_bounds.left - fl) *
+                  scale));
+              const int64_t oy = static_cast<int64_t>(std::llround(
+                  static_cast<double>(shared->main_window_bounds.top - ft) *
+                  scale));
+              next_offset_x = static_cast<int>(
+                  std::clamp<int64_t>(ox, 0, kMaxRemoteAppDimension));
+              next_offset_y = static_cast<int>(
+                  std::clamp<int64_t>(oy, 0, kMaxRemoteAppDimension));
+            }
+          } else {
+            next_has_popup = false;
+            next_offset_x = 0;
+            next_offset_y = 0;
+            if (fw_bounds > 0 && fh_bounds > 0) {
+              shared->main_window_bounds = {fl, ft, fw_bounds, fh_bounds};
+              shared->main_window_raw_bounds = shared->main_window_bounds;
+              shared->geometry.window_bounds = shared->main_window_bounds;
+              shared->geometry.border_left = 0;
+              shared->geometry.border_top = 0;
+              shared->geometry.border_right = 0;
+              shared->geometry.border_bottom = 0;
+              shared->geometry.scale_factor = scale;
+            } else if (shared->main_window_bounds.valid()) {
+              shared->geometry.window_bounds = shared->main_window_bounds;
+              shared->geometry.scale_factor = scale;
+            }
+            shared->geometry.encoded_width = width;
+            shared->geometry.encoded_height = height;
+          }
+        }
+        const bool old_popup =
+            shared->has_popup.exchange(next_has_popup, std::memory_order_acq_rel);
+        const int old_ox = shared->frame_offset_x.exchange(
+            next_offset_x, std::memory_order_acq_rel);
+        const int old_oy = shared->frame_offset_y.exchange(
+            next_offset_y, std::memory_order_acq_rel);
+        popup_changed = (old_popup != next_has_popup || old_ox != next_offset_x ||
+                         old_oy != next_offset_y);
+      } else {
+        std::lock_guard geom_lock(shared->geom_mutex);
+        shared->geometry.encoded_width = width;
+        shared->geometry.encoded_height = height;
+      }
+    }
+#else
     {
       std::lock_guard geom_lock(shared->geom_mutex);
       shared->geometry.encoded_width = width;
       shared->geometry.encoded_height = height;
+    }
+#endif
+
+    if (popup_changed) {
+      std::optional<RemoteAppState> immediate_state;
+      bool updated_slot_state = false;
+      {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (lock.owns_lock()) {
+          if (const auto it = host_sessions_.find(remote_id);
+              it != host_sessions_.end() && it->second && !it->second->retired &&
+              IsValidRemoteAppSlot(slot)) {
+            auto& s = it->second->slots_[static_cast<std::size_t>(slot)];
+            if (s.active && s.target_window_id == window_id &&
+                !s.last_state.closed && !s.last_state.minimized) {
+              updated_slot_state = true;
+              if (s.last_state.has_popup != next_has_popup ||
+                  s.last_state.frame_offset_x != next_offset_x ||
+                  s.last_state.frame_offset_y != next_offset_y) {
+                s.last_state.has_popup = next_has_popup;
+                s.last_state.frame_offset_x = next_offset_x;
+                s.last_state.frame_offset_y = next_offset_y;
+                immediate_state = s.last_state;
+              }
+            }
+          }
+        }
+      }
+      if (!updated_slot_state) {
+        shared->popup_state_dirty.store(true, std::memory_order_release);
+      }
+      if (immediate_state) {
+        SendHostReply(remote_id, MakeWindowStateEvent(*immediate_state));
+      }
     }
 
     const auto now = std::chrono::steady_clock::now();
@@ -1270,16 +1669,32 @@ bool RemoteAppRuntime::StartWindowCapturer(
       LOG_WARN("RemoteApp: WGC plugin does not support window capture");
       wgc->Destroy();
     } else {
+      const bool use_software_device = ShouldUseSoftwareDeviceForRemoteAppWindow(
+          hwnd, owner_.devices_.CaptureMethod());
+      if (use_software_device) {
+        if (wgc->SetSoftwareDevice(true)) {
+          wgc->SetNativeOutput(false);
+          LOG_INFO(
+              "RemoteApp: configured WGC-WARP software device for privacy "
+              "window_id={}",
+              window_id);
+        }
+      } else {
+        wgc->SetSoftwareDevice(false);
+      }
+      shared->wgc_capturer.store(wgc.get(), std::memory_order_release);
       const int init_ret = wgc->Init(target_fps, frame_cb);
       if (init_ret != 0) {
         LOG_WARN("RemoteApp: WGC Init failed for window_id={}, ret={}",
                  window_id, init_ret);
+        shared->wgc_capturer.store(nullptr, std::memory_order_release);
         wgc->Destroy();
       } else {
         const int start_ret = wgc->Start(show_cursor);
         if (start_ret != 0) {
           LOG_WARN("RemoteApp: WGC Start failed for window_id={}, ret={}",
                    window_id, start_ret);
+          shared->wgc_capturer.store(nullptr, std::memory_order_release);
           wgc->Destroy();
         } else {
           capturer = std::move(wgc);
@@ -1862,17 +2277,22 @@ void RemoteAppRuntime::ExecuteResizeWindow(const std::string& remote_id,
         s.last_remote_resize = std::chrono::steady_clock::now();
         if (s.shared && updated_ext.valid()) {
           std::lock_guard geom_lock(s.shared->geom_mutex);
-          const int fw = s.shared->frame_width.load(std::memory_order_relaxed);
-          const int fh = s.shared->frame_height.load(std::memory_order_relaxed);
+          s.shared->main_window_bounds = updated_ext;
+          s.shared->main_window_raw_bounds =
+              updated_raw.valid() ? updated_raw : updated_ext;
+          if (!s.shared->has_popup.load(std::memory_order_acquire)) {
+            const int fw = s.shared->frame_width.load(std::memory_order_relaxed);
+            const int fh = s.shared->frame_height.load(std::memory_order_relaxed);
 #if defined(_WIN32)
-          s.shared->geometry = MakeRemoteAppFrameGeometryWithDwm(
-              updated_raw.valid() ? updated_raw : updated_ext, updated_ext, fw,
-              fh, 1.0);
+            s.shared->geometry = MakeRemoteAppFrameGeometryWithDwm(
+                updated_raw.valid() ? updated_raw : updated_ext, updated_ext, fw,
+                fh, 1.0);
 #else
-          s.shared->geometry.window_bounds = updated_ext;
-          s.shared->geometry.encoded_width = fw;
-          s.shared->geometry.encoded_height = fh;
+            s.shared->geometry.window_bounds = updated_ext;
+            s.shared->geometry.encoded_width = fw;
+            s.shared->geometry.encoded_height = fh;
 #endif
+          }
         }
       }
     }
@@ -2027,7 +2447,11 @@ void RemoteAppRuntime::TickHost() {
       if (!session || session->retired || !session->HasAnyActiveSlot()) continue;
       bool any_due = false;
       for (const auto& slot : session->slots_) {
-        if (slot.active && now - slot.last_poll >= kHostStatePollInterval) {
+        const bool popup_dirty =
+            slot.shared &&
+            slot.shared->popup_state_dirty.load(std::memory_order_acquire);
+        if (slot.active &&
+            (popup_dirty || now - slot.last_poll >= kHostStatePollInterval)) {
           any_due = true;
           break;
         }
@@ -2118,7 +2542,11 @@ void RemoteAppRuntime::TickHost() {
           break;
         }
         auto& slot = session->slots_[static_cast<std::size_t>(slot_idx)];
-        if (!slot.active || now - slot.last_poll < kHostStatePollInterval) {
+        const bool popup_dirty =
+            slot.shared &&
+            slot.shared->popup_state_dirty.load(std::memory_order_acquire);
+        if (!slot.active ||
+            (!popup_dirty && now - slot.last_poll < kHostStatePollInterval)) {
           continue;
         }
         slot.last_poll = now;
@@ -2388,7 +2816,23 @@ void RemoteAppRuntime::TickHost() {
 
       if (shared_snapshot && polled.geometry.window_bounds.valid()) {
         std::lock_guard geom_lock(shared_snapshot->geom_mutex);
-        shared_snapshot->geometry = polled.geometry;
+        if (polled.main_bounds.valid()) {
+          shared_snapshot->main_window_bounds = polled.main_bounds;
+          shared_snapshot->main_window_raw_bounds =
+              polled.main_raw_bounds.valid() ? polled.main_raw_bounds
+                                             : polled.main_bounds;
+        }
+        if (std::isfinite(polled.geometry.scale_factor) &&
+            polled.geometry.scale_factor > 0.0) {
+          shared_snapshot->scale_factor = polled.geometry.scale_factor;
+        }
+        // Never overwrite an active frame-bound popup union canvas with a
+        // stale single-window polled rect.
+        const bool live_has_popup =
+            shared_snapshot->has_popup.load(std::memory_order_acquire);
+        if (!live_has_popup || polled.has_popup) {
+          shared_snapshot->geometry = polled.geometry;
+        }
       }
 
       RemoteAppState next_state = last_state_snapshot;
@@ -2407,6 +2851,30 @@ void RemoteAppRuntime::TickHost() {
       next_state.maximized = polled.maximized;
       next_state.closed = false;
       next_state.reason.clear();
+      if (next_state.minimized) {
+        next_state.has_popup = false;
+        next_state.frame_offset_x = 0;
+        next_state.frame_offset_y = 0;
+      } else if (shared_snapshot &&
+                 shared_snapshot->has_frame_bounds_reported.load(
+                     std::memory_order_acquire)) {
+        next_state.has_popup =
+            shared_snapshot->has_popup.load(std::memory_order_acquire);
+        next_state.frame_offset_x =
+            shared_snapshot->frame_offset_x.load(std::memory_order_acquire);
+        next_state.frame_offset_y =
+            shared_snapshot->frame_offset_y.load(std::memory_order_acquire);
+        shared_snapshot->popup_state_dirty.store(false,
+                                                 std::memory_order_release);
+      } else {
+        next_state.has_popup = polled.has_popup;
+        next_state.frame_offset_x = polled.frame_offset_x;
+        next_state.frame_offset_y = polled.frame_offset_y;
+        if (shared_snapshot) {
+          shared_snapshot->popup_state_dirty.store(false,
+                                                   std::memory_order_release);
+        }
+      }
 
       bool state_changed = false;
       {
@@ -2490,6 +2958,7 @@ bool RemoteAppRuntime::MapHostPointerEvent(
   if (mouse.flag == MouseFlag::left_down) {
     int probe_slot = -1;
     uint64_t probe_window_id = 0;
+    bool probe_has_popup = false;
     RemoteAppFrameGeometry probe_geometry{};
     {
       std::lock_guard lock(mutex_);
@@ -2514,6 +2983,7 @@ bool RemoteAppRuntime::MapHostPointerEvent(
       }
       probe_slot = resolved;
       probe_window_id = slot.target_window_id;
+      probe_has_popup = slot.shared->has_popup.load(std::memory_order_acquire);
       {
         std::lock_guard geom_lock(slot.shared->geom_mutex);
         probe_geometry = slot.shared->geometry;
@@ -2521,17 +2991,29 @@ bool RemoteAppRuntime::MapHostPointerEvent(
     }
 
     WindowsHitTestKind hit_kind = WindowsHitTestKind::Other;
+    bool bypass_caption_probe = false;
     RemoteAppScreenPoint probe_pt{};
     if (probe_window_id != 0 &&
         MapWindowNormalizedToScreen(mouse.x, mouse.y, probe_geometry, &probe_pt,
                                     false)) {
       const HWND hwnd =
           reinterpret_cast<HWND>(static_cast<uintptr_t>(probe_window_id));
-      hit_kind =
-          ProbeWindowsPointerHitTest(hwnd, probe_pt.pixel_x, probe_pt.pixel_y);
+      const bool main_enabled = (IsWindowEnabled(hwnd) != FALSE);
+      const bool in_menu_mode = IsWindowsTargetWindowInMenuMode(hwnd);
+      const bool hit_family_popup =
+          (main_enabled && !in_menu_mode)
+              ? IsPointInsideWindowsFamilyPopup(hwnd, probe_pt.pixel_x,
+                                                probe_pt.pixel_y)
+              : false;
+      bypass_caption_probe = ShouldBypassWindowsCaptionHitTest(
+          probe_has_popup, hit_family_popup, main_enabled, in_menu_mode);
+      if (!bypass_caption_probe) {
+        hit_kind = ProbeWindowsPointerHitTest(hwnd, probe_pt.pixel_x,
+                                              probe_pt.pixel_y);
+      }
     }
 
-    if (hit_kind == WindowsHitTestKind::Caption) {
+    if (!bypass_caption_probe && hit_kind == WindowsHitTestKind::Caption) {
       {
         std::lock_guard lock(mutex_);
         if (const auto it = host_sessions_.find(remote_id);
@@ -2554,8 +3036,8 @@ bool RemoteAppRuntime::MapHostPointerEvent(
     }
 
     // Arm the fallback move-loop detector only when left_down landed in client
-    // area (custom titlebars); never arm on explicit resize borders or caption
-    // buttons.
+    // area (custom titlebars) with no active family popup/modal/menu; never
+    // arm on explicit resize borders, caption buttons, or popup interactions.
     {
       std::lock_guard lock(mutex_);
       if (const auto it = host_sessions_.find(remote_id);
@@ -2564,7 +3046,7 @@ bool RemoteAppRuntime::MapHostPointerEvent(
         auto& slot = it->second->slots_[static_cast<std::size_t>(probe_slot)];
         if (slot.active && slot.target_window_id == probe_window_id) {
           slot.ResetMoveProbeState();
-          if (hit_kind == WindowsHitTestKind::Client &&
+          if (!bypass_caption_probe && hit_kind == WindowsHitTestKind::Client &&
               probe_geometry.window_bounds.valid()) {
             slot.left_drag_probe_active = true;
             slot.left_drag_origin_bounds = probe_geometry.window_bounds;
@@ -2597,8 +3079,11 @@ bool RemoteAppRuntime::MapHostPointerEvent(
         }
         if (IsValidRemoteAppSlot(resolved)) {
           auto& slot = session.slots_[static_cast<std::size_t>(resolved)];
+          const bool slot_has_popup =
+              slot.shared &&
+              slot.shared->has_popup.load(std::memory_order_acquire);
           if (slot.active && slot.left_drag_probe_active &&
-              !slot.local_move_fallback_sent &&
+              !slot.local_move_fallback_sent && !slot_has_popup &&
               (slot.drag_anchor.PressedButtonsMask() & left_bit) != 0 &&
               (slot.last_move_probe == std::chrono::steady_clock::time_point{} ||
                now - slot.last_move_probe >= kMoveFallbackProbeInterval)) {
@@ -2614,7 +3099,9 @@ bool RemoteAppRuntime::MapHostPointerEvent(
     if (should_probe_fallback) {
       const HWND hwnd =
           reinterpret_cast<HWND>(static_cast<uintptr_t>(probe_window_id));
-      if (DetectWindowsWindowMoveStarted(hwnd, origin_bounds)) {
+      if (IsWindowEnabled(hwnd) != FALSE &&
+          !IsWindowsTargetWindowInMenuMode(hwnd) &&
+          DetectWindowsWindowMoveStarted(hwnd, origin_bounds)) {
         PostMessageW(hwnd, WM_CANCELMODE, 0, 0);
         {
           std::lock_guard lock(mutex_);

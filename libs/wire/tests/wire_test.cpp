@@ -3084,5 +3084,143 @@ int main() {
                      ext_mouse_decoded.remote_app_slot == 0,
                  "extrapolated RemoteApp mouse coordinates must round trip through wire JSON");
   }
+
+  // RemoteApp popup state fields (has_popup, frame_offset_x/y): backward/forward
+  // wire compatibility, omission when default, and negative/out-of-range sanitization.
+  {
+    crossdesk::RemoteAppState normal_st{};
+    normal_st.active = true;
+    normal_st.slot = 0;
+    normal_st.window_id = 0x5555;
+    normal_st.title = "Notepad";
+    normal_st.app_name = "notepad.exe";
+    normal_st.left = 200;
+    normal_st.top = 120;
+    normal_st.width = 800;
+    normal_st.height = 600;
+    const auto normal_wire = crossdesk::EncodeRemoteAppMessage(
+        crossdesk::MakeWindowStateEvent(normal_st, 10));
+    crossdesk::RemoteAppMessage decoded{};
+    ok &= Expect(!normal_wire.empty() &&
+                     normal_wire.find("has_popup") == std::string::npos &&
+                     normal_wire.find("frame_offset_x") == std::string::npos &&
+                     normal_wire.find("frame_offset_y") == std::string::npos &&
+                     crossdesk::DecodeRemoteAppMessage(normal_wire, &decoded) &&
+                     !decoded.state.has_popup &&
+                     decoded.state.frame_offset_x == 0 &&
+                     decoded.state.frame_offset_y == 0,
+                 "default RemoteAppState must omit popup/offset keys and decode to false/0/0");
+
+    // Round-trip with has_popup=true and non-zero frame offsets.
+    crossdesk::RemoteAppState popup_st = normal_st;
+    popup_st.has_popup = true;
+    popup_st.frame_offset_x = 160;
+    popup_st.frame_offset_y = 48;
+    const auto popup_evt = crossdesk::MakeWindowStateEvent(popup_st, 11);
+    const auto popup_wire = crossdesk::EncodeRemoteAppMessage(popup_evt);
+    ok &= Expect(!popup_wire.empty() &&
+                     popup_wire.find("\"has_popup\":true") != std::string::npos &&
+                     popup_wire.find("\"frame_offset_x\":160") != std::string::npos &&
+                     popup_wire.find("\"frame_offset_y\":48") != std::string::npos &&
+                     crossdesk::DecodeRemoteAppMessage(popup_wire, &decoded) &&
+                     decoded == popup_evt &&
+                     decoded.state.has_popup &&
+                     decoded.state.frame_offset_x == 160 &&
+                     decoded.state.frame_offset_y == 48,
+                 "RemoteAppState with has_popup and non-zero frame offsets must round trip");
+
+    // has_popup=true with zero offsets emits only has_popup (omits zero offsets).
+    crossdesk::RemoteAppState zero_off_popup = normal_st;
+    zero_off_popup.has_popup = true;
+    const auto zero_off_wire = crossdesk::EncodeRemoteAppMessage(
+        crossdesk::MakeWindowStateEvent(zero_off_popup, 12));
+    ok &= Expect(!zero_off_wire.empty() &&
+                     zero_off_wire.find("\"has_popup\":true") != std::string::npos &&
+                     zero_off_wire.find("frame_offset_x") == std::string::npos &&
+                     zero_off_wire.find("frame_offset_y") == std::string::npos &&
+                     crossdesk::DecodeRemoteAppMessage(zero_off_wire, &decoded) &&
+                     decoded.state.has_popup &&
+                     decoded.state.frame_offset_x == 0 &&
+                     decoded.state.frame_offset_y == 0,
+                 "has_popup=true with zero offsets must omit zero offset fields");
+
+    // Legacy -> New: missing optional popup fields reset stale fields on reused output.
+    const std::string legacy_window_state =
+        R"({"type":"remote_app","version":1,"action":"window_state","slot":0,"state":{"active":true,"slot":0,"window_id":21845,"left":200,"top":120,"width":800,"height":600}})";
+    ok &= Expect(crossdesk::DecodeRemoteAppMessage(legacy_window_state, &decoded) &&
+                     !decoded.state.has_popup &&
+                     decoded.state.frame_offset_x == 0 &&
+                     decoded.state.frame_offset_y == 0,
+                 "legacy window_state JSON without popup fields must reset to false/0/0");
+
+    // New -> Forward/Legacy compat: extra future keys alongside popup fields decode cleanly.
+    const std::string future_window_state =
+        R"({"type":"remote_app","version":1,"action":"window_state","slot":0,"state":{"active":true,"slot":0,"window_id":21845,"width":800,"height":600,"has_popup":true,"frame_offset_x":24,"frame_offset_y":12,"future_field":123}})";
+    ok &= Expect(crossdesk::DecodeRemoteAppMessage(future_window_state, &decoded) &&
+                     decoded.state.has_popup &&
+                     decoded.state.frame_offset_x == 24 &&
+                     decoded.state.frame_offset_y == 12,
+                 "window_state with popup fields and unknown future keys must decode cleanly");
+
+    // Negative and out-of-range offsets must be sanitized to [0, kMaxRemoteAppDimension].
+    const std::string negative_offsets =
+        R"({"type":"remote_app","version":1,"action":"window_state","slot":0,"state":{"active":true,"slot":0,"window_id":21845,"width":800,"height":600,"has_popup":true,"frame_offset_x":-42,"frame_offset_y":-999999}})";
+    ok &= Expect(crossdesk::DecodeRemoteAppMessage(negative_offsets, &decoded) &&
+                     decoded.state.has_popup &&
+                     decoded.state.frame_offset_x == 0 &&
+                     decoded.state.frame_offset_y == 0,
+                 "negative frame offsets must be sanitized to 0");
+
+    const std::string huge_offsets =
+        R"({"type":"remote_app","version":1,"action":"window_state","slot":0,"state":{"active":true,"slot":0,"window_id":21845,"width":800,"height":600,"has_popup":true,"frame_offset_x":999999,"frame_offset_y":18446744073709551615}})";
+    ok &= Expect(crossdesk::DecodeRemoteAppMessage(huge_offsets, &decoded) &&
+                     decoded.state.has_popup &&
+                     decoded.state.frame_offset_x == crossdesk::kMaxRemoteAppDimension &&
+                     decoded.state.frame_offset_y == crossdesk::kMaxRemoteAppDimension,
+                 "oversized frame offsets must be clamped to kMaxRemoteAppDimension");
+
+    // Malformed types for optional popup fields must default safely without dropping state.
+    for (const auto& bad_popup : std::vector<std::string>{
+             R"(,"has_popup":null,"frame_offset_x":null,"frame_offset_y":null)",
+             R"(,"has_popup":"true","frame_offset_x":"12","frame_offset_y":[1])",
+             R"(,"has_popup":1,"frame_offset_x":true,"frame_offset_y":3.5)",
+             R"(,"has_popup":{},"frame_offset_x":{},"frame_offset_y":"-5")"}) {
+      const std::string msg =
+          R"({"type":"remote_app","version":1,"action":"window_state","slot":0,"state":{"active":true,"slot":0,"window_id":21845,"width":800,"height":600)" +
+          bad_popup + "}}";
+      decoded.state.has_popup = true;
+      decoded.state.frame_offset_x = 77;
+      decoded.state.frame_offset_y = 88;
+      ok &= Expect(crossdesk::DecodeRemoteAppMessage(msg, &decoded) &&
+                       !decoded.state.has_popup &&
+                       decoded.state.frame_offset_x == 0 &&
+                       decoded.state.frame_offset_y == 0,
+                   "malformed optional popup fields must default safely to false/0/0");
+    }
+
+    // Closed state clears popup fields on decode.
+    const std::string closed_popup =
+        R"({"type":"remote_app","version":1,"action":"window_state","slot":0,"state":{"active":false,"slot":0,"window_id":21845,"closed":true,"has_popup":true,"frame_offset_x":50,"frame_offset_y":30}})";
+    ok &= Expect(crossdesk::DecodeRemoteAppMessage(closed_popup, &decoded) &&
+                     decoded.state.closed && !decoded.state.has_popup &&
+                     decoded.state.frame_offset_x == 0 &&
+                     decoded.state.frame_offset_y == 0,
+                 "closed window_state must sanitize popup fields to false/0/0");
+
+    // Out-of-range C++ offsets must not pass ValidateRemoteAppState / EncodeRemoteAppMessage.
+    crossdesk::RemoteAppState invalid_neg = normal_st;
+    invalid_neg.frame_offset_x = -1;
+    crossdesk::RemoteAppState invalid_big = normal_st;
+    invalid_big.frame_offset_y = crossdesk::kMaxRemoteAppDimension + 1;
+    ok &= Expect(!crossdesk::ValidateRemoteAppState(invalid_neg) &&
+                     crossdesk::EncodeRemoteAppMessage(
+                         crossdesk::MakeWindowStateEvent(invalid_neg, 13))
+                         .empty() &&
+                     !crossdesk::ValidateRemoteAppState(invalid_big) &&
+                     crossdesk::EncodeRemoteAppMessage(
+                         crossdesk::MakeWindowStateEvent(invalid_big, 14))
+                         .empty(),
+                 "out-of-range C++ frame offsets must fail validation and encoding");
+  }
   return ok ? 0 : 1;
 }
