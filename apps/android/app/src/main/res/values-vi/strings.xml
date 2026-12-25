@@ -925,4 +925,29 @@
     <string name="text_ede87568ecb91e19" formatted="false">"Mặc định bật chế độ chơi game"</string>
     <string name="text_ce9ef64fb5ad927c" formatted="false">"Chế độ điều khiển mặc định"</string>
     <string name="text_fc78d239ce514101" formatted="false">"Chế độ hình ảnh mặc định"</string>
+    <string name="text_159e67f385162842" formatted="false">"{0} thiết bị sẵn sàng kết nối"</string>
+    <string name="text_5f1d7995981c2a47" formatted="false">"Kết nối trực tiếp tới {0}"</string>
+    <string name="text_90a18e629e637a0d" formatted="false">"Làm mới thiết bị LAN"</string>
+    <string name="text_db772f02223e5eed" formatted="false">"Đã ngắt kết nối bàn phím/chuột ngoài, đã khôi phục bố cục chạm ban đầu"</string>
+    <string name="text_79fa235e7576deee" formatted="false">"Chế độ máy trạm · Đã kết nối bàn phím ngoài, đã tự ẩn chuột ảo"</string>
+    <string name="text_60e2297c8e22a0e7" formatted="false">"Chế độ máy trạm · Đã kết nối bàn phím và chuột ngoài, đã tự ẩn chuột ảo"</string>
+    <string name="text_773ac31044e9aac7" formatted="false">"Chế độ máy trạm · Đã kết nối chuột ngoài, đã tự ẩn chuột ảo"</string>
+    <string name="text_d365478b14b6518c" formatted="false">"Máy chủ LAN"</string>
+    <string name="text_d1ee4560294e8cfc" formatted="false">"Thiết bị LAN"</string>
+    <string name="text_51e03e05e8885f28" formatted="false">"Đã tìm thấy {0} · Đang quét…"</string>
+    <string name="text_2782649c0f66d282" formatted="false">"Đã kết nối bàn phím ngoài; đã tự chuyển sang chế độ con trỏ và ẩn chuột ảo"</string>
+    <string name="text_c9bda807e5466b3a" formatted="false">"Đã kết nối bàn phím và chuột ngoài; đã tự chuyển sang chế độ con trỏ và ẩn chuột ảo"</string>
+    <string name="text_ea9e68887b1f855f" formatted="false">"Đã kết nối chuột ngoài; đã tự chuyển sang chế độ con trỏ và ẩn chuột ảo"</string>
+    <string name="text_ed904692ef028a25" formatted="false">"Đã kết nối tay cầm chơi game"</string>
+    <string name="text_7f12d3aec0dafd8d" formatted="false">"Đã kết nối tay cầm chơi game; đã bật trạng thái tay cầm trong Trung tâm điều khiển"</string>
+    <string name="text_b648a3910030d5f8" formatted="false">"Đã kết nối tay cầm: {0}"</string>
+    <string name="text_d469bf0c818b07fb" formatted="false">"Đã kết nối tay cầm: {0}; đã bật trạng thái nhanh trong Trung tâm điều khiển"</string>
+    <string name="text_59cbc4b4c8694b8b" formatted="false">"Dịch con trỏ tránh che ngón tay"</string>
+    <string name="text_6aa5f98df91bf25c" formatted="false">"Không tìm thấy máy tính cùng mạng LAN"</string>
+    <string name="text_99f59beabf8d65a6" formatted="false">"Đang tìm thiết bị cùng mạng LAN…"</string>
+    <string name="text_9d198d5c641917b3" formatted="false">"Đã ngắt kết nối tay cầm chơi game"</string>
+    <string name="text_4e5e6cc0aa0b8224" formatted="false">"Đã ngắt kết nối tay cầm: {0}"</string>
+    <string name="text_0cf8e5bdc03e61a4" formatted="false">"Kính lúp chạm chính xác"</string>
+    <string name="text_c487fb5279a648f2" formatted="false">"Dịch con trỏ lên trên đầu ngón tay 16dp ở chế độ chạm để tránh che các nút nhỏ"</string>
+    <string name="text_fe7526a2a44423fe" formatted="false">"Hiển thị kính ngắm phóng đại phía trên ngón tay khi nhấn giữ hoặc kéo tinh chỉnh ở chế độ chạm"</string>
 </resources>

@@ -36,7 +36,7 @@ inline constexpr uint64_t kMaxDeltaPatchSize = 2ULL * 1024 * 1024 * 1024;
 inline constexpr uint32_t kMaxOpChunkSize = 64u * 1024u * 1024u;
 
 enum class DeltaError {
-  None = 0,
+  Ok = 0,
   InvalidArgs,
   IoError,
   InvalidMagic,
@@ -69,7 +69,7 @@ struct DeltaSpec {
 
 struct DeltaResult {
   bool ok = false;
-  DeltaError error = DeltaError::None;
+  DeltaError error = DeltaError::Ok;
   std::string message;
   uint64_t bytes_copied = 0;
   uint64_t bytes_inserted = 0;

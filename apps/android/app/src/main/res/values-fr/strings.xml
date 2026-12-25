@@ -925,4 +925,29 @@
     <string name="text_ede87568ecb91e19" formatted="false">"Activer le mode jeu par défaut"</string>
     <string name="text_ce9ef64fb5ad927c" formatted="false">"Mode de contrôle par défaut"</string>
     <string name="text_fc78d239ce514101" formatted="false">"Mode vidéo par défaut"</string>
+    <string name="text_159e67f385162842" formatted="false">"{0} prêt(s) à la connexion"</string>
+    <string name="text_5f1d7995981c2a47" formatted="false">"Connexion directe à {0}"</string>
+    <string name="text_90a18e629e637a0d" formatted="false">"Actualiser les appareils LAN"</string>
+    <string name="text_db772f02223e5eed" formatted="false">"Clavier/souris externe déconnecté ; disposition tactile d’origine restaurée"</string>
+    <string name="text_79fa235e7576deee" formatted="false">"Mode station de travail · Clavier externe connecté, souris virtuelle masquée"</string>
+    <string name="text_60e2297c8e22a0e7" formatted="false">"Mode station de travail · Clavier et souris externes connectés, souris virtuelle masquée"</string>
+    <string name="text_773ac31044e9aac7" formatted="false">"Mode station de travail · Souris externe connectée, souris virtuelle masquée"</string>
+    <string name="text_d365478b14b6518c" formatted="false">"Hôte LAN"</string>
+    <string name="text_d1ee4560294e8cfc" formatted="false">"Appareils LAN"</string>
+    <string name="text_51e03e05e8885f28" formatted="false">"{0} détecté(s) · Analyse…"</string>
+    <string name="text_2782649c0f66d282" formatted="false">"Clavier externe connecté ; passage en mode pointeur et masquage de la souris virtuelle"</string>
+    <string name="text_c9bda807e5466b3a" formatted="false">"Clavier et souris externes connectés ; passage en mode pointeur et masquage de la souris virtuelle"</string>
+    <string name="text_ea9e68887b1f855f" formatted="false">"Souris externe connectée ; passage en mode pointeur et masquage de la souris virtuelle"</string>
+    <string name="text_ed904692ef028a25" formatted="false">"Manette connectée"</string>
+    <string name="text_7f12d3aec0dafd8d" formatted="false">"Manette connectée ; statut rapide activé dans le centre de contrôle"</string>
+    <string name="text_b648a3910030d5f8" formatted="false">"Manette connectée : {0}"</string>
+    <string name="text_d469bf0c818b07fb" formatted="false">"Manette connectée : {0} ; statut rapide activé dans le centre de contrôle"</string>
+    <string name="text_59cbc4b4c8694b8b" formatted="false">"Décalage anti-masquage du pointeur"</string>
+    <string name="text_6aa5f98df91bf25c" formatted="false">"Aucun poste de bureau détecté sur ce réseau local"</string>
+    <string name="text_99f59beabf8d65a6" formatted="false">"Recherche d’appareils sur le réseau local…"</string>
+    <string name="text_9d198d5c641917b3" formatted="false">"Manette déconnectée"</string>
+    <string name="text_4e5e6cc0aa0b8224" formatted="false">"Manette déconnectée : {0}"</string>
+    <string name="text_0cf8e5bdc03e61a4" formatted="false">"Loupe tactile de précision"</string>
+    <string name="text_c487fb5279a648f2" formatted="false">"Décale le pointeur de 16dp au-dessus du doigt en mode tactile pour ne pas masquer les petits boutons"</string>
+    <string name="text_fe7526a2a44423fe" formatted="false">"Affiche un réticule grossissant au-dessus du doigt lors d’un appui long ou d’un glissement précis en mode tactile"</string>
 </resources>

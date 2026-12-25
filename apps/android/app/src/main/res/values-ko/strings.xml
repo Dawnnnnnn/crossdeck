@@ -925,4 +925,29 @@
     <string name="text_ede87568ecb91e19" formatted="false">"기본으로 게임 모드 켜기"</string>
     <string name="text_ce9ef64fb5ad927c" formatted="false">"기본 제어 모드"</string>
     <string name="text_fc78d239ce514101" formatted="false">"기본 화면 모드"</string>
+    <string name="text_159e67f385162842" formatted="false">"{0}대 바로 연결 가능"</string>
+    <string name="text_5f1d7995981c2a47" formatted="false">"{0}에 원탭 직접 연결"</string>
+    <string name="text_90a18e629e637a0d" formatted="false">"LAN 기기 새로고침"</string>
+    <string name="text_db772f02223e5eed" formatted="false">"외부 키보드/마우스 연결이 해제되어 기존 터치 레이아웃을 복원했습니다"</string>
+    <string name="text_79fa235e7576deee" formatted="false">"워크스테이션 모드 · 외부 키보드 연결됨, 가상 마우스 자동 숨김"</string>
+    <string name="text_60e2297c8e22a0e7" formatted="false">"워크스테이션 모드 · 외부 키보드 및 마우스 연결됨, 가상 마우스 자동 숨김"</string>
+    <string name="text_773ac31044e9aac7" formatted="false">"워크스테이션 모드 · 외부 마우스 연결됨, 가상 마우스 자동 숨김"</string>
+    <string name="text_d365478b14b6518c" formatted="false">"LAN 호스트"</string>
+    <string name="text_d1ee4560294e8cfc" formatted="false">"LAN 기기"</string>
+    <string name="text_51e03e05e8885f28" formatted="false">"{0}대 발견 · 검색 중…"</string>
+    <string name="text_2782649c0f66d282" formatted="false">"외부 키보드가 연결되어 포인터 모드로 전환하고 가상 마우스를 숨겼습니다"</string>
+    <string name="text_c9bda807e5466b3a" formatted="false">"외부 키보드와 마우스가 연결되어 포인터 모드로 전환하고 가상 마우스를 숨겼습니다"</string>
+    <string name="text_ea9e68887b1f855f" formatted="false">"외부 마우스가 연결되어 포인터 모드로 전환하고 가상 마우스를 숨겼습니다"</string>
+    <string name="text_ed904692ef028a25" formatted="false">"게임패드가 연결되었습니다"</string>
+    <string name="text_7f12d3aec0dafd8d" formatted="false">"게임패드가 연결되어 제어 센터에 컨트롤러 상태를 표시했습니다"</string>
+    <string name="text_b648a3910030d5f8" formatted="false">"게임패드 연결됨: {0}"</string>
+    <string name="text_d469bf0c818b07fb" formatted="false">"게임패드 연결됨: {0} (제어 센터에 빠른 상태 표시)"</string>
+    <string name="text_59cbc4b4c8694b8b" formatted="false">"포인터 손가락 가림 방지 오프셋"</string>
+    <string name="text_6aa5f98df91bf25c" formatted="false">"같은 네트워크에서 데스크톱 호스트를 찾지 못했습니다"</string>
+    <string name="text_99f59beabf8d65a6" formatted="false">"LAN 기기 검색 중…"</string>
+    <string name="text_9d198d5c641917b3" formatted="false">"게임패드 연결이 해제되었습니다"</string>
+    <string name="text_4e5e6cc0aa0b8224" formatted="false">"게임패드 연결 해제됨: {0}"</string>
+    <string name="text_0cf8e5bdc03e61a4" formatted="false">"정밀 터치 돋보기"</string>
+    <string name="text_c487fb5279a648f2" formatted="false">"터치 모드에서 포인터를 손가락 끝보다 16dp 위로 올려 작은 버튼이 가려지지 않게 합니다"</string>
+    <string name="text_fe7526a2a44423fe" formatted="false">"터치 모드에서 길게 누르거나 정밀 드래그할 때 손가락 위에 확대 조준경을 표시합니다"</string>
 </resources>

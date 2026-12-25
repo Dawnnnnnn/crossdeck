@@ -931,6 +931,31 @@ final class LocalizationKeys {
         IDS.put("默认开启游戏模式", R.string.text_ede87568ecb91e19);
         IDS.put("默认操控模式", R.string.text_ce9ef64fb5ad927c);
         IDS.put("默认画面模式", R.string.text_fc78d239ce514101);
+        IDS.put("{0} 台可直连", R.string.text_159e67f385162842);
+        IDS.put("一键直连 {0}", R.string.text_5f1d7995981c2a47);
+        IDS.put("刷新局域网设备", R.string.text_90a18e629e637a0d);
+        IDS.put("外接键鼠已断开，已恢复原触控布局", R.string.text_db772f02223e5eed);
+        IDS.put("外设工作站模式 · 已接入外接键盘，虚拟鼠标已自动隐藏", R.string.text_79fa235e7576deee);
+        IDS.put("外设工作站模式 · 已接入外接键鼠，虚拟鼠标已自动隐藏", R.string.text_60e2297c8e22a0e7);
+        IDS.put("外设工作站模式 · 已接入外接鼠标，虚拟鼠标已自动隐藏", R.string.text_773ac31044e9aac7);
+        IDS.put("局域网主机", R.string.text_d365478b14b6518c);
+        IDS.put("局域网设备", R.string.text_d1ee4560294e8cfc);
+        IDS.put("已发现 {0} 台 · 扫描中…", R.string.text_51e03e05e8885f28);
+        IDS.put("已连接外接键盘，已自动切换指针模式并隐藏虚拟鼠标", R.string.text_2782649c0f66d282);
+        IDS.put("已连接外接键鼠，已自动切换指针模式并隐藏虚拟鼠标", R.string.text_c9bda807e5466b3a);
+        IDS.put("已连接外接鼠标，已自动切换指针模式并隐藏虚拟鼠标", R.string.text_ea9e68887b1f855f);
+        IDS.put("已连接游戏手柄", R.string.text_ed904692ef028a25);
+        IDS.put("已连接游戏手柄，已在控制中心启用手柄状态", R.string.text_7f12d3aec0dafd8d);
+        IDS.put("已连接游戏手柄：{0}", R.string.text_b648a3910030d5f8);
+        IDS.put("已连接游戏手柄：{0}，已在控制中心启用手柄状态", R.string.text_d469bf0c818b07fb);
+        IDS.put("指针防遮挡偏移", R.string.text_59cbc4b4c8694b8b);
+        IDS.put("未发现同网段桌面端", R.string.text_6aa5f98df91bf25c);
+        IDS.put("正在发现同网段设备…", R.string.text_99f59beabf8d65a6);
+        IDS.put("游戏手柄已断开", R.string.text_9d198d5c641917b3);
+        IDS.put("游戏手柄已断开：{0}", R.string.text_4e5e6cc0aa0b8224);
+        IDS.put("精准触控放大镜", R.string.text_0cf8e5bdc03e61a4);
+        IDS.put("触控模式下将指针相对指尖上移 16dp，避免手指遮挡小按钮", R.string.text_c487fb5279a648f2);
+        IDS.put("触控模式下长按或拖点时在指尖上方显示放大准星", R.string.text_fe7526a2a44423fe);
     }
     private LocalizationKeys() {}
 }

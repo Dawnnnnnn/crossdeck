@@ -925,4 +925,29 @@
     <string name="text_ede87568ecb91e19" formatted="false">"Включать игровой режим по умолчанию"</string>
     <string name="text_ce9ef64fb5ad927c" formatted="false">"Режим управления по умолчанию"</string>
     <string name="text_fc78d239ce514101" formatted="false">"Режим видео по умолчанию"</string>
+    <string name="text_159e67f385162842" formatted="false">"Доступно устройств: {0}"</string>
+    <string name="text_5f1d7995981c2a47" formatted="false">"Подключиться напрямую к {0}"</string>
+    <string name="text_90a18e629e637a0d" formatted="false">"Обновить устройства в ЛВС"</string>
+    <string name="text_db772f02223e5eed" formatted="false">"Внешняя клавиатура/мышь отключена; прежняя сенсорная раскладка восстановлена"</string>
+    <string name="text_79fa235e7576deee" formatted="false">"Режим рабочей станции · Подключена внешняя клавиатура, виртуальная мышь скрыта"</string>
+    <string name="text_60e2297c8e22a0e7" formatted="false">"Режим рабочей станции · Подключены внешние клавиатура и мышь, виртуальная мышь скрыта"</string>
+    <string name="text_773ac31044e9aac7" formatted="false">"Режим рабочей станции · Подключена внешняя мышь, виртуальная мышь скрыта"</string>
+    <string name="text_d365478b14b6518c" formatted="false">"Узел ЛВС"</string>
+    <string name="text_d1ee4560294e8cfc" formatted="false">"Устройства в ЛВС"</string>
+    <string name="text_51e03e05e8885f28" formatted="false">"Найдено: {0} · Поиск…"</string>
+    <string name="text_2782649c0f66d282" formatted="false">"Подключена внешняя клавиатура: включён режим курсора, виртуальная мышь скрыта"</string>
+    <string name="text_c9bda807e5466b3a" formatted="false">"Подключены внешние клавиатура и мышь: включён режим курсора, виртуальная мышь скрыта"</string>
+    <string name="text_ea9e68887b1f855f" formatted="false">"Подключена внешняя мышь: включён режим курсора, виртуальная мышь скрыта"</string>
+    <string name="text_ed904692ef028a25" formatted="false">"Геймпад подключён"</string>
+    <string name="text_7f12d3aec0dafd8d" formatted="false">"Геймпад подключён; статус контроллера отображён в центре управления"</string>
+    <string name="text_b648a3910030d5f8" formatted="false">"Подключён геймпад: {0}"</string>
+    <string name="text_d469bf0c818b07fb" formatted="false">"Подключён геймпад: {0}; статус отображён в центре управления"</string>
+    <string name="text_59cbc4b4c8694b8b" formatted="false">"Смещение курсора от пальца"</string>
+    <string name="text_6aa5f98df91bf25c" formatted="false">"Настольные хосты в этой сети не найдены"</string>
+    <string name="text_99f59beabf8d65a6" formatted="false">"Поиск устройств в локальной сети…"</string>
+    <string name="text_9d198d5c641917b3" formatted="false">"Геймпад отключён"</string>
+    <string name="text_4e5e6cc0aa0b8224" formatted="false">"Геймпад отключён: {0}"</string>
+    <string name="text_0cf8e5bdc03e61a4" formatted="false">"Лупа точного касания"</string>
+    <string name="text_c487fb5279a648f2" formatted="false">"Смещает курсор на 16dp выше пальца в сенсорном режиме, чтобы не закрывать мелкие кнопки"</string>
+    <string name="text_fe7526a2a44423fe" formatted="false">"Показывает увеличенное перекрестие над пальцем при долгом нажатии или точном перетаскивании"</string>
 </resources>

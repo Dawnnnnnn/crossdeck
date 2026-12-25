@@ -1318,7 +1318,7 @@ component StreamTitlebar inherits Rectangle {
                     }
                 }
                 pill-touch := TouchArea {
-                    mouse-cursor: pointer;
+                    mouse-cursor: MouseCursor.pointer;
                     clicked => {
                         if s-idx >= 0 && s-idx < root.active-session-ids.length {
                             root.switch-active-session(root.active-session-ids[s-idx]);
@@ -4908,7 +4908,7 @@ export component StreamWindow inherits Window {
                             clicked => { row.choose(); }
                         }
                     }
-                    SurfaceSeparator { width: parent.width; height: 1px; outline-color: UiSurface.separator; }
+                    SurfaceSeparator { height: 1px; outline-color: UiSurface.separator; }
                     mini-shortcut-row := Rectangle {
                         height: 29px;
                         border-radius: UiRadius.control;
@@ -5128,22 +5128,25 @@ export component StreamWindow inherits Window {
                             root.toggle-fullscreen();
                         }
                     }
-                    if root.active-session-labels.length > 1: SurfaceSeparator {
-                        width: parent.width; height: 1px; outline-color: UiSurface.separator;
-                    }
-                    if root.active-session-labels.length > 1: Text {
-                        text: root.text-switch-session;
-                        font-size: 10.5px; font-weight: 600;
-                        color: UiTheme.secondary-text(#5c626c);
-                    }
-                    for s-label[s-idx] in root.active-session-labels: MoreMenuRow {
-                        icon: s-idx == root.active-session-current ? FontAwesomeIcons.check : FontAwesomeIcons.display;
-                        label: s-label;
-                        accent: s-idx == root.active-session-current;
-                        clicked => {
-                            root.display-menu-open = false;
-                            if s-idx >= 0 && s-idx < root.active-session-ids.length {
-                                root.switch-active-session(root.active-session-ids[s-idx]);
+                    if root.active-session-labels.length > 1: VerticalLayout {
+                        spacing: 2px;
+                        SurfaceSeparator {
+                            height: 1px; outline-color: UiSurface.separator;
+                        }
+                        Text {
+                            text: root.text-switch-session;
+                            font-size: 10.5px; font-weight: 600;
+                            color: UiTheme.secondary-text(#5c626c);
+                        }
+                        for s-label[s-idx] in root.active-session-labels: MoreMenuRow {
+                            icon: s-idx == root.active-session-current ? FontAwesomeIcons.check : FontAwesomeIcons.display;
+                            label: s-label;
+                            accent: s-idx == root.active-session-current;
+                            clicked => {
+                                root.display-menu-open = false;
+                                if s-idx >= 0 && s-idx < root.active-session-ids.length {
+                                    root.switch-active-session(root.active-session-ids[s-idx]);
+                                }
                             }
                         }
                     }
@@ -5613,7 +5616,7 @@ export component StreamWindow inherits Window {
                                     }
                                 }
                                 SettingsButton {
-                                    width: parent.width; height: 28px;
+                                    height: 28px;
                                     text: (root.mini-window-active ? root.text-exit-mini-window : root.text-mini-window)
                                         + (root.mini-window-shortcut-label == "" ? "" : " (" + root.mini-window-shortcut-label + ")");
                                     text-size: 11px;
@@ -7017,7 +7020,7 @@ export component StreamWindow inherits Window {
                 border-width: 1px;
                 border-color: #ffffff28;
                 mini-top-bar-touch := TouchArea {
-                    mouse-cursor: default;
+                    mouse-cursor: MouseCursor.default;
                     scroll-event(event) => { accept }
                 }
                 HorizontalLayout {
@@ -7026,6 +7029,7 @@ export component StreamWindow inherits Window {
                     Rectangle {
                         horizontal-stretch: 1;
                         min-width: 48px;
+                        preferred-width: 0px;
                         background: transparent;
                         Text {
                             width: parent.width; height: parent.height;
@@ -7086,7 +7090,7 @@ export component StreamWindow inherits Window {
                             }
                         }
                         TouchArea {
-                            mouse-cursor: pointer;
+                            mouse-cursor: MouseCursor.pointer;
                             pointer-event(event) => {
                                 if event.button == PointerEventButton.left {
                                     if event.kind == PointerEventKind.down {
@@ -7151,7 +7155,7 @@ export component StreamWindow inherits Window {
                 outline-color: UiSurface.focus;
                 border-radius: UiRadius.surface;
                 z: 14;
-                TouchArea { mouse-cursor: default; scroll-event(event) => { accept } }
+                TouchArea { mouse-cursor: MouseCursor.default; scroll-event(event) => { accept } }
                 conflict-layout := VerticalLayout {
                     x: 12px; y: 10px; width: parent.width - 24px; spacing: 8px;
                     HorizontalLayout {

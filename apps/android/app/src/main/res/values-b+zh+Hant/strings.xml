@@ -925,4 +925,29 @@
     <string name="text_ede87568ecb91e19" formatted="false">"預設開啟遊戲模式"</string>
     <string name="text_ce9ef64fb5ad927c" formatted="false">"預設操控模式"</string>
     <string name="text_fc78d239ce514101" formatted="false">"預設畫面模式"</string>
+    <string name="text_159e67f385162842" formatted="false">"{0} 台可直連"</string>
+    <string name="text_5f1d7995981c2a47" formatted="false">"一鍵直連 {0}"</string>
+    <string name="text_90a18e629e637a0d" formatted="false">"重新整理區域網路裝置"</string>
+    <string name="text_db772f02223e5eed" formatted="false">"外接鍵鼠已中斷連線，已恢復原本觸控版面"</string>
+    <string name="text_79fa235e7576deee" formatted="false">"外設工作站模式 · 已連接外接鍵盤，虛擬滑鼠已自動隱藏"</string>
+    <string name="text_60e2297c8e22a0e7" formatted="false">"外設工作站模式 · 已連接外接鍵鼠，虛擬滑鼠已自動隱藏"</string>
+    <string name="text_773ac31044e9aac7" formatted="false">"外設工作站模式 · 已連接外接滑鼠，虛擬滑鼠已自動隱藏"</string>
+    <string name="text_d365478b14b6518c" formatted="false">"區域網路主機"</string>
+    <string name="text_d1ee4560294e8cfc" formatted="false">"區域網路裝置"</string>
+    <string name="text_51e03e05e8885f28" formatted="false">"已發現 {0} 台 · 掃描中…"</string>
+    <string name="text_2782649c0f66d282" formatted="false">"已連接外接鍵盤，已自動切換指標模式並隱藏虛擬滑鼠"</string>
+    <string name="text_c9bda807e5466b3a" formatted="false">"已連接外接鍵鼠，已自動切換指標模式並隱藏虛擬滑鼠"</string>
+    <string name="text_ea9e68887b1f855f" formatted="false">"已連接外接滑鼠，已自動切換指標模式並隱藏虛擬滑鼠"</string>
+    <string name="text_ed904692ef028a25" formatted="false">"已連接遊戲手把"</string>
+    <string name="text_7f12d3aec0dafd8d" formatted="false">"已連接遊戲手把，已在控制中心啟用手把狀態"</string>
+    <string name="text_b648a3910030d5f8" formatted="false">"已連接遊戲手把：{0}"</string>
+    <string name="text_d469bf0c818b07fb" formatted="false">"已連接遊戲手把：{0}，已在控制中心啟用手把狀態"</string>
+    <string name="text_59cbc4b4c8694b8b" formatted="false">"指標防遮擋偏移"</string>
+    <string name="text_6aa5f98df91bf25c" formatted="false">"未發現同網段桌面端"</string>
+    <string name="text_99f59beabf8d65a6" formatted="false">"正在探索同網段裝置…"</string>
+    <string name="text_9d198d5c641917b3" formatted="false">"遊戲手把已中斷連線"</string>
+    <string name="text_4e5e6cc0aa0b8224" formatted="false">"遊戲手把已中斷連線：{0}"</string>
+    <string name="text_0cf8e5bdc03e61a4" formatted="false">"精準觸控放大鏡"</string>
+    <string name="text_c487fb5279a648f2" formatted="false">"觸控模式下將指標相對於指尖上移 16dp，避免手指遮擋小按鈕"</string>
+    <string name="text_fe7526a2a44423fe" formatted="false">"觸控模式下長按或拖點時在指尖上方顯示放大準星"</string>
 </resources>

@@ -431,6 +431,13 @@ int SessionDeviceManager::InitializeScreenCapturer() {
         owner_.host_capture_tick_ = SDL_GetTicks();
         from_secure_desktop =
             ScreenCapturerWin::CurrentFrameIsFromSecureDesktop();
+        std::vector<CaptureDirtyRect> raw_dirty_rects;
+        bool has_dirty_rects = false;
+        if (!from_secure_desktop) {
+          if (auto* windows = dynamic_cast<ScreenCapturerWin*>(screen_capturer_)) {
+            has_dirty_rects = windows->ConsumeLatestDirtyRects(raw_dirty_rects);
+          }
+        }
 #endif
         const uint64_t capture_generation =
             RecordCaptureCadence(now_time, fps, from_secure_desktop);
@@ -441,6 +448,10 @@ int SessionDeviceManager::InitializeScreenCapturer() {
                                     stream_id != last_video_frame_stream_id_;
         if (!ShouldSendCapturedFrame(now_time, fps) &&
             !capture_restart_pending_ && !source_changed) {
+#ifdef _WIN32
+          dirty_rect_accumulator_.RecordDroppedFrame(
+              raw_dirty_rects, has_dirty_rects, width, height, stream_id);
+#endif
           std::lock_guard<std::mutex> lock(capture_metrics_mutex_);
           if (capture_generation == capture_metrics_generation_)
             ++capture_rate_drops_;
@@ -450,7 +461,11 @@ int SessionDeviceManager::InitializeScreenCapturer() {
 #ifdef _WIN32
         // Backend progress, including the isolated-frame acknowledgement,
         // must continue while we withhold transitional desktop frames.
-        if (!from_secure_desktop && owner_.DeferDisplayPublication()) return;
+        if (!from_secure_desktop && owner_.DeferDisplayPublication()) {
+          dirty_rect_accumulator_.RecordDroppedFrame(
+              raw_dirty_rects, has_dirty_rects, width, height, stream_id);
+          return;
+        }
 #endif
 
         if (stream_id.empty()) {
@@ -470,7 +485,12 @@ int SessionDeviceManager::InitializeScreenCapturer() {
         const int slot = owner_.selected_display_.load();
         if (stream_id != MakeDisplayStreamId(slot)) return;
         const auto connected_remote_ids = DisplayViewers(slot);
-        if (connected_remote_ids.empty()) return;
+        if (connected_remote_ids.empty()) {
+#ifdef _WIN32
+          dirty_rect_accumulator_.Reset();
+#endif
+          return;
+        }
         const bool request_keyframe = capture_restart_pending_.exchange(false) || source_changed;
         last_frame_from_secure_desktop_ = from_secure_desktop;
 
@@ -486,6 +506,25 @@ int SessionDeviceManager::InitializeScreenCapturer() {
 #ifdef _WIN32
         std::optional<MiniRtcVideoFrame> web_frame;
         bool web_frame_ready = false;
+        std::vector<CaptureDirtyRect> merged_dirty_rects;
+        const bool apply_dirty_rects = dirty_rect_accumulator_.ConsumeForSend(
+            raw_dirty_rects, has_dirty_rects,
+            request_keyframe || from_secure_desktop, width, height, stream_id,
+            merged_dirty_rects);
+        std::array<MiniRtcDirtyRect, DirtyRectAccumulator::kMaxOutputRects>
+            minirtc_dirty_rects{};
+        size_t minirtc_dirty_rect_count = 0;
+        if (apply_dirty_rects) {
+          minirtc_dirty_rect_count = (std::min)(
+              merged_dirty_rects.size(), minirtc_dirty_rects.size());
+          for (size_t i = 0; i < minirtc_dirty_rect_count; ++i) {
+            minirtc_dirty_rects[i] = MiniRtcDirtyRect{
+                merged_dirty_rects[i].left, merged_dirty_rects[i].top,
+                merged_dirty_rects[i].right, merged_dirty_rects[i].bottom};
+          }
+        }
+        std::vector<MiniRtcPeerPtr*> dirty_rect_peers_applied;
+        bool sent_any_frame = false;
 #endif
         for (const std::string &remote_id : connected_remote_ids) {
           if (owner_.UsesHostMirror(remote_id)) continue;
@@ -514,9 +553,21 @@ int SessionDeviceManager::InitializeScreenCapturer() {
                       MiniRtcRequestVideoKeyFrame(peer, stream_id.c_str());
                     if (!send_frame) return 0;
 #ifdef _WIN32
+                    sent_any_frame = true;
                     if (request_keyframe)
                       LOG_DEBUG("Forwarding desktop keyframe request with {} {}x{}",
                                 stream_id, width, height);
+                    if (std::find(dirty_rect_peers_applied.begin(),
+                                  dirty_rect_peers_applied.end(),
+                                  peer) == dirty_rect_peers_applied.end()) {
+                      dirty_rect_peers_applied.push_back(peer);
+                      const bool use_roi =
+                          minirtc_dirty_rect_count > 0 && output == &frame;
+                      MiniRtcSetNextVideoDirtyRects(
+                          peer, stream_id.c_str(),
+                          use_roi ? minirtc_dirty_rects.data() : nullptr,
+                          use_roi ? minirtc_dirty_rect_count : 0);
+                    }
 #endif
                     output->captured_timestamp = MiniRtcGetSystemTimeMicros(peer);
                     return PeerSendVideoFrameToPeer(peer, output, stream_id.c_str(),
@@ -524,6 +575,12 @@ int SessionDeviceManager::InitializeScreenCapturer() {
                   }) != 0)
             ++send_errors;
         }
+#ifdef _WIN32
+        if (!sent_any_frame) {
+          dirty_rect_accumulator_.RecordDroppedFrame(
+              merged_dirty_rects, apply_dirty_rects, width, height, stream_id);
+        }
+#endif
         const auto send_us =
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - send_started)

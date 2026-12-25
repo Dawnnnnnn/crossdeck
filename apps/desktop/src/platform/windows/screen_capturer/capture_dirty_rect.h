@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace crossdesk {
@@ -181,6 +182,125 @@ inline void NormalizeAndMergeDirtyRects(
             });
   out = std::move(clipped);
 }
+
+// Accumulates dirty rectangles across rate-dropped capture frames so that when
+// a frame is submitted for encoding (e.g., 144Hz display capped to 60fps), the
+// encoder receives the normalized union of all regions changed since the prior
+// encoded frame. Not internally locked; callers serialize under their delivery
+// mutex.
+class DirtyRectAccumulator {
+ public:
+  static constexpr size_t kMaxPendingRawRects = 64;
+  static constexpr size_t kMaxOutputRects = 32;
+  static constexpr int64_t kBypassCoveragePercent = 75;
+
+  void Reset() {
+    pending_.clear();
+    width_ = 0;
+    height_ = 0;
+    stream_id_.clear();
+    unknown_change_ = false;
+  }
+
+  void RecordDroppedFrame(const std::vector<CaptureDirtyRect>& frame_rects,
+                          bool has_dirty_rects, int32_t width, int32_t height,
+                          const std::string& stream_id) {
+    if (!has_dirty_rects || frame_rects.empty() || width <= 0 || height <= 0 ||
+        stream_id.empty()) {
+      unknown_change_ = true;
+      pending_.clear();
+      return;
+    }
+    if (pending_.empty() && !unknown_change_) {
+      width_ = width;
+      height_ = height;
+      stream_id_ = stream_id;
+    } else if (width_ != width || height_ != height ||
+               stream_id_ != stream_id) {
+      unknown_change_ = true;
+      pending_.clear();
+      width_ = width;
+      height_ = height;
+      stream_id_ = stream_id;
+      return;
+    }
+    if (unknown_change_) return;
+    if (pending_.size() + frame_rects.size() > kMaxPendingRawRects) {
+      std::vector<CaptureDirtyRect> combined;
+      combined.reserve(pending_.size() + frame_rects.size());
+      combined.insert(combined.end(), pending_.begin(), pending_.end());
+      combined.insert(combined.end(), frame_rects.begin(), frame_rects.end());
+      NormalizeAndMergeDirtyRects(combined, width, height, pending_,
+                                  kMaxOutputRects);
+      if (pending_.empty() || pending_.size() > kMaxOutputRects) {
+        unknown_change_ = true;
+        pending_.clear();
+      }
+      return;
+    }
+    pending_.insert(pending_.end(), frame_rects.begin(), frame_rects.end());
+  }
+
+  // Produces a bounded, normalized dirty-rect set for the frame being sent, or
+  // clears `out` and returns false when ROI hints should be bypassed (keyframe,
+  // unknown intermediate frame, empty dirty set, or >= 75% screen coverage).
+  bool ConsumeForSend(const std::vector<CaptureDirtyRect>& frame_rects,
+                      bool has_dirty_rects, bool force_bypass, int32_t width,
+                      int32_t height, const std::string& stream_id,
+                      std::vector<CaptureDirtyRect>& out) {
+    out.clear();
+    const bool geometry_matches =
+        !pending_.empty() && width_ == width && height_ == height &&
+        stream_id_ == stream_id;
+    const bool had_unknown = unknown_change_;
+    std::vector<CaptureDirtyRect> combined;
+    if (geometry_matches && !had_unknown && !force_bypass) {
+      combined.swap(pending_);
+    } else {
+      pending_.clear();
+    }
+    unknown_change_ = false;
+    width_ = width;
+    height_ = height;
+    stream_id_ = stream_id;
+
+    if (force_bypass || had_unknown || !has_dirty_rects ||
+        frame_rects.empty() || width <= 0 || height <= 0 || stream_id.empty()) {
+      return false;
+    }
+    if (combined.empty()) {
+      NormalizeAndMergeDirtyRects(frame_rects, width, height, out,
+                                  kMaxOutputRects);
+    } else {
+      combined.insert(combined.end(), frame_rects.begin(), frame_rects.end());
+      NormalizeAndMergeDirtyRects(combined, width, height, out,
+                                  kMaxOutputRects);
+    }
+    if (out.empty() || out.size() > kMaxOutputRects) {
+      out.clear();
+      return false;
+    }
+    const int64_t frame_area =
+        static_cast<int64_t>(width) * static_cast<int64_t>(height);
+    int64_t dirty_area = 0;
+    for (const auto& r : out) {
+      dirty_area += r.area();
+    }
+    if (frame_area <= 0 ||
+        dirty_area * 100 >= frame_area * kBypassCoveragePercent) {
+      out.clear();
+      return false;
+    }
+    return true;
+  }
+
+ private:
+  std::vector<CaptureDirtyRect> pending_;
+  int32_t width_ = 0;
+  int32_t height_ = 0;
+  std::string stream_id_;
+  bool unknown_change_ = false;
+};
 
 }  // namespace crossdesk
 

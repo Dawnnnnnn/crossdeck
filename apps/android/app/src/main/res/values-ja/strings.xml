@@ -925,4 +925,29 @@
     <string name="text_ede87568ecb91e19" formatted="false">"既定でゲームモードを有効化"</string>
     <string name="text_ce9ef64fb5ad927c" formatted="false">"既定の操作モード"</string>
     <string name="text_fc78d239ce514101" formatted="false">"既定の画質モード"</string>
+    <string name="text_159e67f385162842" formatted="false">"{0} 台に接続可能"</string>
+    <string name="text_5f1d7995981c2a47" formatted="false">"{0} にワンタップ接続"</string>
+    <string name="text_90a18e629e637a0d" formatted="false">"LAN デバイスを再スキャン"</string>
+    <string name="text_db772f02223e5eed" formatted="false">"外付けキーボード／マウスが切断されました。元のタッチ配置に戻しました"</string>
+    <string name="text_79fa235e7576deee" formatted="false">"ワークステーションモード · 外付けキーボード接続中（仮想マウスを自動非表示）"</string>
+    <string name="text_60e2297c8e22a0e7" formatted="false">"ワークステーションモード · 外付けキーボード・マウス接続中（仮想マウスを自動非表示）"</string>
+    <string name="text_773ac31044e9aac7" formatted="false">"ワークステーションモード · 外付けマウス接続中（仮想マウスを自動非表示）"</string>
+    <string name="text_d365478b14b6518c" formatted="false">"LAN ホスト"</string>
+    <string name="text_d1ee4560294e8cfc" formatted="false">"LAN デバイス"</string>
+    <string name="text_51e03e05e8885f28" formatted="false">"{0} 台検出 · スキャン中…"</string>
+    <string name="text_2782649c0f66d282" formatted="false">"外付けキーボードを検出しました。ポインターモードに切り替え、仮想マウスを非表示にしました"</string>
+    <string name="text_c9bda807e5466b3a" formatted="false">"外付けキーボード・マウスを検出しました。ポインターモードに切り替え、仮想マウスを非表示にしました"</string>
+    <string name="text_ea9e68887b1f855f" formatted="false">"外付けマウスを検出しました。ポインターモードに切り替え、仮想マウスを非表示にしました"</string>
+    <string name="text_ed904692ef028a25" formatted="false">"ゲームパッドが接続されました"</string>
+    <string name="text_7f12d3aec0dafd8d" formatted="false">"ゲームパッドが接続されました。コントロールセンターにステータスを表示しています"</string>
+    <string name="text_b648a3910030d5f8" formatted="false">"ゲームパッド接続：{0}"</string>
+    <string name="text_d469bf0c818b07fb" formatted="false">"ゲームパッド接続：{0}（コントロールセンターにステータスを表示）"</string>
+    <string name="text_59cbc4b4c8694b8b" formatted="false">"ポインター指かぶり防止オフセット"</string>
+    <string name="text_6aa5f98df91bf25c" formatted="false">"同じネットワーク上にデスクトップ端末が見つかりません"</string>
+    <string name="text_99f59beabf8d65a6" formatted="false">"LAN デバイスを検出中…"</string>
+    <string name="text_9d198d5c641917b3" formatted="false">"ゲームパッドが切断されました"</string>
+    <string name="text_4e5e6cc0aa0b8224" formatted="false">"ゲームパッド切断：{0}"</string>
+    <string name="text_0cf8e5bdc03e61a4" formatted="false">"精密タッチ拡大鏡"</string>
+    <string name="text_c487fb5279a648f2" formatted="false">"タッチモードで指先より 16dp 上にポインターをずらし、小さなボタンのかぶりを防ぎます"</string>
+    <string name="text_fe7526a2a44423fe" formatted="false">"タッチモードで長押しや精密ドラッグ中に、指先の上へ拡大クロスヘアを表示します"</string>
 </resources>

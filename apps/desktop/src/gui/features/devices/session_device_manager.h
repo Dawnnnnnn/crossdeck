@@ -79,6 +79,7 @@ inline bool AdvanceCapturedFrameDeadline(
 #endif
 
 #ifdef _WIN32
+#include "platform/windows/screen_capturer/capture_dirty_rect.h"
 struct tagMSG;
 #endif
 
@@ -367,6 +368,9 @@ private:
   int service_mouse_x_ = 0, service_mouse_y_ = 0;
 #endif
   std::mutex capture_delivery_mutex_;
+#ifdef _WIN32
+  DirtyRectAccumulator dirty_rect_accumulator_;
+#endif
   std::atomic<bool> capture_restart_pending_{true};
   std::atomic<bool> desired_true_color_444_{false};
   std::atomic<bool> capture_444_supported_{false};

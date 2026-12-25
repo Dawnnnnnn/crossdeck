@@ -755,7 +755,14 @@ bool ScreenCapturerWin::ConsumeLatestDirtyRects(
   if (secure_desktop_capture_active_.load(std::memory_order_acquire)) {
     return false;
   }
-  std::lock_guard<std::mutex> lock(impl_mutex_);
+  // Called synchronously on the capture callback thread while management calls
+  // such as FinishStop() may hold impl_mutex_ and join the capture thread via
+  // impl_->Stop(). Never block on impl_mutex_ here; gracefully skip ROI hints
+  // during transitional backend swaps/teardown.
+  std::unique_lock<std::mutex> lock(impl_mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return false;
+  }
   if (auto* dxgi = dynamic_cast<ScreenCapturerDxgi*>(impl_.get())) {
     return dxgi->ConsumeLatestDirtyRects(out);
   }

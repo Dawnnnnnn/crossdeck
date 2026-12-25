@@ -925,4 +925,29 @@
     <string name="text_ede87568ecb91e19" formatted="false">"Activar modo juego por defecto"</string>
     <string name="text_ce9ef64fb5ad927c" formatted="false">"Modo de control predeterminado"</string>
     <string name="text_fc78d239ce514101" formatted="false">"Modo de video predeterminado"</string>
+    <string name="text_159e67f385162842" formatted="false">"{0} listo(s) para conectar"</string>
+    <string name="text_5f1d7995981c2a47" formatted="false">"Conectar directamente a {0}"</string>
+    <string name="text_90a18e629e637a0d" formatted="false">"Actualizar dispositivos LAN"</string>
+    <string name="text_db772f02223e5eed" formatted="false">"Teclado/ratón externo desconectado; se restauró el diseño táctil anterior"</string>
+    <string name="text_79fa235e7576deee" formatted="false">"Modo estación de trabajo · Teclado externo conectado, ratón virtual oculto"</string>
+    <string name="text_60e2297c8e22a0e7" formatted="false">"Modo estación de trabajo · Teclado y ratón externos conectados, ratón virtual oculto"</string>
+    <string name="text_773ac31044e9aac7" formatted="false">"Modo estación de trabajo · Ratón externo conectado, ratón virtual oculto"</string>
+    <string name="text_d365478b14b6518c" formatted="false">"Equipo LAN"</string>
+    <string name="text_d1ee4560294e8cfc" formatted="false">"Dispositivos LAN"</string>
+    <string name="text_51e03e05e8885f28" formatted="false">"{0} encontrado(s) · Escaneando…"</string>
+    <string name="text_2782649c0f66d282" formatted="false">"Teclado externo conectado; se cambió a modo puntero y se ocultó el ratón virtual"</string>
+    <string name="text_c9bda807e5466b3a" formatted="false">"Teclado y ratón externos conectados; se cambió a modo puntero y se ocultó el ratón virtual"</string>
+    <string name="text_ea9e68887b1f855f" formatted="false">"Ratón externo conectado; se cambió a modo puntero y se ocultó el ratón virtual"</string>
+    <string name="text_ed904692ef028a25" formatted="false">"Mando conectado"</string>
+    <string name="text_7f12d3aec0dafd8d" formatted="false">"Mando conectado; estado rápido habilitado en el centro de control"</string>
+    <string name="text_b648a3910030d5f8" formatted="false">"Mando conectado: {0}"</string>
+    <string name="text_d469bf0c818b07fb" formatted="false">"Mando conectado: {0}; estado rápido habilitado en el centro de control"</string>
+    <string name="text_59cbc4b4c8694b8b" formatted="false">"Desplazamiento del puntero antiocultación"</string>
+    <string name="text_6aa5f98df91bf25c" formatted="false">"No se encontraron equipos de escritorio en esta red local"</string>
+    <string name="text_99f59beabf8d65a6" formatted="false">"Buscando dispositivos en la red local…"</string>
+    <string name="text_9d198d5c641917b3" formatted="false">"Mando desconectado"</string>
+    <string name="text_4e5e6cc0aa0b8224" formatted="false">"Mando desconectado: {0}"</string>
+    <string name="text_0cf8e5bdc03e61a4" formatted="false">"Lupa táctil de precisión"</string>
+    <string name="text_c487fb5279a648f2" formatted="false">"Desplaza el puntero 16dp por encima del dedo en modo táctil para no tapar botones pequeños"</string>
+    <string name="text_fe7526a2a44423fe" formatted="false">"Muestra una mira aumentada sobre el dedo al mantener pulsado o arrastrar con precisión en modo táctil"</string>
 </resources>

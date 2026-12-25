@@ -925,4 +925,29 @@
     <string name="text_ede87568ecb91e19" formatted="false">"Spielmodus standardmäßig aktivieren"</string>
     <string name="text_ce9ef64fb5ad927c" formatted="false">"Standard-Steuerungsmodus"</string>
     <string name="text_fc78d239ce514101" formatted="false">"Standard-Videomodus"</string>
+    <string name="text_159e67f385162842" formatted="false">"{0} direkt erreichbar"</string>
+    <string name="text_5f1d7995981c2a47" formatted="false">"Direkt mit {0} verbinden"</string>
+    <string name="text_90a18e629e637a0d" formatted="false">"LAN-Geräte aktualisieren"</string>
+    <string name="text_db772f02223e5eed" formatted="false">"Externe Tastatur/Maus getrennt; vorheriges Touch-Layout wiederhergestellt"</string>
+    <string name="text_79fa235e7576deee" formatted="false">"Workstation-Modus · Externe Tastatur verbunden, virtuelle Maus ausgeblendet"</string>
+    <string name="text_60e2297c8e22a0e7" formatted="false">"Workstation-Modus · Externe Tastatur &amp; Maus verbunden, virtuelle Maus ausgeblendet"</string>
+    <string name="text_773ac31044e9aac7" formatted="false">"Workstation-Modus · Externe Maus verbunden, virtuelle Maus ausgeblendet"</string>
+    <string name="text_d365478b14b6518c" formatted="false">"LAN-Host"</string>
+    <string name="text_d1ee4560294e8cfc" formatted="false">"LAN-Geräte"</string>
+    <string name="text_51e03e05e8885f28" formatted="false">"{0} gefunden · Suche läuft…"</string>
+    <string name="text_2782649c0f66d282" formatted="false">"Externe Tastatur verbunden; auf Zeigermodus umgeschaltet und virtuelle Maus ausgeblendet"</string>
+    <string name="text_c9bda807e5466b3a" formatted="false">"Externe Tastatur &amp; Maus verbunden; auf Zeigermodus umgeschaltet und virtuelle Maus ausgeblendet"</string>
+    <string name="text_ea9e68887b1f855f" formatted="false">"Externe Maus verbunden; auf Zeigermodus umgeschaltet und virtuelle Maus ausgeblendet"</string>
+    <string name="text_ed904692ef028a25" formatted="false">"Gamepad verbunden"</string>
+    <string name="text_7f12d3aec0dafd8d" formatted="false">"Gamepad verbunden; Controller-Status im Kontrollzentrum aktiviert"</string>
+    <string name="text_b648a3910030d5f8" formatted="false">"Gamepad verbunden: {0}"</string>
+    <string name="text_d469bf0c818b07fb" formatted="false">"Gamepad verbunden: {0}; Schnellstatus im Kontrollzentrum aktiviert"</string>
+    <string name="text_59cbc4b4c8694b8b" formatted="false">"Zeiger-Versatz gegen Fingerverdeckung"</string>
+    <string name="text_6aa5f98df91bf25c" formatted="false">"Keine Desktop-Hosts in diesem LAN gefunden"</string>
+    <string name="text_99f59beabf8d65a6" formatted="false">"Suche nach LAN-Geräten…"</string>
+    <string name="text_9d198d5c641917b3" formatted="false">"Gamepad getrennt"</string>
+    <string name="text_4e5e6cc0aa0b8224" formatted="false">"Gamepad getrennt: {0}"</string>
+    <string name="text_0cf8e5bdc03e61a4" formatted="false">"Präzisions-Touch-Lupe"</string>
+    <string name="text_c487fb5279a648f2" formatted="false">"Versetzt den Zeiger im Touch-Modus 16dp über die Fingerspitze, damit kleine Schaltflächen sichtbar bleiben"</string>
+    <string name="text_fe7526a2a44423fe" formatted="false">"Zeigt im Touch-Modus beim Gedrückthalten oder präzisen Ziehen ein vergrößertes Fadenkreuz über dem Finger"</string>
 </resources>
