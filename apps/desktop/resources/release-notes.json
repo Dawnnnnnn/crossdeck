@@ -1,6 +1,9 @@
 {
   "zh-CN": [
-    "1.7.13-37 更新内容",
+    "1.7.13-38 更新内容",
+    "全面修复单控应用（RemoteApp）模式下菜单、保存确认弹窗与文件打开/保存对话框无法显示或点击失效的问题（Windows + macOS 双端同步支持）：Windows 端新增目标窗口家族追踪与同设备 D3D11 多窗 GPU 零拷贝合成器（支持 Win11 新版记事本 XAML 菜单、经典 Win32 下拉菜单、关闭保存提示框与「文件 → 打开/保存」系统对话框及其二级菜单，无弹窗常态 100% 保持原 WGC 零拷贝零额外开销）；macOS 端同步支持同应用弹出菜单、Sheet 与文件选择面板动态捕获。",
+    "根治单控应用弹窗交互与视口漂移隐患：修复点击菜单或子对话框时宿主机强行将焦点拉回主窗口导致菜单瞬间关闭的问题，以及点击弹窗顶部被误判为主窗标题栏拖动的问题；实现每帧原子几何边界同步与 150ms 退出防抖，控制端在弹窗期间自动抑制反向拉伸远端主窗并在画布向左/上扩展时自动锚定平移，确保主窗原地稳定、弹窗丝滑浮现且点击 1px 精准。",
+    "1.7.13-37 历史更新",
     "全新自研 Windows x64 现代虚拟显示驱动 CrossDeckVda（IddCx 1.10）：全面替代旧版虚拟显示驱动，覆盖隐私屏非 DDC/CI 回退（如笔记本内屏与无头主机）、虚拟拓展屏、动态自适应分辨率与无头首屏全部 4 大场景；支持任意动态分辨率、60/120/144/240 Hz 高刷新率与 Windows 11 10-bit HDR10，显式绑定渲染 GPU 全面恢复 NVIDIA/AMD/Intel 原生 DXGI GPU 零拷贝、硬件光标与真彩 4:4:4，彻底告别 60Hz 上限与跨卡性能折损。",
     "驱动级防鬼屏防变砖与免测试模式自动部署：采用原生 IOCTL 按独立 GUID 毫秒级精准插拔虚拟屏（彻底消除后进先出拔出竞态与分辨率槽位限制），内置句柄关闭 0ms 瞬时回收与 8 秒心跳看门狗双保险，宿主异常崩溃或断电自动卸载虚拟屏恢复物理显示；内置 20 年固定代码签名证书与纯原生 Win32 静默安装/卸载引擎（校验固定 SHA-1 指纹防篡改，无需开启 Windows 测试模式，卸载自动清理驱动与证书），32 位 x86 及受限企业策略环境自动无缝回退旧驱动保底。",
     "1.7.13-36 历史更新",
@@ -141,7 +144,10 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.7.13-37",
+    "What’s New in 1.7.13-38",
+    "Fixed missing menus, save-confirmation prompts, and Open/Save file dialogs in single-application (RemoteApp) mode across Windows and macOS: Windows now tracks the target window family with a same-device D3D11 GPU zero-copy multi-window compositor covering modern Win11 Notepad XAML menus, classic Win32 menus, modal save dialogs, and system file pickers (while short-circuiting to zero-overhead single-window WGC whenever no popups are open); macOS adds dynamic capture for associated menus, sheets, and Open/Save panels.",
+    "Eliminated RemoteApp popup interaction and viewport glitches: prevented host focus-stealing from dismissing open menus or covering dialogs, stopped title-bar hit-testing from hijacking clicks on overlapping popups, bound composite frame bounds atomically per frame with 150ms exit debounce, and anchored controller windows while suppressing unintended remote ResizeWindow feedback during popups.",
+    "Earlier in 1.7.13-37",
     "New native Windows x64 modern virtual display driver CrossDeckVda (IddCx 1.10): replaces the legacy virtual display driver across all four workflows—non-DDC/CI privacy fallback (laptop internal panels & headless hosts), Virtual Extended Display, Auto-match Resolution, and Headless primary display—unlocking arbitrary dynamic resolutions, 60/120/144/240 Hz high refresh rates, Windows 11 10-bit HDR10, and explicit GPU adapter binding to restore native DXGI GPU zero-copy, hardware cursor, and True Color 4:4:4 on NVIDIA, AMD, and Intel GPUs.",
     "Driver-level anti-brick safety & test-mode-free setup: native per-GUID IOCTL hot-plug removes LIFO unplug races and slot limits, paired with instant 0ms handle-close teardown plus an 8-second watchdog to automatically detach virtual monitors and restore physical displays on crashes; ships with a pinned 20-year code-signing certificate and native Win32 silent install/uninstall (with SHA-1 pinning and clean cert removal, no Windows Test Mode required), with seamless fallback to the legacy driver on 32-bit x86 or locked-down enterprise policies.",
     "Earlier in 1.7.13-36",
@@ -282,7 +288,10 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.7.13-37 更新內容",
+    "1.7.13-38 更新內容",
+    "全面修復單控應用（RemoteApp）模式下選單、儲存確認彈窗與檔案開啟/儲存對話方塊無法顯示或點擊失效的問題（Windows + macOS 雙端支援）：Windows 端新增目標視窗家族追蹤與同裝置 D3D11 多視窗 GPU 零拷貝合成器（支援 Win11 記事本 XAML 選單、經典選單、關閉儲存提示與系統檔案選擇器，無彈窗常態零額外開銷）；macOS 端同步支援彈出選單、Sheet 與檔案面板動態擷取。",
+    "根治單控應用彈窗互動與視口偏移：修復點擊選單或對話方塊時焦點被強行拉回主視窗導致選單瞬間關閉、以及點擊彈窗頂部誤判標題列拖曳的問題；實現逐幀原子幾何同步與控制端防拉伸錨定平移，確保主視窗原地穩定、彈窗點擊精準。",
+    "1.7.13-37 歷史更新",
     "全新自研 Windows x64 現代虛擬顯示驅動 CrossDeckVda（IddCx 1.10）：全面取代舊版虛擬顯示驅動，涵蓋隱私屏非 DDC/CI 回退、虛擬拓展屏、動態自適應解析度與無頭首屏；支援任意動態解析度、60/120/144/240 Hz 高更新率與 Windows 11 10-bit HDR10，顯式綁定渲染 GPU 恢復 NVIDIA/AMD/Intel 原生 DXGI GPU 零拷貝、硬體游標與真彩 4:4:4。",
     "驅動級防鬼屏防變磚與免測試模式自動部署：原生 IOCTL 按獨立 GUID 精準插拔並內建控制碼關閉 0ms 瞬時回收與 8 秒看門狗雙保險；搭配 20 年固定簽章憑證與純原生 Win32 靜默安裝/卸載（固定 SHA-1 指紋防竄改，無需開啟測試模式），32 位元 x86 與受限企業原則環境自動無縫回退舊驅動。",
     "1.7.13-36 歷史更新",
@@ -423,7 +432,10 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.7.13-37",
+    "Что нового в версии 1.7.13-38",
+    "Исправлено отображение и работа меню, диалогов сохранения и окон открытия/сохранения файлов в режиме одного приложения (RemoteApp) на Windows и macOS: в Windows добавлено отслеживание семейства окон и многооконный GPU-композитор D3D11 zero-copy (меню Win11 Блокнота XAML, классические меню, модальные окна и диалоги файлов с нулевыми накладными расходами при отсутствии всплывающих окон); на macOS добавлен динамический захват меню, листов и панелей файлов.",
+    "Устранены перехват фокуса, закрывающий меню, и ложное перетаскивание заголовка при клике по всплывающим окнам; добавлена покадровая синхронизация границ и фиксация положения окна клиента без нежелательного изменения размера удалённого приложения.",
+    "Ранее в 1.7.13-37",
     "Новый современный виртуальный видеодрайвер CrossDeckVda (IddCx 1.10) для Windows x64: заменяет устаревший драйвер во всех сценариях (экран приватности без DDC/CI, виртуальный расширенный экран, автоподбор разрешения и безголовые хосты), обеспечивая произвольные разрешения, 60/120/144/240 Гц, 10-bit HDR10 в Windows 11 и привязку GPU для нативного DXGI zero-copy, аппаратного курсора и 4:4:4 на NVIDIA/AMD/Intel.",
     "Надёжная защита от зависания и установка без тестового режима: управление по IOCTL с уникальным GUID, мгновенное удаление при закрытии дескриптора + сторожевой таймер 8 с, встроенный 20-летний сертификат с проверкой SHA-1 и чистым удалением; на x86 и при строгих политиках выполняется автоматический откат на прежний драйвер.",
     "Ранее в 1.7.13-36",
@@ -564,6 +576,9 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.7.13-38 の更新内容",
+    "単一アプリ操作（RemoteApp）モードでメニュー・保存確認ダイアログ・ファイルを開く／保存ダイアログが表示されない問題を Windows・macOS 両方で根本修正：Windows にウィンドウファミリー追跡と同一 D3D11 デバイス GPU ゼロコピー合成を追加（Win11 メモ帳の XAML メニュー、従来メニュー、モーダル保存ダイアログ、ファイル選択ダイアログに対応し、通常時はゼロオーバーヘッドを維持）；macOS でも関連メニュー・シート・ファイルパネルの動的キャプチャに対応しました。",
+    "ポップアップ操作と表示ずれを解消：メニューやダイアログ操作時にメインウィンドウへフォーカスを奪ってメニューが閉じる問題とタイトルバードラッグ誤判定を修正し、フレーム単位の幾何同期およびポップアップ表示中の誤リサイズ抑止・アンカー補正を追加しました。",
     "1.7.13-37 の更新内容",
     "新しい Windows x64 向け仮想ディスプレイドライバ CrossDeckVda（IddCx 1.10）を導入：プライバシー画面フォールバック・仮想拡張ディスプレイ・解像度自動追従・ヘッドレス起動の全 4 シナリオで旧ドライバを置換。任意解像度、60/120/144/240Hz、Windows 11 10-bit HDR10 に対応し、描画 GPU 固定により NVIDIA/AMD/Intel すべてでネイティブ DXGI GPU ゼロコピー・ハードウェアカーソル・4:4:4 を実現しました。",
     "ドライバレベルの復旧保護とテストモード不要の自動導入：GUID 単位の IOCTL 着脱に加えハンドル解放時 0ms 即時解除＋8 秒ウォッチドッグを搭載。20 年固定署名証明書とネイティブ Win32 サイレント導入／削除（SHA-1 固定検証、テストモード不要）を実装し、x86 や制限環境では自動で旧ドライバへフォールバックします。",
@@ -705,7 +720,10 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.7.13-37 업데이트 내용",
+    "1.7.13-38 업데이트 내용",
+    "단일 앱 원격 제어(RemoteApp) 모드에서 메뉴, 저장 확인 창, 파일 열기/저장 대화상자가 표시되지 않던 문제를 Windows 및 macOS에서 전면 수정했습니다: Windows에 대상 창 패밀리 추적 및 동일 D3D11 GPU 제로카피 다중 창 합성기를 도입(Win11 메모장 XAML 메뉴, 기존 메뉴, 저장 팝업, 파일 선택기 지원, 팝업이 없을 때는 오버헤드 0 유지)하고 macOS에서도 관련 메뉴·시트·파일 패널 동적 캡처를 지원합니다.",
+    "팝업 상호작용 및 뷰포트 흔들림을 해결했습니다: 메뉴 클릭 시 메인 창으로 포커스를 빼앗겨 메뉴가 즉시 닫히는 문제와 제목 표시줄 드래그 오작동을 수정하고, 프레임별 원자적 경계 동기화 및 팝업 중 원격 리사이즈 억제·위치 고정 기능을 추가했습니다.",
+    "1.7.13-37 이전 업데이트",
     "새로운 Windows x64 최신 가상 디스플레이 드라이버 CrossDeckVda(IddCx 1.10) 도입: 비-DDC/CI 프라이버시 폴백, 가상 확장 화면, 자동 해상도 맞춤, 헤드리스 호스트 전 영역에서 구형 드라이버를 대체하며 임의 해상도, 60/120/144/240Hz, Windows 11 10-bit HDR10 및 GPU 바인딩 기반 네이티브 DXGI GPU 제로카피·하드웨어 커서·4:4:4를 지원합니다.",
     "드라이버 수준 복구 보호 및 테스트 모드 없는 자동 설치: GUID별 IOCTL 제어, 핸들 종료 시 0ms 즉시 해제 + 8초 워치독 이중 보호, 20년 고정 서명 인증서와 네이티브 Win32 자동 설치/제거(SHA-1 고정 검증, 테스트 모드 불필요)를 제공하며 x86 및 제한 환경에서는 기존 드라이버로 자동 폴백합니다.",
     "1.7.13-36 이전 업데이트",
@@ -846,7 +864,10 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.7.13-37",
+    "Neuerungen in 1.7.13-38",
+    "Fehlende Menüs, Speichern-Abfragen und Datei-Öffnen/Speichern-Dialoge im Einzelanwendungsmodus (RemoteApp) unter Windows und macOS behoben: Windows verfolgt nun die Fensterfamilie über einen D3D11-GPU-Zero-Copy-Mehrfenster-Compositor (Win11-Notepad-XAML-Menüs, klassische Menüs, modale Dialoge und Dateiauswahl bei null Zusatzaufwand im Normalbetrieb); macOS erfasst nun dynamisch zugehörige Menüs, Sheets und Dateipanels.",
+    "Interaktions- und Viewport-Probleme bei Popups behoben: Kein Fokus-Entzug mehr, der offene Menüs schließt, kein versehentliches Titelleisten-Ziehen über Dialogen, atomare Frame-Grenzen-Synchronisierung sowie Verankerung ohne unerwünschtes Vergrößern des entfernten Hauptfensters.",
+    "Früher in 1.7.13-37",
     "Neuer moderner Windows-x64-Virtual-Display-Treiber CrossDeckVda (IddCx 1.10): ersetzt den alten Treiber in allen vier Szenarien (Datenschutz-Fallback, virtuelles erweitertes Display, automatische Auflösung, Headless-Host) mit beliebigen Auflösungen, 60/120/144/240 Hz, Windows-11-10-Bit-HDR10 sowie GPU-Bindung für natives DXGI-GPU-Zero-Copy, Hardware-Cursor und 4:4:4 auf NVIDIA/AMD/Intel.",
     "Treiberseitiger Absturzschutz und Einrichtung ohne Testmodus: GUID-basierte IOCTL-Steuerung, sofortiges Entfernen bei Handle-Schließung plus 8-s-Watchdog, 20-Jahres-Signaturzertifikat mit SHA-1-Pinning und sauberer Win32-Installation/Deinstallation sowie automatischem Fallback auf x86 oder restriktiven Richtlinien.",
     "Früher in 1.7.13-36",
@@ -987,7 +1008,10 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.7.13-37",
+    "Nouveautés de la 1.7.13-38",
+    "Correction des menus, invites d’enregistrement et boîtes de dialogue Ouvrir/Enregistrer invisibles en mode application unique (RemoteApp) sur Windows et macOS : Windows suit désormais la famille de fenêtres avec un compositeur GPU D3D11 zéro-copie (menus XAML du Bloc-notes Win11, menus classiques, boîtes modales et sélecteurs de fichiers, avec zéro surcoût sans popup) ; macOS capture dynamiquement les menus, feuilles et panneaux de fichiers associés.",
+    "Suppression des bugs d’interaction et de décalage lors des popups : fin du vol de focus refermant les menus, fin des faux glissements de barre de titre sur les dialogues, synchronisation atomique des limites par image et ancrage du client sans redimensionnement intempestif.",
+    "Précédemment dans 1.7.13-37",
     "Nouveau pilote d'affichage virtuel moderne CrossDeckVda (IddCx 1.10) pour Windows x64 : remplace l'ancien pilote dans tous les scénarios (repli confidentialité sans DDC/CI, écran étendu virtuel, adaptation de résolution et hôtes sans écran) avec résolutions dynamiques, 60/120/144/240 Hz, HDR10 10 bits sous Windows 11 et liaison GPU pour restaurer DXGI zéro-copie, curseur matériel et 4:4:4 sur NVIDIA/AMD/Intel.",
     "Protection matérielle contre les écrans fantômes et déploiement sans mode test : contrôle IOCTL par GUID, détachement instantané à la fermeture du handle + chien de garde 8 s, certificat fixe 20 ans vérifié par SHA-1 avec installation/désinstallation Win32 native et repli automatique sur x86 ou politiques strictes.",
     "Précédemment dans 1.7.13-36",
@@ -1128,7 +1152,10 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.7.13-37",
+    "Novedades de la versión 1.7.13-38",
+    "Solucionados los menús, avisos de guardado y diálogos Abrir/Guardar invisibles en modo aplicación única (RemoteApp) en Windows y macOS: Windows ahora rastrea la familia de ventanas con un compositor GPU D3D11 zero-copy (menús XAML del Bloc de notas en Win11, menús clásicos, diálogos modales y selectores de archivos, con coste cero sin ventanas emergentes); macOS captura dinámicamente menús, hojas y paneles de archivos asociados.",
+    "Corregidos el robo de foco que cerraba menús al hacer clic y la detección errónea de arrastre en la barra de título sobre diálogos; sincronización atómica de límites por fotograma y anclaje de ventana sin redimensionar por error la aplicación remota.",
+    "Anteriormente en 1.7.13-37",
     "Nuevo controlador moderno de pantalla virtual CrossDeckVda (IddCx 1.10) para Windows x64: reemplaza al controlador anterior en los cuatro escenarios (respaldo de privacidad sin DDC/CI, pantalla extendida virtual, resolución automática y equipos sin monitor), ofreciendo resoluciones dinámicas, 60/120/144/240 Hz, HDR10 de 10 bits en Windows 11 y enlace de GPU para DXGI zero-copy nativo, cursor por hardware y 4:4:4 en NVIDIA/AMD/Intel.",
     "Protección contra bloqueos e instalación sin modo de prueba: IOCTL por GUID, desconexión instantánea al cerrar el controlador + watchdog de 8 s, certificado fijo de 20 años con verificación SHA-1 e instalación/desinstalación Win32 nativa, con respaldo automático en x86 o políticas restrictivas.",
     "Anteriormente en 1.7.13-36",
@@ -1269,7 +1296,10 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.7.13-37",
+    "Novidades da versão 1.7.13-38",
+    "Corrigidos menus, avisos de salvamento e caixas de diálogo Abrir/Salvar invisíveis no modo aplicativo único (RemoteApp) no Windows e macOS: o Windows agora acompanha toda a família de janelas com um compositor GPU D3D11 zero-copy (menus XAML do Bloco de Notas no Win11, menus clássicos, modais e seletores de arquivos, com sobrecarga zero sem popups); o macOS captura dinamicamente menus, sheets e painéis de arquivos associados.",
+    "Eliminados roubo de foco que fechava menus ao clicar e arrasto acidental da barra de título sobre diálogos; sincronização atômica dos limites por quadro e ancoragem no cliente sem redimensionar indevidamente a janela remota.",
+    "Anteriormente na versão 1.7.13-37",
     "Novo driver moderno de monitor virtual CrossDeckVda (IddCx 1.10) para Windows x64: substitui o driver legado nos quatro cenários (fallback de privacidade sem DDC/CI, tela estendida virtual, resolução automática e hosts sem monitor), liberando resoluções dinâmicas, 60/120/144/240 Hz, HDR10 10-bit no Windows 11 e vínculo à GPU para DXGI GPU zero-copy nativo, cursor por hardware e 4:4:4 em NVIDIA/AMD/Intel.",
     "Proteção em nível de driver e instalação sem Modo de Teste: controle IOCTL por GUID, remoção instantânea ao fechar o handle + watchdog de 8 s, certificado fixo de 20 anos com verificação SHA-1 e instalação/remoção Win32 nativa, com fallback transparente para x86 ou políticas restritas.",
     "Anteriormente na versão 1.7.13-36",
@@ -1410,7 +1440,10 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.7.13-37 sürümündeki yenilikler",
+    "1.7.13-38 sürümündeki yenilikler",
+    "Windows ve macOS'ta tek uygulama (RemoteApp) modunda görünmeyen menüler, kaydetme onayları ve Dosya Aç/Kaydet iletişim kutuları düzeltildi: Windows artık pencere ailesini aynı cihaz D3D11 GPU sıfır kopya birleştiriciyle yakalıyor (Win11 Not Defteri XAML menüleri, klasik menüler, modal pencereler ve dosya seçiciler; açılır pencere yokken sıfır ek yük); macOS ise ilişkili menü, sayfa ve dosya panellerini dinamik olarak yakalıyor.",
+    "Açılır pencere tıklamalarında menüyü kapatan odak çalma ve başlık çubuğu sürükleme çakışması giderildi; kare başına atomik sınır senkronizasyonu ile istemci penceresi sabitlenerek uzak uygulamanın istenmeden yeniden boyutlandırılması önlendi.",
+    "1.7.13-37 önceki değişiklikler",
     "Yeni Windows x64 modern sanal ekran sürücüsü CrossDeckVda (IddCx 1.10): DDC/CI olmayan gizlilik ekranı, sanal genişletilmiş ekran, otomatik çözünürlük ve ekransız ana bilgisayar dahil tüm senaryolarda eski sürücünün yerini alır; esnek çözünürlük, 60/120/144/240 Hz, Windows 11 10-bit HDR10 ve GPU bağlamasıyla NVIDIA/AMD/Intel üzerinde doğal DXGI sıfır kopya, donanım imleci ve 4:4:4 sağlar.",
     "Sürücü düzeyinde koruma ve Test Modu gerektirmeyen kurulum: GUID tabanlı IOCTL denetimi, tutamaç kapanışında anında kaldırma + 8 sn watchdog, SHA-1 doğrulamalı 20 yıllık sabit sertifika ve yerel Win32 sessiz kurulum/kaldırma; x86 veya kısıtlı ortamlarda eski sürücüye sorunsuz geri döner.",
     "1.7.13-36 önceki değişiklikler",
@@ -1551,7 +1584,10 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.7.13-37",
+    "מה חדש בגרסה 1.7.13-38",
+    "תוקנה הבעיה שבה תפריטים, חלונות אישור שמירה ותיבות פתיחה/שמירת קבצים לא הופיעו במצב יישום יחיד (RemoteApp) ב-Windows וב-macOS: נוספו ב-Windows מעקב משפחת חלונות ומרכיב GPU D3D11 zero-copy לתפריטי XAML, תפריטים קלאסיים ותיבות דו-שיח (ללא תקורה כשאין חלון קופץ), וב-macOS נוסף לכידה דינמית של תפריטים וחלונות קבצים.",
+    "תוקנו גניבת מיקוד שסגרה תפריטים בלחיצה וזיהוי שגוי של גרירת כותרת על חלונות קופצים, ונוספו סנכרון גבולות אטומי לכל פריים ועיגון חלון למניעת שינוי גודל שגוי.",
+    "קודם בגרסה 1.7.13-37",
     "מנהל תצוגה וירטואלית מודרני חדש CrossDeckVda (IddCx 1.10) ל-Windows x64: מחליף את המנהל הישן בכל ארבעת המצבים (גיבוי פרטיות ללא DDC/CI, צג מורחב וירטואלי, התאמת רזולוציה ושרת ללא מסך), עם רזולוציות חופשיות, 60/120/144/240 Hz, תמיכת HDR10 10-bit ב-Windows 11 ושיוך GPU להחזרת DXGI zero-copy, סמן חומרה ו-4:4:4.",
     "הגנה ברמת מנהל ההתקן והתקנה ללא מצב בדיקה: שליטת IOCTL לפי GUID, ניתוק מיידי בסגירת מזהה + מנגנון השגחה של 8 שניות, אישור חתימה קבוע ל-20 שנה עם אימות SHA-1 והתקנה/הסרה שקטה מובנית ב-Win32, עם חזרה אוטומטית ב-x86 או במדיניות מחמירה.",
     "קודם בגרסה 1.7.13-36",
@@ -1692,7 +1728,10 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.7.13-37",
+    "Có gì mới trong phiên bản 1.7.13-38",
+    "Khắc phục triệt để lỗi menu, hộp thoại xác nhận lưu và cửa sổ Mở/Lưu tệp không hiển thị trong chế độ điều khiển ứng dụng đơn lẻ (RemoteApp) trên cả Windows và macOS: Windows bổ sung theo dõi họ cửa sổ và bộ ghép đa cửa sổ GPU D3D11 zero-copy (hỗ trợ menu XAML của Notepad Win11, menu cổ điển, hộp thoại lưu và trình chọn tệp, giữ 0 chi phí phụ khi không có popup); macOS hỗ trợ chụp động menu, sheet và bảng chọn tệp liên quan.",
+    "Sửa lỗi cướp tiêu điểm khiến menu tự đóng khi nhấp và lỗi nhận nhầm kéo thanh tiêu đề khi bấm lên hộp thoại; đồng bộ khung hình nguyên tử theo từng khung cùng cơ chế neo cửa sổ tránh làm biến dạng kích thước ứng dụng từ xa.",
+    "Trước đó trong bản 1.7.13-37",
     "Trình điều khiển màn hình ảo hiện đại mới CrossDeckVda (IddCx 1.10) cho Windows x64: thay thế hoàn toàn trình điều khiển cũ ở cả 4 chế độ (dự phòng màn hình riêng tư không DDC/CI, màn hình mở rộng ảo, tự khớp độ phân giải và máy không màn hình), hỗ trợ độ phân giải tùy ý, 60/120/144/240 Hz, HDR10 10-bit trên Windows 11 và gắn GPU để khôi phục DXGI GPU zero-copy, con trỏ phần cứng và 4:4:4 trên NVIDIA/AMD/Intel.",
     "Bảo vệ chống treo màn hình ở tầng driver và cài đặt không cần Test Mode: điều khiển IOCTL theo GUID riêng, tự gỡ tức thì 0ms khi đóng handle + watchdog 8 giây, chứng chỉ ký số cố định 20 năm xác thực SHA-1 cùng bộ cài/gỡ Win32 gốc tự động dọn sạch, và tự dự phòng về trình điều khiển cũ trên x86 hoặc chính sách doanh nghiệp hạn chế.",
     "Trước đó trong bản 1.7.13-36",
