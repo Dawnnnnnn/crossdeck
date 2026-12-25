@@ -43,6 +43,14 @@ struct VideoPicture {
            color_space.transfer == MiniRtcColorTransferPqSt2084;
   }
 
+  // Only override ANativeWindow_setBuffersDataSpace on a MediaCodec Surface
+  // when entering HDR10 or returning from HDR10 back to SDR. Ordinary 8-bit
+  // SDR Surface decoding leaves SurfaceFlinger's native metadata intact.
+  static bool ShouldApplySurfaceDataSpace(bool is_hdr10,
+                                          bool active_is_hdr10) noexcept {
+    return is_hdr10 || active_is_hdr10;
+  }
+
   WindowColorTarget ResolveWindowColorTarget(bool is_surface,
                                              bool is_rgba) const {
     if (IsHdr10()) return WindowColorTarget::kBt2020Pq;

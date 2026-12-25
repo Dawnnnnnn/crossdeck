@@ -70,11 +70,15 @@ int main() {
     hdr_frame.native_frame = &hdr_surface;
     auto hdr_pic = VideoPicture::RetainOrCopy(hdr_frame, 7);
     assert(hdr_pic && hdr_pic->IsSurface() && hdr_pic->IsHdr10());
+    assert(VideoPicture::ShouldApplySurfaceDataSpace(hdr_pic->IsHdr10(), false));
+    assert(VideoPicture::ShouldApplySurfaceDataSpace(hdr_pic->IsHdr10(), true));
     assert(hdr_pic->ResolveWindowColorTarget(true, false) == WindowColorTarget::kBt2020Pq);
     assert(hdr_pic->ResolveWindowColorTarget(false, false) == WindowColorTarget::kBt2020Pq);
     assert(hdr_pic->ResolveWindowColorTarget(false, true) == WindowColorTarget::kBt2020Pq);
 
     // Returning to SDR BT.709 limited / full restores BT709 / SRGB respectively.
+    // Ordinary 8-bit SDR Surface frames without prior HDR10 must NOT call
+    // ANativeWindow_setBuffersDataSpace().
     MiniRtcVideoColorSpace sdr709{};
     sdr709.matrix = MiniRtcColorMatrixBt709;
     sdr709.range = MiniRtcColorRangeLimited;
@@ -83,6 +87,8 @@ int main() {
     MiniRtcNativeVideoFrameSetColorSpace(&hdr_surface, sdr709);
     auto sdr_pic = VideoPicture::RetainOrCopy(hdr_frame, 8);
     assert(sdr_pic && !sdr_pic->IsHdr10());
+    assert(!VideoPicture::ShouldApplySurfaceDataSpace(sdr_pic->IsHdr10(), false));
+    assert(VideoPicture::ShouldApplySurfaceDataSpace(sdr_pic->IsHdr10(), true));
     assert(sdr_pic->ResolveWindowColorTarget(true, false) == WindowColorTarget::kBt709);
     assert(sdr_pic->ResolveWindowColorTarget(false, false) == WindowColorTarget::kBt709);
     assert(sdr_pic->ResolveWindowColorTarget(false, true) == WindowColorTarget::kSrgb);

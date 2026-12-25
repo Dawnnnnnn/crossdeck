@@ -3,9 +3,17 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -182,12 +190,144 @@ void TestConcurrentPushAndSnapshot() {
   EXPECT_TRUE(final_snap.find("secret_") == std::string::npos);
 }
 
+#if !defined(_WIN32)
+std::string ReadWholeFile(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in.is_open()) return {};
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+
+void TestPersistenceRedactionRotationAndRestart() {
+  using crossdesk::android_controller::DiagnosticLogRing;
+
+  EXPECT_EQ(DiagnosticLogRing::kMaxPersistFileBytes, 256u * 1024u);
+
+  const std::filesystem::path root =
+      std::filesystem::temp_directory_path() /
+      ("crossdeck_diag_ring_persist_" +
+       std::to_string(static_cast<long long>(::getpid())));
+  std::error_code ec;
+  std::filesystem::remove_all(root, ec);
+
+  struct CleanupGuard {
+    std::filesystem::path dir;
+    ~CleanupGuard() {
+      std::error_code cleanup_ec;
+      std::filesystem::remove_all(dir, cleanup_ec);
+    }
+  } cleanup{root};
+
+  const std::filesystem::path log_file = root / "logs" / "connection-events.log";
+  const std::filesystem::path prev_file =
+      root / "logs" / "connection-events.prev.log";
+
+  // 1. Pre-bind buffered entry + first bind writes --- process-start --- once,
+  //    enforces 0600 permissions, redacts secrets, and re-binding same path is
+  //    idempotent.
+  {
+    DiagnosticLogRing ring;
+    ring.PushFormatted(MiniRtcLogInfo, 1735133600000000LL, "ice_agent.cpp", 42,
+                       "early-event password=EarlySecret99");
+    EXPECT_TRUE(ring.SetPersistencePath(log_file.string(), 2048));
+    EXPECT_EQ(ring.PersistencePath(), log_file.string());
+    EXPECT_EQ(ring.RotatedPersistencePath(), prev_file.string());
+    // Idempotent re-bind must not duplicate --- process-start ---.
+    EXPECT_TRUE(ring.SetPersistencePath(log_file.string(), 2048));
+
+    ring.PushEvent("session-start token=TopSecretTok target=123456789@Pass!");
+    ring.PushEvent("connected direct=false");
+
+    struct stat st{};
+    EXPECT_EQ(::lstat(log_file.c_str(), &st), 0);
+    EXPECT_TRUE(S_ISREG(st.st_mode));
+    EXPECT_EQ(static_cast<unsigned>(st.st_mode & 0777), 0600u);
+    EXPECT_EQ(static_cast<unsigned long>(st.st_nlink), 1u);
+
+    const std::string text = ReadWholeFile(log_file);
+    const size_t first_marker = text.find("--- process-start ---");
+    EXPECT_TRUE(first_marker != std::string::npos);
+    EXPECT_TRUE(text.find("--- process-start ---", first_marker + 1) ==
+                std::string::npos);
+    EXPECT_TRUE(text.find("early-event") != std::string::npos);
+    EXPECT_TRUE(text.find("session-start") != std::string::npos);
+    EXPECT_TRUE(text.find("connected direct=false") != std::string::npos);
+    EXPECT_TRUE(text.find("EarlySecret99") == std::string::npos);
+    EXPECT_TRUE(text.find("TopSecretTok") == std::string::npos);
+    EXPECT_TRUE(text.find("Pass!") == std::string::npos);
+
+    // 2. Exceed file ceiling -> rotates via rename(2) (no hard links) to
+    //    connection-events.prev.log while keeping both files 0600 & redacted.
+    for (int i = 0; i < 40; ++i) {
+      ring.PushFormatted(MiniRtcLogWarn, 1735133601000000LL + i * 1000LL,
+                         "android_media_codec.cpp", 900,
+                         "frame_event=" + std::to_string(i) +
+                             " pin=998877 " + std::string(80, 'a'));
+    }
+    EXPECT_TRUE(std::filesystem::exists(prev_file));
+    struct stat active_st{};
+    struct stat prev_st{};
+    EXPECT_EQ(::lstat(log_file.c_str(), &active_st), 0);
+    EXPECT_EQ(::lstat(prev_file.c_str(), &prev_st), 0);
+    EXPECT_EQ(static_cast<unsigned>(active_st.st_mode & 0777), 0600u);
+    EXPECT_EQ(static_cast<unsigned>(prev_st.st_mode & 0777), 0600u);
+    EXPECT_EQ(static_cast<unsigned long>(active_st.st_nlink), 1u);
+    EXPECT_EQ(static_cast<unsigned long>(prev_st.st_nlink), 1u);
+    EXPECT_TRUE(active_st.st_ino != prev_st.st_ino);
+    EXPECT_TRUE(static_cast<size_t>(active_st.st_size) <= 2048u);
+    EXPECT_TRUE(static_cast<size_t>(prev_st.st_size) <= 2048u);
+
+    const std::string active_text = ReadWholeFile(log_file);
+    const std::string prev_text = ReadWholeFile(prev_file);
+    EXPECT_TRUE(active_text.find("frame_event=39 ") != std::string::npos);
+    EXPECT_TRUE(active_text.find("998877") == std::string::npos);
+    EXPECT_TRUE(prev_text.find("998877") == std::string::npos);
+  }
+
+  // 3. Cross-restart persistence: a brand-new DiagnosticLogRing opening the
+  //    same file preserves prior session logs across process restart and adds
+  //    a new --- process-start --- marker.
+  {
+    DiagnosticLogRing restarted_ring;
+    EXPECT_TRUE(restarted_ring.SetPersistencePath(
+        log_file.string(), DiagnosticLogRing::kMaxPersistFileBytes));
+    restarted_ring.PushEvent("post-restart-export-check");
+    const std::string combined = ReadWholeFile(log_file);
+    EXPECT_TRUE(combined.find("frame_event=39 ") != std::string::npos);
+    EXPECT_TRUE(combined.find("--- process-start ---") != std::string::npos);
+    EXPECT_TRUE(combined.find("post-restart-export-check") != std::string::npos);
+  }
+
+  // 4. Symlink rejection: pre-existing symlink must be refused via O_NOFOLLOW
+  //    without modifying the target file.
+  {
+    const std::filesystem::path victim = root / "victim.txt";
+    {
+      std::ofstream out(victim, std::ios::binary);
+      out << "keep-intact";
+    }
+    const std::filesystem::path symlink_log = root / "logs" / "symlink.log";
+    std::filesystem::create_symlink(victim, symlink_log, ec);
+    EXPECT_TRUE(!ec);
+
+    DiagnosticLogRing sym_ring;
+    EXPECT_TRUE(!sym_ring.SetPersistencePath(symlink_log.string()));
+    sym_ring.PushEvent("must-not-overwrite-victim");
+    EXPECT_EQ(ReadWholeFile(victim), std::string("keep-intact"));
+  }
+}
+#endif
+
 }  // namespace
 
 int main() {
   TestCredentialRedaction();
   TestRingBoundsAndUtf8Truncation();
   TestConcurrentPushAndSnapshot();
+#if !defined(_WIN32)
+  TestPersistenceRedactionRotationAndRestart();
+#endif
   if (g_failures == 0) {
     std::printf("PASS: Android diagnostic log ring & redaction tests\n");
     return 0;

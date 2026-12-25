@@ -165,7 +165,7 @@ class AudioOutput {
   bool Start() {
     std::lock_guard<std::mutex> lock(stream_mutex_);
     StopLocked();
-    ring_.Reset();
+    ring_.DrainConsumer();
     smoothed_gain_ = EffectiveGain();
     started_ = true;
     disconnected_.store(false, std::memory_order_release);
@@ -186,7 +186,7 @@ class AudioOutput {
     disconnected_.store(false, std::memory_order_release);
     next_retry_ = {};
     StopLocked();
-    ring_.Reset();
+    ring_.RequestFlush();
   }
 
   bool IsActive() const {
@@ -354,7 +354,7 @@ class AudioOutput {
 
     disconnected_.store(false, std::memory_order_release);
     StopLocked();
-    ring_.Reset();
+    ring_.DrainConsumer();
     smoothed_gain_ = EffectiveGain();
     if (OpenBestStreamLocked()) {
       active_.store(true, std::memory_order_release);

@@ -1660,6 +1660,10 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             showProgress();
         }
         session.start();
+        NativeSession.logDiagnosticEvent("session-start mode="
+                + (extDisplay ? "ext-display" : tunnelOnly ? "tunnel" : fileTransferOnly ? "files"
+                : remoteUpdateOnly ? "update" : viewOnly ? "view-only" : "desktop")
+                + " direct=" + id.contains(":"));
         if(signalState==1)session.connectAs(localIdentity);
     }
     private void showProgress(){
@@ -1946,26 +1950,28 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     private void sessionScreen(){
         installRoot("session",true);
         applySessionOrientation();
-        video=new RemoteVideoView(this,videoSessionAdapter,HuaweiHonorInputCompat.isSupportedDevice());
-        cursorChanged(session.cursorShape, session.cursorBitmap, true);
-        video.setSessionGestureExclusion(!isInMultiWindowMode() && !isInPictureInPictureMode());
-        video.setRelative(sessionDefaults.getBoolean("relativeMouse",true));
-        video.setPointerSensitivity(sessionDefaults.getFloat(
+        final RemoteVideoView sessionVideo = new RemoteVideoView(this,videoSessionAdapter,HuaweiHonorInputCompat.isSupportedDevice());
+        video = sessionVideo;
+        if (session != null) cursorChanged(session.cursorShape, session.cursorBitmap, true);
+        sessionVideo.setSessionGestureExclusion(!isInMultiWindowMode() && !isInPictureInPictureMode());
+        sessionVideo.setRelative(sessionDefaults.getBoolean("relativeMouse",true));
+        sessionVideo.setPointerSensitivity(sessionDefaults.getFloat(
                 RemoteVideoView.POINTER_SENSITIVITY_KEY, RemoteVideoView.DEFAULT_POINTER_SENSITIVITY));
-        video.setTouchLoupeEnabled(sessionDefaults.getBoolean(RemoteVideoView.TOUCH_LOUPE_KEY, false));
-        video.setPointerFingerOffsetEnabled(sessionDefaults.getBoolean(RemoteVideoView.POINTER_FINGER_OFFSET_KEY, false));
+        sessionVideo.setTouchLoupeEnabled(sessionDefaults.getBoolean(RemoteVideoView.TOUCH_LOUPE_KEY, false));
+        sessionVideo.setPointerFingerOffsetEnabled(sessionDefaults.getBoolean(RemoteVideoView.POINTER_FINGER_OFFSET_KEY, false));
         VirtualMousePreference virtualMousePreference = new VirtualMousePreference(sessionDefaults);
-        video.setMouseBarMode(virtualMousePreference.mode());
-        video.setInvertWheel(sessionDefaults.getBoolean(VirtualMousePreference.INVERT_WHEEL_KEY, false));
-        video.setFixedPicture(sessionDefaults.getBoolean(FIXED_PICTURE, false));
+        sessionVideo.setMouseBarMode(virtualMousePreference.mode());
+        sessionVideo.setInvertWheel(sessionDefaults.getBoolean(VirtualMousePreference.INVERT_WHEEL_KEY, false));
+        sessionVideo.setFixedPicture(sessionDefaults.getBoolean(FIXED_PICTURE, false));
         // Video, GamePad and VirtualMouseBar share videoLayer (edge-to-edge full-bleed or
         // cutout-avoided), while controls live in safeArea inside the display cutout safe region.
         FrameLayout videoParent = videoLayer != null ? videoLayer : safeArea;
-        videoParent.addView(video, 0, new FrameLayout.LayoutParams(-1, -1));
+        videoParent.addView(sessionVideo, 0, new FrameLayout.LayoutParams(-1, -1));
         controls=new SessionControls(this,ui,inset -> {
+            if (video != sessionVideo || sessionVideo == null) return;
             int extra = Math.max(0, (safeArea != null ? safeArea.getPaddingBottom() : 0)
                     - (videoLayer != null ? videoLayer.getPaddingBottom() : 0));
-            video.setKeyboardInset(inset > 0 ? inset + extra : 0);
+            sessionVideo.setKeyboardInset(inset > 0 ? inset + extra : 0);
         },new SessionControls.Actions(){
             public void disconnect(){confirmDisconnect();}
             public void display(){MainActivity.this.selectDisplay();}
@@ -2060,6 +2066,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             }
             public void releasePhysicalKeys(){ releaseKeys(); }
             public void keyboardMapping() {
+                if (controls == null) return;
                 new KeyboardMappingDialog(MainActivity.this, preferences, mappingKey(false), mappingKey(true),
                         "macos".equals(hostPlatform), controls.swapMacCtrlCmd(), MainActivity.this::loadKeyboardMapping).show();
             }
@@ -2085,16 +2092,16 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             public void key(int code){sendKeyChord(code);}
             public boolean textEdit(int count,String value){return sendTextEdit(count,value);}
             public void chord(int code,int[] modifiers){sendKeyChord(code,modifiers);}public void shortcut(int code){MainActivity.this.shortcut(code);}public void text(String value){sendText(value);}
-            public void mute(){muted=!muted;if(session!=null)session.control(2,muted?0:1);controls.setMuted(muted);}
+            public void mute(){muted=!muted;if(session!=null)session.control(2,muted?0:1);if(controls!=null)controls.setMuted(muted);}
             public void mouse(){
                 boolean currentRelative = workstationAutoSwitchedMode ? true : sessionDefaults.getBoolean("relativeMouse",true);
                 boolean relative = !currentRelative;
                 workstationAutoSwitchedMode = false;
                 sessionDefaults.edit().putBoolean("relativeMouse",relative).apply();
-                video.setRelative(relative);
-                controls.setRelative(relative);
+                if(video!=null)video.setRelative(relative);
+                if(controls!=null)controls.setRelative(relative);
             }
-            public void virtualMouse(){controls.setVirtualMouseVisible(virtualMousePreference.toggle());}
+            public void virtualMouse(){if(controls!=null)controls.setVirtualMouseVisible(virtualMousePreference.toggle());}
             public boolean autoRotate() { return RemoteOrientation.enabled(sessionDefaults, preferences); }
             public void setAutoRotate(boolean enabled) {
                 RemoteOrientation.setEnabled(MainActivity.this, sessionDefaults, enabled);
@@ -2114,41 +2121,48 @@ public final class MainActivity extends Activity implements NativeSession.Listen
                 if (videoSettings.failed) updateVideoSettings(videoSettings.lastRequested, videoSettings.lastSaveFields);
             }
         });
-        controls.setHostPlatform(hostPlatform);
-        controls.setRelative(sessionDefaults.getBoolean("relativeMouse",true));
-        controls.setMuted(muted);
-        controls.setAudioVolumePercent(preferences.getInt(NativeSession.AUDIO_VOLUME_PREFERENCE, 100));
-        controls.setCutoutFullScreen(isCutoutFullScreen());
-        controls.setOrientationMode(RemoteOrientation.mode(sessionDefaults, preferences));
-        controls.setDisplayList(buildDisplayLabels(), selectedDisplay);
-        controls.videoSettings(videoSettings);
-        controls.displayResolutions(displayResolutions,selectedDisplay);
-        controls.displayDpi(displayDpi,selectedDisplay);
-        controls.autoMatchResolution(autoMatchResolution);
-        controls.setRemoteLocked(session.isRemoteLocked());
-        controls.setUnlockDialogShowing(windowsUnlockDialog!=null);
-        root.addView(controls,new LinearLayout.LayoutParams(-1,-1));
+        final SessionControls sessionControls = controls;
+        sessionControls.setHostPlatform(hostPlatform);
+        sessionControls.setRelative(sessionDefaults.getBoolean("relativeMouse",true));
+        sessionControls.setMuted(muted);
+        sessionControls.setAudioVolumePercent(preferences.getInt(NativeSession.AUDIO_VOLUME_PREFERENCE, 100));
+        sessionControls.setCutoutFullScreen(isCutoutFullScreen());
+        sessionControls.setOrientationMode(RemoteOrientation.mode(sessionDefaults, preferences));
+        sessionControls.setDisplayList(buildDisplayLabels(), selectedDisplay);
+        sessionControls.videoSettings(videoSettings);
+        sessionControls.displayResolutions(displayResolutions,selectedDisplay);
+        sessionControls.displayDpi(displayDpi,selectedDisplay);
+        sessionControls.autoMatchResolution(autoMatchResolution);
+        if (session != null) sessionControls.setRemoteLocked(session.isRemoteLocked());
+        sessionControls.setUnlockDialogShowing(windowsUnlockDialog!=null);
+        root.addView(sessionControls,new LinearLayout.LayoutParams(-1,-1));
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        controls.setVirtualMouseVisible(virtualMousePreference.visible());
-        controls.attachGamePad(session,video,sessionDefaults);
+        sessionControls.setVirtualMouseVisible(virtualMousePreference.visible());
+        sessionControls.attachGamePad(session,sessionVideo,sessionDefaults);
         workstationActive = false;
         workstationAutoSwitchedMode = false;
         updateExternalPeripherals(false);
         renderRemoteUpdateUi();
-        video.videoBottomChanged = controls::videoBottomChanged;
-        video.onThreeFingerTap = () -> { if (controls != null) controls.toggleShortcutBarOrKeyboard(); };
-        video.externalMouseChanged = active -> {
-            if (controls != null) controls.setExternalPeripherals(active || physicalMouseConnected, physicalKeyboardConnected);
+        sessionVideo.videoBottomChanged = bottom -> {
+            if (controls == sessionControls && sessionControls != null) sessionControls.videoBottomChanged(bottom);
         };
-        controls.attachMouseBar(videoParent, videoParent.getChildCount(), new VirtualMouseBar(ui, video.mouseInput));
+        sessionVideo.onThreeFingerTap = () -> {
+            if (controls == sessionControls && sessionControls != null) sessionControls.toggleShortcutBarOrKeyboard();
+        };
+        sessionVideo.externalMouseChanged = active -> {
+            if (controls == sessionControls && sessionControls != null) {
+                sessionControls.setExternalPeripherals(active || physicalMouseConnected, physicalKeyboardConnected);
+            }
+        };
+        sessionControls.attachMouseBar(videoParent, videoParent.getChildCount(), new VirtualMouseBar(ui, sessionVideo.mouseInput));
         privacyChanged();
-        video.remoteFocusChanged = () -> {
+        sessionVideo.remoteFocusChanged = () -> {
             physicalKeyboard.resetTextContext();
-            if (controls != null) controls.resetKeyboardContext();
+            if (controls == sessionControls && sessionControls != null) sessionControls.resetKeyboardContext();
         };
-        controls.requestApplyInsets();
-        video.addOnLayoutChangeListener((view,left,top,right,bottom,oldLeft,oldTop,oldRight,oldBottom)->{
-            if(!pictureInPictureUi&&!isInPictureInPictureMode())updatePictureInPicture();
+        sessionControls.requestApplyInsets();
+        sessionVideo.addOnLayoutChangeListener((view,left,top,right,bottom,oldLeft,oldTop,oldRight,oldBottom)->{
+            if(video==sessionVideo&&!pictureInPictureUi&&!isInPictureInPictureMode())updatePictureInPicture();
         });
         pictureInPicture.connected();updatePictureInPicture();
         syncKeyboardCapture();
@@ -2351,8 +2365,8 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         body.addView(disconnectMessage);
         ui.gap(body, 12);
         disconnectAction = ui.action(L10n.tr("断开连接"), ui.red, () -> { userInitiatedDisconnect = true; end(""); });
-        lockAction = ui.action(L10n.tr("锁屏并断开"), ui.blue, () -> session.requestDisconnectLock());
-        cancelDisconnect = ui.action(L10n.tr("取消"), ui.blue, () -> disconnectDialog.dismiss());
+        lockAction = ui.action(L10n.tr("锁屏并断开"), ui.blue, () -> { if (session != null) session.requestDisconnectLock(); });
+        cancelDisconnect = ui.action(L10n.tr("取消"), ui.blue, () -> { if (disconnectDialog != null) disconnectDialog.dismiss(); });
         body.addView(disconnectAction);
         body.addView(lockAction);
         ui.divider(body);
@@ -2390,6 +2404,9 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         endInternal(reason, false);
     }
     private void endInternal(String reason, boolean preserveReconnect){
+        NativeSession.logDiagnosticEvent("end-internal preserve_reconnect=" + preserveReconnect
+                + " had_session=" + (session != null) + " had_video=" + (video != null)
+                + " had_controls=" + (controls != null) + " has_reason=" + (reason != null && !reason.isEmpty()));
         mainHandler.removeCallbacks(autoMatchRotationDebounce);
         cancelSessionAutoReconnect();
         boolean wasRemoteUpdateOnly = session != null && session.isRemoteUpdateOnly();
@@ -3737,6 +3754,9 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         // Transport readiness can be reported again after ICE changes its selected path.
         // The first success consumes pendingPassword; a duplicate must not save it again.
         if(session==null||ready)return;ready=true;if(progressDialog!=null){progressDialog.dismiss();progressDialog=null;}
+        NativeSession.logDiagnosticEvent("connected reconnect=" + sessionAutoReconnectActive
+                + " no_screen=" + session.isNoScreenOnly() + " ext_display=" + session.isExtendedDisplayOnly()
+                + " view_only=" + session.isViewOnly());
         session.setAudioVolume(preferences.getInt(NativeSession.AUDIO_VOLUME_PREFERENCE, 100) / 100.0f);
         if (sessionAutoReconnectActive) {
             sessionAutoReconnectActive = false;
@@ -3802,7 +3822,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             if (controls != null) controls.refreshSessionControls();
         }
         windowsUnlockChanged();
-        if (session.isViewOnly()) controls.showViewOnlyNotice();
+        if (session.isViewOnly() && controls != null) controls.showViewOnlyNotice();
         restoreMicrophoneIfReady();
         // Pre-warm the foreground service while still in the foreground so lock screen
         // or incoming calls cannot trigger ForegroundServiceStartNotAllowedException in onStop().
@@ -4610,6 +4630,8 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             !session.isViewOnly() && session.privacyScreen.canLock(android.os.SystemClock.elapsedRealtime()));
     }
     @Override public void videoSize(int width, int height) {
+        NativeSession.logDiagnosticEvent("video-size ui=" + width + "x" + height
+                + " has_video=" + (video != null) + " has_controls=" + (controls != null));
         videoWidth = width;
         videoHeight = height;
         if (video != null) video.videoSize(width, height,

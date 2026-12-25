@@ -337,5 +337,36 @@ int main() {
     output.Stop();
   }
 
+  // 6. Concurrent Push() vs Stop()/Start() race freedom & post-restart playback.
+  {
+    ResetMock();
+    AudioOutput output;
+    assert(output.Start());
+    std::atomic<bool> stop_producer{false};
+    std::vector<int16_t> chunk(480 * 2, 3000);
+    std::thread producer([&]() {
+      while (!stop_producer.load(std::memory_order_acquire)) {
+        output.Push(chunk.data(), chunk.size() * sizeof(int16_t));
+      }
+    });
+    for (int i = 0; i < 40; ++i) {
+      output.Stop();
+      assert(output.Start());
+    }
+    stop_producer.store(true, std::memory_order_release);
+    producer.join();
+
+    // Stop() uses RequestFlush() and subsequent Start() drains consumer cleanly
+    // so fresh PCM pushed after restart plays immediately without being flushed.
+    output.Stop();
+    assert(output.Start());
+    std::vector<int16_t> fresh(960 * 2, 7777);
+    assert(output.Push(fresh.data(), fresh.size() * sizeof(int16_t)));
+    std::vector<int16_t> rendered(480 * 2, 0);
+    output.RenderFrames(rendered.data(), 480);
+    assert(rendered[0] == 7777 && rendered[959] == 7777);
+    output.Stop();
+  }
+
   return 0;
 }

@@ -713,6 +713,11 @@ final class NativeSession implements AutoCloseable {
                 synchronized (handleLock) {
                     handle = created;
                 }
+                if (controllerOnly) {
+                    logDiagnosticEvent("session-start native_created=" + (created != 0)
+                            + " direct=" + direct + " codec_pref=" + preferredVideoCodec
+                            + " force_relay=" + forceRelay);
+                }
                 if (created == 0) { fail(L10n.tr("原生连接初始化失败")); return; }
                 nFileDirectory(created, new File(documents.directory, "received").getAbsolutePath());
                 if (direct) join("");
@@ -941,7 +946,10 @@ final class NativeSession implements AutoCloseable {
                     }
                     if(event.optInt("type",-1)==14){
                         JSONObject codec = event.getJSONObject("video_codec");
-                        networkStatistics.receiveVideoStatus(codec.getString("encoder"), codec.optString("capture_method"));
+                        String encoder = codec.getString("encoder");
+                        String capture = codec.optString("capture_method");
+                        networkStatistics.receiveVideoStatus(encoder, capture);
+                        logDiagnosticEvent("codec-selected host_encoder=" + encoder + " capture=" + capture);
                         return;
                     }
                     JSONObject info=event.optJSONObject("host_info");
@@ -1239,6 +1247,9 @@ final class NativeSession implements AutoCloseable {
         });
     }
     void surface(Surface value) {
+        logDiagnosticEvent(value != null
+                ? ("surface-bound valid=" + value.isValid())
+                : "surface-destroyed reason=null-surface");
         final long sequence;
         synchronized (handleLock) {
             sequence = ++surfaceSequence;
@@ -1254,6 +1265,7 @@ final class NativeSession implements AutoCloseable {
         });
     }
     void surfaceDestroyedSync() {
+        logDiagnosticEvent("surface-destroyed reason=sync-detach");
         synchronized (handleLock) {
             ++surfaceSequence;
             surface = null;
@@ -1614,11 +1626,28 @@ final class NativeSession implements AutoCloseable {
             documents.close();
         });
     }
+    static void configureDiagnosticLogDirectory(File directory) {
+        if (directory == null) return;
+        try {
+            if (!directory.isDirectory()) directory.mkdirs();
+            setDiagnosticLogDirectory(directory.getAbsolutePath());
+        } catch (UnsatisfiedLinkError | RuntimeException ignored) {
+        }
+    }
+    static void logDiagnosticEvent(String event) {
+        if (event == null || event.isEmpty()) return;
+        try {
+            recordDiagnosticEvent(event);
+        } catch (UnsatisfiedLinkError | RuntimeException ignored) {
+        }
+    }
     static native boolean nValidAppVersion(String version);
     static native boolean nHasAppUpdate(String version, byte[] releaseJson);
     static native String nCheckMobileUpdate(String version, byte[] releaseJson);
     static native String diagnosticReport(String directory, String host, int port, boolean failure);
     static native byte[] diagnosticLogs();
+    static native void setDiagnosticLogDirectory(String directory);
+    static native void recordDiagnosticEvent(String event);
     private static native long nCreate(NativeSession owner, String host, int port, String identity, String logs, String roots, String trustKey, boolean controllerOnly);
     private static native String nGenerateTrustKey();
     private static native String nTrustInfo(String seed, String deviceId);

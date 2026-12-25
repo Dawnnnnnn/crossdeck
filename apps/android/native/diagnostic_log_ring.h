@@ -5,14 +5,23 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <string_view>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace crossdesk::android_controller {
 
@@ -373,6 +382,60 @@ inline std::string RedactKeyValueSecrets(std::string_view input) {
   return out;
 }
 
+inline int64_t NowUtcMicros() noexcept {
+  const auto now = std::chrono::system_clock::now().time_since_epoch();
+  const auto micros =
+      std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+  return micros > 0 ? static_cast<int64_t>(micros) : 0;
+}
+
+inline std::string DeriveRotatedLogPath(const std::string& active_path) {
+  if (active_path.empty()) return {};
+  const size_t sep = active_path.find_last_of("/\\");
+  const size_t dot = active_path.find_last_of('.');
+  if (dot != std::string::npos &&
+      (sep == std::string::npos || dot > sep) &&
+      active_path.substr(dot) == ".log") {
+    return active_path.substr(0, dot) + ".prev.log";
+  }
+  return active_path + ".prev";
+}
+
+#if !defined(_WIN32)
+inline int OpenSecureAppendLogFd(const std::string& path, bool truncate,
+                                 size_t* out_size) noexcept {
+  if (out_size) *out_size = 0;
+  int flags = O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC;
+  flags |= truncate ? O_TRUNC : O_APPEND;
+  const int fd = ::open(path.c_str(), flags, static_cast<mode_t>(0600));
+  if (fd < 0) return -1;
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    ::close(fd);
+    return -1;
+  }
+  (void)::fchmod(fd, static_cast<mode_t>(0600));
+  if (out_size && st.st_size > 0) {
+    *out_size = static_cast<size_t>(st.st_size);
+  }
+  return fd;
+}
+
+inline size_t WriteAllToFd(int fd, const char* data, size_t size) noexcept {
+  size_t total = 0;
+  while (total < size) {
+    const ssize_t n = ::write(fd, data + total, size - total);
+    if (n > 0) {
+      total += static_cast<size_t>(n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    break;
+  }
+  return total;
+}
+#endif
+
 }  // namespace diagnostic_log_detail
 
 inline std::string RedactDiagnosticMessage(std::string_view input) {
@@ -389,6 +452,7 @@ class DiagnosticLogRing {
   static constexpr size_t kMaxEntries = 512;
   static constexpr size_t kMaxEntryBytes = 512;
   static constexpr size_t kMaxTotalBytes = 128 * 1024;
+  static constexpr size_t kMaxPersistFileBytes = 256 * 1024;
 
   explicit DiagnosticLogRing(size_t max_entries = kMaxEntries,
                              size_t max_total_bytes = kMaxTotalBytes,
@@ -396,6 +460,83 @@ class DiagnosticLogRing {
       : max_entries_(std::max<size_t>(1, max_entries)),
         max_total_bytes_(std::max<size_t>(64, max_total_bytes)),
         max_entry_bytes_(std::max<size_t>(32, max_entry_bytes)) {}
+
+  DiagnosticLogRing(const DiagnosticLogRing&) = delete;
+  DiagnosticLogRing& operator=(const DiagnosticLogRing&) = delete;
+
+  ~DiagnosticLogRing() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ClosePersistenceLocked();
+  }
+
+  // Bind an optional persistent file sink (0600, O_NOFOLLOW, rename-rotated at
+  // max_file_bytes without hard links for Android SELinux compatibility).
+  // Re-binding the exact same path with the same limit is an idempotent no-op.
+  bool SetPersistencePath(const std::string& file_path,
+                          size_t max_file_bytes = kMaxPersistFileBytes) noexcept {
+    try {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (file_path.empty()) {
+        ClosePersistenceLocked();
+        persist_path_.clear();
+        persist_prev_path_.clear();
+        persisted_bytes_ = 0;
+        return true;
+      }
+      const size_t clamped_max = std::max<size_t>(512, max_file_bytes);
+      if (file_path == persist_path_ &&
+          max_persist_file_bytes_ == clamped_max &&
+          IsPersistenceOpenLocked()) {
+        return true;
+      }
+      ClosePersistenceLocked();
+      persist_path_.clear();
+      persist_prev_path_.clear();
+      persisted_bytes_ = 0;
+      max_persist_file_bytes_ = clamped_max;
+
+      const std::filesystem::path target(file_path);
+      const std::filesystem::path parent = target.parent_path();
+      if (!parent.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(parent, ec);
+#if !defined(_WIN32)
+        if (!ec) {
+          (void)::chmod(parent.c_str(), static_cast<mode_t>(0700));
+        }
+#endif
+      }
+#if !defined(_WIN32)
+      size_t existing_size = 0;
+      const int fd = diagnostic_log_detail::OpenSecureAppendLogFd(
+          file_path, /*truncate=*/false, &existing_size);
+      if (fd < 0) return false;
+      persist_fd_ = fd;
+      persisted_bytes_ = existing_size;
+#else
+      return false;
+#endif
+      persist_path_ = file_path;
+      persist_prev_path_ =
+          diagnostic_log_detail::DeriveRotatedLogPath(file_path);
+
+      std::string marker = diagnostic_log_detail::FormatUtcTimestamp(
+          diagnostic_log_detail::NowUtcMicros());
+      marker.append(" [INFO] --- process-start ---\n");
+      AppendPersistedLineLocked(marker);
+      for (const auto& entry : entries_) {
+        AppendPersistedLineLocked(entry);
+      }
+      return true;
+    } catch (...) {
+      return false;
+    }
+  }
+
+  void PushEvent(std::string_view message) noexcept {
+    PushFormatted(MiniRtcLogInfo, diagnostic_log_detail::NowUtcMicros(),
+                  "android", 0, message);
+  }
 
   void Push(const MiniRtcLogRecord& record) noexcept {
     if (!record.message && record.message_size > 0) return;
@@ -446,6 +587,7 @@ class DiagnosticLogRing {
       }
       total_bytes_ += line.size();
       entries_.push_back(std::move(line));
+      AppendPersistedLineLocked(entries_.back());
     } catch (...) {
     }
   }
@@ -471,6 +613,16 @@ class DiagnosticLogRing {
     return out;
   }
 
+  std::string PersistencePath() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return persist_path_;
+  }
+
+  std::string RotatedPersistencePath() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return persist_prev_path_;
+  }
+
   size_t Size() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return entries_.size();
@@ -494,6 +646,50 @@ class DiagnosticLogRing {
   }
 
  private:
+  bool IsPersistenceOpenLocked() const noexcept {
+#if !defined(_WIN32)
+    return persist_fd_ >= 0;
+#else
+    return false;
+#endif
+  }
+
+  void ClosePersistenceLocked() noexcept {
+#if !defined(_WIN32)
+    if (persist_fd_ >= 0) {
+      ::close(persist_fd_);
+      persist_fd_ = -1;
+    }
+#endif
+  }
+
+  void AppendPersistedLineLocked(const std::string& redacted_line) noexcept {
+#if !defined(_WIN32)
+    if (persist_fd_ < 0 || persist_path_.empty() || redacted_line.empty()) {
+      return;
+    }
+    if (persisted_bytes_ > 0 &&
+        persisted_bytes_ + redacted_line.size() > max_persist_file_bytes_) {
+      ClosePersistenceLocked();
+      // Rotate via rename(2) only (never link(2) / hard links) so Android
+      // SELinux untrusted_app policy allows rotation reliably.
+      if (!persist_prev_path_.empty()) {
+        (void)::rename(persist_path_.c_str(), persist_prev_path_.c_str());
+      }
+      size_t fresh_size = 0;
+      persist_fd_ = diagnostic_log_detail::OpenSecureAppendLogFd(
+          persist_path_, /*truncate=*/true, &fresh_size);
+      persisted_bytes_ = fresh_size;
+      if (persist_fd_ < 0) return;
+    }
+    const size_t written = diagnostic_log_detail::WriteAllToFd(
+        persist_fd_, redacted_line.data(), redacted_line.size());
+    persisted_bytes_ += written;
+#else
+    (void)redacted_line;
+#endif
+  }
+
   const size_t max_entries_;
   const size_t max_total_bytes_;
   const size_t max_entry_bytes_;
@@ -501,6 +697,13 @@ class DiagnosticLogRing {
   std::deque<std::string> entries_;
   size_t total_bytes_ = 0;
   uint64_t dropped_count_ = 0;
+  std::string persist_path_;
+  std::string persist_prev_path_;
+  size_t max_persist_file_bytes_ = kMaxPersistFileBytes;
+  size_t persisted_bytes_ = 0;
+#if !defined(_WIN32)
+  int persist_fd_ = -1;
+#endif
 };
 
 }  // namespace crossdesk::android_controller

@@ -75,6 +75,23 @@ bool EnsureDiagnosticLoggingConfigured() {
   return true;
 }
 
+void ConfigureDiagnosticLogPersistence(const std::string& log_dir) {
+  if (log_dir.empty()) return;
+  const auto persist_file =
+      (std::filesystem::path(log_dir) / "connection-events.log").string();
+  GlobalDiagnosticLogRing().SetPersistencePath(persist_file);
+}
+
+const char* VideoCodecLogName(MiniRtcVideoCodec codec) {
+  switch (codec) {
+    case MiniRtcVideoCodecH264: return "h264";
+    case MiniRtcVideoCodecH264Only: return "h264-only";
+    case MiniRtcVideoCodecH265: return "h265";
+    case MiniRtcVideoCodecAV1: return "av1";
+    default: return "unknown";
+  }
+}
+
 MiniRtcPeerPtr* CreateControllerPeer(const MiniRtcParams& params, const std::string& url,
                                      bool proxy_remote_session, const char* cache_directory,
                                      MiniRtcVideoCodec codec) {
@@ -348,16 +365,23 @@ struct Session {
     if (!data.empty()) SendReliable(stream, data.data(), data.size());
   }
   void Surface(JNIEnv* env, jobject surface) {
-    std::lock_guard<std::mutex> lock(render_mutex);
-    ++video_generation;
-    renderer.Clear();
-    DetachDecoderSurface();
-    if (window) ANativeWindow_release(window);
-    window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
-    surface_ready = window != nullptr;
-    width = height = 0;
-    software_format = 0;
-    active_dataspace = -1;
+    bool bound = false;
+    {
+      std::lock_guard<std::mutex> lock(render_mutex);
+      ++video_generation;
+      renderer.Clear();
+      DetachDecoderSurface();
+      if (window) ANativeWindow_release(window);
+      window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
+      surface_ready = window != nullptr;
+      bound = surface_ready;
+      width = height = 0;
+      software_format = 0;
+      active_dataspace = -1;
+    }
+    GlobalDiagnosticLogRing().PushEvent(
+        bound ? "surface-bound native_window=valid"
+              : "surface-destroyed native_window=null");
   }
   ~Session() {
     audio_output.SetEnabled(false);
@@ -678,15 +702,12 @@ int32_t ToAndroidDataSpace(android_controller::WindowColorTarget target) {
 void ApplySurfaceDataSpace(Session* s, const VideoPicture& picture) {
   auto set_space = ResolveSetWindowDataSpace();
   if (!set_space || !s->window) return;
+  const bool should_apply = VideoPicture::ShouldApplySurfaceDataSpace(
+      picture.IsHdr10(), s->active_dataspace == ADATASPACE_BT2020_PQ);
+  if (!should_apply) return;
   const int32_t desired = ToAndroidDataSpace(
       picture.ResolveWindowColorTarget(/*is_surface=*/true, /*is_rgba=*/false));
-  const bool should_apply =
-      picture.IsHdr10() ||
-      s->active_dataspace == ADATASPACE_BT2020_PQ ||
-      picture.color_space.matrix == MiniRtcColorMatrixBt709 ||
-      picture.color_space.range == MiniRtcColorRangeFull ||
-      s->active_dataspace != -1;
-  if (!should_apply || desired == s->active_dataspace) return;
+  if (desired == s->active_dataspace) return;
   if (set_space(s->window, desired) == 0) {
     s->active_dataspace = desired;
     return;
@@ -806,6 +827,11 @@ void RenderVideo(Session* s, VideoPicture picture) {
   thread_local Environment scope;
   if (size_changed) {
     s->width = w; s->height = h;
+    char msg[128]{};
+    std::snprintf(msg, sizeof(msg),
+                  "video-size %ux%u display=%d surface=%d",
+                  w, h, s->display.load(), picture.IsSurface() ? 1 : 0);
+    GlobalDiagnosticLogRing().PushEvent(msg);
     s->Event(5, {{"width", w}, {"height", h}, {"display", s->display.load()}});
   }
   // Measure through display submission, using MiniRTC's calibrated capture clock.
@@ -977,10 +1003,12 @@ extern "C" JNIEXPORT jlong JNICALL JNI_METHOD(nCreate)(
         configured_bundle = bundle;
       }
     }
-    // Keep redacted INFO+ diagnostics in a bounded in-memory ring buffer with
-    // zero disk I/O so credentials are never persisted while exports remain actionable.
+    // Keep redacted INFO+ diagnostics in a bounded in-memory ring buffer and
+    // rotate redacted lines to 0600 connection-events.log so post-crash exports
+    // retain previous session history without ever persisting credentials.
     if (!EnsureDiagnosticLoggingConfigured())
       throw std::runtime_error("Unable to configure MiniRTC logging");
+    ConfigureDiagnosticLogPersistence(s->log_path);
     if (controller_only) return reinterpret_cast<jlong>(s.release());
     auto params = Parameters(s.get(), false);
     s->identity = mobile_controller::CreateIdPeer(params, s->proxy, s->proxy_remote_session,
@@ -1008,6 +1036,18 @@ extern "C" JNIEXPORT jbyteArray JNICALL JNI_METHOD(diagnosticLogs)(JNIEnv* env, 
                             reinterpret_cast<const jbyte*>(logs.data()));
   }
   return bytes;
+}
+extern "C" JNIEXPORT void JNICALL JNI_METHOD(setDiagnosticLogDirectory)(
+    JNIEnv* env, jclass, jstring directory) {
+  (void)EnsureDiagnosticLoggingConfigured();
+  ConfigureDiagnosticLogPersistence(String(env, directory));
+}
+extern "C" JNIEXPORT void JNICALL JNI_METHOD(recordDiagnosticEvent)(
+    JNIEnv* env, jclass, jstring event) {
+  if (!event) return;
+  const std::string text = String(env, event);
+  if (text.empty()) return;
+  GlobalDiagnosticLogRing().PushEvent(text);
 }
 
 extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(normalizeProxy)(JNIEnv* env, jclass, jstring input, jboolean full) {
@@ -1048,6 +1088,10 @@ extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nSetPreferredVideoCodec)(
     default: return JNI_FALSE;
   }
   s->preferred_video_codec.store(mapped, std::memory_order_release);
+  char msg[128]{};
+  std::snprintf(msg, sizeof(msg), "codec-selected pref=%d resolved=%s",
+                static_cast<int>(codec), VideoCodecLogName(mapped));
+  GlobalDiagnosticLogRing().PushEvent(msg);
   return JNI_TRUE;
 }
 extern "C" JNIEXPORT jboolean JNICALL JNI_METHOD(nConnect)(

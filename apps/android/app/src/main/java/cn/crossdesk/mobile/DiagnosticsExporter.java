@@ -15,8 +15,10 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.TimeZone;
 import java.util.function.Consumer;
 import java.util.zip.ZipEntry;
@@ -28,7 +30,11 @@ final class DiagnosticsExporter {
     private static final long MAX_SINGLE_FILE_BYTES = 16L * 1024L * 1024L;
     private static final int MAX_DEPTH = 4;
     private static final int MAX_FILE_COUNT = 256;
+    private static final String SUMMARY_ENTRY = "summary.txt";
     private static final String CONNECTION_EVENTS_ENTRY = "logs/connection-events.txt";
+    private static final String PERSISTED_EVENTS_ENTRY = "logs/connection-events.log";
+    private static final String PERSISTED_PREV_EVENTS_ENTRY = "logs/connection-events.prev.log";
+    private static final String LAST_CRASH_ENTRY = "logs/last-crash.txt";
 
     enum Status {
         OK,
@@ -78,12 +84,14 @@ final class DiagnosticsExporter {
         } catch (TooLargeException error) {
             return Status.TOO_LARGE;
         }
+        removeEntryByName(files, SUMMARY_ENTRY, totalBytes);
         if (hasConnectionEvents) {
             removeEntryByName(files, CONNECTION_EVENTS_ENTRY, totalBytes);
         }
+        deduplicateEntries(files, totalBytes);
 
         byte[] summary = buildSummary(appVersion, host, port, currentReport, failureReport,
-                connectionEvents, files.size()).getBytes(StandardCharsets.UTF_8);
+                connectionEvents, files).getBytes(StandardCharsets.UTF_8);
         if (summary.length == 0 && files.isEmpty() && !hasConnectionEvents) return Status.EMPTY;
         long extraBytes = summary.length + (hasConnectionEvents ? connectionEvents.length : 0L);
         if (totalBytes[0] + extraBytes > MAX_TOTAL_BYTES) return Status.TOO_LARGE;
@@ -91,11 +99,13 @@ final class DiagnosticsExporter {
         try (OutputStream raw = openOutput(context, destination)) {
             if (raw == null) return Status.FAILED;
             try (ZipOutputStream zip = new ZipOutputStream(raw)) {
-                zip.putNextEntry(new ZipEntry("summary.txt"));
+                Set<String> writtenEntries = new HashSet<>();
+                zip.putNextEntry(new ZipEntry(SUMMARY_ENTRY));
                 zip.write(summary);
                 zip.closeEntry();
+                writtenEntries.add(SUMMARY_ENTRY);
 
-                if (hasConnectionEvents) {
+                if (hasConnectionEvents && writtenEntries.add(CONNECTION_EVENTS_ENTRY)) {
                     zip.putNextEntry(new ZipEntry(CONNECTION_EVENTS_ENTRY));
                     zip.write(connectionEvents);
                     zip.closeEntry();
@@ -103,6 +113,7 @@ final class DiagnosticsExporter {
 
                 byte[] buffer = new byte[16 * 1024];
                 for (EntrySource item : files) {
+                    if (!writtenEntries.add(item.entryName)) continue;
                     writeFileEntry(zip, item, buffer);
                 }
                 zip.finish();
@@ -192,6 +203,27 @@ final class DiagnosticsExporter {
         }
     }
 
+    private static void deduplicateEntries(List<EntrySource> files, long[] totalBytes) {
+        Set<String> seen = new HashSet<>();
+        for (int i = 0; i < files.size(); ) {
+            EntrySource item = files.get(i);
+            if (!seen.add(item.entryName)) {
+                long size = Math.max(0L, item.file.length());
+                totalBytes[0] = Math.max(0L, totalBytes[0] - size);
+                files.remove(i);
+            } else {
+                i++;
+            }
+        }
+    }
+
+    private static EntrySource findEntryByName(List<EntrySource> files, String entryName) {
+        for (EntrySource item : files) {
+            if (entryName.equals(item.entryName)) return item;
+        }
+        return null;
+    }
+
     private static int countLines(byte[] data) {
         if (data == null || data.length == 0) return 0;
         int lines = 0;
@@ -204,7 +236,7 @@ final class DiagnosticsExporter {
 
     private static String buildSummary(String appVersion, String host, int port,
                                        String currentReport, String failureReport,
-                                       byte[] connectionEvents, int diskFileCount) {
+                                       byte[] connectionEvents, List<EntrySource> files) {
         StringBuilder sb = new StringBuilder();
         SimpleDateFormat iso = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.ROOT);
         iso.setTimeZone(TimeZone.getTimeZone("UTC"));
@@ -215,7 +247,7 @@ final class DiagnosticsExporter {
         sb.append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
         sb.append("ABIs: ").append(Arrays.toString(Build.SUPPORTED_ABIS)).append('\n');
         sb.append("Server: ").append(host == null ? "" : host).append(':').append(port).append('\n');
-        sb.append("CollectedFiles: ").append(diskFileCount).append('\n');
+        sb.append("CollectedFiles: ").append(files.size()).append('\n');
         sb.append("ConnectionEventsLog: ");
         if (connectionEvents == null) {
             sb.append("unavailable\n");
@@ -229,6 +261,30 @@ final class DiagnosticsExporter {
                     .append(" bytes) -> ")
                     .append(CONNECTION_EVENTS_ENTRY)
                     .append('\n');
+        }
+        EntrySource persistedEvents = findEntryByName(files, PERSISTED_EVENTS_ENTRY);
+        sb.append("PersistedConnectionEventsLog: ");
+        if (persistedEvents != null) {
+            sb.append("included (").append(Math.max(0L, persistedEvents.file.length()))
+                    .append(" bytes) -> ").append(PERSISTED_EVENTS_ENTRY).append('\n');
+        } else {
+            sb.append("none\n");
+        }
+        EntrySource persistedPrevEvents = findEntryByName(files, PERSISTED_PREV_EVENTS_ENTRY);
+        sb.append("PersistedPrevConnectionEventsLog: ");
+        if (persistedPrevEvents != null) {
+            sb.append("included (").append(Math.max(0L, persistedPrevEvents.file.length()))
+                    .append(" bytes) -> ").append(PERSISTED_PREV_EVENTS_ENTRY).append('\n');
+        } else {
+            sb.append("none\n");
+        }
+        EntrySource lastCrash = findEntryByName(files, LAST_CRASH_ENTRY);
+        sb.append("LastCrashLog: ");
+        if (lastCrash != null) {
+            sb.append("included (").append(Math.max(0L, lastCrash.file.length()))
+                    .append(" bytes) -> ").append(LAST_CRASH_ENTRY).append('\n');
+        } else {
+            sb.append("none\n");
         }
 
         sb.append("\n--- Current Diagnostic Report ---\n");
