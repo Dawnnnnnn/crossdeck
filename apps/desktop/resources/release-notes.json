@@ -1,6 +1,11 @@
 {
   "zh-CN": [
-    "1.8.1 更新内容",
+    "1.8.2 更新内容",
+    "修复 Android 连接后光标正常但画面一直转圈无首帧的问题：根除 MediaCodec 异步回调死锁与失败态忙等、放宽冷启等待并防止误杀无软解兜底的 H.265 硬件解码器，移除高危 operating-rate=32767 与默认厂商私有参数，并新增 4 档运行期自动降级与 H.265 2 秒首帧看门狗。",
+    "修复 Android 点击悬浮球关闭会话时因退场动画回调触发空指针导致整个应用直接闪退的问题，并同步加固 SDR 色彩空间配置与 AAudio 停止竞态。",
+    "修复 Windows 无凭据缓存首次启动时因 MSVC 文件状态检查误判导致反复循环退出的问题，同步加固全仓同类路径检查并保留严格的私密文件权限校验。",
+    "Android 诊断日志升级为跨重启脱敏持久化轮转（logs/connection-events.log / .prev.log），并自动记录未捕获异常崩溃堆栈（logs/last-crash.txt），重开应用导出诊断包可完整保留上次会话日志。",
+    "1.8.1 历史更新",
     "修复升级 1.8.0 后部分网络环境（严格 QoS 路由器、5G CGNAT 或无线 AP）因 UDP 套接字默认启用实验性 ECT(1) 标记而导致无法连接任何被控端的问题：默认恢复标准 DSCP AF41 Not-ECT，同时保留 MINIRTC_ENABLE_EXPERIMENTAL_ECN=1 环境变量实验开关。",
     "修复 macOS 原地升级后因旧 Keychain 访问控制拒绝（-25293）导致无法保存密码的问题：引入每用户 0600 硬件绑定包装的 32 字节随机主密钥并支持自动迁移与自愈，彻底避免后续升级再次触发凭据锁死。",
     "修复 Android 建立连接后在横屏状态下控制中心设置页无法下滑及底部内容被遮挡的问题，同步完善屏幕旋转后的动态重约束与会话内各类弹窗的横屏滚动支持。",
@@ -163,7 +168,12 @@
     "在 Windows 上升级时，若远程解锁组件正在使用，安装程序可延后更新该组件。收到重启提示后，可在方便时重启 Windows 完成更新。"
   ],
   "en-US": [
-    "What’s New in 1.8.1",
+    "What’s New in 1.8.2",
+    "Fixed an Android issue where the cursor worked after connecting while video stayed stuck spinning with no first frame: eliminated MediaCodec async callback deadlocks and failed-state busy-spinning, relaxed cold-start waiting to avoid killing H.265 hardware decoders without a software fallback, removed risky operating-rate=32767 and default vendor-private parameters, and added 4-tier runtime auto-degradation plus a 2-second H.265 first-frame watchdog.",
+    "Fixed an Android crash when closing a session from the floating ball caused by a null-pointer callback during the exit animation, and hardened SDR color space setup and AAudio stop race handling.",
+    "Fixed a Windows first-launch restart loop when no credential cache exists caused by misinterpreting MSVC file-status results, while hardening similar path checks across the codebase and preserving strict private-file permission checks.",
+    "Upgraded Android diagnostic logs to cross-restart redacted persistent rotation (logs/connection-events.log and .prev.log) with automatic uncaught crash stack capture (logs/last-crash.txt), so exporting diagnostics after reopening retains the full previous session log.",
+    "Earlier in 1.8.1",
     "Fixed an issue where upgrading to 1.8.0 prevented connecting to any remote host on strict QoS routers, 5G CGNAT networks, or certain APs due to experimental ECT(1) UDP socket marking being enabled by default: restored standard DSCP AF41 Not-ECT by default while retaining the MINIRTC_ENABLE_EXPERIMENTAL_ECN=1 opt-in switch.",
     "Fixed an issue where macOS in-place upgrades could no longer save passwords due to legacy Keychain ACL denials (-25293): introduced a per-user 0600 hardware-bound wrapped 32-byte random master key with automatic migration and self-healing so future upgrades will not lock credentials.",
     "Fixed an Android landscape issue after connecting where the control center settings sheet could not scroll vertically and bottom controls were clipped, and improved rotation re-clamping plus landscape scrolling for in-session dialogs.",
@@ -326,7 +336,12 @@
     "On Windows, the installer can defer updating the remote unlock component if it is in use. If prompted, restart Windows when convenient to finish the update."
   ],
   "zh-Hant": [
-    "1.8.1 更新內容",
+    "1.8.2 更新內容",
+    "修復 Android 連線後游標正常但畫面持續轉圈無首幀的問題：根除 MediaCodec 非同步回呼死鎖與失敗態忙等、放寬冷啟等待並避免誤殺無軟解兜底的 H.265 硬體解碼器，移除高風險 operating-rate=32767 與預設廠商私有參數，並新增 4 檔執行期自動降級與 H.265 2 秒首幀看門狗。",
+    "修復 Android 點擊懸浮球關閉工作階段時因退場動畫回呼觸發空指標導致整個應用程式閃退的問題，同步加固 SDR 色彩空間設定與 AAudio 停止競態。",
+    "修復 Windows 無憑證快取首次啟動時因 MSVC 檔案狀態檢查誤判導致反覆循環退出的問題，同步加固全倉同類路徑檢查並保留嚴格的私密檔案權限校驗。",
+    "Android 診斷日誌升級為跨重啟脫敏持久化輪轉（logs/connection-events.log / .prev.log），並自動記錄未捕獲例外崩潰堆疊（logs/last-crash.txt），重開應用匯出診斷包可完整保留上次工作階段日誌。",
+    "1.8.1 歷史更新",
     "修復升級 1.8.0 後在部分網路環境（嚴格 QoS 路由器、5G CGNAT 或無線 AP）因 UDP 套接字預設啟用實驗性 ECT(1) 標記導致無法連線任何被控端的問題：預設恢復標準 DSCP AF41 Not-ECT，同時保留 MINIRTC_ENABLE_EXPERIMENTAL_ECN=1 環境變數實驗開關。",
     "修復 macOS 原地升級後因舊 Keychain 存取控制拒絕（-25293）導致無法儲存密碼的問題：導入每使用者 0600 硬體綁定包裝的 32 位元組隨機主金鑰並支援自動遷移與自癒，避免後續升級再次鎖死憑證。",
     "修復 Android 連線後於橫螢幕狀態下控制中心設定頁無法下滑及底部內容被遮擋的問題，同步完善螢幕旋轉重約束與工作階段內彈窗的橫螢幕捲動支援。",
@@ -489,7 +504,12 @@
     "在 Windows 上升級時，若遠端解鎖元件正在使用中，可延後更新。若安裝程式提示需要重新啟動，可在方便時重新啟動 Windows 完成更新。"
   ],
   "ru-RU": [
-    "Что нового в версии 1.8.1",
+    "Что нового в версии 1.8.2",
+    "Исправлена проблема на Android, при которой курсор работал после подключения, но видео бесконечно крутилось без первого кадра: устранены взаимная блокировка асинхронных колбэков MediaCodec и активное ожидание в состоянии ошибки, увеличено время холодного старта без ложного отключения аппаратного декодера H.265, удалены рискованный operating-rate=32767 и вендорные параметры по умолчанию, добавлены 4-уровневая автоматическая деградация в рантайме и 2-секундный watchdog первого кадра H.265.",
+    "Исправлен вылет всего приложения Android при закрытии сеанса через плавающую кнопку из-за разыменования null-ссылки в анимации выхода, а также усилена защита настройки SDR DataSpace и состояния гонки при остановке AAudio.",
+    "Исправлен цикл перезапусков при первом запуске Windows без кэша учётных данных из-за неверной трактовки статуса файла в MSVC, усилены аналогичные проверки путей по всему проекту с сохранением строгой проверки прав доступа.",
+    "Диагностические журналы Android переведены на сохраняемую между перезапусками анонимизированную ротацию (logs/connection-events.log и .prev.log) с автоматической записью стека неперехваченных сбоев (logs/last-crash.txt), чтобы экспорт после перезапуска сохранял полный журнал прошлой сессии.",
+    "Ранее в 1.8.1",
     "Исправлена ошибка после обновления до 1.8.0, из-за которой в сетях со строгими маршрутизаторами QoS, 5G CGNAT или некоторыми точками доступа не удавалось подключиться ни к одному хосту из-за экспериментальной маркировки UDP ECT(1) по умолчанию: возвращен стандартный DSCP AF41 Not-ECT с сохранением экспериментального флага MINIRTC_ENABLE_EXPERIMENTAL_ECN=1.",
     "Исправлена ошибка на macOS после обновления поверх, когда отказ ACL старой связки ключей (-25293) не позволял сохранять пароли: внедрен случайный 32-байтный мастер-ключ с аппаратной оберткой (права 0600), автоматической миграцией и самовосстановлением.",
     "Исправлена прокрутка страницы настроек центра управления в альбомной ориентации на Android после подключения и обрезание нижней части интерфейса, а также улучшена адаптация при повороте экрана и прокрутка диалогов в сессии.",
@@ -652,6 +672,11 @@
     "Если компонент удалённой разблокировки используется, установщик может отложить его обновление. При появлении соответствующего сообщения перезагрузите Windows в удобное время, чтобы завершить обновление."
   ],
   "ja": [
+    "1.8.2 の更新内容",
+    "Android で接続後にカーソルは動くのに映像が読み込み中のまま初回フレームが表示されない問題を修正：MediaCodec 非同期コールバックのデッドロックと失敗時のビジーウェイトを解消し、コールドスタート待機を緩和してソフトウェア代替のない H.265 ハードウェアデコーダの誤終了を防止、高リスクな operating-rate=32767 と既定のベンダー固有パラメータを削除し、4 段階の実行時自動フォールバックと H.265 2 秒初回フレームウォッチドッグを追加しました。",
+    "Android でフローティングボールからセッションを閉じる際に終了アニメーションのコールバックで NullPointerException が発生しアプリ全体がクラッシュする問題を修正し、SDR 色空間設定と AAudio 停止時の競合対策も強化しました。",
+    "Windows で認証キャッシュ未作成の初回起動時に MSVC のファイル状態判定の誤認により再起動ループに陥る問題を修正し、同様のパス判定をコードベース全体で強化しつつ厳格な権限チェックを維持しました。",
+    "Android の診断ログを再起動をまたいで保持される匿名化ローテーション（logs/connection-events.log / .prev.log）へ強化し、未捕捉例外のクラッシュスタック（logs/last-crash.txt）も自動保存するよう改善しました。",
     "1.8.1 の更新内容",
     "1.8.0 へのアップデート後、厳格な QoS ルーターや 5G CGNAT、一部の無線 AP 環境で UDP の実験的 ECT(1) マーキングが既定で有効になっていたため接続先へ一切接続できなくなる不具合を修正しました。既定値を標準の DSCP AF41 Not-ECT に戻し、MINIRTC_ENABLE_EXPERIMENTAL_ECN=1 環境変数での実験的有効化を維持します。",
     "macOS で上書きアップデート後に旧 Keychain のアクセス制御拒否（-25293）によりパスワードを保存できなくなる不具合を修正しました。ユーザー単位の 0600 ハードウェア保護付き 32 バイトランダムマスター鍵と自動移行・自己修復を導入しています。",
@@ -815,7 +840,12 @@
     "Windows でリモートロック解除コンポーネントが使用中の場合、更新を延期できるようになりました。再起動の案内が表示されたら、都合のよいときに Windows を再起動して更新を完了してください。"
   ],
   "ko": [
-    "1.8.1 업데이트 내용",
+    "1.8.2 업데이트 내용",
+    "Android 연결 후 커서는 정상 동작하지만 영상이 계속 로딩되며 첫 프레임이 나오지 않는 문제를 수정했습니다: MediaCodec 비동기 콜백 교착 상태와 실패 상태 바쁜 대기를 제거하고, 콜드 스타트 대기를 완화해 소프트웨어 대체가 없는 H.265 하드웨어 디코더의 오종료를 방지했으며, 위험한 operating-rate=32767 및 기본 벤더 전용 파라미터를 제거하고 4단계 런타임 자동 강등과 H.265 2초 첫 프레임 워치독을 추가했습니다.",
+    "Android에서 플로팅 볼로 세션을 닫을 때 종료 애니메이션 콜백의 널 포인터 예외로 앱 전체가 즉시 종료되는 크래시를 수정하고, SDR 색공간 설정 및 AAudio 중지 경쟁 상태 보호를 강화했습니다.",
+    "Windows에서 자격 증명 캐시가 없는 최초 실행 시 MSVC 파일 상태 판별 오판으로 반복 종료되는 문제를 수정했으며, 코드베이스 전반의 유사 경로 검사를 함께 보강하고 엄격한 권한 검증을 유지했습니다.",
+    "Android 진단 로그를 재시작 이후에도 유지되는 익명화 영구 순환 로그(logs/connection-events.log / .prev.log)로 업그레이드하고 미처리 예외 크래시 스택(logs/last-crash.txt)을 자동 기록하여, 앱 재실행 후 내보내기 시 이전 세션 로그를 온전히 보존합니다.",
+    "1.8.1 이전 업데이트",
     "1.8.0 업데이트 이후 엄격한 QoS 라우터, 5G CGNAT 또는 일부 무선 AP 환경에서 UDP 소켓의 실험적 ECT(1) 표시가 기본 활성화되어 원격 호스트에 전혀 연결되지 않던 문제를 수정했습니다. 기본값을 표준 DSCP AF41 Not-ECT로 복원하고 MINIRTC_ENABLE_EXPERIMENTAL_ECN=1 환경 변수 실험 스위치를 유지합니다.",
     "macOS 덮어쓰기 업데이트 이후 기존 Keychain 접근 제어 거부(-25293)로 비밀번호를 저장할 수 없던 문제를 수정했습니다. 사용자별 0600 하드웨어 결합 32바이트 무작위 마스터 키와 자동 마이그레이션 및 자가 복구 기능을 도입했습니다.",
     "Android 연결 후 가로 모드에서 제어 센터 설정 화면을 아래로 스크롤할 수 없고 하단이 잘리던 문제를 수정했으며, 화면 회전 재조정과 세션 내 대화상자 가로 스크롤을 함께 개선했습니다.",
@@ -978,7 +1008,12 @@
     "Windows에서 원격 잠금 해제 구성 요소가 사용 중이면 설치 프로그램이 해당 업데이트를 미룰 수 있습니다. 다시 시작하라는 안내가 표시되면 편한 시간에 Windows를 다시 시작해 업데이트를 완료하세요."
   ],
   "de": [
-    "Neuerungen in 1.8.1",
+    "Neuerungen in 1.8.2",
+    "Behoben, dass unter Android nach dem Verbinden zwar der Mauszeiger funktionierte, das Video aber ohne ersten Frame dauerhaft lud: MediaCodec-Async-Callback-Deadlocks und Busy-Spinning im Fehlerzustand beseitigt, Kaltstart-Wartezeit gelockert um H.265-Hardwaredecoder ohne Software-Fallback nicht fälschlich zu beenden, riskantes operating-rate=32767 sowie standardmäßige Hersteller-Privatparameter entfernt und eine 4-stufige automatische Laufzeit-Herabstufung samt 2-Sekunden-Watchdog für den ersten H.265-Frame ergänzt.",
+    "Absturz der gesamten Android-App beim Schließen einer Sitzung über den schwebenden Button durch eine Nullzeiger-Ausnahme während der Ausblend-Animation behoben sowie SDR-Farbraumkonfiguration und AAudio-Stopp-Wettlaufbedingungen abgesichert.",
+    "Start-Neustartschleife unter Windows beim ersten Start ohne Anmeldedaten-Cache durch fehlinterpretierte MSVC-Dateistatusprüfungen behoben; gleichartige Pfadprüfungen im gesamten Codebestand gehärtet und strenge Berechtigungsprüfungen beibehalten.",
+    "Android-Diagnoseprotokolle auf neustartübergreifende, anonymisierte persistente Rotation (logs/connection-events.log und .prev.log) mit automatischer Aufzeichnung unbehandelter Absturz-Stacktraces (logs/last-crash.txt) umgestellt, sodass Exporte nach einem Neustart die vorherige Sitzung vollständig enthalten.",
+    "Früher in 1.8.1",
     "Problem behoben, bei dem nach dem Update auf 1.8.0 in Netzwerken mit strikten QoS-Routern, 5G-CGNAT oder bestimmten WLAN-APs aufgrund standardmäßig aktivierter experimenteller UDP-ECT(1)-Markierung keine Verbindung zu entfernten Hosts hergestellt werden konnte: Standardmäßig wird wieder DSCP AF41 Not-ECT verwendet; der experimentelle Schalter MINIRTC_ENABLE_EXPERIMENTAL_ECN=1 bleibt erhalten.",
     "Problem nach direkten macOS-Updates behoben, bei dem Passwörter wegen älterer Keychain-ACL-Ablehnungen (-25293) nicht mehr gespeichert werden konnten: Ein benutzerspezifischer 0600 hardwaregebundener 32-Byte-Zufalls-Master-Key mit automatischer Migration und Selbstheilung wurde eingeführt.",
     "Problem unter Android im Querformat nach Verbindungsaufbau behoben, bei dem die Einstellungsseite im Kontrollzentrum nicht vertikal gescrollt werden konnte und der untere Bereich abgeschnitten war; zudem wurden die Neuberechnung nach Bildschirmrotation und das Querformat-Scrollen von Sitzungsdialogen verbessert.",
@@ -1141,7 +1176,12 @@
     "Ist die Komponente zur Fernentsperrung in Gebrauch, kann das Installationsprogramm die Aktualisierung verschieben. Starten Sie Windows bei entsprechender Aufforderung zu einem passenden Zeitpunkt neu, um das Update abzuschließen."
   ],
   "fr": [
-    "Nouveautés de la 1.8.1",
+    "Nouveautés de la 1.8.2",
+    "Correction d’un problème sur Android où le curseur répondait après la connexion mais la vidéo tournait indéfiniment sans première image : suppression des interblocages des callbacks asynchrones MediaCodec et de l’attente active en état d’échec, assouplissement du démarrage à froid pour éviter d’arrêter à tort le décodeur matériel H.265 sans repli logiciel, retrait du paramètre risqué operating-rate=32767 et des paramètres privés constructeur par défaut, avec ajout d’une dégradation automatique à 4 niveaux et d’un chien de garde de 2 s sur la première image H.265.",
+    "Correction d’un plantage immédiat de l’application Android lors de la fermeture d’une session via la bulle flottante, provoqué par un pointeur nul pendant l’animation de sortie, ainsi que renforcement de l’espace colorimétrique SDR et de la synchronisation d’arrêt AAudio.",
+    "Correction d’une boucle de redémarrage au premier lancement sur Windows en l’absence de cache d’identifiants due à une mauvaise interprétation de l’état de fichier MSVC, avec durcissement des vérifications de chemin similaires dans tout le dépôt tout en conservant le contrôle strict des permissions.",
+    "Passage des journaux de diagnostic Android à une rotation persistante anonymisée conservée après redémarrage (logs/connection-events.log et .prev.log), avec enregistrement automatique des traces d’exceptions non interceptées (logs/last-crash.txt) afin que l’export après réouverture conserve la session précédente.",
+    "Précédemment dans 1.8.1",
     "Correction d’un problème après la mise à jour vers 1.8.0 empêchant toute connexion aux hôtes distants sur certains routeurs QoS stricts, réseaux 5G CGNAT ou points d’accès Wi-Fi en raison du marquage UDP expérimental ECT(1) activé par défaut : retour au DSCP AF41 Not-ECT standard tout en conservant la variable MINIRTC_ENABLE_EXPERIMENTAL_ECN=1.",
     "Correction d’un problème sur macOS après mise à jour sur place où le refus ACL de l’ancien trousseau (-25293) empêchait d’enregistrer les mots de passe : ajout d’une clé maître aléatoire de 32 octets par utilisateur en 0600 protégée matériellement, avec migration automatique et auto-réparation.",
     "Correction sur Android en mode paysage après connexion de l’impossibilité de faire défiler verticalement les paramètres du centre de contrôle et du rognage inférieur, avec amélioration du recalibrage à la rotation et du défilement des boîtes de dialogue en session.",
@@ -1304,7 +1344,12 @@
     "Si le composant de déverrouillage à distance est en cours d’utilisation, le programme d’installation peut reporter sa mise à jour. Si vous y êtes invité, redémarrez Windows à votre convenance pour la terminer."
   ],
   "es": [
-    "Novedades de la versión 1.8.1",
+    "Novedades de la versión 1.8.2",
+    "Se corrigió un problema en Android donde el cursor funcionaba tras conectar pero el vídeo se quedaba cargando sin primer fotograma: se eliminaron el interbloqueo de callbacks asíncronos de MediaCodec y la espera activa en estado fallido, se amplió la espera de arranque en frío para no detener erróneamente decodificadores H.265 por hardware sin respaldo por software, se eliminaron operating-rate=32767 y parámetros privados del fabricante por defecto, y se añadieron degradación automática de 4 niveles y un watchdog de 2 s para el primer fotograma H.265.",
+    "Se corrigió un cierre inesperado de toda la aplicación Android al cerrar la sesión desde el botón flotante causado por una referencia nula durante la animación de salida, y se reforzaron la configuración de espacio de color SDR y la concurrencia al detener AAudio.",
+    "Se corrigió el bucle de reinicio en el primer inicio en Windows sin caché de credenciales provocado por una interpretación errónea del estado de archivo de MSVC, reforzando comprobaciones similares en todo el proyecto sin relajar la validación estricta de permisos.",
+    "Los registros de diagnóstico de Android ahora usan rotación persistente anonimizada entre reinicios (logs/connection-events.log y .prev.log) y guardan automáticamente la traza de excepciones no controladas (logs/last-crash.txt), conservando los registros de la sesión anterior al reabrir y exportar.",
+    "Anteriormente en 1.8.1",
     "Corregido un fallo tras actualizar a 1.8.0 que impedía conectar con cualquier equipo remoto en redes con routers QoS estrictos, 5G CGNAT o ciertos puntos de acceso debido al marcado UDP experimental ECT(1) activado por defecto: se restaura DSCP AF41 Not-ECT estándar y se mantiene la opción experimental MINIRTC_ENABLE_EXPERIMENTAL_ECN=1.",
     "Corregido el problema en macOS tras actualizar sobre la misma instalación donde los rechazos ACL del llavero anterior (-25293) impedían guardar contraseñas: se incorpora una clave maestra aleatoria de 32 bytes por usuario (0600) protegida por hardware con migración automática y autorreparación.",
     "Corregido el problema en Android en modo horizontal tras conectar que impedía desplazar verticalmente los ajustes del centro de control y recortaba el contenido inferior, mejorando además el reajuste al rotar la pantalla y el desplazamiento en los diálogos de sesión.",
@@ -1467,7 +1512,12 @@
     "Si el componente de desbloqueo remoto está en uso, el instalador puede aplazar su actualización. Si aparece el aviso, reinicia Windows cuando te resulte conveniente para completarla."
   ],
   "pt-BR": [
-    "Novidades da versão 1.8.1",
+    "Novidades da versão 1.8.2",
+    "Corrigido um problema no Android em que o cursor funcionava após conectar, mas o vídeo ficava carregando sem o primeiro quadro: eliminados o deadlock de callbacks assíncronos do MediaCodec e o busy-spin em estado de falha, flexibilizada a espera de inicialização a frio para evitar encerrar indevidamente decodificadores H.265 por hardware sem fallback por software, removidos operating-rate=32767 e parâmetros privados de fabricante por padrão, e adicionados degradação automática em 4 níveis e watchdog de 2 s para o primeiro quadro H.265.",
+    "Corrigida uma falha imediata de todo o aplicativo Android ao encerrar a sessão pelo botão flutuante causada por ponteiro nulo durante a animação de saída, além de reforçar a configuração de espaço de cor SDR e a condição de corrida ao parar o AAudio.",
+    "Corrigido o loop de reinicialização na primeira execução no Windows sem cache de credenciais causado por interpretação incorreta do status de arquivo no MSVC, reforçando verificações semelhantes em todo o código e mantendo a validação rigorosa de permissões.",
+    "Os logs de diagnóstico do Android foram atualizados para rotação persistente anonimizada entre reinicializações (logs/connection-events.log e .prev.log) com gravação automática de stack traces de falhas não tratadas (logs/last-crash.txt), preservando a sessão anterior ao reabrir e exportar.",
+    "Anteriormente na versão 1.8.1",
     "Corrigido um problema após atualizar para 1.8.0 que impedia a conexão com qualquer host remoto em roteadores com QoS rigoroso, redes 5G CGNAT ou certos pontos de acesso devido à marcação UDP experimental ECT(1) ativada por padrão: restaurado o padrão DSCP AF41 Not-ECT mantendo a opção experimental MINIRTC_ENABLE_EXPERIMENTAL_ECN=1.",
     "Corrigido um erro após atualização local no macOS em que recusas de ACL do Keychain antigo (-25293) impediam salvar senhas: introduzida uma chave mestra aleatória de 32 bytes por usuário (0600) vinculada ao hardware com migração automática e autorrecuperação.",
     "Corrigido o problema no Android em modo paisagem após conectar que impedia a rolagem vertical da página de configurações da central de controle e cortava a parte inferior, além de aprimorar o reajuste na rotação e a rolagem de diálogos durante a sessão.",
@@ -1630,7 +1680,12 @@
     "Se o componente de desbloqueio remoto estiver em uso, o instalador poderá adiar a atualização dele. Se solicitado, reinicie o Windows quando for conveniente para concluir a atualização."
   ],
   "tr": [
-    "1.8.1 sürümündeki yenilikler",
+    "1.8.2 sürümündeki yenilikler",
+    "Android'de bağlantı kurulduktan sonra imlecin çalışmasına rağmen görüntünün ilk kare gelmeden sürekli dönmesi sorunu giderildi: MediaCodec eşzamansız geri çağırma kilitlenmesi ve hata durumunda meşgul bekleme kaldırıldı, yazılım yedeği olmayan H.265 donanım çözücülerinin yanlışlıkla kapatılmasını önlemek için soğuk başlatma beklemesi esnetildi, riskli operating-rate=32767 ve varsayılan üretici özel parametreleri kaldırıldı; 4 kademeli çalışma zamanı otomatik düşürme ve 2 saniyelik H.265 ilk kare gözcüsü eklendi.",
+    "Android'de yüzen düğmeden oturum kapatılırken çıkış animasyonu geri çağırmasındaki boş işaretçi nedeniyle tüm uygulamanın çökmesi düzeltildi; SDR renk uzayı ayarı ve AAudio durdurma yarış durumu da güçlendirildi.",
+    "Windows'ta kimlik bilgisi önbelleği olmadan ilk açılışta MSVC dosya durumu kontrolünün yanlış yorumlanması nedeniyle oluşan döngüsel çıkış sorunu giderildi; kod tabanındaki benzer yol kontrolleri sıkı izin doğrulaması korunarak güçlendirildi.",
+    "Android tanılama günlükleri yeniden başlatmalar arasında korunan anonimleştirilmiş kalıcı döndürmeye (logs/connection-events.log ve .prev.log) yükseltildi ve yakalanmayan çökme yığın izlerinin (logs/last-crash.txt) otomatik kaydedilmesi eklenerek yeniden açıldıktan sonra önceki oturum günlüklerinin eksiksiz dışa aktarılması sağlandı.",
+    "1.8.1 önceki değişiklikler",
     "1.8.0 sürümüne yükselttikten sonra deneysel UDP ECT(1) işaretlemesinin varsayılan olarak açık olması nedeniyle katı QoS yönlendiricileri, 5G CGNAT veya bazı erişim noktalarında hiçbir uzak cihaza bağlanılamaması sorunu giderildi: varsayılan olarak standart DSCP AF41 Not-ECT geri yüklendi ve MINIRTC_ENABLE_EXPERIMENTAL_ECN=1 deneysel seçeneği korundu.",
     "macOS yerinde güncelleme sonrasında eski Keychain ACL reddi (-25293) nedeniyle parolaların kaydedilememesi sorunu giderildi: otomatik geçiş ve kendi kendini onarma destekli, kullanıcı başına 0600 donanıma bağlı 32 bayt rastgele ana anahtar eklendi.",
     "Android'de bağlantı kurulduktan sonra yatay modda kontrol merkezi ayarlar sayfasının aşağı kaydırılamaması ve alt kısmın kesilmesi sorunu düzeltildi; ekran döndürme yeniden hizalaması ve oturum içi pencerelerin yatay kaydırması iyileştirildi.",
@@ -1793,7 +1848,12 @@
     "Uzaktan kilit açma bileşeni kullanımdaysa yükleyici bileşenin güncellemesini erteleyebilir. Yeniden başlatma uyarısı görürseniz güncellemeyi tamamlamak için uygun olduğunuzda Windows’u yeniden başlatın."
   ],
   "he": [
-    "מה חדש בגרסה 1.8.1",
+    "מה חדש בגרסה 1.8.2",
+    "תוקנה תקלה ב-Android שבה הסמן פעל לאחר החיבור אך הווידאו נתקע בטעינה ללא פריים ראשון: בוטלו קיפאון הדדי בקריאות אסינכרוניות של MediaCodec ולולאת המתנה במצב שגיאה, הורחבה המתנת ההפעלה הקרה כדי למנוע סגירה שגויה של מפענח H.265 בחומרה ללא גיבוי תוכנה, הוסרו operating-rate=32767 ופרמטרים פרטיים של יצרנים כברירת מחדל, ונוספו הורדת רמה אוטומטית ב-4 דרגות וכלב שמירה של 2 שניות לפריים ראשון ב-H.265.",
+    "תוקנה קריסה מיידית של אפליקציית Android בעת סגירת שיחה מהכפתור הצף שנגרמה מהפניית null באנימציית היציאה, וחוזקו הגדרת מרחב הצבע SDR וטיפול במרוץ עצירה של AAudio.",
+    "תוקנה לולאת יציאה והפעלה מחדש בהפעלה ראשונה ב-Windows ללא מטמון אישורים שנגרמה מפענוח שגוי של בדיקת סטטוס קובץ ב-MSVC, תוך חיזוק בדיקות נתיב דומות בכל הקוד ושמירה על אימות הרשאות מחמיר.",
+    "יומני האבחון ב-Android שודרגו לסבב קבצים מתמיד ואנונימי שנשמר בין הפעלות מחדש (logs/connection-events.log ו-.prev.log) עם שמירה אוטומטית של מחסנית קריסות שלא נתפסו (logs/last-crash.txt), כך שייצוא לאחר פתיחה מחדש משמר את יומני השיחה הקודמת.",
+    "קודם בגרסה 1.8.1",
     "תוקנה תקלה שלאחר שדרוג ל-1.8.0 מנעה התחברות לכל מחשב מרוחק ברשתות עם נתבי QoS מחמירים, 5G CGNAT או נקודות גישה מסוימות עקב הפעלת ברירת מחדל של סימון UDP ניסיוני ECT(1): הוחזרה ברירת המחדל התקנית DSCP AF41 Not-ECT תוך שמירת המתג הניסיוני MINIRTC_ENABLE_EXPERIMENTAL_ECN=1.",
     "תוקנה תקלה ב-macOS שלאחר שדרוג במקום מנעה שמירת סיסמאות עקב דחיית ACL של Keychain ישן (-25293): נוסף מפתח ראשי אקראי בן 32 בתים לכל משתמש (0600) מעוגן חומרה עם מעבר אוטומטי ותיקון עצמי.",
     "תוקנה תקלה ב-Android במצב לרוחב לאחר חיבור שבה לא ניתן היה לגלול את דף ההגדרות של מרכז הבקרה והחלק התחתון נחתך, ושופרו ההתאמה בסיבוב מסך והגלילה של חלונות שיחה במצב לרוחב.",
@@ -1956,7 +2016,12 @@
     "אם הרכיב לביטול נעילה מרחוק נמצא בשימוש, תוכנית ההתקנה יכולה לדחות את עדכונו. אם תתבקשו להפעיל מחדש את Windows, עשו זאת בזמן שנוח לכם כדי להשלים את העדכון."
   ],
   "vi": [
-    "Có gì mới trong phiên bản 1.8.1",
+    "Có gì mới trong phiên bản 1.8.2",
+    "Khắc phục lỗi trên Android khiến con trỏ vẫn hoạt động sau khi kết nối nhưng màn hình cứ xoay vòng không ra khung hình đầu tiên: loại bỏ deadlock callback bất đồng bộ của MediaCodec và vòng lặp chờ bận ở trạng thái lỗi, nới thời gian chờ khởi động nguội để tránh đóng nhầm bộ giải mã phần cứng H.265 không có giải mã phần mềm dự phòng, gỡ bỏ operating-rate=32767 rủi ro cùng các tham số riêng của hãng mặc định, đồng thời bổ sung cơ chế tự hạ cấp 4 mức khi chạy và watchdog khung hình đầu 2 giây cho H.265.",
+    "Khắc phục sự cố văng ngay toàn bộ ứng dụng Android khi bấm nút nổi để đóng phiên do lỗi con trỏ rỗng trong hoạt ảnh thoát, đồng thời gia cố thiết lập không gian màu SDR và điều kiện tranh chấp khi dừng AAudio.",
+    "Khắc phục vòng lặp thoát và khởi động lại khi mở lần đầu trên Windows chưa có bộ đệm thông tin xác thực do hiểu nhầm trạng thái tệp của MSVC, đồng thời gia cố các kiểm tra đường dẫn tương tự trên toàn dự án nhưng vẫn giữ kiểm tra quyền tệp riêng tư nghiêm ngặt.",
+    "Nâng cấp nhật ký chẩn đoán Android sang cơ chế xoay vòng bền vững đã ẩn danh xuyên suốt lần khởi động lại (logs/connection-events.log và .prev.log), kèm tự động lưu dấu vết ngoại lệ gây sập (logs/last-crash.txt) để khi mở lại và xuất chẩn đoán vẫn giữ đủ nhật ký phiên trước.",
+    "Trước đó trong bản 1.8.1",
     "Khắc phục sự cố sau khi nâng cấp lên 1.8.0 không thể kết nối tới bất kỳ máy chủ từ xa nào trên router QoS nghiêm ngặt, mạng 5G CGNAT hoặc một số điểm phát Wi-Fi do bật mặc định đánh dấu UDP thử nghiệm ECT(1): khôi phục chuẩn DSCP AF41 Not-ECT mặc định và giữ công tắc thử nghiệm MINIRTC_ENABLE_EXPERIMENTAL_ECN=1.",
     "Khắc phục lỗi sau khi nâng cấp tại chỗ trên macOS khiến không thể lưu mật khẩu do từ chối ACL của Keychain cũ (-25293): áp dụng khóa chính ngẫu nhiên 32 byte riêng theo người dùng (0600) bọc gắn phần cứng với cơ chế tự động di chuyển và tự phục hồi.",
     "Khắc phục lỗi trên Android ở chế độ xoay ngang sau khi kết nối khiến trang cài đặt trung tâm điều khiển không thể cuộn dọc và bị che phần dưới, đồng thời hoàn thiện căn chỉnh lại khi xoay màn hình và cuộn ngang cho các hộp thoại trong phiên.",
