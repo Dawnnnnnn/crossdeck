@@ -1,11 +1,16 @@
-import { createServer, createConnection, type Server, type Socket } from "node:net";
-import { chmod, readFile, readdir, unlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { createServer, type Server, type Socket } from "node:net";
+import { chmod, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { Failure, equal, failure, id, parse, token, type Data } from "./common.js";
 import { Sessions, type View } from "./sessions.js";
 import { uiAction } from "./ui-actions.js";
+import {
+  connectValidatedIpc,
+  createPrivateIpcEndpoint,
+  validateIpcEndpoint,
+  type IpcValidationOptions,
+} from "./ipc.js";
 
 const frameSchema = z.strictObject({
   columns: z.int().min(1).max(160),
@@ -20,12 +25,13 @@ export class TerminalPanel {
   private server?: Server;
   private starting?: Promise<void>;
   private endpoint?: string;
+  private cleanupDir?: string;
   private descriptor?: string;
   private closed = false;
   private sockets = new Set<Socket>();
   private frames = new Set<string>();
   private frameTimes = new Map<string, number>();
-  constructor(private sessions: Sessions) {}
+  constructor(private sessions: Sessions, private ipcOptions?: IpcValidationOptions) {}
 
   async open(view: View): Promise<Data> {
     await this.start();
@@ -44,10 +50,10 @@ export class TerminalPanel {
   private async start() {
     if (this.closed) throw new Failure("PANEL_CLOSED");
     this.starting ??= (async () => {
-      const secret = token(), suffix = token().slice(0, 20);
-      this.endpoint = process.platform === "win32"
-        ? `\\\\.\\pipe\\crossdesk-terminal-${suffix}`
-        : join(tmpdir(), `cd-term-${suffix}.sock`);
+      const secret = token();
+      const ipc = createPrivateIpcEndpoint("terminal", this.ipcOptions);
+      this.endpoint = ipc.endpoint;
+      this.cleanupDir = ipc.cleanupDir;
       this.server = createServer((socket) => {
         this.sockets.add(socket);
         const controller = new AbortController();
@@ -101,7 +107,7 @@ export class TerminalPanel {
         this.server!.listen(this.endpoint!, resolve);
       });
       if (process.platform !== "win32") await chmod(this.endpoint, 0o600);
-      this.descriptor = join(this.sessions.store.directory, `terminal-${process.pid}-${suffix}.json`);
+      this.descriptor = join(this.sessions.store.directory, `terminal-${process.pid}-${ipc.suffix}.json`);
       await writeFile(this.descriptor, JSON.stringify({ endpoint: this.endpoint, secret }), { mode: 0o600, flag: "wx" });
       if (this.closed) throw new Failure("PANEL_CLOSED");
     })().catch(async (error) => {
@@ -117,6 +123,7 @@ export class TerminalPanel {
     if (this.server?.listening) this.server.close();
     if (this.descriptor) await unlink(this.descriptor).catch(() => {});
     if (this.endpoint && process.platform !== "win32") await unlink(this.endpoint).catch(() => {});
+    if (this.cleanupDir) await rm(this.cleanupDir, { recursive: true, force: true }).catch(() => {});
   }
   async close() {
     this.closed = true;
@@ -126,14 +133,31 @@ export class TerminalPanel {
 }
 
 export class TerminalClient {
-  private constructor(private endpoint: string, private secret: string, private view: string) {}
-  static async attach(directory: string, view: string) {
+  private constructor(
+    private endpoint: string,
+    private secret: string,
+    private view: string,
+    private ipcOptions?: IpcValidationOptions,
+  ) {}
+  static async attach(directory: string, view: string, ipcOptions?: IpcValidationOptions) {
     parse(id, view);
     for (const file of await readdir(directory)) {
       if (!/^terminal-\d+-[a-zA-Z0-9_-]+\.json$/.test(file)) continue;
       try {
         const d = JSON.parse(await readFile(join(directory, file), "utf8"));
-        const client = new TerminalClient(d.endpoint, d.secret, view);
+        if (
+          !d ||
+          typeof d !== "object" ||
+          Array.isArray(d) ||
+          typeof d.secret !== "string" ||
+          d.secret.length < 16 ||
+          d.secret.length > 256
+        ) {
+          continue;
+        }
+        const validatedEndpoint = validateIpcEndpoint(d.endpoint, "terminal", ipcOptions);
+        if (!validatedEndpoint) continue;
+        const client = new TerminalClient(validatedEndpoint, d.secret, view, ipcOptions);
         await client.call("ready", {}, 2000);
         return client;
       } catch { /* An unrelated or exited MCP instance. */ }
@@ -142,7 +166,11 @@ export class TerminalClient {
   }
   call(method: string, args: Data = {}, timeout = 45000): Promise<Data> {
     return new Promise((resolve, reject) => {
-      const socket = createConnection(this.endpoint);
+      const socket = connectValidatedIpc(this.endpoint, "terminal", this.ipcOptions);
+      if (!socket) {
+        reject(new Failure("PANEL_CLOSED"));
+        return;
+      }
       let buffer = Buffer.alloc(0), settled = false;
       const finish = (error?: Failure, result?: Data) => {
         if (settled) return;

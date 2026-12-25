@@ -18,6 +18,7 @@ import { Sessions, type View } from "./sessions.js";
 import { BrowserPanel } from "./browser.js";
 import { browserHost } from "./browser-host.js";
 import { TerminalPanel } from "./terminal.js";
+import { FileTransferSandbox } from "./file-sandbox.js";
 import { uiAction, uiSchemas, type UIAction } from "./ui-actions.js";
 import {
   id,
@@ -80,13 +81,22 @@ export function createServer(
   sessions: Sessions,
   browser: BrowserPanel,
   terminal: TerminalPanel,
+  options: { fileRoots?: string[]; fileSandbox?: FileTransferSandbox } = {},
 ): McpServer {
+  const fileSandbox =
+    options.fileSandbox ??
+    (options.fileRoots
+      ? new FileTransferSandbox({
+          allowedRoots: options.fileRoots,
+          configDir: sessions.store.directory,
+        })
+      : sessions.fileSandbox);
   const server = new McpServer(
     { name: "crossdesk-mcp", version: VERSION },
     {
       capabilities: { tools: {}, resources: {} },
       instructions:
-        "Remote computer control. Open a panel for the user to select and authorize a device. Never request passwords in chat. In Codex, the default panel is the host built-in browser/sidebar for every user; no personal agent instructions are required. DeepSeek Harness Desktop also defaults to a host sidebar, opened automatically by the CrossDesk MCP plugin’s built-in sidebar integration. Its HTTP launcher replaces the file launcher rejected by Harness. If that plugin is unavailable, explain how to install it or provide a Markdown link for Open in sidebar. Other clients keep their local environment and system browser defaults. Explicit panel and launch settings override these defaults. Whenever browser_launch_url is returned, immediately open that local launcher using the host browser-open tool (or let the DeepSeek Harness CrossDesk plugin handle it) before waiting for authorization or continuing the remote task, even if the connection is already ready. Do not wait for the user to ask to open the sidebar. Do not read or quote its contents; it contains a one-time pairing credential. In Codex, use open_in_codex with target.type=browser, target.url=browser_launch_url, placement=right. If the host has no browser-open tool, explain the limitation and show pairing_command for the user to run locally; do not claim the sidebar is open. Reissue expired launchers with crossdesk_open_browser using the existing view_id, without reconnecting. When a remote task is pending, immediately follow crossdesk_open with crossdesk_get_session(view_id, wait_ms: 25000) in the same turn. Repeat bounded waits on wait_timed_out until ready or the user cancels; do not ask the user to type a connection confirmation or click Continue. On ready, continue the requested task within current authorization. When state is reconnecting, continue bounded waits for the explicitly enabled recovery policy. Use the returned session_id after recovery and inspect a fresh screenshot. On closed/failed, stop waiting and do not automatically reconnect. Reuse the active session and its advertised automation capabilities. Prefer desktop_action for supported URL/app/accessibility operations. Use a recent screenshot observation for coordinate input; reuse action results instead of taking duplicate screenshots. Group fixed inputs that need no intermediate visual decision into a short action sequence, and wait for a relevant visual region or UI condition in that same call. Coordinates refer to the observation image. If the remote system is locked, focus its visible password field, take a fresh screenshot and call crossdesk_unlock. A saved system password is used automatically; otherwise the local panel asks the user. Wait with crossdesk_get_session(unlock_request_id, wait_ms: 25000), then verify a fresh screenshot before continuing the original task. Submitted actions are not remote execution acknowledgements. Never replay actions after uncertain outcomes. Human pause can only be resumed in the user panel.",
+        "Remote computer control. Open a panel for the user to select and authorize a device. Never request passwords in chat. Browser panels are opened through a private host channel (in DeepSeek Harness Desktop via the plugin's private local IPC bridge, and in other desktop clients directly by the local host process); one-time launch tokens are never returned in tool outputs. If a panel could not open automatically, show pairing_command for the user to run locally; do not claim the panel is open. Reissue expired launches with crossdesk_open_browser using the existing view_id, without reconnecting. When a remote task is pending, immediately follow crossdesk_open with crossdesk_get_session(view_id, wait_ms: 25000) in the same turn. Repeat bounded waits on wait_timed_out until ready or the user cancels; do not ask the user to type a connection confirmation or click Continue. On ready, continue the requested task within current authorization. When state is reconnecting, continue bounded waits for the explicitly enabled recovery policy. Use the returned session_id after recovery and inspect a fresh screenshot. On closed/failed, stop waiting and do not automatically reconnect. Reuse the active session and its advertised automation capabilities. Prefer desktop_action for supported URL/app/accessibility operations. Use a recent screenshot observation for coordinate input; reuse action results instead of taking duplicate screenshots. Group fixed inputs that need no intermediate visual decision into a short action sequence, and wait for a relevant visual region or UI condition in that same call. Coordinates refer to the observation image. If the remote system is locked, focus its visible password field, take a fresh screenshot and call crossdesk_unlock. A saved system password is used automatically; otherwise the local panel asks the user. Wait with crossdesk_get_session(unlock_request_id, wait_ms: 25000), then verify a fresh screenshot before continuing the original task. Submitted actions are not remote execution acknowledgements. Never replay actions after uncertain outcomes. Human pause can only be resumed in the user panel. Local file transfers are strictly sandboxed to explicitly configured --file-root / CROSSDECK_MCP_FILE_ROOTS directories (or the dedicated CrossDesk-Transfers directory by default).",
     },
   );
   type Definition = {
@@ -178,7 +188,7 @@ export function createServer(
   add(
     "crossdesk_open",
     z.strictObject({ device_alias: alias.optional() }),
-    "Open CrossDesk so the user can choose a device, enter its password, and authorize this session. In Codex, defaults to browser_launch_url: immediately open it in the host sidebar without reading the launcher file or asking the user to request the sidebar. DeepSeek Harness Desktop returns an HTTP browser_launch_url handled automatically by the CrossDesk MCP plugin’s built-in sidebar integration; without that plugin, provide its installation instructions or a Markdown link for Open in sidebar. Other clients default to the local environment and system browser; explicit settings take precedence. Headless terminal environments return terminal_command, which you must show to the user to run in a separate terminal. Never run the terminal viewer in a captured tool-output channel. Returns immediately. To continue a pending remote task, call crossdesk_get_session with the returned view_id and wait_ms: 25000; no chat confirmation is needed.",
+    "Open CrossDesk so the user can choose a device, enter its password, and authorize this session. Browser panels are launched privately by the host process (or via the DeepSeek Harness plugin's private local IPC channel) without returning one-time launch tokens in tool output. If a browser cannot open automatically, show pairing_command for the user to run locally. Headless terminal environments return terminal_command, which you must show to the user to run in a separate terminal. Never run the terminal viewer in a captured tool-output channel. Returns immediately. To continue a pending remote task, call crossdesk_get_session with the returned view_id and wait_ms: 25000; no chat confirmation is needed.",
     async (p, ctx) => {
       if (p.device_alias) await sessions.store.device(p.device_alias);
       const v = sessions.create(
@@ -195,7 +205,7 @@ export function createServer(
   add(
     "crossdesk_open_browser",
     z.strictObject({ view_id: id.optional() }),
-    "Open or reissue the local browser panel using the configured launch mode. In host mode (the Codex and DeepSeek Harness default), open browser_launch_url in the host sidebar without fetching the launcher contents. The CrossDesk MCP plugin’s built-in sidebar integration opens it automatically in DeepSeek Harness Desktop. Use the existing view_id to renew an expired launcher without creating another remote connection. Strict apps/off policies deny browser fallback.",
+    "Open or reissue the local browser panel through the private host launch channel without returning one-time launch tokens in tool output. Use the existing view_id to reopen or renew the panel without creating another remote connection. Strict apps/off policies deny browser fallback.",
     async (p, ctx) => {
       if (!["auto", "browser"].includes(sessions.policy))
         throw new Failure("PANEL_POLICY_DENIED");
@@ -227,7 +237,7 @@ export function createServer(
       mode: mode.default("observe"),
       display_index: z.int().min(0).max(63).default(0),
     }),
-    "Connect only a saved, previously authorized device with available credentials. In Codex, defaults to browser_launch_url: immediately open it in the host sidebar even when the remote connection is already ready. DeepSeek Harness Desktop returns an HTTP launcher opened by the CrossDesk MCP plugin’s built-in sidebar integration. Do not fetch or read the launcher contents. AUTH_REQUIRED means the user must authorize through the panel or setup.",
+    "Connect only a saved, previously authorized device with available credentials. Browser panels open through the private host launch channel without returning launch tokens in tool output. AUTH_REQUIRED means the user must authorize through the panel or setup.",
     async (p, ctx) => {
       const selected = sessions.choose(supported(ctx), !!host(ctx));
       // Reserve panel capacity before starting a connection. Once connected,
@@ -416,10 +426,16 @@ export function createServer(
   add("crossdesk_files_transfer", z.strictObject({ session_id: id, operation_id: id,
     direction: z.enum(["upload", "download"]), paths: z.array(filePath.min(1)).min(1).max(256),
     destination: filePath.min(1) }),
-    "Upload local files/folders or download remote files/folders into an existing absolute destination directory. paths are absolute source paths. Returns a transfer operation to monitor with crossdesk_files_status. Reuse the same operation_id and arguments to query the original transfer. Existing destination files receive a distinct name on conflict.",
+    "Upload local files/folders or download remote files/folders into an existing absolute destination directory. Local upload sources and download destinations are strictly confined to configured --file-root / CROSSDECK_MCP_FILE_ROOTS directories (or ~/CrossDesk-Transfers by default) and block sensitive system/credential paths. paths are absolute source paths. Returns a transfer operation to monitor with crossdesk_files_status. Reuse the same operation_id and arguments to query the original transfer. Existing destination files receive a distinct name on conflict.",
     async (p, ctx) => {
       const { direction, ...args } = p;
-      return output(await sessions.files({ ...args, operation: direction }, ctx.mcpReq.signal));
+      const validated = fileSandbox.validateTransfer(direction, args.paths, args.destination);
+      return output(await sessions.files({
+        ...args,
+        paths: validated.paths,
+        destination: validated.destination,
+        operation: direction,
+      }, ctx.mcpReq.signal));
     });
   add("crossdesk_files_status", z.strictObject({ session_id: id, operation_id: id,
     offset: z.int().min(0).default(0) }),

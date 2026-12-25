@@ -7,6 +7,7 @@ import {
   unlink,
   open,
   chmod,
+  lstat,
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -234,6 +235,9 @@ export class DeviceStore {
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST")
           throw new Failure("CONFIG_WRITE_FAILED");
+        const before = await lstat(path).catch(() => undefined);
+        if (!before || before.isSymbolicLink())
+          throw new Failure("DEVICE_BUSY");
         const pid = Number(await readFile(path, "utf8").catch(() => "0"));
         if (!Number.isSafeInteger(pid) || pid < 1)
           throw new Failure("DEVICE_BUSY");
@@ -244,7 +248,16 @@ export class DeviceStore {
           if ((e as NodeJS.ErrnoException).code !== "ESRCH")
             throw new Failure("DEVICE_BUSY");
         }
-        await unlink(path).catch(() => {});
+        const after = await lstat(path).catch(() => undefined);
+        if (
+          after &&
+          !after.isSymbolicLink() &&
+          after.dev === before.dev &&
+          after.ino === before.ino &&
+          after.mtimeMs === before.mtimeMs
+        ) {
+          await unlink(path).catch(() => {});
+        }
       }
     }
     throw new Failure("DEVICE_BUSY");

@@ -35,6 +35,7 @@
   "scripts": {
     "build": "tsc && tsc -p tsconfig.ui.json && node scripts/build-ui.mjs && node scripts/build-harness.mjs",
     "check": "tsc --noEmit && tsc -p tsconfig.ui.json",
+    "test": "npm run build && node --test test/*.test.mjs",
     "pack:npm": "node scripts/pack.mjs"
   },
   "dependencies": {

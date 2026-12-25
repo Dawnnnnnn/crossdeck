@@ -2,6 +2,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "secure_wipe.h"
 #include "terminal_io.h"
 #include <windows.h>
 
@@ -437,6 +438,7 @@ std::string Password() {
   DWORD count;
   WriteConsoleW(output, L"Remote password: ", 17, &count, nullptr);
   std::wstring value;
+  ScopedWStringWipe value_wipe(value);
   while (!interrupted) {
     if (WaitForSingleObject(input, 100) != WAIT_OBJECT_0)
       continue;
@@ -449,16 +451,22 @@ std::string Password() {
     wchar_t c = record.Event.KeyEvent.uChar.UnicodeChar;
     if (c == L'\r') {
       auto result = Utf8(value);
-      if (result.size() <= 256)
+      ScopedStringWipe result_wipe(result);
+      if (result.size() <= 256) {
+        result_wipe.Release();
         return result;
+      }
       break;
     }
     if (c == L'\b') {
       if (!value.empty()) {
         wchar_t last = value.back();
+        value.back() = L'\0';
         value.pop_back();
-        if (last >= 0xdc00 && last <= 0xdfff && !value.empty())
+        if (last >= 0xdc00 && last <= 0xdfff && !value.empty()) {
+          value.back() = L'\0';
           value.pop_back();
+        }
       }
     } else if (c >= 32) {
       value += c;

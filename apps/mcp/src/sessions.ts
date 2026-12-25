@@ -17,6 +17,7 @@ import {
 import { DeviceStore, type Device } from "./store.js";
 import { nativeBinary, NativeClient } from "./native.js";
 import { displayEnvironment } from "./environment.js";
+import { FileTransferSandbox } from "./file-sandbox.js";
 
 // Keep the public error categories while exposing only known native reasons.
 const connectionErrors = new Map<string, string>([
@@ -102,6 +103,7 @@ interface UnlockRequest {
 }
 export class Sessions {
   readonly views = new Map<string, View>();
+  readonly fileSandbox: FileTransferSandbox;
   private current?: Session;
   private active = new Map<string, Session>();
   private replacements = new Map<string, string>();
@@ -116,7 +118,13 @@ export class Sessions {
     readonly policy: Panel,
     private nativePath?: string,
     private videoOptions?: VideoOptions,
-  ) {}
+    fileRoots?: string[],
+  ) {
+    this.fileSandbox = new FileTransferSandbox({
+      allowedRoots: fileRoots,
+      configDir: store.directory,
+    });
+  }
   choose(apps: boolean, preferHostBrowser = false): View["panel"] {
     if (this.policy === "apps" && !apps) throw new Failure("PANEL_UNSUPPORTED");
     if (this.policy !== "auto") return this.policy;
@@ -561,6 +569,7 @@ export class Sessions {
         d.port,
         logs,
         this.videoOptions ?? (await this.store.config()).video,
+        this.fileSandbox.allowedRoots,
       );
       const s: Session = session = {
         id: sessionId,
@@ -861,6 +870,15 @@ export class Sessions {
     this.checkUnlock(s);
     if (s.unlock && this.unlockPending(s.unlock) && !["status", "cancel"].includes(args.operation))
       throw new Failure("UNLOCK_PENDING");
+    if (args.operation === "upload" || args.operation === "download") {
+      const validated = this.fileSandbox.validateTransfer(
+        args.operation,
+        args.paths,
+        args.destination,
+      );
+      args.paths = validated.paths;
+      args.destination = validated.destination;
+    }
     if (args.operation !== "list") return s.native.request("files", args, 7000, signal);
     const requestId = args.request_id ?? (await s.native.request("files",
       { operation: "list", path: args.path ?? "" }, 7000, signal)).request_id;

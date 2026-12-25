@@ -1,4 +1,5 @@
 #ifndef _WIN32
+#include "secure_wipe.h"
 #include "terminal_io.h"
 #include <cerrno>
 #include <cstring>
@@ -8,6 +9,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -42,7 +44,17 @@ void Close(int fd) { close(fd); }
 int Duplicate(int fd) { return dup(fd); }
 int Redirect(int from, int to) { return dup2(from, to); }
 int OpenLog(const std::string &path) {
-  return open(path.c_str(), O_CREAT | O_WRONLY | O_APPEND, 0600);
+  int fd = open(path.c_str(),
+                O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd < 0)
+    return -1;
+  struct stat st {};
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    errno = ELOOP;
+    return -1;
+  }
+  return fd;
 }
 bool WaitReadable(int fd, int timeout_ms) {
   pollfd p{fd, POLLIN, 0};
@@ -177,7 +189,7 @@ RawTerminal::~RawTerminal() {
   fcntl(state_->fd, F_SETFL, state_->flags);
 }
 std::string Password() {
-  int fd = open("/dev/tty", O_RDWR | O_NOCTTY);
+  int fd = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
   if (fd < 0)
     throw std::runtime_error("password requires an interactive TTY");
   struct Restore {
@@ -202,17 +214,20 @@ std::string Password() {
   const char prompt[] = "Remote password: ";
   write(fd, prompt, sizeof(prompt) - 1);
   std::string result;
+  ScopedStringWipe wipe(result);
   while (!interrupted) {
     if (!WaitReadable(fd, 100))
       continue;
-    char c;
+    char c = 0;
     auto n = read(fd, &c, 1);
     if (n < 0 && errno == EINTR)
       continue;
     if (n <= 0 || result.size() > 256)
       break;
-    if (c == '\n' || c == '\r')
+    if (c == '\n' || c == '\r') {
+      wipe.Release();
       return result;
+    }
     result += c;
   }
   throw std::runtime_error("password entry cancelled or too long");

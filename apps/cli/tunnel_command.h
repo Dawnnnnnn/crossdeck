@@ -23,6 +23,7 @@
 
 #include <port_forward_engine.h>
 #include <port_forward_protocol.h>
+#include "secure_wipe.h"
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -87,7 +88,7 @@ Modes (mutually exclusive):
           ProxyCommand crossdesk-cli tunnel --stdio 127.0.0.1:%p 123456789
 
 Options:
-  --password <secret>    Remote access password (or set CROSSDESK_PASSWORD)
+  --password <secret>    (Deprecated: exposes secret in process lists; prefer --password-fd or interactive TTY)
   --password-fd <fd>     Read remote password from dedicated file descriptor (3..1024)
   --server <host>        Signaling server host (default: api.crossdesk.cn)
   --port <1..65535>      Signaling server port (default: 9099)
@@ -125,7 +126,58 @@ struct TunnelCliOptions {
   std::optional<int> timeout_seconds;
   std::optional<std::string> password;
   std::optional<int> password_fd;
+
+  TunnelCliOptions() = default;
+  TunnelCliOptions(const TunnelCliOptions &) = default;
+  TunnelCliOptions &operator=(const TunnelCliOptions &) = default;
+  TunnelCliOptions(TunnelCliOptions &&) noexcept = default;
+  TunnelCliOptions &operator=(TunnelCliOptions &&) noexcept = default;
+  ~TunnelCliOptions() {
+    if (password.has_value()) {
+      crossdesk::cli::SecureWipe(*password);
+    }
+  }
 };
+
+inline bool ScrubTunnelPasswordInArgv(int argc, char **argv,
+                                      int start_index = 1) noexcept {
+  bool scrubbed = false;
+  if (!argv || argc <= start_index) return false;
+  for (int i = start_index; i < argc; ++i) {
+    if (!argv[i]) continue;
+    const std::string_view arg(argv[i]);
+    if (arg == "--") break;
+    if (arg == "--password") {
+      if (i + 1 < argc && argv[i + 1]) {
+        crossdesk::cli::ScrubArgvBuffer(argv[i + 1], 0);
+        scrubbed = true;
+      }
+      ++i;
+    } else if (arg.rfind("--password=", 0) == 0) {
+      crossdesk::cli::ScrubArgvBuffer(argv[i], 11);
+      scrubbed = true;
+    }
+  }
+  return scrubbed;
+}
+
+inline void ScrubTunnelPasswordArgs(std::vector<std::string> &args) noexcept {
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    if (args[i] == "--") break;
+    if (args[i] == "--password") {
+      if (i + 1 < args.size()) {
+        crossdesk::cli::SecureWipe(args[i + 1]);
+      }
+      ++i;
+    } else if (args[i].rfind("--password=", 0) == 0) {
+      if (args[i].size() > 11) {
+        crossdesk::cli::SecureZeroMemoryBuffer(args[i].data() + 11,
+                                               args[i].size() - 11);
+      }
+      args[i].resize(11);
+    }
+  }
+}
 
 inline std::string FormatEndpoint(std::string_view host, uint16_t port) {
   if (host.find(':') != std::string_view::npos) {
@@ -1097,19 +1149,27 @@ inline std::string ReadTunnelSecretFd(int fd) {
     throw std::runtime_error("password-fd must be a dedicated descriptor >= 3");
   }
   std::string secret;
+  crossdesk::cli::ScopedStringWipe wipe(secret);
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(5);
   while (std::chrono::steady_clock::now() < deadline && !interrupted) {
     if (!WaitReadable(fd, 20)) continue;
     char c = 0;
     const auto n = Read(fd, &c, 1);
-    if (n == 0) return secret;
+    if (n == 0) {
+      wipe.Release();
+      return secret;
+    }
     if (n < 0) {
       if (errno == EINTR) continue;
       throw std::runtime_error("credential read failed");
     }
     if (c == '\n') {
-      if (!secret.empty() && secret.back() == '\r') secret.pop_back();
+      if (!secret.empty() && secret.back() == '\r') {
+        secret.back() = '\0';
+        secret.pop_back();
+      }
+      wipe.Release();
       return secret;
     }
     if (c == '\0' || secret.size() >= 256) {
@@ -1130,9 +1190,11 @@ inline std::string ResolveTunnelPassword(const TunnelCliOptions &opts) {
   if (const char *env_pw = std::getenv("CROSSDESK_PASSWORD");
       env_pw && *env_pw) {
     std::string value(env_pw);
+    crossdesk::cli::ScopedStringWipe wipe(value);
     if (value.size() > 256 || value.find('\0') != std::string::npos) {
       throw std::runtime_error("CROSSDESK_PASSWORD has invalid length or encoding");
     }
+    wipe.Release();
     return value;
   }
   // Never touch stdin (fd 0): Password() reads strictly from /dev/tty on POSIX
@@ -1144,8 +1206,8 @@ inline std::string ResolveTunnelPassword(const TunnelCliOptions &opts) {
       throw std::runtime_error("password entry interrupted");
     }
     throw std::runtime_error(
-        "remote password required; provide --password, --password-fd, "
-        "CROSSDESK_PASSWORD, or run with an interactive terminal");
+        "remote password required; provide --password-fd or run with an "
+        "interactive terminal");
   }
 }
 
@@ -1154,11 +1216,19 @@ inline bool WriteIsolatedLine(int output_fd, const std::string &line) {
 }
 
 inline int RunTunnelCommand(const std::vector<std::string> &args,
-                            SessionOptions options) {
+                            SessionOptions options, int raw_argc = 0,
+                            char **raw_argv = nullptr) {
   using namespace crossdesk::port_forward;
   using nlohmann::json;
 
+  struct ArgvScrubGuard {
+    int argc;
+    char **argv;
+    ~ArgvScrubGuard() { ScrubTunnelPasswordInArgv(argc, argv, 1); }
+  } argv_guard{raw_argc, raw_argv};
+
   TunnelCliOptions opts = ParseTunnelArgs(args);
+  ScrubTunnelPasswordInArgv(raw_argc, raw_argv, 1);
   if (opts.show_help) {
     std::cout << kTunnelHelp;
     return 0;
@@ -1228,21 +1298,25 @@ inline int RunTunnelCommand(const std::vector<std::string> &args,
   options.tunnel_only = true;
   options.fps = 0;
 
-  std::string password = ResolveTunnelPassword(opts);
   if (opts.password.has_value()) {
-    std::fill(opts.password->begin(), opts.password->end(), '\0');
-    opts.password->clear();
+    std::cerr << "crossdesk-cli: warning: --password is deprecated and may "
+                 "expose credentials via process lists; use --password-fd or "
+                 "an interactive TTY instead.\n";
+  }
+
+  std::string password = ResolveTunnelPassword(opts);
+  crossdesk::cli::ScopedStringWipe password_wipe(password);
+  if (opts.password.has_value()) {
+    crossdesk::cli::SecureWipe(*opts.password);
+    opts.password.reset();
   }
   if (interrupted) {
-    std::fill(password.begin(), password.end(), '\0');
-    password.clear();
     return 130;
   }
 
   ControllerSession session;
   session.Connect(options, opts.peer, std::move(password));
-  std::fill(password.begin(), password.end(), '\0');
-  password.clear();
+  crossdesk::cli::SecureWipe(password);
 
   const auto handshake_timeout =
       std::chrono::duration_cast<std::chrono::milliseconds>(options.timeout);

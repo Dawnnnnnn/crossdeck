@@ -7,6 +7,41 @@ const { spawn } = require('node:child_process');
 const platforms = require('./platforms.json');
 const { name: launcherPackage, version } = require('../package.json');
 
+function extractPasswordFd(args, fallback) {
+  let raw;
+  for (let i = 1; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--') break;
+    if (arg === '--password-fd') {
+      raw = args[i + 1];
+      i++;
+    } else if (arg.startsWith('--password-fd=')) {
+      raw = arg.slice('--password-fd='.length);
+    }
+  }
+  if (raw === undefined) return fallback;
+  if (!/^\d+$/.test(raw)) return undefined;
+  return Number(raw);
+}
+
+function buildStdioForArgs(args) {
+  const stdio = ['inherit', 'inherit', 'inherit'];
+  if (args[0] === 'bridge' || args[0] === 'agent' || args[0] === 'tunnel') {
+    const fallback = args[0] === 'tunnel' ? undefined : 3;
+    const fd = extractPasswordFd(args, fallback);
+    if (Number.isInteger(fd) && fd >= 3 && fd <= 1024) {
+      try {
+        const stat = fs.fstatSync(fd);
+        if (stat.isFIFO() || stat.isSocket() || stat.isFile()) {
+          while (stdio.length <= fd) stdio.push('ignore');
+          stdio[fd] = fd;
+        }
+      } catch { /* Native code reports unavailable descriptors. */ }
+    }
+  }
+  return stdio;
+}
+
 function main() {
   const target = `${process.platform}-${process.arch}`;
   const platform = platforms[target];
@@ -35,22 +70,7 @@ function main() {
     process.stdout.write(`${binary}\n`);
     return;
   }
-  const stdio = ['inherit', 'inherit', 'inherit'];
-  if (args[0] === 'bridge' || args[0] === 'agent') {
-    for (const [option, fallback] of [['--password-fd', 3]]) {
-      const index = args.lastIndexOf(option);
-      const fd = index === -1 ? fallback : Number(args[index + 1]);
-      if (Number.isInteger(fd) && fd >= 3 && fd <= 1024) {
-        try {
-          const stat = fs.fstatSync(fd);
-          if (stat.isFIFO() || stat.isSocket() || stat.isFile()) {
-            while (stdio.length <= fd) stdio.push('ignore');
-            stdio[fd] = fd;
-          }
-        } catch { /* Native code reports unavailable descriptors. */ }
-      }
-    }
-  }
+  const stdio = buildStdioForArgs(args);
   const child = spawn(binary, args, { stdio, shell: false });
   const handlers = new Map();
   if (process.platform !== 'win32') {
@@ -81,9 +101,13 @@ function main() {
   });
 }
 
-try {
-  main();
-} catch (error) {
-  process.stderr.write(`crossdesk-cli: ${error.message}\n`);
-  process.exitCode = 1;
+if (require.main === module) {
+  try {
+    main();
+  } catch (error) {
+    process.stderr.write(`crossdesk-cli: ${error.message}\n`);
+    process.exitCode = 1;
+  }
 }
+
+module.exports = { extractPasswordFd, buildStdioForArgs };

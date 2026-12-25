@@ -27,6 +27,8 @@ function nativeEnvironment(): NodeJS.ProcessEnv {
     "CROSSDESK_NETWORK_PROXY",
     "CROSSDESK_PROXY_USERNAME",
     "CROSSDESK_PROXY_PASSWORD",
+    "CROSSDECK_MCP_FILE_ROOTS",
+    "CROSSDESK_MCP_FILE_ROOTS",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
   ])
@@ -113,22 +115,27 @@ export class NativeClient {
   private exited = false;
   private closing?: Promise<void>;
   constructor(binary: string, server: string, port: number, logs: string,
-    readonly videoOptions: VideoOptions = { decode_path: "browser", decoder: "auto" }) {
+    readonly videoOptions: VideoOptions = { decode_path: "browser", decoder: "auto" },
+    fileRoots: readonly string[] = []) {
+    const args = [
+      "agent",
+      "--stdio",
+      "--password-fd",
+      "3",
+      "--video-ws",
+      "--server",
+      server,
+      "--port",
+      String(port),
+      "--log-dir",
+      logs,
+    ];
+    for (const root of fileRoots) {
+      args.push("--file-root", root);
+    }
     this.child = spawn(
       binary,
-      [
-        "agent",
-        "--stdio",
-        "--password-fd",
-        "3",
-        "--video-ws",
-        "--server",
-        server,
-        "--port",
-        String(port),
-        "--log-dir",
-        logs,
-      ],
+      args,
       {
         stdio: ["pipe", "pipe", "ignore", "pipe"],
         shell: false,

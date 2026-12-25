@@ -6,13 +6,11 @@ import {
 } from "node:http";
 import {
   createServer as createIPC,
-  createConnection,
   type Server as IPCServer,
 } from "node:net";
 import { spawn } from "node:child_process";
-import { readFile, writeFile, unlink, chmod, readdir, mkdtemp, rm } from "node:fs/promises";
+import { readFile, writeFile, unlink, chmod, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Failure, token, equal, failure, type BrowserLaunch, type Data } from "./common.js";
 import { Sessions, type View } from "./sessions.js";
@@ -20,8 +18,20 @@ import { uiAction } from "./ui-actions.js";
 import { displayEnvironment } from "./environment.js";
 import { locale, localText } from "./local-text.js";
 import { browserNextStep, type BrowserHost } from "./browser-host.js";
+import {
+  createPrivateIpcEndpoint,
+  createPrivateLaunchDir,
+  requestBrowserIpc,
+  type BrowserLauncherReply,
+  type IpcValidationOptions,
+} from "./ipc.js";
 
 const uiFile = fileURLToPath(new URL("./viewer-browser.html", import.meta.url));
+const DEFAULT_GRANT_TTL_MS = 60000;
+const DEFAULT_DIRECT_LAUNCH_TTL_MS = 15000;
+const DEFAULT_LAUNCHER_TTL_MS = 30000;
+const DEFAULT_POST_LOAD_TTL_MS = 5000;
+
 interface BrowserSession {
   csrf: string;
   views: Set<string>;
@@ -34,6 +44,13 @@ interface BrowserGrant {
   directory?: string;
   launcher?: string;
   timer?: ReturnType<typeof setTimeout>;
+}
+export interface BrowserPanelOptions {
+  openUrl?: (url: string) => Promise<boolean>;
+  directLaunchTtlMs?: number;
+  launcherTtlMs?: number;
+  postLoadTtlMs?: number;
+  ipcOptions?: IpcValidationOptions;
 }
 export async function openURL(url: string): Promise<boolean> {
   if (!displayEnvironment().gui) return false;
@@ -71,6 +88,7 @@ export class BrowserPanel {
   private starting?: Promise<void>;
   private ipc?: IPCServer;
   private ipcPath?: string;
+  private ipcCleanupDir?: string;
   private descriptor?: string;
   private origin = "";
   private cookie = "crossdesk_" + token();
@@ -78,7 +96,22 @@ export class BrowserPanel {
   private launchers = new Map<string, string>();
   private clients = new Map<string, BrowserSession>();
   private html = "";
-  constructor(private sessions: Sessions, private launch: BrowserLaunch = "auto") {}
+  private readonly openUrlFn: (url: string) => Promise<boolean>;
+  private readonly directLaunchTtlMs: number;
+  private readonly launcherTtlMs: number;
+  private readonly postLoadTtlMs: number;
+  private readonly ipcOptions?: IpcValidationOptions;
+  constructor(
+    private sessions: Sessions,
+    private launch: BrowserLaunch = "auto",
+    options: BrowserPanelOptions = {},
+  ) {
+    this.openUrlFn = options.openUrl ?? openURL;
+    this.directLaunchTtlMs = options.directLaunchTtlMs ?? DEFAULT_DIRECT_LAUNCH_TTL_MS;
+    this.launcherTtlMs = options.launcherTtlMs ?? DEFAULT_LAUNCHER_TTL_MS;
+    this.postLoadTtlMs = options.postLoadTtlMs ?? DEFAULT_POST_LOAD_TTL_MS;
+    this.ipcOptions = options.ipcOptions;
+  }
   async connectDomains() {
     await this.start();
     // Native processes own ephemeral video ports, including after reconnect.
@@ -94,44 +127,49 @@ export class BrowserPanel {
     if (this.closed) throw new Failure("PANEL_CLOSED");
     await this.start();
     if (this.closed) throw new Failure("PANEL_CLOSED");
-    const { key, grant, url } = this.bootstrap(view);
+    if (view.panel !== "browser" || !["auto", "browser"].includes(this.sessions.policy))
+      throw new Failure("PANEL_POLICY_DENIED");
     const launch = this.launch === "auto" ? (host ? "host" : "system") : this.launch;
-    let launcher: string | undefined;
     let opened = false;
-    try {
-      if (launch === "host" && host === "deepseek-harness") {
-        // Harness rejects file: navigation. Keep the bootstrap credential out
-        // of tool results and exchange a separate single-use loopback launcher.
-        grant.launcher = token();
-        this.launchers.set(grant.launcher, key);
-        launcher = `${this.origin}/launch/${grant.launcher}`;
-      } else if (launch === "host") {
-        // The host opens a local document, never a model-visible bearer URL.
-        // Its browser gets its own cookie through the normal bootstrap flow.
-        grant.directory = await mkdtemp(join(tmpdir(), "crossdesk-mcp-launch-"));
-        const path = join(grant.directory, "open.html");
-        await writeFile(path,
-          `<!doctype html><html lang="${locale}"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'"><meta http-equiv="refresh" content="0;url=${url}"><title>CrossDesk MCP</title></head><body><p>${localText.opening}</p><a href="${url}" rel="noreferrer">${localText.openViewer}</a></body></html>`,
-          { mode: 0o600, flag: "wx" });
+    let channel: "private_ipc" | "direct_host" = "direct_host";
+
+    if (launch === "host" && host === "deepseek-harness") {
+      // Never return launch credentials in LLM-visible tool outputs. The host
+      // sidebar plugin fetches a short-lived single-use launcher over the
+      // authenticated private IPC socket.
+      channel = "private_ipc";
+    } else {
+      // Directly launch the browser from this host process via a private 0700
+      // launch document pointing to a single-use short-lived launcher route.
+      // Neither the file path nor any token is exposed in tool outputs.
+      const { key, grant, launcherUrl } = this.createLauncherGrant(view, this.directLaunchTtlMs);
+      try {
+        grant.directory = await createPrivateLaunchDir(this.ipcOptions);
+        const launchFile = join(grant.directory, "open.html");
+        await writeFile(
+          launchFile,
+          `<!doctype html><html lang="${locale}"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'"><meta http-equiv="refresh" content="0;url=${launcherUrl}"><title>CrossDesk MCP</title></head><body><p>${localText.opening}</p><a href="${launcherUrl}" rel="noreferrer">${localText.openViewer}</a></body></html>`,
+          { mode: 0o600, flag: "wx" },
+        );
         if (this.closed || this.grants.get(key) !== grant) throw new Failure("PANEL_CLOSED");
-        launcher = pathToFileURL(path).href;
-      } else opened = await openURL(url);
-    } catch (error) {
-      await this.removeGrant(key, grant);
-      throw error;
+        opened = await this.openUrlFn(pathToFileURL(launchFile).href);
+        if (!opened) {
+          await this.removeGrant(key, grant);
+        }
+      } catch (error) {
+        await this.removeGrant(key, grant);
+        throw error;
+      }
     }
+
     return {
       ...this.sessions.describe(view),
       browser_opened: opened,
       browser_url: this.origin,
       browser_launch: launch,
+      browser_launch_channel: channel,
       ...(host ? { browser_host: host } : {}),
-      ...(launcher ? {
-        browser_launch_url: launcher,
-        browser_launch_expires_in_ms: Math.max(0, grant.expires - Date.now()),
-        browser_launch_expires_at_ms: grant.expires,
-        next_step: browserNextStep(host),
-      } : {}),
+      next_step: browserNextStep(host, opened),
       pairing_command: {
         command: "crossdesk-mcp",
         args: [
@@ -145,23 +183,44 @@ export class BrowserPanel {
       },
     };
   }
+  private scheduleGrantCleanup(key: string, grant: BrowserGrant, ttlMs: number) {
+    clearTimeout(grant.timer);
+    grant.expires = Date.now() + ttlMs;
+    grant.timer = setTimeout(() => void this.removeGrant(key, grant).catch(() => {}), ttlMs);
+    grant.timer.unref();
+  }
+  private async removeGrantDirectory(grant: BrowserGrant) {
+    const dir = grant.directory;
+    if (!dir) return;
+    grant.directory = undefined;
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
   private async removeGrant(key: string, grant: BrowserGrant) {
     if (this.grants.get(key) === grant) this.grants.delete(key);
-    if (grant.launcher) this.launchers.delete(grant.launcher);
+    if (grant.launcher) {
+      this.launchers.delete(grant.launcher);
+      grant.launcher = undefined;
+    }
     clearTimeout(grant.timer);
-    if (grant.directory) await rm(grant.directory, { recursive: true, force: true });
+    await this.removeGrantDirectory(grant);
   }
-  private bootstrap(view: View) {
+  private bootstrap(view: View, ttlMs = DEFAULT_GRANT_TTL_MS) {
     if (this.closed) throw new Failure("PANEL_CLOSED");
     if (view.panel !== "browser" || !["auto", "browser"].includes(this.sessions.policy))
       throw new Failure("PANEL_POLICY_DENIED");
     if (this.grants.size >= 32) throw new Failure("VIEW_LIMIT");
     const key = token();
-    const grant: BrowserGrant = { view: view.id, generation: view.generation, expires: Date.now() + 60000 };
+    const grant: BrowserGrant = { view: view.id, generation: view.generation, expires: Date.now() + ttlMs };
     this.grants.set(key, grant);
-    grant.timer = setTimeout(() => void this.removeGrant(key, grant).catch(() => {}), 60000);
-    grant.timer.unref();
+    this.scheduleGrantCleanup(key, grant, ttlMs);
     return { key, grant, url: `${this.origin}/#bootstrap=${key}` };
+  }
+  private createLauncherGrant(view: View, ttlMs = this.launcherTtlMs) {
+    const { key, grant, url } = this.bootstrap(view, ttlMs);
+    const launcher = token();
+    grant.launcher = launcher;
+    this.launchers.set(launcher, key);
+    return { key, grant, url, launcher, launcherUrl: `${this.origin}/launch/${launcher}` };
   }
   private async start() {
     this.starting ??= (async () => {
@@ -248,6 +307,11 @@ export class BrowserPanel {
       }
       this.launchers.delete(launcher);
       grant.launcher = undefined;
+      // Immediately destroy any one-time launch document and shorten bootstrap
+      // token lifetime to a few seconds so unconsumed credentials expire rapidly.
+      await this.removeGrantDirectory(grant);
+      const remaining = Math.min(Math.max(1, grant.expires - Date.now()), this.postLoadTtlMs);
+      this.scheduleGrantCleanup(key, grant, remaining);
       res.writeHead(302, { Location: `${this.origin}/#bootstrap=${key}` });
       res.end();
       return;
@@ -351,11 +415,9 @@ export class BrowserPanel {
   }
   private async startIPC() {
     const secret = token();
-    const suffix = token().slice(0, 20);
-    this.ipcPath =
-      process.platform === "win32"
-        ? `\\\\.\\pipe\\crossdesk-mcp-${suffix}`
-        : join(tmpdir(), `cd-mcp-${suffix}.sock`);
+    const ipc = createPrivateIpcEndpoint("browser", this.ipcOptions);
+    this.ipcPath = ipc.endpoint;
+    this.ipcCleanupDir = ipc.cleanupDir;
     this.ipc = createIPC((socket) => {
       socket.setTimeout(5000, () => socket.destroy());
       let data = "",
@@ -384,8 +446,18 @@ export class BrowserPanel {
               !["auto", "browser"].includes(this.sessions.policy)
             )
               throw new Failure("PANEL_POLICY_DENIED");
-            // Only the authenticated local setup process receives this URL.
-            // It uses its own desktop environment to open the browser.
+            // Only the authenticated local host or setup process receives this URL.
+            if (p.format === "launcher") {
+              const issued = this.createLauncherGrant(v, this.launcherTtlMs);
+              socket.end(
+                JSON.stringify({
+                  ok: true,
+                  url: issued.launcherUrl,
+                  expires_at_ms: issued.grant.expires,
+                }) + "\n",
+              );
+              return;
+            }
             socket.end(
               JSON.stringify({ ok: true, url: this.bootstrap(v).url }) + "\n",
             );
@@ -402,7 +474,7 @@ export class BrowserPanel {
     if (process.platform !== "win32") await chmod(this.ipcPath, 0o600);
     this.descriptor = join(
       this.sessions.store.directory,
-      `run-${process.pid}-${suffix}.json`,
+      `run-${process.pid}-${ipc.suffix}.json`,
     );
     await writeFile(
       this.descriptor,
@@ -421,57 +493,24 @@ export class BrowserPanel {
     if (this.descriptor) await unlink(this.descriptor).catch(() => {});
     if (this.ipcPath && process.platform !== "win32")
       await unlink(this.ipcPath).catch(() => {});
+    if (this.ipcCleanupDir)
+      await rm(this.ipcCleanupDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 export async function pairBrowser(
   directory: string,
   view: string,
+  options?: IpcValidationOptions,
 ): Promise<string | undefined> {
-  for (const file of await readdir(directory)) {
-    if (!/^run-\d+-[a-zA-Z0-9_-]+\.json$/.test(file)) continue;
-    try {
-      const descriptor = JSON.parse(
-        await readFile(join(directory, file), "utf8"),
-      );
-      const url = await new Promise<string | undefined>((resolve) => {
-        const socket = createConnection(descriptor.endpoint);
-        let data = "";
-        socket.setTimeout(5000, () => {
-          socket.destroy();
-          resolve(undefined);
-        });
-        socket.once("error", () => resolve(undefined));
-        socket.once("close", () => resolve(undefined));
-        socket.once("connect", () =>
-          socket.write(
-            JSON.stringify({ secret: descriptor.secret, view_id: view }) + "\n",
-          ),
-        );
-        socket.on("data", (part) => {
-          data += part;
-          if (data.length > 2048) socket.destroy();
-        });
-        socket.once("end", () => {
-          try {
-            const result = JSON.parse(data);
-            resolve(
-              result.ok &&
-                typeof result.url === "string" &&
-                /^http:\/\/127\.0\.0\.1:\d+\/#bootstrap=[a-zA-Z0-9_-]+$/.test(
-                  result.url,
-                )
-                ? result.url
-                : undefined,
-            );
-          } catch {
-            resolve(undefined);
-          }
-        });
-      });
-      if (url) return url;
-    } catch {
-      /* Another MCP instance may have exited. */
-    }
-  }
-  return undefined;
+  const result = await requestBrowserIpc(directory, view, "bootstrap", undefined, options);
+  return typeof result === "string" ? result : undefined;
+}
+export async function pairBrowserLauncher(
+  directory: string,
+  view: string,
+  expectedOrigin?: string,
+  options?: IpcValidationOptions,
+): Promise<BrowserLauncherReply | undefined> {
+  const result = await requestBrowserIpc(directory, view, "launcher", expectedOrigin, options);
+  return result && typeof result === "object" ? result : undefined;
 }

@@ -46,5 +46,5 @@ export async function apply(ctx, config) {
     env: process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {},
     toolCallTimeoutMs: 90000, failOnStartupError: true,
   }));
-  applySidebar(ctx, { serverName: config.serverName });
+  applySidebar(ctx, { serverName: config.serverName, configDir: config.configDir });
 }

@@ -1,5 +1,7 @@
 #include "agent.h"
 #include "automation_protocol.h"
+#include "file_sandbox.h"
+#include "secure_wipe.h"
 #include "terminal_io.h"
 #include "video_server.h"
 #include <algorithm>
@@ -126,6 +128,11 @@ struct RunningAction {
   bool submitted = false;
   bool retain_input = false;
   Clock::time_point started, total_started, awaiting_ack{};
+  ~RunningAction() {
+    for (auto &step : steps) SecureWipe(step.text);
+    for (auto &group : remaining)
+      for (auto &step : group) SecureWipe(step.text);
+  }
 };
 struct Record {
   std::string operation, arguments;
@@ -134,8 +141,11 @@ struct Record {
 };
 class Automation {
 public:
-  Automation(int output, SessionOptions options, int password, bool video)
+  Automation(int output, SessionOptions options, int password, bool video,
+             std::vector<std::string> file_roots = {})
       : output_(output), options_(std::move(options)), password_fd_(password),
+        file_sandbox_(FileTransferSandbox::Options{
+            std::move(file_roots), {}, {}, true}),
         video_(video ? std::make_unique<VideoServer>() : nullptr) {}
   ~Automation() { session_.Disconnect(); }
   int Run() {
@@ -166,7 +176,9 @@ public:
           }
           if (end == std::string::npos)
             break;
-          auto request = ParseBoundedJson(buffer.substr(0, end));
+          auto raw = buffer.substr(0, end);
+          ScopedStringWipe raw_wipe(raw);
+          auto request = ParseBoundedJson(raw);
           buffer.erase(0, end + 1);
           quit = Handle(request);
         }
@@ -344,9 +356,9 @@ private:
       }
     Reply(action_->id, result);
     for (auto &step : action_->steps)
-      std::fill(step.text.begin(), step.text.end(), '\0');
+      SecureWipe(step.text);
     for (auto &steps : action_->remaining)
-      for (auto &step : steps) std::fill(step.text.begin(), step.text.end(), '\0');
+      for (auto &step : steps) SecureWipe(step.text);
     action_.reset();
   }
   void FinishAudio(const char *error = nullptr) {
@@ -456,7 +468,7 @@ private:
                 ? session_.Pointer(step.x, step.y, step.flag, step.wheel)
             : step.kind == StepKind::Key ? session_.Key(step.key, step.down)
                              : session_.Text(step.text);
-        std::fill(step.text.begin(), step.text.end(), '\0');
+        SecureWipe(step.text);
         if (!sent) {
           FinishAction("ACTION_OUTCOME_UNKNOWN");
           break;
@@ -786,9 +798,12 @@ private:
       running->steps = std::move(groups.front());
       for (size_t index = 1; index < groups.size(); ++index)
         running->remaining.push_back(std::move(groups[index]));
-    } else running->steps = unlock
-        ? BuildUnlockSteps(String(j, "password", 256), session_.Status().value("platform", "") == "macos")
-        : BuildInputSteps(j.at("action"), {o.width, o.height, o.source_width, o.source_height, o.region});
+    } else if (unlock) {
+      auto unlock_password = String(j, "password", 256);
+      ScopedStringWipe unlock_wipe(unlock_password);
+      running->steps = BuildUnlockSteps(
+          unlock_password, session_.Status().value("platform", "") == "macos");
+    } else running->steps = BuildInputSteps(j.at("action"), {o.width, o.height, o.source_width, o.source_height, o.region});
     if (unlock) session_.ReleaseInput();
     if (type == "type_text" && session_.HasPressedInput()) throw std::invalid_argument("INPUT_HELD");
     running->retain_input = type == "key_down" || type == "mouse_down";
@@ -827,14 +842,17 @@ private:
     if (password_fd_ < 3 || password_fd_ > 1024)
       throw std::invalid_argument("CREDENTIAL_CHANNEL_INVALID");
     std::string secret;
+    ScopedStringWipe wipe(secret);
     const auto deadline = Clock::now() + std::chrono::seconds(5);
     while (!interrupted && Clock::now() < deadline) {
       if (!WaitReadable(password_fd_, 10))
         continue;
-      char c;
+      char c = 0;
       const auto n = Read(password_fd_, &c, 1);
-      if (!n || (n == 1 && c == '\n'))
+      if (!n || (n == 1 && c == '\n')) {
+        wipe.Release();
         return secret;
+      }
       if (n < 0) {
         if (errno == EINTR || errno == EAGAIN)
           continue;
@@ -844,7 +862,6 @@ private:
         throw std::invalid_argument("INVALID_CREDENTIAL");
       secret += c;
     }
-    std::fill(secret.begin(), secret.end(), '\0');
     throw std::invalid_argument("CREDENTIAL_TIMEOUT");
   }
   bool Handle(const json &j) {
@@ -904,6 +921,7 @@ private:
         decoder_ = decoder;
         options_.hardware_acceleration = decoder != "software";
         auto password = Password();
+        ScopedStringWipe password_wipe(password);
         connected_once_ = true;
         paused_ = false;
         allowed_ = mode == "control";
@@ -964,6 +982,24 @@ private:
           throw std::invalid_argument("CONTROL_DENIED");
         auto request = j;
         request.erase("id"); request.erase("method");
+        if (operation == "upload") {
+          if (!request.contains("paths") || !request["paths"].is_array() ||
+              request["paths"].empty() || request["paths"].size() > 256)
+            throw std::invalid_argument("INVALID_ARGUMENT");
+          std::vector<std::string> validated_paths;
+          validated_paths.reserve(request["paths"].size());
+          for (const auto &entry : request["paths"]) {
+            if (!entry.is_string()) throw std::invalid_argument("INVALID_ARGUMENT");
+            validated_paths.push_back(
+                file_sandbox_.ValidateLocalPath(entry.get<std::string>(), true));
+          }
+          request["paths"] = std::move(validated_paths);
+        } else if (operation == "download") {
+          if (!request.contains("destination") || !request["destination"].is_string())
+            throw std::invalid_argument("INVALID_ARGUMENT");
+          request["destination"] = file_sandbox_.ValidateLocalPath(
+              request["destination"].get<std::string>(), false);
+        }
         Reply(id, session_.Files(request));
         return false;
       } else if (method == "clipboard") {
@@ -1239,6 +1275,7 @@ private:
   SessionOptions options_;
   std::string decode_path_ = "browser", decoder_ = "auto";
   int password_fd_, output_fd_ = -1;
+  FileTransferSandbox file_sandbox_;
   bool hello_ = false, connected_once_ = false, allowed_ = false,
        paused_ = false;
   bool human_control_ = false;
@@ -1268,8 +1305,9 @@ private:
 };
 } // namespace
 int Agent(int output_fd, SessionOptions options, int password_fd,
-          bool video_websocket) {
-  Automation automation(output_fd, std::move(options), password_fd, video_websocket);
+          bool video_websocket, std::vector<std::string> file_roots) {
+  Automation automation(output_fd, std::move(options), password_fd,
+                        video_websocket, std::move(file_roots));
   automation.SetOutputFd(output_fd);
   return automation.Run();
 }

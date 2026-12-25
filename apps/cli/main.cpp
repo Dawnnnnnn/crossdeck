@@ -2,6 +2,7 @@
 #define ASIO_STANDALONE
 #endif
 #include "tunnel_command.h"
+#include "secure_wipe.h"
 #include "terminal_io.h"
 #include "agent.h"
 #include "common/filesystem_utf8.h"
@@ -252,21 +253,26 @@ std::string SecretFd(int fd) {
   if (fd < 3 || fd > 1024)
     throw std::runtime_error("password_fd must be a dedicated descriptor >= 3");
   std::string secret;
+  ScopedStringWipe wipe(secret);
   auto deadline = Clock::now() + std::chrono::seconds(5);
   while (Clock::now() < deadline && !interrupted) {
     if (!WaitReadable(fd, 20))
       continue;
-    char c;
+    char c = 0;
     auto n = Read(fd, &c, 1);
-    if (n == 0)
+    if (n == 0) {
+      wipe.Release();
       return secret;
+    }
     if (n < 0) {
       if (errno == EINTR)
         continue;
       throw std::runtime_error("credential read failed");
     }
-    if (c == '\n')
+    if (c == '\n') {
+      wipe.Release();
       return secret;
+    }
     if (c == '\0' || secret.size() >= 256)
       throw std::runtime_error("invalid credentials");
     secret += c;
@@ -354,6 +360,7 @@ int View(SessionOptions options, const std::string &device,
         "connecting needs an interactive ANSI terminal; use "
         "bridge --stdio for a host");
   auto password = Password();
+  ScopedStringWipe password_wipe(password);
   if (interrupted)
     return 130;
   Tty tty(0, fd);
@@ -909,6 +916,7 @@ int Bridge(int fd, SessionOptions options, int password_fd) {
               throw std::invalid_argument("session_active");
             options.display = Integer(j, "display", 0, 63, 0);
             auto password = SecretFd(password_fd);
+            ScopedStringWipe password_wipe(password);
             s.Connect(options, j.at("device").get<std::string>(),
                       std::move(password));
             input.control = false;
@@ -1062,7 +1070,7 @@ crossdesk-cli view <9-digit-device-id> [options] (compatibility alias)
 crossdesk-cli doctor [--json]
 crossdesk-cli diagnostics [--server host] [--port 9099] [--last-failure]
 crossdesk-cli bridge --stdio [--password-fd 3] [--server host] [--port 9099]
-crossdesk-cli agent --stdio [--password-fd 3] [--video-ws] [--server host] [--port 9099]
+crossdesk-cli agent --stdio [--password-fd 3] [--video-ws] [--file-root dir] [--server host] [--port 9099]
 crossdesk-cli tunnel [options] -L <[bind_host:]local_port:remote_host:remote_port> [-L ...] <9-digit-device-id>
 crossdesk-cli tunnel [options] --stdio <remote_host:remote_port> <9-digit-device-id>
 
@@ -1149,8 +1157,16 @@ int main(int argc, char **argv) {
           tunnel_args.emplace_back(argv[idx]);
         }
       }
-      return crossdesk::cli::tunnel::RunTunnelCommand(tunnel_args,
-                                                      std::move(tunnel_options));
+      // Immediately scrub any --password secret from argv before running.
+      crossdesk::cli::tunnel::ScrubTunnelPasswordInArgv(argc, argv, 2);
+      struct TunnelArgsWipeGuard {
+        std::vector<std::string> &args;
+        ~TunnelArgsWipeGuard() {
+          crossdesk::cli::tunnel::ScrubTunnelPasswordArgs(args);
+        }
+      } args_wipe{tunnel_args};
+      return crossdesk::cli::tunnel::RunTunnelCommand(
+          tunnel_args, std::move(tunnel_options), argc, argv);
     }
     if (command != "view" && command != "bridge" && command != "agent" && command != "diagnostics") {
       if (command.find_first_not_of("0123456789") != std::string::npos)
@@ -1172,6 +1188,7 @@ int main(int argc, char **argv) {
     bool control = false, stdio = false, native = false, fps_explicit = false;
     int secret_fd = 3;
     bool video_websocket = false;
+    std::vector<std::string> file_roots;
     if (command == "agent") options.fps = 30;
     if (command == "view") {
       if (i >= argc)
@@ -1227,6 +1244,8 @@ int main(int argc, char **argv) {
           options.port = number(value, 1, 65535);
         else if (a == "--log-dir" && command == "agent")
           options.log_directory = value;
+        else if (a == "--file-root" && command == "agent")
+          file_roots.push_back(std::move(value));
         else if (a == "--fps" && command == "view") {
           options.fps = number(value, 1, 30);
           fps_explicit = true;
@@ -1295,7 +1314,9 @@ int main(int argc, char **argv) {
                                       output.value, detail, zoom, native,
                                       cell_aspect, fps_explicit)
                                : command == "agent"
-                                     ? Agent(output.value, options, secret_fd, video_websocket)
+                                     ? Agent(output.value, options, secret_fd,
+                                             video_websocket,
+                                             std::move(file_roots))
                                      : Bridge(output.value, options, secret_fd);
     } catch (const std::exception &e) {
       if (command == "view") {

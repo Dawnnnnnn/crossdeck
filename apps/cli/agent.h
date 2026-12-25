@@ -8,10 +8,13 @@
 #define _AGENT_H_
 
 #include <controller_session.h>
+#include <string>
+#include <vector>
 
 namespace crossdesk::cli {
 int Agent(int output_fd, SessionOptions options, int password_fd,
-          bool video_websocket = false);
+          bool video_websocket = false,
+          std::vector<std::string> file_roots = {});
 }
 
 #endif

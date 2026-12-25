@@ -7,9 +7,11 @@ export function browserHost(info: { name?: string } | undefined): BrowserHost | 
   return undefined;
 }
 
-export function browserNextStep(host?: BrowserHost): string {
+export function browserNextStep(host?: BrowserHost, opened = false): string {
   const open = host === "deepseek-harness"
-    ? "The CrossDesk MCP plugin for DeepSeek Harness Desktop automatically opens browser_launch_url in this session's sidebar. Immediately check crossdesk_get_session with view_id and wait_ms=25000; do not inspect or reinstall plugins before checking panel_status. A waiting panel is still starting. Only if panel_status remains not_confirmed, diagnose the CrossDesk plugin described in the CrossDesk MCP README; a Markdown link can also be opened with the host's Open in sidebar action. Do not use file preview or claim the sidebar is open before the panel reports ready."
-    : "Open browser_launch_url in the host's built-in browser/sidebar using its browser-open tool (Codex: open_in_codex, target.type=browser, target.url=browser_launch_url, placement=right). If no host browser is available, show pairing_command for the user to run locally.";
-  return `${open} Do not fetch, read, quote, or upload the launcher contents: they contain a one-time pairing credential. Then call crossdesk_get_session with view_id and wait_ms=25000. If the launcher expired, call crossdesk_open_browser with this view_id to issue another; do not reconnect the remote device.`;
+    ? "The CrossDesk MCP plugin for DeepSeek Harness Desktop automatically opens the panel in this session's sidebar through a private local IPC channel; no launch token is returned in tool output. Immediately check crossdesk_get_session with view_id and wait_ms=25000; do not inspect or reinstall plugins before checking panel_status. Only if panel_status remains not_confirmed, show pairing_command for the user to run locally."
+    : opened
+      ? "The local host process opened the CrossDesk panel directly through a private launch channel; no launch token is returned in tool output. Immediately call crossdesk_get_session with view_id and wait_ms=25000."
+      : "The local host process could not open a browser automatically. Show pairing_command for the user to run locally to open the CrossDesk panel, then call crossdesk_get_session with view_id and wait_ms=25000.";
+  return `${open} If the one-time launch expires, call crossdesk_open_browser with this view_id to reissue it without reconnecting the remote device.`;
 }

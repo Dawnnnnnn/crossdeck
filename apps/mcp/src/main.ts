@@ -132,6 +132,7 @@ async function main() {
       "video-path": { type: "string" },
       "video-decoder": { type: "string" },
       "config-dir": { type: "string" },
+      "file-root": { type: "string", multiple: true },
       "native-binary": { type: "string" },
       "open-panel": { type: "boolean" },
       view: { type: "string" },
@@ -146,7 +147,7 @@ async function main() {
   }
   if (values.help || !positionals.length) {
     process.stdout.write(
-      "crossdesk-mcp serve --stdio [--panel auto|apps|browser|terminal|off] [--browser-launch auto|host|system] [--video-path browser|minirtc] [--video-decoder auto|software] [--config-dir directory]\nDefaults: --panel=auto --browser-launch=auto (Codex/DeepSeek Harness: host sidebar browser; other clients: local environment/system browser)\nExplicit host sidebar: --panel=browser --browser-launch=host\nSystem browser: --panel=browser --browser-launch=system\ncrossdesk-mcp view --view VIEW_ID [--config-dir directory] [--cell-aspect 0.5]\ncrossdesk-mcp setup [--config-dir directory]\ncrossdesk-mcp setup --open-panel --view VIEW_ID [--config-dir directory]\nDevelopment: --native-binary /absolute/path/to/crossdesk-cli\n",
+      "crossdesk-mcp serve --stdio [--panel auto|apps|browser|terminal|off] [--browser-launch auto|host|system] [--video-path browser|minirtc] [--video-decoder auto|software] [--config-dir directory] [--file-root directory]\nDefaults: --panel=auto --browser-launch=auto (Codex/DeepSeek Harness: host browser; other clients: local environment/system browser); --file-root defaults to CROSSDECK_MCP_FILE_ROOTS or ~/CrossDesk-Transfers\nExplicit host browser: --panel=browser --browser-launch=host\nSystem browser: --panel=browser --browser-launch=system\ncrossdesk-mcp view --view VIEW_ID [--config-dir directory] [--cell-aspect 0.5]\ncrossdesk-mcp setup [--config-dir directory]\ncrossdesk-mcp setup --open-panel --view VIEW_ID [--config-dir directory]\nDevelopment: --native-binary /absolute/path/to/crossdesk-cli\n",
     );
     return;
   }
@@ -186,10 +187,11 @@ async function main() {
       decode_path: values["video-path"] ?? config.video.decode_path,
       decoder: values["video-decoder"] ?? config.video.decoder,
     }),
+    values["file-root"],
   );
   const browser = new BrowserPanel(sessions, launch);
   const terminal = new TerminalPanel(sessions);
-  const handle = serveStdio(() => createServer(sessions, browser, terminal), {
+  const handle = serveStdio(() => createServer(sessions, browser, terminal, { fileSandbox: sessions.fileSandbox }), {
     transport: new StdioServerTransport(),
     onerror: () => process.stderr.write("crossdesk-mcp: protocol error\n"),
   });

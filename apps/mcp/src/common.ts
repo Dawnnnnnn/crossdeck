@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { isIPv6 } from "node:net";
+import { isIPv4, isIPv6 } from "node:net";
 import { z } from "zod";
 
 export type Data = Record<string, any>;
@@ -68,13 +68,42 @@ export type VideoOptions = z.infer<typeof videoOptions>;
 // The stored spelling participates in the keyring account. Add IPv6 brackets
 // only for the connection lock and MiniRTC, which builds a WSS URL from it.
 export function signalingAddress(server: string): string | undefined {
-  if (server.length > 253 || server.includes("%")) return undefined;
+  if (!server || server.length > 253 || server.includes("%")) return undefined;
   if (isIPv6(server)) return "[" + server + "]";
-  const match = /^(\[[0-9a-fA-F:.]+\]|[a-zA-Z0-9.-]+)(?::(\d+))?$/.exec(server);
+  if (server.startsWith("[")) {
+    const bracketed = /^\[([0-9a-fA-F:.]+)\](?::([1-9]\d{0,4}))?$/.exec(server);
+    if (!bracketed?.[1] || !isIPv6(bracketed[1])) return undefined;
+    if (bracketed[2] && Number(bracketed[2]) > 65535) return undefined;
+    return server;
+  }
+  const match = /^([^:\s]+)(?::([1-9]\d{0,4}))?$/.exec(server);
   if (!match?.[1]) return undefined;
   const [, name, port] = match;
-  if (name.startsWith("[") && !isIPv6(name.slice(1, -1))) return undefined;
-  if (port && (Number(port) < 1 || Number(port) > 65535)) return undefined;
+  if (port && Number(port) > 65535) return undefined;
+  if (name.length > 253) return undefined;
+  if (isIPv4(name)) return server;
+  // Reject leading/trailing dots, consecutive "..", leading/trailing hyphens,
+  // and enforce valid RFC 1123 DNS hostname labels.
+  if (
+    name.startsWith("-") ||
+    name.endsWith("-") ||
+    name.startsWith(".") ||
+    name.endsWith(".") ||
+    name.includes("..")
+  ) {
+    return undefined;
+  }
+  const labels = name.split(".");
+  if (
+    !labels.every(
+      (label) =>
+        label.length >= 1 &&
+        label.length <= 63 &&
+        /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(label),
+    )
+  ) {
+    return undefined;
+  }
   return server;
 }
 export const host = z
