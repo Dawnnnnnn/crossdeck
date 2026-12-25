@@ -63,6 +63,7 @@ class PlatformKeyboardCapturer final : public KeyboardCapturer {
   void ResetCompose();
 
   bool InitWaylandPortal();
+  bool TryAttachSharedWaylandPortal();
   bool UseWaylandPortal();
   bool HasWaylandTextBackend(bool allow_virtual_keyboard) const;
   bool HasVirtualKeyboardProtocol() const;
@@ -108,10 +109,13 @@ class PlatformKeyboardCapturer final : public KeyboardCapturer {
   unsigned int AssignTextKeycode(unsigned long symbol);
   bool x11_xtest_available_ = false;
   bool use_wayland_portal_ = false;
+  bool using_shared_wayland_session_ = false;
+  std::atomic<bool> stopping_{false};
   mutable std::once_flag text_backend_probe_;
   mutable bool wayland_text_available_ = false;
   bool wayland_portal_unavailable_ = false;
   bool wayland_init_attempted_ = false;
+  std::chrono::steady_clock::time_point next_wayland_init_attempt_{};
   DBusConnection* dbus_connection_ = nullptr;
   std::string wayland_session_handle_;
 };

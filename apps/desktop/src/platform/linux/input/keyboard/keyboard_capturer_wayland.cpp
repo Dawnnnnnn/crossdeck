@@ -36,6 +36,9 @@ constexpr const char* kPortalSessionPathPrefix =
 constexpr uint32_t kRemoteDesktopDeviceKeyboard = 1u;
 constexpr uint32_t kKeyboardReleased = 0u;
 constexpr uint32_t kKeyboardPressed = 1u;
+constexpr int kPortalSetupReplyTimeoutMs = 3000;
+constexpr int kPortalStartPromptTimeoutMs = 10000;
+constexpr int kPortalDbusCallTimeoutMs = 3000;
 
 int NormalizeFallbackKeysym(int keysym) {
   if (keysym >= XK_A && keysym <= XK_Z) {
@@ -197,8 +200,10 @@ DBusHandlerResult HandlePortalResponseSignal(DBusConnection* connection,
 
 DBusMessage* WaitForPortalResponse(DBusConnection* connection,
                                    const std::string& request_path,
-                                   int timeout_ms = 120000) {
-  if (!connection || request_path.empty()) {
+                                   const std::atomic<bool>& stopping,
+                                   int timeout_ms = kPortalStartPromptTimeoutMs) {
+  if (!connection || request_path.empty() ||
+      stopping.load(std::memory_order_acquire)) {
     return nullptr;
   }
 
@@ -223,8 +228,11 @@ DBusMessage* WaitForPortalResponse(DBusConnection* connection,
 
   auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-  while (!state.received && std::chrono::steady_clock::now() < deadline) {
-    dbus_connection_read_write(connection, 100);
+  while (!stopping.load(std::memory_order_acquire) && !state.received &&
+         std::chrono::steady_clock::now() < deadline) {
+    if (!dbus_connection_read_write(connection, 50)) {
+      break;
+    }
     while (dbus_connection_dispatch(connection) == DBUS_DISPATCH_DATA_REMAINS) {
     }
   }
@@ -287,10 +295,12 @@ bool SendPortalRequestAndHandleResponse(
     DBusConnection* connection, const char* interface_name,
     const char* method_name, const char* action_name,
     const std::function<bool(DBusMessage*)>& append_message_args,
+    const std::atomic<bool>& stopping, int response_timeout_ms,
     const std::function<bool(uint32_t, DBusMessageIter*)>& handle_results,
     std::string* request_path_out = nullptr, bool* unavailable = nullptr) {
   if (!connection || !interface_name || interface_name[0] == '\0' ||
-      !method_name || method_name[0] == '\0') {
+      !method_name || method_name[0] == '\0' ||
+      stopping.load(std::memory_order_acquire)) {
     return false;
   }
 
@@ -309,8 +319,8 @@ bool SendPortalRequestAndHandleResponse(
 
   DBusError error;
   dbus_error_init(&error);
-  DBusMessage* reply =
-      dbus_connection_send_with_reply_and_block(connection, message, -1, &error);
+  DBusMessage* reply = dbus_connection_send_with_reply_and_block(
+      connection, message, kPortalDbusCallTimeoutMs, &error);
   dbus_message_unref(message);
   if (!reply) {
     if (unavailable) {
@@ -333,9 +343,11 @@ bool SendPortalRequestAndHandleResponse(
     *request_path_out = request_path;
   }
 
-  DBusMessage* response = WaitForPortalResponse(connection, request_path);
+  DBusMessage* response =
+      WaitForPortalResponse(connection, request_path, stopping,
+                            response_timeout_ms);
   if (!response) {
-    LOG_ERROR("Timed out waiting for {} response", method_name);
+    LOG_ERROR("Timed out or interrupted waiting for {} response", method_name);
     return false;
   }
 
@@ -370,9 +382,37 @@ bool PlatformKeyboardCapturer::HasWaylandTextBackend(bool allow_virtual_keyboard
 }
 #endif
 
+bool PlatformKeyboardCapturer::TryAttachSharedWaylandPortal() {
+#if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
+  if (stopping_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  SharedWaylandPortalSessionInfo shared_session;
+  if (!AcquireSharedWaylandPortalSessionForKeyboard(&shared_session)) {
+    return false;
+  }
+  CleanupWaylandPortal();
+  dbus_connection_ = shared_session.connection;
+  wayland_session_handle_ = shared_session.session_handle;
+  using_shared_wayland_session_ = true;
+  wayland_portal_unavailable_ = false;
+  LOG_INFO("Keyboard controller attached to shared Wayland portal session");
+  return true;
+#else
+  return false;
+#endif
+}
+
 bool PlatformKeyboardCapturer::InitWaylandPortal() {
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
   CleanupWaylandPortal();
+  if (stopping_.load(std::memory_order_acquire)) {
+    return false;
+  }
+
+  if (TryAttachSharedWaylandPortal()) {
+    return true;
+  }
 
   DBusError error;
   dbus_error_init(&error);
@@ -407,6 +447,7 @@ bool PlatformKeyboardCapturer::InitWaylandPortal() {
         dbus_message_iter_close_container(&iter, &options);
         return true;
       },
+      stopping_, kPortalSetupReplyTimeoutMs,
       [&](uint32_t response_code, DBusMessageIter* results) {
         if (response_code != 0) {
           LOG_ERROR("RemoteDesktop.CreateSession denied, response={}",
@@ -476,6 +517,7 @@ bool PlatformKeyboardCapturer::InitWaylandPortal() {
         dbus_message_iter_close_container(&iter, &options);
         return true;
       },
+      stopping_, kPortalSetupReplyTimeoutMs,
       [](uint32_t response_code, DBusMessageIter*) {
         if (response_code != 0) {
           LOG_ERROR("RemoteDesktop.SelectDevices denied, response={}",
@@ -508,6 +550,7 @@ bool PlatformKeyboardCapturer::InitWaylandPortal() {
         dbus_message_iter_close_container(&iter, &options);
         return true;
       },
+      stopping_, kPortalStartPromptTimeoutMs,
       [&](uint32_t response_code, DBusMessageIter* results) {
         if (response_code != 0) {
           LOG_ERROR("RemoteDesktop.Start denied, response={}", response_code);
@@ -566,7 +609,18 @@ bool PlatformKeyboardCapturer::InitWaylandPortal() {
 
 void PlatformKeyboardCapturer::CleanupWaylandPortal() {
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
-  if (dbus_connection_) {
+  if (using_shared_wayland_session_) {
+    DBusConnection* close_connection = nullptr;
+    std::string close_session_handle;
+    ReleaseSharedWaylandPortalSession(wayland_session_handle_, false,
+                                      &close_connection, &close_session_handle);
+    if (close_connection) {
+      CloseWaylandPortalSessionAndConnection(
+          close_connection, close_session_handle,
+          "RemoteDesktop.Session.Close");
+    }
+    dbus_connection_ = nullptr;
+  } else if (dbus_connection_) {
     CloseWaylandPortalSessionAndConnection(dbus_connection_,
                                            wayland_session_handle_,
                                            "RemoteDesktop.Session.Close");
@@ -574,6 +628,7 @@ void PlatformKeyboardCapturer::CleanupWaylandPortal() {
   }
 #endif
 
+  using_shared_wayland_session_ = false;
   use_wayland_portal_ = false;
   wayland_session_handle_.clear();
 }
@@ -706,11 +761,27 @@ bool PlatformKeyboardCapturer::SendWaylandPortalVoidCall(
   DBusError error;
   dbus_error_init(&error);
   DBusMessage* reply = dbus_connection_send_with_reply_and_block(
-      dbus_connection_, message, 5000, &error);
+      dbus_connection_, message, kPortalDbusCallTimeoutMs, &error);
   dbus_message_unref(message);
   if (!reply) {
+    const bool session_invalidated =
+        !dbus_connection_get_is_connected(dbus_connection_) ||
+        dbus_error_has_name(&error, DBUS_ERROR_DISCONNECTED) ||
+        dbus_error_has_name(&error, DBUS_ERROR_ACCESS_DENIED) ||
+        dbus_error_has_name(&error, DBUS_ERROR_UNKNOWN_OBJECT) ||
+        dbus_error_has_name(&error, "org.freedesktop.portal.Error.InvalidArgument") ||
+        dbus_error_has_name(&error, "org.freedesktop.portal.Error.NotAllowed") ||
+        dbus_error_has_name(&error, "org.freedesktop.portal.Error.Failed");
     LogDbusError(method_name, &error);
     dbus_error_free(&error);
+    if (session_invalidated) {
+      // Session was revoked (e.g. stopped from the system top bar). Reset so
+      // subsequent input can reattach to a shared session or retry after cooldown.
+      CleanupWaylandPortal();
+      wayland_init_attempted_ = true;
+      next_wayland_init_attempt_ =
+          std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    }
     return false;
   }
 
@@ -719,6 +790,10 @@ bool PlatformKeyboardCapturer::SendWaylandPortalVoidCall(
     LOG_ERROR("{} returned DBus error: {}", method_name,
               error_name ? error_name : "unknown");
     dbus_message_unref(reply);
+    CleanupWaylandPortal();
+    wayland_init_attempted_ = true;
+    next_wayland_init_attempt_ =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
     return false;
   }
 

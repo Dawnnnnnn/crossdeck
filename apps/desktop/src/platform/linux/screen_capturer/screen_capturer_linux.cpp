@@ -54,6 +54,13 @@ int ScreenCapturerLinux::Init(const int fps, cb_desktop_data cb) {
   callback_ = [this](unsigned char* data, int size, int width, int height,
                      const char* reported_stream_id,
                      const MiniRtcNativeVideoFrame* native_frame) {
+    if (size == ScreenCapturer::kBackendReset ||
+        size == ScreenCapturer::kDisplayTopologyChanged) {
+      if (callback_orig_) {
+        callback_orig_(nullptr, size, 0, 0, "", nullptr);
+      }
+      return;
+    }
     const std::string mapped_stream_id = MapStreamId(reported_stream_id);
     if (mapped_stream_id.empty()) {
       if (!invalid_stream_id_logged_.exchange(true,
@@ -94,7 +101,7 @@ int ScreenCapturerLinux::Init(const int fps, cb_desktop_data cb) {
 
     if (strcmp(force_backend, "x11") == 0) {
       LOG_INFO("Linux screen capturer forced backend: X11");
-      return InitX11();
+      return InitX11(true);
     }
     if (strcmp(force_backend, "wayland") == 0) {
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
@@ -114,29 +121,31 @@ int ScreenCapturerLinux::Init(const int fps, cb_desktop_data cb) {
 
   const bool wayland_session = IsWaylandSession();
   if (wayland_session) {
+    if (kWaylandBuildEnabled) {
+      LOG_INFO("Wayland session detected, prefer Wayland -> DRM -> X11");
+      if (InitWayland() == 0) {
+        return 0;
+      }
+      LOG_WARN("Wayland portal init failed in Wayland session, trying fallback");
+    } else {
+      LOG_INFO(
+          "Wayland session detected, Wayland backend disabled, trying DRM -> "
+          "X11");
+    }
+
     if (kDrmBuildEnabled) {
-      LOG_INFO("Wayland session detected, prefer DRM -> X11 -> Wayland");
       if (InitDrm() == 0) {
         return 0;
       }
-    } else {
-      LOG_INFO("Wayland session detected, DRM disabled, prefer X11 -> Wayland");
     }
 
-    if (InitX11() == 0) {
+    // Only fall back to X11/XWayland when native Wayland and DRM backends are
+    // unavailable or disabled at build time.
+    if (InitX11(true) == 0) {
       return 0;
     }
 
-    if (kDrmBuildEnabled) {
-      LOG_WARN(
-          "DRM and X11 init failed in Wayland session, trying Wayland portal");
-    } else {
-      LOG_WARN("X11 init failed in Wayland session, trying Wayland portal");
-    }
-    if (kWaylandBuildEnabled) {
-      return InitWayland();
-    }
-    LOG_ERROR("Wayland session detected but Wayland backend is disabled");
+    LOG_ERROR("All Linux screen capturer backends failed in Wayland session");
     return -1;
   }
 
@@ -161,6 +170,7 @@ int ScreenCapturerLinux::Destroy() {
   }
 
   backend_ = BackendType::kNone;
+  allow_xwayland_x11_ = false;
   callback_ = nullptr;
   callback_orig_ = nullptr;
   current_monitor_index_.store(0, std::memory_order_relaxed);
@@ -236,10 +246,15 @@ int ScreenCapturerLinux::Start(bool show_cursor) {
     return 0;
   }
   if (backend_ == BackendType::kDrm && kDrmBuildEnabled) {
-    if (TryFallbackToX11(show_cursor)) {
+    if (IsWaylandSession() && kWaylandBuildEnabled &&
+        TryFallbackToWayland(show_cursor)) {
       return 0;
     }
-    if (kWaylandBuildEnabled && TryFallbackToWayland(show_cursor)) {
+    if (TryFallbackToX11(show_cursor, IsWaylandSession())) {
+      return 0;
+    }
+    if (!IsWaylandSession() && kWaylandBuildEnabled &&
+        TryFallbackToWayland(show_cursor)) {
       return 0;
     }
   }
@@ -247,7 +262,7 @@ int ScreenCapturerLinux::Start(bool show_cursor) {
     if (kDrmBuildEnabled && TryFallbackToDrm(show_cursor)) {
       return 0;
     }
-    if (TryFallbackToX11(show_cursor)) {
+    if (TryFallbackToX11(show_cursor, true)) {
       return 0;
     }
   }
@@ -396,8 +411,9 @@ std::vector<DisplayInfo> ScreenCapturerLinux::GetDisplayInfoList() {
   return canonical_displays_;
 }
 
-int ScreenCapturerLinux::InitX11() {
+int ScreenCapturerLinux::InitX11(bool allow_xwayland) {
   auto backend = std::make_unique<ScreenCapturerX11>();
+  backend->SetAllowXWayland(allow_xwayland);
   const int ret = backend->Init(fps_, callback_);
   if (ret != 0) {
     backend->Destroy();
@@ -408,6 +424,7 @@ int ScreenCapturerLinux::InitX11() {
   UpdateAliasesFromBackend(backend.get());
   impl_ = std::move(backend);
   backend_ = BackendType::kX11;
+  allow_xwayland_x11_ = allow_xwayland;
   LOG_INFO("Linux screen capturer backend selected: X11");
   return 0;
 }
@@ -458,10 +475,13 @@ int ScreenCapturerLinux::RefreshCurrentBackend() {
   std::unique_ptr<ScreenCapturer> backend;
   const char* backend_name = "unknown";
   switch (backend_) {
-    case BackendType::kX11:
-      backend = std::make_unique<ScreenCapturerX11>();
+    case BackendType::kX11: {
+      auto x11 = std::make_unique<ScreenCapturerX11>();
+      x11->SetAllowXWayland(allow_xwayland_x11_);
+      backend = std::move(x11);
       backend_name = "X11";
       break;
+    }
     case BackendType::kDrm:
 #if defined(CROSSDESK_HAS_DRM) && CROSSDESK_HAS_DRM
       backend = std::make_unique<ScreenCapturerDrm>();
@@ -511,8 +531,16 @@ bool ScreenCapturerLinux::TryFallbackToDrm(bool show_cursor) {
 #endif
 }
 
-bool ScreenCapturerLinux::TryFallbackToX11(bool show_cursor) {
-  return StartFallback(std::make_unique<ScreenCapturerX11>(), BackendType::kX11, "X11", show_cursor);
+bool ScreenCapturerLinux::TryFallbackToX11(bool show_cursor,
+                                           bool allow_xwayland) {
+  auto candidate = std::make_unique<ScreenCapturerX11>();
+  candidate->SetAllowXWayland(allow_xwayland);
+  if (!StartFallback(std::move(candidate), BackendType::kX11, "X11",
+                     show_cursor)) {
+    return false;
+  }
+  allow_xwayland_x11_ = allow_xwayland;
+  return true;
 }
 
 bool ScreenCapturerLinux::TryFallbackToWayland(bool show_cursor) {

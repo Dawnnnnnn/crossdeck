@@ -158,12 +158,14 @@ std::optional<std::vector<std::string>> Clipboard::GetFiles() {
     if (!SDL_HasClipboardData(type)) continue;
     size_t size = 0;
     void* data = SDL_GetClipboardData(type, &size);
+    if (!data) return std::nullopt;
     std::vector<std::string> paths;
-    if (data && size <= 1024 * 1024)
-      paths = clipboard_uri::Decode(std::string_view(static_cast<const char*>(data), size));
+    if (size <= 1024 * 1024) {
+      paths = clipboard_uri::Decode(
+          std::string_view(static_cast<const char*>(data), size));
+    }
     SDL_free(data);
-    if (paths.empty()) return std::nullopt;
-    return paths;
+    if (!paths.empty()) return paths;
   }
   return std::vector<std::string>{};
 }

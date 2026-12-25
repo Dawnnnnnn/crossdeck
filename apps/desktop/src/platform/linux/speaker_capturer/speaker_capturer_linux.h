@@ -31,11 +31,18 @@ class SpeakerCapturerLinux : public SpeakerCapturer {
   int Destroy() override;
   int Start() override;
   int Stop() override;
+  bool RefreshCapture() override;
   bool IsRunning() const override;
   int Pause();
   int Resume();
 
  private:
+  static constexpr size_t kMonoFrameBytes = 480 * sizeof(int16_t);
+  static constexpr size_t kStereoFrameBytes = 480 * 2 * sizeof(int16_t);
+  size_t FrameBytes() const {
+    return input_ == Input::microphone ? kMonoFrameBytes : kStereoFrameBytes;
+  }
+
   void Run();
   bool Prepare();
   using Deadline = std::chrono::steady_clock::time_point;
@@ -44,9 +51,11 @@ class SpeakerCapturerLinux : public SpeakerCapturer {
   bool WaitOperation(pa_operation* operation, Deadline deadline);
   bool SetDefaultSink(const std::string& sink, Deadline deadline);
   bool RouteLocalOutput(Deadline deadline);
+  bool SubscribeDefaultSinkChanges(Deadline deadline);
   void RestoreLocalOutput();
   void MovePlaybackStream(const pa_sink_input_info* input);
   static void OnPlaybackStream(pa_context*, const pa_sink_input_info*, int, void*);
+  static void OnServerInfoChanged(pa_context*, const pa_server_info*, void*);
   bool PumpUntil(const std::function<bool()>& ready,
                  std::chrono::steady_clock::time_point deadline);
   void Cleanup();
@@ -71,10 +80,13 @@ class SpeakerCapturerLinux : public SpeakerCapturer {
   pa_stream* stream_ = nullptr;
   std::string original_sink_;
   std::string remote_sink_;
+  std::string captured_sink_;
   uint32_t original_index_ = PA_INVALID_INDEX;
   uint32_t remote_module_ = PA_INVALID_INDEX;
   bool routing_failed_ = false;
-  alignas(int16_t) std::array<uint8_t, 480 * sizeof(int16_t)> frame_{};
+  std::atomic<bool> reconnect_needed_{false};
+  std::atomic<bool> stream_moved_{false};
+  alignas(int16_t) std::array<uint8_t, kStereoFrameBytes> frame_{};
   size_t filled_bytes_ = 0;
 };
 }  // namespace crossdesk

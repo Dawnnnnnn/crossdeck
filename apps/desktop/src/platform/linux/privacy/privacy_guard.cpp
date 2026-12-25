@@ -222,6 +222,61 @@ class NativePrivacy {
     reply_.recovered = outputs_.empty() && !owner_;
   }
 
+  void ResetLinearGamma() {
+    reply_.active = false;
+    reply_.emergency = false;
+    std::string error;
+    if (!Initialize(error)) {
+      // No controllable local X11 display remains; mark recovered so the
+      // controller does not spin forever after X server teardown.
+      SetText(reply_.failure, error);
+      reply_.recovered = true;
+      return;
+    }
+    x_error = 0;
+    for (int screen = 0; screen < ScreenCount(display_); ++screen) {
+      const Window root = RootWindow(display_, screen);
+      XFixesShowCursor(display_, root);
+      Resources resources(XRRGetScreenResourcesCurrent(display_, root),
+                          XRRFreeScreenResources);
+      if (!resources) continue;
+      for (int i = 0; i < resources->ncrtc; ++i) {
+        const RRCrtc crtc = resources->crtcs[i];
+        CrtcInfo info(XRRGetCrtcInfo(display_, resources.get(), crtc),
+                      XRRFreeCrtcInfo);
+        if (!info || !info->mode || !info->noutput) continue;
+        Gamma current(XRRGetCrtcGamma(display_, crtc), XRRFreeGamma);
+        if (current && !IsBlack(current.get())) continue;
+        const int size = XRRGetCrtcGammaSize(display_, crtc);
+        if (size <= 0) continue;
+        Gamma linear(XRRAllocGamma(size), XRRFreeGamma);
+        if (!linear) continue;
+        for (int j = 0; j < size; ++j) {
+          const unsigned short value =
+              size > 1
+                  ? static_cast<unsigned short>(
+                        (static_cast<uint32_t>(j) * 65535u +
+                         static_cast<uint32_t>(size - 1) / 2u) /
+                        static_cast<uint32_t>(size - 1))
+                  : static_cast<unsigned short>(65535u);
+          linear->red[j] = value;
+          linear->green[j] = value;
+          linear->blue[j] = value;
+        }
+        XRRSetCrtcGamma(display_, crtc, linear.get());
+      }
+    }
+    XSync(display_, False);
+    if (x_error) {
+      SetText(reply_.failure,
+              "Cannot restore linear Linux display gamma after guard failure");
+      reply_.recovered = false;
+    } else {
+      reply_.failure[0] = '\0';
+      reply_.recovered = true;
+    }
+  }
+
   void Fail(const std::string& reason) {
     SetText(reply_.failure, reason);
     Recover();
@@ -752,6 +807,9 @@ int RunLinuxPrivacyGuard() {
           privacy.SetLocalUnlockAllowed(false);
           break;
         case LinuxPrivacyCommand::heartbeat:
+          break;
+        case LinuxPrivacyCommand::reset_linear_gamma:
+          privacy.ResetLinearGamma();
           break;
         default:
           connected = false;

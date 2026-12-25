@@ -78,6 +78,7 @@ class ScreenCapturerX11 : public ScreenCapturer {
   bool RefreshDisplays(const AcceptLayout& accept = {}, bool probe_outputs = false);
   static uint64_t DisplayGeneration() { return display_generation_.load(); }
   void SetVideoWanted(bool wanted);
+  void SetAllowXWayland(bool allow) { allow_xwayland_ = allow; }
 
   // RemoteApp single-window capture & X11 EWMH window enumeration/control
   // (no-op / empty on Wayland sessions).
@@ -135,6 +136,7 @@ class ScreenCapturerX11 : public ScreenCapturer {
   std::chrono::steady_clock::time_point next_recovery_probe_{};
   std::chrono::steady_clock::time_point next_capture_error_log_{};
   bool use_abgr_to_nv12_ = false;
+  bool allow_xwayland_ = false;
   inline static std::atomic<uint64_t> display_generation_{0};
   struct SharedImage;
   std::unique_ptr<SharedImage> shared_image_;

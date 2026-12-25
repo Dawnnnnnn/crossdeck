@@ -8,6 +8,7 @@
 #define _PRIVACY_BACKEND_LINUX_H_
 
 #include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -84,6 +85,8 @@ class LinuxPrivacyBackend final : public PrivacyBackend {
     ++generation_;
     last_reply_ = Clock::now();
     recovered_ = false;
+    fallback_recovery_attempts_ = 0;
+    next_fallback_retry_ = {};
     reply_.active = false;
     return true;
   }
@@ -97,10 +100,52 @@ class LinuxPrivacyBackend final : public PrivacyBackend {
     ReadReplies();
     if (recovered_) {
       failure_.clear();
+      fallback_recovery_attempts_ = 0;
+      next_fallback_retry_ = {};
       return;
     }
     if (recovering_) return;
-    if (Send(LinuxPrivacyCommand::recover)) recovering_ = true;
+    if (socket_ >= 0) {
+      if (Send(LinuxPrivacyCommand::recover)) recovering_ = true;
+      return;
+    }
+
+    // The guard died before restoring the saved gamma ramps. Reap the old
+    // child and launch a replacement guard to reset any all-black CRTCs to
+    // linear gamma so the display is never left permanently black in a 40Hz
+    // recovery livelock.
+    constexpr int kMaxFallbackRecoveryAttempts = 3;
+    const auto now = Clock::now();
+    if (next_fallback_retry_ != Clock::time_point{} &&
+        now < next_fallback_retry_) {
+      return;
+    }
+    if (!ReapChildForRecovery()) {
+      next_fallback_retry_ = now + std::chrono::milliseconds(50);
+      return;
+    }
+    if (fallback_recovery_attempts_ >= kMaxFallbackRecoveryAttempts) {
+      engaged_ = false;
+      recovering_ = false;
+      recovered_ = true;
+      if (failure_.empty()) {
+        failure_ =
+            "Linux privacy guard disconnected and fallback gamma recovery "
+            "exhausted retries";
+      }
+      return;
+    }
+    ++fallback_recovery_attempts_;
+    next_fallback_retry_ = now + std::chrono::milliseconds(250);
+    if (StartGuard() && Send(LinuxPrivacyCommand::reset_linear_gamma)) {
+      recovering_ = true;
+      return;
+    }
+    if (fallback_recovery_attempts_ >= kMaxFallbackRecoveryAttempts) {
+      engaged_ = false;
+      recovering_ = false;
+      recovered_ = true;
+    }
   }
   bool IsRecovered() const override { return recovered_; }
   bool RecoveryPending() const override { return recovering_; }
@@ -185,11 +230,33 @@ class LinuxPrivacyBackend final : public PrivacyBackend {
     return true;
   }
 
+  bool ReapChildForRecovery() {
+    if (child_ <= 0) return true;
+    const pid_t result = waitpid(child_, nullptr, WNOHANG);
+    if (result == child_ || (result < 0 && errno == ECHILD)) {
+      child_ = -1;
+      return true;
+    }
+    if (result == 0) {
+      if (lost_guard_at_ != Clock::time_point{} &&
+          Clock::now() - lost_guard_at_ < std::chrono::milliseconds(300)) {
+        return false;
+      }
+      kill(child_, SIGKILL);
+      while (waitpid(child_, nullptr, 0) < 0 && errno == EINTR) {
+      }
+      child_ = -1;
+      return true;
+    }
+    return false;
+  }
+
   void LostGuard() {
     if (socket_ >= 0) close(socket_);
     socket_ = -1;
     reply_ = {};
     recovering_ = false;
+    lost_guard_at_ = Clock::now();
     failure_ =
         "Linux privacy guard disconnected; local protection is unavailable";
     // Do not claim successful recovery after an unexpected guard failure.
@@ -229,6 +296,8 @@ class LinuxPrivacyBackend final : public PrivacyBackend {
       if (next.recovered) {
         recovering_ = false;
         engaged_ = false;
+        fallback_recovery_attempts_ = 0;
+        next_fallback_retry_ = {};
       }
     }
   }
@@ -243,9 +312,12 @@ class LinuxPrivacyBackend final : public PrivacyBackend {
   bool recovering_ = false;
   bool recovered_ = true;
   bool emergency_ = false;
+  int fallback_recovery_attempts_ = 0;
   std::string failure_;
   Clock::time_point last_heartbeat_{};
   Clock::time_point last_reply_{};
+  Clock::time_point lost_guard_at_{};
+  Clock::time_point next_fallback_retry_{};
 };
 }  // namespace
 

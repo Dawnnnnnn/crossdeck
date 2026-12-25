@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <thread>
 
 #include "mouse_controller.h"
@@ -82,6 +83,16 @@ constexpr uint32_t kPointerPressed = 1u;
 
 constexpr uint32_t kPointerAxisVertical = 0u;
 constexpr uint32_t kPointerAxisHorizontal = 1u;
+
+// CrossDeck protocol uses positive values for scroll up / left, while
+// xdg-desktop-portal NotifyPointerAxisDiscrete expects positive values for
+// scroll down / right. Guard INT32_MIN against signed negation overflow.
+int32_t NegatePortalWheelSteps(int32_t steps) {
+  if (steps == std::numeric_limits<int32_t>::min()) {
+    return std::numeric_limits<int32_t>::max();
+  }
+  return -steps;
+}
 
 constexpr std::array<int, kMouseButtonCount> kWaylandButtons{
     BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA};
@@ -750,7 +761,8 @@ void PlatformMouseController::CleanupWaylandPortal() {
   if (using_shared_wayland_session_) {
     DBusConnection* close_connection = nullptr;
     std::string close_session_handle;
-    ReleaseSharedWaylandPortalSession(&close_connection, &close_session_handle);
+    ReleaseSharedWaylandPortalSession(wayland_session_handle_, false,
+                                      &close_connection, &close_session_handle);
     if (close_connection) {
       CloseWaylandPortalSessionAndConnection(close_connection,
                                              close_session_handle,
@@ -882,8 +894,8 @@ int PlatformMouseController::SendWaylandMouseCommand(const Mouse& mouse, int dis
       if (mouse.s == 0) {
         return 0;
       }
-      if (!NotifyWaylandPointerAxisDiscrete(kPointerAxisVertical,
-                                            mouse.s)) {
+      if (!NotifyWaylandPointerAxisDiscrete(
+              kPointerAxisVertical, NegatePortalWheelSteps(mouse.s))) {
         return -3;
       }
       break;
@@ -892,8 +904,8 @@ int PlatformMouseController::SendWaylandMouseCommand(const Mouse& mouse, int dis
       if (mouse.s == 0) {
         return 0;
       }
-      if (!NotifyWaylandPointerAxisDiscrete(kPointerAxisHorizontal,
-                                            mouse.s)) {
+      if (!NotifyWaylandPointerAxisDiscrete(
+              kPointerAxisHorizontal, NegatePortalWheelSteps(mouse.s))) {
         return -3;
       }
       break;

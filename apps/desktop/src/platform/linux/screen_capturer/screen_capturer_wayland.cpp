@@ -71,6 +71,8 @@ int ScreenCapturerWayland::Init(const int fps, cb_desktop_data cb) {
   fps_ = fps > 0 ? fps : 60;
   callback_ = cb;
   pointer_granted_ = false;
+  touch_granted_ = false;
+  keyboard_granted_ = false;
   shared_session_registered_ = false;
   cursor_metadata_enabled_ = false;
   cursor_metadata_seen_ = false;

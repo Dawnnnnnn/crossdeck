@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <thread>
 
 #include <display_stream_id.h>
@@ -379,12 +380,33 @@ bool ScreenCapturerDrm::CaptureOutputFrame(const DrmOutput& output,
   const int bpp = static_cast<int>(fb->bpp);
   drmModeFreeFB(fb);
 
-  if (handle == 0 || pitch == 0 || src_width <= 1 || src_height <= 1) {
+  // drmModeGetFB allocates a new GEM handle on this drm_file. Close it on
+  // every exit path so repeated captures never leak VRAM/handle table entries.
+  struct ScopedGemHandle {
+    int fd = -1;
+    uint32_t handle = 0;
+    ~ScopedGemHandle() {
+      if (fd >= 0 && handle != 0) {
+        drm_gem_close close_arg{};
+        close_arg.handle = handle;
+        drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &close_arg);
+      }
+    }
+  } gem_guard{fd, handle};
+
+  if (handle == 0 || pitch == 0 ||
+      pitch > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
+      src_width <= 1 || src_height <= 1) {
     return false;
   }
 
   if (bpp != 32) {
     LOG_WARN("DRM capture unsupported bpp: {}", bpp);
+    return false;
+  }
+
+  if (static_cast<size_t>(pitch) >
+      std::numeric_limits<size_t>::max() / static_cast<size_t>(src_height)) {
     return false;
   }
 
@@ -407,7 +429,20 @@ bool ScreenCapturerDrm::CaptureOutputFrame(const DrmOutput& output,
 
   capture_width &= ~1;
   capture_height &= ~1;
-  if (capture_width <= 1 || capture_height <= 1) {
+  if (capture_width <= 1 || capture_height <= 1 ||
+      static_cast<size_t>(pitch) < static_cast<size_t>(capture_width) * 4u) {
+    UnmapFramebuffer(mapped_ptr, mapped_size, prime_fd);
+    return false;
+  }
+
+  const size_t required_bytes =
+      static_cast<size_t>(pitch) * static_cast<size_t>(capture_height - 1) +
+      static_cast<size_t>(capture_width) * 4u;
+  if (mapped_size < required_bytes) {
+    LOG_WARN(
+        "DRM mapped framebuffer truncated: mapped={} required={} ({}x{}, "
+        "pitch={})",
+        mapped_size, required_bytes, capture_width, capture_height, pitch);
     UnmapFramebuffer(mapped_ptr, mapped_size, prime_fd);
     return false;
   }

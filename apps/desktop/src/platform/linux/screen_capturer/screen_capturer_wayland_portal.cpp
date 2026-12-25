@@ -37,6 +37,7 @@ constexpr uint32_t kScreenCastSourceMonitor = 1u;
 constexpr uint32_t kCursorModeHidden = 1u;
 constexpr uint32_t kCursorModeEmbedded = 2u;
 constexpr uint32_t kCursorModeMetadata = 4u;
+constexpr uint32_t kRemoteDesktopDeviceKeyboard = 1u;
 constexpr uint32_t kRemoteDesktopDevicePointer = 2u;
 
 std::string MakeToken(const char* prefix) {
@@ -624,7 +625,9 @@ bool ScreenCapturerWayland::SelectPortalDevices() {
                                        &session_handle);
         dbus_message_iter_open_container(&iter, DBUS_TYPE_ARRAY, "{sv}",
                                          &options);
-        AppendDictEntryUint32(&options, "types", WaylandPointerDeviceTypes(dbus_connection_));
+        AppendDictEntryUint32(
+            &options, "types",
+            WaylandRemoteDesktopDeviceTypes(dbus_connection_));
         AppendDictEntryString(&options, "handle_token",
                               MakeToken("crossdeck_req"));
         dbus_message_iter_close_container(&iter, &options);
@@ -649,6 +652,8 @@ bool ScreenCapturerWayland::StartPortalSession() {
   const char* session_handle = session_handle_.c_str();
   const char* parent_window = "";
   pointer_granted_ = false;
+  touch_granted_ = false;
+  keyboard_granted_ = false;
   WaylandPortalStream portal_stream;
   const bool ok = SendPortalRequestAndHandleResponse(
       dbus_connection_, kPortalRemoteDesktopInterface, "Start", "Start",
@@ -709,6 +714,8 @@ bool ScreenCapturerWayland::StartPortalSession() {
         }
         touch_granted_ = (granted_devices & 4u) != 0;
         pointer_granted_ = (granted_devices & kRemoteDesktopDevicePointer) != 0;
+        keyboard_granted_ =
+            (granted_devices & kRemoteDesktopDeviceKeyboard) != 0;
         return true;
       });
   if (!ok) {
@@ -727,7 +734,7 @@ bool ScreenCapturerWayland::StartPortalSession() {
   shared_session_registered_ =
       PublishSharedWaylandPortalSession(SharedWaylandPortalSessionInfo{
           dbus_connection_, session_handle_, portal_stream, pointer_granted_,
-          touch_granted_});
+          touch_granted_, keyboard_granted_});
   if (!shared_session_registered_) {
     LOG_WARN("Failed to publish shared Wayland portal session");
   }
@@ -812,7 +819,8 @@ void ScreenCapturerWayland::ClosePortalSession() {
   if (shared_session_registered_) {
     DBusConnection* close_connection = nullptr;
     std::string close_session_handle;
-    ReleaseSharedWaylandPortalSession(&close_connection, &close_session_handle);
+    ReleaseSharedWaylandPortalSession(session_handle_, true, &close_connection,
+                                      &close_session_handle);
     shared_session_registered_ = false;
     if (close_connection) {
       CloseWaylandPortalSessionAndConnection(
@@ -831,6 +839,8 @@ void ScreenCapturerWayland::ClosePortalSession() {
       logical_width_ > 0 ? logical_width_ : kFallbackWidth,
       logical_height_ > 0 ? logical_height_ : kFallbackHeight);
   pointer_granted_ = false;
+  touch_granted_ = false;
+  keyboard_granted_ = false;
 }
 
 }  // namespace crossdesk

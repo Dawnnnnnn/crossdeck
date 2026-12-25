@@ -22,6 +22,7 @@
 #include "platform.h"
 #include "rd_log.h"
 #include "unicode_key_packet.h"
+#include "wayland_portal_shared.h"
 #include "windows_key_metadata.h"
 
 namespace crossdesk {
@@ -90,6 +91,7 @@ PlatformKeyboardCapturer::PlatformKeyboardCapturer()
 }
 
 PlatformKeyboardCapturer::~PlatformKeyboardCapturer() {
+  stopping_.store(true, std::memory_order_release);
   Unhook();
   CleanupWaylandPortal();
 
@@ -525,10 +527,40 @@ int PlatformKeyboardCapturer::Unhook() {
 }
 
 bool PlatformKeyboardCapturer::UseWaylandPortal() {
-  if (!IsWaylandSession()) return false;
-  if (!wayland_init_attempted_) {
+  if (!IsWaylandSession() || stopping_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  if (use_wayland_portal_) {
+    if (using_shared_wayland_session_ &&
+        !IsSharedWaylandPortalSessionActive(wayland_session_handle_)) {
+      LOG_INFO(
+          "Shared Wayland portal session ended; detaching keyboard controller");
+      CleanupWaylandPortal();
+      wayland_init_attempted_ = false;
+      next_wayland_init_attempt_ = {};
+    } else {
+      return true;
+    }
+  }
+  if (TryAttachSharedWaylandPortal()) {
     wayland_init_attempted_ = true;
-    use_wayland_portal_ = InitWaylandPortal();
+    use_wayland_portal_ = true;
+    next_wayland_init_attempt_ = {};
+    return true;
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (wayland_init_attempted_ && now < next_wayland_init_attempt_) {
+    return false;
+  }
+  wayland_init_attempted_ = true;
+  use_wayland_portal_ = InitWaylandPortal();
+  if (!use_wayland_portal_) {
+    // Allow re-attempting after a cooldown so a cancelled prompt or closed
+    // portal session never permanently disables keyboard input.
+    next_wayland_init_attempt_ =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  } else {
+    next_wayland_init_attempt_ = {};
   }
   return use_wayland_portal_;
 }

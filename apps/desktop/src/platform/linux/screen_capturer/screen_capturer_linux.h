@@ -57,12 +57,12 @@ class ScreenCapturerLinux : public ScreenCapturer {
   enum class BackendType { kNone, kX11, kDrm, kWayland };
 
  private:
-  int InitX11();
+  int InitX11(bool allow_xwayland = false);
   int InitDrm();
   int InitWayland();
   int RefreshCurrentBackend();
   bool TryFallbackToDrm(bool show_cursor);
-  bool TryFallbackToX11(bool show_cursor);
+  bool TryFallbackToX11(bool show_cursor, bool allow_xwayland = false);
   bool TryFallbackToWayland(bool show_cursor);
   bool StartFallback(std::unique_ptr<ScreenCapturer> candidate, BackendType type,
                      const char* name, bool show_cursor);
@@ -78,6 +78,7 @@ class ScreenCapturerLinux : public ScreenCapturer {
   bool capture_announced_ = false;
   bool capture_paused_ = false;
   BackendType backend_ = BackendType::kNone;
+  bool allow_xwayland_x11_ = false;
   int fps_ = 60;
   cb_desktop_data callback_;
   cb_desktop_data callback_orig_;

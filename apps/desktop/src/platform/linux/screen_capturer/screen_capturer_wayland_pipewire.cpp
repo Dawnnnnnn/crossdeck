@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -35,7 +36,6 @@ struct PipeWireDynamicApi {
   bool available = false;
 
   decltype(&::pw_init) init = nullptr;
-  decltype(&::pw_deinit) deinit = nullptr;
   decltype(&::pw_thread_loop_new) thread_loop_new = nullptr;
   decltype(&::pw_thread_loop_destroy) thread_loop_destroy = nullptr;
   decltype(&::pw_thread_loop_get_loop) thread_loop_get_loop = nullptr;
@@ -44,6 +44,11 @@ struct PipeWireDynamicApi {
   decltype(&::pw_thread_loop_lock) thread_loop_lock = nullptr;
   decltype(&::pw_thread_loop_unlock) thread_loop_unlock = nullptr;
   decltype(&::pw_thread_loop_wait) thread_loop_wait = nullptr;
+  decltype(&::pw_thread_loop_timed_wait) thread_loop_timed_wait = nullptr;
+  int (*thread_loop_get_time)(struct pw_thread_loop*, struct timespec*,
+                              int64_t) = nullptr;
+  int (*thread_loop_timed_wait_full)(struct pw_thread_loop*,
+                                     const struct timespec*) = nullptr;
   decltype(&::pw_thread_loop_signal) thread_loop_signal = nullptr;
   decltype(&::pw_context_new) context_new = nullptr;
   decltype(&::pw_context_destroy) context_destroy = nullptr;
@@ -61,6 +66,7 @@ struct PipeWireDynamicApi {
   decltype(&::pw_stream_dequeue_buffer) stream_dequeue_buffer = nullptr;
   decltype(&::pw_stream_queue_buffer) stream_queue_buffer = nullptr;
   decltype(&::pw_core_disconnect) core_disconnect = nullptr;
+  decltype(&::pw_proxy_add_listener) proxy_add_listener = nullptr;
   decltype(&::pw_proxy_destroy) proxy_destroy = nullptr;
 };
 
@@ -101,7 +107,6 @@ bool LoadPipeWireApi(PipeWireDynamicApi* api) {
   }
 
   if (!LoadPipeWireSymbol(api->library, &api->init, "pw_init") ||
-      !LoadPipeWireSymbol(api->library, &api->deinit, "pw_deinit") ||
       !LoadPipeWireSymbol(api->library, &api->thread_loop_new,
                           "pw_thread_loop_new") ||
       !LoadPipeWireSymbol(api->library, &api->thread_loop_destroy,
@@ -118,6 +123,8 @@ bool LoadPipeWireApi(PipeWireDynamicApi* api) {
                           "pw_thread_loop_unlock") ||
       !LoadPipeWireSymbol(api->library, &api->thread_loop_wait,
                           "pw_thread_loop_wait") ||
+      !LoadPipeWireSymbol(api->library, &api->thread_loop_timed_wait,
+                          "pw_thread_loop_timed_wait") ||
       !LoadPipeWireSymbol(api->library, &api->thread_loop_signal,
                           "pw_thread_loop_signal") ||
       !LoadPipeWireSymbol(api->library, &api->context_new, "pw_context_new") ||
@@ -150,14 +157,29 @@ bool LoadPipeWireApi(PipeWireDynamicApi* api) {
                           "pw_stream_queue_buffer") ||
       !LoadPipeWireSymbol(api->library, &api->core_disconnect,
                           "pw_core_disconnect") ||
+      !LoadPipeWireSymbol(api->library, &api->proxy_add_listener,
+                          "pw_proxy_add_listener") ||
       !LoadPipeWireSymbol(api->library, &api->proxy_destroy,
                           "pw_proxy_destroy")) {
     UnloadPipeWireApi(api);
     return false;
   }
 
+  // Optional PipeWire >= 0.3.50 sub-second timed wait symbols.
+  api->thread_loop_get_time =
+      reinterpret_cast<decltype(api->thread_loop_get_time)>(
+          dlsym(api->library, "pw_thread_loop_get_time"));
+  api->thread_loop_timed_wait_full =
+      reinterpret_cast<decltype(api->thread_loop_timed_wait_full)>(
+          dlsym(api->library, "pw_thread_loop_timed_wait_full"));
+
   api->available = true;
   return true;
+}
+
+void EnsurePipeWireInitialized(const PipeWireDynamicApi* pipewire) {
+  static std::once_flag init_once;
+  std::call_once(init_once, [pipewire]() { pipewire->init(nullptr, nullptr); });
 }
 
 const PipeWireDynamicApi* GetPipeWireApi() {
@@ -361,14 +383,17 @@ struct PipeWireTargetLookupState {
   int sync_seq = -1;
   bool done = false;
   bool found = false;
+  bool core_destroyed = false;
+  bool registry_destroyed = false;
   std::string object_serial;
 };
 
 std::string LookupPipeWireTargetObjectSerial(pw_core* core,
                                              pw_thread_loop* loop,
-                                             uint32_t node_id) {
+                                             uint32_t node_id,
+                                             const std::atomic<bool>& running) {
   const PipeWireDynamicApi* pipewire = GetPipeWireApi();
-  if (!pipewire || !core || !loop || node_id == 0) {
+  if (!pipewire || !core || !loop || node_id == 0 || !running.load()) {
     return "";
   }
 
@@ -383,7 +408,9 @@ std::string LookupPipeWireTargetObjectSerial(pw_core* core,
   }
 
   spa_hook registry_listener{};
+  spa_hook registry_proxy_listener{};
   spa_hook core_listener{};
+  spa_hook core_proxy_listener{};
 
   pw_registry_events registry_events{};
   registry_events.version = PW_VERSION_REGISTRY_EVENTS;
@@ -437,18 +464,102 @@ std::string LookupPipeWireTargetObjectSerial(pw_core* core,
     state->pipewire->thread_loop_signal(state->loop, false);
   };
 
+  pw_proxy_events core_proxy_events{};
+  core_proxy_events.version = PW_VERSION_PROXY_EVENTS;
+  core_proxy_events.destroy = [](void* userdata) {
+    auto* state = static_cast<PipeWireTargetLookupState*>(userdata);
+    if (!state) return;
+    state->core_destroyed = true;
+    state->done = true;
+    state->pipewire->thread_loop_signal(state->loop, false);
+  };
+  core_proxy_events.removed = [](void* userdata) {
+    auto* state = static_cast<PipeWireTargetLookupState*>(userdata);
+    if (!state) return;
+    state->done = true;
+    state->pipewire->thread_loop_signal(state->loop, false);
+  };
+  core_proxy_events.error = [](void* userdata, int, int, const char* message) {
+    auto* state = static_cast<PipeWireTargetLookupState*>(userdata);
+    if (!state) return;
+    LOG_WARN("PipeWire core proxy error during lookup: {}",
+             message ? message : "unknown");
+    state->done = true;
+    state->pipewire->thread_loop_signal(state->loop, false);
+  };
+
+  pw_proxy_events registry_proxy_events{};
+  registry_proxy_events.version = PW_VERSION_PROXY_EVENTS;
+  registry_proxy_events.destroy = [](void* userdata) {
+    auto* state = static_cast<PipeWireTargetLookupState*>(userdata);
+    if (!state) return;
+    state->registry_destroyed = true;
+    state->done = true;
+    state->pipewire->thread_loop_signal(state->loop, false);
+  };
+  registry_proxy_events.removed = [](void* userdata) {
+    auto* state = static_cast<PipeWireTargetLookupState*>(userdata);
+    if (!state) return;
+    state->done = true;
+    state->pipewire->thread_loop_signal(state->loop, false);
+  };
+
   pw_registry_add_listener(registry, &registry_listener, &registry_events,
                            &state);
+  pipewire->proxy_add_listener(reinterpret_cast<pw_proxy*>(registry),
+                               &registry_proxy_listener, &registry_proxy_events,
+                               &state);
   pw_core_add_listener(core, &core_listener, &core_events, &state);
+  pipewire->proxy_add_listener(reinterpret_cast<pw_proxy*>(core),
+                               &core_proxy_listener, &core_proxy_events,
+                               &state);
   state.sync_seq = pw_core_sync(core, PW_ID_CORE, 0);
 
-  while (!state.done) {
-    pipewire->thread_loop_wait(loop);
+  if (state.sync_seq < 0) {
+    LOG_WARN("pw_core_sync failed during PipeWire lookup: {}", state.sync_seq);
+  } else {
+    constexpr auto kLookupTimeout = std::chrono::seconds(2);
+    const auto deadline = std::chrono::steady_clock::now() + kLookupTimeout;
+    while (!state.done && running.load()) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        LOG_WARN("PipeWire target object serial lookup timed out for node {}",
+                 node_id);
+        break;
+      }
+      if (pipewire->thread_loop_get_time &&
+          pipewire->thread_loop_timed_wait_full) {
+        const auto remaining_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now)
+                .count();
+        const int64_t step_ns =
+            std::min<int64_t>(remaining_ns, 100LL * 1000LL * 1000LL);
+        timespec abstime{};
+        if (pipewire->thread_loop_get_time(loop, &abstime, step_ns) == 0) {
+          const int wait_ret =
+              pipewire->thread_loop_timed_wait_full(loop, &abstime);
+          if (wait_ret != 0 && wait_ret != -ETIMEDOUT && wait_ret != ETIMEDOUT) {
+            break;
+          }
+          continue;
+        }
+      }
+      const int wait_ret = pipewire->thread_loop_timed_wait(loop, 1);
+      if (wait_ret != 0 && wait_ret != -ETIMEDOUT && wait_ret != ETIMEDOUT) {
+        break;
+      }
+    }
   }
 
-  spa_hook_remove(&registry_listener);
-  spa_hook_remove(&core_listener);
-  pipewire->proxy_destroy(reinterpret_cast<pw_proxy*>(registry));
+  if (!state.registry_destroyed) {
+    spa_hook_remove(&registry_listener);
+    spa_hook_remove(&registry_proxy_listener);
+    pipewire->proxy_destroy(reinterpret_cast<pw_proxy*>(registry));
+  }
+  if (!state.core_destroyed) {
+    spa_hook_remove(&core_proxy_listener);
+    spa_hook_remove(&core_listener);
+  }
   return state.found ? state.object_serial : "";
 }
 
@@ -470,10 +581,9 @@ bool ScreenCapturerWayland::SetupPipeWireStream(bool relaxed_connect,
     return false;
   }
 
-  if (!pipewire_initialized_) {
-    pipewire->init(nullptr, nullptr);
-    pipewire_initialized_ = true;
-  }
+  // PipeWire requires pw_init() once per process and discourages repeated
+  // pw_deinit() calls while other audio/media threads may use PipeWire.
+  EnsurePipeWireInitialized(pipewire);
 
   pw_thread_loop_ =
       pipewire->thread_loop_new("crossdeck-wayland-capture", nullptr);
@@ -522,7 +632,12 @@ bool ScreenCapturerWayland::SetupPipeWireStream(bool relaxed_connect,
   std::string target_object_serial;
   if (mode == PipeWireConnectMode::kTargetObject) {
     target_object_serial = LookupPipeWireTargetObjectSerial(
-        pw_core_, pw_thread_loop_, pipewire_node_id_);
+        pw_core_, pw_thread_loop_, pipewire_node_id_, running_);
+    if (!running_.load()) {
+      pipewire->thread_loop_unlock(pw_thread_loop_);
+      CleanupPipeWire();
+      return false;
+    }
     if (!target_object_serial.empty()) {
       pipewire->properties_set(stream_props, PW_KEY_TARGET_OBJECT,
                                target_object_serial.c_str());
@@ -863,11 +978,6 @@ void ScreenCapturerWayland::CleanupPipeWire() {
     cursor_id_ = 0;
     PublishSharedCursorState(CursorRenderMode::unknown, RemoteCursorShape::none);
   }
-
-  if (pipewire_initialized_ && pipewire) {
-    pipewire->deinit();
-  }
-  pipewire_initialized_ = false;
 }
 
 void ScreenCapturerWayland::HandleCursorMetadata(const spa_meta& metadata) {
@@ -1013,9 +1123,20 @@ void ScreenCapturerWayland::DeliverPendingFrame() {
   if (!pending_frame_) return;
   auto* buffer = pending_frame_;
   pending_frame_ = nullptr;
-  const auto requeue = [&] { GetPipeWireApi()->stream_queue_buffer(pw_stream_, buffer); };
+  const PipeWireDynamicApi* pipewire = GetPipeWireApi();
+  const auto requeue = [&] {
+    if (pipewire && pw_stream_) {
+      pipewire->stream_queue_buffer(pw_stream_, buffer);
+    }
+  };
+  if (!buffer->buffer || buffer->buffer->n_datas == 0 ||
+      !buffer->buffer->datas) {
+    requeue();
+    return;
+  }
   const spa_data& data = buffer->buffer->datas[0];
-  if (!running_ || pipewire_failed_ || !stream_is_streaming_ || paused_ || !data.chunk) {
+  if (!running_ || pipewire_failed_ || !stream_is_streaming_ || paused_ ||
+      !data.data || !data.chunk) {
     requeue();
     return;
   }
@@ -1026,8 +1147,10 @@ void ScreenCapturerWayland::DeliverPendingFrame() {
     return;
   }
 
-  uint8_t* src = static_cast<uint8_t*>(data.data);
-  src += data.chunk->offset;
+  if (data.chunk->stride < 0) {
+    requeue();
+    return;
+  }
 
   int stride = frame_stride_;
   if (data.chunk->stride > 0) {
@@ -1036,12 +1159,31 @@ void ScreenCapturerWayland::DeliverPendingFrame() {
     stride = frame_width_ * 4;
   }
 
-  int even_width = frame_width_ & ~1;
-  int even_height = frame_height_ & ~1;
-  if (even_width <= 0 || even_height <= 0) {
+  const int even_width = frame_width_ & ~1;
+  const int even_height = frame_height_ & ~1;
+  if (even_width <= 0 || even_height <= 0 || stride < even_width * 4) {
     requeue();
     return;
   }
+
+  const size_t required_bytes =
+      static_cast<size_t>(stride) * static_cast<size_t>(even_height - 1) +
+      static_cast<size_t>(even_width) * 4u;
+  const size_t offset = static_cast<size_t>(data.chunk->offset);
+  const size_t chunk_size = static_cast<size_t>(data.chunk->size);
+  const size_t maxsize = static_cast<size_t>(data.maxsize);
+  if (offset > maxsize || chunk_size < required_bytes ||
+      maxsize - offset < required_bytes) {
+    LOG_WARN(
+        "Dropping truncated PipeWire frame: offset={} size={} maxsize={} "
+        "required={} ({}x{}, stride={})",
+        offset, chunk_size, maxsize, required_bytes, even_width, even_height,
+        stride);
+    requeue();
+    return;
+  }
+
+  const uint8_t* src = static_cast<const uint8_t*>(data.data) + offset;
 
   const auto now = std::chrono::steady_clock::now();
   const auto interval = std::chrono::nanoseconds(1'000'000'000 / fps_.load());

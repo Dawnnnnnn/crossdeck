@@ -5,6 +5,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
 #include <dbus/dbus.h>
@@ -16,24 +17,25 @@ namespace crossdesk {
 
 namespace {
 
+struct SharedSessionEntry {
+  SharedWaylandPortalSessionInfo info;
+  int refs = 0;
+  bool retired = false;
+};
+
 std::mutex& SharedSessionMutex() {
   static std::mutex mutex;
   return mutex;
 }
 
-SharedWaylandPortalSessionInfo& SharedSessionInfo() {
-  static SharedWaylandPortalSessionInfo info;
-  return info;
+std::unordered_map<std::string, SharedSessionEntry>& SharedSessions() {
+  static std::unordered_map<std::string, SharedSessionEntry> sessions;
+  return sessions;
 }
 
-bool& SharedSessionActive() {
-  static bool active = false;
-  return active;
-}
-
-int& SharedSessionRefs() {
-  static int refs = 0;
-  return refs;
+std::string& ActiveSharedSessionHandle() {
+  static std::string handle;
+  return handle;
 }
 
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
@@ -277,6 +279,8 @@ std::optional<uint32_t> AvailableWaylandDeviceTypes(DBusConnection* connection) 
     }
     dbus_message_unref(reply);
   }
+#else
+  (void)connection;
 #endif
   return devices;
 }
@@ -286,6 +290,15 @@ uint32_t WaylandPointerDeviceTypes(DBusConnection* connection) {
   return 2u | (AvailableWaylandDeviceTypes(connection).value_or(0) & 4u);
 }
 
+uint32_t WaylandRemoteDesktopDeviceTypes(DBusConnection* connection) {
+  // Request keyboard alongside pointer (and touch when supported) so the
+  // screen capturer and input controllers share a single portal session.
+  const auto available = AvailableWaylandDeviceTypes(connection);
+  const uint32_t keyboard = available ? (*available & 1u) : 1u;
+  const uint32_t touch = available ? (*available & 4u) : 0u;
+  return 2u | keyboard | touch;
+}
+
 bool PublishSharedWaylandPortalSession(
     const SharedWaylandPortalSessionInfo& info) {
   if (!info.connection || info.session_handle.empty() || info.stream.id == 0) {
@@ -293,22 +306,26 @@ bool PublishSharedWaylandPortalSession(
   }
 
   std::lock_guard<std::mutex> lock(SharedSessionMutex());
-  if (SharedSessionActive()) {
-    const auto& active_info = SharedSessionInfo();
-    if (active_info.session_handle != info.session_handle &&
-        SharedSessionRefs() > 0) {
-      return false;
+  auto& sessions = SharedSessions();
+  auto& active_handle = ActiveSharedSessionHandle();
+  if (!active_handle.empty() && active_handle != info.session_handle) {
+    auto prev = sessions.find(active_handle);
+    if (prev != sessions.end()) {
+      prev->second.retired = true;
     }
   }
 
-  const bool same_session =
-      SharedSessionActive() &&
-      SharedSessionInfo().session_handle == info.session_handle;
-  SharedSessionInfo() = info;
-  SharedSessionActive() = true;
-  if (!same_session || SharedSessionRefs() <= 0) {
-    SharedSessionRefs() = 1;
+  auto it = sessions.find(info.session_handle);
+  if (it != sessions.end()) {
+    it->second.info = info;
+    it->second.retired = false;
+    if (it->second.refs <= 0) {
+      it->second.refs = 1;
+    }
+  } else {
+    sessions.emplace(info.session_handle, SharedSessionEntry{info, 1, false});
   }
+  active_handle = info.session_handle;
   return true;
 }
 
@@ -319,21 +336,73 @@ bool AcquireSharedWaylandPortalSession(bool require_pointer,
   }
 
   std::lock_guard<std::mutex> lock(SharedSessionMutex());
-  if (!SharedSessionActive()) {
+  const auto& active_handle = ActiveSharedSessionHandle();
+  if (active_handle.empty()) {
     return false;
   }
 
-  const auto& info = SharedSessionInfo();
-  if (require_pointer && !info.pointer_granted) {
+  auto& sessions = SharedSessions();
+  auto it = sessions.find(active_handle);
+  if (it == sessions.end() || it->second.retired) {
     return false;
   }
 
-  ++SharedSessionRefs();
-  *out = info;
+  if (require_pointer && !it->second.info.pointer_granted) {
+    return false;
+  }
+
+  ++it->second.refs;
+  *out = it->second.info;
   return true;
 }
 
+bool AcquireSharedWaylandPortalSessionForKeyboard(
+    SharedWaylandPortalSessionInfo* out) {
+  if (!out) {
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(SharedSessionMutex());
+  const auto& active_handle = ActiveSharedSessionHandle();
+  if (active_handle.empty()) {
+    return false;
+  }
+
+  auto& sessions = SharedSessions();
+  auto it = sessions.find(active_handle);
+  if (it == sessions.end() || it->second.retired ||
+      !it->second.info.keyboard_granted) {
+    return false;
+  }
+
+  ++it->second.refs;
+  *out = it->second.info;
+  return true;
+}
+
+bool IsSharedWaylandPortalSessionActive(const std::string& session_handle) {
+  if (session_handle.empty()) {
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(SharedSessionMutex());
+  if (ActiveSharedSessionHandle() != session_handle) {
+    return false;
+  }
+  const auto& sessions = SharedSessions();
+  const auto it = sessions.find(session_handle);
+  return it != sessions.end() && !it->second.retired;
+}
+
 bool ReleaseSharedWaylandPortalSession(DBusConnection** connection_out,
+                                       std::string* session_handle_out) {
+  return ReleaseSharedWaylandPortalSession(std::string{}, false, connection_out,
+                                           session_handle_out);
+}
+
+bool ReleaseSharedWaylandPortalSession(const std::string& session_handle,
+                                       bool retire,
+                                       DBusConnection** connection_out,
                                        std::string* session_handle_out) {
   if (connection_out) {
     *connection_out = nullptr;
@@ -343,28 +412,46 @@ bool ReleaseSharedWaylandPortalSession(DBusConnection** connection_out,
   }
 
   std::lock_guard<std::mutex> lock(SharedSessionMutex());
-  if (!SharedSessionActive()) {
+  auto& sessions = SharedSessions();
+  auto& active_handle = ActiveSharedSessionHandle();
+  auto it = sessions.end();
+  if (!session_handle.empty()) {
+    it = sessions.find(session_handle);
+  } else if (!active_handle.empty()) {
+    it = sessions.find(active_handle);
+  } else if (sessions.size() == 1) {
+    it = sessions.begin();
+  }
+  if (it == sessions.end()) {
     return false;
   }
 
-  if (SharedSessionRefs() > 0) {
-    --SharedSessionRefs();
+  if (retire) {
+    it->second.retired = true;
+    if (active_handle == it->first) {
+      active_handle.clear();
+    }
   }
 
-  if (SharedSessionRefs() > 0) {
+  if (it->second.refs > 0) {
+    --it->second.refs;
+  }
+
+  if (it->second.refs > 0) {
     return true;
   }
 
   if (connection_out) {
-    *connection_out = SharedSessionInfo().connection;
+    *connection_out = it->second.info.connection;
   }
   if (session_handle_out) {
-    *session_handle_out = SharedSessionInfo().session_handle;
+    *session_handle_out = it->second.info.session_handle;
   }
 
-  SharedSessionInfo() = SharedWaylandPortalSessionInfo{};
-  SharedSessionActive() = false;
-  SharedSessionRefs() = 0;
+  if (active_handle == it->first) {
+    active_handle.clear();
+  }
+  sessions.erase(it);
   return true;
 }
 

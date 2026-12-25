@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <thread>
@@ -458,10 +459,35 @@ int ScreenCapturerX11::Init(const int fps, cb_desktop_data cb) {
     return -1;
   }
 
+  if (!allow_xwayland_) {
+    const char* force_backend = std::getenv("CROSSDESK_SCREEN_BACKEND");
+    const bool forced_x11 = force_backend && std::strcmp(force_backend, "x11") == 0;
+    if (!forced_x11 && IsWaylandSession()) {
+      LOG_WARN(
+          "Skipping X11 screen capturer in Wayland session without explicit "
+          "fallback");
+      return -4;
+    }
+  }
+
   display_ = XOpenDisplay(nullptr);
   if (!display_) {
     LOG_ERROR("Cannot connect to X server");
     return -1;
+  }
+
+  if (!allow_xwayland_) {
+    const char* force_backend = std::getenv("CROSSDESK_SCREEN_BACKEND");
+    const bool forced_x11 = force_backend && std::strcmp(force_backend, "x11") == 0;
+    int opcode = 0, xw_event = 0, xw_error = 0;
+    if (!forced_x11 &&
+        XQueryExtension(display_, "XWAYLAND", &opcode, &xw_event, &xw_error)) {
+      LOG_WARN(
+          "Refusing XWayland display for primary X11 screen capture without "
+          "explicit fallback");
+      Destroy();
+      return -4;
+    }
   }
 
   root_ = DefaultRootWindow(display_);
@@ -582,6 +608,9 @@ void ScreenCapturerX11::CaptureLoop() {
     if (poll(fds, 2, timeout) < 0) {
       if (errno == EINTR) continue;
       LOG_ERROR("X11 capture poll failed: errno={}", errno);
+      if (running_ && callback_) {
+        callback_(nullptr, ScreenCapturer::kBackendReset, 0, 0, "", nullptr);
+      }
       break;
     }
     if (fds[0].revents & POLLIN) {
@@ -591,6 +620,9 @@ void ScreenCapturerX11::CaptureLoop() {
     }
     if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
       LOG_ERROR("X11 capture connection closed");
+      if (running_ && callback_) {
+        callback_(nullptr, ScreenCapturer::kBackendReset, 0, 0, "", nullptr);
+      }
       break;
     }
   }
@@ -1282,6 +1314,50 @@ void ScreenCapturerX11::DrawCursor(XImage* image, int x, int y) {
   int draw_x = x - cursor_image->xhot;
   int draw_y = y - cursor_image->yhot;
 
+  struct ChannelLayout {
+    unsigned long mask = 0;
+    unsigned shift = 0;
+    unsigned max_value = 255;
+
+    static ChannelLayout FromMask(unsigned long channel_mask,
+                                  unsigned fallback_shift) {
+      if (channel_mask == 0) {
+        return {0xFFul << fallback_shift, fallback_shift, 255u};
+      }
+      unsigned shift = 0;
+      unsigned long shifted = channel_mask;
+      while ((shifted & 1ul) == 0ul) {
+        shifted >>= 1;
+        ++shift;
+      }
+      return {channel_mask, shift,
+              static_cast<unsigned>(shifted == 0 ? 255ul : shifted)};
+    }
+
+    unsigned char Extract(unsigned long pixel) const {
+      const unsigned raw = static_cast<unsigned>((pixel & mask) >> shift);
+      if (max_value == 255u) return static_cast<unsigned char>(raw);
+      return static_cast<unsigned char>(
+          (raw * 255u + max_value / 2u) / max_value);
+    }
+
+    unsigned long Encode(unsigned char value) const {
+      const unsigned scaled =
+          max_value == 255u
+              ? static_cast<unsigned>(value)
+              : (static_cast<unsigned>(value) * max_value + 127u) / 255u;
+      return (static_cast<unsigned long>(scaled) << shift) & mask;
+    }
+  };
+
+  const ChannelLayout red_layout = ChannelLayout::FromMask(image->red_mask, 16);
+  const ChannelLayout green_layout =
+      ChannelLayout::FromMask(image->green_mask, 8);
+  const ChannelLayout blue_layout =
+      ChannelLayout::FromMask(image->blue_mask, 0);
+  const unsigned long preserve_mask =
+      ~(red_layout.mask | green_layout.mask | blue_layout.mask);
+
   // draw cursor on image
   for (int cy = 0; cy < cursor_height; ++cy) {
     for (int cx = 0; cx < cursor_width; ++cx) {
@@ -1303,9 +1379,9 @@ void ScreenCapturerX11::DrawCursor(XImage* image, int x, int y) {
 
       unsigned long img_pixel = XGetPixel(image, img_x, img_y);
 
-      unsigned char img_r = (img_pixel >> 16) & 0xFF;
-      unsigned char img_g = (img_pixel >> 8) & 0xFF;
-      unsigned char img_b = img_pixel & 0xFF;
+      unsigned char img_r = red_layout.Extract(img_pixel);
+      unsigned char img_g = green_layout.Extract(img_pixel);
+      unsigned char img_b = blue_layout.Extract(img_pixel);
 
       unsigned char cursor_r = (cursor_pixel >> 16) & 0xFF;
       unsigned char cursor_g = (cursor_pixel >> 8) & 0xFF;
@@ -1329,8 +1405,11 @@ void ScreenCapturerX11::DrawCursor(XImage* image, int x, int y) {
             static_cast<unsigned char>(cursor_b * alpha + img_b * inv_alpha);
       }
 
-      // set pixel
-      unsigned long new_pixel = (final_r << 16) | (final_g << 8) | final_b;
+      // set pixel using the XImage visual channel masks
+      unsigned long new_pixel = (img_pixel & preserve_mask) |
+                                red_layout.Encode(final_r) |
+                                green_layout.Encode(final_g) |
+                                blue_layout.Encode(final_b);
       XPutPixel(image, img_x, img_y, new_pixel);
     }
   }

@@ -24,6 +24,7 @@ enum class LinuxPrivacyCommand : uint8_t {
   heartbeat,
   allow_local_unlock,
   forbid_local_unlock,
+  reset_linear_gamma,
 };
 
 struct LinuxPrivacyReply {

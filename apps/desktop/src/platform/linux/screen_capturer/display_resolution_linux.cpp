@@ -247,9 +247,29 @@ bool SetCrtc(RandrSession& session, const ModeState& state) {
                        state.x, state.y, state.mode, state.rotation,
                        outputs.data(), int(outputs.size())) != RRSetConfigSuccess)
     return false;
-  auto applied = session.GetCrtc(state.crtc);
+  // Re-fetch resources after XRRSetCrtcConfig so the CRTC readback observes
+  // the newly applied configuration rather than the stale pre-change snapshot.
+  Resources verified(XRRGetScreenResourcesCurrent(session.display, session.root),
+                     XRRFreeScreenResources);
+  if (!verified) return false;
+  Crtc applied(XRRGetCrtcInfo(session.display, verified.get(), state.crtc),
+               XRRFreeCrtcInfo);
   return applied && applied->mode == state.mode && applied->x == state.x &&
          applied->y == state.y && applied->rotation == state.rotation;
+}
+
+bool ModeSupportedByOutputs(const RandrSession& session, const ModeState& state,
+                            RRMode mode_id) {
+  if (state.outputs.empty()) return false;
+  for (auto out_id : state.outputs) {
+    auto member = session.GetOutput(out_id);
+    if (!member || member->connection != RR_Connected) return false;
+    if (std::find(member->modes, member->modes + member->nmode, mode_id) ==
+        member->modes + member->nmode) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool ChangeMode(RandrSession& session, const ModeState& before, RRMode mode,
@@ -411,8 +431,10 @@ bool RecoverLinuxDisplayResolution(const std::string& key, const DisplayModeReco
     const ScreenSize screen{size[0], size[1], size[2], size[3]};
     for (int index = 0; index < session.resources->nmode; ++index) {
       const auto& mode = session.resources->modes[index];
-      if (ModeSignature(mode, state.rotation) == record.original)
+      if (ModeSignature(mode, state.rotation) == record.original &&
+          ModeSupportedByOutputs(session, state, mode.id)) {
         return ChangeMode(session, state, mode.id, &screen);
+      }
     }
     return false;
   }
