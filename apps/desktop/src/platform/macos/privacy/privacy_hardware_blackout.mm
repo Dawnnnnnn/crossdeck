@@ -371,19 +371,57 @@ void WakeMacDisplaysAfterPrivacy(const char* reason) {
 void RestoreMacHardwareBlackoutDisplays(
     const std::vector<MacSavedDisplayBrightness>& saved,
     const char* wake_reason) {
-  for (const auto& entry : saved) {
-    if (!entry.has_brightness || entry.display_id == 0) continue;
-    const auto id = static_cast<CGDirectDisplayID>(entry.display_id);
-    if (CGDisplayIsOnline(id) != 1) continue;
-    if (!SetMacDisplayBrightness(
-            id, entry.brightness,
-            static_cast<MacBrightnessBackend>(entry.backend))) {
-      LOG_WARN("macOS privacy: failed to restore brightness for display {}",
-               entry.display_id);
-    }
-  }
-  RestoreMacDisplayGamma();
+  // Wake displays FIRST so display brightness commands are not dropped while
+  // a display is still asleep.
   WakeMacDisplaysAfterPrivacy(wake_reason);
+
+  auto restore_pass = [&](bool only_unrestored, bool log_failure) -> bool {
+    bool needs_retry = false;
+    for (const auto& entry : saved) {
+      if (!entry.has_brightness || entry.display_id == 0) continue;
+      const auto id = static_cast<CGDirectDisplayID>(entry.display_id);
+      if (CGDisplayIsOnline(id) != 1) continue;
+      const float expected = ClampMacBrightness(entry.brightness);
+      if (only_unrestored) {
+        float current = 0.0f;
+        MacBrightnessBackend read_backend = MacBrightnessBackend::kNone;
+        if (TryGetMacDisplayBrightness(id, current, read_backend) &&
+            std::fabs(current - expected) <= 0.05f &&
+            (expected <= kBrightnessDriftThreshold ||
+             current > kBrightnessDriftThreshold)) {
+          continue;
+        }
+      }
+      if (!SetMacDisplayBrightness(
+              id, expected,
+              static_cast<MacBrightnessBackend>(entry.backend))) {
+        needs_retry = true;
+        if (log_failure) {
+          LOG_WARN("macOS privacy: failed to restore brightness for display {}",
+                   entry.display_id);
+        }
+        continue;
+      }
+      float readback = 0.0f;
+      MacBrightnessBackend read_backend = MacBrightnessBackend::kNone;
+      const bool display_asleep = (CGDisplayIsAsleep(id) == 1);
+      if (display_asleep ||
+          !TryGetMacDisplayBrightness(id, readback, read_backend) ||
+          std::fabs(readback - expected) > 0.05f ||
+          (expected > kBrightnessDriftThreshold &&
+           readback <= kBrightnessDriftThreshold)) {
+        needs_retry = true;
+      }
+    }
+    RestoreMacDisplayGamma();
+    return needs_retry;
+  };
+
+  if (restore_pass(/*only_unrestored=*/false, /*log_failure=*/false)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    WakeMacDisplaysAfterPrivacy(wake_reason);
+    (void)restore_pass(/*only_unrestored=*/true, /*log_failure=*/true);
+  }
 }
 
 bool WriteAllToGuardSocket(int fd, const void* data, size_t size,

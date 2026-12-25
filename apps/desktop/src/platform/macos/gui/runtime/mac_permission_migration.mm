@@ -4,6 +4,7 @@
 #include <ApplicationServices/ApplicationServices.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <Security/Security.h>
+#include <fcntl.h>
 #include <nlohmann/json.hpp>
 #include <sys/stat.h>
 #include <signal.h>
@@ -12,8 +13,8 @@
 #include <chrono>
 #include <cerrno>
 #include <filesystem>
-#include <fstream>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
 #include "private_file.h"
@@ -24,31 +25,75 @@ namespace {
 using nlohmann::json;
 constexpr const char* kMigrationFile =
     "/Library/Application Support/CrossDeck/permission-migration.json";
+// Official 20-year CrossDeck release leaf certificate SHA-1 fingerprint.
+constexpr const char* kPinnedReleaseRequirement =
+    "identifier \"io.crossdeck.app\" and ("
+    "certificate leaf = H\"68761fb286214c82b8ae38dd786f91ab69010133\" or "
+    "(anchor apple generic and "
+    "certificate 1[field.1.2.840.113635.100.6.2.6] and "
+    "certificate leaf[field.1.2.840.113635.100.6.1.13]))";
+
+class ScopedFd {
+ public:
+  explicit ScopedFd(int fd = -1) : fd_(fd) {}
+  ~ScopedFd() {
+    if (fd_ >= 0) close(fd_);
+  }
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+  int get() const { return fd_; }
+
+ private:
+  int fd_ = -1;
+};
 
 bool HasStableCodeSignature() {
   SecCodeRef code = nullptr;
+  SecStaticCodeRef static_code = nullptr;
   SecRequirementRef requirement = nullptr;
+  SecRequirementRef pinned = nullptr;
   CFStringRef requirement_string = nullptr;
   bool valid = false;
-  if (SecCodeCopySelf(kSecCSDefaultFlags, &code) == errSecSuccess &&
+  CFStringRef pinned_str = CFStringCreateWithCString(
+      kCFAllocatorDefault, kPinnedReleaseRequirement, kCFStringEncodingUTF8);
+  if (pinned_str != nullptr &&
+      SecRequirementCreateWithString(pinned_str, kSecCSDefaultFlags, &pinned) ==
+          errSecSuccess &&
+      pinned != nullptr &&
+      SecCodeCopySelf(kSecCSDefaultFlags, &code) == errSecSuccess &&
+      code != nullptr &&
+      SecCodeCheckValidityWithErrors(code, kSecCSDefaultFlags, pinned,
+                                     nullptr) == errSecSuccess &&
+      SecCodeCopyStaticCode(code, kSecCSDefaultFlags, &static_code) ==
+          errSecSuccess &&
+      static_code != nullptr &&
+      SecStaticCodeCheckValidityWithErrors(
+          static_code, static_cast<SecCSFlags>(kSecCSStrictValidate), pinned,
+          nullptr) == errSecSuccess &&
       SecCodeCopyDesignatedRequirement(code, kSecCSDefaultFlags, &requirement) ==
           errSecSuccess &&
-      SecCodeCheckValidity(code, kSecCSDefaultFlags, requirement) ==
-          errSecSuccess &&
+      requirement != nullptr &&
+      SecCodeCheckValidityWithErrors(code, kSecCSDefaultFlags, requirement,
+                                     nullptr) == errSecSuccess &&
       SecRequirementCopyString(requirement, kSecCSDefaultFlags,
                                &requirement_string) == errSecSuccess &&
       requirement_string != nullptr) {
     NSString* req = (__bridge NSString*)requirement_string;
     const bool has_identifier =
         [req containsString:@"identifier \"io.crossdeck.app\""];
-    const bool has_stable_anchor =
-        [req containsString:@"certificate leaf"] ||
+    const bool has_pinned_leaf =
+        [req rangeOfString:@"68761fb286214c82b8ae38dd786f91ab69010133"
+                   options:NSCaseInsensitiveSearch].location != NSNotFound;
+    const bool has_apple_anchor =
         [req containsString:@"anchor apple generic"];
     const bool uses_cdhash = [req containsString:@"cdhash"];
-    valid = has_identifier && has_stable_anchor && !uses_cdhash;
+    valid = has_identifier && (has_pinned_leaf || has_apple_anchor) && !uses_cdhash;
   }
+  if (pinned_str) CFRelease(pinned_str);
+  if (pinned) CFRelease(pinned);
   if (requirement_string) CFRelease(requirement_string);
   if (requirement) CFRelease(requirement);
+  if (static_code) CFRelease(static_code);
   if (code) CFRelease(code);
   return valid;
 }
@@ -89,17 +134,32 @@ bool ResetPermission(const std::string& service, const std::string& bundle_id) {
 
 MacPermissionMigrationResult Migrate(bool retry) {
   if (!HasStableCodeSignature()) return {};
-  struct stat info {};
-  if (lstat(kMigrationFile, &info) != 0) {
+  const int raw_fd = open(kMigrationFile, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (raw_fd < 0) {
     if (errno == ENOENT) return {};
     throw std::runtime_error("Cannot read the permission migration marker");
   }
-  if (!S_ISREG(info.st_mode) || info.st_uid != 0 ||
-      (info.st_mode & 0022) != 0 || info.st_size > 16384) {
+  ScopedFd fd(raw_fd);
+  struct stat info {};
+  if (fstat(fd.get(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != 0 ||
+      (info.st_mode & 0022) != 0 || info.st_size <= 0 || info.st_size > 16384) {
     throw std::runtime_error("Invalid permission migration marker ownership or size");
   }
-  std::ifstream input(kMigrationFile);
-  const json migration = json::parse(input);
+  std::string content(static_cast<std::size_t>(info.st_size), '\0');
+  std::size_t offset = 0;
+  while (offset < content.size()) {
+    const ssize_t n = read(fd.get(), content.data() + offset, content.size() - offset);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      throw std::runtime_error("Cannot read the permission migration marker");
+    }
+    if (n == 0) break;
+    offset += static_cast<std::size_t>(n);
+  }
+  if (offset != content.size()) {
+    throw std::runtime_error("Incomplete permission migration marker");
+  }
+  const json migration = json::parse(content);
   const std::string generation = migration.at("migration_id");
   const std::string bundle_id = migration.at("legacy_bundle_id");
   const std::string app_path = migration.at("app_path");

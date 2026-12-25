@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace crossdesk::macos_unlock {
 
@@ -66,6 +67,131 @@ inline std::string FormatAccount(uint32_t uid, std::string_view username) {
   account.append(username.data(), username.size());
   if (account.size() > 184) return {};
   return account;
+}
+
+// Strict pure-C++ RFC 3629 UTF-8 -> UTF-16 decoder writing directly into a
+// caller-controlled buffer that can be scrubbed with OPENSSL_cleanse, avoiding
+// immutable CFString/NSString heap allocations for passwords.
+inline bool DecodeUtf8ToUtf16Units(std::string_view utf8,
+                                   std::vector<uint16_t>& units,
+                                   size_t max_units = 2048) {
+  auto wipe_and_clear = [&units]() {
+    if (!units.empty()) {
+      volatile uint16_t* ptr = units.data();
+      for (size_t i = 0; i < units.size(); ++i) ptr[i] = 0;
+      units.clear();
+    }
+  };
+  wipe_and_clear();
+  if (utf8.empty() || max_units == 0) return false;
+  units.reserve(std::min<size_t>(utf8.size(), max_units));
+
+  size_t i = 0;
+  while (i < utf8.size()) {
+    const uint8_t b0 = static_cast<uint8_t>(utf8[i]);
+    uint32_t cp = 0;
+    size_t seq_len = 0;
+    if (b0 < 0x80u) {
+      if (b0 == 0x00u) {
+        wipe_and_clear();
+        return false;
+      }
+      cp = b0;
+      seq_len = 1;
+    } else if ((b0 & 0xE0u) == 0xC0u) {
+      if (i + 1 >= utf8.size()) {
+        wipe_and_clear();
+        return false;
+      }
+      const uint8_t b1 = static_cast<uint8_t>(utf8[i + 1]);
+      if ((b1 & 0xC0u) != 0x80u) {
+        wipe_and_clear();
+        return false;
+      }
+      cp = (static_cast<uint32_t>(b0 & 0x1Fu) << 6) | static_cast<uint32_t>(b1 & 0x3Fu);
+      if (cp < 0x80u) {
+        wipe_and_clear();
+        return false;
+      }
+      seq_len = 2;
+    } else if ((b0 & 0xF0u) == 0xE0u) {
+      if (i + 2 >= utf8.size()) {
+        wipe_and_clear();
+        return false;
+      }
+      const uint8_t b1 = static_cast<uint8_t>(utf8[i + 1]);
+      const uint8_t b2 = static_cast<uint8_t>(utf8[i + 2]);
+      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
+        wipe_and_clear();
+        return false;
+      }
+      cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
+           (static_cast<uint32_t>(b1 & 0x3Fu) << 6) |
+           static_cast<uint32_t>(b2 & 0x3Fu);
+      if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+        wipe_and_clear();
+        return false;
+      }
+      seq_len = 3;
+    } else if ((b0 & 0xF8u) == 0xF0u) {
+      if (i + 3 >= utf8.size()) {
+        wipe_and_clear();
+        return false;
+      }
+      const uint8_t b1 = static_cast<uint8_t>(utf8[i + 1]);
+      const uint8_t b2 = static_cast<uint8_t>(utf8[i + 2]);
+      const uint8_t b3 = static_cast<uint8_t>(utf8[i + 3]);
+      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+        wipe_and_clear();
+        return false;
+      }
+      cp = (static_cast<uint32_t>(b0 & 0x07u) << 18) |
+           (static_cast<uint32_t>(b1 & 0x3Fu) << 12) |
+           (static_cast<uint32_t>(b2 & 0x3Fu) << 6) |
+           static_cast<uint32_t>(b3 & 0x3Fu);
+      if (cp < 0x10000u || cp > 0x10FFFFu) {
+        wipe_and_clear();
+        return false;
+      }
+      seq_len = 4;
+    } else {
+      wipe_and_clear();
+      return false;
+    }
+
+    if (cp <= 0xFFFFu) {
+      if (units.size() + 1 > max_units) {
+        wipe_and_clear();
+        return false;
+      }
+      units.push_back(static_cast<uint16_t>(cp));
+    } else {
+      if (units.size() + 2 > max_units) {
+        wipe_and_clear();
+        return false;
+      }
+      const uint32_t adjusted = cp - 0x10000u;
+      units.push_back(static_cast<uint16_t>(0xD800u + (adjusted >> 10)));
+      units.push_back(static_cast<uint16_t>(0xDC00u + (adjusted & 0x3FFu)));
+    }
+    i += seq_len;
+  }
+  return !units.empty();
+}
+
+// Validates that a foreground process executable path belongs to macOS's
+// SIP-protected lock screen / screensaver binaries.
+inline bool IsAllowedLockScreenExecutablePath(std::string_view path) {
+  constexpr std::string_view kSystemPrefix = "/System/Library/";
+  if (path.size() <= kSystemPrefix.size() ||
+      path.compare(0, kSystemPrefix.size(), kSystemPrefix) != 0) {
+    return false;
+  }
+  if (path.find("..") != std::string_view::npos) return false;
+  const size_t slash = path.rfind('/');
+  if (slash == std::string_view::npos || slash + 1 >= path.size()) return false;
+  const std::string_view base = path.substr(slash + 1);
+  return base == "loginwindow" || base == "ScreenSaverEngine";
 }
 
 // Process-wide sliding-window failure backoff (default: 3 failures in 5 min -> 5 min cooldown).

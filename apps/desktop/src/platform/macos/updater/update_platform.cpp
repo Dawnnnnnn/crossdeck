@@ -1,11 +1,8 @@
 #include "updater/update_platform.h"
 
 #include <CoreFoundation/CoreFoundation.h>
-#include <Security/Authorization.h>
-#include <Security/AuthorizationTags.h>
 #include <Security/Security.h>
 #include <copyfile.h>
-#include <dlfcn.h>
 #include <fcntl.h>
 #include <libproc.h>
 #include <mach-o/dyld.h>
@@ -16,12 +13,15 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -29,8 +29,21 @@
 namespace crossdesk::updater {
 namespace {
 constexpr const char* kExpectedBundleId = "io.crossdeck.app";
+// Official 20-year CrossDeck release leaf certificate SHA-1 fingerprint.
+constexpr const char* kPinnedReleaseLeafSha1 =
+    "68761fb286214c82b8ae38dd786f91ab69010133";
+// Pinned designated requirement accepting either the official 20-year release
+// leaf certificate SHA-1 or a future Apple Developer ID Application certificate.
+constexpr const char* kPinnedReleaseRequirement =
+    "identifier \"io.crossdeck.app\" and ("
+    "certificate leaf = H\"68761fb286214c82b8ae38dd786f91ab69010133\" or "
+    "(anchor apple generic and "
+    "certificate 1[field.1.2.840.113635.100.6.2.6] and "
+    "certificate leaf[field.1.2.840.113635.100.6.1.13]))";
 constexpr const char* kInstalledMicrophoneDriver =
     "/Library/Audio/Plug-Ins/HAL/CrossDeckMicrophone.driver";
+constexpr SecCSFlags kStrictValidationFlags = static_cast<SecCSFlags>(
+    kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate);
 
 template <typename T>
 class ScopedCfRef {
@@ -57,22 +70,6 @@ class ScopedCfRef {
 
  private:
   T ref_ = nullptr;
-};
-
-class ScopedAuthorization {
- public:
-  ScopedAuthorization() = default;
-  explicit ScopedAuthorization(AuthorizationRef ref) : ref_(ref) {}
-  ~ScopedAuthorization() {
-    if (ref_) AuthorizationFree(ref_, kAuthorizationFlagDefaults);
-  }
-  ScopedAuthorization(const ScopedAuthorization&) = delete;
-  ScopedAuthorization& operator=(const ScopedAuthorization&) = delete;
-  AuthorizationRef* put() { return &ref_; }
-  AuthorizationRef get() const { return ref_; }
-
- private:
-  AuthorizationRef ref_ = nullptr;
 };
 
 class ScopedFd {
@@ -117,6 +114,36 @@ std::string AppleScriptString(const std::string& value) {
   return result + "\"";
 }
 
+std::string ToLowerAscii(std::string_view input) {
+  std::string out(input.size(), '\0');
+  std::transform(input.begin(), input.end(), out.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return out;
+}
+
+bool IsLowercaseSha256Hex(std::string_view value) {
+  if (value.size() != 64) return false;
+  return std::all_of(value.begin(), value.end(), [](unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+  });
+}
+
+bool IsSafeAbsolutePackagePath(const fs::path& path) {
+  if (!path.is_absolute()) return false;
+  const std::string raw = path.string();
+  if (raw.empty() || raw.size() > 1024) return false;
+  for (unsigned char c : raw) {
+    if (c < 0x20 || c == 0x7f) return false;
+  }
+  for (const auto& part : path) {
+    if (part == "..") return false;
+  }
+  struct stat st{};
+  return lstat(raw.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+         st.st_uid == geteuid() && (st.st_mode & 0077) == 0;
+}
+
 std::string NormalizedBuildVersion() {
   auto version = BuildVersion();
   if (!version.empty() && version.front() == 'v') version.erase(0, 1);
@@ -133,12 +160,69 @@ std::string CfStringToStdString(CFStringRef cf_string) {
   return std::string(buffer.c_str());
 }
 
-bool IsValidInstallOutcome(int code) {
-  for (auto outcome : {InstallResult::kInstalled, InstallResult::kNotStarted,
-                       InstallResult::kVerifiedAfterFailure, InstallResult::kRepairRequired}) {
-    if (code == static_cast<int>(outcome)) return true;
+bool EnsurePrivateOwnedDirectory(const fs::path& dir) {
+  if (dir.empty() || !dir.is_absolute()) return false;
+  std::error_code ec;
+  const auto parent = dir.parent_path();
+  if (!parent.empty()) {
+    fs::create_directories(parent, ec);
+    if (ec) return false;
   }
-  return false;
+  if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) return false;
+  struct stat st{};
+  if (lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+    return false;
+  }
+  return chmod(dir.c_str(), 0700) == 0;
+}
+
+fs::path ResolvePrivateUserTempDir() {
+  // Prefer per-user Darwin temporary directory (owned by current user, 0700).
+  const std::size_t required = confstr(_CS_DARWIN_USER_TEMP_DIR, nullptr, 0);
+  if (required > 1 && required <= 4096) {
+    std::string buf(required, '\0');
+    const std::size_t written = confstr(_CS_DARWIN_USER_TEMP_DIR, buf.data(), buf.size());
+    if (written > 1 && written <= buf.size()) {
+      buf.resize(written - 1);
+      const fs::path base(buf);
+      struct stat base_st{};
+      if (base.is_absolute() && lstat(base.c_str(), &base_st) == 0 &&
+          S_ISDIR(base_st.st_mode) && base_st.st_uid == geteuid()) {
+        const fs::path candidate = base / kExpectedBundleId;
+        if (EnsurePrivateOwnedDirectory(candidate)) return candidate;
+      }
+    }
+  }
+
+  // Fallback to ~/Library/Caches/io.crossdeck.app (0700), never world-writable /tmp.
+  const char* home = std::getenv("HOME");
+  if (home && home[0] == '/') {
+    const fs::path caches = fs::path(home) / "Library" / "Caches";
+    struct stat caches_st{};
+    if (lstat(caches.c_str(), &caches_st) == 0 && S_ISDIR(caches_st.st_mode) &&
+        caches_st.st_uid == geteuid()) {
+      const fs::path candidate = caches / kExpectedBundleId;
+      if (EnsurePrivateOwnedDirectory(candidate)) return candidate;
+    }
+  }
+  return {};
+}
+
+fs::path CreatePrivateUserStageDirectory() {
+  const fs::path root = ResolvePrivateUserTempDir();
+  if (!root.empty()) {
+    std::string pattern = (root / "stage-XXXXXX").string();
+    if (mkdtemp(pattern.data())) {
+      struct stat st{};
+      if (lstat(pattern.c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
+          st.st_uid == geteuid() && chmod(pattern.c_str(), 0700) == 0) {
+        return fs::path(pattern);
+      }
+      std::error_code ignored;
+      fs::remove_all(pattern, ignored);
+    }
+  }
+  return PrivateDirectory();
 }
 
 bool ReadPlistRawString(const fs::path& plist, const std::string& key, std::string* value) {
@@ -185,6 +269,18 @@ bool ReadPlistRawString(const fs::path& plist, const std::string& key, std::stri
   return true;
 }
 
+ScopedCfRef<SecRequirementRef> CopyPinnedReleaseRequirement() {
+  ScopedCfRef<CFStringRef> text(CFStringCreateWithCString(
+      kCFAllocatorDefault, kPinnedReleaseRequirement, kCFStringEncodingUTF8));
+  if (!text) return {};
+  SecRequirementRef raw_req = nullptr;
+  if (SecRequirementCreateWithString(text.get(), kSecCSDefaultFlags, &raw_req) != errSecSuccess ||
+      !raw_req) {
+    return {};
+  }
+  return ScopedCfRef<SecRequirementRef>(raw_req);
+}
+
 ScopedCfRef<SecStaticCodeRef> CreateStaticCodeForBundle(const fs::path& bundle) {
   const std::string path = bundle.string();
   if (path.empty()) return {};
@@ -200,13 +296,18 @@ ScopedCfRef<SecStaticCodeRef> CreateStaticCodeForBundle(const fs::path& bundle) 
   return ScopedCfRef<SecStaticCodeRef>(raw_code);
 }
 
-// Extract the installed bundle's Designated Requirement only when it is stably
-// anchored to a persistent certificate leaf or Apple Developer ID (never ad-hoc
-// or cdhash-pinned). Ad-hoc / unsigned bundles must fall back to the full .pkg
-// installer so tcc_migration_preinstall.sh runs.
+// Extract the installed bundle's Designated Requirement only when it passes the
+// pinned official release certificate leaf SHA-1 (or Apple Developer ID)
+// requirement and is never ad-hoc or cdhash-pinned.
 ScopedCfRef<SecRequirementRef> CopyStableBundleRequirement(const fs::path& bundle) {
+  auto pinned = CopyPinnedReleaseRequirement();
   auto code = CreateStaticCodeForBundle(bundle);
-  if (!code) return {};
+  if (!pinned || !code) return {};
+  if (SecStaticCodeCheckValidity(code.get(), kStrictValidationFlags, pinned.get()) !=
+      errSecSuccess) {
+    return {};
+  }
+
   SecRequirementRef raw_req = nullptr;
   if (SecCodeCopyDesignatedRequirement(code.get(), kSecCSDefaultFlags, &raw_req) != errSecSuccess ||
       !raw_req) {
@@ -220,14 +321,17 @@ ScopedCfRef<SecRequirementRef> CopyStableBundleRequirement(const fs::path& bundl
   }
   ScopedCfRef<CFStringRef> req_cf_text(raw_text);
   const std::string req_text = CfStringToStdString(req_cf_text.get());
+  const std::string req_lower = ToLowerAscii(req_text);
   const bool has_identifier =
       req_text.find("identifier \"io.crossdeck.app\"") != std::string::npos;
-  const bool has_stable_anchor =
-      req_text.find("certificate leaf = H\"") != std::string::npos ||
+  const bool has_pinned_leaf =
+      req_lower.find(std::string("certificate leaf = h\"") + kPinnedReleaseLeafSha1 + "\"") !=
+      std::string::npos;
+  const bool has_apple_anchor =
       req_text.find("anchor apple generic") != std::string::npos;
-  const bool uses_cdhash = req_text.find("cdhash") != std::string::npos;
-  if (!has_identifier || !has_stable_anchor || uses_cdhash) return {};
-  if (SecStaticCodeCheckValidity(code.get(), kSecCSDefaultFlags, requirement.get()) !=
+  const bool uses_cdhash = req_lower.find("cdhash") != std::string::npos;
+  if (!has_identifier || (!has_pinned_leaf && !has_apple_anchor) || uses_cdhash) return {};
+  if (SecStaticCodeCheckValidity(code.get(), kStrictValidationFlags, requirement.get()) !=
       errSecSuccess) {
     return {};
   }
@@ -236,15 +340,20 @@ ScopedCfRef<SecRequirementRef> CopyStableBundleRequirement(const fs::path& bundl
 
 bool BundleMatchesRequirement(const fs::path& bundle, SecRequirementRef requirement) {
   if (!requirement) return false;
+  auto pinned = CopyPinnedReleaseRequirement();
   auto code = CreateStaticCodeForBundle(bundle);
-  if (!code) return false;
-  return SecStaticCodeCheckValidity(code.get(), kSecCSDefaultFlags, requirement) == errSecSuccess;
+  if (!pinned || !code) return false;
+  return SecStaticCodeCheckValidity(code.get(), kStrictValidationFlags, pinned.get()) ==
+             errSecSuccess &&
+         SecStaticCodeCheckValidity(code.get(), kStrictValidationFlags, requirement) ==
+             errSecSuccess;
 }
 
 bool VerifiedBundle(const fs::path& bundle, const std::string& version) {
   try {
     const auto contents = bundle / "Contents";
-    if (!fs::is_directory(fs::symlink_status(bundle))) return false;
+    const auto bundle_status = fs::symlink_status(bundle);
+    if (!fs::is_directory(bundle_status) || fs::is_symlink(bundle_status)) return false;
     if (!InstalledExecutable(contents / "MacOS" / "CrossDeck") ||
         !InstalledExecutable(contents / "MacOS" / "crossdeck_updater")) return false;
     std::string bundle_id;
@@ -253,8 +362,16 @@ bool VerifiedBundle(const fs::path& bundle, const std::string& version) {
     std::string installed;
     if (!ReadPlistRawString(contents / "Info.plist", "CFBundleVersion", &installed) ||
         (installed != version && installed != "v" + version)) return false;
-    return Run("/usr/bin/codesign", {"--verify", "--deep", "--strict",
-                "-R=identifier \"io.crossdeck.app\"", bundle.string()}) == 0;
+    auto pinned = CopyPinnedReleaseRequirement();
+    auto code = CreateStaticCodeForBundle(bundle);
+    if (!pinned || !code) return false;
+    if (SecStaticCodeCheckValidity(code.get(), kStrictValidationFlags, pinned.get()) !=
+        errSecSuccess) {
+      return false;
+    }
+    return Run("/usr/bin/codesign",
+               {"--verify", "--deep", "--strict",
+                std::string("-R=") + kPinnedReleaseRequirement, bundle.string()}) == 0;
   } catch (const std::exception&) {
     return false;
   }
@@ -366,13 +483,19 @@ void RunBestEffortAutostartMigrate(const fs::path& bundle) {
   } catch (const std::exception&) {}
 }
 
-// Perform a zero-elevation, zero-prompt atomic app swap when:
-//  1. The installed CrossDeckMicrophone.driver already matches the .pkg version.
-//  2. The installed bundle has a stable non-ad-hoc signature for io.crossdeck.app
-//     (so tcc_migration_preinstall.sh is not required).
-//  3. /Applications and /Applications/CrossDeck.app are writable by this user.
-// Returns true if this path handled the update (setting *out_code), or false to
-// cleanly fall back to privileged .pkg installation before publishing `ready`.
+void TightenBundlePermissions(const fs::path& bundle, bool enforce_root_owner) {
+  try {
+    if (enforce_root_owner && geteuid() == 0) {
+      (void)Run("/usr/sbin/chown", {"-Rh", "root:wheel", bundle.string()});
+    }
+    (void)Run("/bin/chmod", {"-R", "go-w", bundle.string()});
+  } catch (const std::exception&) {}
+}
+
+// Perform a zero-elevation, zero-prompt atomic app swap ONLY when the current
+// user already owns write permissions on the bundle (never via admin group write),
+// the microphone driver version is unchanged, and the bundle passes pinned
+// signature verification before and after swap.
 bool TryUnprivilegedAtomicUpdate(const fs::path& job, int* out_code) {
   if (!out_code) return false;
   try {
@@ -392,10 +515,12 @@ bool TryUnprivilegedAtomicUpdate(const fs::path& job, int* out_code) {
     if (!InstalledMicrophoneDriverVersion(&installed_driver_version)) return false;
     if (!VerifiedBundle(parsed.bundle, previous)) return false;
 
-    // Prevent concurrent unprivileged updates for the same installation.
-    const std::string lock_path =
-        "/tmp/crossdeck-user-update-" +
-        Sha256(fs::weakly_canonical(parsed.application).string()) + ".lock";
+    // Acquire a per-user lock inside a private 0700 directory (never /tmp).
+    const fs::path lock_dir = ResolvePrivateUserTempDir();
+    if (lock_dir.empty()) return false;
+    const fs::path lock_path =
+        lock_dir / ("crossdeck-user-update-" +
+                    Sha256(fs::weakly_canonical(parsed.application).string()) + ".lock");
     ScopedFd lock_fd(open(lock_path.c_str(),
                           O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600));
     struct stat lock_info{};
@@ -414,7 +539,7 @@ bool TryUnprivilegedAtomicUpdate(const fs::path& job, int* out_code) {
 
     // Stage and verify the package privately, then expand and validate before
     // signaling `ready` to the running GUI.
-    const fs::path stage = PrivateDirectory();
+    const fs::path stage = CreatePrivateUserStageDirectory();
     ScopedPathCleanup stage_guard(stage);
     const fs::path staged_pkg = stage / parsed.artifact.filename;
     CopyPackage(job / parsed.artifact.filename, staged_pkg, parsed.artifact);
@@ -485,14 +610,9 @@ bool TryUnprivilegedAtomicUpdate(const fs::path& job, int* out_code) {
       return true;
     }
 
-    // Keep admin-group write access on the new bundle so any admin user on this
-    // Mac can continue zero-prompt updates. Only grant group write after admin
-    // group ownership succeeds, then re-verify signature afterward.
-    try {
-      if (Run("/usr/bin/chgrp", {"-Rh", "admin", staged_new.string()}) == 0) {
-        (void)Run("/bin/chmod", {"-R", "g+w", staged_new.string()});
-      }
-    } catch (const std::exception&) {}
+    // Never grant group or other write access. Strip any write bits for
+    // group/others and re-verify pinned signatures immediately before swap.
+    TightenBundlePermissions(staged_new, /*enforce_root_owner=*/false);
 
     if (!VerifiedBundle(staged_new, parsed.artifact.version) ||
         !BundleMatchesRequirement(staged_new, current_req.get())) {
@@ -506,8 +626,11 @@ bool TryUnprivilegedAtomicUpdate(const fs::path& job, int* out_code) {
     }
 
     // `parsed.bundle` is now the new app and `staged_new` holds the previous app.
-    if (!VerifiedBundle(parsed.bundle, parsed.artifact.version)) {
-      if (renamex_np(staged_new.c_str(), parsed.bundle.c_str(), RENAME_SWAP) == 0 &&
+    // Re-verify pinned signature AND matching requirement after swap.
+    if (!VerifiedBundle(parsed.bundle, parsed.artifact.version) ||
+        !BundleMatchesRequirement(parsed.bundle, current_req.get())) {
+      if (VerifiedBundle(staged_new, previous) &&
+          renamex_np(staged_new.c_str(), parsed.bundle.c_str(), RENAME_SWAP) == 0 &&
           VerifiedBundle(parsed.bundle, previous)) {
         *out_code = static_cast<int>(InstallResult::kVerifiedAfterFailure);
       } else {
@@ -533,34 +656,46 @@ bool TryUnprivilegedAtomicUpdate(const fs::path& job, int* out_code) {
   }
 }
 
-using AuthExecuteWithPrivilegesFn = OSStatus (*)(AuthorizationRef, const char*,
-                                                 AuthorizationFlags, char* const*, FILE**);
-
-AuthExecuteWithPrivilegesFn ResolveAuthExecuteWithPrivileges() {
-  if (void* sym = dlsym(RTLD_DEFAULT, "AuthorizationExecuteWithPrivileges")) {
-    return reinterpret_cast<AuthExecuteWithPrivilegesFn>(sym);
-  }
-  if (void* lib = dlopen("/System/Library/Frameworks/Security.framework/Security",
-                         RTLD_LAZY | RTLD_LOCAL)) {
-    if (void* sym = dlsym(lib, "AuthorizationExecuteWithPrivileges")) {
-      return reinterpret_cast<AuthExecuteWithPrivilegesFn>(sym);
-    }
-  }
-  return nullptr;
-}
-
-int RunWithSystemInstallerFallback(const fs::path& job) {
+// Install a verified .pkg via macOS native administrator authorization without
+// legacy privilege execution APIs and without ever executing an application-
+// bundle binary as root. Only SIP-protected system binaries run under elevated
+// privileges, and root re-verifies the package SHA-256 inside a root-owned
+// 0700 directory before invoking /usr/sbin/installer.
+int RunWithPrivilegedInstaller(const fs::path& job) {
   try {
     const auto parsed = ParseJobRequest(job);
     const auto previous = NormalizedBuildVersion();
+    if (!IsLowercaseSha256Hex(parsed.artifact.sha256)) {
+      return static_cast<int>(InstallResult::kNotStarted);
+    }
+    if (MaintenanceActive(parsed.application)) {
+      return static_cast<int>(InstallResult::kNotStarted);
+    }
     if (!VerifiedBundle(parsed.bundle, previous)) {
       return static_cast<int>(InstallResult::kRepairRequired);
     }
 
-    const fs::path stage = PrivateDirectory();
+    const fs::path stage = CreatePrivateUserStageDirectory();
     ScopedPathCleanup stage_guard(stage);
     const fs::path staged_pkg = stage / parsed.artifact.filename;
     CopyPackage(job / parsed.artifact.filename, staged_pkg, parsed.artifact);
+    if (chmod(staged_pkg.c_str(), 0600) != 0 || !IsSafeAbsolutePackagePath(staged_pkg)) {
+      return static_cast<int>(InstallResult::kNotStarted);
+    }
+
+    // Expand and verify the packaged app bundle against the pinned official
+    // leaf certificate SHA-1 before prompting for administrator privileges.
+    const fs::path expand_dir = stage / "expanded";
+    ScopedPathCleanup expand_guard(expand_dir);
+    if (Run("/usr/sbin/pkgutil", {"--expand-full", staged_pkg.string(), expand_dir.string()}) !=
+        0) {
+      return static_cast<int>(InstallResult::kNotStarted);
+    }
+    const fs::path extracted_app = LocateExpandedAppBundle(expand_dir);
+    if (extracted_app.empty() || !VerifiedBundle(extracted_app, parsed.artifact.version)) {
+      return static_cast<int>(InstallResult::kNotStarted);
+    }
+    expand_guard.Clean();
 
     if (fs::exists(job / "cancel") || !fs::create_directory(job / "ready")) {
       return static_cast<int>(InstallResult::kNotStarted);
@@ -574,8 +709,37 @@ int RunWithSystemInstallerFallback(const fs::path& job) {
       return static_cast<int>(InstallResult::kNotStarted);
     }
 
-    const int open_status = Run("/usr/bin/open", {"-W", "-a", "Installer", staged_pkg.string()});
-    if (open_status == 0 && VerifiedBundle(parsed.bundle, parsed.artifact.version)) {
+    // Re-verify the staged package right before handing it to root.
+    if (!IsSafeAbsolutePackagePath(staged_pkg)) {
+      return static_cast<int>(InstallResult::kNotStarted);
+    }
+    VerifyPackage(staged_pkg, parsed.artifact);
+
+    // Pass pkgPath and expectedHash as out-of-band AppleScript argv items and
+    // escape them with `quoted form of`, eliminating shell/AppleScript injection.
+    static constexpr const char* kElevatedInstallScript =
+        "on run argv\n"
+        "  set pkgPath to item 1 of argv\n"
+        "  set expectedHash to item 2 of argv\n"
+        "  set cmd to \"umask 077; \" & "
+        "\"[ -f \" & quoted form of pkgPath & \" ] && [ ! -L \" & quoted form of pkgPath & \" ] || exit 11; \" & "
+        "\"d=$(/usr/bin/mktemp -d /private/tmp/crossdeck-install.XXXXXX) || exit 12; \" & "
+        "\"trap '/bin/rm -rf \\\"$d\\\"' EXIT; \" & "
+        "\"/bin/chmod 700 \\\"$d\\\" || exit 13; \" & "
+        "\"/bin/cp -f -- \" & quoted form of pkgPath & \" \\\"$d/update.pkg\\\" || exit 14; \" & "
+        "\"actual=$(/usr/bin/shasum -a 256 \\\"$d/update.pkg\\\" | /usr/bin/awk '{print $1}'); \" & "
+        "\"[ \\\"$actual\\\" = \" & quoted form of expectedHash & \" ] || exit 15; \" & "
+        "\"/usr/sbin/installer -pkg \\\"$d/update.pkg\\\" -target / || exit 16; \" & "
+        "\"if [ -d /Applications/CrossDeck.app ] && [ ! -L /Applications/CrossDeck.app ]; then \" & "
+        "\"/usr/sbin/chown -Rh root:wheel /Applications/CrossDeck.app; \" & "
+        "\"/bin/chmod -R go-w /Applications/CrossDeck.app; fi\"\n"
+        "  do shell script cmd with prompt \"CrossDeck needs administrator privileges to install the verified update.\" with administrator privileges\n"
+        "end run";
+
+    const int status = Run("/usr/bin/osascript",
+                           {"-e", kElevatedInstallScript, "--",
+                            staged_pkg.string(), parsed.artifact.sha256});
+    if (status == 0 && VerifiedBundle(parsed.bundle, parsed.artifact.version)) {
       return static_cast<int>(InstallResult::kInstalled);
     }
     if (VerifiedBundle(parsed.bundle, previous)) {
@@ -583,80 +747,21 @@ int RunWithSystemInstallerFallback(const fs::path& job) {
     }
     return static_cast<int>(InstallResult::kRepairRequired);
   } catch (const std::exception&) {
-    return 1;
-  }
-}
-
-int RunWithNativeAuthorization(const fs::path& executable, const fs::path& job) {
-  const auto exec_with_privs = ResolveAuthExecuteWithPrivileges();
-  if (!exec_with_privs) {
-    return RunWithSystemInstallerFallback(job);
-  }
-
-  ScopedAuthorization auth;
-  if (AuthorizationCreate(nullptr, kAuthorizationEmptyEnvironment, kAuthorizationFlagDefaults,
-                          auth.put()) != errAuthorizationSuccess) {
-    return 1;
-  }
-
-  std::string tool_path = executable.string();
-  AuthorizationItem right{kAuthorizationRightExecute, tool_path.size(), tool_path.data(), 0};
-  AuthorizationRights rights{1, &right};
-  const AuthorizationFlags flags = kAuthorizationFlagDefaults |
-                                   kAuthorizationFlagInteractionAllowed |
-                                   kAuthorizationFlagPreAuthorize |
-                                   kAuthorizationFlagExtendRights;
-
-  OSStatus status =
-      AuthorizationCopyRights(auth.get(), &rights, kAuthorizationEmptyEnvironment, flags, nullptr);
-  if (status != errAuthorizationSuccess) {
-    return 1;
-  }
-
-  std::string arg_install = "--install";
-  std::string arg_job = job.string();
-  char* argv[] = {arg_install.data(), arg_job.data(), nullptr};
-  FILE* pipe = nullptr;
-  status = exec_with_privs(auth.get(), tool_path.c_str(), kAuthorizationFlagDefaults, argv, &pipe);
-  if (status != errAuthorizationSuccess) {
-    if (status == errAuthorizationCanceled || status == errAuthorizationDenied) {
-      return 1;
+    std::error_code ec;
+    if (fs::exists(job / "ready", ec)) {
+      try {
+        const auto parsed = ParseJobRequest(job);
+        if (VerifiedBundle(parsed.bundle, parsed.artifact.version)) {
+          return static_cast<int>(InstallResult::kInstalled);
+        }
+        if (VerifiedBundle(parsed.bundle, NormalizedBuildVersion())) {
+          return static_cast<int>(InstallResult::kVerifiedAfterFailure);
+        }
+        return static_cast<int>(InstallResult::kRepairRequired);
+      } catch (const std::exception&) {}
     }
-    return RunWithSystemInstallerFallback(job);
+    return 1;
   }
-
-  if (pipe) {
-    char discard[1024];
-    while (std::fread(discard, 1, sizeof(discard), pipe) > 0) {}
-    std::fclose(pipe);
-  }
-
-  int wstatus = 0;
-  pid_t waited = -1;
-  do {
-    waited = waitpid(-1, &wstatus, 0);
-  } while (waited < 0 && errno == EINTR);
-
-  if (waited > 0 && WIFEXITED(wstatus)) {
-    const int code = WEXITSTATUS(wstatus);
-    return IsValidInstallOutcome(code) ? code : 1;
-  }
-
-  // Fallback verification only if the child was already reaped after commit.
-  std::error_code ec;
-  if (waited < 0 && errno == ECHILD && fs::exists(job / "coordinator-ready", ec)) {
-    try {
-      const auto parsed = ParseJobRequest(job);
-      if (VerifiedBundle(parsed.bundle, parsed.artifact.version)) {
-        return static_cast<int>(InstallResult::kInstalled);
-      }
-      if (VerifiedBundle(parsed.bundle, NormalizedBuildVersion())) {
-        return static_cast<int>(InstallResult::kVerifiedAfterFailure);
-      }
-      return static_cast<int>(InstallResult::kRepairRequired);
-    } catch (const std::exception&) {}
-  }
-  return 1;
 }
 }  // namespace
 
@@ -673,12 +778,12 @@ bool SupportedInstallation(const fs::path& application) {
          fs::is_regular_file(HelperPath(application));
 }
 
-int RunElevated(const fs::path& executable, const fs::path& job) {
+int RunElevated(const fs::path&, const fs::path& job) {
   int unprivileged_code = 1;
   if (TryUnprivilegedAtomicUpdate(job, &unprivileged_code)) {
     return unprivileged_code;
   }
-  return RunWithNativeAuthorization(executable, job);
+  return RunWithPrivilegedInstaller(job);
 }
 
 void WaitForApplicationExit(const fs::path& application) {
@@ -709,13 +814,7 @@ void WaitForApplicationExit(const fs::path& application) {
 
 InstallResult InstallPackage(const fs::path& package, const fs::path& application,
                              const Artifact& artifact) {
-  // When launched via AuthorizationExecuteWithPrivileges, euid is 0 while ruid
-  // may still be the desktop user. Align ruid/rgid to 0 before invoking
-  // /usr/sbin/installer so bash preinstall/postinstall scripts do not drop euid.
-  if (geteuid() == 0) {
-    if (getegid() == 0 && getgid() != 0) (void)setgid(0);
-    if (getuid() != 0) (void)setuid(0);
-  }
+  if (geteuid() != 0) return InstallResult::kNotStarted;
 
   const auto bundle = application.parent_path().parent_path().parent_path();
   const auto previous = NormalizedBuildVersion();
@@ -735,6 +834,9 @@ InstallResult InstallPackage(const fs::path& package, const fs::path& applicatio
   }
 
   const int code = Run("/usr/sbin/installer", {"-pkg", package.string(), "-target", "/"});
+  if (code == 0) {
+    TightenBundlePermissions(bundle, /*enforce_root_owner=*/true);
+  }
   if (code == 0 && VerifiedBundle(bundle, artifact.version)) {
     fs::remove_all(work, ignored);
     return InstallResult::kInstalled;
@@ -748,6 +850,7 @@ InstallResult InstallPackage(const fs::path& package, const fs::path& applicatio
         !VerifiedBundle(backup, previous) ||
         renamex_np(backup.c_str(), bundle.c_str(), flags) != 0 ||
         !VerifiedBundle(bundle, previous)) return InstallResult::kRepairRequired;
+    TightenBundlePermissions(bundle, /*enforce_root_owner=*/true);
   }
   fs::remove_all(work, ignored);
   return InstallResult::kVerifiedAfterFailure;

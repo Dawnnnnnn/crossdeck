@@ -57,7 +57,11 @@ std::optional<std::vector<std::string>> Clipboard::GetFiles() {
         readObjectsForClasses:@[[NSURL class]]
         options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
     std::vector<std::string> paths;
-    if (urls.count > 128) return std::nullopt;
+    // Contract: std::nullopt is reserved for transient clipboard read/lock
+    // failures. Exceeding the file count limit is a deterministic non-file
+    // state and must return an engaged empty vector so callers advance
+    // change tracking and allow text fallback.
+    if (urls.count > 128) return paths;
     for (NSURL* url in urls) {
       if (url.fileURL && url.path.UTF8String) paths.emplace_back(url.path.UTF8String);
     }

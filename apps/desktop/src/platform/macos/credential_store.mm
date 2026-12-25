@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdint>
@@ -38,23 +39,30 @@ constexpr size_t kMaxKeySize = 512;
 constexpr uint32_t kMaxVaultEntries = 4096;
 constexpr size_t kMaxVaultPlaintextSize = 2 * 1024 * 1024;
 
-// Hardware-bound encrypted vault format (v1):
-//   [0..7]   magic ("CDVLT01\0")
-//   [8..11]  version (uint32 LE = 1)
+// Encrypted vault format:
+//   [0..7]   magic ("CDVLT01\0" for legacy v1, "CDVLT02\0" for Keychain-rooted v2)
+//   [8..11]  version (uint32 LE: 1 or 2)
 //   [12..15] flags (uint32 LE = 0)
 //   [16..47] salt (32 random bytes, rotated on every write)
 //   [48..59] iv (12 random bytes for AES-256-GCM, rotated on every write)
 //   [60..63] plaintext_len (uint32 LE)
 //   [64..]   ciphertext (plaintext_len bytes) + GCM tag (16 bytes)
 // The full 64-byte header is authenticated as AES-256-GCM AAD.
-constexpr std::array<uint8_t, 8> kVaultMagic = {'C', 'D', 'V', 'L', 'T', '0', '1', '\0'};
-constexpr uint32_t kVaultFormatVersion = 1;
+constexpr std::array<uint8_t, 8> kLegacyV1Magic = {'C', 'D', 'V', 'L', 'T', '0', '1', '\0'};
+constexpr uint32_t kLegacyV1FormatVersion = 1;
+constexpr std::array<uint8_t, 8> kVaultV2Magic = {'C', 'D', 'V', 'L', 'T', '0', '2', '\0'};
+constexpr uint32_t kVaultV2FormatVersion = 2;
 constexpr size_t kVaultSaltSize = 32;
 constexpr size_t kVaultIvSize = 12;
 constexpr size_t kVaultKeySize = 32;
 constexpr size_t kVaultTagSize = 16;
 constexpr size_t kVaultHeaderSize = 8 + 4 + 4 + kVaultSaltSize + kVaultIvSize + 4;
 constexpr size_t kMaxVaultFileSize = kVaultHeaderSize + kMaxVaultPlaintextSize + kVaultTagSize;
+
+struct CleansedKey {
+  std::array<uint8_t, kVaultKeySize> bytes{};
+  ~CleansedKey() { OPENSSL_cleanse(bytes.data(), bytes.size()); }
+};
 
 struct CleansedBytes {
   std::vector<uint8_t> data;
@@ -105,6 +113,10 @@ NSDictionary* VaultQuery() {
   return Query(@"CrossDeck Saved Passwords", @"CrossDeck/v1");
 }
 
+NSDictionary* MasterKeyQuery() {
+  return Query(@"CrossDeck Vault Master Key", @"io.crossdeck.app/vault-master-key/v2");
+}
+
 NSDictionary* LegacyQuery(Purpose purpose, NSString* target) {
   return Query(purpose == Purpose::Connection ? @"CrossDeck Connection" : @"CrossDeck Windows Unlock",
                target);
@@ -135,6 +147,28 @@ class Interaction {
   bool allowed_ = true;
   bool restore_ = false;
 };
+
+// Build a SecAccessRef anchored to the calling app's current Designated
+// Requirement (which for the fixed 20-year CrossDeck release certificate is
+// pinned to the leaf certificate hash, allowing seamless silent access across
+// updates signed with the same release certificate).
+SecAccessRef CreateSelfAnchoredKeychainAccess() {
+  SecTrustedApplicationRef trusted_app = nullptr;
+  if (SecTrustedApplicationCreateFromPath(nullptr, &trusted_app) != errSecSuccess ||
+      trusted_app == nullptr) {
+    return nullptr;
+  }
+  SecAccessRef access = nullptr;
+  NSArray* trusted_list = @[ (__bridge id)trusted_app ];
+  const OSStatus status = SecAccessCreate(
+      CFSTR("CrossDeck Vault Master Key"), (__bridge CFArrayRef)trusted_list, &access);
+  CFRelease(trusted_app);
+  if (status != errSecSuccess) {
+    if (access) CFRelease(access);
+    return nullptr;
+  }
+  return access;
+}
 #pragma clang diagnostic pop
 
 OSStatus Read(NSDictionary* query, NSData** data) {
@@ -205,15 +239,18 @@ bool DetectAppleDeveloperIdSigned() {
   }
 }
 
-// Developer ID builds keep the native macOS Keychain backend (trusted across
-// updates). Self-signed / ad-hoc builds use the hardware-bound encrypted vault
-// to avoid repeated login keychain authorization prompts after every update.
-bool UseHardwareBoundVault() {
+// Apple Developer ID builds store entries directly in the native Keychain
+// vault. Self-signed release builds (fixed 20-year leaf certificate) store a
+// 32-byte CSPRNG master key in macOS Keychain anchored via SecAccessCreate and
+// encrypt `vault.v2.enc` with HKDF-derived per-write AES-256-GCM keys.
+bool UseKeychainMasterKeyVault() {
   static const bool use_vault = !DetectAppleDeveloperIdSigned();
   return use_vault;
 }
 
-std::string ReadHardwarePlatformUuid() {
+// Legacy helper retained ONLY for one-time migration decryption of existing
+// `vault.v1.enc` files; never used to encrypt new data.
+std::string ReadLegacyHardwarePlatformUuid() {
   CFMutableDictionaryRef matching = IOServiceMatching("IOPlatformExpertDevice");
   if (!matching) return {};
   // IOServiceGetMatchingService consumes one reference to `matching`.
@@ -236,11 +273,6 @@ std::string ReadHardwarePlatformUuid() {
     }
   }
   CFRelease(property);
-  return uuid;
-}
-
-const std::string& HardwarePlatformUuid() {
-  static const std::string uuid = ReadHardwarePlatformUuid();
   return uuid;
 }
 
@@ -295,7 +327,7 @@ bool WritePrivateFileAtomic(const fs::path& path, const uint8_t* data, size_t si
   if (!EnsureVaultDirectory(dir)) return false;
   const std::string suffix = RandomHexSuffix();
   if (suffix.empty()) return false;
-  const fs::path temp = dir / (".vault.v1.tmp." + suffix);
+  const fs::path temp = dir / (".vault.v2.tmp." + suffix);
 
   const int fd = open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
   if (fd < 0) return false;
@@ -329,6 +361,58 @@ bool WritePrivateFileAtomic(const fs::path& path, const uint8_t* data, size_t si
     close(dir_fd);
   }
   return true;
+}
+
+void SecureEraseAndRemoveFile(const fs::path& path) {
+  if (path.empty()) return;
+  const int fd = open(path.c_str(), O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd >= 0) {
+    struct stat st{};
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == getuid() &&
+        st.st_size > 0 && static_cast<uint64_t>(st.st_size) <= kMaxVaultFileSize) {
+      const size_t total = static_cast<size_t>(st.st_size);
+      std::array<uint8_t, 4096> scratch{};
+      auto overwrite_pass = [&](bool random_fill) {
+        if (lseek(fd, 0, SEEK_SET) != 0) return;
+        size_t remaining = total;
+        while (remaining > 0) {
+          const size_t chunk = std::min(remaining, scratch.size());
+          if (random_fill) {
+            if (RAND_bytes(scratch.data(), static_cast<int>(chunk)) != 1) {
+              std::memset(scratch.data(), 0xA5, chunk);
+            }
+          } else {
+            std::memset(scratch.data(), 0, chunk);
+          }
+          size_t written_chunk = 0;
+          while (written_chunk < chunk) {
+            const ssize_t n = write(fd, scratch.data() + written_chunk, chunk - written_chunk);
+            if (n < 0) {
+              if (errno == EINTR) continue;
+              return;
+            }
+            if (n == 0) return;
+            written_chunk += static_cast<size_t>(n);
+          }
+          remaining -= chunk;
+        }
+        (void)fsync(fd);
+      };
+      overwrite_pass(/*random_fill=*/true);
+      overwrite_pass(/*random_fill=*/false);
+      OPENSSL_cleanse(scratch.data(), scratch.size());
+      (void)ftruncate(fd, 0);
+      (void)fsync(fd);
+    }
+    close(fd);
+  }
+  (void)unlink(path.c_str());
+  const auto dir = path.parent_path();
+  const int dir_fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dir_fd >= 0) {
+    (void)fsync(dir_fd);
+    close(dir_fd);
+  }
 }
 
 enum class FileReadStatus { kOk, kNotFound, kError };
@@ -368,41 +452,52 @@ FileReadStatus ReadPrivateFile(const fs::path& path, std::vector<uint8_t>* out) 
   return FileReadStatus::kOk;
 }
 
-bool DeriveHardwareVaultKey(const std::string& hardware_uuid,
-                            uint32_t uid,
-                            const uint8_t salt[kVaultSaltSize],
-                            uint8_t out_key[kVaultKeySize]) {
-  if (hardware_uuid.empty()) return false;
-  std::string ikm = hardware_uuid + ":" + std::to_string(uid);
-  static constexpr unsigned char kInfo[] = "io.crossdeck.app.credential-vault.v1";
-
+bool HkdfSha256Derive(const uint8_t* ikm, size_t ikm_len,
+                      const uint8_t salt[kVaultSaltSize],
+                      const unsigned char* info, size_t info_len,
+                      uint8_t out_key[kVaultKeySize]) {
+  if (!ikm || ikm_len == 0) return false;
   std::unique_ptr<EVP_KDF, decltype(&EVP_KDF_free)> kdf(
       EVP_KDF_fetch(nullptr, "HKDF", nullptr), EVP_KDF_free);
-  if (!kdf) {
-    OPENSSL_cleanse(ikm.data(), ikm.size());
-    return false;
-  }
+  if (!kdf) return false;
   std::unique_ptr<EVP_KDF_CTX, decltype(&EVP_KDF_CTX_free)> kctx(
       EVP_KDF_CTX_new(kdf.get()), EVP_KDF_CTX_free);
-  if (!kctx) {
-    OPENSSL_cleanse(ikm.data(), ikm.size());
-    return false;
-  }
+  if (!kctx) return false;
 
   char digest_name[] = "SHA256";
   OSSL_PARAM params[5];
   params[0] = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, digest_name, 0);
   params[1] = OSSL_PARAM_construct_octet_string(
-      OSSL_KDF_PARAM_KEY, const_cast<char*>(ikm.data()), ikm.size());
+      OSSL_KDF_PARAM_KEY, const_cast<uint8_t*>(ikm), ikm_len);
   params[2] = OSSL_PARAM_construct_octet_string(
       OSSL_KDF_PARAM_SALT, const_cast<uint8_t*>(salt), kVaultSaltSize);
   params[3] = OSSL_PARAM_construct_octet_string(
-      OSSL_KDF_PARAM_INFO, const_cast<unsigned char*>(kInfo), sizeof(kInfo) - 1);
+      OSSL_KDF_PARAM_INFO, const_cast<unsigned char*>(info), info_len);
   params[4] = OSSL_PARAM_construct_end();
 
   const bool ok = EVP_KDF_derive(kctx.get(), out_key, kVaultKeySize, params) == 1;
-  OPENSSL_cleanse(ikm.data(), ikm.size());
   if (!ok) OPENSSL_cleanse(out_key, kVaultKeySize);
+  return ok;
+}
+
+bool DeriveV2WriteKey(const uint8_t master_key[kVaultKeySize],
+                      const uint8_t salt[kVaultSaltSize],
+                      uint8_t out_key[kVaultKeySize]) {
+  static constexpr unsigned char kInfoV2[] = "io.crossdeck.app.credential-vault.v2";
+  return HkdfSha256Derive(master_key, kVaultKeySize, salt, kInfoV2, sizeof(kInfoV2) - 1, out_key);
+}
+
+// Legacy v1 key derivation used strictly for one-time migration out of vault.v1.enc.
+bool DeriveLegacyV1Key(const std::string& hardware_uuid,
+                       uint32_t uid,
+                       const uint8_t salt[kVaultSaltSize],
+                       uint8_t out_key[kVaultKeySize]) {
+  if (hardware_uuid.empty()) return false;
+  std::string ikm = hardware_uuid + ":" + std::to_string(uid);
+  static constexpr unsigned char kInfoV1[] = "io.crossdeck.app.credential-vault.v1";
+  const bool ok = HkdfSha256Derive(reinterpret_cast<const uint8_t*>(ikm.data()), ikm.size(),
+                                   salt, kInfoV1, sizeof(kInfoV1) - 1, out_key);
+  OPENSSL_cleanse(ikm.data(), ikm.size());
   return ok;
 }
 
@@ -452,10 +547,9 @@ bool DeserializeVaultEntries(const std::vector<uint8_t>& plaintext,
   return offset == plaintext.size();
 }
 
-bool EncryptVaultBlob(const std::map<std::string, std::string>& entries,
-                      const std::string& hardware_uuid,
-                      uint32_t uid,
-                      std::vector<uint8_t>* blob) {
+bool EncryptV2VaultBlob(const std::map<std::string, std::string>& entries,
+                        const uint8_t master_key[kVaultKeySize],
+                        std::vector<uint8_t>* blob) {
   if (!blob) return false;
   blob->clear();
   CleansedBytes plaintext;
@@ -465,12 +559,12 @@ bool EncryptVaultBlob(const std::map<std::string, std::string>& entries,
   uint8_t iv[kVaultIvSize];
   if (RAND_bytes(salt, sizeof(salt)) != 1 || RAND_bytes(iv, sizeof(iv)) != 1) return false;
 
-  uint8_t key[kVaultKeySize];
-  if (!DeriveHardwareVaultKey(hardware_uuid, uid, salt, key)) return false;
+  CleansedKey key;
+  if (!DeriveV2WriteKey(master_key, salt, key.bytes.data())) return false;
 
   uint8_t header[kVaultHeaderSize];
-  std::memcpy(header, kVaultMagic.data(), kVaultMagic.size());
-  WriteU32LE(header + 8, kVaultFormatVersion);
+  std::memcpy(header, kVaultV2Magic.data(), kVaultV2Magic.size());
+  WriteU32LE(header + 8, kVaultV2FormatVersion);
   WriteU32LE(header + 12, 0u);
   std::memcpy(header + 16, salt, kVaultSaltSize);
   std::memcpy(header + 48, iv, kVaultIvSize);
@@ -489,7 +583,7 @@ bool EncryptVaultBlob(const std::map<std::string, std::string>& entries,
     uint8_t* tag = ciphertext + plaintext.data.size();
     ok = EVP_EncryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
          EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN, kVaultIvSize, nullptr) == 1 &&
-         EVP_EncryptInit_ex(ctx.get(), nullptr, nullptr, key, iv) == 1 &&
+         EVP_EncryptInit_ex(ctx.get(), nullptr, nullptr, key.bytes.data(), iv) == 1 &&
          EVP_EncryptUpdate(ctx.get(), nullptr, &len, header, static_cast<int>(kVaultHeaderSize)) == 1;
     if (ok && !plaintext.data.empty()) {
       ok = EVP_EncryptUpdate(ctx.get(), ciphertext, &len, plaintext.data.data(),
@@ -503,32 +597,28 @@ bool EncryptVaultBlob(const std::map<std::string, std::string>& entries,
            EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_GET_TAG, kVaultTagSize, tag) == 1;
     }
   }
-  OPENSSL_cleanse(key, sizeof(key));
   if (!ok) blob->clear();
   return ok;
 }
 
-bool DecryptVaultBlob(const std::vector<uint8_t>& blob,
-                      const std::string& hardware_uuid,
-                      uint32_t uid,
-                      std::map<std::string, std::string>* entries) {
+bool DecryptAesGcmVaultBlob(const std::vector<uint8_t>& blob,
+                            const std::array<uint8_t, 8>& expected_magic,
+                            uint32_t expected_version,
+                            const uint8_t key[kVaultKeySize],
+                            std::map<std::string, std::string>* entries) {
   if (!entries || blob.size() < kVaultHeaderSize + kVaultTagSize || blob.size() > kMaxVaultFileSize) {
     return false;
   }
-  if (std::memcmp(blob.data(), kVaultMagic.data(), kVaultMagic.size()) != 0) return false;
-  if (ReadU32LE(blob.data() + 8) != kVaultFormatVersion) return false;
+  if (std::memcmp(blob.data(), expected_magic.data(), expected_magic.size()) != 0) return false;
+  if (ReadU32LE(blob.data() + 8) != expected_version) return false;
   if (ReadU32LE(blob.data() + 12) != 0u) return false;
 
-  const uint8_t* salt = blob.data() + 16;
   const uint8_t* iv = blob.data() + 48;
   const uint32_t plaintext_len = ReadU32LE(blob.data() + 60);
   if (plaintext_len > kMaxVaultPlaintextSize ||
       blob.size() != kVaultHeaderSize + static_cast<size_t>(plaintext_len) + kVaultTagSize) {
     return false;
   }
-
-  uint8_t key[kVaultKeySize];
-  if (!DeriveHardwareVaultKey(hardware_uuid, uid, salt, key)) return false;
 
   CleansedBytes plaintext;
   plaintext.data.resize(plaintext_len);
@@ -558,50 +648,184 @@ bool DecryptVaultBlob(const std::vector<uint8_t>& blob,
            static_cast<size_t>(total + final_len) == plaintext_len;
     }
   }
-  OPENSSL_cleanse(key, sizeof(key));
   if (!ok) return false;
   return DeserializeVaultEntries(plaintext.data, entries);
 }
 
+bool DecryptV2VaultBlob(const std::vector<uint8_t>& blob,
+                        const uint8_t master_key[kVaultKeySize],
+                        std::map<std::string, std::string>* entries) {
+  if (blob.size() < kVaultHeaderSize + kVaultTagSize) return false;
+  const uint8_t* salt = blob.data() + 16;
+  CleansedKey key;
+  if (!DeriveV2WriteKey(master_key, salt, key.bytes.data())) return false;
+  return DecryptAesGcmVaultBlob(blob, kVaultV2Magic, kVaultV2FormatVersion, key.bytes.data(),
+                                entries);
+}
+
+bool DecryptLegacyV1VaultBlob(const std::vector<uint8_t>& blob,
+                              const std::string& hardware_uuid,
+                              uint32_t uid,
+                              std::map<std::string, std::string>* entries) {
+  if (blob.size() < kVaultHeaderSize + kVaultTagSize) return false;
+  const uint8_t* salt = blob.data() + 16;
+  CleansedKey key;
+  if (!DeriveLegacyV1Key(hardware_uuid, uid, salt, key.bytes.data())) return false;
+  return DecryptAesGcmVaultBlob(blob, kLegacyV1Magic, kLegacyV1FormatVersion, key.bytes.data(),
+                                entries);
+}
+
+enum class MasterKeyStatus { kOk, kNotFound, kDeferred, kError };
+
+MasterKeyStatus LoadMasterKeyFromKeychain(bool allow_interactive, CleansedKey* out_key) {
+  if (!out_key) return MasterKeyStatus::kError;
+  NSData* data = nil;
+  OSStatus status = errSecItemNotFound;
+  {
+    Interaction silent(true);
+    if (!silent.allowed()) return MasterKeyStatus::kDeferred;
+    status = Read(MasterKeyQuery(), &data);
+  }
+  if (status == errSecInteractionNotAllowed) {
+    if (!allow_interactive) return MasterKeyStatus::kDeferred;
+    Interaction interactive(false);
+    status = Read(MasterKeyQuery(), &data);
+  }
+  if (status == errSecItemNotFound) return MasterKeyStatus::kNotFound;
+  if (status != errSecSuccess) {
+    return status == errSecInteractionNotAllowed ? MasterKeyStatus::kDeferred
+                                                 : MasterKeyStatus::kError;
+  }
+  if (![data isKindOfClass:[NSData class]] || data.length != kVaultKeySize) {
+    return MasterKeyStatus::kError;
+  }
+  std::memcpy(out_key->bytes.data(), data.bytes, kVaultKeySize);
+  return MasterKeyStatus::kOk;
+}
+
+MasterKeyStatus EnsureMasterKeyInKeychain(bool allow_interactive, CleansedKey* out_key) {
+  if (!out_key) return MasterKeyStatus::kError;
+  const auto existing = LoadMasterKeyFromKeychain(allow_interactive, out_key);
+  if (existing != MasterKeyStatus::kNotFound) return existing;
+
+  CleansedKey generated;
+  if (RAND_bytes(generated.bytes.data(), static_cast<int>(kVaultKeySize)) != 1) {
+    return MasterKeyStatus::kError;
+  }
+
+  OSStatus add_status = errSecSuccess;
+  @autoreleasepool {
+    NSMutableData* key_data =
+        [NSMutableData dataWithBytes:generated.bytes.data() length:kVaultKeySize];
+    if (!key_data) return MasterKeyStatus::kError;
+
+    SecAccessRef access = CreateSelfAnchoredKeychainAccess();
+    NSMutableDictionary* item = [MasterKeyQuery() mutableCopy];
+    item[(__bridge id)kSecAttrLabel] = @"CrossDeck Vault Master Key";
+    item[(__bridge id)kSecValueData] = key_data;
+    item[(__bridge id)kSecAttrAccessible] =
+        (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (access != nullptr) {
+      item[(__bridge id)kSecAttrAccess] = (__bridge id)access;
+    }
+#pragma clang diagnostic pop
+
+    {
+      Interaction interaction(!allow_interactive);
+      if (!interaction.allowed()) {
+        if (access) CFRelease(access);
+        OPENSSL_cleanse(key_data.mutableBytes, key_data.length);
+        return MasterKeyStatus::kDeferred;
+      }
+      add_status = SecItemAdd((__bridge CFDictionaryRef)item, nullptr);
+      if (add_status == errSecParam && access != nullptr) {
+        // Retry with SecAccessRef alone if the login keychain rejects combining
+        // kSecAttrAccess with kSecAttrAccessible on an older macOS version.
+        [item removeObjectForKey:(__bridge id)kSecAttrAccessible];
+        add_status = SecItemAdd((__bridge CFDictionaryRef)item, nullptr);
+      }
+    }
+
+    if (access) CFRelease(access);
+    OPENSSL_cleanse(key_data.mutableBytes, key_data.length);
+  }
+
+  if (add_status == errSecDuplicateItem) {
+    return LoadMasterKeyFromKeychain(allow_interactive, out_key);
+  }
+  if (add_status != errSecSuccess) {
+    return add_status == errSecInteractionNotAllowed ? MasterKeyStatus::kDeferred
+                                                     : MasterKeyStatus::kError;
+  }
+
+  // Verify the stored Keychain master key can be read back identically.
+  CleansedKey verified;
+  const auto verify_status = LoadMasterKeyFromKeychain(allow_interactive, &verified);
+  if (verify_status != MasterKeyStatus::kOk ||
+      CRYPTO_memcmp(verified.bytes.data(), generated.bytes.data(), kVaultKeySize) != 0) {
+    return MasterKeyStatus::kError;
+  }
+  std::memcpy(out_key->bytes.data(), generated.bytes.data(), kVaultKeySize);
+  return MasterKeyStatus::kOk;
+}
+
 enum class FileVaultStatus { kOk, kNotFound, kCorrupt, kIoError };
 
-fs::path VaultFilePath() {
+fs::path LegacyV1VaultFilePath() {
   const auto dir = ResolveVaultDirectory();
   return dir.empty() ? fs::path{} : dir / "vault.v1.enc";
 }
 
-fs::path VaultMigratedMarkerPath() {
+fs::path LegacyV1MigratedMarkerPath() {
   const auto dir = ResolveVaultDirectory();
   return dir.empty() ? fs::path{} : dir / "vault.v1.migrated";
 }
 
-FileVaultStatus OpenHardwareVault(CleansedEntryMap* out) {
+fs::path VaultV2FilePath() {
+  const auto dir = ResolveVaultDirectory();
+  return dir.empty() ? fs::path{} : dir / "vault.v2.enc";
+}
+
+fs::path VaultV2MigratedMarkerPath() {
+  const auto dir = ResolveVaultDirectory();
+  return dir.empty() ? fs::path{} : dir / "vault.v2.migrated";
+}
+
+bool FileExistsNoFollow(const fs::path& path) {
+  if (path.empty()) return false;
+  struct stat st{};
+  return lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+FileVaultStatus OpenV2Vault(const CleansedKey& master_key, CleansedEntryMap* out) {
   if (!out) return FileVaultStatus::kIoError;
-  const auto path = VaultFilePath();
+  const auto path = VaultV2FilePath();
   if (path.empty()) return FileVaultStatus::kIoError;
   std::vector<uint8_t> blob;
   const auto read_status = ReadPrivateFile(path, &blob);
   if (read_status == FileReadStatus::kNotFound) return FileVaultStatus::kNotFound;
   if (read_status != FileReadStatus::kOk) return FileVaultStatus::kIoError;
-  if (!DecryptVaultBlob(blob, HardwarePlatformUuid(), static_cast<uint32_t>(getuid()),
-                        &out->entries)) {
+  if (!DecryptV2VaultBlob(blob, master_key.bytes.data(), &out->entries)) {
     return FileVaultStatus::kCorrupt;
   }
   return FileVaultStatus::kOk;
 }
 
-bool WriteHardwareVaultVerified(const std::map<std::string, std::string>& entries,
-                                const std::string* verify_key = nullptr,
-                                const std::string* verify_value = nullptr) {
-  const auto path = VaultFilePath();
+bool WriteV2VaultVerified(const CleansedKey& master_key,
+                          const std::map<std::string, std::string>& entries,
+                          const std::string* verify_key = nullptr,
+                          const std::string* verify_value = nullptr) {
+  const auto path = VaultV2FilePath();
   if (path.empty()) return false;
   std::vector<uint8_t> blob;
-  if (!EncryptVaultBlob(entries, HardwarePlatformUuid(), static_cast<uint32_t>(getuid()), &blob)) {
+  if (!EncryptV2VaultBlob(entries, master_key.bytes.data(), &blob)) {
     return false;
   }
   if (!WritePrivateFileAtomic(path, blob.data(), blob.size())) return false;
   CleansedEntryMap verified;
-  if (OpenHardwareVault(&verified) != FileVaultStatus::kOk) return false;
+  if (OpenV2Vault(master_key, &verified) != FileVaultStatus::kOk) return false;
   if (verify_key && verify_value) {
     const auto it = verified.entries.find(*verify_key);
     return it != verified.entries.end() && it->second == *verify_value;
@@ -609,17 +833,11 @@ bool WriteHardwareVaultVerified(const std::map<std::string, std::string>& entrie
   return verified.entries.size() == entries.size();
 }
 
-void WriteMigrationMarker() {
-  const auto marker = VaultMigratedMarkerPath();
+void WriteV2MigrationMarker() {
+  const auto marker = VaultV2MigratedMarkerPath();
   if (marker.empty()) return;
-  static constexpr uint8_t kMarkerContent[] = "v1\n";
+  static constexpr uint8_t kMarkerContent[] = "v2\n";
   (void)WritePrivateFileAtomic(marker, kMarkerContent, sizeof(kMarkerContent) - 1);
-}
-
-bool FileExistsNoFollow(const fs::path& path) {
-  if (path.empty()) return false;
-  struct stat st{};
-  return lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
 enum class MigrationOutcome { kAlreadyDone, kMigratedWithData, kMigratedEmpty, kDeferred, kFailed };
@@ -644,8 +862,7 @@ void ImportKeychainDictionary(NSDictionary* dict, std::map<std::string, std::str
 }
 
 void ImportSilentLegacyTargets(const std::vector<std::string>& targets,
-                               std::map<std::string, std::string>& entries,
-                               NSMutableArray<NSString*>* imported_accounts) {
+                               std::map<std::string, std::string>& entries) {
   if (targets.empty()) return;
   Interaction silent(true);
   if (!silent.allowed()) return;
@@ -659,7 +876,6 @@ void ImportSilentLegacyTargets(const std::vector<std::string>& targets,
       std::string value(static_cast<const char*>(data.bytes), data.length);
       if (ValidStringEntry(key, value)) {
         entries[key] = std::move(value);
-        [imported_accounts addObject:account];
       } else if (!value.empty()) {
         OPENSSL_cleanse(value.data(), value.size());
       }
@@ -667,19 +883,89 @@ void ImportSilentLegacyTargets(const std::vector<std::string>& targets,
   }
 }
 
-// One-time migration from the legacy macOS login Keychain item into the
-// hardware-bound AES-256-GCM vault. Once `vault.v1.enc` or `vault.v1.migrated`
-// exists, Keychain is never touched again across all subsequent updates.
-MigrationOutcome EnsureMigratedToHardwareVault(bool allow_interactive,
-                                               const std::vector<std::string>& remembered_targets) {
-  const auto vault_path = VaultFilePath();
-  const auto marker_path = VaultMigratedMarkerPath();
-  if (vault_path.empty() || marker_path.empty()) return MigrationOutcome::kFailed;
+void CleanupLegacyV1Artifacts() {
+  const auto v1_path = LegacyV1VaultFilePath();
+  if (FileExistsNoFollow(v1_path)) {
+    SecureEraseAndRemoveFile(v1_path);
+  }
+  const auto v1_marker = LegacyV1MigratedMarkerPath();
+  if (FileExistsNoFollow(v1_marker)) {
+    SecureEraseAndRemoveFile(v1_marker);
+  }
+}
 
-  if (FileExistsNoFollow(vault_path) || FileExistsNoFollow(marker_path)) {
+// Smoothly migrate any legacy `vault.v1.enc` (hardware-UUID derived) or legacy
+// Keychain entries into `vault.v2.enc` protected by a 32-byte CSPRNG master key
+// stored in macOS Keychain. Never delete protected Keychain root items.
+MigrationOutcome EnsureMigratedToV2Vault(bool allow_interactive,
+                                         const std::vector<std::string>& remembered_targets,
+                                         CleansedKey* out_master_key = nullptr) {
+  const auto v2_path = VaultV2FilePath();
+  const auto v2_marker = VaultV2MigratedMarkerPath();
+  const auto v1_path = LegacyV1VaultFilePath();
+  if (v2_path.empty() || v2_marker.empty()) return MigrationOutcome::kFailed;
+
+  const bool has_v2_file = FileExistsNoFollow(v2_path);
+  const bool has_v1_file = FileExistsNoFollow(v1_path);
+
+  if (has_v2_file) {
+    CleansedKey key;
+    const auto key_status = LoadMasterKeyFromKeychain(allow_interactive, &key);
+    if (key_status == MasterKeyStatus::kDeferred) return MigrationOutcome::kDeferred;
+    if (key_status != MasterKeyStatus::kOk) return MigrationOutcome::kFailed;
+    if (has_v1_file) {
+      // Confirm v2 is readable before securely wiping any leftover v1 file.
+      CleansedEntryMap verified;
+      if (OpenV2Vault(key, &verified) == FileVaultStatus::kOk) {
+        CleanupLegacyV1Artifacts();
+      }
+    }
+    if (out_master_key) {
+      std::memcpy(out_master_key->bytes.data(), key.bytes.data(), kVaultKeySize);
+    }
     return MigrationOutcome::kAlreadyDone;
   }
 
+  if (has_v1_file) {
+    std::vector<uint8_t> legacy_blob;
+    if (ReadPrivateFile(v1_path, &legacy_blob) != FileReadStatus::kOk) {
+      return MigrationOutcome::kFailed;
+    }
+    CleansedEntryMap migrated;
+    const std::string hardware_uuid = ReadLegacyHardwarePlatformUuid();
+    if (!DecryptLegacyV1VaultBlob(legacy_blob, hardware_uuid, static_cast<uint32_t>(getuid()),
+                                  &migrated.entries)) {
+      return MigrationOutcome::kFailed;
+    }
+
+    CleansedKey master_key;
+    const auto key_status = EnsureMasterKeyInKeychain(allow_interactive, &master_key);
+    if (key_status == MasterKeyStatus::kDeferred) return MigrationOutcome::kDeferred;
+    if (key_status != MasterKeyStatus::kOk) return MigrationOutcome::kFailed;
+
+    if (!WriteV2VaultVerified(master_key, migrated.entries)) {
+      return MigrationOutcome::kFailed;
+    }
+    CleanupLegacyV1Artifacts();
+    WriteV2MigrationMarker();
+    if (out_master_key) {
+      std::memcpy(out_master_key->bytes.data(), master_key.bytes.data(), kVaultKeySize);
+    }
+    return migrated.entries.empty() ? MigrationOutcome::kMigratedEmpty
+                                    : MigrationOutcome::kMigratedWithData;
+  }
+
+  if (FileExistsNoFollow(v2_marker)) {
+    if (out_master_key) {
+      const auto key_status = LoadMasterKeyFromKeychain(allow_interactive, out_master_key);
+      if (key_status == MasterKeyStatus::kDeferred) return MigrationOutcome::kDeferred;
+      if (key_status == MasterKeyStatus::kError) return MigrationOutcome::kFailed;
+    }
+    return MigrationOutcome::kAlreadyDone;
+  }
+
+  // Neither vault.v2.enc nor vault.v1.enc exists yet: import any accessible
+  // legacy Keychain entries without deleting protected Keychain root items.
   NSData* keychain_data = nil;
   OSStatus status = errSecItemNotFound;
   {
@@ -692,26 +978,14 @@ MigrationOutcome EnsureMigratedToHardwareVault(bool allow_interactive,
   if (status == errSecSuccess) {
     had_keychain_vault = true;
   } else if (status == errSecInteractionNotAllowed) {
-    if (!allow_interactive) {
-      return MigrationOutcome::kDeferred;
-    }
+    if (!allow_interactive) return MigrationOutcome::kDeferred;
     Interaction interactive(false);
     status = Read(VaultQuery(), &keychain_data);
     if (status == errSecSuccess) {
       had_keychain_vault = true;
-    } else {
-      // User declined or Keychain is locked/unavailable: initialize an empty
-      // vault and record completion so we never re-prompt or hang.
-      CleansedEntryMap empty;
-      (void)WriteHardwareVaultVerified(empty.entries);
-      WriteMigrationMarker();
-      return MigrationOutcome::kMigratedEmpty;
+    } else if (status == errSecInteractionNotAllowed) {
+      return MigrationOutcome::kDeferred;
     }
-  } else if (status != errSecItemNotFound) {
-    CleansedEntryMap empty;
-    (void)WriteHardwareVaultVerified(empty.entries);
-    WriteMigrationMarker();
-    return MigrationOutcome::kMigratedEmpty;
   }
 
   CleansedEntryMap migrated;
@@ -724,26 +998,23 @@ MigrationOutcome EnsureMigratedToHardwareVault(bool allow_interactive,
       ImportKeychainDictionary((NSDictionary*)decoded, migrated.entries);
     }
   }
+  ImportSilentLegacyTargets(remembered_targets, migrated.entries);
 
-  NSMutableArray<NSString*>* imported_legacy_accounts = [NSMutableArray array];
-  ImportSilentLegacyTargets(remembered_targets, migrated.entries, imported_legacy_accounts);
+  CleansedKey master_key;
+  const auto key_status = EnsureMasterKeyInKeychain(allow_interactive, &master_key);
+  if (key_status == MasterKeyStatus::kDeferred) return MigrationOutcome::kDeferred;
+  if (key_status != MasterKeyStatus::kOk) return MigrationOutcome::kFailed;
 
-  if (!WriteHardwareVaultVerified(migrated.entries)) {
+  if (!WriteV2VaultVerified(master_key, migrated.entries)) {
     return MigrationOutcome::kFailed;
   }
 
-  // Safely clean up legacy Keychain items without triggering another prompt.
-  {
-    Interaction silent(true);
-    if (silent.allowed()) {
-      if (had_keychain_vault) (void)Delete(VaultQuery());
-      for (NSString* account in imported_legacy_accounts) {
-        (void)Delete(LegacyQuery(Purpose::Connection, account));
-      }
-    }
+  // Intentionally preserve protected legacy Keychain root entries rather than
+  // deleting them during migration.
+  WriteV2MigrationMarker();
+  if (out_master_key) {
+    std::memcpy(out_master_key->bytes.data(), master_key.bytes.data(), kVaultKeySize);
   }
-
-  WriteMigrationMarker();
   return migrated.entries.empty() ? MigrationOutcome::kMigratedEmpty
                                   : MigrationOutcome::kMigratedWithData;
 }
@@ -827,8 +1098,8 @@ bool PrepareMacKeychain(const std::string& cache_directory,
                         const std::vector<std::string>& remembered_targets) {
   @autoreleasepool {
     std::lock_guard lock(vault_mutex);
-    if (UseHardwareBoundVault()) {
-      const auto outcome = EnsureMigratedToHardwareVault(true, remembered_targets);
+    if (UseKeychainMasterKeyVault()) {
+      const auto outcome = EnsureMigratedToV2Vault(true, remembered_targets);
       return outcome == MigrationOutcome::kMigratedWithData;
     }
 
@@ -850,9 +1121,9 @@ bool PrepareMacKeychain(const std::string& cache_directory,
 }
 
 bool Available(Purpose) {
-  if (UseHardwareBoundVault()) {
+  if (UseKeychainMasterKeyVault()) {
     @autoreleasepool {
-      return !HardwarePlatformUuid().empty() && !ResolveVaultDirectory().empty();
+      return !ResolveVaultDirectory().empty();
     }
   }
   return true;
@@ -862,15 +1133,21 @@ bool Load(Purpose purpose, const std::string& target, Secret& result, bool* miss
   if (missing) *missing = false;
   @autoreleasepool {
     std::lock_guard lock(vault_mutex);
-    if (UseHardwareBoundVault()) {
+    if (UseKeychainMasterKeyVault()) {
       const bool allow_interactive = ScopedAccess::Current() != ScopedAccess::Mode::Background;
-      const auto migration = EnsureMigratedToHardwareVault(allow_interactive, {});
+      CleansedKey master_key;
+      const auto migration = EnsureMigratedToV2Vault(allow_interactive, {}, &master_key);
       if (migration == MigrationOutcome::kDeferred || migration == MigrationOutcome::kFailed) {
         return false;
       }
 
+      if (!FileExistsNoFollow(VaultV2FilePath())) {
+        if (missing) *missing = true;
+        return false;
+      }
+
       CleansedEntryMap vault;
-      const auto status = OpenHardwareVault(&vault);
+      const auto status = OpenV2Vault(master_key, &vault);
       if (status == FileVaultStatus::kNotFound) {
         if (missing) *missing = true;
         return false;
@@ -923,15 +1200,28 @@ bool Save(Purpose purpose, const std::string& target, const Secret& value) {
   if (value.text.empty() || value.text.size() > kMaxEntrySize) return false;
   @autoreleasepool {
     std::lock_guard lock(vault_mutex);
-    if (UseHardwareBoundVault()) {
+    if (UseKeychainMasterKeyVault()) {
       const bool allow_interactive = ScopedAccess::Current() != ScopedAccess::Mode::Background;
-      const auto migration = EnsureMigratedToHardwareVault(allow_interactive, {});
-      if (migration == MigrationOutcome::kDeferred || migration == MigrationOutcome::kFailed) {
-        return false;
+      CleansedKey master_key;
+      const auto migration = EnsureMigratedToV2Vault(allow_interactive, {}, &master_key);
+      if (migration == MigrationOutcome::kDeferred) return false;
+
+      if (migration == MigrationOutcome::kFailed) {
+        // Only generate a fresh master key if the Keychain item is genuinely
+        // absent (never overwrite an existing locked Keychain entry).
+        const auto probe = LoadMasterKeyFromKeychain(allow_interactive, &master_key);
+        if (probe != MasterKeyStatus::kNotFound) return false;
+        if (EnsureMasterKeyInKeychain(allow_interactive, &master_key) != MasterKeyStatus::kOk) {
+          return false;
+        }
+      } else if (!FileExistsNoFollow(VaultV2FilePath())) {
+        if (EnsureMasterKeyInKeychain(allow_interactive, &master_key) != MasterKeyStatus::kOk) {
+          return false;
+        }
       }
 
       CleansedEntryMap vault;
-      const auto status = OpenHardwareVault(&vault);
+      const auto status = OpenV2Vault(master_key, &vault);
       if (status == FileVaultStatus::kIoError) return false;
       if (status == FileVaultStatus::kCorrupt) {
         vault.entries.clear();
@@ -944,8 +1234,8 @@ bool Save(Purpose purpose, const std::string& target, const Secret& value) {
         if (it != vault.entries.end() && it->second == value.text) return true;
       }
       vault.entries[key] = value.text;
-      if (!WriteHardwareVaultVerified(vault.entries, &key, &value.text)) return false;
-      WriteMigrationMarker();
+      if (!WriteV2VaultVerified(master_key, vault.entries, &key, &value.text)) return false;
+      WriteV2MigrationMarker();
       return true;
     }
 
@@ -965,25 +1255,27 @@ bool Save(Purpose purpose, const std::string& target, const Secret& value) {
 bool Remove(Purpose purpose, const std::string& target) {
   @autoreleasepool {
     std::lock_guard lock(vault_mutex);
-    if (UseHardwareBoundVault()) {
+    if (UseKeychainMasterKeyVault()) {
       const bool allow_interactive = ScopedAccess::Current() != ScopedAccess::Mode::Background;
-      const auto migration = EnsureMigratedToHardwareVault(allow_interactive, {});
+      CleansedKey master_key;
+      const auto migration = EnsureMigratedToV2Vault(allow_interactive, {}, &master_key);
       if (migration == MigrationOutcome::kDeferred || migration == MigrationOutcome::kFailed) {
         return false;
       }
+      if (!FileExistsNoFollow(VaultV2FilePath())) return true;
 
       CleansedEntryMap vault;
-      const auto status = OpenHardwareVault(&vault);
+      const auto status = OpenV2Vault(master_key, &vault);
       if (status == FileVaultStatus::kNotFound) return true;
       if (status == FileVaultStatus::kCorrupt) {
         vault.entries.clear();
-        return WriteHardwareVaultVerified(vault.entries);
+        return WriteV2VaultVerified(master_key, vault.entries);
       }
       if (status != FileVaultStatus::kOk) return false;
 
       const std::string key = EntryKeyUtf8(purpose, target);
       if (vault.entries.erase(key) == 0) return true;
-      return WriteHardwareVaultVerified(vault.entries);
+      return WriteV2VaultVerified(master_key, vault.entries);
     }
 
     Interaction interaction(ScopedAccess::Current() == ScopedAccess::Mode::Background);

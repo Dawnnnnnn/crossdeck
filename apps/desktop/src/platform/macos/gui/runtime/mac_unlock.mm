@@ -1,5 +1,6 @@
 #include "mac_unlock.h"
 
+#import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #include <ApplicationServices/ApplicationServices.h>
 #include <Carbon/Carbon.h>
@@ -9,6 +10,7 @@
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <libproc.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <openssl/crypto.h>
@@ -45,6 +47,7 @@ using Clock = std::chrono::steady_clock;
 constexpr uint32_t kOdNodeTypeLocalNodes = 0x2200u;
 constexpr auto kDisplayWakeTimeout = 2500ms;
 constexpr auto kFocusSettleDelay = 350ms;
+constexpr auto kSecureInputWaitTimeout = 1000ms;
 constexpr auto kUnlockConfirmTimeout = 3500ms;
 constexpr auto kLayoutFetchTimeout = 500ms;
 
@@ -215,6 +218,62 @@ bool Matches(const LockedConsole& expected, bool want_locked) {
   return actual.uid == expected.uid && actual.account == expected.account;
 }
 
+bool IsAllowedLockScreenPid(pid_t pid) {
+  if (pid <= 0) return false;
+  char path[PROC_PIDPATHINFO_MAXSIZE]{};
+  const int len = proc_pidpath(pid, path, sizeof(path));
+  if (len <= 0) return false;
+  return IsAllowedLockScreenExecutablePath(
+      std::string_view(path, static_cast<size_t>(len)));
+}
+
+// Verify both macOS Secure Event Input and that the foreground keyboard focus
+// belongs strictly to loginwindow or ScreenSaverEngine (fail-closed).
+bool IsLockScreenSecureInputFocused() {
+  if (!IsSecureEventInputEnabled()) return false;
+
+  bool verified_any_pid = false;
+
+  // 1. Check Accessibility focused application if available.
+  ScopedCF<AXUIElementRef> system_wide(AXUIElementCreateSystemWide());
+  if (system_wide) {
+    AXUIElementSetMessagingTimeout(system_wide.get(), 0.05f);
+    CFTypeRef focused_raw = nullptr;
+    if (AXUIElementCopyAttributeValue(system_wide.get(), kAXFocusedApplicationAttribute,
+                                      &focused_raw) == kAXErrorSuccess &&
+        focused_raw != nullptr) {
+      ScopedCF<CFTypeRef> owned_focused(focused_raw);
+      if (CFGetTypeID(focused_raw) == AXUIElementGetTypeID()) {
+        pid_t ax_pid = 0;
+        if (AXUIElementGetPid(static_cast<AXUIElementRef>(focused_raw), &ax_pid) ==
+                kAXErrorSuccess &&
+            ax_pid > 0) {
+          if (!IsAllowedLockScreenPid(ax_pid)) return false;
+          verified_any_pid = true;
+        }
+      }
+    }
+  }
+
+  // 2. Check NSWorkspace frontmost application as well.
+  @autoreleasepool {
+    NSRunningApplication* front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (front != nil) {
+      const pid_t ws_pid = front.processIdentifier;
+      if (ws_pid > 0) {
+        if (!IsAllowedLockScreenPid(ws_pid)) return false;
+        verified_any_pid = true;
+      }
+    }
+  }
+
+  return verified_any_pid;
+}
+
+bool IsLockScreenReadyForKeystrokes(const LockedConsole& console) {
+  return Matches(console, true) && IsLockScreenSecureInputFocused();
+}
+
 enum class OpenDirectoryCheck {
   verified,
   invalid_password,
@@ -307,10 +366,17 @@ OpenDirectoryCheck VerifyPasswordWithOpenDirectory(const std::string& username,
       long error_code = 0;
       bool has_od_error = false;
       NSString* od_domain = ResolveOdErrorDomain(handle);
+      std::string ephemeral_password(password.data(), password.size());
+      ScopedCleanseString cleanse_ephemeral(ephemeral_password);
       @autoreleasepool {
-        NSString* password_str = [[NSString alloc] initWithBytes:password.data()
-                                                          length:password.size()
-                                                        encoding:NSUTF8StringEncoding];
+        // Wrap our own scrubbable buffer with freeWhenDone:NO so the backing
+        // bytes can be deterministically cleansed right after the autorelease
+        // pool drains.
+        NSString* password_str =
+            [[NSString alloc] initWithBytesNoCopy:static_cast<void*>(ephemeral_password.data())
+                                           length:ephemeral_password.size()
+                                         encoding:NSUTF8StringEncoding
+                                     freeWhenDone:NO];
         if (!password_str) return OpenDirectoryCheck::unavailable;
         NSError* __autoreleasing verify_error = nil;
         verified = send_verify(record, sel_verify, password_str, &verify_error);
@@ -320,6 +386,7 @@ OpenDirectoryCheck VerifyPasswordWithOpenDirectory(const std::string& username,
           error_code = static_cast<long>(verify_error.code);
         }
       }
+      cleanse_ephemeral.CleanseNow();
       if (verified) return OpenDirectoryCheck::verified;
       if (!has_od_error) return OpenDirectoryCheck::unavailable;
 
@@ -628,9 +695,21 @@ bool WakeDisplayAndFocusLockScreen(CGEventSourceRef source, const LockedConsole&
   PostKeyEvent(source, kVK_Shift, false, 0);
 
   if (!SleepCheckingAbort(kFocusSettleDelay, request)) return false;
-  if (!Matches(console, true)) return false;
 
-  // Clear any stray characters already sitting in the password field.
+  // Wait for Secure Event Input and foreground loginwindow/ScreenSaverEngine
+  // focus before sending any field-clearing or password keystrokes.
+  const auto secure_deadline = Clock::now() + kSecureInputWaitTimeout;
+  while (!IsLockScreenReadyForKeystrokes(console)) {
+    if (request.expired() || !Matches(console, true) || Clock::now() >= secure_deadline) {
+      LOG_WARN("macOS unlock: secure input or lock-screen focus not active; aborting keystrokes");
+      return false;
+    }
+    std::this_thread::sleep_for(25ms);
+  }
+
+  // Clear any stray characters already sitting in the password field, checking
+  // secure lock-screen focus immediately prior to each clearing chord.
+  if (request.expired() || !IsLockScreenReadyForKeystrokes(console)) return false;
   PostKeyEvent(source, kVK_Command, true, kCGEventFlagMaskCommand);
   std::this_thread::sleep_for(5ms);
   PostKeyEvent(source, kVK_ANSI_A, true, kCGEventFlagMaskCommand);
@@ -638,11 +717,12 @@ bool WakeDisplayAndFocusLockScreen(CGEventSourceRef source, const LockedConsole&
   PostKeyEvent(source, kVK_ANSI_A, false, kCGEventFlagMaskCommand);
   PostKeyEvent(source, kVK_Command, false, 0);
   std::this_thread::sleep_for(20ms);
+  if (request.expired() || !IsLockScreenReadyForKeystrokes(console)) return false;
   PostKeyEvent(source, kVK_Delete, true, 0);
   std::this_thread::sleep_for(10ms);
   PostKeyEvent(source, kVK_Delete, false, 0);
   std::this_thread::sleep_for(40ms);
-  return !request.expired() && Matches(console, true);
+  return !request.expired() && IsLockScreenReadyForKeystrokes(console);
 }
 
 bool WaitForScreenUnlock(const LockedConsole& console,
@@ -691,17 +771,18 @@ bool WaitForScreenUnlock(const LockedConsole& console,
 }
 
 bool EncodeUtf16Units(const std::string& utf8, std::vector<UniChar>& units) {
-  units.clear();
-  if (utf8.empty()) return false;
-  ScopedCF<CFStringRef> str(CFStringCreateWithBytes(
-      kCFAllocatorDefault, reinterpret_cast<const UInt8*>(utf8.data()),
-      static_cast<CFIndex>(utf8.size()), kCFStringEncodingUTF8, false));
-  if (!str) return false;
-  const CFIndex length = CFStringGetLength(str.get());
-  if (length <= 0 || length > 2048) return false;
-  units.resize(static_cast<size_t>(length));
-  CFStringGetCharacters(str.get(), CFRangeMake(0, length), units.data());
-  return true;
+  static_assert(sizeof(UniChar) == sizeof(uint16_t), "UniChar must be 16-bit");
+  std::vector<uint16_t> decoded;
+  const bool ok = DecodeUtf8ToUtf16Units(utf8, decoded, 2048);
+  units.assign(decoded.begin(), decoded.end());
+  if (!decoded.empty()) {
+    OPENSSL_cleanse(decoded.data(), decoded.size() * sizeof(uint16_t));
+  }
+  if (!ok && !units.empty()) {
+    OPENSSL_cleanse(units.data(), units.size() * sizeof(UniChar));
+    units.clear();
+  }
+  return ok;
 }
 
 Outcome Authenticate(const LockedConsole& console, credential_store::Secret& password,
@@ -723,8 +804,8 @@ Outcome Authenticate(const LockedConsole& console, credential_store::Secret& pas
     return Outcome::expired;
   }
 
-  // Pre-verify password with OpenDirectory so wrong passwords are rejected
-  // cleanly without blindly typing into the lock screen.
+  // Pre-verify password with OpenDirectory. Strictly fail-closed when
+  // OpenDirectory is unavailable so we never blindly type into the lock screen.
   const auto od_result = VerifyPasswordWithOpenDirectory(console.username, password.text);
   if (od_result == OpenDirectoryCheck::invalid_password) {
     cleanse_password.CleanseNow();
@@ -734,6 +815,11 @@ Outcome Authenticate(const LockedConsole& console, credential_store::Secret& pas
   if (od_result == OpenDirectoryCheck::account_locked) {
     cleanse_password.CleanseNow();
     Backoff().TriggerCooldown(Clock::now());
+    return Outcome::expired;
+  }
+  if (od_result != OpenDirectoryCheck::verified) {
+    cleanse_password.CleanseNow();
+    LOG_WARN("macOS unlock: aborting because OpenDirectory pre-verification is unavailable");
     return Outcome::expired;
   }
 
@@ -761,9 +847,13 @@ Outcome Authenticate(const LockedConsole& console, credential_store::Secret& pas
   const auto key_map = BuildAsciiKeyMap();
 
   for (size_t i = 0; i < units.size();) {
-    if (request.expired() || !Matches(console, true)) return Outcome::expired;
+    if (request.expired() || !IsLockScreenReadyForKeystrokes(console)) {
+      LOG_WARN("macOS unlock: lock-screen focus or secure input lost mid-injection; aborting");
+      return Outcome::expired;
+    }
     const UniChar ch = units[i];
-    const size_t count = (CFStringIsSurrogateHighCharacter(ch) && i + 1 < units.size()) ? 2 : 1;
+    const bool is_high_surrogate = (ch >= 0xD800u && ch <= 0xDBFFu);
+    const size_t count = (is_high_surrogate && i + 1 < units.size()) ? 2 : 1;
     bool sent = false;
     if (count == 1 && ch >= 0x20 && ch <= 0x7E && key_map[ch].valid) {
       sent = SendPhysicalStroke(source.get(), key_map[ch]);
@@ -777,8 +867,9 @@ Outcome Authenticate(const LockedConsole& console, credential_store::Secret& pas
   // Scrub UTF-16 password units immediately before submitting Return.
   cleanse_units.CleanseNow();
 
-  if (request.expired() || !Matches(console, true)) return Outcome::expired;
+  if (request.expired() || !IsLockScreenReadyForKeystrokes(console)) return Outcome::expired;
   std::this_thread::sleep_for(30ms);
+  if (request.expired() || !IsLockScreenReadyForKeystrokes(console)) return Outcome::expired;
   if (!PostKeyEvent(source.get(), kVK_Return, true, 0)) return Outcome::expired;
   std::this_thread::sleep_for(15ms);
   PostKeyEvent(source.get(), kVK_Return, false, 0);
@@ -788,9 +879,6 @@ Outcome Authenticate(const LockedConsole& console, credential_store::Secret& pas
     return Outcome::accepted;
   }
 
-  if (od_result == OpenDirectoryCheck::unavailable) {
-    Backoff().RecordFailure(Clock::now());
-  }
   LOG_WARN("macOS unlock: screen remained locked after keystroke injection");
   return Outcome::expired;
 }

@@ -739,7 +739,7 @@ static AXUIElementRef CopyMatchingAxWindow(pid_t pid,
   auto windows = static_cast<CFArrayRef>(windows_raw);
   const CFIndex count = CFArrayGetCount(windows);
   AXUIElementRef best = nullptr;
-  int best_score = -1;
+  int best_score = 0;
   for (CFIndex i = 0; i < count; ++i) {
     auto candidate =
         static_cast<AXUIElementRef>(CFArrayGetValueAtIndex(windows, i));
@@ -765,7 +765,8 @@ static AXUIElementRef CopyMatchingAxWindow(pid_t pid,
         score += 3;
       }
     }
-    if (score > best_score || (!best && count == 1)) {
+    if (score > best_score ||
+        (!best && count == 1 && !have_frame && target_title.empty())) {
       best = candidate;
       best_score = score;
     }
@@ -773,6 +774,36 @@ static AXUIElementRef CopyMatchingAxWindow(pid_t pid,
   if (!best) return nullptr;
   CFRetain(best);
   return best;
+}
+
+static std::mutex g_pre_maximize_frames_mutex;
+static std::unordered_map<uint64_t, CGRect> g_pre_maximize_frames;
+
+static void RememberPreMaximizeFrame(uint64_t window_id, const CGRect& frame) {
+  if (window_id == 0 || frame.size.width < 2.0 || frame.size.height < 2.0) {
+    return;
+  }
+  std::lock_guard lock(g_pre_maximize_frames_mutex);
+  if (g_pre_maximize_frames.size() >= 256 &&
+      g_pre_maximize_frames.find(window_id) == g_pre_maximize_frames.end()) {
+    g_pre_maximize_frames.erase(g_pre_maximize_frames.begin());
+  }
+  g_pre_maximize_frames[window_id] = frame;
+}
+
+static bool LookupPreMaximizeFrame(uint64_t window_id, CGRect* out_frame) {
+  if (window_id == 0 || !out_frame) return false;
+  std::lock_guard lock(g_pre_maximize_frames_mutex);
+  const auto it = g_pre_maximize_frames.find(window_id);
+  if (it == g_pre_maximize_frames.end()) return false;
+  *out_frame = it->second;
+  return true;
+}
+
+static void ForgetPreMaximizeFrame(uint64_t window_id) {
+  if (window_id == 0) return;
+  std::lock_guard lock(g_pre_maximize_frames_mutex);
+  g_pre_maximize_frames.erase(window_id);
 }
 
 struct MacCgWindowSnapshot {
@@ -1695,6 +1726,7 @@ bool ScreenCapturerSckImpl::GetWindowState(
 void ScreenCapturerSckImpl::HandleWindowClosedLocked(
     SCStream *__strong& stream_to_stop, cb_desktop_data& callback_to_notify) {
   const bool first_close = !window_state_.closed;
+  ForgetPreMaximizeFrame(target_window_id_);
   window_state_.closed = true;
   window_state_.minimized = false;
   window_state_.active = false;
@@ -2197,6 +2229,15 @@ void ScreenCapturerSckImpl::OnShareableContentCreated(SCShareableContent *conten
         same_cursor_and_fps) {
       if (!applied_frame_bounds_.has_popup) {
         applied_frame_bounds_ = desired_frame_bounds;
+        if (idle_image_ && !idle_frame_bounds_.has_popup) {
+          idle_frame_bounds_ = desired_frame_bounds;
+        }
+        if (pending_idle_source_ && !pending_idle_frame_bounds_.has_popup) {
+          pending_idle_frame_bounds_ = desired_frame_bounds;
+        }
+        if (deferred_image_ && !deferred_frame_bounds_.has_popup) {
+          deferred_frame_bounds_ = desired_frame_bounds;
+        }
       }
       window_state_.frame_left = applied_frame_bounds_.left;
       window_state_.frame_top = applied_frame_bounds_.top;
@@ -2837,6 +2878,16 @@ void ScreenCapturerSckImpl::PromoteIdleSnapshot(uint64_t generation) {
   std::lock_guard lock(lock_);
   if (capture_requested_ && stream_ && idle_generation_ == snapshot_gen) {
     idle_image_ = copied;
+    if (target_window_id_ != 0 && !source_bounds.has_popup &&
+        !applied_frame_bounds_.has_popup && window_state_.width > 0 &&
+        window_state_.height > 0) {
+      source_bounds.valid = true;
+      source_bounds.left = window_state_.left;
+      source_bounds.top = window_state_.top;
+      source_bounds.width = window_state_.width;
+      source_bounds.height = window_state_.height;
+      source_bounds.has_popup = false;
+    }
     idle_frame_bounds_ = source_bounds;
   }
 }
@@ -3164,11 +3215,28 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
         window_state_.maximized = IsMacWindowMaximized(cg.bounds, false);
         if (!cg.title.empty()) window_state_.title = cg.title;
         if (!applied_frame_bounds_.has_popup) {
-          window_state_.frame_left = window_state_.left;
-          window_state_.frame_top = window_state_.top;
-          window_state_.frame_bounds_width = window_state_.width;
-          window_state_.frame_bounds_height = window_state_.height;
+          MacRemoteAppFrameBounds refreshed{};
+          refreshed.valid = window_state_.width > 0 && window_state_.height > 0;
+          refreshed.left = window_state_.left;
+          refreshed.top = window_state_.top;
+          refreshed.width = window_state_.width;
+          refreshed.height = window_state_.height;
+          refreshed.has_popup = false;
+          applied_frame_bounds_ = refreshed;
+          window_state_.frame_left = refreshed.left;
+          window_state_.frame_top = refreshed.top;
+          window_state_.frame_bounds_width = refreshed.width;
+          window_state_.frame_bounds_height = refreshed.height;
           window_state_.has_popup = false;
+          if (idle_image_ && !idle_frame_bounds_.has_popup) {
+            idle_frame_bounds_ = refreshed;
+          }
+          if (pending_idle_source_ && !pending_idle_frame_bounds_.has_popup) {
+            pending_idle_frame_bounds_ = refreshed;
+          }
+          if (deferred_image_ && !deferred_frame_bounds_.has_popup) {
+            deferred_frame_bounds_ = refreshed;
+          }
         }
       }
     } else if (minimized) {
@@ -3245,9 +3313,29 @@ bool ScreenCapturerSckImpl::CheckCaptureHealth(uint64_t session) {
       case SckCaptureHealthAction::kDeliverIdleImage:
         if (idle_image_) {
           image = idle_image_;
+          if (target_window_id_ != 0 && !idle_frame_bounds_.has_popup &&
+              !applied_frame_bounds_.has_popup && window_state_.width > 0 &&
+              window_state_.height > 0) {
+            idle_frame_bounds_.valid = true;
+            idle_frame_bounds_.left = window_state_.left;
+            idle_frame_bounds_.top = window_state_.top;
+            idle_frame_bounds_.width = window_state_.width;
+            idle_frame_bounds_.height = window_state_.height;
+            idle_frame_bounds_.has_popup = false;
+          }
           idle_bounds = idle_frame_bounds_;
         } else if (pending_idle_source_) {
           unpromoted_source = pending_idle_source_;
+          if (target_window_id_ != 0 && !pending_idle_frame_bounds_.has_popup &&
+              !applied_frame_bounds_.has_popup && window_state_.width > 0 &&
+              window_state_.height > 0) {
+            pending_idle_frame_bounds_.valid = true;
+            pending_idle_frame_bounds_.left = window_state_.left;
+            pending_idle_frame_bounds_.top = window_state_.top;
+            pending_idle_frame_bounds_.width = window_state_.width;
+            pending_idle_frame_bounds_.height = window_state_.height;
+            pending_idle_frame_bounds_.has_popup = false;
+          }
           idle_bounds = pending_idle_frame_bounds_;
           pending_idle_source_ = nil;
           pending_idle_frame_bounds_ = {};
@@ -3382,6 +3470,7 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
   std::string stream_id;
   bool log_native_output = false;
   bool restarted = false;
+  bool is_window_capture = false;
   bool deliver_now = true;
   int64_t defer_delay_ns = 0;
   uint64_t flush_generation = 0;
@@ -3398,6 +3487,7 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
       return;
     }
     if (target_window_id_ != 0) {
+      is_window_capture = true;
       stream_id = MakeDisplayStreamId(0);
       window_state_.frame_width = static_cast<int>(width);
       window_state_.frame_height = static_cast<int>(height);
@@ -3564,11 +3654,15 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
           window_state_.frame_bounds_width = fresh_width;
           window_state_.frame_bounds_height = fresh_height;
           window_state_.has_popup = false;
+          applied_frame_bounds_ = frame_bounds;
           if (!deliver_now) {
             deferred_frame_bounds_ = frame_bounds;
           }
           if (pending_idle_source_) {
             pending_idle_frame_bounds_ = frame_bounds;
+          }
+          if (idle_image_ && !idle_frame_bounds_.has_popup) {
+            idle_frame_bounds_ = frame_bounds;
           }
         }
       }
@@ -3589,7 +3683,12 @@ void ScreenCapturerSckImpl::OnNewCVPixelBuffer(SCStream* source,
     }
     return;
   }
-  if (restarted) callback(nullptr, kBackendReset, 0, 0, "", nullptr);
+  // In window-capture mode (RemoteApp), normal first-frame delivery and stream
+  // restarts must NOT emit kBackendReset, which RemoteAppRuntime treats as a
+  // fatal backend error and tears down the session.
+  if (restarted && !is_window_capture) {
+    callback(nullptr, kBackendReset, 0, 0, "", nullptr);
+  }
   DeliverPixelBuffer(callback, stream_id, pixelBuffer, &frame_bounds);
 }
 
@@ -4112,20 +4211,90 @@ bool GetCurrentMacRemoteAppFrameBounds(int* left, int* top, int* width,
 }
 
 bool RestoreMacRemoteAppWindow(uint64_t window_id, uint32_t pid_hint) {
-  return ActivateMacRemoteAppWindow(window_id, pid_hint);
+  @autoreleasepool {
+    const auto cg = QueryMacCgWindowSnapshot(window_id);
+    if (!cg.exists || cg.pid == 0) {
+      ForgetPreMaximizeFrame(window_id);
+      return false;
+    }
+
+    bool restored_geometry = false;
+    if (AXIsProcessTrusted()) {
+      ScopedCFRef win(CopyMatchingAxWindow(static_cast<pid_t>(cg.pid), cg.title,
+                                           cg.bounds, true));
+      if (win) {
+        auto ax_win = static_cast<AXUIElementRef>(win.ref);
+        bool minimized = false;
+        if (CopyAxBoolAttr(ax_win, kAXMinimizedAttribute, &minimized) &&
+            minimized) {
+          AXUIElementSetAttributeValue(ax_win, kAXMinimizedAttribute,
+                                       kCFBooleanFalse);
+        }
+
+        CGRect restore_frame = CGRectZero;
+        const bool had_cached = LookupPreMaximizeFrame(window_id, &restore_frame);
+        if (!had_cached) {
+          CGRect current_frame = cg.bounds;
+          (void)CopyAxWindowFrame(ax_win, &current_frame);
+          if (IsMacWindowMaximized(current_frame, false)) {
+            const CGDirectDisplayID display_id =
+                FindMacDisplayForRect(current_frame);
+            CGRect visible = CGRectZero;
+            if (!GetMacDisplayVisibleFrameQuartz(display_id, &visible)) {
+              visible = CGDisplayBounds(display_id);
+            }
+            if (visible.size.width >= 400.0 && visible.size.height >= 300.0) {
+              const double w = std::floor(visible.size.width * 0.75);
+              const double h = std::floor(visible.size.height * 0.75);
+              restore_frame = CGRectMake(
+                  std::floor(visible.origin.x + (visible.size.width - w) * 0.5),
+                  std::floor(visible.origin.y + (visible.size.height - h) * 0.5),
+                  w, h);
+            }
+          }
+        }
+
+        if (restore_frame.size.width >= 2.0 &&
+            restore_frame.size.height >= 2.0) {
+          CGPoint origin = restore_frame.origin;
+          CGSize size = restore_frame.size;
+          ScopedCFRef pos_val(AXValueCreate(kAXValueTypeCGPoint, &origin));
+          ScopedCFRef size_val(AXValueCreate(kAXValueTypeCGSize, &size));
+          if (pos_val && size_val) {
+            const AXError pos_err1 = AXUIElementSetAttributeValue(
+                ax_win, kAXPositionAttribute, pos_val.ref);
+            const AXError size_err = AXUIElementSetAttributeValue(
+                ax_win, kAXSizeAttribute, size_val.ref);
+            // Re-apply origin after size in case macOS clamped the initial move
+            // while the window was still maximized.
+            const AXError pos_err2 = AXUIElementSetAttributeValue(
+                ax_win, kAXPositionAttribute, pos_val.ref);
+            restored_geometry = (size_err == kAXErrorSuccess ||
+                                 pos_err1 == kAXErrorSuccess ||
+                                 pos_err2 == kAXErrorSuccess);
+            if (restored_geometry && had_cached) {
+              ForgetPreMaximizeFrame(window_id);
+            }
+          }
+        }
+      }
+    }
+
+    const bool activated =
+        ActivateMacRemoteAppWindow(window_id, cg.pid != 0 ? cg.pid : pid_hint);
+    return restored_geometry || activated;
+  }
 }
 
 bool MaximizeMacRemoteAppWindow(uint64_t window_id, uint32_t pid_hint) {
   @autoreleasepool {
+    (void)pid_hint;
     if (!AXIsProcessTrusted()) return false;
     const auto cg = QueryMacCgWindowSnapshot(window_id);
-    const pid_t pid =
-        cg.exists && cg.pid != 0 ? static_cast<pid_t>(cg.pid)
-                                 : static_cast<pid_t>(pid_hint);
-    if (pid <= 0) return false;
+    if (!cg.exists || cg.pid == 0) return false;
+    const pid_t pid = static_cast<pid_t>(cg.pid);
 
-    const CGDirectDisplayID display_id =
-        cg.exists ? FindMacDisplayForRect(cg.bounds) : CGMainDisplayID();
+    const CGDirectDisplayID display_id = FindMacDisplayForRect(cg.bounds);
     CGRect target_frame = CGRectZero;
     if (!GetMacDisplayVisibleFrameQuartz(display_id, &target_frame)) {
       target_frame = CGDisplayBounds(display_id);
@@ -4134,7 +4303,7 @@ bool MaximizeMacRemoteAppWindow(uint64_t window_id, uint32_t pid_hint) {
       return false;
     }
 
-    ScopedCFRef win(CopyMatchingAxWindow(pid, cg.title, cg.bounds, cg.exists));
+    ScopedCFRef win(CopyMatchingAxWindow(pid, cg.title, cg.bounds, true));
     if (!win) return false;
     auto ax_win = static_cast<AXUIElementRef>(win.ref);
     bool minimized = false;
@@ -4142,6 +4311,14 @@ bool MaximizeMacRemoteAppWindow(uint64_t window_id, uint32_t pid_hint) {
       AXUIElementSetAttributeValue(ax_win, kAXMinimizedAttribute,
                                    kCFBooleanFalse);
     }
+
+    CGRect current_frame = cg.bounds;
+    (void)CopyAxWindowFrame(ax_win, &current_frame);
+    if (!IsMacWindowMaximized(current_frame, false) &&
+        current_frame.size.width >= 2.0 && current_frame.size.height >= 2.0) {
+      RememberPreMaximizeFrame(window_id, current_frame);
+    }
+
     CGPoint origin = target_frame.origin;
     CGSize size = target_frame.size;
     ScopedCFRef pos_val(AXValueCreate(kAXValueTypeCGPoint, &origin));
@@ -4157,14 +4334,13 @@ bool MaximizeMacRemoteAppWindow(uint64_t window_id, uint32_t pid_hint) {
 
 bool CloseMacRemoteAppWindow(uint64_t window_id, uint32_t pid_hint) {
   @autoreleasepool {
+    (void)pid_hint;
     if (!AXIsProcessTrusted()) return false;
     const auto cg = QueryMacCgWindowSnapshot(window_id);
-    const pid_t pid =
-        cg.exists && cg.pid != 0 ? static_cast<pid_t>(cg.pid)
-                                 : static_cast<pid_t>(pid_hint);
-    if (pid <= 0) return false;
+    if (!cg.exists || cg.pid == 0) return false;
+    const pid_t pid = static_cast<pid_t>(cg.pid);
 
-    ScopedCFRef win(CopyMatchingAxWindow(pid, cg.title, cg.bounds, cg.exists));
+    ScopedCFRef win(CopyMatchingAxWindow(pid, cg.title, cg.bounds, true));
     if (!win) return false;
     CFTypeRef close_raw = nullptr;
     if (AXUIElementCopyAttributeValue(static_cast<AXUIElementRef>(win.ref),
@@ -4175,8 +4351,11 @@ bool CloseMacRemoteAppWindow(uint64_t window_id, uint32_t pid_hint) {
     }
     ScopedCFRef owned_close(close_raw);
     if (CFGetTypeID(close_raw) != AXUIElementGetTypeID()) return false;
-    return AXUIElementPerformAction(static_cast<AXUIElementRef>(close_raw),
-                                    kAXPressAction) == kAXErrorSuccess;
+    const bool closed =
+        AXUIElementPerformAction(static_cast<AXUIElementRef>(close_raw),
+                                 kAXPressAction) == kAXErrorSuccess;
+    if (closed) ForgetPreMaximizeFrame(window_id);
+    return closed;
   }
 }
 

@@ -1742,6 +1742,11 @@ struct SharedFrameState {
   double raster_height = 0.0;
   bool surface_visible = false;
   bool direct_scanout_active = false;
+  // Serialized CAMetalLayer properties: mutated ONLY on render_queue while
+  // attached (or on main thread before attach / after render_queue drain).
+  double desired_contents_scale = 1.0;
+  bool desired_direct_scanout = false;
+  bool layer_config_dirty = false;
   RenderSharpnessMode sharpness_mode = RenderSharpnessMode::Standard;
   RenderScaleMode scale_mode = RenderScaleMode::Fit;
   bool local_display_hdr_capable = false;
@@ -1924,6 +1929,66 @@ void OnGpuCompleted(const std::shared_ptr<SharedFrameState>& frames,
   DispatchRender(frames, next_epoch);
 }
 
+const void* const kRenderQueueSpecificKey = &kRenderQueueSpecificKey;
+constexpr NSUInteger kWindowedMaximumDrawableCount = 3;
+constexpr NSUInteger kDirectScanoutMaximumDrawableCount = 2;
+
+void ApplyMetalLayerModeOnRenderQueue(CAMetalLayer* layer, bool direct_scanout,
+                                      double contents_scale) {
+  if (layer == nil) return;
+  const BOOL desired_sync = direct_scanout ? NO : YES;
+  const NSUInteger desired_drawables =
+      direct_scanout ? kDirectScanoutMaximumDrawableCount
+                     : kWindowedMaximumDrawableCount;
+  const CGFloat desired_scale =
+      std::max<CGFloat>(1.0, static_cast<CGFloat>(contents_scale));
+  const bool needs_update =
+      (layer.opaque != YES) || (layer.framebufferOnly != YES) ||
+      (layer.displaySyncEnabled != desired_sync) ||
+      (layer.maximumDrawableCount != desired_drawables) ||
+      (layer.contentsScale != desired_scale);
+  if (!needs_update) return;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  layer.opaque = YES;
+  layer.framebufferOnly = YES;
+  layer.maximumDrawableCount = desired_drawables;
+  layer.displaySyncEnabled = desired_sync;
+  layer.contentsScale = desired_scale;
+  [CATransaction commit];
+}
+
+void DispatchLayerConfigSync(const std::shared_ptr<SharedFrameState>& frames) {
+  if (!frames || frames->render_queue == nil) return;
+  uint64_t expected_epoch = 0;
+  {
+    std::lock_guard lock(frames->mutex);
+    if (!frames->attached || frames->metal_layer == nil) return;
+    expected_epoch = frames->render_epoch;
+  }
+  std::shared_ptr<SharedFrameState> state = frames;
+  dispatch_async(frames->render_queue, ^{
+    @autoreleasepool {
+      CAMetalLayer* target_layer = nil;
+      bool target_scanout = false;
+      double target_scale = 1.0;
+      {
+        std::lock_guard lock(state->mutex);
+        if (expected_epoch != state->render_epoch || !state->attached ||
+            state->metal_layer == nil) {
+          return;
+        }
+        target_layer = state->metal_layer;
+        target_scanout = state->desired_direct_scanout;
+        target_scale = state->desired_contents_scale;
+        state->layer_config_dirty = false;
+      }
+      ApplyMetalLayerModeOnRenderQueue(target_layer, target_scanout,
+                                       target_scale);
+    }
+  });
+}
+
 void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
                           uint64_t epoch) {
   if (!frames) return;
@@ -1934,6 +1999,9 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
   double raster_height = 0.0;
   bool visible_at_submit = false;
   bool direct_scanout = false;
+  bool desired_direct_scanout = false;
+  double desired_contents_scale = 1.0;
+  bool sync_layer_mode = false;
   RenderSharpnessMode sharpness_mode = RenderSharpnessMode::Standard;
   RenderScaleMode scale_mode = RenderScaleMode::Fit;
   bool display_hdr_capable = false;
@@ -1949,56 +2017,78 @@ void ExecuteRenderOnQueue(const std::shared_ptr<SharedFrameState>& frames,
   CGColorSpaceRef srgb_colorspace = nullptr;
   CGColorSpaceRef edr_colorspace = nullptr;
 
+  bool early_return = false;
   {
     std::lock_guard lock(frames->mutex);
     if (epoch != frames->render_epoch || !frames->attached ||
         frames->metal_layer == nil || frames->command_queue == nil ||
-        frames->pipeline == nil || !frames->surface_visible ||
-        frames->raster_width <= 0.0 || frames->raster_height <= 0.0 ||
-        frames->selected_stream.empty()) {
+        frames->pipeline == nil) {
       if (epoch == frames->render_epoch) {
         frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
       }
       return;
     }
-    remote_id = frames->selected_stream;
-    content_generation = frames->content_generation;
-    geometry_generation = frames->geometry_generation;
-    raster_width = frames->raster_width;
-    raster_height = frames->raster_height;
-    visible_at_submit = frames->surface_visible;
-    direct_scanout = frames->direct_scanout_active;
-    sharpness_mode = frames->sharpness_mode;
-    scale_mode = frames->scale_mode;
-    display_hdr_capable = frames->local_display_hdr_capable;
-    edr_headroom = frames->local_display_edr_headroom;
     layer = frames->metal_layer;
-    command_queue = frames->command_queue;
-    pipeline = frames->pipeline;
-    hdr_pipeline = frames->hdr_pipeline;
-    srgb_colorspace = frames->srgb_colorspace;
-    edr_colorspace = frames->edr_colorspace;
-
-    const bool stream_changed = frames->rendered_stream != remote_id;
-    redraw_cached_frame = frames->allow_cached_redraw &&
-        (stream_changed ||
-         frames->native_surface_needs_redraw->load(std::memory_order_acquire) ||
-         frames->rendered_content_generation != content_generation);
-    bool matching_in_flight = false;
-    uint64_t sequence = 0;
-    const size_t preview_slot = frames->SelectSlotLocked(
-        remote_id, redraw_cached_frame, matching_in_flight, sequence);
-    if (preview_slot == kFrameSlotCount && !redraw_cached_frame) {
-      frames->allow_cached_redraw = false;
+    desired_direct_scanout = frames->desired_direct_scanout;
+    desired_contents_scale = frames->desired_contents_scale;
+    sync_layer_mode = frames->layer_config_dirty;
+    frames->layer_config_dirty = false;
+    if (!frames->surface_visible || frames->raster_width <= 0.0 ||
+        frames->raster_height <= 0.0 || frames->selected_stream.empty()) {
       frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
-      return;
-    }
-    if (preview_slot != kFrameSlotCount) {
-      source_width = frames->slots[preview_slot].width;
-      source_height = frames->slots[preview_slot].height;
-      preview_is_hdr = frames->slots[preview_slot].color.transfer != 0u;
+      early_return = true;
+    } else {
+      remote_id = frames->selected_stream;
+      content_generation = frames->content_generation;
+      geometry_generation = frames->geometry_generation;
+      raster_width = frames->raster_width;
+      raster_height = frames->raster_height;
+      visible_at_submit = frames->surface_visible;
+      direct_scanout = frames->direct_scanout_active;
+      sharpness_mode = frames->sharpness_mode;
+      scale_mode = frames->scale_mode;
+      display_hdr_capable = frames->local_display_hdr_capable;
+      edr_headroom = frames->local_display_edr_headroom;
+      command_queue = frames->command_queue;
+      pipeline = frames->pipeline;
+      hdr_pipeline = frames->hdr_pipeline;
+      srgb_colorspace = frames->srgb_colorspace;
+      edr_colorspace = frames->edr_colorspace;
+
+      const bool stream_changed = frames->rendered_stream != remote_id;
+      redraw_cached_frame = frames->allow_cached_redraw &&
+          (stream_changed ||
+           frames->native_surface_needs_redraw->load(std::memory_order_acquire) ||
+           frames->rendered_content_generation != content_generation);
+      bool matching_in_flight = false;
+      uint64_t sequence = 0;
+      const size_t preview_slot = frames->SelectSlotLocked(
+          remote_id, redraw_cached_frame, matching_in_flight, sequence);
+      if (preview_slot == kFrameSlotCount && !redraw_cached_frame) {
+        frames->allow_cached_redraw = false;
+        frames->pipeline_state = SharedFrameState::PipelineState::kIdle;
+        early_return = true;
+      } else if (preview_slot != kFrameSlotCount) {
+        source_width = frames->slots[preview_slot].width;
+        source_height = frames->slots[preview_slot].height;
+        preview_is_hdr = frames->slots[preview_slot].color.transfer != 0u;
+      }
     }
   }
+
+  // Apply DirectScanout / VSync / drawable count / contentsScale strictly on
+  // render_queue so CAMetalLayer is never mutated concurrently from main thread.
+  // Even on early_return, apply pending layer transitions (e.g., restoring
+  // VSync when exiting DirectScanout).
+  if (early_return) {
+    if (sync_layer_mode) {
+      ApplyMetalLayerModeOnRenderQueue(layer, desired_direct_scanout,
+                                       desired_contents_scale);
+    }
+    return;
+  }
+  ApplyMetalLayerModeOnRenderQueue(layer, desired_direct_scanout,
+                                   desired_contents_scale);
 
   // Atomically switch CAMetalLayer between native 16-bit float EDR (for HDR
   // frames on EDR-capable displays) and 8-bit BGRA sRGB (for SDR frames or SDR
@@ -3670,6 +3760,11 @@ struct MacMetalVideoRenderer::Impl {
           CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearITUR_2020);
       frames->render_queue =
           dispatch_queue_create("io.crossdeck.metal.render", queue_attr);
+      if (frames->render_queue != nil) {
+        dispatch_queue_set_specific(
+            frames->render_queue, kRenderQueueSpecificKey,
+            const_cast<void*>(kRenderQueueSpecificKey), nullptr);
+      }
 
       // Seed initial local display EDR capability from the main screen.
       bool initial_hdr = false;
@@ -3844,6 +3939,7 @@ struct MacMetalVideoRenderer::Impl {
       DirectScanoutControlHandleState::DetachState(control_handle_state,
                                                    /*mark_dead=*/false);
       attached.store(false, std::memory_order_release);
+      dispatch_queue_t queue_to_drain = nil;
       if (frames) {
         std::lock_guard lock(frames->mutex);
         ++frames->render_epoch;
@@ -3854,6 +3950,8 @@ struct MacMetalVideoRenderer::Impl {
         frames->notify_ui = {};
         frames->surface_visible = false;
         frames->direct_scanout_active = false;
+        frames->desired_direct_scanout = false;
+        frames->layer_config_dirty = false;
         frames->layer_edr_active = false;
         frames->hdr_output_active_atomic.store(false, std::memory_order_release);
         frames->receiving_hdr_atomic.store(false, std::memory_order_release);
@@ -3869,6 +3967,15 @@ struct MacMetalVideoRenderer::Impl {
         frames->ui_outcome_dirty = false;
         frames->allow_cached_redraw = true;
         frames->native_surface_needs_redraw->store(true, std::memory_order_release);
+        queue_to_drain = frames->render_queue;
+      }
+      // Drain any in-flight ExecuteRenderOnQueue block before mutating
+      // CAMetalLayer or detaching the view on the main thread. render_queue
+      // never synchronously dispatches back to the main thread, and the queue
+      // specific guard prevents self-deadlock.
+      if (queue_to_drain != nil &&
+          dispatch_get_specific(kRenderQueueSpecificKey) == nullptr) {
+        dispatch_sync(queue_to_drain, ^{});
       }
       NSWindow* window = slint_view.window;
       if (title_accessory_controller != nil) {
@@ -3901,6 +4008,9 @@ struct MacMetalVideoRenderer::Impl {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         metal_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        metal_layer.displaySyncEnabled = YES;
+        metal_layer.maximumDrawableCount = kWindowedMaximumDrawableCount;
+        metal_layer.presentsWithTransaction = NO;
         if (@available(macOS 10.11, *)) {
           metal_layer.wantsExtendedDynamicRangeContent = NO;
         }
@@ -4044,15 +4154,6 @@ struct MacMetalVideoRenderer::Impl {
       } else if (video_view != nil) {
         video_view.layer.zPosition = 1;
       }
-      if (metal_layer != nil) {
-        // contentsGravity switches atomically on the render queue with the
-        // first frame rendered for this mode so the previous drawable is never
-        // stretched across a mismatched aspect ratio.
-        metal_layer.opaque = YES;
-        metal_layer.framebufferOnly = YES;
-        metal_layer.maximumDrawableCount = 2;
-        metal_layer.displaySyncEnabled = NO;
-      }
       LOG_INFO("macOS Metal Direct-to-Display scanout enabled");
     } else {
       direct_scanout_active = false;
@@ -4079,6 +4180,24 @@ struct MacMetalVideoRenderer::Impl {
       LOG_INFO("macOS Metal Direct-to-Display scanout disabled");
     }
     [CATransaction commit];
+    // Defer CAMetalLayer displaySyncEnabled / maximumDrawableCount transitions
+    // to render_queue so CAMetalLayer is never mutated concurrently from the
+    // main thread; exiting DirectScanout symmetrically restores VSync and
+    // regular triple-buffering.
+    if (frames) {
+      bool should_sync = false;
+      {
+        std::lock_guard lock(frames->mutex);
+        if (frames->desired_direct_scanout != enable) {
+          frames->desired_direct_scanout = enable;
+          frames->layer_config_dirty = true;
+          should_sync = frames->attached && frames->metal_layer != nil;
+        }
+      }
+      if (should_sync) {
+        DispatchLayerConfigSync(frames);
+      }
+    }
     if (slint_view != nil && slint_view.window != nil) {
       [slint_view.window invalidateCursorRectsForView:slint_view];
     }
@@ -4129,16 +4248,19 @@ struct MacMetalVideoRenderer::Impl {
         static_cast<CGFloat>(slint_view.window
                                  ? slint_view.window.backingScaleFactor
                                  : 1.0));
-    if (metal_layer.contentsScale != scale) {
-      metal_layer.contentsScale = scale;
-      geometry_dirty = true;
-    }
 
     bool hdr_capable = false;
     float edr_headroom = 1.0f;
     QueryScreenEdrState(slint_view.window, &hdr_capable, &edr_headroom);
     if (frames) {
       std::lock_guard lock(frames->mutex);
+      const bool scale_changed =
+          std::abs(frames->desired_contents_scale - static_cast<double>(scale)) > 1e-3;
+      if (scale_changed) {
+        frames->desired_contents_scale = static_cast<double>(scale);
+        frames->layer_config_dirty = true;
+        geometry_dirty = true;
+      }
       const bool hdr_changed =
           (frames->local_display_hdr_capable != hdr_capable) ||
           (std::abs(frames->local_display_edr_headroom - edr_headroom) >= 0.05f);
@@ -4882,13 +5004,17 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
     impl_->metal_layer.framebufferOnly = YES;
     impl_->metal_layer.opaque = YES;
     impl_->metal_layer.backgroundColor = NSColor.blackColor.CGColor;
-    // Skip VSync wait for immediate presentation and use double buffering with
-    // non-blocking timeout so swapchain queuing stays at most 1 frame while
-    // latest-frame-first mailbox drops superseded bursts without stalling.
-    impl_->metal_layer.maximumDrawableCount = 2;
-    impl_->metal_layer.displaySyncEnabled = NO;
+    // Start in regular windowed presentation mode (VSync enabled, standard
+    // triple buffering). DirectScanout switches to displaySyncEnabled=NO and
+    // maximumDrawableCount=2 and restores these symmetrically on exit.
+    impl_->metal_layer.maximumDrawableCount = kWindowedMaximumDrawableCount;
+    impl_->metal_layer.displaySyncEnabled = YES;
     impl_->metal_layer.allowsNextDrawableTimeout = YES;
     impl_->metal_layer.presentsWithTransaction = NO;
+    impl_->metal_layer.contentsGravity = kCAGravityResize;
+    const CGFloat initial_scale = std::max<CGFloat>(
+        1.0, window.backingScaleFactor);
+    impl_->metal_layer.contentsScale = initial_scale;
 
     NSView* video = impl_->video_view;
     if (main_window) {
@@ -4913,7 +5039,11 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
       impl_->title_accessory_controller = InstallStreamTitlebar(window);
       auto* title_view = static_cast<CrossDeskStreamTitleView*>(impl_->title_accessory_controller.view);
       const auto frames = impl_->frames;
+      std::weak_ptr<std::atomic<bool>> weak_alive = impl_->observer_alive;
+      Impl* impl_ptr = impl_.get();
       title_view.surfaceInvalidationHandler = ^{
+        auto alive = weak_alive.lock();
+        if (!alive || !alive->load(std::memory_order_acquire)) return;
         std::function<void()> notify;
         {
           std::lock_guard lock(frames->mutex);
@@ -4925,8 +5055,6 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
         }
         if (notify) notify();
       };
-      std::weak_ptr<std::atomic<bool>> weak_alive = impl_->observer_alive;
-      Impl* impl_ptr = impl_.get();
       title_view.willExitFullscreenHandler = ^{
         // Restore any hidden Slint overlay layers immediately before AppKit
         // runs the fullscreen exit animation.
@@ -4935,35 +5063,37 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
         impl_ptr->ExitDirectScanoutOnMainThread();
       };
       title_view.resizeVideoHandler = ^(NSWindow* resized_window) {
+        auto alive = weak_alive.lock();
+        if (!alive || !alive->load(std::memory_order_acquire)) return;
         // Native zoom runs a nested AppKit loop. Update geometry on the main
         // thread and trigger an async render without blocking AppKit.
         if (resized_window.isMiniaturized ||
             !(resized_window.occlusionState & NSWindowOcclusionStateVisible)) return;
         bool geometry_dirty = false;
-        const CGSize raster_limit = impl_->UpdateVideoGeometry(
-            impl_->last_top_inset_points, &geometry_dirty);
-        const bool direct_scanout = impl_->direct_scanout_active;
+        const CGSize raster_limit = impl_ptr->UpdateVideoGeometry(
+            impl_ptr->last_top_inset_points, &geometry_dirty);
+        const bool direct_scanout = impl_ptr->direct_scanout_active;
         uint64_t dispatch_epoch = 0;
         {
-          std::lock_guard lock(impl_->frames->mutex);
-          if (impl_->frames->rendered_stream.empty()) return;
+          std::lock_guard lock(impl_ptr->frames->mutex);
+          if (impl_ptr->frames->rendered_stream.empty()) return;
           const bool size_changed =
-              std::abs(impl_->frames->raster_width - raster_limit.width) >= 1.0 ||
-              std::abs(impl_->frames->raster_height - raster_limit.height) >= 1.0 ||
-              impl_->frames->direct_scanout_active != direct_scanout;
+              std::abs(impl_ptr->frames->raster_width - raster_limit.width) >= 1.0 ||
+              std::abs(impl_ptr->frames->raster_height - raster_limit.height) >= 1.0 ||
+              impl_ptr->frames->direct_scanout_active != direct_scanout;
           if (geometry_dirty || size_changed) {
-            ++impl_->frames->geometry_generation;
-            impl_->frames->native_surface_needs_redraw->store(
+            ++impl_ptr->frames->geometry_generation;
+            impl_ptr->frames->native_surface_needs_redraw->store(
                 true, std::memory_order_release);
           }
-          impl_->frames->raster_width = raster_limit.width;
-          impl_->frames->raster_height = raster_limit.height;
-          impl_->frames->surface_visible = true;
-          impl_->frames->direct_scanout_active = direct_scanout;
+          impl_ptr->frames->raster_width = raster_limit.width;
+          impl_ptr->frames->raster_height = raster_limit.height;
+          impl_ptr->frames->surface_visible = true;
+          impl_ptr->frames->direct_scanout_active = direct_scanout;
           dispatch_epoch =
-              impl_->frames->TryScheduleLocked(geometry_dirty || size_changed);
+              impl_ptr->frames->TryScheduleLocked(geometry_dirty || size_changed);
         }
-        DispatchRender(impl_->frames, dispatch_epoch);
+        DispatchRender(impl_ptr->frames, dispatch_epoch);
       };
     }
     impl_->RestoreVideoViewOrder();
@@ -4984,6 +5114,9 @@ bool MacMetalVideoRenderer::Attach(void* opaque_slint_view,
       impl_->frames->raster_height = raster_limit.height;
       impl_->frames->surface_visible = visible;
       impl_->frames->direct_scanout_active = direct_scanout;
+      impl_->frames->desired_direct_scanout = direct_scanout;
+      impl_->frames->desired_contents_scale = static_cast<double>(initial_scale);
+      impl_->frames->layer_config_dirty = true;
       impl_->frames->native_surface_needs_redraw->store(true, std::memory_order_release);
       dispatch_epoch = impl_->frames->TryScheduleLocked(true);
     }
