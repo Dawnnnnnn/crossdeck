@@ -2171,6 +2171,10 @@ void TestAndroidMediaCodecPolicyWatchdogAndLockOrder() {
     }
     EXPECT_TRUE(mc_cpp.find("ComputeAndroidInputWaitMs(") != std::string::npos);
     EXPECT_TRUE(mc_cpp.find("Result::TryAgain") != std::string::npos);
+    EXPECT_TRUE(mc_cpp.find("has_async_output = !state_->async_outputs.empty()") ==
+                std::string::npos);
+    EXPECT_TRUE(mc_cpp.find("has_async_output = runnable && !state_->async_outputs.empty()") !=
+                std::string::npos);
     EXPECT_TRUE(dec_cpp.find("Result::TryAgain") != std::string::npos);
     EXPECT_TRUE(dec_cpp.find("StopAndTryDegrade(") != std::string::npos);
   }
@@ -2354,6 +2358,65 @@ void TestAndroidMediaCodecPolicyWatchdogAndLockOrder() {
       EXPECT_TRUE(!cold.failed);
     }
     delayed_input.join();
+
+    // Failed state with non-empty async_outputs must park DrainLoop instead of
+    // busy-spinning when DrainOne returns early on failed/stopping/unstarted.
+    {
+      auto park_wake = std::make_shared<LeafWakeSignal>();
+      auto failed_state = std::make_shared<SimCodecState>();
+      {
+        std::lock_guard<std::mutex> l(failed_state->mutex);
+        failed_state->started = true;
+        failed_state->failed = true;
+        failed_state->async_outputs.push_back(42);
+      }
+      std::atomic<int> iterations{0};
+      std::mutex ready_mu;
+      std::condition_variable ready_cv;
+      bool entered_loop = false;
+      std::thread park_drainer(
+          [park_wake, failed_state, &iterations, &ready_mu, &ready_cv,
+           &entered_loop]() {
+            for (;;) {
+              const uint64_t aseq =
+                  park_wake->async_seq.load(std::memory_order_acquire);
+              if (iterations.fetch_add(1, std::memory_order_relaxed) == 0) {
+                std::lock_guard<std::mutex> rl(ready_mu);
+                entered_loop = true;
+                ready_cv.notify_one();
+              }
+              bool has_async_output = false;
+              {
+                std::lock_guard<std::mutex> cl(failed_state->mutex);
+                const bool runnable = !failed_state->failed &&
+                                      !failed_state->stopping &&
+                                      failed_state->started;
+                has_async_output =
+                    runnable && !failed_state->async_outputs.empty();
+              }
+              if (has_async_output) continue;
+              std::unique_lock<std::mutex> wl(park_wake->mutex);
+              park_wake->cv.wait(wl, [&] {
+                return park_wake->stopping ||
+                       aseq !=
+                           park_wake->async_seq.load(std::memory_order_acquire);
+              });
+              if (park_wake->stopping) break;
+            }
+          });
+      {
+        std::unique_lock<std::mutex> rl(ready_mu);
+        EXPECT_TRUE(ready_cv.wait_for(rl, std::chrono::seconds(2),
+                                      [&] { return entered_loop; }));
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      const int iters_while_parked =
+          iterations.load(std::memory_order_relaxed);
+      park_wake->RequestStop();
+      park_drainer.join();
+      EXPECT_EQ(iters_while_parked, 1);
+      EXPECT_TRUE(!failed_state->async_outputs.empty());
+    }
   }
 }
 

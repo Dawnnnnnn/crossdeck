@@ -1123,8 +1123,10 @@ void AndroidMediaCodec::DrainLoop() {
       if (state_) {
         std::lock_guard<std::mutex> codec_lock(state_->mutex);
         async_mode = state_->async_mode;
-        has_async_output = !state_->async_outputs.empty();
-        pending = !state_->failed && !state_->pending.empty();
+        const bool runnable = !state_->failed && !state_->stopping &&
+                              state_->codec != nullptr && state_->started;
+        has_async_output = runnable && !state_->async_outputs.empty();
+        pending = runnable && !state_->pending.empty();
         // Keep polling an HEVC decoder until its first decoded frame arrives so
         // the 2s cold-start output watchdog fires promptly if the driver stalls.
         if (pending && state_->MayReorderPictures() &&
