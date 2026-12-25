@@ -1618,6 +1618,7 @@ final class NativeSession implements AutoCloseable {
     static native boolean nHasAppUpdate(String version, byte[] releaseJson);
     static native String nCheckMobileUpdate(String version, byte[] releaseJson);
     static native String diagnosticReport(String directory, String host, int port, boolean failure);
+    static native byte[] diagnosticLogs();
     private static native long nCreate(NativeSession owner, String host, int port, String identity, String logs, String roots, String trustKey, boolean controllerOnly);
     private static native String nGenerateTrustKey();
     private static native String nTrustInfo(String seed, String deviceId);

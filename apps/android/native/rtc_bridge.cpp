@@ -39,6 +39,7 @@
 #include "port_forward_bridge.h"
 #include <mobile_file_browser.h>
 #include "latest_frame_worker.h"
+#include "diagnostic_log_ring.h"
 #include "video_picture.h"
 #include "video_timing.h"
 #include "runtime/connection_mode_classifier.h"
@@ -48,6 +49,31 @@ using namespace crossdesk;
 using nlohmann::json;
 constexpr size_t kMaxChunkedClipboardBytes = 4 * 1024 * 1024;
 JavaVM* vm = nullptr;
+
+// Immortal process-wide ring buffer so MiniRTC's async logging thread never
+// races with static teardown during process exit.
+android_controller::DiagnosticLogRing& GlobalDiagnosticLogRing() {
+  static auto* ring = new android_controller::DiagnosticLogRing();
+  return *ring;
+}
+
+void OnMiniRtcDiagnosticLog(const MiniRtcLogRecord* record, void* user_data) {
+  if (!record || !user_data) return;
+  static_cast<android_controller::DiagnosticLogRing*>(user_data)->Push(*record);
+}
+
+bool EnsureDiagnosticLoggingConfigured() {
+  static std::mutex mutex;
+  static bool configured = false;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (configured) return true;
+  if (MiniRtcConfigureLogging(MiniRtcLogInfo, OnMiniRtcDiagnosticLog,
+                              &GlobalDiagnosticLogRing()) != 0) {
+    return false;
+  }
+  configured = true;
+  return true;
+}
 
 MiniRtcPeerPtr* CreateControllerPeer(const MiniRtcParams& params, const std::string& url,
                                      bool proxy_remote_session, const char* cache_directory,
@@ -826,6 +852,7 @@ Session* From(jlong handle) { return reinterpret_cast<Session*>(handle); }
 extern "C" JNIEXPORT jint JNI_OnLoad(JavaVM* java_vm, void*) {
   vm = java_vm;
   if (MiniRtcSetAndroidJavaVm(java_vm) != 0) return JNI_ERR;
+  (void)EnsureDiagnosticLoggingConfigured();
   return JNI_VERSION_1_6;
 }
 #define JNI_METHOD(name) Java_cn_crossdesk_mobile_NativeSession_##name
@@ -950,9 +977,9 @@ extern "C" JNIEXPORT jlong JNICALL JNI_METHOD(nCreate)(
         configured_bundle = bundle;
       }
     }
-    // MiniRTC's diagnostic log includes login identities. Keep credentials
-    // solely in Keystore-backed storage; do not persist its session logging.
-    if (MiniRtcConfigureLogging(MiniRtcLogOff, nullptr, nullptr) != 0)
+    // Keep redacted INFO+ diagnostics in a bounded in-memory ring buffer with
+    // zero disk I/O so credentials are never persisted while exports remain actionable.
+    if (!EnsureDiagnosticLoggingConfigured())
       throw std::runtime_error("Unable to configure MiniRTC logging");
     if (controller_only) return reinterpret_cast<jlong>(s.release());
     auto params = Parameters(s.get(), false);
@@ -971,6 +998,16 @@ extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(diagnosticReport)(
   MiniRtcReadDiagnosticReport(String(env, directory).c_str(), String(env, host).c_str(),
                               port, failure, report, sizeof(report));
   return env->NewStringUTF(report);
+}
+extern "C" JNIEXPORT jbyteArray JNICALL JNI_METHOD(diagnosticLogs)(JNIEnv* env, jclass) {
+  const std::string logs = GlobalDiagnosticLogRing().Snapshot();
+  jbyteArray bytes = env->NewByteArray(static_cast<jsize>(logs.size()));
+  if (!bytes) return nullptr;
+  if (!logs.empty()) {
+    env->SetByteArrayRegion(bytes, 0, static_cast<jsize>(logs.size()),
+                            reinterpret_cast<const jbyte*>(logs.data()));
+  }
+  return bytes;
 }
 
 extern "C" JNIEXPORT jstring JNICALL JNI_METHOD(normalizeProxy)(JNIEnv* env, jclass, jstring input, jboolean full) {

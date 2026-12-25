@@ -28,6 +28,7 @@ final class DiagnosticsExporter {
     private static final long MAX_SINGLE_FILE_BYTES = 16L * 1024L * 1024L;
     private static final int MAX_DEPTH = 4;
     private static final int MAX_FILE_COUNT = 256;
+    private static final String CONNECTION_EVENTS_ENTRY = "logs/connection-events.txt";
 
     enum Status {
         OK,
@@ -63,6 +64,12 @@ final class DiagnosticsExporter {
         File diagDir = new File(baseDir, "diagnostics");
         File logDir = new File(baseDir, "logs");
 
+        String diagPath = diagDir.getAbsolutePath();
+        String currentReport = safeDiagnosticReport(diagPath, host, port, false);
+        String failureReport = safeDiagnosticReport(diagPath, host, port, true);
+        byte[] connectionEvents = safeDiagnosticLogs();
+        boolean hasConnectionEvents = connectionEvents != null && connectionEvents.length > 0;
+
         List<EntrySource> files = new ArrayList<>();
         long[] totalBytes = {0L};
         try {
@@ -71,10 +78,15 @@ final class DiagnosticsExporter {
         } catch (TooLargeException error) {
             return Status.TOO_LARGE;
         }
+        if (hasConnectionEvents) {
+            removeEntryByName(files, CONNECTION_EVENTS_ENTRY, totalBytes);
+        }
 
-        byte[] summary = buildSummary(diagDir, appVersion, host, port).getBytes(StandardCharsets.UTF_8);
-        if (summary.length == 0 && files.isEmpty()) return Status.EMPTY;
-        if (totalBytes[0] + summary.length > MAX_TOTAL_BYTES) return Status.TOO_LARGE;
+        byte[] summary = buildSummary(appVersion, host, port, currentReport, failureReport,
+                connectionEvents, files.size()).getBytes(StandardCharsets.UTF_8);
+        if (summary.length == 0 && files.isEmpty() && !hasConnectionEvents) return Status.EMPTY;
+        long extraBytes = summary.length + (hasConnectionEvents ? connectionEvents.length : 0L);
+        if (totalBytes[0] + extraBytes > MAX_TOTAL_BYTES) return Status.TOO_LARGE;
 
         try (OutputStream raw = openOutput(context, destination)) {
             if (raw == null) return Status.FAILED;
@@ -82,6 +94,12 @@ final class DiagnosticsExporter {
                 zip.putNextEntry(new ZipEntry("summary.txt"));
                 zip.write(summary);
                 zip.closeEntry();
+
+                if (hasConnectionEvents) {
+                    zip.putNextEntry(new ZipEntry(CONNECTION_EVENTS_ENTRY));
+                    zip.write(connectionEvents);
+                    zip.closeEntry();
+                }
 
                 byte[] buffer = new byte[16 * 1024];
                 for (EntrySource item : files) {
@@ -163,7 +181,30 @@ final class DiagnosticsExporter {
         }
     }
 
-    private static String buildSummary(File diagDir, String appVersion, String host, int port) {
+    private static void removeEntryByName(List<EntrySource> files, String entryName, long[] totalBytes) {
+        for (int i = files.size() - 1; i >= 0; i--) {
+            EntrySource item = files.get(i);
+            if (entryName.equals(item.entryName)) {
+                long size = Math.max(0L, item.file.length());
+                totalBytes[0] = Math.max(0L, totalBytes[0] - size);
+                files.remove(i);
+            }
+        }
+    }
+
+    private static int countLines(byte[] data) {
+        if (data == null || data.length == 0) return 0;
+        int lines = 0;
+        for (byte b : data) {
+            if (b == '\n') lines++;
+        }
+        if (data[data.length - 1] != '\n') lines++;
+        return lines;
+    }
+
+    private static String buildSummary(String appVersion, String host, int port,
+                                       String currentReport, String failureReport,
+                                       byte[] connectionEvents, int diskFileCount) {
         StringBuilder sb = new StringBuilder();
         SimpleDateFormat iso = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.ROOT);
         iso.setTimeZone(TimeZone.getTimeZone("UTC"));
@@ -174,16 +215,26 @@ final class DiagnosticsExporter {
         sb.append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n');
         sb.append("ABIs: ").append(Arrays.toString(Build.SUPPORTED_ABIS)).append('\n');
         sb.append("Server: ").append(host == null ? "" : host).append(':').append(port).append('\n');
+        sb.append("CollectedFiles: ").append(diskFileCount).append('\n');
+        sb.append("ConnectionEventsLog: ");
+        if (connectionEvents == null) {
+            sb.append("unavailable\n");
+        } else if (connectionEvents.length == 0) {
+            sb.append("empty (0 bytes)\n");
+        } else {
+            sb.append("included (")
+                    .append(countLines(connectionEvents))
+                    .append(" lines, ")
+                    .append(connectionEvents.length)
+                    .append(" bytes) -> ")
+                    .append(CONNECTION_EVENTS_ENTRY)
+                    .append('\n');
+        }
 
-        String diagPath = diagDir.getAbsolutePath();
-        String current = safeDiagnosticReport(diagPath, host, port, false);
-        if (!current.isEmpty()) {
-            sb.append("\n--- Current Diagnostic Report ---\n").append(current).append('\n');
-        }
-        String failure = safeDiagnosticReport(diagPath, host, port, true);
-        if (!failure.isEmpty()) {
-            sb.append("\n--- Last Failure Diagnostic Report ---\n").append(failure).append('\n');
-        }
+        sb.append("\n--- Current Diagnostic Report ---\n");
+        sb.append(currentReport.isEmpty() ? "(unavailable)" : currentReport).append('\n');
+        sb.append("\n--- Last Failure Diagnostic Report ---\n");
+        sb.append(failureReport.isEmpty() ? "(none)" : failureReport).append('\n');
         return sb.toString();
     }
 
@@ -193,6 +244,14 @@ final class DiagnosticsExporter {
             return value == null ? "" : value.trim();
         } catch (UnsatisfiedLinkError | RuntimeException error) {
             return "";
+        }
+    }
+
+    private static byte[] safeDiagnosticLogs() {
+        try {
+            return NativeSession.diagnosticLogs();
+        } catch (UnsatisfiedLinkError | RuntimeException error) {
+            return null;
         }
     }
 

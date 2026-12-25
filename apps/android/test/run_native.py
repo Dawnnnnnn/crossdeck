@@ -34,6 +34,14 @@ with tempfile.TemporaryDirectory(prefix='crossdesk-android-protocol-') as tempor
                     str(ANDROID / 'test/native/audio_output_test.cpp'),
                     '-o', str(audio_test)], check=True)
     subprocess.run([str(audio_test)], check=True, timeout=10)
+    diag_log_test = Path(temporary) / 'diagnostic-log-ring-test'
+    subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror', '-pthread',
+                    '-I' + str(ANDROID / 'native'),
+                    '-I' + str(ROOT / 'deps/submodules/minirtc/src/api'),
+                    str(ANDROID / 'test/native/diagnostic_log_ring_test.cpp'),
+                    '-o', str(diag_log_test)], check=True)
+    subprocess.run([str(diag_log_test)], check=True, timeout=10)
 print('PASS: Android video settings / desktop wire round-trip and native network fields')
 print('PASS: long video latency, invalid clocks, latest-frame rendering and shutdown')
 print('PASS: native AAudio lock-free SPSC ring buffer, gain ramp, fallback and hotplug reconnect')
+print('PASS: Android diagnostic log ring redaction, bounds, UTF-8 truncation and concurrency')
