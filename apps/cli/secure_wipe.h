@@ -14,12 +14,12 @@
 #endif
 #include <windows.h>
 #else
-#include <cstring>
 #include <strings.h>
 #endif
 
 #include <atomic>
 #include <cstddef>
+#include <cstring>
 #include <string>
 
 namespace crossdesk::cli {

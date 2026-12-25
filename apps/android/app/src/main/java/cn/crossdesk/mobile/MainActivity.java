@@ -95,13 +95,14 @@ public final class MainActivity extends Activity implements NativeSession.Listen
     private final java.util.List<Runnable> previewCards=new java.util.ArrayList<>();
     private final Runnable previewChanged=this::renderPreviews;
     private NativeSession session, signaling;
-    private final CrossDeskApplication.NetworkListener networkListener = hasActiveNetwork -> {
+    private final CrossDeskApplication.NetworkListener networkListener = this::onNetworkChanged;
+    private void onNetworkChanged(boolean hasActiveNetwork) {
         if (!foreground || !hasNetworkConsent()) return;
         if (signaling != null && !signaling.isClosed()) signaling.onNetworkChanged(hasActiveNetwork);
         if (session != null && session != signaling && !session.isClosed()) {
             session.onNetworkChanged(hasActiveNetwork);
         }
-    };
+    }
     private void verifySignaling() {
         if ((signaling == null && session == null) || !hasNetworkConsent()) return;
         boolean canResume = foreground && resumed && !isInPictureInPictureMode() &&
