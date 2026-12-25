@@ -1735,7 +1735,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             video.setKeyboardInset(inset > 0 ? inset + extra : 0);
         },new SessionControls.Actions(){
             public void disconnect(){confirmDisconnect();}
-            public void display(){selectDisplay();}
+            public void display(){MainActivity.this.selectDisplay();}
             public void selectDisplay(int displayIndex){switchDisplayTo(displayIndex);}
             public List<String> displayNames(){return buildDisplayLabels();}
             public int selectedDisplayIndex(){return selectedDisplay;}

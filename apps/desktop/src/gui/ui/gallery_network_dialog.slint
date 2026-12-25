@@ -71,7 +71,7 @@ component NetworkRow inherits Rectangle {
                     mode-hover := TouchArea {
                         enabled: !root.heading && ((root.device.local-endpoint != "" && root.device.remote-endpoint != "")
                             || mode-text.preferred-width > mode-text.width);
-                        mouse-cursor: default;
+                        mouse-cursor: MouseCursor.default;
                     }
                 }
                 encryption-badge := Rectangle {

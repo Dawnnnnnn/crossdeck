@@ -107,7 +107,7 @@ export component GalleryMenuButton inherits Rectangle {
             more-touch := TouchArea {
                 y: -2px; height: parent.height + 4px;
                 enabled: root.enabled;
-                mouse-cursor: pointer;
+                mouse-cursor: MouseCursor.pointer;
                 clicked => { trigger-focus.focus(); root.open-menu(); }
             }
         }
@@ -159,7 +159,7 @@ export component GalleryMenuButton inherits Rectangle {
                     }
                     item-touch := TouchArea {
                         enabled: item.enabled || item.disabled-reason != "";
-                        mouse-cursor: item.enabled ? pointer : default;
+                        mouse-cursor: item.enabled ? MouseCursor.pointer : MouseCursor.default;
                         changed has-hover => { if self.has-hover { root.current-index = index; } }
                         clicked => { root.choose(index); }
                     }

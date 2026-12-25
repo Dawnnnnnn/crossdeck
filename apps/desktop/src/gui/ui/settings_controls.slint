@@ -59,7 +59,7 @@ export component SettingsButton inherits FlatSurface {
             horizontal-alignment: root.align-left ? left : center; vertical-alignment: center; overflow: elide;
         }
     }
-    touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
 }
 
 export component SettingsDialog inherits DialogSurface {

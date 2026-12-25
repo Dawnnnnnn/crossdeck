@@ -115,7 +115,7 @@ export component AboutNavigationRow inherits FlatSurface {
         font-size: 11px; vertical-alignment: center; horizontal-alignment: center;
         accessible-role: none;
     }
-    touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
 }
 
 export component AboutPanel inherits SettingsDialog {

@@ -350,7 +350,7 @@ export component CompactComboBox inherits FlatSurface {
         accessible-role: none;
     }
     combo-touch := TouchArea {
-        enabled: root.enabled; mouse-cursor: pointer;
+        enabled: root.enabled; mouse-cursor: MouseCursor.pointer;
         clicked => {
             root.popup-animation-enabled = false;
             root.popup-progress = 0.0;
@@ -426,7 +426,7 @@ export component CompactComboBox inherits FlatSurface {
                     }
                     option-touch := TouchArea {
                         enabled: parent.selectable;
-                        mouse-cursor: self.enabled ? pointer : default;
+                        mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
                         clicked => {
                             if !self.enabled || index < 0 || index >= root.model.length { return; }
                             popup-open-timer.running = false;
@@ -532,7 +532,7 @@ export component CompactButton inherits FlatSurface {
         horizontal-alignment: center;
         vertical-alignment: center;
     }
-    button-touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+    button-touch := TouchArea { enabled: root.enabled; mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
 }
 
 export component PrimaryButton inherits FlatSurface {
@@ -594,7 +594,7 @@ export component SecondaryButton inherits FlatSurface {
 
     touch := TouchArea {
         enabled: root.enabled;
-        mouse-cursor: pointer;
+        mouse-cursor: MouseCursor.pointer;
         clicked => { root.clicked(); }
     }
 }

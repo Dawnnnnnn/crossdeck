@@ -144,7 +144,7 @@ export component MessagePanel inherits SettingsDialog {
                         accessible-label: item.title + " " + (item.read ? MessageStrings.read : MessageStrings.unread);
                         accessible-action-default => { root.open-message(item.id, item.revision); }
                         entry-touch := TouchArea {
-                            mouse-cursor: pointer;
+                            mouse-cursor: MouseCursor.pointer;
                             clicked => { root.open-message(item.id, item.revision); }
                         }
                     }

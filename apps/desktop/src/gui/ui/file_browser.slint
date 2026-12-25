@@ -20,7 +20,7 @@ export struct BrowserTask {
 }
 
 component BrowserButton inherits WorkbenchButton {
-    mouse-cursor: default;
+    mouse-cursor: MouseCursor.default;
 }
 
 component BrowserScrollView inherits Rectangle {
@@ -98,7 +98,7 @@ component BrowserCheckBox inherits Rectangle {
             reject
         }
         touch := TouchArea {
-            enabled: root.enabled; mouse-cursor: default;
+            enabled: root.enabled; mouse-cursor: MouseCursor.default;
             pointer-event(event) => {
                 if event.kind == PointerEventKind.down { root.keyboard-focus = false; }
             }
@@ -156,7 +156,7 @@ component BrowserSortHeader inherits FlatSurface {
             reject
         }
         touch := TouchArea {
-            enabled: root.enabled; mouse-cursor: default;
+            enabled: root.enabled; mouse-cursor: MouseCursor.default;
             pointer-event(event) => { if event.kind == PointerEventKind.down { root.keyboard-focus = false; } }
             clicked => { focus.focus(); root.keyboard-focus = false; root.clicked(); }
         }

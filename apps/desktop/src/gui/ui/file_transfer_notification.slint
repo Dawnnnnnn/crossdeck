@@ -34,7 +34,7 @@ export component FileTransferNotification inherits Window {
         outline-color: UiSurface.edge;
         if root.can-open: TouchArea {
             width: parent.width; height: parent.height;
-            mouse-cursor: pointer;
+            mouse-cursor: MouseCursor.pointer;
             clicked => { root.open-requested(); }
         }
         Text {

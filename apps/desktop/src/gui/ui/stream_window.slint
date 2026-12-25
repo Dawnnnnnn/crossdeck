@@ -398,7 +398,7 @@ component ControlBarButton inherits Rectangle {
     }
 
     touch := TouchArea {
-        mouse-cursor: root.action-enabled && root.hand-cursor-supported ? pointer : default;
+        mouse-cursor: root.action-enabled && root.hand-cursor-supported ? MouseCursor.pointer : MouseCursor.default;
         scroll-event(event) => { accept }
         pointer-event(event) => {
             root.pointer-input(event.button, event.kind, self.mouse-x, self.mouse-y);
@@ -556,7 +556,7 @@ component VideoSettingRow inherits StreamSettingRow {
                 font-weight: root.selected == index ? 600 : 400;
                 font-size: ImGuiFontStyle.body; horizontal-alignment: center; vertical-alignment: center; }
             option-touch := TouchArea {
-                mouse-cursor: root.enabled ? pointer : default;
+                mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
                 clicked => { if root.enabled { root.choose(index); } }
                 scroll-event(event) => { accept }
             }
@@ -605,7 +605,7 @@ component QualityPresetCard inherits FlatSurface {
     }
     card-touch := TouchArea {
         enabled: root.enabled;
-        mouse-cursor: pointer;
+        mouse-cursor: MouseCursor.pointer;
         clicked => { root.clicked(); }
         scroll-event(event) => { accept }
     }
@@ -633,7 +633,7 @@ component CollapsibleSectionHeader inherits Rectangle {
         vertical-alignment: center; overflow: elide;
     }
     hdr-touch := TouchArea {
-        mouse-cursor: pointer;
+        mouse-cursor: MouseCursor.pointer;
         clicked => { root.expanded = !root.expanded; }
         scroll-event(event) => { accept }
     }
@@ -679,7 +679,7 @@ component MoreMenuRow inherits Rectangle {
     }
     row-touch := TouchArea {
         enabled: root.enabled;
-        mouse-cursor: self.enabled ? pointer : default;
+        mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
         clicked => { root.clicked(); }
         scroll-event(event) => { accept }
     }
@@ -714,7 +714,7 @@ component StatsRouteButton inherits FlatSurface {
         overflow: elide;
     }
     touch := TouchArea {
-        mouse-cursor: pointer;
+        mouse-cursor: MouseCursor.pointer;
         clicked => { root.clicked(); }
         scroll-event(event) => { accept }
     }
@@ -1079,7 +1079,7 @@ component DisplayTabs inherits Rectangle {
                         animate opacity { duration: 120ms; enabled: !root.high-contrast; }
                     }
                     open-touch := TouchArea {
-                        mouse-cursor: root.can-open ? pointer : default;
+                        mouse-cursor: root.can-open ? MouseCursor.pointer : MouseCursor.default;
                         changed has-hover => {
                             if self.has-hover {
                                 root.hovered-open = index;
@@ -1109,7 +1109,7 @@ component DisplayTabs inherits Rectangle {
             horizontal-alignment: center; vertical-alignment: center;
         }
         enter := TouchArea {
-            mouse-cursor: pointer;
+            mouse-cursor: MouseCursor.pointer;
             changed has-hover => {
                 root.fullscreen-hovered = self.has-hover;
                 if self.has-hover {
@@ -1350,7 +1350,7 @@ component DisplayFullscreenExit inherits Rectangle {
     }
     touch := TouchArea {
         private property <bool> exit-on-release;
-        mouse-cursor: pointer;
+        mouse-cursor: MouseCursor.pointer;
         pointer-event(event) => {
             if event.kind == PointerEventKind.down { self.exit-on-release = root.introductory || root.revealed; }
         }
@@ -1409,7 +1409,7 @@ component ExtBarChip inherits Rectangle {
     }
 
     chip-touch := TouchArea {
-        mouse-cursor: pointer;
+        mouse-cursor: MouseCursor.pointer;
         clicked => { root.clicked(); }
         scroll-event(event) => { accept }
     }
@@ -1484,7 +1484,7 @@ component ExtendedDisplayTopBar inherits Rectangle {
         y: 0px;
         width: parent.width;
         height: 12px;
-        mouse-cursor: default;
+        mouse-cursor: MouseCursor.default;
         clicked => { root.revealed = true; }
         scroll-event(event) => { accept }
     }
@@ -1500,7 +1500,7 @@ component ExtendedDisplayTopBar inherits Rectangle {
         animate y { duration: 160ms; easing: ease-out; }
 
         bar-touch := TouchArea {
-            mouse-cursor: default;
+            mouse-cursor: MouseCursor.default;
             scroll-event(event) => { accept }
         }
 
@@ -2108,7 +2108,7 @@ export component DisplayWindow inherits Window {
                     border-radius: root.micro-size / 2;
                 }
                 TouchArea {
-                    mouse-cursor: default;
+                    mouse-cursor: MouseCursor.default;
                     scroll-event(event) => { accept }
                 }
                 micro-logo := ControlBarButton {
@@ -3863,7 +3863,7 @@ export component StreamWindow inherits Window {
                 TouchArea {
                     x: root.control-surface-x - control.x;
                     width: root.control-surface-width;
-                    mouse-cursor: default;
+                    mouse-cursor: MouseCursor.default;
                     clicked => { root.close-control-menus(); }
                     scroll-event(event) => { accept }
                 }
@@ -4168,7 +4168,7 @@ export component StreamWindow inherits Window {
                 opacity: root.control-content-progress;
                 z: 10;
                 TouchArea {
-                    mouse-cursor: default;
+                    mouse-cursor: MouseCursor.default;
                     clicked => { root.close-control-menus(); }
                     scroll-event(event) => { accept }
                 }
@@ -4594,7 +4594,7 @@ export component StreamWindow inherits Window {
                             }
                             mode-hover := TouchArea {
                                 enabled: index == 4 && root.stats-local-endpoint != "" && root.stats-remote-endpoint != "";
-                                mouse-cursor: default;
+                                mouse-cursor: MouseCursor.default;
                             }
                             if index == 5 && root.stats-encryption-enabled: Text {
                                 x: parent.width - parent.badge-padding - 10px; y: 2px;
@@ -4659,7 +4659,7 @@ export component StreamWindow inherits Window {
             if root.control-menu-open: Rectangle {
                 width: parent.width; height: parent.height; z: 9;
                 TouchArea {
-                    mouse-cursor: default;
+                    mouse-cursor: MouseCursor.default;
                     pointer-event(event) => {
                         if event.kind == PointerEventKind.up { root.close-control-menus(); }
                     }
@@ -4679,7 +4679,7 @@ export component StreamWindow inherits Window {
                         }
                         return reject;
                     }
-                    TouchArea { mouse-cursor: default; scroll-event(event) => { accept } }
+                    TouchArea { mouse-cursor: MouseCursor.default; scroll-event(event) => { accept } }
                     disconnect-header := Rectangle {
                         x: root.disconnect-padding; y: root.disconnect-padding;
                         width: parent.width - 2 * root.disconnect-padding;
@@ -4758,7 +4758,7 @@ export component StreamWindow inherits Window {
             if root.shortcut-menu-open: StreamControlSurface {
                 x: root.shortcut-menu-x; y: root.shortcut-menu-y;
                 width: root.shortcut-menu-width; height: root.shortcut-menu-height; z: 11;
-                TouchArea { mouse-cursor: default; scroll-event(event) => { accept } }
+                TouchArea { mouse-cursor: MouseCursor.default; scroll-event(event) => { accept } }
                 VerticalLayout {
                     padding: 8px; spacing: 1px;
                     for shortcut in root.shortcuts: row := Rectangle {
@@ -4784,7 +4784,7 @@ export component StreamWindow inherits Window {
                             font-size: ImGuiFontStyle.base; vertical-alignment: center;
                         }
                         touch := TouchArea {
-                            mouse-cursor: row.available ? MouseCursor.pointer : default;
+                            mouse-cursor: row.available ? MouseCursor.pointer : MouseCursor.default;
                             scroll-event(event) => { accept }
                             clicked => { row.choose(); }
                         }
@@ -4820,7 +4820,7 @@ export component StreamWindow inherits Window {
                 x: root.audio-menu-x; y: root.audio-menu-y;
                 width: root.audio-menu-width; height: root.audio-menu-height;
                 z: 11;
-                TouchArea { mouse-cursor: default; scroll-event(event) => { accept } }
+                TouchArea { mouse-cursor: MouseCursor.default; scroll-event(event) => { accept } }
                 VerticalLayout {
                     padding: 10px;
                     spacing: 6px;
@@ -4876,7 +4876,7 @@ export component StreamWindow inherits Window {
                         accessible-action-default => { if !root.view-only { root.toggle-host-audio(); } }
                         host-audio-touch := TouchArea {
                             enabled: !root.view-only;
-                            mouse-cursor: !root.view-only ? MouseCursor.pointer : default;
+                            mouse-cursor: !root.view-only ? MouseCursor.pointer : MouseCursor.default;
                             scroll-event(event) => { accept }
                             clicked => { if !root.view-only { root.toggle-host-audio(); } }
                         }
@@ -4918,7 +4918,7 @@ export component StreamWindow inherits Window {
                 x: root.display-menu-x; y: root.display-menu-y;
                 width: root.display-menu-width; height: root.display-menu-height;
                 z: 11;
-                TouchArea { mouse-cursor: default; scroll-event(event) => { accept } }
+                TouchArea { mouse-cursor: MouseCursor.default; scroll-event(event) => { accept } }
                 display-menu-content := VerticalLayout {
                     x: 8px; y: 8px;
                     width: parent.width - 16px;
@@ -4948,7 +4948,7 @@ export component StreamWindow inherits Window {
                         }
                         disp-touch := TouchArea {
                             x: 0px; width: root.display-windows-supported && root.displays.length > 1 ? parent.width - 28px : parent.width;
-                            mouse-cursor: pointer;
+                            mouse-cursor: MouseCursor.pointer;
                             clicked => {
                                 root.display-menu-open = false;
                                 root.switch-display(idx);
@@ -4987,7 +4987,7 @@ export component StreamWindow inherits Window {
                 x: root.more-menu-x; y: root.more-menu-y;
                 width: root.more-menu-width; height: root.more-menu-height;
                 z: 11;
-                TouchArea { mouse-cursor: default; scroll-event(event) => { accept } }
+                TouchArea { mouse-cursor: MouseCursor.default; scroll-event(event) => { accept } }
                 more-menu-content := VerticalLayout {
                     x: 8px; y: 8px;
                     width: parent.width - 16px;
@@ -5087,7 +5087,7 @@ export component StreamWindow inherits Window {
                 width: root.video-menu-width; height: root.video-menu-height;
                 z: 11;
                 TouchArea {
-                    mouse-cursor: default;
+                    mouse-cursor: MouseCursor.default;
                     scroll-event(event) => { accept }
                 }
                 // Top 3-Tab Segmented Switcher
@@ -5113,7 +5113,7 @@ export component StreamWindow inherits Window {
                                 overflow: elide;
                             }
                             tab-touch := TouchArea {
-                                mouse-cursor: pointer;
+                                mouse-cursor: MouseCursor.pointer;
                                 clicked => { root.settings-active-tab = t-idx; }
                                 scroll-event(event) => { accept }
                             }
@@ -5696,7 +5696,7 @@ export component StreamWindow inherits Window {
                 outline-color: UiTheme.pick(#f59e0b, #b45309);
                 border-radius: UiRadius.surface;
                 z: 16;
-                TouchArea { mouse-cursor: default; scroll-event(event) => { accept } }
+                TouchArea { mouse-cursor: MouseCursor.default; scroll-event(event) => { accept } }
                 stutter-layout := VerticalLayout {
                     x: 12px; y: 8px; width: parent.width - 24px; spacing: 6px;
                     HorizontalLayout {
@@ -5916,7 +5916,7 @@ export component StreamWindow inherits Window {
                 outline-color: UiSurface.edge;
                 z: 12;
                 TouchArea {
-                    mouse-cursor: default;
+                    mouse-cursor: MouseCursor.default;
                     scroll-event(event) => { accept }
                 }
                 ext-status-layout := VerticalLayout {
@@ -6015,7 +6015,7 @@ export component StreamWindow inherits Window {
                 outline-color: UiSurface.edge;
                 z: 11;
                 TouchArea {
-                    mouse-cursor: default;
+                    mouse-cursor: MouseCursor.default;
                     scroll-event(event) => { accept }
                 }
                 remote-app-status-layout := VerticalLayout {
@@ -6095,7 +6095,7 @@ export component StreamWindow inherits Window {
                 background: UiTheme.scrim(#0c162c52);
                 z: 13;
                 TouchArea {
-                    mouse-cursor: default;
+                    mouse-cursor: MouseCursor.default;
                     clicked => {
                         if root.remote-app-picker-open && !root.unlock-dialog-visible && !root.remote-update-visible && !root.mapping-open {
                             root.remote-app-picker-open = false;
@@ -6114,7 +6114,7 @@ export component StreamWindow inherits Window {
                 border-radius: UiRadius.surface;
                 outline-color: UiSurface.edge;
                 TouchArea {
-                    mouse-cursor: default;
+                    mouse-cursor: MouseCursor.default;
                     scroll-event(event) => { accept }
                 }
                 VerticalLayout {
@@ -6628,7 +6628,7 @@ export component StreamWindow inherits Window {
                 border-radius: UiRadius.surface;
                 z: 14;
                 TouchArea {
-                    mouse-cursor: default;
+                    mouse-cursor: MouseCursor.default;
                     scroll-event(event) => { accept }
                 }
                 remote-update-title := Text {
@@ -6685,7 +6685,7 @@ export component StreamWindow inherits Window {
                 border-radius: UiRadius.surface;
                 z: 15;
                 TouchArea {
-                    mouse-cursor: default;
+                    mouse-cursor: MouseCursor.default;
                     scroll-event(event) => { accept }
                 }
                 remote-update-confirm-title-text := Text {
@@ -6743,7 +6743,7 @@ export component StreamWindow inherits Window {
                 border-radius: UiRadius.surface;
                 z: 13;
                 TouchArea {
-                    mouse-cursor: default;
+                    mouse-cursor: MouseCursor.default;
                     scroll-event(event) => { accept }
                 }
                 toast-layout := VerticalLayout {
@@ -6801,7 +6801,7 @@ export component StreamWindow inherits Window {
                 background: UiTheme.surface; outline-color: UiSurface.edge; border-radius: UiRadius.surface; z: 7;
                 // Header/padding and drags leaving the panel belong to local UI.
                 TouchArea {
-                    mouse-cursor: default;
+                    mouse-cursor: MouseCursor.default;
                     scroll-event(event) => { accept }
                 }
                 Text { x: 12px; y: 8px; text: StreamStrings.file-transfer; color: UiTheme.primary-text(#2d3138); font-weight: 600; }
@@ -6851,7 +6851,7 @@ export component StreamWindow inherits Window {
             width: parent.width;
             height: parent.height;
             z: 201;
-            mouse-cursor: none;
+            mouse-cursor: MouseCursor.none;
             // Motion comes from the native device. Only edges and wheel use
             // this surface, including when the confined pointer crosses the toolbar.
             pointer-event(event) => {

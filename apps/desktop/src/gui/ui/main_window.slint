@@ -2021,7 +2021,7 @@ export component MainWindow inherits Window {
                 accessible-role: none;
             }
             TouchArea {
-                mouse-cursor: pointer;
+                mouse-cursor: MouseCursor.pointer;
                 clicked => { root.gallery-action("release", ""); root.menu-open = !root.menu-open; }
             }
         }
@@ -2185,7 +2185,7 @@ export component MainWindow inherits Window {
                         animate background, outline-color { duration: 120ms; }
                         lan-port-hover := TouchArea {
                             enabled: root.lan-mode && !root.lan-password-pending;
-                            mouse-cursor: text;
+                            mouse-cursor: MouseCursor.text;
                             FocusScope {
                                 width: parent.width; height: parent.height;
                                 key-pressed(event) => {
@@ -2374,7 +2374,7 @@ export component MainWindow inherits Window {
                         width: min(view-label.preferred-width + view-switch.width + 14px, parent.width * 0.7);
                         height: parent.height; quiet: true;
                         enabled: !root.connection-pending && !root.lan-connecting;
-                        mouse-cursor: default;
+                        mouse-cursor: MouseCursor.default;
                         hover-background: transparent;
                         pressed-background: UiTheme.pick(#e8e8e8, ButtonStyle.pressed);
                         text-color: UiTheme.pick(#626262, WorkbenchStyle.muted-text);
@@ -2731,7 +2731,7 @@ export component MainWindow inherits Window {
                             width: connection-card.content-width;
                             height: root.recent-card-height;
                             // The gap between the buttons must not activate the card.
-                            mouse-cursor: connection.incoming || self.over-actions ? default : pointer;
+                            mouse-cursor: connection.incoming || self.over-actions ? MouseCursor.default : MouseCursor.pointer;
                             clicked => { if !self.over-actions { connection-card.connect(); } }
                             private property <bool> over-menu: self.mouse-x >= card-menu.x - 4px
                                 && self.mouse-y <= card-menu.y + card-menu.height + 4px;
@@ -3302,7 +3302,7 @@ export component MainWindow inherits Window {
                     accessible-role: none;
                 }
                 settings-touch := TouchArea {
-                    mouse-cursor: pointer;
+                    mouse-cursor: MouseCursor.pointer;
                     clicked => { root.menu-open = false; root.settings-open = true; }
                 }
             }
@@ -3347,7 +3347,7 @@ export component MainWindow inherits Window {
                     }
                 }
                 messages-touch := TouchArea {
-                    mouse-cursor: pointer;
+                    mouse-cursor: MouseCursor.pointer;
                     clicked => {
                         root.menu-open = false;
                         root.messages-open = true;
@@ -3382,7 +3382,7 @@ export component MainWindow inherits Window {
                     accessible-role: none;
                 }
                 about-touch := TouchArea {
-                    mouse-cursor: pointer;
+                    mouse-cursor: MouseCursor.pointer;
                     clicked => { root.menu-open = false; root.about-open = true; }
                 }
             }
@@ -3410,7 +3410,7 @@ export component MainWindow inherits Window {
                     accessible-role: none;
                 }
                 feedback-touch := TouchArea {
-                    mouse-cursor: pointer;
+                    mouse-cursor: MouseCursor.pointer;
                     clicked => { root.menu-open = false; root.feedback-open = true; }
                 }
             }
@@ -4381,7 +4381,7 @@ export component MainWindow inherits Window {
                             vertical-alignment: center; overflow: elide;
                         }
                         nav-touch := TouchArea {
-                            mouse-cursor: pointer;
+                            mouse-cursor: MouseCursor.pointer;
                             clicked => { root.settings-tab = index; focus-sink.focus(); }
                         }
                     }
@@ -4748,7 +4748,7 @@ export component MainWindow inherits Window {
                                                     overflow: elide;
                                                 }
                                                 sc-touch := TouchArea {
-                                                    mouse-cursor: pointer;
+                                                    mouse-cursor: MouseCursor.pointer;
                                                     clicked => {
                                                         root.shortcut-feedback-error = "";
                                                         root.recording-shortcut-id = shortcut-row.is-recording ? "" : entry.action-id;
@@ -5523,7 +5523,7 @@ export component MainWindow inherits Window {
                                         vertical-alignment: center;
                                     }
                                     version-touch := TouchArea {
-                                        mouse-cursor: pointer;
+                                        mouse-cursor: MouseCursor.pointer;
                                         clicked => { root.about-open = false; root.update-open = true; }
                                     }
                                 }
@@ -5674,7 +5674,7 @@ export component MainWindow inherits Window {
                                 font-size: 13px;
                                 vertical-alignment: center;
                             }
-                            website-touch := TouchArea { mouse-cursor: pointer; clicked => { root.open-website(); } }
+                            website-touch := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.open-website(); } }
                         }
                     }
                 }

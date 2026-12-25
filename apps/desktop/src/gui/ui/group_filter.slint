@@ -163,7 +163,7 @@ export component GroupFilter inherits FlatSurface {
         key-pressed(event) => { return root.handle-key(event); }
         trigger-touch := TouchArea {
             enabled: root.enabled;
-            mouse-cursor: pointer;
+            mouse-cursor: MouseCursor.pointer;
             clicked => { root.open-menu(); }
         }
     }
@@ -228,7 +228,7 @@ export component GroupFilter inherits FlatSurface {
                                 accessible-role: none;
                             }
                             option-touch := TouchArea {
-                                mouse-cursor: pointer;
+                                mouse-cursor: MouseCursor.pointer;
                                 clicked => { root.choose(index); popup.close(); }
                             }
                             if self.renamable: IconButton {

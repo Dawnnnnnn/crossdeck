@@ -77,7 +77,7 @@ export component WorkbenchButton inherits FlatSurface {
     in property <bool> soft: false;
     in property <bool> quiet: false;
     in property <bool> enabled: true;
-    in property <MouseCursor> mouse-cursor: pointer;
+    in property <MouseCursor> mouse-cursor: MouseCursor.pointer;
     out property <bool> has-focus: button-focus.has-focus;
     private property <bool> keyboard-focus: false;
     private property <bool> show-focus: button-focus.has-focus && root.keyboard-focus;
