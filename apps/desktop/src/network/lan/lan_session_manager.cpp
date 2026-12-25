@@ -1,5 +1,6 @@
 #include "lan_session_manager.h"
 
+#include <bounded_json.h>
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
 
@@ -514,6 +515,17 @@ void SessionManager::Prepare(const SessionPtr& s) {
        })});
 }
 void SessionManager::Message(const SessionPtr& s, const std::string& text) {
+  constexpr size_t kMaxPreAuthSignalBytes = 4096;
+  constexpr size_t kMaxSignalJsonDepth = 32;
+  if (s->incoming && s->phase <= Session::AwaitAuth &&
+      text.size() > kMaxPreAuthSignalBytes) {
+    Fail(s, "InvalidSignal");
+    return;
+  }
+  if (!WithinJsonDepth(text, kMaxSignalJsonDepth)) {
+    Fail(s, "InvalidSignal");
+    return;
+  }
   auto j = Json::parse(text);
   Check(j.is_object() && j.at("version").is_number_integer() &&
         j.at("version") == 2 && j.at("type").is_string() &&

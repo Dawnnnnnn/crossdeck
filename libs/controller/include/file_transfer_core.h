@@ -34,8 +34,11 @@ inline constexpr size_t kLegacyWindow = 1024 * 1024;
 inline constexpr size_t kLargeWindow = 6 * 1024 * 1024;
 inline constexpr uint64_t kMaxReceiveFileSize = 64ULL * 1024 * 1024 * 1024;
 inline constexpr uint64_t kMaxReceiveReorderAhead = 16ULL * 1024 * 1024;
+inline constexpr uint64_t kDefaultMinFreeDiskBytes = 1ULL * 1024 * 1024 * 1024;  // 1 GiB
+inline constexpr unsigned kDefaultMinFreeDiskPercent = 5;  // 5%
 inline constexpr auto kDesktopTimeout = std::chrono::seconds(90);
 inline constexpr char kIncomingLimitFailure[] = "incoming_limit";
+inline constexpr char kInsufficientDiskSpaceFailure[] = "insufficient_disk_space";
 
 // UI, RTC peers and platform permissions stay in the adapters. Only mobile
 // adapters transfer ownership of disposable picker copies to this engine.
@@ -45,6 +48,12 @@ struct Options {
   size_t max_incoming = 0;
   // Both endpoints must opt in. Some adapters have small callback queues.
   bool large_window = false;
+  // Minimum free disk space to retain after admitting a new incoming file.
+  // Effective floor is min(min_free_disk_bytes, capacity * min_free_disk_percent / 100)
+  // when both are nonzero (retaining >= 1 GiB on >= 20 GiB volumes and >= 5% on
+  // smaller volumes). Set both to 0 to disable.
+  uint64_t min_free_disk_bytes = kDefaultMinFreeDiskBytes;
+  unsigned min_free_disk_percent = kDefaultMinFreeDiskPercent;
 };
 
 enum class Status { Idle, Sending, Completed, Failed, Cancelled };
@@ -96,6 +105,28 @@ class Session {
   ~Session() { Clear(); }
 
   static bool IsSafeName(const std::string& name) { return SafeName(name) == name; }
+  static bool IsDosDeviceName(const std::string& name) {
+    auto base = name.substr(0, name.find('.'));
+    while (!base.empty() && base.back() == ' ') base.pop_back();
+    for (char& ch : base) {
+      if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+    }
+    if (base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" ||
+        base == "CONIN$" || base == "CONOUT$")
+      return true;
+    if (base.compare(0, 3, "COM") != 0 && base.compare(0, 3, "LPT") != 0)
+      return false;
+    const auto digit = base.substr(3);
+    // Windows also recognizes superscript 1, 2 and 3, encoded here in UTF-8.
+    return (digit.size() == 1 && digit[0] >= '1' && digit[0] <= '9') ||
+           digit == "\xC2\xB9" || digit == "\xC2\xB2" || digit == "\xC2\xB3";
+  }
+  using DiskSpaceProvider = std::function<std::optional<std::filesystem::space_info>(
+      const std::filesystem::path&)>;
+  void SetDiskSpaceProvider(DiskSpaceProvider provider) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    disk_space_provider_ = std::move(provider);
+  }
 
   static uint32_t NextFileId() {
     static std::atomic<uint32_t> next{1};
@@ -314,15 +345,32 @@ class Session {
     if (send_) send_(kFileStream, packet.data(), packet.size());
     return true;
   }
-  void CancelReceive(uint32_t id) {
-    uint64_t total = 0;
+  void CancelReceive(uint32_t id, Clock::time_point now = Clock::now()) {
+    if (!id) return;
+    std::optional<FileTransferAck> ack;
     {
-      std::lock_guard lock(mutex_);
-      const auto found = incoming_.find(id);
-      if (found != incoming_.end()) total = found->second.total;
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (closed_) return;
+      const auto it = incoming_.find(id);
+      const uint64_t total = it != incoming_.end() ? it->second.total : 0;
+      cancelled_incoming_[id] = now;
+      const auto pending = destinations_.find(id);
+      if (pending != destinations_.end()) {
+        if (!pending->second.transfer.empty())
+          Notify(id, pending->second.name, -1, false, "");
+        if (it == incoming_.end() && receive_progress_)
+          receive_progress_({id, {}, total, 0, ReceiveStatus::Cancelled});
+        destinations_.erase(pending);
+      }
+      if (it != incoming_.end()) {
+        NotifyReceive(id, it->second, ReceiveStatus::Cancelled);
+        Notify(it->first, it->second.name, -1, false, "");
+        Remove(it->second);
+        incoming_.erase(it);
+      }
+      ack = FileTransferAck{kFileAckMagic, id, 0, total, 2};
     }
-    const auto packet = EncodeFileCancel(id, total);
-    Receive(packet.data(), packet.size());
+    if (ack) SendAck(*ack, now + timeout_);
   }
   // A cancelled connection cannot be restarted by a late data callback.
   void Cancel() {
@@ -461,6 +509,8 @@ class Session {
       std::error_code ec;
       std::filesystem::create_directories(file.directory, ec);
       if (ec || (directory_.empty() && options_.receive_subdirectory)) return reject("destination");
+      if (!HasSufficientDiskSpaceLocked(file.directory, file.total))
+        return reject(kInsufficientDiskSpaceFailure);
       // Reserve a unique staging directory even when two peers use the same ID.
       static std::atomic<uint64_t> serial{0};
       for (int attempt = 0; attempt < 100; ++attempt) {
@@ -632,21 +682,38 @@ class Session {
       return "received_file";
     return name;
   }
-  static bool IsDosDeviceName(const std::string& name) {
-    auto base = name.substr(0, name.find('.'));
-    while (!base.empty() && base.back() == ' ') base.pop_back();
-    for (char& ch : base) {
-      if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+  bool HasSufficientDiskSpaceLocked(const std::filesystem::path& directory,
+                                    uint64_t incoming_size) const {
+    if (!options_.min_free_disk_bytes && !options_.min_free_disk_percent) return true;
+    std::optional<std::filesystem::space_info> space;
+    if (disk_space_provider_) {
+      space = disk_space_provider_(directory);
+    } else {
+      std::error_code ec;
+      const auto queried = std::filesystem::space(directory, ec);
+      if (!ec && queried.available != static_cast<std::uintmax_t>(-1)) space = queried;
     }
-    if (base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" ||
-        base == "CONIN$" || base == "CONOUT$")
-      return true;
-    if (base.compare(0, 3, "COM") != 0 && base.compare(0, 3, "LPT") != 0)
-      return false;
-    const auto digit = base.substr(3);
-    // Windows also recognizes superscript 1, 2 and 3, encoded here in UTF-8.
-    return (digit.size() == 1 && digit[0] >= '1' && digit[0] <= '9') ||
-           digit == "\xC2\xB9" || digit == "\xC2\xB2" || digit == "\xC2\xB3";
+    if (!space) return true;
+    uint64_t reserve = options_.min_free_disk_bytes;
+    if (options_.min_free_disk_percent > 0 &&
+        space->capacity != static_cast<std::uintmax_t>(-1) && space->capacity > 0) {
+      const uint64_t pct = (static_cast<uint64_t>(space->capacity) / 100ULL) *
+                           static_cast<uint64_t>(options_.min_free_disk_percent);
+      reserve = reserve ? (std::min)(reserve, pct) : pct;
+    }
+    uint64_t inflight_remaining = 0;
+    for (const auto& [_, active] : incoming_) {
+      if (active.total > active.received) {
+        const uint64_t rem = active.total - active.received;
+        inflight_remaining = inflight_remaining > UINT64_MAX - rem ? UINT64_MAX : inflight_remaining + rem;
+      }
+    }
+    const uint64_t available = static_cast<uint64_t>(space->available);
+    if (available < reserve) return false;
+    const uint64_t usable = available - reserve;
+    if (incoming_size > usable) return false;
+    if (inflight_remaining > usable - incoming_size) return false;
+    return true;
   }
   static void Remove(Incoming& file) {
     if (file.output.is_open()) file.output.close();
@@ -723,6 +790,7 @@ class Session {
   std::map<uint32_t, Reservation> destinations_;
   std::map<uint32_t, PendingAck> pending_acks_;
   std::map<uint32_t, Clock::time_point> cancelled_incoming_;
+  DiskSpaceProvider disk_space_provider_;
 };
 
 }  // namespace crossdesk::file_transfer

@@ -29,6 +29,8 @@ FileTransferManager::FileTransferManager(GuiRuntime& owner)
           return false;
         },
         [this](const auto& remote, uint32_t id, const auto& directory) {
+          // Controller sessions must only reserve files through grant-verified named reservations.
+          if (owner_.FindRemoteSession(remote)) return false;
           return ReserveFile(remote, id, directory, {});
         },
         [this](const auto& remote, uint32_t id) {
@@ -152,17 +154,55 @@ std::filesystem::path FileTransferManager::ResolveReceiveDirectory(
   return default_directory;
 }
 
+bool FileTransferManager::IsControllerReceiveAuthorized(const std::string& remote, uint32_t file_id) {
+  if (!file_id) return false;
+  std::lock_guard lock(authorized_receives_mutex_);
+  return authorized_controller_receives_.count({remote, file_id}) != 0;
+}
+
+void FileTransferManager::AuthorizeControllerReceive(const std::string& remote, uint32_t file_id) {
+  if (!file_id) return;
+  std::lock_guard lock(authorized_receives_mutex_);
+  if (authorized_controller_receives_.size() < 8192)
+    authorized_controller_receives_.emplace(remote, file_id);
+}
+
+void FileTransferManager::RevokeControllerReceive(const std::string& remote, uint32_t file_id) {
+  if (!file_id) return;
+  std::lock_guard lock(authorized_receives_mutex_);
+  authorized_controller_receives_.erase({remote, file_id});
+}
+
+void FileTransferManager::ClearControllerReceives(const std::string& remote) {
+  std::lock_guard lock(authorized_receives_mutex_);
+  if (remote.empty()) {
+    authorized_controller_receives_.clear();
+  } else {
+    std::erase_if(authorized_controller_receives_,
+                  [&](const auto& entry) { return entry.first == remote; });
+  }
+}
+
 bool FileTransferManager::ReserveFile(const std::string& remote, uint32_t id,
                                       const std::filesystem::path& directory, const std::string& name) {
-  if (!BrowserConnected(remote)) return false;
+  if (!BrowserConnected(remote) || !id) return false;
+  const auto props = owner_.FindRemoteSession(remote);
+  if (props && name.empty()) return false;
   std::shared_ptr<PeerEventHandler> events;
   { std::lock_guard lock(browser_mutex_); events = browser_peers_[remote]; }
-  const auto receiver = ReceiverFor(events.get(), remote);
-  return receiver && receiver->ReserveDirectory(id, directory, name);
+  const auto receiver = ReceiverFor(events.get(), remote, nullptr, nullptr, id, true);
+  if (!receiver) return false;
+  if (props) AuthorizeControllerReceive(remote, id);
+  if (!receiver->ReserveDirectory(id, directory, name)) {
+    if (props) RevokeControllerReceive(remote, id);
+    return false;
+  }
+  return true;
 }
 
 void FileTransferManager::Shutdown() {
   browser_.Stop();
+  ClearControllerReceives();
   std::vector<std::future<void>> workers;
   {
     std::lock_guard lock(workers_mutex_);
@@ -197,6 +237,8 @@ bool FileTransferManager::ProcessSelectedFile(const std::string& path,
     const std::shared_ptr<RemoteSession>& props, const std::string& file_label,
     const std::string& remote_id, uint32_t file_id, const std::string& transfer_id,
     bool requested_by_peer) {
+  // Never allow a controlled host to initiate reads from a controller session.
+  if (props && requested_by_peer) return false;
   if (path.empty() || stopping_ || (props && (props->closing_ || props->view_only_))) return false;
   const auto file_path = PathFromUtf8(path);
   std::error_code ec;
@@ -507,12 +549,13 @@ void FileTransferManager::UpdateReceiveProgress(
     info.rate_bps = 0;
     receive_rate_samples_.erase(info.file_id);
     notifications.erase(found);
+    RevokeControllerReceive(remote_id, progress.id);
   }
 }
 
 std::shared_ptr<FileReceiver> FileTransferManager::ReceiverFor(
     PeerEventHandler* handler, const std::string& remote, std::filesystem::path* directory,
-    std::shared_ptr<PeerEventHandler>* out_events) {
+    std::shared_ptr<PeerEventHandler>* out_events, uint32_t file_id, bool for_reservation) {
   const auto props = owner_.FindRemoteSession(remote);
   MiniRtcPeerPtr* peer;
   std::shared_ptr<PeerEventHandler> events;
@@ -525,6 +568,13 @@ std::shared_ptr<FileReceiver> FileTransferManager::ReceiverFor(
       !events->DataAllowed() ||
       (props ? (props->closing_ || props->view_only_ || !props->connection_established_)
              : !owner_.IsAuthorizedController(remote))) {
+    return {};
+  }
+  // Controller sessions must reject unsolicited incoming files from the remote host;
+  // only file IDs explicitly reserved by a controller-initiated download grant may write to disk.
+  if (props && !for_reservation && !IsControllerReceiveAuthorized(remote, file_id)) {
+    LOG_WARN("FileTransferManager: rejected unsolicited incoming file on controller session (remote={}, file_id={})",
+             remote, file_id);
     return {};
   }
   std::shared_ptr<FileReceiver> receiver;
@@ -572,9 +622,11 @@ void FileTransferManager::Receive(const char* data, size_t size,
     PeerEventHandler* handler, const std::string& remote) {
   if (!data || size < sizeof(FileChunkHeader) ||
       size > sizeof(FileChunkHeader) + UINT16_MAX + kFileChunkSize) return;
+  FileChunkView chunk;
+  if (!DecodeFileChunk(data, size, &chunk)) return;
   std::filesystem::path directory;
   std::shared_ptr<PeerEventHandler> events;
-  auto receiver = ReceiverFor(handler, remote, &directory, &events);
+  auto receiver = ReceiverFor(handler, remote, &directory, &events, chunk.header.file_id);
   if (!receiver || !events) return;
   {
     std::lock_guard lock(incoming_mutex_);
@@ -588,11 +640,8 @@ void FileTransferManager::Receive(const char* data, size_t size,
   }
   // Several simultaneous transfers can exhaust the shared disk queue. Fail
   // this file explicitly and discard late chunks through its cancellation ID.
-  FileChunkView chunk;
-  if (DecodeFileChunk(data, size, &chunk)) {
-    const auto cancel = EncodeFileCancel(chunk.header.file_id, chunk.header.total_size);
-    receiver->OnData(cancel.data(), cancel.size());
-  }
+  const auto cancel = EncodeFileCancel(chunk.header.file_id, chunk.header.total_size);
+  receiver->OnData(cancel.data(), cancel.size());
 }
 
 void FileTransferManager::WriteIncoming() {
@@ -656,11 +705,13 @@ void FileTransferManager::Cancel(PeerEventHandler* handler, const std::string& r
   if (it != receivers_.end()) {
     for (auto entry = it->second.begin(); entry != it->second.end();) {
       if (remote.empty() || entry->first == remote) {
+        ClearControllerReceives(entry->first);
         entry->second.session->Cancel(); entry = it->second.erase(entry);
       } else ++entry;
     }
     if (it->second.empty()) receivers_.erase(it);
   }
+  if (!remote.empty()) ClearControllerReceives(remote);
   wake_.notify_all();
 }
 
@@ -709,6 +760,7 @@ void FileTransferManager::DisconnectBrowser(const std::string& remote) {
   browser_.Disconnect(remote);
   browser_opened_.erase(remote);
   browser_capabilities_.erase(remote);
+  ClearControllerReceives(remote);
   std::lock_guard lock(received_state_.file_transfer_list_mutex_);
   for (auto& [_, task] : batches_) {
     if (task.remote_id != remote) continue;
@@ -770,6 +822,11 @@ bool FileTransferManager::OpenBrowser(const std::string& remote) {
   if (const auto it = browser_capabilities_.find(remote);
       it != browser_capabilities_.end() && it->second.supported) browser_opened_.insert(remote);
   return true;
+}
+
+void FileTransferManager::CloseBrowser(const std::string& remote) {
+  std::lock_guard lock(browser_mutex_);
+  browser_opened_.erase(remote);
 }
 
 std::string FileTransferManager::BeginBatch(const std::string& remote,
@@ -1016,7 +1073,8 @@ void FileTransferManager::FinishRemoteFile(PeerEventHandler* handler, const std:
   }
   // Cancelling the reserved receiver also removes any partially written file.
   // Its synchronous progress callback acquires the receive list lock.
-  if (auto receiver = ReceiverFor(handler, remote)) receiver->CancelReceive(id);
+  if (auto receiver = ReceiverFor(handler, remote, nullptr, nullptr, id)) receiver->CancelReceive(id);
+  RevokeControllerReceive(remote, id);
   std::lock_guard lock(received_state_.file_transfer_list_mutex_);
   auto& file = received_state_.file_transfer_list_[row];
   if (file.status != Status::Completed) {
@@ -1054,19 +1112,21 @@ bool FileTransferManager::HandleBrowser(const char* data, size_t size,
     if (const auto it = browser_capabilities_.find(remote); it != browser_capabilities_.end())
       sender = it->second.platform;
   }
-  // A controlled computer cannot browse the controller's disk until that
-  // controller explicitly opens this peer's file manager in this connection.
+  // Strict role and direction isolation: a controlled host may NEVER browse,
+  // read, or initiate arbitrary writes against a controller session, even when
+  // the controller has opened the file manager window. Controller sessions only
+  // accept replies, grant-authorized download prepares/notices, and file_result.
   const auto op = message.value("op", FileBrowser::Json{});
-  const bool drag_only = props && !opened;
-  if (props && (op == "drop_directory" || op == "drag_sources" ||
-      (drag_only && op != "reply" && op != "prepare" && op != "notice" && op != "file_result"))) {
+  const bool controller_session = static_cast<bool>(props);
+  if (controller_session && op != "reply" && op != "prepare" && op != "notice" && op != "file_result") {
     if (message.contains("id")) SendBrowser(remote,
         {{"op", "reply"}, {"id", message["id"]}, {"type", "file_browser"},
-         {"version", 1}, {"ok", false}, {"error", "browser_not_open"}});
+         {"version", 1}, {"ok", false},
+         {"error", opened ? "permission_denied" : "browser_not_open"}});
     return true;
   }
   if (op == "file_result") FinishRemoteFile(handler, remote, message);
-  else browser_.Handle(remote, std::move(message), sender, drag_only);
+  else browser_.Handle(remote, std::move(message), sender, controller_session);
   return true;
 }
 

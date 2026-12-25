@@ -4,6 +4,7 @@
 #include <limits>
 #include <string>
 
+#include <app_version.h>
 #include <bounded_json.h>
 #include <display_stream_id.h>
 #include <file_transfer_format.h>
@@ -3221,6 +3222,196 @@ int main() {
                          crossdesk::MakeWindowStateEvent(invalid_big, 14))
                          .empty(),
                  "out-of-range C++ frame offsets must fail validation and encoding");
+  }
+
+  // SEC-P2-03: RemoteAction::FromJson top-level size cap, finite mouse coordinates,
+  // and strict enum/bounds validation for keyboard.flag, service_command.flag, and display_id.
+  {
+    crossdesk::RemoteAction action{};
+    const std::string oversized_json =
+        std::string(R"({"type":13,"text":")") + std::string(512 * 1024 + 1, 'A') + R"("})";
+    ok &= Expect(!action.from_json(oversized_json),
+                 "RemoteAction::from_json must reject payloads exceeding 512 KiB");
+
+    // 1e300 is valid JSON double but overflows float to +inf.
+    ok &= Expect(!action.from_json(R"({"type":0,"mouse":{"x":1e300,"y":0.5,"s":0,"flag":0}})"),
+                 "mouse.x overflowing float to +inf must be rejected");
+    ok &= Expect(!action.from_json(R"({"type":0,"mouse":{"x":0.5,"y":-1e300,"s":0,"flag":0}})"),
+                 "mouse.y overflowing float to -inf must be rejected");
+    ok &= Expect(!action.from_json(R"({"type":0,"mouse":{"x":"0.5","y":0.5,"s":0,"flag":0}})"),
+                 "non-numeric mouse.x must be rejected");
+
+    // keyboard.flag must be KeyFlag::key_down (0) or KeyFlag::key_up (1).
+    ok &= Expect(action.from_json(R"({"type":1,"keyboard":{"key_value":65,"flag":0}})") &&
+                     action.k.flag == crossdesk::KeyFlag::key_down,
+                 "valid keyboard key_down should decode");
+    ok &= Expect(action.from_json(R"({"type":1,"keyboard":{"key_value":65,"flag":1}})") &&
+                     action.k.flag == crossdesk::KeyFlag::key_up,
+                 "valid keyboard key_up should decode");
+    ok &= Expect(!action.from_json(R"({"type":1,"keyboard":{"key_value":65,"flag":-1}})"),
+                 "negative keyboard.flag must be rejected");
+    ok &= Expect(!action.from_json(R"({"type":1,"keyboard":{"key_value":65,"flag":2}})"),
+                 "out-of-range keyboard.flag must be rejected");
+    ok &= Expect(!action.from_json(R"({"type":1,"keyboard":{"key_value":-1,"flag":0}})"),
+                 "negative keyboard.key_value must be rejected");
+
+    // service_command.flag must be send_sas (0) or lock_workstation (1).
+    ok &= Expect(action.from_json(R"({"type":6,"service_command":{"flag":1}})") &&
+                     action.c.flag == crossdesk::ServiceCommandFlag::lock_workstation,
+                 "valid service_command lock_workstation should decode");
+    ok &= Expect(!action.from_json(R"({"type":6,"service_command":{"flag":-1}})"),
+                 "negative service_command.flag must be rejected");
+    ok &= Expect(!action.from_json(R"({"type":6,"service_command":{"flag":2}})"),
+                 "out-of-range service_command.flag must be rejected");
+
+    // display_id must be in [0, kMaxResolutionDisplays - 1].
+    ok &= Expect(action.from_json(R"({"type":4,"display_id":0})") && action.d == 0 &&
+                     action.from_json(R"({"type":4,"display_id":31})") && action.d == 31,
+                 "valid display_id bounds [0, 31] should decode");
+    ok &= Expect(!action.from_json(R"({"type":4,"display_id":-1})"),
+                 "negative display_id must be rejected");
+    ok &= Expect(!action.from_json(R"({"type":4,"display_id":32})"),
+                 "display_id >= kMaxResolutionDisplays must be rejected");
+    ok &= Expect(!action.from_json(R"({"type":4,"display_id":999999999})"),
+                 "huge display_id must be rejected");
+  }
+
+  // SEC-P1-13: RFC 8032 Ed25519 verification and mandatory Android/mobile update
+  // manifest envelope verification in libs/wire.
+  {
+    // RFC 8032 Section 7.1 TEST 1 (empty message).
+    const std::string rfc_pk1 =
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const std::string rfc_sig1 =
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+        "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b";
+    ok &= Expect(crossdesk::VerifyEd25519SignatureHex("", rfc_sig1, rfc_pk1),
+                 "RFC 8032 TEST 1 empty message signature must verify");
+    ok &= Expect(!crossdesk::VerifyEd25519SignatureHex("x", rfc_sig1, rfc_pk1),
+                 "RFC 8032 TEST 1 modified message must fail");
+    std::string bad_sig1 = rfc_sig1;
+    bad_sig1[0] = (bad_sig1[0] == 'e') ? 'f' : 'e';
+    ok &= Expect(!crossdesk::VerifyEd25519SignatureHex("", bad_sig1, rfc_pk1),
+                 "RFC 8032 TEST 1 bit-flipped signature must fail");
+
+    // RFC 8032 Section 7.1 TEST 2 (1-byte message 0x72).
+    const std::string rfc_pk2 =
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+    const std::string rfc_sig2 =
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+        "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00";
+    const std::string msg2(1, '\x72');
+    ok &= Expect(crossdesk::VerifyEd25519SignatureHex(msg2, rfc_sig2, rfc_pk2),
+                 "RFC 8032 TEST 2 signature must verify");
+
+    // Malleability check: non-canonical S >= L (top byte 0x10 and non-zero low bytes) must be rejected.
+    std::string non_canonical_s = rfc_sig1;
+    non_canonical_s.replace(64, 64,
+        "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
+    ok &= Expect(!crossdesk::VerifyEd25519SignatureHex("", non_canonical_s, rfc_pk1),
+                 "Ed25519 signature with S == L must be rejected");
+
+    // OpenSSL-generated Ed25519 test key and Android signed update manifests.
+    const std::string test_pub =
+        "cec08bc4b590d0b8b56bef80fc576fd832ee80cab013a90edfbcb7124e734d95";
+    const std::string android_payload =
+        R"({"filename":"crossdeck-android-arm64-v1.7.13-25-20261222.apk","platform":"android-arm64","schema":1,"sha256":"b11e84cc4ce67b8dbd650294d851a36590495ba47dde607680c322df5ac382ae","size":31629588,"url":"https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-25-20261222/crossdeck-android-arm64-v1.7.13-25-20261222.apk","version":"1.7.13-25-20261222"})";
+    const std::string android_sig =
+        "2b708fba21742d429692bc358f599b9d48d1442095abe9bf89dca3bff8086343"
+        "06f5c31a59f5fb9541251951d59f9a10ed7e5da4a166281be08f6e355859d40d";
+
+    const nlohmann::json signed_android_manifest = {
+        {"downloads", {
+            {"android-arm64", {
+                {"url", "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.13-25-20261222/crossdeck-android-arm64-v1.7.13-25-20261222.apk"},
+                {"filename", "crossdeck-android-arm64-v1.7.13-25-20261222.apk"},
+                {"version", "1.7.13-25-20261222"},
+                {"releaseDate", "2026-12-22"},
+                {"size", 31629588},
+                {"sha256", "b11e84cc4ce67b8dbd650294d851a36590495ba47dde607680c322df5ac382ae"},
+                {"update", {{"payload", android_payload}, {"signature", android_sig}}}
+            }}
+        }}
+    };
+    const std::string signed_manifest_str = signed_android_manifest.dump();
+    ok &= Expect(crossdesk::CheckPlatformAppUpdate(
+                     "1.7.13-24", signed_manifest_str, "android-arm64", test_pub) ==
+                     "1.7.13-25",
+                 "signed Android manifest must return newer version");
+    ok &= Expect(crossdesk::CheckPlatformAppUpdate(
+                     "1.7.13-25", signed_manifest_str, "android-arm64", test_pub) == "",
+                 "signed Android manifest at current version must return up-to-date empty string");
+
+    // Mobile-specific tag prefix (android-v...) must also verify cleanly.
+    const std::string mobile_tag_payload =
+        R"({"filename":"crossdeck-android-arm64-v1.8.0-20261230.apk","platform":"android-arm64","schema":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":32000000,"url":"https://github.com/Dawnnnnnn/crossdeck/releases/download/android-v1.8.0-20261230/crossdeck-android-arm64-v1.8.0-20261230.apk","version":"1.8.0-20261230"})";
+    const std::string mobile_tag_sig =
+        "cfaf368a9dd723753c4ec447459bc753c561957bd6161057854a676a0a76e9c5"
+        "c89e9395b2f646abe90af3befa4bd0296ddb9885591bfbad225e72a340f7060c";
+    const nlohmann::json mobile_tag_manifest = {
+        {"downloads", {
+            {"android-arm64", {
+                {"url", "https://github.com/Dawnnnnnn/crossdeck/releases/download/android-v1.8.0-20261230/crossdeck-android-arm64-v1.8.0-20261230.apk"},
+                {"filename", "crossdeck-android-arm64-v1.8.0-20261230.apk"},
+                {"version", "1.8.0-20261230"},
+                {"size", 32000000},
+                {"sha256", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+                {"update", {{"payload", mobile_tag_payload}, {"signature", mobile_tag_sig}}}
+            }}
+        }}
+    };
+    ok &= Expect(crossdesk::CheckPlatformAppUpdate(
+                     "1.7.13-25", mobile_tag_manifest.dump(), "android-arm64", test_pub) == "1.8.0",
+                 "signed Android manifest with android-v tag must verify");
+
+    // Unsigned manifest MUST fail closed when a public key is provided.
+    nlohmann::json unsigned_manifest = signed_android_manifest;
+    unsigned_manifest["downloads"]["android-arm64"].erase("update");
+    ok &= Expect(!crossdesk::CheckPlatformAppUpdate(
+                     "1.7.13-24", unsigned_manifest.dump(), "android-arm64", test_pub)
+                      .has_value(),
+                 "unsigned Android manifest must be rejected when public key is set");
+    // Legacy unsigned manifest compatibility when no public key is configured.
+    ok &= Expect(crossdesk::CheckPlatformAppUpdate(
+                     "1.7.13-24", unsigned_manifest.dump(), "android-arm64", "") ==
+                     "1.7.13-25",
+                 "unsigned manifest without verification key keeps legacy compatibility");
+
+    // Tampered outer metadata (e.g., attacker swaps download URL or version) must fail closed.
+    nlohmann::json tampered_url = signed_android_manifest;
+    tampered_url["downloads"]["android-arm64"]["url"] =
+        "https://evil.example/crossdeck-android-arm64-v1.7.13-25-20261222.apk";
+    ok &= Expect(!crossdesk::CheckPlatformAppUpdate(
+                     "1.7.13-24", tampered_url.dump(), "android-arm64", test_pub)
+                      .has_value(),
+                 "mismatched outer download URL must be rejected");
+
+    nlohmann::json tampered_ver = signed_android_manifest;
+    tampered_ver["downloads"]["android-arm64"]["version"] = "9.9.9-20261222";
+    ok &= Expect(!crossdesk::CheckPlatformAppUpdate(
+                     "1.7.13-24", tampered_ver.dump(), "android-arm64", test_pub)
+                      .has_value(),
+                 "mismatched outer version must be rejected");
+
+    // Wrong public key or cross-platform replay must fail closed.
+    ok &= Expect(!crossdesk::CheckPlatformAppUpdate(
+                     "1.7.13-24", signed_manifest_str, "android-arm64", rfc_pk1)
+                      .has_value(),
+                 "manifest verified against wrong public key must be rejected");
+    nlohmann::json replayed_platform = {
+        {"downloads", {{"ios-arm64", signed_android_manifest["downloads"]["android-arm64"]}}}
+    };
+    ok &= Expect(!crossdesk::CheckPlatformAppUpdate(
+                     "1.0.0", replayed_platform.dump(), "ios-arm64", test_pub)
+                      .has_value(),
+                 "cross-platform signed envelope replay must be rejected");
+
+    // Deeply nested manifest JSON must be rejected without stack overflow.
+    const std::string deep_manifest = std::string(100, '{') + std::string(100, '}');
+    ok &= Expect(!crossdesk::CheckPlatformAppUpdate("1.0.0", deep_manifest, "android-arm64", test_pub)
+                      .has_value() &&
+                     !crossdesk::ParseVersionInfoJSON(deep_manifest).has_value(),
+                 "deeply nested update manifest must be rejected");
   }
   return ok ? 0 : 1;
 }

@@ -253,7 +253,7 @@ json ControllerFiles::Command(const json &request) {
     s.destination = destination; s.download = command == "download";
     s.files.clear(); s.uploads.clear();
   }
-  s.browser->Copy(operation, paths, destination, command == "download");
+  s.browser->Copy(operation, paths, destination, command == "download", operation);
   return {{"operation_id", operation}, {"state", "preparing"}};
 }
 
@@ -274,7 +274,7 @@ void ControllerFiles::Message(json message, HostPlatform sender) {
       peer = s.operation;
     } else return;
   }
-  s.browser->Handle(peer, std::move(message), sender);
+  s.browser->Handle(peer, std::move(message), sender, true);
 }
 
 void ControllerFiles::Receive(const char *data, size_t size, bool acknowledgement) {

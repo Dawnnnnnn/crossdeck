@@ -10,6 +10,15 @@
 #include <set>
 #include <stdexcept>
 #include <string_view>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace crossdesk {
 namespace {
@@ -98,13 +107,72 @@ std::string Text(const Json& value, const char* key) {
     throw std::runtime_error("invalid_path");
   return text;
 }
+bool IsReparsePointOrSymlink(const fs::path& path, bool must_exist = false) {
+#ifdef _WIN32
+  const DWORD attrs = GetFileAttributesW(path.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    if (must_exist) return true;
+    const DWORD err = GetLastError();
+    return err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND;
+  }
+  if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return true;
+#endif
+  std::error_code ec;
+  const auto status = fs::symlink_status(path, ec);
+  if (ec) return must_exist;
+  return fs::is_symlink(status);
+}
+bool HasUnsafePathComponent(const std::string& name) {
+  return name.empty() || name == "." || name == ".." ||
+         name.find(':') != std::string::npos ||
+         file_transfer::Session::IsDosDeviceName(name);
+}
+std::set<std::string> ExtractRootNames(const std::vector<std::string>& paths) {
+  std::set<std::string> roots;
+  for (const auto& raw_path : paths) {
+    if (raw_path.empty() || raw_path.size() > 4096 ||
+        raw_path.find('\0') != std::string::npos) {
+      throw std::runtime_error("invalid_path");
+    }
+    const bool windows = HasWindowsDrive(raw_path) || raw_path.starts_with("\\\\");
+    std::string trimmed = raw_path;
+    while (trimmed.size() > 1 &&
+           (trimmed.back() == '/' || (windows && trimmed.back() == '\\'))) {
+      if (windows && trimmed.size() == 3 && trimmed[1] == ':') break;
+      trimmed.pop_back();
+    }
+    const auto slash = trimmed.find_last_of(windows ? "/\\" : "/");
+    const auto name = trimmed.substr(slash == trimmed.npos ? 0 : slash + 1);
+    if (name.empty() || name == "." || name == ".." ||
+        name.find('\0') != name.npos ||
+        name.find_first_of("/\\") != name.npos ||
+        HasUnsafePathComponent(name) ||
+        PathFromUtf8(name).filename() != PathFromUtf8(name)) {
+      throw std::runtime_error("invalid_path");
+    }
+    roots.insert(name);
+  }
+  return roots;
+}
 fs::path ExistingDirectory(const std::string& path) {
   if (path.empty()) throw std::runtime_error("invalid_path");
   auto input = PathFromUtf8(path);
   if (!input.is_absolute()) throw std::runtime_error("invalid_path");
+  const auto root_name = input.root_name();
+  const auto root_dir = input.root_directory();
+  for (const auto& component : input) {
+    if (component == root_name || component == root_dir) continue;
+    const auto name = Utf8(component);
+    if (name.find(':') != std::string::npos ||
+        file_transfer::Session::IsDosDeviceName(name)) {
+      throw std::runtime_error("invalid_path");
+    }
+  }
+  if (IsReparsePointOrSymlink(input, true)) throw std::runtime_error("symbolic_link");
   std::error_code ec;
   auto result = fs::canonical(input, ec);
   if (ec || !fs::is_directory(result, ec)) throw std::runtime_error("directory_unavailable");
+  if (IsReparsePointOrSymlink(result, true)) throw std::runtime_error("symbolic_link");
   return result;
 }
 fs::path Destination(const fs::path& root, std::string relative, char separator) {
@@ -121,16 +189,18 @@ fs::path Destination(const fs::path& root, std::string relative, char separator)
   if (path.has_root_path()) throw std::runtime_error("invalid_path");
   auto result = root;
   for (const auto& component : path) {
-    if (component.has_root_path() || component == "." || component == "..")
+    const auto comp_name = Utf8(component);
+    if (component.has_root_path() || HasUnsafePathComponent(comp_name))
       throw std::runtime_error("invalid_path");
     result /= component;
+    // Do not follow symlinks or Windows NTFS junctions/reparse points within a
+    // transferred folder hierarchy.
+    if (IsReparsePointOrSymlink(result, false)) throw std::runtime_error("symbolic_link");
     std::error_code ec;
-    // Do not follow links within a transferred folder hierarchy.
-    if (fs::is_symlink(fs::symlink_status(result, ec))) throw std::runtime_error("symbolic_link");
-    ec.clear();
     fs::create_directory(result, ec);
     if (ec && ec != std::errc::file_exists) throw std::runtime_error("directory_not_writable");
-    if (!fs::is_directory(result)) throw std::runtime_error("directory_not_writable");
+    if (IsReparsePointOrSymlink(result, true)) throw std::runtime_error("symbolic_link");
+    if (!fs::is_directory(result, ec) || ec) throw std::runtime_error("directory_not_writable");
   }
   return result;
 }
@@ -181,7 +251,7 @@ void FileBrowser::Run() {
       if (!jobs_.empty()) { work = std::move(jobs_.front()); jobs_.pop_front(); }
     }
     try { if (work) work(); } catch (...) { /* Invalid peer data cannot kill the worker. */ }
-    std::erase_if(drop_downloads_, [](const auto& entry) { return Clock::now() >= entry.second.expires; });
+    std::erase_if(download_grants_, [](const auto& entry) { return Clock::now() >= entry.second.expires; });
     std::erase_if(directory_snapshots_, [](const auto& entry) {
       return Clock::now() >= entry.second.expires;
     });
@@ -251,7 +321,7 @@ void FileBrowser::Disconnect(const std::string& peer) {
   }
   Post(peer, [this, peer] {
     std::erase_if(pending_, [&](const auto& entry) { return entry.second.peer == peer; });
-    std::erase_if(drop_downloads_, [&](const auto& entry) { return entry.first.first == peer; });
+    std::erase_if(download_grants_, [&](const auto& entry) { return entry.first.first == peer; });
     std::erase_if(directory_snapshots_, [&](const auto& entry) { return entry.first.first == peer; });
     Publish(peer, 0, Failure("disconnected"));
   });
@@ -373,14 +443,37 @@ bool FileBrowser::Copy(const std::string& peer, const std::vector<std::string>& 
 }
 void FileBrowser::Download(const std::string& peer, const std::vector<std::string>& paths,
                            const std::string& destination, const std::string& transfer_id) {
-  Json request{{"op", "copy"}, {"paths", paths}, {"destination", destination}};
+  std::string effective_destination = destination;
+  const std::string grant_id = transfer_id.empty()
+      ? ("grant-" + std::to_string(next_id_++))
+      : transfer_id;
+  bool created_grant = false;
+  try {
+    if (paths.empty() || paths.size() > 256) throw std::runtime_error("invalid_request");
+    if (download_grants_.find({peer, grant_id}) == download_grants_.end()) {
+      if (download_grants_.size() >= 64) throw std::runtime_error("busy");
+      const auto root = ExistingDirectory(destination);
+      auto roots = ExtractRootNames(paths);
+      DownloadGrant grant{active_generation_, root, std::move(roots), 4096,
+                          Clock::now() + std::chrono::minutes(10),
+                          static_cast<bool>(reserve_named_)};
+      download_grants_.emplace(std::make_pair(peer, grant_id), std::move(grant));
+      created_grant = true;
+      effective_destination = Utf8(root);
+    }
+  } catch (const std::exception& ex) {
+    Report(peer, Failure(ex.what()), false, transfer_id);
+    return;
+  }
+  Json request{{"op", "copy"}, {"paths", paths}, {"destination", effective_destination}};
+  request["transfer_id"] = grant_id;
   if (!transfer_id.empty()) {
-    request["transfer_id"] = transfer_id;
     request["file_results"] = true;
   }
-  Request(peer, std::move(request), [this, peer, transfer_id](const Json& reply) {
+  Request(peer, std::move(request), [this, peer, transfer_id, grant_id, created_grant](const Json& reply) {
+    (void)created_grant;
     if (!reply.value("ok", false)) {
-      drop_downloads_.erase({peer, transfer_id});
+      download_grants_.erase({peer, grant_id});
       Report(peer, reply, false, transfer_id);
     }
     else {
@@ -439,19 +532,14 @@ bool FileBrowser::DownloadDrop(const std::string& peer, std::vector<std::string>
     try {
       if (!target.valid() || target.wait_for(std::chrono::seconds(0)) != std::future_status::ready ||
           !reserve_named_ || paths.empty() || paths.size() > 256 ||
-          id.empty() || drop_downloads_.size() >= 64) throw std::runtime_error("invalid_request");
+          id.empty() || download_grants_.size() >= 64) throw std::runtime_error("invalid_request");
       // CaptureDropTarget queued the hit test at button-up on this worker,
       // before any subsequent selection reply or download request.
       const auto root = ExistingDirectory(Utf8(target.get()));
-      DropDownload drop{active_generation_, root, {}, 4096, Clock::now() + std::chrono::minutes(5)};
-      for (const auto& path : paths) {
-        const auto slash = path.find_last_of(HasWindowsDrive(path) || path.starts_with("\\\\") ? "/\\" : "/");
-        const auto name = path.substr(slash == path.npos ? 0 : slash + 1);
-        if (name.empty() || name == "." || name == ".." || name.find('\0') != name.npos ||
-            PathFromUtf8(name).filename() != PathFromUtf8(name)) throw std::runtime_error("invalid_path");
-        drop.roots.insert(name);
-      }
-      if (!drop_downloads_.emplace(std::make_pair(peer, id), std::move(drop)).second)
+      auto roots = ExtractRootNames(paths);
+      DownloadGrant grant{active_generation_, root, std::move(roots), 4096,
+                          Clock::now() + std::chrono::minutes(10), true};
+      if (!download_grants_.emplace(std::make_pair(peer, id), std::move(grant)).second)
         throw std::runtime_error("invalid_request");
       Download(peer, paths, Utf8(root), id);
     } catch (const std::exception& ex) {
@@ -476,12 +564,14 @@ void FileBrowser::Handle(const std::string& peer, Json message, HostPlatform sen
       const auto id = static_cast<uint32_t>(wide_id);
       if (message.value("op", "") == "notice") {
         const auto key = std::make_pair(peer, message.value("transfer_id", std::string{}));
-        auto drop = drop_downloads_.find(key);
-        if (drag_only && (drop == drop_downloads_.end() || drop->second.generation != active_generation_)) return;
+        auto grant = download_grants_.find(key);
+        if (drag_only && (grant == download_grants_.end() ||
+                          grant->second.generation != active_generation_ ||
+                          Clock::now() >= grant->second.expires)) return;
         if (message.at("ok").is_boolean()) {
-          if (drop != drop_downloads_.end() &&
+          if (grant != download_grants_.end() &&
               (!message.at("ok").get<bool>() || message.value("message", "") == "queued"))
-            drop_downloads_.erase(drop);
+            download_grants_.erase(grant);
           if (observe_) observe_(peer, message);
           Publish(peer, 0, message);
         }
@@ -636,13 +726,17 @@ void FileBrowser::Serve(const std::string& peer, const Json& message, HostPlatfo
     }
     else if (op == "prepare") {
       const auto destination = Text(message, "destination");
-      auto drop = drop_downloads_.find({peer, message.value("transfer_id", std::string{})});
-      if (drag_only && drop == drop_downloads_.end()) throw std::runtime_error("browser_not_open");
-      if (drop != drop_downloads_.end() && (drop->second.generation != active_generation_ ||
-          destination != Utf8(drop->second.destination) || !reserve_named_))
+      auto grant = download_grants_.find({peer, message.value("transfer_id", std::string{})});
+      if (drag_only && grant == download_grants_.end()) throw std::runtime_error("browser_not_open");
+      if (grant != download_grants_.end() &&
+          (grant->second.generation != active_generation_ ||
+           Clock::now() >= grant->second.expires ||
+           destination != Utf8(grant->second.destination) ||
+           (grant->second.require_named_reserve && !reserve_named_)))
         throw std::runtime_error("invalid_path");
       const auto root = ExistingDirectory(destination);
-      if (drop != drop_downloads_.end() && root != drop->second.destination) throw std::runtime_error("invalid_path");
+      if (grant != download_grants_.end() && root != grant->second.destination)
+        throw std::runtime_error("invalid_path");
       // Version 1 originally sent native relative paths. New senders declare
       // the generic format even if the peer handshake did not report an OS.
       char separator = '/';
@@ -659,18 +753,21 @@ void FileBrowser::Serve(const std::string& peer, const Json& message, HostPlatfo
         if (id > UINT32_MAX) throw std::runtime_error("invalid_request");
         const auto relative = Text(item, "directory");
         std::string name;
-        if (drop != drop_downloads_.end()) {
+        if (grant != download_grants_.end()) {
           if (id) name = Text(item, "name");
           const auto top = relative.empty() ? name : relative.substr(0, relative.find('/'));
-          if (!drop->second.remaining || separator != '/' || !drop->second.roots.contains(top) ||
-              (id && (name.empty() || name == "." || name == ".." || name.find_first_of("/\\") != name.npos)))
+          if (!grant->second.remaining || separator != '/' || !grant->second.roots.contains(top) ||
+              (id && (name.empty() || name == "." || name == ".." ||
+                      name.find_first_of("/\\") != name.npos ||
+                      !file_transfer::Session::IsSafeName(name))))
             throw std::runtime_error("invalid_request");
-          --drop->second.remaining;
-          drop->second.expires = Clock::now() + std::chrono::minutes(5);
+          --grant->second.remaining;
+          grant->second.expires = Clock::now() + std::chrono::minutes(10);
         }
         auto dir = Destination(root, relative, separator);
-        if (id && !(drop == drop_downloads_.end() ? reserve_(peer, static_cast<uint32_t>(id), dir)
-                : reserve_named_(peer, static_cast<uint32_t>(id), dir, name)))
+        const bool use_named = grant != download_grants_.end() && grant->second.require_named_reserve;
+        if (id && !(use_named ? reserve_named_(peer, static_cast<uint32_t>(id), dir, name)
+                              : reserve_(peer, static_cast<uint32_t>(id), dir)))
           throw std::runtime_error("directory_not_writable");
       }
       if (observe_) observe_(peer, message);

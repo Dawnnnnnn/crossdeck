@@ -213,6 +213,7 @@ FileBrowserWindow::FileBrowserWindow(FileTransferManager& transfers, std::string
     show_pending_ = false;
     CancelDrag();
     window_->hide();
+    transfers_.CloseBrowser(remote_);
     if (on_closed_) on_closed_();
     return slint::CloseRequestResponse::KeepWindowShown;
   });
@@ -223,6 +224,9 @@ FileBrowserWindow::FileBrowserWindow(FileTransferManager& transfers, std::string
   }
   Navigate(false, initial_local, false, !initial_local.empty());
   Navigate(true, initial_remote, false, !initial_remote.empty());
+}
+FileBrowserWindow::~FileBrowserWindow() {
+  transfers_.CloseBrowser(remote_);
 }
 void FileBrowserWindow::SetTheme(ThemePreference preference) {
   ui_theme::Apply(window_, preference);
@@ -278,6 +282,7 @@ void FileBrowserWindow::Show(bool expand_tasks) {
   if (Visible()) {
     window_->window().set_minimized(false);
   } else {
+    transfers_.OpenBrowser(remote_);
     show_pending_ = true;
     ShowWhenReady();
   }

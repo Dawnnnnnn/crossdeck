@@ -1,8 +1,10 @@
 #include "clipboard_file_transfer.h"
 
+#include <bounded_json.h>
 #include <nlohmann/json.hpp>
 #include <random>
 #include <set>
+#include <string_view>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -412,7 +414,10 @@ void ClipboardFileTransfer::Handle(const std::string& packet) {
     current_receive_token_ = token;
     ResetIncoming();
     const auto reject = [&] { current_receive_token_ = 0; SendPacket(kReject, token); };
-    const auto list = size <= kMaxOffer ? Json::parse(data, data + size, nullptr, false) : Json{};
+    const auto list = (size <= kMaxOffer &&
+                       WithinJsonDepth(std::string_view(data, size), kMaxDepth))
+                          ? Json::parse(data, data + size, nullptr, false)
+                          : Json{};
     const bool tree = type == kTreeOffer;
     if ((tree && !folders_) || !list.is_array() || list.empty() ||
         list.size() > (tree ? kMaxEntries : kMaxFiles)) {
@@ -443,7 +448,8 @@ void ClipboardFileTransfer::Handle(const std::string& packet) {
       if (expected.count(id) || directories.count(id)) { reject(); return; }
       const auto name = entry["name"].get<std::string>();
       if (name.empty() || name.size() > 240 || name == "." || name == ".." ||
-          name.find_first_of("/\\") != std::string::npos || name.find('\0') != std::string::npos) {
+          name.find_first_of("/\\") != std::string::npos || name.find('\0') != std::string::npos ||
+          !file_transfer::Session::IsSafeName(name)) {
         reject(); return;
       }
       uint32_t parent = 0;

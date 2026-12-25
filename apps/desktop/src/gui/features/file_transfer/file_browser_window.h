@@ -21,6 +21,7 @@ class FileBrowserWindow {
  public:
   FileBrowserWindow(FileTransferManager& transfers, std::string remote,
                     bool controller, int language);
+  ~FileBrowserWindow();
   void Show(bool expand_tasks = false);
   void SetPeerName(const std::string& name);
   void SetTheme(ThemePreference preference);

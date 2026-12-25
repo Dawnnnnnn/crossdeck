@@ -48,6 +48,7 @@ class FileTransferManager {
   void Shutdown();
   FileBrowser& browser() { return browser_; }
   bool OpenBrowser(const std::string& remote);
+  void CloseBrowser(const std::string& remote);
   void SetBrowserSupport(PeerEventHandler* handler, const std::string& remote, bool supported,
                          HostPlatform platform, bool drag_sources);
   bool SupportsDragSources(const std::string& remote);
@@ -93,7 +94,13 @@ class FileTransferManager {
   void ProcessQueue(std::shared_ptr<RemoteSession> props);
   std::shared_ptr<FileReceiver> ReceiverFor(PeerEventHandler* handler, const std::string& remote,
                                             std::filesystem::path* directory = nullptr,
-                                            std::shared_ptr<PeerEventHandler>* out_events = nullptr);
+                                            std::shared_ptr<PeerEventHandler>* out_events = nullptr,
+                                            uint32_t file_id = 0,
+                                            bool for_reservation = false);
+  bool IsControllerReceiveAuthorized(const std::string& remote, uint32_t file_id);
+  void AuthorizeControllerReceive(const std::string& remote, uint32_t file_id);
+  void RevokeControllerReceive(const std::string& remote, uint32_t file_id);
+  void ClearControllerReceives(const std::string& remote = {});
   bool SendBrowser(const std::string& remote, const FileBrowser::Json& message,
                    PeerEventHandler* expected = nullptr);
   bool SendBrowserFrame(const std::string& remote, const char* data, size_t size,
@@ -129,6 +136,9 @@ class FileTransferManager {
   std::mutex browser_mutex_;
   std::map<std::string, std::shared_ptr<PeerEventHandler>> browser_peers_;
   std::set<std::string> browser_opened_;
+  // Leaf lock: never acquire another mutex while holding this lock.
+  std::mutex authorized_receives_mutex_;
+  std::set<std::pair<std::string, uint32_t>> authorized_controller_receives_;
   struct BrowserCapabilities { bool supported; HostPlatform platform; bool drag_sources; };
   std::map<std::string, BrowserCapabilities> browser_capabilities_;
   FileBrowser browser_;

@@ -74,6 +74,13 @@ struct EngineConfig {
   int connect_timeout_ms = kDefaultConnectTimeoutMs;
   int half_close_timeout_ms = kDefaultHalfCloseTimeoutMs;
   int retry_interval_ms = 5;
+  // Upper bounds for total queued outgoing control frames and pending incoming
+  // frames awaiting I/O thread dispatch. Exceeding either disconnects the
+  // tunnel and tears down active streams to prevent unbounded memory growth.
+  std::size_t max_control_queue_frames = 512;
+  std::size_t max_control_queue_bytes = 2 * 1024 * 1024;
+  std::size_t max_pending_rx_frames = 512;
+  std::size_t max_pending_rx_bytes = 2 * 1024 * 1024;
 };
 
 struct ForwardRule {
@@ -166,6 +173,7 @@ class PortForwardEngine {
   bool Start() { return impl_->Start(); }
   void Stop() { impl_->Stop(); }
   bool Running() const { return impl_->Running(); }
+  bool TunnelDisconnected() const { return impl_->TunnelDisconnected(); }
 
   // Thread-safe entry point for incoming kTunnelStream frames.
   void OnReceiveFrame(const char* data, std::size_t size) {
@@ -343,6 +351,18 @@ class PortForwardEngine {
       if (cfg.retry_interval_ms < 1 || cfg.retry_interval_ms > 200) {
         cfg.retry_interval_ms = 5;
       }
+      if (cfg.max_control_queue_frames == 0) {
+        cfg.max_control_queue_frames = kMaxTotalControlQueueFrames;
+      }
+      if (cfg.max_control_queue_bytes == 0) {
+        cfg.max_control_queue_bytes = kMaxTotalControlQueueBytes;
+      }
+      if (cfg.max_pending_rx_frames == 0) {
+        cfg.max_pending_rx_frames = kMaxPendingRxFrames;
+      }
+      if (cfg.max_pending_rx_bytes == 0) {
+        cfg.max_pending_rx_bytes = kMaxPendingRxBytes;
+      }
       return cfg;
     }
 
@@ -356,6 +376,11 @@ class PortForwardEngine {
         io_.restart();
         work_guard_.emplace(asio::make_work_guard(io_));
         stopping_.store(false, std::memory_order_release);
+        overflow_disconnected_.store(false, std::memory_order_release);
+        overflow_disconnect_posted_ = false;
+        pending_rx_frames_ = 0;
+        pending_rx_bytes_ = 0;
+        control_tx_bytes_ = 0;
         running_.store(true, std::memory_order_release);
       }
 
@@ -395,7 +420,12 @@ class PortForwardEngine {
 
     bool Running() const {
       return running_.load(std::memory_order_acquire) &&
-             !stopping_.load(std::memory_order_acquire);
+             !stopping_.load(std::memory_order_acquire) &&
+             !overflow_disconnected_.load(std::memory_order_acquire);
+    }
+
+    bool TunnelDisconnected() const {
+      return overflow_disconnected_.load(std::memory_order_acquire);
     }
 
     void OnReceiveFrame(const char* data, std::size_t size) {
@@ -406,11 +436,38 @@ class PortForwardEngine {
       auto self = shared_from_this();
       std::lock_guard<std::mutex> post_lock(post_mutex_);
       if (!running_.load(std::memory_order_acquire) ||
-          stopping_.load(std::memory_order_acquire)) {
+          stopping_.load(std::memory_order_acquire) ||
+          overflow_disconnected_.load(std::memory_order_acquire)) {
         return;
       }
+      if (pending_rx_frames_ >= config_.max_pending_rx_frames ||
+          size > config_.max_pending_rx_bytes ||
+          pending_rx_bytes_ > config_.max_pending_rx_bytes - size) {
+        if (!overflow_disconnect_posted_) {
+          overflow_disconnect_posted_ = true;
+          asio::post(io_, [self]() {
+            if (!self->stopping_.load(std::memory_order_acquire)) {
+              self->DisconnectTunnelOnQueueOverflow();
+            }
+          });
+        }
+        return;
+      }
+      pending_rx_frames_ += 1;
+      pending_rx_bytes_ += size;
       asio::post(io_, [self, bytes = std::move(copy)]() mutable {
-        if (self->stopping_.load(std::memory_order_acquire)) return;
+        const std::size_t frame_bytes = bytes.size();
+        {
+          std::lock_guard<std::mutex> lock(self->post_mutex_);
+          if (self->pending_rx_frames_ > 0) self->pending_rx_frames_ -= 1;
+          self->pending_rx_bytes_ = self->pending_rx_bytes_ >= frame_bytes
+                                        ? self->pending_rx_bytes_ - frame_bytes
+                                        : 0;
+        }
+        if (self->stopping_.load(std::memory_order_acquire) ||
+            self->overflow_disconnected_.load(std::memory_order_acquire)) {
+          return;
+        }
         self->HandleIncomingFrame(bytes.data(), bytes.size());
       });
     }
@@ -879,11 +936,46 @@ class PortForwardEngine {
       }
 
       control_tx_queue_.clear();
+      control_tx_bytes_ = 0;
       rr_ready_streams_.clear();
       session_tx_queued_bytes_ = 0;
       tx_blocked_ = false;
       PublishSnapshots();
       work_guard_.reset();
+    }
+
+    void DisconnectTunnelOnQueueOverflow() {
+      if (overflow_disconnected_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+      }
+      tx_retry_timer_.cancel();
+      tx_retry_scheduled_ = false;
+      tx_blocked_ = false;
+      control_tx_queue_.clear();
+      control_tx_bytes_ = 0;
+      rr_ready_streams_.clear();
+      session_tx_queued_bytes_ = 0;
+
+      for (auto& kv : rules_) {
+        if (kv.second->acceptor) {
+          asio::error_code ec;
+          kv.second->acceptor->cancel(ec);
+          kv.second->acceptor->close(ec);
+          kv.second->acceptor.reset();
+        }
+        kv.second->status.state = RuleState::Error;
+        kv.second->status.bound_local_port = 0;
+        kv.second->status.last_error = ErrorCode::LimitExceeded;
+        kv.second->status.error_message = "control_queue_overflow";
+      }
+
+      std::vector<std::shared_ptr<Stream>> active;
+      active.reserve(streams_.size());
+      for (const auto& kv : streams_) active.push_back(kv.second);
+      for (const auto& st : active) {
+        DestroyStream(st, ErrorCode::LimitExceeded, true, true);
+      }
+      PublishSnapshots();
     }
 
     bool StartRuleOnIo(const std::string& rule_id) {
@@ -1505,7 +1597,8 @@ class PortForwardEngine {
     }
 
     bool CanReadFromLocal(const std::shared_ptr<Stream>& stream) const {
-      return !tx_blocked_ && !stream->destroyed &&
+      return !tx_blocked_ && !overflow_disconnected_.load(std::memory_order_acquire) &&
+             !stream->destroyed &&
              stream->state == StreamState::Open && !stream->local_eof &&
              stream->remote_send_window > 0 &&
              stream->tx_queued_bytes < config_.stream_window_bytes &&
@@ -1684,7 +1777,17 @@ class PortForwardEngine {
     }
 
     void EnqueueControlFrame(std::vector<char> frame) {
-      if (frame.empty()) return;
+      if (frame.empty() || stopping_.load(std::memory_order_acquire) ||
+          overflow_disconnected_.load(std::memory_order_acquire)) {
+        return;
+      }
+      if (control_tx_queue_.size() >= config_.max_control_queue_frames ||
+          frame.size() > config_.max_control_queue_bytes ||
+          control_tx_bytes_ > config_.max_control_queue_bytes - frame.size()) {
+        DisconnectTunnelOnQueueOverflow();
+        return;
+      }
+      control_tx_bytes_ += frame.size();
       control_tx_queue_.push_back(std::move(frame));
     }
 
@@ -1711,25 +1814,32 @@ class PortForwardEngine {
 
     void PumpTx() {
       if (pumping_tx_ || tx_blocked_ ||
-          stopping_.load(std::memory_order_acquire) || !send_frame_) {
+          stopping_.load(std::memory_order_acquire) ||
+          overflow_disconnected_.load(std::memory_order_acquire) ||
+          !send_frame_) {
         return;
       }
       pumping_tx_ = true;
       bool drained_any_data = false;
 
       while (!tx_blocked_ && !stopping_.load(std::memory_order_acquire) &&
+             !overflow_disconnected_.load(std::memory_order_acquire) &&
              (!control_tx_queue_.empty() || !rr_ready_streams_.empty())) {
         // 1. Always drain compact control frames first (WINDOW_UPDATE / RESET /
         //    OPEN_ACK) so flow-control credits can never starve behind bulk DATA.
         if (!control_tx_queue_.empty()) {
           const auto& frame = control_tx_queue_.front();
-          const int rc = send_frame_(frame.data(), frame.size());
+          const std::size_t frame_size = frame.size();
+          const int rc = send_frame_(frame.data(), frame_size);
           if (rc == kSendWouldBlock) {
             tx_blocked_ = true;
             ScheduleTxRetry();
             break;
           }
           control_tx_queue_.pop_front();
+          control_tx_bytes_ = control_tx_bytes_ >= frame_size
+                                  ? control_tx_bytes_ - frame_size
+                                  : 0;
           if (rc < 0) {
             // Fatal transport error; stop pumping further frames.
             break;
@@ -1965,13 +2075,22 @@ class PortForwardEngine {
     std::mutex post_mutex_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stopping_{false};
+    std::atomic<bool> overflow_disconnected_{false};
+    bool overflow_disconnect_posted_ = false;
+    std::size_t pending_rx_frames_ = 0;
+    std::size_t pending_rx_bytes_ = 0;
 
     // I/O thread owned state:
     static constexpr std::size_t kMaxControlQueueSize = 256;
+    static constexpr std::size_t kMaxTotalControlQueueFrames = 512;
+    static constexpr std::size_t kMaxTotalControlQueueBytes = 2 * 1024 * 1024;
+    static constexpr std::size_t kMaxPendingRxFrames = 512;
+    static constexpr std::size_t kMaxPendingRxBytes = 2 * 1024 * 1024;
     uint32_t next_client_stream_id_ = 1u;
     std::map<std::string, std::unique_ptr<RuleEntry>> rules_;
     std::unordered_map<uint32_t, std::shared_ptr<Stream>> streams_;
     std::deque<std::vector<char>> control_tx_queue_;
+    std::size_t control_tx_bytes_ = 0;
     std::deque<uint32_t> rr_ready_streams_;
     std::size_t session_tx_queued_bytes_ = 0;
     bool pumping_tx_ = false;

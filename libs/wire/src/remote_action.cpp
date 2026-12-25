@@ -1127,9 +1127,13 @@ std::string RemoteAction::ToJson(const RemoteAction& action) {
 
 bool RemoteAction::FromJson(const std::string& json_string,
                             RemoteAction& output) {
+  constexpr std::size_t kMaxRemoteActionJsonBytes = 512 * 1024;
   bool owns_host_info = false;
   try {
-    if (!WithinJsonDepth(json_string)) return false;
+    if (json_string.empty() || json_string.size() > kMaxRemoteActionJsonBytes ||
+        !WithinJsonDepth(json_string)) {
+      return false;
+    }
     const json object = json::parse(json_string);
     output.display_resolutions.clear();
     output.preferred_display_resolutions.clear();
@@ -1183,9 +1187,17 @@ bool RemoteAction::FromJson(const std::string& json_string,
       }
       case ControlType::mouse: {
         const auto& mouse = object.at("mouse");
+        if (!mouse.is_object()) return false;
         output.pointer_sequence = mouse.value("seq", uint64_t{0});
-        output.m.x = mouse.at("x").get<float>();
-        output.m.y = mouse.at("y").get<float>();
+        const auto& raw_x_json = mouse.at("x");
+        const auto& raw_y_json = mouse.at("y");
+        if (!raw_x_json.is_number() || !raw_y_json.is_number()) return false;
+        const double raw_x = raw_x_json.get<double>();
+        const double raw_y = raw_y_json.get<double>();
+        if (!std::isfinite(raw_x) || !std::isfinite(raw_y)) return false;
+        output.m.x = static_cast<float>(raw_x);
+        output.m.y = static_cast<float>(raw_y);
+        if (!std::isfinite(output.m.x) || !std::isfinite(output.m.y)) return false;
         int64_t steps = 0, flag = 0;
         if (!ReadInteger(mouse, "s", -kMaxWheelSteps, kMaxWheelSteps, steps) ||
             !ReadInteger(mouse, "flag", MouseFlag::move, MouseFlag::forward_up, flag))
@@ -1218,14 +1230,22 @@ bool RemoteAction::FromJson(const std::string& json_string,
         if (output.text.empty() || output.text.size() > kMaxTextInputBytes ||
             output.text.find('\0') != std::string::npos) return false;
         break;
-      case ControlType::keyboard:
-        output.k.key_value =
-            object.at("keyboard").at("key_value").get<std::size_t>();
-        output.k.scan_code = object.at("keyboard").value("scan_code", 0u);
-        output.k.extended = object.at("keyboard").value("extended", false);
-        output.k.flag = static_cast<KeyFlag>(
-            object.at("keyboard").at("flag").get<int>());
+      case ControlType::keyboard: {
+        const auto& keyboard = object.at("keyboard");
+        if (!keyboard.is_object()) return false;
+        const auto& key_value = keyboard.at("key_value");
+        if (!key_value.is_number_unsigned()) return false;
+        int64_t flag = 0;
+        if (!ReadInteger(keyboard, "flag", KeyFlag::key_down, KeyFlag::key_up,
+                         flag)) {
+          return false;
+        }
+        output.k.key_value = key_value.get<std::size_t>();
+        output.k.scan_code = keyboard.value("scan_code", 0u);
+        output.k.extended = keyboard.value("extended", false);
+        output.k.flag = static_cast<KeyFlag>(flag);
         break;
+      }
       case ControlType::keyboard_state: {
         const auto& keyboard_state_object = object.at("keyboard_state");
         output.keyboard_locks = {};
@@ -2053,9 +2073,15 @@ bool RemoteAction::FromJson(const std::string& json_string,
         output.separate_display_cursor = object.value("separate_cursor", false);
         break;
       }
-      case ControlType::display_id:
-        output.d = object.at("display_id").get<int>();
+      case ControlType::display_id: {
+        int64_t display_id = 0;
+        if (!ReadInteger(object, "display_id", 0, kMaxResolutionDisplays - 1,
+                         display_id)) {
+          return false;
+        }
+        output.d = static_cast<int>(display_id);
         break;
+      }
       case ControlType::service_status: {
         const auto& service_status_object = object.at("service_status");
         output.ss.available = service_status_object.value("available", false);
@@ -2067,10 +2093,17 @@ bool RemoteAction::FromJson(const std::string& json_string,
             '\0';
         break;
       }
-      case ControlType::service_command:
-        output.c.flag = static_cast<ServiceCommandFlag>(
-            object.at("service_command").at("flag").get<int>());
+      case ControlType::service_command: {
+        const auto& command = object.at("service_command");
+        if (!command.is_object()) return false;
+        int64_t flag = 0;
+        if (!ReadInteger(command, "flag", ServiceCommandFlag::send_sas,
+                         ServiceCommandFlag::lock_workstation, flag)) {
+          return false;
+        }
+        output.c.flag = static_cast<ServiceCommandFlag>(flag);
         break;
+      }
       case ControlType::privacy_command: {
         const auto& command = object.at("privacy_command");
         const int flag = command.at("flag").get<int>();

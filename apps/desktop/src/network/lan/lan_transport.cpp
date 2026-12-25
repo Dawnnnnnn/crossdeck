@@ -73,6 +73,8 @@ struct NameLookup {
 };
 constexpr const char* kPath = "/crossdesk/lan/v2";
 constexpr const char* kProtocol = "crossdesk.lan.v2";
+constexpr size_t kMaxPreAuthMessageBytes = 4096;
+constexpr size_t kMaxPostAuthMessageBytes = 256 * 1024;
 void ValidateListener(const std::string& address, unsigned port) {
   if (port > 65535) throw std::runtime_error("Invalid LAN port");
   if (address == kAllInterfaces) return;
@@ -223,6 +225,7 @@ struct Transport::Channel::State {
   unsigned inbound_pings = 0;
   std::string pending_ping, error;
   std::function<void(const std::string&)> send, ping;
+  std::function<void(size_t)> set_max_message_size;
   std::function<void()> close, graceful_close;
   ChannelPtr logical;
   std::string candidate_address;
@@ -392,6 +395,11 @@ struct Transport::Impl {
       endpoint->ping(hdl, nonce, e);
       if (e)
         if (auto c = cweak.lock()) Abort(c);
+    };
+    c->state->set_max_message_size = [endpoint, hdl](size_t max_bytes) {
+      Error e;
+      auto connection = endpoint->get_con_from_hdl(hdl, e);
+      if (!e && connection) connection->set_max_message_size(max_bytes);
     };
     c->state->graceful_close = [this, endpoint, hdl,
                                 cweak = std::weak_ptr<Channel>(c)] {
@@ -713,7 +721,7 @@ struct Transport::Impl {
     endpoint->clear_access_channels(websocketpp::log::alevel::all);
     endpoint->clear_error_channels(websocketpp::log::elevel::all);
     endpoint->init_asio(&io);
-    endpoint->set_max_message_size(256 * 1024);
+    endpoint->set_max_message_size(kMaxPostAuthMessageBytes);
     endpoint->set_max_http_body_size(0);
     endpoint->set_open_handshake_timeout(8000);
     endpoint->set_close_handshake_timeout(1000);
@@ -837,8 +845,11 @@ struct Transport::Impl {
           auto& s = *c->state;
           if (s.closing) return;
           const auto& text = message->get_payload();
+          const size_t max_frame_bytes =
+              (c->incoming && !s.authenticated) ? kMaxPreAuthMessageBytes
+                                                : kMaxPostAuthMessageBytes;
           if (message->get_opcode() != websocketpp::frame::opcode::text ||
-              text.empty() || text.size() > 256 * 1024 ||
+              text.empty() || text.size() > max_frame_bytes ||
               ++s.received_count > 256 ||
               (s.received_bytes += text.size()) > 1024 * 1024) {
             Abort(c);
@@ -921,6 +932,8 @@ Transport::Listener Transport::Listen(const Identity& identity,
             c->listener = id;
             c->incoming = true;
             c->state = std::make_shared<Channel::State>();
+            // Cap pre-authentication WebSocket frames before buffering large payloads.
+            connection->set_max_message_size(kMaxPreAuthMessageBytes);
             ++impl_->preauth;
             impl_->Attach(endpoint, hdl, c);
           });
@@ -1028,6 +1041,8 @@ void Transport::Authenticated(const ChannelPtr& c, std::function<bool()> media_a
   asio::post(impl_->io, [this, c, active = std::move(media_active)]() mutable {
     if (c->incoming && !c->state->terminal && !c->state->authenticated) {
       c->state->authenticated = true;
+      if (c->state->set_max_message_size)
+        c->state->set_max_message_size(kMaxPostAuthMessageBytes);
       c->state->media_active = std::move(active);
       --impl_->preauth;
     }

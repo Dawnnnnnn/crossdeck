@@ -127,15 +127,16 @@ class FileBrowser {
   Observe observe_;
   DragSources drag_sources_;
   NamedReserve reserve_named_;
-  struct DropDownload {
-    uint64_t generation;
+  struct DownloadGrant {
+    uint64_t generation = 0;
     std::filesystem::path destination;
     std::set<std::string> roots;
     size_t remaining = 4096;
     Clock::time_point expires;
+    bool require_named_reserve = true;
   };
-  // Only the worker can create or redeem a local drop destination.
-  std::map<std::pair<std::string, std::string>, DropDownload> drop_downloads_;
+  // Only the worker can create or redeem a local download grant.
+  std::map<std::pair<std::string, std::string>, DownloadGrant> download_grants_;
   std::mutex mutex_;
   std::condition_variable wake_;
   bool stopping_ = false;
