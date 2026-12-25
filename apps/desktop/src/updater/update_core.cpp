@@ -117,6 +117,56 @@ Artifact VerifyEnvelope(const std::string& envelope, const std::string& public_k
   return artifact;
 }
 
+bool VerifyPortableEnvelope(const std::string& envelope, const std::string& public_key,
+                            const std::string& platform, const std::string& expected_version,
+                            const std::string& expected_download_url) {
+  if (envelope.empty() || envelope.size() > 65536 || !WithinJsonDepth(envelope) ||
+      platform.find("portable") == std::string::npos) {
+    return false;
+  }
+  try {
+    const auto wrapper = nlohmann::json::parse(envelope);
+    if (!wrapper.is_object()) return false;
+    const auto payload = wrapper.at("payload").get<std::string>();
+    if (payload.empty() || payload.size() > 65536 || !WithinJsonDepth(payload)) {
+      return false;
+    }
+    const auto signature = Unhex(wrapper.at("signature").get<std::string>(), 64);
+    const auto key_bytes = Unhex(public_key, 32);
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> key(
+        EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, nullptr, key_bytes.data(), key_bytes.size()),
+        EVP_PKEY_free);
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!key || !ctx ||
+        EVP_DigestVerifyInit(ctx.get(), nullptr, nullptr, nullptr, key.get()) != 1 ||
+        EVP_DigestVerify(ctx.get(), signature.data(), signature.size(),
+                         reinterpret_cast<const unsigned char*>(payload.data()),
+                         payload.size()) != 1) {
+      return false;
+    }
+    const auto value = nlohmann::json::parse(payload);
+    if (!value.is_object() || value.at("schema") != 1) return false;
+    const auto signed_platform = value.at("platform").get<std::string>();
+    const auto signed_version = value.at("version").get<std::string>();
+    const auto signed_filename = value.at("filename").get<std::string>();
+    const auto signed_url = value.at("url").get<std::string>();
+    const auto signed_sha256 = value.at("sha256").get<std::string>();
+    if (!value.at("size").is_number_unsigned()) return false;
+    const auto signed_size = value.at("size").get<std::uint64_t>();
+    if (signed_platform != platform || signed_version != expected_version ||
+        signed_url != expected_download_url || signed_size == 0 ||
+        signed_size > kMaxPackageSize ||
+        signed_filename != ExpectedFilename(platform, signed_version) ||
+        signed_url != ExpectedDownloadUrl(signed_version, signed_filename)) {
+      return false;
+    }
+    Unhex(signed_sha256, 32);
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
 std::string PlatformKey(const fs::path& executable, bool portable) {
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
   (void)executable;

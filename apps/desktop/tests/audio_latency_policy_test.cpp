@@ -26,7 +26,10 @@ bool Near(float a, float b, float eps = 1e-4f) {
 bool TestPeerAudioStreamConstants() {
   using Stream = crossdesk::PeerAudioStream;
   bool ok = true;
-  ok &= Expect(Stream::kBytesPerMs == 96, "48 kHz mono S16 must be 96 bytes/ms");
+  ok &= Expect(Stream::kChannels == 2, "system audio playback must be 2ch stereo");
+  ok &= Expect(Stream::kSampleFrameBytes == 4, "stereo S16 frame must be 4 bytes");
+  ok &= Expect(Stream::kBytesPerMs == 192, "48 kHz stereo S16 must be 192 bytes/ms");
+  ok &= Expect(Stream::kFrameBytes == 1920, "10 ms 48 kHz stereo S16 frame must be 1920 bytes");
   ok &= Expect(Stream::kMinPrebufferMs == 11, "adaptive prebuffer floor must be 11 ms");
   ok &= Expect(Stream::kInitialPrebufferMs == 11, "adaptive prebuffer must start at 11 ms");
   ok &= Expect(Stream::kHealthyPrebufferMs == 11, "healthy prebuffer target must be 11 ms");
@@ -200,29 +203,62 @@ bool TestPeerAudioStreamBacklogAndFadeIn() {
                "20 ms packet with 11 ms retain must trim to 11 ms");
   ok &= Expect(Stream::BacklogRetainBytes(80 * kBpm) == 20 * kBpm,
                "oversized burst after reset must trim down to 20 ms");
-  ok &= Expect(Stream::BacklogRetainBytes(80 * kBpm, 11) % static_cast<int>(sizeof(int16_t)) == 0,
-               "retained byte count must stay S16-aligned");
+  ok &= Expect(Stream::BacklogRetainBytes(80 * kBpm, 11) % Stream::kSampleFrameBytes == 0,
+               "retained byte count must stay stereo S16 frame-aligned");
 
-  // Fade-in ramp must start smoothly near zero and leave tail untouched without overflow.
-  std::vector<int16_t> samples(200, std::numeric_limits<int16_t>::max());
+  // Default 2ch stereo fade-in ramp must start smoothly near zero on both L/R
+  // channels and leave tail untouched without overflow.
+  constexpr size_t kStereoFrames = 200;
+  std::vector<int16_t> samples(kStereoFrames * Stream::kChannels,
+                               std::numeric_limits<int16_t>::max());
   Stream::ApplyLinearFadeIn(samples.data(), samples.size());
-  ok &= Expect(samples[0] > 0 && samples[0] < 1000,
-               "first sample of fade-in must ramp near zero");
-  for (size_t i = 1; i < Stream::kFadeInSamples; ++i) {
-    ok &= Expect(samples[i] >= samples[i - 1], "fade-in ramp must be monotonic");
+  ok &= Expect(samples[0] > 0 && samples[0] < 1000 && samples[1] == samples[0],
+               "first stereo frame of fade-in must ramp near zero equally on L/R");
+  for (size_t f = 1; f < Stream::kFadeInSamples; ++f) {
+    const size_t idx = f * Stream::kChannels;
+    ok &= Expect(samples[idx] >= samples[idx - Stream::kChannels] &&
+                     samples[idx + 1] == samples[idx],
+                 "stereo fade-in ramp must be monotonic and symmetric on L/R");
   }
-  ok &= Expect(samples[Stream::kFadeInSamples - 1] == std::numeric_limits<int16_t>::max(),
-               "end of fade-in ramp must reach full scale");
-  ok &= Expect(samples[Stream::kFadeInSamples] == std::numeric_limits<int16_t>::max(),
-               "samples after ramp must be untouched");
+  const size_t last_ramp = (Stream::kFadeInSamples - 1) * Stream::kChannels;
+  const size_t first_tail = Stream::kFadeInSamples * Stream::kChannels;
+  ok &= Expect(samples[last_ramp] == std::numeric_limits<int16_t>::max() &&
+                   samples[last_ramp + 1] == std::numeric_limits<int16_t>::max(),
+               "end of stereo fade-in ramp must reach full scale on L/R");
+  ok &= Expect(samples[first_tail] == std::numeric_limits<int16_t>::max() &&
+                   samples[first_tail + 1] == std::numeric_limits<int16_t>::max(),
+               "stereo samples after ramp must be untouched");
 
   // Negative extreme check (INT16_MIN must not overflow int32_t math).
-  std::vector<int16_t> neg(Stream::kFadeInSamples, std::numeric_limits<int16_t>::min());
+  std::vector<int16_t> neg(Stream::kFadeInSamples * Stream::kChannels,
+                           std::numeric_limits<int16_t>::min());
   Stream::ApplyLinearFadeIn(neg.data(), neg.size());
-  ok &= Expect(neg[0] < 0 && neg[0] > -1000,
-               "negative extreme fade-in must start near zero");
-  ok &= Expect(neg.back() == std::numeric_limits<int16_t>::min(),
-               "negative extreme fade-in must reach INT16_MIN at ramp end");
+  ok &= Expect(neg[0] < 0 && neg[0] > -1000 && neg[1] == neg[0],
+               "negative extreme stereo fade-in must start near zero");
+  ok &= Expect(neg[neg.size() - 2] == std::numeric_limits<int16_t>::min() &&
+                   neg.back() == std::numeric_limits<int16_t>::min(),
+               "negative extreme stereo fade-in must reach INT16_MIN at ramp end");
+
+  // Explicit 1ch mono fade-in fallback must remain intact.
+  std::vector<int16_t> mono(200, std::numeric_limits<int16_t>::max());
+  Stream::ApplyLinearFadeIn(mono.data(), mono.size(), 1);
+  ok &= Expect(mono[0] > 0 && mono[0] < 1000 &&
+                   mono[Stream::kFadeInSamples - 1] == std::numeric_limits<int16_t>::max() &&
+                   mono[Stream::kFadeInSamples] == std::numeric_limits<int16_t>::max(),
+               "explicit 1ch mono fade-in fallback must ramp across kFadeInSamples");
+
+  // Stereo-to-mono downmix helper must average L/R cleanly without int16 overflow.
+  const std::vector<int16_t> stereo_mix = {
+      std::numeric_limits<int16_t>::max(), std::numeric_limits<int16_t>::max(),
+      std::numeric_limits<int16_t>::min(), std::numeric_limits<int16_t>::min(),
+      20000, -10000,
+      10000, -10000};
+  std::vector<int16_t> mono_out(4, 0);
+  ok &= Expect(Stream::DownmixStereoToMono(stereo_mix.data(), 4, mono_out.data()) == 4 &&
+                   mono_out[0] == std::numeric_limits<int16_t>::max() &&
+                   mono_out[1] == std::numeric_limits<int16_t>::min() &&
+                   mono_out[2] == 5000 && mono_out[3] == 0,
+               "DownmixStereoToMono must average L/R accurately without overflow");
   return ok;
 }
 
@@ -315,144 +351,175 @@ bool TestAdaptivePrebufferUpAndDown() {
 
 bool TestSpscAudioRingBufferAndResampler() {
   using Ring = crossdesk::SpscAudioRingBuffer;
+  constexpr size_t kCh = static_cast<size_t>(Ring::kChannels);
   bool ok = true;
 
-  // 1. Priming gate, wrap-around, and bit-exact 1.0x pass-through.
+  ok &= Expect(Ring::kChannels == 2, "SpscAudioRingBuffer must store 2ch stereo frames");
+
+  // 1. Priming gate, wrap-around, and bit-exact 1.0x stereo pass-through.
   {
     Ring ring;
-    ring.Reset(/*min_start_samples=*/288);  // 6 ms.
+    ring.Reset(/*min_start_samples=*/288);  // 6 ms stereo frames.
 
-    std::vector<int16_t> in1(192);
-    for (size_t i = 0; i < in1.size(); ++i) in1[i] = static_cast<int16_t>(100 + i);
-    ok &= Expect(ring.Write(in1.data(), in1.size()) == 192, "write 192 samples");
+    constexpr size_t kInFrames = 192;
+    std::vector<int16_t> in1(kInFrames * kCh);
+    for (size_t i = 0; i < kInFrames; ++i) {
+      in1[i * kCh] = static_cast<int16_t>(100 + i);
+      in1[i * kCh + 1] = static_cast<int16_t>(-100 - static_cast<int>(i));
+    }
+    ok &= Expect(ring.Write(in1.data(), kInFrames) == kInFrames, "write 192 stereo frames");
 
-    // Below 288-sample threshold: first render returns silence, zero underruns.
-    std::vector<int16_t> out(128, 777);
-    ok &= Expect(ring.Render(out.data(), out.size()) == 0,
+    // Below 288-frame threshold: first render returns silence, zero underruns.
+    std::vector<int16_t> out(128 * kCh, 777);
+    ok &= Expect(ring.Render(out.data(), 128) == 0,
                  "below prebuffer threshold must output silence");
     ok &= Expect(ring.UnderrunEvents() == 0, "priming silence must not count as underrun");
     for (int16_t v : out) ok &= Expect(v == 0, "priming buffer must be zeroed");
 
     // Second render crosses priming wait deadline (128 + 192 >= 288) -> releases short sound!
-    std::vector<int16_t> out2(192, 0);
-    const size_t rendered = ring.Render(out2.data(), out2.size());
-    ok &= Expect(rendered == 192, "isolated short sound must release after priming deadline");
-    for (size_t i = 0; i < 192; ++i) {
-      ok &= Expect(out2[i] == in1[i], "1.0x unity pass-through must be bit-exact");
+    std::vector<int16_t> out2(kInFrames * kCh, 0);
+    const size_t rendered = ring.Render(out2.data(), kInFrames);
+    ok &= Expect(rendered == kInFrames, "isolated short sound must release after priming deadline");
+    for (size_t i = 0; i < in1.size(); ++i) {
+      ok &= Expect(out2[i] == in1[i], "1.0x unity stereo pass-through must be bit-exact");
     }
 
-    // Wrap around full kCapacity (16384) multiple times at unity 1.0x.
+    // Wrap around full kCapacity (16384 frames) multiple times at unity 1.0x.
     ring.Reset(288);
     int16_t seq = 1;
-    std::vector<int16_t> chunk(480);
-    std::vector<int16_t> pull(480);
+    constexpr size_t kChunkFrames = 480;
+    std::vector<int16_t> chunk(kChunkFrames * kCh);
+    std::vector<int16_t> pull(kChunkFrames * kCh);
     for (int iter = 0; iter < 80; ++iter) {
-      for (size_t i = 0; i < chunk.size(); ++i) {
-        chunk[i] = static_cast<int16_t>((seq++) & 0x3FFF);
+      for (size_t i = 0; i < kChunkFrames; ++i) {
+        const int16_t val = static_cast<int16_t>((seq++) & 0x3FFF);
+        chunk[i * kCh] = val;
+        chunk[i * kCh + 1] = static_cast<int16_t>(-val);
       }
-      ok &= Expect(ring.Write(chunk.data(), chunk.size()) == chunk.size(),
-                   "wrap-around write must succeed");
-      const size_t got = ring.Render(pull.data(), pull.size());
-      ok &= Expect(got == pull.size(), "wrap-around render must produce full frame");
+      ok &= Expect(ring.Write(chunk.data(), kChunkFrames) == kChunkFrames,
+                   "wrap-around stereo write must succeed");
+      const size_t got = ring.Render(pull.data(), kChunkFrames);
+      ok &= Expect(got == kChunkFrames, "wrap-around render must produce full stereo frame");
       for (size_t i = 0; i < pull.size(); ++i) {
-        ok &= Expect(pull[i] == chunk[i], "wrap-around 1.0x samples must match");
+        ok &= Expect(pull[i] == chunk[i], "wrap-around 1.0x stereo samples must match");
       }
     }
     ok &= Expect(ring.UnderrunEvents() == 0, "steady wrap-around must have 0 underruns");
   }
 
-  // 2. Linear-interpolation resampler accuracy at 1.035x (speed-up) and 0.985x (slow-down).
+  // 2. Linear-interpolation resampler accuracy at 1.035x (speed-up) and 0.985x (slow-down)
+  //    with distinct L/R channels.
   {
     Ring ring;
     ring.Reset(288);
-    // Ramp s[n] = n * 10 so exact linear interpolation is easy to check.
-    std::vector<int16_t> ramp(2000);
-    for (size_t i = 0; i < ramp.size(); ++i) {
-      ramp[i] = static_cast<int16_t>(i * 10);
+    constexpr size_t kRampFrames = 2000;
+    std::vector<int16_t> ramp(kRampFrames * kCh);
+    for (size_t i = 0; i < kRampFrames; ++i) {
+      ramp[i * kCh] = static_cast<int16_t>(i * 10);
+      ramp[i * kCh + 1] = static_cast<int16_t>(-static_cast<int>(i) * 10);
     }
-    ring.Write(ramp.data(), ramp.size());
+    ring.Write(ramp.data(), kRampFrames);
     ring.SetPlaybackRatio(1.035f);
 
-    std::vector<int16_t> out(1000, 0);
-    const size_t n = ring.Render(out.data(), out.size());
-    ok &= Expect(n == 1000, "1.035x render must produce 1000 samples");
-    const size_t consumed = 2000 - ring.QueuedSamples();
+    std::vector<int16_t> out(1000 * kCh, 0);
+    const size_t n = ring.Render(out.data(), 1000);
+    ok &= Expect(n == 1000, "1.035x render must produce 1000 stereo frames");
+    const size_t consumed = kRampFrames - ring.QueuedSamples();
     ok &= Expect(consumed == 1034 || consumed == 1035,
-                 "1.035x must consume ~1035 input samples for 1000 output");
-    // Sample 100 should correspond to input position 100 * 1.035 = 103.5 -> value 1035.
-    ok &= Expect(std::abs(out[100] - 1035) <= 1,
-                 "1.035x linear interpolation at index 100 must be ~1035");
+                 "1.035x must consume ~1035 input stereo frames for 1000 output");
+    // Frame 100 -> input position 103.5 -> L=~1035, R=~-1035.
+    ok &= Expect(std::abs(out[100 * kCh] - 1035) <= 1 &&
+                     std::abs(out[100 * kCh + 1] + 1035) <= 1,
+                 "1.035x stereo linear interpolation at frame 100 must be ~(+1035, -1035)");
 
     // Slow-down 0.985x check.
     ring.Reset(288);
-    ring.Write(ramp.data(), ramp.size());
+    ring.Write(ramp.data(), kRampFrames);
     ring.SetPlaybackRatio(0.985f);
     std::fill(out.begin(), out.end(), 0);
-    ok &= Expect(ring.Render(out.data(), out.size()) == 1000,
-                 "0.985x render must produce 1000 samples");
-    const size_t consumed_slow = 2000 - ring.QueuedSamples();
+    ok &= Expect(ring.Render(out.data(), 1000) == 1000,
+                 "0.985x render must produce 1000 stereo frames");
+    const size_t consumed_slow = kRampFrames - ring.QueuedSamples();
     ok &= Expect(consumed_slow == 984 || consumed_slow == 985,
-                 "0.985x must consume ~985 input samples for 1000 output");
-    // Sample 200 -> input position 197.0 -> value 1970.
-    ok &= Expect(std::abs(out[200] - 1970) <= 1,
-                 "0.985x linear interpolation at index 200 must be ~1970");
+                 "0.985x must consume ~985 input stereo frames for 1000 output");
+    // Frame 200 -> input position 197.0 -> L=~1970, R=~-1970.
+    ok &= Expect(std::abs(out[200 * kCh] - 1970) <= 1 &&
+                     std::abs(out[200 * kCh + 1] + 1970) <= 1,
+                 "0.985x stereo linear interpolation at frame 200 must be ~(+1970, -1970)");
   }
 
   // 3. End-of-buffer boundary with 1.035x ratio + extreme INT16 values (no unsigned underflow).
   {
     Ring ring;
     ring.Reset(48);
-    std::vector<int16_t> extreme(100);
-    for (size_t i = 0; i < extreme.size(); ++i) {
-      extreme[i] = (i % 2 == 0) ? std::numeric_limits<int16_t>::max()
-                                : std::numeric_limits<int16_t>::min();
+    constexpr size_t kExtremeFrames = 100;
+    std::vector<int16_t> extreme(kExtremeFrames * kCh);
+    for (size_t i = 0; i < kExtremeFrames; ++i) {
+      extreme[i * kCh] = (i % 2 == 0) ? std::numeric_limits<int16_t>::max()
+                                      : std::numeric_limits<int16_t>::min();
+      extreme[i * kCh + 1] = (i % 2 == 0) ? std::numeric_limits<int16_t>::min()
+                                          : std::numeric_limits<int16_t>::max();
     }
-    ring.Write(extreme.data(), extreme.size());
+    ring.Write(extreme.data(), kExtremeFrames);
     ring.SetPlaybackRatio(1.035f);
-    std::vector<int16_t> out(256, 123);
-    const size_t rendered = ring.Render(out.data(), out.size());
+    std::vector<int16_t> out(256 * kCh, 123);
+    const size_t rendered = ring.Render(out.data(), 256);
     ok &= Expect(rendered > 0 && rendered < 256,
-                 "draining 100 samples into 256-frame output must detect partial underrun");
-    ok &= Expect(ring.QueuedSamples() == 0, "queued samples must be 0 after full drain");
+                 "draining 100 stereo frames into 256-frame output must detect partial underrun");
+    ok &= Expect(ring.QueuedSamples() == 0, "queued frames must be 0 after full drain");
     ok &= Expect(ring.UnderrunEvents() == 1, "drain past end must emit exactly 1 underrun");
-    for (size_t i = rendered; i < out.size(); ++i) {
-      ok &= Expect(out[i] == 0, "underrun tail must be zero-filled");
+    for (size_t i = rendered * kCh; i < out.size(); ++i) {
+      ok &= Expect(out[i] == 0, "underrun stereo tail must be zero-filled");
     }
 
-    // Recovery after underrun must apply a smooth 2 ms linear fade-in.
-    std::vector<int16_t> loud(480, 20000);
-    ring.Write(loud.data(), loud.size());
+    // Recovery after underrun must apply a smooth 2 ms linear fade-in on both L/R channels.
+    std::vector<int16_t> loud(480 * kCh);
+    for (size_t i = 0; i < 480; ++i) {
+      loud[i * kCh] = 20000;
+      loud[i * kCh + 1] = -20000;
+    }
+    ring.Write(loud.data(), 480);
     ring.SetPlaybackRatio(1.0f);
-    std::vector<int16_t> rec(200, 0);
-    ok &= Expect(ring.Render(rec.data(), rec.size()) == 200, "recovery render must succeed");
-    ok &= Expect(rec[0] > 0 && rec[0] < 500, "underrun recovery must fade in from near zero");
-    ok &= Expect(rec[Ring::kFadeInSamples - 1] == 20000,
-                 "underrun recovery must reach full amplitude after 2 ms");
+    std::vector<int16_t> rec(200 * kCh, 0);
+    ok &= Expect(ring.Render(rec.data(), 200) == 200, "recovery stereo render must succeed");
+    ok &= Expect(rec[0] > 0 && rec[0] < 500 && rec[1] < 0 && rec[1] > -500,
+                 "underrun recovery must fade in L/R from near zero");
+    ok &= Expect(rec[(Ring::kFadeInSamples - 1) * kCh] == 20000 &&
+                     rec[(Ring::kFadeInSamples - 1) * kCh + 1] == -20000,
+                 "underrun recovery must reach full stereo amplitude after 2 ms");
   }
 
   // 4. Lock-free RequestTrimToLatest must jump read cursor and apply 2 ms fade-in.
   {
     Ring ring;
     ring.Reset(288);
-    std::vector<int16_t> old_audio(4800, 1000);   // 100 ms old audio.
-    std::vector<int16_t> new_audio(480, 24000);   // 10 ms newest audio.
-    ring.Write(old_audio.data(), old_audio.size());
-    ring.Write(new_audio.data(), new_audio.size());
+    std::vector<int16_t> old_audio(4800 * kCh, 1000);  // 100 ms old stereo audio.
+    std::vector<int16_t> new_audio(480 * kCh);         // 10 ms newest stereo audio.
+    for (size_t i = 0; i < 480; ++i) {
+      new_audio[i * kCh] = 24000;
+      new_audio[i * kCh + 1] = -24000;
+    }
+    ring.Write(old_audio.data(), 4800);
+    ring.Write(new_audio.data(), 480);
     ring.RequestTrimToLatest(480);  // Keep only the newest 10 ms.
     ok &= Expect(ring.QueuedSamples() == 480,
                  "QueuedSamples must reflect pending lock-free trim immediately");
 
-    std::vector<int16_t> out(200, 0);
-    ok &= Expect(ring.Render(out.data(), out.size()) == 200,
-                 "post-trim render must play newest audio");
-    ok &= Expect(out[0] > 0 && out[0] < 500,
-                 "post-trim first sample must apply 2 ms fade-in");
+    std::vector<int16_t> out(200 * kCh, 0);
+    ok &= Expect(ring.Render(out.data(), 200) == 200,
+                 "post-trim stereo render must play newest audio");
+    ok &= Expect(out[0] > 0 && out[0] < 500 && out[1] < 0 && out[1] > -500,
+                 "post-trim first stereo frame must apply 2 ms fade-in");
     for (size_t i = 1; i < Ring::kFadeInSamples; ++i) {
-      ok &= Expect(out[i] >= out[i - 1], "post-trim fade-in must be monotonic");
+      ok &= Expect(out[i * kCh] >= out[(i - 1) * kCh] &&
+                       out[i * kCh + 1] <= out[(i - 1) * kCh + 1],
+                   "post-trim stereo fade-in must be monotonic on L/R");
     }
-    ok &= Expect(out[Ring::kFadeInSamples - 1] == 24000 &&
-                     out[Ring::kFadeInSamples] == 24000,
-                 "post-trim audio must play newest 24000 PCM after fade-in");
+    ok &= Expect(out[(Ring::kFadeInSamples - 1) * kCh] == 24000 &&
+                     out[(Ring::kFadeInSamples - 1) * kCh + 1] == -24000 &&
+                     out[Ring::kFadeInSamples * kCh] == 24000 &&
+                     out[Ring::kFadeInSamples * kCh + 1] == -24000,
+                 "post-trim audio must play newest (+24000, -24000) PCM after fade-in");
   }
 
   // 5. Concurrent SPSC stress test under ASan/UBSan.
@@ -463,17 +530,19 @@ bool TestSpscAudioRingBufferAndResampler() {
     std::atomic<uint64_t> rendered_total{0};
 
     std::thread consumer([&]() {
-      std::vector<int16_t> buf(192);
+      constexpr size_t kRenderFrames = 192;
+      std::vector<int16_t> buf(kRenderFrames * kCh);
       while (!done.load(std::memory_order_acquire)) {
-        rendered_total.fetch_add(ring.Render(buf.data(), buf.size()),
+        rendered_total.fetch_add(ring.Render(buf.data(), kRenderFrames),
                                  std::memory_order_relaxed);
         std::this_thread::yield();
       }
-      rendered_total.fetch_add(ring.Render(buf.data(), buf.size()),
+      rendered_total.fetch_add(ring.Render(buf.data(), kRenderFrames),
                                std::memory_order_relaxed);
     });
 
-    std::vector<int16_t> frame(480, 1234);
+    constexpr size_t kPushFrames = 480;
+    std::vector<int16_t> frame(kPushFrames * kCh, 1234);
     for (int i = 0; i < 600; ++i) {
       if (i % 50 == 25) {
         ring.SetPlaybackRatio(1.03f);
@@ -485,15 +554,35 @@ bool TestSpscAudioRingBufferAndResampler() {
       if (ring.QueuedSamples() > 4800) {
         ring.RequestTrimToLatest(288);
       }
-      if (ring.FreeSpaceForWrite() >= frame.size()) {
-        ring.Write(frame.data(), frame.size());
+      if (ring.FreeSpaceForWrite() >= kPushFrames) {
+        ring.Write(frame.data(), kPushFrames);
       }
       std::this_thread::yield();
     }
     done.store(true, std::memory_order_release);
     consumer.join();
     ok &= Expect(rendered_total.load() > 0,
-                 "concurrent SPSC stress test must render samples cleanly");
+                 "concurrent SPSC stress test must render stereo frames cleanly");
+  }
+
+  // 6. Mono output fallback (output_channels == 1) downmixes stereo frames safely.
+  {
+    Ring ring;
+    ring.Reset(48);
+    constexpr size_t kFrames = 64;
+    std::vector<int16_t> stereo_in(kFrames * kCh);
+    for (size_t i = 0; i < kFrames; ++i) {
+      stereo_in[i * kCh] = 20000;
+      stereo_in[i * kCh + 1] = 10000;
+    }
+    ring.Write(stereo_in.data(), kFrames);
+    std::vector<int16_t> mono_out(kFrames, 0);
+    ok &= Expect(ring.Render(mono_out.data(), kFrames, /*output_channels=*/1) == kFrames,
+                 "mono fallback render must output exact frame count");
+    for (size_t i = 0; i < kFrames; ++i) {
+      ok &= Expect(mono_out[i] == 15000,
+                   "mono fallback render must average stereo L/R cleanly");
+    }
   }
 
   return ok;
@@ -1182,6 +1271,80 @@ bool TestWasapiPcmConverter() {
     }
     ok &= Expect(out_w192.size() == 480 && out_c192 == out_w192,
                  "192->48 kHz chunked ramp must match whole-buffer 480 samples bit-for-bit");
+  }
+
+  // 6. 2ch stereo output mode: 48 kHz direct pass-through, mono->stereo duplication,
+  //    5.1 surround downmix with L/R separation, and 44.1/96 kHz stereo resampling.
+  {
+    const auto desc_48_st = ParseWasapiFormatHeader(
+        crossdesk::kWaveFormatTagPcm, 2, 48000, 16, 4, 0, 0, nullptr);
+    WasapiPcmConverter conv;
+    ok &= Expect(!conv.Configure(desc_48_st, 0u) && !conv.Configure(desc_48_st, 3u),
+                 "WASAPI converter must reject invalid output_channels outside {1, 2}");
+    ok &= Expect(conv.Configure(desc_48_st, 2u) && conv.IsDirect48k() &&
+                     conv.OutputChannels() == 2u,
+                 "48 kHz stereo S16 must configure direct 2ch pass-through");
+    const std::vector<int16_t> st_in = {12000, -12000, 32767, -32768, 0, 500};
+    std::vector<int16_t> st_out;
+    ok &= Expect(conv.Convert(reinterpret_cast<const uint8_t*>(st_in.data()), 3,
+                              false, st_out) == st_in.size() &&
+                     st_out == st_in,
+                 "48 kHz stereo S16 direct pass-through must preserve L/R bit-for-bit");
+
+    // 1ch mono input duplicated cleanly to both stereo channels.
+    const auto desc_48_mono = ParseWasapiFormatHeader(
+        crossdesk::kWaveFormatTagPcm, 1, 48000, 16, 2, 0, 0, nullptr);
+    ok &= Expect(conv.Configure(desc_48_mono, 2u), "configure 1ch->2ch duplication");
+    const std::vector<int16_t> mono_in = {4321, -8765};
+    ok &= Expect(conv.Convert(reinterpret_cast<const uint8_t*>(mono_in.data()), 2,
+                              false, st_out) == 4 &&
+                     st_out == std::vector<int16_t>{4321, 4321, -8765, -8765},
+                 "1ch->2ch stereo mode must duplicate mono sample to both L and R");
+
+    // 5.1 surround downmix preserves L/R separation and skips LFE.
+    const auto desc_51 = ParseWasapiFormatHeader(
+        crossdesk::kWaveFormatTagIeeeFloat, 6, 48000, 32, 24, 0, 0, nullptr);
+    ok &= Expect(conv.Configure(desc_51, 2u), "configure 5.1->2ch stereo downmix");
+    const std::vector<float> surr = {
+        1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,  // FL only + LFE (LFE ignored)
+        0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f,  // FR only + LFE (LFE ignored)
+    };
+    ok &= Expect(conv.Convert(reinterpret_cast<const uint8_t*>(surr.data()), 2,
+                              false, st_out) == 4 &&
+                     st_out[0] > 10000 && st_out[1] == 0 &&
+                     st_out[2] == 0 && st_out[3] > 10000,
+                 "5.1->2ch stereo downmix must keep FL/FR separation and skip LFE");
+
+    // 96->48 kHz 2ch stereo chunk-boundary resampling preserves opposite-sign L/R.
+    const auto desc_96_st = ParseWasapiFormatHeader(
+        crossdesk::kWaveFormatTagIeeeFloat, 2, 96000, 32, 8, 0, 0, nullptr);
+    constexpr size_t kFrames96 = 1920;
+    std::vector<float> ramp96(kFrames96 * 2u);
+    for (size_t i = 0; i < kFrames96; ++i) {
+      const float v = static_cast<float>(static_cast<double>(i) / 4000.0);
+      ramp96[i * 2u] = v;
+      ramp96[i * 2u + 1u] = -v;
+    }
+    WasapiPcmConverter w96;
+    WasapiPcmConverter c96;
+    ok &= Expect(w96.Configure(desc_96_st, 2u) && c96.Configure(desc_96_st, 2u),
+                 "configure 96 kHz stereo resampler");
+    std::vector<int16_t> out_w;
+    std::vector<int16_t> out_c;
+    w96.Convert(reinterpret_cast<const uint8_t*>(ramp96.data()), kFrames96,
+                false, out_w);
+    const std::array<size_t, 5> cuts = {1, 3, 5, 951, 960};
+    size_t pos = 0;
+    for (size_t c : cuts) {
+      c96.ConvertAndAppend(
+          reinterpret_cast<const uint8_t*>(ramp96.data() + pos * 2u),
+          c, false, out_c);
+      pos += c;
+    }
+    ok &= Expect(out_w.size() == 960 * 2u && out_c == out_w &&
+                     out_w[100 * 2u] > 0 &&
+                     std::abs(out_w[100 * 2u] + out_w[100 * 2u + 1u]) <= 1,
+                 "96->48 kHz stereo chunked ramp must match whole-buffer bit-for-bit with L/R separation");
   }
 
   return ok;

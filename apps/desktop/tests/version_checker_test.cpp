@@ -209,23 +209,32 @@ bool TestUpdateMirrorCore() {
                       true);
   }
 
+  // Manual browser downloads bypass in-app Ed25519 + SHA-256 verification and
+  // must NEVER be rewritten through untrusted third-party proxy mirrors.
   ok &= ExpectEqual(
-      "manual download URL uses effective mirror in Auto mode",
+      "manual download URL keeps canonical GitHub URL in Auto mode even with effective proxy mirror",
       RewriteManualDownloadUrl(canonical_asset, UpdateMirror::Auto, UpdateMirror::GhProxyOrg) ==
-          "https://gh-proxy.org/" + canonical_asset,
+          canonical_asset,
       true);
   ok &= ExpectEqual(
-      "manual download URL defaults to Direct in Auto mode without effective mirror",
+      "manual download URL keeps canonical GitHub URL in Auto mode without effective mirror",
       RewriteManualDownloadUrl(canonical_asset, UpdateMirror::Auto, std::nullopt) ==
           canonical_asset,
       true);
   ok &= ExpectEqual(
-      "manual download URL strictly honors manual mirror over prior Auto mirror",
-      RewriteManualDownloadUrl(canonical_asset, UpdateMirror::WgetLa, UpdateMirror::GhProxyCom) ==
-              "https://wget.la/" + canonical_asset &&
-          RewriteManualDownloadUrl(canonical_asset, UpdateMirror::Direct,
-                                   UpdateMirror::GhProxyCom) == canonical_asset,
+      "manual download URL keeps canonical GitHub URL in Direct mode",
+      RewriteManualDownloadUrl(canonical_asset, UpdateMirror::Direct, UpdateMirror::GhProxyCom) ==
+          canonical_asset,
       true);
+  for (const auto mirror : builtin_mirrors) {
+    ok &= ExpectEqual(
+        std::string("manual download URL refuses proxy rewrite for ") +
+            std::string(UpdateMirrorHost(mirror)),
+        RewriteManualDownloadUrl(canonical_asset, mirror, mirror) == canonical_asset &&
+            RewriteManualDownloadUrl(canonical_asset, UpdateMirror::Auto, mirror) ==
+                canonical_asset,
+        true);
+  }
   ok &= ExpectEqual(
       "manual download URL never proxies releases HTML page",
       RewriteManualDownloadUrl(crossdesk::kUpdateReleasesPageUrl, UpdateMirror::GhProxyCom,
@@ -456,6 +465,76 @@ bool TestUpdateMirrorCore() {
       }
       ok &= ExpectEqual("VerifyEnvelope rejects mirror-rewritten URL in signed payload",
                         rejected_mirrored, true);
+
+      // Portable artifact Ed25519 envelope verification accepts valid official portable
+      // payloads and rejects platform mismatch or tampered signatures.
+      const std::string portable_asset =
+          "https://github.com/Dawnnnnnn/crossdeck/releases/download/v1.7.14/"
+          "crossdeck-win-x64-portable-v1.7.14.zip";
+      const nlohmann::json portable_payload = {
+          {"schema", 1},
+          {"platform", "windows-x64-portable"},
+          {"version", "1.7.14"},
+          {"filename", "crossdeck-win-x64-portable-v1.7.14.zip"},
+          {"url", portable_asset},
+          {"sha256", digest},
+          {"size", content.size()},
+      };
+      const std::string portable_payload_str = portable_payload.dump();
+      const std::string portable_sig = SignPayload(key.get(), portable_payload_str);
+      const nlohmann::json portable_manifest = {
+          {"latest_version", "1.7.14"},
+          {"downloads",
+           {{"windows-x64-portable",
+             {{"version", "1.7.14"},
+              {"filename", "crossdeck-win-x64-portable-v1.7.14.zip"},
+              {"url", portable_asset},
+              {"update",
+               {{"payload", portable_payload_str},
+                {"signature", portable_sig}}}}}}},
+      };
+      const std::string portable_manifest_json = portable_manifest.dump();
+      const std::string extracted_portable_env =
+          crossdesk::updater::SignedDownload(portable_manifest_json, "windows-x64-portable");
+      ok &= ExpectEqual(
+          "SignedDownload + VerifyPortableEnvelope verify valid portable artifact",
+          crossdesk::updater::VerifyPortableEnvelope(
+              extracted_portable_env, pub_hex, "windows-x64-portable", "1.7.14", portable_asset),
+          true);
+      ok &= ExpectEqual(
+          "VerifyPortableEnvelope rejects mismatched platform, version, or URL",
+          crossdesk::updater::VerifyPortableEnvelope(
+              extracted_portable_env, pub_hex, "windows-x86-portable", "1.7.14", portable_asset) ||
+              crossdesk::updater::VerifyPortableEnvelope(
+                  extracted_portable_env, pub_hex, "windows-x64", "1.7.14", portable_asset) ||
+              crossdesk::updater::VerifyPortableEnvelope(
+                  extracted_portable_env, pub_hex, "windows-x64-portable", "1.7.15",
+                  portable_asset) ||
+              crossdesk::updater::VerifyPortableEnvelope(
+                  extracted_portable_env, pub_hex, "windows-x64-portable", "1.7.14",
+                  RewriteDownloadUrl(portable_asset, UpdateMirror::GhProxyCom)) ||
+              crossdesk::updater::VerifyPortableEnvelope(
+                  "", pub_hex, "windows-x64-portable", "1.7.14", portable_asset),
+          false);
+      std::string bad_portable_sig = portable_sig;
+      bad_portable_sig[0] = (bad_portable_sig[0] == 'a') ? 'b' : 'a';
+      const std::string bad_portable_env =
+          nlohmann::json{{"payload", portable_payload_str}, {"signature", bad_portable_sig}}.dump();
+      ok &= ExpectEqual(
+          "VerifyPortableEnvelope rejects tampered portable signature",
+          crossdesk::updater::VerifyPortableEnvelope(
+              bad_portable_env, pub_hex, "windows-x64-portable", "1.7.14", portable_asset),
+          false);
+      // In-place installer VerifyEnvelope must still reject portable platform keys.
+      bool installer_rejected_portable = false;
+      try {
+        (void)crossdesk::updater::VerifyEnvelope(
+            extracted_portable_env, pub_hex, "windows-x64-portable", "1.7.13");
+      } catch (const std::exception&) {
+        installer_rejected_portable = true;
+      }
+      ok &= ExpectEqual("in-place VerifyEnvelope still rejects portable platform",
+                        installer_rejected_portable, true);
 
       // DownloadPackage must also reject a non-canonical artifact.url before any network I/O.
       crossdesk::updater::Artifact tampered_artifact = verified_artifact;

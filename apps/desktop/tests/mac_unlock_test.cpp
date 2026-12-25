@@ -702,6 +702,39 @@ bool TestMacUnlockHelpersAndBackoffStateMachine() {
     ok &= Expect(backoff.IsCoolingDown(t0 + 299s), "TriggerCooldown must last 5 minutes");
     ok &= Expect(!backoff.IsCoolingDown(t0 + 300s), "TriggerCooldown expires after 5 minutes");
   }
+
+  // 6. Pure-C++ UTF-8 -> UTF-16 decoder & SIP lock-screen path validation.
+  {
+    std::vector<uint16_t> units;
+    ok &= Expect(DecodeUtf8ToUtf16Units("Ab1!", units) &&
+                     units == std::vector<uint16_t>{'A', 'b', '1', '!'},
+                 "ASCII UTF-8 must decode into matching UTF-16 units");
+    // BMP non-ASCII (U+4E2D) + supplementary plane emoji (U+1F600 -> D83D DE00).
+    ok &= Expect(DecodeUtf8ToUtf16Units("\xE4\xB8\xAD\xF0\x9F\x98\x80", units) &&
+                     units == std::vector<uint16_t>{0x4E2Du, 0xD83Du, 0xDE00u},
+                 "BMP and supplementary UTF-8 must decode into exact UTF-16 units");
+    ok &= Expect(!DecodeUtf8ToUtf16Units("", units) && units.empty(),
+                 "empty UTF-8 password must be rejected");
+    ok &= Expect(!DecodeUtf8ToUtf16Units(std::string_view("a\0b", 3), units) && units.empty(),
+                 "embedded NUL must be rejected");
+    ok &= Expect(!DecodeUtf8ToUtf16Units("\xC0\xAF", units) && units.empty(),
+                 "overlong UTF-8 sequence must be rejected");
+    ok &= Expect(!DecodeUtf8ToUtf16Units("\xED\xA0\x80", units) && units.empty(),
+                 "UTF-16 surrogate code point in UTF-8 must be rejected");
+    ok &= Expect(!DecodeUtf8ToUtf16Units("abcd", units, 3) && units.empty(),
+                 "exceeding max_units must fail and clear output buffer");
+
+    ok &= Expect(IsAllowedLockScreenExecutablePath(
+                     "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"),
+                 "SIP loginwindow binary path must be accepted");
+    ok &= Expect(IsAllowedLockScreenExecutablePath(
+                     "/System/Library/CoreServices/ScreenSaverEngine.app/Contents/MacOS/ScreenSaverEngine"),
+                 "SIP ScreenSaverEngine binary path must be accepted");
+    ok &= Expect(!IsAllowedLockScreenExecutablePath("/Applications/loginwindow") &&
+                     !IsAllowedLockScreenExecutablePath("/System/Library/../tmp/loginwindow") &&
+                     !IsAllowedLockScreenExecutablePath("/System/Library/CoreServices/Finder"),
+                 "non-SIP, traversal, or non-lockscreen executable paths must be rejected");
+  }
   return ok;
 }
 

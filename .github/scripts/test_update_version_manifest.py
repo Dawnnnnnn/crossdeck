@@ -232,13 +232,20 @@ class ManifestTest(unittest.TestCase):
                                    "crossdeck-win-x64-portable-v1.7.12-3-20261217.zip",
                                    release_tag="v1.7.12-3-20261217")
         self.assertIn("update", downloads["windows-x64"])
-        self.assertNotIn("update", downloads["windows-x64-portable"])
+        self.assertIn("update", downloads["windows-x64-portable"])
         envelope = downloads["windows-x64"]["update"]
         payload = json.loads(envelope["payload"])
         self.assertEqual(
             payload["url"],
             manifest.DOWNLOAD_BASE + "v1.7.12-3-20261217/crossdeck-win-x64-v1.7.12-3-20261217.exe")
         self.assertEqual(len(envelope["signature"]), 128)
+        portable_envelope = downloads["windows-x64-portable"]["update"]
+        portable_payload = json.loads(portable_envelope["payload"])
+        self.assertEqual(portable_payload["platform"], "windows-x64-portable")
+        self.assertEqual(
+            portable_payload["url"],
+            manifest.DOWNLOAD_BASE + "v1.7.12-3-20261217/crossdeck-win-x64-portable-v1.7.12-3-20261217.zip")
+        self.assertEqual(len(portable_envelope["signature"]), 128)
 
     def test_combined_hotfix_signed_android_replaces_unsigned_base_entry(self):
         current = copy.deepcopy(self.current)

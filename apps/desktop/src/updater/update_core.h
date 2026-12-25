@@ -53,6 +53,11 @@ class TransientDownloadError : public std::runtime_error {
 Artifact VerifyEnvelope(const std::string& envelope, const std::string& public_key,
                         const std::string& platform,
                         const std::string& current_version);
+// Verify a signed manifest envelope for a portable build (metadata integrity
+// only; portable builds never invoke the in-place installer).
+bool VerifyPortableEnvelope(const std::string& envelope, const std::string& public_key,
+                            const std::string& platform, const std::string& expected_version,
+                            const std::string& expected_download_url);
 std::string PublicKey();
 std::string BuildVersion();
 std::string PlatformKey(const fs::path& executable, bool portable = false);

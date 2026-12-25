@@ -131,7 +131,7 @@ def artifact_downloads(directory, release_tag=None):
                     hasher.update(chunk)
                 digest = hasher.hexdigest()
             downloads[key].update(size=path.stat().st_size, sha256=digest)
-            if private_key and key.startswith(("windows-", "macos-", "linux-")) and "portable" not in key:
+            if private_key and key.startswith(("windows-", "macos-", "linux-")):
                 payload = json.dumps({
                     "schema": 1, "platform": key, "version": metadata["version"],
                     "url": asset_url, "filename": path.name,

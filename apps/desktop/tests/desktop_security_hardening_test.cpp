@@ -624,14 +624,69 @@ bool TestConfigCenterUpdateMirrorAndHudStyle() {
   std::filesystem::create_directories(root, ec);
   const auto ini_path = root / "config.ini";
 
-  // 1. Fresh config defaults: update_mirror=Auto, game_mode_hud_style=1 (Translucent).
+  // 1. Fresh config defaults: update_mirror=Auto, game_mode_hud_style=0 (Off),
+  //    keep_awake=ac, enable_daemon=true, port_forward_mode=0, wayland_notice_suppressed=false.
   {
     ConfigCenter cfg(ini_path, ConfigCenter::LoadMode::RepairFile);
     ok &= Expect(cfg.GetUpdateMirror() == UpdateMirror::Auto,
                  "default update_mirror must be Auto");
     ok &= Expect(cfg.GetGameModeHudStyle() ==
-                     ConfigCenter::kGameModeHudStyleTranslucent,
-                 "default game_mode_hud_style must be Translucent (1)");
+                     ConfigCenter::kGameModeHudStyleOff,
+                 "default game_mode_hud_style must be Off (0)");
+    ok &= Expect(cfg.GetKeepAwakeMode() == crossdesk::KeepAwakeMode::ac,
+                 "default keep_awake must be ac");
+    ok &= Expect(cfg.IsEnableDaemon(),
+                 "default enable_daemon must be true");
+    ok &= Expect(cfg.GetPortForwardMode() == ConfigCenter::kPortForwardModeDisabled,
+                 "default port_forward_mode must be Disabled (0)");
+    ok &= Expect(!cfg.IsWaylandNoticeSuppressed(),
+                 "default wayland_notice_suppressed must be false");
+  }
+
+  // 1b. Legacy INI with game_mode_hud_style=1 (without v2 migration flag)
+  //     migrates once to Off (0); subsequent explicit user choices persist.
+  {
+    {
+      std::ofstream out(ini_path, std::ios::binary | std::ios::trunc);
+      out << "[Settings]\ngame_mode_hud_style = 1\n";
+    }
+    {
+      ConfigCenter migrated(ini_path, ConfigCenter::LoadMode::RepairFile);
+      ok &= Expect(migrated.GetGameModeHudStyle() ==
+                       ConfigCenter::kGameModeHudStyleOff,
+                   "legacy unmigrated game_mode_hud_style=1 must migrate once to Off (0)");
+      ok &= Expect(migrated.SetGameModeHudStyle(
+                       ConfigCenter::kGameModeHudStyleTranslucent) == 0 &&
+                       migrated.GetGameModeHudStyle() ==
+                           ConfigCenter::kGameModeHudStyleTranslucent,
+                   "explicit game_mode_hud_style=1 after migration must succeed");
+    }
+    {
+      ConfigCenter reloaded(ini_path, ConfigCenter::LoadMode::ReadOnly);
+      ok &= Expect(reloaded.GetGameModeHudStyle() ==
+                       ConfigCenter::kGameModeHudStyleTranslucent,
+                   "post-migration explicit game_mode_hud_style=1 must be preserved");
+    }
+    // KeepAwakeMode invalid fallback to ac, plus wayland_notice_suppressed roundtrip.
+    {
+      std::ofstream out(ini_path, std::ios::binary | std::ios::trunc);
+      out << "[Settings]\nkeep_awake = bogus_mode\n";
+    }
+    {
+      ConfigCenter cfg(ini_path, ConfigCenter::LoadMode::RepairFile);
+      ok &= Expect(cfg.GetKeepAwakeMode() == crossdesk::KeepAwakeMode::ac,
+                   "invalid keep_awake must fall back to ac");
+      ok &= Expect(cfg.SetKeepAwakeMode(crossdesk::KeepAwakeMode::off) == 0 &&
+                       cfg.SetWaylandNoticeSuppressed(true) == 0,
+                   "setting keep_awake=off and wayland_notice_suppressed=true must succeed");
+    }
+    {
+      ConfigCenter reloaded(ini_path, ConfigCenter::LoadMode::ReadOnly);
+      ok &= Expect(reloaded.GetKeepAwakeMode() == crossdesk::KeepAwakeMode::off &&
+                       reloaded.IsWaylandNoticeSuppressed(),
+                   "persisted keep_awake=off and wayland_notice_suppressed=true must reload");
+    }
+    std::filesystem::remove(ini_path, ec);
   }
 
   // 2. All 7 built-in UpdateMirror values persist and reload cleanly.
@@ -702,7 +757,7 @@ bool TestConfigCenterUpdateMirrorAndHudStyle() {
     }
   }
 
-  // 5. game_mode_hud_style valid roundtrip (0/1/2) & out-of-range fallback to 1.
+  // 5. game_mode_hud_style valid roundtrip (0/1/2) & out-of-range fallback to 0 (Off).
   for (int style : {0, 1, 2}) {
     {
       ConfigCenter cfg(ini_path, ConfigCenter::LoadMode::RepairFile);
@@ -718,18 +773,18 @@ bool TestConfigCenterUpdateMirrorAndHudStyle() {
   }
   {
     ConfigCenter cfg(ini_path, ConfigCenter::LoadMode::RepairFile);
-    ok &= Expect(cfg.SetGameModeHudStyle(0) == 0 &&
-                     cfg.GetGameModeHudStyle() == 0,
-                 "setting style 0 before fallback test should succeed");
+    ok &= Expect(cfg.SetGameModeHudStyle(1) == 0 &&
+                     cfg.GetGameModeHudStyle() == 1,
+                 "setting style 1 before fallback test should succeed");
     ok &= Expect(cfg.SetGameModeHudStyle(-1) == 0 &&
                      cfg.GetGameModeHudStyle() ==
-                         ConfigCenter::kGameModeHudStyleTranslucent,
-                 "negative game_mode_hud_style must fall back to Translucent (1)");
+                         ConfigCenter::kGameModeHudStyleOff,
+                 "negative game_mode_hud_style must fall back to Off (0)");
     ok &= Expect(cfg.SetGameModeHudStyle(2) == 0 &&
                      cfg.SetGameModeHudStyle(99) == 0 &&
                      cfg.GetGameModeHudStyle() ==
-                         ConfigCenter::kGameModeHudStyleTranslucent,
-                 "out-of-range high game_mode_hud_style must fall back to 1");
+                         ConfigCenter::kGameModeHudStyleOff,
+                 "out-of-range high game_mode_hud_style must fall back to Off (0)");
   }
   for (const char* bad_hud : {"-2", "3", "999", "invalid", "1abc", ""}) {
     {
@@ -738,8 +793,8 @@ bool TestConfigCenterUpdateMirrorAndHudStyle() {
     }
     ConfigCenter repaired(ini_path, ConfigCenter::LoadMode::RepairFile);
     ok &= Expect(repaired.GetGameModeHudStyle() ==
-                     ConfigCenter::kGameModeHudStyleTranslucent,
-                 "corrupt/out-of-range game_mode_hud_style in ini must fall back to 1");
+                     ConfigCenter::kGameModeHudStyleOff,
+                 "corrupt/out-of-range game_mode_hud_style in ini must fall back to Off (0)");
   }
 
   std::filesystem::remove_all(root, ec);
