@@ -27,6 +27,7 @@ class AudioEncoder : public MediaCodec {
              EncodedAudioCallback on_encoded_audio_buffer) override;
 
   std::string GetEncoderName() const override { return "Opus"; }
+  int ChannelNum() const { return channel_num_; }
 
  private:
   OpusEncoder* opus_encoder_ = nullptr;

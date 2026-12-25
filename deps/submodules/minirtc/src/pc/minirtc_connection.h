@@ -44,6 +44,7 @@ class MiniRtcConnection : public ConnectionInterface {
                           MiniRtcVideoDegradationPreference preference) override;
   int UpdateVideoChromaFormat(MiniRtcVideoChromaFormat chroma_format) override;
   int UpdateVideoHdrMode(bool hdr_10bit) override;
+  int SetAudioOutputChannels(const char* stream_id, int channels) override;
   int SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
                      const char* stream_id) override;
   int SendDataFrame(const char* data, size_t size,
@@ -56,6 +57,7 @@ class MiniRtcConnection : public ConnectionInterface {
   void ProcessIceWorkMsg(const IceWorkMsg& msg) override;
 
  private:
+  std::shared_ptr<IceTransport> GetIceTransport() const;
   void ApplyRemoteIceCandidate(const IceWorkMsg& msg);
   void FlushRemoteIceCandidates();
 
@@ -66,7 +68,9 @@ class MiniRtcConnection : public ConnectionInterface {
   MediaStreamIds media_stream_ids_;
   ConnectionCallbacks callbacks_;
 
+  mutable std::mutex ice_transport_mutex_;
   std::shared_ptr<IceTransport> ice_transport_;
+  std::map<std::string, int> audio_output_channels_;
   std::atomic_bool is_ice_transport_ready_{false};
   std::vector<IceWorkMsg> pending_ice_candidates_;
 

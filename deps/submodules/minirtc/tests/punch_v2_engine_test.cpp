@@ -2249,6 +2249,76 @@ void TestLinearFallbackStateResetSymmetricStickinessAndTokenBucketPrecheck() {
   }
 }
 
+void TestSecP102ForgedHelloAndReplayRejected() {
+  Key key_tx{};
+  Key key_wrong{};
+  Id gen{};
+  Id wrong_gen{};
+  for (size_t i = 0; i < key_tx.size(); ++i) {
+    key_tx[i] = static_cast<uint8_t>(0x31 + i);
+    key_wrong[i] = static_cast<uint8_t>(0x71 + i);
+  }
+  for (size_t i = 0; i < gen.size(); ++i) {
+    gen[i] = static_cast<uint8_t>(0x11 + i);
+    wrong_gen[i] = static_cast<uint8_t>(0x22 + i);
+  }
+
+  const int64_t now_ms = 20000;
+  const auto snap = MakeSnap(1, "192.168.1.10", 51000, "f1", "198.51.100.10",
+                             {{"192.0.2.1", 51000}, {"192.0.2.2", 51000}},
+                             now_ms);
+  const auto hello =
+      PunchHelloV2({snap}, MakeV2Config(), 1, now_ms, 180000, snap.local_ip);
+  assert(hello.has_value());
+
+  Packet pkt;
+  pkt.kind = Kind::Hello;
+  pkt.generation = gen;
+  pkt.sequence = 1;
+  pkt.payload = ControlPayload(Kind::Hello, *hello);
+  assert(!pkt.payload.empty());
+
+  const Bytes encoded = Encode(pkt, key_tx);
+  assert(encoded.size() > kHeaderSize + kTagSize);
+  assert(IsMagic(encoded.data(), encoded.size()));
+  assert(encoded[5] == static_cast<uint8_t>(Kind::Hello));
+
+  // Valid packet passes constant-time HMAC verification.
+  const auto decoded =
+      Decode(encoded.data(), encoded.size(), key_tx, Domain::Control, gen);
+  assert(decoded.has_value() && decoded->kind == Kind::Hello);
+
+  // Forged Hello with valid magic/kind header but corrupted HMAC tag MUST be
+  // rejected by Decode so no pre-auth state mutation can occur.
+  Bytes bad_tag = encoded;
+  bad_tag.back() ^= 0x01;
+  assert(IsMagic(bad_tag.data(), bad_tag.size()));
+  assert(bad_tag[5] == static_cast<uint8_t>(Kind::Hello));
+  assert(!Decode(bad_tag.data(), bad_tag.size(), key_tx, Domain::Control, gen)
+              .has_value());
+
+  // Forged Hello with completely zeroed HMAC tag MUST be rejected.
+  Bytes zero_tag = encoded;
+  for (size_t i = zero_tag.size() - kTagSize; i < zero_tag.size(); ++i) {
+    zero_tag[i] = 0;
+  }
+  assert(IsMagic(zero_tag.data(), zero_tag.size()));
+  assert(!Decode(zero_tag.data(), zero_tag.size(), key_tx, Domain::Control, gen)
+              .has_value());
+
+  // Wrong session key, wrong domain, or wrong generation ID MUST be rejected.
+  assert(!Decode(encoded.data(), encoded.size(), key_wrong, Domain::Control,
+                 gen)
+              .has_value());
+  assert(!Decode(encoded.data(), encoded.size(), key_tx, Domain::Probe, gen)
+              .has_value());
+  assert(!Decode(encoded.data(), encoded.size(), key_tx, Domain::Control,
+                 wrong_gen)
+              .has_value());
+
+  std::cout << "[PASS] TestSecP102ForgedHelloAndReplayRejected\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2273,6 +2343,7 @@ int main() {
   TestHighDensityWeightedEgressWaveRerollAimdAndStickiness();
   TestConnectedTransientMultiNicPrflxAndUniformDecay();
   TestLinearFallbackStateResetSymmetricStickinessAndTokenBucketPrecheck();
+  TestSecP102ForgedHelloAndReplayRejected();
   std::cout << "punch_v2_engine_test: ALL PASSED\n";
   return 0;
 }

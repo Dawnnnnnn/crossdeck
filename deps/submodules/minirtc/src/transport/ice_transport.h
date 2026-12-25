@@ -155,6 +155,7 @@ class IceTransport {
   int AddVideoStream(const std::string& stream_id);
   int AddAudioStream(const std::string& stream_id, MiniRtcAudioContentType content_type);
   int AddDataStream(const std::string& stream_id, bool reliable);
+  int SetAudioOutputChannels(const std::string& stream_id, int channels);
 
   std::vector<rtp::PAYLOAD_TYPE> GetNegotiatedCapabilities();
 
@@ -210,6 +211,7 @@ class IceTransport {
 
   bool ParseRtcpPacket(const uint8_t* buffer, size_t size,
                        RtcpPacketInfo* rtcp_packet_info);
+  int SendRtcpPacket(const uint8_t* data, size_t size);
   bool HandleExtendedReport(const RtcpCommonHeader& block);
   ReceiverRtt receiver_rtt_;
   uint32_t receiver_rtt_ssrc_ = 0;
@@ -245,6 +247,9 @@ class IceTransport {
   MiniRtcTurnMode turn_mode_ = MiniRtcTurnDisabled;
   bool enable_srtp_ = true;
   bool audio_data_srtp_enabled_ = false;
+  bool srtcp_enabled_ = false;
+  std::mutex audio_output_channels_mutex_;
+  std::map<std::string, int> audio_output_channels_;
   MiniRtcVideoContentType video_content_type_ = MiniRtcVideoContentTypeScreenContent;
   MiniRtcVideoQuality video_quality_ = MiniRtcVideoQualityHigh;
   int video_frame_rate_ = 60;
@@ -334,6 +339,8 @@ class IceTransport {
  private:
   std::shared_ptr<IOStatistics> ice_io_statistics_ = nullptr;
   RouteQualityMonitor route_quality_monitor_;
+  uint32_t prev_route_packets_rx_ = 0;
+  uint32_t prev_route_packets_tx_ = 0;
 
  private:
   rtp::PAYLOAD_TYPE prefered_video_payload_type_;

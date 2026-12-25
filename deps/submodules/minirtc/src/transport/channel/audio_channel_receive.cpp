@@ -28,25 +28,29 @@ void AudioChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
       ssrc_, clock_, ice_io_statistics_, red_enabled_);
   rtp_audio_receiver_->SetOnReceiveData(on_receive_audio_);
 
-  rtp_audio_receiver_->SetSendDataFunc([this](const char* data,
-                                              size_t size) -> int {
-    if (!ice_agent_) {
-      LOG_ERROR("ice_agent_ is nullptr");
-      return -1;
-    }
+  if (send_packet_func_) {
+    rtp_audio_receiver_->SetSendDataFunc(send_packet_func_);
+  } else {
+    rtp_audio_receiver_->SetSendDataFunc([this](const char* data,
+                                                size_t size) -> int {
+      if (!ice_agent_) {
+        LOG_ERROR("ice_agent_ is nullptr");
+        return -1;
+      }
 
-    auto ice_state = ice_agent_->GetIceState();
+      auto ice_state = ice_agent_->GetIceState();
 
-    if (ICE_STATE_NULLPTR == ice_state || ICE_STATE_DESTROYED == ice_state) {
-      LOG_ERROR("Ice is not connected, state = [{}]", (int)ice_state);
-      return -2;
-    }
+      if (ICE_STATE_NULLPTR == ice_state || ICE_STATE_DESTROYED == ice_state) {
+        LOG_ERROR("Ice is not connected, state = [{}]", (int)ice_state);
+        return -2;
+      }
 
-    const int result = ice_agent_->Send(data, size);
-    if (result >= 0 && ice_io_statistics_)
-      ice_io_statistics_->UpdateAudioOutboundBytes(static_cast<uint32_t>(size));
-    return result;
-  });
+      const int result = ice_agent_->Send(data, size);
+      if (result >= 0 && ice_io_statistics_)
+        ice_io_statistics_->UpdateAudioOutboundBytes(static_cast<uint32_t>(size));
+      return result;
+    });
+  }
 }
 
 void AudioChannelReceive::Destroy() {}

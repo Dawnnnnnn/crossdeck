@@ -469,6 +469,16 @@ void PacedSender::PauseProbingUntil(webrtc::Timestamp until) {
   });
 }
 
+void PacedSender::ResetProbingForRouteChange(webrtc::Timestamp now) {
+  RunOrPost([this, now] {
+    // Discard any hold window carried over from the previous route so the new
+    // route's startup probes are not immediately aborted as "probe_hold".
+    probe_pause_until_ = now;
+    pacing_controller_.AbortProbing("route_change");
+    MaybeScheduleProcessPackets();
+  });
+}
+
 void PacedSender::SetVideoSendPaused(bool paused,
                                     const std::vector<uint32_t>& ssrcs,
                                     webrtc::Timestamp pause_time) {
@@ -513,6 +523,10 @@ void PacedSender::SetCongested(bool congested) {
 
 void PacedSender::SetPacingRates(webrtc::DataRate pacing_rate,
                                  webrtc::DataRate padding_rate) {
+  if (pacing_rate <= webrtc::DataRate::Zero()) {
+    LOG_WARN("Ignoring non-positive pacing rate {} bps", pacing_rate.bps());
+    return;
+  }
   RunOrPost([this, pacing_rate, padding_rate] {
     pacing_controller_.SetPacingRates(pacing_rate, padding_rate);
     MaybeScheduleProcessPackets();
@@ -556,10 +570,18 @@ void PacedSender::ApplyPacingConfig(std::optional<webrtc::PacerConfig> config,
       pacing_controller_.SetDirectBurstEnabled(lan_direct_burst);
       // Audio bypasses pacing but still needs airtime during a large IDR.
       const auto total = config->data_rate();
-      const auto reserve = std::min(total * 0.5, audio_reserve);
-      const auto padding = config->pad_rate();
-      pacing_controller_.SetPacingRates(total - reserve,
-                                        padding - std::min(padding, reserve));
+      if (total > webrtc::DataRate::Zero()) {
+        const auto reserve = std::min(total * 0.5, audio_reserve);
+        const auto effective_pacing = total - reserve;
+        if (effective_pacing > webrtc::DataRate::Zero()) {
+          const auto padding = config->pad_rate();
+          pacing_controller_.SetPacingRates(
+              effective_pacing, padding - std::min(padding, reserve));
+        }
+      } else {
+        LOG_WARN("Ignoring non-positive PacerConfig data_rate {} bps",
+                 total.bps());
+      }
     }
     MaybeScheduleProcessPackets();
   });

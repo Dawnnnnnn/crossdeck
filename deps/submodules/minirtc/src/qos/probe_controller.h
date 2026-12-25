@@ -96,7 +96,7 @@ class ProbeController {
                              DataRate bitrate, bool delay_overuse, bool in_alr,
                              DataSize non_probe_received);
   void OnProbeResultRejected(int id);
-  void OnProbeAborted(int id);
+  void OnProbeAborted(int id, const char* reason = nullptr);
   bool IsProbeResultValid(int id) const;
   // Release a relay estimate and authorize its continuation from the same
   // completed-cluster feedback and observation window.

@@ -113,6 +113,10 @@ class IceTransportController
   void SetAudioDataSrtpEnabled(bool enabled) {
     audio_data_srtp_enabled_ = enable_srtp_ && enabled;
   }
+  void SetSrtcpEnabled(bool enabled) {
+    srtcp_enabled_ = enable_srtp_ && enabled;
+  }
+  int SetAudioOutputChannels(const std::string& channel_name, int channels);
   // Internal runtime override; public MiniRtcParams ABI remains unchanged.
   void SetFecMode(FecMode mode) { fec_mode_.store(mode); }
   // DTLS readiness is published only after the SRTP sessions are installed.
@@ -168,6 +172,8 @@ class IceTransportController
                     bool host_lan_pair = false);
 
   int DecryptIncomingPacket(uint8_t* buffer, int* size, uint32_t* out_ssrc);
+  int DecryptIncomingRtcpPacket(uint8_t* buffer, int* size);
+  int SendRtcpPacket(const char* data, size_t size);
 
   int OnReceiveVideoRtpPacket(const char* data, size_t size, uint32_t ssrc);
   int OnReceiveAudioRtpPacket(const char* data, size_t size, uint32_t ssrc);
@@ -198,9 +204,12 @@ class IceTransportController
  private:
   int ProtectOutgoingPacket(const char* data, size_t size,
                             std::vector<uint8_t>& protected_packet);
+  int ProtectOutgoingRtcpPacket(const char* data, size_t size,
+                                std::vector<uint8_t>& protected_packet);
   int PrepareUnpacedPacket(const char*& data, size_t& size,
                            std::vector<uint8_t>& protected_packet);
   bool InstallSrtpSessions();
+  int OutputChannelsForStreamLocked(const std::string& channel_name) const;
 
   int CreateCodecs(rtp::PAYLOAD_TYPE video_pt, bool hardware_acceleration);
   int ConfigureStreamCodecs(bool hardware_acceleration, VideoCodecType codec_type);
@@ -254,6 +263,8 @@ class IceTransportController
   enum class StreamType { kAudio, kVideo, kData };
   std::function<int(const char*, size_t)> CreateUnpacedSendFunction(
       StreamType type, bool bulk = false);
+  std::function<int(const char*, size_t)> CreateRtcpSendFunction(
+      StreamType type);
   enum class StreamDirection { kSend, kReceive };
 
   // Each receive channel owns one counter. The output callback keeps its
@@ -290,6 +301,8 @@ class IceTransportController
     StreamType type;
     StreamDirection direction;
     MiniRtcAudioContentType audio_content_type = MiniRtcAudioContentTypeSpeech;
+    int audio_encoder_channels = 1;
+    std::mutex audio_encode_mutex;
     std::unique_ptr<AudioJitterBuffer> audio_jitter_buffer;
     uint64_t audio_drain_generation = 0;  // Audio queue only.
     int64_t last_audio_jitter_log_us = 0;  // Audio queue only.
@@ -685,8 +698,13 @@ class IceTransportController
       ssrc_to_srtp_sender_;
   std::map<uint32_t, std::shared_ptr<SrtpEngine::SrtpSession>>
       ssrc_to_srtp_receiver_;
+  std::shared_ptr<SrtpEngine::SrtpSession> srtcp_sender_;
+  std::shared_ptr<SrtpEngine::SrtpSession> srtcp_receiver_;
+  std::mutex srtcp_sender_mutex_;
+  std::mutex srtcp_receiver_mutex_;
 
   std::map<uint32_t, std::string> ssrc_to_name_;
+  std::map<std::string, int> audio_output_channels_;
 
   MediaCodecConfig media_config_;
   StartingBitrates starting_bitrates_;
@@ -710,6 +728,7 @@ class IceTransportController
 
   bool enable_srtp_;
   bool audio_data_srtp_enabled_ = false;
+  bool srtcp_enabled_ = false;
   bool video_rtx_enabled_ = false;
   bool video_fec_enabled_ = false;
   bool audio_red_negotiated_ = false;

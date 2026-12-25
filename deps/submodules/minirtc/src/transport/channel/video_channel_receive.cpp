@@ -44,6 +44,9 @@ void VideoChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type,
 }
 
 std::function<int(const char*, size_t)> VideoChannelReceive::RtcpSendFunction() const {
+  if (send_packet_func_) {
+    return send_packet_func_;
+  }
   // A connection-level callback must outlive individual screen receivers.
   return [agent = ice_agent_, stats = ice_io_statistics_](const char* data, size_t size) {
     if (!agent) return -1;

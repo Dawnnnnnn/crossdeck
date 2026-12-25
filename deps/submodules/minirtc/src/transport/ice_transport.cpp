@@ -427,8 +427,7 @@ int IceTransport::InitIceTransmission(
           const int64_t now_us = clock_->CurrentTimeUs();
           const auto probe = receiver_rtt_.Probe(
               receiver_rtt_ssrc_, clock_->MonotonicTimeUsToNtp(now_us), now_us);
-          ice_agent_->Send(reinterpret_cast<const char*>(probe.data()),
-                           probe.size());
+          SendRtcpPacket(probe.data(), probe.size());
           RouteQualitySample sample;
           sample.now_ms = now_us / 1000;
           sample.rtt_ms = rtt_ms.value_or(-1.0);
@@ -438,8 +437,14 @@ int IceTransport::InitIceTransmission(
                                 net_traffic_stats.video_inbound_stats.loss_rate > 0
                                     ? net_traffic_stats.video_inbound_stats.loss_rate
                                     : net_traffic_stats.total_inbound_stats.loss_rate)));
-          sample.packets_rx = net_traffic_stats.total_inbound_stats.rtp_packet_count;
-          sample.packets_tx = net_traffic_stats.total_outbound_stats.rtp_packet_count;
+          const uint32_t cur_rx =
+              net_traffic_stats.total_inbound_stats.rtp_packet_count;
+          const uint32_t cur_tx =
+              net_traffic_stats.total_outbound_stats.rtp_packet_count;
+          sample.packets_rx = cur_rx - prev_route_packets_rx_;
+          sample.packets_tx = cur_tx - prev_route_packets_tx_;
+          prev_route_packets_rx_ = cur_rx;
+          prev_route_packets_tx_ = cur_tx;
           const auto action = route_quality_monitor_.OnSample(sample);
           if (action.type != RouteActionType::None) {
             ApplyRouteAction(action);
@@ -512,6 +517,12 @@ int IceTransport::InitIceTransmission(
       video_frame_rate_, video_content_type_, video_degradation_preference_,
       starting_bitrates_, disable_receiver_padding_probing_,
       desktop_realtime_rate_control_, video_chroma_format_, video_hdr_10bit_);
+  {
+    std::lock_guard<std::mutex> lock(audio_output_channels_mutex_);
+    for (const auto& [stream_id, channels] : audio_output_channels_) {
+      ice_transport_controller_->SetAudioOutputChannels(stream_id, channels);
+    }
+  }
 
   return 0;
 }
@@ -612,6 +623,9 @@ void IceTransport::SendLocalCandidateLocked(const std::string& sdp) {
 
 void IceTransport::OnGatheringDone(NiceAgent* agent, guint stream_id,
                                    gpointer user_ptr) {
+  if (is_closed_.load()) {
+    return;
+  }
   size_t host_count = 0;
   size_t srflx_count = 0;
   size_t relay_count = 0;
@@ -661,6 +675,9 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
                                      const char* lfoundation,
                                      const char* rfoundation,
                                      gpointer user_ptr) {
+  if (is_closed_.load()) {
+    return;
+  }
   LOG_DEBUG("new selected pair: [{}] [{}]", lfoundation, rfoundation);
   NiceCandidate* local = nullptr;
   NiceCandidate* remote = nullptr;
@@ -882,6 +899,7 @@ void IceTransport::ReportNetworkStats(MiniRtcNetTrafficStats& stats) {
 }
 
 int IceTransport::OnDtlsHandshakeDone(gpointer user_ptr) {
+  if (is_closed_.load()) return 0;
   if (!enable_srtp_) return 0;
   if (!ice_transport_controller_) return MiniRtcDirectSrtpInstallFailed;
   const int error = ice_transport_controller_->OnDtlsHandshakeDone(user_ptr);
@@ -914,7 +932,13 @@ uint32_t GetRtpSsrc(const char* buffer, size_t size) {
 void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
                                    guint component_id, guint size,
                                    gchar* buffer, gpointer user_ptr) {
-  if (is_closed_ || !buffer) {
+  if (is_closed_ || !buffer || !ice_transport_controller_) {
+    return;
+  }
+
+  // Strictly drop all non-DTLS/STUN/verified-control packets (including
+  // plaintext RTCP and early RTP) until DTLS-SRTP keys are installed.
+  if (enable_srtp_ && !ice_transport_controller_->IsSrtpActive()) {
     return;
   }
 
@@ -922,8 +946,21 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
   uint32_t ssrc = 0;
   const uint8_t* data = reinterpret_cast<const uint8_t*>(buffer);
 
-  // check is RTCP packet or not
+  // Check if RTCP/SRTCP packet. Upgraded peers negotiate `a=x-minirtc-srtcp:1`
+  // and enforce AES-128-GCM SRTCP; unupgraded legacy peers omit that attribute
+  // and continue using post-DTLS RTCP for backward compatibility.
   if (CheckIsRtcpPacket(buffer, size)) {
+    if (enable_srtp_ && srtcp_enabled_) {
+      const int result = ice_transport_controller_->DecryptIncomingRtcpPacket(
+          reinterpret_cast<uint8_t*>(buffer), &len);
+      if (result < 0) {
+        LOG_WARN("SRTCP unprotect failed (size={}): {} ({})", size,
+                 SrtpEngine::ErrToStr(static_cast<srtp_err_status_t>(-result)),
+                 -result);
+        return;
+      }
+      size = static_cast<guint>(len);
+    }
     RtcpPacketInfo info;
     ParseRtcpPacket(data, size, &info);
     return;
@@ -939,9 +976,6 @@ void IceTransport::OnReceiveBuffer(NiceAgent* agent, guint stream_id,
   const bool is_audio_or_data =
       CheckIsAudioPacket(buffer, size) || CheckIsDataPacket(buffer, size);
   if (enable_srtp_ && (audio_data_srtp_enabled_ || !is_audio_or_data)) {
-    // The peer can finish DTLS first. Its early packets have no local
-    // SRTP context yet and must never be interpreted as plaintext.
-    if (!ice_transport_controller_->IsSrtpActive()) return;
     const int result = ice_transport_controller_->DecryptIncomingPacket(
         reinterpret_cast<uint8_t*>(buffer), &len, &ssrc);
     if (result < 0) {
@@ -1147,6 +1181,22 @@ bool IceTransport::HandleFir(const RtcpCommonHeader& rtcp_block,
   return false;
 }
 
+int IceTransport::SendRtcpPacket(const uint8_t* data, size_t size) {
+  if (is_closed_ || !data || size < 8) {
+    return -1;
+  }
+  if (ice_transport_controller_) {
+    return ice_transport_controller_->SendRtcpPacket(
+        reinterpret_cast<const char*>(data), size);
+  }
+  if (enable_srtp_) {
+    return -1;
+  }
+  return ice_agent_
+             ? ice_agent_->Send(reinterpret_cast<const char*>(data), size)
+             : -1;
+}
+
 bool IceTransport::HandleExtendedReport(const RtcpCommonHeader& block) {
   const int64_t arrival_us = clock_->CurrentTimeUs();
   ReceiverRtt::Report report;
@@ -1158,7 +1208,7 @@ bool IceTransport::HandleExtendedReport(const RtcpCommonHeader& block) {
         receiver_rtt_ssrc_, report.sender_ssrc, *report.reference_time,
         std::max<int64_t>(0, reply_us - arrival_us),
         clock_->MonotonicTimeUsToNtp(reply_us));
-    ice_agent_->Send(reinterpret_cast<const char*>(reply.data()), reply.size());
+    SendRtcpPacket(reply.data(), reply.size());
   }
   for (const auto& reply : report.replies) {
     if (auto rtt =
@@ -1201,18 +1251,20 @@ int IceTransport::DestroyIceTransmission() {
     ice_io_statistics_->Stop();
   }
 
-  // Reject new RTP/RTCP writes before joining media workers. IceAgent::Send is
-  // explicitly non-blocking, so any in-flight writer leaves promptly and the
-  // controller can stop without waiting on libnice backpressure.
+  // Stop sending and join libnice's nice_thread_ FIRST so no in-flight receive
+  // or selected-pair callbacks can race with tearing down controller maps and
+  // transceivers.
   if (ice_agent_) {
     ice_agent_->StopSending();
   }
+
+  const int agent_ret = ice_agent_ ? ice_agent_->DestroyIceAgent() : 0;
 
   if (ice_transport_controller_) {
     ice_transport_controller_->Destroy();
   }
 
-  return ice_agent_ ? ice_agent_->DestroyIceAgent() : 0;
+  return agent_ret;
 }
 
 int IceTransport::SetTransmissionId(const std::string& transmission_id) {
@@ -1269,6 +1321,9 @@ int IceTransport::SetRemoteSdp(const std::string& remote_sdp) {
   if (HasIceAttribute(remote_sdp, kSrtpKeyLayoutAttribute) &&
       !HasIceAttribute(media_stream_sdp, kSrtpKeyLayoutAttribute)) {
     media_stream_sdp += "\r\n" + std::string(kSrtpKeyLayoutAttribute) + "\r\n";
+  }
+  if (SupportsPmtuAuth(remote_sdp) && !SupportsPmtuAuth(media_stream_sdp)) {
+    media_stream_sdp += "\r\n" + std::string(kPmtuAuthAttribute) + "\r\n";
   }
   media_stream_sdp = PreserveUdpPunchCapability(remote_sdp, media_stream_sdp);
   if (ice_agent_->SetRemoteSdp(media_stream_sdp.c_str()) != 0) {
@@ -1456,6 +1511,22 @@ int IceTransport::AddAudioStream(const std::string& stream_id,
 
 int IceTransport::AddDataStream(const std::string& stream_id, bool reliable) {
   data_stream_ids_.insert(std::make_pair(stream_id, reliable));
+  return 0;
+}
+
+int IceTransport::SetAudioOutputChannels(const std::string& stream_id,
+                                         int channels) {
+  if (stream_id.empty() || (channels != 1 && channels != 2)) {
+    return -1;
+  }
+  {
+    std::lock_guard<std::mutex> lock(audio_output_channels_mutex_);
+    audio_output_channels_[stream_id] = channels;
+  }
+  if (ice_transport_controller_) {
+    return ice_transport_controller_->SetAudioOutputChannels(stream_id,
+                                                             channels);
+  }
   return 0;
 }
 
@@ -1731,6 +1802,9 @@ void IceTransport::AppendAudioDataSrtpCapability() {
   if (enable_srtp_ && (offer_peer_ || audio_data_srtp_enabled_)) {
     local_sdp_ += std::string(kAudioDataSrtpAttribute) + "\r\n";
   }
+  if (enable_srtp_ && (offer_peer_ || srtcp_enabled_)) {
+    local_sdp_ += std::string(kSrtcpAttribute) + "\r\n";
+  }
 }
 
 bool IceTransport::NegotiateSrtp(const std::string& remote_sdp,
@@ -1751,15 +1825,17 @@ bool IceTransport::NegotiateSrtp(const std::string& remote_sdp,
           "{} (set MINIRTC_ALLOW_LEGACY_PLAINTEXT_AUDIO_DATA=1 to opt in)",
           kAudioDataSrtpAttribute);
     } else {
-      LOG_ERROR("Invalid audio/data SRTP capability");
+      LOG_ERROR("Invalid audio/data SRTP or SRTCP capability");
     }
     return false;
   }
   const bool enable_srtp = outcome.enable_srtp;
   const bool audio_data_srtp = outcome.audio_data_srtp;
+  const bool srtcp = outcome.srtcp;
   if (remote_capabilities_got_) {
     if (enable_srtp != enable_srtp_ ||
-        audio_data_srtp != audio_data_srtp_enabled_) {
+        audio_data_srtp != audio_data_srtp_enabled_ ||
+        srtcp != srtcp_enabled_) {
       LOG_ERROR("Changed SRTP protection mode requires a new ICE transport");
       return false;
     }
@@ -1768,14 +1844,21 @@ bool IceTransport::NegotiateSrtp(const std::string& remote_sdp,
 
   enable_srtp_ = enable_srtp;
   audio_data_srtp_enabled_ = audio_data_srtp;
+  srtcp_enabled_ = srtcp;
   if (ice_transport_controller_) {
     ice_transport_controller_->SetSrtpEnabled(enable_srtp_);
     ice_transport_controller_->SetAudioDataSrtpEnabled(audio_data_srtp_enabled_);
+    ice_transport_controller_->SetSrtcpEnabled(srtcp_enabled_);
   }
   if (enable_srtp_ && !audio_data_srtp_enabled_) {
     LOG_WARN(
         "Peer uses legacy SRTP via explicit opt-in: video encrypted, "
         "audio/data plaintext");
+  }
+  if (enable_srtp_ && !srtcp_enabled_) {
+    LOG_INFO(
+        "Peer omitted {}; retaining post-DTLS RTCP interoperability",
+        kSrtcpAttribute);
   }
   return true;
 }

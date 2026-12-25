@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 
+#include "json_guard.h"
 #include "nlohmann/json.hpp"
 
 namespace minirtc {
@@ -25,7 +26,7 @@ class WebInputRouter {
       : deliver_(std::move(deliver)) {}
 
   void Deliver(const std::string& message, bool motion) {
-    if (message.size() > kMaxControlMessageBytes) return;
+    if (!IsBoundedJsonPayload(message, kMaxControlMessageBytes, 32)) return;
     Deliver(message, motion, nlohmann::json::parse(message, nullptr, false));
   }
 

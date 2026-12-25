@@ -234,6 +234,13 @@ MINIRTC_API int MiniRtcAddAudioStreamWithContentType(
     MiniRtcPeerPtr* peer_ptr, const char* stream_id,
     MiniRtcAudioContentType content_type);
 
+/// Configure the decoded PCM output channel count (1 = mono, 2 = stereo) for
+/// an incoming audio stream. Defaults to 1 channel for backward compatibility
+/// when unset. Safe to call before or during active sessions.
+/// Returns 0 on success, -1 for an invalid peer, stream name, or channel count.
+MINIRTC_API int MiniRtcSetAudioOutputChannels(
+    MiniRtcPeerPtr* peer_ptr, const char* stream_id, int channels);
+
 /**
  * @brief Register an application-data stream before session negotiation.
  * @param stream_id Non-null, non-empty, NUL-terminated unique name; copied.

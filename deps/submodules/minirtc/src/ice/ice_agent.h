@@ -15,6 +15,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <future>
 #include <iostream>
@@ -24,6 +25,7 @@
 #include <queue>
 #include <thread>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -191,6 +193,17 @@ class IceAgent {
       int64_t now_mono_ms, int64_t max_age_ms = 60000);
   static bool ShouldMarkLocalUdpBlocked(bool aux_any_udp_ok,
                                         bool has_live_udp_stun_evidence);
+  // In-band PMTU/keepalive HMAC-SHA256 helpers (16-byte truncated tag,
+  // constant-time verification via CRYPTO_memcmp). Exposed for unit testing.
+  static bool DerivePmtuAuthKeysFromPunch(const punch::Keys& punch_keys,
+                                          const punch::Id& generation,
+                                          bool offer_peer,
+                                          punch::Key& tx_key,
+                                          punch::Key& rx_key);
+  static bool AppendPmtuAuthTag(std::vector<uint8_t>& packet,
+                                const punch::Key& key);
+  static bool VerifyPmtuAuthTag(const uint8_t* data, size_t len,
+                                size_t min_body_len, const punch::Key& key);
 
  public:
   bool use_trickle_ice_ = true;
@@ -351,6 +364,10 @@ class IceAgent {
   std::function<void(const std::string&)> punch_signaling_sender_;
   std::vector<punch::Bytes> pending_signaling_controls_;
   std::vector<punch::Bytes> pending_inband_controls_;
+  std::unordered_set<std::string> consumed_inband_hello_digests_;
+  std::deque<std::string> consumed_inband_hello_order_;
+  std::unordered_set<std::string> consumed_standalone_hello_digests_;
+  std::deque<std::string> consumed_standalone_hello_order_;
   int64_t last_punch_stop_ms_ = 0;
   mutable std::mutex p2p_diag_mutex_;
   IceP2pDiagnostics cached_p2p_diag_;
@@ -396,6 +413,10 @@ class IceAgent {
   PathMtuProber path_mtu_prober_;
   NatLifetimeProber nat_lifetime_prober_;
   std::atomic<uint32_t> confirmed_payload_mtu_{1132};
+  bool pmtu_auth_negotiated_ = false;
+  bool pmtu_keys_ready_ = false;
+  punch::Key pmtu_tx_key_{};
+  punch::Key pmtu_rx_key_{};
   uint32_t next_pmtu_probe_id_ = 1;
   uint16_t next_keepalive_seq_ = 1;
   int64_t last_keepalive_sent_ms_ = 0;
@@ -463,7 +484,14 @@ class IceAgent {
   void JoinRebindProbeThread();
   void SetComponentSocketsDontFragment(bool enable);
   void TickPathMtuProber(int64_t now_ms);
+  bool DerivePmtuAuthKeys();
   bool HandleInBandPmtuPacket(const uint8_t* data, size_t len);
+  void HandlePunchPacket(const uint8_t* raw, size_t size,
+                         bool standalone_transport, int64_t now_ms);
+  void RememberConsumedHelloDigest(const std::string& digest,
+                                   bool standalone_transport);
+  bool IsConsumedHelloDigest(const std::string& digest,
+                             bool standalone_transport) const;
   void ArmUdpBlockedTcpFallback(int64_t now_ms, bool immediate);
   void MaybeTickUdpBlockedTcpFallback(int64_t now_ms);
   void MaybeStartTcpPunchFallback();

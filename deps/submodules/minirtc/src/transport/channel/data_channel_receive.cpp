@@ -61,23 +61,27 @@ void DataChannelReceive::Initialize(rtp::PAYLOAD_TYPE payload_type) {
         ReceiveKcpData(data, size);
       });
 
-  rtp_data_receiver_->SetSendDataFunc([this](const char* data,
-                                             size_t size) -> int {
-    if (!ice_agent_) {
-      LOG_ERROR("ice_agent_ is nullptr");
-      return -1;
-    }
+  if (send_packet_func_) {
+    rtp_data_receiver_->SetSendDataFunc(send_packet_func_);
+  } else {
+    rtp_data_receiver_->SetSendDataFunc([this](const char* data,
+                                               size_t size) -> int {
+      if (!ice_agent_) {
+        LOG_ERROR("ice_agent_ is nullptr");
+        return -1;
+      }
 
-    auto ice_state = ice_agent_->GetIceState();
+      auto ice_state = ice_agent_->GetIceState();
 
-    if (ICE_STATE_NULLPTR == ice_state || ICE_STATE_DESTROYED == ice_state) {
-      LOG_ERROR("Ice is not connected, state = [{}]", (int)ice_state);
-      return -2;
-    }
+      if (ICE_STATE_NULLPTR == ice_state || ICE_STATE_DESTROYED == ice_state) {
+        LOG_ERROR("Ice is not connected, state = [{}]", (int)ice_state);
+        return -2;
+      }
 
-    ice_io_statistics_->UpdateDataOutboundBytes((uint32_t)size);
-    return ice_agent_->Send(data, size);
-  });
+      ice_io_statistics_->UpdateDataOutboundBytes((uint32_t)size);
+      return ice_agent_->Send(data, size);
+    });
+  }
 }
 
 void DataChannelReceive::Destroy() {

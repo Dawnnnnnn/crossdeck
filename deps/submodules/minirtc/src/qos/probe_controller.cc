@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -881,10 +882,24 @@ void ProbeController::OnProbeResultRejected(int id) {
   }
 }
 
-void ProbeController::OnProbeAborted(int id) {
+void ProbeController::OnProbeAborted(int id, const char* reason) {
   if (!IsProbeResultValid(id) || id < current_probe_start_id_) return;
   min_valid_probe_id_ = id + 1;
   probe_episode_.reset();
+  const bool transient_startup_abort =
+      reason != nullptr &&
+      (std::strcmp(reason, "probe_hold") == 0 ||
+       std::strcmp(reason, "stale_before_probe_hold") == 0 ||
+       std::strcmp(reason, "transport_not_ready") == 0 ||
+       std::strcmp(reason, "route_change") == 0);
+  if (transient_startup_abort && last_adopted_probe_id_ < 0 &&
+      last_probe_result_id_ < 0) {
+    // A startup probe cancelled by a temporary hold, transport-readiness race,
+    // or route switch never measured the path. Return to kInit so Process()
+    // can launch exponential probing once the hold clears.
+    if (id == next_probe_cluster_id_ - 1) UpdateState(State::kInit);
+    return;
+  }
   initial_retry_deadline_ = Timestamp::MinusInfinity();
   if (id == next_probe_cluster_id_ - 1) UpdateState(State::kProbingComplete);
 }

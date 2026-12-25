@@ -43,6 +43,8 @@ class Stream {
 
   std::shared_ptr<::rtc::Track> track_;
   std::shared_ptr<MediaCodec> codec_;
+  MiniRtcAudioContentType audio_content_type_ = MiniRtcAudioContentTypeSpeech;
+  int audio_encoder_channels_ = 1;
   VideoCodecType video_codec_type_ = VideoCodecType::H264;
   WebVideoLimits video_limits_;
   std::atomic_bool video_encode_pending_{false};
@@ -117,6 +119,7 @@ class DataChannelTransport
 
   void AddAudioStream(std::string stream_id, std::shared_ptr<Stream> stream,
                       MiniRtcAudioContentType content_type);
+  int SetAudioOutputChannels(const std::string& stream_id, int channels);
 
   void AddDataStream(std::string stream_id,
                      std::shared_ptr<::rtc::DataChannel> stream);
@@ -140,6 +143,7 @@ class DataChannelTransport
  private:
   std::unordered_map<std::string, std::shared_ptr<Stream>> video_streams_;
   std::unordered_map<std::string, std::shared_ptr<Stream>> audio_streams_;
+  std::unordered_map<std::string, int> audio_output_channels_;
   std::unordered_map<std::string, std::shared_ptr<::rtc::DataChannel>>
       data_streams_;
 

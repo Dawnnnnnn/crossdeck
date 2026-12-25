@@ -66,5 +66,83 @@ int main() {
     stats.UpdateDataOutboundBytes(536'870'912);
   }, {2'400'000'000u, max_rate, 2'400'000'000u, 4'294'967'288u, 0, max_rate,
       max_rate, max_rate});
-  return rates_ok && limits_ok ? 0 : 1;
+
+  // MED-11: Multi-SSRC sequence isolation, idle zero-loss (no -1 underflow),
+  // and accurate loss reporting on real gaps.
+  auto check_loss = []() -> bool {
+    std::array<Stats::NetTrafficStats, 2> reports{};
+    std::promise<void> done_promise;
+    auto done = done_promise.get_future();
+    size_t idx = 0;
+    Stats stats([&](const Stats::NetTrafficStats& report) {
+      if (idx >= reports.size()) return;
+      reports[idx++] = report;
+      if (idx == reports.size()) done_promise.set_value();
+    });
+    // Interleave 3 independent video SSRCs (including 16-bit wrap), 2 audio
+    // SSRCs, and 2 data SSRCs with zero actual loss.
+    for (uint16_t i = 0; i < 20; ++i) {
+      stats.UpdateVideoPacketLossCount(static_cast<uint16_t>(100 + i), 0x1111);
+      stats.UpdateVideoPacketLossCount(static_cast<uint16_t>(5000 + i), 0x2222);
+      stats.UpdateVideoPacketLossCount(static_cast<uint16_t>(65530 + i), 0x3333);
+      stats.UpdateAudioPacketLossCount(static_cast<uint16_t>(200 + i), 0x4444);
+      stats.UpdateAudioPacketLossCount(static_cast<uint16_t>(9000 + i), 0x5555);
+      stats.UpdateDataPacketLossCount(static_cast<uint16_t>(10 + i), 0x6666);
+      stats.UpdateDataPacketLossCount(static_cast<uint16_t>(30000 + i), 0x7777);
+    }
+    stats.Start();
+    const bool got =
+        done.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    stats.Stop();
+    if (!got) {
+      std::cerr << "Timed out waiting for multi-SSRC loss reports\n";
+      return false;
+    }
+    // Interval 0 (lossless interleaved multi-SSRC) & Interval 1 (idle): both 0.
+    for (size_t k = 0; k < 2; ++k) {
+      if (reports[k].video_inbound_stats.loss_rate != 0.0f ||
+          reports[k].audio_inbound_stats.loss_rate != 0.0f ||
+          reports[k].data_inbound_stats.loss_rate != 0.0f ||
+          reports[k].total_inbound_stats.loss_rate != 0.0f) {
+        std::cerr << "Unexpected non-zero loss on interval " << k
+                  << ": video=" << reports[k].video_inbound_stats.loss_rate
+                  << " audio=" << reports[k].audio_inbound_stats.loss_rate
+                  << " data=" << reports[k].data_inbound_stats.loss_rate
+                  << " total=" << reports[k].total_inbound_stats.loss_rate
+                  << '\n';
+        return false;
+      }
+    }
+
+    // Genuine gap: seq 1, 3, 5, 7, 9, 11 => 6 received, 5 lost / 11 expected.
+    Stats::NetTrafficStats gap_report{};
+    std::promise<void> gap_done;
+    auto gap_future = gap_done.get_future();
+    bool recorded = false;
+    Stats gap_stats([&](const Stats::NetTrafficStats& report) {
+      if (recorded) return;
+      gap_report = report;
+      recorded = true;
+      gap_done.set_value();
+    });
+    for (uint16_t s = 1; s <= 11; s += 2) {
+      gap_stats.UpdateVideoPacketLossCount(s, 0xAAAA);
+    }
+    gap_stats.Start();
+    const bool got_gap =
+        gap_future.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    gap_stats.Stop();
+    if (!got_gap) {
+      std::cerr << "Timed out waiting for gap loss report\n";
+      return false;
+    }
+    const float lr = gap_report.video_inbound_stats.loss_rate;
+    if (lr < 0.40f || lr > 0.50f) {
+      std::cerr << "Expected ~0.4545 loss_rate on real gap, got " << lr << '\n';
+      return false;
+    }
+    return true;
+  };
+
+  return rates_ok && limits_ok && check_loss() ? 0 : 1;
 }

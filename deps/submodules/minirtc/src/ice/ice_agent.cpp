@@ -1,6 +1,8 @@
 #include "ice_agent.h"
 
 #include <glib.h>
+#include <openssl/crypto.h>
+#include <openssl/hmac.h>
 
 #include <algorithm>
 #include <cassert>
@@ -59,6 +61,9 @@ constexpr uint8_t kPmtuTypeProbe = 1;
 constexpr uint8_t kPmtuTypeAck = 2;
 constexpr uint8_t kPmtuTypeKeepaliveProbe = 3;
 constexpr uint8_t kPmtuTypeKeepaliveAck = 4;
+constexpr uint8_t kPmtuFlagAuth = 0x01;
+constexpr size_t kPmtuAuthTagLen = 16;
+constexpr size_t kMaxConsumedHelloDigests = 64;
 
 int LastSocketErrorCode() {
 #ifdef _WIN32
@@ -471,12 +476,6 @@ uint64_t PreferUnscopedLocalAddresses(NiceAgent* agent, bool cache_paths) {
   LOG_INFO("ICE local address policy: excluded {} IPv6 link-local addresses; retained {} addresses",
            link_local_count, addresses.size());
   return epoch;
-}
-
-bool IsPunchHelloPacket(const uint8_t* data, size_t size) {
-  return data && size >= punch::kHeaderSize + punch::kTagSize &&
-         size <= punch::kControlMax && punch::IsMagic(data, size) &&
-         data[5] == static_cast<uint8_t>(punch::Kind::Hello);
 }
 
 bool AddTurnRelay(NiceAgent* agent, guint stream_id, const std::string& address,
@@ -1278,6 +1277,9 @@ std::string IceAgent::GenerateLocalSdp() {
     if (!ice_config_.proxy && LateChecksEnabled())
       local_sdp_ += std::string(kLateCheckAttribute) + "\r\n";
   }
+  if (enable_srtp_ || CanAdvertiseUdpPunch()) {
+    local_sdp_ += std::string(kPmtuAuthAttribute) + "\r\n";
+  }
   return local_sdp_;
 }
 
@@ -1361,6 +1363,7 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
   }
   remote_fingerprint_ = fingerprint;
   remote_standard_srtp_key_layout_ = standard_srtp_key_layout;
+  pmtu_auth_negotiated_ = SupportsPmtuAuth(remote_sdp);
   // Never silently downgrade an SRTP-enabled agent to plaintext RTP when the
   // remote SDP omits the standard DTLS media fingerprint.
   if (enable_srtp_ && fingerprints->fingerprint.empty()) {
@@ -2220,6 +2223,14 @@ void IceAgent::CleanupDtls() {
   dtls_peer_verified_ = false;
   dtls_failed_ = false;
   remote_standard_srtp_key_layout_ = false;
+  pmtu_auth_negotiated_ = false;
+  pmtu_keys_ready_ = false;
+  OPENSSL_cleanse(pmtu_tx_key_.data(), pmtu_tx_key_.size());
+  OPENSSL_cleanse(pmtu_rx_key_.data(), pmtu_rx_key_.size());
+  consumed_inband_hello_digests_.clear();
+  consumed_inband_hello_order_.clear();
+  consumed_standalone_hello_digests_.clear();
+  consumed_standalone_hello_order_.clear();
   punch_remote_ufrag_.clear();
   remote_fingerprint_.clear();
 
@@ -2603,104 +2614,10 @@ void IceAgent::OnNiceRecv(NiceAgent* agent, guint stream_id, guint component_id,
   if (punch_remote_supported_ && dtls_peer_verified_) MaybeStartPunch();
   if (punch_negotiated_once_ &&
       punch::IsMagic(reinterpret_cast<uint8_t*>(buffer), size)) {
-    const int64_t now_ms = g_get_monotonic_time() / 1000;
-    const auto* raw = reinterpret_cast<const uint8_t*>(buffer);
-    const bool is_hello = IsPunchHelloPacket(raw, size);
-    if (punch_runtime_ && !send_disabled_) {
-      if (!punch_standalone_active_) {
-        punch_runtime_->Control(raw, size, now_ms);
-      } else if (is_hello && dtls_peer_verified_ && punch_remote_supported_ &&
-                 now_ms - last_rebind_recovery_ms_ >= 2000) {
-        NiceCandidate *local = nullptr, *remote = nullptr;
-        const bool is_relay_pair =
-            agent_ && stream_id_ &&
-            nice_agent_get_selected_pair(agent_, stream_id_, 1, &local,
-                                         &remote) &&
-            local && remote &&
-            (local->type == NICE_CANDIDATE_TYPE_RELAYED ||
-             remote->type == NICE_CANDIDATE_TYPE_RELAYED);
-        if (is_relay_pair) {
-          pending_inband_controls_.clear();
-          pending_inband_controls_.emplace_back(raw, raw + size);
-          last_rebind_recovery_ms_ = now_ms;
-          relay_fallback_mode_.store(0, std::memory_order_release);
-          recovery_protection_until_ms_.store(now_ms + 8000,
-                                              std::memory_order_release);
-          LOG_INFO(
-              "ICE punch session={:016x} event=peer-inband-switch "
-              "(switching from standalone to live in-band relay Hello)",
-              punch_log_id_.load());
-          LaunchRepunchWithCurrentSnapshots("peer-inband-switch",
-                                            /*force_standalone=*/false);
-        }
-      }
-    } else if (!punch_runtime_ && !send_disabled_) {
-      if (is_hello) {
-        pending_inband_controls_.clear();
-        pending_inband_controls_.emplace_back(raw, raw + size);
-      } else if (size <= punch::kControlMax &&
-                 pending_inband_controls_.size() < 16) {
-        pending_inband_controls_.emplace_back(raw, raw + size);
-      }
-      if (!punch_early_control_seen_) {
-        punch_early_control_seen_ = true;
-        LOG_DEBUG("ICE punch session={:016x} event=packet-before-runtime",
-                  punch_log_id_.load());
-      }
-      if (dtls_peer_verified_ && punch_remote_supported_ && !punch_source_) {
-        NiceCandidate *local = nullptr, *remote = nullptr;
-        const bool is_relay_pair =
-            agent_ && stream_id_ &&
-            nice_agent_get_selected_pair(agent_, stream_id_, 1, &local,
-                                         &remote) &&
-            local && remote &&
-            (local->type == NICE_CANDIDATE_TYPE_RELAYED ||
-             remote->type == NICE_CANDIDATE_TYPE_RELAYED);
-        const bool fallback_active =
-            relay_fallback_mode_.load(std::memory_order_acquire) != 0;
-        const bool relay_ready =
-            punch_relay_ready_ms_.load(std::memory_order_acquire) != 0;
-        const bool initial_window_ready =
-            !punch_attempted_ && !fallback_active && is_relay_pair &&
-            (!relay_ready || punch_original_deadline_ms_ > now_ms);
-        if (initial_window_ready) {
-          bool has_snapshot = false;
-          {
-            std::lock_guard<std::mutex> lock(nat_mutex_);
-            has_snapshot = !punch_snapshots_.empty();
-          }
-          if (has_snapshot) {
-            punch_mapping_updated_ = true;
-            MaybeStartPunch();
-          }
-        } else if (is_hello && relay_ready &&
-                   (last_punch_stop_ms_ == 0 ||
-                    now_ms - last_punch_stop_ms_ >= 1500) &&
-                   now_ms - last_rebind_recovery_ms_ >= 2000) {
-          // Peer initiated a fresh in-band punch round (e.g. post OS sleep/wake,
-          // CGNAT rebind, roam, or periodic upgrade). Wake responder even if
-          // silent-blackhole relay fallback was active or initial connect went
-          // direct P2P without ever running PunchRuntime. Gated strictly on
-          // Kind::Hello so Cancel frames from quality degrades never trigger it.
-          last_rebind_recovery_ms_ = now_ms;
-          relay_fallback_mode_.store(0, std::memory_order_release);
-          recovery_protection_until_ms_.store(now_ms + 8000,
-                                              std::memory_order_release);
-          if (is_relay_pair) {
-            LaunchRepunchWithCurrentSnapshots("peer-inband-recovery",
-                                              /*force_standalone=*/false);
-          } else if (has_udp_relay_.load() || has_tcp_tls_relay_.load()) {
-            rebind_mbb_pending_ = true;
-            rebind_mbb_start_ms_ = now_ms;
-            const uint8_t mode = has_udp_relay_.load() ? 1 : 2;
-            nice_agent_set_relay_fallback(agent_, stream_id_, 1, mode);
-            LOG_INFO(
-                "ICE punch session={:016x} event=peer-inband-mbb-bridge "
-                "mode={}",
-                punch_log_id_.load(), mode);
-          }
-        }
-      }
+    if (!send_disabled_) {
+      const int64_t now_ms = g_get_monotonic_time() / 1000;
+      HandlePunchPacket(reinterpret_cast<const uint8_t*>(buffer), size,
+                        /*standalone_transport=*/false, now_ms);
     }
     return;  // Includes relay-carried PROBE: never forward to
              // DTLS/SRTP/business.
@@ -2916,6 +2833,11 @@ bool IceAgent::CompleteDtlsHandshake() {
   dtls_peer_verified_ = true;
   dtls_handshake_done_ = true;
   dtls_timer_.Stop();
+  if (pmtu_auth_negotiated_) {
+    if (!DerivePmtuAuthKeys()) {
+      LOG_WARN("Failed deriving in-band PMTU auth keys; PMTU probing disabled");
+    }
+  }
   LOG_INFO("DTLS peer fingerprint verified");
   if (on_cb_dtls_done_) {
     const int error = on_cb_dtls_done_(user_ptr_);
@@ -3164,51 +3086,136 @@ void IceAgent::SetPunchSignalingSender(
   punch_signaling_sender_ = std::move(sender);
 }
 
-void IceAgent::OnPunchSignalingControl(const std::string& wire_candidate) {
-  auto decoded = punch::DecodeSignalingControlCandidate(wire_candidate);
-  if (!decoded || decoded->empty()) return;
-  DispatchIceCallback([this, bytes = std::move(*decoded)]() mutable {
-    if (destroyed_ || send_disabled_) return;
-    const int64_t now = g_get_monotonic_time() / 1000;
-    const bool is_hello = IsPunchHelloPacket(bytes.data(), bytes.size());
-    if (punch_runtime_) {
-      if (punch_standalone_active_) {
-        punch_runtime_->Control(bytes.data(), bytes.size(), now);
-        return;
-      }
-      if (is_hello && dtls_peer_verified_ && punch_remote_supported_ &&
-          now - last_rebind_recovery_ms_ >= 2000) {
-        pending_signaling_controls_.clear();
-        pending_signaling_controls_.push_back(std::move(bytes));
-        last_rebind_recovery_ms_ = now;
-        relay_fallback_mode_.store(0, std::memory_order_release);
-        recovery_protection_until_ms_.store(now + 8000,
-                                            std::memory_order_release);
-        LOG_INFO(
-            "ICE peer signaling PunchHello arrived while in-band punch was "
-            "active; switching to standalone recovery re-punch");
-        LaunchRepunchWithCurrentSnapshots("peer-signaling-switch",
-                                          /*force_standalone=*/true);
-      }
+void IceAgent::RememberConsumedHelloDigest(const std::string& digest,
+                                           bool standalone_transport) {
+  auto& set = standalone_transport ? consumed_standalone_hello_digests_
+                                   : consumed_inband_hello_digests_;
+  auto& order = standalone_transport ? consumed_standalone_hello_order_
+                                     : consumed_inband_hello_order_;
+  if (set.insert(digest).second) {
+    order.push_back(digest);
+    while (order.size() > kMaxConsumedHelloDigests) {
+      set.erase(order.front());
+      order.pop_front();
+    }
+  }
+}
+
+bool IceAgent::IsConsumedHelloDigest(const std::string& digest,
+                                     bool standalone_transport) const {
+  const auto& set = standalone_transport ? consumed_standalone_hello_digests_
+                                         : consumed_inband_hello_digests_;
+  return set.count(digest) != 0;
+}
+
+void IceAgent::HandlePunchPacket(const uint8_t* raw, size_t size,
+                                 bool standalone_transport, int64_t now_ms) {
+  if (!raw || size == 0 || destroyed_ || send_disabled_) return;
+
+  // When a PunchRuntime is already active on the matching transport, hand the
+  // packet straight to PunchRuntime::Control() which performs constant-time
+  // HMAC-SHA256 verification and per-round replay protection inside
+  // PunchNegotiation::Receive().
+  if (punch_runtime_ && punch_standalone_active_ == standalone_transport) {
+    punch_runtime_->Control(raw, size, now_ms);
+    return;
+  }
+
+  // Verify constant-time HMAC-SHA256, generation ID, and control schema BEFORE
+  // mutating any queues, clearing relay_fallback_mode_, setting protection
+  // timers, or spawning repunch socket pools.
+  punch::Keys keys;
+  punch::Id generation{};
+  const bool keys_ok =
+      standalone_transport
+          ? ExportStandalonePunchKeys(keys, generation)
+          : (dtls_peer_verified_.load(std::memory_order_acquire) &&
+             ExportPunchKeys(keys, generation));
+  if (!keys_ok) {
+    return;
+  }
+  const punch::Key& rx_key =
+      punch_offer_peer_ ? keys.answer_control : keys.offer_control;
+  auto decoded =
+      punch::Decode(raw, size, rx_key, punch::Domain::Control, generation);
+  if (!decoded) {
+    return;
+  }
+
+  const bool is_hello = decoded->kind == punch::Kind::Hello;
+  std::string hello_digest;
+  if (is_hello) {
+    hello_digest = punch::Digest(punch::Bytes(raw, raw + size));
+    if (IsConsumedHelloDigest(hello_digest, standalone_transport)) {
       return;
     }
-    if (is_hello) {
-      pending_signaling_controls_.clear();
-      pending_signaling_controls_.push_back(std::move(bytes));
-    } else if (pending_signaling_controls_.size() < 16) {
-      pending_signaling_controls_.push_back(std::move(bytes));
+  }
+
+  // Cross-mode switch while a runtime is active on the other transport.
+  if (punch_runtime_) {
+    if (!is_hello || !dtls_peer_verified_ || !punch_remote_supported_ ||
+        now_ms - last_rebind_recovery_ms_ < 2000) {
+      return;
     }
-    // Mid-session peer-initiated standalone recovery (e.g. peer hit CGNAT port
-    // rebind / WiFi->5G roam / OS wake and fell back to signaling Hello).
-    // Wake responder in standalone mode whether currently on direct P2P or
-    // silent-blackhole Relay so both peers match on signaling + standalone keys.
+    if (!standalone_transport) {
+      NiceCandidate *local = nullptr, *remote = nullptr;
+      const bool is_relay_pair =
+          agent_ && stream_id_ &&
+          nice_agent_get_selected_pair(agent_, stream_id_, 1, &local,
+                                       &remote) &&
+          local && remote &&
+          (local->type == NICE_CANDIDATE_TYPE_RELAYED ||
+           remote->type == NICE_CANDIDATE_TYPE_RELAYED);
+      if (!is_relay_pair) return;
+      RememberConsumedHelloDigest(hello_digest, /*standalone_transport=*/false);
+      pending_inband_controls_.clear();
+      pending_inband_controls_.emplace_back(raw, raw + size);
+      last_rebind_recovery_ms_ = now_ms;
+      relay_fallback_mode_.store(0, std::memory_order_release);
+      recovery_protection_until_ms_.store(now_ms + 8000,
+                                          std::memory_order_release);
+      LOG_INFO(
+          "ICE punch session={:016x} event=peer-inband-switch "
+          "(switching from standalone to live in-band relay Hello)",
+          punch_log_id_.load());
+      LaunchRepunchWithCurrentSnapshots("peer-inband-switch",
+                                        /*force_standalone=*/false);
+    } else {
+      RememberConsumedHelloDigest(hello_digest, /*standalone_transport=*/true);
+      pending_signaling_controls_.clear();
+      pending_signaling_controls_.emplace_back(raw, raw + size);
+      last_rebind_recovery_ms_ = now_ms;
+      relay_fallback_mode_.store(0, std::memory_order_release);
+      recovery_protection_until_ms_.store(now_ms + 8000,
+                                          std::memory_order_release);
+      LOG_INFO(
+          "ICE peer signaling PunchHello arrived while in-band punch was "
+          "active; switching to standalone recovery re-punch");
+      LaunchRepunchWithCurrentSnapshots("peer-signaling-switch",
+                                        /*force_standalone=*/true);
+    }
+    return;
+  }
+
+  // No active PunchRuntime yet: buffer verified control packet.
+  auto& pending_queue = standalone_transport ? pending_signaling_controls_
+                                             : pending_inband_controls_;
+  if (is_hello) {
+    pending_queue.clear();
+    pending_queue.emplace_back(raw, raw + size);
+  } else if (size <= punch::kControlMax && pending_queue.size() < 16) {
+    pending_queue.emplace_back(raw, raw + size);
+  }
+
+  if (standalone_transport) {
     if (is_hello && dtls_peer_verified_ && punch_remote_supported_ &&
         (on_direct_p2p_ || punch_attempted_ ||
          relay_fallback_mode_.load(std::memory_order_acquire) != 0) &&
-        now - last_rebind_recovery_ms_ >= 2000) {
-      last_rebind_recovery_ms_ = now;
+        now_ms - last_rebind_recovery_ms_ >= 2000) {
+      RememberConsumedHelloDigest(hello_digest, /*standalone_transport=*/true);
+      last_rebind_recovery_ms_ = now_ms;
       relay_fallback_mode_.store(0, std::memory_order_release);
-      recovery_protection_until_ms_.store(now + 15000,
+      recovery_protection_until_ms_.store(now_ms + 15000,
                                           std::memory_order_release);
       LOG_INFO(
           "ICE peer signaling PunchHello arrived mid-session "
@@ -3219,6 +3226,77 @@ void IceAgent::OnPunchSignalingControl(const std::string& wire_candidate) {
       return;
     }
     MaybeStartPunch();
+    return;
+  }
+
+  if (!punch_early_control_seen_) {
+    punch_early_control_seen_ = true;
+    LOG_DEBUG("ICE punch session={:016x} event=packet-before-runtime",
+              punch_log_id_.load());
+  }
+  if (dtls_peer_verified_ && punch_remote_supported_ && !punch_source_) {
+    NiceCandidate *local = nullptr, *remote = nullptr;
+    const bool is_relay_pair =
+        agent_ && stream_id_ &&
+        nice_agent_get_selected_pair(agent_, stream_id_, 1, &local, &remote) &&
+        local && remote &&
+        (local->type == NICE_CANDIDATE_TYPE_RELAYED ||
+         remote->type == NICE_CANDIDATE_TYPE_RELAYED);
+    const bool fallback_active =
+        relay_fallback_mode_.load(std::memory_order_acquire) != 0;
+    const bool relay_ready =
+        punch_relay_ready_ms_.load(std::memory_order_acquire) != 0;
+    const bool initial_window_ready =
+        !punch_attempted_ && !fallback_active && is_relay_pair &&
+        (!relay_ready || punch_original_deadline_ms_ > now_ms);
+    if (initial_window_ready) {
+      bool has_snapshot = false;
+      {
+        std::lock_guard<std::mutex> lock(nat_mutex_);
+        has_snapshot = !punch_snapshots_.empty();
+      }
+      if (has_snapshot) {
+        punch_mapping_updated_ = true;
+        MaybeStartPunch();
+      }
+    } else if (is_hello && relay_ready &&
+               (last_punch_stop_ms_ == 0 ||
+                now_ms - last_punch_stop_ms_ >= 1500) &&
+               now_ms - last_rebind_recovery_ms_ >= 2000) {
+      // Peer initiated an authenticated fresh in-band punch round (e.g. post OS
+      // sleep/wake, CGNAT rebind, roam, or periodic upgrade). Wake responder
+      // even if silent-blackhole relay fallback was active or initial connect
+      // went direct P2P without ever running PunchRuntime.
+      RememberConsumedHelloDigest(hello_digest, /*standalone_transport=*/false);
+      last_rebind_recovery_ms_ = now_ms;
+      relay_fallback_mode_.store(0, std::memory_order_release);
+      recovery_protection_until_ms_.store(now_ms + 8000,
+                                          std::memory_order_release);
+      if (is_relay_pair) {
+        LaunchRepunchWithCurrentSnapshots("peer-inband-recovery",
+                                          /*force_standalone=*/false);
+      } else if (has_udp_relay_.load() || has_tcp_tls_relay_.load()) {
+        rebind_mbb_pending_ = true;
+        rebind_mbb_start_ms_ = now_ms;
+        const uint8_t mode = has_udp_relay_.load() ? 1 : 2;
+        nice_agent_set_relay_fallback(agent_, stream_id_, 1, mode);
+        LOG_INFO(
+            "ICE punch session={:016x} event=peer-inband-mbb-bridge "
+            "mode={}",
+            punch_log_id_.load(), mode);
+      }
+    }
+  }
+}
+
+void IceAgent::OnPunchSignalingControl(const std::string& wire_candidate) {
+  auto decoded = punch::DecodeSignalingControlCandidate(wire_candidate);
+  if (!decoded || decoded->empty()) return;
+  DispatchIceCallback([this, bytes = std::move(*decoded)]() mutable {
+    if (destroyed_ || send_disabled_) return;
+    const int64_t now = g_get_monotonic_time() / 1000;
+    HandlePunchPacket(bytes.data(), bytes.size(),
+                      /*standalone_transport=*/true, now);
   });
 }
 
@@ -4546,8 +4624,8 @@ void IceAgent::OnNetworkInterfaceChanged(const std::string& new_fingerprint,
 }
 
 void IceAgent::TickNatLifetimeAndKeepalive(int64_t now_ms) {
-  if (!dtls_peer_verified_ || !agent_ || !stream_id_ || send_disabled_ ||
-      destroyed_ || !on_direct_p2p_)
+  if (!dtls_peer_verified_ || !pmtu_auth_negotiated_ || !pmtu_keys_ready_ ||
+      !agent_ || !stream_id_ || send_disabled_ || destroyed_ || !on_direct_p2p_)
     return;
   NiceCandidate *local = nullptr, *remote = nullptr;
   if (!nice_agent_get_selected_pair(agent_, stream_id_, 1, &local, &remote) ||
@@ -4558,16 +4636,17 @@ void IceAgent::TickNatLifetimeAndKeepalive(int64_t now_ms) {
 
   auto send_keepalive_probe = [&]() {
     const uint16_t seq = next_keepalive_seq_++;
-    uint8_t pkt[8] = {};
-    std::memcpy(pkt, kPmtuMagic, 4);
+    std::vector<uint8_t> pkt(8, 0);
+    std::memcpy(pkt.data(), kPmtuMagic, 4);
     pkt[4] = kPmtuTypeKeepaliveProbe;
-    pkt[5] = 0;
+    pkt[5] = kPmtuFlagAuth;
     pkt[6] = static_cast<uint8_t>((seq >> 8) & 0xffu);
     pkt[7] = static_cast<uint8_t>(seq & 0xffu);
+    if (!AppendPmtuAuthTag(pkt, pmtu_tx_key_)) return;
     std::lock_guard<std::mutex> send_lock(send_mutex_);
     if (!send_disabled_ && agent_) {
-      nice_agent_send(agent_, stream_id_, 1, sizeof(pkt),
-                      reinterpret_cast<const gchar*>(pkt));
+      nice_agent_send(agent_, stream_id_, 1, static_cast<guint>(pkt.size()),
+                      reinterpret_cast<const gchar*>(pkt.data()));
       last_keepalive_sent_ms_ = now_ms;
     }
   };
@@ -4857,9 +4936,119 @@ void IceAgent::SetComponentSocketsDontFragment(bool enable) {
   g_ptr_array_unref(sockets);
 }
 
+bool IceAgent::DerivePmtuAuthKeysFromPunch(const punch::Keys& punch_keys,
+                                           const punch::Id& generation,
+                                           bool offer_peer,
+                                           punch::Key& tx_key,
+                                           punch::Key& rx_key) {
+  OPENSSL_cleanse(tx_key.data(), tx_key.size());
+  OPENSSL_cleanse(rx_key.data(), rx_key.size());
+  if (punch::IsZero(generation)) return false;
+  const punch::Key& local_base =
+      offer_peer ? punch_keys.offer_control : punch_keys.answer_control;
+  const punch::Key& remote_base =
+      offer_peer ? punch_keys.answer_control : punch_keys.offer_control;
+  static constexpr char kDomain[] = "minirtc-pmtu-auth-v1";
+  uint8_t info[sizeof(kDomain) - 1 + 16];
+  std::memcpy(info, kDomain, sizeof(kDomain) - 1);
+  std::memcpy(info + sizeof(kDomain) - 1, generation.data(), generation.size());
+  unsigned out_len = 0;
+  if (!HMAC(EVP_sha256(), local_base.data(),
+            static_cast<int>(local_base.size()), info, sizeof(info),
+            tx_key.data(), &out_len) ||
+      out_len != tx_key.size()) {
+    OPENSSL_cleanse(tx_key.data(), tx_key.size());
+    return false;
+  }
+  out_len = 0;
+  if (!HMAC(EVP_sha256(), remote_base.data(),
+            static_cast<int>(remote_base.size()), info, sizeof(info),
+            rx_key.data(), &out_len) ||
+      out_len != rx_key.size()) {
+    OPENSSL_cleanse(tx_key.data(), tx_key.size());
+    OPENSSL_cleanse(rx_key.data(), rx_key.size());
+    return false;
+  }
+  return true;
+}
+
+bool IceAgent::AppendPmtuAuthTag(std::vector<uint8_t>& packet,
+                                 const punch::Key& key) {
+  if (packet.size() < 8) return false;
+  uint8_t mac[32] = {};
+  unsigned mac_len = 0;
+  if (!HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()),
+            packet.data(), packet.size(), mac, &mac_len) ||
+      mac_len < kPmtuAuthTagLen) {
+    OPENSSL_cleanse(mac, sizeof(mac));
+    return false;
+  }
+  packet.insert(packet.end(), mac, mac + kPmtuAuthTagLen);
+  OPENSSL_cleanse(mac, sizeof(mac));
+  return true;
+}
+
+bool IceAgent::VerifyPmtuAuthTag(const uint8_t* data, size_t len,
+                                 size_t min_body_len, const punch::Key& key) {
+  if (!data || len < min_body_len + kPmtuAuthTagLen) return false;
+  const size_t body_len = len - kPmtuAuthTagLen;
+  uint8_t expected[32] = {};
+  unsigned mac_len = 0;
+  if (!HMAC(EVP_sha256(), key.data(), static_cast<int>(key.size()), data,
+            body_len, expected, &mac_len) ||
+      mac_len < kPmtuAuthTagLen) {
+    OPENSSL_cleanse(expected, sizeof(expected));
+    return false;
+  }
+  const bool match =
+      CRYPTO_memcmp(expected, data + body_len, kPmtuAuthTagLen) == 0;
+  OPENSSL_cleanse(expected, sizeof(expected));
+  return match;
+}
+
+bool IceAgent::DerivePmtuAuthKeys() {
+  OPENSSL_cleanse(pmtu_tx_key_.data(), pmtu_tx_key_.size());
+  OPENSSL_cleanse(pmtu_rx_key_.data(), pmtu_rx_key_.size());
+  pmtu_keys_ready_ = false;
+  if (!dtls_peer_verified_ || !ssl_ || destroyed_ || send_disabled_) {
+    return false;
+  }
+  // Prefer deriving domain-separated PMTU MAC keys from ExportPunchKeys when
+  // UDP punch is negotiated; otherwise (e.g. direct LAN / relay-only sessions
+  // without punch negotiation), export dedicated directional keys from DTLS.
+  punch::Keys punch_keys;
+  punch::Id generation{};
+  if (ExportPunchKeys(punch_keys, generation)) {
+    if (DerivePmtuAuthKeysFromPunch(punch_keys, generation, punch_offer_peer_,
+                                    pmtu_tx_key_, pmtu_rx_key_)) {
+      pmtu_keys_ready_ = true;
+      return true;
+    }
+  }
+  std::array<uint8_t, 64> material{};
+  static constexpr char kPmtuLabel[] = "EXPORTER-MiniRTC-PMTU-Auth-v1";
+  const auto scope = PunchGenerationContext(punch_remote_ufrag_);
+  const int ok = SSL_export_keying_material(
+      ssl_, material.data(), material.size(), kPmtuLabel,
+      sizeof(kPmtuLabel) - 1, scope.empty() ? nullptr : scope.data(),
+      scope.size(), scope.empty() ? 0 : 1);
+  if (ok == 1) {
+    if (punch_offer_peer_) {
+      std::copy_n(material.begin(), 32, pmtu_tx_key_.begin());
+      std::copy_n(material.begin() + 32, 32, pmtu_rx_key_.begin());
+    } else {
+      std::copy_n(material.begin() + 32, 32, pmtu_tx_key_.begin());
+      std::copy_n(material.begin(), 32, pmtu_rx_key_.begin());
+    }
+    pmtu_keys_ready_ = true;
+  }
+  OPENSSL_cleanse(material.data(), material.size());
+  return pmtu_keys_ready_;
+}
+
 void IceAgent::TickPathMtuProber(int64_t now_ms) {
-  if (!dtls_peer_verified_ || !agent_ || !stream_id_ || send_disabled_ ||
-      destroyed_)
+  if (!dtls_peer_verified_ || !pmtu_auth_negotiated_ || !pmtu_keys_ready_ ||
+      !agent_ || !stream_id_ || send_disabled_ || destroyed_)
     return;
   NiceCandidate *local = nullptr, *remote = nullptr;
   if (!nice_agent_get_selected_pair(agent_, stream_id_, 1, &local, &remote) ||
@@ -4902,18 +5091,20 @@ void IceAgent::TickPathMtuProber(int64_t now_ms) {
 
   const uint32_t ip_udp_overhead = is_v6 ? 48u : 28u;
   for (uint32_t wire_mtu : sizes) {
-    if (wire_mtu <= ip_udp_overhead + 8u) continue;
+    if (wire_mtu <= ip_udp_overhead + 8u + kPmtuAuthTagLen) continue;
     const size_t payload_len = wire_mtu - ip_udp_overhead;
+    const size_t body_len = payload_len - kPmtuAuthTagLen;
     const uint32_t probe_id = next_pmtu_probe_id_++;
-    std::vector<uint8_t> pkt(payload_len);
+    std::vector<uint8_t> pkt(body_len);
     std::memcpy(pkt.data(), kPmtuMagic, 4);
     pkt[4] = kPmtuTypeProbe;
-    pkt[5] = 0;
+    pkt[5] = kPmtuFlagAuth;
     pkt[6] = static_cast<uint8_t>((probe_id >> 8) & 0xffu);
     pkt[7] = static_cast<uint8_t>(probe_id & 0xffu);
-    for (size_t i = 8; i < payload_len; ++i) {
+    for (size_t i = 8; i < body_len; ++i) {
       pkt[i] = static_cast<uint8_t>(((probe_id * 131u) + (i * 37u)) ^ 0xA5u);
     }
+    if (!AppendPmtuAuthTag(pkt, pmtu_tx_key_)) continue;
 
     // Set DF=1 ONLY around sending this single probe packet under send_mutex_
     // and unconditionally clear DF=0 immediately afterward so media packets
@@ -4960,21 +5151,38 @@ void IceAgent::TickPathMtuProber(int64_t now_ms) {
 bool IceAgent::HandleInBandPmtuPacket(const uint8_t* data, size_t len) {
   if (!data || len < 8 || std::memcmp(data, kPmtuMagic, 4) != 0) return false;
   if (!dtls_peer_verified_ || destroyed_ || send_disabled_) return true;
+  // Compatibility & fail-closed security policy:
+  // - Upgraded peers mutually advertise `a=x-minirtc-pmtu-auth:1` and verify
+  //   a 16-byte truncated HMAC-SHA256 tag (derived from ExportPunchKeys / DTLS
+  //   exporter) in constant time before inspecting any field or reflecting an
+  //   ACK.
+  // - When connected to an unupgraded peer that omits `a=x-minirtc-pmtu-auth:1`,
+  //   unauthenticated PMTU packets are silently dropped without reflection or
+  //   MTU changes; media/ICE continue safely at the default 1132 B payload MTU.
+  if (!pmtu_auth_negotiated_ || !pmtu_keys_ready_) {
+    return true;
+  }
   const uint8_t type = data[4];
+  const size_t min_body_len = (type == kPmtuTypeAck) ? 12u : 8u;
+  if ((data[5] & kPmtuFlagAuth) == 0 ||
+      !VerifyPmtuAuthTag(data, len, min_body_len, pmtu_rx_key_)) {
+    return true;
+  }
   const uint16_t probe_id =
       static_cast<uint16_t>((uint16_t(data[6]) << 8) | uint16_t(data[7]));
   if (type == kPmtuTypeKeepaliveProbe) {
-    uint8_t ack[8] = {};
-    std::memcpy(ack, kPmtuMagic, 4);
+    std::vector<uint8_t> ack(8, 0);
+    std::memcpy(ack.data(), kPmtuMagic, 4);
     ack[4] = kPmtuTypeKeepaliveAck;
-    ack[5] = 0;
+    ack[5] = kPmtuFlagAuth;
     ack[6] = data[6];
     ack[7] = data[7];
+    if (!AppendPmtuAuthTag(ack, pmtu_tx_key_)) return true;
     if (agent_ && stream_id_) {
       std::lock_guard<std::mutex> send_lock(send_mutex_);
       if (!send_disabled_ && agent_) {
-        nice_agent_send(agent_, stream_id_, 1, sizeof(ack),
-                        reinterpret_cast<const gchar*>(ack));
+        nice_agent_send(agent_, stream_id_, 1, static_cast<guint>(ack.size()),
+                        reinterpret_cast<const gchar*>(ack.data()));
       }
     }
     return true;
@@ -4991,26 +5199,27 @@ bool IceAgent::HandleInBandPmtuPacket(const uint8_t* data, size_t len) {
          nice_agent_get_selected_pair(agent_, stream_id_, 1, &local, &remote) &&
          local && nice_address_ip_version(&local->addr) == 6);
     const uint32_t wire_mtu = static_cast<uint32_t>(len + (is_v6 ? 48u : 28u));
-    uint8_t ack[12] = {};
-    std::memcpy(ack, kPmtuMagic, 4);
+    std::vector<uint8_t> ack(12, 0);
+    std::memcpy(ack.data(), kPmtuMagic, 4);
     ack[4] = kPmtuTypeAck;
-    ack[5] = 0;
+    ack[5] = kPmtuFlagAuth;
     ack[6] = static_cast<uint8_t>((probe_id >> 8) & 0xffu);
     ack[7] = static_cast<uint8_t>(probe_id & 0xffu);
     ack[8] = static_cast<uint8_t>((wire_mtu >> 24) & 0xffu);
     ack[9] = static_cast<uint8_t>((wire_mtu >> 16) & 0xffu);
     ack[10] = static_cast<uint8_t>((wire_mtu >> 8) & 0xffu);
     ack[11] = static_cast<uint8_t>(wire_mtu & 0xffu);
+    if (!AppendPmtuAuthTag(ack, pmtu_tx_key_)) return true;
     if (agent_ && stream_id_) {
       std::lock_guard<std::mutex> send_lock(send_mutex_);
       if (!send_disabled_ && agent_) {
-        nice_agent_send(agent_, stream_id_, 1, sizeof(ack),
-                        reinterpret_cast<const gchar*>(ack));
+        nice_agent_send(agent_, stream_id_, 1, static_cast<guint>(ack.size()),
+                        reinterpret_cast<const gchar*>(ack.data()));
       }
     }
     return true;
   }
-  if (type == kPmtuTypeAck && len >= 12) {
+  if (type == kPmtuTypeAck && len >= 12 + kPmtuAuthTagLen) {
     const int64_t now_ms = g_get_monotonic_time() / 1000;
     if (path_mtu_prober_.OnProbeAcked(probe_id, now_ms)) {
       NiceCandidate *local = nullptr, *remote = nullptr;
@@ -7444,6 +7653,11 @@ gboolean IceAgent::PunchTickStatic(gpointer data) {
             auto queued = std::move(pending_queue);
             pending_queue.clear();
             for (const auto& pkt : queued) {
+              if (pkt.size() >= punch::kHeaderSize + punch::kTagSize &&
+                  pkt[5] == static_cast<uint8_t>(punch::Kind::Hello)) {
+                self->RememberConsumedHelloDigest(punch::Digest(pkt),
+                                                  standalone);
+              }
               self->punch_runtime_->Control(pkt.data(), pkt.size(), now);
             }
           }
@@ -7612,6 +7826,7 @@ bool IceAgent::ExportSrtpKeys(std::vector<uint8_t>& local_key,
   local_salt.assign(local_s, local_s + salt_len);
   remote_key.assign(remote_k, remote_k + key_len);
   remote_salt.assign(remote_s, remote_s + salt_len);
+  OPENSSL_cleanse(material.data(), material.size());
 
   return true;
 }

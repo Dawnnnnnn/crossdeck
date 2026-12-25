@@ -25,6 +25,7 @@ namespace minirtc {
 struct MediaStreamIds {
   std::vector<std::string> video;
   std::vector<std::pair<std::string, MiniRtcAudioContentType>> audio;
+  std::map<std::string, int> audio_output_channels;
   std::map<std::string, bool> data;
 };
 
@@ -125,6 +126,7 @@ class ConnectionInterface {
   }
   virtual int UpdateVideoChromaFormat(MiniRtcVideoChromaFormat) { return -1; }
   virtual int UpdateVideoHdrMode(bool) { return -1; }
+  virtual int SetAudioOutputChannels(const char*, int) { return 0; }
   virtual int SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
                              const char* stream_id) = 0;
   virtual int SendDataFrame(const char* data, size_t size,

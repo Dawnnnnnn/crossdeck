@@ -53,6 +53,7 @@ class AudioDecoder : public MediaCodec {
   const RecoveryStats& Stats() const { return recovery_stats_; }
 
   std::string GetDecoderName() const override { return "Opus"; }
+  int ChannelNum() const { return channel_num_; }
 
  private:
   int DecodeFrame(const uint8_t* data, size_t size, int samples, bool fec,

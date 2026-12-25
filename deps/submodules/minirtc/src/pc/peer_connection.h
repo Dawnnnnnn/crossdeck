@@ -114,6 +114,7 @@ class PeerConnection {
 
   int AddVideoStream(const char* stream_id);
   int AddAudioStream(const char* stream_id, MiniRtcAudioContentType content_type);
+  int SetAudioOutputChannels(const char* stream_id, int channels);
   int AddDataStream(const char* stream_id, bool reliable);
 
   int ReleaseAllIceTransmission();
@@ -247,6 +248,7 @@ class PeerConnection {
   int reconnect_count_ = 0;
   MiniRtcTraversalMode mode_ = MiniRtcTraversalP2P;
 
+  std::mutex media_stream_ids_mutex_;
   std::vector<int> video_payload_types_ = {rtp::PAYLOAD_TYPE::H264,
                                            rtp::PAYLOAD_TYPE::AV1};
   std::vector<int> audio_payload_types_ = {rtp::PAYLOAD_TYPE::OPUS};

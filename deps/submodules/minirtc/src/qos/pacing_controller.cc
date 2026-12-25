@@ -328,6 +328,10 @@ void PacingController::ClearProbingSendFailure(const char* trigger) {
 }
 
 TimeDelta PacingController::ExpectedQueueTime() const {
+  if (adjusted_media_rate_ <= DataRate::Zero()) {
+    return QueueSizeData().IsZero() ? TimeDelta::Zero()
+                                    : TimeDelta::PlusInfinity();
+  }
   return QueueSizeData() / adjusted_media_rate_;
 }
 
@@ -743,6 +747,9 @@ std::unique_ptr<RtpPacketToSend> PacingController::GetPendingPacket(
     }
 
     if (now <= target_send_time && send_burst_interval_.IsZero()) {
+      if (adjusted_media_rate_ <= DataRate::Zero()) {
+        return nullptr;
+      }
       // We allow sending slightly early if we think that we would actually
       // had been able to, had we been right on time - i.e. the current debt
       // is not more than would be reduced to zero at the target sent time.

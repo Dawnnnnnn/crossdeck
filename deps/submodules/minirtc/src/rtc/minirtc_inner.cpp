@@ -387,6 +387,15 @@ int MiniRtcAddAudioStreamWithContentType(MiniRtcPeerPtr* peer_ptr,
   });
 }
 
+int MiniRtcSetAudioOutputChannels(MiniRtcPeerPtr* peer_ptr,
+                                  const char* stream_id, int channels) {
+  if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id ||
+      (channels != 1 && channels != 2)) {
+    return -1;
+  }
+  return peer_ptr->peer_connection->SetAudioOutputChannels(stream_id, channels);
+}
+
 int MiniRtcAddDataStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id,
                          bool reliable) {
   return RunStartupStep(MiniRtcStartupPeerCreationFailed, [&] {

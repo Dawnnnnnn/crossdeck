@@ -7,7 +7,9 @@
 #ifndef _DAV1D_AV1_DECODER_H_
 #define _DAV1D_AV1_DECODER_H_
 
+#include <cstdint>
 #include <functional>
+#include <unordered_map>
 
 #include "dav1d/dav1d.h"
 #include "media_codec.h"
@@ -56,6 +58,15 @@ class Dav1dAv1Decoder : public MediaCodec {
 
   // dav1d
   Dav1dContext* context_ = nullptr;
+
+  struct InputFrameMeta {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    int64_t received_timestamp = 0;
+    int64_t captured_timestamp = 0;
+  };
+  int64_t next_frame_token_ = 0;
+  std::unordered_map<int64_t, InputFrameMeta> pending_frame_meta_;
 };
 }  // namespace minirtc
 

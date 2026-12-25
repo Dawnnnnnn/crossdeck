@@ -14,13 +14,14 @@
 
 namespace minirtc {
 
-// MiniRTC sends single-layer HEVC Main access units in Annex B format.
+// MiniRTC sends single-layer HEVC Main / Main10 access units in Annex B format.
 struct H265DecoderConfig {
   enum class Action { RequestKeyFrame, NoPicture, Configure, Submit };
   Action ReadAccessUnit(const uint8_t* data, size_t size, bool decoder_running);
   std::vector<uint8_t> CodecData() const;
   int width = 0;
   int height = 0;
+  int bit_depth = 8;
   bool random_access = false;
   size_t picture_offset = 0;  // Annex B start code of the first slice.
 

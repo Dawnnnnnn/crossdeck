@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "common.h"
+#include "json_guard.h"
 #include "log.h"
 #include "native_video_frame.h"
 #include "nlohmann/json.hpp"
@@ -506,7 +507,6 @@ int DataChannelTransport::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
   }
 
   std::shared_ptr<Stream> stream;
-  std::shared_ptr<MediaCodec> codec;
   std::shared_ptr<::rtc::Track> track;
   {
     std::shared_lock lock(audio_streams_mutex_);
@@ -521,14 +521,9 @@ int DataChannelTransport::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
       return -1;
     }
 
-    codec = stream->codec_;
     track = stream->track_;
   }
 
-  if (!codec) {
-    LOG_ERROR("[{}] Audio codec not found", stream_id);
-    return -1;
-  }
   if (!track) {
     LOG_ERROR("[{}] Audio track not found", stream_id);
     return -1;
@@ -539,9 +534,36 @@ int DataChannelTransport::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
   }
 
   std::lock_guard<std::mutex> encode_lock(stream->audio_encode_mutex_);
+  if (stream->audio_content_type_ == MiniRtcAudioContentTypeSystemAudio) {
+    int desired_channels = stream->audio_encoder_channels_;
+    if (audio_frame->size == 1920) {
+      desired_channels = 2;
+    } else if (audio_frame->size == 960) {
+      desired_channels = 1;
+    }
+    if (!stream->codec_ || desired_channels != stream->audio_encoder_channels_) {
+      auto new_encoder = std::make_shared<AudioEncoder>(
+          48000, desired_channels, 480, stream->audio_content_type_);
+      if (new_encoder->Init(media_config_) != 0) {
+        LOG_ERROR("Failed to recreate web system audio encoder [{}] for {}ch",
+                  stream_id, desired_channels);
+        return -1;
+      }
+      stream->codec_ = std::move(new_encoder);
+      stream->audio_encoder_channels_ = desired_channels;
+      LOG_INFO("Web system audio encoder [{}] configured for {}ch (48kHz)",
+               stream_id, desired_channels);
+    }
+  }
+  auto codec = stream->codec_;
+  if (!codec) {
+    LOG_ERROR("[{}] Audio codec not found", stream_id);
+    return -1;
+  }
+
   const int ret = codec->Encode(
       reinterpret_cast<const uint8_t*>(audio_frame->data), audio_frame->size,
-      [track, stream, media = media_handler_](
+      [track, stream, stream_id, media = media_handler_](
           char* encoded_audio_buffer, size_t encoded_size,
           uint32_t samples_per_channel) -> int {
         if (!track->isOpen()) {
@@ -554,9 +576,14 @@ int DataChannelTransport::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
         stream->audio_sample_count_ += samples_per_channel;
         // Preserve the media clock when stale audio cannot fit the link.
         if (!media->AdmitAudio(encoded_size)) return 0;
-        track->sendFrame(
-            reinterpret_cast<const std::byte*>(encoded_audio_buffer),
-            encoded_size, std::chrono::duration<double>(timestamp_seconds));
+        try {
+          track->sendFrame(
+              reinterpret_cast<const std::byte*>(encoded_audio_buffer),
+              encoded_size, std::chrono::duration<double>(timestamp_seconds));
+        } catch (const std::exception& error) {
+          LOG_WARN("Web audio send failed on {}: {}", stream_id, error.what());
+          return -1;
+        }
         return 0;
       });
   return ret;
@@ -616,7 +643,7 @@ void DataChannelTransport::ReportSelectedRoute(const ::rtc::Candidate& local,
 }
 
 void DataChannelTransport::ProcessBrowserFeedback(const std::string& message) {
-  if (message.size() > 4096 || shutdown_.load()) return;
+  if (shutdown_.load() || !IsBoundedJsonPayload(message, 4096, 32)) return;
   const auto report = nlohmann::json::parse(message, nullptr, false);
   if (!report.is_object()) return;
   try {
@@ -728,6 +755,8 @@ void DataChannelTransport::RequestAllVideoKeyFrames() {
 void DataChannelTransport::AddAudioStream(
     std::string stream_id, std::shared_ptr<Stream> stream,
     MiniRtcAudioContentType content_type) {
+  stream->audio_content_type_ = content_type;
+  stream->audio_encoder_channels_ = 1;
   auto encoder = std::make_shared<AudioEncoder>(48000, 1, 480, content_type);
   if (encoder->Init(media_config_) == 0) {
     stream->codec_ = std::move(encoder);
@@ -736,6 +765,16 @@ void DataChannelTransport::AddAudioStream(
   }
   std::unique_lock lock(audio_streams_mutex_);
   audio_streams_.emplace(stream_id, stream);
+}
+
+int DataChannelTransport::SetAudioOutputChannels(const std::string& stream_id,
+                                                 int channels) {
+  if (stream_id.empty() || (channels != 1 && channels != 2)) {
+    return -1;
+  }
+  std::unique_lock lock(audio_streams_mutex_);
+  audio_output_channels_[stream_id] = channels;
+  return 0;
 }
 
 void DataChannelTransport::AddDataStream(

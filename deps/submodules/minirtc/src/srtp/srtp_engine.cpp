@@ -93,9 +93,8 @@ const char* SrtpEngine::ErrToStr(srtp_err_status_t e) {
 
 void SrtpEngine::FillGcmPolicy(srtp_policy_t& pol) {
   std::memset(&pol, 0, sizeof(pol));
-  // RTP uses AEAD AES-128-GCM with 16-byte auth tag.
+  // Both RTP and RTCP use AEAD AES-128-GCM with 16-byte authentication tag.
   srtp_crypto_policy_set_aes_gcm_128_16_auth(&pol.rtp);
-  // RTCP is not used by this engine, but libsrtp requires a policy; set same.
   srtp_crypto_policy_set_aes_gcm_128_16_auth(&pol.rtcp);
   pol.rtp.sec_serv = sec_serv_conf_and_auth;
   pol.rtcp.sec_serv = sec_serv_conf_and_auth;
@@ -113,6 +112,9 @@ srtp_t SrtpEngine::CreateSessionInternal(const Params& p) {
 
   if (p.receiver_any_inbound) {
     pol.ssrc.type = ssrc_any_inbound;
+    pol.ssrc.value = 0;
+  } else if (p.sender_any_outbound) {
+    pol.ssrc.type = ssrc_any_outbound;
     pol.ssrc.value = 0;
   } else {
     pol.ssrc.type = ssrc_specific;
@@ -146,6 +148,7 @@ srtp_t SrtpEngine::CreateSessionInternal(const Params& p) {
 SrtpEngine::SrtpSession SrtpEngine::CreateSender(const Params& p) {
   Params cp = p;
   cp.receiver_any_inbound = false;  // sender should be specific SSRC
+  cp.sender_any_outbound = false;
   if (cp.ssrc == 0) {
     throw std::invalid_argument("sender requires a non-zero SSRC");
   }
@@ -153,8 +156,19 @@ SrtpEngine::SrtpSession SrtpEngine::CreateSender(const Params& p) {
   return SrtpSession{s};
 }
 
+SrtpEngine::SrtpSession SrtpEngine::CreateAnyOutboundSender(const Params& p) {
+  Params cp = p;
+  cp.receiver_any_inbound = false;
+  cp.sender_any_outbound = true;
+  cp.ssrc = 0;
+  srtp_t s = CreateSessionInternal(cp);
+  return SrtpSession{s};
+}
+
 SrtpEngine::SrtpSession SrtpEngine::CreateReceiver(const Params& p) {
-  srtp_t s = CreateSessionInternal(p);
+  Params cp = p;
+  cp.sender_any_outbound = false;
+  srtp_t s = CreateSessionInternal(cp);
   return SrtpSession{s};
 }
 
@@ -181,5 +195,30 @@ int SrtpEngine::SrtpSession::unprotectRtp(uint8_t* buf, int* len) const {
   }
 
   return -static_cast<int>(srtp_unprotect(session_, buf, len));
+}
+
+int SrtpEngine::SrtpSession::protectRtcp(uint8_t* buf, int* len) const {
+  if (!session_) {
+    return -static_cast<int>(srtp_err_status_no_ctx);
+  }
+
+  if (!buf || !len || *len < 8) {
+    return -static_cast<int>(srtp_err_status_bad_param);
+  }
+
+  // Caller must ensure tailroom >= SRTP_MAX_TRAILER_LEN + 16.
+  return -static_cast<int>(srtp_protect_rtcp(session_, buf, len));
+}
+
+int SrtpEngine::SrtpSession::unprotectRtcp(uint8_t* buf, int* len) const {
+  if (!session_) {
+    return -static_cast<int>(srtp_err_status_no_ctx);
+  }
+
+  if (!buf || !len || *len < 8) {
+    return -static_cast<int>(srtp_err_status_bad_param);
+  }
+
+  return -static_cast<int>(srtp_unprotect_rtcp(session_, buf, len));
 }
 }  // namespace minirtc

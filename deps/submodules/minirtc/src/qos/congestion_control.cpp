@@ -376,7 +376,7 @@ void CongestionControl::OnProbeCompleted(int cluster_id, int sent_packets,
 
 void CongestionControl::OnProbeAborted(int cluster_id, Timestamp at_time,
                                        const char* reason) {
-  probe_controller_->OnProbeAborted(cluster_id);
+  probe_controller_->OnProbeAborted(cluster_id, reason);
   probe_bitrate_estimator_->OnProbeAborted(cluster_id);
   if (pending_relay_probe_ && pending_relay_probe_->id == cluster_id)
     pending_relay_probe_.reset();
@@ -1174,20 +1174,48 @@ std::optional<DataRate> CongestionControl::VideoPacingLimit(
 }
 
 PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
+  // Before the first process interval consumes initial_constraints_, fall back
+  // to an active estimate or configured startup bitrate so pacer updates never
+  // publish a zero pacing rate.
+  DataRate effective_target_rate = last_loss_based_target_rate_;
+  if (effective_target_rate <= DataRate::Zero()) {
+    if (bandwidth_estimation_) {
+      effective_target_rate = bandwidth_estimation_->target_rate();
+    }
+    if (effective_target_rate <= DataRate::Zero() && starting_rate_ &&
+        *starting_rate_ > DataRate::Zero()) {
+      effective_target_rate = *starting_rate_;
+    }
+    if (effective_target_rate <= DataRate::Zero() && initial_constraints_ &&
+        initial_constraints_->starting_rate &&
+        *initial_constraints_->starting_rate > DataRate::Zero()) {
+      effective_target_rate = *initial_constraints_->starting_rate;
+    }
+    if (effective_target_rate <= DataRate::Zero()) {
+      effective_target_rate = DataRate::BitsPerSec(
+          starting_bitrates_.EffectiveStartBitrate(relay_path_,
+                                                   lan_direct_path_));
+    }
+    if (effective_target_rate <= DataRate::Zero()) {
+      effective_target_rate = kCongestionControllerMinBitrate;
+    }
+  }
   // Large frames need pacing headroom. Reduce it during recovery to
   // avoid building a queue before the next feedback report.
   const bool impaired = burst_hold_active_ || last_estimated_fraction_loss_ >= 5;
   // At a fraction of the startup rate, full-sized bursts can provoke
   // another delay cut even when the average screen traffic fits.
   const bool slow_direct_video = !relay_path_ && last_video_send_.IsFinite() &&
-      starting_rate_ && last_loss_based_target_rate_ < *starting_rate_;
+      starting_rate_ && effective_target_rate < *starting_rate_;
   const bool recovering =
       impaired || slow_direct_video ||
       last_loss_base_state_ != LossBasedState::kDelayBasedEstimate;
-  const DataRate pacing_rate = std::min(
-      ComputePacingRate(last_loss_based_target_rate_, recovering && !relay_path_,
-                        burst_hold_active_, last_estimated_fraction_loss_),
-      alr_pacing_limit_);
+  DataRate pacing_rate = ComputePacingRate(
+      effective_target_rate, recovering && !relay_path_, burst_hold_active_,
+      last_estimated_fraction_loss_);
+  if (alr_pacing_limit_ > DataRate::Zero()) {
+    pacing_rate = std::min(pacing_rate, alr_pacing_limit_);
+  }
   // Loss recovery padding can otherwise refill the same queue while a
   // burst is still being repaired. Once loss subsides, resume validation.
   const DataRate padding_rate =
@@ -1215,7 +1243,7 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
       (loss_tracker_.recent().lost > 0 || recent_unsettled_loss) ? 1 : 0);
   const bool alr_throttled =
       alr_pacing_limit_.IsFinite() &&
-      alr_pacing_limit_ < last_loss_based_target_rate_;
+      alr_pacing_limit_ < effective_target_rate;
   const bool low_rtt_direct =
       !relay_path_ && effective_rtt.IsFinite() &&
       effective_rtt > TimeDelta::Zero() &&

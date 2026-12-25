@@ -20,7 +20,8 @@ MiniRtcConnection::MiniRtcConnection(std::shared_ptr<SystemClock> clock,
       ws_(ws),
       info_(info),
       media_stream_ids_(media_stream_ids),
-      callbacks_(callbacks) {
+      callbacks_(callbacks),
+      audio_output_channels_(media_stream_ids.audio_output_channels) {
   if (info_.video_codec == MiniRtcVideoCodecH264Only) {
     video_payload_types_ = {rtp::H264};
     return;
@@ -121,131 +122,165 @@ int MiniRtcConnection::Init() {
   return 0;
 }
 
+std::shared_ptr<IceTransport> MiniRtcConnection::GetIceTransport() const {
+  std::lock_guard<std::mutex> lock(ice_transport_mutex_);
+  return ice_transport_;
+}
+
 int MiniRtcConnection::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                                       const char* stream_id) {
-  if (!ice_transport_) {
+  auto transport = GetIceTransport();
+  if (!transport) {
     return -1;
   }
 
-  ice_transport_->SendVideoFrame(video_frame, stream_id);
+  transport->SendVideoFrame(video_frame, stream_id);
 
   return 0;
 }
 
 int MiniRtcConnection::RequestRemoteVideoKeyFrame(const char* stream_id) {
-  return ice_transport_ ? ice_transport_->RequestRemoteVideoKeyFrame(stream_id) : -1;
+  auto transport = GetIceTransport();
+  return transport ? transport->RequestRemoteVideoKeyFrame(stream_id) : -1;
 }
 
 int MiniRtcConnection::RequestVideoKeyFrame(const char* stream_id) {
-  if (!ice_transport_) {
+  auto transport = GetIceTransport();
+  if (!transport) {
     return -1;
   }
 
-  return ice_transport_->RequestVideoKeyFrame(stream_id ? stream_id : "");
+  return transport->RequestVideoKeyFrame(stream_id ? stream_id : "");
 }
 
 int MiniRtcConnection::UpdateVideoBitrateLimit(int max_bitrate_bps) {
-  return ice_transport_ ? ice_transport_->UpdateVideoBitrateLimit(max_bitrate_bps) : -1;
+  auto transport = GetIceTransport();
+  return transport ? transport->UpdateVideoBitrateLimit(max_bitrate_bps) : -1;
 }
 
 int MiniRtcConnection::SetVideoSendPaused(bool paused) {
-  return ice_transport_ ? ice_transport_->SetVideoSendPaused(paused) : -1;
+  auto transport = GetIceTransport();
+  return transport ? transport->SetVideoSendPaused(paused) : -1;
 }
 
 int MiniRtcConnection::SetAudioSendPaused(bool paused) {
-  return ice_transport_ ? ice_transport_->SetAudioSendPaused(paused) : -1;
+  auto transport = GetIceTransport();
+  return transport ? transport->SetAudioSendPaused(paused) : -1;
 }
 
 int MiniRtcConnection::UpdateVideoResolution(int width, int height) {
-  return ice_transport_ ? ice_transport_->UpdateVideoResolution(width, height) : -1;
+  auto transport = GetIceTransport();
+  return transport ? transport->UpdateVideoResolution(width, height) : -1;
 }
 
 int MiniRtcConnection::UpdateVideoSettings(
     MiniRtcVideoQuality quality, int frame_rate,
     MiniRtcVideoDegradationPreference preference) {
-  return ice_transport_ ? ice_transport_->UpdateVideoSettings(
-                              quality, frame_rate, preference)
-                        : -1;
+  auto transport = GetIceTransport();
+  return transport
+             ? transport->UpdateVideoSettings(quality, frame_rate, preference)
+             : -1;
 }
 
 int MiniRtcConnection::UpdateVideoChromaFormat(
     MiniRtcVideoChromaFormat chroma_format) {
-  return ice_transport_
-             ? ice_transport_->UpdateVideoChromaFormat(chroma_format)
-             : -1;
+  auto transport = GetIceTransport();
+  return transport ? transport->UpdateVideoChromaFormat(chroma_format) : -1;
 }
 
 int MiniRtcConnection::UpdateVideoHdrMode(bool hdr_10bit) {
-  return ice_transport_ ? ice_transport_->UpdateVideoHdrMode(hdr_10bit) : -1;
+  auto transport = GetIceTransport();
+  return transport ? transport->UpdateVideoHdrMode(hdr_10bit) : -1;
+}
+
+int MiniRtcConnection::SetAudioOutputChannels(const char* stream_id,
+                                              int channels) {
+  if (!stream_id || !*stream_id || (channels != 1 && channels != 2)) {
+    return -1;
+  }
+  std::shared_ptr<IceTransport> transport;
+  {
+    std::lock_guard<std::mutex> lock(ice_transport_mutex_);
+    audio_output_channels_[stream_id] = channels;
+    transport = ice_transport_;
+  }
+  return transport ? transport->SetAudioOutputChannels(stream_id, channels) : 0;
 }
 
 int MiniRtcConnection::RequestAllVideoKeyFrames() {
-  if (!ice_transport_) {
+  auto transport = GetIceTransport();
+  if (!transport) {
     return -1;
   }
 
-  return ice_transport_->RequestAllVideoKeyFrames();
+  return transport->RequestAllVideoKeyFrames();
 }
 
 int MiniRtcConnection::ReleaseAllIceTransmission() {
-  pending_ice_candidates_.clear();
-  if (ice_transport_) {
-    ice_transport_->DestroyIceTransmission();
+  is_ice_transport_ready_.store(false, std::memory_order_release);
+  std::shared_ptr<IceTransport> transport;
+  {
+    std::lock_guard<std::mutex> lock(ice_transport_mutex_);
+    pending_ice_candidates_.clear();
+    transport = std::move(ice_transport_);
   }
-
-  is_ice_transport_ready_ = false;
+  if (transport) {
+    transport->DestroyIceTransmission();
+  }
   return 0;
 }
 
 int MiniRtcConnection::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
                                       const char* stream_id) {
-  if (!ice_transport_) {
+  if (!is_ice_transport_ready_.load(std::memory_order_acquire)) {
+    return -1;
+  }
+  auto transport = GetIceTransport();
+  if (!transport) {
     return -1;
   }
 
-  if (!is_ice_transport_ready_) {
-    return -1;
-  }
-
-  ice_transport_->SendAudioFrame(audio_frame, stream_id ? stream_id : "");
+  transport->SendAudioFrame(audio_frame, stream_id ? stream_id : "");
 
   return 0;
 }
 
 int MiniRtcConnection::SendDataFrame(const char* data, size_t size,
                                      const char* stream_id) {
-  if (!ice_transport_) {
+  if (!is_ice_transport_ready_.load(std::memory_order_acquire)) {
+    return -1;
+  }
+  auto transport = GetIceTransport();
+  if (!transport) {
     return -1;
   }
 
-  if (!is_ice_transport_ready_) {
-    return -1;
-  }
-
-  ice_transport_->SendDataFrame(data, size, stream_id);
+  transport->SendDataFrame(data, size, stream_id);
 
   return 0;
 }
 
 int MiniRtcConnection::SendReliableDataFrame(const char* data, size_t size,
                                              const char* stream_id) {
-  if (!ice_transport_) {
+  if (!is_ice_transport_ready_.load(std::memory_order_acquire)) {
+    return -1;
+  }
+  auto transport = GetIceTransport();
+  if (!transport) {
     return -1;
   }
 
-  if (!is_ice_transport_ready_) {
-    return -1;
-  }
-
-  return ice_transport_->SendReliableDataFrame(data, size, stream_id);
+  return transport->SendReliableDataFrame(data, size, stream_id);
 }
 
 int MiniRtcConnection::SwitchNetworkRoute(MiniRtcRoutePreference preference) {
-  return ice_transport_ ? ice_transport_->SwitchNetworkRoute(preference) : -1;
+  auto transport = GetIceTransport();
+  return transport ? transport->SwitchNetworkRoute(preference) : -1;
 }
 
 int MiniRtcConnection::RestartP2pPunch() {
-  return ice_transport_ ? ice_transport_->RestartP2pPunch() : -1;
+  auto transport = GetIceTransport();
+  return transport ? transport->RestartP2pPunch() : -1;
 }
 
 void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
@@ -280,15 +315,21 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
         break;
       }
 
-      if (ice_transport_) {
-        ice_transport_->DestroyIceTransmission();
+      is_ice_transport_ready_.store(false, std::memory_order_release);
+      std::shared_ptr<IceTransport> previous;
+      {
+        std::lock_guard<std::mutex> lock(ice_transport_mutex_);
+        previous = std::move(ice_transport_);
+      }
+      if (previous) {
+        previous->DestroyIceTransmission();
       }
 
-      ice_transport_ = std::make_shared<IceTransport>(
+      auto transport = std::make_shared<IceTransport>(
           clock_, true, transmission_id, info_.user_id, remote_user_id, ws_,
           on_ice_status_change_, callbacks_.user_data);
 
-      ice_transport_->SetLocalCapabilities(
+      transport->SetLocalCapabilities(
           info_.hardware_acceleration, info_.native_video_output,
           info_.trickle_ice, info_.reliable_ice, info_.turn_mode,
           info_.enable_srtp,
@@ -299,40 +340,58 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
           info_.disable_receiver_padding_probing, info_.desktop_realtime_rate_control,
           info_.video_chroma_format, info_.video_hdr_10bit);
 
-      ice_transport_->SetOnReceiveFunc(callbacks_.on_receive_video_frame,
-                                       callbacks_.on_receive_audio_buffer,
-                                       callbacks_.on_receive_data_buffer,
-                                       callbacks_.on_receive_encoded_video,
-                                       callbacks_.on_first_video_frame);
+      transport->SetOnReceiveFunc(callbacks_.on_receive_video_frame,
+                                  callbacks_.on_receive_audio_buffer,
+                                  callbacks_.on_receive_data_buffer,
+                                  callbacks_.on_receive_encoded_video,
+                                  callbacks_.on_first_video_frame);
 
-      ice_transport_->SetOnSelectedRoute(callbacks_.on_selected_route);
-      ice_transport_->SetOnReceiveNetStatusReportFunc(
+      transport->SetOnSelectedRoute(callbacks_.on_selected_route);
+      transport->SetOnReceiveNetStatusReportFunc(
           callbacks_.on_net_status_report);
 
-      ice_transport_->SetDirectPolicy(info_.direct_policy, info_.direct_error);
-      if (ice_transport_->InitIceTransmission(
+      transport->SetDirectPolicy(info_.direct_policy, info_.direct_error);
+      if (transport->InitIceTransmission(
               info_.ice_config.value_or(IceServerConfiguration{})) != 0) {
-        is_ice_transport_ready_ = false;
-        ice_transport_.reset();
-        pending_ice_candidates_.clear();
+        is_ice_transport_ready_.store(false, std::memory_order_release);
+        {
+          std::lock_guard<std::mutex> lock(ice_transport_mutex_);
+          pending_ice_candidates_.clear();
+        }
         on_ice_status_change_("failed", remote_user_id);
         break;
       }
 
       for (auto& stream_id : media_stream_ids_.video) {
-        ice_transport_->AddVideoStream(stream_id);
+        transport->AddVideoStream(stream_id);
       }
       for (const auto& [stream_id, content_type] : media_stream_ids_.audio) {
-        ice_transport_->AddAudioStream(stream_id, content_type);
+        transport->AddAudioStream(stream_id, content_type);
       }
       for (auto& stream_id_kv : media_stream_ids_.data) {
-        ice_transport_->AddDataStream(stream_id_kv.first, stream_id_kv.second);
+        transport->AddDataStream(stream_id_kv.first, stream_id_kv.second);
+      }
+
+      std::map<std::string, int> output_channels;
+      {
+        std::lock_guard<std::mutex> lock(ice_transport_mutex_);
+        output_channels = audio_output_channels_;
+      }
+      for (const auto& [stream_id, channels] : output_channels) {
+        transport->SetAudioOutputChannels(stream_id, channels);
+      }
+
+      // Publish the fully initialized transport under mutex before exposing it
+      // to media/UI threads or starting network callbacks.
+      {
+        std::lock_guard<std::mutex> lock(ice_transport_mutex_);
+        ice_transport_ = transport;
       }
 
       if (info_.trickle_ice) {
-        ice_transport_->SendOffer();
+        transport->SendOffer();
       } else {
-        ice_transport_->GatherCandidates();
+        transport->GatherCandidates();
       }
       FlushRemoteIceCandidates();
 
@@ -348,17 +407,22 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
     case IceWorkMsg::Type::Offer: {
       std::string transmission_id = msg.transmission_id;
       std::string remote_user_id = msg.remote_user_id;
-      if (ice_transport_) {
-        ice_transport_->DestroyIceTransmission();
-        is_ice_transport_ready_ = false;
+      is_ice_transport_ready_.store(false, std::memory_order_release);
+      std::shared_ptr<IceTransport> previous;
+      {
+        std::lock_guard<std::mutex> lock(ice_transport_mutex_);
+        previous = std::move(ice_transport_);
+      }
+      if (previous) {
+        previous->DestroyIceTransmission();
       }
 
       // Enable TURN for answer peer by default
-      ice_transport_ = std::make_shared<IceTransport>(
+      auto transport = std::make_shared<IceTransport>(
           clock_, false, transmission_id, info_.user_id, remote_user_id, ws_,
           on_ice_status_change_, callbacks_.user_data);
 
-      ice_transport_->SetLocalCapabilities(
+      transport->SetLocalCapabilities(
           info_.hardware_acceleration, info_.native_video_output,
           info_.trickle_ice, info_.reliable_ice, info_.turn_mode,
           info_.enable_srtp,
@@ -369,39 +433,55 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
           info_.disable_receiver_padding_probing, info_.desktop_realtime_rate_control,
           info_.video_chroma_format, info_.video_hdr_10bit);
 
-      ice_transport_->SetOnReceiveFunc(callbacks_.on_receive_video_frame,
-                                       callbacks_.on_receive_audio_buffer,
-                                       callbacks_.on_receive_data_buffer,
-                                       callbacks_.on_receive_encoded_video,
-                                       callbacks_.on_first_video_frame);
+      transport->SetOnReceiveFunc(callbacks_.on_receive_video_frame,
+                                  callbacks_.on_receive_audio_buffer,
+                                  callbacks_.on_receive_data_buffer,
+                                  callbacks_.on_receive_encoded_video,
+                                  callbacks_.on_first_video_frame);
 
-      ice_transport_->SetOnSelectedRoute(callbacks_.on_selected_route);
-      ice_transport_->SetOnReceiveNetStatusReportFunc(
+      transport->SetOnSelectedRoute(callbacks_.on_selected_route);
+      transport->SetOnReceiveNetStatusReportFunc(
           callbacks_.on_net_status_report);
 
-      ice_transport_->SetDirectPolicy(info_.direct_policy, info_.direct_error);
-      if (ice_transport_->InitIceTransmission(
+      transport->SetDirectPolicy(info_.direct_policy, info_.direct_error);
+      if (transport->InitIceTransmission(
               info_.ice_config.value_or(IceServerConfiguration{})) != 0) {
-        is_ice_transport_ready_ = false;
-        ice_transport_.reset();
-        pending_ice_candidates_.clear();
+        is_ice_transport_ready_.store(false, std::memory_order_release);
+        {
+          std::lock_guard<std::mutex> lock(ice_transport_mutex_);
+          pending_ice_candidates_.clear();
+        }
         on_ice_status_change_("failed", remote_user_id);
         break;
       }
-      ice_transport_->SetTransmissionId(transmission_id);
+      transport->SetTransmissionId(transmission_id);
 
       for (auto& stream_id : media_stream_ids_.video) {
-        ice_transport_->AddVideoStream(stream_id);
+        transport->AddVideoStream(stream_id);
       }
       for (const auto& [stream_id, content_type] : media_stream_ids_.audio) {
-        ice_transport_->AddAudioStream(stream_id, content_type);
+        transport->AddAudioStream(stream_id, content_type);
       }
       for (auto& stream_id_kv : media_stream_ids_.data) {
-        ice_transport_->AddDataStream(stream_id_kv.first, stream_id_kv.second);
+        transport->AddDataStream(stream_id_kv.first, stream_id_kv.second);
+      }
+
+      std::map<std::string, int> output_channels;
+      {
+        std::lock_guard<std::mutex> lock(ice_transport_mutex_);
+        output_channels = audio_output_channels_;
+      }
+      for (const auto& [stream_id, channels] : output_channels) {
+        transport->SetAudioOutputChannels(stream_id, channels);
+      }
+
+      {
+        std::lock_guard<std::mutex> lock(ice_transport_mutex_);
+        ice_transport_ = transport;
       }
 
       std::string remote_sdp = msg.remote_sdp;
-      int ret = ice_transport_->SetRemoteSdp(remote_sdp);
+      int ret = transport->SetRemoteSdp(remote_sdp);
       if (0 != ret) {
         LOG_ERROR("Set remote sdp failed");
         on_ice_status_change_("failed", remote_user_id);
@@ -410,9 +490,9 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       FlushRemoteIceCandidates();
 
       if (info_.trickle_ice) {
-        ice_transport_->SendAnswer();
+        transport->SendAnswer();
       }
-      ice_transport_->GatherCandidates();
+      transport->GatherCandidates();
 
       break;
     }
@@ -420,8 +500,9 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       std::string remote_user_id = msg.remote_user_id;
       std::string remote_sdp = msg.remote_sdp;
 
-      if (ice_transport_) {
-        int ret = ice_transport_->SetRemoteSdp(remote_sdp);
+      auto transport = GetIceTransport();
+      if (transport) {
+        int ret = transport->SetRemoteSdp(remote_sdp);
         if (0 != ret) {
           LOG_ERROR("Set remote sdp failed");
           if (info_.direct_policy.enabled())
@@ -430,7 +511,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
         }
 
         if (info_.trickle_ice) {
-          ice_transport_->GatherCandidates();
+          transport->GatherCandidates();
         }
       }
 
@@ -447,13 +528,15 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
 }
 
 void MiniRtcConnection::ApplyRemoteIceCandidate(const IceWorkMsg& msg) {
+  auto transport = GetIceTransport();
   // Intercept authenticated standalone punch control messages carried over signaling.
   if (IsPunchSignalingCandidate(msg.new_candidate)) {
-    if (ice_transport_) {
-      ice_transport_->OnPunchSignalingControl(msg.new_candidate,
-                                              msg.candidate_ufrag);
+    if (transport) {
+      transport->OnPunchSignalingControl(msg.new_candidate,
+                                         msg.candidate_ufrag);
       return;
     }
+    std::lock_guard<std::mutex> lock(ice_transport_mutex_);
     if (pending_ice_candidates_.size() < 256) {
       pending_ice_candidates_.push_back(msg);
     }
@@ -465,13 +548,14 @@ void MiniRtcConnection::ApplyRemoteIceCandidate(const IceWorkMsg& msg) {
     LOG_WARN("Reject malformed ICE candidate");
     return;
   }
-  if (ice_transport_) {
-    ice_transport_->AddRemoteCandidate(signal->sdp, signal->ufrag);
+  if (transport) {
+    transport->AddRemoteCandidate(signal->sdp, signal->ufrag);
     return;
   }
 
   // The signaling thread can replace the connection before the ICE worker
   // processes its offer/join message. Preserve early candidates and EOC in order.
+  std::lock_guard<std::mutex> lock(ice_transport_mutex_);
   for (const auto& pending : pending_ice_candidates_) {
     if (pending.new_candidate == signal->sdp &&
         pending.candidate_ufrag == signal->ufrag) return;
@@ -487,8 +571,12 @@ void MiniRtcConnection::ApplyRemoteIceCandidate(const IceWorkMsg& msg) {
 }
 
 void MiniRtcConnection::FlushRemoteIceCandidates() {
-  auto pending = std::move(pending_ice_candidates_);
-  pending_ice_candidates_.clear();
+  std::vector<IceWorkMsg> pending;
+  {
+    std::lock_guard<std::mutex> lock(ice_transport_mutex_);
+    pending = std::move(pending_ice_candidates_);
+    pending_ice_candidates_.clear();
+  }
   for (const auto& msg : pending) ProcessIceWorkMsg(msg);
 }
 

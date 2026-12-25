@@ -6,6 +6,7 @@
 #include "common.h"
 #include "ice_server_resolver.h"
 #include "ice_utils.h"
+#include "json_guard.h"
 #include "log.h"
 #include "network_proxy.h"
 #include "nlohmann/json.hpp"
@@ -29,7 +30,8 @@ DataChannelConnection::DataChannelConnection(
       ws_(ws),
       info_(info),
       media_stream_ids_(media_stream_ids),
-      callbacks_(callbacks) {
+      callbacks_(callbacks),
+      audio_output_channels_(media_stream_ids.audio_output_channels) {
   InitLogger(SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_DEBUG ? ::rtc::LogLevel::Debug
                                                     : ::rtc::LogLevel::Info,
              [](::rtc::LogLevel level, std::string message) {
@@ -88,71 +90,105 @@ int DataChannelConnection::ReleaseAllIceTransmission() {
   return 0;
 }
 
+std::shared_ptr<DataChannelTransport>
+DataChannelConnection::GetDataChannelTransport() const {
+  std::lock_guard<std::mutex> lock(dc_transport_mutex_);
+  return dc_transport_;
+}
+
 int DataChannelConnection::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                                           const char* stream_id) {
-  if (!dc_ready_) {
+  if (!dc_ready_.load(std::memory_order_acquire)) {
     return -1;
   }
 
-  if (!dc_transport_) {
+  auto transport = GetDataChannelTransport();
+  if (!transport) {
     return -1;
   }
 
-  dc_transport_->SendVideoFrame(video_frame, stream_id);
+  transport->SendVideoFrame(video_frame, stream_id);
   return 0;
 }
 
 int DataChannelConnection::RequestVideoKeyFrame(const char* stream_id) {
-  if (!dc_ready_ || !dc_transport_) {
+  if (!dc_ready_.load(std::memory_order_acquire)) {
+    return -1;
+  }
+  auto transport = GetDataChannelTransport();
+  if (!transport) {
     return -1;
   }
 
-  dc_transport_->RequestVideoKeyFrame(stream_id ? stream_id : "");
+  transport->RequestVideoKeyFrame(stream_id ? stream_id : "");
   return 0;
 }
 
 int DataChannelConnection::RequestAllVideoKeyFrames() {
-  if (!dc_ready_ || !dc_transport_) {
+  if (!dc_ready_.load(std::memory_order_acquire)) {
+    return -1;
+  }
+  auto transport = GetDataChannelTransport();
+  if (!transport) {
     return -1;
   }
 
-  dc_transport_->RequestAllVideoKeyFrames();
+  transport->RequestAllVideoKeyFrames();
   return 0;
 }
 
 int DataChannelConnection::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
                                           const char* stream_id) {
-  if (!dc_ready_) {
+  if (!dc_ready_.load(std::memory_order_acquire)) {
     return -1;
   }
 
-  if (!dc_transport_) {
+  auto transport = GetDataChannelTransport();
+  if (!transport) {
     return -1;
   }
 
-  return dc_transport_->SendAudioFrame(audio_frame,
-                                       stream_id ? stream_id : "");
+  return transport->SendAudioFrame(audio_frame, stream_id ? stream_id : "");
 }
 
 int DataChannelConnection::UpdateVideoSettings(
     MiniRtcVideoQuality quality, int frame_rate,
     MiniRtcVideoDegradationPreference preference) {
-  return dc_ready_ && dc_transport_
-             ? dc_transport_->UpdateVideoSettings(quality, frame_rate, preference)
-             : -1;
+  if (!dc_ready_.load(std::memory_order_acquire)) {
+    return -1;
+  }
+  auto transport = GetDataChannelTransport();
+  return transport ? transport->UpdateVideoSettings(quality, frame_rate,
+                                                    preference)
+                   : -1;
+}
+
+int DataChannelConnection::SetAudioOutputChannels(const char* stream_id,
+                                                  int channels) {
+  if (!stream_id || !*stream_id || (channels != 1 && channels != 2)) {
+    return -1;
+  }
+  std::shared_ptr<DataChannelTransport> transport;
+  {
+    std::lock_guard<std::mutex> lock(dc_transport_mutex_);
+    audio_output_channels_[stream_id] = channels;
+    transport = dc_transport_;
+  }
+  return transport ? transport->SetAudioOutputChannels(stream_id, channels) : 0;
 }
 
 int DataChannelConnection::SendDataFrame(const char* data, size_t size,
                                          const char* stream_id) {
-  if (!dc_ready_) {
+  if (!dc_ready_.load(std::memory_order_acquire)) {
     return -1;
   }
 
-  if (!dc_transport_) {
+  auto transport = GetDataChannelTransport();
+  if (!transport) {
     return -1;
   }
 
-  return dc_transport_->SendDataFrame(data, size, stream_id);
+  return transport->SendDataFrame(data, size, stream_id);
 }
 
 int DataChannelConnection::SendReliableDataFrame(const char* data, size_t size,
@@ -190,7 +226,7 @@ void DataChannelConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       auto early_candidates = std::move(pending_ice_candidates_);
       ResetDataChannelTransport();
       pending_ice_candidates_ = std::move(early_candidates);
-      dc_transport_ = CreateDataChannelConnection(
+      (void)CreateDataChannelConnection(
           peer_connection_config_, clock_, make_weak_ptr(ws_), true,
           msg.transmission_id, remote_user_id);
 
@@ -213,20 +249,20 @@ void DataChannelConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       auto early_candidates = std::move(pending_ice_candidates_);
       ResetDataChannelTransport();
       pending_ice_candidates_ = std::move(early_candidates);
-      dc_transport_ = CreateDataChannelConnection(
+      auto transport = CreateDataChannelConnection(
           peer_connection_config_, clock_, make_weak_ptr(ws_), false,
           transmission_id, remote_user_id);
-      if (!dc_transport_) break;
+      if (!transport) break;
 
       ::rtc::Description remote_sdp(msg.remote_sdp,
                                     ::rtc::Description::Type::Offer);
       // LOG_INFO("Set remote description: {}", msg.remote_sdp.c_str());
 
-      auto& pc = dc_transport_->GetPeerConnection();
-      pc->onDataChannel([weak = make_weak_ptr(dc_transport_)](
+      auto& pc = transport->GetPeerConnection();
+      pc->onDataChannel([weak = make_weak_ptr(transport)](
                             std::shared_ptr<::rtc::DataChannel> dc) {
-        auto transport = weak.lock();
-        if (!transport) return;
+        auto owner = weak.lock();
+        if (!owner) return;
         const auto label = dc->label();
         LOG_INFO("Got a DataChannel with label: {}", label);
         dc->onClosed([label]() { LOG_INFO("DataChannel closed: {}", label); });
@@ -238,7 +274,7 @@ void DataChannelConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
         });
         // Keep the incoming channel alive with this transport, not a local
         // variable captured by reference after ProcessIceWorkMsg returns.
-        transport->AddDataStream(label, dc);
+        owner->AddDataStream(label, dc);
       });
       pc->setRemoteDescription(remote_sdp);
       FlushRemoteIceCandidates();
@@ -264,18 +300,19 @@ void DataChannelConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       break;
     }
     case IceWorkMsg::Type::Answer: {
-      if (!dc_transport_) break;
+      auto transport = GetDataChannelTransport();
+      if (!transport) break;
       if (!msg.transmission_id.empty() &&
           msg.transmission_id != active_transmission_id_) break;
       std::string remote_user_id = msg.remote_user_id;
       ::rtc::Description remote_sdp(msg.remote_sdp, "answer");
 
-      auto& pc = dc_transport_->GetPeerConnection();
+      auto& pc = transport->GetPeerConnection();
       if (pc) {
         if (pc->signalingState() !=
             ::rtc::PeerConnection::SignalingState::HaveLocalOffer) break;
-        dc_transport_->ConfigureVideoFromAnswer(remote_sdp,
-                                                info_.hardware_acceleration);
+        transport->ConfigureVideoFromAnswer(remote_sdp,
+                                            info_.hardware_acceleration);
         pc->setRemoteDescription(remote_sdp);
         FlushRemoteIceCandidates();
 
@@ -318,7 +355,8 @@ void DataChannelConnection::ApplyRemoteIceCandidate(const IceWorkMsg& msg) {
   if (signal->complete()) return;
   if (!active_transmission_id_.empty() && !msg.transmission_id.empty() &&
       msg.transmission_id != active_transmission_id_) return;
-  auto pc = dc_transport_ ? dc_transport_->GetPeerConnection() : nullptr;
+  auto transport = GetDataChannelTransport();
+  auto pc = transport ? transport->GetPeerConnection() : nullptr;
   const auto remote_description = pc ? pc->remoteDescription() : std::nullopt;
   if (!remote_description) {
     const std::string mid =
@@ -365,10 +403,16 @@ void DataChannelConnection::FlushRemoteIceCandidates() {
 }
 
 void DataChannelConnection::ResetDataChannelTransport() {
+  // Publish dc_ready_ = false with release ordering BEFORE moving dc_transport_
+  // out so concurrent callers observing dc_ready_ == true never race with reset.
+  dc_ready_.store(false, std::memory_order_release);
   pending_ice_candidates_.clear();
   active_transmission_id_.clear();
-  auto transport = std::move(dc_transport_);
-  dc_ready_ = false;
+  std::shared_ptr<DataChannelTransport> transport;
+  {
+    std::lock_guard<std::mutex> lock(dc_transport_mutex_);
+    transport = std::move(dc_transport_);
+  }
 
   if (!transport) {
     return;
@@ -436,6 +480,16 @@ DataChannelConnection::CreateDataChannelConnection(
   dc_transport->SetVideoConfig(
       info_.video_quality, info_.video_frame_rate, info_.video_content_type,
       info_.video_degradation_preference, info_.desktop_realtime_rate_control);
+  {
+    std::map<std::string, int> output_channels;
+    {
+      std::lock_guard<std::mutex> lock(dc_transport_mutex_);
+      output_channels = audio_output_channels_;
+    }
+    for (const auto& [stream_id, channels] : output_channels) {
+      dc_transport->SetAudioOutputChannels(stream_id, channels);
+    }
+  }
 
   peer_connection->onLocalDescription([this, transmission_id, remote_user_id,
                                        wws](::rtc::Description description) {
@@ -499,7 +553,11 @@ DataChannelConnection::CreateDataChannelConnection(
       });
 
   peer_connection->onStateChange(
-      [this, remote_user_id](::rtc::PeerConnection::State state) {
+      [this, remote_user_id,
+       weak = make_weak_ptr(dc_transport)](::rtc::PeerConnection::State state) {
+        auto owner = weak.lock();
+        auto current = GetDataChannelTransport();
+        const bool is_current = owner && owner == current;
         MiniRtcConnectionStatus ice_state;
         switch (state) {
           case ::rtc::PeerConnection::State::New:
@@ -508,31 +566,31 @@ DataChannelConnection::CreateDataChannelConnection(
             break;
           case ::rtc::PeerConnection::State::Connecting:
             ice_state = MiniRtcConnectionConnecting;
-            dc_ready_ = false;
+            if (is_current) dc_ready_.store(false, std::memory_order_release);
             LOG_INFO("PeerConnection state: Checking");
             break;
           case ::rtc::PeerConnection::State::Connected:
             // Host capabilities are sent by the Connected callback. Wait for
             // SCTP/DCEP too, otherwise that first reliable message is dropped.
-            if (!dc_transport_ || !dc_transport_->IsControlChannelOpen() ||
-                dc_ready_.exchange(true))
+            if (!is_current || !owner->IsControlChannelOpen() ||
+                dc_ready_.exchange(true, std::memory_order_acq_rel))
               return;
             ice_state = MiniRtcConnectionConnected;
             LOG_INFO("PeerConnection state: Connected");
             break;
           case ::rtc::PeerConnection::State::Disconnected:
             ice_state = MiniRtcConnectionDisconnected;
-            dc_ready_ = false;
+            if (is_current) dc_ready_.store(false, std::memory_order_release);
             LOG_INFO("PeerConnection state: Disconnected");
             break;
           case ::rtc::PeerConnection::State::Failed:
             ice_state = MiniRtcConnectionFailed;
-            dc_ready_ = false;
+            if (is_current) dc_ready_.store(false, std::memory_order_release);
             LOG_ERROR("PeerConnection state: Failed");
             break;
           case ::rtc::PeerConnection::State::Closed:
             ice_state = MiniRtcConnectionClosed;
-            dc_ready_ = false;
+            if (is_current) dc_ready_.store(false, std::memory_order_release);
             LOG_INFO("PeerConnection state: Closed");
             break;
           default:
@@ -604,10 +662,11 @@ DataChannelConnection::CreateDataChannelConnection(
         peer_connection, remote_user_id, callbacks_, make_weak_ptr(dc_transport),
         [this, remote_user_id, weak = make_weak_ptr(dc_transport)] {
           auto owner = weak.lock();
-          if (!owner || owner != dc_transport_ ||
+          auto current = GetDataChannelTransport();
+          if (!owner || owner != current ||
               owner->GetPeerConnection()->state() !=
                   ::rtc::PeerConnection::State::Connected ||
-              dc_ready_.exchange(true))
+              dc_ready_.exchange(true, std::memory_order_acq_rel))
             return;
           callbacks_.on_connection_status(
               MiniRtcConnectionConnected, remote_user_id.data(),
@@ -656,6 +715,13 @@ DataChannelConnection::CreateDataChannelConnection(
       }
     }
 
+    // Publish the fully configured transport under mutex before starting
+    // SDP/ICE negotiation callbacks.
+    {
+      std::lock_guard<std::mutex> lock(dc_transport_mutex_);
+      dc_transport_ = dc_transport;
+    }
+
     dc_transport->GetPeerConnection()->setLocalDescription();
     std::string offer = dc_transport->GetPeerConnection()
                             ->localDescription()
@@ -675,6 +741,9 @@ DataChannelConnection::CreateDataChannelConnection(
       // answer. Slow STUN/UPnP discovery must not wait for another signaling RTT.
       peer_connection->gatherLocalCandidates();
     }
+  } else {
+    std::lock_guard<std::mutex> lock(dc_transport_mutex_);
+    dc_transport_ = dc_transport;
   }
 
   return dc_transport;
@@ -753,7 +822,8 @@ std::shared_ptr<::rtc::DataChannel> DataChannelConnection::AddData(
     auto owner = transport.lock();
     if (!owner || !std::holds_alternative<std::string>(msg)) return;
     const auto& str = std::get<std::string>(msg);
-    if (str.size() > WebInputRouter::kMaxControlMessageBytes) return;
+    if (!IsBoundedJsonPayload(str, WebInputRouter::kMaxControlMessageBytes, 32))
+      return;
     auto message = json::parse(str, nullptr, false);
     if (!message.is_object()) return;
     if (message.contains("type") && message["type"] == "web_qos_hello") {

@@ -455,6 +455,7 @@ int PeerConnection::DisconnectPeer(const std::string& transmission_id,
 
 int PeerConnection::AddVideoStream(const char* stream_id) {
   LOG_DEBUG("Add video stream [{}]", stream_id);
+  std::lock_guard<std::mutex> lock(media_stream_ids_mutex_);
   media_stream_ids_.video.push_back(stream_id);
   return 0;
 }
@@ -462,12 +463,37 @@ int PeerConnection::AddVideoStream(const char* stream_id) {
 int PeerConnection::AddAudioStream(const char* stream_id,
                                    MiniRtcAudioContentType content_type) {
   LOG_DEBUG("Add audio stream [{}]", stream_id);
+  std::lock_guard<std::mutex> lock(media_stream_ids_mutex_);
   media_stream_ids_.audio.emplace_back(stream_id, content_type);
+  return 0;
+}
+
+int PeerConnection::SetAudioOutputChannels(const char* stream_id,
+                                           int channels) {
+  if (!stream_id || !*stream_id || (channels != 1 && channels != 2)) {
+    return -1;
+  }
+  {
+    std::lock_guard<std::mutex> lock(media_stream_ids_mutex_);
+    media_stream_ids_.audio_output_channels[stream_id] = channels;
+  }
+  std::vector<std::shared_ptr<ConnectionInterface>> active;
+  {
+    std::shared_lock lock(peer_connection_map_mutex_);
+    active.reserve(peer_connection_map_.size());
+    for (const auto& [_, conn] : peer_connection_map_) {
+      if (conn) active.push_back(conn);
+    }
+  }
+  for (const auto& conn : active) {
+    conn->SetAudioOutputChannels(stream_id, channels);
+  }
   return 0;
 }
 
 int PeerConnection::AddDataStream(const char* stream_id, bool reliable) {
   LOG_DEBUG("Add data stream [{}] reliable: {}", stream_id, reliable);
+  std::lock_guard<std::mutex> lock(media_stream_ids_mutex_);
   media_stream_ids_.data.insert(std::make_pair(stream_id, reliable));
   return 0;
 }
@@ -528,13 +554,18 @@ PeerConnection::CreateManagedPeerConnection(const std::string& remote_user_id,
 
   };
 
+  MediaStreamIds stream_ids_snapshot;
+  {
+    std::lock_guard<std::mutex> lock(media_stream_ids_mutex_);
+    stream_ids_snapshot = media_stream_ids_;
+  }
   std::shared_ptr<ConnectionInterface> connection;
   if (direct_ || remote_user_id.find("web") == std::string::npos) {
     connection = std::make_shared<MiniRtcConnection>(
-        clock_, signal_sender_, info, media_stream_ids_, callbacks);
+        clock_, signal_sender_, info, stream_ids_snapshot, callbacks);
   } else {
     connection = std::make_shared<DataChannelConnection>(
-        clock_, signal_sender_, info, media_stream_ids_, callbacks);
+        clock_, signal_sender_, info, stream_ids_snapshot, callbacks);
   }
 
   if (observe) {

@@ -262,7 +262,20 @@ std::function<void()> DrainOne(const std::shared_ptr<AndroidCodecState>& state,
     return [] {};
   }
   auto metadata = std::move(found->second);
-  s.pending.erase(found);
+  if (!s.MayReorderPictures()) {
+    // Non-reordering streams emit output in monotonic PTS order. Prune any
+    // older orphan entries (e.g. dropped or non-display input frames) so they
+    // cannot linger and trip the 2s stall timeout on a healthy decoder.
+    s.pending.erase(s.pending.begin(), std::next(found));
+  } else {
+    s.pending.erase(found);
+    const int64_t now_us = clock->CurrentTimeUs();
+    while (!s.pending.empty() &&
+           s.pending.begin()->first < info.presentationTimeUs &&
+           now_us - s.pending.begin()->second.submitted > kOutputTimeoutUs) {
+      s.pending.erase(s.pending.begin());
+    }
+  }
   if (s.encoder) {
     auto* p = buffer + info.offset;
     auto bytes = s.type == VideoCodecType::H264
@@ -429,7 +442,13 @@ bool AndroidMediaCodec::Configure(int w, int h) {
   width_ = w;
   height_ = h;
   if (!AndroidMediaCodec::IsValidSize(w, h)) return false;
-  const auto codecs = FindAndroidCodecs(type_, encoder_, w, h);
+  auto codecs = FindAndroidCodecs(type_, encoder_, w, h);
+  if (!encoder_ && type_ == VideoCodecType::H265 && hevc_config_.bit_depth > 8) {
+    std::stable_partition(codecs.begin(), codecs.end(),
+                          [](const AndroidCodecInfo& info) {
+                            return info.supports_10bit;
+                          });
+  }
   auto try_output = [&](bool surface) {
     for (const auto& info : codecs) {
       if (!encoder_ && !surface && !info.color) continue;

@@ -276,9 +276,19 @@ void VideoChannelSend::MaybeSendSenderReport(
       rtp_timestamp_generator_.TimestampForPaddingTimeUs(now_us));
   sender_report.SetSenderPacketCount(packet_count);
   sender_report.SetSenderOctetCount(octet_count);
-  if (!sender_report.Build() ||
-      ice_agent_->Send(reinterpret_cast<const char*>(sender_report.Buffer()),
-                       sender_report.Size()) < 0) {
+  if (!sender_report.Build()) {
+    LOG_WARN("Failed building video RTCP sender report for SSRC {}", ssrc_);
+    return;
+  }
+  const int send_result =
+      send_packet_func_
+          ? send_packet_func_(
+                reinterpret_cast<const char*>(sender_report.Buffer()),
+                sender_report.Size())
+          : ice_agent_->Send(
+                reinterpret_cast<const char*>(sender_report.Buffer()),
+                sender_report.Size());
+  if (send_result < 0) {
     LOG_WARN("Failed sending video RTCP sender report for SSRC {}", ssrc_);
   }
 }

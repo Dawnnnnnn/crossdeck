@@ -31,12 +31,14 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include "ice_agent.h"
 #include "ice_server_config.h"
 #include "ice_utils.h"
 #include "json_guard.h"
 #include "port_mapping.h"
 #include "punch_firewall.h"
 #include "stun_fallback.h"
+#include "web_input_router.h"
 #include "ws_tls_verify.h"
 #include "../src/signaling/tracked_join.h"
 
@@ -2446,7 +2448,88 @@ void TestSecurityHardeningSuite() {
     }
     // Modern peers (v1.7.x+) with fingerprint + audio/data SRTP succeed.
     auto r_ok = EvaluateSrtpNegotiation(true, true, sdp_with_ad, false, false);
-    assert(r_ok.accepted && r_ok.enable_srtp && r_ok.audio_data_srtp);
+    assert(r_ok.accepted && r_ok.enable_srtp && r_ok.audio_data_srtp &&
+           !r_ok.srtcp);
+
+    // SEC-P1-01: Upgraded peers advertising a=x-minirtc-srtcp:1 enable SRTCP;
+    // malformed or duplicate SRTCP attributes are rejected.
+    const std::string sdp_with_srtcp =
+        sdp_with_ad + std::string(kSrtcpAttribute) + "\r\n";
+    auto r_srtcp =
+        EvaluateSrtpNegotiation(true, true, sdp_with_srtcp, false, false);
+    assert(r_srtcp.accepted && r_srtcp.enable_srtp && r_srtcp.audio_data_srtp &&
+           r_srtcp.srtcp);
+
+    const std::string sdp_bad_srtcp =
+        sdp_with_ad + "a=x-minirtc-srtcp:0\r\n";
+    auto r_bad_srtcp =
+        EvaluateSrtpNegotiation(true, true, sdp_bad_srtcp, false, false);
+    assert(!r_bad_srtcp.accepted);
+
+    const std::string sdp_dup_srtcp =
+        sdp_with_srtcp + std::string(kSrtcpAttribute) + "\r\n";
+    auto r_dup_srtcp =
+        EvaluateSrtpNegotiation(true, true, sdp_dup_srtcp, false, false);
+    assert(!r_dup_srtcp.accepted);
+
+    // SEC-P1-01: Authenticated in-band PMTU key derivation & HMAC-SHA256 tag.
+    assert(SupportsPmtuAuth(std::string("v=0\r\n") + kPmtuAuthAttribute +
+                            "\r\n"));
+    assert(!SupportsPmtuAuth("v=0\r\n"));
+
+    punch::Keys punch_keys{};
+    punch::Id generation{};
+    for (size_t i = 0; i < punch_keys.offer_control.size(); ++i) {
+      punch_keys.offer_control[i] = static_cast<uint8_t>(0x10 + i);
+      punch_keys.answer_control[i] = static_cast<uint8_t>(0x50 + i);
+      punch_keys.offer_probe[i] = static_cast<uint8_t>(0x90 + i);
+      punch_keys.answer_probe[i] = static_cast<uint8_t>(0xC0 + i);
+    }
+    for (size_t i = 0; i < generation.size(); ++i) {
+      generation[i] = static_cast<uint8_t>(0xA0 + i);
+    }
+
+    punch::Key offer_tx{};
+    punch::Key offer_rx{};
+    punch::Key answer_tx{};
+    punch::Key answer_rx{};
+    assert(IceAgent::DerivePmtuAuthKeysFromPunch(punch_keys, generation, true,
+                                                 offer_tx, offer_rx));
+    assert(IceAgent::DerivePmtuAuthKeysFromPunch(punch_keys, generation, false,
+                                                 answer_tx, answer_rx));
+    assert(offer_tx == answer_rx);
+    assert(offer_rx == answer_tx);
+    assert(offer_tx != offer_rx);
+
+    std::vector<uint8_t> probe(32, 0x00);
+    probe[0] = 0x50;  // 'P'
+    probe[1] = 0x4D;  // 'M'
+    probe[2] = 0x54;  // 'T'
+    probe[3] = 0x55;  // 'U'
+    probe[4] = 0x01;  // probe
+    probe[5] = 0x00;  // flags
+    // Unauthenticated packet must fail verification.
+    assert(!IceAgent::VerifyPmtuAuthTag(probe.data(), probe.size(), 16,
+                                        answer_rx));
+    // Authenticated packet verifies with matching peer rx key.
+    assert(IceAgent::AppendPmtuAuthTag(probe, offer_tx));
+    assert(IceAgent::VerifyPmtuAuthTag(probe.data(), probe.size(), 16,
+                                       answer_rx));
+    // Wrong-direction key fails.
+    assert(!IceAgent::VerifyPmtuAuthTag(probe.data(), probe.size(), 16,
+                                        offer_rx));
+    // Bit-flip in payload or tag fails.
+    auto tampered = probe;
+    tampered[7] ^= 0x01;
+    assert(!IceAgent::VerifyPmtuAuthTag(tampered.data(), tampered.size(), 16,
+                                        answer_rx));
+    auto tampered_tag = probe;
+    tampered_tag.back() ^= 0x80;
+    assert(!IceAgent::VerifyPmtuAuthTag(tampered_tag.data(),
+                                        tampered_tag.size(), 16, answer_rx));
+    // Truncated packet fails.
+    assert(!IceAgent::VerifyPmtuAuthTag(probe.data(), probe.size() - 1, 16,
+                                        answer_rx));
   }
 
   // 3. MINIRTC_STUN_FALLBACK=0 blocks third-party TCP STUN endpoints.
@@ -2516,6 +2599,18 @@ void TestSecurityHardeningSuite() {
     with_nul.push_back('\0');
     with_nul += "\"}";
     assert(!IsBoundedJsonPayload(with_nul));
+
+    // SEC-P1-03: WebInputRouter drops deeply nested JSON before json::parse.
+    int routed = 0;
+    WebInputRouter router([&](const std::string&) { ++routed; });
+    std::string deep_input;
+    for (int i = 0; i < 64; ++i) deep_input += "{\"x\":";
+    deep_input += "0";
+    for (int i = 0; i < 64; ++i) deep_input += "}";
+    router.Deliver(deep_input, false);
+    assert(routed == 0);
+    router.Deliver("{\"type\":\"mouse\",\"x\":1,\"y\":2}", false);
+    assert(routed == 1);
   }
 
   // 6. TrackedJoin rejects replacement offers once completed/connected while

@@ -39,6 +39,7 @@ class DataChannelConnection : public ConnectionInterface {
   int RequestAllVideoKeyFrames() override;
   int UpdateVideoSettings(MiniRtcVideoQuality quality, int frame_rate,
                           MiniRtcVideoDegradationPreference preference) override;
+  int SetAudioOutputChannels(const char* stream_id, int channels) override;
   int SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
                      const char* stream_id) override;
   int SendDataFrame(const char* data, size_t size,
@@ -76,6 +77,7 @@ class DataChannelConnection : public ConnectionInterface {
                                        const unsigned fps,
                                        const std::string opusSamples);
 
+  std::shared_ptr<DataChannelTransport> GetDataChannelTransport() const;
   void ResetDataChannelTransport();
   void ApplyRemoteIceCandidate(const IceWorkMsg& msg);
   void FlushRemoteIceCandidates();
@@ -87,7 +89,9 @@ class DataChannelConnection : public ConnectionInterface {
   MediaStreamIds media_stream_ids_;
   ConnectionCallbacks callbacks_;
 
+  mutable std::mutex dc_transport_mutex_;
   std::shared_ptr<DataChannelTransport> dc_transport_ = nullptr;
+  std::map<std::string, int> audio_output_channels_;
   std::atomic_bool dc_ready_ = false;
 
   ::rtc::Configuration peer_connection_config_;

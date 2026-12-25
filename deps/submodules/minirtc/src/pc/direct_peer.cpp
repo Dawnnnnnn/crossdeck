@@ -1,4 +1,5 @@
 #include <cstring>
+#include "json_guard.h"
 #include "video_frame_rate.h"
 #include <utility>
 
@@ -138,7 +139,8 @@ int PeerConnection::ReceiveDirect(const char* message, size_t size) {
   };
   if (!message || !size || size > 256 * 1024 ||
       ++direct_received_messages_ > 256 ||
-      (direct_received_bytes_ += size) > 1024 * 1024)
+      (direct_received_bytes_ += size) > 1024 * 1024 ||
+      !IsBoundedJsonPayload(message, size, 256 * 1024, 32))
     return fail();
   const auto j = nlohmann::json::parse(message, message + size, nullptr, false);
   if (!j.is_object() || !j.contains("type") || !j["type"].is_string() ||

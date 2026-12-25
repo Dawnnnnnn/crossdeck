@@ -7,7 +7,8 @@
 namespace minirtc {
 namespace {
 
-bool ReadResolution(const uint8_t* data, size_t size, int& width, int& height) {
+bool ReadResolution(const uint8_t* data, size_t size, int& width, int& height,
+                    int& bit_depth) {
   const auto rbsp = h26x::ParseRbsp(data, size);
   h26x::BitReader bits(rbsp.data(), rbsp.size());
   uint32_t sub_layers, sps_id, chroma, w, h;
@@ -24,8 +25,8 @@ bool ReadResolution(const uint8_t* data, size_t size, int& width, int& height) {
   if (cropped && (!bits.ReadUnsignedGolomb(&left) || !bits.ReadUnsignedGolomb(&right) ||
                   !bits.ReadUnsignedGolomb(&top) || !bits.ReadUnsignedGolomb(&bottom)))
     return false;
-  if (!bits.ReadUnsignedGolomb(&luma_depth) || luma_depth != 0 ||
-      !bits.ReadUnsignedGolomb(&chroma_depth) || chroma_depth != 0)
+  if (!bits.ReadUnsignedGolomb(&luma_depth) || luma_depth > 2 ||
+      !bits.ReadUnsignedGolomb(&chroma_depth) || chroma_depth > 2)
     return false;
   // The conformance window uses two luma samples per unit for 4:2:0.
   const uint64_t crop_x = 2 * (uint64_t(left) + right);
@@ -33,6 +34,7 @@ bool ReadResolution(const uint8_t* data, size_t size, int& width, int& height) {
   if (crop_x >= w || crop_y >= h || (w & 1) || (h & 1)) return false;
   width = static_cast<int>(w - crop_x);
   height = static_cast<int>(h - crop_y);
+  bit_depth = 8 + static_cast<int>(std::max(luma_depth, chroma_depth));
   return true;
 }
 
@@ -64,7 +66,9 @@ H265DecoderConfig::Action H265DecoderConfig::ReadAccessUnit(
       if (next - nal < 3 || next - nal > 65535) return Action::RequestKeyFrame;
       auto& set = parameter_sets_[type - 32];
       if (!std::equal(data + nal, data + next, set.begin(), set.end())) {
-        if (type == 33 && !ReadResolution(data + nal + 2, next - nal - 2, width, height)) {
+        if (type == 33 &&
+            !ReadResolution(data + nal + 2, next - nal - 2, width, height,
+                            bit_depth)) {
           set.clear();
           changed_ = true;
           return Action::RequestKeyFrame;

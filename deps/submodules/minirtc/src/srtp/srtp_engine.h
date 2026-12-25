@@ -25,10 +25,13 @@ class SrtpEngine {
     // 16-byte AES key + 12-byte salt for AES-128-GCM.
     uint8_t key[16]{};
     uint8_t salt[12]{};
-    // Sender side usually binds to a specific SSRC.
+    // Sender side usually binds to a specific SSRC, or uses ssrc_any_outbound
+    // for RTCP sessions whose locally generated sender SSRCs (RR/NACK/FIR/XR)
+    // are not advertised in SDP.
     // Receiver may ignore and use ssrc_any_inbound.
     uint32_t ssrc = 0;
     bool receiver_any_inbound = false;
+    bool sender_any_outbound = false;
   };
 
   class SrtpSession {
@@ -55,6 +58,17 @@ class SrtpEngine {
     // len: in/out length. On unprotect, shrinks by 16.
     // Returns 0 on success, otherwise the negative libsrtp error code.
     int unprotectRtp(uint8_t* buf, int* len) const;
+
+    // buf: full RTCP packet (header + payload).
+    // len: in/out length. On protect, grows by 4 (SRTCP index) + 16 (GCM tag).
+    // Caller must ensure tailroom >= SRTP_MAX_TRAILER_LEN + 16.
+    // Returns 0 on success, otherwise the negative libsrtp error code.
+    int protectRtcp(uint8_t* buf, int* len) const;
+
+    // buf: full SRTCP packet (header + ciphertext + index + tag).
+    // len: in/out length. On unprotect, shrinks by 20.
+    // Returns 0 on success, otherwise the negative libsrtp error code.
+    int unprotectRtcp(uint8_t* buf, int* len) const;
 
     bool valid() const { return session_ != nullptr; }
 
@@ -84,6 +98,14 @@ class SrtpEngine {
 
   static std::shared_ptr<SrtpSession> CreateSenderPtr(const Params& p) {
     return std::make_shared<SrtpSession>(CreateSender(p));
+  }
+
+  // Create a sender SrtpSession using ssrc_any_outbound (suitable for SRTCP).
+  static SrtpSession CreateAnyOutboundSender(const Params& p);
+
+  static std::shared_ptr<SrtpSession> CreateAnyOutboundSenderPtr(
+      const Params& p) {
+    return std::make_shared<SrtpSession>(CreateAnyOutboundSender(p));
   }
 
   // Create a receiver SrtpSession; by default uses ssrc_any_inbound when

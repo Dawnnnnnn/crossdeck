@@ -2,11 +2,13 @@
 #include "congestion_control.h"
 #include "encoder_bitrate_adjuster.h"
 #include "h26x_bitstream.h"
+#include "h265_decoder_config.cpp"
 #include "nack_requester.h"
 #include "native_video_frame.h"
 #include "nvidia_desktop_rate_policy.h"
 #include "pacing_controller.h"
 #include "pacing_policy.h"
+#include "probe_controller.h"
 
 // Standalone QoS gate links qos/ and common/ objects without rtp_packet/ or libyuv.
 #define MINIRTC_RESOLUTION_ADAPTER_NO_LIBYUV
@@ -2632,6 +2634,232 @@ bool TestNvencColorimetryStabilityAndVideoToolboxContracts() {
   return ok;
 }
 
+bool TestMed01PacingZeroRateGuardAndMed12ProbeAbortRecovery() {
+  using namespace minirtc::webrtc;
+  bool ok = true;
+
+  // MED-01a: CongestionControl::GetPacingRates() must never return a zero
+  // data_rate before the first OnProcessInterval() or after SetRelayPath().
+  {
+    FakeClock clock(1'000);
+    minirtc::StartingBitrates starting;
+    starting.direct_bps = 6'000'000;
+    starting.relay_bps = 2'000'000;
+    minirtc::CongestionControl cc(starting, true);
+
+    const auto initial_pacing = cc.GetPacingRates(clock.CurrentTime());
+    ok &= Expect(initial_pacing.data_rate() > DataRate::Zero(),
+                 "MED-01: GetPacingRates before first process interval must be > 0");
+
+    clock.AdvanceMs(50);
+    (void)cc.SetRelayPath(true, clock.CurrentTime(), true, false, false);
+    const auto relay_pacing = cc.GetPacingRates(clock.CurrentTime());
+    ok &= Expect(relay_pacing.data_rate() > DataRate::Zero(),
+                 "MED-01: GetPacingRates after SetRelayPath must be > 0");
+  }
+
+  // MED-01b: PacingController::ExpectedQueueTime() must guard against zero
+  // adjusted_media_rate_ without dividing by zero (SIGFPE).
+  {
+    class NullPacingSender final : public PacingController::PacketSender {
+     public:
+      void SendPacket(std::unique_ptr<RtpPacketToSend>,
+                      const PacedPacketInfo&) override {}
+      std::vector<std::unique_ptr<RtpPacketToSend>> FetchFec() override {
+        return {};
+      }
+      std::vector<std::unique_ptr<RtpPacketToSend>> GeneratePadding(
+          DataSize) override {
+        return {};
+      }
+    };
+    FakeClock clock(5'000);
+    NullPacingSender sender;
+    PacingController::Configuration pacer_cfg;
+    pacer_cfg.drain_large_queues = false;
+    PacingController pacer(&clock, &sender, pacer_cfg);
+
+    ok &= Expect(pacer.ExpectedQueueTime() == TimeDelta::Zero(),
+                 "MED-01: empty pacer with zero rate must return Zero queue time");
+
+    pacer.EnqueuePacket(MakeVideoPacket(1, 1000, clock.CurrentTime(), true));
+    ok &= Expect(pacer.ExpectedQueueTime() == TimeDelta::PlusInfinity(),
+                 "MED-01: non-empty pacer with zero rate must return +inf, not SIGFPE");
+  }
+
+  // MED-12: Transient startup probe abort ("probe_hold", "route_change",
+  // "transport_not_ready") must reset ProbeController to kInit so startup
+  // probing recovers instead of getting permanently stuck in kProbingComplete.
+  {
+    auto verify_transient_recovery = [&](const char* reason) -> bool {
+      ProbeController probes(/*require_video=*/false);
+      Timestamp now = Timestamp::Millis(10'000);
+      NetworkAvailability avail;
+      avail.at_time = now;
+      avail.network_available = true;
+      (void)probes.OnNetworkAvailability(avail);
+      auto initial = probes.SetBitrates(DataRate::KilobitsPerSec(300),
+                                        DataRate::KilobitsPerSec(2000),
+                                        DataRate::KilobitsPerSec(20000), now);
+      if (initial.empty()) return false;
+      for (const auto& cluster : initial) {
+        probes.OnProbeAborted(cluster.id, reason);
+      }
+      now += TimeDelta::Millis(50);
+      auto retry = probes.Process(now);
+      return !retry.empty();
+    };
+    ok &= Expect(verify_transient_recovery("probe_hold"),
+                 "MED-12: probe_hold abort must recover startup probing");
+    ok &= Expect(verify_transient_recovery("route_change"),
+                 "MED-12: route_change abort must recover startup probing");
+    ok &= Expect(verify_transient_recovery("transport_not_ready"),
+                 "MED-12: transport_not_ready abort must recover startup probing");
+
+    // Non-transient abort still transitions to kProbingComplete.
+    ProbeController probes(/*require_video=*/false);
+    Timestamp now = Timestamp::Millis(10'000);
+    NetworkAvailability avail;
+    avail.at_time = now;
+    avail.network_available = true;
+    (void)probes.OnNetworkAvailability(avail);
+    auto initial = probes.SetBitrates(DataRate::KilobitsPerSec(300),
+                                      DataRate::KilobitsPerSec(2000),
+                                      DataRate::KilobitsPerSec(20000), now);
+    ok &= Expect(!initial.empty(), "MED-12: initial probe cluster created");
+    if (!initial.empty()) {
+      for (const auto& cluster : initial) {
+        probes.OnProbeAborted(cluster.id, "congestion");
+      }
+      now += TimeDelta::Millis(50);
+      auto retry = probes.Process(now);
+      ok &= Expect(retry.empty(),
+                   "MED-12: congestion abort must not re-launch startup probes");
+    }
+  }
+
+  return ok;
+}
+
+bool TestMed05Hevc10BitSpsAndCoreContracts() {
+  bool ok = true;
+
+  struct BitWriter {
+    std::vector<uint8_t> data;
+    int bit_pos = 0;
+    void WriteBits(uint32_t value, int count) {
+      for (int i = count - 1; i >= 0; --i) {
+        if (bit_pos == 0) data.push_back(0);
+        if ((value >> i) & 1u) {
+          data.back() |= static_cast<uint8_t>(1u << (7 - bit_pos));
+        }
+        bit_pos = (bit_pos + 1) & 7;
+      }
+    }
+    void WriteUe(uint32_t v) {
+      uint32_t code = v + 1;
+      int bits = 0;
+      for (uint32_t t = code; t > 1; t >>= 1) ++bits;
+      WriteBits(0, bits);
+      WriteBits(code, bits + 1);
+    }
+    std::vector<uint8_t> Finish() const {
+      auto out = data;
+      out.push_back(0x80);
+      return out;
+    }
+  };
+
+  auto build_hevc_au = [&](uint32_t luma_depth, uint32_t chroma_depth) {
+    BitWriter bw;
+    bw.WriteBits(0, 4);   // sps_video_parameter_set_id
+    bw.WriteBits(0, 3);   // sps_max_sub_layers_minus1
+    bw.WriteBits(1, 1);   // sps_temporal_id_nesting_flag
+    for (int i = 0; i < 3; ++i) bw.WriteBits(0, 32);  // profile_tier_level
+    bw.WriteUe(0);        // sps_seq_parameter_set_id
+    bw.WriteUe(1);        // chroma_format_idc = 4:2:0
+    bw.WriteUe(1920);
+    bw.WriteUe(1080);
+    bw.WriteBits(0, 1);   // conformance_window_flag
+    bw.WriteUe(luma_depth);
+    bw.WriteUe(chroma_depth);
+    auto rbsp = bw.Finish();
+
+    std::vector<uint8_t> au = {0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01};  // VPS
+    au.insert(au.end(), {0, 0, 0, 1, 0x42, 0x01});                    // SPS
+    au.insert(au.end(), rbsp.begin(), rbsp.end());
+    au.insert(au.end(), {0, 0, 0, 1, 0x44, 0x01, 0xc0, 0xf2});        // PPS
+    au.insert(au.end(), {0, 0, 0, 1, 0x26, 0x01, 0xaf, 0x00});        // IDR
+    return au;
+  };
+
+  // MED-05: 8-bit Main and 10-bit Main10 SPS accepted; 12-bit rejected.
+  {
+    minirtc::H265DecoderConfig cfg8;
+    const auto au8 = build_hevc_au(0, 0);
+    ok &= Expect(
+        cfg8.ReadAccessUnit(au8.data(), au8.size(), false) ==
+                minirtc::H265DecoderConfig::Action::Configure &&
+            cfg8.width == 1920 && cfg8.height == 1080 && cfg8.bit_depth == 8,
+        "MED-05: 8-bit HEVC SPS must configure with bit_depth=8");
+
+    minirtc::H265DecoderConfig cfg10;
+    const auto au10 = build_hevc_au(2, 2);
+    ok &= Expect(
+        cfg10.ReadAccessUnit(au10.data(), au10.size(), false) ==
+                minirtc::H265DecoderConfig::Action::Configure &&
+            cfg10.width == 1920 && cfg10.height == 1080 && cfg10.bit_depth == 10,
+        "MED-05: 10-bit HEVC Main10 SPS must configure with bit_depth=10");
+
+    minirtc::H265DecoderConfig cfg12;
+    const auto au12 = build_hevc_au(4, 4);
+    ok &= Expect(
+        cfg12.ReadAccessUnit(au12.data(), au12.size(), false) ==
+            minirtc::H265DecoderConfig::Action::RequestKeyFrame,
+        "MED-05: 12-bit HEVC SPS must be rejected");
+  }
+
+  // Source contracts for system audio 48kHz stereo, dav1d ownership, and
+  // Android MediaCodec orphan PTS / 10-bit capability probe.
+  auto read_text = [](const std::filesystem::path& path) -> std::string {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.good()) return {};
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+  };
+  const auto minirtc_root =
+      std::filesystem::path(__FILE__).parent_path().parent_path();
+
+  const std::string audio_enc_src =
+      read_text(minirtc_root / "src/media/audio/encode/audio_encoder.cpp");
+  ok &= Expect(
+      audio_enc_src.find("channel_num_ >= 2 ? 128000 : 96000") !=
+          std::string::npos,
+      "System audio Opus encoder must set 128kbps (2ch) / 96kbps (1ch)");
+
+  const std::string api_hdr = read_text(minirtc_root / "src/api/minirtc.h");
+  ok &= Expect(
+      api_hdr.find("MiniRtcSetAudioOutputChannels(") != std::string::npos,
+      "minirtc.h must export MiniRtcSetAudioOutputChannels");
+
+  const std::string dav1d_src = read_text(
+      minirtc_root / "src/media/video/decode/dav1d/dav1d_av1_decoder.cpp");
+  ok &= Expect(
+      dav1d_src.find("FreeReceivedFrameCallback") != std::string::npos &&
+          dav1d_src.find("NullFreeCallback") == std::string::npos,
+      "MED-04: dav1d decoder must transfer ReceivedFrame ownership cleanly");
+
+  const std::string android_codec_src =
+      read_text(minirtc_root / "src/media/mediacodec/android_media_codec.cpp");
+  ok &= Expect(
+      android_codec_src.find("s.pending.erase(s.pending.begin(), std::next(found))") !=
+          std::string::npos,
+      "AND-07: Android MediaCodec DrainOne must prune orphan PTS entries");
+
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -2655,6 +2883,8 @@ int main() {
   ok &= TestDeltaFrameRateForBudgetHighAndLowBudget();
   ok &= TestConvertNv12ToAyuvByteEquivalence();
   ok &= TestNvencColorimetryStabilityAndVideoToolboxContracts();
+  ok &= TestMed01PacingZeroRateGuardAndMed12ProbeAbortRecovery();
+  ok &= TestMed05Hevc10BitSpsAndCoreContracts();
   if (ok) {
     std::cout << "ALL qos_low_latency_test checks passed.\n";
   }

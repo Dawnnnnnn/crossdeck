@@ -1,5 +1,6 @@
 #include "video_decoder_factory.h"
 
+#include <algorithm>
 #include <exception>
 #if defined(_WIN32) || defined(_WIN64)
 #include <array>
@@ -285,7 +286,11 @@ static bool Probe10BitHardwareDecode(VideoCodecType codec_type) {
 #elif MINIRTC_HAS_CUDA_DECODER
   return CheckIsCuda10BitDecodeSupported(CudaDecoderCodec(codec_type));
 #elif defined(__ANDROID__)
-  return !FindAndroidCodecs(codec_type, false).empty();
+  const auto codecs = FindAndroidCodecs(codec_type, false);
+  return std::any_of(codecs.begin(), codecs.end(),
+                     [](const AndroidCodecInfo& info) {
+                       return info.supports_10bit;
+                     });
 #else
   return false;
 #endif

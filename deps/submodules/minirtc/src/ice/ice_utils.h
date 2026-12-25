@@ -29,6 +29,15 @@ inline constexpr char kSrtpKeyLayoutAttribute[] =
 // require this separate capability in both the offer and the answer.
 inline constexpr char kAudioDataSrtpAttribute[] =
     "a=x-minirtc-audio-data-srtp:1";
+// Enables mandatory AES-128-GCM SRTCP protection for all RTCP feedback and
+// reports (SR, RR, XR, CCFB, NACK, FIR). Negotiated between upgraded peers
+// while remaining wire-compatible with unupgraded clients after DTLS-SRTP
+// activation.
+inline constexpr char kSrtcpAttribute[] = "a=x-minirtc-srtcp:1";
+// Enables HMAC-SHA256 authentication for in-band PMTU and NAT keepalive
+// probes/acks. Unupgraded peers without this attribute stay on the safe default
+// MTU (1132 B) with unauthenticated PMTU packets dropped (fail-closed).
+inline constexpr char kPmtuAuthAttribute[] = "a=x-minirtc-pmtu-auth:1";
 inline constexpr char kUdpPunchAttribute[] = "a=x-minirtc-udp-punch:1";
 // Enables the authenticated pool-wide-retry mode: at most two attempts on
 // the same sockets, sharing the original ICE deadline and replay state.
@@ -99,10 +108,33 @@ inline std::optional<bool> ParseAudioDataSrtpCapability(const std::string& sdp) 
   return found;
 }
 
+// Absence selects legacy post-DTLS RTCP interoperability. Malformed, duplicate,
+// or unknown declarations reject negotiation instead of silently downgrading.
+inline std::optional<bool> ParseSrtcpCapability(const std::string& sdp) {
+  std::istringstream lines(sdp);
+  std::string line;
+  bool found = false;
+  while (std::getline(lines, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line == "a=x-minirtc-srtcp" ||
+        line.rfind("a=x-minirtc-srtcp:", 0) == 0) {
+      if (found || line != kSrtcpAttribute) return std::nullopt;
+      found = true;
+    }
+  }
+  return found;
+}
+
+inline bool SupportsPmtuAuth(const std::string& sdp) {
+  return SupportsUniqueIceAttribute(
+      sdp, "a=x-minirtc-pmtu-auth:", kPmtuAuthAttribute);
+}
+
 struct SrtpNegotiationOutcome {
   bool accepted = false;
   bool enable_srtp = false;
   bool audio_data_srtp = false;
+  bool srtcp = false;
   bool direct_crypto_error = false;
 };
 
@@ -131,7 +163,8 @@ inline SrtpNegotiationOutcome EvaluateSrtpNegotiation(
         AllowLegacyPlaintextAudioDataFromEnv()) {
   SrtpNegotiationOutcome out;
   const auto capability = ParseAudioDataSrtpCapability(remote_sdp);
-  if (!capability.has_value()) {
+  const auto srtcp_capability = ParseSrtcpCapability(remote_sdp);
+  if (!capability.has_value() || !srtcp_capability.has_value()) {
     return out;
   }
   // Never silently downgrade an SRTP-enabled session to plaintext RTP when the
@@ -143,6 +176,7 @@ inline SrtpNegotiationOutcome EvaluateSrtpNegotiation(
   }
   const bool enable_srtp = local_enable_srtp && remote_has_fingerprint;
   const bool audio_data_srtp = enable_srtp && *capability;
+  const bool srtcp = enable_srtp && *srtcp_capability;
   if (enable_srtp && !audio_data_srtp) {
     if (direct_mode) {
       out.direct_crypto_error = true;
@@ -155,6 +189,7 @@ inline SrtpNegotiationOutcome EvaluateSrtpNegotiation(
   out.accepted = true;
   out.enable_srtp = enable_srtp;
   out.audio_data_srtp = audio_data_srtp;
+  out.srtcp = srtcp;
   return out;
 }
 inline bool SupportsUdpPunchRetry(const std::string& sdp) {

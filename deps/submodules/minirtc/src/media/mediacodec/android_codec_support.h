@@ -28,6 +28,7 @@ struct AndroidCodecInfo {
   int color = 0;
   int avc_level = 0;
   bool low_latency = false;
+  bool supports_10bit = false;
   VideoResolutionLimits limits;
 };
 // A zero size queries availability; a concrete size also checks video limits.

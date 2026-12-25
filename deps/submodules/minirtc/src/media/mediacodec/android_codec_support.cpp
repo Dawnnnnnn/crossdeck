@@ -154,6 +154,7 @@ std::vector<AndroidCodecInfo> FindAndroidCodecs(VideoCodecType type,
           (!profiles || !e->GetArrayLength(profiles)))
         return;
       int avc_level = 0;
+      bool supports_10bit = false;
       if (encoder && type == VideoCodecType::H264 && profiles) {
         for (int p = 0; p < e->GetArrayLength(profiles); ++p) {
           auto profile = e->GetObjectArrayElement(profiles, p);
@@ -162,6 +163,24 @@ std::vector<AndroidCodecInfo> FindAndroidCodecs(VideoCodecType type,
           e->DeleteLocalRef(profile);
         }
         if (!avc_level) return;
+      } else if (!encoder && profiles &&
+                 (type == VideoCodecType::H265 ||
+                  type == VideoCodecType::AV1)) {
+        // MediaCodecInfo.CodecProfileLevel:
+        // HEVCProfileMain10 = 0x02, HEVCProfileMain10HDR10 = 0x1000,
+        // HEVCProfileMain10HDR10Plus = 0x2000;
+        // AV1ProfileMain10 = 0x02, AV1ProfileMain10HDR10 = 0x1000,
+        // AV1ProfileMain10HDR10Plus = 0x2000.
+        for (int p = 0; p < e->GetArrayLength(profiles); ++p) {
+          auto profile = e->GetObjectArrayElement(profiles, p);
+          if (profile) {
+            const int prof_val = e->GetIntField(profile, profile_id);
+            if (prof_val == 2 || prof_val == 0x1000 || prof_val == 0x2000) {
+              supports_10bit = true;
+            }
+            e->DeleteLocalRef(profile);
+          }
+        }
       }
       VideoResolutionLimits limits;
       if (encoder || (width > 0 && height > 0)) {
@@ -206,7 +225,10 @@ std::vector<AndroidCodecInfo> FindAndroidCodecs(VideoCodecType type,
       if (encoder && !color) return;
       bool low_latency = e->CallBooleanMethod(caps, feature_id,
                                               e->NewStringUTF("low-latency"));
-      if (env.Ok()) result.push_back({name, color, avc_level, low_latency, limits});
+      if (env.Ok()) {
+        result.push_back(
+            {name, color, avc_level, low_latency, supports_10bit, limits});
+      }
     }();
     if (e->ExceptionCheck()) e->ExceptionClear();
     e->PopLocalFrame(nullptr);

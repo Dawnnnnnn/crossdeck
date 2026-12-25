@@ -31,6 +31,53 @@ uint32_t TotalBitrate(uint32_t video, uint32_t audio, uint32_t data) {
 
 }  // namespace
 
+void IOStatistics::MediaLossTracker::Observe(uint32_t ssrc, uint16_t seq_num) {
+  constexpr uint16_t kHalfSeqRange =
+      static_cast<uint16_t>((std::numeric_limits<uint16_t>::max() / 2) + 1);
+  constexpr size_t kMaxTrackedSsrcs = 64;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto it = ssrcs.find(ssrc);
+  if (it == ssrcs.end()) {
+    if (ssrcs.size() >= kMaxTrackedSsrcs) return;
+    it = ssrcs.emplace(ssrc, SsrcLossState{}).first;
+  }
+  auto& state = it->second;
+  if (!state.initialized) {
+    state.initialized = true;
+    state.highest_seq = seq_num;
+    state.period_expected += 1;
+    return;
+  }
+  const uint16_t diff = static_cast<uint16_t>(seq_num - state.highest_seq);
+  if (diff == 0) {
+    return;
+  }
+  if (diff < kHalfSeqRange) {
+    state.highest_seq = seq_num;
+    state.period_expected += diff;
+    if (diff > 1) {
+      state.period_lost += static_cast<uint32_t>(diff - 1);
+    }
+  } else {
+    if (state.period_lost > 0) {
+      --state.period_lost;
+    }
+  }
+}
+
+void IOStatistics::MediaLossTracker::TakePeriodCounts(uint64_t& expected_out,
+                                                      uint64_t& lost_out) {
+  expected_out = 0;
+  lost_out = 0;
+  std::lock_guard<std::mutex> lock(mutex);
+  for (auto& [_, state] : ssrcs) {
+    expected_out += state.period_expected;
+    lost_out += state.period_lost;
+    state.period_expected = 0;
+    state.period_lost = 0;
+  }
+}
+
 IOStatistics::IOStatistics(
     std::function<void(const NetTrafficStats&)> io_report_callback)
     : io_report_callback_(io_report_callback) {
@@ -74,64 +121,27 @@ void IOStatistics::Process() {
     total_outbound_bitrate_ = TotalBitrate(
         video_outbound_bitrate_, audio_outbound_bitrate_, data_outbound_bitrate_);
 
-    // packet loss rate
-    current_period_last_received_video_rtp_pkt_seq_ =
-        last_received_video_rtp_pkt_seq_.load();
-    expected_video_inbound_rtp_pkt_cnt_ =
-        current_period_last_received_video_rtp_pkt_seq_ -
-        previous_period_last_received_video_rtp_pkt_seq_ - 1;
-    previous_period_last_received_video_rtp_pkt_seq_ =
-        current_period_last_received_video_rtp_pkt_seq_;
-    if (current_period_last_received_video_rtp_pkt_seq_ > 0 &&
-        expected_video_inbound_rtp_pkt_cnt_ > 0) {
-      video_rtp_pkt_loss_rate_ = video_rtp_pkt_loss_cnt_.load() /
-                                 (float)expected_video_inbound_rtp_pkt_cnt_;
-      if (video_rtp_pkt_loss_rate_ > 1.0f) {
-        video_rtp_pkt_loss_rate_ = 1.0f;
-      }
-    } else {
-      video_rtp_pkt_loss_rate_ = 0;
-    }
+    // Per-SSRC isolated packet loss rate without uint16 underflow on idle intervals.
+    auto compute_loss_rate = [](uint64_t expected, uint64_t lost) -> float {
+      if (expected == 0) return 0.0f;
+      return std::clamp(static_cast<float>(lost) / static_cast<float>(expected),
+                        0.0f, 1.0f);
+    };
+    uint64_t video_expected = 0, video_lost = 0;
+    video_loss_tracker_.TakePeriodCounts(video_expected, video_lost);
+    video_rtp_pkt_loss_rate_ = compute_loss_rate(video_expected, video_lost);
 
-    current_period_last_received_audio_rtp_pkt_seq_ =
-        last_received_audio_rtp_pkt_seq_.load();
-    expected_audio_inbound_rtp_pkt_cnt_ =
-        current_period_last_received_audio_rtp_pkt_seq_ -
-        previous_period_last_received_audio_rtp_pkt_seq_ - 1;
-    previous_period_last_received_audio_rtp_pkt_seq_ =
-        current_period_last_received_audio_rtp_pkt_seq_;
-    if (current_period_last_received_audio_rtp_pkt_seq_ > 0 &&
-        expected_audio_inbound_rtp_pkt_cnt_ > 0) {
-      audio_rtp_pkt_loss_rate_ = audio_rtp_pkt_loss_cnt_.load() /
-                                 (float)expected_audio_inbound_rtp_pkt_cnt_;
-      if (audio_rtp_pkt_loss_rate_ > 1.0f) {
-        audio_rtp_pkt_loss_rate_ = 1.0f;
-      }
-    } else {
-      audio_rtp_pkt_loss_rate_ = 0;
-    }
+    uint64_t audio_expected = 0, audio_lost = 0;
+    audio_loss_tracker_.TakePeriodCounts(audio_expected, audio_lost);
+    audio_rtp_pkt_loss_rate_ = compute_loss_rate(audio_expected, audio_lost);
 
-    current_period_last_received_data_rtp_pkt_seq_ =
-        last_received_data_rtp_pkt_seq_.load();
-    expected_data_inbound_rtp_pkt_cnt_ =
-        current_period_last_received_data_rtp_pkt_seq_ -
-        previous_period_last_received_data_rtp_pkt_seq_ - 1;
-    previous_period_last_received_data_rtp_pkt_seq_ =
-        current_period_last_received_data_rtp_pkt_seq_;
-    if (current_period_last_received_data_rtp_pkt_seq_ > 0 &&
-        expected_data_inbound_rtp_pkt_cnt_ > 0) {
-      data_rtp_pkt_loss_rate_ = data_rtp_pkt_loss_cnt_.load() /
-                                (float)expected_data_inbound_rtp_pkt_cnt_;
-      if (data_rtp_pkt_loss_rate_ > 1.0f) {
-        data_rtp_pkt_loss_rate_ = 1.0f;
-      }
-    } else {
-      data_rtp_pkt_loss_rate_ = 0;
-    }
+    uint64_t data_expected = 0, data_lost = 0;
+    data_loss_tracker_.TakePeriodCounts(data_expected, data_lost);
+    data_rtp_pkt_loss_rate_ = compute_loss_rate(data_expected, data_lost);
 
-    video_rtp_pkt_loss_cnt_.store(0);
-    audio_rtp_pkt_loss_cnt_.store(0);
-    data_rtp_pkt_loss_cnt_.store(0);
+    const float total_rtp_pkt_loss_rate = compute_loss_rate(
+        video_expected + audio_expected + data_expected,
+        video_lost + audio_lost + data_lost);
 
     if (io_report_callback_) {
       NetTrafficStats net_traffic_stats;
@@ -165,9 +175,7 @@ void IOStatistics::Process() {
           data_outbound_rtp_pkt_cnt_.load();
 
       net_traffic_stats.total_inbound_stats.bitrate = total_inbound_bitrate_;
-      net_traffic_stats.total_inbound_stats.loss_rate =
-          video_rtp_pkt_loss_rate_ + audio_rtp_pkt_loss_rate_ +
-          data_rtp_pkt_loss_rate_;
+      net_traffic_stats.total_inbound_stats.loss_rate = total_rtp_pkt_loss_rate;
       net_traffic_stats.total_inbound_stats.rtp_packet_count =
           net_traffic_stats.video_inbound_stats.rtp_packet_count +
           net_traffic_stats.audio_inbound_stats.rtp_packet_count +
@@ -207,29 +215,9 @@ void IOStatistics::UpdateVideoOutboundBytes(uint32_t bytes) {
   video_outbound_bytes_ += bytes;
 }
 
-void IOStatistics::UpdateVideoPacketLossCount(uint16_t seq_num) {
-  const uint16_t HALF_SEQ_RANGE =
-      (std::numeric_limits<uint16_t>::max() / 2) + 1;  // 32768
-  uint16_t last_v_seq = last_received_video_rtp_pkt_seq_.load();
-
-  if (last_v_seq == 0) {
-    last_received_video_rtp_pkt_seq_.store(seq_num);
-    return;
-  }
-
-  uint16_t diff = seq_num - last_v_seq;
-  if (diff == 0) {
-    return;
-  } else if (diff < HALF_SEQ_RANGE) {
-    if (diff > 1) {
-      video_rtp_pkt_loss_cnt_ += diff - 1;
-    }
-    last_received_video_rtp_pkt_seq_.store(seq_num);
-  } else {
-    if (video_rtp_pkt_loss_cnt_ > 0) {
-      video_rtp_pkt_loss_cnt_--;
-    }
-  }
+void IOStatistics::UpdateVideoPacketLossCount(uint16_t seq_num,
+                                              uint32_t ssrc) {
+  video_loss_tracker_.Observe(ssrc, seq_num);
 }
 
 void IOStatistics::UpdateAudioInboundBytes(uint32_t bytes) {
@@ -240,29 +228,9 @@ void IOStatistics::UpdateAudioOutboundBytes(uint32_t bytes) {
   audio_outbound_bytes_ += bytes;
 }
 
-void IOStatistics::UpdateAudioPacketLossCount(uint16_t seq_num) {
-  const uint16_t HALF_SEQ_RANGE =
-      (std::numeric_limits<uint16_t>::max() / 2) + 1;  // 32768
-  uint16_t last_a_seq = last_received_audio_rtp_pkt_seq_.load();
-
-  if (last_a_seq == 0) {
-    last_received_audio_rtp_pkt_seq_.store(seq_num);
-    return;
-  }
-
-  uint16_t diff = seq_num - last_a_seq;
-  if (diff == 0) {
-    return;
-  } else if (diff < HALF_SEQ_RANGE) {
-    if (diff > 1) {
-      audio_rtp_pkt_loss_cnt_ += diff - 1;
-    }
-    last_received_audio_rtp_pkt_seq_.store(seq_num);
-  } else {
-    if (audio_rtp_pkt_loss_cnt_ > 0) {
-      audio_rtp_pkt_loss_cnt_--;
-    }
-  }
+void IOStatistics::UpdateAudioPacketLossCount(uint16_t seq_num,
+                                              uint32_t ssrc) {
+  audio_loss_tracker_.Observe(ssrc, seq_num);
 }
 
 void IOStatistics::UpdateDataInboundBytes(uint32_t bytes) {
@@ -273,29 +241,9 @@ void IOStatistics::UpdateDataOutboundBytes(uint32_t bytes) {
   data_outbound_bytes_ += bytes;
 }
 
-void IOStatistics::UpdateDataPacketLossCount(uint16_t seq_num) {
-  const uint16_t HALF_SEQ_RANGE =
-      (std::numeric_limits<uint16_t>::max() / 2) + 1;  // 32768
-  uint16_t last_d_seq = last_received_data_rtp_pkt_seq_.load();
-
-  if (last_d_seq == 0) {
-    last_received_data_rtp_pkt_seq_.store(seq_num);
-    return;
-  }
-
-  uint16_t diff = seq_num - last_d_seq;
-  if (diff == 0) {
-    return;
-  } else if (diff < HALF_SEQ_RANGE) {
-    if (diff > 1) {
-      data_rtp_pkt_loss_cnt_ += diff - 1;
-    }
-    last_received_data_rtp_pkt_seq_.store(seq_num);
-  } else {
-    if (data_rtp_pkt_loss_cnt_ > 0) {
-      data_rtp_pkt_loss_cnt_--;
-    }
-  }
+void IOStatistics::UpdateDataPacketLossCount(uint16_t seq_num,
+                                             uint32_t ssrc) {
+  data_loss_tracker_.Observe(ssrc, seq_num);
 }
 
 void IOStatistics::IncrementVideoInboundRtpPacketCount() {

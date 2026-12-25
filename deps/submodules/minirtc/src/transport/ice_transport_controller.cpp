@@ -500,6 +500,8 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
     for (auto& [channel_name, context] : stream_senders_) {
       if (context) {
         if (context->type == StreamType::kVideo) {
+          context->transceiver->SetSendPacketFunc(
+              CreateRtcpSendFunction(StreamType::kVideo));
           context->transceiver->SetFecEnabled(video_fec_enabled_);
           context->transceiver->SetAbsoluteSendTimeExtensionId(
               video_abs_send_time_ext_id_);
@@ -535,6 +537,8 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
     for (auto& [_, context] : stream_receivers_) {
       if (context) {
         if (context->type == StreamType::kVideo) {
+          context->transceiver->SetSendPacketFunc(
+              CreateRtcpSendFunction(StreamType::kVideo));
           context->transceiver->SetFecEnabled(video_fec_enabled_);
           context->transceiver->SetAbsoluteSendTimeExtensionId(
               video_abs_recv_time_ext_id_);
@@ -543,6 +547,8 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
             feedback = std::make_shared<VideoFeedback>(webrtc_clock_, receiver->RtcpSendFunction());
           receiver->Initialize(video_codec_payload_type, video_rtx_pt, feedback);
         } else if (context->type == StreamType::kAudio) {
+          context->transceiver->SetSendPacketFunc(
+              CreateRtcpSendFunction(StreamType::kAudio));
           context->transceiver->SetFecEnabled(audio_red_negotiated_);
           context->transceiver->SetAbsoluteSendTimeExtensionId(
               audio_abs_recv_time_ext_id_);
@@ -3025,18 +3031,51 @@ int IceTransportController::SendAudio(const MiniRtcAudioFrame* audio_frame,
     return -1;
   }
 
-  std::shared_lock lock(stream_senders_mutex_);
-  if (audio_send_paused_) return 0;
-  auto it = stream_senders_.find(channel_name);
-  if (it == stream_senders_.end() || !it->second) {
-    if (!is_running_.load()) {
+  std::shared_ptr<StreamContext> context;
+  MediaCodecConfig media_config_snapshot;
+  {
+    std::shared_lock lock(stream_senders_mutex_);
+    if (audio_send_paused_) return 0;
+    auto it = stream_senders_.find(channel_name);
+    if (it == stream_senders_.end() || !it->second) {
+      if (!is_running_.load()) {
+        return -1;
+      }
+      LOG_ERROR("Failed to find stream sender [{}]", channel_name);
       return -1;
     }
-    LOG_ERROR("Failed to find stream sender [{}]", channel_name);
-    return -1;
+    context = it->second;
+    if (!CheckStreamContext(channel_name, context, StreamType::kAudio)) {
+      return -1;
+    }
+    media_config_snapshot = media_config_;
   }
-  auto& context = it->second;
-  if (!CheckStreamContext(channel_name, context, StreamType::kAudio)) {
+
+  std::lock_guard<std::mutex> encode_lock(context->audio_encode_mutex);
+  if (context->audio_content_type == MiniRtcAudioContentTypeSystemAudio) {
+    // 48 kHz 10 ms S16LE PCM: 1920 bytes = 2ch stereo, 960 bytes = 1ch mono.
+    int desired_channels = context->audio_encoder_channels;
+    if (audio_frame->size == 1920) {
+      desired_channels = 2;
+    } else if (audio_frame->size == 960) {
+      desired_channels = 1;
+    }
+    if (!context->codec || desired_channels != context->audio_encoder_channels) {
+      auto new_encoder = std::make_shared<AudioEncoder>(
+          48000, desired_channels, 480, context->audio_content_type);
+      if (new_encoder->Init(media_config_snapshot) != 0) {
+        LOG_ERROR("Failed to recreate system audio encoder [{}] for {}ch",
+                  channel_name, desired_channels);
+        return -1;
+      }
+      context->codec = std::move(new_encoder);
+      context->audio_encoder_channels = desired_channels;
+      LOG_INFO("System audio encoder [{}] configured for {}ch (48kHz)",
+               channel_name, desired_channels);
+    }
+  }
+  auto codec = context->codec;
+  if (!codec) {
     return -1;
   }
 
@@ -3044,7 +3083,7 @@ int IceTransportController::SendAudio(const MiniRtcAudioFrame* audio_frame,
       audio_frame->captured_timestamp != 0
           ? static_cast<int64_t>(audio_frame->captured_timestamp)
           : clock_->CurrentTimeUs();
-  int ret = context->codec->Encode(
+  int ret = codec->Encode(
       reinterpret_cast<const uint8_t*>(audio_frame->data), audio_frame->size,
       [this, channel_name, context, captured_timestamp_us](
           char* encoded_audio_buffer, size_t size,
@@ -3197,7 +3236,7 @@ void IceTransportController::SetRelayPath(bool relay_path, int64_t rtt_ms,
         UpdateTransportOverhead();
         ResetFecAdaptation(false);
         const auto now = webrtc_clock_->CurrentTime();
-        if (paced_sender_) paced_sender_->PauseProbingUntil(now);
+        if (paced_sender_) paced_sender_->ResetProbingForRouteChange(now);
         PostUpdates(controller_->SetRelayPath(relay_path, now, true, lan_direct,
                                               effective_host_lan),
                     /*route_changed=*/true);
@@ -3293,17 +3332,91 @@ IceTransportController::CreateUnpacedSendFunction(StreamType type, bool bulk) {
   };
 }
 
+std::function<int(const char*, size_t)>
+IceTransportController::CreateRtcpSendFunction(StreamType type) {
+  std::weak_ptr<IceTransportController> weak_self = shared_from_this();
+  return [weak_self, type](const char* data, size_t size) -> int {
+    auto self = weak_self.lock();
+    if (!self) return -2;
+    const int result = self->SendRtcpPacket(data, size);
+    if (result >= 0 && self->ice_io_statistics_) {
+      if (type == StreamType::kVideo) {
+        self->ice_io_statistics_->UpdateVideoOutboundBytes(
+            static_cast<uint32_t>(size));
+      } else if (type == StreamType::kAudio) {
+        self->ice_io_statistics_->UpdateAudioOutboundBytes(
+            static_cast<uint32_t>(size));
+      } else {
+        self->ice_io_statistics_->UpdateDataOutboundBytes(
+            static_cast<uint32_t>(size));
+      }
+    }
+    return result;
+  };
+}
+
+int IceTransportController::SendRtcpPacket(const char* data, size_t size) {
+  if (!is_running_.load() || !ice_agent_ || !data || size < 8) {
+    return -1;
+  }
+  if (enable_srtp_ && !dtls_ready_.load()) {
+    return -1;
+  }
+  const auto ice_state = ice_agent_->GetIceState();
+  if (ICE_STATE_NULLPTR == ice_state || ICE_STATE_DESTROYED == ice_state) {
+    return -2;
+  }
+  std::vector<uint8_t> protected_packet;
+  const char* send_data = data;
+  size_t send_size = size;
+  if (enable_srtp_ && srtcp_enabled_) {
+    const int result = ProtectOutgoingRtcpPacket(data, size, protected_packet);
+    if (result < 0) {
+      LOG_ERROR("SRTCP protect failed: {} ({})",
+                SrtpEngine::ErrToStr(static_cast<srtp_err_status_t>(-result)),
+                -result);
+      return -1;
+    }
+    send_data = reinterpret_cast<const char*>(protected_packet.data());
+    send_size = protected_packet.size();
+  }
+  const int sent = ice_agent_->Send(send_data, send_size);
+  if (sent >= 0) {
+    control_bytes_.fetch_add(send_size + network_overhead_bytes_.load(),
+                             std::memory_order_relaxed);
+  }
+  return sent;
+}
+
 int IceTransportController::PrepareUnpacedPacket(
     const char*& data, size_t& size, std::vector<uint8_t>& protected_packet) {
   if (!media_transport_ready_.load() || !data || size < 4 ||
       (static_cast<uint8_t>(data[0]) >> 6) != 2) {
     return -1;
   }
-  // Sender reports retain the RTCP path. Only a negotiated capability may
-  // enable audio/data SRTP; a decryption error never changes that mode.
   const uint8_t packet_type = static_cast<uint8_t>(data[1]);
   const bool is_rtcp = packet_type >= 192 && packet_type <= 223;
-  if (enable_srtp_ && audio_data_srtp_enabled_ && !is_rtcp) {
+  if (is_rtcp) {
+    if (enable_srtp_ && !dtls_ready_.load()) {
+      return -1;
+    }
+    if (enable_srtp_ && srtcp_enabled_) {
+      const int result =
+          ProtectOutgoingRtcpPacket(data, size, protected_packet);
+      if (result < 0) {
+        LOG_ERROR("SRTCP protect failed: {} ({})",
+                  SrtpEngine::ErrToStr(static_cast<srtp_err_status_t>(-result)),
+                  -result);
+        return -1;
+      }
+      data = reinterpret_cast<const char*>(protected_packet.data());
+      size = protected_packet.size();
+    }
+    return 0;
+  }
+  // Only a negotiated capability may enable audio/data SRTP; a decryption
+  // error never changes that mode.
+  if (enable_srtp_ && audio_data_srtp_enabled_) {
     const int result = ProtectOutgoingPacket(data, size, protected_packet);
     if (result < 0) {
       LOG_ERROR("SRTP protect failed: {} ({})",
@@ -3314,6 +3427,55 @@ int IceTransportController::PrepareUnpacedPacket(
     data = reinterpret_cast<const char*>(protected_packet.data());
     size = protected_packet.size();
   }
+  return 0;
+}
+
+int IceTransportController::ProtectOutgoingRtcpPacket(
+    const char* data, size_t size, std::vector<uint8_t>& protected_packet) {
+  constexpr size_t kSrtcpTrailerAllowance = SRTP_MAX_TRAILER_LEN + 16;
+  if (!data || size < 8 ||
+      size > static_cast<size_t>(std::numeric_limits<int>::max() -
+                                 kSrtcpTrailerAllowance)) {
+    return -static_cast<int>(srtp_err_status_bad_param);
+  }
+  if (!dtls_ready_.load()) {
+    return -static_cast<int>(srtp_err_status_no_ctx);
+  }
+  std::lock_guard<std::mutex> lock(srtcp_sender_mutex_);
+  if (!srtcp_sender_ || !srtcp_sender_->valid()) {
+    return -static_cast<int>(srtp_err_status_no_ctx);
+  }
+  protected_packet.resize(size + kSrtcpTrailerAllowance);
+  std::memcpy(protected_packet.data(), data, size);
+  int len = static_cast<int>(size);
+  const int result = srtcp_sender_->protectRtcp(protected_packet.data(), &len);
+  if (result == 0) {
+    protected_packet.resize(static_cast<size_t>(len));
+  }
+  return result;
+}
+
+int IceTransportController::DecryptIncomingRtcpPacket(uint8_t* buffer,
+                                                      int* size) {
+  if (!buffer || !size || *size < 8) {
+    return -static_cast<int>(srtp_err_status_bad_param);
+  }
+  if (((buffer[0] >> 6) & 0x03) != 2) {
+    return -static_cast<int>(srtp_err_status_bad_param);
+  }
+  if (!dtls_ready_.load()) {
+    return -static_cast<int>(srtp_err_status_no_ctx);
+  }
+  std::lock_guard<std::mutex> lock(srtcp_receiver_mutex_);
+  if (!srtcp_receiver_ || !srtcp_receiver_->valid()) {
+    return -static_cast<int>(srtp_err_status_no_ctx);
+  }
+  int len = *size;
+  const int result = srtcp_receiver_->unprotectRtcp(buffer, &len);
+  if (result < 0) {
+    return result;
+  }
+  *size = len;
   return 0;
 }
 
@@ -3387,15 +3549,20 @@ int IceTransportController::DecryptIncomingPacket(uint8_t* buffer, int* size,
 int IceTransportController::OnReceiveVideoRtpPacket(const char* data,
                                                     size_t size,
                                                     uint32_t ssrc) {
-  if (ssrc_to_name_.find(ssrc) != ssrc_to_name_.end()) {
-    std::string channel_name = ssrc_to_name_[ssrc];
+  std::shared_ptr<MediaChannel> transceiver;
+  {
     std::shared_lock lock(stream_receivers_mutex_);
-    if (stream_receivers_.find(channel_name) != stream_receivers_.end()) {
-      return stream_receivers_[channel_name]->transceiver->OnReceiveRtpPacket(
-          data, size);
+    auto name = ssrc_to_name_.find(ssrc);
+    if (name == ssrc_to_name_.end()) {
+      return -1;
     }
+    auto it = stream_receivers_.find(name->second);
+    if (it == stream_receivers_.end() || !it->second) {
+      return -1;
+    }
+    transceiver = it->second->transceiver;
   }
-  return -1;
+  return transceiver ? transceiver->OnReceiveRtpPacket(data, size) : -1;
 }
 
 int IceTransportController::OnReceiveAudioRtpPacket(const char* data,
@@ -3419,29 +3586,37 @@ int IceTransportController::OnReceiveAudioRtpPacket(const char* data,
 
 int IceTransportController::OnReceiveDataRtpPacket(const char* data,
                                                    size_t size, uint32_t ssrc) {
-  if (ssrc_to_name_.find(ssrc) != ssrc_to_name_.end()) {
-    std::string channel_name = ssrc_to_name_[ssrc];
+  std::shared_ptr<MediaChannel> transceiver;
+  {
     std::shared_lock lock(stream_receivers_mutex_);
-    if (stream_receivers_.find(channel_name) != stream_receivers_.end()) {
-      return stream_receivers_[channel_name]->transceiver->OnReceiveRtpPacket(
-          data, size);
+    auto name = ssrc_to_name_.find(ssrc);
+    if (name == ssrc_to_name_.end()) {
+      LOG_ERROR("Can not find ssrc {}", ssrc);
+      return -1;
     }
-  } else {
-    LOG_ERROR("Can not find ssrc {}", ssrc);
+    auto it = stream_receivers_.find(name->second);
+    if (it == stream_receivers_.end() || !it->second) {
+      return -1;
+    }
+    transceiver = it->second->transceiver;
   }
-
-  return -1;
+  return transceiver ? transceiver->OnReceiveRtpPacket(data, size) : -1;
 }
 
 int IceTransportController::OnReceiveDataAckRtpPacket(
     const char* data, size_t size, uint32_t ssrc,
     const std::string& channel_name) {
-  if (stream_senders_.find(channel_name) != stream_senders_.end()) {
-    auto data_sender_context = stream_senders_[channel_name];
-    data_sender_context->transceiver->OnReceiveRtpPacket(data, size);
+  (void)ssrc;
+  std::shared_ptr<MediaChannel> transceiver;
+  {
+    std::shared_lock lock(stream_senders_mutex_);
+    auto it = stream_senders_.find(channel_name);
+    if (it == stream_senders_.end() || !it->second) {
+      return -1;
+    }
+    transceiver = it->second->transceiver;
   }
-
-  return -1;
+  return transceiver ? transceiver->OnReceiveRtpPacket(data, size) : -1;
 }
 
 void IceTransportController::OnReceiveCompleteFrame(
@@ -3797,8 +3972,30 @@ bool IceTransportController::InstallSrtpSessions() {
     }
   }
 
+  std::shared_ptr<SrtpEngine::SrtpSession> srtcp_sender;
+  std::shared_ptr<SrtpEngine::SrtpSession> srtcp_receiver;
+  if (srtcp_enabled_) {
+    SrtpEngine::Params rtcp_sender_params = sender_params;
+    rtcp_sender_params.sender_any_outbound = true;
+    srtcp_sender = SrtpEngine::CreateAnyOutboundSenderPtr(rtcp_sender_params);
+    if (!srtcp_sender || !srtcp_sender->valid()) return false;
+
+    SrtpEngine::Params rtcp_receiver_params = receiver_params;
+    rtcp_receiver_params.receiver_any_inbound = true;
+    srtcp_receiver = SrtpEngine::CreateReceiverPtr(rtcp_receiver_params);
+    if (!srtcp_receiver || !srtcp_receiver->valid()) return false;
+  }
+
   ssrc_to_srtp_sender_.swap(senders);
   ssrc_to_srtp_receiver_.swap(receivers);
+  {
+    std::lock_guard<std::mutex> lock(srtcp_sender_mutex_);
+    srtcp_sender_.swap(srtcp_sender);
+  }
+  {
+    std::lock_guard<std::mutex> lock(srtcp_receiver_mutex_);
+    srtcp_receiver_.swap(srtcp_receiver);
+  }
   return true;
 }
 
@@ -4677,6 +4874,65 @@ std::shared_ptr<MediaCodec> IceTransportController::CreateVideoCodec(
   return codec;
 }
 
+int IceTransportController::OutputChannelsForStreamLocked(
+    const std::string& channel_name) const {
+  auto it = audio_output_channels_.find(channel_name);
+  if (it != audio_output_channels_.end() &&
+      (it->second == 1 || it->second == 2)) {
+    return it->second;
+  }
+  return 1;
+}
+
+int IceTransportController::SetAudioOutputChannels(
+    const std::string& channel_name, int channels) {
+  if (channel_name.empty() || (channels != 1 && channels != 2)) {
+    return -1;
+  }
+  std::shared_ptr<StreamContext> existing_context;
+  bool needs_rebuild = false;
+  {
+    std::unique_lock lock(stream_receivers_mutex_);
+    audio_output_channels_[channel_name] = channels;
+    auto it = stream_receivers_.find(channel_name);
+    if (it != stream_receivers_.end() && it->second &&
+        it->second->type == StreamType::kAudio && it->second->codec) {
+      auto cur = std::static_pointer_cast<AudioDecoder>(it->second->codec);
+      if (cur && cur->ChannelNum() != channels) {
+        existing_context = it->second;
+        needs_rebuild = true;
+      }
+    }
+  }
+  if (!needs_rebuild || !existing_context) {
+    return 0;
+  }
+  auto new_decoder = std::make_shared<AudioDecoder>(48000, channels, 480);
+  if (new_decoder->Init() != 0) {
+    LOG_ERROR("Failed recreating audio decoder [{}] for {}ch", channel_name,
+              channels);
+    return -1;
+  }
+  if (task_queue_audio_) {
+    std::weak_ptr<IceTransportController> weak = shared_from_this();
+    task_queue_audio_->PostTask([weak, existing_context,
+                                 new_decoder = std::move(new_decoder),
+                                 channel_name, channels]() mutable {
+      auto self = weak.lock();
+      if (!self || !self->is_running_.load()) return;
+      std::unique_lock lock(self->stream_receivers_mutex_);
+      if (self->OutputChannelsForStreamLocked(channel_name) != channels) return;
+      existing_context->codec = std::move(new_decoder);
+      LOG_INFO("Recreated audio decoder [{}] for {}ch output", channel_name,
+               channels);
+    });
+  } else {
+    std::unique_lock lock(stream_receivers_mutex_);
+    existing_context->codec = std::move(new_decoder);
+  }
+  return 0;
+}
+
 int IceTransportController::ConfigureStreamCodecs(
     bool hardware_acceleration, VideoCodecType codec_type) {
   video_codec_type_ = codec_type;
@@ -4700,6 +4956,7 @@ int IceTransportController::ConfigureStreamCodecs(
         LOG_ERROR("Audio encoder [{}] init failed", channel_name);
         return -1;
       }
+      context->audio_encoder_channels = 1;
       context->codec = std::move(encoder);
       if (audio_sender_init_first_time) {
         LOG_INFO("Use audio encoder [{}]", context->codec->GetEncoderName());
@@ -4716,7 +4973,9 @@ int IceTransportController::ConfigureStreamCodecs(
         return -1;
       }
       if (context->type != StreamType::kAudio || context->codec) continue;
-      auto decoder = std::make_shared<AudioDecoder>(48000, 1, 480);
+      const int output_channels = OutputChannelsForStreamLocked(channel_name);
+      auto decoder =
+          std::make_shared<AudioDecoder>(48000, output_channels, 480);
       if (decoder->Init() != 0) {
         LOG_ERROR("Audio decoder [{}] init failed", channel_name);
         return -1;
@@ -5054,10 +5313,19 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update,
   }
   UpdateFecProtection();
   // Audio can start, stop or switch redundancy without a new GCC estimate.
-  if (!update.pacer_config && controller_ &&
-      applied_audio_reserve_bps_ != audio_reserve_bps_)
-    update.pacer_config =
-        controller_->GetPacingRates(webrtc_clock_->CurrentTime());
+  // Never synthesize a pacer update before the initial network estimate is
+  // established, and never push a non-positive pacing rate to PacedSender.
+  if (!update.pacer_config && controller_ && video_network_estimate_ &&
+      applied_audio_reserve_bps_ != audio_reserve_bps_) {
+    auto pacing = controller_->GetPacingRates(webrtc_clock_->CurrentTime());
+    if (pacing.data_rate() > DataRate::Zero()) {
+      update.pacer_config = pacing;
+    }
+  }
+  if (update.pacer_config &&
+      update.pacer_config->data_rate() <= DataRate::Zero()) {
+    update.pacer_config.reset();
+  }
   if ((update.pacer_config || route_changed) && task_queue_pacer_ &&
       paced_sender_) {
     if (update.pacer_config) applied_audio_reserve_bps_ = audio_reserve_bps_;

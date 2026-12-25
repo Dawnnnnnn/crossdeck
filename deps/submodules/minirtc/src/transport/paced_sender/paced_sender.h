@@ -207,6 +207,7 @@ class PacedSender : public webrtc::RtpPacketPacer,
   // Video pause state is independent of this bandwidth budget.
   void SetProbeBitrateLimit(int max_bitrate_bps);
   void PauseProbingUntil(webrtc::Timestamp until);
+  void ResetProbingForRouteChange(webrtc::Timestamp now);
   void SetVideoSendPaused(bool paused, const std::vector<uint32_t>& ssrcs,
                           webrtc::Timestamp pause_time);
 
