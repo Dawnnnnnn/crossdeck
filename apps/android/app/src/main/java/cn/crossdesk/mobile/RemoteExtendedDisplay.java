@@ -638,7 +638,7 @@ final class RemoteExtendedDisplay {
         Config draft = Config.load(prefs, activity, hostKey);
 
         LinearLayout content = ui.column();
-        content.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), ui.dp(4));
+        content.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), ui.dp(12));
 
         TextView placementTitle = ui.text(bi("相对主机位置", "Position Relative to Host"), 14, true);
         content.addView(placementTitle);

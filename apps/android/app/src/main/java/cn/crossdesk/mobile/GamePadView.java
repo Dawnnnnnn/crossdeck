@@ -590,9 +590,11 @@ final class GamePadView extends FrameLayout {
         if (initialIdx >= 0) mainSpinner.setSelection(initialIdx);
         body.addView(mainSpinner);
 
+        ScrollView scroll = new ScrollView(getContext());
+        scroll.addView(body);
         AlertDialog.Builder builder = new AlertDialog.Builder(getContext())
                 .setTitle(L10n.tr("绑定组合键"))
-                .setView(body)
+                .setView(scroll)
                 .setNegativeButton(L10n.tr("取消"), null)
                 .setPositiveButton(L10n.tr("保存"), (d, w) -> {
                     int idx = mainSpinner.getSelectedItemPosition();

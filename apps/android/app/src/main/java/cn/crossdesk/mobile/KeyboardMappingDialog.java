@@ -38,7 +38,7 @@ final class KeyboardMappingDialog {
         content = new LinearLayout(context);
         content.setOrientation(LinearLayout.VERTICAL);
         int inset = (int)(20 * context.getResources().getDisplayMetrics().density);
-        content.setPadding(inset, inset / 2, inset, 0);
+        content.setPadding(inset, inset / 2, inset, inset / 2);
         ScrollView scroll = new ScrollView(context);
         scroll.addView(content);
         dialog = new AlertDialog.Builder(context).setTitle(tr("按键映射")).setView(scroll)

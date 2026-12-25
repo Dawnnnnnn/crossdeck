@@ -3524,7 +3524,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
         sheet.addView(feedback);
 
         ScrollView scroll = new ScrollView(this);
-        scroll.addView(sheet);
+        scroll.addView(sheet, new FrameLayout.LayoutParams(-1, -2));
         @SuppressWarnings("deprecation") int resizeMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
         dialog.setContentView(scroll);
         Window window = dialog.getWindow();
@@ -3532,9 +3532,6 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             window.setBackgroundDrawableResource(android.R.color.transparent);
             window.setSoftInputMode(resizeMode);
             window.setDimAmount(.28f);
-            int width = getResources().getConfiguration().screenWidthDp;
-            window.setLayout(width >= 600 ? dp(Math.min(520, width - 48)) : -1, -2);
-            window.setGravity(width >= 600 ? Gravity.CENTER : Gravity.BOTTOM);
         }
         scroll.getViewTreeObserver().addOnWindowFocusChangeListener(focused -> updateClipboardFocus());
         dialog.setOnDismissListener(d -> {
@@ -3542,6 +3539,7 @@ public final class MainActivity extends Activity implements NativeSession.Listen
             updateClipboardFocus();
         });
         dialog.show();
+        sizeClipboardDialog();
     }
 
     private void sizeClipboardDialog() {

@@ -1331,7 +1331,7 @@ final class SessionControls extends FrameLayout {
         addView(shield, new LayoutParams(-1, -1));
 
         menu = ui.column();
-        menu.setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(12));
+        menu.setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10));
         ui.card(menu, 20);
         menu.setElevation(ui.dp(14));
         menu.setClickable(true);
@@ -1342,10 +1342,12 @@ final class SessionControls extends FrameLayout {
             buildControlCenterHeader();
             buildControlCenterTabs();
             menuScroll = new ScrollView(getContext());
-            menuScroll.setFillViewport(true);
+            menuScroll.setScrollBarStyle(View.SCROLLBARS_OUTSIDE_OVERLAY);
+            menuScroll.setClipToPadding(false);
+            menuScroll.setPadding(0, 0, 0, ui.dp(12));
             menu.addView(menuScroll, new LinearLayout.LayoutParams(-1, 0, 1));
             FrameLayout tabHost = new FrameLayout(getContext());
-            menuScroll.addView(tabHost);
+            menuScroll.addView(tabHost, new FrameLayout.LayoutParams(-1, -2));
             tabPanels = new LinearLayout[4];
             tabPanels[0] = buildInputTab();
             tabPanels[1] = buildVideoTab();
@@ -1361,7 +1363,9 @@ final class SessionControls extends FrameLayout {
             buildSubPage(page);
         }
 
-        addView(menu, new LayoutParams(panelWidth(getWidth()), panelHeight(getHeight())));
+        int availW = getWidth() > 0 ? getWidth() : getMeasuredWidth();
+        int availH = getHeight() > 0 ? getHeight() : getMeasuredHeight();
+        addView(menu, new LayoutParams(panelWidth(availW, availH), panelHeight(availW, availH)));
         orb.bringToFront();
         orb.setContentDescription(L10n.tr("收起远程控制菜单"));
         positionMouse();
@@ -2811,11 +2815,13 @@ final class SessionControls extends FrameLayout {
             fileList.attach(menu);
         } else {
             menuScroll = new ScrollView(getContext());
-            menuScroll.setScrollBarStyle(View.SCROLLBARS_OUTSIDE_INSET);
+            menuScroll.setScrollBarStyle(View.SCROLLBARS_OUTSIDE_OVERLAY);
+            menuScroll.setClipToPadding(false);
+            menuScroll.setPadding(0, 0, 0, ui.dp(12));
             menu.addView(menuScroll, new LinearLayout.LayoutParams(-1, 0, 1));
             LinearLayout body = ui.column();
             body.setPadding(0, 0, ui.dp(6), 0);
-            menuScroll.addView(body);
+            menuScroll.addView(body, new FrameLayout.LayoutParams(-1, -2));
             networkPage(body);
         }
     }
@@ -3117,46 +3123,56 @@ final class SessionControls extends FrameLayout {
         }
     }
 
-    private boolean isLandscapeLayout() { return getWidth() > getHeight() && getWidth() >= ui.dp(500); }
+    private boolean isLandscapeLayout(int width, int height) {
+        return width > height && width >= ui.dp(500);
+    }
 
-    private int panelWidth(int width) {
-        if (isLandscapeLayout()) return Math.max(1, Math.min(ui.dp(376), width - ui.dp(24)));
+    private int panelWidth(int width, int height) {
+        if (isLandscapeLayout(width, height)) return Math.max(1, Math.min(ui.dp(376), width - ui.dp(24)));
         return Math.max(1, Math.min(ui.dp(440), width - ui.dp(16)));
     }
 
-    private int panelHeight(int height) {
+    private int panelHeight(int width, int height) {
         if (remoteList != null) return Math.min(ui.dp(566), Math.max(1, height - ui.dp(16)));
         if (fileList != null) {
             int rows = Math.max(2, Math.min(6, fileList.getCount()));
             return Math.min(ui.dp((gameSession.isViewOnly() ? 104 : 162) + 70 * rows), Math.max(1, height - ui.dp(16)));
         }
-        int cap = isLandscapeLayout() ? Math.max(1, height - ui.dp(16)) : Math.max(1, Math.round(height * 0.68f));
+        boolean shortViewport = width > height || height < ui.dp(520);
+        int cap = shortViewport ? Math.max(1, height - ui.dp(16)) : Math.max(1, Math.round(height * 0.68f));
         if (menuScroll == null) return cap;
+        int targetWidth = panelWidth(width, height);
         LinearLayout.LayoutParams scrollParams = (LinearLayout.LayoutParams) menuScroll.getLayoutParams();
         scrollParams.height = LayoutParams.WRAP_CONTENT;
         scrollParams.weight = 0;
-        menu.measure(MeasureSpec.makeMeasureSpec(panelWidth(getMeasuredWidth()), MeasureSpec.EXACTLY),
+        menu.forceLayout();
+        menuScroll.forceLayout();
+        menu.measure(MeasureSpec.makeMeasureSpec(targetWidth, MeasureSpec.EXACTLY),
                 MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
         int contentHeight = menu.getMeasuredHeight();
         scrollParams.height = 0;
         scrollParams.weight = 1;
         menu.forceLayout();
         menuScroll.forceLayout();
-        return Math.min(contentHeight, cap);
+        return Math.max(1, Math.min(contentHeight, cap));
     }
 
     private void positionMenu() {
         if (menu == null) return;
-        if (isLandscapeLayout()) {
-            float x = orbDockedLeft ? ui.dp(10) : getWidth() - menu.getWidth() - ui.dp(10);
-            menu.setX(bound(x, ui.dp(8), getWidth() - menu.getWidth() - ui.dp(8)));
-            menu.setY(bound((getHeight() - menu.getHeight()) / 2f, ui.dp(8), getHeight() - menu.getHeight() - ui.dp(8)));
+        int w = getWidth(), h = getHeight();
+        int margin = ui.dp(8);
+        float maxX = Math.max(margin, w - menu.getWidth() - margin);
+        float maxY = Math.max(margin, h - menu.getHeight() - margin);
+        if (isLandscapeLayout(w, h)) {
+            float x = orbDockedLeft ? orb.getRight() + margin : orb.getLeft() - margin - menu.getWidth();
+            menu.setX(bound(x, margin, maxX));
+            menu.setY(bound((h - menu.getHeight()) / 2f, margin, maxY));
         } else {
             // Portrait: modern bottom sheet centered horizontally.
-            float x = (getWidth() - menu.getWidth()) / 2f;
-            float y = getHeight() - menu.getHeight() - ui.dp(10);
-            menu.setX(bound(x, ui.dp(8), getWidth() - menu.getWidth() - ui.dp(8)));
-            menu.setY(bound(y, ui.dp(8), getHeight() - menu.getHeight() - ui.dp(8)));
+            float x = (w - menu.getWidth()) / 2f;
+            float y = h - menu.getHeight() - ui.dp(10);
+            menu.setX(bound(x, margin, maxX));
+            menu.setY(bound(y, margin, maxY));
         }
     }
 
@@ -3281,18 +3297,23 @@ final class SessionControls extends FrameLayout {
     @Override protected void onMeasure(int widthSpec, int heightSpec) {
         super.onMeasure(widthSpec, heightSpec);
         boolean resized = false;
+        int availW = getMeasuredWidth(), availH = getMeasuredHeight();
         if (menu != null) {
+            // Use this traversal's viewport, including rotation/inset changes, before drawing.
             ViewGroup.LayoutParams p = menu.getLayoutParams();
-            int width = panelWidth(getMeasuredWidth()), height = panelHeight(getMeasuredHeight());
-            if (p.width != width || p.height != height) {
-                p.width = width;
-                p.height = height;
-                resized = true;
-            }
+            int width = panelWidth(availW, availH);
+            int height = panelHeight(availW, availH);
+            // panelHeight may perform an unconstrained measurement of menu/menuScroll;
+            // always re-measure with the final capped dimensions even when LayoutParams did not change.
+            p.width = width;
+            p.height = height;
+            menu.forceLayout();
+            if (menuScroll != null) menuScroll.forceLayout();
+            resized = true;
         }
         if (keyboard.isOpen()) {
             ViewGroup.LayoutParams p = keyboard.getLayoutParams();
-            int height = Math.min(keyboard.preferredHeight(), Math.max(1, getMeasuredHeight() - keyboard.bottomInset()));
+            int height = Math.min(keyboard.preferredHeight(), Math.max(1, availH - keyboard.bottomInset()));
             if (p.height != height) { p.height = height; resized = true; }
         }
         if (resized) super.onMeasure(widthSpec, heightSpec);
@@ -3325,6 +3346,11 @@ final class SessionControls extends FrameLayout {
         removeCallbacks(hideGestureGuide);
         getViewTreeObserver().removeOnGlobalLayoutListener(legacyKeyboardLayout);
         super.onDetachedFromWindow();
+    }
+
+    @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+        super.onSizeChanged(width, height, oldWidth, oldHeight);
+        post(this::constrainPanels);
     }
 
     @Override public void onWindowFocusChanged(boolean hasWindowFocus) {
