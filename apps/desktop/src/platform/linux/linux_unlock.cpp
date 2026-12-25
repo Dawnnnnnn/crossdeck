@@ -11,6 +11,9 @@
 #include <systemd/sd-login.h>
 #include <unistd.h>
 
+#include <openssl/crypto.h>
+
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>

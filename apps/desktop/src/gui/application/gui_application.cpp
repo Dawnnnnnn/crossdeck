@@ -6284,16 +6284,16 @@ void GuiApplication::BindStreamCallbacks(StreamView& view) {
                   FindRemoteSession(session->remote_id_) != session) return;
             }
 #endif
-            auto fallback_paths = batch->paths;
-            const auto fallback = [this, session, fallback_paths = std::move(fallback_paths)]() mutable {
-              slint::invoke_from_event_loop(
-                  [this, session, paths = std::move(fallback_paths)]() mutable {
-                    if (exit_ || !ui_) return;
-                    if (session->closing_ || session->view_only_ ||
-                        FindRemoteSession(session->remote_id_) != session)
-                      return;
-                    SendDroppedFilesToDefaultDirectory(session, paths);
-                  });
+            auto fallback_paths =
+                std::make_shared<std::vector<std::string>>(batch->paths);
+            const auto fallback = [this, session, fallback_paths]() {
+              slint::invoke_from_event_loop([this, session, fallback_paths]() {
+                if (exit_ || !ui_) return;
+                if (session->closing_ || session->view_only_ ||
+                    FindRemoteSession(session->remote_id_) != session)
+                  return;
+                SendDroppedFilesToDefaultDirectory(session, *fallback_paths);
+              });
             };
             if (!transfers_.CopyToPoint(session->remote_id_, std::move(batch->paths),
                                         batch->x, batch->y, fallback)) {
@@ -21641,7 +21641,7 @@ void GuiApplication::SyncStutterAttribution(
       sample, now, config_center_->IsStutterHintSuppressed());
   auto& stream = view.window;
   using Cause = gui_detail::StutterAttributionTracker::Cause;
-  if (diag.cause == Cause::None) {
+  if (diag.cause == Cause::NoStutter) {
     if (stream->get_stutter_banner_visible()) {
       stream->set_stutter_banner_visible(false);
     }
@@ -21739,7 +21739,7 @@ void GuiApplication::SendDroppedFilesToDefaultDirectory(
   if (auto* view = FindStreamView(session->remote_id_)) {
     const int lang = localization_language_index_;
     if (queued > 0) {
-      session->file_transfer_window_visible_ = true;
+      session->file_transfer_.file_transfer_window_visible_ = true;
       ShowStreamActionToast(
           *view, localization::Literal("已开始发送至远端默认接收目录", lang));
     } else {

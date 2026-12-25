@@ -161,7 +161,7 @@ class StutterAttributionTracker {
   using Clock = std::chrono::steady_clock;
 
   enum class Cause {
-    None = 0,
+    NoStutter = 0,
     HighPacketLoss = 1,
     HighRtt = 2,
     CodecLoad = 3,
@@ -179,7 +179,7 @@ class StutterAttributionTracker {
   };
 
   struct Diagnosis {
-    Cause cause = Cause::None;
+    Cause cause = Cause::NoStutter;
     int rtt_ms = 0;
     int loss_percent = 0;
     int display_fps = 0;
@@ -192,14 +192,14 @@ class StutterAttributionTracker {
   static constexpr auto kCooldownDuration = std::chrono::seconds(45);
 
   void Reset() {
-    candidate_cause_ = Cause::None;
+    candidate_cause_ = Cause::NoStutter;
     candidate_since_ = {};
     active_ = {};
   }
 
   void Dismiss(Clock::time_point now) {
     active_ = {};
-    candidate_cause_ = Cause::None;
+    candidate_cause_ = Cause::NoStutter;
     candidate_since_ = {};
     cooldown_until_ = now + kCooldownDuration;
   }
@@ -213,7 +213,7 @@ class StutterAttributionTracker {
       return active_;
     }
 
-    Cause observed = Cause::None;
+    Cause observed = Cause::NoStutter;
     const double rtt = sample.rtt_ms.value_or(0.0);
     const bool high_loss = sample.loss_rate_percent >= 3.0;
     const bool high_rtt = sample.rtt_ms.has_value() && rtt >= 120.0;
@@ -233,10 +233,10 @@ class StutterAttributionTracker {
       observed = Cause::CodecLoad;
     }
 
-    if (observed == Cause::None) {
-      candidate_cause_ = Cause::None;
+    if (observed == Cause::NoStutter) {
+      candidate_cause_ = Cause::NoStutter;
       candidate_since_ = {};
-      if (active_.cause != Cause::None) {
+      if (active_.cause != Cause::NoStutter) {
         if (healthy_since_ == Clock::time_point{}) {
           healthy_since_ = now;
         } else if (now - healthy_since_ >= std::chrono::seconds(4)) {
@@ -248,7 +248,7 @@ class StutterAttributionTracker {
     }
 
     healthy_since_ = {};
-    if (now < cooldown_until_ && active_.cause == Cause::None) {
+    if (now < cooldown_until_ && active_.cause == Cause::NoStutter) {
       return active_;
     }
 
@@ -272,7 +272,7 @@ class StutterAttributionTracker {
   }
 
  private:
-  Cause candidate_cause_ = Cause::None;
+  Cause candidate_cause_ = Cause::NoStutter;
   Clock::time_point candidate_since_{};
   Clock::time_point healthy_since_{};
   Clock::time_point cooldown_until_{};

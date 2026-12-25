@@ -8,6 +8,7 @@
 #define CROSSDESK_CROSSDECK_VDA_DRIVER_INSTALLER_H_
 
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
@@ -87,13 +88,13 @@ struct CrossDeckVdaPackage {
 #if defined(_WIN32) && !defined(CROSSDESK_VDA_POLICY_ONLY)
 // clang-format off
 #include <Windows.h>
+#include <wincrypt.h>
 #include <SetupAPI.h>
 #include <Softpub.h>
 #include <WinTrust.h>
 #include <aclapi.h>
 #include <mscat.h>
 #include <sddl.h>
-#include <wincrypt.h>
 // clang-format on
 
 #include "crossdeck_vda_client.h"
@@ -706,7 +707,7 @@ inline bool VerifyAuthenticodeSignerThumbprint(
   if (!apis.crypt_query_object(
           CERT_QUERY_OBJECT_FILE, wide_path.c_str(),
           CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED |
-              CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBEDDED,
+              CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
           CERT_QUERY_FORMAT_FLAG_BINARY, 0u, &encoding_type, &content_type,
           &format_type, &cert_store, &crypt_msg, nullptr) ||
       cert_store == nullptr || crypt_msg == nullptr) {
